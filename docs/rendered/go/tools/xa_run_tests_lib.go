@@ -463,6 +463,7 @@ func xrtFmtCheckTestFilesA() []string {
 		"tests/compiler/m8_opt_diff_fuzz_test.aln",
 		"tests/compiler/m8_irv_parity_wasm_test.aln",
 		"tests/multi_target/m8_xao_wasm_stack_warn_test.aln",
+		"tests/multi_target/p9_a64_lib_simd_ffi_test.aln",
 		"tests/compiler/m8_simd_copy_bce_a64_test.aln",
 		"tests/run_alien_s_selftest.aln",
 		"tests/run_alien_s_num_selftest.aln",

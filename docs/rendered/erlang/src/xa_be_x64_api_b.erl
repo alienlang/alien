@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 123 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 126 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xa_be_x64_sv_scan_blks/5, xa_be_x64_sv_init_loop/4, xa_be_x64_sv_deps_ok_p/2, xa_be_x64_sv_prune_pass/4, xa_be_x64_sv_fixpoint/2, xa_be_x64_compute_sv_lbls/2, xa_be_x64_compute_nogc_fns/1, xa_be_x64_rt_nhr_p/1, xa_be_x64_leaf_fns/2, xa_be_x64_leaf_call_p/4, xa_be_x64_compute_nhr_fns/1, xa_be_x64_mk_nhr_ctx/2, xa_be_x64_fn_local_nhr_p/1, xa_be_x64_ipra_init/2, xa_be_x64_ipra_callees/3, xa_be_x64_ipra_callees_blks/5, xa_be_x64_ipra_callees_insts/5, xa_cmod_map_p/1, xa_be_x64_ipra_leaf_set/3, xa_be_x64_ipra_int_ty_p/1, xa_be_x64_ipra_int_tys_p/1, xa_be_x64_ipra_int_params_p/1, xa_be_x64_ipra_int_args_p/2, xa_be_x64_ipra_int_dsts_p/1, xa_be_x64_ipra_record/3, xa_be_x64_ipra_own_lbls/2, xa_be_x64_ipra_put_lbls/3, xa_be_x64_ipra_tgt_mask/3, xa_be_x64_ipra_ins_mask/3, xa_be_x64_ipra_ir_mask/4, xa_be_x64_ipra_gpr_name/1, xa_be_x64_ipra_mask_names/3, xa_be_x64_ipra_arg_mask/1, xa_be_x64_ipra_apply/3, xa_be_x64_ipra_apply_blks/6, xa_be_x64_ipra_apply_insts/6, xa_be_x64_ipra_site_mask/4, xa_be_x64_compile_fn_with_facts_nhr/10, xa_be_x64_compile_fn_with_facts_ipra/11, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_map_or_nil/1, xa_be_x64_ra_remat/5, xa_be_x64_ra_remat_ipra/6, xa_be_x64_ra_remat_core/6, xa_be_x64_compile_fn_ra_sv_td_nhr/11, xa_be_x64_fpx_label_map/1, xa_be_x64_compile_fn_ra_sv_td_ipra/12, xa_be_x64_compile_fn_legalized/12, xa_be_x64_final_ir_err/3, xa_be_x64_compile_fn_ra_sv_td/10, xa_be_x64_compile_fn_ra_sv/8, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_data_quote/4, xa_be_x64_ipra_align/3, xa_be_x64_compile_mod_loop_tgt_sv/9, xa_be_x64_compile_mod_loop_tgt/8, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_nogc_fixture_cli/0, xa_be_x64_emit_air_raw_elf/1, xa_be_x64_jit_ext_tbl/2, xa_be_x64_jit_seed_tbl/3, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_need_lbls/3, xa_be_x64_jit_need_irs/3, xa_be_x64_jit_ext_need/3, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs_seq/11, xa_be_x64_jit_par_span/0, xa_be_x64_jit_par_cmod/2, xa_be_x64_jit_par_chunk/1, xa_be_x64_jit_par_tasks/12, xa_be_x64_jit_fn_weight_loop/4, xa_be_x64_jit_fn_weights/2, xa_be_x64_jit_par_next_j/4, xa_be_x64_jit_par_split/8, xa_be_x64_jit_sum/2, xa_be_x64_jit_par_merge_ord/6, xa_be_x64_jit_par_ren_lbl/2, xa_be_x64_jit_par_ren_hit_p/2, xa_be_x64_jit_par_ren_insts/3, xa_be_x64_jit_par_ren_irs/3, xa_be_x64_jit_par_merge/13, xa_be_x64_jit_par_compile_irs/8, xa_be_x64_jit_par_nchunks/1, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_jit_frontend/1, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4]).
+-export([xa_be_x64_sv_scan_blks/5, xa_be_x64_sv_init_loop/4, xa_be_x64_sv_deps_ok_p/2, xa_be_x64_sv_prune_pass/4, xa_be_x64_sv_fixpoint/2, xa_be_x64_compute_sv_lbls/2, xa_be_x64_compute_nogc_fns/1, xa_be_x64_rt_nhr_p/1, xa_be_x64_leaf_fns/2, xa_be_x64_leaf_call_p/4, xa_be_x64_compute_nhr_fns/1, xa_be_x64_mk_nhr_ctx/2, xa_be_x64_fn_local_nhr_p/1, xa_be_x64_ipra_init/2, xa_be_x64_ipra_callees/3, xa_be_x64_ipra_callees_blks/5, xa_be_x64_ipra_callees_insts/5, xa_cmod_map_p/1, xa_be_x64_ipra_leaf_set/3, xa_be_x64_ipra_int_ty_p/1, xa_be_x64_ipra_int_tys_p/1, xa_be_x64_ipra_int_params_p/1, xa_be_x64_ipra_int_args_p/2, xa_be_x64_ipra_int_dsts_p/1, xa_be_x64_ipra_record/3, xa_be_x64_ipra_own_lbls/2, xa_be_x64_ipra_put_lbls/3, xa_be_x64_ipra_tgt_mask/3, xa_be_x64_ipra_ins_mask/3, xa_be_x64_ipra_ir_mask/4, xa_be_x64_ipra_gpr_name/1, xa_be_x64_ipra_mask_names/3, xa_be_x64_ipra_arg_mask/1, xa_be_x64_ipra_apply/3, xa_be_x64_ipra_apply_blks/6, xa_be_x64_ipra_apply_insts/6, xa_be_x64_ipra_site_mask/4, xa_be_x64_compile_fn_with_facts_nhr/10, xa_be_x64_compile_fn_with_facts_ipra/11, xa_be_x64_compile_fn_with_tgt/7, xa_be_x64_map_or_nil/1, xa_be_x64_ra_remat/5, xa_be_x64_ra_remat_ipra/6, xa_be_x64_ra_remat_core/6, xa_be_x64_compile_fn_ra_sv_td_nhr/11, xa_be_x64_fpx_label_map/1, xa_be_x64_compile_fn_ra_sv_td_ipra/12, xa_be_x64_compile_fn_legalized/12, xa_be_x64_final_ir_err/3, xa_be_x64_compile_fn_ra_sv_td/10, xa_be_x64_compile_fn_ra_sv/8, xa_be_x64_compile_fn_ra/7, xa_be_x64_compile_fn_opts/6, xa_be_x64_compile_fn/5, xa_be_x64_build_data_map_loop/2, xa_be_x64_data_quote/4, xa_be_x64_ipra_align/3, xa_be_x64_compile_mod_loop_tgt_sv/9, xa_be_x64_compile_mod_loop_tgt/8, xa_be_x64_compile_mod_loop_opts/7, xa_be_x64_compile_mod_loop/6, xa_be_x64_compile_mod_full_opts/7, xa_be_x64_compile_mod_opts/5, xa_be_x64_compile_mod/4, xa_be_x64_nogc_fixture_cli/0, xa_be_x64_emit_air_raw_elf/1, xa_be_x64_jit_ext_tbl/2, xa_be_x64_jit_seed_tbl/3, xa_be_x64_jit_lookup_ext/2, xa_be_x64_jit_rel32_safe_p/2, xa_be_x64_jit_collect_lbls/2, xa_be_x64_jit_collect_irs_lbls/2, xa_be_x64_jit_need_lbls/3, xa_be_x64_jit_need_irs/3, xa_be_x64_jit_ext_need/3, xa_be_x64_jit_norm_irs/2, xa_be_x64_jit_ext_target/2, xa_be_x64_cmod_reset_code/1, xa_be_x64_cmod_reset_hot/1, xa_be_x64_cmod_set_pure_o2/2, xa_be_x64_jit_free_ven_id/3, xa_be_x64_jit_add_veneer/5, xa_be_x64_jit_rw_branch/8, xa_be_x64_jit_rw_ins/6, xa_be_x64_jit_rw_loop/6, xa_be_x64_jit_rewrite_data/4, xa_be_x64_jit_stream_irs/6, xa_be_x64_emit_jit/6, xa_be_x64_jit_init_program_ir/3, xa_be_x64_jit_compile_irs_seq/11, xa_be_x64_jit_par_span/0, xa_be_x64_jit_par_cmod/2, xa_be_x64_jit_par_chunk/1, xa_be_x64_jit_par_tasks/12, xa_be_x64_jit_fn_weight_loop/4, xa_be_x64_jit_fn_weights/2, xa_be_x64_jit_par_next_j/4, xa_be_x64_jit_par_split/8, xa_be_x64_jit_sum/2, xa_be_x64_jit_par_merge_ord/6, xa_be_x64_jit_par_ren_lbl/2, xa_be_x64_jit_par_ren_hit_p/2, xa_be_x64_jit_par_ren_insts/3, xa_be_x64_jit_par_ren_irs/3, xa_be_x64_jit_par_merge/13, xa_be_x64_jit_par_compile_irs/8, xa_be_x64_jit_par_nchunks/1, xa_be_x64_jit_compile_irs/9, xa_be_x64_compile_jit_from_cmod/3, xa_be_x64_jit_frontend/1, xa_be_x64_compile_jit/3, xa_be_x64_compile_jit_sandbox/4, xa_be_x64_dedup_lea_r11/1]).
 
 %% Scan one AIR-L function's block terminators for single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`.
 xa_be_x64_sv_scan_blks(Blks, I, N, FnLblMap, Deps) ->
@@ -2482,6 +2482,46 @@ xa_be_x64_compile_jit_sandbox(Forms0, Symalist, Jitvbase, Caps) ->
     Mod1f = xa_infer_fixparams(Mod1c),
     Mod1ty = xa_infer_types_mod(Mod1f),
     xa_be_x64_compile_jit_from_cmod(Mod1ty, Symalist, Jitvbase).
+
+%% Strictly audited x86-64 pure XMM-to-memory store opcodes (`movsd`/`movupd`/`movss [base+disp], xmm`)
+%% proven against `xa-enc-pfx-xmem-raw` to never write any GPR (`r11`, `b`, `i`) or alter control flow.
+% local
+xa_be_x64_lea11_safe_op_p(Op) ->
+    case Op of
+        AlCase_1 when AlCase_1 =:= 96; AlCase_1 =:= 98; AlCase_1 =:= 115 -> true;
+        _ -> nil
+    end.
+
+%% Eliminate back-to-back identical `(148 11 b i sc d)` (`lea r11, [b + i*2^sc + d]`) across non-GPR stores/FP ops.
+% local
+xa_be_x64_dedup_lea11_loop(Xs, Cur, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case ((Op =:= 148) andalso
+                (xa_list_len(Ins) >= 4) andalso
+                (al_nth(1, Ins) =:= 11) andalso
+                (not (al_nth(2, Ins) =:= 11)) andalso
+                (not (al_nth(3, Ins) =:= 11))) of
+                true -> case (Ins =:= Cur) of
+                    true -> xa_be_x64_dedup_lea11_loop(al_cdr(Xs), Cur, Acc);
+                    false -> xa_be_x64_dedup_lea11_loop(al_cdr(Xs), Ins, al_cons(Ins, Acc))
+                end;
+                false -> case ((not (Cur =:= nil orelse Cur =:= [])) andalso al_truthy(xa_be_x64_lea11_safe_op_p(Op))) of
+                    true -> xa_be_x64_dedup_lea11_loop(al_cdr(Xs), Cur, al_cons(Ins, Acc));
+                    false -> xa_be_x64_dedup_lea11_loop(al_cdr(Xs), nil, al_cons(Ins, Acc))
+                end
+            end
+    end.
+
+%% Drop redundant duplicate `lea r11, [base + idx*sc + disp]` instructions emitted across consecutive scalar FP stores.
+xa_be_x64_dedup_lea_r11(Ir) ->
+    case (is_list(Ir) andalso Ir =/= []) of
+        true -> xa_be_x64_dedup_lea11_loop(Ir, nil, nil);
+        false -> Ir
+    end.
 
 %% Alien semantics helpers
 

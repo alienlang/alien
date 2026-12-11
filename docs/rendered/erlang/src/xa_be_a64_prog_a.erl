@@ -271,7 +271,11 @@ xa_be_a64_rt_data_hw_tail_opts(TgtDesc, Minos, ShaniP) ->
                 u64,
                 case al_truthy(Crc32P) of
                     true -> 1;
-                    false -> 2
+                    false -> case ((not (TgtDesc =:= nil orelse TgtDesc =:= [])) andalso
+                        al_truthy(xa_tgt_linux_kernel_p(TgtDesc))) of
+                        true -> 0;
+                        false -> 2
+                    end
                 end
             ]
         ],

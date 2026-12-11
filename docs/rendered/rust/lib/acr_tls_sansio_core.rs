@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 118 fns, 8 structs | 0 effectful]
+// [Alien pure view (rust) | 131 fns, 10 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -21,7 +21,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_tls_sansio_core {
-    // export: sansio-cs-aes128-gcm, sansio-cs-aes256-gcm, sansio-cs-chacha20, sansio-suite-gcm, sansio-suite-chacha, sansio-limit-gcm, sansio-limit-chacha, sansio-stage-ch-sent, sansio-stage-sh-done, sansio-stage-ee-done, sansio-stage-cert-done, sansio-stage-cv-done, sansio-stage-ready, sansiocfg, make-sansiocfg, sansiocfg-p, sansiocfg-tls-mode, sansiocfg-kex-policy, sansiocfg-sni, sansiocfg-alpn, sansiocfg-ca-ders, sansiocfg-pins, sansiocfg-tx-record-limit, sansiopeerinfo, make-sansiopeerinfo, sansiopeerinfo-p, sansiopeerinfo-leaf-pubkey, sansiopeerinfo-cert-verify-pubkey, sansiopeerinfo-san-dns, sansiopeerinfo-san-ip, sansiopeerinfo-san-ok, sansiopeerinfo-chain-ok, sansiopeerinfo-pin-ok, sansiopeerinfo-kex-hybrid, sansiopeerinfo-alpn, sansiopeerinfo-not-before-ms, sansiopeerinfo-not-after-ms, sansiopeerinfo-cert-count, sansiopeerinfo-cert-chain-bytes, sansiopeerinfo-cert-bounds, sansiopeerinfo-aead-limit, sansiocorectx, make-sansiocorectx, sansiocorectx-p, sansiocorectx-ctx-id, sansiocorectx-epoch, sansiocorectx-tx-seq, sansiocorectx-rx-seq, sansiocorectx-aead-limit, sansiocorectx-suite-id, sansiocorectx-wiped, sansiocorectx-slot-handle, sansiocorectx-hs-state, sansioappev, sansevnone, sansevplaintext, sansevclosenotify, sansevkeyupdate, sansevfatalalert, sansiostep, sansstepok, sansstepdone, sansstepretry, sansstepfatal, sansio-wipe-ctx-slots!, sansio-ctx-slots-live-p, sansio-init-ch, sansio-on-hs-record, sansio-open-app, sansio-seal-app, sansio-seal-key-update, sansio-seal-close-notify, sansio-scrub-ctx!, sansio-x509-pubkey-pin, sansio-build-server-flight, sansio-self-test-fixture, sansio-build-record, sansio-tls-nonce, sansio-hkdf-label
+    // export: sansio-cs-aes128-gcm, sansio-cs-aes256-gcm, sansio-cs-chacha20, sansio-suite-gcm, sansio-suite-chacha, sansio-limit-gcm, sansio-limit-chacha, sansio-stage-ch-sent, sansio-stage-sh-done, sansio-stage-ee-done, sansio-stage-cert-done, sansio-stage-cv-done, sansio-stage-ready, sansio-stage-hrr-sent, sansio-stage-cr-done, sansio-hrr-stage-ok-p, sansio-record-len-ok-p, sansio-strip-inner-ct, sansioclientcred, make-sansioclientcred, sansioclientcred-cert-der, sansioclientcred-ed25519-seed, sansiocfg, make-sansiocfg, sansiocfg-p, sansiocfg-tls-mode, sansiocfg-kex-policy, sansiocfg-sni, sansiocfg-alpn, sansiocfg-ca-ders, sansiocfg-pins, sansiocfg-tx-record-limit, sansiopeerinfo, make-sansiopeerinfo, sansiopeerinfo-p, sansiopeerinfo-leaf-pubkey, sansiopeerinfo-cert-verify-pubkey, sansiopeerinfo-san-dns, sansiopeerinfo-san-ip, sansiopeerinfo-san-ok, sansiopeerinfo-chain-ok, sansiopeerinfo-pin-ok, sansiopeerinfo-kex-hybrid, sansiopeerinfo-alpn, sansiopeerinfo-not-before-ms, sansiopeerinfo-not-after-ms, sansiopeerinfo-cert-count, sansiopeerinfo-cert-chain-bytes, sansiopeerinfo-cert-bounds, sansiopeerinfo-aead-limit, sansiocorectx, make-sansiocorectx, sansiocorectx-p, sansiocorectx-ctx-id, sansiocorectx-epoch, sansiocorectx-tx-seq, sansiocorectx-rx-seq, sansiocorectx-aead-limit, sansiocorectx-suite-id, sansiocorectx-wiped, sansiocorectx-slot-handle, sansiocorectx-hs-state, sansioappev, sansevnone, sansevplaintext, sansevclosenotify, sansevkeyupdate, sansevfatalalert, sansiostep, sansstepok, sansstepdone, sansstepretry, sansstepfatal, sansio-wipe-ctx-slots!, sansio-ctx-slots-live-p, sansio-init-ch, sansio-on-hs-record, sansio-on-hs-record-mtls, sansio-open-app, sansio-seal-app, sansio-seal-key-update, sansio-seal-close-notify, sansio-scrub-ctx!, sansio-x509-pubkey-pin, sansio-build-server-flight, sansio-self-test-fixture, sansio-build-record, sansio-tls-nonce, sansio-hkdf-label
 
     use result as r;
 
@@ -106,6 +106,39 @@ pub mod acr_tls_sansio_core {
     /// Handshake complete; application SecretSlots installed.
     pub fn sansio_stage_ready() -> i64 {
         6
+    }
+
+    /// HelloRetryRequest processed and ClientHello2 emitted (forbids any second HRR per RFC 8446 Section 4.1.4).
+    pub fn sansio_stage_hrr_sent() -> i64 {
+        7
+    }
+
+    /// Server CertificateRequest (mTLS, type 13) received after EncryptedExtensions.
+    pub fn sansio_stage_cr_done() -> i64 {
+        8
+    }
+
+    /// Pure guard (Lean-extracted): HelloRetryRequest is permitted ONLY in stage CH_SENT (single-HRR invariant).
+    pub fn sansio_hrr_stage_ok_p(stage: i64) -> bool {
+        (stage == sansio_stage_ch_sent())
+    }
+
+    /// Pure guard (Lean-extracted): TLS 1.3 outer record length rlen and u16 header length wlen lie within RFC 8446 bounds.
+    pub fn sansio_record_len_ok_p(rlen: i64, wlen: i64) -> bool {
+        (
+            (rlen >= 22) &&
+            ((rlen <= 16645) && ((al_wrap((5 + wlen)) == rlen) && (wlen <= max_ciphertext())))
+        )
+    }
+
+    /// Opt-in mTLS client identity (leaf X.509 DER certificate and 32-byte Ed25519 private seed).
+    pub struct SansIoClientCred {
+        pub cert_der: String,
+        pub ed25519_seed: String,
+    }
+
+    pub fn make_sansioclientcred(cert_der: String, ed25519_seed: String) -> SansIoClientCred {
+        SansIoClientCred { cert_der, ed25519_seed }
     }
 
     /// Hard resource caps aligned with RFC 8446 and os_net_tls_native.
@@ -229,7 +262,7 @@ pub mod acr_tls_sansio_core {
         SansStepFatal(i64, String),
     }
 
-    /// Internal unpacked handshake progress blob (zero plaintext secret keys).
+    /// Internal unpacked handshake progress blob (zero plaintext secret keys; cr-ctx is "" or "1"||req-ctx).
     pub struct HsState {
         pub stage: i64,
         pub kex_hybrid: bool,
@@ -240,10 +273,11 @@ pub mod acr_tls_sansio_core {
         pub alpn: String,
         pub cert_ders: Vec<String>,
         pub cv_pubkey: String,
+        pub cr_ctx: String,
     }
 
-    pub fn make_hsstate(stage: i64, kex_hybrid: bool, hs_rx_seq: i64, wrapped_sec: String, transcript: String, frag_buf: String, alpn: String, cert_ders: Vec<String>, cv_pubkey: String) -> HsState {
-        HsState { stage, kex_hybrid, hs_rx_seq, wrapped_sec, transcript, frag_buf, alpn, cert_ders, cv_pubkey }
+    pub fn make_hsstate(stage: i64, kex_hybrid: bool, hs_rx_seq: i64, wrapped_sec: String, transcript: String, frag_buf: String, alpn: String, cert_ders: Vec<String>, cv_pubkey: String, cr_ctx: String) -> HsState {
+        HsState { stage, kex_hybrid, hs_rx_seq, wrapped_sec, transcript, frag_buf, alpn, cert_ders, cv_pubkey, cr_ctx }
     }
 
     /// Unpacked 4-slot SecretSlot handle bag + 2-bit cipher tag (zero secret bytes).
@@ -543,27 +577,41 @@ pub mod acr_tls_sansio_core {
     }
 
     /// Strip RFC 8446 Section 5.4 trailing zero padding from decrypted TLSInnerPlaintext; returns (ct . body).
+    /// Branchless constant-time scan over inner[0..i] tracking the rightmost non-zero byte (ict) and its index (pos).
     // local
-    fn strip_inner_loop(inner: String, i: i64) -> Option<(i64, String)> {
+    fn strip_inner_ct_loop(inner: String, i: i64, found: i64, ict: i64, pos: i64) -> (i64, i64) {
         if (i < 0) {
-            None
-        } else if (al_at(inner, i) == 0) {
-            strip_inner_loop(inner, al_wrap((i - 1)))
+            cons(ict, pos)
         } else {
-            cons(
-                al_at(inner, i),
-                (&inner[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-            )
+            let b = al_at(inner, i);
+            let nz_m = ((b | al_wrap((0 - b))) >> 60);
+            let take = ((found ^ -1) & nz_m);
+            let nfound = (found | take);
+            let nict = ((take & b) | ((take ^ -1) & ict));
+            let npos = ((take & i) | ((take ^ -1) & pos));
+            strip_inner_ct_loop(inner, al_wrap((i - 1)), nfound, nict, npos)
+        }
+    }
+
+    /// Strictly constant-time RFC 8446 Section 5.4 trailing-zero strip returning (ict . body-len),
+    /// or (0 . 0) for empty/all-zero inner plaintext (zero secret-dependent branches; CT-taint audited).
+    pub fn sansio_strip_inner_ct(inner: String) -> (i64, i64) {
+        let n = inner.len();
+        if (n <= 0) {
+            cons(0, 0)
+        } else {
+            strip_inner_ct_loop(inner, al_wrap((n - 1)), 0, 0, 0)
         }
     }
 
     /// Parse decrypted TLSInnerPlaintext into (content-type . body) or nil if empty/all-zero.
     // local
     fn strip_inner(inner: String) -> Option<(i64, String)> {
-        if (inner.len() == 0) {
+        let p = sansio_strip_inner_ct(inner);
+        if (head(p) == 0) {
             None
         } else {
-            strip_inner_loop(inner, al_wrap((inner.len() - 1)))
+            cons(head(p), (&inner[0..tail(p)] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
         }
     }
 
@@ -641,7 +689,8 @@ pub mod acr_tls_sansio_core {
         let sb_8: Strbuf = push_lv32(sb_7, hsstate_alpn(hs)); // !unique
         let sb_9: Strbuf = push_lv32(sb_8, cd_blob); // !unique
         let sb_10: Strbuf = push_lv32(sb_9, hsstate_cv_pubkey(hs)); // !unique
-        strbuf_to_str(sb_10)
+        let sb_11: Strbuf = push_lv32(sb_10, hsstate_cr_ctx(hs)); // !unique
+        strbuf_to_str(sb_11)
     }
 
     /// Encode 34-byte 'H' SlotBag + non-secret HsState into opaque hs-state string.
@@ -660,41 +709,29 @@ pub mod acr_tls_sansio_core {
             let hyb = (al_at(s, 1) == 1);
             let rx_seq = u32_be_at(s, 2);
             let p1 = read_lv32(s, 6);
-            if p1.is_none() {
+            let p2 = (if p1.is_none() { None } else { read_lv32(s, tail(p1)) });
+            let p3 = (if p2.is_none() { None } else { read_lv32(s, tail(p2)) });
+            let p4 = (if p3.is_none() { None } else { read_lv32(s, tail(p3)) });
+            let p5 = (if p4.is_none() { None } else { read_lv32(s, tail(p4)) });
+            let p6 = (if p5.is_none() { None } else { read_lv32(s, tail(p5)) });
+            let p7 = (if p6.is_none() { None } else { read_lv32(s, tail(p6)) });
+            if (p1.is_none() ||
+                p2.is_none() ||
+                p3.is_none() ||
+                p4.is_none() ||
+                p5.is_none() ||
+                p6.is_none() ||
+                p7.is_none() ||
+                (!(tail(p7) == s.len()))) {
                 None
             } else {
-                let p2 = read_lv32(s, tail(p1));
-                if p2.is_none() {
+                let __xar_m = decode_der_list(head(p5));
+                if false {
                     None
+                } else if false {
+                    make_hsstate(stage, hyb, rx_seq, head(p1), head(p2), head(p3), head(p4), ders, head(p6), head(p7))
                 } else {
-                    let p3 = read_lv32(s, tail(p2));
-                    if p3.is_none() {
-                        None
-                    } else {
-                        let p4 = read_lv32(s, tail(p3));
-                        if p4.is_none() {
-                            None
-                        } else {
-                            let p5 = read_lv32(s, tail(p4));
-                            if p5.is_none() {
-                                None
-                            } else {
-                                let p6 = read_lv32(s, tail(p5));
-                                if (p6.is_none() || (!(tail(p6) == s.len()))) {
-                                    None
-                                } else {
-                                    let __xar_m = decode_der_list(head(p5));
-                                    if false {
-                                        None
-                                    } else if false {
-                                        make_hsstate(stage, hyb, rx_seq, head(p1), head(p2), head(p3), head(p4), ders, head(p6))
-                                    } else {
-                                        None
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    None
                 }
             }
         }
@@ -812,44 +849,20 @@ pub mod acr_tls_sansio_core {
         strbuf_to_str(sb_4)
     }
 
-    /// Build an RFC 8446 ClientHello handshake message offering TLS 1.3 only, X25519MLKEM768 (+ X25519 if classic allowed).
+    /// Build RFC 8446 ClientHello (CH1 when sel-grp == 0; HRR CH2 with sel-grp key share & optional cookie).
+    /// kex-policy: 0 = hybrid-preferred (X25519MLKEM768 + X25519), 1 = hybrid-only, 2 = classic X25519-only.
     // local
-    fn build_client_hello(ch_rand: String, hyb_share: String, x_share: String, kex_policy: i64, sni: String, alpn: String) -> String {
-        let groups_body = if (kex_policy == 1) {
-            {
-                let sb: Strbuf = strbuf_new(4); // !unique
-                let sb_2: Strbuf = push_u16_be(sb, 2); // !unique
-                let sb_3: Strbuf = push_u16_be(sb_2, grp_x25519_mlkem768()); // !unique
-                strbuf_to_str(sb_3)
-            }
+    fn build_client_hello_opts(ch_rand: String, hyb_share: String, x_share: String, kex_policy: i64, sni: String, alpn: String, sel_grp: i64, cookie: String) -> String {
+        let groups_body = (if (kex_policy == 1) { concat(tc::bytes_u16_be(2), tc::bytes_u16_be(grp_x25519_mlkem768())) } else { (if (kex_policy == 2) { concat(tc::bytes_u16_be(2), tc::bytes_u16_be(grp_x25519())) } else { concat(tc::bytes_u16_be(4), concat(tc::bytes_u16_be(grp_x25519_mlkem768()), tc::bytes_u16_be(grp_x25519()))) }) });
+        let ks_entries = (if ((sel_grp == grp_x25519()) || (kex_policy == 2)) { encode_key_share_entry(grp_x25519(), x_share) } else { (if ((sel_grp == grp_x25519_mlkem768()) || (kex_policy == 1)) { encode_key_share_entry(grp_x25519_mlkem768(), hyb_share) } else { concat(encode_key_share_entry(grp_x25519_mlkem768(), hyb_share), encode_key_share_entry(grp_x25519(), x_share)) }) });
+        let ks_body = concat(tc::bytes_u16_be(ks_entries.len()), ks_entries);
+        let ck_ext = if (cookie.len() == 0) {
+            ""
         } else {
-            {
-                let sb: Strbuf = strbuf_new(6); // !unique
-                let sb_2: Strbuf = push_u16_be(sb, 4); // !unique
-                let sb_3: Strbuf = push_u16_be(sb_2, grp_x25519_mlkem768()); // !unique
-                let sb_4: Strbuf = push_u16_be(sb_3, grp_x25519()); // !unique
-                strbuf_to_str(sb_4)
-            }
+            tls_ext(44, concat(tc::bytes_u16_be(cookie.len()), cookie))
         };
-        let ks_entries = if (kex_policy == 1) {
-            encode_key_share_entry(grp_x25519_mlkem768(), hyb_share)
-        } else {
-            concat(encode_key_share_entry(grp_x25519_mlkem768(), hyb_share), encode_key_share_entry(grp_x25519(), x_share))
-        };
-        let ks_body = {
-            let sb: Strbuf = strbuf_new(al_wrap((2 + ks_entries.len()))); // !unique
-            let sb_2: Strbuf = push_u16_be(sb, ks_entries.len()); // !unique
-            let sb_3: Strbuf = strbuf_push_str_bang(sb_2, ks_entries); // !unique
-            strbuf_to_str(sb_3)
-        };
-        let sv_body = {
-            let sb: Strbuf = strbuf_new(3); // !unique
-            let sb_2: Strbuf = strbuf_push_byte_bang(sb, 2); // !unique
-            let sb_3: Strbuf = strbuf_push_byte_bang(sb_2, 3); // !unique
-            let sb_4: Strbuf = strbuf_push_byte_bang(sb_3, 4); // !unique
-            strbuf_to_str(sb_4)
-        };
-        let exts = concat(build_sni_ext(sni), concat(tls_ext(43, sv_body), concat(tls_ext(10, groups_body), concat(tls_ext(51, ks_body), concat(build_sigalgs_ext(), build_alpn_ext(alpn))))));
+        let sv_body = concat(bytes_byte(2), concat(bytes_byte(3), bytes_byte(4)));
+        let exts = concat(build_sni_ext(sni), concat(tls_ext(43, sv_body), concat(tls_ext(10, groups_body), concat(tls_ext(51, ks_body), concat(ck_ext, concat(build_sigalgs_ext(), build_alpn_ext(alpn)))))));
         let sb: Strbuf = strbuf_new(al_wrap((64 + exts.len()))); // !unique
         let sb_2: Strbuf = strbuf_push_byte_bang(sb, 3); // !unique
         let sb_3: Strbuf = strbuf_push_byte_bang(sb_2, 3); // !unique
@@ -864,6 +877,12 @@ pub mod acr_tls_sansio_core {
         let sb_12: Strbuf = push_u16_be(sb_11, exts.len()); // !unique
         let sb_13: Strbuf = strbuf_push_str_bang(sb_12, exts); // !unique
         hs_msg(1, strbuf_to_str(sb_13))
+    }
+
+    /// Build an RFC 8446 ClientHello handshake message offering TLS 1.3 only, X25519MLKEM768 (+ X25519 if classic allowed).
+    // local
+    fn build_client_hello(ch_rand: String, hyb_share: String, x_share: String, kex_policy: i64, sni: String, alpn: String) -> String {
+        build_client_hello_opts(ch_rand, hyb_share, x_share, kex_policy, sni, alpn, 0, "")
     }
 
     /// Parse a length-prefixed TLS extension block starting at off into a map (rejects duplicates/truncation).
@@ -904,19 +923,10 @@ pub mod acr_tls_sansio_core {
         }
     }
 
-    /// RFC 8446 Section 4.1.3 HelloRetryRequest special server_random sentinel (32 bytes).
+    /// RFC 8446 Section 4.1.3 HelloRetryRequest special server_random sentinel = SHA-256("HelloRetryRequest").
     // local
     fn hrr_magic_random() -> String {
-        let sb: Strbuf = strbuf_new(32); // !unique
-        let sb_2: Strbuf = push_u32_be(sb, 3475090804); // !unique
-        let sb_3: Strbuf = push_u32_be(sb_2, 3852067089); // !unique
-        let sb_4: Strbuf = push_u32_be(sb_3, 3189574658); // !unique
-        let sb_5: Strbuf = push_u32_be(sb_4, 510048401); // !unique
-        let sb_6: Strbuf = push_u32_be(sb_5, 3265368342); // !unique
-        let sb_7: Strbuf = push_u32_be(sb_6, 2060159582); // !unique
-        let sb_8: Strbuf = push_u32_be(sb_7, 127797730); // !unique
-        let sb_9: Strbuf = push_u32_be(sb_8, 3366466460); // !unique
-        strbuf_to_str(sb_9)
+        tc::tls_hash(32, "HelloRetryRequest")
     }
 
     /// True iff server_random carries RFC 8446 Section 4.1.3 HRR magic or TLS 1.1/1.2 downgrade sentinel.
@@ -932,6 +942,133 @@ pub mod acr_tls_sansio_core {
                 )
             )
         )
+    }
+
+    /// Parsed HelloRetryRequest fields (cipher, optional selected-group or 0, optional cookie or "").
+    pub struct ParsedHrr {
+        pub cipher: i64,
+        pub group: i64,
+        pub cookie: String,
+    }
+
+    pub fn make_parsedhrr(cipher: i64, group: i64, cookie: String) -> ParsedHrr {
+        ParsedHrr { cipher, group, cookie }
+    }
+
+    /// Parse and validate an RFC 8446 Section 4.1.4 HelloRetryRequest against kex-policy, or nil.
+    // local
+    fn parse_hrr(msg: String, kex_policy: i64) -> Option<ParsedHrr> {
+        let n = msg.len();
+        if ((n < 42) ||
+            (!(al_at(msg, 0) == 2)) ||
+            (!(al_wrap((4 + tc::u24_be_at(msg, 1))) == n)) ||
+            (!(al_at(msg, 4) == 3)) ||
+            (!(al_at(msg, 5) == 3))) {
+            None
+        } else {
+            let rnd = (&msg[6..38] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            let sid_len = al_at(msg, 38);
+            let cs_off = al_wrap((39 + sid_len));
+            if ((!(rnd == hrr_magic_random())) || (!(sid_len == 0)) || (al_wrap((cs_off + 3)) > n)) {
+                None
+            } else {
+                let cipher = tc::u16_be_at(msg, cs_off);
+                let comp = al_at(msg, al_wrap((cs_off + 2)));
+                let exts = parse_exts_exact(msg, al_wrap((cs_off + 3)));
+                if ((!(comp == 0)) || (cipher_to_ctag(cipher) == 0) || exts.is_none() || (!exts.contains_key(43))) {
+                    None
+                } else {
+                    let sv = exts.get(43);
+                    let has_ks = exts.contains_key(51);
+                    let has_ck = exts.contains_key(44);
+                    let exp_n = al_wrap((1 + al_wrap(((if al_truthy(&(has_ks)) { 1 } else { 0 }) + (if al_truthy(&(has_ck)) { 1 } else { 0 })))));
+                    let sv_ok = ((sv.len() == 2) && ((al_at(sv, 0) == 3) && (al_at(sv, 1) == 4)));
+                    let grp = if al_truthy(&(has_ks)) {
+                        {
+                            let ks = exts.get(51);
+                            if (ks.len() == 2) {
+                                tc::u16_be_at(ks, 0)
+                            } else {
+                                -1
+                            }
+                        }
+                    } else {
+                        0
+                    };
+                    let grp_ok = (
+                        (grp == 0) ||
+                        (
+                            ((!(kex_policy == 2)) && (grp == grp_x25519_mlkem768())) ||
+                            ((!(kex_policy == 1)) && (grp == grp_x25519()))
+                        )
+                    );
+                    let ck = if al_truthy(&(has_ck)) {
+                        {
+                            let cb = exts.get(44);
+                            if ((cb.len() >= 3) && (al_wrap((2 + tc::u16_be_at(cb, 0))) == cb.len())) {
+                                (&cb[2..cb.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                            } else {
+                                None
+                            }
+                        }
+                    } else {
+                        ""
+                    };
+                    if ((!al_truthy(&(sv_ok))) ||
+                        (!al_truthy(&(grp_ok))) ||
+                        ck.is_none() ||
+                        (!(exts.len() == exp_n)) ||
+                        ((!al_truthy(&(has_ks))) && (!al_truthy(&(has_ck))))) {
+                        None
+                    } else {
+                        make_parsedhrr(cipher, grp, ck)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Parse RFC 8446 Section 4.3.2 CertificateRequest (msg_type = 13), returning (ctx . offers-ed25519) or nil.
+    // local
+    fn parse_cert_req(msg: String) -> Option<(String, bool)> {
+        let n = msg.len();
+        if ((n < 7) || (!(al_at(msg, 0) == 13)) || (!(al_wrap((4 + tc::u24_be_at(msg, 1))) == n))) {
+            None
+        } else {
+            let clen = al_at(msg, 4);
+            let eoff = al_wrap((5 + clen));
+            if (al_wrap((eoff + 2)) > n) {
+                None
+            } else {
+                let exts = parse_exts_exact(msg, eoff);
+                if (exts.is_none() || (!exts.contains_key(13))) {
+                    None
+                } else {
+                    let sa = exts.get(13);
+                    let sal = sa.len();
+                    if ((sal < 4) || (!(al_wrap((2 + tc::u16_be_at(sa, 0))) == sal)) || (!((sal & 1) == 0))) {
+                        None
+                    } else {
+                        cons(
+                            (&msg[5..eoff] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                            u16_list_has_p(sa, 2, sal, 2055)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /// True iff big-endian u16 array s[i..end) contains target.
+    // local
+    fn u16_list_has_p(s: String, i: i64, end: i64, target: i64) -> bool {
+        if (i >= end) {
+            None
+        } else if (tc::u16_be_at(s, i) == target) {
+            true
+        } else {
+            u16_list_has_p(s, al_wrap((i + 2)), end, target)
+        }
     }
 
     /// Parsed ServerHello fields (cipher, named-group, peer key_exchange bytes).
@@ -985,9 +1122,12 @@ pub mod acr_tls_sansio_core {
                         } else {
                             ""
                         };
-                        if ((grp == grp_x25519_mlkem768()) && (klen == 1120) && (share.len() == 1120)) {
+                        if ((!(kex_policy == 2)) &&
+                            (grp == grp_x25519_mlkem768()) &&
+                            (klen == 1120) &&
+                            (share.len() == 1120)) {
                             make_parsedsh(cipher, grp, share)
-                        } else if ((kex_policy == 0) && (grp == grp_x25519()) && (klen == 32) && (share.len() == 32)) {
+                        } else if ((!(kex_policy == 1)) && (grp == grp_x25519()) && (klen == 32) && (share.len() == 32)) {
                             make_parsedsh(cipher, grp, share)
                         } else {
                             None
@@ -1449,7 +1589,6 @@ pub mod acr_tls_sansio_core {
                         r::err("ERR_ARG")
                     } else {
                         let lo_s = al_wrap(al_div(lo_ms, 1000));
-                        let hi_s = al_wrap(al_div(al_wrap((hi_ms + 999)), 1000));
                         let h_opt = (if (sni.len() > 0) { sni } else { None });
                         let opts_lo = xver::verifyopts_with_min_rsa_bits(
                             xver::verifyopts_with_strict_san(
@@ -1461,57 +1600,39 @@ pub mod acr_tls_sansio_core {
                             ),
                             2048
                         );
-                        let opts_hi = xver::verifyopts_with_min_rsa_bits(
-                            xver::verifyopts_with_strict_san(
-                                xver::verifyopts_with_eku(
-                                    xver::verifyopts_with_hostname(xver::x509_verify_opts(hi_s), h_opt),
-                                    xext::oid_eku_server_auth()
-                                ),
-                                true
-                            ),
-                            2048
-                        );
                         let r_lo = xver::x509_verify_chain(leaf, inters, roots, opts_lo);
-                        let r_hi = xver::x509_verify_chain(leaf, inters, roots, opts_hi);
                         let __xar_m = r_lo;
                         if false {
                             r::err("ERR_NET_PROTO")
                         } else if false {
-                            let __xar_m_2 = r_hi;
-                            if false {
+                            let vchain = xver::verifyresult_chain(vr_lo);
+                            let vbounds = certs_to_bounds_ms(vchain, None);
+                            if (!(al_truthy(&(bounds_cover_interval_p(vbounds, lo_ms, hi_ms))))) {
+                                r::err("ERR_STATE")
+                            } else if ((mode == 2) && (!al_truthy(&(pin_ok)))) {
                                 r::err("ERR_NET_PROTO")
-                            } else if false {
-                                let vchain = xver::verifyresult_chain(vr_lo);
-                                let vbounds = certs_to_bounds_ms(vchain, None);
-                                if (!(al_truthy(&(bounds_cover_interval_p(vbounds, lo_ms, hi_ms))))) {
-                                    r::err("ERR_STATE")
-                                } else if ((mode == 2) && (!al_truthy(&(pin_ok)))) {
-                                    r::err("ERR_NET_PROTO")
-                                } else if (!al_truthy(&(san_ok))) {
-                                    r::err("ERR_NET_PROTO")
-                                } else {
-                                    r::ok(
-                                        make_sansiopeerinfo(
-                                            leaf_pk,
-                                            cv_pk,
-                                            xext::subjectaltname_dns_names(san),
-                                            xext::subjectaltname_ip_strings(san),
-                                            true,
-                                            true,
-                                            pin_ok,
-                                            hsstate_kex_hybrid(hs),
-                                            hsstate_alpn(hs),
-                                            al_wrap((xext::x509cert_not_before_unix(leaf) * 1000)),
-                                            al_wrap((xext::x509cert_not_after_unix(leaf) * 1000)),
-                                            vchain.len(),
-                                            tot_bytes,
-                                            vbounds,
-                                            aead_lim
-                                        )
-                                    )
-                                }
+                            } else if (!al_truthy(&(san_ok))) {
+                                r::err("ERR_NET_PROTO")
                             } else {
-                                None
+                                r::ok(
+                                    make_sansiopeerinfo(
+                                        leaf_pk,
+                                        cv_pk,
+                                        xext::subjectaltname_dns_names(san),
+                                        xext::subjectaltname_ip_strings(san),
+                                        true,
+                                        true,
+                                        pin_ok,
+                                        hsstate_kex_hybrid(hs),
+                                        hsstate_alpn(hs),
+                                        al_wrap((xext::x509cert_not_before_unix(leaf) * 1000)),
+                                        al_wrap((xext::x509cert_not_after_unix(leaf) * 1000)),
+                                        vchain.len(),
+                                        tot_bytes,
+                                        vbounds,
+                                        aead_lim
+                                    )
+                                )
                             }
                         } else {
                             None
@@ -1569,53 +1690,67 @@ pub mod acr_tls_sansio_core {
             let ml_seed = al_at(mats, 1);
             let ch_rand = al_at(mats, 2);
             let kex_pol = sansiocfg_kex_policy(cfg);
-            let hyb_r = kem::x25519_mlkem768_client_share(ml_seed, x_sk);
-            let x_r = c::x25519_base(x_sk);
-            let __xar_m = hyb_r;
+            let shares_r = if (kex_pol == 2) {
+                {
+                    let __xar_m = c::x25519_base(x_sk);
+                    if false {
+                        r::err("ERR_STATE")
+                    } else if false {
+                        r::ok(cons("", xp))
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                {
+                    let __xar_m = kem::x25519_mlkem768_client_share(ml_seed, x_sk);
+                    if false {
+                        r::err("ERR_STATE")
+                    } else if false {
+                        r::ok(cons(hs, (&hs[1184..1216] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+                    } else {
+                        None
+                    }
+                }
+            };
+            let __xar_m = shares_r;
             if false {
                 r::err("ERR_STATE")
             } else if false {
-                let __xar_m_2 = x_r;
-                if false {
-                    r::err("ERR_STATE")
-                } else if false {
-                    let ch_msg = build_client_hello(ch_rand, hyb_share, x_pub, kex_pol, sansiocfg_sni(cfg), sansiocfg_alpn(cfg));
-                    let ch_rec = sansio_build_record(22, 1, ch_msg);
-                    if (out_cap < ch_rec.len()) {
-                        r::err("ERR_SIZE")
-                    } else {
-                        let wrap_key = sha256(concat("AOS-TLS13-SANSIO-EPH-WRAP-V1", seed32));
-                        let eph_slot = secret_slot_from_bytes(wrap_key);
-                        let wrapped = if (eph_slot > 0) {
-                            secret_slot_aead_seal(3, eph_slot, eph_wrap_nonce(), eph_wrap_aad(), seed32)
-                        } else {
-                            ""
-                        };
-                        if ((eph_slot <= 0) || (!(wrapped.len() == 48))) {
-                            if (eph_slot > 0) {
-                                secret_slot_wipe_bang(eph_slot);
-                            }
-                            r::err("ERR_STATE")
-                        } else {
-                            let cid = seed_to_ctx_id(seed32);
-                            let bag0 = make_slotbag(0, eph_slot, 0, 0, 0);
-                            let hs0 = make_hsstate(sansio_stage_ch_sent(), None, 0, wrapped, ch_msg, "", "", None, "");
-                            let ctx0 = make_sansiocorectx(
-                                cid,
-                                0,
-                                0,
-                                0,
-                                sansio_limit_gcm(),
-                                sansio_suite_gcm(),
-                                None,
-                                eph_slot,
-                                encode_hs_blob(bag0, hs0)
-                            );
-                            r::ok(cons(ctx0, ch_rec))
-                        }
-                    }
+                let ch_msg = build_client_hello(ch_rand, head(sp), tail(sp), kex_pol, sansiocfg_sni(cfg), sansiocfg_alpn(cfg));
+                let ch_rec = sansio_build_record(22, 1, ch_msg);
+                if (out_cap < ch_rec.len()) {
+                    r::err("ERR_SIZE")
                 } else {
-                    None
+                    let wrap_key = sha256(concat("AOS-TLS13-SANSIO-EPH-WRAP-V1", seed32));
+                    let eph_slot = secret_slot_from_bytes(wrap_key);
+                    let wrapped = if (eph_slot > 0) {
+                        secret_slot_aead_seal(3, eph_slot, eph_wrap_nonce(), eph_wrap_aad(), seed32)
+                    } else {
+                        ""
+                    };
+                    if ((eph_slot <= 0) || (!(wrapped.len() == 48))) {
+                        if (eph_slot > 0) {
+                            secret_slot_wipe_bang(eph_slot);
+                        }
+                        r::err("ERR_STATE")
+                    } else {
+                        let cid = seed_to_ctx_id(seed32);
+                        let bag0 = make_slotbag(0, eph_slot, 0, 0, 0);
+                        let hs0 = make_hsstate(sansio_stage_ch_sent(), None, 0, wrapped, ch_msg, "", "", None, "", "");
+                        let ctx0 = make_sansiocorectx(
+                            cid,
+                            0,
+                            0,
+                            0,
+                            sansio_limit_gcm(),
+                            sansio_suite_gcm(),
+                            None,
+                            eph_slot,
+                            encode_hs_blob(bag0, hs0)
+                        );
+                        r::ok(cons(ctx0, ch_rec))
+                    }
                 }
             } else {
                 None
@@ -1639,9 +1774,108 @@ pub mod acr_tls_sansio_core {
         }
     }
 
-    /// Process a plaintext ServerHello record (type 22) in stage CH_SENT, installing handshake SecretSlots.
+    /// Process an RFC 8446 Section 4.1.4 HelloRetryRequest in stage CH_SENT (rejects second HRR fail-closed),
+    /// emitting ClientHello2 with message_hash transcript replacement while keeping eph-slot live for SH2.
     // local
-    fn step_server_hello(ctx: SansIoCoreCtx, cfg: SansIoCfg, bag0: SlotBag, hs: HsState, rec: String) -> SansIoStep {
+    fn step_hrr(ctx: SansIoCoreCtx, cfg: SansIoCfg, bag0: SlotBag, hs: HsState, sh_msg: String, out_cap: i64) -> SansIoStep {
+        let cid = sansiocorectx_ctx_id(ctx);
+        let eph_slot = slotbag_s0(bag0);
+        let ph = if al_truthy(&(sansio_hrr_stage_ok_p(hsstate_stage(hs)))) {
+            parse_hrr(sh_msg, sansiocfg_kex_policy(cfg))
+        } else {
+            None
+        };
+        if ph.is_none() {
+            wipe_slot_bag_bang(bag0);
+            acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, "ERR_NET_PROTO")
+        } else {
+            let seed_opt = secret_slot_aead_open(3, eph_slot, eph_wrap_nonce(), eph_wrap_aad(), hsstate_wrapped_sec(hs));
+            if (seed_opt.is_none() || (!(seed_opt.len() == 32))) {
+                wipe_slot_bag_bang(bag0);
+                acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, "ERR_STATE")
+            } else {
+                let mats = derive_eph_materials(seed_opt);
+                let x_sk = al_at(mats, 0);
+                let ml_seed = al_at(mats, 1);
+                let ch_rand = al_at(mats, 2);
+                let cipher = parsedhrr_cipher(ph);
+                let grp = parsedhrr_group(ph);
+                let shares_r = if ((grp == grp_x25519()) || (sansiocfg_kex_policy(cfg) == 2)) {
+                    {
+                        let __xar_m = c::x25519_base(x_sk);
+                        if false {
+                            r::err("ERR_STATE")
+                        } else if false {
+                            r::ok(cons("", xp))
+                        } else {
+                            None
+                        }
+                    }
+                } else {
+                    {
+                        let __xar_m = kem::x25519_mlkem768_client_share(ml_seed, x_sk);
+                        if false {
+                            r::err("ERR_STATE")
+                        } else if false {
+                            r::ok(cons(hs, (&hs[1184..1216] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                let __xar_m = shares_r;
+                if false {
+                    wipe_slot_bag_bang(bag0);
+                    acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, "ERR_STATE")
+                } else if false {
+                    let hl = tc::tls_cipher_hash_len(cipher);
+                    let ch2_msg = build_client_hello_opts(ch_rand, head(sp), tail(sp), sansiocfg_kex_policy(cfg), sansiocfg_sni(cfg), sansiocfg_alpn(cfg), grp, parsedhrr_cookie(ph));
+                    let ch2_rec = sansio_build_record(22, 3, ch2_msg);
+                    if (out_cap < ch2_rec.len()) {
+                        acr_tls_sansio_core::SansIoStep::SansStepRetry(ctx, "ERR_SIZE")
+                    } else {
+                        let mh_msg = hs_msg(254, tc::tls_hash(hl, hsstate_transcript(hs)));
+                        let tr_hrr = concat(mh_msg, concat(sh_msg, ch2_msg));
+                        let hrr_pin = (al_wrap((cipher << 16)) | grp);
+                        let hs1 = make_hsstate(
+                            sansio_stage_hrr_sent(),
+                            None,
+                            hrr_pin,
+                            hsstate_wrapped_sec(hs),
+                            tr_hrr,
+                            "",
+                            "",
+                            None,
+                            "",
+                            ""
+                        );
+                        let ctx1 = make_sansiocorectx(
+                            cid,
+                            0,
+                            0,
+                            0,
+                            cipher_to_aead_limit(cipher),
+                            cipher_to_suite_id(cipher),
+                            None,
+                            eph_slot,
+                            encode_hs_blob(bag0, hs1)
+                        );
+                        acr_tls_sansio_core::SansIoStep::SansStepOk(
+                            ctx1,
+                            ch2_rec,
+                            acr_tls_sansio_core::SansIoAppEv::SansEvNone
+                        )
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Process a plaintext ServerHello (or HelloRetryRequest) record (type 22) in stage CH_SENT or HRR_SENT.
+    // local
+    fn step_server_hello(ctx: SansIoCoreCtx, cfg: SansIoCfg, bag0: SlotBag, hs: HsState, rec: String, out_cap: i64) -> SansIoStep {
         let cid = sansiocorectx_ctx_id(ctx);
         let eph_slot = slotbag_s0(bag0);
         let fail_bang = (|code: String| -> SansIoStep {
@@ -1659,88 +1893,100 @@ pub mod acr_tls_sansio_core {
             fail_bang("ERR_NET_PROTO")
         } else {
             let sh_msg = (&rec[5..rec.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            let psh = parse_server_hello(sh_msg, sansiocfg_kex_policy(cfg));
-            if psh.is_none() {
-                fail_bang("ERR_NET_PROTO")
+            if ((sh_msg.len() >= 38) &&
+                ((&sh_msg[6..38] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == hrr_magic_random())) {
+                step_hrr(ctx, cfg, bag0, hs, sh_msg, out_cap)
             } else {
-                let seed_opt = secret_slot_aead_open(3, eph_slot, eph_wrap_nonce(), eph_wrap_aad(), hsstate_wrapped_sec(hs));
-                secret_slot_wipe_bang(eph_slot);
-                if (seed_opt.is_none() || (!(seed_opt.len() == 32))) {
-                    acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, "ERR_STATE")
+                let psh = parse_server_hello(sh_msg, sansiocfg_kex_policy(cfg));
+                if (psh.is_none() ||
+                    ((hsstate_stage(hs) == sansio_stage_hrr_sent()) &&
+                        al_truthy(&({
+                            let hc = (hsstate_hs_rx_seq(hs) >> 16);
+                            let hg = (hsstate_hs_rx_seq(hs) & 65535);
+                            ((!(parsedsh_cipher(psh) == hc)) || ((hg > 0) && (!(parsedsh_group(psh) == hg))))
+                        })))) {
+                    fail_bang("ERR_NET_PROTO")
                 } else {
-                    let __xar_m = compute_kex_shared(seed_opt, parsedsh_group(psh), parsedsh_share(psh));
-                    if false {
-                        acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, "ERR_NET_PROTO")
-                    } else if false {
-                        let cipher = parsedsh_cipher(psh);
-                        let ctag = cipher_to_ctag(cipher);
-                        let hl = tc::tls_cipher_hash_len(cipher);
-                        let halg = cipher_to_halg(cipher);
-                        let kl = (if (cipher == sansio_cs_aes128_gcm()) { 16 } else { 32 });
-                        let tr1 = concat(hsstate_transcript(hs), sh_msg);
-                        let slots_and_wrap = {
-                            let th_sh = tc::tls_hash(hl, tr1);
-                            let empty_h = tc::tls_hash(hl, "");
-                            let z = tc::zero_bytes(hl);
-                            let early = tc::hkdf_extract_h(hl, z, z);
-                            let d_early = tc::hkdf_expand_label_h(hl, early, "derived", empty_h, hl);
-                            let hs_sec = tc::hkdf_extract_h(hl, d_early, shared);
-                            let c_hs = tc::hkdf_expand_label_h(hl, hs_sec, "c hs traffic", th_sh, hl);
-                            let s_hs = tc::hkdf_expand_label_h(hl, hs_sec, "s hs traffic", th_sh, hl);
-                            let d_hs = tc::hkdf_expand_label_h(hl, hs_sec, "derived", empty_h, hl);
-                            let master = tc::hkdf_extract_h(hl, d_hs, z);
-                            let cf_wrap_k = tc::hkdf_expand_label_h(hl, c_hs, "alien cf wrap", "", 32);
-                            let s_master = secret_slot_from_bytes(master);
-                            let s_cfw = secret_slot_from_bytes(cf_wrap_k);
-                            let s_shs = secret_slot_from_bytes(s_hs);
-                            let s_shk = if (s_shs > 0) {
-                                secret_slot_hkdf_expand(halg, s_shs, sansio_hkdf_label(kl, "key", ""), kl)
-                            } else {
-                                0
-                            };
-                            let wchs = if (s_cfw > 0) {
-                                secret_slot_aead_seal(3, s_cfw, cf_wrap_nonce(), cf_wrap_aad(), c_hs)
-                            } else {
-                                ""
-                            };
-                            cons(make_slotbag(ctag, s_master, s_cfw, s_shs, s_shk), wchs)
-                        };
-                        let bag1 = head(slots_and_wrap);
-                        let wrapped_chs = tail(slots_and_wrap);
-                        if ((slotbag_s0(bag1) <= 0) ||
-                            (slotbag_s1(bag1) <= 0) ||
-                            (slotbag_s2(bag1) <= 0) ||
-                            (slotbag_s3(bag1) <= 0) ||
-                            (!(wrapped_chs.len() == al_wrap((hl + 16))))) {
-                            wipe_slot_bag_bang(bag1);
-                            acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, "ERR_STATE")
-                        } else {
-                            let hs1 = make_hsstate(
-                                sansio_stage_sh_done(),
-                                (parsedsh_group(psh) == grp_x25519_mlkem768()),
-                                0,
-                                wrapped_chs,
-                                tr1,
-                                "",
-                                "",
-                                None,
-                                ""
-                            );
-                            let ctx1 = make_sansiocorectx(
-                                cid,
-                                0,
-                                0,
-                                0,
-                                cipher_to_aead_limit(cipher),
-                                cipher_to_suite_id(cipher),
-                                None,
-                                slotbag_s3(bag1),
-                                encode_hs_blob(bag1, hs1)
-                            );
-                            acr_tls_sansio_core::SansIoStep::SansStepOk(ctx1, "", acr_tls_sansio_core::SansIoAppEv::SansEvNone)
-                        }
+                    let seed_opt = secret_slot_aead_open(3, eph_slot, eph_wrap_nonce(), eph_wrap_aad(), hsstate_wrapped_sec(hs));
+                    secret_slot_wipe_bang(eph_slot);
+                    if (seed_opt.is_none() || (!(seed_opt.len() == 32))) {
+                        acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, "ERR_STATE")
                     } else {
-                        None
+                        let __xar_m = compute_kex_shared(seed_opt, parsedsh_group(psh), parsedsh_share(psh));
+                        if false {
+                            acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, "ERR_NET_PROTO")
+                        } else if false {
+                            let cipher = parsedsh_cipher(psh);
+                            let ctag = cipher_to_ctag(cipher);
+                            let hl = tc::tls_cipher_hash_len(cipher);
+                            let halg = cipher_to_halg(cipher);
+                            let kl = (if (cipher == sansio_cs_aes128_gcm()) { 16 } else { 32 });
+                            let tr1 = concat(hsstate_transcript(hs), sh_msg);
+                            let slots_and_wrap = {
+                                let th_sh = tc::tls_hash(hl, tr1);
+                                let empty_h = tc::tls_hash(hl, "");
+                                let z = tc::zero_bytes(hl);
+                                let early = tc::hkdf_extract_h(hl, z, z);
+                                let d_early = tc::hkdf_expand_label_h(hl, early, "derived", empty_h, hl);
+                                let hs_sec = tc::hkdf_extract_h(hl, d_early, shared);
+                                let c_hs = tc::hkdf_expand_label_h(hl, hs_sec, "c hs traffic", th_sh, hl);
+                                let s_hs = tc::hkdf_expand_label_h(hl, hs_sec, "s hs traffic", th_sh, hl);
+                                let d_hs = tc::hkdf_expand_label_h(hl, hs_sec, "derived", empty_h, hl);
+                                let master = tc::hkdf_extract_h(hl, d_hs, z);
+                                let cf_wrap_k = tc::hkdf_expand_label_h(hl, c_hs, "alien cf wrap", "", 32);
+                                let s_master = secret_slot_from_bytes(master);
+                                let s_cfw = secret_slot_from_bytes(cf_wrap_k);
+                                let s_shs = secret_slot_from_bytes(s_hs);
+                                let s_shk = if (s_shs > 0) {
+                                    secret_slot_hkdf_expand(halg, s_shs, sansio_hkdf_label(kl, "key", ""), kl)
+                                } else {
+                                    0
+                                };
+                                let wchs = if (s_cfw > 0) {
+                                    secret_slot_aead_seal(3, s_cfw, cf_wrap_nonce(), cf_wrap_aad(), c_hs)
+                                } else {
+                                    ""
+                                };
+                                cons(make_slotbag(ctag, s_master, s_cfw, s_shs, s_shk), wchs)
+                            };
+                            let bag1 = head(slots_and_wrap);
+                            let wrapped_chs = tail(slots_and_wrap);
+                            if ((slotbag_s0(bag1) <= 0) ||
+                                (slotbag_s1(bag1) <= 0) ||
+                                (slotbag_s2(bag1) <= 0) ||
+                                (slotbag_s3(bag1) <= 0) ||
+                                (!(wrapped_chs.len() == al_wrap((hl + 16))))) {
+                                wipe_slot_bag_bang(bag1);
+                                acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, "ERR_STATE")
+                            } else {
+                                let hs1 = make_hsstate(
+                                    sansio_stage_sh_done(),
+                                    (parsedsh_group(psh) == grp_x25519_mlkem768()),
+                                    0,
+                                    wrapped_chs,
+                                    tr1,
+                                    "",
+                                    "",
+                                    None,
+                                    "",
+                                    ""
+                                );
+                                let ctx1 = make_sansiocorectx(
+                                    cid,
+                                    0,
+                                    0,
+                                    0,
+                                    cipher_to_aead_limit(cipher),
+                                    cipher_to_suite_id(cipher),
+                                    None,
+                                    slotbag_s3(bag1),
+                                    encode_hs_blob(bag1, hs1)
+                                );
+                                acr_tls_sansio_core::SansIoStep::SansStepOk(ctx1, "", acr_tls_sansio_core::SansIoAppEv::SansEvNone)
+                            }
+                        } else {
+                            None
+                        }
                     }
                 }
             }
@@ -1764,37 +2010,98 @@ pub mod acr_tls_sansio_core {
         }
     }
 
-    /// Build encrypted Client Finished record (type 23) from unwrapped c_hs_traffic and th_sf.
+    /// Build encrypted Client flight record (optional mTLS Certificate + CertificateVerify, plus Client Finished).
     // local
-    fn build_client_finished_rec(cipher: i64, c_hs: String, th_sf: String) -> Option<String> {
-        let hl = tc::tls_cipher_hash_len(cipher);
-        let fk = tc::hkdf_expand_label_h(hl, c_hs, "finished", "", hl);
-        let vd = tc::tls_hmac(hl, fk, th_sf);
-        let fin_msg = hs_msg(20, vd);
-        let inner = concat(fin_msg, bytes_byte(22));
-        let ckey_sl = pqc::tls_slot_from_key(tc::tls_traffic_key(cipher, c_hs));
-        let civ = tc::tls_traffic_iv(cipher, c_hs);
-        let hdr = sansio_build_record(23, 3, tc::zero_bytes(0));
-        let aad = concat((&hdr[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */), tc::bytes_u16_be(al_wrap((inner.len() + 16))));
-        if ((ckey_sl <= 0) || (!(civ.len() == 12))) {
-            if (ckey_sl > 0) {
-                secret_slot_wipe_bang(ckey_sl);
-            }
+    fn build_client_flight_rec(cipher: i64, c_hs: String, tr_sf: String, cr_ctx: String, cred: Option<SansIoClientCred>) -> Option<String> {
+        if ((!cred.is_none()) &&
+            ((sansioclientcred_cert_der(cred).len() <= 0) ||
+                (!(sansioclientcred_ed25519_seed(cred).len() == 32)))) {
             None
         } else {
-            let ct = pqc::tls_slot_seal(cipher, ckey_sl, sansio_tls_nonce(civ, 0), aad, inner);
-            let _w = secret_slot_wipe_bang(ckey_sl);
-            if (!(ct.len() == al_wrap((inner.len() + 16)))) {
+            let hl = tc::tls_cipher_hash_len(cipher);
+            let mtls_p = (cr_ctx.len() > 0);
+            let raw_ctx = if al_truthy(&(mtls_p)) {
+                (&cr_ctx[1..cr_ctx.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            } else {
+                ""
+            };
+            let cc_msg = if (!al_truthy(&(mtls_p))) {
+                ""
+            } else {
+                {
+                    let entries = if cred.is_none() {
+                        ""
+                    } else {
+                        {
+                            let d = sansioclientcred_cert_der(cred);
+                            let sb: Strbuf = strbuf_new(al_wrap((5 + d.len()))); // !unique
+                            let sb_2: Strbuf = push_u24_be(sb, d.len()); // !unique
+                            let sb_3: Strbuf = strbuf_push_str_bang(sb_2, d); // !unique
+                            let sb_4: Strbuf = push_u16_be(sb_3, 0); // !unique
+                            strbuf_to_str(sb_4)
+                        }
+                    };
+                    let sb: Strbuf = strbuf_new(al_wrap((4 + al_wrap((raw_ctx.len() + entries.len()))))); // !unique
+                    let sb_2: Strbuf = strbuf_push_byte_bang(sb, raw_ctx.len()); // !unique
+                    let sb_3: Strbuf = strbuf_push_str_bang(sb_2, raw_ctx); // !unique
+                    let sb_4: Strbuf = push_u24_be(sb_3, entries.len()); // !unique
+                    let sb_5: Strbuf = strbuf_push_str_bang(sb_4, entries); // !unique
+                    hs_msg(11, strbuf_to_str(sb_5))
+                }
+            };
+            let tr_cc = concat(tr_sf, cc_msg);
+            let ccv_msg = if ((!al_truthy(&(mtls_p))) || cred.is_none()) {
+                ""
+            } else {
+                {
+                    let cv_in = concat("                                                                ", "TLS 1.3, client CertificateVerify", bytes_byte(0), tc::tls_hash(hl, tr_cc));
+                    let __xar_m = c::ed25519_sign(sansioclientcred_ed25519_seed(cred), cv_in);
+                    if false {
+                        "ERR"
+                    } else if false {
+                        let sb: Strbuf = strbuf_new(al_wrap((4 + sig.len()))); // !unique
+                        let sb_2: Strbuf = push_u16_be(sb, 2055); // !unique
+                        let sb_3: Strbuf = push_u16_be(sb_2, sig.len()); // !unique
+                        let sb_4: Strbuf = strbuf_push_str_bang(sb_3, sig); // !unique
+                        hs_msg(15, strbuf_to_str(sb_4))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if (ccv_msg == "ERR") {
                 None
             } else {
-                concat(aad, ct)
+                let tr_fin = concat(tr_cc, ccv_msg);
+                let fk = tc::hkdf_expand_label_h(hl, c_hs, "finished", "", hl);
+                let vd = tc::tls_hmac(hl, fk, tc::tls_hash(hl, tr_fin));
+                let flight = concat(cc_msg, concat(ccv_msg, hs_msg(20, vd)));
+                let inner = concat(flight, bytes_byte(22));
+                let ckey_sl = pqc::tls_slot_from_key(tc::tls_traffic_key(cipher, c_hs));
+                let civ = tc::tls_traffic_iv(cipher, c_hs);
+                let hdr = sansio_build_record(23, 3, tc::zero_bytes(0));
+                let aad = concat((&hdr[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */), tc::bytes_u16_be(al_wrap((inner.len() + 16))));
+                if ((ckey_sl <= 0) || (!(civ.len() == 12)) || (flight.len() > max_plaintext())) {
+                    if (ckey_sl > 0) {
+                        secret_slot_wipe_bang(ckey_sl);
+                    }
+                    None
+                } else {
+                    let ct = pqc::tls_slot_seal(cipher, ckey_sl, sansio_tls_nonce(civ, 0), aad, inner);
+                    let _w = secret_slot_wipe_bang(ckey_sl);
+                    if (!(ct.len() == al_wrap((inner.len() + 16)))) {
+                        None
+                    } else {
+                        concat(aad, ct)
+                    }
+                }
             }
         }
     }
 
-    /// Complete handshake at Server Finished: verify MAC & identity, derive app SecretSlots, build Client Finished.
+    /// Complete handshake at Server Finished: verify MAC & identity, derive app SecretSlots, build Client flight.
     // local
-    fn finish_handshake(ctx: SansIoCoreCtx, cfg: SansIoCfg, bag0: SlotBag, hs: HsState, fin_msg: String, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> SansIoStep {
+    fn finish_handshake(ctx: SansIoCoreCtx, cfg: SansIoCfg, cred: Option<SansIoClientCred>, bag0: SlotBag, hs: HsState, fin_msg: String, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> SansIoStep {
         let cid = sansiocorectx_ctx_id(ctx);
         let s_master = slotbag_s0(bag0);
         let s_cfw = slotbag_s1(bag0);
@@ -1803,7 +2110,6 @@ pub mod acr_tls_sansio_core {
         let cipher = ctag_to_cipher(ctag);
         let hl = tc::tls_cipher_hash_len(cipher);
         let halg = cipher_to_halg(cipher);
-        let kl = (if (cipher == sansio_cs_aes128_gcm()) { 16 } else { 32 });
         let fail_bang = (|code: String| -> SansIoStep {
             wipe_slot_bag_bang(bag0);
             acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, code)
@@ -1822,7 +2128,13 @@ pub mod acr_tls_sansio_core {
                 if false {
                     fail_bang(e)
                 } else if false {
-                    let need_out = al_wrap((26 + hl));
+                    let cr_ctx = hsstate_cr_ctx(hs);
+                    let extra = if (cr_ctx.len() == 0) {
+                        0
+                    } else {
+                        al_wrap((16 + al_wrap((cr_ctx.len() + (if cred.is_none() { 0 } else { al_wrap((76 + sansioclientcred_cert_der(cred).len())) })))))
+                    };
+                    let need_out = al_wrap((al_wrap((26 + hl)) + extra));
                     if (out_cap < need_out) {
                         acr_tls_sansio_core::SansIoStep::SansStepRetry(ctx, "ERR_SIZE")
                     } else {
@@ -1830,7 +2142,7 @@ pub mod acr_tls_sansio_core {
                         let th_sf = tc::tls_hash(hl, tr_sf);
                         let chs_opt = secret_slot_aead_open(3, s_cfw, cf_wrap_nonce(), cf_wrap_aad(), hsstate_wrapped_sec(hs));
                         let cfin_rec = if ((!chs_opt.is_none()) && (chs_opt.len() == hl)) {
-                            build_client_finished_rec(cipher, chs_opt, th_sf)
+                            build_client_flight_rec(cipher, chs_opt, tr_sf, cr_ctx, cred)
                         } else {
                             None
                         };
@@ -1871,9 +2183,9 @@ pub mod acr_tls_sansio_core {
         }
     }
 
-    /// Consume one complete 4-byte-framed encrypted handshake message in strict RFC 8446 order.
+    /// Consume one complete 4-byte-framed encrypted handshake message in strict RFC 8446 order (incl. optional CR).
     // local
-    fn apply_enc_hs_msg(ctx: SansIoCoreCtx, cfg: SansIoCfg, bag0: SlotBag, hs: HsState, msg: String, rest_frag: String, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> r::Result<(HsState, r::Option<SansIoStep>), String> {
+    fn apply_enc_hs_msg(ctx: SansIoCoreCtx, cfg: SansIoCfg, cred: Option<SansIoClientCred>, bag0: SlotBag, hs: HsState, msg: String, rest_frag: String, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> r::Result<(HsState, r::Option<SansIoStep>), String> {
         let stage = hsstate_stage(hs);
         let typ = al_at(msg, 0);
         let tr0 = hsstate_transcript(hs);
@@ -1896,13 +2208,37 @@ pub mod acr_tls_sansio_core {
                             rest_frag,
                             alpn,
                             None,
+                            "",
                             ""
                         ),
                         r::none()
                     )
                 )
             }
-        } else if ((stage == sansio_stage_ee_done()) && (typ == 11)) {
+        } else if ((stage == sansio_stage_ee_done()) && (typ == 13)) {
+            let cr = parse_cert_req(msg);
+            if (cr.is_none() || ((!cred.is_none()) && (!al_truthy(&(tail(cr)))))) {
+                r::err("ERR_NET_PROTO")
+            } else {
+                r::ok(
+                    cons(
+                        make_hsstate(
+                            sansio_stage_cr_done(),
+                            hsstate_kex_hybrid(hs),
+                            hsstate_hs_rx_seq(hs),
+                            hsstate_wrapped_sec(hs),
+                            tr1,
+                            rest_frag,
+                            hsstate_alpn(hs),
+                            None,
+                            "",
+                            concat("1", head(cr))
+                        ),
+                        r::none()
+                    )
+                )
+            }
+        } else if (((stage == sansio_stage_ee_done()) || (stage == sansio_stage_cr_done())) && (typ == 11)) {
             let ders = parse_cert_msg(msg);
             if ders.is_none() {
                 r::err("ERR_NET_PROTO")
@@ -1918,7 +2254,8 @@ pub mod acr_tls_sansio_core {
                             rest_frag,
                             hsstate_alpn(hs),
                             ders,
-                            ""
+                            "",
+                            hsstate_cr_ctx(hs)
                         ),
                         r::none()
                     )
@@ -1951,7 +2288,8 @@ pub mod acr_tls_sansio_core {
                                     rest_frag,
                                     hsstate_alpn(hs),
                                     ders,
-                                    spki_canonical_bytes(pub_)
+                                    spki_canonical_bytes(pub_),
+                                    hsstate_cr_ctx(hs)
                                 ),
                                 r::none()
                             )
@@ -1965,7 +2303,7 @@ pub mod acr_tls_sansio_core {
             if (rest_frag.len() > 0) {
                 r::err("ERR_NET_PROTO")
             } else {
-                r::ok(cons(hs, r::some(finish_handshake(ctx, cfg, bag0, hs, msg, tq, lo_ms, hi_ms, out_cap))))
+                r::ok(cons(hs, r::some(finish_handshake(ctx, cfg, cred, bag0, hs, msg, tq, lo_ms, hi_ms, out_cap))))
             }
         } else {
             r::err("ERR_NET_PROTO")
@@ -1974,7 +2312,7 @@ pub mod acr_tls_sansio_core {
 
     /// Drain all complete 4-byte-framed handshake messages currently buffered in hs.frag-buf.
     // local
-    fn drain_enc_hs_msgs(ctx: SansIoCoreCtx, cfg: SansIoCfg, bag0: SlotBag, hs: HsState, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> SansIoStep {
+    fn drain_enc_hs_msgs(ctx: SansIoCoreCtx, cfg: SansIoCfg, cred: Option<SansIoClientCred>, bag0: SlotBag, hs: HsState, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> SansIoStep {
         let fb = hsstate_frag_buf(hs);
         let fl = fb.len();
         let cid = sansiocorectx_ctx_id(ctx);
@@ -2013,7 +2351,7 @@ pub mod acr_tls_sansio_core {
             } else {
                 let msg = (&fb[0..mlen] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
                 let rest = (&fb[mlen..fl] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let __xar_m = apply_enc_hs_msg(ctx, cfg, bag0, hs, msg, rest, tq, lo_ms, hi_ms, out_cap);
+                let __xar_m = apply_enc_hs_msg(ctx, cfg, cred, bag0, hs, msg, rest, tq, lo_ms, hi_ms, out_cap);
                 if false {
                     wipe_slot_bag_bang(bag0);
                     acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, e)
@@ -2022,7 +2360,7 @@ pub mod acr_tls_sansio_core {
                     if false {
                         done
                     } else if false {
-                        drain_enc_hs_msgs(ctx, cfg, bag0, head(pr), tq, lo_ms, hi_ms, out_cap)
+                        drain_enc_hs_msgs(ctx, cfg, cred, bag0, head(pr), tq, lo_ms, hi_ms, out_cap)
                     } else {
                         None
                     }
@@ -2035,7 +2373,7 @@ pub mod acr_tls_sansio_core {
 
     /// Decrypt one encrypted server handshake record (type 23) and feed its inner HS bytes to the reassembler.
     // local
-    fn step_enc_hs_record(ctx: SansIoCoreCtx, cfg: SansIoCfg, bag0: SlotBag, hs: HsState, rec: String, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> SansIoStep {
+    fn step_enc_hs_record(ctx: SansIoCoreCtx, cfg: SansIoCfg, cred: Option<SansIoClientCred>, bag0: SlotBag, hs: HsState, rec: String, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> SansIoStep {
         let cid = sansiocorectx_ctx_id(ctx);
         let ctag = slotbag_ctag(bag0);
         let cipher = ctag_to_cipher(ctag);
@@ -2092,9 +2430,10 @@ pub mod acr_tls_sansio_core {
                         concat(hsstate_frag_buf(hs), tail(sp)),
                         hsstate_alpn(hs),
                         hsstate_cert_ders(hs),
-                        hsstate_cv_pubkey(hs)
+                        hsstate_cv_pubkey(hs),
+                        hsstate_cr_ctx(hs)
                     );
-                    drain_enc_hs_msgs(ctx, cfg, bag0, hs1, tq, lo_ms, hi_ms, out_cap)
+                    drain_enc_hs_msgs(ctx, cfg, cred, bag0, hs1, tq, lo_ms, hi_ms, out_cap)
                 }
             }
         }
@@ -2102,7 +2441,7 @@ pub mod acr_tls_sansio_core {
 
     /// Process one 5-byte-framed wire record during handshake (ignoring middlebox CCS type 20).
     // local
-    fn step_single_hs_rec(ctx: SansIoCoreCtx, cfg: SansIoCfg, rec: String, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> SansIoStep {
+    fn step_single_hs_rec(ctx: SansIoCoreCtx, cfg: SansIoCfg, cred: Option<SansIoClientCred>, rec: String, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> SansIoStep {
         let cid = sansiocorectx_ctx_id(ctx);
         if (al_truthy(&(sansiocorectx_wiped(ctx))) ||
             (sansiocorectx_epoch(ctx) > 0) ||
@@ -2125,23 +2464,46 @@ pub mod acr_tls_sansio_core {
             } else {
                 let bag0 = head(dec);
                 let hs = tail(dec);
-                if (hsstate_stage(hs) == sansio_stage_ch_sent()) {
-                    step_server_hello(ctx, cfg, bag0, hs, rec)
+                if ((hsstate_stage(hs) == sansio_stage_ch_sent()) ||
+                    (hsstate_stage(hs) == sansio_stage_hrr_sent())) {
+                    step_server_hello(ctx, cfg, bag0, hs, rec, out_cap)
                 } else {
-                    step_enc_hs_record(ctx, cfg, bag0, hs, rec, tq, lo_ms, hi_ms, out_cap)
+                    step_enc_hs_record(ctx, cfg, cred, bag0, hs, rec, tq, lo_ms, hi_ms, out_cap)
                 }
             }
         }
     }
 
-    /// Loop over one or more concatenated 5-byte-framed handshake records (supports single-record wire
-    /// feeding AND concatenated multi-record flights such as tls-sans-io-port-self-test-p).
+    /// True iff rec is the 6-byte RFC 8446 Section D.4 middlebox ChangeCipherSpec dummy record.
     // local
-    fn on_hs_records_loop(ctx: SansIoCoreCtx, cfg: SansIoCfg, buf: String, off: i64, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> SansIoStep {
+    fn ccs_record_p(rec: String) -> bool {
+        (
+            (rec.len() == 6) &&
+            (
+                (al_at(rec, 0) == 20) &&
+                (
+                    (al_at(rec, 1) == 3) &&
+                    (
+                        (al_at(rec, 2) == 3) &&
+                        ((al_at(rec, 3) == 0) && ((al_at(rec, 4) == 1) && (al_at(rec, 5) == 1)))
+                    )
+                )
+            )
+        )
+    }
+
+    /// Loop over one or more concatenated 5-byte-framed handshake records; after HRR emits ClientHello2,
+    /// only trailing middlebox CCS records are tolerated (any other trailing record fails closed).
+    // local
+    fn on_hs_records_loop(ctx: SansIoCoreCtx, cfg: SansIoCfg, cred: Option<SansIoClientCred>, buf: String, off: i64, out_acc: String, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> SansIoStep {
         let n = buf.len();
         let cid = sansiocorectx_ctx_id(ctx);
         if (off == n) {
-            acr_tls_sansio_core::SansIoStep::SansStepOk(ctx, "", acr_tls_sansio_core::SansIoAppEv::SansEvNone)
+            acr_tls_sansio_core::SansIoStep::SansStepOk(
+                ctx,
+                out_acc,
+                acr_tls_sansio_core::SansIoAppEv::SansEvNone
+            )
         } else if (al_wrap((off + 5)) > n) {
             sansio_wipe_ctx_slots_bang(ctx);
             acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, "ERR_NET_PROTO")
@@ -2153,46 +2515,62 @@ pub mod acr_tls_sansio_core {
                 acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, "ERR_NET_PROTO")
             } else {
                 let rec = (&buf[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                match step_single_hs_rec(ctx, cfg, rec, tq, lo_ms, hi_ms, out_cap) {
-                    acr_tls_sansio_core::SansIoStep::SansStepOk(ctx1, _, _) => {
-                        if (end == n) {
-                            acr_tls_sansio_core::SansIoStep::SansStepOk(ctx1, "", acr_tls_sansio_core::SansIoAppEv::SansEvNone)
-                        } else {
-                            on_hs_records_loop(ctx1, cfg, buf, end, tq, lo_ms, hi_ms, out_cap)
+                if ((out_acc.len() > 0) && (!al_truthy(&(ccs_record_p(rec))))) {
+                    sansio_wipe_ctx_slots_bang(ctx);
+                    acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, "ERR_NET_PROTO")
+                } else {
+                    match step_single_hs_rec(ctx, cfg, cred, rec, tq, lo_ms, hi_ms, out_cap) {
+                        acr_tls_sansio_core::SansIoStep::SansStepOk(ctx1, out1, _) => {
+                            let acc1 = (if (out1.len() == 0) { out_acc } else { concat(out_acc, out1) });
+                            if (end == n) {
+                                acr_tls_sansio_core::SansIoStep::SansStepOk(
+                                    ctx1,
+                                    acc1,
+                                    acr_tls_sansio_core::SansIoAppEv::SansEvNone
+                                )
+                            } else {
+                                on_hs_records_loop(ctx1, cfg, cred, buf, end, acc1, tq, lo_ms, hi_ms, out_cap)
+                            }
                         }
-                    }
-                    acr_tls_sansio_core::SansIoStep::SansStepDone(ctx_rdy, cfin, pinfo) => {
-                        if (end == n) {
-                            acr_tls_sansio_core::SansIoStep::SansStepDone(ctx_rdy, cfin, pinfo)
-                        } else {
-                            sansio_wipe_ctx_slots_bang(ctx_rdy);
-                            acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, "ERR_NET_PROTO")
+                        acr_tls_sansio_core::SansIoStep::SansStepDone(ctx_rdy, cfin, pinfo) => {
+                            if ((end == n) && (out_acc.len() == 0)) {
+                                acr_tls_sansio_core::SansIoStep::SansStepDone(ctx_rdy, cfin, pinfo)
+                            } else {
+                                sansio_wipe_ctx_slots_bang(ctx_rdy);
+                                acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, "ERR_NET_PROTO")
+                            }
                         }
-                    }
-                    acr_tls_sansio_core::SansIoStep::SansStepRetry(ctx_r, code) => {
-                        acr_tls_sansio_core::SansIoStep::SansStepRetry(ctx_r, code)
-                    }
-                    acr_tls_sansio_core::SansIoStep::SansStepFatal(fid, code) => {
-                        acr_tls_sansio_core::SansIoStep::SansStepFatal(fid, code)
+                        acr_tls_sansio_core::SansIoStep::SansStepRetry(ctx_r, code) => {
+                            acr_tls_sansio_core::SansIoStep::SansStepRetry(ctx_r, code)
+                        }
+                        acr_tls_sansio_core::SansIoStep::SansStepFatal(fid, code) => {
+                            acr_tls_sansio_core::SansIoStep::SansStepFatal(fid, code)
+                        }
                     }
                 }
             }
         }
     }
 
-    /// Advance the sans-I/O TLS 1.3 handshake by one record (or a concatenated multi-record flight).
-    pub fn sansio_on_hs_record(ctx: SansIoCoreCtx, cfg: SansIoCfg, rec_bytes: String, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> SansIoStep {
+    /// Advance the sans-I/O TLS 1.3 handshake with optional mTLS client credential (handles HRR and CertificateRequest).
+    pub fn sansio_on_hs_record_mtls(ctx: SansIoCoreCtx, cfg: SansIoCfg, cred: Option<SansIoClientCred>, rec_bytes: String, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> SansIoStep {
         if (rec_bytes.len() <= 0) {
             sansio_wipe_ctx_slots_bang(ctx);
             acr_tls_sansio_core::SansIoStep::SansStepFatal(sansiocorectx_ctx_id(ctx), "ERR_NET_PROTO")
         } else {
             let multi = ((rec_bytes.len() >= 5) && (al_wrap((5 + tc::u16_be_at(rec_bytes, 3))) < rec_bytes.len()));
-            if (al_truthy(&(multi)) && (out_cap < 80)) {
+            let min_cap = (if cred.is_none() { 352 } else { al_wrap((432 + sansioclientcred_cert_der(cred).len())) });
+            if (al_truthy(&(multi)) && (out_cap < min_cap)) {
                 acr_tls_sansio_core::SansIoStep::SansStepRetry(ctx, "ERR_SIZE")
             } else {
-                on_hs_records_loop(ctx, cfg, rec_bytes, 0, tq, lo_ms, hi_ms, out_cap)
+                on_hs_records_loop(ctx, cfg, cred, rec_bytes, 0, "", tq, lo_ms, hi_ms, out_cap)
             }
         }
+    }
+
+    /// Advance the sans-I/O TLS 1.3 handshake by one record (or a concatenated multi-record flight).
+    pub fn sansio_on_hs_record(ctx: SansIoCoreCtx, cfg: SansIoCfg, rec_bytes: String, tq: i64, lo_ms: i64, hi_ms: i64, out_cap: i64) -> SansIoStep {
+        sansio_on_hs_record_mtls(ctx, cfg, None, rec_bytes, tq, lo_ms, hi_ms, out_cap)
     }
 
     /// Validate one or more coalesced RFC 8446 Section 4.6.1 NewSessionTicket messages in body.
@@ -2230,39 +2608,42 @@ pub mod acr_tls_sansio_core {
         valid_nst_loop(body, 0, body.len(), 0)
     }
 
+    /// Wipe all live SecretSlots on ctx and return a terminal SansStepFatal with zero hot-path closure allocation.
+    // local
+    fn fail_step(ctx: SansIoCoreCtx, code: String) -> SansIoStep {
+        sansio_wipe_ctx_slots_bang(ctx);
+        acr_tls_sansio_core::SansIoStep::SansStepFatal(sansiocorectx_ctx_id(ctx), code)
+    }
+
     /// Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
-    /// Uses cached epoch RX key/IV/AES-GCM schedule; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
+    /// Uses cached epoch RX key/IV/AES-GCM schedule with zero-copy in-place RFC 8446 §5.4 padding strip inside
+    /// secret-slot-tls13-open; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
     pub fn sansio_open_app(ctx: SansIoCoreCtx, rec_bytes: String, out_cap: i64) -> SansIoStep {
         let cid = sansiocorectx_ctx_id(ctx);
         let pair_sl = sansiocorectx_slot_handle(ctx);
         let stag = ready_slot_stag(ctx);
-        let fail_bang = (|code: String| -> SansIoStep {
-            sansio_wipe_ctx_slots_bang(ctx);
-            acr_tls_sansio_core::SansIoStep::SansStepFatal(cid, code)
-        });
         if (stag <= 0) {
-            fail_bang("ERR_STATE")
+            fail_step(ctx, "ERR_STATE")
         } else if ((sansiocorectx_rx_seq(ctx) < 0) ||
             (sansiocorectx_rx_seq(ctx) >= sansiocorectx_aead_limit(ctx))) {
-            fail_bang("ERR_LIMIT")
+            fail_step(ctx, "ERR_LIMIT")
         } else if ((rec_bytes.len() < 22) ||
             (!(al_at(rec_bytes, 0) == 23)) ||
             (!(al_at(rec_bytes, 1) == 3)) ||
             (!(al_at(rec_bytes, 2) == 3)) ||
             (!(al_wrap((5 + tc::u16_be_at(rec_bytes, 3))) == rec_bytes.len())) ||
             (tc::u16_be_at(rec_bytes, 3) > max_ciphertext())) {
-            fail_bang("ERR_NET_PROTO")
+            fail_step(ctx, "ERR_NET_PROTO")
         } else {
-            let inner = secret_slot_tls13_open(stag, pair_sl, sansiocorectx_rx_seq(ctx), rec_bytes);
-            if inner.is_none() {
-                fail_bang("ERR_TLS_BAD_RECORD_MAC")
+            let sp = secret_slot_tls13_open(stag, pair_sl, sansiocorectx_rx_seq(ctx), rec_bytes);
+            if sp.is_none() {
+                fail_step(ctx, "ERR_TLS_BAD_RECORD_MAC")
             } else {
-                let sp = strip_inner(inner);
-                if sp.is_none() {
-                    fail_bang("ERR_NET_PROTO")
+                let ict = head(sp);
+                let body = tail(sp);
+                if (ict == 0) {
+                    fail_step(ctx, "ERR_NET_PROTO")
                 } else {
-                    let ict = head(sp);
-                    let body = tail(sp);
                     let ctx_next = make_sansiocorectx(
                         cid,
                         sansiocorectx_epoch(ctx),
@@ -2276,7 +2657,7 @@ pub mod acr_tls_sansio_core {
                     );
                     if (ict == 23) {
                         if (body.len() > max_plaintext()) {
-                            fail_bang("ERR_NET_PROTO")
+                            fail_step(ctx, "ERR_NET_PROTO")
                         } else if (body.len() > out_cap) {
                             acr_tls_sansio_core::SansIoStep::SansStepRetry(ctx, "ERR_SIZE")
                         } else {
@@ -2288,12 +2669,12 @@ pub mod acr_tls_sansio_core {
                         }
                     } else if (ict == 21) {
                         if (!(body.len() == 2)) {
-                            fail_bang("ERR_NET_PROTO")
+                            fail_step(ctx, "ERR_NET_PROTO")
                         } else {
                             let lvl = al_at(body, 0);
                             let desc = al_at(body, 1);
                             if (!((lvl == 1) || (lvl == 2))) {
-                                fail_bang("ERR_NET_PROTO")
+                                fail_step(ctx, "ERR_NET_PROTO")
                             } else if (desc == 0) {
                                 acr_tls_sansio_core::SansIoStep::SansStepOk(
                                     ctx_next,
@@ -2334,7 +2715,7 @@ pub mod acr_tls_sansio_core {
                             let new_pair = (if ((tx_sec > 0) && (nrx_sec > 0)) { secret_slot_concat(tx_sec, nrx_sec) } else { 0 });
                             let _w = pqc::tls_slot_wipe_all_bang(tx_sec, rx_sec, nrx_sec, 0);
                             if (new_pair <= 0) {
-                                fail_bang("ERR_STATE")
+                                fail_step(ctx, "ERR_STATE")
                             } else {
                                 secret_slot_wipe_bang(pair_sl);
                                 let ctx_ku = make_sansiocorectx(
@@ -2361,10 +2742,10 @@ pub mod acr_tls_sansio_core {
                                 acr_tls_sansio_core::SansIoAppEv::SansEvNone
                             )
                         } else {
-                            fail_bang("ERR_NET_PROTO")
+                            fail_step(ctx, "ERR_NET_PROTO")
                         }
                     } else {
-                        fail_bang("ERR_NET_PROTO")
+                        fail_step(ctx, "ERR_NET_PROTO")
                     }
                 }
             }

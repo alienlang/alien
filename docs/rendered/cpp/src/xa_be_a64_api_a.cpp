@@ -3415,14 +3415,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if (al_is_null(al_nth(int64_t{2}, sd))) {
     return funcs;
   } else {
-    const auto ok_m = xa_air_ipa_svnm_fixpoint(
-      al_nth(int64_t{2}, sd),
-      al_nth(int64_t{0}, sd),
-      al_nth(int64_t{1}, sd),
-      al_nth(int64_t{1}, sc),
-      al_nth(int64_t{2}, sc),
-      true
-    );
     const auto a64_m = xa_air_ipa_svnm_fixpoint(
       al_nth(int64_t{2}, sd),
       al_nth(int64_t{0}, sd),
@@ -3431,6 +3423,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_nth(int64_t{2}, sc),
       nullptr
     );
+    const auto ok0 = xa_air_ipa_svnm_fixpoint(
+      al_nth(int64_t{2}, sd),
+      al_nth(int64_t{0}, sd),
+      al_nth(int64_t{1}, sd),
+      al_nth(int64_t{1}, sc),
+      al_nth(int64_t{2}, sc),
+      true
+    );
+    const auto ok_m = xa_air_ipa_svnm_x64_clean(funcs, a64_m, ok0);
     if ((al_len(ok_m) == int64_t{0}) && (al_len(a64_m) == int64_t{0})) {
       return funcs;
     } else {

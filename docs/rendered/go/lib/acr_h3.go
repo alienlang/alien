@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 161 fns, 16 structs | 59 effectful]
+// [Alien pure view (go) | 162 fns, 16 structs | 59 effectful]
 // effects: spawn=9
 package acr_h3
 
@@ -233,6 +233,8 @@ func alNarrow[T any](x any) T {
 // import acr_quic_wire as qw
 
 // import acr_h3_qpack as qp
+
+// import http1_lex as h1x
 
 // import result as res
 
@@ -928,15 +930,24 @@ func hasWs(s string) bool {
 	return ((bytesFindByte(s, 0, 32) >= 0) || (bytesFindByte(s, 0, 9) >= 0))
 }
 
-// True when s is a well-formed :authority or host value (non-empty, no whitespace, userinfo or path/query/fragment).
+// True when s is a well-formed RFC 9114 Section 4.3.1 :authority or host value (non-empty host[:port]).
 // local
 func authorityOk(s string) bool {
-	return ((alLen(s) > 0) &&
-		(!alTruthy(hasWs(s))) &&
-		(bytesFindByte(s, 0, 64) < 0) &&
-		(bytesFindByte(s, 0, 47) < 0) &&
-		(bytesFindByte(s, 0, 63) < 0) &&
-		(bytesFindByte(s, 0, 35) < 0))
+	return ((alLen(s) > 0) && alTruthy(h1x.validHostValueP(s)))
+}
+
+// True when validated authority a carries an explicit ":port" suffix (RFC 9114 Section 4.4 CONNECT).
+// local
+func hasPortP(a string) bool {
+	n := alLen(a)
+	if (n == 0) {
+		return nil
+	} else if (alAt(a, 0) == 91) {
+		rb := bytesFindByte(a, 1, 93)
+		return ((rb > 1) && (alWrap((rb + 2)) < n) && (alAt(a, alWrap((rb + 1))) == 58))
+	} else {
+		return (bytesFindByte(a, 0, 58) > 0)
+	}
 }
 
 // True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers.
@@ -1019,8 +1030,8 @@ func connSpecific(n string, v string) bool {
 		(alEqual(n, "te") && (!(alEqual(v, "trailers")))))
 }
 
-// True when every pseudo-header is one of allowed and appears once, and no connection-specific
-// field is present (RFC 9114 Sections 4.2 and 4.3).
+// True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
+// and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
 // local
 func fieldsAllowed(fs []struct{ Head string; Tail string }, allowed []string, seen []string) bool {
 	if (fs == nil) {
@@ -1029,6 +1040,12 @@ func fieldsAllowed(fs []struct{ Head string; Tail string }, allowed []string, se
 		n := alHead(alHead(fs))
 		if alTruthy(connSpecific(n, alTail(alHead(fs)))) {
 			return nil
+		} else if alEqual(n, "te") {
+			if (!(member("te", seen) == nil)) {
+				return nil
+			} else {
+				return fieldsAllowed(alTail(fs), allowed, alCons("te", seen))
+			}
 		} else if alTruthy(pseudoP(n)) {
 			if ((member(n, allowed) == nil) || (!(member(n, seen) == nil))) {
 				return nil
@@ -1093,9 +1110,22 @@ func requestFieldsOk(fs []struct{ Head string; Tail string }) bool {
 		alTruthy(hostAuthorityOk(fs)) &&
 		alTruthy(func() any {
 			if alEqual(m, "CONNECT") {
-				return ((countField(fs, ":scheme", 0) == 0) &&
-					(countField(fs, ":path", 0) == 0) &&
-					(countField(fs, ":authority", 0) == 1))
+				return alAnd(
+					(countField(fs, ":scheme", 0) == 0),
+					func() any {
+						return alAnd(
+							(countField(fs, ":path", 0) == 0),
+							func() any {
+								return alAnd(
+									(countField(fs, ":authority", 0) == 1),
+									func() any {
+										return hasPortP(h3HeaderGet(fs, ":authority"))
+									},
+								)
+							},
+						)
+					},
+				)
 			} else {
 				return alAnd(schemeOk(sc), func() any { return pathOk(m, sc, p) })
 			}
@@ -1110,11 +1140,16 @@ func responseFieldsOk(fs []struct{ Head string; Tail string }) bool {
 		(countField(fs, ":status", 0) == 1))
 }
 
-// True when a decoded trailer section is well formed: valid names, no pseudo-headers and no
-// connection-specific fields (RFC 9114 Section 4.1).
+// True when a decoded trailer section is well formed: valid names, no pseudo-headers, no
+// connection-specific fields, and no forbidden framing/routing trailers (RFC 9114 Section 4.1, RFC 9110 Section 6.5.1).
 // local
 func trailersFieldsOk(fs *[]struct{ Head string; Tail string }) bool {
-	return ((!(fs == nil)) && alTruthy(fieldsValid(fs, nil)) && alTruthy(fieldsAllowed(fs, nil, nil)))
+	return ((!(fs == nil)) &&
+		alTruthy(fieldsValid(fs, nil)) &&
+		alTruthy(fieldsAllowed(fs, nil, nil)) &&
+		(countField(fs, "content-length", 0) == 0) &&
+		(countField(fs, "host", 0) == 0) &&
+		(countField(fs, "te", 0) == 0))
 }
 
 // Regular (non-pseudo) fields in order.

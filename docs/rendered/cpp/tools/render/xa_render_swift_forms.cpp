@@ -1849,7 +1849,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 
 /// Render a sequence of Alien body forms into Swift statements in return or void mode.
 [[nodiscard]] std::string xar_sw_render_stmts(auto stmts, std::string mode, int64_t lvl, auto env, auto stbl, auto acc) {
-  if (al_is_null(stmts)) {
+  if (!al_is_pair(stmts)) {
     return al_bytes_concat(al_reverse(al_cons(xar_sw_emit_pass(mode, lvl), acc)));
   } else {
     const auto cur = al_head(stmts);
@@ -2070,7 +2070,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 /// Format Swift `struct` field declarations (`let field: Type`) indented at `lvl`.
 // local
 [[nodiscard]] std::string xar_sw_struct_field_lines(auto fields, int64_t lvl, auto env, auto stbl, auto kw, auto tpset, auto acc) {
-  if (al_is_null(fields)) {
+  if (!al_is_pair(fields)) {
     return al_bytes_concat(al_reverse(acc));
   } else {
     const auto [fsym, has_ty, ty] = xar_split_typed_item(al_head(fields));
@@ -2150,7 +2150,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 /// Format the associated-value types of a Swift `enum` `case` declaration.
 // local
 [[nodiscard]] std::string xar_sw_enum_case_types(auto fields, auto env, auto stbl, auto kw, auto tpset, auto acc) {
-  if (al_is_null(fields)) {
+  if (!al_is_pair(fields)) {
     return al_string_join(al_reverse(acc), ", ");
   } else {
     const auto [_fs, has_ty, ty] = xar_split_typed_item(al_head(fields));

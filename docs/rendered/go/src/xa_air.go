@@ -1638,7 +1638,7 @@ func xaAirFactValidP(f any) any {
 		hd := alHead(f)
 		n := xaListLen(f)
 		if (alEqual(hd, "kind") && alEqual(n, 2)) {
-			return (stringp(nth(1, f)) && (!(xaAirKindInfo(nth(1, f)) == nil)))
+			return (stringp(nth(1, f)) && (alEqual(nth(1, f), "list") || (!(xaAirKindInfo(nth(1, f)) == nil))))
 		} else if (alEqual(hd, "tag") && alEqual(n, 2)) {
 			tg := nth(1, f)
 			return (numberp(tg) && (tg >= 0) && (tg <= 7))

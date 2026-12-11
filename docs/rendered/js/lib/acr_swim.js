@@ -226,10 +226,12 @@ function acr_swim__swimRelayCap() {
   return 64n;
 }
 
-/** DEAD records are retired once dead for 20x the configured suspicion timeout. */
+/** DEAD records are retired once dead for 20x the configured suspicion timeout, clamped against 61-bit overflow. */
 /** @param {AcrSwim__SwimConfig} cfg @returns {bigint} */
 function acr_swim__swimDeadRetentionNs(cfg) {
-  return al_wrap((al_wrap((20n * acr_swim__swimconfigSuspectTimeoutMs(cfg))) * 1000000n));
+  const ms0 = acr_swim__swimconfigSuspectTimeoutMs(cfg);
+  const ms = ((ms0 <= 0n) ? 0n : ((ms0 > 2882303761n) ? 2882303761n : ms0));
+  return al_wrap((al_wrap((20n * ms)) * 1000000n));
 }
 
 /** Return default SWIM protocol timings suitable for local and emulated clusters. */
@@ -402,11 +404,17 @@ function acr_swim__statusRank(st) {
   }
 }
 
-/** Convert milliseconds to nanoseconds. */
+/** Convert non-negative milliseconds to nanoseconds, clamped against 61-bit fixnum overflow. */
 // local
 /** @param {bigint} ms @returns {bigint} */
 function acr_swim__msToNs(ms) {
-  return al_wrap((ms * 1000000n));
+  if ((ms <= 0n)) {
+    return 0n;
+  } else if ((ms > 57646075230n)) {
+    return 57646075230000000n;
+  } else {
+    return al_wrap((ms * 1000000n));
+  }
 }
 
 /** Return the minimum of two fixnums. */

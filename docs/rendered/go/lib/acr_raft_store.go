@@ -388,7 +388,7 @@ func votersRem(vs []int64, id int64) []int64 {
 	}
 }
 
-// Parse a non-negative decimal node ID string, or -1 if malformed.
+// Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed.
 // local
 func parseNodeIdLoop(s string, i int64, n int64, acc int64) int64 {
 	if (i >= n) {
@@ -396,7 +396,12 @@ func parseNodeIdLoop(s string, i int64, n int64, acc int64) int64 {
 	} else {
 		c := alAt(s, i)
 		if ((c >= 48) && (c <= 57)) {
-			return parseNodeIdLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + alWrap((c - 48)))))
+			d := alWrap((c - 48))
+			if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+				return -1
+			} else {
+				return parseNodeIdLoop(s, alWrap((i + 1)), n, alWrap((alWrap((acc * 10)) + d)))
+			}
 		} else {
 			return -1
 		}
@@ -959,7 +964,24 @@ func applyWalBody(acc ReplayAcc, body string) *ReplayAcc {
 			if ((mr == nil) || (!(alAt(mr, 3) == n))) {
 				return nil
 			} else {
-				return makeReplayacc(alAt(mr, 0), alAt(mr, 1), alAt(mr, 2), replayaccLog(acc), replayaccLastIdx(acc))
+				nt := alAt(mr, 0)
+				nv := alAt(mr, 1)
+				nvs := alAt(mr, 2)
+				ct := replayaccTerm(acc)
+				cv := replayaccVotedFor(acc)
+				if (nt < ct) {
+					return acc
+				} else if (nt > ct) {
+					return makeReplayacc(nt, nv, nvs, replayaccLog(acc), replayaccLastIdx(acc))
+				} else {
+					return makeReplayacc(
+						ct,
+						func() any { if (cv == nil) { return nv }; return cv }(),
+						nvs,
+						replayaccLog(acc),
+						replayaccLastIdx(acc),
+					)
+				}
 			}
 		} else if (typ == 2) {
 			if (n < 5) {

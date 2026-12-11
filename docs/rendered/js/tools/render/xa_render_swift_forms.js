@@ -1251,7 +1251,7 @@ function xarSwRenderOneStmt(cur, mode, lvl, env, stbl, acc) {
 /** Render a sequence of Alien body forms into Swift statements in return or void mode. */
 /** @param {string} mode @param {bigint} lvl @returns {string} */
 function xarSwRenderStmts(stmts, mode, lvl, env, stbl, acc) {
-  if ((stmts === null)) {
+  if ((!pairp(stmts))) {
     return bytesConcat(reverse(cons(xarSwEmitPass(mode, lvl), acc)));
   } else {
     const cur = head(stmts);
@@ -1437,7 +1437,7 @@ function xarSwRenderDefunEnv(form, kindTag, lvl, inMod, env0, stbl) {
 // local
 /** @param {bigint} lvl @returns {string} */
 function xarSwStructFieldLines(fields, lvl, env, stbl, kw, tpset, acc) {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return bytesConcat(reverse(acc));
   } else {
     const [fsym, hasTy, ty] = xarSplitTypedItem(head(fields));
@@ -1500,7 +1500,7 @@ function xarSwDataRecursiveP(variants, tlow) {
 // local
 /** @returns {string} */
 function xarSwEnumCaseTypes(fields, env, stbl, kw, tpset, acc) {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return stringJoin(reverse(acc), ", ");
   } else {
     const [_fs, hasTy, ty] = xarSplitTypedItem(head(fields));

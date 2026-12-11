@@ -466,7 +466,7 @@ fn xar_kt_prim_vec_type(hn: String) -> String {
 
 /// Translate a list of Alien type expressions into Kotlin type strings.
 pub fn xar_kt_render_type_list(tys: Val, kw: Val, env: Val, stbl: Val, tpset: Val, acc: Val) -> Val {
-    if tys.is_none() {
+    if (!pairp(tys)) {
         reverse(acc)
     } else {
         xar_kt_render_type_list(tail(tys), kw, env, stbl, tpset, cons(xar_kt_render_type_tp(head(tys), kw, env, stbl, tpset), acc))
@@ -1081,7 +1081,7 @@ fn xar_kt_render_infix_arg(arg: Val, env: Val, stbl: Val) -> String {
 /// Render a list of infix operands in Kotlin with precedence-safe parenthesization.
 // local
 fn xar_kt_render_infix_args(xs: Val, env: Val, stbl: Val, acc: Val) -> Val {
-    if xs.is_none() {
+    if (!pairp(xs)) {
         reverse(acc)
     } else {
         xar_kt_render_infix_args(tail(xs), env, stbl, cons(xar_kt_render_infix_arg(head(xs), env, stbl), acc))

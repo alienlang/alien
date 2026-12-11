@@ -24,6 +24,8 @@ pub mod acr_grpc_stream {
 
     use acr_h2 as h2;
 
+    use acr_h2_conn as h2c;
+
     use acr_tls as tls;
 
     use acr_proto as pb;
@@ -1555,22 +1557,10 @@ pub mod acr_grpc_stream {
         }
     }
 
-    /// Parse HTTP response status and regular headers from decoded HPACK pairs.
+    /// True when stream id sid is invalid or still idle on this client connection (even or >= next-sid).
     // local
-    fn gc_parse_resp_hdrs(pairs: Vec<(String, String)>, status: i64, hdrs: HashMap<String, String>) -> (i64, HashMap<String, String>) {
-        if pairs.is_none() {
-            cons(status, hdrs)
-        } else {
-            let k = head(head(pairs));
-            let v = tail(head(pairs));
-            if (k == ":status") {
-                gc_parse_resp_hdrs(tail(pairs), gc::parse_digits(v, 0, v.len(), 0), hdrs)
-            } else if ((k.len() > 0) && (al_at(k, 0) == 58)) {
-                gc_parse_resp_hdrs(tail(pairs), status, hdrs)
-            } else {
-                gc_parse_resp_hdrs(tail(pairs), status, map_put(hdrs, k, v))
-            }
-        }
+    fn gc_idle_or_bad_sid_p(st: GcConn, sid: i64) -> bool {
+        ((sid <= 0) || (((sid & 1) == 0) || (sid >= gcconn_next_sid(st))))
     }
 
     /// Interpret terminal gRPC status from response headers or trailers.
@@ -1629,10 +1619,13 @@ pub mod acr_grpc_stream {
             } else {
                 let s = ss.get(sid);
                 if (!al_truthy(&(gcstream_headers_done(s)))) {
-                    let pr = gc_parse_resp_hdrs(pairs, 0, HashMap::new());
-                    let hst = head(pr);
-                    let hdrs = gc::md_decode(tail(pr));
-                    if ((hst >= 100) && (hst < 200)) {
+                    let ph = h2c::parse_header_block(pairs, 1);
+                    let perr = h2c::h2parsedheaders_err(ph);
+                    let hst = h2c::h2parsedheaders_status(ph);
+                    let hdrs = gc::md_decode(h2c::h2parsedheaders_headers(ph));
+                    if (!(perr == "")) {
+                        gc_complete_stream(gc_push(st1, h2::acr_h2_frame_rst_stream(sid, 1)), sid, 13, concat("malformed response headers: ", perr), HashMap::new())
+                    } else if ((hst >= 100) && (hst < 200)) {
                         if (al_truthy(&(es)) || (hst == 101)) {
                             gc_complete_stream(gc_push(st1, h2::acr_h2_frame_rst_stream(sid, 1)), sid, 13, "invalid informational response", HashMap::new())
                         } else if (gcstream_interim(s) >= 8) {
@@ -1650,19 +1643,24 @@ pub mod acr_grpc_stream {
                 } else if (!al_truthy(&(es))) {
                     gc_complete_stream(gc_push(st1, h2::acr_h2_frame_rst_stream(sid, 1)), sid, 13, "trailers without END_STREAM", HashMap::new())
                 } else {
-                    let pr = gc_parse_resp_hdrs(pairs, 0, HashMap::new());
-                    let trl = gc::md_decode(tail(pr));
-                    let fr = if al_truthy(&(grpc_input_pending_p(gcstream_in_buf(s)))) {
-                        cons(13, "truncated grpc response frame")
+                    let ph = h2c::parse_header_block(pairs, 2);
+                    let perr = h2c::h2parsedheaders_err(ph);
+                    if (!(perr == "")) {
+                        gc_complete_stream(gc_push(st1, h2::acr_h2_frame_rst_stream(sid, 1)), sid, 13, concat("malformed trailers: ", perr), HashMap::new())
                     } else {
-                        None
-                    };
-                    let st_msg = if (!fr.is_none()) {
-                        fr
-                    } else {
-                        gc_resolve_status(gcstream_http_status(s), gcstream_headers(s), trl, None)
-                    };
-                    gc_complete_stream(st1, sid, head(st_msg), tail(st_msg), trl)
+                        let trl = gc::md_decode(h2c::h2parsedheaders_headers(ph));
+                        let fr = if al_truthy(&(grpc_input_pending_p(gcstream_in_buf(s)))) {
+                            cons(13, "truncated grpc response frame")
+                        } else {
+                            None
+                        };
+                        let st_msg = if (!fr.is_none()) {
+                            fr
+                        } else {
+                            gc_resolve_status(gcstream_http_status(s), gcstream_headers(s), trl, None)
+                        };
+                        gc_complete_stream(st1, sid, head(st_msg), tail(st_msg), trl)
+                    }
                 }
             }
         } else {
@@ -1691,7 +1689,9 @@ pub mod acr_grpc_stream {
         let n = payload.len();
         let es = (!((flags & 1) == 0));
         let cwin = al_wrap((gcconn_conn_recv_win(st) - n));
-        if (cwin < 0) {
+        if al_truthy(&(gc_idle_or_bad_sid_p(st, sid))) {
+            gc_fatal(st, 1, "DATA on idle or invalid stream")
+        } else if (cwin < 0) {
             gc_fatal(st, 3, "connection receive window exceeded")
         } else {
             let st0 = gc_credit_conn(gcconn_with_conn_recv_win(st, cwin), n);
@@ -1828,6 +1828,8 @@ pub mod acr_grpc_stream {
             } else {
                 gc_drain(gc_put(st, sid, gcstream_with_send_win(s, nw)))
             }
+        } else if al_truthy(&(gc_idle_or_bad_sid_p(st, sid))) {
+            gc_fatal(st, 1, "WINDOW_UPDATE on idle or invalid stream")
         } else {
             st
         }
@@ -1871,17 +1873,25 @@ pub mod acr_grpc_stream {
         } else if (ftype == 0) {
             gc_on_data(st, frame)
         } else if (ftype == 1) {
-            let es = (!((flags & 1) == 0));
-            let eh = (!((flags & 4) == 0));
-            let block = gc::strip_headers(flags, payload);
-            if al_truthy(&(eh)) {
-                gc_finish_headers(st, sid, block, es)
+            if al_truthy(&(gc_idle_or_bad_sid_p(st, sid))) {
+                gc_fatal(st, 1, "HEADERS on idle or invalid stream")
             } else {
-                gcconn_with_cont_es(gcconn_with_cont_chunks(gcconn_with_cont_sid(st, sid), vec![block]), es)
+                let es = (!((flags & 1) == 0));
+                let eh = (!((flags & 4) == 0));
+                let block = gc::strip_headers(flags, payload);
+                if al_truthy(&(eh)) {
+                    gc_finish_headers(st, sid, block, es)
+                } else {
+                    gcconn_with_cont_es(gcconn_with_cont_chunks(gcconn_with_cont_sid(st, sid), vec![block]), es)
+                }
             }
         } else if (ftype == 3) {
-            let ecode = gc::rd_u32(payload, 0);
-            gc_complete_stream(st, sid, (if (ecode == 8) { 1 } else { (if (ecode == 7) { 14 } else { (if (ecode == 11) { 8 } else { 13 }) }) }), concat("stream reset (HTTP/2 error ", ecode.to_string(), ")"), HashMap::new())
+            if al_truthy(&(gc_idle_or_bad_sid_p(st, sid))) {
+                gc_fatal(st, 1, "RST_STREAM on idle or invalid stream")
+            } else {
+                let ecode = gc::rd_u32(payload, 0);
+                gc_complete_stream(st, sid, (if (ecode == 8) { 1 } else { (if (ecode == 7) { 14 } else { (if (ecode == 11) { 8 } else { 13 }) }) }), concat("stream reset (HTTP/2 error ", ecode.to_string(), ")"), HashMap::new())
+            }
         } else if (ftype == 4) {
             if (!((flags & 1) == 0)) {
                 st

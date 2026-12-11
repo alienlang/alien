@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 161 fns, 16 structs | 59 effectful]
+// [Alien pure view (rust) | 162 fns, 16 structs | 59 effectful]
 // effects: spawn=9
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -33,6 +33,8 @@ pub mod acr_h3 {
     use acr_quic_wire as qw;
 
     use acr_h3_qpack as qp;
+
+    use http1_lex as h1x;
 
     use result as res;
 
@@ -551,22 +553,24 @@ pub mod acr_h3 {
         ((bytes_find_byte(s, 0, 32) >= 0) || (bytes_find_byte(s, 0, 9) >= 0))
     }
 
-    /// True when s is a well-formed :authority or host value (non-empty, no whitespace, userinfo or path/query/fragment).
+    /// True when s is a well-formed RFC 9114 Section 4.3.1 :authority or host value (non-empty host[:port]).
     // local
     fn authority_ok(s: String) -> bool {
-        (
-            (s.len() > 0) &&
-            (
-                (!al_truthy(&(has_ws(s)))) &&
-                (
-                    (bytes_find_byte(s, 0, 64) < 0) &&
-                    (
-                        (bytes_find_byte(s, 0, 47) < 0) &&
-                        ((bytes_find_byte(s, 0, 63) < 0) && (bytes_find_byte(s, 0, 35) < 0))
-                    )
-                )
-            )
-        )
+        (if (s.len() > 0) { h1x::valid_host_value_p(s) } else { None })
+    }
+
+    /// True when validated authority a carries an explicit ":port" suffix (RFC 9114 Section 4.4 CONNECT).
+    // local
+    fn has_port_p(a: String) -> bool {
+        let n = a.len();
+        if (n == 0) {
+            None
+        } else if (al_at(a, 0) == 91) {
+            let rb = bytes_find_byte(a, 1, 93);
+            ((rb > 1) && ((al_wrap((rb + 2)) < n) && (al_at(a, al_wrap((rb + 1))) == 58)))
+        } else {
+            (bytes_find_byte(a, 0, 58) > 0)
+        }
     }
 
     /// True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers.
@@ -663,8 +667,8 @@ pub mod acr_h3 {
         )
     }
 
-    /// True when every pseudo-header is one of allowed and appears once, and no connection-specific
-    /// field is present (RFC 9114 Sections 4.2 and 4.3).
+    /// True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
+    /// and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
     // local
     fn fields_allowed(fs: Vec<(String, String)>, allowed: Vec<String>, seen: Vec<String>) -> bool {
         if fs.is_none() {
@@ -673,6 +677,12 @@ pub mod acr_h3 {
             let n = head(head(fs));
             if al_truthy(&(conn_specific(n, tail(head(fs))))) {
                 None
+            } else if (n == "te") {
+                if (!(member("te", seen)).is_none()) {
+                    None
+                } else {
+                    fields_allowed(tail(fs), allowed, cons("te", seen))
+                }
             } else if al_truthy(&(pseudo_p(n))) {
                 if ((member(n, allowed)).is_none() || (!(member(n, seen)).is_none())) {
                     None
@@ -749,10 +759,19 @@ pub mod acr_h3 {
                 if al_truthy(&(token_ok(m, 0))) {
                     if al_truthy(&(host_authority_ok(fs))) {
                         if (m == "CONNECT") {
-                            (
-                                (count_field(fs, ":scheme", 0) == 0) &&
-                                ((count_field(fs, ":path", 0) == 0) && (count_field(fs, ":authority", 0) == 1))
-                            )
+                            if (count_field(fs, ":scheme", 0) == 0) {
+                                if (count_field(fs, ":path", 0) == 0) {
+                                    if (count_field(fs, ":authority", 0) == 1) {
+                                        has_port_p(h3_header_get(fs, ":authority"))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
                         } else {
                             (if al_truthy(&(scheme_ok(sc))) { path_ok(m, sc, p) } else { None })
                         }
@@ -784,12 +803,23 @@ pub mod acr_h3 {
         }
     }
 
-    /// True when a decoded trailer section is well formed: valid names, no pseudo-headers and no
-    /// connection-specific fields (RFC 9114 Section 4.1).
+    /// True when a decoded trailer section is well formed: valid names, no pseudo-headers, no
+    /// connection-specific fields, and no forbidden framing/routing trailers (RFC 9114 Section 4.1, RFC 9110 Section 6.5.1).
     // local
     fn trailers_fields_ok(fs: Option<Vec<(String, String)>>) -> bool {
         if (!fs.is_none()) {
-            (if al_truthy(&(fields_valid(fs, None))) { fields_allowed(fs, None, None) } else { None })
+            if al_truthy(&(fields_valid(fs, None))) {
+                if al_truthy(&(fields_allowed(fs, None, None))) {
+                    (
+                        (count_field(fs, "content-length", 0) == 0) &&
+                        ((count_field(fs, "host", 0) == 0) && (count_field(fs, "te", 0) == 0))
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         }

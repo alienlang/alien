@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 210 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 211 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2311,29 +2311,32 @@ function xaeT21nForm(h, e, args, env, cx) {
     if (pairp(args)) {
       return cons(
         head(e),
-        cons(xaeT21nEx(head(args), env, cx), xaeT21nCls(tail(args), env, cx, sym("pat"), null))
+        cons(
+          xaeT21nEx(head(args), env, cx),
+          xaeT21nCls(tail(args), env, cx, sym("pat"), xaeT21nTy(head(args), env, cx), null)
+        )
       );
     } else {
       return e;
     }
   } else if (al_equal(h, "recv-match")) {
-    return cons(head(e), xaeT21nCls(args, env, cx, sym("pat"), null));
+    return cons(head(e), xaeT21nCls(args, env, cx, sym("pat"), null, null));
   } else if (al_equal(h, "case")) {
     if (pairp(args)) {
       return cons(
         head(e),
-        cons(xaeT21nEx(head(args), env, cx), xaeT21nCls(tail(args), env, cx, sym("key"), null))
+        cons(xaeT21nEx(head(args), env, cx), xaeT21nCls(tail(args), env, cx, sym("key"), null, null))
       );
     } else {
       return e;
     }
   } else if (al_equal(h, "cond")) {
-    return cons(head(e), xaeT21nCls(args, env, cx, sym("cond"), null));
+    return cons(head(e), xaeT21nCls(args, env, cx, sym("cond"), null, null));
   } else if ((al_equal(h, "if-some") || al_equal(h, "when-some"))) {
     return xaeT21nSome(e, args, env, cx);
   } else if ((al_equal(h, "if-match") || al_equal(h, "when-match"))) {
     if ((pairp(args) && pairp(tail(args)))) {
-      const env2 = xaeT15ShadowPatVars(head(args), env);
+      const env2 = xaeT21nPatEnv(head(args), xaeT21nTy(head(tail(args)), env, cx), env, cx);
       return cons(
         head(e),
         cons(
@@ -2405,33 +2408,70 @@ function xaeT21nLetBnds(bnds, outer, cur, isStar, cx, acc) {
   }
 }
 
+/** Normalizes newly bound raw surface types in `env1` (differing from `env0`) under `cx`. */
+// local
+function xaeT21nNormEnv(ks, env0, env1, cx, acc) {
+  if ((!pairp(ks))) {
+    return acc;
+  } else {
+    const k = head(ks);
+    const v = (env1.get(k) ?? null);
+    return xaeT21nNormEnv(tail(ks), env0, env1, cx, (
+      ((!(v === null)) && (!(env0.has(k) && al_equal((env0.get(k) ?? null), v))))
+        ? mapPut(acc, k, xaeT21nDeclTy(v, cx))
+        : acc
+    ));
+  }
+}
+
+/** Binds pattern variables of `pat` against normalized scrutinee type `scr-ty` under `cx`. */
+// local
+function xaeT21nPatEnv(pat, scrTy, env, cx) {
+  const env1 = xaeT15BindPatEnv(pat, scrTy, env, al_at(cx, 0n));
+  return xaeT21nNormEnv(mapKeys(env1), env, env1, cx, env1);
+}
+
 /**
- * Rewrites `match`/`recv-match` (`'pat`: pattern variables shadow), `case` (`'key`: datum keys kept) or `cond`
+ * Rewrites `match`/`recv-match` (`'pat`: pattern variables bind from `scr-ty`), `case` (`'key`: datum keys kept) or `cond`
  * (`'cond`: every element rewritten) clauses.
  */
 /** @param {string} mode */
-function xaeT21nCls(cls, env, cx, mode, acc) {
+function xaeT21nCls(cls, env, cx, mode, scrTy, acc) {
   if ((!pairp(cls))) {
     return reverse(acc);
   } else {
     const cl = head(cls);
-    return xaeT21nCls(tail(cls), env, cx, mode, cons(
-      ((!pairp(cl)) ? cl : (al_eq(mode, sym("cond")) ? xaeT21nExs(cl, env, cx, null) : (al_eq(mode, sym("key")) ? cons(head(cl), xaeT21nExs(tail(cl), env, cx, null)) : cons(head(cl), xaeT21nExs(tail(cl), xaeT15ShadowPatVars(head(cl), env), cx, null))))),
+    return xaeT21nCls(tail(cls), env, cx, mode, scrTy, cons(
+      ((!pairp(cl)) ? cl : (al_eq(mode, sym("cond")) ? xaeT21nExs(cl, env, cx, null) : (al_eq(mode, sym("key")) ? cons(head(cl), xaeT21nExs(tail(cl), env, cx, null)) : cons(head(cl), xaeT21nExs(tail(cl), xaeT21nPatEnv(head(cl), scrTy, env, cx), cx, null))))),
       acc
     ));
   }
 }
 
-/** Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders shadow in the success branch. */
+/** Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders unwrap `(? T) -> T` sequentially. */
 function xaeT21nSome(e, args, env, cx) {
   if ((!(pairp(args) && pairp(head(args))))) {
     return cons(head(e), xaeT21nExs(args, env, cx, null));
   } else {
     const spec = head(args);
-    const single = (symbolp(head(spec)) && al_bool((!(head(spec) === null))));
+    const single = (
+      (symbolp(head(spec)) && al_bool((!(head(spec) === null)))) ||
+      (
+        pairp(head(spec)) &&
+        (
+          symbolp(head(head(spec))) &&
+          (
+            pairp(tail(head(spec))) &&
+            (
+              al_bool((tail(tail(head(spec))) === null)) &&
+              (pairp(tail(spec)) && al_bool((tail(tail(spec)) === null)))
+            )
+          )
+        )
+      )
+    );
     const bs = (al_truthy(single) ? [spec] : spec);
-    const nbs = xaeT21nSomeBnds(bs, env, cx, null);
-    const env2 = xaeT21nSomeEnv(bs, env);
+    const [nbs, env2] = xaeT21nSomeBnds(bs, env, cx, null);
     const nspec = (al_truthy(single) ? head(nbs) : nbs);
     if ((al_equal(stringDowncase(al_str(head(e))), "if-some") && pairp(tail(args)))) {
       return cons(
@@ -2447,26 +2487,25 @@ function xaeT21nSome(e, args, env, cx) {
   }
 }
 
-/** Rewrites the initializers of `if-some`/`when-some` binders. */
+/** Rewrites `if-some`/`when-some` bindings sequentially while extending `env` with declared or unwrapped `(? T)` types. */
 function xaeT21nSomeBnds(bs, env, cx, acc) {
   if ((!pairp(bs))) {
-    return reverse(acc);
+    return [reverse(acc), env];
   } else {
     const b = head(bs);
-    return xaeT21nSomeBnds(tail(bs), env, cx, cons(((pairp(b) && pairp(tail(b))) ? cons(head(b), xaeT21nExs(tail(b), env, cx, null)) : b), acc));
-  }
-}
-
-/** Shadows the names `if-some`/`when-some` binders introduce. */
-function xaeT21nSomeEnv(bs, env) {
-  if ((!pairp(bs))) {
-    return env;
-  } else {
-    return xaeT21nSomeEnv(tail(bs), (
-      (pairp(head(bs)) && symbolp(head(head(bs))) && (!(head(head(bs)) === null)))
-        ? mapPut(env, stringDowncase(al_str(head(head(bs)))), null)
-        : env
-    ));
+    if ((!(pairp(b) && pairp(tail(b))))) {
+      return xaeT21nSomeBnds(tail(bs), env, cx, cons(b, acc));
+    } else {
+      const lhs = head(b);
+      const rhs = head(tail(b));
+      const nrhs = xaeT21nExs(tail(b), env, cx, null);
+      const env2 = ((pairp(lhs) && symbolp(head(lhs)) && (!(head(lhs) === null)) && pairp(tail(lhs))) ? mapPut(env, stringDowncase(al_str(head(lhs))), xaeT21nDeclTy(head(tail(lhs)), cx)) : ((symbolp(lhs) && (!(lhs === null))) ? (() => {
+        const rty = xaeT21nTy(rhs, env, cx);
+        const uty = xaeT15UnwrapOptTy(rty, al_at(al_at(cx, 0n), 0n), 0n);
+        return mapPut(env, stringDowncase(al_str(lhs)), ((uty === null) ? null : xaeT21nDeclTy(uty, cx)));
+      })() : env));
+      return xaeT21nSomeBnds(tail(bs), env2, cx, cons(cons(lhs, nrhs), acc));
+    }
   }
 }
 

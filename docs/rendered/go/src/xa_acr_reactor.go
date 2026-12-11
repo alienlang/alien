@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 39 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 41 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -110,6 +110,78 @@ func xaAcrReactorConcat(groups any) any {
 	return reverse(xaAcrReactorConcatRev(groups, nil))
 }
 
+// Append n cache lines (n * 8 zero quads) onto reversed static .data accumulator acc.
+// local
+func xaAcrReactorZeroLines(n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaAcrReactorZeroLines(
+			(n - 1),
+			xaAsm(
+				acc,
+				quadData(0),
+				quadData(0),
+				quadData(0),
+				quadData(0),
+				quadData(0),
+				quadData(0),
+				quadData(0),
+				quadData(0),
+			),
+		)
+	}
+}
+
+// Append the trailing reactor data globals (handle table, control queue, pins, UDP cache, shutdown state) onto acc.
+// local
+func xaAcrReactorDataTailIr(acc any) any {
+	return xaAsm(
+		acc,
+		label("acr_tcp_fd_tbl"),
+		quadData(0),
+		label("acr_tcp_fd_hi"),
+		quadData(0),
+		label("acr_node_listen_claimed"),
+		quadData(0),
+		label("acr_ctrl_inited"),
+		quadData(0),
+		label("acr_ctrl_init_lock"),
+		quadData(0),
+		label("acr_ctrl_q_lock"),
+		quadData(0),
+		label("acr_ctrl_q_head"),
+		quadData(0),
+		label("acr_ctrl_q_tail"),
+		quadData(0),
+		label("acr_ctrl_q_futex"),
+		quadData(0),
+		label("acr_ctrl_q_len"),
+		quadData(0),
+		label("acr_ctrl_fl_lock"),
+		quadData(0),
+		label("acr_ctrl_fl_head"),
+		quadData(0),
+		label("acr_tcp_rbufs"),
+		quadData(0),
+		label("acr_tcp_fd_pins"),
+		quadData(0),
+		label("acr_tcp_fd_pins_raw"),
+		quadData(0),
+		label("acr_udp_batch_cache"),
+		quadData(0),
+		quadData(0),
+		quadData(0),
+		quadData(0),
+		label("acr_shutdown_pending"),
+		quadData(0),
+		label("acr_shutdown_armed"),
+		quadData(0),
+		label("acr_shutdown_lock"),
+		quadData(0),
+	)
+}
+
 // Emit forward normalized static .data IR for reactor state, 8 unix-* closures, and 2 node closures.
 func xaAcrReactorDataIr() any {
 	return reverse(
@@ -138,120 +210,19 @@ func xaAcrReactorDataIr() any {
 				label("acr_tcp_fd_lock"),
 				quadData(0),
 				label("acr_tcp_fd_locks"),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				label("acr_tcp_fd_tbl"),
-				quadData(0),
-				label("acr_node_listen_claimed"),
-				quadData(0),
-				label("acr_ctrl_inited"),
-				quadData(0),
-				label("acr_ctrl_init_lock"),
-				quadData(0),
-				label("acr_ctrl_q_lock"),
-				quadData(0),
-				label("acr_ctrl_q_head"),
-				quadData(0),
-				label("acr_ctrl_q_tail"),
-				quadData(0),
-				label("acr_ctrl_q_futex"),
-				quadData(0),
-				label("acr_ctrl_q_len"),
-				quadData(0),
-				label("acr_ctrl_fl_lock"),
-				quadData(0),
-				label("acr_ctrl_fl_head"),
-				quadData(0),
-				label("acr_tcp_rbufs"),
-				quadData(0),
-				label("acr_tcp_fd_pins"),
-				quadData(0),
-				label("acr_tcp_fd_pins_raw"),
-				quadData(0),
-				label("acr_udp_batch_cache"),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				quadData(0),
-				label("acr_shutdown_pending"),
-				quadData(0),
-				label("acr_shutdown_armed"),
-				quadData(0),
-				label("acr_shutdown_lock"),
-				quadData(0),
 			)
-			__th_2 := xaRtDataBclo("rt_acr_clo_unix_listen", "rt_acr_unix_listen", 1, __th_1)
-			__th_3 := xaRtDataBclo("rt_acr_clo_unix_connect", "rt_acr_unix_connect", 1, __th_2)
-			__th_4 := xaRtDataBclo("rt_acr_clo_unix_accept", "rt_acr_unix_accept", 1, __th_3)
-			__th_5 := xaRtDataBclo("rt_acr_clo_unix_read_line", "rt_acr_unix_read_line", 1, __th_4)
-			__th_6 := xaRtDataBclo("rt_acr_clo_unix_read_line_bounded", "rt_acr_unix_read_line_bounded", 3, __th_5)
-			__th_7 := xaRtDataBclo("rt_acr_clo_unix_write", "rt_acr_unix_write", 2, __th_6)
-			__th_8 := xaRtDataBclo("rt_acr_clo_unix_write_bounded", "rt_acr_unix_write_bounded", 3, __th_7)
-			__th_9 := xaRtDataBclo("rt_acr_clo_unix_close", "rt_acr_unix_close", 1, __th_8)
-			__th_10 := xaRtDataBclo("rt_acr_clo_node_listen", "rt_acr_node_listen", 2, __th_9)
-			return xaRtDataBclo("rt_acr_clo_node_connect", "rt_acr_node_connect", 3, __th_10)
+			__th_2 := xaAcrReactorZeroLines(64, __th_1)
+			__th_3 := xaAcrReactorDataTailIr(__th_2)
+			__th_4 := xaRtDataBclo("rt_acr_clo_unix_listen", "rt_acr_unix_listen", 1, __th_3)
+			__th_5 := xaRtDataBclo("rt_acr_clo_unix_connect", "rt_acr_unix_connect", 1, __th_4)
+			__th_6 := xaRtDataBclo("rt_acr_clo_unix_accept", "rt_acr_unix_accept", 1, __th_5)
+			__th_7 := xaRtDataBclo("rt_acr_clo_unix_read_line", "rt_acr_unix_read_line", 1, __th_6)
+			__th_8 := xaRtDataBclo("rt_acr_clo_unix_read_line_bounded", "rt_acr_unix_read_line_bounded", 3, __th_7)
+			__th_9 := xaRtDataBclo("rt_acr_clo_unix_write", "rt_acr_unix_write", 2, __th_8)
+			__th_10 := xaRtDataBclo("rt_acr_clo_unix_write_bounded", "rt_acr_unix_write_bounded", 3, __th_9)
+			__th_11 := xaRtDataBclo("rt_acr_clo_unix_close", "rt_acr_unix_close", 1, __th_10)
+			__th_12 := xaRtDataBclo("rt_acr_clo_node_listen", "rt_acr_node_listen", 2, __th_11)
+			return xaRtDataBclo("rt_acr_clo_node_connect", "rt_acr_node_connect", 3, __th_12)
 		}(),
 	)
 }
@@ -271,6 +242,7 @@ func xaAcrReactorDataLabels() any {
 		"acr_tcp_fd_lock",
 		"acr_tcp_fd_locks",
 		"acr_tcp_fd_tbl",
+		"acr_tcp_fd_hi",
 		"acr_node_listen_claimed",
 		"acr_ctrl_inited",
 		"acr_ctrl_init_lock",

@@ -614,14 +614,15 @@ func xaAcrRtDataIr() any {
 			__th_2 := xaAcrRtDataConfigIr(__th_1)
 			__th_3 := xaAcrRtDataSharedIr(__th_2)
 			__th_4 := xaAcrRtDataW12dIr(__th_3)
-			__th_5 := xaRtDataBclo("acr_apply_list_clo", "rt_acr_apply_list_entry", 0, __th_4)
-			__th_6 := xaRtDataBclo("rt_acr_clo_self", "rt_acr_self", 0, __th_5)
-			__th_7 := xaRtDataBclo("rt_acr_clo_spawn", "rt_acr_spawn", 2, __th_6)
-			__th_8 := xaRtDataBclo("rt_acr_clo_send", "rt_acr_send", 2, __th_7)
-			__th_9 := xaRtDataBclo("rt_acr_clo_recv", "rt_acr_recv", 0, __th_8)
-			__th_10 := xaRtDataBclo("rt_acr_clo_recv_timeout", "rt_acr_recv_timeout", 1, __th_9)
-			__th_11 := xaRtDataBclo("rt_acr_clo_recv_mbox_raw", "rt_acr_recv_mbox_raw", 1, __th_10)
-			return xaRtDataBclo("rt_acr_clo_monitor", "rt_acr_monitor", 1, __th_11)
+			__th_5 := xaAcrRtDataSleepIr(__th_4)
+			__th_6 := xaRtDataBclo("acr_apply_list_clo", "rt_acr_apply_list_entry", 0, __th_5)
+			__th_7 := xaRtDataBclo("rt_acr_clo_self", "rt_acr_self", 0, __th_6)
+			__th_8 := xaRtDataBclo("rt_acr_clo_spawn", "rt_acr_spawn", 2, __th_7)
+			__th_9 := xaRtDataBclo("rt_acr_clo_send", "rt_acr_send", 2, __th_8)
+			__th_10 := xaRtDataBclo("rt_acr_clo_recv", "rt_acr_recv", 0, __th_9)
+			__th_11 := xaRtDataBclo("rt_acr_clo_recv_timeout", "rt_acr_recv_timeout", 1, __th_10)
+			__th_12 := xaRtDataBclo("rt_acr_clo_recv_mbox_raw", "rt_acr_recv_mbox_raw", 1, __th_11)
+			return xaRtDataBclo("rt_acr_clo_monitor", "rt_acr_monitor", 1, __th_12)
 		}(),
 	)
 }
@@ -703,6 +704,7 @@ func xaAcrRtDataLabels() any {
 		"acr_sim_tc_oom",
 		"acr_idle_sleepers",
 		"acr_idle_nappers",
+		"acr_sleep_bits",
 		"acr_idle_spinner",
 		"acr_rmon_lock",
 		"acr_rmon_head",
@@ -1947,8 +1949,8 @@ func xaAcrRtOldPoolMaint() any {
 						33554432,
 						[]any{
 							alSym("if"),
-							[]any{alSym(">"), alSym("nw"), 8},
-							67108864,
+							[]any{alSym(">"), alSym("nw"), 64},
+							536870912,
 							[]any{alSym("shl"), alSym("nw"), 23},
 						},
 					},
@@ -4818,20 +4820,27 @@ func xaAcrRtAbiSpawnHelpers() any {
 									[]any{alSym(">="), alSym("max_l"), 1024},
 								},
 								[]any{
-									alSym("let"),
+									alSym("let*"),
 									[]any{
 										[]any{
-											alSym("guard"),
+											alSym("nw_l"),
 											alSym("i64"),
 											[]any{
-												alSym("*"),
-												[]any{
-													alSym("load-acq"),
-													alSym("i64"),
-													[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_nworkers"}},
-													0,
-												},
-												96,
+												alSym("load-acq"),
+												alSym("i64"),
+												[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_nworkers"}},
+												0,
+											},
+										},
+										[]any{alSym("guard"), alSym("i64"), []any{alSym("*"), alSym("nw_l"), 96}},
+										[]any{
+											alSym("efl"),
+											alSym("i64"),
+											[]any{
+												alSym("if"),
+												[]any{alSym(">"), alSym("nw_l"), 32},
+												[]any{alSym("shl"), alSym("nw_l"), 1},
+												64,
 											},
 										},
 									},
@@ -4876,7 +4885,7 @@ func xaAcrRtAbiSpawnHelpers() any {
 														alSym("if"),
 														[]any{
 															alSym("and"),
-															[]any{alSym(">"), alSym("tc_c"), 64},
+															[]any{alSym(">"), alSym("tc_c"), alSym("efl")},
 															[]any{alSym(">"), []any{alSym("+"), alSym("cur0"), 32}, []any{alSym("+"), alSym("tc_c"), 128}},
 															[]any{
 																alSym(">"),
@@ -4886,7 +4895,7 @@ func xaAcrRtAbiSpawnHelpers() any {
 																	[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tc_eff_cap"}},
 																	0,
 																},
-																64,
+																alSym("efl"),
 															},
 														},
 														[]any{
@@ -4894,7 +4903,7 @@ func xaAcrRtAbiSpawnHelpers() any {
 															alSym("i64"),
 															[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tc_eff_cap"}},
 															0,
-															64,
+															alSym("efl"),
 														},
 													},
 													[]any{alSym("ret"), alSym("cur0")},
@@ -4909,7 +4918,7 @@ func xaAcrRtAbiSpawnHelpers() any {
 					},
 				},
 				[]any{
-					alSym("let"),
+					alSym("let*"),
 					[]any{
 						[]any{
 							alSym("tc_c"),
@@ -4919,6 +4928,26 @@ func xaAcrRtAbiSpawnHelpers() any {
 								alSym("i64"),
 								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tc_cache"}},
 								0,
+							},
+						},
+						[]any{
+							alSym("nw_s"),
+							alSym("i64"),
+							[]any{
+								alSym("load-acq"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_nworkers"}},
+								0,
+							},
+						},
+						[]any{
+							alSym("efl"),
+							alSym("i64"),
+							[]any{
+								alSym("if"),
+								[]any{alSym(">"), alSym("nw_s"), 32},
+								[]any{alSym("shl"), alSym("nw_s"), 1},
+								64,
 							},
 						},
 					},
@@ -4952,7 +4981,7 @@ func xaAcrRtAbiSpawnHelpers() any {
 												[]any{
 													alSym("and"),
 													[]any{alSym(">"), alSym("cur"), []any{alSym("+"), alSym("tc_c"), 128}},
-													[]any{alSym(">"), alSym("tc_c"), 64},
+													[]any{alSym(">"), alSym("tc_c"), alSym("efl")},
 													[]any{
 														alSym(">"),
 														[]any{
@@ -4961,7 +4990,7 @@ func xaAcrRtAbiSpawnHelpers() any {
 															[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tc_eff_cap"}},
 															0,
 														},
-														64,
+														alSym("efl"),
 													},
 												},
 												[]any{
@@ -4969,7 +4998,7 @@ func xaAcrRtAbiSpawnHelpers() any {
 													alSym("i64"),
 													[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tc_eff_cap"}},
 													0,
-													64,
+													alSym("efl"),
 												},
 											},
 											[]any{alSym("ret"), alSym("cur")},
@@ -9231,10 +9260,11 @@ func xaAcrRtExpectedSigs() any {
 				[]any{"rt_acr_pop_ready", []any{"i64"}, []any{"i64"}},
 				[]any{"rt_acr_wake_sleeping_peer", []any{"i64"}, nil},
 				[]any{"rt_acr_wake_sleeping_peer_io", []any{"i64"}, nil},
+				[]any{"rt_acr_sleep_bit", []any{"i64", "i64"}, nil},
 				[]any{"rt_acr_signal_sleeping_peer", []any{"i64"}, nil},
 				[]any{"rt_acr_peer_runnext_locked", []any{"i64"}, []any{"i64"}},
 				[]any{"rt_acr_rn_tag", []any{"i64"}, []any{"i64"}},
-				[]any{"rt_acr_try_steal", []any{"i64"}, []any{"i64"}},
+				[]any{"rt_acr_try_steal", []any{"i64", "i64"}, []any{"i64"}},
 				[]any{"rt_acr_no_thp_main", nil, nil},
 				[]any{"rt_acr_ensure_main", nil, []any{"i64"}},
 				[]any{"rt_acr_current_actor", nil, []any{"i64"}},

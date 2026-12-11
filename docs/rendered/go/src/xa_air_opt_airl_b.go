@@ -5650,7 +5650,7 @@ func xaAirOptLFnCore(fn0 any) any {
 	}()
 	tr0 := func() any { if (alTruthy(alTail(sp)) || alTruthy(alTail(sp2)) || alTruthy(alTail(sp3))) { return xaAirOptLJumpThreadCoreOpt(spBlks2, hasHcase) }; return alCons(spBlks2, nil) }()
 	rr1 := func() any { if (alTruthy(alTail(sp)) || alTruthy(alTail(sp2)) || alTruthy(alTail(sp3))) { return nil }; return rr0 }()
-	sc := func() any {
+	sc0 := func() any {
 		if (sp2Nb <= 1) {
 			return []any{
 				alHead(tr0),
@@ -5670,12 +5670,25 @@ func xaAirOptLFnCore(fn0 any) any {
 			)
 		}
 	}()
+	o2P := xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")
+	sc := func() any { if (alTruthy(o2P) && alTruthy(nth(2, sc0)) && (alLen(nth(0, sc0)) > 1)) { return xaAirOptLScSrCascade(nth(0, sc0), nth(1, sc0), valtbl2, nth(3, sc0), hasHnd, hasHcase, true, 6) }; return sc0 }()
 	scBlks := nth(0, sc)
 	scBlkidx := nth(1, sc)
 	scChg := nth(2, sc)
 	scRr := nth(3, sc)
-	o2P := xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")
-	gv := xaAirOptGvnJtV(scBlks, scBlkidx, scRr, nil, valtbl2, hasHnd, hasHcase, o2P)
+	valtbl3 := func() any {
+		if alEq(sc, sc0) {
+			return valtbl2
+		} else {
+			vr3 := xaAirOptRebuildVtLoop(scBlks, 0, alLen(scBlks), map[any]any{}, nil, 0)
+			if (vr3 == nil) {
+				return valtbl2
+			} else {
+				return nth(0, vr3)
+			}
+		}
+	}()
+	gv := xaAirOptGvnJtV(scBlks, scBlkidx, scRr, nil, valtbl3, hasHnd, hasHcase, o2P)
 	tr1 := func() any { if alTruthy(nth(2, gv)) { return xaAirOptLJumpThreadCoreOpt(alHead(gv), hasHcase) }; return alCons(alHead(gv), nil) }()
 	fd := xaAirOptLFuseDiamondsCore(alHead(tr1), scBlkidx, hasHnd, hasHcase)
 	pr := xaAirOptPruneUnreachableWithRpo(
@@ -5750,7 +5763,10 @@ func xaAirOptLMod(lmod any) any {
 		return xaAirErr("xa-air-opt-l-mod: expected air-mod record")
 	} else {
 		fns0 := xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod))
-		fns1 := xaAirPtwPostFns(xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, nil), xaAirModData(lmod)), nil)
+		fns1 := xaAirPtwPostFnsData(
+			xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, nil), xaAirModData(lmod)),
+			xaAirModData(lmod),
+		)
 		privP := xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")
 		fns := xaAirLFixEffectsOpts(fns1, privP)
 		return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)))
@@ -5865,7 +5881,8 @@ func xaAirOptLSrVoidInst(insts any, i any, n any, valtbl any, blocks any, tag0M 
 		}
 	}()
 	next := func() any { if (alEq(nfstore, fstoreM) && alEq(nalloc, allocM)) { return ext }; return []any{fit61M, nalloc, nfstore} }()
-	sxf := func() any { if alEqual(opstr, "l.storex") { return xaAirOptLFoldStorexInst(iargs, ifacts, isrc, iattrs, ci64M) }; return nil }()
+	sxf0 := func() any { if alEqual(opstr, "l.storex") { return xaAirOptLFoldStorexInst(iargs, ifacts, isrc, iattrs, ci64M) }; return nil }()
+	sxf := func() any { if ((sxf0 == nil) && alEqual(opstr, "l.storex")) { return xaWordLFoldStorexAdd(iargs, ifacts, isrc, iattrs, defM) }; return sxf0 }()
 	ins1 := func() any { if (sxf == nil) { return ins }; return sxf }()
 	schg1 := alOr(subChg, func() any { return (!(sxf == nil)) })
 	return xaAirOptLSrInsts(

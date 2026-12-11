@@ -61,11 +61,12 @@ private fun xacMcHashedOptKeys(): XacStrlist {
         "target", "o2", "o1-set", "shake", "no-shake", "caps", "pure",
         "strict-types", "no-typecheck", "strict-c-abi", "check-contracts", "lib",
         "lib-prefix", "minos", "sdk-version", "android-api", "a64-lse",
-        "a64-dotprod", "gc-size", "fp-contract", "acr", "runtime-set", "acr-coop",
-        "acr-rt-qos", "acr-workers", "no-actor-fastpath", "acr-fastpath", "opt",
-        "opt-laws", "opt-bin", "trace", "wasm-no-eh", "wasm-no-simd",
-        "wasm-no-tail-call", "wasm-compact", "wasm-strip", "wasm-import-memory",
-        "wasm-embedded", "wasm-min-pages", "wasm-max-pages", "wasm-stack-size"
+        "a64-dotprod", "gc-size", "gc-max-heap", "fp-contract", "acr",
+        "runtime-set", "acr-coop", "acr-rt-qos", "acr-workers", "no-actor-fastpath",
+        "acr-fastpath", "opt", "opt-laws", "opt-bin", "trace", "wasm-no-eh",
+        "wasm-no-simd", "wasm-no-tail-call", "wasm-compact", "wasm-strip",
+        "wasm-import-memory", "wasm-embedded", "wasm-min-pages", "wasm-max-pages",
+        "wasm-stack-size"
     )
 }
 
@@ -871,6 +872,25 @@ private fun xacDoCompileSt(opts: XacOpts, selfDir: String, t0: Long, cachedFileS
         }
         xacDebugInfoErr(opts) != null -> {
             return xacErrOpts(opts, "cli", xacDebugInfoErr(opts), 1L, t0)
+        }
+        (opts["gc-max-heap"] != null && xacWasmTargetP(opts) != null) -> {
+            return xacErrOpts(
+                opts,
+                "cli",
+                "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
+                1L,
+                t0
+            )
+        }
+        (opts["gc-max-heap"] != null &&
+            (xacObjModeP(opts) != null || !(xacElfExeTargetP(opts) != null))) -> {
+            return xacErrOpts(
+                opts,
+                "cli",
+                "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
+                1L,
+                t0
+            )
         }
         (fileP == null && manP == null) -> {
             return xacErrOpts(

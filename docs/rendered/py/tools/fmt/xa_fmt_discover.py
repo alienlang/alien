@@ -2413,24 +2413,31 @@ def xaf_discover_sources(src_pairs: list[tuple[str, str]], dcfg: list[Any]):
             out = (hdr + xaf_disc_format_cands(top, prefix, 1, 1, used, None))
             return (True, out, top)
 
-# Read all input file paths into `(path . content)` pairs for multi-file macro discovery.
-# !caps: !fs
-def xaf_disc_read_files(files: XafStrlist, acc: list[tuple[str, str]]) -> list[tuple[str, str]]:
+# Read all input file paths into `(path . content)` pairs for multi-file macro discovery, failing cleanly on I/O errors.
+# !caps: (!fs-ro !try)
+def xaf_disc_read_files(files: XafStrlist, acc: list[tuple[str, str]]):
     if (files is None):
-        return reverse(acc)
+        return (True, reverse(acc))
     else:
         path = head(files)
-        src = read_file(path)
-        return xaf_disc_read_files(tail(files), cons(cons(path, src), acc))
+        rok, src = xaf_read_source_safe(path)
+        if (rok is None):
+            return (None, src)
+        else:
+            return xaf_disc_read_files(tail(files), cons(cons(path, src), acc))
 
 # CLI runner for `--discover-macros` / `--discover-higher-order` that reads files and prints candidates.
-# !caps: (!io !fs)
+# !caps: (!io !fs-ro !try)
 def xaf_discover_files(files: XafStrlist, dcfg: list[Any]) -> int:
-    src_pairs = xaf_disc_read_files(files, None)
-    ok, out, top = xaf_discover_sources(src_pairs, dcfg)
-    if (ok is None):
-        raise RuntimeError(out)
+    rok, src_pairs = xaf_disc_read_files(files, None)
+    if (rok is None):
+        print_err(("alien-fmt: " + src_pairs))
+        return 1
     else:
-        print(out)
-        return 0
+        ok, out, top = xaf_discover_sources(src_pairs, dcfg)
+        if (ok is None):
+            raise RuntimeError(out)
+        else:
+            print(out)
+            return 0
 

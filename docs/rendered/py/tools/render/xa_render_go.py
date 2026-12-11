@@ -969,7 +969,7 @@ xar_cge_m_twin(def__2(
     tys(kw, env, stbl, tpset, acc),
     (
         reverse(acc)
-        if (tys is None)
+        if (not pairp(tys))
         else xar_l_render_type_list(
             tail(tys),
             kw,
@@ -1238,7 +1238,7 @@ def xar_go_expr_values_arity(e):
 xar_cge_m_twin(def__2(
     xar_l_body_values_arity,
     body(),
-    (0 if (body is None) else (xar_l_expr_values_arity(head(body)) if (tail(body) is None) else xar_l_body_values_arity(tail(body))))
+    (0 if (not pairp(body)) else (xar_l_expr_values_arity(head(body)) if (not pairp(tail(body))) else xar_l_body_values_arity(tail(body))))
 ))
 
 # Render an integer literal for Go, wrapping values outside signed 64-bit range in `alBigInt("...")`.
@@ -1916,7 +1916,17 @@ def xar_go_render_builtin_expr(expr, env, stbl):
                 )
             )
         )
-    )(xar_go_render_iife(expr, env, stbl)), (xar_adt_ctor_head_p(hn, env, stbl))(xar_go_render_adt_lit(hn, args, env, stbl)), (xar_t21a_call_p(hn, env, stbl))(xar_t21a_go_call(hn, args, env, stbl)), t(xar_go_render_user_call(hn, args, env, stbl)))
+    )(
+        ("nil" if (al_equal(hn, "setq") and
+            (not (al_num_eq(xar_proper_list_len(args), 2) and symbolp(head(args))))) else ("nil" if (al_truthy(xar_str_eq2(hn, "mv-let", "bind")) and (not (pairp(args) and pairp(tail(args))))) else ("nil" if ((al_equal(hn, "let") or
+                al_equal(hn, "par-let") or
+                al_equal(hn, "let*") or
+                al_equal(hn, "case") or
+                al_equal(hn, "match") or
+                al_equal(hn, "recv-match") or
+                al_equal(hn, "while")) and
+            (not pairp(args))) else xar_go_render_iife(expr, env, stbl))))
+    ), (xar_adt_ctor_head_p(hn, env, stbl))(xar_go_render_adt_lit(hn, args, env, stbl)), (xar_t21a_call_p(hn, env, stbl))(xar_t21a_go_call(hn, args, env, stbl)), t(xar_go_render_user_call(hn, args, env, stbl)))
 
 # Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls.
 def xar_go_render_expr(expr, env, stbl):

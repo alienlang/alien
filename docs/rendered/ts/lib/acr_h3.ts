@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 161 fns, 16 structs | 59 effectful]
+// [Alien pure view (ts) | 162 fns, 16 structs | 59 effectful]
 // effects: spawn=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -75,6 +75,8 @@ import * as q from "./acr_quic";
 import * as qw from "./acr_quic_wire";
 
 import * as qp from "./acr_h3_qpack";
+
+import * as h1x from "./http1_lex";
 
 import * as res from "./result";
 
@@ -597,22 +599,27 @@ export namespace acr_h3 {
     return (al_bool((bytesFindByte(s, 0n, 32n) >= 0n)) || al_bool((bytesFindByte(s, 0n, 9n) >= 0n)));
   }
 
-  /** True when s is a well-formed :authority or host value (non-empty, no whitespace, userinfo or path/query/fragment). */
+  /** True when s is a well-formed RFC 9114 Section 4.3.1 :authority or host value (non-empty host[:port]). */
   // local
   function authorityOk(s: string): boolean {
-    return (
-      al_bool((al_len(s) > 0n)) &&
-      (
-        al_bool((!al_truthy(hasWs(s)))) &&
-        (
-          al_bool((bytesFindByte(s, 0n, 64n) < 0n)) &&
-          (
-            al_bool((bytesFindByte(s, 0n, 47n) < 0n)) &&
-            (al_bool((bytesFindByte(s, 0n, 63n) < 0n)) && al_bool((bytesFindByte(s, 0n, 35n) < 0n)))
-          )
-        )
-      )
-    );
+    return ((al_len(s) > 0n) ? h1x.validHostValueP(s) : null);
+  }
+
+  /** True when validated authority a carries an explicit ":port" suffix (RFC 9114 Section 4.4 CONNECT). */
+  // local
+  function hasPortP(a: string): boolean {
+    const n = al_len(a);
+    if ((n === 0n)) {
+      return null;
+    } else if ((al_at(a, 0n) === 91n)) {
+      const rb = bytesFindByte(a, 1n, 93n);
+      return (
+        al_bool((rb > 1n)) &&
+        (al_bool((al_wrap((rb + 2n)) < n)) && al_bool((al_at(a, al_wrap((rb + 1n))) === 58n)))
+      );
+    } else {
+      return al_bool((bytesFindByte(a, 0n, 58n) > 0n));
+    }
   }
 
   /** True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers. */
@@ -715,8 +722,8 @@ export namespace acr_h3 {
   }
 
   /**
-   * True when every pseudo-header is one of allowed and appears once, and no connection-specific
-   * field is present (RFC 9114 Sections 4.2 and 4.3).
+   * True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
+   * and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
    */
   // local
   function fieldsAllowed(fs: readonly [string, string][], allowed: readonly string[], seen: readonly string[]): boolean {
@@ -726,6 +733,12 @@ export namespace acr_h3 {
       const n = head(fs)[0];
       if (al_truthy(connSpecific(n, head(fs)[1]))) {
         return null;
+      } else if (al_equal(n, "te")) {
+        if ((!(member("te", seen) === null))) {
+          return null;
+        } else {
+          return fieldsAllowed(tail(fs), allowed, cons("te", seen));
+        }
       } else if (al_truthy(pseudoP(n))) {
         if (((member(n, allowed) === null) || (!(member(n, seen) === null)))) {
           return null;
@@ -810,11 +823,13 @@ export namespace acr_h3 {
                     ? (
                       al_equal(m, "CONNECT")
                         ? (
-                          al_bool((countField(fs, ":scheme", 0n) === 0n)) &&
-                          (
-                            al_bool((countField(fs, ":path", 0n) === 0n)) &&
-                            al_bool((countField(fs, ":authority", 0n) === 1n))
-                          )
+                          (countField(fs, ":scheme", 0n) === 0n)
+                            ? (
+                              (countField(fs, ":path", 0n) === 0n)
+                                ? ((countField(fs, ":authority", 0n) === 1n) ? hasPortP(h3HeaderGet(fs, ":authority")) : null)
+                                : null
+                            )
+                            : null
                         )
                         : (al_truthy(schemeOk(sc)) ? pathOk(m, sc, p) : null)
                     )
@@ -843,14 +858,25 @@ export namespace acr_h3 {
   }
 
   /**
-   * True when a decoded trailer section is well formed: valid names, no pseudo-headers and no
-   * connection-specific fields (RFC 9114 Section 4.1).
+   * True when a decoded trailer section is well formed: valid names, no pseudo-headers, no
+   * connection-specific fields, and no forbidden framing/routing trailers (RFC 9114 Section 4.1, RFC 9110 Section 6.5.1).
    */
   // local
   function trailersFieldsOk(fs: readonly [string, string][] | null): boolean {
     return (
       (!(fs === null))
-        ? (al_truthy(fieldsValid(fs, null)) ? fieldsAllowed(fs, null, null) : null)
+        ? (
+          al_truthy(fieldsValid(fs, null))
+            ? (
+              al_truthy(fieldsAllowed(fs, null, null))
+                ? (
+                  al_bool((countField(fs, "content-length", 0n) === 0n)) &&
+                  (al_bool((countField(fs, "host", 0n) === 0n)) && al_bool((countField(fs, "te", 0n) === 0n)))
+                )
+                : null
+            )
+            : null
+        )
         : null
     );
   }

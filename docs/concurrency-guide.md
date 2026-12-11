@@ -79,7 +79,7 @@ Alien actors communicate by sending immutable values instead of sharing writable
 
 ### M:N Workers, Work-Stealing, Pooling & Zero-Syscall Switches
 
-- **M:N workers**: ACR maps arbitrarily many green actors onto `ALIEN_ACR_WORKERS` OS worker threads (default `max(1, min(online CPUs, 4))`, range `1..64`) using power-of-two-choices spawn placement.
+- **M:N workers**: ACR maps arbitrarily many green actors onto `ALIEN_ACR_WORKERS` OS worker threads (default `max(1, min(online CPUs, 4))`, range `1..256`) using power-of-two-choices spawn placement.
 - **Work-stealing with Dekker idle wakeup**: Idle workers steal runnable actors via non-blocking `cmpxchg` trylocks (`ALIEN_ACR_WORK_STEAL=1`) and wake when a producer enqueues work using Dekker-style synchronization.
 - **Zero-syscall actor resource pooling**: A bounded per-worker freelist (`ALIEN_ACR_POOL_CAP`, default `256`) recycles actor stacks, Thread Contexts, nurseries, and remembered sets. Workers clear reaped TCs off-stack before reuse.
 - **Zero-syscall context switches**:
@@ -365,7 +365,7 @@ ACR parks green actors that are waiting on supported socket or filesystem operat
 
 ### IPv4 TCP Primitives (`lib/acr_net.aln`)
 
-Import with `(import acr_net)` or `(import acr_net :as net)`. Backed by an owned 4,096-slot handle table and `MSG_NOSIGNAL` (no `SIGPIPE` process kills):
+Import with `(import acr_net)` or `(import acr_net :as net)`. Backed by an owned 1,048,576-slot demand-paged handle table and `MSG_NOSIGNAL` (no `SIGPIPE` process kills):
 
 - **`acr-tcp-listen`:**
   - **Signature:** `(port i64)`
@@ -640,7 +640,7 @@ See the [subprocess and stdin fixture](../tests/acr/t18_acr_proc_readline.aln) f
 ### CLI Flags (`build/alien`)
 
 - **`--acr` *(or `--runtime=acr`)*:** Compile and link with the opt-in ACR M:N green-actor runtime (default is `--runtime=stock`).
-- **`--acr-workers <N>`:** Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..64`); not embedded in the output binary.
+- **`--acr-workers <N>`:** Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..256`); not embedded in the output binary.
 - **`--acr-coop`:** Disable preemptive reduction polls (for fairness ablations). Requires `--acr` and cannot be combined with `-O2`.
 - **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps `lib/acr_qos.aln` enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
 - **`--no-actor-fastpath`:** Disable the [stock fast path](ACR.md#1-zero-stock-cost--repository-layout) for eligible actor-free x86-64 files.
@@ -673,7 +673,7 @@ make bench-acr     # head-to-head ACR vs stock benchmark suite
 Compiled ACR binaries read these core settings at subsystem init (see [ACR Reference: `ALIEN_ACR_*` runtime environment variables](ACR.md#alien_acr_-runtime-environment-variables) for all 29 documented knobs, including slab/TC cache, `io_uring`, simulation seeds, and QoS):
 
 - **`ALIEN_ACR_WORKERS`:**
-  - **Range:** `1..64`
+  - **Range:** `1..256`
   - **Default:** `max(1, min(online CPUs, 4))`
   - **Purpose:** Number of OS scheduler worker threads
 - **`ALIEN_ACR_BUDGET`:**
@@ -845,7 +845,7 @@ ACR is a specialized server and concurrency runtime, not a blanket replacement f
   - Use `'rest-for-one` for ordered startup pipelines where stage `k+1` depends on stage `k`.
   - Use `'one-for-all` only when sibling actors share an indivisible invariant.
   - Enable `(trap-exit t)` only in supervisors or dedicated coordinator actors - let ordinary worker actors crash cleanly so their supervisor handles recovery.
-- **Socket hygiene**: Always pass a finite `timeout-ms` to `acr-tcp-accept`, `acr-tcp-read`, and `acr-tcp-write`, and close every client `fd` on timeout, EOF, and error branches so slots in the 4,096-entry handle table are returned promptly.
+- **Socket hygiene**: Always pass a finite `timeout-ms` to `acr-tcp-accept`, `acr-tcp-read`, and `acr-tcp-write`, and close every client `fd` on timeout, EOF, and error branches so slots in the 1,048,576-entry handle table are returned promptly.
 - **Never disable preemption in production**: `--acr-coop` exists for ablation benchmarks; keep default preemptive scheduling enabled so a single busy loop cannot freeze socket accepts or heartbeats.
 
 ### Pre-Flight Checklist for Coding Agents Before Adding `--acr`

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 49 fns, 0 structs | 45 effectful]
+# [Alien pure view (python) | 50 fns, 0 structs | 46 effectful]
 # effects: sys-exec=21
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2020,6 +2020,22 @@ def xaf_st_splice_literals():
             ))
     )
 
+# Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace.
+# local
+# !caps: (!io !fs-ro !try)
+def xaf_st_io_errors():
+    ok_dir, msg_dir = xaf_read_source_safe("/tmp")
+    ok_miss, msg_miss = xaf_read_source_safe("/tmp/xaf_nonexistent_r440_probe.aln")
+    ok = (
+        al_bool((ok_dir is None)) and
+        (
+            al_bool((string_find(msg_dir, "directory", 0) >= 0)) and
+            (al_bool((ok_miss is None)) and al_bool((string_find(msg_miss, "not found", 0) >= 0)))
+        )
+    )
+    print((("  [PASS] " if al_truthy(ok) else "[FAIL] ") + "io-errors-clean-no-backtrace"))
+    return ok
+
 # Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 # !caps: (!io !fs !exec !try)
 def xaf_run_self_test():
@@ -2029,6 +2045,7 @@ def xaf_run_self_test():
         xaf_st_core_reader(),
         xaf_st_indent_canon(),
         xaf_st_splice_literals(),
+        xaf_st_io_errors(),
         xaf_st_atomic_guards(),
         xaf_st_shebang_eof_stdout(),
         xaf_st_cli_discovery_modes(),

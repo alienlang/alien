@@ -276,7 +276,18 @@ private func xaBeA64RtDataHwTailOpts(_ tgtDesc: Any?, _ minos: Any?, _ shaniP: A
             ["lbl", "rt_has_sha_ni"],
             ["u64", (appleP != nil ? 1 : 0)],
             ["lbl", "rt_has_sse42"],
-            ["u64", (crc32P != nil ? 1 : 2)]
+            [
+                "u64",
+                ({
+                    if crc32P != nil {
+                        return 1
+                    } else if (tgtDesc != nil && xaTgtLinuxKernelP(tgtDesc) != nil) {
+                        return 0
+                    } else {
+                        return 2
+                    }
+                }())
+            ]
         ],
         xaAppendFast(
             (shaniP != nil ? [["align16"], ["lbl", "a64_sha256_k64"], ["bytes", xaBeA64Sha256K64Bytes()]] : nil),

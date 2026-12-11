@@ -1121,7 +1121,7 @@ xarCgeMTwin(def_2(
   xarLRenderTypeList,
   tys(kw, env, stbl, tpset, acc),
   (
-    (tys === null)
+    (!pairp(tys))
       ? reverse(acc)
       : xarLRenderTypeList(
         tail(tys),
@@ -1412,7 +1412,7 @@ export function xarGoExprValuesArity(e: unknown): unknown {
 xarCgeMTwin(def_2(
   xarLBodyValuesArity,
   body(),
-  ((body === null) ? 0n : ((tail(body) === null) ? xarLExprValuesArity(head(body)) : xarLBodyValuesArity(tail(body))))
+  ((!pairp(body)) ? 0n : ((!pairp(tail(body))) ? xarLExprValuesArity(head(body)) : xarLBodyValuesArity(tail(body))))
 ));
 
 /** Render an integer literal for Go, wrapping values outside signed 64-bit range in `alBigInt("...")`. */
@@ -2165,7 +2165,16 @@ export function xarGoRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknow
         )
       )
     )
-  )(xarGoRenderIife(expr, env, stbl)), (xarAdtCtorHeadP(hn, env, stbl))(xarGoRenderAdtLit(hn, args, env, stbl)), (xarT21aCallP(hn, env, stbl))(xarT21aGoCall(hn, args, env, stbl)), t(xarGoRenderUserCall(hn, args, env, stbl)));
+  )(
+    ((al_equal(hn, "setq") && (!((xarProperListLen(args) === 2n) && symbolp(head(args))))) ? "nil" : ((al_truthy(xarStrEq2(hn, "mv-let", "bind")) && (!(pairp(args) && pairp(tail(args))))) ? "nil" : (((al_equal(hn, "let") ||
+        al_equal(hn, "par-let") ||
+        al_equal(hn, "let*") ||
+        al_equal(hn, "case") ||
+        al_equal(hn, "match") ||
+        al_equal(hn, "recv-match") ||
+        al_equal(hn, "while")) &&
+      (!pairp(args))) ? "nil" : xarGoRenderIife(expr, env, stbl))))
+  ), (xarAdtCtorHeadP(hn, env, stbl))(xarGoRenderAdtLit(hn, args, env, stbl)), (xarT21aCallP(hn, env, stbl))(xarT21aGoCall(hn, args, env, stbl)), t(xarGoRenderUserCall(hn, args, env, stbl)));
 }
 
 /** Render any Alien expression in value position to a Go expression string, handling atoms, zero-field ADTs, vectors, and calls. */

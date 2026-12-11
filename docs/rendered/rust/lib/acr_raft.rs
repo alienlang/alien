@@ -616,38 +616,41 @@ pub mod acr_raft {
     }
 
     /// Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
-    /// or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
+    /// or nil if entries are non-contiguous, carry invalid terms, open a gap, or conflict with committed/snapshot state.
     // local
-    fn merge_contiguous(st: RaftNodeState, entries: Vec<RaftLogEntry>, expected_index: i64) -> Option<(RaftNodeState, i64)> {
+    fn merge_contiguous(st: RaftNodeState, entries: Vec<RaftLogEntry>, expected_index: i64, rpc_term: i64) -> Option<(RaftNodeState, i64)> {
         if entries.is_none() {
             cons(st, al_wrap((expected_index - 1)))
         } else {
             let e = head(entries);
             let i = raftlogentry_index(e);
-            if (!(i == expected_index)) {
+            let et = raftlogentry_term(e);
+            if ((!(i == expected_index)) || (et < 0)) {
                 None
             } else {
                 let snap = raftnodestate_snapshot_index(st);
                 let last = raftnodestate_last_index(st);
                 let next_exp = al_wrap((expected_index + 1));
                 if (i < snap) {
-                    merge_contiguous(st, tail(entries), next_exp)
+                    merge_contiguous(st, tail(entries), next_exp, rpc_term)
+                } else if (et > rpc_term) {
+                    None
                 } else if (i == snap) {
-                    if (raftlogentry_term(e) == raftnodestate_snapshot_term(st)) {
-                        merge_contiguous(st, tail(entries), next_exp)
+                    if (et == raftnodestate_snapshot_term(st)) {
+                        merge_contiguous(st, tail(entries), next_exp, rpc_term)
                     } else {
                         None
                     }
                 } else if (i > al_wrap((last + 1))) {
                     None
                 } else if (i == al_wrap((last + 1))) {
-                    merge_contiguous(st_append(st, e), tail(entries), next_exp)
-                } else if (raft_term_at(st, i) == raftlogentry_term(e)) {
-                    merge_contiguous(st, tail(entries), next_exp)
+                    merge_contiguous(st_append(st, e), tail(entries), next_exp, rpc_term)
+                } else if (raft_term_at(st, i) == et) {
+                    merge_contiguous(st, tail(entries), next_exp, rpc_term)
                 } else if (i <= raftnodestate_commit_index(st)) {
                     None
                 } else {
-                    merge_contiguous(st_append(st_truncate_after(st, al_wrap((i - 1))), e), tail(entries), next_exp)
+                    merge_contiguous(st_append(st_truncate_after(st, al_wrap((i - 1))), e), tail(entries), next_exp, rpc_term)
                 }
             }
         }
@@ -660,13 +663,13 @@ pub mod acr_raft {
             cons(st, None)
         } else {
             let st1 = become_follower(step_down_if_higher(st, term));
-            if (prev_index < 0) {
+            if ((prev_index < 0) || (prev_term < 0) || (prev_index > raftnodestate_last_index(st1))) {
                 cons(st1, None)
             } else if ((prev_index >= raftnodestate_snapshot_index(st1)) &&
                 (!(raft_term_at(st1, prev_index) == prev_term))) {
                 cons(st1, None)
             } else {
-                let res = merge_contiguous(st1, entries, al_wrap((prev_index + 1)));
+                let res = merge_contiguous(st1, entries, al_wrap((prev_index + 1)), term);
                 if res.is_none() {
                     cons(st1, None)
                 } else {
@@ -1642,12 +1645,17 @@ pub mod acr_raft {
             mpr
         } else {
             let rt2 = head(mpr);
+            let fail_rt = if al_truthy(&(meta_chg)) {
+                raftnodert_with_st(rt, become_follower(step_down_if_higher(old, raftnodestate_term(st1))))
+            } else {
+                rt
+            };
             let old_last = raftnodestate_last_index(old);
             let new_last = raftnodestate_last_index(st1);
             let conflict = (if (prev_index < old_last) { first_conflict(old, entries) } else { 0 });
             let tpr = (if (conflict > 0) { persist_truncate(rt2, al_wrap((conflict - 1))) } else { cons(rt2, true) });
             if (!al_truthy(&(tail(tpr)))) {
-                cons(raftnodert_with_store_seq(rt, raftnodert_store_seq(head(tpr))), None)
+                cons(raftnodert_with_store_seq(fail_rt, raftnodert_store_seq(head(tpr))), None)
             } else {
                 let rt3 = head(tpr);
                 let append_from = (if (conflict > 0) { conflict } else { al_wrap((old_last + 1)) });
@@ -1658,7 +1666,7 @@ pub mod acr_raft {
                 };
                 let apr = persist_append(rt3, to_write);
                 if (!al_truthy(&(tail(apr)))) {
-                    cons(raftnodert_with_store_seq(rt, raftnodert_store_seq(head(apr))), None)
+                    cons(raftnodert_with_store_seq(fail_rt, raftnodert_store_seq(head(apr))), None)
                 } else {
                     apr
                 }

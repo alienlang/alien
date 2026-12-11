@@ -655,7 +655,11 @@ private func xaAcrUpbAcceptTableRoutines() -> Any? {
             ["attrs", "noguard"],
             [
                 "let",
-                [["tail", "i64", ["load", "i64", ["i64->ptr", "a"], 48]]],
+                [
+                    ["head", "i64", ["load", "i64", ["i64->ptr", "a"], 40]],
+                    ["tail", "i64", ["load", "i64", ["i64->ptr", "a"], 48]]
+                ],
+                ["if", [">=", ["-", "tail", "head"], 65536], ["progn", ["sys-void", "close", "fd"], ["ret"]]],
                 [
                     "store",
                     "i32",
@@ -1125,7 +1129,7 @@ private func xaAcrUpbAcceptCqeRoutines() -> Any? {
                             ["store", "i64", ["i64->ptr", "r"], 272, 1],
                             [
                                 "if",
-                                ["u>=", "res", 65536],
+                                ["u>=", "res", 1048576],
                                 ["sys-void", "close", "res"],
                                 ["set!", "wake", ["call", "rt_acr_upb_accept_offer_locked", "sb", "r", "a", "res", "wake"]]
                             ]
@@ -1231,7 +1235,7 @@ private func xaAcrUpbAcceptActorRoutines() -> Any? {
                     "ret",
                     [
                         "if",
-                        ["==", ["load", "i64", ["i64->ptr", ["+", "tbl", ["shl", ["and", "h", 4095], 6]]], 24], 0],
+                        ["==", ["load", "i64", ["i64->ptr", ["+", "tbl", ["shl", ["and", "h", 1048575], 6]]], 24], 0],
                         1,
                         0
                     ]
@@ -1299,7 +1303,7 @@ private func xaAcrUpbAcceptActorRoutines() -> Any? {
                 "let*",
                 [
                     ["tbl", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0]],
-                    ["slot", "i64", ["+", "tbl", ["shl", ["and", "h", 4095], 6]]]
+                    ["slot", "i64", ["+", "tbl", ["shl", ["and", "h", 1048575], 6]]]
                 ],
                 [
                     "while",
@@ -1502,7 +1506,7 @@ private func xaAcrUpbAcceptActorRoutines() -> Any? {
                     ],
                     [
                         "if",
-                        ["and", ["u<", "fd", 65536], ["==", ["call", "rt_acr_tcp_fd_live_p", "h"], 1]],
+                        ["and", ["u<", "fd", 1048576], ["==", ["call", "rt_acr_tcp_fd_live_p", "h"], 1]],
                         [
                             "if",
                             ["!=", ["call", "rt_acr_upb_accept_saved", "h", "fd"], -1],
@@ -1550,7 +1554,7 @@ private func xaAcrUpbAcceptActorRoutines() -> Any? {
                 "let*",
                 [
                     ["tbl", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0]],
-                    ["ep", "i64", ["+", "tbl", ["shl", ["and", "h", 4095], 6]]],
+                    ["ep", "i64", ["+", "tbl", ["shl", ["and", "h", 1048575], 6]]],
                     ["out", "i64", -1]
                 ],
                 ["if", ["==", ["load-acq", "i64", ["i64->ptr", "ep"], 32], 0], ["ret", -1]],
@@ -3111,7 +3115,7 @@ private func xaAcrUpbOpRoutines() -> Any? {
                         [
                             "and",
                             ["!=", "tbl", 0],
-                            ["==", ["load", "i64", ["i64->ptr", ["+", "tbl", ["shl", ["and", "th", 4095], 6]]], 24], 1]
+                            ["==", ["load", "i64", ["i64->ptr", ["+", "tbl", ["shl", ["and", "th", 1048575], 6]]], 24], 1]
                         ],
                         1,
                         0
@@ -3342,7 +3346,7 @@ private func xaAcrUpbReadRoutines() -> Any? {
                         [
                             "+",
                             ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0],
-                            ["shl", ["and", "th", 4095], 6]
+                            ["shl", ["and", "th", 1048575], 6]
                         ]
                     ]
                 ],
@@ -3351,7 +3355,7 @@ private func xaAcrUpbReadRoutines() -> Any? {
                     [
                         "and",
                         ["==", "rc", -2000],
-                        ["!=", ["and", ["load-acq", "i64", ["i64->ptr", "tslot"], 8], 131072], 0]
+                        ["!=", ["and", ["load-acq", "i64", ["i64->ptr", "tslot"], 8], 2097152], 0]
                     ],
                     ["set!", "rc", -1]
                 ],
@@ -3387,7 +3391,7 @@ private func xaAcrUpbReadRoutines() -> Any? {
                                     [
                                         "+",
                                         ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0],
-                                        ["shl", ["and", "th", 4095], 6]
+                                        ["shl", ["and", "th", 1048575], 6]
                                     ]
                                 ]
                             ],
@@ -3499,24 +3503,26 @@ private func xaAcrUpbSpillRoutines() -> Any? {
             nil,
             ["attrs", "noguard"],
             [
-                "let",
+                "let*",
                 [
                     ["tbl", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0]],
+                    ["hi0", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_hi"]], 0]],
+                    ["hi", "i64", ["if", ["u>", "hi0", 1048576], 1048576, "hi0"]],
                     ["i", "i64", 0]
                 ],
                 ["if", ["or", ["==", "tbl", 0], ["==", ["load", "i64", ["i64->ptr", "r"], 4064], 0]], ["ret"]],
                 [
                     "while",
-                    ["<", "i", 4096],
+                    ["<", "i", "hi"],
                     [
                         "let*",
                         [
                             ["ep", "i64", ["+", "tbl", ["shl", "i", 6]]],
-                            ["fd", "i64", ["-", ["and", ["load-acq", "i64", ["i64->ptr", "ep"], 8], 131071], 1]]
+                            ["fd", "i64", ["-", ["and", ["load-acq", "i64", ["i64->ptr", "ep"], 8], 2097151], 1]]
                         ],
                         [
                             "if",
-                            [">=", "fd", 0],
+                            ["and", [">=", "fd", 0], ["u<", "fd", 65536]],
                             [
                                 "let",
                                 [["e", "i64", ["call", "rt_acr_upb_ent", "r", "fd"]]],
@@ -3580,7 +3586,7 @@ private func xaAcrUpbSpillRoutines() -> Any? {
                     "if",
                     [
                         "or",
-                        ["!=", ["and", ["load", "i64", ["i64->ptr", "ep"], 8], 131071], ["+", "fd", 1]],
+                        ["!=", ["and", ["load", "i64", ["i64->ptr", "ep"], 8], 2097151], ["+", "fd", 1]],
                         ["!=", ["load", "i64", ["i64->ptr", "ep"], 24], 1]
                     ],
                     ["progn", ["call-void", "rt_spin_unlock", "lk"], ["ret"]]
@@ -3659,7 +3665,7 @@ private func xaAcrUpbSpillRoutines() -> Any? {
                         [
                             "+",
                             ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0],
-                            ["shl", ["and", "th", 4095], 6]
+                            ["shl", ["and", "th", 1048575], 6]
                         ]
                     ]
                 ],
@@ -3858,7 +3864,7 @@ private func xaAcrUpbSpliceRoutines() -> Any? {
                         [
                             "+",
                             ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0],
-                            ["shl", ["and", "sh", 4095], 6]
+                            ["shl", ["and", "sh", 1048575], 6]
                         ]
                     ],
                     ["tot", "i64", 0]
@@ -4433,7 +4439,7 @@ private func xaAcrUpbSendRoutines() -> Any? {
                         [
                             "+",
                             ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0],
-                            ["shl", ["and", "th", 4095], 6]
+                            ["shl", ["and", "th", 1048575], 6]
                         ]
                     ],
                     ["stg", "i64", ["if", ["!=", "big", 0], ["call", "rt_acr_upb_stg_get"], "sbuf"]]
@@ -4572,7 +4578,7 @@ private func xaAcrUpbSendRoutines() -> Any? {
                         [
                             "+",
                             ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0],
-                            ["shl", ["and", "th", 4095], 6]
+                            ["shl", ["and", "th", 1048575], 6]
                         ]
                     ]
                 ],
@@ -4584,6 +4590,7 @@ private func xaAcrUpbSendRoutines() -> Any? {
                         ["==", "tmo_ms", 0],
                         ["==", "slen", 0],
                         [">", "slen", 1048576],
+                        ["u>=", "fd", 65536],
                         ["!=", ["load", "i64", ["i64->ptr", "tslot"], 24], 1]
                     ],
                     ["ret", ["fix-word", -8]]
@@ -4810,7 +4817,7 @@ private func xaAcrUpbZcWriteRoutines() -> Any? {
                         [
                             "+",
                             ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0],
-                            ["shl", ["and", "th", 4095], 6]
+                            ["shl", ["and", "th", 1048575], 6]
                         ]
                     ]
                 ],
@@ -5671,7 +5678,7 @@ private func xaAcrUpbUdpSpillRoutines() -> Any? {
                         [
                             "+",
                             ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0],
-                            ["shl", ["and", "th", 4095], 6]
+                            ["shl", ["and", "th", 1048575], 6]
                         ]
                     ]
                 ],

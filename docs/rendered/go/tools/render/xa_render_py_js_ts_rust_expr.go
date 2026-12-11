@@ -1540,7 +1540,15 @@ func xarRenderCompoundExpr(expr any, env any, stbl any, lang any) any {
 	hn := alStr(hd)
 	if (alTruthy(xarPjtrMStrIn(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match")) ||
 		alTruthy(xarMonadicFormP(expr))) {
-		if alTruthy(xarStrEq2(lang, "js", "ts")) {
+		badArity := alAnd(
+			(!alTruthy(xarMonadicFormP(expr))),
+			func() any {
+				return func() any { if alTruthy(xarStrEq2(hn, "mv-let", "bind")) { return (!(pairp(args) && pairp(alTail(args)))) }; return (!pairp(args)) }()
+			},
+		)
+		if alTruthy(badArity) {
+			return xarLitNil(lang)
+		} else if alTruthy(xarStrEq2(lang, "js", "ts")) {
 			bstr := xarRenderStmts([]any{expr}, "ret", 1, env, stbl, lang, nil)
 			return alCat("(() => {\n", bstr, "})()")
 		} else if alEqual(lang, "rust") {
@@ -1555,24 +1563,16 @@ func xarRenderCompoundExpr(expr any, env any, stbl any, lang any) any {
 		} else if alTruthy(xarStrEq2(hn, "mv-let", "bind")) {
 			return xarPyMvletExpr(alHead(args), alHead(alTail(args)), alTail(alTail(args)), env, stbl)
 		} else if alEqual(hn, "case") {
-			if (args == nil) {
-				return "None"
-			} else {
-				kv, env2 := xarEnvAlloc(alSym("__xar_k"), env, "py", true)
-				kstr := xarRenderExpr(alHead(args), env, stbl, "py")
-				bodyS := xarPyCaseExprLoop(kv, alTail(args), env2, stbl)
-				return alCat("(lambda ", kv, ": ", bodyS, ")(", kstr, ")")
-			}
+			kv, env2 := xarEnvAlloc(alSym("__xar_k"), env, "py", true)
+			kstr := xarRenderExpr(alHead(args), env, stbl, "py")
+			bodyS := xarPyCaseExprLoop(kv, alTail(args), env2, stbl)
+			return alCat("(lambda ", kv, ": ", bodyS, ")(", kstr, ")")
 		} else if alEqual(hn, "match") {
-			if (args == nil) {
-				return "None"
-			} else {
-				isAdt := xarMatchAdtInP(alTail(args), env, stbl)
-				mv, env2 := xarEnvAlloc(alSym("__xar_m"), env, "py", true)
-				mstr := xarRenderExpr(alHead(args), env, stbl, "py")
-				bodyS := xarPyMatchExprLoop(mv, alTail(args), env2, stbl, isAdt)
-				return alCat("(lambda ", mv, ": ", bodyS, ")(", mstr, ")")
-			}
+			isAdt := xarMatchAdtInP(alTail(args), env, stbl)
+			mv, env2 := xarEnvAlloc(alSym("__xar_m"), env, "py", true)
+			mstr := xarRenderExpr(alHead(args), env, stbl, "py")
+			bodyS := xarPyMatchExprLoop(mv, alTail(args), env2, stbl, isAdt)
+			return alCat("(lambda ", mv, ": ", bodyS, ")(", mstr, ")")
 		} else {
 			return xarPyRecvMatchExpr(args, env, stbl)
 		}

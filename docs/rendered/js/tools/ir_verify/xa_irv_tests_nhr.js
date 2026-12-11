@@ -2591,6 +2591,102 @@ function xavPolNegS1NhrFphdrCases() {
       ("xfn_s1n129@8:" + v + "rt_err_type" + bh)
     ],
     [
+      "s1-neg-r387-compact-post-push-sguard",
+      null,
+      xavPolDump(
+        "xfn_r387n1",
+        0n,
+        [
+          [0n, "xfn_r387n1"],
+          [18n, 12n],
+          [70n, 11n, 504n],
+          [22n, 4n, 11n],
+          [5n, "be", "rt_sb_stack_err"],
+          [4n, 12n, 9n],
+          [1n, 0n, 12n],
+          [19n, 12n],
+          [21n]
+        ]
+      ),
+      "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+    ],
+    [
+      "s1-neg-r387-compact-backedge-entry-sguard",
+      null,
+      xavPolDump(
+        "xfn_r387n2",
+        0n,
+        [
+          [0n, "xfn_r387n2"],
+          [70n, 11n, 504n],
+          [22n, 4n, 11n],
+          [5n, "be", "rt_sb_stack_err"],
+          [18n, 12n],
+          [4n, 12n, 9n],
+          [10n, 7n, 0n],
+          [5n, "ne", "xfn_r387n2"],
+          [1n, 0n, 12n],
+          [19n, 12n],
+          [21n]
+        ]
+      ),
+      "MIR stack depth mismatch at merge"
+    ],
+    [
+      "s1-neg-r387-compact-calls-entry-sguard-callee",
+      null,
+      xavPolFnsDump(
+        [
+          [
+            "xfn_r387n3",
+            0n,
+            80n,
+            true,
+            [[0n, "xfn_r387n3"], [18n, 12n], [4n, 12n, 9n], [9n, "xfn_r387n3_c"], [19n, 12n], [21n]]
+          ],
+          [
+            "xfn_r387n3_c",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r387n3_c"],
+              [70n, 11n, 504n],
+              [22n, 4n, 11n],
+              [5n, "be", "rt_sb_stack_err"],
+              [18n, 12n],
+              [4n, 12n, 9n],
+              [1n, 0n, 12n],
+              [19n, 12n],
+              [21n]
+            ]
+          ]
+        ]
+      ),
+      "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+    ],
+    [
+      "s1-neg-r387-compact-selfrec-entry-sguard",
+      null,
+      xavPolDump(
+        "xfn_r387n4",
+        0n,
+        [
+          [0n, "xfn_r387n4"],
+          [70n, 11n, 504n],
+          [22n, 4n, 11n],
+          [5n, "be", "rt_sb_stack_err"],
+          [18n, 12n],
+          [4n, 12n, 9n],
+          [9n, "xfn_r387n4"],
+          [1n, 0n, 12n],
+          [19n, 12n],
+          [21n]
+        ]
+      ),
+      "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+    ],
+    [
       "s1-neg-fphdr-way-b-jcc-trap-gc",
       null,
       xavPolDump(
@@ -3858,6 +3954,79 @@ function xavPolPosS1NhrFphdrCases() {
           [9n, "rt_alloc"],
           [14n, 12n, 0n, 16n],
           [7n, 9531n]
+        ]
+      )
+    ],
+    [
+      "s1-pos-r387-compact-entry-sguard",
+      null,
+      xavPolDump(
+        "xfn_r387p1",
+        0n,
+        [
+          [0n, "xfn_r387p1"],
+          [70n, 11n, 504n],
+          [22n, 4n, 11n],
+          [5n, "be", "rt_sb_stack_err"],
+          [18n, 14n],
+          [18n, 15n],
+          [18n, 12n],
+          [18n, 13n],
+          [4n, 12n, 16n],
+          [4n, 13n, 8n],
+          [1n, 0n, 12n],
+          [19n, 13n],
+          [19n, 12n],
+          [19n, 15n],
+          [19n, 14n],
+          [21n]
+        ]
+      )
+    ],
+    [
+      "s1-pos-r387-framed-calls-compact-entry-sguard",
+      null,
+      xavPolFnsDump(
+        [
+          [
+            "xfn_r387p2_top",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r387p2_top"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1515870755n],
+              [12n, 4n, 24n],
+              [3n, 5n, -16n, 12n],
+              [3n, 5n, -24n, 13n],
+              [4n, 12n, 16n],
+              [9n, "xfn_r387p2_leaf"],
+              [2n, 12n, 5n, -16n],
+              [2n, 13n, 5n, -24n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_r387p2_leaf",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_r387p2_leaf"],
+              [70n, 11n, 504n],
+              [22n, 4n, 11n],
+              [5n, "be", "rt_sb_stack_err"],
+              [18n, 12n],
+              [4n, 12n, 16n],
+              [1n, 0n, 12n],
+              [19n, 12n],
+              [21n]
+            ]
+          ]
         ]
       )
     ]

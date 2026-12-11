@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 139 fns, 0 structs | 58 effectful]
+// [Alien pure view (ts) | 144 fns, 0 structs | 60 effectful]
 // effects: sys-exec=13
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -914,10 +914,16 @@ export function xacBuildXao(opts: XacOpts, compiler: string, selfDir: string, bi
                   }
                 } else {
                   const gcszS = (opts.get("gc-size") ?? null);
-                  const pr = (
+                  const gcmhS = (opts.get("gc-max-heap") ?? null);
+                  const pr0 = (
                     (al_truthy(xacElfExeTargetP(opts)) && al_truthy(xacPosUintStr(gcszS)))
                       ? xacPatchElfGcSize(binPath, gcszS)
                       : cons(true, "")
+                  );
+                  const pr = (
+                    (al_truthy(head(pr0)) && al_truthy(xacElfExeTargetP(opts)) && al_truthy(xacPosUintStr(gcmhS)))
+                      ? xacPatchElfMaxHeap(binPath, gcmhS)
+                      : pr0
                   );
                   if ((head(pr) === null)) {
                     return xacErrOpts(opts, "compile", tail(pr), 1n, t0);
@@ -1670,6 +1676,154 @@ export function xacPatchElfGcSize(binPath: string, gcszS: string): XacResult<str
   }
 }
 
+/** Clamp and align compile-time `--gc-max-heap` into `[65536, 4294967296]` and return 4 KiB units `16..1048576`. */
+// local
+function xacClampElfMaxHeap4k(raw: string, isA64: boolean): bigint {
+  const v0 = xacParseUint(raw);
+  const v1 = ((v0 === null) ? 65536n : ((v0 < 65536n) ? 65536n : ((v0 > 4294967296n) ? 4294967296n : v0)));
+  const v2 = (al_truthy(isA64) ? (al_wrap((v1 + 16383n)) & -16384n) : (al_wrap((v1 + 4095n)) & -4096n));
+  const v3 = ((v2 > 4294967296n) ? 4294967296n : v2);
+  return (v3 >> 12n);
+}
+
+/** Scan ELF64 program headers for the first executable PT_LOAD segment `(p_offset . p_filesz)`, or nil. */
+// local
+function xacElfFindRxSpan(ph: string, idx: bigint, phnum: bigint, phent: bigint): unknown {
+  if ((idx >= phnum)) {
+    return null;
+  } else {
+    const off = al_wrap((idx * phent));
+    const ptype = xacElfU32(ph, off);
+    const pflags = xacElfU32(ph, al_wrap((off + 4n)));
+    if (((ptype === 1n) && (!((pflags & 1n) === 0n)))) {
+      return cons(xacElfU64Lo(ph, al_wrap((off + 8n))), xacElfU64Lo(ph, al_wrap((off + 32n))));
+    } else {
+      return xacElfFindRxSpan(ph, al_wrap((idx + 1n)), phnum, phent);
+    }
+  }
+}
+
+/**
+ * Find a unique paired `rt_w1s_baked_max_heap` constant pair (`n1` followed by `n2` within `[min-gap, max-gap]`) in `seg`.
+ * Returns offset (>= 0), -1 if dead-stripped (zero matches), or -2 if ambiguous (multiple matches).
+ */
+// local
+function xacElfFindMhLoop(seg: string, n1: string, n2: string, minGap: bigint, maxGap: bigint, align4: boolean, pos: bigint, found: bigint): bigint {
+  const p = stringFind(seg, n1, pos);
+  if ((p < 0n)) {
+    return found;
+  } else {
+    const hi = al_wrap((p + maxGap));
+    const hiC = ((hi > al_len(seg)) ? al_len(seg) : hi);
+    const lo = al_wrap((p + minGap));
+    const ok = (
+      (al_bool((!al_truthy(align4))) || al_bool(((p & 3n) === 0n))) &&
+      (
+        al_bool((lo < hiC)) &&
+        (
+          al_bool((stringFind(seg, n2, lo) >= lo)) &&
+          al_bool((stringFind(seg, n2, lo) <= al_wrap((hiC - al_len(n2)))))
+        )
+      )
+    );
+    if ((al_truthy(ok) && (found >= 0n))) {
+      return -2n;
+    } else if (al_truthy(ok)) {
+      return xacElfFindMhLoop(seg, n1, n2, minGap, maxGap, align4, al_wrap((p + 1n)), p);
+    } else {
+      return xacElfFindMhLoop(seg, n1, n2, minGap, maxGap, align4, al_wrap((p + 1n)), found);
+    }
+  }
+}
+
+/** Patch an open ELF64 executable fd in place with compile-time `--gc-max-heap` in `rt_w1s_baked_max_heap`. */
+// local
+/** @caps !fs */
+function xacPatchElfMaxHeapFd(fd: bigint, gcmhS: string): XacResult<string> {
+  const hdr = fdPread(fd, 64n, 0n);
+  if (((al_len(hdr) < 64n) ||
+    (!(al_at(hdr, 0n) === 127n)) ||
+    (!(al_at(hdr, 1n) === 69n)) ||
+    (!(al_at(hdr, 2n) === 76n)) ||
+    (!(al_at(hdr, 3n) === 70n)) ||
+    (!(al_at(hdr, 4n) === 2n)))) {
+    return cons(null, "cannot apply --gc-max-heap: output is not an ELF64 executable");
+  } else {
+    const mach = xacElfU16(hdr, 18n);
+    const isA64 = al_bool((mach === 183n));
+    const phoff = xacElfU64Lo(hdr, 32n);
+    const phent = xacElfU16(hdr, 54n);
+    const phnum = xacElfU16(hdr, 56n);
+    if ((((!(mach === 62n)) && (!al_truthy(isA64))) || (phent < 56n) || (phnum <= 0n) || (phnum > 64n))) {
+      return cons(null, "cannot apply --gc-max-heap: unsupported ELF64 header layout");
+    } else {
+      const ph = fdPread(fd, al_wrap((phent * phnum)), phoff);
+      const rx = ((al_len(ph) < al_wrap((phent * phnum))) ? null : xacElfFindRxSpan(ph, 0n, phnum, phent));
+      if ((rx === null)) {
+        return cons(null, "cannot apply --gc-max-heap: missing executable PT_LOAD segment");
+      } else {
+        const rxOff = head(rx);
+        const rxSz = ((tail(rx) > 134217728n) ? 134217728n : tail(rx));
+        const seg = fdPread(fd, rxSz, rxOff);
+        const raw4k = xacClampElfMaxHeap4k(gcmhS, isA64);
+        const n1 = (
+          al_truthy(isA64)
+            ? bytesConcat([bytesU32(3531604000n), bytesU32(4071271072n), bytesU32(4073302272n), bytesU32(4074850912n)])
+            : bytesConcat([bytesByte(72n), bytesByte(184n), bytesU32(1431633921n), bytesU32(173231432n)])
+        );
+        const n2 = (
+          al_truthy(isA64)
+            ? bytesConcat([bytesU32(3531604032n), bytesU32(4071271072n), bytesU32(4073302272n), bytesU32(4074850912n)])
+            : bytesConcat([bytesByte(72n), bytesByte(184n), bytesU32(1431633922n), bytesU32(173231432n)])
+        );
+        const pos = xacElfFindMhLoop(seg, n1, n2, (al_truthy(isA64) ? 16n : 10n), (al_truthy(isA64) ? 44n : 36n), isA64, 0n, -1n);
+        if ((pos === -1n)) {
+          return cons(true, "");
+        } else if ((pos < 0n)) {
+          return cons(null, "cannot apply --gc-max-heap: ambiguous rt_w1s_baked_max_heap site");
+        } else if (al_truthy(isA64)) {
+          const i0 = (3531603968n | al_wrap(((raw4k & 65535n) << 5n)));
+          const i1 = (4070572032n | al_wrap((((raw4k >> 16n) & 65535n) << 5n)));
+          const w = fdPwrite(fd, bytesConcat([bytesU32(i0), bytesU32(i1)]), al_wrap((rxOff + pos)));
+          if ((w === 8n)) {
+            return cons(true, "");
+          } else {
+            return cons(null, "cannot apply --gc-max-heap: failed patching AArch64 cap");
+          }
+        } else {
+          const w = fdPwrite(fd, bytesU32(raw4k), al_wrap((rxOff + al_wrap((pos + 2n)))));
+          if ((w === 4n)) {
+            return cons(true, "");
+          } else {
+            return cons(null, "cannot apply --gc-max-heap: failed patching x86-64 cap");
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Propagate compile-time `--gc-max-heap` into a staged ELF64 executable without altering file permissions. */
+/** @caps (!fs !try) */
+export function xacPatchElfMaxHeap(binPath: string, gcmhS: string): XacResult<string> {
+  const fd = fdOpen(binPath, 66n, 0n);
+  if ((fd < 0n)) {
+    return cons(null, ("cannot open staged ELF for --gc-max-heap propagation: " + binPath));
+  } else {
+    const tr = xaTry(
+      ((): XacResult<string> => {
+        return xacPatchElfMaxHeapFd(fd, gcmhS);
+      })
+    );
+    const _cl = fdClose(fd);
+    if (al_eq(al_at(tr, 0n), sym("ok"))) {
+      return al_at(tr, 1n);
+    } else {
+      return cons(null, ("failed applying --gc-max-heap to ELF64 output: " + al_str(al_at(tr, 1n))));
+    }
+  }
+}
+
 /** Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size. */
 /** @caps (!io !fs !exec !try) */
 export function xacBuildElfAs(opts: XacOpts, compiler: string, binPath: string, bname: string, t0: bigint, emitOk: boolean): bigint {
@@ -1697,7 +1851,13 @@ export function xacBuildElfAs(opts: XacOpts, compiler: string, binPath: string, 
       }
     } else {
       const gcszS = (opts.get("gc-size") ?? null);
-      const pr = (al_truthy(xacPosUintStr(gcszS)) ? xacPatchElfGcSize(binPath, gcszS) : cons(true, ""));
+      const gcmhS = (opts.get("gc-max-heap") ?? null);
+      const pr0 = (al_truthy(xacPosUintStr(gcszS)) ? xacPatchElfGcSize(binPath, gcszS) : cons(true, ""));
+      const pr = (
+        (al_truthy(head(pr0)) && al_truthy(xacPosUintStr(gcmhS)))
+          ? xacPatchElfMaxHeap(binPath, gcmhS)
+          : pr0
+      );
       if ((head(pr) === null)) {
         return xacErrOpts(opts, "compile", tail(pr), 1n, t0);
       } else {
@@ -1715,7 +1875,7 @@ export function xacBuildElf(opts: XacOpts, compiler: string, binPath: string, t0
 
 /**
  * Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
- * (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size` or profiling).
+ * (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size`, `--gc-max-heap`, or profiling).
  */
 export function xacFastEligibleP(opts: XacOpts): boolean {
   return (
@@ -1733,12 +1893,15 @@ export function xacFastEligibleP(opts: XacOpts): boolean {
               (
                 al_bool(((opts.get("gc-size") ?? null) === null)) &&
                 (
-                  al_bool(((opts.get("verify-ir") ?? null) === null)) &&
+                  al_bool(((opts.get("gc-max-heap") ?? null) === null)) &&
                   (
-                    al_bool((!(al_equal((opts.get("fp-contract") ?? null), "fast")))) &&
+                    al_bool(((opts.get("verify-ir") ?? null) === null)) &&
                     (
-                      al_bool(((opts.get("profile") ?? null) === null)) &&
-                      al_bool(((opts.get("debug-info") ?? null) === null))
+                      al_bool((!(al_equal((opts.get("fp-contract") ?? null), "fast")))) &&
+                      (
+                        al_bool(((opts.get("profile") ?? null) === null)) &&
+                        al_bool(((opts.get("debug-info") ?? null) === null))
+                      )
                     )
                   )
                 )

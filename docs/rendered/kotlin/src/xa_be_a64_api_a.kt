@@ -2522,8 +2522,9 @@ fun xaAirIpaMarkSvNomv(funcs: Any?): Any? {
     if ((nth(2L, sd)) == null) {
         return funcs
     } else {
-        val okM = xaAirIpaSvnmFixpoint(nth(2L, sd), nth(0L, sd), nth(1L, sd), nth(1L, sc), nth(2L, sc), true)
         val a64M = xaAirIpaSvnmFixpoint(nth(2L, sd), nth(0L, sd), nth(1L, sd), nth(1L, sc), nth(2L, sc), null)
+        val ok0 = xaAirIpaSvnmFixpoint(nth(2L, sd), nth(0L, sd), nth(1L, sd), nth(1L, sc), nth(2L, sc), true)
+        val okM = xaAirIpaSvnmX64Clean(funcs, a64M, ok0)
         if (okM.size == 0L && a64M.size == 0L) {
             return funcs
         } else {

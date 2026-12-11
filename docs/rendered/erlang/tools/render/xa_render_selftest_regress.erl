@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 64 fns, 0 structs | 26 effectful]
+% [Alien pure view (erlang) | 67 fns, 0 structs | 29 effectful]
 % effects: sys-exec=10
 -module(alien_mod).
--export([xar_st_wave2_typing/1, xar_st_sol_1_shebang_eof/1, xar_st_neon_n23_n24_n25/1, xar_st_t7_types_all_langs/1, xar_st_max_line_len_loop/4, xar_st_readable_multiline/1, xar_st_r17_improper_case_ok/2, xar_st_check_erl_str/2, xar_st_neon_r1_r9/1, xar_st_run_erl/5, xar_st_repeat_a/2, xar_st_neon_r10_r17/1, xar_st_neon_r1_r17/1, xar_st_repeat_byte/3, xar_st_neon_adv_h1_h6/1, xar_st_neon_adv_m1_l2/1, xar_st_neon_adv_extra/1, xar_st_neon_adv_12/1, xar_st_render_all7/2, xar_st_validate_all7/4, xar_st_w8_slash_adt_ok/1, xar_st_w8_slash_mod_ok/2, xar_st_w8_ctor_mangle/1, xar_st_w8_bug_render/1, xar_st_t9a_src/0, xar_st_t9a_rs_src/0, xar_st_t9a_rs_shim/0, xar_st_t9a_py_tail/0, xar_st_t9a_js_tail/0, xar_st_t9a_py_ok/1, xar_st_t9a_js_ok/1, xar_st_t9a_ts_ok/1, xar_st_t9a_rs_ok/1, xar_st_t9a_go_ok/1, xar_st_t9a_erl_ok/1, xar_st_t9a_cpp_extra_src/0, xar_st_t9a_cpp_ok/2, xar_st_t9a_cmp_ok/2, xar_st_t9a_types_all_langs/1, xar_st_cpp_check_one/3, xar_st_cpp/1, xar_st_t9a_fix_src/0, xar_st_t9a_fix_rs_src/0, xar_st_t9a_fix_or_src/0, xar_st_t9a_fix_py_tail/0, xar_st_t9a_fix_js_tail/0, xar_st_t9a_fix_py_ok/1, xar_st_t9a_fix_js_ok/1, xar_st_t9a_fix_ts_ok/1, xar_st_t9a_fix_rs_ok/2, xar_st_t9a_fix_go_ok/1, xar_st_t9a_fix_erl_ok/1, xar_st_t9a_fix_cpp_ok/1, xar_st_t9a_fixes/1, xar_st_cpp_nest_acc/2, xar_st_cpp_regress/1, xar_st_audit_len_nan/1, xar_st_render_esc_inject/1, xar_st_t9b_src/0]).
+-export([xar_st_wave2_typing/1, xar_st_sol_1_shebang_eof/1, xar_st_neon_n23_n24_n25/1, xar_st_t7_types_all_langs/1, xar_st_max_line_len_loop/4, xar_st_readable_multiline/1, xar_st_r17_improper_case_ok/2, xar_st_check_erl_str/2, xar_st_neon_r1_r9/1, xar_st_run_erl/5, xar_st_repeat_a/2, xar_st_neon_r10_r17/1, xar_st_neon_r1_r17/1, xar_st_repeat_byte/3, xar_st_neon_adv_h1_h6/1, xar_st_neon_adv_m1_l2/1, xar_st_neon_adv_extra/1, xar_st_neon_adv_12/1, xar_st_render_all7/2, xar_st_validate_all7/4, xar_st_w8_slash_adt_ok/1, xar_st_w8_slash_mod_ok/2, xar_st_w8_ctor_mangle/1, xar_st_w8_bug_render/1, xar_st_t9a_src/0, xar_st_t9a_rs_src/0, xar_st_t9a_rs_shim/0, xar_st_t9a_py_tail/0, xar_st_t9a_js_tail/0, xar_st_t9a_py_ok/1, xar_st_t9a_js_ok/1, xar_st_t9a_ts_ok/1, xar_st_t9a_rs_ok/1, xar_st_t9a_go_ok/1, xar_st_t9a_erl_ok/1, xar_st_t9a_cpp_extra_src/0, xar_st_t9a_cpp_ok/2, xar_st_t9a_cmp_ok/2, xar_st_t9a_types_all_langs/1, xar_st_cpp_check_one/3, xar_st_cpp/1, xar_st_t9a_fix_src/0, xar_st_t9a_fix_rs_src/0, xar_st_t9a_fix_or_src/0, xar_st_t9a_fix_py_tail/0, xar_st_t9a_fix_js_tail/0, xar_st_t9a_fix_py_ok/1, xar_st_t9a_fix_js_ok/1, xar_st_t9a_fix_ts_ok/1, xar_st_t9a_fix_rs_ok/2, xar_st_t9a_fix_go_ok/1, xar_st_t9a_fix_erl_ok/1, xar_st_t9a_fix_cpp_ok/1, xar_st_t9a_fixes/1, xar_st_cpp_nest_acc/2, xar_st_cpp_regress/1, xar_st_audit_len_nan/1, xar_st_render_esc_inject/1, xar_st_render_malformed/0, xar_st_t9b_src/0]).
 
 %% Wave 2 typing parity: explicit fn type params, type aliases (concrete/generic/module-scoped/phantom),
 %% and checked `(fn () R)` / `(fn (A B) R)` across all 7 targets with live python3, node, gofmt, and erlc.
@@ -3362,6 +3362,87 @@ xar_st_render_esc_inject(Td) ->
                 end
             )
     end.
+
+%% Render every malformed/dotted AST probe across `langs` under `xa-try`, returning `""` on full pass or the first failure label.
+% local
+% !caps: (!try)
+xar_st_malformed_loop(Cases, Langs) ->
+    case (Cases =:= nil orelse Cases =:= []) of
+        true -> "";
+        false ->
+            C = al_car(Cases),
+            Cname = al_car(C),
+            Src = al_cdr(C),
+            Pres = xar_parse_lisp(Src),
+            case al_null(al_car(Pres)) of
+                true -> (Cname ++ ": parse failed");
+                false ->
+                    Fail = xar_st_malformed_langs(Cname, Src, al_cdr(Pres), Langs),
+                    case (al_len(Fail) > 0) of
+                        true -> Fail;
+                        false -> xar_st_malformed_loop(al_cdr(Cases), Langs)
+                    end
+            end
+    end.
+
+%% Render one malformed/dotted probe across all target languages and return `""` when none crash or stack-overflow.
+% local
+% !caps: (!try)
+% -spec xar_st_malformed_langs(string(), string(), any(), any()) -> any().
+xar_st_malformed_langs(Cname, Src, Forms, Langs) ->
+    case (Langs =:= nil orelse Langs =:= []) of
+        true -> "";
+        false ->
+            Lang = al_car(Langs),
+            Tr = al_try(fun() -> case (Lang =:= "compact") of
+        true -> xar_render_compact_src(Src, Forms, #{});
+        false -> xar_render_program_src(Src, Forms, Lang, nil)
+    end end),
+            case ((is_tuple(Tr) andalso element(1, Tr) =:= al_vec) andalso (al_at(Tr, 0) =:= ok)) of
+                true -> xar_st_malformed_langs(Cname, Src, Forms, al_cdr(Langs));
+                false ->
+                    (Cname ++ "[" ++ Lang ++ "]: " ++ al_str(case (is_tuple(Tr) andalso element(1, Tr) =:= al_vec) of
+    true -> al_at(Tr, 1);
+    false -> Tr
+end))
+            end
+    end.
+
+%% Verify malformed short forms and dotted AST lists never trigger stack overflow, Expected pair, or Runtime type error
+%% in any of the 10 renderer targets (`py`, `js`, `ts`, `rust`, `go`, `erl`, `cpp`, `swift`, `kotlin`, `compact`).
+% !caps: (!io !try)
+xar_st_render_malformed() ->
+    Langs = ["py", "js", "ts", "rust", "go", "erl", "cpp", "swift", "kotlin", "compact"],
+    Cases = [
+        al_cons("let-empty", "(def f () (let))\n"),
+        al_cons("bind-1", "(def f () (bind (a)))\n"),
+        al_cons("match-empty", "(def f () (match))\n"),
+        al_cons("setq-1", "(def f (x) (setq x))\n"),
+        al_cons("while-empty", "(def f () (while))\n"),
+        al_cons("data-num", "(data D 123)\n"),
+        al_cons("def-bad-ps", "(def f 1 2)\n"),
+        al_cons("dot-top", "(1 . 2)\n"),
+        al_cons("dot-cond", "(def f () (cond (t . 1)))\n"),
+        al_cons("dot-match", "(def f (x) (match x (1 . 2)))\n"),
+        al_cons("dot-struct", "(struct S (a . i64))\n"),
+        al_cons("dot-data", "(data D (A (x i64)) . b)\n"),
+        al_cons("dot-mod", "(module M (def f () 1) . 2)\n"),
+        al_cons("dot-import", "(import a . b)\n"),
+        al_cons("dot-type", "(type T (a . b))\n"),
+        al_cons("dot-call", "(def f (x) (+ 1 . x))\n"),
+        al_cons("dot-while", "(def f () (while t . 1))\n"),
+        al_cons("dot-progn", "(def f () (progn 1 . 2))\n")
+    ],
+    Fail = xar_st_malformed_loop(Cases, Langs),
+    Ok = (al_len(Fail) =:= 0),
+    xar_st_report(
+        "render-malformed",
+        Ok,
+        case al_truthy(Ok) of
+            true -> "malformed & dotted AST forms render cleanly across all 10 targets";
+            false -> Fail
+        end
+    ).
 
 %% Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`
 %% declarations and their `!io` applications, plus all six length-indexed vector annotations.

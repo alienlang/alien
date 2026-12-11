@@ -314,7 +314,7 @@ These are throughput references, not equal-output comparisons: no pixels were co
 
 - The box row uses a 1/4 scale because libyuv replaces its box filter with bilinear at scales of 0.5 or larger and with point sampling at odd integer steps. At 1/4 it runs `ScaleARGBDown4Box`, two cascaded rounded 2x2 box passes, which is close to but not exactly a single rounded 4x4 mean.
 - A scalar C `-O3` tetrahedral 33-point 3D LUT reference (validated: an identity table is exact and a constant-white table returns 255) takes `28.5 ms` per frame with reused buffers. libyuv has no 3D LUT. The scratch reference precomputes floor positions, not the rounded positions of Section 4.6, so for non-affine tables its bytes can differ by one (input `(0, 13, 7)` on the timed grade table gives `(1, 3, 0)` instead of `(2, 3, 0)`); the timing is directional, and an equal-output comparison needs the rounded rule and a non-affine check first.
-- Cause on the Alien side: [`image_ops`](../lib/image_ops.aln) reads and writes every sample through generic [`read-sample`](../lib/image_ops.aln#L53) and [`write-sample`](../lib/image_ops.aln#L59) calls that branch on bit depth, inside per-channel recursion ([`bilin-px-ch`](../lib/image_ops.aln#L383)).
+- Cause on the Alien side: [`image_ops`](../lib/image_ops.aln) reads and writes every sample through generic [`read-sample`](../lib/image_ops.aln#L53) and [`write-sample`](../lib/image_ops.aln#L59) calls that branch on bit depth, inside per-channel recursion ([`bilin-px-ch`](../lib/image_ops.aln#L386)).
 - Implication for G5, for the scalar C LUT alone and before any other stage:
   - One core: `28.5 ms`.
   - Four cores with perfect scaling: about `7.1 ms`.

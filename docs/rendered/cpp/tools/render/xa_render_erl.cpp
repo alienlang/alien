@@ -1545,7 +1545,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// Render a list of Alien type expressions into Erlang `-type`/`-spec` syntax strings.
 [[nodiscard]] AlVal xar_erl_render_type_list(auto tys, auto env, auto stbl, auto tpset, auto acc) {
-  if (al_is_null(tys)) {
+  if (!al_is_pair(tys)) {
     return al_reverse(acc);
   } else {
     return xar_erl_render_type_list(
@@ -2878,10 +2878,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// Render sequence of expressions (progn / body). If in-seq is nil and >1 expr, wrap in begin..end.
 [[nodiscard]] std::tuple<AlVal, AlVal> xar_erl_render_seq_items(auto exprs, auto env, auto stbl, auto lvl, auto acc) {
-  if (al_is_null(exprs)) {
+  if (!al_is_pair(exprs)) {
     return std::make_tuple(al_reverse(acc), xar_erl_env_used(env));
   } else {
-    const auto is_last = al_is_null(al_tail(exprs));
+    const auto is_last = (!al_is_pair(al_tail(exprs)));
     const auto [s, u1] = xar_erl_expr(al_head(exprs), env, stbl, is_last, lvl);
     return xar_erl_render_seq_items(
       al_tail(exprs),
@@ -2896,9 +2896,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 /// Render a sequence of expressions as comma-separated Erlang statements, wrapping multi-expression bodies in `begin ... end` when needed.
 [[nodiscard]] std::tuple<AlVal, AlVal> xar_erl_render_body(auto exprs, auto env, auto stbl, auto in_seq, auto lvl) {
   const auto pad = xar_indent(lvl);
-  if (al_is_null(exprs)) {
+  if (!al_is_pair(exprs)) {
     return std::make_tuple("nil", xar_erl_env_used(env));
-  } else if (al_is_null(al_tail(exprs))) {
+  } else if (!al_is_pair(al_tail(exprs))) {
     return xar_erl_expr(al_head(exprs), env, stbl, in_seq, lvl);
   } else {
     const auto [items, u1] = xar_erl_render_seq_items(

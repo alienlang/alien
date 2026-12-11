@@ -926,7 +926,7 @@ xar_erl_bind_params_ex(Ps, IsMacro, Env, Stbl, AccN, AccT, AccP, AccU) ->
 
 %% Render a list of Alien type expressions into Erlang `-type`/`-spec` syntax strings.
 xar_erl_render_type_list(Tys, Env, Stbl, Tpset, Acc) ->
-    case (Tys =:= nil orelse Tys =:= []) of
+    case (not (is_list(Tys) andalso Tys =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             xar_erl_render_type_list(
@@ -2269,10 +2269,10 @@ xar_erl_cmp_op(Hn) ->
 
 %% Render sequence of expressions (progn / body). If in-seq is nil and >1 expr, wrap in begin..end.
 xar_erl_render_seq_items(Exprs, Env, Stbl, Lvl, Acc) ->
-    case (Exprs =:= nil orelse Exprs =:= []) of
+    case (not (is_list(Exprs) andalso Exprs =/= [])) of
         true -> {values, lists:reverse(Acc), xar_erl_env_used(Env)};
         false ->
-            IsLast = al_null(al_cdr(Exprs)),
+            IsLast = (not al_pairp(al_cdr(Exprs))),
             {values, S, U1} = xar_erl_expr(al_car(Exprs), Env, Stbl, IsLast, Lvl),
             xar_erl_render_seq_items(al_cdr(Exprs), xar_erl_env_with_used(Env, U1), Stbl, Lvl, al_cons(S, Acc))
     end.
@@ -2280,9 +2280,9 @@ xar_erl_render_seq_items(Exprs, Env, Stbl, Lvl, Acc) ->
 %% Render a sequence of expressions as comma-separated Erlang statements, wrapping multi-expression bodies in `begin ... end` when needed.
 xar_erl_render_body(Exprs, Env, Stbl, InSeq, Lvl) ->
     Pad = xar_indent(Lvl),
-    case (Exprs =:= nil orelse Exprs =:= []) of
+    case (not (is_list(Exprs) andalso Exprs =/= [])) of
         true -> {values, "nil", xar_erl_env_used(Env)};
-        false -> case al_null(al_cdr(Exprs)) of
+        false -> case (not al_pairp(al_cdr(Exprs))) of
             true -> xar_erl_expr(al_car(Exprs), Env, Stbl, InSeq, Lvl);
             false -> {values, Items, U1} = xar_erl_render_seq_items(
                 Exprs,

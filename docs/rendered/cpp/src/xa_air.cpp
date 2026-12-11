@@ -2077,7 +2077,8 @@ template <typename A = AlVal, typename B = AlVal>
     const auto n = xa_list_len(f);
     if (al_equal(hd, "kind") && al_equal(n, int64_t{2})) {
       return (al_is_str(al_nth(int64_t{1}, f)) &&
-        (!(al_is_null(xa_air_kind_info(al_nth(int64_t{1}, f))))));
+        (al_equal(al_nth(int64_t{1}, f), "list") ||
+          (!(al_is_null(xa_air_kind_info(al_nth(int64_t{1}, f)))))));
     } else if (al_equal(hd, "tag") && al_equal(n, int64_t{2})) {
       const auto tg = al_nth(int64_t{1}, f);
       return (al_is_int(tg) && (tg >= int64_t{0}) && (tg <= int64_t{7}));

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 139 fns, 0 structs | 58 effectful]
+// [Alien pure view (cpp) | 144 fns, 0 structs | 60 effectful]
 // effects: sys-exec=13
 
 #include <any>
@@ -516,6 +516,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     std::string out; for (const auto& s : xs) out += al_str(s); return out;
   } else { (void)xs; return {}; }
 }
+inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }
 inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
 inline AlVal al_parse_lisp(const std::string&) { return {}; }
@@ -533,6 +534,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 [[nodiscard]] XacStrlist xac_debug_map_strs(AlVal ps, XacStrlist acc);
 [[nodiscard]] XacStrlist xac_debug_push_each(std::string flag, XacStrlist paths, XacStrlist acc);
 [[nodiscard]] XacResult<std::string> xac_patch_elf_gc_size(std::string bin_path, std::string gcsz_s);
+[[nodiscard]] XacResult<std::string> xac_patch_elf_max_heap(std::string bin_path, std::string gcmh_s);
 [[nodiscard]] AlVal xac_current_dir();
 [[nodiscard]] std::string xac_caller_path(AlVal cwd, std::string path);
 [[nodiscard]] XacStrlist xac_stock_obj_compile_argv(XacOpts opts, std::string compiler, std::string obj_path);
@@ -1514,7 +1516,17 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                 }
               } else {
                 const auto gcsz_s = al_get(opts, "gc-size");
-                const auto pr = al_if((al_truthy(xac_elf_exe_target_p(opts)) && al_truthy(xac_pos_uint_str(gcsz_s))), [&]() { return xac_patch_elf_gc_size(bin_path, gcsz_s); }, [&]() { return al_cons(true, ""); });
+                const auto gcmh_s = al_get(opts, "gc-max-heap");
+                const auto pr0 = al_if((al_truthy(xac_elf_exe_target_p(opts)) && al_truthy(xac_pos_uint_str(gcsz_s))), [&]() { return xac_patch_elf_gc_size(bin_path, gcsz_s); }, [&]() { return al_cons(true, ""); });
+                const auto pr = [&]() -> AlVal {
+                  if (al_truthy(al_head(pr0)) &&
+                    al_truthy(xac_elf_exe_target_p(opts)) &&
+                    al_truthy(xac_pos_uint_str(gcmh_s))) {
+                    return xac_patch_elf_max_heap(bin_path, gcmh_s);
+                  } else {
+                    return pr0;
+                  }
+                }();
                 if (al_is_null(al_head(pr))) {
                   return xac_err_opts(opts, "compile", al_tail(pr), int64_t{1}, t0);
                 } else {
@@ -2277,6 +2289,203 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Clamp and align compile-time `--gc-max-heap` into `[65536, 4294967296]` and return 4 KiB units `16..1048576`.
+// local
+[[nodiscard]] int64_t xac_clamp_elf_max_heap_4k(std::string raw, bool is_a64) {
+  const auto v0 = xac_parse_uint(raw);
+  const auto v1 = [&]() -> AlVal {
+    if (al_is_null(v0)) {
+      return int64_t{65536};
+    } else if (v0 < int64_t{65536}) {
+      return int64_t{65536};
+    } else if (v0 > int64_t{4294967296LL}) {
+      return int64_t{4294967296LL};
+    } else {
+      return v0;
+    }
+  }();
+  const auto v2 = al_if(is_a64, [&]() { return (al_fx_add(v1, int64_t{16383}) & int64_t{-16384}); }, [&]() { return (al_fx_add(v1, int64_t{4095}) & int64_t{-4096}); });
+  const auto v3 = al_if((v2 > int64_t{4294967296LL}), [&]() { return int64_t{4294967296LL}; }, [&]() { return v2; });
+  return al_shr(v3, int64_t{12});
+}
+
+/// Scan ELF64 program headers for the first executable PT_LOAD segment `(p_offset . p_filesz)`, or nil.
+// local
+[[nodiscard]] AlVal xac_elf_find_rx_span(std::string ph, int64_t idx, int64_t phnum, int64_t phent) {
+  if (idx >= phnum) {
+    return nullptr;
+  } else {
+    const auto off = al_fx_mul(idx, phent);
+    const auto ptype = xac_elf_u32(ph, off);
+    const auto pflags = xac_elf_u32(ph, al_fx_add(off, int64_t{4}));
+    if ((ptype == int64_t{1}) && (!((pflags & int64_t{1}) == int64_t{0}))) {
+      return al_cons(xac_elf_u64_lo(ph, al_fx_add(off, int64_t{8})), xac_elf_u64_lo(ph, al_fx_add(off, int64_t{32})));
+    } else {
+      return xac_elf_find_rx_span(ph, al_fx_add(idx, int64_t{1}), phnum, phent);
+    }
+  }
+}
+
+/// Find a unique paired `rt_w1s_baked_max_heap` constant pair (`n1` followed by `n2` within `[min-gap, max-gap]`) in `seg`.
+/// Returns offset (>= 0), -1 if dead-stripped (zero matches), or -2 if ambiguous (multiple matches).
+// local
+[[nodiscard]] int64_t xac_elf_find_mh_loop(std::string seg, std::string n1, std::string n2, int64_t min_gap, int64_t max_gap, bool align4, int64_t pos, int64_t found) {
+  const auto p = al_string_find(seg, n1, pos);
+  if (p < int64_t{0}) {
+    return found;
+  } else {
+    const auto hi = al_fx_add(p, max_gap);
+    const auto hi_c = al_if((hi > al_len(seg)), [&]() { return al_len(seg); }, [&]() { return hi; });
+    const auto lo = al_fx_add(p, min_gap);
+    const auto ok = (((!align4) || ((p & int64_t{3}) == int64_t{0})) &&
+      (lo < hi_c) &&
+      (al_string_find(seg, n2, lo) >= lo) &&
+      (al_string_find(seg, n2, lo) <= al_fx_sub(hi_c, al_len(n2))));
+    if (al_truthy(ok) && (found >= int64_t{0})) {
+      return int64_t{-2};
+    } else if (al_truthy(ok)) {
+      return xac_elf_find_mh_loop(seg, n1, n2, min_gap, max_gap, align4, al_fx_add(p, int64_t{1}), p);
+    } else {
+      return xac_elf_find_mh_loop(
+        seg,
+        n1,
+        n2,
+        min_gap,
+        max_gap,
+        align4,
+        al_fx_add(p, int64_t{1}),
+        found
+      );
+    }
+  }
+}
+
+/// Patch an open ELF64 executable fd in place with compile-time `--gc-max-heap` in `rt_w1s_baked_max_heap`.
+// local
+// effects: !fs
+[[nodiscard]] XacResult<std::string> xac_patch_elf_max_heap_fd(int64_t fd, std::string gcmh_s) {
+  const auto hdr = fd_pread(fd, int64_t{64}, int64_t{0});
+  if ((al_len(hdr) < int64_t{64}) ||
+    (!(al_at_c<0>(hdr) == int64_t{127})) ||
+    (!(al_at_c<1>(hdr) == int64_t{69})) ||
+    (!(al_at_c<2>(hdr) == int64_t{76})) ||
+    (!(al_at_c<3>(hdr) == int64_t{70})) ||
+    (!(al_at_c<4>(hdr) == int64_t{2}))) {
+    return al_cons(nullptr, "cannot apply --gc-max-heap: output is not an ELF64 executable");
+  } else {
+    const auto mach = xac_elf_u16(hdr, int64_t{18});
+    const auto is_a64 = (mach == int64_t{183});
+    const auto phoff = xac_elf_u64_lo(hdr, int64_t{32});
+    const auto phent = xac_elf_u16(hdr, int64_t{54});
+    const auto phnum = xac_elf_u16(hdr, int64_t{56});
+    if (((!(mach == int64_t{62})) && (!al_truthy(is_a64))) ||
+      (phent < int64_t{56}) ||
+      (phnum <= int64_t{0}) ||
+      (phnum > int64_t{64})) {
+      return al_cons(nullptr, "cannot apply --gc-max-heap: unsupported ELF64 header layout");
+    } else {
+      const auto ph = fd_pread(fd, al_fx_mul(phent, phnum), phoff);
+      const auto rx = al_if((al_len(ph) < al_fx_mul(phent, phnum)), [&]() { return nullptr; }, [&]() { return xac_elf_find_rx_span(ph, int64_t{0}, phnum, phent); });
+      if (al_is_null(rx)) {
+        return al_cons(nullptr, "cannot apply --gc-max-heap: missing executable PT_LOAD segment");
+      } else {
+        const auto rx_off = al_head(rx);
+        const auto rx_sz = al_if((al_tail(rx) > int64_t{134217728}), [&]() { return int64_t{134217728}; }, [&]() { return al_tail(rx); });
+        const auto seg = fd_pread(fd, rx_sz, rx_off);
+        const auto raw4k = xac_clamp_elf_max_heap_4k(gcmh_s, al_truthy(is_a64));
+        const auto n1 = [&]() -> AlVal {
+          if (al_truthy(is_a64)) {
+            return al_bytes_concat(al_list(
+              al_bytes_u32(int64_t{3531604000LL}),
+              al_bytes_u32(int64_t{4071271072LL}),
+              al_bytes_u32(int64_t{4073302272LL}),
+              al_bytes_u32(int64_t{4074850912LL})
+            ));
+          } else {
+            return al_bytes_concat(al_list(
+              al_bytes_byte(int64_t{72}),
+              al_bytes_byte(int64_t{184}),
+              al_bytes_u32(int64_t{1431633921}),
+              al_bytes_u32(int64_t{173231432})
+            ));
+          }
+        }();
+        const auto n2 = [&]() -> AlVal {
+          if (al_truthy(is_a64)) {
+            return al_bytes_concat(al_list(
+              al_bytes_u32(int64_t{3531604032LL}),
+              al_bytes_u32(int64_t{4071271072LL}),
+              al_bytes_u32(int64_t{4073302272LL}),
+              al_bytes_u32(int64_t{4074850912LL})
+            ));
+          } else {
+            return al_bytes_concat(al_list(
+              al_bytes_byte(int64_t{72}),
+              al_bytes_byte(int64_t{184}),
+              al_bytes_u32(int64_t{1431633922}),
+              al_bytes_u32(int64_t{173231432})
+            ));
+          }
+        }();
+        const auto pos = xac_elf_find_mh_loop(
+          seg,
+          n1,
+          n2,
+          (al_truthy(is_a64) ? int64_t{16} : int64_t{10}),
+          (al_truthy(is_a64) ? int64_t{44} : int64_t{36}),
+          al_truthy(is_a64),
+          int64_t{0},
+          int64_t{-1}
+        );
+        if (pos == int64_t{-1}) {
+          return al_cons(true, "");
+        } else if (pos < int64_t{0}) {
+          return al_cons(nullptr, "cannot apply --gc-max-heap: ambiguous rt_w1s_baked_max_heap site");
+        } else if (al_truthy(is_a64)) {
+          const auto i0 = (int64_t{3531603968LL} | al_shl((raw4k & int64_t{65535}), int64_t{5}));
+          const auto i1 = (int64_t{4070572032LL} | al_shl((al_shr(raw4k, int64_t{16}) & int64_t{65535}), int64_t{5}));
+          const auto w = fd_pwrite(
+            fd,
+            al_bytes_concat(al_list(al_bytes_u32(i0), al_bytes_u32(i1))),
+            al_fx_add(rx_off, pos)
+          );
+          if (w == int64_t{8}) {
+            return al_cons(true, "");
+          } else {
+            return al_cons(nullptr, "cannot apply --gc-max-heap: failed patching AArch64 cap");
+          }
+        } else {
+          const auto w = fd_pwrite(fd, al_bytes_u32(raw4k), al_fx_add(rx_off, al_fx_add(pos, int64_t{2})));
+          if (w == int64_t{4}) {
+            return al_cons(true, "");
+          } else {
+            return al_cons(nullptr, "cannot apply --gc-max-heap: failed patching x86-64 cap");
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Propagate compile-time `--gc-max-heap` into a staged ELF64 executable without altering file permissions.
+// effects: (!fs !try)
+[[nodiscard]] XacResult<std::string> xac_patch_elf_max_heap(std::string bin_path, std::string gcmh_s) {
+  const auto fd = fd_open(bin_path, int64_t{66}, int64_t{0});
+  if (fd < int64_t{0}) {
+    return al_cons(nullptr, al_cat("cannot open staged ELF for --gc-max-heap propagation: ", bin_path));
+  } else {
+    const auto tr = al_try([=]() -> XacResult<std::string> {
+      return xac_patch_elf_max_heap_fd(fd, gcmh_s);
+    });
+    [[maybe_unused]] const auto _cl = fd_close(fd);
+    if (al_eq(al_at_c<0>(tr), al_sym("ok"))) {
+      return al_at_c<1>(tr);
+    } else {
+      return al_cons(nullptr, al_cat("failed applying --gc-max-heap to ELF64 output: ", al_str(al_at_c<1>(tr))));
+    }
+  }
+}
+
 /// Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 // effects: (!io !fs !exec !try)
 [[nodiscard]] int64_t xac_build_elf_as(XacOpts opts, std::string compiler, std::string bin_path, std::string bname, int64_t t0, bool emit_ok) {
@@ -2309,7 +2518,9 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       }
     } else {
       const auto gcsz_s = al_get(opts, "gc-size");
-      const auto pr = al_if(al_truthy(xac_pos_uint_str(gcsz_s)), [&]() { return xac_patch_elf_gc_size(bin_path, gcsz_s); }, [&]() { return al_cons(true, ""); });
+      const auto gcmh_s = al_get(opts, "gc-max-heap");
+      const auto pr0 = al_if(al_truthy(xac_pos_uint_str(gcsz_s)), [&]() { return xac_patch_elf_gc_size(bin_path, gcsz_s); }, [&]() { return al_cons(true, ""); });
+      const auto pr = al_if((al_truthy(al_head(pr0)) && al_truthy(xac_pos_uint_str(gcmh_s))), [&]() { return xac_patch_elf_max_heap(bin_path, gcmh_s); }, [&]() { return pr0; });
       if (al_is_null(al_head(pr))) {
         return xac_err_opts(opts, "compile", al_tail(pr), int64_t{1}, t0);
       } else {
@@ -2326,7 +2537,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 }
 
 /// Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
-/// (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size` or profiling).
+/// (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size`, `--gc-max-heap`, or profiling).
 [[nodiscard]] bool xac_fast_eligible_p(XacOpts opts) {
   return ((!(al_is_null(al_get(opts, "fast")))) &&
     (!al_truthy(xac_non_x64_target_p(opts))) &&
@@ -2335,6 +2546,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     al_is_null(al_get(opts, "emit-air-l")) &&
     al_is_null(al_get(opts, "xao-cache")) &&
     al_is_null(al_get(opts, "gc-size")) &&
+    al_is_null(al_get(opts, "gc-max-heap")) &&
     al_is_null(al_get(opts, "verify-ir")) &&
     (!(al_equal(al_get(opts, "fp-contract"), "fast"))) &&
     al_is_null(al_get(opts, "profile")) &&

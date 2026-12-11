@@ -2792,17 +2792,24 @@ fun xaBeWasmMchkPlan(blks: Any?, infos: Any?, nb: Any?, scfg: Any?, ng: Any?, va
     val sp2 = if ((nth(2L, lhR)).size > 0L) (sp1 + ("lhoist" to nth(2L, lhR))) else sp1
     val sp3 = if ((nth(3L, lhR)).size > 0L) (sp2 + ("ghoist" to nth(3L, lhR))) else sp2
     val sp4 = if (vlh.size > 0L) (sp3 + ("vlh" to vlh)) else sp3
-    return Pair(res.first, sp4)
+    val sp5 = if (aff.size > 0L) (sp4 + ("aff" to aff)) else sp4
+    return Pair(res.first, sp5)
 }
 
 // True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 fun xaBeWasmInlineMemP(bi: Any?, fx_2: Any?, mc: Any?): Any? {
     return (!(xaBeWasmO(mc, "compact") != null) &&
         !(fx_2["rt-p"] != null) &&
-        run {
-            val ilb = fx_2["in-loop-blks"]
-            (ilb != null && ilb[bi] != null)
-        })
+        (run {
+                val ilb = fx_2["in-loop-blks"]
+                (ilb != null && ilb[bi] != null)
+            } ||
+            (fx_2["use-tlim8"] != null &&
+                run {
+                    val scfg = fx_2["scfg"]
+                    (scfg != null &&
+                        !(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0L, scfg), bi)), "cold") != null))
+                })))
 }
 
 // Compare `addr - 4096` on the stack against the `nb`-byte limit, reading hoisted `$tlim8` when active.
@@ -2929,11 +2936,28 @@ private fun xaBeWasmUncheckedMoff(k: Any?): Any? {
 }
 
 // Push an already-proven-safe i32 indexed address `(wrap(base) + wrap(idx)*scale)` (+ k when outside 0..4096).
+// Reuses preheader-hoisted `i32` base/IV locals from `b32-map` when available to avoid redundant `i32.wrap_i64` ops.
 private fun xaBeWasmUncheckedAddrx(base: Any?, idx: Any?, scale: Any?, k: Any?, fx_2: Any?, mc: Any?, acc: Any?): Any? {
-    val r0 = xaBeWasmOp(base, 126L, null, fx_2, mc, acc)
-    val a0 = xaObjWasmOp(167L, r0.first)
-    val r1 = xaBeWasmOp(idx, 126L, null, fx_2, r0.second, a0)
-    val a1 = xaObjWasmOp(167L, r1.first)
+    val bm = fx_2["b32-map"]
+    val bl = if (bm != null && xaAirVOpTag(base) == "var") bm[xaAirVOpArg1(base).toString()] else null
+    val r0 = run {
+        if (bl != null) {
+            Pair(xaObjWasmLocalGet(bl, acc), mc)
+        } else {
+            val rb = xaBeWasmOp(base, 126L, null, fx_2, mc, acc)
+            Pair(xaObjWasmOp(167L, rb.first), rb.second)
+        }
+    }
+    val il = if (bm != null && xaAirVOpTag(idx) == "var") bm[xaAirVOpArg1(idx).toString()] else null
+    val r1 = run {
+        if (il != null) {
+            Pair(xaObjWasmLocalGet(il, r0.first), r0.second)
+        } else {
+            val ri = xaBeWasmOp(idx, 126L, null, fx_2, r0.second, r0.first)
+            Pair(xaObjWasmOp(167L, ri.first), ri.second)
+        }
+    }
+    val a1 = r1.first
     val sk = if (xaAirVOpTag(scale) == "imm-i") xaAirVOpArg1(scale) else 0L
     val a2 = run {
         when {

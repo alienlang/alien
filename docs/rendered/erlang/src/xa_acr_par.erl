@@ -881,7 +881,7 @@ xa_acr_par_map_abi() ->
                         [
                             [nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0]],
                             [nc0, i64, [shl, nw, 2]],
-                            [nc1, i64, ['if', ['<', nc0, 2], 2, ['if', ['>', nc0, 64], 64, nc0]]],
+                            [nc1, i64, ['if', ['<', nc0, 2], 2, ['if', ['>', nc0, 256], 256, nc0]]],
                             [nchunks, i64, ['if', ['>', nc1, n], n, nc1]],
                             [cfuts, val, [call, "rt_w2p_alloc_vec_nil", nchunks]],
                             [c, i64, 1]
@@ -1267,7 +1267,7 @@ xa_acr_par_fold_par() ->
                 [
                     [nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0]],
                     [max_g0, i64, [shl, nw, 2]],
-                    [max_g, i64, ['if', ['<', max_g0, 2], 2, ['if', ['>', max_g0, 64], 64, max_g0]]],
+                    [max_g, i64, ['if', ['<', max_g0, 2], 2, ['if', ['>', max_g0, 256], 256, max_g0]]],
                     [k0, i64, [shr, n, 5]],
                     [nchunks, i64, ['if', ['<', k0, 1], 1, ['if', ['>', k0, 4096], 4096, k0]]],
                     [ngroups, i64, ['if', ['>', nchunks, max_g], max_g, nchunks]],
@@ -1627,7 +1627,7 @@ xa_acr_par_run_abi() ->
                         [
                             [nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0]],
                             [max_dir0, i64, [shl, nw, 2]],
-                            [max_dir, i64, ['if', ['<', max_dir0, 16], 16, ['if', ['>', max_dir0, 64], 64, max_dir0]]]
+                            [max_dir, i64, ['if', ['<', max_dir0, 16], 16, ['if', ['>', max_dir0, 256], 256, max_dir0]]]
                         ],
                         [
                             'if',

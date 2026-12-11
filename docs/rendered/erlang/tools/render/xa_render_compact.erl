@@ -1166,7 +1166,7 @@ xar_cs_add_data_fields(Vn, Fnames, Acc) ->
 
 %% Record generated data constructor, predicate (`V-p`), and field accessor names in the top-level shadow map.
 xar_cs_add_data_variants(Vs, Acc) ->
-    case (Vs =:= nil orelse Vs =:= []) of
+    case (not (is_list(Vs) andalso Vs =/= [])) of
         true -> Acc;
         false ->
             V = al_car(Vs),
@@ -1224,7 +1224,7 @@ xar_cs_add_impl_members(Ds, Acc) ->
 
 %% Collect all top-level and module-nested definition, macro, struct, data, and `:only`-imported names that shadow builtin aliases.
 xar_cs_collect_topfns_loop(Forms, Acc) ->
-    case (Forms =:= nil orelse Forms =:= []) of
+    case (not (is_list(Forms) andalso Forms =/= [])) of
         true -> Acc;
         false ->
             F = al_car(Forms),

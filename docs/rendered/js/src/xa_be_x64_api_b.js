@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 123 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 126 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2290,5 +2290,60 @@ function xaBeX64CompileJitSandbox(forms0, symalist, jitvbase, caps) {
   const mod1f = xaInferFixparams(mod1c);
   const mod1ty = xaInferTypesMod(mod1f);
   return xaBeX64CompileJitFromCmod(mod1ty, symalist, jitvbase);
+}
+
+/**
+ * Strictly audited x86-64 pure XMM-to-memory store opcodes (`movsd`/`movupd`/`movss [base+disp], xmm`)
+ * proven against `xa-enc-pfx-xmem-raw` to never write any GPR (`r11`, `b`, `i`) or alter control flow.
+ */
+// local
+function xaBeX64Lea11SafeOpP(op) {
+  switch (op) {
+    case 96n:
+    case 98n:
+    case 115n:
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Eliminate back-to-back identical `(148 11 b i sc d)` (`lea r11, [b + i*2^sc + d]`) across non-GPR stores/FP ops. */
+// local
+function xaBeX64DedupLea11Loop(xs, cur, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 148n) &&
+      (xaListLen(ins) >= 4n) &&
+      (nth(1n, ins) === 11n) &&
+      (!(nth(2n, ins) === 11n)) &&
+      (!(nth(3n, ins) === 11n)))) {
+      if (al_equal(ins, cur)) {
+        return xaBeX64DedupLea11Loop(tail(xs), cur, acc);
+      } else {
+        return xaBeX64DedupLea11Loop(tail(xs), ins, cons(ins, acc));
+      }
+    } else if (((!(cur === null)) && al_truthy(xaBeX64Lea11SafeOpP(op)))) {
+      return xaBeX64DedupLea11Loop(tail(xs), cur, cons(ins, acc));
+    } else {
+      return xaBeX64DedupLea11Loop(tail(xs), null, cons(ins, acc));
+    }
+  }
+}
+
+/** Drop redundant duplicate `lea r11, [base + idx*sc + disp]` instructions emitted across consecutive scalar FP stores. */
+function xaBeX64DedupLeaR11(ir) {
+  if (pairp(ir)) {
+    return xaBeX64DedupLea11Loop(ir, null, null);
+  } else {
+    return ir;
+  }
 }
 

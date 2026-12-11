@@ -1481,7 +1481,7 @@ pub fn xa_air_fact_valid_p(f: Val) -> Val {
         let hd = head(f);
         let n = xa_list_len(f);
         if ((hd == "kind") && (n == 2)) {
-            (stringp(nth(1, f)) && (!(xa_air_kind_info(nth(1, f))).is_none()))
+            (stringp(nth(1, f)) && ((nth(1, f) == "list") || (!(xa_air_kind_info(nth(1, f))).is_none())))
         } else if ((hd == "tag") && (n == 2)) {
             let tg = nth(1, f);
             (numberp(tg) && ((tg >= 0) && (tg <= 7)))

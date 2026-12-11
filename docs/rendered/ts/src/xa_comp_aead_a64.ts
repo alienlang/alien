@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 102 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -337,10 +337,34 @@ function xaA64aeCtrNext(acc: unknown, b: unknown): unknown {
   return cons([sym("v-rev32"), b, 9n], __th_2);
 }
 
-/** Emit the leaf prologue: frame, d8..d15 saves, ctx in x15, key schedule for `nr` rounds. */
+/** Load round keys rk[i..nr] from `[base + off + 16*i]` into v(16 + i). */
 // local
-function xaA64aeGcmPrologue(acc: unknown, nr: unknown): unknown {
-  return xaA64aeExpand((() => {
+function xaA64aeLoadKeysBase(acc: unknown, base: unknown, off: unknown, i: unknown, nr: unknown): unknown {
+  if ((i > nr)) {
+    return acc;
+  } else {
+    return xaA64aeLoadKeysBase(cons([sym("ldr-q"), (16n + i), base, (off + (16n * i))], acc), base, off, (i + 1n), nr);
+  }
+}
+
+/** Store round keys v(16 + i)..v(16 + nr) into `[base + off + 16*i]`. */
+// local
+function xaA64aeStoreKeysBase(acc: unknown, base: unknown, off: unknown, i: unknown, nr: unknown): unknown {
+  if ((i > nr)) {
+    return acc;
+  } else {
+    return xaA64aeStoreKeysBase(cons([sym("str-q"), (16n + i), base, (off + (16n * i))], acc), base, off, (i + 1n), nr);
+  }
+}
+
+/**
+ * Emit the leaf prologue: frame, d8..d15 saves, ctx in x15.
+ * Supports expanded schedule cache via ctx[88]=cep, ctx[96]=cmode (2=HIT: load rk[0..nr] & H^1..H^4 from cep;
+ * 1=FILL: expand rk[0..nr] & H^1..H^4 and save into [cep+64] / [cep+304]; 0=uncached).
+ */
+// local
+function xaA64aeGcmPrologue(acc: unknown, nr: unknown, p: unknown): unknown {
+  const a0 = (() => {
     const __th_1 = acc;
     const __th_2 = cons([sym("sub-i"), 31n, 31n, 352n], __th_1);
     const __th_3 = cons([sym("stp-d-off"), 8n, 9n, 31n, 36n], __th_2);
@@ -348,8 +372,46 @@ function xaA64aeGcmPrologue(acc: unknown, nr: unknown): unknown {
     const __th_5 = cons([sym("stp-d-off"), 12n, 13n, 31n, 40n], __th_4);
     const __th_6 = cons([sym("stp-d-off"), 14n, 15n, 31n, 42n], __th_5);
     const __th_7 = cons([sym("mov-rr"), 15n, 0n], __th_6);
+    const __th_8 = cons([sym("movz"), 9n, 135n, 0n], __th_7);
+    const __th_9 = cons([sym("v-dup-gpr"), sym("d2"), 15n, 9n], __th_8);
+    const __th_10 = cons([sym("ldr-x"), 11n, 15n, 88n], __th_9);
+    const __th_11 = cons([sym("ldr-x"), 12n, 15n, 96n], __th_10);
+    const __th_12 = cons([sym("cmp-i"), 12n, 2n], __th_11);
+    return cons([sym("bcond"), "ne", (p + "_kexp")], __th_12);
+  })();
+  const a1 = (() => {
+    const __th_1 = xaA64aeLoadKeysBase(a0, 11n, 64n, 0n, nr);
+    const __th_2 = cons([sym("ldr-q"), 11n, 11n, 304n], __th_1);
+    const __th_3 = cons([sym("ldr-q"), 12n, 11n, 320n], __th_2);
+    const __th_4 = cons([sym("ldr-q"), 13n, 11n, 336n], __th_3);
+    const __th_5 = cons([sym("ldr-q"), 14n, 11n, 352n], __th_4);
+    const __th_6 = cons([sym("b"), (p + "_kdone")], __th_5);
+    const __th_7 = cons([sym("lbl"), (p + "_kexp")], __th_6);
     return cons([sym("ldr-x"), 11n, 15n, 0n], __th_7);
-  })(), nr);
+  })();
+  const a2 = (() => {
+    const __th_1 = xaA64aeEnc1(cons([sym("v-movi0"), 0n], xaA64aeExpand(a1, nr)), 0n, nr);
+    const __th_2 = cons([sym("v-rbit"), 11n, 0n], __th_1);
+    return cons([sym("v-mov"), 0n, 11n], __th_2);
+  })();
+  const a3 = xaA64aeReduce(xaA64aeMul(a2, 0n, 11n, true), 12n);
+  const a4 = xaA64aeReduce(xaA64aeMul(cons([sym("v-mov"), 0n, 12n], a3), 0n, 11n, true), 13n);
+  const a5 = (() => {
+    const __th_1 = xaA64aeReduce(xaA64aeMul(cons([sym("v-mov"), 0n, 13n], a4), 0n, 11n, true), 14n);
+    const __th_2 = cons([sym("ldr-x"), 11n, 15n, 88n], __th_1);
+    const __th_3 = cons([sym("ldr-x"), 12n, 15n, 96n], __th_2);
+    const __th_4 = cons([sym("cmp-i"), 12n, 1n], __th_3);
+    return cons([sym("bcond"), "ne", (p + "_kdone")], __th_4);
+  })();
+  const a6 = (() => {
+    const __th_1 = xaA64aeStoreKeysBase(a5, 11n, 64n, 0n, nr);
+    const __th_2 = cons([sym("str-q"), 11n, 11n, 304n], __th_1);
+    const __th_3 = cons([sym("str-q"), 12n, 11n, 320n], __th_2);
+    const __th_4 = cons([sym("str-q"), 13n, 11n, 336n], __th_3);
+    const __th_5 = cons([sym("str-q"), 14n, 11n, 352n], __th_4);
+    return cons([sym("lbl"), (p + "_kdone")], __th_5);
+  })();
+  return a6;
 }
 
 /**
@@ -389,23 +451,13 @@ function xaA64aeGcmJ0(acc: unknown, p: unknown): unknown {
   return cons([sym("lbl"), (p + "_j0_done")], __th_2);
 }
 
-/** Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x3..x9. */
+/**
+ * Emit GCM setup: J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x3..x9.
+ * Round keys v16..v(16+nr), H^1..H^4 (v11..v14), and G (v15) are already populated by xa-a64ae-gcm-prologue.
+ */
 // local
 function xaA64aeGcmSetup(acc: unknown, nr: unknown, p: unknown): unknown {
-  const a0 = (() => {
-    const __th_1 = xaA64aeEnc1((() => {
-      const __th_1 = acc;
-      const __th_2 = cons([sym("movz"), 9n, 135n, 0n], __th_1);
-      const __th_3 = cons([sym("v-dup-gpr"), sym("d2"), 15n, 9n], __th_2);
-      return cons([sym("v-movi0"), 0n], __th_3);
-    })(), 0n, nr);
-    const __th_2 = cons([sym("v-rbit"), 11n, 0n], __th_1);
-    return cons([sym("v-mov"), 0n, 11n], __th_2);
-  })();
-  const a1 = xaA64aeReduce(xaA64aeMul(a0, 0n, 11n, true), 12n);
-  const a2 = xaA64aeReduce(xaA64aeMul(cons([sym("v-mov"), 0n, 12n], a1), 0n, 11n, true), 13n);
-  const a3 = xaA64aeReduce(xaA64aeMul(cons([sym("v-mov"), 0n, 13n], a2), 0n, 11n, true), 14n);
-  const a4 = cons([sym("v-mov"), 0n, 9n], xaA64aeGcmJ0(a3, p));
+  const a4 = cons([sym("v-mov"), 0n, 9n], xaA64aeGcmJ0(acc, p));
   const __th_1 = xaA64aeEnc1(a4, 0n, nr);
   const __th_2 = cons([sym("str-q"), 0n, 31n, 256n], __th_1);
   const __th_3 = cons([sym("v-rev32"), 9n, 9n], __th_2);
@@ -512,17 +564,23 @@ function xaA64aeGcmCtrBulk(acc: unknown, nr: unknown, p: unknown): unknown {
 }
 
 /**
- * Emit the 1..15 byte CTR tail: keystream at `[sp + 240]`, ciphertext copy zero-padded at `[sp + 272]` for seal. The
- * up-counting frame index x16 = 240 + i < 240 + x11 (x17 = x16 + 32) bounds every stack access to those blocks.
+ * Emit the 0..15 byte CTR tail plus optional zero-copy 1-byte TLS 1.3 trailer (`ctx[104] = 256 | ict`, seal only).
+ * Keystream lives at `[sp + 240]` and zero-padded ciphertext copy at `[sp + 272]`. Up-counting index
+ * x16 = 240 + i (x17 = x16 + 32) keeps every stack access strictly inside `[sp + 240..287]`.
  */
 // local
 function xaA64aeGcmCtrTail(acc: unknown, nr: unknown, p: unknown): unknown {
   const a0 = (() => {
-    const __th_1 = xaA64aeEnc1(xaA64aeCtrNext((() => {
-      const __th_1 = acc;
-      const __th_2 = cons([sym("lbl"), (p + "_rem")], __th_1);
-      return cons([sym("cbz"), 11n, (p + "_pdone")], __th_2);
-    })(), 0n), 0n, nr);
+    const __th_1 = acc;
+    const __th_2 = cons([sym("lbl"), (p + "_rem")], __th_1);
+    const __th_3 = cons([sym("cbnz"), 11n, (p + "_hasrem")], __th_2);
+    const __th_4 = cons([sym("cbnz"), 9n, (p + "_pdone")], __th_3);
+    const __th_5 = cons([sym("ldr-x"), 13n, 15n, 104n], __th_4);
+    const __th_6 = cons([sym("cbz"), 13n, (p + "_pdone")], __th_5);
+    return cons([sym("lbl"), (p + "_hasrem")], __th_6);
+  })();
+  const a1 = (() => {
+    const __th_1 = xaA64aeEnc1(xaA64aeCtrNext(a0, 0n), 0n, nr);
     const __th_2 = cons([sym("str-q"), 0n, 31n, 240n], __th_1);
     const __th_3 = cons([sym("str-x"), 31n, 31n, 272n], __th_2);
     const __th_4 = cons([sym("str-x"), 31n, 31n, 280n], __th_3);
@@ -530,20 +588,32 @@ function xaA64aeGcmCtrTail(acc: unknown, nr: unknown, p: unknown): unknown {
     const __th_6 = cons([sym("sub-i"), 10n, 10n, 240n], __th_5);
     const __th_7 = cons([sym("sub-i"), 12n, 12n, 240n], __th_6);
     const __th_8 = cons([sym("add-i"), 11n, 11n, 240n], __th_7);
-    const __th_9 = cons([sym("lbl"), (p + "_rlp")], __th_8);
-    const __th_10 = cons([sym("ldr-rb"), 13n, 10n, 16n, 0n], __th_9);
-    const __th_11 = cons([sym("ldr-rb"), 14n, 31n, 16n, 0n], __th_10);
-    const __th_12 = cons([sym("eor-r"), 13n, 13n, 14n], __th_11);
-    const __th_13 = cons([sym("str-rb"), 13n, 12n, 16n, 0n], __th_12);
-    const __th_14 = cons([sym("add-i"), 17n, 16n, 32n], __th_13);
-    const __th_15 = cons([sym("str-rb"), 13n, 31n, 17n, 0n], __th_14);
-    const __th_16 = cons([sym("add-i"), 16n, 16n, 1n], __th_15);
-    const __th_17 = cons([sym("cmp-r"), 16n, 11n], __th_16);
-    const __th_18 = cons([sym("bcond"), "lo", (p + "_rlp")], __th_17);
-    const __th_19 = cons([sym("cbnz"), 9n, (p + "_ok")], __th_18);
-    return cons([sym("ldr-q"), 0n, 31n, 272n], __th_19);
+    const __th_9 = cons([sym("cmp-r"), 16n, 11n], __th_8);
+    const __th_10 = cons([sym("bcond"), "hs", (p + "_rtrl")], __th_9);
+    const __th_11 = cons([sym("lbl"), (p + "_rlp")], __th_10);
+    const __th_12 = cons([sym("ldr-rb"), 13n, 10n, 16n, 0n], __th_11);
+    const __th_13 = cons([sym("ldr-rb"), 14n, 31n, 16n, 0n], __th_12);
+    const __th_14 = cons([sym("eor-r"), 13n, 13n, 14n], __th_13);
+    const __th_15 = cons([sym("str-rb"), 13n, 12n, 16n, 0n], __th_14);
+    const __th_16 = cons([sym("add-i"), 17n, 16n, 32n], __th_15);
+    const __th_17 = cons([sym("str-rb"), 13n, 31n, 17n, 0n], __th_16);
+    const __th_18 = cons([sym("add-i"), 16n, 16n, 1n], __th_17);
+    const __th_19 = cons([sym("cmp-r"), 16n, 11n], __th_18);
+    const __th_20 = cons([sym("bcond"), "lo", (p + "_rlp")], __th_19);
+    const __th_21 = cons([sym("lbl"), (p + "_rtrl")], __th_20);
+    const __th_22 = cons([sym("cbnz"), 9n, (p + "_ok")], __th_21);
+    const __th_23 = cons([sym("ldr-x"), 13n, 15n, 104n], __th_22);
+    const __th_24 = cons([sym("cbz"), 13n, (p + "_rhash")], __th_23);
+    const __th_25 = cons([sym("ubfm"), 13n, 13n, 0n, 7n], __th_24);
+    const __th_26 = cons([sym("ldr-rb"), 14n, 31n, 16n, 0n], __th_25);
+    const __th_27 = cons([sym("eor-r"), 13n, 13n, 14n], __th_26);
+    const __th_28 = cons([sym("str-rb"), 13n, 12n, 16n, 0n], __th_27);
+    const __th_29 = cons([sym("add-i"), 17n, 16n, 32n], __th_28);
+    const __th_30 = cons([sym("str-rb"), 13n, 31n, 17n, 0n], __th_29);
+    const __th_31 = cons([sym("lbl"), (p + "_rhash")], __th_30);
+    return cons([sym("ldr-q"), 0n, 31n, 272n], __th_31);
   })();
-  const __th_1 = xaA64aeHash1(a0);
+  const __th_1 = xaA64aeHash1(a1);
   const __th_2 = cons([sym("lbl"), (p + "_pdone")], __th_1);
   return cons([sym("cbnz"), 9n, (p + "_ok")], __th_2);
 }
@@ -559,13 +629,18 @@ function xaA64aeGcmFinal(acc: unknown, p: unknown): unknown {
     const __th_2 = cons([sym("lbl"), (p + "_len")], __th_1);
     const __th_3 = cons([sym("ldr-x"), 13n, 15n, 24n], __th_2);
     const __th_4 = cons([sym("ldr-x"), 14n, 15n, 40n], __th_3);
-    const __th_5 = cons([sym("ubfm"), 13n, 13n, 61n, 60n], __th_4);
-    const __th_6 = cons([sym("ubfm"), 14n, 14n, 61n, 60n], __th_5);
-    const __th_7 = cons([sym("rev"), 13n, 13n], __th_6);
-    const __th_8 = cons([sym("rev"), 14n, 14n], __th_7);
-    const __th_9 = cons([sym("str-x"), 13n, 31n, 240n], __th_8);
-    const __th_10 = cons([sym("str-x"), 14n, 31n, 248n], __th_9);
-    return cons([sym("ldr-q"), 0n, 31n, 240n], __th_10);
+    const __th_5 = cons([sym("cbnz"), 9n, (p + "_len_nt")], __th_4);
+    const __th_6 = cons([sym("ldr-x"), 16n, 15n, 104n], __th_5);
+    const __th_7 = cons([sym("cbz"), 16n, (p + "_len_nt")], __th_6);
+    const __th_8 = cons([sym("add-i"), 14n, 14n, 1n], __th_7);
+    const __th_9 = cons([sym("lbl"), (p + "_len_nt")], __th_8);
+    const __th_10 = cons([sym("ubfm"), 13n, 13n, 61n, 60n], __th_9);
+    const __th_11 = cons([sym("ubfm"), 14n, 14n, 61n, 60n], __th_10);
+    const __th_12 = cons([sym("rev"), 13n, 13n], __th_11);
+    const __th_13 = cons([sym("rev"), 14n, 14n], __th_12);
+    const __th_14 = cons([sym("str-x"), 13n, 31n, 240n], __th_13);
+    const __th_15 = cons([sym("str-x"), 14n, 31n, 248n], __th_14);
+    return cons([sym("ldr-q"), 0n, 31n, 240n], __th_15);
   })();
   const __th_1 = xaA64aeHash1(a0);
   const __th_2 = cons([sym("v-rbit"), 0n, 8n], __th_1);
@@ -606,7 +681,7 @@ function xaA64aeGcmFinal(acc: unknown, p: unknown): unknown {
  */
 // local
 function xaA64aeGcmIr(lbl: unknown, nr: unknown, p: unknown): unknown {
-  const a0 = xaA64aeGcmSetup(xaA64aeGcmPrologue([[sym("lbl"), lbl]], nr), nr, p);
+  const a0 = xaA64aeGcmSetup(xaA64aeGcmPrologue([[sym("lbl"), lbl]], nr, p), nr, p);
   const a1 = cons([sym("cbz"), 9n, (p + "_ctr")], xaA64aeHashBuf(a0, (p + "_aad"), 3n, 4n));
   const a2 = (() => {
     const __th_1 = a1;

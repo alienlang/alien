@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 229 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 228 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2607,13 +2607,8 @@ func xaeT15CollectLoop(forms any, smap any, traits any, impls any, methods any, 
 				methods,
 				fsigs,
 			)
-		} else if (alEqual(h, "data") &&
-			pairp(alTail(f)) &&
-			symbolp(alHead(alTail(f))) &&
-			(!(alHead(alTail(f)) == nil))) {
-			dn := stringDowncase(alStr(alHead(alTail(f))))
-			smap2 := xaeT15RegDataCtors(alTail(alTail(f)), dn, smap)
-			return xaeT15CollectLoop(alTail(forms), smap2, traits, impls, methods, fsigs)
+		} else if (alEqual(h, "data") && pairp(alTail(f))) {
+			return xaeT15CollectLoop(alTail(forms), xaeT15RegDataForm(f, smap), traits, impls, methods, fsigs)
 		} else if (alTruthy(xaeImplDefHeadP(func() any { if pairp(f) { return alHead(f) }; return nil }())) &&
 			pairp(alTail(f)) &&
 			pairp(alTail(alTail(f)))) {
@@ -2633,27 +2628,6 @@ func xaeT15CollectLoop(forms any, smap any, traits any, impls any, methods any, 
 		} else {
 			return xaeT15CollectLoop(alTail(forms), smap, traits, impls, methods, fsigs)
 		}
-	}
-}
-
-// Registers non-generic ADT variant constructors into `smap` under `__t15_ctor:<vname>` for raw type inference.
-// local
-func xaeT15RegDataCtors(vs any, dn string, smap any) any {
-	if (!pairp(vs)) {
-		return smap
-	} else {
-		v := alHead(vs)
-		vsym := func() any {
-			if (pairp(v) && symbolp(alHead(v)) && (!(alHead(v) == nil))) {
-				return alHead(v)
-			} else if (symbolp(v) && (!(v == nil))) {
-				return v
-			} else {
-				return nil
-			}
-		}()
-		sm2 := func() any { if (vsym == nil) { return smap }; return alPut(smap, alSym(alCat("__t15_ctor:", stringDowncase(alStr(vsym)))), alSym(dn)) }()
-		return xaeT15RegDataCtors(alTail(vs), dn, sm2)
 	}
 }
 
@@ -4425,14 +4399,15 @@ func xaeT15StampCaseCls(cls any, env any, want any, scope any, ctx any, acc any)
 	}
 }
 
-// Stamps `match`/`recv-match` arms, shadowing pattern variables and threading `want` into each arm body.
+// Stamps `match`/`recv-match` arms, binding pattern variables against `scr-ty` and threading `want` into each arm body.
 // local
-func xaeT15StampMatchCls(cls any, env any, want any, scope any, ctx any, acc any) any {
+func xaeT15StampMatchCls(scrTy any, cls any, env any, want any, scope any, ctx any, acc any) any {
 	if (!pairp(cls)) {
 		return reverse(acc)
 	} else {
 		cl := alHead(cls)
 		return xaeT15StampMatchCls(
+			scrTy,
 			alTail(cls),
 			env,
 			want,
@@ -4440,7 +4415,7 @@ func xaeT15StampMatchCls(cls any, env any, want any, scope any, ctx any, acc any
 			ctx,
 			alCons(func() any {
 				if (pairp(cl) && pairp(alTail(cl))) {
-					env2 := xaeT15ShadowPatVars(alHead(cl), env)
+					env2 := xaeT15BindPatEnv(alHead(cl), scrTy, env, ctx)
 					return alCons(alHead(cl), xaeT15StampSeq(alTail(cl), env2, want, scope, ctx, nil))
 				} else {
 					return cl
@@ -4912,12 +4887,39 @@ func xaeT15StampExpr(e any, env any, want any, scope any, ctx any) any {
 			}
 		} else if alEqual(h, "match") {
 			if pairp(args) {
-				return alCons(alHead(e), alCons(xaeT15StampExpr(alHead(args), env, nil, scope, ctx), xaeT15StampMatchCls(alTail(args), env, want, scope, ctx, nil)))
+				sscr := xaeT15StampExpr(alHead(args), env, nil, scope, ctx)
+				scrTy := xaeT15InferRawTy(sscr, env, ctx)
+				return alCons(alHead(e), alCons(sscr, xaeT15StampMatchCls(scrTy, alTail(args), env, want, scope, ctx, nil)))
 			} else {
 				return e
 			}
 		} else if alEqual(h, "recv-match") {
-			return alCons(alHead(e), xaeT15StampMatchCls(args, env, want, scope, ctx, nil))
+			return alCons(alHead(e), xaeT15StampMatchCls(nil, args, env, want, scope, ctx, nil))
+		} else if (alEqual(h, "if-some") || alEqual(h, "when-some")) {
+			if (pairp(args) && pairp(alHead(args))) {
+				spec := alHead(args)
+				env2 := xaeT15BindSomeEnv(spec, env, ctx)
+				if (alEqual(h, "if-some") && pairp(alTail(args))) {
+					return alCons(alHead(e), alCons(spec, alCons(xaeT15StampExpr(alHead(alTail(args)), env2, want, scope, ctx), xaeT15StampSeq(alTail(alTail(args)), env, want, scope, ctx, nil))))
+				} else {
+					return alCons(alHead(e), alCons(spec, xaeT15StampSeq(alTail(args), env2, w, scope, ctx, nil)))
+				}
+			} else {
+				return e
+			}
+		} else if (alEqual(h, "if-match") || alEqual(h, "when-match")) {
+			if (pairp(args) && pairp(alTail(args))) {
+				sscr := xaeT15StampExpr(alHead(alTail(args)), env, nil, scope, ctx)
+				scrTy := xaeT15InferRawTy(sscr, env, ctx)
+				env2 := xaeT15BindPatEnv(alHead(args), scrTy, env, ctx)
+				if (alEqual(h, "if-match") && pairp(alTail(alTail(args)))) {
+					return alCons(alHead(e), alCons(alHead(args), alCons(sscr, alCons(xaeT15StampExpr(nth(2, args), env2, want, scope, ctx), xaeT15StampSeq(alTail(alTail(alTail(args))), env, want, scope, ctx, nil)))))
+				} else {
+					return alCons(alHead(e), alCons(alHead(args), alCons(sscr, xaeT15StampSeq(alTail(alTail(args)), env2, w, scope, ctx, nil))))
+				}
+			} else {
+				return e
+			}
 		} else if (alEqual(h, "when") || alEqual(h, "unless")) {
 			if pairp(args) {
 				return alCons(alHead(e), alCons(xaeT15StampExpr(alHead(args), env, nil, scope, ctx), xaeT15StampSeq(alTail(args), env, want, scope, ctx, nil)))

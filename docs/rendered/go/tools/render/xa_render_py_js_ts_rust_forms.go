@@ -1531,7 +1531,7 @@ func xarRenderStmtCatchReturn(args any, mode any, lvl int64, env any, stbl any, 
 
 // Render statement sequences, flattening tail bindings and sequencing in constant stack space.
 func xarRenderStmts(stmts any, mode any, lvl any, env any, stbl any, lang any, acc any) any {
-	if (stmts == nil) {
+	if (!pairp(stmts)) {
 		return bytesConcat(reverse(alCons(xarEmitPass(mode, lvl, lang), acc)))
 	} else {
 		cur := alHead(stmts)
@@ -2301,7 +2301,7 @@ func xarRenderDefunEnv(form any, isLocal any, env0 any, stbl any, lang any) any 
 // Sanitize struct/variant field names and render their optional gradual types within the active
 // scope.
 func xarPrepStructFieldsIn(fields any, env any, stbl any, lang any, kw any, accN any, accT any) (any, any) {
-	if (fields == nil) {
+	if (!pairp(fields)) {
 		return reverse(accN), reverse(accT)
 	} else {
 		fsym, hasTy, ty := xarSplitTypedItem(alHead(fields))

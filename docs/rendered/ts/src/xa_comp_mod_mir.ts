@@ -2642,10 +2642,10 @@ export function xaAirM4bRtDataOptsTbl(bcloRefs: unknown, jitSyms: unknown, bcloT
     zeroBytes(8208n),
     label("rt_uring_tab"),
     zeroBytes(8208n),
-    align8(),
+    align16(),
     label("m4b_shani_shuf"),
     xaRtActEmitU32sOnto([66051n, 67438087n, 134810123n, 202182159n]),
-    align8(),
+    align16(),
     label("m4b_shani_k32"),
     xaRtActEmitU32sOnto(xaRtActShaKList()),
     align8()

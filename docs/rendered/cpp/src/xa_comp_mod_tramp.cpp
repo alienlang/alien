@@ -2740,6 +2740,11 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     lea_rip(int64_t{8}, "m4b_shani_shuf"),
     movdqu_xm(int64_t{8}, int64_t{8}, int64_t{0}),
     lea_rip(int64_t{8}, "m4b_shani_k32"),
+    movdqu_xm(int64_t{11}, int64_t{8}, int64_t{0}),
+    movdqu_xm(int64_t{12}, int64_t{8}, int64_t{16}),
+    movdqu_xm(int64_t{13}, int64_t{8}, int64_t{32}),
+    movdqu_xm(int64_t{14}, int64_t{8}, int64_t{48}),
+    align16(),
     label(".Lm4b_shani_blk_lp"),
     xa_rt_act_emit_shani_64rounds_onto,
     add_ri(int64_t{6}, int64_t{64}),
@@ -2764,6 +2769,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     pxor_xx(int64_t{8}, int64_t{8}),
     pxor_xx(int64_t{9}, int64_t{9}),
     pxor_xx(int64_t{10}, int64_t{10}),
+    pxor_xx(int64_t{11}, int64_t{11}),
+    pxor_xx(int64_t{12}, int64_t{12}),
+    pxor_xx(int64_t{13}, int64_t{13}),
+    pxor_xx(int64_t{14}, int64_t{14}),
     label(".Lm4b_shani_ret"),
     ret()
   );

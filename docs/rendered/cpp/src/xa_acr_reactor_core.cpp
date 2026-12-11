@@ -249,7 +249,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                     sexp(al_sym("i64->ptr"), al_sym("hp")),
                     int64_t{0}
                   ),
-                  int64_t{255}
+                  int64_t{65535}
                 )
               )
             ),
@@ -359,7 +359,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
         sexp(
           al_sym("or"),
           sexp(al_sym("<"), al_sym("fd"), int64_t{0}),
-          sexp(al_sym(">="), al_sym("fd"), int64_t{65536})
+          sexp(al_sym(">="), al_sym("fd"), int64_t{1048576})
         ),
         sexp(al_sym("ret"), int64_t{0})
       ),
@@ -485,7 +485,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
             al_sym("ret"),
             sexp(
               al_sym("if"),
-              sexp(al_sym("=="), sexp(al_sym("and"), al_sym("cell"), int64_t{255}), int64_t{0}),
+              sexp(al_sym("=="), sexp(al_sym("and"), al_sym("cell"), int64_t{65535}), int64_t{0}),
               int64_t{1},
               int64_t{0}
             )
@@ -501,7 +501,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
           sexp(al_sym("i64->ptr"), al_sym("hp")),
           int64_t{0},
           int64_t{0},
-          int64_t{65536}
+          int64_t{16777216}
         ),
         sexp(al_sym("ret"), sexp(al_sym("if"), al_sym("ok"), int64_t{1}, int64_t{0}))
       )
@@ -663,7 +663,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               al_sym("and"),
               sexp(al_sym("!="), al_sym("wt"), int64_t{0}),
               sexp(al_sym("!="), al_sym("want"), int64_t{0}),
-              sexp(al_sym("=="), sexp(al_sym("and"), al_sym("cell"), int64_t{65280}), int64_t{0})
+              sexp(al_sym("=="), sexp(al_sym("and"), al_sym("cell"), int64_t{16711680}), int64_t{0})
             ),
             sexp(
               al_sym("progn"),
@@ -672,7 +672,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                 al_sym("i64"),
                 sexp(al_sym("i64->ptr"), al_sym("hp")),
                 int64_t{0},
-                sexp(al_sym("+"), al_sym("cell"), int64_t{256})
+                sexp(al_sym("+"), al_sym("cell"), int64_t{65536})
               ),
               sexp(al_sym("ret"), int64_t{0})
             )
@@ -765,7 +765,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                 sexp(
                   al_sym("if"),
                   sexp(al_sym("=="), al_sym("want"), int64_t{0}),
-                  int64_t{65536},
+                  int64_t{16777216},
                   al_sym("want")
                 )
               ),
@@ -807,7 +807,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                     sexp(
                       al_sym("if"),
                       sexp(al_sym("=="), al_sym("want"), int64_t{0}),
-                      int64_t{65536},
+                      int64_t{16777216},
                       al_sym("want")
                     )
                   ),
@@ -845,7 +845,11 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               al_sym("progn"),
               sexp(
                 al_sym("if"),
-                sexp(al_sym("<"), sexp(al_sym("and"), al_sym("cell"), int64_t{65280}), int64_t{768}),
+                sexp(
+                  al_sym("<"),
+                  sexp(al_sym("and"), al_sym("cell"), int64_t{16711680}),
+                  int64_t{196608}
+                ),
                 sexp(
                   al_sym("progn"),
                   sexp(
@@ -853,7 +857,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                     al_sym("i64"),
                     sexp(al_sym("i64->ptr"), al_sym("hp")),
                     int64_t{0},
-                    sexp(al_sym("+"), al_sym("cell"), int64_t{256})
+                    sexp(al_sym("+"), al_sym("cell"), int64_t{65536})
                   ),
                   sexp(al_sym("ret"), int64_t{0})
                 )
@@ -1034,7 +1038,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               sexp(
                 al_sym("if"),
                 sexp(al_sym("=="), al_sym("want"), int64_t{0}),
-                int64_t{65536},
+                int64_t{16777216},
                 al_sym("want")
               )
             ),
@@ -1066,7 +1070,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
             al_sym("i64"),
             sexp(
               al_sym("if"),
-              sexp(al_sym("u<"), al_sym("fd"), int64_t{65536}),
+              sexp(al_sym("u<"), al_sym("fd"), int64_t{1048576}),
               sexp(
                 al_sym("load-acq"),
                 al_sym("i64"),
@@ -1335,7 +1339,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                       sexp(al_sym("i64->ptr"), al_sym("hp")),
                       int64_t{0}
                     ),
-                    int64_t{255}
+                    int64_t{65535}
                   )
                 )
               ),
@@ -1424,7 +1428,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                 al_sym("if"),
                 sexp(
                   al_sym("and"),
-                  sexp(al_sym("=="), sexp(al_sym("and"), al_sym("cell"), int64_t{255}), al_sym("tag")),
+                  sexp(al_sym("=="), sexp(al_sym("and"), al_sym("cell"), int64_t{65535}), al_sym("tag")),
                   sexp(
                     al_sym("=="),
                     sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("sp")), int64_t{64}),
@@ -1682,7 +1686,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
         sexp(
           al_sym("or"),
           sexp(al_sym("<"), al_sym("fd"), int64_t{0}),
-          sexp(al_sym(">="), al_sym("fd"), int64_t{65536})
+          sexp(al_sym(">="), al_sym("fd"), int64_t{1048576})
         ),
         sexp(al_sym("ret"), int64_t{0})
       ),
@@ -2341,7 +2345,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               al_sym("i64"),
               sexp(
                 al_sym("if"),
-                sexp(al_sym("u<"), al_sym("wfd"), int64_t{65536}),
+                sexp(al_sym("u<"), al_sym("wfd"), int64_t{1048576}),
                 sexp(
                   al_sym("load-acq"),
                   al_sym("i64"),
@@ -2519,7 +2523,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
             al_sym("i64"),
             sexp(
               al_sym("if"),
-              sexp(al_sym("u<"), al_sym("wfd"), int64_t{65536}),
+              sexp(al_sym("u<"), al_sym("wfd"), int64_t{1048576}),
               sexp(
                 al_sym("load-acq"),
                 al_sym("i64"),
@@ -2970,7 +2974,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
         sexp(
           al_sym("or"),
           sexp(al_sym("<"), al_sym("fd"), int64_t{0}),
-          sexp(al_sym(">="), al_sym("fd"), int64_t{65536})
+          sexp(al_sym(">="), al_sym("fd"), int64_t{1048576})
         ),
         sexp(al_sym("ret"), int64_t{0})
       ),
@@ -3011,7 +3015,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
         sexp(
           al_sym("or"),
           sexp(al_sym("<"), al_sym("fd"), int64_t{0}),
-          sexp(al_sym(">="), al_sym("fd"), int64_t{65536})
+          sexp(al_sym(">="), al_sym("fd"), int64_t{1048576})
         ),
         sexp(al_sym("ret"), int64_t{0})
       ),
@@ -4518,9 +4522,9 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               sexp(
                 al_sym("+"),
                 sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("w")), int64_t{48}),
-                int64_t{125440}
+                int64_t{118784}
               ),
-              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("sid"), int64_t{63}), int64_t{4})
+              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("sid"), int64_t{255}), int64_t{4})
             )
           ),
           sexp(
@@ -6383,7 +6387,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                       al_sym("i64"),
                       sexp(
                         al_sym("if"),
-                        sexp(al_sym("u<"), al_sym("wfd"), int64_t{65536}),
+                        sexp(al_sym("u<"), al_sym("wfd"), int64_t{1048576}),
                         sexp(al_sym("+"), al_sym("tbl"), sexp(al_sym("shl"), al_sym("wfd"), int64_t{6})),
                         int64_t{0}
                       )
@@ -6403,7 +6407,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                             sexp(al_sym("i64->ptr"), al_sym("slot")),
                             int64_t{16}
                           ),
-                          int64_t{255}
+                          int64_t{65535}
                         )
                       )
                     )
@@ -6985,7 +6989,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                     int64_t{18},
                     al_sym("def_wr"),
                     int64_t{1},
-                    int64_t{64}
+                    int64_t{256}
                   )
                 )
               ),
@@ -8114,9 +8118,9 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                     al_sym("sys"),
                     al_sym("mmap"),
                     int64_t{0},
-                    int64_t{4194304},
+                    int64_t{67108864},
                     int64_t{3},
-                    int64_t{34},
+                    int64_t{16418},
                     int64_t{-1},
                     int64_t{0}
                   )
@@ -8141,6 +8145,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                   sexp(al_sym("ret"))
                 )
               ),
+              sexp(al_sym("call"), "rt_acr_madvise", al_sym("fst"), int64_t{67108864}, int64_t{15}),
               sexp(
                 al_sym("store-rel"),
                 al_sym("i64"),
@@ -8955,7 +8960,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                 al_sym("i64"),
                 sexp(
                   al_sym("if"),
-                  sexp(al_sym("u<"), al_sym("fd"), int64_t{65536}),
+                  sexp(al_sym("u<"), al_sym("fd"), int64_t{1048576}),
                   sexp(
                     al_sym("load-acq"),
                     al_sym("i64"),
@@ -10002,7 +10007,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                 al_sym("if"),
                 sexp(
                   al_sym("or"),
-                  sexp(al_sym("<"), al_sym("close_key"), int64_t{4097}),
+                  sexp(al_sym("<"), al_sym("close_key"), int64_t{1048577}),
                   sexp(al_sym("u>"), al_sym("close_key"), int64_t{1152921504606846976LL}),
                   sexp(
                     al_sym("=="),
@@ -10079,7 +10084,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
             sexp(al_sym("!="), al_sym("key2"), int64_t{0}),
             sexp(
               al_sym("or"),
-              sexp(al_sym("<"), al_sym("key2"), int64_t{4097}),
+              sexp(al_sym("<"), al_sym("key2"), int64_t{1048577}),
               sexp(al_sym("u>"), al_sym("key2"), int64_t{1152921504606846976LL}),
               sexp(
                 al_sym("=="),
@@ -10110,7 +10115,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                 al_sym("i64"),
                 sexp(
                   al_sym("if"),
-                  sexp(al_sym("u<"), al_sym("fd"), int64_t{65536}),
+                  sexp(al_sym("u<"), al_sym("fd"), int64_t{1048576}),
                   sexp(
                     al_sym("load-acq"),
                     al_sym("i64"),
@@ -10427,7 +10432,11 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                 al_sym("i64"),
                 sexp(
                   al_sym("if"),
-                  sexp(al_sym("!="), al_sym("ring"), int64_t{0}),
+                  sexp(
+                    al_sym("and"),
+                    sexp(al_sym("!="), al_sym("ring"), int64_t{0}),
+                    sexp(al_sym("u<"), al_sym("fd"), int64_t{65536})
+                  ),
                   sexp(al_sym("call"), "rt_acr_reactor_fdst_ptr", al_sym("fd")),
                   int64_t{0}
                 )
@@ -11071,9 +11080,9 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                   al_sym("if"),
                   sexp(
                     al_sym("or"),
-                    sexp(al_sym("=="), sexp(al_sym("and"), al_sym("sth"), int64_t{131071}), int64_t{0}),
-                    sexp(al_sym("!="), sexp(al_sym("and"), al_sym("sth"), int64_t{131072}), int64_t{0}),
-                    sexp(al_sym("!="), al_sym("genh"), sexp(al_sym("shr"), al_sym("th"), int64_t{12}))
+                    sexp(al_sym("=="), sexp(al_sym("and"), al_sym("sth"), int64_t{2097151}), int64_t{0}),
+                    sexp(al_sym("!="), sexp(al_sym("and"), al_sym("sth"), int64_t{2097152}), int64_t{0}),
+                    sexp(al_sym("!="), al_sym("genh"), sexp(al_sym("shr"), al_sym("th"), int64_t{20}))
                   ),
                   sexp(
                     al_sym("progn"),

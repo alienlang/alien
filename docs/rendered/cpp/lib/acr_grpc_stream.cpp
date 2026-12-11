@@ -583,6 +583,7 @@ using GsMgrReply = std::variant<GsMgrStopped>;
 
 // namespace net = acr_net  (import acr_net)
 // namespace h2 = acr_h2  (import acr_h2)
+// namespace h2c = acr_h2_conn  (import acr_h2_conn)
 // namespace tls = acr_tls  (import acr_tls)
 // namespace pb = acr_proto  (import acr_proto)
 // namespace sup = acr_supervisor  (import acr_supervisor)
@@ -2266,26 +2267,10 @@ struct GcPass;
   }
 }
 
-/// Parse HTTP response status and regular headers from decoded HPACK pairs.
+/// True when stream id sid is invalid or still idle on this client connection (even or >= next-sid).
 // local
-[[nodiscard]] std::pair<int64_t, std::unordered_map<std::string, std::string>> gc_parse_resp_hdrs(std::vector<std::pair<std::string, std::string>> pairs, int64_t status, std::unordered_map<std::string, std::string> hdrs) {
-  if (al_list_empty(pairs)) {
-    return std::pair<int64_t, std::unordered_map<std::string, std::string>>{status, hdrs};
-  } else {
-    const auto k = al_head(al_head(pairs));
-    const auto v = al_tail(al_head(pairs));
-    if (al_equal(k, ":status")) {
-      return gc_parse_resp_hdrs(
-        al_tail(pairs),
-        gc::parse_digits(v, int64_t{0}, al_len(v), int64_t{0}),
-        hdrs
-      );
-    } else if ((al_len(k) > int64_t{0}) && (al_at_c<0>(k) == int64_t{58})) {
-      return gc_parse_resp_hdrs(al_tail(pairs), status, hdrs);
-    } else {
-      return gc_parse_resp_hdrs(al_tail(pairs), status, al_put(hdrs, k, v));
-    }
-  }
+[[nodiscard]] bool gc_idle_or_bad_sid_p(GcConn st, int64_t sid) {
+  return ((sid <= int64_t{0}) || ((sid & int64_t{1}) == int64_t{0}) || (sid >= st.next_sid));
 }
 
 /// Interpret terminal gRPC status from response headers or trailers.
@@ -2353,10 +2338,19 @@ struct GcPass;
     } else {
       const auto s = al_get(ss, sid);
       if (!al_truthy(s.headers_done)) {
-        const auto pr = gc_parse_resp_hdrs(pairs, int64_t{0}, {});
-        const auto hst = al_head(pr);
-        const auto hdrs = gc::md_decode(al_tail(pr));
-        if ((hst >= int64_t{100}) && (hst < int64_t{200})) {
+        const auto ph = h2c::parse_header_block(pairs, int64_t{1});
+        const auto perr = h2c::h2parsedheaders_err(ph);
+        const auto hst = h2c::h2parsedheaders_status(ph);
+        const auto hdrs = gc::md_decode(h2c::h2parsedheaders_headers(ph));
+        if (!(al_equal(perr, ""))) {
+          return gc_complete_stream(
+            gc_push(st1, h2::acr_h2_frame_rst_stream(sid, int64_t{1})),
+            sid,
+            int64_t{13},
+            al_cat("malformed response headers: ", perr),
+            {}
+          );
+        } else if ((hst >= int64_t{100}) && (hst < int64_t{200})) {
           if (es || (hst == int64_t{101})) {
             return gc_complete_stream(
               gc_push(st1, h2::acr_h2_frame_rst_stream(sid, int64_t{1})),
@@ -2402,11 +2396,22 @@ struct GcPass;
           {}
         );
       } else {
-        const auto pr = gc_parse_resp_hdrs(pairs, int64_t{0}, {});
-        const auto trl = gc::md_decode(al_tail(pr));
-        const auto fr = al_if(grpc_input_pending_p(s.in_buf), [&]() { return al_cons(int64_t{13}, "truncated grpc response frame"); }, [&]() { return nullptr; });
-        const auto st_msg = al_if((!al_is_null(fr)), [&]() { return fr; }, [&]() { return gc_resolve_status(s.http_status, s.headers, trl, false); });
-        return gc_complete_stream(st1, sid, al_head(st_msg), al_tail(st_msg), trl);
+        const auto ph = h2c::parse_header_block(pairs, int64_t{2});
+        const auto perr = h2c::h2parsedheaders_err(ph);
+        if (!(al_equal(perr, ""))) {
+          return gc_complete_stream(
+            gc_push(st1, h2::acr_h2_frame_rst_stream(sid, int64_t{1})),
+            sid,
+            int64_t{13},
+            al_cat("malformed trailers: ", perr),
+            {}
+          );
+        } else {
+          const auto trl = gc::md_decode(h2c::h2parsedheaders_headers(ph));
+          const auto fr = al_if(grpc_input_pending_p(s.in_buf), [&]() { return al_cons(int64_t{13}, "truncated grpc response frame"); }, [&]() { return nullptr; });
+          const auto st_msg = al_if((!al_is_null(fr)), [&]() { return fr; }, [&]() { return gc_resolve_status(s.http_status, s.headers, trl, false); });
+          return gc_complete_stream(st1, sid, al_head(st_msg), al_tail(st_msg), trl);
+        }
       }
     }
   }
@@ -2440,7 +2445,9 @@ struct GcPass;
   const auto n = al_len(payload);
   const auto es = (!((flags & int64_t{1}) == int64_t{0}));
   const auto cwin = al_fx_sub(st.conn_recv_win, n);
-  if (cwin < int64_t{0}) {
+  if (gc_idle_or_bad_sid_p(st, sid)) {
+    return gc_fatal(st, int64_t{1}, "DATA on idle or invalid stream");
+  } else if (cwin < int64_t{0}) {
     return gc_fatal(st, int64_t{3}, "connection receive window exceeded");
   } else {
     const auto st0 = gc_credit_conn(gcconn_with_conn_recv_win(st, cwin), n);
@@ -2620,6 +2627,8 @@ struct GcPass;
     } else {
       return gc_drain(gc_put(st, sid, gcstream_with_send_win(s, nw)));
     }
+  } else if (gc_idle_or_bad_sid_p(st, sid)) {
+    return gc_fatal(st, int64_t{1}, "WINDOW_UPDATE on idle or invalid stream");
   } else {
     return st;
   }
@@ -2678,36 +2687,44 @@ struct GcPass;
   } else if (ftype == int64_t{0}) {
     return gc_on_data(st, frame);
   } else if (ftype == int64_t{1}) {
-    const auto es = (!((flags & int64_t{1}) == int64_t{0}));
-    const auto eh = (!((flags & int64_t{4}) == int64_t{0}));
-    const auto block = gc::strip_headers(flags, payload);
-    if (al_truthy(eh)) {
-      return gc_finish_headers(st, sid, block, al_truthy(es));
+    if (gc_idle_or_bad_sid_p(st, sid)) {
+      return gc_fatal(st, int64_t{1}, "HEADERS on idle or invalid stream");
     } else {
-      return gcconn_with_cont_es(
-        gcconn_with_cont_chunks(gcconn_with_cont_sid(st, sid), al_list(block)),
-        es
-      );
+      const auto es = (!((flags & int64_t{1}) == int64_t{0}));
+      const auto eh = (!((flags & int64_t{4}) == int64_t{0}));
+      const auto block = gc::strip_headers(flags, payload);
+      if (al_truthy(eh)) {
+        return gc_finish_headers(st, sid, block, al_truthy(es));
+      } else {
+        return gcconn_with_cont_es(
+          gcconn_with_cont_chunks(gcconn_with_cont_sid(st, sid), al_list(block)),
+          es
+        );
+      }
     }
   } else if (ftype == int64_t{3}) {
-    const auto ecode = gc::rd_u32(payload, int64_t{0});
-    return gc_complete_stream(
-      st,
-      sid,
-      [&]() -> AlVal {
-        if (ecode == int64_t{8}) {
-          return int64_t{1};
-        } else if (ecode == int64_t{7}) {
-          return int64_t{14};
-        } else if (ecode == int64_t{11}) {
-          return int64_t{8};
-        } else {
-          return int64_t{13};
-        }
-      }(),
-      al_cat("stream reset (HTTP/2 error ", al_str(ecode), ")"),
-      {}
-    );
+    if (gc_idle_or_bad_sid_p(st, sid)) {
+      return gc_fatal(st, int64_t{1}, "RST_STREAM on idle or invalid stream");
+    } else {
+      const auto ecode = gc::rd_u32(payload, int64_t{0});
+      return gc_complete_stream(
+        st,
+        sid,
+        [&]() -> AlVal {
+          if (ecode == int64_t{8}) {
+            return int64_t{1};
+          } else if (ecode == int64_t{7}) {
+            return int64_t{14};
+          } else if (ecode == int64_t{11}) {
+            return int64_t{8};
+          } else {
+            return int64_t{13};
+          }
+        }(),
+        al_cat("stream reset (HTTP/2 error ", al_str(ecode), ")"),
+        {}
+      );
+    }
   } else if (ftype == int64_t{4}) {
     if (!((flags & int64_t{1}) == int64_t{0})) {
       return st;

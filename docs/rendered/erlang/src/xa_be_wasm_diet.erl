@@ -1,12 +1,11 @@
-% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 151 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_build_rt/9, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
 
-%% Compact Wasm32 no-op Linux/multicore GC hook overrides plus 2-gen weak-symbol sweeper (`rt_w1s_gc_sweep_syms_2gen`).
-%% Preserves the portable 2-generation GC (`rt_gc_run`, `rt_alloc_slow`, `rt_gc_grow_for`, `rt_old_alloc`, `rt_rem_slot`)
-%% so peak linear memory, large-live-heap churn, and `alien_wasm_gc_stress` match native 2-gen GC.
+%% Compact Wasm32 no-op Linux/multicore GC hook overrides, tight MCU old-gen sizing, and 2-gen weak-symbol sweeper.
+%% Preserves the portable 2-generation GC so peak linear memory, large-live-heap churn, and `alien_wasm_gc_stress` match.
 % local
-xa_be_wasm_diet_gc_hooks(UsesSyms, RtSet) ->
+xa_be_wasm_diet_gc_hooks(UsesSyms, RtSet, CompactP) ->
     H0 = [
         case al_truthy(UsesSyms) of
             true ->
@@ -127,6 +126,16 @@ xa_be_wasm_diet_gc_hooks(UsesSyms, RtSet) ->
             [ret]
         ],
         [routine, "rt_w1s_sbin_sweep", [[tc, i64]], '->', nil, [attrs, noguard], [ret]],
+        [routine, "rt_w1s_sbin_mark", [[m, i64]], '->', nil, [attrs, noguard], [ret]],
+        [
+            routine,
+            "rt_w1s_sbin_mark_in",
+            [[tab, i64], [m, i64]],
+            '->',
+            nil,
+            [attrs, noguard, 'no-tc'],
+            [ret]
+        ],
         [routine, "rt_w1s_ring_ok", [[ns, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
         [routine, "rt_w1s_ring_leave", [[os, i64], [oe, i64]], '->', nil, [attrs, noguard], [ret]],
         [routine, "rt_w1s_ring_cap", nil, '->', [i64], [attrs, noguard], [ret, 0]],
@@ -140,7 +149,111 @@ xa_be_wasm_diet_gc_hooks(UsesSyms, RtSet) ->
             [ret]
         ],
         [routine, "rt_w1s_thp_hint_heap", [[base, i64], [sz, i64]], '->', nil, [attrs, noguard], [ret]],
-        [routine, "rt_w1s_env_old_va_cap", nil, '->', [i64], [attrs, noguard], [ret, -1]]
+        [routine, "rt_w1s_env_old_va_cap", nil, '->', [i64], [attrs, noguard], [ret, -1]],
+        [routine, "rt_w1s_max_heap_cap", nil, '->', [i64], [attrs, noguard], [ret, 0]],
+        [routine, "rt_w1s_nursery_soft0", [[nsz, i64]], '->', [i64], [attrs, noguard], [ret, nsz]],
+        [
+            routine,
+            "rt_w1s_nursery_soft_end",
+            [[ns, i64], [ne, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, ne]
+        ],
+        [
+            routine,
+            "rt_w1s_nursery_next_end",
+            [[ns, i64], [ne, i64], [surv, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, ne]
+        ],
+        [routine, "rt_w1s_nursery_lift", [[need, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
+        [routine, "rt_w1s_nursery_unsoft", nil, '->', [i64], [attrs, noguard], [ret, ['hl-get']]],
+        [routine, "rt_w1s_nursery_grow_pf", [[lo, i64], [hi, i64]], '->', nil, [attrs, noguard], [ret]],
+        [
+            routine,
+            "rt_w1s_nursery_unmap",
+            [[ns, i64], [ne, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            ['if', ['and', ['!=', ns, 0], ['u>', ne, ns]], ['sys-void', munmap, ns, ['-', ne, ns]]]
+        ],
+        [
+            routine,
+            "rt_w1s_old_soft_oe",
+            [[tc, i64], [os, i64], [oe, i64], [ob, i64], [sz, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, oe]
+        ],
+        case al_truthy(CompactP) of
+            true ->
+                [
+                    routine,
+                    "rt_w1s_old_init_sz",
+                    [[sz, i64], [nsz, i64]],
+                    '->',
+                    [i64],
+                    [attrs, noguard],
+                    [
+                        'let*',
+                        [
+                            [need_sz, i64, ['and', ['+', sz, 4095], -4096]],
+                            [b0, i64, [shl, nsz, 1]],
+                            [base_sz, i64, ['if', ['u>', b0, 131072], b0, 131072]]
+                        ],
+                        [ret, ['if', ['u<', base_sz, need_sz], need_sz, base_sz]]
+                    ]
+                ];
+            false ->
+                [
+                    routine,
+                    "rt_w1s_old_init_sz",
+                    [[sz, i64], [nsz, i64]],
+                    '->',
+                    [i64],
+                    [attrs, noguard],
+                    [
+                        'let*',
+                        [
+                            [need_sz, i64, ['and', ['+', sz, 4095], -4096]],
+                            [base_sz, i64, ['if', ['u>', nsz, 1048576], nsz, 1048576]]
+                        ],
+                        [ret, ['if', ['u<', base_sz, need_sz], need_sz, base_sz]]
+                    ]
+                ]
+        end,
+        case al_truthy(CompactP) of
+            true -> [routine, "rt_w1s_req_room", [[req, i64]], '->', [i64], [attrs, noguard], [ret, req]];
+            false -> [routine, "rt_w1s_req_room", [[req, i64]], '->', [i64], [attrs, noguard], [ret, [shl, req, 2]]]
+        end,
+        [
+            routine,
+            "rt_w1s_old_keep",
+            [[new_sz, i64], [live_o, i64], [req, i64], [young, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [nsz, i64, ['tc-load', 'nursery-size']],
+                    [yz, i64, ['if', ['u>', young, nsz], young, nsz]],
+                    [k0, i64, ['+', ['+', [shl, live_o, 1], [call, "rt_w1s_req_room", req]], 4096]],
+                    [semi, i64, ['tc-load', 'semi-size']],
+                    [k1, i64, ['+', ['if', ['u>', semi, k0], semi, k0], yz]],
+                    [keep0, i64, ['and', ['+', k1, 4095], -4096]],
+                    [min_k, i64, ['and', ['+', ['+', live_o, req], 4095], -4096]],
+                    [keep, i64, ['if', ['u<', keep0, min_k], min_k, keep0]]
+                ],
+                [ret, ['if', ['u<', keep, new_sz], keep, new_sz]]
+            ]
+        ]
     ],
     case (not al_null(maps:get("rt_w1s_gc_scan_major_loop", RtSet, nil))) of
         true ->
@@ -896,7 +1009,7 @@ xa_be_wasm_diet_crc32c_routines() ->
     ].
 
 %% Compact Wasm32 `rt_b_error` formatting multi-argument user errors without native actor/JIT sandbox hooks,
-%% plus `rt_wasm_error_str` for specialized single-string `(error msg)` sites without pulling `rt_b_format_sexp`.
+%% plus `rt_wasm_error_str` and compact outlined guard helpers.
 % local
 xa_be_wasm_diet_error_routines() ->
     [
@@ -1196,62 +1309,46 @@ xa_be_wasm_diet_error_routines() ->
         ]
     ].
 
+%% Build one subtype branch for `rt_err_i64_msg` when `caps` has `k`, else a no-op.
+% local
+xa_be_wasm_i64_sub_arms(Spec, Caps, Acc) ->
+    case (Spec =:= nil orelse Spec =:= []) of
+        true -> lists:reverse(al_cons([ret, [data, "rt_d_msg_i64ty_obj"]], Acc));
+        false ->
+            E = al_car(Spec),
+            xa_be_wasm_i64_sub_arms(
+                al_cdr(Spec),
+                Caps,
+                case al_truthy(maps:get(al_nth(0, E), Caps, nil)) of
+                    true -> al_cons(['if', ['==', sub, al_nth(1, E)], [ret, [data, al_nth(2, E)]]], Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
 %% Subtype-pruned `rt_err_i64_msg` omitting unconstructible subtype error strings from closed-world `.data`.
 % local
 xa_be_wasm_diet_err_i64_routine(Caps) ->
-    Nop = ['set!', sub, sub],
-    ABig = case al_truthy(maps:get("has-big", Caps, nil)) of
-        true -> ['if', ['==', tg, 6], [ret, [data, "rt_d_msg_i64ovf"]]];
-        false -> ['set!', tg, tg]
+    StArm = case (al_truthy(maps:get("has-f64s", Caps, nil)) orelse al_truthy(maps:get("has-i64s", Caps, nil))) of
+        true -> [['if', ['or', ['==', sub, 120], ['==', sub, 152]], [ret, [data, "rt_d_msg_i64ty_struct"]]]];
+        false -> nil
     end,
-    ASym = case al_truthy(maps:get("uses-syms", Caps, nil)) of
-        true -> ['if', ['==', tg, 3], [ret, [data, "rt_d_msg_i64ty_sym"]]];
-        false -> ['set!', tg, tg]
-    end,
-    AVec = case al_truthy(maps:get("has-vec", Caps, nil)) of
-        true -> ['if', ['==', sub, 104], [ret, [data, "rt_d_msg_i64ty_vec"]]];
-        false -> Nop
-    end,
-    AF32v = case al_truthy(maps:get("has-f32v", Caps, nil)) of
-        true -> ['if', ['==', sub, 88], [ret, [data, "rt_d_msg_i64ty_f32v"]]];
-        false -> Nop
-    end,
-    AI64v = case al_truthy(maps:get("has-i64v", Caps, nil)) of
-        true -> ['if', ['==', sub, 136], [ret, [data, "rt_d_msg_i64ty_i64v"]]];
-        false -> Nop
-    end,
-    AMap = case al_truthy(maps:get("has-map", Caps, nil)) of
-        true -> ['if', ['==', sub, 168], [ret, [data, "rt_d_msg_i64ty_map"]]];
-        false -> Nop
-    end,
-    AI32v = case al_truthy(maps:get("has-i32v", Caps, nil)) of
-        true -> ['if', ['==', sub, 184], [ret, [data, "rt_d_msg_i64ty_i32v"]]];
-        false -> Nop
-    end,
-    ASlc = case al_truthy(maps:get("has-slice", Caps, nil)) of
-        true -> ['if', ['==', sub, 200], [ret, [data, "rt_d_msg_i64ty_slice"]]];
-        false -> Nop
-    end,
-    AF64 = case al_truthy(maps:get("has-f64", Caps, nil)) of
-        true -> ['if', ['==', sub, 216], [ret, [data, "rt_d_msg_i64ty_f64"]]];
-        false -> Nop
-    end,
-    AU8v = case al_truthy(maps:get("has-u8v", Caps, nil)) of
-        true -> ['if', ['==', sub, 248], [ret, [data, "rt_d_msg_i64ty_u8v"]]];
-        false -> Nop
-    end,
-    AF64v = case al_truthy(maps:get("has-f64v", Caps, nil)) of
-        true -> ['if', ['==', sub, 56], [ret, [data, "rt_d_msg_i64ty_f64v"]]];
-        false -> Nop
-    end,
-    APid = case al_truthy(maps:get("has-pid", Caps, nil)) of
-        true -> ['if', ['==', sub, 72], [ret, [data, "rt_d_msg_i64ty_pid"]]];
-        false -> Nop
-    end,
-    ASt = case (al_truthy(maps:get("has-f64s", Caps, nil)) orelse al_truthy(maps:get("has-i64s", Caps, nil))) of
-        true -> ['if', ['or', ['==', sub, 120], ['==', sub, 152]], [ret, [data, "rt_d_msg_i64ty_struct"]]];
-        false -> Nop
-    end,
+    Subs = xa_be_wasm_i64_sub_arms(
+        [
+            ["has-vec", 104, "rt_d_msg_i64ty_vec"],
+            ["has-f32v", 88, "rt_d_msg_i64ty_f32v"],
+            ["has-i64v", 136, "rt_d_msg_i64ty_i64v"],
+            ["has-map", 168, "rt_d_msg_i64ty_map"],
+            ["has-i32v", 184, "rt_d_msg_i64ty_i32v"],
+            ["has-slice", 200, "rt_d_msg_i64ty_slice"],
+            ["has-f64", 216, "rt_d_msg_i64ty_f64"],
+            ["has-u8v", 248, "rt_d_msg_i64ty_u8v"],
+            ["has-f64v", 56, "rt_d_msg_i64ty_f64v"],
+            ["has-pid", 72, "rt_d_msg_i64ty_pid"]
+        ],
+        Caps,
+        StArm
+    ),
     [
         routine,
         "rt_err_i64_msg",
@@ -1262,11 +1359,17 @@ xa_be_wasm_diet_err_i64_routine(Caps) ->
         [
             'let',
             [[tg, i64, ['and', w, 7]]],
-            ABig,
+            case al_truthy(maps:get("has-big", Caps, nil)) of
+                true -> ['if', ['==', tg, 6], [ret, [data, "rt_d_msg_i64ovf"]]];
+                false -> ['set!', tg, tg]
+            end,
             ['if', ['==', tg, 0], [ret, [data, "rt_d_msg_i64ty_int"]]],
             ['if', ['==', tg, 1], [ret, [data, "rt_d_msg_i64ty_pair"]]],
             ['if', ['==', tg, 2], [ret, [data, "rt_d_msg_i64ty_str"]]],
-            ASym,
+            case al_truthy(maps:get("uses-syms", Caps, nil)) of
+                true -> ['if', ['==', tg, 3], [ret, [data, "rt_d_msg_i64ty_sym"]]];
+                false -> ['set!', tg, tg]
+            end,
             ['if', ['==', tg, 4], [ret, [data, "rt_d_msg_i64ty_fn"]]],
             [
                 'if',
@@ -1275,22 +1378,7 @@ xa_be_wasm_diet_err_i64_routine(Caps) ->
                     'if',
                     ['u<', w, 4096],
                     [ret, [data, "rt_d_msg_i64ty_obj"]],
-                    [
-                        'let',
-                        [[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248]]],
-                        AVec,
-                        AF32v,
-                        AI64v,
-                        AMap,
-                        AI32v,
-                        ASlc,
-                        AF64,
-                        AU8v,
-                        AF64v,
-                        APid,
-                        ASt,
-                        [ret, [data, "rt_d_msg_i64ty_obj"]]
-                    ]
+                    ['let' | al_cons([[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248]]], Subs)]
                 ]
             ],
             [ret, [data, "rt_d_msg_i64ty_nil"]]
@@ -1622,51 +1710,91 @@ xa_be_wasm_diet_has_nan_routines(HasFlt) ->
             ]
     end.
 
+%% Prepend `form` to `acc` when `cond-p` holds and runtime routine `rnm` exists in `rt-set`.
+% local
+xa_be_wasm_diet_arm(CondP, RtSet, Rnm, Form, Acc) ->
+    case (al_truthy(CondP) andalso (not al_null(maps:get(Rnm, RtSet, nil)))) of
+        true -> al_cons(Form, Acc);
+        false -> Acc
+    end.
+
+%% Build a subtype-guarded `rt_w1d_fmt_tag_len` arm when `cap-k` is set in `caps`, else a no-op.
+% local
+xa_be_wasm_diet_fmt_tag_arm(Caps, CapK, SubId, PfxLbl, Off) ->
+    case al_truthy(maps:get(CapK, Caps, nil)) of
+        true ->
+            [
+                'if',
+                ['==', sub, SubId],
+                [tailcall, "rt_w1d_fmt_tag_len", [data, PfxLbl], [load, i64, ['i64->ptr', op_i], Off]]
+            ];
+        false -> ['set!', sub, sub]
+    end.
+
 %% Subtype-pruned `rt_b_put` omitting unreachable typed-vector / map arms proven unconstructible in `caps`.
 % local
 xa_be_wasm_diet_put_routine(Caps, RtSet) ->
-    A0 = case (al_truthy(maps:get("has-u8v", Caps, nil)) andalso
-        (not al_null(maps:get("rt_b_u8_vec_set", RtSet, nil)))) of
-        true -> [['if', ['==', sub, 248], [tailcall, "rt_b_u8_vec_set", col, k, v]]];
-        false -> nil
-    end,
-    A1 = case (al_truthy(maps:get("has-i32v", Caps, nil)) andalso
-        (not al_null(maps:get("rt_b_i32_vec_set", RtSet, nil)))) of
-        true -> al_cons(['if', ['==', sub, 184], [tailcall, "rt_b_i32_vec_set", col, k, v]], A0);
-        false -> A0
-    end,
-    A2 = case (al_truthy(maps:get("has-f32v", Caps, nil)) andalso
-        (not al_null(maps:get("rt_b_f32_vec_set", RtSet, nil)))) of
-        true -> al_cons(['if', ['==', sub, 88], [tailcall, "rt_b_f32_vec_set", col, k, v]], A1);
-        false -> A1
-    end,
-    A3 = case (al_truthy(maps:get("has-f64v", Caps, nil)) andalso
-        (not al_null(maps:get("rt_b_f64_vec_set", RtSet, nil)))) of
-        true -> al_cons(['if', ['==', sub, 56], [tailcall, "rt_b_f64_vec_set", col, k, v]], A2);
-        false -> A2
-    end,
-    A4 = case (al_truthy(maps:get("has-i64v", Caps, nil)) andalso
-        (not al_null(maps:get("rt_b_i64_vec_set", RtSet, nil)))) of
-        true -> al_cons(['if', ['==', sub, 136], [tailcall, "rt_b_i64_vec_set", col, k, v]], A3);
-        false -> A3
-    end,
-    A5 = case ((al_truthy(maps:get("has-vec", Caps, nil)) orelse
-            al_truthy(maps:get("has-f64s", Caps, nil)) orelse
-            al_truthy(maps:get("has-i64s", Caps, nil))) andalso
-        (not al_null(maps:get("rt_b_vec_set", RtSet, nil)))) of
-        true ->
-            al_cons([
-    'if',
-    ['or', ['==', sub, 104], ['==', sub, 120], ['==', sub, 152]],
-    [tailcall, "rt_b_vec_set", col, k, v]
-], A4);
-        false -> A4
-    end,
-    A6 = case (al_truthy(maps:get("has-map", Caps, nil)) andalso
-        (not al_null(maps:get("rt_w1d_map_put_unchecked", RtSet, nil)))) of
-        true -> al_cons(['if', ['==', sub, 168], [tailcall, "rt_w1d_map_put_unchecked", col, k, v]], A5);
-        false -> A5
-    end,
+    A0 = xa_be_wasm_diet_arm(
+        maps:get("has-u8v", Caps, nil),
+        RtSet,
+        "rt_b_u8_vec_set",
+        ['if', ['==', sub, 248], [tailcall, "rt_b_u8_vec_set", col, k, v]],
+        nil
+    ),
+    A1 = xa_be_wasm_diet_arm(
+        maps:get("has-i32v", Caps, nil),
+        RtSet,
+        "rt_b_i32_vec_set",
+        ['if', ['==', sub, 184], [tailcall, "rt_b_i32_vec_set", col, k, v]],
+        A0
+    ),
+    A2 = xa_be_wasm_diet_arm(
+        maps:get("has-f32v", Caps, nil),
+        RtSet,
+        "rt_b_f32_vec_set",
+        ['if', ['==', sub, 88], [tailcall, "rt_b_f32_vec_set", col, k, v]],
+        A1
+    ),
+    A3 = xa_be_wasm_diet_arm(
+        maps:get("has-f64v", Caps, nil),
+        RtSet,
+        "rt_b_f64_vec_set",
+        ['if', ['==', sub, 56], [tailcall, "rt_b_f64_vec_set", col, k, v]],
+        A2
+    ),
+    A4 = xa_be_wasm_diet_arm(
+        maps:get("has-i64v", Caps, nil),
+        RtSet,
+        "rt_b_i64_vec_set",
+        ['if', ['==', sub, 136], [tailcall, "rt_b_i64_vec_set", col, k, v]],
+        A3
+    ),
+    A5 = xa_be_wasm_diet_arm(
+        case maps:get("has-vec", Caps, nil) of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                case maps:get("has-f64s", Caps, nil) of
+                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                    _ ->
+                        maps:get("has-i64s", Caps, nil)
+                end
+        end,
+        RtSet,
+        "rt_b_vec_set",
+        [
+            'if',
+            ['or', ['==', sub, 104], ['==', sub, 120], ['==', sub, 152]],
+            [tailcall, "rt_b_vec_set", col, k, v]
+        ],
+        A4
+    ),
+    A6 = xa_be_wasm_diet_arm(
+        maps:get("has-map", Caps, nil),
+        RtSet,
+        "rt_w1d_map_put_unchecked",
+        ['if', ['==', sub, 168], [tailcall, "rt_w1d_map_put_unchecked", col, k, v]],
+        A5
+    ),
     [
         routine,
         "rt_b_put",
@@ -1693,51 +1821,69 @@ xa_be_wasm_diet_put_routine(Caps, RtSet) ->
 %% Subtype-pruned `rt_b_at` omitting unreachable typed-vector / slice / raw-struct arms proven unconstructible in `caps`.
 % local
 xa_be_wasm_diet_at_routine(Caps, RtSet) ->
-    A0 = case (al_truthy(maps:get("has-u8v", Caps, nil)) andalso
-        (not al_null(maps:get("rt_b_u8_vec_ref", RtSet, nil)))) of
-        true -> [['if', ['==', sub, 248], [tailcall, "rt_b_u8_vec_ref", col, idx]]];
-        false -> nil
-    end,
-    A1 = case (al_truthy(maps:get("has-i32v", Caps, nil)) andalso
-        (not al_null(maps:get("rt_b_i32_vec_ref", RtSet, nil)))) of
-        true -> al_cons(['if', ['==', sub, 184], [tailcall, "rt_b_i32_vec_ref", col, idx]], A0);
-        false -> A0
-    end,
-    A2 = case (al_truthy(maps:get("has-f32v", Caps, nil)) andalso
-        (not al_null(maps:get("rt_b_f32_vec_ref", RtSet, nil)))) of
-        true -> al_cons(['if', ['==', sub, 88], [tailcall, "rt_b_f32_vec_ref", col, idx]], A1);
-        false -> A1
-    end,
-    A3 = case (al_truthy(maps:get("has-f64v", Caps, nil)) andalso
-        (not al_null(maps:get("rt_b_f64_vec_ref", RtSet, nil)))) of
-        true -> al_cons(['if', ['==', sub, 56], [tailcall, "rt_b_f64_vec_ref", col, idx]], A2);
-        false -> A2
-    end,
-    A4 = case (al_truthy(maps:get("has-i64v", Caps, nil)) andalso
-        (not al_null(maps:get("rt_b_i64_vec_ref", RtSet, nil)))) of
-        true -> al_cons(['if', ['==', sub, 136], [tailcall, "rt_b_i64_vec_ref", col, idx]], A3);
-        false -> A3
-    end,
-    A5 = case (al_truthy(maps:get("has-slice", Caps, nil)) andalso
-        (not al_null(maps:get("rt_b_slice_ref", RtSet, nil)))) of
-        true -> al_cons(['if', ['==', sub, 200], [tailcall, "rt_b_slice_ref", col, idx]], A4);
-        false -> A4
-    end,
-    A6 = case (al_truthy(maps:get("has-i64s", Caps, nil)) andalso
-        (not al_null(maps:get("rt_w1d_raws_at", RtSet, nil)))) of
-        true -> al_cons(['if', ['==', sub, 152], [tailcall, "rt_w1d_raws_at", col, idx, 1]], A5);
-        false -> A5
-    end,
-    A7 = case (al_truthy(maps:get("has-f64s", Caps, nil)) andalso
-        (not al_null(maps:get("rt_w1d_raws_at", RtSet, nil)))) of
-        true -> al_cons(['if', ['==', sub, 120], [tailcall, "rt_w1d_raws_at", col, idx, 0]], A6);
-        false -> A6
-    end,
-    A8 = case (al_truthy(maps:get("has-vec", Caps, nil)) andalso
-        (not al_null(maps:get("rt_b_vec_ref", RtSet, nil)))) of
-        true -> al_cons(['if', ['==', sub, 104], [tailcall, "rt_b_vec_ref", col, idx]], A7);
-        false -> A7
-    end,
+    A0 = xa_be_wasm_diet_arm(
+        maps:get("has-u8v", Caps, nil),
+        RtSet,
+        "rt_b_u8_vec_ref",
+        ['if', ['==', sub, 248], [tailcall, "rt_b_u8_vec_ref", col, idx]],
+        nil
+    ),
+    A1 = xa_be_wasm_diet_arm(
+        maps:get("has-i32v", Caps, nil),
+        RtSet,
+        "rt_b_i32_vec_ref",
+        ['if', ['==', sub, 184], [tailcall, "rt_b_i32_vec_ref", col, idx]],
+        A0
+    ),
+    A2 = xa_be_wasm_diet_arm(
+        maps:get("has-f32v", Caps, nil),
+        RtSet,
+        "rt_b_f32_vec_ref",
+        ['if', ['==', sub, 88], [tailcall, "rt_b_f32_vec_ref", col, idx]],
+        A1
+    ),
+    A3 = xa_be_wasm_diet_arm(
+        maps:get("has-f64v", Caps, nil),
+        RtSet,
+        "rt_b_f64_vec_ref",
+        ['if', ['==', sub, 56], [tailcall, "rt_b_f64_vec_ref", col, idx]],
+        A2
+    ),
+    A4 = xa_be_wasm_diet_arm(
+        maps:get("has-i64v", Caps, nil),
+        RtSet,
+        "rt_b_i64_vec_ref",
+        ['if', ['==', sub, 136], [tailcall, "rt_b_i64_vec_ref", col, idx]],
+        A3
+    ),
+    A5 = xa_be_wasm_diet_arm(
+        maps:get("has-slice", Caps, nil),
+        RtSet,
+        "rt_b_slice_ref",
+        ['if', ['==', sub, 200], [tailcall, "rt_b_slice_ref", col, idx]],
+        A4
+    ),
+    A6 = xa_be_wasm_diet_arm(
+        maps:get("has-i64s", Caps, nil),
+        RtSet,
+        "rt_w1d_raws_at",
+        ['if', ['==', sub, 152], [tailcall, "rt_w1d_raws_at", col, idx, 1]],
+        A5
+    ),
+    A7 = xa_be_wasm_diet_arm(
+        maps:get("has-f64s", Caps, nil),
+        RtSet,
+        "rt_w1d_raws_at",
+        ['if', ['==', sub, 120], [tailcall, "rt_w1d_raws_at", col, idx, 0]],
+        A6
+    ),
+    A8 = xa_be_wasm_diet_arm(
+        maps:get("has-vec", Caps, nil),
+        RtSet,
+        "rt_b_vec_ref",
+        ['if', ['==', sub, 104], [tailcall, "rt_b_vec_ref", col, idx]],
+        A7
+    ),
     [
         routine,
         "rt_b_at",
@@ -1766,16 +1912,20 @@ xa_be_wasm_diet_at_routine(Caps, RtSet) ->
 %% Subtype-pruned `rt_b_str` omitting `rt_b_f64_to_str` and `rt_b_slice_to_string` when unconstructible.
 % local
 xa_be_wasm_diet_str_routine(Caps, RtSet) ->
-    A0 = case (al_truthy(maps:get("has-f64", Caps, nil)) andalso
-        (not al_null(maps:get("rt_b_f64_to_str", RtSet, nil)))) of
-        true -> [['if', ['==', sub, 216], [tailcall, "rt_b_f64_to_str", x]]];
-        false -> nil
-    end,
-    A1 = case (al_truthy(maps:get("has-slice", Caps, nil)) andalso
-        (not al_null(maps:get("rt_b_slice_to_string", RtSet, nil)))) of
-        true -> al_cons(['if', ['==', sub, 200], [tailcall, "rt_b_slice_to_string", x]], A0);
-        false -> A0
-    end,
+    A0 = xa_be_wasm_diet_arm(
+        maps:get("has-f64", Caps, nil),
+        RtSet,
+        "rt_b_f64_to_str",
+        ['if', ['==', sub, 216], [tailcall, "rt_b_f64_to_str", x]],
+        nil
+    ),
+    A1 = xa_be_wasm_diet_arm(
+        maps:get("has-slice", Caps, nil),
+        RtSet,
+        "rt_b_slice_to_string",
+        ['if', ['==', sub, 200], [tailcall, "rt_b_slice_to_string", x]],
+        A0
+    ),
     [
         routine,
         "rt_b_str",
@@ -1819,60 +1969,12 @@ xa_be_wasm_diet_fmt_inner_routine(Caps, RtSet) ->
         true -> ['if', ['==', sub, 200], [tailcall, "rt_w1d_quote_bytes", x, 1]];
         false -> Noop
     end,
-    MapArm = case al_truthy(maps:get("has-map", Caps, nil)) of
-        true ->
-            [
-                'if',
-                ['==', sub, 168],
-                [tailcall, "rt_w1d_fmt_tag_len", [data, "rt_d_fmt_map_pfx"], [load, i64, ['i64->ptr', op_i], 8]]
-            ];
-        false -> Noop
-    end,
-    I64vArm = case al_truthy(maps:get("has-i64v", Caps, nil)) of
-        true ->
-            [
-                'if',
-                ['==', sub, 136],
-                [tailcall, "rt_w1d_fmt_tag_len", [data, "rt_d_fmt_i64v_pfx"], [load, i64, ['i64->ptr', op_i], 8]]
-            ];
-        false -> Noop
-    end,
-    F64vArm = case al_truthy(maps:get("has-f64v", Caps, nil)) of
-        true ->
-            [
-                'if',
-                ['==', sub, 56],
-                [tailcall, "rt_w1d_fmt_tag_len", [data, "rt_d_fmt_f64v_pfx"], [load, i64, ['i64->ptr', op_i], 8]]
-            ];
-        false -> Noop
-    end,
-    F32vArm = case al_truthy(maps:get("has-f32v", Caps, nil)) of
-        true ->
-            [
-                'if',
-                ['==', sub, 88],
-                [tailcall, "rt_w1d_fmt_tag_len", [data, "rt_d_fmt_f32v_pfx"], [load, i64, ['i64->ptr', op_i], 8]]
-            ];
-        false -> Noop
-    end,
-    I32vArm = case al_truthy(maps:get("has-i32v", Caps, nil)) of
-        true ->
-            [
-                'if',
-                ['==', sub, 184],
-                [tailcall, "rt_w1d_fmt_tag_len", [data, "rt_d_fmt_i32v_pfx"], [load, i64, ['i64->ptr', op_i], 8]]
-            ];
-        false -> Noop
-    end,
-    U8vArm = case al_truthy(maps:get("has-u8v", Caps, nil)) of
-        true ->
-            [
-                'if',
-                ['==', sub, 248],
-                [tailcall, "rt_w1d_fmt_tag_len", [data, "rt_d_fmt_u8v_pfx"], [load, i64, ['i64->ptr', op_i], 8]]
-            ];
-        false -> Noop
-    end,
+    MapArm = xa_be_wasm_diet_fmt_tag_arm(Caps, "has-map", 168, "rt_d_fmt_map_pfx", 8),
+    I64vArm = xa_be_wasm_diet_fmt_tag_arm(Caps, "has-i64v", 136, "rt_d_fmt_i64v_pfx", 8),
+    F64vArm = xa_be_wasm_diet_fmt_tag_arm(Caps, "has-f64v", 56, "rt_d_fmt_f64v_pfx", 8),
+    F32vArm = xa_be_wasm_diet_fmt_tag_arm(Caps, "has-f32v", 88, "rt_d_fmt_f32v_pfx", 8),
+    I32vArm = xa_be_wasm_diet_fmt_tag_arm(Caps, "has-i32v", 184, "rt_d_fmt_i32v_pfx", 8),
+    U8vArm = xa_be_wasm_diet_fmt_tag_arm(Caps, "has-u8v", 248, "rt_d_fmt_u8v_pfx", 8),
     PidArm = case al_truthy(maps:get("has-pid", Caps, nil)) of
         true ->
             [
@@ -1893,15 +1995,7 @@ xa_be_wasm_diet_fmt_inner_routine(Caps, RtSet) ->
             ];
         false -> Noop
     end,
-    EbArm = case al_truthy(maps:get("has-ext-bytes", Caps, nil)) of
-        true ->
-            [
-                'if',
-                ['==', sub, 64],
-                [tailcall, "rt_w1d_fmt_tag_len", [data, "rt_d_fmt_eb_pfx"], [load, i64, ['i64->ptr', op_i], 24]]
-            ];
-        false -> Noop
-    end,
+    EbArm = xa_be_wasm_diet_fmt_tag_arm(Caps, "has-ext-bytes", 64, "rt_d_fmt_eb_pfx", 24),
     VecArm = case al_truthy(maps:get("has-vec", Caps, nil)) of
         true ->
             [
@@ -2209,319 +2303,215 @@ xa_be_wasm_diet_hamt_routines(RtSet) ->
     end,
     xa_append_fast(P0, G0).
 
+%% Build one typed-vector comparison arm for `rt_w1d_key_cmp_atom` (gated on `cap-k` in `caps`).
+% local
+xa_be_wasm_diet_cmp_vec_arm(Caps, CapK, Rank, Step) ->
+    case (not al_truthy(maps:get(CapK, Caps, nil))) of
+        true -> ['set!', ra, ra];
+        false ->
+            [
+                'if',
+                ['==', ra, Rank],
+                [
+                    'let*',
+                    [
+                        [oa, ptr, ['i64->ptr', ['-', ['val->i64', a], 5]]],
+                        [ob, ptr, ['i64->ptr', ['-', ['val->i64', b], 5]]],
+                        [la, i64, [load, i64, oa, 8]],
+                        [lb, i64, [load, i64, ob, 8]]
+                    ],
+                    ['if', ['<', la, lb], [ret, -1]],
+                    ['if', ['>', la, lb], [ret, 1]],
+                    ['let', [[i, i64, 0]], [while, ['<', i, la], Step, ['set!', i, ['+', i, 1]]]],
+                    [ret, 0]
+                ]
+            ]
+    end.
+
 %% Subtype-pruned `rt_w1d_key_cmp_atom` omitting unconstructible vector/slice/float/symbol arms and avoiding `rt_b_str`
 %% on rank-10 atoms when `has-pid` is false (`#<fn>` < `#<future>` < `#<obj>` matches `rt_b_str` order exactly).
-%% All arm templates live in one quoted list (>= 128 cells) so they pack into the lazy static quote DAG (zero init-prefix cost).
 % local
 xa_be_wasm_diet_key_cmp_atom_routine(Caps) ->
-    Tpl = [
-        ['set!', ra, ra],
-        [
-            'if',
-            ['==', ra, 1],
-            [
-                tailcall,
-                "rt_w1d_cmp_f64",
-                [load, f64, ['i64->ptr', ['-', ['val->i64', a], 5]], 8],
-                [load, f64, ['i64->ptr', ['-', ['val->i64', b], 5]], 8]
-            ]
-        ],
-        [
-            'if',
-            ['==', ra, 3],
-            [
-                'let',
-                [[sa, val, [call, "rt_b_symbol_to_string", a]], [sb, val, [call, "rt_b_symbol_to_string", b]]],
-                [tailcall, "rt_w1d_cmp_str", sa, sb]
-            ]
-        ],
-        [
-            'if',
-            ['==', ra, 8],
-            [
-                'let*',
-                [
-                    [oa, ptr, ['i64->ptr', ['-', ['val->i64', a], 5]]],
-                    [ob, ptr, ['i64->ptr', ['-', ['val->i64', b], 5]]],
-                    [sa, val, [load, val, oa, 8]],
-                    [sb, val, [load, val, ob, 8]]
-                ],
-                [
-                    tailcall,
-                    "rt_w1d_cmp_bytes",
-                    ['+', ['-', ['val->i64', sa], 2], ['+', 16, [load, i64, oa, 16]]],
-                    [load, i64, oa, 24],
-                    ['+', ['-', ['val->i64', sb], 2], ['+', 16, [load, i64, ob, 16]]],
-                    [load, i64, ob, 24]
-                ]
-            ]
-        ],
-        [
-            'if',
-            ['==', ra, 9],
-            [
-                'let*',
-                [
-                    [oa, ptr, ['i64->ptr', ['-', ['val->i64', a], 5]]],
-                    [ob, ptr, ['i64->ptr', ['-', ['val->i64', b], 5]]],
-                    [la, i64, [load, i64, oa, 8]],
-                    [lb, i64, [load, i64, ob, 8]]
-                ],
-                ['if', ['<', la, lb], [ret, -1]],
-                ['if', ['>', la, lb], [ret, 1]],
-                [
-                    'let',
-                    [[i, i64, 0]],
-                    [
-                        while,
-                        ['<', i, la],
-                        [
-                            'let',
-                            [[va, i64, [loadx, i64, oa, i, 8, 16]], [vb, i64, [loadx, i64, ob, i, 8, 16]]],
-                            ['if', ['<', va, vb], [ret, -1]],
-                            ['if', ['>', va, vb], [ret, 1]]
-                        ],
-                        ['set!', i, ['+', i, 1]]
-                    ]
-                ],
-                [ret, 0]
-            ]
-        ],
-        [
-            'if',
-            ['==', ra, 11],
-            [
-                'let*',
-                [
-                    [oa, ptr, ['i64->ptr', ['-', ['val->i64', a], 5]]],
-                    [ob, ptr, ['i64->ptr', ['-', ['val->i64', b], 5]]],
-                    [la, i64, [load, i64, oa, 8]],
-                    [lb, i64, [load, i64, ob, 8]]
-                ],
-                ['if', ['<', la, lb], [ret, -1]],
-                ['if', ['>', la, lb], [ret, 1]],
-                [
-                    'let',
-                    [[i, i64, 0]],
-                    [
-                        while,
-                        ['<', i, la],
-                        [
-                            'let',
-                            [[cf, i64, [call, "rt_w1d_cmp_f64", [loadx, f64, oa, i, 8, 16], [loadx, f64, ob, i, 8, 16]]]],
-                            ['if', ['!=', cf, 0], [ret, cf]]
-                        ],
-                        ['set!', i, ['+', i, 1]]
-                    ]
-                ],
-                [ret, 0]
-            ]
-        ],
-        [
-            'if',
-            ['==', ra, 12],
-            [
-                'let*',
-                [
-                    [oa, ptr, ['i64->ptr', ['-', ['val->i64', a], 5]]],
-                    [ob, ptr, ['i64->ptr', ['-', ['val->i64', b], 5]]],
-                    [la, i64, [load, i64, oa, 8]],
-                    [lb, i64, [load, i64, ob, 8]]
-                ],
-                ['if', ['<', la, lb], [ret, -1]],
-                ['if', ['>', la, lb], [ret, 1]],
-                [
-                    'let',
-                    [[i, i64, 0]],
-                    [
-                        while,
-                        ['<', i, la],
-                        [
-                            'let',
-                            [
-                                [
-                                    cf,
-                                    i64,
-                                    [
-                                        call,
-                                        "rt_w1d_cmp_f64",
-                                        ['f32->f64', [loadx, f32, oa, i, 4, 16]],
-                                        ['f32->f64', [loadx, f32, ob, i, 4, 16]]
-                                    ]
-                                ]
-                            ],
-                            ['if', ['!=', cf, 0], [ret, cf]]
-                        ],
-                        ['set!', i, ['+', i, 1]]
-                    ]
-                ],
-                [ret, 0]
-            ]
-        ],
-        [
-            'if',
-            ['==', ra, 13],
-            [
-                'let*',
-                [
-                    [oa, ptr, ['i64->ptr', ['-', ['val->i64', a], 5]]],
-                    [ob, ptr, ['i64->ptr', ['-', ['val->i64', b], 5]]],
-                    [la, i64, [load, i64, oa, 8]],
-                    [lb, i64, [load, i64, ob, 8]]
-                ],
-                ['if', ['<', la, lb], [ret, -1]],
-                ['if', ['>', la, lb], [ret, 1]],
-                [
-                    'let',
-                    [[i, i64, 0]],
-                    [
-                        while,
-                        ['<', i, la],
-                        [
-                            'let',
-                            [
-                                [va, i64, [sext, i64, [loadx, i32, oa, i, 4, 16]]],
-                                [vb, i64, [sext, i64, [loadx, i32, ob, i, 4, 16]]]
-                            ],
-                            ['if', ['<', va, vb], [ret, -1]],
-                            ['if', ['>', va, vb], [ret, 1]]
-                        ],
-                        ['set!', i, ['+', i, 1]]
-                    ]
-                ],
-                [ret, 0]
-            ]
-        ],
-        [
-            'if',
-            ['==', ra, 14],
-            [
-                'let*',
-                [
-                    [oa, ptr, ['i64->ptr', ['-', ['val->i64', a], 5]]],
-                    [ob, ptr, ['i64->ptr', ['-', ['val->i64', b], 5]]],
-                    [la, i64, [load, i64, oa, 8]],
-                    [lb, i64, [load, i64, ob, 8]]
-                ],
-                ['if', ['<', la, lb], [ret, -1]],
-                ['if', ['>', la, lb], [ret, 1]],
-                [
-                    'let',
-                    [[i, i64, 0]],
-                    [
-                        while,
-                        ['<', i, la],
-                        [
-                            'let',
-                            [
-                                [va, i64, [zext, i64, [loadx, i8, oa, i, 1, 16]]],
-                                [vb, i64, [zext, i64, [loadx, i8, ob, i, 1, 16]]]
-                            ],
-                            ['if', ['<', va, vb], [ret, -1]],
-                            ['if', ['>', va, vb], [ret, 1]]
-                        ],
-                        ['set!', i, ['+', i, 1]]
-                    ]
-                ],
-                [ret, 0]
-            ]
-        ],
-        [
-            'let*',
-            [[sa, val, [call, "rt_b_str", a]], [sb, val, [call, "rt_b_str", b]]],
-            [tailcall, "rt_w1d_cmp_str", sa, sb]
-        ],
-        [
-            'let*',
-            [
-                [wa, i64, ['val->i64', a]],
-                [wb, i64, ['val->i64', b]],
-                [ta, i64, ['and', wa, 7]],
-                [tb, i64, ['and', wb, 7]],
-                [
-                    ka,
-                    i64,
-                    [
-                        'if',
-                        ['==', ta, 4],
-                        0,
-                        [
-                            'if',
-                            ['and', ['==', ta, 5], ['==', ['and', [load, i64, ['i64->ptr', ['-', wa, 5]], 0], 248], 176]],
-                            1,
-                            2
-                        ]
-                    ]
-                ],
-                [
-                    kb,
-                    i64,
-                    [
-                        'if',
-                        ['==', tb, 4],
-                        0,
-                        [
-                            'if',
-                            ['and', ['==', tb, 5], ['==', ['and', [load, i64, ['i64->ptr', ['-', wb, 5]], 0], 248], 176]],
-                            1,
-                            2
-                        ]
-                    ]
-                ]
-            ],
-            [ret, ['if', ['<', ka, kb], -1, ['if', ['>', ka, kb], 1, 0]]]
-        ],
-        [[a, val], [b, val], [ra, i64]],
-        [i64],
-        ['if', ['==', ra, 0], [tailcall, "rt_w1d_cmp_num", a, b]],
-        ['if', ['==', ra, 2], [tailcall, "rt_w1d_cmp_str", a, b]],
-        ['if', ['==', ra, 4], [ret, 0]]
-    ],
-    Noop = al_nth(0, Tpl),
+    Noop = ['set!', ra, ra],
     [
         routine,
         "rt_w1d_key_cmp_atom",
-        al_nth(11, Tpl),
+        [[a, val], [b, val], [ra, i64]],
         '->',
-        al_nth(12, Tpl),
-        al_nth(13, Tpl),
+        [i64],
+        ['if', ['==', ra, 0], [tailcall, "rt_w1d_cmp_num", a, b]],
         case al_truthy(maps:get("has-f64", Caps, nil)) of
-            true -> al_nth(1, Tpl);
+            true ->
+                [
+                    'if',
+                    ['==', ra, 1],
+                    [
+                        tailcall,
+                        "rt_w1d_cmp_f64",
+                        [load, f64, ['i64->ptr', ['-', ['val->i64', a], 5]], 8],
+                        [load, f64, ['i64->ptr', ['-', ['val->i64', b], 5]], 8]
+                    ]
+                ];
             false -> Noop
         end,
-        al_nth(14, Tpl),
+        ['if', ['==', ra, 2], [tailcall, "rt_w1d_cmp_str", a, b]],
         case al_truthy(maps:get("uses-syms", Caps, nil)) of
-            true -> al_nth(2, Tpl);
+            true ->
+                [
+                    'if',
+                    ['==', ra, 3],
+                    [
+                        'let',
+                        [[sa, val, [call, "rt_b_symbol_to_string", a]], [sb, val, [call, "rt_b_symbol_to_string", b]]],
+                        [tailcall, "rt_w1d_cmp_str", sa, sb]
+                    ]
+                ];
             false -> Noop
         end,
-        al_nth(15, Tpl),
+        ['if', ['==', ra, 4], [ret, 0]],
         case al_truthy(maps:get("has-slice", Caps, nil)) of
-            true -> al_nth(3, Tpl);
+            true ->
+                [
+                    'if',
+                    ['==', ra, 8],
+                    [
+                        'let*',
+                        [
+                            [oa, ptr, ['i64->ptr', ['-', ['val->i64', a], 5]]],
+                            [ob, ptr, ['i64->ptr', ['-', ['val->i64', b], 5]]],
+                            [sa, val, [load, val, oa, 8]],
+                            [sb, val, [load, val, ob, 8]]
+                        ],
+                        [
+                            tailcall,
+                            "rt_w1d_cmp_bytes",
+                            ['+', ['-', ['val->i64', sa], 2], ['+', 16, [load, i64, oa, 16]]],
+                            [load, i64, oa, 24],
+                            ['+', ['-', ['val->i64', sb], 2], ['+', 16, [load, i64, ob, 16]]],
+                            [load, i64, ob, 24]
+                        ]
+                    ]
+                ];
             false -> Noop
         end,
-        case al_truthy(maps:get("has-i64v", Caps, nil)) of
-            true -> al_nth(4, Tpl);
-            false -> Noop
-        end,
-        case al_truthy(maps:get("has-f64v", Caps, nil)) of
-            true -> al_nth(5, Tpl);
-            false -> Noop
-        end,
-        case al_truthy(maps:get("has-f32v", Caps, nil)) of
-            true -> al_nth(6, Tpl);
-            false -> Noop
-        end,
-        case al_truthy(maps:get("has-i32v", Caps, nil)) of
-            true -> al_nth(7, Tpl);
-            false -> Noop
-        end,
-        case al_truthy(maps:get("has-u8v", Caps, nil)) of
-            true -> al_nth(8, Tpl);
-            false -> Noop
-        end,
+        xa_be_wasm_diet_cmp_vec_arm(
+            Caps,
+            "has-i64v",
+            9,
+            [
+                'let',
+                [[va, i64, [loadx, i64, oa, i, 8, 16]], [vb, i64, [loadx, i64, ob, i, 8, 16]]],
+                ['if', ['<', va, vb], [ret, -1]],
+                ['if', ['>', va, vb], [ret, 1]]
+            ]
+        ),
+        xa_be_wasm_diet_cmp_vec_arm(
+            Caps,
+            "has-f64v",
+            11,
+            [
+                'let',
+                [[cf, i64, [call, "rt_w1d_cmp_f64", [loadx, f64, oa, i, 8, 16], [loadx, f64, ob, i, 8, 16]]]],
+                ['if', ['!=', cf, 0], [ret, cf]]
+            ]
+        ),
+        xa_be_wasm_diet_cmp_vec_arm(
+            Caps,
+            "has-f32v",
+            12,
+            [
+                'let',
+                [
+                    [
+                        cf,
+                        i64,
+                        [
+                            call,
+                            "rt_w1d_cmp_f64",
+                            ['f32->f64', [loadx, f32, oa, i, 4, 16]],
+                            ['f32->f64', [loadx, f32, ob, i, 4, 16]]
+                        ]
+                    ]
+                ],
+                ['if', ['!=', cf, 0], [ret, cf]]
+            ]
+        ),
+        xa_be_wasm_diet_cmp_vec_arm(
+            Caps,
+            "has-i32v",
+            13,
+            [
+                'let',
+                [
+                    [va, i64, [sext, i64, [loadx, i32, oa, i, 4, 16]]],
+                    [vb, i64, [sext, i64, [loadx, i32, ob, i, 4, 16]]]
+                ],
+                ['if', ['<', va, vb], [ret, -1]],
+                ['if', ['>', va, vb], [ret, 1]]
+            ]
+        ),
+        xa_be_wasm_diet_cmp_vec_arm(
+            Caps,
+            "has-u8v",
+            14,
+            [
+                'let',
+                [
+                    [va, i64, [zext, i64, [loadx, i8, oa, i, 1, 16]]],
+                    [vb, i64, [zext, i64, [loadx, i8, ob, i, 1, 16]]]
+                ],
+                ['if', ['<', va, vb], [ret, -1]],
+                ['if', ['>', va, vb], [ret, 1]]
+            ]
+        ),
         case al_truthy(maps:get("has-pid", Caps, nil)) of
-            true -> al_nth(9, Tpl);
-            false -> al_nth(10, Tpl)
+            true ->
+                [
+                    'let*',
+                    [[sa, val, [call, "rt_b_str", a]], [sb, val, [call, "rt_b_str", b]]],
+                    [tailcall, "rt_w1d_cmp_str", sa, sb]
+                ];
+            false ->
+                [
+                    'let*',
+                    [
+                        [wa, i64, ['val->i64', a]],
+                        [wb, i64, ['val->i64', b]],
+                        [ta, i64, ['and', wa, 7]],
+                        [tb, i64, ['and', wb, 7]],
+                        [
+                            ka,
+                            i64,
+                            [
+                                'if',
+                                ['==', ta, 4],
+                                0,
+                                [
+                                    'if',
+                                    ['and', ['==', ta, 5], ['==', ['and', [load, i64, ['i64->ptr', ['-', wa, 5]], 0], 248], 176]],
+                                    1,
+                                    2
+                                ]
+                            ]
+                        ],
+                        [
+                            kb,
+                            i64,
+                            [
+                                'if',
+                                ['==', tb, 4],
+                                0,
+                                [
+                                    'if',
+                                    ['and', ['==', tb, 5], ['==', ['and', [load, i64, ['i64->ptr', ['-', wb, 5]], 0], 248], 176]],
+                                    1,
+                                    2
+                                ]
+                            ]
+                        ]
+                    ],
+                    [ret, ['if', ['<', ka, kb], -1, ['if', ['>', ka, kb], 1, 0]]]
+                ]
         end
     ].
 
@@ -3532,11 +3522,316 @@ xa_be_wasm_diet_compact_fbip_beam_routines() ->
         ]
     ].
 
-%% Compact Wasm32 Cheney GC scanners under `--wasm-compact`: delegates to `rt_w1s_gc_scan_obj_{minor,2gen}`,
-%% replacing ~5.5 KiB of unrolled SIMD copy trees with two compact 10-line loops (exact 2-gen GC semantics).
+%% Compact deduplicated 2-gen Wasm32 GC scanners under `--wasm-compact`: replaces 6 unrolled SIMD copy ladders,
+%% duplicate minor/major root/frame/remset walkers, and dead Linux JIT root chains while keeping exact 2-gen GC semantics.
 % local
 xa_be_wasm_diet_compact_gc_loops() ->
     [
+        [
+            routine,
+            "rt_w1s_gc_copy_2gen",
+            [[v, i64], [ns, i64], [ne, i64], [os, i64], [oe, i64], [to_slot, i64], [is_maj, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[tg, i64, ['and', v, 7]]],
+                ['if', ['u>=', ['-', tg, 1], 6], [ret, v]],
+                [
+                    'let*',
+                    [
+                        [obj, i64, ['-', v, tg]],
+                        [nsz, i64, ['if', ['and', ['!=', ns, 0], ['u>', ne, ns]], ['-', ne, ns], 0]],
+                        [osz, i64, ['if', ['and', ['!=', is_maj, 0], ['!=', os, 0], ['u>', oe, os]], ['-', oe, os], 0]]
+                    ],
+                    ['if', ['not', ['or', ['u<', ['-', obj, os], osz], ['u<', ['-', obj, ns], nsz]]], [ret, v]],
+                    [
+                        'let',
+                        [[hdr, i64, [load, i64, ['i64->ptr', obj], 0]]],
+                        ['if', ['!=', ['and', hdr, 1], 0], [ret, ['or', ['-', hdr, 1], tg]]],
+                        [
+                            'let',
+                            [[totb, i64, [shr, hdr, 8]], [dst, i64, [load, i64, ['i64->ptr', to_slot], 0]]],
+                            [store, i64, ['i64->ptr', to_slot], 0, ['+', dst, totb]],
+                            [memcpy, ['i64->ptr', dst], ['i64->ptr', obj], totb],
+                            [store, i64, ['i64->ptr', obj], 0, ['or', dst, 1]],
+                            [ret, ['or', dst, tg]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_gc_scan_range_2gen",
+            [[s_i, i64], [e_i, i64], [ns, i64], [ne, i64], [os, i64], [oe, i64], [to_slot, i64], [is_maj, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[cur, i64, s_i]],
+                [
+                    while,
+                    ['u<', cur, e_i],
+                    [
+                        'let*',
+                        [[ov, i64, [load, i64, ['i64->ptr', cur], 0]], [tg, i64, ['and', ov, 7]]],
+                        [
+                            'if',
+                            ['u<', ['-', tg, 1], 6],
+                            [
+                                'let',
+                                [[nv, i64, [call, "rt_w1s_gc_copy_2gen", ov, ns, ne, os, oe, to_slot, is_maj]]],
+                                ['if', ['!=', nv, ov], [store, i64, ['i64->ptr', cur], 0, nv]]
+                            ]
+                        ]
+                    ],
+                    ['set!', cur, ['+', cur, 8]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_wasm_gc_scan_fp",
+            [[fp_in, i64], [ns, i64], [ne, i64], [os, i64], [oe, i64], [to_slot, i64], [is_maj, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[fp, i64, fp_in]],
+                [
+                    while,
+                    ['and', ['!=', fp, 0], ['==', ['and', fp, 7], 0]],
+                    [
+                        'let',
+                        [[nsl, i64, [load, i64, ['i64->ptr', ['-', fp, 8]], 0]]],
+                        [
+                            'if',
+                            ['and', ['>', nsl, 0], ['<', nsl, 65536]],
+                            [
+                                'call-void',
+                                "rt_w1s_gc_scan_range_2gen",
+                                ['-', fp, [shl, ['+', nsl, 1], 3]],
+                                ['-', fp, 8],
+                                ns,
+                                ne,
+                                os,
+                                oe,
+                                to_slot,
+                                is_maj
+                            ]
+                        ]
+                    ],
+                    ['set!', fp, [load, i64, ['i64->ptr', fp], 0]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_gc_scan_all_roots",
+            [
+                [tc, i64],
+                [ns, i64],
+                [ne, i64],
+                [os, i64],
+                [oe, i64],
+                [to_slot, i64],
+                [is_maj, i64],
+                [scan_rem, i64]
+            ],
+            '->',
+            nil,
+            [attrs, noguard],
+            ['call-void', "rt_wasm_gc_scan_fp", ['fp-get'], ns, ne, os, oe, to_slot, is_maj],
+            [
+                'let',
+                [[seg, i64, ['tc-load', 'ffi-saved-fp']]],
+                [
+                    while,
+                    ['and', ['!=', seg, 0], ['==', ['and', seg, 7], 0]],
+                    [
+                        'call-void',
+                        "rt_wasm_gc_scan_fp",
+                        [load, i64, ['i64->ptr', seg], 8],
+                        ns,
+                        ne,
+                        os,
+                        oe,
+                        to_slot,
+                        is_maj
+                    ],
+                    ['set!', seg, [load, i64, ['i64->ptr', seg], 0]]
+                ]
+            ],
+            [
+                'call-void',
+                "rt_w1s_gc_scan_range_2gen",
+                ['+', tc, 232],
+                ['+', tc, 264],
+                ns,
+                ne,
+                os,
+                oe,
+                to_slot,
+                is_maj
+            ],
+            [
+                'call-void',
+                "rt_w1s_gc_scan_range_2gen",
+                ['+', tc, 65480],
+                ['+', tc, 65488],
+                ns,
+                ne,
+                os,
+                oe,
+                to_slot,
+                is_maj
+            ],
+            [
+                'call-void',
+                "rt_w1s_gc_scan_range_2gen",
+                ['+', tc, 69744],
+                ['+', tc, 69800],
+                ns,
+                ne,
+                os,
+                oe,
+                to_slot,
+                is_maj
+            ],
+            [
+                'let',
+                [[eargc, i64, ['tc-load', 'extra-argc']]],
+                [
+                    'if',
+                    ['>', eargc, 0],
+                    [
+                        'call-void',
+                        "rt_w1s_gc_scan_range_2gen",
+                        ['+', tc, 512],
+                        ['+', tc, ['+', 512, [shl, eargc, 3]]],
+                        ns,
+                        ne,
+                        os,
+                        oe,
+                        to_slot,
+                        is_maj
+                    ]
+                ]
+            ],
+            [
+                'let',
+                [
+                    [sr_s, i64, ['sym-addr', "rt_static_roots_start"]],
+                    [sr_e, i64, ['sym-addr', "rt_static_roots_end"]],
+                    [mg_s, i64, ['sym-addr', "xa_mut_globals_start"]],
+                    [mg_e, i64, ['sym-addr', "xa_mut_globals_end"]]
+                ],
+                [
+                    'if',
+                    ['u<', sr_s, sr_e],
+                    ['call-void', "rt_w1s_gc_scan_range_2gen", sr_s, sr_e, ns, ne, os, oe, to_slot, is_maj]
+                ],
+                [
+                    'if',
+                    ['u<', mg_s, mg_e],
+                    ['call-void', "rt_w1s_gc_scan_range_2gen", mg_s, mg_e, ns, ne, os, oe, to_slot, is_maj]
+                ]
+            ],
+            [
+                'if',
+                ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_const_frozen"]], 0], 0],
+                [
+                    'let',
+                    [
+                        [cg_s, i64, ['sym-addr', "xa_const_globals_start"]],
+                        [cg_e, i64, ['sym-addr', "xa_const_globals_end"]]
+                    ],
+                    [
+                        'if',
+                        ['u<', cg_s, cg_e],
+                        ['call-void', "rt_w1s_gc_scan_range_2gen", cg_s, cg_e, ns, ne, os, oe, to_slot, is_maj]
+                    ]
+                ]
+            ],
+            [
+                'if',
+                ['!=', scan_rem, 0],
+                [
+                    'let',
+                    [[rcnt, i64, ['tc-load', 'remset-count']], [rbuf, i64, ['tc-load', 'remset-buf']], [ri, i64, 0]],
+                    [
+                        'if',
+                        ['and', ['!=', rbuf, 0], ['>', rcnt, 0]],
+                        [
+                            while,
+                            ['<', ri, rcnt],
+                            [
+                                'let',
+                                [[sa, i64, [loadx, i64, ['i64->ptr', rbuf], ri, 8, 0]]],
+                                [
+                                    'if',
+                                    ['!=', ['and', sa, 1], 0],
+                                    [
+                                        'let',
+                                        [[wob, i64, ['-', sa, 1]]],
+                                        [
+                                            'if',
+                                            ['and', ['==', is_maj, 0], ['==', ['and', [load, i64, ['i64->ptr', wob], 0], 1], 0]],
+                                            [
+                                                'let',
+                                                [['_nx', i64, [call, "rt_w1s_gc_scan_obj_2gen", wob, ns, ne, os, oe, to_slot, is_maj]]],
+                                                ['set!', '_nx', 0]
+                                            ]
+                                        ]
+                                    ],
+                                    ['call-void', "rt_w1s_gc_scan_range_2gen", sa, ['+', sa, 8], ns, ne, os, oe, to_slot, is_maj]
+                                ]
+                            ],
+                            ['set!', ri, ['+', ri, 1]]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                'let',
+                [[hmask, i64, [load, i64, ['i64->ptr', ['+', tc, 73696]], 0]]],
+                [
+                    'if',
+                    ['!=', hmask, 0],
+                    [
+                        'let',
+                        [[hi, i64, 0]],
+                        [
+                            while,
+                            ['<', hi, 62],
+                            [
+                                'if',
+                                ['!=', ['and', [shr, hmask, hi], 1], 0],
+                                [
+                                    'let',
+                                    [[hs, i64, ['+', ['+', tc, 72704], [shl, hi, 4]]]],
+                                    ['call-void', "rt_w1s_gc_scan_range_2gen", hs, ['+', hs, 8], ns, ne, os, oe, to_slot, is_maj]
+                                ]
+                            ],
+                            ['set!', hi, ['+', hi, 1]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_gc_scan_all_roots_minor",
+            [[tc, i64], [ns, i64], [nsz, i64], [to_slot, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [tailcall, "rt_w1s_gc_scan_all_roots", tc, ns, ['+', ns, nsz], 0, 0, to_slot, 0, 1]
+        ],
         [
             routine,
             "rt_w1s_gc_scan_minor_loop",
@@ -3544,18 +3839,7 @@ xa_be_wasm_diet_compact_gc_loops() ->
             '->',
             [i64],
             [attrs, noguard],
-            [
-                'let',
-                [[scan, i64, scan_s], [to_p, i64, to_p_in], [tmp, ptr, [alloca, 8]]],
-                [
-                    while,
-                    ['u<', scan, to_p],
-                    [store, i64, tmp, 0, to_p],
-                    ['set!', scan, [call, "rt_w1s_gc_scan_obj_minor", scan, ns, nsz, ['ptr->i64', tmp]]],
-                    ['set!', to_p, [load, i64, tmp, 0]]
-                ],
-                [ret, to_p]
-            ]
+            [tailcall, "rt_w1s_gc_scan_major_loop", scan_s, to_p_in, ns, nsz, 0, 0]
         ],
         [
             routine,
@@ -3589,6 +3873,809 @@ xa_be_wasm_diet_compact_gc_loops() ->
                     ['set!', to_p, [load, i64, tmp, 0]]
                 ],
                 [ret, to_p]
+            ]
+        ]
+    ].
+
+%% Build self-equality action for `wa == wb` (`rt_w1d_eq_self_fast` only when `has-flt`, else instant 1).
+% local
+xa_be_wasm_diet_eq_self(HasFlt, W, T) ->
+    case al_truthy(HasFlt) of
+        true -> [progn, ['if', ['and', ['!=', T, 1], ['!=', T, 5]], [ret, 1]], [tailcall, "rt_w1d_eq_self_fast", W]];
+        false -> [ret, 1]
+    end.
+
+%% Build one nested element equality step for pair/vec elements in `rt_w1d_eq_rec`.
+% local
+xa_be_wasm_diet_eq_elem(HasFlt, Ea, Eb, Eaw, Ebw, Et) ->
+    [
+        'if',
+        ['==', Eaw, Ebw],
+        case al_truthy(HasFlt) of
+            true ->
+                [
+                    'if',
+                    ['or', ['==', Et, 1], ['==', Et, 5]],
+                    ['let', [[r, i64, [call, "rt_w1d_eq_self_fast", Eaw]]], ['if', ['!=', r, 1], [ret, r]]]
+                ];
+            false -> ['set!', wa, wa]
+        end,
+        [
+            progn,
+            [
+                'if',
+                ['or', ['!=', Et, ['and', Ebw, 7]], ['==', Et, 0], ['==', Et, 3], ['==', Et, 4], ['==', Et, 7]],
+                [ret, 0]
+            ],
+            ['let', [[r, i64, [call, "rt_w1d_eq_rec", Ea, Eb, nrem, slim]]], ['if', ['!=', r, 1], [ret, r]]]
+        ]
+    ].
+
+%% Build a raw-byte typed-vector equality arm `(sub, shift)` for `rt_w1d_eq_rec` when `cap-k` is set in `caps`.
+% local
+xa_be_wasm_diet_eq_bvec_arm(Caps, CapK, Sub, Sh) ->
+    case (not al_truthy(maps:get(CapK, Caps, nil))) of
+        true -> ['set!', suba, suba];
+        false ->
+            [
+                'if',
+                ['==', suba, Sub],
+                [
+                    'let',
+                    [[la, i64, [load, i64, ['i64->ptr', pa_i], 8]]],
+                    ['if', ['!=', la, [load, i64, ['i64->ptr', pb_i], 8]], [ret, 0]],
+                    [
+                        tailcall,
+                        "rt_w1d_eq_bytes",
+                        ['+', pa_i, 16],
+                        ['+', pb_i, 16],
+                        case (Sh =:= 0) of
+                            true -> la;
+                            false -> [shl, la, Sh]
+                        end
+                    ]
+                ]
+            ]
+    end.
+
+%% Closed-world subtype-pruned Wasm32 `rt_w1d_eq_rec`, `rt_w1d_eq_rec_top`, `rt_w1d_equal_slow`, `rt_equal_bool`, and `rt_w1d_eq_bytes*`.
+% local
+xa_be_wasm_diet_eq_routines(Caps, HasFlt, CompactP) ->
+    Noop = ['set!', suba, suba],
+    Dchk = [
+        'if',
+        ['or', ['<', 'rem', 2], ['and', ['!=', slim, 0], ['u<=', ['fp-get'], slim]]],
+        ['if', ['!=', ['and', 'rem', 1], 0], [ret, 2], [progn, ['call-void', "rt_err_depth"], [ret, 0]]]
+    ],
+    HasRaws = ((not al_null(maps:get("has-f64s", Caps, nil))) orelse
+        (not al_null(maps:get("has-i64s", Caps, nil)))),
+    NeqSub = case al_truthy(HasRaws) of
+        true ->
+            [
+                'if',
+                ['!=', suba, subb],
+                [
+                    progn,
+                    [
+                        'if',
+                        ['and', ['==', suba, 152], ['==', subb, 104]],
+                        [tailcall, "rt_w1d_eq_cross_struct", ca, cb, 1, nrem, slim]
+                    ],
+                    [
+                        'if',
+                        ['and', ['==', suba, 104], ['==', subb, 152]],
+                        [tailcall, "rt_w1d_eq_cross_struct", cb, ca, 1, nrem, slim]
+                    ],
+                    [
+                        'if',
+                        ['and', ['==', suba, 120], ['==', subb, 104]],
+                        [tailcall, "rt_w1d_eq_cross_struct", ca, cb, 0, nrem, slim]
+                    ],
+                    [
+                        'if',
+                        ['and', ['==', suba, 104], ['==', subb, 120]],
+                        [tailcall, "rt_w1d_eq_cross_struct", cb, ca, 0, nrem, slim]
+                    ],
+                    [ret, 0]
+                ]
+            ];
+        false -> ['if', ['!=', suba, subb], [ret, 0]]
+    end,
+    EqRec = [
+        routine,
+        "rt_w1d_eq_rec",
+        [[a, val], [b, val], ['rem', i64], [slim, i64]],
+        '->',
+        [i64],
+        [attrs, noguard],
+        [
+            'let*',
+            [[wa0, i64, ['val->i64', a]], [wb0, i64, ['val->i64', b]], [ta0, i64, ['and', wa0, 7]]],
+            ['if', ['==', wa0, wb0], xa_be_wasm_diet_eq_self(HasFlt, wa0, ta0)],
+            ['if', ['or', ['!=', ta0, ['and', wb0, 7]], ['==', ta0, 0]], [ret, 0]],
+            [
+                'let',
+                [
+                    [ca, val, a],
+                    [cb, val, b],
+                    [wa, i64, wa0],
+                    [wb, i64, wb0],
+                    [ta, i64, ta0],
+                    [nrem, i64, ['-', 'rem', 2]]
+                ],
+                [
+                    while,
+                    ['==', 1, 1],
+                    [
+                        'if',
+                        ['==', ta, 1],
+                        [
+                            progn,
+                            Dchk,
+                            [
+                                'let*',
+                                [
+                                    [ha, val, [load, val, ['i64->ptr', ['-', wa, 1]], 8]],
+                                    [hb, val, [load, val, ['i64->ptr', ['-', wb, 1]], 8]],
+                                    [haw, i64, ['val->i64', ha]],
+                                    [hbw, i64, ['val->i64', hb]],
+                                    [ht, i64, ['and', haw, 7]]
+                                ],
+                                xa_be_wasm_diet_eq_elem(HasFlt, ha, hb, haw, hbw, ht)
+                            ],
+                            ['set!', ca, [load, val, ['i64->ptr', ['-', ['val->i64', ca], 1]], 16]],
+                            ['set!', cb, [load, val, ['i64->ptr', ['-', ['val->i64', cb], 1]], 16]],
+                            ['set!', wa, ['val->i64', ca]],
+                            ['set!', wb, ['val->i64', cb]],
+                            ['set!', ta, ['and', wa, 7]],
+                            ['if', ['==', wa, wb], xa_be_wasm_diet_eq_self(HasFlt, wa, ta)],
+                            ['if', ['or', ['!=', ta, ['and', wb, 7]], ['==', ta, 0]], [ret, 0]],
+                            [continue]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['==', ta, 5],
+                        [
+                            'let*',
+                            [
+                                [pa_i, i64, ['-', wa, 5]],
+                                [pb_i, i64, ['-', wb, 5]],
+                                [hdra, i64, [load, i64, ['i64->ptr', pa_i], 0]],
+                                [hdrb, i64, [load, i64, ['i64->ptr', pb_i], 0]],
+                                [suba, i64, ['and', hdra, 248]],
+                                [subb, i64, ['and', hdrb, 248]]
+                            ],
+                            NeqSub,
+                            case al_truthy(maps:get("has-pid", Caps, nil)) of
+                                true ->
+                                    [
+                                        'if',
+                                        ['==', suba, 72],
+                                        [ret, ['if', ['==', [load, i64, ['i64->ptr', pa_i], 8], [load, i64, ['i64->ptr', pb_i], 8]], 1, 0]]
+                                    ];
+                                false -> Noop
+                            end,
+                            case al_truthy(maps:get("has-f64", Caps, nil)) of
+                                true ->
+                                    [
+                                        'if',
+                                        ['==', suba, 216],
+                                        [ret, ['if', ['f==', [load, f64, ['i64->ptr', pa_i], 8], [load, f64, ['i64->ptr', pb_i], 8]], 1, 0]]
+                                    ];
+                                false -> Noop
+                            end,
+                            case al_truthy(maps:get("has-slice", Caps, nil)) of
+                                true ->
+                                    [
+                                        'if',
+                                        ['==', suba, 200],
+                                        [
+                                            'let',
+                                            [[la, i64, [load, i64, ['i64->ptr', pa_i], 24]]],
+                                            ['if', ['!=', la, [load, i64, ['i64->ptr', pb_i], 24]], [ret, 0]],
+                                            [
+                                                tailcall,
+                                                "rt_w1d_eq_bytes",
+                                                [
+                                                    '+',
+                                                    ['+', ['-', ['val->i64', [load, val, ['i64->ptr', pa_i], 8]], 2], 16],
+                                                    [load, i64, ['i64->ptr', pa_i], 16]
+                                                ],
+                                                [
+                                                    '+',
+                                                    ['+', ['-', ['val->i64', [load, val, ['i64->ptr', pb_i], 8]], 2], 16],
+                                                    [load, i64, ['i64->ptr', pb_i], 16]
+                                                ],
+                                                la
+                                            ]
+                                        ]
+                                    ];
+                                false -> Noop
+                            end,
+                            case al_truthy(maps:get("has-map", Caps, nil)) of
+                                true ->
+                                    [
+                                        'if',
+                                        ['==', suba, 168],
+                                        [
+                                            'let',
+                                            [[cnt, i64, [load, i64, ['i64->ptr', pa_i], 8]]],
+                                            ['if', ['!=', cnt, [load, i64, ['i64->ptr', pb_i], 8]], [ret, 0]],
+                                            ['if', ['==', cnt, 0], [ret, 1]],
+                                            Dchk,
+                                            [
+                                                tailcall,
+                                                "rt_w1d_hnode_eq",
+                                                [load, val, ['i64->ptr', pa_i], 16],
+                                                [load, val, ['i64->ptr', pb_i], 16],
+                                                nrem,
+                                                slim
+                                            ]
+                                        ]
+                                    ];
+                                false -> Noop
+                            end,
+                            [
+                                'if',
+                                ['==', suba, 104],
+                                [
+                                    'let',
+                                    [[la, i64, [load, i64, ['i64->ptr', pa_i], 8]]],
+                                    ['if', ['!=', la, [load, i64, ['i64->ptr', pb_i], 8]], [ret, 0]],
+                                    ['if', ['==', la, 0], [ret, 1]],
+                                    Dchk,
+                                    [
+                                        'let',
+                                        [[k, i64, 0]],
+                                        [
+                                            while,
+                                            ['<', k, la],
+                                            [
+                                                'let*',
+                                                [
+                                                    [ea, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', ca], 5]], k, 8, 16]],
+                                                    [eb, val, [loadx, val, ['i64->ptr', ['-', ['val->i64', cb], 5]], k, 8, 16]],
+                                                    [eaw, i64, ['val->i64', ea]],
+                                                    [ebw, i64, ['val->i64', eb]],
+                                                    [et, i64, ['and', eaw, 7]]
+                                                ],
+                                                xa_be_wasm_diet_eq_elem(HasFlt, ea, eb, eaw, ebw, et)
+                                            ],
+                                            ['set!', k, ['+', k, 1]]
+                                        ],
+                                        [ret, 1]
+                                    ]
+                                ]
+                            ],
+                            xa_be_wasm_diet_eq_bvec_arm(Caps, "has-i64v", 136, 3),
+                            case al_truthy(maps:get("has-f64v", Caps, nil)) of
+                                true ->
+                                    [
+                                        'if',
+                                        ['==', suba, 56],
+                                        [
+                                            'let',
+                                            [[la, i64, [load, i64, ['i64->ptr', pa_i], 8]], [k, i64, 0]],
+                                            ['if', ['!=', la, [load, i64, ['i64->ptr', pb_i], 8]], [ret, 0]],
+                                            [
+                                                while,
+                                                ['<', k, la],
+                                                [
+                                                    'if',
+                                                    [
+                                                        'not',
+                                                        ['f==', [loadx, f64, ['i64->ptr', pa_i], k, 8, 16], [loadx, f64, ['i64->ptr', pb_i], k, 8, 16]]
+                                                    ],
+                                                    [ret, 0]
+                                                ],
+                                                ['set!', k, ['+', k, 1]]
+                                            ],
+                                            [ret, 1]
+                                        ]
+                                    ];
+                                false -> Noop
+                            end,
+                            case al_truthy(maps:get("has-f32v", Caps, nil)) of
+                                true ->
+                                    [
+                                        'if',
+                                        ['==', suba, 88],
+                                        [
+                                            'let',
+                                            [[la, i64, [load, i64, ['i64->ptr', pa_i], 8]], [k, i64, 0]],
+                                            ['if', ['!=', la, [load, i64, ['i64->ptr', pb_i], 8]], [ret, 0]],
+                                            [
+                                                while,
+                                                ['<', k, la],
+                                                [
+                                                    'if',
+                                                    [
+                                                        'not',
+                                                        [
+                                                            'f==',
+                                                            ['f32->f64', [loadx, f32, ['i64->ptr', pa_i], k, 4, 16]],
+                                                            ['f32->f64', [loadx, f32, ['i64->ptr', pb_i], k, 4, 16]]
+                                                        ]
+                                                    ],
+                                                    [ret, 0]
+                                                ],
+                                                ['set!', k, ['+', k, 1]]
+                                            ],
+                                            [ret, 1]
+                                        ]
+                                    ];
+                                false -> Noop
+                            end,
+                            xa_be_wasm_diet_eq_bvec_arm(Caps, "has-i32v", 184, 2),
+                            xa_be_wasm_diet_eq_bvec_arm(Caps, "has-u8v", 248, 0),
+                            case al_truthy(HasRaws) of
+                                true ->
+                                    [
+                                        'if',
+                                        ['or', ['==', suba, 120], ['==', suba, 152]],
+                                        [
+                                            progn,
+                                            ['if', ['!=', hdra, hdrb], [ret, 0]],
+                                            Dchk,
+                                            [
+                                                'let',
+                                                [
+                                                    [n, i64, [shr, ['-', [shr, hdra, 8], 16], 3]],
+                                                    [s0a, val, [load, val, ['i64->ptr', ['-', ['val->i64', ca], 5]], 8]],
+                                                    [s0b, val, [load, val, ['i64->ptr', ['-', ['val->i64', cb], 5]], 8]],
+                                                    [k, i64, 0]
+                                                ],
+                                                [
+                                                    'if',
+                                                    ['!=', ['val->i64', s0a], ['val->i64', s0b]],
+                                                    ['let', [[r, i64, [call, "rt_w1d_eq_rec", s0a, s0b, nrem, slim]]], ['if', ['!=', r, 1], [ret, r]]]
+                                                ],
+                                                [
+                                                    while,
+                                                    ['<', k, n],
+                                                    [
+                                                        'let',
+                                                        [[pa_c, i64, ['-', ['val->i64', ca], 5]], [pb_c, i64, ['-', ['val->i64', cb], 5]]],
+                                                        [
+                                                            'if',
+                                                            ['==', suba, 120],
+                                                            [
+                                                                'if',
+                                                                [
+                                                                    'not',
+                                                                    ['f==', [loadx, f64, ['i64->ptr', pa_c], k, 8, 16], [loadx, f64, ['i64->ptr', pb_c], k, 8, 16]]
+                                                                ],
+                                                                [ret, 0]
+                                                            ],
+                                                            [
+                                                                'if',
+                                                                ['!=', [loadx, i64, ['i64->ptr', pa_c], k, 8, 16], [loadx, i64, ['i64->ptr', pb_c], k, 8, 16]],
+                                                                [ret, 0]
+                                                            ]
+                                                        ]
+                                                    ],
+                                                    ['set!', k, ['+', k, 1]]
+                                                ],
+                                                [ret, 1]
+                                            ]
+                                        ]
+                                    ];
+                                false -> Noop
+                            end
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['==', ta, 2],
+                        [
+                            'let',
+                            [[la, i64, [load, i64, ['i64->ptr', ['-', wa, 2]], 8]]],
+                            ['if', ['!=', la, [load, i64, ['i64->ptr', ['-', wb, 2]], 8]], [ret, 0]],
+                            [tailcall, "rt_w1d_eq_bytes", ['+', ['-', wa, 2], 16], ['+', ['-', wb, 2], 16], la]
+                        ]
+                    ],
+                    case al_truthy(maps:get("has-big", Caps, nil)) of
+                        true ->
+                            [
+                                'if',
+                                ['==', ta, 6],
+                                [
+                                    'let',
+                                    [[pa_i, i64, ['-', wa, 6]], [pb_i, i64, ['-', wb, 6]]],
+                                    [
+                                        'let',
+                                        [[na, i64, [load, i64, ['i64->ptr', pa_i], 16]], [k, i64, 0]],
+                                        [
+                                            'if',
+                                            [
+                                                'or',
+                                                ['!=', [load, i64, ['i64->ptr', pa_i], 8], [load, i64, ['i64->ptr', pb_i], 8]],
+                                                ['!=', na, [load, i64, ['i64->ptr', pb_i], 16]]
+                                            ],
+                                            [ret, 0]
+                                        ],
+                                        [
+                                            while,
+                                            ['<', k, na],
+                                            [
+                                                'if',
+                                                [
+                                                    '!=',
+                                                    [zext, i64, [loadx, i32, ['i64->ptr', pa_i], k, 4, 24]],
+                                                    [zext, i64, [loadx, i32, ['i64->ptr', pb_i], k, 4, 24]]
+                                                ],
+                                                [ret, 0]
+                                            ],
+                                            ['set!', k, ['+', k, 1]]
+                                        ],
+                                        [ret, 1]
+                                    ]
+                                ]
+                            ];
+                        false -> ['set!', ta, ta]
+                    end,
+                    [ret, 0]
+                ],
+                [ret, 0]
+            ]
+        ]
+    ],
+    EqBool = [
+        routine,
+        "rt_equal_bool",
+        [[a, val], [b, val]],
+        '->',
+        [i64],
+        [attrs, noguard],
+        [
+            'let*',
+            [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]], [ta, i64, ['and', wa, 7]]],
+            ['if', ['==', wa, wb], xa_be_wasm_diet_eq_self(HasFlt, wa, ta)],
+            [
+                'if',
+                ['or', ['!=', ta, ['and', wb, 7]], ['==', ta, 0], ['==', ta, 3], ['==', ta, 4], ['==', ta, 7]],
+                [ret, 0]
+            ],
+            [
+                'if',
+                ['==', ta, 2],
+                [
+                    'let',
+                    [[la, i64, [load, i64, ['i64->ptr', wa], 6]]],
+                    ['if', ['!=', la, [load, i64, ['i64->ptr', wb], 6]], [ret, 0]],
+                    [tailcall, "rt_w1d_eq_bytes", ['+', wa, 14], ['+', wb, 14], la]
+                ]
+            ],
+            [tailcall, "rt_w1d_equal_slow", a, b]
+        ]
+    ],
+    EqBytes = [
+        routine,
+        "rt_w1d_eq_bytes",
+        [[b1, i64], [b2, i64], [n, i64]],
+        '->',
+        [i64],
+        [attrs, noguard],
+        ['if', ['==', b1, b2], [ret, 1]],
+        [
+            'let',
+            [[p1, ptr, ['i64->ptr', b1]], [p2, ptr, ['i64->ptr', b2]], [i, i64, 0]],
+            [
+                while,
+                ['<=', ['+', i, 8], n],
+                ['if', ['!=', [load, i64, p1, i], [load, i64, p2, i]], [ret, 0]],
+                ['set!', i, ['+', i, 8]]
+            ],
+            [
+                while,
+                ['<', i, n],
+                ['if', ['!=', [zext, i64, [load, i8, p1, i]], [zext, i64, [load, i8, p2, i]]], [ret, 0]],
+                ['set!', i, ['+', i, 1]]
+            ],
+            [ret, 1]
+        ]
+    ],
+    Base = [
+        EqRec,
+        EqBytes,
+        [
+            routine,
+            "rt_w1d_eq_rec_top",
+            [[a, val], [b, val], ['rem', i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_eq_rec", a, b, 'rem', ['tc-load', 'stack-limit']]
+        ],
+        [
+            routine,
+            "rt_w1d_equal_slow",
+            [[a, val], [b, val]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_eq_rec", a, b, 1024, ['tc-load', 'stack-limit']]
+        ]
+    ],
+    case al_truthy(CompactP) of
+        true ->
+            [EqBool | [[
+    routine,
+    "rt_w1d_key_eq",
+    [[a, val], [b, val]],
+    '->',
+    [i64],
+    [attrs, noguard],
+    [tailcall, "rt_equal_bool", a, b]
+] | al_cons([
+    routine,
+    "rt_w1d_eq_bytes_raw",
+    [[a, i64], [la, i64], [b, i64], [lb, i64]],
+    '->',
+    [i64],
+    [attrs, noguard],
+    ['if', ['!=', la, lb], [ret, 0]],
+    [tailcall, "rt_w1d_eq_bytes", a, b, la]
+], Base)]];
+        false -> Base
+    end.
+
+%% Compact Wasm32 2-gen `rt_gc_run` under `--wasm-compact`: drops dead Linux sandbox/ring/THP/sbin/AArch64 branches while
+%% preserving exact 2-gen minor promotion, major compaction, staged nursery swap, weak-sym sweep, and tight MCU sizing.
+% local
+xa_be_wasm_diet_compact_gc_run() ->
+    [
+        [
+            routine,
+            "rt_gc_run",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [tc, i64, ['tc-load', base]],
+                    [ns, i64, ['tc-load', 'nursery-start']],
+                    [ne, i64, ['tc-load', 'nursery-end']],
+                    [sz0, i64, ['tc-load', 'nursery-size']],
+                    [nsz, i64, ['if', ['==', sz0, 0], ['if', ['u>', ne, ns], ['-', ne, ns], 65536], sz0]],
+                    [cur_hp, i64, ['hp-get']],
+                    [used_n, i64, ['if', ['and', ['!=', ns, 0], ['u>=', cur_hp, ns]], ['-', cur_hp, ns], 0]],
+                    [os, i64, ['tc-load', 'old-start']],
+                    [oe, i64, ['tc-load', 'old-end']],
+                    [ob, i64, ['tc-load', 'old-bump']],
+                    [alt_s, i64, ['tc-load', 'old-alt-start']],
+                    [alt_e, i64, ['tc-load', 'old-alt-end']],
+                    [maj_req, i64, ['tc-load', 'is-major']]
+                ],
+                ['tc-store', 'is-major', 0],
+                ['tc-store', 'gc-bytes-alloc', ['+', ['tc-load', 'gc-bytes-alloc'], used_n]],
+                [
+                    'if',
+                    ['and', ['==', os, 0], ['!=', ns, 0], ['==', maj_req, 0]],
+                    [
+                        'let*',
+                        [[isz, i64, ['if', ['u<', nsz, 65536], 65536, nsz]], [m, i64, [sys, mmap, 0, isz, 3, 34, -1, 0]]],
+                        ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [progn, ['call-void', "rt_gc_oom"], [ret]]],
+                        ['tc-store', 'old-start', m],
+                        ['tc-store', 'old-bump', m],
+                        ['tc-store', 'old-end', ['+', m, isz]],
+                        ['if', ['==', ['tc-load', 'semi-size'], 0], ['tc-store', 'semi-size', isz]],
+                        ['set!', os, m],
+                        ['set!', ob, m],
+                        ['set!', oe, ['+', m, isz]]
+                    ]
+                ],
+                [
+                    'if',
+                    ['and', ['==', os, 0], ['==', ns, 0]],
+                    [
+                        'let',
+                        [[to_s, i64, alt_s], [to_e, i64, alt_e]],
+                        [
+                            'if',
+                            ['or', ['==', to_s, 0], ['u<', ['-', to_e, to_s], nsz]],
+                            [
+                                progn,
+                                ['tc-store', 'old-alt-start', 0],
+                                ['tc-store', 'old-alt-end', 0],
+                                ['if', ['and', ['!=', to_s, 0], ['u>', to_e, to_s]], ['sys-void', munmap, to_s, ['-', to_e, to_s]]],
+                                [
+                                    'let',
+                                    [[m, i64, [sys, mmap, 0, nsz, 3, 34, -1, 0]]],
+                                    ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [progn, ['call-void', "rt_gc_oom"], [ret]]],
+                                    ['set!', to_s, m],
+                                    ['set!', to_e, ['+', m, nsz]]
+                                ]
+                            ]
+                        ],
+                        ['tc-store', 'nursery-start', to_s],
+                        ['tc-store', 'nursery-end', to_e],
+                        ['tc-store', 'nursery-size', ['-', to_e, to_s]],
+                        ['tc-store', 'old-alt-start', 0],
+                        ['tc-store', 'old-alt-end', 0],
+                        ['tc-store', 'old-bump', 0],
+                        ['tc-store', 'remset-count', 0],
+                        ['tc-store', 'gc-minor-cnt', ['+', ['tc-load', 'gc-minor-cnt'], 1]],
+                        ['tc-store', 'gc-bytes-live', 0],
+                        ['hp-set', to_s],
+                        ['hl-set', to_e],
+                        ['call-void', "rt_w1s_sync_arenas", tc, to_s],
+                        [ret]
+                    ]
+                ],
+                [
+                    'if',
+                    ['and', ['==', maj_req, 0], ['!=', ns, 0], ['!=', os, 0], ['u<=', ['+', ob, used_n], oe]],
+                    [
+                        'let',
+                        [
+                            [to_slot, i64, ['+', tc, 56]],
+                            [scan_s, i64, ob],
+                            [nsz_cur, i64, ['if', ['u>', ne, ns], ['-', ne, ns], 0]]
+                        ],
+                        ['call-void', "rt_w1s_gc_scan_all_roots", tc, ns, ne, 0, 0, to_slot, 0, 1],
+                        [
+                            'let',
+                            [
+                                [
+                                    new_ob,
+                                    i64,
+                                    [
+                                        call,
+                                        "rt_w1s_gc_scan_major_loop",
+                                        scan_s,
+                                        [load, i64, ['i64->ptr', to_slot], 0],
+                                        ns,
+                                        nsz_cur,
+                                        0,
+                                        0
+                                    ]
+                                ]
+                            ],
+                            [store, i64, ['i64->ptr', to_slot], 0, new_ob],
+                            ['call-void', "rt_w1s_gc_sweep_syms_2gen", tc, ns, ne, 0, 0, 0],
+                            ['tc-store', 'remset-count', 0],
+                            ['tc-store', 'gc-minor-cnt', ['+', ['tc-load', 'gc-minor-cnt'], 1]],
+                            ['tc-store', 'gc-bytes-live', ['-', new_ob, os]],
+                            [
+                                'if',
+                                ['and', ['!=', alt_s, 0], ['!=', alt_s, os], ['u>', alt_e, alt_s]],
+                                [
+                                    progn,
+                                    [
+                                        'if',
+                                        ['u>', ['-', alt_e, alt_s], nsz],
+                                        [
+                                            progn,
+                                            ['sys-void', munmap, ns, ['-', ne, ns]],
+                                            ['set!', ns, alt_s],
+                                            ['set!', ne, alt_e],
+                                            ['tc-store', 'nursery-start', alt_s],
+                                            ['tc-store', 'nursery-end', alt_e],
+                                            ['tc-store', 'nursery-size', ['-', alt_e, alt_s]]
+                                        ],
+                                        ['sys-void', munmap, alt_s, ['-', alt_e, alt_s]]
+                                    ],
+                                    ['tc-store', 'old-alt-start', 0],
+                                    ['tc-store', 'old-alt-end', 0]
+                                ]
+                            ],
+                            ['hp-set', ns],
+                            ['hl-set', ne],
+                            ['call-void', "rt_w1s_sync_arenas", tc, ns],
+                            [ret]
+                        ]
+                    ]
+                ],
+                [
+                    'let*',
+                    [
+                        [old_used, i64, ['if', ['u>=', ob, os], ['-', ob, os], 0]],
+                        [extra_need, i64, ['if', ['>', maj_req, 1], maj_req, 0]],
+                        [need, i64, ['+', ['+', ['+', old_used, used_n], extra_need], 4096]],
+                        [min_sz, i64, ['and', ['+', need, 4095], -4096]],
+                        [s0, i64, ['+', ['tc-load', 'semi-size'], nsz]],
+                        [new_sz, i64, ['if', ['u<', s0, 65536], 65536, s0]],
+                        [new_old, i64, 0]
+                    ],
+                    [
+                        while,
+                        ['and', ['u<', new_sz, min_sz], ['u<', new_sz, 1073741824]],
+                        ['set!', new_sz, [shl, new_sz, 1]]
+                    ],
+                    ['if', ['u<', new_sz, min_sz], ['set!', new_sz, min_sz]],
+                    [
+                        'if',
+                        ['and', ['>', extra_need, 0], ['u>', new_sz, ['+', min_sz, nsz]]],
+                        ['set!', new_sz, ['and', ['+', ['+', min_sz, nsz], 4095], -4096]]
+                    ],
+                    ['set!', new_old, [sys, mmap, 0, new_sz, 3, 34, -1, 0]],
+                    [
+                        'if',
+                        ['and', ['or', ['<=', new_old, 0], ['u>', new_old, -4096]], ['u<', min_sz, new_sz]],
+                        [progn, ['set!', new_sz, min_sz], ['set!', new_old, [sys, mmap, 0, new_sz, 3, 34, -1, 0]]]
+                    ],
+                    [
+                        'if',
+                        ['or', ['<=', new_old, 0], ['u>', new_old, -4096]],
+                        [progn, ['call-void', "rt_gc_oom"], [ret]]
+                    ],
+                    [
+                        'let*',
+                        [
+                            [tmp, ptr, [alloca, 8]],
+                            [to_slot, i64, ['ptr->i64', tmp]],
+                            [nsz_cur, i64, ['if', ['and', ['!=', ns, 0], ['u>', ne, ns]], ['-', ne, ns], 0]],
+                            [osz_cur, i64, ['if', ['and', ['!=', os, 0], ['u>', oe, os]], ['-', oe, os], 0]]
+                        ],
+                        [store, i64, tmp, 0, new_old],
+                        ['call-void', "rt_w1s_gc_scan_all_roots", tc, ns, ne, os, oe, to_slot, 1, 0],
+                        [
+                            'let*',
+                            [
+                                [
+                                    final_to,
+                                    i64,
+                                    [call, "rt_w1s_gc_scan_major_loop", new_old, [load, i64, tmp, 0], ns, nsz_cur, os, osz_cur]
+                                ],
+                                [live_o, i64, ['-', final_to, new_old]],
+                                [s_need, i64, [shl, live_o, 1]],
+                                [s_cur, i64, ['if', ['u<', nsz, 65536], 65536, nsz]]
+                            ],
+                            ['call-void', "rt_w1s_gc_sweep_syms_2gen", tc, ns, ne, os, oe, 1],
+                            ['if', ['and', ['!=', os, 0], ['u>', oe, os]], ['sys-void', munmap, os, ['-', oe, os]]],
+                            ['tc-store', 'old-start', new_old],
+                            ['tc-store', 'old-end', ['+', new_old, new_sz]],
+                            ['tc-store', 'old-bump', final_to],
+                            [
+                                while,
+                                ['and', ['u<=', s_cur, s_need], ['u<', s_cur, 1073741824]],
+                                ['set!', s_cur, [shl, s_cur, 1]]
+                            ],
+                            ['tc-store', 'semi-size', s_cur],
+                            ['tc-store', 'gc-bytes-live', live_o],
+                            ['tc-store', 'remset-count', 0],
+                            ['tc-store', 'gc-major-cnt', ['+', ['tc-load', 'gc-major-cnt'], 1]],
+                            [
+                                'if',
+                                ['and', ['!=', alt_s, 0], ['!=', alt_s, os], ['u>', alt_e, alt_s]],
+                                [
+                                    'if',
+                                    ['and', ['!=', ns, 0], ['u>', ['-', alt_e, alt_s], nsz]],
+                                    [
+                                        progn,
+                                        ['sys-void', munmap, ns, ['-', ne, ns]],
+                                        ['set!', ns, alt_s],
+                                        ['set!', ne, alt_e],
+                                        ['tc-store', 'nursery-start', alt_s],
+                                        ['tc-store', 'nursery-end', alt_e],
+                                        ['tc-store', 'nursery-size', ['-', alt_e, alt_s]]
+                                    ],
+                                    ['sys-void', munmap, alt_s, ['-', alt_e, alt_s]]
+                                ]
+                            ],
+                            ['tc-store', 'old-alt-start', 0],
+                            ['tc-store', 'old-alt-end', 0],
+                            [
+                                'if',
+                                ['!=', ns, 0],
+                                [progn, ['hp-set', ns], ['hl-set', ne], ['call-void', "rt_w1s_sync_arenas", tc, ns]]
+                            ],
+                            [
+                                'call-void',
+                                "rt_w1s_old_trim",
+                                new_old,
+                                new_sz,
+                                live_o,
+                                extra_need,
+                                ['if', ['!=', ns, 0], ['-', ne, ns], 0]
+                            ]
+                        ]
+                    ]
+                ]
             ]
         ]
     ].
@@ -3639,38 +4726,29 @@ xa_be_wasm_diet_nobig_flt_routines() ->
                             ],
                             [
                                 'if',
-                                ['!=', rnd, 0],
+                                ['and', ['!=', rnd, 0], ['or', ['!=', stk, 0], ['!=', ['and', mant, 1], 0]]],
                                 [
-                                    'if',
-                                    ['or', ['!=', stk, 0], ['!=', ['and', mant, 1], 0]],
+                                    progn,
+                                    ['set!', mant, ['+', mant, 1]],
                                     [
-                                        progn,
-                                        ['set!', mant, ['+', mant, 1]],
-                                        [
-                                            'if',
-                                            ['!=', [shr, mant, 24], 0],
-                                            [progn, ['set!', mant, [shr, mant, 1]], ['set!', exp, ['+', exp, 1]]]
-                                        ]
+                                        'if',
+                                        ['!=', [shr, mant, 24], 0],
+                                        [progn, ['set!', mant, [shr, mant, 1]], ['set!', exp, ['+', exp, 1]]]
                                     ]
                                 ]
                             ],
                             [
                                 'let',
                                 [[fbits, i64, ['or', [shl, ['+', exp, 127], 23], ['and', mant, 8388607]]]],
-                                ['if', ['!=', neg, 0], ['set!', fbits, ['or', fbits, 2147483648]]],
-                                [ret, [trunc, i32, fbits]]
+                                [ret, [trunc, i32, ['if', ['!=', neg, 0], ['or', fbits, 2147483648], fbits]]]
                             ]
                         ]
                     ]
                 ],
                 [
                     'if',
-                    ['==', tg, 5],
-                    [
-                        'if',
-                        ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 216],
-                        [ret, ['f32->bits', ['f64->f32', [load, f64, ['i64->ptr', ['-', w, 5]], 8]]]]
-                    ]
+                    ['and', ['==', tg, 5], ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 216]],
+                    [ret, ['f32->bits', ['f64->f32', [load, f64, ['i64->ptr', ['-', w, 5]], 8]]]]
                 ],
                 ['call-void', "rt_err_not_num"],
                 [ret, [trunc, i32, 0]]
@@ -3678,9 +4756,86 @@ xa_be_wasm_diet_nobig_flt_routines() ->
         ]
     ].
 
+%% Zero-heap fixnum-only FFI scalar marshalers when `has-big` is nil and every `i64`/`u64`/`int` export param is guarded.
+% local
+xa_be_wasm_diet_ffi_fix_routines() ->
+    [
+        [
+            routine,
+            "rt_ffi_i64_to_val",
+            [[x, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[s, i64, [shl, x, 3]]],
+                [
+                    'if',
+                    ['!=', [sar, s, 3], x],
+                    [progn, ['call-void', "rt_fatal_str", [data, "rt_d_msg_i64ovf"]], [ret, [nil]]]
+                ],
+                [ret, ['i64->val', s]]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_u64_to_val",
+            [[x, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'if',
+                ['u>', x, 1152921504606846975],
+                [progn, ['call-void', "rt_fatal_str", [data, "rt_d_msg_i64ovf"]], [ret, [nil]]]
+            ],
+            [ret, ['i64->val', [shl, x, 3]]]
+        ],
+        [
+            routine,
+            "rt_ffi_val_to_i64",
+            [[v, val]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[w, i64, ['val->i64', v]]],
+                ['if', ['==', ['and', w, 7], 0], [ret, [sar, w, 3]]],
+                ['call-void', "rt_err_not_num"],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_val_to_u64",
+            [[v, val]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[w, i64, ['val->i64', v]]],
+                [
+                    'if',
+                    ['==', ['and', w, 7], 0],
+                    [
+                        'let',
+                        [[n, i64, [sar, w, 3]]],
+                        ['if', ['<', n, 0], [progn, ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_int_ovf"]], [ret, 0]]],
+                        [ret, n]
+                    ]
+                ],
+                ['call-void', "rt_err_not_num"],
+                [ret, 0]
+            ]
+        ]
+    ].
+
 %% Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 % local
-xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP) ->
+xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP, FfiFixP) ->
     UsesSyms = (not al_null(maps:get("uses-syms", Caps, nil))),
     UsesHeap = (not al_null(maps:get("uses-heap", Caps, nil))),
     HasBig = (not al_null(maps:get("has-big", Caps, nil))),
@@ -3689,32 +4844,113 @@ xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP) ->
         (not al_null(maps:get("has-f32v", Caps, nil))) orelse
         (not al_null(maps:get("has-f64s", Caps, nil)))),
     R0 = [[routine, "rt_restore_heap_regs", nil, '->', nil, [attrs, noguard], [ret]] | al_cons(xa_be_wasm_diet_init_tc_routine(UsesSyms, UsesHeap), xa_append_fast(
-    xa_be_wasm_diet_gc_hooks(UsesSyms, RtSet),
+    xa_be_wasm_diet_gc_hooks(UsesSyms, RtSet, CompactP),
     xa_append_fast(
-        xa_be_wasm_diet_hamt_routines(RtSet),
-        xa_append_fast(xa_be_wasm_diet_f32_dot_routines(), xa_be_wasm_diet_sym_routines(true))
+        xa_be_wasm_diet_eq_routines(Caps, HasFlt, CompactP),
+        xa_append_fast(
+            xa_be_wasm_diet_hamt_routines(RtSet),
+            xa_append_fast(xa_be_wasm_diet_f32_dot_routines(), xa_be_wasm_diet_sym_routines(true))
+        )
     )
 ))],
+    R0a = case (not al_null(maps:get("uses-arena", Caps, nil))) of
+        true -> R0;
+        false ->
+            xa_append_fast(
+                [
+                    [routine, "rt_w1s_arena_grow", [[need, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
+                    [routine, "rt_w1s_sync_arenas", [[tc, i64], [base_hp, i64]], '->', nil, [attrs, noguard], [ret]]
+                ],
+                R0
+            )
+    end,
     R0b = case al_truthy(CompactP) of
         true ->
             xa_append_fast(
                 xa_be_wasm_diet_compact_gc_loops(),
                 xa_append_fast(
-                    xa_be_wasm_diet_compact_sha256_routine(),
+                    xa_be_wasm_diet_compact_gc_run(),
                     xa_append_fast(
-                        xa_be_wasm_diet_compact_heap_routines(),
+                        xa_be_wasm_diet_compact_sha256_routine(),
                         xa_append_fast(
-                            xa_be_wasm_diet_compact_vec_routines(),
-                            xa_append_fast(xa_be_wasm_diet_compact_fbip_beam_routines(), R0)
+                            xa_be_wasm_diet_compact_heap_routines(),
+                            xa_append_fast(
+                                xa_be_wasm_diet_compact_vec_routines(),
+                                xa_append_fast(xa_be_wasm_diet_compact_fbip_beam_routines(), R0a)
+                            )
                         )
                     )
                 )
             );
-        false -> R0
+        false -> R0a
+    end,
+    R0c = case (not al_null(maps:get("has-map", Caps, nil))) of
+        true -> R0b;
+        false ->
+            xa_append_fast(
+                [
+                    [
+                        routine,
+                        "rt_w1d_hnode_eq",
+                        [[hn1, val], [hn2, val], ['rem', i64], [slim, i64]],
+                        '->',
+                        [i64],
+                        [attrs, noguard],
+                        [ret, 0]
+                    ],
+                    [
+                        routine,
+                        "rt_w1d_hnode_eq_sb",
+                        [[hn1, val], [hn2, val], ['rem', i64], [slim, i64]],
+                        '->',
+                        [i64],
+                        [attrs, noguard],
+                        [ret, 0]
+                    ],
+                    [routine, "rt_w1d_hnode_no_nan", [[hn, val]], '->', [i64], [attrs, noguard], [ret, 1]]
+                ],
+                R0b
+            )
+    end,
+    R0d = case ((not al_null(maps:get("has-f64s", Caps, nil))) orelse
+        (not al_null(maps:get("has-i64s", Caps, nil)))) of
+        true -> R0c;
+        false ->
+            xa_append_fast(
+                [
+                    [
+                        routine,
+                        "rt_vec_ref_raw",
+                        [[col, val], [idx, val], [is_i64, i64]],
+                        '->',
+                        [val],
+                        [attrs, noguard],
+                        ['call-void', "rt_err_type"],
+                        [ret, [nil]]
+                    ],
+                    [
+                        routine,
+                        "rt_w1d_eq_cross_struct",
+                        [[rs, val], [bv, val], [is_i64, i64], [nrem, i64], [slim, i64]],
+                        '->',
+                        [i64],
+                        [attrs, noguard],
+                        [ret, 0]
+                    ]
+                ],
+                R0c
+            )
     end,
     R1a = case al_truthy(HasBig) of
-        true -> R0b;
-        false -> xa_append_fast(xa_be_wasm_diet_nobig_flt_routines(), R0b)
+        true -> R0d;
+        false ->
+            xa_append_fast(
+                xa_be_wasm_diet_nobig_flt_routines(),
+                case al_truthy(FfiFixP) of
+                    true -> xa_append_fast(xa_be_wasm_diet_ffi_fix_routines(), R0d);
+                    false -> R0d
+                end
+            )
     end,
     R1 = case al_truthy(HasFlt) of
         true -> R1a;
@@ -4374,7 +5610,24 @@ xa_be_wasm_strip_eb_cont(V, K) ->
             xa_be_wasm_strip_eb_list(al_nth(1, Fr), al_cons(V, al_nth(0, Fr)), al_nth(2, Fr), al_cdr(K))
     end.
 
-%% Collect routine forms matching `nms` from `forms` into a name -> form map for zero-bloat Wasm32 pruning.
+%% Shared routine names stripped of ext-bytes arms when `has-ext-bytes` is nil.
+% local
+xa_be_wasm_eb_names() ->
+    [
+        "rt_type_name",
+        "rt_w1d_hash_d",
+        "rt_wasm_retguard",
+        "rt_gc_scan_obj",
+        "rt_w1s_gc_scan_major_loop",
+        "rt_w1s_gc_scan_minor_loop",
+        "rt_w1s_arena_evac_val",
+        "rt_w1s_evac_slots",
+        "rt_w1s_remset_ptr_obj_p",
+        "rt_w1s_gc_scan_obj_2gen",
+        "rt_w1s_gc_scan_obj_minor"
+    ].
+
+%% Collect routine forms matching `xa-be-wasm-eb-names` into a name -> form map for zero-bloat Wasm32 pruning.
 % local
 xa_be_wasm_eb_collect_forms(Forms, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
@@ -4387,22 +5640,7 @@ xa_be_wasm_eb_collect_forms(Forms, Acc) ->
                     (xa_air_rt_kw_str(al_car(F)) =:= "routine") andalso
                     al_pairp(al_cdr(F)) andalso
                     is_list(al_nth(1, F)) andalso
-                    al_truthy(xa_be_wasm_has_str_p(
-                        [
-                            "rt_type_name",
-                            "rt_w1d_hash_d",
-                            "rt_wasm_retguard",
-                            "rt_gc_scan_obj",
-                            "rt_w1s_gc_scan_major_loop",
-                            "rt_w1s_gc_scan_minor_loop",
-                            "rt_w1s_arena_evac_val",
-                            "rt_w1s_evac_slots",
-                            "rt_w1s_remset_ptr_obj_p",
-                            "rt_w1s_gc_scan_obj_2gen",
-                            "rt_w1s_gc_scan_obj_minor"
-                        ],
-                        al_nth(1, F)
-                    ))) of
+                    al_truthy(xa_be_wasm_has_str_p(xa_be_wasm_eb_names(), al_nth(1, F)))) of
                     true -> al_put(Acc, al_nth(1, F), F);
                     false -> Acc
                 end
@@ -4414,25 +5652,7 @@ xa_be_wasm_eb_collect_forms(Forms, Acc) ->
 xa_be_wasm_eb_zero_bloat_overrides(Caps, EbFmap, StBase) ->
     case al_truthy(maps:get("has-ext-bytes", Caps, nil)) of
         true -> nil;
-        false ->
-            xa_be_wasm_eb_zb_loop(
-                [
-                    "rt_type_name",
-                    "rt_w1d_hash_d",
-                    "rt_wasm_retguard",
-                    "rt_gc_scan_obj",
-                    "rt_w1s_gc_scan_major_loop",
-                    "rt_w1s_gc_scan_minor_loop",
-                    "rt_w1s_arena_evac_val",
-                    "rt_w1s_evac_slots",
-                    "rt_w1s_remset_ptr_obj_p",
-                    "rt_w1s_gc_scan_obj_2gen",
-                    "rt_w1s_gc_scan_obj_minor"
-                ],
-                EbFmap,
-                al_nth(4, StBase),
-                nil
-            )
+        false -> xa_be_wasm_eb_zb_loop(xa_be_wasm_eb_names(), EbFmap, al_nth(4, StBase), nil)
     end.
 
 %% Lookup and strip each named routine in `nms` from `ovrmap` (preferred) or `base-fmap`, prepending to `acc`.
@@ -4460,12 +5680,12 @@ xa_be_wasm_eb_zb_loop(Nms, BaseFmap, Ovrmap, Acc) ->
 
 %% Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
 % local
-xa_be_wasm_rt_fixpoint(Rem, Caps, Vis, St0, RtFullSet, OwnBase, BaseRoots, Td, BcloTbl, CompactP, EbFmap) ->
+xa_be_wasm_rt_fixpoint(Rem, Caps, Vis, St0, RtFullSet, OwnBase, BaseRoots, Td, BcloTbl, CompactP, EbFmap, FfiFixP) ->
     Ovrs0 = xa_append_fast(
         OwnBase,
         xa_append_fast(
             xa_be_wasm_rt_override_routines(),
-            xa_be_wasm_rt_diet_overrides_for(Caps, RtFullSet, CompactP)
+            xa_be_wasm_rt_diet_overrides_for(Caps, RtFullSet, CompactP, FfiFixP)
         )
     ),
     StPre = xa_be_wasm_overlay_forms(Ovrs0, St0, true),
@@ -4494,7 +5714,8 @@ xa_be_wasm_rt_fixpoint(Rem, Caps, Vis, St0, RtFullSet, OwnBase, BaseRoots, Td, B
                 Td,
                 BcloTbl,
                 CompactP,
-                EbFmap
+                EbFmap,
+                FfiFixP
             )
         end
     end.
@@ -4510,12 +5731,237 @@ xa_be_wasm_has_str_p(Xs, S) ->
         end
     end.
 
+%% Collect exact `rt_ffi_*` param marshalers for export-c parameter list `ps`.
+% local
+xa_be_wasm_exp_proots(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false ->
+            xa_be_wasm_exp_proots(
+                al_cdr(Ps),
+                xa_be_wasm_str_case(
+                    al_str(al_cdr(al_car(Ps))),
+                    (("i64")("int", "i32"))(al_cons("rt_ffi_i64_to_val", Acc)),
+                    (("u64")("u32", "c-ptr"))(al_cons("rt_ffi_u64_to_val", Acc)),
+                    ("bool")(al_cons("rt_ffi_bool_to_val", Acc)),
+                    (("f64")("f32"))(al_cons("rt_ffi_box_f64", Acc)),
+                    ("c-str")(al_cons("rt_ffi_cstr_to_val", Acc)),
+                    else_(Acc)
+                )
+            )
+    end.
+
+%% Collect exact `rt_ffi_*` param and return marshalers required across all export-c descriptors `exps`.
+% local
+xa_be_wasm_exp_roots(Exps, Acc) ->
+    case (Exps =:= nil orelse Exps =:= []) of
+        true -> Acc;
+        false ->
+            D = al_car(Exps),
+            A0 = xa_be_wasm_exp_proots(xa_ffi_exp_params(D), Acc),
+            xa_be_wasm_exp_roots(
+                al_cdr(Exps),
+                xa_be_wasm_str_case(
+                    al_str(xa_ffi_exp_ret(D)),
+                    (("i64")("int"))(al_cons("rt_ffi_val_to_i64", A0)),
+                    ("u64")(al_cons("rt_ffi_val_to_u64", A0)),
+                    ("i32")(al_cons("rt_ffi_val_to_i32", A0)),
+                    (("u32")("c-ptr"))(al_cons("rt_ffi_val_to_u32", A0)),
+                    ("bool")(al_cons("rt_ffi_val_to_bool", A0)),
+                    ("f64")(al_cons("rt_ffi_val_to_f64", A0)),
+                    ("f32")(al_cons("rt_ffi_val_to_f32", A0)),
+                    else_(A0)
+                )
+            )
+    end.
+
+%% Scan instructions `i..n-1` of an entry guard block, recording `rt_wasm_chk_i64` vars until the first non-guard op.
+% local
+xa_be_wasm_fn_fix_insts(Insts, I, N, Ok) ->
+    case (I >= N) of
+        true -> al_cons(true, Ok);
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            case ((Op =:= "call.rt") andalso
+                (xa_air_v_callee_name(Args) =:= "rt_wasm_chk_i64") andalso
+                al_pairp(al_cdr(Args)) andalso
+                (xa_air_v_op_tag(al_nth(1, Args)) =:= var)) of
+                true -> xa_be_wasm_fn_fix_insts(
+                    Insts,
+                    al_wrap((I + 1)),
+                    N,
+                    al_put(Ok, xa_air_v_op_arg1(al_nth(1, Args)), true)
+                );
+                false -> case ((Op =:= "l.val.bits") orelse
+                    (Op =:= "l.and") orelse
+                    (Op =:= "l.eq") orelse
+                    (Op =:= "l.ne") orelse
+                    (Op =:= "h.const") orelse
+                    (Op =:= "h.refine")) of
+                    true -> xa_be_wasm_fn_fix_insts(Insts, al_wrap((I + 1)), N, Ok);
+                    false -> al_cons(nil, Ok)
+                end
+            end
+    end.
+
+%% Walk entry fixnum-guard blocks of `fn` (supporting both outlined `rt_wasm_chk_i64` and raw `br` -> `trap i64` diamonds).
+% local
+xa_be_wasm_fn_fix_walk(Blks, Bidx, Bi, Rem, Ok) ->
+    case ((Bi =:= nil orelse Bi =:= []) orelse (Rem =< 0)) of
+        true -> Ok;
+        false ->
+            B = xa_air_v_blk_at(Blks, Bi),
+            Insts = xa_air_blk_insts(B),
+            Ni = xa_air_v_ninsts(Insts),
+            Sr = xa_be_wasm_fn_fix_insts(Insts, 0, Ni, Ok),
+            Ok1 = al_cdr(Sr),
+            Tm = xa_air_blk_term(B),
+            case (al_null(al_car(Sr)) orelse (Tm =:= nil orelse Tm =:= [])) of
+                true -> Ok1;
+                false ->
+                    Top = al_str(xa_air_term_op(Tm)),
+                    Ta = xa_air_term_args(Tm),
+                    case ((Top =:= "jump") andalso
+                        (is_list(Ta) andalso Ta =/= []) andalso
+                        (al_car(al_car(Ta)) =:= 'blk-ref') andalso
+                        al_null(al_nth(2, al_car(Ta)))) of
+                        true -> xa_be_wasm_fn_fix_walk(
+                            Blks,
+                            Bidx,
+                            maps:get(al_nth(1, al_car(Ta)), Bidx, nil),
+                            al_wrap((Rem - 1)),
+                            Ok1
+                        );
+                        false -> case ((Top =:= "br") andalso
+                            (xa_list_len(Ta) >= 3) andalso
+                            (xa_air_v_op_tag(al_car(Ta)) =:= var) andalso
+                            (al_car(al_nth(1, Ta)) =:= 'blk-ref') andalso
+                            al_null(al_nth(2, al_nth(1, Ta))) andalso
+                            (al_car(al_nth(2, Ta)) =:= 'blk-ref') andalso
+                            al_null(al_nth(2, al_nth(2, Ta)))) of
+                            true -> Gv = xa_be_wasm_blk_tag0_var(Insts, 0, Ni, xa_air_v_op_arg1(al_car(Ta)), #{}, #{}, #{}),
+                            case (Gv =:= nil orelse Gv =:= []) of
+                                true -> Ok1;
+                                false ->
+                                    OkBn = al_nth(1, case al_truthy(al_cdr(Gv)) of
+    true -> al_nth(1, Ta);
+    false -> al_nth(2, Ta)
+end),
+                                    TrBi = maps:get(al_nth(1, case al_truthy(al_cdr(Gv)) of
+    true -> al_nth(2, Ta);
+    false -> al_nth(1, Ta)
+end), Bidx, nil),
+                                    Tb = case (TrBi =:= nil orelse TrBi =:= []) of
+                                        true -> nil;
+                                        false -> xa_air_v_blk_at(Blks, TrBi)
+                                    end,
+                                    Ttm = case (Tb =:= nil orelse Tb =:= []) of
+                                        true -> nil;
+                                        false -> xa_air_blk_term(Tb)
+                                    end,
+                                    Tta = case (Ttm =:= nil orelse Ttm =:= []) of
+                                        true -> nil;
+                                        false -> xa_air_term_args(Ttm)
+                                    end,
+                                    case ((not (Tb =:= nil orelse Tb =:= [])) andalso
+                                        (xa_air_v_ninsts(xa_air_blk_insts(Tb)) =:= 0) andalso
+                                        (not (Ttm =:= nil orelse Ttm =:= [])) andalso
+                                        (al_str(xa_air_term_op(Ttm)) =:= "trap") andalso
+                                        (xa_list_len(Tta) =:= 2) andalso
+                                        (al_str(xa_air_v_op_arg1(al_car(Tta))) =:= "i64") andalso
+                                        (xa_air_v_op_tag(al_nth(1, Tta)) =:= var) andalso
+                                        (xa_air_v_op_arg1(al_nth(1, Tta)) =:= al_car(Gv))) of
+                                        true ->
+                                            xa_be_wasm_fn_fix_walk(
+                                                Blks,
+                                                Bidx,
+                                                maps:get(OkBn, Bidx, nil),
+                                                al_wrap((Rem - 1)),
+                                                al_put(Ok1, al_car(Gv), true)
+                                            );
+                                        false -> Ok1
+                                    end
+                            end;
+                            false -> Ok1
+                        end
+                    end
+            end
+    end.
+
+%% Verify every export-c parameter in `eps` fits in fixnum/imm or is entry-guarded as `i64` in `ok`.
+% local
+xa_be_wasm_exp_pfix_p(Eps, Fps, Ok) ->
+    case (Eps =:= nil orelse Eps =:= []) of
+        true -> true;
+        false -> case (Fps =:= nil orelse Fps =:= []) of
+            true -> nil;
+            false -> Ty = al_str(al_cdr(al_car(Eps))),
+            Pn = xa_air_v_param_name(al_car(Fps)),
+            case ((Ty =:= "i32") orelse (Ty =:= "u32") orelse (Ty =:= "c-ptr") orelse (Ty =:= "bool")) of
+                true -> xa_be_wasm_exp_pfix_p(al_cdr(Eps), al_cdr(Fps), Ok);
+                false -> case (((Ty =:= "i64") orelse (Ty =:= "int") orelse (Ty =:= "u64")) andalso
+                    (not al_null(maps:get(Pn, Ok, nil)))) of
+                    true -> xa_be_wasm_exp_pfix_p(al_cdr(Eps), al_cdr(Fps), Ok);
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% True when every export in `exps` has zero heap-allocating params and entry-guards all 64-bit integer params as `i64`.
+% local
+xa_be_wasm_exps_fix_p(Exps, Fns) ->
+    case (Exps =:= nil orelse Exps =:= []) of
+        true -> true;
+        false ->
+            D = al_car(Exps),
+            Fn = xa_be_wasm_find_fn(al_str(xa_ffi_exp_alien_fn(D)), Fns),
+            case ((Fn =:= nil orelse Fn =:= []) orelse (xa_air_v_nblks(xa_air_fn_blocks(Fn)) =< 0)) of
+                true -> nil;
+                false ->
+                    Blks = xa_air_fn_blocks(Fn),
+                    Ep = xa_air_blk_params(xa_air_v_blk_at(Blks, 0)),
+                    Fps = case (Ep =:= nil orelse Ep =:= []) of
+                        true -> xa_air_fn_params(Fn);
+                        false -> Ep
+                    end,
+                    Ok = xa_be_wasm_fn_fix_walk(Blks, xa_air_fn_blkidx(Fn), 0, 32, #{}),
+                    case al_truthy(xa_be_wasm_exp_pfix_p(xa_ffi_exp_params(D), Fps, Ok)) of
+                        true -> xa_be_wasm_exps_fix_p(al_cdr(Exps), Fns);
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Find AIR-L function named `nm` in list `fns`, or nil.
+% local
+xa_be_wasm_find_fn(Nm, Fns) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> nil;
+        false -> case (al_str(xa_air_fn_name(al_car(Fns))) =:= Nm) of
+            true -> al_car(Fns);
+            false -> xa_be_wasm_find_fn(Nm, al_cdr(Fns))
+        end
+    end.
+
 %% Build Wasm32 runtime functions and data in a single pre-lowering pass with a zero-portable fast path.
 %% Returns `(list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1)`.
 xa_be_wasm_build_rt(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, Caps0) ->
     BcloTbl = xa_air_rt_bclo_table(),
+    Ufns = xa_air_mod_funcs(Lmod),
+    FfiFixP = case (is_list(Exps) andalso Exps =/= []) of
+        true ->
+            xa_be_wasm_exps_fix_p(Exps, Ufns);
+        false -> nil
+    end,
+    CapsIn = case al_truthy(FfiFixP) of
+        true -> xa_be_wasm_analyze_caps(Lmod, Dm, nil, Exts, BcloFlbls);
+        false -> Caps0
+    end,
     R0 = xa_be_wasm_root_fns(
-        xa_air_mod_funcs(Lmod),
+        Ufns,
         Dm,
         xa_append_fast(BcloFlbls, ["rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"])
     ),
@@ -4524,28 +5970,11 @@ xa_be_wasm_build_rt(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, Caps0)
         false -> R0
     end,
     R2 = case (is_list(Exps) andalso Exps =/= []) of
-        true ->
-            xa_append_fast(
-                [
-                    "rt_ffi_i64_to_val",
-                    "rt_ffi_u64_to_val",
-                    "rt_ffi_bool_to_val",
-                    "rt_ffi_box_f64",
-                    "rt_ffi_cstr_to_val",
-                    "rt_ffi_val_to_i64",
-                    "rt_ffi_val_to_u64",
-                    "rt_ffi_val_to_i32",
-                    "rt_ffi_val_to_u32",
-                    "rt_ffi_val_to_bool",
-                    "rt_ffi_val_to_f64",
-                    "rt_ffi_val_to_f32",
-                    "rt_ffi_cleanup_unwind"
-                ],
-                R1
-            );
+        true -> xa_be_wasm_exp_roots(Exps, R1);
         false -> R1
     end,
-    R3a = case ((is_list(Exts) andalso Exts =/= []) orelse al_truthy(maps:get("uses-ffi-cleanup", Caps0, nil))) of
+    R3a = case ((is_list(Exts) andalso Exts =/= []) orelse
+        al_truthy(maps:get("uses-ffi-cleanup", CapsIn, nil))) of
         true -> al_cons("rt_ffi_cleanup_unwind", R2);
         false -> R2
     end,
@@ -4554,7 +5983,7 @@ xa_be_wasm_build_rt(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, Caps0)
         true -> al_cons("rt_ffi_handle_poison_busy", R3a);
         false -> R3a
     end,
-    R4 = case al_truthy(maps:get("uses-arena", Caps0, nil)) of
+    R4 = case al_truthy(maps:get("uses-arena", CapsIn, nil)) of
         true ->
             xa_append_fast(
                 [
@@ -4568,11 +5997,11 @@ xa_be_wasm_build_rt(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, Caps0)
             );
         false -> R3
     end,
-    R5 = case al_truthy(maps:get("uses-syms", Caps0, nil)) of
+    R5 = case al_truthy(maps:get("uses-syms", CapsIn, nil)) of
         true -> ["rt_init_syms_wasm" | al_cons("rt_intern_buf_ptr", R4)];
         false -> R4
     end,
-    R6 = case al_truthy(maps:get("has-big", Caps0, nil)) of
+    R6 = case al_truthy(maps:get("has-big", CapsIn, nil)) of
         true -> ["rt_init_bigs_wasm" | al_cons("rt_cstr_to_num", R5)];
         false -> R5
     end,
@@ -4580,10 +6009,10 @@ xa_be_wasm_build_rt(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, Caps0)
         xa_be_wasm_rt_sys_routines(),
         xa_append_fast(xa_be_wasm_rt_helper_routines(), xa_be_wasm_rt_ffi_routines())
     ),
-    FastTry = (al_null(maps:get("uses-heap", Caps0, nil)) andalso
-        al_null(maps:get("uses-syms", Caps0, nil)) andalso
-        al_null(maps:get("uses-arena", Caps0, nil)) andalso
-        al_null(maps:get("uses-ffi-cleanup", Caps0, nil)) andalso
+    FastTry = (al_null(maps:get("uses-heap", CapsIn, nil)) andalso
+        al_null(maps:get("uses-syms", CapsIn, nil)) andalso
+        al_null(maps:get("uses-arena", CapsIn, nil)) andalso
+        al_null(maps:get("uses-ffi-cleanup", CapsIn, nil)) andalso
         (Exps =:= nil orelse Exps =:= []) andalso
         (Exts =:= nil orelse Exts =:= []) andalso
         (BcloFlbls =:= nil orelse BcloFlbls =:= [])),
@@ -4619,13 +6048,13 @@ xa_be_wasm_build_rt(Td, Lmod, Cmod, Dm, BcloFlbls, BcloRefs0, Exps, Exts, Caps0)
         true ->
             Ofrms = xa_be_wasm_pick_own(maps:keys(al_nth(5, Fst)), Fvis, al_nth(4, Fst), #{}, nil),
             Ofns = xa_air_rt_lower_routines(Ofrms, Td, al_nth(2, Fst)),
-            [nil, Ofns, #{}, #{}, nil, Caps0, BcloRefs0];
-        false -> xa_be_wasm_build_rt_general(Td, Cmod, R6, OwnBase, BcloRefs0, BcloTbl, Caps0)
+            [nil, Ofns, #{}, #{}, nil, CapsIn, BcloRefs0];
+        false -> xa_be_wasm_build_rt_general(Td, Cmod, R6, OwnBase, BcloRefs0, BcloTbl, CapsIn, FfiFixP)
     end.
 
 %% General single-pass Wasm32 runtime builder when at least one portable runtime routine is reachable.
 % local
-xa_be_wasm_build_rt_general(Td, Cmod, Roots, OwnBase, BcloRefs0, BcloTbl, Caps0) ->
+xa_be_wasm_build_rt_general(Td, Cmod, Roots, OwnBase, BcloRefs0, BcloTbl, Caps0, FfiFixP) ->
     Wo = al_nth(8, Td),
     CompactP = ((not (Wo =:= nil orelse Wo =:= [])) andalso (not al_null(maps:get("compact", Wo, nil)))),
     Forms = xa_air_rt_full_merged_forms_for(Td),
@@ -4665,7 +6094,8 @@ xa_be_wasm_build_rt_general(Td, Cmod, Roots, OwnBase, BcloRefs0, BcloTbl, Caps0)
         Td,
         BcloTbl,
         CompactP,
-        EbFmap
+        EbFmap,
+        FfiFixP
     ),
     Caps = al_nth(0, Fp),
     Vis = al_nth(1, Fp),

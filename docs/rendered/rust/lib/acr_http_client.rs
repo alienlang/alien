@@ -120,7 +120,7 @@ pub mod acr_http_client {
                 if headers0.is_none() {
                     cons(None, None)
                 } else if al_truthy(&(is_interim)) {
-                    if (rem_1xx <= 0) {
+                    if (al_truthy(&(has_te)) || al_truthy(&(has_cl)) || (rem_1xx <= 0)) {
                         cons(None, None)
                     } else {
                         read_http_response_cap(fd, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)), max_body)
@@ -273,7 +273,7 @@ pub mod acr_http_client {
                 if headers0.is_none() {
                     vec![sym("err"), None, "", c1]
                 } else if al_truthy(&(is_interim)) {
-                    if (rem_1xx <= 0) {
+                    if (al_truthy(&(has_te)) || al_truthy(&(has_cl)) || (rem_1xx <= 0)) {
                         vec![sym("err"), None, "", c1]
                     } else {
                         tls_read_http_response_cap(c1, rest0, method, timeout_ms, al_wrap((rem_1xx - 1)), max_body)
@@ -709,7 +709,9 @@ pub mod acr_http_client {
             } else if (st == 101) {
                 make_httpreadex(sym("protocol"), "switching-protocols", None, "", s1)
             } else if ((st >= 100) && (st < 200)) {
-                if (n >= 8) {
+                if (hm.contains_key("transfer-encoding") || hm.contains_key("content-length")) {
+                    make_httpreadex(sym("protocol"), "framing header in interim response", None, "", s1)
+                } else if (n >= 8) {
                     make_httpreadex(sym("head-too-large"), "too many interim heads", None, "", s1)
                 } else {
                     resp_ex_loop(s1, dlres_rest(hr), method, dl, max_head, max_body, al_wrap((used + al_wrap((blk.len() + 4)))), al_wrap((n + 1)))

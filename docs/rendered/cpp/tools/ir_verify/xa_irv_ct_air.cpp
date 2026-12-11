@@ -3061,13 +3061,23 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   const auto sids = xct_base_ids(str_a);
   const auto [ms, _mfx] = xct_rg_read_meta(c2, sids);
   const auto c3 = al_if(al_truthy(ms), [&]() { return xct_viol(c2, al_cat(where, ": secret length passed to ", name)); }, [&]() { return c2; });
-  const auto c4 = xct_rg_put(c3, site, nullptr, true, nullptr, "str");
+  const auto bsite = al_cat(site, "_b");
+  const auto c4 = [&]() -> AlVal {
+    if (opn) {
+      const auto cb = xct_rg_put(c3, bsite, true, true, nullptr, "str");
+      const auto cp = xct_rg_put(cb, site, nullptr, true, nullptr, "obj");
+      const auto fm = al_put(al_put(AlMap{}, int64_t{8}, xct_mk(true, int64_t{0}, int64_t{0}, nullptr, true, nullptr, nullptr)), int64_t{16}, xct_with_rs(xct_ptr_av(bsite, "str"), al_put(AlMap{}, bsite, true), nullptr));
+      return xct_fld_init(cp, site, fm);
+    } else {
+      return xct_rg_put(c3, site, nullptr, true, nullptr, "str");
+    }
+  }();
   const auto rs = al_put(AlMap{}, site, true);
   const auto ret = [&]() -> AlVal {
     if (opn) {
       return xct_with_po(
         xct_mk(nullptr, int64_t{0}, int64_t{0}, nullptr, nullptr, rs, nullptr),
-        int64_t{2}
+        int64_t{1}
       );
     } else {
       return xct_with_rs(xct_ptr_av(site, "str"), rs, nullptr);

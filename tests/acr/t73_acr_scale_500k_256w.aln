@@ -1,0 +1,451 @@
+;;; tests/acr/t73_acr_scale_500k_256w.aln -- Regression test for ACR's lifted
+;;; 1,048,576-slot TCP handle table (fd < 1,048,576) and 256-worker scheduler ceiling.
+;;; Phases:
+;;;   1. Open > 4,096 simultaneous live loopback TCP sockets (default 3,000 pairs = 6,000 sockets;
+;;;      configurable via T73_SOCKET_PAIRS up to RLIMIT_NOFILE, e.g. 40,000 pairs = 80,000 sockets
+;;;      reaching fd >= 65,536), keep all open at once, verify bidirectional echo across low/mid/high
+;;;      handles, verify close + ABA rejection on slot reuse, and verify zero fd leaks on close.
+;;;   2. Verify ALIEN_ACR_WORKERS > 64 spawns >= ALIEN_ACR_WORKERS live OS threads (no 64-worker clamp),
+;;;      exercise Chase-Lev work stealing, 4x64-bit acr_sleep_bits wakeups, pmap-vec/pfold > 64 chunks,
+;;;      and TCP hazard-pinning + per-worker rbufs across workers wid >= 64.
+
+(import acr_net :as net)
+
+;; Abort immediately with a descriptive diagnostic when ok is false.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL t73_acr_scale_500k_256w: " label))))
+
+;; Unwrap an optional value or abort with label.
+(def- (require-val v) ((label str) (val (? v))) -> v
+  (if (null val) (error (cat "FAIL t73_acr_scale_500k_256w: " label " returned nil")) val))
+
+;; Parse a non-negative decimal integer from string s, or return defv when empty/invalid.
+(def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64) (defv i64)) -> i64
+  (cond
+    ((fx>= i n) (if (fx= i 0) defv acc))
+    ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+     (parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) defv))
+    (t defv)))
+
+;; Find the next NUL byte in s starting at i.
+(def- env-nul-at ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte s i) 0)) i (env-nul-at s (fx+ i 1) n)))
+
+;; Scan NUL-separated /proc/self/environ entries for prefix pfx ("KEY=").
+(def- env-scan ((env str) (pfx str) (i i64) (n i64)) -> (? str)
+  (if (fx>= i n)
+    nil
+    (let ((e (env-nul-at env i n))
+          (plen (len pfx)))
+      (if (and (fx>= (fx- e i) plen) (string-eq-at env i pfx))
+        (sub env (fx+ i plen) e)
+        (env-scan env pfx (fx+ e 1) n)))))
+
+;; Look up environment variable name from /proc/self/environ.
+(def- env-get ((name str)) -> (? str) !fs-ro
+  (let ((env (read-file "/proc/self/environ")))
+    (env-scan env (cat name "=") 0 (len env))))
+
+;; Read a positive integer from environment variable name, falling back to defv.
+(def- env-i64 ((name str) (defv i64)) -> i64 !fs-ro
+  (let ((v (env-get name)))
+    (if (or (null v) (fx= (len v) 0)) defv (parse-uint-loop v 0 (len v) 0 defv))))
+
+;; Scan the first decimal integer starting at or after pos in s (stops at newline), or -1.
+(def- scan-int-line ((s str) (pos i64) (n i64) (acc i64) (seen bool)) -> i64
+  (cond
+    ((fx>= pos n) (if seen acc -1))
+    ((fx= (byte s pos) 10) (if seen acc -1))
+    ((and (fx>= (byte s pos) 48) (fx<= (byte s pos) 57))
+     (scan-int-line s (fx+ pos 1) n (fx+ (fx* acc 10) (fx- (byte s pos) 48)) t))
+    (seen acc)
+    (t (scan-int-line s (fx+ pos 1) n 0 nil))))
+
+;; Read live OS thread count from /proc/self/status ("Threads:\tN"), or -1 if unavailable.
+(def- proc-threads () -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file "/proc/self/status")))))
+    (if (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1)))
+      (let* ((s (at r 1))
+             (p (string-find s "Threads:" 0)))
+        (if (fx< p 0) -1 (scan-int-line s (fx+ p 8) (len s) 0 nil)))
+      -1)))
+
+;; Read soft RLIMIT_NOFILE ("Max open files") from /proc/self/limits, or 4096 if unavailable.
+(def- proc-nofile () -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file "/proc/self/limits")))))
+    (if (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1)))
+      (let* ((s (at r 1))
+             (p (string-find s "Max open files" 0)))
+        (if (fx< p 0) 4096 (scan-int-line s (fx+ p 14) (len s) 0 nil)))
+      4096)))
+
+;; Count open file descriptors in /proc/self/fd, or -1 if unavailable.
+(def- proc-fd-count () -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> (list str) (sys-readdir "/proc/self/fd")))))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (len (at r 1)) -1)))
+
+;; Read exactly want bytes from TCP handle fd within tmo ms, returning nil on EOF/error/timeout.
+(def- read-exact ((fd i64) (want i64) (tmo i64) (acc str)) -> (? str) !io
+  (if (fx>= (len acc) want)
+    acc
+    (let ((chunk (net/acr-tcp-read-opt fd (fx- want (len acc)) tmo)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        nil
+        (read-exact fd want tmo (cat acc chunk))))))
+
+;; Write all bytes of msg to TCP handle fd within tmo ms.
+(def- write-all ((fd i64) (msg str) (tmo i64)) -> bool !io
+  (let ((n (net/acr-tcp-write-opt fd msg tmo)))
+    (if (null n) nil (fx= n (len msg)))))
+
+;; Open k IPv4 loopback listeners, returning (list (pair lfd port)).
+(def- open-listeners ((k i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64)) !io
+  (if (fx<= k 0)
+    (reverse acc)
+    (let ((lp (require-val "tcp-listen" (net/acr-tcp-listen-opt 0))))
+      (open-listeners (fx- k 1) (cons lp acc)))))
+
+;; Close every listener in ls.
+(def- close-listeners ((ls (list (pair i64 i64)))) -> bool !io
+  (if (null ls)
+    t
+    (progn
+      (assert-ok "close-listener" (net/acr-tcp-close (car (car ls))))
+      (close-listeners (cdr ls)))))
+
+;; Accept cnt connections on lfd, pushing accepted server handles onto acc and replying to parent.
+(def- accept-batch ((lfd i64) (cnt i64) (acc (list i64)) (parent pid)) -> bool (!io !actors)
+  (if (fx<= cnt 0)
+    (send parent (cons 'srv acc))
+    (let ((sfd (require-val "tcp-accept-high-scale" (net/acr-tcp-accept-opt lfd 30000))))
+      (accept-batch lfd (fx- cnt 1) (cons sfd acc) parent))))
+
+;; Connect cnt client sockets to loopback port, pushing client handles onto acc and replying to parent.
+(def- connect-batch ((port i64) (cnt i64) (acc (list i64)) (parent pid)) -> bool (!io !actors)
+  (if (fx<= cnt 0)
+    (send parent (cons 'cli acc))
+    (let ((cfd (require-val "tcp-connect-high-scale" (net/acr-tcp-connect-opt "127.0.0.1" port 30000))))
+      (connect-batch port (fx- cnt 1) (cons cfd acc) parent))))
+
+;; Spawn one acceptor + one connector actor per listener, splitting total pairs evenly across ls.
+(def- spawn-open-wave ((ls (list (pair i64 i64))) (rem-ls i64) (rem-pairs i64) (me pid)) -> i64 (!io !actors)
+  (if (or (null ls) (fx<= rem-pairs 0))
+    0
+    (let* ((share (fx/ (fx+ rem-pairs (fx- rem-ls 1)) rem-ls))
+           (lfd (car (car ls)))
+           (port (cdr (car ls))))
+      (spawn accept-batch (list lfd share nil me))
+      (spawn connect-batch (list port share nil me))
+      (fx+ 2 (spawn-open-wave (cdr ls) (fx- rem-ls 1) (fx- rem-pairs share) me)))))
+
+;; Collect n 'srv / 'cli handle-list batches into (pair all-srvs all-clis).
+(def- collect-open-wave ((rem i64) (srvs (list i64)) (clis (list i64))) -> (pair (list i64) (list i64)) !actors
+  (if (fx<= rem 0)
+    (cons srvs clis)
+    (recv-match
+      ((cons 'srv xs) (collect-open-wave (fx- rem 1) (append xs srvs) clis))
+      ((cons 'cli xs) (collect-open-wave (fx- rem 1) srvs (append xs clis)))
+      ((:after 60000) (error "FAIL t73_acr_scale_500k_256w: timeout collecting socket open wave")))))
+
+;; Verify all handles in xs satisfy the 20-bit slot / 40-bit gen lower bound (>= 1048576) and track max slot.
+(def- check-handles ((xs (list i64)) (cnt i64) (max-slot i64)) -> (pair i64 i64)
+  (if (null xs)
+    (cons cnt max-slot)
+    (let* ((h (car xs))
+           (slot (fxand h 1048575)))
+      (assert-ok "handle>=1048576" (fx>= h 1048576))
+      (check-handles (cdr xs) (fx+ cnt 1) (if (fx> slot max-slot) slot max-slot)))))
+
+;; Drain and echo one 16-byte message on a single live socket pair (cfd, sfd) identified by tag.
+(def- verify-one-pair ((cfd i64) (sfd i64) (tag i64)) -> bool !io
+  (let* ((msg (cat "P73:" (str (fx+ 100000000000 tag))))
+         (mlen (len msg)))
+    (assert-ok "pair-cli-write" (write-all cfd msg 5000))
+    (let ((r1 (read-exact sfd mlen 5000 "")))
+      (assert-ok "pair-srv-read" (and (not (null r1)) (equal r1 msg)))
+      (assert-ok "pair-srv-write" (write-all sfd msg 5000))
+      (let ((r2 (read-exact cfd mlen 5000 "")))
+        (assert-ok "pair-cli-read" (and (not (null r2)) (equal r2 msg)))
+        t))))
+
+;; Sample-verify a strided subset of live connected pairs while every other socket remains open.
+(def- verify-sampled-pairs ((port i64) (i i64) (n i64)) -> bool !io
+  (if (fx>= i n)
+    t
+    (let* ((lpair (require-val "high-fd-listen" (net/acr-tcp-listen-opt 0)))
+           (lfd (car lpair))
+           (lp (cdr lpair))
+           (cfd (require-val "high-fd-connect" (net/acr-tcp-connect-opt "127.0.0.1" lp 5000)))
+           (sfd (require-val "high-fd-accept" (net/acr-tcp-accept-opt lfd 5000)))
+           ;; Exercise 8 rounds per pair so hazard-pin promotion (after 4 borrows) triggers on high fds (> 4096 / > 65536).
+           (ok (and (verify-one-pair cfd sfd (fx+ i 1))
+                    (verify-one-pair cfd sfd (fx+ i 2))
+                    (verify-one-pair cfd sfd (fx+ i 3))
+                    (verify-one-pair cfd sfd (fx+ i 4))
+                    (verify-one-pair cfd sfd (fx+ i 5))
+                    (verify-one-pair cfd sfd (fx+ i 6))
+                    (verify-one-pair cfd sfd (fx+ i 7))
+                    (verify-one-pair cfd sfd (fx+ i 8)))))
+      (assert-ok "high-fd-pair-echo" ok)
+      (assert-ok "high-fd-close-c" (net/acr-tcp-close cfd))
+      (assert-ok "high-fd-close-s" (net/acr-tcp-close sfd))
+      ;; ABA check: closed handles must fail immediately even after new handles reuse their slots.
+      (assert-ok "closed-read-nil" (null (net/acr-tcp-read-opt cfd 16 10)))
+      (assert-ok "closed-write-nil" (null (net/acr-tcp-write-opt cfd "x" 10)))
+      (let* ((cfd2 (require-val "reused-connect" (net/acr-tcp-connect-opt "127.0.0.1" lp 5000)))
+             (sfd2 (require-val "reused-accept" (net/acr-tcp-accept-opt lfd 5000))))
+        (assert-ok "reused-gen-changed" (and (not (fx= cfd2 cfd)) (not (fx= sfd2 sfd))))
+        (assert-ok "stale-aba-read-nil" (null (net/acr-tcp-read-opt cfd 16 10)))
+        (assert-ok "stale-aba-write-nil" (null (net/acr-tcp-write-opt cfd "x" 10)))
+        (assert-ok "reused-pair-echo" (verify-one-pair cfd2 sfd2 (fx+ i 99)))
+        (assert-ok "reused-close-c" (net/acr-tcp-close cfd2))
+        (assert-ok "reused-close-s" (net/acr-tcp-close sfd2)))
+      (assert-ok "high-fd-close-l" (net/acr-tcp-close lfd))
+      (verify-sampled-pairs port (fx+ i 1) n))))
+
+;; Close every handle in xs.
+(def- close-all ((xs (list i64))) -> bool !io
+  (if (null xs)
+    t
+    (progn
+      (assert-ok "close-sock" (net/acr-tcp-close (car xs)))
+      (close-all (cdr xs)))))
+
+;; Phase 1: open > 4,096 simultaneous TCP sockets, exercise high-fd echo/pinning/ABA, and verify 0 leaked fds.
+(def- run-phase1-high-sockets () -> i64 (!io !fs-ro !actors !try)
+  (let* ((nofile (proc-nofile))
+         (req-pairs (env-i64 "T73_SOCKET_PAIRS" 3000))
+         (cap-pairs (fx/ (fx- nofile 1024) 2))
+         (npairs (if (fx< cap-pairs req-pairs) cap-pairs req-pairs)))
+    (if (fx< npairs 64)
+      (progn (print "[SKIP] phase1 high-sockets: RLIMIT_NOFILE too small") 0)
+      ;; Warm up lazy reactor shard initialization (2 fds per worker shard + fallback) before recording fd baseline.
+      (let* ((warm (require-val "warm-listen" (net/acr-tcp-listen-opt 0)))
+             (_wc (net/acr-tcp-accept-opt (car warm) 1))
+             (_wx (assert-ok "warm-close" (net/acr-tcp-close (car warm))))
+             (fd-before (proc-fd-count))
+             (nlist (if (fx> npairs 16000) 8 4))
+             (ls (open-listeners nlist nil))
+             (me (self))
+             (tasks (spawn-open-wave ls nlist npairs me))
+             (res (collect-open-wave tasks nil nil))
+             (srvs (car res))
+             (clis (cdr res))
+             (s-stat (check-handles srvs 0 0))
+             (c-stat (check-handles clis 0 0))
+             (total-open (fx+ (car s-stat) (car c-stat)))
+             (max-slot (if (fx> (cdr s-stat) (cdr c-stat)) (cdr s-stat) (cdr c-stat))))
+        (assert-ok "total-open-exact" (fx= total-open (fx* npairs 2)))
+        (if (fx>= nofile 9216)
+          (assert-ok "exceeds-4096-ceiling" (and (fx> total-open 4096) (fx>= max-slot 4096)))
+          t)
+        ;; With all 2*npairs sockets held open, exercise newly opened high-slot/high-fd echo, pinning, close & ABA.
+        (verify-sampled-pairs (cdr (car ls)) 0 16)
+        (close-all clis)
+        (close-all srvs)
+        (close-listeners ls)
+        (let ((fd-after (proc-fd-count)))
+          (if (and (fx>= fd-before 0) (fx>= fd-after 0))
+            (assert-ok (cat "no-fd-leak before=" (str fd-before) " after=" (str fd-after))
+              (fx<= fd-after (fx+ fd-before 2)))
+            t))
+        (print (cat "PHASE1-OK open_sockets=" (str total-open) " max_slot=" (str max-slot) " nofile=" (str nofile)))
+        total-open))))
+
+;; Compute deterministic CPU work sum for steal/scaling verification.
+(def- spin-work ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (spin-work (fx+ i 1) n (fx+ acc (fxand (fx* i 2654435761) 65535)))))
+
+;; Worker actor that runs CPU work and performs a live TCP echo on port (pinning on workers >= 64).
+(def- hw-worker-actor ((id i64) (port i64) (parent pid)) -> bool (!io !actors)
+  (let* ((w (spin-work 0 2000 0))
+         (cfd (require-val "hw-connect" (net/acr-tcp-connect-opt "127.0.0.1" port 10000)))
+         (ok (and (write-all cfd "hello-256w" 5000)
+                  (equal (read-exact cfd 10 5000 "") "hello-256w")
+                  (write-all cfd "hello-256w" 5000)
+                  (equal (read-exact cfd 10 5000 "") "hello-256w")
+                  (write-all cfd "hello-256w" 5000)
+                  (equal (read-exact cfd 10 5000 "") "hello-256w")
+                  (write-all cfd "hello-256w" 5000)
+                  (equal (read-exact cfd 10 5000 "") "hello-256w")
+                  (write-all cfd "hello-256w" 5000)
+                  (equal (read-exact cfd 10 5000 "") "hello-256w")
+                  (write-all cfd "hello-256w" 5000)
+                  (equal (read-exact cfd 10 5000 "") "hello-256w"))))
+    (assert-ok "hw-echo" ok)
+    (assert-ok "hw-close" (net/acr-tcp-close cfd))
+    (send parent (cons 'hw (fx+ id (fxand w 255))))))
+
+;; Echo server connection handler echoing up to 6 10-byte frames then closing.
+(def- hw-echo-conn ((sfd i64) (left i64)) -> bool !io
+  (if (fx<= left 0)
+    (net/acr-tcp-close sfd)
+    (let ((r (read-exact sfd 10 10000 "")))
+      (if (null r)
+        (net/acr-tcp-close sfd)
+        (progn
+          (write-all sfd r 5000)
+          (hw-echo-conn sfd (fx- left 1)))))))
+
+;; Accept rem connections on lfd, spawning one echo handler per connection.
+(def- hw-accept-loop ((lfd i64) (rem i64)) -> bool (!io !actors)
+  (if (fx<= rem 0)
+    t
+    (let ((sfd (net/acr-tcp-accept-opt lfd 30000)))
+      (if (null sfd)
+        nil
+        (progn
+          (spawn hw-echo-conn (list sfd 6))
+          (hw-accept-loop lfd (fx- rem 1)))))))
+
+;; Spawn n high-worker actors targeting port.
+(def- spawn-hw-actors ((i i64) (n i64) (port i64) (me pid)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn
+      (spawn hw-worker-actor (list i port me))
+      (spawn-hw-actors (fx+ i 1) n port me))))
+
+;; Collect n 'hw replies and sum their payloads.
+(def- collect-hw-actors ((rem i64) (acc i64)) -> i64 !actors
+  (if (fx<= rem 0)
+    acc
+    (recv-match
+      ((cons 'hw v) (collect-hw-actors (fx- rem 1) (fx+ acc v)))
+      ((:after 60000) (error "FAIL t73_acr_scale_500k_256w: timeout collecting high-worker actors")))))
+
+;; Build a vector of integers [0..n-1] for pfold verification.
+(def- fill-seq-vec ((v i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (fill-seq-vec (i64-vec-set v i i) (fx+ i 1) n)))
+
+;; Build a generic vector of integers [0..n-1] for pmap-vec verification.
+(def- build-gen-vec ((i i64) (n i64) (v vec)) -> vec
+  (if (fx>= i n) v (build-gen-vec (fx+ i 1) n (vec-set v i i))))
+
+;; Sum elements of a generic integer vector.
+(def- sum-gen-vec ((v vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-gen-vec v (fx+ i 1) n (fx+ acc (int (at v i))))))
+
+;; Phase 2: verify worker count > 64 (when requested), high-worker TCP pinning/rbufs, stealing, and pmap/pfold.
+(def- run-phase2-high-workers () -> bool (!io !fs-ro !actors !try)
+  (let* ((req-w (env-i64 "ALIEN_ACR_WORKERS" 4))
+         (lp (require-val "hw-listen" (net/acr-tcp-listen-opt 0)))
+         (lfd (car lp))
+         (port (cdr lp))
+         (n-actors (if (fx> req-w 64) (fx* req-w 2) 64))
+         (me (self)))
+    (spawn hw-accept-loop (list lfd n-actors))
+    (spawn-hw-actors 0 n-actors port me)
+    (let* ((got-sum (collect-hw-actors n-actors 0))
+           (thr (proc-threads))
+           (exp-w (fxand (spin-work 0 2000 0) 255))
+           (exp-sum (fx+ (fx/ (fx* n-actors (fx- n-actors 1)) 2) (fx* n-actors exp-w))))
+      (assert-ok "hw-checksum" (fx= got-sum exp-sum))
+      (assert-ok "hw-close-lfd" (net/acr-tcp-close lfd))
+      ;; When ALIEN_ACR_WORKERS > 64, confirm the runtime actually spawned >= req-w OS threads (never clamped to 64).
+      (if (and (fx> req-w 64) (fx<= req-w 256) (fx> thr 0))
+        (assert-ok (cat "threads-above-64 req=" (str req-w) " actual=" (str thr)) (fx>= thr req-w))
+        t)
+      ;; Exercise pmap-vec & pfold above 64 chunks (256-chunk ceiling in src/xa_acr_par.aln).
+      (let* ((npar 4096)
+             (gv (build-gen-vec 0 npar (vec-make npar 0)))
+             (pm (pmap-vec (lambda ((x i64)) -> i64 (fx+ (fx* x 3) 1)) gv))
+             (pm-sum (sum-gen-vec pm 0 npar 0))
+             (exp-pm (fx+ (fx* 3 (fx/ (fx* npar (fx- npar 1)) 2)) npar))
+             (iv (fill-seq-vec (i64-vec-make npar 0) 0 npar))
+             (pf-sum (pfold (lambda ((x i64)) -> i64 (fx+ x 1)) (lambda ((a i64) (b i64)) -> i64 (fx+ a b)) 0 iv))
+             (exp-pf (fx/ (fx* npar (fx+ npar 1)) 2)))
+        (assert-ok "pmap-vec-sum" (fx= pm-sum exp-pm))
+        (assert-ok "pfold-sum" (fx= pf-sum exp-pf))
+        (print (cat "PHASE2-OK req_w=" (str req-w) " threads=" (str thr) " actors=" (str n-actors)))
+        t))))
+
+;; Open /dev/null fds until an fd >= target is reached, returning the list of opened dummy fds.
+(def- open-dummy-fds ((target i64) (acc (list i64))) -> (list i64) !fs
+  (let ((fd (fd-open "/dev/null" 0 0)))
+    (if (fx< fd 0)
+      (error "FAIL t73_acr_scale_500k_256w: fd-open /dev/null failed in phase3")
+      (let ((acc1 (cons fd acc)))
+        (if (fx>= fd target) acc1 (open-dummy-fds target acc1))))))
+
+;; Close every raw OS fd in xs.
+(def- close-dummy-fds ((xs (list i64))) -> bool !fs
+  (if (null xs)
+    t
+    (progn
+      (fd-close (car xs))
+      (close-dummy-fds (cdr xs)))))
+
+;; Actor that blocks in acr-tcp-read on fd (5000 ms timeout) and reports (nil-p . elapsed-ms) to parent.
+(def- blocked-reader-actor ((fd i64) (parent pid)) -> bool (!io !actors)
+  (let* ((t0 (sys-time-ns))
+         (r (net/acr-tcp-read-opt fd 64 5000))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (send parent (cons 'blk (cons (null r) ms)))))
+
+;; Sleep for ms milliseconds cooperatively.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match
+    ((:after ms) t)))
+
+;; Phase 3: push live OS fds past 65,600 via /dev/null dummies (when RLIMIT_NOFILE >= 70000) and verify
+;; echo, hazard-pin promotion, close-while-blocked wakeup, and stale-handle ABA above fd 65,536.
+(def- run-phase3-above-65536 () -> i64 (!io !fs !actors !try)
+  (let ((nofile (proc-nofile)))
+    (if (fx< nofile 70000)
+      (progn (print (cat "[SKIP] phase3 fd>=65600: RLIMIT_NOFILE=" (str nofile) " < 70000")) 0)
+      (let* ((fd-before (proc-fd-count))
+             (dummies (open-dummy-fds 65600 nil))
+             (lpair (require-val "p3-listen" (net/acr-tcp-listen-opt 0)))
+             (lfd (car lpair))
+             (port (cdr lpair))
+             (cfd (require-val "p3-connect" (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+             (sfd (require-val "p3-accept" (net/acr-tcp-accept-opt lfd 5000)))
+             (l-slot (fxand lfd 1048575))
+             (c-slot (fxand cfd 1048575))
+             (s-slot (fxand sfd 1048575)))
+        (assert-ok "p3-slots-above-65536"
+          (and (fx>= l-slot 65600) (fx>= c-slot 65600) (fx>= s-slot 65600)))
+        ;; 8 rounds of echo exercise hazard-pin promotion + pinned read/write above fd 65,536.
+        (assert-ok "p3-echo-8x"
+          (and (verify-one-pair cfd sfd 7301) (verify-one-pair cfd sfd 7302)
+               (verify-one-pair cfd sfd 7303) (verify-one-pair cfd sfd 7304)
+               (verify-one-pair cfd sfd 7305) (verify-one-pair cfd sfd 7306)
+               (verify-one-pair cfd sfd 7307) (verify-one-pair cfd sfd 7308)))
+        ;; Close-while-blocked above fd 65,536: closing sfd must wake the blocked reader promptly with nil.
+        (let ((me (self)))
+          (spawn blocked-reader-actor (list sfd me))
+          (sleep-ms 20)
+          (assert-ok "p3-close-sfd" (net/acr-tcp-close sfd))
+          (recv-match
+            ((cons 'blk (cons is-nil ms))
+             (assert-ok "p3-blocked-read-nil" is-nil)
+             (assert-ok (cat "p3-blocked-wake-fast ms=" (str ms)) (fx< ms 2000)))
+            ((:after 10000) (error "FAIL t73_acr_scale_500k_256w: p3 close-while-blocked timed out"))))
+        (assert-ok "p3-close-cfd" (net/acr-tcp-close cfd))
+        ;; Stale-handle ABA check above fd 65,536 after slot reuse.
+        (let* ((cfd2 (require-val "p3-reuse-connect" (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+               (sfd2 (require-val "p3-reuse-accept" (net/acr-tcp-accept-opt lfd 5000))))
+          (assert-ok "p3-reuse-gen-changed" (and (not (fx= cfd2 cfd)) (not (fx= sfd2 sfd))))
+          (assert-ok "p3-stale-read-nil" (null (net/acr-tcp-read-opt cfd 16 10)))
+          (assert-ok "p3-stale-write-nil" (null (net/acr-tcp-write-opt cfd "x" 10)))
+          (assert-ok "p3-reuse-echo" (verify-one-pair cfd2 sfd2 7399))
+          (assert-ok "p3-close-cfd2" (net/acr-tcp-close cfd2))
+          (assert-ok "p3-close-sfd2" (net/acr-tcp-close sfd2)))
+        (assert-ok "p3-close-lfd" (net/acr-tcp-close lfd))
+        (close-dummy-fds dummies)
+        (let ((fd-after (proc-fd-count)))
+          (if (and (fx>= fd-before 0) (fx>= fd-after 0))
+            (assert-ok (cat "p3-no-fd-leak before=" (str fd-before) " after=" (str fd-after))
+              (fx<= fd-after (fx+ fd-before 2)))
+            t))
+        (print (cat "PHASE3-OK high_slot=" (str s-slot)))
+        s-slot))))
+
+;; Entry point running all three lifted-ceiling stress phases.
+(def xa-cli-main () -> i64 (!io !fs !actors !try)
+  (let* ((open-n (run-phase1-high-sockets))
+         (_p2 (run-phase2-high-workers))
+         (p3-slot (run-phase3-above-65536)))
+    (print (cat "PASS t73_acr_scale_500k_256w: open_sockets=" (str open-n) " high_slot=" (str p3-slot)))
+    0))

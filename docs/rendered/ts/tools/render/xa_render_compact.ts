@@ -1202,7 +1202,7 @@ export function xarCsAddDataFields(vn: unknown, fnames: unknown, acc: unknown): 
 
 /** Record generated data constructor, predicate (`V-p`), and field accessor names in the top-level shadow map. */
 export function xarCsAddDataVariants(vs: unknown, acc: unknown): unknown {
-  if ((vs === null)) {
+  if ((!pairp(vs))) {
     return acc;
   } else {
     const v = head(vs);
@@ -1254,7 +1254,7 @@ export function xarCsAddImplMembers(ds: unknown, acc: unknown): unknown {
 
 /** Collect all top-level and module-nested definition, macro, struct, data, and `:only`-imported names that shadow builtin aliases. */
 export function xarCsCollectTopfnsLoop(forms: unknown, acc: unknown): unknown {
-  if ((forms === null)) {
+  if ((!pairp(forms))) {
     return acc;
   } else {
     const f = head(forms);

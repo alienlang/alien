@@ -4516,7 +4516,26 @@ template <template <typename...> class V, typename U> inline bool al_is(const U&
       al_equal(hn, "match") ||
       al_equal(hn, "recv-match") ||
       al_equal(hn, "setq") ||
-      al_equal(hn, "while"))(xar_cpp_render_iife(expr, env, stbl)),
+      al_equal(hn, "while"))([&]() -> AlVal {
+      if (al_equal(hn, "setq") &&
+        (!((xar_proper_list_len(args) == int64_t{2}) && al_is_sym(al_head(args))))) {
+        return "nullptr";
+      } else if (al_truthy(xar_str_eq2(hn, "mv-let", "bind")) &&
+        (!(al_is_pair(args) && al_is_pair(al_tail(args))))) {
+        return "nullptr";
+      } else if ((al_equal(hn, "let") ||
+          al_equal(hn, "par-let") ||
+          al_equal(hn, "let*") ||
+          al_equal(hn, "case") ||
+          al_equal(hn, "match") ||
+          al_equal(hn, "recv-match") ||
+          al_equal(hn, "while")) &&
+        (!al_is_pair(args))) {
+        return "nullptr";
+      } else {
+        return xar_cpp_render_iife(expr, env, stbl);
+      }
+    }()),
     (xar_t21a_call_p(hn, env, stbl))(xar_t21a_cpp_call(hn, args, env, stbl)),
     (xar_adt_ctor_head_p(hn, env, stbl))(xar_cpp_render_adt_lit(hn, args, env, stbl)),
     t(

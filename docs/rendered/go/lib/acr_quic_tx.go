@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 60 fns, 8 structs | 9 effectful]
+// [Alien pure view (go) | 77 fns, 10 structs | 9 effectful]
 package acr_quic_tx
 
 // Alien semantics helpers used below
@@ -151,7 +151,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_quic_tx
 
-// export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-precompute-next-rx, ku-unprotect-1rtt, ku-unprotect-1rtt-cached, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
+// export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-precompute-next-rx, ku-unprotect-1rtt, ku-unprotect-1rtt-cached, qslotku, qslotku-tx-phase, qslotku-rx-phase, qslotku-updates, qslotku-first-tx-pn, qslotku-first-rx-pn, qslotku-tx-pkts, qslotku-rx-fails, qslotku-integ-limit, qslotku-conf-limit, qslotku-with-tx-pkts, qslotku-with-integ-limit, qslotku-with-conf-limit, skuopenres, skuopenres-status, skuopenres-pn, skuopenres-payload, skuopenres-b0, skuopenres-ku, skuopenres-rotate-tx, sku-empty, sku-init, sku-live-p, sku-can-initiate, sku-clear-prev!, sku-rotate-tx!, sku-inc-tx-pkts, sku-unprotect-1rtt, sku-commit-rx!, sku-protect-1rtt, sku-mig-finish-probe, sku-wipe!, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
 // import acr_net as net
 
@@ -474,6 +474,392 @@ func kuUnprotect1rttCached(ku QKeyUp, cipher int64, pkt string, pnoff int64, end
 // Unprotect a 1-RTT short header packet without a precomputed next-phase key cache (derives on demand).
 func kuUnprotect1rtt(ku QKeyUp, cipher int64, pkt string, pnoff int64, end int64, curKey string, curIv string, hp string, largest int64) KuOpenRes {
 	return kuUnprotect1rttCached(ku, cipher, pkt, pnoff, end, curKey, curIv, hp, largest, "", "", "")
+}
+
+// Live 1-RTT connection key state backed by non-moving wipeable SecretSlots (zero GC traffic secrets/keys).
+type QSlotKu struct {
+	Cipher int64
+	TxSecSl int64
+	RxSecSl int64
+	TxPhase int64
+	RxPhase int64
+	Updates int64
+	FirstTxPn int64
+	FirstRxPn int64
+	TxKeySl int64
+	TxIv string
+	TxHpSl int64
+	TxHp string
+	RxKeySl int64
+	RxIv string
+	RxHpSl int64
+	RxHp string
+	PrevRxKeySl int64
+	PrevRxIv string
+	NextRxSecSl int64
+	NextRxKeySl int64
+	NextRxIv string
+	TxPkts int64
+	RxFails int64
+	IntegLimit int64
+	ConfLimit int64
+}
+
+func makeQslotku(cipher int64, txSecSl int64, rxSecSl int64, txPhase int64, rxPhase int64, updates int64, firstTxPn int64, firstRxPn int64, txKeySl int64, txIv string, txHpSl int64, txHp string, rxKeySl int64, rxIv string, rxHpSl int64, rxHp string, prevRxKeySl int64, prevRxIv string, nextRxSecSl int64, nextRxKeySl int64, nextRxIv string, txPkts int64, rxFails int64, integLimit int64, confLimit int64) QSlotKu {
+	return QSlotKu{Cipher: cipher, TxSecSl: txSecSl, RxSecSl: rxSecSl, TxPhase: txPhase, RxPhase: rxPhase, Updates: updates, FirstTxPn: firstTxPn, FirstRxPn: firstRxPn, TxKeySl: txKeySl, TxIv: txIv, TxHpSl: txHpSl, TxHp: txHp, RxKeySl: rxKeySl, RxIv: rxIv, RxHpSl: rxHpSl, RxHp: rxHp, PrevRxKeySl: prevRxKeySl, PrevRxIv: prevRxIv, NextRxSecSl: nextRxSecSl, NextRxKeySl: nextRxKeySl, NextRxIv: nextRxIv, TxPkts: txPkts, RxFails: rxFails, IntegLimit: integLimit, ConfLimit: confLimit}
+}
+
+// Outcome of 1-RTT SecretSlot unprotect: status 0 auth fail, 1 cur/prev ok, 2 candidate KU authenticated.
+type SkuOpenRes struct {
+	Status int64
+	Pn int64
+	Payload string
+	B0 int64
+	Ku QSlotKu
+	RotateTx bool
+}
+
+func makeSkuopenres(status int64, pn int64, payload string, b0 int64, ku QSlotKu, rotateTx bool) SkuOpenRes {
+	return SkuOpenRes{Status: status, Pn: pn, Payload: payload, B0: b0, Ku: ku, RotateTx: rotateTx}
+}
+
+// RFC 8446 / 9001 HkdfLabel wire encoding for secret-slot-hkdf-expand / -iv12.
+// local
+func skuHkdfInfo(outLen int64, label string) string {
+	full := alCat("tls13 ", label)
+	return alCat(bytesByte((alShr(outLen, 8) & 255)), bytesByte((outLen & 255)), bytesByte(alLen(full)), full, bytesByte(0))
+}
+
+// Hash algorithm ID (1=SHA-256, 2=SHA-384) and secret length (32/48) for cipher.
+// local
+func skuHalg(cipher int64) int64 {
+	if (cipher == qc.cipherAes256Gcm()) {
+		return 2
+	} else {
+		return 1
+	}
+}
+
+// Secret length in bytes (48 for AES-256-GCM-SHA384, 32 otherwise).
+// local
+func skuSeclen(cipher int64) int64 {
+	if (cipher == qc.cipherAes256Gcm()) {
+		return 48
+	} else {
+		return 32
+	}
+}
+
+// Wipe a SecretSlot handle if positive and live.
+// local
+func wipeIf(h int64) bool {
+	if ((h > 0) && alTruthy(secretSlotLiveP(h))) {
+		return secretSlotWipeBang(h)
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// Empty SecretSlot 1-RTT key state prior to handshake completion.
+func skuEmpty() QSlotKu {
+	return makeQslotku(
+		0,
+		0,
+		0,
+		0,
+		0,
+		0,
+		-1,
+		0,
+		0,
+		"",
+		0,
+		"",
+		0,
+		"",
+		0,
+		"",
+		0,
+		"",
+		0,
+		0,
+		"",
+		0,
+		0,
+		4503599627370496,
+		8388608,
+	)
+}
+
+// True iff live 1-RTT TX and RX AEAD SecretSlots are installed.
+func skuLiveP(sk QSlotKu) bool {
+	return ((qslotkuTxKeySl(sk) > 0) &&
+		alTruthy(secretSlotLiveP(qslotkuTxKeySl(sk))) &&
+		(qslotkuRxKeySl(sk) > 0) &&
+		alTruthy(secretSlotLiveP(qslotkuRxKeySl(sk))))
+}
+
+// Initialize QSlotKu from initial 1-RTT application traffic secrets, moving all keys/secrets into SecretSlots
+// and precomputing the next RX key phase directly SecretSlot -> SecretSlot.
+func skuInit(cipher int64, txSec string, rxSec string) QSlotKu {
+	halg := func() any { if (alLen(rxSec) == 48) { return 2 }; return 1 }()
+	hl := alLen(rxSec)
+	kl := qc.quicKeyLen(cipher)
+	tSs := secretSlotFromBytes(txSec)
+	rSs := secretSlotFromBytes(rxSec)
+	tKs := secretSlotHkdfExpand(halg, tSs, skuHkdfInfo(kl, "quic key"), kl)
+	tIv := secretSlotHkdfIv12(halg, tSs, skuHkdfInfo(12, "quic iv"))
+	rKs := secretSlotHkdfExpand(halg, rSs, skuHkdfInfo(kl, "quic key"), kl)
+	rIv := secretSlotHkdfIv12(halg, rSs, skuHkdfInfo(12, "quic iv"))
+	aes128 := (cipher == qc.cipherAes128Gcm())
+	tHps := func() any { if alTruthy(aes128) { return secretSlotHkdfExpand(halg, tSs, skuHkdfInfo(16, "quic hp"), 16) }; return 0 }()
+	tHp := func() any { if alTruthy(aes128) { return "" }; return qc.quicHkdfLabel(txSec, "quic hp", kl) }()
+	rHps := func() any { if alTruthy(aes128) { return secretSlotHkdfExpand(halg, rSs, skuHkdfInfo(16, "quic hp"), 16) }; return 0 }()
+	rHp := func() any { if alTruthy(aes128) { return "" }; return qc.quicHkdfLabel(rxSec, "quic hp", kl) }()
+	nrSs := secretSlotHkdfExpand(halg, rSs, skuHkdfInfo(hl, "quic ku"), hl)
+	nrKs := secretSlotHkdfExpand(halg, nrSs, skuHkdfInfo(kl, "quic key"), kl)
+	nrIv := secretSlotHkdfIv12(halg, nrSs, skuHkdfInfo(12, "quic iv"))
+	return makeQslotku(
+		cipher,
+		tSs,
+		rSs,
+		0,
+		0,
+		0,
+		0,
+		0,
+		tKs,
+		tIv,
+		tHps,
+		tHp,
+		rKs,
+		rIv,
+		rHps,
+		rHp,
+		0,
+		"",
+		nrSs,
+		nrKs,
+		nrIv,
+		0,
+		0,
+		qc.quicAeadIntegLimit(cipher),
+		qc.quicAeadConfLimit(cipher),
+	)
+}
+
+// True when local 1-RTT Key Update initiation is permitted per RFC 9001 Section 6.2.
+func skuCanInitiate(sk QSlotKu, largestAcked int64) bool {
+	return (alTruthy(skuLiveP(sk)) &&
+		(qslotkuTxSecSl(sk) > 0) &&
+		alTruthy(secretSlotLiveP(qslotkuTxSecSl(sk))) &&
+		(qslotkuTxPhase(sk) == qslotkuRxPhase(sk)) &&
+		(qslotkuFirstTxPn(sk) >= 0) &&
+		(largestAcked >= qslotkuFirstTxPn(sk)))
+}
+
+// Deterministically wipe and clear previous-phase 1-RTT RX SecretSlot once 3-PTO window expires.
+func skuClearPrevBang(sk QSlotKu) QSlotKu {
+	psl := qslotkuPrevRxKeySl(sk)
+	if (psl <= 0) {
+		return sk
+	} else {
+		_w := wipeIf(psl)
+		return qslotkuWithPrevRxIv(qslotkuWithPrevRxKeySl(sk, 0), "")
+	}
+}
+
+// Advance local 1-RTT TX SecretSlots to the next key phase directly SecretSlot -> SecretSlot, wiping old TX slots.
+func skuRotateTxBang(sk QSlotKu, nextPn int64) QSlotKu {
+	cipher := qslotkuCipher(sk)
+	oldSs := qslotkuTxSecSl(sk)
+	oldKs := qslotkuTxKeySl(sk)
+	hl := skuSeclen(cipher)
+	halg := skuHalg(cipher)
+	kl := qc.quicKeyLen(cipher)
+	nss := secretSlotHkdfExpand(halg, oldSs, skuHkdfInfo(hl, "quic ku"), hl)
+	nks := secretSlotHkdfExpand(halg, nss, skuHkdfInfo(kl, "quic key"), kl)
+	niv := secretSlotHkdfIv12(halg, nss, skuHkdfInfo(12, "quic iv"))
+	_w1 := wipeIf(oldKs)
+	_w2 := wipeIf(oldSs)
+	return makeQslotku(
+		cipher,
+		nss,
+		qslotkuRxSecSl(sk),
+		(qslotkuTxPhase(sk) ^ 1),
+		qslotkuRxPhase(sk),
+		qslotkuUpdates(sk),
+		nextPn,
+		qslotkuFirstRxPn(sk),
+		nks,
+		niv,
+		qslotkuTxHpSl(sk),
+		qslotkuTxHp(sk),
+		qslotkuRxKeySl(sk),
+		qslotkuRxIv(sk),
+		qslotkuRxHpSl(sk),
+		qslotkuRxHp(sk),
+		qslotkuPrevRxKeySl(sk),
+		qslotkuPrevRxIv(sk),
+		qslotkuNextRxSecSl(sk),
+		qslotkuNextRxKeySl(sk),
+		qslotkuNextRxIv(sk),
+		0,
+		qslotkuRxFails(sk),
+		qslotkuIntegLimit(sk),
+		qslotkuConfLimit(sk),
+	)
+}
+
+// Increment the count of packets encrypted under the current 1-RTT TX SecretSlot.
+func skuIncTxPkts(sk QSlotKu) QSlotKu {
+	return qslotkuWithTxPkts(sk, alWrap((qslotkuTxPkts(sk) + 1)))
+}
+
+// Record one 1-RTT AEAD authentication failure without mutating any SecretSlot.
+// local
+func skuFail(sk QSlotKu) SkuOpenRes {
+	return makeSkuopenres(0, -1, "", 0, qslotkuWithRxFails(sk, alWrap((qslotkuRxFails(sk) + 1))), nil)
+}
+
+// Unprotect a 1-RTT packet using SecretSlot current/prev/next keys WITHOUT committing a candidate Key Update
+// until caller passes state/reserved-bit/dup-PN checks (zero SecretSlot mutation on rejected candidate).
+func skuUnprotect1rtt(sk QSlotKu, pkt string, pnoff int64, end int64, largest int64) SkuOpenRes {
+	if (!alTruthy(skuLiveP(sk))) {
+		return skuFail(sk)
+	} else {
+		cipher := qslotkuCipher(sk)
+		u := qc.unmaskShortSlotCipher(cipher, pkt, pnoff, end, qslotkuRxHpSl(sk), qslotkuRxHp(sk), largest)
+		if (u == nil) {
+			return skuFail(sk)
+		} else {
+			pn := qc.unmaskedshortPn(u)
+			b0 := qc.unmaskedshortB0(u)
+			kp := (alShr(b0, 2) & 1)
+			rxp := qslotkuRxPhase(sk)
+			if (kp == rxp) {
+				pt := qc.openShortSlotUnmasked(cipher, pkt, u, end, qslotkuRxKeySl(sk), qslotkuRxIv(sk))
+				if (pt == nil) {
+					return skuFail(sk)
+				} else {
+					sk2 := func() any { if (pn < qslotkuFirstRxPn(sk)) { return qslotkuWithFirstRxPn(sk, pn) }; return sk }()
+					return makeSkuopenres(1, pn, pt, b0, sk2, nil)
+				}
+			} else if (pn < qslotkuFirstRxPn(sk)) {
+				if (qslotkuPrevRxKeySl(sk) > 0) {
+					pt := qc.openShortSlotUnmasked(cipher, pkt, u, end, qslotkuPrevRxKeySl(sk), qslotkuPrevRxIv(sk))
+					if (pt == nil) {
+						return skuFail(sk)
+					} else {
+						return makeSkuopenres(1, pn, pt, b0, sk, nil)
+					}
+				} else {
+					return skuFail(sk)
+				}
+			} else if ((qslotkuNextRxKeySl(sk) <= 0) || (!alTruthy(secretSlotLiveP(qslotkuNextRxKeySl(sk))))) {
+				return skuFail(sk)
+			} else {
+				pt := qc.openShortSlotUnmasked(cipher, pkt, u, end, qslotkuNextRxKeySl(sk), qslotkuNextRxIv(sk))
+				if (pt == nil) {
+					return skuFail(sk)
+				} else {
+					return makeSkuopenres(2, pn, pt, b0, sk, (!(qslotkuTxPhase(sk) == kp)))
+				}
+			}
+		}
+	}
+}
+
+// Commit an authenticated candidate 1-RTT Key Update: wipes old rx-sec & old prev-rx-key SecretSlots,
+// moves current rx-key into prev-rx-key, promotes next-rx -> current, precomputes fresh next-rx directly
+// SecretSlot -> SecretSlot, and rotates TX if rotate-tx is true.
+func skuCommitRxBang(sk QSlotKu, pn int64, rotTx bool, nextTxPn int64) QSlotKu {
+	cipher := qslotkuCipher(sk)
+	hl := skuSeclen(cipher)
+	halg := skuHalg(cipher)
+	kl := qc.quicKeyLen(cipher)
+	newRxSs := qslotkuNextRxSecSl(sk)
+	newRxKs := qslotkuNextRxKeySl(sk)
+	newRxIv := qslotkuNextRxIv(sk)
+	_w1 := wipeIf(qslotkuRxSecSl(sk))
+	_w2 := wipeIf(qslotkuPrevRxKeySl(sk))
+	nnSs := secretSlotHkdfExpand(halg, newRxSs, skuHkdfInfo(hl, "quic ku"), hl)
+	nnKs := secretSlotHkdfExpand(halg, nnSs, skuHkdfInfo(kl, "quic key"), kl)
+	nnIv := secretSlotHkdfIv12(halg, nnSs, skuHkdfInfo(12, "quic iv"))
+	sk1 := makeQslotku(
+		cipher,
+		qslotkuTxSecSl(sk),
+		newRxSs,
+		qslotkuTxPhase(sk),
+		(qslotkuRxPhase(sk) ^ 1),
+		alWrap((qslotkuUpdates(sk) + 1)),
+		qslotkuFirstTxPn(sk),
+		pn,
+		qslotkuTxKeySl(sk),
+		qslotkuTxIv(sk),
+		qslotkuTxHpSl(sk),
+		qslotkuTxHp(sk),
+		newRxKs,
+		newRxIv,
+		qslotkuRxHpSl(sk),
+		qslotkuRxHp(sk),
+		qslotkuRxKeySl(sk),
+		qslotkuRxIv(sk),
+		nnSs,
+		nnKs,
+		nnIv,
+		qslotkuTxPkts(sk),
+		qslotkuRxFails(sk),
+		qslotkuIntegLimit(sk),
+		qslotkuConfLimit(sk),
+	)
+	if alTruthy(rotTx) {
+		return skuRotateTxBang(sk1, nextTxPn)
+	} else {
+		return sk1
+	}
+}
+
+// Protect a 1-RTT short header packet directly from QSlotKu TX SecretSlots (optional 1200 B path padding).
+func skuProtect1rtt(sk QSlotKu, dcid string, pn int64, la int64, raw string, padPath bool) string {
+	if (!alTruthy(skuLiveP(sk))) {
+		return ""
+	} else {
+		payload := func() any { if alTruthy(padPath) { return w.padShort1200(raw, alLen(dcid), pn, la) }; return raw }()
+		return qc.protectShortSlotCipher(
+			qslotkuCipher(sk),
+			qslotkuTxPhase(sk),
+			dcid,
+			pn,
+			la,
+			payload,
+			qslotkuTxKeySl(sk),
+			qslotkuTxIv(sk),
+			qslotkuTxHpSl(sk),
+			qslotkuTxHp(sk),
+		)
+	}
+}
+
+// Build a padded migration probe packet directly from QSlotKu TX SecretSlots if anti-amplification permits.
+func skuMigFinishProbe(p1 qcc.Qpath, sk QSlotKu, dcid string, pn int64, la int64, raw string) struct{ Head qcc.Qpath; Tail bool } {
+	ppkt := skuProtect1rtt(sk, dcid, pn, la, raw, qcc.pathAmpOk(p1, 1200))
+	ok := alAnd((alLen(ppkt) > 0), func() any { return qcc.pathAmpOk(p1, alLen(ppkt)) })
+	return struct{ Head qcc.Qpath; Tail bool }{Head: func() any { if alTruthy(ok) { return qcc.qpathWithProbe(qcc.pathAddTx(p1, alLen(ppkt)), ppkt) }; return p1 }(), Tail: ok}
+}
+
+// Deterministically wipe (store-rel + fence) every live SecretSlot owned by QSlotKu.
+func skuWipeBang(sk QSlotKu) QSlotKu {
+	_1 := wipeIf(qslotkuTxSecSl(sk))
+	_2 := wipeIf(qslotkuRxSecSl(sk))
+	_3 := wipeIf(qslotkuTxKeySl(sk))
+	_4 := wipeIf(qslotkuRxKeySl(sk))
+	_5 := wipeIf(qslotkuPrevRxKeySl(sk))
+	_6 := wipeIf(qslotkuNextRxSecSl(sk))
+	_7 := wipeIf(qslotkuNextRxKeySl(sk))
+	_8 := wipeIf(qslotkuTxHpSl(sk))
+	_9 := wipeIf(qslotkuRxHpSl(sk))
+	return skuEmpty()
 }
 
 // Outcome of processing one TLS 1.3 handshake message inside QUIC CRYPTO frames.

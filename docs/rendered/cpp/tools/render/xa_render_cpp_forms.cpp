@@ -2557,7 +2557,7 @@ inline auto al_get_if(const U& x) {
 
 /// Render a sequence of Alien body forms into C++20 statements in `ret`, `ret-typed`, or `void` mode.
 [[nodiscard]] AlVal xar_cpp_render_stmts(auto stmts, auto mode, auto lvl, auto env, auto stbl, auto multi_ret, auto acc) {
-  if (al_is_null(stmts)) {
+  if (!al_is_pair(stmts)) {
     return al_bytes_concat(al_reverse(al_cons(xar_cpp_emit_nil_fallback(mode, lvl, env, stbl, multi_ret), acc)));
   } else {
     const auto cur = al_head(stmts);
@@ -3474,7 +3474,7 @@ inline auto al_get_if(const U& x) {
 
 /// Prepare deduplicated C++20 struct field names, constructor param names, and field types (boxing recursive/incomplete types in `AlBox<T>`).
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xar_cpp_prep_struct_fields(auto fields, auto env, auto stbl, auto kw, auto tpset, auto box_set, auto acc_fn, auto acc_pn, auto acc_t, auto seen_f) {
-  if (al_is_null(fields)) {
+  if (!al_is_pair(fields)) {
     return std::make_tuple(al_reverse(acc_fn), al_reverse(acc_pn), al_reverse(acc_t));
   } else {
     const auto [fsym, has_ty, ty] = xar_split_typed_item(al_head(fields));

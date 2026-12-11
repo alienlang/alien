@@ -13,12 +13,12 @@ structure Fd where
   number : Nat
   deriving DecidableEq, Repr
 
-/-- The 48-bit generation mask (`reactor.aln:3377`). -/
-def MAX_GEN : Nat := 281474976710655
-/-- `rt_acr_tcp_fd_get` refuses at `refs >= 2^32 - 2` (`reactor.aln:3438`). -/
-def MAX_REFS : Nat := 4294967294
-/-- The 32-bit packed count field limit. -/
-def MAX_REFS_WITH_CLOSER : Nat := 4294967295
+/-- The 40-bit generation mask (`src/xa_acr_reactor_net.aln`, 20-bit slot index + 40-bit generation). -/
+def MAX_GEN : Nat := 1099511627775
+/-- `rt_acr_tcp_fd_get` refuses at `refs >= 2^28 - 2` (`src/xa_acr_reactor_net.aln`). -/
+def MAX_REFS : Nat := 268435454
+/-- The 28-bit packed count field limit (reserving 1 ref for closer). -/
+def MAX_REFS_WITH_CLOSER : Nat := 268435455
 
 /-- `(g + 1) & MAX`, with 0 remapped to 1 (`reactor.aln:3377-3378`). -/
 def nextGen (g : Nat) : Nat := if g < MAX_GEN then g + 1 else 1
@@ -181,7 +181,7 @@ theorem reachable_inv {s : Slot} (hs : Reachable s) : Inv s := by
   | init => exact ⟨rfl, by decide, by decide, by decide, by decide, by simp, by simp, .nil⟩
   | next _ st ih => exact step_inv ih st
 
-/-- Transient CAS bumps never consume the closer's reserved slot of the 32-bit count. -/
+/-- Transient CAS bumps never consume the closer's reserved slot of the 28-bit count. -/
 theorem handle_no_refcount_overflow {s : Slot} (hs : Reachable s) :
     s.refs ≤ MAX_REFS_WITH_CLOSER ∧ (s.closing = false → s.refs ≤ MAX_REFS) :=
   ⟨(reachable_inv hs).bounded, fun h => ((reachable_inv hs).reserve h).1⟩

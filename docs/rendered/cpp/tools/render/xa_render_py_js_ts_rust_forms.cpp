@@ -2138,7 +2138,7 @@ inline int64_t al_f16_narrow(double x) {
 
 /// Render statement sequences, flattening tail bindings and sequencing in constant stack space.
 [[nodiscard]] AlVal xar_render_stmts(auto stmts, auto mode, auto lvl, auto env, auto stbl, auto lang, auto acc) {
-  if (al_is_null(stmts)) {
+  if (!al_is_pair(stmts)) {
     return al_bytes_concat(al_reverse(al_cons(xar_emit_pass(mode, lvl, lang), acc)));
   } else {
     const auto cur = al_head(stmts);
@@ -2991,7 +2991,7 @@ inline int64_t al_f16_narrow(double x) {
 /// Sanitize struct/variant field names and render their optional gradual types within the active
 /// scope.
 [[nodiscard]] std::tuple<AlVal, AlVal> xar_prep_struct_fields_in(auto fields, auto env, auto stbl, auto lang, auto kw, auto acc_n, auto acc_t) {
-  if (al_is_null(fields)) {
+  if (!al_is_pair(fields)) {
     return std::make_tuple(al_reverse(acc_n), al_reverse(acc_t));
   } else {
     const auto [fsym, has_ty, ty] = xar_split_typed_item(al_head(fields));

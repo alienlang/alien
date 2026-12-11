@@ -1176,7 +1176,7 @@ function xarKtRenderOneStmt(cur, mode, lvl, env, stbl, acc) {
 /** Render a sequence of Alien body forms into Kotlin statements in return, expression, or void mode. */
 /** @param {string} mode @param {bigint} lvl @returns {string} */
 function xarKtRenderStmts(stmts, mode, lvl, env, stbl, acc) {
-  if ((stmts === null)) {
+  if ((!pairp(stmts))) {
     return bytesConcat(reverse(cons(xarKtEmitPass(mode, lvl), acc)));
   } else {
     const cur = head(stmts);

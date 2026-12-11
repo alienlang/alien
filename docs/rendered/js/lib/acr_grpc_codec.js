@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 76 fns, 2 structs | 0 effectful]
+// [Alien pure view (js) | 78 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -68,6 +68,8 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
 // import acr_h2 as h2
+
+// import http1_lex as h1x
 
 /** Smaller of two integers. */
 /** @param {bigint} a @param {bigint} b @returns {bigint} */
@@ -313,7 +315,7 @@ function acr_grpc_codec__grpcBase64Decode(s) {
   }
 }
 
-/** Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit. */
+/** Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on any non-digit or overflow. */
 /** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} acc @returns {bigint} */
 function acr_grpc_codec__parseDigits(s, i, n, acc) {
   if ((i >= n)) {
@@ -321,7 +323,12 @@ function acr_grpc_codec__parseDigits(s, i, n, acc) {
   } else {
     const c = al_at(s, i);
     if (((c >= 48n) && (c <= 57n))) {
-      return acr_grpc_codec__parseDigits(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))));
+      const d = al_wrap((c - 48n));
+      if (((acc > 115292150460684697n) || ((acc === 115292150460684697n) && (d > 5n)))) {
+        return -1n;
+      } else {
+        return acr_grpc_codec__parseDigits(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + d)));
+      }
     } else {
       return -1n;
     }
@@ -857,26 +864,29 @@ function acr_grpc_codec__pseudoSchemeOk(s) {
   );
 }
 
-/** True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path). */
+/** True for a valid RFC 9113 Section 8.3.1 :authority or host value (non-empty host[:port]). */
 // local
 /** @param {string} a @returns {boolean} */
 function acr_grpc_codec__pseudoAuthorityOk(a) {
-  const n = al_len(a);
-  return (
-    (n > 0n)
-      ? (
-        al_truthy(acr_grpc_codec__pathOkLoop(a, 0n, n))
-          ? (
-            al_bool((bytesFindByte(a, 0n, 64n) < 0n)) &&
-            (
-              al_bool((bytesFindByte(a, 0n, 47n) < 0n)) &&
-              (al_bool((bytesFindByte(a, 0n, 63n) < 0n)) && al_bool((bytesFindByte(a, 0n, 35n) < 0n)))
-            )
-          )
-          : null
-      )
-      : null
-  );
+  return ((al_len(a) > 0n) ? h1x.validHostValueP(a) : null);
+}
+
+/** True for message-framing/routing headers forbidden in trailers (RFC 9110 Section 6.5.1). */
+// local
+/** @param {string} k @returns {boolean} */
+function acr_grpc_codec__gsForbiddenTrailerP(k) {
+  return (al_equal(k, "content-length") || (al_equal(k, "host") || al_equal(k, "te")));
+}
+
+/** Parse a non-empty decimal content-length value, or -1 if malformed or overflowing. */
+// local
+/** @param {string} v @returns {bigint} */
+function acr_grpc_codec__gsParseClen(v) {
+  if ((al_len(v) === 0n)) {
+    return -1n;
+  } else {
+    return acr_grpc_codec__parseDigits(v, 0n, al_len(v), 0n);
+  }
 }
 
 /** True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS). */
@@ -958,8 +968,30 @@ function acr_grpc_codec__gsParseHdrs(pairs, trailersP, seenReg, r, frags) {
       return acr_grpc_codec__makeGsreqhdrsErr(ps, hs, "invalid header name");
     } else if (al_truthy(acr_grpc_codec__connSpecificP(k))) {
       return acr_grpc_codec__makeGsreqhdrsErr(ps, hs, ("connection-specific header " + k));
-    } else if ((al_equal(k, "te") && (!(al_equal(v, "trailers"))))) {
-      return acr_grpc_codec__makeGsreqhdrsErr(ps, hs, "te other than trailers");
+    } else if ((al_truthy(trailersP) && al_truthy(acr_grpc_codec__gsForbiddenTrailerP(k)))) {
+      return acr_grpc_codec__makeGsreqhdrsErr(ps, hs, ("forbidden trailer header " + k));
+    } else if (al_equal(k, "te")) {
+      if (((!(al_equal(v, "trailers"))) || frags.has("te"))) {
+        return acr_grpc_codec__makeGsreqhdrsErr(ps, hs, "te other than single trailers");
+      } else {
+        return acr_grpc_codec__gsParseHdrs(tail(pairs), trailersP, true, r, mapPut(frags, k, [v]));
+      }
+    } else if (((!al_truthy(trailersP)) && al_equal(k, "host"))) {
+      if ((frags.has("host") || (!al_truthy(acr_grpc_codec__pseudoAuthorityOk(v))))) {
+        return acr_grpc_codec__makeGsreqhdrsErr(ps, hs, "duplicate or invalid host header");
+      } else {
+        return acr_grpc_codec__gsParseHdrs(tail(pairs), trailersP, true, r, mapPut(frags, k, [v]));
+      }
+    } else if (((!al_truthy(trailersP)) && al_equal(k, "content-length"))) {
+      const n = acr_grpc_codec__gsParseClen(v);
+      const prev = al_map_get_or(frags, "content-length", null);
+      if ((n < 0n)) {
+        return acr_grpc_codec__makeGsreqhdrsErr(ps, hs, "invalid content-length");
+      } else if (((!(prev === null)) && (!(acr_grpc_codec__gsParseClen(head(prev)) === n)))) {
+        return acr_grpc_codec__makeGsreqhdrsErr(ps, hs, "conflicting content-length");
+      } else {
+        return acr_grpc_codec__gsParseHdrs(tail(pairs), trailersP, true, r, ((prev === null) ? mapPut(frags, k, [v]) : frags));
+      }
     } else {
       const prev = al_map_get_or(frags, k, null);
       const parts = ((prev === null) ? [v] : cons(v, cons((al_equal(k, "cookie") ? "; " : ", "), prev)));
@@ -973,6 +1005,7 @@ function acr_grpc_codec__gsParseHdrs(pairs, trailersP, seenReg, r, frags) {
 function acr_grpc_codec__gsReqHdrs(pairs) {
   const r = acr_grpc_codec__gsParseHdrs(pairs, null, null, acr_grpc_codec__makeGsreqhdrs("", new Map(), new Map()), new Map());
   const ps = acr_grpc_codec__gsreqhdrsPseudo(r);
+  const hs = acr_grpc_codec__gsreqhdrsHeaders(r);
   if ((!(al_equal(acr_grpc_codec__gsreqhdrsErr(r), "")))) {
     return r;
   } else if ((!(ps.has(":method") && ps.has(":scheme") && ps.has(":path")))) {
@@ -990,6 +1023,10 @@ function acr_grpc_codec__gsReqHdrs(pairs) {
     } else if ((ps.has(":authority") &&
       (!(al_truthy(acr_grpc_codec__pseudoAuthorityOk((ps.get(":authority") ?? null))))))) {
       return acr_grpc_codec__gsreqhdrsWithErr(r, "invalid :authority pseudo-header");
+    } else if ((ps.has(":authority") &&
+      hs.has("host") &&
+      (!(al_equal(stringDowncase((ps.get(":authority") ?? null)), stringDowncase((hs.get("host") ?? null))))))) {
+      return acr_grpc_codec__gsreqhdrsWithErr(r, "conflicting :authority and host");
     } else {
       return r;
     }

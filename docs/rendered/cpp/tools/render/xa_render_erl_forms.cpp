@@ -574,9 +574,10 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   const auto [tparams_all, evars] = xar_partition_tparams(tparams0);
   const auto lenvs = xar_t12_len_tparams(form, tparams_all);
   const auto tparams = xar_t12_strip_len_tps(tparams_all, lenvs, nullptr);
+  const auto raw_ps = al_head(al_tail(al_tail(form)));
   const auto params = xar_append_fast(
     xar_t15_erl_where_params(al_head(al_tail(form))),
-    al_head(al_tail(al_tail(form)))
+    al_if(al_truthy(xar_proper_list_p(raw_ps)), [&]() { return raw_ps; }, [&]() { return nullptr; })
   );
   const auto rest = al_tail(al_tail(al_tail(form)));
   const auto kw = xar_erl_env_kw(env0);
@@ -707,7 +708,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 /// Collect `(raw-field-str . mangled-field-atom)` pairs so getters/updaters derive names from raw
 /// Alien field spellings while record patterns match the mangled Erlang field atoms.
 [[nodiscard]] AlVal xar_erl_struct_field_pairs(auto fields, auto kw, auto acc) {
-  if (al_is_null(fields)) {
+  if (!al_is_pair(fields)) {
     return al_reverse(acc);
   } else {
     const auto [fsym, _ht, _ty] = xar_split_typed_item(al_head(fields));
@@ -824,6 +825,8 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   const auto kw = xar_erl_env_kw(env);
   if (al_is_sym(v)) {
     return al_cat("{", xar_erl_adt_tag(al_str(v), kw), "}");
+  } else if (!al_is_pair(v)) {
+    return "any()";
   } else {
     const auto vraw = al_str(al_head(v));
     const auto tag = xar_erl_adt_tag(vraw, kw);
@@ -838,7 +841,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 
 /// Render the field types of an ADT variant into Erlang Dialyzer type strings, defaulting untyped fields to `any()`.
 [[nodiscard]] AlVal xar_erl_data_field_types(auto fields, auto env, auto stbl, auto tpset, auto acc) {
-  if (al_is_null(fields)) {
+  if (!al_is_pair(fields)) {
     return al_reverse(acc);
   } else {
     const auto [_fsym, has_ty, ty] = xar_split_typed_item(al_head(fields));
@@ -854,7 +857,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 
 /// Render all variants of a `(data ...)` sum type into `{tag, ...}` Erlang tagged-tuple type expressions.
 [[nodiscard]] AlVal xar_erl_data_variants_types(auto vs, auto env, auto stbl, auto tpset, auto acc) {
-  if (al_is_null(vs)) {
+  if (!al_is_pair(vs)) {
     return al_reverse(acc);
   } else {
     return xar_erl_data_variants_types(

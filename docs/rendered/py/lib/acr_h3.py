@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 161 fns, 16 structs | 59 effectful]
+# [Alien pure view (python) | 162 fns, 16 structs | 59 effectful]
 # effects: spawn=9
 from __future__ import annotations
 from dataclasses import dataclass
@@ -57,6 +57,8 @@ import acr_quic as q
 import acr_quic_wire as qw
 
 import acr_h3_qpack as qp
+
+import http1_lex as h1x
 
 import result as res
 
@@ -617,22 +619,25 @@ def acr_h3__scheme_ok(s: str) -> bool:
 def acr_h3__has_ws(s: str) -> bool:
     return (al_bool((bytes_find_byte(s, 0, 32) >= 0)) or al_bool((bytes_find_byte(s, 0, 9) >= 0)))
 
-# True when s is a well-formed :authority or host value (non-empty, no whitespace, userinfo or path/query/fragment).
+# True when s is a well-formed RFC 9114 Section 4.3.1 :authority or host value (non-empty host[:port]).
 # local
 def acr_h3__authority_ok(s: str) -> bool:
-    return (
-        al_bool((al_len(s) > 0)) and
-        (
-            al_bool((not al_truthy(acr_h3__has_ws(s)))) and
-            (
-                al_bool((bytes_find_byte(s, 0, 64) < 0)) and
-                (
-                    al_bool((bytes_find_byte(s, 0, 47) < 0)) and
-                    (al_bool((bytes_find_byte(s, 0, 63) < 0)) and al_bool((bytes_find_byte(s, 0, 35) < 0)))
-                )
-            )
+    return (h1x.valid_host_value_p(s) if (al_len(s) > 0) else None)
+
+# True when validated authority a carries an explicit ":port" suffix (RFC 9114 Section 4.4 CONNECT).
+# local
+def acr_h3__has_port_p(a: str) -> bool:
+    n = al_len(a)
+    if al_num_eq(n, 0):
+        return None
+    elif al_num_eq(al_at(a, 0), 91):
+        rb = bytes_find_byte(a, 1, 93)
+        return (
+            al_bool((rb > 1)) and
+            (al_bool((al_wrap((rb + 2)) < n)) and al_bool(al_num_eq(al_at(a, al_wrap((rb + 1))), 58)))
         )
-    )
+    else:
+        return al_bool((bytes_find_byte(a, 0, 58) > 0))
 
 # True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers.
 # local
@@ -721,8 +726,8 @@ def acr_h3__conn_specific(n: str, v: str) -> bool:
         )
     )
 
-# True when every pseudo-header is one of allowed and appears once, and no connection-specific
-# field is present (RFC 9114 Sections 4.2 and 4.3).
+# True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
+# and te: trailers appears at most once (RFC 9114 Sections 4.2 and 4.3).
 # local
 def acr_h3__fields_allowed(fs: list[tuple[str, str]], allowed: list[str], seen: list[str]) -> bool:
     if (fs is None):
@@ -731,6 +736,11 @@ def acr_h3__fields_allowed(fs: list[tuple[str, str]], allowed: list[str], seen: 
         n = head(head(fs))
         if al_truthy(acr_h3__conn_specific(n, tail(head(fs)))):
             return None
+        elif al_equal(n, "te"):
+            if (not (member("te", seen) is None)):
+                return None
+            else:
+                return acr_h3__fields_allowed(tail(fs), allowed, cons("te", seen))
         elif al_truthy(acr_h3__pseudo_p(n)):
             if ((member(n, allowed) is None) or (not (member(n, seen) is None))):
                 return None
@@ -803,11 +813,17 @@ def acr_h3__request_fields_ok(fs: list[tuple[str, str]]) -> bool:
                 (
                     (
                         (
-                            al_bool(al_num_eq(acr_h3__count_field(fs, ":scheme", 0), 0)) and
                             (
-                                al_bool(al_num_eq(acr_h3__count_field(fs, ":path", 0), 0)) and
-                                al_bool(al_num_eq(acr_h3__count_field(fs, ":authority", 0), 1))
+                                (
+                                    acr_h3__has_port_p(acr_h3__h3_header_get(fs, ":authority"))
+                                    if al_num_eq(acr_h3__count_field(fs, ":authority", 0), 1)
+                                    else None
+                                )
+                                if al_num_eq(acr_h3__count_field(fs, ":path", 0), 0)
+                                else None
                             )
+                            if al_num_eq(acr_h3__count_field(fs, ":scheme", 0), 0)
+                            else None
                         )
                         if al_equal(m, "CONNECT")
                         else (acr_h3__path_ok(m, sc, p) if al_truthy(acr_h3__scheme_ok(sc)) else None)
@@ -838,12 +854,26 @@ def acr_h3__response_fields_ok(fs: list[tuple[str, str]]) -> bool:
         else None
     )
 
-# True when a decoded trailer section is well formed: valid names, no pseudo-headers and no
-# connection-specific fields (RFC 9114 Section 4.1).
+# True when a decoded trailer section is well formed: valid names, no pseudo-headers, no
+# connection-specific fields, and no forbidden framing/routing trailers (RFC 9114 Section 4.1, RFC 9110 Section 6.5.1).
 # local
 def acr_h3__trailers_fields_ok(fs: list[tuple[str, str]] | None) -> bool:
     return (
-        (acr_h3__fields_allowed(fs, None, None) if al_truthy(acr_h3__fields_valid(fs, None)) else None)
+        (
+            (
+                (
+                    al_bool(al_num_eq(acr_h3__count_field(fs, "content-length", 0), 0)) and
+                    (
+                        al_bool(al_num_eq(acr_h3__count_field(fs, "host", 0), 0)) and
+                        al_bool(al_num_eq(acr_h3__count_field(fs, "te", 0), 0))
+                    )
+                )
+                if al_truthy(acr_h3__fields_allowed(fs, None, None))
+                else None
+            )
+            if al_truthy(acr_h3__fields_valid(fs, None))
+            else None
+        )
         if (not (fs is None))
         else None
     )

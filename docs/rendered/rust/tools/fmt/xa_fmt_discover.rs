@@ -2726,28 +2726,37 @@ pub fn xaf_discover_sources(src_pairs: Vec<(String, String)>, dcfg: Vec<Val>) ->
     }
 }
 
-/// Read all input file paths into `(path . content)` pairs for multi-file macro discovery.
-// !caps: !fs
-pub fn xaf_disc_read_files(files: XafStrlist, acc: Vec<(String, String)>) -> Vec<(String, String)> {
+/// Read all input file paths into `(path . content)` pairs for multi-file macro discovery, failing cleanly on I/O errors.
+// !caps: (!fs-ro !try)
+pub fn xaf_disc_read_files(files: XafStrlist, acc: Vec<(String, String)>) -> Val {
     if files.is_none() {
-        reverse(acc)
+        (true, reverse(acc))
     } else {
         let path = head(files);
-        let src = read_file(path);
-        xaf_disc_read_files(tail(files), cons(cons(path, src), acc))
+        let (rok, src) = xaf_read_source_safe(path);
+        if rok.is_none() {
+            (None, src)
+        } else {
+            xaf_disc_read_files(tail(files), cons(cons(path, src), acc))
+        }
     }
 }
 
 /// CLI runner for `--discover-macros` / `--discover-higher-order` that reads files and prints candidates.
-// !caps: (!io !fs)
+// !caps: (!io !fs-ro !try)
 pub fn xaf_discover_files(files: XafStrlist, dcfg: Vec<Val>) -> i64 {
-    let src_pairs = xaf_disc_read_files(files, None);
-    let (ok, out, top) = xaf_discover_sources(src_pairs, dcfg);
-    if ok.is_none() {
-        panic!("{}", out);
+    let (rok, src_pairs) = xaf_disc_read_files(files, None);
+    if rok.is_none() {
+        print_err(concat("alien-fmt: ", src_pairs));
+        1
     } else {
-        print(out);
-        0
+        let (ok, out, top) = xaf_discover_sources(src_pairs, dcfg);
+        if ok.is_none() {
+            panic!("{}", out);
+        } else {
+            print(out);
+            0
+        }
     }
 }
 

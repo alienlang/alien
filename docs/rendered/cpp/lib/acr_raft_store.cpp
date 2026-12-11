@@ -730,7 +730,7 @@ struct StoreHandles;
   }
 }
 
-/// Parse a non-negative decimal node ID string, or -1 if malformed.
+/// Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed.
 // local
 [[nodiscard]] int64_t parse_node_id_loop(std::string s, int64_t i, int64_t n, int64_t acc) {
   if (i >= n) {
@@ -738,12 +738,18 @@ struct StoreHandles;
   } else {
     const auto c = al_at(s, i);
     if ((c >= int64_t{48}) && (c <= int64_t{57})) {
-      return parse_node_id_loop(
-        s,
-        al_fx_add(i, int64_t{1}),
-        n,
-        al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(c, int64_t{48}))
-      );
+      const auto d = al_fx_sub(c, int64_t{48});
+      if ((acc > int64_t{115292150460684697LL}) ||
+        ((acc == int64_t{115292150460684697LL}) && (d > int64_t{5}))) {
+        return int64_t{-1};
+      } else {
+        return parse_node_id_loop(
+          s,
+          al_fx_add(i, int64_t{1}),
+          n,
+          al_fx_add(al_fx_mul(acc, int64_t{10}), d)
+        );
+      }
     } else {
       return int64_t{-1};
     }
@@ -1328,7 +1334,24 @@ struct StoreHandles;
       if (al_is_null(mr) || (!(al_at_c<3>(mr) == n))) {
         return std::nullopt;
       } else {
-        return make_replayacc(al_at_c<0>(mr), al_at_c<1>(mr), al_at_c<2>(mr), acc.log, acc.last_idx);
+        const auto nt = al_at_c<0>(mr);
+        const auto nv = al_at_c<1>(mr);
+        const auto nvs = al_at_c<2>(mr);
+        const auto ct = acc.term;
+        const auto cv = acc.voted_for;
+        if (nt < ct) {
+          return acc;
+        } else if (nt > ct) {
+          return make_replayacc(nt, nv, nvs, acc.log, acc.last_idx);
+        } else {
+          return make_replayacc(
+            ct,
+            al_if(al_is_null(cv), [&]() { return nv; }, [&]() { return cv; }),
+            nvs,
+            acc.log,
+            acc.last_idx
+          );
+        }
       }
     } else if (typ == int64_t{2}) {
       if (n < int64_t{5}) {

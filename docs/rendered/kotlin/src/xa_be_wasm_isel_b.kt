@@ -1168,10 +1168,13 @@ fun xaBeWasmMkFx(fn: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any? {
         if (hasV128 != null) {
             listOf(
                 126L, 126L, 126L, 124L, 124L, 125L, 125L, 127L, 127L, 127L, 127L, 127L,
-                126L, 126L, 123L, 123L
+                126L, 126L, 127L, 127L, 127L, 123L, 123L
             )
         } else {
-            listOf(126L, 126L, 126L, 124L, 124L, 125L, 125L, 127L, 127L, 127L, 127L, 127L, 126L, 126L)
+            listOf(
+                126L, 126L, 126L, 124L, 124L, 125L, 125L, 127L, 127L, 127L, 127L, 127L,
+                126L, 126L, 127L, 127L, 127L
+            )
         }
     }
     val nat = if (nth(4L, scan) != null) xaBeWasmNativeReserve(np + (xaListLen(temps) + xaListLen(nth(3L, al)))) else 0L
@@ -1209,29 +1212,32 @@ fun xaBeWasmMkFx(fn: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any? {
     val __th_30 = xaBeWasmMput("tlow", next + 11L, __th_29)
     val __th_31 = xaBeWasmMput("tprev", next + 12L, __th_30)
     val __th_32 = xaBeWasmMput("tlim8", next + 13L, __th_31)
-    val __th_33 = xaBeWasmMput("tv0", if (hasV128 != null) next + 14L else null, __th_32)
-    val __th_34 = xaBeWasmMput("tv1", if (hasV128 != null) next + 15L else null, __th_33)
-    val __th_35 = xaBeWasmMput("slots", sl.first, __th_34)
-    val __th_36 = xaBeWasmMput("slot-res", srm, __th_35)
-    val __th_37 = xaBeWasmMput("K", k, __th_36)
-    val __th_38 = xaBeWasmMput("S", s, __th_37)
-    val __th_39 = xaBeWasmMput("N", k + s, __th_38)
-    val __th_40 = xaBeWasmMput("R", xaBeWasmAlign(r, 16L) + nat, __th_39)
-    val __th_41 = xaBeWasmMput("alloca", nth(2L, scan), __th_40)
-    val __th_42 = xaBeWasmMput("framed", framed, __th_41)
-    val __th_43 = xaBeWasmMput("has-hnd", hasHnd, __th_42)
-    val __th_44 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_43)
-    val __th_45 = xaBeWasmMput("across", across, __th_44)
-    val __th_46 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams, sl.first), __th_45)
-    val __th_47 = xaBeWasmMput("bidx", nth(1L, cfg), __th_46)
-    val __th_48 = xaBeWasmMput("bparams", bparams, __th_47)
-    val __th_49 = xaBeWasmMput("nb", nb, __th_48)
-    val __th_50 = xaBeWasmMput("back", back.size > 0L, __th_49)
-    val __th_51 = xaBeWasmMput("dispatch", dispatch.first, __th_50)
-    val __th_52 = xaBeWasmMput("dispatch-depths", dispatch.second, __th_51)
-    val __th_53 = xaBeWasmMput("label-levels", levels, __th_52)
-    val __th_54 = xaBeWasmMput("nlabels", layout.first.size, __th_53)
-    val __th_55 = xaBeWasmMput(
+    val __th_33 = xaBeWasmMput("tb32a", next + 14L, __th_32)
+    val __th_34 = xaBeWasmMput("tb32b", next + 15L, __th_33)
+    val __th_35 = xaBeWasmMput("tiv32", next + 16L, __th_34)
+    val __th_36 = xaBeWasmMput("tv0", if (hasV128 != null) next + 17L else null, __th_35)
+    val __th_37 = xaBeWasmMput("tv1", if (hasV128 != null) next + 18L else null, __th_36)
+    val __th_38 = xaBeWasmMput("slots", sl.first, __th_37)
+    val __th_39 = xaBeWasmMput("slot-res", srm, __th_38)
+    val __th_40 = xaBeWasmMput("K", k, __th_39)
+    val __th_41 = xaBeWasmMput("S", s, __th_40)
+    val __th_42 = xaBeWasmMput("N", k + s, __th_41)
+    val __th_43 = xaBeWasmMput("R", xaBeWasmAlign(r, 16L) + nat, __th_42)
+    val __th_44 = xaBeWasmMput("alloca", nth(2L, scan), __th_43)
+    val __th_45 = xaBeWasmMput("framed", framed, __th_44)
+    val __th_46 = xaBeWasmMput("has-hnd", hasHnd, __th_45)
+    val __th_47 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_46)
+    val __th_48 = xaBeWasmMput("across", across, __th_47)
+    val __th_49 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams, sl.first), __th_48)
+    val __th_50 = xaBeWasmMput("bidx", nth(1L, cfg), __th_49)
+    val __th_51 = xaBeWasmMput("bparams", bparams, __th_50)
+    val __th_52 = xaBeWasmMput("nb", nb, __th_51)
+    val __th_53 = xaBeWasmMput("back", back.size > 0L, __th_52)
+    val __th_54 = xaBeWasmMput("dispatch", dispatch.first, __th_53)
+    val __th_55 = xaBeWasmMput("dispatch-depths", dispatch.second, __th_54)
+    val __th_56 = xaBeWasmMput("label-levels", levels, __th_55)
+    val __th_57 = xaBeWasmMput("nlabels", layout.first.size, __th_56)
+    val __th_58 = xaBeWasmMput(
         "res",
         run {
             val info = if (mc["fns"] == null) null else xaBeWasmFnInfo(xaAirFnName(fn), mc)
@@ -1241,12 +1247,12 @@ fun xaBeWasmMkFx(fn: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any? {
                 xaBeWasmInfoRvts(info)
             }
         },
-        __th_54
+        __th_57
     )
-    val __th_56 = xaBeWasmMput("rets", rets, __th_55)
-    val __th_57 = xaBeWasmMput("dm", dm, __th_56)
-    val __th_58 = xaBeWasmMput("flm", flm, __th_57)
-    return xaBeWasmMput("rt-p", rtP, __th_58)
+    val __th_59 = xaBeWasmMput("rets", rets, __th_58)
+    val __th_60 = xaBeWasmMput("dm", dm, __th_59)
+    val __th_61 = xaBeWasmMput("flm", flm, __th_60)
+    return xaBeWasmMput("rt-p", rtP, __th_61)
 }
 
 // Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`.

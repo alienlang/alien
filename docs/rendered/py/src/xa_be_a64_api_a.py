@@ -1891,8 +1891,9 @@ def xa_air_ipa_mark_sv_nomv(funcs):
     if (nth(2, sd) is None):
         return funcs
     else:
-        ok_m = xa_air_ipa_svnm_fixpoint(nth(2, sd), nth(0, sd), nth(1, sd), nth(1, sc), nth(2, sc), True)
         a64_m = xa_air_ipa_svnm_fixpoint(nth(2, sd), nth(0, sd), nth(1, sd), nth(1, sc), nth(2, sc), None)
+        ok0 = xa_air_ipa_svnm_fixpoint(nth(2, sd), nth(0, sd), nth(1, sd), nth(1, sc), nth(2, sc), True)
+        ok_m = xa_air_ipa_svnm_x64_clean(funcs, a64_m, ok0)
         if (al_num_eq(al_len(ok_m), 0) and al_num_eq(al_len(a64_m), 0)):
             return funcs
         else:

@@ -1016,7 +1016,15 @@ fn xa_acr_upb_accept_table_routines() -> Val {
             vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("let"),
-                vec![vec![sym("tail"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("a")], 48]]],
+                vec![
+                    vec![sym("head"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("a")], 40]],
+                    vec![sym("tail"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("a")], 48]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym(">="), vec![sym("-"), sym("tail"), sym("head")], 65536],
+                    vec![sym("progn"), vec![sym("sys-void"), sym("close"), sym("fd")], vec![sym("ret")]]
+                ],
                 vec![
                     sym("store"),
                     sym("i32"),
@@ -1686,7 +1694,7 @@ fn xa_acr_upb_accept_cqe_routines() -> Val {
                             vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 272, 1],
                             vec![
                                 sym("if"),
-                                vec![sym("u>="), sym("res"), 65536],
+                                vec![sym("u>="), sym("res"), 1048576],
                                 vec![sym("sys-void"), sym("close"), sym("res")],
                                 vec![
                                     sym("set!"),
@@ -1843,7 +1851,7 @@ fn xa_acr_upb_accept_actor_routines() -> Val {
                                 sym("i64"),
                                 vec![
                                     sym("i64->ptr"),
-                                    vec![sym("+"), sym("tbl"), vec![sym("shl"), vec![sym("and"), sym("h"), 4095], 6]]
+                                    vec![sym("+"), sym("tbl"), vec![sym("shl"), vec![sym("and"), sym("h"), 1048575], 6]]
                                 ],
                                 24
                             ],
@@ -1979,7 +1987,7 @@ fn xa_acr_upb_accept_actor_routines() -> Val {
                     vec![
                         sym("slot"),
                         sym("i64"),
-                        vec![sym("+"), sym("tbl"), vec![sym("shl"), vec![sym("and"), sym("h"), 4095], 6]]
+                        vec![sym("+"), sym("tbl"), vec![sym("shl"), vec![sym("and"), sym("h"), 1048575], 6]]
                     ]
                 ],
                 vec![
@@ -2291,7 +2299,7 @@ fn xa_acr_upb_accept_actor_routines() -> Val {
                         sym("if"),
                         vec![
                             sym("and"),
-                            vec![sym("u<"), sym("fd"), 65536],
+                            vec![sym("u<"), sym("fd"), 1048576],
                             vec![sym("=="), vec![sym("call"), "rt_acr_tcp_fd_live_p", sym("h")], 1]
                         ],
                         vec![
@@ -2356,7 +2364,7 @@ fn xa_acr_upb_accept_actor_routines() -> Val {
                     vec![
                         sym("ep"),
                         sym("i64"),
-                        vec![sym("+"), sym("tbl"), vec![sym("shl"), vec![sym("and"), sym("h"), 4095], 6]]
+                        vec![sym("+"), sym("tbl"), vec![sym("shl"), vec![sym("and"), sym("h"), 1048575], 6]]
                     ],
                     vec![sym("out"), sym("i64"), -1]
                 ],
@@ -4344,7 +4352,7 @@ fn xa_acr_upb_op_routines() -> Val {
                                     sym("i64"),
                                     vec![
                                         sym("i64->ptr"),
-                                        vec![sym("+"), sym("tbl"), vec![sym("shl"), vec![sym("and"), sym("th"), 4095], 6]]
+                                        vec![sym("+"), sym("tbl"), vec![sym("shl"), vec![sym("and"), sym("th"), 1048575], 6]]
                                     ],
                                     24
                                 ],
@@ -4701,7 +4709,7 @@ fn xa_acr_upb_read_routines() -> Val {
                         vec![
                             sym("+"),
                             vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                            vec![sym("shl"), vec![sym("and"), sym("th"), 4095], 6]
+                            vec![sym("shl"), vec![sym("and"), sym("th"), 1048575], 6]
                         ]
                     ]
                 ],
@@ -4712,7 +4720,7 @@ fn xa_acr_upb_read_routines() -> Val {
                         vec![sym("=="), sym("rc"), -2000],
                         vec![
                             sym("!="),
-                            vec![sym("and"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("tslot")], 8], 131072],
+                            vec![sym("and"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("tslot")], 8], 2097152],
                             0
                         ]
                     ],
@@ -4774,7 +4782,7 @@ fn xa_acr_upb_read_routines() -> Val {
                                     vec![
                                         sym("+"),
                                         vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                                        vec![sym("shl"), vec![sym("and"), sym("th"), 4095], 6]
+                                        vec![sym("shl"), vec![sym("and"), sym("th"), 1048575], 6]
                                     ]
                                 ]
                             ],
@@ -4957,12 +4965,22 @@ fn xa_acr_upb_spill_routines() -> Val {
             None,
             vec![sym("attrs"), sym("noguard")],
             vec![
-                sym("let"),
+                sym("let*"),
                 vec![
                     vec![
                         sym("tbl"),
                         sym("i64"),
                         vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_tbl"]], 0]
+                    ],
+                    vec![
+                        sym("hi0"),
+                        sym("i64"),
+                        vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_hi"]], 0]
+                    ],
+                    vec![
+                        sym("hi"),
+                        sym("i64"),
+                        vec![sym("if"), vec![sym("u>"), sym("hi0"), 1048576], 1048576, sym("hi0")]
                     ],
                     vec![sym("i"), sym("i64"), 0]
                 ],
@@ -4977,7 +4995,7 @@ fn xa_acr_upb_spill_routines() -> Val {
                 ],
                 vec![
                     sym("while"),
-                    vec![sym("<"), sym("i"), 4096],
+                    vec![sym("<"), sym("i"), sym("hi")],
                     vec![
                         sym("let*"),
                         vec![
@@ -4987,14 +5005,14 @@ fn xa_acr_upb_spill_routines() -> Val {
                                 sym("i64"),
                                 vec![
                                     sym("-"),
-                                    vec![sym("and"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 8], 131071],
+                                    vec![sym("and"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 8], 2097151],
                                     1
                                 ]
                             ]
                         ],
                         vec![
                             sym("if"),
-                            vec![sym(">="), sym("fd"), 0],
+                            vec![sym("and"), vec![sym(">="), sym("fd"), 0], vec![sym("u<"), sym("fd"), 65536]],
                             vec![
                                 sym("let"),
                                 vec![vec![sym("e"), sym("i64"), vec![sym("call"), "rt_acr_upb_ent", sym("r"), sym("fd")]]],
@@ -5109,7 +5127,7 @@ fn xa_acr_upb_spill_routines() -> Val {
                         sym("or"),
                         vec![
                             sym("!="),
-                            vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 8], 131071],
+                            vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 8], 2097151],
                             vec![sym("+"), sym("fd"), 1]
                         ],
                         vec![sym("!="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ep")], 24], 1]
@@ -5245,7 +5263,7 @@ fn xa_acr_upb_spill_routines() -> Val {
                         vec![
                             sym("+"),
                             vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                            vec![sym("shl"), vec![sym("and"), sym("th"), 4095], 6]
+                            vec![sym("shl"), vec![sym("and"), sym("th"), 1048575], 6]
                         ]
                     ]
                 ],
@@ -5563,7 +5581,7 @@ fn xa_acr_upb_splice_routines() -> Val {
                         vec![
                             sym("+"),
                             vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                            vec![sym("shl"), vec![sym("and"), sym("sh"), 4095], 6]
+                            vec![sym("shl"), vec![sym("and"), sym("sh"), 1048575], 6]
                         ]
                     ],
                     vec![sym("tot"), sym("i64"), 0]
@@ -6515,7 +6533,7 @@ fn xa_acr_upb_send_routines() -> Val {
                         vec![
                             sym("+"),
                             vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                            vec![sym("shl"), vec![sym("and"), sym("th"), 4095], 6]
+                            vec![sym("shl"), vec![sym("and"), sym("th"), 1048575], 6]
                         ]
                     ],
                     vec![
@@ -6748,7 +6766,7 @@ fn xa_acr_upb_send_routines() -> Val {
                         vec![
                             sym("+"),
                             vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                            vec![sym("shl"), vec![sym("and"), sym("th"), 4095], 6]
+                            vec![sym("shl"), vec![sym("and"), sym("th"), 1048575], 6]
                         ]
                     ]
                 ],
@@ -6760,6 +6778,7 @@ fn xa_acr_upb_send_routines() -> Val {
                         vec![sym("=="), sym("tmo_ms"), 0],
                         vec![sym("=="), sym("slen"), 0],
                         vec![sym(">"), sym("slen"), 1048576],
+                        vec![sym("u>="), sym("fd"), 65536],
                         vec![sym("!="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("tslot")], 24], 1]
                     ],
                     vec![sym("ret"), vec![sym("fix-word"), -8]]
@@ -7105,7 +7124,7 @@ fn xa_acr_upb_zc_write_routines() -> Val {
                         vec![
                             sym("+"),
                             vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                            vec![sym("shl"), vec![sym("and"), sym("th"), 4095], 6]
+                            vec![sym("shl"), vec![sym("and"), sym("th"), 1048575], 6]
                         ]
                     ]
                 ],
@@ -8379,7 +8398,7 @@ fn xa_acr_upb_udp_spill_routines() -> Val {
                         vec![
                             sym("+"),
                             vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                            vec![sym("shl"), vec![sym("and"), sym("th"), 4095], 6]
+                            vec![sym("shl"), vec![sym("and"), sym("th"), 1048575], 6]
                         ]
                     ]
                 ],

@@ -836,7 +836,15 @@ private fun xaAcrUpbAcceptTableRoutines(): Any? {
             listOf("attrs", "noguard"),
             listOf(
                 "let",
-                listOf(listOf("tail", "i64", listOf("load", "i64", listOf("i64->ptr", "a"), 48L))),
+                listOf(
+                    listOf("head", "i64", listOf("load", "i64", listOf("i64->ptr", "a"), 40L)),
+                    listOf("tail", "i64", listOf("load", "i64", listOf("i64->ptr", "a"), 48L))
+                ),
+                listOf(
+                    "if",
+                    listOf(">=", listOf("-", "tail", "head"), 65536L),
+                    listOf("progn", listOf("sys-void", "close", "fd"), listOf("ret"))
+                ),
                 listOf(
                     "store",
                     "i32",
@@ -1449,7 +1457,7 @@ private fun xaAcrUpbAcceptCqeRoutines(): Any? {
                             listOf("store", "i64", listOf("i64->ptr", "r"), 272L, 1L),
                             listOf(
                                 "if",
-                                listOf("u>=", "res", 65536L),
+                                listOf("u>=", "res", 1048576L),
                                 listOf("sys-void", "close", "res"),
                                 listOf(
                                     "set!",
@@ -1587,7 +1595,7 @@ private fun xaAcrUpbAcceptActorRoutines(): Any? {
                             listOf(
                                 "load",
                                 "i64",
-                                listOf("i64->ptr", listOf("+", "tbl", listOf("shl", listOf("and", "h", 4095L), 6L))),
+                                listOf("i64->ptr", listOf("+", "tbl", listOf("shl", listOf("and", "h", 1048575L), 6L))),
                                 24L
                             ),
                             0L
@@ -1695,7 +1703,7 @@ private fun xaAcrUpbAcceptActorRoutines(): Any? {
                         "i64",
                         listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_tbl")), 0L)
                     ),
-                    listOf("slot", "i64", listOf("+", "tbl", listOf("shl", listOf("and", "h", 4095L), 6L)))
+                    listOf("slot", "i64", listOf("+", "tbl", listOf("shl", listOf("and", "h", 1048575L), 6L)))
                 ),
                 listOf(
                     "while",
@@ -1963,7 +1971,7 @@ private fun xaAcrUpbAcceptActorRoutines(): Any? {
                         "if",
                         listOf(
                             "and",
-                            listOf("u<", "fd", 65536L),
+                            listOf("u<", "fd", 1048576L),
                             listOf("==", listOf("call", "rt_acr_tcp_fd_live_p", "h"), 1L)
                         ),
                         listOf(
@@ -2021,7 +2029,7 @@ private fun xaAcrUpbAcceptActorRoutines(): Any? {
                         "i64",
                         listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_tbl")), 0L)
                     ),
-                    listOf("ep", "i64", listOf("+", "tbl", listOf("shl", listOf("and", "h", 4095L), 6L))),
+                    listOf("ep", "i64", listOf("+", "tbl", listOf("shl", listOf("and", "h", 1048575L), 6L))),
                     listOf("out", "i64", -1L)
                 ),
                 listOf(
@@ -4099,7 +4107,7 @@ private fun xaAcrUpbOpRoutines(): Any? {
                                 listOf(
                                     "load",
                                     "i64",
-                                    listOf("i64->ptr", listOf("+", "tbl", listOf("shl", listOf("and", "th", 4095L), 6L))),
+                                    listOf("i64->ptr", listOf("+", "tbl", listOf("shl", listOf("and", "th", 1048575L), 6L))),
                                     24L
                                 ),
                                 1L
@@ -4415,7 +4423,7 @@ private fun xaAcrUpbReadRoutines(): Any? {
                         listOf(
                             "+",
                             listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_tbl")), 0L),
-                            listOf("shl", listOf("and", "th", 4095L), 6L)
+                            listOf("shl", listOf("and", "th", 1048575L), 6L)
                         )
                     )
                 ),
@@ -4426,7 +4434,7 @@ private fun xaAcrUpbReadRoutines(): Any? {
                         listOf("==", "rc", -2000L),
                         listOf(
                             "!=",
-                            listOf("and", listOf("load-acq", "i64", listOf("i64->ptr", "tslot"), 8L), 131072L),
+                            listOf("and", listOf("load-acq", "i64", listOf("i64->ptr", "tslot"), 8L), 2097152L),
                             0L
                         )
                     ),
@@ -4478,7 +4486,7 @@ private fun xaAcrUpbReadRoutines(): Any? {
                                     listOf(
                                         "+",
                                         listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_tbl")), 0L),
-                                        listOf("shl", listOf("and", "th", 4095L), 6L)
+                                        listOf("shl", listOf("and", "th", 1048575L), 6L)
                                     )
                                 )
                             ),
@@ -4608,13 +4616,19 @@ private fun xaAcrUpbSpillRoutines(): Any? {
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "let",
+                "let*",
                 listOf(
                     listOf(
                         "tbl",
                         "i64",
                         listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_tbl")), 0L)
                     ),
+                    listOf(
+                        "hi0",
+                        "i64",
+                        listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_hi")), 0L)
+                    ),
+                    listOf("hi", "i64", listOf("if", listOf("u>", "hi0", 1048576L), 1048576L, "hi0")),
                     listOf("i", "i64", 0L)
                 ),
                 listOf(
@@ -4628,7 +4642,7 @@ private fun xaAcrUpbSpillRoutines(): Any? {
                 ),
                 listOf(
                     "while",
-                    listOf("<", "i", 4096L),
+                    listOf("<", "i", "hi"),
                     listOf(
                         "let*",
                         listOf(
@@ -4636,12 +4650,16 @@ private fun xaAcrUpbSpillRoutines(): Any? {
                             listOf(
                                 "fd",
                                 "i64",
-                                listOf("-", listOf("and", listOf("load-acq", "i64", listOf("i64->ptr", "ep"), 8L), 131071L), 1L)
+                                listOf(
+                                    "-",
+                                    listOf("and", listOf("load-acq", "i64", listOf("i64->ptr", "ep"), 8L), 2097151L),
+                                    1L
+                                )
                             )
                         ),
                         listOf(
                             "if",
-                            listOf(">=", "fd", 0L),
+                            listOf("and", listOf(">=", "fd", 0L), listOf("u<", "fd", 65536L)),
                             listOf(
                                 "let",
                                 listOf(listOf("e", "i64", listOf("call", "rt_acr_upb_ent", "r", "fd"))),
@@ -4729,7 +4747,7 @@ private fun xaAcrUpbSpillRoutines(): Any? {
                         "or",
                         listOf(
                             "!=",
-                            listOf("and", listOf("load", "i64", listOf("i64->ptr", "ep"), 8L), 131071L),
+                            listOf("and", listOf("load", "i64", listOf("i64->ptr", "ep"), 8L), 2097151L),
                             listOf("+", "fd", 1L)
                         ),
                         listOf("!=", listOf("load", "i64", listOf("i64->ptr", "ep"), 24L), 1L)
@@ -4836,7 +4854,7 @@ private fun xaAcrUpbSpillRoutines(): Any? {
                         listOf(
                             "+",
                             listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_tbl")), 0L),
-                            listOf("shl", listOf("and", "th", 4095L), 6L)
+                            listOf("shl", listOf("and", "th", 1048575L), 6L)
                         )
                     )
                 ),
@@ -5119,7 +5137,7 @@ private fun xaAcrUpbSpliceRoutines(): Any? {
                         listOf(
                             "+",
                             listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_tbl")), 0L),
-                            listOf("shl", listOf("and", "sh", 4095L), 6L)
+                            listOf("shl", listOf("and", "sh", 1048575L), 6L)
                         )
                     ),
                     listOf("tot", "i64", 0L)
@@ -5863,7 +5881,7 @@ private fun xaAcrUpbSendRoutines(): Any? {
                         listOf(
                             "+",
                             listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_tbl")), 0L),
-                            listOf("shl", listOf("and", "th", 4095L), 6L)
+                            listOf("shl", listOf("and", "th", 1048575L), 6L)
                         )
                     ),
                     listOf(
@@ -6031,7 +6049,7 @@ private fun xaAcrUpbSendRoutines(): Any? {
                         listOf(
                             "+",
                             listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_tbl")), 0L),
-                            listOf("shl", listOf("and", "th", 4095L), 6L)
+                            listOf("shl", listOf("and", "th", 1048575L), 6L)
                         )
                     )
                 ),
@@ -6043,6 +6061,7 @@ private fun xaAcrUpbSendRoutines(): Any? {
                         listOf("==", "tmo_ms", 0L),
                         listOf("==", "slen", 0L),
                         listOf(">", "slen", 1048576L),
+                        listOf("u>=", "fd", 65536L),
                         listOf("!=", listOf("load", "i64", listOf("i64->ptr", "tslot"), 24L), 1L)
                     ),
                     listOf("ret", listOf("fix-word", -8L))
@@ -6337,7 +6356,7 @@ private fun xaAcrUpbZcWriteRoutines(): Any? {
                         listOf(
                             "+",
                             listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_tbl")), 0L),
-                            listOf("shl", listOf("and", "th", 4095L), 6L)
+                            listOf("shl", listOf("and", "th", 1048575L), 6L)
                         )
                     )
                 ),
@@ -7462,7 +7481,7 @@ private fun xaAcrUpbUdpSpillRoutines(): Any? {
                         listOf(
                             "+",
                             listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_tbl")), 0L),
-                            listOf("shl", listOf("and", "th", 4095L), 6L)
+                            listOf("shl", listOf("and", "th", 1048575L), 6L)
                         )
                     )
                 ),

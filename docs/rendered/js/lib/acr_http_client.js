@@ -155,7 +155,7 @@ function acr_http_client__readHttpResponseCap(fd, buf, method, timeoutMs, rem1xx
       if ((headers0 === null)) {
         return cons(null, null);
       } else if (al_truthy(isInterim)) {
-        if ((rem1xx <= 0n)) {
+        if ((al_truthy(hasTe) || al_truthy(hasCl) || (rem1xx <= 0n))) {
           return cons(null, null);
         } else {
           return acr_http_client__readHttpResponseCap(fd, rest0, method, timeoutMs, al_wrap((rem1xx - 1n)), maxBody);
@@ -310,7 +310,7 @@ function acr_http_client__tlsReadHttpResponseCap(conn, buf, method, timeoutMs, r
       if ((headers0 === null)) {
         return [sym("err"), null, "", c1];
       } else if (al_truthy(isInterim)) {
-        if ((rem1xx <= 0n)) {
+        if ((al_truthy(hasTe) || al_truthy(hasCl) || (rem1xx <= 0n))) {
           return [sym("err"), null, "", c1];
         } else {
           return acr_http_client__tlsReadHttpResponseCap(c1, rest0, method, timeoutMs, al_wrap((rem1xx - 1n)), maxBody);
@@ -758,7 +758,9 @@ function acr_http_client__respExLoop(s, buf, method, dl, maxHead, maxBody, used,
     } else if ((st === 101n)) {
       return acr_http_client__makeHttpreadex(sym("protocol"), "switching-protocols", null, "", s1);
     } else if (((st >= 100n) && (st < 200n))) {
-      if ((n >= 8n)) {
+      if ((hm.has("transfer-encoding") || hm.has("content-length"))) {
+        return acr_http_client__makeHttpreadex(sym("protocol"), "framing header in interim response", null, "", s1);
+      } else if ((n >= 8n)) {
         return acr_http_client__makeHttpreadex(sym("head-too-large"), "too many interim heads", null, "", s1);
       } else {
         return acr_http_client__respExLoop(s1, dlresRest(hr), method, dl, maxHead, maxBody, al_wrap((used + al_wrap((al_len(blk) + 4n)))), al_wrap((n + 1n)));

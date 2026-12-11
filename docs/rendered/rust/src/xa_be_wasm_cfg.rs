@@ -2574,17 +2574,31 @@ pub fn xa_be_wasm_mchk_plan(blks: Val, infos: Val, nb: Val, scfg: Val, ng: Val, 
     let sp2 = (if ((nth(2, lh_r)).len() > 0) { map_put(sp1, "lhoist", nth(2, lh_r)) } else { sp1 });
     let sp3 = (if ((nth(3, lh_r)).len() > 0) { map_put(sp2, "ghoist", nth(3, lh_r)) } else { sp2 });
     let sp4 = (if (vlh.len() > 0) { map_put(sp3, "vlh", vlh) } else { sp3 });
-    cons(head(res), sp4)
+    let sp5 = (if (aff.len() > 0) { map_put(sp4, "aff", aff) } else { sp4 });
+    cons(head(res), sp5)
 }
 
 /// True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 pub fn xa_be_wasm_inline_mem_p(bi: Val, fx: Val, mc: Val) -> Val {
     if (!(al_truthy(&(xa_be_wasm_o(mc, "compact"))))) {
         if (!al_truthy(&(fx.get("rt-p")))) {
-            {
-                let ilb = fx.get("in-loop-blks");
-                ((!ilb.is_none()) && (!ilb.get(bi).is_none()))
-            }
+            al_or(
+                {
+                    let ilb = fx.get("in-loop-blks");
+                    ((!ilb.is_none()) && (!ilb.get(bi).is_none()))
+                },
+                || if al_truthy(&(fx.get("use-tlim8"))) {
+                    {
+                        let scfg = fx.get("scfg");
+                        (
+                            (!scfg.is_none()) &&
+                            (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(nth(0, scfg), bi)), "cold")))))
+                        )
+                    }
+                } else {
+                    None
+                }
+            )
         } else {
             None
         }
@@ -2718,12 +2732,37 @@ fn xa_be_wasm_unchecked_moff(k: Val) -> Val {
 }
 
 /// Push an already-proven-safe i32 indexed address `(wrap(base) + wrap(idx)*scale)` (+ k when outside 0..4096).
+/// Reuses preheader-hoisted `i32` base/IV locals from `b32-map` when available to avoid redundant `i32.wrap_i64` ops.
 // local
 fn xa_be_wasm_unchecked_addrx(base: Val, idx: Val, scale: Val, k: Val, fx: Val, mc: Val, acc: Val) -> Val {
-    let r0 = xa_be_wasm_op(base, 126, None, fx, mc, acc);
-    let a0 = xa_obj_wasm_op(167, head(r0));
-    let r1 = xa_be_wasm_op(idx, 126, None, fx, tail(r0), a0);
-    let a1 = xa_obj_wasm_op(167, head(r1));
+    let bm = fx.get("b32-map");
+    let bl = if ((!bm.is_none()) && al_eq(xa_air_v_op_tag(base), sym("var"))) {
+        bm.get(xa_air_v_op_arg1(base).to_string())
+    } else {
+        None
+    };
+    let r0 = if (!bl.is_none()) {
+        cons(xa_obj_wasm_local_get(bl, acc), mc)
+    } else {
+        {
+            let rb = xa_be_wasm_op(base, 126, None, fx, mc, acc);
+            cons(xa_obj_wasm_op(167, head(rb)), tail(rb))
+        }
+    };
+    let il = if ((!bm.is_none()) && al_eq(xa_air_v_op_tag(idx), sym("var"))) {
+        bm.get(xa_air_v_op_arg1(idx).to_string())
+    } else {
+        None
+    };
+    let r1 = if (!il.is_none()) {
+        cons(xa_obj_wasm_local_get(il, head(r0)), tail(r0))
+    } else {
+        {
+            let ri = xa_be_wasm_op(idx, 126, None, fx, tail(r0), head(r0));
+            cons(xa_obj_wasm_op(167, head(ri)), tail(ri))
+        }
+    };
+    let a1 = head(r1);
     let sk = (if al_eq(xa_air_v_op_tag(scale), sym("imm-i")) { xa_air_v_op_arg1(scale) } else { 0 });
     let a2 = (if (sk == 1) { a1 } else { (if (sk == 2) { xa_obj_wasm_op(116, xa_obj_wasm_i32_const(1, a1)) } else { (if (sk == 4) { xa_obj_wasm_op(116, xa_obj_wasm_i32_const(2, a1)) } else { (if (sk == 8) { xa_obj_wasm_op(116, xa_obj_wasm_i32_const(3, a1)) } else { xa_obj_wasm_op(108, xa_obj_wasm_i32_const(sk, a1)) }) }) }) });
     let a3 = xa_obj_wasm_op(106, a2);

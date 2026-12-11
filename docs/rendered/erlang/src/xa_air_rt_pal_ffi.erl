@@ -616,7 +616,11 @@ xa_air_rt_pal_ffi_bytes_and_strings() ->
                         [
                             progn,
                             [store, i64, pp, ['-', totb, 8], 0],
-                            [memcpy, ['i64->ptr', ['+', raw, 16]], ['i64->ptr', p], n]
+                            [
+                                impl,
+                                [aarch64, [call, "rt_ffi_memcpy_raw", ['+', raw, 16], p, n]],
+                                [portable, [memcpy, ['i64->ptr', ['+', raw, 16]], ['i64->ptr', p], n]]
+                            ]
                         ]
                     ],
                     [ret, ['i64->val', ['or', raw, 5]]]
@@ -780,7 +784,15 @@ xa_air_rt_pal_ffi_bytes_and_strings() ->
                 [
                     'let*',
                     [[s, val, [call, "rt_str_alloc", n]], [dst, i64, ['+', ['-', ['val->i64', s], 2], 16]]],
-                    ['if', ['>', n, 0], [memcpy, ['i64->ptr', dst], ['i64->ptr', p], n]],
+                    [
+                        'if',
+                        ['>', n, 0],
+                        [
+                            impl,
+                            [aarch64, [call, "rt_ffi_memcpy_raw", dst, p, n]],
+                            [portable, [memcpy, ['i64->ptr', dst], ['i64->ptr', p], n]]
+                        ]
+                    ],
                     [ret, s]
                 ]
             ]
@@ -1564,7 +1576,15 @@ xa_air_rt_pal_ffi_f64_vectors() ->
                     ],
                     [store, i64, pp, 0, ['or', [shl, totb, 8], 56]],
                     [store, i64, pp, 8, n],
-                    ['if', ['>', n, 0], [memcpy, ['i64->ptr', ['+', raw, 16]], ['i64->ptr', p], [shl, n, 3]]],
+                    [
+                        'if',
+                        ['>', n, 0],
+                        [
+                            impl,
+                            [aarch64, [call, "rt_ffi_memcpy_raw", ['+', raw, 16], p, [shl, n, 3]]],
+                            [portable, [memcpy, ['i64->ptr', ['+', raw, 16]], ['i64->ptr', p], [shl, n, 3]]]
+                        ]
+                    ],
                     [ret, ['i64->val', ['or', raw, 5]]]
                 ]
             ]
@@ -1674,7 +1694,11 @@ xa_air_rt_pal_ffi_f64_vectors() ->
                             [
                                 progn,
                                 [call, "rt_ffi_ptr_add_raw", p, [shl, n, 3]],
-                                [memcpy, ['i64->ptr', ['+', ov, 16]], ['i64->ptr', p], [shl, n, 3]]
+                                [
+                                    impl,
+                                    [aarch64, [call, "rt_ffi_memcpy_raw", ['+', ov, 16], p, [shl, n, 3]]],
+                                    [portable, [memcpy, ['i64->ptr', ['+', ov, 16]], ['i64->ptr', p], [shl, n, 3]]]
+                                ]
                             ]
                         ],
                         [ret, dstv]
@@ -1720,7 +1744,11 @@ xa_air_rt_pal_ffi_f64_vectors() ->
                                 [
                                     progn,
                                     [call, "rt_ffi_ptr_add_raw", p, [shl, n, 3]],
-                                    [memcpy, ['i64->ptr', p], ['i64->ptr', ['+', ov, 16]], [shl, n, 3]]
+                                    [
+                                        impl,
+                                        [aarch64, [call, "rt_ffi_memcpy_raw", p, ['+', ov, 16], [shl, n, 3]]],
+                                        [portable, [memcpy, ['i64->ptr', p], ['i64->ptr', ['+', ov, 16]], [shl, n, 3]]]
+                                    ]
                                 ]
                             ],
                             [tailcall, "rt_ffi_i64_to_val", n]
@@ -1766,7 +1794,15 @@ xa_air_rt_pal_ffi_i64_vectors() ->
                     ],
                     [store, i64, pp, 0, ['or', [shl, totb, 8], 136]],
                     [store, i64, pp, 8, n],
-                    ['if', ['>', n, 0], [memcpy, ['i64->ptr', ['+', raw, 16]], ['i64->ptr', p], [shl, n, 3]]],
+                    [
+                        'if',
+                        ['>', n, 0],
+                        [
+                            impl,
+                            [aarch64, [call, "rt_ffi_memcpy_raw", ['+', raw, 16], p, [shl, n, 3]]],
+                            [portable, [memcpy, ['i64->ptr', ['+', raw, 16]], ['i64->ptr', p], [shl, n, 3]]]
+                        ]
+                    ],
                     [ret, ['i64->val', ['or', raw, 5]]]
                 ]
             ]
@@ -1809,7 +1845,11 @@ xa_air_rt_pal_ffi_i64_vectors() ->
                                 [
                                     progn,
                                     [call, "rt_ffi_ptr_add_raw", p, [shl, n, 3]],
-                                    [memcpy, ['i64->ptr', p], ['i64->ptr', ['+', ov, 16]], [shl, n, 3]]
+                                    [
+                                        impl,
+                                        [aarch64, [call, "rt_ffi_memcpy_raw", p, ['+', ov, 16], [shl, n, 3]]],
+                                        [portable, [memcpy, ['i64->ptr', p], ['i64->ptr', ['+', ov, 16]], [shl, n, 3]]]
+                                    ]
                                 ]
                             ],
                             [tailcall, "rt_ffi_i64_to_val", n]
@@ -5694,7 +5734,59 @@ xa_air_rt_pal_ffi_scan_routines() ->
                 [
                     'if',
                     ['u>', n, 64],
-                    [progn, [memcpy, ['i64->ptr', d], ['i64->ptr', s], n], [ret, ['fix-word', [shl, n, 3]]]]
+                    [
+                        impl,
+                        [
+                            aarch64,
+                            [
+                                'let',
+                                [[dp, i64, d], [sp, i64, s], ['rem', i64, n]],
+                                [
+                                    while,
+                                    ['u>=', 'rem', 64],
+                                    [
+                                        'let*',
+                                        [
+                                            [sv, ptr, ['i64->ptr', sp]],
+                                            [dv, ptr, ['i64->ptr', dp]],
+                                            [v0, [vec, i8, 16], [vload, [vec, i8, 16], sv, 0]],
+                                            [v1, [vec, i8, 16], [vload, [vec, i8, 16], sv, 16]],
+                                            [v2, [vec, i8, 16], [vload, [vec, i8, 16], sv, 32]],
+                                            [v3, [vec, i8, 16], [vload, [vec, i8, 16], sv, 48]]
+                                        ],
+                                        [vstore, [vec, i8, 16], dv, 0, v0],
+                                        [vstore, [vec, i8, 16], dv, 16, v1],
+                                        [vstore, [vec, i8, 16], dv, 32, v2],
+                                        [vstore, [vec, i8, 16], dv, 48, v3],
+                                        ['set!', sp, ['+', sp, 64]],
+                                        ['set!', dp, ['+', dp, 64]],
+                                        ['set!', 'rem', ['-', 'rem', 64]]
+                                    ]
+                                ],
+                                [
+                                    'if',
+                                    ['>', 'rem', 0],
+                                    [
+                                        'let*',
+                                        [
+                                            [sv, ptr, ['i64->ptr', ['-', ['+', s, n], 64]]],
+                                            [dv, ptr, ['i64->ptr', ['-', ['+', d, n], 64]]],
+                                            [v0, [vec, i8, 16], [vload, [vec, i8, 16], sv, 0]],
+                                            [v1, [vec, i8, 16], [vload, [vec, i8, 16], sv, 16]],
+                                            [v2, [vec, i8, 16], [vload, [vec, i8, 16], sv, 32]],
+                                            [v3, [vec, i8, 16], [vload, [vec, i8, 16], sv, 48]]
+                                        ],
+                                        [vstore, [vec, i8, 16], dv, 0, v0],
+                                        [vstore, [vec, i8, 16], dv, 16, v1],
+                                        [vstore, [vec, i8, 16], dv, 32, v2],
+                                        [vstore, [vec, i8, 16], dv, 48, v3]
+                                    ]
+                                ],
+                                [ret, ['fix-word', [shl, n, 3]]]
+                            ]
+                        ],
+                        [portable, [progn, [memcpy, ['i64->ptr', d], ['i64->ptr', s], n], [ret, ['fix-word', [shl, n, 3]]]]]
+                    ]
                 ],
                 ['if', ['<=', n, 0], [ret, ['fix-word', 0]]],
                 [

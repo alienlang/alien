@@ -640,7 +640,7 @@ private func xarSwPrimVecElem(_ hn: String) -> String {
 
 /// Translate a list of Alien type expressions into Swift type strings.
 func xarSwRenderTypeList(_ tys: Any?, _ kw: Any?, _ env: Any?, _ stbl: Any?, _ tpset: Any?, _ acc: Any?) -> Any? {
-    if tys == nil {
+    if !pairp(tys) {
         return reverse(acc)
     } else {
         return xarSwRenderTypeList(
@@ -1070,7 +1070,7 @@ private func xarSwRenderInfixArg(_ arg: Any?, _ env: Any?, _ stbl: Any?) -> Stri
 
 /// Render a list of infix operands in Swift with precedence-safe parenthesization.
 private func xarSwRenderInfixArgs(_ xs: Any?, _ env: Any?, _ stbl: Any?, _ acc: Any?) -> Any? {
-    if xs == nil {
+    if !pairp(xs) {
         return reverse(acc)
     } else {
         return xarSwRenderInfixArgs(xs.1, env, stbl, (xarSwRenderInfixArg(xs.0, env, stbl), acc))

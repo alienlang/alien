@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 49 fns, 0 structs | 45 effectful]
+// [Alien pure view (ts) | 50 fns, 0 structs | 46 effectful]
 // effects: sys-exec=21
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2060,6 +2060,23 @@ function xafStSpliceLiterals(): unknown {
   );
 }
 
+/** Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace. */
+// local
+/** @caps (!io !fs-ro !try) */
+function xafStIoErrors(): unknown {
+  const [okDir, msgDir] = xafReadSourceSafe("/tmp");
+  const [okMiss, msgMiss] = xafReadSourceSafe("/tmp/xaf_nonexistent_r440_probe.aln");
+  const ok = (
+    al_bool((okDir === null)) &&
+    (
+      al_bool((stringFind(msgDir, "directory", 0n) >= 0n)) &&
+      (al_bool((okMiss === null)) && al_bool((stringFind(msgMiss, "not found", 0n) >= 0n)))
+    )
+  );
+  print(((al_truthy(ok) ? "  [PASS] " : "[FAIL] ") + "io-errors-clean-no-backtrace"));
+  return ok;
+}
+
 /** Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery. */
 /** @caps (!io !fs !exec !try) */
 export function xafRunSelfTest(): unknown {
@@ -2069,6 +2086,7 @@ export function xafRunSelfTest(): unknown {
     xafStCoreReader(),
     xafStIndentCanon(),
     xafStSpliceLiterals(),
+    xafStIoErrors(),
     xafStAtomicGuards(),
     xafStShebangEofStdout(),
     xafStCliDiscoveryModes(),

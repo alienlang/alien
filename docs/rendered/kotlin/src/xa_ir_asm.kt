@@ -1689,8 +1689,9 @@ fun xaRtCrc32cDetectOnto(acc: Any?): Any? {
     )
 }
 
-// Emit `rt_x64_detect_avx2_fma()`: probe CPUID + OSXSAVE + XGETBV(0) + AVX2 for C-hosted `--out-obj`/`--lib` binaries
-// that skip static-ELF `m4b_detect_cpu_features`, storing 1 into `rt_has_avx2_fma` when AVX2+FMA+YMM are active. Keeps rbx.
+// Emit `rt_x64_detect_avx2_fma()`: probe CPUID + OSXSAVE + XGETBV(0) + F16C + AVX2 for C-hosted `--out-obj`/`--lib`
+// binaries that skip static-ELF `m4b_detect_cpu_features`, storing 1 into `rt_has_f16c` and `rt_has_avx2_fma` when
+// active. Preserves rbx.
 fun xaRtX64DetectAvx2Onto(acc: Any?): Any? {
     return xaAsm(
         acc,
@@ -1698,12 +1699,29 @@ fun xaRtX64DetectAvx2Onto(acc: Any?): Any? {
         push(3L),
         movRi(0L, 0L),
         cpuid(),
-        cmpRi(0L, 7L),
+        movRr(8L, 0L),
+        cmpRi(8L, 1L),
         jcc("b", ".Lrt_det_avx2_done"),
         movRi(0L, 1L),
         cpuid(),
-        andRi(1L, 402657280L),
-        cmpRi(1L, 402657280L),
+        movRr(9L, 1L),
+        movRr(10L, 9L),
+        andRi(10L, 939524096L),
+        cmpRi(10L, 939524096L),
+        jcc("ne", ".Lrt_det_chk_avx2"),
+        xorRr(1L, 1L),
+        xgetbv(),
+        andRi(0L, 6L),
+        cmpRi(0L, 6L),
+        jcc("ne", ".Lrt_det_avx2_done"),
+        movRi(0L, 1L),
+        movRipr("rt_has_f16c", 0L),
+        label(".Lrt_det_chk_avx2"),
+        cmpRi(8L, 7L),
+        jcc("b", ".Lrt_det_avx2_done"),
+        movRr(10L, 9L),
+        andRi(10L, 402657280L),
+        cmpRi(10L, 402657280L),
         jcc("ne", ".Lrt_det_avx2_done"),
         xorRr(1L, 1L),
         xgetbv(),

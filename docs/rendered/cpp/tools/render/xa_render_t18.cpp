@@ -636,7 +636,7 @@ template <template <typename...> class V, typename U> inline bool al_is(const U&
   } else {
     const auto f = al_head(forms);
     const auto h = al_if(al_is_pair(f), [&]() { return al_head(f); }, [&]() { return nullptr; });
-    const auto raw = al_if(al_is_pair(f), [&]() { return al_head(al_tail(f)); }, [&]() { return nullptr; });
+    const auto raw = al_if((al_is_pair(f) && al_is_pair(al_tail(f))), [&]() { return al_head(al_tail(f)); }, [&]() { return nullptr; });
     const auto name = [&]() -> AlVal {
       if (al_is_pair(raw) &&
         (!(al_eq(h, al_sym("type")))) &&

@@ -2025,8 +2025,8 @@ fun xctRtSha256Mid(c: XaiCfgMap, name: String, args: List<Any?>, site: String, w
     val (cs0, cfx0) = xctRgReadLoop(c2, i0, 16L, null, true)
     val (cs1, cfx1) = xctRgReadLoop(c2, i1, 16L, null, true)
     val (cs2, cfx2) = xctRgReadLoop(c2, i2, 16L, null, true)
-    val ms = (ms0 != null || (ms1 != null || ms2 != null))
-    val cs = (cs0 != null || (cs1 != null || cs2 != null))
+    val ms = (ms0 != null || ms1 != null || ms2 != null)
+    val cs = (cs0 != null || cs1 != null || cs2 != null)
     return Pair(xctRgPut(
         if (ms != null) xctViol(c2, where + ": secret string length passed to " + name) else c2,
         site,
@@ -2294,9 +2294,19 @@ fun xctRtSslotTls13(c: XaiCfgMap, opn: Boolean, name: String, args: List<Any?>, 
     val sids = xctBaseIds(strA)
     val (ms, _mfx) = xctRgReadMeta(c2, sids)
     val c3 = if (ms != null) xctViol(c2, where + ": secret length passed to " + name) else c2
-    val c4 = xctRgPut(c3, site, null, true, null, "str")
+    val bsite = site + "_b"
+    val c4 = run {
+        if (opn) {
+            val cb = xctRgPut(c3, bsite, true, true, null, "str")
+            val cp = xctRgPut(cb, site, null, true, null, "obj")
+            val fm = ((emptyMap() + (8L to xctMk(true, 0L, 0L, null, true, null, null))) + (16L to xctWithRs(xctPtrAv(bsite, "str"), (emptyMap() + (bsite to true)), null)))
+            xctFldInit(cp, site, fm)
+        } else {
+            xctRgPut(c3, site, null, true, null, "str")
+        }
+    }
     val rs = (emptyMap() + (site to true))
-    val ret = if (opn) xctWithPo(xctMk(null, 0L, 0L, null, null, rs, null), 2L) else xctWithRs(xctPtrAv(site, "str"), rs, null)
+    val ret = if (opn) xctWithPo(xctMk(null, 0L, 0L, null, null, rs, null), 1L) else xctWithRs(xctPtrAv(site, "str"), rs, null)
     return Pair(c4, ret)
 }
 

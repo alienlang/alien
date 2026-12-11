@@ -14,6 +14,8 @@ xa_air_rt_w1f_data() ->
             "adler32-*: non-canonical state (expected a, b in 0..65520)"
         ],
         [data, "rt_d_w1f_bad_adler_len", "string", "adler32-combine: len2 must be non-negative"],
+        [data, "rt_d_w1f_no_hw_media", "string", "ALIEN_NO_HW_MEDIA"],
+        [data, "rt_d_w1f_a64_crc32", "string", "ALIEN_A64_CRC32"],
         [data, "rt_d_w1f_crc32c_tab", "raw", xa_air_rt_w1f_crc_table_bytes()],
         [data, "rt_d_w1f_crc32_ieee_t0", "raw", xa_air_rt_w1f_crc_ieee_t0_bytes()],
         [data, "rt_d_w1f_crc32_ieee_s8", "raw", xa_air_rt_w1f_crc_ieee_s8_bytes()],
@@ -720,11 +722,74 @@ xa_air_rt_w1f_crc32c_raw_routine() ->
         [i64],
         [attrs, noguard],
         [
-            'let',
-            [[f, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_sse42"]], 0]]],
-            ['if', ['==', ['and', f, 3], 0], ['set!', f, [call, "rt_crc32c_hw", 0, 0, -1]]],
-            ['if', ['!=', ['and', f, 1], 0], [tailcall, "rt_crc32c_hw", ['and', seed, 4294967295], base, len]],
-            [tailcall, "rt_crc32c_sw", seed, base, len]
+            impl,
+            [
+                static,
+                [
+                    'let',
+                    [[f, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_sse42"]], 0]]],
+                    ['if', ['==', ['and', f, 3], 0], ['set!', f, [call, "rt_crc32c_hw", 0, 0, -1]]],
+                    ['if', ['!=', ['and', f, 1], 0], [tailcall, "rt_crc32c_hw", ['and', seed, 4294967295], base, len]],
+                    [tailcall, "rt_crc32c_sw", seed, base, len]
+                ]
+            ],
+            [
+                apple,
+                [
+                    'let',
+                    [[f, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_sse42"]], 0]]],
+                    ['if', ['==', ['and', f, 3], 0], ['set!', f, [call, "rt_crc32c_hw", 0, 0, -1]]],
+                    ['if', ['!=', ['and', f, 1], 0], [tailcall, "rt_crc32c_hw", ['and', seed, 4294967295], base, len]],
+                    [tailcall, "rt_crc32c_sw", seed, base, len]
+                ]
+            ],
+            [
+                aarch64,
+                [
+                    'let*',
+                    [[p, ptr, ['i64->ptr', ['sym-addr', "rt_has_sse42"]]], [f, i64, ['load-acq', i64, p, 0]]],
+                    [
+                        'if',
+                        ['==', ['and', f, 3], 0],
+                        [
+                            'let*',
+                            [
+                                [p_ov, i64, ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_w1f_a64_crc32"]], 14]]],
+                                [
+                                    dis,
+                                    i64,
+                                    [
+                                        'if',
+                                        [
+                                            'and',
+                                            ['!=', p_ov, 0],
+                                            ['==', [zext, i64, [load, i8, ['i64->ptr', p_ov], 0]], 48],
+                                            ['==', [zext, i64, [load, i8, ['i64->ptr', p_ov], 1]], 0]
+                                        ],
+                                        1,
+                                        0
+                                    ]
+                                ],
+                                [hw, i64, ['if', ['==', dis, 0], ['call-ext-raw', "getauxval", 0, 16], 0]]
+                            ],
+                            ['set!', f, ['if', ['and', ['==', dis, 0], ['!=', ['and', hw, 128], 0]], 1, 2]],
+                            ['store-rel', i64, p, 0, f]
+                        ]
+                    ],
+                    ['if', ['!=', ['and', f, 1], 0], [tailcall, "rt_crc32c_hw", ['and', seed, 4294967295], base, len]],
+                    [tailcall, "rt_crc32c_sw", seed, base, len]
+                ]
+            ],
+            [
+                portable,
+                [
+                    'let',
+                    [[f, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_sse42"]], 0]]],
+                    ['if', ['==', ['and', f, 3], 0], ['set!', f, [call, "rt_crc32c_hw", 0, 0, -1]]],
+                    ['if', ['!=', ['and', f, 1], 0], [tailcall, "rt_crc32c_hw", ['and', seed, 4294967295], base, len]],
+                    [tailcall, "rt_crc32c_sw", seed, base, len]
+                ]
+            ]
         ]
     ].
 
@@ -939,6 +1004,73 @@ xa_air_rt_w1f_media_hw_flags_routine() ->
                     [[p, ptr, ['i64->ptr', ['sym-addr', "rt_media_hw_flags"]]], [f, i64, ['load-acq', i64, p, 0]]],
                     ['if', ['!=', f, 0], [ret, f]],
                     ['let', [[v, i64, ['if', ['==', ['arch-id'], 1], 7, 1]]], ['store-rel', i64, p, 0, v], [ret, v]]
+                ]
+            ],
+            [
+                static,
+                [
+                    'let*',
+                    [[p, ptr, ['i64->ptr', ['sym-addr', "rt_media_hw_flags"]]], [f, i64, ['load-acq', i64, p, 0]]],
+                    ['if', ['!=', f, 0], [ret, f]],
+                    [
+                        'let',
+                        [[v, i64, [call, "rt_media_hw_probe", [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_envp"]], 0]]]],
+                        ['store-rel', i64, p, 0, v],
+                        [ret, v]
+                    ]
+                ]
+            ],
+            [
+                aarch64,
+                [
+                    'let*',
+                    [[p, ptr, ['i64->ptr', ['sym-addr', "rt_media_hw_flags"]]], [f, i64, ['load-acq', i64, p, 0]]],
+                    ['if', ['!=', f, 0], [ret, f]],
+                    [
+                        'let*',
+                        [[envp, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_envp"]], 0]], [v, i64, 1]],
+                        [
+                            'if',
+                            ['!=', envp, 0],
+                            ['set!', v, [call, "rt_media_hw_probe", envp]],
+                            [
+                                'let*',
+                                [
+                                    [p_no, i64, ['call-ext-raw', "getenv", 0, ['+', ['val->i64', [data, "rt_d_w1f_no_hw_media"]], 14]]],
+                                    [
+                                        dis,
+                                        i64,
+                                        [
+                                            'if',
+                                            [
+                                                'and',
+                                                ['!=', p_no, 0],
+                                                ['==', [zext, i64, [load, i8, ['i64->ptr', p_no], 0]], 49],
+                                                ['==', [zext, i64, [load, i8, ['i64->ptr', p_no], 1]], 0]
+                                            ],
+                                            1,
+                                            0
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    'if',
+                                    ['==', dis, 0],
+                                    [
+                                        'let',
+                                        [[hw, i64, ['call-ext-raw', "getauxval", 0, 16]]],
+                                        [
+                                            'if',
+                                            ['or', ['==', hw, 0], ['!=', ['and', hw, 2], 0]],
+                                            ['set!', v, ['if', ['!=', ['and', hw, 16], 0], 7, 5]]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        ['store-rel', i64, p, 0, v],
+                        [ret, v]
+                    ]
                 ]
             ],
             [

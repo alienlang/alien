@@ -2272,7 +2272,7 @@ private fun xaAcrLibThreadRoutines(): Any? {
                                 listOf("==", "tab", 0L),
                                 listOf(
                                     "progn",
-                                    listOf("set!", "tab", listOf("call", "rt_pal_mmap_anon_raw", 4096L)),
+                                    listOf("set!", "tab", listOf("call", "rt_pal_mmap_anon_raw", 8192L)),
                                     listOf(
                                         "if",
                                         listOf("or", listOf("<=", "tab", 0L), listOf("u>", "tab", -4096L)),
@@ -2283,7 +2283,7 @@ private fun xaAcrLibThreadRoutines(): Any? {
                             ),
                             listOf(
                                 "if",
-                                listOf(">=", "n", 256L),
+                                listOf(">=", "n", 512L),
                                 listOf("progn", listOf("call-void", "rt_spin_unlock", "lk"), listOf("ret", -11L))
                             ),
                             listOf(
@@ -2880,13 +2880,17 @@ private fun xaAcrLibFreeReactorRoutines(): Any? {
                         listOf("and", listOf("+", listOf("shl", "nsh", 7L), 4095L), -4096L)
                     )
                 ),
-                listOf("if", listOf("!=", "fst", 0L), listOf("call-void", "rt_pal_munmap_raw", "fst", 4194304L)),
+                listOf(
+                    "if",
+                    listOf("!=", "fst", 0L),
+                    listOf("call-void", "rt_pal_munmap_raw", "fst", 67108864L)
+                ),
                 listOf(
                     "if",
                     listOf("!=", "rbufs", 0L),
-                    listOf("call-void", "rt_pal_munmap_raw", "rbufs", 12451840L)
+                    listOf("call-void", "rt_pal_munmap_raw", "rbufs", 50200576L)
                 ),
-                listOf("if", listOf("!=", "pins", 0L), listOf("call-void", "rt_pal_munmap_raw", "pins", 4096L)),
+                listOf("if", listOf("!=", "pins", 0L), listOf("call-void", "rt_pal_munmap_raw", "pins", 16384L)),
                 listOf(
                     "let",
                     listOf(listOf("ub", "i64", listOf("sym-addr", "acr_udp_batch_cache")), listOf("us", "i64", 0L)),
@@ -2911,10 +2915,18 @@ private fun xaAcrLibFreeReactorRoutines(): Any? {
                     "if",
                     listOf("!=", "tbl", 0L),
                     listOf(
-                        "progn",
+                        "let*",
+                        listOf(
+                            listOf(
+                                "hi0",
+                                "i64",
+                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_hi")), 0L)
+                            ),
+                            listOf("hi", "i64", listOf("if", listOf("u>", "hi0", 1048576L), 1048576L, "hi0"))
+                        ),
                         listOf(
                             "while",
-                            listOf("<", "i", 4096L),
+                            listOf("<", "i", "hi"),
                             listOf(
                                 "let*",
                                 listOf(
@@ -2922,7 +2934,7 @@ private fun xaAcrLibFreeReactorRoutines(): Any? {
                                     listOf(
                                         "fd1",
                                         "i64",
-                                        listOf("and", listOf("load", "i64", listOf("i64->ptr", "slot"), 8L), 131071L)
+                                        listOf("and", listOf("load", "i64", listOf("i64->ptr", "slot"), 8L), 2097151L)
                                     )
                                 ),
                                 listOf("call-void", "rt_acr_upb_spill_drop", "slot"),
@@ -2930,7 +2942,7 @@ private fun xaAcrLibFreeReactorRoutines(): Any? {
                             ),
                             listOf("set!", "i", listOf("+", "i", 1L))
                         ),
-                        listOf("call-void", "rt_pal_munmap_raw", "tbl", 262144L)
+                        listOf("call-void", "rt_pal_munmap_raw", "tbl", 67108864L)
                     )
                 ),
                 listOf("call-void", "rt_acr_upb_stg_drain"),
@@ -2966,6 +2978,7 @@ private fun xaAcrLibFreeReactorRoutines(): Any? {
                 ),
                 listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_reactor_fdst")), 0L, 0L),
                 listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_tbl")), 0L, 0L),
+                listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_hi")), 0L, 0L),
                 listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_rbufs")), 0L, 0L),
                 listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_pins")), 0L, 0L),
                 listOf(
@@ -3236,7 +3249,7 @@ private fun xaAcrLibFreeSchedRoutines(): Any? {
                             listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_lib_thr_tab")), 0L)
                         )
                     ),
-                    listOf("if", listOf("!=", "tab", 0L), listOf("call-void", "rt_pal_munmap_raw", "tab", 4096L))
+                    listOf("if", listOf("!=", "tab", 0L), listOf("call-void", "rt_pal_munmap_raw", "tab", 8192L))
                 ),
                 listOf("call-void", "rt_acr_msg_pool_drain"),
                 listOf("call-void", "rt_acr_old_pool_drain"),
@@ -3259,6 +3272,7 @@ private fun xaAcrLibGateRoutines(): Any? {
             listOf("call-void", "rt_acr_lib_zero_words", listOf("sym-addr", "acr_cblk_free"), 32L),
             listOf("call-void", "rt_acr_lib_zero_words", listOf("sym-addr", "acr_cblk_batches"), 32L),
             listOf("call-void", "rt_acr_lib_zero_words", listOf("sym-addr", "acr_dimg_hints"), 64L),
+            listOf("call-void", "rt_acr_lib_zero_words", listOf("sym-addr", "acr_sleep_bits"), 32L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_lib_thr_tab")), 0L, 0L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_lib_thr_n")), 0L, 0L),
             listOf("store-rel", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_lib_map_tab")), 0L, 0L),

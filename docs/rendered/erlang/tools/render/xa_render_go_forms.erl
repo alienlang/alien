@@ -444,7 +444,7 @@ end ++ Mstr ++ Pad ++ "}\n")
 %% Render a sequence of Alien body forms into Go statements in either `ret` or `void` mode, wrapping
 %% non-tail binding blocks in `{ ... }` so sequential `let`/`let*` bindings never redeclare Go locals.
 xar_go_render_stmts(Stmts, Mode, Lvl, Env, Stbl, MultiRet, Acc) ->
-    case (Stmts =:= nil orelse Stmts =:= []) of
+    case (not (is_list(Stmts) andalso Stmts =/= [])) of
         true -> bytes_concat(lists:reverse(al_cons(xar_go_emit_pass(Mode, Lvl, MultiRet), Acc)));
         false ->
             Cur = al_car(Stmts),
@@ -1402,7 +1402,7 @@ xar_go_fmt_tparams_use(Tvars) ->
 
 %% Prepare deduplicated exported Go field names, constructor param names, and field types, adding `*` on direct self-recursive fields.
 xar_go_prep_struct_fields(Fields, Env, Stbl, Kw, Slow, Tpset, AccFn, AccPn, AccT, SeenF) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> {values, lists:reverse(AccFn), lists:reverse(AccPn), lists:reverse(AccT)};
         false ->
             {values, Fsym, HasTy, Ty} = xar_split_typed_item(al_car(Fields)),

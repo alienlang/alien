@@ -109,14 +109,19 @@ object AcrRaftStore {
         }
     }
 
-    // Parse a non-negative decimal node ID string, or -1 if malformed.
+    // Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed.
     private fun parseNodeIdLoop(s: String, i: Long, n: Long, acc: Long): Long {
         if (i >= n) {
             return acc
         } else {
             val c = byte(s, i)
             if (c >= 48L && c <= 57L) {
-                return parseNodeIdLoop(s, i + 1L, n, (acc * 10L) + (c - 48L))
+                val d = c - 48L
+                if (acc > 115292150460684697L || (acc == 115292150460684697L && d > 5L)) {
+                    return -1L
+                } else {
+                    return parseNodeIdLoop(s, i + 1L, n, (acc * 10L) + d)
+                }
             } else {
                 return -1L
             }
@@ -630,7 +635,22 @@ object AcrRaftStore {
                     if (mr == null || !(mr[3] == n)) {
                         return null
                     } else {
-                        return ReplayAcc(mr[0], mr[1], mr[2], acc.log, acc.lastIdx)
+                        val nt = mr[0]
+                        val nv = mr[1]
+                        val nvs = mr[2]
+                        val ct = acc.term
+                        val cv = acc.votedFor
+                        when {
+                            nt < ct -> {
+                                return acc
+                            }
+                            nt > ct -> {
+                                return ReplayAcc(nt, nv, nvs, acc.log, acc.lastIdx)
+                            }
+                            else -> {
+                                return ReplayAcc(ct, if (cv == null) nv else cv, nvs, acc.log, acc.lastIdx)
+                            }
+                        }
                     }
                 }
                 typ == 2L -> {

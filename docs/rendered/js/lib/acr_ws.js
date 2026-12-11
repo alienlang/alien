@@ -67,6 +67,8 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // import acr_ws_wire as wire
 
+// import http1_lex as h1x
+
 /**
  * Configuration options for WebSocket servers, upgrades, and clients.
  * max-frame-bytes caps both single frames and reassembled fragmented messages (default 4 MiB).
@@ -992,12 +994,16 @@ function acr_ws__parseWsReqLine(line) {
   }
 }
 
-/** Return t if Host header value is non-empty, trimmed, and free of whitespace, CR, LF, or control bytes. */
+/** Return t if Host header value is a non-empty, OWS-trimmed, valid RFC 9110 host[:port]. */
 // local
 /** @param {string} host @returns {boolean} */
 function acr_ws__wsValidHostP(host) {
   const trimmed = wire.trimOws(host);
-  return ((al_len(trimmed) > 0n) ? (al_equal(trimmed, host) ? wire.wireAtomP(trimmed) : null) : null);
+  return (
+    (al_len(trimmed) > 0n)
+      ? (al_equal(trimmed, host) ? h1x.validHostValueP(trimmed) : null)
+      : null
+  );
 }
 
 /**
@@ -1100,7 +1106,7 @@ function acr_ws__acrWsUpgrade(fd, opts) {
   return acr_ws__wsUpgradeImpl(fd, opts, null);
 }
 
-/** Validate HTTP/1.1 101 Switching Protocols response status line. */
+/** Validate HTTP/1.1 101 Switching Protocols response status line, rejecting CTL/DEL bytes in the reason phrase. */
 // local
 /** @param {string} line @returns {boolean} */
 function acr_ws__wsStatus101P(line) {
@@ -1115,7 +1121,15 @@ function acr_ws__wsStatus101P(line) {
         ? al_sub(line, al_wrap((sp1 + 1n)), sp2)
         : al_sub(line, al_wrap((sp1 + 1n)), al_len(line))
     );
-    return (al_equal(ver, "HTTP/1.1") && al_equal(code, "101"));
+    return (
+      al_equal(ver, "HTTP/1.1")
+        ? (
+          al_equal(code, "101")
+            ? ((sp2 < 0n) ? true : h1x.allFieldBytesLoop(line, al_wrap((sp2 + 1n)), al_len(line)))
+            : null
+        )
+        : null
+    );
   }
 }
 

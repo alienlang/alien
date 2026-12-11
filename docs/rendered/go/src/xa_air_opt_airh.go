@@ -1271,7 +1271,8 @@ func xaAirOptHEnrichConsumer(opstr any, args any, attrs any, fm any) any {
 				a0 := alHead(args)
 				f0 := xaAirOptHOpFacts(a0, fm)
 				v := func() any { if alEq(xaAirVOpTag(a0), alSym("var")) { return xaAirVOpArg1(a0) }; return nil }()
-				if alTruthy(xaAirOptHFactsSatisfyP(f0, "pair")) {
+				if (alTruthy(xaAirOptHFactsSatisfyP(f0, "pair")) ||
+					(alTruthy(xaAirOptHFactsSatisfyP(f0, "list")) && alTruthy(xaAirOptHFactsNonNilP(f0)))) {
 					return alCons(xaAirOptAttrsSet(attrs, "k0", "pair"), nil)
 				} else if alTruthy(xaAirOptHFactsNonNilP(f0)) {
 					return alCons(xaAirOptAttrsSet(attrs, "non-nil", true), func() any { if (v == nil) { return nil }; return alCons(v, "pair") }())
@@ -3142,7 +3143,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 				if (nrets > 1) {
 					return 64
 				} else {
-					return 360
+					return 720
 				}
 			} else if (nrets > 1) {
 				return 160
@@ -3183,7 +3184,7 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 			)
 		} else if ((nb >= 2) &&
 			(nrets <= 4) &&
-			alTruthy(func() any { if alTruthy(pureP) { return (nb <= func() any { if (nrets > 1) { return 12 }; return 180 }()) }; return (nb <= func() any { if (nrets > 1) { return 28 }; return 36 }()) }())) {
+			alTruthy(func() any { if alTruthy(pureP) { return (nb <= func() any { if (nrets > 1) { return 12 }; return 360 }()) }; return (nb <= func() any { if (nrets > 1) { return 28 }; return 36 }()) }())) {
 			blk0 := alVecRef(blocks, 0)
 			blkidx := xaAirFnBlkidx(fn)
 			return alAnd(
@@ -5146,16 +5147,20 @@ func xaAirOptHKnownCloLocal(funcs any) any {
 
 // Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 // This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
+// Pass `data-kinds` into `xa-air-ipa-plist-mod` so module-data symbol escapes are respected.
 func xaAirOptHInlineM4bFns(funcs any, dataKinds any) any {
-	return xaAirOptHMvStampFnsDk(
-		xaAirW13bPromoteMod(
-			xaAirIpaRetSroa(
-				xaAirOptHInlineLeafLoopsFns(
-					xaAirIpaSpecFixnum(
-						xaAirOptHInlineLocalFns(
-							xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
-							dataKinds,
+	return xaAirIpaPlistMod(
+		xaAirOptHMvStampFnsDk(
+			xaAirW13bPromoteMod(
+				xaAirIpaRetSroa(
+					xaAirOptHInlineLeafLoopsFns(
+						xaAirIpaSpecFixnum(
+							xaAirOptHInlineLocalFns(
+								xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+								dataKinds,
+							),
 						),
+						dataKinds,
 					),
 					dataKinds,
 				),
@@ -5176,12 +5181,15 @@ func xaAirOptHInlineMod(hmod any) any {
 	} else {
 		funcs := xaAirModFuncs(hmod)
 		dataKinds := alPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), map[any]any{}), alSym("keep-frames"), true)
-		nfuns := xaAirOptHMvStampFnsDk(
-			xaAirW13bPromoteMod(
-				xaAirIpaRetSroa(
-					xaAirOptHInlineLeafLoopsFns(
-						xaAirOptHInlineLocalFns(
-							xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+		nfuns := xaAirIpaPlistMod(
+			xaAirOptHMvStampFnsDk(
+				xaAirW13bPromoteMod(
+					xaAirIpaRetSroa(
+						xaAirOptHInlineLeafLoopsFns(
+							xaAirOptHInlineLocalFns(
+								xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+								dataKinds,
+							),
 							dataKinds,
 						),
 						dataKinds,

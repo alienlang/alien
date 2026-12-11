@@ -1136,7 +1136,7 @@ fun xarCsAddDataFields(vn: Any?, fnames: Any?, acc: Any?): Any? {
 
 // Record generated data constructor, predicate (`V-p`), and field accessor names in the top-level shadow map.
 fun xarCsAddDataVariants(vs: Any?, acc: Any?): Any? {
-    if (vs == null) {
+    if (!pairp(vs)) {
         return acc
     } else {
         val v = vs.first
@@ -1193,7 +1193,7 @@ fun xarCsAddImplMembers(ds: Any?, acc: Any?): Any? {
 
 // Collect all top-level and module-nested definition, macro, struct, data, and `:only`-imported names that shadow builtin aliases.
 fun xarCsCollectTopfnsLoop(forms: Any?, acc: Any?): Any? {
-    if (forms == null) {
+    if (!pairp(forms)) {
         return acc
     } else {
         val f = forms.first

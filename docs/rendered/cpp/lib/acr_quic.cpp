@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 216 fns, 16 structs | 72 effectful]
+// [Alien pure view (cpp) | 217 fns, 16 structs | 72 effectful]
 // effects: spawn=6
 
 #include <any>
@@ -1128,15 +1128,14 @@ struct QConn {
   qcc::Qpath path;
   qcc::Qcids cids;
   std::optional<AlPid<QMsg>> rd;
-  qtx::Qkeyup ku;
+  qtx::Qslotku ku;
   int64_t ku_prev_exp;
-  QKeys ku_next_rx;
   qtx::Qgso gso;
   int64_t app_goaway;
 };
 
-[[nodiscard]] inline QConn make_qconn(bool client, int64_t fd, std::string ip, int64_t port, std::string dcid, std::string scid, std::string odcid, QuicConfig cfg, int64_t state, QSpace sp0, QSpace sp1, QSpace sp2, std::unordered_map<int64_t, Qstream> streams, std::vector<int64_t> sendq, std::vector<int64_t> new_streams, Qflow flow, Qcong cc, Qcnt cnt, Qhs hs, std::vector<QPend> reads, std::vector<QPend> accepts, std::vector<QPend> readys, std::optional<AlPid<QMsg>> endpoint, std::vector<std::string> early, int64_t last_rx, int64_t err_code, std::string err_reason, int64_t peer_code, int64_t local_code, std::optional<QPend> close_req, int64_t close_code, std::string close_reason, std::string close_dgram, int64_t close_resends, bool close_due, int64_t linger, int64_t discard, bool announced, int64_t born, int64_t rx_bytes, int64_t tx_bytes, bool validated, int64_t path_resps, qcc::Qpath path, qcc::Qcids cids, std::optional<AlPid<QMsg>> rd, qtx::Qkeyup ku, int64_t ku_prev_exp, QKeys ku_next_rx, qtx::Qgso gso, int64_t app_goaway) {
-  return QConn{std::move(client), std::move(fd), std::move(ip), std::move(port), std::move(dcid), std::move(scid), std::move(odcid), std::move(cfg), std::move(state), std::move(sp0), std::move(sp1), std::move(sp2), std::move(streams), std::move(sendq), std::move(new_streams), std::move(flow), std::move(cc), std::move(cnt), std::move(hs), std::move(reads), std::move(accepts), std::move(readys), std::move(endpoint), std::move(early), std::move(last_rx), std::move(err_code), std::move(err_reason), std::move(peer_code), std::move(local_code), std::move(close_req), std::move(close_code), std::move(close_reason), std::move(close_dgram), std::move(close_resends), std::move(close_due), std::move(linger), std::move(discard), std::move(announced), std::move(born), std::move(rx_bytes), std::move(tx_bytes), std::move(validated), std::move(path_resps), std::move(path), std::move(cids), std::move(rd), std::move(ku), std::move(ku_prev_exp), std::move(ku_next_rx), std::move(gso), std::move(app_goaway)};
+[[nodiscard]] inline QConn make_qconn(bool client, int64_t fd, std::string ip, int64_t port, std::string dcid, std::string scid, std::string odcid, QuicConfig cfg, int64_t state, QSpace sp0, QSpace sp1, QSpace sp2, std::unordered_map<int64_t, Qstream> streams, std::vector<int64_t> sendq, std::vector<int64_t> new_streams, Qflow flow, Qcong cc, Qcnt cnt, Qhs hs, std::vector<QPend> reads, std::vector<QPend> accepts, std::vector<QPend> readys, std::optional<AlPid<QMsg>> endpoint, std::vector<std::string> early, int64_t last_rx, int64_t err_code, std::string err_reason, int64_t peer_code, int64_t local_code, std::optional<QPend> close_req, int64_t close_code, std::string close_reason, std::string close_dgram, int64_t close_resends, bool close_due, int64_t linger, int64_t discard, bool announced, int64_t born, int64_t rx_bytes, int64_t tx_bytes, bool validated, int64_t path_resps, qcc::Qpath path, qcc::Qcids cids, std::optional<AlPid<QMsg>> rd, qtx::Qslotku ku, int64_t ku_prev_exp, qtx::Qgso gso, int64_t app_goaway) {
+  return QConn{std::move(client), std::move(fd), std::move(ip), std::move(port), std::move(dcid), std::move(scid), std::move(odcid), std::move(cfg), std::move(state), std::move(sp0), std::move(sp1), std::move(sp2), std::move(streams), std::move(sendq), std::move(new_streams), std::move(flow), std::move(cc), std::move(cnt), std::move(hs), std::move(reads), std::move(accepts), std::move(readys), std::move(endpoint), std::move(early), std::move(last_rx), std::move(err_code), std::move(err_reason), std::move(peer_code), std::move(local_code), std::move(close_req), std::move(close_code), std::move(close_reason), std::move(close_dgram), std::move(close_resends), std::move(close_due), std::move(linger), std::move(discard), std::move(announced), std::move(born), std::move(rx_bytes), std::move(tx_bytes), std::move(validated), std::move(path_resps), std::move(path), std::move(cids), std::move(rd), std::move(ku), std::move(ku_prev_exp), std::move(gso), std::move(app_goaway)};
 }
 
 /// Result of a read attempt: status 0 nothing yet, 1 data/FIN delivered, 2 error.
@@ -1185,6 +1184,7 @@ struct QConn;
 struct RdRes;
 struct QEp;
 [[nodiscard]] QKeys quic_derive_keys_for(int64_t cipher, std::string secret);
+[[nodiscard]] QSpace cspace(QConn c, int64_t i);
 [[nodiscard]] QConn credit_streams(QConn c, bool uni);
 [[nodiscard]] std::pair<QConn, std::vector<QFrame>> next_packet(QConn c, int64_t i);
 [[nodiscard]] std::pair<QConn, std::string> build_packet(QConn c0, int64_t i, std::vector<QFrame> fs, int64_t now);
@@ -1791,6 +1791,16 @@ struct QEp;
   );
 }
 
+/// True when space i has active send keys (1-RTT reads live SecretSlots from qconn-ku).
+// local
+[[nodiscard]] bool space_tx_ok(QConn c, int64_t i) {
+  if (i == int64_t{2}) {
+    return al_truthy(qtx::sku_live_p(c.ku));
+  } else {
+    return keys_ok((cspace(c, i)).tx);
+  }
+}
+
 /// Fresh packet number space with the given keys.
 // local
 [[nodiscard]] QSpace new_space(QKeys tx, QKeys rx) {
@@ -1904,9 +1914,8 @@ struct QEp;
     qcc::empty_path(seed_bytes(seed, "path-secret")),
     qcc::cids_init(scid),
     rd,
-    qtx::ku_empty(),
+    qtx::sku_empty(),
     int64_t{-1},
-    no_keys(),
     qtx::make_qgso(true, nullptr, int64_t{0}, int64_t{0}),
     int64_t{-1}
   );
@@ -2151,18 +2160,10 @@ struct QEp;
     const auto c4 = al_if((al_len(qtx::hsstepres_c1(r)) > int64_t{0}), [&]() { return queue_crypto(c3, int64_t{1}, qtx::hsstepres_c1(r)); }, [&]() { return c3; });
     const auto c5 = [&]() -> AlVal {
       if (al_len(qtx::hsstepres_ap_tx(r)) > int64_t{0}) {
-        const auto nxt = qtx::ku_precompute_next_rx(cipher, qtx::hsstepres_ap_rx(r));
-        return qconn_with_ku_next_rx(
-          qconn_with_ku(
-            install_keys(
-              c4,
-              int64_t{2},
-              quic_derive_keys_for(cipher, qtx::hsstepres_ap_tx(r)),
-              quic_derive_keys_for(cipher, qtx::hsstepres_ap_rx(r))
-            ),
-            qtx::ku_init(cipher, qtx::hsstepres_ap_tx(r), qtx::hsstepres_ap_rx(r))
-          ),
-          make_qkeys(al_head(al_tail(nxt)), al_tail(al_tail(nxt)), al_head(nxt))
+        [[maybe_unused]] const auto _old = qtx::sku_wipe_bang(c4.ku);
+        return qconn_with_ku(
+          c4,
+          qtx::sku_init(cipher, qtx::hsstepres_ap_tx(r), qtx::hsstepres_ap_rx(r))
         );
       } else {
         return c4;
@@ -2933,108 +2934,87 @@ struct QEp;
   }
 }
 
-/// Rotate local 1-RTT write keys to the next key phase, preserving the header protection key.
+/// Rotate local 1-RTT write SecretSlots to the next key phase, preserving the header protection key.
 // local
 [[nodiscard]] QConn rotate_tx_keys(QConn c) {
-  const auto sp = c.sp2;
-  const auto tx = sp.tx;
-  const auto r = qtx::ku_rotate_tx(c.ku, qhs_cipher(c.hs), sp.next_pn);
-  const auto ntx = make_qkeys(al_head(al_tail(r)), al_tail(al_tail(r)), tx.hp);
-  return qconn_with_ku(cset(c, int64_t{2}, qspace_with_tx(sp, ntx)), al_head(r));
+  return qconn_with_ku(c, qtx::sku_rotate_tx_bang(c.ku, c.sp2.next_pn));
 }
 
-/// Clear expired previous-phase 1-RTT receive keys once the 3-PTO window elapses (RFC 9001 Section 6.5).
+/// Clear and wipe expired previous-phase 1-RTT receive SecretSlot once the 3-PTO window elapses (RFC 9001 Section 6.5).
 // local
 [[nodiscard]] QConn expire_prev_ku(QConn c, int64_t now) {
   const auto exp_ = c.ku_prev_exp;
   if ((exp_ >= int64_t{0}) && (now >= exp_)) {
-    return qconn_with_ku_prev_exp(qconn_with_ku(c, qtx::ku_clear_prev(c.ku)), int64_t{-1});
+    return qconn_with_ku_prev_exp(qconn_with_ku(c, qtx::sku_clear_prev_bang(c.ku)), int64_t{-1});
   } else {
     return c;
   }
 }
 
-/// Commit a verified 1-RTT Key Update result (status 1 or 2) after state, reserved-bit and dup-PN checks.
+/// Commit a verified 1-RTT SecretSlot Key Update result (status 1 or 2) after state, reserved-bit and dup-PN checks.
 // local
-[[nodiscard]] QConn commit_1rtt_ku(QConn c, QSpace sp, QKeys rx, qtx::Kuopenres res, int64_t st, qtx::Qkeyup ku2, int64_t now) {
+[[nodiscard]] QConn commit_1rtt_ku(QConn c, qtx::Skuopenres res, int64_t st, qtx::Qslotku ku2, int64_t now) {
   if (st == int64_t{1}) {
-    if (qtx::qkeyup_first_rx_pn(ku2) == qtx::qkeyup_first_rx_pn(c.ku)) {
+    if (qtx::qslotku_first_rx_pn(ku2) == qtx::qslotku_first_rx_pn(c.ku)) {
       return c;
     } else {
       return qconn_with_ku(c, ku2);
     }
   } else {
-    const auto nrx = make_qkeys(qtx::kuopenres_rx_key(res), qtx::kuopenres_rx_iv(res), rx.hp);
     const auto exp_ = al_fx_add(now, al_fx_mul(int64_t{3}, qtx::pto_deadline_val(int64_t{0}, true, c.cc, int64_t{2})));
-    const auto nxt = qtx::ku_precompute_next_rx(qhs_cipher(c.hs), qtx::qkeyup_rx_sec(ku2));
-    const auto c1 = qconn_with_ku_next_rx(
-      qconn_with_ku_prev_exp(
-        qconn_with_ku(cset(c, int64_t{2}, qspace_with_rx(sp, nrx)), ku2),
-        exp_
+    return qconn_with_ku_prev_exp(
+      qconn_with_ku(
+        c,
+        qtx::sku_commit_rx_bang(
+          ku2,
+          qtx::skuopenres_pn(res),
+          qtx::skuopenres_rotate_tx(res),
+          c.sp2.next_pn
+        )
       ),
-      make_qkeys(al_head(al_tail(nxt)), al_tail(al_tail(nxt)), al_head(nxt))
+      exp_
     );
-    if (al_truthy(qtx::kuopenres_rotate_tx(res))) {
-      return rotate_tx_keys(c1);
-    } else {
-      return c1;
-    }
   }
 }
 
 /// Count a 1-RTT authentication failure; reaching the integrity limit is AEAD_LIMIT_REACHED (RFC 9001 Section 6.6).
 // local
-[[nodiscard]] QConn open_failed(QConn c, qtx::Qkeyup ku2) {
+[[nodiscard]] QConn open_failed(QConn c, qtx::Qslotku ku2) {
   const auto c1 = qconn_with_ku(c, ku2);
-  if (qtx::qkeyup_rx_fails(ku2) >= qtx::qkeyup_integ_limit(ku2)) {
+  if (qtx::qslotku_rx_fails(ku2) >= qtx::qslotku_integ_limit(ku2)) {
     return fail(c1, int64_t{15}, "AEAD_LIMIT_REACHED");
   } else {
     return c1;
   }
 }
 
-/// Unprotect a 1-RTT packet with RFC 9001 Section 6 Key Update, Section 6.4/6.5 bounded prev-phase keys,
+/// Unprotect a 1-RTT packet with SecretSlot RFC 9001 Section 6 Key Update, Section 6.4/6.5 bounded prev-phase keys,
 /// and Section 6.6 AEAD integrity limit enforcement (AEAD_LIMIT_REACHED = 0x0f).
 // local
 [[nodiscard]] QConn on_1rtt_packet(QConn c0, std::string pkt, QHdr h, int64_t now) {
   const auto c = expire_prev_ku(c0, now);
   const auto sp = c.sp2;
-  const auto rx = sp.rx;
-  const auto nrx_c = c.ku_next_rx;
-  const auto res = qtx::ku_unprotect_1rtt_cached(
-    c.ku,
-    qhs_cipher(c.hs),
-    pkt,
-    h.pnoff,
-    h.end,
-    rx.key,
-    rx.iv,
-    rx.hp,
-    sp.largest_rx,
-    nrx_c.hp,
-    nrx_c.key,
-    nrx_c.iv
-  );
-  const auto st = qtx::kuopenres_status(res);
-  const auto ku2 = qtx::kuopenres_ku(res);
+  const auto res = qtx::sku_unprotect_1rtt(c.ku, pkt, h.pnoff, h.end, sp.largest_rx);
+  const auto st = qtx::skuopenres_status(res);
+  const auto ku2 = qtx::skuopenres_ku(res);
   if (st == int64_t{0}) {
     return open_failed(c, ku2);
   } else if ((st == int64_t{2}) && (!(c.state == int64_t{1}))) {
     return fail(c, int64_t{14}, "KEY_UPDATE_ERROR");
-  } else if ((st == int64_t{2}) && al_truthy(reserved_set(nullptr, qtx::kuopenres_b0(res)))) {
+  } else if ((st == int64_t{2}) && al_truthy(reserved_set(nullptr, qtx::skuopenres_b0(res)))) {
     return fail(c, int64_t{10}, "reserved header bits set");
   } else if ((st == int64_t{2}) &&
-    quic_pn_window_dup(sp.rx_ranges, sp.rx_floor, qtx::kuopenres_pn(res))) {
+    quic_pn_window_dup(sp.rx_ranges, sp.rx_floor, qtx::skuopenres_pn(res))) {
     return c;
   } else {
     return accept_packet(
-      commit_1rtt_ku(c, sp, rx, res, st, ku2, now),
+      commit_1rtt_ku(c, res, st, ku2, now),
       int64_t{2},
       h,
       make_qpacket(
-        qtx::kuopenres_pn(res),
-        qtx::kuopenres_payload(res),
-        qtx::kuopenres_b0(res)
+        qtx::skuopenres_pn(res),
+        qtx::skuopenres_payload(res),
+        qtx::skuopenres_b0(res)
       ),
       now
     );
@@ -3087,7 +3067,7 @@ struct QEp;
       } else {
         return c;
       }
-    } else if ((i == int64_t{2}) && keys_ok(sp.rx)) {
+    } else if ((i == int64_t{2}) && al_truthy(qtx::sku_live_p(c.ku))) {
       return on_1rtt_packet(c, pkt, h, now);
     } else if (keys_ok(sp.rx)) {
       const auto up = unprotect_any(qhs_cipher(c.hs), pkt, h, sp.rx, sp.largest_rx);
@@ -3185,46 +3165,31 @@ struct QEp;
     if (al_is_null(h) ||
       al_truthy(h.long_) ||
       (!(al_truthy(qcc::cids_has_local(c.cids, h.dcid)))) ||
-      (!keys_ok(c.sp2.rx))) {
+      (!al_truthy(qtx::sku_live_p(c.ku)))) {
       return c;
     } else {
       const auto c_ex = expire_prev_ku(c, now);
       const auto sp2 = c_ex.sp2;
-      const auto rx = sp2.rx;
-      const auto nrx_c = c_ex.ku_next_rx;
-      const auto res = qtx::ku_unprotect_1rtt_cached(
-        c_ex.ku,
-        qhs_cipher(c_ex.hs),
-        d,
-        h.pnoff,
-        h.end,
-        rx.key,
-        rx.iv,
-        rx.hp,
-        sp2.largest_rx,
-        nrx_c.hp,
-        nrx_c.key,
-        nrx_c.iv
-      );
-      const auto st = qtx::kuopenres_status(res);
-      const auto ku2 = qtx::kuopenres_ku(res);
+      const auto res = qtx::sku_unprotect_1rtt(c_ex.ku, d, h.pnoff, h.end, sp2.largest_rx);
+      const auto st = qtx::skuopenres_status(res);
+      const auto ku2 = qtx::skuopenres_ku(res);
       if (st == int64_t{0}) {
         return open_failed(c_ex, ku2);
-      } else if (al_truthy(reserved_set(nullptr, qtx::kuopenres_b0(res)))) {
+      } else if (al_truthy(reserved_set(nullptr, qtx::skuopenres_b0(res)))) {
         return fail(c_ex, int64_t{10}, "reserved header bits set");
-      } else if (quic_pn_window_dup(sp2.rx_ranges, sp2.rx_floor, qtx::kuopenres_pn(res))) {
+      } else if (quic_pn_window_dup(sp2.rx_ranges, sp2.rx_floor, qtx::skuopenres_pn(res))) {
         return c_ex;
       } else {
         const auto up = make_qpacket(
-          qtx::kuopenres_pn(res),
-          qtx::kuopenres_payload(res),
-          qtx::kuopenres_b0(res)
+          qtx::skuopenres_pn(res),
+          qtx::skuopenres_payload(res),
+          qtx::skuopenres_b0(res)
         );
         const auto fs = quic_decode_frames(up.payload);
         if (al_list_empty(fs)) {
           return fail(c_ex, int64_t{7}, "frame encoding error");
         } else {
-          const auto c0 = commit_1rtt_ku(c_ex, sp2, rx, res, st, ku2, now);
+          const auto c0 = commit_1rtt_ku(c_ex, res, st, ku2, now);
           const auto sp2b = c0.sp2;
           const auto p0 = c0.path;
           if (al_equal(ip, qcc::qpath_ip(p0)) &&
@@ -3244,22 +3209,17 @@ struct QEp;
             const auto rchal = first_path_chal((*fs));
             const auto pfs = al_if((al_len(rchal) > int64_t{0}), [&]() { return al_list(FPathResponse{rchal}, FPathChallenge{qcc::qpath_challenge(p1)}); }, [&]() { return al_list(FPathChallenge{qcc::qpath_challenge(p1)}); });
             const auto ku_m = c0.ku;
-            const auto can_seal = (qtx::qkeyup_tx_pkts(ku_m) < al_fx_sub(qtx::qkeyup_conf_limit(ku_m), int64_t{1}));
+            const auto can_seal = (qtx::qslotku_tx_pkts(ku_m) < al_fx_sub(qtx::qslotku_conf_limit(ku_m), int64_t{1}));
             const auto pn = sp2b.next_pn;
-            const auto tx = sp2b.tx;
             const auto pr = [&]() -> AlVal {
               if (al_truthy(can_seal)) {
-                return qtx::mig_finish_probe(
+                return qtx::sku_mig_finish_probe(
                   p1,
-                  qhs_cipher(c0.hs),
-                  qtx::qkeyup_tx_phase(ku_m),
+                  ku_m,
                   c0.dcid,
                   pn,
                   sp2b.largest_acked,
-                  quic_encode_frames(pfs),
-                  tx.key,
-                  tx.iv,
-                  tx.hp
+                  quic_encode_frames(pfs)
                 );
               } else {
                 return al_cons(p1, nullptr);
@@ -3269,7 +3229,7 @@ struct QEp;
               if (al_truthy(al_tail(pr))) {
                 return qconn_with_ku(
                   cset(c0, int64_t{2}, qspace_with_next_pn(sp2b, al_fx_add(pn, int64_t{1}))),
-                  qtx::ku_inc_tx_pkts(ku_m)
+                  qtx::sku_inc_tx_pkts(ku_m)
                 );
               } else {
                 return c0;
@@ -3500,15 +3460,13 @@ struct QEp;
 
 /// Test hook: feed an ACK into an established connection with n/step packets in flight, then run PTOs.
 [[nodiscard]] std::vector<int64_t> quic_debug_acks(QuicConfig cfg, int64_t n, int64_t step, std::vector<QFrame> fs, int64_t now, int64_t ptos) {
-  const auto k = quic_derive_keys(al_sha256("acr_quic debug acks"));
-  const auto c0 = install_keys(
+  const auto sec = al_sha256("acr_quic debug acks");
+  const auto c0 = qconn_with_ku(
     qconn_with_state(
       debug_conn(false, "", int64_t{0}, cfg, al_sha256("acr_quic debug")),
       int64_t{1}
     ),
-    int64_t{2},
-    k,
-    k
+    qtx::sku_init(qc::cipher_chacha20_poly1305(), sec, sec)
   );
   const auto sp = cspace(c0, int64_t{2});
   const auto sent = debug_sent(int64_t{0}, n, imax(step, int64_t{1}), sntip());
@@ -3519,6 +3477,7 @@ struct QEp;
   const auto c = debug_ptos(frames_loop(c1, int64_t{2}, fs, now), ptos);
   const auto sp2 = cspace(c, int64_t{2});
   const auto left = sn_all(sp2.sent, nullptr);
+  [[maybe_unused]] const auto _w = qtx::sku_wipe_bang(c.ku);
   return std::vector<int64_t>{
     c.err_code,
     al_len(left),
@@ -3551,17 +3510,24 @@ struct QEp;
 
 /// Test hook: run 1-RTT migration on a seeded path; return (ip port cwnd srtt challenge probe-len).
 [[nodiscard]] std::vector<std::string> quic_debug_mig(QuicConfig cfg, std::string seed, std::vector<std::pair<std::string, std::pair<std::string, int64_t>>> ds) {
-  const auto k = quic_derive_keys(al_sha256("acr_quic debug mig"));
+  const auto sec = al_sha256("acr_quic debug mig");
   const auto cc0 = qcong_with_srtt(
     qcong_with_cwnd(qcc::cubic_new_cong(), int64_t{60000}),
     int64_t{20000000}
   );
   const auto c00 = debug_conn(false, "10.0.0.1", int64_t{4433}, cfg, seed);
   const auto c0 = qconn_with_hs(
-    qconn_with_cc(install_keys(qconn_with_state(c00, int64_t{1}), int64_t{2}, k, k), cc0),
+    qconn_with_cc(
+      qconn_with_ku(
+        qconn_with_state(c00, int64_t{1}),
+        qtx::sku_init(qc::cipher_chacha20_poly1305(), sec, sec)
+      ),
+      cc0
+    ),
     qhs_with_cipher(c00.hs, qc::cipher_chacha20_poly1305())
   );
   const auto c = debug_mig_loop(c0, ds, int64_t{1000});
+  [[maybe_unused]] const auto _w = qtx::sku_wipe_bang(c.ku);
   return std::vector<std::string>{
     c.ip,
     al_str(c.port),
@@ -3574,19 +3540,14 @@ struct QEp;
 
 /// Test hook: exercise 1-RTT Key Update, migration AEAD limits, build-packet short-circuit, and MTU cap.
 [[nodiscard]] std::vector<int64_t> quic_debug_ku(QuicConfig cfg, int64_t cipher, std::string tx_sec, std::string rx_sec, int64_t st0, int64_t integ_lim, int64_t conf_lim, int64_t mode, std::vector<std::pair<std::string, std::pair<std::string, int64_t>>> ds) {
-  const auto tk = quic_derive_keys_for(cipher, tx_sec);
-  const auto rk = quic_derive_keys_for(cipher, rx_sec);
-  const auto ku0 = qtx::qkeyup_with_conf_limit(
-    qtx::qkeyup_with_integ_limit(qtx::ku_init(cipher, tx_sec, rx_sec), integ_lim),
+  const auto ku0 = qtx::qslotku_with_conf_limit(
+    qtx::qslotku_with_integ_limit(qtx::sku_init(cipher, tx_sec, rx_sec), integ_lim),
     conf_lim
   );
   const auto c00 = debug_conn((st0 == int64_t{0}), "10.0.0.1", int64_t{4433}, cfg, al_sha256("debug-ku"));
   const auto c0 = qconn_with_flow(
     qconn_with_ku(
-      qconn_with_hs(
-        install_keys(qconn_with_state(c00, st0), int64_t{2}, tk, rk),
-        qhs_with_cipher(c00.hs, cipher)
-      ),
+      qconn_with_hs(qconn_with_state(c00, st0), qhs_with_cipher(c00.hs, cipher)),
       ku0
     ),
     qflow_with_peer_max_udp(
@@ -3599,7 +3560,7 @@ struct QEp;
       return al_cons(debug_mig_loop(c0, ds, int64_t{1000}), "");
     } else if (mode == int64_t{1}) {
       return build_packet(
-        qconn_with_ku(c0, qtx::qkeyup_with_tx_pkts(ku0, conf_lim)),
+        qconn_with_ku(c0, qtx::qslotku_with_tx_pkts(ku0, conf_lim)),
         int64_t{2},
         std::vector<QFrame>{FPing{}},
         int64_t{1000}
@@ -3621,16 +3582,18 @@ struct QEp;
     }
   }();
   const auto ku = al_head(res).ku;
-  return std::vector<int64_t>{
+  const auto out = al_list(
     al_head(res).err_code,
-    qtx::qkeyup_rx_phase(ku),
-    qtx::qkeyup_tx_phase(ku),
-    qtx::qkeyup_updates(ku),
-    qtx::qkeyup_rx_fails(ku),
-    qtx::qkeyup_tx_pkts(ku),
+    qtx::qslotku_rx_phase(ku),
+    qtx::qslotku_tx_phase(ku),
+    qtx::qslotku_updates(ku),
+    qtx::qslotku_rx_fails(ku),
+    qtx::qslotku_tx_pkts(ku),
     al_head(res).sp2.next_pn,
-    al_len(al_tail(res)),
-  };
+    al_len(al_tail(res))
+  );
+  [[maybe_unused]] const auto _w = qtx::sku_wipe_bang(ku);
+  return out;
 }
 
 /// ACK frame for the received ranges of a space.
@@ -3744,8 +3707,8 @@ struct QEp;
   const auto ku0 = c0.ku;
   const auto c = [&]() -> AlVal {
     if ((i == int64_t{2}) &&
-      (qtx::qkeyup_tx_pkts(ku0) >= al_fx_sub(qtx::qkeyup_conf_limit(ku0), int64_t{1}))) {
-      if (al_truthy(qtx::ku_can_initiate(ku0, c0.sp2.largest_acked))) {
+      (qtx::qslotku_tx_pkts(ku0) >= al_fx_sub(qtx::qslotku_conf_limit(ku0), int64_t{1}))) {
+      if (al_truthy(qtx::sku_can_initiate(ku0, c0.sp2.largest_acked))) {
         return rotate_tx_keys(c0);
       } else {
         return fail(c0, int64_t{15}, "AEAD_LIMIT_REACHED");
@@ -3761,20 +3724,34 @@ struct QEp;
     const auto pn = sp.next_pn;
     const auto elic = frames_eliciting(fs);
     const auto tx = sp.tx;
-    const auto pkt = qtx::protect_space_pkt(
-      i,
-      qhs_cipher(c.hs),
-      qtx::qkeyup_tx_phase(c.ku),
-      c.dcid,
-      c.scid,
-      pn,
-      sp.largest_acked,
-      quic_encode_frames(fs),
-      tx.key,
-      tx.iv,
-      tx.hp,
-      (has_path_frame(fs) && amp_ok(c, int64_t{1200}))
-    );
+    const auto raw_fs = quic_encode_frames(fs);
+    const auto pkt = [&]() -> AlVal {
+      if (i == int64_t{2}) {
+        return qtx::sku_protect_1rtt(
+          c.ku,
+          c.dcid,
+          pn,
+          sp.largest_acked,
+          raw_fs,
+          (has_path_frame(fs) && amp_ok(c, int64_t{1200}))
+        );
+      } else {
+        return qtx::protect_space_pkt(
+          i,
+          qhs_cipher(c.hs),
+          int64_t{0},
+          c.dcid,
+          c.scid,
+          pn,
+          sp.largest_acked,
+          raw_fs,
+          tx.key,
+          tx.iv,
+          tx.hp,
+          nullptr
+        );
+      }
+    }();
     const auto cnt = c.cnt;
     const auto app = al_and((i == int64_t{2}), [&]() -> AlVal { return elic; });
     const auto every = c.cfg.drop_every;
@@ -3807,7 +3784,7 @@ struct QEp;
       ),
       al_fx_add(qcnt_dropped(cnt), (al_truthy(drop) ? int64_t{1} : int64_t{0}))
     );
-    const auto c1 = al_if((i == int64_t{2}), [&]() { return qconn_with_ku(c, qtx::ku_inc_tx_pkts(c.ku)); }, [&]() { return c; });
+    const auto c1 = al_if((i == int64_t{2}), [&]() { return qconn_with_ku(c, qtx::sku_inc_tx_pkts(c.ku)); }, [&]() { return c; });
     const auto c2 = al_if((al_truthy(c1.client) && (i == int64_t{1}) && keys_ok(c1.sp0.tx)), [&]() { return qconn_with_discard(c1, (c1.discard | int64_t{1})); }, [&]() { return c1; });
     return std::pair<QConn, std::string>{add_tx(qconn_with_cnt(qconn_with_cc(cset(c2, i, sp2), cc2), cnt2), al_len(pkt)), al_if(al_truthy(drop), [&]() { return ""; }, [&]() { return pkt; })};
   }
@@ -3835,7 +3812,7 @@ struct QEp;
 // local
 // effects: !io
 [[nodiscard]] QConn flush_batch(QConn c, int64_t i, int64_t now, int64_t n, int64_t lim, std::vector<std::string> acc) {
-  if ((n >= lim) || conn_done(c) || (!(keys_ok((cspace(c, i)).tx))) || (!(amp_ok(c, max_pkt())))) {
+  if ((n >= lim) || conn_done(c) || (!(space_tx_ok(c, i))) || (!(amp_ok(c, max_pkt())))) {
     return flush_gso(c, acc);
   } else {
     const auto r = next_packet(c, i);
@@ -3860,7 +3837,7 @@ struct QEp;
 // local
 // effects: !io
 [[nodiscard]] QConn flush_space(QConn c, int64_t i, int64_t now, int64_t n) {
-  if (!(keys_ok((cspace(c, i)).tx))) {
+  if (!(space_tx_ok(c, i))) {
     return c;
   } else {
     return flush_batch(
@@ -3948,7 +3925,12 @@ struct QEp;
 /// Highest space with send keys, preferring 1-RTT for application closes.
 // local
 [[nodiscard]] int64_t close_space(QConn c) {
-  return qtx::close_space_idx(keys_ok(c.sp0.tx), keys_ok(c.sp1.tx), keys_ok(c.sp2.tx), c.state);
+  return qtx::close_space_idx(
+    keys_ok(c.sp0.tx),
+    keys_ok(c.sp1.tx),
+    qtx::sku_live_p(c.ku),
+    c.state
+  );
 }
 
 /// Send CONNECTION_CLOSE immediately and enter the closing state, enforcing the 1-RTT AEAD send budget.
@@ -3960,30 +3942,41 @@ struct QEp;
   const auto sp = al_if((i < int64_t{0}), [&]() { return cspace(c, int64_t{0}); }, [&]() { return cspace(c, i); });
   const auto tx = sp.tx;
   const auto ku = c.ku;
-  const auto in_budget = ((!(i == int64_t{2})) || (qtx::qkeyup_tx_pkts(ku) < qtx::qkeyup_conf_limit(ku)));
+  const auto in_budget = ((!(i == int64_t{2})) || (qtx::qslotku_tx_pkts(ku) < qtx::qslotku_conf_limit(ku)));
   const auto pkt = [&]() -> AlVal {
     if (al_truthy(in_budget)) {
-      return qtx::protect_space_pkt(
-        i,
-        qhs_cipher(c.hs),
-        qtx::qkeyup_tx_phase(ku),
-        c.dcid,
-        c.scid,
-        sp.next_pn,
-        sp.largest_acked,
-        quic_encode_frame(f),
-        tx.key,
-        tx.iv,
-        tx.hp,
-        nullptr
-      );
+      if (i == int64_t{2}) {
+        return qtx::sku_protect_1rtt(
+          ku,
+          c.dcid,
+          sp.next_pn,
+          sp.largest_acked,
+          quic_encode_frame(f),
+          nullptr
+        );
+      } else {
+        return qtx::protect_space_pkt(
+          i,
+          qhs_cipher(c.hs),
+          int64_t{0},
+          c.dcid,
+          c.scid,
+          sp.next_pn,
+          sp.largest_acked,
+          quic_encode_frame(f),
+          tx.key,
+          tx.iv,
+          tx.hp,
+          nullptr
+        );
+      }
     } else {
       return "";
     }
   }();
   const auto sendable = ((al_len(pkt) > int64_t{0}) && amp_ok(c, al_len(pkt)));
   [[maybe_unused]] const auto _s = al_if(al_truthy(sendable), [&]() { return acr_net::acr_udp_send_to_opt(c.fd, c.ip, c.port, pkt, int64_t{0}); }, [&]() { return nullptr; });
-  const auto c1 = al_if(((i == int64_t{2}) && (al_len(pkt) > int64_t{0})), [&]() { return qconn_with_ku(c, qtx::ku_inc_tx_pkts(ku)); }, [&]() { return c; });
+  const auto c1 = al_if(((i == int64_t{2}) && (al_len(pkt) > int64_t{0})), [&]() { return qconn_with_ku(c, qtx::sku_inc_tx_pkts(ku)); }, [&]() { return c; });
   return add_tx(
     qconn_with_local_code(
       qconn_with_close_dgram(qconn_with_state(c1, int64_t{2}), pkt),
@@ -4439,10 +4432,12 @@ struct QEp;
   }
 }
 
-/// Answer every pending call before the connection actor exits and close client reader/socket if owned.
+/// Answer every pending call before the connection actor exits, deterministically wipe all 1-RTT SecretSlots,
+/// and close client reader/socket if owned.
 // local
 // effects: (!io !actors)
 [[nodiscard]] AlSym conn_exit(QConn c) {
+  (void)(qtx::sku_wipe_bang(c.ku));
   (void)(service(c, al_fx_add(al_sys_time_ns(), int64_t{1000000000000000LL})));
   {
     const auto rd = c.rd;
@@ -4480,7 +4475,7 @@ struct QEp;
 /// Initiate an RFC 9001 Section 6.2 self-initiated Key Update when allowed; returns (conn . ok).
 // local
 [[nodiscard]] std::pair<QConn, bool> api_key_update(QConn c) {
-  if ((c.state == int64_t{1}) && al_truthy(qtx::ku_can_initiate(c.ku, c.sp2.largest_acked))) {
+  if ((c.state == int64_t{1}) && al_truthy(qtx::sku_can_initiate(c.ku, c.sp2.largest_acked))) {
     return std::pair<QConn, bool>{queue_frame(rotate_tx_keys(c), int64_t{2}, FPing{}), true};
   } else {
     return std::pair<QConn, bool>{c, nullptr};
@@ -4855,7 +4850,7 @@ struct QEp;
     const auto reply = xar_v->reply;
     const auto tag = xar_v->tag;
     const auto ku = c.ku;
-    (void)(al_send(reply, QRPair{tag, qtx::qkeyup_tx_phase(ku), qtx::qkeyup_updates(ku)}));
+    (void)(al_send(reply, QRPair{tag, qtx::qslotku_tx_phase(ku), qtx::qslotku_updates(ku)}));
     return conn_loop(c);
   }
   if (const auto* xar_v = std::get_if<QGsoInfo>(&xar_m)) {

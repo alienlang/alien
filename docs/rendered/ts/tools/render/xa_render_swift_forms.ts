@@ -1214,7 +1214,7 @@ function xarSwRenderOneStmt(cur: unknown, mode: string, lvl: bigint, env: unknow
 
 /** Render a sequence of Alien body forms into Swift statements in return or void mode. */
 export function xarSwRenderStmts(stmts: unknown, mode: string, lvl: bigint, env: unknown, stbl: unknown, acc: unknown): string {
-  if ((stmts === null)) {
+  if ((!pairp(stmts))) {
     return bytesConcat(reverse(cons(xarSwEmitPass(mode, lvl), acc)));
   } else {
     const cur = head(stmts);
@@ -1394,7 +1394,7 @@ function xarSwRenderDefunEnv(form: unknown, kindTag: string, lvl: bigint, inMod:
 /** Format Swift `struct` field declarations (`let field: Type`) indented at `lvl`. */
 // local
 function xarSwStructFieldLines(fields: unknown, lvl: bigint, env: unknown, stbl: unknown, kw: unknown, tpset: unknown, acc: unknown): string {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return bytesConcat(reverse(acc));
   } else {
     const [fsym, hasTy, ty] = xarSplitTypedItem(head(fields));
@@ -1453,7 +1453,7 @@ function xarSwDataRecursiveP(variants: unknown, tlow: string): boolean {
 /** Format the associated-value types of a Swift `enum` `case` declaration. */
 // local
 function xarSwEnumCaseTypes(fields: unknown, env: unknown, stbl: unknown, kw: unknown, tpset: unknown, acc: unknown): string {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return stringJoin(reverse(acc), ", ");
   } else {
     const [_fs, hasTy, ty] = xarSplitTypedItem(head(fields));

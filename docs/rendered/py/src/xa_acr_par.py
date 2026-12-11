@@ -1256,7 +1256,7 @@ def xa_acr_par_map_abi():
                             [
                                 sym("nc1"),
                                 sym("i64"),
-                                [sym("if"), [sym("<"), sym("nc0"), 2], 2, [sym("if"), [sym(">"), sym("nc0"), 64], 64, sym("nc0")]]
+                                [sym("if"), [sym("<"), sym("nc0"), 2], 2, [sym("if"), [sym(">"), sym("nc0"), 256], 256, sym("nc0")]]
                             ],
                             [sym("nchunks"), sym("i64"), [sym("if"), [sym(">"), sym("nc1"), sym("n")], sym("n"), sym("nc1")]],
                             [sym("cfuts"), sym("val"), [sym("call"), "rt_w2p_alloc_vec_nil", sym("nchunks")]],
@@ -1878,7 +1878,7 @@ def xa_acr_par_fold_par():
                             sym("if"),
                             [sym("<"), sym("max_g0"), 2],
                             2,
-                            [sym("if"), [sym(">"), sym("max_g0"), 64], 64, sym("max_g0")]
+                            [sym("if"), [sym(">"), sym("max_g0"), 256], 256, sym("max_g0")]
                         ]
                     ],
                     [sym("k0"), sym("i64"), [sym("shr"), sym("n"), 5]],
@@ -2544,7 +2544,7 @@ def xa_acr_par_run_abi():
                                     sym("if"),
                                     [sym("<"), sym("max_dir0"), 16],
                                     16,
-                                    [sym("if"), [sym(">"), sym("max_dir0"), 64], 64, sym("max_dir0")]
+                                    [sym("if"), [sym(">"), sym("max_dir0"), 256], 256, sym("max_dir0")]
                                 ]
                             ]
                         ],

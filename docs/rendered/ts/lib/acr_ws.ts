@@ -63,6 +63,8 @@ import * as tls from "./acr_tls";
 
 import * as wire from "./acr_ws_wire";
 
+import * as h1x from "./http1_lex";
+
 export namespace acr_ws {
   // export: wsconn, wsmessage, wsserver, wsopts, make-wsopts, wsopts-max-frame-bytes, wsopts-read-timeout-ms, wsopts-write-timeout-ms, wsopts-accept-poll-ms, wsmessage-kind, wsmessage-data, wsmessage-code, wsconn-path, wsconn-headers, wsconn-is-client, wsconn-max-frame-bytes, acr-ws-sha1, acr-ws-base64-encode, acr-ws-accept-key, acr-ws-rand-bytes, acr-ws-default-opts, acr-ws-upgrade, acr-ws-serve-opts, acr-ws-serve, acr-ws-port, acr-ws-stop, acr-ws-connect-opts, acr-ws-connect, acr-ws-send-text, acr-ws-send-binary, acr-ws-send-fragment, acr-ws-ping, acr-ws-recv, acr-ws-recv-timeout, acr-ws-close, acr-wss-serve, acr-wss-serve-opts, acr-wss-connect-pinned, acr-wss-connect-ca
 
@@ -889,11 +891,15 @@ export namespace acr_ws {
     }
   }
 
-  /** Return t if Host header value is non-empty, trimmed, and free of whitespace, CR, LF, or control bytes. */
+  /** Return t if Host header value is a non-empty, OWS-trimmed, valid RFC 9110 host[:port]. */
   // local
   function wsValidHostP(host: string): boolean {
     const trimmed = wire.trimOws(host);
-    return ((al_len(trimmed) > 0n) ? (al_equal(trimmed, host) ? wire.wireAtomP(trimmed) : null) : null);
+    return (
+      (al_len(trimmed) > 0n)
+        ? (al_equal(trimmed, host) ? h1x.validHostValueP(trimmed) : null)
+        : null
+    );
   }
 
   /**
@@ -995,7 +1001,7 @@ export namespace acr_ws {
     return wsUpgradeImpl(fd, opts, null);
   }
 
-  /** Validate HTTP/1.1 101 Switching Protocols response status line. */
+  /** Validate HTTP/1.1 101 Switching Protocols response status line, rejecting CTL/DEL bytes in the reason phrase. */
   // local
   function wsStatus101P(line: string): boolean {
     const sp1 = bytesFindByte(line, 0n, 32n);
@@ -1009,7 +1015,15 @@ export namespace acr_ws {
           ? al_sub(line, al_wrap((sp1 + 1n)), sp2)
           : al_sub(line, al_wrap((sp1 + 1n)), al_len(line))
       );
-      return (al_equal(ver, "HTTP/1.1") && al_equal(code, "101"));
+      return (
+        al_equal(ver, "HTTP/1.1")
+          ? (
+            al_equal(code, "101")
+              ? ((sp2 < 0n) ? true : h1x.allFieldBytesLoop(line, al_wrap((sp2 + 1n)), al_len(line)))
+              : null
+          )
+          : null
+      );
     }
   }
 

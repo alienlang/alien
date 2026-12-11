@@ -145,7 +145,7 @@ function xarT18Aliases(forms, acc) {
   } else {
     const f = head(forms);
     const h = (pairp(f) ? head(f) : null);
-    const raw = (pairp(f) ? head(tail(f)) : null);
+    const raw = ((pairp(f) && pairp(tail(f))) ? head(tail(f)) : null);
     const name = (
       (pairp(raw) &&
         (!(al_eq(h, sym("type")))) &&

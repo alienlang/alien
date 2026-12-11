@@ -1878,7 +1878,7 @@ xar_export_names(Args, Acc) ->
 %% Prepare ADT variant fields for target emission, wrapping self-referential Rust field types in
 %% `Box<...>`.
 xar_prep_data_fields_in(Fields, Env, Stbl, Lang, Kw, Tlow, AccN, AccT, AccRt) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> {values, lists:reverse(AccN), lists:reverse(AccT), lists:reverse(AccRt)};
         false ->
             {values, Fsym, HasTy, Ty} = xar_split_typed_item(al_car(Fields)),
@@ -2236,7 +2236,7 @@ xar_indent_block(S, Pad) ->
 
 %% Parse optional `:as <alias>` and `:only (<syms>)` modifiers from an `(import ...)` form.
 xar_parse_import_opts(Opts, HasAl, Alias, HasOn, Onlys) ->
-    case (Opts =:= nil orelse Opts =:= []) of
+    case (not (is_list(Opts) andalso Opts =/= [])) of
         true -> {values, HasAl, Alias, HasOn, Onlys};
         false ->
             Kw = al_car(Opts),

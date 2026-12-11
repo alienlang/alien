@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 139 fns, 0 structs | 58 effectful]
+# [Alien pure view (python) | 144 fns, 0 structs | 60 effectful]
 # effects: sys-exec=13
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -842,17 +842,29 @@ def xac_build_xao(opts: XacOpts, compiler: str, self_dir: str, bin_path: str, t0
                                                                                                                                                                                                                                     ) if (not al_truthy(xac_regular_file_p(bin_path))) else (
                                                                                                                                                                                                                                         lambda gcsz_s:
                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                lambda pr:
+                                                                                                                                                                                                                                                lambda gcmh_s:
                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                        xac_err_opts(opts, "compile", tail(pr), 1, t0)
-                                                                                                                                                                                                                                                        if (head(pr) is None)
-                                                                                                                                                                                                                                                        else ((xac_emit_build_ok(opts, bin_path, "xao", err, t0) if al_truthy(emit_ok) else None), 0)[-1]
-                                                                                                                                                                                                                                                    )
-                                                                                                                                                                                                                                            )((
-                                                                                                                                                                                                                                                    xac_patch_elf_gc_size(bin_path, gcsz_s)
-                                                                                                                                                                                                                                                    if (al_truthy(xac_elf_exe_target_p(opts)) and al_truthy(xac_pos_uint_str(gcsz_s)))
-                                                                                                                                                                                                                                                    else cons(True, "")
-                                                                                                                                                                                                                                                ))
+                                                                                                                                                                                                                                                        lambda pr0:
+                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                lambda pr:
+                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                        xac_err_opts(opts, "compile", tail(pr), 1, t0)
+                                                                                                                                                                                                                                                                        if (head(pr) is None)
+                                                                                                                                                                                                                                                                        else ((xac_emit_build_ok(opts, bin_path, "xao", err, t0) if al_truthy(emit_ok) else None), 0)[-1]
+                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                            )((
+                                                                                                                                                                                                                                                                    xac_patch_elf_max_heap(bin_path, gcmh_s)
+                                                                                                                                                                                                                                                                    if (al_truthy(head(pr0)) and
+                                                                                                                                                                                                                                                                        al_truthy(xac_elf_exe_target_p(opts)) and
+                                                                                                                                                                                                                                                                        al_truthy(xac_pos_uint_str(gcmh_s)))
+                                                                                                                                                                                                                                                                    else pr0
+                                                                                                                                                                                                                                                                ))
+                                                                                                                                                                                                                                                    )((
+                                                                                                                                                                                                                                                            xac_patch_elf_gc_size(bin_path, gcsz_s)
+                                                                                                                                                                                                                                                            if (al_truthy(xac_elf_exe_target_p(opts)) and al_truthy(xac_pos_uint_str(gcsz_s)))
+                                                                                                                                                                                                                                                            else cons(True, "")
+                                                                                                                                                                                                                                                        ))
+                                                                                                                                                                                                                                            )(opts.get("gc-max-heap"))
                                                                                                                                                                                                                                     )(opts.get("gc-size"))))))[-1]
                                                                                                                                                                                                                             )(nth(2, ex))
                                                                                                                                                                                                                     )(nth(1, ex))
@@ -1535,6 +1547,134 @@ def xac_patch_elf_gc_size(bin_path: str, gcsz_s: str) -> XacResult[str]:
         else:
             return cons(None, ("failed applying --gc-size to ELF64 output: " + str(al_at(tr, 1))))
 
+# Clamp and align compile-time `--gc-max-heap` into `[65536, 4294967296]` and return 4 KiB units `16..1048576`.
+# local
+def xac_clamp_elf_max_heap_4k(raw: str, is_a64: bool) -> int:
+    v0 = xac_parse_uint(raw)
+    v1 = (65536 if (v0 is None) else (65536 if (v0 < 65536) else (4294967296 if (v0 > 4294967296) else v0)))
+    v2 = ((al_wrap((v1 + 16383)) & -16384) if al_truthy(is_a64) else (al_wrap((v1 + 4095)) & -4096))
+    v3 = (4294967296 if (v2 > 4294967296) else v2)
+    return (v3 >> 12)
+
+# Scan ELF64 program headers for the first executable PT_LOAD segment `(p_offset . p_filesz)`, or nil.
+# local
+def xac_elf_find_rx_span(ph: str, idx: int, phnum: int, phent: int) -> Any:
+    if (idx >= phnum):
+        return None
+    else:
+        off = al_wrap((idx * phent))
+        ptype = xac_elf_u32(ph, off)
+        pflags = xac_elf_u32(ph, al_wrap((off + 4)))
+        if (al_num_eq(ptype, 1) and (not al_num_eq((pflags & 1), 0))):
+            return cons(xac_elf_u64_lo(ph, al_wrap((off + 8))), xac_elf_u64_lo(ph, al_wrap((off + 32))))
+        else:
+            return xac_elf_find_rx_span(ph, al_wrap((idx + 1)), phnum, phent)
+
+# Find a unique paired `rt_w1s_baked_max_heap` constant pair (`n1` followed by `n2` within `[min-gap, max-gap]`) in `seg`.
+# Returns offset (>= 0), -1 if dead-stripped (zero matches), or -2 if ambiguous (multiple matches).
+# local
+def xac_elf_find_mh_loop(seg: str, n1: str, n2: str, min_gap: int, max_gap: int, align4: bool, pos: int, found: int) -> int:
+    p = string_find(seg, n1, pos)
+    if (p < 0):
+        return found
+    else:
+        hi = al_wrap((p + max_gap))
+        hi_c = (al_len(seg) if (hi > al_len(seg)) else hi)
+        lo = al_wrap((p + min_gap))
+        ok = (
+            (al_bool((not al_truthy(align4))) or al_bool(al_num_eq((p & 3), 0))) and
+            (
+                al_bool((lo < hi_c)) and
+                (
+                    al_bool((string_find(seg, n2, lo) >= lo)) and
+                    al_bool((string_find(seg, n2, lo) <= al_wrap((hi_c - al_len(n2)))))
+                )
+            )
+        )
+        if (al_truthy(ok) and (found >= 0)):
+            return -2
+        elif al_truthy(ok):
+            return xac_elf_find_mh_loop(seg, n1, n2, min_gap, max_gap, align4, al_wrap((p + 1)), p)
+        else:
+            return xac_elf_find_mh_loop(seg, n1, n2, min_gap, max_gap, align4, al_wrap((p + 1)), found)
+
+# Patch an open ELF64 executable fd in place with compile-time `--gc-max-heap` in `rt_w1s_baked_max_heap`.
+# local
+# !caps: !fs
+def xac_patch_elf_max_heap_fd(fd: int, gcmh_s: str) -> XacResult[str]:
+    hdr = fd_pread(fd, 64, 0)
+    if ((al_len(hdr) < 64) or
+        (not al_num_eq(al_at(hdr, 0), 127)) or
+        (not al_num_eq(al_at(hdr, 1), 69)) or
+        (not al_num_eq(al_at(hdr, 2), 76)) or
+        (not al_num_eq(al_at(hdr, 3), 70)) or
+        (not al_num_eq(al_at(hdr, 4), 2))):
+        return cons(None, "cannot apply --gc-max-heap: output is not an ELF64 executable")
+    else:
+        mach = xac_elf_u16(hdr, 18)
+        is_a64 = al_bool(al_num_eq(mach, 183))
+        phoff = xac_elf_u64_lo(hdr, 32)
+        phent = xac_elf_u16(hdr, 54)
+        phnum = xac_elf_u16(hdr, 56)
+        if (((not al_num_eq(mach, 62)) and (not al_truthy(is_a64))) or
+            (phent < 56) or
+            (phnum <= 0) or
+            (phnum > 64)):
+            return cons(None, "cannot apply --gc-max-heap: unsupported ELF64 header layout")
+        else:
+            ph = fd_pread(fd, al_wrap((phent * phnum)), phoff)
+            rx = (None if (al_len(ph) < al_wrap((phent * phnum))) else xac_elf_find_rx_span(ph, 0, phnum, phent))
+            if (rx is None):
+                return cons(None, "cannot apply --gc-max-heap: missing executable PT_LOAD segment")
+            else:
+                rx_off = head(rx)
+                rx_sz = (134217728 if (tail(rx) > 134217728) else tail(rx))
+                seg = fd_pread(fd, rx_sz, rx_off)
+                raw4k = xac_clamp_elf_max_heap_4k(gcmh_s, is_a64)
+                n1 = (
+                    bytes_concat([bytes_u32(3531604000), bytes_u32(4071271072), bytes_u32(4073302272), bytes_u32(4074850912)])
+                    if al_truthy(is_a64)
+                    else bytes_concat([bytes_byte(72), bytes_byte(184), bytes_u32(1431633921), bytes_u32(173231432)])
+                )
+                n2 = (
+                    bytes_concat([bytes_u32(3531604032), bytes_u32(4071271072), bytes_u32(4073302272), bytes_u32(4074850912)])
+                    if al_truthy(is_a64)
+                    else bytes_concat([bytes_byte(72), bytes_byte(184), bytes_u32(1431633922), bytes_u32(173231432)])
+                )
+                pos = xac_elf_find_mh_loop(seg, n1, n2, (16 if al_truthy(is_a64) else 10), (44 if al_truthy(is_a64) else 36), is_a64, 0, -1)
+                if al_num_eq(pos, -1):
+                    return cons(True, "")
+                elif (pos < 0):
+                    return cons(None, "cannot apply --gc-max-heap: ambiguous rt_w1s_baked_max_heap site")
+                elif al_truthy(is_a64):
+                    i0 = (3531603968 | al_wrap(((raw4k & 65535) << 5)))
+                    i1 = (4070572032 | al_wrap((((raw4k >> 16) & 65535) << 5)))
+                    w = fd_pwrite(fd, bytes_concat([bytes_u32(i0), bytes_u32(i1)]), al_wrap((rx_off + pos)))
+                    if al_num_eq(w, 8):
+                        return cons(True, "")
+                    else:
+                        return cons(None, "cannot apply --gc-max-heap: failed patching AArch64 cap")
+                else:
+                    w = fd_pwrite(fd, bytes_u32(raw4k), al_wrap((rx_off + al_wrap((pos + 2)))))
+                    if al_num_eq(w, 4):
+                        return cons(True, "")
+                    else:
+                        return cons(None, "cannot apply --gc-max-heap: failed patching x86-64 cap")
+
+# Propagate compile-time `--gc-max-heap` into a staged ELF64 executable without altering file permissions.
+# !caps: (!fs !try)
+def xac_patch_elf_max_heap(bin_path: str, gcmh_s: str) -> XacResult[str]:
+    fd = fd_open(bin_path, 66, 0)
+    if (fd < 0):
+        return cons(None, ("cannot open staged ELF for --gc-max-heap propagation: " + bin_path))
+    else:
+        tr = xa_try((lambda : xac_patch_elf_max_heap_fd(fd, gcmh_s)))
+        _cl = fd_close(fd)
+        if al_eq(al_at(tr, 0), sym("ok")):
+            return al_at(tr, 1)
+        else:
+            return cons(None, ("failed applying --gc-max-heap to ELF64 output: " + str(al_at(tr, 1))))
+
 # Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 # !caps: (!io !fs !exec !try)
 def xac_build_elf_as(opts: XacOpts, compiler: str, bin_path: str, bname: str, t0: int, emit_ok: bool) -> int:
@@ -1561,10 +1701,16 @@ def xac_build_elf_as(opts: XacOpts, compiler: str, bin_path: str, bname: str, t0
                 return xac_err("compiler produced no output")
         else:
             gcsz_s = opts.get("gc-size")
-            pr = (
+            gcmh_s = opts.get("gc-max-heap")
+            pr0 = (
                 xac_patch_elf_gc_size(bin_path, gcsz_s)
                 if al_truthy(xac_pos_uint_str(gcsz_s))
                 else cons(True, "")
+            )
+            pr = (
+                xac_patch_elf_max_heap(bin_path, gcmh_s)
+                if (al_truthy(head(pr0)) and al_truthy(xac_pos_uint_str(gcmh_s)))
+                else pr0
             )
             if (head(pr) is None):
                 return xac_err_opts(opts, "compile", tail(pr), 1, t0)
@@ -1577,7 +1723,7 @@ def xac_build_elf(opts: XacOpts, compiler: str, bin_path: str, t0: int, emit_ok:
     return xac_build_elf_as(opts, compiler, bin_path, "x86-64", t0, emit_ok)
 
 # Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
-# (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size` or profiling).
+# (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size`, `--gc-max-heap`, or profiling).
 def xac_fast_eligible_p(opts: XacOpts) -> bool:
     return (
         al_bool((not (opts.get("fast") is None))) and
@@ -1594,10 +1740,13 @@ def xac_fast_eligible_p(opts: XacOpts) -> bool:
                             (
                                 al_bool((opts.get("gc-size") is None)) and
                                 (
-                                    al_bool((opts.get("verify-ir") is None)) and
+                                    al_bool((opts.get("gc-max-heap") is None)) and
                                     (
-                                        al_bool((not al_equal(opts.get("fp-contract"), "fast"))) and
-                                        (al_bool((opts.get("profile") is None)) and al_bool((opts.get("debug-info") is None)))
+                                        al_bool((opts.get("verify-ir") is None)) and
+                                        (
+                                            al_bool((not al_equal(opts.get("fp-contract"), "fast"))) and
+                                            (al_bool((opts.get("profile") is None)) and al_bool((opts.get("debug-info") is None)))
+                                        )
                                     )
                                 )
                             )

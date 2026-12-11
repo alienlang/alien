@@ -1116,7 +1116,7 @@ pub fn xar_cs_add_data_fields(vn: Val, fnames: Val, acc: Val) -> Val {
 
 /// Record generated data constructor, predicate (`V-p`), and field accessor names in the top-level shadow map.
 pub fn xar_cs_add_data_variants(vs: Val, acc: Val) -> Val {
-    if vs.is_none() {
+    if (!pairp(vs)) {
         acc
     } else {
         let v = head(vs);
@@ -1166,7 +1166,7 @@ pub fn xar_cs_add_impl_members(ds: Val, acc: Val) -> Val {
 
 /// Collect all top-level and module-nested definition, macro, struct, data, and `:only`-imported names that shadow builtin aliases.
 pub fn xar_cs_collect_topfns_loop(forms: Val, acc: Val) -> Val {
-    if forms.is_none() {
+    if (!pairp(forms)) {
         acc
     } else {
         let f = head(forms);

@@ -3896,17 +3896,39 @@ def xa_air_opt_l_fn_core(fn0):
         else cons(sp_blks2, None)
     )
     rr1 = (None if (al_truthy(tail(sp)) or al_truthy(tail(sp2)) or al_truthy(tail(sp3))) else rr0)
-    sc = (
+    sc0 = (
         [head(tr0), blkidx2, None, (cons([0], map_put({}, 0, 0)) if al_num_eq(sp2_nb, 1) else None)]
         if (sp2_nb <= 1)
         else xa_air_opt_l_simp_cfg_core(head(tr0), blocks0, blkidx2, valtbl2, rr1, (has_hnd if al_truthy(has_hnd) else has_hcase), has_hcase)
+    )
+    o2_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "loop-opt")
+    sc = (
+        xa_air_opt_l_sc_sr_cascade(
+            nth(0, sc0),
+            nth(1, sc0),
+            valtbl2,
+            nth(3, sc0),
+            has_hnd,
+            has_hcase,
+            True,
+            6
+        )
+        if (al_truthy(o2_p) and al_truthy(nth(2, sc0)) and (al_len(nth(0, sc0)) > 1))
+        else sc0
     )
     sc_blks = nth(0, sc)
     sc_blkidx = nth(1, sc)
     sc_chg = nth(2, sc)
     sc_rr = nth(3, sc)
-    o2_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "loop-opt")
-    gv = xa_air_opt_gvn_jt_v(sc_blks, sc_blkidx, sc_rr, None, valtbl2, has_hnd, has_hcase, o2_p)
+    valtbl3 = (
+        valtbl2
+        if al_eq(sc, sc0)
+        else (
+            lambda vr3:
+                (valtbl2 if (vr3 is None) else nth(0, vr3))
+        )(xa_air_opt_rebuild_vt_loop(sc_blks, 0, al_len(sc_blks), {}, None, 0))
+    )
+    gv = xa_air_opt_gvn_jt_v(sc_blks, sc_blkidx, sc_rr, None, valtbl3, has_hnd, has_hcase, o2_p)
     tr1 = (
         xa_air_opt_l_jump_thread_core_opt(head(gv), has_hcase)
         if al_truthy(nth(2, gv))
@@ -3977,9 +3999,9 @@ def xa_air_opt_l_mod(lmod):
         return xa_air_err("xa-air-opt-l-mod: expected air-mod record")
     else:
         fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(lmod), xa_air_mod_data(lmod))
-        fns1 = xa_air_ptw_post_fns(
+        fns1 = xa_air_ptw_post_fns_data(
             xa_air_ptw_mod_pass_safe(xa_air_opt_l_fns_pre_loop(fns0, None), xa_air_mod_data(lmod)),
-            None
+            xa_air_mod_data(lmod)
         )
         priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged")
         fns = xa_air_l_fix_effects_opts(fns1, priv_p)
@@ -4061,10 +4083,15 @@ def xa_air_opt_l_sr_void_inst(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m
     )
     nfstore = (xa_air_opt_l_update_fstore(iargs, valtbl, nalloc) if al_equal(opstr, "l.store") else (None if ((not (fstore_m is None)) and al_truthy(xa_air_opt_l_sr_kills_mem_p(ins))) else fstore_m))
     next = (ext if (al_eq(nfstore, fstore_m) and al_eq(nalloc, alloc_m)) else [fit61_m, nalloc, nfstore])
-    sxf = (
+    sxf0 = (
         xa_air_opt_l_fold_storex_inst(iargs, ifacts, isrc, iattrs, ci64_m)
         if al_equal(opstr, "l.storex")
         else None
+    )
+    sxf = (
+        xa_word_l_fold_storex_add(iargs, ifacts, isrc, iattrs, def_m)
+        if ((sxf0 is None) and al_equal(opstr, "l.storex"))
+        else sxf0
     )
     ins1 = (ins if (sxf is None) else sxf)
     schg1 = (sub_chg if al_truthy(sub_chg) else al_bool((not (sxf is None))))

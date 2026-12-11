@@ -2428,9 +2428,19 @@ func xctRtSslotTls13(c XaiCfgMap, opn bool, name string, args []any, site string
 	sids := xctBaseIds(strA)
 	ms, _ := xctRgReadMeta(c2, sids)
 	c3 := func() any { if alTruthy(ms) { return xctViol(c2, alCat(where, ": secret length passed to ", name)) }; return c2 }()
-	c4 := xctRgPut(c3, site, nil, true, nil, "str")
+	bsite := alCat(site, "_b")
+	c4 := func() any {
+		if alTruthy(opn) {
+			cb := xctRgPut(c3, bsite, true, true, nil, "str")
+			cp := xctRgPut(cb, site, nil, true, nil, "obj")
+			fm := alPut(alPut(map[any]any{}, 8, xctMk(true, 0, 0, nil, true, nil, nil)), 16, xctWithRs(xctPtrAv(bsite, "str"), alPut(map[any]any{}, bsite, true), nil))
+			return xctFldInit(cp, site, fm)
+		} else {
+			return xctRgPut(c3, site, nil, true, nil, "str")
+		}
+	}()
 	rs := alPut(map[any]any{}, site, true)
-	ret := func() any { if alTruthy(opn) { return xctWithPo(xctMk(nil, 0, 0, nil, nil, rs, nil), 2) }; return xctWithRs(xctPtrAv(site, "str"), rs, nil) }()
+	ret := func() any { if alTruthy(opn) { return xctWithPo(xctMk(nil, 0, 0, nil, nil, rs, nil), 1) }; return xctWithRs(xctPtrAv(site, "str"), rs, nil) }()
 	return c4, ret
 }
 

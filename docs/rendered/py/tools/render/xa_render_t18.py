@@ -124,7 +124,7 @@ def xar_t18_aliases(forms, acc: dict[Any, Any]) -> dict[Any, Any]:
     else:
         f = head(forms)
         h = (head(f) if pairp(f) else None)
-        raw = (head(tail(f)) if pairp(f) else None)
+        raw = (head(tail(f)) if (pairp(f) and pairp(tail(f))) else None)
         name = (
             head(raw)
             if (pairp(raw) and

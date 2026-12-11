@@ -1690,7 +1690,8 @@ xa_air_fact_valid_p(F) ->
             true -> Hd = al_car(F),
             N = xa_list_len(F),
             case ((Hd =:= "kind") andalso (N =:= 2)) of
-                true -> (is_list(al_nth(1, F)) andalso (not al_null(xa_air_kind_info(al_nth(1, F)))));
+                true -> (is_list(al_nth(1, F)) andalso
+                    ((al_nth(1, F) =:= "list") orelse (not al_null(xa_air_kind_info(al_nth(1, F))))));
                 false -> case ((Hd =:= "tag") andalso (N =:= 2)) of
                     true -> Tg = al_nth(1, F),
                     (is_number(Tg) andalso (Tg >= 0) andalso (Tg =< 7));

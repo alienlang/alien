@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 76 fns, 2 structs | 0 effectful]
+% [Alien pure view (erlang) | 78 fns, 2 structs | 0 effectful]
 -module(acr_grpc_codec).
 -export([imin/2, ms_until/2, u32_be/1, u16_be/1, rd_u16/2, rd_u32/2, starts_with/2, ends_with/2, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, parse_digits/4, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, md_to_wire/3, grpc_binary_metadata_values/2, md_decode/1, pairs_to_map/2, grpc_content_type_p/1, gs_flood_new/0, gs_flood_ctl/1, gs_flood_open/1, gs_flood_reset/1, make_gsreqhdrs_err/3, gs_parse_hdrs/5, gs_req_hdrs/1, gs_hpack_decode/7, strip_headers/2, strip_data/2, chunks_len/2, header_frames/7, status_pairs/3, resp_pairs/0, call_headers/2, parse_status/1, grpc_path_ok/1]).
 
@@ -252,7 +252,7 @@ grpc_base64_decode(S) ->
         false -> b64_dec_loop(S, 0, N, 0, 0, nil)
     end.
 
-%% Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit.
+%% Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on any non-digit or overflow.
 % -spec parse_digits(string(), integer(), integer(), integer()) -> integer().
 parse_digits(S, I, N, Acc) ->
     case (I >= N) of
@@ -260,7 +260,12 @@ parse_digits(S, I, N, Acc) ->
         false ->
             C = al_at(S, I),
             case ((C >= 48) andalso (C =< 57)) of
-                true -> parse_digits(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + al_wrap((C - 48)))));
+                true ->
+                    D = al_wrap((C - 48)),
+                    case ((Acc > 115292150460684697) orelse ((Acc =:= 115292150460684697) andalso (D > 5))) of
+                        true -> -1;
+                        false -> parse_digits(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + D)))
+                    end;
                 false -> -1
             end
     end.
@@ -728,22 +733,25 @@ pseudo_scheme_ok(S) ->
         false -> nil
     end.
 
-%% True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path).
+%% True for a valid RFC 9113 Section 8.3.1 :authority or host value (non-empty host[:port]).
 % local
 % -spec pseudo_authority_ok(string()) -> boolean().
 pseudo_authority_ok(A) ->
-    N = al_len(A),
-    case (N > 0) of
-        true ->
-            case al_truthy(path_ok_loop(A, 0, N)) of
-                true ->
-                    ((bytes_find_byte(A, 0, 64) < 0) andalso
-                        (bytes_find_byte(A, 0, 47) < 0) andalso
-                        (bytes_find_byte(A, 0, 63) < 0) andalso
-                        (bytes_find_byte(A, 0, 35) < 0));
-                false -> nil
-            end;
-        false -> nil
+    case (al_len(A) > 0) of true -> http1_lex:valid_host_value_p(A); false -> nil end.
+
+%% True for message-framing/routing headers forbidden in trailers (RFC 9110 Section 6.5.1).
+% local
+% -spec gs_forbidden_trailer_p(string()) -> boolean().
+gs_forbidden_trailer_p(K) ->
+    ((K =:= "content-length") orelse (K =:= "host") orelse (K =:= "te")).
+
+%% Parse a non-empty decimal content-length value, or -1 if malformed or overflowing.
+% local
+% -spec gs_parse_clen(string()) -> integer().
+gs_parse_clen(V) ->
+    case (al_len(V) =:= 0) of
+        true -> -1;
+        false -> parse_digits(V, 0, al_len(V), 0)
     end.
 
 %% True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).
@@ -820,27 +828,59 @@ gs_parse_hdrs(Pairs, TrailersP, SeenReg, R, Frags) ->
                             true -> make_gsreqhdrs_err(Ps, Hs, "invalid header name");
                             false -> case al_truthy(conn_specific_p(K)) of
                                 true -> make_gsreqhdrs_err(Ps, Hs, ("connection-specific header " ++ K));
-                                false -> case ((K =:= "te") andalso (not (V =:= "trailers"))) of
-                                    true -> make_gsreqhdrs_err(Ps, Hs, "te other than trailers");
-                                    false -> Prev = al_map_get_or(Frags, K, nil),
-                                    Parts = case (Prev =:= nil orelse Prev =:= []) of
-                                        true -> [V];
-                                        false ->
-                                            [V | al_cons(case (K =:= "cookie") of
+                                false -> case (al_truthy(TrailersP) andalso al_truthy(gs_forbidden_trailer_p(K))) of
+                                    true -> make_gsreqhdrs_err(Ps, Hs, ("forbidden trailer header " ++ K));
+                                    false -> case (K =:= "te") of
+                                        true -> case ((not (V =:= "trailers")) orelse maps:is_key("te", Frags)) of
+                                            true -> make_gsreqhdrs_err(Ps, Hs, "te other than single trailers");
+                                            false -> gs_parse_hdrs(al_cdr(Pairs), TrailersP, true, R, al_put(Frags, K, [V]))
+                                        end;
+                                        false -> case ((not al_truthy(TrailersP)) andalso (K =:= "host")) of
+                                            true -> case (maps:is_key("host", Frags) orelse (not al_truthy(pseudo_authority_ok(V)))) of
+                                                true -> make_gsreqhdrs_err(Ps, Hs, "duplicate or invalid host header");
+                                                false -> gs_parse_hdrs(al_cdr(Pairs), TrailersP, true, R, al_put(Frags, K, [V]))
+                                            end;
+                                            false -> case ((not al_truthy(TrailersP)) andalso (K =:= "content-length")) of
+                                                true -> N = gs_parse_clen(V),
+                                                Prev = al_map_get_or(Frags, "content-length", nil),
+                                                case (N < 0) of
+                                                    true -> make_gsreqhdrs_err(Ps, Hs, "invalid content-length");
+                                                    false -> case ((not (Prev =:= nil orelse Prev =:= [])) andalso (not (gs_parse_clen(al_car(Prev)) =:= N))) of
+                                                        true -> make_gsreqhdrs_err(Ps, Hs, "conflicting content-length");
+                                                        false -> gs_parse_hdrs(
+                                                            al_cdr(Pairs),
+                                                            TrailersP,
+                                                            true,
+                                                            R,
+                                                            case (Prev =:= nil orelse Prev =:= []) of
+                                                                true -> al_put(Frags, K, [V]);
+                                                                false -> Frags
+                                                            end
+                                                        )
+                                                    end
+                                                end;
+                                                false -> Prev_1 = al_map_get_or(Frags, K, nil),
+                                                Parts = case (Prev_1 =:= nil orelse Prev_1 =:= []) of
+                                                    true -> [V];
+                                                    false ->
+                                                        [V | al_cons(case (K =:= "cookie") of
     true -> "; ";
     false -> ", "
-end, Prev)]
-                                    end,
-                                    gs_parse_hdrs(
-                                        al_cdr(Pairs),
-                                        TrailersP,
-                                        true,
-                                        R,
-                                        case al_truthy(TrailersP) of
-                                            true -> Frags;
-                                            false -> al_put(Frags, K, Parts)
+end, Prev_1)]
+                                                end,
+                                                gs_parse_hdrs(
+                                                    al_cdr(Pairs),
+                                                    TrailersP,
+                                                    true,
+                                                    R,
+                                                    case al_truthy(TrailersP) of
+                                                        true -> Frags;
+                                                        false -> al_put(Frags, K, Parts)
+                                                    end
+                                                )
+                                            end
                                         end
-                                    )
+                                    end
                                 end
                             end
                         end
@@ -854,6 +894,7 @@ end, Prev)]
 gs_req_hdrs(Pairs) ->
     R = gs_parse_hdrs(Pairs, nil, nil, make_gsreqhdrs("", #{}, #{}), #{}),
     Ps = gsreqhdrs_pseudo(R),
+    Hs = gsreqhdrs_headers(R),
     case (not (gsreqhdrs_err(R) =:= "")) of
         true -> R;
         false -> case (not (maps:is_key(":method", Ps) andalso maps:is_key(":scheme", Ps) andalso maps:is_key(":path", Ps))) of
@@ -870,7 +911,12 @@ gs_req_hdrs(Pairs) ->
                         false -> case (maps:is_key(":authority", Ps) andalso
                             (not al_truthy(pseudo_authority_ok(maps:get(":authority", Ps, nil))))) of
                             true -> gsreqhdrs_with_err(R, "invalid :authority pseudo-header");
-                            false -> R
+                            false -> case (maps:is_key(":authority", Ps) andalso
+                                maps:is_key("host", Hs) andalso
+                                (not (string:lowercase(maps:get(":authority", Ps, nil)) =:= string:lowercase(maps:get("host", Hs, nil))))) of
+                                true -> gsreqhdrs_with_err(R, "conflicting :authority and host");
+                                false -> R
+                            end
                         end
                     end
                 end

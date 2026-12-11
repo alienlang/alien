@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 27 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 29 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -22,16 +22,45 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 def xa_air_rt_w1r5_push_u32(w, acc):
     return cons(((w >> 24) & 255), cons(((w >> 16) & 255), cons(((w >> 8) & 255), cons((w & 255), acc))))
 
-# Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0).
+# Map natural 8x8 index (0..63) to JPEG zigzag index (0..63) for the read-only FDCT table.
+# local
+def xa_air_rt_w1r5_n2z_one(nat):
+    r = (nat >> 3)
+    c = (nat & 7)
+    s = al_wrap((r + c))
+    if (s <= 7):
+        tri = (al_wrap((s * al_wrap((s + 1)))) >> 1)
+        if al_num_eq((s & 1), 0):
+            return al_wrap((tri + c))
+        else:
+            return al_wrap((tri + r))
+    else:
+        s2 = al_wrap((14 - s))
+        tri = al_wrap((64 - (al_wrap((al_wrap((s2 + 1)) * al_wrap((s2 + 2)))) >> 1)))
+        if al_num_eq((s & 1), 0):
+            return al_wrap((tri + al_wrap((c - al_wrap((s - 7))))))
+        else:
+            return al_wrap((tri + al_wrap((r - al_wrap((s - 7))))))
+
+# Append 64-byte nat->zz table onto reversed accumulator acc (occupies bytes 1024..1087 of rt_d_w1r5_qrecip).
+# local
+def xa_air_rt_w1r5_n2z_loop(i, acc):
+    if (i >= 64):
+        return reverse(acc)
+    else:
+        return xa_air_rt_w1r5_n2z_loop(al_wrap((i + 1)), cons(xa_air_rt_w1r5_n2z_one(i), acc))
+
+# Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0),
+# followed by 64-byte nat->zz lookup table at byte offset 1024.
 # local
 def xa_air_rt_w1r5_qrecip_loop(q, acc):
     if (q >= 256):
-        return reverse(acc)
+        return xa_air_rt_w1r5_n2z_loop(0, acc)
     else:
         r = (0 if al_num_eq(q, 0) else al_div(al_wrap((16777215 + q)), q))
         return xa_air_rt_w1r5_qrecip_loop(al_wrap((q + 1)), xa_air_rt_w1r5_push_u32(r, acc))
 
-# Returns the 1 KiB exact 24-bit reciprocal table bytes for JPEG FDCT quantization (q in 1..255).
+# Returns the 1088-byte read-only FDCT table (1024B 24-bit reciprocals + 64B nat->zz at offset 1024).
 def xa_air_rt_w1r5_qrecip_bytes():
     return xa_air_rt_w1r5_qrecip_loop(0, None)
 
@@ -2772,28 +2801,49 @@ def xa_air_rt_w1r5_fdct_routine():
                     sym("let"),
                     [
                         [sym("qp0"), sym("i64"), [sym("+"), [sym("+"), sym("qw"), 11], [sym("shl"), sym("qoff"), 3]]],
-                        [sym("k"), sym("i64"), 0]
+                        [sym("k"), sym("i64"), 0],
+                        [sym("qacc"), sym("i64"), 0]
                     ],
                     [
                         sym("while"),
-                        [sym("<"), sym("k"), 64],
+                        [sym("<"), sym("k"), 512],
                         [
-                            sym("let"),
+                            sym("let*"),
                             [
+                                [sym("q0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("qp0")], sym("k")]],
                                 [
-                                    sym("qv"),
+                                    sym("q1"),
                                     sym("i64"),
-                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("qp0")], [sym("shl"), sym("k"), 3]]
-                                ]
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("qp0")], [sym("+"), sym("k"), 8]]
+                                ],
+                                [
+                                    sym("q2"),
+                                    sym("i64"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("qp0")], [sym("+"), sym("k"), 16]]
+                                ],
+                                [
+                                    sym("q3"),
+                                    sym("i64"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("qp0")], [sym("+"), sym("k"), 24]]
+                                ],
+                                [sym("m0"), sym("i64"), [sym("or"), [sym("-"), sym("q0"), 1], [sym("-"), 255, sym("q0")]]],
+                                [sym("m1"), sym("i64"), [sym("or"), [sym("-"), sym("q1"), 1], [sym("-"), 255, sym("q1")]]],
+                                [sym("m2"), sym("i64"), [sym("or"), [sym("-"), sym("q2"), 1], [sym("-"), 255, sym("q2")]]],
+                                [sym("m3"), sym("i64"), [sym("or"), [sym("-"), sym("q3"), 1], [sym("-"), 255, sym("q3")]]]
                             ],
                             [
-                                sym("if"),
-                                [sym("or"), [sym("<"), sym("qv"), 1], [sym(">"), sym("qv"), 255]],
-                                [sym("tailcall"), "rt_prim_oob_val"]
+                                sym("set!"),
+                                sym("qacc"),
+                                [
+                                    sym("or"),
+                                    sym("qacc"),
+                                    [sym("or"), [sym("or"), sym("m0"), sym("m1")], [sym("or"), sym("m2"), sym("m3")]]
+                                ]
                             ]
                         ],
-                        [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
-                    ]
+                        [sym("set!"), sym("k"), [sym("+"), sym("k"), 32]]
+                    ],
+                    [sym("if"), [sym("<"), sym("qacc"), 0], [sym("tailcall"), "rt_prim_oob_val"]]
                 ],
                 [
                     sym("let*"),

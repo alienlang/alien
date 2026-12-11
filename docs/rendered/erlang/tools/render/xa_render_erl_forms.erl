@@ -46,7 +46,14 @@ xar_erl_render_defun(Form, IsLocal, IsMacro, Env0, Stbl, Doc, Annotate) ->
     {values, TparamsAll, Evars} = xar_partition_tparams(Tparams0),
     Lenvs = xar_t12_len_tparams(Form, TparamsAll),
     Tparams = xar_t12_strip_len_tps(TparamsAll, Lenvs, nil),
-    Params = xar_append_fast(xar_t15_erl_where_params(al_car(al_cdr(Form))), al_car(al_cdr(al_cdr(Form)))),
+    RawPs = al_car(al_cdr(al_cdr(Form))),
+    Params = xar_append_fast(
+        xar_t15_erl_where_params(al_car(al_cdr(Form))),
+        case al_truthy(xar_proper_list_p(RawPs)) of
+            true -> RawPs;
+            false -> nil
+        end
+    ),
     Rest = al_cdr(al_cdr(al_cdr(Form))),
     Kw = xar_erl_env_kw(Env0),
     Cm = xar_erl_env_curmod(Env0),
@@ -170,7 +177,7 @@ end ++ xar_t15_erl_where_comment(al_car(al_cdr(Form)), Env1, StblTp)),
 %% Collect `(raw-field-str . mangled-field-atom)` pairs so getters/updaters derive names from raw
 %% Alien field spellings while record patterns match the mangled Erlang field atoms.
 xar_erl_struct_field_pairs(Fields, Kw, Acc) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             {values, Fsym, _Ht, _Ty} = xar_split_typed_item(al_car(Fields)),
@@ -307,19 +314,21 @@ xar_erl_data_var_type(V, Env, Stbl, Tpset) ->
     Kw = xar_erl_env_kw(Env),
     case is_atom(V) of
         true -> ("{" ++ xar_erl_adt_tag(al_str(V), Kw) ++ "}");
-        false ->
-            Vraw = al_str(al_car(V)),
+        false -> case (not (is_list(V) andalso V =/= [])) of
+            true -> "any()";
+            false -> Vraw = al_str(al_car(V)),
             Tag = xar_erl_adt_tag(Vraw, Kw),
             Ftys = xar_erl_data_field_types(al_cdr(V), Env, Stbl, Tpset, nil),
             case (Ftys =:= nil orelse Ftys =:= []) of
                 true -> ("{" ++ Tag ++ "}");
                 false -> ("{" ++ Tag ++ ", " ++ string_join(Ftys, ", ") ++ "}")
             end
+        end
     end.
 
 %% Render the field types of an ADT variant into Erlang Dialyzer type strings, defaulting untyped fields to `any()`.
 xar_erl_data_field_types(Fields, Env, Stbl, Tpset, Acc) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             {values, _Fsym, HasTy, Ty} = xar_split_typed_item(al_car(Fields)),
@@ -337,7 +346,7 @@ xar_erl_data_field_types(Fields, Env, Stbl, Tpset, Acc) ->
 
 %% Render all variants of a `(data ...)` sum type into `{tag, ...}` Erlang tagged-tuple type expressions.
 xar_erl_data_variants_types(Vs, Env, Stbl, Tpset, Acc) ->
-    case (Vs =:= nil orelse Vs =:= []) of
+    case (not (is_list(Vs) andalso Vs =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             xar_erl_data_variants_types(

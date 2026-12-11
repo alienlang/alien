@@ -5431,7 +5431,7 @@ xa_be_x64_single_ret_fn_p(AirFn) ->
 %% Replace rbp-framed prologue/epilogue in spill-free uncounted functions (`no-tc`+`noguard`, or call/trap-free leaves)
 %% with compact push/pop, and strip redundant `gs:[224]` clears on verified `"sv-nomv"` functions.
 xa_be_x64_compact_raw_frame(Ir, AirFn, Fr, NoguardP, HasFpGetP) ->
-    Ir0 = xa_be_x64_strip_sv_nomv(Ir, AirFn),
+    Ir0 = xa_be_x64_dedup_lea_r11(xa_be_x64_strip_sv_nomv(Ir, AirFn)),
     NoTcP = xa_air_v_has_attr_p(xa_air_fn_attrs(AirFn), "no-tc"),
     RawOk = case al_truthy(NoguardP) of true -> NoTcP; false -> nil end,
     Fname = xa_air_fn_name(AirFn),

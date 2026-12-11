@@ -201,6 +201,8 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // import acr_h2 as h2
 
+// import acr_h2_conn as h2c
+
 // import acr_tls as tls
 
 // import acr_proto as pb
@@ -1843,22 +1845,10 @@ func gcOnFinish(st GcConn, sid int64, replyTo AlPid[GcReply], tok int64) GcConn 
 	}
 }
 
-// Parse HTTP response status and regular headers from decoded HPACK pairs.
+// True when stream id sid is invalid or still idle on this client connection (even or >= next-sid).
 // local
-func gcParseRespHdrs(pairs []struct{ Head string; Tail string }, status int64, hdrs map[string]string) struct{ Head int64; Tail map[string]string } {
-	if (pairs == nil) {
-		return struct{ Head int64; Tail map[string]string }{Head: status, Tail: hdrs}
-	} else {
-		k := alHead(alHead(pairs))
-		v := alTail(alHead(pairs))
-		if alEqual(k, ":status") {
-			return gcParseRespHdrs(alTail(pairs), gc.parseDigits(v, 0, alLen(v), 0), hdrs)
-		} else if ((alLen(k) > 0) && (alAt(k, 0) == 58)) {
-			return gcParseRespHdrs(alTail(pairs), status, hdrs)
-		} else {
-			return gcParseRespHdrs(alTail(pairs), status, alPut(hdrs, k, v))
-		}
-	}
+func gcIdleOrBadSidP(st GcConn, sid int64) bool {
+	return ((sid <= 0) || ((sid & 1) == 0) || (sid >= gcconnNextSid(st)))
 }
 
 // Interpret terminal gRPC status from response headers or trailers.
@@ -1918,10 +1908,19 @@ func gcFinishHeaders(st GcConn, sid int64, block string, es bool) *GcConn {
 		} else {
 			s := alGet(ss, sid)
 			if (!alTruthy(gcstreamHeadersDone(s))) {
-				pr := gcParseRespHdrs(pairs, 0, map[any]any{})
-				hst := alHead(pr)
-				hdrs := gc.mdDecode(alTail(pr))
-				if ((hst >= 100) && (hst < 200)) {
+				ph := h2c.parseHeaderBlock(pairs, 1)
+				perr := h2c.h2parsedheadersErr(ph)
+				hst := h2c.h2parsedheadersStatus(ph)
+				hdrs := gc.mdDecode(h2c.h2parsedheadersHeaders(ph))
+				if (!(alEqual(perr, ""))) {
+					return gcCompleteStream(
+						gcPush(st1, h2.acrH2FrameRstStream(sid, 1)),
+						sid,
+						13,
+						alCat("malformed response headers: ", perr),
+						map[any]any{},
+					)
+				} else if ((hst >= 100) && (hst < 200)) {
 					if (alTruthy(es) || (hst == 101)) {
 						return gcCompleteStream(
 							gcPush(st1, h2.acrH2FrameRstStream(sid, 1)),
@@ -1961,11 +1960,22 @@ func gcFinishHeaders(st GcConn, sid int64, block string, es bool) *GcConn {
 					map[any]any{},
 				)
 			} else {
-				pr := gcParseRespHdrs(pairs, 0, map[any]any{})
-				trl := gc.mdDecode(alTail(pr))
-				fr := func() any { if alTruthy(grpcInputPendingP(gcstreamInBuf(s))) { return alCons(13, "truncated grpc response frame") }; return nil }()
-				stMsg := func() any { if (!(fr == nil)) { return fr }; return gcResolveStatus(gcstreamHttpStatus(s), gcstreamHeaders(s), trl, nil) }()
-				return gcCompleteStream(st1, sid, alHead(stMsg), alTail(stMsg), trl)
+				ph := h2c.parseHeaderBlock(pairs, 2)
+				perr := h2c.h2parsedheadersErr(ph)
+				if (!(alEqual(perr, ""))) {
+					return gcCompleteStream(
+						gcPush(st1, h2.acrH2FrameRstStream(sid, 1)),
+						sid,
+						13,
+						alCat("malformed trailers: ", perr),
+						map[any]any{},
+					)
+				} else {
+					trl := gc.mdDecode(h2c.h2parsedheadersHeaders(ph))
+					fr := func() any { if alTruthy(grpcInputPendingP(gcstreamInBuf(s))) { return alCons(13, "truncated grpc response frame") }; return nil }()
+					stMsg := func() any { if (!(fr == nil)) { return fr }; return gcResolveStatus(gcstreamHttpStatus(s), gcstreamHeaders(s), trl, nil) }()
+					return gcCompleteStream(st1, sid, alHead(stMsg), alTail(stMsg), trl)
+				}
 			}
 		}
 	}
@@ -1996,7 +2006,9 @@ func gcOnData(st GcConn, frame h2.H2frame) *GcConn {
 	n := alLen(payload)
 	es := (!((flags & 1) == 0))
 	cwin := alWrap((gcconnConnRecvWin(st) - n))
-	if (cwin < 0) {
+	if alTruthy(gcIdleOrBadSidP(st, sid)) {
+		return gcFatal(st, 1, "DATA on idle or invalid stream")
+	} else if (cwin < 0) {
 		return gcFatal(st, 3, "connection receive window exceeded")
 	} else {
 		st0 := gcCreditConn(gcconnWithConnRecvWin(st, cwin), n)
@@ -2168,6 +2180,8 @@ func gcOnWindowUpdate(st GcConn, sid int64, inc int64) *GcConn {
 		} else {
 			return gcDrain(gcPut(st, sid, gcstreamWithSendWin(s, nw)))
 		}
+	} else if alTruthy(gcIdleOrBadSidP(st, sid)) {
+		return gcFatal(st, 1, "WINDOW_UPDATE on idle or invalid stream")
 	} else {
 		return st
 	}
@@ -2222,33 +2236,41 @@ func gcOnFrame(st GcConn, frame h2.H2frame) *GcConn {
 	} else if (ftype == 0) {
 		return gcOnData(st, frame)
 	} else if (ftype == 1) {
-		es := (!((flags & 1) == 0))
-		eh := (!((flags & 4) == 0))
-		block := gc.stripHeaders(flags, payload)
-		if alTruthy(eh) {
-			return gcFinishHeaders(st, sid, block, es)
+		if alTruthy(gcIdleOrBadSidP(st, sid)) {
+			return gcFatal(st, 1, "HEADERS on idle or invalid stream")
 		} else {
-			return gcconnWithContEs(gcconnWithContChunks(gcconnWithContSid(st, sid), []any{block}), es)
+			es := (!((flags & 1) == 0))
+			eh := (!((flags & 4) == 0))
+			block := gc.stripHeaders(flags, payload)
+			if alTruthy(eh) {
+				return gcFinishHeaders(st, sid, block, es)
+			} else {
+				return gcconnWithContEs(gcconnWithContChunks(gcconnWithContSid(st, sid), []any{block}), es)
+			}
 		}
 	} else if (ftype == 3) {
-		ecode := gc.rdU32(payload, 0)
-		return gcCompleteStream(
-			st,
-			sid,
-			func() any {
-				if (ecode == 8) {
-					return 1
-				} else if (ecode == 7) {
-					return 14
-				} else if (ecode == 11) {
-					return 8
-				} else {
-					return 13
-				}
-			}(),
-			alCat("stream reset (HTTP/2 error ", alStr(ecode), ")"),
-			map[any]any{},
-		)
+		if alTruthy(gcIdleOrBadSidP(st, sid)) {
+			return gcFatal(st, 1, "RST_STREAM on idle or invalid stream")
+		} else {
+			ecode := gc.rdU32(payload, 0)
+			return gcCompleteStream(
+				st,
+				sid,
+				func() any {
+					if (ecode == 8) {
+						return 1
+					} else if (ecode == 7) {
+						return 14
+					} else if (ecode == 11) {
+						return 8
+					} else {
+						return 13
+					}
+				}(),
+				alCat("stream reset (HTTP/2 error ", alStr(ecode), ")"),
+				map[any]any{},
+			)
+		}
 	} else if (ftype == 4) {
 		if (!((flags & 1) == 0)) {
 			return st

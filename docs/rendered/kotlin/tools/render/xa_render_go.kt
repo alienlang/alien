@@ -980,7 +980,7 @@ private fun alInit48() {
             xarLRenderTypeList,
             tys(kw, env, stbl, tpset, acc),
             run {
-                if (tys == null) {
+                if (!pairp(tys)) {
                     reverse(acc)
                 } else {
                     xarLRenderTypeList(
@@ -1340,10 +1340,10 @@ private fun alInit55() {
             body(),
             run {
                 when {
-                    body == null -> {
+                    !pairp(body) -> {
                         0L
                     }
-                    body.second == null -> {
+                    !pairp(body.second) -> {
                         xarLExprValuesArity(body.first)
                     }
                     else -> {
@@ -2313,7 +2313,31 @@ fun xarGoRenderBuiltinExpr(expr: Any?, env: Any?, stbl: Any?): Any? {
             hn == "match" ||
             hn == "recv-match" ||
             hn == "setq" ||
-            hn == "while")(xarGoRenderIife(expr, env, stbl)),
+            hn == "while")(
+            run {
+                when {
+                    (hn == "setq" && !(xarProperListLen(args) == 2L && symbolp(args.first))) -> {
+                        "nil"
+                    }
+                    (xarStrEq2(hn, "mv-let", "bind") != null && !(pairp(args) && pairp(args.second))) -> {
+                        "nil"
+                    }
+                    ((hn == "let" ||
+                            hn == "par-let" ||
+                            hn == "let*" ||
+                            hn == "case" ||
+                            hn == "match" ||
+                            hn == "recv-match" ||
+                            hn == "while") &&
+                        !pairp(args)) -> {
+                        "nil"
+                    }
+                    else -> {
+                        xarGoRenderIife(expr, env, stbl)
+                    }
+                }
+            }
+        ),
         (xarAdtCtorHeadP(hn, env, stbl))(xarGoRenderAdtLit(hn, args, env, stbl)),
         (xarT21aCallP(hn, env, stbl))(xarT21aGoCall(hn, args, env, stbl)),
         t(xarGoRenderUserCall(hn, args, env, stbl))

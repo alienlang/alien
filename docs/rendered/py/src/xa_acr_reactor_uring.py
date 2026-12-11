@@ -2134,7 +2134,7 @@ def xa_acr_reactor_uring_submit_routines():
                                                     sym("and"),
                                                     [
                                                         sym("=="),
-                                                        [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sp")], 16], 255],
+                                                        [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sp")], 16], 65535],
                                                         sym("owner")
                                                     ],
                                                     [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp")], 24], sym("id")]
@@ -2363,7 +2363,11 @@ def xa_acr_reactor_uring_submit_routines():
                     ],
                     [sym("sp"), sym("i64"), [sym("call"), "rt_acr_reactor_fdst_ptr", sym("fd")]]
                 ],
-                [sym("if"), [sym("or"), [sym("=="), sym("r"), 0], [sym("=="), sym("sp"), 0]], [sym("ret"), 0]],
+                [
+                    sym("if"),
+                    [sym("or"), [sym("=="), sym("r"), 0], [sym("=="), sym("sp"), 0], [sym("u>="), sym("fd"), 65536]],
+                    [sym("ret"), 0]
+                ],
                 [
                     sym("let"),
                     [
@@ -2465,6 +2469,7 @@ def xa_acr_reactor_uring_watch_routines():
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
+            [sym("if"), [sym("u>="), sym("fd"), 65536], [sym("ret"), 0]],
             [
                 sym("let"),
                 [[sym("old_id"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp")], 24]]],
@@ -2955,7 +2960,7 @@ def xa_acr_reactor_uring_harvest_routines():
                                     [sym("=="), sym("sp"), 0],
                                     [
                                         sym("!="),
-                                        [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sp")], 16], 255],
+                                        [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sp")], 16], 65535],
                                         sym("owner")
                                     ],
                                     [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp")], 24], sym("id")]

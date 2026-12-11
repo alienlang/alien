@@ -1208,7 +1208,7 @@ func xaAirRtW1sRtGcRunInitOldStmt(acrPoolP any) any {
 				alSym("let*"),
 				[]any{
 					[]any{
-						alSym("init_osz"),
+						alSym("init0"),
 						alSym("i64"),
 						[]any{
 							alSym("if"),
@@ -1219,6 +1219,21 @@ func xaAirRtW1sRtGcRunInitOldStmt(acrPoolP any) any {
 							},
 							[]any{alSym("shl"), alSym("nsz"), 1},
 							[]any{alSym("if"), []any{alSym("u<"), alSym("nsz"), 65536}, 65536, alSym("nsz")},
+						},
+					},
+					[]any{alSym("mcap"), alSym("i64"), []any{alSym("call"), "rt_w1s_max_heap_cap"}},
+					[]any{
+						alSym("init_osz"),
+						alSym("i64"),
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym(">"), alSym("mcap"), 0},
+								[]any{alSym("u>"), alSym("init0"), alSym("mcap")},
+							},
+							alSym("mcap"),
+							alSym("init0"),
 						},
 					},
 					[]any{alSym("m"), alSym("i64"), []any{alSym("call"), "rt_acr_old_alloc", alSym("init_osz")}},
@@ -1266,7 +1281,7 @@ func xaAirRtW1sRtGcRunInitOldStmt(acrPoolP any) any {
 				alSym("let*"),
 				[]any{
 					[]any{
-						alSym("init_osz"),
+						alSym("init0"),
 						alSym("i64"),
 						[]any{
 							alSym("if"),
@@ -1277,6 +1292,21 @@ func xaAirRtW1sRtGcRunInitOldStmt(acrPoolP any) any {
 							},
 							[]any{alSym("shl"), alSym("nsz"), 1},
 							[]any{alSym("if"), []any{alSym("u<"), alSym("nsz"), 65536}, 65536, alSym("nsz")},
+						},
+					},
+					[]any{alSym("mcap"), alSym("i64"), []any{alSym("call"), "rt_w1s_max_heap_cap"}},
+					[]any{
+						alSym("init_osz"),
+						alSym("i64"),
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym(">"), alSym("mcap"), 0},
+								[]any{alSym("u>"), alSym("init0"), alSym("mcap")},
+							},
+							alSym("mcap"),
+							alSym("init0"),
 						},
 					},
 					[]any{
@@ -2404,7 +2434,7 @@ func xaAirRtW1sRtGcRunPathCInner(acrPoolP any) any {
 		} else {
 			return nil
 		}
-	}()), alList(alSym("if"), alList(alSym("!="), alSym("ns"), 0), alList(alSym("progn"), alList(alSym("set!"), alSym("ne"), alList(alSym("call"), "rt_w1s_nursery_soft_end", alSym("ns"), alSym("ne"))), alList(alSym("tc-store"), alSym("nursery-end"), alSym("ne")), alList(alSym("hp-set"), alSym("ns")), alList(alSym("hl-set"), alSym("ne")), alList(alSym("if"), alList(alSym("=="), alList(alSym("tc-load"), alSym("sandbox")), 2), alList(alSym("progn"), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tc"), 368)), 0, alSym("ne")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tc"), 408)), 0, alSym("ns")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tc"), 416)), 0, alSym("ns")))), alList(alSym("call-void"), "rt_w1s_sync_arenas", alSym("tc"), alSym("ns")))), alList(alSym("let"), alList(alList(alSym("ysz"), alSym("i64"), alList(alSym("if"), alList(alSym("!="), alSym("ns"), 0), alList(alSym("-"), alSym("ne"), alSym("ns")), 0))), alList(alSym("if"), alList(alSym("=="), alSym("ring_use"), 0), alUnquote(xaAirRtW1sRtGcRunPathCTrim(acrPoolP)), alList(alSym("progn"), alList(alSym("tc-store"), alSym("old-end"), alList(alSym("+"), alSym("new_old"), alList(alSym("call"), "rt_w1s_old_keep", alSym("new_sz"), alList(alSym("-"), alSym("final_to"), alSym("new_old")), alSym("extra_need"), alSym("ysz")))), alList(alSym("if"), alList(alSym("!="), alSym("ring_keep"), 0), alList(alSym("progn"), alList(alSym("tc-store"), alSym("old-alt-start"), alList(alSym("or"), alSym("os"), 1)), alList(alSym("tc-store"), alSym("old-alt-end"), alList(alSym("+"), alSym("os"), alSym("ring_sz")))), alList(alSym("let"), alList(alList(alSym("rm2"), alSym("i64"), alList(alSym("sys"), alSym("mmap"), 0, alSym("ring_sz"), 3, 16418, -1, 0))), alList(alSym("if"), alList(alSym("and"), alList(alSym(">"), alSym("rm2"), 0), alList(alSym("u<="), alSym("rm2"), -4096)), alList(alSym("progn"), alList(alSym("tc-store"), alSym("old-alt-start"), alList(alSym("or"), alSym("rm2"), 1)), alList(alSym("tc-store"), alSym("old-alt-end"), alList(alSym("+"), alSym("rm2"), alSym("ring_sz")))), alList(alSym("let*"), alList(alList(alSym("oe0"), alSym("i64"), alList(alSym("tc-load"), alSym("old-end"))), alList(alSym("te"), alSym("i64"), alList(alSym("+"), alSym("new_old"), alList(alSym("if"), alList(alSym("=="), alList(alSym("arch-id")), 1), alList(alSym("and"), alList(alSym("+"), alList(alSym("-"), alSym("oe0"), alSym("new_old")), 16383), -16384), alList(alSym("and"), alList(alSym("+"), alList(alSym("-"), alSym("oe0"), alSym("new_old")), 4095), -4096))))), alList(alSym("if"), alList(alSym("u<"), alSym("te"), alList(alSym("+"), alSym("new_old"), alSym("ring_sz"))), alList(alSym("sys-void"), alSym("munmap"), alSym("te"), alList(alSym("-"), alList(alSym("+"), alSym("new_old"), alSym("ring_sz")), alSym("te"))))))))))))))
+	}()), alList(alSym("if"), alList(alSym("!="), alSym("ns"), 0), alList(alSym("progn"), alList(alSym("set!"), alSym("ne"), alList(alSym("call"), "rt_w1s_nursery_soft_end", alSym("ns"), alSym("ne"))), alList(alSym("tc-store"), alSym("nursery-end"), alSym("ne")), alList(alSym("hp-set"), alSym("ns")), alList(alSym("hl-set"), alSym("ne")), alList(alSym("if"), alList(alSym("=="), alList(alSym("tc-load"), alSym("sandbox")), 2), alList(alSym("progn"), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tc"), 368)), 0, alSym("ne")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tc"), 408)), 0, alSym("ns")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("tc"), 416)), 0, alSym("ns")))), alList(alSym("call-void"), "rt_w1s_sync_arenas", alSym("tc"), alSym("ns")))), alList(alSym("let"), alList(alList(alSym("ysz"), alSym("i64"), alList(alSym("if"), alList(alSym("!="), alSym("ns"), 0), alList(alSym("-"), alSym("ne"), alSym("ns")), 0))), alList(alSym("if"), alList(alSym("=="), alSym("ring_use"), 0), alUnquote(xaAirRtW1sRtGcRunPathCTrim(acrPoolP)), alList(alSym("progn"), alList(alSym("tc-store"), alSym("old-end"), alList(alSym("+"), alSym("new_old"), alList(alSym("call"), "rt_w1s_old_keep", alSym("new_sz"), alList(alSym("-"), alSym("final_to"), alSym("new_old")), alSym("extra_need"), alSym("ysz")))), alList(alSym("if"), alList(alSym("!="), alSym("ring_keep"), 0), alList(alSym("progn"), alList(alSym("tc-store"), alSym("old-alt-start"), alList(alSym("or"), alSym("os"), 1)), alList(alSym("tc-store"), alSym("old-alt-end"), alList(alSym("+"), alSym("os"), alSym("ring_sz")))), alList(alSym("let"), alList(alList(alSym("rm2"), alSym("i64"), alList(alSym("sys"), alSym("mmap"), 0, alSym("ring_sz"), 3, 16418, -1, 0))), alList(alSym("if"), alList(alSym("and"), alList(alSym(">"), alSym("rm2"), 0), alList(alSym("u<="), alSym("rm2"), -4096)), alList(alSym("progn"), alList(alSym("tc-store"), alSym("old-alt-start"), alList(alSym("or"), alSym("rm2"), 1)), alList(alSym("tc-store"), alSym("old-alt-end"), alList(alSym("+"), alSym("rm2"), alSym("ring_sz")))), alList(alSym("let*"), alList(alList(alSym("oe0"), alSym("i64"), alList(alSym("tc-load"), alSym("old-end"))), alList(alSym("te"), alSym("i64"), alList(alSym("+"), alSym("new_old"), alList(alSym("if"), alList(alSym("=="), alList(alSym("arch-id")), 1), alList(alSym("and"), alList(alSym("+"), alList(alSym("-"), alSym("oe0"), alSym("new_old")), 16383), -16384), alList(alSym("and"), alList(alSym("+"), alList(alSym("-"), alSym("oe0"), alSym("new_old")), 4095), -4096))))), alList(alSym("if"), alList(alSym("u<"), alSym("te"), alList(alSym("+"), alSym("new_old"), alSym("ring_sz"))), alList(alSym("sys-void"), alSym("munmap"), alSym("te"), alList(alSym("-"), alList(alSym("+"), alSym("new_old"), alSym("ring_sz")), alSym("te")))))))))), alList(alSym("let"), alList(alList(alSym("mcap"), alSym("i64"), alList(alSym("call"), "rt_w1s_max_heap_cap"))), alList(alSym("if"), alList(alSym("and"), alList(alSym(">"), alSym("mcap"), 0), alList(alSym("u>"), alList(alSym("+"), alList(alSym("-"), alSym("final_to"), alSym("new_old")), alSym("extra_need")), alSym("mcap"))), alList(alSym("progn"), alList(alSym("if"), alList(alSym("u>"), alList(alSym("-"), alSym("final_to"), alSym("new_old")), alSym("mcap")), alList(alSym("tc-store"), alSym("old-end"), alSym("final_to"))), alList(alSym("call-void"), "rt_gc_oom"))))))))
 }
 
 // Build either stock `rt_gc_run` (acr-pool-p = nil, exact original form) or ACR's pooled `rt_acr_gc_run` (acr-pool-p = t).
@@ -6979,14 +7009,29 @@ func xaAirRtW1sGcArenaRoutinesBPart09() any {
 							[]any{alSym("and"), alSym("cap_raw"), -4096},
 						},
 					},
+					[]any{alSym("mcap"), alSym("i64"), []any{alSym("call"), "rt_w1s_max_heap_cap"}},
+					[]any{
+						alSym("cap1"),
+						alSym("i64"),
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym(">"), alSym("mcap"), 0},
+								[]any{alSym("u<"), alSym("mcap"), alSym("cap0")},
+							},
+							alSym("mcap"),
+							alSym("cap0"),
+						},
+					},
 					[]any{
 						alSym("cap"),
 						alSym("i64"),
 						[]any{
 							alSym("if"),
-							[]any{alSym("u>"), alSym("min_k"), alSym("cap0")},
+							[]any{alSym("u>"), alSym("min_k"), alSym("cap1")},
 							alSym("min_k"),
-							alSym("cap0"),
+							alSym("cap1"),
 						},
 					},
 					[]any{
@@ -7218,11 +7263,21 @@ func xaAirRtW1sGcArenaRoutinesBPart09() any {
 							65536,
 						},
 					},
+					[]any{alSym("mcap"), alSym("i64"), []any{alSym("call"), "rt_w1s_max_heap_cap"}},
 					[]any{
 						alSym("new_sz"),
 						alSym("i64"),
 						[]any{alSym("if"), []any{alSym("u<"), alSym("cur_sz"), 65536}, 65536, alSym("cur_sz")},
 					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{alSym(">"), alSym("mcap"), 0},
+						[]any{alSym("u>"), alSym("need"), alSym("mcap")},
+					},
+					[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret")}},
 				},
 				[]any{
 					alSym("while"),
@@ -7233,6 +7288,15 @@ func xaAirRtW1sGcArenaRoutinesBPart09() any {
 						[]any{alSym("progn"), []any{alSym("call-void"), "rt_gc_oom"}, []any{alSym("ret")}},
 					},
 					[]any{alSym("set!"), alSym("new_sz"), []any{alSym("shl"), alSym("new_sz"), 1}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{alSym(">"), alSym("mcap"), 0},
+						[]any{alSym("u>"), alSym("new_sz"), alSym("mcap")},
+					},
+					[]any{alSym("set!"), alSym("new_sz"), alSym("mcap")},
 				},
 				[]any{
 					alSym("if"),
@@ -10597,6 +10661,11 @@ func xaAirRtW1sGcArenaRoutinesBPart17() any {
 			alSym("->"),
 			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym(">"), []any{alSym("call"), "rt_w1s_max_heap_cap"}, 0},
+				[]any{alSym("ret"), 0},
+			},
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("ev"), alSym("i64"), []any{alSym("call"), "rt_w1s_env_old_va_cap"}}},

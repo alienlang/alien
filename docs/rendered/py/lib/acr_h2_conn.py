@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 91 fns, 16 structs | 28 effectful]
+# [Alien pure view (python) | 92 fns, 16 structs | 28 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -50,6 +50,8 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 import acr_net as net
 
 import acr_h2_hpack
+
+import http1_lex as h1x
 
 # Cached HPACK response header block when a response's headers are already indexed without mutating HpackCtx.
 @dataclass(frozen=True)
@@ -521,27 +523,30 @@ def acr_h2_conn__no_ws_loop(s: str, i: int, n: int) -> bool:
         else:
             return acr_h2_conn__no_ws_loop(s, al_wrap((i + 1)), n)
 
-# Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters.
-# local
-def acr_h2_conn__authority_loop(s: str, i: int, n: int) -> bool:
-    if (i >= n):
-        return True
-    else:
-        c = al_at(s, i)
-        if (al_num_eq(c, 32) or
-            al_num_eq(c, 9) or
-            al_num_eq(c, 64) or
-            al_num_eq(c, 47) or
-            al_num_eq(c, 63) or
-            al_num_eq(c, 35)):
-            return None
-        else:
-            return acr_h2_conn__authority_loop(s, al_wrap((i + 1)), n)
-
-# Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value.
+# Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value (non-empty host[:port]).
 # local
 def acr_h2_conn__authority_ok(s: str) -> bool:
-    return (acr_h2_conn__authority_loop(s, 0, al_len(s)) if (al_len(s) > 0) else None)
+    return (h1x.valid_host_value_p(s) if (al_len(s) > 0) else None)
+
+# Return t when validated authority a carries an explicit ":port" suffix (RFC 9113 Section 8.5 CONNECT).
+# local
+def acr_h2_conn__has_port_p(a: str) -> bool:
+    n = al_len(a)
+    if al_num_eq(n, 0):
+        return None
+    elif al_num_eq(al_at(a, 0), 91):
+        rb = bytes_find_byte(a, 1, 93)
+        return (
+            al_bool((rb > 1)) and
+            (al_bool((al_wrap((rb + 2)) < n)) and al_bool(al_num_eq(al_at(a, al_wrap((rb + 1))), 58)))
+        )
+    else:
+        return al_bool((bytes_find_byte(a, 0, 58) > 0))
+
+# Return t for message-framing/routing fields forbidden in trailers (RFC 9110 Section 6.5.1).
+# local
+def acr_h2_conn__forbidden_trailer_p(k: str) -> bool:
+    return (al_equal(k, "content-length") or (al_equal(k, "host") or al_equal(k, "te")))
 
 # Case-insensitive ASCII byte equality over equal-length strings a and b from index i.
 # local
@@ -723,6 +728,8 @@ def acr_h2_conn__parse_hdr_loop(pairs: list[tuple[str, str]], mode: int, seen_re
                 return acr_h2_conn__parse_hdr_loop(rest, mode, None, map_put(seen, k, True), acr_h2_conn__ph_set_req_pseudo(ph, k, v), frags)
         elif al_truthy(acr_h2_conn__conn_specific_hdr_p(k)):
             return acr_h2_conn__ph_fail(ph, ("connection-specific header " + k))
+        elif (al_num_eq(mode, 2) and al_truthy(acr_h2_conn__forbidden_trailer_p(k))):
+            return acr_h2_conn__ph_fail(ph, ("forbidden trailer header " + k))
         elif al_equal(k, "te"):
             if ((not al_equal(v, "trailers")) or ("te" in frags)):
                 return acr_h2_conn__ph_fail(ph, "TE other than single trailers")
@@ -748,8 +755,11 @@ def acr_h2_conn__finish_parsed_headers(ph: AcrH2Conn__H2ParsedHeaders, mode: int
     hdrs = acr_h2_conn__h2parsedheaders_headers(ph)
     host_v = (hdrs.get("host") if ("host" in hdrs) else "")
     if al_num_eq(mode, 1):
-        if (acr_h2_conn__h2parsedheaders_status(ph) < 100):
+        st = acr_h2_conn__h2parsedheaders_status(ph)
+        if (st < 100):
             return acr_h2_conn__ph_fail(ph, "missing or invalid :status")
+        elif ((acr_h2_conn__h2parsedheaders_clen(ph) >= 0) and ((st < 200) or al_num_eq(st, 204))):
+            return acr_h2_conn__ph_fail(ph, "content-length forbidden on 1xx/204 response")
         else:
             return ph
     elif al_num_eq(mode, 2):
@@ -761,7 +771,7 @@ def acr_h2_conn__finish_parsed_headers(ph: AcrH2Conn__H2ParsedHeaders, mode: int
         (not al_truthy(acr_h2_conn__ascii_ci_eq(auth, host_v)))):
         return acr_h2_conn__ph_fail(ph, "conflicting :authority and host")
     elif al_equal(method, "CONNECT"):
-        if ((":scheme" in seen) or (":path" in seen) or al_num_eq(al_len(auth), 0)):
+        if ((":scheme" in seen) or (":path" in seen) or (not al_truthy(acr_h2_conn__has_port_p(auth)))):
             return acr_h2_conn__ph_fail(ph, "malformed CONNECT request")
         else:
             return ph
@@ -1496,11 +1506,11 @@ def acr_h2_conn__resp_strip_early_hints(headers: dict[str, str]) -> dict[str, st
 # (no END_STREAM), then the final HEADERS and DATA.
 # !caps: !actors
 def acr_h2_conn__srv_send_resp(writer: Pid[AcrH2Conn__H2WriterCmd], sid: int, status: int, headers: dict[str, str], body: str) -> bool:
-    __xar_t18_tmp486 = acr_h2_conn__resp_early_hints_info(status, headers)
-    if (__xar_t18_tmp486 is None):
+    __xar_t18_tmp492 = acr_h2_conn__resp_early_hints_info(status, headers)
+    if (__xar_t18_tmp492 is None):
         None
     else:
-        info = __xar_t18_tmp486
+        info = __xar_t18_tmp492
         send(writer, AcrH2Conn__H2WSendInfo(sid, info))
     send(
         writer,

@@ -313,44 +313,62 @@ func xarRunRenderFile(opts map[any]any) int64 {
 		return xarErr(alCat("input file not found: ", inPath))
 	} else {
 		t0 := sysTimeNs()
-		src := readFile(inPath)
-		pres := xarParseLisp(src)
-		if (alHead(pres) == nil) {
-			return xarErr(alCat("parse error in ", inPath, ": ", alTail(pres)))
+		rd := xaTry(
+			func() any {
+				return readFile(inPath)
+			},
+		)
+		if (!(vecp(rd) && alEq(alAt(rd, 0), alSym("ok")))) {
+			return xarErr(alCat("cannot read input file: ", inPath))
 		} else {
-			lang := alMapGetOr(opts, "lang", "py")
-			outPath := alGet(opts, "out")
-			wantAnn := alGet(opts, "annotate")
-			wantStats := alGet(opts, "stats")
-			tr := xaTry(
-				func() any {
-					out, df, st, ef, lines := func() any { if alEqual(lang, "compact") { return xarRenderCompactSrc(src, alTail(pres), opts) }; return xarRenderProgramSrc(src, alTail(pres), lang, wantAnn) }()
-					return []any{out, df, st, ef, lines}
-				},
-			)
-			if (!(vecp(tr) && alEq(alAt(tr, 0), alSym("ok")))) {
-				return xarErr(alCat("render error in ", inPath, ": ", alStr(func() any { if vecp(tr) { return alAt(tr, 1) }; return tr }())))
+			src := alAt(rd, 1)
+			pres := xarParseLisp(src)
+			if (alHead(pres) == nil) {
+				return xarErr(alCat("parse error in ", inPath, ": ", alTail(pres)))
 			} else {
-				res := alAt(tr, 1)
-				out := alAt(res, 0)
-				df := alAt(res, 1)
-				st := alAt(res, 2)
-				ef := alAt(res, 3)
-				lines := alAt(res, 4)
-				ms := xarMsSince(t0)
-				stLine := xarFormatStats(lang, df, st, ef, lines, ms)
-				if (!(outPath == nil)) {
-					writeFile(outPath, out)
-					if alTruthy(wantStats) {
-						print(stLine)
-					}
+				lang := alMapGetOr(opts, "lang", "py")
+				outPath := alGet(opts, "out")
+				wantAnn := alGet(opts, "annotate")
+				wantStats := alGet(opts, "stats")
+				tr := xaTry(
+					func() any {
+						out, df, st, ef, lines := func() any { if alEqual(lang, "compact") { return xarRenderCompactSrc(src, alTail(pres), opts) }; return xarRenderProgramSrc(src, alTail(pres), lang, wantAnn) }()
+						return []any{out, df, st, ef, lines}
+					},
+				)
+				if (!(vecp(tr) && alEq(alAt(tr, 0), alSym("ok")))) {
+					return xarErr(alCat("render error in ", inPath, ": ", alStr(func() any { if vecp(tr) { return alAt(tr, 1) }; return tr }())))
 				} else {
-					xarWriteStdout(out)
-					if alTruthy(wantStats) {
-						xarWriteStderr(alCat(stLine, "\n"))
+					res := alAt(tr, 1)
+					out := alAt(res, 0)
+					df := alAt(res, 1)
+					st := alAt(res, 2)
+					ef := alAt(res, 3)
+					lines := alAt(res, 4)
+					ms := xarMsSince(t0)
+					stLine := xarFormatStats(lang, df, st, ef, lines, ms)
+					if (!(outPath == nil)) {
+						wr := xaTry(
+							func() any {
+								return writeFile(outPath, out)
+							},
+						)
+						if (!(vecp(wr) && alEq(alAt(wr, 0), alSym("ok")))) {
+							return xarErr(alCat("cannot write output file: ", outPath))
+						} else {
+							if alTruthy(wantStats) {
+								print(stLine)
+							}
+							return 0
+						}
+					} else {
+						xarWriteStdout(out)
+						if alTruthy(wantStats) {
+							xarWriteStderr(alCat(stLine, "\n"))
+						}
+						return 0
 					}
 				}
-				return 0
 			}
 		}
 	}

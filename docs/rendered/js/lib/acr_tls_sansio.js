@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 13 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 16 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -20,7 +20,7 @@ function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte cou
 
 // module acr_tls_sansio
 
-// export: acr-tls-sansio-port-v2, acr-tls-sansio-port-v2-with-fixture, acr-tls-sansio-self-test-p, acr-tls-sansio-pubkey-pin, acr-tls-sansio-build-server-flight
+// export: acr-tls-sansio-port-v2, acr-tls-sansio-port-v2-mtls, acr-tls-sansio-port-v2-with-fixture, acr-tls-sansio-port-v2-with-fixture-mtls, acr-tls-sansio-make-client-cred, acr-tls-sansio-self-test-p, acr-tls-sansio-pubkey-pin, acr-tls-sansio-build-server-flight
 
 // import result as res
 
@@ -208,9 +208,15 @@ function acr_tls_sansio__mapStepOutcome(step, origCtx, consumed, okStatus, outSp
   return null;
 }
 
-/** Construct a live affine TlsSansIoPortV2 provider backed by explicit self-test flight & pin fixtures. */
-/** @param {string} hsRec @param {string} pin @returns {tls.Tlssansioportv2} */
-function acr_tls_sansio__acrTlsSansioPortV2WithFixture(hsRec, pin) {
+/** Construct an opt-in Ed25519 mTLS client credential (leaf DER + 32-byte seed) for TlsSansIoPortV2. */
+/** @param {string} certDer @param {string} ed25519Seed32 @returns {core.Sansioclientcred} */
+function acr_tls_sansio__acrTlsSansioMakeClientCred(certDer, ed25519Seed32) {
+  return core.makeSansioclientcred(certDer, ed25519Seed32);
+}
+
+/** Construct a live affine TlsSansIoPortV2 provider with explicit self-test fixtures and optional mTLS client cred. */
+/** @param {string} hsRec @param {string} pin @param {(core.Sansioclientcred | null)} cred @returns {tls.Tlssansioportv2} */
+function acr_tls_sansio__acrTlsSansioPortV2WithFixtureMtls(hsRec, pin, cred) {
   const initFn = ((cfg, seed32, outSp, outCap) => {
     const cap = acr_tls_sansio__effOutCap(outSp, outCap);
     const __xar_m = core.sansioInitCh(acr_tls_sansio__toCoreCfg(cfg), seed32, cap);
@@ -227,9 +233,10 @@ function acr_tls_sansio__acrTlsSansioPortV2WithFixture(hsRec, pin) {
   });
   const hsFn = ((ctx, cfg, rec, iv, outSp, outCap) => {
     const cap = acr_tls_sansio__effOutCap(outSp, outCap);
-    return acr_tls_sansio__mapStepOutcome(core.sansioOnHsRecord(
+    return acr_tls_sansio__mapStepOutcome(core.sansioOnHsRecordMtls(
       acr_tls_sansio__toCoreCtx(ctx),
       acr_tls_sansio__toCoreCfg(cfg),
+      cred,
       rec,
       abi.nettimeintervalQuality(iv),
       abi.nettimeintervalLoMs(iv),
@@ -271,14 +278,26 @@ function acr_tls_sansio__acrTlsSansioPortV2WithFixture(hsRec, pin) {
   );
 }
 
+/** Construct a live affine TlsSansIoPortV2 provider backed by explicit self-test flight & pin fixtures. */
+/** @param {string} hsRec @param {string} pin @returns {tls.Tlssansioportv2} */
+function acr_tls_sansio__acrTlsSansioPortV2WithFixture(hsRec, pin) {
+  return acr_tls_sansio__acrTlsSansioPortV2WithFixtureMtls(hsRec, pin, null);
+}
+
+/** Construct the production live affine TlsSansIoPortV2 provider with opt-in Ed25519 mTLS client auth. */
+/** @param {(core.Sansioclientcred | null)} cred @returns {tls.Tlssansioportv2} */
+function acr_tls_sansio__acrTlsSansioPortV2Mtls(cred) {
+  const fx = core.sansioSelfTestFixture();
+  return acr_tls_sansio__acrTlsSansioPortV2WithFixtureMtls(tail(fx), head(fx), cred);
+}
+
 /**
  * Construct the production crypto-owned live affine TlsSansIoPortV2 provider with its
  * deterministic RFC 8446 + X25519MLKEM768 boot self-test transcript and AOSN1-PK-V1 pin.
  */
 /** @returns {tls.Tlssansioportv2} */
 function acr_tls_sansio__acrTlsSansioPortV2() {
-  const fx = core.sansioSelfTestFixture();
-  return acr_tls_sansio__acrTlsSansioPortV2WithFixture(tail(fx), head(fx));
+  return acr_tls_sansio__acrTlsSansioPortV2Mtls(null);
 }
 
 /** Run os_net_tls_native's mandatory boot-time qualification gate against acr-tls-sansio-port-v2. */

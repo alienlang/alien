@@ -1385,7 +1385,7 @@ func xarKtRenderOneStmt(cur any, mode string, lvl int64, env any, stbl any, acc 
 
 // Render a sequence of Alien body forms into Kotlin statements in return, expression, or void mode.
 func xarKtRenderStmts(stmts any, mode string, lvl int64, env any, stbl any, acc any) string {
-	if (stmts == nil) {
+	if (!pairp(stmts)) {
 		return bytesConcat(reverse(alCons(xarKtEmitPass(mode, lvl), acc)))
 	} else {
 		cur := alHead(stmts)

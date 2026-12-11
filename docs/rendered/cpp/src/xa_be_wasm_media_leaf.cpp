@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 148 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 150 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7315,11 +7315,62 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// Emit one innermost `(loop 64 ... end)` for `bi..le` with label stack `ls-base` and function context `fx`.
+/// Map `iv-nm` and all zero-offset affine copy aliases of `iv-nm` in `aff` to `tiv32` in `bm`.
 // local
-[[nodiscard]] AlVal xa_be_wasm_scfg_emit_inner_loop(auto blks, auto bi, auto le, auto nlbl, auto stgts, auto inlif, auto iskip, auto ls_base, auto fx, auto mc, auto acc) {
+[[nodiscard]] AlVal xa_be_wasm_hoist_iv_aliases(auto ks, auto aff, auto iv_nm, auto tiv32, auto bm) {
+  if (al_is_null(ks)) {
+    return bm;
+  } else {
+    const auto k = al_head(ks);
+    const auto ap = al_get(aff, k);
+    return xa_be_wasm_hoist_iv_aliases(
+      al_tail(ks),
+      aff,
+      iv_nm,
+      tiv32,
+      al_if(((!al_is_null(ap)) && al_equal(al_head(ap), iv_nm) && (al_tail(ap) == int64_t{0})), [&]() { return al_put(bm, k, tiv32); }, [&]() { return bm; })
+    );
+  }
+}
+
+/// Hoist up to 2 unique loop-invariant base pointers from `hlst` into `tb32a`/`tb32b` before entering a fast loop.
+// local
+[[nodiscard]] AlVal xa_be_wasm_hoist_b32_bases(auto hlst, auto slots, auto bm, auto fx, auto mc, auto acc) {
+  if (al_is_null(hlst) || al_is_null(slots)) {
+    return al_list(bm, acc, mc);
+  } else {
+    const auto bsym = al_nth(int64_t{0}, al_head(hlst));
+    const auto bnm = al_str(bsym);
+    if (!(al_is_null(al_get(bm, bnm)))) {
+      return xa_be_wasm_hoist_b32_bases(al_tail(hlst), slots, bm, fx, mc, acc);
+    } else {
+      const auto r = xa_be_wasm_op(al_list(al_sym("var"), bsym), int64_t{126}, nullptr, fx, mc, acc);
+      const auto a1 = xa_obj_wasm_local_set(al_head(slots), xa_obj_wasm_op(int64_t{167}, al_head(r)));
+      return xa_be_wasm_hoist_b32_bases(
+        al_tail(hlst),
+        al_tail(slots),
+        al_put(bm, bnm, al_head(slots)),
+        fx,
+        al_tail(r),
+        a1
+      );
+    }
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_be_wasm_scfg_emit_inner_loop(auto blks, auto bi, auto le, auto nlbl, auto stgts, auto inlif, auto iskip, auto ls_base, auto fx, auto mc, auto acc, auto iv_sym) {
   const auto ls2 = al_cons(al_cons(al_sym("loop"), bi), ls_base);
   const auto a2 = xa_obj_wasm_loop(int64_t{64}, acc);
-  const auto opn = xa_be_wasm_scfg_open_blks(al_get(stgts, bi), ls2, a2);
+  const auto iv_r = [&]() -> AlVal {
+    if ((!al_is_null(iv_sym)) && (!(al_is_null(al_get(fx, "tiv32"))))) {
+      const auto r = xa_be_wasm_op(al_list(al_sym("var"), iv_sym), int64_t{126}, nullptr, fx, mc, a2);
+      return al_cons(xa_obj_wasm_local_set(al_get(fx, "tiv32"), xa_obj_wasm_op(int64_t{167}, al_head(r))), al_tail(r));
+    } else {
+      return al_cons(a2, mc);
+    }
+  }();
+  const auto opn = xa_be_wasm_scfg_open_blks(al_get(stgts, bi), ls2, al_head(iv_r));
   const auto rr = xa_be_wasm_scfg_emit_range(
     blks,
     bi,
@@ -7330,7 +7381,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     iskip,
     al_head(opn),
     fx,
-    mc,
+    al_tail(iv_r),
     al_tail(opn)
   );
   const auto ls_end = al_nth(int64_t{0}, rr);
@@ -7370,7 +7421,52 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     }
   }();
   const auto vp_fast = xa_be_wasm_lh_merge_map(al_map_keys(fvp), fvp, vp0);
-  const auto fx_fast = al_put(al_put(fx, "mchk-skip", sk_fast), "vp-skip", vp_fast);
+  const auto can_b32 = (al_is_null(al_get(fx, "b32-map")) &&
+    (!(al_is_null(al_get(fx, "tb32a")))) &&
+    al_is_pair(hlst));
+  const auto hb = [&]() -> AlVal {
+    if (al_truthy(can_b32)) {
+      return xa_be_wasm_hoist_b32_bases(
+        hlst,
+        al_list(al_get(fx, "tb32a"), al_get(fx, "tb32b")),
+        AlMap{},
+        fx,
+        al_tail(gr),
+        a_if
+      );
+    } else {
+      return al_list(nullptr, a_if, al_tail(gr));
+    }
+  }();
+  const auto iv_sym = al_if(al_truthy(can_b32), [&]() { return al_nth(int64_t{1}, al_head(hlst)); }, [&]() { return nullptr; });
+  const auto aff0 = [&]() -> AlVal {
+    const auto sp = al_get(fx, "mchk-span");
+    if (al_is_null(sp)) {
+      return nullptr;
+    } else {
+      return al_get(sp, "aff");
+    }
+  }();
+  const auto bm1 = [&]() -> AlVal {
+    if (al_truthy(can_b32) && (!al_is_null(iv_sym)) && (!(al_is_null(al_get(fx, "tiv32"))))) {
+      const auto bm0 = al_put(al_nth(int64_t{0}, hb), al_str(iv_sym), al_get(fx, "tiv32"));
+      if (al_is_null(aff0)) {
+        return bm0;
+      } else {
+        return xa_be_wasm_hoist_iv_aliases(
+          al_map_keys(aff0),
+          aff0,
+          al_str(iv_sym),
+          al_get(fx, "tiv32"),
+          bm0
+        );
+      }
+    } else {
+      return al_nth(int64_t{0}, hb);
+    }
+  }();
+  const auto fx_fast0 = al_put(al_put(fx, "mchk-skip", sk_fast), "vp-skip", vp_fast);
+  const auto fx_fast = al_if((!al_is_null(bm1)), [&]() { return al_put(fx_fast0, "b32-map", bm1); }, [&]() { return fx_fast0; });
   const auto rf = xa_be_wasm_scfg_emit_inner_loop(
     blks,
     bi,
@@ -7381,8 +7477,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     iskip,
     ls_if,
     fx_fast,
-    al_tail(gr),
-    a_if
+    al_nth(int64_t{2}, hb),
+    al_nth(int64_t{1}, hb),
+    iv_sym
   );
   const auto rs = xa_be_wasm_scfg_emit_inner_loop(
     blks,
@@ -7395,7 +7492,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     ls_if,
     fx,
     al_tail(rf),
-    xa_obj_wasm_else(al_head(rf))
+    xa_obj_wasm_else(al_head(rf)),
+    nullptr
   );
   const auto a_end = xa_obj_wasm_end(al_head(rs));
   const auto cl = xa_be_wasm_scfg_close_loops(le, lend, ls1, a_end);

@@ -737,7 +737,7 @@ function xarSwPrimVecElem(hn) {
 
 /** Translate a list of Alien type expressions into Swift type strings. */
 function xarSwRenderTypeList(tys, kw, env, stbl, tpset, acc) {
-  if ((tys === null)) {
+  if ((!pairp(tys))) {
     return reverse(acc);
   } else {
     return xarSwRenderTypeList(tail(tys), kw, env, stbl, tpset, cons(xarSwRenderTypeTp(head(tys), kw, env, stbl, tpset), acc));
@@ -1236,7 +1236,7 @@ function xarSwRenderInfixArg(arg, env, stbl) {
 /** Render a list of infix operands in Swift with precedence-safe parenthesization. */
 // local
 function xarSwRenderInfixArgs(xs, env, stbl, acc) {
-  if ((xs === null)) {
+  if ((!pairp(xs))) {
     return reverse(acc);
   } else {
     return xarSwRenderInfixArgs(tail(xs), env, stbl, cons(xarSwRenderInfixArg(head(xs), env, stbl), acc));

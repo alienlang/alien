@@ -4475,7 +4475,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return xa_air_opt_par_strip_idx(al_tail(m), nullptr);
     }
   }();
-  return xa_air_ptw_post_fns(xa_air_ptw_mod_pass_safe(pre, mod_data), nullptr);
+  return xa_air_ptw_post_fns_data(xa_air_ptw_mod_pass_safe(pre, mod_data), mod_data);
 }
 
 /// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;

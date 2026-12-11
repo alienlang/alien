@@ -83,7 +83,7 @@ object AcrHttpClient {
                         return Pair(null, null)
                     }
                     isInterim != null -> {
-                        if (rem1xx <= 0L) {
+                        if (hasTe != null || hasCl != null || rem1xx <= 0L) {
                             return Pair(null, null)
                         } else {
                             return readHttpResponseCap(fd, rest0, method, timeoutMs, rem1xx - 1L, maxBody)
@@ -496,10 +496,16 @@ object AcrHttpClient {
                     return HttpReadEx("protocol", "switching-protocols", null, "", s1)
                 }
                 (st >= 100L && st < 200L) -> {
-                    if (n >= 8L) {
-                        return HttpReadEx("head-too-large", "too many interim heads", null, "", s1)
-                    } else {
-                        return respExLoop(s1, dlresRest(hr), method, dl, maxHead, maxBody, used + (blk.size + 4L), n + 1L)
+                    when {
+                        (hm.containsKey("transfer-encoding") || hm.containsKey("content-length")) -> {
+                            return HttpReadEx("protocol", "framing header in interim response", null, "", s1)
+                        }
+                        n >= 8L -> {
+                            return HttpReadEx("head-too-large", "too many interim heads", null, "", s1)
+                        }
+                        else -> {
+                            return respExLoop(s1, dlresRest(hr), method, dl, maxHead, maxBody, used + (blk.size + 4L), n + 1L)
+                        }
                     }
                 }
                 else -> {

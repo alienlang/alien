@@ -2202,7 +2202,7 @@ function xaAcrReactorUringSubmitRoutines() {
                           sym("and"),
                           [
                             sym("=="),
-                            [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sp")], 16n], 255n],
+                            [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sp")], 16n], 65535n],
                             sym("owner")
                           ],
                           [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp")], 24n], sym("id")]
@@ -2431,7 +2431,11 @@ function xaAcrReactorUringSubmitRoutines() {
           ],
           [sym("sp"), sym("i64"), [sym("call"), "rt_acr_reactor_fdst_ptr", sym("fd")]]
         ],
-        [sym("if"), [sym("or"), [sym("=="), sym("r"), 0n], [sym("=="), sym("sp"), 0n]], [sym("ret"), 0n]],
+        [
+          sym("if"),
+          [sym("or"), [sym("=="), sym("r"), 0n], [sym("=="), sym("sp"), 0n], [sym("u>="), sym("fd"), 65536n]],
+          [sym("ret"), 0n]
+        ],
         [
           sym("let"),
           [
@@ -2534,6 +2538,7 @@ function xaAcrReactorUringWatchRoutines() {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
+      [sym("if"), [sym("u>="), sym("fd"), 65536n], [sym("ret"), 0n]],
       [
         sym("let"),
         [[sym("old_id"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp")], 24n]]],
@@ -3037,7 +3042,7 @@ function xaAcrReactorUringHarvestRoutines() {
                   [sym("=="), sym("sp"), 0n],
                   [
                     sym("!="),
-                    [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sp")], 16n], 255n],
+                    [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sp")], 16n], 65535n],
                     sym("owner")
                   ],
                   [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp")], 24n], sym("id")]

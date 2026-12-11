@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 91 fns, 16 structs | 28 effectful]
+// [Alien pure view (go) | 92 fns, 16 structs | 28 effectful]
 package acr_h2_conn
 
 // Alien semantics helpers used below
@@ -219,6 +219,8 @@ func alNarrow[T any](x any) T {
 // import acr_net as net
 
 // import acr_h2_hpack
+
+// import http1_lex as h1x
 
 // Cached HPACK response header block when a response's headers are already indexed without mutating HpackCtx.
 type H2RespHpCache struct {
@@ -775,25 +777,30 @@ func noWsLoop(s string, i int64, n int64) bool {
 	}
 }
 
-// Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters.
+// Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value (non-empty host[:port]).
 // local
-func authorityLoop(s string, i int64, n int64) bool {
-	if (i >= n) {
-		return true
+func authorityOk(s string) bool {
+	return ((alLen(s) > 0) && alTruthy(h1x.validHostValueP(s)))
+}
+
+// Return t when validated authority a carries an explicit ":port" suffix (RFC 9113 Section 8.5 CONNECT).
+// local
+func hasPortP(a string) bool {
+	n := alLen(a)
+	if (n == 0) {
+		return nil
+	} else if (alAt(a, 0) == 91) {
+		rb := bytesFindByte(a, 1, 93)
+		return ((rb > 1) && (alWrap((rb + 2)) < n) && (alAt(a, alWrap((rb + 1))) == 58))
 	} else {
-		c := alAt(s, i)
-		if ((c == 32) || (c == 9) || (c == 64) || (c == 47) || (c == 63) || (c == 35)) {
-			return nil
-		} else {
-			return authorityLoop(s, alWrap((i + 1)), n)
-		}
+		return (bytesFindByte(a, 0, 58) > 0)
 	}
 }
 
-// Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value.
+// Return t for message-framing/routing fields forbidden in trailers (RFC 9110 Section 6.5.1).
 // local
-func authorityOk(s string) bool {
-	return ((alLen(s) > 0) && alTruthy(authorityLoop(s, 0, alLen(s))))
+func forbiddenTrailerP(k string) bool {
+	return (alEqual(k, "content-length") || alEqual(k, "host") || alEqual(k, "te"))
 }
 
 // Case-insensitive ASCII byte equality over equal-length strings a and b from index i.
@@ -1001,6 +1008,8 @@ func parseHdrLoop(pairs []struct{ Head string; Tail string }, mode int64, seenRe
 			}
 		} else if alTruthy(connSpecificHdrP(k)) {
 			return phFail(ph, alCat("connection-specific header ", k))
+		} else if ((mode == 2) && alTruthy(forbiddenTrailerP(k))) {
+			return phFail(ph, alCat("forbidden trailer header ", k))
 		} else if alEqual(k, "te") {
 			if ((!(alEqual(v, "trailers"))) || alHas(frags, "te")) {
 				return phFail(ph, "TE other than single trailers")
@@ -1031,8 +1040,11 @@ func finishParsedHeaders(ph H2ParsedHeaders, mode int64, seen map[string]bool) H
 	hdrs := h2parsedheadersHeaders(ph)
 	hostV := func() any { if alHas(hdrs, "host") { return alGet(hdrs, "host") }; return "" }()
 	if (mode == 1) {
-		if (h2parsedheadersStatus(ph) < 100) {
+		st := h2parsedheadersStatus(ph)
+		if (st < 100) {
 			return phFail(ph, "missing or invalid :status")
+		} else if ((h2parsedheadersClen(ph) >= 0) && ((st < 200) || (st == 204))) {
+			return phFail(ph, "content-length forbidden on 1xx/204 response")
 		} else {
 			return ph
 		}
@@ -1043,7 +1055,7 @@ func finishParsedHeaders(ph H2ParsedHeaders, mode int64, seen map[string]bool) H
 	} else if (alHas(seen, ":authority") && alHas(hdrs, "host") && (!(alTruthy(asciiCiEq(auth, hostV))))) {
 		return phFail(ph, "conflicting :authority and host")
 	} else if alEqual(method, "CONNECT") {
-		if (alHas(seen, ":scheme") || alHas(seen, ":path") || (alLen(auth) == 0)) {
+		if (alHas(seen, ":scheme") || alHas(seen, ":path") || (!alTruthy(hasPortP(auth)))) {
 			return phFail(ph, "malformed CONNECT request")
 		} else {
 			return ph
@@ -1900,11 +1912,11 @@ func respStripEarlyHints(headers map[string]string) map[string]string {
 // !caps: !actors
 func srvSendResp(writer AlPid[H2WriterCmd], sid int64, status int64, headers map[string]string, body string) bool {
 	{
-		__xar_t18_tmp486 := respEarlyHintsInfo(status, headers)
-		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp486) {
+		__xar_t18_tmp492 := respEarlyHintsInfo(status, headers)
+		if func(x any) bool { switch p := x.(type) { case nil: return true; case bool: return !p; case *int64: return p == nil; case *int: return p == nil; case *float64: return p == nil; case *string: return p == nil; case *bool: return p == nil || !*p; case *AlSym: return p == nil; case *map[any]any: return p == nil; default: return false } }(__xar_t18_tmp492) {
 			_ = nil
 		} else {
-			info := __xar_t18_tmp486
+			info := __xar_t18_tmp492
 			send(writer, H2WSendInfo{Sid: sid, Headers: info})
 		}
 	}

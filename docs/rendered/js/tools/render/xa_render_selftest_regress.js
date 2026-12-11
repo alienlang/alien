@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 64 fns, 0 structs | 26 effectful]
+// [Alien pure view (js) | 67 fns, 0 structs | 29 effectful]
 // effects: sys-exec=10
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3445,6 +3445,91 @@ function xarStRenderEscInject(td) {
       )
     );
   }
+}
+
+/** Render every malformed/dotted AST probe across `langs` under `xa-try`, returning `""` on full pass or the first failure label. */
+// local
+/** @caps (!try) */
+function xarStMalformedLoop(cases, langs) {
+  if ((cases === null)) {
+    return "";
+  } else {
+    const c = head(cases);
+    const cname = head(c);
+    const src = tail(c);
+    const pres = xarParseLisp(src);
+    if ((head(pres) === null)) {
+      return (cname + ": parse failed");
+    } else {
+      const fail = xarStMalformedLangs(cname, src, tail(pres), langs);
+      if ((al_len(fail) > 0n)) {
+        return fail;
+      } else {
+        return xarStMalformedLoop(tail(cases), langs);
+      }
+    }
+  }
+}
+
+/** Render one malformed/dotted probe across all target languages and return `""` when none crash or stack-overflow. */
+// local
+/** @param {string} cname @param {string} src @caps (!try) */
+function xarStMalformedLangs(cname, src, forms, langs) {
+  if ((langs === null)) {
+    return "";
+  } else {
+    const lang = head(langs);
+    const tr = xaTry(
+      (() => {
+        if (al_equal(lang, "compact")) {
+          return xarRenderCompactSrc(src, forms, new Map());
+        } else {
+          return xarRenderProgramSrc(src, forms, lang, null);
+        }
+      })
+    );
+    if ((vecp(tr) && al_eq(al_at(tr, 0n), sym("ok")))) {
+      return xarStMalformedLangs(cname, src, forms, tail(langs));
+    } else {
+      return (cname + "[" + lang + "]: " + al_str((vecp(tr) ? al_at(tr, 1n) : tr)));
+    }
+  }
+}
+
+/**
+ * Verify malformed short forms and dotted AST lists never trigger stack overflow, Expected pair, or Runtime type error
+ * in any of the 10 renderer targets (`py`, `js`, `ts`, `rust`, `go`, `erl`, `cpp`, `swift`, `kotlin`, `compact`).
+ */
+/** @caps (!io !try) */
+function xarStRenderMalformed() {
+  const langs = ["py", "js", "ts", "rust", "go", "erl", "cpp", "swift", "kotlin", "compact"];
+  const cases = [
+    cons("let-empty", "(def f () (let))\n"),
+    cons("bind-1", "(def f () (bind (a)))\n"),
+    cons("match-empty", "(def f () (match))\n"),
+    cons("setq-1", "(def f (x) (setq x))\n"),
+    cons("while-empty", "(def f () (while))\n"),
+    cons("data-num", "(data D 123)\n"),
+    cons("def-bad-ps", "(def f 1 2)\n"),
+    cons("dot-top", "(1 . 2)\n"),
+    cons("dot-cond", "(def f () (cond (t . 1)))\n"),
+    cons("dot-match", "(def f (x) (match x (1 . 2)))\n"),
+    cons("dot-struct", "(struct S (a . i64))\n"),
+    cons("dot-data", "(data D (A (x i64)) . b)\n"),
+    cons("dot-mod", "(module M (def f () 1) . 2)\n"),
+    cons("dot-import", "(import a . b)\n"),
+    cons("dot-type", "(type T (a . b))\n"),
+    cons("dot-call", "(def f (x) (+ 1 . x))\n"),
+    cons("dot-while", "(def f () (while t . 1))\n"),
+    cons("dot-progn", "(def f () (progn 1 . 2))\n")
+  ];
+  const fail = xarStMalformedLoop(cases, langs);
+  const ok = al_bool((al_len(fail) === 0n));
+  return xarStReport(
+    "render-malformed",
+    ok,
+    (al_truthy(ok) ? "malformed & dotted AST forms render cleanly across all 10 targets" : fail)
+  );
 }
 
 /**

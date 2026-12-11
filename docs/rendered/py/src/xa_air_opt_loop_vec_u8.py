@@ -4299,7 +4299,7 @@ def xa_air_opt_h_dk_extra(next, acc, name, kind, payload):
     else:
         return next
 
-# Indexes static data kinds for cloning and retains boxed literal payloads and exact `+0.0` labels.
+# Indexes static data kinds for cloning, boxed literal payloads, `+0.0` labels, and symbol escapes (`'data-esc`).
 def xa_air_opt_h_inline_build_data_kinds(data_list, acc):
     if (data_list is None):
         return acc
@@ -4308,8 +4308,13 @@ def xa_air_opt_h_inline_build_data_kinds(data_list, acc):
         name = str(nth(0, d))
         kind = str(nth(1, d))
         payload = nth(2, d)
-        next = map_put(acc, name, kind)
-        return xa_air_opt_h_inline_build_data_kinds(tail(data_list), xa_air_opt_h_dk_extra(next, acc, name, kind, payload))
+        acc0 = (
+            map_put(acc, sym("data-esc"), xa_air_ipa2_scan_data(data_list, {}))
+            if (acc.get(sym("data-esc")) is None)
+            else acc
+        )
+        next = map_put(acc0, name, kind)
+        return xa_air_opt_h_inline_build_data_kinds(tail(data_list), xa_air_opt_h_dk_extra(next, acc0, name, kind, payload))
 
 # Stamps `(attr f64-zero t)` onto `(h.const (data lbl))` instructions whose label is in `f0m`.
 # local

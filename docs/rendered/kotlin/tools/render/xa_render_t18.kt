@@ -65,7 +65,7 @@ private fun xarT18Aliases(forms: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?> {
     } else {
         val f = forms.first
         val h = if (pairp(f)) f.first else null
-        val raw = if (pairp(f)) cadr(f) else null
+        val raw = if (pairp(f) && pairp(f.second)) cadr(f) else null
         val name = if (pairp(raw) && !(h == "type") && !(h == "newtype") && symbolp(raw.first)) raw.first else raw
         return xarT18Aliases(
             forms.second,

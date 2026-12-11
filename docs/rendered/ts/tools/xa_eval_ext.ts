@@ -109,45 +109,64 @@ export function xaePrintResult(val: unknown, rawFlag: unknown): unknown {
 /** Loads and evaluates a source file from disk, optionally invoking --call with parsed --args, and returns a process exit code. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeCliEvalFile(path: unknown, callFn: unknown, argsStr: unknown, rawFlag: unknown, contracts: boolean): unknown {
-  if ((sysStat(path) === null)) {
+  const stR = xaTry(
+    (() => {
+      return sysStat(path);
+    })
+  );
+  const st = ((vecp(stR) && al_eq(al_at(stR, 0n), sym("ok"))) ? al_at(stR, 1n) : null);
+  if ((st === null)) {
     print("Error: file not found:", path);
     return 1n;
+  } else if (al_truthy(nth(3n, st))) {
+    print("Error: cannot read file:", path);
+    return 1n;
   } else {
-    const src = readFile(path);
-    const env = mapPut((al_truthy(contracts) ? xaeMakeEnvCt() : xaeMakeEnv()), 17n, sym("check-maps"));
-    const [loadOk, loadVal, env1] = xaeTryRunEx(src, env);
-    if ((!al_truthy(loadOk))) {
-      print("LispError:", loadVal);
+    const rd = xaTry(
+      (() => {
+        return readFile(path);
+      })
+    );
+    if ((!(vecp(rd) && al_eq(al_at(rd, 0n), sym("ok"))))) {
+      print("Error: cannot read file:", path);
       return 1n;
-    } else if ((callFn === null)) {
-      xaePrintResult(loadVal, rawFlag);
-      return 0n;
-    } else if (xaeGenvBindings(env1).has(sym("xa-cli-main"))) {
-      const callR = xaeTryCall(env1, "xa-cli-main", null);
-      if ((!al_truthy(head(callR)))) {
-        print("LispError:", tail(callR));
-        return 1n;
-      } else {
-        const v = tail(callR);
-        if ((numberp(v) && (v >= -1152921504606846976n) && (v <= 1152921504606846975n))) {
-          return (v & 255n);
-        } else {
-          return 0n;
-        }
-      }
     } else {
-      const parsedA = ((argsStr === null) ? cons(true, null) : xaeTryParseArgs(argsStr));
-      if ((!al_truthy(head(parsedA)))) {
-        print("LispError:", tail(parsedA));
+      const src = al_at(rd, 1n);
+      const env = mapPut((al_truthy(contracts) ? xaeMakeEnvCt() : xaeMakeEnv()), 17n, sym("check-maps"));
+      const [loadOk, loadVal, env1] = xaeTryRunEx(src, env);
+      if ((!al_truthy(loadOk))) {
+        print("LispError:", loadVal);
         return 1n;
-      } else {
-        const callR = xaeTryCall(env1, callFn, tail(parsedA));
+      } else if ((callFn === null)) {
+        xaePrintResult(loadVal, rawFlag);
+        return 0n;
+      } else if (xaeGenvBindings(env1).has(sym("xa-cli-main"))) {
+        const callR = xaeTryCall(env1, "xa-cli-main", null);
         if ((!al_truthy(head(callR)))) {
           print("LispError:", tail(callR));
           return 1n;
         } else {
-          xaePrintResult(tail(callR), rawFlag);
-          return 0n;
+          const v = tail(callR);
+          if ((numberp(v) && (v >= -1152921504606846976n) && (v <= 1152921504606846975n))) {
+            return (v & 255n);
+          } else {
+            return 0n;
+          }
+        }
+      } else {
+        const parsedA = ((argsStr === null) ? cons(true, null) : xaeTryParseArgs(argsStr));
+        if ((!al_truthy(head(parsedA)))) {
+          print("LispError:", tail(parsedA));
+          return 1n;
+        } else {
+          const callR = xaeTryCall(env1, callFn, tail(parsedA));
+          if ((!al_truthy(head(callR)))) {
+            print("LispError:", tail(callR));
+            return 1n;
+          } else {
+            xaePrintResult(tail(callR), rawFlag);
+            return 0n;
+          }
         }
       }
     }

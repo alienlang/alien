@@ -166,7 +166,8 @@ xa_be_a64_rt_nogc_p(RtName) ->
                     (RtName =:= "rt_b_string_eq_at") orelse
                     (RtName =:= "rt_b_bytes_u32_at") orelse
                     (RtName =:= "rt_val_to_raw_i64") orelse
-                    (RtName =:= "rt_w1d_in_nursery"));
+                    (RtName =:= "rt_w1d_in_nursery") orelse
+                    (RtName =:= "rt_ffi_memcpy_raw"));
                 18 -> ((RtName =:= "rt_b_string_length") orelse
                     (RtName =:= "rt_b_bytes_skip_ws") orelse
                     (RtName =:= "rt_arena_unwind_to") orelse

@@ -621,37 +621,46 @@ raft_become_leader(St, N) ->
     become_leader_voters(St, acr_raft_store:voters_init(N)).
 
 %% Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
-%% or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
+%% or nil if entries are non-contiguous, carry invalid terms, open a gap, or conflict with committed/snapshot state.
 % local
-% -spec merge_contiguous(raftnodestate(), list(raftlogentry()), integer()) -> {raftnodestate(), integer()} | nil.
-merge_contiguous(St, Entries, ExpectedIndex) ->
+% -spec merge_contiguous(raftnodestate(), list(raftlogentry()), integer(), integer()) -> {raftnodestate(), integer()} | nil.
+merge_contiguous(St, Entries, ExpectedIndex, RpcTerm) ->
     case (Entries =:= nil orelse Entries =:= []) of
         true -> al_cons(St, al_wrap((ExpectedIndex - 1)));
         false ->
             E = al_car(Entries),
             I = raftlogentry_index(E),
-            case (not (I =:= ExpectedIndex)) of
+            Et = raftlogentry_term(E),
+            case ((not (I =:= ExpectedIndex)) orelse (Et < 0)) of
                 true -> nil;
                 false ->
                     Snap = raftnodestate_snapshot_index(St),
                     Last = raftnodestate_last_index(St),
                     NextExp = al_wrap((ExpectedIndex + 1)),
                     case (I < Snap) of
-                        true -> merge_contiguous(St, al_cdr(Entries), NextExp);
-                        false -> case (I =:= Snap) of
-                            true -> case (raftlogentry_term(E) =:= raftnodestate_snapshot_term(St)) of
-                                true -> merge_contiguous(St, al_cdr(Entries), NextExp);
-                                false -> nil
-                            end;
-                            false -> case (I > al_wrap((Last + 1))) of
-                                true -> nil;
-                                false -> case (I =:= al_wrap((Last + 1))) of
-                                    true -> merge_contiguous(st_append(St, E), al_cdr(Entries), NextExp);
-                                    false -> case (raft_term_at(St, I) =:= raftlogentry_term(E)) of
-                                        true -> merge_contiguous(St, al_cdr(Entries), NextExp);
-                                        false -> case (I =< raftnodestate_commit_index(St)) of
-                                            true -> nil;
-                                            false -> merge_contiguous(st_append(st_truncate_after(St, al_wrap((I - 1))), E), al_cdr(Entries), NextExp)
+                        true -> merge_contiguous(St, al_cdr(Entries), NextExp, RpcTerm);
+                        false -> case (Et > RpcTerm) of
+                            true -> nil;
+                            false -> case (I =:= Snap) of
+                                true -> case (Et =:= raftnodestate_snapshot_term(St)) of
+                                    true -> merge_contiguous(St, al_cdr(Entries), NextExp, RpcTerm);
+                                    false -> nil
+                                end;
+                                false -> case (I > al_wrap((Last + 1))) of
+                                    true -> nil;
+                                    false -> case (I =:= al_wrap((Last + 1))) of
+                                        true -> merge_contiguous(st_append(St, E), al_cdr(Entries), NextExp, RpcTerm);
+                                        false -> case (raft_term_at(St, I) =:= Et) of
+                                            true -> merge_contiguous(St, al_cdr(Entries), NextExp, RpcTerm);
+                                            false -> case (I =< raftnodestate_commit_index(St)) of
+                                                true -> nil;
+                                                false -> merge_contiguous(
+                                                    st_append(st_truncate_after(St, al_wrap((I - 1))), E),
+                                                    al_cdr(Entries),
+                                                    NextExp,
+                                                    RpcTerm
+                                                )
+                                            end
                                         end
                                     end
                                 end
@@ -669,12 +678,12 @@ raft_append_entries(St, Term, PrevIndex, PrevTerm, Entries, LeaderCommit) ->
         true -> [St];
         false ->
             St1 = become_follower(step_down_if_higher(St, Term)),
-            case (PrevIndex < 0) of
+            case ((PrevIndex < 0) orelse (PrevTerm < 0) orelse (PrevIndex > raftnodestate_last_index(St1))) of
                 true -> [St1];
                 false -> case ((PrevIndex >= raftnodestate_snapshot_index(St1)) andalso
                     (not (raft_term_at(St1, PrevIndex) =:= PrevTerm))) of
                     true -> [St1];
-                    false -> Res = merge_contiguous(St1, Entries, al_wrap((PrevIndex + 1))),
+                    false -> Res = merge_contiguous(St1, Entries, al_wrap((PrevIndex + 1)), Term),
                     case (Res =:= nil orelse Res =:= []) of
                         true -> [St1];
                         false ->
@@ -1632,6 +1641,10 @@ persist_after_append(Rt, Old, St1, PrevIndex, Entries, Ok) ->
             (Entries =:= nil orelse Entries =:= [])) of
             true -> Mpr;
             false -> Rt2 = al_car(Mpr),
+            FailRt = case al_truthy(MetaChg) of
+                true -> raftnodert_with_st(Rt, become_follower(step_down_if_higher(Old, raftnodestate_term(St1))));
+                false -> Rt
+            end,
             OldLast = raftnodestate_last_index(Old),
             NewLast = raftnodestate_last_index(St1),
             Conflict = case (PrevIndex < OldLast) of
@@ -1643,7 +1656,7 @@ persist_after_append(Rt, Old, St1, PrevIndex, Entries, Ok) ->
                 false -> al_cons(Rt2, true)
             end,
             case (not al_truthy(al_cdr(Tpr))) of
-                true -> [raftnodert_with_store_seq(Rt, raftnodert_store_seq(al_car(Tpr)))];
+                true -> [raftnodert_with_store_seq(FailRt, raftnodert_store_seq(al_car(Tpr)))];
                 false ->
                     Rt3 = al_car(Tpr),
                     AppendFrom = case (Conflict > 0) of
@@ -1656,7 +1669,7 @@ persist_after_append(Rt, Old, St1, PrevIndex, Entries, Ok) ->
                     end,
                     Apr = persist_append(Rt3, ToWrite),
                     case (not al_truthy(al_cdr(Apr))) of
-                        true -> [raftnodert_with_store_seq(Rt, raftnodert_store_seq(al_car(Apr)))];
+                        true -> [raftnodert_with_store_seq(FailRt, raftnodert_store_seq(al_car(Apr)))];
                         false -> Apr
                     end
             end

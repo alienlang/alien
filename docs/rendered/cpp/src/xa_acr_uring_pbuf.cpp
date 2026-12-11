@@ -1835,9 +1835,23 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_sym("let"),
         sexp(
           sexp(
+            al_sym("head"),
+            al_sym("i64"),
+            sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("a")), int64_t{40})
+          ),
+          sexp(
             al_sym("tail"),
             al_sym("i64"),
             sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("a")), int64_t{48})
+          )
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym(">="), sexp(al_sym("-"), al_sym("tail"), al_sym("head")), int64_t{65536}),
+          sexp(
+            al_sym("progn"),
+            sexp(al_sym("sys-void"), al_sym("close"), al_sym("fd")),
+            sexp(al_sym("ret"))
           )
         ),
         sexp(
@@ -2941,7 +2955,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
               ),
               sexp(
                 al_sym("if"),
-                sexp(al_sym("u>="), al_sym("res"), int64_t{65536}),
+                sexp(al_sym("u>="), al_sym("res"), int64_t{1048576}),
                 sexp(al_sym("sys-void"), al_sym("close"), al_sym("res")),
                 sexp(
                   al_sym("set!"),
@@ -3151,7 +3165,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   sexp(
                     al_sym("+"),
                     al_sym("tbl"),
-                    sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("h"), int64_t{4095}), int64_t{6})
+                    sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("h"), int64_t{1048575}), int64_t{6})
                   )
                 ),
                 int64_t{24}
@@ -3314,7 +3328,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(
               al_sym("+"),
               al_sym("tbl"),
-              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("h"), int64_t{4095}), int64_t{6})
+              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("h"), int64_t{1048575}), int64_t{6})
             )
           )
         ),
@@ -3901,7 +3915,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             al_sym("if"),
             sexp(
               al_sym("and"),
-              sexp(al_sym("u<"), al_sym("fd"), int64_t{65536}),
+              sexp(al_sym("u<"), al_sym("fd"), int64_t{1048576}),
               sexp(
                 al_sym("=="),
                 sexp(al_sym("call"), "rt_acr_tcp_fd_live_p", al_sym("h")),
@@ -4017,7 +4031,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(
               al_sym("+"),
               al_sym("tbl"),
-              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("h"), int64_t{4095}), int64_t{6})
+              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("h"), int64_t{1048575}), int64_t{6})
             )
           ),
           sexp(al_sym("out"), al_sym("i64"), int64_t{-1})
@@ -7959,7 +7973,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                     sexp(
                       al_sym("+"),
                       al_sym("tbl"),
-                      sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{4095}), int64_t{6})
+                      sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{1048575}), int64_t{6})
                     )
                   ),
                   int64_t{24}
@@ -8535,7 +8549,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_tbl")),
                 int64_t{0}
               ),
-              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{4095}), int64_t{6})
+              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{1048575}), int64_t{6})
             )
           )
         ),
@@ -8554,7 +8568,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   sexp(al_sym("i64->ptr"), al_sym("tslot")),
                   int64_t{8}
                 ),
-                int64_t{131072}
+                int64_t{2097152}
               ),
               int64_t{0}
             )
@@ -8654,7 +8668,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                       sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_tbl")),
                       int64_t{0}
                     ),
-                    sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{4095}), int64_t{6})
+                    sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{1048575}), int64_t{6})
                   )
                 )
               ),
@@ -8898,7 +8912,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
-        al_sym("let"),
+        al_sym("let*"),
         sexp(
           sexp(
             al_sym("tbl"),
@@ -8908,6 +8922,26 @@ template <typename C> inline auto al_reverse(const C& xs) {
               al_sym("i64"),
               sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_tbl")),
               int64_t{0}
+            )
+          ),
+          sexp(
+            al_sym("hi0"),
+            al_sym("i64"),
+            sexp(
+              al_sym("load-acq"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_hi")),
+              int64_t{0}
+            )
+          ),
+          sexp(
+            al_sym("hi"),
+            al_sym("i64"),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("u>"), al_sym("hi0"), int64_t{1048576}),
+              int64_t{1048576},
+              al_sym("hi0")
             )
           ),
           sexp(al_sym("i"), al_sym("i64"), int64_t{0})
@@ -8932,7 +8966,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         ),
         sexp(
           al_sym("while"),
-          sexp(al_sym("<"), al_sym("i"), int64_t{4096}),
+          sexp(al_sym("<"), al_sym("i"), al_sym("hi")),
           sexp(
             al_sym("let*"),
             sexp(
@@ -8954,7 +8988,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                       sexp(al_sym("i64->ptr"), al_sym("ep")),
                       int64_t{8}
                     ),
-                    int64_t{131071}
+                    int64_t{2097151}
                   ),
                   int64_t{1}
                 )
@@ -8962,7 +8996,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
             ),
             sexp(
               al_sym("if"),
-              sexp(al_sym(">="), al_sym("fd"), int64_t{0}),
+              sexp(
+                al_sym("and"),
+                sexp(al_sym(">="), al_sym("fd"), int64_t{0}),
+                sexp(al_sym("u<"), al_sym("fd"), int64_t{65536})
+              ),
               sexp(
                 al_sym("let"),
                 sexp(
@@ -9135,7 +9173,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
               sexp(
                 al_sym("and"),
                 sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("ep")), int64_t{8}),
-                int64_t{131071}
+                int64_t{2097151}
               ),
               sexp(al_sym("+"), al_sym("fd"), int64_t{1})
             ),
@@ -9355,7 +9393,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_tbl")),
                 int64_t{0}
               ),
-              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{4095}), int64_t{6})
+              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{1048575}), int64_t{6})
             )
           )
         ),
@@ -9844,7 +9882,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_tbl")),
                 int64_t{0}
               ),
-              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("sh"), int64_t{4095}), int64_t{6})
+              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("sh"), int64_t{1048575}), int64_t{6})
             )
           ),
           sexp(al_sym("tot"), al_sym("i64"), int64_t{0})
@@ -11177,7 +11215,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_tbl")),
                 int64_t{0}
               ),
-              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{4095}), int64_t{6})
+              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{1048575}), int64_t{6})
             )
           ),
           sexp(
@@ -11471,7 +11509,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_tbl")),
                 int64_t{0}
               ),
-              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{4095}), int64_t{6})
+              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{1048575}), int64_t{6})
             )
           )
         ),
@@ -11483,6 +11521,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(al_sym("=="), al_sym("tmo_ms"), int64_t{0}),
             sexp(al_sym("=="), al_sym("slen"), int64_t{0}),
             sexp(al_sym(">"), al_sym("slen"), int64_t{1048576}),
+            sexp(al_sym("u>="), al_sym("fd"), int64_t{65536}),
             sexp(
               al_sym("!="),
               sexp(
@@ -12072,7 +12111,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_tbl")),
                 int64_t{0}
               ),
-              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{4095}), int64_t{6})
+              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{1048575}), int64_t{6})
             )
           )
         ),
@@ -14217,7 +14256,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_tbl")),
                 int64_t{0}
               ),
-              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{4095}), int64_t{6})
+              sexp(al_sym("shl"), sexp(al_sym("and"), al_sym("th"), int64_t{1048575}), int64_t{6})
             )
           )
         ),

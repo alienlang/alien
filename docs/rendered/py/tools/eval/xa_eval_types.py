@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 172 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 189 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3263,6 +3263,306 @@ def xae_t15_infer_seq_raw_ty(es, env, ctx):
     else:
         return xae_t15_infer_seq_raw_ty(tail(es), env, ctx)
 
+# Extracts raw field types from an ADT variant's `(field Type)` specs for pattern type binding.
+# local
+def xae_t15_data_vftys(fs, acc):
+    if (not pairp(fs)):
+        return reverse(acc)
+    else:
+        fld = head(fs)
+        return xae_t15_data_vftys(tail(fs), cons((head(tail(fld)) if (pairp(fld) and pairp(tail(fld))) else None), acc))
+
+# Registers ADT variant constructors and field types from plain or generic `(data ...)` forms into `smap`.
+def xae_t15_reg_data_form(f, smap):
+    if (not pairp(tail(f))):
+        return smap
+    else:
+        hdr = head(tail(f))
+        if (symbolp(hdr) and (not (hdr is None))):
+            return xae_t15_reg_data_vs(tail(tail(f)), string_downcase(str(hdr)), None, smap)
+        elif (pairp(hdr) and symbolp(head(hdr)) and (not (head(hdr) is None))):
+            hi = xae_parse_type_hdr(hdr, "Data error")
+            return xae_t15_reg_data_vs(tail(tail(f)), al_at(hi, 0), al_at(hi, 2), smap)
+        else:
+            return smap
+
+# Registers each variant of an ADT (plain or generic with type params `tps`) into `smap`.
+# local
+def xae_t15_reg_data_vs(vs, dn: str, tps, smap):
+    if (not pairp(vs)):
+        return smap
+    else:
+        v = head(vs)
+        vsym = (head(v) if (pairp(v) and symbolp(head(v)) and (not (head(v) is None))) else (v if (symbolp(v) and (not (v is None))) else None))
+        sm2 = (
+            smap
+            if (vsym is None)
+            else (
+                lambda vn:
+                    (
+                        lambda ftys:
+                            (
+                                map_put(map_put(smap, string_to_symbol(("__t15_ctor:" + vn)), string_to_symbol(dn)), string_to_symbol(("__t15_vftys:" + vn)), ftys)
+                                if (tps is None)
+                                else map_put(smap, string_to_symbol(("__t15_gvftys:" + vn)), [dn, tps, ftys])
+                            )
+                    )((xae_t15_data_vftys(tail(v), None) if pairp(v) else None))
+            )(string_downcase(str(vsym)))
+        )
+        return xae_t15_reg_data_vs(tail(vs), dn, tps, sm2)
+
+# Unwraps an option surface type `(? T)` (expanding non-generic aliases up to 8 hops) to `T`, else nil.
+def xae_t15_unwrap_opt_ty(ty, smap, d: int):
+    if ((ty is None) or (d > 8)):
+        return None
+    elif (symbolp(ty) and (not (ty is None))):
+        a = xae_lookup_alias(string_downcase(str(ty)), smap)
+        if (vecp(a) and (not pairp(al_at(a, 0)))):
+            return xae_t15_unwrap_opt_ty(al_at(a, 1), smap, al_wrap((d + 1)))
+        else:
+            return None
+    elif (pairp(ty) and
+        al_truthy(xae_proper_list_p(ty)) and
+        symbolp(head(ty)) and
+        al_equal(string_downcase(str(head(ty))), "?") and
+        pairp(tail(ty)) and
+        (tail(tail(ty)) is None)):
+        return head(tail(ty))
+    else:
+        return None
+
+# Sequentially binds `if-some`/`when-some` variables in `env` to their declared type or unwrapped `(? T)` element type.
+def xae_t15_bind_some_env(spec, env, ctx):
+    if (not pairp(spec)):
+        return env
+    else:
+        single = (
+            (symbolp(head(spec)) and al_bool((not (head(spec) is None)))) or
+            (
+                pairp(head(spec)) and
+                (
+                    symbolp(head(head(spec))) and
+                    (
+                        pairp(tail(head(spec))) and
+                        (
+                            al_bool((tail(tail(head(spec))) is None)) and
+                            (pairp(tail(spec)) and al_bool((tail(tail(spec)) is None)))
+                        )
+                    )
+                )
+            )
+        )
+        bs = ([spec] if al_truthy(single) else spec)
+        return xae_t15_bind_some_loop(bs, env, ctx)
+
+# Binds each `(lhs rhs)` entry of an `if-some`/`when-some` binding list into `env`.
+# local
+def xae_t15_bind_some_loop(bs, env, ctx):
+    if (not pairp(bs)):
+        return env
+    else:
+        b = head(bs)
+        if (not (pairp(b) and pairp(tail(b)))):
+            return xae_t15_bind_some_loop(tail(bs), env, ctx)
+        else:
+            lhs = head(b)
+            rhs = head(tail(b))
+            if (pairp(lhs) and symbolp(head(lhs)) and (not (head(lhs) is None)) and pairp(tail(lhs))):
+                return xae_t15_bind_some_loop(tail(bs), map_put(env, string_downcase(str(head(lhs))), head(tail(lhs))), ctx)
+            elif (symbolp(lhs) and (not (lhs is None))):
+                rty = xae_t15_infer_raw_ty(rhs, env, ctx)
+                uty = xae_t15_unwrap_opt_ty(rty, al_at(ctx, 0), 0)
+                return xae_t15_bind_some_loop(tail(bs), map_put(env, string_downcase(str(lhs)), uty), ctx)
+            else:
+                return xae_t15_bind_some_loop(tail(bs), env, ctx)
+
+# Instantiates the field types of ADT constructor `hn` against scrutinee type `scr-ty`, or nil when unknown.
+# local
+def xae_t15_match_variant_ftys(hn: str, scr_ty, smap):
+    plain = smap.get(string_to_symbol(("__t15_vftys:" + hn)))
+    if (not (plain is None)):
+        return plain
+    else:
+        gv = smap.get(string_to_symbol(("__t15_gvftys:" + hn)))
+        if ((gv is None) or
+            (not (pairp(scr_ty) and al_truthy(xae_proper_list_p(scr_ty)) and symbolp(head(scr_ty))))):
+            return None
+        else:
+            tps = al_at(gv, 1)
+            if (al_equal(string_downcase(str(head(scr_ty))), al_at(gv, 0)) and
+                al_num_eq(xae_proper_list_len_loop(tps, 0), xae_proper_list_len_loop(tail(scr_ty), 0))):
+                return xae_t15_subst_list(al_at(gv, 2), xae_t21n_zip(tps, tail(scr_ty), {}), None)
+            else:
+                return None
+
+# Maps `xae-t15-subst-many` over a list of raw field type expressions.
+# local
+def xae_t15_subst_list(ts, bm, acc):
+    if (not pairp(ts)):
+        return reverse(acc)
+    else:
+        return xae_t15_subst_list(tail(ts), bm, cons((None if (head(ts) is None) else xae_t15_subst_many(head(ts), bm)), acc))
+
+# Zips sub-patterns `pats` with field types `ftys`, extending `env` with typed pattern bindings.
+# local
+def xae_t15_bind_pat_zip(pats, ftys, env, smap):
+    if ((not pairp(pats)) or (not pairp(ftys))):
+        return env
+    else:
+        return xae_t15_bind_pat_zip(tail(pats), tail(ftys), xae_t15_bind_pat_ty(head(pats), head(ftys), env, smap), smap)
+
+# Binds every sub-pattern in `pats` against one uniform element type `ety`.
+# local
+def xae_t15_bind_pat_all(pats, ety, env, smap):
+    if (not pairp(pats)):
+        return env
+    else:
+        return xae_t15_bind_pat_all(tail(pats), ety, xae_t15_bind_pat_ty(head(pats), ety, env, smap), smap)
+
+# Binds pattern variables in `pat` against raw scrutinee type `scr-ty` after shadowing outer names.
+def xae_t15_bind_pat_env(pat, scr_ty, env, ctx):
+    env0 = xae_t15_shadow_pat_vars(pat, env)
+    return xae_t15_bind_pat_ty(pat, scr_ty, env0, al_at(ctx, 0))
+
+# Walks pattern `pat` against `scr-ty`, populating typed variable entries in `env`.
+# local
+def xae_t15_bind_pat_ty(pat, scr_ty, env, smap):
+    if (symbolp(pat) and (not (pat is None))):
+        s = string_downcase(str(pat))
+        if (al_equal(s, "_") or
+            al_equal(s, "t") or
+            al_equal(s, "nil") or
+            ((al_len(s) > 0) and al_num_eq(al_at(s, 0), 58)) or
+            (not (smap.get(string_to_symbol(("__t15_ctor:" + s))) is None)) or
+            (not (smap.get(string_to_symbol(("__dvar:" + s))) is None))):
+            return env
+        else:
+            return map_put(env, s, scr_ty)
+    elif (not (pairp(pat) and
+        al_truthy(xae_proper_list_p(pat)) and
+        symbolp(head(pat)) and
+        (not (head(pat) is None)))):
+        return env
+    else:
+        hn = string_downcase(str(head(pat)))
+        ps = tail(pat)
+        if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit") or al_equal(hn, "or")):
+            return env
+        elif (al_equal(hn, ":") and pairp(ps) and pairp(tail(ps))):
+            return xae_t15_bind_pat_ty(head(ps), head(tail(ps)), env, smap)
+        elif (al_equal(hn, "cons") and
+            pairp(ps) and
+            pairp(tail(ps)) and
+            (tail(tail(ps)) is None) and
+            pairp(scr_ty) and
+            al_truthy(xae_proper_list_p(scr_ty)) and
+            symbolp(head(scr_ty))):
+            sh = string_downcase(str(head(scr_ty)))
+            if (al_equal(sh, "pair") and pairp(tail(scr_ty)) and pairp(tail(tail(scr_ty)))):
+                return xae_t15_bind_pat_ty(head(tail(ps)), nth(2, scr_ty), xae_t15_bind_pat_ty(head(ps), head(tail(scr_ty)), env, smap), smap)
+            elif (al_equal(sh, "list") and pairp(tail(scr_ty))):
+                return xae_t15_bind_pat_ty(head(tail(ps)), scr_ty, xae_t15_bind_pat_ty(head(ps), head(tail(scr_ty)), env, smap), smap)
+            else:
+                return env
+        elif ((al_equal(hn, "list") or al_equal(hn, "vec")) and
+            pairp(scr_ty) and
+            al_truthy(xae_proper_list_p(scr_ty)) and
+            symbolp(head(scr_ty)) and
+            pairp(tail(scr_ty))):
+            sh = string_downcase(str(head(scr_ty)))
+            if (al_equal(sh, hn) or (al_equal(hn, "vec") and al_equal(sh, "pvec"))):
+                return xae_t15_bind_pat_all(ps, head(tail(scr_ty)), env, smap)
+            else:
+                return env
+        else:
+            ftys = xae_t15_match_variant_ftys(hn, scr_ty, smap)
+            if (not (ftys is None)):
+                return xae_t15_bind_pat_zip(ps, ftys, env, smap)
+            else:
+                return env
+
+# True when `test` is an unshadowed `t` or `else` default `cond` clause test.
+# local
+def xae_t15_cond_default_p(test, env) -> bool:
+    return (
+        (
+            (
+                lambda s:
+                    ((al_equal(s, "t") or al_equal(s, "else")) and al_bool((not (s in env))))
+            )(string_downcase(str(test)))
+            if (not (test is None))
+            else None
+        )
+        if symbolp(test)
+        else None
+    )
+
+# Infers the shared raw surface type of an exhaustive `cond` whose clauses all agree on one non-nil type.
+# local
+def xae_t15_infer_cond_raw_ty(cls, env, ctx, first):
+    if (not pairp(cls)):
+        return None
+    else:
+        cl = head(cls)
+        rem = tail(cls)
+        if (not (pairp(cl) and al_truthy(xae_proper_list_p(cl)) and pairp(tail(cl)))):
+            return None
+        else:
+            ty = xae_t15_infer_seq_raw_ty(tail(cl), env, ctx)
+            if (ty is None):
+                return None
+            elif ((not (first is None)) and (not al_equal(xae_t15_ty_norm_str(ty), xae_t15_ty_norm_str(first)))):
+                return None
+            elif (rem is None):
+                if al_truthy(xae_t15_cond_default_p(head(cl), env)):
+                    return ty
+                else:
+                    return None
+            else:
+                return xae_t15_infer_cond_raw_ty(rem, env, ctx, (ty if (first is None) else first))
+
+# Extracts the body expression list of a `match` clause `(pat [:when guard] body...)`.
+# local
+def xae_t15_match_cl_body(cl):
+    rest = tail(cl)
+    if (pairp(rest) and
+        symbolp(head(rest)) and
+        (not (head(rest) is None)) and
+        al_equal(string_downcase(str(head(rest))), ":when") and
+        pairp(tail(rest))):
+        return tail(tail(rest))
+    else:
+        return rest
+
+# Infers the shared raw surface type of a `match` whose clauses all agree on one non-nil type.
+# local
+def xae_t15_infer_match_raw_ty(scr_ty, cls, env, ctx, first):
+    if (not pairp(cls)):
+        return first
+    else:
+        cl = head(cls)
+        if (not (pairp(cl) and al_truthy(xae_proper_list_p(cl)) and pairp(tail(cl)))):
+            return None
+        else:
+            env2 = xae_t15_bind_pat_env(head(cl), scr_ty, env, ctx)
+            ty = xae_t15_infer_seq_raw_ty(xae_t15_match_cl_body(cl), env2, ctx)
+            if (ty is None):
+                return None
+            elif ((not (first is None)) and (not al_equal(xae_t15_ty_norm_str(ty), xae_t15_ty_norm_str(first)))):
+                return None
+            else:
+                return xae_t15_infer_match_raw_ty(scr_ty, tail(cls), env, ctx, (ty if (first is None) else first))
+
+# Joins two branch raw surface types when both are non-nil and canonically equal.
+# local
+def xae_t15_join_raw_ty(t1, t2):
+    if ((not (t1 is None)) and
+        (not (t2 is None)) and
+        al_equal(xae_t15_ty_norm_str(t1), xae_t15_ty_norm_str(t2))):
+        return t1
+    else:
+        return None
+
 # Infers a conservative raw surface type for a call form, matching the native monomorphizer (no untyped `cons`/`map`/empty `list`).
 # local
 def xae_t15_infer_call_raw_ty(h: str, args, env, ctx):
@@ -3281,16 +3581,37 @@ def xae_t15_infer_call_raw_ty(h: str, args, env, ctx):
         return xae_t15_infer_seq_raw_ty(args, env, ctx)
     elif al_equal(h, "if"):
         if al_num_eq(xae_proper_list_len_loop(args, 0), 3):
-            t1 = xae_t15_infer_raw_ty(head(tail(args)), env, ctx)
-            t2 = xae_t15_infer_raw_ty(nth(2, args), env, ctx)
-            if ((not (t1 is None)) and
-                (not (t2 is None)) and
-                al_equal(xae_t15_ty_norm_str(t1), xae_t15_ty_norm_str(t2))):
-                return t1
-            else:
-                return None
+            return xae_t15_join_raw_ty(xae_t15_infer_raw_ty(head(tail(args)), env, ctx), xae_t15_infer_raw_ty(nth(2, args), env, ctx))
         else:
             return None
+    elif al_equal(h, "cond"):
+        return xae_t15_infer_cond_raw_ty(args, env, ctx, None)
+    elif (al_equal(h, "match") and pairp(args) and pairp(tail(args))):
+        return xae_t15_infer_match_raw_ty(xae_t15_infer_raw_ty(head(args), env, ctx), tail(args), env, ctx, None)
+    elif (al_equal(h, "if-some") and al_num_eq(xae_proper_list_len_loop(args, 0), 3)):
+        env2 = xae_t15_bind_some_env(head(args), env, ctx)
+        return xae_t15_join_raw_ty(xae_t15_infer_raw_ty(head(tail(args)), env2, ctx), xae_t15_infer_raw_ty(nth(2, args), env, ctx))
+    elif (al_equal(h, "when-some") and pairp(args) and pairp(tail(args))):
+        tb = xae_t15_infer_seq_raw_ty(tail(args), xae_t15_bind_some_env(head(args), env, ctx), ctx)
+        if (tb is None):
+            return None
+        elif (not (xae_t15_unwrap_opt_ty(tb, al_at(ctx, 0), 0) is None)):
+            return tb
+        else:
+            return [sym("?"), tb]
+    elif (al_equal(h, "if-match") and al_num_eq(xae_proper_list_len_loop(args, 0), 4)):
+        scr_ty = xae_t15_infer_raw_ty(head(tail(args)), env, ctx)
+        env2 = xae_t15_bind_pat_env(head(args), scr_ty, env, ctx)
+        return xae_t15_join_raw_ty(xae_t15_infer_raw_ty(nth(2, args), env2, ctx), xae_t15_infer_raw_ty(nth(3, args), env, ctx))
+    elif (al_equal(h, "when-match") and pairp(args) and pairp(tail(args)) and pairp(tail(tail(args)))):
+        scr_ty = xae_t15_infer_raw_ty(head(tail(args)), env, ctx)
+        tb = xae_t15_infer_seq_raw_ty(tail(tail(args)), xae_t15_bind_pat_env(head(args), scr_ty, env, ctx), ctx)
+        if (tb is None):
+            return None
+        elif (not (xae_t15_unwrap_opt_ty(tb, al_at(ctx, 0), 0) is None)):
+            return tb
+        else:
+            return [sym("?"), tb]
     elif (al_equal(h, "funcall") and
         pairp(args) and
         pairp(head(args)) and

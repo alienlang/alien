@@ -1252,7 +1252,7 @@ func xarCsAddDataFields(vn any, fnames any, acc any) any {
 
 // Record generated data constructor, predicate (`V-p`), and field accessor names in the top-level shadow map.
 func xarCsAddDataVariants(vs any, acc any) any {
-	if (vs == nil) {
+	if (!pairp(vs)) {
 		return acc
 	} else {
 		v := alHead(vs)
@@ -1305,7 +1305,7 @@ func xarCsAddImplMembers(ds any, acc any) any {
 
 // Collect all top-level and module-nested definition, macro, struct, data, and `:only`-imported names that shadow builtin aliases.
 func xarCsCollectTopfnsLoop(forms any, acc any) any {
-	if (forms == nil) {
+	if (!pairp(forms)) {
 		return acc
 	} else {
 		f := alHead(forms)

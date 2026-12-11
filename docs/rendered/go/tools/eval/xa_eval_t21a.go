@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 210 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 211 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2351,25 +2351,25 @@ func xaeT21nForm(h string, e any, args any, env any, cx any) any {
 		}
 	} else if alEqual(h, "match") {
 		if pairp(args) {
-			return alCons(alHead(e), alCons(xaeT21nEx(alHead(args), env, cx), xaeT21nCls(alTail(args), env, cx, alSym("pat"), nil)))
+			return alCons(alHead(e), alCons(xaeT21nEx(alHead(args), env, cx), xaeT21nCls(alTail(args), env, cx, alSym("pat"), xaeT21nTy(alHead(args), env, cx), nil)))
 		} else {
 			return e
 		}
 	} else if alEqual(h, "recv-match") {
-		return alCons(alHead(e), xaeT21nCls(args, env, cx, alSym("pat"), nil))
+		return alCons(alHead(e), xaeT21nCls(args, env, cx, alSym("pat"), nil, nil))
 	} else if alEqual(h, "case") {
 		if pairp(args) {
-			return alCons(alHead(e), alCons(xaeT21nEx(alHead(args), env, cx), xaeT21nCls(alTail(args), env, cx, alSym("key"), nil)))
+			return alCons(alHead(e), alCons(xaeT21nEx(alHead(args), env, cx), xaeT21nCls(alTail(args), env, cx, alSym("key"), nil, nil)))
 		} else {
 			return e
 		}
 	} else if alEqual(h, "cond") {
-		return alCons(alHead(e), xaeT21nCls(args, env, cx, alSym("cond"), nil))
+		return alCons(alHead(e), xaeT21nCls(args, env, cx, alSym("cond"), nil, nil))
 	} else if (alEqual(h, "if-some") || alEqual(h, "when-some")) {
 		return xaeT21nSome(e, args, env, cx)
 	} else if (alEqual(h, "if-match") || alEqual(h, "when-match")) {
 		if (pairp(args) && pairp(alTail(args))) {
-			env2 := xaeT15ShadowPatVars(alHead(args), env)
+			env2 := xaeT21nPatEnv(alHead(args), xaeT21nTy(alHead(alTail(args)), env, cx), env, cx)
 			return alCons(alHead(e), alCons(alHead(args), alCons(xaeT21nEx(alHead(alTail(args)), env, cx), func() any { if (alEqual(h, "if-match") && pairp(alTail(alTail(args)))) { return alCons(xaeT21nEx(nth(2, args), env2, cx), xaeT21nExs(alTail(alTail(alTail(args))), env, cx, nil)) }; return xaeT21nExs(alTail(alTail(args)), env2, cx, nil) }())))
 		} else {
 			return e
@@ -2447,9 +2447,34 @@ func xaeT21nLetBnds(bnds any, outer any, cur any, isStar bool, cx any, acc any) 
 	}
 }
 
-// Rewrites `match`/`recv-match` (`'pat`: pattern variables shadow), `case` (`'key`: datum keys kept) or `cond`
+// Normalizes newly bound raw surface types in `env1` (differing from `env0`) under `cx`.
+// local
+func xaeT21nNormEnv(ks any, env0 any, env1 any, cx any, acc any) any {
+	if (!pairp(ks)) {
+		return acc
+	} else {
+		k := alHead(ks)
+		v := alGet(env1, k)
+		return xaeT21nNormEnv(
+			alTail(ks),
+			env0,
+			env1,
+			cx,
+			func() any { if ((!(v == nil)) && (!(alHas(env0, k) && alEqual(alGet(env0, k), v)))) { return alPut(acc, k, xaeT21nDeclTy(v, cx)) }; return acc }(),
+		)
+	}
+}
+
+// Binds pattern variables of `pat` against normalized scrutinee type `scr-ty` under `cx`.
+// local
+func xaeT21nPatEnv(pat any, scrTy any, env any, cx any) any {
+	env1 := xaeT15BindPatEnv(pat, scrTy, env, alAt(cx, 0))
+	return xaeT21nNormEnv(mapKeys(env1), env, env1, cx, env1)
+}
+
+// Rewrites `match`/`recv-match` (`'pat`: pattern variables bind from `scr-ty`), `case` (`'key`: datum keys kept) or `cond`
 // (`'cond`: every element rewritten) clauses.
-func xaeT21nCls(cls any, env any, cx any, mode AlSym, acc any) any {
+func xaeT21nCls(cls any, env any, cx any, mode AlSym, scrTy any, acc any) any {
 	if (!pairp(cls)) {
 		return reverse(acc)
 	} else {
@@ -2459,6 +2484,7 @@ func xaeT21nCls(cls any, env any, cx any, mode AlSym, acc any) any {
 			env,
 			cx,
 			mode,
+			scrTy,
 			alCons(func() any {
 				if (!pairp(cl)) {
 					return cl
@@ -2467,23 +2493,28 @@ func xaeT21nCls(cls any, env any, cx any, mode AlSym, acc any) any {
 				} else if alEq(mode, alSym("key")) {
 					return alCons(alHead(cl), xaeT21nExs(alTail(cl), env, cx, nil))
 				} else {
-					return alCons(alHead(cl), xaeT21nExs(alTail(cl), xaeT15ShadowPatVars(alHead(cl), env), cx, nil))
+					return alCons(alHead(cl), xaeT21nExs(alTail(cl), xaeT21nPatEnv(alHead(cl), scrTy, env, cx), cx, nil))
 				}
 			}(), acc),
 		)
 	}
 }
 
-// Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders shadow in the success branch.
+// Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders unwrap `(? T) -> T` sequentially.
 func xaeT21nSome(e any, args any, env any, cx any) any {
 	if (!(pairp(args) && pairp(alHead(args)))) {
 		return alCons(alHead(e), xaeT21nExs(args, env, cx, nil))
 	} else {
 		spec := alHead(args)
-		single := (symbolp(alHead(spec)) && (!(alHead(spec) == nil)))
+		single := ((symbolp(alHead(spec)) && (!(alHead(spec) == nil))) ||
+			(pairp(alHead(spec)) &&
+				symbolp(alHead(alHead(spec))) &&
+				pairp(alTail(alHead(spec))) &&
+				(alTail(alTail(alHead(spec))) == nil) &&
+				pairp(alTail(spec)) &&
+				(alTail(alTail(spec)) == nil)))
 		bs := func() any { if alTruthy(single) { return []any{spec} }; return spec }()
-		nbs := xaeT21nSomeBnds(bs, env, cx, nil)
-		env2 := xaeT21nSomeEnv(bs, env)
+		nbs, env2 := xaeT21nSomeBnds(bs, env, cx, nil)
 		nspec := func() any { if alTruthy(single) { return alHead(nbs) }; return nbs }()
 		if (alEqual(stringDowncase(alStr(alHead(e))), "if-some") && pairp(alTail(args))) {
 			return alCons(alHead(e), alCons(nspec, alCons(xaeT21nEx(alHead(alTail(args)), env2, cx), xaeT21nExs(alTail(alTail(args)), env, cx, nil))))
@@ -2493,30 +2524,31 @@ func xaeT21nSome(e any, args any, env any, cx any) any {
 	}
 }
 
-// Rewrites the initializers of `if-some`/`when-some` binders.
-func xaeT21nSomeBnds(bs any, env any, cx any, acc any) any {
+// Rewrites `if-some`/`when-some` bindings sequentially while extending `env` with declared or unwrapped `(? T)` types.
+func xaeT21nSomeBnds(bs any, env any, cx any, acc any) (any, any) {
 	if (!pairp(bs)) {
-		return reverse(acc)
+		return reverse(acc), env
 	} else {
 		b := alHead(bs)
-		return xaeT21nSomeBnds(
-			alTail(bs),
-			env,
-			cx,
-			alCons(func() any { if (pairp(b) && pairp(alTail(b))) { return alCons(alHead(b), xaeT21nExs(alTail(b), env, cx, nil)) }; return b }(), acc),
-		)
-	}
-}
-
-// Shadows the names `if-some`/`when-some` binders introduce.
-func xaeT21nSomeEnv(bs any, env any) any {
-	if (!pairp(bs)) {
-		return env
-	} else {
-		return xaeT21nSomeEnv(
-			alTail(bs),
-			func() any { if (pairp(alHead(bs)) && symbolp(alHead(alHead(bs))) && (!(alHead(alHead(bs)) == nil))) { return alPut(env, stringDowncase(alStr(alHead(alHead(bs)))), nil) }; return env }(),
-		)
+		if (!(pairp(b) && pairp(alTail(b)))) {
+			return xaeT21nSomeBnds(alTail(bs), env, cx, alCons(b, acc))
+		} else {
+			lhs := alHead(b)
+			rhs := alHead(alTail(b))
+			nrhs := xaeT21nExs(alTail(b), env, cx, nil)
+			env2 := func() any {
+				if (pairp(lhs) && symbolp(alHead(lhs)) && (!(alHead(lhs) == nil)) && pairp(alTail(lhs))) {
+					return alPut(env, stringDowncase(alStr(alHead(lhs))), xaeT21nDeclTy(alHead(alTail(lhs)), cx))
+				} else if (symbolp(lhs) && (!(lhs == nil))) {
+					rty := xaeT21nTy(rhs, env, cx)
+					uty := xaeT15UnwrapOptTy(rty, alAt(alAt(cx, 0), 0), 0)
+					return alPut(env, stringDowncase(alStr(lhs)), func() any { if (uty == nil) { return nil }; return xaeT21nDeclTy(uty, cx) }())
+				} else {
+					return env
+				}
+			}()
+			return xaeT21nSomeBnds(alTail(bs), env2, cx, alCons(alCons(lhs, nrhs), acc))
+		}
 	}
 }
 

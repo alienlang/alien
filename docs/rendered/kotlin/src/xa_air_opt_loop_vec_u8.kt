@@ -5169,7 +5169,7 @@ private fun xaAirOptHDkExtra(next: Any?, acc: Any?, name: Any?, kind: Any?, payl
     }
 }
 
-// Indexes static data kinds for cloning and retains boxed literal payloads and exact `+0.0` labels.
+// Indexes static data kinds for cloning, boxed literal payloads, `+0.0` labels, and symbol escapes (`'data-esc`).
 fun xaAirOptHInlineBuildDataKinds(dataList: Any?, acc: Any?): Any? {
     if (dataList == null) {
         return acc
@@ -5178,8 +5178,12 @@ fun xaAirOptHInlineBuildDataKinds(dataList: Any?, acc: Any?): Any? {
         val name = (nth(0L, d)).toString()
         val kind = (nth(1L, d)).toString()
         val payload = nth(2L, d)
-        val next = (acc + (name to kind))
-        return xaAirOptHInlineBuildDataKinds(dataList.second, xaAirOptHDkExtra(next, acc, name, kind, payload))
+        val acc0 = if (acc["data-esc"] == null) (acc + ("data-esc" to xaAirIpa2ScanData(dataList, emptyMap()))) else acc
+        val next = (acc0 + (name to kind))
+        return xaAirOptHInlineBuildDataKinds(
+            dataList.second,
+            xaAirOptHDkExtra(next, acc0, name, kind, payload)
+        )
     }
 }
 

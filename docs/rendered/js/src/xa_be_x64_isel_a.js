@@ -1733,34 +1733,54 @@ function xaBeX64EmitIdxAddrClean(areg, opBase, opIdx, opSc, opDisp, locMap, vmap
       : (al_eq(xaAirVOpTag(opDisp), sym("imm-i")) ? xaBeX64I32Fits(xaAirVOpArg1(opDisp)) : null)
   );
   const dispVal = ((opDisp === null) ? 0n : (al_truthy(dispImmOk) ? xaAirVOpArg1(opDisp) : 0n));
-  const forb0 = ((bg >= 0n) ? [areg, bg] : [areg]);
-  const forb1 = ((sg >= 0n) ? cons(sg, forb0) : forb0);
-  const forb = ((dg >= 0n) ? cons(dg, forb1) : forb1);
-  const t0 = xaBeX64PickGprTemp(forb);
-  const tmp1 = xaBeX64FrTmp1(fr);
-  const st0 = xaBeX64Emit([3n, 5n, tmp1, t0], st);
-  const st1 = xaBeX64LoadOpGpr(opIdx, t0, locMap, vmap, fr, null, dataMap, st0);
-  const st2 = ((scVal === 1n) ? st1 : ((scVal === 2n) ? xaBeX64Emit([34n, t0, 1n], st1) : ((scVal === 4n) ? xaBeX64Emit([34n, t0, 2n], st1) : ((scVal === 8n) ? xaBeX64Emit([34n, t0, 3n], st1) : (((scVal >= 0n) && al_truthy(xaBeX64I32Fits(scVal))) ? xaBeX64Emit([77n, t0, t0, scVal], st1) : (() => {
-    const __th_1 = st1;
-    const __th_2 = xaBeX64LoadOpGpr(opSc, 11n, locMap, vmap, fr, null, dataMap, __th_1);
-    return xaBeX64Emit([37n, t0, 11n], __th_2);
-  })())))));
-  const st3 = (
-    ((!(opDisp === null)) && (!al_truthy(dispImmOk)))
-      ? (() => {
-        const __th_1 = st2;
-        const __th_2 = xaBeX64LoadOpGpr(opDisp, 11n, locMap, vmap, fr, null, dataMap, __th_1);
-        return xaBeX64Emit([23n, t0, 11n], __th_2);
-      })()
-      : st2
+  const lsc = ((scVal === 1n) ? 0n : ((scVal === 2n) ? 1n : ((scVal === 4n) ? 2n : ((scVal === 8n) ? 3n : -1n))));
+  const useR11T0 = (
+    (!(areg === 11n))
+      ? (
+        (!(bg === 11n))
+          ? ((scVal >= 0n) ? (al_truthy(xaBeX64I32Fits(scVal)) ? dispImmOk : null) : null)
+          : null
+      )
+      : null
   );
-  const st4 = (() => {
-    const __th_1 = st3;
-    const __th_2 = xaBeX64LoadOpGpr(opBase, areg, locMap, vmap, fr, null, dataMap, __th_1);
-    return xaBeX64Emit([23n, areg, t0], __th_2);
-  })();
-  const st5 = ((al_truthy(dispImmOk) && (!(dispVal === 0n))) ? xaBeX64Emit([11n, areg, dispVal], st4) : st4);
-  return xaBeX64Emit([2n, t0, 5n, tmp1], st5);
+  if (((bg >= 0n) && (!(bg === 11n)) && (lsc >= 0n) && al_truthy(dispImmOk))) {
+    const __th_1 = st;
+    const __th_2 = xaBeX64LoadOpGpr(opIdx, 11n, locMap, vmap, fr, null, dataMap, __th_1);
+    return xaBeX64Emit([148n, areg, bg, 11n, lsc, dispVal], __th_2);
+  } else {
+    const forb0 = ((bg >= 0n) ? [areg, bg] : [areg]);
+    const forb1 = ((sg >= 0n) ? cons(sg, forb0) : forb0);
+    const forb = ((dg >= 0n) ? cons(dg, forb1) : forb1);
+    const t0 = (al_truthy(useR11T0) ? 11n : xaBeX64PickGprTemp(forb));
+    const tmp1 = xaBeX64FrTmp1(fr);
+    const st0 = (al_truthy(useR11T0) ? st : xaBeX64Emit([3n, 5n, tmp1, t0], st));
+    const st1 = xaBeX64LoadOpGpr(opIdx, t0, locMap, vmap, fr, null, dataMap, st0);
+    const st2 = ((scVal === 1n) ? st1 : ((scVal === 2n) ? xaBeX64Emit([34n, t0, 1n], st1) : ((scVal === 4n) ? xaBeX64Emit([34n, t0, 2n], st1) : ((scVal === 8n) ? xaBeX64Emit([34n, t0, 3n], st1) : (((scVal >= 0n) && al_truthy(xaBeX64I32Fits(scVal))) ? xaBeX64Emit([77n, t0, t0, scVal], st1) : (() => {
+      const __th_1 = st1;
+      const __th_2 = xaBeX64LoadOpGpr(opSc, 11n, locMap, vmap, fr, null, dataMap, __th_1);
+      return xaBeX64Emit([37n, t0, 11n], __th_2);
+    })())))));
+    const st3 = (
+      ((!(opDisp === null)) && (!al_truthy(dispImmOk)))
+        ? (() => {
+          const __th_1 = st2;
+          const __th_2 = xaBeX64LoadOpGpr(opDisp, 11n, locMap, vmap, fr, null, dataMap, __th_1);
+          return xaBeX64Emit([23n, t0, 11n], __th_2);
+        })()
+        : st2
+    );
+    const st4 = (() => {
+      const __th_1 = st3;
+      const __th_2 = xaBeX64LoadOpGpr(opBase, areg, locMap, vmap, fr, null, dataMap, __th_1);
+      return xaBeX64Emit([23n, areg, t0], __th_2);
+    })();
+    const st5 = ((al_truthy(dispImmOk) && (!(dispVal === 0n))) ? xaBeX64Emit([11n, areg, dispVal], st4) : st4);
+    if (al_truthy(useR11T0)) {
+      return st5;
+    } else {
+      return xaBeX64Emit([2n, t0, 5n, tmp1], st5);
+    }
+  }
 }
 
 /** Extract an optional disp32 displacement for x86-64 SIB addressing, or nil if dynamic/out-of-range. */

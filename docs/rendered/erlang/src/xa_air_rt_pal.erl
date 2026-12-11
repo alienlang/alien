@@ -217,7 +217,7 @@ xa_air_rt_pal_core_open_flags() ->
                 impl,
                 [static, [ret]],
                 [
-                    'x86-64-linux',
+                    'x86-64',
                     [
                         'let*',
                         [

@@ -798,7 +798,7 @@ def xar_erl_bind_params_ex(ps, is_macro, env, stbl, acc_n, acc_t, acc_p, acc_u):
 
 # Render a list of Alien type expressions into Erlang `-type`/`-spec` syntax strings.
 def xar_erl_render_type_list(tys, env, stbl, tpset, acc):
-    if (tys is None):
+    if (not pairp(tys)):
         return reverse(acc)
     else:
         return xar_erl_render_type_list(tail(tys), env, stbl, tpset, cons(xar_erl_render_type(head(tys), env, stbl, tpset), acc))
@@ -1861,19 +1861,19 @@ def xar_erl_cmp_op(hn):
 
 # Render sequence of expressions (progn / body). If in-seq is nil and >1 expr, wrap in begin..end.
 def xar_erl_render_seq_items(exprs, env, stbl, lvl, acc):
-    if (exprs is None):
+    if (not pairp(exprs)):
         return (reverse(acc), xar_erl_env_used(env))
     else:
-        is_last = al_bool((tail(exprs) is None))
+        is_last = al_bool((not pairp(tail(exprs))))
         s, u1 = xar_erl_expr(head(exprs), env, stbl, is_last, lvl)
         return xar_erl_render_seq_items(tail(exprs), xar_erl_env_with_used(env, u1), stbl, lvl, cons(s, acc))
 
 # Render a sequence of expressions as comma-separated Erlang statements, wrapping multi-expression bodies in `begin ... end` when needed.
 def xar_erl_render_body(exprs, env, stbl, in_seq, lvl):
     pad = xar_indent(lvl)
-    if (exprs is None):
+    if (not pairp(exprs)):
         return ("nil", xar_erl_env_used(env))
-    elif (tail(exprs) is None):
+    elif (not pairp(tail(exprs))):
         return xar_erl_expr(head(exprs), env, stbl, in_seq, lvl)
     else:
         items, u1 = xar_erl_render_seq_items(exprs, env, stbl, (lvl if al_truthy(in_seq) else al_wrap((lvl + 1))), None)

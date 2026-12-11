@@ -918,7 +918,7 @@
 (def- xa-acr-lib-thread-routines ()
   '(
     ;; --acr --lib start of an ACR runtime thread (calls of rt_pal_thread_spawn_tc are aliased here): a joinable
-    ;; pthread recorded as {pthread_t, tc} in the 256-entry acr_lib_thr_tab page. Returns 0 or -PAL_E*.
+    ;; pthread recorded as {pthread_t, tc} in the 512-entry acr_lib_thr_tab mapping. Returns 0 or -PAL_E*.
     (routine "rt_acr_lib_spawn_tc" ((entry i64) (arg i64) (tc i64) (out_tid i64)) -> (i64)
       (attrs noguard)
       (impl
@@ -931,11 +931,11 @@
                   (n i64 (load i64 (i64->ptr np) 0)))
               (if (== tab 0)
                 (progn
-                  (set! tab (call "rt_pal_mmap_anon_raw" 4096))
+                  (set! tab (call "rt_pal_mmap_anon_raw" 8192))
                   (if (or (<= tab 0) (u> tab -4096))
                     (progn (call-void "rt_spin_unlock" lk) (ret -12)))
                   (store-rel i64 (i64->ptr tp) 0 tab)))
-              (if (>= n 256)
+              (if (>= n 512)
                 (progn (call-void "rt_spin_unlock" lk) (ret -11)))
               (let ((rc i64 (call "rt_pal_thread_spawn_tc_opts" entry arg tc out_tid 1 0)))
                 (if (< rc 0)
@@ -1144,7 +1144,7 @@
         (ret)))
 
     ;; Release the reactor once its threads are joined: fallback and worker-integrated shards, the per-fd state
-    ;; table, the TCP receive scratch regions (190 x 64 KiB, src/xa_acr_reactor_tcp.aln), the hazard-pin page,
+    ;; table, the TCP receive scratch regions (766 x 64 KiB, src/xa_acr_reactor_tcp.aln), the 16 KiB hazard-pin array,
     ;; the TCP handle table (closing every live socket), and cached io_uring staging slabs, then clear their globals.
     (routine "rt_acr_lib_free_reactor" () -> ()
       (attrs noguard no-tc)
@@ -1160,9 +1160,9 @@
         (if (!= sbase 0) (call-void "rt_pal_munmap_raw" sbase 4096))
         (call-void "rt_acr_lib_free_shards" shs nsh)
         (if (!= shs 0) (call-void "rt_pal_munmap_raw" shs (and (+ (shl nsh 7) 4095) -4096)))
-        (if (!= fst 0) (call-void "rt_pal_munmap_raw" fst 4194304))
-        (if (!= rbufs 0) (call-void "rt_pal_munmap_raw" rbufs 12451840))
-        (if (!= pins 0) (call-void "rt_pal_munmap_raw" pins 4096))
+        (if (!= fst 0) (call-void "rt_pal_munmap_raw" fst 67108864))
+        (if (!= rbufs 0) (call-void "rt_pal_munmap_raw" rbufs 50200576))
+        (if (!= pins 0) (call-void "rt_pal_munmap_raw" pins 16384))
         (let ((ub i64 (sym-addr "acr_udp_batch_cache"))
               (us i64 0))
           (while (< us 4)
@@ -1170,15 +1170,16 @@
               (if (!= up 0) (call-void "rt_pal_munmap_raw" up 69632)))
             (set! us (+ us 1))))
         (if (!= tbl 0)
-          (progn
-            (while (< i 4096)
-              ;; Slot +8 packs fd + 1 (bits 0..16), CLOSING (bit 17), PINNED_EVER (bit 18), refs (20..51), bc (52..54).
+          (let* ((hi0 i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_hi")) 0))
+                 (hi i64 (if (u> hi0 1048576) 1048576 hi0)))
+            (while (< i hi)
+              ;; Slot +8 packs fd + 1 (bits 0..20), CLOSING (21), PINNED_EVER (22), refs (23..50), bc (51..53), owner (54..62).
               (let* ((slot i64 (+ tbl (shl i 6)))
-                     (fd1 i64 (and (load i64 (i64->ptr slot) 8) 131071)))
+                     (fd1 i64 (and (load i64 (i64->ptr slot) 8) 2097151)))
                 (call-void "rt_acr_upb_spill_drop" slot)
                 (if (> fd1 0) (sys-void close (- fd1 1))))
               (set! i (+ i 1)))
-            (call-void "rt_pal_munmap_raw" tbl 262144)))
+            (call-void "rt_pal_munmap_raw" tbl 67108864)))
         (call-void "rt_acr_upb_stg_drain")
         (store-rel i64 (i64->ptr (sym-addr "acr_upb_stg_cap")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_upb_stg_miss")) 0 0)
@@ -1188,6 +1189,7 @@
         (store-rel i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0 0)
+        (store-rel i64 (i64->ptr (sym-addr "acr_tcp_fd_hi")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_tcp_rbufs")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_tcp_fd_pins")) 0 0)
         (store-rel i64 (i64->ptr (sym-addr "acr_tcp_fd_pins_raw")) 0 0)
@@ -1277,7 +1279,7 @@
             (set! pg nx)))
         (call-void "rt_acr_lib_drain_cap_list" (load i64 (i64->ptr (sym-addr "acr_cap_free")) 0))
         (let ((tab i64 (load i64 (i64->ptr (sym-addr "acr_lib_thr_tab")) 0)))
-          (if (!= tab 0) (call-void "rt_pal_munmap_raw" tab 4096)))
+          (if (!= tab 0) (call-void "rt_pal_munmap_raw" tab 8192)))
         (call-void "rt_acr_msg_pool_drain")
         (call-void "rt_acr_old_pool_drain")
         (tailcall "rt_acr_lib_reset_sched")))
@@ -1292,6 +1294,7 @@
       (call-void "rt_acr_lib_zero_words" (sym-addr "acr_cblk_free") 32)
       (call-void "rt_acr_lib_zero_words" (sym-addr "acr_cblk_batches") 32)
       (call-void "rt_acr_lib_zero_words" (sym-addr "acr_dimg_hints") 64)
+      (call-void "rt_acr_lib_zero_words" (sym-addr "acr_sleep_bits") 32)
       (store-rel i64 (i64->ptr (sym-addr "acr_lib_thr_tab")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_lib_thr_n")) 0 0)
       (store-rel i64 (i64->ptr (sym-addr "acr_lib_map_tab")) 0 0)

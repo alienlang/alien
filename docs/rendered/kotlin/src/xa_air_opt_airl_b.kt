@@ -5590,7 +5590,7 @@ fun xaAirOptLFnCore(fn0: Any?): Any? {
     }
     val tr0 = if (sp.second != null || sp2.second != null || sp3.second != null) xaAirOptLJumpThreadCoreOpt(spBlks2, hasHcase) else Pair(spBlks2, null)
     val rr1 = if (sp.second != null || sp2.second != null || sp3.second != null) null else rr0
-    val sc = run {
+    val sc0 = run {
         if (sp2Nb <= 1L) {
             listOf(
                 tr0.first,
@@ -5610,12 +5610,40 @@ fun xaAirOptLFnCore(fn0: Any?): Any? {
             )
         }
     }
+    val o2P = xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")
+    val sc = run {
+        if (o2P != null && nth(2L, sc0) != null && (nth(0L, sc0)).size > 1L) {
+            xaAirOptLScSrCascade(
+                nth(0L, sc0),
+                nth(1L, sc0),
+                valtbl2,
+                nth(3L, sc0),
+                hasHnd,
+                hasHcase,
+                true,
+                6L
+            )
+        } else {
+            sc0
+        }
+    }
     val scBlks = nth(0L, sc)
     val scBlkidx = nth(1L, sc)
     val scChg = nth(2L, sc)
     val scRr = nth(3L, sc)
-    val o2P = xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")
-    val gv = xaAirOptGvnJtV(scBlks, scBlkidx, scRr, null, valtbl2, hasHnd, hasHcase, o2P)
+    val valtbl3 = run {
+        if (sc == sc0) {
+            valtbl2
+        } else {
+            val vr3 = xaAirOptRebuildVtLoop(scBlks, 0L, scBlks.size, emptyMap(), null, 0L)
+            if (vr3 == null) {
+                valtbl2
+            } else {
+                nth(0L, vr3)
+            }
+        }
+    }
+    val gv = xaAirOptGvnJtV(scBlks, scBlkidx, scRr, null, valtbl3, hasHnd, hasHcase, o2P)
     val tr1 = if (nth(2L, gv) != null) xaAirOptLJumpThreadCoreOpt(gv.first, hasHcase) else Pair(gv.first, null)
     val fd = xaAirOptLFuseDiamondsCore(tr1.first, scBlkidx, hasHnd, hasHcase)
     val pr = xaAirOptPruneUnreachableWithRpo(
@@ -5694,7 +5722,10 @@ fun xaAirOptLMod(lmod: Any?): Any? {
         return xaAirErr("xa-air-opt-l-mod: expected air-mod record")
     } else {
         val fns0 = xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod))
-        val fns1 = xaAirPtwPostFns(xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, null), xaAirModData(lmod)), null)
+        val fns1 = xaAirPtwPostFnsData(
+            xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, null), xaAirModData(lmod)),
+            xaAirModData(lmod)
+        )
         val privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")
         val fns = xaAirLFixEffectsOpts(fns1, privP)
         return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)))
@@ -5806,7 +5837,8 @@ fun xaAirOptLSrVoidInst(insts: Any?, i: Any?, n: Any?, valtbl: Any?, blocks: Any
         }
     }
     val next = if (nfstore == fstoreM && nalloc == allocM) ext else listOf(fit61M, nalloc, nfstore)
-    val sxf = if (opstr == "l.storex") xaAirOptLFoldStorexInst(iargs, ifacts, isrc, iattrs, ci64M) else null
+    val sxf0 = if (opstr == "l.storex") xaAirOptLFoldStorexInst(iargs, ifacts, isrc, iattrs, ci64M) else null
+    val sxf = if (sxf0 == null && opstr == "l.storex") xaWordLFoldStorexAdd(iargs, ifacts, isrc, iattrs, defM) else sxf0
     val ins1 = if (sxf == null) ins else sxf
     val schg1 = (subChg != null || sxf != null)
     return xaAirOptLSrInsts(

@@ -108,7 +108,11 @@ def xar_erl_render_defun(form, is_local, is_macro, env0, stbl, doc, annotate):
     tparams_all, evars = xar_partition_tparams(tparams0)
     lenvs = xar_t12_len_tparams(form, tparams_all)
     tparams = xar_t12_strip_len_tps(tparams_all, lenvs, None)
-    params = xar_append_fast(xar_t15_erl_where_params(head(tail(form))), head(tail(tail(form))))
+    raw_ps = head(tail(tail(form)))
+    params = xar_append_fast(
+        xar_t15_erl_where_params(head(tail(form))),
+        (raw_ps if al_truthy(xar_proper_list_p(raw_ps)) else None)
+    )
     rest = tail(tail(tail(form)))
     kw = xar_erl_env_kw(env0)
     cm = xar_erl_env_curmod(env0)
@@ -194,7 +198,7 @@ def xar_erl_render_defun(form, is_local, is_macro, env0, stbl, doc, annotate):
 # Collect `(raw-field-str . mangled-field-atom)` pairs so getters/updaters derive names from raw
 # Alien field spellings while record patterns match the mangled Erlang field atoms.
 def xar_erl_struct_field_pairs(fields, kw, acc):
-    if (fields is None):
+    if (not pairp(fields)):
         return reverse(acc)
     else:
         fsym, _ht, _ty = xar_split_typed_item(head(fields))
@@ -281,6 +285,8 @@ def xar_erl_data_var_type(v, env, stbl, tpset):
     kw = xar_erl_env_kw(env)
     if symbolp(v):
         return ("{" + xar_erl_adt_tag(str(v), kw) + "}")
+    elif (not pairp(v)):
+        return "any()"
     else:
         vraw = str(head(v))
         tag = xar_erl_adt_tag(vraw, kw)
@@ -292,7 +298,7 @@ def xar_erl_data_var_type(v, env, stbl, tpset):
 
 # Render the field types of an ADT variant into Erlang Dialyzer type strings, defaulting untyped fields to `any()`.
 def xar_erl_data_field_types(fields, env, stbl, tpset, acc):
-    if (fields is None):
+    if (not pairp(fields)):
         return reverse(acc)
     else:
         _fsym, has_ty, ty = xar_split_typed_item(head(fields))
@@ -300,7 +306,7 @@ def xar_erl_data_field_types(fields, env, stbl, tpset, acc):
 
 # Render all variants of a `(data ...)` sum type into `{tag, ...}` Erlang tagged-tuple type expressions.
 def xar_erl_data_variants_types(vs, env, stbl, tpset, acc):
-    if (vs is None):
+    if (not pairp(vs)):
         return reverse(acc)
     else:
         return xar_erl_data_variants_types(tail(vs), env, stbl, tpset, cons(xar_erl_data_var_type(head(vs), env, stbl, tpset), acc))

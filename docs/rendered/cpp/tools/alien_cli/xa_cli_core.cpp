@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 245 fns, 0 structs | 53 effectful]
+// [Alien pure view (cpp) | 246 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 
 #include <any>
@@ -2413,7 +2413,7 @@ template <typename A = AlVal>
   (void)(al_print("  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)"));
   (void)(al_print("  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)"));
   (void)(al_print("  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)"));
-  (void)(al_print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)"));
+  (void)(al_print("  --acr-workers <N>         ACR worker thread count 1..256 (sets ALIEN_ACR_WORKERS=<N>)"));
   (void)(al_print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr"));
   (void)(al_print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)"));
   (void)(al_print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),"));
@@ -2540,6 +2540,7 @@ template <typename A = AlVal>
   (void)(al_print("  --bench <N>               Run benchmark loop N iterations"));
   (void)(al_print("  --gc-stats                Print GC statistics"));
   (void)(al_print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)"));
+  (void)(al_print("  --gc-max-heap <bytes>     Hard old-gen heap cap for native ELFs (1..4294967296 bytes; env ALIEN_MAX_HEAP)"));
   return int64_t{0};
 }
 
@@ -2593,10 +2594,8 @@ template <typename A = AlVal>
   }
 }
 
-/// Consume --gc-size: a positive byte count up to 4294967296, forwarded unchanged to every build and run mode, each
-/// of which clamps it to the runtime's 64 KiB..1 GiB nursery range. 0 is rejected (it used to mean the default heap for
-/// --file / --jit-aln runs but a 64 KiB nursery for --out-obj objects).
-[[nodiscard]] XacResult<AlVal> xac_take_gc_size(std::string flag, XacStrList rest, XacOpts opts) {
+/// Consume a positive byte count up to 4294967296 into option `key` (shared by `--gc-size` and `--gc-max-heap`).
+[[nodiscard]] XacResult<AlVal> xac_take_gc_bytes(std::string flag, XacStrList rest, XacOpts opts, std::string key) {
   if (al_list_empty(rest)) {
     return al_cons(nullptr, al_cat("missing integer value for ", flag));
   } else {
@@ -2605,9 +2604,16 @@ template <typename A = AlVal>
     if (al_is_null(val) || (val < int64_t{1}) || (val > int64_t{4294967296LL})) {
       return al_cons(nullptr, al_cat("invalid ", flag, " (expected a byte count from 1 to 4294967296): ", raw));
     } else {
-      return xac_parse_args_loop(al_tail(rest), al_put(opts, "gc-size", raw));
+      return xac_parse_args_loop(al_tail(rest), al_put(opts, key, raw));
     }
   }
+}
+
+/// Consume --gc-size: a positive byte count up to 4294967296, forwarded unchanged to every build and run mode, each
+/// of which clamps it to the runtime's 64 KiB..1 GiB nursery range. 0 is rejected (it used to mean the default heap for
+/// --file / --jit-aln runs but a 64 KiB nursery for --out-obj objects).
+[[nodiscard]] XacResult<AlVal> xac_take_gc_size(std::string flag, XacStrList rest, XacOpts opts) {
+  return xac_take_gc_bytes(flag, rest, opts, "gc-size");
 }
 
 /// Record the hidden `--fp-contract=fast|off` float-contraction mode (forwarded to the compiler, inert until W13-D).
@@ -2657,20 +2663,20 @@ template <typename A = AlVal>
   }
 }
 
-/// Validate and store an --acr-workers integer in 1..64 into opts.
+/// Validate and store an --acr-workers integer in 1..256 into opts.
 [[nodiscard]] XacResult<AlVal> xac_set_acr_workers(std::string raw, XacStrList rest, XacOpts opts) {
   const auto val = xac_parse_uint(raw);
-  if (al_is_null(val) || (val < int64_t{1}) || (val > int64_t{64})) {
-    return al_cons(nullptr, al_cat("invalid --acr-workers value: ", raw, " (expected integer 1..64)"));
+  if (al_is_null(val) || (val < int64_t{1}) || (val > int64_t{256})) {
+    return al_cons(nullptr, al_cat("invalid --acr-workers value: ", raw, " (expected integer 1..256)"));
   } else {
     return xac_parse_args_loop(rest, al_put(opts, "acr-workers", al_str(val)));
   }
 }
 
-/// Consume and validate the --acr-workers <1..64> flag.
+/// Consume and validate the --acr-workers <1..256> flag.
 [[nodiscard]] XacResult<AlVal> xac_take_acr_workers(XacStrList rest, XacOpts opts) {
   if (al_list_empty(rest)) {
-    return al_cons(nullptr, "missing integer value for --acr-workers (expected 1..64)");
+    return al_cons(nullptr, "missing integer value for --acr-workers (expected 1..256)");
   } else {
     return xac_set_acr_workers(al_head(rest), al_tail(rest), opts);
   }
@@ -3515,6 +3521,8 @@ template <typename A = AlVal>
       return xac_take_link_arg(a, rest, opts, "debug-prefix-map-rev");
     } else if (al_equal(a, "--gc-size")) {
       return xac_take_gc_size(a, rest, opts);
+    } else if (al_equal(a, "--gc-max-heap")) {
+      return xac_take_gc_bytes(a, rest, opts, "gc-max-heap");
     } else if (al_equal(a, "--lean-out") || al_equal(a, "--out") || al_equal(a, "--render-out")) {
       return xac_take_str(a, rest, al_put(opts, "lean-out-flag", a), "lean-out");
     } else if (al_equal(a, "--render")) {

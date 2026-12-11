@@ -1545,7 +1545,7 @@ end ++ Pad ++ "}\n");
 
 %% Render statement sequences, flattening tail bindings and sequencing in constant stack space.
 xar_render_stmts(Stmts, Mode, Lvl, Env, Stbl, Lang, Acc) ->
-    case (Stmts =:= nil orelse Stmts =:= []) of
+    case (not (is_list(Stmts) andalso Stmts =/= [])) of
         true -> bytes_concat(lists:reverse(al_cons(xar_emit_pass(Mode, Lvl, Lang), Acc)));
         false ->
             Cur = al_car(Stmts),
@@ -2488,7 +2488,7 @@ xar_render_defun_env(Form, IsLocal, Env0, Stbl, Lang) ->
 %% Sanitize struct/variant field names and render their optional gradual types within the active
 %% scope.
 xar_prep_struct_fields_in(Fields, Env, Stbl, Lang, Kw, AccN, AccT) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> {values, lists:reverse(AccN), lists:reverse(AccT)};
         false ->
             {values, Fsym, HasTy, Ty} = xar_split_typed_item(al_car(Fields)),

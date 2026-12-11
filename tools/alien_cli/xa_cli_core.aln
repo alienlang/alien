@@ -1163,7 +1163,7 @@
     (print "  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)")
     (print "  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)")
     (print "  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)")
-    (print "  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
+    (print "  --acr-workers <N>         ACR worker thread count 1..256 (sets ALIEN_ACR_WORKERS=<N>)")
     (print "  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
     (print "  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)")
     (print "                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
@@ -1378,17 +1378,17 @@
     (cons nil "missing value for --runtime (expected stock or acr)")
     (xac-set-runtime (car rest) (cdr rest) opts)))
 
-;; Validate and store an --acr-workers integer in 1..64 into opts.
+;; Validate and store an --acr-workers integer in 1..256 into opts.
 (def xac-set-acr-workers ((raw str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
   (let ((val (xac-parse-uint raw)))
-    (if (or (null val) (< val 1) (> val 64))
-      (cons nil (cat "invalid --acr-workers value: " raw " (expected integer 1..64)"))
+    (if (or (null val) (< val 1) (> val 256))
+      (cons nil (cat "invalid --acr-workers value: " raw " (expected integer 1..256)"))
       (xac-parse-args-loop rest (put opts "acr-workers" (str val))))))
 
-;; Consume and validate the --acr-workers <1..64> flag.
+;; Consume and validate the --acr-workers <1..256> flag.
 (def xac-take-acr-workers ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
   (if (null rest)
-    (cons nil "missing integer value for --acr-workers (expected 1..64)")
+    (cons nil "missing integer value for --acr-workers (expected 1..256)")
     (xac-set-acr-workers (car rest) (cdr rest) opts)))
 
 ;; Return the canonical target triple selected in opts (defaulting to x86-64-linux).

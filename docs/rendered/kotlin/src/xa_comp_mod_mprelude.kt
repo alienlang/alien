@@ -3327,7 +3327,7 @@ fun xaAirOptHlFnsOpts(fns0: Any?, dataKinds0: Any?, modData: Any?, minN: Long, m
             xaAirOptParStripIdx(m.second, null)
         }
     }
-    return xaAirPtwPostFns(xaAirPtwModPassSafe(pre, modData), null)
+    return xaAirPtwPostFnsData(xaAirPtwModPassSafe(pre, modData), modData)
 }
 
 // Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;

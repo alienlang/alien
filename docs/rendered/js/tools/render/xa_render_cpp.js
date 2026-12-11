@@ -3668,7 +3668,16 @@ function xarCppRenderCompoundCall(expr, hn, args, n, env, stbl) {
           )
         )
       )
-    )(xarCppRenderIife(expr, env, stbl)),
+    )(
+      ((al_equal(hn, "setq") && (!((xarProperListLen(args) === 2n) && symbolp(head(args))))) ? "nullptr" : ((al_truthy(xarStrEq2(hn, "mv-let", "bind")) && (!(pairp(args) && pairp(tail(args))))) ? "nullptr" : (((al_equal(hn, "let") ||
+          al_equal(hn, "par-let") ||
+          al_equal(hn, "let*") ||
+          al_equal(hn, "case") ||
+          al_equal(hn, "match") ||
+          al_equal(hn, "recv-match") ||
+          al_equal(hn, "while")) &&
+        (!pairp(args))) ? "nullptr" : xarCppRenderIife(expr, env, stbl))))
+    ),
     (xarT21aCallP(hn, env, stbl))(xarT21aCppCall(hn, args, env, stbl)),
     (xarAdtCtorHeadP(hn, env, stbl))(xarCppRenderAdtLit(hn, args, env, stbl)),
     t(

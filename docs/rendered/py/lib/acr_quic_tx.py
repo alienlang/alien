@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 60 fns, 8 structs | 9 effectful]
+# [Alien pure view (python) | 77 fns, 10 structs | 9 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -39,7 +39,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_quic_tx
 
-# export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-precompute-next-rx, ku-unprotect-1rtt, ku-unprotect-1rtt-cached, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
+# export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-precompute-next-rx, ku-unprotect-1rtt, ku-unprotect-1rtt-cached, qslotku, qslotku-tx-phase, qslotku-rx-phase, qslotku-updates, qslotku-first-tx-pn, qslotku-first-rx-pn, qslotku-tx-pkts, qslotku-rx-fails, qslotku-integ-limit, qslotku-conf-limit, qslotku-with-tx-pkts, qslotku-with-integ-limit, qslotku-with-conf-limit, skuopenres, skuopenres-status, skuopenres-pn, skuopenres-payload, skuopenres-b0, skuopenres-ku, skuopenres-rotate-tx, sku-empty, sku-init, sku-live-p, sku-can-initiate, sku-clear-prev!, sku-rotate-tx!, sku-inc-tx-pkts, sku-unprotect-1rtt, sku-commit-rx!, sku-protect-1rtt, sku-mig-finish-probe, sku-wipe!, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
 import acr_net as net
 
@@ -357,6 +357,432 @@ def acr_quic_tx__ku_unprotect_1rtt_cached(ku: AcrQuicTx__QKeyUp, cipher: int, pk
 # Unprotect a 1-RTT short header packet without a precomputed next-phase key cache (derives on demand).
 def acr_quic_tx__ku_unprotect_1rtt(ku: AcrQuicTx__QKeyUp, cipher: int, pkt: str, pnoff: int, end: int, cur_key: str, cur_iv: str, hp: str, largest: int) -> AcrQuicTx__KuOpenRes:
     return acr_quic_tx__ku_unprotect_1rtt_cached(ku, cipher, pkt, pnoff, end, cur_key, cur_iv, hp, largest, "", "", "")
+
+# Live 1-RTT connection key state backed by non-moving wipeable SecretSlots (zero GC traffic secrets/keys).
+@dataclass(frozen=True)
+class AcrQuicTx__QSlotKu:
+    cipher: int
+    tx_sec_sl: int
+    rx_sec_sl: int
+    tx_phase: int
+    rx_phase: int
+    updates: int
+    first_tx_pn: int
+    first_rx_pn: int
+    tx_key_sl: int
+    tx_iv: str
+    tx_hp_sl: int
+    tx_hp: str
+    rx_key_sl: int
+    rx_iv: str
+    rx_hp_sl: int
+    rx_hp: str
+    prev_rx_key_sl: int
+    prev_rx_iv: str
+    next_rx_sec_sl: int
+    next_rx_key_sl: int
+    next_rx_iv: str
+    tx_pkts: int
+    rx_fails: int
+    integ_limit: int
+    conf_limit: int
+
+# Outcome of 1-RTT SecretSlot unprotect: status 0 auth fail, 1 cur/prev ok, 2 candidate KU authenticated.
+@dataclass(frozen=True)
+class AcrQuicTx__SkuOpenRes:
+    status: int
+    pn: int
+    payload: str
+    b0: int
+    ku: AcrQuicTx__QSlotKu
+    rotate_tx: bool
+
+# RFC 8446 / 9001 HkdfLabel wire encoding for secret-slot-hkdf-expand / -iv12.
+# local
+def acr_quic_tx__sku_hkdf_info(out_len: int, label: str) -> str:
+    full = ("tls13 " + label)
+    return (bytes_byte(((out_len >> 8) & 255)) + bytes_byte((out_len & 255)) + bytes_byte(al_len(full)) + full + bytes_byte(0))
+
+# Hash algorithm ID (1=SHA-256, 2=SHA-384) and secret length (32/48) for cipher.
+# local
+def acr_quic_tx__sku_halg(cipher: int) -> int:
+    if al_num_eq(cipher, qc.cipher_aes_256_gcm()):
+        return 2
+    else:
+        return 1
+
+# Secret length in bytes (48 for AES-256-GCM-SHA384, 32 otherwise).
+# local
+def acr_quic_tx__sku_seclen(cipher: int) -> int:
+    if al_num_eq(cipher, qc.cipher_aes_256_gcm()):
+        return 48
+    else:
+        return 32
+
+# Wipe a SecretSlot handle if positive and live.
+# local
+def acr_quic_tx__wipe_if(h: int) -> bool:
+    if ((h > 0) and al_truthy(secret_slot_live_p(h))):
+        return secret_slot_wipe_bang(h)
+    else:
+        return None
+
+# Empty SecretSlot 1-RTT key state prior to handshake completion.
+def acr_quic_tx__sku_empty() -> AcrQuicTx__QSlotKu:
+    return acr_quic_tx__make_qslotku(
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        0,
+        0,
+        "",
+        0,
+        "",
+        0,
+        "",
+        0,
+        "",
+        0,
+        "",
+        0,
+        0,
+        "",
+        0,
+        0,
+        4503599627370496,
+        8388608
+    )
+
+# True iff live 1-RTT TX and RX AEAD SecretSlots are installed.
+def acr_quic_tx__sku_live_p(sk: AcrQuicTx__QSlotKu) -> bool:
+    return (
+        (
+            (
+                secret_slot_live_p(acr_quic_tx__qslotku_rx_key_sl(sk))
+                if (acr_quic_tx__qslotku_rx_key_sl(sk) > 0)
+                else None
+            )
+            if al_truthy(secret_slot_live_p(acr_quic_tx__qslotku_tx_key_sl(sk)))
+            else None
+        )
+        if (acr_quic_tx__qslotku_tx_key_sl(sk) > 0)
+        else None
+    )
+
+# Initialize QSlotKu from initial 1-RTT application traffic secrets, moving all keys/secrets into SecretSlots
+# and precomputing the next RX key phase directly SecretSlot -> SecretSlot.
+def acr_quic_tx__sku_init(cipher: int, tx_sec: str, rx_sec: str) -> AcrQuicTx__QSlotKu:
+    halg = (2 if al_num_eq(al_len(rx_sec), 48) else 1)
+    hl = al_len(rx_sec)
+    kl = qc.quic_key_len(cipher)
+    t_ss = secret_slot_from_bytes(tx_sec)
+    r_ss = secret_slot_from_bytes(rx_sec)
+    t_ks = secret_slot_hkdf_expand(halg, t_ss, acr_quic_tx__sku_hkdf_info(kl, "quic key"), kl)
+    t_iv = secret_slot_hkdf_iv12(halg, t_ss, acr_quic_tx__sku_hkdf_info(12, "quic iv"))
+    r_ks = secret_slot_hkdf_expand(halg, r_ss, acr_quic_tx__sku_hkdf_info(kl, "quic key"), kl)
+    r_iv = secret_slot_hkdf_iv12(halg, r_ss, acr_quic_tx__sku_hkdf_info(12, "quic iv"))
+    aes128 = al_bool(al_num_eq(cipher, qc.cipher_aes_128_gcm()))
+    t_hps = (
+        secret_slot_hkdf_expand(halg, t_ss, acr_quic_tx__sku_hkdf_info(16, "quic hp"), 16)
+        if al_truthy(aes128)
+        else 0
+    )
+    t_hp = ("" if al_truthy(aes128) else qc.quic_hkdf_label(tx_sec, "quic hp", kl))
+    r_hps = (
+        secret_slot_hkdf_expand(halg, r_ss, acr_quic_tx__sku_hkdf_info(16, "quic hp"), 16)
+        if al_truthy(aes128)
+        else 0
+    )
+    r_hp = ("" if al_truthy(aes128) else qc.quic_hkdf_label(rx_sec, "quic hp", kl))
+    nr_ss = secret_slot_hkdf_expand(halg, r_ss, acr_quic_tx__sku_hkdf_info(hl, "quic ku"), hl)
+    nr_ks = secret_slot_hkdf_expand(halg, nr_ss, acr_quic_tx__sku_hkdf_info(kl, "quic key"), kl)
+    nr_iv = secret_slot_hkdf_iv12(halg, nr_ss, acr_quic_tx__sku_hkdf_info(12, "quic iv"))
+    return acr_quic_tx__make_qslotku(
+        cipher,
+        t_ss,
+        r_ss,
+        0,
+        0,
+        0,
+        0,
+        0,
+        t_ks,
+        t_iv,
+        t_hps,
+        t_hp,
+        r_ks,
+        r_iv,
+        r_hps,
+        r_hp,
+        0,
+        "",
+        nr_ss,
+        nr_ks,
+        nr_iv,
+        0,
+        0,
+        qc.quic_aead_integ_limit(cipher),
+        qc.quic_aead_conf_limit(cipher)
+    )
+
+# True when local 1-RTT Key Update initiation is permitted per RFC 9001 Section 6.2.
+def acr_quic_tx__sku_can_initiate(sk: AcrQuicTx__QSlotKu, largest_acked: int) -> bool:
+    return (
+        (
+            (
+                (
+                    al_bool(al_num_eq(acr_quic_tx__qslotku_tx_phase(sk), acr_quic_tx__qslotku_rx_phase(sk))) and
+                    (
+                        al_bool((acr_quic_tx__qslotku_first_tx_pn(sk) >= 0)) and
+                        al_bool((largest_acked >= acr_quic_tx__qslotku_first_tx_pn(sk)))
+                    )
+                )
+                if al_truthy(secret_slot_live_p(acr_quic_tx__qslotku_tx_sec_sl(sk)))
+                else None
+            )
+            if (acr_quic_tx__qslotku_tx_sec_sl(sk) > 0)
+            else None
+        )
+        if al_truthy(acr_quic_tx__sku_live_p(sk))
+        else None
+    )
+
+# Deterministically wipe and clear previous-phase 1-RTT RX SecretSlot once 3-PTO window expires.
+def acr_quic_tx__sku_clear_prev_bang(sk: AcrQuicTx__QSlotKu) -> AcrQuicTx__QSlotKu:
+    psl = acr_quic_tx__qslotku_prev_rx_key_sl(sk)
+    if (psl <= 0):
+        return sk
+    else:
+        _w = acr_quic_tx__wipe_if(psl)
+        return acr_quic_tx__qslotku_with_prev_rx_iv(acr_quic_tx__qslotku_with_prev_rx_key_sl(sk, 0), "")
+
+# Advance local 1-RTT TX SecretSlots to the next key phase directly SecretSlot -> SecretSlot, wiping old TX slots.
+def acr_quic_tx__sku_rotate_tx_bang(sk: AcrQuicTx__QSlotKu, next_pn: int) -> AcrQuicTx__QSlotKu:
+    cipher = acr_quic_tx__qslotku_cipher(sk)
+    old_ss = acr_quic_tx__qslotku_tx_sec_sl(sk)
+    old_ks = acr_quic_tx__qslotku_tx_key_sl(sk)
+    hl = acr_quic_tx__sku_seclen(cipher)
+    halg = acr_quic_tx__sku_halg(cipher)
+    kl = qc.quic_key_len(cipher)
+    nss = secret_slot_hkdf_expand(halg, old_ss, acr_quic_tx__sku_hkdf_info(hl, "quic ku"), hl)
+    nks = secret_slot_hkdf_expand(halg, nss, acr_quic_tx__sku_hkdf_info(kl, "quic key"), kl)
+    niv = secret_slot_hkdf_iv12(halg, nss, acr_quic_tx__sku_hkdf_info(12, "quic iv"))
+    _w1 = acr_quic_tx__wipe_if(old_ks)
+    _w2 = acr_quic_tx__wipe_if(old_ss)
+    return acr_quic_tx__make_qslotku(
+        cipher,
+        nss,
+        acr_quic_tx__qslotku_rx_sec_sl(sk),
+        (acr_quic_tx__qslotku_tx_phase(sk) ^ 1),
+        acr_quic_tx__qslotku_rx_phase(sk),
+        acr_quic_tx__qslotku_updates(sk),
+        next_pn,
+        acr_quic_tx__qslotku_first_rx_pn(sk),
+        nks,
+        niv,
+        acr_quic_tx__qslotku_tx_hp_sl(sk),
+        acr_quic_tx__qslotku_tx_hp(sk),
+        acr_quic_tx__qslotku_rx_key_sl(sk),
+        acr_quic_tx__qslotku_rx_iv(sk),
+        acr_quic_tx__qslotku_rx_hp_sl(sk),
+        acr_quic_tx__qslotku_rx_hp(sk),
+        acr_quic_tx__qslotku_prev_rx_key_sl(sk),
+        acr_quic_tx__qslotku_prev_rx_iv(sk),
+        acr_quic_tx__qslotku_next_rx_sec_sl(sk),
+        acr_quic_tx__qslotku_next_rx_key_sl(sk),
+        acr_quic_tx__qslotku_next_rx_iv(sk),
+        0,
+        acr_quic_tx__qslotku_rx_fails(sk),
+        acr_quic_tx__qslotku_integ_limit(sk),
+        acr_quic_tx__qslotku_conf_limit(sk)
+    )
+
+# Increment the count of packets encrypted under the current 1-RTT TX SecretSlot.
+def acr_quic_tx__sku_inc_tx_pkts(sk: AcrQuicTx__QSlotKu) -> AcrQuicTx__QSlotKu:
+    return acr_quic_tx__qslotku_with_tx_pkts(sk, al_wrap((acr_quic_tx__qslotku_tx_pkts(sk) + 1)))
+
+# Record one 1-RTT AEAD authentication failure without mutating any SecretSlot.
+# local
+def acr_quic_tx__sku_fail(sk: AcrQuicTx__QSlotKu) -> AcrQuicTx__SkuOpenRes:
+    return acr_quic_tx__make_skuopenres(
+        0,
+        -1,
+        "",
+        0,
+        acr_quic_tx__qslotku_with_rx_fails(sk, al_wrap((acr_quic_tx__qslotku_rx_fails(sk) + 1))),
+        None
+    )
+
+# Unprotect a 1-RTT packet using SecretSlot current/prev/next keys WITHOUT committing a candidate Key Update
+# until caller passes state/reserved-bit/dup-PN checks (zero SecretSlot mutation on rejected candidate).
+def acr_quic_tx__sku_unprotect_1rtt(sk: AcrQuicTx__QSlotKu, pkt: str, pnoff: int, end: int, largest: int) -> AcrQuicTx__SkuOpenRes:
+    if (not al_truthy(acr_quic_tx__sku_live_p(sk))):
+        return acr_quic_tx__sku_fail(sk)
+    else:
+        cipher = acr_quic_tx__qslotku_cipher(sk)
+        u = qc.unmask_short_slot_cipher(
+            cipher,
+            pkt,
+            pnoff,
+            end,
+            acr_quic_tx__qslotku_rx_hp_sl(sk),
+            acr_quic_tx__qslotku_rx_hp(sk),
+            largest
+        )
+        if (u is None):
+            return acr_quic_tx__sku_fail(sk)
+        else:
+            pn = qc.unmaskedshort_pn(u)
+            b0 = qc.unmaskedshort_b0(u)
+            kp = ((b0 >> 2) & 1)
+            rxp = acr_quic_tx__qslotku_rx_phase(sk)
+            if al_num_eq(kp, rxp):
+                pt = qc.open_short_slot_unmasked(
+                    cipher,
+                    pkt,
+                    u,
+                    end,
+                    acr_quic_tx__qslotku_rx_key_sl(sk),
+                    acr_quic_tx__qslotku_rx_iv(sk)
+                )
+                if (pt is None):
+                    return acr_quic_tx__sku_fail(sk)
+                else:
+                    sk2 = (
+                        acr_quic_tx__qslotku_with_first_rx_pn(sk, pn)
+                        if (pn < acr_quic_tx__qslotku_first_rx_pn(sk))
+                        else sk
+                    )
+                    return acr_quic_tx__make_skuopenres(1, pn, pt, b0, sk2, None)
+            elif (pn < acr_quic_tx__qslotku_first_rx_pn(sk)):
+                if (acr_quic_tx__qslotku_prev_rx_key_sl(sk) > 0):
+                    pt = qc.open_short_slot_unmasked(
+                        cipher,
+                        pkt,
+                        u,
+                        end,
+                        acr_quic_tx__qslotku_prev_rx_key_sl(sk),
+                        acr_quic_tx__qslotku_prev_rx_iv(sk)
+                    )
+                    if (pt is None):
+                        return acr_quic_tx__sku_fail(sk)
+                    else:
+                        return acr_quic_tx__make_skuopenres(1, pn, pt, b0, sk, None)
+                else:
+                    return acr_quic_tx__sku_fail(sk)
+            elif ((acr_quic_tx__qslotku_next_rx_key_sl(sk) <= 0) or
+                (not al_truthy(secret_slot_live_p(acr_quic_tx__qslotku_next_rx_key_sl(sk))))):
+                return acr_quic_tx__sku_fail(sk)
+            else:
+                pt = qc.open_short_slot_unmasked(
+                    cipher,
+                    pkt,
+                    u,
+                    end,
+                    acr_quic_tx__qslotku_next_rx_key_sl(sk),
+                    acr_quic_tx__qslotku_next_rx_iv(sk)
+                )
+                if (pt is None):
+                    return acr_quic_tx__sku_fail(sk)
+                else:
+                    return acr_quic_tx__make_skuopenres(
+                        2,
+                        pn,
+                        pt,
+                        b0,
+                        sk,
+                        al_bool((not al_num_eq(acr_quic_tx__qslotku_tx_phase(sk), kp)))
+                    )
+
+# Commit an authenticated candidate 1-RTT Key Update: wipes old rx-sec & old prev-rx-key SecretSlots,
+# moves current rx-key into prev-rx-key, promotes next-rx -> current, precomputes fresh next-rx directly
+# SecretSlot -> SecretSlot, and rotates TX if rotate-tx is true.
+def acr_quic_tx__sku_commit_rx_bang(sk: AcrQuicTx__QSlotKu, pn: int, rot_tx: bool, next_tx_pn: int) -> AcrQuicTx__QSlotKu:
+    cipher = acr_quic_tx__qslotku_cipher(sk)
+    hl = acr_quic_tx__sku_seclen(cipher)
+    halg = acr_quic_tx__sku_halg(cipher)
+    kl = qc.quic_key_len(cipher)
+    new_rx_ss = acr_quic_tx__qslotku_next_rx_sec_sl(sk)
+    new_rx_ks = acr_quic_tx__qslotku_next_rx_key_sl(sk)
+    new_rx_iv = acr_quic_tx__qslotku_next_rx_iv(sk)
+    _w1 = acr_quic_tx__wipe_if(acr_quic_tx__qslotku_rx_sec_sl(sk))
+    _w2 = acr_quic_tx__wipe_if(acr_quic_tx__qslotku_prev_rx_key_sl(sk))
+    nn_ss = secret_slot_hkdf_expand(halg, new_rx_ss, acr_quic_tx__sku_hkdf_info(hl, "quic ku"), hl)
+    nn_ks = secret_slot_hkdf_expand(halg, nn_ss, acr_quic_tx__sku_hkdf_info(kl, "quic key"), kl)
+    nn_iv = secret_slot_hkdf_iv12(halg, nn_ss, acr_quic_tx__sku_hkdf_info(12, "quic iv"))
+    sk1 = acr_quic_tx__make_qslotku(
+        cipher,
+        acr_quic_tx__qslotku_tx_sec_sl(sk),
+        new_rx_ss,
+        acr_quic_tx__qslotku_tx_phase(sk),
+        (acr_quic_tx__qslotku_rx_phase(sk) ^ 1),
+        al_wrap((acr_quic_tx__qslotku_updates(sk) + 1)),
+        acr_quic_tx__qslotku_first_tx_pn(sk),
+        pn,
+        acr_quic_tx__qslotku_tx_key_sl(sk),
+        acr_quic_tx__qslotku_tx_iv(sk),
+        acr_quic_tx__qslotku_tx_hp_sl(sk),
+        acr_quic_tx__qslotku_tx_hp(sk),
+        new_rx_ks,
+        new_rx_iv,
+        acr_quic_tx__qslotku_rx_hp_sl(sk),
+        acr_quic_tx__qslotku_rx_hp(sk),
+        acr_quic_tx__qslotku_rx_key_sl(sk),
+        acr_quic_tx__qslotku_rx_iv(sk),
+        nn_ss,
+        nn_ks,
+        nn_iv,
+        acr_quic_tx__qslotku_tx_pkts(sk),
+        acr_quic_tx__qslotku_rx_fails(sk),
+        acr_quic_tx__qslotku_integ_limit(sk),
+        acr_quic_tx__qslotku_conf_limit(sk)
+    )
+    if al_truthy(rot_tx):
+        return acr_quic_tx__sku_rotate_tx_bang(sk1, next_tx_pn)
+    else:
+        return sk1
+
+# Protect a 1-RTT short header packet directly from QSlotKu TX SecretSlots (optional 1200 B path padding).
+def acr_quic_tx__sku_protect_1rtt(sk: AcrQuicTx__QSlotKu, dcid: str, pn: int, la: int, raw: str, pad_path: bool) -> str:
+    if (not al_truthy(acr_quic_tx__sku_live_p(sk))):
+        return ""
+    else:
+        payload = (w.pad_short_1200(raw, al_len(dcid), pn, la) if al_truthy(pad_path) else raw)
+        return qc.protect_short_slot_cipher(
+            acr_quic_tx__qslotku_cipher(sk),
+            acr_quic_tx__qslotku_tx_phase(sk),
+            dcid,
+            pn,
+            la,
+            payload,
+            acr_quic_tx__qslotku_tx_key_sl(sk),
+            acr_quic_tx__qslotku_tx_iv(sk),
+            acr_quic_tx__qslotku_tx_hp_sl(sk),
+            acr_quic_tx__qslotku_tx_hp(sk)
+        )
+
+# Build a padded migration probe packet directly from QSlotKu TX SecretSlots if anti-amplification permits.
+def acr_quic_tx__sku_mig_finish_probe(p1: qcc.Qpath, sk: AcrQuicTx__QSlotKu, dcid: str, pn: int, la: int, raw: str) -> tuple[qcc.Qpath, bool]:
+    ppkt = acr_quic_tx__sku_protect_1rtt(sk, dcid, pn, la, raw, qcc.path_amp_ok(p1, 1200))
+    ok = (qcc.path_amp_ok(p1, al_len(ppkt)) if (al_len(ppkt) > 0) else None)
+    return cons((qcc.qpath_with_probe(qcc.path_add_tx(p1, al_len(ppkt)), ppkt) if al_truthy(ok) else p1), ok)
+
+# Deterministically wipe (store-rel + fence) every live SecretSlot owned by QSlotKu.
+def acr_quic_tx__sku_wipe_bang(sk: AcrQuicTx__QSlotKu) -> AcrQuicTx__QSlotKu:
+    _1 = acr_quic_tx__wipe_if(acr_quic_tx__qslotku_tx_sec_sl(sk))
+    _2 = acr_quic_tx__wipe_if(acr_quic_tx__qslotku_rx_sec_sl(sk))
+    _3 = acr_quic_tx__wipe_if(acr_quic_tx__qslotku_tx_key_sl(sk))
+    _4 = acr_quic_tx__wipe_if(acr_quic_tx__qslotku_rx_key_sl(sk))
+    _5 = acr_quic_tx__wipe_if(acr_quic_tx__qslotku_prev_rx_key_sl(sk))
+    _6 = acr_quic_tx__wipe_if(acr_quic_tx__qslotku_next_rx_sec_sl(sk))
+    _7 = acr_quic_tx__wipe_if(acr_quic_tx__qslotku_next_rx_key_sl(sk))
+    _8 = acr_quic_tx__wipe_if(acr_quic_tx__qslotku_tx_hp_sl(sk))
+    _9 = acr_quic_tx__wipe_if(acr_quic_tx__qslotku_rx_hp_sl(sk))
+    return acr_quic_tx__sku_empty()
 
 # Outcome of processing one TLS 1.3 handshake message inside QUIC CRYPTO frames.
 @dataclass(frozen=True)

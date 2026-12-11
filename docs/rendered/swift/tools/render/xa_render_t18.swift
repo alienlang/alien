@@ -67,7 +67,7 @@ private func xarT18Aliases(_ forms: Any?, _ acc: [AnyHashable: Any]) -> [AnyHash
     } else {
         let f = forms.0
         let h = (pairp(f) ? f.0 : nil)
-        let raw = (pairp(f) ? cadr(f) : nil)
+        let raw = ((pairp(f) && pairp(f.1)) ? cadr(f) : nil)
         let name = ((pairp(raw) && !(h == "type") && !(h == "newtype") && symbolp(raw.0)) ? raw.0 : raw)
         return xarT18Aliases(
             forms.1,

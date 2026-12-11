@@ -1696,7 +1696,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 
 /// Record generated data constructor, predicate (`V-p`), and field accessor names in the top-level shadow map.
 [[nodiscard]] AlVal xar_cs_add_data_variants(auto vs, auto acc) {
-  if (al_is_null(vs)) {
+  if (!al_is_pair(vs)) {
     return acc;
   } else {
     const auto v = al_head(vs);
@@ -1758,7 +1758,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 
 /// Collect all top-level and module-nested definition, macro, struct, data, and `:only`-imported names that shadow builtin aliases.
 [[nodiscard]] AlVal xar_cs_collect_topfns_loop(auto forms, auto acc) {
-  if (al_is_null(forms)) {
+  if (!al_is_pair(forms)) {
     return acc;
   } else {
     const auto f = al_head(forms);

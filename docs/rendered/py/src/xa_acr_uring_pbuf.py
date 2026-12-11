@@ -889,7 +889,15 @@ def xa_acr_upb_accept_table_routines():
             [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
-                [[sym("tail"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("a")], 48]]],
+                [
+                    [sym("head"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("a")], 40]],
+                    [sym("tail"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("a")], 48]]
+                ],
+                [
+                    sym("if"),
+                    [sym(">="), [sym("-"), sym("tail"), sym("head")], 65536],
+                    [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret")]]
+                ],
                 [
                     sym("store"),
                     sym("i32"),
@@ -1508,7 +1516,7 @@ def xa_acr_upb_accept_cqe_routines():
                             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 272, 1],
                             [
                                 sym("if"),
-                                [sym("u>="), sym("res"), 65536],
+                                [sym("u>="), sym("res"), 1048576],
                                 [sym("sys-void"), sym("close"), sym("res")],
                                 [
                                     sym("set!"),
@@ -1654,7 +1662,7 @@ def xa_acr_upb_accept_actor_routines():
                             [
                                 sym("load"),
                                 sym("i64"),
-                                [sym("i64->ptr"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 4095], 6]]],
+                                [sym("i64->ptr"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 1048575], 6]]],
                                 24
                             ],
                             0
@@ -1762,7 +1770,7 @@ def xa_acr_upb_accept_actor_routines():
                         sym("i64"),
                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0]
                     ],
-                    [sym("slot"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 4095], 6]]]
+                    [sym("slot"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 1048575], 6]]]
                 ],
                 [
                     sym("while"),
@@ -2065,7 +2073,7 @@ def xa_acr_upb_accept_actor_routines():
                         sym("if"),
                         [
                             sym("and"),
-                            [sym("u<"), sym("fd"), 65536],
+                            [sym("u<"), sym("fd"), 1048576],
                             [sym("=="), [sym("call"), "rt_acr_tcp_fd_live_p", sym("h")], 1]
                         ],
                         [
@@ -2127,7 +2135,7 @@ def xa_acr_upb_accept_actor_routines():
                         sym("i64"),
                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0]
                     ],
-                    [sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 4095], 6]]],
+                    [sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 1048575], 6]]],
                     [sym("out"), sym("i64"), -1]
                 ],
                 [
@@ -3950,7 +3958,7 @@ def xa_acr_upb_op_routines():
                                 [
                                     sym("load"),
                                     sym("i64"),
-                                    [sym("i64->ptr"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("th"), 4095], 6]]],
+                                    [sym("i64->ptr"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("th"), 1048575], 6]]],
                                     24
                                 ],
                                 1
@@ -4283,7 +4291,7 @@ def xa_acr_upb_read_routines():
                         [
                             sym("+"),
                             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                            [sym("shl"), [sym("and"), sym("th"), 4095], 6]
+                            [sym("shl"), [sym("and"), sym("th"), 1048575], 6]
                         ]
                     ]
                 ],
@@ -4294,7 +4302,7 @@ def xa_acr_upb_read_routines():
                         [sym("=="), sym("rc"), -2000],
                         [
                             sym("!="),
-                            [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 8], 131072],
+                            [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 8], 2097152],
                             0
                         ]
                     ],
@@ -4346,7 +4354,7 @@ def xa_acr_upb_read_routines():
                                     [
                                         sym("+"),
                                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                                        [sym("shl"), [sym("and"), sym("th"), 4095], 6]
+                                        [sym("shl"), [sym("and"), sym("th"), 1048575], 6]
                                     ]
                                 ]
                             ],
@@ -4511,13 +4519,19 @@ def xa_acr_upb_spill_routines():
             None,
             [sym("attrs"), sym("noguard")],
             [
-                sym("let"),
+                sym("let*"),
                 [
                     [
                         sym("tbl"),
                         sym("i64"),
                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0]
                     ],
+                    [
+                        sym("hi0"),
+                        sym("i64"),
+                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_hi"]], 0]
+                    ],
+                    [sym("hi"), sym("i64"), [sym("if"), [sym("u>"), sym("hi0"), 1048576], 1048576, sym("hi0")]],
                     [sym("i"), sym("i64"), 0]
                 ],
                 [
@@ -4531,7 +4545,7 @@ def xa_acr_upb_spill_routines():
                 ],
                 [
                     sym("while"),
-                    [sym("<"), sym("i"), 4096],
+                    [sym("<"), sym("i"), sym("hi")],
                     [
                         sym("let*"),
                         [
@@ -4539,12 +4553,12 @@ def xa_acr_upb_spill_routines():
                             [
                                 sym("fd"),
                                 sym("i64"),
-                                [sym("-"), [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8], 131071], 1]
+                                [sym("-"), [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8], 2097151], 1]
                             ]
                         ],
                         [
                             sym("if"),
-                            [sym(">="), sym("fd"), 0],
+                            [sym("and"), [sym(">="), sym("fd"), 0], [sym("u<"), sym("fd"), 65536]],
                             [
                                 sym("let"),
                                 [[sym("e"), sym("i64"), [sym("call"), "rt_acr_upb_ent", sym("r"), sym("fd")]]],
@@ -4644,7 +4658,7 @@ def xa_acr_upb_spill_routines():
                         sym("or"),
                         [
                             sym("!="),
-                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8], 131071],
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8], 2097151],
                             [sym("+"), sym("fd"), 1]
                         ],
                         [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24], 1]
@@ -4761,7 +4775,7 @@ def xa_acr_upb_spill_routines():
                         [
                             sym("+"),
                             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                            [sym("shl"), [sym("and"), sym("th"), 4095], 6]
+                            [sym("shl"), [sym("and"), sym("th"), 1048575], 6]
                         ]
                     ]
                 ],
@@ -5063,7 +5077,7 @@ def xa_acr_upb_splice_routines():
                         [
                             sym("+"),
                             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                            [sym("shl"), [sym("and"), sym("sh"), 4095], 6]
+                            [sym("shl"), [sym("and"), sym("sh"), 1048575], 6]
                         ]
                     ],
                     [sym("tot"), sym("i64"), 0]
@@ -5874,7 +5888,7 @@ def xa_acr_upb_send_routines():
                         [
                             sym("+"),
                             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                            [sym("shl"), [sym("and"), sym("th"), 4095], 6]
+                            [sym("shl"), [sym("and"), sym("th"), 1048575], 6]
                         ]
                     ],
                     [
@@ -6062,7 +6076,7 @@ def xa_acr_upb_send_routines():
                         [
                             sym("+"),
                             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                            [sym("shl"), [sym("and"), sym("th"), 4095], 6]
+                            [sym("shl"), [sym("and"), sym("th"), 1048575], 6]
                         ]
                     ]
                 ],
@@ -6074,6 +6088,7 @@ def xa_acr_upb_send_routines():
                         [sym("=="), sym("tmo_ms"), 0],
                         [sym("=="), sym("slen"), 0],
                         [sym(">"), sym("slen"), 1048576],
+                        [sym("u>="), sym("fd"), 65536],
                         [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 24], 1]
                     ],
                     [sym("ret"), [sym("fix-word"), -8]]
@@ -6382,7 +6397,7 @@ def xa_acr_upb_zc_write_routines():
                         [
                             sym("+"),
                             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                            [sym("shl"), [sym("and"), sym("th"), 4095], 6]
+                            [sym("shl"), [sym("and"), sym("th"), 1048575], 6]
                         ]
                     ]
                 ],
@@ -7530,7 +7545,7 @@ def xa_acr_upb_udp_spill_routines():
                         [
                             sym("+"),
                             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0],
-                            [sym("shl"), [sym("and"), sym("th"), 4095], 6]
+                            [sym("shl"), [sym("and"), sym("th"), 1048575], 6]
                         ]
                     ]
                 ],

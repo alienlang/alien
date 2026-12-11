@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 118 fns, 8 structs | 0 effectful]
+# [Alien pure view (python) | 131 fns, 10 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -41,7 +41,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls_sansio_core
 
-# export: sansio-cs-aes128-gcm, sansio-cs-aes256-gcm, sansio-cs-chacha20, sansio-suite-gcm, sansio-suite-chacha, sansio-limit-gcm, sansio-limit-chacha, sansio-stage-ch-sent, sansio-stage-sh-done, sansio-stage-ee-done, sansio-stage-cert-done, sansio-stage-cv-done, sansio-stage-ready, sansiocfg, make-sansiocfg, sansiocfg-p, sansiocfg-tls-mode, sansiocfg-kex-policy, sansiocfg-sni, sansiocfg-alpn, sansiocfg-ca-ders, sansiocfg-pins, sansiocfg-tx-record-limit, sansiopeerinfo, make-sansiopeerinfo, sansiopeerinfo-p, sansiopeerinfo-leaf-pubkey, sansiopeerinfo-cert-verify-pubkey, sansiopeerinfo-san-dns, sansiopeerinfo-san-ip, sansiopeerinfo-san-ok, sansiopeerinfo-chain-ok, sansiopeerinfo-pin-ok, sansiopeerinfo-kex-hybrid, sansiopeerinfo-alpn, sansiopeerinfo-not-before-ms, sansiopeerinfo-not-after-ms, sansiopeerinfo-cert-count, sansiopeerinfo-cert-chain-bytes, sansiopeerinfo-cert-bounds, sansiopeerinfo-aead-limit, sansiocorectx, make-sansiocorectx, sansiocorectx-p, sansiocorectx-ctx-id, sansiocorectx-epoch, sansiocorectx-tx-seq, sansiocorectx-rx-seq, sansiocorectx-aead-limit, sansiocorectx-suite-id, sansiocorectx-wiped, sansiocorectx-slot-handle, sansiocorectx-hs-state, sansioappev, sansevnone, sansevplaintext, sansevclosenotify, sansevkeyupdate, sansevfatalalert, sansiostep, sansstepok, sansstepdone, sansstepretry, sansstepfatal, sansio-wipe-ctx-slots!, sansio-ctx-slots-live-p, sansio-init-ch, sansio-on-hs-record, sansio-open-app, sansio-seal-app, sansio-seal-key-update, sansio-seal-close-notify, sansio-scrub-ctx!, sansio-x509-pubkey-pin, sansio-build-server-flight, sansio-self-test-fixture, sansio-build-record, sansio-tls-nonce, sansio-hkdf-label
+# export: sansio-cs-aes128-gcm, sansio-cs-aes256-gcm, sansio-cs-chacha20, sansio-suite-gcm, sansio-suite-chacha, sansio-limit-gcm, sansio-limit-chacha, sansio-stage-ch-sent, sansio-stage-sh-done, sansio-stage-ee-done, sansio-stage-cert-done, sansio-stage-cv-done, sansio-stage-ready, sansio-stage-hrr-sent, sansio-stage-cr-done, sansio-hrr-stage-ok-p, sansio-record-len-ok-p, sansio-strip-inner-ct, sansioclientcred, make-sansioclientcred, sansioclientcred-cert-der, sansioclientcred-ed25519-seed, sansiocfg, make-sansiocfg, sansiocfg-p, sansiocfg-tls-mode, sansiocfg-kex-policy, sansiocfg-sni, sansiocfg-alpn, sansiocfg-ca-ders, sansiocfg-pins, sansiocfg-tx-record-limit, sansiopeerinfo, make-sansiopeerinfo, sansiopeerinfo-p, sansiopeerinfo-leaf-pubkey, sansiopeerinfo-cert-verify-pubkey, sansiopeerinfo-san-dns, sansiopeerinfo-san-ip, sansiopeerinfo-san-ok, sansiopeerinfo-chain-ok, sansiopeerinfo-pin-ok, sansiopeerinfo-kex-hybrid, sansiopeerinfo-alpn, sansiopeerinfo-not-before-ms, sansiopeerinfo-not-after-ms, sansiopeerinfo-cert-count, sansiopeerinfo-cert-chain-bytes, sansiopeerinfo-cert-bounds, sansiopeerinfo-aead-limit, sansiocorectx, make-sansiocorectx, sansiocorectx-p, sansiocorectx-ctx-id, sansiocorectx-epoch, sansiocorectx-tx-seq, sansiocorectx-rx-seq, sansiocorectx-aead-limit, sansiocorectx-suite-id, sansiocorectx-wiped, sansiocorectx-slot-handle, sansiocorectx-hs-state, sansioappev, sansevnone, sansevplaintext, sansevclosenotify, sansevkeyupdate, sansevfatalalert, sansiostep, sansstepok, sansstepdone, sansstepretry, sansstepfatal, sansio-wipe-ctx-slots!, sansio-ctx-slots-live-p, sansio-init-ch, sansio-on-hs-record, sansio-on-hs-record-mtls, sansio-open-app, sansio-seal-app, sansio-seal-key-update, sansio-seal-close-notify, sansio-scrub-ctx!, sansio-x509-pubkey-pin, sansio-build-server-flight, sansio-self-test-fixture, sansio-build-record, sansio-tls-nonce, sansio-hkdf-label
 
 import result as r
 
@@ -114,6 +114,37 @@ def acr_tls_sansio_core__sansio_stage_cv_done() -> int:
 # Handshake complete; application SecretSlots installed.
 def acr_tls_sansio_core__sansio_stage_ready() -> int:
     return 6
+
+# HelloRetryRequest processed and ClientHello2 emitted (forbids any second HRR per RFC 8446 Section 4.1.4).
+def acr_tls_sansio_core__sansio_stage_hrr_sent() -> int:
+    return 7
+
+# Server CertificateRequest (mTLS, type 13) received after EncryptedExtensions.
+def acr_tls_sansio_core__sansio_stage_cr_done() -> int:
+    return 8
+
+# Pure guard (Lean-extracted): HelloRetryRequest is permitted ONLY in stage CH_SENT (single-HRR invariant).
+def acr_tls_sansio_core__sansio_hrr_stage_ok_p(stage: int) -> bool:
+    return al_bool(al_num_eq(stage, acr_tls_sansio_core__sansio_stage_ch_sent()))
+
+# Pure guard (Lean-extracted): TLS 1.3 outer record length rlen and u16 header length wlen lie within RFC 8446 bounds.
+def acr_tls_sansio_core__sansio_record_len_ok_p(rlen: int, wlen: int) -> bool:
+    return (
+        al_bool((rlen >= 22)) and
+        (
+            al_bool((rlen <= 16645)) and
+            (
+                al_bool(al_num_eq(al_wrap((5 + wlen)), rlen)) and
+                al_bool((wlen <= acr_tls_sansio_core__max_ciphertext()))
+            )
+        )
+    )
+
+# Opt-in mTLS client identity (leaf X.509 DER certificate and 32-byte Ed25519 private seed).
+@dataclass(frozen=True)
+class AcrTlsSansioCore__SansIoClientCred:
+    cert_der: str
+    ed25519_seed: str
 
 # Hard resource caps aligned with RFC 8446 and os_net_tls_native.
 # local
@@ -244,7 +275,7 @@ class AcrTlsSansioCore__SansStepFatal:
 
 AcrTlsSansioCore__SansIoStep = AcrTlsSansioCore__SansStepOk | AcrTlsSansioCore__SansStepDone | AcrTlsSansioCore__SansStepRetry | AcrTlsSansioCore__SansStepFatal
 
-# Internal unpacked handshake progress blob (zero plaintext secret keys).
+# Internal unpacked handshake progress blob (zero plaintext secret keys; cr-ctx is "" or "1"||req-ctx).
 @dataclass(frozen=True)
 class AcrTlsSansioCore__HsState:
     stage: int
@@ -256,6 +287,7 @@ class AcrTlsSansioCore__HsState:
     alpn: str
     cert_ders: list[str]
     cv_pubkey: str
+    cr_ctx: str
 
 # Unpacked 4-slot SecretSlot handle bag + 2-bit cipher tag (zero secret bytes).
 @dataclass(frozen=True)
@@ -525,22 +557,37 @@ def acr_tls_sansio_core__sansio_tls_nonce(iv: str, seq: int) -> str:
     return strbuf_to_str(sb_13)
 
 # Strip RFC 8446 Section 5.4 trailing zero padding from decrypted TLSInnerPlaintext; returns (ct . body).
+# Branchless constant-time scan over inner[0..i] tracking the rightmost non-zero byte (ict) and its index (pos).
 # local
-def acr_tls_sansio_core__strip_inner_loop(inner: str, i: int) -> tuple[int, str] | None:
+def acr_tls_sansio_core__strip_inner_ct_loop(inner: str, i: int, found: int, ict: int, pos: int) -> tuple[int, int]:
     if (i < 0):
-        return None
-    elif al_num_eq(al_at(inner, i), 0):
-        return acr_tls_sansio_core__strip_inner_loop(inner, al_wrap((i - 1)))
+        return cons(ict, pos)
     else:
-        return cons(al_at(inner, i), al_sub(inner, 0, i))
+        b = al_at(inner, i)
+        nz_m = ((b | al_wrap((0 - b))) >> 60)
+        take = ((found ^ -1) & nz_m)
+        nfound = (found | take)
+        nict = ((take & b) | ((take ^ -1) & ict))
+        npos = ((take & i) | ((take ^ -1) & pos))
+        return acr_tls_sansio_core__strip_inner_ct_loop(inner, al_wrap((i - 1)), nfound, nict, npos)
+
+# Strictly constant-time RFC 8446 Section 5.4 trailing-zero strip returning (ict . body-len),
+# or (0 . 0) for empty/all-zero inner plaintext (zero secret-dependent branches; CT-taint audited).
+def acr_tls_sansio_core__sansio_strip_inner_ct(inner: str) -> tuple[int, int]:
+    n = al_len(inner)
+    if (n <= 0):
+        return cons(0, 0)
+    else:
+        return acr_tls_sansio_core__strip_inner_ct_loop(inner, al_wrap((n - 1)), 0, 0, 0)
 
 # Parse decrypted TLSInnerPlaintext into (content-type . body) or nil if empty/all-zero.
 # local
 def acr_tls_sansio_core__strip_inner(inner: str) -> tuple[int, str] | None:
-    if al_num_eq(al_len(inner), 0):
+    p = acr_tls_sansio_core__sansio_strip_inner_ct(inner)
+    if al_num_eq(head(p), 0):
         return None
     else:
-        return acr_tls_sansio_core__strip_inner_loop(inner, al_wrap((al_len(inner) - 1)))
+        return cons(head(p), al_sub(inner, 0, tail(p)))
 
 # Derive a deterministic positive 52-bit session ctx-id from seed32 (zero secret exposure).
 # local
@@ -605,7 +652,8 @@ def acr_tls_sansio_core__encode_hs_state(hs: AcrTlsSansioCore__HsState) -> str:
     sb_8: Strbuf = acr_tls_sansio_core__push_lv32(sb_7, acr_tls_sansio_core__hsstate_alpn(hs))  # !unique
     sb_9: Strbuf = acr_tls_sansio_core__push_lv32(sb_8, cd_blob)  # !unique
     sb_10: Strbuf = acr_tls_sansio_core__push_lv32(sb_9, acr_tls_sansio_core__hsstate_cv_pubkey(hs))  # !unique
-    return strbuf_to_str(sb_10)
+    sb_11: Strbuf = acr_tls_sansio_core__push_lv32(sb_10, acr_tls_sansio_core__hsstate_cr_ctx(hs))  # !unique
+    return strbuf_to_str(sb_11)
 
 # Encode 34-byte 'H' SlotBag + non-secret HsState into opaque hs-state string.
 # local
@@ -622,46 +670,40 @@ def acr_tls_sansio_core__decode_hs_state(s: str) -> AcrTlsSansioCore__HsState | 
         hyb = al_bool(al_num_eq(al_at(s, 1), 1))
         rx_seq = acr_tls_sansio_core__u32_be_at(s, 2)
         p1 = acr_tls_sansio_core__read_lv32(s, 6)
-        if (p1 is None):
+        p2 = (None if (p1 is None) else acr_tls_sansio_core__read_lv32(s, tail(p1)))
+        p3 = (None if (p2 is None) else acr_tls_sansio_core__read_lv32(s, tail(p2)))
+        p4 = (None if (p3 is None) else acr_tls_sansio_core__read_lv32(s, tail(p3)))
+        p5 = (None if (p4 is None) else acr_tls_sansio_core__read_lv32(s, tail(p4)))
+        p6 = (None if (p5 is None) else acr_tls_sansio_core__read_lv32(s, tail(p5)))
+        p7 = (None if (p6 is None) else acr_tls_sansio_core__read_lv32(s, tail(p6)))
+        if ((p1 is None) or
+            (p2 is None) or
+            (p3 is None) or
+            (p4 is None) or
+            (p5 is None) or
+            (p6 is None) or
+            (p7 is None) or
+            (not al_num_eq(tail(p7), al_len(s)))):
             return None
         else:
-            p2 = acr_tls_sansio_core__read_lv32(s, tail(p1))
-            if (p2 is None):
+            __xar_m = acr_tls_sansio_core__decode_der_list(head(p5))
+            if False:
                 return None
+            elif False:
+                return acr_tls_sansio_core__make_hsstate(
+                    stage,
+                    hyb,
+                    rx_seq,
+                    head(p1),
+                    head(p2),
+                    head(p3),
+                    head(p4),
+                    ders,
+                    head(p6),
+                    head(p7)
+                )
             else:
-                p3 = acr_tls_sansio_core__read_lv32(s, tail(p2))
-                if (p3 is None):
-                    return None
-                else:
-                    p4 = acr_tls_sansio_core__read_lv32(s, tail(p3))
-                    if (p4 is None):
-                        return None
-                    else:
-                        p5 = acr_tls_sansio_core__read_lv32(s, tail(p4))
-                        if (p5 is None):
-                            return None
-                        else:
-                            p6 = acr_tls_sansio_core__read_lv32(s, tail(p5))
-                            if ((p6 is None) or (not al_num_eq(tail(p6), al_len(s)))):
-                                return None
-                            else:
-                                __xar_m = acr_tls_sansio_core__decode_der_list(head(p5))
-                                if False:
-                                    return None
-                                elif False:
-                                    return acr_tls_sansio_core__make_hsstate(
-                                        stage,
-                                        hyb,
-                                        rx_seq,
-                                        head(p1),
-                                        head(p2),
-                                        head(p3),
-                                        head(p4),
-                                        ders,
-                                        head(p6)
-                                    )
-                                else:
-                                    return None
+                return None
 
 # Decode 34-byte 'H' SlotBag + HsState from ctx.hs-state; returns nil on any error.
 # local
@@ -761,58 +803,20 @@ def acr_tls_sansio_core__encode_key_share_entry(grp: int, share: str) -> str:
     sb_4: Strbuf = strbuf_push_str_bang(sb_3, share)  # !unique
     return strbuf_to_str(sb_4)
 
-# Build an RFC 8446 ClientHello handshake message offering TLS 1.3 only, X25519MLKEM768 (+ X25519 if classic allowed).
+# Build RFC 8446 ClientHello (CH1 when sel-grp == 0; HRR CH2 with sel-grp key share & optional cookie).
+# kex-policy: 0 = hybrid-preferred (X25519MLKEM768 + X25519), 1 = hybrid-only, 2 = classic X25519-only.
 # local
-def acr_tls_sansio_core__build_client_hello(ch_rand: str, hyb_share: str, x_share: str, kex_policy: int, sni: str, alpn: str) -> str:
-    groups_body = (
-        (
-            lambda sb:
-                (
-                    lambda sb_2:
-                        (
-                            lambda sb_3:
-                                strbuf_to_str(sb_3)
-                        )(acr_tls_sansio_core__push_u16_be(sb_2, acr_tls_sansio_core__grp_x25519_mlkem768()))
-                )(acr_tls_sansio_core__push_u16_be(sb, 2))
-        )(strbuf_new(4))
-        if al_num_eq(kex_policy, 1)
-        else (
-            lambda sb:
-                (
-                    lambda sb_2:
-                        (
-                            lambda sb_3:
-                                (
-                                    lambda sb_4:
-                                        strbuf_to_str(sb_4)
-                                )(acr_tls_sansio_core__push_u16_be(sb_3, acr_tls_sansio_core__grp_x25519()))
-                        )(acr_tls_sansio_core__push_u16_be(sb_2, acr_tls_sansio_core__grp_x25519_mlkem768()))
-                )(acr_tls_sansio_core__push_u16_be(sb, 4))
-        )(strbuf_new(6))
+def acr_tls_sansio_core__build_client_hello_opts(ch_rand: str, hyb_share: str, x_share: str, kex_policy: int, sni: str, alpn: str, sel_grp: int, cookie: str) -> str:
+    groups_body = ((tc.bytes_u16_be(2) + tc.bytes_u16_be(acr_tls_sansio_core__grp_x25519_mlkem768())) if al_num_eq(kex_policy, 1) else ((tc.bytes_u16_be(2) + tc.bytes_u16_be(acr_tls_sansio_core__grp_x25519())) if al_num_eq(kex_policy, 2) else (tc.bytes_u16_be(4) + (tc.bytes_u16_be(acr_tls_sansio_core__grp_x25519_mlkem768()) + tc.bytes_u16_be(acr_tls_sansio_core__grp_x25519())))))
+    ks_entries = (acr_tls_sansio_core__encode_key_share_entry(acr_tls_sansio_core__grp_x25519(), x_share) if (al_num_eq(sel_grp, acr_tls_sansio_core__grp_x25519()) or al_num_eq(kex_policy, 2)) else (acr_tls_sansio_core__encode_key_share_entry(acr_tls_sansio_core__grp_x25519_mlkem768(), hyb_share) if (al_num_eq(sel_grp, acr_tls_sansio_core__grp_x25519_mlkem768()) or al_num_eq(kex_policy, 1)) else (acr_tls_sansio_core__encode_key_share_entry(acr_tls_sansio_core__grp_x25519_mlkem768(), hyb_share) + acr_tls_sansio_core__encode_key_share_entry(acr_tls_sansio_core__grp_x25519(), x_share))))
+    ks_body = (tc.bytes_u16_be(al_len(ks_entries)) + ks_entries)
+    ck_ext = (
+        ""
+        if al_num_eq(al_len(cookie), 0)
+        else acr_tls_sansio_core__tls_ext(44, (tc.bytes_u16_be(al_len(cookie)) + cookie))
     )
-    ks_entries = (
-        acr_tls_sansio_core__encode_key_share_entry(acr_tls_sansio_core__grp_x25519_mlkem768(), hyb_share)
-        if al_num_eq(kex_policy, 1)
-        else (acr_tls_sansio_core__encode_key_share_entry(acr_tls_sansio_core__grp_x25519_mlkem768(), hyb_share) + acr_tls_sansio_core__encode_key_share_entry(acr_tls_sansio_core__grp_x25519(), x_share))
-    )
-    ks_body = (
-        lambda sb:
-            (
-                lambda sb_2:
-                    (lambda sb_3: strbuf_to_str(sb_3))(strbuf_push_str_bang(sb_2, ks_entries))
-            )(acr_tls_sansio_core__push_u16_be(sb, al_len(ks_entries)))
-    )(strbuf_new(al_wrap((2 + al_len(ks_entries)))))
-    sv_body = (
-        lambda sb:
-            (
-                lambda sb_2:
-                    (
-                        lambda sb_3:
-                            (lambda sb_4: strbuf_to_str(sb_4))(strbuf_push_byte_bang(sb_3, 4))
-                    )(strbuf_push_byte_bang(sb_2, 3))
-            )(strbuf_push_byte_bang(sb, 2))
-    )(strbuf_new(3))
-    exts = (acr_tls_sansio_core__build_sni_ext(sni) + (acr_tls_sansio_core__tls_ext(43, sv_body) + (acr_tls_sansio_core__tls_ext(10, groups_body) + (acr_tls_sansio_core__tls_ext(51, ks_body) + (acr_tls_sansio_core__build_sigalgs_ext() + acr_tls_sansio_core__build_alpn_ext(alpn))))))
+    sv_body = (bytes_byte(2) + (bytes_byte(3) + bytes_byte(4)))
+    exts = (acr_tls_sansio_core__build_sni_ext(sni) + (acr_tls_sansio_core__tls_ext(43, sv_body) + (acr_tls_sansio_core__tls_ext(10, groups_body) + (acr_tls_sansio_core__tls_ext(51, ks_body) + (ck_ext + (acr_tls_sansio_core__build_sigalgs_ext() + acr_tls_sansio_core__build_alpn_ext(alpn)))))))
     sb: Strbuf = strbuf_new(al_wrap((64 + al_len(exts))))  # !unique
     sb_2: Strbuf = strbuf_push_byte_bang(sb, 3)  # !unique
     sb_3: Strbuf = strbuf_push_byte_bang(sb_2, 3)  # !unique
@@ -827,6 +831,11 @@ def acr_tls_sansio_core__build_client_hello(ch_rand: str, hyb_share: str, x_shar
     sb_12: Strbuf = acr_tls_sansio_core__push_u16_be(sb_11, al_len(exts))  # !unique
     sb_13: Strbuf = strbuf_push_str_bang(sb_12, exts)  # !unique
     return acr_tls_sansio_core__hs_msg(1, strbuf_to_str(sb_13))
+
+# Build an RFC 8446 ClientHello handshake message offering TLS 1.3 only, X25519MLKEM768 (+ X25519 if classic allowed).
+# local
+def acr_tls_sansio_core__build_client_hello(ch_rand: str, hyb_share: str, x_share: str, kex_policy: int, sni: str, alpn: str) -> str:
+    return acr_tls_sansio_core__build_client_hello_opts(ch_rand, hyb_share, x_share, kex_policy, sni, alpn, 0, "")
 
 # Parse a length-prefixed TLS extension block starting at off into a map (rejects duplicates/truncation).
 # local
@@ -860,19 +869,10 @@ def acr_tls_sansio_core__parse_exts_exact(s: str, off: int) -> dict[int, str] | 
         else:
             return acr_tls_sansio_core__parse_exts_loop(s, st, en, {})
 
-# RFC 8446 Section 4.1.3 HelloRetryRequest special server_random sentinel (32 bytes).
+# RFC 8446 Section 4.1.3 HelloRetryRequest special server_random sentinel = SHA-256("HelloRetryRequest").
 # local
 def acr_tls_sansio_core__hrr_magic_random() -> str:
-    sb: Strbuf = strbuf_new(32)  # !unique
-    sb_2: Strbuf = acr_tls_sansio_core__push_u32_be(sb, 3475090804)  # !unique
-    sb_3: Strbuf = acr_tls_sansio_core__push_u32_be(sb_2, 3852067089)  # !unique
-    sb_4: Strbuf = acr_tls_sansio_core__push_u32_be(sb_3, 3189574658)  # !unique
-    sb_5: Strbuf = acr_tls_sansio_core__push_u32_be(sb_4, 510048401)  # !unique
-    sb_6: Strbuf = acr_tls_sansio_core__push_u32_be(sb_5, 3265368342)  # !unique
-    sb_7: Strbuf = acr_tls_sansio_core__push_u32_be(sb_6, 2060159582)  # !unique
-    sb_8: Strbuf = acr_tls_sansio_core__push_u32_be(sb_7, 127797730)  # !unique
-    sb_9: Strbuf = acr_tls_sansio_core__push_u32_be(sb_8, 3366466460)  # !unique
-    return strbuf_to_str(sb_9)
+    return tc.tls_hash(32, "HelloRetryRequest")
 
 # True iff server_random carries RFC 8446 Section 4.1.3 HRR magic or TLS 1.1/1.2 downgrade sentinel.
 # local
@@ -887,6 +887,125 @@ def acr_tls_sansio_core__server_random_bad_p(rnd: str) -> bool:
             )
         )
     )
+
+# Parsed HelloRetryRequest fields (cipher, optional selected-group or 0, optional cookie or "").
+@dataclass(frozen=True)
+class AcrTlsSansioCore__ParsedHrr:
+    cipher: int
+    group: int
+    cookie: str
+
+# Parse and validate an RFC 8446 Section 4.1.4 HelloRetryRequest against kex-policy, or nil.
+# local
+def acr_tls_sansio_core__parse_hrr(msg: str, kex_policy: int) -> AcrTlsSansioCore__ParsedHrr | None:
+    n = al_len(msg)
+    if ((n < 42) or
+        (not al_num_eq(al_at(msg, 0), 2)) or
+        (not al_num_eq(al_wrap((4 + tc.u24_be_at(msg, 1))), n)) or
+        (not al_num_eq(al_at(msg, 4), 3)) or
+        (not al_num_eq(al_at(msg, 5), 3))):
+        return None
+    else:
+        rnd = al_sub(msg, 6, 38)
+        sid_len = al_at(msg, 38)
+        cs_off = al_wrap((39 + sid_len))
+        if ((not al_equal(rnd, acr_tls_sansio_core__hrr_magic_random())) or
+            (not al_num_eq(sid_len, 0)) or
+            (al_wrap((cs_off + 3)) > n)):
+            return None
+        else:
+            cipher = tc.u16_be_at(msg, cs_off)
+            comp = al_at(msg, al_wrap((cs_off + 2)))
+            exts = acr_tls_sansio_core__parse_exts_exact(msg, al_wrap((cs_off + 3)))
+            if ((not al_num_eq(comp, 0)) or
+                al_num_eq(acr_tls_sansio_core__cipher_to_ctag(cipher), 0) or
+                (exts is None) or
+                (not (43 in exts))):
+                return None
+            else:
+                sv = exts.get(43)
+                has_ks = al_bool((51 in exts))
+                has_ck = al_bool((44 in exts))
+                exp_n = al_wrap((1 + al_wrap(((1 if al_truthy(has_ks) else 0) + (1 if al_truthy(has_ck) else 0)))))
+                sv_ok = (
+                    al_bool(al_num_eq(al_len(sv), 2)) and
+                    (al_bool(al_num_eq(al_at(sv, 0), 3)) and al_bool(al_num_eq(al_at(sv, 1), 4)))
+                )
+                grp = (
+                    (lambda ks: (tc.u16_be_at(ks, 0) if al_num_eq(al_len(ks), 2) else -1))(exts.get(51))
+                    if al_truthy(has_ks)
+                    else 0
+                )
+                grp_ok = (
+                    al_bool(al_num_eq(grp, 0)) or
+                    (
+                        (
+                            al_bool((not al_num_eq(kex_policy, 2))) and
+                            al_bool(al_num_eq(grp, acr_tls_sansio_core__grp_x25519_mlkem768()))
+                        ) or
+                        (
+                            al_bool((not al_num_eq(kex_policy, 1))) and
+                            al_bool(al_num_eq(grp, acr_tls_sansio_core__grp_x25519()))
+                        )
+                    )
+                )
+                ck = (
+                    (
+                        lambda cb:
+                            (
+                                al_sub(cb, 2, al_len(cb))
+                                if ((al_len(cb) >= 3) and al_num_eq(al_wrap((2 + tc.u16_be_at(cb, 0))), al_len(cb)))
+                                else None
+                            )
+                    )(exts.get(44))
+                    if al_truthy(has_ck)
+                    else ""
+                )
+                if ((not al_truthy(sv_ok)) or
+                    (not al_truthy(grp_ok)) or
+                    (ck is None) or
+                    (not al_num_eq(al_len(exts), exp_n)) or
+                    ((not al_truthy(has_ks)) and (not al_truthy(has_ck)))):
+                    return None
+                else:
+                    return acr_tls_sansio_core__make_parsedhrr(cipher, grp, ck)
+
+# Parse RFC 8446 Section 4.3.2 CertificateRequest (msg_type = 13), returning (ctx . offers-ed25519) or nil.
+# local
+def acr_tls_sansio_core__parse_cert_req(msg: str) -> tuple[str, bool] | None:
+    n = al_len(msg)
+    if ((n < 7) or
+        (not al_num_eq(al_at(msg, 0), 13)) or
+        (not al_num_eq(al_wrap((4 + tc.u24_be_at(msg, 1))), n))):
+        return None
+    else:
+        clen = al_at(msg, 4)
+        eoff = al_wrap((5 + clen))
+        if (al_wrap((eoff + 2)) > n):
+            return None
+        else:
+            exts = acr_tls_sansio_core__parse_exts_exact(msg, eoff)
+            if ((exts is None) or (not (13 in exts))):
+                return None
+            else:
+                sa = exts.get(13)
+                sal = al_len(sa)
+                if ((sal < 4) or
+                    (not al_num_eq(al_wrap((2 + tc.u16_be_at(sa, 0))), sal)) or
+                    (not al_num_eq((sal & 1), 0))):
+                    return None
+                else:
+                    return cons(al_sub(msg, 5, eoff), acr_tls_sansio_core__u16_list_has_p(sa, 2, sal, 2055))
+
+# True iff big-endian u16 array s[i..end) contains target.
+# local
+def acr_tls_sansio_core__u16_list_has_p(s: str, i: int, end: int, target: int) -> bool:
+    if (i >= end):
+        return None
+    elif al_num_eq(tc.u16_be_at(s, i), target):
+        return True
+    else:
+        return acr_tls_sansio_core__u16_list_has_p(s, al_wrap((i + 2)), end, target)
 
 # Parsed ServerHello fields (cipher, named-group, peer key_exchange bytes).
 @dataclass(frozen=True)
@@ -936,11 +1055,12 @@ def acr_tls_sansio_core__parse_server_hello(msg: str, kex_policy: int) -> AcrTls
                     grp = tc.u16_be_at(ks, 0)
                     klen = tc.u16_be_at(ks, 2)
                     share = (al_sub(ks, 4, al_len(ks)) if al_num_eq(al_wrap((4 + klen)), al_len(ks)) else "")
-                    if (al_num_eq(grp, acr_tls_sansio_core__grp_x25519_mlkem768()) and
+                    if ((not al_num_eq(kex_policy, 2)) and
+                        al_num_eq(grp, acr_tls_sansio_core__grp_x25519_mlkem768()) and
                         al_num_eq(klen, 1120) and
                         al_num_eq(al_len(share), 1120)):
                         return acr_tls_sansio_core__make_parsedsh(cipher, grp, share)
-                    elif (al_num_eq(kex_policy, 0) and
+                    elif ((not al_num_eq(kex_policy, 1)) and
                         al_num_eq(grp, acr_tls_sansio_core__grp_x25519()) and
                         al_num_eq(klen, 32) and
                         al_num_eq(al_len(share), 32)):
@@ -1325,7 +1445,6 @@ def acr_tls_sansio_core__evaluate_peer_info(cfg: AcrTlsSansioCore__SansIoCfg, hs
                     return r.err("ERR_ARG")
                 else:
                     lo_s = al_wrap((lo_ms // 1000))
-                    hi_s = al_wrap((al_wrap((hi_ms + 999)) // 1000))
                     h_opt = (sni if (al_len(sni) > 0) else None)
                     opts_lo = xver.verifyopts_with_min_rsa_bits(
                         xver.verifyopts_with_strict_san(
@@ -1337,56 +1456,39 @@ def acr_tls_sansio_core__evaluate_peer_info(cfg: AcrTlsSansioCore__SansIoCfg, hs
                         ),
                         2048
                     )
-                    opts_hi = xver.verifyopts_with_min_rsa_bits(
-                        xver.verifyopts_with_strict_san(
-                            xver.verifyopts_with_eku(
-                                xver.verifyopts_with_hostname(xver.x509_verify_opts(hi_s), h_opt),
-                                xext.oid_eku_server_auth()
-                            ),
-                            True
-                        ),
-                        2048
-                    )
                     r_lo = xver.x509_verify_chain(leaf, inters, roots, opts_lo)
-                    r_hi = xver.x509_verify_chain(leaf, inters, roots, opts_hi)
                     __xar_m = r_lo
                     if False:
                         return r.err("ERR_NET_PROTO")
                     elif False:
-                        __xar_m_2 = r_hi
-                        if False:
+                        vchain = xver.verifyresult_chain(vr_lo)
+                        vbounds = acr_tls_sansio_core__certs_to_bounds_ms(vchain, None)
+                        if (not al_truthy(acr_tls_sansio_core__bounds_cover_interval_p(vbounds, lo_ms, hi_ms))):
+                            return r.err("ERR_STATE")
+                        elif (al_num_eq(mode, 2) and (not al_truthy(pin_ok))):
                             return r.err("ERR_NET_PROTO")
-                        elif False:
-                            vchain = xver.verifyresult_chain(vr_lo)
-                            vbounds = acr_tls_sansio_core__certs_to_bounds_ms(vchain, None)
-                            if (not al_truthy(acr_tls_sansio_core__bounds_cover_interval_p(vbounds, lo_ms, hi_ms))):
-                                return r.err("ERR_STATE")
-                            elif (al_num_eq(mode, 2) and (not al_truthy(pin_ok))):
-                                return r.err("ERR_NET_PROTO")
-                            elif (not al_truthy(san_ok)):
-                                return r.err("ERR_NET_PROTO")
-                            else:
-                                return r.ok(
-                                    acr_tls_sansio_core__make_sansiopeerinfo(
-                                        leaf_pk,
-                                        cv_pk,
-                                        xext.subjectaltname_dns_names(san),
-                                        xext.subjectaltname_ip_strings(san),
-                                        True,
-                                        True,
-                                        pin_ok,
-                                        acr_tls_sansio_core__hsstate_kex_hybrid(hs),
-                                        acr_tls_sansio_core__hsstate_alpn(hs),
-                                        al_wrap((xext.x509cert_not_before_unix(leaf) * 1000)),
-                                        al_wrap((xext.x509cert_not_after_unix(leaf) * 1000)),
-                                        al_len(vchain),
-                                        tot_bytes,
-                                        vbounds,
-                                        aead_lim
-                                    )
-                                )
+                        elif (not al_truthy(san_ok)):
+                            return r.err("ERR_NET_PROTO")
                         else:
-                            return None
+                            return r.ok(
+                                acr_tls_sansio_core__make_sansiopeerinfo(
+                                    leaf_pk,
+                                    cv_pk,
+                                    xext.subjectaltname_dns_names(san),
+                                    xext.subjectaltname_ip_strings(san),
+                                    True,
+                                    True,
+                                    pin_ok,
+                                    acr_tls_sansio_core__hsstate_kex_hybrid(hs),
+                                    acr_tls_sansio_core__hsstate_alpn(hs),
+                                    al_wrap((xext.x509cert_not_before_unix(leaf) * 1000)),
+                                    al_wrap((xext.x509cert_not_after_unix(leaf) * 1000)),
+                                    al_len(vchain),
+                                    tot_bytes,
+                                    vbounds,
+                                    aead_lim
+                                )
+                            )
                     else:
                         return None
         else:
@@ -1432,66 +1534,64 @@ def acr_tls_sansio_core__sansio_init_ch(cfg: AcrTlsSansioCore__SansIoCfg, seed32
         ml_seed = al_at(mats, 1)
         ch_rand = al_at(mats, 2)
         kex_pol = acr_tls_sansio_core__sansiocfg_kex_policy(cfg)
-        hyb_r = kem.x25519_mlkem768_client_share(ml_seed, x_sk)
-        x_r = c.x25519_base(x_sk)
-        __xar_m = hyb_r
+        shares_r = (
+            (lambda __xar_m: (r.err("ERR_STATE") if False else (r.ok(cons("", xp)) if False else None)))(c.x25519_base(x_sk))
+            if al_num_eq(kex_pol, 2)
+            else (lambda __xar_m: (r.err("ERR_STATE") if False else (r.ok(cons(hs, al_sub(hs, 1184, 1216))) if False else None)))(kem.x25519_mlkem768_client_share(ml_seed, x_sk))
+        )
+        __xar_m = shares_r
         if False:
             return r.err("ERR_STATE")
         elif False:
-            __xar_m_2 = x_r
-            if False:
-                return r.err("ERR_STATE")
-            elif False:
-                ch_msg = acr_tls_sansio_core__build_client_hello(ch_rand, hyb_share, x_pub, kex_pol, acr_tls_sansio_core__sansiocfg_sni(cfg), acr_tls_sansio_core__sansiocfg_alpn(cfg))
-                ch_rec = acr_tls_sansio_core__sansio_build_record(22, 1, ch_msg)
-                if (out_cap < al_len(ch_rec)):
-                    return r.err("ERR_SIZE")
-                else:
-                    wrap_key = sha256(("AOS-TLS13-SANSIO-EPH-WRAP-V1" + seed32))
-                    eph_slot = secret_slot_from_bytes(wrap_key)
-                    wrapped = (
-                        secret_slot_aead_seal(
-                            3,
-                            eph_slot,
-                            acr_tls_sansio_core__eph_wrap_nonce(),
-                            acr_tls_sansio_core__eph_wrap_aad(),
-                            seed32
-                        )
-                        if (eph_slot > 0)
-                        else ""
-                    )
-                    if ((eph_slot <= 0) or (not al_num_eq(al_len(wrapped), 48))):
-                        if (eph_slot > 0):
-                            secret_slot_wipe_bang(eph_slot)
-                        return r.err("ERR_STATE")
-                    else:
-                        cid = acr_tls_sansio_core__seed_to_ctx_id(seed32)
-                        bag0 = acr_tls_sansio_core__make_slotbag(0, eph_slot, 0, 0, 0)
-                        hs0 = acr_tls_sansio_core__make_hsstate(
-                            acr_tls_sansio_core__sansio_stage_ch_sent(),
-                            None,
-                            0,
-                            wrapped,
-                            ch_msg,
-                            "",
-                            "",
-                            None,
-                            ""
-                        )
-                        ctx0 = acr_tls_sansio_core__make_sansiocorectx(
-                            cid,
-                            0,
-                            0,
-                            0,
-                            acr_tls_sansio_core__sansio_limit_gcm(),
-                            acr_tls_sansio_core__sansio_suite_gcm(),
-                            None,
-                            eph_slot,
-                            acr_tls_sansio_core__encode_hs_blob(bag0, hs0)
-                        )
-                        return r.ok(cons(ctx0, ch_rec))
+            ch_msg = acr_tls_sansio_core__build_client_hello(ch_rand, head(sp), tail(sp), kex_pol, acr_tls_sansio_core__sansiocfg_sni(cfg), acr_tls_sansio_core__sansiocfg_alpn(cfg))
+            ch_rec = acr_tls_sansio_core__sansio_build_record(22, 1, ch_msg)
+            if (out_cap < al_len(ch_rec)):
+                return r.err("ERR_SIZE")
             else:
-                return None
+                wrap_key = sha256(("AOS-TLS13-SANSIO-EPH-WRAP-V1" + seed32))
+                eph_slot = secret_slot_from_bytes(wrap_key)
+                wrapped = (
+                    secret_slot_aead_seal(
+                        3,
+                        eph_slot,
+                        acr_tls_sansio_core__eph_wrap_nonce(),
+                        acr_tls_sansio_core__eph_wrap_aad(),
+                        seed32
+                    )
+                    if (eph_slot > 0)
+                    else ""
+                )
+                if ((eph_slot <= 0) or (not al_num_eq(al_len(wrapped), 48))):
+                    if (eph_slot > 0):
+                        secret_slot_wipe_bang(eph_slot)
+                    return r.err("ERR_STATE")
+                else:
+                    cid = acr_tls_sansio_core__seed_to_ctx_id(seed32)
+                    bag0 = acr_tls_sansio_core__make_slotbag(0, eph_slot, 0, 0, 0)
+                    hs0 = acr_tls_sansio_core__make_hsstate(
+                        acr_tls_sansio_core__sansio_stage_ch_sent(),
+                        None,
+                        0,
+                        wrapped,
+                        ch_msg,
+                        "",
+                        "",
+                        None,
+                        "",
+                        ""
+                    )
+                    ctx0 = acr_tls_sansio_core__make_sansiocorectx(
+                        cid,
+                        0,
+                        0,
+                        0,
+                        acr_tls_sansio_core__sansio_limit_gcm(),
+                        acr_tls_sansio_core__sansio_suite_gcm(),
+                        None,
+                        eph_slot,
+                        acr_tls_sansio_core__encode_hs_blob(bag0, hs0)
+                    )
+                    return r.ok(cons(ctx0, ch_rec))
         else:
             return None
 
@@ -1507,9 +1607,88 @@ def acr_tls_sansio_core__compute_kex_shared(seed32: str, grp: int, peer_share: s
     else:
         return c.x25519(x_sk, peer_share)
 
-# Process a plaintext ServerHello record (type 22) in stage CH_SENT, installing handshake SecretSlots.
+# Process an RFC 8446 Section 4.1.4 HelloRetryRequest in stage CH_SENT (rejects second HRR fail-closed),
+# emitting ClientHello2 with message_hash transcript replacement while keeping eph-slot live for SH2.
 # local
-def acr_tls_sansio_core__step_server_hello(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, bag0: AcrTlsSansioCore__SlotBag, hs: AcrTlsSansioCore__HsState, rec: str) -> AcrTlsSansioCore__SansIoStep:
+def acr_tls_sansio_core__step_hrr(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, bag0: AcrTlsSansioCore__SlotBag, hs: AcrTlsSansioCore__HsState, sh_msg: str, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
+    cid = acr_tls_sansio_core__sansiocorectx_ctx_id(ctx)
+    eph_slot = acr_tls_sansio_core__slotbag_s0(bag0)
+    ph = (
+        acr_tls_sansio_core__parse_hrr(sh_msg, acr_tls_sansio_core__sansiocfg_kex_policy(cfg))
+        if al_truthy(acr_tls_sansio_core__sansio_hrr_stage_ok_p(acr_tls_sansio_core__hsstate_stage(hs)))
+        else None
+    )
+    if (ph is None):
+        acr_tls_sansio_core__wipe_slot_bag_bang(bag0)
+        return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO")
+    else:
+        seed_opt = secret_slot_aead_open(
+            3,
+            eph_slot,
+            acr_tls_sansio_core__eph_wrap_nonce(),
+            acr_tls_sansio_core__eph_wrap_aad(),
+            acr_tls_sansio_core__hsstate_wrapped_sec(hs)
+        )
+        if ((seed_opt is None) or (not al_num_eq(al_len(seed_opt), 32))):
+            acr_tls_sansio_core__wipe_slot_bag_bang(bag0)
+            return AcrTlsSansioCore__SansStepFatal(cid, "ERR_STATE")
+        else:
+            mats = acr_tls_sansio_core__derive_eph_materials(seed_opt)
+            x_sk = al_at(mats, 0)
+            ml_seed = al_at(mats, 1)
+            ch_rand = al_at(mats, 2)
+            cipher = acr_tls_sansio_core__parsedhrr_cipher(ph)
+            grp = acr_tls_sansio_core__parsedhrr_group(ph)
+            shares_r = (
+                (lambda __xar_m: (r.err("ERR_STATE") if False else (r.ok(cons("", xp)) if False else None)))(c.x25519_base(x_sk))
+                if (al_num_eq(grp, acr_tls_sansio_core__grp_x25519()) or
+                    al_num_eq(acr_tls_sansio_core__sansiocfg_kex_policy(cfg), 2))
+                else (lambda __xar_m: (r.err("ERR_STATE") if False else (r.ok(cons(hs, al_sub(hs, 1184, 1216))) if False else None)))(kem.x25519_mlkem768_client_share(ml_seed, x_sk))
+            )
+            __xar_m = shares_r
+            if False:
+                acr_tls_sansio_core__wipe_slot_bag_bang(bag0)
+                return AcrTlsSansioCore__SansStepFatal(cid, "ERR_STATE")
+            elif False:
+                hl = tc.tls_cipher_hash_len(cipher)
+                ch2_msg = acr_tls_sansio_core__build_client_hello_opts(ch_rand, head(sp), tail(sp), acr_tls_sansio_core__sansiocfg_kex_policy(cfg), acr_tls_sansio_core__sansiocfg_sni(cfg), acr_tls_sansio_core__sansiocfg_alpn(cfg), grp, acr_tls_sansio_core__parsedhrr_cookie(ph))
+                ch2_rec = acr_tls_sansio_core__sansio_build_record(22, 3, ch2_msg)
+                if (out_cap < al_len(ch2_rec)):
+                    return AcrTlsSansioCore__SansStepRetry(ctx, "ERR_SIZE")
+                else:
+                    mh_msg = acr_tls_sansio_core__hs_msg(254, tc.tls_hash(hl, acr_tls_sansio_core__hsstate_transcript(hs)))
+                    tr_hrr = (mh_msg + (sh_msg + ch2_msg))
+                    hrr_pin = (al_wrap((cipher << 16)) | grp)
+                    hs1 = acr_tls_sansio_core__make_hsstate(
+                        acr_tls_sansio_core__sansio_stage_hrr_sent(),
+                        None,
+                        hrr_pin,
+                        acr_tls_sansio_core__hsstate_wrapped_sec(hs),
+                        tr_hrr,
+                        "",
+                        "",
+                        None,
+                        "",
+                        ""
+                    )
+                    ctx1 = acr_tls_sansio_core__make_sansiocorectx(
+                        cid,
+                        0,
+                        0,
+                        0,
+                        acr_tls_sansio_core__cipher_to_aead_limit(cipher),
+                        acr_tls_sansio_core__cipher_to_suite_id(cipher),
+                        None,
+                        eph_slot,
+                        acr_tls_sansio_core__encode_hs_blob(bag0, hs1)
+                    )
+                    return AcrTlsSansioCore__SansStepOk(ctx1, ch2_rec, AcrTlsSansioCore__SansEvNone())
+            else:
+                return None
+
+# Process a plaintext ServerHello (or HelloRetryRequest) record (type 22) in stage CH_SENT or HRR_SENT.
+# local
+def acr_tls_sansio_core__step_server_hello(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, bag0: AcrTlsSansioCore__SlotBag, hs: AcrTlsSansioCore__HsState, rec: str, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
     cid = acr_tls_sansio_core__sansiocorectx_ctx_id(ctx)
     eph_slot = acr_tls_sansio_core__slotbag_s0(bag0)
     fail_bang = (lambda code: (acr_tls_sansio_core__wipe_slot_bag_bang(bag0), AcrTlsSansioCore__SansStepFatal(cid, code))[-1])
@@ -1524,129 +1703,142 @@ def acr_tls_sansio_core__step_server_hello(ctx: AcrTlsSansioCore__SansIoCoreCtx,
         return fail_bang("ERR_NET_PROTO")
     else:
         sh_msg = al_sub(rec, 5, al_len(rec))
-        psh = acr_tls_sansio_core__parse_server_hello(sh_msg, acr_tls_sansio_core__sansiocfg_kex_policy(cfg))
-        if (psh is None):
-            return fail_bang("ERR_NET_PROTO")
+        if ((al_len(sh_msg) >= 38) and
+            al_equal(al_sub(sh_msg, 6, 38), acr_tls_sansio_core__hrr_magic_random())):
+            return acr_tls_sansio_core__step_hrr(ctx, cfg, bag0, hs, sh_msg, out_cap)
         else:
-            seed_opt = secret_slot_aead_open(
-                3,
-                eph_slot,
-                acr_tls_sansio_core__eph_wrap_nonce(),
-                acr_tls_sansio_core__eph_wrap_aad(),
-                acr_tls_sansio_core__hsstate_wrapped_sec(hs)
-            )
-            secret_slot_wipe_bang(eph_slot)
-            if ((seed_opt is None) or (not al_num_eq(al_len(seed_opt), 32))):
-                return AcrTlsSansioCore__SansStepFatal(cid, "ERR_STATE")
-            else:
-                __xar_m = acr_tls_sansio_core__compute_kex_shared(seed_opt, acr_tls_sansio_core__parsedsh_group(psh), acr_tls_sansio_core__parsedsh_share(psh))
-                if False:
-                    return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO")
-                elif False:
-                    cipher = acr_tls_sansio_core__parsedsh_cipher(psh)
-                    ctag = acr_tls_sansio_core__cipher_to_ctag(cipher)
-                    hl = tc.tls_cipher_hash_len(cipher)
-                    halg = acr_tls_sansio_core__cipher_to_halg(cipher)
-                    kl = (16 if al_num_eq(cipher, acr_tls_sansio_core__sansio_cs_aes128_gcm()) else 32)
-                    tr1 = (acr_tls_sansio_core__hsstate_transcript(hs) + sh_msg)
-                    slots_and_wrap = (
-                        lambda th_sh:
+            psh = acr_tls_sansio_core__parse_server_hello(sh_msg, acr_tls_sansio_core__sansiocfg_kex_policy(cfg))
+            if ((psh is None) or
+                (al_num_eq(acr_tls_sansio_core__hsstate_stage(hs), acr_tls_sansio_core__sansio_stage_hrr_sent()) and
+                    al_truthy((
+                        lambda hc, hg:
                             (
-                                lambda empty_h:
-                                    (
-                                        lambda z:
-                                            (
-                                                lambda early:
-                                                    (
-                                                        lambda d_early:
-                                                            (
-                                                                lambda hs_sec:
-                                                                    (
-                                                                        lambda c_hs:
-                                                                            (
-                                                                                lambda s_hs:
-                                                                                    (
-                                                                                        lambda d_hs:
-                                                                                            (
-                                                                                                lambda master:
-                                                                                                    (
-                                                                                                        lambda cf_wrap_k:
-                                                                                                            (
-                                                                                                                lambda s_master:
-                                                                                                                    (
-                                                                                                                        lambda s_cfw:
-                                                                                                                            (
-                                                                                                                                lambda s_shs:
-                                                                                                                                    (
-                                                                                                                                        lambda s_shk:
-                                                                                                                                            (
-                                                                                                                                                lambda wchs:
-                                                                                                                                                    cons(acr_tls_sansio_core__make_slotbag(ctag, s_master, s_cfw, s_shs, s_shk), wchs)
-                                                                                                                                            )((
-                                                                                                                                                    secret_slot_aead_seal(
-                                                                                                                                                        3,
-                                                                                                                                                        s_cfw,
-                                                                                                                                                        acr_tls_sansio_core__cf_wrap_nonce(),
-                                                                                                                                                        acr_tls_sansio_core__cf_wrap_aad(),
-                                                                                                                                                        c_hs
-                                                                                                                                                    )
-                                                                                                                                                    if (s_cfw > 0)
-                                                                                                                                                    else ""
-                                                                                                                                                ))
-                                                                                                                                    )((
-                                                                                                                                            secret_slot_hkdf_expand(halg, s_shs, acr_tls_sansio_core__sansio_hkdf_label(kl, "key", ""), kl)
-                                                                                                                                            if (s_shs > 0)
-                                                                                                                                            else 0
-                                                                                                                                        ))
-                                                                                                                            )(secret_slot_from_bytes(s_hs))
-                                                                                                                    )(secret_slot_from_bytes(cf_wrap_k))
-                                                                                                            )(secret_slot_from_bytes(master))
-                                                                                                    )(tc.hkdf_expand_label_h(hl, c_hs, "alien cf wrap", "", 32))
-                                                                                            )(tc.hkdf_extract_h(hl, d_hs, z))
-                                                                                    )(tc.hkdf_expand_label_h(hl, hs_sec, "derived", empty_h, hl))
-                                                                            )(tc.hkdf_expand_label_h(hl, hs_sec, "s hs traffic", th_sh, hl))
-                                                                    )(tc.hkdf_expand_label_h(hl, hs_sec, "c hs traffic", th_sh, hl))
-                                                            )(tc.hkdf_extract_h(hl, d_early, shared))
-                                                    )(tc.hkdf_expand_label_h(hl, early, "derived", empty_h, hl))
-                                            )(tc.hkdf_extract_h(hl, z, z))
-                                    )(tc.zero_bytes(hl))
-                            )(tc.tls_hash(hl, ""))
-                    )(tc.tls_hash(hl, tr1))
-                    bag1 = head(slots_and_wrap)
-                    wrapped_chs = tail(slots_and_wrap)
-                    if ((acr_tls_sansio_core__slotbag_s0(bag1) <= 0) or
-                        (acr_tls_sansio_core__slotbag_s1(bag1) <= 0) or
-                        (acr_tls_sansio_core__slotbag_s2(bag1) <= 0) or
-                        (acr_tls_sansio_core__slotbag_s3(bag1) <= 0) or
-                        (not al_num_eq(al_len(wrapped_chs), al_wrap((hl + 16))))):
-                        acr_tls_sansio_core__wipe_slot_bag_bang(bag1)
-                        return AcrTlsSansioCore__SansStepFatal(cid, "ERR_STATE")
-                    else:
-                        hs1 = acr_tls_sansio_core__make_hsstate(
-                            acr_tls_sansio_core__sansio_stage_sh_done(),
-                            al_bool(al_num_eq(acr_tls_sansio_core__parsedsh_group(psh), acr_tls_sansio_core__grp_x25519_mlkem768())),
-                            0,
-                            wrapped_chs,
-                            tr1,
-                            "",
-                            "",
-                            None,
-                            ""
-                        )
-                        ctx1 = acr_tls_sansio_core__make_sansiocorectx(
-                            cid,
-                            0,
-                            0,
-                            0,
-                            acr_tls_sansio_core__cipher_to_aead_limit(cipher),
-                            acr_tls_sansio_core__cipher_to_suite_id(cipher),
-                            None,
-                            acr_tls_sansio_core__slotbag_s3(bag1),
-                            acr_tls_sansio_core__encode_hs_blob(bag1, hs1)
-                        )
-                        return AcrTlsSansioCore__SansStepOk(ctx1, "", AcrTlsSansioCore__SansEvNone())
+                                al_bool((not al_num_eq(acr_tls_sansio_core__parsedsh_cipher(psh), hc))) or
+                                (al_bool((hg > 0)) and al_bool((not al_num_eq(acr_tls_sansio_core__parsedsh_group(psh), hg))))
+                            )
+                    )((acr_tls_sansio_core__hsstate_hs_rx_seq(hs) >> 16), (acr_tls_sansio_core__hsstate_hs_rx_seq(hs) & 65535))))):
+                return fail_bang("ERR_NET_PROTO")
+            else:
+                seed_opt = secret_slot_aead_open(
+                    3,
+                    eph_slot,
+                    acr_tls_sansio_core__eph_wrap_nonce(),
+                    acr_tls_sansio_core__eph_wrap_aad(),
+                    acr_tls_sansio_core__hsstate_wrapped_sec(hs)
+                )
+                secret_slot_wipe_bang(eph_slot)
+                if ((seed_opt is None) or (not al_num_eq(al_len(seed_opt), 32))):
+                    return AcrTlsSansioCore__SansStepFatal(cid, "ERR_STATE")
                 else:
-                    return None
+                    __xar_m = acr_tls_sansio_core__compute_kex_shared(seed_opt, acr_tls_sansio_core__parsedsh_group(psh), acr_tls_sansio_core__parsedsh_share(psh))
+                    if False:
+                        return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO")
+                    elif False:
+                        cipher = acr_tls_sansio_core__parsedsh_cipher(psh)
+                        ctag = acr_tls_sansio_core__cipher_to_ctag(cipher)
+                        hl = tc.tls_cipher_hash_len(cipher)
+                        halg = acr_tls_sansio_core__cipher_to_halg(cipher)
+                        kl = (16 if al_num_eq(cipher, acr_tls_sansio_core__sansio_cs_aes128_gcm()) else 32)
+                        tr1 = (acr_tls_sansio_core__hsstate_transcript(hs) + sh_msg)
+                        slots_and_wrap = (
+                            lambda th_sh:
+                                (
+                                    lambda empty_h:
+                                        (
+                                            lambda z:
+                                                (
+                                                    lambda early:
+                                                        (
+                                                            lambda d_early:
+                                                                (
+                                                                    lambda hs_sec:
+                                                                        (
+                                                                            lambda c_hs:
+                                                                                (
+                                                                                    lambda s_hs:
+                                                                                        (
+                                                                                            lambda d_hs:
+                                                                                                (
+                                                                                                    lambda master:
+                                                                                                        (
+                                                                                                            lambda cf_wrap_k:
+                                                                                                                (
+                                                                                                                    lambda s_master:
+                                                                                                                        (
+                                                                                                                            lambda s_cfw:
+                                                                                                                                (
+                                                                                                                                    lambda s_shs:
+                                                                                                                                        (
+                                                                                                                                            lambda s_shk:
+                                                                                                                                                (
+                                                                                                                                                    lambda wchs:
+                                                                                                                                                        cons(acr_tls_sansio_core__make_slotbag(ctag, s_master, s_cfw, s_shs, s_shk), wchs)
+                                                                                                                                                )((
+                                                                                                                                                        secret_slot_aead_seal(
+                                                                                                                                                            3,
+                                                                                                                                                            s_cfw,
+                                                                                                                                                            acr_tls_sansio_core__cf_wrap_nonce(),
+                                                                                                                                                            acr_tls_sansio_core__cf_wrap_aad(),
+                                                                                                                                                            c_hs
+                                                                                                                                                        )
+                                                                                                                                                        if (s_cfw > 0)
+                                                                                                                                                        else ""
+                                                                                                                                                    ))
+                                                                                                                                        )((
+                                                                                                                                                secret_slot_hkdf_expand(halg, s_shs, acr_tls_sansio_core__sansio_hkdf_label(kl, "key", ""), kl)
+                                                                                                                                                if (s_shs > 0)
+                                                                                                                                                else 0
+                                                                                                                                            ))
+                                                                                                                                )(secret_slot_from_bytes(s_hs))
+                                                                                                                        )(secret_slot_from_bytes(cf_wrap_k))
+                                                                                                                )(secret_slot_from_bytes(master))
+                                                                                                        )(tc.hkdf_expand_label_h(hl, c_hs, "alien cf wrap", "", 32))
+                                                                                                )(tc.hkdf_extract_h(hl, d_hs, z))
+                                                                                        )(tc.hkdf_expand_label_h(hl, hs_sec, "derived", empty_h, hl))
+                                                                                )(tc.hkdf_expand_label_h(hl, hs_sec, "s hs traffic", th_sh, hl))
+                                                                        )(tc.hkdf_expand_label_h(hl, hs_sec, "c hs traffic", th_sh, hl))
+                                                                )(tc.hkdf_extract_h(hl, d_early, shared))
+                                                        )(tc.hkdf_expand_label_h(hl, early, "derived", empty_h, hl))
+                                                )(tc.hkdf_extract_h(hl, z, z))
+                                        )(tc.zero_bytes(hl))
+                                )(tc.tls_hash(hl, ""))
+                        )(tc.tls_hash(hl, tr1))
+                        bag1 = head(slots_and_wrap)
+                        wrapped_chs = tail(slots_and_wrap)
+                        if ((acr_tls_sansio_core__slotbag_s0(bag1) <= 0) or
+                            (acr_tls_sansio_core__slotbag_s1(bag1) <= 0) or
+                            (acr_tls_sansio_core__slotbag_s2(bag1) <= 0) or
+                            (acr_tls_sansio_core__slotbag_s3(bag1) <= 0) or
+                            (not al_num_eq(al_len(wrapped_chs), al_wrap((hl + 16))))):
+                            acr_tls_sansio_core__wipe_slot_bag_bang(bag1)
+                            return AcrTlsSansioCore__SansStepFatal(cid, "ERR_STATE")
+                        else:
+                            hs1 = acr_tls_sansio_core__make_hsstate(
+                                acr_tls_sansio_core__sansio_stage_sh_done(),
+                                al_bool(al_num_eq(acr_tls_sansio_core__parsedsh_group(psh), acr_tls_sansio_core__grp_x25519_mlkem768())),
+                                0,
+                                wrapped_chs,
+                                tr1,
+                                "",
+                                "",
+                                None,
+                                "",
+                                ""
+                            )
+                            ctx1 = acr_tls_sansio_core__make_sansiocorectx(
+                                cid,
+                                0,
+                                0,
+                                0,
+                                acr_tls_sansio_core__cipher_to_aead_limit(cipher),
+                                acr_tls_sansio_core__cipher_to_suite_id(cipher),
+                                None,
+                                acr_tls_sansio_core__slotbag_s3(bag1),
+                                acr_tls_sansio_core__encode_hs_blob(bag1, hs1)
+                            )
+                            return AcrTlsSansioCore__SansStepOk(ctx1, "", AcrTlsSansioCore__SansEvNone())
+                    else:
+                        return None
 
 # Verify server Finished verify_data in constant time directly inside SecretSlots.
 # local
@@ -1665,33 +1857,114 @@ def acr_tls_sansio_core__verify_server_finished_slot(cipher: int, s_shs: int, th
         _w = pqc.tls_slot_wipe_all_bang(fk_sl, mac_sl, got_sl, 0)
         return ok
 
-# Build encrypted Client Finished record (type 23) from unwrapped c_hs_traffic and th_sf.
+# Build encrypted Client flight record (optional mTLS Certificate + CertificateVerify, plus Client Finished).
 # local
-def acr_tls_sansio_core__build_client_finished_rec(cipher: int, c_hs: str, th_sf: str) -> str | None:
-    hl = tc.tls_cipher_hash_len(cipher)
-    fk = tc.hkdf_expand_label_h(hl, c_hs, "finished", "", hl)
-    vd = tc.tls_hmac(hl, fk, th_sf)
-    fin_msg = acr_tls_sansio_core__hs_msg(20, vd)
-    inner = (fin_msg + bytes_byte(22))
-    ckey_sl = pqc.tls_slot_from_key(tc.tls_traffic_key(cipher, c_hs))
-    civ = tc.tls_traffic_iv(cipher, c_hs)
-    hdr = acr_tls_sansio_core__sansio_build_record(23, 3, tc.zero_bytes(0))
-    aad = (al_sub(hdr, 0, 3) + tc.bytes_u16_be(al_wrap((al_len(inner) + 16))))
-    if ((ckey_sl <= 0) or (not al_num_eq(al_len(civ), 12))):
-        if (ckey_sl > 0):
-            secret_slot_wipe_bang(ckey_sl)
+def acr_tls_sansio_core__build_client_flight_rec(cipher: int, c_hs: str, tr_sf: str, cr_ctx: str, cred: AcrTlsSansioCore__SansIoClientCred | None) -> str | None:
+    if ((not (cred is None)) and
+        ((al_len(acr_tls_sansio_core__sansioclientcred_cert_der(cred)) <= 0) or
+            (not al_num_eq(al_len(acr_tls_sansio_core__sansioclientcred_ed25519_seed(cred)), 32)))):
         return None
     else:
-        ct = pqc.tls_slot_seal(cipher, ckey_sl, acr_tls_sansio_core__sansio_tls_nonce(civ, 0), aad, inner)
-        _w = secret_slot_wipe_bang(ckey_sl)
-        if (not al_num_eq(al_len(ct), al_wrap((al_len(inner) + 16)))):
+        hl = tc.tls_cipher_hash_len(cipher)
+        mtls_p = al_bool((al_len(cr_ctx) > 0))
+        raw_ctx = (al_sub(cr_ctx, 1, al_len(cr_ctx)) if al_truthy(mtls_p) else "")
+        cc_msg = (
+            ""
+            if (not al_truthy(mtls_p))
+            else (
+                lambda entries:
+                    (
+                        lambda sb:
+                            (
+                                lambda sb_2:
+                                    (
+                                        lambda sb_3:
+                                            (
+                                                lambda sb_4:
+                                                    (
+                                                        lambda sb_5:
+                                                            acr_tls_sansio_core__hs_msg(11, strbuf_to_str(sb_5))
+                                                    )(strbuf_push_str_bang(sb_4, entries))
+                                            )(acr_tls_sansio_core__push_u24_be(sb_3, al_len(entries)))
+                                    )(strbuf_push_str_bang(sb_2, raw_ctx))
+                            )(strbuf_push_byte_bang(sb, al_len(raw_ctx)))
+                    )(strbuf_new(al_wrap((4 + al_wrap((al_len(raw_ctx) + al_len(entries)))))))
+            )((
+                    ""
+                    if (cred is None)
+                    else (
+                        lambda d:
+                            (
+                                lambda sb:
+                                    (
+                                        lambda sb_2:
+                                            (
+                                                lambda sb_3:
+                                                    (lambda sb_4: strbuf_to_str(sb_4))(acr_tls_sansio_core__push_u16_be(sb_3, 0))
+                                            )(strbuf_push_str_bang(sb_2, d))
+                                    )(acr_tls_sansio_core__push_u24_be(sb, al_len(d)))
+                            )(strbuf_new(al_wrap((5 + al_len(d)))))
+                    )(acr_tls_sansio_core__sansioclientcred_cert_der(cred))
+                ))
+        )
+        tr_cc = (tr_sf + cc_msg)
+        ccv_msg = (
+            ""
+            if ((not al_truthy(mtls_p)) or (cred is None))
+            else (
+                lambda cv_in:
+                    (lambda __xar_m: (
+                        "ERR"
+                        if False
+                        else (
+                            (
+                                lambda sb:
+                                    (
+                                        lambda sb_2:
+                                            (
+                                                lambda sb_3:
+                                                    (
+                                                        lambda sb_4:
+                                                            acr_tls_sansio_core__hs_msg(15, strbuf_to_str(sb_4))
+                                                    )(strbuf_push_str_bang(sb_3, sig))
+                                            )(acr_tls_sansio_core__push_u16_be(sb_2, al_len(sig)))
+                                    )(acr_tls_sansio_core__push_u16_be(sb, 2055))
+                            )(strbuf_new(al_wrap((4 + al_len(sig)))))
+                            if False
+                            else None
+                        )
+                    ))(c.ed25519_sign(acr_tls_sansio_core__sansioclientcred_ed25519_seed(cred), cv_in))
+            )(("                                                                " + "TLS 1.3, client CertificateVerify" + bytes_byte(0) + tc.tls_hash(hl, tr_cc)))
+        )
+        if al_equal(ccv_msg, "ERR"):
             return None
         else:
-            return (aad + ct)
+            tr_fin = (tr_cc + ccv_msg)
+            fk = tc.hkdf_expand_label_h(hl, c_hs, "finished", "", hl)
+            vd = tc.tls_hmac(hl, fk, tc.tls_hash(hl, tr_fin))
+            flight = (cc_msg + (ccv_msg + acr_tls_sansio_core__hs_msg(20, vd)))
+            inner = (flight + bytes_byte(22))
+            ckey_sl = pqc.tls_slot_from_key(tc.tls_traffic_key(cipher, c_hs))
+            civ = tc.tls_traffic_iv(cipher, c_hs)
+            hdr = acr_tls_sansio_core__sansio_build_record(23, 3, tc.zero_bytes(0))
+            aad = (al_sub(hdr, 0, 3) + tc.bytes_u16_be(al_wrap((al_len(inner) + 16))))
+            if ((ckey_sl <= 0) or
+                (not al_num_eq(al_len(civ), 12)) or
+                (al_len(flight) > acr_tls_sansio_core__max_plaintext())):
+                if (ckey_sl > 0):
+                    secret_slot_wipe_bang(ckey_sl)
+                return None
+            else:
+                ct = pqc.tls_slot_seal(cipher, ckey_sl, acr_tls_sansio_core__sansio_tls_nonce(civ, 0), aad, inner)
+                _w = secret_slot_wipe_bang(ckey_sl)
+                if (not al_num_eq(al_len(ct), al_wrap((al_len(inner) + 16)))):
+                    return None
+                else:
+                    return (aad + ct)
 
-# Complete handshake at Server Finished: verify MAC & identity, derive app SecretSlots, build Client Finished.
+# Complete handshake at Server Finished: verify MAC & identity, derive app SecretSlots, build Client flight.
 # local
-def acr_tls_sansio_core__finish_handshake(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, bag0: AcrTlsSansioCore__SlotBag, hs: AcrTlsSansioCore__HsState, fin_msg: str, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
+def acr_tls_sansio_core__finish_handshake(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, cred: AcrTlsSansioCore__SansIoClientCred | None, bag0: AcrTlsSansioCore__SlotBag, hs: AcrTlsSansioCore__HsState, fin_msg: str, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
     cid = acr_tls_sansio_core__sansiocorectx_ctx_id(ctx)
     s_master = acr_tls_sansio_core__slotbag_s0(bag0)
     s_cfw = acr_tls_sansio_core__slotbag_s1(bag0)
@@ -1700,7 +1973,6 @@ def acr_tls_sansio_core__finish_handshake(ctx: AcrTlsSansioCore__SansIoCoreCtx, 
     cipher = acr_tls_sansio_core__ctag_to_cipher(ctag)
     hl = tc.tls_cipher_hash_len(cipher)
     halg = acr_tls_sansio_core__cipher_to_halg(cipher)
-    kl = (16 if al_num_eq(cipher, acr_tls_sansio_core__sansio_cs_aes128_gcm()) else 32)
     fail_bang = (lambda code: (acr_tls_sansio_core__wipe_slot_bag_bang(bag0), AcrTlsSansioCore__SansStepFatal(cid, code))[-1])
     if ((not al_num_eq(al_len(fin_msg), al_wrap((4 + hl)))) or
         (not al_num_eq(al_at(fin_msg, 0), 20)) or
@@ -1716,7 +1988,17 @@ def acr_tls_sansio_core__finish_handshake(ctx: AcrTlsSansioCore__SansIoCoreCtx, 
             if False:
                 return fail_bang(e)
             elif False:
-                need_out = al_wrap((26 + hl))
+                cr_ctx = acr_tls_sansio_core__hsstate_cr_ctx(hs)
+                extra = (
+                    0
+                    if al_num_eq(al_len(cr_ctx), 0)
+                    else al_wrap((16 + al_wrap((al_len(cr_ctx) + (
+                        0
+                        if (cred is None)
+                        else al_wrap((76 + al_len(acr_tls_sansio_core__sansioclientcred_cert_der(cred))))
+                    )))))
+                )
+                need_out = al_wrap((al_wrap((26 + hl)) + extra))
                 if (out_cap < need_out):
                     return AcrTlsSansioCore__SansStepRetry(ctx, "ERR_SIZE")
                 else:
@@ -1730,7 +2012,7 @@ def acr_tls_sansio_core__finish_handshake(ctx: AcrTlsSansioCore__SansIoCoreCtx, 
                         acr_tls_sansio_core__hsstate_wrapped_sec(hs)
                     )
                     cfin_rec = (
-                        acr_tls_sansio_core__build_client_finished_rec(cipher, chs_opt, th_sf)
+                        acr_tls_sansio_core__build_client_flight_rec(cipher, chs_opt, tr_sf, cr_ctx, cred)
                         if ((not (chs_opt is None)) and al_num_eq(al_len(chs_opt), hl))
                         else None
                     )
@@ -1774,9 +2056,9 @@ def acr_tls_sansio_core__finish_handshake(ctx: AcrTlsSansioCore__SansIoCoreCtx, 
             else:
                 return None
 
-# Consume one complete 4-byte-framed encrypted handshake message in strict RFC 8446 order.
+# Consume one complete 4-byte-framed encrypted handshake message in strict RFC 8446 order (incl. optional CR).
 # local
-def acr_tls_sansio_core__apply_enc_hs_msg(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, bag0: AcrTlsSansioCore__SlotBag, hs: AcrTlsSansioCore__HsState, msg: str, rest_frag: str, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> r.Result[tuple[AcrTlsSansioCore__HsState, r.Option[AcrTlsSansioCore__SansIoStep]], str]:
+def acr_tls_sansio_core__apply_enc_hs_msg(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, cred: AcrTlsSansioCore__SansIoClientCred | None, bag0: AcrTlsSansioCore__SlotBag, hs: AcrTlsSansioCore__HsState, msg: str, rest_frag: str, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> r.Result[tuple[AcrTlsSansioCore__HsState, r.Option[AcrTlsSansioCore__SansIoStep]], str]:
     stage = acr_tls_sansio_core__hsstate_stage(hs)
     typ = al_at(msg, 0)
     tr0 = acr_tls_sansio_core__hsstate_transcript(hs)
@@ -1799,12 +2081,37 @@ def acr_tls_sansio_core__apply_enc_hs_msg(ctx: AcrTlsSansioCore__SansIoCoreCtx, 
                         rest_frag,
                         alpn,
                         None,
+                        "",
                         ""
                     ),
                     r.none()
                 )
             )
-    elif (al_num_eq(stage, acr_tls_sansio_core__sansio_stage_ee_done()) and al_num_eq(typ, 11)):
+    elif (al_num_eq(stage, acr_tls_sansio_core__sansio_stage_ee_done()) and al_num_eq(typ, 13)):
+        cr = acr_tls_sansio_core__parse_cert_req(msg)
+        if ((cr is None) or ((not (cred is None)) and (not al_truthy(tail(cr))))):
+            return r.err("ERR_NET_PROTO")
+        else:
+            return r.ok(
+                cons(
+                    acr_tls_sansio_core__make_hsstate(
+                        acr_tls_sansio_core__sansio_stage_cr_done(),
+                        acr_tls_sansio_core__hsstate_kex_hybrid(hs),
+                        acr_tls_sansio_core__hsstate_hs_rx_seq(hs),
+                        acr_tls_sansio_core__hsstate_wrapped_sec(hs),
+                        tr1,
+                        rest_frag,
+                        acr_tls_sansio_core__hsstate_alpn(hs),
+                        None,
+                        "",
+                        ("1" + head(cr))
+                    ),
+                    r.none()
+                )
+            )
+    elif ((al_num_eq(stage, acr_tls_sansio_core__sansio_stage_ee_done()) or
+            al_num_eq(stage, acr_tls_sansio_core__sansio_stage_cr_done())) and
+        al_num_eq(typ, 11)):
         ders = acr_tls_sansio_core__parse_cert_msg(msg)
         if (ders is None):
             return r.err("ERR_NET_PROTO")
@@ -1820,7 +2127,8 @@ def acr_tls_sansio_core__apply_enc_hs_msg(ctx: AcrTlsSansioCore__SansIoCoreCtx, 
                         rest_frag,
                         acr_tls_sansio_core__hsstate_alpn(hs),
                         ders,
-                        ""
+                        "",
+                        acr_tls_sansio_core__hsstate_cr_ctx(hs)
                     ),
                     r.none()
                 )
@@ -1852,7 +2160,8 @@ def acr_tls_sansio_core__apply_enc_hs_msg(ctx: AcrTlsSansioCore__SansIoCoreCtx, 
                                 rest_frag,
                                 acr_tls_sansio_core__hsstate_alpn(hs),
                                 ders,
-                                acr_tls_sansio_core__spki_canonical_bytes(pub)
+                                acr_tls_sansio_core__spki_canonical_bytes(pub),
+                                acr_tls_sansio_core__hsstate_cr_ctx(hs)
                             ),
                             r.none()
                         )
@@ -1866,7 +2175,7 @@ def acr_tls_sansio_core__apply_enc_hs_msg(ctx: AcrTlsSansioCore__SansIoCoreCtx, 
             return r.ok(
                 cons(
                     hs,
-                    r.some(acr_tls_sansio_core__finish_handshake(ctx, cfg, bag0, hs, msg, tq, lo_ms, hi_ms, out_cap))
+                    r.some(acr_tls_sansio_core__finish_handshake(ctx, cfg, cred, bag0, hs, msg, tq, lo_ms, hi_ms, out_cap))
                 )
             )
     else:
@@ -1874,7 +2183,7 @@ def acr_tls_sansio_core__apply_enc_hs_msg(ctx: AcrTlsSansioCore__SansIoCoreCtx, 
 
 # Drain all complete 4-byte-framed handshake messages currently buffered in hs.frag-buf.
 # local
-def acr_tls_sansio_core__drain_enc_hs_msgs(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, bag0: AcrTlsSansioCore__SlotBag, hs: AcrTlsSansioCore__HsState, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
+def acr_tls_sansio_core__drain_enc_hs_msgs(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, cred: AcrTlsSansioCore__SansIoClientCred | None, bag0: AcrTlsSansioCore__SlotBag, hs: AcrTlsSansioCore__HsState, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
     fb = acr_tls_sansio_core__hsstate_frag_buf(hs)
     fl = al_len(fb)
     cid = acr_tls_sansio_core__sansiocorectx_ctx_id(ctx)
@@ -1913,7 +2222,7 @@ def acr_tls_sansio_core__drain_enc_hs_msgs(ctx: AcrTlsSansioCore__SansIoCoreCtx,
         else:
             msg = al_sub(fb, 0, mlen)
             rest = al_sub(fb, mlen, fl)
-            __xar_m = acr_tls_sansio_core__apply_enc_hs_msg(ctx, cfg, bag0, hs, msg, rest, tq, lo_ms, hi_ms, out_cap)
+            __xar_m = acr_tls_sansio_core__apply_enc_hs_msg(ctx, cfg, cred, bag0, hs, msg, rest, tq, lo_ms, hi_ms, out_cap)
             if False:
                 acr_tls_sansio_core__wipe_slot_bag_bang(bag0)
                 return AcrTlsSansioCore__SansStepFatal(cid, e)
@@ -1922,7 +2231,7 @@ def acr_tls_sansio_core__drain_enc_hs_msgs(ctx: AcrTlsSansioCore__SansIoCoreCtx,
                 if False:
                     return done
                 elif False:
-                    return acr_tls_sansio_core__drain_enc_hs_msgs(ctx, cfg, bag0, head(pr), tq, lo_ms, hi_ms, out_cap)
+                    return acr_tls_sansio_core__drain_enc_hs_msgs(ctx, cfg, cred, bag0, head(pr), tq, lo_ms, hi_ms, out_cap)
                 else:
                     return None
             else:
@@ -1930,7 +2239,7 @@ def acr_tls_sansio_core__drain_enc_hs_msgs(ctx: AcrTlsSansioCore__SansIoCoreCtx,
 
 # Decrypt one encrypted server handshake record (type 23) and feed its inner HS bytes to the reassembler.
 # local
-def acr_tls_sansio_core__step_enc_hs_record(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, bag0: AcrTlsSansioCore__SlotBag, hs: AcrTlsSansioCore__HsState, rec: str, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
+def acr_tls_sansio_core__step_enc_hs_record(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, cred: AcrTlsSansioCore__SansIoClientCred | None, bag0: AcrTlsSansioCore__SlotBag, hs: AcrTlsSansioCore__HsState, rec: str, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
     cid = acr_tls_sansio_core__sansiocorectx_ctx_id(ctx)
     ctag = acr_tls_sansio_core__slotbag_ctag(bag0)
     cipher = acr_tls_sansio_core__ctag_to_cipher(ctag)
@@ -1984,13 +2293,14 @@ def acr_tls_sansio_core__step_enc_hs_record(ctx: AcrTlsSansioCore__SansIoCoreCtx
                     (acr_tls_sansio_core__hsstate_frag_buf(hs) + tail(sp)),
                     acr_tls_sansio_core__hsstate_alpn(hs),
                     acr_tls_sansio_core__hsstate_cert_ders(hs),
-                    acr_tls_sansio_core__hsstate_cv_pubkey(hs)
+                    acr_tls_sansio_core__hsstate_cv_pubkey(hs),
+                    acr_tls_sansio_core__hsstate_cr_ctx(hs)
                 )
-                return acr_tls_sansio_core__drain_enc_hs_msgs(ctx, cfg, bag0, hs1, tq, lo_ms, hi_ms, out_cap)
+                return acr_tls_sansio_core__drain_enc_hs_msgs(ctx, cfg, cred, bag0, hs1, tq, lo_ms, hi_ms, out_cap)
 
 # Process one 5-byte-framed wire record during handshake (ignoring middlebox CCS type 20).
 # local
-def acr_tls_sansio_core__step_single_hs_rec(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, rec: str, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
+def acr_tls_sansio_core__step_single_hs_rec(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, cred: AcrTlsSansioCore__SansIoClientCred | None, rec: str, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
     cid = acr_tls_sansio_core__sansiocorectx_ctx_id(ctx)
     if (al_truthy(acr_tls_sansio_core__sansiocorectx_wiped(ctx)) or
         (acr_tls_sansio_core__sansiocorectx_epoch(ctx) > 0) or
@@ -2013,19 +2323,40 @@ def acr_tls_sansio_core__step_single_hs_rec(ctx: AcrTlsSansioCore__SansIoCoreCtx
         else:
             bag0 = head(dec)
             hs = tail(dec)
-            if al_num_eq(acr_tls_sansio_core__hsstate_stage(hs), acr_tls_sansio_core__sansio_stage_ch_sent()):
-                return acr_tls_sansio_core__step_server_hello(ctx, cfg, bag0, hs, rec)
+            if (al_num_eq(acr_tls_sansio_core__hsstate_stage(hs), acr_tls_sansio_core__sansio_stage_ch_sent()) or
+                al_num_eq(acr_tls_sansio_core__hsstate_stage(hs), acr_tls_sansio_core__sansio_stage_hrr_sent())):
+                return acr_tls_sansio_core__step_server_hello(ctx, cfg, bag0, hs, rec, out_cap)
             else:
-                return acr_tls_sansio_core__step_enc_hs_record(ctx, cfg, bag0, hs, rec, tq, lo_ms, hi_ms, out_cap)
+                return acr_tls_sansio_core__step_enc_hs_record(ctx, cfg, cred, bag0, hs, rec, tq, lo_ms, hi_ms, out_cap)
 
-# Loop over one or more concatenated 5-byte-framed handshake records (supports single-record wire
-# feeding AND concatenated multi-record flights such as tls-sans-io-port-self-test-p).
+# True iff rec is the 6-byte RFC 8446 Section D.4 middlebox ChangeCipherSpec dummy record.
 # local
-def acr_tls_sansio_core__on_hs_records_loop(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, buf: str, off: int, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
+def acr_tls_sansio_core__ccs_record_p(rec: str) -> bool:
+    return (
+        al_bool(al_num_eq(al_len(rec), 6)) and
+        (
+            al_bool(al_num_eq(al_at(rec, 0), 20)) and
+            (
+                al_bool(al_num_eq(al_at(rec, 1), 3)) and
+                (
+                    al_bool(al_num_eq(al_at(rec, 2), 3)) and
+                    (
+                        al_bool(al_num_eq(al_at(rec, 3), 0)) and
+                        (al_bool(al_num_eq(al_at(rec, 4), 1)) and al_bool(al_num_eq(al_at(rec, 5), 1)))
+                    )
+                )
+            )
+        )
+    )
+
+# Loop over one or more concatenated 5-byte-framed handshake records; after HRR emits ClientHello2,
+# only trailing middlebox CCS records are tolerated (any other trailing record fails closed).
+# local
+def acr_tls_sansio_core__on_hs_records_loop(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, cred: AcrTlsSansioCore__SansIoClientCred | None, buf: str, off: int, out_acc: str, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
     n = al_len(buf)
     cid = acr_tls_sansio_core__sansiocorectx_ctx_id(ctx)
     if al_num_eq(off, n):
-        return AcrTlsSansioCore__SansStepOk(ctx, "", AcrTlsSansioCore__SansEvNone())
+        return AcrTlsSansioCore__SansStepOk(ctx, out_acc, AcrTlsSansioCore__SansEvNone())
     elif (al_wrap((off + 5)) > n):
         acr_tls_sansio_core__sansio_wipe_ctx_slots_bang(ctx)
         return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO")
@@ -2037,25 +2368,30 @@ def acr_tls_sansio_core__on_hs_records_loop(ctx: AcrTlsSansioCore__SansIoCoreCtx
             return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO")
         else:
             rec = al_sub(buf, off, end)
-            match acr_tls_sansio_core__step_single_hs_rec(ctx, cfg, rec, tq, lo_ms, hi_ms, out_cap):
-                case AcrTlsSansioCore__SansStepOk(ctx1, _, _):
-                    if al_num_eq(end, n):
-                        return AcrTlsSansioCore__SansStepOk(ctx1, "", AcrTlsSansioCore__SansEvNone())
-                    else:
-                        return acr_tls_sansio_core__on_hs_records_loop(ctx1, cfg, buf, end, tq, lo_ms, hi_ms, out_cap)
-                case AcrTlsSansioCore__SansStepDone(ctx_rdy, cfin, pinfo):
-                    if al_num_eq(end, n):
-                        return AcrTlsSansioCore__SansStepDone(ctx_rdy, cfin, pinfo)
-                    else:
-                        acr_tls_sansio_core__sansio_wipe_ctx_slots_bang(ctx_rdy)
-                        return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO")
-                case AcrTlsSansioCore__SansStepRetry(ctx_r, code):
-                    return AcrTlsSansioCore__SansStepRetry(ctx_r, code)
-                case AcrTlsSansioCore__SansStepFatal(fid, code):
-                    return AcrTlsSansioCore__SansStepFatal(fid, code)
+            if ((al_len(out_acc) > 0) and (not al_truthy(acr_tls_sansio_core__ccs_record_p(rec)))):
+                acr_tls_sansio_core__sansio_wipe_ctx_slots_bang(ctx)
+                return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO")
+            else:
+                match acr_tls_sansio_core__step_single_hs_rec(ctx, cfg, cred, rec, tq, lo_ms, hi_ms, out_cap):
+                    case AcrTlsSansioCore__SansStepOk(ctx1, out1, _):
+                        acc1 = (out_acc if al_num_eq(al_len(out1), 0) else (out_acc + out1))
+                        if al_num_eq(end, n):
+                            return AcrTlsSansioCore__SansStepOk(ctx1, acc1, AcrTlsSansioCore__SansEvNone())
+                        else:
+                            return acr_tls_sansio_core__on_hs_records_loop(ctx1, cfg, cred, buf, end, acc1, tq, lo_ms, hi_ms, out_cap)
+                    case AcrTlsSansioCore__SansStepDone(ctx_rdy, cfin, pinfo):
+                        if (al_num_eq(end, n) and al_num_eq(al_len(out_acc), 0)):
+                            return AcrTlsSansioCore__SansStepDone(ctx_rdy, cfin, pinfo)
+                        else:
+                            acr_tls_sansio_core__sansio_wipe_ctx_slots_bang(ctx_rdy)
+                            return AcrTlsSansioCore__SansStepFatal(cid, "ERR_NET_PROTO")
+                    case AcrTlsSansioCore__SansStepRetry(ctx_r, code):
+                        return AcrTlsSansioCore__SansStepRetry(ctx_r, code)
+                    case AcrTlsSansioCore__SansStepFatal(fid, code):
+                        return AcrTlsSansioCore__SansStepFatal(fid, code)
 
-# Advance the sans-I/O TLS 1.3 handshake by one record (or a concatenated multi-record flight).
-def acr_tls_sansio_core__sansio_on_hs_record(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, rec_bytes: str, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
+# Advance the sans-I/O TLS 1.3 handshake with optional mTLS client credential (handles HRR and CertificateRequest).
+def acr_tls_sansio_core__sansio_on_hs_record_mtls(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, cred: AcrTlsSansioCore__SansIoClientCred | None, rec_bytes: str, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
     if (al_len(rec_bytes) <= 0):
         acr_tls_sansio_core__sansio_wipe_ctx_slots_bang(ctx)
         return AcrTlsSansioCore__SansStepFatal(acr_tls_sansio_core__sansiocorectx_ctx_id(ctx), "ERR_NET_PROTO")
@@ -2064,10 +2400,19 @@ def acr_tls_sansio_core__sansio_on_hs_record(ctx: AcrTlsSansioCore__SansIoCoreCt
             al_bool((al_len(rec_bytes) >= 5)) and
             al_bool((al_wrap((5 + tc.u16_be_at(rec_bytes, 3))) < al_len(rec_bytes)))
         )
-        if (al_truthy(multi) and (out_cap < 80)):
+        min_cap = (
+            352
+            if (cred is None)
+            else al_wrap((432 + al_len(acr_tls_sansio_core__sansioclientcred_cert_der(cred))))
+        )
+        if (al_truthy(multi) and (out_cap < min_cap)):
             return AcrTlsSansioCore__SansStepRetry(ctx, "ERR_SIZE")
         else:
-            return acr_tls_sansio_core__on_hs_records_loop(ctx, cfg, rec_bytes, 0, tq, lo_ms, hi_ms, out_cap)
+            return acr_tls_sansio_core__on_hs_records_loop(ctx, cfg, cred, rec_bytes, 0, "", tq, lo_ms, hi_ms, out_cap)
+
+# Advance the sans-I/O TLS 1.3 handshake by one record (or a concatenated multi-record flight).
+def acr_tls_sansio_core__sansio_on_hs_record(ctx: AcrTlsSansioCore__SansIoCoreCtx, cfg: AcrTlsSansioCore__SansIoCfg, rec_bytes: str, tq: int, lo_ms: int, hi_ms: int, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
+    return acr_tls_sansio_core__sansio_on_hs_record_mtls(ctx, cfg, None, rec_bytes, tq, lo_ms, hi_ms, out_cap)
 
 # Validate one or more coalesced RFC 8446 Section 4.6.1 NewSessionTicket messages in body.
 # local
@@ -2099,36 +2444,41 @@ def acr_tls_sansio_core__valid_nst_loop(body: str, off: int, n: int, cnt: int) -
 def acr_tls_sansio_core__valid_nst_p(body: str) -> bool:
     return acr_tls_sansio_core__valid_nst_loop(body, 0, al_len(body), 0)
 
+# Wipe all live SecretSlots on ctx and return a terminal SansStepFatal with zero hot-path closure allocation.
+# local
+def acr_tls_sansio_core__fail_step(ctx: AcrTlsSansioCore__SansIoCoreCtx, code: str) -> AcrTlsSansioCore__SansIoStep:
+    acr_tls_sansio_core__sansio_wipe_ctx_slots_bang(ctx)
+    return AcrTlsSansioCore__SansStepFatal(acr_tls_sansio_core__sansiocorectx_ctx_id(ctx), code)
+
 # Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
-# Uses cached epoch RX key/IV/AES-GCM schedule; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
+# Uses cached epoch RX key/IV/AES-GCM schedule with zero-copy in-place RFC 8446 §5.4 padding strip inside
+# secret-slot-tls13-open; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
 def acr_tls_sansio_core__sansio_open_app(ctx: AcrTlsSansioCore__SansIoCoreCtx, rec_bytes: str, out_cap: int) -> AcrTlsSansioCore__SansIoStep:
     cid = acr_tls_sansio_core__sansiocorectx_ctx_id(ctx)
     pair_sl = acr_tls_sansio_core__sansiocorectx_slot_handle(ctx)
     stag = acr_tls_sansio_core__ready_slot_stag(ctx)
-    fail_bang = (lambda code: (acr_tls_sansio_core__sansio_wipe_ctx_slots_bang(ctx), AcrTlsSansioCore__SansStepFatal(cid, code))[-1])
     if (stag <= 0):
-        return fail_bang("ERR_STATE")
+        return acr_tls_sansio_core__fail_step(ctx, "ERR_STATE")
     elif ((acr_tls_sansio_core__sansiocorectx_rx_seq(ctx) < 0) or
         (acr_tls_sansio_core__sansiocorectx_rx_seq(ctx) >= acr_tls_sansio_core__sansiocorectx_aead_limit(ctx))):
-        return fail_bang("ERR_LIMIT")
+        return acr_tls_sansio_core__fail_step(ctx, "ERR_LIMIT")
     elif ((al_len(rec_bytes) < 22) or
         (not al_num_eq(al_at(rec_bytes, 0), 23)) or
         (not al_num_eq(al_at(rec_bytes, 1), 3)) or
         (not al_num_eq(al_at(rec_bytes, 2), 3)) or
         (not al_num_eq(al_wrap((5 + tc.u16_be_at(rec_bytes, 3))), al_len(rec_bytes))) or
         (tc.u16_be_at(rec_bytes, 3) > acr_tls_sansio_core__max_ciphertext())):
-        return fail_bang("ERR_NET_PROTO")
+        return acr_tls_sansio_core__fail_step(ctx, "ERR_NET_PROTO")
     else:
-        inner = secret_slot_tls13_open(stag, pair_sl, acr_tls_sansio_core__sansiocorectx_rx_seq(ctx), rec_bytes)
-        if (inner is None):
-            return fail_bang("ERR_TLS_BAD_RECORD_MAC")
+        sp = secret_slot_tls13_open(stag, pair_sl, acr_tls_sansio_core__sansiocorectx_rx_seq(ctx), rec_bytes)
+        if (sp is None):
+            return acr_tls_sansio_core__fail_step(ctx, "ERR_TLS_BAD_RECORD_MAC")
         else:
-            sp = acr_tls_sansio_core__strip_inner(inner)
-            if (sp is None):
-                return fail_bang("ERR_NET_PROTO")
+            ict = head(sp)
+            body = tail(sp)
+            if al_num_eq(ict, 0):
+                return acr_tls_sansio_core__fail_step(ctx, "ERR_NET_PROTO")
             else:
-                ict = head(sp)
-                body = tail(sp)
                 ctx_next = acr_tls_sansio_core__make_sansiocorectx(
                     cid,
                     acr_tls_sansio_core__sansiocorectx_epoch(ctx),
@@ -2142,19 +2492,19 @@ def acr_tls_sansio_core__sansio_open_app(ctx: AcrTlsSansioCore__SansIoCoreCtx, r
                 )
                 if al_num_eq(ict, 23):
                     if (al_len(body) > acr_tls_sansio_core__max_plaintext()):
-                        return fail_bang("ERR_NET_PROTO")
+                        return acr_tls_sansio_core__fail_step(ctx, "ERR_NET_PROTO")
                     elif (al_len(body) > out_cap):
                         return AcrTlsSansioCore__SansStepRetry(ctx, "ERR_SIZE")
                     else:
                         return AcrTlsSansioCore__SansStepOk(ctx_next, body, AcrTlsSansioCore__SansEvPlaintext(body))
                 elif al_num_eq(ict, 21):
                     if (not al_num_eq(al_len(body), 2)):
-                        return fail_bang("ERR_NET_PROTO")
+                        return acr_tls_sansio_core__fail_step(ctx, "ERR_NET_PROTO")
                     else:
                         lvl = al_at(body, 0)
                         desc = al_at(body, 1)
                         if (not (al_num_eq(lvl, 1) or al_num_eq(lvl, 2))):
-                            return fail_bang("ERR_NET_PROTO")
+                            return acr_tls_sansio_core__fail_step(ctx, "ERR_NET_PROTO")
                         elif al_num_eq(desc, 0):
                             return AcrTlsSansioCore__SansStepOk(ctx_next, "", AcrTlsSansioCore__SansEvCloseNotify())
                         elif (al_num_eq(lvl, 1) and al_num_eq(desc, 90)):
@@ -2186,7 +2536,7 @@ def acr_tls_sansio_core__sansio_open_app(ctx: AcrTlsSansioCore__SansIoCoreCtx, r
                         new_pair = (secret_slot_concat(tx_sec, nrx_sec) if ((tx_sec > 0) and (nrx_sec > 0)) else 0)
                         _w = pqc.tls_slot_wipe_all_bang(tx_sec, rx_sec, nrx_sec, 0)
                         if (new_pair <= 0):
-                            return fail_bang("ERR_STATE")
+                            return acr_tls_sansio_core__fail_step(ctx, "ERR_STATE")
                         else:
                             secret_slot_wipe_bang(pair_sl)
                             ctx_ku = acr_tls_sansio_core__make_sansiocorectx(
@@ -2204,9 +2554,9 @@ def acr_tls_sansio_core__sansio_open_app(ctx: AcrTlsSansioCore__SansIoCoreCtx, r
                     elif al_truthy(acr_tls_sansio_core__valid_nst_p(body)):
                         return AcrTlsSansioCore__SansStepOk(ctx_next, "", AcrTlsSansioCore__SansEvNone())
                     else:
-                        return fail_bang("ERR_NET_PROTO")
+                        return acr_tls_sansio_core__fail_step(ctx, "ERR_NET_PROTO")
                 else:
-                    return fail_bang("ERR_NET_PROTO")
+                    return acr_tls_sansio_core__fail_step(ctx, "ERR_NET_PROTO")
 
 # Seal an inner plaintext with content type ict using cached TX key/IV/AES-GCM schedule for pair-slot at tx-seq.
 # local

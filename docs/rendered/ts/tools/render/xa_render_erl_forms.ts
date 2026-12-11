@@ -125,7 +125,11 @@ export function xarErlRenderDefun(form: unknown, isLocal: unknown, isMacro: unkn
   const [tparamsAll, evars] = xarPartitionTparams(tparams0);
   const lenvs = xarT12LenTparams(form, tparamsAll);
   const tparams = xarT12StripLenTps(tparamsAll, lenvs, null);
-  const params = xarAppendFast(xarT15ErlWhereParams(head(tail(form))), head(tail(tail(form))));
+  const rawPs = head(tail(tail(form)));
+  const params = xarAppendFast(
+    xarT15ErlWhereParams(head(tail(form))),
+    (al_truthy(xarProperListP(rawPs)) ? rawPs : null)
+  );
   const rest = tail(tail(tail(form)));
   const kw = xarErlEnvKw(env0);
   const cm = xarErlEnvCurmod(env0);
@@ -215,7 +219,7 @@ export function xarErlRenderDefun(form: unknown, isLocal: unknown, isMacro: unkn
  * Alien field spellings while record patterns match the mangled Erlang field atoms.
  */
 export function xarErlStructFieldPairs(fields: unknown, kw: unknown, acc: unknown): unknown {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return reverse(acc);
   } else {
     const [fsym, _ht, _ty] = xarSplitTypedItem(head(fields));
@@ -317,6 +321,8 @@ export function xarErlDataVarType(v: unknown, env: unknown, stbl: unknown, tpset
   const kw = xarErlEnvKw(env);
   if (symbolp(v)) {
     return ("{" + xarErlAdtTag(al_str(v), kw) + "}");
+  } else if ((!pairp(v))) {
+    return "any()";
   } else {
     const vraw = al_str(head(v));
     const tag = xarErlAdtTag(vraw, kw);
@@ -331,7 +337,7 @@ export function xarErlDataVarType(v: unknown, env: unknown, stbl: unknown, tpset
 
 /** Render the field types of an ADT variant into Erlang Dialyzer type strings, defaulting untyped fields to `any()`. */
 export function xarErlDataFieldTypes(fields: unknown, env: unknown, stbl: unknown, tpset: unknown, acc: unknown): unknown {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return reverse(acc);
   } else {
     const [_fsym, hasTy, ty] = xarSplitTypedItem(head(fields));
@@ -341,7 +347,7 @@ export function xarErlDataFieldTypes(fields: unknown, env: unknown, stbl: unknow
 
 /** Render all variants of a `(data ...)` sum type into `{tag, ...}` Erlang tagged-tuple type expressions. */
 export function xarErlDataVariantsTypes(vs: unknown, env: unknown, stbl: unknown, tpset: unknown, acc: unknown): unknown {
-  if ((vs === null)) {
+  if ((!pairp(vs))) {
     return reverse(acc);
   } else {
     return xarErlDataVariantsTypes(tail(vs), env, stbl, tpset, cons(xarErlDataVarType(head(vs), env, stbl, tpset), acc));

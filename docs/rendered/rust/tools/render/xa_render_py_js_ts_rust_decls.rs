@@ -1616,7 +1616,7 @@ pub fn xar_export_names(args: Val, acc: XarStrlist) -> XarStrlist {
 /// Prepare ADT variant fields for target emission, wrapping self-referential Rust field types in
 /// `Box<...>`.
 pub fn xar_prep_data_fields_in(fields: Val, env: Val, stbl: Val, lang: Val, kw: Val, tlow: Val, acc_n: Val, acc_t: Val, acc_rt: Val) -> Val {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         (reverse(acc_n), reverse(acc_t), reverse(acc_rt))
     } else {
         let (fsym, has_ty, ty) = xar_split_typed_item(head(fields));
@@ -1846,7 +1846,7 @@ pub fn xar_indent_block(s: Val, pad: Val) -> Val {
 
 /// Parse optional `:as <alias>` and `:only (<syms>)` modifiers from an `(import ...)` form.
 pub fn xar_parse_import_opts(opts: Val, has_al: Val, alias: Val, has_on: Val, onlys: Val) -> Val {
-    if opts.is_none() {
+    if (!pairp(opts)) {
         (has_al, alias, has_on, onlys)
     } else {
         let kw = head(opts);

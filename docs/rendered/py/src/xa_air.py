@@ -1330,7 +1330,10 @@ def xa_air_fact_valid_p(f):
         hd = head(f)
         n = xa_list_len(f)
         if (al_equal(hd, "kind") and al_equal(n, 2)):
-            return (stringp(nth(1, f)) and al_bool((not (xa_air_kind_info(nth(1, f)) is None))))
+            return (
+                stringp(nth(1, f)) and
+                (al_equal(nth(1, f), "list") or al_bool((not (xa_air_kind_info(nth(1, f)) is None))))
+            )
         elif (al_equal(hd, "tag") and al_equal(n, 2)):
             tg = nth(1, f)
             return (numberp(tg) and (al_bool((tg >= 0)) and al_bool((tg <= 7))))

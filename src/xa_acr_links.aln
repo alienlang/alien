@@ -1681,7 +1681,154 @@
                       (store i64 top 16 (or (load i64 top 16) 1)))))))))
         (if (!= (load i64 (i64->ptr (+ tc 122968)) 0) 0)
           (tc-store root-stash lst))
-        (ret (nil))))))
+        (ret (nil))))
+
+    ;; Acquire a global allocator pool spinlock with fast uncontended xchg and TTAS + sched_yield backoff
+    ;; so 128..256 workers never burn spin CPU during bursts or concurrent slab/TC refills.
+    (routine "rt_acr_pool_lock" ((lk i64)) -> ()
+      (attrs noguard)
+      (let ((lp ptr (i64->ptr lk)))
+        (if (== (xchg i64 lp 0 1) 0) (ret))
+        (let ((sp i64 0))
+          (while (== 1 1)
+            (while (!= (load-acq i64 lp 0) 0)
+              (set! sp (+ sp 1))
+              (if (>= sp 64)
+                (progn (sys-void sched_yield) (set! sp 0))
+                (spin-hint)))
+            (if (== (xchg i64 lp 0 1) 0) (ret))))))))
+
+;; Emit native-main actor bootstrap and current-actor lookup (shared by xa-acr-rt-core-routines).
+(def xa-acr-rt-core-main-actor ()
+  '(
+    ;; Disable future MADV_HUGEPAGE on native main (TC+123000 = 1) and clear MADV_NOHUGEPAGE (15 on Linux) from its
+    ;; pre-existing nursery reservation and old-gen/ring mappings once it joins the ACR actor system: linear-send
+    ;; mremap detaches/adopts write sparse metadata around 4 KiB-aligned ranges, which would otherwise fault and split
+    ;; 2 MiB THPs or hit EFAULT across the +2 MiB VMA split.
+    (routine "rt_acr_no_thp_main" () -> ()
+      (attrs noguard)
+      (impl
+        (linux-kernel
+          (store i64 (i64->ptr (+ (tc-load base) 123000)) 0 1)
+          (if (and (== (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0)
+                   (!= (tc-load sandbox) 2))
+            (let* ((ns i64 (tc-load nursery-start))
+                   (rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
+                   (re i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_end")) 0))
+                   (os i64 (tc-load old-start))
+                   (oe i64 (tc-load old-end))
+                   (as i64 (tc-load old-alt-start))
+                   (ae i64 (tc-load old-alt-end)))
+              (if (and (!= rb 0) (== rb ns) (u> re rb))
+                (sys-void madvise rb (- re rb) 15))
+              (if (!= (and as 1) 0)
+                (let* ((sb i64 (and as -2))
+                       (rr i64 (- ae sb)))
+                  (if (and (!= os 0) (u> rr 0))
+                    (sys-void madvise os rr 15))
+                  (if (and (!= sb 0) (u> rr 0))
+                    (sys-void madvise sb rr 15)))
+                (if (and (!= os 0) (u> oe os))
+                  (sys-void madvise os (- oe os) 15))))))
+        (portable (ret))))
+
+    ;; Lazily create the permanent ST_NATIVE_MAIN actor descriptor (id=1, worker_idx=-1).
+    ;; Leaves TC+122888 == 0 on main so main is NEVER preempted by rt_acr_poll.
+    (routine "rt_acr_ensure_main" () -> (i64)
+      (attrs noguard)
+      (let* ((mp i64 (sym-addr "acr_main_act"))
+             (cur i64 (load-acq i64 (i64->ptr mp) 0)))
+        (if (!= cur 0) (ret cur))
+        (let ((lk i64 (sym-addr "acr_main_lock")))
+          (call-void "rt_spin_lock" lk)
+          (set! cur (load-acq i64 (i64->ptr mp) 0))
+          (if (!= cur 0)
+            (progn (call-void "rt_spin_unlock" lk) (ret cur)))
+          (let ((act i64 (call "rt_acr_desc_alloc")))
+            (if (== act 0)
+              (progn
+                (call-void "rt_spin_unlock" lk)
+                (call-void "rt_gc_oom")
+                (ret 0)))
+            (let ((ap ptr (i64->ptr act)))
+              (store i64 ap 0 1)
+              (store i64 ap 8 -1)
+              (store i64 ap 16 7)
+              (store i64 ap 32 0)
+              (store-rel i64 ap 88 1)
+              (store val ap 104 (nil)))
+            (let ((tk i64 (tc-load thread-kind)))
+              (if (== (and tk 4294967295) 0)
+                (let ((nid i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0)))
+                  (tc-store thread-kind (or (shl nid 32) 1)))))
+            (call-void "rt_acr_tbl_insert" act)
+            (store-rel i64 (i64->ptr mp) 0 act)
+            (call-void "rt_spin_unlock" lk)
+            (call-void "rt_acr_no_thp_main")
+            (if (== (load-acq i64 (i64->ptr (sym-addr "acr_msg_cap")) 0) 0)
+              (let* ((mdef i64 (if (== (arch-id) 1) 1024 4096))
+                     (mcap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_msg_pool_cap")) 23 mdef 0 65536)))
+                (store-rel i64 (i64->ptr (sym-addr "acr_msg_cap")) 0 (+ mcap 1))))
+            (if (<= (load-acq i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0) 0)
+              (let ((ocap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_old_pool_cap")) 23 67108864 0 1073741824)))
+                (store-rel i64 (i64->ptr (sym-addr "acr_old_pool_cap")) 0 (+ ocap 1))))
+            (ret act)))))
+
+    ;; Return current AcrActor* (TC+122888 for green actors, lazy main descriptor for native main).
+    ;; Rejects scheduler workers or foreign native OS threads fail-closed.
+    (routine "rt_acr_current_actor" () -> (i64)
+      (attrs noguard)
+      (let* ((tc i64 (tc-load base))
+             (act i64 (load i64 (i64->ptr (+ tc 122888)) 0)))
+        (if (!= act 0) (ret act))
+        (if (or (!= (load i64 (i64->ptr (+ tc 122896)) 0) 0)
+                (and (!= (tc-load thread-kind) 0) (!= (and (tc-load thread-kind) 4294967295) 1)))
+          (progn
+            (call-void "rt_fatal_str" (data "acr_d_msg_not_actor"))
+            (ret 0)))
+        (tailcall "rt_acr_ensure_main")))))
+
+;; Emit rt_acr_stpl_alloc with mmap outside acr_stpl_lock so 128..256 workers never convoy on first detach.
+(def xa-acr-links-stpl-alloc ()
+  '(
+    ;; Bump-carve sz bytes of zeroed, never-freed template memory from 64 KiB arena chunks under acr_stpl_lock. The
+    ;; arena stops growing at 4 MiB in total (templates are immutable once published and blocks name them), so a long
+    ;; run that keeps meeting new image shapes falls back to the sparse block format instead of growing. Returns 0 then.
+    (routine "rt_acr_stpl_alloc" ((sz i64)) -> (i64)
+      (attrs noguard)
+      (let ((lk i64 (sym-addr "acr_stpl_lock"))
+            (r i64 0)
+            (drop_m i64 0))
+        (call-void "rt_acr_pool_lock" lk)
+        (let ((p i64 (load i64 (i64->ptr (sym-addr "acr_stpl_ptr")) 0))
+              (e i64 (load i64 (i64->ptr (sym-addr "acr_stpl_end")) 0)))
+          (if (or (== p 0) (u> (+ p sz) e))
+            (if (< (load i64 (i64->ptr (sym-addr "acr_stpl_bytes")) 0) 4194304)
+              (progn
+                (call-void "rt_spin_unlock" lk)
+                (let ((m i64 (sys mmap 0 65536 3 34 -1 0)))
+                  (if (or (<= m 0) (u> m -4096)) (ret 0))
+                  (call-void "rt_acr_pool_lock" lk)
+                  (set! p (load i64 (i64->ptr (sym-addr "acr_stpl_ptr")) 0))
+                  (set! e (load i64 (i64->ptr (sym-addr "acr_stpl_end")) 0))
+                  (if (and (!= p 0) (u<= (+ p sz) e))
+                    (set! drop_m m)
+                    (if (< (load i64 (i64->ptr (sym-addr "acr_stpl_bytes")) 0) 4194304)
+                      (progn
+                        (impl (acr-lib (call-void "rt_acr_lib_track" m 65536)))
+                        (store i64 (i64->ptr (sym-addr "acr_stpl_bytes")) 0
+                          (+ (load i64 (i64->ptr (sym-addr "acr_stpl_bytes")) 0) 65536))
+                        (set! p m)
+                        (store i64 (i64->ptr (sym-addr "acr_stpl_end")) 0 (+ m 65536)))
+                      (progn (set! drop_m m) (set! p 0))))))
+              (set! p 0)))
+          (if (!= p 0)
+            (progn
+              (store i64 (i64->ptr (sym-addr "acr_stpl_ptr")) 0 (+ p sz))
+              (set! r p))))
+        (call-void "rt_spin_unlock" lk)
+        (if (!= drop_m 0) (sys-void munmap drop_m 65536))
+        (ret r)))))
 
 ;; Return the ACR supervision and remote-monitor runtime routines in manifest order.
 (def xa-acr-links-routines ()
@@ -1746,4 +1893,5 @@
     (list "rt_acr_deliver_imm_wake" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_deliver_imm_fast" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_recv_stash_take" nil (list "val"))
-    (list "rt_acr_recv_stash_put" (list "val") (list "val"))))
+    (list "rt_acr_recv_stash_put" (list "val") (list "val"))
+    (list "rt_acr_pool_lock" (list "i64") nil)))

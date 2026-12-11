@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 148 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 150 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5916,12 +5916,75 @@ func xaBeWasmScfgEmitRange(blks any, cur any, hdrBi any, endBi any, nlbl any, in
 }
 
 // Emit one innermost `(loop 64 ... end)` for `bi..le` with label stack `ls-base` and function context `fx`.
+// Map `iv-nm` and all zero-offset affine copy aliases of `iv-nm` in `aff` to `tiv32` in `bm`.
 // local
-func xaBeWasmScfgEmitInnerLoop(blks any, bi any, le any, nlbl any, stgts any, inlif any, iskip any, lsBase any, fx_2 any, mc any, acc any) any {
+func xaBeWasmHoistIvAliases(ks any, aff any, ivNm any, tiv32 any, bm any) any {
+	if (ks == nil) {
+		return bm
+	} else {
+		k := alHead(ks)
+		ap := alGet(aff, k)
+		return xaBeWasmHoistIvAliases(
+			alTail(ks),
+			aff,
+			ivNm,
+			tiv32,
+			func() any { if ((!(ap == nil)) && alEqual(alHead(ap), ivNm) && (alTail(ap) == 0)) { return alPut(bm, k, tiv32) }; return bm }(),
+		)
+	}
+}
+
+// Hoist up to 2 unique loop-invariant base pointers from `hlst` into `tb32a`/`tb32b` before entering a fast loop.
+// local
+func xaBeWasmHoistB32Bases(hlst any, slots any, bm any, fx_2 any, mc any, acc any) any {
+	if ((hlst == nil) || (slots == nil)) {
+		return []any{bm, acc, mc}
+	} else {
+		bsym := nth(0, alHead(hlst))
+		bnm := alStr(bsym)
+		if (!(alGet(bm, bnm) == nil)) {
+			return xaBeWasmHoistB32Bases(alTail(hlst), slots, bm, fx_2, mc, acc)
+		} else {
+			r := xaBeWasmOp([]any{alSym("var"), bsym}, 126, nil, fx_2, mc, acc)
+			a1 := xaObjWasmLocalSet(alHead(slots), xaObjWasmOp(167, alHead(r)))
+			return xaBeWasmHoistB32Bases(
+				alTail(hlst),
+				alTail(slots),
+				alPut(bm, bnm, alHead(slots)),
+				fx_2,
+				alTail(r),
+				a1,
+			)
+		}
+	}
+}
+
+// local
+func xaBeWasmScfgEmitInnerLoop(blks any, bi any, le any, nlbl any, stgts any, inlif any, iskip any, lsBase any, fx_2 any, mc any, acc any, ivSym any) any {
 	ls2 := alCons(alCons(alSym("loop"), bi), lsBase)
 	a2 := xaObjWasmLoop(64, acc)
-	opn := xaBeWasmScfgOpenBlks(alGet(stgts, bi), ls2, a2)
-	rr := xaBeWasmScfgEmitRange(blks, bi, bi, le, nlbl, inlif, iskip, alHead(opn), fx_2, mc, alTail(opn))
+	ivR := func() any {
+		if ((!(ivSym == nil)) && (!(alGet(fx_2, "tiv32") == nil))) {
+			r := xaBeWasmOp([]any{alSym("var"), ivSym}, 126, nil, fx_2, mc, a2)
+			return alCons(xaObjWasmLocalSet(alGet(fx_2, "tiv32"), xaObjWasmOp(167, alHead(r))), alTail(r))
+		} else {
+			return alCons(a2, mc)
+		}
+	}()
+	opn := xaBeWasmScfgOpenBlks(alGet(stgts, bi), ls2, alHead(ivR))
+	rr := xaBeWasmScfgEmitRange(
+		blks,
+		bi,
+		bi,
+		le,
+		nlbl,
+		inlif,
+		iskip,
+		alHead(opn),
+		fx_2,
+		alTail(ivR),
+		alTail(opn),
+	)
 	lsEnd := nth(0, rr)
 	if (pairp(lsEnd) && alEq(alHead(alHead(lsEnd)), alSym("loop")) && (alTail(alHead(lsEnd)) == bi)) {
 		return alCons(xaObjWasmEnd(nth(1, rr)), nth(2, rr))
@@ -5957,7 +6020,44 @@ func xaBeWasmScfgEmitGuardedLoop(blks any, bi any, le any, lend any, nlbl any, s
 		}
 	}()
 	vpFast := xaBeWasmLhMergeMap(mapKeys(fvp), fvp, vp0)
-	fxFast := alPut(alPut(fx_2, "mchk-skip", skFast), "vp-skip", vpFast)
+	canB32 := ((alGet(fx_2, "b32-map") == nil) && (!(alGet(fx_2, "tb32a") == nil)) && pairp(hlst))
+	hb := func() any {
+		if alTruthy(canB32) {
+			return xaBeWasmHoistB32Bases(
+				hlst,
+				[]any{alGet(fx_2, "tb32a"), alGet(fx_2, "tb32b")},
+				map[any]any{},
+				fx_2,
+				alTail(gr),
+				aIf,
+			)
+		} else {
+			return []any{nil, aIf, alTail(gr)}
+		}
+	}()
+	ivSym := func() any { if alTruthy(canB32) { return nth(1, alHead(hlst)) }; return nil }()
+	aff0 := func() any {
+		sp := alGet(fx_2, "mchk-span")
+		if (sp == nil) {
+			return nil
+		} else {
+			return alGet(sp, "aff")
+		}
+	}()
+	bm1 := func() any {
+		if (alTruthy(canB32) && (!(ivSym == nil)) && (!(alGet(fx_2, "tiv32") == nil))) {
+			bm0 := alPut(nth(0, hb), alStr(ivSym), alGet(fx_2, "tiv32"))
+			if (aff0 == nil) {
+				return bm0
+			} else {
+				return xaBeWasmHoistIvAliases(mapKeys(aff0), aff0, alStr(ivSym), alGet(fx_2, "tiv32"), bm0)
+			}
+		} else {
+			return nth(0, hb)
+		}
+	}()
+	fxFast0 := alPut(alPut(fx_2, "mchk-skip", skFast), "vp-skip", vpFast)
+	fxFast := func() any { if (!(bm1 == nil)) { return alPut(fxFast0, "b32-map", bm1) }; return fxFast0 }()
 	rf := xaBeWasmScfgEmitInnerLoop(
 		blks,
 		bi,
@@ -5968,8 +6068,9 @@ func xaBeWasmScfgEmitGuardedLoop(blks any, bi any, le any, lend any, nlbl any, s
 		iskip,
 		lsIf,
 		fxFast,
-		alTail(gr),
-		aIf,
+		nth(2, hb),
+		nth(1, hb),
+		ivSym,
 	)
 	rs := xaBeWasmScfgEmitInnerLoop(
 		blks,
@@ -5983,6 +6084,7 @@ func xaBeWasmScfgEmitGuardedLoop(blks any, bi any, le any, lend any, nlbl any, s
 		fx_2,
 		alTail(rf),
 		xaObjWasmElse(alHead(rf)),
+		nil,
 	)
 	aEnd := xaObjWasmEnd(alHead(rs))
 	cl := xaBeWasmScfgCloseLoops(le, lend, ls1, aEnd)

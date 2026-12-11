@@ -1172,7 +1172,7 @@ fun xarSplitTypedParam(item: Any?): Any? {
                 cddr(item) == null -> {
                     return listOf(item.first, true, cadr(item), null, null)
                 }
-                cddr(item).second == null -> {
+                (pairp(cddr(item)) && cddr(item).second == null) -> {
                     return listOf(item.first, true, cadr(item), true, cddr(item).first)
                 }
                 else -> {
@@ -1447,7 +1447,7 @@ fun xarStripBlkCmtsList(xs: Any?, acc: Any?): Any? {
 
 // Render a list of Alien type expressions into target-language type strings in order.
 fun xarRenderTypeListIn(tys: Any?, lang: Any?, kw: Any?, env: Any?, stbl: Any?, acc: Any?): Any? {
-    if (tys == null) {
+    if (!pairp(tys)) {
         return reverse(acc)
     } else {
         return xarRenderTypeListIn(
@@ -1925,7 +1925,7 @@ fun xarStructFields(form: Any?, stbl: Any?): Any? {
 
 // Strip optional type annotations from struct/variant field specs, returning bare field name symbols.
 fun xarFieldNamesLoop(fields: Any?, acc: Any?): Any? {
-    if (fields == null) {
+    if (!pairp(fields)) {
         return reverse(acc)
     } else {
         val (fnm, _has, _ty) = xarSplitTypedItem(fields.first)
@@ -1935,7 +1935,7 @@ fun xarFieldNamesLoop(fields: Any?, acc: Any?): Any? {
 
 // Extract raw field type expressions (`nil` for untyped or type-parameterized fields) from struct/variant specs.
 fun xarFieldTysLoop(fields: Any?, tpset: Any?, acc: Any?): Any? {
-    if (fields == null) {
+    if (!pairp(fields)) {
         return reverse(acc)
     } else {
         val (_fnm, hasTy, ty) = xarSplitTypedItem(fields.first)
@@ -2251,7 +2251,7 @@ fun xarPrescanExprLoop(stk: Any?, sx: Any?, jt: Any?, sp: Any?, pm: Any?, io: An
 // Check whether any field of a `data` variant sanitizes to a candidate JS/TS discriminant property
 // name.
 fun xarDataFieldsHaveNameP(fields: Any?, target: Any?, kw: Any?): Any? {
-    if (fields == null) {
+    if (!pairp(fields)) {
         return null
     } else {
         val (fsym, _has, _ty) = xarSplitTypedItem(fields.first)
@@ -2266,7 +2266,7 @@ fun xarDataFieldsHaveNameP(fields: Any?, target: Any?, kw: Any?): Any? {
 
 // Check whether any variant of an ADT already uses a candidate discriminant property name.
 fun xarDataVariantsHaveFieldP(variants: Any?, target: Any?, kw: Any?): Any? {
-    if (variants == null) {
+    if (!pairp(variants)) {
         return null
     } else {
         val v = variants.first
@@ -2296,7 +2296,7 @@ fun xarDataPickDtag(variants: Any?): Any? {
 // Mark which variant fields recursively reference the enclosing ADT so Rust rendering wraps them in
 // `Box<T>`.
 fun xarDataSelfFlags(fields: Any?, tlow: Any?, acc: Any?): Any? {
-    if (fields == null) {
+    if (!pairp(fields)) {
         return reverse(acc)
     } else {
         val (_fsym, hasTy, ty) = xarSplitTypedItem(fields.first)
@@ -2895,7 +2895,7 @@ fun xarModAddStructDefNames(mdefs: Any?, slow: Any?, fnames: Any?): Any? {
 // Register ADT variant constructors, `-p` predicates, and `<variant>-<field>` accessors in an inline
 // module's definition set.
 fun xarModAddDataVarDefs(mdefs: Any?, variants: Any?): Any? {
-    if (variants == null) {
+    if (!pairp(variants)) {
         return mdefs
     } else {
         val v = variants.first
@@ -2991,7 +2991,7 @@ fun xarDataVarRaws(vs: Any?, acc: Any?): Any? {
 // Register every variant of a `data` ADT in the symbol table with its fields, owning ADT, recursion
 // flags, and PascalCase base.
 fun xarPrescanDataVariants(tlow: Any?, variants: Any?, stbl: Any?, cases: Any?, modPfx: Any?): Any? {
-    if (variants == null) {
+    if (!pairp(variants)) {
         return stbl
     } else {
         val v = variants.first
@@ -3458,7 +3458,7 @@ fun xarTraitPascal(traw: Any?, stbl: Any?, kw: Any?): String {
 // First pre-scan pass registering inline modules, exports, defs, `struct`/`data` headers, type
 // parameters, and ADT variants.
 fun xarPrescanTypeHdrsLoop(forms: Any?, stbl: Any?, cases: Any?, modPfx: Any?): Any? {
-    if (forms == null) {
+    if (!pairp(forms)) {
         return stbl
     } else {
         val f = forms.first
@@ -3629,7 +3629,7 @@ fun xarModCtxApplyImport(ctx: Any?, f: Any?, stbl: Any?): Any? {
 // Second pre-scan pass resolving `struct` field lists (now that all type headers are known) and
 // registering struct accessors.
 fun xarPrescanTypeFieldsLoop(forms: Any?, stbl: Any?, modCtx: Any?, modPfx: Any?): Any? {
-    if (forms == null) {
+    if (!pairp(forms)) {
         return stbl
     } else {
         val f = forms.first
@@ -3697,7 +3697,7 @@ fun xarPrescanParamPreds(ps: Any?, acc: Any?): Any? {
 // Third pre-scan pass counting functions, types, effectful definitions, and effectful primitives
 // across top-level and module bodies.
 fun xarPrescanTopLoopMod(forms: Any?, df: Any?, st: Any?, ef: Any?, sx: Any?, jt: Any?, sp: Any?, pm: Any?, io: Any?, stbl: Any?, cases: Any?, modCtx: Any?, modPfx: Any?): Any? {
-    if (forms == null) {
+    if (!pairp(forms)) {
         return listOf(df, st, ef, sx, jt, sp, pm, stbl, io)
     } else {
         val f = forms.first

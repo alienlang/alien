@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 227 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 229 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2660,6 +2660,66 @@ def xae_t18b_infer_ty(e, env, tpset, ctx):
     else:
         return None
 
+# Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`.
+# local
+def xae_t18b_infer_cond(cls, env, tpset, ctx, first):
+    if (not pairp(cls)):
+        return None
+    else:
+        cl = head(cls)
+        rem = tail(cls)
+        if (not (pairp(cl) and al_truthy(xae_proper_list_p(cl)) and pairp(tail(cl)))):
+            return None
+        else:
+            ty = xae_t18b_infer_seq(tail(cl), env, tpset, ctx)
+            if (ty is None):
+                return None
+            elif ((not (first is None)) and
+                (not al_equal(string_downcase(xae_format_sexp(ty)), string_downcase(xae_format_sexp(first))))):
+                return None
+            elif (rem is None):
+                if (symbolp(head(cl)) and
+                    (not (head(cl) is None)) and
+                    al_truthy((
+                        lambda s:
+                            ((al_equal(s, "t") or al_equal(s, "else")) and al_bool((not (s in env))))
+                    )(string_downcase(str(head(cl)))))):
+                    return ty
+                else:
+                    return None
+            else:
+                return xae_t18b_infer_cond(rem, env, tpset, ctx, (ty if (first is None) else first))
+
+# Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`.
+# local
+def xae_t18b_infer_match(cls, env, tpset, ctx, first):
+    if (not pairp(cls)):
+        return first
+    else:
+        cl = head(cls)
+        if (not (pairp(cl) and al_truthy(xae_proper_list_p(cl)) and pairp(tail(cl)))):
+            return None
+        else:
+            env2 = xae_t18b_shadow_pat(head(cl), env)
+            rest = tail(cl)
+            body = (
+                tail(tail(rest))
+                if (pairp(rest) and
+                    symbolp(head(rest)) and
+                    (not (head(rest) is None)) and
+                    al_equal(string_downcase(str(head(rest))), ":when") and
+                    pairp(tail(rest)))
+                else rest
+            )
+            ty = xae_t18b_infer_seq(body, env2, tpset, ctx)
+            if (ty is None):
+                return None
+            elif ((not (first is None)) and
+                (not al_equal(string_downcase(xae_format_sexp(ty)), string_downcase(xae_format_sexp(first))))):
+                return None
+            else:
+                return xae_t18b_infer_match(tail(cls), env, tpset, ctx, (ty if (first is None) else first))
+
 # Infers the raw surface type of a call or special form for `pack-dyn` and `:where` auditing.
 # local
 def xae_t18b_infer_call(h: str, args, env, tpset, ctx):
@@ -2701,6 +2761,10 @@ def xae_t18b_infer_call(h: str, args, env, tpset, ctx):
             return [sym("?"), t2]
         else:
             return None
+    elif al_equal(h, "cond"):
+        return xae_t18b_infer_cond(args, env, tpset, ctx, None)
+    elif (al_equal(h, "match") and pairp(args) and pairp(tail(args))):
+        return xae_t18b_infer_match(tail(args), env, tpset, ctx, None)
     elif (al_equal(h, "car") or
         al_equal(h, "first") or
         al_equal(h, "list-head-or") or

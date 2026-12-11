@@ -8107,7 +8107,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Replace rbp-framed prologue/epilogue in spill-free uncounted functions (`no-tc`+`noguard`, or call/trap-free leaves)
 /// with compact push/pop, and strip redundant `gs:[224]` clears on verified `"sv-nomv"` functions.
 [[nodiscard]] AlVal xa_be_x64_compact_raw_frame(auto ir, auto air_fn, auto fr, auto noguard_p, auto has_fp_get_p) {
-  const auto ir0 = xa_be_x64_strip_sv_nomv(ir, air_fn);
+  const auto ir0 = xa_be_x64_dedup_lea_r11(xa_be_x64_strip_sv_nomv(ir, air_fn));
   const auto no_tc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "no-tc");
   const auto raw_ok = al_and(noguard_p, [&]() -> AlVal { return no_tc_p; });
   const auto fname = xa_air_fn_name(air_fn);

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 245 fns, 0 structs | 53 effectful]
+// [Alien pure view (go) | 246 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -1924,7 +1924,7 @@ func xacPrintHelp() int64 {
 	print("  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)")
 	print("  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)")
 	print("  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)")
-	print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
+	print("  --acr-workers <N>         ACR worker thread count 1..256 (sets ALIEN_ACR_WORKERS=<N>)")
 	print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
 	print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)")
 	print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
@@ -2051,6 +2051,7 @@ func xacPrintHelpRun() int64 {
 	print("  --bench <N>               Run benchmark loop N iterations")
 	print("  --gc-stats                Print GC statistics")
 	print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)")
+	print("  --gc-max-heap <bytes>     Hard old-gen heap cap for native ELFs (1..4294967296 bytes; env ALIEN_MAX_HEAP)")
 	return 0
 }
 
@@ -2102,10 +2103,8 @@ func xacTakeUint(flag string, rest XacStrList, opts XacOpts, key string) XacResu
 	}
 }
 
-// Consume --gc-size: a positive byte count up to 4294967296, forwarded unchanged to every build and run mode, each
-// of which clamps it to the runtime's 64 KiB..1 GiB nursery range. 0 is rejected (it used to mean the default heap for
-// --file / --jit-aln runs but a 64 KiB nursery for --out-obj objects).
-func xacTakeGcSize(flag string, rest XacStrList, opts XacOpts) XacResult[any] {
+// Consume a positive byte count up to 4294967296 into option `key` (shared by `--gc-size` and `--gc-max-heap`).
+func xacTakeGcBytes(flag string, rest XacStrList, opts XacOpts, key string) XacResult[any] {
 	if (rest == nil) {
 		return alCons(nil, alCat("missing integer value for ", flag))
 	} else {
@@ -2114,9 +2113,16 @@ func xacTakeGcSize(flag string, rest XacStrList, opts XacOpts) XacResult[any] {
 		if ((val == nil) || (val < 1) || (val > 4294967296)) {
 			return alCons(nil, alCat("invalid ", flag, " (expected a byte count from 1 to 4294967296): ", raw))
 		} else {
-			return xacParseArgsLoop(alTail(rest), alPut(opts, "gc-size", raw))
+			return xacParseArgsLoop(alTail(rest), alPut(opts, key, raw))
 		}
 	}
+}
+
+// Consume --gc-size: a positive byte count up to 4294967296, forwarded unchanged to every build and run mode, each
+// of which clamps it to the runtime's 64 KiB..1 GiB nursery range. 0 is rejected (it used to mean the default heap for
+// --file / --jit-aln runs but a 64 KiB nursery for --out-obj objects).
+func xacTakeGcSize(flag string, rest XacStrList, opts XacOpts) XacResult[any] {
+	return xacTakeGcBytes(flag, rest, opts, "gc-size")
 }
 
 // Record the hidden `--fp-contract=fast|off` float-contraction mode (forwarded to the compiler, inert until W13-D).
@@ -2166,20 +2172,20 @@ func xacTakeRuntime(rest XacStrList, opts XacOpts) XacResult[any] {
 	}
 }
 
-// Validate and store an --acr-workers integer in 1..64 into opts.
+// Validate and store an --acr-workers integer in 1..256 into opts.
 func xacSetAcrWorkers(raw string, rest XacStrList, opts XacOpts) XacResult[any] {
 	val := xacParseUint(raw)
-	if ((val == nil) || (val < 1) || (val > 64)) {
-		return alCons(nil, alCat("invalid --acr-workers value: ", raw, " (expected integer 1..64)"))
+	if ((val == nil) || (val < 1) || (val > 256)) {
+		return alCons(nil, alCat("invalid --acr-workers value: ", raw, " (expected integer 1..256)"))
 	} else {
 		return xacParseArgsLoop(rest, alPut(opts, "acr-workers", alStr(val)))
 	}
 }
 
-// Consume and validate the --acr-workers <1..64> flag.
+// Consume and validate the --acr-workers <1..256> flag.
 func xacTakeAcrWorkers(rest XacStrList, opts XacOpts) XacResult[any] {
 	if (rest == nil) {
-		return alCons(nil, "missing integer value for --acr-workers (expected 1..64)")
+		return alCons(nil, "missing integer value for --acr-workers (expected 1..256)")
 	} else {
 		return xacSetAcrWorkers(alHead(rest), alTail(rest), opts)
 	}
@@ -3007,6 +3013,8 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacTakeLinkArg(a, rest, opts, "debug-prefix-map-rev")
 		} else if alEqual(a, "--gc-size") {
 			return xacTakeGcSize(a, rest, opts)
+		} else if alEqual(a, "--gc-max-heap") {
+			return xacTakeGcBytes(a, rest, opts, "gc-max-heap")
 		} else if (alEqual(a, "--lean-out") || alEqual(a, "--out") || alEqual(a, "--render-out")) {
 			return xacTakeStr(a, rest, alPut(opts, "lean-out-flag", a), "lean-out")
 		} else if alEqual(a, "--render") {

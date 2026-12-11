@@ -1769,7 +1769,7 @@ function xarExportNames(args, acc) {
  * `Box<...>`.
  */
 function xarPrepDataFieldsIn(fields, env, stbl, lang, kw, tlow, accN, accT, accRt) {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return [reverse(accN), reverse(accT), reverse(accRt)];
   } else {
     const [fsym, hasTy, ty] = xarSplitTypedItem(head(fields));
@@ -2010,7 +2010,7 @@ function xarIndentBlock(s, pad) {
 
 /** Parse optional `:as <alias>` and `:only (<syms>)` modifiers from an `(import ...)` form. */
 function xarParseImportOpts(opts, hasAl, alias, hasOn, onlys) {
-  if ((opts === null)) {
+  if ((!pairp(opts))) {
     return [hasAl, alias, hasOn, onlys];
   } else {
     const kw = head(opts);

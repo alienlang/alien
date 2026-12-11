@@ -1174,7 +1174,8 @@ private fun xavA64CspRtNogcNames(): List<Any?> {
         "rt_r5_idct8x8_hw",
         "rt_r5_png_unfilter_hw",
         "rt_r5_vp8_lpf_hw",
-        "rt_r5_vp8l_xform_hw"
+        "rt_r5_vp8l_xform_hw",
+        "rt_ffi_memcpy_raw"
     )
 }
 

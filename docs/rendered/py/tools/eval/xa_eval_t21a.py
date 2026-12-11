@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 210 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 211 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1987,27 +1987,30 @@ def xae_t21n_form(h: str, e, args, env, cx):
         if pairp(args):
             return cons(
                 head(e),
-                cons(xae_t21n_ex(head(args), env, cx), xae_t21n_cls(tail(args), env, cx, sym("pat"), None))
+                cons(
+                    xae_t21n_ex(head(args), env, cx),
+                    xae_t21n_cls(tail(args), env, cx, sym("pat"), xae_t21n_ty(head(args), env, cx), None)
+                )
             )
         else:
             return e
     elif al_equal(h, "recv-match"):
-        return cons(head(e), xae_t21n_cls(args, env, cx, sym("pat"), None))
+        return cons(head(e), xae_t21n_cls(args, env, cx, sym("pat"), None, None))
     elif al_equal(h, "case"):
         if pairp(args):
             return cons(
                 head(e),
-                cons(xae_t21n_ex(head(args), env, cx), xae_t21n_cls(tail(args), env, cx, sym("key"), None))
+                cons(xae_t21n_ex(head(args), env, cx), xae_t21n_cls(tail(args), env, cx, sym("key"), None, None))
             )
         else:
             return e
     elif al_equal(h, "cond"):
-        return cons(head(e), xae_t21n_cls(args, env, cx, sym("cond"), None))
+        return cons(head(e), xae_t21n_cls(args, env, cx, sym("cond"), None, None))
     elif (al_equal(h, "if-some") or al_equal(h, "when-some")):
         return xae_t21n_some(e, args, env, cx)
     elif (al_equal(h, "if-match") or al_equal(h, "when-match")):
         if (pairp(args) and pairp(tail(args))):
-            env2 = xae_t15_shadow_pat_vars(head(args), env)
+            env2 = xae_t21n_pat_env(head(args), xae_t21n_ty(head(tail(args)), env, cx), env, cx)
             return cons(
                 head(e),
                 cons(
@@ -2069,28 +2072,62 @@ def xae_t21n_let_bnds(bnds, outer, cur, is_star: bool, cx, acc):
         else:
             return xae_t21n_let_bnds(tail(bnds), outer, cur, is_star, cx, cons(b, acc))
 
-# Rewrites `match`/`recv-match` (`'pat`: pattern variables shadow), `case` (`'key`: datum keys kept) or `cond`
+# Normalizes newly bound raw surface types in `env1` (differing from `env0`) under `cx`.
+# local
+def xae_t21n_norm_env(ks, env0, env1, cx, acc):
+    if (not pairp(ks)):
+        return acc
+    else:
+        k = head(ks)
+        v = env1.get(k)
+        return xae_t21n_norm_env(tail(ks), env0, env1, cx, (
+            map_put(acc, k, xae_t21n_decl_ty(v, cx))
+            if ((not (v is None)) and (not ((k in env0) and al_equal(env0.get(k), v))))
+            else acc
+        ))
+
+# Binds pattern variables of `pat` against normalized scrutinee type `scr-ty` under `cx`.
+# local
+def xae_t21n_pat_env(pat, scr_ty, env, cx):
+    env1 = xae_t15_bind_pat_env(pat, scr_ty, env, al_at(cx, 0))
+    return xae_t21n_norm_env(map_keys(env1), env, env1, cx, env1)
+
+# Rewrites `match`/`recv-match` (`'pat`: pattern variables bind from `scr-ty`), `case` (`'key`: datum keys kept) or `cond`
 # (`'cond`: every element rewritten) clauses.
-def xae_t21n_cls(cls, env, cx, mode: str, acc):
+def xae_t21n_cls(cls, env, cx, mode: str, scr_ty, acc):
     if (not pairp(cls)):
         return reverse(acc)
     else:
         cl = head(cls)
-        return xae_t21n_cls(tail(cls), env, cx, mode, cons(
-            (cl if (not pairp(cl)) else (xae_t21n_exs(cl, env, cx, None) if al_eq(mode, sym("cond")) else (cons(head(cl), xae_t21n_exs(tail(cl), env, cx, None)) if al_eq(mode, sym("key")) else cons(head(cl), xae_t21n_exs(tail(cl), xae_t15_shadow_pat_vars(head(cl), env), cx, None))))),
+        return xae_t21n_cls(tail(cls), env, cx, mode, scr_ty, cons(
+            (cl if (not pairp(cl)) else (xae_t21n_exs(cl, env, cx, None) if al_eq(mode, sym("cond")) else (cons(head(cl), xae_t21n_exs(tail(cl), env, cx, None)) if al_eq(mode, sym("key")) else cons(head(cl), xae_t21n_exs(tail(cl), xae_t21n_pat_env(head(cl), scr_ty, env, cx), cx, None))))),
             acc
         ))
 
-# Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders shadow in the success branch.
+# Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders unwrap `(? T) -> T` sequentially.
 def xae_t21n_some(e, args, env, cx):
     if (not (pairp(args) and pairp(head(args)))):
         return cons(head(e), xae_t21n_exs(args, env, cx, None))
     else:
         spec = head(args)
-        single = (symbolp(head(spec)) and al_bool((not (head(spec) is None))))
+        single = (
+            (symbolp(head(spec)) and al_bool((not (head(spec) is None)))) or
+            (
+                pairp(head(spec)) and
+                (
+                    symbolp(head(head(spec))) and
+                    (
+                        pairp(tail(head(spec))) and
+                        (
+                            al_bool((tail(tail(head(spec))) is None)) and
+                            (pairp(tail(spec)) and al_bool((tail(tail(spec)) is None)))
+                        )
+                    )
+                )
+            )
+        )
         bs = ([spec] if al_truthy(single) else spec)
-        nbs = xae_t21n_some_bnds(bs, env, cx, None)
-        env2 = xae_t21n_some_env(bs, env)
+        nbs, env2 = xae_t21n_some_bnds(bs, env, cx, None)
         nspec = (head(nbs) if al_truthy(single) else nbs)
         if (al_equal(string_downcase(str(head(e))), "if-some") and pairp(tail(args))):
             return cons(
@@ -2103,27 +2140,26 @@ def xae_t21n_some(e, args, env, cx):
         else:
             return cons(head(e), cons(nspec, xae_t21n_exs(tail(args), env2, cx, None)))
 
-# Rewrites the initializers of `if-some`/`when-some` binders.
+# Rewrites `if-some`/`when-some` bindings sequentially while extending `env` with declared or unwrapped `(? T)` types.
 def xae_t21n_some_bnds(bs, env, cx, acc):
     if (not pairp(bs)):
-        return reverse(acc)
+        return (reverse(acc), env)
     else:
         b = head(bs)
-        return xae_t21n_some_bnds(tail(bs), env, cx, cons(
-            (cons(head(b), xae_t21n_exs(tail(b), env, cx, None)) if (pairp(b) and pairp(tail(b))) else b),
-            acc
-        ))
-
-# Shadows the names `if-some`/`when-some` binders introduce.
-def xae_t21n_some_env(bs, env):
-    if (not pairp(bs)):
-        return env
-    else:
-        return xae_t21n_some_env(tail(bs), (
-            map_put(env, string_downcase(str(head(head(bs)))), None)
-            if (pairp(head(bs)) and symbolp(head(head(bs))) and (not (head(head(bs)) is None)))
-            else env
-        ))
+        if (not (pairp(b) and pairp(tail(b)))):
+            return xae_t21n_some_bnds(tail(bs), env, cx, cons(b, acc))
+        else:
+            lhs = head(b)
+            rhs = head(tail(b))
+            nrhs = xae_t21n_exs(tail(b), env, cx, None)
+            env2 = (map_put(env, string_downcase(str(head(lhs))), xae_t21n_decl_ty(head(tail(lhs)), cx)) if (pairp(lhs) and symbolp(head(lhs)) and (not (head(lhs) is None)) and pairp(tail(lhs))) else ((
+                lambda rty:
+                    (
+                        lambda uty:
+                            map_put(env, string_downcase(str(lhs)), (None if (uty is None) else xae_t21n_decl_ty(uty, cx)))
+                    )(xae_t15_unwrap_opt_ty(rty, al_at(al_at(cx, 0), 0), 0))
+            )(xae_t21n_ty(rhs, env, cx)) if (symbolp(lhs) and (not (lhs is None))) else env))
+            return xae_t21n_some_bnds(tail(bs), env2, cx, cons(cons(lhs, nrhs), acc))
 
 # True when `h` names a method of a declared single-parameter trait.
 def xae_t21n_sp_method_p(h: str, cx) -> bool:

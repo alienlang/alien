@@ -1415,7 +1415,7 @@ export function xarSplitTypedParam(item: unknown): unknown {
   if ((pairp(item) && symbolp(head(item)) && pairp(tail(item)))) {
     if ((tail(tail(item)) === null)) {
       return [head(item), true, head(tail(item)), null, null];
-    } else if ((tail(tail(tail(item))) === null)) {
+    } else if ((pairp(tail(tail(item))) && (tail(tail(tail(item))) === null))) {
       return [head(item), true, head(tail(item)), true, head(tail(tail(item)))];
     } else {
       return [sym("_"), null, null, null, null];
@@ -1674,7 +1674,7 @@ export function xarStripBlkCmtsList(xs: unknown, acc: unknown): unknown {
 
 /** Render a list of Alien type expressions into target-language type strings in order. */
 export function xarRenderTypeListIn(tys: unknown, lang: unknown, kw: unknown, env: unknown, stbl: unknown, acc: unknown): unknown {
-  if ((tys === null)) {
+  if ((!pairp(tys))) {
     return reverse(acc);
   } else {
     return xarRenderTypeListIn(tail(tys), lang, kw, env, stbl, cons(xarRenderTypeIn(head(tys), lang, kw, env, stbl), acc));
@@ -2099,7 +2099,7 @@ export function xarStructFields(form: unknown, stbl: unknown): unknown {
 
 /** Strip optional type annotations from struct/variant field specs, returning bare field name symbols. */
 export function xarFieldNamesLoop(fields: unknown, acc: unknown): unknown {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return reverse(acc);
   } else {
     const [fnm, _has, _ty] = xarSplitTypedItem(head(fields));
@@ -2109,7 +2109,7 @@ export function xarFieldNamesLoop(fields: unknown, acc: unknown): unknown {
 
 /** Extract raw field type expressions (`nil` for untyped or type-parameterized fields) from struct/variant specs. */
 export function xarFieldTysLoop(fields: unknown, tpset: unknown, acc: unknown): unknown {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return reverse(acc);
   } else {
     const [_fnm, hasTy, ty] = xarSplitTypedItem(head(fields));
@@ -2489,7 +2489,7 @@ export function xarPrescanExprLoop(stk: unknown, sx: unknown, jt: unknown, sp: u
  * name.
  */
 export function xarDataFieldsHaveNameP(fields: unknown, target: unknown, kw: unknown): unknown {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return null;
   } else {
     const [fsym, _has, _ty] = xarSplitTypedItem(head(fields));
@@ -2504,7 +2504,7 @@ export function xarDataFieldsHaveNameP(fields: unknown, target: unknown, kw: unk
 
 /** Check whether any variant of an ADT already uses a candidate discriminant property name. */
 export function xarDataVariantsHaveFieldP(variants: unknown, target: unknown, kw: unknown): unknown {
-  if ((variants === null)) {
+  if ((!pairp(variants))) {
     return null;
   } else {
     const v = head(variants);
@@ -2538,7 +2538,7 @@ export function xarDataPickDtag(variants: unknown): unknown {
  * `Box<T>`.
  */
 export function xarDataSelfFlags(fields: unknown, tlow: unknown, acc: unknown): unknown {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return reverse(acc);
   } else {
     const [_fsym, hasTy, ty] = xarSplitTypedItem(head(fields));
@@ -2926,7 +2926,7 @@ export function xarModAddStructDefNames(mdefs: unknown, slow: unknown, fnames: u
  * module's definition set.
  */
 export function xarModAddDataVarDefs(mdefs: unknown, variants: unknown): unknown {
-  if ((variants === null)) {
+  if ((!pairp(variants))) {
     return mdefs;
   } else {
     const v = head(variants);
@@ -3013,7 +3013,7 @@ export function xarDataVarRaws(vs: unknown, acc: unknown): unknown {
  * flags, and PascalCase base.
  */
 export function xarPrescanDataVariants(tlow: unknown, variants: unknown, stbl: unknown, cases: unknown, modPfx: unknown): unknown {
-  if ((variants === null)) {
+  if ((!pairp(variants))) {
     return stbl;
   } else {
     const v = head(variants);
@@ -3474,7 +3474,7 @@ export function xarTraitPascal(traw: unknown, stbl: unknown, kw: unknown): strin
  * parameters, and ADT variants.
  */
 export function xarPrescanTypeHdrsLoop(forms: unknown, stbl: unknown, cases: unknown, modPfx: unknown): unknown {
-  if ((forms === null)) {
+  if ((!pairp(forms))) {
     return stbl;
   } else {
     const f = head(forms);
@@ -3633,7 +3633,7 @@ export function xarModCtxApplyImport(ctx: unknown, f: unknown, stbl: unknown): u
  * registering struct accessors.
  */
 export function xarPrescanTypeFieldsLoop(forms: unknown, stbl: unknown, modCtx: unknown, modPfx: unknown): unknown {
-  if ((forms === null)) {
+  if ((!pairp(forms))) {
     return stbl;
   } else {
     const f = head(forms);
@@ -3697,7 +3697,7 @@ export function xarPrescanParamPreds(ps: unknown, acc: unknown): unknown {
  * across top-level and module bodies.
  */
 export function xarPrescanTopLoopMod(forms: unknown, df: unknown, st: unknown, ef: unknown, sx: unknown, jt: unknown, sp: unknown, pm: unknown, io: unknown, stbl: unknown, cases: unknown, modCtx: unknown, modPfx: unknown): unknown {
-  if ((forms === null)) {
+  if ((!pairp(forms))) {
     return [df, st, ef, sx, jt, sp, pm, stbl, io];
   } else {
     const f = head(forms);

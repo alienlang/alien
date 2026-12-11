@@ -1529,7 +1529,10 @@ export function xaAirFactValidP(f: unknown): unknown {
     const hd = head(f);
     const n = xaListLen(f);
     if ((al_equal(hd, "kind") && al_equal(n, 2n))) {
-      return (stringp(nth(1n, f)) && al_bool((!(xaAirKindInfo(nth(1n, f)) === null))));
+      return (
+        stringp(nth(1n, f)) &&
+        (al_equal(nth(1n, f), "list") || al_bool((!(xaAirKindInfo(nth(1n, f)) === null))))
+      );
     } else if ((al_equal(hd, "tag") && al_equal(n, 2n))) {
       const tg = nth(1n, f);
       return (numberp(tg) && (al_bool((tg >= 0n)) && al_bool((tg <= 7n))));

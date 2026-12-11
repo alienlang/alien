@@ -13,6 +13,8 @@ fun xaAirRtW1fData(): Any? {
             "adler32-*: non-canonical state (expected a, b in 0..65520)"
         ),
         listOf("data", "rt_d_w1f_bad_adler_len", "string", "adler32-combine: len2 must be non-negative"),
+        listOf("data", "rt_d_w1f_no_hw_media", "string", "ALIEN_NO_HW_MEDIA"),
+        listOf("data", "rt_d_w1f_a64_crc32", "string", "ALIEN_A64_CRC32"),
         listOf("data", "rt_d_w1f_crc32c_tab", "raw", xaAirRtW1fCrcTableBytes()),
         listOf("data", "rt_d_w1f_crc32_ieee_t0", "raw", xaAirRtW1fCrcIeeeT0Bytes()),
         listOf("data", "rt_d_w1f_crc32_ieee_s8", "raw", xaAirRtW1fCrcIeeeS8Bytes()),
@@ -1073,25 +1075,145 @@ fun xaAirRtW1fCrc32cRawRoutine(): Any? {
         listOf("i64"),
         listOf("attrs", "noguard"),
         listOf(
-            "let",
+            "impl",
             listOf(
+                "static",
                 listOf(
-                    "f",
-                    "i64",
-                    listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sse42")), 0L)
+                    "let",
+                    listOf(
+                        listOf(
+                            "f",
+                            "i64",
+                            listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sse42")), 0L)
+                        )
+                    ),
+                    listOf(
+                        "if",
+                        listOf("==", listOf("and", "f", 3L), 0L),
+                        listOf("set!", "f", listOf("call", "rt_crc32c_hw", 0L, 0L, -1L))
+                    ),
+                    listOf(
+                        "if",
+                        listOf("!=", listOf("and", "f", 1L), 0L),
+                        listOf("tailcall", "rt_crc32c_hw", listOf("and", "seed", 4294967295L), "base", "len")
+                    ),
+                    listOf("tailcall", "rt_crc32c_sw", "seed", "base", "len")
                 )
             ),
             listOf(
-                "if",
-                listOf("==", listOf("and", "f", 3L), 0L),
-                listOf("set!", "f", listOf("call", "rt_crc32c_hw", 0L, 0L, -1L))
+                "apple",
+                listOf(
+                    "let",
+                    listOf(
+                        listOf(
+                            "f",
+                            "i64",
+                            listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sse42")), 0L)
+                        )
+                    ),
+                    listOf(
+                        "if",
+                        listOf("==", listOf("and", "f", 3L), 0L),
+                        listOf("set!", "f", listOf("call", "rt_crc32c_hw", 0L, 0L, -1L))
+                    ),
+                    listOf(
+                        "if",
+                        listOf("!=", listOf("and", "f", 1L), 0L),
+                        listOf("tailcall", "rt_crc32c_hw", listOf("and", "seed", 4294967295L), "base", "len")
+                    ),
+                    listOf("tailcall", "rt_crc32c_sw", "seed", "base", "len")
+                )
             ),
             listOf(
-                "if",
-                listOf("!=", listOf("and", "f", 1L), 0L),
-                listOf("tailcall", "rt_crc32c_hw", listOf("and", "seed", 4294967295L), "base", "len")
+                "aarch64",
+                listOf(
+                    "let*",
+                    listOf(
+                        listOf("p", "ptr", listOf("i64->ptr", listOf("sym-addr", "rt_has_sse42"))),
+                        listOf("f", "i64", listOf("load-acq", "i64", "p", 0L))
+                    ),
+                    listOf(
+                        "if",
+                        listOf("==", listOf("and", "f", 3L), 0L),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf(
+                                    "p_ov",
+                                    "i64",
+                                    listOf(
+                                        "call-ext-raw",
+                                        "getenv",
+                                        0L,
+                                        listOf("+", listOf("val->i64", listOf("data", "rt_d_w1f_a64_crc32")), 14L)
+                                    )
+                                ),
+                                listOf(
+                                    "dis",
+                                    "i64",
+                                    listOf(
+                                        "if",
+                                        listOf(
+                                            "and",
+                                            listOf("!=", "p_ov", 0L),
+                                            listOf("==", listOf("zext", "i64", listOf("load", "i8", listOf("i64->ptr", "p_ov"), 0L)), 48L),
+                                            listOf("==", listOf("zext", "i64", listOf("load", "i8", listOf("i64->ptr", "p_ov"), 1L)), 0L)
+                                        ),
+                                        1L,
+                                        0L
+                                    )
+                                ),
+                                listOf(
+                                    "hw",
+                                    "i64",
+                                    listOf("if", listOf("==", "dis", 0L), listOf("call-ext-raw", "getauxval", 0L, 16L), 0L)
+                                )
+                            ),
+                            listOf(
+                                "set!",
+                                "f",
+                                listOf(
+                                    "if",
+                                    listOf("and", listOf("==", "dis", 0L), listOf("!=", listOf("and", "hw", 128L), 0L)),
+                                    1L,
+                                    2L
+                                )
+                            ),
+                            listOf("store-rel", "i64", "p", 0L, "f")
+                        )
+                    ),
+                    listOf(
+                        "if",
+                        listOf("!=", listOf("and", "f", 1L), 0L),
+                        listOf("tailcall", "rt_crc32c_hw", listOf("and", "seed", 4294967295L), "base", "len")
+                    ),
+                    listOf("tailcall", "rt_crc32c_sw", "seed", "base", "len")
+                )
             ),
-            listOf("tailcall", "rt_crc32c_sw", "seed", "base", "len")
+            listOf(
+                "portable",
+                listOf(
+                    "let",
+                    listOf(
+                        listOf(
+                            "f",
+                            "i64",
+                            listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sse42")), 0L)
+                        )
+                    ),
+                    listOf(
+                        "if",
+                        listOf("==", listOf("and", "f", 3L), 0L),
+                        listOf("set!", "f", listOf("call", "rt_crc32c_hw", 0L, 0L, -1L))
+                    ),
+                    listOf(
+                        "if",
+                        listOf("!=", listOf("and", "f", 1L), 0L),
+                        listOf("tailcall", "rt_crc32c_hw", listOf("and", "seed", 4294967295L), "base", "len")
+                    ),
+                    listOf("tailcall", "rt_crc32c_sw", "seed", "base", "len")
+                )
+            )
         )
     )
 }
@@ -1374,6 +1496,105 @@ fun xaAirRtW1fMediaHwFlagsRoutine(): Any? {
                     listOf(
                         "let",
                         listOf(listOf("v", "i64", listOf("if", listOf("==", listOf("arch-id"), 1L), 7L, 1L))),
+                        listOf("store-rel", "i64", "p", 0L, "v"),
+                        listOf("ret", "v")
+                    )
+                )
+            ),
+            listOf(
+                "static",
+                listOf(
+                    "let*",
+                    listOf(
+                        listOf("p", "ptr", listOf("i64->ptr", listOf("sym-addr", "rt_media_hw_flags"))),
+                        listOf("f", "i64", listOf("load-acq", "i64", "p", 0L))
+                    ),
+                    listOf("if", listOf("!=", "f", 0L), listOf("ret", "f")),
+                    listOf(
+                        "let",
+                        listOf(
+                            listOf(
+                                "v",
+                                "i64",
+                                listOf(
+                                    "call",
+                                    "rt_media_hw_probe",
+                                    listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_cli_envp")), 0L)
+                                )
+                            )
+                        ),
+                        listOf("store-rel", "i64", "p", 0L, "v"),
+                        listOf("ret", "v")
+                    )
+                )
+            ),
+            listOf(
+                "aarch64",
+                listOf(
+                    "let*",
+                    listOf(
+                        listOf("p", "ptr", listOf("i64->ptr", listOf("sym-addr", "rt_media_hw_flags"))),
+                        listOf("f", "i64", listOf("load-acq", "i64", "p", 0L))
+                    ),
+                    listOf("if", listOf("!=", "f", 0L), listOf("ret", "f")),
+                    listOf(
+                        "let*",
+                        listOf(
+                            listOf(
+                                "envp",
+                                "i64",
+                                listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_cli_envp")), 0L)
+                            ),
+                            listOf("v", "i64", 1L)
+                        ),
+                        listOf(
+                            "if",
+                            listOf("!=", "envp", 0L),
+                            listOf("set!", "v", listOf("call", "rt_media_hw_probe", "envp")),
+                            listOf(
+                                "let*",
+                                listOf(
+                                    listOf(
+                                        "p_no",
+                                        "i64",
+                                        listOf(
+                                            "call-ext-raw",
+                                            "getenv",
+                                            0L,
+                                            listOf("+", listOf("val->i64", listOf("data", "rt_d_w1f_no_hw_media")), 14L)
+                                        )
+                                    ),
+                                    listOf(
+                                        "dis",
+                                        "i64",
+                                        listOf(
+                                            "if",
+                                            listOf(
+                                                "and",
+                                                listOf("!=", "p_no", 0L),
+                                                listOf("==", listOf("zext", "i64", listOf("load", "i8", listOf("i64->ptr", "p_no"), 0L)), 49L),
+                                                listOf("==", listOf("zext", "i64", listOf("load", "i8", listOf("i64->ptr", "p_no"), 1L)), 0L)
+                                            ),
+                                            1L,
+                                            0L
+                                        )
+                                    )
+                                ),
+                                listOf(
+                                    "if",
+                                    listOf("==", "dis", 0L),
+                                    listOf(
+                                        "let",
+                                        listOf(listOf("hw", "i64", listOf("call-ext-raw", "getauxval", 0L, 16L))),
+                                        listOf(
+                                            "if",
+                                            listOf("or", listOf("==", "hw", 0L), listOf("!=", listOf("and", "hw", 2L), 0L)),
+                                            listOf("set!", "v", listOf("if", listOf("!=", listOf("and", "hw", 16L), 0L), 7L, 5L))
+                                        )
+                                    )
+                                )
+                            )
+                        ),
                         listOf("store-rel", "i64", "p", 0L, "v"),
                         listOf("ret", "v")
                     )
