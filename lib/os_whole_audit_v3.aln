@@ -231,13 +231,17 @@
          (or (fx< d 33) (fx> d 48))
          (or (fx< d 64) (fx> d 99))))
 
-  ;; Every LISTEN grant row (zones pmin pmax conns) must stay within bind-zone bz (1 LOOPBACK-only, 2 LOOPBACK|LAN,
-  ;; never PUBLIC bit 4), carry valid ports/conns, and at least one grant must authorize the declared bind-zone.
+  ;; Every LISTEN grant row (zones pmin pmax conns schemes tls meta flags redir flow) must stay within bind-zone bz
+  ;; (1 LOOPBACK-only, 2 LOOPBACK|LAN, never PUBLIC bit 4), carry valid ports/conns, and use plain TCP with zero meta/flags/redir/flow.
   (def- listen-row-ok-p ((r (list i64)) (bz i64)) -> bool
-    (let ((z (nth-i r 0)) (pmin (nth-i r 1)) (pmax (nth-i r 2)) (conns (nth-i r 3)))
-      (and (fx>= z 1) (fx= (fxand z 4) 0)
+    (let ((z (nth-i r 0)) (pmin (nth-i r 1)) (pmax (nth-i r 2)) (conns (nth-i r 3))
+          (sch (nth-i r 4)) (tls (nth-i r 5)) (meta (nth-i r 6)) (flg (nth-i r 7))
+          (red (nth-i r 8)) (flw (nth-i r 9)))
+      (and (fx= (len r) 10)
+           (fx>= z 1) (fx= (fxand z 4) 0)
            (if (fx= bz 1) (fx= z 1) (fx= (fxand z -4) 0))
-           (in-p pmin 1 65535) (in-p pmax pmin 65535) (in-p conns 1 65535))))
+           (in-p pmin 1 65535) (in-p pmax pmin 65535) (in-p conns 1 65535)
+           (fx= sch 16) (fx= tls 0) (fx= meta 0) (fx= flg 0) (fx= red 0) (fx= flw 0))))
 
   (def- listen-rows-check ((rs (list (list i64))) (bz i64) (covered bool)) -> bool
     (cond
@@ -247,46 +251,55 @@
                 (cov (or covered (if (fx= bz 1) (fx= (fxand z 1) 1) (fx= (fxand z 2) 2)))))
            (listen-rows-check (cdr rs) bz cov)))))
 
-  ;; Pass 2 step 2: tcp-srv-cap (ERR_WOS_V3_TCP_SRV).
+  ;; Pass 2 step 2: tcp-srv-cap (ERR_WOS_V3_TCP_SRV); positive NET-LISTEN requires grants while FORBID checks ceilings too.
   (def- pass2-step2-tcpsrv ((rows (list (list i64))) (decl (map i64 bool)) (app-m (map i64 V3AppInfo))
-                            (held (map i64 i64)) (seen (map i64 bool)) (acc (list V3Finding))) -> (list V3Finding)
+                            (held-g (map i64 i64)) (held-f (map i64 i64)) (seen (map i64 bool))
+                            (acc (list V3Finding))) -> (list V3Finding)
     (if (null rows) (reverse acc)
       (let* ((r (car rows)) (d (nth-i r 0)) (fm (nth-i r 1)) (bz (nth-i r 2))
              (ml (nth-i r 3)) (mb (nth-i r 4))
-             (hv (get-or held d 0))
+             (hg (get-or held-g d 0))
+             (hf (get-or held-f d 0))
              (ai (get-or app-m d (make-v3appinfo 0 0 nil nil nil nil))))
         (cond
           ((not (has decl d))
-           (pass2-step2-tcpsrv (cdr rows) decl app-m held seen
+           (pass2-step2-tcpsrv (cdr rows) decl app-m held-g held-f seen
              (cons (make-v3finding d 2 "ERR_WOS_V3_TCP_SRV" "tcp-srv-cap targets undeclared dom") acc)))
           ((has seen d)
-           (pass2-step2-tcpsrv (cdr rows) decl app-m held seen
+           (pass2-step2-tcpsrv (cdr rows) decl app-m held-g held-f seen
              (cons (make-v3finding d 2 "ERR_WOS_V3_TCP_SRV" "duplicate tcp-srv-cap for dom") acc)))
           ((not (v3-nonpriv-dom-p d))
-           (pass2-step2-tcpsrv (cdr rows) decl app-m held (put seen d t)
+           (pass2-step2-tcpsrv (cdr rows) decl app-m held-g held-f (put seen d t)
              (cons (make-v3finding d 2 "ERR_WOS_V3_TCP_SRV" "tcp-srv-cap dom forbidden (Vault, HW-HAL driver, or TC-STORE)") acc)))
           ((not (and (in-p fm 1 3) (or (fx= bz 1) (fx= bz 2)) (in-p ml 1 8) (in-p mb 1 32)))
-           (pass2-step2-tcpsrv (cdr rows) decl app-m held (put seen d t)
+           (pass2-step2-tcpsrv (cdr rows) decl app-m held-g held-f (put seen d t)
              (cons (make-v3finding d 2 "ERR_WOS_V3_TCP_SRV" "tcp-srv-cap family-mask/bind-zone/max-listeners/max-backlog out of range") acc)))
-          ((not (fx= (fxand hv (wc/WC-HELD-NET-LISTEN)) (wc/WC-HELD-NET-LISTEN)))
-           (pass2-step2-tcpsrv (cdr rows) decl app-m held (put seen d t)
+          ((not (fx= (fxand hg (wc/WC-HELD-NET-LISTEN)) (wc/WC-HELD-NET-LISTEN)))
+           (pass2-step2-tcpsrv (cdr rows) decl app-m held-g held-f (put seen d t)
              (cons (make-v3finding d 2 "ERR_WOS_V3_TCP_SRV" "tcp-srv-cap domain lacks NET-LISTEN capability") acc)))
           ((not (listen-rows-check (v3appinfo-listen-rows ai) bz nil))
-           (pass2-step2-tcpsrv (cdr rows) decl app-m held (put seen d t)
-             (cons (make-v3finding d 2 "ERR_WOS_V3_TCP_SRV" "tcp-srv-cap LISTEN grant violates bind-zone, PUBLIC prohibition, or port/conn bounds") acc)))
-          ((not (fx= (fxand hv (wc/WC-HELD-V3-TCP-SRV-FORBID)) 0))
-           (pass2-step2-tcpsrv (cdr rows) decl app-m held (put seen d t)
+           (pass2-step2-tcpsrv (cdr rows) decl app-m held-g held-f (put seen d t)
+             (cons (make-v3finding d 2 "ERR_WOS_V3_TCP_SRV" "tcp-srv-cap LISTEN grant violates bind-zone, PUBLIC prohibition, TCP-only/zero-meta/flags, or port/conn bounds") acc)))
+          ((not (fx= (fxand hf (wc/WC-HELD-V3-TCP-SRV-FORBID)) 0))
+           (pass2-step2-tcpsrv (cdr rows) decl app-m held-g held-f (put seen d t)
              (cons (make-v3finding d 2 "ERR_WOS_V3_TCP_SRV" "tcp-srv-cap domain holds forbidden V3 authority (WC-HELD-V3-TCP-SRV-FORBID)") acc)))
-          (t (pass2-step2-tcpsrv (cdr rows) decl app-m held (put seen d t) acc))))))
+          (t (pass2-step2-tcpsrv (cdr rows) decl app-m held-g held-f (put seen d t) acc))))))
 
-  ;; Pass 2 step 3: vault-v2 (ERR_WOS_V3_VAULT_SYNC).
+  ;; Pass 2 step 3: vault-v2 (ERR_WOS_V3_VAULT_SYNC); transit prerequisite uses grants while FORBID checks ceilings too.
   (def- pass2-step3-vaultv2 ((v2sp v2/V2Spec) (v3sp V3Spec) (decl (map i64 bool))
-                             (app-m (map i64 V3AppInfo)) (held (map i64 i64))) -> (list V3Finding)
+                             (app-m (map i64 V3AppInfo)) (held-g (map i64 i64))
+                             (held-f (map i64 i64))) -> (list V3Finding)
     (let* ((vp (v2/v2spec-vlt-prof v2sp))
            (has-vlt (nth-i vp 0))
            (vlt2 (v3spec-vault-v2 v3sp))
-           (en (nth-i vlt2 0)) (hw-req (nth-i vlt2 1)) (sync-en (nth-i vlt2 2)) (tdom (nth-i vlt2 3))
-           (h18 (get-or held 18 0)) (h19 (get-or held 19 0)) (ht (get-or held tdom 0))
+           (en (nth-i vlt2 0))
+           (hw-req (nth-i vlt2 1))
+           (sync-en (nth-i vlt2 2))
+           (tdom (nth-i vlt2 3))
+           (h18 (get-or held-f 18 0))
+           (h19 (get-or held-f 19 0))
+           (ht-g (get-or held-g tdom 0))
+           (ht-f (get-or held-f tdom 0))
            (t-ai (get-or app-m tdom (make-v3appinfo 0 0 nil nil nil nil)))
            (f0 (if (and (or (fx= en 0) (fx= en 1)) (or (fx= hw-req 0) (fx= hw-req 1))
                         (or (fx= sync-en 0) (fx= sync-en 1)))
@@ -303,19 +316,20 @@
            (f4 (if (and (fx= sync-en 0) (not (fx= tdom 0)))
                  (list (make-v3finding tdom 3 "ERR_WOS_V3_VAULT_SYNC" "vault-v2.transit-dom must be 0 when sync-enabled=0"))
                  nil))
-           (f5 (if (not (fx= sync-en 1)) nil
-                 (cond
-                   ((not (fx= (fxand h18 (wc/WC-HELD-V3-VLT-SYNC-FORBID)) 0))
-                    (list (make-v3finding 18 3 "ERR_WOS_V3_VAULT_SYNC" "dom 18 vaultd violates WC-HELD-V3-VLT-SYNC-FORBID")))
-                   ((or (not (has decl tdom)) (fx= tdom 18) (fx= tdom 19) (in-p tdom 64 99))
-                    (list (make-v3finding tdom 3 "ERR_WOS_V3_VAULT_SYNC" "vault-v2 transit-dom undeclared or in forbidden {18,19} U [64..99]")))
-                   ((fx= (fxand ht (fxor (wc/WC-HELD-NET-ENDPOINT) (wc/WC-HELD-WL-RADIO))) 0)
-                    (list (make-v3finding tdom 3 "ERR_WOS_V3_VAULT_SYNC" "vault-v2 transit-dom lacks NET-ENDPOINT or WL-RADIO")))
-                   ((not (fx= (fxand ht (fxor (wc/WC-HELD-MASK-V3-ALL-VLT) (wc/WC-HELD-UI-STORE-APP))) 0))
-                    (list (make-v3finding tdom 3 "ERR_WOS_V3_VAULT_SYNC" "vault-v2 transit-dom holds Vault or Store authority")))
-                   ((v3appinfo-has-space4 t-ai)
-                    (list (make-v3finding tdom 3 "ERR_WOS_V3_VAULT_SYNC" "vault-v2 transit-dom holds Space-4 fscap")))
-                   (t nil)))))
+           (f5
+             (cond
+               ((not (fx= sync-en 1)) nil)
+               ((not (fx= (fxand h18 (wc/WC-HELD-V3-VLT-SYNC-FORBID)) 0))
+                (list (make-v3finding 18 3 "ERR_WOS_V3_VAULT_SYNC" "dom 18 vaultd violates WC-HELD-V3-VLT-SYNC-FORBID")))
+               ((or (not (has decl tdom)) (fx= tdom 18) (fx= tdom 19) (in-p tdom 64 99))
+                (list (make-v3finding tdom 3 "ERR_WOS_V3_VAULT_SYNC" "vault-v2 transit-dom undeclared or in forbidden {18,19} U [64..99]")))
+               ((fx= (fxand ht-g (fxor (wc/WC-HELD-NET-ENDPOINT) (wc/WC-HELD-WL-RADIO))) 0)
+                (list (make-v3finding tdom 3 "ERR_WOS_V3_VAULT_SYNC" "vault-v2 transit-dom lacks NET-ENDPOINT or WL-RADIO")))
+               ((not (fx= (fxand ht-f (fxor (wc/WC-HELD-MASK-V3-ALL-VLT) (wc/WC-HELD-UI-STORE-APP))) 0))
+                (list (make-v3finding tdom 3 "ERR_WOS_V3_VAULT_SYNC" "vault-v2 transit-dom holds Vault or Store authority")))
+               ((v3appinfo-has-space4 t-ai)
+                (list (make-v3finding tdom 3 "ERR_WOS_V3_VAULT_SYNC" "vault-v2 transit-dom holds Space-4 fscap/fsceil")))
+               (t nil))))
       (append f0 f1 f2 f3 f4 f5)))
 
   ;; Pass 2 step 4: ui-v2.clipboard-doms (ERR_WOS_V3_CLIPBOARD).
@@ -414,25 +428,27 @@
         (t nil))))
 
   ;; Run the full two-pass AOSW3 audit with fixed Pass-2 error precedence (steps 1..7).
-  (def v3-audit-inventory ((decl (map i64 bool)) (v1-held (map i64 i64)) (apps (list V3AppInfo))
-                           (v2sp v2/V2Spec) (v3sp V3Spec)) -> (list V3Finding)
-    (let* ((held3 (derive-held-v3 v1-held v2sp v3sp))
+  ;; Positive capability prerequisites use grant-only held-g; negative FORBID/media checks use ceiling-inclusive held-f.
+  (def v3-audit-inventory ((decl (map i64 bool)) (v1-held (map i64 i64)) (v1-ceil-held (map i64 i64))
+                           (apps (list V3AppInfo)) (v2sp v2/V2Spec) (v3sp V3Spec)) -> (list V3Finding)
+    (let* ((held-g (derive-held-v3 v1-held v2sp v3sp))
+           (held-f (derive-held-v3 v1-ceil-held v2sp v3sp))
            (app-m (index-apps apps (map)))
            (v2-cap-m (cap-dom-map (v2/v2spec-vlt-caps v2sp) (cap-dom-map (v2/v2spec-wl-caps v2sp) (map))))
            (s1 (pass2-step1-ipv6 v3sp)))
       (if (not (null s1)) s1
-        (let ((s2 (pass2-step2-tcpsrv (v3spec-tcp-srvs v3sp) decl app-m held3 (map) nil)))
+        (let ((s2 (pass2-step2-tcpsrv (v3spec-tcp-srvs v3sp) decl app-m held-g held-f (map) nil)))
           (if (not (null s2)) s2
-            (let ((s3 (pass2-step3-vaultv2 v2sp v3sp decl app-m held3)))
+            (let ((s3 (pass2-step3-vaultv2 v2sp v3sp decl app-m held-g held-f)))
               (if (not (null s3)) s3
-                (let ((s4 (pass2-step4-clip (v3spec-clip-doms v3sp) decl held3 (map) nil)))
+                (let ((s4 (pass2-step4-clip (v3spec-clip-doms v3sp) decl held-f (map) nil)))
                   (if (not (null s4)) s4
-                    (let* ((p5 (pass2-step5-store-list (v3spec-store-doms v3sp) app-m held3 v2-cap-m (map) nil))
+                    (let* ((p5 (pass2-step5-store-list (v3spec-store-doms v3sp) app-m held-f v2-cap-m (map) nil))
                            (s5 (append (cdr p5) (pass2-step5-store-omissions apps (car p5) nil))))
                       (if (not (null s5)) s5
                         (let ((s6 (pass2-step6-anchor v3sp)))
                           (if (not (null s6)) s6
-                            (pass2-step7-media v3sp apps held3))))))))))))))
+                            (pass2-step7-media v3sp apps held-f))))))))))))))
 
   ;; Canonical sorting & serialization for aosw3_digest (Section 6.1 exact format).
   (def- srv-insert ((r (list i64)) (xs (list (list i64)))) -> (list (list i64))
@@ -486,28 +502,37 @@
   (def v3-tcp-srv-doms-lean ((sp V3Spec)) -> str
     (cat "[" (srv-doms-csv (sort-srvs (v3spec-tcp-srvs sp) nil)) "]"))
 
-  ;; Lean conjuncts verifying every declared tcp-srv-cap row clears Root 35 BIND (op=1).
+  ;; Format one Root 35 BIND (op=1) Lean term for a specific requested address-family bit rfb (1=IPv4, 2=IPv6).
+  (def- srv-cert-term ((v6-en i64) (d i64) (fm i64) (rfb i64) (bz i64) (ml i64)) -> str
+    (cat "os_whole_access_os_wc_tcp_srv_op_ok_typed 1 " (str v6-en) " " (str d)
+         " 16777232 1 " (str fm) " " (str rfb) " " (str bz) " 0 0 " (str ml) " 0 0 0 0 = true"))
+
+  ;; Lean conjuncts verifying every declared tcp-srv-cap row clears Root 35 BIND (op=1) for every enabled family bit.
   (def- srv-cert-conj ((v6-en i64) (rs (list (list i64)))) -> str
     (if (null rs) "True"
-      (let* ((r (car rs)) (d (nth-i r 0)) (fm (nth-i r 1)) (bz (nth-i r 2))
-             (rfb (if (not (fx= (fxand fm 1) 0)) 1 2))
+      (let* ((r (car rs)) (d (nth-i r 0)) (fm (nth-i r 1)) (bz (nth-i r 2)) (ml (nth-i r 3))
              (rest (srv-cert-conj v6-en (cdr rs)))
-             (term (cat "os_whole_access_os_wc_tcp_srv_op_ok_typed 1 " (str v6-en) " " (str d)
-                        " 16777232 1 " (str fm) " " (str rfb) " " (str bz) " 0 0 "
-                        (str (nth-i r 3)) " 0 0 0 0 = true")))
+             (term (cond
+                     ((fx= fm 3) (cat (srv-cert-term v6-en d fm 1 bz ml) " /\\\n    " (srv-cert-term v6-en d fm 2 bz ml)))
+                     ((not (fx= (fxand fm 1) 0)) (srv-cert-term v6-en d fm 1 bz ml))
+                     (t (srv-cert-term v6-en d fm 2 bz ml)))))
         (if (equal rest "True") term (cat term " /\\\n    " rest)))))
 
   ;; Emit deterministic Lean 4 V3 theorems for a manifest-mode AOSW3 certificate using the whole-manifest aosw3_digest.
+  ;; Fails closed on non-hex digests or out-of-range anchor modes so callers cannot inject raw Lean tokens.
   (def v3-manifest-cert-thms ((whole-dig3 str) (sp V3Spec)) -> str
     (let* ((am (v3spec-anchor-mode sp))
            (ad (v3spec-anchor-digest sp))
            (v6-en (nth-i (v3spec-ipv6 sp) 0))
            (srvs (sort-srvs (v3spec-tcp-srvs sp) nil)))
-      (cat "def aosw3Digest : String := \"" whole-dig3 "\"\n"
-           "def aosw3AnchorMode : Int := " (str am) "\n"
-           "def aosw3AnchorDigest : String := \"" ad "\"\n\n"
-           "theorem wos_v3_digest_and_anchor_pinned :\n"
-           "    aosw3Digest = \"" whole-dig3 "\" /\\ aosw3AnchorMode = " (str am)
-           " /\\ aosw3AnchorDigest.length = " (str (len ad)) " := by\n  decide\n\n"
-           "theorem wos_v3_tcp_srv_policy_sound :\n    " (srv-cert-conj v6-en srvs) " := by\n  decide\n\n")))
-)
+      (if (or (not (nonzero-hex64-p whole-dig3))
+              (not (in-p am 0 2))
+              (and (not (equal ad "")) (not (nonzero-hex64-p ad))))
+        (error "ERR_WOS_CERT: non-canonical AOSW3 digest or anchor mode refused before Lean emission")
+        (cat "def aosw3Digest : String := \"" whole-dig3 "\"\n"
+             "def aosw3AnchorMode : Int := " (str am) "\n"
+             "def aosw3AnchorDigest : String := \"" ad "\"\n\n"
+             "theorem wos_v3_digest_and_anchor_pinned :\n"
+             "    aosw3Digest = \"" whole-dig3 "\" /\\ aosw3AnchorMode = " (str am)
+             " /\\ aosw3AnchorDigest = \"" ad "\" /\\ aosw3AnchorDigest.length = " (str (len ad)) " := by\n  decide\n\n"
+             "theorem wos_v3_tcp_srv_policy_sound :\n    " (srv-cert-conj v6-en srvs) " := by\n  decide\n\n")))))
