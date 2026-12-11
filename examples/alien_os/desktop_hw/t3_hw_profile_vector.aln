@@ -66,14 +66,14 @@
   (def T3-HW-MAX-INPUT-LAG-MS () -> i64 (ui/UI-MAX-INPUT-LAG-MS))
   ;; Derived UI-SCENE-RING depth for the T3-HW refresh rate.
   (def T3-HW-SCENE-RING-DEPTH () -> i64 (prof/os-ui-prof-ring-depth (T3-HW-REFRESH-HZ)))
-  ;; Canonical AOSD1 wire length in bytes for the 7-row T3-HW profile.
-  (def T3-HW-AOSD1-WIRE-LEN () -> i64 882)
-  ;; Pinned SHA-256 hex digest of the canonical Appendix B.5 T3-HW AOSD1 wire bytes.
+  ;; Canonical AOSD1 wire length in bytes for the 8-row T3-HW profile (with dom=4 AlienTerm).
+  (def T3-HW-AOSD1-WIRE-LEN () -> i64 993)
+  ;; Pinned SHA-256 hex digest of the canonical Appendix B.5 8-row T3-HW AOSD1 wire bytes.
   (def T3-HW-AOSD1-SHA256-PIN () -> str
-    "e944e1c5c5208aaecfea67adf203f7dbba2371d6d95c12fcdc7460f4743b93ec")
-  ;; Pinned 57-byte AOSD1 header hex for Appendix B.5 T3-HW (sak_chord=2, privacy_led_class=1).
+    "efcca1e9d2bfad7a680396050ed6674af732fe8db15ad8ae52a3abb9a0639a62")
+  ;; Pinned 57-byte AOSD1 header hex for Appendix B.5 8-row T3-HW (sak_chord=2, privacy_led_class=1, n_rows=8).
   (def T3-HW-AOSD1-HEADER-HEX () -> str
-    "414f5344310100000520032800900188130000e8030000c0d40100b80b0000b80b0000e803000060ea0000e0930400f401000002011b060700")
+    "414f5344310100000520032800900188130000e8030000c0d40100b80b0000b80b0000e803000060ea0000e0930400f401000002011b060800")
   ;; Live KVM VirtIO-GPU 2D scanout width in pixels.
   (def T3-HW-VIRTIO-W () -> i64 320)
   ;; Live KVM VirtIO-GPU 2D scanout height in pixels.
