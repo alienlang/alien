@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 23 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 33 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -439,6 +439,176 @@ def xa_dwa_cs_mark(evs, p, acc):
         return xa_dwc_rev_onto(cons(cons(p, xa_dwc_pk(4, 21, 0)), acc), evs)
     else:
         return xa_dwa_cs_mark(tail(evs), p, cons(head(evs), acc))
+
+# Scan AArch64 `[off + p, off + fnlen)` for the C-ABI trampoline prologue `sub sp, sp, #frame_sz` (`frame_sz >= 416`)
+# followed by sequential `stp`/`str` saves of x29, x30, x19..x28 and d8..d15. Returns `#(p frame-sz saves)` or nil.
+def xa_dwa_ffi_find_pro(s, off, fnlen, p):
+    if (al_wrap((p + 44)) > fnlen):
+        return None
+    else:
+        w = xa_dwa_word(s, al_wrap((off + p)))
+        if al_num_eq((w & 4286579711), 3506439167):
+            fsz = xa_dwa_addsub_imm(w)
+            if ((fsz >= 416) and al_num_eq((fsz & 15), 0)):
+                sv = xa_dwa_ffi_scan_saves(s, off, fnlen, al_wrap((p + 4)), fsz, 0, 0, None)
+                if (not (sv is None)):
+                    return [p, fsz, sv]
+                else:
+                    return xa_dwa_ffi_find_pro(s, off, fnlen, al_wrap((p + 4)))
+            else:
+                return xa_dwa_ffi_find_pro(s, off, fnlen, al_wrap((p + 4)))
+        else:
+            return xa_dwa_ffi_find_pro(s, off, fnlen, al_wrap((p + 4)))
+
+# True when `r` is a C callee-saved AArch64 GPR (`x19..x28`, `x29`, `x30`).
+def xa_dwa_ffi_gpr_p(r):
+    return (al_bool((r >= 19)) and al_bool((r <= 30)))
+
+# True when `r` is a C callee-saved AArch64 FPR (`d8..d15`).
+def xa_dwa_ffi_fpr_p(r):
+    return (al_bool((r >= 8)) and al_bool((r <= 15)))
+
+# Collect sequential 64-bit `stp`/`str` saves of C callee-saved regs (`x19..x30`, `d8..d15`) into `[sp, #off]`.
+# Returns ascending `(after-off . (dwreg . cfa-slot))` list once all 12 GPRs and 8 FPRs are seen, else nil.
+def xa_dwa_ffi_scan_saves(s, off, fnlen, p, fsz, gmask, fmask, acc):
+    if (al_num_eq(gmask, 4095) and al_num_eq(fmask, 255)):
+        return reverse(acc)
+    elif (al_wrap((p + 4)) >= fnlen):
+        return None
+    else:
+        w = xa_dwa_word(s, al_wrap((off + p)))
+        hi = (w & 4290773984)
+        rt = (w & 31)
+        rt2 = ((w >> 10) & 31)
+        p1 = al_wrap((p + 4))
+        if (al_num_eq(hi, 2835350496) and
+            al_truthy(xa_dwa_ffi_gpr_p(rt)) and
+            al_truthy(xa_dwa_ffi_gpr_p(rt2))):
+            so = al_wrap((8 * xa_dwa_sext(((w >> 15) & 127), 7)))
+            s1 = al_wrap((fsz - so))
+            s2 = al_wrap((fsz - al_wrap((so + 8))))
+            if ((s2 > 0) and al_num_eq((s1 & 7), 0)):
+                return xa_dwa_ffi_scan_saves(s, off, fnlen, p1, fsz, (gmask | (al_wrap((1 << (al_wrap((rt - 19)) & 63))) | al_wrap((1 << (al_wrap((rt2 - 19)) & 63))))), fmask, cons(cons(p1, cons(rt2, s2)), cons(cons(p1, cons(rt, s1)), acc)))
+            else:
+                return None
+        elif (al_num_eq(hi, 1828717536) and
+            al_truthy(xa_dwa_ffi_fpr_p(rt)) and
+            al_truthy(xa_dwa_ffi_fpr_p(rt2))):
+            so = al_wrap((8 * xa_dwa_sext(((w >> 15) & 127), 7)))
+            s1 = al_wrap((fsz - so))
+            s2 = al_wrap((fsz - al_wrap((so + 8))))
+            if ((s2 > 0) and al_num_eq((s1 & 7), 0)):
+                return xa_dwa_ffi_scan_saves(s, off, fnlen, p1, fsz, gmask, (fmask | (al_wrap((1 << (al_wrap((rt - 8)) & 63))) | al_wrap((1 << (al_wrap((rt2 - 8)) & 63))))), cons(cons(p1, cons(al_wrap((64 + rt2)), s2)), cons(cons(p1, cons(al_wrap((64 + rt)), s1)), acc)))
+            else:
+                return None
+        elif (al_num_eq(hi, 4177527776) and al_truthy(xa_dwa_ffi_gpr_p(rt))):
+            slot = al_wrap((fsz - al_wrap((8 * ((w >> 10) & 4095)))))
+            if ((slot > 0) and al_num_eq((slot & 7), 0)):
+                return xa_dwa_ffi_scan_saves(s, off, fnlen, p1, fsz, (gmask | al_wrap((1 << (al_wrap((rt - 19)) & 63)))), fmask, cons(cons(p1, cons(rt, slot)), acc))
+            else:
+                return None
+        elif (al_num_eq(hi, 4244636640) and al_truthy(xa_dwa_ffi_fpr_p(rt))):
+            slot = al_wrap((fsz - al_wrap((8 * ((w >> 10) & 4095)))))
+            if ((slot > 0) and al_num_eq((slot & 7), 0)):
+                return xa_dwa_ffi_scan_saves(s, off, fnlen, p1, fsz, gmask, (fmask | al_wrap((1 << (al_wrap((rt - 8)) & 63)))), cons(cons(p1, cons(al_wrap((64 + rt)), slot)), acc))
+            else:
+                return None
+        else:
+            return None
+
+# Scan backward from `p` (just before `add sp, sp, #fsz; ret`) for sequential `ldp`/`ldr` restores from `[sp, #off]`.
+# Returns ascending `(after-off . dwreg)` list or nil.
+def xa_dwa_ffi_scan_loads(s, off, p, acc):
+    if (p < 0):
+        return acc
+    else:
+        w = xa_dwa_word(s, al_wrap((off + p)))
+        hi = (w & 4290773984)
+        rt = (w & 31)
+        rt2 = ((w >> 10) & 31)
+        p1 = al_wrap((p + 4))
+        if (al_num_eq(hi, 2839544800) and
+            al_truthy(xa_dwa_ffi_gpr_p(rt)) and
+            al_truthy(xa_dwa_ffi_gpr_p(rt2))):
+            return xa_dwa_ffi_scan_loads(s, off, al_wrap((p - 4)), cons(cons(p1, rt), cons(cons(p1, rt2), acc)))
+        elif (al_num_eq(hi, 1832911840) and
+            al_truthy(xa_dwa_ffi_fpr_p(rt)) and
+            al_truthy(xa_dwa_ffi_fpr_p(rt2))):
+            return xa_dwa_ffi_scan_loads(s, off, al_wrap((p - 4)), cons(cons(p1, al_wrap((64 + rt))), cons(cons(p1, al_wrap((64 + rt2))), acc)))
+        elif (al_num_eq(hi, 4181722080) and al_truthy(xa_dwa_ffi_gpr_p(rt))):
+            return xa_dwa_ffi_scan_loads(s, off, al_wrap((p - 4)), cons(cons(p1, rt), acc))
+        elif (al_num_eq(hi, 4248830944) and al_truthy(xa_dwa_ffi_fpr_p(rt))):
+            return xa_dwa_ffi_scan_loads(s, off, al_wrap((p - 4)), cons(cons(p1, al_wrap((64 + rt))), acc))
+        else:
+            return acc
+
+# Emit `DW_CFA_offset` (reg < 64) or `DW_CFA_offset_extended` (reg >= 64) onto reversed `ops`.
+def xa_dwa_ffi_emit_off(r, slot, ops):
+    f = al_wrap((slot // 8))
+    if (r < 64):
+        return xa_dwc_uleb(f, cons((128 | r), ops))
+    else:
+        return xa_dwc_uleb(f, xa_dwc_uleb(r, cons(5, ops)))
+
+# Emit `DW_CFA_restore` (reg < 64) or `DW_CFA_restore_extended` (reg >= 64) onto reversed `ops`.
+def xa_dwa_ffi_emit_res(r, ops):
+    if (r < 64):
+        return cons((192 | r), ops)
+    else:
+        return xa_dwc_uleb(r, cons(6, ops))
+
+# Emit save rows `(off . (dwreg . slot))` onto `(loc . ops)`.
+def xa_dwa_ffi_emit_saves(saves, loc, ops):
+    if (saves is None):
+        return cons(loc, ops)
+    else:
+        sv = head(saves)
+        p = head(sv)
+        ops1 = xa_dwa_ffi_emit_off(head(tail(sv)), tail(tail(sv)), xa_dwc_emit_advance((al_wrap((p - loc)) >> 2), ops))
+        return xa_dwa_ffi_emit_saves(tail(saves), p, ops1)
+
+# Emit restore rows `(off . dwreg)` onto `(loc . ops)`.
+def xa_dwa_ffi_emit_loads(loads, loc, ops):
+    if (loads is None):
+        return cons(loc, ops)
+    else:
+        ld = head(loads)
+        p = head(ld)
+        ops1 = xa_dwa_ffi_emit_res(tail(ld), xa_dwc_emit_advance((al_wrap((p - loc)) >> 2), ops))
+        return xa_dwa_ffi_emit_loads(tail(loads), p, ops1)
+
+# Reversed CFI instructions for an AArch64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
+def xa_dwa_ffi_fn_ops(s, off, fnlen):
+    if ((fnlen < 96) or (not al_num_eq((fnlen & 3), 0))):
+        return None
+    else:
+        pro = xa_dwa_ffi_find_pro(s, off, fnlen, 0)
+        if (pro is None):
+            return None
+        else:
+            p0 = al_at(pro, 0)
+            fsz = al_at(pro, 1)
+            saves = al_at(pro, 2)
+            add_p = al_wrap((fnlen - 8))
+            w_add = xa_dwa_word(s, al_wrap((off + add_p)))
+            w_ret = xa_dwa_word(s, al_wrap((off + al_wrap((fnlen - 4)))))
+            epi_ok = (
+                al_bool(al_num_eq(w_ret, 3596551104)) and
+                (
+                    al_bool(al_num_eq((w_add & 4286579711), 2432697343)) and
+                    al_bool(al_num_eq(xa_dwa_addsub_imm(w_add), fsz))
+                )
+            )
+            loads = (xa_dwa_ffi_scan_loads(s, off, al_wrap((add_p - 4)), None) if al_truthy(epi_ok) else None)
+            if (loads is None):
+                return None
+            else:
+                p1 = al_wrap((p0 + 4))
+                o0 = xa_dwc_uleb(fsz, cons(14, xa_dwc_emit_advance((p1 >> 2), None)))
+                r1 = xa_dwa_ffi_emit_saves(saves, p1, o0)
+                r2 = xa_dwa_ffi_emit_loads(loads, head(r1), tail(r1))
+                p_end = al_wrap((add_p + 4))
+                return xa_dwc_uleb(0, cons(14, xa_dwc_emit_advance((al_wrap((p_end - head(r2))) >> 2), tail(r2))))
 
 # Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
 # flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes dbg-ctx)` instead, matching the x86-64 finisher's shape.

@@ -1488,7 +1488,8 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_sys_fd_write_ptr") or
             al_equal(nm, "rt_b_strbuf_push_backref") or
             al_equal(nm, "rt_b_secret_slot_hmac_into") or
-            al_equal(nm, "rt_b_secret_slot_hkdf_iv12")):
+            al_equal(nm, "rt_b_secret_slot_hkdf_iv12") or
+            al_equal(nm, "rt_b_secret_slot_slice")):
             return 3
         elif (al_equal(nm, "rt_b_string_ref") or
             al_equal(nm, "rt_b_string_join") or
@@ -1501,6 +1502,7 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_slice_eq") or
             al_equal(nm, "rt_b_secret_slot_aes128_ecb") or
             al_equal(nm, "rt_b_secret_slot_ct_eq") or
+            al_equal(nm, "rt_b_secret_slot_concat") or
             al_truthy(xav_str_starts_with_p(nm, "rt_b_strbuf_push_"))):
             return 2
         elif (al_equal(nm, "rt_b_symbolp") or
@@ -1531,6 +1533,7 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_secret_slot_from_bytes") or
             al_equal(nm, "rt_b_secret_slot_random") or
             al_equal(nm, "rt_b_secret_slot_len") or
+            al_equal(nm, "rt_b_secret_slot_live_p") or
             al_equal(nm, "rt_b_secret_slot_wipe") or
             al_equal(nm, "rt_b_strbuf_len") or
             al_equal(nm, "rt_b_strbuf_to_str") or
