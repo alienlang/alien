@@ -409,7 +409,7 @@ xa_be_x64_peephole_sv_ex(IrList, Fr, HasJtblP, HasFpGetP, CmodIn, CmodOut, ColdF
             P3 = xa_be_x64_post_lv_br_clean(P2o, Ref0, ColdFirst, xa_be_x64_fr_counted_p(Fr)),
             P3h = xa_be_x64_steady_peep(P3, Fr, HasFpGetP, CallArityM, SafeSlotMin, CmodOut),
             P4 = xa_be_x64_dead_mv_clear(P3h, Fr, SvM),
-            P4x = xa_be_x64_xs_peep(P4, Fr, HasFpGetP, SafeSlotMin),
+            P4x = xa_be_x64_fwd_imm_ovf_stores(xa_be_x64_xs_peep(P4, Fr, HasFpGetP, SafeSlotMin), SafeSlotMin),
             xa_be_x64_dead_slot_stores(P4x, Fr, SafeSlotMin, HasFpGetP)
     end.
 
@@ -1121,31 +1121,33 @@ xa_be_x64_rcs_patch_hdr(Xs, OldHdr, NewHdr, Acc) ->
 %% explicit `mv-ret-p` keeping `rdx`/`rcx`/`r8` live at `ret` for `raw-mv` and multi-return `no-tc` functions) to remap
 %% callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs header tag),
 %% and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
-xa_be_x64_remap_callee_saved_ex(Ir, Fr, CloSelfVids, HasFpGetP, CallArityM, MvRetP) ->
-    case ((Ir =:= nil orelse Ir =:= []) orelse
+xa_be_x64_remap_callee_saved_ex(Ir0, Fr, CloSelfVids, HasFpGetP, CallArityM, MvRetP) ->
+    case ((Ir0 =:= nil orelse Ir0 =:= []) orelse
         al_truthy(xa_be_x64_fr_frameless_p(Fr)) orelse
         al_truthy(xa_be_x64_fr_counted_p(Fr)) orelse
         (not al_null(xa_be_x64_fr_prof_fid(Fr))) orelse
         al_truthy(xa_be_x64_fr_has_simd(Fr)) orelse
         (xa_be_x64_fr_alloca_base(Fr) < 0) orelse
         al_truthy(HasFpGetP)) of
-        true -> Ir;
+        true -> Ir0;
         false -> case al_null(xa_be_x64_fr_saved_raw_offs(Fr)) of
-            true -> case al_truthy(xa_be_x64_rcs_can_strip_frame_p(Ir, nil)) of
+            true -> Ir = xa_be_x64_tc_ovf_leaf_fwd(Ir0),
+            case al_truthy(xa_be_x64_rcs_can_strip_frame_p(Ir, nil)) of
                 true -> xa_be_x64_rcs_strip_frame(Ir, nil, nil);
                 false -> Ir
             end;
-            false -> Sraw = xa_be_x64_fr_saved_raw_offs(Fr),
+            false -> Ir_1 = xa_be_x64_tc_ovf_leaf_fwd(Ir0),
+            Sraw = xa_be_x64_fr_saved_raw_offs(Fr),
             Sb = xa_be_x64_rcs_build_saved(Sraw, nil, #{}, 0),
             CsList = al_nth(0, Sb),
             CsOffM = al_nth(1, Sb),
             CsMask = al_nth(2, Sb),
-            Chk = xa_be_x64_rcs_check(Ir, CsOffM, nil),
+            Chk = xa_be_x64_rcs_check(Ir_1, CsOffM, nil),
             case (not al_truthy(al_car(Chk))) of
-                true -> Ir;
+                true -> Ir_1;
                 false ->
                     HasCall = al_cdr(Chk),
-                    IrM = xa_be_x64_rcs_mask_sr(Ir, CsOffM, nil),
+                    IrM = xa_be_x64_rcs_mask_sr(Ir_1, CsOffM, nil),
                     Sp = xa_be_x64_lv_split(IrM, nil, nil, 0, nil, nil, nil, MvRetP, nil, #{}),
                     BlksRaw = al_nth(0, Sp),
                     LblToBid = al_nth(1, Sp),
@@ -1154,13 +1156,13 @@ xa_be_x64_remap_callee_saved_ex(Ir, Fr, CloSelfVids, HasFpGetP, CallArityM, MvRe
     false -> 61497
 end band (131071 bxor CsMask)),
                     case (BlksRaw =:= nil orelse BlksRaw =:= []) of
-                        true -> Ir;
+                        true -> Ir_1;
                         false ->
                             Blks = xa_be_x64_lv_prep_blks(BlksRaw, LblToBid, CallArityM, RetMask, nil),
                             Nb = al_len(Blks),
                             LiveInM = xa_be_x64_lv_solve(Blks, Nb),
                             case (LiveInM =:= nil orelse LiveInM =:= []) of
-                                true -> Ir;
+                                true -> Ir_1;
                                 false ->
                                     EntryIn0 = xa_be_x64_lv_get(LiveInM, 0),
                                     EntryIn = (case (EntryIn0 =:= nil orelse EntryIn0 =:= []) of
@@ -1185,9 +1187,9 @@ end),
                                     RemapM = al_car(Asgn),
                                     DropOffM = al_cdr(Asgn),
                                     case (al_len(RemapM) =:= 0) of
-                                        true -> Ir;
+                                        true -> Ir_1;
                                         false ->
-                                            IrRw0 = xa_be_x64_rcs_rewrite(Ir, RemapM, DropOffM, nil),
+                                            IrRw0 = xa_be_x64_rcs_rewrite(Ir_1, RemapM, DropOffM, nil),
                                             OldHdr = xa_be_x64_nhr_hdr_tag(Sraw),
                                             NewHdr = case (OldHdr =:= 0) of
                                                 true -> 0;

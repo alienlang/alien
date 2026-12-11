@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 224 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4017,6 +4017,934 @@ pub fn xa_air_opt_l_post_dce_cascade(blks: Val, blkidx: Val, chg: Val, has_hnd: 
             let pr = xa_air_opt_prune_unreachable_with_rpo(head(tr), blkidx, None);
             let dr = xa_air_opt_dce_after_prune(pr, (if al_truthy(&(has_hnd)) { has_hnd } else { has_hcase }));
             xa_air_opt_l_post_dce_cascade(head(dr), nth(1, pr), true, has_hnd, has_hcase, al_wrap((rem - 1)))
+        }
+    }
+}
+
+/// True when `v` is an exact signed 32-bit integer immediate encodable in x86-64 `tc_store_imm` (op 150).
+// local
+fn xa_be_x64_ovf_i32_p(v: Val) -> Val {
+    (numberp(v) && ((!f64p(v)) && ((v >= -2147483648) && (v <= 2147483647))))
+}
+
+/// Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)`.
+// local
+fn xa_be_x64_ovf_del_overlap(keys: Val, off: Val, m: Val) -> Val {
+    if keys.is_none() {
+        m
+    } else {
+        let k = head(keys);
+        let d = al_wrap((k - off));
+        xa_be_x64_ovf_del_overlap(tail(keys), off, (if ((d > -8) && (d < 8)) { map_del(m, k) } else { m }))
+    }
+}
+
+/// True when `r11` (scratch reg 11) is provably dead at the head of `xs` (overwritten or clobbered before any read).
+// local
+fn xa_be_x64_r11_dead_at_p(xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 2) && (nth(1, ins) == 11) && (!(nth(2, ins) == 11))) {
+            true
+        } else if ((op == 1) && (nth(1, ins) == 11) && (!(nth(2, ins) == 11))) {
+            true
+        } else if (((op == 4) || (op == 70)) && (nth(1, ins) == 11)) {
+            true
+        } else if ((op == 9) || (op == 7) || (op == 21)) {
+            true
+        } else if ((op == 150) ||
+            ((op == 1) && (!(nth(2, ins) == 11))) ||
+            ((op == 2) && (!(nth(1, ins) == 11)) && (!(nth(2, ins) == 11))) ||
+            ((op == 4) && (!(nth(1, ins) == 11))) ||
+            ((op == 70) && (!(nth(1, ins) == 11))) ||
+            ((op == 71) && (!(nth(2, ins) == 11))) ||
+            ((op == 3) && (!(nth(1, ins) == 11)) && (!(nth(3, ins) == 11))) ||
+            ((op == 137) && (!(nth(1, ins) == 11))) ||
+            ((op == 31) && (!(nth(1, ins) == 11))) ||
+            ((op == 10) && (!(nth(1, ins) == 11)))) {
+            xa_be_x64_r11_dead_at_p(tail(xs))
+        } else {
+            None
+        }
+    }
+}
+
+/// Collect consecutive `(71 tc-off 11)` stores into `tc[512..]` at the head of `xs`, returning `(rev-offs . rest)`.
+// local
+fn xa_be_x64_ovf_take_r11_tcstores(xs: Val, acc: Val) -> Val {
+    if (pairp(xs) &&
+        al_truthy(&({
+            let ins = head(xs);
+            ((head(ins) == 71) && ((nth(1, ins) >= 512) && (nth(2, ins) == 11)))
+        }))) {
+        xa_be_x64_ovf_take_r11_tcstores(tail(xs), cons(nth(1, head(xs)), acc))
+    } else {
+        cons(acc, xs)
+    }
+}
+
+/// Emit `(150 tc-off imm)` for each offset in reversed `offs`, prepending onto `acc`.
+// local
+fn xa_be_x64_ovf_emit_imm150s(offs: Val, imm: Val, acc: Val) -> Val {
+    if offs.is_none() {
+        acc
+    } else {
+        xa_be_x64_ovf_emit_imm150s(tail(offs), imm, cons(vec![150, head(offs), imm], acc))
+    }
+}
+
+/// Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
+// local
+fn xa_be_x64_fwd_imm_ovf_loop(xs: Val, safe_slot_min: Val, reg_m: Val, slot_m: Val, acc: Val, chg: Val) -> Val {
+    if xs.is_none() {
+        cons((if al_truthy(&(chg)) { reverse(acc) } else { None }), chg)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if ((op == 2) && (nth(1, ins) == 11) && (nth(2, ins) == 5) && slot_m.contains_key(nth(3, ins))) {
+            let imm = slot_m.get(nth(3, ins));
+            let tk = xa_be_x64_ovf_take_r11_tcstores(r1, None);
+            let offs = head(tk);
+            let rest = tail(tk);
+            if (pairp(offs) && al_truthy(&(xa_be_x64_r11_dead_at_p(rest)))) {
+                xa_be_x64_fwd_imm_ovf_loop(rest, safe_slot_min, map_del(reg_m, 11), slot_m, xa_be_x64_ovf_emit_imm150s(reverse(offs), imm, acc), true)
+            } else {
+                xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, map_put(reg_m, 11, imm), slot_m, cons(ins, acc), chg)
+            }
+        } else if ((op == 142) && (nth(1, ins) == 5) && (nth(2, ins) < 0) && (nth(2, ins) >= safe_slot_min)) {
+            let off = nth(2, ins);
+            let imm = nth(3, ins);
+            let sm0 = xa_be_x64_ovf_del_overlap(map_keys(slot_m), off, slot_m);
+            let sm1 = (if al_truthy(&(xa_be_x64_ovf_i32_p(imm))) { map_put(sm0, off, imm) } else { sm0 });
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, reg_m, sm1, cons(ins, acc), chg)
+        } else if ((op == 3) && (nth(1, ins) == 5) && (nth(2, ins) < 0) && (nth(2, ins) >= safe_slot_min)) {
+            let off = nth(2, ins);
+            let src = nth(3, ins);
+            let sm0 = xa_be_x64_ovf_del_overlap(map_keys(slot_m), off, slot_m);
+            let sm1 = (if reg_m.contains_key(src) { map_put(sm0, off, reg_m.get(src)) } else { sm0 });
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, reg_m, sm1, cons(ins, acc), chg)
+        } else if ((op == 4) && (!(nth(1, ins) == 4)) && (!(nth(1, ins) == 5))) {
+            let r = nth(1, ins);
+            let imm = nth(2, ins);
+            let rm1 = if al_truthy(&(xa_be_x64_ovf_i32_p(imm))) {
+                map_put(reg_m, r, imm)
+            } else {
+                map_del(reg_m, r)
+            };
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, rm1, slot_m, cons(ins, acc), chg)
+        } else if ((op == 163) && (nth(1, ins) == nth(2, ins)) && (!(nth(1, ins) == 4)) && (!(nth(1, ins) == 5))) {
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, map_put(reg_m, nth(1, ins), 0), slot_m, cons(ins, acc), chg)
+        } else if ((op == 0) ||
+            (op == 5) ||
+            (op == 6) ||
+            (op == 7) ||
+            (op == 8) ||
+            (op == 9) ||
+            (op == 21) ||
+            (op == 53) ||
+            (op == 59) ||
+            (op == 60) ||
+            (op == 18) ||
+            (op == 19) ||
+            (op == 20)) {
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, HashMap::new(), HashMap::new(), cons(ins, acc), chg)
+        } else if ((((op == 39) ||
+                    (op == 136) ||
+                    (op == 144) ||
+                    (op == 96) ||
+                    (op == 98) ||
+                    (op == 115) ||
+                    (op == 3) ||
+                    (op == 142)) &&
+                (nth(1, ins) == 5)) ||
+            (((op == 41) || (op == 43) || (op == 45) || (op == 188) || (op == 211)) &&
+                ((nth(1, ins) == 5) || (nth(2, ins) == 5)))) {
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, HashMap::new(), HashMap::new(), cons(ins, acc), chg)
+        } else if ((op == 71) || (op == 150) || (op == 3) || (op == 142)) {
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, reg_m, slot_m, cons(ins, acc), chg)
+        } else {
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, HashMap::new(), slot_m, cons(ins, acc), chg)
+        }
+    }
+}
+
+/// Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs.
+pub fn xa_be_x64_fwd_imm_ovf_stores(ir: Val, safe_slot_min: Val) -> Val {
+    if (ir.is_none() || (safe_slot_min >= 0)) {
+        ir
+    } else {
+        let r = xa_be_x64_fwd_imm_ovf_loop(ir, safe_slot_min, HashMap::new(), HashMap::new(), None, None);
+        if al_truthy(&(tail(r))) {
+            head(r)
+        } else {
+            ir
+        }
+    }
+}
+
+/// True when `lbl` is a known noreturn runtime error/trap target that never returns to clobber `tc[512..]`.
+// local
+fn xa_be_x64_tc_ovf_noreturn_p(lbl: Val) -> Val {
+    (
+        stringp(lbl) &&
+        (
+            (
+                (lbl.len() > 7) &&
+                ((&lbl[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_err_")
+            ) ||
+            (
+                (lbl == "rt_prim_oob") ||
+                (
+                    (lbl == "rt_prim_oob_val") ||
+                    (
+                        (lbl == "rt_div_zero") ||
+                        (
+                            (lbl == "rt_sb_cap_err") ||
+                            (
+                                (lbl == "rt_sb_stack_err") ||
+                                (
+                                    (lbl == "rt_sandbox_fuel_err") ||
+                                    ((lbl == "rt_gc_oom") || ((lbl == "rt_fatal_str") || (lbl == "rt_b_error")))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Fail-closed allowlist: returns nil only when `ins` either leaves `rbp` (reg 5) untouched or accesses it via
+/// canonical prologue/epilogue (`push`/`pop`/`mov rbp,rsp`/`mov rsp,rbp`) or aligned 64-bit `[rbp-k]` load/store.
+// local
+fn xa_be_x64_tc_ovf_bad_rbp_op_p(op: Val, ins: Val) -> Val {
+    let u = xa_be_x64_lv_sc_rw_mask(ins, 0);
+    (!(al_truthy(&((if ((ins == vec![18, 5]) ||
+        (ins == vec![19, 5]) ||
+        (ins == vec![1, 5, 4]) ||
+        (ins == vec![1, 4, 5])) { true } else { (if ((op == 2) && (nth(2, ins) == 5)) { ((!(nth(1, ins) == 5)) && ((nth(3, ins) < 0) && ((nth(3, ins) & 7) == 0))) } else { (if ((op == 3) && (nth(1, ins) == 5)) { ((!(nth(3, ins) == 5)) && ((nth(2, ins) < 0) && ((nth(2, ins) & 7) == 0))) } else { (if ((op == 142) && (nth(1, ins) == 5)) { ((nth(2, ins) < 0) && ((nth(2, ins) & 7) == 0)) } else { (if ((u >= 0) && ((u & 32) == 0)) { true } else { (if ((op == 0) ||
+        (op == 5) ||
+        (op == 6) ||
+        (op == 7) ||
+        (op == 8) ||
+        (op == 9) ||
+        (op == 20) ||
+        (op == 21) ||
+        (op == 51) ||
+        (op == 52) ||
+        (op == 54) ||
+        (op == 55) ||
+        (op == 68) ||
+        (op == 75) ||
+        (op == 82) ||
+        (op == 83) ||
+        (op == 85) ||
+        (op == 86) ||
+        (op == 87) ||
+        (op == 88) ||
+        (op == 89) ||
+        (op == 90) ||
+        (op == 91) ||
+        (op == 94) ||
+        (op == 99) ||
+        (op == 100) ||
+        (op == 101) ||
+        (op == 102) ||
+        (op == 116) ||
+        (op == 117) ||
+        (op == 118) ||
+        (op == 119) ||
+        (op == 152) ||
+        (op == 168) ||
+        (op == 179) ||
+        (op == 180) ||
+        (op == 181) ||
+        (op == 184) ||
+        (op == 185) ||
+        (op == 186) ||
+        (op == 191) ||
+        (op == 192) ||
+        (op == 193) ||
+        (op == 194) ||
+        (op == 195) ||
+        ((op >= 198) && (op <= 206)) ||
+        (op == 208) ||
+        (op == 209) ||
+        ((op >= 212) && (op <= 226)) ||
+        (op == 243) ||
+        (op == 244)) { true } else { (if ((op == 18) ||
+        (op == 19) ||
+        (op == 57) ||
+        (op == 58) ||
+        (op == 63) ||
+        (op == 64) ||
+        (op == 65) ||
+        (op == 66) ||
+        (op == 67) ||
+        (op == 80) ||
+        (op == 84) ||
+        (op == 93) ||
+        (op == 96) ||
+        (op == 98) ||
+        (op == 115) ||
+        (op == 137) ||
+        (op == 138) ||
+        (op == 151) ||
+        (op == 183) ||
+        (op == 207) ||
+        (op == 238)) { (!(nth(1, ins) == 5)) } else { (if ((op == 17) ||
+        (op == 79) ||
+        (op == 81) ||
+        (op == 92) ||
+        (op == 95) ||
+        (op == 97) ||
+        (op == 114)) { (!(nth(2, ins) == 5)) } else { (if ((op == 29) || (op == 30) || (op == 69) || (op == 78) || (op == 139) || (op == 189)) { ((!(nth(1, ins) == 5)) && (!(nth(2, ins) == 5))) } else { None }) }) }) }) }) }) }) }) })))))
+}
+
+/// Build CFG adjacency map `lbl -> succ-lbls` for local labels in `ir` to prove true acyclicity (cold-to-epilogue jumps ok).
+// local
+fn xa_be_x64_tc_ovf_cfg_build(xs: Val, cur_lbl: Val, defs: Val, succs_m: Val) -> Val {
+    if xs.is_none() {
+        succs_m
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (op == 0) {
+            let nlbl = nth(1, ins);
+            let sm1 = if cur_lbl.is_none() {
+                succs_m
+            } else {
+                map_put(succs_m, cur_lbl, cons(nlbl, succs_m.get(cur_lbl)))
+            };
+            xa_be_x64_tc_ovf_cfg_build(r1, nlbl, defs, sm1)
+        } else if ((op == 5) || (op == 6)) {
+            let tgt = nth(2, ins);
+            let sm1 = if ((!cur_lbl.is_none()) && defs.contains_key(tgt)) {
+                map_put(succs_m, cur_lbl, cons(tgt, succs_m.get(cur_lbl)))
+            } else {
+                succs_m
+            };
+            xa_be_x64_tc_ovf_cfg_build(r1, cur_lbl, defs, sm1)
+        } else if ((op == 7) || (op == 8)) {
+            let tgt = nth(1, ins);
+            let sm1 = if ((!cur_lbl.is_none()) && defs.contains_key(tgt)) {
+                map_put(succs_m, cur_lbl, cons(tgt, succs_m.get(cur_lbl)))
+            } else {
+                succs_m
+            };
+            xa_be_x64_tc_ovf_cfg_build(r1, None, defs, sm1)
+        } else if ((op == 21) || (op == 75) || (op == 9)) {
+            xa_be_x64_tc_ovf_cfg_build(r1, None, defs, succs_m)
+        } else {
+            xa_be_x64_tc_ovf_cfg_build(r1, cur_lbl, defs, succs_m)
+        }
+    }
+}
+
+/// Iterative three-color DFS (1=gray, 2=black) verifying a local IR CFG has zero cycles.
+// local
+fn xa_be_x64_tc_ovf_dfs(stk: Val, color: Val, succs_m: Val) -> Val {
+    if stk.is_none() {
+        cons(true, color)
+    } else {
+        let top = head(stk);
+        let u = head(top);
+        let rem = tail(top);
+        if rem.is_none() {
+            xa_be_x64_tc_ovf_dfs(tail(stk), map_put(color, u, 2), succs_m)
+        } else {
+            let v = head(rem);
+            let nstk = cons(cons(u, tail(rem)), tail(stk));
+            let vc = color.get(v);
+            if (vc == 1) {
+                cons(None, color)
+            } else if (vc == 2) {
+                xa_be_x64_tc_ovf_dfs(nstk, color, succs_m)
+            } else {
+                xa_be_x64_tc_ovf_dfs(cons(cons(v, succs_m.get(v)), nstk), map_put(color, v, 1), succs_m)
+            }
+        }
+    }
+}
+
+/// Run three-color cycle detection across all local labels in `ks`.
+// local
+fn xa_be_x64_tc_ovf_acyclic_p(ks: Val, color: Val, succs_m: Val) -> Val {
+    if ks.is_none() {
+        true
+    } else if (!color.get(head(ks)).is_none()) {
+        xa_be_x64_tc_ovf_acyclic_p(tail(ks), color, succs_m)
+    } else {
+        let u = head(ks);
+        let r = xa_be_x64_tc_ovf_dfs(vec![cons(u, succs_m.get(u))], map_put(color, u, 1), succs_m);
+        if head(r).is_none() {
+            None
+        } else {
+            xa_be_x64_tc_ovf_acyclic_p(tail(ks), tail(r), succs_m)
+        }
+    }
+}
+
+/// Whole-function safety scan for acyclic call-free uncounted direct-TC overflow-arg reads; returns `(defs ref-lbls wr-cnt bad-slot)` or nil.
+// local
+fn xa_be_x64_tc_ovf_scan(xs: Val, seen_lbls: Val, ref_lbls: Val, wr_cnt: Val, bad_slot: Val, has_ovf: Val) -> Val {
+    if xs.is_none() {
+        if al_truthy(&(has_ovf)) {
+            vec![seen_lbls, ref_lbls, wr_cnt, bad_slot]
+        } else {
+            None
+        }
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 53) || (op == 59) || (op == 60) || (op == 177) || (op == 178)) {
+            None
+        } else if ((op == 9) && (!(al_truthy(&(xa_be_x64_tc_ovf_noreturn_p(nth(1, ins))))))) {
+            None
+        } else if (((op == 71) || (op == 150)) && (nth(1, ins) >= 512)) {
+            None
+        } else if ((op == 70) && (nth(2, ins) == 0)) {
+            None
+        } else if al_truthy(&(xa_be_x64_tc_ovf_bad_rbp_op_p(op, ins))) {
+            None
+        } else if (op == 0) {
+            xa_be_x64_tc_ovf_scan(tail(xs), map_put(seen_lbls, nth(1, ins), true), ref_lbls, wr_cnt, bad_slot, has_ovf)
+        } else if ((op == 5) || (op == 6)) {
+            xa_be_x64_tc_ovf_scan(tail(xs), seen_lbls, map_put(ref_lbls, nth(2, ins), true), wr_cnt, bad_slot, has_ovf)
+        } else if ((op == 7) || (op == 8)) {
+            xa_be_x64_tc_ovf_scan(tail(xs), seen_lbls, map_put(ref_lbls, nth(1, ins), true), wr_cnt, bad_slot, has_ovf)
+        } else if ((op == 70) && (nth(2, ins) >= 512)) {
+            xa_be_x64_tc_ovf_scan(tail(xs), seen_lbls, ref_lbls, wr_cnt, bad_slot, true)
+        } else if ((op == 3) && (nth(1, ins) == 5) && (nth(2, ins) < 0)) {
+            let disp = nth(2, ins);
+            if (!((disp & 7) == 0)) {
+                None
+            } else {
+                let prev = wr_cnt.get(disp);
+                xa_be_x64_tc_ovf_scan(tail(xs), seen_lbls, ref_lbls, map_put(wr_cnt, disp, (if prev.is_none() { 1 } else { al_wrap((prev + 1)) })), bad_slot, has_ovf)
+            }
+        } else if ((op == 2) && (nth(2, ins) == 5) && (nth(3, ins) < 0)) {
+            if (!((nth(3, ins) & 7) == 0)) {
+                None
+            } else {
+                xa_be_x64_tc_ovf_scan(tail(xs), seen_lbls, ref_lbls, wr_cnt, bad_slot, has_ovf)
+            }
+        } else if ((op == 142) && (nth(1, ins) == 5) && (nth(2, ins) < 0)) {
+            xa_be_x64_tc_ovf_scan(tail(xs), seen_lbls, ref_lbls, wr_cnt, map_put(bad_slot, nth(2, ins), true), has_ovf)
+        } else {
+            xa_be_x64_tc_ovf_scan(tail(xs), seen_lbls, ref_lbls, wr_cnt, bad_slot, has_ovf)
+        }
+    }
+}
+
+/// Walk the straight-line entry dominator prefix to map single-write `[rbp+disp]` overflow-arg spill slots to `tc[off]`.
+// local
+fn xa_be_x64_tc_ovf_find_slots(xs: Val, ref_lbls: Val, wr_cnt: Val, bad_slot: Val, reg_m: Val, slot_m: Val) -> Val {
+    if xs.is_none() {
+        slot_m
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 7) || (op == 8) || (op == 9) || (op == 21)) {
+            slot_m
+        } else if ((op == 0) && ref_lbls.contains_key(nth(1, ins))) {
+            slot_m
+        } else if ((op == 70) && (nth(2, ins) >= 512)) {
+            xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, map_put(reg_m, nth(1, ins), nth(2, ins)), slot_m)
+        } else if ((op == 2) && (nth(2, ins) == 5) && slot_m.contains_key(nth(3, ins))) {
+            xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, map_put(reg_m, nth(1, ins), slot_m.get(nth(3, ins))), slot_m)
+        } else if (op == 1) {
+            let dst = nth(1, ins);
+            let src = nth(2, ins);
+            let rm1 = if reg_m.contains_key(src) {
+                map_put(reg_m, dst, reg_m.get(src))
+            } else {
+                map_del(reg_m, dst)
+            };
+            xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, rm1, slot_m)
+        } else if ((op == 3) && (nth(1, ins) == 5) && (nth(2, ins) < 0)) {
+            let disp = nth(2, ins);
+            let src = nth(3, ins);
+            let sm1 = if ((!bad_slot.contains_key(disp)) && (wr_cnt.get(disp) == 1) && reg_m.contains_key(src)) {
+                map_put(slot_m, disp, reg_m.get(src))
+            } else {
+                slot_m
+            };
+            xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, reg_m, sm1)
+        } else if ((op == 0) ||
+            (op == 5) ||
+            (op == 6) ||
+            (op == 10) ||
+            (op == 22) ||
+            (op == 28) ||
+            (op == 31) ||
+            (op == 137) ||
+            (op == 150) ||
+            (op == 71) ||
+            (op == 18) ||
+            (op == 20) ||
+            (op == 142) ||
+            (op == 3)) {
+            xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, reg_m, slot_m)
+        } else if ((op == 2) ||
+            (op == 4) ||
+            (op == 11) ||
+            (op == 12) ||
+            (op == 16) ||
+            (op == 70) ||
+            ((op >= 23) && (op <= 27)) ||
+            ((op >= 32) && (op <= 36)) ||
+            (op == 163)) {
+            xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, map_del(reg_m, nth(1, ins)), slot_m)
+        } else {
+            xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, HashMap::new(), slot_m)
+        }
+    }
+}
+
+/// Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
+// local
+fn xa_be_x64_tc_ovf_rewrite(xs: Val, slot_m: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if ((op == 70) &&
+            (nth(1, ins) == 11) &&
+            (nth(2, ins) >= 512) &&
+            pairp(r1) &&
+            al_truthy(&({
+                let n1 = head(r1);
+                (
+                    (head(n1) == 3) &&
+                    ((nth(1, n1) == 5) && ((nth(3, n1) == 11) && slot_m.contains_key(nth(2, n1))))
+                )
+            })) &&
+            al_truthy(&(xa_be_x64_r11_dead_at_p(tail(r1))))) {
+            xa_be_x64_tc_ovf_rewrite(tail(r1), slot_m, acc)
+        } else if ((op == 3) && (nth(1, ins) == 5) && slot_m.contains_key(nth(2, ins))) {
+            xa_be_x64_tc_ovf_rewrite(r1, slot_m, acc)
+        } else if ((op == 2) && (nth(2, ins) == 5) && slot_m.contains_key(nth(3, ins))) {
+            xa_be_x64_tc_ovf_rewrite(r1, slot_m, cons(vec![70, nth(1, ins), slot_m.get(nth(3, ins))], acc))
+        } else {
+            xa_be_x64_tc_ovf_rewrite(r1, slot_m, cons(ins, acc))
+        }
+    }
+}
+
+/// Eliminate eager `tc[512..] -> [rbp-k]` prologue/entry copies in acyclic call-free uncounted functions via direct `tc_load` (op 70).
+pub fn xa_be_x64_tc_ovf_leaf_fwd(ir: Val) -> Val {
+    if ir.is_none() {
+        ir
+    } else {
+        let sc = xa_be_x64_tc_ovf_scan(ir, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), None);
+        if sc.is_none() {
+            ir
+        } else {
+            let defs = nth(0, sc);
+            let succs_m = xa_be_x64_tc_ovf_cfg_build(ir, None, defs, HashMap::new());
+            if (!(al_truthy(&(xa_be_x64_tc_ovf_acyclic_p(map_keys(defs), HashMap::new(), succs_m))))) {
+                ir
+            } else {
+                let slot_m = xa_be_x64_tc_ovf_find_slots(ir, nth(1, sc), nth(2, sc), nth(3, sc), HashMap::new(), HashMap::new());
+                if (slot_m.len() == 0) {
+                    ir
+                } else {
+                    xa_be_x64_tc_ovf_rewrite(ir, slot_m, None)
+                }
+            }
+        }
+    }
+}
+
+/// Map each entry parameter name of `params` to its 0-based index (excluding params already annotated `"fix"`).
+// local
+fn xa_air_ipa_fix_pidx_map(params: Val, idx: i64, acc: Val) -> Val {
+    if params.is_none() {
+        acc
+    } else {
+        let p = head(params);
+        let nm = xa_air_v_param_name(p);
+        let ty = xa_air_v_param_type(p).to_string();
+        let pf = xa_air_v_param_facts(p);
+        xa_air_ipa_fix_pidx_map(tail(params), al_wrap((idx + 1)), if ((ty == "val") && (!(al_truthy(&(xa_air_v_has_fact_p(pf, "fix")))))) {
+            map_put(acc, nm, idx)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Scan entry block instructions for `(h.check (kind fix) (var p))` guards, returning map `param-idx -> t`.
+// local
+fn xa_air_ipa_fix_scan_entry(insts: Val, i: i64, n: i64, pidx_m: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let nacc = if ((op == "h.check") &&
+                pairp(args) &&
+                pairp(tail(args)) &&
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-kind")) &&
+                (xa_air_v_op_arg1(head(args)) == "fix") &&
+                al_eq(xa_air_v_op_tag(head(tail(args))), sym("var"))) {
+            {
+                let idx = pidx_m.get(xa_air_v_op_arg1(head(tail(args))));
+                if idx.is_none() {
+                    acc
+                } else {
+                    map_put(acc, idx, true)
+                }
+            }
+        } else {
+            acc
+        };
+        xa_air_ipa_fix_scan_entry(insts, al_wrap((i + 1)), n, pidx_m, nacc)
+    }
+}
+
+/// Collect pure single-return candidates with `>= 2` entry `h.check fix` param guards and zero entry predecessors into `fn-name -> (fn . fix-idx-m)`.
+// local
+fn xa_air_ipa_fix_cands(funcs: Val, acc: Val) -> Val {
+    if funcs.is_none() {
+        acc
+    } else {
+        let fn_ = head(funcs);
+        let blks = xa_air_fn_blocks(fn_);
+        let nb = blks.len();
+        let blkidx = xa_air_fn_blkidx(fn_);
+        let nacc = if ((xa_air_fn_caps(fn_) == 0) &&
+                (xa_list_len(xa_air_fn_rets(fn_)) == 1) &&
+                (nb >= 1) &&
+                (!blkidx.is_none()) &&
+                (!al_truthy(&(xa_air_opt_h_inline_fn_forbidden_attr_p(fn_)))) &&
+                (!(al_truthy(&(xa_air_ipa_has_handler_p(blks, 0, nb))))) &&
+                (!(al_truthy(&(xa_air_opt_h_inline_entry_has_pred_p(blks, 0, nb, blkidx)))))) {
+            {
+                let blk0 = blks[0];
+                let pidx_m = xa_air_ipa_fix_pidx_map(xa_air_blk_params(blk0), 0, HashMap::new());
+                let insts = xa_air_blk_insts(blk0);
+                let fm = if (pidx_m.len() < 2) {
+                    HashMap::new()
+                } else {
+                    xa_air_ipa_fix_scan_entry(insts, 0, insts.len(), pidx_m, HashMap::new())
+                };
+                if (fm.len() >= 2) {
+                    map_put(acc, xa_air_fn_name(fn_), cons(fn_, fm))
+                } else {
+                    acc
+                }
+            }
+        } else {
+            acc
+        };
+        xa_air_ipa_fix_cands(tail(funcs), nacc)
+    }
+}
+
+/// Check whether every incoming edge operand in `edges` at param slot `pos` satisfies `xa-air-ipa-fix-op-p`.
+// local
+fn xa_air_ipa_fix_edges_ok_p(edges: Val, pos: i64, blks: Val, vt: Val, inc_m: Val, fuel: i64) -> Val {
+    if edges.is_none() {
+        true
+    } else if al_truthy(&({
+        let args = head(edges);
+        if (pos < xa_list_len(args)) {
+            xa_air_ipa_fix_op_p(nth(pos, args), blks, vt, inc_m, fuel)
+        } else {
+            None
+        }
+    })) {
+        xa_air_ipa_fix_edges_ok_p(tail(edges), pos, blks, vt, inc_m, fuel)
+    } else {
+        None
+    }
+}
+
+/// Find 0-based index of `nm` in block parameter list `bparams`, or -1 if absent.
+// local
+fn xa_air_ipa_fix_bp_pos(bparams: Val, nm: Val, i: i64) -> Val {
+    if bparams.is_none() {
+        -1
+    } else if (xa_air_v_param_name(head(bparams)) == nm) {
+        i
+    } else {
+        xa_air_ipa_fix_bp_pos(tail(bparams), nm, al_wrap((i + 1)))
+    }
+}
+
+/// True when `opnd` is provably `"fix"` in `caller` (fixnum immediate, `"fix"` fact, fix-producing op, or all-fix phi).
+// local
+fn xa_air_ipa_fix_op_p(opnd: Val, blks: Val, vt: Val, inc_m: Val, fuel: i64) -> Val {
+    let tag = xa_air_v_op_tag(opnd);
+    if al_eq(tag, sym("imm-i")) {
+        let v = xa_air_v_op_arg1(opnd);
+        (if numberp(v) { (if (!f64p(v)) { xa_air_l_fixnum_fits(v) } else { None }) } else { None })
+    } else if al_eq(tag, sym("var")) {
+        let vn = xa_air_v_op_arg1(opnd);
+        let ve = vt.get(vn);
+        if ve.is_none() {
+            None
+        } else if al_truthy(&(xa_air_v_has_fact_p(nth(2, ve), "fix"))) {
+            true
+        } else if ((nth(3, ve) >= 0) && (nth(4, ve) >= 0)) {
+            let ins = al_vec_ref(xa_air_blk_insts(al_vec_ref(blks, nth(3, ve))), nth(4, ve));
+            let op = xa_air_inst_op(ins).to_string();
+            let args = xa_air_inst_args(ins);
+            (
+                (xa_air_opt_h_def_proven_fact(op, args) == "fix") ||
+                (
+                    (op == "h.check") &&
+                    (
+                        pairp(args) &&
+                        (al_eq(xa_air_v_op_tag(head(args)), sym("imm-kind")) && (xa_air_v_op_arg1(head(args)) == "fix"))
+                    )
+                )
+            )
+        } else if ((fuel > 0) && (nth(3, ve) > 0) && (nth(4, ve) < 0)) {
+            let blk = al_vec_ref(blks, nth(3, ve));
+            let pos = xa_air_ipa_fix_bp_pos(xa_air_blk_params(blk), vn, 0);
+            let eds = inc_m.get(xa_air_blk_name(blk));
+            if (pos >= 0) {
+                if pairp(eds) {
+                    xa_air_ipa_fix_edges_ok_p(eds, pos, blks, vt, inc_m, al_wrap((fuel - 1)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when every argument index in `fix-idx-m` of `cargs` is provably `"fix"` in `caller`.
+// local
+fn xa_air_ipa_fix_args_ok_p(cargs: Val, idx: i64, fix_idx_m: Val, blks: Val, vt: Val, inc_m: Val) -> Val {
+    if cargs.is_none() {
+        true
+    } else if (fix_idx_m.contains_key(idx) &&
+        (!(al_truthy(&(xa_air_ipa_fix_op_p(head(cargs), blks, vt, inc_m, 2)))))) {
+        None
+    } else {
+        xa_air_ipa_fix_args_ok_p(tail(cargs), al_wrap((idx + 1)), fix_idx_m, blks, vt, inc_m)
+    }
+}
+
+/// Annotate entry parameters whose index is in `fix-idx-m` with `"fix"` fact.
+// local
+fn xa_air_ipa_fix_add_pfacts(params: Val, idx: i64, fix_idx_m: Val, acc: Val) -> Val {
+    if params.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(params);
+        let nm = xa_air_v_param_name(p);
+        let ty = xa_air_v_param_type(p);
+        let pf = xa_air_v_param_facts(p);
+        let np = if (fix_idx_m.contains_key(idx) && (!(al_truthy(&(xa_air_v_has_fact_p(pf, "fix")))))) {
+            vec![nm, ty, cons("fix", pf)]
+        } else {
+            p
+        };
+        xa_air_ipa_fix_add_pfacts(tail(params), al_wrap((idx + 1)), fix_idx_m, cons(np, acc))
+    }
+}
+
+/// Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
+// local
+fn xa_air_ipa_fix_make_clone(fn_: Val, fix_idx_m: Val, new_name: Val) -> Val {
+    let blks = xa_air_fn_blocks(fn_);
+    let nb = blks.len();
+    let blk0 = blks[0];
+    let nparams = xa_air_ipa_fix_add_pfacts(xa_air_blk_params(blk0), 0, fix_idx_m, None);
+    let nblk0 = xa_air_mk_blk(
+        0,
+        xa_air_blk_name(blk0),
+        nparams,
+        xa_air_blk_insts(blk0),
+        xa_air_blk_term(blk0),
+        xa_air_blk_attrs(blk0)
+    );
+    let nblks = xa_air_opt_h_merge_blks(blks, 0, nb, map_put(HashMap::new(), 0, nblk0), None);
+    let nattrs = xa_air_ipa_strip_clone_attrs(xa_air_fn_attrs(fn_), None);
+    let cfn = xa_air_mk_fn(
+        new_name,
+        nparams,
+        xa_air_fn_rets(fn_),
+        xa_air_fn_effects(fn_),
+        xa_air_fn_caps(fn_),
+        nblks,
+        xa_air_fn_valtbl(fn_),
+        xa_air_fn_valord(fn_),
+        xa_air_fn_blkidx(fn_),
+        nattrs
+    );
+    xa_air_opt_rebuild_fn(cfn, nblks)
+}
+
+/// Rewrite eligible direct `call` instructions in one block to target `"fix"`-specialized clones (cap 64 clones/module).
+// local
+fn xa_air_ipa_fix_rw_insts(insts: Val, i: i64, n: i64, caller_nm: Val, blks: Val, vt: Val, inc_m: Val, cands: Val, st: Val, acc: Val, chg: Val) -> Val {
+    if (i >= n) {
+        vec![(if al_truthy(&(chg)) { xa_air_list_to_vec(reverse(acc)) } else { insts }), st, chg]
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let attrs = xa_air_inst_attrs(ins);
+        let cn = if ((op == "call") &&
+                pairp(args) &&
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "noinline"))))) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "ret-guard"))))) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "cap"))))) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "caps"))))) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "unique")))))) {
+            xa_air_v_op_arg1(head(args)).to_string()
+        } else {
+            None
+        };
+        let ent = (if (cn.is_none() || (cn == caller_nm)) { None } else { cands.get(cn) });
+        if ((!ent.is_none()) &&
+            (xa_list_len(tail(args)) == xa_list_len(xa_air_fn_params(head(ent)))) &&
+            al_truthy(&(xa_air_ipa_fix_args_ok_p(tail(args), 0, tail(ent), blks, vt, inc_m)))) {
+            let cl_m = nth(0, st);
+            let fm = nth(1, st);
+            let clones = nth(2, st);
+            let cnt = nth(3, st);
+            let existing = cl_m.get(cn);
+            if (!existing.is_none()) {
+                let nins = xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    op,
+                    cons(vec![sym("imm-sym"), existing], tail(args)),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    attrs
+                );
+                xa_air_ipa_fix_rw_insts(insts, al_wrap((i + 1)), n, caller_nm, blks, vt, inc_m, cands, st, cons(nins, acc), true)
+            } else if (cnt >= 64) {
+                xa_air_ipa_fix_rw_insts(insts, al_wrap((i + 1)), n, caller_nm, blks, vt, inc_m, cands, st, cons(ins, acc), chg)
+            } else {
+                let new_nm = head(xa_air_ipa_fresh_name(concat(cn, "__fx"), 0, fm));
+                let cfn = xa_air_ipa_fix_make_clone(head(ent), tail(ent), new_nm);
+                let nst = vec![map_put(cl_m, cn, new_nm), map_put(fm, new_nm, cfn), cons(cfn, clones), al_wrap((cnt + 1))];
+                let nins = xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    op,
+                    cons(vec![sym("imm-sym"), new_nm], tail(args)),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    attrs
+                );
+                xa_air_ipa_fix_rw_insts(insts, al_wrap((i + 1)), n, caller_nm, blks, vt, inc_m, cands, nst, cons(nins, acc), true)
+            }
+        } else {
+            xa_air_ipa_fix_rw_insts(insts, al_wrap((i + 1)), n, caller_nm, blks, vt, inc_m, cands, st, cons(ins, acc), chg)
+        }
+    }
+}
+
+/// Rewrite all blocks of one caller function for `xa-air-ipa-spec-fixnum`.
+// local
+fn xa_air_ipa_fix_rw_blks(blks: Val, b: i64, nb: i64, caller_nm: Val, vt: Val, inc_m: Val, cands: Val, st: Val, acc: Val, chg: Val) -> Val {
+    if (b >= nb) {
+        vec![(if al_truthy(&(chg)) { xa_air_list_to_vec(reverse(acc)) } else { blks }), st, chg]
+    } else {
+        let blk = al_vec_ref(blks, b);
+        let insts = xa_air_blk_insts(blk);
+        let r = xa_air_ipa_fix_rw_insts(insts, 0, insts.len(), caller_nm, blks, vt, inc_m, cands, st, None, None);
+        let nblk = if al_truthy(&(nth(2, r))) {
+            xa_air_mk_blk(
+                b,
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                nth(0, r),
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            )
+        } else {
+            blk
+        };
+        xa_air_ipa_fix_rw_blks(blks, al_wrap((b + 1)), nb, caller_nm, vt, inc_m, cands, nth(1, r), cons(nblk, acc), (if al_truthy(&(chg)) { chg } else { nth(2, r) }))
+    }
+}
+
+/// True when `blks[b..nb)` contains any direct `call` targeting a candidate in `cands`.
+// local
+fn xa_air_ipa_fix_has_site_p(blks: Val, b: i64, nb: i64, caller_nm: Val, cands: Val) -> Val {
+    if (b >= nb) {
+        None
+    } else if al_truthy(&(xa_air_opt_h_inline_insts_site_p(xa_air_blk_insts(al_vec_ref(blks, b)), 0, (xa_air_blk_insts(al_vec_ref(blks, b))).len(), cands, caller_nm))) {
+        true
+    } else {
+        xa_air_ipa_fix_has_site_p(blks, al_wrap((b + 1)), nb, caller_nm, cands)
+    }
+}
+
+/// Loop over all module functions rewriting provably-`"fix"` calls to specialized clones.
+// local
+fn xa_air_ipa_fix_fns_loop(fns: Val, cands: Val, st: Val, acc: Val, chg: Val) -> Val {
+    if fns.is_none() {
+        vec![reverse(acc), st, chg]
+    } else {
+        let fn_ = head(fns);
+        let blks = xa_air_fn_blocks(fn_);
+        let nb = blks.len();
+        let nm = xa_air_fn_name(fn_);
+        if (!(al_truthy(&(xa_air_ipa_fix_has_site_p(blks, 0, nb, nm, cands))))) {
+            xa_air_ipa_fix_fns_loop(tail(fns), cands, st, cons(fn_, acc), chg)
+        } else {
+            let inc_m = xa_air_ipa_collect_inc(blks, 0, nb, HashMap::new());
+            let r = xa_air_ipa_fix_rw_blks(blks, 0, nb, nm, xa_air_fn_valtbl(fn_), inc_m, cands, st, None, None);
+            let nfn = (if al_truthy(&(nth(2, r))) { xa_air_opt_rebuild_fn(fn_, nth(0, r)) } else { fn_ });
+            xa_air_ipa_fix_fns_loop(tail(fns), cands, nth(1, r), cons(nfn, acc), (if al_truthy(&(chg)) { chg } else { nth(2, r) }))
+        }
+    }
+}
+
+/// Count how many call-site operands in `cargs` are compile-time constants (`h.const` / imm) in `vt`.
+pub fn xa_air_opt_h_inline_const_args(cargs: Val, vt: Val, acc: i64) -> Val {
+    if cargs.is_none() {
+        acc
+    } else {
+        let op = head(cargs);
+        let tag = xa_air_v_op_tag(op);
+        let is_c = (if (al_eq(tag, sym("imm-i")) || al_eq(tag, sym("imm-nil")) || al_eq(tag, sym("imm-t"))) { true } else { (if al_eq(tag, sym("var")) { {
+            let ve = vt.get(xa_air_v_op_arg1(op));
+            ((!ve.is_none()) && (nth(5, ve) == "h.const"))
+        } } else { None }) });
+        xa_air_opt_h_inline_const_args(tail(cargs), vt, (if al_truthy(&(is_c)) { al_wrap((acc + 1)) } else { acc }))
+    }
+}
+
+/// Whole-program `-O2` IPA specialization: clones pure functions with `>= 2` entry `h.check fix` param guards into
+/// private `*_fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
+pub fn xa_air_ipa_spec_fixnum(funcs: Val) -> Val {
+    let cands = xa_air_ipa_fix_cands(funcs, HashMap::new());
+    if (cands.len() == 0) {
+        funcs
+    } else {
+        let fm = xa_air_sroa_fn_map(funcs, HashMap::new());
+        let r = xa_air_ipa_fix_fns_loop(funcs, cands, vec![HashMap::new(), fm, None, 0], None, None);
+        if (!(al_truthy(&(nth(2, r))))) {
+            funcs
+        } else {
+            xa_append_fast(nth(0, r), reverse(nth(2, nth(1, r))))
         }
     }
 }

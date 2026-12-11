@@ -2778,7 +2778,7 @@ function xaAirOptHInlineCalleeOkP(fn, dataKinds) {
     const valtbl = xaAirFnValtbl(fn);
     const nrets = xaListLen(xaAirFnRets(fn));
     const pureP = al_equal(xaAirFnCaps(fn), 0n);
-    const maxInsts = (al_truthy(pureP) ? ((nrets > 1n) ? 64n : 320n) : ((nrets > 1n) ? 160n : 180n));
+    const maxInsts = (al_truthy(pureP) ? ((nrets > 1n) ? 64n : 360n) : ((nrets > 1n) ? 160n : 180n));
     if ((nb === 1n)) {
       const blk0 = al_vec_ref(blocks, 0n);
       const insts = xaAirBlkInsts(blk0);
@@ -2808,7 +2808,7 @@ function xaAirOptHInlineCalleeOkP(fn, dataKinds) {
       (nrets <= 4n) &&
       al_truthy((
         al_truthy(pureP)
-          ? al_bool((nb <= ((nrets > 1n) ? 12n : 48n)))
+          ? al_bool((nb <= ((nrets > 1n) ? 12n : 180n)))
           : al_bool((nb <= ((nrets > 1n) ? 28n : 36n)))
       )))) {
       const blk0 = al_vec_ref(blocks, 0n);
@@ -3621,8 +3621,23 @@ function xaAirOptHInlineInsts(insts, i, n, callerName, callerCaps, candMap, fnFi
           ? al_len(xaAirBlkInsts(cblk0))
           : xaAirOptHInlineCountInstsBlks(cblocks, 0n, cnb, 0n)
       );
-      const estMax = al_wrap((totCni + al_wrap((xaListLen(cargs) + al_wrap((xaListLen(dsts) + cnb))))));
-      const callerBudget = ((calleeCaps === 0n) ? 360n : 300n);
+      const nargs = xaListLen(cargs);
+      const estRaw = al_wrap((totCni + al_wrap((nargs + al_wrap((xaListLen(dsts) + cnb))))));
+      const tinyLeaf = ((calleeCaps === 0n) ? ((totCni <= 20n) ? xaAirOptHFnLeafOnlyP(callee) : null) : null);
+      const constBonus = (
+        (calleeCaps === 0n)
+          ? (
+            (nargs >= 4n)
+              ? (() => {
+                const nc = xaAirOptHInlineConstArgs(cargs, curVt, 0n);
+                return (al_bool((nc >= 4n)) && al_bool((al_wrap((nc * 2n)) >= nargs)));
+              })()
+              : null
+          )
+          : null
+      );
+      const estMax = ((al_truthy(tinyLeaf) || al_truthy(constBonus)) ? (estRaw >> 2n) : estRaw);
+      const callerBudget = (al_truthy(tinyLeaf) ? 1600n : (al_truthy(constBonus) ? 1200n : ((calleeCaps === 0n) ? 400n : 300n)));
       const canInline = (
         al_truthy(xaAirCapAllowedP(calleeCaps, callerCaps))
           ? (
@@ -3686,7 +3701,14 @@ function xaAirOptHInlineInsts(insts, i, n, callerName, callerCaps, candMap, fnFi
         const postBid = nextBid1;
         const nextBid2 = al_wrap((postBid + 1n));
         const postParams = xaAirOptHInlinePostParams(dsts, xaAirOptHInlinePostSlotFacts(dsts, xaAirFnName(callee), fnFixM, xaAirInstFacts(ins)), null);
-        const netAdded = al_wrap((totCni + al_wrap((bpEmit + cnb))));
+        const netAdded = (() => {
+          const raw = al_wrap((totCni + al_wrap((bpEmit + cnb))));
+          if ((al_truthy(tinyLeaf) || al_truthy(constBonus))) {
+            return (raw >> 2n);
+          } else {
+            return raw;
+          }
+        })();
         return xaAirOptHInlineInsts(insts, al_wrap((i + 1n)), n, callerName, callerCaps, candMap, fnFixM, postBid, postBn, postParams, null, origNb, u2, vt2, cnt2, ub2, bc2, nextBid2, retSubst, al_wrap((added + netAdded)), blksM1, ex2, null, true);
       }
     }
@@ -4318,7 +4340,7 @@ function xaAirOptHInlineM4bFns(funcs, dataKinds) {
   return xaAirW13bPromoteMod(
     xaAirIpaRetSroa(
       xaAirOptHInlineLeafLoopsFns(
-        xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds), dataKinds),
+        xaAirIpaSpecFixnum(xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds), dataKinds)),
         dataKinds
       ),
       dataKinds

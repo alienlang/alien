@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 244 fns, 0 structs | 37 effectful]
+// [Alien pure view (rust) | 245 fns, 0 structs | 37 effectful]
 // effects: sys-exec=6, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -3807,17 +3807,30 @@ fn xal_macho_ensure_obj(topo_idxs: Vec<i64>, fvec: Vec<Val>, ordered_hashes: Xal
     }
 }
 
-/// Validate Darwin `.darwin-link.json` sidecar path against symlinks, directories, cache aliasing, and input aliasing.
+/// Human-readable label for a link-plan sidecar path based on its target suffix.
+// local
+fn xal_plan_label(plan_p: String) -> String {
+    if (string_find(plan_p, ".win64-link.json", 0) >= 0) {
+        "Win64 link plan"
+    } else if (string_find(plan_p, ".ios-link.json", 0) >= 0) {
+        "iOS link plan"
+    } else {
+        "Darwin link plan"
+    }
+}
+
+/// Validate link-plan sidecar path against symlinks, directories, cache aliasing, and input aliasing.
 // local
 // !caps: (!fs-ro !exec !try)
 fn xal_macho_plan_safe_err(plan_p: String, cache_dir: String, key_path: Val, staging_dir: Val, compiler_label: String, manifest_path: String, user_paths: XalStrList) -> Val {
+    let lbl = xal_plan_label(plan_p);
     if al_truthy(&(xal_lstat_symlink_p(plan_p))) {
-        concat("Refusing symlinked Darwin link plan output: ", plan_p)
+        concat("Refusing symlinked ", lbl, " output: ", plan_p)
     } else if al_truthy(&({
         let st = xal_lstat_or_err(plan_p);
         (if pairp(st) { nth(3, st) } else { None })
     })) {
-        concat("Darwin link plan output is a directory: ", plan_p)
+        concat(lbl, " output is a directory: ", plan_p)
     } else {
         let (calias, cerr) = xal_output_cache_alias(plan_p, cache_dir, key_path, None, staging_dir);
         if al_truthy(&(cerr)) {
@@ -3829,7 +3842,7 @@ fn xal_macho_plan_safe_err(plan_p: String, cache_dir: String, key_path: Val, sta
             if al_truthy(&(ierr)) {
                 ierr
             } else if al_truthy(&(ialias)) {
-                concat("Darwin link plan output aliases a build input: ", ialias)
+                concat(lbl, " output aliases a build input: ", ialias)
             } else {
                 None
             }
@@ -3837,11 +3850,12 @@ fn xal_macho_plan_safe_err(plan_p: String, cache_dir: String, key_path: Val, sta
     }
 }
 
-/// Publish Mach-O archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
+/// Publish archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
 /// from temp names inside the preflight-verified private output directory ('priv, zero forks, like xal-publish-elf-with-stage).
 // local
 // !caps: (!io !fs !exec !try)
 fn xal_macho_publish_pair(out_path: String, ar_bytes: String, plan_p: String, plan_json: String, stage_info: Val) -> Val {
+    let lbl = xal_plan_label(plan_p);
     let have_stage = (if al_truthy(&(stage_info)) { al_eq(al_at(stage_info, 0), sym("stage")) } else { None });
     let priv_ = (if al_truthy(&(stage_info)) { al_eq(al_at(stage_info, 0), sym("priv")) } else { None });
     let st_res = (if al_truthy(&(have_stage)) { cons(al_at(stage_info, 1), None) } else { (if al_truthy(&(priv_)) { cons(al_at(stage_info, 1), None) } else { {
@@ -3881,7 +3895,7 @@ fn xal_macho_publish_pair(out_path: String, ar_bytes: String, plan_p: String, pl
         } else {
             vec![sym("err"), None]
         };
-        let err = (if (!(al_eq(al_at(w_ar, 0), sym("ok")) && al_truthy(&(al_at(w_ar, 1))))) { concat("Cannot write Mach-O archive: ", out_path) } else { (if (!(al_eq(al_at(w_pl, 0), sym("ok")) && al_truthy(&(al_at(w_pl, 1))))) { concat("Cannot write Darwin link plan: ", plan_p) } else { (if (!(al_truthy(&(sys_rename(ar_tmp, ar_dst))))) { concat("Cannot publish Mach-O archive: ", out_path) } else { (if (!(al_truthy(&(sys_rename(pl_tmp, pl_dst))))) { concat("Cannot publish Darwin link plan: ", plan_p) } else { None }) }) }) });
+        let err = (if (!(al_eq(al_at(w_ar, 0), sym("ok")) && al_truthy(&(al_at(w_ar, 1))))) { concat("Cannot write archive: ", out_path) } else { (if (!(al_eq(al_at(w_pl, 0), sym("ok")) && al_truthy(&(al_at(w_pl, 1))))) { concat("Cannot write ", lbl, ": ", plan_p) } else { (if (!(al_truthy(&(sys_rename(ar_tmp, ar_dst))))) { concat("Cannot publish archive: ", out_path) } else { (if (!(al_truthy(&(sys_rename(pl_tmp, pl_dst))))) { concat("Cannot publish ", lbl, ": ", plan_p) } else { None }) }) }) });
         if al_truthy(&(err)) {
             xa_try(
                 (|| {

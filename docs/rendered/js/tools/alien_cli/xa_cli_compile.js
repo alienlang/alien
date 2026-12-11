@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 166 fns, 0 structs | 71 effectful]
-// effects: sys-exec=14
+// [Alien pure view (js) | 201 fns, 0 structs | 84 effectful]
+// effects: sys-exec=15
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -164,14 +164,664 @@ function xacFinishBuild(opts, staged, backend, err, t0, emitOk) {
   return xacFinishBuildSized(opts, staged, backend, err, t0, emitOk, -1n);
 }
 
-/** Report a compile-stage failure via structured JSON or forwarded child stdout/stderr. */
-/** @param {XacOpts} opts @param {string} out @param {string} err @param {bigint} rc @param {string} fallback @param {bigint} t0 @caps (!io !fs) @returns {bigint} */
+/** True when rich diagnostic snippets/carets are disabled via `--diag-format=plain` or `ALIEN_DIAG_PLAIN=1`. */
+// local
+/** @param {XacOpts} opts @caps (!fs-ro !exec !try) @returns {boolean} */
+function xacDiagPlainP(opts) {
+  return (
+    al_equal((opts.get("diag-format") ?? null), "plain") ||
+    al_equal(xacGetenv("ALIEN_DIAG_PLAIN"), "1")
+  );
+}
+
+/** Tail-recursive helper repeating single-char string `ch` `n` times. */
+// local
+/** @param {string} ch @param {bigint} n @param {XacStrlist} acc @returns {string} */
+function xacDiagRepLoop(ch, n, acc) {
+  if ((n <= 0n)) {
+    return bytesConcat(acc);
+  } else {
+    return xacDiagRepLoop(ch, al_wrap((n - 1n)), cons(ch, acc));
+  }
+}
+
+/** Repeat a single-char string `ch` `n` times (clamped to `0..256`). */
+// local
+/** @param {string} ch @param {bigint} n @returns {string} */
+function xacDiagRep(ch, n) {
+  const c = ((n < 0n) ? 0n : ((n > 256n) ? 256n : n));
+  return xacDiagRepLoop(ch, c, null);
+}
+
+/** True for ASCII bytes that belong to a Lisp symbol token. */
+// local
+/** @param {bigint} c @returns {boolean} */
+function xacDiagSymChP(c) {
+  return (
+    al_bool((c > 32n)) &&
+    (
+      al_bool((c < 127n)) &&
+      (
+        al_bool((!(c === 40n))) &&
+        (
+          al_bool((!(c === 41n))) &&
+          (
+            al_bool((!(c === 91n))) &&
+            (
+              al_bool((!(c === 93n))) &&
+              (
+                al_bool((!(c === 34n))) &&
+                (
+                  al_bool((!(c === 39n))) &&
+                  (al_bool((!(c === 59n))) && (al_bool((!(c === 44n))) && al_bool((!(c === 96n)))))
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Extract 1-based line `target` from `text` (stripping trailing `\r`), or nil when out of range. */
+// local
+/** @param {string} text @param {bigint} i @param {bigint} n @param {bigint} cur @param {bigint} target @returns {unknown} */
+function xacDiagLineLoop(text, i, n, cur, target) {
+  if ((i > n)) {
+    return null;
+  } else {
+    const nl = stringFind(text, "\n", i);
+    const end = ((nl < 0n) ? n : nl);
+    if ((cur === target)) {
+      const e2 = (((end > i) && (al_at(text, al_wrap((end - 1n))) === 13n)) ? al_wrap((end - 1n)) : end);
+      return al_sub(text, i, e2);
+    } else if ((nl < 0n)) {
+      return null;
+    } else {
+      return xacDiagLineLoop(text, al_wrap((nl + 1n)), n, al_wrap((cur + 1n)), target);
+    }
+  }
+}
+
+/** First non-space/tab byte offset in `s` (or `len(s)` if blank). */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
+function xacDiagFirstNonws(s, i, n) {
+  if (((i >= n) || ((!(al_at(s, i) === 32n)) && (!(al_at(s, i) === 9n))))) {
+    return i;
+  } else {
+    return xacDiagFirstNonws(s, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Format a source-line snippet and caret underline block for `<file>:<lineno>[:<col>]`. */
+// local
+/** @param {string} file @param {bigint} lineno @param {bigint} col @param {bigint} tlen @param {string} lineText @returns {string} */
+function xacDiagRenderSpan(file, lineno, col, tlen, lineText) {
+  const lnum = al_str(lineno);
+  const pad = xacDiagRep(" ", al_len(lnum));
+  const ln = al_len(lineText);
+  const c0 = ((col > 0n) ? al_wrap((col - 1n)) : xacDiagFirstNonws(lineText, 0n, ln));
+  const c1 = ((c0 > ln) ? ln : c0);
+  const w0 = ((tlen > 0n) ? tlen : al_wrap((ln - c1)));
+  const w = ((w0 < 1n) ? 1n : ((w0 > 64n) ? 64n : w0));
+  const loc = ((col > 0n) ? (file + ":" + lnum + ":" + al_str(col)) : (file + ":" + lnum));
+  return ("  --> " + loc + "\n" + "  " + lnum + " | " + lineText + "\n" + "  " + pad + " | " + xacDiagRep(" ", c1) + xacDiagRep("^", w) + "\n");
+}
+
+/** Walk backwards from `i` to find the start of a file path token in an error message. */
+// local
+/** @param {string} s @param {bigint} i @returns {bigint} */
+function xacDiagPathStart(s, i) {
+  if ((i <= 0n)) {
+    return 0n;
+  } else {
+    const c = al_at(s, al_wrap((i - 1n)));
+    if (((c <= 32n) || (c === 34n) || (c === 39n) || (c === 40n) || (c === 41n) || (c === 91n))) {
+      return i;
+    } else {
+      return xacDiagPathStart(s, al_wrap((i - 1n)));
+    }
+  }
+}
+
+/** Scan decimal digits starting at `i` in `s`, returning `(cons value next-idx)` or `nil`. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} acc @param {bigint} cnt @returns {unknown} */
+function xacDiagScanDigits(s, i, n, acc, cnt) {
+  if (((i < n) && (al_at(s, i) >= 48n) && (al_at(s, i) <= 57n) && (cnt < 9n))) {
+    return xacDiagScanDigits(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + al_wrap((al_at(s, i) - 48n)))), al_wrap((cnt + 1n)));
+  } else if ((cnt > 0n)) {
+    return cons(acc, i);
+  } else {
+    return null;
+  }
+}
+
+/** Parse the first `<path>.aln:<line>[:<col>]` span from `err`, returning `(vec path line col)` or `nil`. */
+// local
+/** @param {string} err @param {bigint} from @returns {unknown} */
+function xacDiagParseSpan(err, from) {
+  const hit = stringFind(err, ".aln:", from);
+  if ((hit < 0n)) {
+    return null;
+  } else {
+    const n = al_len(err);
+    const d1 = xacDiagScanDigits(err, al_wrap((hit + 5n)), n, 0n, 0n);
+    if ((d1 === null)) {
+      return xacDiagParseSpan(err, al_wrap((hit + 5n)));
+    } else {
+      const ps = xacDiagPathStart(err, hit);
+      const path = al_sub(err, ps, al_wrap((hit + 4n)));
+      const line = head(d1);
+      const p2 = tail(d1);
+      const d2 = (
+        ((p2 < n) && (al_at(err, p2) === 58n))
+          ? xacDiagScanDigits(err, al_wrap((p2 + 1n)), n, 0n, 0n)
+          : null
+      );
+      const col = ((d2 === null) ? 0n : head(d2));
+      if ((line > 0n)) {
+        return [path, line, col];
+      } else {
+        return xacDiagParseSpan(err, al_wrap((hit + 5n)));
+      }
+    }
+  }
+}
+
+/** Skip a string literal starting at `i` (just after opening `"`) and return `(cons next-i next-line)`. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} ln @returns {unknown} */
+function xacDiagSkipStr(s, i, n, ln) {
+  if ((i >= n)) {
+    return cons(i, ln);
+  } else if ((al_at(s, i) === 92n)) {
+    const nl = (((al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 10n)) ? al_wrap((ln + 1n)) : ln);
+    return xacDiagSkipStr(s, al_wrap((i + 2n)), n, nl);
+  } else if ((al_at(s, i) === 34n)) {
+    return cons(al_wrap((i + 1n)), ln);
+  } else if ((al_at(s, i) === 10n)) {
+    return xacDiagSkipStr(s, al_wrap((i + 1n)), n, al_wrap((ln + 1n)));
+  } else {
+    return xacDiagSkipStr(s, al_wrap((i + 1n)), n, ln);
+  }
+}
+
+/** Find the end of a symbol token starting at `i` in `s`. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
+function xacDiagSymEnd(s, i, n) {
+  if (((i < n) && al_truthy(xacDiagSymChP(al_at(s, i))))) {
+    return xacDiagSymEnd(s, al_wrap((i + 1n)), n);
+  } else {
+    return i;
+  }
+}
+
+/** Find the first occurrence of standalone symbol `sym` in `text` (skipping comments/strings; optionally only after `(`). */
+// local
+/** @param {string} text @param {bigint} i @param {bigint} n @param {bigint} ln @param {bigint} lstart @param {string} sym_2 @param {boolean} callOnly @param {boolean} prevLp @returns {unknown} */
+function xacDiagFindTok(text, i, n, ln, lstart, sym_2, callOnly, prevLp) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const c = al_at(text, i);
+    if ((c === 10n)) {
+      return xacDiagFindTok(text, al_wrap((i + 1n)), n, al_wrap((ln + 1n)), al_wrap((i + 1n)), sym_2, callOnly, null);
+    } else if ((c === 59n)) {
+      const nl = stringFind(text, "\n", i);
+      if ((nl < 0n)) {
+        return null;
+      } else {
+        return xacDiagFindTok(text, al_wrap((nl + 1n)), n, al_wrap((ln + 1n)), al_wrap((nl + 1n)), sym_2, callOnly, null);
+      }
+    } else if ((c === 34n)) {
+      const sr = xacDiagSkipStr(text, al_wrap((i + 1n)), n, ln);
+      return xacDiagFindTok(text, head(sr), n, tail(sr), ((tail(sr) === ln) ? lstart : head(sr)), sym_2, callOnly, null);
+    } else if ((c === 40n)) {
+      return xacDiagFindTok(text, al_wrap((i + 1n)), n, ln, lstart, sym_2, callOnly, true);
+    } else if (al_truthy(xacDiagSymChP(c))) {
+      const e = xacDiagSymEnd(text, i, n);
+      const tok = al_sub(text, i, e);
+      if ((al_equal(tok, sym_2) && ((!al_truthy(callOnly)) || al_truthy(prevLp)))) {
+        return [ln, al_wrap((al_wrap((i - lstart)) + 1n)), al_len(sym_2)];
+      } else {
+        return xacDiagFindTok(text, e, n, ln, lstart, sym_2, callOnly, null);
+      }
+    } else if (((c === 32n) || (c === 9n) || (c === 13n))) {
+      return xacDiagFindTok(text, al_wrap((i + 1n)), n, ln, lstart, sym_2, callOnly, prevLp);
+    } else {
+      return xacDiagFindTok(text, al_wrap((i + 1n)), n, ln, lstart, sym_2, callOnly, null);
+    }
+  }
+}
+
+/** Advance `(i, j)` past matching bytes of `a` and `b` for CLI bounded edit distance. */
+// local
+/** @param {string} a @param {bigint} i @param {bigint} na @param {string} b @param {bigint} j @param {bigint} nb @returns {unknown} */
+function xacDiagSkipEq(a, i, na, b, j, nb) {
+  if (((i < na) && (j < nb) && (al_at(a, i) === al_at(b, j)))) {
+    return xacDiagSkipEq(a, al_wrap((i + 1n)), na, b, al_wrap((j + 1n)), nb);
+  } else {
+    return cons(i, j);
+  }
+}
+
+/** Tail-recursive bounded Damerau-Levenshtein distance (`<= lim`, `lim <= 2`) for CLI typo hints. */
+// local
+/** @param {string} a @param {bigint} na @param {string} b @param {bigint} nb @param {bigint} lim @param {bigint} best @returns {bigint} */
+function xacDiagEd2Loop(stk, a, na, b, nb, lim, best) {
+  if (((stk === null) || (best === 0n))) {
+    return best;
+  } else {
+    const it = head(stk);
+    const rest = tail(stk);
+    const used = al_at(it, 2n);
+    if ((used >= best)) {
+      return xacDiagEd2Loop(rest, a, na, b, nb, lim, best);
+    } else {
+      const ij = xacDiagSkipEq(a, al_at(it, 0n), na, b, al_at(it, 1n), nb);
+      const i = head(ij);
+      const j = tail(ij);
+      if (((i === na) && (j === nb))) {
+        return xacDiagEd2Loop(rest, a, na, b, nb, lim, ((used < best) ? used : best));
+      } else if ((al_wrap((used + 1n)) >= best)) {
+        return xacDiagEd2Loop(rest, a, na, b, nb, lim, best);
+      } else {
+        const u1 = al_wrap((used + 1n));
+        const s1 = (((i < na) && (j < nb)) ? cons([al_wrap((i + 1n)), al_wrap((j + 1n)), u1], rest) : rest);
+        const s2 = ((i < na) ? cons([al_wrap((i + 1n)), j, u1], s1) : s1);
+        const s3 = ((j < nb) ? cons([i, al_wrap((j + 1n)), u1], s2) : s2);
+        const s4 = (
+          ((al_wrap((i + 1n)) < na) &&
+            (al_wrap((j + 1n)) < nb) &&
+            (al_at(a, i) === al_at(b, al_wrap((j + 1n)))) &&
+            (al_at(a, al_wrap((i + 1n))) === al_at(b, j)))
+            ? cons([al_wrap((i + 2n)), al_wrap((j + 2n)), u1], s3)
+            : s3
+        );
+        return xacDiagEd2Loop(s4, a, na, b, nb, lim, best);
+      }
+    }
+  }
+}
+
+/** Lexicographical byte comparison `a < b` for deterministic CLI suggestion tie-breaking. */
+// local
+/** @param {string} a @param {string} b @param {bigint} i @param {bigint} na @param {bigint} nb @returns {boolean} */
+function xacDiagStrLt(a, b, i, na, nb) {
+  if (((i >= na) && (i >= nb))) {
+    return null;
+  } else if ((i >= na)) {
+    return true;
+  } else if ((i >= nb)) {
+    return null;
+  } else if ((al_at(a, i) < al_at(b, i))) {
+    return true;
+  } else if ((al_at(a, i) > al_at(b, i))) {
+    return null;
+  } else {
+    return xacDiagStrLt(a, b, al_wrap((i + 1n)), na, nb);
+  }
+}
+
+/** True when `s` is an internal compiler-generated symbol that should never be suggested. */
+// local
+/** @param {string} s @returns {boolean} */
+function xacDiagInternalSymP(s) {
+  return (
+    (al_len(s) === 0n)
+      ? true
+      : al_or(
+        ((al_len(s) >= 5n) ? stringEqAt(s, 0n, "__xa_") : null),
+        () => al_or(
+          ((al_len(s) >= 6n) ? stringEqAt(s, 0n, "__xam_") : null),
+          () => ((al_len(s) >= 5n) ? stringEqAt(s, 0n, "__mg_") : null)
+        )
+      )
+  );
+}
+
+/** Scan `text` for the closest distinct symbol to `sym` within edit distance `<= lim`, returning `(cons best-d best-s)`. */
+// local
+/** @param {string} text @param {bigint} i @param {bigint} n @param {string} sym_2 @param {bigint} lim @param {bigint} bestD @param {unknown} bestS @returns {unknown} */
+function xacDiagSuggestInSrc(text, i, n, sym_2, lim, bestD, bestS) {
+  if ((i >= n)) {
+    return cons(bestD, bestS);
+  } else {
+    const c = al_at(text, i);
+    if ((c === 59n)) {
+      const nl = stringFind(text, "\n", i);
+      if ((nl < 0n)) {
+        return cons(bestD, bestS);
+      } else {
+        return xacDiagSuggestInSrc(text, al_wrap((nl + 1n)), n, sym_2, lim, bestD, bestS);
+      }
+    } else if ((c === 34n)) {
+      const sr = xacDiagSkipStr(text, al_wrap((i + 1n)), n, 1n);
+      return xacDiagSuggestInSrc(text, head(sr), n, sym_2, lim, bestD, bestS);
+    } else if (al_truthy(xacDiagSymChP(c))) {
+      const e = xacDiagSymEnd(text, i, n);
+      const tok = al_sub(text, i, e);
+      const na = al_len(sym_2);
+      const nb = al_len(tok);
+      const df = ((na >= nb) ? al_wrap((na - nb)) : al_wrap((nb - na)));
+      if ((al_equal(tok, sym_2) ||
+        (df > lim) ||
+        al_truthy(xacDiagInternalSymP(tok)) ||
+        ((nb >= 1n) && (al_at(tok, 0n) >= 48n) && (al_at(tok, 0n) <= 57n)))) {
+        return xacDiagSuggestInSrc(text, e, n, sym_2, lim, bestD, bestS);
+      } else {
+        const d = xacDiagEd2Loop([[0n, 0n, 0n]], sym_2, na, tok, nb, lim, al_wrap((lim + 1n)));
+        if (((d <= lim) &&
+          ((d < bestD) ||
+            ((d === bestD) &&
+              ((bestS === null) || al_truthy(xacDiagStrLt(tok, bestS, 0n, nb, al_len(bestS)))))))) {
+          return xacDiagSuggestInSrc(text, e, n, sym_2, lim, d, tok);
+        } else {
+          return xacDiagSuggestInSrc(text, e, n, sym_2, lim, bestD, bestS);
+        }
+      }
+    } else {
+      return xacDiagSuggestInSrc(text, al_wrap((i + 1n)), n, sym_2, lim, bestD, bestS);
+    }
+  }
+}
+
+/** Scan a candidate list for the closest distinct symbol to `sym` within edit distance `<= lim`. */
+// local
+/** @param {string} sym_2 @param {XacStrlist} cands @param {bigint} lim @param {bigint} bestD @param {unknown} bestS @returns {unknown} */
+function xacDiagBestInList(sym_2, cands, lim, bestD, bestS) {
+  if ((cands === null)) {
+    return cons(bestD, bestS);
+  } else {
+    const c = head(cands);
+    const na = al_len(sym_2);
+    const nb = al_len(c);
+    const df = ((na >= nb) ? al_wrap((na - nb)) : al_wrap((nb - na)));
+    if ((al_equal(c, sym_2) || (df > lim) || al_truthy(xacDiagInternalSymP(c)))) {
+      return xacDiagBestInList(sym_2, tail(cands), lim, bestD, bestS);
+    } else {
+      const d = xacDiagEd2Loop([[0n, 0n, 0n]], sym_2, na, c, nb, lim, al_wrap((lim + 1n)));
+      if (((d <= lim) &&
+        ((d < bestD) ||
+          ((d === bestD) &&
+            ((bestS === null) || al_truthy(xacDiagStrLt(c, bestS, 0n, nb, al_len(bestS)))))))) {
+        return xacDiagBestInList(sym_2, tail(cands), lim, d, c);
+      } else {
+        return xacDiagBestInList(sym_2, tail(cands), lim, bestD, bestS);
+      }
+    }
+  }
+}
+
+/** Collect `<sname>-<field>` accessor names from a `struct`/`defstruct` field list. */
+// local
+/** @param {string} sname @param {unknown} fields @param {XacStrlist} acc @returns {XacStrlist} */
+function xacDiagStructFields(sname, fields, acc) {
+  if ((!pairp(fields))) {
+    return acc;
+  } else {
+    const f = head(fields);
+    const fn = ((symbolp(f) && (!(f === null))) ? stringDowncase(al_str(f)) : ((pairp(f) && symbolp(head(f)) && (!(head(f) === null))) ? stringDowncase(al_str(head(f))) : null));
+    return xacDiagStructFields(sname, tail(fields), (al_truthy(fn) ? cons((sname + "-" + fn), acc) : acc));
+  }
+}
+
+/** Collect generated `make-<S>`, `<S>?`, and `<S>-<field>` names from top-level `struct`/`defstruct` forms. */
+// local
+/** @param {unknown} forms @param {XacStrlist} acc @returns {XacStrlist} */
+function xacDiagStructCandsLoop(forms, acc) {
+  if ((!pairp(forms))) {
+    return acc;
+  } else {
+    const f = head(forms);
+    const h = ((pairp(f) && symbolp(head(f)) && (!(head(f) === null))) ? stringDowncase(al_str(head(f))) : "");
+    if (((al_equal(h, "struct") || al_equal(h, "defstruct")) &&
+      pairp(tail(f)) &&
+      symbolp(head(tail(f))) &&
+      (!(head(tail(f)) === null)))) {
+      const sn = stringDowncase(al_str(head(tail(f))));
+      const __th_1 = cons(("make-" + sn), cons((sn + "?"), acc));
+      const __th_2 = xacDiagStructFields(sn, tail(tail(f)), __th_1);
+      return xacDiagStructCandsLoop(tail(forms), __th_2);
+    } else {
+      return xacDiagStructCandsLoop(tail(forms), acc);
+    }
+  }
+}
+
+/** Best-effort parse of `src` to collect generated struct accessor candidates (returns nil on parse errors). */
+// local
+/** @param {string} src @caps !try @returns {XacStrlist} */
+function xacDiagStructCands(src) {
+  const tr = xaTry(
+    (() => {
+      return parseLisp(src);
+    })
+  );
+  if (al_eq(al_at(tr, 0n), sym("ok"))) {
+    return xacDiagStructCandsLoop(al_at(tr, 1n), null);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Choose the closest "did you mean" candidate for `sym`: prefer user-defined / in-file symbols and struct
+ * accessors over builtins, require edit distance `<= 1` for length `<= 3`, and skip short builtin false positives.
+ */
+// local
+/** @param {string} src @param {string} sym_2 @caps !try @returns {unknown} */
+function xacDiagSuggest(src, sym_2) {
+  const n = al_len(sym_2);
+  const lim = ((n <= 3n) ? 1n : 2n);
+  const r1 = xacDiagSuggestInSrc(src, 0n, al_len(src), sym_2, lim, 3n, null);
+  const r2 = xacDiagBestInList(sym_2, xacDiagStructCands(src), lim, head(r1), tail(r1));
+  if ((!(tail(r2) === null))) {
+    return tail(r2);
+  } else if ((n < 3n)) {
+    return null;
+  } else {
+    return tail(xacDiagBestInList(sym_2, [
+      "let",
+      "let*",
+      "cond",
+      "case",
+      "progn",
+      "lambda",
+      "list",
+      "vec",
+      "map",
+      "cat",
+      "str",
+      "len",
+      "put",
+      "get",
+      "has",
+      "del",
+      "sub",
+      "car",
+      "cdr",
+      "cons",
+      "null",
+      "not",
+      "and",
+      "equal",
+      "print",
+      "println",
+      "error",
+      "append",
+      "reverse",
+      "nth",
+      "vec-len",
+      "vec-ref",
+      "map-get",
+      "map-put",
+      "string-append",
+      "string-find"
+    ], lim, 3n, null));
+  }
+}
+
+/** Extract the symbol token immediately following `needle` in `err`, or nil when absent. */
+// local
+/** @param {string} err @param {string} needle @returns {unknown} */
+function xacDiagIdentAfter(err, needle) {
+  const p = stringFind(err, needle, 0n);
+  if ((p < 0n)) {
+    return null;
+  } else {
+    const s0 = al_wrap((p + al_len(needle)));
+    const e = xacDiagSymEnd(err, s0, al_len(err));
+    if ((e > s0)) {
+      return al_sub(err, s0, e);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Stat first and safely read a small regular source file (<= 2 MiB) for diagnostic snippet rendering, or nil. */
+// local
+/** @param {unknown} path @caps (!fs-ro !try) @returns {unknown} */
+function xacDiagReadSrc(path) {
+  if (((path === null) || (!stringp(path)))) {
+    return null;
+  } else {
+    const st = xacTryStat(path);
+    if (((st === null) ||
+      al_truthy(nth(3n, st)) ||
+      (!((nth(2n, st) & 61440n) === 32768n)) ||
+      (head(st) < 0n) ||
+      (head(st) > 2097152n))) {
+      return null;
+    } else {
+      const tr = xaTry(
+        (() => {
+          return readFile(path);
+        })
+      );
+      if ((al_eq(al_at(tr, 0n), sym("ok")) &&
+        stringp(al_at(tr, 1n)) &&
+        (al_len(al_at(tr, 1n)) <= 2097152n))) {
+        return al_at(tr, 1n);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** True when `p` looks like an internal CLI temp/staged/bundled/macro-expanded source file. */
+// local
+/** @param {string} p @returns {boolean} */
+function xacDiagTempPathP(p) {
+  return (
+    al_bool((stringFind(p, "/.alien-build.", 0n) >= 0n)) ||
+    (
+      al_bool((stringFind(p, "/xa_mac_", 0n) >= 0n)) ||
+      (
+        al_bool((stringFind(p, "/xa_bundle_", 0n) >= 0n)) ||
+        al_bool((stringFind(p, "/xa_src_", 0n) >= 0n))
+      )
+    )
+  );
+}
+
+/** True when span path `sp-path` refers to the user's original source file (never a synthetic temp file). */
+// local
+/** @param {string} spPath @param {unknown} userFp @caps (!fs-ro !exec !try) @returns {boolean} */
+function xacDiagSpanUserP(spPath, userFp) {
+  if (al_truthy(xacDiagTempPathP(spPath))) {
+    return null;
+  } else if (((userFp === null) || (!stringp(userFp)))) {
+    return true;
+  } else if (al_equal(spPath, userFp)) {
+    return true;
+  } else {
+    const r1 = xacRealpath(spPath);
+    const r2 = xacRealpath(userFp);
+    return (stringp(r1) && (stringp(r2) && al_equal(r1, r2)));
+  }
+}
+
+/** Render caret snippet and optional "did you mean" hint by searching the user's original source file `fp`. */
+// local
+/** @param {unknown} fp @param {string} base @param {string} err @caps (!fs-ro !try) @returns {string} */
+function xacEnrichDiagFromUser(fp, base, err) {
+  const src = xacDiagReadSrc(fp);
+  if (((src === null) || (!stringp(fp)) || al_truthy(xacDiagTempPathP(fp)))) {
+    return err;
+  } else {
+    const ub = xacDiagIdentAfter(err, "Unbound variable: ");
+    const ar = (al_truthy(ub) ? null : xacDiagIdentAfter(err, "Arity mismatch: "));
+    const te = ((al_truthy(ub) || al_truthy(ar)) ? null : xacDiagIdentAfter(err, "Type error in "));
+    const te2 = (
+      (al_truthy(te) && (al_len(te) > 0n) && (al_at(te, al_wrap((al_len(te) - 1n))) === 58n))
+        ? al_sub(te, 0n, al_wrap((al_len(te) - 1n)))
+        : te
+    );
+    const tok = (al_truthy(ub) ? ub : (al_truthy(ar) ? ar : te2));
+    const loc = (
+      al_truthy(tok)
+        ? xacDiagFindTok(src, 0n, al_len(src), 1n, 0n, tok, al_bool((!(ar === null))), null)
+        : null
+    );
+    const ltxt = (al_truthy(loc) ? xacDiagLineLoop(src, 0n, al_len(src), 1n, al_at(loc, 0n)) : null);
+    const snip = (
+      al_truthy(ltxt)
+        ? xacDiagRenderSpan(fp, al_at(loc, 0n), al_at(loc, 1n), al_at(loc, 2n), ltxt)
+        : ""
+    );
+    const cand = ((al_truthy(ub) && (stringFind(err, "did you mean", 0n) < 0n)) ? xacDiagSuggest(src, ub) : null);
+    const hint = (al_truthy(cand) ? ("  hint: did you mean '" + cand + "'?\n") : "");
+    if (((al_len(snip) === 0n) && (al_len(hint) === 0n))) {
+      return err;
+    } else {
+      return (base + snip + hint);
+    }
+  }
+}
+
+/**
+ * Append a source-line caret snippet and optional "did you mean" hint to `err` while preserving `err` intact.
+ * Always uses the original user `--file` path (`orig-file`) and never renders internal temp/expanded files.
+ */
+// local
+/** @param {XacOpts} opts @param {string} err @caps (!fs-ro !exec !try) @returns {string} */
+function xacEnrichDiag(opts, err) {
+  if ((al_truthy(xacDiagPlainP(opts)) || (al_len(err) === 0n))) {
+    return err;
+  } else {
+    const base = ((al_at(err, al_wrap((al_len(err) - 1n))) === 10n) ? err : (err + "\n"));
+    const userFp = xacOrigLabel(opts, "file");
+    const sp = xacDiagParseSpan(err, 0n);
+    if (((!(sp === null)) && al_truthy(xacDiagSpanUserP(al_at(sp, 0n), userFp)))) {
+      const disp = ((stringp(userFp) && (!al_truthy(xacDiagTempPathP(userFp)))) ? userFp : al_at(sp, 0n));
+      const src = xacDiagReadSrc(disp);
+      const ltxt = (al_truthy(src) ? xacDiagLineLoop(src, 0n, al_len(src), 1n, al_at(sp, 1n)) : null);
+      if (al_truthy(ltxt)) {
+        return (base + xacDiagRenderSpan(disp, al_at(sp, 1n), al_at(sp, 2n), 0n, ltxt));
+      } else {
+        return err;
+      }
+    } else {
+      return xacEnrichDiagFromUser(userFp, base, err);
+    }
+  }
+}
+
+/** Report a compile-stage failure via structured JSON or forwarded child stdout/stderr (with rich carets/hints). */
+/** @param {XacOpts} opts @param {string} out @param {string} err @param {bigint} rc @param {string} fallback @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
 function xacEmitBuildFail(opts, out, err, rc, fallback, t0) {
   const nrc = xacNormRc(rc);
   if (al_truthy((opts.get("json") ?? null))) {
     return xacEmitJsonErr("compile", xacPickErrMsg(out, err, fallback), nrc, t0);
   } else {
-    xacForwardIo(out, err);
+    xacForwardIo(out, xacEnrichDiag(opts, err));
     return nrc;
   }
 }
@@ -317,12 +967,54 @@ function xacAirDbgArgs(opts, spec) {
   return (al_sub(full, 0n, al_wrap((al_len(full) - 1n))) + " " + spec + ")");
 }
 
+/** True when `-g` is linking a Mach-O executable or shared library on an Apple target (needs `dsymutil` before `.o` removal). */
+// local
+/** @param {XacOpts} opts @returns {boolean} */
+function xacAppleDebugLinkP(opts) {
+  return (
+    (!((opts.get("debug-info") ?? null) === null))
+      ? (
+        al_truthy(xacAppleTargetP(opts))
+          ? (
+            al_bool((!((opts.get("link-exe") ?? null) === null))) ||
+            (
+              al_bool((!((opts.get("link-shared") ?? null) === null))) ||
+              al_bool((!((opts.get("darwin-tmp-link") ?? null) === null)))
+            )
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when Apple Mach-O linking can run on this host (native macOS, or explicit `ALIEN_APPLE_DSYM_TEST=1`
+ * test hook with both `$CC` and `$DSYMUTIL` set). Arbitrary `CC=gcc` on Linux is NOT treated as an Apple host.
+ */
+// local
+/** @caps (!fs-ro !exec !try) @returns {boolean} */
+function xacAppleLinkHostOkP() {
+  return al_or(
+    xacHostDarwinP(),
+    () => (
+      al_equal(xacGetenv("ALIEN_APPLE_DSYM_TEST"), "1")
+        ? (() => {
+          const cc = xacGetenv("CC");
+          const ds = xacGetenv("DSYMUTIL");
+          return (stringp(cc) && (al_bool((al_len(cc) > 0n)) && (stringp(ds) && al_bool((al_len(ds) > 0n)))));
+        })()
+        : null
+    )
+  );
+}
+
 /**
  * Why `-g` cannot serve these build options (x86-64/AArch64 Linux static ELF/objects, Apple Silicon Mach-O
- * `--out-obj` / `--link-staticlib`, and Windows x64 COFF `--out-obj` / `--link-staticlib`), or nil when it can
- * or was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+ * objects/archives/linked binaries on macOS, and Windows x64 COFF `--out-obj` / `--link-staticlib`), or nil when it
+ * can or was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
  */
-/** @param {XacOpts} opts @returns {unknown} */
+/** @param {XacOpts} opts @caps (!fs-ro !exec !try) @returns {unknown} */
 function xacDebugInfoErr(opts) {
   const badMap = xacDebugBadMap((opts.get("debug-prefix-map-rev") ?? null));
   if (((!((opts.get("debug-prefix-map-rev") ?? null) === null)) &&
@@ -338,11 +1030,8 @@ function xacDebugInfoErr(opts) {
     (!al_truthy(xacWindowsTargetP(opts))) &&
     (!al_truthy(xacWasmTargetP(opts))))) {
     return ("-g is not supported for --target " + (opts.get("target") ?? null) + " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)");
-  } else if ((al_truthy(xacAppleTargetP(opts)) &&
-    ((!((opts.get("link-exe") ?? null) === null)) ||
-      (!((opts.get("link-shared") ?? null) === null)) ||
-      (!((opts.get("darwin-tmp-link") ?? null) === null))))) {
-    return ("-g is not supported with " + ((!((opts.get("link-shared") ?? null) === null)) ? "--link-shared" : ((!((opts.get("link-exe") ?? null) === null)) ? "--link-exe" : "temporary linking")) + " on Apple targets (Mach-O debug info lives in the .o for dsymutil/lldb; use --out-obj <path.o> -g and link with clang, or --link-staticlib <path.a> -g)");
+  } else if ((al_truthy(xacAppleDebugLinkP(opts)) && (!al_truthy(xacAppleLinkHostOkP())))) {
+    return ("-g with " + ((!((opts.get("link-shared") ?? null) === null)) ? "--link-shared" : ((!((opts.get("link-exe") ?? null) === null)) ? "--link-exe" : "temporary linking")) + " on Apple targets requires a macOS host with Apple clang and dsymutil (on Linux cross-compilation, use --out-obj <path.o> -g or --link-staticlib <path.a> -g)");
   } else if ((al_truthy(xacWindowsTargetP(opts)) &&
     ((!((opts.get("link-exe") ?? null) === null)) ||
       (!((opts.get("link-shared") ?? null) === null))))) {
@@ -1814,6 +2503,101 @@ function xacDoCompileObj(opts, compiler, t0) {
   }
 }
 
+/** Host dsymutil tool for Apple `-g` links: `$DSYMUTIL` when vetted, else `dsymutil` on PATH. */
+// local
+/** @caps (!fs-ro !exec !try) @returns {unknown} */
+function xacFindAppleDsymutil() {
+  const ev = xacGetenv("DSYMUTIL");
+  const hit = (((ev === null) || (al_len(ev) === 0n) || al_truthy(xacHasBadPathCtrlP(ev))) ? null : (al_truthy(xacAbsPathP(ev)) ? (al_truthy(xacJitSafeExecP(ev)) ? ev : null) : ((stringFind(ev, "/", 0n) >= 0n) ? null : xacFindHostBin(ev))));
+  if ((hit === null)) {
+    return xacFindHostBin("dsymutil");
+  } else {
+    return hit;
+  }
+}
+
+/** Preflight `dsymutil` when Apple `-g` linking needs `.dSYM` bundle generation before deleting the temp `.o`. */
+// local
+/** @param {XacOpts} opts @caps (!fs-ro !exec !try) @returns {XacResult<unknown>} */
+function xacPreflightAppleDsymutil(opts) {
+  if ((!al_truthy(xacAppleDebugLinkP(opts)))) {
+    return cons(true, null);
+  } else {
+    const ds = xacFindAppleDsymutil();
+    if ((ds === null)) {
+      return cons(
+        null,
+        ("-g with --" + al_or(xacLinkMode(opts), () => "link-exe") + " on Apple targets requires 'dsymutil' to generate <out>.dSYM" + " (not found on PATH; install Xcode Command Line Tools or set DSYMUTIL=/abs/path/dsymutil)")
+      );
+    } else {
+      return cons(true, ds);
+    }
+  }
+}
+
+/** True when `path` exists as a symbolic link (via `lstat`, S_IFLNK = 0120000 = 40960). */
+// local
+/** @param {string} path @caps (!fs-ro !try) @returns {boolean} */
+function xacAppleSymlinkP(path) {
+  const lst = xacTryLstat(path);
+  return (al_bool((!(lst === null))) && al_bool(((nth(2n, lst) & 61440n) === 40960n)));
+}
+
+/**
+ * Run `dsymutil <dest> -o <dest>.dSYM.tmp.<ns>` while `staged-obj` still exists, refuse pre-existing
+ * `<dest>.dSYM` symlinks, atomically publish only on success, and clean up `dest` + partial bundle on failure.
+ */
+// local
+/** @param {XacOpts} opts @param {string} dsymutil @param {string} dest @param {string} stagedObj @param {string} tmpDir @param {boolean} emitOk @param {boolean} willRun @param {boolean} tmpLink @param {string} bname @param {string} lerr @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
+function xacFinishAppleDsym(opts, dsymutil, dest, stagedObj, tmpDir, emitOk, willRun, tmpLink, bname, lerr, t0) {
+  const dsymOut = (dest + ".dSYM");
+  const stagedDsym = (dsymOut + ".tmp." + al_str(sysTimeNs()));
+  if (al_truthy(xacAppleSymlinkP(dsymOut))) {
+    xacSafeUnlink(stagedObj);
+    xacRmTempDir(tmpDir);
+    xacSafeUnlink(dest);
+    return xacErrOpts(opts, "compile", ("refusing symlinked dSYM output: " + dsymOut), 1n, t0);
+  } else {
+    const dex = sysExec([dsymutil, dest, "-o", stagedDsym], "");
+    const drc = nth(0n, dex);
+    const dout = nth(1n, dex);
+    const derr = nth(2n, dex);
+    xacSafeUnlink(stagedObj);
+    xacRmTempDir(tmpDir);
+    if ((!(drc === 0n))) {
+      xacRmTempDir(stagedDsym);
+      xacSafeUnlink(dest);
+      return xacEmitBuildFail(opts, dout, derr, drc, "dsymutil failed", t0);
+    } else if ((xacTryStat(stagedDsym) === null)) {
+      xacRmTempDir(stagedDsym);
+      xacSafeUnlink(dest);
+      return xacErrOpts(opts, "compile", ("dsymutil did not produce expected bundle: " + dsymOut), 1n, t0);
+    } else if (al_truthy(xacAppleSymlinkP(dsymOut))) {
+      xacRmTempDir(stagedDsym);
+      xacSafeUnlink(dest);
+      return xacErrOpts(opts, "compile", ("refusing symlinked dSYM output: " + dsymOut), 1n, t0);
+    } else {
+      if ((!(xacTryLstat(dsymOut) === null))) {
+        xacRmTempDir(dsymOut);
+      }
+      if ((!(al_truthy(sysRename(stagedDsym, dsymOut))))) {
+        xacRmTempDir(stagedDsym);
+        xacSafeUnlink(dest);
+        return xacErrOpts(opts, "compile", ("could not publish dSYM bundle: " + dsymOut), 1n, t0);
+      } else {
+        if (al_truthy(emitOk)) {
+          xacEmitBuildOk(opts, dest, bname, lerr, t0);
+        }
+        if (al_truthy(willRun)) {
+          return xacRunBuilt(opts, dest, tmpLink, bname, t0);
+        } else {
+          return 0n;
+        }
+      }
+    }
+  }
+}
+
 /**
  * `xac-do-compile-obj` for a resolved destination: a temporary macOS link runs only under --run or --acr (like the
  * Linux temporary ELF), prints no build line, and its executable is unlinked after the run.
@@ -1823,7 +2607,7 @@ function xacDoCompileObj(opts, compiler, t0) {
 function xacDoCompileObjAt(opts, compiler, t0) {
   return xacLetOkWith(
     e(xacErrOpts(opts, "compile", e, 1n, t0)),
-    linkTool(xacPreflightLinkTool(opts))(),
+    linkTool(xacPreflightLinkTool(opts))(dsymutilTool(xacPreflightAppleDsymutil(opts))),
     (() => {
       const outObj = (opts.get("out-obj") ?? null);
       const linkExe = (opts.get("link-exe") ?? null);
@@ -1890,11 +2674,20 @@ function xacDoCompileObjAt(opts, compiler, t0) {
             const lout = nth(1n, lex);
             const lerr = nth(2n, lex);
             const bname = ((!(linkStatic === null)) ? "link-staticlib" : ((!(linkShared === null)) ? "link-shared" : "link-exe"));
-            xacSafeUnlink(stagedObj);
+            const needDsym = al_bool((!(dsymutilTool === null)));
+            if ((!al_truthy(needDsym))) {
+              xacSafeUnlink(stagedObj);
+            }
             if ((!(lrc === 0n))) {
+              if (al_truthy(needDsym)) {
+                xacSafeUnlink(stagedObj);
+              }
               xacRmTempDir(tmpDir);
               return xacEmitBuildFail(opts, lout, lerr, lrc, (bname + " failed"), t0);
             } else if ((!al_truthy(xacRegularFileP(stagedLink)))) {
+              if (al_truthy(needDsym)) {
+                xacSafeUnlink(stagedObj);
+              }
               xacRmTempDir(tmpDir);
               if (al_truthy((opts.get("json") ?? null))) {
                 return xacEmitJsonErr("compile", xacPickErrMsg(lout, lerr, (bname + " produced no output")), 1n, t0);
@@ -1903,8 +2696,13 @@ function xacDoCompileObjAt(opts, compiler, t0) {
                 return xacErr((bname + " produced no output"));
               }
             } else if ((!(al_truthy(sysRename(stagedLink, dest))))) {
+              if (al_truthy(needDsym)) {
+                xacSafeUnlink(stagedObj);
+              }
               xacRmTempDir(tmpDir);
               return xacErrOpts(opts, "compile", ("could not publish output: " + dest), 1n, t0);
+            } else if (al_truthy(needDsym)) {
+              return xacFinishAppleDsym(opts, dsymutilTool, dest, stagedObj, tmpDir, emitOk, willRun, tmpLink, bname, lerr, t0);
             } else {
               xacRmTempDir(tmpDir);
               if (al_truthy(emitOk)) {

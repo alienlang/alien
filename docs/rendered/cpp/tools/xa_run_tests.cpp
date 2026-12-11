@@ -3884,6 +3884,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "p5-high-arity-leaf-inline",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p5arity",
+        xrt_aln_script(repo, "tests/compiler/p5_high_arity_leaf_inline_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "alien-s-selftest",
       "",
       std::vector<AlVal>{
@@ -4551,6 +4563,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         need_cd,
         "p4t3",
         xrt_aln_script(repo, "tests/compiler/p4_modcache_macho_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "p5-diag-macro-link",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p5t4",
+        xrt_aln_script(repo, "tests/compiler/p5_diag_macro_link_test.aln", nullptr),
         env_s,
       }
     ),

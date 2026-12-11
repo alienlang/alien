@@ -2950,7 +2950,7 @@ fun xaAirOptHInlineCalleeOkP(fn: Any?, dataKinds: Any?): Any? {
                     if (nrets > 1L) {
                         64L
                     } else {
-                        320L
+                        360L
                     }
                 }
                 nrets > 1L -> {
@@ -2975,7 +2975,7 @@ fun xaAirOptHInlineCalleeOkP(fn: Any?, dataKinds: Any?): Any? {
             }
             (nb >= 2L &&
                 nrets <= 4L &&
-                if (pureP != null) nb <= (if (nrets > 1L) 12L else 48L) else nb <= (if (nrets > 1L) 28L else 36L)) -> {
+                if (pureP != null) nb <= (if (nrets > 1L) 12L else 180L) else nb <= (if (nrets > 1L) 28L else 36L)) -> {
                 val blk0 = blocks[0]
                 val blkidx = xaAirFnBlkidx(fn)
                 return (xaListLen(xaAirBlkParams(blk0)) == xaListLen(xaAirFnParams(fn)) &&
@@ -3983,8 +3983,32 @@ fun xaAirOptHInlineInsts(insts: Any?, i: Any?, n: Any?, callerName: Any?, caller
             val cblk0 = cblocks[0]
             val cparams = xaAirBlkParams(cblk0)
             val totCni = if (cnb == 1L) xaAirBlkInsts(cblk0).size else xaAirOptHInlineCountInstsBlks(cblocks, 0L, cnb, 0L)
-            val estMax = totCni + (xaListLen(cargs) + (xaListLen(dsts) + cnb))
-            val callerBudget = if (calleeCaps == 0L) 360L else 300L
+            val nargs = xaListLen(cargs)
+            val estRaw = totCni + (nargs + (xaListLen(dsts) + cnb))
+            val tinyLeaf = (calleeCaps == 0L && totCni <= 20L && xaAirOptHFnLeafOnlyP(callee) != null)
+            val constBonus = (calleeCaps == 0L &&
+                nargs >= 4L &&
+                run {
+                    val nc = xaAirOptHInlineConstArgs(cargs, curVt, 0L)
+                    (nc >= 4L && (nc * 2L) >= nargs)
+                })
+            val estMax = if (tinyLeaf != null || constBonus != null) estRaw shr 2L else estRaw
+            val callerBudget = run {
+                when {
+                    tinyLeaf != null -> {
+                        1600L
+                    }
+                    constBonus != null -> {
+                        1200L
+                    }
+                    calleeCaps == 0L -> {
+                        400L
+                    }
+                    else -> {
+                        300L
+                    }
+                }
+            }
             val canInline = (xaAirCapAllowedP(calleeCaps, callerCaps) != null &&
                 (added + estMax) <= callerBudget &&
                 xaAirOptHInlineArgsMatchP(cargs, cparams, curVt) != null &&
@@ -4116,7 +4140,14 @@ fun xaAirOptHInlineInsts(insts: Any?, i: Any?, n: Any?, callerName: Any?, caller
                         xaAirOptHInlinePostSlotFacts(dsts, xaAirFnName(callee), fnFixM, xaAirInstFacts(ins)),
                         null
                     )
-                    val netAdded = totCni + (bpEmit + cnb)
+                    val netAdded = run {
+                        val raw = totCni + (bpEmit + cnb)
+                        if (tinyLeaf != null || constBonus != null) {
+                            raw shr 2L
+                        } else {
+                            raw
+                        }
+                    }
                     return xaAirOptHInlineInsts(
                         insts,
                         i + 1L,
@@ -4836,9 +4867,11 @@ fun xaAirOptHInlineM4bFns(funcs: Any?, dataKinds: Any?): Any? {
     return xaAirW13bPromoteMod(
         xaAirIpaRetSroa(
             xaAirOptHInlineLeafLoopsFns(
-                xaAirOptHInlineLocalFns(
-                    xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
-                    dataKinds
+                xaAirIpaSpecFixnum(
+                    xaAirOptHInlineLocalFns(
+                        xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds),
+                        dataKinds
+                    )
                 ),
                 dataKinds
             ),

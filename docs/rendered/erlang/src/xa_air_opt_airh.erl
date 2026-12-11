@@ -3266,7 +3266,7 @@ xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds) ->
             MaxInsts = case al_truthy(PureP) of
                 true -> case (Nrets > 1) of
                     true -> 64;
-                    false -> 320
+                    false -> 360
                 end;
                 false -> case (Nrets > 1) of
                     true -> 160;
@@ -3307,7 +3307,7 @@ xa_air_opt_h_inline_callee_ok_p(Fn, DataKinds) ->
                         true ->
                             (Nb =< case (Nrets > 1) of
                         true -> 12;
-                        false -> 48
+                        false -> 180
                     end);
                         false ->
                             (Nb =< case (Nrets > 1) of
@@ -4383,10 +4383,38 @@ xa_air_opt_h_inline_insts(Insts, I, N, CallerName, CallerCaps, CandMap, FnFixM, 
                         true -> al_len(xa_air_blk_insts(Cblk0));
                         false -> xa_air_opt_h_inline_count_insts_blks(Cblocks, 0, Cnb, 0)
                     end,
-                    EstMax = al_wrap((TotCni + al_wrap((xa_list_len(Cargs) + al_wrap((xa_list_len(Dsts) + Cnb)))))),
-                    CallerBudget = case (CalleeCaps =:= 0) of
-                        true -> 360;
-                        false -> 300
+                    Nargs = xa_list_len(Cargs),
+                    EstRaw = al_wrap((TotCni + al_wrap((Nargs + al_wrap((xa_list_len(Dsts) + Cnb)))))),
+                    TinyLeaf = case (CalleeCaps =:= 0) of
+                        true ->
+                            case (TotCni =< 20) of true -> xa_air_opt_h_fn_leaf_only_p(Callee); false -> nil end;
+                        false -> nil
+                    end,
+                    ConstBonus = case (CalleeCaps =:= 0) of
+                        true ->
+                            case (Nargs >= 4) of
+                                true ->
+                                    begin
+                                        Nc = xa_air_opt_h_inline_const_args(Cargs, CurVt, 0),
+                                        ((Nc >= 4) andalso (al_wrap((Nc * 2)) >= Nargs))
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    EstMax = case (al_truthy(TinyLeaf) orelse al_truthy(ConstBonus)) of
+                        true -> (EstRaw bsr 2);
+                        false -> EstRaw
+                    end,
+                    CallerBudget = case al_truthy(TinyLeaf) of
+                        true -> 1600;
+                        false -> case al_truthy(ConstBonus) of
+                            true -> 1200;
+                            false -> case (CalleeCaps =:= 0) of
+                                true -> 400;
+                                false -> 300
+                            end
+                        end
                     end,
                     CanInline = case al_truthy(xa_air_cap_allowed_p(CalleeCaps, CallerCaps)) of
                         true ->
@@ -4540,7 +4568,13 @@ xa_air_opt_h_inline_insts(Insts, I, N, CallerName, CallerCaps, CandMap, FnFixM, 
                                 xa_air_opt_h_inline_post_slot_facts(Dsts, xa_air_fn_name(Callee), FnFixM, xa_air_inst_facts(Ins)),
                                 nil
                             ),
-                            NetAdded_1 = al_wrap((TotCni + al_wrap((BpEmit + Cnb)))),
+                            NetAdded_1 = begin
+                                Raw = al_wrap((TotCni + al_wrap((BpEmit + Cnb)))),
+                                case (al_truthy(TinyLeaf) orelse al_truthy(ConstBonus)) of
+                                    true -> (Raw bsr 2);
+                                    false -> Raw
+                                end
+                            end,
                             xa_air_opt_h_inline_insts(
                                 Insts,
                                 al_wrap((I + 1)),
@@ -5332,9 +5366,11 @@ xa_air_opt_h_inline_m4b_fns(Funcs, DataKinds) ->
     xa_air_w13b_promote_mod(
         xa_air_ipa_ret_sroa(
             xa_air_opt_h_inline_leaf_loops_fns(
-                xa_air_opt_h_inline_local_fns(
-                    xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(Funcs), DataKinds), DataKinds),
-                    DataKinds
+                xa_air_ipa_spec_fixnum(
+                    xa_air_opt_h_inline_local_fns(
+                        xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(Funcs), DataKinds), DataKinds),
+                        DataKinds
+                    )
                 ),
                 DataKinds
             ),

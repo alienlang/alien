@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 57 fns, 0 structs | 36 effectful]
+% [Alien pure view (erlang) | 58 fns, 0 structs | 36 effectful]
 % effects: sys-exec=21
 -module(alien_mod).
 -export([xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_mk_entries/3, xal_st_cache_entry_checks/1, xal_st_moved_plan_check/1, xal_st_bad_comp_script/0, xal_st_unsigned_p/1, xal_st_compiler_output_check/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_init_freeze_top_order/0, xal_st_check_btbl_elf/6, xal_st_btbl_short_clo_guards/1, xal_st_btbl_and_xao7/0, xal_st_reloc_slice_bias/0, xal_st_btbl_framing/0, xal_st_a64_tests/0, xal_st_xif_write_units/4, xal_st_xif_backends/7, xal_st_xif_build_on/7, xal_st_xif_build/5, xal_st_which_in/2, xal_st_which_local/1, xal_st_which/1, xal_st_find_qemu/0, xal_st_xif_resolution/1, xal_st_xif_t9c_cross_unit/1, xal_st_xif_adt_bases/2, xal_st_r16_malformed/0, xal_st_r18_alias_chain_loop/4, xal_st_r18_alias_chain/2, xal_st_r16_xao_checks/2, xal_run_self_test_all/1]).
@@ -111,7 +111,7 @@ xal_parse_cli(Args, Opts) ->
                                                                                     Ntgt = xal_norm_target(al_car(Rem)),
                                                                                     case al_truthy(Ntgt) of
                                                                                         true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 8, Ntgt));
-                                                                                        false -> {values, nil, ("Invalid --target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " ++ al_car(Rem))}
+                                                                                        false -> {values, nil, ("Invalid --target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): " ++ al_car(Rem))}
                                                                                     end
                                                                             end;
                                                                             false -> case (Flag =:= "--workers") of
@@ -316,17 +316,29 @@ xal_json_bool(B) ->
         false -> "false"
     end.
 
-%% Print pretty-printed JSON build statistics (honest Mach-O fields for Darwin, ELF/XAO fields for Linux).
+%% True when `tgt` uses the archive/object-cache build summary schema (Darwin, iOS, iOS-Sim, Win64).
+% local
+% -spec xal_ext_summary_target_p(string()) -> boolean().
+xal_ext_summary_target_p(Tgt) ->
+    ((Tgt =:= "aarch64-apple-darwin") orelse
+        (Tgt =:= "aarch64-apple-ios") orelse
+        (Tgt =:= "aarch64-apple-ios-sim") orelse
+        (Tgt =:= "x86_64-pc-windows-msvc")).
+
+%% Print pretty-printed JSON build statistics (object/archive fields for Apple/Win64, ELF/XAO fields for Linux).
 % !caps: !io
 % -spec xal_print_build_json(list()) -> any().
 xal_print_build_json(St) ->
-    case (al_vec_get_or(St, 25, "") =:= "aarch64-apple-darwin") of
+    Tgt = al_vec_get_or(St, 25, ""),
+    case al_truthy(xal_ext_summary_target_p(Tgt)) of
         true ->
             print(
                 bytes_concat(
                     [
                         "{\n",
-                        "  \"target\": \"aarch64-apple-darwin\",\n",
+                        "  \"target\": ",
+                        xal_json_str(Tgt),
+                        ",\n",
                         "  \"out_path\": ",
                         xal_json_str(al_at(St, 0)),
                         ",\n",
@@ -466,7 +478,7 @@ xal_print_build_json(St) ->
 % !caps: !io
 % -spec xal_print_build_text(list()) -> any().
 xal_print_build_text(St) ->
-    case (al_vec_get_or(St, 25, "") =:= "aarch64-apple-darwin") of
+    case al_truthy(xal_ext_summary_target_p(al_vec_get_or(St, 25, ""))) of
         true ->
             print(
                 bytes_concat(

@@ -150,7 +150,7 @@ Wave 4B adds **`unfilter-str-to-u8!`** (for flat and streaming-assembled `str` r
   - `pos >= 0`, `rb > 0`, `1 <= bpp <= 8`, `rb % bpp == 0`, `ft in 0..4`, and subtraction-based source bounds `rb <= src-len - pos - 1`.
   - Subtraction-based destination bounds: `row-off >= 0`, `row-off <= dlen`, `rb <= dlen - row-off`; when `has-prev` is true, `prev-off >= 0`, `prev-off <= dlen`, `rb <= dlen - prev-off`.
   - **Strict span disjointness when `has-prev` is true:** `(or (fx<= (fx+ row-off rb) prev-off) (fx<= (fx+ prev-off rb) row-off))` (rejecting overlapping spans with `res/Err "png: overlapping scanline spans"` before any write; in [`decode-direct-str-rows`](../lib/png_filter.aln#L507), `prev-off == (y - 1) * rb` is strictly disjoint from `row-off == y * rb`).
-  - Adam7 ([`decode-a7-str-passes`](../lib/png_filter.aln#L691)), sub-byte 1/2/4-bit, `tRNS`, and palette rows ([`decode-nonint-str-rows`](../lib/png_filter.aln#L605)) keep [`unfilter-str-row`](../lib/png_unfilter.aln#L489) unchanged.
+  - Adam7 ([`decode-a7-str-passes`](../lib/png_filter.aln#L704)), sub-byte 1/2/4-bit, `tRNS`, and palette rows ([`decode-nonint-str-rows`](../lib/png_filter.aln#L618)) keep [`unfilter-str-row`](../lib/png_unfilter.aln#L489) unchanged.
 
 ## 5. W4B-D: VP8L Stage-2 Decode Sweep (`lib/webp_{huffman,pixels,transform,lossless}.aln`)
 

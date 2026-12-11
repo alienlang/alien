@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 130 fns, 0 structs | 18 effectful]
+// [Alien pure view (go) | 151 fns, 0 structs | 18 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -2741,6 +2741,12 @@ func xatRunPhase0(cfg any) any {
 				badTr := xatAuditTailRec(forms)
 				badNs := xatAppendList(xatCheckNsLoop(names, nil), xatCheckTypeNsLoop(tnames, nil))
 				borG := xatPhase0T21Selfcheck(rawForms)
+				fmG := alOr(
+					xatPhase0ForwardMacroSelfcheck(),
+					func() any {
+						return xatPhase0ForwardMacroGuardCompiler(rawForms)
+					},
+				)
 				t18g := alOr(
 					xatPhase0T18cGuardSelfcheck(),
 					func() any {
@@ -2749,6 +2755,8 @@ func xatRunPhase0(cfg any) any {
 				)
 				if alTruthy(borG) {
 					return alCat("Phase 0 linear length source guard: ", borG)
+				} else if alTruthy(fmG) {
+					return alCat("Phase 0 forward-macro ordering guard: ", fmG)
 				} else if alTruthy(t18g) {
 					return alCat("Phase 0 Wave-T18 borrow source guard: ", t18g)
 				} else if (!(dupDefs == nil)) {
@@ -3165,6 +3173,532 @@ func xatPhase0T18cGuardSelfcheck() any {
 		return "auditor self-check: a (&vec i64) parameter was not caught"
 	} else if alTruthy(xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))"))) {
 		return "auditor self-check: &rest, &open or a string literal was taken for a borrow type"
+	} else {
+		return nil
+	}
+}
+
+// Lowercase symbol name string, or nil when `x` is not a non-nil symbol.
+// local
+func xatFmSymName(x any) any {
+	if (symbolp(x) && (!(x == nil))) {
+		return stringDowncase(alStr(x))
+	} else {
+		return nil
+	}
+}
+
+// Collect `(defmacro <name> ...)` inside a `(module <name> <body...>)` form, failing on duplicate `defmacro`.
+// local
+func xatFmCollectModDefs(body any, idx int64, defs any) any {
+	if (!pairp(body)) {
+		return alCons(true, defs)
+	} else {
+		f := alHead(body)
+		h := func() any { if pairp(f) { return xatFmSymName(alHead(f)) }; return nil }()
+		if (alEqual(h, "defmacro") && pairp(alTail(f))) {
+			mn := xatFmSymName(alHead(alTail(f)))
+			if (mn == nil) {
+				return xatFmCollectModDefs(alTail(body), idx, defs)
+			} else if alHas(defs, mn) {
+				return alCons(nil, alCat("duplicate defmacro ", mn, " inside module at top-level form #", alStr(idx), " (first defined at form #", alStr(alGet(defs, mn)), ")"))
+			} else {
+				return xatFmCollectModDefs(alTail(body), idx, alPut(defs, mn, idx))
+			}
+		} else {
+			return xatFmCollectModDefs(alTail(body), idx, defs)
+		}
+	}
+}
+
+// Collect top-level and module-level `(defmacro <name> ...)` first definition indices; fails on duplicate `defmacro`.
+// local
+func xatFmCollectDefs(forms any, idx int64, defs any) any {
+	if (forms == nil) {
+		return alCons(true, defs)
+	} else {
+		f := alHead(forms)
+		h := func() any { if pairp(f) { return xatFmSymName(alHead(f)) }; return nil }()
+		if (alEqual(h, "defmacro") && pairp(alTail(f))) {
+			mn := xatFmSymName(alHead(alTail(f)))
+			if (mn == nil) {
+				return xatFmCollectDefs(alTail(forms), alWrap((idx + 1)), defs)
+			} else if alHas(defs, mn) {
+				return alCons(nil, alCat("duplicate defmacro ", mn, " at top-level form #", alStr(idx), " (first defined at form #", alStr(alGet(defs, mn)), ")"))
+			} else {
+				return xatFmCollectDefs(alTail(forms), alWrap((idx + 1)), alPut(defs, mn, idx))
+			}
+		} else if (alEqual(h, "module") && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
+			mr := xatFmCollectModDefs(alTail(alTail(f)), idx, defs)
+			if (alHead(mr) == nil) {
+				return mr
+			} else {
+				return xatFmCollectDefs(alTail(forms), alWrap((idx + 1)), alTail(mr))
+			}
+		} else {
+			return xatFmCollectDefs(alTail(forms), alWrap((idx + 1)), defs)
+		}
+	}
+}
+
+// Bind parameter names from a `def`/`lambda`/`fn` parameter list (supporting typed `(p T)` and `&rest`) into `env`.
+// local
+func xatFmBindParams(ps any, env any) any {
+	if (!pairp(ps)) {
+		return env
+	} else {
+		p := alHead(ps)
+		pn := func() any {
+			if symbolp(p) {
+				return xatFmSymName(p)
+			} else if (pairp(p) && symbolp(alHead(p))) {
+				return xatFmSymName(alHead(p))
+			} else {
+				return nil
+			}
+		}()
+		if ((pn == nil) || alEqual(pn, "&rest")) {
+			return xatFmBindParams(alTail(ps), env)
+		} else {
+			return xatFmBindParams(alTail(ps), alPut(env, pn, true))
+		}
+	}
+}
+
+// Skip optional `-> <ret>` and `!cap` / `(!cap ...)` effect specs at the start of a `def` body.
+// local
+func xatFmSkipDefSig(body any) any {
+	b1 := func() any { if (pairp(body) && alEqual(xatFmSymName(alHead(body)), "->") && pairp(alTail(body))) { return alTail(alTail(body)) }; return body }()
+	h := func() any { if pairp(b1) { return alHead(b1) }; return nil }()
+	isEff := ((symbolp(h) && (!(h == nil)) && (alLen(alStr(h)) > 1) && (alAt(alStr(h), 0) == 33)) ||
+		(pairp(h) &&
+			symbolp(alHead(h)) &&
+			(!(alHead(h) == nil)) &&
+			(alLen(alStr(alHead(h))) > 1) &&
+			(alAt(alStr(alHead(h)), 0) == 33)))
+	if (alTruthy(isEff) && pairp(alTail(b1))) {
+		return alTail(b1)
+	} else {
+		return b1
+	}
+}
+
+// Push every expression in `xs` onto the forward-macro walker stack with `(env . qq-depth)`.
+// local
+func xatFmPushAll(xs any, env any, qq int64, stk any) any {
+	if (!pairp(xs)) {
+		return stk
+	} else {
+		return xatFmPushAll(alTail(xs), env, qq, alCons([]any{alHead(xs), env, qq}, stk))
+	}
+}
+
+// Push `let` binding init expressions in `env` and collect bound variable names into `env2`.
+// local
+func xatFmPushLet(binds any, env any, stk any, env2 any) any {
+	if (!pairp(binds)) {
+		return alCons(stk, env2)
+	} else {
+		b := alHead(binds)
+		if (pairp(b) && symbolp(alHead(b))) {
+			vn := xatFmSymName(alHead(b))
+			stk1 := func() any { if pairp(alTail(b)) { return alCons([]any{alHead(alTail(b)), env, 0}, stk) }; return stk }()
+			return xatFmPushLet(
+				alTail(binds),
+				env,
+				stk1,
+				func() any { if alTruthy(vn) { return alPut(env2, vn, true) }; return env2 }(),
+			)
+		} else if symbolp(b) {
+			vn := xatFmSymName(b)
+			return xatFmPushLet(
+				alTail(binds),
+				env,
+				stk,
+				func() any { if alTruthy(vn) { return alPut(env2, vn, true) }; return env2 }(),
+			)
+		} else {
+			return xatFmPushLet(alTail(binds), env, stk, env2)
+		}
+	}
+}
+
+// Push `let*` binding init expressions sequentially, extending `env` after each binding.
+// local
+func xatFmPushLetStar(binds any, env any, stk any) any {
+	if (!pairp(binds)) {
+		return alCons(stk, env)
+	} else {
+		b := alHead(binds)
+		if (pairp(b) && symbolp(alHead(b))) {
+			vn := xatFmSymName(alHead(b))
+			stk1 := func() any { if pairp(alTail(b)) { return alCons([]any{alHead(alTail(b)), env, 0}, stk) }; return stk }()
+			return xatFmPushLetStar(
+				alTail(binds),
+				func() any { if alTruthy(vn) { return alPut(env, vn, true) }; return env }(),
+				stk1,
+			)
+		} else if symbolp(b) {
+			vn := xatFmSymName(b)
+			return xatFmPushLetStar(
+				alTail(binds),
+				func() any { if alTruthy(vn) { return alPut(env, vn, true) }; return env }(),
+				stk,
+			)
+		} else {
+			return xatFmPushLetStar(alTail(binds), env, stk)
+		}
+	}
+}
+
+// Push `cond` clause test and body expressions onto `stk` without treating clause heads as calls.
+// local
+func xatFmPushCond(clauses any, env any, stk any) any {
+	if (!pairp(clauses)) {
+		return stk
+	} else {
+		cl := alHead(clauses)
+		return xatFmPushCond(
+			alTail(clauses),
+			env,
+			func() any { if pairp(cl) { return xatFmPushAll(cl, env, 0, stk) }; return stk }(),
+		)
+	}
+}
+
+// Push `case` clause body expressions onto `stk` while skipping quoted key datums.
+// local
+func xatFmPushCase(clauses any, env any, stk any) any {
+	if (!pairp(clauses)) {
+		return stk
+	} else {
+		cl := alHead(clauses)
+		return xatFmPushCase(
+			alTail(clauses),
+			env,
+			func() any { if (pairp(cl) && pairp(alTail(cl))) { return xatFmPushAll(alTail(cl), env, 0, stk) }; return stk }(),
+		)
+	}
+}
+
+// Bind pattern variable names from a `match` pattern (skipping `_`, literals, and constructor heads) into `env`.
+// local
+func xatFmBindPatStk(pstk any, env any) any {
+	if (pstk == nil) {
+		return env
+	} else {
+		p := alHead(pstk)
+		rest := alTail(pstk)
+		if (symbolp(p) && (!(p == nil))) {
+			pn := xatFmSymName(p)
+			if ((pn == nil) || alEqual(pn, "_") || alEqual(pn, "t") || alEqual(pn, "nil")) {
+				return xatFmBindPatStk(rest, env)
+			} else {
+				return xatFmBindPatStk(rest, alPut(env, pn, true))
+			}
+		} else if pairp(p) {
+			return xatFmBindPatStk(xatFmPushPatArgs(alTail(p), rest), env)
+		} else {
+			return xatFmBindPatStk(rest, env)
+		}
+	}
+}
+
+// Push sub-patterns of a compound `match` pattern onto the pattern-binding stack.
+// local
+func xatFmPushPatArgs(xs any, pstk any) any {
+	if (!pairp(xs)) {
+		return pstk
+	} else {
+		return xatFmPushPatArgs(alTail(xs), alCons(alHead(xs), pstk))
+	}
+}
+
+// Push `match` clause bodies onto `stk` with each clause's pattern variables bound in `env`.
+// local
+func xatFmPushMatch(clauses any, env any, stk any) any {
+	if (!pairp(clauses)) {
+		return stk
+	} else {
+		cl := alHead(clauses)
+		if (pairp(cl) && pairp(alTail(cl))) {
+			env2 := xatFmBindPatStk([]any{alHead(cl)}, env)
+			return xatFmPushMatch(alTail(clauses), env, xatFmPushAll(alTail(cl), env2, 0, stk))
+		} else {
+			return xatFmPushMatch(alTail(clauses), env, stk)
+		}
+	}
+}
+
+// Explicit-stack worker checking one top-level form at `idx` for calls to any `defmacro` defined at `def-idx > idx`.
+// Returns `(cons err used)` where `err` is nil on success and `used` tracks hit allowlist keys.
+// local
+func xatFmWalk(stk any, idx int64, caller string, defs any, allow any, used any) any {
+	if (stk == nil) {
+		return alCons(nil, used)
+	} else {
+		item := alHead(stk)
+		rest := alTail(stk)
+		ex := alAt(item, 0)
+		env := alAt(item, 1)
+		qq := alAt(item, 2)
+		if (!pairp(ex)) {
+			return xatFmWalk(rest, idx, caller, defs, allow, used)
+		} else {
+			h := xatFmSymName(alHead(ex))
+			args := alTail(ex)
+			if (qq > 0) {
+				if alEqual(h, "quasiquote") {
+					return xatFmWalk(
+						func() any { if pairp(args) { return alCons([]any{alHead(args), env, alWrap((qq + 1))}, rest) }; return rest }(),
+						idx,
+						caller,
+						defs,
+						allow,
+						used,
+					)
+				} else if (alEqual(h, "unquote") || alEqual(h, "unquote-splicing")) {
+					return xatFmWalk(
+						func() any { if pairp(args) { return alCons([]any{alHead(args), env, alWrap((qq - 1))}, rest) }; return rest }(),
+						idx,
+						caller,
+						defs,
+						allow,
+						used,
+					)
+				} else {
+					return xatFmWalk(
+						alCons([]any{alHead(ex), env, qq}, alCons([]any{args, env, qq}, rest)),
+						idx,
+						caller,
+						defs,
+						allow,
+						used,
+					)
+				}
+			} else if (alEqual(h, "quote") ||
+				alEqual(h, "defmacro") ||
+				alEqual(h, "struct") ||
+				alEqual(h, "defstruct")) {
+				return xatFmWalk(rest, idx, caller, defs, allow, used)
+			} else if alEqual(h, "quasiquote") {
+				return xatFmWalk(
+					func() any { if pairp(args) { return alCons([]any{alHead(args), env, 1}, rest) }; return rest }(),
+					idx,
+					caller,
+					defs,
+					allow,
+					used,
+				)
+			} else if (alEqual(h, "def") || alEqual(h, "def-") || alEqual(h, "defun") || alEqual(h, "defun-local")) {
+				if (pairp(args) && pairp(alTail(args))) {
+					env2 := xatFmBindParams(alHead(alTail(args)), env)
+					body := xatFmSkipDefSig(alTail(alTail(args)))
+					return xatFmWalk(xatFmPushAll(body, env2, 0, rest), idx, caller, defs, allow, used)
+				} else {
+					return xatFmWalk(rest, idx, caller, defs, allow, used)
+				}
+			} else if (alEqual(h, "lambda") || alEqual(h, "fn")) {
+				if pairp(args) {
+					env2 := xatFmBindParams(alHead(args), env)
+					return xatFmWalk(xatFmPushAll(alTail(args), env2, 0, rest), idx, caller, defs, allow, used)
+				} else {
+					return xatFmWalk(rest, idx, caller, defs, allow, used)
+				}
+			} else if alEqual(h, "let") {
+				if pairp(args) {
+					if (symbolp(alHead(args)) && (!(alHead(args) == nil)) && pairp(alTail(args))) {
+						ln := xatFmSymName(alHead(args))
+						lr := xatFmPushLet(
+							alHead(alTail(args)),
+							env,
+							rest,
+							func() any { if alTruthy(ln) { return alPut(env, ln, true) }; return env }(),
+						)
+						return xatFmWalk(
+							xatFmPushAll(alTail(alTail(args)), alTail(lr), 0, alHead(lr)),
+							idx,
+							caller,
+							defs,
+							allow,
+							used,
+						)
+					} else {
+						lr := xatFmPushLet(alHead(args), env, rest, env)
+						return xatFmWalk(xatFmPushAll(alTail(args), alTail(lr), 0, alHead(lr)), idx, caller, defs, allow, used)
+					}
+				} else {
+					return xatFmWalk(rest, idx, caller, defs, allow, used)
+				}
+			} else if alEqual(h, "let*") {
+				if pairp(args) {
+					lr := xatFmPushLetStar(alHead(args), env, rest)
+					return xatFmWalk(xatFmPushAll(alTail(args), alTail(lr), 0, alHead(lr)), idx, caller, defs, allow, used)
+				} else {
+					return xatFmWalk(rest, idx, caller, defs, allow, used)
+				}
+			} else if alEqual(h, "bind") {
+				if (pairp(args) && pairp(alTail(args))) {
+					env2 := xatFmBindParams(alHead(args), env)
+					stk1 := alCons([]any{alHead(alTail(args)), env, 0}, rest)
+					return xatFmWalk(xatFmPushAll(alTail(alTail(args)), env2, 0, stk1), idx, caller, defs, allow, used)
+				} else {
+					return xatFmWalk(rest, idx, caller, defs, allow, used)
+				}
+			} else if alEqual(h, "cond") {
+				return xatFmWalk(xatFmPushCond(args, env, rest), idx, caller, defs, allow, used)
+			} else if alEqual(h, "case") {
+				if pairp(args) {
+					stk1 := alCons([]any{alHead(args), env, 0}, xatFmPushCase(alTail(args), env, rest))
+					return xatFmWalk(stk1, idx, caller, defs, allow, used)
+				} else {
+					return xatFmWalk(rest, idx, caller, defs, allow, used)
+				}
+			} else if alEqual(h, "match") {
+				if pairp(args) {
+					stk1 := alCons([]any{alHead(args), env, 0}, xatFmPushMatch(alTail(args), env, rest))
+					return xatFmWalk(stk1, idx, caller, defs, allow, used)
+				} else {
+					return xatFmWalk(rest, idx, caller, defs, allow, used)
+				}
+			} else if ((!(h == nil)) && alHas(defs, h) && (!(alHas(env, h))) && (idx < alGet(defs, h))) {
+				akey := alCat(caller, ":", h)
+				if (alTruthy(allow) && alHas(allow, akey)) {
+					return xatFmWalk(xatFmPushAll(args, env, 0, rest), idx, caller, defs, allow, alPut(used, akey, true))
+				} else {
+					return alCons(alCat("forward macro call (", h, ") in ", caller, " (top-level form #", alStr(idx), ") before (defmacro ", h, " ...) at form #", alStr(alGet(defs, h))), used)
+				}
+			} else {
+				stk1 := func() any { if pairp(alHead(ex)) { return alCons([]any{alHead(ex), env, 0}, rest) }; return rest }()
+				return xatFmWalk(xatFmPushAll(args, env, 0, stk1), idx, caller, defs, allow, used)
+			}
+		}
+	}
+}
+
+// Extract a human-readable top-level caller name for diagnostics.
+// local
+func xatFmCallerName(f any, idx int64) string {
+	h := func() any { if pairp(f) { return xatFmSymName(alHead(f)) }; return nil }()
+	if ((alEqual(h, "def") || alEqual(h, "def-") || alEqual(h, "defun") || alEqual(h, "defun-local")) &&
+		pairp(alTail(f))) {
+		hdr := alHead(alTail(f))
+		if symbolp(hdr) {
+			return alStr(hdr)
+		} else if (pairp(hdr) && symbolp(alHead(hdr))) {
+			return alStr(alHead(hdr))
+		} else {
+			return alCat("top-level#", alStr(idx))
+		}
+	} else {
+		return alCat("top-level#", alStr(idx))
+	}
+}
+
+// Verify every key in `allow` was exercised by the scan so stale allowlist entries fail closed as a ratchet.
+// local
+func xatFmCheckStaleAllow(keys any, used any) any {
+	if (keys == nil) {
+		return nil
+	} else {
+		k := alHead(keys)
+		if (!(alHas(used, k))) {
+			return alCat("stale forward-macro allowlist entry: ", k, " (remove from allowlist)")
+		} else {
+			return xatFmCheckStaleAllow(alTail(keys), used)
+		}
+	}
+}
+
+// Scan all top-level forms in order, failing on any forward macro invocation or stale allowlist entry.
+// local
+func xatFmScanForms(forms any, idx int64, defs any, allow any, used any) any {
+	if (forms == nil) {
+		if alTruthy(allow) {
+			return xatFmCheckStaleAllow(mapKeys(allow), used)
+		} else {
+			return nil
+		}
+	} else {
+		f := alHead(forms)
+		caller := xatFmCallerName(f, idx)
+		wr := xatFmWalk([]any{[]any{f, map[any]any{}, 0}}, idx, caller, defs, allow, used)
+		if alTruthy(alHead(wr)) {
+			return alHead(wr)
+		} else {
+			return xatFmScanForms(alTail(forms), alWrap((idx + 1)), defs, allow, alTail(wr))
+		}
+	}
+}
+
+// Run the forward-macro ordering guard with an optional allowlist (ratcheted for stale entries).
+// local
+func xatFmRunGuard(rawForms any, allow any) any {
+	dr := xatFmCollectDefs(rawForms, 0, map[any]any{})
+	if (alHead(dr) == nil) {
+		return alTail(dr)
+	} else if (alLen(alTail(dr)) == 0) {
+		if alTruthy(allow) {
+			return xatFmCheckStaleAllow(mapKeys(allow), map[any]any{})
+		} else {
+			return nil
+		}
+	} else {
+		return xatFmScanForms(rawForms, 0, alTail(dr), allow, map[any]any{})
+	}
+}
+
+// Phase 0 static forward-macro ordering guard (strict, zero allowlist): every call to a `defmacro` must appear
+// after its `(defmacro ...)` definition so cold Stage-0 bootstrap never fails where warm Stage-2 passes.
+func xatPhase0ForwardMacroGuard(rawForms any) any {
+	return xatFmRunGuard(rawForms, nil)
+}
+
+// Compiler-tree wrapper for `xat-phase0-forward-macro-guard`: ratchets 6 pre-existing non-x64-bootstrap callers
+// (`xa_obj_coff.aln`, `xa_be_a64_prog_b.aln`, `xa_be_wasm_diet.aln`) while failing closed on any new or stale entry.
+func xatPhase0ForwardMacroGuardCompiler(rawForms any) any {
+	return xatFmRunGuard(
+		rawForms,
+		map[any]any{
+			"xa-obj-coff-init-program-ir-qs:xa-cmod-upd": true,
+			"xa-be-a64-compile-jit:xa-cmod-upd": true,
+			"xa-be-a64-compile-jit-sandbox:xa-cmod-upd": true,
+			"xa-be-wasm-num-ty-p:xa-str-in": true,
+			"xa-be-wasm-blk-fxcall-var:xa-str-in": true,
+			"xa-be-wasm-spec-f64-insts:xa-str-in": true,
+		},
+	)
+}
+
+// Self-check of the forward-macro ordering guard covering post-def use, forward use, lexical shadowing,
+// struct/match/named-let forms, quote/quasiquote data, duplicate defmacro (top & module), and stale allowlist.
+func xatPhase0ForwardMacroSelfcheck() any {
+	okPost := "(defmacro xa-m (x) x) (def xa-f (a) (xa-m a))"
+	badFwd := "(def xa-f (a) (xa-m a)) (defmacro xa-m (x) x)"
+	okShadow := "(def xa-f (xa-m) (xa-m 1)) (def xa-g (x) (let ((xa-m x)) (xa-m 1))) (def xa-h (x) (let* ((xa-m x)) (xa-m 1))) (def xa-k () (lambda (xa-m) (xa-m 1))) (defmacro xa-m (x) x)"
+	okForms := "(struct xa-s (xa-m i64)) (defstruct xa-s2 (xa-m i64)) (def xa-f (v) (match v ((Some xa-m) (xa-m 1)))) (def xa-g () (let xa-m ((n 0)) (if (= n 0) 0 (xa-m 0)))) (defmacro xa-m (x) x)"
+	okQuote := "(def xa-f () (list '(xa-m 1) `(xa-m 2))) (defmacro xa-m (x) x)"
+	badUnq := "(def xa-f () `(ok ,(xa-m 1))) (defmacro xa-m (x) x)"
+	badDup := "(defmacro xa-m (x) x) (defmacro xa-m (x) x)"
+	badMdup := "(module M (defmacro xa-m (x) x) (defmacro xa-m (y) y))"
+	if alTruthy(xatPhase0ForwardMacroGuard(xaStdParseLisp(okPost))) {
+		return "forward-macro self-check: valid post-defmacro use was rejected"
+	} else if (xatPhase0ForwardMacroGuard(xaStdParseLisp(badFwd)) == nil) {
+		return "forward-macro self-check: forward macro call before defmacro was not caught"
+	} else if alTruthy(xatPhase0ForwardMacroGuard(xaStdParseLisp(okShadow))) {
+		return "forward-macro self-check: lexically shadowed macro name was falsely rejected"
+	} else if alTruthy(xatPhase0ForwardMacroGuard(xaStdParseLisp(okForms))) {
+		return "forward-macro self-check: struct/match/named-let binding was falsely rejected"
+	} else if alTruthy(xatPhase0ForwardMacroGuard(xaStdParseLisp(okQuote))) {
+		return "forward-macro self-check: quoted/quasiquoted macro name was falsely rejected"
+	} else if (xatPhase0ForwardMacroGuard(xaStdParseLisp(badUnq)) == nil) {
+		return "forward-macro self-check: unquoted forward macro call inside quasiquote was not caught"
+	} else if (xatPhase0ForwardMacroGuard(xaStdParseLisp(badDup)) == nil) {
+		return "forward-macro self-check: duplicate defmacro was not caught"
+	} else if (xatPhase0ForwardMacroGuard(xaStdParseLisp(badMdup)) == nil) {
+		return "forward-macro self-check: duplicate defmacro inside module was not caught"
+	} else if (xatFmRunGuard(xaStdParseLisp(okPost), map[any]any{"xa-f:xa-m": true}) == nil) {
+		return "forward-macro self-check: stale allowlist entry was not caught"
 	} else {
 		return nil
 	}

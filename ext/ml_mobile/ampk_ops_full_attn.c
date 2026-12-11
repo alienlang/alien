@@ -31,6 +31,26 @@ typedef struct {
     float scale;
 } full_attn_ctx;
 
+/* Vectorized 0-ULP P*V accumulation for F32 value row: ot[d] += ej * vp[d] (zero FMA). */
+static inline void attn_acc_v_f32(float *ot, const float *vp, float ej, uint32_t hd) {
+#if defined(__aarch64__)
+    uint32_t d = 0u;
+    for (; d + 4u <= hd; d += 4u) {
+        vst1q_f32(ot + d, vaddq_f32(vld1q_f32(ot + d), vmulq_n_f32(vld1q_f32(vp + d), ej)));
+    }
+    for (; d < hd; d++) ot[d] = ot[d] + ej * vp[d];
+#elif defined(__wasm_simd128__)
+    v128_t vej = wasm_f32x4_splat(ej);
+    uint32_t d = 0u;
+    for (; d + 4u <= hd; d += 4u) {
+        wasm_v128_store(ot + d, wasm_f32x4_add(wasm_v128_load(ot + d), wasm_f32x4_mul(vej, wasm_v128_load(vp + d))));
+    }
+    for (; d < hd; d++) ot[d] = ot[d] + ej * vp[d];
+#else
+    for (uint32_t d = 0u; d < hd; d++) ot[d] = ot[d] + ej * vp[d];
+#endif
+}
+
 /* Full-mode F32 self-attention worker (Section 5.6, 64-pos tiles, item = row * kvh + kh). */
 static int full_attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     const full_attn_ctx *c = (const full_attn_ctx *)p;
@@ -72,7 +92,7 @@ static int full_attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end)
                     float ej = fa_expdiff(sc[j], m_t);
                     ep[j & 7u] += ej;
                     const float *vp = (const float *)(const void *)ampk_view_buf_row(m, c->v_v, t0 + j) + (uint64_t)kh * hd;
-                    for (uint32_t d = 0u; d < hd; d++) ot[d] = ot[d] + ej * vp[d];
+                    attn_acc_v_f32(ot, vp, ej, hd);
                 }
                 float l_t = ((ep[0] + ep[1]) + (ep[2] + ep[3])) + ((ep[4] + ep[5]) + (ep[6] + ep[7]));
                 if (t0 == 0u) {
@@ -84,7 +104,7 @@ static int full_attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end)
                     float a = fa_expdiff(M, m_new);
                     float b = fa_expdiff(m_t, m_new);
                     L = L * a + l_t * b;
-                    for (uint32_t d = 0u; d < hd; d++) O[d] = O[d] * a + ot[d] * b;
+                    ampk_attn_rescale_f32(O, ot, a, b, hd);
                     M = m_new;
                 }
             }

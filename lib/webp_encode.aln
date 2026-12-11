@@ -74,21 +74,21 @@
   ;; Modular per-byte subtraction x - y across all four ARGB channels.
   (defmacro sub-argb (x y)
     `(let* ((x# ,x) (y# ,y)
-            (a# (fxand (fx- (fxand (fxshr x# 24) 255) (fxand (fxshr y# 24) 255)) 255))
-            (r# (fxand (fx- (fxand (fxshr x# 16) 255) (fxand (fxshr y# 16) 255)) 255))
-            (g# (fxand (fx- (fxand (fxshr x# 8) 255) (fxand (fxshr y# 8) 255)) 255))
-            (b# (fxand (fx- (fxand x# 255) (fxand y# 255)) 255)))
-       (fxor (fxshl (if (fx< a# 128) a# (fx- a# 256)) 24)
+            (a# (fxand (fx- (fxshr x# 24) (fxshr y# 24)) 255))
+            (r# (fxand (fx- (fxshr x# 16) (fxshr y# 16)) 255))
+            (g# (fxand (fx- (fxshr x# 8) (fxshr y# 8)) 255))
+            (b# (fxand (fx- x# y#) 255)))
+       (fxor (fxshl (fx- (fxxor a# 128) 128) 24)
              (fxor (fxshl r# 16) (fxor (fxshl g# 8) b#)))))
 
   ;; Fused forward predictor residual (x - y) + Subtract-Green (r -= g, b -= g) in one pass.
   (defmacro sub-argb-sg (x y)
     `(let* ((x# ,x) (y# ,y)
-            (a# (fxand (fx- (fxand (fxshr x# 24) 255) (fxand (fxshr y# 24) 255)) 255))
-            (g# (fxand (fx- (fxand (fxshr x# 8) 255) (fxand (fxshr y# 8) 255)) 255))
-            (r# (fxand (fx- (fx- (fxand (fxshr x# 16) 255) (fxand (fxshr y# 16) 255)) g#) 255))
-            (b# (fxand (fx- (fx- (fxand x# 255) (fxand y# 255)) g#) 255)))
-       (fxor (fxshl (if (fx< a# 128) a# (fx- a# 256)) 24)
+            (a# (fxand (fx- (fxshr x# 24) (fxshr y# 24)) 255))
+            (g# (fxand (fx- (fxshr x# 8) (fxshr y# 8)) 255))
+            (r# (fxand (fx- (fx- (fxshr x# 16) (fxshr y# 16)) g#) 255))
+            (b# (fxand (fx- (fx- x# y#) g#) 255)))
+       (fxor (fxshl (fx- (fxxor a# 128) 128) 24)
              (fxor (fxshl r# 16) (fxor (fxshl g# 8) b#)))))
 
   ;; Modular byte-wise average of two packed ARGB words without cross-lane carries.
@@ -111,20 +111,20 @@
   ;; Sum of modular byte-costs of post-Subtract-Green residual (x - y) across all four ARGB channels.
   (defmacro res-sad4 (x y)
     `(let* ((x# ,x) (y# ,y)
-            (g# (fxand (fx- (fxand (fxshr x# 8) 255) (fxand (fxshr y# 8) 255)) 255)))
-       (fx+ (fx+ (bcost (fxand (fx- (fxand (fxshr x# 24) 255) (fxand (fxshr y# 24) 255)) 255))
-                 (bcost (fxand (fx- (fx- (fxand (fxshr x# 16) 255) (fxand (fxshr y# 16) 255)) g#) 255)))
+            (g# (fxand (fx- (fxshr x# 8) (fxshr y# 8)) 255)))
+       (fx+ (fx+ (bcost (fxand (fx- (fxshr x# 24) (fxshr y# 24)) 255))
+                 (bcost (fxand (fx- (fx- (fxshr x# 16) (fxshr y# 16)) g#) 255)))
             (fx+ (bcost g#)
-                 (bcost (fxand (fx- (fx- (fxand x# 255) (fxand y# 255)) g#) 255))))))
+                 (bcost (fxand (fx- (fx- x# y#) g#) 255))))))
 
   ;; Zero-centered log2 bit-cost of post-Subtract-Green residual (x - y) using 256-byte LUT clut.
   (defmacro res-lut4 (x y clut)
     `(let* ((x# ,x) (y# ,y) (cl# ,clut)
-            (g# (fxand (fx- (fxand (fxshr x# 8) 255) (fxand (fxshr y# 8) 255)) 255)))
-       (fx+ (fx+ (byte cl# (fxand (fx- (fxand (fxshr x# 24) 255) (fxand (fxshr y# 24) 255)) 255))
-                 (byte cl# (fxand (fx- (fx- (fxand (fxshr x# 16) 255) (fxand (fxshr y# 16) 255)) g#) 255)))
+            (g# (fxand (fx- (fxshr x# 8) (fxshr y# 8)) 255)))
+       (fx+ (fx+ (byte cl# (fxand (fx- (fxshr x# 24) (fxshr y# 24)) 255))
+                 (byte cl# (fxand (fx- (fx- (fxshr x# 16) (fxshr y# 16)) g#) 255)))
             (fx+ (byte cl# g#)
-                 (byte cl# (fxand (fx- (fx- (fxand x# 255) (fxand y# 255)) g#) 255))))))
+                 (byte cl# (fxand (fx- (fx- x# y#) g#) 255))))))
 
   ;; Fast single-check clamp of integer v to [0, 255].
   (defmacro clamp255 (v)
@@ -247,16 +247,17 @@
     (if (fx>= i n)
       (i32-vec-set out n a-used)
       (let* ((v (u8-vec-u32-at raw (fxshl i 2)))
-             (a (fxand (fxshr v 24) 255))
-             (au (if (fx= a 255) a-used 1))
-             (px (if (and (not exact) (fx= a 0))
-                   0
-                   (let* ((g (fxand (fxshr v 8) 255))
-                          (r (fxand v 255))
-                          (b (fxand (fxshr v 16) 255))
-                          (sa (if (fx< a 128) a (fx- a 256))))
-                     (fxor (fxshl sa 24) (fxor (fxshl r 16) (fxor (fxshl g 8) b)))))))
-        (pack-argb-u8! raw (fx+ i 1) n exact au (i32-vec-set out i px)))))
+             (a (fxshr v 24)))
+        (if (fx= a 255)
+          (let ((px (fxor (fxand v 65280)
+                          (fxor -16777216 (fxor (fxshl (fxand v 255) 16) (fxand (fxshr v 16) 255))))))
+            (pack-argb-u8! raw (fx+ i 1) n exact a-used (i32-vec-set out i px)))
+          (let ((px (if (and (not exact) (fx= a 0))
+                      0
+                      (fxor (fxand v 65280)
+                            (fxor (fxshl (fx- (fxxor a 128) 128) 24)
+                                  (fxor (fxshl (fxand v 255) 16) (fxand (fxshr v 16) 255)))))))
+            (pack-argb-u8! raw (fx+ i 1) n exact 1 (i32-vec-set out i px)))))))
 
   ;; Applies forward Subtract-Green (r -= g, b -= g) into out[0..n) when predictor is skipped (1px wide/tall).
   (def- apply-sg! ((src i32-vec) (i i64) (n i64) (out !i32-vec)) -> i32-vec
@@ -565,7 +566,7 @@
         (if (fx< s12 c4) 12 b4))
       (pred-sad5-row src w x0 x1 y y1 (fx+ (fx* y w) x0) (fx+ (fx* y w) x1) s1 s2 s7 s11 s12)))
 
-  ;; Row inner loop for 2x2-subsampled 5-mode SAD scorer (preset 0).
+  ;; Row inner loop for 2x2-subsampled 5-mode SAD scorer (preset 0; reuses d1/d2 for mode 11).
   (def- pred-sad5-row ((src i32-vec) (w i64) (x0 i64) (x1 i64) (y i64) (y1 i64) (i i64) (end i64)
                        (s1 i64) (s2 i64) (s7 i64) (s11 i64) (s12 i64)) -> i64
     (if (fx>= i end)
@@ -574,12 +575,14 @@
              (l (i32-vec-ref src (fx- i 1)))
              (top (i32-vec-ref src (fx- i w)))
              (tl (i32-vec-ref src (fx- (fx- i w) 1)))
-             (p11 (if (fx< (sad-argb top tl) (sad-argb l tl)) l top)))
+             (d1 (res-sad4 px l))
+             (d2 (res-sad4 px top))
+             (d11 (if (fx< (sad-argb top tl) (sad-argb l tl)) d1 d2)))
         (pred-sad5-row src w x0 x1 y y1 (fx+ i 2) end
-                       (fx+ s1 (res-sad4 px l))
-                       (fx+ s2 (res-sad4 px top))
+                       (fx+ s1 d1)
+                       (fx+ s2 d2)
                        (fx+ s7 (res-sad4 px (avg-argb l top)))
-                       (fx+ s11 (res-sad4 px p11))
+                       (fx+ s11 d11)
                        (fx+ s12 (res-sad4 px (mix-full l top tl)))))))
 
   ;; Single-pass 7-mode SAD scorer for preset 1 ({0, 1, 2, 7, 11, 12, 13}), returning winning mode.
@@ -594,7 +597,7 @@
         (if (fx< s13 c5) 13 b5))
       (pred-sad7-row src w x0 x1 y y1 ystep (fx+ (fx* y w) x0) (fx+ (fx* y w) x1) s0 s1 s2 s7 s11 s12 s13)))
 
-  ;; Row inner loop for single-pass 7-mode SAD scorer.
+  ;; Row inner loop for single-pass 7-mode SAD scorer (reuses d1/d2 for mode 11).
   (def- pred-sad7-row ((src i32-vec) (w i64) (x0 i64) (x1 i64) (y i64) (y1 i64) (ystep i64) (i i64) (end i64)
                        (s0 i64) (s1 i64) (s2 i64) (s7 i64) (s11 i64) (s12 i64) (s13 i64)) -> i64
     (if (fx>= i end)
@@ -604,13 +607,15 @@
              (top (i32-vec-ref src (fx- i w)))
              (tl (i32-vec-ref src (fx- (fx- i w) 1)))
              (alt (avg-argb l top))
-             (p11 (if (fx< (sad-argb top tl) (sad-argb l tl)) l top)))
+             (d1 (res-sad4 px l))
+             (d2 (res-sad4 px top))
+             (d11 (if (fx< (sad-argb top tl) (sad-argb l tl)) d1 d2)))
         (pred-sad7-row src w x0 x1 y y1 ystep (fx+ i 1) end
                        (fx+ s0 (res-sad4 px -16777216))
-                       (fx+ s1 (res-sad4 px l))
-                       (fx+ s2 (res-sad4 px top))
+                       (fx+ s1 d1)
+                       (fx+ s2 d2)
                        (fx+ s7 (res-sad4 px alt))
-                       (fx+ s11 (res-sad4 px p11))
+                       (fx+ s11 d11)
                        (fx+ s12 (res-sad4 px (mix-full l top tl)))
                        (fx+ s13 (res-sad4 px (mix-half alt tl)))))))
 
@@ -1048,73 +1053,127 @@
                              (i32-vec-set prev (fxand j (lzcfg-rmask cfg)) old)
                              cache tok-a tok-b rem))))
 
-  ;; Specialized Preset-0 Branch-B LZ77 + inline color cache (3-pixel hash, 16K table, direct d=1 RLE, zero pal branches).
-  (def- lz-p0-branch-b! ((cfg LzCfg) (i i64) (ntok i64) (head !i32-vec) (cache !i32-vec)
-                         (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> LzRes
-    (let ((n (lzcfg-n cfg))
-          (src (lzcfg-src cfg))
-          (cb (lzcfg-cb cfg)))
-      (cond
-        ((fx<= rem 0) (make-lzres tok-a tok-b -1 rem))
-        ((fx>= i n) (make-lzres tok-a tok-b ntok rem))
-        ((fx>= (fx+ i 2) n)
-         (let* ((px (i32-vec-ref src i))
-                (cidx (if (fx> cb 0) (cc-hash px cb) 0)))
-           (if (and (fx> cb 0) (fx= (i32-vec-ref cache cidx) px))
-             (lz-p0-branch-b! cfg (fx+ i 1) (fx+ ntok 1) head cache
-                              (i32-vec-set tok-a ntok px) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem 1))
-             (let (((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache cidx px) cache)))
-               (lz-p0-branch-b! cfg (fx+ i 1) (fx+ ntok 1) head c1
-                                (i32-vec-set tok-a ntok px) (i32-vec-set tok-b ntok 0) (fx- rem 1))))))
-        (t
-         (let* ((px0 (i32-vec-ref src i))
-                (px1 (i32-vec-ref src (fx+ i 1)))
-                (px2 (i32-vec-ref src (fx+ i 2)))
-                (hv (lz-hash3 px0 px1 px2 (lzcfg-hmask cfg)))
-                (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
-                (e1 (i32-vec-ref head hv))
-                ((h1 !i32-vec) (i32-vec-set head hv (fxor (fxshl tag 25) (fx+ i 1))))
-                (rle? (and (fx> i 0) (fx= (i32-vec-ref src (fx- i 1)) px0) (fx= px0 px1)))
-                (hit? (or rle? (and (not (fx= e1 0)) (fx= (fxshr e1 25) tag)))))
-           (if (not hit?)
-             (let ((cidx (if (fx> cb 0) (cc-hash px0 cb) 0)))
-               (if (and (fx> cb 0) (fx= (i32-vec-ref cache cidx) px0))
-                 (lz-p0-branch-b! cfg (fx+ i 1) (fx+ ntok 1) h1 cache
-                                  (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem 2))
-                 (let (((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache cidx px0) cache)))
-                   (lz-p0-branch-b! cfg (fx+ i 1) (fx+ ntok 1) h1 c1
-                                    (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem 2)))))
-             (let* ((cand (if rle? (fx- i 1) (fx- (fxand e1 33554431) 1)))
-                    (d (fx- i cand)))
-               (if (and (fx> d 0) (fx<= d (lzcfg-max-d cfg))
-                        (or rle? (and (fx= (i32-vec-ref src cand) px0)
-                                      (fx= (i32-vec-ref src (fx+ cand 1)) px1)
-                                      (fx= (i32-vec-ref src (fx+ cand 2)) px2))))
-                 (let* ((left (fx- n i))
-                        (mlim (if (fx> left 4096) 4096 left))
-                        (bl (extend-match-bounded src i cand (if rle? 2 3) mlim rem)))
-                   (if (fx< bl 0)
-                     (make-lzres tok-a tok-b -1 0)
-                     (let ((dcode (encode-dist d (lzcfg-w cfg) (lzcfg-dlut cfg) (lzcfg-dmap cfg))))
-                       (if (match-worth? bl d dcode nil)
-                         (let* (((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
-                                ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl))
-                                ((c1 !i32-vec) (if (fx> cb 0) (cc-update-span! src i (fx+ i bl) cb cache) cache)))
-                           (lz-p0-branch-b! cfg (fx+ i bl) (fx+ ntok 1) h1 c1 ta1 tb1 (fx- rem bl)))
-                         (let ((cidx (if (fx> cb 0) (cc-hash px0 cb) 0)))
-                           (if (and (fx> cb 0) (fx= (i32-vec-ref cache cidx) px0))
-                             (lz-p0-branch-b! cfg (fx+ i 1) (fx+ ntok 1) h1 cache
-                                              (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem bl))
-                             (let (((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache cidx px0) cache)))
-                               (lz-p0-branch-b! cfg (fx+ i 1) (fx+ ntok 1) h1 c1
-                                                (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem bl)))))))))
-                 (let ((cidx (if (fx> cb 0) (cc-hash px0 cb) 0)))
-                   (if (and (fx> cb 0) (fx= (i32-vec-ref cache cidx) px0))
-                     (lz-p0-branch-b! cfg (fx+ i 1) (fx+ ntok 1) h1 cache
-                                      (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem 2))
-                     (let (((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache cidx px0) cache)))
-                       (lz-p0-branch-b! cfg (fx+ i 1) (fx+ ntok 1) h1 c1
-                                        (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok 0) (fx- rem 2)))))))))))))
+  ;; Tail helper for final 0..2 pixels of lz-p0-branch-b-nc! (cb == 0).
+  (def- lz-p0-nc-tail! ((src i32-vec) (i i64) (n i64) (ntok i64)
+                        (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> LzRes
+    (cond
+      ((fx<= rem 0) (make-lzres tok-a tok-b -1 rem))
+      ((fx>= i n) (make-lzres tok-a tok-b ntok rem))
+      (t (lz-p0-nc-tail! src (fx+ i 1) n (fx+ ntok 1) (i32-vec-set tok-a ntok (i32-vec-ref src i)) tok-b (fx- rem 1)))))
+
+  ;; Specialized Preset-0 Branch-B LZ77 (cb == 0, sliding window prev/px0/px1 -> 1 src load/pixel).
+  (def- lz-p0-branch-b-nc! ((cfg LzCfg) (src i32-vec) (n2 i64) (hmask i64)
+                            (i i64) (ntok i64) (prev i64) (px0 i64) (px1 i64)
+                            (head !i32-vec) (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> LzRes
+    (cond
+      ((fx<= rem 0) (make-lzres tok-a tok-b -1 rem))
+      ((fx>= i n2) (lz-p0-nc-tail! src i (lzcfg-n cfg) ntok tok-a tok-b rem))
+      (t
+       (let* ((px2 (i32-vec-ref src (fx+ i 2)))
+              (hv (lz-hash3 px0 px1 px2 hmask))
+              (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
+              (e1 (i32-vec-ref head hv))
+              ((h1 !i32-vec) (i32-vec-set head hv (fxor (fxshl tag 25) (fx+ i 1))))
+              (rle? (and (fx= prev px0) (fx= px0 px1)))
+              (hit? (or rle? (and (not (fx= e1 0)) (fx= (fxshr e1 25) tag)))))
+         (if (not hit?)
+           (lz-p0-branch-b-nc! cfg src n2 hmask (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                               h1 (i32-vec-set tok-a ntok px0) tok-b (fx- rem 2))
+           (let* ((cand (if rle? (fx- i 1) (fx- (fxand e1 33554431) 1)))
+                  (d (fx- i cand)))
+             (if (and (fx> d 0) (fx<= d (lzcfg-max-d cfg))
+                      (or rle? (and (fx= (i32-vec-ref src cand) px0)
+                                    (fx= (i32-vec-ref src (fx+ cand 1)) px1)
+                                    (fx= (i32-vec-ref src (fx+ cand 2)) px2))))
+               (let* ((left (fx- (lzcfg-n cfg) i))
+                      (mlim (if (fx> left 4096) 4096 left))
+                      (bl (extend-match-bounded src i cand (if rle? 2 3) mlim rem)))
+                 (if (fx< bl 0)
+                   (make-lzres tok-a tok-b -1 0)
+                   (let ((dcode (encode-dist d (lzcfg-w cfg) (lzcfg-dlut cfg) (lzcfg-dmap cfg))))
+                     (if (match-worth? bl d dcode nil)
+                       (let* ((ni (fx+ i bl))
+                              ((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
+                              ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl)))
+                         (if (fx>= ni n2)
+                           (lz-p0-nc-tail! src ni (lzcfg-n cfg) (fx+ ntok 1) ta1 tb1 (fx- rem bl))
+                           (lz-p0-branch-b-nc! cfg src n2 hmask ni (fx+ ntok 1)
+                                               (i32-vec-ref src (fx- ni 1)) (i32-vec-ref src ni) (i32-vec-ref src (fx+ ni 1))
+                                               h1 ta1 tb1 (fx- rem bl))))
+                       (lz-p0-branch-b-nc! cfg src n2 hmask (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                                           h1 (i32-vec-set tok-a ntok px0) tok-b (fx- rem bl))))))
+               (lz-p0-branch-b-nc! cfg src n2 hmask (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                                   h1 (i32-vec-set tok-a ntok px0) tok-b (fx- rem 2)))))))))
+
+  ;; Tail helper for final 0..2 pixels of lz-p0-branch-b! (cb > 0).
+  (def- lz-p0-cc-tail! ((src i32-vec) (i i64) (n i64) (ntok i64) (cb i64)
+                        (cache !i32-vec) (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> LzRes
+    (cond
+      ((fx<= rem 0) (make-lzres tok-a tok-b -1 rem))
+      ((fx>= i n) (make-lzres tok-a tok-b ntok rem))
+      (t (let* ((px (i32-vec-ref src i)) (cidx (cc-hash px cb)))
+           (if (fx= (i32-vec-ref cache cidx) px)
+             (lz-p0-cc-tail! src (fx+ i 1) n (fx+ ntok 1) cb cache
+                             (i32-vec-set tok-a ntok px) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem 1))
+             (lz-p0-cc-tail! src (fx+ i 1) n (fx+ ntok 1) cb (i32-vec-set cache cidx px)
+                             (i32-vec-set tok-a ntok px) tok-b (fx- rem 1)))))))
+
+  ;; Specialized Preset-0 Branch-B LZ77 + inline color cache (cb > 0, sliding window -> 1 src load/pixel).
+  (def- lz-p0-branch-b! ((cfg LzCfg) (src i32-vec) (n2 i64) (hmask i64) (cb i64)
+                         (i i64) (ntok i64) (prev i64) (px0 i64) (px1 i64)
+                         (head !i32-vec) (cache !i32-vec) (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> LzRes
+    (cond
+      ((fx<= rem 0) (make-lzres tok-a tok-b -1 rem))
+      ((fx>= i n2) (lz-p0-cc-tail! src i (lzcfg-n cfg) ntok cb cache tok-a tok-b rem))
+      (t
+       (let* ((px2 (i32-vec-ref src (fx+ i 2)))
+              (hv (lz-hash3 px0 px1 px2 hmask))
+              (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
+              (e1 (i32-vec-ref head hv))
+              ((h1 !i32-vec) (i32-vec-set head hv (fxor (fxshl tag 25) (fx+ i 1))))
+              (rle? (and (fx= prev px0) (fx= px0 px1)))
+              (hit? (or rle? (and (not (fx= e1 0)) (fx= (fxshr e1 25) tag)))))
+         (if (not hit?)
+           (let ((cidx (cc-hash px0 cb)))
+             (if (fx= (i32-vec-ref cache cidx) px0)
+               (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                                h1 cache (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem 2))
+               (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                                h1 (i32-vec-set cache cidx px0) (i32-vec-set tok-a ntok px0) tok-b (fx- rem 2))))
+           (let* ((cand (if rle? (fx- i 1) (fx- (fxand e1 33554431) 1)))
+                  (d (fx- i cand)))
+             (if (and (fx> d 0) (fx<= d (lzcfg-max-d cfg))
+                      (or rle? (and (fx= (i32-vec-ref src cand) px0)
+                                    (fx= (i32-vec-ref src (fx+ cand 1)) px1)
+                                    (fx= (i32-vec-ref src (fx+ cand 2)) px2))))
+               (let* ((left (fx- (lzcfg-n cfg) i))
+                      (mlim (if (fx> left 4096) 4096 left))
+                      (bl (extend-match-bounded src i cand (if rle? 2 3) mlim rem)))
+                 (if (fx< bl 0)
+                   (make-lzres tok-a tok-b -1 0)
+                   (let ((dcode (encode-dist d (lzcfg-w cfg) (lzcfg-dlut cfg) (lzcfg-dmap cfg))))
+                     (if (match-worth? bl d dcode nil)
+                       (let* ((ni (fx+ i bl))
+                              ((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
+                              ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl))
+                              ((c1 !i32-vec) (cc-update-span! src i ni cb cache)))
+                         (if (fx>= ni n2)
+                           (lz-p0-cc-tail! src ni (lzcfg-n cfg) (fx+ ntok 1) cb c1 ta1 tb1 (fx- rem bl))
+                           (lz-p0-branch-b! cfg src n2 hmask cb ni (fx+ ntok 1)
+                                            (i32-vec-ref src (fx- ni 1)) (i32-vec-ref src ni) (i32-vec-ref src (fx+ ni 1))
+                                            h1 c1 ta1 tb1 (fx- rem bl))))
+                       (let ((cidx (cc-hash px0 cb)))
+                         (if (fx= (i32-vec-ref cache cidx) px0)
+                           (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                                            h1 cache (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem bl))
+                           (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                                            h1 (i32-vec-set cache cidx px0) (i32-vec-set tok-a ntok px0) tok-b (fx- rem bl))))))))
+               (let ((cidx (cc-hash px0 cb)))
+                 (if (fx= (i32-vec-ref cache cidx) px0)
+                   (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                                    h1 cache (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem 2))
+                   (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                                    h1 (i32-vec-set cache cidx px0) (i32-vec-set tok-a ntok px0) tok-b (fx- rem 2)))))))))))
 
   ;; Specialized Preset-0 Palette (Branch A) direct-mapped LZ77 (2-pixel hash + direct d=1/d=w, zero color-cache overhead).
   (def- lz-p0-pal! ((cfg LzCfg) (i i64) (ntok i64) (head !i32-vec)
@@ -1485,9 +1544,20 @@
              (lz-p0-pal! cfg 0 0 (i32-vec-make hlen 0)
                          (i32-vec-make n 0) (i32-vec-make n 0) rem1))
             ((and (fx= chain 1) (fx<= n 33554431))
-             (lz-p0-branch-b! cfg 0 0 (i32-vec-make hlen 0)
-                              (i32-vec-make (if (fx> cb 0) (fxshl 1 cb) 1) 0)
-                              (i32-vec-make n 0) (i32-vec-make n 0) rem1))
+             (cond
+               ((fx> cb 0)
+                (if (fx< n 3)
+                  (lz-p0-cc-tail! src 0 n 0 cb (i32-vec-make (fxshl 1 cb) 0) (i32-vec-make n 0) (i32-vec-make n 0) rem1)
+                  (let ((p0 (i32-vec-ref src 0)))
+                    (lz-p0-branch-b! cfg src (fx- n 2) (fx- hlen 1) cb 0 0 (fxxor p0 1) p0 (i32-vec-ref src 1)
+                                     (i32-vec-make hlen 0) (i32-vec-make (fxshl 1 cb) 0)
+                                     (i32-vec-make n 0) (i32-vec-make n 0) rem1))))
+               ((fx< n 3)
+                (lz-p0-nc-tail! src 0 n 0 (i32-vec-make n 0) (i32-vec-make n 0) rem1))
+               (t
+                (let ((p0 (i32-vec-ref src 0)))
+                  (lz-p0-branch-b-nc! cfg src (fx- n 2) (fx- hlen 1) 0 0 (fxxor p0 1) p0 (i32-vec-ref src 1)
+                                      (i32-vec-make hlen 0) (i32-vec-make n 0) (i32-vec-make n 0) rem1)))))
             ((and (not is-pal) (fx<= n 33554431))
              (lz-b-loop! cfg 0 0 (i32-vec-make hlen 0) (i32-vec-make rlen 0)
                          (i32-vec-make (if (fx> cb 0) (fxshl 1 cb) 1) 0)

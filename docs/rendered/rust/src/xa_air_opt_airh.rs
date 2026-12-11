@@ -2768,7 +2768,7 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
         let valtbl = xa_air_fn_valtbl(fn_);
         let nrets = xa_list_len(xa_air_fn_rets(fn_));
         let pure_p = (xa_air_fn_caps(fn_) == 0);
-        let max_insts = (if al_truthy(&(pure_p)) { (if (nrets > 1) { 64 } else { 320 }) } else { (if (nrets > 1) { 160 } else { 180 }) });
+        let max_insts = (if al_truthy(&(pure_p)) { (if (nrets > 1) { 64 } else { 360 }) } else { (if (nrets > 1) { 160 } else { 180 }) });
         if (nb == 1) {
             let blk0 = blocks[0];
             let insts = xa_air_blk_insts(blk0);
@@ -2797,7 +2797,7 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
         } else if ((nb >= 2) &&
             (nrets <= 4) &&
             al_truthy(&(if al_truthy(&(pure_p)) {
-                (nb <= (if (nrets > 1) { 12 } else { 48 }))
+                (nb <= (if (nrets > 1) { 12 } else { 180 }))
             } else {
                 (nb <= (if (nrets > 1) { 28 } else { 36 }))
             }))) {
@@ -3601,8 +3601,27 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
             } else {
                 xa_air_opt_h_inline_count_insts_blks(cblocks, 0, cnb, 0)
             };
-            let est_max = al_wrap((tot_cni + al_wrap((xa_list_len(cargs) + al_wrap((xa_list_len(dsts) + cnb))))));
-            let caller_budget = (if (callee_caps == 0) { 360 } else { 300 });
+            let nargs = xa_list_len(cargs);
+            let est_raw = al_wrap((tot_cni + al_wrap((nargs + al_wrap((xa_list_len(dsts) + cnb))))));
+            let tiny_leaf = if (callee_caps == 0) {
+                (if (tot_cni <= 20) { xa_air_opt_h_fn_leaf_only_p(callee) } else { None })
+            } else {
+                None
+            };
+            let const_bonus = if (callee_caps == 0) {
+                if (nargs >= 4) {
+                    {
+                        let nc = xa_air_opt_h_inline_const_args(cargs, cur_vt, 0);
+                        ((nc >= 4) && (al_wrap((nc * 2)) >= nargs))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let est_max = (if (al_truthy(&(tiny_leaf)) || al_truthy(&(const_bonus))) { (est_raw >> 2) } else { est_raw });
+            let caller_budget = (if al_truthy(&(tiny_leaf)) { 1600 } else { (if al_truthy(&(const_bonus)) { 1200 } else { (if (callee_caps == 0) { 400 } else { 300 }) }) });
             let can_inline = if al_truthy(&(xa_air_cap_allowed_p(callee_caps, caller_caps))) {
                 if (al_wrap((added + est_max)) <= caller_budget) {
                     if al_truthy(&(xa_air_opt_h_inline_args_match_p(cargs, cparams, cur_vt))) {
@@ -3673,7 +3692,14 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
                 let post_bid = next_bid1;
                 let next_bid2 = al_wrap((post_bid + 1));
                 let post_params = xa_air_opt_h_inline_post_params(dsts, xa_air_opt_h_inline_post_slot_facts(dsts, xa_air_fn_name(callee), fn_fix_m, xa_air_inst_facts(ins)), None);
-                let net_added = al_wrap((tot_cni + al_wrap((bp_emit + cnb))));
+                let net_added = {
+                    let raw = al_wrap((tot_cni + al_wrap((bp_emit + cnb))));
+                    if (al_truthy(&(tiny_leaf)) || al_truthy(&(const_bonus))) {
+                        (raw >> 2)
+                    } else {
+                        raw
+                    }
+                };
                 xa_air_opt_h_inline_insts(insts, al_wrap((i + 1)), n, caller_name, caller_caps, cand_map, fn_fix_m, post_bid, post_bn, post_params, None, orig_nb, u2, vt2, cnt2, ub2, bc2, next_bid2, ret_subst, al_wrap((added + net_added)), blks_m1, ex2, None, true)
             }
         }
@@ -4319,10 +4345,12 @@ pub fn xa_air_opt_h_inline_m4b_fns(funcs: Val, data_kinds: Val) -> Val {
     xa_air_w13b_promote_mod(
         xa_air_ipa_ret_sroa(
             xa_air_opt_h_inline_leaf_loops_fns(
-                xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
-                    xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
-                    data_kinds
-                ), data_kinds),
+                xa_air_ipa_spec_fixnum(
+                    xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
+                        xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+                        data_kinds
+                    ), data_kinds)
+                ),
                 data_kinds
             ),
             data_kinds

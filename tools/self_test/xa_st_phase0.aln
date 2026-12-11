@@ -1,4 +1,3 @@
-
 ;; Verify Phase 0 auditor handles Wave T7 forms (typed lambda/bind, effect-poly def, ?/tuple/future/values) while catching bugs and non-tail recursion.
 (def xat-phase0-t7-selfcheck ()
   (let* ((ok-src
@@ -1128,9 +1127,11 @@
   (if (fx>= i (len s))
     (if any (cons acc i) nil)
     (let ((c (byte s i)))
-      (if (and (fx>= c 48) (fx<= c 57))
-        (xat-r2-parse-nat s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t)
-        (if any (cons acc i) nil)))))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (xat-r2-parse-nat s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (any (cons acc i))
+        (t nil)))))
 
 ;; Scan all `(+ tc <N>)` raw offsets in `txt` and fail if any 8-byte access overlaps TC+73728..73759.
 (def- xat-r2-scan-raw-tc-offs (rel txt pos)
@@ -1568,10 +1569,12 @@
                  (bad-ns (xat-append-list (xat-check-ns-loop names nil)
                                           (xat-check-type-ns-loop tnames nil)))
                  (bor-g (xat-phase0-t21-selfcheck raw-forms))
+                 (fm-g (or (xat-phase0-forward-macro-selfcheck) (xat-phase0-forward-macro-guard-compiler raw-forms)))
                  (t18g (or (xat-phase0-t18c-guard-selfcheck) (xat-phase0-t18c-borrow-guard raw-forms)
                            (xat-phase0-t21a-guard raw-forms))))
             (cond
               (bor-g (cat "Phase 0 linear length source guard: " bor-g))
+              (fm-g (cat "Phase 0 forward-macro ordering guard: " fm-g))
               (t18g (cat "Phase 0 Wave-T18 borrow source guard: " t18g))
               ((not (null dup-defs))
                (cat "Phase 0 duplicate def: " (car dup-defs)))
@@ -1746,3 +1749,321 @@
     ((xat-phase0-t18c-borrow-guard (xa-std-parse-lisp "(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))"))
      "auditor self-check: &rest, &open or a string literal was taken for a borrow type")
     (t nil)))
+
+;; Lowercase symbol name string, or nil when `x` is not a non-nil symbol.
+(def- xat-fm-sym-name (x)
+  (if (and (symbolp x) (not (null x)))
+    (string-downcase (str x))
+    nil))
+
+;; Collect `(defmacro <name> ...)` inside a `(module <name> <body...>)` form, failing on duplicate `defmacro`.
+(def- xat-fm-collect-mod-defs (body (idx i64) defs)
+  (if (not (pairp body))
+    (cons t defs)
+    (let* ((f (car body))
+           (h (if (pairp f) (xat-fm-sym-name (car f)) nil)))
+      (if (and (equal h "defmacro") (pairp (cdr f)))
+        (let ((mn (xat-fm-sym-name (cadr f))))
+          (cond
+            ((null mn) (xat-fm-collect-mod-defs (cdr body) idx defs))
+            ((has defs mn)
+             (cons nil (cat "duplicate defmacro " mn " inside module at top-level form #" (str idx)
+                            " (first defined at form #" (str (get defs mn)) ")")))
+            (t (xat-fm-collect-mod-defs (cdr body) idx (put defs mn idx)))))
+        (xat-fm-collect-mod-defs (cdr body) idx defs)))))
+
+;; Collect top-level and module-level `(defmacro <name> ...)` first definition indices; fails on duplicate `defmacro`.
+(def- xat-fm-collect-defs (forms (idx i64) defs)
+  (if (null forms)
+    (cons t defs)
+    (let* ((f (car forms))
+           (h (if (pairp f) (xat-fm-sym-name (car f)) nil)))
+      (cond
+        ((and (equal h "defmacro") (pairp (cdr f)))
+         (let ((mn (xat-fm-sym-name (cadr f))))
+           (cond
+             ((null mn) (xat-fm-collect-defs (cdr forms) (fx+ idx 1) defs))
+             ((has defs mn)
+              (cons nil (cat "duplicate defmacro " mn " at top-level form #" (str idx)
+                             " (first defined at form #" (str (get defs mn)) ")")))
+             (t (xat-fm-collect-defs (cdr forms) (fx+ idx 1) (put defs mn idx))))))
+        ((and (equal h "module") (pairp (cdr f)) (pairp (cddr f)))
+         (let ((mr (xat-fm-collect-mod-defs (cddr f) idx defs)))
+           (if (null (car mr))
+             mr
+             (xat-fm-collect-defs (cdr forms) (fx+ idx 1) (cdr mr)))))
+        (t (xat-fm-collect-defs (cdr forms) (fx+ idx 1) defs))))))
+
+;; Bind parameter names from a `def`/`lambda`/`fn` parameter list (supporting typed `(p T)` and `&rest`) into `env`.
+(def- xat-fm-bind-params (ps env)
+  (if (not (pairp ps))
+    env
+    (let* ((p (car ps))
+           (pn (cond
+                 ((symbolp p) (xat-fm-sym-name p))
+                 ((and (pairp p) (symbolp (car p))) (xat-fm-sym-name (car p)))
+                 (t nil))))
+      (if (or (null pn) (equal pn "&rest"))
+        (xat-fm-bind-params (cdr ps) env)
+        (xat-fm-bind-params (cdr ps) (put env pn t))))))
+
+;; Skip optional `-> <ret>` and `!cap` / `(!cap ...)` effect specs at the start of a `def` body.
+(def- xat-fm-skip-def-sig (body)
+  (let* ((b1 (if (and (pairp body) (equal (xat-fm-sym-name (car body)) "->") (pairp (cdr body)))
+               (cddr body)
+               body))
+         (h (if (pairp b1) (car b1) nil))
+         (is-eff (or (and (symbolp h) (not (null h)) (fx> (len (str h)) 1) (fx= (at (str h) 0) 33))
+                     (and (pairp h) (symbolp (car h)) (not (null (car h)))
+                          (fx> (len (str (car h))) 1) (fx= (at (str (car h)) 0) 33)))))
+    (if (and is-eff (pairp (cdr b1))) (cdr b1) b1)))
+
+;; Push every expression in `xs` onto the forward-macro walker stack with `(env . qq-depth)`.
+(def- xat-fm-push-all (xs env (qq i64) stk)
+  (if (not (pairp xs))
+    stk
+    (xat-fm-push-all (cdr xs) env qq (cons (vec (car xs) env qq) stk))))
+
+;; Push `let` binding init expressions in `env` and collect bound variable names into `env2`.
+(def- xat-fm-push-let (binds env stk env2)
+  (if (not (pairp binds))
+    (cons stk env2)
+    (let ((b (car binds)))
+      (cond
+        ((and (pairp b) (symbolp (car b)))
+         (let ((vn (xat-fm-sym-name (car b)))
+               (stk1 (if (pairp (cdr b)) (cons (vec (cadr b) env 0) stk) stk)))
+           (xat-fm-push-let (cdr binds) env stk1 (if vn (put env2 vn t) env2))))
+        ((symbolp b)
+         (let ((vn (xat-fm-sym-name b)))
+           (xat-fm-push-let (cdr binds) env stk (if vn (put env2 vn t) env2))))
+        (t (xat-fm-push-let (cdr binds) env stk env2))))))
+
+;; Push `let*` binding init expressions sequentially, extending `env` after each binding.
+(def- xat-fm-push-let-star (binds env stk)
+  (if (not (pairp binds))
+    (cons stk env)
+    (let ((b (car binds)))
+      (cond
+        ((and (pairp b) (symbolp (car b)))
+         (let ((vn (xat-fm-sym-name (car b)))
+               (stk1 (if (pairp (cdr b)) (cons (vec (cadr b) env 0) stk) stk)))
+           (xat-fm-push-let-star (cdr binds) (if vn (put env vn t) env) stk1)))
+        ((symbolp b)
+         (let ((vn (xat-fm-sym-name b)))
+           (xat-fm-push-let-star (cdr binds) (if vn (put env vn t) env) stk)))
+        (t (xat-fm-push-let-star (cdr binds) env stk))))))
+
+;; Push `cond` clause test and body expressions onto `stk` without treating clause heads as calls.
+(def- xat-fm-push-cond (clauses env stk)
+  (if (not (pairp clauses))
+    stk
+    (let ((cl (car clauses)))
+      (xat-fm-push-cond (cdr clauses) env (if (pairp cl) (xat-fm-push-all cl env 0 stk) stk)))))
+
+;; Push `case` clause body expressions onto `stk` while skipping quoted key datums.
+(def- xat-fm-push-case (clauses env stk)
+  (if (not (pairp clauses))
+    stk
+    (let ((cl (car clauses)))
+      (xat-fm-push-case (cdr clauses) env (if (and (pairp cl) (pairp (cdr cl))) (xat-fm-push-all (cdr cl) env 0 stk) stk)))))
+
+;; Bind pattern variable names from a `match` pattern (skipping `_`, literals, and constructor heads) into `env`.
+(def- xat-fm-bind-pat-stk (pstk env)
+  (if (null pstk)
+    env
+    (let ((p (car pstk))
+          (rest (cdr pstk)))
+      (cond
+        ((and (symbolp p) (not (null p)))
+         (let ((pn (xat-fm-sym-name p)))
+           (if (or (null pn) (equal pn "_") (equal pn "t") (equal pn "nil"))
+             (xat-fm-bind-pat-stk rest env)
+             (xat-fm-bind-pat-stk rest (put env pn t)))))
+        ((pairp p)
+         (xat-fm-bind-pat-stk (xat-fm-push-pat-args (cdr p) rest) env))
+        (t (xat-fm-bind-pat-stk rest env))))))
+
+;; Push sub-patterns of a compound `match` pattern onto the pattern-binding stack.
+(def- xat-fm-push-pat-args (xs pstk)
+  (if (not (pairp xs))
+    pstk
+    (xat-fm-push-pat-args (cdr xs) (cons (car xs) pstk))))
+
+;; Push `match` clause bodies onto `stk` with each clause's pattern variables bound in `env`.
+(def- xat-fm-push-match (clauses env stk)
+  (if (not (pairp clauses))
+    stk
+    (let ((cl (car clauses)))
+      (if (and (pairp cl) (pairp (cdr cl)))
+        (let ((env2 (xat-fm-bind-pat-stk (list (car cl)) env)))
+          (xat-fm-push-match (cdr clauses) env (xat-fm-push-all (cdr cl) env2 0 stk)))
+        (xat-fm-push-match (cdr clauses) env stk)))))
+
+;; Explicit-stack worker checking one top-level form at `idx` for calls to any `defmacro` defined at `def-idx > idx`.
+;; Returns `(cons err used)` where `err` is nil on success and `used` tracks hit allowlist keys.
+(def- xat-fm-walk (stk (idx i64) (caller str) defs allow used)
+  (if (null stk)
+    (cons nil used)
+    (let* ((item (car stk))
+           (rest (cdr stk))
+           (ex (at item 0))
+           (env (at item 1))
+           (qq (at item 2)))
+      (if (not (pairp ex))
+        (xat-fm-walk rest idx caller defs allow used)
+        (let ((h (xat-fm-sym-name (car ex)))
+              (args (cdr ex)))
+          (cond
+            ((fx> qq 0)
+             (cond
+               ((equal h "quasiquote")
+                (xat-fm-walk (if (pairp args) (cons (vec (car args) env (fx+ qq 1)) rest) rest) idx caller defs allow used))
+               ((or (equal h "unquote") (equal h "unquote-splicing"))
+                (xat-fm-walk (if (pairp args) (cons (vec (car args) env (fx- qq 1)) rest) rest) idx caller defs allow used))
+               (t
+                (xat-fm-walk (cons (vec (car ex) env qq) (cons (vec args env qq) rest)) idx caller defs allow used))))
+            ((or (equal h "quote") (equal h "defmacro") (equal h "struct") (equal h "defstruct"))
+             (xat-fm-walk rest idx caller defs allow used))
+            ((equal h "quasiquote")
+             (xat-fm-walk (if (pairp args) (cons (vec (car args) env 1) rest) rest) idx caller defs allow used))
+            ((or (equal h "def") (equal h "def-") (equal h "defun") (equal h "defun-local"))
+             (if (and (pairp args) (pairp (cdr args)))
+               (let* ((env2 (xat-fm-bind-params (cadr args) env))
+                      (body (xat-fm-skip-def-sig (cddr args))))
+                 (xat-fm-walk (xat-fm-push-all body env2 0 rest) idx caller defs allow used))
+               (xat-fm-walk rest idx caller defs allow used)))
+            ((or (equal h "lambda") (equal h "fn"))
+             (if (pairp args)
+               (let ((env2 (xat-fm-bind-params (car args) env)))
+                 (xat-fm-walk (xat-fm-push-all (cdr args) env2 0 rest) idx caller defs allow used))
+               (xat-fm-walk rest idx caller defs allow used)))
+            ((equal h "let")
+             (if (pairp args)
+               (if (and (symbolp (car args)) (not (null (car args))) (pairp (cdr args)))
+                 (let* ((ln (xat-fm-sym-name (car args)))
+                        (lr (xat-fm-push-let (cadr args) env rest (if ln (put env ln t) env))))
+                   (xat-fm-walk (xat-fm-push-all (cddr args) (cdr lr) 0 (car lr)) idx caller defs allow used))
+                 (let ((lr (xat-fm-push-let (car args) env rest env)))
+                   (xat-fm-walk (xat-fm-push-all (cdr args) (cdr lr) 0 (car lr)) idx caller defs allow used)))
+               (xat-fm-walk rest idx caller defs allow used)))
+            ((equal h "let*")
+             (if (pairp args)
+               (let ((lr (xat-fm-push-let-star (car args) env rest)))
+                 (xat-fm-walk (xat-fm-push-all (cdr args) (cdr lr) 0 (car lr)) idx caller defs allow used))
+               (xat-fm-walk rest idx caller defs allow used)))
+            ((equal h "bind")
+             (if (and (pairp args) (pairp (cdr args)))
+               (let* ((env2 (xat-fm-bind-params (car args) env))
+                      (stk1 (cons (vec (cadr args) env 0) rest)))
+                 (xat-fm-walk (xat-fm-push-all (cddr args) env2 0 stk1) idx caller defs allow used))
+               (xat-fm-walk rest idx caller defs allow used)))
+            ((equal h "cond")
+             (xat-fm-walk (xat-fm-push-cond args env rest) idx caller defs allow used))
+            ((equal h "case")
+             (if (pairp args)
+               (let ((stk1 (cons (vec (car args) env 0) (xat-fm-push-case (cdr args) env rest))))
+                 (xat-fm-walk stk1 idx caller defs allow used))
+               (xat-fm-walk rest idx caller defs allow used)))
+            ((equal h "match")
+             (if (pairp args)
+               (let ((stk1 (cons (vec (car args) env 0) (xat-fm-push-match (cdr args) env rest))))
+                 (xat-fm-walk stk1 idx caller defs allow used))
+               (xat-fm-walk rest idx caller defs allow used)))
+            ((and (not (null h)) (has defs h) (not (has env h)) (fx< idx (get defs h)))
+             (let ((akey (cat caller ":" h)))
+               (if (and allow (has allow akey))
+                 (xat-fm-walk (xat-fm-push-all args env 0 rest) idx caller defs allow (put used akey t))
+                 (cons (cat "forward macro call (" h ") in " caller " (top-level form #" (str idx)
+                            ") before (defmacro " h " ...) at form #" (str (get defs h)))
+                       used))))
+            (t
+             (let ((stk1 (if (pairp (car ex)) (cons (vec (car ex) env 0) rest) rest)))
+               (xat-fm-walk (xat-fm-push-all args env 0 stk1) idx caller defs allow used)))))))))
+
+;; Extract a human-readable top-level caller name for diagnostics.
+(def- xat-fm-caller-name (f (idx i64)) -> str
+  (let ((h (if (pairp f) (xat-fm-sym-name (car f)) nil)))
+    (if (and (or (equal h "def") (equal h "def-") (equal h "defun") (equal h "defun-local"))
+             (pairp (cdr f)))
+      (let ((hdr (cadr f)))
+        (cond
+          ((symbolp hdr) (str hdr))
+          ((and (pairp hdr) (symbolp (car hdr))) (str (car hdr)))
+          (t (cat "top-level#" (str idx)))))
+      (cat "top-level#" (str idx)))))
+
+;; Verify every key in `allow` was exercised by the scan so stale allowlist entries fail closed as a ratchet.
+(def- xat-fm-check-stale-allow (keys used)
+  (if (null keys)
+    nil
+    (let ((k (car keys)))
+      (if (not (has used k))
+        (cat "stale forward-macro allowlist entry: " k " (remove from allowlist)")
+        (xat-fm-check-stale-allow (cdr keys) used)))))
+
+;; Scan all top-level forms in order, failing on any forward macro invocation or stale allowlist entry.
+(def- xat-fm-scan-forms (forms (idx i64) defs allow used)
+  (if (null forms)
+    (if allow (xat-fm-check-stale-allow (map-keys allow) used) nil)
+    (let* ((f (car forms))
+           (caller (xat-fm-caller-name f idx))
+           (wr (xat-fm-walk (list (vec f (map) 0)) idx caller defs allow used)))
+      (if (car wr) (car wr) (xat-fm-scan-forms (cdr forms) (fx+ idx 1) defs allow (cdr wr))))))
+
+;; Run the forward-macro ordering guard with an optional allowlist (ratcheted for stale entries).
+(def- xat-fm-run-guard (raw-forms allow)
+  (let ((dr (xat-fm-collect-defs raw-forms 0 (map))))
+    (cond
+      ((null (car dr)) (cdr dr))
+      ((fx= (len (cdr dr)) 0)
+       (if allow (xat-fm-check-stale-allow (map-keys allow) (map)) nil))
+      (t (xat-fm-scan-forms raw-forms 0 (cdr dr) allow (map))))))
+
+;; Phase 0 static forward-macro ordering guard (strict, zero allowlist): every call to a `defmacro` must appear
+;; after its `(defmacro ...)` definition so cold Stage-0 bootstrap never fails where warm Stage-2 passes.
+(def xat-phase0-forward-macro-guard (raw-forms)
+  (xat-fm-run-guard raw-forms nil))
+
+;; Compiler-tree wrapper for `xat-phase0-forward-macro-guard`: ratchets 6 pre-existing non-x64-bootstrap callers
+;; (`xa_obj_coff.aln`, `xa_be_a64_prog_b.aln`, `xa_be_wasm_diet.aln`) while failing closed on any new or stale entry.
+(def xat-phase0-forward-macro-guard-compiler (raw-forms)
+  (xat-fm-run-guard raw-forms
+    (map "xa-obj-coff-init-program-ir-qs:xa-cmod-upd" t
+         "xa-be-a64-compile-jit:xa-cmod-upd" t
+         "xa-be-a64-compile-jit-sandbox:xa-cmod-upd" t
+         "xa-be-wasm-num-ty-p:xa-str-in" t
+         "xa-be-wasm-blk-fxcall-var:xa-str-in" t
+         "xa-be-wasm-spec-f64-insts:xa-str-in" t)))
+
+;; Self-check of the forward-macro ordering guard covering post-def use, forward use, lexical shadowing,
+;; struct/match/named-let forms, quote/quasiquote data, duplicate defmacro (top & module), and stale allowlist.
+(def xat-phase0-forward-macro-selfcheck ()
+  (let ((ok-post "(defmacro xa-m (x) x) (def xa-f (a) (xa-m a))")
+        (bad-fwd "(def xa-f (a) (xa-m a)) (defmacro xa-m (x) x)")
+        (ok-shadow "(def xa-f (xa-m) (xa-m 1)) (def xa-g (x) (let ((xa-m x)) (xa-m 1))) (def xa-h (x) (let* ((xa-m x)) (xa-m 1))) (def xa-k () (lambda (xa-m) (xa-m 1))) (defmacro xa-m (x) x)")
+        (ok-forms "(struct xa-s (xa-m i64)) (defstruct xa-s2 (xa-m i64)) (def xa-f (v) (match v ((Some xa-m) (xa-m 1)))) (def xa-g () (let xa-m ((n 0)) (if (= n 0) 0 (xa-m 0)))) (defmacro xa-m (x) x)")
+        (ok-quote "(def xa-f () (list '(xa-m 1) `(xa-m 2))) (defmacro xa-m (x) x)")
+        (bad-unq "(def xa-f () `(ok ,(xa-m 1))) (defmacro xa-m (x) x)")
+        (bad-dup "(defmacro xa-m (x) x) (defmacro xa-m (x) x)")
+        (bad-mdup "(module M (defmacro xa-m (x) x) (defmacro xa-m (y) y))"))
+    (cond
+      ((xat-phase0-forward-macro-guard (xa-std-parse-lisp ok-post))
+       "forward-macro self-check: valid post-defmacro use was rejected")
+      ((null (xat-phase0-forward-macro-guard (xa-std-parse-lisp bad-fwd)))
+       "forward-macro self-check: forward macro call before defmacro was not caught")
+      ((xat-phase0-forward-macro-guard (xa-std-parse-lisp ok-shadow))
+       "forward-macro self-check: lexically shadowed macro name was falsely rejected")
+      ((xat-phase0-forward-macro-guard (xa-std-parse-lisp ok-forms))
+       "forward-macro self-check: struct/match/named-let binding was falsely rejected")
+      ((xat-phase0-forward-macro-guard (xa-std-parse-lisp ok-quote))
+       "forward-macro self-check: quoted/quasiquoted macro name was falsely rejected")
+      ((null (xat-phase0-forward-macro-guard (xa-std-parse-lisp bad-unq)))
+       "forward-macro self-check: unquoted forward macro call inside quasiquote was not caught")
+      ((null (xat-phase0-forward-macro-guard (xa-std-parse-lisp bad-dup)))
+       "forward-macro self-check: duplicate defmacro was not caught")
+      ((null (xat-phase0-forward-macro-guard (xa-std-parse-lisp bad-mdup)))
+       "forward-macro self-check: duplicate defmacro inside module was not caught")
+      ((null (xat-fm-run-guard (xa-std-parse-lisp ok-post) (map "xa-f:xa-m" t)))
+       "forward-macro self-check: stale allowlist entry was not caught")
+      (t nil))))

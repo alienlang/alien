@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 244 fns, 0 structs | 37 effectful]
+% [Alien pure view (erlang) | 245 fns, 0 structs | 37 effectful]
 % effects: sys-exec=6, spawn=1
 -module(alien_mod).
 -export([xal_min2/2, xal_list_len_acc/2, xal_list_len/1, xal_rev_append/2, xal_align_pad/2, xal_page_align_4096/1, xal_slice_opt/3, xal_repeat_chunk/3, xal_zeros/1, xal_nops/1, xal_a64_nops/1, xal_bytes_of_loop/2, xal_bytes_of/1, xal_u32_to_i32/1, xal_check_range/4, xal_check_sec_len/2, xal_read_u32_at/2, xal_read_u64_at/2, xal_read_slice_at/4, xal_split_prefix/3, xal_v256_chunks/2, xal_list_to_v256/1, xal_v256_ref/2, xal_str_cmp_byte_loop/4, xal_str_cmp_loop/4, xal_str_lt_/2, xal_merge_str_car/3, xal_merge_str_pass/2, xal_runs_str_car/3, xal_msort_str_runs/1, xal_sort_by_car_str/1, xal_merge_str_list/3, xal_merge_str_list_pass/2, xal_runs_str_list/3, xal_msort_str_list_runs/1, xal_sort_str_list/1, xal_merge_fx_car/3, xal_merge_fx_pass/2, xal_runs_fx_car/3, xal_msort_fx_runs/1, xal_sort_by_car_fx/1, xal_merge_vdesc/4, xal_merge_vdesc_pass/3, xal_runs_vdesc/4, xal_msort_vdesc_runs/2, xal_sort_vdesc/2, xal_rfind_byte/3, xal_path_dirname/1, xal_path_basename/1, xal_path_join/2, xal_strip_ext/1, xal_is_stem_ok/1, xal_safe_stem_loop/5, xal_safe_stem/2, xal_mkdir_p_loop/3, xal_mkdir_p/1, xal_atomic_write_ts/5, xal_atomic_write/4, xal_mac_msg/2, xal_mac_path/1, xal_lstat_or_err/1, xal_stat_quiet/1, xal_lstat_quiet/1, xal_readlink_quiet/1, xal_read_regular/1, xal_read_authentic/2, xal_read_authentic_notry/2, xal_authentic_p/2, xal_read_plan_objects/3, xal_plan_obj_worker/2, xal_spawn_plan_workers/4, xal_plan_pool_loop/3, xal_mk_idx_path_jobs/3, xal_collect_plan_raws/4, xal_atomic_write_auth_ts/6, xal_atomic_write_auth/5, xal_sh_me_script/0, xal_chk_pfx_script/0, xal_pgsafe_defs_script/0, xal_check_ancestors_script/0, xal_cache_secret_script/0, xal_resolve_cache_secret_with_path/0, xal_output_staging/1, xal_rm_empty_stage/1, xal_publish_elf/2, xal_publish_elf_with_stage/3, xal_hex_ch/1, xal_hash16/1, xal_hash8/1, xal_hash16_multi_loop/2, xal_hash16_multi/1, xal_sha256_hex/1, xal_frame_parts_loop/2, xal_sha256_multi_hex/1, xal_hex_nib/1, xal_hex_dec_tail/4, xal_hex_dec_u32/5, xal_hex_decode/3, xal_hex_enc_loop/4, xal_hex_encode/1, xal_parse_int_digits/4, xal_parse_int_slice/3, xal_all_digits_slice/3, xal_is_int_slice/3, xal_parse_u60_digits/4, xal_parse_u60_slice/3, xal_obj_has_local_pfx/1, xal_body_suffix_p/1, xal_body_name_closures/2, xal_is_private_sym/3, xal_is_private_text_sym/2, xal_split_defs_loop/8, xal_split_defs/7, xal_split_cdata_defs_loop/8, xal_split_cdata_defs/3, xal_intern_rels_loop/6, xal_intern_rels/5, xal_pack_rel_pairs_loop/2, xal_pack_rel_pairs/1, xal_tag_off29/2, xal_untag_rel_pairs/2, xal_pack_rel_pairs_a64/1, xal_pack_syms_loop/2, xal_parse_cdata_ref/3, xal_pack_exports_loop/5, xal_has_start_def/1, xal_pack_u64_map_loop/3, xal_pack_u64_map/1, xal_unpack_u64_map_loop/4, xal_unpack_u64_map/1, xal_build_cdata_off_map/2, xal_pack_btbl_field/5, xal_pack_btbl_loop/4, xal_build_obj_full/17, xal_build_obj_arch/15, xal_build_obj/14, xal_encode_xao2/1, xal_btbl_field_end/5, xal_validate_btbl_bin/4, xal_cchk_mask_valid_p/1, xal_validate_cchk_bin/3, xal_decode_xao2/1, xal_decode_xao2_safe/1, xal_load_xao2_file/2, xal_unpack_syms_v256_loop/4, xal_unpack_syms_v256/1, xal_esc_rep/1, xal_esc_loop/5, xal_esc/1, xal_unesc_loop/5, xal_unesc_slice/3, xal_ser_defs_loop/5, xal_ser_rels_loop/6, xal_read_exp_field_str/2, xal_ser_exports_loop/4, xal_ser_btbl_loop/4, xal_ser_uniq_lines_loop/5, xal_a64_rel_tag/1, xal_ser_a64_rels_loop/5, xal_serialize_xao1/1, xal_is_line_ws/1, xal_skip_ws_l/3, xal_trim_ws_r/3, xal_scan_nonws/3, xal_next_tok/3, xal_parse_def_args/3, xal_parse_rel_args/3, xal_parse_exp_args/3, xal_parse_btbl_args/3, xal_check_btbl_field_bounds/6, xal_check_exports_bounds/4, xal_check_btbl_bounds/4, xal_parse_uniq_args/3, xal_parse_flag_arg/3, xal_check_defs_bounds/5, xal_check_rels_bounds/5, xal_xao1_finish/2, xal_xao1_sec_len_ok/2, xal_parse_a64_rel_line/7, xal_xao1_line/5, xal_parse_xao1_loop/5, xal_parse_xao1/1, xal_macho_arm64_valid_p/1, xal_build_macho_manifest/6]).
@@ -4179,18 +4179,31 @@ xal_macho_ensure_obj(TopoIdxs, Fvec, OrderedHashes, SrcMap, Compiler, TcMode, Ca
             end
     end.
 
-%% Validate Darwin `.darwin-link.json` sidecar path against symlinks, directories, cache aliasing, and input aliasing.
+%% Human-readable label for a link-plan sidecar path based on its target suffix.
+% local
+% -spec xal_plan_label(string()) -> string().
+xal_plan_label(PlanP) ->
+    case (string_find(PlanP, ".win64-link.json", 0) >= 0) of
+        true -> "Win64 link plan";
+        false -> case (string_find(PlanP, ".ios-link.json", 0) >= 0) of
+            true -> "iOS link plan";
+            false -> "Darwin link plan"
+        end
+    end.
+
+%% Validate link-plan sidecar path against symlinks, directories, cache aliasing, and input aliasing.
 % local
 % !caps: (!fs-ro !exec !try)
 % -spec xal_macho_plan_safe_err(string(), string(), any(), any(), string(), string(), xal_strlist()) -> any().
 xal_macho_plan_safe_err(PlanP, CacheDir, KeyPath, StagingDir, CompilerLabel, ManifestPath, UserPaths) ->
+    Lbl = xal_plan_label(PlanP),
     case al_truthy(xal_lstat_symlink_p(PlanP)) of
-        true -> ("Refusing symlinked Darwin link plan output: " ++ PlanP);
+        true -> ("Refusing symlinked " ++ Lbl ++ " output: " ++ PlanP);
         false -> case al_truthy(begin
             St = xal_lstat_or_err(PlanP),
             case (is_list(St) andalso St =/= []) of true -> al_nth(3, St); false -> nil end
         end) of
-            true -> ("Darwin link plan output is a directory: " ++ PlanP);
+            true -> (Lbl ++ " output is a directory: " ++ PlanP);
             false -> {values, Calias, Cerr} = xal_output_cache_alias(PlanP, CacheDir, KeyPath, nil, StagingDir),
             case al_truthy(Cerr) of
                 true -> Cerr;
@@ -4200,7 +4213,7 @@ xal_macho_plan_safe_err(PlanP, CacheDir, KeyPath, StagingDir, CompilerLabel, Man
                     case al_truthy(Ierr) of
                         true -> Ierr;
                         false -> case al_truthy(Ialias) of
-                            true -> ("Darwin link plan output aliases a build input: " ++ Ialias);
+                            true -> (Lbl ++ " output aliases a build input: " ++ Ialias);
                             false -> nil
                         end
                     end
@@ -4209,12 +4222,13 @@ xal_macho_plan_safe_err(PlanP, CacheDir, KeyPath, StagingDir, CompilerLabel, Man
         end
     end.
 
-%% Publish Mach-O archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
+%% Publish archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
 %% from temp names inside the preflight-verified private output directory ('priv, zero forks, like xal-publish-elf-with-stage).
 % local
 % !caps: (!io !fs !exec !try)
 % -spec xal_macho_publish_pair(string(), string(), string(), string(), any()) -> any().
 xal_macho_publish_pair(OutPath, ArBytes, PlanP, PlanJson, StageInfo) ->
+    Lbl = xal_plan_label(PlanP),
     HaveStage = case al_truthy(StageInfo) of true -> (al_at(StageInfo, 0) =:= stage); false -> nil end,
     Priv = case al_truthy(StageInfo) of true -> (al_at(StageInfo, 0) =:= priv); false -> nil end,
     StRes = case al_truthy(HaveStage) of
@@ -4251,13 +4265,13 @@ xal_macho_publish_pair(OutPath, ArBytes, PlanP, PlanJson, StageInfo) ->
                 false -> al_vec([err, nil])
             end,
             Err = case (not ((al_at(WAr, 0) =:= ok) andalso al_truthy(al_at(WAr, 1)))) of
-                true -> ("Cannot write Mach-O archive: " ++ OutPath);
+                true -> ("Cannot write archive: " ++ OutPath);
                 false -> case (not ((al_at(WPl, 0) =:= ok) andalso al_truthy(al_at(WPl, 1)))) of
-                    true -> ("Cannot write Darwin link plan: " ++ PlanP);
+                    true -> ("Cannot write " ++ Lbl ++ ": " ++ PlanP);
                     false -> case (not al_truthy(sys_rename(ArTmp, ArDst))) of
-                        true -> ("Cannot publish Mach-O archive: " ++ OutPath);
+                        true -> ("Cannot publish archive: " ++ OutPath);
                         false -> case (not al_truthy(sys_rename(PlTmp, PlDst))) of
-                            true -> ("Cannot publish Darwin link plan: " ++ PlanP);
+                            true -> ("Cannot publish " ++ Lbl ++ ": " ++ PlanP);
                             false -> nil
                         end
                     end

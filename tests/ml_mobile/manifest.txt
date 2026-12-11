@@ -65,7 +65,7 @@ lib/ml_mobile/kernels_q8.aln pure,w7_kernels,fmt
 lib/ml_mobile/ref_layout.aln pure,kernels,runtime,packer,mobile,wasm,metal_host,speech,vision,fmt
 lib/ml_mobile/ref_sample.aln pure,runtime,fmt
 lib/ml_mobile/ref_tok.aln pure,tokenizer,fmt
-lib/ml_mobile/ref_speech.aln pure,speech,mobile,metal_host,vision,fmt
+lib/ml_mobile/ref_speech.aln pure,runtime,speech,mobile,metal_host,vision,fmt
 lib/ml_mobile/tok_unicode.aln pure,runtime,packer,tokenizer,mobile,wasm,metal_host,speech,vision,fmt
 lib/ml_mobile/ampk_defs.aln pure,format,plan,runtime,packer,tokenizer,mobile,wasm,metal_host,speech,vision,fmt
 lib/ml_mobile/ampk_format.aln pure,format,plan,runtime,packer,mobile,wasm,metal_host,speech,vision,fmt

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 57 fns, 0 structs | 36 effectful]
+# [Alien pure view (python) | 58 fns, 0 structs | 36 effectful]
 # effects: sys-exec=21
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -137,7 +137,7 @@ def xal_parse_cli(args: XalStrlist, opts: list[Any]):
                 if al_truthy(ntgt):
                     return xal_parse_cli(tail(rem), map_put(opts, 8, ntgt))
                 else:
-                    return (None, ("Invalid --target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " + head(rem)))
+                    return (None, ("Invalid --target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): " + head(rem)))
         elif al_equal(flag, "--workers"):
             if (rem is None):
                 return (None, "Missing value for --workers")
@@ -274,15 +274,29 @@ def xal_json_bool(b: bool) -> str:
     else:
         return "false"
 
-# Print pretty-printed JSON build statistics (honest Mach-O fields for Darwin, ELF/XAO fields for Linux).
+# True when `tgt` uses the archive/object-cache build summary schema (Darwin, iOS, iOS-Sim, Win64).
+# local
+def xal_ext_summary_target_p(tgt: str) -> bool:
+    return (
+        al_equal(tgt, "aarch64-apple-darwin") or
+        (
+            al_equal(tgt, "aarch64-apple-ios") or
+            (al_equal(tgt, "aarch64-apple-ios-sim") or al_equal(tgt, "x86_64-pc-windows-msvc"))
+        )
+    )
+
+# Print pretty-printed JSON build statistics (object/archive fields for Apple/Win64, ELF/XAO fields for Linux).
 # !caps: !io
 def xal_print_build_json(st: list[Any]):
-    if al_equal(al_vec_get_or(st, 25, ""), "aarch64-apple-darwin"):
+    tgt = al_vec_get_or(st, 25, "")
+    if al_truthy(xal_ext_summary_target_p(tgt)):
         return print(
             bytes_concat(
                 [
                     "{\n",
-                    "  \"target\": \"aarch64-apple-darwin\",\n",
+                    "  \"target\": ",
+                    xal_json_str(tgt),
+                    ",\n",
                     "  \"out_path\": ",
                     xal_json_str(al_at(st, 0)),
                     ",\n",
@@ -420,7 +434,7 @@ def xal_print_build_json(st: list[Any]):
 # Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 # !caps: !io
 def xal_print_build_text(st: list[Any]):
-    if al_equal(al_vec_get_or(st, 25, ""), "aarch64-apple-darwin"):
+    if al_truthy(xal_ext_summary_target_p(al_vec_get_or(st, 25, ""))):
         return print(
             bytes_concat(
                 [

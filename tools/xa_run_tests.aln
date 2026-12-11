@@ -1834,6 +1834,8 @@
       (vec repo need-cd "p3dwarf" (xrt-aln-script repo "tests/compiler/p3_dwarf_a64_macho_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p4-dwarf-locals-inlined (-g)" ""
       (vec repo need-cd "p4dwarf" (xrt-aln-script repo "tests/compiler/p4_dwarf_locals_inlined_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p5-high-arity-leaf-inline" ""
+      (vec repo need-cd "p5arity" (xrt-aln-script repo "tests/compiler/p5_high_arity_leaf_inline_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "alien-s-selftest" ""
       (vec repo need-cd "alien-s" (xrt-aln-script repo "tests/run_alien_s_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "alien-s-s2-mmio-test" ""
@@ -1946,6 +1948,8 @@
       (vec repo need-cd "p3t4" (xrt-aln-script repo "tests/compiler/p3_par_o2_a64_xao_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p4-modcache-macho" ""
       (vec repo need-cd "p4t3" (xrt-aln-script repo "tests/compiler/p4_modcache_macho_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p5-diag-macro-link" ""
+      (vec repo need-cd "p5t4" (xrt-aln-script repo "tests/compiler/p5_diag_macro_link_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "o2-licm-loopsroa-soundness" ""
       (vec repo need-cd "o2licmsroa" (xrt-aln-script repo "tests/multi_target/o2_licm_loopsroa_soundness_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "o2-gvn-shl3-gcd-opt" ""

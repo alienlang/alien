@@ -1723,7 +1723,7 @@
            (pure-p (equal (xa-air-fn-caps fn) 0))
            (max-insts
              (cond
-               (pure-p (if (fx> nrets 1) 64 320))
+               (pure-p (if (fx> nrets 1) 64 360))
                ((fx> nrets 1) 160)
                (t 180))))
       (cond
@@ -1738,7 +1738,7 @@
                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
                 (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl data-kinds nil (xa-air-fn-name fn)))))
         ((and (fx>= nb 2) (fx<= nrets 4)
-              (if pure-p (fx<= nb (if (fx> nrets 1) 12 48)) (fx<= nb (if (fx> nrets 1) 28 36))))
+              (if pure-p (fx<= nb (if (fx> nrets 1) 12 180)) (fx<= nb (if (fx> nrets 1) 28 36))))
          (let ((blk0 (vec-ref blocks 0))
                (blkidx (xa-air-fn-blkidx fn)))
            (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
@@ -2336,8 +2336,14 @@
                (cparams (xa-air-blk-params cblk0))
                (tot-cni (if (fx= cnb 1) (vec-len (xa-air-blk-insts cblk0))
                           (xa-air-opt-h-inline-count-insts-blks cblocks 0 cnb 0)))
-               (est-max (fx+ tot-cni (fx+ (xa-list-len cargs) (fx+ (xa-list-len dsts) cnb))))
-               (caller-budget (if (fx= callee-caps 0) 360 300))
+               (nargs (xa-list-len cargs))
+               (est-raw (fx+ tot-cni (fx+ nargs (fx+ (xa-list-len dsts) cnb))))
+               (tiny-leaf (and (fx= callee-caps 0) (fx<= tot-cni 20) (xa-air-opt-h-fn-leaf-only-p callee)))
+               (const-bonus (and (fx= callee-caps 0) (fx>= nargs 4)
+                                 (let ((nc (xa-air-opt-h-inline-const-args cargs cur-vt 0)))
+                                   (and (fx>= nc 4) (fx>= (fx* nc 2) nargs)))))
+               (est-max (if (or tiny-leaf const-bonus) (fxshr est-raw 2) est-raw))
+               (caller-budget (cond (tiny-leaf 1600) (const-bonus 1200) ((fx= callee-caps 0) 400) (t 300)))
                (can-inline
                  (and (xa-air-cap-allowed-p callee-caps caller-caps)
                       (fx<= (fx+ added est-max) caller-budget)
@@ -2406,7 +2412,8 @@
                                    (xa-air-opt-h-inline-post-slot-facts dsts
                                      (xa-air-fn-name callee) fn-fix-m (xa-air-inst-facts ins))
                                    nil))
-                    (net-added (fx+ tot-cni (fx+ bp-emit cnb))))
+                    (net-added (let ((raw (fx+ tot-cni (fx+ bp-emit cnb))))
+                                 (if (or tiny-leaf const-bonus) (fxshr raw 2) raw))))
                (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m
                  post-bid post-bn post-params nil orig-nb
                  u2 vt2 cnt2 ub2 bc2 next-bid2
@@ -2820,9 +2827,10 @@
   (xa-air-w13b-promote-mod
     (xa-air-ipa-ret-sroa
       (xa-air-opt-h-inline-leaf-loops-fns
-        (xa-air-opt-h-inline-local-fns
-          (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds)
-          data-kinds)
+        (xa-air-ipa-spec-fixnum
+          (xa-air-opt-h-inline-local-fns
+            (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds)
+            data-kinds))
         data-kinds)
       data-kinds)
     data-kinds))

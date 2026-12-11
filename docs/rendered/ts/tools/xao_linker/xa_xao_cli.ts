@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 57 fns, 0 structs | 36 effectful]
+// [Alien pure view (ts) | 58 fns, 0 structs | 36 effectful]
 // effects: sys-exec=21
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -161,7 +161,7 @@ export function xalParseCli(args: XalStrlist, opts: readonly unknown[]): unknown
         if (al_truthy(ntgt)) {
           return xalParseCli(tail(rem), mapPut(opts, 8n, ntgt));
         } else {
-          return [null, ("Invalid --target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " + head(rem))];
+          return [null, ("Invalid --target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): " + head(rem))];
         }
       }
     } else if (al_equal(flag, "--workers")) {
@@ -334,15 +334,30 @@ export function xalJsonBool(b: boolean): string {
   }
 }
 
-/** Print pretty-printed JSON build statistics (honest Mach-O fields for Darwin, ELF/XAO fields for Linux). */
+/** True when `tgt` uses the archive/object-cache build summary schema (Darwin, iOS, iOS-Sim, Win64). */
+// local
+function xalExtSummaryTargetP(tgt: string): boolean {
+  return (
+    al_equal(tgt, "aarch64-apple-darwin") ||
+    (
+      al_equal(tgt, "aarch64-apple-ios") ||
+      (al_equal(tgt, "aarch64-apple-ios-sim") || al_equal(tgt, "x86_64-pc-windows-msvc"))
+    )
+  );
+}
+
+/** Print pretty-printed JSON build statistics (object/archive fields for Apple/Win64, ELF/XAO fields for Linux). */
 /** @caps !io */
 export function xalPrintBuildJson(st: readonly unknown[]): unknown {
-  if (al_equal(al_vec_get_or(st, 25n, ""), "aarch64-apple-darwin")) {
+  const tgt = al_vec_get_or(st, 25n, "");
+  if (al_truthy(xalExtSummaryTargetP(tgt))) {
     return print(
       bytesConcat(
         [
           "{\n",
-          "  \"target\": \"aarch64-apple-darwin\",\n",
+          "  \"target\": ",
+          xalJsonStr(tgt),
+          ",\n",
           "  \"out_path\": ",
           xalJsonStr(al_at(st, 0n)),
           ",\n",
@@ -482,7 +497,7 @@ export function xalPrintBuildJson(st: readonly unknown[]): unknown {
 /** Print a concise single-line human-readable build summary with size, cache hits, and stage timings. */
 /** @caps !io */
 export function xalPrintBuildText(st: readonly unknown[]): unknown {
-  if (al_equal(al_vec_get_or(st, 25n, ""), "aarch64-apple-darwin")) {
+  if (al_truthy(xalExtSummaryTargetP(al_vec_get_or(st, 25n, "")))) {
     return print(
       bytesConcat(
         [

@@ -14,6 +14,14 @@
 #define AMPK_CAT(a, b) AMPK_CAT2(a, b)
 #define AMPK_TIER_FN(name) AMPK_CAT(name, AMPK_NEON_TIER)
 
+/* Force-inline Layout-2 step4 on DotProd (1 sdot/dot16) while outlining step4 on baseline NEON
+ * (keeping inner tok helpers always_inline so baseline NEON avoids inner calls and stack-passed vectors). */
+#if defined(AMPK_NEON_DOTPROD)
+#define AMPK_NEON_L2_INLINE static inline __attribute__((always_inline))
+#else
+#define AMPK_NEON_L2_INLINE __attribute__((noinline)) static
+#endif
+
 /* Exact int32 sum of 16 products of int8 lanes (the dot of a and b). */
 static inline int32x4_t ampk_neon_dot16(int32x4_t acc, int8x16_t a, int8x16_t b) {
 #if defined(AMPK_NEON_DOTPROD)
@@ -251,7 +259,7 @@ float32x4_t ampk_neon_q8_l2_tok(float32x4_t acc, const uint8_t *ab, float32x4_t 
 }
 
 /* One 4-row x mt-token Layout-2 Q8_0 block step into accumulators ac0..ac3. */
-static inline __attribute__((always_inline))
+AMPK_NEON_L2_INLINE
 void ampk_neon_q8_l2_step4(float32x4_t *ac0, float32x4_t *ac1, float32x4_t *ac2, float32x4_t *ac3,
                            const uint8_t *wb, const uint8_t *ws_r0,
                            const uint8_t *ab0, const uint8_t *ab1, const uint8_t *ab2, const uint8_t *ab3,
@@ -336,7 +344,7 @@ float32x4_t ampk_neon_q4_l2_tok(float32x4_t acc, const uint8_t *ab, float32x4_t 
 }
 
 /* One 4-row x mt-token Layout-2 XOR-0x88 Q4_0 block step into accumulators ac0..ac3. */
-static inline __attribute__((always_inline))
+AMPK_NEON_L2_INLINE
 void ampk_neon_q4_l2_step4(float32x4_t *ac0, float32x4_t *ac1, float32x4_t *ac2, float32x4_t *ac3,
                            const uint8_t *wb, const uint8_t *ws_r0,
                            const uint8_t *ab0, const uint8_t *ab1, const uint8_t *ab2, const uint8_t *ab3,
