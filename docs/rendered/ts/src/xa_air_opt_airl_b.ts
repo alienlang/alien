@@ -4549,7 +4549,7 @@ export function xaAirOptLFnCore(fn0: unknown): unknown {
     al_truthy(tail(dr)) ||
     al_truthy(nth(2n, pc)))) {
     const nfn = xaAirOptRebuildFnBi(fn, head(cr), nth(1n, pc));
-    if ((al_truthy(o2P) && (al_truthy(nth(2n, gv)) || al_truthy(nth(2n, pc))))) {
+    if ((al_truthy(o2P) && (al_truthy(srChg) || al_truthy(nth(2n, gv)) || al_truthy(nth(2n, pc))))) {
       const dfn = xaAirOptLDomPropFn(nfn);
       if (al_eq(dfn, nfn)) {
         return nfn;

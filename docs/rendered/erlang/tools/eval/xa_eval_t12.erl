@@ -3502,7 +3502,12 @@ xae_t12_hy_chk_vars(Vs, Smap, Tpset, Ctx) ->
     case (not (is_list(Vs) andalso Vs =/= [])) of
         true -> true;
         false -> case al_pairp(al_car(Vs)) of
-            true -> xae_t12_hy_chk_fields(al_cdr(al_car(Vs)), Smap, Tpset, Ctx),
+            true -> xae_t12_hy_chk_fields(
+                xae_rewrite_fields_type_promote(al_cdr(al_car(Vs)), Smap, Tpset, nil),
+                Smap,
+                Tpset,
+                Ctx
+            ),
             xae_t12_hy_chk_vars(al_cdr(Vs), Smap, Tpset, Ctx);
             false -> xae_t12_hy_chk_vars(al_cdr(Vs), Smap, Tpset, Ctx)
         end
@@ -4342,7 +4347,12 @@ xae_t12_sc_push_vars(Vs, Env, Stk, Smap) ->
             true -> xae_t12_sc_push_vars(
                 al_cdr(Vs),
                 Env,
-                xae_t12_sc_push_fields(al_cdr(al_car(Vs)), Env, Stk, Smap),
+                xae_t12_sc_push_fields(
+                    xae_rewrite_fields_type_promote(al_cdr(al_car(Vs)), Smap, al_cdr(Env), nil),
+                    Env,
+                    Stk,
+                    Smap
+                ),
                 Smap
             );
             false -> xae_t12_sc_push_vars(al_cdr(Vs), Env, Stk, Smap)
@@ -4494,7 +4504,11 @@ xae_t12_sc_chk_variants(Vs, Smap, Tps) ->
     case (not (is_list(Vs) andalso Vs =/= [])) of
         true -> true;
         false -> case al_pairp(al_car(Vs)) of
-            true -> xae_t12_sc_chk_fields(al_cdr(al_car(Vs)), Smap, Tps),
+            true -> xae_t12_sc_chk_fields(
+                xae_rewrite_fields_type_promote(al_cdr(al_car(Vs)), Smap, Tps, nil),
+                Smap,
+                Tps
+            ),
             xae_t12_sc_chk_variants(al_cdr(Vs), Smap, Tps);
             false -> xae_t12_sc_chk_variants(al_cdr(Vs), Smap, Tps)
         end

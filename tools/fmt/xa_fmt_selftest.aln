@@ -2822,14 +2822,19 @@
         (print (cat (if ok "  [PASS] " "[FAIL] ") "indent-normalize-one-reader-backstop"))
         ok))))
 
-;; Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace.
+;; Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace,
+;; and reindenting a continuation line with 120000 leading spaces stays O(1) stack.
 (def- xaf-st-io-errors () (!io !fs-ro !try)
   (bind (ok-dir msg-dir) (xaf-read-source-safe "/tmp")
     (bind (ok-miss msg-miss) (xaf-read-source-safe "/tmp/xaf_nonexistent_r440_probe.aln")
-      (let ((ok (and (null ok-dir) (fx>= (string-find msg-dir "directory" 0) 0)
-                     (null ok-miss) (fx>= (string-find msg-miss "not found" 0) 0))))
-        (print (cat (if ok "  [PASS] " "[FAIL] ") "io-errors-clean-no-backtrace"))
-        ok))))
+      (let* ((sp120k (xaf-st-repeat 12000 "          " nil))
+             (src-sp (cat "(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n" sp120k "b))))\n")))
+        (bind (ok-f _chg fmt-sp) (xaf-format-source src-sp (vec t t t t nil nil))
+          (let ((ok (and (null ok-dir) (fx>= (string-find msg-dir "directory" 0) 0)
+                         (null ok-miss) (fx>= (string-find msg-miss "not found" 0) 0)
+                         ok-f (fx>= (string-find fmt-sp "(let* ((a 1)" 0) 0))))
+            (print (cat (if ok "  [PASS] " "[FAIL] ") "io-errors-clean-no-backtrace"))
+            ok))))))
 
 ;; Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 (def xaf-run-self-test () (!io !fs !exec !try)

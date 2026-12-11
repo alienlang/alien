@@ -45,7 +45,8 @@
     wpa3-validate-bss-suite wpa3-sae-session-new wpa3-sae-start-commit wpa3-sae-on-anti-clog
     wpa3-sae-on-commit-rx wpa3-sae-on-confirm-rx wpa3-owe-start wpa3-owe-on-assoc-resp
     wpa3-encode-eapol-key wpa3-parse-eapol-key wpa3-eapol-classify-msg wpa3-eapol-rx-step
-    wpa3-commit-key-install WPA3-EAPOL-OUT-BYTES wpa3-parse-eapol-key-buf!)
+    wpa3-commit-key-install WPA3-EAPOL-OUT-BYTES wpa3-eapol-buf-cls wpa3-eapol-buf-kd-len
+    wpa3-parse-eapol-key-buf!)
 
   (import os_net_wl_abi :as abi)
   (import os_net_wl_access :as wla)
@@ -894,30 +895,44 @@
   ;; --- 8. Zero-Alloc Affine Packet-Buffer EAPOL-Key Fast Path ---
 
   ;; Required byte size of the reusable !u8-vec output buffer for wpa3-parse-eapol-key-buf!.
-  (def WPA3-EAPOL-OUT-BYTES () -> i64 132)
+  ;; Holds the full validated EAPOL-Key wire frame (up to 163 B for kd_len <= 64):
+  ;; out[4]=desc_type (2 when valid, 0 on error), out[5..7]=key_info, out[9..17]=rc,
+  ;; out[17..49]=anonce, out[65..73]=rsc, out[81..97]=mic, out[97..99]=kd_len (BE), out[99..99+kd_len]=kd.
+  (def WPA3-EAPOL-OUT-BYTES () -> i64 164)
 
-  ;; Copy variable-length key-data bytes [soff..soff+rem) into dst[doff..] via inline u32/u8 steps.
-  (def- copy-kd-tail ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (rem i64)) -> !u8-vec
-    (cond
-      ((fx>= rem 4)
-       (copy-kd-tail (u8-vec-set-u32 dst doff (u8-vec-u32-at src soff))
-                     (fx+ doff 4) src (fx+ soff 4) (fx- rem 4)))
-      ((fx> rem 0)
-       (copy-kd-tail (u8-vec-set dst doff (u8-vec-ref src soff))
-                     (fx+ doff 1) src (fx+ soff 1) (fx- rem 1)))
-      (t dst)))
+  ;; Classify a validated EAPOL-Key output buffer from wpa3-parse-eapol-key-buf! (0=invalid, 1=M1, 2=M3, 3=GTK-M1).
+  (def wpa3-eapol-buf-cls ((out &u8-vec)) -> i64
+    (if (or (fx< (u8-vec-len out) 164) (not (fx= (u8-vec-ref out 4) 2)))
+      0
+      (let ((ki (u8-vec-u16-at out 5)))
+        (cond
+          ((fx= ki 51219) (EAPOL-MSG-PTK-M3))
+          ((fx= ki 34816) (EAPOL-MSG-PTK-M1))
+          ((fx= ki 32787) (EAPOL-MSG-GTK-M1))
+          (t 0)))))
 
-  ;; General zero-alloc EAPOL-Key parser handling M1, GTK-M1, variable key-data lengths, and error cases.
+  ;; Read big-endian key_data length from a validated wpa3-parse-eapol-key-buf! output buffer (0 if invalid).
+  (def wpa3-eapol-buf-kd-len ((out &u8-vec)) -> i64
+    (if (or (fx< (u8-vec-len out) 164) (not (fx= (u8-vec-ref out 4) 2)))
+      0
+      (let ((raw (u8-vec-u16-at out 97)))
+        (fxor (fxshl (fxand raw 255) 8) (fxshr raw 8)))))
+
+  ;; General zero-alloc EAPOL-Key parser handling M1, GTK-M1, variable key-data lengths (<= 64 B), and error cases.
   (def- wpa3-parse-eapol-key-general! ((pdu &u8-vec) (n i64) (out !u8-vec)) -> !u8-vec
     (if (or (fx< n 99) (fx> n 163) (fx> n (u8-vec-len pdu)))
-      (u8-vec-set out 120 0)
+      (u8-vec-set out 4 0)
       (let* ((kd-len (fx- n 99))
              (w0 (u8-vec-u32-at pdu 0))
              (ver (fxand w0 255))
              (w5 (u8-vec-u32-at pdu 5))
              (ki-raw (fxand w5 65535))
-             (kl-raw (fxshr w5 16)))
-        (if (or (fx< ver 1) (fx> ver 3)
+             (kl-raw (fxshr w5 16))
+             (cls (cond ((fx= ki-raw 51219) (EAPOL-MSG-PTK-M3))
+                        ((fx= ki-raw 34816) (EAPOL-MSG-PTK-M1))
+                        ((fx= ki-raw 32787) (EAPOL-MSG-GTK-M1))
+                        (t 0))))
+        (if (or (fx= cls 0) (fx< ver 1) (fx> ver 3)
                 (not (fx= (fxshr w0 8) (fxor 3 (fxshl (fx- n 4) 16))))
                 (not (fx= (u8-vec-ref pdu 4) 2))
                 (not (fx= (u8-vec-u16-at pdu 97) (fxshl kd-len 8)))
@@ -929,70 +944,25 @@
                                       (fxor (u8-vec-u32-at pdu 57) (u8-vec-u32-at pdu 61)))
                                 (fxor (u8-vec-u32-at pdu 73) (u8-vec-u32-at pdu 77)))
                           0)))
-          (u8-vec-set out 120 0)
-          (let* ((cls (cond ((fx= ki-raw 51219) (EAPOL-MSG-PTK-M3))
-                            ((fx= ki-raw 34816) (EAPOL-MSG-PTK-M1))
-                            ((fx= ki-raw 32787) (EAPOL-MSG-GTK-M1))
-                            (t 0)))
-                 ((out !u8-vec) (u8-vec-set-u16 out 120 (fxor cls (fxshl kd-len 8))))
-                 ((out !u8-vec) (u8-vec-set-u32 out 122 (u8-vec-u32-at pdu 9)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 126 (u8-vec-u32-at pdu 13)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 0 (u8-vec-u32-at pdu 17)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 4 (u8-vec-u32-at pdu 21)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 8 (u8-vec-u32-at pdu 25)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 12 (u8-vec-u32-at pdu 29)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 16 (u8-vec-u32-at pdu 33)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 20 (u8-vec-u32-at pdu 37)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 24 (u8-vec-u32-at pdu 41)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 28 (u8-vec-u32-at pdu 45)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 32 (u8-vec-u32-at pdu 65)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 36 (u8-vec-u32-at pdu 69)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 40 (u8-vec-u32-at pdu 81)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 44 (u8-vec-u32-at pdu 85)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 48 (u8-vec-u32-at pdu 89)))
-                 ((out !u8-vec) (u8-vec-set-u32 out 52 (u8-vec-u32-at pdu 93))))
-            (copy-kd-tail out 56 pdu 99 kd-len))))))
+          (u8-vec-set out 4 0)
+          (u8-vec-copy out 0 pdu 0 n)))))
 
   ;; Parse, validate, extract fields, and classify an EAPOL-Key frame in place without heap allocation.
-  ;; Supports key-data up to 64 B (use wpa3-parse-eapol-key for larger frames). Returns out untouched if len < 132.
-  ;; Checks desc_ver==0, kidx==0, err/req/smk/reserved==0, zero IV/ID; writes anonce[0..32], rsc[32..40],
-  ;; mic[40..56], kd[56..56+kd_len], cls[120] (0..3), kd_len[121], rc[122..130]. Note: classification != RX admission.
+  ;; Supports key-data up to 64 B (use wpa3-parse-eapol-key for larger frames). Returns out untouched if len < 164.
+  ;; Checks desc_ver==0, kidx==0, err/req/smk/reserved==0, zero IV/ID, copies validated wire frame into out[0..n)
+  ;; via a single frameless u8-vec-copy (clearing out[4]=0 on error). Read class via wpa3-eapol-buf-cls.
   (def wpa3-parse-eapol-key-buf! ((pdu &u8-vec) (n i64) (out !u8-vec)) -> !u8-vec
-    (if (fx< (u8-vec-len out) 132)
-      out
-      (if (and (fx= n 123) (fx>= (u8-vec-len pdu) 123)
-               (let ((dv (fx- (u8-vec-u32-at pdu 0) 1996489473)))
-                 (and (fx>= dv 0) (fx<= dv 2)
-                      (fx= (u8-vec-ref pdu 4) 2)
-                      (fx= (u8-vec-u32-at pdu 5) 268486675)
-                      (fx= (u8-vec-u16-at pdu 97) 6144)
-                      (fx= (fxor (fxor (fxor (u8-vec-u32-at pdu 49) (u8-vec-u32-at pdu 53))
-                                       (fxor (u8-vec-u32-at pdu 57) (u8-vec-u32-at pdu 61)))
-                                 (fxor (u8-vec-u32-at pdu 73) (u8-vec-u32-at pdu 77)))
-                           0))))
-        ;; Zero-spill fast path for validated 123 B PTK-M3 frame (len(out)>=132 and len(pdu)>=123 dominate all stores).
-        (let* (((out !u8-vec) (u8-vec-set-u32 out 0 (u8-vec-u32-at pdu 17)))
-               ((out !u8-vec) (u8-vec-set-u32 out 4 (u8-vec-u32-at pdu 21)))
-               ((out !u8-vec) (u8-vec-set-u32 out 8 (u8-vec-u32-at pdu 25)))
-               ((out !u8-vec) (u8-vec-set-u32 out 12 (u8-vec-u32-at pdu 29)))
-               ((out !u8-vec) (u8-vec-set-u32 out 16 (u8-vec-u32-at pdu 33)))
-               ((out !u8-vec) (u8-vec-set-u32 out 20 (u8-vec-u32-at pdu 37)))
-               ((out !u8-vec) (u8-vec-set-u32 out 24 (u8-vec-u32-at pdu 41)))
-               ((out !u8-vec) (u8-vec-set-u32 out 28 (u8-vec-u32-at pdu 45)))
-               ((out !u8-vec) (u8-vec-set-u32 out 32 (u8-vec-u32-at pdu 65)))
-               ((out !u8-vec) (u8-vec-set-u32 out 36 (u8-vec-u32-at pdu 69)))
-               ((out !u8-vec) (u8-vec-set-u32 out 40 (u8-vec-u32-at pdu 81)))
-               ((out !u8-vec) (u8-vec-set-u32 out 44 (u8-vec-u32-at pdu 85)))
-               ((out !u8-vec) (u8-vec-set-u32 out 48 (u8-vec-u32-at pdu 89)))
-               ((out !u8-vec) (u8-vec-set-u32 out 52 (u8-vec-u32-at pdu 93)))
-               ((out !u8-vec) (u8-vec-set-u32 out 56 (u8-vec-u32-at pdu 99)))
-               ((out !u8-vec) (u8-vec-set-u32 out 60 (u8-vec-u32-at pdu 103)))
-               ((out !u8-vec) (u8-vec-set-u32 out 64 (u8-vec-u32-at pdu 107)))
-               ((out !u8-vec) (u8-vec-set-u32 out 68 (u8-vec-u32-at pdu 111)))
-               ((out !u8-vec) (u8-vec-set-u32 out 72 (u8-vec-u32-at pdu 115)))
-               ((out !u8-vec) (u8-vec-set-u32 out 76 (u8-vec-u32-at pdu 119)))
-               ((out !u8-vec) (u8-vec-set-u32 out 122 (u8-vec-u32-at pdu 9)))
-               ((out !u8-vec) (u8-vec-set-u32 out 126 (u8-vec-u32-at pdu 13))))
-          (u8-vec-set-u16 out 120 6146))
-        (wpa3-parse-eapol-key-general! pdu n out))))
-)
+    (cond
+      ((fx< (u8-vec-len out) 164) out)
+      ((and (fx= n 123) (fx>= (u8-vec-len pdu) 123))
+       (let* ((z (fxor (fxor (fxor (u8-vec-u32-at pdu 49) (u8-vec-u32-at pdu 53))
+                             (fxor (u8-vec-u32-at pdu 57) (u8-vec-u32-at pdu 61)))
+                       (fxor (u8-vec-u32-at pdu 73) (u8-vec-u32-at pdu 77))))
+              (bad (fxor (fxor (fxxor (u8-vec-u32-at pdu 2) 318928640)
+                               (fxxor (u8-vec-u32-at pdu 5) 268486675))
+                         (fxor (fxxor (u8-vec-u16-at pdu 97) 6144) z)))
+              (w0 (u8-vec-u16-at pdu 0)))
+         (if (and (fx= bad 0) (fx>= w0 769) (fx<= w0 771))
+           (u8-vec-copy out 0 pdu 0 123)
+           (wpa3-parse-eapol-key-general! pdu n out))))
+      (t (wpa3-parse-eapol-key-general! pdu n out)))))

@@ -1736,7 +1736,16 @@ def xa_air_ra_bridge_inst(ins, vmap, vrep_m, target):
         else None
     )
     defs = xa_air_ra_bridge_build_defs(def_vids, 0, vrep_m, opstr, target, call_p, None, tied0_ok, x64_p, 0, 0, None)
-    return xa_air_ra_mk_minst(opstr, uses, defs, clobbers, flags)
+    mop = (
+        "l.fix.word.t0"
+        if (al_equal(opstr, "l.fix.word") and
+            al_truthy((
+                lambda ta:
+                    (al_bool((not (ta is None))) and al_bool((not (tail(ta) is None))))
+            )(xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0"))))
+        else opstr
+    )
+    return xa_air_ra_mk_minst(mop, uses, defs, clobbers, flags)
 
 # Lowers all body instructions of an AIR block into an ordered list of MIR instructions.
 def xa_air_ra_bridge_insts_loop(insts, i, n, vmap, vrep_m, target, acc):
@@ -1908,7 +1917,7 @@ def xa_air_ra_bridge_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_e
         blk = xa_air_v_blk_at(blocks, i)
         bname = xa_air_blk_name(blk)
         battrs = xa_air_blk_attrs(blk)
-        cold_p = xa_air_v_has_attr_p(battrs, "cold")
+        cold_p = al_or(xa_air_v_has_attr_p(battrs, "cold"), lambda: xa_air_v_has_attr_p(battrs, "pwf-cold"))
         handler_p = xa_air_v_has_attr_p(battrs, "handler")
         params = al_vec_ref(bpvids, i)
         insts = xa_air_blk_insts(blk)

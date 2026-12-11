@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 278 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 279 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -791,15 +791,65 @@ function xaAeadEnc4(acc, nr) {
   ), 16n, (nr * 16n));
 }
 
-/** Emit `rt_aead_aes128_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr}. */
+/** Encrypt 1 block in `xmm_blk` with AES-128 round keys at `[base + off..last]` (clobbers xmm15). */
+// local
+function xaAeadEnc1BaseLoop(acc, base, blk, off, last) {
+  const a0 = xaAsm(acc, movdquXm(15n, base, off));
+  const a1 = ((off === last) ? xaAeadAesenclast(a0, blk, 15n) : xaAeadAesenc(a0, blk, 15n));
+  if ((off === last)) {
+    return a1;
+  } else {
+    return xaAeadEnc1BaseLoop(a1, base, blk, (off + 16n), last);
+  }
+}
+
+/**
+ * Emit `rt_aead_aes128_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr, cache_ptr, cache_mode}.
+ * On cache HIT (cache_mode == 2), encrypts directly from `[cache_ptr + 64..224]` with zero stack frame or key expansion.
+ */
 // local
 function xaRtAeadEcbOnto(acc) {
-  const a0 = xaAsm(acc, label("rt_aead_aes128_ecb_hw"), subRi(4n, 184n), movRr(8n, 7n), movRm(7n, 8n, 0n));
-  const a1 = xaAeadAes128ExpandOnto(a0);
-  const a2 = xaAsm(a1, movRm(6n, 8n, 8n), movdquXm(3n, 6n, 0n));
-  const a3 = xaAeadEnc1(a2, 3n, 10n);
+  const a0 = xaAsm(
+    acc,
+    label("rt_aead_aes128_ecb_hw"),
+    movRr(8n, 7n),
+    movRm(0n, 8n, 32n),
+    cmpRi(0n, 2n),
+    jcc("ne", ".Lecb_slow"),
+    movRm(10n, 8n, 24n),
+    movRm(6n, 8n, 8n),
+    movRm(2n, 8n, 16n),
+    movdquXm(3n, 6n, 0n),
+    movdquXm(15n, 10n, 64n),
+    pxorXx(3n, 15n)
+  );
+  const a1 = xaAsm(
+    xaAeadEnc1BaseLoop(a0, 10n, 3n, 80n, 224n),
+    movdquMx(2n, 0n, 3n),
+    pxorXx(3n, 3n),
+    pxorXx(15n, 15n),
+    xorRr(0n, 0n),
+    ret(),
+    label(".Lecb_slow"),
+    subRi(4n, 184n),
+    movRm(7n, 8n, 0n)
+  );
+  const a2 = xaAsm(
+    xaAeadAes128ExpandOnto(a1),
+    movRm(0n, 8n, 32n),
+    cmpRi(0n, 1n),
+    jcc("ne", ".Lecb_enc"),
+    movRm(10n, 8n, 24n)
+  );
+  const a3 = xaAsm(
+    xaAeadGcmCopy16(a2, 10n, 64n, 4n, 0n, 11n),
+    label(".Lecb_enc"),
+    movRm(6n, 8n, 8n),
+    movdquXm(3n, 6n, 0n)
+  );
+  const a4 = xaAeadEnc1(a3, 3n, 10n);
   return xaAsm(
-    xaAeadZeroXmms(xaAeadWipe16(xaAsm(a3, movRm(2n, 8n, 16n), movdquMx(2n, 0n, 3n), pxorXx(1n, 1n)), 0n, 11n), 0n),
+    xaAeadZeroXmms(xaAeadWipe16(xaAsm(a4, movRm(2n, 8n, 16n), movdquMx(2n, 0n, 3n), pxorXx(1n, 1n)), 0n, 11n), 0n),
     addRi(4n, 184n),
     xorRr(0n, 0n),
     ret()
@@ -1324,9 +1374,9 @@ function xaAeadZexit(acc) {
 
 /**
  * Emit the 16-block CTR loops for flags bit 6 with at least 256 bytes, entered like `xa-aead-vaes-ctr` and leaving
- * fewer than 256 bytes. Seal hashes each iteration's ciphertext (zmm4..zmm7) during the next one: the first 16
- * blocks of each 32-block group by Q4..Q7, the second by Q0..Q3 with the reduction; a pending group half is flushed
- * after the loop. Open hashes the 32 blocks it is decrypting per two iterations, a last 16 by Q0..Q3.
+ * fewer than 64 bytes (draining 64..255 B remainders via `xa-aead-gcm-ztail`). Seal hashes each iteration's ciphertext
+ * (zmm4..zmm7) during the next one: the first 16 blocks of each 32-block group by Q4..Q7, the second by Q0..Q3 with
+ * the reduction; a pending group half is flushed after the loop. Open hashes 32 blocks per two iterations, last 16 by Q0..Q3.
  */
 // local
 function xaAeadZaesCtr(acc, nr, p) {
@@ -1355,9 +1405,19 @@ function xaAeadZaesCtr(acc, nr, p) {
     jmp((p + "_zs1")),
     label((p + "_zf1"))
   );
-  const a4 = xaAsm(xaAeadZghashPart(a3, nr, 960n, 448n, true, true, true), jmp((p + "_zx")), label((p + "_zf2")));
+  const a4 = xaAsm(
+    xaAeadZghashPart(a3, nr, 960n, 448n, true, true, true),
+    jmp((p + "_zx")),
+    label((p + "_zf2")),
+    cmpRi(1n, 176n),
+    jcc("b", (p + "_zf2p"))
+  );
+  const a4b = xaAsm(
+    xaAeadGcmZtail11Stitched(a4, nr, p, xaAeadZghashPart(null, nr, 960n, 448n, null, null, true)),
+    label((p + "_zf2p"))
+  );
   const a5 = xaAsm(
-    xaAeadZghashPart(a4, nr, 960n, 448n, null, null, true),
+    xaAeadZghashPart(a4b, nr, 960n, 448n, null, null, true),
     jmp((p + "_zx")),
     label((p + "_zo")),
     cmpRi(1n, 512n),
@@ -1372,7 +1432,7 @@ function xaAeadZaesCtr(acc, nr, p) {
     jcc("b", (p + "_zx"))
   );
   const a8 = xaAeadZstep(xaAeadZld4(a7), nr, xaAeadZghashPart(null, nr, 960n, 448n, true, true, true), [0n, 1n, 2n, 3n]);
-  return xaAsm(xaAeadZexit(xaAsm(a8, label((p + "_zx")))), label((p + "_z_skip")));
+  return xaAsm(xaAeadZexit(xaAeadGcmZtail(xaAsm(a8, label((p + "_zx"))), nr, p)), label((p + "_z_skip")));
 }
 
 /**
@@ -1629,15 +1689,28 @@ function xaAeadGcmKeySetup(acc, nr, p) {
     movRm(10n, 8n, 88n)
   );
   const a10 = xaAsm(
-    xaAeadGcmCopy16(xaAeadGcmCopy16(a9, 4n, 0n, 10n, 64n, (nr + 1n)), 4n, 320n, 10n, 320n, 8n),
+    xaAeadGcmCopy16(a9, 4n, 0n, 10n, 64n, (nr + 1n)),
     movdquXm(8n, 10n, 320n),
     movdquXm(9n, 10n, 384n),
+    movRm(0n, 8n, 72n),
+    testRi(0n, 64n),
+    jcc("e", (p + "_ch4")),
+    movRm(0n, 8n, 40n),
+    cmpRi(0n, 256n),
+    jcc("b", (p + "_ch4")),
+    movdquMx(4n, 320n, 8n),
+    movdquMx(4n, 384n, 9n),
+    jmp((p + "_sj0")),
+    label((p + "_ch4"))
+  );
+  const a11 = xaAsm(
+    xaAeadGcmCopy16(a10, 4n, 320n, 10n, 320n, 8n),
     movRm(0n, 8n, 72n),
     andRi(0n, 72n),
     cmpRi(0n, 8n),
     jcc("ne", (p + "_sj0"))
   );
-  return xaAsm(xaAeadVaesFrameTail(xaAeadGcmCopy16(a10, 4n, 928n, 10n, 1472n, 8n), nr), label((p + "_sj0")));
+  return xaAsm(xaAeadVaesFrameTail(xaAeadGcmCopy16(a11, 4n, 928n, 10n, 1472n, 8n), nr), label((p + "_sj0")));
 }
 
 /**

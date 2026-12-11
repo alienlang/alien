@@ -1746,6 +1746,64 @@ function xavA64NegGcR14Cases() {
 function xavA64NegGcR14CasesB() {
   return [
     [
+      "a64-r14-neg-r1-copied-fp-alias-kill",
+      null,
+      xavA64CspTDump("xfn_r14n5b", 2n, [
+        [sym("lbl"), "xfn_r14n5b"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 16n, 2n, 0n],
+        [sym("stp-off"), 19n, 16n, 29n, -2n],
+        [sym("stur-x"), 0n, 29n, -24n],
+        [sym("ldur-x"), 10n, 29n, -24n],
+        [sym("mov-rr"), 11n, 29n],
+        [sym("movz"), 12n, 7n, 0n],
+        [sym("stur-x"), 12n, 11n, -24n],
+        [sym("tst-bm"), 10n, 0n, 2n],
+        [sym("bcond"), "ne", 1n],
+        [sym("ldur-x"), 13n, 29n, -24n],
+        [sym("ubfm"), 13n, 13n, 63n, 62n],
+        [sym("stur-x"), 13n, 29n, -24n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("lbl"), 1n],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "R1 violation: raw/uninit value live in GC-root slot"
+    ],
+    [
+      "a64-r14-neg-r1-cmprlsl-clobbers-tst",
+      null,
+      xavA64CspTDump("xfn_r14n5c", 2n, [
+        [sym("lbl"), "xfn_r14n5c"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("movz"), 16n, 2n, 0n],
+        [sym("stp-off"), 19n, 16n, 29n, -2n],
+        [sym("movz"), 16n, 7n, 0n],
+        [sym("stur-x"), 16n, 29n, -24n],
+        [sym("ldur-x"), 10n, 29n, -24n],
+        [sym("tst-bm"), 10n, 0n, 2n],
+        [sym("movz"), 11n, 0n, 0n],
+        [sym("cmp-r-lsl"), 11n, 11n, 1n],
+        [sym("bcond"), "ne", 1n],
+        [sym("ldur-x"), 13n, 29n, -24n],
+        [sym("ubfm"), 13n, 13n, 63n, 62n],
+        [sym("stur-x"), 13n, 29n, -24n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("lbl"), 1n],
+        [sym("ldur-x"), 19n, 29n, -16n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "R1 violation: raw/uninit value live in GC-root slot"
+    ],
+    [
       "a64-r14-neg-r1-ubfm-lsl1-raw",
       null,
       xavA64R14V1("xfn_r14n17", 2n, [

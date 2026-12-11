@@ -410,6 +410,7 @@
   (cond
     ((equal nm "rt_media_hw_probe")
      (list nm (list 126) (list 126) nil (xa-obj-wasm-i64-const (if ns 0 1) nil)))
+    ((equal nm "rt_w1x_fill64") (xa-be-wasm-fill64-rec ns))
     ((and (stringp nm) (fx>= (len nm) 6)
           (or (string-eq-at nm 0 "rt_r4_") (string-eq-at nm 0 "rt_r5_"))
           (not (xa-be-wasm-media-leaf-known-p nm)))
@@ -851,68 +852,84 @@
            (xa-be-wasm-gd-adt-cmp-br-p (get bmap (nth 1 (nth 1 ta))) "l.lt" w14 hi_w ok err uc)
            (xa-be-wasm-gd-adt-rt-br-p (get bmap (nth 1 (nth 2 ta))) "rt_b_lt" tv v21 ok err uc)))))
 
+;; Verify `b_a13 -> {b12, bge} -> b14 -> {b15, blt}` tail of ADT slow BigInt range check (`cse-ct` = 1-inst `ct0` vs 2-inst `l.eq ta 0`).
+(def- xa-be-wasm-gd-adt-a13-ok-p (b_a13 cse-ct tv tb ta ct0 lo_w hi_w ok err bmap uc)
+  (let ((ni (if (null b_a13) -1 (xa-air-v-ninsts (xa-air-blk-insts b_a13)))))
+    (if (or (null b_a13) (pairp (xa-air-blk-params b_a13))
+            (xa-air-v-has-attr-p (xa-air-blk-attrs b_a13) "handler")
+            (not (fx= ni (if cse-ct 1 2))))
+      nil
+      (let* ((is (xa-air-blk-insts b_a13)) (k0 (xa-air-v-inst-at is 0))
+             (v19 (xa-be-wasm-gd-dst k0)) (ka0 (xa-air-inst-args k0))
+             (tm3 (xa-air-blk-term b_a13))
+             (t3a (if (and (not (null tm3)) (equal (str (xa-air-term-op tm3)) "br")) (xa-air-term-args tm3) nil))
+             (bc-ok (if cse-ct
+                      (and (fx= (xa-list-len t3a) 3) (eq (xa-air-v-op-tag (nth 0 t3a)) 'var)
+                           (equal (xa-air-v-op-arg1 (nth 0 t3a)) ct0))
+                      (let* ((k1 (xa-air-v-inst-at is 1)) (ck (xa-be-wasm-gd-dst k1)) (ka1 (xa-air-inst-args k1)))
+                        (and ck (equal (get uc ck) 1) (equal (str (xa-air-inst-op k1)) "l.eq") (fx= (xa-list-len ka1) 2)
+                             (eq (xa-air-v-op-tag (nth 0 ka1)) 'var) (equal (xa-air-v-op-arg1 (nth 0 ka1)) ta)
+                             (eq (xa-air-v-op-tag (nth 1 ka1)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 1 ka1)) 0)
+                             (fx= (xa-list-len t3a) 3) (eq (xa-air-v-op-tag (nth 0 t3a)) 'var)
+                             (equal (xa-air-v-op-arg1 (nth 0 t3a)) ck))))))
+        (if (and bc-ok v19 (equal (get uc v19) 1) (equal (str (xa-air-inst-op k0)) "h.const")
+                 (fx= (xa-list-len ka0) 1) (eq (xa-air-v-op-tag (car ka0)) 'imm-i)
+                 (equal (xa-air-v-op-arg1 (car ka0)) (fxshr lo_w 3))
+                 (null (nth 2 (nth 1 t3a))) (null (nth 2 (nth 2 t3a))))
+          (let* ((b12 (get bmap (nth 1 (nth 1 t3a)))) (bge (get bmap (nth 1 (nth 2 t3a))))
+                 (t12 (if (and (not (null b12)) (not (null (xa-air-blk-term b12)))
+                               (equal (str (xa-air-term-op (xa-air-blk-term b12))) "br"))
+                        (xa-air-term-args (xa-air-blk-term b12)) nil))
+                 (b14-nm (if (fx= (xa-list-len t12) 3) (nth 1 (nth 1 t12)) nil)))
+            (and (not (null b14-nm))
+                 (xa-be-wasm-gd-adt-cmp-br-p b12 "l.ge" tb lo_w b14-nm err uc)
+                 (xa-be-wasm-gd-adt-rt-br-p bge "rt_b_ge" tv v19 b14-nm err uc)
+                 (xa-be-wasm-gd-adt-hi-ok-p (get bmap b14-nm) tv hi_w ok err bmap uc)))
+          nil)))))
+
 ;; Verify every block, operand, truth conversion, and use-count in the ADT slow BigInt range check
-;; (`b_big -> b_j -> b_a13 -> {b12, bge} -> b14 -> {b15, blt}`) so tag-6 BigInts are provably rejected.
+;; (`b_big -> [b_j ->] b_a13 -> {b12, bge} -> b14 -> {b15, blt}`) across both CSE'd `ct0` and block-local `b1` shapes.
 (def xa-be-wasm-gd-adt-slow-ok-p (b_big b_j bj_nm tv tb ta ct0 lo_w hi_w ok err bmap uc)
   (if (or (null b_big) (null b_j) (pairp (xa-air-blk-params b_big))
           (xa-air-v-has-attr-p (xa-air-blk-attrs b_big) "handler")
           (xa-air-v-has-attr-p (xa-air-blk-attrs b_j) "handler")
-          (not (fx= (xa-air-v-ninsts (xa-air-blk-insts b_big)) 1))
-          (not (fx= (xa-list-len (xa-air-blk-params b_j)) 1))
-          (not (fx= (xa-air-v-ninsts (xa-air-blk-insts b_j)) 0)))
+          (not (fx= (xa-air-v-ninsts (xa-air-blk-insts b_big)) 1)))
     nil
-    (let* ((j0 (xa-air-v-inst-at (xa-air-blk-insts b_big) 0))
-           (j0d (xa-be-wasm-gd-dst j0))
-           (ja0 (xa-air-inst-args j0))
-           (jp (car (car (xa-air-blk-params b_j))))
-           (tm1 (xa-air-blk-term b_big))
+    (let* ((cse-ct (equal (get uc ct0) 4))
+           (j0 (xa-air-v-inst-at (xa-air-blk-insts b_big) 0))
+           (j0d (xa-be-wasm-gd-dst j0)) (ja0 (xa-air-inst-args j0))
+           (tm1 (xa-air-blk-term b_big)) (tm1-op (if (null tm1) "" (str (xa-air-term-op tm1))))
+           (t1a (if (null tm1) nil (xa-air-term-args tm1)))
            (tm2 (xa-air-blk-term b_j))
            (t2a (if (and (not (null tm2)) (equal (str (xa-air-term-op tm2)) "br")) (xa-air-term-args tm2) nil))
-           (tm2-ok (and (equal (get uc jp) 1) (fx= (xa-list-len t2a) 3)
-                        (eq (xa-air-v-op-tag (nth 0 t2a)) 'var) (equal (xa-air-v-op-arg1 (nth 0 t2a)) jp)
-                        (null (nth 2 (nth 1 t2a))) (equal (nth 1 (nth 2 t2a)) err) (null (nth 2 (nth 2 t2a)))))
-           (a13-nm (if tm2-ok (nth 1 (nth 1 t2a)) nil))
-           (tm1-op (if (null tm1) "" (str (xa-air-term-op tm1))))
-           (t1a (if (null tm1) nil (xa-air-term-args tm1)))
-           (tm1-ok (and j0d (equal (get uc j0d) 1)
-                        (or (and (equal tm1-op "jump") (fx= (xa-list-len t1a) 1) (eq (car (car t1a)) 'blk-ref)
+           (bjp (xa-air-blk-params b_j)) (bjni (xa-air-v-ninsts (xa-air-blk-insts b_j)))
+           (j-res (cond
+                    (cse-ct
+                     (if (and (fx= (xa-list-len bjp) 1) (fx= bjni 0) (equal (get uc (car (car bjp))) 1)
+                              (fx= (xa-list-len t2a) 3) (eq (xa-air-v-op-tag (nth 0 t2a)) 'var)
+                              (equal (xa-air-v-op-arg1 (nth 0 t2a)) (car (car bjp)))
+                              (null (nth 2 (nth 1 t2a))) (equal (nth 1 (nth 2 t2a)) err) (null (nth 2 (nth 2 t2a))))
+                       (cons (nth 1 (nth 1 t2a)) 2) nil))
+                    ((and (null bjp) (fx= bjni 1))
+                     (let* ((m1 (xa-be-wasm-dm-eq-br b_j ta 0 uc)))
+                       (if (and (not (null m1)) (equal (nth 2 m1) (xa-air-blk-name b_big)))
+                         (cons (nth 1 m1) 4) nil)))
+                    ((and (null bjp) (fx= bjni 2)) (cons bj_nm 3))
+                    (t nil)))
+           (a13-nm (if (null j-res) nil (car j-res)))
+           (tm1-ok (and (not (null j-res)) (equal (get uc ta) (cdr j-res)) j0d (equal (get uc j0d) 1)
+                        (equal (str (xa-air-inst-op j0)) "l.eq") (fx= (xa-list-len ja0) 2)
+                        (eq (xa-air-v-op-tag (nth 0 ja0)) 'var) (equal (xa-air-v-op-arg1 (nth 0 ja0)) ta)
+                        (eq (xa-air-v-op-tag (nth 1 ja0)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 1 ja0)) 6)
+                        (or (and cse-ct (equal tm1-op "jump") (fx= (xa-list-len t1a) 1) (eq (car (car t1a)) 'blk-ref)
                                  (equal (nth 1 (car t1a)) bj_nm) (fx= (xa-list-len (nth 2 (car t1a))) 1)
                                  (eq (xa-air-v-op-tag (car (nth 2 (car t1a)))) 'var)
                                  (equal (xa-air-v-op-arg1 (car (nth 2 (car t1a)))) j0d))
                             (and (equal tm1-op "br") (fx= (xa-list-len t1a) 3)
                                  (eq (xa-air-v-op-tag (nth 0 t1a)) 'var) (equal (xa-air-v-op-arg1 (nth 0 t1a)) j0d)
                                  (equal (nth 1 (nth 1 t1a)) a13-nm) (null (nth 2 (nth 1 t1a)))
-                                 (equal (nth 1 (nth 2 t1a)) err) (null (nth 2 (nth 2 t1a)))))))
-           (b_a13 (if (and tm1-ok tm2-ok (equal (str (xa-air-inst-op j0)) "l.eq") (fx= (xa-list-len ja0) 2)
-                           (eq (xa-air-v-op-tag (nth 0 ja0)) 'var) (equal (xa-air-v-op-arg1 (nth 0 ja0)) ta)
-                           (eq (xa-air-v-op-tag (nth 1 ja0)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 1 ja0)) 6))
-                    (get bmap a13-nm) nil)))
-      (if (and (not (null b_a13)) (null (xa-air-blk-params b_a13))
-               (not (xa-air-v-has-attr-p (xa-air-blk-attrs b_a13) "handler"))
-               (fx= (xa-air-v-ninsts (xa-air-blk-insts b_a13)) 1))
-        (let* ((k0 (xa-air-v-inst-at (xa-air-blk-insts b_a13) 0))
-               (v19 (xa-be-wasm-gd-dst k0))
-               (ka0 (xa-air-inst-args k0))
-               (tm3 (xa-air-blk-term b_a13))
-               (t3a (if (and (not (null tm3)) (equal (str (xa-air-term-op tm3)) "br")) (xa-air-term-args tm3) nil)))
-          (if (and v19 (equal (get uc v19) 1) (equal (str (xa-air-inst-op k0)) "h.const")
-                   (fx= (xa-list-len ka0) 1) (eq (xa-air-v-op-tag (car ka0)) 'imm-i)
-                   (equal (xa-air-v-op-arg1 (car ka0)) (fxshr lo_w 3))
-                   (fx= (xa-list-len t3a) 3) (eq (xa-air-v-op-tag (nth 0 t3a)) 'var)
-                   (equal (xa-air-v-op-arg1 (nth 0 t3a)) ct0)
-                   (null (nth 2 (nth 1 t3a))) (null (nth 2 (nth 2 t3a))))
-            (let* ((b12 (get bmap (nth 1 (nth 1 t3a))))
-                   (bge (get bmap (nth 1 (nth 2 t3a))))
-                   (t12 (if (and (not (null b12)) (not (null (xa-air-blk-term b12)))
-                                 (equal (str (xa-air-term-op (xa-air-blk-term b12))) "br"))
-                          (xa-air-term-args (xa-air-blk-term b12)) nil))
-                   (b14-nm (if (fx= (xa-list-len t12) 3) (nth 1 (nth 1 t12)) nil)))
-              (and (not (null b14-nm))
-                   (xa-be-wasm-gd-adt-cmp-br-p b12 "l.ge" tb lo_w b14-nm err uc)
-                   (xa-be-wasm-gd-adt-rt-br-p bge "rt_b_ge" tv v19 b14-nm err uc)
-                   (xa-be-wasm-gd-adt-hi-ok-p (get bmap b14-nm) tv hi_w ok err bmap uc)))
-            nil))
-        nil))))
+                                 (equal (nth 1 (nth 2 t1a)) err) (null (nth 2 (nth 2 t1a))))))))
+      (if tm1-ok (xa-be-wasm-gd-adt-a13-ok-p (get bmap a13-nm) cse-ct tv tb ta ct0 lo_w hi_w ok err bmap uc) nil))))
 
 ;; Increment incoming edge counts in `m` for every `(blk-ref tgt ...)` operand in terminator args `ops`.
 (def- xa-be-wasm-gd-pred-ops (ops m)
@@ -1529,6 +1546,11 @@
                (t nil))))
           (t nil))))))
 
+;; Prefix length before `cn`: drops a trailing single-use `(= (cn b1) (l.eq sv 104))` left by AIR-L local-b1 GVN.
+(def- xa-be-wasm-dm-trim-cn (insts ni cn uc)
+  (if (and (fx>= ni 1) (equal (xa-be-wasm-gd-dst (xa-air-v-inst-at insts (fx- ni 1))) cn) (equal (get uc cn) 1))
+    (fx- ni 1) ni))
+
 ;; Construct rewritten block ending with `(= (rv val) (call.rt (sym rnm) args...))` and `(jump (blk-ref j (rv . extra)))`.
 (def- xa-be-wasm-dm-mk-blk (b p0 rv rnm args j ex tsrc)
   (let ((p1 (cons (xa-air-mk-inst (list (list rv "val")) "call.rt" (cons (list 'imm-sym rnm) args) nil tsrc nil) p0)))
@@ -1573,13 +1595,13 @@
                 (and (not (null k)) (fx>= k 1) (equal (nth 1 lj1) (fx+ 11 (fx* 8 k))))))
          (let ((k (get icm (xa-air-v-op-arg1 (nth 1 (nth 1 rtj))))))
            (xa-be-wasm-dm-pass1 blks (fx+ bi 1) nb bmap uc icm s104m vbitsm usarm fixm (put vt rv (list rv "val" nil)) nid1
-             (cons (xa-be-wasm-dm-mk-blk b (xa-be-wasm-gd-prefix-rev insts 0 ni nil) rv
+             (cons (xa-be-wasm-dm-mk-blk b (xa-be-wasm-gd-prefix-rev insts 0 (xa-be-wasm-dm-trim-cn insts ni cn uc) nil) rv
                      (if (fx= k 1) "rt_wasm_vref1" "rt_b_vec_ref")
                      (if (fx= k 1) (list (car (nth 1 rtj))) (nth 1 rtj)) (nth 2 lj1) nil tsrc) acc))))
         ((and (not (null lj1)) (not (null lj2)) (equal (nth 0 lj1) (get s104m cn)) (equal (nth 0 lj2) (nth 0 lj1))
               (equal (nth 2 lj1) (nth 2 lj2)) (equal (nth 1 lj1) 11) (equal (nth 1 lj2) 3))
          (xa-be-wasm-dm-pass1 blks (fx+ bi 1) nb bmap uc icm s104m vbitsm usarm fixm (put vt rv (list rv "val" nil)) nid1
-           (cons (xa-be-wasm-dm-mk-blk b (xa-be-wasm-gd-prefix-rev insts 0 ni nil) rv "rt_wasm_vref0"
+           (cons (xa-be-wasm-dm-mk-blk b (xa-be-wasm-gd-prefix-rev insts 0 (xa-be-wasm-dm-trim-cn insts ni cn uc) nil) rv "rt_wasm_vref0"
                    (list (list 'var (nth 0 lj1))) (nth 2 lj1) nil tsrc) acc)))
         (t (xa-be-wasm-dm-pass1 blks (fx+ bi 1) nb bmap uc icm s104m vbitsm usarm fixm vt nid (cons b acc)))))))
 
@@ -2034,16 +2056,14 @@
            (r (xa-be-wasm-op (car eargs) vt nil fx mc (xa-be-wasm-slot-pre sk fx acc))))
       (xa-be-wasm-edge-seq (cdr eargs) (cdr params) fx (cdr r) (xa-be-wasm-set-pre nm sk vt fx (car r))))))
 
-;; Emit edge copy for `(eargs, params)` sequentially when conflict-free (0 `$ta` slot spills), else via parallel stack copy.
+;; Emit edge copy for `(eargs, params)`: drops trivial self-moves, peels conflict-free sequential stores, stack-copies cycles.
 (def xa-be-wasm-edge-copy-opt (eargs params fx mc acc)
   (cond
     ((and (null params) (null eargs)) (cons acc mc))
-    ((and (fx= (xa-list-len eargs) (xa-list-len params))
-          (not (xa-be-wasm-edge-uses-any-p eargs (xa-be-wasm-edge-pset params (map)) fx)))
-     (xa-be-wasm-edge-seq eargs params fx mc acc))
-    (t
+    ((not (fx= (xa-list-len eargs) (xa-list-len params)))
      (let ((r (xa-be-wasm-edge-push eargs params fx mc acc)))
-       (cons (xa-be-wasm-edge-pop (reverse params) fx (car r)) (cdr r))))))
+       (cons (xa-be-wasm-edge-pop (reverse params) fx (car r)) (cdr r))))
+    (t (xa-be-wasm-edge-copy-topo eargs params fx mc acc))))
 
 ;;; ============================================================================
 ;;; 5. Post-Coloring Bytecode Peephole Pass

@@ -1450,7 +1450,8 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_aes256_gcm_siv_seal") ||
                 (nm == "rt_b_bytes_aes256_gcm_siv_open") ||
                 (nm == "rt_b_bytes_keccak_sponge") ||
-                (nm == "rt_b_bytes_keccak_xof4x")) {
+                (nm == "rt_b_bytes_keccak_xof4x") ||
+                (nm == "rt_b_bytes_sha256_slice")) {
                 4
             } else if ((nm == "rt_b_bytes_blake2b_param") || (nm == "rt_b_bytes_sha256_from_midstate")) {
                 5
