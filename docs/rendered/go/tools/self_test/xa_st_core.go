@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -101,6 +104,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1225,6 +1239,7 @@ func xatCompilerModules() any {
 		"xa_air_rt_w1_sys_gc_b",
 		"xa_air_rt_w1_sys_io",
 		"xa_air_rt_w1_fd",
+		"xa_air_rt_w1_r5",
 		"xa_air_rt_w1_uring",
 		"xa_air_rt_w2_sb",
 		"xa_air_rt_w2_sb_iso",
@@ -1246,6 +1261,7 @@ func xatCompilerModules() any {
 		"xa_air_opt_ipa",
 		"xa_air_opt_ipa_ret",
 		"xa_air_opt_airl_a",
+		"xa_air_opt_airl_a2",
 		"xa_air_opt_licm",
 		"xa_air_opt_loop",
 		"xa_air_opt_loop_vec",
@@ -1263,15 +1279,18 @@ func xatCompilerModules() any {
 		"xa_be_x64",
 		"xa_be_x64_isel_a",
 		"xa_be_x64_isel_b",
+		"xa_be_x64_isel_c",
 		"xa_be_x64_term",
 		"xa_be_x64_peep",
 		"xa_be_x64_opts_a",
 		"xa_be_x64_opts_b",
 		"xa_be_x64_api",
+		"xa_be_x64_api_b",
 		"xa_be_x64_selftest_a",
 		"xa_be_x64_selftest_b",
 		"xa_be_x64_leaf",
 		"xa_be_x64_media_leaf",
+		"xa_be_x64_r5_leaf",
 		"xa_be_a64",
 		"xa_be_a64_asm_a",
 		"xa_be_a64_asm_b",
@@ -1286,20 +1305,24 @@ func xatCompilerModules() any {
 		"xa_be_a64_prog_a",
 		"xa_be_a64_prog_b",
 		"xa_be_a64_media_leaf",
+		"xa_be_a64_r5_leaf",
 		"xa_be_a64_selftest_a",
 		"xa_be_a64_selftest_b",
 		"xa_be_wasm",
 		"xa_be_wasm_isel",
+		"xa_be_wasm_isel_b",
 		"xa_be_wasm_vec",
 		"xa_be_wasm_diet",
 		"xa_be_wasm_cfg",
 		"xa_be_wasm_media_leaf",
+		"xa_be_wasm_r5_leaf",
 		"xa_comp_mac",
 		"xa_comp_mac_struct",
 		"xa_comp_newtype",
 		"xa_comp_mac_match",
 		"xa_comp_mpat",
 		"xa_comp_mac_expand",
+		"xa_comp_mac_expand_b",
 		"xa_comp_mac_hygiene",
 		"xa_comp_mac_module",
 		"xa_comp_traits",

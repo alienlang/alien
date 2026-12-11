@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 89 fns, 16 structs | 27 effectful]
+# [Alien pure view (python) | 91 fns, 16 structs | 28 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -16,10 +16,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -29,12 +29,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -45,7 +45,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_h2_conn
 
-# export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvwriterevs, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, writer-ack-close, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-apply-writer-evs, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2wdone, h2wcloseresult, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, srv-small-job-p, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit, h2resphpcache, resp-hpack-encode, h2wsendinfo, srv-send-resp
+# export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvwriterevs, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, writer-ack-close, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-apply-writer-evs, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2wdone, h2wcloseresult, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, srv-small-job-p, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit, h2resphpcache, resp-hpack-encode, h2wsendinfo, srv-send-resp, srv-note-open, srv-on-rst
 
 import acr_net as net
 
@@ -296,6 +296,8 @@ class AcrH2Conn__H2SrvState:
     workers: dict[Pid[AcrH2Conn__H2WorkerMsg], int]
     idle: list[Pid[AcrH2Conn__H2WorkerMsg]]
     wsid: dict[int, Pid[AcrH2Conn__H2WorkerMsg]]
+    streams_opened: int
+    rst_recv: int
 
 # Messages handled by the server manager / connection tracker actor.
 @dataclass(frozen=True)
@@ -1150,6 +1152,31 @@ def acr_h2_conn__srv_clear_cont(ss: AcrH2Conn__H2SrvState) -> AcrH2Conn__H2SrvSt
         None
     )
 
+# Record a newly opened client stream for CVE-2023-44487 rapid-reset rate accounting.
+def acr_h2_conn__srv_note_open(ss: AcrH2Conn__H2SrvState) -> AcrH2Conn__H2SrvState:
+    return acr_h2_conn__h2srvstate_with_streams_opened(
+        ss,
+        al_wrap((acr_h2_conn__h2srvstate_streams_opened(ss) + 1))
+    )
+
+# Handle a client RST_STREAM on non-idle sid; terminate with GOAWAY(ENHANCE_YOUR_CALM) on rapid-reset floods
+# (allows up to streams-opened/2 + 1000 resets per connection, matching H7 burst headroom while stopping CVE-2023-44487).
+# !caps: (!io !actors)
+def acr_h2_conn__srv_on_rst(ss: AcrH2Conn__H2SrvState, sid: int) -> AcrH2Conn__H2SrvState | None:
+    rst1 = al_wrap((acr_h2_conn__h2srvstate_rst_recv(ss) + 1))
+    lim = al_wrap(((acr_h2_conn__h2srvstate_streams_opened(ss) >> 1) + 1000))
+    if (rst1 > lim):
+        return acr_h2_conn__srv_goaway_calm(ss, "rapid reset flood")
+    else:
+        send(acr_h2_conn__h2srvstate_writer(ss), AcrH2Conn__H2WCancelStream(sid))
+        return acr_h2_conn__srv_worker_cancel(acr_h2_conn__h2srvstate_with_rst_recv(
+            acr_h2_conn__h2srvstate_with_active(
+                acr_h2_conn__srv_drop_stream(ss, sid),
+                acr_h2_conn__active_clear(acr_h2_conn__h2srvstate_active(ss), sid, 1)
+            ),
+            rst1
+        ), sid)
+
 # Handle a non-ACK SETTINGS frame from the client.
 # !caps: (!io !actors)
 def acr_h2_conn__srv_on_settings(ss: AcrH2Conn__H2SrvState, payload: str) -> AcrH2Conn__H2SrvState | None:
@@ -1469,11 +1496,11 @@ def acr_h2_conn__resp_strip_early_hints(headers: dict[str, str]) -> dict[str, st
 # (no END_STREAM), then the final HEADERS and DATA.
 # !caps: !actors
 def acr_h2_conn__srv_send_resp(writer: Pid[AcrH2Conn__H2WriterCmd], sid: int, status: int, headers: dict[str, str], body: str) -> bool:
-    __xar_t18_tmp475 = acr_h2_conn__resp_early_hints_info(status, headers)
-    if (__xar_t18_tmp475 is None):
+    __xar_t18_tmp486 = acr_h2_conn__resp_early_hints_info(status, headers)
+    if (__xar_t18_tmp486 is None):
         None
     else:
-        info = __xar_t18_tmp475
+        info = __xar_t18_tmp486
         send(writer, AcrH2Conn__H2WSendInfo(sid, info))
     send(
         writer,

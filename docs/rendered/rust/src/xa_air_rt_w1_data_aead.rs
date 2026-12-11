@@ -2396,7 +2396,7 @@ fn xa_air_rt_w1d_aead_aes_builtins() -> Val {
                                     sym("i64"),
                                     vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), sym("out")], 2], 16]
                                 ],
-                                vec![sym("ctx"), sym("ptr"), vec![sym("alloca"), 104]]
+                                vec![sym("ctx"), sym("ptr"), vec![sym("alloca"), 112]]
                             ],
                             vec![
                                 sym("store"),
@@ -2434,6 +2434,7 @@ fn xa_air_rt_w1d_aead_aes_builtins() -> Val {
                             vec![sym("store"), sym("i64"), sym("ctx"), 80, sym("nlen")],
                             vec![sym("store"), sym("i64"), sym("ctx"), 88, 0],
                             vec![sym("store"), sym("i64"), sym("ctx"), 96, 0],
+                            vec![sym("store"), sym("i64"), sym("ctx"), 104, 0],
                             vec![
                                 sym("if"),
                                 vec![
@@ -2573,7 +2574,7 @@ fn xa_air_rt_w1d_aead_aes_builtins() -> Val {
                                 vec![
                                     vec![sym("out"), sym("val"), vec![sym("call"), "rt_str_alloc", sym("clen")]],
                                     vec![sym("cp"), sym("i64"), vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), sym("ct")], 2], 16]],
-                                    vec![sym("ctx"), sym("ptr"), vec![sym("alloca"), 104]]
+                                    vec![sym("ctx"), sym("ptr"), vec![sym("alloca"), 112]]
                                 ],
                                 vec![
                                     sym("store"),
@@ -2611,6 +2612,7 @@ fn xa_air_rt_w1d_aead_aes_builtins() -> Val {
                                 vec![sym("store"), sym("i64"), sym("ctx"), 80, sym("nlen")],
                                 vec![sym("store"), sym("i64"), sym("ctx"), 88, 0],
                                 vec![sym("store"), sym("i64"), sym("ctx"), 96, 0],
+                                vec![sym("store"), sym("i64"), sym("ctx"), 104, 0],
                                 vec![
                                     sym("if"),
                                     vec![

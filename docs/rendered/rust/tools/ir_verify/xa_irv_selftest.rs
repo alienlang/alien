@@ -2126,6 +2126,7 @@ fn xav_air_neg_expected_group_02() -> XaiStrPairList {
             "air-neg-r26-l1-handler-omit-unit",
             "hnd/entry: handler edge to 'hnd' omits its arguments but the target has non-val parameters"
         ),
+        cons("air-neg-t2-str-call-missing-abi", "caller: call to callee missing required (abi ...) clause"),
         cons("air-neg-r26-nogc-call-rt", "f/entry: Rule P1 violation: derived ptr 'p' used after safepoint"),
         cons(
             "air-neg-r26-nogc-tailcall-rt",
@@ -3976,8 +3977,16 @@ fn xav_air_neg_expected_group_06() -> XaiStrPairList {
             "air-mir-neg-r16-in-nursery-raw-root",
             "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
         ),
+        cons(
+            "air-mir-neg-u64-unbox-raw-root",
+            "xfn_u64w_674b@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-u64-raw-to-val-arg",
+            "xfn_u64w_674c@6: raw/unboxed value passed in rdi to rt_w1d_val_to_low_u64"
+        ),
         cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..244: 182"),
+        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..248: 182"),
         cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         cons(
             "air-mir-neg-w10-nhr-wrong-slot",
@@ -5467,9 +5476,8 @@ pub fn xav_run_air_neg_rt_loop(tests: XaiNegCaseList, rt_tbls: Vec<Val>, cnt: i6
     }
 }
 
-/// Negative checks that are not a single dump form, each `(name accepted-p msg)`: a file holding a trailing second
-/// dump form, and a handler edge omitting its arguments into a non-val parameter (the CFG arity check on h.catch.enter
-/// targets rejects that first in any whole module, so the type rule behind it is exercised directly).
+/// Negative checks that are not a single dump form, each `(name accepted-p msg)`: a trailing second dump form, a
+/// handler edge omitting its arguments into a non-val parameter, and a string-headed `("call" ...)` missing `(abi ...)`.
 pub fn xav_air_extra_neg_results(rt_tbls: Vec<Val>) -> Vec<Val> {
     let (tok, tmsg, _tm, _ta, _tf) = xav_verify_air_forms_rt(xav_air_trailing_form_case(), rt_tbls, "self-test");
     let hmsg = xav_air_edges_types_err(
@@ -5479,9 +5487,38 @@ pub fn xav_air_extra_neg_results(rt_tbls: Vec<Val>) -> Vec<Val> {
         HashMap::new(),
         "hnd/entry: "
     );
+    let str_call_mod = vec![
+        sym("air-module"),
+        sym("m"),
+        vec![
+            sym("func"),
+            sym("callee"),
+            vec![vec![sym("a"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("raw-mv")],
+            vec![sym("block"), sym("entry"), vec![vec![sym("a"), sym("val")]], vec![sym("ret"), sym("a")]]
+        ],
+        vec![
+            sym("func"),
+            sym("caller"),
+            vec![vec![sym("a"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("block"),
+                sym("entry"),
+                vec![vec![sym("a"), sym("val")]],
+                vec![sym("="), vec![sym("r"), sym("val")], vec!["call", vec![sym("sym"), sym("callee")], sym("a")]],
+                vec![sym("ret"), sym("r")]
+            ]
+        ]
+    ];
+    let (scok, scmsg) = xav_t2_check_air_abi_mod(str_call_mod);
     vec![
         vec!["air-neg-r16-trailing-form", tok, tmsg],
-        vec!["air-neg-r26-l1-handler-omit-unit", hmsg.is_none(), (if hmsg.is_none() { "" } else { hmsg })]
+        vec!["air-neg-r26-l1-handler-omit-unit", hmsg.is_none(), (if hmsg.is_none() { "" } else { hmsg })],
+        vec!["air-neg-t2-str-call-missing-abi", scok, scmsg]
     ]
 }
 
@@ -5917,6 +5954,12 @@ pub fn xav_st_run_one_raw(job: Val, comp: String, td: String, rt_tbls: Vec<Val>,
                 }
             }
         }
+    } else if al_eq(kind, sym("ct-leaf")) {
+        let cl = xcl_selftest();
+        vec![head(cl), tail(cl)]
+    } else if al_eq(kind, sym("fpre-dec")) {
+        let fe = xav_fpre_decoder_unit_tests();
+        vec![(fe == ""), fe]
     } else {
         vec![None, concat("unknown self-test job kind: ", kind.to_string())]
     }
@@ -6770,13 +6813,16 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
     let tf_lp = xav_write_tailfall_reg(td);
     let gql_lp = xav_write_gql_reg(comp, td);
     let all_jobs = vec![
+        vec![sym("air-o2"), "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"],
         vec![sym("neg-air"), "neg:air"],
         vec![sym("a64"), "a64"],
         vec![sym("sip"), "sip"],
-        vec![sym("m4b-o2"), "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"],
-        vec![sym("native-typing"), "native-typing"],
         vec![sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", None],
         vec![sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true],
+        vec![sym("m4b-o2"), "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"],
+        vec![sym("native-typing"), "native-typing"],
+        vec![sym("ct-leaf"), "ct-leaf"],
+        vec![sym("fpre-dec"), "fpre-dec"],
         vec![sym("air"), "air:reg_gql:air", gql_lp, "reg_gql_air", None],
         vec![sym("air"), "air:reg_gql:m4b", gql_lp, "reg_gql_m4b", true],
         vec![sym("enc"), "enc"],
@@ -6823,7 +6869,6 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
             "bench/verify/verif_targets.aln",
             "verif_targets_air_o2"
         ],
-        vec![sym("air-o2"), "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"],
         vec![sym("air"), "air:reg_n22:air", n22_lp, "reg_n22_air", None],
         vec![sym("air"), "air:reg_n22:m4b", n22_lp, "reg_n22_m4b", true],
         vec![sym("air-o2"), "air:reg_n22:o2", n22_lp, "reg_n22_air_o2"],
@@ -6908,11 +6953,12 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
                                 if pairp(al_at(ra64, 3)) {
                                     xav_print_lines(al_at(ra64, 3));
                                 }
-                                let cl = xcl_selftest();
+                                let cl = al_map_get_or(rmap, "ct-leaf", vec![None, "missing worker result"]);
+                                let fp = al_map_get_or(rmap, "fpre-dec", vec![None, "missing worker result"]);
                                 if (al_at(ra64, 0)).is_none() {
                                     (None, concat("AArch64 MIR verification failed: ", (al_at(ra64, 4)).to_string()))
-                                } else if head(cl).is_none() {
-                                    (None, concat("CT leaf auditor unit failed: ", tail(cl)))
+                                } else if (al_at(cl, 0)).is_none() {
+                                    (None, concat("CT leaf auditor unit failed: ", (al_at(cl, 1)).to_string()))
                                 } else if (!(al_truthy(&(al_at(al_map_get_or(rmap, "m4b-o2", vec![None, "missing worker result"]), 0))))) {
                                     (None, concat("Shaken -O2 self-test: ", al_at(al_map_get_or(rmap, "m4b-o2", vec![None, "missing worker result"]), 1)))
                                 } else if (!(al_truthy(&(al_at(al_map_get_or(rmap, "native-typing", vec![None, "missing worker result"]), 0))))) {
@@ -6921,10 +6967,10 @@ pub fn xav_run_self_test(comp: String, td: String, verbose: Val, jobs: i64) -> V
                                     (None, "ELF/MIR binding self-test: missing worker result")
                                 } else if (!(al_truthy(&(al_at(rmap.get("sip"), 0))))) {
                                     (None, concat("ELF/MIR binding self-test: ", al_at(rmap.get("sip"), 1)))
-                                } else if (!(xav_fpre_decoder_unit_tests() == "")) {
-                                    (None, concat("fpre decoder hardening unit failed: ", xav_fpre_decoder_unit_tests()))
+                                } else if (al_at(fp, 0)).is_none() {
+                                    (None, concat("fpre decoder hardening unit failed: ", (al_at(fp, 1)).to_string()))
                                 } else {
-                                    xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), concat("targets=5x2+6xO2 air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string(), " neg_rejected=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string(), " a64_neg=", (al_at(ra64, 1)).to_string(), " ", (al_at(ra64, 4)).to_string(), " ct_leaf_units=", tail(cl)), concat(al_at(renc, 1), " elf_mir_binding=OK"))
+                                    xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), concat("targets=5x2+6xO2 air_fns=", af.to_string(), " mir_fns=", mf.to_string(), " mir_insts=", mi.to_string(), " neg_rejected=", (al_at(rn_air, 1)).to_string(), "/", (al_at(rn_air, 2)).to_string(), " a64_neg=", (al_at(ra64, 1)).to_string(), " ", (al_at(ra64, 4)).to_string(), " ct_leaf_units=", al_at(cl, 1)), concat(al_at(renc, 1), " elf_mir_binding=OK"))
                                 }
                             }
                         }

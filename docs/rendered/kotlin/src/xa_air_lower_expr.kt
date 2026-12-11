@@ -947,7 +947,11 @@ fun xaAirLRoUpdIdx(bn: Any?, argc: Any?): Any? {
         (argc == 8L && bn == "f32-vec-dot-batch") -> {
             return 7L
         }
-        (argc == 8L && bn == "u8-vec-byte-op") -> {
+        (argc == 9L && bn == "u8-vec-png-unfilter-row") -> {
+            return 2L
+        }
+        ((argc == 8L && bn == "u8-vec-byte-op") ||
+            (argc == 6L && (bn == "i32-vec-vp8l-xform" || bn == "u8-vec-vp8-lpf"))) -> {
             return 1L
         }
         ((argc == 8L &&
@@ -960,9 +964,10 @@ fun xaAirLRoUpdIdx(bn: Any?, argc: Any?): Any? {
                     bn == "u8-vec-interleave" ||
                     bn == "secret-slot-aead-seal-into" ||
                     bn == "secret-slot-aead-open-into" ||
-                    bn == "i32-vec-argon2-fill-block")) ||
+                    bn == "i32-vec-argon2-fill-block" ||
+                    bn == "i64-vec-jpeg-fdct8x8")) ||
             (argc == 6L && (bn == "u8-vec-lut256" || bn == "u8-vec-swizzle4")) ||
-            (argc == 5L && bn == "u8-vec-copy")) -> {
+            (argc == 5L && (bn == "u8-vec-copy" || bn == "i32-vec-jpeg-idct8x8"))) -> {
             return 0L
         }
         (argc == 7L && bn == "f32-vec-dot-rows") -> {
@@ -991,7 +996,11 @@ fun xaAirLRoUpdIdx(bn: Any?, argc: Any?): Any? {
 // `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 fun xaAirLRoUpdBase(bn: Any?): Any? {
     when {
-        (bn == "f32-vec-rng-select" || bn == "u8-vec-resample-h" || bn == "i32-vec-argon2-fill-block") -> {
+        (bn == "f32-vec-rng-select" ||
+            bn == "u8-vec-resample-h" ||
+            bn == "i32-vec-argon2-fill-block" ||
+            bn == "i32-vec-vp8l-xform" ||
+            bn == "i32-vec-jpeg-idct8x8") -> {
             return "i32-vec"
         }
         (bn == "u8-vec-blit-2d" ||
@@ -1003,11 +1012,16 @@ fun xaAirLRoUpdBase(bn: Any?): Any? {
             bn == "u8-vec-interleave" ||
             bn == "u8-vec-macc-u8" ||
             bn == "u8-vec-resample-v16" ||
+            bn == "u8-vec-png-unfilter-row" ||
+            bn == "u8-vec-vp8-lpf" ||
             bn == "secret-slot-aead-seal-into" ||
             bn == "secret-slot-aead-open-into") -> {
             return "u8-vec"
         }
-        (bn == "i64-vec-ntt" || bn == "i64-vec-pqmul" || bn == "i64-vec-ecc") -> {
+        (bn == "i64-vec-ntt" ||
+            bn == "i64-vec-pqmul" ||
+            bn == "i64-vec-ecc" ||
+            bn == "i64-vec-jpeg-fdct8x8") -> {
             return "i64-vec"
         }
         else -> {

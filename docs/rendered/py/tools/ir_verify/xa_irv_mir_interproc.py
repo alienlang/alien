@@ -1,5 +1,6 @@
 # [Alien pure view (python) | 222 fns, 0 structs | 0 effectful]
 from __future__ import annotations
+from collections.abc import Sequence
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -15,10 +16,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,15 +29,16 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -1282,13 +1284,10 @@ def xav_amir_blk_arg_plain(imap: XaiInstVec, ins: list[Any], op: int, idx: int, 
         al_num_eq(op, 53))))
     return xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, (used | (rm & avail)), ((defd | (wm & 53199)) if al_truthy(full_w) else defd), callees)
 
-# Summarize every block `b` in `[b, nb)` of one MIR function into `(vec use-mask def-mask succs callees)`; a block
-# whose successors cannot be resolved reads every GPR (53199): unreachable it adds nothing, reachable the verifier
-# rejects its function anyway. Returns (values t acc acyclic cl), `acyclic` when every successor follows its block
-# (one backward pass then reaches the liveness fixed point) and `cl` every user callee target, `fn-name` included,
-# which also stands for a jump back to the function's own entry block 0 (re-entering its entry environment).
+# Summarize every block `b` in `[b, nb)` of one MIR function into `!vec` slot `b` = `(vec use-mask def-mask succs callees)`.
 # local
-def xav_amir_fn_arg_blks(b: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist: list[Any], l2b: XaiStrIntMap, fn_name: str, ngc: int, has_jtbl: bool, jtbl_map: XaiJtblMap, acc: dict[int, Any], acyc: bool, cl: list[Any]):
+# !unique: acc: (!vec any)
+def xav_amir_fn_arg_blks(b: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist: list[Any], l2b: XaiStrIntMap, fn_name: str, ngc: int, has_jtbl: bool, jtbl_map: XaiJtblMap, acc: list[Any], acyc: bool, cl: list[Any]):
     if (b >= nb):
         return (True, acc, acyc, cl)
     else:
@@ -1335,23 +1334,23 @@ def xav_amir_succs_after_p(succs: XaiIntList, b: int) -> bool:
     else:
         return xav_amir_succs_after_p(tail(succs), b)
 
-# Live-on-entry mask of block 0 under the current callee masks: one backward pass for an acyclic CFG, else the
-# iterated fixed point (xav-amir-fn-liveness-fix).
+# Live-on-entry mask of block 0 under the current callee masks using a flat `!i64-vec` (slot `nb` = changed flag).
 # local
-def xav_amir_fn_live_in(nb: int, bsum: dict[int, Any], masks: XaiStrIntMap, acyc: bool) -> int:
-    if al_truthy(acyc):
-        lin2, _chg = xav_amir_fn_liveness_pass(al_wrap((nb - 1)), bsum, masks, {}, None)
-        return al_map_get_or(lin2, 0, 0)
+def xav_amir_fn_live_in(nb: int, bsum: list[Any], masks: XaiStrIntMap, acyc: bool) -> int:
+    if (nb <= 0):
+        return 0
+    elif al_truthy(acyc):
+        return (xav_amir_fn_liveness_pass(al_wrap((nb - 1)), nb, bsum, masks, ([0] * (al_wrap((nb + 1))))))[0]
     else:
-        return xav_amir_fn_liveness_fix(nb, bsum, masks, {}, al_wrap((24 + nb)))
+        return xav_amir_fn_liveness_fix(nb, bsum, masks, ([0] * (al_wrap((nb + 1)))), al_wrap((24 + nb)))
 
-# Union the live-in masks `lin` of successor blocks `succs`.
+# Union the live-in masks `lin` (borrowed `&i64-vec`) of successor blocks `succs`.
 # local
-def xav_amir_succ_live_or(succs: XaiIntList, lin: XaiIntIntMap, acc: int) -> int:
+def xav_amir_succ_live_or(succs: XaiIntList, lin: Sequence[int], acc: int) -> int:
     if (succs is None):
         return acc
     else:
-        return xav_amir_succ_live_or(tail(succs), lin, (acc | al_map_get_or(lin, head(succs), 0)))
+        return xav_amir_succ_live_or(tail(succs), lin, (acc | al_vec_ref(lin, head(succs))))
 
 # Fold the current callee masks `masks` over one block's `(tgt . avail)` callee list.
 # local
@@ -1362,40 +1361,42 @@ def xav_amir_arg_edges_or(cs: list[Any], masks: XaiStrIntMap, acc: int) -> int:
         c = head(cs)
         return xav_amir_arg_edges_or(tail(cs), masks, (acc | (al_map_get_or(masks, head(c), 53199) & tail(c))))
 
-# One backward liveness pass over blocks `b` down to 0: (values lin changed).
+# One in-place backward liveness pass over blocks `b` down to 0 on `!i64-vec` `lin` (sets `lin[nb] = 1` on change).
 # local
-def xav_amir_fn_liveness_pass(b: int, bsum: dict[int, Any], masks: XaiStrIntMap, lin: XaiIntIntMap, chg: bool):
+# !unique: lin: !i64-vec, -> !i64-vec
+def xav_amir_fn_liveness_pass(b: int, nb: int, bsum: list[Any], masks: XaiStrIntMap, lin: list[int]) -> list[int]:
     if (b < 0):
-        return (lin, chg)
+        return lin
     else:
-        v = bsum.get(b)
+        v = al_at(bsum, b)
         cs = al_at(v, 3)
         u = (al_at(v, 0) if (cs is None) else xav_amir_arg_edges_or(cs, masks, al_at(v, 0)))
         nv = (u | (xav_amir_succ_live_or(al_at(v, 2), lin, 0) & (53199 & (al_at(v, 1) ^ 65535))))
-        ov = al_map_get_or(lin, b, 0)
+        ov = al_vec_ref(lin, b)
         if al_num_eq(nv, ov):
-            return xav_amir_fn_liveness_pass(al_wrap((b - 1)), bsum, masks, lin, chg)
+            return xav_amir_fn_liveness_pass(al_wrap((b - 1)), nb, bsum, masks, lin)
         else:
-            return xav_amir_fn_liveness_pass(al_wrap((b - 1)), bsum, masks, map_put(lin, b, nv), True)
+            return xav_amir_fn_liveness_pass(al_wrap((b - 1)), nb, bsum, masks, i64_vec_set(i64_vec_set(lin, b, nv), nb, 1))
 
-# Iterate intra-procedural liveness to its fixed point and return block 0's live-in mask (53199 if not converged).
+# Iterate intra-procedural liveness to its fixed point in place on `!i64-vec` and return block 0's live-in mask.
 # local
-def xav_amir_fn_liveness_fix(nb: int, bsum: dict[int, Any], masks: XaiStrIntMap, lin: XaiIntIntMap, steps: int) -> int:
+# !unique: lin: !i64-vec
+def xav_amir_fn_liveness_fix(nb: int, bsum: list[Any], masks: XaiStrIntMap, lin: list[int], steps: int) -> int:
     if (steps <= 0):
         return 53199
     else:
-        lin2, chg = xav_amir_fn_liveness_pass(al_wrap((nb - 1)), bsum, masks, lin, None)
-        if al_truthy(chg):
+        lin2: list[int] = xav_amir_fn_liveness_pass(al_wrap((nb - 1)), nb, bsum, masks, i64_vec_set(lin, nb, 0))  # !unique
+        if al_num_eq(al_vec_ref(lin2, nb), 1):
             return xav_amir_fn_liveness_fix(nb, bsum, masks, lin2, al_wrap((steps - 1)))
         else:
-            return al_map_get_or(lin2, 0, 0)
+            return lin2[0]
 
 # True when some block in `[b, nb)` has a user callee.
 # local
-def xav_amir_fn_has_callees_p(b: int, nb: int, bsum: dict[int, Any]) -> bool:
+def xav_amir_fn_has_callees_p(b: int, nb: int, bsum: list[Any]) -> bool:
     if (b >= nb):
         return None
-    elif (not (al_at(bsum.get(b), 3) is None)):
+    elif (not (al_at(al_at(bsum, b), 3) is None)):
         return True
     else:
         return xav_amir_fn_has_callees_p(al_wrap((b + 1)), nb, bsum)
@@ -1461,7 +1462,7 @@ def xav_amir_interproc_fn(fe, masks: XaiStrIntMap, cfgs: list[Any], mvmap: XaiSt
         if al_truthy(has_jtbl)
         else {}
     )
-    ok_s, bsum, acyc, cl = xav_amir_fn_arg_blks(0, nb, bmap, imap, llist, l2b, fn_name, nth(1, fe), has_jtbl, jmap, {}, True, None)
+    ok_s, bsum, acyc, cl = xav_amir_fn_arg_blks(0, nb, bmap, imap, llist, l2b, fn_name, nth(1, fe), has_jtbl, jmap, ([None] * nb), True, None)
     mk, tcs = xav_amir_fn_mv_scan(imap, 0, n, l2b, 5, None)
     m0 = (xav_amir_fn_live_in(nb, bsum, masks, acyc) if al_truthy(ok_s) else 53199)
     init_k = (1 if (mk <= 1) else ((1 if (tcs is None) else 4) if (mk > 4) else mk))

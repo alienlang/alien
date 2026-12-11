@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 147 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 148 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1230,7 +1230,41 @@ fn xa_r4w_resample_v16_rec() -> Val {
     ]
 }
 
-/// Dispatch Wasm32 SIMD128 R4 media leaf routines and `rt_media_hw_probe`; returns nil when not overridden.
+/// Returns true when nm is a registered Wasm32 R4 or R5 media leaf routine name.
+// local
+fn xa_be_wasm_media_leaf_known_p(nm: Val) -> Val {
+    (
+        (nm == "rt_r4_byte_op_hw") ||
+        (
+            (nm == "rt_r4_swizzle4_hw") ||
+            (
+                (nm == "rt_r4_deinterleave_hw") ||
+                (
+                    (nm == "rt_r4_interleave_hw") ||
+                    (
+                        (nm == "rt_r4_macc_u8_hw") ||
+                        (
+                            (nm == "rt_r4_resample_h_hw") ||
+                            (
+                                (nm == "rt_r4_resample_v16_hw") ||
+                                (
+                                    (nm == "rt_r5_png_unfilter_hw") ||
+                                    (
+                                        (nm == "rt_r5_vp8l_xform_hw") ||
+                                        ((nm == "rt_r5_idct8x8_hw") || ((nm == "rt_r5_fdct8x8_hw") || (nm == "rt_r5_vp8_lpf_hw")))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Dispatch Wasm32 SIMD128 R4/R5 media leaf routines and `rt_media_hw_probe`; fails closed on any unregistered
+/// rt_r4_* / rt_r5_* leaf name even under --wasm-no-simd, and returns nil for known leaves when --wasm-no-simd is set.
 pub fn xa_be_wasm_media_leaf_rec(nm: Val, ns: Val) -> Val {
     if (nm == "rt_media_hw_probe") {
         vec![
@@ -1240,6 +1274,11 @@ pub fn xa_be_wasm_media_leaf_rec(nm: Val, ns: Val) -> Val {
             None,
             xa_obj_wasm_i64_const((if al_truthy(&(ns)) { 0 } else { 1 }), None)
         ]
+    } else if (stringp(nm) &&
+        (nm.len() >= 6) &&
+        (al_truthy(&(string_eq_at(nm, 0, "rt_r4_"))) || al_truthy(&(string_eq_at(nm, 0, "rt_r5_")))) &&
+        (!al_truthy(&(xa_be_wasm_media_leaf_known_p(nm))))) {
+        panic!("{}", concat("xa-be-wasm-media-leaf-rec: unknown wasm media leaf ", nm));
     } else if al_truthy(&(ns)) {
         None
     } else if (nm == "rt_r4_byte_op_hw") {
@@ -1257,7 +1296,7 @@ pub fn xa_be_wasm_media_leaf_rec(nm: Val, ns: Val) -> Val {
     } else if (nm == "rt_r4_resample_v16_hw") {
         xa_r4w_resample_v16_rec()
     } else {
-        None
+        xa_be_wasm_r5_media_leaf_rec(nm)
     }
 }
 

@@ -177,7 +177,32 @@ xae_word_reg_builtins(M) ->
             'u8-vec-set-u56',
             'u8-vec-copy',
             'u8-vec-fill',
-            'u8-vec-eq-range'
+            'u8-vec-eq-range',
+            u64,
+            'u64->i64',
+            'u64-not',
+            'u64-bswap',
+            'u64+',
+            'u64-',
+            'u64*',
+            'u64-mulhi',
+            'u64-div',
+            'u64-rem',
+            'u64-add-carry',
+            'u64-sub-borrow',
+            'u64-and',
+            'u64-or',
+            'u64-xor',
+            'u64-shl',
+            'u64-shr',
+            'u64-sar',
+            'u64-rotl',
+            'u64-rotr',
+            'u64=',
+            'u64<',
+            'u64<=',
+            'u64>',
+            'u64>='
         ]
     ).
 
@@ -223,6 +248,31 @@ xae_dispatch_word(Bname, ArgVals, Genv) ->
         'u8-vec-copy' -> xae_b_u8_vec_copy(ArgVals, Genv);
         'u8-vec-fill' -> xae_b_u8_vec_fill(ArgVals, Genv);
         'u8-vec-eq-range' -> xae_b_u8_vec_eq_range(ArgVals, Genv);
+        u64 -> xae_b_u64(ArgVals, Genv);
+        'u64->i64' -> xae_b_u64_to_i64(ArgVals, Genv);
+        'u64-not' -> xae_b_u64_not(ArgVals, Genv);
+        'u64-bswap' -> xae_b_u64_bswap(ArgVals, Genv);
+        'u64+' -> xae_b_u64_add(ArgVals, Genv);
+        'u64-' -> xae_b_u64_sub(ArgVals, Genv);
+        'u64*' -> xae_b_u64_mul(ArgVals, Genv);
+        'u64-mulhi' -> xae_b_u64_mulhi(ArgVals, Genv);
+        'u64-div' -> xae_b_u64_div(ArgVals, Genv);
+        'u64-rem' -> xae_b_u64_rem(ArgVals, Genv);
+        'u64-add-carry' -> xae_b_u64_add_carry(ArgVals, Genv);
+        'u64-sub-borrow' -> xae_b_u64_sub_borrow(ArgVals, Genv);
+        'u64-and' -> xae_b_u64_and(ArgVals, Genv);
+        'u64-or' -> xae_b_u64_or(ArgVals, Genv);
+        'u64-xor' -> xae_b_u64_xor(ArgVals, Genv);
+        'u64-shl' -> xae_b_u64_shl(ArgVals, Genv);
+        'u64-shr' -> xae_b_u64_shr(ArgVals, Genv);
+        'u64-sar' -> xae_b_u64_sar(ArgVals, Genv);
+        'u64-rotl' -> xae_b_u64_rotl(ArgVals, Genv);
+        'u64-rotr' -> xae_b_u64_rotr(ArgVals, Genv);
+        'u64=' -> xae_b_u64_eq(ArgVals, Genv);
+        'u64<' -> xae_b_u64_lt(ArgVals, Genv);
+        'u64<=' -> xae_b_u64_le(ArgVals, Genv);
+        'u64>' -> xae_b_u64_gt(ArgVals, Genv);
+        'u64>=' -> xae_b_u64_ge(ArgVals, Genv);
         _ -> xae_raise(("Unknown builtin: " ++ al_str(Bname)))
     end.
 
@@ -249,7 +299,32 @@ al_toplevel() ->
     xae_def_b('xae-b-bits-to-f64', "bits->f64", 'bits->f64', any),
     xae_def_b('xae-b-i64-popcnt', "i64-popcnt", 'i64-popcnt', any),
     xae_def_b('xae-b-i64-ctz', "i64-ctz", 'i64-ctz', any),
-    xae_def_b('xae-b-i64-clz', "i64-clz", 'i64-clz', any).
+    xae_def_b('xae-b-i64-clz', "i64-clz", 'i64-clz', any),
+    xae_def_b('xae-b-u64', "u64", u64, any),
+    xae_def_b('xae-b-u64-to-i64', "u64->i64", 'u64->i64', any),
+    xae_def_b('xae-b-u64-not', "u64-not", 'u64-not', any),
+    xae_def_b('xae-b-u64-bswap', "u64-bswap", 'u64-bswap', any),
+    xae_def_b('xae-b-u64-add', "u64+", 'u64+', any, any),
+    xae_def_b('xae-b-u64-sub', "u64-", 'u64-', any, any),
+    xae_def_b('xae-b-u64-mul', "u64*", 'u64*', any, any),
+    xae_def_b('xae-b-u64-mulhi', "u64-mulhi", 'u64-mulhi', any, any),
+    xae_def_b('xae-b-u64-div', "u64-div", 'u64-div', any, any),
+    xae_def_b('xae-b-u64-rem', "u64-rem", 'u64-rem', any, any),
+    xae_def_b('xae-b-u64-add-carry', "u64-add-carry", 'u64-add-carry', any, any),
+    xae_def_b('xae-b-u64-sub-borrow', "u64-sub-borrow", 'u64-sub-borrow', any, any),
+    xae_def_b('xae-b-u64-and', "u64-and", 'u64-and', any, any),
+    xae_def_b('xae-b-u64-or', "u64-or", 'u64-or', any, any),
+    xae_def_b('xae-b-u64-xor', "u64-xor", 'u64-xor', any, any),
+    xae_def_b('xae-b-u64-shl', "u64-shl", 'u64-shl', any, any),
+    xae_def_b('xae-b-u64-shr', "u64-shr", 'u64-shr', any, any),
+    xae_def_b('xae-b-u64-sar', "u64-sar", 'u64-sar', any, any),
+    xae_def_b('xae-b-u64-rotl', "u64-rotl", 'u64-rotl', any, any),
+    xae_def_b('xae-b-u64-rotr', "u64-rotr", 'u64-rotr', any, any),
+    xae_def_b('xae-b-u64-eq', "u64=", 'u64=', any, any),
+    xae_def_b('xae-b-u64-lt', "u64<", 'u64<', any, any),
+    xae_def_b('xae-b-u64-le', "u64<=", 'u64<=', any, any),
+    xae_def_b('xae-b-u64-gt', "u64>", 'u64>', any, any),
+    xae_def_b('xae-b-u64-ge', "u64>=", 'u64>=', any, any).
 
 %% Alien semantics helpers
 

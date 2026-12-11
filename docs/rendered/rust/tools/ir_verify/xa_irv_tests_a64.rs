@@ -226,6 +226,21 @@ fn xav_a64_pos_cases() -> Vec<Val> {
                 vec![sym("ldp-post"), 29, 30, 31, 2],
                 vec![sym("ret")]
             ])
+        ],
+        vec![
+            "a64-pos-strict-u64-helpers",
+            true,
+            xav_a64_dump("xfn_a64p9", vec![
+                vec![sym("lbl"), "xfn_a64p9"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("bl"), "rt_w1d_val_to_low_u64"],
+                vec![sym("bl"), "rt_w1d_u64_to_val"],
+                vec![sym("adr-lbl-add"), 0, "rt_clo_u64_add", 4],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
         ]
     ]
 }

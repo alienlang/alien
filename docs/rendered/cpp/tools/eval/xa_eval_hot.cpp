@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 90 fns, 0 structs | 42 effectful]
+// [Alien pure view (cpp) | 90 fns, 0 structs | 43 effectful]
 
 #include <any>
 #include <cstddef>
@@ -189,30 +189,6 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
-template <typename R, typename T> inline R al_narrow(T&& x) {
-  using D = std::decay_t<T>;
-  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
-  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }
-  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {
-    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
-    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};
-    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
-  } else if constexpr (requires { x.template try_as<R>(); }) {
-    if (const auto* p = x.template try_as<R>()) return *p;
-    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
-    else return R{};
-  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
-  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};
-  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};
-  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&
-                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&
-                     requires { x.begin(); x.end(); x.size(); }) {
-    R out;
-    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());
-    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));
-    return out;
-  } else { (void)x; return R{}; }
-}
 template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   using R1 = std::decay_t<std::invoke_result_t<F1>>;
@@ -284,8 +260,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -426,7 +401,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -1280,10 +1260,10 @@ using AlInt = int64_t;
   }
 }
 
-/// Returns t iff no hot builtin has been globally redefined or lexically shadowed.
-// local
-[[nodiscard]] bool xae_hot_unshadowed_p(std::vector<AlVal> genv) {
-  return (xae_genv_hot_redef(genv) == int64_t{0});
+/// Inline check that no hot builtin has been globally redefined or lexically shadowed (slot 16 == 0).
+// macro
+[[nodiscard]] AlVal xae_hot_unshadowed_p(auto genv) {
+  return al_quasiquote(sexp(al_sym("fx="), sexp(al_sym("at"), al_unquote(genv), int64_t{16}), int64_t{0}));
 }
 
 /// Evaluates a single hot operand once, using the caller's binder only inside the fast expression.
@@ -1299,7 +1279,7 @@ using AlInt = int64_t;
       al_sym("and"),
       sexp(al_sym("pairp"), al_unquote(args)),
       sexp(al_sym("null"), sexp(al_sym("cdr"), al_unquote(args))),
-      sexp(al_sym("xae-hot-unshadowed-p"), al_unquote(genv))
+      sexp(al_sym("fx="), sexp(al_sym("at"), al_unquote(genv), int64_t{16}), int64_t{0})
     ),
     sexp(
       al_sym("bind"),
@@ -1361,7 +1341,7 @@ using AlInt = int64_t;
       sexp(al_sym("pairp"), al_unquote(args)),
       sexp(al_sym("pairp"), sexp(al_sym("cdr"), al_unquote(args))),
       sexp(al_sym("null"), sexp(al_sym("cddr"), al_unquote(args))),
-      sexp(al_sym("xae-hot-unshadowed-p"), al_unquote(genv))
+      sexp(al_sym("fx="), sexp(al_sym("at"), al_unquote(genv), int64_t{16}), int64_t{0})
     ),
     sexp(
       al_sym("xae-bind-evaluated-pair"),
@@ -1396,10 +1376,8 @@ using AlInt = int64_t;
     } else if (al_equal(xar_case_k, al_sym("fix"))) {
       return al_quasiquote(sexp(
         al_sym("and"),
-        sexp(al_sym("numberp"), al_unquote(a)),
-        sexp(al_sym("xae-fix61p"), al_unquote(a)),
-        sexp(al_sym("numberp"), al_unquote(b)),
-        sexp(al_sym("xae-fix61p"), al_unquote(b))
+        sexp(al_sym("fixnump"), al_unquote(a)),
+        sexp(al_sym("fixnump"), al_unquote(b))
       ));
     } else {
       throw std::runtime_error(al_str("xae-hot-binop: unknown operand kind"));
@@ -1638,9 +1616,7 @@ using AlInt = int64_t;
 // local
 // effects: (!io !fs !net !exec !actors !jit !try)
 [[nodiscard]] AlVal xae_eval_hot_add_d(auto hd, auto args, auto lenv, auto genv, int64_t d) {
-  if (al_is_pair(args) &&
-    al_is_pair(al_tail(args)) &&
-    xae_hot_unshadowed_p(al_narrow<std::vector<AlVal>>(genv))) {
+  if (al_is_pair(args) && al_is_pair(al_tail(args)) && al_truthy(xae_hot_unshadowed_p(genv))) {
     const auto r2 = al_tail(al_tail(args));
     if (al_is_null(r2)) {
       return xae_bind_evaluated_pair(
@@ -1729,7 +1705,7 @@ using AlInt = int64_t;
     al_is_pair(al_tail(args)) &&
     al_is_pair(al_tail(al_tail(args))) &&
     al_is_null(al_tail(al_tail(al_tail(args)))) &&
-    xae_hot_unshadowed_p(al_narrow<std::vector<AlVal>>(genv))) {
+    al_truthy(xae_hot_unshadowed_p(genv))) {
     const auto [m, ng1] = xae_eval_nt_d(al_head(args), lenv, genv, d);
     const auto [k, ng2] = xae_eval_nt_d(al_head(al_tail(args)), lenv, ng1, d);
     const auto [v, ng3] = xae_eval_nt_d(al_head(al_tail(al_tail(args))), lenv, ng2, d);
@@ -1751,7 +1727,7 @@ using AlInt = int64_t;
 // local
 // effects: (!io !fs !net !exec !actors !jit !try)
 [[nodiscard]] AlVal xae_eval_hot_funcall_d(auto hd, auto args, auto lenv, auto genv, int64_t d) {
-  if (al_is_pair(args) && xae_hot_unshadowed_p(al_narrow<std::vector<AlVal>>(genv))) {
+  if (al_is_pair(args) && al_truthy(xae_hot_unshadowed_p(genv))) {
     const auto [fn, ng1] = xae_eval_nt_d(al_head(args), lenv, genv, d);
     return xae_call_fn_direct_d(fn, al_tail(args), lenv, ng1, d);
   } else {
@@ -1763,9 +1739,7 @@ using AlInt = int64_t;
 // local
 // effects: (!io !fs !net !exec !actors !jit !try)
 [[nodiscard]] AlVal xae_eval_hot_apply_d(auto hd, auto args, auto lenv, auto genv, int64_t d) {
-  if (al_is_pair(args) &&
-    al_is_pair(al_tail(args)) &&
-    xae_hot_unshadowed_p(al_narrow<std::vector<AlVal>>(genv))) {
+  if (al_is_pair(args) && al_is_pair(al_tail(args)) && al_truthy(xae_hot_unshadowed_p(genv))) {
     const auto [fn, ng1] = xae_eval_nt_d(al_head(args), lenv, genv, d);
     if (al_is_null(al_tail(al_tail(args)))) {
       const auto [last_l, ng2] = xae_eval_nt_d(al_head(al_tail(args)), lenv, ng1, d);
@@ -2096,14 +2070,316 @@ using AlInt = int64_t;
   }
 }
 
-/// Dispatches forms directly while preserving unboxed evaluator depth and unshadowed builtin fast paths.
+/// Dense integer jump-table dispatch (codes 1..65 from `genv` slot 19) for all secondary hot builtins and special forms.
 // local
 // effects: (!io !fs !net !exec !actors !jit !try)
-[[nodiscard]] std::tuple<AlVal, AlVal> xae_eval_special_d(auto hd, auto args, auto lenv, auto genv, int64_t d) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xae_eval_special_code_d(int64_t code, auto hd, auto args, auto lenv, auto genv, int64_t d) {
+  const auto xar_case_k = code;
+  switch (al_int(xar_case_k)) {
+    case int64_t{1}:
+    {
+      return xae_eval_hot_byte_d(hd, args, lenv, genv, d);
+    }
+    case int64_t{2}:
+    {
+      return xae_eval_hot_mod_d(hd, args, lenv, genv, d);
+    }
+    case int64_t{3}:
+    {
+      return xae_hot_binop(hd(args, lenv, genv, d), _star_, int_, xae_b_mul);
+    }
+    case int64_t{4}:
+    {
+      return xae_hot_binop(hd(args, lenv, genv, d), _lt_, int_, xae_b_lt);
+    }
+    case int64_t{5}:
+    {
+      return xae_hot_binop(hd(args, lenv, genv, d), _gt_, int_, xae_b_gt);
+    }
+    case int64_t{6}:
+    {
+      return xae_hot_binop(hd(args, lenv, genv, d), _lt_x_eq_, int_, xae_b_le);
+    }
+    case int64_t{7}:
+    {
+      return xae_hot_binop(hd(args, lenv, genv, d), _gt_x_eq_, int_, xae_b_ge);
+    }
+    case int64_t{8}:
+    {
+      return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_car(xae_safe_cdr(a, "cadr"), "cadr"));
+    }
+    case int64_t{9}:
+    {
+      return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_cdr(xae_safe_cdr(a, "cddr"), "cddr"));
+    }
+    case int64_t{10}:
+    {
+      return xae_eval_hot_nth_d(hd, args, lenv, genv, d);
+    }
+    case int64_t{11}:
+    {
+      return xae_hot_unary(hd(args, lenv, genv, d), a, al_is_int(a));
+    }
+    case int64_t{12}:
+    {
+      return xae_hot_unary(hd(args, lenv, genv, d), a, al_is_sym(a));
+    }
+    case int64_t{13}:
+    {
+      return xae_hot_unary(hd(args, lenv, genv, d), a, al_is_pair(a));
+    }
+    case int64_t{14}:
+    {
+      return xae_hot_unary(hd(args, lenv, genv, d), a, al_is_str(a));
+    }
+    case int64_t{15}:
+    {
+      return xae_eval_hot_equal_d(hd, args, lenv, genv, d);
+    }
+    case int64_t{16}:
+    {
+      return xae_eval_hot_map_get_d(hd, args, lenv, genv, d);
+    }
+    case int64_t{17}:
+    {
+      return xae_eval_hot_map_put_d(hd, args, lenv, genv, d);
+    }
+    case int64_t{18}:
+    {
+      return xae_hot_binop(hd(args, lenv, genv, d), fx_star_, fix, xae_b_fx_mul);
+    }
+    case int64_t{19}:
+    {
+      if (al_truthy(xae_hot_unshadowed_p(genv))) {
+        return xae_eval_args_d(args, lenv, genv, d);
+      } else {
+        return xae_eval_call_slow(hd, args, lenv, genv, d);
+      }
+    }
+    case int64_t{20}:
+    {
+      return xae_hot_unary(hd(args, lenv, genv, d), a, al_is_null(a));
+    }
+    case int64_t{21}:
+    {
+      return xae_hot_binary(hd(args, lenv, genv, d), a(b, ng2), al_values(al_eq(a, b), ng2));
+    }
+    case int64_t{22}:
+    {
+      return xae_eval_hot_funcall_d(hd, args, lenv, genv, d);
+    }
+    case int64_t{23}:
+    {
+      return xae_eval_hot_apply_d(hd, args, lenv, genv, d);
+    }
+    case int64_t{24}:
+    {
+      return xae_hot_binop(hd(args, lenv, genv, d), f64_plus_, float_, xae_b_f64_add);
+    }
+    case int64_t{25}:
+    {
+      return xae_hot_binop(hd(args, lenv, genv, d), f64_, float_, xae_b_f64_sub);
+    }
+    case int64_t{26}:
+    {
+      return xae_hot_binop(hd(args, lenv, genv, d), fx_gt_, fix, xae_b_fx_gt);
+    }
+    case int64_t{27}:
+    {
+      return xae_hot_binop(hd(args, lenv, genv, d), fx_lt_x_eq_, fix, xae_b_fx_le);
+    }
+    case int64_t{28}:
+    {
+      return xae_hot_binop(hd(args, lenv, genv, d), fx_gt_x_eq_, fix, xae_b_fx_ge);
+    }
+    case int64_t{29}:
+    {
+      if (al_is_pair(args) && al_is_null(al_tail(args))) {
+        return std::make_tuple(al_head(args), genv);
+      } else {
+        return xae_raise("quote expects 1 arg");
+      }
+    }
+    case int64_t{30}:
+    {
+      return xae_eval_ffi_callback(args);
+    }
+    case int64_t{31}:
+    {
+      return xae_eval_par_let_d(args, lenv, genv, d);
+    }
+    case int64_t{32}:
+    {
+      return xae_eval_values_d(args, lenv, genv, d);
+    }
+    case int64_t{33}:
+    {
+      return xae_eval_bind_d(hd, args, lenv, genv, d);
+    }
+    case int64_t{34}:
+    {
+      return xae_eval_seq_d(args, lenv, genv, d);
+    }
+    case int64_t{35}:
+    {
+      return xae_eval_with_arena_d(args, lenv, genv, d);
+    }
+    case int64_t{36}:
+    {
+      return xae_eval_and_d(args, lenv, genv, d);
+    }
+    case int64_t{37}:
+    {
+      return xae_eval_or_d(args, lenv, genv, d);
+    }
+    case int64_t{38}:
+    {
+      return xae_eval_cond_clauses_d(args, lenv, genv, d);
+    }
+    case int64_t{39}:
+    {
+      return xae_eval_case_d(args, lenv, genv, d);
+    }
+    case int64_t{40}:
+    {
+      return xae_eval_lambda_form(args, lenv, genv);
+    }
+    case int64_t{41}:
+    {
+      return xae_eval_letstar_d(args, lenv, genv, d);
+    }
+    case int64_t{42}:
+    {
+      return xae_eval_future_form(args, lenv, genv);
+    }
+    case int64_t{43}:
+    {
+      return xae_eval_quasiquote_d(args, lenv, genv, d);
+    }
+    case int64_t{44}:
+    {
+      return xae_raise("unquote (,) outside quasiquote");
+    }
+    case int64_t{45}:
+    {
+      return xae_raise("unquote-splicing (,@) outside quasiquote");
+    }
+    case int64_t{46}:
+    {
+      return xae_eval_thread_d(args, lenv, genv, d);
+    }
+    case int64_t{47}:
+    {
+      return xae_raise(al_cat("Pure error: Alien is strictly pure; ", al_str(hd), " is not supported"));
+    }
+    case int64_t{48}:
+    {
+      return xae_eval_catch_return_d(args, lenv, genv, d);
+    }
+    case int64_t{49}:
+    {
+      const auto g_sync = xae_sync_depth(genv, d);
+      const auto [v, ng1] = [&]() -> std::tuple<AlVal, AlVal> {
+        if (al_is_pair(args)) {
+          return xae_eval_raw(al_head(args), lenv, g_sync);
+        } else {
+          return std::make_tuple(nullptr, g_sync);
+        }
+      }();
+      if (al_truthy(xae_genv_barrier(ng1))) {
+        return xae_raise("return-val outside catch-return");
+      } else {
+        al_return_val(std::vector<AlVal>{xae_ret_sentinel, v, ng1});
+      }
+    }
+    case int64_t{50}:
+    {
+      (void)(xae_check_sym_list(args, "export"));
+      return std::make_tuple(nullptr, genv);
+    }
+    case int64_t{51}:
+    {
+      return xae_eval_nontop_decl_d(hd, args, lenv, genv, d);
+    }
+    case int64_t{52}:
+    {
+      return xae_t18b_eval_pack_dyn_d(args, lenv, genv, d);
+    }
+    case int64_t{53}:
+    {
+      return xae_eval_trait_check_form(args, lenv, genv);
+    }
+    case int64_t{54}:
+    {
+      return xae_t12e_eval_ref_all_d(args, lenv, genv, d);
+    }
+    case int64_t{55}:
+    {
+      return xae_t21a_eval_nt_ok_p(args, lenv, genv, d);
+    }
+    case int64_t{56}:
+    {
+      if (al_truthy(xae_lenv_find(hd, lenv)) || al_has(al_at_c<0>(genv), hd)) {
+        return xae_eval_call_slow(hd, args, lenv, genv, d);
+      } else if (al_is_pair(args) && al_is_pair(al_tail(args))) {
+        return xae_raise("newtype: a newtype declaration is only allowed at top level or directly inside a module");
+      } else {
+        return xae_eval_nontop_decl_d(hd, args, lenv, genv, d);
+      }
+    }
+    case int64_t{57}:
+    {
+      return xae_eval_match_d(args, lenv, genv, d);
+    }
+    case int64_t{58}:
+    {
+      return xae_eval_recv_match_d(
+        args,
+        lenv,
+        al_if(al_eq(al_at_c<17>(genv), al_sym("plain-maps")), [&]() { return al_put(genv, int64_t{17}, nullptr); }, [&]() { return genv; }),
+        d
+      );
+    }
+    case int64_t{59}:
+    {
+      return xae_t18_eval_some_d(al_string_downcase(al_str(hd)), args, lenv, genv, d);
+    }
+    case int64_t{60}:
+    {
+      return xae_t18_eval_ifmatch_d(al_string_downcase(al_str(hd)), args, lenv, genv, d);
+    }
+    case int64_t{61}:
+    {
+      return xae_raise("Module error: module must be at top level");
+    }
+    case int64_t{62}:
+    {
+      return xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)");
+    }
+    case int64_t{63}:
+    {
+      return std::make_tuple(al_vec_from_list(args), genv);
+    }
+    case int64_t{64}:
+    {
+      return xae_eval_internal_builtin_d(hd, args, lenv, genv, d);
+    }
+    case int64_t{65}:
+    {
+      return xae_eval_literal_shift_d(hd, args, lenv, genv, d);
+    }
+    default: {
+      return xae_eval_call_slow(hd, args, lenv, genv, d);
+    }
+  }
+}
+
+/// Dispatches the top 12 hottest forms inline and routes all other symbols in O(1) via `genv` slot 19 jump table.
+// local
+// effects: (!io !fs !net !exec !actors !jit !try)
+[[nodiscard]] AlVal xae_eval_special_d(auto hd, auto args, auto lenv, auto genv, int64_t d) {
   const auto xar_case_k = hd;
-  if (al_equal(xar_case_k, al_sym("byte"))) {
-    return xae_eval_hot_byte_d(hd, args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("if"))) {
+  if (al_equal(xar_case_k, al_sym("if"))) {
     return xae_eval_if_d(args, lenv, genv, d);
   } else if (al_equal(xar_case_k, al_sym("="))) {
     return xae_hot_binop(hd(args, lenv, genv, d), _eq_, int_, xae_b_num_eq);
@@ -2111,64 +2387,8 @@ using AlInt = int64_t;
     return xae_hot_binop(hd(args, lenv, genv, d), v_, int_, xae_b_sub);
   } else if (al_equal(xar_case_k, al_sym("+"))) {
     return xae_eval_hot_add_d(hd, args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("mod"))) {
-    return xae_eval_hot_mod_d(hd, args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("*"))) {
-    return xae_hot_binop(hd(args, lenv, genv, d), _star_, int_, xae_b_mul);
-  } else if (al_equal(xar_case_k, al_sym("<"))) {
-    return xae_hot_binop(hd(args, lenv, genv, d), _lt_, int_, xae_b_lt);
-  } else if (al_equal(xar_case_k, al_sym(">"))) {
-    return xae_hot_binop(hd(args, lenv, genv, d), _gt_, int_, xae_b_gt);
-  } else if (al_equal(xar_case_k, al_sym("<="))) {
-    return xae_hot_binop(hd(args, lenv, genv, d), _lt_x_eq_, int_, xae_b_le);
-  } else if (al_equal(xar_case_k, al_sym(">="))) {
-    return xae_hot_binop(hd(args, lenv, genv, d), _gt_x_eq_, int_, xae_b_ge);
-  } else if (al_equal(xar_case_k, al_sym("cons"))) {
-    return xae_hot_binary(hd(args, lenv, genv, d), a(b, ng2), al_values(al_cons(a, b), ng2));
-  } else if (al_equal(xar_case_k, al_sym("car"))) {
-    return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_car(a, "car"));
-  } else if (al_equal(xar_case_k, al_sym("cdr"))) {
-    return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_cdr(a, "cdr"));
-  } else if (al_equal(xar_case_k, al_sym("cadr"))) {
-    return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_car(xae_safe_cdr(a, "cadr"), "cadr"));
-  } else if (al_equal(xar_case_k, al_sym("cddr"))) {
-    return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_cdr(xae_safe_cdr(a, "cddr"), "cddr"));
-  } else if (al_equal(xar_case_k, al_sym("nth"))) {
-    return xae_eval_hot_nth_d(hd, args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("numberp"))) {
-    return xae_hot_unary(hd(args, lenv, genv, d), a, al_is_int(a));
-  } else if (al_equal(xar_case_k, al_sym("symbolp"))) {
-    return xae_hot_unary(hd(args, lenv, genv, d), a, al_is_sym(a));
-  } else if (al_equal(xar_case_k, al_sym("pairp"))) {
-    return xae_hot_unary(hd(args, lenv, genv, d), a, al_is_pair(a));
-  } else if (al_equal(xar_case_k, al_sym("stringp"))) {
-    return xae_hot_unary(hd(args, lenv, genv, d), a, al_is_str(a));
-  } else if (al_equal(xar_case_k, al_sym("equal"))) {
-    return xae_eval_hot_equal_d(hd, args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("map-get")) || al_equal(xar_case_k, al_sym("get"))) {
-    return xae_eval_hot_map_get_d(hd, args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("map-put"))) {
-    return xae_eval_hot_map_put_d(hd, args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("fx*"))) {
-    return xae_hot_binop(hd(args, lenv, genv, d), fx_star_, fix, xae_b_fx_mul);
-  } else if (al_equal(xar_case_k, al_sym("list"))) {
-    if (xae_hot_unshadowed_p(al_narrow<std::vector<AlVal>>(genv))) {
-      return xae_eval_args_d(args, lenv, genv, d);
-    } else {
-      return xae_eval_call_slow(hd, args, lenv, genv, d);
-    }
-  } else if (al_equal(xar_case_k, al_sym("null")) || al_equal(xar_case_k, al_sym("not"))) {
-    return xae_hot_unary(hd(args, lenv, genv, d), a, al_is_null(a));
-  } else if (al_equal(xar_case_k, al_sym("eq"))) {
-    return xae_hot_binary(hd(args, lenv, genv, d), a(b, ng2), al_values(al_eq(a, b), ng2));
-  } else if (al_equal(xar_case_k, al_sym("funcall"))) {
-    return xae_eval_hot_funcall_d(hd, args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("apply"))) {
-    return xae_eval_hot_apply_d(hd, args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("f64+"))) {
-    return xae_hot_binop(hd(args, lenv, genv, d), f64_plus_, float_, xae_b_f64_add);
-  } else if (al_equal(xar_case_k, al_sym("f64-"))) {
-    return xae_hot_binop(hd(args, lenv, genv, d), f64_, float_, xae_b_f64_sub);
+  } else if (al_equal(xar_case_k, al_sym("let"))) {
+    return xae_eval_let_d(args, lenv, genv, d);
   } else if (al_equal(xar_case_k, al_sym("fx+"))) {
     return xae_hot_binop(hd(args, lenv, genv, d), fx_plus_, fix, xae_b_fx_add);
   } else if (al_equal(xar_case_k, al_sym("fx-"))) {
@@ -2177,113 +2397,21 @@ using AlInt = int64_t;
     return xae_hot_binop(hd(args, lenv, genv, d), fx_eq_, fix, xae_b_fx_eq);
   } else if (al_equal(xar_case_k, al_sym("fx<"))) {
     return xae_hot_binop(hd(args, lenv, genv, d), fx_lt_, fix, xae_b_fx_lt);
-  } else if (al_equal(xar_case_k, al_sym("fx>"))) {
-    return xae_hot_binop(hd(args, lenv, genv, d), fx_gt_, fix, xae_b_fx_gt);
   } else if (al_equal(xar_case_k, al_sym("fx<="))) {
     return xae_hot_binop(hd(args, lenv, genv, d), fx_lt_x_eq_, fix, xae_b_fx_le);
-  } else if (al_equal(xar_case_k, al_sym("fx>="))) {
-    return xae_hot_binop(hd(args, lenv, genv, d), fx_gt_x_eq_, fix, xae_b_fx_ge);
-  } else if (al_equal(xar_case_k, al_sym("quote"))) {
-    if (al_is_pair(args) && al_is_null(al_tail(args))) {
-      return std::make_tuple(al_head(args), genv);
-    } else {
-      return xae_raise("quote expects 1 arg");
-    }
-  } else if (al_equal(xar_case_k, al_sym("ffi-callback"))) {
-    return xae_eval_ffi_callback(args);
-  } else if (al_equal(xar_case_k, al_sym("let"))) {
-    return xae_eval_let_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("par-let"))) {
-    return xae_eval_par_let_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("values"))) {
-    return xae_eval_values_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("mv-let")) || al_equal(xar_case_k, al_sym("bind"))) {
-    return xae_eval_bind_d(hd, args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("progn"))) {
-    return xae_eval_seq_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("with-arena"))) {
-    return xae_eval_with_arena_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("and"))) {
-    return xae_eval_and_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("or"))) {
-    return xae_eval_or_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("cond"))) {
-    return xae_eval_cond_clauses_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("case"))) {
-    return xae_eval_case_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("lambda"))) {
-    return xae_eval_lambda_form(args, lenv, genv);
-  } else if (al_equal(xar_case_k, al_sym("let*"))) {
-    return xae_eval_letstar_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("future"))) {
-    return xae_eval_future_form(args, lenv, genv);
-  } else if (al_equal(xar_case_k, al_sym("quasiquote"))) {
-    return xae_eval_quasiquote_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("unquote"))) {
-    return xae_raise("unquote (,) outside quasiquote");
-  } else if (al_equal(xar_case_k, al_sym("unquote-splicing"))) {
-    return xae_raise("unquote-splicing (,@) outside quasiquote");
-  } else if (al_equal(xar_case_k, al_sym("->>"))) {
-    return xae_eval_thread_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("defvar")) || al_equal(xar_case_k, al_sym("setq")) || al_equal(xar_case_k, al_sym("while"))) {
-    return xae_raise(al_cat("Pure error: Alien is strictly pure; ", al_str(hd), " is not supported"));
-  } else if (al_equal(xar_case_k, al_sym("catch-return"))) {
-    return xae_eval_catch_return_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("return-val"))) {
-    const auto g_sync = xae_sync_depth(genv, d);
-    const auto [v, ng1] = [&]() -> std::tuple<AlVal, AlVal> {
-      if (al_is_pair(args)) {
-        return xae_eval_raw(al_head(args), lenv, g_sync);
-      } else {
-        return std::make_tuple(nullptr, g_sync);
-      }
-    }();
-    if (al_truthy(xae_genv_barrier(ng1))) {
-      return xae_raise("return-val outside catch-return");
-    } else {
-      al_return_val(std::vector<AlVal>{xae_ret_sentinel, v, ng1});
-    }
-  } else if (al_equal(xar_case_k, al_sym("export"))) {
-    (void)(xae_check_sym_list(args, "export"));
-    return std::make_tuple(nullptr, genv);
-  } else if (al_equal(xar_case_k, al_sym("defun")) || al_equal(xar_case_k, al_sym("defun-local")) || al_equal(xar_case_k, al_sym("def")) || al_equal(xar_case_k, al_sym("def-")) || al_equal(xar_case_k, al_sym("extern-c")) || al_equal(xar_case_k, al_sym("export-c")) || al_equal(xar_case_k, al_sym("defstruct")) || al_equal(xar_case_k, al_sym("struct")) || al_equal(xar_case_k, al_sym("data")) || al_equal(xar_case_k, al_sym("trait")) || al_equal(xar_case_k, al_sym("impl"))) {
-    return xae_eval_nontop_decl_d(hd, args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("pack-dyn"))) {
-    return xae_t18b_eval_pack_dyn_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("__xae_b_tcon_chk"))) {
-    return xae_eval_trait_check_form(args, lenv, genv);
-  } else if (al_equal(xar_case_k, al_sym("__xae_b_ref_all"))) {
-    return xae_t12e_eval_ref_all_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("__xae_b_nt_ok_p"))) {
-    return xae_t21a_eval_nt_ok_p(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("newtype"))) {
-    if (al_truthy(xae_lenv_find(hd, lenv)) || al_has(xae_genv_bindings(genv), hd)) {
-      return xae_eval_call_slow(hd, args, lenv, genv, d);
-    } else if (al_is_pair(args) && al_is_pair(al_tail(args))) {
-      return xae_raise("newtype: a newtype declaration is only allowed at top level or directly inside a module");
-    } else {
-      return xae_eval_nontop_decl_d(hd, args, lenv, genv, d);
-    }
-  } else if (al_equal(xar_case_k, al_sym("match"))) {
-    return xae_eval_match_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("recv-match"))) {
-    return xae_eval_recv_match_d(args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("if-some")) || al_equal(xar_case_k, al_sym("when-some"))) {
-    return xae_t18_eval_some_d(al_string_downcase(al_str(hd)), args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("if-match")) || al_equal(xar_case_k, al_sym("when-match"))) {
-    return xae_t18_eval_ifmatch_d(al_string_downcase(al_str(hd)), args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("module"))) {
-    return xae_raise("Module error: module must be at top level");
-  } else if (al_equal(xar_case_k, al_sym("import"))) {
-    return xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)");
-  } else if (al_equal(xar_case_k, al_sym("__xa_vec_lit"))) {
-    return std::make_tuple(al_vec_from_list(args), genv);
-  } else if (al_equal(xar_case_k, al_sym("__xae_b_vec")) || al_equal(xar_case_k, al_sym("__xae_b_vecp")) || al_equal(xar_case_k, al_sym("__xae_b_vec-len")) || al_equal(xar_case_k, al_sym("__xae_b_vec-ref")) || al_equal(xar_case_k, al_sym("__xae_b_vec-set")) || al_equal(xar_case_k, al_sym("__xae_b_plain-vec-p")) || al_equal(xar_case_k, al_sym("__xae_b_raw-f64-struct-p")) || al_equal(xar_case_k, al_sym("__xae_b_raw-i64-struct-p")) || al_equal(xar_case_k, al_sym("__xae_b_eq")) || al_equal(xar_case_k, al_sym("__xae_b_fx=")) || al_equal(xar_case_k, al_sym("__xae_b_fx>=")) || al_equal(xar_case_k, al_sym("__xae_b_fx<")) || al_equal(xar_case_k, al_sym("__xae_b_fx-")) || al_equal(xar_case_k, al_sym("__xae_b_fx+")) || al_equal(xar_case_k, al_sym("__xae_b_>=")) || al_equal(xar_case_k, al_sym("__xae_b_<")) || al_equal(xar_case_k, al_sym("__xae_b_numberp"))) {
-    return xae_eval_internal_builtin_d(hd, args, lenv, genv, d);
-  } else if (al_equal(xar_case_k, al_sym("fxshl")) || al_equal(xar_case_k, al_sym("fxshr"))) {
-    return xae_eval_literal_shift_d(hd, args, lenv, genv, d);
+  } else if (al_equal(xar_case_k, al_sym("cons"))) {
+    return xae_hot_binary(hd(args, lenv, genv, d), a(b, ng2), al_values(al_cons(a, b), ng2));
+  } else if (al_equal(xar_case_k, al_sym("car"))) {
+    return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_car(a, "car"));
+  } else if (al_equal(xar_case_k, al_sym("cdr"))) {
+    return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_cdr(a, "cdr"));
   } else {
-    return xae_eval_call_slow(hd, args, lenv, genv, d);
+    const auto code = al_map_get_or(al_at_c<19>(genv), hd, int64_t{0});
+    if (code == int64_t{0}) {
+      return xae_eval_call_slow(hd, args, lenv, genv, d);
+    } else {
+      return xae_eval_special_code_d(code, hd, args, lenv, genv, d);
+    }
   }
 }
 
@@ -2634,13 +2762,21 @@ using AlInt = int64_t;
   }
 }
 
-/// Core tail-position expression evaluator threading unboxed depth `d` without per-subexpression genv copies.
+/// Core tail-position expression evaluator threading unboxed depth `d` with inline 2-frame lexical hit fast path.
 // local
 // effects: (!io !fs !net !exec !actors !jit !try)
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_eval_raw_d(auto expr, auto lenv, auto genv, int64_t d) {
   if (al_is_sym(expr)) {
-    const auto v = xae_env_lookup(expr, lenv, genv);
-    return std::make_tuple(al_if(al_truthy(functionp(v)), [&]() { return xae_chk_not_trait_value(expr, v); }, [&]() { return v; }), genv);
+    if (al_is_pair(lenv) && al_eq(al_head(al_head(lenv)), expr)) {
+      return std::make_tuple(al_tail(al_head(lenv)), genv);
+    } else if (al_is_pair(lenv) &&
+      al_is_pair(al_tail(lenv)) &&
+      al_eq(al_head(al_head(al_tail(lenv))), expr)) {
+      return std::make_tuple(al_tail(al_head(al_tail(lenv))), genv);
+    } else {
+      const auto v = xae_env_lookup(expr, lenv, genv);
+      return std::make_tuple(al_if(al_truthy(functionp(v)), [&]() { return xae_chk_not_trait_value(expr, v); }, [&]() { return v; }), genv);
+    }
   } else if (!al_is_pair(expr)) {
     return std::make_tuple(expr, genv);
   } else {

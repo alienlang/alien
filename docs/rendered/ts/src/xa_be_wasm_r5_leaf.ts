@@ -1,0 +1,2097 @@
+// [Alien pure view (ts) | 42 fns, 0 structs | 0 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+}
+function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/** Emit a 0xFD-prefixed SIMD128 memory instruction with (align, offset) memarg. */
+// local
+function xaR5wVmem(sub: unknown, align: unknown, off: unknown, acc: unknown): unknown {
+  return xaObjWasmUleb(off, xaObjWasmUleb(align, xaObjWasmSimd(sub, acc)));
+}
+
+/** Emit v128.load align=0 offset=off. */
+// local
+function xaR5wVld(off: unknown, acc: unknown): unknown {
+  return xaR5wVmem(0n, 0n, off, acc);
+}
+
+/** Emit v128.store align=0 offset=off. */
+// local
+function xaR5wVst(off: unknown, acc: unknown): unknown {
+  return xaR5wVmem(11n, 0n, off, acc);
+}
+
+/** Emit v128.load32_zero align=0 offset=off (sub=92). */
+// local
+function xaR5wVld32z(off: unknown, acc: unknown): unknown {
+  return xaR5wVmem(92n, 0n, off, acc);
+}
+
+/** Emit v128.load64_zero align=0 offset=off (sub=93). */
+// local
+function xaR5wVld64z(off: unknown, acc: unknown): unknown {
+  return xaR5wVmem(93n, 0n, off, acc);
+}
+
+/** Emit v128.store16/32/64_lane (sub=89/90/91) align=0 offset=off lane=lane. */
+// local
+function xaR5wVstLane(sub: unknown, off: unknown, lane: unknown, acc: unknown): unknown {
+  return cons(lane, xaR5wVmem(sub, 0n, off, acc));
+}
+
+/** Emit i8x16.shuffle (sub=13) with 16 lane bytes. */
+// local
+function xaR5wShuf(lanes: unknown, acc: unknown): unknown {
+  return xaObjWasmSimdBytes(13n, lanes, acc);
+}
+
+/** Emit v128.const with 16 raw immediate bytes. */
+// local
+function xaR5wVconst(bs: unknown, acc: unknown): unknown {
+  return xaObjWasmSimdBytes(12n, bs, acc);
+}
+
+/** Emit local.set dst (i32.wrap_i64 (local.get src)). */
+// local
+function xaR5wWrap(src: unknown, dst: unknown, acc: unknown): unknown {
+  return xaBeWasmAsm(acc, lget(src), op(167n), lset(dst));
+}
+
+/** Emit local.set loc (i32.add (local.get loc) (i32.const imm)). */
+// local
+function xaR5wAdd32(loc: unknown, imm: unknown, acc: unknown): unknown {
+  return xaBeWasmAsm(acc, lget(loc), i32(imm), op(106n), lset(loc));
+}
+
+/** Emit a list of n repeated valtype bytes onto acc. */
+// local
+function xaR5wRep(n: unknown, vt: unknown, acc: unknown): unknown {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaR5wRep(al_wrap((n - 1n)), vt, cons(vt, acc));
+  }
+}
+
+/**
+ * Emit exact 3-byte (bpp==3) or 4-byte (bpp==4) store of i32 local `vloc` to [dp=local 6], advance by bpp=local 10.
+ * Params/locals: 6=dp, 7=rp, 8=pp, 9=rb, 10=bpp, 11=done, vloc=pixel i32.
+ */
+// local
+function xaR5wPngStPx(vloc: unknown, acc: unknown): unknown {
+  return xaBeWasmAsm(
+    acc,
+    lget(10n),
+    i32(3n),
+    op(70n),
+    if_(64n),
+    lget(6n),
+    lget(vloc),
+    op(59n),
+    xaObjWasmUleb(0n),
+    xaObjWasmUleb(0n),
+    lget(6n),
+    lget(vloc),
+    i32(16n),
+    op(118n),
+    op(58n),
+    xaObjWasmUleb(0n),
+    xaObjWasmUleb(2n),
+    else_(),
+    lget(6n),
+    lget(vloc),
+    op(54n),
+    xaObjWasmUleb(0n),
+    xaObjWasmUleb(0n),
+    end(),
+    lget(6n),
+    lget(10n),
+    op(106n),
+    lset(6n),
+    lget(7n),
+    lget(10n),
+    op(106n),
+    lset(7n),
+    lget(8n),
+    lget(10n),
+    op(106n),
+    lset(8n),
+    lget(11n),
+    lget(10n),
+    op(106n),
+    ltee(11n),
+    i32(4n),
+    op(106n),
+    lget(9n),
+    op(77n),
+    xaObjWasmBrIf(0n)
+  );
+}
+
+/**
+ * Emit SIMD128 `rt_r5_png_unfilter_hw(fbm, dp, rp, pp, rb) -> done`.
+ * Accelerates Up (16B/iter across all bpp) + Sub/FirstPaeth/Avg/FirstAvg/Paeth for bpp in {3, 4} (exact 3B stores).
+ */
+// local
+function xaR5wPngUnfilterRec(): unknown {
+  const body = xaBeWasmAsm(
+    null,
+    xaR5wWrap(0n, 5n),
+    xaR5wWrap(1n, 6n),
+    xaR5wWrap(2n, 7n),
+    xaR5wWrap(3n, 8n),
+    xaR5wWrap(4n, 9n),
+    lget(5n),
+    i32(4n),
+    op(118n),
+    i32(15n),
+    op(113n),
+    lset(10n),
+    lget(5n),
+    i32(15n),
+    op(113n),
+    lset(5n),
+    i32(0n),
+    lset(11n),
+    lget(5n),
+    i32(2n),
+    op(70n),
+    if_(64n),
+    lget(9n),
+    i32(16n),
+    op(79n),
+    if_(64n),
+    lget(9n),
+    i32(-16n),
+    op(113n),
+    ltee(11n),
+    lset(12n),
+    xaObjWasmLoop(64n),
+    lget(6n),
+    lget(7n),
+    xaR5wVld(0n),
+    lget(8n),
+    xaR5wVld(0n),
+    xaObjWasmSimd(110n),
+    xaR5wVst(0n),
+    xaR5wAdd32(6n, 16n),
+    xaR5wAdd32(7n, 16n),
+    xaR5wAdd32(8n, 16n),
+    lget(12n),
+    i32(16n),
+    op(107n),
+    ltee(12n),
+    i32(0n),
+    op(74n),
+    xaObjWasmBrIf(0n),
+    end(),
+    end(),
+    else_(),
+    lget(9n),
+    i32(4n),
+    op(79n),
+    lget(10n),
+    i32(3n),
+    op(70n),
+    lget(10n),
+    i32(4n),
+    op(70n),
+    op(114n),
+    op(113n),
+    if_(64n),
+    lget(5n),
+    i32(4n),
+    op(70n),
+    if_(64n),
+    i32(0n),
+    xaObjWasmSimd(17n),
+    ltee(13n),
+    lset(14n),
+    i32(255n),
+    xaObjWasmSimd(16n),
+    lset(21n),
+    xaObjWasmLoop(64n),
+    lget(7n),
+    xaR5wVld32z(0n),
+    xaObjWasmSimd(137n),
+    lset(15n),
+    lget(8n),
+    xaR5wVld32z(0n),
+    xaObjWasmSimd(137n),
+    lset(16n),
+    lget(16n),
+    lget(14n),
+    xaObjWasmSimd(145n),
+    ltee(17n),
+    lget(13n),
+    lget(14n),
+    xaObjWasmSimd(145n),
+    ltee(18n),
+    xaObjWasmSimd(142n),
+    xaObjWasmSimd(128n),
+    lset(19n),
+    lget(17n),
+    xaObjWasmSimd(128n),
+    lset(17n),
+    lget(18n),
+    xaObjWasmSimd(128n),
+    lset(18n),
+    lget(17n),
+    lget(18n),
+    xaObjWasmSimd(150n),
+    lget(19n),
+    xaObjWasmSimd(150n),
+    lset(20n),
+    lget(13n),
+    lget(16n),
+    lget(14n),
+    lget(18n),
+    lget(20n),
+    xaObjWasmSimd(45n),
+    xaObjWasmSimd(82n),
+    lget(17n),
+    lget(20n),
+    xaObjWasmSimd(45n),
+    xaObjWasmSimd(82n),
+    lget(15n),
+    xaObjWasmSimd(142n),
+    lget(21n),
+    xaObjWasmSimd(78n),
+    ltee(13n),
+    lget(13n),
+    xaObjWasmSimd(102n),
+    xaObjWasmSimdBytes(27n, [0n]),
+    lset(12n),
+    lget(16n),
+    lset(14n),
+    xaR5wPngStPx(12n),
+    end(),
+    else_(),
+    lget(5n),
+    i32(1n),
+    op(70n),
+    lget(5n),
+    i32(6n),
+    op(70n),
+    op(114n),
+    if_(64n),
+    i32(0n),
+    xaObjWasmSimd(17n),
+    lset(13n),
+    xaObjWasmLoop(64n),
+    lget(13n),
+    lget(7n),
+    xaR5wVld32z(0n),
+    xaObjWasmSimd(110n),
+    ltee(13n),
+    xaObjWasmSimdBytes(27n, [0n]),
+    lset(12n),
+    xaR5wPngStPx(12n),
+    end(),
+    else_(),
+    lget(5n),
+    i32(3n),
+    op(70n),
+    lget(5n),
+    i32(5n),
+    op(70n),
+    op(114n),
+    if_(64n),
+    i32(0n),
+    xaObjWasmSimd(17n),
+    ltee(13n),
+    lset(16n),
+    i32(1n),
+    xaObjWasmSimd(15n),
+    lset(21n),
+    xaObjWasmLoop(64n),
+    lget(5n),
+    i32(3n),
+    op(70n),
+    if_(64n),
+    lget(8n),
+    xaR5wVld32z(0n),
+    lset(16n),
+    end(),
+    lget(13n),
+    lget(16n),
+    xaObjWasmSimd(123n),
+    lget(13n),
+    lget(16n),
+    xaObjWasmSimd(81n),
+    lget(21n),
+    xaObjWasmSimd(78n),
+    xaObjWasmSimd(113n),
+    lget(7n),
+    xaR5wVld32z(0n),
+    xaObjWasmSimd(110n),
+    ltee(13n),
+    xaObjWasmSimdBytes(27n, [0n]),
+    lset(12n),
+    xaR5wPngStPx(12n),
+    end(),
+    end(),
+    end(),
+    end(),
+    end(),
+    end(),
+    lget(11n),
+    op(173n)
+  );
+  return [
+    "rt_r5_png_unfilter_hw",
+    xaR5wRep(5n, 126n, null),
+    [126n],
+    xaR5wRep(8n, 127n, xaR5wRep(9n, 123n, null)),
+    body
+  ];
+}
+
+/**
+ * Emit SIMD128 `rt_r5_vp8l_xform_hw(opm, dp, pp, px) -> done`.
+ * Accelerates op 0 (SubtractGreen 4px/iter) and parallel ops 2, 3, 4, 8, 9 (4px/iter); returns 0 for serial ops.
+ */
+// local
+function xaR5wVp8lXformRec(): unknown {
+  const body = xaBeWasmAsm(
+    null,
+    xaR5wWrap(0n, 4n),
+    xaR5wWrap(1n, 5n),
+    xaR5wWrap(2n, 6n),
+    xaR5wWrap(3n, 7n),
+    lget(4n),
+    i32(255n),
+    op(113n),
+    lset(4n),
+    i32(0n),
+    lset(8n),
+    lget(4n),
+    op(69n),
+    if_(64n),
+    lget(7n),
+    i32(4n),
+    op(79n),
+    if_(64n),
+    xaR5wVconst([1n, 255n, 1n, 255n, 5n, 255n, 5n, 255n, 9n, 255n, 9n, 255n, 13n, 255n, 13n, 255n]),
+    lset(10n),
+    lget(7n),
+    i32(-4n),
+    op(113n),
+    ltee(8n),
+    lset(9n),
+    xaObjWasmLoop(64n),
+    lget(5n),
+    lget(5n),
+    xaR5wVld(0n),
+    ltee(11n),
+    lget(11n),
+    lget(10n),
+    xaObjWasmSimd(14n),
+    xaObjWasmSimd(110n),
+    xaR5wVst(0n),
+    xaR5wAdd32(5n, 16n),
+    lget(9n),
+    i32(4n),
+    op(107n),
+    ltee(9n),
+    i32(0n),
+    op(74n),
+    xaObjWasmBrIf(0n),
+    end(),
+    end(),
+    else_(),
+    lget(4n),
+    i32(2n),
+    op(70n),
+    lget(4n),
+    i32(3n),
+    op(70n),
+    op(114n),
+    lget(4n),
+    i32(4n),
+    op(70n),
+    op(114n),
+    if_(64n),
+    lget(7n),
+    i32(4n),
+    op(79n),
+    if_(64n),
+    lget(4n),
+    i32(2n),
+    op(70n),
+    if_(64n),
+    xaR5wAdd32(6n, 4n),
+    else_(),
+    lget(4n),
+    i32(3n),
+    op(70n),
+    if_(64n),
+    xaR5wAdd32(6n, 8n),
+    end(),
+    end(),
+    lget(7n),
+    i32(-4n),
+    op(113n),
+    ltee(8n),
+    lset(9n),
+    xaObjWasmLoop(64n),
+    lget(5n),
+    lget(5n),
+    xaR5wVld(0n),
+    lget(6n),
+    xaR5wVld(0n),
+    xaObjWasmSimd(110n),
+    xaR5wVst(0n),
+    xaR5wAdd32(5n, 16n),
+    xaR5wAdd32(6n, 16n),
+    lget(9n),
+    i32(4n),
+    op(107n),
+    ltee(9n),
+    i32(0n),
+    op(74n),
+    xaObjWasmBrIf(0n),
+    end(),
+    end(),
+    else_(),
+    lget(4n),
+    i32(8n),
+    op(70n),
+    lget(4n),
+    i32(9n),
+    op(70n),
+    op(114n),
+    if_(64n),
+    lget(7n),
+    i32(4n),
+    op(79n),
+    if_(64n),
+    lget(4n),
+    i32(9n),
+    op(70n),
+    if_(64n),
+    xaR5wAdd32(6n, 4n),
+    end(),
+    i32(1n),
+    xaObjWasmSimd(15n),
+    lset(10n),
+    lget(7n),
+    i32(-4n),
+    op(113n),
+    ltee(8n),
+    lset(9n),
+    xaObjWasmLoop(64n),
+    lget(6n),
+    xaR5wVld(0n),
+    lset(11n),
+    lget(6n),
+    xaR5wVld(4n),
+    lset(12n),
+    lget(5n),
+    lget(5n),
+    xaR5wVld(0n),
+    lget(11n),
+    lget(12n),
+    xaObjWasmSimd(123n),
+    lget(11n),
+    lget(12n),
+    xaObjWasmSimd(81n),
+    lget(10n),
+    xaObjWasmSimd(78n),
+    xaObjWasmSimd(113n),
+    xaObjWasmSimd(110n),
+    xaR5wVst(0n),
+    xaR5wAdd32(5n, 16n),
+    xaR5wAdd32(6n, 16n),
+    lget(9n),
+    i32(4n),
+    op(107n),
+    ltee(9n),
+    i32(0n),
+    op(74n),
+    xaObjWasmBrIf(0n),
+    end(),
+    end(),
+    end(),
+    end(),
+    end(),
+    lget(8n),
+    op(173n)
+  );
+  return [
+    "rt_r5_vp8l_xform_hw",
+    xaR5wRep(4n, 126n, null),
+    [126n],
+    xaR5wRep(6n, 127n, xaR5wRep(3n, 123n, null)),
+    body
+  ];
+}
+
+/** Pack two signed 16-bit constants into one 32-bit word for i32x4.splat. */
+// local
+function xaR5wP16(a: unknown, b: unknown): unknown {
+  return (al_mod((a + 65536n), 65536n) + (al_mod((b + 65536n), 65536n) * 65536n));
+}
+
+/** Emit 8x8 i16 in-register transpose on v128 locals [base..base+7] using scratch [tmp..tmp+7]. */
+// local
+function xaR5wTr8x8I16(base: unknown, tmp: unknown, acc: unknown): unknown {
+  const lo16 = [0n, 1n, 16n, 17n, 2n, 3n, 18n, 19n, 4n, 5n, 20n, 21n, 6n, 7n, 22n, 23n];
+  const hi16 = [8n, 9n, 24n, 25n, 10n, 11n, 26n, 27n, 12n, 13n, 28n, 29n, 14n, 15n, 30n, 31n];
+  const lo32 = [0n, 1n, 2n, 3n, 16n, 17n, 18n, 19n, 4n, 5n, 6n, 7n, 20n, 21n, 22n, 23n];
+  const hi32 = [8n, 9n, 10n, 11n, 24n, 25n, 26n, 27n, 12n, 13n, 14n, 15n, 28n, 29n, 30n, 31n];
+  const lo64 = [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 16n, 17n, 18n, 19n, 20n, 21n, 22n, 23n];
+  const hi64 = [8n, 9n, 10n, 11n, 12n, 13n, 14n, 15n, 24n, 25n, 26n, 27n, 28n, 29n, 30n, 31n];
+  const r0 = base;
+  const r1 = (base + 1n);
+  const r2 = (base + 2n);
+  const r3 = (base + 3n);
+  const r4 = (base + 4n);
+  const r5 = (base + 5n);
+  const r6 = (base + 6n);
+  const r7 = (base + 7n);
+  const t0 = tmp;
+  const t1 = (tmp + 1n);
+  const t2 = (tmp + 2n);
+  const t3 = (tmp + 3n);
+  const t4 = (tmp + 4n);
+  const t5 = (tmp + 5n);
+  const t6 = (tmp + 6n);
+  const t7 = (tmp + 7n);
+  return xaBeWasmAsm(
+    acc,
+    lget(r0),
+    lget(r1),
+    xaR5wShuf(lo16),
+    lset(t0),
+    lget(r0),
+    lget(r1),
+    xaR5wShuf(hi16),
+    lset(t1),
+    lget(r2),
+    lget(r3),
+    xaR5wShuf(lo16),
+    lset(t2),
+    lget(r2),
+    lget(r3),
+    xaR5wShuf(hi16),
+    lset(t3),
+    lget(r4),
+    lget(r5),
+    xaR5wShuf(lo16),
+    lset(t4),
+    lget(r4),
+    lget(r5),
+    xaR5wShuf(hi16),
+    lset(t5),
+    lget(r6),
+    lget(r7),
+    xaR5wShuf(lo16),
+    lset(t6),
+    lget(r6),
+    lget(r7),
+    xaR5wShuf(hi16),
+    lset(t7),
+    lget(t0),
+    lget(t2),
+    xaR5wShuf(lo32),
+    lset(r0),
+    lget(t0),
+    lget(t2),
+    xaR5wShuf(hi32),
+    lset(r1),
+    lget(t1),
+    lget(t3),
+    xaR5wShuf(lo32),
+    lset(r2),
+    lget(t1),
+    lget(t3),
+    xaR5wShuf(hi32),
+    lset(r3),
+    lget(t4),
+    lget(t6),
+    xaR5wShuf(lo32),
+    lset(r4),
+    lget(t4),
+    lget(t6),
+    xaR5wShuf(hi32),
+    lset(r5),
+    lget(t5),
+    lget(t7),
+    xaR5wShuf(lo32),
+    lset(r6),
+    lget(t5),
+    lget(t7),
+    xaR5wShuf(hi32),
+    lset(r7),
+    lget(r0),
+    lget(r4),
+    xaR5wShuf(lo64),
+    lset(t0),
+    lget(r0),
+    lget(r4),
+    xaR5wShuf(hi64),
+    lset(t1),
+    lget(r1),
+    lget(r5),
+    xaR5wShuf(lo64),
+    lset(t2),
+    lget(r1),
+    lget(r5),
+    xaR5wShuf(hi64),
+    lset(t3),
+    lget(r2),
+    lget(r6),
+    xaR5wShuf(lo64),
+    lset(t4),
+    lget(r2),
+    lget(r6),
+    xaR5wShuf(hi64),
+    lset(t5),
+    lget(r3),
+    lget(r7),
+    xaR5wShuf(lo64),
+    lset(t6),
+    lget(r3),
+    lget(r7),
+    xaR5wShuf(hi64),
+    lset(t7),
+    lget(t0),
+    lset(r0),
+    lget(t1),
+    lset(r1),
+    lget(t2),
+    lset(r2),
+    lget(t3),
+    lset(r3),
+    lget(t4),
+    lset(r4),
+    lget(t5),
+    lset(r5),
+    lget(t6),
+    lset(r6),
+    lget(t7),
+    lset(r7)
+  );
+}
+
+/** Push i32x4.dot_i16x8_s(pA, splat(cA)) + i32x4.dot_i16x8_s(pB, splat(cB)) onto Wasm stack. */
+// local
+function xaR5wDot4(pa: unknown, ca: unknown, pb: unknown, cb: unknown, acc: unknown): unknown {
+  return xaBeWasmAsm(
+    acc,
+    lget(pa),
+    i32(ca),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(186n),
+    lget(pb),
+    i32(cb),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(186n),
+    xaObjWasmSimd(174n)
+  );
+}
+
+/** Store one IDCT 4-col half output lane k: hi-p=nil stores to t_k (18+k), hi-p=t narrows (t_k, hi_k) to r_k (10+k). */
+// local
+function xaR5wIdctSt(hiP: unknown, shift: unknown, k: unknown, tloc: unknown, opSign: unknown, sloc: unknown, a: unknown): unknown {
+  if (al_truthy(hiP)) {
+    return xaBeWasmAsm(
+      a,
+      lget((18n + k)),
+      lget(tloc),
+      lget(sloc),
+      xaObjWasmSimd(opSign),
+      i32(shift),
+      xaObjWasmSimd(172n),
+      xaObjWasmSimd(133n),
+      lset((10n + k))
+    );
+  } else {
+    return xaBeWasmAsm(
+      a,
+      lget(tloc),
+      lget(sloc),
+      xaObjWasmSimd(opSign),
+      i32(shift),
+      xaObjWasmSimd(172n),
+      lset((18n + k))
+    );
+  }
+}
+
+/**
+ * Emit one 4-col IDCT half (hi-p=nil stores 8 i32x4 into t0..t7; hi-p=t narrows (t_k, hi_k) into r0..r7).
+ * Locals: r0..r7 at base (10..17), t0..t7 at tmp (18..25), e0..e7 at 26..33, p0..p3 at 34..37.
+ */
+// local
+function xaR5wIdctHalf(hiP: unknown, bias: unknown, shift: unknown, acc: unknown): unknown {
+  const shf = (
+    al_truthy(hiP)
+      ? [8n, 9n, 24n, 25n, 10n, 11n, 26n, 27n, 12n, 13n, 28n, 29n, 14n, 15n, 30n, 31n]
+      : [0n, 1n, 16n, 17n, 2n, 3n, 18n, 19n, 4n, 5n, 20n, 21n, 6n, 7n, 22n, 23n]
+  );
+  const a0 = xaBeWasmAsm(
+    acc,
+    lget(10n),
+    lget(14n),
+    xaR5wShuf(shf),
+    lset(34n),
+    lget(12n),
+    lget(16n),
+    xaR5wShuf(shf),
+    lset(35n),
+    lget(17n),
+    lget(15n),
+    xaR5wShuf(shf),
+    lset(36n),
+    lget(13n),
+    lget(11n),
+    xaR5wShuf(shf),
+    lset(37n),
+    lget(34n),
+    i32(xaR5wP16(8192n, 8192n)),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(186n),
+    lset(30n),
+    lget(34n),
+    i32(xaR5wP16(8192n, -8192n)),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(186n),
+    lset(31n),
+    lget(35n),
+    i32(xaR5wP16(4433n, -10704n)),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(186n),
+    lset(32n),
+    lget(35n),
+    i32(xaR5wP16(10703n, 4433n)),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(186n),
+    lset(33n),
+    lget(30n),
+    lget(33n),
+    xaObjWasmSimd(174n),
+    i32(bias),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(174n),
+    lset(26n),
+    lget(30n),
+    lget(33n),
+    xaObjWasmSimd(177n),
+    i32(bias),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(174n),
+    lset(27n),
+    lget(31n),
+    lget(32n),
+    xaObjWasmSimd(174n),
+    i32(bias),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(174n),
+    lset(28n),
+    lget(31n),
+    lget(32n),
+    xaObjWasmSimd(177n),
+    i32(bias),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(174n),
+    lset(29n),
+    xaR5wDot4(36n, xaR5wP16(-11363n, 9633n), 37n, xaR5wP16(-6436n, 2260n)),
+    lset(30n),
+    xaR5wDot4(36n, xaR5wP16(9633n, 2261n), 37n, xaR5wP16(-11362n, 6437n)),
+    lset(31n),
+    xaR5wDot4(36n, xaR5wP16(-6436n, -11362n), 37n, xaR5wP16(-2259n, 9633n)),
+    lset(32n),
+    xaR5wDot4(36n, xaR5wP16(2260n, 6437n), 37n, xaR5wP16(9633n, 11363n)),
+    lset(33n)
+  );
+  return xaR5wIdctSt(hiP, shift, 7n, 26n, 177n, 33n, xaR5wIdctSt(hiP, shift, 6n, 28n, 177n, 32n, xaR5wIdctSt(hiP, shift, 5n, 29n, 177n, 31n, xaR5wIdctSt(hiP, shift, 4n, 27n, 177n, 30n, xaR5wIdctSt(hiP, shift, 3n, 27n, 174n, 30n, xaR5wIdctSt(hiP, shift, 2n, 29n, 174n, 31n, xaR5wIdctSt(hiP, shift, 1n, 28n, 174n, 32n, xaR5wIdctSt(hiP, shift, 0n, 26n, 174n, 33n, a0))))))));
+}
+
+/** Load 8 i64 coefficients of row `r` from `[cp + r*64]`, OR (cv+1024) into local 8, pack 8 i16s into local (10+r). */
+// local
+function xaR5wIdctLdRow(r: unknown, c: unknown, acc: unknown): unknown {
+  if ((c >= 8n)) {
+    return acc;
+  } else {
+    return xaR5wIdctLdRow(r, al_wrap((c + 1n)), xaBeWasmAsm(
+      acc,
+      lget(6n),
+      mem(41n, 3n, al_wrap((al_wrap((al_wrap((r * 8n)) + c)) * 8n))),
+      ltee(9n),
+      i64(1024n),
+      op(124n),
+      lget(8n),
+      op(132n),
+      lset(8n),
+      lget(9n),
+      op(167n),
+      xaObjWasmSimdBytes(26n, [c])
+    ));
+  }
+}
+
+/** Load all 8 rows of i64 coefficients into v128 locals 10..17 with single-pass [-1024, 1023] range accumulator. */
+// local
+function xaR5wIdctLdAll(r: unknown, acc: unknown): unknown {
+  if ((r >= 8n)) {
+    return acc;
+  } else {
+    return xaR5wIdctLdAll(al_wrap((r + 1n)), xaBeWasmAsm(xaR5wIdctLdRow(r, 0n, xaBeWasmAsm(acc, i32(0n), xaObjWasmSimd(17n))), lset((10n + r))));
+  }
+}
+
+/** Store 8 rows of 8 clamped u8 pixels from v128 locals 10..17 into [dp + r * stride_b]. */
+// local
+function xaR5wIdctStAll(r: unknown, acc: unknown): unknown {
+  if ((r >= 8n)) {
+    return acc;
+  } else {
+    return xaR5wIdctStAll(al_wrap((r + 1n)), xaBeWasmAsm(
+      acc,
+      lget(4n),
+      lget((10n + r)),
+      i32(128n),
+      xaObjWasmSimd(16n),
+      xaObjWasmSimd(142n),
+      ltee(18n),
+      lget(18n),
+      xaObjWasmSimd(102n),
+      xaR5wVstLane(91n, 0n, 0n),
+      lget(4n),
+      lget(5n),
+      op(106n),
+      lset(4n)
+    ));
+  }
+}
+
+/** Emit SIMD128 `rt_r5_idct8x8_hw(dp, stride4, cp, mode) -> 1` (returns 0 if any |c| > 1023). */
+// local
+function xaR5wIdct8x8Rec(): unknown {
+  const body = xaBeWasmAsm(
+    null,
+    xaR5wWrap(0n, 4n),
+    xaR5wWrap(1n, 5n),
+    xaR5wWrap(2n, 6n),
+    lget(5n),
+    i32(2n),
+    op(116n),
+    lset(5n),
+    i64(0n),
+    lset(8n),
+    xaR5wIdctLdAll(0n),
+    lget(8n),
+    i64(-2048n),
+    op(131n),
+    op(80n),
+    if_(126n),
+    xaR5wIdctHalf(null, 1024n, 11n),
+    xaR5wIdctHalf(true, 1024n, 11n),
+    xaR5wTr8x8I16(10n, 18n),
+    xaR5wIdctHalf(null, 131072n, 18n),
+    xaR5wIdctHalf(true, 131072n, 18n),
+    xaR5wTr8x8I16(10n, 18n),
+    xaR5wIdctStAll(0n),
+    i64(1n),
+    else_(),
+    i64(0n),
+    end()
+  );
+  return [
+    "rt_r5_idct8x8_hw",
+    xaR5wRep(4n, 126n, null),
+    [126n],
+    xaR5wRep(4n, 127n, xaR5wRep(2n, 126n, xaR5wRep(28n, 123n, null))),
+    body
+  ];
+}
+
+/** Store one FDCT 4-col half output lane k: hi-p=nil stores to t_k (26+k), hi-p=t narrows (t_k, hi_k) to r_k (18+k). */
+// local
+function xaR5wFdctSt(hiP: unknown, k: unknown, a: unknown): unknown {
+  if (al_truthy(hiP)) {
+    return xaBeWasmAsm(a, lset(42n), lget((26n + k)), lget(42n), xaObjWasmSimd(133n), lset((18n + k)));
+  } else {
+    return xaBeWasmAsm(a, lset((26n + k)));
+  }
+}
+
+/**
+ * Emit one 4-col FDCT half on v128 locals 18..25 (hi-p=nil -> t0..t7 at 26..33; hi-p=t -> narrow into 18..25).
+ * Scratch: b0..b3 at 34..37 (t10,t13,t11,t12 / t4..t7), p0..p3 at 38..41.
+ */
+// local
+function xaR5wFdctHalf(hiP: unknown, p2: unknown, acc: unknown): unknown {
+  const shf = (
+    al_truthy(hiP)
+      ? [8n, 9n, 24n, 25n, 10n, 11n, 26n, 27n, 12n, 13n, 28n, 29n, 14n, 15n, 30n, 31n]
+      : [0n, 1n, 16n, 17n, 2n, 3n, 18n, 19n, 4n, 5n, 20n, 21n, 6n, 7n, 22n, 23n]
+  );
+  const bias = (al_truthy(p2) ? 16384n : 1024n);
+  const sh = (al_truthy(p2) ? 15n : 11n);
+  const a0 = xaBeWasmAsm(
+    acc,
+    lget(18n),
+    lget(25n),
+    xaObjWasmSimd(142n),
+    lset(34n),
+    lget(19n),
+    lget(24n),
+    xaObjWasmSimd(142n),
+    lset(35n),
+    lget(20n),
+    lget(23n),
+    xaObjWasmSimd(142n),
+    lset(36n),
+    lget(21n),
+    lget(22n),
+    xaObjWasmSimd(142n),
+    lset(37n),
+    lget(18n),
+    lget(25n),
+    xaObjWasmSimd(145n),
+    lset(38n),
+    lget(19n),
+    lget(24n),
+    xaObjWasmSimd(145n),
+    lset(39n),
+    lget(20n),
+    lget(23n),
+    xaObjWasmSimd(145n),
+    lset(40n),
+    lget(21n),
+    lget(22n),
+    xaObjWasmSimd(145n),
+    lset(41n),
+    lget(41n),
+    lget(40n),
+    xaR5wShuf(shf),
+    lset(42n),
+    lget(39n),
+    lget(38n),
+    xaR5wShuf(shf),
+    lset(39n),
+    lget(42n),
+    lset(38n),
+    lget(34n),
+    lget(37n),
+    xaObjWasmSimd(142n),
+    lget(35n),
+    lget(36n),
+    xaObjWasmSimd(142n),
+    xaR5wShuf(shf),
+    lset(40n),
+    lget(35n),
+    lget(36n),
+    xaObjWasmSimd(145n),
+    lget(34n),
+    lget(37n),
+    xaObjWasmSimd(145n),
+    xaR5wShuf(shf),
+    lset(41n)
+  );
+  const a1 = xaR5wFdctSt(hiP, 0n, (
+    al_truthy(p2)
+      ? xaBeWasmAsm(
+        a0,
+        lget(40n),
+        i32(xaR5wP16(1n, 1n)),
+        xaObjWasmSimd(17n),
+        xaObjWasmSimd(186n),
+        i32(2n),
+        xaObjWasmSimd(17n),
+        xaObjWasmSimd(174n),
+        i32(2n),
+        xaObjWasmSimd(172n)
+      )
+      : xaBeWasmAsm(
+        a0,
+        lget(40n),
+        i32(xaR5wP16(1n, 1n)),
+        xaObjWasmSimd(17n),
+        xaObjWasmSimd(186n),
+        i32(2n),
+        xaObjWasmSimd(171n)
+      )
+  ));
+  const a2 = xaR5wFdctSt(hiP, 4n, (
+    al_truthy(p2)
+      ? xaBeWasmAsm(
+        a1,
+        lget(40n),
+        i32(xaR5wP16(1n, -1n)),
+        xaObjWasmSimd(17n),
+        xaObjWasmSimd(186n),
+        i32(2n),
+        xaObjWasmSimd(17n),
+        xaObjWasmSimd(174n),
+        i32(2n),
+        xaObjWasmSimd(172n)
+      )
+      : xaBeWasmAsm(
+        a1,
+        lget(40n),
+        i32(xaR5wP16(1n, -1n)),
+        xaObjWasmSimd(17n),
+        xaObjWasmSimd(186n),
+        i32(2n),
+        xaObjWasmSimd(171n)
+      )
+  ));
+  const a3 = xaR5wFdctSt(hiP, 2n, xaBeWasmAsm(
+    a2,
+    lget(41n),
+    i32(xaR5wP16(4433n, 10703n)),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(186n),
+    i32(bias),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(174n),
+    i32(sh),
+    xaObjWasmSimd(172n)
+  ));
+  const a4 = xaR5wFdctSt(hiP, 6n, xaBeWasmAsm(
+    a3,
+    lget(41n),
+    i32(xaR5wP16(-10704n, 4433n)),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(186n),
+    i32(bias),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(174n),
+    i32(sh),
+    xaObjWasmSimd(172n)
+  ));
+  const a5 = xaR5wFdctSt(hiP, 7n, xaBeWasmAsm(
+    a4,
+    xaR5wDot4(38n, xaR5wP16(-11363n, 9633n), 39n, xaR5wP16(-6436n, 2260n)),
+    i32(bias),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(174n),
+    i32(sh),
+    xaObjWasmSimd(172n)
+  ));
+  const a6 = xaR5wFdctSt(hiP, 5n, xaBeWasmAsm(
+    a5,
+    xaR5wDot4(38n, xaR5wP16(9633n, 2261n), 39n, xaR5wP16(-11362n, 6437n)),
+    i32(bias),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(174n),
+    i32(sh),
+    xaObjWasmSimd(172n)
+  ));
+  const a7 = xaR5wFdctSt(hiP, 3n, xaBeWasmAsm(
+    a6,
+    xaR5wDot4(38n, xaR5wP16(-6436n, -11362n), 39n, xaR5wP16(-2259n, 9633n)),
+    i32(bias),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(174n),
+    i32(sh),
+    xaObjWasmSimd(172n)
+  ));
+  return xaR5wFdctSt(hiP, 1n, xaBeWasmAsm(
+    a7,
+    xaR5wDot4(38n, xaR5wP16(2260n, 6437n), 39n, xaR5wP16(9633n, 11363n)),
+    i32(bias),
+    xaObjWasmSimd(17n),
+    xaObjWasmSimd(174n),
+    i32(sh),
+    xaObjWasmSimd(172n)
+  ));
+}
+
+/** Load 8 rows of 8 u8s - 128 from [sp + r*stride] into v128 locals 18..25. */
+// local
+function xaR5wFdctLdAll(r: unknown, acc: unknown): unknown {
+  if ((r >= 8n)) {
+    return acc;
+  } else {
+    return xaR5wFdctLdAll(al_wrap((r + 1n)), xaBeWasmAsm(
+      acc,
+      lget(8n),
+      xaR5wVld64z(0n),
+      xaObjWasmSimd(137n),
+      i32(128n),
+      xaObjWasmSimd(16n),
+      xaObjWasmSimd(145n),
+      lset((18n + r)),
+      lget(8n),
+      lget(9n),
+      op(106n),
+      lset(8n)
+    ));
+  }
+}
+
+/**
+ * Quantize + zigzag scatter 8 lanes (c=0..7) of current row `v42` at row index `local 12`.
+ * Uses divide-free 24-bit reciprocal table at `local 11` (`rtab`); updates `local 13` (`lnz`).
+ */
+// local
+function xaR5wFdctQuantCols(c: unknown, acc: unknown): unknown {
+  if ((c >= 8n)) {
+    return acc;
+  } else {
+    return xaR5wFdctQuantCols(al_wrap((c + 1n)), xaBeWasmAsm(
+      acc,
+      lget(42n),
+      xaObjWasmSimdBytes(24n, [c]),
+      ltee(14n),
+      i32(31n),
+      op(117n),
+      ltee(16n),
+      lget(14n),
+      op(115n),
+      lget(16n),
+      op(107n),
+      lset(14n),
+      lget(10n),
+      lget(12n),
+      i32(3n),
+      op(116n),
+      i32(c),
+      op(106n),
+      i32(3n),
+      op(116n),
+      op(106n),
+      mem(40n, 2n, 0n),
+      lset(15n),
+      lget(14n),
+      lget(15n),
+      i32(2n),
+      op(116n),
+      op(106n),
+      i32(3n),
+      op(118n),
+      op(173n),
+      lget(11n),
+      lget(15n),
+      i32(2n),
+      op(116n),
+      op(106n),
+      mem(53n, 2n, 0n),
+      op(126n),
+      i64(24n),
+      op(136n),
+      lset(17n),
+      lget(16n),
+      if_(64n),
+      i64(0n),
+      lget(17n),
+      op(125n),
+      lset(17n),
+      end(),
+      lget(12n),
+      i32(c),
+      op(106n),
+      ltee(15n),
+      i32(7n),
+      op(76n),
+      if_(127n),
+      lget(15n),
+      lget(15n),
+      i32(1n),
+      op(106n),
+      op(108n),
+      i32(1n),
+      op(118n),
+      lget(15n),
+      i32(1n),
+      op(113n),
+      if_(127n),
+      lget(12n),
+      else_(),
+      i32(c),
+      end(),
+      op(106n),
+      else_(),
+      i32(14n),
+      lget(15n),
+      op(107n),
+      lset(14n),
+      i32(64n),
+      lget(14n),
+      i32(1n),
+      op(106n),
+      lget(14n),
+      i32(2n),
+      op(106n),
+      op(108n),
+      i32(1n),
+      op(118n),
+      op(107n),
+      lget(15n),
+      i32(1n),
+      op(113n),
+      if_(127n),
+      lget(12n),
+      else_(),
+      i32(c),
+      end(),
+      lget(15n),
+      i32(7n),
+      op(107n),
+      op(107n),
+      op(106n),
+      end(),
+      lset(14n),
+      lget(7n),
+      lget(14n),
+      i32(3n),
+      op(116n),
+      op(106n),
+      lget(17n),
+      mem(55n, 3n, 0n),
+      lget(17n),
+      i64(0n),
+      op(82n),
+      lget(14n),
+      lget(13n),
+      op(74n),
+      op(113n),
+      if_(64n),
+      lget(14n),
+      lset(13n),
+      end()
+    ));
+  }
+}
+
+/** Emit SIMD128 `rt_r5_fdct8x8_hw(wsp, coff, sp, stride, qp, rtab) -> 1`. */
+// local
+function xaR5wFdct8x8Rec(): unknown {
+  const body = xaBeWasmAsm(
+    null,
+    xaR5wWrap(0n, 6n),
+    xaR5wWrap(1n, 7n),
+    xaR5wWrap(2n, 8n),
+    xaR5wWrap(3n, 9n),
+    xaR5wWrap(4n, 10n),
+    xaR5wWrap(5n, 11n),
+    lget(6n),
+    lget(7n),
+    i32(3n),
+    op(116n),
+    op(106n),
+    lset(7n),
+    xaR5wFdctLdAll(0n),
+    xaR5wTr8x8I16(18n, 26n),
+    xaR5wFdctHalf(null, null),
+    xaR5wFdctHalf(true, null),
+    xaR5wTr8x8I16(18n, 26n),
+    xaR5wFdctHalf(null, true),
+    xaR5wFdctHalf(true, true),
+    i32(0n),
+    lset(12n),
+    i32(0n),
+    lset(13n),
+    xaObjWasmLoop(64n),
+    lget(12n),
+    op(69n),
+    if_(123n),
+    lget(18n),
+    else_(),
+    lget(12n),
+    i32(1n),
+    op(70n),
+    if_(123n),
+    lget(19n),
+    else_(),
+    lget(12n),
+    i32(2n),
+    op(70n),
+    if_(123n),
+    lget(20n),
+    else_(),
+    lget(12n),
+    i32(3n),
+    op(70n),
+    if_(123n),
+    lget(21n),
+    else_(),
+    lget(12n),
+    i32(4n),
+    op(70n),
+    if_(123n),
+    lget(22n),
+    else_(),
+    lget(12n),
+    i32(5n),
+    op(70n),
+    if_(123n),
+    lget(23n),
+    else_(),
+    lget(12n),
+    i32(6n),
+    op(70n),
+    if_(123n),
+    lget(24n),
+    else_(),
+    lget(25n),
+    end(),
+    end(),
+    end(),
+    end(),
+    end(),
+    end(),
+    end(),
+    lset(42n),
+    xaR5wFdctQuantCols(0n),
+    lget(12n),
+    i32(1n),
+    op(106n),
+    ltee(12n),
+    i32(8n),
+    op(72n),
+    xaObjWasmBrIf(0n),
+    end(),
+    lget(6n),
+    lget(13n),
+    op(173n),
+    mem(55n, 3n, 0n),
+    i64(1n)
+  );
+  return [
+    "rt_r5_fdct8x8_hw",
+    xaR5wRep(6n, 126n, null),
+    [126n],
+    xaR5wRep(11n, 127n, xaR5wRep(1n, 126n, xaR5wRep(25n, 123n, null))),
+    body
+  ];
+}
+
+/** Push unsigned byte |a - b| of two v128 locals onto Wasm stack. */
+// local
+function xaR5wLpfAdiff(a: unknown, b: unknown, acc: unknown): unknown {
+  return xaBeWasmAsm(
+    acc,
+    lget(a),
+    lget(b),
+    xaObjWasmSimd(115n),
+    lget(b),
+    lget(a),
+    xaObjWasmSimd(115n),
+    xaObjWasmSimd(80n)
+  );
+}
+
+/** Apply signed saturating delta dloc to u8 v128 local rloc via XOR 0x80 (local 29): add-p -> add_sat_s else sub_sat_s. */
+// local
+function xaR5wLpfApply(rloc: unknown, dloc: unknown, addP: unknown, acc: unknown): unknown {
+  return xaBeWasmAsm(
+    acc,
+    lget(rloc),
+    lget(29n),
+    xaObjWasmSimd(81n),
+    lget(dloc),
+    xaObjWasmSimd((al_truthy(addP) ? 111n : 114n)),
+    lget(29n),
+    xaObjWasmSimd(81n),
+    lset(rloc)
+  );
+}
+
+/** Compute MB delta (a_nh_lo/hi in 30/31, 63 in 32) * fac + 63 >> 7 -> narrow_s into local 27. */
+// local
+function xaR5wLpfMbDelta(fac: unknown, acc: unknown): unknown {
+  return xaBeWasmAsm(
+    acc,
+    lget(30n),
+    i32(fac),
+    xaObjWasmSimd(16n),
+    xaObjWasmSimd(149n),
+    lget(32n),
+    xaObjWasmSimd(142n),
+    i32(7n),
+    xaObjWasmSimd(140n),
+    lget(31n),
+    i32(fac),
+    xaObjWasmSimd(16n),
+    xaObjWasmSimd(149n),
+    lget(32n),
+    xaObjWasmSimd(142n),
+    i32(7n),
+    xaObjWasmSimd(140n),
+    xaObjWasmSimd(101n),
+    lset(27n)
+  );
+}
+
+/** Emit 8x8 u8 in-register transpose on v128 locals 14..21 (p3..q3) using scratch 22..25. */
+// local
+function xaR5wLpfTr8x8(acc: unknown): unknown {
+  const lo8 = [0n, 16n, 1n, 17n, 2n, 18n, 3n, 19n, 4n, 20n, 5n, 21n, 6n, 22n, 7n, 23n];
+  const lo16 = [0n, 1n, 16n, 17n, 2n, 3n, 18n, 19n, 4n, 5n, 20n, 21n, 6n, 7n, 22n, 23n];
+  const hi16 = [8n, 9n, 24n, 25n, 10n, 11n, 26n, 27n, 12n, 13n, 28n, 29n, 14n, 15n, 30n, 31n];
+  const lo32 = [0n, 1n, 2n, 3n, 16n, 17n, 18n, 19n, 4n, 5n, 6n, 7n, 20n, 21n, 22n, 23n];
+  const hi32 = [8n, 9n, 10n, 11n, 24n, 25n, 26n, 27n, 12n, 13n, 14n, 15n, 28n, 29n, 30n, 31n];
+  const hi64 = [8n, 9n, 10n, 11n, 12n, 13n, 14n, 15n, 8n, 9n, 10n, 11n, 12n, 13n, 14n, 15n];
+  return xaBeWasmAsm(
+    acc,
+    lget(14n),
+    lget(15n),
+    xaR5wShuf(lo8),
+    lset(22n),
+    lget(16n),
+    lget(17n),
+    xaR5wShuf(lo8),
+    lset(23n),
+    lget(18n),
+    lget(19n),
+    xaR5wShuf(lo8),
+    lset(24n),
+    lget(20n),
+    lget(21n),
+    xaR5wShuf(lo8),
+    lset(25n),
+    lget(22n),
+    lget(23n),
+    xaR5wShuf(lo16),
+    lset(14n),
+    lget(22n),
+    lget(23n),
+    xaR5wShuf(hi16),
+    lset(15n),
+    lget(24n),
+    lget(25n),
+    xaR5wShuf(lo16),
+    lset(16n),
+    lget(24n),
+    lget(25n),
+    xaR5wShuf(hi16),
+    lset(17n),
+    lget(14n),
+    lget(16n),
+    xaR5wShuf(lo32),
+    lset(22n),
+    lget(14n),
+    lget(16n),
+    xaR5wShuf(hi32),
+    lset(23n),
+    lget(15n),
+    lget(17n),
+    xaR5wShuf(lo32),
+    lset(24n),
+    lget(15n),
+    lget(17n),
+    xaR5wShuf(hi32),
+    lset(25n),
+    lget(22n),
+    lset(14n),
+    lget(22n),
+    lget(22n),
+    xaR5wShuf(hi64),
+    lset(15n),
+    lget(23n),
+    lset(16n),
+    lget(23n),
+    lget(23n),
+    xaR5wShuf(hi64),
+    lset(17n),
+    lget(24n),
+    lset(18n),
+    lget(24n),
+    lget(24n),
+    xaR5wShuf(hi64),
+    lset(19n),
+    lget(25n),
+    lset(20n),
+    lget(25n),
+    lget(25n),
+    xaR5wShuf(hi64),
+    lset(21n)
+  );
+}
+
+/** Mask upper 8 bytes of v128 local 25 (fmask) when eight-only or when local 7 == 8. */
+// local
+function xaR5wLpfMask8(eightOnly: unknown, acc: unknown): unknown {
+  if (al_truthy(eightOnly)) {
+    return xaBeWasmAsm(
+      acc,
+      lget(25n),
+      xaR5wVconst([255n, 255n, 255n, 255n, 255n, 255n, 255n, 255n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n]),
+      xaObjWasmSimd(78n),
+      lset(25n)
+    );
+  } else {
+    return xaBeWasmAsm(
+      acc,
+      lget(7n),
+      i32(8n),
+      op(70n),
+      if_(64n),
+      lget(25n),
+      xaR5wVconst([255n, 255n, 255n, 255n, 255n, 255n, 255n, 255n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n]),
+      xaObjWasmSimd(78n),
+      lset(25n),
+      end()
+    );
+  }
+}
+
+/** Emit v128.load64_zero when ld64-p else v128.load. */
+// local
+function xaR5wVldSel(ld64P: unknown, acc: unknown): unknown {
+  if (al_truthy(ld64P)) {
+    return xaR5wVld64z(0n, acc);
+  } else {
+    return xaR5wVld(0n, acc);
+  }
+}
+
+/** Emit v128.store64_lane 0 when st64-p else v128.store. */
+// local
+function xaR5wVstSel(st64P: unknown, acc: unknown): unknown {
+  if (al_truthy(st64P)) {
+    return xaR5wVstLane(91n, 0n, 0n, acc);
+  } else {
+    return xaR5wVst(0n, acc);
+  }
+}
+
+/**
+ * Core SIMD128 VP8 normal filter on v128 locals 14..21 (p3..q3).
+ * Inputs: i32 locals 7=cnt, 8=thresh2, 9=lim, 10=hev, 11=is_mb.
+ * Sets i32 local 12 = any_filtered (0/1), local 13 = nonhev_any (0/1).
+ */
+// local
+function xaR5wLpfCore(eightOnly: unknown, acc: unknown): unknown {
+  return xaBeWasmAsm(
+    acc,
+    i32(0n),
+    xaObjWasmSimd(17n),
+    lset(28n),
+    i32(128n),
+    xaObjWasmSimd(15n),
+    lset(29n),
+    xaR5wLpfAdiff(16n, 17n),
+    xaR5wLpfAdiff(18n, 19n),
+    xaObjWasmSimd(121n),
+    ltee(22n),
+    lget(10n),
+    xaObjWasmSimd(15n),
+    xaObjWasmSimd(115n),
+    lget(28n),
+    xaObjWasmSimd(35n),
+    xaObjWasmSimd(77n),
+    lset(24n),
+    lget(22n),
+    xaR5wLpfAdiff(15n, 16n),
+    xaObjWasmSimd(121n),
+    xaR5wLpfAdiff(19n, 20n),
+    xaObjWasmSimd(121n),
+    xaR5wLpfAdiff(14n, 15n),
+    xaObjWasmSimd(121n),
+    xaR5wLpfAdiff(20n, 21n),
+    xaObjWasmSimd(121n),
+    lget(9n),
+    xaObjWasmSimd(15n),
+    xaObjWasmSimd(115n),
+    lget(28n),
+    xaObjWasmSimd(35n),
+    lset(25n),
+    xaR5wLpfAdiff(17n, 18n),
+    lset(22n),
+    xaR5wLpfAdiff(16n, 19n),
+    lset(23n),
+    lget(8n),
+    i32(1n),
+    op(106n),
+    xaObjWasmSimd(16n),
+    ltee(26n),
+    lget(22n),
+    xaObjWasmSimd(137n),
+    i32(2n),
+    xaObjWasmSimd(139n),
+    lget(23n),
+    xaObjWasmSimd(137n),
+    xaObjWasmSimd(142n),
+    xaObjWasmSimd(49n),
+    lget(26n),
+    lget(22n),
+    xaObjWasmSimd(138n),
+    i32(2n),
+    xaObjWasmSimd(139n),
+    lget(23n),
+    xaObjWasmSimd(138n),
+    xaObjWasmSimd(142n),
+    xaObjWasmSimd(49n),
+    xaObjWasmSimd(101n),
+    lget(25n),
+    xaObjWasmSimd(78n),
+    lset(25n),
+    xaR5wLpfMask8(eightOnly),
+    lget(25n),
+    xaObjWasmSimd(83n),
+    ltee(12n),
+    if_(64n),
+    lget(25n),
+    lget(24n),
+    xaObjWasmSimd(79n),
+    ltee(26n),
+    xaObjWasmSimd(83n),
+    lset(13n),
+    lget(18n),
+    xaObjWasmSimd(137n),
+    lget(17n),
+    xaObjWasmSimd(137n),
+    xaObjWasmSimd(145n),
+    i32(3n),
+    xaObjWasmSimd(16n),
+    xaObjWasmSimd(149n),
+    lset(30n),
+    lget(18n),
+    xaObjWasmSimd(138n),
+    lget(17n),
+    xaObjWasmSimd(138n),
+    xaObjWasmSimd(145n),
+    i32(3n),
+    xaObjWasmSimd(16n),
+    xaObjWasmSimd(149n),
+    lset(31n),
+    lget(16n),
+    lget(29n),
+    xaObjWasmSimd(81n),
+    lget(19n),
+    lget(29n),
+    xaObjWasmSimd(81n),
+    xaObjWasmSimd(114n),
+    lset(27n),
+    lget(30n),
+    lget(27n),
+    xaObjWasmSimd(135n),
+    xaObjWasmSimd(142n),
+    lget(31n),
+    lget(27n),
+    xaObjWasmSimd(136n),
+    xaObjWasmSimd(142n),
+    xaObjWasmSimd(101n),
+    lget(25n),
+    xaObjWasmSimd(78n),
+    ltee(27n),
+    i32(4n),
+    xaObjWasmSimd(15n),
+    xaObjWasmSimd(111n),
+    i32(3n),
+    xaObjWasmSimd(108n),
+    lset(22n),
+    lget(27n),
+    i32(3n),
+    xaObjWasmSimd(15n),
+    xaObjWasmSimd(111n),
+    i32(3n),
+    xaObjWasmSimd(108n),
+    lset(23n),
+    lget(11n),
+    if_(64n),
+    lget(27n),
+    lget(24n),
+    xaObjWasmSimd(79n),
+    ltee(27n),
+    xaObjWasmSimd(135n),
+    lset(30n),
+    lget(27n),
+    xaObjWasmSimd(136n),
+    lset(31n),
+    i32(63n),
+    xaObjWasmSimd(16n),
+    lset(32n),
+    xaR5wLpfMbDelta(27n),
+    lget(23n),
+    lget(27n),
+    lget(24n),
+    xaObjWasmSimd(82n),
+    lset(33n),
+    xaR5wLpfApply(17n, 33n, true),
+    lget(22n),
+    lget(27n),
+    lget(24n),
+    xaObjWasmSimd(82n),
+    lset(33n),
+    xaR5wLpfApply(18n, 33n, null),
+    lget(13n),
+    if_(64n),
+    xaR5wLpfMbDelta(18n),
+    xaR5wLpfApply(16n, 27n, true),
+    xaR5wLpfApply(19n, 27n, null),
+    xaR5wLpfMbDelta(9n),
+    xaR5wLpfApply(15n, 27n, true),
+    xaR5wLpfApply(20n, 27n, null),
+    end(),
+    else_(),
+    lget(30n),
+    lget(31n),
+    xaObjWasmSimd(101n),
+    lget(26n),
+    xaObjWasmSimd(78n),
+    ltee(27n),
+    i32(4n),
+    xaObjWasmSimd(15n),
+    xaObjWasmSimd(111n),
+    i32(3n),
+    xaObjWasmSimd(108n),
+    lset(32n),
+    lget(27n),
+    i32(3n),
+    xaObjWasmSimd(15n),
+    xaObjWasmSimd(111n),
+    i32(3n),
+    xaObjWasmSimd(108n),
+    lset(33n),
+    lget(23n),
+    lget(33n),
+    lget(24n),
+    xaObjWasmSimd(82n),
+    lset(27n),
+    xaR5wLpfApply(17n, 27n, true),
+    lget(22n),
+    lget(32n),
+    lget(24n),
+    xaObjWasmSimd(82n),
+    lset(27n),
+    xaR5wLpfApply(18n, 27n, null),
+    lget(13n),
+    if_(64n),
+    lget(32n),
+    xaObjWasmSimd(135n),
+    i32(1n),
+    xaObjWasmSimd(16n),
+    xaObjWasmSimd(142n),
+    i32(1n),
+    xaObjWasmSimd(140n),
+    lget(32n),
+    xaObjWasmSimd(136n),
+    i32(1n),
+    xaObjWasmSimd(16n),
+    xaObjWasmSimd(142n),
+    i32(1n),
+    xaObjWasmSimd(140n),
+    xaObjWasmSimd(101n),
+    lset(27n),
+    xaR5wLpfApply(16n, 27n, true),
+    xaR5wLpfApply(19n, 27n, null),
+    end(),
+    end(),
+    end()
+  );
+}
+
+/** Load 8 rows of 16B (or 8B when ld64-p) at [ptr=local 4] advancing by stride (local 6) into v128 locals 14..21. */
+// local
+function xaR5wLpfLd8(r: unknown, ld64P: unknown, acc: unknown): unknown {
+  if ((r >= 8n)) {
+    return acc;
+  } else {
+    return xaR5wLpfLd8(al_wrap((r + 1n)), ld64P, xaBeWasmAsm(
+      acc,
+      lget(4n),
+      xaR5wVldSel(ld64P),
+      lset((14n + r)),
+      lget(4n),
+      lget(6n),
+      op(106n),
+      lset(4n)
+    ));
+  }
+}
+
+/** Store 8 transposed V-chunk rows from v128 locals 14..21 into [local 4 + r*stride]: kind 0=2B, 1=4B, 2=6B. */
+// local
+function xaR5wLpfVst8(r: unknown, kind: unknown, acc: unknown): unknown {
+  if ((r >= 8n)) {
+    return acc;
+  } else {
+    return xaR5wLpfVst8(al_wrap((r + 1n)), kind, ((kind === 0n) ? xaBeWasmAsm(
+      acc,
+      lget(4n),
+      i32(1n),
+      op(107n),
+      lget((14n + r)),
+      xaObjWasmSimdBytes(29n, [0n]),
+      i64(24n),
+      op(136n),
+      op(167n),
+      mem(59n, 0n, 0n),
+      lget(4n),
+      lget(6n),
+      op(106n),
+      lset(4n)
+    ) : ((kind === 1n) ? xaBeWasmAsm(
+      acc,
+      lget(4n),
+      i32(2n),
+      op(107n),
+      lget((14n + r)),
+      xaObjWasmSimdBytes(29n, [0n]),
+      i64(16n),
+      op(136n),
+      op(167n),
+      mem(54n, 0n, 0n),
+      lget(4n),
+      lget(6n),
+      op(106n),
+      lset(4n)
+    ) : xaBeWasmAsm(
+      acc,
+      lget(4n),
+      i32(3n),
+      op(107n),
+      lget((14n + r)),
+      xaObjWasmSimdBytes(29n, [0n]),
+      i64(8n),
+      op(136n),
+      op(167n),
+      mem(54n, 0n, 0n),
+      lget(4n),
+      i32(1n),
+      op(106n),
+      lget((14n + r)),
+      xaObjWasmSimdBytes(29n, [0n]),
+      i64(40n),
+      op(136n),
+      op(167n),
+      mem(59n, 0n, 0n),
+      lget(4n),
+      lget(6n),
+      op(106n),
+      lset(4n)
+    ))));
+  }
+}
+
+/** Store one H-16 or H-8 LPF row v into [local 4]. */
+// local
+function xaR5wLpfHst1(st64P: unknown, v: unknown, acc: unknown): unknown {
+  return xaBeWasmAsm(acc, lget(4n), lget(v), xaR5wVstSel(st64P));
+}
+
+/** Emit H-16 or H-8 store (st64-p=nil -> v128.store; st64-p=t -> v128.store64_lane 0) for p2..q2 respecting HEV/inner. */
+// local
+function xaR5wLpfHst(st64P: unknown, acc: unknown): unknown {
+  return xaBeWasmAsm(
+    acc,
+    lget(5n),
+    lget(6n),
+    i32(3n),
+    op(108n),
+    op(107n),
+    lset(4n),
+    lget(13n),
+    if_(64n),
+    lget(11n),
+    if_(64n),
+    xaR5wLpfHst1(st64P, 15n),
+    end(),
+    lget(4n),
+    lget(6n),
+    op(106n),
+    lset(4n),
+    xaR5wLpfHst1(st64P, 16n),
+    lget(4n),
+    lget(6n),
+    op(106n),
+    lset(4n),
+    xaR5wLpfHst1(st64P, 17n),
+    lget(4n),
+    lget(6n),
+    op(106n),
+    lset(4n),
+    xaR5wLpfHst1(st64P, 18n),
+    lget(4n),
+    lget(6n),
+    op(106n),
+    lset(4n),
+    xaR5wLpfHst1(st64P, 19n),
+    lget(4n),
+    lget(6n),
+    op(106n),
+    lset(4n),
+    lget(11n),
+    if_(64n),
+    xaR5wLpfHst1(st64P, 20n),
+    end(),
+    else_(),
+    lget(4n),
+    lget(6n),
+    i32(2n),
+    op(108n),
+    op(106n),
+    lset(4n),
+    xaR5wLpfHst1(st64P, 17n),
+    lget(4n),
+    lget(6n),
+    op(106n),
+    lset(4n),
+    xaR5wLpfHst1(st64P, 18n),
+    end()
+  );
+}
+
+/** Emit SIMD128 `rt_r5_vp8_lpf_hw(mcm, dp, stride, blh) -> cnt` (full H-16/H-8/V-16/V-8 MB & inner). */
+// local
+function xaR5wVp8LpfRec(): unknown {
+  const body = xaBeWasmAsm(
+    null,
+    xaR5wWrap(0n, 4n),
+    xaR5wWrap(1n, 5n),
+    xaR5wWrap(2n, 6n),
+    xaR5wWrap(3n, 8n),
+    lget(4n),
+    i32(4n),
+    op(118n),
+    i32(255n),
+    op(113n),
+    lset(7n),
+    lget(4n),
+    i32(15n),
+    op(113n),
+    ltee(4n),
+    i32(2n),
+    op(72n),
+    lset(11n),
+    lget(8n),
+    i32(255n),
+    op(113n),
+    lset(10n),
+    lget(8n),
+    i32(8n),
+    op(118n),
+    i32(255n),
+    op(113n),
+    lset(9n),
+    lget(8n),
+    i32(16n),
+    op(118n),
+    i32(255n),
+    op(113n),
+    i32(1n),
+    op(116n),
+    i32(1n),
+    op(106n),
+    lset(8n),
+    lget(4n),
+    i32(1n),
+    op(113n),
+    op(69n),
+    if_(64n),
+    lget(5n),
+    lget(6n),
+    i32(2n),
+    op(116n),
+    op(107n),
+    lset(4n),
+    lget(7n),
+    i32(16n),
+    op(70n),
+    if_(64n),
+    xaR5wLpfLd8(0n, null),
+    else_(),
+    xaR5wLpfLd8(0n, true),
+    end(),
+    xaR5wLpfCore(null),
+    lget(12n),
+    if_(64n),
+    lget(7n),
+    i32(16n),
+    op(70n),
+    if_(64n),
+    xaR5wLpfHst(null),
+    else_(),
+    xaR5wLpfHst(true),
+    end(),
+    end(),
+    else_(),
+    lget(7n),
+    i32(3n),
+    op(118n),
+    op(173n),
+    lset(0n),
+    xaObjWasmLoop(64n),
+    lget(5n),
+    i32(4n),
+    op(107n),
+    lset(4n),
+    xaR5wLpfLd8(0n, true),
+    xaR5wLpfTr8x8(),
+    xaR5wLpfCore(true),
+    lget(12n),
+    if_(64n),
+    xaR5wLpfTr8x8(),
+    lget(5n),
+    lset(4n),
+    lget(13n),
+    if_(64n),
+    lget(11n),
+    if_(64n),
+    xaR5wLpfVst8(0n, 2n),
+    else_(),
+    xaR5wLpfVst8(0n, 1n),
+    end(),
+    else_(),
+    xaR5wLpfVst8(0n, 0n),
+    end(),
+    end(),
+    lget(5n),
+    lget(6n),
+    i32(3n),
+    op(116n),
+    op(106n),
+    lset(5n),
+    lget(0n),
+    i64(1n),
+    op(125n),
+    ltee(0n),
+    i64(0n),
+    op(82n),
+    xaObjWasmBrIf(0n),
+    end(),
+    end(),
+    lget(7n),
+    op(173n)
+  );
+  return [
+    "rt_r5_vp8_lpf_hw",
+    xaR5wRep(4n, 126n, null),
+    [126n],
+    xaR5wRep(10n, 127n, xaR5wRep(20n, 123n, null)),
+    body
+  ];
+}
+
+/** Dispatch Wasm32 SIMD128 R5 media leaf routines by name (never called when --wasm-no-simd is active). */
+export function xaBeWasmR5MediaLeafRec(nm: unknown): unknown {
+  if (al_equal(nm, "rt_r5_png_unfilter_hw")) {
+    return xaR5wPngUnfilterRec();
+  } else if (al_equal(nm, "rt_r5_vp8l_xform_hw")) {
+    return xaR5wVp8lXformRec();
+  } else if (al_equal(nm, "rt_r5_idct8x8_hw")) {
+    return xaR5wIdct8x8Rec();
+  } else if (al_equal(nm, "rt_r5_fdct8x8_hw")) {
+    return xaR5wFdct8x8Rec();
+  } else if (al_equal(nm, "rt_r5_vp8_lpf_hw")) {
+    return xaR5wVp8LpfRec();
+  } else {
+    return null;
+  }
+}
+

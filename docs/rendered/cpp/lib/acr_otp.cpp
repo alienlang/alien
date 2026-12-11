@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 56 fns, 14 structs | 46 effectful]
-// effects: spawn=7
+// [Alien pure view (cpp) | 65 fns, 14 structs | 52 effectful]
+// effects: spawn=8
 
 #include <any>
 #include <cstddef>
@@ -260,6 +260,12 @@ template <typename A, typename B> inline auto al_div(const A& a, const B& b) {
     return (r != 0 && ((x < 0) != (y < 0))) ? (q - 1) : q;
   } else { (void)a; (void)b; return AlVal{}; }
 }
+template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
+  } else { return al_div(a, b); }
+}
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -310,8 +316,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -383,6 +388,20 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename T> inline std::string al_str(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::string>) return x;
+  else if constexpr (std::is_array_v<std::remove_reference_t<T>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<T>>>, char>) return std::string(x);
+  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return x ? std::string(x) : std::string{};
+  else if constexpr (std::is_same_v<D, std::string_view>) return std::string(x);
+  else if constexpr (std::is_same_v<D, bool>) return x ? "t" : "nil";
+  else if constexpr (std::is_integral_v<D>) return std::to_string(static_cast<int64_t>(x));
+  else if constexpr (std::is_floating_point_v<D>) return std::to_string(static_cast<double>(x));
+  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) return x.name;
+  else if constexpr (std::is_same_v<D, AlVal>) return x.is_int() ? std::to_string(x.iv) : (x.is_f64() ? std::to_string(x.fv) : (x.kind == AlVal::Kind::Bool ? std::string("t") : (x.is_null() ? std::string("nil") : x.sv)));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_str(*x) : std::string("nil");
+  else { (void)x; return {}; }
+}
 template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
   using D = std::decay_t<C>;
   const int64_t raw = al_int(idx);
@@ -413,12 +432,22 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
   else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return c ? static_cast<int64_t>(std::string_view(c).size()) : 0;
   else { (void)c; return 0; }
+}
+template <typename... Args> inline std::string al_cat(const Args&... args) {
+  std::string out;
+  (out.append(al_str(args)), ...);
+  return out;
 }
 template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
   using DM = std::decay_t<M>;
@@ -519,6 +548,7 @@ namespace acr_otp {
 // export: genmsg, genreply, gen-start, gen-call, gen-cast, gen-stop, dynsupcmd, dynsupreply, dyn-sup-start, dyn-sup-start-child, dyn-sup-terminate-child, dyn-sup-which-children, dyn-sup-stop, taskpoolcmd, taskpoolreply, tpworkercmd, tpdone, task-pool-start, task-pool-start-opts, task-pool-submit, task-pool-stop, pubsubcmd, pubsubreply, pubsubsubmsg, psevent, psctrl, pubsub-start, pubsub-subscribe, pubsub-unsubscribe, pubsub-publish, pubsub-stop, acr-otp-self-check
 
 // namespace sup = acr_supervisor  (import acr_supervisor)
+// namespace ref = acr_ref  (import acr_ref)
 
 /// Reply messages sent by a gen-server (or a call proxy) back to a synchronous caller.
 template <typename R = AlVal>
@@ -797,11 +827,48 @@ using PubSubCmd = std::variant<PsSubscribe<Q>, PsUnsubscribe<Q>, PsPublish<Q>, P
   }
 }
 
+/// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+// local
+// effects: !actors
+template <typename M = AlVal>
+[[nodiscard]] bool _x_acr_rt_pid_alive(AlPid<M> p) {
+  [[maybe_unused]] const auto _s = al_self();
+  if (al_eq(p, _s)) {
+    return true;
+  } else {
+    return al_is_pid(p);
+  }
+}
+
 /// Cancel an active remote monitor by reference to avoid stale down messages.
 // local
 // effects: !actors
 [[nodiscard]] bool otp_demonitor(int64_t ref) {
   return _x_acr_rt_demonitor(ref);
+}
+
+/// Allocate a process-wide unique correlation reference (falling back to clock only on stock runtime).
+// local
+// effects: (!io !actors)
+[[nodiscard]] int64_t otp_fresh_ref() {
+  const auto r = ref::acr_make_ref();
+  if (al_is_null(r)) {
+    return al_sys_time_ns();
+  } else {
+    return r;
+  }
+}
+
+/// Clamp a non-negative millisecond duration to 1_000_000_000 ms so ns scaling and grace additions never wrap i64.
+// local
+[[nodiscard]] int64_t otp_clamp_ms(int64_t ms) {
+  if (ms <= int64_t{0}) {
+    return int64_t{0};
+  } else if (ms > int64_t{1000000000}) {
+    return int64_t{1000000000};
+  } else {
+    return ms;
+  }
 }
 
 /// Emit a recv-match blocking forever when neg-expr < 0 or timing out after after-expr with default-expr.
@@ -822,13 +889,13 @@ template <typename S = AlVal, typename Q = AlVal, typename R = AlVal, typename K
 [[nodiscard]] AlSym gen_srv_loop(S state, std::type_identity_t<std::function<std::pair<S, R>(S, Q)>> handle_call, std::type_identity_t<std::function<S(S, K)>> handle_cast) {
   const auto xar_msg = al_recv(); // recv-match
   if (const auto* xar_v = al_get_if<GenCall>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto from = xar_v->reply_to;
     const auto req = xar_v->req;
     const auto result = handle_call(state, req);
     const auto new_state = al_head(result);
     const auto reply = al_tail(result);
-    (void)(al_send(from, GenCallReply{ref, reply}));
+    (void)(al_send(from, GenCallReply{ref_2, reply}));
     return gen_srv_loop(new_state, handle_call, handle_cast);
   }
   if (const auto* xar_v = al_get_if<GenCast>(xar_msg)) {
@@ -837,9 +904,9 @@ template <typename S = AlVal, typename Q = AlVal, typename R = AlVal, typename K
     return gen_srv_loop(new_state, handle_call, handle_cast);
   }
   if (const auto* xar_v = al_get_if<GenStop>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto from = xar_v->reply_to;
-    (void)(al_send(from, GenStopped{ref}));
+    (void)(al_send(from, GenStopped{ref_2}));
     return al_sym("stopped");
   }
   return gen_srv_loop(state, handle_call, handle_cast);
@@ -955,16 +1022,17 @@ template <typename Q = AlVal, typename R = AlVal, typename K = AlVal>
 [[nodiscard]] std::optional<R> gen_call(AlPid<GenMsg<Q, R, K>> srv, Q req, int64_t timeout_ms) {
   (void)(gen_flush_stale());
   const AlPid<GenReply<R>> me = al_self();
-  const auto ref = al_sys_time_ns();
+  const auto ref_2 = otp_fresh_ref();
+  const auto tms = al_if((timeout_ms < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return otp_clamp_ms(timeout_ms); });
   [[maybe_unused]] const auto _p_2 = al_spawn([=]() -> AlVal {
-    return gen_call_proxy(srv, req, ref, me, timeout_ms);
+    return gen_call_proxy(srv, req, ref_2, me, tms);
   }, nullptr);
   return recv_match_opt(
-    timeout_ms,
-    al_fx_add(timeout_ms, int64_t{2000}),
+    tms,
+    al_fx_add(tms, int64_t{2000}),
     nullptr,
-    (GenCallReply{r2, reply})(al_sym(":when"), (r2 == ref), reply),
-    GenCallFailed{r2}(al_sym(":when"), (r2 == ref), nullptr)
+    (GenCallReply{r2, reply})(al_sym(":when"), (r2 == ref_2), reply),
+    GenCallFailed{r2}(al_sym(":when"), (r2 == ref_2), nullptr)
   );
 }
 
@@ -982,18 +1050,19 @@ template <typename Q = AlVal, typename R = AlVal, typename K = AlVal>
 [[nodiscard]] bool gen_stop(AlPid<GenMsg<Q, R, K>> srv, int64_t timeout_ms) {
   (void)(gen_flush_stale());
   const AlPid<GenReply<R>> me = al_self();
-  const auto ref = al_sys_time_ns();
+  const auto ref_2 = otp_fresh_ref();
+  const auto tms = otp_clamp_ms(timeout_ms);
   const auto mref = al_monitor(srv);
-  (void)(al_send(srv, GenStop{ref, me}));
+  (void)(al_send(srv, GenStop{ref_2, me}));
   const auto how = [&]() -> AlVal {
-    const auto xar_msg = al_recv_timeout(timeout_ms); // recv-match
+    const auto xar_msg = al_recv_timeout(tms); // recv-match
     if (al_is_null(xar_msg)) {
       return nullptr;
     } else {
       const auto xar_m = al_at_c<1>(xar_msg);
       if (const auto* xar_v = al_get_if<GenStopped>(xar_m)) {
         const auto r2 = xar_v->ref;
-        if (r2 == ref) {
+        if (r2 == ref_2) {
           return al_sym("stopped");
         }
       }
@@ -1047,15 +1116,15 @@ template <typename Q = AlVal, typename R = AlVal, typename K = AlVal>
   }
 }
 
-/// Prune restart timestamps older than the sliding window cutoff.
+/// Prune restart timestamps strictly older than window-ns relative to now (overflow-proof age check).
 // local
-[[nodiscard]] std::vector<int64_t> dsup_prune_ts(std::vector<int64_t> ts, int64_t cutoff, std::vector<int64_t> acc) {
+[[nodiscard]] std::vector<int64_t> dsup_prune_ts(std::vector<int64_t> ts, int64_t now, int64_t window_ns, std::vector<int64_t> acc) {
   if (al_list_empty(ts)) {
     return al_reverse(acc);
-  } else if (al_head(ts) >= cutoff) {
-    return dsup_prune_ts(al_tail(ts), cutoff, al_cons(al_head(ts), acc));
+  } else if (al_fx_sub(now, al_head(ts)) <= window_ns) {
+    return dsup_prune_ts(al_tail(ts), now, window_ns, al_cons(al_head(ts), acc));
   } else {
-    return dsup_prune_ts(al_tail(ts), cutoff, acc);
+    return dsup_prune_ts(al_tail(ts), now, window_ns, acc);
   }
 }
 
@@ -1080,10 +1149,11 @@ template <typename M = AlVal>
   if (al_len(waiting) == int64_t{0}) {
     return waiting;
   } else {
-    const auto rem_ms = al_div((deadline_ns - al_sys_time_ns()), int64_t{1000000});
-    if (rem_ms <= int64_t{0}) {
+    const auto rem = al_fx_sub(deadline_ns, al_sys_time_ns());
+    if (rem <= int64_t{0}) {
       return waiting;
     } else {
+      const auto rem_ms = al_fx_add(int64_t{1}, al_fx_div(al_fx_sub(rem, int64_t{1}), int64_t{1000000}));
       const auto xar_msg = al_recv_timeout(rem_ms); // recv-match
       if (al_is_null(xar_msg)) {
         return waiting;
@@ -1135,8 +1205,21 @@ template <typename M = AlVal>
 // effects: (!io !actors)
 template <typename M = AlVal>
 [[nodiscard]] bool dsup_kill_all(std::unordered_map<AlSym, AlPid<M>> ch, int64_t timeout_ms) {
+  const auto tms = otp_clamp_ms(timeout_ms);
   const auto waiting = dsup_kill_pids(dsup_pids_of(al_map_keys(ch), ch, {}), AlMap{});
-  const auto left = dsup_await_downs(waiting, (al_sys_time_ns() + (timeout_ms * int64_t{1000000})));
+  const auto left = dsup_await_downs(waiting, al_fx_add(al_sys_time_ns(), al_fx_mul(tms, int64_t{1000000})));
+  return (al_len(left) == int64_t{0});
+}
+
+/// Kill both live children and unreaped zombies concurrently under one shared deadline.
+// local
+// effects: (!io !actors)
+template <typename M = AlVal>
+[[nodiscard]] bool dsup_kill_both(std::unordered_map<AlSym, AlPid<M>> ch, std::unordered_map<AlSym, AlPid<M>> zs, int64_t timeout_ms) {
+  const auto tms = otp_clamp_ms(timeout_ms);
+  const auto all_pids = dsup_pids_of(al_map_keys(zs), zs, dsup_pids_of(al_map_keys(ch), ch, {}));
+  const auto waiting = dsup_kill_pids(all_pids, AlMap{});
+  const auto left = dsup_await_downs(waiting, al_fx_add(al_sys_time_ns(), al_fx_mul(tms, int64_t{1000000})));
   return (al_len(left) == int64_t{0});
 }
 
@@ -1195,29 +1278,29 @@ template <typename M = AlVal, typename R = AlVal>
   const auto zombies = st.zombies;
   const auto xar_msg = al_recv(); // recv-match
   if (const auto* xar_v = al_get_if<DynSupStartChild>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto from = xar_v->reply_to;
     const auto cid = xar_v->id;
     if (al_has(children, cid) || al_has(zombies, cid)) {
-      (void)(al_send(from, DynSupStarted{ref, std::nullopt}));
+      (void)(al_send(from, DynSupStarted{ref_2, std::nullopt}));
       return dsup_loop(body, st);
     } else {
       const auto cpid = dsup_spawn_child(me, body, cid);
-      (void)(al_send(from, DynSupStarted{ref, cpid}));
+      (void)(al_send(from, DynSupStarted{ref_2, cpid}));
       return dsup_loop(body, dsup_with(st, al_put(children, cid, cpid), zombies));
     }
   }
   if (const auto* xar_v = al_get_if<DynSupTermChild>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto from = xar_v->reply_to;
     const auto cid = xar_v->id;
     if (!(al_has(children, cid))) {
-      (void)(al_send(from, DynSupTermed{ref, false}));
+      (void)(al_send(from, DynSupTermed{ref_2, false}));
       return dsup_loop(body, st);
     } else {
       const auto cpid = al_get(children, cid);
       const auto dead = dsup_kill_all(al_put(AlMap{}, cid, cpid), int64_t{5000});
-      (void)(al_send(from, DynSupTermed{ref, al_truthy(dead)}));
+      (void)(al_send(from, DynSupTermed{ref_2, al_truthy(dead)}));
       return dsup_loop(
         body,
         dsup_with(
@@ -1229,16 +1312,16 @@ template <typename M = AlVal, typename R = AlVal>
     }
   }
   if (const auto* xar_v = al_get_if<DynSupWhichChildren>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto from = xar_v->reply_to;
-    (void)(al_send(from, DynSupChildren{ref, dsup_children_list(al_map_keys(children), children, {})}));
+    (void)(al_send(from, DynSupChildren{ref_2, dsup_children_list(al_map_keys(children), children, {})}));
     return dsup_loop(body, st);
   }
   if (const auto* xar_v = al_get_if<DynSupStop>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto from = xar_v->reply_to;
-    (void)(dsup_kill_all(children, int64_t{5000}));
-    (void)(al_send(from, DynSupStopped{ref}));
+    (void)(dsup_kill_both(children, zombies, int64_t{5000}));
+    (void)(al_send(from, DynSupStopped{ref_2}));
     return al_sym("stopped");
   }
   if (al_is_pair(xar_msg) &&
@@ -1267,11 +1350,20 @@ template <typename M = AlVal, typename R = AlVal>
       return dsup_loop(body, dsup_with(st, al_del(children, cid), zombies));
     } else {
       const auto now = al_sys_time_ns();
-      const auto window_ns = (st.max_seconds * int64_t{1000000000});
-      const auto cutoff = (now - window_ns);
-      const auto recent = al_cons(now, dsup_prune_ts(st.restart_ts, cutoff, {}));
+      const auto win_sec = [&]() -> AlVal {
+        const auto s0 = st.max_seconds;
+        if (s0 < int64_t{1}) {
+          return int64_t{1};
+        } else if (s0 > int64_t{1000000000}) {
+          return int64_t{1000000000};
+        } else {
+          return s0;
+        }
+      }();
+      const auto window_ns = al_fx_mul(win_sec, int64_t{1000000000});
+      const auto recent = al_cons(now, dsup_prune_ts(st.restart_ts, now, window_ns, {}));
       if (al_len(recent) > st.max_restarts) {
-        (void)(dsup_kill_all(al_del(children, cid), int64_t{5000}));
+        (void)(dsup_kill_both(al_del(children, cid), zombies, int64_t{5000}));
         return al_sym("max-restarts");
       } else {
         const auto new_pid = dsup_spawn_child(me, body, cid);
@@ -1296,13 +1388,17 @@ template <typename M = AlVal, typename R = AlVal>
 // effects: (!io !actors !ef)
 template <typename M = AlVal, typename R = AlVal>
 [[nodiscard]] AlPid<DynSupCmd<M>> dyn_sup_start(int64_t max_restarts, int64_t max_seconds, std::type_identity_t<std::function<R(AlSym)>> child_body) {
-  return al_spawn([=]() -> AlVal {
-    (void)(sup::trap_exit(true));
-    return dsup_loop(
-      child_body,
-      make_dsupstate(AlMap{}, AlMap{}, nullptr, max_restarts, max_seconds)
-    );
-  }, nullptr);
+  if (max_restarts < int64_t{0}) {
+    throw std::runtime_error(al_str(al_cat("dyn-sup: max-restarts must be >= 0, got: ", al_str(max_restarts))));
+  } else if (max_seconds < int64_t{1}) {
+    throw std::runtime_error(al_str(al_cat("dyn-sup: max-seconds must be >= 1, got: ", al_str(max_seconds))));
+  } else {
+    const auto wsec = ((max_seconds > int64_t{1000000000}) ? int64_t{1000000000} : max_seconds);
+    return al_spawn([=]() -> AlVal {
+      (void)(sup::trap_exit(true));
+      return dsup_loop(child_body, make_dsupstate(AlMap{}, AlMap{}, nullptr, max_restarts, wsec));
+    }, nullptr);
+  }
 }
 
 /// Discard dynamic-supervisor replies left over from earlier timed-out calls.
@@ -1335,40 +1431,45 @@ template <typename M = AlVal>
   }
 }
 
-/// Emit a synchronous dynamic-supervisor RPC: flush stale replies, send msg-ctor, match reply-ctor on ref.
+/// Emit a synchronous dynamic-supervisor RPC: fast-fail if dead, flush stale replies, match on fresh ref.
 // macro
 [[nodiscard]] AlVal dsup_rpc(auto sup_pid, auto msg_ctor, auto msg_args, auto reply_ctor, auto has_val) {
   const auto reply_pat = al_if(al_truthy(has_val), [&]() { return al_list(reply_ctor, al_sym("r2"), al_sym("val")); }, [&]() { return al_list(reply_ctor, al_sym("r2")); });
   const auto reply_res = (al_truthy(has_val) ? al_sym("val") : true);
   return al_list(
-    al_sym("progn"),
-    al_list(al_sym("dsup-flush-stale")),
+    al_sym("if"),
+    al_list(al_sym("not"), al_list(al_sym("__acr_rt_pid_alive"), sup_pid)),
+    nullptr,
     al_list(
-      al_sym("let*"),
+      al_sym("progn"),
+      al_list(al_sym("dsup-flush-stale")),
       al_list(
+        al_sym("let*"),
         al_list(
           al_list(
-            al_sym("me"),
-            al_list(al_sym("pid"), al_list(al_sym("dynsupreply"), al_sym("m")))
+            al_list(
+              al_sym("me"),
+              al_list(al_sym("pid"), al_list(al_sym("dynsupreply"), al_sym("m")))
+            ),
+            sexp(al_sym("self"))
           ),
-          sexp(al_sym("self"))
+          sexp(al_sym("ref"), sexp(al_sym("otp-fresh-ref")))
         ),
-        sexp(al_sym("ref"), sexp(al_sym("sys-time-ns")))
-      ),
-      al_list(
-        al_sym("send"),
-        sup_pid,
-        al_cons(msg_ctor, al_cons(al_sym("ref"), al_cons(al_sym("me"), msg_args)))
-      ),
-      al_list(
-        al_sym("recv-match"),
         al_list(
-          reply_pat,
-          al_sym(":when"),
-          sexp(al_sym("fx="), al_sym("r2"), al_sym("ref")),
-          reply_res
+          al_sym("send"),
+          sup_pid,
+          al_cons(msg_ctor, al_cons(al_sym("ref"), al_cons(al_sym("me"), msg_args)))
         ),
-        sexp(sexp(al_sym(":after"), int64_t{10000}), nullptr)
+        al_list(
+          al_sym("recv-match"),
+          al_list(
+            reply_pat,
+            al_sym(":when"),
+            sexp(al_sym("fx="), al_sym("r2"), al_sym("ref")),
+            reply_res
+          ),
+          sexp(sexp(al_sym(":after"), int64_t{10000}), nullptr)
+        )
       )
     )
   );
@@ -1451,12 +1552,12 @@ template <typename A = AlVal, typename R = AlVal>
   const AlPid<TpWorkerCmd<A, R>> me = al_self();
   const auto xar_msg = al_recv(); // recv-match
   if (const auto* xar_v = al_get_if<TpRunTask>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto caller = xar_v->caller;
     const auto arg = xar_v->arg;
     {
       const auto result = worker_fn(arg);
-      (void)(al_send(pool, TpDone{ref, caller, result, me}));
+      (void)(al_send(pool, TpDone{ref_2, caller, result, me}));
     }
     return tp_worker_loop(pool, worker_fn);
   }
@@ -1536,6 +1637,32 @@ template <typename A = AlVal, typename R = AlVal>
   }
 }
 
+/// Keep only non-expired pending tasks in FIFO order, counting how many survive.
+// local
+template <typename A = AlVal, typename R = AlVal>
+[[nodiscard]] std::pair<std::vector<TpPending<A, R>>, int64_t> tp_filter_live(std::vector<TpPending<A, R>> xs, int64_t now, std::vector<TpPending<A, R>> acc, int64_t n) {
+  if (al_list_empty(xs)) {
+    return std::pair<std::vector<TpPending<A, R>>, int64_t>{al_reverse(acc), n};
+  } else {
+    const auto task = al_head(xs);
+    const auto dl = task.deadline;
+    if ((dl > int64_t{0}) && (now > dl)) {
+      return tp_filter_live(al_tail(xs), now, acc, n);
+    } else {
+      return tp_filter_live(al_tail(xs), now, al_cons(task, acc), al_fx_add(n, int64_t{1}));
+    }
+  }
+}
+
+/// Purge expired entries from both pending lists before enforcing max-pend so dead tasks cannot cause TpFull.
+// local
+template <typename A = AlVal, typename R = AlVal>
+[[nodiscard]] TpState<A, R> tp_purge_expired(TpState<A, R> st, int64_t now) {
+  const auto all = al_append(st.front, al_reverse(st.back));
+  const auto kept = tp_filter_live(all, now, {}, int64_t{0});
+  return upd_tpstate(st, _front(al_head(kept)), _back(nullptr), _npend(al_tail(kept)));
+}
+
 /// Pop the next pending task whose caller has not given up, dropping expired ones; returns
 /// (pair task-or-nil state).
 // local
@@ -1613,46 +1740,52 @@ template <typename A = AlVal, typename R = AlVal>
   const auto busy = st.busy;
   const auto xar_msg = al_recv(); // recv-match
   if (const auto* xar_v = al_get_if<TpSubmit>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto caller = xar_v->caller;
     const auto arg = xar_v->arg;
     const auto dl = xar_v->deadline;
-    if (!al_is_null(idle)) {
+    const auto now = al_sys_time_ns();
+    if ((dl > int64_t{0}) && (now > dl)) {
+      return tp_pool_loop(pool_self, worker_fn, st);
+    } else if (!al_is_null(idle)) {
       const auto w = al_head(idle);
-      (void)(al_send(w, TpRunTask{ref, caller, arg}));
+      (void)(al_send(w, TpRunTask{ref_2, caller, arg}));
       return tp_pool_loop(
         pool_self,
         worker_fn,
         upd_tpstate(
           st,
           _idle(al_tail(idle)),
-          _busy(al_put(busy, w, make_tpinflight(ref, caller)))
+          _busy(al_put(busy, w, make_tpinflight(ref_2, caller)))
         )
       );
-    } else if (st.npend >= st.max_pend) {
-      (void)(al_send(caller, TpFull{ref}));
-      return tp_pool_loop(pool_self, worker_fn, st);
     } else {
-      return tp_pool_loop(
-        pool_self,
-        worker_fn,
-        upd_tpstate(
-          st,
-          _back(al_cons(make_tppending(ref, caller, arg, dl), st.back)),
-          _npend(al_fx_add(st.npend, int64_t{1}))
-        )
-      );
+      const auto st1 = al_if((st.npend >= st.max_pend), [&]() { return tp_purge_expired(st, now); }, [&]() { return st; });
+      if (st1.npend >= st1.max_pend) {
+        (void)(al_send(caller, TpFull{ref_2}));
+        return tp_pool_loop(pool_self, worker_fn, st1);
+      } else {
+        return tp_pool_loop(
+          pool_self,
+          worker_fn,
+          upd_tpstate(
+            st1,
+            _back(al_cons(make_tppending(ref_2, caller, arg, dl), st1.back)),
+            _npend(al_fx_add(st1.npend, int64_t{1}))
+          )
+        );
+      }
     }
   }
   if (const auto* xar_v = al_get_if<TpDone>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto caller = xar_v->caller;
     const auto result = xar_v->val;
     const auto worker_pid = xar_v->worker;
     if (al_has(busy, worker_pid) &&
-      ((al_get(busy, worker_pid)).ref == ref) &&
+      ((al_get(busy, worker_pid)).ref == ref_2) &&
       al_equal((al_get(busy, worker_pid)).caller, caller)) {
-      (void)(al_send(caller, TpResult{ref, result}));
+      (void)(al_send(caller, TpResult{ref_2, result}));
       return tp_pool_loop(
         pool_self,
         worker_fn,
@@ -1755,24 +1888,97 @@ template <typename R = AlVal>
   }
 }
 
-/// Submit a serializable argument and block until result, worker crash, full queue, or timeout
+/// Wait in a task-pool submit proxy for the pool reply, pool exit (link/monitor), or timeout.
+// local
+// effects: (!io !actors)
+template <typename A = AlVal, typename R = AlVal>
+[[nodiscard]] TaskPoolReply<R> tp_proxy_wait(AlPid<TaskPoolCmd<A, R>> pool, int64_t ref, int64_t mref, int64_t timeout_ms) {
+  return recv_match_opt(
+    timeout_ms,
+    timeout_ms,
+    TpError{ref},
+    (TpResult{r2, result})(al_sym(":when"), (r2 == ref), TpResult{ref, result}),
+    TpError{r2}(al_sym(":when"), (r2 == ref), TpError{ref}),
+    TpFull{r2}(al_sym(":when"), (r2 == ref), TpFull{ref}),
+    (al_list(al_sym("exit"), p, _))(al_sym(":when"), al_equal(p, pool), TpError{ref}),
+    (al_list(al_sym(":down"), mr, _, _))(al_sym(":when"), ((mref > int64_t{0}) && al_equal(mr, mref)), TpError{ref})
+  );
+}
+
+/// One-shot submit proxy: watches pool via a removable link (or remote monitor) so a dead or
+/// crashing pool fast-fails even with timeout-ms < 0 without leaking monitors on the pool.
+// local
+// effects: (!io !actors)
+template <typename A = AlVal, typename R = AlVal>
+[[nodiscard]] AlSym tp_submit_proxy(AlPid<TaskPoolCmd<A, R>> pool, A arg, int64_t ref, int64_t dl, AlPid<TaskPoolReply<R>> caller, int64_t timeout_ms) {
+  (void)(sup::trap_exit(true));
+  (void)(sup::link(pool));
+  const AlPid<TaskPoolReply<R>> me = al_self();
+  const auto mref = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return int64_t{0};
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (al_is_pair(xar_m) &&
+        al_eq(al_head(xar_m), al_sym("exit")) &&
+        (al_is_pair(al_tail(xar_m)) &&
+          (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
+        const auto p = al_head(al_tail(xar_m));
+        const auto why = al_head(al_tail(al_tail(xar_m)));
+        if (al_equal(p, pool) && al_eq(why, al_sym("noproc"))) {
+          const auto m = al_monitor(pool);
+          if (al_is_int(m)) {
+            return al_fx_add(m, int64_t{0});
+          } else {
+            return int64_t{-1};
+          }
+        }
+      }
+      return nullptr;
+    }
+  }();
+  if (mref < int64_t{0}) {
+    (void)(al_send(caller, TpError{ref}));
+    return al_sym("noproc");
+  } else {
+    (void)(al_send(pool, TpSubmit{ref, me, arg, dl}));
+    const auto rep = tp_proxy_wait(pool, ref, mref, timeout_ms);
+    if (mref > int64_t{0}) {
+      (void)(otp_demonitor(mref));
+    } else {
+      (void)(sup::unlink(pool));
+    }
+    (void)(al_send(caller, rep));
+    return al_sym("done");
+  }
+}
+
+/// Submit a serializable argument and block until result, worker/pool crash, full queue, or timeout
 /// (nil for all failures); a task still queued at its deadline is dropped unexecuted.
 // effects: (!io !actors)
 template <typename A = AlVal, typename R = AlVal>
 [[nodiscard]] std::optional<R> task_pool_submit(AlPid<TaskPoolCmd<A, R>> pool, A arg, int64_t timeout_ms) {
-  (void)(tp_flush_stale());
-  const AlPid<TaskPoolReply<R>> me = al_self();
-  const auto ref = al_sys_time_ns();
-  const auto dl = al_if((timeout_ms < int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_fx_add(ref, al_fx_mul(timeout_ms, int64_t{1000000})); });
-  (void)(al_send(pool, TpSubmit{ref, me, arg, dl}));
-  return recv_match_opt(
-    timeout_ms,
-    timeout_ms,
-    nullptr,
-    (TpResult{r2, result})(al_sym(":when"), (r2 == ref), result),
-    TpError{r2}(al_sym(":when"), (r2 == ref), nullptr),
-    TpFull{r2}(al_sym(":when"), (r2 == ref), nullptr)
-  );
+  if (!_x_acr_rt_pid_alive(pool)) {
+    return std::nullopt;
+  } else {
+    (void)(tp_flush_stale());
+    const AlPid<TaskPoolReply<R>> me = al_self();
+    const auto ref_2 = otp_fresh_ref();
+    const auto tms = al_if((timeout_ms < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return otp_clamp_ms(timeout_ms); });
+    const auto dl = al_if((tms < int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_fx_add(al_sys_time_ns(), al_fx_mul(tms, int64_t{1000000})); });
+    [[maybe_unused]] const auto _p_2 = al_spawn([=]() -> AlVal {
+      return tp_submit_proxy(pool, arg, ref_2, dl, me, tms);
+    }, nullptr);
+    return recv_match_opt(
+      tms,
+      al_fx_add(tms, int64_t{2000}),
+      nullptr,
+      (TpResult{r2, result})(al_sym(":when"), (r2 == ref_2), result),
+      TpError{r2}(al_sym(":when"), (r2 == ref_2), nullptr),
+      TpFull{r2}(al_sym(":when"), (r2 == ref_2), nullptr)
+    );
+  }
 }
 
 /// Stop the task pool: queued and in-flight callers get TpError, then all workers stop.
@@ -1971,9 +2177,9 @@ template <typename Q = AlVal>
     }
   }
   if (const auto* xar_v = al_get_if<PsStop>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto from = xar_v->reply_to;
-    (void)(ps_ack_stop(from, PubSubStopped{ref}, int64_t{50}));
+    (void)(ps_ack_stop(from, PubSubStopped{ref_2}, int64_t{50}));
     return al_sym("stopped");
   }
   return ps_loop(topics, monitored);
@@ -2010,25 +2216,47 @@ template <typename Q = AlVal>
   return al_truthy(al_send(ps, PsPublish{topic, msg}));
 }
 
+/// Discard pub-sub stop replies left over from earlier timed-out calls.
+// local
+// effects: !actors
+[[nodiscard]] bool ps_flush_stale() {
+  const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+  if (al_is_null(xar_msg)) {
+    return true;
+  } else {
+    const auto xar_m = al_at_c<1>(xar_msg);
+    if (const auto* xar_v = al_get_if<PubSubStopped>(xar_m)) {
+      (void)xar_v;
+      return ps_flush_stale();
+    }
+    return false;
+  }
+}
+
 /// Request broker shutdown and wait for its acknowledgment, preserving unrelated caller messages.
 // effects: (!io !actors)
 template <typename Q = AlVal>
 [[nodiscard]] bool pubsub_stop(AlPid<PubSubCmd<Q>> ps) {
-  const AlPid<PubSubReply> me = al_self();
-  const auto ref = al_sys_time_ns();
-  (void)(al_send(ps, PsStop{ref, me}));
-  const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
-  if (al_is_null(xar_msg)) {
+  if (!_x_acr_rt_pid_alive(ps)) {
     return false;
   } else {
-    const auto xar_m = al_at_c<1>(xar_msg);
-    if (const auto* xar_v = al_get_if<PubSubStopped>(xar_m)) {
-      const auto r2 = xar_v->ref;
-      if (r2 == ref) {
-        return true;
+    (void)(ps_flush_stale());
+    const AlPid<PubSubReply> me = al_self();
+    const auto ref_2 = otp_fresh_ref();
+    (void)(al_send(ps, PsStop{ref_2, me}));
+    const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return false;
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<PubSubStopped>(xar_m)) {
+        const auto r2 = xar_v->ref;
+        if (r2 == ref_2) {
+          return true;
+        }
       }
+      return false;
     }
-    return false;
   }
 }
 

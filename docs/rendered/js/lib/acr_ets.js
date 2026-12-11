@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 38 fns, 3 structs | 24 effectful]
+// [Alien pure view (js) | 40 fns, 3 structs | 26 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -7,16 +7,15 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -38,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
@@ -64,6 +64,32 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 // module acr_ets
 
 // export: etstable, etsshardcmd, etsshardreply, ets-new, ets-put, ets-get, ets-has, ets-del, ets-get-many, ets-put-many, ets-update-counter, ets-size, ets-keys, ets-delete-table
+
+// import acr_ref as ref
+
+/** Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p). */
+// local
+/** @template M @param {Pid<M>} p @caps !actors @returns {boolean} */
+function acr_ets____acr_rt_pid_alive(p) {
+  const _s = self();
+  if (al_eq(p, _s)) {
+    return true;
+  } else {
+    return pidp(p);
+  }
+}
+
+/** Allocate a process-wide unique correlation reference (falling back to clock only on stock runtime). */
+// local
+/** @caps (!io !actors) @returns {bigint} */
+function acr_ets__etsFreshRef() {
+  const r = ref.acrMakeRef();
+  if ((r === null)) {
+    return sysTimeNs();
+  } else {
+    return r;
+  }
+}
 
 /** Reply messages sent from a shard actor back to the calling actor. */
 /** @typedef {{ tag: "AcrEts__EtsReplyOk", ref: bigint } | { tag: "AcrEts__EtsReplyVal", ref: bigint, val: (string | null) } | { tag: "AcrEts__EtsReplyBool", ref: bigint, flag: boolean } | { tag: "AcrEts__EtsReplyInt", ref: bigint, num: bigint } | { tag: "AcrEts__EtsReplyKeys", ref: bigint, ks: readonly string[] } | { tag: "AcrEts__EtsReplyMany", ref: bigint, entries: readonly [string, string][] } | { tag: "AcrEts__EtsReplyErr", ref: bigint, reason: string }} AcrEts__EtsShardReply */
@@ -256,49 +282,49 @@ function acr_ets__etsShardLoop(data) {
     const key = __xar_msg.key;
     const val = __xar_msg.val;
     const from = __xar_msg.replyTo;
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const dl = __xar_msg.deadline;
     if (al_truthy(acr_ets__etsExpiredP(dl))) {
       return acr_ets__etsShardLoop(data);
     } else {
-      send(from, AcrEts__EtsReplyOk(ref));
+      send(from, AcrEts__EtsReplyOk(ref_2));
       return acr_ets__etsShardLoop(mapPut(data, key, val));
     }
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrEts__EtsCmdGet")) {
     const key = __xar_msg.key;
     const from = __xar_msg.replyTo;
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const dl = __xar_msg.deadline;
     if (al_truthy(acr_ets__etsExpiredP(dl))) {
       null;
     } else {
-      send(from, AcrEts__EtsReplyVal(ref, al_map_get_or(data, key, null)));
+      send(from, AcrEts__EtsReplyVal(ref_2, al_map_get_or(data, key, null)));
     }
     return acr_ets__etsShardLoop(data);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrEts__EtsCmdHas")) {
     const key = __xar_msg.key;
     const from = __xar_msg.replyTo;
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const dl = __xar_msg.deadline;
     if (al_truthy(acr_ets__etsExpiredP(dl))) {
       null;
     } else {
-      send(from, AcrEts__EtsReplyBool(ref, al_bool(data.has(key))));
+      send(from, AcrEts__EtsReplyBool(ref_2, al_bool(data.has(key))));
     }
     return acr_ets__etsShardLoop(data);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrEts__EtsCmdDel")) {
     const key = __xar_msg.key;
     const from = __xar_msg.replyTo;
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const dl = __xar_msg.deadline;
     if (al_truthy(acr_ets__etsExpiredP(dl))) {
       return acr_ets__etsShardLoop(data);
     } else {
       const data1 = (data.has(key) ? mapDel(data, key) : data);
-      send(from, AcrEts__EtsReplyOk(ref));
+      send(from, AcrEts__EtsReplyOk(ref_2));
       return acr_ets__etsShardLoop(data1);
     }
   }
@@ -306,66 +332,66 @@ function acr_ets__etsShardLoop(data) {
     const key = __xar_msg.key;
     const delta = __xar_msg.delta;
     const from = __xar_msg.replyTo;
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const dl = __xar_msg.deadline;
     if (al_truthy(acr_ets__etsExpiredP(dl))) {
       return acr_ets__etsShardLoop(data);
     } else {
       const res = acr_ets__etsCounterAdd(al_map_get_or(data, key, null), delta);
       if (symbolp(res)) {
-        send(from, AcrEts__EtsReplyErr(ref, res));
+        send(from, AcrEts__EtsReplyErr(ref_2, res));
         return acr_ets__etsShardLoop(data);
       } else {
         const newVal = res;
-        send(from, AcrEts__EtsReplyInt(ref, newVal));
+        send(from, AcrEts__EtsReplyInt(ref_2, newVal));
         return acr_ets__etsShardLoop(mapPut(data, key, al_str(newVal)));
       }
     }
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrEts__EtsCmdSize")) {
     const from = __xar_msg.replyTo;
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const dl = __xar_msg.deadline;
     if (al_truthy(acr_ets__etsExpiredP(dl))) {
       null;
     } else {
-      send(from, AcrEts__EtsReplyInt(ref, al_len(data)));
+      send(from, AcrEts__EtsReplyInt(ref_2, al_len(data)));
     }
     return acr_ets__etsShardLoop(data);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrEts__EtsCmdKeys")) {
     const from = __xar_msg.replyTo;
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const dl = __xar_msg.deadline;
     if (al_truthy(acr_ets__etsExpiredP(dl))) {
       null;
     } else {
-      send(from, AcrEts__EtsReplyKeys(ref, mapKeys(data)));
+      send(from, AcrEts__EtsReplyKeys(ref_2, mapKeys(data)));
     }
     return acr_ets__etsShardLoop(data);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrEts__EtsCmdGetMany")) {
     const keys = __xar_msg.keys;
     const from = __xar_msg.replyTo;
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const dl = __xar_msg.deadline;
     if (al_truthy(acr_ets__etsExpiredP(dl))) {
       null;
     } else {
-      send(from, AcrEts__EtsReplyMany(ref, acr_ets__etsReadEntries(data, keys, null)));
+      send(from, AcrEts__EtsReplyMany(ref_2, acr_ets__etsReadEntries(data, keys, null)));
     }
     return acr_ets__etsShardLoop(data);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrEts__EtsCmdPutMany")) {
     const entries = __xar_msg.entries;
     const from = __xar_msg.replyTo;
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const dl = __xar_msg.deadline;
     if (al_truthy(acr_ets__etsExpiredP(dl))) {
       return acr_ets__etsShardLoop(data);
     } else {
       const data1 = acr_ets__etsWriteEntries(data, entries);
-      send(from, AcrEts__EtsReplyOk(ref));
+      send(from, AcrEts__EtsReplyOk(ref_2));
       return acr_ets__etsShardLoop(data1);
     }
   }
@@ -462,7 +488,7 @@ function acr_ets__etsFlushStale() {
   }
 }
 
-/** Emit a scalar shard call with a fresh ref, matching only its reply and optional error. */
+/** Emit a scalar shard call with a fresh ref and dead-shard fast-fail, matching only its reply and optional error. */
 // macro
 function acr_ets__etsKeyRpc(tbl, key, command, args, reply, field, errorReply) {
   const guard = [sym("fx="), sym("r2#"), sym("ref#")];
@@ -475,20 +501,29 @@ function acr_ets__etsKeyRpc(tbl, key, command, args, reply, field, errorReply) {
       : [ok, timeout]
   );
   return [
-    sym("progn"),
-    [sym("ets-flush-stale")],
+    sym("let"),
+    [[sym("sh#"), [sym("ets-shard-for"), tbl, key]]],
     [
-      sym("let*"),
+      sym("if"),
+      [sym("not"), [sym("__acr_rt_pid_alive"), sym("sh#")]],
+      null,
       [
-        [[sym("me#"), [sym("pid"), sym("etsshardreply")]], [sym("self")]],
-        [sym("ref#"), [sym("sys-time-ns")]]
-      ],
-      [
-        sym("send"),
-        [sym("ets-shard-for"), tbl, key],
-        cons(command, cons(key, append(args, [sym("me#"), sym("ref#"), [sym("ets-deadline")]])))
-      ],
-      cons(sym("recv-match"), clauses)
+        sym("progn"),
+        [sym("ets-flush-stale")],
+        [
+          sym("let*"),
+          [
+            [[sym("me#"), [sym("pid"), sym("etsshardreply")]], [sym("self")]],
+            [sym("ref#"), [sym("ets-fresh-ref")]]
+          ],
+          [
+            sym("send"),
+            sym("sh#"),
+            cons(command, cons(key, append(args, [sym("me#"), sym("ref#"), [sym("ets-deadline")]])))
+          ],
+          cons(sym("recv-match"), clauses)
+        ]
+      ]
     ]
   ];
 }
@@ -561,7 +596,7 @@ function acr_ets__etsBatchWait(deadline) {
   }
 }
 
-/** Send one read batch per populated shard before awaiting any responses. */
+/** Send one read batch per populated live shard; returns nil immediately if any target shard is dead. */
 // local
 /** @param {readonly Pid<AcrEts__EtsShardCmd>[]} shards @param {bigint} idx @param {ReadonlyMap<bigint, readonly string[]>} groups @param {Pid<AcrEts__EtsShardReply>} me @param {bigint} ref @param {bigint} deadline @caps !actors @returns {boolean} */
 function acr_ets__etsSendReads(shards, idx, groups, me, ref, deadline) {
@@ -570,15 +605,17 @@ function acr_ets__etsSendReads(shards, idx, groups, me, ref, deadline) {
   } else {
     const keys = al_map_get_or(groups, idx, null);
     if ((keys === null)) {
-      null;
+      return acr_ets__etsSendReads(tail(shards), al_wrap((idx + 1n)), groups, me, ref, deadline);
+    } else if ((!al_truthy(acr_ets____acr_rt_pid_alive(head(shards))))) {
+      return null;
     } else {
       send(head(shards), AcrEts__EtsCmdGetMany(keys, me, ref, deadline));
+      return acr_ets__etsSendReads(tail(shards), al_wrap((idx + 1n)), groups, me, ref, deadline);
     }
-    return acr_ets__etsSendReads(tail(shards), al_wrap((idx + 1n)), groups, me, ref, deadline);
   }
 }
 
-/** Send each populated shard one ordered write batch. */
+/** Send each populated live shard one ordered write batch; returns nil immediately if any target shard is dead. */
 // local
 /** @param {readonly Pid<AcrEts__EtsShardCmd>[]} shards @param {bigint} idx @param {ReadonlyMap<bigint, readonly [string, string][]>} groups @param {Pid<AcrEts__EtsShardReply>} me @param {bigint} ref @param {bigint} deadline @caps !actors @returns {boolean} */
 function acr_ets__etsSendWrites(shards, idx, groups, me, ref, deadline) {
@@ -587,11 +624,13 @@ function acr_ets__etsSendWrites(shards, idx, groups, me, ref, deadline) {
   } else {
     const entries = al_map_get_or(groups, idx, null);
     if ((entries === null)) {
-      null;
+      return acr_ets__etsSendWrites(tail(shards), al_wrap((idx + 1n)), groups, me, ref, deadline);
+    } else if ((!al_truthy(acr_ets____acr_rt_pid_alive(head(shards))))) {
+      return null;
     } else {
       send(head(shards), AcrEts__EtsCmdPutMany(reverse(entries), me, ref, deadline));
+      return acr_ets__etsSendWrites(tail(shards), al_wrap((idx + 1n)), groups, me, ref, deadline);
     }
-    return acr_ets__etsSendWrites(tail(shards), al_wrap((idx + 1n)), groups, me, ref, deadline);
   }
 }
 
@@ -642,7 +681,7 @@ function acr_ets__etsAwaitWrites(n, ref, deadline) {
   }
 }
 
-/** Read one snapshot per occupied shard, omitting missing keys. Return nil on reply timeout. */
+/** Read one snapshot per occupied shard, omitting missing keys. Return nil on dead shard or timeout. */
 /** @param {AcrEts__EtsTable} tbl @param {readonly string[]} keys @caps (!io !actors) @returns {(ReadonlyMap<string, string> | null)} */
 function acr_ets__etsGetMany(tbl, keys) {
   if ((keys === null)) {
@@ -650,10 +689,13 @@ function acr_ets__etsGetMany(tbl, keys) {
   } else {
     const groups = acr_ets__etsGroupKeys(keys, acr_ets__etstableNShards(tbl), new Map());
     const _flushed = acr_ets__etsFlushStale();
-    const ref = sysTimeNs();
-    const deadline = al_wrap((ref + al_wrap((acr_ets__etsTimeoutMs() * 1000000n))));
-    acr_ets__etsSendReads(acr_ets__etstableShards(tbl), 0n, groups, self(), ref, deadline);
-    return acr_ets__etsAwaitReads(al_len(groups), ref, deadline, new Map());
+    const ref_2 = acr_ets__etsFreshRef();
+    const deadline = acr_ets__etsDeadline();
+    if (al_truthy(acr_ets__etsSendReads(acr_ets__etstableShards(tbl), 0n, groups, self(), ref_2, deadline))) {
+      return acr_ets__etsAwaitReads(al_len(groups), ref_2, deadline, new Map());
+    } else {
+      return null;
+    }
   }
 }
 
@@ -665,14 +707,17 @@ function acr_ets__etsPutMany(tbl, entries) {
   } else {
     const groups = acr_ets__etsGroupEntries(entries, acr_ets__etstableNShards(tbl), new Map());
     const _flushed = acr_ets__etsFlushStale();
-    const ref = sysTimeNs();
-    const deadline = al_wrap((ref + al_wrap((acr_ets__etsTimeoutMs() * 1000000n))));
-    acr_ets__etsSendWrites(acr_ets__etstableShards(tbl), 0n, groups, self(), ref, deadline);
-    return acr_ets__etsAwaitWrites(al_len(groups), ref, deadline);
+    const ref_2 = acr_ets__etsFreshRef();
+    const deadline = acr_ets__etsDeadline();
+    if (al_truthy(acr_ets__etsSendWrites(acr_ets__etstableShards(tbl), 0n, groups, self(), ref_2, deadline))) {
+      return acr_ets__etsAwaitWrites(al_len(groups), ref_2, deadline);
+    } else {
+      return null;
+    }
   }
 }
 
-/** Accumulate shard sizes by querying each shard sequentially. */
+/** Accumulate shard sizes by querying each live shard sequentially (skipping dead shards without hanging). */
 // local
 /** @param {AcrEts__EtsTable} tbl @param {bigint} i @param {bigint} n @param {bigint} acc @caps (!io !actors) @returns {bigint} */
 function acr_ets__etsSizeLoop(tbl, i, n, acc) {
@@ -680,26 +725,30 @@ function acr_ets__etsSizeLoop(tbl, i, n, acc) {
     return acc;
   } else {
     const shard = nth(i, acr_ets__etstableShards(tbl));
-    const me = self();
-    const ref = sysTimeNs();
-    const _s = send(shard, AcrEts__EtsCmdSize(me, ref, acr_ets__etsDeadline()));
-    const sz = (() => {
-      const __xar_msg = recvTimeout(acr_ets__etsWaitMs()); // recv-match
-      if (__xar_msg === null) {
-        return 0n;
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrEts__EtsReplyInt")) {
-          const r2 = __xar_m.ref;
-          const val = __xar_m.num;
-          if ((r2 === ref)) {
-            return val;
+    if ((!al_truthy(acr_ets____acr_rt_pid_alive(shard)))) {
+      return acr_ets__etsSizeLoop(tbl, al_wrap((i + 1n)), n, acc);
+    } else {
+      const me = self();
+      const ref_2 = acr_ets__etsFreshRef();
+      const _s = send(shard, AcrEts__EtsCmdSize(me, ref_2, acr_ets__etsDeadline()));
+      const sz = (() => {
+        const __xar_msg = recvTimeout(acr_ets__etsWaitMs()); // recv-match
+        if (__xar_msg === null) {
+          return 0n;
+        } else {
+          const __xar_m = __xar_msg[1];
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrEts__EtsReplyInt")) {
+            const r2 = __xar_m.ref;
+            const val = __xar_m.num;
+            if ((r2 === ref_2)) {
+              return val;
+            }
           }
+          return null;
         }
-        return null;
-      }
-    })();
-    return acr_ets__etsSizeLoop(tbl, al_wrap((i + 1n)), n, al_wrap((acc + sz)));
+      })();
+      return acr_ets__etsSizeLoop(tbl, al_wrap((i + 1n)), n, al_wrap((acc + sz)));
+    }
   }
 }
 
@@ -710,7 +759,7 @@ function acr_ets__etsSize(tbl) {
   return acr_ets__etsSizeLoop(tbl, 0n, acr_ets__etstableNShards(tbl), 0n);
 }
 
-/** Accumulate keys from each shard sequentially. */
+/** Accumulate keys from each live shard sequentially (skipping dead shards without hanging). */
 // local
 /** @param {AcrEts__EtsTable} tbl @param {bigint} i @param {bigint} n @param {readonly string[]} acc @caps (!io !actors) @returns {readonly string[]} */
 function acr_ets__etsKeysLoop(tbl, i, n, acc) {
@@ -718,26 +767,30 @@ function acr_ets__etsKeysLoop(tbl, i, n, acc) {
     return acc;
   } else {
     const shard = nth(i, acr_ets__etstableShards(tbl));
-    const me = self();
-    const ref = sysTimeNs();
-    const _s = send(shard, AcrEts__EtsCmdKeys(me, ref, acr_ets__etsDeadline()));
-    const ks = (() => {
-      const __xar_msg = recvTimeout(acr_ets__etsWaitMs()); // recv-match
-      if (__xar_msg === null) {
-        return null;
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrEts__EtsReplyKeys")) {
-          const r2 = __xar_m.ref;
-          const val = __xar_m.ks;
-          if ((r2 === ref)) {
-            return val;
+    if ((!al_truthy(acr_ets____acr_rt_pid_alive(shard)))) {
+      return acr_ets__etsKeysLoop(tbl, al_wrap((i + 1n)), n, acc);
+    } else {
+      const me = self();
+      const ref_2 = acr_ets__etsFreshRef();
+      const _s = send(shard, AcrEts__EtsCmdKeys(me, ref_2, acr_ets__etsDeadline()));
+      const ks = (() => {
+        const __xar_msg = recvTimeout(acr_ets__etsWaitMs()); // recv-match
+        if (__xar_msg === null) {
+          return null;
+        } else {
+          const __xar_m = __xar_msg[1];
+          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrEts__EtsReplyKeys")) {
+            const r2 = __xar_m.ref;
+            const val = __xar_m.ks;
+            if ((r2 === ref_2)) {
+              return val;
+            }
           }
+          return null;
         }
-        return null;
-      }
-    })();
-    return acr_ets__etsKeysLoop(tbl, al_wrap((i + 1n)), n, append(acc, ks));
+      })();
+      return acr_ets__etsKeysLoop(tbl, al_wrap((i + 1n)), n, append(acc, ks));
+    }
   }
 }
 

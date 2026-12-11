@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 140 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -100,6 +103,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -493,7 +507,7 @@ func xafHasTrailingLineCmt(s any) any {
 }
 
 // Scan backward for the final newline byte to isolate a string's last line.
-func xafFindLastNl(s any, i any) any {
+func xafFindLastNl(s string, i int64) int64 {
 	if (i < 0) {
 		return -1
 	} else if (alAt(s, i) == 10) {
@@ -504,38 +518,38 @@ func xafFindLastNl(s any, i any) any {
 }
 
 // Construct a CST item pairing a node with its leading trivia and end-of-line comment.
+// macro
 func xafMkItem(triv any, node any, eol any) any {
-	return []any{alSym("item"), triv, node, eol}
+	return alQuasiquote(alList(alSym("vec"), alList(alSym("quote"), alSym("item")), alUnquote(triv), alUnquote(node), alUnquote(eol)))
 }
 
 // Access the leading comments and blank-line markers attached to a CST item.
+// macro
 func xafItemTriv(it any) any {
-	return alAt(it, 1)
+	return alQuasiquote(alList(alSym("at"), alUnquote(it), 1))
 }
 
 // Access the underlying CST node wrapped by an item.
+// macro
 func xafItemNode(it any) any {
-	return alAt(it, 2)
+	return alQuasiquote(alList(alSym("at"), alUnquote(it), 2))
 }
 
 // Access the trailing same-line comment string attached to a CST item.
+// macro
 func xafItemEol(it any) any {
-	return alAt(it, 3)
+	return alQuasiquote(alList(alSym("at"), alUnquote(it), 3))
 }
 
 // Read the structural tag ('atom, 'quote, 'list, 'vec, or 'dot) of a CST node.
+// macro
 func xafNodeKind(nd any) any {
-	return alAt(nd, 0)
+	return alQuasiquote(alList(alSym("at"), alUnquote(nd), 0))
 }
 
 // Read a CST node's original source start offset (-1 for rewritten synthetic nodes).
-func xafNodeStart(nd any) any {
-	k := alAt(nd, 0)
-	if alEq(k, alSym("atom")) {
-		return alAt(nd, 3)
-	} else if alEq(k, alSym("quote")) {
-		return alAt(nd, 3)
-	} else if alEq(k, alSym("dot")) {
+func xafNodeStart(nd []any) int64 {
+	if alEq(alAt(nd, 0), alSym("dot")) {
 		return alAt(nd, 4)
 	} else {
 		return alAt(nd, 3)
@@ -543,13 +557,8 @@ func xafNodeStart(nd any) any {
 }
 
 // Read a CST node's original source end offset for verbatim span emission.
-func xafNodeEnd(nd any) any {
-	k := alAt(nd, 0)
-	if alEq(k, alSym("atom")) {
-		return alAt(nd, 4)
-	} else if alEq(k, alSym("quote")) {
-		return alAt(nd, 4)
-	} else if alEq(k, alSym("dot")) {
+func xafNodeEnd(nd []any) int64 {
+	if alEq(alAt(nd, 0), alSym("dot")) {
 		return alAt(nd, 5)
 	} else {
 		return alAt(nd, 4)
@@ -557,13 +566,8 @@ func xafNodeEnd(nd any) any {
 }
 
 // Read a CST node's original starting column to compute reindentation deltas.
-func xafNodeCol(nd any) any {
-	k := alAt(nd, 0)
-	if alEq(k, alSym("atom")) {
-		return alAt(nd, 5)
-	} else if alEq(k, alSym("quote")) {
-		return alAt(nd, 5)
-	} else if alEq(k, alSym("dot")) {
+func xafNodeCol(nd []any) int64 {
+	if alEq(alAt(nd, 0), alSym("dot")) {
 		return alAt(nd, 6)
 	} else {
 		return alAt(nd, 5)
@@ -571,8 +575,9 @@ func xafNodeCol(nd any) any {
 }
 
 // Distinguish symbol atoms (including |...| escapes) from strings and numeric literals.
+// macro
 func xafIsSymNode(nd any) any {
-	return alAnd(alEq(alAt(nd, 0), alSym("atom")), func() any { return alAt(nd, 6) })
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("nd#"), alUnquote(nd))), alList(alSym("and"), alList(alSym("eq"), alList(alSym("at"), alSym("nd#"), 0), alList(alSym("quote"), alSym("atom"))), alList(alSym("at"), alSym("nd#"), 6))))
 }
 
 // Exactly parse-lisp's number grammar (xa-std-is-int-str / xa-std-fl-lit-p): an integer is -?DIGITS; an f64 literal is
@@ -593,11 +598,18 @@ func xafDigitsEnd(s string, i int64, n int64) int64 {
 }
 
 // Validate and advance past an optional float exponent (`e`/`E` with sign and digits).
-func xafExpEnd(s any, i any, n any) any {
-	if ((i < n) && ((alAt(s, i) == 101) || (alAt(s, i) == 69))) {
+func xafExpEnd(s string, i int64, n int64) int64 {
+	if ((i < n) &&
+		alTruthy(func() any {
+			c := alAt(s, i)
+			return ((c == 101) || (c == 69))
+		}())) {
 		j := func() any {
 			if ((alWrap((i + 1)) < n) &&
-				((alAt(s, alWrap((i + 1))) == 45) || (alAt(s, alWrap((i + 1))) == 43))) {
+				alTruthy(func() any {
+					c1 := alAt(s, alWrap((i + 1)))
+					return ((c1 == 45) || (c1 == 43))
+				}())) {
 				return alWrap((i + 2))
 			} else {
 				return alWrap((i + 1))
@@ -615,13 +627,13 @@ func xafExpEnd(s any, i any, n any) any {
 }
 
 // Classify whether an unquoted atom token parses as an integer or f64 literal in parse-lisp.
-func xafAtomIsNumP(raw any) any {
+func xafAtomIsNumP(raw string) bool {
 	n := alLen(raw)
 	if (n == 0) {
 		return nil
 	} else {
 		c0 := alAt(raw, 0)
-		if (!(((c0 >= 48) && (c0 <= 57)) || (c0 == 45) || (c0 == 43))) {
+		if ((c0 > 57) || (!((c0 >= 48) || (c0 == 45) || (c0 == 43)))) {
 			return nil
 		} else {
 			i1 := func() any { if ((c0 == 45) || (c0 == 43)) { return 1 }; return 0 }()
@@ -637,7 +649,7 @@ func xafAtomIsNumP(raw any) any {
 					return (!(c0 == 43))
 				} else {
 					e3 := xafExpEnd(raw, e2, n)
-					return alAnd((e3 == n), func() any { return alOr(dot, func() any { return (e3 > e2) }) })
+					return ((e3 == n) && (alTruthy(dot) || (e3 > e2)))
 				}
 			}
 		}
@@ -691,12 +703,9 @@ func xafBarLow(raw any) any {
 }
 
 // Return the canonical lowercased matching key of a symbol node, or nil for non-symbols.
+// macro
 func xafSymLow(nd any) any {
-	if alTruthy(xafIsSymNode(nd)) {
-		return alAt(nd, 2)
-	} else {
-		return nil
-	}
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("nd#"), alUnquote(nd))), alList(alSym("if"), alList(alSym("and"), alList(alSym("eq"), alList(alSym("at"), alSym("nd#"), 0), alList(alSym("quote"), alSym("atom"))), alList(alSym("at"), alSym("nd#"), 6)), alList(alSym("at"), alSym("nd#"), 2), nil)))
 }
 
 // Extract the lowercased head symbol name of a non-empty list node for form dispatch.
@@ -713,57 +722,51 @@ func xafListHeadLow(nd []any) any {
 	}
 }
 
-// Scan an escaped string or |symbol| in one pass, carrying the last line start.
+// Advance line-start offset `ls` to the byte immediately after the last `\n` in `[i, end)` using SIMD byte search.
+// local
+func xafLastNlIn(src string, i int64, end int64, ls int64) int64 {
+	nl := bytesFindByteIn(src, i, end, 10)
+	if (nl < 0) {
+		return ls
+	} else {
+		return xafLastNlIn(src, alWrap((nl + 1)), end, alWrap((nl + 1)))
+	}
+}
+
+// Scan an escaped string or |symbol| using SIMD delimiter/escape search, carrying the last line start (skip when `ls < 0`).
 func xafSkipLitLoop(src string, i int64, n int64, term int64, ls int64) (any, any, any) {
 	if (i >= n) {
 		return nil, func() any { if (term == 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }(), ls
 	} else {
-		c := alAt(src, i)
-		next := alWrap((i + 1))
-		if (c == term) {
-			return true, next, ls
-		} else if (c == 92) {
-			if (next >= n) {
-				return xafSkipLitLoop(src, n, n, term, ls)
+		q := bytesFindByteIn(src, i, n, term)
+		if (q < 0) {
+			return nil, func() any { if (term == 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }(), ls
+		} else {
+			bs := bytesFindByteIn(src, i, q, 92)
+			if (bs < 0) {
+				return true, alWrap((q + 1)), func() any { if (ls < 0) { return ls }; return xafLastNlIn(src, i, q, ls) }()
 			} else {
-				after := alWrap((next + 1))
-				return xafSkipLitLoop(
-					src,
-					after,
-					n,
-					term,
-					func() any { if (alAt(src, next) == 10) { return after }; return ls }(),
-				)
+				after := alWrap((bs + 2))
+				if (after >= n) {
+					return nil, func() any { if (term == 34) { return "Unterminated string literal" }; return "Unterminated |symbol|" }(), ls
+				} else {
+					return xafSkipLitLoop(
+						src,
+						after,
+						n,
+						term,
+						func() any { if (ls < 0) { return ls }; return xafLastNlIn(src, i, after, ls) }(),
+					)
+				}
 			}
-		} else {
-			return xafSkipLitLoop(src, next, n, term, func() any { if (c == 10) { return next }; return ls }())
 		}
 	}
 }
 
-// Check whether an ASCII string contains any uppercase A..Z byte, avoiding string-downcase allocation when already lowercase.
-// local
-func xafHasUpperP(s string, i int64, n int64) bool {
-	if (i >= n) {
-		return nil
-	} else {
-		c := alAt(s, i)
-		if ((c >= 65) && (c <= 90)) {
-			return true
-		} else {
-			return xafHasUpperP(s, alWrap((i + 1)), n)
-		}
-	}
-}
-
-// Return `s` unchanged when already lowercase, falling back to `string-downcase` only when A..Z is present.
-// local
-func xafFastDowncase(s string) string {
-	if alTruthy(xafHasUpperP(s, 0, alLen(s))) {
-		return stringDowncase(s)
-	} else {
-		return s
-	}
+// Return `s` lowercased via the runtime SWAR zero-alloc fast path (returns `s` directly when already lowercase).
+// macro
+func xafFastDowncase(s any) any {
+	return alQuasiquote(alList(alSym("string-downcase"), alUnquote(s)))
 }
 
 // Advance past contiguous horizontal ASCII whitespace (` `, `\t`, `\r`) in a tight loop.
@@ -794,28 +797,44 @@ func xafScanEolCmt(src string, i int64, n int64) (any, any) {
 	}
 }
 
-// Advance past leading trivia, also tracking current line-start offset ls in O(1).
+// Advance past leading trivia, also tracking current line-start offset ls in O(1) via SIMD newline checks.
 // Collect leading comments and blank-line separators preceding the next token.
 func xafScanTriviaLoop(src string, i int64, n int64, nls int64, ls int64, acc any) (any, any, any) {
 	if (i >= n) {
-		return reverse(acc), i, ls
+		return func() any { if (acc == nil) { return nil }; return reverse(acc) }(), i, ls
 	} else {
 		c := alAt(src, i)
 		if ((c == 32) || (c == 9) || (c == 13)) {
 			return xafScanTriviaLoop(src, xafSkipHorizWs(src, alWrap((i + 1)), n), n, nls, ls, acc)
 		} else if (c == 10) {
-			next := bytesSkipWs(src, alWrap((i + 1)))
-			last := xafFindLastNl(src, alWrap((next - 1)))
-			blank := ((nls > 0) || (last > i))
-			n2 := func() any { if alTruthy(blank) { return 2 }; return 1 }()
-			return xafScanTriviaLoop(
-				src,
-				next,
-				n,
-				n2,
-				alWrap((last + 1)),
-				func() any { if (alTruthy(blank) && (nls < 2)) { return alCons(alCons(alSym("blank"), 1), acc) }; return acc }(),
-			)
+			i1 := alWrap((i + 1))
+			next := bytesSkipWs(src, i1)
+			nl2 := bytesFindByteIn(src, i1, next, 10)
+			if (nl2 < 0) {
+				if ((nls == 0) && (acc == nil) && (next < n) && (!(alAt(src, next) == 59))) {
+					return nil, next, i1
+				} else {
+					blank := (nls > 0)
+					return xafScanTriviaLoop(
+						src,
+						next,
+						n,
+						func() any { if alTruthy(blank) { return 2 }; return 1 }(),
+						i1,
+						func() any { if (alTruthy(blank) && (nls < 2)) { return alCons(alCons(alSym("blank"), 1), acc) }; return acc }(),
+					)
+				}
+			} else {
+				ls2 := xafLastNlIn(src, alWrap((nl2 + 1)), next, alWrap((nl2 + 1)))
+				return xafScanTriviaLoop(
+					src,
+					next,
+					n,
+					2,
+					ls2,
+					func() any { if (nls < 2) { return alCons(alCons(alSym("blank"), 1), acc) }; return acc }(),
+				)
+			}
 		} else if (c == 59) {
 			nl := bytesFindByte(src, i, 10)
 			end := func() any { if (nl < 0) { return n }; return nl }()
@@ -824,7 +843,7 @@ func xafScanTriviaLoop(src string, i int64, n int64, nls int64, ls int64, acc an
 			ls2 := func() any { if (nl < 0) { return ls }; return alWrap((nl + 1)) }()
 			return xafScanTriviaLoop(src, nxt, n, 1, ls2, alCons(alCons(alSym("cmt"), txt), acc))
 		} else {
-			return reverse(acc), i, ls
+			return func() any { if (acc == nil) { return nil }; return reverse(acc) }(), i, ls
 		}
 	}
 }
@@ -884,6 +903,107 @@ func xafMergeDotTail(dotIt any, tailIt any) any {
 	)
 }
 
+// Constant 94-entry printable ASCII 1-byte string table (bytes 33..126) stored in read-only data so 1-char atoms avoid `sub` and allocation.
+// local
+func xafAscii33() []any {
+	return []any{
+		"!",
+		"\"",
+		"#",
+		"$",
+		"%",
+		"&",
+		"'",
+		"(",
+		")",
+		"*",
+		"+",
+		",",
+		"-",
+		".",
+		"/",
+		"0",
+		"1",
+		"2",
+		"3",
+		"4",
+		"5",
+		"6",
+		"7",
+		"8",
+		"9",
+		":",
+		";",
+		"<",
+		"=",
+		">",
+		"?",
+		"@",
+		"A",
+		"B",
+		"C",
+		"D",
+		"E",
+		"F",
+		"G",
+		"H",
+		"I",
+		"J",
+		"K",
+		"L",
+		"M",
+		"N",
+		"O",
+		"P",
+		"Q",
+		"R",
+		"S",
+		"T",
+		"U",
+		"V",
+		"W",
+		"X",
+		"Y",
+		"Z",
+		"[",
+		"\\",
+		"]",
+		"^",
+		"_",
+		"`",
+		"a",
+		"b",
+		"c",
+		"d",
+		"e",
+		"f",
+		"g",
+		"h",
+		"i",
+		"j",
+		"k",
+		"l",
+		"m",
+		"n",
+		"o",
+		"p",
+		"q",
+		"r",
+		"s",
+		"t",
+		"u",
+		"v",
+		"w",
+		"x",
+		"y",
+		"z",
+		"{",
+		"|",
+		"}",
+		"~",
+	}
+}
+
 // Finish one streaming item at top level; otherwise tail-call the specialized reader.
 // macro
 func xafParseNext(single any, loop any, src any, pos any, n any, ls any, frames any, item any, ritems any) any {
@@ -911,10 +1031,36 @@ func xafDefineParseAdd(single any, name any, loop any) any {
 	return alQuasiquote(alList(alSym("def-"), alUnquote(name), alList(alList(alSym("src"), alSym("str")), alList(alSym("end-pos"), alSym("i64")), alList(alSym("n"), alSym("i64")), alList(alSym("ls"), alSym("i64")), alList(alSym("frames"), alList(alSym("list"), alSym("vec"))), alList(alSym("quotes"), alList(alSym("list"), alSym("vec"))), alList(alSym("triv"), alList(alSym("list"), alSym("pair"))), alList(alSym("ritems"), alList(alSym("list"), alSym("vec"))), alList(alSym("node"), alSym("vec"))), alList(alSym("cond"), alList(alList(alSym("not"), alList(alSym("null"), alSym("quotes"))), alList(alSym("bind"), alList(alSym("next"), alSym("item")), alList(alSym("xaf-attach-node"), alSym("src"), alSym("node"), alSym("end-pos"), alSym("quotes"), alSym("triv")), alList(alSym("xaf-parse-next"), alUnquote(single), alUnquote(loop), alSym("src"), alSym("next"), alSym("n"), alSym("ls"), alSym("frames"), alSym("item"), alSym("ritems")))), alList(alList(alSym("fx>="), alSym("end-pos"), alSym("n")), alList(alSym("xaf-parse-next"), alUnquote(single), alUnquote(loop), alSym("src"), alSym("n"), alSym("n"), alSym("ls"), alSym("frames"), alList(alSym("vec"), alList(alSym("quote"), alSym("item")), alSym("triv"), alSym("node"), ""), alSym("ritems"))), alList(true, alList(alSym("let"), alList(alList(alSym("c1"), alList(alSym("byte"), alSym("src"), alSym("end-pos")))), alList(alSym("cond"), alList(alList(alSym("or"), alList(alSym("fx="), alSym("c1"), 41), alList(alSym("fx="), alSym("c1"), 10)), alList(alSym("xaf-parse-next"), alUnquote(single), alUnquote(loop), alSym("src"), alSym("end-pos"), alSym("n"), alSym("ls"), alSym("frames"), alList(alSym("vec"), alList(alSym("quote"), alSym("item")), alSym("triv"), alSym("node"), ""), alSym("ritems"))), alList(alList(alSym("and"), alList(alSym("fx="), alSym("c1"), 32), alList(alSym("fx<"), alList(alSym("fx+"), alSym("end-pos"), 1), alSym("n")), alList(alSym("let"), alList(alList(alSym("c2"), alList(alSym("byte"), alSym("src"), alList(alSym("fx+"), alSym("end-pos"), 1)))), alList(alSym("and"), alList(alSym("fx>"), alSym("c2"), 32), alList(alSym("not"), alList(alSym("fx="), alSym("c2"), 59))))), alList(alSym("xaf-parse-next"), alUnquote(single), alUnquote(loop), alSym("src"), alList(alSym("fx+"), alSym("end-pos"), 1), alSym("n"), alSym("ls"), alSym("frames"), alList(alSym("vec"), alList(alSym("quote"), alSym("item")), alSym("triv"), alSym("node"), ""), alSym("ritems"))), alList(true, alList(alSym("bind"), alList(alSym("eol"), alSym("next")), alList(alSym("xaf-scan-eol-cmt"), alSym("src"), alSym("end-pos"), alSym("n")), alList(alSym("xaf-parse-next"), alUnquote(single), alUnquote(loop), alSym("src"), alSym("next"), alSym("n"), alSym("ls"), alSym("frames"), alList(alSym("vec"), alList(alSym("quote"), alSym("item")), alSym("triv"), alSym("node"), alSym("eol")), alSym("ritems"))))))))))
 }
 
+// Inline common-case attach when `quotes` is nil and next byte is `)` or ` ` + non-comment token, skipping the call to `attach`.
+// macro
+func xafParseAttachFast(single any, loop any, attach any, src any, endPos any, n any, ls any, frames any, quotes any, triv any, ritems any, node any) any {
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("ep#"), alUnquote(endPos)), alList(alSym("nd#"), alUnquote(node))), alList(alSym("if"), alList(alSym("and"), alList(alSym("null"), alUnquote(quotes)), alList(alSym("fx<"), alSym("ep#"), alUnquote(n))), alList(alSym("let"), alList(alList(alSym("c1#"), alList(alSym("byte"), alUnquote(src), alSym("ep#")))), alList(alSym("cond"), alList(alList(alSym("or"), alList(alSym("fx="), alSym("c1#"), 41), alList(alSym("fx="), alSym("c1#"), 10)), alList(alSym("xaf-parse-next"), alUnquote(single), alUnquote(loop), alUnquote(src), alSym("ep#"), alUnquote(n), alUnquote(ls), alUnquote(frames), alList(alSym("vec"), alList(alSym("quote"), alSym("item")), alUnquote(triv), alSym("nd#"), ""), alUnquote(ritems))), alList(alList(alSym("and"), alList(alSym("fx="), alSym("c1#"), 32), alList(alSym("fx<"), alList(alSym("fx+"), alSym("ep#"), 1), alUnquote(n)), alList(alSym("let"), alList(alList(alSym("c2#"), alList(alSym("byte"), alUnquote(src), alList(alSym("fx+"), alSym("ep#"), 1)))), alList(alSym("and"), alList(alSym("fx>"), alSym("c2#"), 32), alList(alSym("not"), alList(alSym("fx="), alSym("c2#"), 59))))), alList(alSym("xaf-parse-next"), alUnquote(single), alUnquote(loop), alUnquote(src), alList(alSym("fx+"), alSym("ep#"), 1), alUnquote(n), alUnquote(ls), alUnquote(frames), alList(alSym("vec"), alList(alSym("quote"), alSym("item")), alUnquote(triv), alSym("nd#"), ""), alUnquote(ritems))), alList(true, alList(alUnquote(attach), alUnquote(src), alSym("ep#"), alUnquote(n), alUnquote(ls), alUnquote(frames), alUnquote(quotes), alUnquote(triv), alUnquote(ritems), alSym("nd#"))))), alList(alUnquote(attach), alUnquote(src), alSym("ep#"), alUnquote(n), alUnquote(ls), alUnquote(frames), alUnquote(quotes), alUnquote(triv), alUnquote(ritems), alSym("nd#")))))
+}
+
 // Generate both readers from one scanner so full and streaming mode recognize identical tokens.
 // macro
 func xafDefineParseLoop(single any, loop any, attach any) any {
-	return alQuasiquote(alList(alSym("def-"), alUnquote(loop), alList(alList(alSym("src"), alSym("str")), alList(alSym("i"), alSym("i64")), alList(alSym("n"), alSym("i64")), alList(alSym("ls"), alSym("i64")), alList(alSym("frames"), alList(alSym("list"), alSym("vec"))), alList(alSym("quotes"), alList(alSym("list"), alSym("vec"))), alList(alSym("ritems"), alList(alSym("list"), alSym("vec")))), alList(alSym("bind"), alList(alSym("triv"), alSym("p"), alSym("ls1")), alList(alSym("if"), alList(alSym("and"), alList(alSym("fx<"), alSym("i"), alSym("n")), alList(alSym("let"), alList(alList(alSym("c0"), alList(alSym("byte"), alSym("src"), alSym("i")))), alList(alSym("and"), alList(alSym("fx>"), alSym("c0"), 32), alList(alSym("not"), alList(alSym("fx="), alSym("c0"), 59))))), alList(alSym("values"), nil, alSym("i"), alSym("ls")), alList(alSym("xaf-scan-trivia-loop"), alSym("src"), alSym("i"), alSym("n"), 0, alSym("ls"), nil)), alList(alSym("if"), alList(alSym("fx>="), alSym("p"), alSym("n")), alList(alSym("if"), alList(alSym("or"), alList(alSym("pairp"), alSym("frames")), alList(alSym("pairp"), alSym("quotes"))), alList(alSym("xaf-parse-error"), alUnquote(single), "Unclosed '(' or '#(' or dangling quote", alSym("n"), alSym("ls1")), alUnquote(func() any { if alTruthy(single) { return []any{alSym("values"), []any{alSym("quote"), alSym("eof")}, nil, alSym("n"), alSym("ls1")} }; return []any{alSym("values"), true, []any{alSym("reverse"), alSym("ritems")}, alSym("triv")} }())), alList(alSym("let"), alList(alList(alSym("c"), alList(alSym("byte"), alSym("src"), alSym("p")))), alList(alSym("cond"), alList(alList(alSym("or"), alList(alSym("fx="), alSym("c"), 39), alList(alSym("fx="), alSym("c"), 96), alList(alSym("fx="), alSym("c"), 44)), alList(alSym("let*"), alList(alList(alSym("splice"), alList(alSym("and"), alList(alSym("fx="), alSym("c"), 44), alList(alSym("fx<"), alList(alSym("fx+"), alSym("p"), 1), alSym("n")), alList(alSym("fx="), alList(alSym("byte"), alSym("src"), alList(alSym("fx+"), alSym("p"), 1)), 64))), alList(alSym("qstr"), alList(alSym("cond"), alList(alList(alSym("fx="), alSym("c"), 39), "'"), alList(alList(alSym("fx="), alSym("c"), 96), "`"), alList(alSym("splice"), ",@"), alList(true, ","))), alList(alSym("next"), alList(alSym("fx+"), alSym("p"), alList(alSym("if"), alSym("splice"), 2, 1)))), alList(alUnquote(loop), alSym("src"), alSym("next"), alSym("n"), alSym("ls1"), alSym("frames"), alList(alSym("cons"), alList(alSym("vec"), alSym("qstr"), alSym("p"), alList(alSym("fx-"), alSym("p"), alSym("ls1")), alSym("triv")), alSym("quotes")), alSym("ritems")))), alList(alList(alSym("or"), alList(alSym("fx="), alSym("c"), 40), alList(alSym("and"), alList(alSym("fx="), alSym("c"), 35), alList(alSym("fx<"), alList(alSym("fx+"), alSym("p"), 1), alSym("n")), alList(alSym("fx="), alList(alSym("byte"), alSym("src"), alList(alSym("fx+"), alSym("p"), 1)), 40))), alList(alSym("let"), alList(alList(alSym("fr"), alList(alSym("vec"), alList(alSym("if"), alList(alSym("fx="), alSym("c"), 40), alList(alSym("quote"), alSym("list")), alList(alSym("quote"), alSym("vec"))), alSym("p"), alList(alSym("fx-"), alSym("p"), alSym("ls1")), alSym("ritems"), alSym("quotes"), alSym("triv")))), alList(alUnquote(loop), alSym("src"), alList(alSym("fx+"), alSym("p"), alList(alSym("if"), alList(alSym("fx="), alSym("c"), 40), 1, 2)), alSym("n"), alSym("ls1"), alList(alSym("cons"), alSym("fr"), alSym("frames")), nil, nil))), alList(alList(alSym("fx="), alSym("c"), 41), alList(alSym("if"), alList(alSym("or"), alList(alSym("null"), alSym("frames")), alList(alSym("pairp"), alSym("quotes"))), alList(alSym("xaf-parse-error"), alUnquote(single), "Unexpected ')'", alSym("p"), alSym("ls1")), alList(alSym("let*"), alList(alList(alSym("fr"), alList(alSym("car"), alSym("frames"))), alList(alSym("kind"), alList(alSym("at"), alSym("fr"), 0)), alList(alSym("start"), alList(alSym("at"), alSym("fr"), 1)), alList(alSym("col"), alList(alSym("at"), alSym("fr"), 2)), alList(alSym("end-pos"), alList(alSym("fx+"), alSym("p"), 1)), alList(alSym("dotted"), alList(alSym("xaf-dot-penult-p"), alSym("ritems")))), alList(alSym("if"), alList(alSym("and"), alSym("dotted"), alList(alSym("eq"), alSym("kind"), alList(alSym("quote"), alSym("vec")))), alList(alSym("xaf-parse-error"), alUnquote(single), "Dotted pair syntax not allowed inside vector literal", alSym("p"), alSym("ls1")), alList(alSym("let"), alList(alList(alSym("node"), alList(alSym("if"), alSym("dotted"), alList(alSym("vec"), alList(alSym("quote"), alSym("dot")), alList(alSym("reverse"), alList(alSym("cddr"), alSym("ritems"))), alList(alSym("xaf-merge-dot-tail"), alList(alSym("cadr"), alSym("ritems")), alList(alSym("car"), alSym("ritems"))), alSym("triv"), alSym("start"), alSym("end-pos"), alSym("col")), alList(alSym("vec"), alSym("kind"), alList(alSym("reverse"), alSym("ritems")), alSym("triv"), alSym("start"), alSym("end-pos"), alSym("col"))))), alList(alUnquote(attach), alSym("src"), alSym("end-pos"), alSym("n"), alSym("ls1"), alList(alSym("cdr"), alSym("frames")), alList(alSym("at"), alSym("fr"), 4), alList(alSym("at"), alSym("fr"), 5), alList(alSym("at"), alSym("fr"), 3), alSym("node"))))))), alList(alList(alSym("or"), alList(alSym("fx="), alSym("c"), 34), alList(alSym("fx="), alSym("c"), 124)), alList(alSym("bind"), alList(alSym("ok"), alSym("end-pos"), alSym("ls2")), alList(alSym("xaf-skip-lit-loop"), alSym("src"), alList(alSym("fx+"), alSym("p"), 1), alSym("n"), alSym("c"), alSym("ls1")), alList(alSym("if"), alList(alSym("null"), alSym("ok")), alList(alSym("xaf-parse-error"), alUnquote(single), alSym("end-pos"), alSym("p"), alSym("ls1")), alList(alSym("let*"), alList(alList(alSym("raw"), alList(alSym("sub"), alSym("src"), alSym("p"), alSym("end-pos"))), alList(alSym("node"), alList(alSym("vec"), alList(alSym("quote"), alSym("atom")), alSym("raw"), alList(alSym("if"), alList(alSym("fx="), alSym("c"), 34), alSym("raw"), alList(alSym("xaf-bar-low"), alSym("raw"))), alSym("p"), alSym("end-pos"), alList(alSym("fx-"), alSym("p"), alSym("ls1")), alList(alSym("not"), alList(alSym("fx="), alSym("c"), 34))))), alList(alUnquote(attach), alSym("src"), alSym("end-pos"), alSym("n"), alSym("ls2"), alSym("frames"), alSym("quotes"), alSym("triv"), alSym("ritems"), alSym("node")))))), alList(true, alList(alSym("let*"), alList(alList(alSym("end-pos"), alList(alSym("bytes-scan-atom"), alSym("src"), alSym("p"))), alList(alSym("raw"), alList(alSym("sub"), alSym("src"), alSym("p"), alSym("end-pos"))), alList(alSym("numeric"), alList(alSym("and"), alList(alSym("or"), alList(alSym("fx="), alSym("c"), 45), alList(alSym("fx="), alSym("c"), 43), alList(alSym("and"), alList(alSym("fx>="), alSym("c"), 48), alList(alSym("fx<="), alSym("c"), 57))), alList(alSym("xaf-atom-is-num-p"), alSym("raw")))), alList(alSym("node"), alList(alSym("vec"), alList(alSym("quote"), alSym("atom")), alSym("raw"), alList(alSym("xaf-fast-downcase"), alSym("raw")), alSym("p"), alSym("end-pos"), alList(alSym("fx-"), alSym("p"), alSym("ls1")), alList(alSym("not"), alSym("numeric"))))), alList(alUnquote(attach), alSym("src"), alSym("end-pos"), alSym("n"), alSym("ls1"), alSym("frames"), alSym("quotes"), alSym("triv"), alSym("ritems"), alSym("node"))))))))))
+	return alQuasiquote(alList(alSym("def-"), alUnquote(loop), alList(alList(alSym("src"), alSym("str")), alList(alSym("i"), alSym("i64")), alList(alSym("n"), alSym("i64")), alList(alSym("ls"), alSym("i64")), alList(alSym("frames"), alList(alSym("list"), alSym("vec"))), alList(alSym("quotes"), alList(alSym("list"), alSym("vec"))), alList(alSym("ritems"), alList(alSym("list"), alSym("vec")))), alList(alSym("bind"), alList(alSym("triv"), alSym("p"), alSym("ls1")), alList(alSym("if"), alList(alSym("and"), alList(alSym("fx<"), alSym("i"), alSym("n")), alList(alSym("let"), alList(alList(alSym("c0"), alList(alSym("byte"), alSym("src"), alSym("i")))), alList(alSym("and"), alList(alSym("fx>"), alSym("c0"), 32), alList(alSym("not"), alList(alSym("fx="), alSym("c0"), 59))))), alList(alSym("values"), nil, alSym("i"), alSym("ls")), alList(alSym("xaf-scan-trivia-loop"), alSym("src"), alSym("i"), alSym("n"), 0, alSym("ls"), nil)), alList(alSym("if"), alList(alSym("fx>="), alSym("p"), alSym("n")), alList(alSym("if"), alList(alSym("or"), alList(alSym("pairp"), alSym("frames")), alList(alSym("pairp"), alSym("quotes"))), alList(alSym("xaf-parse-error"), alUnquote(single), "Unclosed '(' or '#(' or dangling quote", alSym("n"), alSym("ls1")), alUnquote(func() any {
+		if alTruthy(single) {
+			return []any{alSym("values"), []any{alSym("quote"), alSym("eof")}, nil, alSym("n"), alSym("ls1")}
+		} else {
+			return []any{
+				alSym("values"),
+				true,
+				[]any{
+					alSym("if"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("null"), alSym("ritems")},
+						[]any{alSym("null"), []any{alSym("cdr"), alSym("ritems")}},
+					},
+					alSym("ritems"),
+					[]any{alSym("reverse"), alSym("ritems")},
+				},
+				alSym("triv"),
+			}
+		}
+	}())), alList(alSym("let"), alList(alList(alSym("c"), alList(alSym("byte"), alSym("src"), alSym("p")))), alList(alSym("cond"), alList(alList(alSym("or"), alList(alSym("fx="), alSym("c"), 39), alList(alSym("fx="), alSym("c"), 96), alList(alSym("fx="), alSym("c"), 44)), alList(alSym("let*"), alList(alList(alSym("splice"), alList(alSym("and"), alList(alSym("fx="), alSym("c"), 44), alList(alSym("fx<"), alList(alSym("fx+"), alSym("p"), 1), alSym("n")), alList(alSym("fx="), alList(alSym("byte"), alSym("src"), alList(alSym("fx+"), alSym("p"), 1)), 64))), alList(alSym("qstr"), alList(alSym("cond"), alList(alList(alSym("fx="), alSym("c"), 39), "'"), alList(alList(alSym("fx="), alSym("c"), 96), "`"), alList(alSym("splice"), ",@"), alList(true, ","))), alList(alSym("next"), alList(alSym("fx+"), alSym("p"), alList(alSym("if"), alSym("splice"), 2, 1)))), alList(alUnquote(loop), alSym("src"), alSym("next"), alSym("n"), alSym("ls1"), alSym("frames"), alList(alSym("cons"), alList(alSym("vec"), alSym("qstr"), alSym("p"), alList(alSym("fx-"), alSym("p"), alSym("ls1")), alSym("triv")), alSym("quotes")), alSym("ritems")))), alList(alList(alSym("or"), alList(alSym("fx="), alSym("c"), 40), alList(alSym("and"), alList(alSym("fx="), alSym("c"), 35), alList(alSym("fx<"), alList(alSym("fx+"), alSym("p"), 1), alSym("n")), alList(alSym("fx="), alList(alSym("byte"), alSym("src"), alList(alSym("fx+"), alSym("p"), 1)), 40))), alList(alSym("let"), alList(alList(alSym("fr"), alList(alSym("vec"), alList(alSym("if"), alList(alSym("fx="), alSym("c"), 40), alList(alSym("quote"), alSym("list")), alList(alSym("quote"), alSym("vec"))), alSym("p"), alList(alSym("fx-"), alSym("p"), alSym("ls1")), alSym("ritems"), alSym("quotes"), alSym("triv")))), alList(alUnquote(loop), alSym("src"), alList(alSym("fx+"), alSym("p"), alList(alSym("if"), alList(alSym("fx="), alSym("c"), 40), 1, 2)), alSym("n"), alSym("ls1"), alList(alSym("cons"), alSym("fr"), alSym("frames")), nil, nil))), alList(alList(alSym("fx="), alSym("c"), 41), alList(alSym("if"), alList(alSym("or"), alList(alSym("null"), alSym("frames")), alList(alSym("pairp"), alSym("quotes"))), alList(alSym("xaf-parse-error"), alUnquote(single), "Unexpected ')'", alSym("p"), alSym("ls1")), alList(alSym("let*"), alList(alList(alSym("fr"), alList(alSym("car"), alSym("frames"))), alList(alSym("kind"), alList(alSym("at"), alSym("fr"), 0)), alList(alSym("start"), alList(alSym("at"), alSym("fr"), 1)), alList(alSym("col"), alList(alSym("at"), alSym("fr"), 2)), alList(alSym("end-pos"), alList(alSym("fx+"), alSym("p"), 1)), alList(alSym("dotted"), alList(alSym("and"), alList(alSym("pairp"), alSym("ritems")), alList(alSym("pairp"), alList(alSym("cdr"), alSym("ritems"))), alList(alSym("pairp"), alList(alSym("cddr"), alSym("ritems"))), alList(alSym("let"), alList(alList(alSym("dnd"), alList(alSym("at"), alList(alSym("cadr"), alSym("ritems")), 2))), alList(alSym("and"), alList(alSym("eq"), alList(alSym("at"), alSym("dnd"), 0), alList(alSym("quote"), alSym("atom"))), alList(alSym("let"), alList(alList(alSym("draw"), alList(alSym("at"), alSym("dnd"), 1))), alList(alSym("and"), alList(alSym("fx="), alList(alSym("len"), alSym("draw")), 1), alList(alSym("fx="), alList(alSym("byte"), alSym("draw"), 0), 46)))))))), alList(alSym("if"), alList(alSym("and"), alSym("dotted"), alList(alSym("eq"), alSym("kind"), alList(alSym("quote"), alSym("vec")))), alList(alSym("xaf-parse-error"), alUnquote(single), "Dotted pair syntax not allowed inside vector literal", alSym("p"), alSym("ls1")), alList(alSym("let"), alList(alList(alSym("node"), alList(alSym("if"), alSym("dotted"), alList(alSym("vec"), alList(alSym("quote"), alSym("dot")), alList(alSym("reverse"), alList(alSym("cddr"), alSym("ritems"))), alList(alSym("xaf-merge-dot-tail"), alList(alSym("cadr"), alSym("ritems")), alList(alSym("car"), alSym("ritems"))), alSym("triv"), alSym("start"), alSym("end-pos"), alSym("col")), alList(alSym("vec"), alSym("kind"), alList(alSym("if"), alList(alSym("or"), alList(alSym("null"), alSym("ritems")), alList(alSym("null"), alList(alSym("cdr"), alSym("ritems")))), alSym("ritems"), alList(alSym("reverse"), alSym("ritems"))), alSym("triv"), alSym("start"), alSym("end-pos"), alSym("col"))))), alList(alSym("xaf-parse-attach-fast"), alUnquote(single), alUnquote(loop), alUnquote(attach), alSym("src"), alSym("end-pos"), alSym("n"), alSym("ls1"), alList(alSym("cdr"), alSym("frames")), alList(alSym("at"), alSym("fr"), 4), alList(alSym("at"), alSym("fr"), 5), alList(alSym("at"), alSym("fr"), 3), alSym("node"))))))), alList(alList(alSym("or"), alList(alSym("fx="), alSym("c"), 34), alList(alSym("fx="), alSym("c"), 124)), alList(alSym("bind"), alList(alSym("ok"), alSym("end-pos"), alSym("ls2")), alList(alSym("xaf-skip-lit-loop"), alSym("src"), alList(alSym("fx+"), alSym("p"), 1), alSym("n"), alSym("c"), alSym("ls1")), alList(alSym("if"), alList(alSym("null"), alSym("ok")), alList(alSym("xaf-parse-error"), alUnquote(single), alSym("end-pos"), alSym("p"), alSym("ls1")), alList(alSym("let*"), alList(alList(alSym("raw"), alList(alSym("sub"), alSym("src"), alSym("p"), alSym("end-pos"))), alList(alSym("node"), alList(alSym("vec"), alList(alSym("quote"), alSym("atom")), alSym("raw"), alList(alSym("if"), alList(alSym("fx="), alSym("c"), 34), alSym("raw"), alList(alSym("xaf-bar-low"), alSym("raw"))), alSym("p"), alSym("end-pos"), alList(alSym("fx-"), alSym("p"), alSym("ls1")), alList(alSym("not"), alList(alSym("fx="), alSym("c"), 34))))), alList(alUnquote(attach), alSym("src"), alSym("end-pos"), alSym("n"), alSym("ls2"), alSym("frames"), alSym("quotes"), alSym("triv"), alSym("ritems"), alSym("node")))))), alList(true, alList(alSym("let"), alList(alList(alSym("end-pos"), alList(alSym("bytes-scan-atom"), alSym("src"), alSym("p")))), alList(alSym("if"), alList(alSym("and"), alList(alSym("fx="), alList(alSym("fx-"), alSym("end-pos"), alSym("p")), 1), alList(alSym("fx>="), alSym("c"), 33), alList(alSym("fx<="), alSym("c"), 126)), alList(alSym("let*"), alList(alList(alSym("tbl"), alList(alSym("xaf-ascii33"))), alList(alSym("raw"), alList(alSym("at"), alSym("tbl"), alList(alSym("fx-"), alSym("c"), 33))), alList(alSym("low"), alList(alSym("if"), alList(alSym("and"), alList(alSym("fx>="), alSym("c"), 65), alList(alSym("fx<="), alSym("c"), 90)), alList(alSym("at"), alSym("tbl"), alList(alSym("fx-"), alSym("c"), 1)), alSym("raw"))), alList(alSym("symp"), alList(alSym("not"), alList(alSym("and"), alList(alSym("fx>="), alSym("c"), 48), alList(alSym("fx<="), alSym("c"), 57)))), alList(alSym("node"), alList(alSym("vec"), alList(alSym("quote"), alSym("atom")), alSym("raw"), alSym("low"), alSym("p"), alSym("end-pos"), alList(alSym("fx-"), alSym("p"), alSym("ls1")), alSym("symp")))), alList(alSym("xaf-parse-attach-fast"), alUnquote(single), alUnquote(loop), alUnquote(attach), alSym("src"), alSym("end-pos"), alSym("n"), alSym("ls1"), alSym("frames"), alSym("quotes"), alSym("triv"), alSym("ritems"), alSym("node"))), alList(alSym("let*"), alList(alList(alSym("raw"), alList(alSym("sub"), alSym("src"), alSym("p"), alSym("end-pos"))), alList(alSym("numeric"), alList(alSym("and"), alList(alSym("fx<="), alSym("c"), 57), alList(alSym("or"), alList(alSym("fx>="), alSym("c"), 48), alList(alSym("fx="), alSym("c"), 45), alList(alSym("fx="), alSym("c"), 43)), alList(alSym("xaf-atom-is-num-p"), alSym("raw")))), alList(alSym("node"), alList(alSym("vec"), alList(alSym("quote"), alSym("atom")), alSym("raw"), alList(alSym("string-downcase"), alSym("raw")), alSym("p"), alSym("end-pos"), alList(alSym("fx-"), alSym("p"), alSym("ls1")), alList(alSym("not"), alSym("numeric"))))), alList(alSym("xaf-parse-attach-fast"), alUnquote(single), alUnquote(loop), alUnquote(attach), alSym("src"), alSym("end-pos"), alSym("n"), alSym("ls1"), alSym("frames"), alSym("quotes"), alSym("triv"), alSym("ritems"), alSym("node"))))))))))))
 }
 
 func init() {
@@ -1038,15 +1184,15 @@ func xafHasKwArgP(items [][]any) bool {
 // Test whether `name` is registered in `bound`'s macro set without allocating a prefixed lookup key.
 // local
 func xafHasMacP(name string, bound map[any]any) bool {
-	ms := alGet(bound, "__xaf_mac_set__")
+	ms := alMapGetOr(bound, alSym("__xaf_mac_set__"), nil)
 	return ((!(ms == nil)) && alHas(ms, name))
 }
 
-// Record one macro name into `bound`'s `"__xaf_mac_set__"` sub-map.
+// Record one macro name into `bound`'s `'__xaf_mac_set__` sub-map.
 // local
 func xafPutMac(bmap map[any]any, name string) map[any]any {
-	ms := alGet(bmap, "__xaf_mac_set__")
-	return alNarrow[map[any]any](alPut(bmap, "__xaf_mac_set__", alPut(func() any { if (ms == nil) { return map[any]any{} }; return ms }(), name, true)))
+	ms := alMapGetOr(bmap, alSym("__xaf_mac_set__"), nil)
+	return alNarrow[map[any]any](alPut(bmap, alSym("__xaf_mac_set__"), alPut(func() any { if (ms == nil) { return map[any]any{} }; return ms }(), name, true)))
 }
 
 // Record one local top-level def name into `bound`'s `"__xaf_ldef_set__"` sub-map.
@@ -1073,7 +1219,7 @@ func xafIsUserMacP(hn any, bound any) any {
 						xafHasMacP(hn, bound),
 						func() any {
 							return alAnd(
-								alHas(bound, "__xaf_ext_imp__"),
+								(!(alMapGetOr(bound, alSym("__xaf_ext_imp__"), nil) == nil)),
 								func() any {
 									return alAnd(
 										func() any {
@@ -1286,7 +1432,7 @@ func xafCollectImportsPass2(items any, mmods any, bmap any) any {
 				if (modn == nil) {
 					return xafCollectImportsPass2(alTail(items), mmods, bmap)
 				} else if (!(alHas(mmods, modn))) {
-					return xafCollectImportsPass2(alTail(items), mmods, alPut(bmap, "__xaf_ext_imp__", true))
+					return xafCollectImportsPass2(alTail(items), mmods, alPut(bmap, alSym("__xaf_ext_imp__"), true))
 				} else {
 					mmacs := alMapGetOr(mmods, modn, nil)
 					rest := alTail(alTail(xs))
@@ -2558,7 +2704,7 @@ func xafLhsIsUniqP(lhsNd any, bmap any) any {
 								allTmaps := func() any { if (bmap == nil) { return nil }; return alGet(bmap, "__xaf_mtypes__") }()
 								fnTps := func() any { if (bmap == nil) { return nil }; return alGet(bmap, "__xaf_fn_tparams__") }()
 								evars := func() any { if (bmap == nil) { return nil }; return alGet(bmap, "__xaf_evars__") }()
-								hasExt := ((!(bmap == nil)) && alHas(bmap, "__xaf_ext_imp__"))
+								hasExt := ((!(bmap == nil)) && (!(alMapGetOr(bmap, alSym("__xaf_ext_imp__"), nil) == nil)))
 								return xafNodeHasBangTypeLoop(
 									[]any{[]any{xafItemNode(alHead(alTail(alAt(lhsNd, 1)))), tmap, fnTps, true}},
 									allTmaps,

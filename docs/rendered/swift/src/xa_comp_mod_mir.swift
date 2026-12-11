@@ -2506,7 +2506,9 @@ func xaAirM4bRtShaniNeededP(_ rtNames: Any?) -> Any? {
         (xaSbHasP("rt_sha256_raw", rtNames)) != nil ||
         (xaSbHasP("rt_hmac_sha256_raw", rtNames)) != nil ||
         (xaSbHasP("rt_w1d_hmac_sha256_init_raw", rtNames)) != nil ||
-        (xaSbHasP("rt_w1d_hmac_sha256_mac_raw", rtNames)) != nil)
+        (xaSbHasP("rt_w1d_hmac_sha256_mac_raw", rtNames)) != nil ||
+        (xaSbHasP("rt_w1d_sha256_midstate_raw", rtNames)) != nil ||
+        (xaSbHasP("rt_w1d_sha256_from_mid_raw", rtNames)) != nil)
 }
 
 /// Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b.

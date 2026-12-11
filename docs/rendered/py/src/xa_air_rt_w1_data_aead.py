@@ -2012,7 +2012,7 @@ def xa_air_rt_w1d_aead_aes_builtins():
                             [
                                 [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", [sym("+"), sym("plen"), 16]]],
                                 [sym("op"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2], 16]],
-                                [sym("ctx"), sym("ptr"), [sym("alloca"), 104]]
+                                [sym("ctx"), sym("ptr"), [sym("alloca"), 112]]
                             ],
                             [
                                 sym("store"),
@@ -2050,6 +2050,7 @@ def xa_air_rt_w1d_aead_aes_builtins():
                             [sym("store"), sym("i64"), sym("ctx"), 80, sym("nlen")],
                             [sym("store"), sym("i64"), sym("ctx"), 88, 0],
                             [sym("store"), sym("i64"), sym("ctx"), 96, 0],
+                            [sym("store"), sym("i64"), sym("ctx"), 104, 0],
                             [
                                 sym("if"),
                                 [
@@ -2167,7 +2168,7 @@ def xa_air_rt_w1d_aead_aes_builtins():
                                 [
                                     [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("clen")]],
                                     [sym("cp"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("ct")], 2], 16]],
-                                    [sym("ctx"), sym("ptr"), [sym("alloca"), 104]]
+                                    [sym("ctx"), sym("ptr"), [sym("alloca"), 112]]
                                 ],
                                 [
                                     sym("store"),
@@ -2205,6 +2206,7 @@ def xa_air_rt_w1d_aead_aes_builtins():
                                 [sym("store"), sym("i64"), sym("ctx"), 80, sym("nlen")],
                                 [sym("store"), sym("i64"), sym("ctx"), 88, 0],
                                 [sym("store"), sym("i64"), sym("ctx"), 96, 0],
+                                [sym("store"), sym("i64"), sym("ctx"), 104, 0],
                                 [
                                     sym("if"),
                                     [

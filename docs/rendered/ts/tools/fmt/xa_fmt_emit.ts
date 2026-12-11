@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 65 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -9,16 +9,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -40,7 +38,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -788,39 +787,110 @@ function xafRawSkipWs(src: string, i: bigint, n: bigint): bigint {
   }
 }
 
+/** Skip a balanced S-expression starting with `depth >= 1`, returning `(values 'fb p)` early if it passes `limit`. */
+// local
+function xafRawSkipBalancedLim(src: string, i: bigint, n: bigint, limit: bigint, depth: bigint): unknown {
+  if ((i >= n)) {
+    return [null, n];
+  } else {
+    const c0 = al_at(src, i);
+    const p = (((c0 === 41n) || (c0 === 40n)) ? i : ((c0 === 32n) ? (() => {
+      const j = al_wrap((i + 1n));
+      if (((j < n) &&
+        al_truthy((() => {
+          const c1 = al_at(src, j);
+          return (al_bool((c1 > 32n)) && al_bool((!(c1 === 59n))));
+        })()))) {
+        return j;
+      } else {
+        return xafRawSkipWs(src, j, n);
+      }
+    })() : (((c0 > 32n) && (!(c0 === 59n))) ? i : xafRawSkipWs(src, i, n))));
+    if ((p >= n)) {
+      return [null, n];
+    } else if ((p > limit)) {
+      return [sym("fb"), p];
+    } else {
+      const c = al_at(src, p);
+      if ((c === 41n)) {
+        if ((depth <= 1n)) {
+          return [true, al_wrap((p + 1n))];
+        } else {
+          return xafRawSkipBalancedLim(src, al_wrap((p + 1n)), n, limit, al_wrap((depth - 1n)));
+        }
+      } else if ((c === 40n)) {
+        return xafRawSkipBalancedLim(src, al_wrap((p + 1n)), n, limit, al_wrap((depth + 1n)));
+      } else if (((c === 35n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 40n))) {
+        return xafRawSkipBalancedLim(src, al_wrap((p + 2n)), n, limit, al_wrap((depth + 1n)));
+      } else if (((c === 34n) || (c === 124n))) {
+        const [ok, endPos, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, c, -1n);
+        if ((ok === null)) {
+          return [null, n];
+        } else {
+          return xafRawSkipBalancedLim(src, endPos, n, limit, depth);
+        }
+      } else if (((c === 39n) || (c === 96n))) {
+        return xafRawSkipBalancedLim(src, al_wrap((p + 1n)), n, limit, depth);
+      } else if ((c === 44n)) {
+        const step = (((al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 64n)) ? 2n : 1n);
+        return xafRawSkipBalancedLim(src, al_wrap((p + step)), n, limit, depth);
+      } else {
+        const end = bytesScanAtom(src, p);
+        return xafRawSkipBalancedLim(src, ((end <= p) ? al_wrap((p + 1n)) : end), n, limit, depth);
+      }
+    }
+  }
+}
+
 /** Skip a balanced S-expression starting with `depth >= 1` after `(` or `#(`, returning `(values ok next-pos)` without CST allocation. */
 // local
 function xafRawSkipBalanced(src: string, i: bigint, n: bigint, depth: bigint): unknown {
-  const p = xafRawSkipWs(src, i, n);
-  if ((p >= n)) {
+  if ((i >= n)) {
     return [null, n];
   } else {
-    const c = al_at(src, p);
-    if ((c === 41n)) {
-      if ((depth <= 1n)) {
-        return [true, al_wrap((p + 1n))];
+    const c0 = al_at(src, i);
+    const p = (((c0 === 41n) || (c0 === 40n)) ? i : ((c0 === 32n) ? (() => {
+      const j = al_wrap((i + 1n));
+      if (((j < n) &&
+        al_truthy((() => {
+          const c1 = al_at(src, j);
+          return (al_bool((c1 > 32n)) && al_bool((!(c1 === 59n))));
+        })()))) {
+        return j;
       } else {
-        return xafRawSkipBalanced(src, al_wrap((p + 1n)), n, al_wrap((depth - 1n)));
+        return xafRawSkipWs(src, j, n);
       }
-    } else if ((c === 40n)) {
-      return xafRawSkipBalanced(src, al_wrap((p + 1n)), n, al_wrap((depth + 1n)));
-    } else if (((c === 35n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 40n))) {
-      return xafRawSkipBalanced(src, al_wrap((p + 2n)), n, al_wrap((depth + 1n)));
-    } else if (((c === 34n) || (c === 124n))) {
-      const [ok, endPos, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, c, 0n);
-      if ((ok === null)) {
-        return [null, n];
-      } else {
-        return xafRawSkipBalanced(src, endPos, n, depth);
-      }
-    } else if (((c === 39n) || (c === 96n))) {
-      return xafRawSkipBalanced(src, al_wrap((p + 1n)), n, depth);
-    } else if ((c === 44n)) {
-      const step = (((al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 64n)) ? 2n : 1n);
-      return xafRawSkipBalanced(src, al_wrap((p + step)), n, depth);
+    })() : (((c0 > 32n) && (!(c0 === 59n))) ? i : xafRawSkipWs(src, i, n))));
+    if ((p >= n)) {
+      return [null, n];
     } else {
-      const end = bytesScanAtom(src, p);
-      return xafRawSkipBalanced(src, ((end <= p) ? al_wrap((p + 1n)) : end), n, depth);
+      const c = al_at(src, p);
+      if ((c === 41n)) {
+        if ((depth <= 1n)) {
+          return [true, al_wrap((p + 1n))];
+        } else {
+          return xafRawSkipBalanced(src, al_wrap((p + 1n)), n, al_wrap((depth - 1n)));
+        }
+      } else if ((c === 40n)) {
+        return xafRawSkipBalanced(src, al_wrap((p + 1n)), n, al_wrap((depth + 1n)));
+      } else if (((c === 35n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 40n))) {
+        return xafRawSkipBalanced(src, al_wrap((p + 2n)), n, al_wrap((depth + 1n)));
+      } else if (((c === 34n) || (c === 124n))) {
+        const [ok, endPos, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, c, -1n);
+        if ((ok === null)) {
+          return [null, n];
+        } else {
+          return xafRawSkipBalanced(src, endPos, n, depth);
+        }
+      } else if (((c === 39n) || (c === 96n))) {
+        return xafRawSkipBalanced(src, al_wrap((p + 1n)), n, depth);
+      } else if ((c === 44n)) {
+        const step = (((al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 64n)) ? 2n : 1n);
+        return xafRawSkipBalanced(src, al_wrap((p + step)), n, depth);
+      } else {
+        const end = bytesScanAtom(src, p);
+        return xafRawSkipBalanced(src, ((end <= p) ? al_wrap((p + 1n)) : end), n, depth);
+      }
     }
   }
 }
@@ -840,7 +910,7 @@ function xafRawSkipDatum(src: string, i: bigint, n: bigint): unknown {
     } else if (((c === 35n) && (al_wrap((p + 1n)) < n) && (al_at(src, al_wrap((p + 1n))) === 40n))) {
       return xafRawSkipBalanced(src, al_wrap((p + 2n)), n, 1n);
     } else if (((c === 34n) || (c === 124n))) {
-      const [ok, endPos, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, c, 0n);
+      const [ok, endPos, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, c, -1n);
       if ((ok === null)) {
         return [null, n];
       } else {
@@ -895,14 +965,14 @@ function xafScanUqAndSkip(src: string, i: bigint, n: bigint, depth: bigint, atHe
         return xafScanUqAndSkip(src, end, n, depth, null, hasUq);
       }
     } else if ((c === 34n)) {
-      const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 34n, 0n);
+      const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 34n, -1n);
       if ((ok === null)) {
         return [null, n, hasUq];
       } else {
         return xafScanUqAndSkip(src, end, n, depth, null, hasUq);
       }
     } else if ((c === 124n)) {
-      const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 124n, 0n);
+      const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 124n, -1n);
       if ((ok === null)) {
         return [null, n, hasUq];
       } else {
@@ -929,7 +999,7 @@ function xafScanUqAndSkip(src: string, i: bigint, n: bigint, depth: bigint, atHe
       }
     } else {
       const end = bytesScanAtom(src, p);
-      const nuq = (al_truthy(hasUq) ? true : (((c === 33n) && (al_wrap((end - p)) > 1n)) ? al_bool((!(al_truthy(xafCapSymP(xafFastDowncase(al_sub(src, p, end))))))) : ((al_truthy(atHead) && (al_wrap((end - p)) === 6n) && ((c === 105n) || (c === 73n))) ? al_equal(xafFastDowncase(al_sub(src, p, end)), "import") : null)));
+      const nuq = (al_truthy(hasUq) ? true : (((c === 33n) && (al_wrap((end - p)) > 1n)) ? al_bool((!(al_truthy(xafCapSymP(stringDowncase(al_sub(src, p, end))))))) : ((al_truthy(atHead) && (al_wrap((end - p)) === 6n) && ((c === 105n) || (c === 73n))) ? al_equal(stringDowncase(al_sub(src, p, end)), "import") : null)));
       if (al_truthy(nuq)) {
         const [ok2, end2] = xafRawSkipBalanced(src, end, n, depth);
         return [ok2, end2, true];
@@ -956,7 +1026,7 @@ function xafRawPeekDefunName(src: string, i: bigint, n: bigint): unknown {
       if (((c === 40n) || (c === 41n) || (c === 34n) || (c === 39n) || (c === 96n) || (c === 44n))) {
         return null;
       } else if ((c === 124n)) {
-        const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 124n, 0n);
+        const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 124n, -1n);
         if (al_truthy(ok)) {
           return xafBarLow(al_sub(src, p, end));
         } else {
@@ -965,10 +1035,10 @@ function xafRawPeekDefunName(src: string, i: bigint, n: bigint): unknown {
       } else {
         const end = bytesScanAtom(src, p);
         const raw = al_sub(src, p, end);
-        if ((((c === 45n) || (c === 43n) || ((c >= 48n) && (c <= 57n))) && al_truthy(xafAtomIsNumP(raw)))) {
+        if (((c <= 57n) && ((c >= 48n) || (c === 45n) || (c === 43n)) && al_truthy(xafAtomIsNumP(raw)))) {
           return null;
         } else {
-          return xafFastDowncase(raw);
+          return stringDowncase(raw);
         }
       }
     }
@@ -1005,18 +1075,34 @@ function xafPrescanDecl(src: string, pos: bigint, n: bigint, decls: readonly (re
 /** Skip a non-declaration list, confirming the first suspected unique type or import against exact CST syntax. */
 // local
 function xafPrescanListBody(src: string, start: bigint, body: bigint, n: bigint, decls: readonly (readonly unknown[])[], ldefs: ReadonlyMap<unknown, unknown>, hasUq: boolean, scanUq: boolean): unknown {
-  const [ok, end, foundUq] = xafScanUqAndSkip(src, body, n, 1n, null, scanUq);
-  if ((ok === null)) {
-    return [sym("err"), null, ldefs, hasUq];
-  } else if (((!al_truthy(hasUq)) && al_truthy(foundUq))) {
-    const cf = xafStreamConfirmUq(src, start, n);
-    if (al_eq(cf, sym("err"))) {
+  if (al_truthy(scanUq)) {
+    const [ok, end] = xafRawSkipBalanced(src, body, n, 1n);
+    if ((ok === null)) {
       return [sym("err"), null, ldefs, hasUq];
+    } else if ((!al_truthy(hasUq))) {
+      const cf = xafStreamConfirmUq(src, start, n);
+      if (al_eq(cf, sym("err"))) {
+        return [sym("err"), null, ldefs, hasUq];
+      } else {
+        return xafStreamPrescan(src, end, n, decls, ldefs, al_eq(cf, sym("yes")));
+      }
     } else {
-      return xafStreamPrescan(src, end, n, decls, ldefs, al_eq(cf, sym("yes")));
+      return xafStreamPrescan(src, end, n, decls, ldefs, true);
     }
   } else {
-    return xafStreamPrescan(src, end, n, decls, ldefs, hasUq);
+    const [ok, end, foundUq] = xafScanUqAndSkip(src, body, n, 1n, null, null);
+    if ((ok === null)) {
+      return [sym("err"), null, ldefs, hasUq];
+    } else if (((!al_truthy(hasUq)) && al_truthy(foundUq))) {
+      const cf = xafStreamConfirmUq(src, start, n);
+      if (al_eq(cf, sym("err"))) {
+        return [sym("err"), null, ldefs, hasUq];
+      } else {
+        return xafStreamPrescan(src, end, n, decls, ldefs, al_eq(cf, sym("yes")));
+      }
+    } else {
+      return xafStreamPrescan(src, end, n, decls, ldefs, hasUq);
+    }
   }
 }
 
@@ -1046,14 +1132,14 @@ function xafStreamPrescan(src: string, i: bigint, n: bigint, decls: readonly (re
         return xafStreamPrescan(src, end, n, decls, ldefs, hasUq);
       }
     } else if ((c === 34n)) {
-      const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 34n, 0n);
+      const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 34n, -1n);
       if ((ok === null)) {
         return [sym("err"), null, ldefs, hasUq];
       } else {
         return xafStreamPrescan(src, end, n, decls, ldefs, hasUq);
       }
     } else if ((c === 124n)) {
-      const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 124n, 0n);
+      const [ok, end, _ls] = xafSkipLitLoop(src, al_wrap((p + 1n)), n, 124n, -1n);
       if ((ok === null)) {
         return [sym("err"), null, ldefs, hasUq];
       } else {
@@ -1090,12 +1176,12 @@ function xafStreamPrescan(src: string, i: bigint, n: bigint, decls: readonly (re
         } else {
           const hend = bytesScanAtom(src, hp);
           const hlen = al_wrap((hend - hp));
-          const hn = xafFastDowncase(al_sub(src, hp, hend));
+          const hn = stringDowncase(al_sub(src, hp, hend));
           if (al_equal(hn, "module")) {
-            const [ok, end] = xafRawSkipBalanced(src, hend, n, 1n);
+            const [ok, end] = xafRawSkipBalancedLim(src, hend, n, al_wrap((p + (n >> 2n))), 1n);
             if ((ok === null)) {
               return [sym("err"), null, ldefs, hasUq];
-            } else if ((al_wrap((al_wrap((end - p)) * 4n)) > n)) {
+            } else if ((al_eq(ok, sym("fb")) || (al_wrap((al_wrap((end - p)) * 4n)) > n))) {
               return [sym("fallback"), null, ldefs, hasUq];
             } else {
               return xafPrescanDecl(src, p, n, decls, ldefs, hasUq);
@@ -1139,7 +1225,7 @@ function xafStreamPrescan(src: string, i: bigint, n: bigint, decls: readonly (re
             al_bool((c === 33n)) &&
             (
               al_bool((al_wrap((end - p)) > 1n)) &&
-              al_bool((!(al_truthy(xafCapSymP(xafFastDowncase(al_sub(src, p, end)))))))
+              al_bool((!(al_truthy(xafCapSymP(stringDowncase(al_sub(src, p, end)))))))
             )
           )
       );
@@ -1148,18 +1234,26 @@ function xafStreamPrescan(src: string, i: bigint, n: bigint, decls: readonly (re
   }
 }
 
-/** Pass 2 of streaming formatter: parse and check one top-level form at a time inside its own small arena. */
+/** Pass 2 of streaming formatter: parse, check structural indentation (when `chk-ind`), and check flattening one top-level form at a time inside its own arena. */
 // local
-function xafStreamCheckLoop(src: string, pos: bigint, n: bigint, ls: bigint, b0: ReadonlyMap<unknown, unknown>, flags: readonly unknown[]): string {
+function xafStreamCheckLoop(src: string, pos: bigint, n: bigint, ls: bigint, b0: ReadonlyMap<unknown, unknown>, flags: readonly unknown[], chkInd: boolean): string {
   const step = (() => {
     const [st, it, nextPos, nextLs] = xafParseOneLoop(src, pos, n, ls, null, null, null);
     if (al_eq(st, sym("eof"))) {
-      return [sym("eof"), nextPos, nextLs];
+      if ((al_truthy(chkInd) && (!(xafIndGapEdits(src, pos, n, 0n, 0n, null) === null)))) {
+        return [sym("changed"), nextPos, nextLs];
+      } else {
+        return [sym("eof"), nextPos, nextLs];
+      }
     } else if (al_eq(st, sym("err"))) {
       return [sym("err"), 0n, 0n];
     } else {
       const nd = xafItemNode(it);
-      if (al_equal(xafListHeadLow(nd), "type")) {
+      if ((al_truthy(chkInd) &&
+        ((!(xafIndGapEdits(src, pos, xafNodeStart(nd), 0n, 0n, null) === null)) ||
+          (!(xafIndTopEdits(src, nd) === null))))) {
+        return [sym("changed"), nextPos, nextLs];
+      } else if (al_equal(xafListHeadLow(nd), "type")) {
         const [chg, _nd2] = xafXformTypeDeclNode(nd, b0, flags);
         return [(al_truthy(chg) ? sym("changed") : sym("ok")), nextPos, nextLs];
       } else {
@@ -1170,7 +1264,7 @@ function xafStreamCheckLoop(src: string, pos: bigint, n: bigint, ls: bigint, b0:
   })();
   const st = al_at(step, 0n);
   if (al_eq(st, sym("ok"))) {
-    return xafStreamCheckLoop(src, al_at(step, 1n), n, al_at(step, 2n), b0, flags);
+    return xafStreamCheckLoop(src, al_at(step, 1n), n, al_at(step, 2n), b0, flags, chkInd);
   } else if (al_eq(st, sym("eof"))) {
     return sym("clean");
   } else if (al_eq(st, sym("changed"))) {
@@ -1317,22 +1411,39 @@ function xafIndSkipHws(src: string, i: bigint, end: bigint): bigint {
   }
 }
 
+/** Return column of `pos` when only horizontal whitespace precedes it on its line, or -1 otherwise. */
+// local
+function xafIndLeadColLoop(src: string, i: bigint, pos: bigint): bigint {
+  if ((i <= 0n)) {
+    return pos;
+  } else if ((al_at(src, al_wrap((i - 1n))) === 10n)) {
+    return al_wrap((pos - i));
+  } else if (al_truthy(xafIndHwsP(al_at(src, al_wrap((i - 1n)))))) {
+    return xafIndLeadColLoop(src, al_wrap((i - 1n)), pos);
+  } else {
+    return -1n;
+  }
+}
+
 /**
  * Shift spans for the line-leading `;` comments in the gap [i, end) between items: each moves to `target` unless the
- * shift `pd` of the enclosing span already puts it there.
+ * shift `pd` of the enclosing span already puts it there. Uses bounded SIMD scan to skip comment-free gaps immediately.
  */
 // local
 function xafIndGapEdits(src: string, i: bigint, end: bigint, target: bigint, pd: bigint, acc: readonly (readonly unknown[])[]): readonly (readonly unknown[])[] {
-  const p = xafIndSkipHws(src, i, end);
-  if ((p >= end)) {
-    return reverse(acc);
-  } else if ((!(al_at(src, p) === 59n))) {
-    return xafIndGapEdits(src, al_wrap((p + 1n)), end, target, pd, acc);
+  const p = bytesFindByteIn(src, i, end, 59n);
+  if ((p < 0n)) {
+    if ((acc === null)) {
+      return null;
+    } else {
+      return reverse(acc);
+    }
   } else {
-    const nl = bytesFindByte(src, p, 10n);
-    const eol = (((nl < 0n) || (nl > end)) ? end : nl);
-    const delta = al_wrap((target - al_wrap((p - al_wrap((xafFindLastNl(src, al_wrap((p - 1n))) + 1n))))));
-    const rec = ((!(delta === pd)) ? xafIndLeadP(src, p) : null);
+    const nl = bytesFindByteIn(src, p, end, 10n);
+    const eol = ((nl < 0n) ? end : nl);
+    const col = xafIndLeadColLoop(src, p, p);
+    const delta = al_wrap((target - col));
+    const rec = (al_bool((col >= 0n)) && al_bool((!(delta === pd))));
     return xafIndGapEdits(src, eol, end, target, pd, (al_truthy(rec) ? cons([p, eol, delta], acc) : acc));
   }
 }
@@ -1531,11 +1642,25 @@ export function xafIndentNormalize(src: string): unknown {
   }
 }
 
-/**
- * Public formatting pipeline: canonicalize structural indentation (Section 5c), then flatten the result, so `-i`,
- * stdout and `--check` all compare against the same text; "changed" means exactly that the output bytes differ.
- */
-export function xafFormatSource(src: string, flags: readonly unknown[]): unknown {
+/** Check whether every top-level item and comment gap in already-parsed `items` already conforms to structural indentation. */
+// local
+function xafIndItemsCleanP(src: string, pos: bigint, n: bigint, items: readonly (readonly unknown[])[]): boolean {
+  if ((items === null)) {
+    return al_bool((xafIndGapEdits(src, pos, n, 0n, 0n, null) === null));
+  } else {
+    const nd = xafItemNode(head(items));
+    if (((!(xafIndGapEdits(src, pos, xafNodeStart(nd), 0n, 0n, null) === null)) ||
+      (!(xafIndTopEdits(src, nd) === null)))) {
+      return null;
+    } else {
+      return xafIndItemsCleanP(src, xafNodeEnd(nd), n, tail(items));
+    }
+  }
+}
+
+/** Full two-phase fallback: canonicalize structural indentation, then flatten the normalized text. */
+// local
+function xafFormatSourceSlow(src: string, flags: readonly unknown[]): unknown {
   const norm = xafIndentNormalize(src);
   if (al_eq(norm, sym("drift"))) {
     return [null, "internal error: indentation normalization would change the program (scanner/reader disagreement)", null];
@@ -1547,6 +1672,71 @@ export function xafFormatSource(src: string, flags: readonly unknown[]): unknown
       return [ok, chg, out];
     } else {
       return [true, al_bool((!(al_equal(src, out)))), out];
+    }
+  }
+}
+
+/** Single-parse fast path for small or `--fold-macros` inputs: check indentation on the parsed CST before formatting. */
+// local
+function xafFormatSourceSmall(src: string, flags: readonly unknown[]): unknown {
+  const n = al_len(src);
+  const sbEnd = xafShebangEnd(src);
+  const start = (((sbEnd > 0n) && (al_at(src, al_wrap((sbEnd - 1n))) === 10n)) ? al_wrap((sbEnd - 1n)) : sbEnd);
+  const res = (() => {
+    const [ok, items, trail] = xafParseCst(src);
+    if ((ok === null)) {
+      return [sym("parse-err"), items, null];
+    } else if ((!(al_truthy(xafIndItemsCleanP(src, start, n, items))))) {
+      return [sym("ind-dirty"), null, null];
+    } else {
+      const [fok, chg, out] = xafFormatParsed(src, flags, items, trail);
+      return [fok, chg, out];
+    }
+  })();
+  if (al_eq(al_at(res, 0n), sym("ind-dirty"))) {
+    return xafFormatSourceSlow(src, flags);
+  } else if (al_eq(al_at(res, 0n), sym("parse-err"))) {
+    const ref = xafRefParse(src);
+    if (al_truthy(head(ref))) {
+      return [null, ("internal reader disagreement (parse-lisp accepts this source): " + al_at(res, 1n)), null];
+    } else {
+      return [null, tail(ref), null];
+    }
+  } else if ((al_truthy(al_at(res, 0n)) && al_truthy(al_at(res, 1n)))) {
+    return xafStabilizeOut(src, al_at(res, 2n), flags, 3n);
+  } else {
+    return [al_at(res, 0n), al_at(res, 1n), al_at(res, 2n)];
+  }
+}
+
+/**
+ * Public formatting pipeline: fuse structural indentation checks with the single streaming/full CST pass on clean inputs,
+ * falling back to full two-phase indent normalization + flattening whenever any indentation or flattening edit triggers.
+ */
+export function xafFormatSource(src: string, flags: readonly unknown[]): unknown {
+  const n = al_len(src);
+  if ((al_truthy(al_vec_get_or(flags, 4n, null)) || (n <= 4096n))) {
+    return xafFormatSourceSmall(src, flags);
+  } else {
+    const sbEnd = xafShebangEnd(src);
+    const start = (((sbEnd > 0n) && (al_at(src, al_wrap((sbEnd - 1n))) === 10n)) ? al_wrap((sbEnd - 1n)) : sbEnd);
+    const [pst, decls, ldefs, hasUq0] = xafStreamPrescan(src, sbEnd, n, null, new Map(), null);
+    if (al_eq(pst, sym("fallback"))) {
+      return xafFormatSourceSmall(src, flags);
+    } else if (al_eq(pst, sym("err"))) {
+      return xafFormatSourceSlow(src, flags);
+    } else {
+      const hasUq = (al_truthy(hasUq0) ? hasUq0 : xafItemsHaveUqOrImpLoop(decls, null));
+      const initB00 = mapPut(new Map(), "__xaf_src__", src);
+      const initB0 = (al_truthy(hasUq) ? mapPut(initB00, "__xaf_uq_file__", true) : initB00);
+      const initB = ((al_len(ldefs) > 0n) ? mapPut(initB0, "__xaf_ldef_set__", ldefs) : initB0);
+      const [b0, _mm, _me] = xafCollectMacrosWithMods(decls, initB);
+      const res = xafStreamCheckLoop(src, start, n, sbEnd, b0, flags, true);
+      if (al_eq(res, sym("clean"))) {
+        return [true, null, src];
+      } else {
+        return xafFormatSourceSlow(src, flags);
+      }
     }
   }
 }
@@ -1571,7 +1761,7 @@ function xafFormatFlatten(src: string, flags: readonly unknown[]): unknown {
       const initB0 = (al_truthy(hasUq) ? mapPut(initB00, "__xaf_uq_file__", true) : initB00);
       const initB = ((al_len(ldefs) > 0n) ? mapPut(initB0, "__xaf_ldef_set__", ldefs) : initB0);
       const [b0, _mm, _me] = xafCollectMacrosWithMods(decls, initB);
-      const res = xafStreamCheckLoop(src, start, n, sbEnd, b0, flags);
+      const res = xafStreamCheckLoop(src, start, n, sbEnd, b0, flags, null);
       if (al_eq(res, sym("clean"))) {
         return [true, null, src];
       } else {

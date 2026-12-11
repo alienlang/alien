@@ -133,7 +133,8 @@ fun xaBeA64RtNogcP(rtName: String): Boolean {
                     rtName == "rt_b_slice_eq" ||
                     rtName == "rt_val_to_i64" ||
                     rtName == "rt_ryu_ent_mv" ||
-                    rtName == "rt_ryu_format")
+                    rtName == "rt_ryu_format" ||
+                    rtName == "rt_err_u8_rng")
             }
             14L -> {
                 return (rtName == "rt_b_functionp" ||
@@ -141,7 +142,8 @@ fun xaBeA64RtNogcP(rtName: String): Boolean {
                     rtName == "rt_b_char_code" ||
                     rtName == "rt_b_slice_ref" ||
                     rtName == "rt_arena_enter" ||
-                    rtName == "rt_big_cmp_abs")
+                    rtName == "rt_big_cmp_abs" ||
+                    rtName == "rt_err_i32_rng")
             }
             15L -> {
                 return (rtName == "rt_b_u8_vec_len" ||
@@ -161,7 +163,8 @@ fun xaBeA64RtNogcP(rtName: String): Boolean {
                     rtName == "rt_b_u8_vec_find" ||
                     rtName == "rt_b_map_get_raw" ||
                     rtName == "rt_b_map_has_raw" ||
-                    rtName == "rt_arena_exit_mv")
+                    rtName == "rt_arena_exit_mv" ||
+                    rtName == "rt_w1d_hash_seed")
             }
             17L -> {
                 return (rtName == "rt_b_char_code_at" ||
@@ -181,12 +184,14 @@ fun xaBeA64RtNogcP(rtName: String): Boolean {
             19L -> {
                 return (rtName == "rt_b_recv_stash_put" ||
                     rtName == "rt_b_shm_ring_close" ||
-                    rtName == "rt_w1d_vec_writable")
+                    rtName == "rt_w1d_vec_writable" ||
+                    rtName == "rt_b_map_get_id_sub")
             }
             20L -> {
                 return (rtName == "rt_map_get_str_range" ||
                     rtName == "rt_b_map_get_sym_raw" ||
                     rtName == "rt_b_map_has_sym_raw" ||
+                    rtName == "rt_b_map_get_str_sub" ||
                     rtName == "rt_b_bytes_find_byte" ||
                     rtName == "rt_b_recv_stash_take" ||
                     rtName == "rt_b_shm_ring_attach" ||
@@ -427,7 +432,10 @@ fun xaBeA64RtFixedArity1(rtName: Any?): Any? {
                 }
                 13L -> {
                     when {
-                        (rtName == "rt_b_cli_args" || rtName == "rt_b_make_map" || rtName == "rt_b_sys_argv") -> {
+                        (rtName == "rt_b_cli_args" ||
+                            rtName == "rt_b_make_map" ||
+                            rtName == "rt_b_sys_argv" ||
+                            rtName == "rt_err_u8_rng") -> {
                             return 0L
                         }
                         (rtName == "rt_arena_exit" ||
@@ -461,7 +469,7 @@ fun xaBeA64RtFixedArity1(rtName: Any?): Any? {
                 }
                 14L -> {
                     when {
-                        (rtName == "rt_arena_enter" || rtName == "rt_b_read_line") -> {
+                        (rtName == "rt_arena_enter" || rtName == "rt_b_read_line" || rtName == "rt_err_i32_rng") -> {
                             return 0L
                         }
                         (rtName == "rt_b_bytes_u32" ||
@@ -668,7 +676,9 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                     rtName == "rt_b_unix_read_line") -> {
                     return 1L
                 }
-                (rtName == "rt_str_range_to_str" || rtName == "rt_str_range_to_sym") -> {
+                (rtName == "rt_str_range_to_str" ||
+                    rtName == "rt_str_range_to_sym" ||
+                    rtName == "rt_b_map_get_id_sub") -> {
                     return 3L
                 }
                 rtName == "rt_jit_invoke_tramp" -> {
@@ -702,6 +712,7 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                 }
                 (rtName == "rt_b_bytes_find_byte" ||
                     rtName == "rt_b_bytes_patch_u32" ||
+                    rtName == "rt_b_map_get_str_sub" ||
                     rtName == "rt_ffi_f64_dot_ptr_u" ||
                     rtName == "rt_sha1_blocks_shani") -> {
                     return 3L

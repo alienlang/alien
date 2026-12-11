@@ -1292,28 +1292,29 @@ pub fn xa_be_x64_load_from_mem(dst_xloc: Val, ty: Val, base_reg: Val, disp: Val,
     }
 }
 
-/// Clean 16-bit load via movsx r64, word ptr [base+disp] (Op 143)
-pub fn xa_be_x64_load_i16_safe(dst_xloc: Val, base_reg: Val, disp: Val, fr: Val, st: Val) -> Val {
+/// Clean 16-bit load via movsx (Op 143) or movzx (Op 245, when `zext-p`) r64, word ptr [base+disp].
+pub fn xa_be_x64_load_i16_safe(dst_xloc: Val, base_reg: Val, disp: Val, zext_p: Val, fr: Val, st: Val) -> Val {
     let dg = xa_be_x64_op_gpr_id(dst_xloc);
+    let opc = (if al_truthy(&(zext_p)) { 245 } else { 143 });
     if (dg >= 0) {
-        xa_be_x64_emit(vec![143, dg, base_reg, disp], st)
+        xa_be_x64_emit(vec![opc, dg, base_reg, disp], st)
     } else if (!(base_reg == 11)) {
         let __th_1 = st;
-        let __th_2 = xa_be_x64_emit(vec![143, 11, base_reg, disp], __th_1);
+        let __th_2 = xa_be_x64_emit(vec![opc, 11, base_reg, disp], __th_1);
         xa_be_x64_store_gpr(dst_xloc, 11, __th_2)
     } else {
         let t0 = xa_be_x64_pick_gpr_temp(vec![base_reg]);
         let tmp1 = xa_be_x64_fr_tmp1(fr);
         let __th_1 = st;
         let __th_2 = xa_be_x64_emit(vec![3, 5, tmp1, t0], __th_1);
-        let __th_3 = xa_be_x64_emit(vec![143, t0, base_reg, disp], __th_2);
+        let __th_3 = xa_be_x64_emit(vec![opc, t0, base_reg, disp], __th_2);
         let __th_4 = xa_be_x64_store_gpr(dst_xloc, t0, __th_3);
         xa_be_x64_emit(vec![2, t0, 5, tmp1], __th_4)
     }
 }
 
 /// Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc)
-pub fn xa_be_x64_load_i16_atomic(dst_xloc: Val, op_base: Val, op_off: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+pub fn xa_be_x64_load_i16_atomic(dst_xloc: Val, op_base: Val, op_off: Val, zext_p: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let dg = xa_be_x64_op_gpr_id(dst_xloc);
     let need_save_rcx = (!(dg == 1));
     let t0 = (if ((dg >= 0) && (!(dg == 1))) { dg } else { xa_be_x64_pick_gpr_temp(vec![1]) });
@@ -1322,7 +1323,7 @@ pub fn xa_be_x64_load_i16_atomic(dst_xloc: Val, op_base: Val, op_off: Val, loc_m
     let tmp3 = xa_be_x64_fr_tmp3(fr);
     let s0 = (if al_truthy(&(need_save_rcx)) { xa_be_x64_emit(vec![3, 5, tmp1, 1], st) } else { st });
     let s1 = (if al_truthy(&(need_save_t0)) { xa_be_x64_emit(vec![3, 5, tmp3, t0], s0) } else { s0 });
-    let s2 = {
+    let s2a = {
         let __th_1 = s1;
         let __th_2 = xa_be_x64_emit_addr_add(11, op_base, op_off, loc_map, vmap, fr, data_map, __th_1);
         let __th_3 = xa_be_x64_emit(vec![1, 1, 11], __th_2);
@@ -1331,9 +1332,9 @@ pub fn xa_be_x64_load_i16_atomic(dst_xloc: Val, op_base: Val, op_off: Val, loc_m
         let __th_6 = xa_be_x64_emit(vec![31, 11, -8], __th_5);
         let __th_7 = xa_be_x64_emit(vec![2, t0, 11, 0], __th_6);
         let __th_8 = xa_be_x64_emit(vec![58, t0], __th_7);
-        let __th_9 = xa_be_x64_emit(vec![31, t0, 65535], __th_8);
-        xa_be_x64_wrap_reg_width(t0, "i16", true, __th_9)
+        xa_be_x64_emit(vec![31, t0, 65535], __th_8)
     };
+    let s2 = (if al_truthy(&(zext_p)) { s2a } else { xa_be_x64_wrap_reg_width(t0, "i16", true, s2a) });
     let s3 = (if al_truthy(&(need_save_rcx)) { xa_be_x64_emit(vec![2, 1, 5, tmp1], s2) } else { s2 });
     let s4 = xa_be_x64_store_gpr(dst_xloc, t0, s3);
     if al_truthy(&(need_save_t0)) {
@@ -1371,7 +1372,7 @@ pub fn xa_be_x64_emit_load_ex(dst_xloc: Val, args: Val, dty: Val, atom_p: Val, z
     };
     let dg = xa_be_x64_op_gpr_id(dst_xloc);
     if (al_truthy(&(atom_p)) && (mty == "i16")) {
-        xa_be_x64_load_i16_atomic(dst_xloc, op_base, op_off, loc_map, vmap, fr, data_map, st)
+        xa_be_x64_load_i16_atomic(dst_xloc, op_base, op_off, zext_p, loc_map, vmap, fr, data_map, st)
     } else if ((bg >= 0) && al_truthy(&(off_imm_p))) {
         let disp = xa_air_v_op_arg1(op_off);
         if (al_truthy(&(zext_p)) && (mty == "i8")) {
@@ -1385,7 +1386,7 @@ pub fn xa_be_x64_emit_load_ex(dst_xloc: Val, args: Val, dty: Val, atom_p: Val, z
             let __th_2 = xa_be_x64_emit(vec![135, rd, bg, disp], __th_1);
             xa_be_x64_store_gpr(dst_xloc, rd, __th_2)
         } else if (mty == "i16") {
-            xa_be_x64_load_i16_safe(dst_xloc, bg, disp, fr, st)
+            xa_be_x64_load_i16_safe(dst_xloc, bg, disp, zext_p, fr, st)
         } else {
             xa_be_x64_load_from_mem(dst_xloc, mty, bg, disp, fr, st)
         }
@@ -1412,14 +1413,16 @@ pub fn xa_be_x64_emit_load_ex(dst_xloc: Val, args: Val, dty: Val, atom_p: Val, z
             let __th_3 = xa_be_x64_wrap_reg_width(rd, "i8", true, __th_2);
             xa_be_x64_store_gpr(dst_xloc, rd, __th_3)
         }
-    } else if (al_truthy(&(xa_be_x64_w64_p(mty))) &&
+    } else if ((al_truthy(&(xa_be_x64_w64_p(mty))) ||
+            (al_truthy(&(zext_p)) && ((mty == "i16") || (mty == "i32")))) &&
         (al_truthy(&(xa_be_x64_sib_regs_ok_p(bg, og))) || al_truthy(&(xa_be_x64_sib_regs_ok_p(og, bg))))) {
         let swap_bo = (!(al_truthy(&(xa_be_x64_sib_regs_ok_p(bg, og)))));
         let rd = (if (dg >= 0) { dg } else { 11 });
+        let opc = (if (mty == "i16") { 246 } else { (if (mty == "i32") { 247 } else { 187 }) });
         let __th_1 = st;
         let __th_2 = xa_be_x64_emit(
             vec![
-                187,
+                opc,
                 rd,
                 (if al_truthy(&(swap_bo)) { og } else { bg }),
                 (if al_truthy(&(swap_bo)) { bg } else { og })
@@ -1448,7 +1451,7 @@ pub fn xa_be_x64_emit_load_ex(dst_xloc: Val, args: Val, dty: Val, atom_p: Val, z
             let __th_1 = st1;
             let __th_2 = xa_be_x64_emit(vec![135, rd, areg, disp], __th_1);
             xa_be_x64_store_gpr(dst_xloc, rd, __th_2)
-        } } else { (if (mty == "i16") { xa_be_x64_load_i16_safe(dst_xloc, areg, disp, fr, st1) } else { xa_be_x64_load_from_mem(dst_xloc, mty, areg, disp, fr, st1) }) }) });
+        } } else { (if (mty == "i16") { xa_be_x64_load_i16_safe(dst_xloc, areg, disp, zext_p, fr, st1) } else { xa_be_x64_load_from_mem(dst_xloc, mty, areg, disp, fr, st1) }) }) });
         if al_truthy(&(use_t0)) {
             xa_be_x64_emit(vec![2, areg, 5, tmp0], st2)
         } else {
@@ -1934,6 +1937,22 @@ pub fn xa_be_x64_emit_loadx_ex(dst_xloc: Val, args: Val, dty: Val, zext_p: Val, 
             __th_1
         );
         xa_be_x64_store_gpr(dst_xloc, rd, __th_2)
+    } else if (al_truthy(&(sib_ok)) &&
+        (sc_val == 1) &&
+        ((mty == "i32") || (al_truthy(&(zext_p)) && (mty == "i16")))) {
+        let rd = (if (dg >= 0) { dg } else { 11 });
+        let opc = (if (mty == "i16") { 246 } else { 247 });
+        let st0 = (if al_truthy(&(sib_load_idx)) { xa_be_x64_load_op_gpr(op_idx, 11, loc_map, vmap, fr, None, data_map, st) } else { (if al_truthy(&(sib_load_base)) { xa_be_x64_load_op_gpr(op_base, 11, loc_map, vmap, fr, None, data_map, st) } else { st }) });
+        let st1 = xa_be_x64_emit(
+            if (disp_val == 0) {
+                vec![opc, rd, sib_b, sib_i]
+            } else {
+                vec![opc, rd, sib_b, sib_i, disp_val]
+            },
+            st0
+        );
+        let st2 = (if al_truthy(&(zext_p)) { st1 } else { xa_be_x64_wrap_reg_width(rd, "i32", true, st1) });
+        xa_be_x64_store_gpr(dst_xloc, rd, st2)
     } else if (al_truthy(&(sib_ok)) && (sc_val == 1) && (mty == "i8")) {
         let rd = (if (dg >= 0) { dg } else { 11 });
         let st0 = (if al_truthy(&(sib_load_idx)) { xa_be_x64_load_op_gpr(op_idx, 11, loc_map, vmap, fr, None, data_map, st) } else { (if al_truthy(&(sib_load_base)) { xa_be_x64_load_op_gpr(op_base, 11, loc_map, vmap, fr, None, data_map, st) } else { st }) });
@@ -2017,7 +2036,7 @@ pub fn xa_be_x64_emit_loadx_ex(dst_xloc: Val, args: Val, dty: Val, zext_p: Val, 
             let __th_1 = st1;
             let __th_2 = xa_be_x64_emit(vec![135, rd, areg, 0], __th_1);
             xa_be_x64_store_gpr(dst_xloc, rd, __th_2)
-        } } else { (if (mty == "i16") { xa_be_x64_load_i16_safe(dst_xloc, areg, 0, fr, st1) } else { xa_be_x64_load_from_mem(dst_xloc, mty, areg, 0, fr, st1) }) }) });
+        } } else { (if (mty == "i16") { xa_be_x64_load_i16_safe(dst_xloc, areg, 0, zext_p, fr, st1) } else { xa_be_x64_load_from_mem(dst_xloc, mty, areg, 0, fr, st1) }) }) });
         if al_truthy(&(use_t0)) {
             xa_be_x64_emit(vec![2, areg, 5, tmp0], st2)
         } else {
@@ -2083,7 +2102,7 @@ pub fn xa_be_x64_emit_storex(args: Val, valtbl: Val, loc_map: Val, vmap: Val, fr
     } else {
         None
     };
-    let sib_op = (if (al_truthy(&(sib_ok)) && (sc_val == 8) && ((mty == "i64") || (mty == "val") || (mty == "ptr"))) { 45 } else { (if (al_truthy(&(sib_ok)) && (sc_val == 1) && al_truthy(&(xa_be_x64_w64_p(mty)))) { 188 } else { (if (al_truthy(&(sib_ok)) && (sc_val == 4) && (mty == "i32")) { 43 } else { (if (al_truthy(&(sib_ok)) && (sc_val == 1) && (mty == "i8")) { 41 } else { 0 }) }) }) });
+    let sib_op = (if (al_truthy(&(sib_ok)) && (sc_val == 8) && ((mty == "i64") || (mty == "val") || (mty == "ptr"))) { 45 } else { (if (al_truthy(&(sib_ok)) && (sc_val == 1) && al_truthy(&(xa_be_x64_w64_p(mty)))) { 188 } else { (if (al_truthy(&(sib_ok)) && (sc_val == 4) && (mty == "i32")) { 43 } else { (if (al_truthy(&(sib_ok)) && (sc_val == 1) && (mty == "i32")) { 248 } else { (if (al_truthy(&(sib_ok)) && (sc_val == 1) && (mty == "i8")) { 41 } else { 0 }) }) }) }) });
     if (sib_op > 0) {
         if al_truthy(&(sib_load_idx)) {
             let __th_1 = st;
@@ -3455,6 +3474,16 @@ pub fn xa_be_x64_emit_call_rt(dsts: Val, args: Val, loc_map: Val, vmap: Val, fr:
         xa_be_x64_emit_in_nursery(head(dsts), head(cargs), loc_map, vmap, fr, data_map, st0)
     } else if ((rt_name == "rt_w1d_vec_writable") && (xa_list_len(cargs) == 1) && (xa_list_len(dsts) == 1)) {
         xa_be_x64_emit_vec_writable(head(dsts), head(cargs), loc_map, vmap, fr, data_map, st0)
+    } else if ((rt_name == "rt_w1d_hash_seed") && cargs.is_none() && (xa_list_len(dsts) == 1)) {
+        let dloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(head(dsts)), loc_map, vmap, fr);
+        let dg = xa_be_x64_op_gpr_id(dloc);
+        if (dg >= 0) {
+            xa_be_x64_emit(vec![16, dg, "rt_hash_seed"], st0)
+        } else {
+            let __th_1 = st0;
+            let __th_2 = xa_be_x64_emit(vec![16, 11, "rt_hash_seed"], __th_1);
+            xa_be_x64_store_gpr(dloc, 11, __th_2)
+        }
     } else if al_truthy(&(var_p)) {
         let argc = xa_list_len(cargs);
         let st1 = xa_be_x64_stage_argv_loop(cargs, 0, argc, fr, loc_map, vmap, data_map, st0);

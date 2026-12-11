@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 82 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 83 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -14,10 +14,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -27,12 +27,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Build a 6-element MIR dump fixture with explicit jump-table metadata `jtbls`.
@@ -245,6 +245,24 @@ def xav_pol_pos_cases() -> list[Any]:
                 [4, 7, 0],
                 [4, 6, 0],
                 [9, "rt_ffi_read_u8"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ])
+        ],
+        [
+            "v1-pos-strict-u64-helpers",
+            True,
+            xav_pol_dump("xfn_v1p7", 0, [
+                [0, "xfn_v1p7"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [9, "rt_w1d_val_to_low_u64"],
+                [1, 7, 0],
+                [9, "rt_w1d_u64_to_val"],
+                [15, 0, "rt_clo_u64_add"],
+                [11, 0, 4],
                 [1, 4, 5],
                 [19, 5],
                 [21]
@@ -7020,6 +7038,174 @@ def xav_pol_neg_vscr_cases() -> list[Any]:
         ]
     ]
 
+# Negative soundness regressions for raw-return GC-root forgery, Tier A pal/lib wildcards, strict-unpriv
+# capability bypasses (`secret_slot_random`, `make_pid`, `rt_clo_pal_*`), and raw pointers into `rt_b_map_*_raw`.
+# local
+def xav_pol_neg_r360_cases() -> list[Any]:
+    return [
+        [
+            "r360-neg-i64-bit-raw-gc-forge",
+            None,
+            xav_pol_dump("xfn_r360n1", 1, [
+                [0, "xfn_r360n1"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 1],
+                [20, 7],
+                [4, 7, 16],
+                [9, "rt_b_i64_bit_raw"],
+                [3, 5, -16, 0],
+                [4, 7, 7],
+                [9, "rt_b_str"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "r360-neg-cmp-gc-forge",
+            None,
+            xav_pol_dump("xfn_r360n2", 1, [
+                [0, "xfn_r360n2"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 1],
+                [20, 7],
+                [4, 7, 8],
+                [4, 6, 16],
+                [9, "rt_cmp"],
+                [3, 5, -16, 0],
+                [4, 7, 7],
+                [9, "rt_b_str"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "r360-neg-f64-unbox-gc-forge",
+            None,
+            xav_pol_dump("xfn_r360n3", 1, [
+                [0, "xfn_r360n3"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 1],
+                [20, 7],
+                [4, 7, 8],
+                [9, "rt_f64_unbox"],
+                [3, 5, -16, 0],
+                [4, 7, 7],
+                [9, "rt_b_str"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "r360-neg-arena-enter-gc-forge",
+            None,
+            xav_pol_dump("xfn_r360n4", 1, [
+                [0, "xfn_r360n4"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 1],
+                [20, 7],
+                [9, "rt_arena_enter"],
+                [3, 5, -16, 0],
+                [4, 7, 7],
+                [9, "rt_b_str"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "r360-neg-strict-secret-slot-random",
+            True,
+            xav_pol_dump("xfn_r360n5", 0, [
+                [0, "xfn_r360n5"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 7, 256],
+                [9, "rt_b_secret_slot_random"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "forbidden effectful runtime routine under --strict-unpriv: rt_b_secret_slot_random"
+        ],
+        [
+            "r360-neg-strict-make-pid",
+            True,
+            xav_pol_dump("xfn_r360n6", 0, [
+                [0, "xfn_r360n6"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 7, 8],
+                [9, "rt_b_make_pid"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "forbidden effectful runtime routine under --strict-unpriv: rt_b_make_pid"
+        ],
+        [
+            "r360-neg-strict-clo-pal-mmap",
+            True,
+            xav_pol_dump("xfn_r360n7", 0, [
+                [0, "xfn_r360n7"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [15, 0, "rt_clo_pal_mmap"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "forbidden lea-rip of effectful builtin closure under --strict-unpriv: rt_clo_pal_mmap"
+        ],
+        [
+            "r360-neg-tiera-fbip-lib",
+            None,
+            xav_pol_dump("xfn_r360n8", 0, [
+                [0, "xfn_r360n8"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 7, 0],
+                [9, "rt_fbip_lib_init"],
+                [4, 0, 7],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "non-user-callable runtime routine: rt_fbip_lib_init"
+        ],
+        [
+            "r360-neg-raw-map-get-raw",
+            None,
+            xav_pol_dump("xfn_r360n9", 0, [
+                [0, "xfn_r360n9"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [4, 7, 4098],
+                [4, 6, 7],
+                [9, "rt_b_map_get_raw"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "raw/unboxed value passed in rdi to rt_b_map_get_raw"
+        ]
+    ]
+
 # Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 # the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 def xav_run_v1_policy_tests(rt_a: list[Any]):
@@ -7122,7 +7308,10 @@ def xav_run_v1_policy_tests(rt_a: list[Any]):
                                                                     xav_pol_neg_link_adr_cases(),
                                                                     append(
                                                                         xav_pol_neg_vscr_cases(),
-                                                                        append(xav_pol_neg_vscr_ext_cases(), xav_pol_neg_r191_low4_cases())
+                                                                        append(
+                                                                            xav_pol_neg_vscr_ext_cases(),
+                                                                            append(xav_pol_neg_r191_low4_cases(), xav_pol_neg_r360_cases())
+                                                                        )
                                                                     )
                                                                 )
                                                             )

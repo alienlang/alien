@@ -467,6 +467,12 @@ export function xaWordRetType(hn: unknown, argc: unknown): unknown {
     return "opt:u8-vec";
   } else if ((al_equal(argc, 7n) && al_equal(hn, "i32-vec-argon2-fill-block"))) {
     return "i32-vec";
+  } else if ((al_equal(argc, 6n) && al_equal(hn, "i32-vec-vp8l-xform"))) {
+    return "i32-vec";
+  } else if ((al_equal(argc, 5n) && al_equal(hn, "i32-vec-jpeg-idct8x8"))) {
+    return "i32-vec";
+  } else if ((al_equal(argc, 7n) && al_equal(hn, "i64-vec-jpeg-fdct8x8"))) {
+    return "i64-vec";
   } else if ((al_equal(argc, 3n) && al_equal(hn, "secret-slot-hmac-into"))) {
     return 1n;
   } else if ((al_equal(argc, 4n) && al_equal(hn, "secret-slot-hkdf-expand"))) {
@@ -605,6 +611,28 @@ export function xaWordArgType(hn: unknown, argc: unknown, idx: unknown): unknown
       return "i32-vec";
     } else if ((al_equal(idx, 2n) || al_equal(idx, 4n))) {
       return 0n;
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 6n) && al_equal(hn, "i32-vec-vp8l-xform"))) {
+    if ((al_equal(idx, 1n) || al_equal(idx, 3n))) {
+      return "i32-vec";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 5n) && al_equal(hn, "i32-vec-jpeg-idct8x8"))) {
+    if (al_equal(idx, 0n)) {
+      return "i32-vec";
+    } else if (al_equal(idx, 3n)) {
+      return "i64-vec";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 7n) && al_equal(hn, "i64-vec-jpeg-fdct8x8"))) {
+    if ((al_equal(idx, 0n) || al_equal(idx, 5n))) {
+      return "i64-vec";
+    } else if (al_equal(idx, 2n)) {
+      return "u8-vec";
     } else {
       return 1n;
     }
@@ -849,7 +877,11 @@ export function xaWordRtKind(rtn: unknown): unknown {
     "rt_b_u8_vec_macc_u8",
     "rt_fbip_u8_vec_macc_u8",
     "rt_b_u8_vec_resample_v16",
-    "rt_fbip_u8_vec_resample_v16"
+    "rt_fbip_u8_vec_resample_v16",
+    "rt_b_u8_vec_png_unfilter_row",
+    "rt_fbip_u8_vec_png_unfilter_row",
+    "rt_b_u8_vec_vp8_lpf",
+    "rt_fbip_u8_vec_vp8_lpf"
   ))) {
     return "u8-vec";
   } else if (al_truthy(xaStrIn(
@@ -857,9 +889,15 @@ export function xaWordRtKind(rtn: unknown): unknown {
     "rt_b_u8_vec_resample_h",
     "rt_fbip_u8_vec_resample_h",
     "rt_b_i32_vec_argon2_fill_block",
-    "rt_fbip_i32_vec_argon2_fill_block"
+    "rt_fbip_i32_vec_argon2_fill_block",
+    "rt_b_i32_vec_vp8l_xform",
+    "rt_fbip_i32_vec_vp8l_xform",
+    "rt_b_i32_vec_jpeg_idct8x8",
+    "rt_fbip_i32_vec_jpeg_idct8x8"
   ))) {
     return "i32-vec";
+  } else if (al_truthy(xaStrIn(rtn, "rt_b_i64_vec_jpeg_fdct8x8", "rt_fbip_i64_vec_jpeg_fdct8x8"))) {
+    return "i64-vec";
   } else if (al_truthy(xaWordStrbufRtP(rtn))) {
     return "strbuf";
   } else {
@@ -891,7 +929,11 @@ export function xaWordStrbufRtP(rtn: unknown): unknown {
  */
 export function xaWordRtKindFact(rtn: unknown): unknown {
   const k = xaWordRtKind(rtn);
-  if ((al_equal(k, "vec") || al_equal(k, "strbuf") || al_equal(k, "u8-vec") || al_equal(k, "i32-vec"))) {
+  if ((al_equal(k, "vec") ||
+    al_equal(k, "strbuf") ||
+    al_equal(k, "u8-vec") ||
+    al_equal(k, "i32-vec") ||
+    al_equal(k, "i64-vec"))) {
     return ["kind", k];
   } else {
     return null;
@@ -956,6 +998,11 @@ export function xaWordRtNogcP(rtn: unknown): unknown {
             "rt_r4_macc_u8_hw",
             "rt_r4_resample_h_hw",
             "rt_r4_resample_v16_hw",
+            "rt_r5_png_unfilter_hw",
+            "rt_r5_vp8l_xform_hw",
+            "rt_r5_idct8x8_hw",
+            "rt_r5_fdct8x8_hw",
+            "rt_r5_vp8_lpf_hw",
             "rt_b_crc32_ieee_str",
             "rt_b_crc32_ieee_u8_vec",
             "rt_b_adler32_update",
@@ -1148,11 +1195,14 @@ export function xaWordRtArity5P(rtn: unknown): unknown {
     "rt_b_u8_vec_eq_range",
     "rt_keccak1x_absorb_avx512",
     "rt_r4_swizzle4_hw",
-    "rt_r4_macc_u8_hw"
+    "rt_r4_macc_u8_hw",
+    "rt_r5_png_unfilter_hw",
+    "rt_b_i32_vec_jpeg_idct8x8",
+    "rt_fbip_i32_vec_jpeg_idct8x8"
   );
 }
 
-/** Runtime labels taking exactly six arguments for the backend ABI descriptors: R4 6-arg builtins and HW leaves. */
+/** Runtime labels taking exactly six arguments for the backend ABI descriptors: R4/R5 6-arg builtins and HW leaves. */
 export function xaWordRtArity6P(rtn: unknown): unknown {
   return xaStrIn(
     rtn,
@@ -1164,11 +1214,16 @@ export function xaWordRtArity6P(rtn: unknown): unknown {
     "rt_r4_deinterleave_hw",
     "rt_r4_interleave_hw",
     "rt_r4_resample_h_hw",
-    "rt_r4_resample_v16_hw"
+    "rt_r4_resample_v16_hw",
+    "rt_r5_fdct8x8_hw",
+    "rt_b_i32_vec_vp8l_xform",
+    "rt_fbip_i32_vec_vp8l_xform",
+    "rt_b_u8_vec_vp8_lpf",
+    "rt_fbip_u8_vec_vp8_lpf"
   );
 }
 
-/** Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4 deinterleave/interleave. */
+/** Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4/R5 7-arg builtins. */
 export function xaWordRtArity7P(rtn: unknown): unknown {
   return xaStrIn(
     rtn,
@@ -1177,7 +1232,9 @@ export function xaWordRtArity7P(rtn: unknown): unknown {
     "rt_b_u8_vec_interleave",
     "rt_fbip_u8_vec_interleave",
     "rt_b_i32_vec_argon2_fill_block",
-    "rt_fbip_i32_vec_argon2_fill_block"
+    "rt_fbip_i32_vec_argon2_fill_block",
+    "rt_b_i64_vec_jpeg_fdct8x8",
+    "rt_fbip_i64_vec_jpeg_fdct8x8"
   );
 }
 
@@ -1241,7 +1298,10 @@ export function xaWordRtArity4P(rtn: unknown): unknown {
     "rt_b_adler32_update",
     "rt_adler32_hw",
     "rt_b_u8_vec_fill",
-    "rt_fbip_u8_vec_fill"
+    "rt_fbip_u8_vec_fill",
+    "rt_r5_vp8l_xform_hw",
+    "rt_r5_idct8x8_hw",
+    "rt_r5_vp8_lpf_hw"
   );
 }
 

@@ -1106,9 +1106,13 @@ pub fn xcb_step_mem(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), -1, nth(3, ins), 4, None)
     } else if (op == 143) {
         xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), -1, nth(3, ins), 2, true)
+    } else if (op == 245) {
+        xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), -1, nth(3, ins), 2, None)
     } else if (op == 40) {
         xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 1, None)
-    } else if (op == 42) {
+    } else if (op == 246) {
+        xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 2, None)
+    } else if ((op == 42) || (op == 247)) {
         xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 4, None)
     } else if ((op == 44) || (op == 187)) {
         xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 8, None)
@@ -1134,7 +1138,7 @@ pub fn xcb_step_mem(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         xcb_st(c, st, idx, nth(1, ins), -1, nth(2, ins), 8, xct_const(nth(3, ins)))
     } else if (op == 41) {
         xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 1, xcb_reg(st, nth(3, ins)))
-    } else if (op == 43) {
+    } else if ((op == 43) || (op == 248)) {
         xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 4, xcb_reg(st, nth(3, ins)))
     } else if ((op == 45) || (op == 188)) {
         xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 8, xcb_reg(st, nth(3, ins)))
@@ -2313,6 +2317,10 @@ pub fn xcb_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             197,
             210,
             211,
+            245,
+            246,
+            247,
+            248,
             81,
             95,
             96,

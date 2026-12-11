@@ -39,8 +39,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
             return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
         return a / b
     raise TypeError("Cannot mix integer and float operands")
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 
 # Structured summary returned by main so both compiled modes and Lean 4 share a typed result.

@@ -193,8 +193,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -262,7 +261,12 @@ template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -548,6 +552,131 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
   }
 }
 
+[[maybe_unused]] static const int xar_init_34 = []() -> int {
+  (void)(xae_def_b(xae_b_u64, "u64", u64, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_35 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_to_i64, "u64->i64", u64_to_i64, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_36 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_not, "u64-not", u64_not, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_37 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_bswap, "u64-bswap", u64_bswap, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_38 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_add, "u64+", u64_plus_, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_39 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_sub, "u64-", u64_, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_40 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_mul, "u64*", u64_star_, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_41 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_mulhi, "u64-mulhi", u64_mulhi, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_42 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_div, "u64-div", u64_div, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_43 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_rem, "u64-rem", u64_rem, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_44 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_add_carry, "u64-add-carry", u64_add_carry, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_45 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_sub_borrow, "u64-sub-borrow", u64_sub_borrow, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_46 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_and, "u64-and", u64_and, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_47 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_or, "u64-or", u64_or, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_48 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_xor, "u64-xor", u64_xor, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_49 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_shl, "u64-shl", u64_shl, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_50 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_shr, "u64-shr", u64_shr, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_51 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_sar, "u64-sar", u64_sar, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_52 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_rotl, "u64-rotl", u64_rotl, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_53 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_rotr, "u64-rotr", u64_rotr, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_54 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_eq, "u64=", u64_eq_, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_55 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_lt, "u64<", u64_lt_, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_56 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_le, "u64<=", u64_lt_x_eq_, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_57 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_gt, "u64>", u64_gt_, any, any));
+  return 0;
+}();
+
+[[maybe_unused]] static const int xar_init_58 = []() -> int {
+  (void)(xae_def_b(xae_b_u64_ge, "u64>=", u64_gt_x_eq_, any, any));
+  return 0;
+}();
+
 /// Registers the word builtins in the global binding map built by xae-make-env-ex.
 [[nodiscard]] XaeSymMap xae_word_reg_builtins(XaeSymMap m) {
   return xae_reg_builtins(
@@ -591,7 +720,32 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
       al_sym("u8-vec-set-u56"),
       al_sym("u8-vec-copy"),
       al_sym("u8-vec-fill"),
-      al_sym("u8-vec-eq-range")
+      al_sym("u8-vec-eq-range"),
+      al_sym("u64"),
+      al_sym("u64->i64"),
+      al_sym("u64-not"),
+      al_sym("u64-bswap"),
+      al_sym("u64+"),
+      al_sym("u64-"),
+      al_sym("u64*"),
+      al_sym("u64-mulhi"),
+      al_sym("u64-div"),
+      al_sym("u64-rem"),
+      al_sym("u64-add-carry"),
+      al_sym("u64-sub-borrow"),
+      al_sym("u64-and"),
+      al_sym("u64-or"),
+      al_sym("u64-xor"),
+      al_sym("u64-shl"),
+      al_sym("u64-shr"),
+      al_sym("u64-sar"),
+      al_sym("u64-rotl"),
+      al_sym("u64-rotr"),
+      al_sym("u64="),
+      al_sym("u64<"),
+      al_sym("u64<="),
+      al_sym("u64>"),
+      al_sym("u64>=")
     )
   );
 }
@@ -677,6 +831,56 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
     return xae_b_u8_vec_fill(arg_vals, genv);
   } else if (al_equal(xar_case_k, al_sym("u8-vec-eq-range"))) {
     return xae_b_u8_vec_eq_range(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64"))) {
+    return xae_b_u64(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64->i64"))) {
+    return xae_b_u64_to_i64(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-not"))) {
+    return xae_b_u64_not(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-bswap"))) {
+    return xae_b_u64_bswap(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64+"))) {
+    return xae_b_u64_add(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-"))) {
+    return xae_b_u64_sub(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64*"))) {
+    return xae_b_u64_mul(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-mulhi"))) {
+    return xae_b_u64_mulhi(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-div"))) {
+    return xae_b_u64_div(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-rem"))) {
+    return xae_b_u64_rem(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-add-carry"))) {
+    return xae_b_u64_add_carry(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-sub-borrow"))) {
+    return xae_b_u64_sub_borrow(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-and"))) {
+    return xae_b_u64_and(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-or"))) {
+    return xae_b_u64_or(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-xor"))) {
+    return xae_b_u64_xor(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-shl"))) {
+    return xae_b_u64_shl(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-shr"))) {
+    return xae_b_u64_shr(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-sar"))) {
+    return xae_b_u64_sar(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-rotl"))) {
+    return xae_b_u64_rotl(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64-rotr"))) {
+    return xae_b_u64_rotr(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64="))) {
+    return xae_b_u64_eq(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64<"))) {
+    return xae_b_u64_lt(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64<="))) {
+    return xae_b_u64_le(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64>"))) {
+    return xae_b_u64_gt(arg_vals, genv);
+  } else if (al_equal(xar_case_k, al_sym("u64>="))) {
+    return xae_b_u64_ge(arg_vals, genv);
   } else {
     return xae_raise(al_cat("Unknown builtin: ", al_str(bname)));
   }

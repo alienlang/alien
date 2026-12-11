@@ -18,7 +18,8 @@ function al_idx(i) { // integer index (BigInt) -> JS Number for array/string acc
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
@@ -220,6 +221,56 @@ function xaeBU8VecEqRange(args, genv) {
   }
 }
 
+xaeDefB(xaeBU64, "u64", u64, any);
+
+xaeDefB(xaeBU64ToI64, "u64->i64", u64ToI64, any);
+
+xaeDefB(xaeBU64Not, "u64-not", u64Not, any);
+
+xaeDefB(xaeBU64Bswap, "u64-bswap", u64Bswap, any);
+
+xaeDefB(xaeBU64Add, "u64+", u64Plus, any, any);
+
+xaeDefB(xaeBU64Sub, "u64-", u64_2, any, any);
+
+xaeDefB(xaeBU64Mul, "u64*", u64Star, any, any);
+
+xaeDefB(xaeBU64Mulhi, "u64-mulhi", u64Mulhi, any, any);
+
+xaeDefB(xaeBU64Div, "u64-div", u64Div, any, any);
+
+xaeDefB(xaeBU64Rem, "u64-rem", u64Rem, any, any);
+
+xaeDefB(xaeBU64AddCarry, "u64-add-carry", u64AddCarry, any, any);
+
+xaeDefB(xaeBU64SubBorrow, "u64-sub-borrow", u64SubBorrow, any, any);
+
+xaeDefB(xaeBU64And, "u64-and", u64And, any, any);
+
+xaeDefB(xaeBU64Or, "u64-or", u64Or, any, any);
+
+xaeDefB(xaeBU64Xor, "u64-xor", u64Xor, any, any);
+
+xaeDefB(xaeBU64Shl, "u64-shl", u64Shl, any, any);
+
+xaeDefB(xaeBU64Shr, "u64-shr", u64Shr, any, any);
+
+xaeDefB(xaeBU64Sar, "u64-sar", u64Sar, any, any);
+
+xaeDefB(xaeBU64Rotl, "u64-rotl", u64Rotl, any, any);
+
+xaeDefB(xaeBU64Rotr, "u64-rotr", u64Rotr, any, any);
+
+xaeDefB(xaeBU64Eq, "u64=", u64Eq, any, any);
+
+xaeDefB(xaeBU64Lt, "u64<", u64Lt, any, any);
+
+xaeDefB(xaeBU64Le, "u64<=", u64LtEq, any, any);
+
+xaeDefB(xaeBU64Gt, "u64>", u64Gt, any, any);
+
+xaeDefB(xaeBU64Ge, "u64>=", u64GtEq, any, any);
+
 /** Registers the word builtins in the global binding map built by xae-make-env-ex. */
 /** @param {XaeSymMap} m @returns {XaeSymMap} */
 function xaeWordRegBuiltins(m) {
@@ -264,7 +315,32 @@ function xaeWordRegBuiltins(m) {
       sym("u8-vec-set-u56"),
       sym("u8-vec-copy"),
       sym("u8-vec-fill"),
-      sym("u8-vec-eq-range")
+      sym("u8-vec-eq-range"),
+      sym("u64"),
+      sym("u64->i64"),
+      sym("u64-not"),
+      sym("u64-bswap"),
+      sym("u64+"),
+      sym("u64-"),
+      sym("u64*"),
+      sym("u64-mulhi"),
+      sym("u64-div"),
+      sym("u64-rem"),
+      sym("u64-add-carry"),
+      sym("u64-sub-borrow"),
+      sym("u64-and"),
+      sym("u64-or"),
+      sym("u64-xor"),
+      sym("u64-shl"),
+      sym("u64-shr"),
+      sym("u64-sar"),
+      sym("u64-rotl"),
+      sym("u64-rotr"),
+      sym("u64="),
+      sym("u64<"),
+      sym("u64<="),
+      sym("u64>"),
+      sym("u64>=")
     ]
   );
 }
@@ -427,6 +503,106 @@ function xaeDispatchWord(bname, argVals, genv) {
     case sym("u8-vec-eq-range"):
     {
       return xaeBU8VecEqRange(argVals, genv);
+    }
+    case sym("u64"):
+    {
+      return xaeBU64(argVals, genv);
+    }
+    case sym("u64->i64"):
+    {
+      return xaeBU64ToI64(argVals, genv);
+    }
+    case sym("u64-not"):
+    {
+      return xaeBU64Not(argVals, genv);
+    }
+    case sym("u64-bswap"):
+    {
+      return xaeBU64Bswap(argVals, genv);
+    }
+    case sym("u64+"):
+    {
+      return xaeBU64Add(argVals, genv);
+    }
+    case sym("u64-"):
+    {
+      return xaeBU64Sub(argVals, genv);
+    }
+    case sym("u64*"):
+    {
+      return xaeBU64Mul(argVals, genv);
+    }
+    case sym("u64-mulhi"):
+    {
+      return xaeBU64Mulhi(argVals, genv);
+    }
+    case sym("u64-div"):
+    {
+      return xaeBU64Div(argVals, genv);
+    }
+    case sym("u64-rem"):
+    {
+      return xaeBU64Rem(argVals, genv);
+    }
+    case sym("u64-add-carry"):
+    {
+      return xaeBU64AddCarry(argVals, genv);
+    }
+    case sym("u64-sub-borrow"):
+    {
+      return xaeBU64SubBorrow(argVals, genv);
+    }
+    case sym("u64-and"):
+    {
+      return xaeBU64And(argVals, genv);
+    }
+    case sym("u64-or"):
+    {
+      return xaeBU64Or(argVals, genv);
+    }
+    case sym("u64-xor"):
+    {
+      return xaeBU64Xor(argVals, genv);
+    }
+    case sym("u64-shl"):
+    {
+      return xaeBU64Shl(argVals, genv);
+    }
+    case sym("u64-shr"):
+    {
+      return xaeBU64Shr(argVals, genv);
+    }
+    case sym("u64-sar"):
+    {
+      return xaeBU64Sar(argVals, genv);
+    }
+    case sym("u64-rotl"):
+    {
+      return xaeBU64Rotl(argVals, genv);
+    }
+    case sym("u64-rotr"):
+    {
+      return xaeBU64Rotr(argVals, genv);
+    }
+    case sym("u64="):
+    {
+      return xaeBU64Eq(argVals, genv);
+    }
+    case sym("u64<"):
+    {
+      return xaeBU64Lt(argVals, genv);
+    }
+    case sym("u64<="):
+    {
+      return xaeBU64Le(argVals, genv);
+    }
+    case sym("u64>"):
+    {
+      return xaeBU64Gt(argVals, genv);
+    }
+    case sym("u64>="):
+    {
+      return xaeBU64Ge(argVals, genv);
     }
     default:
     {

@@ -830,7 +830,10 @@ pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
 pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
     if ((argc == 8) && (bn == "f32-vec-dot-batch")) {
         7
-    } else if ((argc == 8) && (bn == "u8-vec-byte-op")) {
+    } else if ((argc == 9) && (bn == "u8-vec-png-unfilter-row")) {
+        2
+    } else if (((argc == 8) && (bn == "u8-vec-byte-op")) ||
+        ((argc == 6) && ((bn == "i32-vec-vp8l-xform") || (bn == "u8-vec-vp8-lpf")))) {
         1
     } else if (((argc == 8) &&
             ((bn == "u8-vec-blit-2d") ||
@@ -842,9 +845,10 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
                 (bn == "u8-vec-interleave") ||
                 (bn == "secret-slot-aead-seal-into") ||
                 (bn == "secret-slot-aead-open-into") ||
-                (bn == "i32-vec-argon2-fill-block"))) ||
+                (bn == "i32-vec-argon2-fill-block") ||
+                (bn == "i64-vec-jpeg-fdct8x8"))) ||
         ((argc == 6) && ((bn == "u8-vec-lut256") || (bn == "u8-vec-swizzle4"))) ||
-        ((argc == 5) && (bn == "u8-vec-copy"))) {
+        ((argc == 5) && ((bn == "u8-vec-copy") || (bn == "i32-vec-jpeg-idct8x8")))) {
         0
     } else if ((argc == 7) && (bn == "f32-vec-dot-rows")) {
         6
@@ -869,7 +873,9 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
 pub fn xa_air_l_ro_upd_base(bn: Val) -> Val {
     if ((bn == "f32-vec-rng-select") ||
         (bn == "u8-vec-resample-h") ||
-        (bn == "i32-vec-argon2-fill-block")) {
+        (bn == "i32-vec-argon2-fill-block") ||
+        (bn == "i32-vec-vp8l-xform") ||
+        (bn == "i32-vec-jpeg-idct8x8")) {
         "i32-vec"
     } else if ((bn == "u8-vec-blit-2d") ||
         (bn == "u8-vec-copy") ||
@@ -880,10 +886,15 @@ pub fn xa_air_l_ro_upd_base(bn: Val) -> Val {
         (bn == "u8-vec-interleave") ||
         (bn == "u8-vec-macc-u8") ||
         (bn == "u8-vec-resample-v16") ||
+        (bn == "u8-vec-png-unfilter-row") ||
+        (bn == "u8-vec-vp8-lpf") ||
         (bn == "secret-slot-aead-seal-into") ||
         (bn == "secret-slot-aead-open-into")) {
         "u8-vec"
-    } else if ((bn == "i64-vec-ntt") || (bn == "i64-vec-pqmul") || (bn == "i64-vec-ecc")) {
+    } else if ((bn == "i64-vec-ntt") ||
+        (bn == "i64-vec-pqmul") ||
+        (bn == "i64-vec-ecc") ||
+        (bn == "i64-vec-jpeg-fdct8x8")) {
         "i64-vec"
     } else {
         "f64-vec"

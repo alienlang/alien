@@ -1392,16 +1392,17 @@ fun xaBeX64LoadFromMem(dstXloc: Any?, ty: Any?, baseReg: Any?, disp: Any?, fr: A
     }
 }
 
-// Clean 16-bit load via movsx r64, word ptr [base+disp] (Op 143)
-fun xaBeX64LoadI16Safe(dstXloc: Any?, baseReg: Any?, disp: Any?, fr: Any?, st: Any?): Any? {
+// Clean 16-bit load via movsx (Op 143) or movzx (Op 245, when `zext-p`) r64, word ptr [base+disp].
+fun xaBeX64LoadI16Safe(dstXloc: Any?, baseReg: Any?, disp: Any?, zextP: Any?, fr: Any?, st: Any?): Any? {
     val dg = xaBeX64OpGprId(dstXloc)
+    val opc = if (zextP != null) 245L else 143L
     when {
         dg >= 0L -> {
-            return xaBeX64Emit(listOf(143L, dg, baseReg, disp), st)
+            return xaBeX64Emit(listOf(opc, dg, baseReg, disp), st)
         }
         !(baseReg == 11L) -> {
             val __th_1 = st
-            val __th_2 = xaBeX64Emit(listOf(143L, 11L, baseReg, disp), __th_1)
+            val __th_2 = xaBeX64Emit(listOf(opc, 11L, baseReg, disp), __th_1)
             return xaBeX64StoreGpr(dstXloc, 11L, __th_2)
         }
         else -> {
@@ -1409,7 +1410,7 @@ fun xaBeX64LoadI16Safe(dstXloc: Any?, baseReg: Any?, disp: Any?, fr: Any?, st: A
             val tmp1 = xaBeX64FrTmp1(fr)
             val __th_1 = st
             val __th_2 = xaBeX64Emit(listOf(3L, 5L, tmp1, t0), __th_1)
-            val __th_3 = xaBeX64Emit(listOf(143L, t0, baseReg, disp), __th_2)
+            val __th_3 = xaBeX64Emit(listOf(opc, t0, baseReg, disp), __th_2)
             val __th_4 = xaBeX64StoreGpr(dstXloc, t0, __th_3)
             return xaBeX64Emit(listOf(2L, t0, 5L, tmp1), __th_4)
         }
@@ -1417,7 +1418,7 @@ fun xaBeX64LoadI16Safe(dstXloc: Any?, baseReg: Any?, disp: Any?, fr: Any?, st: A
 }
 
 // Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc)
-fun xaBeX64LoadI16Atomic(dstXloc: Any?, opBase: Any?, opOff: Any?, locMap: Any?, vmap: Any?, fr: Any?, dataMap: Any?, st: Any?): Any? {
+fun xaBeX64LoadI16Atomic(dstXloc: Any?, opBase: Any?, opOff: Any?, zextP: Any?, locMap: Any?, vmap: Any?, fr: Any?, dataMap: Any?, st: Any?): Any? {
     val dg = xaBeX64OpGprId(dstXloc)
     val needSaveRcx = !(dg == 1L)
     val t0 = if (dg >= 0L && !(dg == 1L)) dg else xaBeX64PickGprTemp(listOf(1L))
@@ -1426,7 +1427,7 @@ fun xaBeX64LoadI16Atomic(dstXloc: Any?, opBase: Any?, opOff: Any?, locMap: Any?,
     val tmp3 = xaBeX64FrTmp3(fr)
     val s0 = if (needSaveRcx != null) xaBeX64Emit(listOf(3L, 5L, tmp1, 1L), st) else st
     val s1 = if (needSaveT0 != null) xaBeX64Emit(listOf(3L, 5L, tmp3, t0), s0) else s0
-    val s2 = run {
+    val s2a = run {
         val __th_1 = s1
         val __th_2 = xaBeX64EmitAddrAdd(11L, opBase, opOff, locMap, vmap, fr, dataMap, __th_1)
         val __th_3 = xaBeX64Emit(listOf(1L, 1L, 11L), __th_2)
@@ -1435,9 +1436,9 @@ fun xaBeX64LoadI16Atomic(dstXloc: Any?, opBase: Any?, opOff: Any?, locMap: Any?,
         val __th_6 = xaBeX64Emit(listOf(31L, 11L, -8L), __th_5)
         val __th_7 = xaBeX64Emit(listOf(2L, t0, 11L, 0L), __th_6)
         val __th_8 = xaBeX64Emit(listOf(58L, t0), __th_7)
-        val __th_9 = xaBeX64Emit(listOf(31L, t0, 65535L), __th_8)
-        xaBeX64WrapRegWidth(t0, "i16", true, __th_9)
+        xaBeX64Emit(listOf(31L, t0, 65535L), __th_8)
     }
+    val s2 = if (zextP != null) s2a else xaBeX64WrapRegWidth(t0, "i16", true, s2a)
     val s3 = if (needSaveRcx != null) xaBeX64Emit(listOf(2L, 1L, 5L, tmp1), s2) else s2
     val s4 = xaBeX64StoreGpr(dstXloc, t0, s3)
     if (needSaveT0 != null) {
@@ -1464,7 +1465,7 @@ fun xaBeX64EmitLoadEx(dstXloc: Any?, args: Any?, dty: Any?, atomP: Any?, zextP: 
     val dg = xaBeX64OpGprId(dstXloc)
     when {
         (atomP != null && mty == "i16") -> {
-            return xaBeX64LoadI16Atomic(dstXloc, opBase, opOff, locMap, vmap, fr, dataMap, st)
+            return xaBeX64LoadI16Atomic(dstXloc, opBase, opOff, zextP, locMap, vmap, fr, dataMap, st)
         }
         (bg >= 0L && offImmP != null) -> {
             val disp = xaAirVOpArg1(opOff)
@@ -1482,7 +1483,7 @@ fun xaBeX64EmitLoadEx(dstXloc: Any?, args: Any?, dty: Any?, atomP: Any?, zextP: 
                     return xaBeX64StoreGpr(dstXloc, rd, __th_2)
                 }
                 mty == "i16" -> {
-                    return xaBeX64LoadI16Safe(dstXloc, bg, disp, fr, st)
+                    return xaBeX64LoadI16Safe(dstXloc, bg, disp, zextP, fr, st)
                 }
                 else -> {
                     return xaBeX64LoadFromMem(dstXloc, mty, bg, disp, fr, st)
@@ -1517,13 +1518,26 @@ fun xaBeX64EmitLoadEx(dstXloc: Any?, args: Any?, dty: Any?, atomP: Any?, zextP: 
                 }
             }
         }
-        (xaBeX64W64P(mty) != null &&
+        ((xaBeX64W64P(mty) != null || (zextP != null && (mty == "i16" || mty == "i32"))) &&
             (xaBeX64SibRegsOkP(bg, og) != null || xaBeX64SibRegsOkP(og, bg) != null)) -> {
             val swapBo = !(xaBeX64SibRegsOkP(bg, og) != null)
             val rd = if (dg >= 0L) dg else 11L
+            val opc = run {
+                when {
+                    mty == "i16" -> {
+                        246L
+                    }
+                    mty == "i32" -> {
+                        247L
+                    }
+                    else -> {
+                        187L
+                    }
+                }
+            }
             val __th_1 = st
             val __th_2 = xaBeX64Emit(
-                listOf(187L, rd, if (swapBo != null) og else bg, if (swapBo != null) bg else og),
+                listOf(opc, rd, if (swapBo != null) og else bg, if (swapBo != null) bg else og),
                 __th_1
             )
             return xaBeX64StoreGpr(dstXloc, rd, __th_2)
@@ -1550,7 +1564,7 @@ fun xaBeX64EmitLoadEx(dstXloc: Any?, args: Any?, dty: Any?, atomP: Any?, zextP: 
                         xaBeX64StoreGpr(dstXloc, rd, __th_2)
                     }
                     mty == "i16" -> {
-                        xaBeX64LoadI16Safe(dstXloc, areg, disp, fr, st1)
+                        xaBeX64LoadI16Safe(dstXloc, areg, disp, zextP, fr, st1)
                     }
                     else -> {
                         xaBeX64LoadFromMem(dstXloc, mty, areg, disp, fr, st1)
@@ -2124,6 +2138,29 @@ fun xaBeX64EmitLoadxEx(dstXloc: Any?, args: Any?, dty: Any?, zextP: Any?, locMap
             )
             return xaBeX64StoreGpr(dstXloc, rd, __th_2)
         }
+        (sibOk != null && scVal == 1L && (mty == "i32" || (zextP != null && mty == "i16"))) -> {
+            val rd = if (dg >= 0L) dg else 11L
+            val opc = if (mty == "i16") 246L else 247L
+            val st0 = run {
+                when {
+                    sibLoadIdx != null -> {
+                        xaBeX64LoadOpGpr(opIdx, 11L, locMap, vmap, fr, null, dataMap, st)
+                    }
+                    sibLoadBase != null -> {
+                        xaBeX64LoadOpGpr(opBase, 11L, locMap, vmap, fr, null, dataMap, st)
+                    }
+                    else -> {
+                        st
+                    }
+                }
+            }
+            val st1 = xaBeX64Emit(
+                if (dispVal == 0L) listOf(opc, rd, sibB, sibI) else listOf(opc, rd, sibB, sibI, dispVal),
+                st0
+            )
+            val st2 = if (zextP != null) st1 else xaBeX64WrapRegWidth(rd, "i32", true, st1)
+            return xaBeX64StoreGpr(dstXloc, rd, st2)
+        }
         (sibOk != null && scVal == 1L && mty == "i8") -> {
             val rd = if (dg >= 0L) dg else 11L
             val st0 = run {
@@ -2257,7 +2294,7 @@ fun xaBeX64EmitLoadxEx(dstXloc: Any?, args: Any?, dty: Any?, zextP: Any?, locMap
                         xaBeX64StoreGpr(dstXloc, rd, __th_2)
                     }
                     mty == "i16" -> {
-                        xaBeX64LoadI16Safe(dstXloc, areg, 0L, fr, st1)
+                        xaBeX64LoadI16Safe(dstXloc, areg, 0L, zextP, fr, st1)
                     }
                     else -> {
                         xaBeX64LoadFromMem(dstXloc, mty, areg, 0L, fr, st1)
@@ -2329,6 +2366,9 @@ fun xaBeX64EmitStorex(args: Any?, valtbl: Any?, locMap: Any?, vmap: Any?, fr: An
             }
             (sibOk != null && scVal == 4L && mty == "i32") -> {
                 43L
+            }
+            (sibOk != null && scVal == 1L && mty == "i32") -> {
+                248L
             }
             (sibOk != null && scVal == 1L && mty == "i8") -> {
                 41L
@@ -3847,6 +3887,17 @@ fun xaBeX64EmitCallRt(dsts: Any?, args: Any?, locMap: Any?, vmap: Any?, fr: Any?
         }
         (rtName == "rt_w1d_vec_writable" && xaListLen(cargs) == 1L && xaListLen(dsts) == 1L) -> {
             return xaBeX64EmitVecWritable(dsts.first, cargs.first, locMap, vmap, fr, dataMap, st0)
+        }
+        (rtName == "rt_w1d_hash_seed" && cargs == null && xaListLen(dsts) == 1L) -> {
+            val dloc = xaBeX64VregLoc(xaAirVDstName(dsts.first), locMap, vmap, fr)
+            val dg = xaBeX64OpGprId(dloc)
+            if (dg >= 0L) {
+                return xaBeX64Emit(listOf(16L, dg, "rt_hash_seed"), st0)
+            } else {
+                val __th_1 = st0
+                val __th_2 = xaBeX64Emit(listOf(16L, 11L, "rt_hash_seed"), __th_1)
+                return xaBeX64StoreGpr(dloc, 11L, __th_2)
+            }
         }
         varP != null -> {
             val argc = xaListLen(cargs)

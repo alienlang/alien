@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 248 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 244 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -309,8 +309,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -435,7 +434,12 @@ template <typename K, typename C> inline AlVal al_assoc(const K&, const C&) { re
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -579,11 +583,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_enc_mem_tail_raw(auto rl, auto bl, auto disp, auto acc);
 [[nodiscard]] AlVal xa_enc_lock0f_raw(auto opc2, auto r, auto base, auto disp, auto acc);
 [[nodiscard]] AlVal xa_enc_lockxchg_raw(auto r, auto base, auto disp, auto acc);
-[[nodiscard]] AlVal xa_enc_movzx_mem_raw(auto r, auto base, auto disp, auto acc);
-[[nodiscard]] AlVal xa_enc_mz0_raw(auto rex, auto mrm, auto hassib, auto acc);
-[[nodiscard]] AlVal xa_enc_mz8_raw(auto rex, auto mrm, auto hassib, auto disp, auto acc);
-[[nodiscard]] AlVal xa_enc_mz32_raw(auto rex, auto mrm, auto hassib, auto disp, auto acc);
-[[nodiscard]] AlVal xa_enc_movzx_idx_disp_raw(auto r, auto base, auto idx, auto disp, auto acc);
+[[nodiscard]] AlVal xa_enc_movx_rm_raw(auto opc2, auto rd, auto base, auto disp, auto acc);
+[[nodiscard]] AlVal xa_enc_movzx_idx_disp_raw(auto opc2, auto r, auto base, auto idx, auto disp, auto acc);
 [[nodiscard]] AlVal xa_enc_idxop_disp_raw(auto w, auto opc, auto r, auto base, auto idx, auto sc, auto disp, auto acc);
 [[nodiscard]] AlVal xa_xidx_size(auto ins);
 [[nodiscard]] AlVal xa_enc_pfx_xidx_raw(auto pfx, auto opc2, auto xmm, auto base, auto idx, auto sc, auto disp, auto acc);
@@ -593,7 +594,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_enc_setcc_raw(auto cc, auto dst, auto acc);
 [[nodiscard]] AlVal xa_enc_movzx_rb_raw(auto dst, auto acc);
 [[nodiscard]] AlVal xa_enc_mov_mi64_raw(auto base, auto disp, auto imm, auto acc);
-[[nodiscard]] AlVal xa_enc_movsx_rm16_raw(auto rd, auto base, auto disp, auto acc);
 [[nodiscard]] AlVal xa_enc_mov_mr16_raw(auto base, auto disp, auto rs, auto acc);
 [[nodiscard]] AlVal xa_enc_movsx_rr_raw(auto wty, auto rd, auto rs, auto acc);
 [[nodiscard]] AlVal xa_enc_mov_gsi64_raw(auto off, auto imm, auto acc);
@@ -825,10 +825,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         return int64_t{5};
       }
       case int64_t{38}:
+      case int64_t{143}:
+      case int64_t{245}:
       {
         return al_fx_add(int64_t{3}, xa_mem_tail_len(al_nth(int64_t{2}, ins), al_nth(int64_t{3}, ins)));
       }
       case int64_t{40}:
+      case int64_t{246}:
       {
         return al_fx_add(int64_t{3}, xa_idx_disp_tail_len(
           al_nth(int64_t{2}, ins),
@@ -840,6 +843,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{45}:
       case int64_t{188}:
       case int64_t{190}:
+      case int64_t{248}:
       {
         return al_fx_add(int64_t{2}, xa_idx_disp_tail_len(
           al_nth(int64_t{1}, ins),
@@ -849,6 +853,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{42}:
       case int64_t{44}:
       case int64_t{187}:
+      case int64_t{247}:
       {
         return al_fx_add(int64_t{2}, xa_idx_disp_tail_len(
           al_nth(int64_t{2}, ins),
@@ -1078,10 +1083,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{142}:
       {
         return al_fx_add(int64_t{6}, xa_mem_tail_len(al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins)));
-      }
-      case int64_t{143}:
-      {
-        return al_fx_add(int64_t{3}, xa_mem_tail_len(al_nth(int64_t{2}, ins), al_nth(int64_t{3}, ins)));
       }
       case int64_t{144}:
       {
@@ -1677,7 +1678,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
       case int64_t{38}:
       {
-        return xa_enc_movzx_mem_raw(
+        return xa_enc_movx_rm_raw(
+          int64_t{182},
           al_nth(int64_t{1}, ins),
           al_nth(int64_t{2}, ins),
           al_nth(int64_t{3}, ins),
@@ -1698,6 +1700,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{40}:
       {
         return xa_enc_movzx_idx_disp_raw(
+          int64_t{182},
           al_nth(int64_t{1}, ins),
           al_nth(int64_t{2}, ins),
           al_nth(int64_t{3}, ins),
@@ -2586,7 +2589,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       }
       case int64_t{143}:
       {
-        return xa_enc_movsx_rm16_raw(
+        return xa_enc_movx_rm_raw(
+          int64_t{191},
           al_nth(int64_t{1}, ins),
           al_nth(int64_t{2}, ins),
           al_nth(int64_t{3}, ins),
@@ -2752,6 +2756,53 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{244}:
       {
         return al_cons(xa_pk3(int64_t{243}, int64_t{72}, int64_t{171}), acc);
+      }
+      case int64_t{245}:
+      {
+        return xa_enc_movx_rm_raw(
+          int64_t{183},
+          al_nth(int64_t{1}, ins),
+          al_nth(int64_t{2}, ins),
+          al_nth(int64_t{3}, ins),
+          acc
+        );
+      }
+      case int64_t{246}:
+      {
+        return xa_enc_movzx_idx_disp_raw(
+          int64_t{183},
+          al_nth(int64_t{1}, ins),
+          al_nth(int64_t{2}, ins),
+          al_nth(int64_t{3}, ins),
+          xa_idx_disp(al_narrow<std::vector<AlVal>>(ins)),
+          acc
+        );
+      }
+      case int64_t{247}:
+      {
+        return xa_enc_idxop_disp_raw(
+          int64_t{0},
+          int64_t{139},
+          al_nth(int64_t{1}, ins),
+          al_nth(int64_t{2}, ins),
+          al_nth(int64_t{3}, ins),
+          int64_t{0},
+          xa_idx_disp(al_narrow<std::vector<AlVal>>(ins)),
+          acc
+        );
+      }
+      case int64_t{248}:
+      {
+        return xa_enc_idxop_disp_raw(
+          int64_t{0},
+          int64_t{137},
+          al_nth(int64_t{3}, ins),
+          al_nth(int64_t{1}, ins),
+          al_nth(int64_t{2}, ins),
+          int64_t{0},
+          xa_idx_disp(al_narrow<std::vector<AlVal>>(ins)),
+          acc
+        );
       }
       case int64_t{161}:
       {
@@ -4134,52 +4185,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return xa_enc_mem_tail_raw(rl, bl, disp, a1);
 }
 
-/// Encode 64-bit zero-extending byte memory load (REX.W 0x0F 0xB6 [base+disp]).
-[[nodiscard]] AlVal xa_enc_movzx_mem_raw(auto r, auto base, auto disp, auto acc) {
-  const auto rex = xa_rex(int64_t{1}, xa_reg_hi(r), int64_t{0}, xa_reg_hi(base));
-  const auto rl = xa_reg_lo(r);
-  const auto bl = xa_reg_lo(base);
-  const auto hassib = al_equal(bl, int64_t{4});
-  if (al_equal(disp, int64_t{0}) && (!(al_equal(bl, int64_t{5})))) {
-    return xa_enc_mz0_raw(rex, xa_modrm(int64_t{0}, rl, bl), hassib, acc);
-  } else if (al_truthy(xa_i8_fits(disp))) {
-    return xa_enc_mz8_raw(rex, xa_modrm(int64_t{1}, rl, bl), hassib, disp, acc);
-  } else {
-    return xa_enc_mz32_raw(rex, xa_modrm(int64_t{2}, rl, bl), hassib, disp, acc);
-  }
+/// Encode 64-bit extending memory load (REX.W 0x0F opc2 [base+disp]): 0xB6 movzbq, 0xB7 movzwq, 0xBF movswq.
+[[nodiscard]] AlVal xa_enc_movx_rm_raw(auto opc2, auto rd, auto base, auto disp, auto acc) {
+  const auto r = xa_chk_reg16(rd, "movx-rm");
+  const auto b = xa_chk_reg16(base, "movx-rm");
+  const auto rex = xa_rex(int64_t{1}, xa_reg_hi(r), int64_t{0}, xa_reg_hi(b));
+  const auto a1 = al_cons(xa_pk3(rex, int64_t{15}, opc2), acc);
+  return xa_enc_mem_tail_raw(xa_reg_lo(r), xa_reg_lo(b), disp, a1);
 }
 
-/// Emit mod=00 encoding for movzx r64, byte ptr [base] with optional rsp/r12 SIB.
-[[nodiscard]] AlVal xa_enc_mz0_raw(auto rex, auto mrm, auto hassib, auto acc) {
-  if (al_truthy(hassib)) {
-    return al_cons(xa_pk5(rex, int64_t{15}, int64_t{182}, mrm, int64_t{36}), acc);
-  } else {
-    return al_cons(xa_pk4(rex, int64_t{15}, int64_t{182}, mrm), acc);
-  }
-}
-
-/// Emit mod=01 disp8 encoding for movzx r64, byte ptr [base+disp8] with optional SIB.
-[[nodiscard]] AlVal xa_enc_mz8_raw(auto rex, auto mrm, auto hassib, auto disp, auto acc) {
-  if (al_truthy(hassib)) {
-    return al_cons(xa_pk3(mrm, int64_t{36}, disp), al_cons(xa_pk3(rex, int64_t{15}, int64_t{182}), acc));
-  } else {
-    return al_cons(xa_pk5(rex, int64_t{15}, int64_t{182}, mrm, disp), acc);
-  }
-}
-
-/// Emit mod=10 disp32 encoding for movzx r64, byte ptr [base+disp32] with optional SIB.
-[[nodiscard]] AlVal xa_enc_mz32_raw(auto rex, auto mrm, auto hassib, auto disp, auto acc) {
-  const auto d32 = xa_chk_i32(disp, "mz32");
-  const auto a1 = al_cons(xa_pk3(rex, int64_t{15}, int64_t{182}), acc);
-  if (al_truthy(hassib)) {
-    return al_cons(xa_pk2_u32(mrm, int64_t{36}, d32), a1);
-  } else {
-    return al_cons(xa_pk1_u32(mrm, d32), a1);
-  }
-}
-
-/// Encode indexed byte load movzx r64, byte ptr [base + idx + disp], rejecting rsp as SIB index.
-[[nodiscard]] AlVal xa_enc_movzx_idx_disp_raw(auto r, auto base, auto idx, auto disp, auto acc) {
+/// Encode indexed zero-extending load movzx r64, byte/word ptr [base + idx + disp] (opc2 0xB6/0xB7), rejecting rsp index.
+[[nodiscard]] AlVal xa_enc_movzx_idx_disp_raw(auto opc2, auto r, auto base, auto idx, auto disp, auto acc) {
   if (al_equal(idx, int64_t{4})) {
     throw std::runtime_error(al_str("x86-64 SIB index cannot be rsp (reg 4)"));
   } else {
@@ -4189,12 +4205,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto il = xa_reg_lo(idx);
     const auto sib = ((il * int64_t{8}) + bl);
     if (al_equal(disp, int64_t{0}) && (!(al_equal(bl, int64_t{5})))) {
-      return al_cons(xa_pk5(rex, int64_t{15}, int64_t{182}, xa_modrm(int64_t{0}, rl, int64_t{4}), sib), acc);
+      return al_cons(xa_pk5(rex, int64_t{15}, opc2, xa_modrm(int64_t{0}, rl, int64_t{4}), sib), acc);
     } else if (al_truthy(xa_i8_fits(disp))) {
-      return al_cons(xa_pk3(xa_modrm(int64_t{1}, rl, int64_t{4}), sib, disp), al_cons(xa_pk3(rex, int64_t{15}, int64_t{182}), acc));
+      return al_cons(xa_pk3(xa_modrm(int64_t{1}, rl, int64_t{4}), sib, disp), al_cons(xa_pk3(rex, int64_t{15}, opc2), acc));
     } else {
       const auto d32 = xa_chk_i32(disp, "mz-idx32");
-      return al_cons(xa_pk_u32(d32), al_cons(xa_pk5(rex, int64_t{15}, int64_t{182}, xa_modrm(int64_t{2}, rl, int64_t{4}), sib), acc));
+      return al_cons(xa_pk_u32(d32), al_cons(xa_pk5(rex, int64_t{15}, opc2, xa_modrm(int64_t{2}, rl, int64_t{4}), sib), acc));
     }
   }
 }
@@ -4382,15 +4398,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   [[maybe_unused]] const auto _x_th_2 = al_cons(xa_pk2(rex, int64_t{199}), _x_th_1);
   [[maybe_unused]] const auto _x_th_3 = xa_enc_mem_tail_raw(int64_t{0}, xa_reg_lo(b), disp, _x_th_2);
   return al_cons(xa_pk_u32(i32), _x_th_3);
-}
-
-/// Encode sign-extending 16-bit memory load (REX.W 0x0F 0xBF [base+disp]).
-[[nodiscard]] AlVal xa_enc_movsx_rm16_raw(auto rd, auto base, auto disp, auto acc) {
-  const auto r = xa_chk_reg16(rd, "movsx-rm16");
-  const auto b = xa_chk_reg16(base, "movsx-rm16");
-  const auto rex = xa_rex(int64_t{1}, xa_reg_hi(r), int64_t{0}, xa_reg_hi(b));
-  const auto a1 = al_cons(xa_pk3(rex, int64_t{15}, int64_t{191}), acc);
-  return xa_enc_mem_tail_raw(xa_reg_lo(r), xa_reg_lo(b), disp, a1);
 }
 
 /// Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16).
@@ -8110,6 +8117,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       case int64_t{42}:
       case int64_t{44}:
       case int64_t{187}:
+      case int64_t{245}:
+      case int64_t{246}:
+      case int64_t{247}:
       case int64_t{52}:
       case int64_t{56}:
       case int64_t{57}:

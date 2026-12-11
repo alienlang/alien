@@ -2704,7 +2704,7 @@ private func xafXformItemsLoop(_ items: [[Any]], _ bound: [AnyHashable: Any], _ 
         let it = items.0
         let nd = xafItemNode(it)
         if nd[0] == "list" {
-            let (chg, nd2) = xafXformNode(nd, bound, flags)
+            let (chg, nd2) = (flags[4] != nil ? xafXformNode(nd, bound, flags) : xafXformNodeInner(nd, bound, flags))
             if chg != nil {
                 return xafXformItemsChanged(
                     items.1,

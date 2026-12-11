@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 234 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1261,6 +1261,7 @@ pub fn xct_rt_kind(name: String) -> Val {
         (name == "rt_b_bytes_sha1") ||
         (name == "rt_b_bytes_hmac_sha256_init") ||
         (name == "rt_b_sha256") ||
+        (name == "rt_b_bytes_sha256_midstate") ||
         (name == "rt_b_bytes_keccak_f1600_4x") ||
         (name == "rt_b_bytes_keccak_xof4x")) {
         "keccak"
@@ -1268,6 +1269,8 @@ pub fn xct_rt_kind(name: String) -> Val {
         (name == "rt_b_bytes_hmac_sha1") ||
         (name == "rt_b_bytes_hmac_sha256_mac")) {
         "hmac"
+    } else if (name == "rt_b_bytes_sha256_from_midstate") {
+        "sha256-mid"
     } else if ((name == "rt_b_bytes_blake2b") || (name == "rt_b_bytes_blake2b_param")) {
         "blake2b"
     } else if (name == "rt_b_bytes_aes128_ecb_block") {
@@ -1290,6 +1293,10 @@ pub fn xct_rt_kind(name: String) -> Val {
         "sslot-seal-into"
     } else if ((name == "rt_b_secret_slot_aead_open_into") || (name == "rt_fbip_secret_slot_aead_open_into")) {
         "sslot-open-into"
+    } else if (name == "rt_b_secret_slot_tls13_seal") {
+        "sslot-tls13-seal"
+    } else if (name == "rt_b_secret_slot_tls13_open") {
+        "sslot-tls13-open"
     } else if ((name == "rt_b_i32_vec_argon2_fill_block") || (name == "rt_fbip_i32_vec_argon2_fill_block")) {
         "argon2-fill"
     } else if (name == "rt_b_bytes_modexp_ct") {
@@ -1307,9 +1314,12 @@ pub fn xct_rt_kind(name: String) -> Val {
         "sbstr"
     } else if ((name == "rt_str_append2") || (name == "rt_b_substring")) {
         "strcopy"
+    } else if (name == "rt_b_bytes_patch_u32") {
+        "patch32"
     } else if ((name == "rt_w1d_vec_writable") ||
         (name == "rt_w1d_strbuf_writable") ||
-        (name == "rt_w1d_in_nursery")) {
+        (name == "rt_w1d_in_nursery") ||
+        (name == "rt_w1d_hash_seed")) {
         "meta0"
     } else if (name == "rt_b_fxmulhi") {
         "mulhi"
@@ -1402,18 +1412,33 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
         xct_rt_keccak(c, name, args, site, where_)
     } else if (kind == "hmac") {
         xct_rt_hmac(c, name, args, site, where_)
+    } else if (kind == "sha256-mid") {
+        xct_rt_sha256_mid(c, name, args, site, where_)
     } else if (kind == "blake2b") {
         xct_rt_blake2b(c, name, args, site, where_)
     } else if ((kind == "aead-ecb") || (kind == "aead-seal") || (kind == "aead-open")) {
         xct_rt_aead(c, kind, name, args, site, where_)
     } else if ((kind == "sslot-seal-into") || (kind == "sslot-open-into")) {
         xct_rt_sslot_aead_into(c, (kind == "sslot-open-into"), name, args, site, where_)
+    } else if ((kind == "sslot-tls13-seal") || (kind == "sslot-tls13-open")) {
+        xct_rt_sslot_tls13(c, (kind == "sslot-tls13-open"), name, args, site, where_)
     } else if (kind == "argon2-fill") {
         xct_rt_argon2_fill(c, name, args, site, where_)
     } else if (kind == "modexp") {
         xct_rt_modexp(c, name, args, site, where_)
     } else if (kind == "strcopy") {
         xct_rt_strcopy(c, name, args, site, where_)
+    } else if (kind == "patch32") {
+        let c1 = xct_need_pub(xct_need_pub(c, a0, concat("string pointer passed to ", name), where_), a1, concat("offset passed to ", name), where_);
+        let c2 = xct_need_fixnum(c1, a2, name, where_);
+        let ids = xct_base_ids(a0);
+        let (ms, mfx) = xct_rg_read_meta(c2, ids);
+        let (cs, cfx) = xct_rg_read_loop(c2, ids, 16, None, true);
+        (xct_rg_put(if al_truthy(&(ms)) {
+            xct_viol(c2, concat(where_, ": secret string length passed to ", name))
+        } else {
+            c2
+        }, site, None, (if al_truthy(&(cs)) { cs } else { xct_s(a2) }), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_ln(a0)))
     } else if (kind == "vmake") {
         let c1 = xct_need_fixnum(xct_need_pub(c, a0, concat("allocation length passed to ", name), where_), a1, name, where_);
         (xct_rg_put(c1, site, None, xct_s(a1), xct_fixnum_p(a1), "i64vec"), xct_ptr_av(site, "i64vec"))
@@ -1662,6 +1687,7 @@ pub fn xct_rt_keccak(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, w
         (name == "rt_b_bytes_sha384") ||
         (name == "rt_b_bytes_sha1") ||
         (name == "rt_b_bytes_hmac_sha256_init") ||
+        (name == "rt_b_bytes_sha256_midstate") ||
         (name == "rt_b_bytes_keccak_f1600_4x")) { 1 } else { (if (name == "rt_b_bytes_keccak_absorb") { 3 } else { 4 }) });
     let c1 = xct_need_pub(c, a0, concat("string pointer passed to ", name), where_);
     let c2 = if (na < 3) {
@@ -1706,6 +1732,44 @@ pub fn xct_rt_hmac(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, whe
     };
     let dlen = (if (name == "rt_b_bytes_hmac_sha1") { 20 } else { 32 });
     (xct_rg_put(c3, site, None, (if al_truthy(&(kc)) { kc } else { mc }), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put(HashMap::new(), dlen, true)))
+}
+
+/// CT summary of `bytes-sha256-from-midstate`: all three string pointers/lengths, prefix-bytes, and out-len must be
+/// public (they fix block counts, padding, and allocation); compression is data-independent, so content taints of
+/// st32, hdr, and msg join into the fresh out-len-byte digest string. Each string's region list is read independently
+/// so an unknown (nil) region on one operand never collapses into another operand's known public region.
+pub fn xct_rt_sha256_mid(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    let a0 = xct_arg(args, 0);
+    let a1 = xct_arg(args, 1);
+    let a2 = xct_arg(args, 2);
+    let a3 = xct_arg(args, 3);
+    let a4 = xct_arg(args, 4);
+    let c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, concat("midstate pointer passed to ", name), where_), a1, concat("header pointer passed to ", name), where_), a2, concat("message pointer passed to ", name), where_);
+    let c2 = xct_need_pub(xct_need_pub(c1, a3, concat("prefix length passed to ", name), where_), a4, concat("output length passed to ", name), where_);
+    let i0 = xct_base_ids(a0);
+    let i1 = xct_base_ids(a1);
+    let i2 = xct_base_ids(a2);
+    let ln = if (al_truthy(&(xct_known_p(a4))) &&
+            ((xct_ko(a4) & 7) == 0) &&
+            ((xct_ko(a4) >> 3) >= 1) &&
+            ((xct_ko(a4) >> 3) <= 32)) {
+        map_put(HashMap::new(), (xct_ko(a4) >> 3), true)
+    } else {
+        None
+    };
+    let (ms0, mfx0) = xct_rg_read_meta(c2, i0);
+    let (ms1, mfx1) = xct_rg_read_meta(c2, i1);
+    let (ms2, mfx2) = xct_rg_read_meta(c2, i2);
+    let (cs0, cfx0) = xct_rg_read_loop(c2, i0, 16, None, true);
+    let (cs1, cfx1) = xct_rg_read_loop(c2, i1, 16, None, true);
+    let (cs2, cfx2) = xct_rg_read_loop(c2, i2, 16, None, true);
+    let ms = (if al_truthy(&(ms0)) { ms0 } else { (if al_truthy(&(ms1)) { ms1 } else { ms2 }) });
+    let cs = (if al_truthy(&(cs0)) { cs0 } else { (if al_truthy(&(cs1)) { cs1 } else { cs2 }) });
+    (xct_rg_put(if al_truthy(&(ms)) {
+        xct_viol(c2, concat(where_, ": secret string length passed to ", name))
+    } else {
+        c2
+    }, site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), ln))
 }
 
 /// CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
@@ -1870,6 +1934,37 @@ pub fn xct_rt_sslot_aead_into(c: XaiCfgMap, opn: bool, name: String, args: Vec<V
     (c5, ret)
 }
 
+/// CT summary of `secret-slot-tls13-{seal,open}`: suite, handle, seq, ict (for seal), and body/rec pointer & length
+/// must be public; SecretSlot traffic key taints output bytes (`open` returns a declassified `str | nil` verdict).
+pub fn xct_rt_sslot_tls13(c: XaiCfgMap, opn: bool, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    let a0 = xct_arg(args, 0);
+    let a1 = xct_arg(args, 1);
+    let a2 = xct_arg(args, 2);
+    let a3 = xct_arg(args, 3);
+    let str_a = (if al_truthy(&(opn)) { a3 } else { xct_arg(args, 4) });
+    let c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, concat("suite passed to ", name), where_), a1, concat("secret-slot handle passed to ", name), where_), a2, concat("seq passed to ", name), where_);
+    let c2 = if al_truthy(&(opn)) {
+        xct_need_pub(c1, a3, concat("record pointer passed to ", name), where_)
+    } else {
+        xct_need_pub(xct_need_pub(c1, a3, concat("content-type passed to ", name), where_), str_a, concat("body pointer passed to ", name), where_)
+    };
+    let sids = xct_base_ids(str_a);
+    let (ms, _mfx) = xct_rg_read_meta(c2, sids);
+    let c3 = if al_truthy(&(ms)) {
+        xct_viol(c2, concat(where_, ": secret length passed to ", name))
+    } else {
+        c2
+    };
+    let c4 = xct_rg_put(c3, site, None, true, None, "str");
+    let rs = map_put(HashMap::new(), site, true);
+    let ret = if al_truthy(&(opn)) {
+        xct_with_po(xct_mk(None, 0, 0, None, None, rs, None), 2)
+    } else {
+        xct_with_rs(xct_ptr_av(site, "str"), rs, None)
+    };
+    (c4, ret)
+}
+
 /// CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
 /// (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
 /// linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
@@ -1894,7 +1989,7 @@ pub fn xct_hash_ln(name: String, a3: Val) -> Val {
         map_put(HashMap::new(), 20, true)
     } else if (name == "rt_b_bytes_hmac_sha256_init") {
         map_put(HashMap::new(), 64, true)
-    } else if (name == "rt_b_sha256") {
+    } else if ((name == "rt_b_sha256") || (name == "rt_b_bytes_sha256_midstate")) {
         map_put(HashMap::new(), 32, true)
     } else if (name == "rt_b_bytes_sha512") {
         map_put(HashMap::new(), 64, true)

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 47 fns, 0 structs | 10 effectful]
+// [Alien pure view (cpp) | 47 fns, 0 structs | 11 effectful]
 // effects: sys-exec=3
 
 #include <any>
@@ -226,6 +226,12 @@ template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) - AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
 }
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -3031,6 +3037,7 @@ inline AlVal al_sys_stat(const std::string&) { return nullptr; }
 }
 
 /// Verify `-g` / `--debug-prefix-map` CLI parity across all 6 targets, non-Linux `--acr` rejection, and ELF64 `.bss` shdr sync.
+// effects: !try
 [[nodiscard]] std::optional<std::string> xal_st_dbg_parity() {
   const auto ok_mac = xal_err_of(
     xal_parse_cli(
@@ -3184,6 +3191,66 @@ inline AlVal al_sys_stat(const std::string&) { return nullptr; }
     (!al_is_null(elf_be)) ||
     (!al_is_null(elf_drift))) {
     return "dbg-parity self-test: invalid ELF64 header or misaligned .bss did not fail closed";
+  } else if (!(xal_elf_u64le(
+    al_cat(al_bytes_u32(int64_t{0}), al_bytes_u32(int64_t{268435456})),
+    int64_t{0}
+  ) == int64_t{-1})) {
+    return "dbg-parity self-test: xal-elf-u64le did not reject >= 2^60 value";
+  } else if (!(al_is_null(xa_xao_ae_evex(
+    xal_bytes_of(sexp(int64_t{98}, int64_t{13}, int64_t{125}, int64_t{72}, int64_t{111}, int64_t{192})),
+    int64_t{0},
+    int64_t{0},
+    int64_t{6}
+  )))) {
+    return "dbg-parity self-test: xa-xao-ae-evex accepted reserved P0[3:2] bits";
+  } else if (!(al_is_null(xa_xao_ae_evex(
+    xal_bytes_of(sexp(int64_t{98}, int64_t{1}, int64_t{121}, int64_t{72}, int64_t{111}, int64_t{192})),
+    int64_t{0},
+    int64_t{0},
+    int64_t{6}
+  )))) {
+    return "dbg-parity self-test: xa-xao-ae-evex accepted reserved P1[2]==0 bit";
+  } else if (al_truthy(al_at_c<0>(xa_xao_ae_def_offs(
+    al_cat(al_bytes_u32(int64_t{0}), al_bytes_u32(int64_t{99}), "abc"),
+    int64_t{0},
+    nullptr
+  )))) {
+    return "dbg-parity self-test: xa-xao-ae-def-offs did not fail closed on truncated slen";
+  } else if (al_truthy([&]() -> AlVal {
+    const auto wdef = al_cat(al_bytes_u32(int64_t{0}), al_bytes_u32(int64_t{10}), "__air_w_f1");
+    const auto rdup = xa_xao_abi_entry_owners_bin(
+      al_cat(wdef, wdef),
+      int64_t{0},
+      al_fx_mul(int64_t{2}, al_len(wdef)),
+      int64_t{0},
+      AlMap{}
+    );
+    return al_is_null(al_at_c<1>(rdup));
+  }())) {
+    return "dbg-parity self-test: duplicate __air_w_* within one object was not rejected";
+  } else if (al_truthy([&]() -> AlVal {
+    const auto obj = xal_build_obj(
+      "o_trunc_",
+      nullptr,
+      nullptr,
+      xal_bytes_of(sexp(int64_t{195})),
+      nullptr,
+      nullptr,
+      "",
+      nullptr,
+      "",
+      nullptr,
+      "",
+      nullptr,
+      nullptr,
+      nullptr
+    );
+    const auto bad_obj = al_put(obj, int64_t{7}, al_cat(al_bytes_u32(int64_t{0}), al_bytes_u32(int64_t{99}), "ab"));
+    const auto bad_raw = xal_encode_xao2(bad_obj);
+    const auto [dec, _err] = xal_decode_xao2_safe(bad_raw);
+    return (!al_is_null(dec));
+  }())) {
+    return "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode";
   } else {
     return std::nullopt;
   }

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 208 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 210 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -14,10 +14,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -27,7 +27,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -52,8 +52,8 @@ def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings pa
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -227,9 +227,19 @@ def xae_single(v):
     else:
         return v
 
-# Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range.
+# Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range (O(1) tag check).
 def xae_fix61p(n):
-    return (al_bool((n >= -1152921504606846976)) and al_bool((n <= 1152921504606846975)))
+    return fixnump(n)
+
+# Inline single-value extraction macro avoiding function-call overhead on non-pair values.
+# macro
+def xae_single_m(v):
+    return [sym("let"), [[sym("_v#"), v]], [sym("if"), [sym("and"), [sym("pairp"), sym("_v#")], [sym("eq"), [sym("car"), sym("_v#")], sym("xae-mv-sentinel")]], [sym("list-head-or"), [sym("cdr"), sym("_v#")], None], sym("_v#")]]
+
+# Inline recursion-depth cap check macro avoiding non-inlined helper calls on every expression.
+# macro
+def xae_depth_limit_m(d, genv):
+    return [sym("and"), [sym("fx>="), d, 2500], [sym("or"), [sym("fx>="), d, 12000], [sym("at"), genv, 4]]]
 
 # Wraps an arbitrary-precision integer modulo 2^61 into signed 61-bit fixnum range.
 def xae_to_fix61(n):
@@ -245,7 +255,54 @@ def xae_to_fix61(n):
 # Interpreted closures and builtins are represented as native 0-arg pure closures
 # returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
 # all behave with 100% exact parity without tag collisions or escaping effects.
-# Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic (bit3=typed-lambda, bit5=shadows-hot-bi).
+# True when tail expression `e` cannot perform a tail call to a user closure (assuming hot builtins are unshadowed).
+# local
+def xae_expr_no_tc_p(e) -> bool:
+    if (not pairp(e)):
+        return True
+    elif (not symbolp(head(e))):
+        return None
+    else:
+        __xar_case_k = head(e)
+        if al_equal(__xar_case_k, sym("+")) or al_equal(__xar_case_k, sym("-")) or al_equal(__xar_case_k, sym("*")) or al_equal(__xar_case_k, sym("=")) or al_equal(__xar_case_k, sym("<")) or al_equal(__xar_case_k, sym(">")) or al_equal(__xar_case_k, sym("<=")) or al_equal(__xar_case_k, sym(">=")) or al_equal(__xar_case_k, sym("fx+")) or al_equal(__xar_case_k, sym("fx-")) or al_equal(__xar_case_k, sym("fx*")) or al_equal(__xar_case_k, sym("fx=")) or al_equal(__xar_case_k, sym("fx<")) or al_equal(__xar_case_k, sym("fx>")) or al_equal(__xar_case_k, sym("fx<=")) or al_equal(__xar_case_k, sym("fx>=")) or al_equal(__xar_case_k, sym("f64+")) or al_equal(__xar_case_k, sym("f64-")) or al_equal(__xar_case_k, sym("cons")) or al_equal(__xar_case_k, sym("car")) or al_equal(__xar_case_k, sym("cdr")) or al_equal(__xar_case_k, sym("cadr")) or al_equal(__xar_case_k, sym("cddr")) or al_equal(__xar_case_k, sym("list")) or al_equal(__xar_case_k, sym("null")) or al_equal(__xar_case_k, sym("not")) or al_equal(__xar_case_k, sym("eq")) or al_equal(__xar_case_k, sym("equal")) or al_equal(__xar_case_k, sym("numberp")) or al_equal(__xar_case_k, sym("symbolp")) or al_equal(__xar_case_k, sym("pairp")) or al_equal(__xar_case_k, sym("stringp")) or al_equal(__xar_case_k, sym("quote")):
+            return True
+        elif al_equal(__xar_case_k, sym("if")):
+            return (
+                (
+                    (
+                        (
+                            True
+                            if (tail(tail(tail(e))) is None)
+                            else (
+                                (xae_expr_no_tc_p(head(tail(tail(tail(e))))) if (tail(tail(tail(tail(e)))) is None) else None)
+                                if pairp(tail(tail(tail(e))))
+                                else None
+                            )
+                        )
+                        if al_truthy(xae_expr_no_tc_p(head(tail(tail(e)))))
+                        else None
+                    )
+                    if pairp(tail(tail(e)))
+                    else None
+                )
+                if pairp(tail(e))
+                else None
+            )
+        else:
+            return None
+
+# True when the last expression of implicit progn `body` cannot tail-call a user closure.
+# local
+def xae_body_no_tc_p(body) -> bool:
+    if (not pairp(body)):
+        return True
+    elif (tail(body) is None):
+        return xae_expr_no_tc_p(head(body))
+    else:
+        return xae_body_no_tc_p(tail(body))
+
+# Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type,
+# bit4=is-variadic, bit6=has-length-guards, bit7=body-no-tail-call (bit3=typed-lambda, bit5=shadows-hot-bi).
 def xae_clo_flags(reqs, ens, decs, ptypes, rt, rest_idx: int) -> int:
     f0 = (1 if ((not (reqs is None)) or (not (ens is None)) or (not (decs is None))) else 0)
     f1 = ((f0 | 2) if (not (ptypes is None)) else f0)
@@ -257,10 +314,14 @@ def xae_clo_flags(reqs, ens, decs, ptypes, rt, rest_idx: int) -> int:
         )
     )
     f2 = ((f1 | 4) if al_truthy(has_rt) else f1)
-    if (rest_idx >= 0):
-        return (f2 | 16)
+    f3 = ((f2 | 16) if (rest_idx >= 0) else f2)
+    if (((not (ptypes is None)) or al_truthy(has_rt)) and
+        (al_truthy(xae_t21_sig_has_lin_p(ptypes, rt)) or
+            al_truthy(xae_t12_any_lenvar_p(ptypes)) or
+            al_truthy(xae_t12_lenvar_pt_p(rt)))):
+        return (f3 | 64)
     else:
-        return f2
+        return f3
 
 # Checks whether any symbol in a parameter or variable list shadows a hot builtin eligible for direct dispatch.
 # local
@@ -302,7 +363,8 @@ def xae_make_clo_trc(params, body, lenv: XaeLenv, genv: list[Any], name, reqs, e
         if (al_truthy(xae_any_hot_bi_p(params)) or al_truthy(xae_lenv_has_hot_bi_p(lenv, None)))
         else f0
     )
-    desc = [sym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, f1, rest_idx, caps]
+    f2 = ((f1 | 128) if ((not al_num_eq((f1 & 4), 0)) and al_truthy(xae_body_no_tc_p(body))) else f1)
+    desc = [sym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, f2, rest_idx, caps]
     return (lambda : desc)
 
 # Builds an interpreted closure that keeps its caller's capability context (impl methods, accessors, wrappers).
@@ -524,33 +586,48 @@ def xae_genv_with_nest_try(genv: list[Any], nt: int) -> list[Any]:
 def xae_genv_with_arena_depth(genv: list[Any], nad: int) -> list[Any]:
     return map_put(genv, 15, nad)
 
-# Reads the running function's capability context (slot 18): the compiler's capability bitmask (`xa-cap-one-mask`)
-# of the effects the running user function may perform, with bit 256 marking a `!dyn` trust region (see
-# `xae-caps-narrow` in tools/eval/xa_eval_caps.aln). A fresh environment allows every capability.
+# Reads the running function's capability context (slot 18) without `vec-get-or` overhead.
 def xae_genv_caps(genv: list[Any]) -> int:
-    return al_vec_get_or(genv, 18, xae_caps_all())
+    if (al_len(genv) > 18):
+        return al_at(genv, 18)
+    else:
+        return 767
 
 # Returns updated evaluator state with a replaced capability context.
 def xae_genv_with_caps(genv: list[Any], c: int) -> list[Any]:
     return map_put(genv, 18, c)
 
-# Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
+# Searches lexical bindings by symbol identity (4x unrolled to minimize loop calls on deeper frames).
 def xae_lenv_find[K, V](sym_2: K, lenv: list[tuple[K, V]]) -> Any:
     if (lenv is None):
         return None
     else:
-        ent = head(lenv)
-        rest = tail(lenv)
-        if al_eq(head(ent), sym_2):
-            return ent
-        elif (rest is None):
+        e0 = head(lenv)
+        r1 = tail(lenv)
+        if al_eq(head(e0), sym_2):
+            return e0
+        elif (r1 is None):
             return None
         else:
-            next = head(rest)
-            if al_eq(head(next), sym_2):
-                return next
+            e1 = head(r1)
+            r2 = tail(r1)
+            if al_eq(head(e1), sym_2):
+                return e1
+            elif (r2 is None):
+                return None
             else:
-                return xae_lenv_find(sym_2, tail(rest))
+                e2 = head(r2)
+                r3 = tail(r2)
+                if al_eq(head(e2), sym_2):
+                    return e2
+                elif (r3 is None):
+                    return None
+                else:
+                    e3 = head(r3)
+                    if al_eq(head(e3), sym_2):
+                        return e3
+                    else:
+                        return xae_lenv_find(sym_2, tail(r3))
 
 # Private missing-binding marker keeps bound nil distinct from an absent global.
 def xae_unbound_sentinel():
@@ -2195,13 +2272,13 @@ def xae_recv_mbox_until(deadline, genv):
             else:
                 return (cons(head(hit), xae_wire_unpack(tail(hit))), genv)
 
-# Serves (recv) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
+# Serves (recv) directly via the host actor mailbox and TLS[65480] stash, clearing plain-maps since a raw struct may arrive.
 # !caps: !actors
 def xae_recv_loop(genv):
-    return xae_recv_raw_blocking(genv)
+    return xae_recv_raw_blocking((map_put(genv, 17, None) if al_eq(al_at(genv, 17), sym("plain-maps")) else genv))
 
-# Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
+# Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash, clearing plain-maps for actor messages.
 # !caps: !actors
 def xae_recv_timeout_loop(ms, genv):
-    return xae_recv_raw_timeout(ms, genv)
+    return xae_recv_raw_timeout(ms, (map_put(genv, 17, None) if al_eq(al_at(genv, 17), sym("plain-maps")) else genv))
 

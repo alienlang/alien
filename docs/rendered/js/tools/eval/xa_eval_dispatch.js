@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 19 fns, 0 structs | 7 effectful]
+// [Alien pure view (js) | 21 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -28,7 +28,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -1258,7 +1259,7 @@ function xaeDispatchBuiltinGo(bname, argVals, genv) {
     }
     case sym("xa-jit-call"):
     {
-      return [xaeBXaJitCall(argVals, genv), genv];
+      return [xaeBXaJitCall(argVals, genv), (al_eq(al_at(genv, 17n), sym("plain-maps")) ? mapPut(genv, 17n, null) : genv)];
     }
     case sym("pmap"):
     {
@@ -1428,7 +1429,69 @@ function xaeRegBuiltins(m, specs) {
   }
 }
 
-/** Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag. */
+/**
+ * Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
+ * Populates a symbol-to-integer dispatch table from a static alternating `#(sym code ...)` vector.
+ */
+// local
+/** @param {readonly unknown[]} v @param {bigint} i @param {bigint} n @param {ReadonlyMap<string, bigint>} m @returns {ReadonlyMap<string, bigint>} */
+function xaePutSymCodes(v, i, n, m) {
+  if ((i >= n)) {
+    return m;
+  } else {
+    return xaePutSymCodes(v, al_wrap((i + 2n)), n, mapPut(m, al_at(v, i), al_at(v, al_wrap((i + 1n)))));
+  }
+}
+
+/** Builds the O(1) symbol-to-opcode map stored in `genv` slot 19 for `xae-eval-special-d`. */
+// local
+/** @returns {ReadonlyMap<string, bigint>} */
+function xaeMakeSpecialMap() {
+  const v = cons(sym("byte"), cons(1n, cons(sym("mod"), cons(2n, cons(sym("*"), cons(3n, cons(sym("<"), cons(4n, cons(sym(">"), cons(5n, cons(sym("<="), cons(6n, cons(sym(">="), cons(7n, cons(sym("cadr"), cons(8n, cons(sym("cddr"), cons(9n, cons(sym("nth"), cons(10n, cons(sym("numberp"), cons(11n, cons(sym("symbolp"), cons(12n, cons(sym("pairp"), cons(13n, cons(sym("stringp"), cons(14n, cons(sym("equal"), cons(15n, cons(sym("map-get"), cons(16n, cons(sym("get"), cons(16n, cons(sym("map-put"), cons(17n, cons(sym("fx*"), cons(18n, cons(sym("list"), cons(19n, cons(sym("null"), cons(20n, cons(sym("not"), cons(20n, cons(sym("eq"), cons(21n, cons(sym("funcall"), cons(22n, cons(sym("apply"), cons(23n, cons(sym("f64+"), cons(24n, cons(sym("f64-"), cons(25n, cons(sym("fx>"), cons(26n, cons(sym("fx<="), cons(27n, cons(sym("fx>="), cons(28n, cons(sym("quote"), cons(29n, cons(sym("ffi-callback"), cons(30n, cons(sym("par-let"), cons(31n, cons(sym("values"), cons(32n, cons(sym("mv-let"), cons(33n, cons(sym("bind"), cons(33n, cons(sym("progn"), cons(34n, cons(sym("with-arena"), cons(35n, cons(sym("and"), cons(36n, cons(sym("or"), cons(37n, cons(sym("cond"), cons(38n, cons(sym("case"), cons(39n, cons(sym("lambda"), cons(40n, cons(sym("let*"), cons(41n, cons(sym("future"), cons(42n, cons(sym("quasiquote"), cons(43n, cons(sym("unquote"), cons(44n, cons(sym("unquote-splicing"), cons(45n, cons(sym("->>"), cons(46n, cons(sym("defvar"), cons(47n, cons(sym("setq"), cons(47n, cons(sym("while"), cons(47n, cons(sym("catch-return"), cons(48n, cons(sym("return-val"), cons(49n, cons(sym("export"), cons(50n, cons(sym("defun"), cons(51n, cons(sym("defun-local"), cons(51n, cons(sym("def"), cons(51n, cons(sym("def-"), cons(51n, cons(sym("extern-c"), cons(51n, cons(sym("export-c"), cons(51n, cons(sym("defstruct"), cons(51n, cons(sym("struct"), cons(51n, cons(sym("data"), cons(51n, cons(sym("trait"), cons(51n, cons(sym("impl"), cons(51n, cons(sym("pack-dyn"), cons(52n, cons(sym("__xae_b_tcon_chk"), cons(53n, cons(sym("__xae_b_ref_all"), cons(54n, cons(sym("__xae_b_nt_ok_p"), cons(55n, cons(sym("newtype"), cons(56n, cons(sym("match"), cons(57n, cons(sym("recv-match"), cons(58n, cons(sym("if-some"), cons(59n, cons(sym("when-some"), cons(59n, cons(sym("if-match"), cons(60n, cons(sym("when-match"), cons(60n, cons(sym("module"), cons(61n, cons(sym("import"), cons(62n, [
+    63n,
+    sym("__xae_b_vec"),
+    64n,
+    sym("__xae_b_vecp"),
+    64n,
+    sym("__xae_b_vec-len"),
+    64n,
+    sym("__xae_b_vec-ref"),
+    64n,
+    sym("__xae_b_vec-set"),
+    64n,
+    sym("__xae_b_plain-vec-p"),
+    64n,
+    sym("__xae_b_raw-f64-struct-p"),
+    64n,
+    sym("__xae_b_raw-i64-struct-p"),
+    64n,
+    sym("__xae_b_eq"),
+    64n,
+    sym("__xae_b_fx="),
+    64n,
+    sym("__xae_b_fx>="),
+    64n,
+    sym("__xae_b_fx<"),
+    64n,
+    sym("__xae_b_fx-"),
+    64n,
+    sym("__xae_b_fx+"),
+    64n,
+    sym("__xae_b_>="),
+    64n,
+    sym("__xae_b_<"),
+    64n,
+    sym("__xae_b_numberp"),
+    64n,
+    sym("fxshl"),
+    65n,
+    sym("fxshr"),
+    65n
+  ]))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
+  return xaePutSymCodes(v, 0n, al_len(v), new Map());
+}
+
+/** Constructs a fresh evaluator environment with all builtins, capability mask, and slot-19 special-form opcode map. */
 /** @param {boolean} isChild @returns {readonly unknown[]} */
 function xaeMakeEnvEx(isChild) {
   const m0 = new Map();
@@ -1773,7 +1836,8 @@ function xaeMakeEnvEx(isChild) {
     0n,
     0n,
     null,
-    xaeCapsAll()
+    xaeCapsAll(),
+    xaeMakeSpecialMap()
   ];
 }
 

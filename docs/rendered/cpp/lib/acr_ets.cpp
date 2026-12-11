@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 38 fns, 3 structs | 24 effectful]
+// [Alien pure view (cpp) | 40 fns, 3 structs | 26 effectful]
 // effects: spawn=1
 
 #include <any>
@@ -300,6 +300,25 @@ template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) * AlVal(b); }
 }
+template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
+  else if constexpr (std::is_same_v<DA, std::nullptr_t> || std::is_same_v<DB, std::nullptr_t>) {
+    if constexpr (std::is_same_v<DA, bool>) { (void)b; return !a; }
+    else if constexpr (std::is_same_v<DB, bool>) { (void)a; return !b; }
+    else if constexpr (requires { a.is_null(); }) { (void)b; return a.is_null(); }
+    else if constexpr (requires { b.is_null(); }) { (void)a; return b.is_null(); }
+    else if constexpr (requires { a.has_value(); }) { (void)b; return !a.has_value(); }
+    else if constexpr (requires { b.has_value(); }) { (void)a; return !b.has_value(); }
+    else { (void)a; (void)b; return false; }
+  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
+  else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
+  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) return static_cast<double>(a) == static_cast<double>(b);
+  else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) return std::string_view(a) == std::string_view(b);
+  else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
+  else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
+  else { (void)a; (void)b; return false; }
+}
 template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_same_v<DA, std::nullptr_t> && std::is_same_v<DB, std::nullptr_t>) { (void)a; (void)b; return true; }
@@ -313,8 +332,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -356,6 +374,14 @@ template <typename T> inline bool al_is_sym(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_int(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
+  else if constexpr (requires { x.is_int(); }) return x.is_int();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_pid(const T& x) { return al_is_int(x); }
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -410,7 +436,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -512,6 +543,8 @@ inline auto al_get_if(const U& x) {
 namespace acr_ets {
 
 // export: etstable, etsshardcmd, etsshardreply, ets-new, ets-put, ets-get, ets-has, ets-del, ets-get-many, ets-put-many, ets-update-counter, ets-size, ets-keys, ets-delete-table
+
+// namespace ref = acr_ref  (import acr_ref)
 
 /// Reply messages sent from a shard actor back to the calling actor.
 struct EtsReplyOk {
@@ -626,6 +659,31 @@ struct EtsTable {
 
 [[nodiscard]] inline EtsTable make_etstable(std::vector<AlPid<EtsShardCmd>> shards, int64_t n_shards) {
   return EtsTable{std::move(shards), std::move(n_shards)};
+}
+
+/// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+// local
+// effects: !actors
+template <typename M = AlVal>
+[[nodiscard]] bool _x_acr_rt_pid_alive(AlPid<M> p) {
+  [[maybe_unused]] const auto _s = al_self();
+  if (al_eq(p, _s)) {
+    return true;
+  } else {
+    return al_is_pid(p);
+  }
+}
+
+/// Allocate a process-wide unique correlation reference (falling back to clock only on stock runtime).
+// local
+// effects: (!io !actors)
+[[nodiscard]] int64_t ets_fresh_ref() {
+  const auto r = ref::acr_make_ref();
+  if (al_is_null(r)) {
+    return al_sys_time_ns();
+  } else {
+    return r;
+  }
 }
 
 /// Accumulate a DJB2-style hash one byte at a time for string keys.
@@ -769,49 +827,49 @@ struct EtsTable {
     const auto key = xar_v->key;
     const auto val = xar_v->val;
     const auto from = xar_v->reply_to;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto dl = xar_v->deadline;
     if (ets_expired_p(dl)) {
       return ets_shard_loop(data);
     } else {
-      (void)(al_send(from, EtsReplyOk{ref}));
+      (void)(al_send(from, EtsReplyOk{ref_2}));
       return ets_shard_loop(al_put(data, key, val));
     }
   }
   if (const auto* xar_v = al_get_if<EtsCmdGet>(xar_msg)) {
     const auto key = xar_v->key;
     const auto from = xar_v->reply_to;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto dl = xar_v->deadline;
     if (ets_expired_p(dl)) {
       (void)(nullptr);
     } else {
-      (void)(al_send(from, EtsReplyVal{ref, al_narrow<std::optional<std::string>>(al_map_get_or(data, key, nullptr))}));
+      (void)(al_send(from, EtsReplyVal{ref_2, al_narrow<std::optional<std::string>>(al_map_get_or(data, key, nullptr))}));
     }
     return ets_shard_loop(data);
   }
   if (const auto* xar_v = al_get_if<EtsCmdHas>(xar_msg)) {
     const auto key = xar_v->key;
     const auto from = xar_v->reply_to;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto dl = xar_v->deadline;
     if (ets_expired_p(dl)) {
       (void)(nullptr);
     } else {
-      (void)(al_send(from, EtsReplyBool{ref, al_has(data, key)}));
+      (void)(al_send(from, EtsReplyBool{ref_2, al_has(data, key)}));
     }
     return ets_shard_loop(data);
   }
   if (const auto* xar_v = al_get_if<EtsCmdDel>(xar_msg)) {
     const auto key = xar_v->key;
     const auto from = xar_v->reply_to;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto dl = xar_v->deadline;
     if (ets_expired_p(dl)) {
       return ets_shard_loop(data);
     } else {
       const auto data1 = al_if(al_has(data, key), [&]() { return al_del(data, key); }, [&]() { return data; });
-      (void)(al_send(from, EtsReplyOk{ref}));
+      (void)(al_send(from, EtsReplyOk{ref_2}));
       return ets_shard_loop(data1);
     }
   }
@@ -819,7 +877,7 @@ struct EtsTable {
     const auto key = xar_v->key;
     const auto delta = xar_v->delta;
     const auto from = xar_v->reply_to;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto dl = xar_v->deadline;
     if (ets_expired_p(dl)) {
       return ets_shard_loop(data);
@@ -829,59 +887,59 @@ struct EtsTable {
         delta
       );
       if (al_is_sym(res)) {
-        (void)(al_send(from, EtsReplyErr{ref, res}));
+        (void)(al_send(from, EtsReplyErr{ref_2, res}));
         return ets_shard_loop(data);
       } else {
         const int64_t new_val = res;
-        (void)(al_send(from, EtsReplyInt{ref, new_val}));
+        (void)(al_send(from, EtsReplyInt{ref_2, new_val}));
         return ets_shard_loop(al_put(data, key, al_str(new_val)));
       }
     }
   }
   if (const auto* xar_v = al_get_if<EtsCmdSize>(xar_msg)) {
     const auto from = xar_v->reply_to;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto dl = xar_v->deadline;
     if (ets_expired_p(dl)) {
       (void)(nullptr);
     } else {
-      (void)(al_send(from, EtsReplyInt{ref, al_len(data)}));
+      (void)(al_send(from, EtsReplyInt{ref_2, al_len(data)}));
     }
     return ets_shard_loop(data);
   }
   if (const auto* xar_v = al_get_if<EtsCmdKeys>(xar_msg)) {
     const auto from = xar_v->reply_to;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto dl = xar_v->deadline;
     if (ets_expired_p(dl)) {
       (void)(nullptr);
     } else {
-      (void)(al_send(from, EtsReplyKeys{ref, al_map_keys(data)}));
+      (void)(al_send(from, EtsReplyKeys{ref_2, al_map_keys(data)}));
     }
     return ets_shard_loop(data);
   }
   if (const auto* xar_v = al_get_if<EtsCmdGetMany>(xar_msg)) {
     const auto keys = xar_v->keys;
     const auto from = xar_v->reply_to;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto dl = xar_v->deadline;
     if (ets_expired_p(dl)) {
       (void)(nullptr);
     } else {
-      (void)(al_send(from, EtsReplyMany{ref, ets_read_entries(data, keys, {})}));
+      (void)(al_send(from, EtsReplyMany{ref_2, ets_read_entries(data, keys, {})}));
     }
     return ets_shard_loop(data);
   }
   if (const auto* xar_v = al_get_if<EtsCmdPutMany>(xar_msg)) {
     const auto entries = xar_v->entries;
     const auto from = xar_v->reply_to;
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto dl = xar_v->deadline;
     if (ets_expired_p(dl)) {
       return ets_shard_loop(data);
     } else {
       const auto data1 = ets_write_entries(data, entries);
-      (void)(al_send(from, EtsReplyOk{ref}));
+      (void)(al_send(from, EtsReplyOk{ref_2}));
       return ets_shard_loop(data1);
     }
   }
@@ -980,7 +1038,7 @@ struct EtsTable {
   }
 }
 
-/// Emit a scalar shard call with a fresh ref, matching only its reply and optional error.
+/// Emit a scalar shard call with a fresh ref and dead-shard fast-fail, matching only its reply and optional error.
 // macro
 [[nodiscard]] AlVal ets_key_rpc(auto tbl, auto key, auto command, auto args, auto reply, auto field, auto error_reply) {
   const auto guard = sexp(al_sym("fx="), al_sym("r2#"), al_sym("ref#"));
@@ -1009,23 +1067,32 @@ struct EtsTable {
     }
   }();
   return al_list(
-    al_sym("progn"),
-    al_list(al_sym("ets-flush-stale")),
+    al_sym("let"),
+    al_list(al_list(al_sym("sh#"), al_list(al_sym("ets-shard-for"), tbl, key))),
     al_list(
-      al_sym("let*"),
+      al_sym("if"),
+      sexp(al_sym("not"), sexp(al_sym("__acr_rt_pid_alive"), al_sym("sh#"))),
+      nullptr,
       al_list(
+        al_sym("progn"),
+        al_list(al_sym("ets-flush-stale")),
         al_list(
-          al_list(al_sym("me#"), al_list(al_sym("pid"), al_sym("etsshardreply"))),
-          sexp(al_sym("self"))
-        ),
-        sexp(al_sym("ref#"), sexp(al_sym("sys-time-ns")))
-      ),
-      al_list(
-        al_sym("send"),
-        al_list(al_sym("ets-shard-for"), tbl, key),
-        al_cons(command, al_cons(key, al_append(args, al_list(al_sym("me#"), al_sym("ref#"), al_list(al_sym("ets-deadline"))))))
-      ),
-      al_cons(al_sym("recv-match"), clauses)
+          al_sym("let*"),
+          al_list(
+            al_list(
+              al_list(al_sym("me#"), al_list(al_sym("pid"), al_sym("etsshardreply"))),
+              sexp(al_sym("self"))
+            ),
+            sexp(al_sym("ref#"), sexp(al_sym("ets-fresh-ref")))
+          ),
+          al_list(
+            al_sym("send"),
+            al_sym("sh#"),
+            al_cons(command, al_cons(key, al_append(args, al_list(al_sym("me#"), al_sym("ref#"), al_list(al_sym("ets-deadline"))))))
+          ),
+          al_cons(al_sym("recv-match"), clauses)
+        )
+      )
     )
   );
 }
@@ -1104,7 +1171,7 @@ struct EtsTable {
   }
 }
 
-/// Send one read batch per populated shard before awaiting any responses.
+/// Send one read batch per populated live shard; returns nil immediately if any target shard is dead.
 // local
 // effects: !actors
 [[nodiscard]] bool ets_send_reads(std::vector<AlPid<EtsShardCmd>> shards, int64_t idx, std::unordered_map<int64_t, std::vector<std::string>> groups, AlPid<EtsShardReply> me, int64_t ref, int64_t deadline) {
@@ -1113,15 +1180,17 @@ struct EtsTable {
   } else {
     const auto keys = al_map_get_or(groups, idx, nullptr);
     if (al_is_null(keys)) {
-      (void)(nullptr);
+      return ets_send_reads(al_tail(shards), al_fx_add(idx, int64_t{1}), groups, me, ref, deadline);
+    } else if (!_x_acr_rt_pid_alive(al_head(shards))) {
+      return false;
     } else {
       (void)(al_send(al_head(shards), EtsCmdGetMany{keys, me, ref, deadline}));
+      return ets_send_reads(al_tail(shards), al_fx_add(idx, int64_t{1}), groups, me, ref, deadline);
     }
-    return ets_send_reads(al_tail(shards), al_fx_add(idx, int64_t{1}), groups, me, ref, deadline);
   }
 }
 
-/// Send each populated shard one ordered write batch.
+/// Send each populated live shard one ordered write batch; returns nil immediately if any target shard is dead.
 // local
 // effects: !actors
 [[nodiscard]] bool ets_send_writes(std::vector<AlPid<EtsShardCmd>> shards, int64_t idx, std::unordered_map<int64_t, std::vector<std::pair<std::string, std::string>>> groups, AlPid<EtsShardReply> me, int64_t ref, int64_t deadline) {
@@ -1130,11 +1199,13 @@ struct EtsTable {
   } else {
     const auto entries = al_map_get_or(groups, idx, nullptr);
     if (al_is_null(entries)) {
-      (void)(nullptr);
+      return ets_send_writes(al_tail(shards), al_fx_add(idx, int64_t{1}), groups, me, ref, deadline);
+    } else if (!_x_acr_rt_pid_alive(al_head(shards))) {
+      return false;
     } else {
       (void)(al_send(al_head(shards), EtsCmdPutMany{al_reverse(entries), me, ref, deadline}));
+      return ets_send_writes(al_tail(shards), al_fx_add(idx, int64_t{1}), groups, me, ref, deadline);
     }
-    return ets_send_writes(al_tail(shards), al_fx_add(idx, int64_t{1}), groups, me, ref, deadline);
   }
 }
 
@@ -1190,7 +1261,7 @@ struct EtsTable {
   }
 }
 
-/// Read one snapshot per occupied shard, omitting missing keys. Return nil on reply timeout.
+/// Read one snapshot per occupied shard, omitting missing keys. Return nil on dead shard or timeout.
 // effects: (!io !actors)
 [[nodiscard]] std::optional<std::unordered_map<std::string, std::string>> ets_get_many(EtsTable tbl, std::vector<std::string> keys) {
   if (al_list_empty(keys)) {
@@ -1198,10 +1269,13 @@ struct EtsTable {
   } else {
     const auto groups = ets_group_keys(keys, tbl.n_shards, {});
     [[maybe_unused]] const auto _flushed = ets_flush_stale();
-    const auto ref = al_sys_time_ns();
-    const auto deadline = al_fx_add(ref, al_fx_mul(ets_timeout_ms(), int64_t{1000000}));
-    (void)(ets_send_reads(tbl.shards, int64_t{0}, groups, al_self(), ref, deadline));
-    return ets_await_reads(al_len(groups), ref, deadline, {});
+    const auto ref_2 = ets_fresh_ref();
+    const auto deadline = ets_deadline();
+    if (ets_send_reads(tbl.shards, int64_t{0}, groups, al_self(), ref_2, deadline)) {
+      return ets_await_reads(al_len(groups), ref_2, deadline, {});
+    } else {
+      return std::nullopt;
+    }
   }
 }
 
@@ -1213,14 +1287,17 @@ struct EtsTable {
   } else {
     const auto groups = ets_group_entries(entries, tbl.n_shards, {});
     [[maybe_unused]] const auto _flushed = ets_flush_stale();
-    const auto ref = al_sys_time_ns();
-    const auto deadline = al_fx_add(ref, al_fx_mul(ets_timeout_ms(), int64_t{1000000}));
-    (void)(ets_send_writes(tbl.shards, int64_t{0}, groups, al_self(), ref, deadline));
-    return ets_await_writes(al_len(groups), ref, deadline);
+    const auto ref_2 = ets_fresh_ref();
+    const auto deadline = ets_deadline();
+    if (ets_send_writes(tbl.shards, int64_t{0}, groups, al_self(), ref_2, deadline)) {
+      return ets_await_writes(al_len(groups), ref_2, deadline);
+    } else {
+      return false;
+    }
   }
 }
 
-/// Accumulate shard sizes by querying each shard sequentially.
+/// Accumulate shard sizes by querying each live shard sequentially (skipping dead shards without hanging).
 // local
 // effects: (!io !actors)
 [[nodiscard]] int64_t ets_size_loop(EtsTable tbl, int64_t i, int64_t n, int64_t acc) {
@@ -1228,26 +1305,30 @@ struct EtsTable {
     return acc;
   } else {
     const auto shard = al_nth(i, tbl.shards);
-    const AlPid<EtsShardReply> me = al_self();
-    const auto ref = al_sys_time_ns();
-    [[maybe_unused]] const auto _s = al_send(shard, EtsCmdSize{me, ref, ets_deadline()});
-    const auto sz = [&]() -> AlVal {
-      const auto xar_msg = al_recv_timeout(ets_wait_ms()); // recv-match
-      if (al_is_null(xar_msg)) {
-        return int64_t{0};
-      } else {
-        const auto xar_m = al_at_c<1>(xar_msg);
-        if (const auto* xar_v = al_get_if<EtsReplyInt>(xar_m)) {
-          const auto r2 = xar_v->ref;
-          const auto val = xar_v->num;
-          if (r2 == ref) {
-            return val;
+    if (!_x_acr_rt_pid_alive(shard)) {
+      return ets_size_loop(tbl, al_fx_add(i, int64_t{1}), n, acc);
+    } else {
+      const AlPid<EtsShardReply> me = al_self();
+      const auto ref_2 = ets_fresh_ref();
+      [[maybe_unused]] const auto _s = al_send(shard, EtsCmdSize{me, ref_2, ets_deadline()});
+      const auto sz = [&]() -> AlVal {
+        const auto xar_msg = al_recv_timeout(ets_wait_ms()); // recv-match
+        if (al_is_null(xar_msg)) {
+          return int64_t{0};
+        } else {
+          const auto xar_m = al_at_c<1>(xar_msg);
+          if (const auto* xar_v = al_get_if<EtsReplyInt>(xar_m)) {
+            const auto r2 = xar_v->ref;
+            const auto val = xar_v->num;
+            if (r2 == ref_2) {
+              return val;
+            }
           }
+          return nullptr;
         }
-        return nullptr;
-      }
-    }();
-    return ets_size_loop(tbl, al_fx_add(i, int64_t{1}), n, al_fx_add(acc, sz));
+      }();
+      return ets_size_loop(tbl, al_fx_add(i, int64_t{1}), n, al_fx_add(acc, sz));
+    }
   }
 }
 
@@ -1258,7 +1339,7 @@ struct EtsTable {
   return ets_size_loop(tbl, int64_t{0}, tbl.n_shards, int64_t{0});
 }
 
-/// Accumulate keys from each shard sequentially.
+/// Accumulate keys from each live shard sequentially (skipping dead shards without hanging).
 // local
 // effects: (!io !actors)
 [[nodiscard]] std::vector<std::string> ets_keys_loop(EtsTable tbl, int64_t i, int64_t n, std::vector<std::string> acc) {
@@ -1266,26 +1347,30 @@ struct EtsTable {
     return acc;
   } else {
     const auto shard = al_nth(i, tbl.shards);
-    const AlPid<EtsShardReply> me = al_self();
-    const auto ref = al_sys_time_ns();
-    [[maybe_unused]] const auto _s = al_send(shard, EtsCmdKeys{me, ref, ets_deadline()});
-    const auto ks = [&]() -> AlVal {
-      const auto xar_msg = al_recv_timeout(ets_wait_ms()); // recv-match
-      if (al_is_null(xar_msg)) {
-        return nullptr;
-      } else {
-        const auto xar_m = al_at_c<1>(xar_msg);
-        if (const auto* xar_v = al_get_if<EtsReplyKeys>(xar_m)) {
-          const auto r2 = xar_v->ref;
-          const auto val = xar_v->ks;
-          if (r2 == ref) {
-            return val;
+    if (!_x_acr_rt_pid_alive(shard)) {
+      return ets_keys_loop(tbl, al_fx_add(i, int64_t{1}), n, acc);
+    } else {
+      const AlPid<EtsShardReply> me = al_self();
+      const auto ref_2 = ets_fresh_ref();
+      [[maybe_unused]] const auto _s = al_send(shard, EtsCmdKeys{me, ref_2, ets_deadline()});
+      const auto ks = [&]() -> AlVal {
+        const auto xar_msg = al_recv_timeout(ets_wait_ms()); // recv-match
+        if (al_is_null(xar_msg)) {
+          return nullptr;
+        } else {
+          const auto xar_m = al_at_c<1>(xar_msg);
+          if (const auto* xar_v = al_get_if<EtsReplyKeys>(xar_m)) {
+            const auto r2 = xar_v->ref;
+            const auto val = xar_v->ks;
+            if (r2 == ref_2) {
+              return val;
+            }
           }
+          return nullptr;
         }
-        return nullptr;
-      }
-    }();
-    return ets_keys_loop(tbl, al_fx_add(i, int64_t{1}), n, al_append(acc, ks));
+      }();
+      return ets_keys_loop(tbl, al_fx_add(i, int64_t{1}), n, al_append(acc, ks));
+    }
   }
 }
 

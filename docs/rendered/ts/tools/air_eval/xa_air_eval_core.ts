@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 180 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 182 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -92,8 +92,14 @@ export type XaaeMemMap = ReadonlyMap<bigint, unknown>;
 /** String-keyed metadata table (blocks, functions, data labels, SSA valtypes, CLI config). */
 export type XaaeStrMap = ReadonlyMap<string, unknown>;
 
-/** Runtime SSA environment mapping string var names and symbol MV-count tags to values. */
-export type XaaeEnvMap = ReadonlyMap<unknown, unknown>;
+/** Heterogeneous host map used for user-level AIR map values. */
+export type XaaeAnyMap = ReadonlyMap<unknown, unknown>;
+
+/**
+ * Runtime SSA environment: dense `vec` when `nregs <= 48` (slot 0 = MV map, slot 1 = slot-map, slots `2..n-1` = values),
+ * or string-keyed `(map any any)` when `nregs > 48` (O(1) init and updates with zero dead-block precompilation).
+ */
+export type XaaeEnvMap = unknown;
 
 /** Stack of active arena frames pairing `(gen-id . owner-frame-id)`. */
 export type XaaeArenaStack = readonly [bigint, bigint][];
@@ -1777,7 +1783,7 @@ export function xaireReifyMemLoop(mode: string, v: unknown, stk: XaaeAnyList, me
  * Host map of reified (key . value) entries; a key containing NaN gets its own entry with its value kept in the map's
  * registry (as xaire-map-put-key does), so displaying the reified map still shows it.
  */
-export function xaireMapFromReified(ps: XaaePairList<unknown, unknown>, m: XaaeEnvMap): XaaeEnvMap {
+export function xaireMapFromReified(ps: XaaePairList<unknown, unknown>, m: XaaeAnyMap): XaaeAnyMap {
   if ((ps === null)) {
     return m;
   } else {
@@ -1889,7 +1895,7 @@ export function xaireNanregKeyP(k: unknown): boolean {
 }
 
 /** The NaN-key entry boxes #(tag original-key value canonical-key) of a host map (nil when it has none). */
-export function xaireMapNanreg(m: XaaeEnvMap): XaaeAnyList {
+export function xaireMapNanreg(m: XaaeAnyMap): XaaeAnyList {
   return al_map_get_or(m, xaireNanregKey(), null);
 }
 
@@ -1899,7 +1905,7 @@ export function xaireMapNanreg(m: XaaeEnvMap): XaaeAnyList {
  * NaN never equals itself, so (exactly as natively) each such put adds an entry that no get/has/del can find; its host
  * entry only orders it among the keys, and its data lives in the map's registry, matched back by xaire-map-entries.
  */
-export function xaireMapPutKey(m: XaaeEnvMap, k: unknown, v: unknown, mem: XaaeMemMap): XaaeEnvMap {
+export function xaireMapPutKey(m: XaaeAnyMap, k: unknown, v: unknown, mem: XaaeMemMap): XaaeAnyMap {
   const ck = xaireMapKey(k, mem);
   if ((!(al_equal(ck, ck)))) {
     return mapPut(mapPut(m, ck, xaireMkvTag), xaireNanregKey(), cons([xaireMkvTag, k, v, ck], xaireMapNanreg(m)));
@@ -1911,12 +1917,12 @@ export function xaireMapPutKey(m: XaaeEnvMap, k: unknown, v: unknown, mem: XaaeM
 }
 
 /** Look up KEY with structural key semantics, unboxing canonical-key entries (nil when absent). */
-export function xaireMapGetKey(m: XaaeEnvMap, k: unknown, mem: XaaeMemMap): unknown {
+export function xaireMapGetKey(m: XaaeAnyMap, k: unknown, mem: XaaeMemMap): unknown {
   return xaireMkvVal((m.get(xaireMapKey(k, mem)) ?? null));
 }
 
 /** Number of program entries of a host map (the NaN-key registry is not one). */
-export function xaireMapCount(m: XaaeEnvMap): bigint {
+export function xaireMapCount(m: XaaeAnyMap): bigint {
   if (m.has(xaireNanregKey())) {
     return (al_len(m) - 1n);
   } else {
@@ -1925,7 +1931,7 @@ export function xaireMapCount(m: XaaeEnvMap): bigint {
 }
 
 /** Merge two host maps like map-merge: NaN-key entries never collide, so both registries survive. */
-export function xaireMapMerge(a: XaaeEnvMap, b: XaaeEnvMap): XaaeEnvMap {
+export function xaireMapMerge(a: XaaeAnyMap, b: XaaeAnyMap): XaaeAnyMap {
   const ra = xaireMapNanreg(a);
   const rb = xaireMapNanreg(b);
   const m = mapMerge(a, b);
@@ -2014,7 +2020,7 @@ export function xaireNanregTake(reg: XaaeAnyList, ck: unknown, acc: XaaeAnyList)
  * (host-key . stored-value) entries of a host map in its (canonical, native-matching) key order, without the registry;
  * each NaN key takes one matching registry box (entries with equal-up-to-NaN keys are indistinguishable natively).
  */
-export function xaireMapEntriesLoop(ks: XaaeAnyList, m: XaaeEnvMap, reg: XaaeAnyList, acc: XaaePairList<unknown, unknown>): XaaePairList<unknown, unknown> {
+export function xaireMapEntriesLoop(ks: XaaeAnyList, m: XaaeAnyMap, reg: XaaeAnyList, acc: XaaePairList<unknown, unknown>): XaaePairList<unknown, unknown> {
   if ((ks === null)) {
     return reverse(acc);
   } else if (al_truthy(xaireNanregKeyP(head(ks)))) {
@@ -2028,12 +2034,12 @@ export function xaireMapEntriesLoop(ks: XaaeAnyList, m: XaaeEnvMap, reg: XaaeAny
 }
 
 /** All program entries of a host map as (host-key . stored-value), in key order. */
-export function xaireMapEntries(m: XaaeEnvMap): XaaePairList<unknown, unknown> {
+export function xaireMapEntries(m: XaaeAnyMap): XaaePairList<unknown, unknown> {
   return xaireMapEntriesLoop(mapKeys(m), m, xaireMapNanreg(m), null);
 }
 
 /** Original key objects of a host map in its (canonical, native-matching) key order. */
-export function xaireMapOrigKeys(m: XaaeEnvMap): XaaeAnyList {
+export function xaireMapOrigKeys(m: XaaeAnyMap): XaaeAnyList {
   return xaireEntriesOrigKeys(xaireMapEntries(m), null);
 }
 
@@ -2047,7 +2053,7 @@ export function xaireEntriesOrigKeys(es: XaaePairList<unknown, unknown>, acc: Xa
 }
 
 /** True when any stored value of the map is a canonical-key entry box. */
-export function xaireMapHasMkvP(ks: XaaeAnyList, m: XaaeEnvMap): boolean {
+export function xaireMapHasMkvP(ks: XaaeAnyList, m: XaaeAnyMap): boolean {
   if ((ks === null)) {
     return null;
   } else if (al_truthy(xaireMkvP((m.get(head(ks)) ?? null)))) {
@@ -2061,7 +2067,7 @@ export function xaireMapHasMkvP(ks: XaaeAnyList, m: XaaeEnvMap): boolean {
  * Rebuild a host map with canonical-key entry boxes replaced by their values and no registry (for printing, equality
  * and reification, where the canonical key prints and compares exactly like the original object).
  */
-export function xaireMapPlain(m: XaaeEnvMap): XaaeEnvMap {
+export function xaireMapPlain(m: XaaeAnyMap): XaaeAnyMap {
   if (((!m.has(xaireNanregKey())) && (!(al_truthy(xaireMapHasMkvP(mapKeys(m), m)))))) {
     return m;
   } else {
@@ -2070,7 +2076,7 @@ export function xaireMapPlain(m: XaaeEnvMap): XaaeEnvMap {
 }
 
 /** Host map of (host-key -> program-value) from entries (a NaN key is re-added as its own entry, as natively). */
-export function xairePlainFromEntries(es: XaaePairList<unknown, unknown>, acc: XaaeEnvMap): XaaeEnvMap {
+export function xairePlainFromEntries(es: XaaePairList<unknown, unknown>, acc: XaaeAnyMap): XaaeAnyMap {
   if ((es === null)) {
     return acc;
   } else {
@@ -2079,7 +2085,7 @@ export function xairePlainFromEntries(es: XaaePairList<unknown, unknown>, acc: X
 }
 
 /** (canonical-key . program-value) pairs of a host map in key order, unboxing canonical-key entries. */
-export function xaireMapPlainPairs(m: XaaeEnvMap): XaaePairList<unknown, unknown> {
+export function xaireMapPlainPairs(m: XaaeAnyMap): XaaePairList<unknown, unknown> {
   return xaireEntriesPlainPairs(xaireMapEntries(m), null);
 }
 
@@ -3084,6 +3090,25 @@ export function xaireValLen(v: unknown, deadGens: XaaeGenSet, mem: XaaeMemMap): 
   }
 }
 
+/** Marks an unbound SSA slot without confusing it with a bound AIR nil value. */
+export function xaireMissingOperand(): unknown {
+  return null;
+}
+
+/** Looks up an SSA variable by name in the register-file vector via its slot-map at index 1. */
+export function xaireEnvGetByName(env: XaaeEnvMap, nm: string): unknown {
+  if (vecp(env)) {
+    const sl = al_map_get_or(al_at(env, 1n), nm, -1n);
+    if ((sl >= 2n)) {
+      return al_at(env, sl);
+    } else {
+      return xaireMissingOperand;
+    }
+  } else {
+    return al_map_get_or(env, nm, xaireMissingOperand);
+  }
+}
+
 /** Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of, len-lin, shape) under --check-facts. */
 export function xaireCheckFact(v: unknown, fact: unknown, env: XaaeEnvMap, deadGens: XaaeGenSet, mem: XaaeMemMap, ctx: string): unknown {
   const [ok0, dv] = xaireDeref(v, deadGens);
@@ -3154,11 +3179,11 @@ export function xaireCheckFact(v: unknown, fact: unknown, env: XaaeEnvMap, deadG
     } else if (al_equal(hd, "len-of")) {
       const tname = nth(1n, fact);
       const nv = xaireUnwrapStrictInt(dv);
-      const th = al_bool(env.has(tname));
-      if ((!al_truthy(th))) {
+      const tv = xaireEnvGetByName(env, tname);
+      if (al_eq(tv, xaireMissingOperand)) {
         return [null, [sym("fact-fail"), (ctx + ": len-of target not in scope: " + tname)]];
       } else {
-        const [ok, tlen] = xaireValLen((env.get(tname) ?? null), deadGens, mem);
+        const [ok, tlen] = xaireValLen(tv, deadGens, mem);
         if ((ok === null)) {
           return [null, tlen];
         } else if ((numberp(nv) && numberp(tlen) && (nv === tlen))) {
@@ -3188,10 +3213,11 @@ export function xaireLenLinRhs(ts: unknown, acc: unknown, env: XaaeEnvMap, deadG
     return [true, acc];
   } else {
     const pn = al_str(nth(1n, head(ts)));
-    if ((!env.has(pn))) {
+    const pv = xaireEnvGetByName(env, pn);
+    if (al_eq(pv, xaireMissingOperand)) {
       return [null, [sym("fact-fail"), (ctx + ": len-lin peer not in scope: " + pn)]];
     } else {
-      const [ok, l] = xaireValLen((env.get(pn) ?? null), deadGens, mem);
+      const [ok, l] = xaireValLen(pv, deadGens, mem);
       if ((ok === null)) {
         return [null, l];
       } else if ((!numberp(l))) {

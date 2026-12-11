@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -248,7 +248,11 @@ def xav_amir_rrip_raw_lbl_p(lbl, code_lbls: XaiStrSet) -> bool:
                 else (
                     True
                     if al_equal(lbl, "rt_has_f16c")
-                    else (True if al_equal(lbl, "rt_has_fsgsbase") else xav_str_starts_with_p(lbl, "xpc_"))
+                    else (
+                        True
+                        if al_equal(lbl, "rt_has_fsgsbase")
+                        else (True if al_equal(lbl, "rt_hash_seed") else xav_str_starts_with_p(lbl, "xpc_"))
+                    )
                 )
             )
             if (not ((not (code_lbls is None)) and (lbl in code_lbls)))
@@ -817,14 +821,22 @@ def xav_amir_rt_data_lbl_p(lbl) -> bool:
 def xav_amir_d4a_priv_op_p(op: int) -> bool:
     return ((al_bool((op >= 227)) and al_bool((op <= 234))) or al_bool(al_num_eq(op, 237)))
 
-# Scan one MIR instruction list `insts` for D4a privileged ISA opcodes in an unprivileged AIR-bound dump.
+# Scan one MIR instruction list `insts` for D4a privileged ISA opcodes (`227..234`, `237`) with zero helper calls.
 # local
 def xav_amir_unpriv_d4a_insts(insts, fn_name: str, idx: int) -> str | None:
     if (insts is None):
         return None
     else:
         ins = head(insts)
-        if (pairp(ins) and al_truthy(fixnump(head(ins))) and al_truthy(xav_amir_d4a_priv_op_p(head(ins)))):
+        if (pairp(ins) and
+            al_truthy((
+                lambda op:
+                    (
+                        (al_bool((op >= 227)) and (al_bool((op <= 234)) or al_bool(al_num_eq(op, 237))))
+                        if al_truthy(fixnump(op))
+                        else None
+                    )
+            )(head(ins)))):
             return (fn_name + "@" + str(idx) + ": forbidden privileged ISA op in unprivileged AIR-bound MIR: " + str(head(ins)))
         else:
             return xav_amir_unpriv_d4a_insts(tail(insts), fn_name, al_wrap((idx + 1)))
@@ -835,9 +847,14 @@ def xav_amir_check_unpriv_d4a_fns(mir_fns) -> str | None:
         return None
     else:
         fe = head(mir_fns)
+        t4 = (
+            tail(tail(tail(tail(fe))))
+            if (pairp(fe) and pairp(tail(fe)) and pairp(tail(tail(fe))) and pairp(tail(tail(tail(fe)))))
+            else None
+        )
         e = (
-            xav_amir_unpriv_d4a_insts(nth(4, fe), str(nth(0, fe)), 0)
-            if (pairp(fe) and (xav_list_len(fe) >= 5) and pairp(nth(4, fe)))
+            xav_amir_unpriv_d4a_insts(head(t4), str(head(fe)), 0)
+            if (pairp(t4) and pairp(head(t4)))
             else None
         )
         if (not (e is None)):
@@ -873,12 +890,12 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
         alen = xav_list_len(ins)
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 244) or
+            (op > 248) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182)):
-            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..244: " + str(op))
+            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..248: " + str(op))
         else:
             __xar_case_k = op
             if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 180):
@@ -924,7 +941,7 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                     return None
                 else:
                     return (fn_name + "@" + str(idx) + ": invalid VEX yyy operand in op " + str(op))
-            elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 120):
+            elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247):
                 if (not ((al_num_eq(alen, 4) or al_num_eq(alen, 5)) and
                     al_truthy(xav_reg_ok_p(xav_i1(ins))) and
                     al_truthy(xav_reg_ok_p(xav_i2(ins))) and
@@ -966,7 +983,7 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                     return (fn_name + "@" + str(idx) + ": forbidden rsp (reg 4) as SIB index in op " + str(op))
                 else:
                     return None
-            elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188):
+            elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 248):
                 if (not ((al_num_eq(alen, 4) or al_num_eq(alen, 5)) and
                     al_truthy(xav_reg_ok_p(xav_i1(ins))) and
                     al_truthy(xav_reg_ok_p(xav_i2(ins))) and
@@ -997,14 +1014,14 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                     return None
                 else:
                     return (fn_name + "@" + str(idx) + ": invalid mov-mi64 operand in op 142")
-            elif al_equal(__xar_case_k, 143):
+            elif al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 245):
                 if (al_num_eq(alen, 4) and
                     al_truthy(xav_reg_ok_p(xav_i1(ins))) and
                     al_truthy(xav_reg_ok_p(xav_i2(ins))) and
                     al_truthy(xav_i32_ok_p(xav_i3(ins)))):
                     return None
                 else:
-                    return (fn_name + "@" + str(idx) + ": invalid movzx-rm16 operand in op 143")
+                    return (fn_name + "@" + str(idx) + ": invalid movzx-rm16 operand in op " + str(op))
             elif al_equal(__xar_case_k, 144):
                 if (al_num_eq(alen, 4) and
                     al_truthy(xav_reg_ok_p(xav_i1(ins))) and
@@ -1305,7 +1322,7 @@ def xav_amir_rw_masks(ins):
     elif al_equal(__xar_case_k, 141):
         b = xav_bitm(xav_i1(ins))
         return (b, b, 0, 0)
-    elif al_equal(__xar_case_k, 143):
+    elif al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 245):
         return (xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)), 0, 0)
     elif al_equal(__xar_case_k, 144):
         return ((xav_bitm(xav_i1(ins)) | xav_bitm(xav_i3(ins))), 0, 0, 0)
@@ -1326,7 +1343,7 @@ def xav_amir_mem_info(ins):
         return (1, xav_i2(ins), xav_i3(ins), 8)
     elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 142):
         return (3, xav_i1(ins), xav_i2(ins), 8)
-    elif al_equal(__xar_case_k, 143):
+    elif al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 245):
         return (1, xav_i2(ins), xav_i3(ins), 2)
     elif al_equal(__xar_case_k, 144):
         return (4, xav_i1(ins), xav_i2(ins), 2)
@@ -1697,7 +1714,10 @@ def xav_amir_rt_nhr_safe_p(tgt: str, strict_noalloc: XaiStrSet) -> bool:
                         al_bool((not al_equal(tgt, "rt_w1d_in_nursery"))) and
                         (
                             al_bool((not al_equal(tgt, "rt_w1d_vec_writable"))) and
-                            al_bool((not al_truthy(string_eq_at(tgt, 0, "rt_arena_"))))
+                            (
+                                al_bool((not al_equal(tgt, "rt_w1d_hash_seed"))) and
+                                al_bool((not al_truthy(string_eq_at(tgt, 0, "rt_arena_"))))
+                            )
                         )
                     )
                 )
@@ -2026,7 +2046,7 @@ def xav_amir_nhr_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l2
         )
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 244) or
+            (op > 248) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
@@ -2936,7 +2956,7 @@ def xav_amir_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int,
     elif al_equal(__xar_case_k, 140):
         d = xav_i2(ins)
         return (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
-    elif al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143):
+    elif al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 245):
         d = xav_i1(ins)
         return (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
     elif al_equal(__xar_case_k, 145):
@@ -3335,7 +3355,7 @@ def xav_amir_update_vkind_b(ins: list[Any], prev_ins, prev_vk: int, prev_aux: in
 # GPR-to-XMM movq/cvtsi2sd (79/92). A frame address copied there would reload with no frame provenance.
 def xav_amir_escape_src(ins: list[Any]) -> int:
     __xar_case_k = head(ins)
-    if al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144):
+    if al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 248) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144):
         return xav_i3(ins)
     elif al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 92):
         return xav_i2(ins)
@@ -4080,7 +4100,11 @@ def xav_amir_llbl_step(ins: list[Any], prev_ins, fpm: XaiFpMap, fpm1: XaiFpMap, 
                     al_truthy(xav_tc_handler_load_p(xav_fpm_tc_prov(fpm, nth(2, ins)), nth(3, ins), w)))
                 else (m0 & ((b ^ 65535) & 65535))
             )
-    )(xav_bit(nth(1, ins)), (lambda __xar_k: (1 if al_equal(__xar_k, 38) else (2 if al_equal(__xar_k, 143) else (4 if al_equal(__xar_k, 135) else 8))))(op)) if (al_num_eq(op, 2) or al_num_eq(op, 38) or al_num_eq(op, 135) or al_num_eq(op, 143)) else ((
+    )(xav_bit(nth(1, ins)), (lambda __xar_k: (1 if al_equal(__xar_k, 38) else (2 if al_equal(__xar_k, 143) or al_equal(__xar_k, 245) else (4 if al_equal(__xar_k, 135) else 8))))(op)) if (al_num_eq(op, 2) or
+        al_num_eq(op, 38) or
+        al_num_eq(op, 135) or
+        al_num_eq(op, 143) or
+        al_num_eq(op, 245)) else ((
         lambda b:
             (
                 (m0 | b)
@@ -4094,7 +4118,9 @@ def xav_amir_llbl_step(ins: list[Any], prev_ins, fpm: XaiFpMap, fpm1: XaiFpMap, 
         al_num_eq(op, 42) or
         al_num_eq(op, 44) or
         al_num_eq(op, 187) or
-        al_num_eq(op, 120)) else (((m0 & ((2051 ^ 65535) & 65535)) | 2) if al_num_eq(op, 53) else (m0 if (al_num_eq(m0, 0) or al_num_eq(wmask, 0)) else (m0 if (al_num_eq(op, 9) or al_num_eq(op, 59)) else ((m0 & ((wmask ^ 65535) & 65535)) if (al_num_eq(op, 4) or
+        al_num_eq(op, 120) or
+        al_num_eq(op, 246) or
+        al_num_eq(op, 247)) else (((m0 & ((2051 ^ 65535) & 65535)) | 2) if al_num_eq(op, 53) else (m0 if (al_num_eq(m0, 0) or al_num_eq(wmask, 0)) else (m0 if (al_num_eq(op, 9) or al_num_eq(op, 59)) else ((m0 & ((wmask ^ 65535) & 65535)) if (al_num_eq(op, 4) or
         al_num_eq(op, 80) or
         al_num_eq(op, 93) or
         al_truthy(xav_amir_setcc_zext_p(ins, prev_ins)) or
@@ -4192,7 +4218,16 @@ def xav_amir_addr_read_op_p(op: int) -> bool:
                                                 al_bool(al_num_eq(op, 72)) or
                                                 (
                                                     al_bool(al_num_eq(op, 73)) or
-                                                    (al_bool(al_num_eq(op, 120)) or (al_bool(al_num_eq(op, 135)) or al_bool(al_num_eq(op, 143))))
+                                                    (
+                                                        al_bool(al_num_eq(op, 120)) or
+                                                        (
+                                                            al_bool(al_num_eq(op, 135)) or
+                                                            (
+                                                                al_bool(al_num_eq(op, 143)) or
+                                                                (al_bool(al_num_eq(op, 245)) or (al_bool(al_num_eq(op, 246)) or al_bool(al_num_eq(op, 247))))
+                                                            )
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )

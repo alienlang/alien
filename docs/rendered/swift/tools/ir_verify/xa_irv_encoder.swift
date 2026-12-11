@@ -143,13 +143,19 @@ func xavGenSibForBase(_ base: Int64, _ idxs: XaiIntList, _ acc: [Any]) -> [Any] 
         let __th_15 = ([187, 13, base, idx], __th_14)
         let __th_16 = ([188, base, idx, 2], __th_15)
         let __th_17 = ([188, base, idx, 15], __th_16)
-        let __th_18 = ([190, base, idx, 3, 0, 26], __th_17)
-        let __th_19 = ([190, base, idx, 14, 0, 23], __th_18)
-        let __th_20 = ([196, 0, base, idx, 0, 0], __th_19)
-        let __th_21 = ([196, 15, base, idx, 0, 3], __th_20)
-        let __th_22 = ([197, 8, base, idx, 0, 2], __th_21)
-        let __th_23 = ([197, 7, base, idx, 0, 1], __th_22)
-        return xavGenSibForBase(base, idxs.1, __th_23)
+        let __th_18 = ([246, 0, base, idx], __th_17)
+        let __th_19 = ([246, 15, base, idx], __th_18)
+        let __th_20 = ([247, 0, base, idx], __th_19)
+        let __th_21 = ([247, 12, base, idx], __th_20)
+        let __th_22 = ([248, base, idx, 1], __th_21)
+        let __th_23 = ([248, base, idx, 14], __th_22)
+        let __th_24 = ([190, base, idx, 3, 0, 26], __th_23)
+        let __th_25 = ([190, base, idx, 14, 0, 23], __th_24)
+        let __th_26 = ([196, 0, base, idx, 0, 0], __th_25)
+        let __th_27 = ([196, 15, base, idx, 0, 3], __th_26)
+        let __th_28 = ([197, 8, base, idx, 0, 2], __th_27)
+        let __th_29 = ([197, 7, base, idx, 0, 1], __th_28)
+        return xavGenSibForBase(base, idxs.1, __th_29)
     }
 }
 
@@ -354,38 +360,42 @@ func xavGenR5Ops(_ ccs: XaiStrList, _ a0: [Any]) -> [Any] {
     let __th_3 = xavGenCross(141, [regs16], __th_2)
     let __th_4 = xavGenCross(142, [tb, ds, [-1, -2147483648, 0, 127, 2147483647]], __th_3)
     let __th_5 = xavGenCross(143, [[0, 8, 15], tb, ds], __th_4)
-    let __th_6 = xavGenCross(144, [tb, ds, [0, 3, 4, 5, 8, 12, 15]], __th_5)
-    let __th_7 = xavGenCross(145, [[8, 16, 32], [0, 5, 8, 15], regs16], __th_6)
-    let __th_8 = xavGenCross(148, [dst, [0, 3, 4, 5, 12, 13], ti, [0, 1, 2, 3], ids], __th_7)
-    let __th_9 = xavGenCross(
+    let __th_6 = xavGenCross(245, [[0, 8, 15], tb, ds], __th_5)
+    let __th_7 = xavGenCross(144, [tb, ds, [0, 3, 4, 5, 8, 12, 15]], __th_6)
+    let __th_8 = xavGenCross(145, [[8, 16, 32], [0, 5, 8, 15], regs16], __th_7)
+    let __th_9 = xavGenCross(148, [dst, [0, 3, 4, 5, 12, 13], ti, [0, 1, 2, 3], ids], __th_8)
+    let __th_10 = xavGenCross(
         150,
         [[0, 8, 4096, 65496, 63424, 2147483647], [-1, -2147483648, 0, 2147483647, 7]],
-        __th_8
+        __th_9
     )
-    let __th_10 = xavGenCross(40, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_9)
-    let __th_11 = xavGenCross(41, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_10)
-    let __th_12 = xavGenCross(42, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_11)
-    let __th_13 = xavGenCross(43, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_12)
-    let __th_14 = xavGenCross(44, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_13)
-    let __th_15 = xavGenCross(45, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_14)
-    let __th_16 = xavGenCross(187, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_15)
-    let __th_17 = xavGenCross(188, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_16)
-    let __th_18 = xavGenCross(190, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids, [23, 24, 25, 26, 27]], __th_17)
-    let __th_19 = xavGenCross(120, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_18)
-    let __th_20 = xavGenCross(196, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], ids, [0, 1, 2, 3]], __th_19)
-    let __th_21 = xavGenCross(197, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], ids, [0, 1, 2, 3]], __th_20)
-    let __th_22 = xavGenCross(
+    let __th_11 = xavGenCross(40, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_10)
+    let __th_12 = xavGenCross(41, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_11)
+    let __th_13 = xavGenCross(42, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_12)
+    let __th_14 = xavGenCross(43, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_13)
+    let __th_15 = xavGenCross(44, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_14)
+    let __th_16 = xavGenCross(45, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_15)
+    let __th_17 = xavGenCross(187, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_16)
+    let __th_18 = xavGenCross(188, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_17)
+    let __th_19 = xavGenCross(246, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_18)
+    let __th_20 = xavGenCross(247, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_19)
+    let __th_21 = xavGenCross(248, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_20)
+    let __th_22 = xavGenCross(190, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids, [23, 24, 25, 26, 27]], __th_21)
+    let __th_23 = xavGenCross(120, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_22)
+    let __th_24 = xavGenCross(196, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], ids, [0, 1, 2, 3]], __th_23)
+    let __th_25 = xavGenCross(197, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], ids, [0, 1, 2, 3]], __th_24)
+    let __th_26 = xavGenCross(
         210,
         [[0, 7, 8, 15], [0, 4, 5, 8, 12, 13], [0, 1, 5, 8, 12, 13], vds, [0, 3], [0, 1, 2, 3]],
-        __th_21
+        __th_25
     )
-    let __th_23 = xavGenCross(
+    let __th_27 = xavGenCross(
         211,
         [[0, 4, 5, 8, 12, 13], [0, 1, 5, 8, 12, 13], [0, 7, 8, 15], vds, [0, 3], [0, 1, 2, 3]],
-        __th_22
+        __th_26
     )
-    let __th_24 = xavGenSseMem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_23)
-    let __th_25 = xavGenRrOps(
+    let __th_28 = xavGenSseMem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_27)
+    let __th_29 = xavGenRrOps(
         [
             152,
             153,
@@ -418,30 +428,30 @@ func xavGenR5Ops(_ ccs: XaiStrList, _ a0: [Any]) -> [Any] {
             242
         ],
         [(0, 1), (0, 7), (7, 8), (8, 12), (12, 15), (15, 0)],
-        __th_24
+        __th_28
     )
-    let __th_26 = xavGenCross(239, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 1, 2, 3]], __th_25)
-    let __th_27 = xavGenCross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], __th_26)
-    let __th_28 = xavGenCross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], __th_27)
-    let __th_29 = xavGenCross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_28)
-    let __th_30 = xavGenCross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_29)
-    let __th_31 = xavGenCross(163, [regs16, regs16], __th_30)
-    let __th_32 = xavGenRrOps(
+    let __th_30 = xavGenCross(239, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 1, 2, 3]], __th_29)
+    let __th_31 = xavGenCross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], __th_30)
+    let __th_32 = xavGenCross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], __th_31)
+    let __th_33 = xavGenCross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_32)
+    let __th_34 = xavGenCross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_33)
+    let __th_35 = xavGenCross(163, [regs16, regs16], __th_34)
+    let __th_36 = xavGenRrOps(
         [164, 165, 166, 167, 168, 169, 170, 173],
         [(0, 1), (0, 7), (7, 8), (8, 12), (12, 15), (15, 0)],
-        __th_31
+        __th_35
     )
-    let __th_33 = xavGenSseMem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_32)
-    let __th_34 = xavGenCross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_33)
-    let __th_35 = xavGenCross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_34)
-    let __th_36 = xavGenCross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_35)
-    let __th_37 = xavGenCross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_36)
-    let __th_38 = xavGenCross(212, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_37)
-    let __th_39 = xavGenCross(213, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_38)
-    let __th_40 = xavGenRrOps([214], [(0, 1), (0, 7), (7, 8), (8, 12), (12, 15), (15, 0), (9, 9)], __th_39)
-    let __th_41 = xavGenFpxOps(__th_40)
-    let __th_42 = xavGenCross(177, [regs16], __th_41)
-    return xavGenCross(178, [regs16], __th_42)
+    let __th_37 = xavGenSseMem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_36)
+    let __th_38 = xavGenCross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_37)
+    let __th_39 = xavGenCross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_38)
+    let __th_40 = xavGenCross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_39)
+    let __th_41 = xavGenCross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_40)
+    let __th_42 = xavGenCross(212, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_41)
+    let __th_43 = xavGenCross(213, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_42)
+    let __th_44 = xavGenRrOps([214], [(0, 1), (0, 7), (7, 8), (8, 12), (12, 15), (15, 0), (9, 9)], __th_43)
+    let __th_45 = xavGenFpxOps(__th_44)
+    let __th_46 = xavGenCross(177, [regs16], __th_45)
+    return xavGenCross(178, [regs16], __th_46)
 }
 
 /// Exercise both REX/VEX extension bits and each VEX.vvvv extension independently.

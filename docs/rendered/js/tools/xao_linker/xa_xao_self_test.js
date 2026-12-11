@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 47 fns, 0 structs | 10 effectful]
+// [Alien pure view (js) | 47 fns, 0 structs | 11 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2134,7 +2134,7 @@ function xalStSynthDbgElf(withBss, eiClass, eiData, bssAddr) {
 }
 
 /** Verify `-g` / `--debug-prefix-map` CLI parity across all 6 targets, non-Linux `--acr` rejection, and ELF64 `.bss` shdr sync. */
-/** @returns {(string | null)} */
+/** @caps !try @returns {(string | null)} */
 function xalStDbgParity() {
   const okMac = xalErrOf(
     xalParseCli(
@@ -2252,6 +2252,43 @@ function xalStDbgParity() {
     (!(elfBe === null)) ||
     (!(elfDrift === null)))) {
     return "dbg-parity self-test: invalid ELF64 header or misaligned .bss did not fail closed";
+  } else if ((!(xalElfU64le((bytesU32(0n) + bytesU32(268435456n)), 0n) === -1n))) {
+    return "dbg-parity self-test: xal-elf-u64le did not reject >= 2^60 value";
+  } else if ((!(xaXaoAeEvex(xalBytesOf([98n, 13n, 125n, 72n, 111n, 192n]), 0n, 0n, 6n) === null))) {
+    return "dbg-parity self-test: xa-xao-ae-evex accepted reserved P0[3:2] bits";
+  } else if ((!(xaXaoAeEvex(xalBytesOf([98n, 1n, 121n, 72n, 111n, 192n]), 0n, 0n, 6n) === null))) {
+    return "dbg-parity self-test: xa-xao-ae-evex accepted reserved P1[2]==0 bit";
+  } else if (al_truthy(al_at(xaXaoAeDefOffs((bytesU32(0n) + bytesU32(99n) + "abc"), 0n, null), 0n))) {
+    return "dbg-parity self-test: xa-xao-ae-def-offs did not fail closed on truncated slen";
+  } else if (al_truthy((() => {
+    const wdef = (bytesU32(0n) + bytesU32(10n) + "__air_w_f1");
+    const rdup = xaXaoAbiEntryOwnersBin((wdef + wdef), 0n, al_wrap((2n * al_len(wdef))), 0n, new Map());
+    return al_bool((al_at(rdup, 1n) === null));
+  })())) {
+    return "dbg-parity self-test: duplicate __air_w_* within one object was not rejected";
+  } else if (al_truthy((() => {
+    const obj = xalBuildObj(
+      "o_trunc_",
+      null,
+      null,
+      xalBytesOf([195n]),
+      null,
+      null,
+      "",
+      null,
+      "",
+      null,
+      "",
+      null,
+      null,
+      null
+    );
+    const badObj = mapPut(obj, 7n, (bytesU32(0n) + bytesU32(99n) + "ab"));
+    const badRaw = xalEncodeXao2(badObj);
+    const [dec, _err] = xalDecodeXao2Safe(badRaw);
+    return al_bool((!(dec === null)));
+  })())) {
+    return "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode";
   } else {
     return null;
   }

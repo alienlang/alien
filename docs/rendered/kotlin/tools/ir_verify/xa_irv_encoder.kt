@@ -154,13 +154,19 @@ fun xavGenSibForBase(base: Long, idxs: XaiIntList, acc: List<Any?>): List<Any?> 
         val __th_15 = Pair(listOf(187L, 13L, base, idx), __th_14)
         val __th_16 = Pair(listOf(188L, base, idx, 2L), __th_15)
         val __th_17 = Pair(listOf(188L, base, idx, 15L), __th_16)
-        val __th_18 = Pair(listOf(190L, base, idx, 3L, 0L, 26L), __th_17)
-        val __th_19 = Pair(listOf(190L, base, idx, 14L, 0L, 23L), __th_18)
-        val __th_20 = Pair(listOf(196L, 0L, base, idx, 0L, 0L), __th_19)
-        val __th_21 = Pair(listOf(196L, 15L, base, idx, 0L, 3L), __th_20)
-        val __th_22 = Pair(listOf(197L, 8L, base, idx, 0L, 2L), __th_21)
-        val __th_23 = Pair(listOf(197L, 7L, base, idx, 0L, 1L), __th_22)
-        return xavGenSibForBase(base, idxs.second, __th_23)
+        val __th_18 = Pair(listOf(246L, 0L, base, idx), __th_17)
+        val __th_19 = Pair(listOf(246L, 15L, base, idx), __th_18)
+        val __th_20 = Pair(listOf(247L, 0L, base, idx), __th_19)
+        val __th_21 = Pair(listOf(247L, 12L, base, idx), __th_20)
+        val __th_22 = Pair(listOf(248L, base, idx, 1L), __th_21)
+        val __th_23 = Pair(listOf(248L, base, idx, 14L), __th_22)
+        val __th_24 = Pair(listOf(190L, base, idx, 3L, 0L, 26L), __th_23)
+        val __th_25 = Pair(listOf(190L, base, idx, 14L, 0L, 23L), __th_24)
+        val __th_26 = Pair(listOf(196L, 0L, base, idx, 0L, 0L), __th_25)
+        val __th_27 = Pair(listOf(196L, 15L, base, idx, 0L, 3L), __th_26)
+        val __th_28 = Pair(listOf(197L, 8L, base, idx, 0L, 2L), __th_27)
+        val __th_29 = Pair(listOf(197L, 7L, base, idx, 0L, 1L), __th_28)
+        return xavGenSibForBase(base, idxs.second, __th_29)
     }
 }
 
@@ -377,62 +383,78 @@ fun xavGenR5Ops(ccs: XaiStrList, a0: List<Any?>): List<Any?> {
     val __th_3 = xavGenCross(141L, listOf(regs16), __th_2)
     val __th_4 = xavGenCross(142L, listOf(tb, ds, listOf(-1L, -2147483648L, 0L, 127L, 2147483647L)), __th_3)
     val __th_5 = xavGenCross(143L, listOf(listOf(0L, 8L, 15L), tb, ds), __th_4)
-    val __th_6 = xavGenCross(144L, listOf(tb, ds, listOf(0L, 3L, 4L, 5L, 8L, 12L, 15L)), __th_5)
-    val __th_7 = xavGenCross(145L, listOf(listOf(8L, 16L, 32L), listOf(0L, 5L, 8L, 15L), regs16), __th_6)
-    val __th_8 = xavGenCross(
+    val __th_6 = xavGenCross(245L, listOf(listOf(0L, 8L, 15L), tb, ds), __th_5)
+    val __th_7 = xavGenCross(144L, listOf(tb, ds, listOf(0L, 3L, 4L, 5L, 8L, 12L, 15L)), __th_6)
+    val __th_8 = xavGenCross(145L, listOf(listOf(8L, 16L, 32L), listOf(0L, 5L, 8L, 15L), regs16), __th_7)
+    val __th_9 = xavGenCross(
         148L,
         listOf(dst, listOf(0L, 3L, 4L, 5L, 12L, 13L), ti, listOf(0L, 1L, 2L, 3L), ids),
-        __th_7
+        __th_8
     )
-    val __th_9 = xavGenCross(
+    val __th_10 = xavGenCross(
         150L,
         listOf(
             listOf(0L, 8L, 4096L, 65496L, 63424L, 2147483647L),
             listOf(-1L, -2147483648L, 0L, 2147483647L, 7L)
         ),
-        __th_8
-    )
-    val __th_10 = xavGenCross(
-        40L,
-        listOf(dst, listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), ids),
         __th_9
     )
     val __th_11 = xavGenCross(
-        41L,
-        listOf(listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), dst, ids),
+        40L,
+        listOf(dst, listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), ids),
         __th_10
     )
     val __th_12 = xavGenCross(
-        42L,
-        listOf(dst, listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), ids),
+        41L,
+        listOf(listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), dst, ids),
         __th_11
     )
     val __th_13 = xavGenCross(
-        43L,
-        listOf(listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), dst, ids),
+        42L,
+        listOf(dst, listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), ids),
         __th_12
     )
     val __th_14 = xavGenCross(
-        44L,
-        listOf(dst, listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), ids),
+        43L,
+        listOf(listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), dst, ids),
         __th_13
     )
     val __th_15 = xavGenCross(
-        45L,
-        listOf(listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), dst, ids),
+        44L,
+        listOf(dst, listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), ids),
         __th_14
     )
     val __th_16 = xavGenCross(
-        187L,
-        listOf(dst, listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), ids),
+        45L,
+        listOf(listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), dst, ids),
         __th_15
     )
     val __th_17 = xavGenCross(
-        188L,
-        listOf(listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), dst, ids),
+        187L,
+        listOf(dst, listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), ids),
         __th_16
     )
     val __th_18 = xavGenCross(
+        188L,
+        listOf(listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), dst, ids),
+        __th_17
+    )
+    val __th_19 = xavGenCross(
+        246L,
+        listOf(dst, listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), ids),
+        __th_18
+    )
+    val __th_20 = xavGenCross(
+        247L,
+        listOf(dst, listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), ids),
+        __th_19
+    )
+    val __th_21 = xavGenCross(
+        248L,
+        listOf(listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), dst, ids),
+        __th_20
+    )
+    val __th_22 = xavGenCross(
         190L,
         listOf(
             listOf(0L, 4L, 5L, 12L, 13L),
@@ -441,14 +463,14 @@ fun xavGenR5Ops(ccs: XaiStrList, a0: List<Any?>): List<Any?> {
             ids,
             listOf(23L, 24L, 25L, 26L, 27L)
         ),
-        __th_17
+        __th_21
     )
-    val __th_19 = xavGenCross(
+    val __th_23 = xavGenCross(
         120L,
         listOf(dst, listOf(0L, 4L, 5L, 12L, 13L), listOf(1L, 5L, 12L, 15L), ids),
-        __th_18
+        __th_22
     )
-    val __th_20 = xavGenCross(
+    val __th_24 = xavGenCross(
         196L,
         listOf(
             listOf(0L, 7L, 8L, 15L),
@@ -457,9 +479,9 @@ fun xavGenR5Ops(ccs: XaiStrList, a0: List<Any?>): List<Any?> {
             ids,
             listOf(0L, 1L, 2L, 3L)
         ),
-        __th_19
+        __th_23
     )
-    val __th_21 = xavGenCross(
+    val __th_25 = xavGenCross(
         197L,
         listOf(
             listOf(0L, 7L, 8L, 15L),
@@ -468,9 +490,9 @@ fun xavGenR5Ops(ccs: XaiStrList, a0: List<Any?>): List<Any?> {
             ids,
             listOf(0L, 1L, 2L, 3L)
         ),
-        __th_20
+        __th_24
     )
-    val __th_22 = xavGenCross(
+    val __th_26 = xavGenCross(
         210L,
         listOf(
             listOf(0L, 7L, 8L, 15L),
@@ -480,9 +502,9 @@ fun xavGenR5Ops(ccs: XaiStrList, a0: List<Any?>): List<Any?> {
             listOf(0L, 3L),
             listOf(0L, 1L, 2L, 3L)
         ),
-        __th_21
+        __th_25
     )
-    val __th_23 = xavGenCross(
+    val __th_27 = xavGenCross(
         211L,
         listOf(
             listOf(0L, 4L, 5L, 8L, 12L, 13L),
@@ -492,93 +514,93 @@ fun xavGenR5Ops(ccs: XaiStrList, a0: List<Any?>): List<Any?> {
             listOf(0L, 3L),
             listOf(0L, 1L, 2L, 3L)
         ),
-        __th_22
+        __th_26
     )
-    val __th_24 = xavGenSseMem(
+    val __th_28 = xavGenSseMem(
         151L,
         listOf(0L, 7L, 8L, 12L, 15L),
         listOf(0L, 4L, 5L, 12L, 13L),
         listOf(0L, 16L, -16L, 256L),
-        __th_23
+        __th_27
     )
-    val __th_25 = xavGenRrOps(
+    val __th_29 = xavGenRrOps(
         listOf(
             152L, 153L, 154L, 156L, 158L, 159L, 160L, 179L, 181L, 184L, 185L, 192L,
             193L, 194L, 195L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L,
             208L, 209L, 240L, 241L, 242L
         ),
         listOf(Pair(0L, 1L), Pair(0L, 7L), Pair(7L, 8L), Pair(8L, 12L), Pair(12L, 15L), Pair(15L, 0L)),
-        __th_24
-    )
-    val __th_26 = xavGenCross(
-        239L,
-        listOf(listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L), listOf(0L, 1L, 2L, 3L)),
-        __th_25
-    )
-    val __th_27 = xavGenCross(
-        155L,
-        listOf(listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L), listOf(0L, 14L, 27L, 177L, 255L)),
-        __th_26
-    )
-    val __th_28 = xavGenCross(
-        157L,
-        listOf(listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L), listOf(0L, 4L, 8L, 12L, 16L, 255L)),
-        __th_27
-    )
-    val __th_29 = xavGenCross(
-        161L,
-        listOf(listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L)),
         __th_28
     )
     val __th_30 = xavGenCross(
-        162L,
-        listOf(listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L)),
+        239L,
+        listOf(listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L), listOf(0L, 1L, 2L, 3L)),
         __th_29
     )
-    val __th_31 = xavGenCross(163L, listOf(regs16, regs16), __th_30)
-    val __th_32 = xavGenRrOps(
-        listOf(164L, 165L, 166L, 167L, 168L, 169L, 170L, 173L),
-        listOf(Pair(0L, 1L), Pair(0L, 7L), Pair(7L, 8L), Pair(8L, 12L), Pair(12L, 15L), Pair(15L, 0L)),
+    val __th_31 = xavGenCross(
+        155L,
+        listOf(listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L), listOf(0L, 14L, 27L, 177L, 255L)),
+        __th_30
+    )
+    val __th_32 = xavGenCross(
+        157L,
+        listOf(listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L), listOf(0L, 4L, 8L, 12L, 16L, 255L)),
         __th_31
     )
-    val __th_33 = xavGenSseMem(
+    val __th_33 = xavGenCross(
+        161L,
+        listOf(listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L)),
+        __th_32
+    )
+    val __th_34 = xavGenCross(
+        162L,
+        listOf(listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L)),
+        __th_33
+    )
+    val __th_35 = xavGenCross(163L, listOf(regs16, regs16), __th_34)
+    val __th_36 = xavGenRrOps(
+        listOf(164L, 165L, 166L, 167L, 168L, 169L, 170L, 173L),
+        listOf(Pair(0L, 1L), Pair(0L, 7L), Pair(7L, 8L), Pair(8L, 12L), Pair(12L, 15L), Pair(15L, 0L)),
+        __th_35
+    )
+    val __th_37 = xavGenSseMem(
         171L,
         listOf(0L, 7L, 8L, 12L, 15L),
         listOf(0L, 4L, 5L, 12L, 13L),
         listOf(0L, 16L, -16L, 256L),
-        __th_32
-    )
-    val __th_34 = xavGenCross(
-        172L,
-        listOf(listOf(0L, 8L, 15L), listOf(0L, 7L, 12L), listOf(0L, 8L, 15L)),
-        __th_33
-    )
-    val __th_35 = xavGenCross(
-        174L,
-        listOf(listOf(0L, 8L, 15L), listOf(0L, 7L, 12L), listOf(0L, 8L, 15L)),
-        __th_34
-    )
-    val __th_36 = xavGenCross(
-        175L,
-        listOf(listOf(0L, 8L, 15L), listOf(0L, 7L, 12L), listOf(0L, 8L, 15L)),
-        __th_35
-    )
-    val __th_37 = xavGenCross(
-        176L,
-        listOf(listOf(0L, 8L, 15L), listOf(0L, 7L, 12L), listOf(0L, 8L, 15L)),
         __th_36
     )
     val __th_38 = xavGenCross(
-        212L,
-        listOf(listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L)),
+        172L,
+        listOf(listOf(0L, 8L, 15L), listOf(0L, 7L, 12L), listOf(0L, 8L, 15L)),
         __th_37
     )
     val __th_39 = xavGenCross(
-        213L,
-        listOf(listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L)),
+        174L,
+        listOf(listOf(0L, 8L, 15L), listOf(0L, 7L, 12L), listOf(0L, 8L, 15L)),
         __th_38
     )
-    val __th_40 = xavGenRrOps(
+    val __th_40 = xavGenCross(
+        175L,
+        listOf(listOf(0L, 8L, 15L), listOf(0L, 7L, 12L), listOf(0L, 8L, 15L)),
+        __th_39
+    )
+    val __th_41 = xavGenCross(
+        176L,
+        listOf(listOf(0L, 8L, 15L), listOf(0L, 7L, 12L), listOf(0L, 8L, 15L)),
+        __th_40
+    )
+    val __th_42 = xavGenCross(
+        212L,
+        listOf(listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L)),
+        __th_41
+    )
+    val __th_43 = xavGenCross(
+        213L,
+        listOf(listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L), listOf(0L, 7L, 8L, 15L)),
+        __th_42
+    )
+    val __th_44 = xavGenRrOps(
         listOf(214L),
         listOf(
             Pair(0L, 1L),
@@ -589,11 +611,11 @@ fun xavGenR5Ops(ccs: XaiStrList, a0: List<Any?>): List<Any?> {
             Pair(15L, 0L),
             Pair(9L, 9L)
         ),
-        __th_39
+        __th_43
     )
-    val __th_41 = xavGenFpxOps(__th_40)
-    val __th_42 = xavGenCross(177L, listOf(regs16), __th_41)
-    return xavGenCross(178L, listOf(regs16), __th_42)
+    val __th_45 = xavGenFpxOps(__th_44)
+    val __th_46 = xavGenCross(177L, listOf(regs16), __th_45)
+    return xavGenCross(178L, listOf(regs16), __th_46)
 }
 
 // Exercise both REX/VEX extension bits and each VEX.vvvv extension independently.

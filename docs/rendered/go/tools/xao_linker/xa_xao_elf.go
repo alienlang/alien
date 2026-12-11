@@ -5080,10 +5080,16 @@ func xalElfU16le(bs string, off int64) int64 {
 	return (alAt(bs, off) | alWrap(alShl(alAt(bs, alWrap((off + 1))), 8)))
 }
 
-// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`, returning -1 when >= 2^60
+// so hostile high-bit ELF64 offsets/sizes fail closed instead of wrapping in 61-bit fixnum arithmetic.
 // local
 func xalElfU64le(bs string, off int64) int64 {
-	return (xalU32Le(bs, off) | alWrap(alShl(xalU32Le(bs, alWrap((off + 4))), 32)))
+	hi := xalU32Le(bs, alWrap((off + 4)))
+	if (hi >= 268435456) {
+		return -1
+	} else {
+		return (xalU32Le(bs, off) | alWrap(alShl(hi, 32)))
+	}
 }
 
 // True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`.
@@ -5181,7 +5187,11 @@ func xalDbgPatchElfBssSize(bs string, bssSize int64) *string {
 			shAddr := xalElfU64le(bs, alWrap((bssHdr + 16)))
 			shSzOff := alWrap((bssHdr + 32))
 			shSz := xalElfU64le(bs, shSzOff)
-			if (!((shAddr >= pVaddr) && (shSz >= 0) && (alWrap((shAddr + shSz)) == alWrap((pVaddr + pMemsz))))) {
+			if (!((pVaddr >= 0) &&
+				(pMemsz >= 0) &&
+				(shAddr >= pVaddr) &&
+				(shSz >= 0) &&
+				(alWrap((shAddr + shSz)) == alWrap((pVaddr + pMemsz))))) {
 				return nil
 			} else {
 				delta := alWrap((bssSize - 180224))

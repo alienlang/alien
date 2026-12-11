@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 90 fns, 0 structs | 42 effectful]
+# [Alien pure view (python) | 90 fns, 0 structs | 43 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -16,10 +16,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -29,12 +29,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -616,10 +616,10 @@ def xae_eval_call_slow(hd, args, lenv, genv, d: int):
     else:
         return xae_call_fn_direct_d(xae_env_lookup(hd, lenv, genv), args, lenv, genv, d)
 
-# Returns t iff no hot builtin has been globally redefined or lexically shadowed.
-# local
-def xae_hot_unshadowed_p(genv: list[Any]) -> bool:
-    return al_bool(al_num_eq(xae_genv_hot_redef(genv), 0))
+# Inline check that no hot builtin has been globally redefined or lexically shadowed (slot 16 == 0).
+# macro
+def xae_hot_unshadowed_p(genv):
+    return [sym("fx="), [sym("at"), genv, 16], 0]
 
 # Evaluates a single hot operand once, using the caller's binder only inside the fast expression.
 # macro
@@ -628,7 +628,7 @@ def xae_hot_unary(ctx, arg, expr):
     lenv = nth(2, ctx)
     genv = nth(3, ctx)
     depth = nth(4, ctx)
-    return [sym("if"), [sym("and"), [sym("pairp"), args], [sym("null"), [sym("cdr"), args]], [sym("xae-hot-unshadowed-p"), genv]], [sym("bind"), [arg, sym("ng#")], [sym("xae-eval-nt-d"), [sym("car"), args], lenv, genv, depth], [sym("values"), expr, sym("ng#")]], [sym("xae-eval-call-slow"), *ctx]]
+    return [sym("if"), [sym("and"), [sym("pairp"), args], [sym("null"), [sym("cdr"), args]], [sym("fx="), [sym("at"), genv, 16], 0]], [sym("bind"), [arg, sym("ng#")], [sym("xae-eval-nt-d"), [sym("car"), args], lenv, genv, depth], [sym("values"), expr, sym("ng#")]], [sym("xae-eval-call-slow"), *ctx]]
 
 # Binds two operands after shape validation, preserving operand order and the resulting environment.
 # macro
@@ -644,7 +644,7 @@ def xae_bind_evaluated_pair(ctx, names, body):
 def xae_hot_binary(ctx, names, body):
     args = nth(1, ctx)
     genv = nth(3, ctx)
-    return [sym("if"), [sym("and"), [sym("pairp"), args], [sym("pairp"), [sym("cdr"), args]], [sym("null"), [sym("cddr"), args]], [sym("xae-hot-unshadowed-p"), genv]], [sym("xae-bind-evaluated-pair"), ctx, names, body], [sym("xae-eval-call-slow"), *ctx]]
+    return [sym("if"), [sym("and"), [sym("pairp"), args], [sym("pairp"), [sym("cdr"), args]], [sym("null"), [sym("cddr"), args]], [sym("fx="), [sym("at"), genv, 16], 0]], [sym("xae-bind-evaluated-pair"), ctx, names, body], [sym("xae-eval-call-slow"), *ctx]]
 
 # Keeps native numeric fast paths specialized and falls back to the original handler for type errors.
 # macro
@@ -652,7 +652,7 @@ def xae_hot_binop(ctx, op, kind, fallback):
     a = sym("lhs#")
     b = sym("rhs#")
     g = sym("ng#")
-    guard = (lambda __xar_k: ([sym("and"), [sym("numberp"), a], [sym("numberp"), b]] if al_equal(__xar_k, sym("int")) else ([sym("and"), [sym("f64p"), a], [sym("f64p"), b]] if al_equal(__xar_k, sym("float")) else ([sym("and"), [sym("numberp"), a], [sym("xae-fix61p"), a], [sym("numberp"), b], [sym("xae-fix61p"), b]] if al_equal(__xar_k, sym("fix")) else raise_err("xae-hot-binop: unknown operand kind")))))(kind)
+    guard = (lambda __xar_k: ([sym("and"), [sym("numberp"), a], [sym("numberp"), b]] if al_equal(__xar_k, sym("int")) else ([sym("and"), [sym("f64p"), a], [sym("f64p"), b]] if al_equal(__xar_k, sym("float")) else ([sym("and"), [sym("fixnump"), a], [sym("fixnump"), b]] if al_equal(__xar_k, sym("fix")) else raise_err("xae-hot-binop: unknown operand kind")))))(kind)
     return [sym("xae-hot-binary"), ctx, [a, b, g], [sym("if"), guard, [sym("values"), [op, a, b], g], [sym("values"), [fallback, [sym("list"), a, b], g], g]]]
 
 # Recognizes an explicit return annotation without consuming or normalizing its syntax.
@@ -1182,14 +1182,167 @@ def xae_eval_literal_shift_d(hd, args, lenv, genv, d: int):
     else:
         return xae_eval_call_slow(hd, args, lenv, genv, d)
 
-# Dispatches forms directly while preserving unboxed evaluator depth and unshadowed builtin fast paths.
+# Dense integer jump-table dispatch (codes 1..65 from `genv` slot 19) for all secondary hot builtins and special forms.
+# local
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_eval_special_code_d(code: int, hd, args, lenv, genv, d: int):
+    __xar_case_k = code
+    if al_equal(__xar_case_k, 1):
+        return xae_eval_hot_byte_d(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 2):
+        return xae_eval_hot_mod_d(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 3):
+        return xae_hot_binop(hd(args, lenv, genv, d), _star_, int, xae_b_mul)
+    elif al_equal(__xar_case_k, 4):
+        return xae_hot_binop(hd(args, lenv, genv, d), _lt_, int, xae_b_lt)
+    elif al_equal(__xar_case_k, 5):
+        return xae_hot_binop(hd(args, lenv, genv, d), _gt_, int, xae_b_gt)
+    elif al_equal(__xar_case_k, 6):
+        return xae_hot_binop(hd(args, lenv, genv, d), _lt__eq_, int, xae_b_le)
+    elif al_equal(__xar_case_k, 7):
+        return xae_hot_binop(hd(args, lenv, genv, d), _gt__eq_, int, xae_b_ge)
+    elif al_equal(__xar_case_k, 8):
+        return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_car(xae_safe_cdr(a, "cadr"), "cadr"))
+    elif al_equal(__xar_case_k, 9):
+        return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_cdr(xae_safe_cdr(a, "cddr"), "cddr"))
+    elif al_equal(__xar_case_k, 10):
+        return xae_eval_hot_nth_d(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 11):
+        return xae_hot_unary(hd(args, lenv, genv, d), a, numberp(a))
+    elif al_equal(__xar_case_k, 12):
+        return xae_hot_unary(hd(args, lenv, genv, d), a, symbolp(a))
+    elif al_equal(__xar_case_k, 13):
+        return xae_hot_unary(hd(args, lenv, genv, d), a, pairp(a))
+    elif al_equal(__xar_case_k, 14):
+        return xae_hot_unary(hd(args, lenv, genv, d), a, stringp(a))
+    elif al_equal(__xar_case_k, 15):
+        return xae_eval_hot_equal_d(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 16):
+        return xae_eval_hot_map_get_d(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 17):
+        return xae_eval_hot_map_put_d(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 18):
+        return xae_hot_binop(hd(args, lenv, genv, d), fx_star_, fix, xae_b_fx_mul)
+    elif al_equal(__xar_case_k, 19):
+        if al_truthy(xae_hot_unshadowed_p(genv)):
+            return xae_eval_args_d(args, lenv, genv, d)
+        else:
+            return xae_eval_call_slow(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 20):
+        return xae_hot_unary(hd(args, lenv, genv, d), a, al_bool((a is None)))
+    elif al_equal(__xar_case_k, 21):
+        return xae_hot_binary(hd(args, lenv, genv, d), a(b, ng2), (al_eq(a, b), ng2))
+    elif al_equal(__xar_case_k, 22):
+        return xae_eval_hot_funcall_d(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 23):
+        return xae_eval_hot_apply_d(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 24):
+        return xae_hot_binop(hd(args, lenv, genv, d), f64_plus_, float, xae_b_f64_add)
+    elif al_equal(__xar_case_k, 25):
+        return xae_hot_binop(hd(args, lenv, genv, d), f64_, float, xae_b_f64_sub)
+    elif al_equal(__xar_case_k, 26):
+        return xae_hot_binop(hd(args, lenv, genv, d), fx_gt_, fix, xae_b_fx_gt)
+    elif al_equal(__xar_case_k, 27):
+        return xae_hot_binop(hd(args, lenv, genv, d), fx_lt__eq_, fix, xae_b_fx_le)
+    elif al_equal(__xar_case_k, 28):
+        return xae_hot_binop(hd(args, lenv, genv, d), fx_gt__eq_, fix, xae_b_fx_ge)
+    elif al_equal(__xar_case_k, 29):
+        if (pairp(args) and (tail(args) is None)):
+            return (head(args), genv)
+        else:
+            return xae_raise("quote expects 1 arg")
+    elif al_equal(__xar_case_k, 30):
+        return xae_eval_ffi_callback(args)
+    elif al_equal(__xar_case_k, 31):
+        return xae_eval_par_let_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 32):
+        return xae_eval_values_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 33):
+        return xae_eval_bind_d(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 34):
+        return xae_eval_seq_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 35):
+        return xae_eval_with_arena_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 36):
+        return xae_eval_and_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 37):
+        return xae_eval_or_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 38):
+        return xae_eval_cond_clauses_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 39):
+        return xae_eval_case_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 40):
+        return xae_eval_lambda_form(args, lenv, genv)
+    elif al_equal(__xar_case_k, 41):
+        return xae_eval_letstar_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 42):
+        return xae_eval_future_form(args, lenv, genv)
+    elif al_equal(__xar_case_k, 43):
+        return xae_eval_quasiquote_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 44):
+        return xae_raise("unquote (,) outside quasiquote")
+    elif al_equal(__xar_case_k, 45):
+        return xae_raise("unquote-splicing (,@) outside quasiquote")
+    elif al_equal(__xar_case_k, 46):
+        return xae_eval_thread_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 47):
+        return xae_raise(("Pure error: Alien is strictly pure; " + str(hd) + " is not supported"))
+    elif al_equal(__xar_case_k, 48):
+        return xae_eval_catch_return_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 49):
+        g_sync = xae_sync_depth(genv, d)
+        v, ng1 = (xae_eval_raw(head(args), lenv, g_sync) if pairp(args) else (None, g_sync))
+        if al_truthy(xae_genv_barrier(ng1)):
+            return xae_raise("return-val outside catch-return")
+        else:
+            raise ReturnVal([xae_ret_sentinel, v, ng1])
+    elif al_equal(__xar_case_k, 50):
+        xae_check_sym_list(args, "export")
+        return (None, genv)
+    elif al_equal(__xar_case_k, 51):
+        return xae_eval_nontop_decl_d(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 52):
+        return xae_t18b_eval_pack_dyn_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 53):
+        return xae_eval_trait_check_form(args, lenv, genv)
+    elif al_equal(__xar_case_k, 54):
+        return xae_t12e_eval_ref_all_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 55):
+        return xae_t21a_eval_nt_ok_p(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 56):
+        if (al_truthy(xae_lenv_find(hd, lenv)) or (hd in al_at(genv, 0))):
+            return xae_eval_call_slow(hd, args, lenv, genv, d)
+        elif (pairp(args) and pairp(tail(args))):
+            return xae_raise("newtype: a newtype declaration is only allowed at top level or directly inside a module")
+        else:
+            return xae_eval_nontop_decl_d(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 57):
+        return xae_eval_match_d(args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 58):
+        return xae_eval_recv_match_d(args, lenv, (map_put(genv, 17, None) if al_eq(al_at(genv, 17), sym("plain-maps")) else genv), d)
+    elif al_equal(__xar_case_k, 59):
+        return xae_t18_eval_some_d(string_downcase(str(hd)), args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 60):
+        return xae_t18_eval_ifmatch_d(string_downcase(str(hd)), args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 61):
+        return xae_raise("Module error: module must be at top level")
+    elif al_equal(__xar_case_k, 62):
+        return xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)")
+    elif al_equal(__xar_case_k, 63):
+        return (vec(*args), genv)
+    elif al_equal(__xar_case_k, 64):
+        return xae_eval_internal_builtin_d(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, 65):
+        return xae_eval_literal_shift_d(hd, args, lenv, genv, d)
+    else:
+        return xae_eval_call_slow(hd, args, lenv, genv, d)
+
+# Dispatches the top 12 hottest forms inline and routes all other symbols in O(1) via `genv` slot 19 jump table.
 # local
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_special_d(hd, args, lenv, genv, d: int):
     __xar_case_k = hd
-    if al_equal(__xar_case_k, sym("byte")):
-        return xae_eval_hot_byte_d(hd, args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("if")):
+    if al_equal(__xar_case_k, sym("if")):
         return xae_eval_if_d(args, lenv, genv, d)
     elif al_equal(__xar_case_k, sym("=")):
         return xae_hot_binop(hd(args, lenv, genv, d), _eq_, int, xae_b_num_eq)
@@ -1197,63 +1350,8 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
         return xae_hot_binop(hd(args, lenv, genv, d), _, int, xae_b_sub)
     elif al_equal(__xar_case_k, sym("+")):
         return xae_eval_hot_add_d(hd, args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("mod")):
-        return xae_eval_hot_mod_d(hd, args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("*")):
-        return xae_hot_binop(hd(args, lenv, genv, d), _star_, int, xae_b_mul)
-    elif al_equal(__xar_case_k, sym("<")):
-        return xae_hot_binop(hd(args, lenv, genv, d), _lt_, int, xae_b_lt)
-    elif al_equal(__xar_case_k, sym(">")):
-        return xae_hot_binop(hd(args, lenv, genv, d), _gt_, int, xae_b_gt)
-    elif al_equal(__xar_case_k, sym("<=")):
-        return xae_hot_binop(hd(args, lenv, genv, d), _lt__eq_, int, xae_b_le)
-    elif al_equal(__xar_case_k, sym(">=")):
-        return xae_hot_binop(hd(args, lenv, genv, d), _gt__eq_, int, xae_b_ge)
-    elif al_equal(__xar_case_k, sym("cons")):
-        return xae_hot_binary(hd(args, lenv, genv, d), a(b, ng2), (cons(a, b), ng2))
-    elif al_equal(__xar_case_k, sym("car")):
-        return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_car(a, "car"))
-    elif al_equal(__xar_case_k, sym("cdr")):
-        return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_cdr(a, "cdr"))
-    elif al_equal(__xar_case_k, sym("cadr")):
-        return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_car(xae_safe_cdr(a, "cadr"), "cadr"))
-    elif al_equal(__xar_case_k, sym("cddr")):
-        return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_cdr(xae_safe_cdr(a, "cddr"), "cddr"))
-    elif al_equal(__xar_case_k, sym("nth")):
-        return xae_eval_hot_nth_d(hd, args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("numberp")):
-        return xae_hot_unary(hd(args, lenv, genv, d), a, numberp(a))
-    elif al_equal(__xar_case_k, sym("symbolp")):
-        return xae_hot_unary(hd(args, lenv, genv, d), a, symbolp(a))
-    elif al_equal(__xar_case_k, sym("pairp")):
-        return xae_hot_unary(hd(args, lenv, genv, d), a, pairp(a))
-    elif al_equal(__xar_case_k, sym("stringp")):
-        return xae_hot_unary(hd(args, lenv, genv, d), a, stringp(a))
-    elif al_equal(__xar_case_k, sym("equal")):
-        return xae_eval_hot_equal_d(hd, args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("map-get")) or al_equal(__xar_case_k, sym("get")):
-        return xae_eval_hot_map_get_d(hd, args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("map-put")):
-        return xae_eval_hot_map_put_d(hd, args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("fx*")):
-        return xae_hot_binop(hd(args, lenv, genv, d), fx_star_, fix, xae_b_fx_mul)
-    elif al_equal(__xar_case_k, sym("list")):
-        if al_truthy(xae_hot_unshadowed_p(genv)):
-            return xae_eval_args_d(args, lenv, genv, d)
-        else:
-            return xae_eval_call_slow(hd, args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("null")) or al_equal(__xar_case_k, sym("not")):
-        return xae_hot_unary(hd(args, lenv, genv, d), a, al_bool((a is None)))
-    elif al_equal(__xar_case_k, sym("eq")):
-        return xae_hot_binary(hd(args, lenv, genv, d), a(b, ng2), (al_eq(a, b), ng2))
-    elif al_equal(__xar_case_k, sym("funcall")):
-        return xae_eval_hot_funcall_d(hd, args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("apply")):
-        return xae_eval_hot_apply_d(hd, args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("f64+")):
-        return xae_hot_binop(hd(args, lenv, genv, d), f64_plus_, float, xae_b_f64_add)
-    elif al_equal(__xar_case_k, sym("f64-")):
-        return xae_hot_binop(hd(args, lenv, genv, d), f64_, float, xae_b_f64_sub)
+    elif al_equal(__xar_case_k, sym("let")):
+        return xae_eval_let_d(args, lenv, genv, d)
     elif al_equal(__xar_case_k, sym("fx+")):
         return xae_hot_binop(hd(args, lenv, genv, d), fx_plus_, fix, xae_b_fx_add)
     elif al_equal(__xar_case_k, sym("fx-")):
@@ -1262,104 +1360,20 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
         return xae_hot_binop(hd(args, lenv, genv, d), fx_eq_, fix, xae_b_fx_eq)
     elif al_equal(__xar_case_k, sym("fx<")):
         return xae_hot_binop(hd(args, lenv, genv, d), fx_lt_, fix, xae_b_fx_lt)
-    elif al_equal(__xar_case_k, sym("fx>")):
-        return xae_hot_binop(hd(args, lenv, genv, d), fx_gt_, fix, xae_b_fx_gt)
     elif al_equal(__xar_case_k, sym("fx<=")):
         return xae_hot_binop(hd(args, lenv, genv, d), fx_lt__eq_, fix, xae_b_fx_le)
-    elif al_equal(__xar_case_k, sym("fx>=")):
-        return xae_hot_binop(hd(args, lenv, genv, d), fx_gt__eq_, fix, xae_b_fx_ge)
-    elif al_equal(__xar_case_k, sym("quote")):
-        if (pairp(args) and (tail(args) is None)):
-            return (head(args), genv)
-        else:
-            return xae_raise("quote expects 1 arg")
-    elif al_equal(__xar_case_k, sym("ffi-callback")):
-        return xae_eval_ffi_callback(args)
-    elif al_equal(__xar_case_k, sym("let")):
-        return xae_eval_let_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("par-let")):
-        return xae_eval_par_let_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("values")):
-        return xae_eval_values_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("mv-let")) or al_equal(__xar_case_k, sym("bind")):
-        return xae_eval_bind_d(hd, args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("progn")):
-        return xae_eval_seq_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("with-arena")):
-        return xae_eval_with_arena_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("and")):
-        return xae_eval_and_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("or")):
-        return xae_eval_or_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("cond")):
-        return xae_eval_cond_clauses_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("case")):
-        return xae_eval_case_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("lambda")):
-        return xae_eval_lambda_form(args, lenv, genv)
-    elif al_equal(__xar_case_k, sym("let*")):
-        return xae_eval_letstar_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("future")):
-        return xae_eval_future_form(args, lenv, genv)
-    elif al_equal(__xar_case_k, sym("quasiquote")):
-        return xae_eval_quasiquote_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("unquote")):
-        return xae_raise("unquote (,) outside quasiquote")
-    elif al_equal(__xar_case_k, sym("unquote-splicing")):
-        return xae_raise("unquote-splicing (,@) outside quasiquote")
-    elif al_equal(__xar_case_k, sym("->>")):
-        return xae_eval_thread_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("defvar")) or al_equal(__xar_case_k, sym("setq")) or al_equal(__xar_case_k, sym("while")):
-        return xae_raise(("Pure error: Alien is strictly pure; " + str(hd) + " is not supported"))
-    elif al_equal(__xar_case_k, sym("catch-return")):
-        return xae_eval_catch_return_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("return-val")):
-        g_sync = xae_sync_depth(genv, d)
-        v, ng1 = (xae_eval_raw(head(args), lenv, g_sync) if pairp(args) else (None, g_sync))
-        if al_truthy(xae_genv_barrier(ng1)):
-            return xae_raise("return-val outside catch-return")
-        else:
-            raise ReturnVal([xae_ret_sentinel, v, ng1])
-    elif al_equal(__xar_case_k, sym("export")):
-        xae_check_sym_list(args, "export")
-        return (None, genv)
-    elif al_equal(__xar_case_k, sym("defun")) or al_equal(__xar_case_k, sym("defun-local")) or al_equal(__xar_case_k, sym("def")) or al_equal(__xar_case_k, sym("def-")) or al_equal(__xar_case_k, sym("extern-c")) or al_equal(__xar_case_k, sym("export-c")) or al_equal(__xar_case_k, sym("defstruct")) or al_equal(__xar_case_k, sym("struct")) or al_equal(__xar_case_k, sym("data")) or al_equal(__xar_case_k, sym("trait")) or al_equal(__xar_case_k, sym("impl")):
-        return xae_eval_nontop_decl_d(hd, args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("pack-dyn")):
-        return xae_t18b_eval_pack_dyn_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("__xae_b_tcon_chk")):
-        return xae_eval_trait_check_form(args, lenv, genv)
-    elif al_equal(__xar_case_k, sym("__xae_b_ref_all")):
-        return xae_t12e_eval_ref_all_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("__xae_b_nt_ok_p")):
-        return xae_t21a_eval_nt_ok_p(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("newtype")):
-        if (al_truthy(xae_lenv_find(hd, lenv)) or (hd in xae_genv_bindings(genv))):
-            return xae_eval_call_slow(hd, args, lenv, genv, d)
-        elif (pairp(args) and pairp(tail(args))):
-            return xae_raise("newtype: a newtype declaration is only allowed at top level or directly inside a module")
-        else:
-            return xae_eval_nontop_decl_d(hd, args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("match")):
-        return xae_eval_match_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("recv-match")):
-        return xae_eval_recv_match_d(args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("if-some")) or al_equal(__xar_case_k, sym("when-some")):
-        return xae_t18_eval_some_d(string_downcase(str(hd)), args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("if-match")) or al_equal(__xar_case_k, sym("when-match")):
-        return xae_t18_eval_ifmatch_d(string_downcase(str(hd)), args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("module")):
-        return xae_raise("Module error: module must be at top level")
-    elif al_equal(__xar_case_k, sym("import")):
-        return xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)")
-    elif al_equal(__xar_case_k, sym("__xa_vec_lit")):
-        return (vec(*args), genv)
-    elif al_equal(__xar_case_k, sym("__xae_b_vec")) or al_equal(__xar_case_k, sym("__xae_b_vecp")) or al_equal(__xar_case_k, sym("__xae_b_vec-len")) or al_equal(__xar_case_k, sym("__xae_b_vec-ref")) or al_equal(__xar_case_k, sym("__xae_b_vec-set")) or al_equal(__xar_case_k, sym("__xae_b_plain-vec-p")) or al_equal(__xar_case_k, sym("__xae_b_raw-f64-struct-p")) or al_equal(__xar_case_k, sym("__xae_b_raw-i64-struct-p")) or al_equal(__xar_case_k, sym("__xae_b_eq")) or al_equal(__xar_case_k, sym("__xae_b_fx=")) or al_equal(__xar_case_k, sym("__xae_b_fx>=")) or al_equal(__xar_case_k, sym("__xae_b_fx<")) or al_equal(__xar_case_k, sym("__xae_b_fx-")) or al_equal(__xar_case_k, sym("__xae_b_fx+")) or al_equal(__xar_case_k, sym("__xae_b_>=")) or al_equal(__xar_case_k, sym("__xae_b_<")) or al_equal(__xar_case_k, sym("__xae_b_numberp")):
-        return xae_eval_internal_builtin_d(hd, args, lenv, genv, d)
-    elif al_equal(__xar_case_k, sym("fxshl")) or al_equal(__xar_case_k, sym("fxshr")):
-        return xae_eval_literal_shift_d(hd, args, lenv, genv, d)
+    elif al_equal(__xar_case_k, sym("cons")):
+        return xae_hot_binary(hd(args, lenv, genv, d), a(b, ng2), (cons(a, b), ng2))
+    elif al_equal(__xar_case_k, sym("car")):
+        return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_car(a, "car"))
+    elif al_equal(__xar_case_k, sym("cdr")):
+        return xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_cdr(a, "cdr"))
     else:
-        return xae_eval_call_slow(hd, args, lenv, genv, d)
+        code = al_map_get_or(al_at(genv, 19), hd, 0)
+        if al_num_eq(code, 0):
+            return xae_eval_call_slow(hd, args, lenv, genv, d)
+        else:
+            return xae_eval_special_code_d(code, hd, args, lenv, genv, d)
 
 # Short-circuiting logical conjunction threading unboxed depth `d` and preserving tail position on the final form.
 # !caps: (!io !fs !net !exec !actors !jit !try)
@@ -1732,13 +1746,18 @@ def xae_eval_thread_steps_d(steps, val, lenv, genv, d: int):
         nv, ng1 = xae_eval_nt_d(xae_thread_build_step(head(steps), val), lenv, genv, d)
         return xae_eval_thread_steps_d(tail(steps), nv, lenv, ng1, d)
 
-# Core tail-position expression evaluator threading unboxed depth `d` without per-subexpression genv copies.
+# Core tail-position expression evaluator threading unboxed depth `d` with inline 2-frame lexical hit fast path.
 # local
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_raw_d(expr, lenv, genv, d: int):
     if symbolp(expr):
-        v = xae_env_lookup(expr, lenv, genv)
-        return ((xae_chk_not_trait_value(expr, v) if al_truthy(functionp(v)) else v), genv)
+        if (pairp(lenv) and al_eq(head(head(lenv)), expr)):
+            return (tail(head(lenv)), genv)
+        elif (pairp(lenv) and pairp(tail(lenv)) and al_eq(head(head(tail(lenv))), expr)):
+            return (tail(head(tail(lenv))), genv)
+        else:
+            v = xae_env_lookup(expr, lenv, genv)
+            return ((xae_chk_not_trait_value(expr, v) if al_truthy(functionp(v)) else v), genv)
     elif (not pairp(expr)):
         return (expr, genv)
     else:

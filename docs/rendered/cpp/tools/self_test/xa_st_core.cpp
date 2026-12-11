@@ -270,8 +270,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -389,7 +388,12 @@ template <typename X, typename C> inline bool al_member(const X& x, const C& xs)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -1596,6 +1600,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     "xa_air_rt_w1_sys_gc_b",
     "xa_air_rt_w1_sys_io",
     "xa_air_rt_w1_fd",
+    "xa_air_rt_w1_r5",
     "xa_air_rt_w1_uring",
     "xa_air_rt_w2_sb",
     "xa_air_rt_w2_sb_iso",
@@ -1617,6 +1622,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     "xa_air_opt_ipa",
     "xa_air_opt_ipa_ret",
     "xa_air_opt_airl_a",
+    "xa_air_opt_airl_a2",
     "xa_air_opt_licm",
     "xa_air_opt_loop",
     "xa_air_opt_loop_vec",
@@ -1634,15 +1640,18 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     "xa_be_x64",
     "xa_be_x64_isel_a",
     "xa_be_x64_isel_b",
+    "xa_be_x64_isel_c",
     "xa_be_x64_term",
     "xa_be_x64_peep",
     "xa_be_x64_opts_a",
     "xa_be_x64_opts_b",
     "xa_be_x64_api",
+    "xa_be_x64_api_b",
     "xa_be_x64_selftest_a",
     "xa_be_x64_selftest_b",
     "xa_be_x64_leaf",
     "xa_be_x64_media_leaf",
+    "xa_be_x64_r5_leaf",
     "xa_be_a64",
     "xa_be_a64_asm_a",
     "xa_be_a64_asm_b",
@@ -1657,20 +1666,24 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     "xa_be_a64_prog_a",
     "xa_be_a64_prog_b",
     "xa_be_a64_media_leaf",
+    "xa_be_a64_r5_leaf",
     "xa_be_a64_selftest_a",
     "xa_be_a64_selftest_b",
     "xa_be_wasm",
     "xa_be_wasm_isel",
+    "xa_be_wasm_isel_b",
     "xa_be_wasm_vec",
     "xa_be_wasm_diet",
     "xa_be_wasm_cfg",
     "xa_be_wasm_media_leaf",
+    "xa_be_wasm_r5_leaf",
     "xa_comp_mac",
     "xa_comp_mac_struct",
     "xa_comp_newtype",
     "xa_comp_mac_match",
     "xa_comp_mpat",
     "xa_comp_mac_expand",
+    "xa_comp_mac_expand_b",
     "xa_comp_mac_hygiene",
     "xa_comp_mac_module",
     "xa_comp_traits",

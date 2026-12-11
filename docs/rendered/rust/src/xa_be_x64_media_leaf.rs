@@ -983,7 +983,7 @@ pub fn xa_x64_r4_media_leaf_ir(fname: Val) -> Val {
     } else if (fname == "rt_r4_resample_v16_hw") {
         xa_r4x_resample_v16_ir()
     } else {
-        None
+        xa_x64_r5_media_leaf_ir(fname)
     }
 }
 

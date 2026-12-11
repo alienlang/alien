@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 180 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 182 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -570,8 +570,12 @@ using XaaeMemMap = std::unordered_map<int64_t, AlVal>;
 /// String-keyed metadata table (blocks, functions, data labels, SSA valtypes, CLI config).
 using XaaeStrMap = std::unordered_map<std::string, AlVal>;
 
-/// Runtime SSA environment mapping string var names and symbol MV-count tags to values.
-using XaaeEnvMap = std::unordered_map<AlVal, AlVal>;
+/// Heterogeneous host map used for user-level AIR map values.
+using XaaeAnyMap = std::unordered_map<AlVal, AlVal>;
+
+/// Runtime SSA environment: dense `vec` when `nregs <= 48` (slot 0 = MV map, slot 1 = slot-map, slots `2..n-1` = values),
+/// or string-keyed `(map any any)` when `nregs > 48` (O(1) init and updates with zero dead-block precompilation).
+using XaaeEnvMap = AlVal;
 
 /// Stack of active arena frames pairing `(gen-id . owner-frame-id)`.
 using XaaeArenaStack = std::vector<std::pair<int64_t, int64_t>>;
@@ -602,15 +606,15 @@ using XaaeStResult = std::tuple<std::string, bool, std::string, std::string>;
 /// List of recorded self-test case outcomes.
 using XaaeStList = std::vector<XaaeStResult>;
 
-[[nodiscard]] XaaeEnvMap xaire_map_from_reified(XaaePairList<AlVal, AlVal> ps, XaaeEnvMap m);
+[[nodiscard]] XaaeAnyMap xaire_map_from_reified(XaaePairList<AlVal, AlVal> ps, XaaeAnyMap m);
 [[nodiscard]] AlVal xaire_mkv_tag(auto x);
 [[nodiscard]] bool xaire_mkv_p(auto v);
 [[nodiscard]] AlVal xaire_nanreg_key();
 [[nodiscard]] bool xaire_nanreg_key_p(auto k);
-[[nodiscard]] XaaeAnyList xaire_map_nanreg(XaaeEnvMap m);
+[[nodiscard]] XaaeAnyList xaire_map_nanreg(XaaeAnyMap m);
 [[nodiscard]] XaaeAnyList xaire_entries_orig_keys(XaaePairList<AlVal, AlVal> es, XaaeAnyList acc);
-[[nodiscard]] XaaeEnvMap xaire_plain_from_entries(XaaePairList<AlVal, AlVal> es, XaaeEnvMap acc);
-[[nodiscard]] XaaePairList<AlVal, AlVal> xaire_map_plain_pairs(XaaeEnvMap m);
+[[nodiscard]] XaaeAnyMap xaire_plain_from_entries(XaaePairList<AlVal, AlVal> es, XaaeAnyMap acc);
+[[nodiscard]] XaaePairList<AlVal, AlVal> xaire_map_plain_pairs(XaaeAnyMap m);
 [[nodiscard]] XaaePairList<AlVal, AlVal> xaire_entries_plain_pairs(XaaePairList<AlVal, AlVal> es, XaaePairList<AlVal, AlVal> acc);
 [[nodiscard]] std::tuple<AlVal, AlVal> xaire_evac_finish(AlVal val, XaaeAnyList stk, XaaeGenSet dead_gens, int64_t outer_gen, XaaeAnyList evst);
 [[nodiscard]] std::tuple<AlVal, AlVal> xaire_evac_push(AlVal v, XaaeAnyList stk, XaaeGenSet dead_gens, int64_t outer_gen, XaaeAnyList evst);
@@ -2510,7 +2514,7 @@ template <typename Kt = AlVal, typename Vt = AlVal>
 
 /// Host map of reified (key . value) entries; a key containing NaN gets its own entry with its value kept in the map's
 /// registry (as xaire-map-put-key does), so displaying the reified map still shows it.
-[[nodiscard]] XaaeEnvMap xaire_map_from_reified(XaaePairList<AlVal, AlVal> ps, XaaeEnvMap m) {
+[[nodiscard]] XaaeAnyMap xaire_map_from_reified(XaaePairList<AlVal, AlVal> ps, XaaeAnyMap m) {
   if (al_is_null(ps)) {
     return m;
   } else {
@@ -2615,7 +2619,7 @@ template <typename Kt = AlVal, typename Vt = AlVal>
 }
 
 /// The NaN-key entry boxes #(tag original-key value canonical-key) of a host map (nil when it has none).
-[[nodiscard]] XaaeAnyList xaire_map_nanreg(XaaeEnvMap m) {
+[[nodiscard]] XaaeAnyList xaire_map_nanreg(XaaeAnyMap m) {
   return al_narrow<std::vector<AlVal>>(al_map_get_or(m, xaire_nanreg_key(), nullptr));
 }
 
@@ -2623,7 +2627,7 @@ template <typename Kt = AlVal, typename Vt = AlVal>
 /// the value boxed together with the original key object, so map-keys returns what the program put. A key containing
 /// NaN never equals itself, so (exactly as natively) each such put adds an entry that no get/has/del can find; its host
 /// entry only orders it among the keys, and its data lives in the map's registry, matched back by xaire-map-entries.
-[[nodiscard]] XaaeEnvMap xaire_map_put_key(XaaeEnvMap m, auto k, auto v, XaaeMemMap mem) {
+[[nodiscard]] XaaeAnyMap xaire_map_put_key(XaaeAnyMap m, auto k, auto v, XaaeMemMap mem) {
   const auto ck = xaire_map_key(k, mem);
   if (!(al_equal(ck, ck))) {
     return al_put(al_put(m, ck, xaire_mkv_tag), xaire_nanreg_key(), al_cons(std::vector<AlVal>{xaire_mkv_tag, k, v, ck}, xaire_map_nanreg(m)));
@@ -2635,12 +2639,12 @@ template <typename Kt = AlVal, typename Vt = AlVal>
 }
 
 /// Look up KEY with structural key semantics, unboxing canonical-key entries (nil when absent).
-[[nodiscard]] AlVal xaire_map_get_key(XaaeEnvMap m, auto k, XaaeMemMap mem) {
+[[nodiscard]] AlVal xaire_map_get_key(XaaeAnyMap m, auto k, XaaeMemMap mem) {
   return xaire_mkv_val(al_get(m, xaire_map_key(k, mem)));
 }
 
 /// Number of program entries of a host map (the NaN-key registry is not one).
-[[nodiscard]] int64_t xaire_map_count(XaaeEnvMap m) {
+[[nodiscard]] int64_t xaire_map_count(XaaeAnyMap m) {
   if (al_has(m, xaire_nanreg_key())) {
     return (al_len(m) - int64_t{1});
   } else {
@@ -2649,7 +2653,7 @@ template <typename Kt = AlVal, typename Vt = AlVal>
 }
 
 /// Merge two host maps like map-merge: NaN-key entries never collide, so both registries survive.
-[[nodiscard]] XaaeEnvMap xaire_map_merge(XaaeEnvMap a, XaaeEnvMap b) {
+[[nodiscard]] XaaeAnyMap xaire_map_merge(XaaeAnyMap a, XaaeAnyMap b) {
   const auto ra = xaire_map_nanreg(a);
   const auto rb = xaire_map_nanreg(b);
   const auto m = map_merge(a, b);
@@ -2736,7 +2740,7 @@ template <typename Kt = AlVal, typename Vt = AlVal>
 
 /// (host-key . stored-value) entries of a host map in its (canonical, native-matching) key order, without the registry;
 /// each NaN key takes one matching registry box (entries with equal-up-to-NaN keys are indistinguishable natively).
-[[nodiscard]] XaaePairList<AlVal, AlVal> xaire_map_entries_loop(XaaeAnyList ks, XaaeEnvMap m, XaaeAnyList reg, XaaePairList<AlVal, AlVal> acc) {
+[[nodiscard]] XaaePairList<AlVal, AlVal> xaire_map_entries_loop(XaaeAnyList ks, XaaeAnyMap m, XaaeAnyList reg, XaaePairList<AlVal, AlVal> acc) {
   if (al_list_empty(ks)) {
     return al_reverse(acc);
   } else if (xaire_nanreg_key_p(al_head(ks))) {
@@ -2755,12 +2759,12 @@ template <typename Kt = AlVal, typename Vt = AlVal>
 }
 
 /// All program entries of a host map as (host-key . stored-value), in key order.
-[[nodiscard]] XaaePairList<AlVal, AlVal> xaire_map_entries(XaaeEnvMap m) {
+[[nodiscard]] XaaePairList<AlVal, AlVal> xaire_map_entries(XaaeAnyMap m) {
   return xaire_map_entries_loop(al_map_keys(m), m, xaire_map_nanreg(m), nullptr);
 }
 
 /// Original key objects of a host map in its (canonical, native-matching) key order.
-[[nodiscard]] XaaeAnyList xaire_map_orig_keys(XaaeEnvMap m) {
+[[nodiscard]] XaaeAnyList xaire_map_orig_keys(XaaeAnyMap m) {
   return xaire_entries_orig_keys(xaire_map_entries(m), {});
 }
 
@@ -2777,7 +2781,7 @@ template <typename Kt = AlVal, typename Vt = AlVal>
 }
 
 /// True when any stored value of the map is a canonical-key entry box.
-[[nodiscard]] bool xaire_map_has_mkv_p(XaaeAnyList ks, XaaeEnvMap m) {
+[[nodiscard]] bool xaire_map_has_mkv_p(XaaeAnyList ks, XaaeAnyMap m) {
   if (al_list_empty(ks)) {
     return false;
   } else if (xaire_mkv_p(al_get(m, al_head(ks)))) {
@@ -2789,7 +2793,7 @@ template <typename Kt = AlVal, typename Vt = AlVal>
 
 /// Rebuild a host map with canonical-key entry boxes replaced by their values and no registry (for printing, equality
 /// and reification, where the canonical key prints and compares exactly like the original object).
-[[nodiscard]] XaaeEnvMap xaire_map_plain(XaaeEnvMap m) {
+[[nodiscard]] XaaeAnyMap xaire_map_plain(XaaeAnyMap m) {
   if ((!(al_has(m, xaire_nanreg_key()))) && (!(xaire_map_has_mkv_p(al_map_keys(m), m)))) {
     return m;
   } else {
@@ -2798,7 +2802,7 @@ template <typename Kt = AlVal, typename Vt = AlVal>
 }
 
 /// Host map of (host-key -> program-value) from entries (a NaN key is re-added as its own entry, as natively).
-[[nodiscard]] XaaeEnvMap xaire_plain_from_entries(XaaePairList<AlVal, AlVal> es, XaaeEnvMap acc) {
+[[nodiscard]] XaaeAnyMap xaire_plain_from_entries(XaaePairList<AlVal, AlVal> es, XaaeAnyMap acc) {
   if (al_is_null(es)) {
     return acc;
   } else {
@@ -2810,7 +2814,7 @@ template <typename Kt = AlVal, typename Vt = AlVal>
 }
 
 /// (canonical-key . program-value) pairs of a host map in key order, unboxing canonical-key entries.
-[[nodiscard]] XaaePairList<AlVal, AlVal> xaire_map_plain_pairs(XaaeEnvMap m) {
+[[nodiscard]] XaaePairList<AlVal, AlVal> xaire_map_plain_pairs(XaaeAnyMap m) {
   return xaire_entries_plain_pairs(xaire_map_entries(m), nullptr);
 }
 
@@ -4135,6 +4139,25 @@ template <typename Kt = AlVal, typename Vt = AlVal>
   }
 }
 
+/// Marks an unbound SSA slot without confusing it with a bound AIR nil value.
+[[nodiscard]] AlVal xaire_missing_operand() {
+  return nullptr;
+}
+
+/// Looks up an SSA variable by name in the register-file vector via its slot-map at index 1.
+[[nodiscard]] AlVal xaire_env_get_by_name(XaaeEnvMap env, std::string nm) {
+  if (al_is_vec(env)) {
+    const auto sl = al_map_get_or(al_at_c<1>(env), nm, int64_t{-1});
+    if (sl >= int64_t{2}) {
+      return al_at(env, sl);
+    } else {
+      return xaire_missing_operand;
+    }
+  } else {
+    return al_map_get_or(env, nm, xaire_missing_operand);
+  }
+}
+
 /// Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of, len-lin, shape) under --check-facts.
 [[nodiscard]] std::tuple<AlVal, AlVal> xaire_check_fact(AlVal v, AlVal fact, XaaeEnvMap env, XaaeGenSet dead_gens, XaaeMemMap mem, std::string ctx) {
   const auto [ok0, dv] = xaire_deref(v, dead_gens);
@@ -4214,11 +4237,11 @@ template <typename Kt = AlVal, typename Vt = AlVal>
     } else if (al_equal(hd, "len-of")) {
       const auto tname = al_nth(int64_t{1}, fact);
       const auto nv = xaire_unwrap_strict_int(dv);
-      const auto th = al_has(env, tname);
-      if (!al_truthy(th)) {
+      const auto tv = xaire_env_get_by_name(env, tname);
+      if (al_eq(tv, xaire_missing_operand)) {
         return std::make_tuple(nullptr, al_list(al_sym("fact-fail"), al_cat(ctx, ": len-of target not in scope: ", tname)));
       } else {
-        const auto [ok, tlen] = xaire_val_len(al_get(env, tname), dead_gens, mem);
+        const auto [ok, tlen] = xaire_val_len(tv, dead_gens, mem);
         if (al_is_null(ok)) {
           return std::make_tuple(nullptr, tlen);
         } else if (al_is_int(nv) && al_is_int(tlen) && (nv == tlen)) {
@@ -4248,10 +4271,11 @@ template <typename Kt = AlVal, typename Vt = AlVal>
     return std::make_tuple(true, acc);
   } else {
     const auto pn = al_str(al_nth(int64_t{1}, al_head(ts)));
-    if (!(al_has(env, pn))) {
+    const auto pv = xaire_env_get_by_name(env, pn);
+    if (al_eq(pv, xaire_missing_operand)) {
       return std::make_tuple(nullptr, al_list(al_sym("fact-fail"), al_cat(ctx, ": len-lin peer not in scope: ", pn)));
     } else {
-      const auto [ok, l] = xaire_val_len(al_get(env, pn), dead_gens, mem);
+      const auto [ok, l] = xaire_val_len(pv, dead_gens, mem);
       if (al_is_null(ok)) {
         return std::make_tuple(nullptr, l);
       } else if (!al_is_int(l)) {

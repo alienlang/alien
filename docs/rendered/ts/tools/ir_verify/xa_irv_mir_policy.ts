@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -66,7 +65,7 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`). */
-export function xavRtStrictUnprivP(rtTbls: readonly unknown[]): boolean {
+export function xavRtStrictUnprivP(rtTbls: unknown): boolean {
   return al_bool((!(xavRtTbl(rtTbls, 6n, null) === null)));
 }
 
@@ -81,7 +80,7 @@ export function xavMakeRtTablesImage(): readonly unknown[] {
 }
 
 /** Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7). */
-export function xavRtImageFpxP(rtTbls: readonly unknown[]): boolean {
+export function xavRtImageFpxP(rtTbls: unknown): boolean {
   return al_bool((!(xavRtTbl(rtTbls, 7n, null) === null)));
 }
 
@@ -670,7 +669,19 @@ function xavAmirRtCoreAllowP(lbl: string): boolean {
       {
         return (
           al_equal(lbl, "rt_w1d_in_nursery") ||
-          (al_equal(lbl, "rt_w1d_vec_writable") || al_equal(lbl, "rt_w1d_strbuf_writable"))
+          (
+            al_equal(lbl, "rt_w1d_vec_writable") ||
+            (
+              al_equal(lbl, "rt_w1d_strbuf_writable") ||
+              (
+                al_equal(lbl, "rt_w1d_hash_seed") ||
+                (
+                  al_equal(lbl, "rt_w1d_u64_to_val") ||
+                  (al_equal(lbl, "rt_w1d_i64_to_val") || al_equal(lbl, "rt_w1d_val_to_low_u64"))
+                )
+              )
+            )
+          )
         );
       }
       default:
@@ -958,14 +969,17 @@ function xavAmirRtInternalErrP(lbl: string): boolean {
 
 /**
  * Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
- * Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers matched by `xav-trap-label-p`.
+ * Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers and `pal_`/`lib_` sub-prefixes.
  */
 // local
 function xavAmirRtCallableFastP(lbl: string): boolean {
   if (al_truthy(xavAmirRtInternalErrP(lbl))) {
     return null;
   } else if (al_truthy(stringEqAt(lbl, 0n, "rt_b_"))) {
-    return true;
+    return (
+      al_bool((!(al_truthy(stringEqAt(lbl, 5n, "pal_"))))) &&
+      al_bool((!(al_truthy(stringEqAt(lbl, 5n, "lib_")))))
+    );
   } else if (al_truthy(xavTrapLabelP(lbl))) {
     return true;
   } else if (al_truthy(stringEqAt(lbl, 0n, "rt_err_"))) {
@@ -973,7 +987,10 @@ function xavAmirRtCallableFastP(lbl: string): boolean {
   } else if (al_truthy(stringEqAt(lbl, 0n, "rt_prim_"))) {
     return true;
   } else if (al_truthy(stringEqAt(lbl, 0n, "rt_fbip_"))) {
-    return true;
+    return (
+      al_bool((!(al_truthy(stringEqAt(lbl, 8n, "pal_"))))) &&
+      al_bool((!(al_truthy(stringEqAt(lbl, 8n, "lib_")))))
+    );
   } else if (al_truthy(stringEqAt(lbl, 0n, "rt_ffi_"))) {
     return xavAmirRtFfiAllowP(lbl);
   } else if (al_truthy(stringEqAt(lbl, 0n, "rt_acr_"))) {
@@ -1052,13 +1069,19 @@ function xavAmirEffectfulBuiltinSuffixP(suf: string): boolean {
       }
       case 108n:
       {
-        return al_or(stringEqAt(suf, 0n, "link"), () => stringEqAt(suf, 0n, "load"));
+        return al_or(
+          stringEqAt(suf, 0n, "link"),
+          () => al_or(stringEqAt(suf, 0n, "load"), () => stringEqAt(suf, 0n, "lib_"))
+        );
       }
       case 109n:
       {
         return al_or(
           stringEqAt(suf, 0n, "mmap_"),
-          () => al_or(stringEqAt(suf, 0n, "monitor"), () => stringEqAt(suf, 0n, "monotonic_"))
+          () => al_or(
+            stringEqAt(suf, 0n, "monitor"),
+            () => al_or(stringEqAt(suf, 0n, "monotonic_"), () => stringEqAt(suf, 0n, "make_pid"))
+          )
         );
       }
       case 110n:
@@ -1075,7 +1098,10 @@ function xavAmirEffectfulBuiltinSuffixP(suf: string): boolean {
               stringEqAt(suf, 0n, "pid_alive"),
               () => al_or(
                 stringEqAt(suf, 0n, "par_run"),
-                () => al_or(stringEqAt(suf, 0n, "pmap"), () => stringEqAt(suf, 0n, "pfold"))
+                () => al_or(
+                  stringEqAt(suf, 0n, "pmap"),
+                  () => al_or(stringEqAt(suf, 0n, "pfold"), () => stringEqAt(suf, 0n, "pal_"))
+                )
               )
             )
           )
@@ -1095,7 +1121,10 @@ function xavAmirEffectfulBuiltinSuffixP(suf: string): boolean {
               stringEqAt(suf, 0n, "spawn"),
               () => al_or(
                 stringEqAt(suf, 0n, "send"),
-                () => al_or(stringEqAt(suf, 0n, "self"), () => stringEqAt(suf, 0n, "sleep"))
+                () => al_or(
+                  stringEqAt(suf, 0n, "self"),
+                  () => al_or(stringEqAt(suf, 0n, "sleep"), () => stringEqAt(suf, 0n, "secret_slot_random"))
+                )
               )
             )
           )
@@ -1429,6 +1458,7 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_sha384") ||
         al_equal(nm, "rt_b_bytes_sha1") ||
         al_equal(nm, "rt_b_bytes_hmac_sha256_init") ||
+        al_equal(nm, "rt_b_bytes_sha256_midstate") ||
         al_equal(nm, "rt_b_bytes_keccak_f1600_4x"))) {
         return 1n;
       } else if ((al_equal(nm, "rt_b_bytes_u32_at") ||
@@ -1483,7 +1513,7 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_keccak_sponge") ||
         al_equal(nm, "rt_b_bytes_keccak_xof4x"))) {
         return 4n;
-      } else if (al_equal(nm, "rt_b_bytes_blake2b_param")) {
+      } else if ((al_equal(nm, "rt_b_bytes_blake2b_param") || al_equal(nm, "rt_b_bytes_sha256_from_midstate"))) {
         return 5n;
       } else {
         return -1n;
@@ -1702,7 +1732,10 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         return 0n;
       } else if (al_equal(nm, "rt_b_monotonic_ns")) {
         return 0n;
-      } else if ((al_equal(nm, "rt_b_map_put") || al_equal(nm, "rt_b_map_fold"))) {
+      } else if ((al_equal(nm, "rt_b_map_put") ||
+        al_equal(nm, "rt_b_map_fold") ||
+        al_equal(nm, "rt_b_map_get_id_sub") ||
+        al_equal(nm, "rt_b_map_get_str_sub"))) {
         return 3n;
       } else if ((al_equal(nm, "rt_b_mapp") ||
         al_equal(nm, "rt_b_map_len") ||
@@ -1801,9 +1834,13 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
       } else if ((al_equal(nm, "rt_b_secret_slot_aead_seal_into") ||
         al_equal(nm, "rt_b_secret_slot_aead_open_into"))) {
         return 6n;
-      } else if ((al_equal(nm, "rt_b_secret_slot_aead_seal") || al_equal(nm, "rt_b_secret_slot_aead_open"))) {
+      } else if ((al_equal(nm, "rt_b_secret_slot_aead_seal") ||
+        al_equal(nm, "rt_b_secret_slot_aead_open") ||
+        al_equal(nm, "rt_b_secret_slot_tls13_seal"))) {
         return 5n;
-      } else if ((al_equal(nm, "rt_b_sys_fd_write_bytes") || al_equal(nm, "rt_b_secret_slot_hkdf_expand"))) {
+      } else if ((al_equal(nm, "rt_b_sys_fd_write_bytes") ||
+        al_equal(nm, "rt_b_secret_slot_hkdf_expand") ||
+        al_equal(nm, "rt_b_secret_slot_tls13_open"))) {
         return 4n;
       } else if (al_equal(nm, "rt_b_strbuf_push_slice")) {
         return 4n;
@@ -1876,6 +1913,33 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
     {
       if (al_equal(nm, "rt_b_uring_probe")) {
         return 0n;
+      } else if ((al_equal(nm, "rt_b_u64") ||
+        al_equal(nm, "rt_b_u64_to_i64") ||
+        al_equal(nm, "rt_b_u64_not") ||
+        al_equal(nm, "rt_b_u64_bswap"))) {
+        return 1n;
+      } else if ((al_equal(nm, "rt_b_u64_add") ||
+        al_equal(nm, "rt_b_u64_sub") ||
+        al_equal(nm, "rt_b_u64_mul") ||
+        al_equal(nm, "rt_b_u64_mulhi") ||
+        al_equal(nm, "rt_b_u64_div") ||
+        al_equal(nm, "rt_b_u64_rem") ||
+        al_equal(nm, "rt_b_u64_add_carry") ||
+        al_equal(nm, "rt_b_u64_sub_borrow") ||
+        al_equal(nm, "rt_b_u64_and") ||
+        al_equal(nm, "rt_b_u64_or") ||
+        al_equal(nm, "rt_b_u64_xor") ||
+        al_equal(nm, "rt_b_u64_shl") ||
+        al_equal(nm, "rt_b_u64_shr") ||
+        al_equal(nm, "rt_b_u64_sar") ||
+        al_equal(nm, "rt_b_u64_rotl") ||
+        al_equal(nm, "rt_b_u64_rotr") ||
+        al_equal(nm, "rt_b_u64_eq") ||
+        al_equal(nm, "rt_b_u64_lt") ||
+        al_equal(nm, "rt_b_u64_le") ||
+        al_equal(nm, "rt_b_u64_gt") ||
+        al_equal(nm, "rt_b_u64_ge"))) {
+        return 2n;
       } else if ((al_equal(nm, "rt_b_uring_open") || al_equal(nm, "rt_b_uring_close"))) {
         return 1n;
       } else if ((al_equal(nm, "rt_b_uring_batch_pwrite_sync") ||
@@ -2371,6 +2435,10 @@ function xavAmirRtArity(tgt: string): bigint {
     al_equal(tgt, "rt_w1d_in_nursery") ||
     al_equal(tgt, "rt_w1d_vec_writable") ||
     al_equal(tgt, "rt_w1d_strbuf_writable") ||
+    al_equal(tgt, "rt_w1d_hash_seed") ||
+    al_equal(tgt, "rt_w1d_u64_to_val") ||
+    al_equal(tgt, "rt_w1d_i64_to_val") ||
+    al_equal(tgt, "rt_w1d_val_to_low_u64") ||
     al_equal(tgt, "rt_f64_unbox") ||
     al_equal(tgt, "rt_i64_to_val") ||
     al_equal(tgt, "rt_u64_to_val") ||
@@ -2463,7 +2531,7 @@ function xavAmirStagedCntPosP(st: XaiAmirSt, r: bigint): boolean {
  * rsp/rbp/r12/r13 (53199, fail closed).
  */
 // local
-function xavAmirUserCalleeMask(tgt: unknown, rtTbls: readonly unknown[]): bigint {
+function xavAmirUserCalleeMask(tgt: unknown, rtTbls: unknown): bigint {
   const amap = xavRtTbl(rtTbls, 7n, null);
   if (((!(amap === null)) && amap.has(tgt))) {
     return (amap.get(tgt) ?? null);
@@ -2598,6 +2666,7 @@ export function xavAmirVecScratchErr(st: XaiAmirSt, sz: bigint, tgt: string, fnN
 // local
 function xavAmirRtValArgN(tgt: string): bigint {
   if ((al_equal(tgt, "rt_err_i64_val") ||
+    al_equal(tgt, "rt_w1d_val_to_low_u64") ||
     al_equal(tgt, "rt_neg") ||
     al_equal(tgt, "rt_f64_unbox") ||
     al_equal(tgt, "rt_val_to_i64") ||
@@ -2682,6 +2751,7 @@ function xavAmirRtValArgN(tgt: string): bigint {
       case 105n:
       {
         if ((al_equal(tgt, "rt_b_int") ||
+          al_equal(tgt, "rt_b_i64_bit_raw") ||
           al_equal(tgt, "rt_b_i64_vecp") ||
           al_equal(tgt, "rt_b_i64_vec_len") ||
           al_equal(tgt, "rt_b_i32_vecp") ||
@@ -2710,6 +2780,10 @@ function xavAmirRtValArgN(tgt: string): bigint {
           return 1n;
         } else if ((al_equal(tgt, "rt_b_map_get") ||
           al_equal(tgt, "rt_b_map_has") ||
+          al_equal(tgt, "rt_b_map_get_raw") ||
+          al_equal(tgt, "rt_b_map_has_raw") ||
+          al_equal(tgt, "rt_b_map_get_sym_raw") ||
+          al_equal(tgt, "rt_b_map_has_sym_raw") ||
           al_equal(tgt, "rt_b_map_del") ||
           al_equal(tgt, "rt_b_map_merge") ||
           al_equal(tgt, "rt_b_member"))) {
@@ -2787,8 +2861,35 @@ function xavAmirRtValArgN(tgt: string): bigint {
       }
       case 117n:
       {
-        if ((al_equal(tgt, "rt_b_u8_vecp") || al_equal(tgt, "rt_b_u8_vec_len"))) {
+        if ((al_equal(tgt, "rt_b_u8_vecp") ||
+          al_equal(tgt, "rt_b_u8_vec_len") ||
+          al_equal(tgt, "rt_b_u64") ||
+          al_equal(tgt, "rt_b_u64_to_i64") ||
+          al_equal(tgt, "rt_b_u64_not") ||
+          al_equal(tgt, "rt_b_u64_bswap"))) {
           return 1n;
+        } else if ((al_equal(tgt, "rt_b_u64_add") ||
+          al_equal(tgt, "rt_b_u64_sub") ||
+          al_equal(tgt, "rt_b_u64_mul") ||
+          al_equal(tgt, "rt_b_u64_mulhi") ||
+          al_equal(tgt, "rt_b_u64_div") ||
+          al_equal(tgt, "rt_b_u64_rem") ||
+          al_equal(tgt, "rt_b_u64_add_carry") ||
+          al_equal(tgt, "rt_b_u64_sub_borrow") ||
+          al_equal(tgt, "rt_b_u64_and") ||
+          al_equal(tgt, "rt_b_u64_or") ||
+          al_equal(tgt, "rt_b_u64_xor") ||
+          al_equal(tgt, "rt_b_u64_shl") ||
+          al_equal(tgt, "rt_b_u64_shr") ||
+          al_equal(tgt, "rt_b_u64_sar") ||
+          al_equal(tgt, "rt_b_u64_rotl") ||
+          al_equal(tgt, "rt_b_u64_rotr") ||
+          al_equal(tgt, "rt_b_u64_eq") ||
+          al_equal(tgt, "rt_b_u64_lt") ||
+          al_equal(tgt, "rt_b_u64_le") ||
+          al_equal(tgt, "rt_b_u64_gt") ||
+          al_equal(tgt, "rt_b_u64_ge"))) {
+          return 2n;
         } else {
           return 0n;
         }
@@ -2836,7 +2937,7 @@ function xavAmirRtValArgErr(tgt: string, vk: bigint, fnName: string, idx: bigint
  * frame-pointer, call-clobbered-dead and raw-in-val-arg rules (with audited exceptions for `rt_alloc_clo`,
  * `rt_tail_guard`, `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers).
  */
-export function xavAmirCallProvErr(op: bigint, tgt: unknown, st: XaiAmirSt, rtTbls: readonly unknown[], fnName: string, idx: bigint): string {
+export function xavAmirCallProvErr(op: bigint, tgt: unknown, st: XaiAmirSt, rtTbls: unknown, fnName: string, idx: bigint): string {
   const fpm = al_at(st, 10n);
   const dm = xavCdDead(al_at(st, 13n));
   const clean = (al_truthy(xavFpmBareP(fpm)) ? al_bool((dm === 0n)) : null);
@@ -3279,7 +3380,7 @@ export function xavAmirClobDeadErr(ins: readonly unknown[], mkind: bigint, base:
  * and rt_b_funcall dispatchers, otherwise rax/r10 plus the closure arity proven by a `(2 r clo 12) (10 r K)` check, all
  * six SysV arguments when unproven) must not be a call-clobbered dead register (r11 itself is checked as an argument).
  */
-export function xavAmirTgClobErr(st: XaiAmirSt, imap: XaiInstVec, rtTbls: readonly unknown[], fnName: string, idx: bigint): string {
+export function xavAmirTgClobErr(st: XaiAmirSt, imap: XaiInstVec, rtTbls: unknown, fnName: string, idx: bigint): string {
   const c0 = xavCdDead(al_at(st, 13n));
   if ((c0 === 0n)) {
     return "";
@@ -4738,7 +4839,7 @@ export function xavAmirMarkCloEdges(edges: XaiEdgeList, gi: unknown, acc: XaiEdg
  * another unit is verified there, against the same rule for its own callers.
  */
 // local
-function xavAmirEnvReaderP(lbl: unknown, rtTbls: readonly unknown[]): boolean {
+function xavAmirEnvReaderP(lbl: unknown, rtTbls: unknown): boolean {
   const amap = xavRtTbl(rtTbls, 7n, null);
   return (
     stringp(lbl) &&
@@ -4838,7 +4939,7 @@ function xavAmirHalfOkP(st: XaiAmirSt, imap: XaiInstVec, idx: bigint): boolean {
  * while the dump has a reader: fail closed), except a self transfer whose r10 is still its entry closure (EN).
  * Also verifies that `rt_f16_widen_v`'s `half` selector in `rsi` is proven in `{0, 1}`.
  */
-export function xavAmirCfiEnvErr(ins: readonly unknown[], st: XaiAmirSt, imap: XaiInstVec, rtTbls: readonly unknown[], idx: bigint, fnName: string): string {
+export function xavAmirCfiEnvErr(ins: readonly unknown[], st: XaiAmirSt, imap: XaiInstVec, rtTbls: unknown, idx: bigint, fnName: string): string {
   const op = head(ins);
   const tgt = (((op === 7n) || (op === 8n) || (op === 9n)) ? xavI1(ins) : (((op === 5n) || (op === 6n)) ? xavI2(ins) : null));
   const ireg = (((op === 59n) || (op === 60n)) ? xavI1(ins) : (al_equal(tgt, "rt_tail_guard") ? 11n : -1n));
@@ -4946,7 +5047,7 @@ export function xavAmirArityNeed(m: bigint): bigint {
  * define (but in Tier A another unit's export) fail closed.
  */
 // local
-function xavAmirAllocCloErr(st: XaiAmirSt, imap: XaiInstVec, idx: bigint, rtTbls: readonly unknown[]): string {
+function xavAmirAllocCloErr(st: XaiAmirSt, imap: XaiInstVec, idx: bigint, rtTbls: unknown): string {
   if ((!(al_truthy(xavCfiHasP(al_at(st, 14n), 32n, 7n))))) {
     return "";
   } else {

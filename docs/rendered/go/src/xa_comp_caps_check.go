@@ -1239,7 +1239,10 @@ func xaUqFreshRoP(hn any, argc any) any {
 func xaUqRoUpdIdx(hn any, argc any) any {
 	if (alEqual(argc, 8) && alEqual(hn, "f32-vec-dot-batch")) {
 		return 7
-	} else if (alEqual(argc, 8) && alEqual(hn, "u8-vec-byte-op")) {
+	} else if (alEqual(argc, 9) && alEqual(hn, "u8-vec-png-unfilter-row")) {
+		return 2
+	} else if ((alEqual(argc, 8) && alEqual(hn, "u8-vec-byte-op")) ||
+		(alEqual(argc, 6) && alTruthy(xaStrIn(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf")))) {
 		return 1
 	} else if ((alEqual(argc, 8) &&
 			alTruthy(xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16"))) ||
@@ -1251,9 +1254,10 @@ func xaUqRoUpdIdx(hn any, argc any) any {
 				"secret-slot-aead-seal-into",
 				"secret-slot-aead-open-into",
 				"i32-vec-argon2-fill-block",
+				"i64-vec-jpeg-fdct8x8",
 			))) ||
 		(alEqual(argc, 6) && alTruthy(xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4"))) ||
-		(alEqual(argc, 5) && alEqual(hn, "u8-vec-copy"))) {
+		(alEqual(argc, 5) && alTruthy(xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8")))) {
 		return 0
 	} else if (alEqual(argc, 7) && alEqual(hn, "f32-vec-dot-rows")) {
 		return 6
@@ -1310,6 +1314,9 @@ func xaUqRoUpdBorrows(hn any, ro any, targ any, env any) any {
 			"u8-vec-deinterleave",
 			"u8-vec-interleave",
 			"u8-vec-macc-u8",
+			"u8-vec-png-unfilter-row",
+			"i32-vec-vp8l-xform",
+			"i64-vec-jpeg-fdct8x8",
 			"secret-slot-aead-seal-into",
 			"secret-slot-aead-open-into",
 			"i32-vec-argon2-fill-block",

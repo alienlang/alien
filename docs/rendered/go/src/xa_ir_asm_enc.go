@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 248 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 244 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -117,6 +120,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -299,13 +313,13 @@ func xaInstSize(ins any, pos any) any {
 		return 4
 	case 189:
 		return 5
-	case 38:
+	case 38, 143, 245:
 		return alWrap((3 + xaMemTailLen(nth(2, ins), nth(3, ins))))
-	case 40:
+	case 40, 246:
 		return alWrap((3 + xaIdxDispTailLen(nth(2, ins), xaIdxDisp(ins))))
-	case 41, 43, 45, 188, 190:
+	case 41, 43, 45, 188, 190, 248:
 		return alWrap((2 + xaIdxDispTailLen(nth(1, ins), xaIdxDisp(ins))))
-	case 42, 44, 187:
+	case 42, 44, 187, 247:
 		return alWrap((2 + xaIdxDispTailLen(nth(2, ins), xaIdxDisp(ins))))
 	case 196, 197, 210, 211:
 		return xaXidxSize(ins)
@@ -408,8 +422,6 @@ func xaInstSize(ins any, pos any) any {
 		}
 	case 142:
 		return alWrap((6 + xaMemTailLen(nth(1, ins), nth(2, ins))))
-	case 143:
-		return alWrap((3 + xaMemTailLen(nth(2, ins), nth(3, ins))))
 	case 144:
 		return alWrap((func() any { if ((nth(1, ins) >= 8) || (nth(3, ins) >= 8)) { return 3 }; return 2 }() + xaMemTailLen(nth(1, ins), nth(2, ins))))
 	case 145:
@@ -751,11 +763,11 @@ func xaEncInstRawLow(ins any, vaddr any, lbls any, acc any) any {
 	case 37:
 		return xaEncImulrrRaw(nth(1, ins), nth(2, ins), acc)
 	case 38:
-		return xaEncMovzxMemRaw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+		return xaEncMovxRmRaw(182, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 39:
 		return xaEncMemopRaw(0, 136, nth(3, ins), nth(1, ins), nth(2, ins), acc)
 	case 40:
-		return xaEncMovzxIdxDispRaw(nth(1, ins), nth(2, ins), nth(3, ins), xaIdxDisp(ins), acc)
+		return xaEncMovzxIdxDispRaw(182, nth(1, ins), nth(2, ins), nth(3, ins), xaIdxDisp(ins), acc)
 	case 41:
 		return xaEncIdxopDispRaw(0, 136, nth(3, ins), nth(1, ins), nth(2, ins), 0, xaIdxDisp(ins), acc)
 	case 42:
@@ -999,7 +1011,7 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 	case 142:
 		return xaEncMovMi64Raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 143:
-		return xaEncMovsxRm16Raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
+		return xaEncMovxRmRaw(191, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 144:
 		return xaEncMovMr16Raw(nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 145:
@@ -1042,6 +1054,14 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return alCons(xaPk2(243, 170), acc)
 	case 244:
 		return alCons(xaPk3(243, 72, 171), acc)
+	case 245:
+		return xaEncMovxRmRaw(183, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+	case 246:
+		return xaEncMovzxIdxDispRaw(183, nth(1, ins), nth(2, ins), nth(3, ins), xaIdxDisp(ins), acc)
+	case 247:
+		return xaEncIdxopDispRaw(0, 139, nth(1, ins), nth(2, ins), nth(3, ins), 0, xaIdxDisp(ins), acc)
+	case 248:
+		return xaEncIdxopDispRaw(0, 137, nth(3, ins), nth(1, ins), nth(2, ins), 0, xaIdxDisp(ins), acc)
 	case 161:
 		return xaEncVexRrrPpRaw(2, 1, 1, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 162:
@@ -1936,52 +1956,17 @@ func xaEncLockxchgRaw(r any, base any, disp any, acc any) any {
 	return xaEncMemTailRaw(rl, bl, disp, a1)
 }
 
-// Encode 64-bit zero-extending byte memory load (REX.W 0x0F 0xB6 [base+disp]).
-func xaEncMovzxMemRaw(r any, base any, disp any, acc any) any {
-	rex := xaRex(1, xaRegHi(r), 0, xaRegHi(base))
-	rl := xaRegLo(r)
-	bl := xaRegLo(base)
-	hassib := alEqual(bl, 4)
-	if (alEqual(disp, 0) && (!(alEqual(bl, 5)))) {
-		return xaEncMz0Raw(rex, xaModrm(0, rl, bl), hassib, acc)
-	} else if alTruthy(xaI8Fits(disp)) {
-		return xaEncMz8Raw(rex, xaModrm(1, rl, bl), hassib, disp, acc)
-	} else {
-		return xaEncMz32Raw(rex, xaModrm(2, rl, bl), hassib, disp, acc)
-	}
+// Encode 64-bit extending memory load (REX.W 0x0F opc2 [base+disp]): 0xB6 movzbq, 0xB7 movzwq, 0xBF movswq.
+func xaEncMovxRmRaw(opc2 any, rd any, base any, disp any, acc any) any {
+	r := xaChkReg16(rd, "movx-rm")
+	b := xaChkReg16(base, "movx-rm")
+	rex := xaRex(1, xaRegHi(r), 0, xaRegHi(b))
+	a1 := alCons(xaPk3(rex, 15, opc2), acc)
+	return xaEncMemTailRaw(xaRegLo(r), xaRegLo(b), disp, a1)
 }
 
-// Emit mod=00 encoding for movzx r64, byte ptr [base] with optional rsp/r12 SIB.
-func xaEncMz0Raw(rex any, mrm any, hassib any, acc any) any {
-	if alTruthy(hassib) {
-		return alCons(xaPk5(rex, 15, 182, mrm, 36), acc)
-	} else {
-		return alCons(xaPk4(rex, 15, 182, mrm), acc)
-	}
-}
-
-// Emit mod=01 disp8 encoding for movzx r64, byte ptr [base+disp8] with optional SIB.
-func xaEncMz8Raw(rex any, mrm any, hassib any, disp any, acc any) any {
-	if alTruthy(hassib) {
-		return alCons(xaPk3(mrm, 36, disp), alCons(xaPk3(rex, 15, 182), acc))
-	} else {
-		return alCons(xaPk5(rex, 15, 182, mrm, disp), acc)
-	}
-}
-
-// Emit mod=10 disp32 encoding for movzx r64, byte ptr [base+disp32] with optional SIB.
-func xaEncMz32Raw(rex any, mrm any, hassib any, disp any, acc any) any {
-	d32 := xaChkI32(disp, "mz32")
-	a1 := alCons(xaPk3(rex, 15, 182), acc)
-	if alTruthy(hassib) {
-		return alCons(xaPk2U32(mrm, 36, d32), a1)
-	} else {
-		return alCons(xaPk1U32(mrm, d32), a1)
-	}
-}
-
-// Encode indexed byte load movzx r64, byte ptr [base + idx + disp], rejecting rsp as SIB index.
-func xaEncMovzxIdxDispRaw(r any, base any, idx any, disp any, acc any) any {
+// Encode indexed zero-extending load movzx r64, byte/word ptr [base + idx + disp] (opc2 0xB6/0xB7), rejecting rsp index.
+func xaEncMovzxIdxDispRaw(opc2 any, r any, base any, idx any, disp any, acc any) any {
 	if alEqual(idx, 4) {
 		panic("x86-64 SIB index cannot be rsp (reg 4)")
 	} else {
@@ -1991,12 +1976,12 @@ func xaEncMovzxIdxDispRaw(r any, base any, idx any, disp any, acc any) any {
 		il := xaRegLo(idx)
 		sib := ((il * 8) + bl)
 		if (alEqual(disp, 0) && (!(alEqual(bl, 5)))) {
-			return alCons(xaPk5(rex, 15, 182, xaModrm(0, rl, 4), sib), acc)
+			return alCons(xaPk5(rex, 15, opc2, xaModrm(0, rl, 4), sib), acc)
 		} else if alTruthy(xaI8Fits(disp)) {
-			return alCons(xaPk3(xaModrm(1, rl, 4), sib, disp), alCons(xaPk3(rex, 15, 182), acc))
+			return alCons(xaPk3(xaModrm(1, rl, 4), sib, disp), alCons(xaPk3(rex, 15, opc2), acc))
 		} else {
 			d32 := xaChkI32(disp, "mz-idx32")
-			return alCons(xaPkU32(d32), alCons(xaPk5(rex, 15, 182, xaModrm(2, rl, 4), sib), acc))
+			return alCons(xaPkU32(d32), alCons(xaPk5(rex, 15, opc2, xaModrm(2, rl, 4), sib), acc))
 		}
 	}
 }
@@ -2178,15 +2163,6 @@ func xaEncMovMi64Raw(base any, disp any, imm any, acc any) any {
 	__th_2 := alCons(xaPk2(rex, 199), __th_1)
 	__th_3 := xaEncMemTailRaw(0, xaRegLo(b), disp, __th_2)
 	return alCons(xaPkU32(i32), __th_3)
-}
-
-// Encode sign-extending 16-bit memory load (REX.W 0x0F 0xBF [base+disp]).
-func xaEncMovsxRm16Raw(rd any, base any, disp any, acc any) any {
-	r := xaChkReg16(rd, "movsx-rm16")
-	b := xaChkReg16(base, "movsx-rm16")
-	rex := xaRex(1, xaRegHi(r), 0, xaRegHi(b))
-	a1 := alCons(xaPk3(rex, 15, 191), acc)
-	return xaEncMemTailRaw(xaRegLo(r), xaRegLo(b), disp, a1)
 }
 
 // Encode 16-bit register store to memory (0x66 [REX] 0x89 [base+disp], r16).
@@ -5180,7 +5156,7 @@ func xaObjX64UnwPreOkP(ins any) any {
 	switch __xar_case_k {
 	case 19:
 		return nil
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 141, 143, 145, 148, 163, 183:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 245, 246, 247, 52, 56, 57, 58, 61, 62, 63, 64, 65, 66, 238, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 141, 143, 145, 148, 163, 183:
 		d := nth(1, ins)
 		return (!(alEqual(d, 4) || alEqual(d, 5)))
 	case 76:

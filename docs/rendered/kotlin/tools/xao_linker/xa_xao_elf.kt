@@ -4675,9 +4675,15 @@ private fun xalElfU16le(bs: String, off: Long): Long {
     return bs[off.toInt()] or (bs[(off + 1L).toInt()] shl 8L)
 }
 
-// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`, returning -1 when >= 2^60
+// so hostile high-bit ELF64 offsets/sizes fail closed instead of wrapping in 61-bit fixnum arithmetic.
 private fun xalElfU64le(bs: String, off: Long): Long {
-    return xalU32Le(bs, off) or (xalU32Le(bs, off + 4L) shl 32L)
+    val hi = xalU32Le(bs, off + 4L)
+    if (hi >= 268435456L) {
+        return -1L
+    } else {
+        return xalU32Le(bs, off) or (hi shl 32L)
+    }
 }
 
 // True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`.
@@ -4766,7 +4772,11 @@ fun xalDbgPatchElfBssSize(bs: String, bssSize: Long): String? {
                 val shAddr = xalElfU64le(bs, bssHdr + 16L)
                 val shSzOff = bssHdr + 32L
                 val shSz = xalElfU64le(bs, shSzOff)
-                if (!(shAddr >= pVaddr && shSz >= 0L && (shAddr + shSz) == (pVaddr + pMemsz))) {
+                if (!(pVaddr >= 0L &&
+                    pMemsz >= 0L &&
+                    shAddr >= pVaddr &&
+                    shSz >= 0L &&
+                    (shAddr + shSz) == (pVaddr + pMemsz))) {
                     return null
                 } else {
                     val delta = bssSize - 180224L

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 232 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 234 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -1087,6 +1087,7 @@ def xct_rt_kind(name: str):
         al_equal(name, "rt_b_bytes_sha1") or
         al_equal(name, "rt_b_bytes_hmac_sha256_init") or
         al_equal(name, "rt_b_sha256") or
+        al_equal(name, "rt_b_bytes_sha256_midstate") or
         al_equal(name, "rt_b_bytes_keccak_f1600_4x") or
         al_equal(name, "rt_b_bytes_keccak_xof4x")):
         return "keccak"
@@ -1094,6 +1095,8 @@ def xct_rt_kind(name: str):
         al_equal(name, "rt_b_bytes_hmac_sha1") or
         al_equal(name, "rt_b_bytes_hmac_sha256_mac")):
         return "hmac"
+    elif al_equal(name, "rt_b_bytes_sha256_from_midstate"):
+        return "sha256-mid"
     elif (al_equal(name, "rt_b_bytes_blake2b") or al_equal(name, "rt_b_bytes_blake2b_param")):
         return "blake2b"
     elif al_equal(name, "rt_b_bytes_aes128_ecb_block"):
@@ -1118,6 +1121,10 @@ def xct_rt_kind(name: str):
     elif (al_equal(name, "rt_b_secret_slot_aead_open_into") or
         al_equal(name, "rt_fbip_secret_slot_aead_open_into")):
         return "sslot-open-into"
+    elif al_equal(name, "rt_b_secret_slot_tls13_seal"):
+        return "sslot-tls13-seal"
+    elif al_equal(name, "rt_b_secret_slot_tls13_open"):
+        return "sslot-tls13-open"
     elif (al_equal(name, "rt_b_i32_vec_argon2_fill_block") or
         al_equal(name, "rt_fbip_i32_vec_argon2_fill_block")):
         return "argon2-fill"
@@ -1136,9 +1143,12 @@ def xct_rt_kind(name: str):
         return "sbstr"
     elif (al_equal(name, "rt_str_append2") or al_equal(name, "rt_b_substring")):
         return "strcopy"
+    elif al_equal(name, "rt_b_bytes_patch_u32"):
+        return "patch32"
     elif (al_equal(name, "rt_w1d_vec_writable") or
         al_equal(name, "rt_w1d_strbuf_writable") or
-        al_equal(name, "rt_w1d_in_nursery")):
+        al_equal(name, "rt_w1d_in_nursery") or
+        al_equal(name, "rt_w1d_hash_seed")):
         return "meta0"
     elif al_equal(name, "rt_b_fxmulhi"):
         return "mulhi"
@@ -1213,18 +1223,29 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         return xct_rt_keccak(c, name, args, site, where)
     elif al_equal(kind, "hmac"):
         return xct_rt_hmac(c, name, args, site, where)
+    elif al_equal(kind, "sha256-mid"):
+        return xct_rt_sha256_mid(c, name, args, site, where)
     elif al_equal(kind, "blake2b"):
         return xct_rt_blake2b(c, name, args, site, where)
     elif (al_equal(kind, "aead-ecb") or al_equal(kind, "aead-seal") or al_equal(kind, "aead-open")):
         return xct_rt_aead(c, kind, name, args, site, where)
     elif (al_equal(kind, "sslot-seal-into") or al_equal(kind, "sslot-open-into")):
         return xct_rt_sslot_aead_into(c, al_equal(kind, "sslot-open-into"), name, args, site, where)
+    elif (al_equal(kind, "sslot-tls13-seal") or al_equal(kind, "sslot-tls13-open")):
+        return xct_rt_sslot_tls13(c, al_equal(kind, "sslot-tls13-open"), name, args, site, where)
     elif al_equal(kind, "argon2-fill"):
         return xct_rt_argon2_fill(c, name, args, site, where)
     elif al_equal(kind, "modexp"):
         return xct_rt_modexp(c, name, args, site, where)
     elif al_equal(kind, "strcopy"):
         return xct_rt_strcopy(c, name, args, site, where)
+    elif al_equal(kind, "patch32"):
+        c1 = xct_need_pub(xct_need_pub(c, a0, ("string pointer passed to " + name), where), a1, ("offset passed to " + name), where)
+        c2 = xct_need_fixnum(c1, a2, name, where)
+        ids = xct_base_ids(a0)
+        ms, mfx = xct_rg_read_meta(c2, ids)
+        cs, cfx = xct_rg_read_loop(c2, ids, 16, None, True)
+        return (xct_rg_put((xct_viol(c2, (where + ": secret string length passed to " + name)) if al_truthy(ms) else c2), site, None, (cs if al_truthy(cs) else xct_s(a2)), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_ln(a0)))
     elif al_equal(kind, "vmake"):
         c1 = xct_need_fixnum(xct_need_pub(c, a0, ("allocation length passed to " + name), where), a1, name, where)
         return (xct_rg_put(c1, site, None, xct_s(a1), xct_fixnum_p(a1), "i64vec"), xct_ptr_av(site, "i64vec"))
@@ -1417,6 +1438,7 @@ def xct_rt_keccak(c: XaiCfgMap, name: str, args: list[Any], site: str, where: st
         al_equal(name, "rt_b_bytes_sha384") or
         al_equal(name, "rt_b_bytes_sha1") or
         al_equal(name, "rt_b_bytes_hmac_sha256_init") or
+        al_equal(name, "rt_b_bytes_sha256_midstate") or
         al_equal(name, "rt_b_bytes_keccak_f1600_4x")) else (3 if al_equal(name, "rt_b_bytes_keccak_absorb") else 4))
     c1 = xct_need_pub(c, a0, ("string pointer passed to " + name), where)
     c2 = (
@@ -1448,6 +1470,39 @@ def xct_rt_hmac(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str)
     c3 = (xct_viol(c2, (where + ": secret message length passed to " + name)) if al_truthy(ms) else c2)
     dlen = (20 if al_equal(name, "rt_b_bytes_hmac_sha1") else 32)
     return (xct_rg_put(c3, site, None, (kc if al_truthy(kc) else mc), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put({}, dlen, True)))
+
+# CT summary of `bytes-sha256-from-midstate`: all three string pointers/lengths, prefix-bytes, and out-len must be
+# public (they fix block counts, padding, and allocation); compression is data-independent, so content taints of
+# st32, hdr, and msg join into the fresh out-len-byte digest string. Each string's region list is read independently
+# so an unknown (nil) region on one operand never collapses into another operand's known public region.
+def xct_rt_sha256_mid(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    a1 = xct_arg(args, 1)
+    a2 = xct_arg(args, 2)
+    a3 = xct_arg(args, 3)
+    a4 = xct_arg(args, 4)
+    c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, ("midstate pointer passed to " + name), where), a1, ("header pointer passed to " + name), where), a2, ("message pointer passed to " + name), where)
+    c2 = xct_need_pub(xct_need_pub(c1, a3, ("prefix length passed to " + name), where), a4, ("output length passed to " + name), where)
+    i0 = xct_base_ids(a0)
+    i1 = xct_base_ids(a1)
+    i2 = xct_base_ids(a2)
+    ln = (
+        map_put({}, (xct_ko(a4) >> 3), True)
+        if (al_truthy(xct_known_p(a4)) and
+            al_num_eq((xct_ko(a4) & 7), 0) and
+            ((xct_ko(a4) >> 3) >= 1) and
+            ((xct_ko(a4) >> 3) <= 32))
+        else None
+    )
+    ms0, mfx0 = xct_rg_read_meta(c2, i0)
+    ms1, mfx1 = xct_rg_read_meta(c2, i1)
+    ms2, mfx2 = xct_rg_read_meta(c2, i2)
+    cs0, cfx0 = xct_rg_read_loop(c2, i0, 16, None, True)
+    cs1, cfx1 = xct_rg_read_loop(c2, i1, 16, None, True)
+    cs2, cfx2 = xct_rg_read_loop(c2, i2, 16, None, True)
+    ms = (ms0 if al_truthy(ms0) else (ms1 if al_truthy(ms1) else ms2))
+    cs = (cs0 if al_truthy(cs0) else (cs1 if al_truthy(cs1) else cs2))
+    return (xct_rg_put((xct_viol(c2, (where + ": secret string length passed to " + name)) if al_truthy(ms) else c2), site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), ln))
 
 # CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
 # (they fix the block count, padding and allocation); the 12-round compression is data-independent, so content taints
@@ -1584,6 +1639,32 @@ def xct_rt_sslot_aead_into(c: XaiCfgMap, opn: bool, name: str, args: list[Any], 
     )
     return (c5, ret)
 
+# CT summary of `secret-slot-tls13-{seal,open}`: suite, handle, seq, ict (for seal), and body/rec pointer & length
+# must be public; SecretSlot traffic key taints output bytes (`open` returns a declassified `str | nil` verdict).
+def xct_rt_sslot_tls13(c: XaiCfgMap, opn: bool, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    a1 = xct_arg(args, 1)
+    a2 = xct_arg(args, 2)
+    a3 = xct_arg(args, 3)
+    str_a = (a3 if al_truthy(opn) else xct_arg(args, 4))
+    c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, ("suite passed to " + name), where), a1, ("secret-slot handle passed to " + name), where), a2, ("seq passed to " + name), where)
+    c2 = (
+        xct_need_pub(c1, a3, ("record pointer passed to " + name), where)
+        if al_truthy(opn)
+        else xct_need_pub(xct_need_pub(c1, a3, ("content-type passed to " + name), where), str_a, ("body pointer passed to " + name), where)
+    )
+    sids = xct_base_ids(str_a)
+    ms, _mfx = xct_rg_read_meta(c2, sids)
+    c3 = (xct_viol(c2, (where + ": secret length passed to " + name)) if al_truthy(ms) else c2)
+    c4 = xct_rg_put(c3, site, None, True, None, "str")
+    rs = map_put({}, site, True)
+    ret = (
+        xct_with_po(xct_mk(None, 0, 0, None, None, rs, None), 2)
+        if al_truthy(opn)
+        else xct_with_rs(xct_ptr_av(site, "str"), rs, None)
+    )
+    return (c4, ret)
+
 # CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
 # (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
 # linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
@@ -1603,7 +1684,7 @@ def xct_hash_ln(name: str, a3):
         return map_put({}, 20, True)
     elif al_equal(name, "rt_b_bytes_hmac_sha256_init"):
         return map_put({}, 64, True)
-    elif al_equal(name, "rt_b_sha256"):
+    elif (al_equal(name, "rt_b_sha256") or al_equal(name, "rt_b_bytes_sha256_midstate")):
         return map_put({}, 32, True)
     elif al_equal(name, "rt_b_bytes_sha512"):
         return map_put({}, 64, True)

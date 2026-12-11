@@ -292,8 +292,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -403,7 +402,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -4611,6 +4615,7 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
     al_cons("air-neg-r26-l1-call-rt-ptr-dst", "f/entry: call.rt cannot define a ptr destination (its result types are unchecked)"),
     al_cons("air-neg-r26-l1-call-clo-ptr-dst", "f/entry: call.clo destination 'p' must be val (got ptr)"),
     al_cons("air-neg-r26-l1-handler-omit-unit", "hnd/entry: handler edge to 'hnd' omits its arguments but the target has non-val parameters"),
+    al_cons("air-neg-t2-str-call-missing-abi", "caller: call to callee missing required (abi ...) clause"),
     al_cons("air-neg-r26-nogc-call-rt", "f/entry: Rule P1 violation: derived ptr 'p' used after safepoint"),
     al_cons("air-neg-r26-nogc-tailcall-rt", "f/entry: Rule P1 violation: live heap ptr 'p' passed to safepointing tailcall.rt"),
     al_cons("air-neg-r26-privileged-module", "air-module declares the privileged attr: alien-ir-verify checks unprivileged modules only"),
@@ -5126,8 +5131,10 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
     al_cons("air-mir-neg-o2r37-l2-quad-undefined-numeric", "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"),
     al_cons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
     al_cons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+    al_cons("air-mir-neg-u64-unbox-raw-root", "xfn_u64w_674b@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+    al_cons("air-mir-neg-u64-raw-to-val-arg", "xfn_u64w_674c@6: raw/unboxed value passed in rdi to rt_w1d_val_to_low_u64"),
     al_cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-    al_cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..244: 182"),
+    al_cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..248: 182"),
     al_cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
     al_cons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"),
     al_cons("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -5665,9 +5672,8 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
   }
 }
 
-/// Negative checks that are not a single dump form, each `(name accepted-p msg)`: a file holding a trailing second
-/// dump form, and a handler edge omitting its arguments into a non-val parameter (the CFG arity check on h.catch.enter
-/// targets rejects that first in any whole module, so the type rule behind it is exercised directly).
+/// Negative checks that are not a single dump form, each `(name accepted-p msg)`: a trailing second dump form, a
+/// handler edge omitting its arguments into a non-val parameter, and a string-headed `("call" ...)` missing `(abi ...)`.
 [[nodiscard]] std::vector<AlVal> xav_air_extra_neg_results(std::vector<AlVal> rt_tbls) {
   const auto [tok, tmsg, _tm, _ta, _tf] = xav_verify_air_forms_rt(xav_air_trailing_form_case(), rt_tbls, "self-test");
   const auto hmsg = xav_air_edges_types_err(
@@ -5677,6 +5683,43 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
     AlMap{},
     "hnd/entry: "
   );
+  const auto str_call_mod = sexp(
+    al_sym("air-module"),
+    al_sym("m"),
+    sexp(
+      al_sym("func"),
+      al_sym("callee"),
+      sexp(sexp(al_sym("a"), al_sym("val"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("raw-mv")),
+      sexp(
+        al_sym("block"),
+        al_sym("entry"),
+        sexp(sexp(al_sym("a"), al_sym("val"))),
+        sexp(al_sym("ret"), al_sym("a"))
+      )
+    ),
+    sexp(
+      al_sym("func"),
+      al_sym("caller"),
+      sexp(sexp(al_sym("a"), al_sym("val"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(
+        al_sym("block"),
+        al_sym("entry"),
+        sexp(sexp(al_sym("a"), al_sym("val"))),
+        sexp(
+          al_sym("="),
+          sexp(al_sym("r"), al_sym("val")),
+          sexp("call", sexp(al_sym("sym"), al_sym("callee")), al_sym("a"))
+        ),
+        sexp(al_sym("ret"), al_sym("r"))
+      )
+    )
+  );
+  const auto [scok, scmsg] = xav_t2_check_air_abi_mod(str_call_mod);
   return std::vector<AlVal>{
     al_list("air-neg-r16-trailing-form", tok, tmsg),
     al_list(
@@ -5684,6 +5727,7 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
       al_is_null(hmsg),
       al_if(al_is_null(hmsg), [&]() { return ""; }, [&]() { return hmsg; })
     ),
+    al_list("air-neg-t2-str-call-missing-abi", scok, scmsg),
   };
 }
 
@@ -6180,6 +6224,12 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
         }
       }
     }
+  } else if (al_eq(kind, al_sym("ct-leaf"))) {
+    const auto cl = xcl_selftest();
+    return std::vector<AlVal>{al_head(cl), al_tail(cl)};
+  } else if (al_eq(kind, al_sym("fpre-dec"))) {
+    const auto fe = xav_fpre_decoder_unit_tests();
+    return std::vector<AlVal>{al_equal(fe, ""), fe};
   } else {
     return std::vector<AlVal>{nullptr, al_cat("unknown self-test job kind: ", al_str(kind))};
   }
@@ -7108,16 +7158,15 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
   const auto tf_lp = xav_write_tailfall_reg(td);
   const auto gql_lp = xav_write_gql_reg(comp, td);
   const auto all_jobs = al_list(
+    std::vector<AlVal>{
+      al_sym("air-o2"),
+      "air:mini_alien:o2",
+      "bench/mini_alien.aln",
+      "mini_alien_air_o2",
+    },
     std::vector<AlVal>{al_sym("neg-air"), "neg:air"},
     std::vector<AlVal>{al_sym("a64"), "a64"},
     std::vector<AlVal>{al_sym("sip"), "sip"},
-    std::vector<AlVal>{
-      al_sym("m4b-o2"),
-      "m4b-o2",
-      "bench/verify/verif_targets.aln",
-      "verif_targets_m4b_o2",
-    },
-    std::vector<AlVal>{al_sym("native-typing"), "native-typing"},
     std::vector<AlVal>{
       al_sym("air"),
       "air:mini_alien:air",
@@ -7132,6 +7181,15 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
       "mini_alien_m4b",
       true,
     },
+    std::vector<AlVal>{
+      al_sym("m4b-o2"),
+      "m4b-o2",
+      "bench/verify/verif_targets.aln",
+      "verif_targets_m4b_o2",
+    },
+    std::vector<AlVal>{al_sym("native-typing"), "native-typing"},
+    std::vector<AlVal>{al_sym("ct-leaf"), "ct-leaf"},
+    std::vector<AlVal>{al_sym("fpre-dec"), "fpre-dec"},
     std::vector<AlVal>{al_sym("air"), "air:reg_gql:air", gql_lp, "reg_gql_air", nullptr},
     std::vector<AlVal>{al_sym("air"), "air:reg_gql:m4b", gql_lp, "reg_gql_m4b", true},
     std::vector<AlVal>{al_sym("enc"), "enc"},
@@ -7194,12 +7252,6 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
       "air:verif_targets:o2",
       "bench/verify/verif_targets.aln",
       "verif_targets_air_o2",
-    },
-    std::vector<AlVal>{
-      al_sym("air-o2"),
-      "air:mini_alien:o2",
-      "bench/mini_alien.aln",
-      "mini_alien_air_o2",
     },
     std::vector<AlVal>{al_sym("air"), "air:reg_n22:air", n22_lp, "reg_n22_air", nullptr},
     std::vector<AlVal>{al_sym("air"), "air:reg_n22:m4b", n22_lp, "reg_n22_m4b", true},
@@ -7513,11 +7565,12 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
                 if (al_is_pair(al_at_c<3>(ra64))) {
                   (void)(xav_print_lines(al_at_c<3>(ra64)));
                 }
-                const auto cl = xcl_selftest();
+                const auto cl = al_map_get_or(rmap, "ct-leaf", std::vector<AlVal>{nullptr, "missing worker result"});
+                const auto fp = al_map_get_or(rmap, "fpre-dec", std::vector<AlVal>{nullptr, "missing worker result"});
                 if (al_is_null(al_at_c<0>(ra64))) {
                   return std::make_tuple(nullptr, al_cat("AArch64 MIR verification failed: ", al_str(al_at_c<4>(ra64))));
-                } else if (al_is_null(al_head(cl))) {
-                  return std::make_tuple(nullptr, al_cat("CT leaf auditor unit failed: ", al_tail(cl)));
+                } else if (al_is_null(al_at_c<0>(cl))) {
+                  return std::make_tuple(nullptr, al_cat("CT leaf auditor unit failed: ", al_str(al_at_c<1>(cl))));
                 } else if (!(al_truthy(al_at_c<0>(al_map_get_or(rmap, "m4b-o2", std::vector<AlVal>{nullptr, "missing worker result"}))))) {
                   return std::make_tuple(nullptr, al_cat("Shaken -O2 self-test: ", al_at_c<1>(al_map_get_or(rmap, "m4b-o2", std::vector<AlVal>{nullptr, "missing worker result"}))));
                 } else if (!(al_truthy(al_at_c<0>(al_map_get_or(rmap, "native-typing", std::vector<AlVal>{nullptr, "missing worker result"}))))) {
@@ -7526,13 +7579,13 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
                   return std::make_tuple(nullptr, "ELF/MIR binding self-test: missing worker result");
                 } else if (!(al_truthy(al_at_c<0>(al_get(rmap, "sip"))))) {
                   return std::make_tuple(nullptr, al_cat("ELF/MIR binding self-test: ", al_at_c<1>(al_get(rmap, "sip"))));
-                } else if (!(al_equal(xav_fpre_decoder_unit_tests(), ""))) {
-                  return std::make_tuple(nullptr, al_cat("fpre decoder hardening unit failed: ", xav_fpre_decoder_unit_tests()));
+                } else if (al_is_null(al_at_c<0>(fp))) {
+                  return std::make_tuple(nullptr, al_cat("fpre decoder hardening unit failed: ", al_str(al_at_c<1>(fp))));
                 } else {
                   return xav_st_gcd_summary(
                     al_get(rmap, "gcd"),
                     al_get(rmap, "sh"),
-                    al_cat("targets=5x2+6xO2 air_fns=", al_str(af), " mir_fns=", al_str(mf), " mir_insts=", al_str(mi), " neg_rejected=", al_str(al_at_c<1>(rn_air)), "/", al_str(al_at_c<2>(rn_air)), " a64_neg=", al_str(al_at_c<1>(ra64)), " ", al_str(al_at_c<4>(ra64)), " ct_leaf_units=", al_tail(cl)),
+                    al_cat("targets=5x2+6xO2 air_fns=", al_str(af), " mir_fns=", al_str(mf), " mir_insts=", al_str(mi), " neg_rejected=", al_str(al_at_c<1>(rn_air)), "/", al_str(al_at_c<2>(rn_air)), " a64_neg=", al_str(al_at_c<1>(ra64)), " ", al_str(al_at_c<4>(ra64)), " ct_leaf_units=", al_at_c<1>(cl)),
                     al_cat(al_at_c<1>(renc), " elf_mir_binding=OK")
                   );
                 }

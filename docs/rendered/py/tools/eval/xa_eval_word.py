@@ -12,10 +12,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -25,9 +25,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+    return True if (a is b or a == b) else None
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 
 xae_def_b_bytes_at(xae_b_bytes_u16_at, "bytes-u16-at", 2, bytes_u16_at)
@@ -201,6 +201,56 @@ def xae_b_u8_vec_eq_range(args, genv):
     else:
         return xae_u8_eq_range_loop(a, aoff, b, boff, 0, cnt)
 
+xae_def_b(xae_b_u64, "u64", u64, any)
+
+xae_def_b(xae_b_u64_to_i64, "u64->i64", u64_to_i64, any)
+
+xae_def_b(xae_b_u64_not, "u64-not", u64_not, any)
+
+xae_def_b(xae_b_u64_bswap, "u64-bswap", u64_bswap, any)
+
+xae_def_b(xae_b_u64_add, "u64+", u64_plus_, any, any)
+
+xae_def_b(xae_b_u64_sub, "u64-", u64_, any, any)
+
+xae_def_b(xae_b_u64_mul, "u64*", u64_star_, any, any)
+
+xae_def_b(xae_b_u64_mulhi, "u64-mulhi", u64_mulhi, any, any)
+
+xae_def_b(xae_b_u64_div, "u64-div", u64_div, any, any)
+
+xae_def_b(xae_b_u64_rem, "u64-rem", u64_rem, any, any)
+
+xae_def_b(xae_b_u64_add_carry, "u64-add-carry", u64_add_carry, any, any)
+
+xae_def_b(xae_b_u64_sub_borrow, "u64-sub-borrow", u64_sub_borrow, any, any)
+
+xae_def_b(xae_b_u64_and, "u64-and", u64_and, any, any)
+
+xae_def_b(xae_b_u64_or, "u64-or", u64_or, any, any)
+
+xae_def_b(xae_b_u64_xor, "u64-xor", u64_xor, any, any)
+
+xae_def_b(xae_b_u64_shl, "u64-shl", u64_shl, any, any)
+
+xae_def_b(xae_b_u64_shr, "u64-shr", u64_shr, any, any)
+
+xae_def_b(xae_b_u64_sar, "u64-sar", u64_sar, any, any)
+
+xae_def_b(xae_b_u64_rotl, "u64-rotl", u64_rotl, any, any)
+
+xae_def_b(xae_b_u64_rotr, "u64-rotr", u64_rotr, any, any)
+
+xae_def_b(xae_b_u64_eq, "u64=", u64_eq_, any, any)
+
+xae_def_b(xae_b_u64_lt, "u64<", u64_lt_, any, any)
+
+xae_def_b(xae_b_u64_le, "u64<=", u64_lt__eq_, any, any)
+
+xae_def_b(xae_b_u64_gt, "u64>", u64_gt_, any, any)
+
+xae_def_b(xae_b_u64_ge, "u64>=", u64_gt__eq_, any, any)
+
 # Registers the word builtins in the global binding map built by xae-make-env-ex.
 def xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap:
     return xae_reg_builtins(
@@ -244,7 +294,32 @@ def xae_word_reg_builtins(m: XaeSymMap) -> XaeSymMap:
             sym("u8-vec-set-u56"),
             sym("u8-vec-copy"),
             sym("u8-vec-fill"),
-            sym("u8-vec-eq-range")
+            sym("u8-vec-eq-range"),
+            sym("u64"),
+            sym("u64->i64"),
+            sym("u64-not"),
+            sym("u64-bswap"),
+            sym("u64+"),
+            sym("u64-"),
+            sym("u64*"),
+            sym("u64-mulhi"),
+            sym("u64-div"),
+            sym("u64-rem"),
+            sym("u64-add-carry"),
+            sym("u64-sub-borrow"),
+            sym("u64-and"),
+            sym("u64-or"),
+            sym("u64-xor"),
+            sym("u64-shl"),
+            sym("u64-shr"),
+            sym("u64-sar"),
+            sym("u64-rotl"),
+            sym("u64-rotr"),
+            sym("u64="),
+            sym("u64<"),
+            sym("u64<="),
+            sym("u64>"),
+            sym("u64>=")
         ]
     )
 
@@ -329,6 +404,56 @@ def xae_dispatch_word(bname, arg_vals, genv):
         return xae_b_u8_vec_fill(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("u8-vec-eq-range")):
         return xae_b_u8_vec_eq_range(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64")):
+        return xae_b_u64(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64->i64")):
+        return xae_b_u64_to_i64(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-not")):
+        return xae_b_u64_not(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-bswap")):
+        return xae_b_u64_bswap(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64+")):
+        return xae_b_u64_add(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-")):
+        return xae_b_u64_sub(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64*")):
+        return xae_b_u64_mul(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-mulhi")):
+        return xae_b_u64_mulhi(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-div")):
+        return xae_b_u64_div(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-rem")):
+        return xae_b_u64_rem(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-add-carry")):
+        return xae_b_u64_add_carry(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-sub-borrow")):
+        return xae_b_u64_sub_borrow(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-and")):
+        return xae_b_u64_and(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-or")):
+        return xae_b_u64_or(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-xor")):
+        return xae_b_u64_xor(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-shl")):
+        return xae_b_u64_shl(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-shr")):
+        return xae_b_u64_shr(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-sar")):
+        return xae_b_u64_sar(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-rotl")):
+        return xae_b_u64_rotl(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64-rotr")):
+        return xae_b_u64_rotr(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64=")):
+        return xae_b_u64_eq(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64<")):
+        return xae_b_u64_lt(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64<=")):
+        return xae_b_u64_le(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64>")):
+        return xae_b_u64_gt(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u64>=")):
+        return xae_b_u64_ge(arg_vals, genv)
     else:
         return xae_raise(("Unknown builtin: " + str(bname)))
 

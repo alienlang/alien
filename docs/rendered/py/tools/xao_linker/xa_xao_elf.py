@@ -3456,10 +3456,15 @@ def xal_link_emit_elf64(st: list[Any]):
 def xal_elf_u16le(bs: str, off: int) -> int:
     return (al_at(bs, off) | al_wrap((al_at(bs, al_wrap((off + 1))) << 8)))
 
-# Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+# Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`, returning -1 when >= 2^60
+# so hostile high-bit ELF64 offsets/sizes fail closed instead of wrapping in 61-bit fixnum arithmetic.
 # local
 def xal_elf_u64le(bs: str, off: int) -> int:
-    return (xal_u32_le(bs, off) | al_wrap((xal_u32_le(bs, al_wrap((off + 4))) << 32)))
+    hi = xal_u32_le(bs, al_wrap((off + 4)))
+    if (hi >= 268435456):
+        return -1
+    else:
+        return (xal_u32_le(bs, off) | al_wrap((hi << 32)))
 
 # True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`.
 # local
@@ -3573,7 +3578,9 @@ def xal_dbg_patch_elf_bss_size(bs: str, bss_size: int) -> str | None:
             sh_addr = xal_elf_u64le(bs, al_wrap((bss_hdr + 16)))
             sh_sz_off = al_wrap((bss_hdr + 32))
             sh_sz = xal_elf_u64le(bs, sh_sz_off)
-            if (not ((sh_addr >= p_vaddr) and
+            if (not ((p_vaddr >= 0) and
+                (p_memsz >= 0) and
+                (sh_addr >= p_vaddr) and
                 (sh_sz >= 0) and
                 al_num_eq(al_wrap((sh_addr + sh_sz)), al_wrap((p_vaddr + p_memsz))))):
                 return None

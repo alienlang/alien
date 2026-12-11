@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
@@ -65,6 +64,8 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 // import result as res
 
 // import acr_qos_affinity as qa
+
+// import acr_ref as ref
 
 /** Compile-time `--acr-rt-qos` stamp: the driver's rt-qos entries rewrite this exact form to t. */
 // local
@@ -169,16 +170,20 @@ function acr_qos__qosTickPast(t0) {
 }
 
 /**
- * Per-actor strictly increasing correlation ref: the CLOCK_MONOTONIC tick, returned only after the
- * clock has moved past it, so two calls in one actor never share a ref; requests pair it with the
- * requester pid, which makes (pid, ref) unique across actors too.
+ * Process-wide unique correlation ref via acr-make-ref (falling back to a moved CLOCK_MONOTONIC
+ * tick only on stock runtime), eliminating busy-wait spinning and cross-call ref collisions.
  */
 // local
-/** @caps !io @returns {bigint} */
+/** @caps (!io !actors) @returns {bigint} */
 function acr_qos__qosFreshRef() {
-  const t0 = sysTimeNs();
-  acr_qos__qosTickPast(t0);
-  return t0;
+  const r = ref.acrMakeRef();
+  if ((!(r === null))) {
+    return r;
+  } else {
+    const t0 = sysTimeNs();
+    acr_qos__qosTickPast(t0);
+    return t0;
+  }
 }
 
 /**
@@ -212,11 +217,11 @@ function acr_qos__qosProbeBody(p, to_2, ref) {
 // local
 /** @template M @param {Pid<M>} p @caps (!io !actors) @returns {boolean} */
 function acr_qos__qosAliveP(p) {
-  const ref = acr_qos__qosFreshRef();
+  const ref_2 = acr_qos__qosFreshRef();
   const me = self();
   spawn(
     (() => {
-      return acr_qos__qosProbeBody(p, me, ref);
+      return acr_qos__qosProbeBody(p, me, ref_2);
     }),
     null
   );
@@ -228,7 +233,7 @@ function acr_qos__qosAliveP(p) {
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQos__QosProbe")) {
       const r2 = __xar_m.ref;
       const alive = __xar_m.alive;
-      if ((r2 === ref)) {
+      if ((r2 === ref_2)) {
         return alive;
       }
     }
@@ -1223,42 +1228,42 @@ function acr_qos__qosStopDrain(st, stoppers) {
   } else {
     const __xar_m = __xar_msg[1];
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQos__QosSubmit")) {
-      const ref = __xar_m.ref;
+      const ref_2 = __xar_m.ref;
       const lane = __xar_m.lane;
       const from = __xar_m.replyTo;
       const id = al_wrap((acr_qos__qosstSeq(st) + 1n));
-      acr_qos__qosSend(from, AcrQos__QosSubmitted(ref, id, null));
+      acr_qos__qosSend(from, AcrQos__QosSubmitted(ref_2, id, null));
       acr_qos__qosSend(from, AcrQos__QosFailed(acr_qos__qosMe(), id, acr_qos__qosLaneNorm(lane)));
       return acr_qos__qosStopDrain(acr_qos__qosStSetIds(st, id, acr_qos__qosstAbandoned(st)), stoppers);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQos__QosSetPrio")) {
-      const ref = __xar_m.ref;
+      const ref_2 = __xar_m.ref;
       const from = __xar_m.replyTo;
-      acr_qos__qosSend(from, AcrQos__QosPrioAck(ref, null));
+      acr_qos__qosSend(from, AcrQos__QosPrioAck(ref_2, null));
       return acr_qos__qosStopDrain(st, stoppers);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQos__QosCancel")) {
-      const ref = __xar_m.ref;
+      const ref_2 = __xar_m.ref;
       const from = __xar_m.replyTo;
-      acr_qos__qosSend(from, AcrQos__QosCancelAck(ref, sym(":gone")));
+      acr_qos__qosSend(from, AcrQos__QosCancelAck(ref_2, sym(":gone")));
       return acr_qos__qosStopDrain(st, stoppers);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQos__QosAddLane")) {
-      const ref = __xar_m.ref;
+      const ref_2 = __xar_m.ref;
       const from = __xar_m.replyTo;
-      acr_qos__qosSend(from, AcrQos__QosLaneAck(ref, -1n));
+      acr_qos__qosSend(from, AcrQos__QosLaneAck(ref_2, -1n));
       return acr_qos__qosStopDrain(st, stoppers);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQos__QosStatsReq")) {
-      const ref = __xar_m.ref;
+      const ref_2 = __xar_m.ref;
       const from = __xar_m.replyTo;
-      acr_qos__qosSend(from, AcrQos__QosStatsAck(ref, acr_qos__qosSnapshot(st)));
+      acr_qos__qosSend(from, AcrQos__QosStatsAck(ref_2, acr_qos__qosSnapshot(st)));
       return acr_qos__qosStopDrain(st, stoppers);
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQos__QosSchedStop")) {
-      const ref = __xar_m.ref;
+      const ref_2 = __xar_m.ref;
       const from = __xar_m.replyTo;
-      return acr_qos__qosStopDrain(st, cons(cons(ref, from), stoppers));
+      return acr_qos__qosStopDrain(st, cons(cons(ref_2, from), stoppers));
     }
     return acr_qos__qosStopDrain(st, stoppers);
   }
@@ -1287,8 +1292,8 @@ function acr_qos__qosStopWait(st, deadline, stoppers) {
     acr_qos__qosAckStoppers(acr_qos__qosStopDrain(st, stoppers), true);
     return sym("stopped");
   } else {
-    const left = al_wrap(al_div(al_wrap((deadline - sysTimeNs())), 1000000n));
-    const __xar_msg = recvTimeout(((left < 0n) ? 0n : left)); // recv-match
+    const left = acr_qos__qosMsLeft(deadline);
+    const __xar_msg = recvTimeout(left); // recv-match
     if (__xar_msg === null) {
       const st1 = acr_qos__qosFailAllBusy(st, mapKeys(acr_qos__qosstBusy(st)));
       acr_qos__qosAckStoppers(acr_qos__qosStopDrain(st1, stoppers), null);
@@ -1310,9 +1315,9 @@ function acr_qos__qosStopWait(st, deadline, stoppers) {
         }
       }
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQos__QosSchedStop")) {
-        const ref = __xar_m.ref;
+        const ref_2 = __xar_m.ref;
         const from = __xar_m.replyTo;
-        return acr_qos__qosStopWait(st, deadline, cons(cons(ref, from), stoppers));
+        return acr_qos__qosStopWait(st, deadline, cons(cons(ref_2, from), stoppers));
       }
       return null;
     }
@@ -1340,12 +1345,12 @@ function acr_qos__qosStopBegin(st, ref, from) {
 function acr_qos__qosSchedLoop(me, workerFn, st) {
   const __xar_msg = recv(); // recv-match
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrQos__QosSubmit")) {
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const lane = __xar_msg.lane;
     const arg = __xar_msg.arg;
     const from = __xar_msg.replyTo;
     const subNs = __xar_msg.submitNs;
-    return acr_qos__qosSchedLoop(me, workerFn, acr_qos__qosAdmit(st, ref, acr_qos__makeQostask(
+    return acr_qos__qosSchedLoop(me, workerFn, acr_qos__qosAdmit(st, ref_2, acr_qos__makeQostask(
       al_wrap((acr_qos__qosstSeq(st) + 1n)),
       acr_qos__qosLaneNorm(lane),
       arg,
@@ -1367,41 +1372,41 @@ function acr_qos__qosSchedLoop(me, workerFn, st) {
     ));
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrQos__QosSetPrio")) {
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const id = __xar_msg.id;
     const lane = __xar_msg.lane;
     const from = __xar_msg.replyTo;
     const rp = acr_qos__qosReprio(st, id, acr_qos__qosLaneNorm(lane), from);
     const out = head(rp);
-    acr_qos__qosSend(from, AcrQos__QosPrioAck(ref, (al_eq(out, sym(":moved")) || al_eq(out, sym(":same")))));
+    acr_qos__qosSend(from, AcrQos__QosPrioAck(ref_2, (al_eq(out, sym(":moved")) || al_eq(out, sym(":same")))));
     return acr_qos__qosSchedLoop(me, workerFn, (al_eq(out, sym(":moved")) ? acr_qos__qosPump(tail(rp)) : tail(rp)));
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrQos__QosCancel")) {
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const id = __xar_msg.id;
     const from = __xar_msg.replyTo;
-    return acr_qos__qosSchedLoop(me, workerFn, acr_qos__qosOnCancel(st, ref, id, from));
+    return acr_qos__qosSchedLoop(me, workerFn, acr_qos__qosOnCancel(st, ref_2, id, from));
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrQos__QosAddLane")) {
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const lane = __xar_msg.lane;
     const n = __xar_msg.count;
     const from = __xar_msg.replyTo;
     const cls = (al_eq(lane, sym(":any")) ? sym(":any") : acr_qos__qosLaneNorm(lane));
     const st1 = acr_qos__qosAddWorkers(st, me, workerFn, cls, n);
-    acr_qos__qosSend(from, AcrQos__QosLaneAck(ref, al_len(acr_qos__qosstClasses(st1))));
+    acr_qos__qosSend(from, AcrQos__QosLaneAck(ref_2, al_len(acr_qos__qosstClasses(st1))));
     return acr_qos__qosSchedLoop(me, workerFn, st1);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrQos__QosStatsReq")) {
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const from = __xar_msg.replyTo;
-    acr_qos__qosSend(from, AcrQos__QosStatsAck(ref, acr_qos__qosSnapshot(st)));
+    acr_qos__qosSend(from, AcrQos__QosStatsAck(ref_2, acr_qos__qosSnapshot(st)));
     return acr_qos__qosSchedLoop(me, workerFn, st);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrQos__QosSchedStop")) {
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const from = __xar_msg.replyTo;
-    return acr_qos__qosStopBegin(st, ref, from);
+    return acr_qos__qosStopBegin(st, ref_2, from);
   }
   if ((isPair(__xar_msg) && (head(__xar_msg) === sym("exit")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
     const dead = head(tail(__xar_msg));
@@ -1646,9 +1651,9 @@ function acr_qos__qosReplyVal(rep) {
 /** @template A, R @param {Pid<AcrQos__QosCmd<A, R>>} sched @param {bigint} id @caps (!io !actors) @returns {(R | null)} */
 function acr_qos__qosCallAbandon(sched, id) {
   const me = self();
-  const ref = acr_qos__qosFreshRef();
-  send(sched, AcrQos__QosCancel(ref, id, me));
-  acr_qos__qosCtlWait(sched, ref, 25n);
+  const ref_2 = acr_qos__qosFreshRef();
+  send(sched, AcrQos__QosCancel(ref_2, id, me));
+  acr_qos__qosCtlWait(sched, ref_2, 25n);
   const late = tail(acr_qos__qosAwaitDrain(sched, id));
   if ((late === null)) {
     return null;
@@ -2052,7 +2057,7 @@ function acr_qos__qosGuardStart(id, w, gate, quota, supPid) {
 function acr_qos__qosSpawnQuota(supPid, id, quota, body) {
   const qkb = ((quota > 0n) ? 0n : acr_qos__qosconfigHeapQuotaKb(acr_qos__qosConfig()));
   const q = ((quota > 0n) ? quota : ((qkb > 0n) ? al_wrap((qkb * 1024n)) : 67108864n));
-  const ref = acr_qos__qosFreshRef();
+  const ref_2 = acr_qos__qosFreshRef();
   const me = self();
   const w0 = spawn(
     (() => {
@@ -2075,7 +2080,7 @@ function acr_qos__qosSpawnQuota(supPid, id, quota, body) {
           }
         }
       }
-      send(me, AcrQos__QosHandoffMsg(ref, wm, g));
+      send(me, AcrQos__QosHandoffMsg(ref_2, wm, g));
       return body(acr_qos__makeQosmeter(g, q, 0n, 0n, 0n));
     }),
     null
@@ -2089,7 +2094,7 @@ function acr_qos__qosSpawnQuota(supPid, id, quota, body) {
       const r2 = __xar_m.ref;
       const w = __xar_m.worker;
       const g = __xar_m.guard;
-      if (((r2 === ref) && al_equal(w, w0))) {
+      if (((r2 === ref_2) && al_equal(w, w0))) {
         return acr_qos__makeQoshandle(id, w, g);
       }
     }
@@ -2505,11 +2510,13 @@ function acr_qos__qosCsTake(st0, ref, block, from) {
     acr_qos__qosSend(from, AcrQos__QosRItem(ref, AcrQos__QosRecvDenied()));
     return acr_qos__qosCsBump(st0, "denied", 1n);
   } else {
-    const st = acr_qos__qosCsNorm((
-      ((c === null) && (!al_truthy(acr_qos__qoschanstClosed(st0))))
-        ? acr_qos__qosCsBind(st0, from)
-        : st0
-    ));
+    const stN = acr_qos__qosCsNorm(st0);
+    const hasItem = al_bool((!(acr_qos__qoschanstFront(stN) === null)));
+    const st = (
+      ((c === null) && ((!al_truthy(acr_qos__qoschanstClosed(stN))) || al_truthy(hasItem)))
+        ? acr_qos__qosCsBind(stN, from)
+        : stN
+    );
     const front = acr_qos__qoschanstFront(st);
     if ((!(front === null))) {
       if (al_truthy(acr_qos__qosSend(from, AcrQos__QosRGot(ref, head(front))))) {
@@ -2584,17 +2591,17 @@ function acr_qos__qosChanNext(st) {
 function acr_qos__qosChanLoop(st) {
   const __xar_msg = recv(); // recv-match
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrQos__QosPut")) {
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const x = __xar_msg.val;
     const block = __xar_msg.block;
     const from = __xar_msg.replyTo;
-    return acr_qos__qosChanNext(acr_qos__qosCsPut(st, ref, x, block, from));
+    return acr_qos__qosChanNext(acr_qos__qosCsPut(st, ref_2, x, block, from));
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrQos__QosPutCancel")) {
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const from = __xar_msg.replyTo;
-    const hit = acr_qos__qosUnpark(acr_qos__qosCsParked(st), ref, from, null);
-    acr_qos__qosSend(from, AcrQos__QosRCancelAck(ref, head(hit)));
+    const hit = acr_qos__qosUnpark(acr_qos__qosCsParked(st), ref_2, from, null);
+    acr_qos__qosSend(from, AcrQos__QosRCancelAck(ref_2, head(hit)));
     if (al_truthy(head(hit))) {
       acr_qos__qosSend(acr_qos__qoschanstWatcher(st), AcrQos__QosUnwatch(from));
       return acr_qos__qosChanNext(acr_qos__qosCsBump(acr_qos__qosCsPark(st, tail(hit), null, al_wrap((acr_qos__qoschanstNpark(st) - 1n))), "timeouts", 1n));
@@ -2603,51 +2610,51 @@ function acr_qos__qosChanLoop(st) {
     }
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrQos__QosTake")) {
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const block = __xar_msg.block;
     const from = __xar_msg.replyTo;
-    return acr_qos__qosChanNext(acr_qos__qosCsTake(st, ref, block, from));
+    return acr_qos__qosChanNext(acr_qos__qosCsTake(st, ref_2, block, from));
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrQos__QosTakeCancel")) {
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const from = __xar_msg.replyTo;
     const w = acr_qos__qoschanstWaiter(st);
     const hit = (
       al_bool((!(w === null))) &&
-      (al_bool((acr_qos__qoswaiterRef(w) === ref)) && al_equal(acr_qos__qoswaiterReplyTo(w), from))
+      (al_bool((acr_qos__qoswaiterRef(w) === ref_2)) && al_equal(acr_qos__qoswaiterReplyTo(w), from))
     );
-    acr_qos__qosSend(from, AcrQos__QosRCancelAck(ref, hit));
+    acr_qos__qosSend(from, AcrQos__QosRCancelAck(ref_2, hit));
     return acr_qos__qosChanNext((al_truthy(hit) ? acr_qos__qosCsBump(acr_qos__qosCsWait(st, null), "timeouts", 1n) : st));
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrQos__QosBind")) {
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const c = __xar_msg.consumer;
     const cur = acr_qos__qoschanstConsumer(st);
     if ((al_truthy(acr_qos__qoschanstDead(st)) || al_truthy(acr_qos__qoschanstClosed(st)))) {
-      acr_qos__qosSend(c, AcrQos__QosRBind(ref, null));
+      acr_qos__qosSend(c, AcrQos__QosRBind(ref_2, null));
       return acr_qos__qosChanNext(st);
     } else if ((cur === null)) {
-      acr_qos__qosSend(c, AcrQos__QosRBind(ref, true));
+      acr_qos__qosSend(c, AcrQos__QosRBind(ref_2, true));
       return acr_qos__qosChanNext(acr_qos__qosCsBind(st, c));
     } else if (al_equal(cur, c)) {
-      acr_qos__qosSend(c, AcrQos__QosRBind(ref, true));
+      acr_qos__qosSend(c, AcrQos__QosRBind(ref_2, true));
       return acr_qos__qosChanNext(st);
     } else {
-      acr_qos__qosSend(c, AcrQos__QosRBind(ref, null));
+      acr_qos__qosSend(c, AcrQos__QosRBind(ref_2, null));
       return acr_qos__qosChanNext(acr_qos__qosCsBump(st, "bind_rejected", 1n));
     }
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrQos__QosCStats")) {
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const from = __xar_msg.replyTo;
-    acr_qos__qosSend(from, AcrQos__QosRStats(ref, acr_qos__qosCsSnapshot(st)));
+    acr_qos__qosSend(from, AcrQos__QosRStats(ref_2, acr_qos__qosCsSnapshot(st)));
     return acr_qos__qosChanNext(st);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrQos__QosCClose")) {
-    const ref = __xar_msg.ref;
+    const ref_2 = __xar_msg.ref;
     const from = __xar_msg.replyTo;
     const st1 = acr_qos__qosCsClose(st);
-    acr_qos__qosSend(from, AcrQos__QosRAck(ref));
+    acr_qos__qosSend(from, AcrQos__QosRAck(ref_2));
     return acr_qos__qosChanNext(st1);
   }
   if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "AcrQos__QosWatchDown")) {
@@ -2988,9 +2995,9 @@ function acr_qos__qosChanBind(ch) {
 /** @template V @param {Pid<AcrQos__QosChanCmd<V>>} ch @param {V} x @caps (!io !actors) @returns {AcrQos__QosSendResult} */
 function acr_qos__qosTrySend(ch, x) {
   const me = self();
-  const ref = acr_qos__qosFreshRef();
-  send(ch, AcrQos__QosPut(ref, x, null, me));
-  return acr_qos__qosSentOf(tail(acr_qos__qosCwWait(ch, ref, 25n, -1n)));
+  const ref_2 = acr_qos__qosFreshRef();
+  send(ch, AcrQos__QosPut(ref_2, x, null, me));
+  return acr_qos__qosSentOf(tail(acr_qos__qosCwWait(ch, ref_2, 25n, -1n)));
 }
 
 /**
@@ -3001,12 +3008,12 @@ function acr_qos__qosTrySend(ch, x) {
 /** @template V @param {Pid<AcrQos__QosChanCmd<V>>} ch @param {V} x @param {bigint} timeoutMs @caps (!io !actors) @returns {AcrQos__QosSendResult} */
 function acr_qos__qosSendBackpressure(ch, x, timeoutMs) {
   const me = self();
-  const ref = acr_qos__qosFreshRef();
-  send(ch, AcrQos__QosPut(ref, x, true, me));
-  const w = acr_qos__qosCwWait(ch, ref, 25n, acr_qos__qosDeadline(timeoutMs));
+  const ref_2 = acr_qos__qosFreshRef();
+  send(ch, AcrQos__QosPut(ref_2, x, true, me));
+  const w = acr_qos__qosCwWait(ch, ref_2, 25n, acr_qos__qosDeadline(timeoutMs));
   if (al_eq(head(w), sym(":timeout"))) {
-    send(ch, AcrQos__QosPutCancel(ref, me));
-    return acr_qos__qosSendSettle(ch, ref, null, null);
+    send(ch, AcrQos__QosPutCancel(ref_2, me));
+    return acr_qos__qosSendSettle(ch, ref_2, null, null);
   } else {
     return acr_qos__qosSentOf(tail(w));
   }
@@ -3020,12 +3027,12 @@ function acr_qos__qosSendBackpressure(ch, x, timeoutMs) {
 /** @template V @param {Pid<AcrQos__QosChanCmd<V>>} ch @param {bigint} timeoutMs @caps (!io !actors) @returns {AcrQos__QosRecvResult<V>} */
 function acr_qos__qosRecv(ch, timeoutMs) {
   const me = self();
-  const ref = acr_qos__qosFreshRef();
-  send(ch, AcrQos__QosTake(ref, al_bool((!(timeoutMs === 0n))), me));
-  const w = acr_qos__qosCwWait(ch, ref, 25n, ((timeoutMs > 0n) ? acr_qos__qosDeadline(timeoutMs) : -1n));
+  const ref_2 = acr_qos__qosFreshRef();
+  send(ch, AcrQos__QosTake(ref_2, al_bool((!(timeoutMs === 0n))), me));
+  const w = acr_qos__qosCwWait(ch, ref_2, 25n, ((timeoutMs > 0n) ? acr_qos__qosDeadline(timeoutMs) : -1n));
   if (al_eq(head(w), sym(":timeout"))) {
-    send(ch, AcrQos__QosTakeCancel(ref, me));
-    return acr_qos__qosRecvSettle(ch, ref, null, null);
+    send(ch, AcrQos__QosTakeCancel(ref_2, me));
+    return acr_qos__qosRecvSettle(ch, ref_2, null, null);
   } else {
     return acr_qos__qosItemOf(tail(w));
   }
@@ -3045,9 +3052,9 @@ function acr_qos__qosChanStats(ch) {
 /** @template V @param {Pid<AcrQos__QosChanCmd<V>>} ch @caps (!io !actors) @returns {boolean} */
 function acr_qos__qosChanClose(ch) {
   const me = self();
-  const ref = acr_qos__qosFreshRef();
-  send(ch, AcrQos__QosCClose(ref, me));
-  acr_qos__qosCwWait(ch, ref, 25n, -1n);
+  const ref_2 = acr_qos__qosFreshRef();
+  send(ch, AcrQos__QosCClose(ref_2, me));
+  acr_qos__qosCwWait(ch, ref_2, 25n, -1n);
   return true;
 }
 

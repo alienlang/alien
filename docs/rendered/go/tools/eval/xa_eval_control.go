@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 111 fns, 0 structs | 28 effectful]
+// [Alien pure view (go) | 113 fns, 0 structs | 30 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -122,6 +125,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -249,7 +263,7 @@ func xaeUnsyncDepth(genv []any, gSync []any, ng []any) []any {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalNtRawD(expr any, lenv any, genv any, d int64) any {
 	if pairp(expr) {
-		if alTruthy(xaeDepthLimitP(d, genv)) {
+		if alTruthy(xaeDepthLimitM(d, genv)) {
 			return xaeRaise("Maximum recursion depth exceeded")
 		} else {
 			return xaeEvalRawD(expr, lenv, genv, alWrap((d + 1)))
@@ -266,19 +280,25 @@ func xaeEvalNtRaw(expr any, lenv any, genv any) any {
 	return xaeEvalNtRawD(expr, lenv, genv, xaeGenvDepth(genv))
 }
 
-// Fast single-value non-tail evaluation threading unboxed depth `d` (bound variables never hold multi-value envelopes).
+// Fast single-value non-tail evaluation threading unboxed depth `d`, with inline 2-frame lexical hit fast path.
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalNtD(expr any, lenv any, genv any, d int64) any {
 	if symbolp(expr) {
-		v := xaeEnvLookup(expr, lenv, genv)
-		return alValues(func() any { if alTruthy(functionp(v)) { return xaeChkNotTraitValue(expr, v) }; return v }(), genv)
+		if (pairp(lenv) && alEq(alHead(alHead(lenv)), expr)) {
+			return alValues(alTail(alHead(lenv)), genv)
+		} else if (pairp(lenv) && pairp(alTail(lenv)) && alEq(alHead(alHead(alTail(lenv))), expr)) {
+			return alValues(alTail(alHead(alTail(lenv))), genv)
+		} else {
+			v := xaeEnvLookup(expr, lenv, genv)
+			return alValues(func() any { if alTruthy(functionp(v)) { return xaeChkNotTraitValue(expr, v) }; return v }(), genv)
+		}
 	} else if pairp(expr) {
-		if alTruthy(xaeDepthLimitP(d, genv)) {
+		if alTruthy(xaeDepthLimitM(d, genv)) {
 			return xaeRaise("Maximum recursion depth exceeded")
 		} else {
 			v, ng := xaeEvalRawD(expr, lenv, genv, alWrap((d + 1)))
-			return alValues(xaeSingle(v), ng)
+			return alValues(xaeSingleM(v), ng)
 		}
 	} else {
 		return alValues(expr, genv)
@@ -414,40 +434,69 @@ func xaeEvalLetBndsD(bnds any, lenv any, genv any, d int64, bodyEnv XaeLenv, see
 		return alValues(bodyEnv, genv)
 	} else if pairp(bnds) {
 		b := alHead(bnds)
-		vsym := func() any { if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return func() any { if symbolp(alHead(b)) { return alHead(b) }; return xaeT21aExtractBindLhs(alHead(b), xaeGenvStructs(genv)) }() }; return nil }()
-		if (!(vsym == nil)) {
-			key := stringDowncase(alStr(vsym))
-			if (alTruthy(seen) && alHas(seen, key)) {
-				return xaeRaise(alCat("Duplicate binding ", alStr(vsym), " in ", who))
-			} else {
-				v, ng0 := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
-				rest := alTail(bnds)
-				ng1 := xaeGenvMarkHotIf(vsym, ng0)
-				nextEnv := alCons(alCons(vsym, v), bodyEnv)
-				_, ng := xaeT12CheckTypedBinder(alHead(b), alCons(alCons(vsym, v), lenv), ng1, who)
-				if (rest == nil) {
-					return alValues(nextEnv, ng)
-				} else {
-					return xaeEvalLetBndsD(
-						rest,
-						lenv,
-						ng,
-						d,
-						nextEnv,
-						alPut(alOr(seen, func() any { return map[any]any{} }), key, true),
-						who,
-					)
-				}
-			}
+		rest := alTail(bnds)
+		if ((seen == nil) &&
+			(rest == nil) &&
+			pairp(b) &&
+			symbolp(alHead(b)) &&
+			(!(alHead(b) == nil)) &&
+			pairp(alTail(b)) &&
+			(alTail(alTail(b)) == nil)) {
+			vsym := alHead(b)
+			v, ng0 := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
+			return alValues(alCons(alCons(vsym, v), bodyEnv), xaeGenvMarkHotIf(vsym, ng0))
 		} else {
-			return xaeRaise(alCat("Invalid ", who, " binding: ", xaeFormatSexp(b)))
+			lhs := func() any { if pairp(b) { return alHead(b) }; return nil }()
+			vsym := func() any { if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return func() any { if symbolp(lhs) { return lhs }; return xaeT21aExtractBindLhs(lhs, xaeGenvStructs(genv)) }() }; return nil }()
+			if (!(vsym == nil)) {
+				key := stringDowncase(alStr(vsym))
+				if (alTruthy(seen) && alHas(seen, key)) {
+					return xaeRaise(alCat("Duplicate binding ", alStr(vsym), " in ", who))
+				} else {
+					v, ng0 := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
+					ng1 := xaeGenvMarkHotIf(vsym, ng0)
+					nextEnv := alCons(alCons(vsym, v), bodyEnv)
+					if symbolp(lhs) {
+						if (rest == nil) {
+							return alValues(nextEnv, ng1)
+						} else {
+							return xaeEvalLetBndsD(
+								rest,
+								lenv,
+								ng1,
+								d,
+								nextEnv,
+								alPut(alOr(seen, func() any { return map[any]any{} }), key, true),
+								who,
+							)
+						}
+					} else {
+						_, ng := xaeT12CheckTypedBinder(lhs, alCons(alCons(vsym, v), lenv), ng1, who)
+						if (rest == nil) {
+							return alValues(nextEnv, ng)
+						} else {
+							return xaeEvalLetBndsD(
+								rest,
+								lenv,
+								ng,
+								d,
+								nextEnv,
+								alPut(alOr(seen, func() any { return map[any]any{} }), key, true),
+								who,
+							)
+						}
+					}
+				}
+			} else {
+				return xaeRaise(alCat("Invalid ", who, " binding: ", xaeFormatSexp(b)))
+			}
 		}
 	} else {
 		return xaeRaise(alCat("Malformed ", who, " bindings list"))
 	}
 }
 
-// Evaluates sequential let* bindings left-to-right, extending the lexical environment after each initializer.
+// Evaluates sequential let* bindings left-to-right, fast-pathing plain untyped symbol binders.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalLetstarBndsD(bnds any, lenv any, genv any, d int64) any {
 	if (bnds == nil) {
@@ -461,8 +510,12 @@ func xaeEvalLetstarBndsD(bnds any, lenv any, genv any, d int64) any {
 				v, ng0 := xaeEvalNtD(alHead(alTail(b)), lenv, genv, d)
 				nlenv := alCons(alCons(vsym, v), lenv)
 				ng1 := xaeGenvMarkHotIf(vsym, ng0)
-				_, ng2 := xaeT12CheckTypedBinder(lhs, nlenv, ng1, "let*")
-				return xaeEvalLetstarBndsD(alTail(bnds), nlenv, ng2, d)
+				if symbolp(lhs) {
+					return xaeEvalLetstarBndsD(alTail(bnds), nlenv, ng1, d)
+				} else {
+					_, ng2 := xaeT12CheckTypedBinder(lhs, nlenv, ng1, "let*")
+					return xaeEvalLetstarBndsD(alTail(bnds), nlenv, ng2, d)
+				}
 			} else {
 				return xaeRaise(alCat("Invalid let* binding: ", xaeFormatSexp(b)))
 			}
@@ -893,13 +946,21 @@ func xaeDispatchBuiltinD(bname AlSym, argVals any, genv any, d int64) any {
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeApplyCloCapsD(desc any, argVals any, genv any, d int64) (any, any) {
-	ctx := xaeGenvCaps(genv)
-	nctx := xaeCapsNarrow(ctx, xaeCapsResolve(alVecGetOr(desc, 13, -1), argVals, genv))
-	if (nctx == ctx) {
+	dc := func() any { if (alLen(desc) > 13) { return alAt(desc, 13) }; return -1 }()
+	if (alTruthy(fixnump(dc)) && (dc < 0)) {
 		return xaeApplyCloD(desc, argVals, genv, d)
 	} else {
-		res, ng := xaeApplyCloD(desc, argVals, xaeGenvWithCaps(genv, nctx), d)
-		return res, xaeGenvWithCaps(ng, ctx)
+		ctx := func() any { if (alLen(genv) > 18) { return alAt(genv, 18) }; return 767 }()
+		nctx := xaeCapsNarrow(
+			ctx,
+			func() any { if alTruthy(fixnump(dc)) { return dc }; return xaeCapsResolve(dc, argVals, genv) }(),
+		)
+		if (nctx == ctx) {
+			return xaeApplyCloD(desc, argVals, genv, d)
+		} else {
+			res, ng := xaeApplyCloD(desc, argVals, alPut(genv, 18, nctx), d)
+			return res, alPut(ng, 18, ctx)
+		}
 	}
 }
 
@@ -915,17 +976,17 @@ func xaeApplyDescD(desc any, argVals any, genv any, d int64) any {
 	}
 }
 
-// Applies an interpreted closure: binds parameters, runs guards and contracts, then evaluates the body.
+// Applies an interpreted closure: fast-paths untyped and plain-typed same-env defs before general guards/contracts.
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
-func xaeApplyCloD(desc any, argVals any, genv any, d int64) (any, any) {
+func xaeApplyCloD(desc any, argVals any, genv any, d int64) any {
 	params := alAt(desc, 1)
 	body := alAt(desc, 2)
 	clenv := alAt(desc, 3)
 	cgenv := alAt(desc, 4)
 	cname := alAt(desc, 5)
 	flags := alAt(desc, 11)
-	sameEnv := alEq(xaeGenvId(cgenv), xaeGenvId(genv))
+	sameEnv := alEq(alAt(cgenv, 7), alAt(genv, 7))
 	if ((flags == 0) && alTruthy(sameEnv)) {
 		callLenv := xaeBindParamsFast(params, argVals, clenv, cname)
 		if (pairp(body) && (alTail(body) == nil)) {
@@ -933,6 +994,12 @@ func xaeApplyCloD(desc any, argVals any, genv any, d int64) (any, any) {
 		} else {
 			return xaeEvalSeqD(body, callLenv, genv, d)
 		}
+	} else if (alTruthy(sameEnv) && ((flags & -135) == 0)) {
+		callLenv := xaeBindParamsFast(params, argVals, clenv, cname)
+		if (!((flags & 2) == 0)) {
+			xaeCheckPtypes(alAt(desc, 9), argVals, alAt(genv, 5), cname)
+		}
+		return xaeCallTypedBodyD(body, callLenv, genv, flags, alAt(desc, 10), cname, d)
 	} else {
 		reqs := alAt(desc, 6)
 		ens := alAt(desc, 7)
@@ -958,24 +1025,29 @@ func xaeApplyCloD(desc any, argVals any, genv any, d int64) (any, any) {
 				)
 			}
 		}()
-		useGenv := func() any { if ((!((flags & 32) == 0)) && (xaeGenvHotRedef(useGenv0) == 0)) { return alPut(useGenv0, 16, 1) }; return useGenv0 }()
+		useGenv := func() any { if ((!((flags & 32) == 0)) && (alAt(useGenv0, 16) == 0)) { return alPut(useGenv0, 16, 1) }; return useGenv0 }()
 		chkCtr := xaeGenvCtr(useGenv)
 		hasRt := (!((flags & 4) == 0))
+		hasLg := (!((flags & 64) == 0))
 		effArgs := func() any { if ((flags & 16) == 0) { return argVals }; return xaePackRestArgs(argVals, alAt(desc, 12), cname) }()
 		callLenv := xaeBindParamsFast(params, effArgs, clenv, cname)
 		_ptchk := func() any {
 			if (!((flags & 2) == 0)) {
 				if ((flags & 8) == 0) {
-					xaeCheckPtypes(ptypes, effArgs, xaeGenvStructs(useGenv), cname)
-					return xaeT21CheckEntryGuards(ptypes, rawRt, effArgs, cname)
+					xaeCheckPtypes(ptypes, effArgs, alAt(useGenv, 5), cname)
+					if alTruthy(hasLg) {
+						return xaeT21CheckEntryGuards(ptypes, rawRt, effArgs, cname)
+					} else {
+						return true
+					}
 				} else {
-					return xaeCheckLamPtypes(params, ptypes, effArgs, xaeGenvStructs(useGenv))
+					return xaeCheckLamPtypes(params, ptypes, effArgs, alAt(useGenv, 5))
 				}
 			} else {
 				return nil
 			}
 		}()
-		rt := func() any { if (alTruthy(hasRt) && ((flags & 8) == 0)) { return xaeT21RtLenvar(rawRt, ptypes, effArgs) }; return rawRt }()
+		rt := func() any { if (alTruthy(hasRt) && alTruthy(hasLg) && ((flags & 8) == 0)) { return xaeT21RtLenvar(rawRt, ptypes, effArgs) }; return rawRt }()
 		if (((chkCtr == nil) || ((flags & 1) == 0)) && alTruthy(sameEnv)) {
 			if alTruthy(hasRt) {
 				return xaeEvalSeqRtD(body, callLenv, useGenv, rt, cname, d)
@@ -996,13 +1068,13 @@ func xaeApplyCloD(desc any, argVals any, genv any, d int64) (any, any) {
 					}
 				} else {
 					res, _ := func() any { if alTruthy(hasRt) { return xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d) }; return xaeEvalSeqD(body, callLenv, ng2, d) }()
-					return res, genv
+					return alValues(res, genv)
 				}
 			} else {
 				res, ng3 := func() any { if alTruthy(hasRt) { return xaeEvalSeqRtD(body, callLenv, ng2, rt, cname, d) }; return xaeEvalSeqD(body, callLenv, ng2, d) }()
 				ensLenv := xaeT12BindEnsResults(res, callLenv)
 				_, ng4 := xaeCheckContractList(ens, ensLenv, ng3, "ensures", cname)
-				return res, func() any { if alTruthy(sameEnv) { return xaeUnsyncDepth(useGenv, gSync, ng4) }; return genv }()
+				return alValues(res, func() any { if alTruthy(sameEnv) { return xaeUnsyncDepth(useGenv, gSync, ng4) }; return genv }())
 			}
 		}
 	}
@@ -1059,25 +1131,26 @@ func xaeApplyDescOtherD(kind any, desc any, argVals any, genv any, d int64) any 
 		if (!(n == ar)) {
 			return xaeRaise(alCat("Type error: trait method ", m, " expects ", alStr(ar), " arguments"))
 		} else {
-			smap := xaeGenvStructs(genv)
-			trec := xaeLookupTrait(tr, smap)
+			smap := alAt(genv, 5)
+			trec := alGet(smap, func() any { if (alLen(desc) > 5) { return alAt(desc, 5) }; return xaeTraitKey(tr) }())
 			if ((self == 0) && pairp(argVals) && alTruthy(xaeT18bDynValP(alHead(argVals)))) {
 				return xaeT18bDispDyn(alHead(argVals), tr, m, argVals, smap, genv, d)
 			} else if ((!(trec == nil)) && alTruthy(xaeT15MpTraitP(trec))) {
 				return xaeT15DispMp(trec, tr, m, argVals, smap, genv, d)
 			} else {
 				sv := nth(self, argVals)
-				rty := xaeTraitDispKey(tr, m, self, argVals, smap)
+				rty := xaeTraitDispKeyTrec(trec, tr, m, self, argVals, smap)
 				ty := func() any { if (rty == nil) { return xaeTraitValTyname(sv, smap) }; return rty }()
 				impl := func() any { if (rty == nil) { return nil }; return xaeLookupImpl(tr, ty, smap) }()
 				if (impl == nil) {
 					return xaeRaise(alCat("Type error: type ", ty, " does not implement trait ", tr, " (calling trait method ", m, ")"))
 				} else {
-					fn := func() any { if (alGet(impl, alSym(m)) == nil) { return nil }; return alGet(xaeGenvBindings(genv), xaeImplFnSym(tr, ty, m)) }()
+					msym := func() any { if (alLen(desc) > 6) { return alAt(desc, 6) }; return alSym(m) }()
+					fn := func() any { if (alGet(impl, msym) == nil) { return nil }; return alGet(alAt(genv, 0), xaeImplFnSym(tr, ty, m)) }()
 					if (!alTruthy(functionp(fn))) {
 						return xaeRaise(alCat("Type error: impl of trait ", tr, " for type ", ty, " defines no method ", m))
 					} else {
-						_at := xaeTraitChkArgTys(tr, m, ty, argVals, smap)
+						_at := xaeTraitChkArgTysTrec(trec, tr, m, ty, argVals, smap)
 						return xaeApplyTailD(fn, argVals, genv, d)
 					}
 				}
@@ -1178,7 +1251,108 @@ func xaeCallPlainD(desc any, args any, lenv any, genv any, d int64) any {
 	}
 }
 
-// Directly evaluates up to four arguments for a plain same-environment closure.
+// Fast typed body entry for `xae-call-typed-d` avoiding genv slot-10 copies when bit 7 (`no-tc`) is set,
+// hot builtins are unshadowed, and no enclosing tail-return check frame matches the current depth.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeCallTypedBodyD(body any, frame any, genv any, flags int64, rt any, cname any, d int64) any {
+	if ((flags & 4) == 0) {
+		return xaeCallPlainBody(body, frame, genv, d)
+	} else if ((!((flags & 128) == 0)) &&
+		(alAt(genv, 16) == 0) &&
+		alTruthy(func() any {
+			cur := alAt(genv, 10)
+			return ((cur == nil) || (!(alHead(cur) == d)))
+		}())) {
+		if alTruthy(xaeDepthLimitM(d, genv)) {
+			return xaeRaise("Maximum recursion depth exceeded")
+		} else {
+			res, ng := func() any { if (pairp(body) && (alTail(body) == nil)) { return xaeEvalRawD(alHead(body), frame, genv, alWrap((d + 1))) }; return xaeEvalSeqD(body, frame, genv, alWrap((d + 1))) }()
+			return alValues(func() any { if (alEq(rt, 1) && alTruthy(fixnump(res))) { return res }; return xaeCheckRets([]any{rt}, res, alAt(ng, 5), cname) }(), ng)
+		}
+	} else {
+		return xaeEvalSeqRtD(body, frame, genv, rt, cname, d)
+	}
+}
+
+// Inline scalar parameter type check (0=any, 1=i64 fixnum) falling back to `xae-check-ptypes` for compound types or errors.
+// macro
+func xaePtOkFast(pt any, v any) any {
+	return alQuasiquote(alList(alSym("or"), alList(alSym("eq"), alUnquote(pt), 0), alList(alSym("and"), alList(alSym("eq"), alUnquote(pt), 1), alList(alSym("fixnump"), alUnquote(v)))))
+}
+
+// Directly evaluates 1..3 arguments for a plain-typed same-environment closure (flags in {2,4,6,130,132,134})
+// without allocating an argument list or calling `xae-apply-clo-d`.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeCallTypedD(desc any, args any, lenv any, genv any, d int64) any {
+	params := alAt(desc, 1)
+	body := alAt(desc, 2)
+	clenv := alAt(desc, 3)
+	cname := alAt(desc, 5)
+	pts := alAt(desc, 9)
+	rt := alAt(desc, 10)
+	flags := alAt(desc, 11)
+	if ((params == nil) && (args == nil)) {
+		return xaeCallTypedBodyD(body, clenv, genv, flags, rt, cname, d)
+	} else if (!(pairp(params) && pairp(args))) {
+		return xaeEvalCallArgsD(desc, args, lenv, genv, d)
+	} else {
+		p1 := alTail(params)
+		a1 := alTail(args)
+		if ((p1 == nil) && (a1 == nil)) {
+			v0, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			if ((!((flags & 2) == 0)) && pairp(pts) && (!(alTruthy(xaePtOkFast(alHead(pts), v0))))) {
+				xaeCheckPtypes(pts, []any{v0}, alAt(ng1, 5), cname)
+			}
+			return xaeCallTypedBodyD(body, alCons(alCons(alHead(params), v0), clenv), ng1, flags, rt, cname, d)
+		} else if (!(pairp(p1) && pairp(a1))) {
+			return xaeEvalCallArgsD(desc, args, lenv, genv, d)
+		} else {
+			p2 := alTail(p1)
+			a2 := alTail(a1)
+			if ((p2 == nil) && (a2 == nil)) {
+				v0, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+				v1, ng2 := xaeEvalNtD(alHead(a1), lenv, ng1, d)
+				if ((!((flags & 2) == 0)) &&
+					pairp(pts) &&
+					((!(alTruthy(xaePtOkFast(alHead(pts), v0)))) ||
+						(pairp(alTail(pts)) && (!(alTruthy(xaePtOkFast(alHead(alTail(pts)), v1))))))) {
+					xaeCheckPtypes(pts, []any{v0, v1}, alAt(ng2, 5), cname)
+				}
+				return xaeCallTypedBodyD(
+					body,
+					alCons(alCons(alHead(p1), v1), alCons(alCons(alHead(params), v0), clenv)),
+					ng2,
+					flags,
+					rt,
+					cname,
+					d,
+				)
+			} else if (pairp(p2) && (alTail(p2) == nil) && pairp(a2) && (alTail(a2) == nil)) {
+				v0, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+				v1, ng2 := xaeEvalNtD(alHead(a1), lenv, ng1, d)
+				v2, ng3 := xaeEvalNtD(alHead(a2), lenv, ng2, d)
+				if (!((flags & 2) == 0)) {
+					xaeCheckPtypes(pts, []any{v0, v1, v2}, alAt(ng3, 5), cname)
+				}
+				return xaeCallTypedBodyD(
+					body,
+					alCons(alCons(alHead(p2), v2), alCons(alCons(alHead(p1), v1), alCons(alCons(alHead(params), v0), clenv))),
+					ng3,
+					flags,
+					rt,
+					cname,
+					d,
+				)
+			} else {
+				return xaeEvalCallArgsD(desc, args, lenv, genv, d)
+			}
+		}
+	}
+}
+
+// Directly evaluates up to four arguments for a plain or simple-typed same-environment closure.
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeCallFnDirectD(fn any, args any, lenv any, genv any, d int64) any {
@@ -1188,10 +1362,24 @@ func xaeCallFnDirectD(fn any, args any, lenv any, genv any, d int64) any {
 	} else {
 		desc := fn()
 		if (alEq(alAt(desc, 0), alSym("xae-clo")) &&
-			(alAt(desc, 11) == 0) &&
-			alEq(xaeGenvId(alAt(desc, 4)), xaeGenvId(genv)) &&
-			alTruthy(xaeCapsKeepsP(xaeGenvCaps(genv), alVecGetOr(desc, 13, -1)))) {
-			return xaeCallPlainD(desc, args, lenv, genv, d)
+			alEq(alAt(alAt(desc, 4), 7), alAt(genv, 7)) &&
+			alTruthy(func() any {
+				dc := func() any { if (alLen(desc) > 13) { return alAt(desc, 13) }; return -1 }()
+				return alOr(
+					alAnd(fixnump(dc), func() any { return (dc < 0) }),
+					func() any {
+						return xaeCapsKeepsP(func() any { if (alLen(genv) > 18) { return alAt(genv, 18) }; return 767 }(), dc)
+					},
+				)
+			}())) {
+			fl := alAt(desc, 11)
+			if (fl == 0) {
+				return xaeCallPlainD(desc, args, lenv, genv, d)
+			} else if ((fl & -135) == 0) {
+				return xaeCallTypedD(desc, args, lenv, genv, d)
+			} else {
+				return xaeEvalCallArgsD(desc, args, lenv, genv, d)
+			}
 		} else {
 			return xaeEvalCallArgsD(desc, args, lenv, genv, d)
 		}

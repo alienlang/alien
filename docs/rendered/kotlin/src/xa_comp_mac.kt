@@ -2145,6 +2145,12 @@ fun xaBuiltinInfoI32(name: Any?): Any? {
         name == "i32-vec-argon2-fill-block" -> {
             return listOf(7L, "rt_b_i32_vec_argon2_fill_block", "rt_clo_i32_vec_argon2_fill_block")
         }
+        name == "i32-vec-vp8l-xform" -> {
+            return listOf(6L, "rt_b_i32_vec_vp8l_xform", "rt_clo_i32_vec_vp8l_xform")
+        }
+        name == "i32-vec-jpeg-idct8x8" -> {
+            return listOf(5L, "rt_b_i32_vec_jpeg_idct8x8", "rt_clo_i32_vec_jpeg_idct8x8")
+        }
         else -> {
             return null
         }
@@ -2198,6 +2204,9 @@ fun xaBuiltinInfoI(name: Any?): Any? {
         }
         name == "i64-vec-ecc" -> {
             return listOf(4L, "rt_b_i64_vec_ecc", "rt_clo_i64_vec_ecc")
+        }
+        name == "i64-vec-jpeg-fdct8x8" -> {
+            return listOf(7L, "rt_b_i64_vec_jpeg_fdct8x8", "rt_clo_i64_vec_jpeg_fdct8x8")
         }
         name == "i64-popcnt" -> {
             return listOf(1L, "rt_b_i64_popcnt", "rt_clo_i64_popcnt")
@@ -2295,6 +2304,12 @@ fun xaBuiltinInfoU8(name: Any?): Any? {
         }
         name == "u8-vec-resample-v16" -> {
             return listOf(8L, "rt_b_u8_vec_resample_v16", "rt_clo_u8_vec_resample_v16")
+        }
+        name == "u8-vec-png-unfilter-row" -> {
+            return listOf(9L, "rt_b_u8_vec_png_unfilter_row", "rt_clo_u8_vec_png_unfilter_row")
+        }
+        name == "u8-vec-vp8-lpf" -> {
+            return listOf(6L, "rt_b_u8_vec_vp8_lpf", "rt_clo_u8_vec_vp8_lpf")
         }
         name == "u8-vec-find" -> {
             return listOf(3L, "rt_b_u8_vec_find", "rt_clo_u8_vec_find")
@@ -5227,7 +5242,8 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                     (argc == 3L &&
                         xaStrIn(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec") != null) ||
                     (argc == 4L &&
-                        xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc") != null)) -> {
+                        xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc") != null) ||
+                    (argc == 7L && hname == "i64-vec-jpeg-fdct8x8")) -> {
                     return "i64-vec"
                 }
                 ((argc == 1L && hname == "i32-vec-from-list") ||
@@ -5235,7 +5251,9 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                     (argc == 3L &&
                         xaStrIn(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec") != null) ||
                     (argc == 4L && hname == "i32-vec-filter-sel") ||
-                    (argc == 5L && xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel") != null) ||
+                    (argc == 5L &&
+                        xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel", "i32-vec-jpeg-idct8x8") != null) ||
+                    (argc == 6L && hname == "i32-vec-vp8l-xform") ||
                     (argc == 7L && xaStrIn(hname, "i32-vec-pack-cond", "i32-vec-argon2-fill-block") != null) ||
                     (argc == 8L && hname == "u8-vec-resample-h") ||
                     (argc == 10L && hname == "f32-vec-rng-select")) -> {
@@ -5252,10 +5270,11 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                     (argc == 5L &&
                         xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy") != null) ||
                     (argc == 6L &&
-                        xaStrIn(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4") != null) ||
+                        xaStrIn(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4", "u8-vec-vp8-lpf") != null) ||
                     (argc == 7L && xaStrIn(hname, "u8-vec-deinterleave", "u8-vec-interleave") != null) ||
                     (argc == 8L &&
-                        xaStrIn(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16") != null)) -> {
+                        xaStrIn(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16") != null) ||
+                    (argc == 9L && hname == "u8-vec-png-unfilter-row")) -> {
                     return "u8-vec"
                 }
                 (argc == 2L && hname == "ffi-read-cstr") -> {

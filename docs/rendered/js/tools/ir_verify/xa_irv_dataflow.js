@@ -7,16 +7,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -38,7 +36,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
@@ -641,6 +640,7 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
     case 38n:
     case 135n:
     case 143n:
+    case 245n:
     {
       const d = xavI1(ins);
       const w = (() => {
@@ -650,6 +650,7 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
             return 1n;
           }
           case 143n:
+          case 245n:
           {
             return 2n;
           }
@@ -671,6 +672,8 @@ function xavStepFpmCore(ins, rsp, framed, fpm, rmask, wmask) {
     case 44n:
     case 187n:
     case 120n:
+    case 246n:
+    case 247n:
     {
       const d = xavI1(ins);
       const f0 = xavFpmDelReg(fpm, xavI1(ins));
@@ -818,10 +821,15 @@ function xavFpmUsPut(fpm, u) {
 /** @param {XaiFpMap} fpm @returns {boolean} */
 function xavFpmBareP(fpm) {
   const n = al_len(fpm);
-  return (
-    al_bool((n === 0n)) ||
-    al_bool((n === al_wrap(((fpm.has(40n) ? 1n : 0n) + (fpm.has(41n) ? 1n : 0n)))))
-  );
+  if ((n === 0n)) {
+    return true;
+  } else if ((n > 2n)) {
+    return null;
+  } else if ((n === 1n)) {
+    return (al_bool(fpm.has(40n)) || al_bool(fpm.has(41n)));
+  } else {
+    return (al_bool(fpm.has(40n)) && al_bool(fpm.has(41n)));
+  }
 }
 
 /** Nursery headroom state (fpm key 41): `(list hp-rem alloc-grant rdi-k hp-cand hp-pre)` or nil when all empty. */
@@ -991,72 +999,105 @@ function xavAmirHpR12OkP(ins, fpm, r12b) {
   }
 }
 
-/** Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing onto `fpm-out`. */
+/**
+ * Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing
+ * onto `fpm-out` with zero list/map allocations when headroom state is absent or unchanged.
+ */
 /** @param {readonly unknown[]} ins @param {bigint} op @param {bigint} wmask @param {boolean} r12BorrowedP @param {XaiFpMap} fpm @param {XaiFpMap} fpmOut @returns {XaiFpMap} */
 function xavAmirHpStep(ins, op, wmask, r12BorrowedP, fpm, fpmOut) {
   if (al_truthy(r12BorrowedP)) {
-    return xavFpmHpPut(fpmOut, null);
+    if ((al_eq(fpmOut, fpm) && (xavFpmHp(fpm) === null))) {
+      return fpmOut;
+    } else {
+      return xavFpmHpPut(fpmOut, null);
+    }
   } else {
     const hp = xavFpmHp(fpm);
-    const rem = ((hp === null) ? 0n : nth(0n, hp));
-    const grant = ((hp === null) ? 0n : nth(1n, hp));
-    const rk = ((hp === null) ? 0n : nth(2n, hp));
-    const hc = ((hp === null) ? 0n : nth(3n, hp));
-    const pre = ((hp === null) ? null : nth(4n, hp));
-    const rk1 = (((op === 4n) && (xavI1(ins) === 7n)) ? (() => {
-      const k = xavI2(ins);
-      if ((al_truthy(fixnump(k)) && (k > 0n) && ((k & 7n) === 0n))) {
-        return k;
+    if (((hp === null) && (!((op === 4n) || (op === 14n) || (op === 1n))))) {
+      if (al_eq(fpmOut, fpm)) {
+        return fpmOut;
       } else {
-        return 0n;
+        return xavFpmHpPut(fpmOut, null);
       }
-    })() : ((!((wmask & 128n) === 0n)) ? 0n : rk));
-    if ((!((wmask & 8192n) === 0n))) {
-      return xavFpmHpPut(fpmOut, [0n, 0n, rk1, 0n, null]);
-    } else if ((!((wmask & 4096n) === 0n))) {
-      const rem1 = (((op === 11n) && (xavI1(ins) === 12n) && al_truthy(fixnump(xavI2(ins))) && (rem >= xavI2(ins))) ? al_wrap((rem - xavI2(ins))) : (((op === 14n) &&
-        (xavI1(ins) === 12n) &&
-        (xavI2(ins) === 0n) &&
-        al_truthy(fixnump(xavI3(ins))) &&
-        (grant >= xavI3(ins))) ? al_wrap((grant - xavI3(ins))) : (((op === 14n) &&
-        (xavI1(ins) === 12n) &&
-        (xavI2(ins) === 12n) &&
-        al_truthy(fixnump(xavI3(ins))) &&
-        (rem >= xavI3(ins))) ? al_wrap((rem - xavI3(ins))) : 0n)));
-      return xavFpmHpPut(fpmOut, [rem1, 0n, rk1, 0n, null]);
     } else {
-      const grant1 = (((wmask & 1n) === 0n) ? grant : 0n);
-      const hc1 = (hc & ((wmask ^ 65535n) & 65535n));
-      const pre0 = ((pre === null) ? null : xavHpPreDelMask(pre, wmask, null));
-      const pre1 = (((op === 14n) &&
-        (!(xavI1(ins) === 12n)) &&
-        al_truthy(fixnump(xavI3(ins))) &&
-        (xavI3(ins) > 0n) &&
-        ((xavI3(ins) & 7n) === 0n)) ? (() => {
-        const b = xavI2(ins);
-        if ((b === 12n)) {
-          return xavHpPrePut(pre0, xavI1(ins), xavI3(ins), null);
-        } else if ((xavHpPreGet(pre, b) >= 0n)) {
-          return xavHpPrePut(pre0, xavI1(ins), al_wrap((xavHpPreGet(pre, b) + xavI3(ins))), null);
+      const rem = ((hp === null) ? 0n : nth(0n, hp));
+      const grant = ((hp === null) ? 0n : nth(1n, hp));
+      const rk = ((hp === null) ? 0n : nth(2n, hp));
+      const hc = ((hp === null) ? 0n : nth(3n, hp));
+      const pre = ((hp === null) ? null : nth(4n, hp));
+      const rk1 = (((op === 4n) && (xavI1(ins) === 7n)) ? (() => {
+        const k = xavI2(ins);
+        if ((al_truthy(fixnump(k)) && (k > 0n) && ((k & 7n) === 0n))) {
+          return k;
         } else {
-          return pre0;
+          return 0n;
         }
-      })() : (((op === 11n) &&
-        (!(xavI1(ins) === 12n)) &&
-        al_truthy(fixnump(xavI2(ins))) &&
-        (xavI2(ins) > 0n) &&
-        ((xavI2(ins) & 7n) === 0n) &&
-        (xavHpPreGet(pre, xavI1(ins)) >= 0n)) ? xavHpPrePut(pre0, xavI1(ins), al_wrap((xavHpPreGet(pre, xavI1(ins)) + xavI2(ins))), null) : (((op === 1n) && (!(xavI1(ins) === 12n))) ? (() => {
-        const s = xavI2(ins);
-        if ((s === 12n)) {
-          return xavHpPrePut(pre0, xavI1(ins), 0n, null);
-        } else if ((xavHpPreGet(pre, s) >= 0n)) {
-          return xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, s), null);
+      })() : ((!((wmask & 128n) === 0n)) ? 0n : rk));
+      if ((!((wmask & 8192n) === 0n))) {
+        if (((hp === null) && (rk1 === 0n) && al_eq(fpmOut, fpm))) {
+          return fpmOut;
         } else {
-          return pre0;
+          return xavFpmHpPut(fpmOut, [0n, 0n, rk1, 0n, null]);
         }
-      })() : pre0)));
-      return xavFpmHpPut(fpmOut, [rem, grant1, rk1, hc1, pre1]);
+      } else if ((!((wmask & 4096n) === 0n))) {
+        const rem1 = (((op === 11n) && (xavI1(ins) === 12n) && al_truthy(fixnump(xavI2(ins))) && (rem >= xavI2(ins))) ? al_wrap((rem - xavI2(ins))) : (((op === 14n) &&
+          (xavI1(ins) === 12n) &&
+          (xavI2(ins) === 0n) &&
+          al_truthy(fixnump(xavI3(ins))) &&
+          (grant >= xavI3(ins))) ? al_wrap((grant - xavI3(ins))) : (((op === 14n) &&
+          (xavI1(ins) === 12n) &&
+          (xavI2(ins) === 12n) &&
+          al_truthy(fixnump(xavI3(ins))) &&
+          (rem >= xavI3(ins))) ? al_wrap((rem - xavI3(ins))) : 0n)));
+        if (((hp === null) && (rem1 === 0n) && (rk1 === 0n) && al_eq(fpmOut, fpm))) {
+          return fpmOut;
+        } else {
+          return xavFpmHpPut(fpmOut, [rem1, 0n, rk1, 0n, null]);
+        }
+      } else {
+        const grant1 = (((wmask & 1n) === 0n) ? grant : 0n);
+        const hc1 = (hc & ((wmask ^ 65535n) & 65535n));
+        const pre0 = ((pre === null) ? null : xavHpPreDelMask(pre, wmask, null));
+        const pre1 = (((op === 14n) &&
+          (!(xavI1(ins) === 12n)) &&
+          al_truthy(fixnump(xavI3(ins))) &&
+          (xavI3(ins) > 0n) &&
+          ((xavI3(ins) & 7n) === 0n)) ? (() => {
+          const b = xavI2(ins);
+          if ((b === 12n)) {
+            return xavHpPrePut(pre0, xavI1(ins), xavI3(ins), null);
+          } else if ((xavHpPreGet(pre, b) >= 0n)) {
+            return xavHpPrePut(pre0, xavI1(ins), al_wrap((xavHpPreGet(pre, b) + xavI3(ins))), null);
+          } else {
+            return pre0;
+          }
+        })() : (((op === 11n) &&
+          (!(xavI1(ins) === 12n)) &&
+          al_truthy(fixnump(xavI2(ins))) &&
+          (xavI2(ins) > 0n) &&
+          ((xavI2(ins) & 7n) === 0n) &&
+          (xavHpPreGet(pre, xavI1(ins)) >= 0n)) ? xavHpPrePut(pre0, xavI1(ins), al_wrap((xavHpPreGet(pre, xavI1(ins)) + xavI2(ins))), null) : (((op === 1n) && (!(xavI1(ins) === 12n))) ? (() => {
+          const s = xavI2(ins);
+          if ((s === 12n)) {
+            return xavHpPrePut(pre0, xavI1(ins), 0n, null);
+          } else if ((xavHpPreGet(pre, s) >= 0n)) {
+            return xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, s), null);
+          } else {
+            return pre0;
+          }
+        })() : pre0)));
+        if ((al_eq(fpmOut, fpm) && (grant1 === grant) && (rk1 === rk) && (hc1 === hc) && al_eq(pre1, pre))) {
+          return fpmOut;
+        } else if (((rem === 0n) && (grant1 === 0n) && (rk1 === 0n) && (hc1 === 0n) && (pre1 === null))) {
+          if (((hp === null) && al_eq(fpmOut, fpm))) {
+            return fpmOut;
+          } else {
+            return xavFpmHpPut(fpmOut, null);
+          }
+        } else {
+          return xavFpmHpPut(fpmOut, [rem, grant1, rk1, hc1, pre1]);
+        }
+      }
     }
   }
 }
@@ -1615,6 +1656,8 @@ function xavInstRwMasks(ins) {
     case 44n:
     case 187n:
     case 120n:
+    case 246n:
+    case 247n:
     {
       return [(xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), xavBitm(xavI1(ins)), 0n, 0n];
     }
@@ -1623,6 +1666,7 @@ function xavInstRwMasks(ins) {
     case 45n:
     case 188n:
     case 190n:
+    case 248n:
     {
       return [(xavBitm(xavI1(ins)) | (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)))), 0n, 0n, 0n];
     }
@@ -2254,7 +2298,12 @@ function xavMemAccessInfo(ins) {
     {
       return [6n, xavI2(ins), 0n, 1n];
     }
+    case 246n:
+    {
+      return [6n, xavI2(ins), 0n, 2n];
+    }
     case 42n:
+    case 247n:
     {
       return [6n, xavI2(ins), 0n, 4n];
     }
@@ -2287,6 +2336,7 @@ function xavMemAccessInfo(ins) {
       return [7n, xavI1(ins), 0n, 1n];
     }
     case 43n:
+    case 248n:
     {
       return [7n, xavI1(ins), 0n, 4n];
     }
@@ -2432,6 +2482,9 @@ function xavUpdateVkind(ins, prevIns, prevVk, prevNfx, rsp, framed, nslots, vk, 
     case 183n:
     case 235n:
     case 236n:
+    case 245n:
+    case 246n:
+    case 247n:
     {
       const d = xavI1(ins);
       return [xavVkSet(vk, d, 2n), rslots, xavNfxClr(nfx, d)];
@@ -3002,6 +3055,7 @@ function xavGprWriteSuperset(ins) {
     case 45n:
     case 188n:
     case 190n:
+    case 248n:
     case 46n:
     case 47n:
     case 48n:
@@ -3465,6 +3519,9 @@ function xavSlotEqPureOpP(op) {
     case 204n:
     case 205n:
     case 206n:
+    case 245n:
+    case 246n:
+    case 247n:
     {
       return true;
     }

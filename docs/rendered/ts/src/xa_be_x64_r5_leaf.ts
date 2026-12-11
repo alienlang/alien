@@ -1,0 +1,1227 @@
+// [Alien pure view (ts) | 47 fns, 0 structs | 0 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
+}
+
+/** Pack a list of byte integers into a raw byte string. */
+// local
+function xaR5xBytes(bs: unknown, acc: unknown): unknown {
+  if ((bs === null)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    return xaR5xBytes(tail(bs), cons(bytesByte(head(bs)), acc));
+  }
+}
+
+/** Emit raw x86-64 machine-code bytes onto an xa-asm accumulator. */
+// local
+function xaR5xRaw(acc: unknown, bs: unknown): unknown {
+  return xaAsm(acc, ascii(xaR5xBytes(bs, null)));
+}
+
+/** Compute optional REX prefix (0 if unneeded) for (reg, rm). */
+// local
+function xaR5xRex(reg: unknown, rm: unknown): unknown {
+  const r = ((reg >= 8n) ? 4n : 0n);
+  const b = ((rm >= 8n) ? 1n : 0n);
+  if (((r === 0n) && (b === 0n))) {
+    return 0n;
+  } else {
+    return (64n + r + b);
+  }
+}
+
+/** Compute reg-reg ModRM byte. */
+// local
+function xaR5xMrm(reg: unknown, rm: unknown): unknown {
+  return (192n + (al_mod(reg, 8n) * 8n) + al_mod(rm, 8n));
+}
+
+/** Emit legacy `66 [REX] 0F opc dst, src` (reg-reg). */
+// local
+function xaR5xSse2(acc: unknown, opc: unknown, dst: unknown, src: unknown): unknown {
+  const rex = xaR5xRex(dst, src);
+  const m = xaR5xMrm(dst, src);
+  return xaR5xRaw(acc, ((rex === 0n) ? [102n, 15n, opc, m] : [102n, rex, 15n, opc, m]));
+}
+
+/** Emit legacy `66 [REX] 0F 38 opc dst, src` (SSSE3 reg-reg, e.g. pshufb=0, pabsw=29). */
+// local
+function xaR5xSse38(acc: unknown, opc: unknown, dst: unknown, src: unknown): unknown {
+  const rex = xaR5xRex(dst, src);
+  const m = xaR5xMrm(dst, src);
+  return xaR5xRaw(acc, ((rex === 0n) ? [102n, 15n, 56n, opc, m] : [102n, rex, 15n, 56n, opc, m]));
+}
+
+/** Emit legacy `66 [REX.B] 0F opc /ext dst, imm8` (e.g. psrlw=113/2, psraw=113/4, psrad=114/4). */
+// local
+function xaR5xSseImm(acc: unknown, opc: unknown, ext: unknown, dst: unknown, imm: unknown): unknown {
+  const rex = xaR5xRex(0n, dst);
+  const m = xaR5xMrm(ext, dst);
+  return xaR5xRaw(acc, ((rex === 0n) ? [102n, 15n, opc, m, imm] : [102n, rex, 15n, opc, m, imm]));
+}
+
+/** Emit legacy `movd xmm, [base + disp8]` (base != rsp/rbp/r12/r13; disp=0 uses mod=0). */
+// local
+function xaR5xMovdXm(acc: unknown, xmm: unknown, base: unknown, disp: unknown): unknown {
+  const rex = xaR5xRex(xmm, base);
+  const m0 = ((al_mod(xmm, 8n) * 8n) + al_mod(base, 8n));
+  const d = al_mod((disp + 256n), 256n);
+  if ((disp === 0n)) {
+    return xaR5xRaw(acc, ((rex === 0n) ? [102n, 15n, 110n, m0] : [102n, rex, 15n, 110n, m0]));
+  } else {
+    return xaR5xRaw(acc, ((rex === 0n) ? [102n, 15n, 110n, (64n + m0), d] : [102n, rex, 15n, 110n, (64n + m0), d]));
+  }
+}
+
+/** Emit legacy `movd [base + disp8], xmm` (base != rsp/rbp/r12/r13). */
+// local
+function xaR5xMovdMx(acc: unknown, base: unknown, disp: unknown, xmm: unknown): unknown {
+  const rex = xaR5xRex(xmm, base);
+  const m0 = ((al_mod(xmm, 8n) * 8n) + al_mod(base, 8n));
+  const d = al_mod((disp + 256n), 256n);
+  if ((disp === 0n)) {
+    return xaR5xRaw(acc, ((rex === 0n) ? [102n, 15n, 126n, m0] : [102n, rex, 15n, 126n, m0]));
+  } else {
+    return xaR5xRaw(acc, ((rex === 0n) ? [102n, 15n, 126n, (64n + m0), d] : [102n, rex, 15n, 126n, (64n + m0), d]));
+  }
+}
+
+/** Emit legacy `movq xmm, [base + disp8]` (`F3 [REX] 0F 7E`, base != rsp/rbp/r12/r13). */
+// local
+function xaR5xMovqXm(acc: unknown, xmm: unknown, base: unknown, disp: unknown): unknown {
+  const rex = xaR5xRex(xmm, base);
+  const m0 = ((al_mod(xmm, 8n) * 8n) + al_mod(base, 8n));
+  const d = al_mod((disp + 256n), 256n);
+  if ((disp === 0n)) {
+    return xaR5xRaw(acc, ((rex === 0n) ? [243n, 15n, 126n, m0] : [243n, rex, 15n, 126n, m0]));
+  } else {
+    return xaR5xRaw(acc, ((rex === 0n) ? [243n, 15n, 126n, (64n + m0), d] : [243n, rex, 15n, 126n, (64n + m0), d]));
+  }
+}
+
+/** Emit legacy `movq [base + disp8], xmm` (`66 [REX] 0F D6`, base != rsp/rbp/r12/r13). */
+// local
+function xaR5xMovqMx(acc: unknown, base: unknown, disp: unknown, xmm: unknown): unknown {
+  const rex = xaR5xRex(xmm, base);
+  const m0 = ((al_mod(xmm, 8n) * 8n) + al_mod(base, 8n));
+  const d = al_mod((disp + 256n), 256n);
+  if ((disp === 0n)) {
+    return xaR5xRaw(acc, ((rex === 0n) ? [102n, 15n, 214n, m0] : [102n, rex, 15n, 214n, m0]));
+  } else {
+    return xaR5xRaw(acc, ((rex === 0n) ? [102n, 15n, 214n, (64n + m0), d] : [102n, rex, 15n, 214n, (64n + m0), d]));
+  }
+}
+
+/** Emit exact 16-bit store `mov [base + disp8], r16` (r < 8, base != rsp/rbp/r12/r13). */
+// local
+function xaR5xSt16(acc: unknown, base: unknown, disp: unknown, r: unknown): unknown {
+  const rex = xaR5xRex(r, base);
+  const m0 = ((al_mod(r, 8n) * 8n) + al_mod(base, 8n));
+  const d = al_mod((disp + 256n), 256n);
+  if ((disp === 0n)) {
+    return xaR5xRaw(acc, ((rex === 0n) ? [102n, 137n, m0] : [102n, rex, 137n, m0]));
+  } else {
+    return xaR5xRaw(acc, ((rex === 0n) ? [102n, 137n, (64n + m0), d] : [102n, rex, 137n, (64n + m0), d]));
+  }
+}
+
+/** Emit exact 3-byte store of low 24 bits of eax into [base + 0..2] (base != rsp/rbp/r12/r13). */
+// local
+function xaR5xSt3Eax(acc: unknown, base: unknown): unknown {
+  return xaAsm(xaR5xSt16(acc, base, 0n, 0n), shrRi(0n, 16n), movMr8(base, 2n, 0n));
+}
+
+/** Emit 3-byte VEX reg-reg instruction (`pp=66`, `imm < 0` omits imm8). */
+// local
+function xaR5xVex(acc: unknown, mmmmm: unknown, w: unknown, l: unknown, vvvv: unknown, opc: unknown, reg: unknown, rm: unknown, imm: unknown): unknown {
+  const rInv = ((reg >= 8n) ? 0n : 128n);
+  const bInv = ((rm >= 8n) ? 0n : 32n);
+  const b1 = (rInv + 64n + bInv + mmmmm);
+  const b2 = ((w * 128n) + ((15n - vvvv) * 8n) + (l * 4n) + 1n);
+  const m = xaR5xMrm(reg, rm);
+  return xaR5xRaw(acc, ((imm < 0n) ? [196n, b1, b2, opc, m] : [196n, b1, b2, opc, m, imm]));
+}
+
+/** Store a list of 32-bit words to [rsp + off] using scratch GPR tmp and load into xmm. */
+// local
+function xaR5xSt32s(acc: unknown, tmp: unknown, off: unknown, ws: unknown): unknown {
+  if ((ws === null)) {
+    return acc;
+  } else {
+    return xaR5xSt32s(xaAsm(acc, movRi(tmp, head(ws)), movMr32(4n, off, tmp)), tmp, (off + 4n), tail(ws));
+  }
+}
+
+/** Materialize a 128-bit constant on [rsp + off] and load into xmm. */
+// local
+function xaR5xLd128(acc: unknown, xmm: unknown, tmp: unknown, off: unknown, ws: unknown): unknown {
+  return xaAsm(xaR5xSt32s(acc, tmp, off, ws), movdquXm(xmm, 4n, off));
+}
+
+/** Emit 4x i32 splat of 32-bit immediate into xmm using scratch GPR tmp and [rsp + off]. */
+// local
+function xaR5xSplat32(acc: unknown, xmm: unknown, tmp: unknown, imm: unknown): unknown {
+  return xaAsm(xaR5xSse2(xaAsm(acc, movRi(tmp, imm)), 110n, xmm, tmp), pshufdXxi(xmm, xmm, 0n));
+}
+
+/** Emit one bpp=3 or bpp=4 pixel store of low bytes of xmm `src` to [rsi], then advance ptrs by bpp (r9). */
+// local
+function xaR5xPngStorePx(acc: unknown, src: unknown, l4: unknown, lnext: unknown): unknown {
+  const a0 = xaR5xSse2(acc, 126n, src, 0n);
+  const a1 = xaAsm(a0, cmpRi(9n, 3n), jcc("ne", l4));
+  const a2 = xaR5xSt3Eax(a1, 6n);
+  return xaAsm(
+    a2,
+    jmp(lnext),
+    label(l4),
+    movMr32(6n, 0n, 0n),
+    label(lnext),
+    addRr(6n, 9n),
+    addRr(2n, 9n),
+    addRr(1n, 9n),
+    addRr(10n, 9n),
+    movRr(11n, 10n),
+    addRi(11n, 4n),
+    cmpRr(11n, 8n)
+  );
+}
+
+/** Emit PNG Up filter (AVX2 32B/iter or SSE2 16B/iter) at label 1. */
+// local
+function xaR5xPngUpOnto(acc: unknown): unknown {
+  const a0 = xaAsm(
+    acc,
+    label(1n),
+    cmpRi(11n, 2n),
+    jcc("ne", 3n),
+    cmpRi(8n, 32n),
+    jcc("b", 3n),
+    movRr(10n, 8n),
+    andRi(10n, -32n),
+    movRr(0n, 10n),
+    label(2n),
+    vmovdquYm(0n, 2n, 0n),
+    vmovdquYm(1n, 1n, 0n)
+  );
+  const a1 = xaR5xVex(a0, 1n, 0n, 1n, 0n, 252n, 0n, 1n, -1n);
+  const a2 = xaAsm(
+    a1,
+    vmovdquMy(6n, 0n, 0n),
+    addRi(6n, 32n),
+    addRi(2n, 32n),
+    addRi(1n, 32n),
+    subRi(10n, 32n),
+    jcc("ne", 2n),
+    vzeroupper(),
+    jmp(29n),
+    label(3n),
+    cmpRi(8n, 16n),
+    jcc("b", 28n),
+    movRr(10n, 8n),
+    andRi(10n, -16n),
+    movRr(0n, 10n),
+    label(4n),
+    movdquXm(0n, 2n, 0n),
+    movdquXm(1n, 1n, 0n)
+  );
+  const a3 = xaR5xSse2(a2, 252n, 0n, 1n);
+  return xaAsm(
+    a3,
+    movdquMx(6n, 0n, 0n),
+    addRi(6n, 16n),
+    addRi(2n, 16n),
+    addRi(1n, 16n),
+    subRi(10n, 16n),
+    jcc("ne", 4n),
+    jmp(29n)
+  );
+}
+
+/** Emit PNG Sub (1/6) and Avg (3/5) loops for bpp in {3, 4} (exact 3-byte stores for bpp=3). */
+// local
+function xaR5xPngSubAvgOnto(acc: unknown): unknown {
+  const a0 = xaAsm(acc, label(5n), pxorXx(0n, 0n), xorRr(10n, 10n), label(6n));
+  const a1 = xaR5xSse2(xaR5xMovdXm(a0, 1n, 2n, 0n), 252n, 0n, 1n);
+  const a2 = xaAsm(xaR5xPngStorePx(a1, 0n, 7n, 8n), jcc("be", 6n), movRr(0n, 10n), jmp(29n));
+  const a3 = xaR5xSplat32(xaAsm(a2, label(9n), pxorXx(0n, 0n), pxorXx(7n, 7n), xorRr(10n, 10n)), 6n, 0n, 16711935n);
+  const a4 = xaR5xSse2(xaR5xMovdXm(xaR5xSse2(xaR5xMovdXm(xaAsm(a3, label(10n)), 1n, 2n, 0n), 96n, 1n, 7n), 2n, 1n, 0n), 96n, 2n, 7n);
+  const a5 = xaR5xSse2(xaR5xSse2(xaR5xSseImm(xaR5xSse2(a4, 253n, 0n, 2n), 113n, 2n, 0n, 1n), 253n, 0n, 1n), 219n, 0n, 6n);
+  const a6 = xaR5xSse2(xaAsm(a5, movdqaXx(3n, 0n)), 103n, 3n, 3n);
+  const a7 = xaAsm(xaR5xPngStorePx(a6, 3n, 11n, 12n), jcc("be", 10n), movRr(0n, 10n), jmp(29n));
+  const a8 = xaR5xSplat32(xaAsm(a7, label(13n), pxorXx(0n, 0n), pxorXx(7n, 7n), xorRr(10n, 10n)), 6n, 0n, 16711935n);
+  const a9 = xaR5xSse2(xaR5xMovdXm(xaAsm(a8, label(14n)), 1n, 2n, 0n), 96n, 1n, 7n);
+  const a10 = xaR5xSse2(xaR5xSse2(xaR5xSseImm(a9, 113n, 2n, 0n, 1n), 253n, 0n, 1n), 219n, 0n, 6n);
+  const a11 = xaR5xSse2(xaAsm(a10, movdqaXx(3n, 0n)), 103n, 3n, 3n);
+  return xaAsm(xaR5xPngStorePx(a11, 3n, 15n, 16n), jcc("be", 14n), movRr(0n, 10n), jmp(29n));
+}
+
+/** Emit PNG Paeth (flt=4) SSSE3 loop for bpp in {3, 4} at label 17 (exact tie-breaking, exact 3B stores). */
+// local
+function xaR5xPngPaethOnto(acc: unknown): unknown {
+  const a0 = xaR5xSplat32(xaAsm(acc, label(17n), pxorXx(0n, 0n), pxorXx(1n, 1n), pxorXx(7n, 7n), xorRr(10n, 10n)), 10n, 0n, 16711935n);
+  const a1 = xaR5xSse2(xaR5xMovdXm(xaR5xSse2(xaR5xMovdXm(xaAsm(a0, label(18n)), 2n, 2n, 0n), 96n, 2n, 7n), 3n, 1n, 0n), 96n, 3n, 7n);
+  const a2 = xaR5xSse2(xaAsm(xaR5xSse2(xaAsm(a1, movdqaXx(4n, 3n)), 249n, 4n, 1n), movdqaXx(5n, 0n)), 249n, 5n, 1n);
+  const a3 = xaR5xSse38(xaR5xSse38(xaR5xSse38(xaR5xSse2(xaAsm(a2, movdqaXx(6n, 4n)), 253n, 6n, 5n), 29n, 4n, 4n), 29n, 5n, 5n), 29n, 6n, 6n);
+  const a4 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(a3, movdqaXx(8n, 4n)), 234n, 8n, 5n), 234n, 8n, 6n), 117n, 4n, 8n), 117n, 5n, 8n);
+  const a5 = xaR5xSse2(xaR5xSse2(xaAsm(xaR5xSse2(xaAsm(a4, movdqaXx(9n, 3n)), 219n, 9n, 5n), movdqaXx(6n, 5n)), 223n, 6n, 1n), 235n, 9n, 6n);
+  const a6 = xaR5xSse2(xaR5xSse2(xaAsm(xaR5xSse2(xaAsm(a5, movdqaXx(6n, 0n)), 219n, 6n, 4n), movdqaXx(8n, 4n)), 223n, 8n, 9n), 235n, 6n, 8n);
+  const a7 = xaR5xSse2(xaAsm(
+    xaR5xSse2(xaR5xSse2(xaAsm(a6, movdqaXx(0n, 2n)), 253n, 0n, 6n), 219n, 0n, 10n),
+    movdqaXx(1n, 3n),
+    movdqaXx(6n, 0n)
+  ), 103n, 6n, 6n);
+  return xaAsm(xaR5xPngStorePx(a7, 6n, 19n, 20n), jcc("be", 18n), movRr(0n, 10n), jmp(29n));
+}
+
+/** Emit `rt_r5_png_unfilter_hw(rdi=fbm, rsi=dp, rdx=rp, rcx=pp, r8=rb) -> rax=done`. */
+// local
+function xaR5xPngUnfilterIr(): unknown {
+  const a0 = xaAsm(
+    null,
+    label("rt_r5_png_unfilter_hw"),
+    movRr(11n, 7n),
+    shrRi(11n, 8n),
+    movRr(9n, 7n),
+    shrRi(9n, 4n),
+    andRi(9n, 15n),
+    andRi(7n, 15n),
+    cmpRi(7n, 2n),
+    jcc("e", 1n),
+    cmpRi(8n, 4n),
+    jcc("b", 28n),
+    cmpRi(9n, 3n),
+    jcc("e", 21n),
+    cmpRi(9n, 4n),
+    jcc("ne", 28n),
+    label(21n),
+    cmpRi(7n, 4n),
+    jcc("e", 17n),
+    cmpRi(7n, 1n),
+    jcc("e", 5n),
+    cmpRi(7n, 6n),
+    jcc("e", 5n),
+    cmpRi(7n, 3n),
+    jcc("e", 9n),
+    cmpRi(7n, 5n),
+    jcc("e", 13n),
+    jmp(28n)
+  );
+  const a1 = xaR5xPngPaethOnto(xaR5xPngSubAvgOnto(xaR5xPngUpOnto(a0)));
+  return reverse(xaAsm(a1, label(28n), xorRr(0n, 0n), label(29n), ret()));
+}
+
+/** Emit VP8L op 0 (SubtractGreen): AVX2 8px/iter (label 2) or SSSE3 4px/iter (label 3). */
+// local
+function xaR5xVp8lGreenOnto(acc: unknown): unknown {
+  const a0 = xaR5xLd128(xaAsm(acc, label(1n)), 2n, 0n, 0n, [2147581953n, 2147844101n, 2148106249n, 2148368397n]);
+  const a1 = xaAsm(
+    a0,
+    cmpRi(8n, 2n),
+    jcc("ne", 3n),
+    cmpRi(1n, 8n),
+    jcc("b", 3n),
+    movRr(9n, 1n),
+    andRi(9n, -8n),
+    movRr(0n, 9n)
+  );
+  const a2 = xaAsm(xaR5xVex(a1, 3n, 0n, 1n, 2n, 56n, 2n, 2n, 1n), label(2n), vmovdquYm(0n, 6n, 0n));
+  const a3 = xaR5xVex(xaR5xVex(a2, 2n, 0n, 1n, 0n, 0n, 1n, 2n, -1n), 1n, 0n, 1n, 0n, 252n, 0n, 1n, -1n);
+  const a4 = xaAsm(
+    a3,
+    vmovdquMy(6n, 0n, 0n),
+    addRi(6n, 32n),
+    subRi(9n, 8n),
+    jcc("ne", 2n),
+    vzeroupper(),
+    jmp(29n),
+    label(3n),
+    cmpRi(1n, 4n),
+    jcc("b", 28n),
+    movRr(9n, 1n),
+    andRi(9n, -4n),
+    movRr(0n, 9n),
+    label(4n),
+    movdquXm(0n, 6n, 0n),
+    movdqaXx(1n, 0n)
+  );
+  const a5 = xaR5xSse2(xaR5xSse38(a4, 0n, 1n, 2n), 252n, 0n, 1n);
+  return xaAsm(a5, movdquMx(6n, 0n, 0n), addRi(6n, 16n), subRi(9n, 4n), jcc("ne", 4n), jmp(29n));
+}
+
+/** Emit VP8L parallel vector ops {2, 3, 4} (direct paddb) and {8, 9} (floor avg + paddb) at 4px/iter SSE2. */
+// local
+function xaR5xVp8lVecOnto(acc: unknown): unknown {
+  const a0 = xaAsm(
+    acc,
+    label(5n),
+    cmpRi(1n, 4n),
+    jcc("b", 28n),
+    movRr(9n, 1n),
+    andRi(9n, -4n),
+    movRr(0n, 9n),
+    label(6n),
+    movdquXm(0n, 6n, 0n),
+    movdquXm(1n, 2n, 0n)
+  );
+  const a1 = xaAsm(
+    xaR5xSse2(a0, 252n, 0n, 1n),
+    movdquMx(6n, 0n, 0n),
+    addRi(6n, 16n),
+    addRi(2n, 16n),
+    subRi(9n, 4n),
+    jcc("ne", 6n),
+    jmp(29n)
+  );
+  const a2 = xaR5xSplat32(xaAsm(a1, label(7n), cmpRi(1n, 4n), jcc("b", 28n), movRr(9n, 1n), andRi(9n, -4n), movRr(0n, 9n)), 3n, 10n, 16843009n);
+  const a3 = xaAsm(a2, label(8n), movdquXm(0n, 2n, 0n), movdquXm(1n, 2n, 4n), movdqaXx(2n, 0n));
+  const a4 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(a3, 224n, 2n, 1n), 239n, 0n, 1n), 219n, 0n, 3n), 248n, 2n, 0n);
+  const a5 = xaR5xSse2(xaAsm(a4, movdquXm(4n, 6n, 0n)), 252n, 4n, 2n);
+  return xaAsm(
+    a5,
+    movdquMx(6n, 0n, 4n),
+    addRi(6n, 16n),
+    addRi(2n, 16n),
+    subRi(9n, 4n),
+    jcc("ne", 8n),
+    jmp(29n)
+  );
+}
+
+/** Emit VP8L serial Mode 11 (Select, psadbw + cmovge, ties -> T), Mode 1 (L), and Mode 7 (avg(L, T)). */
+// local
+function xaR5xVp8lSerialOnto(acc: unknown): unknown {
+  const a0 = xaR5xMovdXm(xaAsm(acc, label(11n), movRr(0n, 1n)), 0n, 6n, -4n);
+  const a1 = xaR5xMovdXm(xaR5xMovdXm(xaR5xMovdXm(xaAsm(a0, label(12n)), 1n, 2n, 0n), 2n, 2n, 4n), 3n, 6n, 0n);
+  const a2 = xaR5xSse2(xaAsm(xaR5xSse2(xaAsm(a1, movdqaXx(4n, 2n)), 246n, 4n, 1n), movdqaXx(5n, 0n)), 246n, 5n, 1n);
+  const a3 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(a2, 126n, 4n, 9n), 126n, 5n, 10n), 126n, 0n, 11n), 126n, 2n, 8n);
+  const a4 = xaR5xSse2(xaR5xSse2(xaAsm(a3, cmpRr(9n, 10n), cmovcc("ge", 11n, 8n)), 110n, 0n, 11n), 252n, 0n, 3n);
+  const a5 = xaAsm(
+    xaR5xMovdMx(a4, 6n, 0n, 0n),
+    addRi(6n, 4n),
+    addRi(2n, 4n),
+    subRi(1n, 1n),
+    jcc("ne", 12n),
+    jmp(29n)
+  );
+  const a6 = xaR5xMovdXm(xaAsm(a5, label(13n), movRr(0n, 1n)), 0n, 6n, -4n);
+  const a7 = xaR5xMovdMx(xaR5xSse2(xaR5xMovdXm(xaAsm(a6, label(14n)), 1n, 6n, 0n), 252n, 0n, 1n), 6n, 0n, 0n);
+  const a8 = xaAsm(a7, addRi(6n, 4n), subRi(1n, 1n), jcc("ne", 14n), jmp(29n));
+  const a9 = xaR5xMovdXm(xaR5xSplat32(xaAsm(a8, label(15n), movRr(0n, 1n)), 3n, 9n, 16843009n), 0n, 6n, -4n);
+  const a10 = xaR5xMovdXm(xaR5xMovdXm(xaAsm(a9, label(16n)), 1n, 2n, 4n), 4n, 6n, 0n);
+  const a11 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(a10, movdqaXx(2n, 0n)), 224n, 2n, 1n), 239n, 0n, 1n), 219n, 0n, 3n), 248n, 2n, 0n);
+  const a12 = xaR5xMovdMx(xaR5xSse2(xaAsm(a11, movdqaXx(0n, 2n)), 252n, 0n, 4n), 6n, 0n, 0n);
+  return xaAsm(a12, addRi(6n, 4n), addRi(2n, 4n), subRi(1n, 1n), jcc("ne", 16n), jmp(29n));
+}
+
+/** Emit `rt_r5_vp8l_xform_hw(rdi=opm, rsi=dp, rdx=pp, rcx=px) -> rax=done`. */
+// local
+function xaR5xVp8lXformIr(): unknown {
+  const a0 = xaAsm(
+    null,
+    label("rt_r5_vp8l_xform_hw"),
+    subRi(4n, 24n),
+    movRr(8n, 7n),
+    shrRi(8n, 8n),
+    andRi(7n, 255n),
+    cmpRi(7n, 0n),
+    jcc("e", 1n),
+    cmpRi(7n, 11n),
+    jcc("e", 11n),
+    cmpRi(7n, 1n),
+    jcc("e", 13n),
+    cmpRi(7n, 7n),
+    jcc("e", 15n),
+    cmpRi(7n, 2n),
+    jcc("e", 20n),
+    cmpRi(7n, 3n),
+    jcc("e", 21n),
+    cmpRi(7n, 4n),
+    jcc("e", 5n),
+    cmpRi(7n, 8n),
+    jcc("e", 7n),
+    cmpRi(7n, 9n),
+    jcc("e", 22n),
+    jmp(28n),
+    label(20n),
+    addRi(2n, 4n),
+    jmp(5n),
+    label(21n),
+    addRi(2n, 8n),
+    jmp(5n),
+    label(22n),
+    addRi(2n, 4n),
+    jmp(7n)
+  );
+  const a1 = xaR5xVp8lSerialOnto(xaR5xVp8lVecOnto(xaR5xVp8lGreenOnto(a0)));
+  return reverse(xaAsm(a1, label(28n), xorRr(0n, 0n), label(29n), addRi(4n, 24n), ret()));
+}
+
+/**
+ * Transpose 8x8 i16 in memory [rsp + src_off .. +127] into [rsp + dst_off .. +127] (clobbers xmm0..xmm15).
+ * Loads rows 0..7 -> xmm0..7, runs 3-stage punpck{l,h}{wd,dq,qdq}, stores cols 0..7.
+ */
+// local
+function xaR5xTr8x8I16(acc: unknown, srcOff: unknown, dstOff: unknown): unknown {
+  const a0 = xaAsm(
+    acc,
+    movdquXm(0n, 4n, srcOff),
+    movdquXm(1n, 4n, (srcOff + 16n)),
+    movdquXm(2n, 4n, (srcOff + 32n)),
+    movdquXm(3n, 4n, (srcOff + 48n)),
+    movdquXm(4n, 4n, (srcOff + 64n)),
+    movdquXm(5n, 4n, (srcOff + 80n)),
+    movdquXm(6n, 4n, (srcOff + 96n)),
+    movdquXm(7n, 4n, (srcOff + 112n)),
+    movdqaXx(8n, 0n),
+    movdqaXx(9n, 2n),
+    movdqaXx(10n, 4n),
+    movdqaXx(11n, 6n)
+  );
+  const a1 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(a0, 97n, 0n, 1n), 105n, 8n, 1n), 97n, 2n, 3n), 105n, 9n, 3n), 97n, 4n, 5n), 105n, 10n, 5n), 97n, 6n, 7n), 105n, 11n, 7n);
+  const a2 = xaAsm(
+    a1,
+    movdqaXx(1n, 0n),
+    movdqaXx(3n, 0n),
+    movdqaXx(5n, 8n),
+    movdqaXx(7n, 8n),
+    movdqaXx(12n, 4n),
+    movdqaXx(13n, 4n),
+    movdqaXx(14n, 10n),
+    movdqaXx(15n, 10n)
+  );
+  const a3 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(a2, 98n, 1n, 2n), 106n, 3n, 2n), 98n, 5n, 9n), 106n, 7n, 9n), 98n, 12n, 6n), 106n, 13n, 6n), 98n, 14n, 11n), 106n, 15n, 11n);
+  const a4 = xaAsm(
+    a3,
+    movdqaXx(0n, 1n),
+    movdqaXx(2n, 1n),
+    movdqaXx(4n, 3n),
+    movdqaXx(6n, 3n),
+    movdqaXx(8n, 5n),
+    movdqaXx(9n, 5n),
+    movdqaXx(10n, 7n),
+    movdqaXx(11n, 7n)
+  );
+  const a5 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(a4, 108n, 0n, 12n), 109n, 2n, 12n), 108n, 4n, 13n), 109n, 6n, 13n), 108n, 8n, 14n), 109n, 9n, 14n), 108n, 10n, 15n), 109n, 11n, 15n);
+  return xaAsm(
+    a5,
+    movdquMx(4n, dstOff, 0n),
+    movdquMx(4n, (dstOff + 16n), 2n),
+    movdquMx(4n, (dstOff + 32n), 4n),
+    movdquMx(4n, (dstOff + 48n), 6n),
+    movdquMx(4n, (dstOff + 64n), 8n),
+    movdquMx(4n, (dstOff + 80n), 9n),
+    movdquMx(4n, (dstOff + 96n), 10n),
+    movdquMx(4n, (dstOff + 112n), 11n)
+  );
+}
+
+/** Pack two signed 16-bit constants (a, b) into one 32-bit word for pmaddwd splat. */
+// local
+function xaR5xP16(a: unknown, b: unknown): unknown {
+  return (al_mod((a + 65536n), 65536n) + (al_mod((b + 65536n), 65536n) * 65536n));
+}
+
+/** Compute one 4-col pmaddwd pair: dst = pmaddwd(pA, splat(cA)) + pmaddwd(pB, splat(cB)) (uses xmm14, xmm15). */
+// local
+function xaR5xDot4(acc: unknown, dst: unknown, pa: unknown, ca: unknown, pb: unknown, cb: unknown): unknown {
+  const a0 = xaR5xSplat32(acc, 14n, 0n, ca);
+  const a1 = xaR5xSse2(a0, 245n, 14n, pa);
+  const a2 = xaR5xSplat32(a1, 15n, 0n, cb);
+  const a3 = xaR5xSse2(a2, 245n, 15n, pb);
+  return xaR5xSse2(xaAsm(a3, movdqaXx(dst, 14n)), 254n, dst, 15n);
+}
+
+/**
+ * Emit one 4-column IDCT 1D core (Pass 1 when pass2-p=nil, Pass 2 when pass2-p=t) on 4 cols (lo or hi).
+ * Reads 8 rows from [rsp + in-off + r*16]; writes 8 rows of 4 i32s to [rsp + out-off + r*32 + half*16].
+ * ZERO 16-bit pre-adds: every pmaddwd uses raw i16 inputs (provably overflow-free for |c|<=1024 and |w_r|<=30607).
+ */
+// local
+function xaR5xIdct4col(acc: unknown, inOff: unknown, outOff: unknown, hiP: unknown, bias: unknown, shift: unknown): unknown {
+  const upk = (al_truthy(hiP) ? 105n : 97n);
+  const hoff = (al_truthy(hiP) ? 16n : 0n);
+  const a0 = xaAsm(
+    acc,
+    movdquXm(0n, 4n, inOff),
+    movdquXm(4n, 4n, (inOff + 64n)),
+    movdquXm(1n, 4n, (inOff + 32n)),
+    movdquXm(5n, 4n, (inOff + 96n)),
+    movdquXm(2n, 4n, (inOff + 112n)),
+    movdquXm(6n, 4n, (inOff + 80n)),
+    movdquXm(3n, 4n, (inOff + 48n)),
+    movdquXm(7n, 4n, (inOff + 16n))
+  );
+  const a1 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(a0, upk, 0n, 4n), upk, 1n, 5n), upk, 2n, 6n), upk, 3n, 7n);
+  const a2 = xaR5xSse2(xaR5xSplat32(a1, 4n, 0n, xaR5xP16(8192n, 8192n)), 245n, 4n, 0n);
+  const a3 = xaR5xSse2(xaR5xSplat32(a2, 5n, 0n, xaR5xP16(8192n, -8192n)), 245n, 5n, 0n);
+  const a4 = xaR5xSse2(xaR5xSplat32(a3, 6n, 0n, xaR5xP16(4433n, -10704n)), 245n, 6n, 1n);
+  const a5 = xaR5xSse2(xaR5xSplat32(a4, 7n, 0n, xaR5xP16(10703n, 4433n)), 245n, 7n, 1n);
+  const a6 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(a5, movdqaXx(8n, 4n), movdqaXx(9n, 4n), movdqaXx(10n, 5n), movdqaXx(11n, 5n)), 254n, 8n, 7n), 250n, 9n, 7n), 254n, 10n, 6n), 250n, 11n, 6n);
+  const a7 = xaR5xDot4(a6, 4n, 2n, xaR5xP16(-11363n, 9633n), 3n, xaR5xP16(-6436n, 2260n));
+  const a8 = xaR5xDot4(a7, 5n, 2n, xaR5xP16(9633n, 2261n), 3n, xaR5xP16(-11362n, 6437n));
+  const a9 = xaR5xDot4(a8, 6n, 2n, xaR5xP16(-6436n, -11362n), 3n, xaR5xP16(-2259n, 9633n));
+  const a10 = xaR5xDot4(a9, 7n, 2n, xaR5xP16(2260n, 6437n), 3n, xaR5xP16(9633n, 11363n));
+  const a11 = xaR5xSplat32(a10, 12n, 0n, bias);
+  const a12 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(a11, 254n, 8n, 12n), 254n, 9n, 12n), 254n, 10n, 12n), 254n, 11n, 12n);
+  const a13 = xaAsm(a12, movdqaXx(0n, 8n), movdqaXx(1n, 8n), movdqaXx(2n, 10n), movdqaXx(3n, 10n));
+  const a14 = xaR5xSseImm(xaR5xSseImm(xaR5xSseImm(xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(a13, 254n, 0n, 7n), 250n, 1n, 7n), 254n, 2n, 6n), 250n, 3n, 6n), 114n, 4n, 0n, shift), 114n, 4n, 1n, shift), 114n, 4n, 2n, shift), 114n, 4n, 3n, shift);
+  const a15 = xaAsm(
+    a14,
+    movdquMx(4n, (outOff + hoff), 0n),
+    movdquMx(4n, (outOff + 224n + hoff), 1n),
+    movdquMx(4n, (outOff + 32n + hoff), 2n),
+    movdquMx(4n, (outOff + 192n + hoff), 3n),
+    movdqaXx(0n, 11n),
+    movdqaXx(1n, 11n),
+    movdqaXx(2n, 9n),
+    movdqaXx(3n, 9n)
+  );
+  const a16 = xaR5xSseImm(xaR5xSseImm(xaR5xSseImm(xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(a15, 254n, 0n, 5n), 250n, 1n, 5n), 254n, 2n, 4n), 250n, 3n, 4n), 114n, 4n, 0n, shift), 114n, 4n, 1n, shift), 114n, 4n, 2n, shift), 114n, 4n, 3n, shift);
+  return xaAsm(
+    a16,
+    movdquMx(4n, (outOff + 64n + hoff), 0n),
+    movdquMx(4n, (outOff + 160n + hoff), 1n),
+    movdquMx(4n, (outOff + 96n + hoff), 2n),
+    movdquMx(4n, (outOff + 128n + hoff), 3n)
+  );
+}
+
+/** Pack 8 rows of 8 i32s at [rsp + src-off] into 8 rows of 8 i16s at [rsp + dst-off] via packssdw. */
+// local
+function xaR5xPackI32I16(acc: unknown, srcOff: unknown, dstOff: unknown, r: unknown): unknown {
+  if ((r >= 8n)) {
+    return acc;
+  } else {
+    const so = (srcOff + (r * 32n));
+    const do_ = (dstOff + (r * 16n));
+    const a0 = xaAsm(acc, movdquXm(0n, 4n, so), movdquXm(1n, 4n, (so + 16n)));
+    return xaR5xPackI32I16(xaAsm(xaR5xSse2(a0, 107n, 0n, 1n), movdquMx(4n, do_, 0n)), srcOff, dstOff, (r + 1n));
+  }
+}
+
+/**
+ * Emit `rt_r5_idct8x8_hw(rdi=dp, rsi=stride4, rdx=cp, rcx=mode) -> rax=1` (or `rax=0` if any |c| > 1023).
+ * Stack layout (408B = 8 mod 16): [rsp+0..127]=bufA (8x8 i16), [rsp+128..383]=buf32 (8x8 i32).
+ */
+// local
+function xaR5xIdct8x8Ir(): unknown {
+  const a0 = xaR5xSse2(xaAsm(
+    xaR5xSse2(xaAsm(null, label("rt_r5_idct8x8_hw"), subRi(4n, 408n), movRi(0n, 1024n), movqXr(6n, 0n)), 108n, 6n, 6n),
+    movRi(0n, -2048n),
+    movqXr(5n, 0n)
+  ), 108n, 5n, 5n);
+  const a1 = xaAsm(
+    a0,
+    pxorXx(7n, 7n),
+    pxorXx(4n, 4n),
+    xorRr(8n, 8n),
+    movRr(9n, 4n),
+    movRr(10n, 2n),
+    label(1n),
+    movdquXm(0n, 10n, 0n),
+    movdquXm(1n, 10n, 16n),
+    movdqaXx(2n, 0n),
+    movdqaXx(3n, 1n)
+  );
+  const a2 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(a1, 212n, 2n, 6n), 235n, 7n, 2n), 212n, 3n, 6n), 235n, 7n, 3n);
+  const a3 = xaR5xMovqMx(xaR5xSse2(xaR5xSse2(xaAsm(a2, pshufdXxi(0n, 0n, 8n), pshufdXxi(1n, 1n, 8n)), 108n, 0n, 1n), 107n, 0n, 0n), 9n, 0n, 0n);
+  const a4 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(a3, addRi(10n, 32n), addRi(9n, 8n), addRi(8n, 1n), cmpRi(8n, 16n), jcc("b", 1n)), 219n, 7n, 5n), 118n, 7n, 4n), 215n, 0n, 7n);
+  const a5 = xaAsm(a4, cmpRi(0n, 65535n), jcc("ne", 3n));
+  const a6 = xaR5xIdct4col(xaR5xIdct4col(a5, 0n, 128n, null, 1024n, 11n), 0n, 128n, true, 1024n, 11n);
+  const a7 = xaR5xTr8x8I16(xaR5xPackI32I16(a6, 128n, 0n, 0n), 0n, 0n);
+  const a8 = xaR5xIdct4col(xaR5xIdct4col(a7, 0n, 128n, null, 131072n, 18n), 0n, 128n, true, 131072n, 18n);
+  const a9 = xaR5xTr8x8I16(xaR5xPackI32I16(a8, 128n, 0n, 0n), 0n, 0n);
+  const a10 = xaR5xSplat32(xaAsm(a9, shlRi(6n, 2n), xorRr(8n, 8n), movRr(9n, 4n)), 5n, 0n, 8388736n);
+  const a11 = xaAsm(a10, label(2n), movdquXm(0n, 9n, 0n));
+  const a12 = xaR5xMovqMx(xaR5xSse2(xaR5xSse2(a11, 253n, 0n, 5n), 103n, 0n, 0n), 7n, 0n, 0n);
+  return reverse(
+    xaAsm(
+      a12,
+      addRr(7n, 6n),
+      addRi(9n, 16n),
+      addRi(8n, 1n),
+      cmpRi(8n, 8n),
+      jcc("b", 2n),
+      movRi(0n, 1n),
+      addRi(4n, 408n),
+      ret(),
+      label(3n),
+      xorRr(0n, 0n),
+      addRi(4n, 408n),
+      ret()
+    )
+  );
+}
+
+/**
+ * Emit one 4-column FDCT 1D core (Pass 1 when p2=nil, Pass 2 when p2=t) on 4 cols (lo or hi).
+ * Reads 8 rows from [rsp+in-off]; writes 8 rows of 4 i32s to [rsp+out-off+r*32+half*16].
+ */
+// local
+function xaR5xFdct4col(acc: unknown, inOff: unknown, outOff: unknown, hiP: unknown, p2: unknown): unknown {
+  const upk = (al_truthy(hiP) ? 105n : 97n);
+  const hoff = (al_truthy(hiP) ? 16n : 0n);
+  const bias = (al_truthy(p2) ? 16384n : 1024n);
+  const sh = (al_truthy(p2) ? 15n : 11n);
+  const a0 = xaAsm(
+    acc,
+    movdquXm(0n, 4n, inOff),
+    movdquXm(1n, 4n, (inOff + 16n)),
+    movdquXm(2n, 4n, (inOff + 32n)),
+    movdquXm(3n, 4n, (inOff + 48n)),
+    movdquXm(4n, 4n, (inOff + 64n)),
+    movdquXm(5n, 4n, (inOff + 80n)),
+    movdquXm(6n, 4n, (inOff + 96n)),
+    movdquXm(7n, 4n, (inOff + 112n)),
+    movdqaXx(8n, 0n),
+    movdqaXx(9n, 1n),
+    movdqaXx(10n, 2n),
+    movdqaXx(11n, 3n)
+  );
+  const a1 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(a0, 253n, 8n, 7n), 253n, 9n, 6n), 253n, 10n, 5n), 253n, 11n, 4n), 249n, 0n, 7n), 249n, 1n, 6n), 249n, 2n, 5n), 249n, 3n, 4n);
+  const a2 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(a1, movdqaXx(4n, 8n), movdqaXx(5n, 8n), movdqaXx(6n, 9n), movdqaXx(7n, 9n)), 253n, 4n, 11n), 249n, 5n, 11n), 253n, 6n, 10n), 249n, 7n, 10n);
+  const a3 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(a2, movdqaXx(8n, 4n), movdqaXx(9n, 7n), movdqaXx(10n, 3n), movdqaXx(11n, 1n)), upk, 8n, 6n), upk, 9n, 5n), upk, 10n, 2n), upk, 11n, 0n);
+  const a4 = xaR5xSse2(xaR5xSplat32(a3, 0n, 0n, xaR5xP16(1n, 1n)), 245n, 0n, 8n);
+  const a5 = xaR5xSse2(xaR5xSplat32(a4, 1n, 0n, xaR5xP16(1n, -1n)), 245n, 1n, 8n);
+  const a6 = (
+    al_truthy(p2)
+      ? (() => {
+        const b0 = xaR5xSplat32(a5, 12n, 0n, 2n);
+        return xaR5xSseImm(xaR5xSseImm(xaR5xSse2(xaR5xSse2(b0, 254n, 0n, 12n), 254n, 1n, 12n), 114n, 4n, 0n, 2n), 114n, 4n, 1n, 2n);
+      })()
+      : xaR5xSseImm(xaR5xSseImm(a5, 114n, 6n, 0n, 2n), 114n, 6n, 1n, 2n)
+  );
+  const a7 = xaR5xSplat32(xaAsm(a6, movdquMx(4n, (outOff + hoff), 0n), movdquMx(4n, (outOff + 128n + hoff), 1n)), 12n, 0n, bias);
+  const a8 = xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaR5xSplat32(a7, 2n, 0n, xaR5xP16(4433n, 10703n)), 245n, 2n, 9n), 254n, 2n, 12n), 114n, 4n, 2n, sh);
+  const a9 = xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaR5xSplat32(a8, 3n, 0n, xaR5xP16(-10704n, 4433n)), 245n, 3n, 9n), 254n, 3n, 12n), 114n, 4n, 3n, sh);
+  const a10 = xaAsm(a9, movdquMx(4n, (outOff + 64n + hoff), 2n), movdquMx(4n, (outOff + 192n + hoff), 3n));
+  const a11 = xaR5xSseImm(xaR5xSse2(xaR5xDot4(a10, 4n, 10n, xaR5xP16(-11363n, 9633n), 11n, xaR5xP16(-6436n, 2260n)), 254n, 4n, 12n), 114n, 4n, 4n, sh);
+  const a12 = xaR5xSseImm(xaR5xSse2(xaR5xDot4(a11, 5n, 10n, xaR5xP16(9633n, 2261n), 11n, xaR5xP16(-11362n, 6437n)), 254n, 5n, 12n), 114n, 4n, 5n, sh);
+  const a13 = xaR5xSseImm(xaR5xSse2(xaR5xDot4(a12, 6n, 10n, xaR5xP16(-6436n, -11362n), 11n, xaR5xP16(-2259n, 9633n)), 254n, 6n, 12n), 114n, 4n, 6n, sh);
+  const a14 = xaR5xSseImm(xaR5xSse2(xaR5xDot4(a13, 7n, 10n, xaR5xP16(2260n, 6437n), 11n, xaR5xP16(9633n, 11363n)), 254n, 7n, 12n), 114n, 4n, 7n, sh);
+  return xaAsm(
+    a14,
+    movdquMx(4n, (outOff + 224n + hoff), 4n),
+    movdquMx(4n, (outOff + 160n + hoff), 5n),
+    movdquMx(4n, (outOff + 96n + hoff), 6n),
+    movdquMx(4n, (outOff + 32n + hoff), 7n)
+  );
+}
+
+/** Compute exact 64-byte nat->zz table packed as 16 little-endian u32 words. */
+// local
+function xaR5xNat2zz(nat: unknown): unknown {
+  const r = al_div(nat, 8n);
+  const c = al_mod(nat, 8n);
+  const s = (r + c);
+  if ((s <= 7n)) {
+    const tri = al_div((s * (s + 1n)), 2n);
+    if ((al_mod(s, 2n) === 0n)) {
+      return (tri + c);
+    } else {
+      return (tri + r);
+    }
+  } else {
+    const s2 = (14n - s);
+    const tri = (64n - al_div(((s2 + 1n) * (s2 + 2n)), 2n));
+    if ((al_mod(s, 2n) === 0n)) {
+      return (tri + (c - (s - 7n)));
+    } else {
+      return (tri + (r - (s - 7n)));
+    }
+  }
+}
+
+/** Pack 16 little-endian u32 words of nat->zz[0..63]. */
+// local
+function xaR5xNat2zzWords(i: unknown, acc: unknown): unknown {
+  if ((i >= 64n)) {
+    return reverse(acc);
+  } else {
+    const w = (xaR5xNat2zz(i) + (xaR5xNat2zz((i + 1n)) * 256n) + (xaR5xNat2zz((i + 2n)) * 65536n) + (xaR5xNat2zz((i + 3n)) * 16777216n));
+    return xaR5xNat2zzWords((i + 4n), cons(w, acc));
+  }
+}
+
+/** Emit exact branchless, divide-free quantize+zigzag loop onto acc (uses 24-bit reciprocal table at [rsp+448]). */
+// local
+function xaR5xFdctQuantExact(acc: unknown): unknown {
+  const a0 = xaR5xSt32s(acc, 0n, 384n, xaR5xNat2zzWords(0n, null));
+  return xaAsm(
+    a0,
+    shlRi(6n, 3n),
+    addRr(6n, 7n),
+    xorRr(9n, 9n),
+    xorRr(10n, 10n),
+    label(2n),
+    movRr(11n, 9n),
+    shlRi(11n, 2n),
+    addRr(11n, 4n),
+    movRm32(0n, 11n, 128n),
+    movsxRr(32n, 0n, 0n),
+    movRr(11n, 9n),
+    shlRi(11n, 3n),
+    addRr(11n, 8n),
+    movRm(1n, 11n, 0n),
+    movRr(2n, 0n),
+    sarRi(2n, 63n),
+    xorRr(0n, 2n),
+    subRr(0n, 2n),
+    movRr(11n, 1n),
+    shlRi(11n, 2n),
+    addRr(0n, 11n),
+    shrRi(0n, 3n),
+    shlRi(1n, 2n),
+    movRm(11n, 4n, 448n),
+    addRr(11n, 1n),
+    movRm32(1n, 11n, 0n),
+    imulRr(0n, 1n),
+    shrRi(0n, 24n),
+    xorRr(0n, 2n),
+    subRr(0n, 2n),
+    movRr(11n, 9n),
+    addRr(11n, 4n),
+    movzxRm8(2n, 11n, 384n),
+    movRr(11n, 2n),
+    shlRi(11n, 3n),
+    addRr(11n, 6n),
+    movMr(11n, 0n, 0n),
+    cmpRi(0n, 0n),
+    jcc("e", 5n),
+    cmpRr(2n, 10n),
+    jcc("le", 5n),
+    movRr(10n, 2n),
+    label(5n),
+    addRi(9n, 1n),
+    cmpRi(9n, 64n),
+    jcc("b", 2n),
+    movMr(7n, 0n, 10n)
+  );
+}
+
+/**
+ * Emit `rt_r5_fdct8x8_hw(rdi=wsp, rsi=coff, rdx=sp, rcx=stride, r8=qp, r9=rtab) -> rax=1`.
+ * Stack layout (472B = 8 mod 16): [rsp+0..127]=bufA (8x8 i16), [rsp+128..383]=buf32 (8x8 i32), [rsp+384..447]=n2z, [rsp+448]=rtab.
+ */
+// local
+function xaR5xFdct8x8Ir(): unknown {
+  const a0 = xaR5xSplat32(xaAsm(
+    null,
+    label("rt_r5_fdct8x8_hw"),
+    subRi(4n, 472n),
+    movMr(4n, 448n, 9n),
+    pxorXx(7n, 7n),
+    xorRr(9n, 9n),
+    movRr(10n, 4n)
+  ), 6n, 0n, 8388736n);
+  const a1 = xaR5xSse2(xaR5xSse2(xaR5xMovqXm(xaAsm(a0, label(1n)), 0n, 2n, 0n), 96n, 0n, 7n), 249n, 0n, 6n);
+  const a2 = xaAsm(
+    a1,
+    movdquMx(10n, 0n, 0n),
+    addRr(2n, 1n),
+    addRi(10n, 16n),
+    addRi(9n, 1n),
+    cmpRi(9n, 8n),
+    jcc("b", 1n)
+  );
+  const a3 = xaR5xTr8x8I16(a2, 0n, 0n);
+  const a4 = xaR5xFdct4col(xaR5xFdct4col(a3, 0n, 128n, null, null), 0n, 128n, true, null);
+  const a5 = xaR5xTr8x8I16(xaR5xPackI32I16(a4, 128n, 0n, 0n), 0n, 0n);
+  const a6 = xaR5xFdct4col(xaR5xFdct4col(a5, 0n, 128n, null, true), 0n, 128n, true, true);
+  const a7 = xaR5xFdctQuantExact(a6);
+  return reverse(xaAsm(a7, movRi(0n, 1n), addRi(4n, 472n), ret()));
+}
+
+/** Compute unsigned byte |a - b| into `dst` using scratch `tmp` (clobbers dst, tmp). */
+// local
+function xaR5xLpfAdiff(acc: unknown, dst: unknown, a: unknown, b: unknown, tmp: unknown): unknown {
+  return xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(acc, movdqaXx(dst, a), movdqaXx(tmp, b)), 216n, dst, b), 216n, tmp, a), 235n, dst, tmp);
+}
+
+/** Compute `s8_to_u8` / `u8_to_s8` XOR 0x80 on xmm `r` with `xmm15 = 0x80..80`. */
+// local
+function xaR5xLpfXor80(acc: unknown, r: unknown): unknown {
+  return xaR5xSse2(acc, 239n, r, 15n);
+}
+
+/**
+ * Emit core VP8 normal filter on 16 (or 8) parallel lanes in xmm0..xmm7 (p3,p2,p1,p0,q0,q1,q2,q3).
+ * Expects r10=is_mb, r8=thresh2, r9=lim, r11=hev; writes nonhev_mask_bits to [rsp+80]; jumps to lskip if mask==0.
+ * Clobbers xmm8..xmm15, rax.
+ */
+// local
+function xaR5xLpfCore(acc: unknown, lskip: unknown, linner: unknown, eightOnly: unknown): unknown {
+  const a0 = xaR5xSplat32(xaAsm(acc, pxorXx(14n, 14n)), 15n, 0n, 2155905152n);
+  const a1 = xaR5xLpfAdiff(xaR5xLpfAdiff(a0, 8n, 2n, 3n, 13n), 9n, 4n, 5n, 13n);
+  const a2 = xaR5xSse2(xaAsm(a1, movdqaXx(10n, 8n)), 222n, 10n, 9n);
+  const a4 = xaR5xSse2(xaR5xSse2(xaR5xSse38(xaR5xSse2(xaAsm(a2, movdqaXx(11n, 10n)), 110n, 12n, 11n), 0n, 12n, 14n), 216n, 11n, 12n), 116n, 11n, 14n);
+  const a5 = xaAsm(xaR5xSse2(xaR5xSse2(a4, 116n, 12n, 12n), 239n, 11n, 12n), movdquMx(4n, 0n, 11n));
+  const a6 = xaR5xSse2(xaR5xLpfAdiff(a5, 8n, 1n, 2n, 13n), 222n, 10n, 8n);
+  const a7 = xaR5xSse2(xaR5xLpfAdiff(a6, 8n, 5n, 6n, 13n), 222n, 10n, 8n);
+  const a8 = xaR5xSse2(xaR5xLpfAdiff(a7, 8n, 0n, 1n, 13n), 222n, 10n, 8n);
+  const a9 = xaR5xSse2(xaR5xLpfAdiff(a8, 8n, 6n, 7n, 13n), 222n, 10n, 8n);
+  const a10 = xaR5xSse2(xaR5xSse2(xaR5xSse38(xaR5xSse2(a9, 110n, 12n, 9n), 0n, 12n, 14n), 216n, 10n, 12n), 116n, 10n, 14n);
+  const a11 = xaR5xLpfAdiff(xaR5xLpfAdiff(a10, 8n, 3n, 4n, 13n), 9n, 2n, 5n, 13n);
+  const a12 = xaR5xSse2(xaAsm(a11, movRr(0n, 8n), addRi(0n, 1n), imulRri(0n, 0n, 65537n)), 110n, 12n, 0n);
+  const a13 = xaAsm(a12, pshufdXxi(12n, 12n, 0n), movdqaXx(11n, 8n), movdqaXx(13n, 9n));
+  const a14 = xaR5xSse2(xaR5xSse2(xaR5xSseImm(xaR5xSse2(xaR5xSse2(a13, 96n, 11n, 14n), 96n, 13n, 14n), 113n, 6n, 11n, 2n), 253n, 11n, 13n), 101n, 12n, 11n);
+  const a15 = xaR5xSse2(xaAsm(a14, movdqaXx(11n, 12n), movRr(0n, 8n), addRi(0n, 1n), imulRri(0n, 0n, 65537n)), 110n, 13n, 0n);
+  const a16 = xaR5xSse2(xaR5xSse2(xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaAsm(a15, pshufdXxi(13n, 13n, 0n)), 104n, 8n, 14n), 104n, 9n, 14n), 113n, 6n, 8n, 2n), 253n, 8n, 9n), 101n, 13n, 8n);
+  const a17a = xaR5xSse2(xaR5xSse2(a16, 99n, 11n, 13n), 219n, 10n, 11n);
+  const a17b = (
+    al_truthy(eightOnly)
+      ? xaR5xRaw(a17a, [243n, 69n, 15n, 126n, 210n])
+      : xaAsm(
+        xaR5xRaw(xaAsm(a17a, movRm(0n, 4n, 64n), cmpRi(0n, 16n), jcc("e", (linner + 2n))), [243n, 69n, 15n, 126n, 210n]),
+        label((linner + 2n))
+      )
+  );
+  const a17 = xaR5xSse2(xaAsm(
+    xaR5xSse2(xaR5xSse2(xaAsm(a17b, movdquXm(12n, 4n, 0n)), 223n, 12n, 10n), 215n, 0n, 12n),
+    movMr(4n, 80n, 0n)
+  ), 215n, 0n, 10n);
+  const a18 = xaAsm(a17, movdquMx(4n, 16n, 10n), cmpRi(0n, 0n), jcc("e", lskip));
+  const a19 = xaR5xSse2(xaR5xLpfXor80(xaR5xLpfXor80(xaAsm(a18, movdqaXx(8n, 2n), movdqaXx(9n, 5n)), 8n), 9n), 232n, 8n, 9n);
+  const a20 = xaR5xSseImm(xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaAsm(a19, movdqaXx(9n, 8n)), 96n, 8n, 8n), 104n, 9n, 9n), 113n, 4n, 8n, 8n), 113n, 4n, 9n, 8n);
+  const a21b = (() => {
+    const b0 = xaAsm(a20, pxorXx(14n, 14n), movdqaXx(11n, 4n), movdqaXx(13n, 3n));
+    const b1 = xaR5xSse2(xaR5xSse2(xaR5xSse2(b0, 96n, 11n, 14n), 96n, 13n, 14n), 249n, 11n, 13n);
+    const b2 = xaR5xSse2(xaR5xSse2(xaAsm(b1, movdqaXx(13n, 11n)), 253n, 11n, 11n), 253n, 11n, 13n);
+    const b3 = xaAsm(b2, movdqaXx(12n, 4n), movdqaXx(13n, 3n));
+    const b4 = xaR5xSse2(xaR5xSse2(xaR5xSse2(b3, 104n, 12n, 14n), 104n, 13n, 14n), 249n, 12n, 13n);
+    const b5 = xaR5xSse2(xaR5xSse2(xaAsm(b4, movdqaXx(13n, 12n)), 253n, 12n, 12n), 253n, 12n, 13n);
+    return xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(b5, 253n, 8n, 11n), 253n, 9n, 12n), 99n, 8n, 9n), 219n, 8n, 10n);
+  })();
+  const a22 = xaR5xSplat32(xaR5xSplat32(a21b, 12n, 0n, 67372036n), 13n, 0n, 50529027n);
+  const a23 = xaR5xSse2(xaR5xSse2(xaAsm(a22, movdqaXx(11n, 8n), movdqaXx(10n, 8n)), 236n, 11n, 12n), 236n, 10n, 13n);
+  const a24 = xaR5xSse2(xaR5xSseImm(xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaAsm(a23, movdqaXx(12n, 11n)), 96n, 11n, 11n), 104n, 12n, 12n), 113n, 4n, 11n, 11n), 113n, 4n, 12n, 11n), 99n, 11n, 12n);
+  const a25 = xaR5xSse2(xaR5xSseImm(xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaAsm(a24, movdquMx(4n, 32n, 11n), movdqaXx(12n, 10n)), 96n, 10n, 10n), 104n, 12n, 12n), 113n, 4n, 10n, 11n), 113n, 4n, 12n, 11n), 99n, 10n, 12n);
+  const a26 = xaAsm(a25, movdquMx(4n, 48n, 10n), cmpRi(10n, 0n), jcc("e", linner));
+  const a28 = xaR5xSseImm(xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaAsm(
+    xaR5xSse2(xaAsm(a26, movdquXm(12n, 4n, 0n)), 223n, 12n, 8n),
+    movdqaXx(10n, 12n),
+    movdqaXx(11n, 12n)
+  ), 96n, 10n, 10n), 104n, 11n, 11n), 113n, 4n, 10n, 8n), 113n, 4n, 11n, 8n);
+  const a29 = xaR5xSplat32(xaR5xSplat32(a28, 14n, 0n, 4128831n), 13n, 0n, 1769499n);
+  const a30 = xaR5xSse2(xaR5xSseImm(xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(a29, movdqaXx(8n, 10n), movdqaXx(9n, 11n)), 213n, 8n, 13n), 213n, 9n, 13n), 253n, 8n, 14n), 253n, 9n, 14n), 113n, 4n, 8n, 7n), 113n, 4n, 9n, 7n), 99n, 8n, 9n);
+  const a31 = xaR5xSse2(xaR5xSse2(xaAsm(a30, movdquXm(12n, 4n, 0n), movdquXm(13n, 4n, 48n)), 219n, 13n, 12n), 235n, 13n, 8n);
+  const a32 = xaR5xLpfXor80(xaR5xSse2(xaR5xLpfXor80(a31, 3n), 236n, 3n, 13n), 3n);
+  const a33 = xaR5xSse2(xaR5xSse2(xaAsm(a32, movdquXm(13n, 4n, 32n)), 219n, 13n, 12n), 235n, 13n, 8n);
+  const a34 = xaR5xLpfXor80(xaR5xSse2(xaR5xLpfXor80(a33, 4n), 232n, 4n, 13n), 4n);
+  const a35 = xaR5xSplat32(a34, 13n, 0n, 1179666n);
+  const a36 = xaR5xSse2(xaR5xSseImm(xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(a35, movdqaXx(8n, 10n), movdqaXx(9n, 11n)), 213n, 8n, 13n), 213n, 9n, 13n), 253n, 8n, 14n), 253n, 9n, 14n), 113n, 4n, 8n, 7n), 113n, 4n, 9n, 7n), 99n, 8n, 9n);
+  const a37 = xaR5xLpfXor80(xaR5xSse2(xaR5xLpfXor80(xaR5xLpfXor80(xaR5xSse2(xaR5xLpfXor80(a36, 2n), 236n, 2n, 8n), 2n), 5n), 232n, 5n, 8n), 5n);
+  const a38 = xaR5xSplat32(a37, 13n, 0n, 589833n);
+  const a39 = xaR5xSse2(xaR5xSseImm(xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(a38, movdqaXx(8n, 10n), movdqaXx(9n, 11n)), 213n, 8n, 13n), 213n, 9n, 13n), 253n, 8n, 14n), 253n, 9n, 14n), 113n, 4n, 8n, 7n), 113n, 4n, 9n, 7n), 99n, 8n, 9n);
+  const a40 = xaR5xLpfXor80(xaR5xSse2(xaR5xLpfXor80(xaR5xLpfXor80(xaR5xSse2(xaR5xLpfXor80(a39, 1n), 236n, 1n, 8n), 1n), 6n), 232n, 6n, 8n), 6n);
+  const a41 = xaAsm(a40, jmp((linner + 1n)), label(linner));
+  const a44 = (() => {
+    const b0 = xaAsm(a41, pxorXx(14n, 14n), movdqaXx(8n, 4n), movdqaXx(9n, 3n));
+    const b1 = xaR5xSse2(xaR5xSse2(xaR5xSse2(b0, 96n, 8n, 14n), 96n, 9n, 14n), 249n, 8n, 9n);
+    const b2 = xaR5xSse2(xaR5xSse2(xaAsm(b1, movdqaXx(9n, 8n)), 253n, 8n, 8n), 253n, 8n, 9n);
+    const b3 = xaAsm(b2, movdqaXx(11n, 4n), movdqaXx(9n, 3n));
+    const b4 = xaR5xSse2(xaR5xSse2(xaR5xSse2(b3, 104n, 11n, 14n), 104n, 9n, 14n), 249n, 11n, 9n);
+    const b5 = xaR5xSse2(xaR5xSse2(xaAsm(b4, movdqaXx(9n, 11n)), 253n, 11n, 11n), 253n, 11n, 9n);
+    const b6 = xaR5xSse2(b5, 99n, 8n, 11n);
+    return xaR5xSse2(xaR5xSse2(xaAsm(b6, movdquXm(10n, 4n, 16n), movdquXm(12n, 4n, 0n)), 219n, 8n, 10n), 223n, 12n, 8n);
+  })();
+  const a45 = xaR5xSplat32(xaR5xSplat32(a44, 13n, 0n, 67372036n), 14n, 0n, 50529027n);
+  const a46 = xaR5xSse2(xaR5xSse2(xaAsm(a45, movdqaXx(8n, 12n), movdqaXx(9n, 12n)), 236n, 8n, 13n), 236n, 9n, 14n);
+  const a47 = xaR5xSse2(xaR5xSseImm(xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaAsm(a46, movdqaXx(10n, 8n)), 96n, 8n, 8n), 104n, 10n, 10n), 113n, 4n, 8n, 11n), 113n, 4n, 10n, 11n), 99n, 8n, 10n);
+  const a48 = xaR5xSse2(xaR5xSseImm(xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaAsm(a47, movdqaXx(10n, 9n)), 96n, 9n, 9n), 104n, 10n, 10n), 113n, 4n, 9n, 11n), 113n, 4n, 10n, 11n), 99n, 9n, 10n);
+  const a49 = xaR5xSse2(xaR5xSseImm(xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaR5xSseImm(xaR5xSseImm(xaR5xSse2(xaR5xSse2(xaR5xSplat32(xaAsm(a48, movdqaXx(10n, 8n), movdqaXx(11n, 8n)), 14n, 0n, 65537n), 96n, 10n, 10n), 104n, 11n, 11n), 113n, 4n, 10n, 8n), 113n, 4n, 11n, 8n), 253n, 10n, 14n), 253n, 11n, 14n), 113n, 4n, 10n, 1n), 113n, 4n, 11n, 1n), 99n, 10n, 11n);
+  const a50 = xaR5xLpfXor80(xaR5xSse2(xaR5xLpfXor80(xaR5xLpfXor80(xaR5xSse2(xaR5xLpfXor80(a49, 2n), 236n, 2n, 10n), 2n), 5n), 232n, 5n, 10n), 5n);
+  const a51 = xaR5xSse2(xaR5xSse2(xaAsm(a50, movdquXm(12n, 4n, 0n), movdquXm(13n, 4n, 48n)), 219n, 13n, 12n), 235n, 13n, 9n);
+  const a52 = xaR5xLpfXor80(xaR5xSse2(xaR5xLpfXor80(a51, 3n), 236n, 3n, 13n), 3n);
+  const a53 = xaR5xSse2(xaR5xSse2(xaAsm(a52, movdquXm(13n, 4n, 32n)), 219n, 13n, 12n), 235n, 13n, 8n);
+  const a54 = xaR5xLpfXor80(xaR5xSse2(xaR5xLpfXor80(a53, 4n), 232n, 4n, 13n), 4n);
+  return xaAsm(a54, label((linner + 1n)));
+}
+
+/** Transpose 8x8 u8 in xmm0..xmm7 in-place (clobbers xmm8..xmm15). */
+// local
+function xaR5xTr8x8U8(acc: unknown): unknown {
+  const a0 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(acc, 96n, 0n, 1n), 96n, 2n, 3n), 96n, 4n, 5n), 96n, 6n, 7n);
+  const a1 = xaAsm(a0, movdqaXx(8n, 0n), movdqaXx(9n, 4n));
+  const a2 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(a1, 97n, 0n, 2n), 105n, 8n, 2n), 97n, 4n, 6n), 105n, 9n, 6n);
+  const a3 = xaAsm(a2, movdqaXx(1n, 0n), movdqaXx(2n, 8n), movdqaXx(3n, 8n));
+  const a4 = xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(a3, 98n, 0n, 4n), 106n, 1n, 4n), 98n, 2n, 9n), 106n, 3n, 9n);
+  return xaR5xSse2(xaR5xSse2(xaR5xSse2(xaR5xSse2(xaAsm(
+    a4,
+    movdqaXx(4n, 2n),
+    movdqaXx(6n, 3n),
+    movdqaXx(2n, 1n),
+    movdqaXx(1n, 0n),
+    movdqaXx(3n, 2n),
+    movdqaXx(5n, 4n),
+    movdqaXx(7n, 6n)
+  ), 109n, 1n, 0n), 109n, 3n, 2n), 109n, 5n, 4n), 109n, 7n, 6n);
+}
+
+/**
+ * Emit `rt_r5_vp8_lpf_hw(rdi=mcm, rsi=dp, rdx=stride, rcx=blh) -> rax=cnt`.
+ * Stack layout (104B = 8 mod 16): [rsp+0]=hev_mask, [rsp+16]=fmask, [rsp+32]=a1_h, [rsp+48]=a2_h,
+ * [rsp+64]=saved_cnt, [rsp+72]=saved_dp, [rsp+80]=nonhev_any.
+ */
+// local
+function xaR5xVp8LpfIr(): unknown {
+  const a0 = xaAsm(
+    null,
+    label("rt_r5_vp8_lpf_hw"),
+    subRi(4n, 104n),
+    movRr(10n, 7n),
+    shrRi(10n, 4n),
+    andRi(10n, 255n),
+    movMr(4n, 64n, 10n),
+    movRr(8n, 1n),
+    shrRi(8n, 16n),
+    andRi(8n, 255n),
+    shlRi(8n, 1n),
+    addRi(8n, 1n),
+    movRr(9n, 1n),
+    shrRi(9n, 8n),
+    andRi(9n, 255n),
+    movRr(11n, 1n),
+    andRi(11n, 255n),
+    andRi(7n, 15n),
+    movRr(10n, 7n),
+    cmpRi(10n, 2n),
+    movRi(0n, 0n),
+    movRi(1n, 1n),
+    cmovcc("b", 0n, 1n),
+    movRr(10n, 0n),
+    testRi(7n, 1n),
+    jcc("ne", 10n),
+    movRr(1n, 6n),
+    subRr(1n, 2n),
+    subRr(1n, 2n),
+    subRr(1n, 2n),
+    subRr(1n, 2n),
+    movRm(0n, 4n, 64n),
+    cmpRi(0n, 16n),
+    jcc("ne", 2n),
+    movdquXm(0n, 1n, 0n),
+    addRr(1n, 2n),
+    movdquXm(1n, 1n, 0n),
+    addRr(1n, 2n),
+    movdquXm(2n, 1n, 0n),
+    addRr(1n, 2n),
+    movdquXm(3n, 1n, 0n),
+    addRr(1n, 2n),
+    movdquXm(4n, 1n, 0n),
+    addRr(1n, 2n),
+    movdquXm(5n, 1n, 0n),
+    addRr(1n, 2n),
+    movdquXm(6n, 1n, 0n),
+    addRr(1n, 2n),
+    movdquXm(7n, 1n, 0n),
+    jmp(3n),
+    label(2n)
+  );
+  const a1 = xaR5xMovqXm(xaAsm(
+    xaR5xMovqXm(xaAsm(
+      xaR5xMovqXm(xaAsm(
+        xaR5xMovqXm(xaAsm(
+          xaR5xMovqXm(xaAsm(
+            xaR5xMovqXm(xaAsm(xaR5xMovqXm(xaAsm(xaR5xMovqXm(a0, 0n, 1n, 0n), addRr(1n, 2n)), 1n, 1n, 0n), addRr(1n, 2n)), 2n, 1n, 0n),
+            addRr(1n, 2n)
+          ), 3n, 1n, 0n),
+          addRr(1n, 2n)
+        ), 4n, 1n, 0n),
+        addRr(1n, 2n)
+      ), 5n, 1n, 0n),
+      addRr(1n, 2n)
+    ), 6n, 1n, 0n),
+    addRr(1n, 2n)
+  ), 7n, 1n, 0n);
+  const a2 = xaR5xLpfCore(xaAsm(a1, label(3n)), 29n, 4n, null);
+  const a3 = xaAsm(
+    a2,
+    movRr(1n, 6n),
+    subRr(1n, 2n),
+    subRr(1n, 2n),
+    subRr(1n, 2n),
+    movRm(0n, 4n, 64n),
+    cmpRi(0n, 16n),
+    jcc("ne", 19n),
+    movRm(0n, 4n, 80n),
+    cmpRi(0n, 0n),
+    jcc("e", 20n),
+    cmpRi(10n, 0n),
+    jcc("e", 7n),
+    movdquMx(1n, 0n, 1n),
+    label(7n),
+    addRr(1n, 2n),
+    movdquMx(1n, 0n, 2n),
+    addRr(1n, 2n),
+    movdquMx(1n, 0n, 3n),
+    addRr(1n, 2n),
+    movdquMx(1n, 0n, 4n),
+    addRr(1n, 2n),
+    movdquMx(1n, 0n, 5n),
+    addRr(1n, 2n),
+    cmpRi(10n, 0n),
+    jcc("e", 29n),
+    movdquMx(1n, 0n, 6n),
+    jmp(29n),
+    label(20n),
+    addRr(1n, 2n),
+    addRr(1n, 2n),
+    movdquMx(1n, 0n, 3n),
+    addRr(1n, 2n),
+    movdquMx(1n, 0n, 4n),
+    jmp(29n),
+    label(19n),
+    movRm(0n, 4n, 80n),
+    cmpRi(0n, 0n),
+    jcc("e", 21n),
+    cmpRi(10n, 0n),
+    jcc("e", 8n)
+  );
+  const a4a = xaR5xMovqMx(xaAsm(
+    xaR5xMovqMx(xaAsm(
+      xaR5xMovqMx(xaAsm(
+        xaR5xMovqMx(xaAsm(
+          xaR5xMovqMx(xaAsm(xaR5xMovqMx(a3, 1n, 0n, 1n), label(8n), addRr(1n, 2n)), 1n, 0n, 2n),
+          addRr(1n, 2n)
+        ), 1n, 0n, 3n),
+        addRr(1n, 2n)
+      ), 1n, 0n, 4n),
+      addRr(1n, 2n)
+    ), 1n, 0n, 5n),
+    addRr(1n, 2n),
+    cmpRi(10n, 0n),
+    jcc("e", 29n)
+  ), 1n, 0n, 6n);
+  const a4 = xaR5xMovqMx(xaAsm(
+    xaR5xMovqMx(xaAsm(a4a, jmp(29n), label(21n), addRr(1n, 2n), addRr(1n, 2n)), 1n, 0n, 3n),
+    addRr(1n, 2n)
+  ), 1n, 0n, 4n);
+  const a5 = xaAsm(
+    a4,
+    jmp(29n),
+    label(10n),
+    movRm(0n, 4n, 64n),
+    shrRi(0n, 3n),
+    movMr(4n, 72n, 0n),
+    label(11n),
+    movRr(1n, 6n),
+    subRi(1n, 4n)
+  );
+  const a6 = xaR5xMovqXm(xaAsm(
+    xaR5xMovqXm(xaAsm(
+      xaR5xMovqXm(xaAsm(
+        xaR5xMovqXm(xaAsm(
+          xaR5xMovqXm(xaAsm(
+            xaR5xMovqXm(xaAsm(xaR5xMovqXm(xaAsm(xaR5xMovqXm(a5, 0n, 1n, 0n), addRr(1n, 2n)), 1n, 1n, 0n), addRr(1n, 2n)), 2n, 1n, 0n),
+            addRr(1n, 2n)
+          ), 3n, 1n, 0n),
+          addRr(1n, 2n)
+        ), 4n, 1n, 0n),
+        addRr(1n, 2n)
+      ), 5n, 1n, 0n),
+      addRr(1n, 2n)
+    ), 6n, 1n, 0n),
+    addRr(1n, 2n)
+  ), 7n, 1n, 0n);
+  const a7 = xaR5xTr8x8U8(xaR5xLpfCore(xaR5xTr8x8U8(a6), 15n, 12n, true));
+  const a8 = xaR5xLpfVstoreRows(xaAsm(a7, movRr(1n, 6n)), 0n);
+  const a9 = xaAsm(
+    a8,
+    label(15n),
+    movRm(0n, 4n, 72n),
+    subRi(0n, 1n),
+    movMr(4n, 72n, 0n),
+    jcc("e", 29n),
+    movRr(0n, 2n),
+    shlRi(0n, 3n),
+    addRr(6n, 0n),
+    jmp(11n)
+  );
+  return reverse(xaAsm(a9, label(29n), movRm(0n, 4n, 64n), addRi(4n, 104n), ret()));
+}
+
+/** Store 8 transposed V-chunk rows from xmm0..xmm7 to [rcx] in MB mode (6B p2..q2 at -3..+2). */
+// local
+function xaR5xLpfVstoreMb(acc: unknown, r: unknown): unknown {
+  if ((r >= 8n)) {
+    return acc;
+  } else {
+    const a0 = xaR5xSt16(xaAsm(acc, movqRx(0n, r), shrRi(0n, 8n), movMr32(1n, -3n, 0n), shrRi(0n, 32n)), 1n, 1n, 0n);
+    return xaR5xLpfVstoreMb(xaAsm(a0, addRr(1n, 2n)), (r + 1n));
+  }
+}
+
+/** Store 8 transposed V-chunk rows from xmm0..xmm7 to [rcx] in Inner mode (4B p1..q1 at -2..+1). */
+// local
+function xaR5xLpfVstoreIn(acc: unknown, r: unknown): unknown {
+  if ((r >= 8n)) {
+    return acc;
+  } else {
+    return xaR5xLpfVstoreIn(xaAsm(acc, movqRx(0n, r), shrRi(0n, 16n), movMr32(1n, -2n, 0n), addRr(1n, 2n)), (r + 1n));
+  }
+}
+
+/** Store 8 transposed V-chunk rows from xmm0..xmm7 to [rcx] in all-HEV mode (2B p0..q0 at -1..0). */
+// local
+function xaR5xLpfVstoreHev(acc: unknown, r: unknown): unknown {
+  if ((r >= 8n)) {
+    return acc;
+  } else {
+    const a0 = xaR5xSt16(xaAsm(acc, movqRx(0n, r), shrRi(0n, 24n)), 1n, -1n, 0n);
+    return xaR5xLpfVstoreHev(xaAsm(a0, addRr(1n, 2n)), (r + 1n));
+  }
+}
+
+/** Dispatch all-HEV (2B) vs Inner (4B) vs MB (6B) 8-row V-chunk store using labels 16, 17, 18. */
+// local
+function xaR5xLpfVstoreRows(acc: unknown, _unused: unknown): unknown {
+  const a0 = xaAsm(acc, movRm(0n, 4n, 80n), cmpRi(0n, 0n), jcc("e", 18n), cmpRi(10n, 0n), jcc("e", 16n));
+  const a1 = xaAsm(xaR5xLpfVstoreMb(a0, 0n), jmp(17n), label(16n));
+  const a2 = xaAsm(xaR5xLpfVstoreIn(a1, 0n), jmp(17n), label(18n));
+  const a3 = xaR5xLpfVstoreHev(a2, 0n);
+  return xaAsm(a3, label(17n));
+}
+
+/** Dispatch R5 hand-assembled x86-64 SysV `x64-hw-leaf` routines by name (returns nil if not an R5 leaf). */
+export function xaX64R5MediaLeafIr(fname: unknown): unknown {
+  if (al_equal(fname, "rt_r5_png_unfilter_hw")) {
+    return xaR5xPngUnfilterIr();
+  } else if (al_equal(fname, "rt_r5_vp8l_xform_hw")) {
+    return xaR5xVp8lXformIr();
+  } else if (al_equal(fname, "rt_r5_idct8x8_hw")) {
+    return xaR5xIdct8x8Ir();
+  } else if (al_equal(fname, "rt_r5_fdct8x8_hw")) {
+    return xaR5xFdct8x8Ir();
+  } else if (al_equal(fname, "rt_r5_vp8_lpf_hw")) {
+    return xaR5xVp8LpfIr();
+  } else {
+    return null;
+  }
+}
+

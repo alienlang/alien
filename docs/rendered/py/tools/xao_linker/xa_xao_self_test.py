@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 47 fns, 0 structs | 10 effectful]
+# [Alien pure view (python) | 47 fns, 0 structs | 11 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1882,6 +1882,7 @@ def xal_st_synth_dbg_elf(with_bss: bool, ei_class: int, ei_data: int, bss_addr: 
         return bytes_concat([ehdr, ph_rx, ph_rw, shstr, sh_null, sh_str])
 
 # Verify `-g` / `--debug-prefix-map` CLI parity across all 6 targets, non-Linux `--acr` rejection, and ELF64 `.bss` shdr sync.
+# !caps: !try
 def xal_st_dbg_parity() -> str | None:
     ok_mac = xal_err_of(
         xal_parse_cli(
@@ -1999,6 +2000,48 @@ def xal_st_dbg_parity() -> str | None:
         (not (elf_be is None)) or
         (not (elf_drift is None))):
         return "dbg-parity self-test: invalid ELF64 header or misaligned .bss did not fail closed"
+    elif (not al_num_eq(xal_elf_u64le((bytes_u32(0) + bytes_u32(268435456)), 0), -1)):
+        return "dbg-parity self-test: xal-elf-u64le did not reject >= 2^60 value"
+    elif (not (xa_xao_ae_evex(xal_bytes_of([98, 13, 125, 72, 111, 192]), 0, 0, 6) is None)):
+        return "dbg-parity self-test: xa-xao-ae-evex accepted reserved P0[3:2] bits"
+    elif (not (xa_xao_ae_evex(xal_bytes_of([98, 1, 121, 72, 111, 192]), 0, 0, 6) is None)):
+        return "dbg-parity self-test: xa-xao-ae-evex accepted reserved P1[2]==0 bit"
+    elif al_truthy(al_at(xa_xao_ae_def_offs((bytes_u32(0) + bytes_u32(99) + "abc"), 0, None), 0)):
+        return "dbg-parity self-test: xa-xao-ae-def-offs did not fail closed on truncated slen"
+    elif al_truthy((
+        lambda wdef:
+            (
+                lambda rdup:
+                    al_bool((al_at(rdup, 1) is None))
+            )(xa_xao_abi_entry_owners_bin((wdef + wdef), 0, al_wrap((2 * al_len(wdef))), 0, {}))
+    )((bytes_u32(0) + bytes_u32(10) + "__air_w_f1"))):
+        return "dbg-parity self-test: duplicate __air_w_* within one object was not rejected"
+    elif al_truthy((
+        lambda obj:
+            (
+                lambda bad_obj:
+                    (
+                        lambda bad_raw:
+                            (lambda dec, _err: al_bool((not (dec is None))))(*(xal_decode_xao2_safe(bad_raw)))
+                    )(xal_encode_xao2(bad_obj))
+            )(map_put(obj, 7, (bytes_u32(0) + bytes_u32(99) + "ab")))
+    )(xal_build_obj(
+            "o_trunc_",
+            None,
+            None,
+            xal_bytes_of([195]),
+            None,
+            None,
+            "",
+            None,
+            "",
+            None,
+            "",
+            None,
+            None,
+            None
+        ))):
+        return "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode"
     else:
         return None
 

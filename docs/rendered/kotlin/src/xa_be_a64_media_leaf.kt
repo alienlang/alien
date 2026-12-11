@@ -524,7 +524,7 @@ fun xaA64R4MediaLeafIr(fname: Any?, lbl: Any?): Any? {
             return xaR4aResampleV16Ir(lbl)
         }
         else -> {
-            return null
+            return xaA64R5MediaLeafIr(fname, lbl)
         }
     }
 }

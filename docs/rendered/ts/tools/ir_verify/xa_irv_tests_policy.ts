@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 83 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7,16 +7,14 @@ const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ??
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -38,7 +36,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
@@ -274,6 +273,24 @@ function xavPolPosCases(): readonly unknown[] {
         [4n, 7n, 0n],
         [4n, 6n, 0n],
         [9n, "rt_ffi_read_u8"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ],
+    [
+      "v1-pos-strict-u64-helpers",
+      true,
+      xavPolDump("xfn_v1p7", 0n, [
+        [0n, "xfn_v1p7"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [9n, "rt_w1d_val_to_low_u64"],
+        [1n, 7n, 0n],
+        [9n, "rt_w1d_u64_to_val"],
+        [15n, 0n, "rt_clo_u64_add"],
+        [11n, 0n, 4n],
         [1n, 4n, 5n],
         [19n, 5n],
         [21n]
@@ -7609,6 +7626,177 @@ function xavPolNegVscrCases(): readonly unknown[] {
 }
 
 /**
+ * Negative soundness regressions for raw-return GC-root forgery, Tier A pal/lib wildcards, strict-unpriv
+ * capability bypasses (`secret_slot_random`, `make_pid`, `rt_clo_pal_*`), and raw pointers into `rt_b_map_*_raw`.
+ */
+// local
+function xavPolNegR360Cases(): readonly unknown[] {
+  return [
+    [
+      "r360-neg-i64-bit-raw-gc-forge",
+      null,
+      xavPolDump("xfn_r360n1", 1n, [
+        [0n, "xfn_r360n1"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1n],
+        [20n, 7n],
+        [4n, 7n, 16n],
+        [9n, "rt_b_i64_bit_raw"],
+        [3n, 5n, -16n, 0n],
+        [4n, 7n, 7n],
+        [9n, "rt_b_str"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "R1 violation: raw/uninit value live in GC-root slot"
+    ],
+    [
+      "r360-neg-cmp-gc-forge",
+      null,
+      xavPolDump("xfn_r360n2", 1n, [
+        [0n, "xfn_r360n2"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1n],
+        [20n, 7n],
+        [4n, 7n, 8n],
+        [4n, 6n, 16n],
+        [9n, "rt_cmp"],
+        [3n, 5n, -16n, 0n],
+        [4n, 7n, 7n],
+        [9n, "rt_b_str"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "R1 violation: raw/uninit value live in GC-root slot"
+    ],
+    [
+      "r360-neg-f64-unbox-gc-forge",
+      null,
+      xavPolDump("xfn_r360n3", 1n, [
+        [0n, "xfn_r360n3"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1n],
+        [20n, 7n],
+        [4n, 7n, 8n],
+        [9n, "rt_f64_unbox"],
+        [3n, 5n, -16n, 0n],
+        [4n, 7n, 7n],
+        [9n, "rt_b_str"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "R1 violation: raw/uninit value live in GC-root slot"
+    ],
+    [
+      "r360-neg-arena-enter-gc-forge",
+      null,
+      xavPolDump("xfn_r360n4", 1n, [
+        [0n, "xfn_r360n4"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 1n],
+        [20n, 7n],
+        [9n, "rt_arena_enter"],
+        [3n, 5n, -16n, 0n],
+        [4n, 7n, 7n],
+        [9n, "rt_b_str"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "R1 violation: raw/uninit value live in GC-root slot"
+    ],
+    [
+      "r360-neg-strict-secret-slot-random",
+      true,
+      xavPolDump("xfn_r360n5", 0n, [
+        [0n, "xfn_r360n5"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 7n, 256n],
+        [9n, "rt_b_secret_slot_random"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "forbidden effectful runtime routine under --strict-unpriv: rt_b_secret_slot_random"
+    ],
+    [
+      "r360-neg-strict-make-pid",
+      true,
+      xavPolDump("xfn_r360n6", 0n, [
+        [0n, "xfn_r360n6"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 7n, 8n],
+        [9n, "rt_b_make_pid"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "forbidden effectful runtime routine under --strict-unpriv: rt_b_make_pid"
+    ],
+    [
+      "r360-neg-strict-clo-pal-mmap",
+      true,
+      xavPolDump("xfn_r360n7", 0n, [
+        [0n, "xfn_r360n7"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [15n, 0n, "rt_clo_pal_mmap"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "forbidden lea-rip of effectful builtin closure under --strict-unpriv: rt_clo_pal_mmap"
+    ],
+    [
+      "r360-neg-tiera-fbip-lib",
+      null,
+      xavPolDump("xfn_r360n8", 0n, [
+        [0n, "xfn_r360n8"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 7n, 0n],
+        [9n, "rt_fbip_lib_init"],
+        [4n, 0n, 7n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "non-user-callable runtime routine: rt_fbip_lib_init"
+    ],
+    [
+      "r360-neg-raw-map-get-raw",
+      null,
+      xavPolDump("xfn_r360n9", 0n, [
+        [0n, "xfn_r360n9"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 0n],
+        [4n, 7n, 4098n],
+        [4n, 6n, 7n],
+        [9n, "rt_b_map_get_raw"],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "raw/unboxed value passed in rdi to rt_b_map_get_raw"
+    ]
+  ];
+}
+
+/**
  * Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
  * the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
  */
@@ -7704,7 +7892,10 @@ export function xavRunV1PolicyTests(rtA: readonly unknown[]): unknown {
                                 append(xavPolNegLinkCasesA(), xavPolNegLinkCasesB()),
                                 append(
                                   xavPolNegLinkAdrCases(),
-                                  append(xavPolNegVscrCases(), append(xavPolNegVscrExtCases(), xavPolNegR191Low4Cases()))
+                                  append(
+                                    xavPolNegVscrCases(),
+                                    append(xavPolNegVscrExtCases(), append(xavPolNegR191Low4Cases(), xavPolNegR360Cases()))
+                                  )
                                 )
                               )
                             )

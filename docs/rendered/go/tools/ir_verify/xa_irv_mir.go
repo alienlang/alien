@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -357,6 +371,7 @@ func xavAmirRripRawLblP(lbl any, codeLbls XaiStrSet) bool {
 		(alEqual(lbl, "rt_has_avx2_fma") ||
 			alEqual(lbl, "rt_has_f16c") ||
 			alEqual(lbl, "rt_has_fsgsbase") ||
+			alEqual(lbl, "rt_hash_seed") ||
 			alTruthy(xavStrStartsWithP(lbl, "xpc_"))))
 }
 
@@ -815,14 +830,18 @@ func xavAmirD4aPrivOpP(op int64) bool {
 	return (((op >= 227) && (op <= 234)) || (op == 237))
 }
 
-// Scan one MIR instruction list `insts` for D4a privileged ISA opcodes in an unprivileged AIR-bound dump.
+// Scan one MIR instruction list `insts` for D4a privileged ISA opcodes (`227..234`, `237`) with zero helper calls.
 // local
 func xavAmirUnprivD4aInsts(insts any, fnName string, idx int64) *string {
 	if (insts == nil) {
 		return nil
 	} else {
 		ins := alHead(insts)
-		if (pairp(ins) && alTruthy(fixnump(alHead(ins))) && alTruthy(xavAmirD4aPrivOpP(alHead(ins)))) {
+		if (pairp(ins) &&
+			alTruthy(func() any {
+				op := alHead(ins)
+				return alAnd(fixnump(op), func() any { return ((op >= 227) && ((op <= 234) || (op == 237))) })
+			}())) {
 			return alCat(fnName, "@", alStr(idx), ": forbidden privileged ISA op in unprivileged AIR-bound MIR: ", alStr(alHead(ins)))
 		} else {
 			return xavAmirUnprivD4aInsts(alTail(insts), fnName, alWrap((idx + 1)))
@@ -836,7 +855,17 @@ func xavAmirCheckUnprivD4aFns(mirFns any) *string {
 		return nil
 	} else {
 		fe := alHead(mirFns)
-		e := func() any { if (pairp(fe) && (xavListLen(fe) >= 5) && pairp(nth(4, fe))) { return xavAmirUnprivD4aInsts(nth(4, fe), alStr(nth(0, fe)), 0) }; return nil }()
+		t4 := func() any {
+			if (pairp(fe) &&
+				pairp(alTail(fe)) &&
+				pairp(alTail(alTail(fe))) &&
+				pairp(alTail(alTail(alTail(fe))))) {
+				return alTail(alTail(alTail(alTail(fe))))
+			} else {
+				return nil
+			}
+		}()
+		e := func() any { if (pairp(t4) && pairp(alHead(t4))) { return xavAmirUnprivD4aInsts(alHead(t4), alStr(alHead(fe)), 0) }; return nil }()
 		if (!(e == nil)) {
 			return e
 		} else {
@@ -876,12 +905,12 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 		alen := xavListLen(ins)
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 244) ||
+			(op > 248) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
 			(op == 182)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..244: ", alStr(op))
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..248: ", alStr(op))
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
@@ -928,7 +957,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid VEX yyy operand in op ", alStr(op))
 				}
-			case 40, 42, 44, 187, 120:
+			case 40, 42, 44, 187, 120, 246, 247:
 				if (!(((alen == 4) || (alen == 5)) &&
 					alTruthy(xavRegOkP(xavI1(ins))) &&
 					alTruthy(xavRegOkP(xavI2(ins))) &&
@@ -973,7 +1002,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return nil
 				}
-			case 41, 43, 45, 188:
+			case 41, 43, 45, 188, 248:
 				if (!(((alen == 4) || (alen == 5)) &&
 					alTruthy(xavRegOkP(xavI1(ins))) &&
 					alTruthy(xavRegOkP(xavI2(ins))) &&
@@ -1006,14 +1035,14 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid mov-mi64 operand in op 142")
 				}
-			case 143:
+			case 143, 245:
 				if ((alen == 4) &&
 					alTruthy(xavRegOkP(xavI1(ins))) &&
 					alTruthy(xavRegOkP(xavI2(ins))) &&
 					alTruthy(xavI32OkP(xavI3(ins)))) {
 					return nil
 				} else {
-					return alCat(fnName, "@", alStr(idx), ": invalid movzx-rm16 operand in op 143")
+					return alCat(fnName, "@", alStr(idx), ": invalid movzx-rm16 operand in op ", alStr(op))
 				}
 			case 144:
 				if ((alen == 4) &&
@@ -1351,7 +1380,7 @@ func xavAmirRwMasks(ins any) any {
 	case 141:
 		b := xavBitm(xavI1(ins))
 		return alValues(b, b, 0, 0)
-	case 143:
+	case 143, 245:
 		return alValues(xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0, 0)
 	case 144:
 		return alValues((xavBitm(xavI1(ins)) | xavBitm(xavI3(ins))), 0, 0, 0)
@@ -1375,7 +1404,7 @@ func xavAmirMemInfo(ins any) any {
 		return alValues(1, xavI2(ins), xavI3(ins), 8)
 	case 3, 142:
 		return alValues(3, xavI1(ins), xavI2(ins), 8)
-	case 143:
+	case 143, 245:
 		return alValues(1, xavI2(ins), xavI3(ins), 2)
 	case 144:
 		return alValues(4, xavI1(ins), xavI2(ins), 2)
@@ -1796,6 +1825,7 @@ func xavAmirRtNhrSafeP(tgt string, strictNoalloc XaiStrSet) bool {
 		(!(alEqual(tgt, "rt_rem_slot"))) &&
 		(!(alEqual(tgt, "rt_w1d_in_nursery"))) &&
 		(!(alEqual(tgt, "rt_w1d_vec_writable"))) &&
+		(!(alEqual(tgt, "rt_w1d_hash_seed"))) &&
 		(!(alTruthy(stringEqAt(tgt, 0, "rt_arena_")))))
 }
 
@@ -2044,7 +2074,7 @@ func xavAmirNhrScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b X
 		}()
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 244) ||
+			(op > 248) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
@@ -2999,7 +3029,7 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 	case 140:
 		d := xavI2(ins)
 		return alValues(xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
-	case 141, 143:
+	case 141, 143, 245:
 		d := xavI1(ins)
 		return alValues(xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
 	case 145:
@@ -3502,7 +3532,7 @@ func xavAmirUpdateVkindB(ins []any, prevIns any, prevVk int64, prevAux int64, pr
 func xavAmirEscapeSrc(ins []any) int64 {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
-	case 3, 39, 41, 43, 45, 188, 190, 72, 73, 74, 136, 144:
+	case 3, 39, 41, 43, 45, 188, 190, 248, 72, 73, 74, 136, 144:
 		return xavI3(ins)
 	case 17, 71, 79, 92:
 		return xavI2(ins)
@@ -4276,14 +4306,14 @@ func xavAmirLlblStep(ins []any, prevIns any, fpm XaiFpMap, fpm1 XaiFpMap, l2b Xa
 			} else {
 				return (m0 & ((b ^ 65535) & 65535))
 			}
-		} else if ((op == 2) || (op == 38) || (op == 135) || (op == 143)) {
+		} else if ((op == 2) || (op == 38) || (op == 135) || (op == 143) || (op == 245)) {
 			b := xavBit(nth(1, ins))
 			w := func() any {
 				__xar_case_k := op
 				switch __xar_case_k {
 				case 38:
 					return 1
-				case 143:
+				case 143, 245:
 					return 2
 				case 135:
 					return 4
@@ -4297,7 +4327,13 @@ func xavAmirLlblStep(ins []any, prevIns any, fpm XaiFpMap, fpm1 XaiFpMap, l2b Xa
 			} else {
 				return (m0 & ((b ^ 65535) & 65535))
 			}
-		} else if ((op == 40) || (op == 42) || (op == 44) || (op == 187) || (op == 120)) {
+		} else if ((op == 40) ||
+			(op == 42) ||
+			(op == 44) ||
+			(op == 187) ||
+			(op == 120) ||
+			(op == 246) ||
+			(op == 247)) {
 			b := xavBit(nth(1, ins))
 			if (alTruthy(xavAmirLlblRegP(fpm, nth(2, ins))) ||
 				alTruthy(xavAmirLlblRegP(fpm, nth(3, ins))) ||
@@ -4405,7 +4441,10 @@ func xavAmirAddrReadOpP(op int64) bool {
 		(op == 73) ||
 		(op == 120) ||
 		(op == 135) ||
-		(op == 143))
+		(op == 143) ||
+		(op == 245) ||
+		(op == 246) ||
+		(op == 247))
 }
 
 // True when `prev-ins` (the synthetic same-block lea-rip of xav-amir-lrip-prev) shows register `r` still holding the

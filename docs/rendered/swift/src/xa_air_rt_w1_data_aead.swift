@@ -1492,7 +1492,7 @@ private func xaAirRtW1dAeadAesBuiltins() -> Any? {
                             [
                                 ["out", "val", ["call", "rt_str_alloc", ["+", "plen", 16]]],
                                 ["op", "i64", ["+", ["-", ["val->i64", "out"], 2], 16]],
-                                ["ctx", "ptr", ["alloca", 104]]
+                                ["ctx", "ptr", ["alloca", 112]]
                             ],
                             ["store", "i64", "ctx", 0, ["+", ["-", ["val->i64", "key"], 2], 16]],
                             ["store", "i64", "ctx", 8, ["+", ["-", ["val->i64", "nonce"], 2], 16]],
@@ -1506,6 +1506,7 @@ private func xaAirRtW1dAeadAesBuiltins() -> Any? {
                             ["store", "i64", "ctx", 80, "nlen"],
                             ["store", "i64", "ctx", 88, 0],
                             ["store", "i64", "ctx", 96, 0],
+                            ["store", "i64", "ctx", 104, 0],
                             [
                                 "if",
                                 ["==", ["call", "rt_w1d_aes_gcm_dispatch", "ctx", ["if", ["==", "klen", 32], 14, 10]], 1],
@@ -1594,7 +1595,7 @@ private func xaAirRtW1dAeadAesBuiltins() -> Any? {
                                 [
                                     ["out", "val", ["call", "rt_str_alloc", "clen"]],
                                     ["cp", "i64", ["+", ["-", ["val->i64", "ct"], 2], 16]],
-                                    ["ctx", "ptr", ["alloca", 104]]
+                                    ["ctx", "ptr", ["alloca", 112]]
                                 ],
                                 ["store", "i64", "ctx", 0, ["+", ["-", ["val->i64", "key"], 2], 16]],
                                 ["store", "i64", "ctx", 8, ["+", ["-", ["val->i64", "nonce"], 2], 16]],
@@ -1608,6 +1609,7 @@ private func xaAirRtW1dAeadAesBuiltins() -> Any? {
                                 ["store", "i64", "ctx", 80, "nlen"],
                                 ["store", "i64", "ctx", 88, 0],
                                 ["store", "i64", "ctx", 96, 0],
+                                ["store", "i64", "ctx", 104, 0],
                                 [
                                     "if",
                                     ["==", ["call", "rt_w1d_aes_gcm_dispatch", "ctx", ["if", ["==", "klen", 32], 14, 10]], 1],

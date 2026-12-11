@@ -146,13 +146,19 @@ xav_gen_sib_for_base(Base, Idxs, Acc) ->
             _Th15 = al_cons([187, 13, Base, Idx], _Th14),
             _Th16 = al_cons([188, Base, Idx, 2], _Th15),
             _Th17 = al_cons([188, Base, Idx, 15], _Th16),
-            _Th18 = al_cons([190, Base, Idx, 3, 0, 26], _Th17),
-            _Th19 = al_cons([190, Base, Idx, 14, 0, 23], _Th18),
-            _Th20 = al_cons([196, 0, Base, Idx, 0, 0], _Th19),
-            _Th21 = al_cons([196, 15, Base, Idx, 0, 3], _Th20),
-            _Th22 = al_cons([197, 8, Base, Idx, 0, 2], _Th21),
-            _Th23 = al_cons([197, 7, Base, Idx, 0, 1], _Th22),
-            xav_gen_sib_for_base(Base, al_cdr(Idxs), _Th23)
+            _Th18 = al_cons([246, 0, Base, Idx], _Th17),
+            _Th19 = al_cons([246, 15, Base, Idx], _Th18),
+            _Th20 = al_cons([247, 0, Base, Idx], _Th19),
+            _Th21 = al_cons([247, 12, Base, Idx], _Th20),
+            _Th22 = al_cons([248, Base, Idx, 1], _Th21),
+            _Th23 = al_cons([248, Base, Idx, 14], _Th22),
+            _Th24 = al_cons([190, Base, Idx, 3, 0, 26], _Th23),
+            _Th25 = al_cons([190, Base, Idx, 14, 0, 23], _Th24),
+            _Th26 = al_cons([196, 0, Base, Idx, 0, 0], _Th25),
+            _Th27 = al_cons([196, 15, Base, Idx, 0, 3], _Th26),
+            _Th28 = al_cons([197, 8, Base, Idx, 0, 2], _Th27),
+            _Th29 = al_cons([197, 7, Base, Idx, 0, 1], _Th28),
+            xav_gen_sib_for_base(Base, al_cdr(Idxs), _Th29)
     end.
 
 %% Sweep all SIB indexed load/store opcodes (40..45, 187, 188, 190, 196, 197) across tricky bases and non-rsp indices.
@@ -355,38 +361,42 @@ xav_gen_r5_ops(Ccs, A0) ->
     _Th3 = xav_gen_cross(141, [Regs16], _Th2),
     _Th4 = xav_gen_cross(142, [Tb, Ds, [-1, -2147483648, 0, 127, 2147483647]], _Th3),
     _Th5 = xav_gen_cross(143, [[0, 8, 15], Tb, Ds], _Th4),
-    _Th6 = xav_gen_cross(144, [Tb, Ds, [0, 3, 4, 5, 8, 12, 15]], _Th5),
-    _Th7 = xav_gen_cross(145, [[8, 16, 32], [0, 5, 8, 15], Regs16], _Th6),
-    _Th8 = xav_gen_cross(148, [Dst, [0, 3, 4, 5, 12, 13], Ti, [0, 1, 2, 3], Ids], _Th7),
-    _Th9 = xav_gen_cross(
+    _Th6 = xav_gen_cross(245, [[0, 8, 15], Tb, Ds], _Th5),
+    _Th7 = xav_gen_cross(144, [Tb, Ds, [0, 3, 4, 5, 8, 12, 15]], _Th6),
+    _Th8 = xav_gen_cross(145, [[8, 16, 32], [0, 5, 8, 15], Regs16], _Th7),
+    _Th9 = xav_gen_cross(148, [Dst, [0, 3, 4, 5, 12, 13], Ti, [0, 1, 2, 3], Ids], _Th8),
+    _Th10 = xav_gen_cross(
         150,
         [[0, 8, 4096, 65496, 63424, 2147483647], [-1, -2147483648, 0, 2147483647, 7]],
-        _Th8
+        _Th9
     ),
-    _Th10 = xav_gen_cross(40, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th9),
-    _Th11 = xav_gen_cross(41, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids], _Th10),
-    _Th12 = xav_gen_cross(42, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th11),
-    _Th13 = xav_gen_cross(43, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids], _Th12),
-    _Th14 = xav_gen_cross(44, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th13),
-    _Th15 = xav_gen_cross(45, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids], _Th14),
-    _Th16 = xav_gen_cross(187, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th15),
-    _Th17 = xav_gen_cross(188, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids], _Th16),
-    _Th18 = xav_gen_cross(190, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids, [23, 24, 25, 26, 27]], _Th17),
-    _Th19 = xav_gen_cross(120, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th18),
-    _Th20 = xav_gen_cross(196, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids, [0, 1, 2, 3]], _Th19),
-    _Th21 = xav_gen_cross(197, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids, [0, 1, 2, 3]], _Th20),
-    _Th22 = xav_gen_cross(
+    _Th11 = xav_gen_cross(40, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th10),
+    _Th12 = xav_gen_cross(41, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids], _Th11),
+    _Th13 = xav_gen_cross(42, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th12),
+    _Th14 = xav_gen_cross(43, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids], _Th13),
+    _Th15 = xav_gen_cross(44, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th14),
+    _Th16 = xav_gen_cross(45, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids], _Th15),
+    _Th17 = xav_gen_cross(187, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th16),
+    _Th18 = xav_gen_cross(188, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids], _Th17),
+    _Th19 = xav_gen_cross(246, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th18),
+    _Th20 = xav_gen_cross(247, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th19),
+    _Th21 = xav_gen_cross(248, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids], _Th20),
+    _Th22 = xav_gen_cross(190, [[0, 4, 5, 12, 13], [1, 5, 12, 15], Dst, Ids, [23, 24, 25, 26, 27]], _Th21),
+    _Th23 = xav_gen_cross(120, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th22),
+    _Th24 = xav_gen_cross(196, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids, [0, 1, 2, 3]], _Th23),
+    _Th25 = xav_gen_cross(197, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids, [0, 1, 2, 3]], _Th24),
+    _Th26 = xav_gen_cross(
         210,
         [[0, 7, 8, 15], [0, 4, 5, 8, 12, 13], [0, 1, 5, 8, 12, 13], Vds, [0, 3], [0, 1, 2, 3]],
-        _Th21
+        _Th25
     ),
-    _Th23 = xav_gen_cross(
+    _Th27 = xav_gen_cross(
         211,
         [[0, 4, 5, 8, 12, 13], [0, 1, 5, 8, 12, 13], [0, 7, 8, 15], Vds, [0, 3], [0, 1, 2, 3]],
-        _Th22
+        _Th26
     ),
-    _Th24 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th23),
-    _Th25 = xav_gen_rr_ops(
+    _Th28 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th27),
+    _Th29 = xav_gen_rr_ops(
         [
             152,
             153,
@@ -419,27 +429,27 @@ xav_gen_r5_ops(Ccs, A0) ->
             242
         ],
         [al_cons(0, 1), al_cons(0, 7), al_cons(7, 8), al_cons(8, 12), al_cons(12, 15), al_cons(15, 0)],
-        _Th24
+        _Th28
     ),
-    _Th26 = xav_gen_cross(239, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 1, 2, 3]], _Th25),
-    _Th27 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], _Th26),
-    _Th28 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], _Th27),
-    _Th29 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th28),
-    _Th30 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th29),
-    _Th31 = xav_gen_cross(163, [Regs16, Regs16], _Th30),
-    _Th32 = xav_gen_rr_ops(
+    _Th30 = xav_gen_cross(239, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 1, 2, 3]], _Th29),
+    _Th31 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], _Th30),
+    _Th32 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], _Th31),
+    _Th33 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th32),
+    _Th34 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th33),
+    _Th35 = xav_gen_cross(163, [Regs16, Regs16], _Th34),
+    _Th36 = xav_gen_rr_ops(
         [164, 165, 166, 167, 168, 169, 170, 173],
         [al_cons(0, 1), al_cons(0, 7), al_cons(7, 8), al_cons(8, 12), al_cons(12, 15), al_cons(15, 0)],
-        _Th31
+        _Th35
     ),
-    _Th33 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th32),
-    _Th34 = xav_gen_cross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th33),
-    _Th35 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th34),
-    _Th36 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th35),
-    _Th37 = xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th36),
-    _Th38 = xav_gen_cross(212, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th37),
-    _Th39 = xav_gen_cross(213, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th38),
-    _Th40 = xav_gen_rr_ops(
+    _Th37 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th36),
+    _Th38 = xav_gen_cross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th37),
+    _Th39 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th38),
+    _Th40 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th39),
+    _Th41 = xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th40),
+    _Th42 = xav_gen_cross(212, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th41),
+    _Th43 = xav_gen_cross(213, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th42),
+    _Th44 = xav_gen_rr_ops(
         [214],
         [
             al_cons(0, 1),
@@ -450,11 +460,11 @@ xav_gen_r5_ops(Ccs, A0) ->
             al_cons(15, 0),
             al_cons(9, 9)
         ],
-        _Th39
+        _Th43
     ),
-    _Th41 = xav_gen_fpx_ops(_Th40),
-    _Th42 = xav_gen_cross(177, [Regs16], _Th41),
-    xav_gen_cross(178, [Regs16], _Th42).
+    _Th45 = xav_gen_fpx_ops(_Th44),
+    _Th46 = xav_gen_cross(177, [Regs16], _Th45),
+    xav_gen_cross(178, [Regs16], _Th46).
 
 %% Exercise both REX/VEX extension bits and each VEX.vvvv extension independently.
 % local

@@ -11,6 +11,8 @@ enum AcrQos {
 
     // import acr_qos_affinity as qa
 
+    // import acr_ref as ref
+
     /// Compile-time `--acr-rt-qos` stamp: the driver's rt-qos entries rewrite this exact form to t.
     private static func qosBuildFlagP() -> Bool {
         return nil
@@ -97,14 +99,18 @@ enum AcrQos {
         }
     }
 
-    /// Per-actor strictly increasing correlation ref: the CLOCK_MONOTONIC tick, returned only after the
-    /// clock has moved past it, so two calls in one actor never share a ref; requests pair it with the
-    /// requester pid, which makes (pid, ref) unique across actors too.
-    // !caps: !io
+    /// Process-wide unique correlation ref via acr-make-ref (falling back to a moved CLOCK_MONOTONIC
+    /// tick only on stock runtime), eliminating busy-wait spinning and cross-call ref collisions.
+    // !caps: (!io !actors)
     private static func qosFreshRef() -> Int64 {
-        let t0 = sysTimeNs()
-        qosTickPast(t0)
-        return t0
+        let r = Ref.acrMakeRef()
+        if r != nil {
+            return r
+        } else {
+            let t0 = sysTimeNs()
+            qosTickPast(t0)
+            return t0
+        }
     }
 
     /// Liveness proxy body: trap exits and link p (a reaped p reports `exit ... noproc` at once), then
@@ -1043,8 +1049,8 @@ enum AcrQos {
             qosAckStoppers(qosStopDrain(st, stoppers), true)
             return "stopped"
         } else {
-            let left = (deadline - sysTimeNs()) / 1000000
-            let __msg = alRecvTimeout((left < 0 ? 0 : left)) // recv-match
+            let left = qosMsLeft(deadline)
+            let __msg = alRecvTimeout(left) // recv-match
             if __msg == nil {
                 let st1 = qosFailAllBusy(st, mapKeys(st.busy))
                 qosAckStoppers(qosStopDrain(st1, stoppers), nil)
@@ -2059,7 +2065,9 @@ enum AcrQos {
             qosSend(from, QosChanReply.qosritem(ref, QosRecvResult.qosrecvdenied))
             return qosCsBump(st0, "denied", 1)
         } else {
-            let st = qosCsNorm(((c == nil && !(st0.closed != nil)) ? qosCsBind(st0, from) : st0))
+            let stN = qosCsNorm(st0)
+            let hasItem = stN.front != nil
+            let st = ((c == nil && (!(stN.closed != nil) || hasItem != nil)) ? qosCsBind(stN, from) : stN)
             let front = st.front
             if front != nil {
                 if qosSend(from, QosChanReply.qosrgot(ref, front.0)) {

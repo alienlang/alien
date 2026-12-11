@@ -3788,6 +3788,7 @@ private fun xavAirNegExpectedGroup02(): XaiStrPairList {
         Pair("air-neg-r26-l1-call-rt-ptr-dst", "f/entry: call.rt cannot define a ptr destination (its result types are unchecked)"),
         Pair("air-neg-r26-l1-call-clo-ptr-dst", "f/entry: call.clo destination 'p' must be val (got ptr)"),
         Pair("air-neg-r26-l1-handler-omit-unit", "hnd/entry: handler edge to 'hnd' omits its arguments but the target has non-val parameters"),
+        Pair("air-neg-t2-str-call-missing-abi", "caller: call to callee missing required (abi ...) clause"),
         Pair("air-neg-r26-nogc-call-rt", "f/entry: Rule P1 violation: derived ptr 'p' used after safepoint"),
         Pair("air-neg-r26-nogc-tailcall-rt", "f/entry: Rule P1 violation: live heap ptr 'p' passed to safepointing tailcall.rt"),
         Pair("air-neg-r26-privileged-module", "air-module declares the privileged attr: alien-ir-verify checks unprivileged modules only"),
@@ -4299,8 +4300,10 @@ private fun xavAirNegExpectedGroup06(): XaiStrPairList {
         Pair("air-mir-neg-o2r37-l2-quad-undefined-numeric", "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"),
         Pair("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         Pair("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        Pair("air-mir-neg-u64-unbox-raw-root", "xfn_u64w_674b@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        Pair("air-mir-neg-u64-raw-to-val-arg", "xfn_u64w_674c@6: raw/unboxed value passed in rdi to rt_w1d_val_to_low_u64"),
         Pair("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        Pair("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..244: 182"),
+        Pair("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..248: 182"),
         Pair("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         Pair("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"),
         Pair("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -4829,9 +4832,8 @@ fun xavRunAirNegRtLoop(tests: XaiNegCaseList, rtTbls: List<Any?>, cnt: Long, ver
     }
 }
 
-// Negative checks that are not a single dump form, each `(name accepted-p msg)`: a file holding a trailing second
-// dump form, and a handler edge omitting its arguments into a non-val parameter (the CFG arity check on h.catch.enter
-// targets rejects that first in any whole module, so the type rule behind it is exercised directly).
+// Negative checks that are not a single dump form, each `(name accepted-p msg)`: a trailing second dump form, a
+// handler edge omitting its arguments into a non-val parameter, and a string-headed `("call" ...)` missing `(abi ...)`.
 fun xavAirExtraNegResults(rtTbls: List<Any?>): List<Any?> {
     val (tok, tmsg, _tm, _ta, _tf) = xavVerifyAirFormsRt(xavAirTrailingFormCase(), rtTbls, "self-test")
     val hmsg = xavAirEdgesTypesErr(
@@ -4841,9 +4843,38 @@ fun xavAirExtraNegResults(rtTbls: List<Any?>): List<Any?> {
         emptyMap(),
         "hnd/entry: "
     )
+    val strCallMod = listOf(
+        "air-module",
+        "m",
+        listOf(
+            "func",
+            "callee",
+            listOf(listOf("a", "val")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "raw-mv"),
+            listOf("block", "entry", listOf(listOf("a", "val")), listOf("ret", "a"))
+        ),
+        listOf(
+            "func",
+            "caller",
+            listOf(listOf("a", "val")),
+            "->",
+            listOf("val"),
+            listOf(
+                "block",
+                "entry",
+                listOf(listOf("a", "val")),
+                listOf("=", listOf("r", "val"), listOf("call", listOf("sym", "callee"), "a")),
+                listOf("ret", "r")
+            )
+        )
+    )
+    val (scok, scmsg) = xavT2CheckAirAbiMod(strCallMod)
     return listOf(
         listOf("air-neg-r16-trailing-form", tok, tmsg),
-        listOf("air-neg-r26-l1-handler-omit-unit", hmsg == null, if (hmsg == null) "" else hmsg)
+        listOf("air-neg-r26-l1-handler-omit-unit", hmsg == null, if (hmsg == null) "" else hmsg),
+        listOf("air-neg-t2-str-call-missing-abi", scok, scmsg)
     )
 }
 
@@ -5276,6 +5307,14 @@ fun xavStRunOneRaw(job: Any?, comp: String, td: String, rtTbls: List<Any?>, verb
                     }
                 }
             }
+        }
+        kind == "ct-leaf" -> {
+            val cl = xclSelftest()
+            return listOf(cl.first, cl.second)
+        }
+        kind == "fpre-dec" -> {
+            val fe = xavFpreDecoderUnitTests()
+            return listOf(fe == "", fe)
         }
         else -> {
             return listOf(null, "unknown self-test job kind: " + kind.toString())
@@ -6231,13 +6270,16 @@ fun xavRunSelfTest(comp: String, td: String, verbose: Any?, jobs: Long): Any? {
     val tfLp = xavWriteTailfallReg(td)
     val gqlLp = xavWriteGqlReg(comp, td)
     val allJobs = listOf(
+        listOf("air-o2", "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"),
         listOf("neg-air", "neg:air"),
         listOf("a64", "a64"),
         listOf("sip", "sip"),
-        listOf("m4b-o2", "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"),
-        listOf("native-typing", "native-typing"),
         listOf("air", "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", null),
         listOf("air", "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true),
+        listOf("m4b-o2", "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"),
+        listOf("native-typing", "native-typing"),
+        listOf("ct-leaf", "ct-leaf"),
+        listOf("fpre-dec", "fpre-dec"),
         listOf("air", "air:reg_gql:air", gqlLp, "reg_gql_air", null),
         listOf("air", "air:reg_gql:m4b", gqlLp, "reg_gql_m4b", true),
         listOf("enc", "enc"),
@@ -6284,7 +6326,6 @@ fun xavRunSelfTest(comp: String, td: String, verbose: Any?, jobs: Long): Any? {
             "bench/verify/verif_targets.aln",
             "verif_targets_air_o2"
         ),
-        listOf("air-o2", "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"),
         listOf("air", "air:reg_n22:air", n22Lp, "reg_n22_air", null),
         listOf("air", "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true),
         listOf("air-o2", "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"),
@@ -6371,13 +6412,14 @@ fun xavRunSelfTest(comp: String, td: String, verbose: Any?, jobs: Long): Any? {
                                     if (pairp(ra64[3])) {
                                         xavPrintLines(ra64[3])
                                     }
-                                    val cl = xclSelftest()
+                                    val cl = rmap.getOrDefault("ct-leaf", listOf(null, "missing worker result"))
+                                    val fp = rmap.getOrDefault("fpre-dec", listOf(null, "missing worker result"))
                                     when {
                                         ra64[0] == null -> {
                                             return Pair(null, "AArch64 MIR verification failed: " + ra64[4].toString())
                                         }
-                                        cl.first == null -> {
-                                            return Pair(null, "CT leaf auditor unit failed: " + cl.second)
+                                        cl[0] == null -> {
+                                            return Pair(null, "CT leaf auditor unit failed: " + cl[1].toString())
                                         }
                                         !((rmap.getOrDefault("m4b-o2", listOf(null, "missing worker result")))[0] != null) -> {
                                             return Pair(null, "Shaken -O2 self-test: " + (rmap.getOrDefault("m4b-o2", listOf(null, "missing worker result")))[1])
@@ -6391,14 +6433,14 @@ fun xavRunSelfTest(comp: String, td: String, verbose: Any?, jobs: Long): Any? {
                                         !(rmap["sip"][0] != null) -> {
                                             return Pair(null, "ELF/MIR binding self-test: " + rmap["sip"][1])
                                         }
-                                        !(xavFpreDecoderUnitTests() == "") -> {
-                                            return Pair(null, "fpre decoder hardening unit failed: " + xavFpreDecoderUnitTests())
+                                        fp[0] == null -> {
+                                            return Pair(null, "fpre decoder hardening unit failed: " + fp[1].toString())
                                         }
                                         else -> {
                                             return xavStGcdSummary(
                                                 rmap["gcd"],
                                                 rmap["sh"],
-                                                "targets=5x2+6xO2 air_fns=" + af.toString() + " mir_fns=" + mf.toString() + " mir_insts=" + mi.toString() + " neg_rejected=" + rnAir[1].toString() + "/" + rnAir[2].toString() + " a64_neg=" + ra64[1].toString() + " " + ra64[4].toString() + " ct_leaf_units=" + cl.second,
+                                                "targets=5x2+6xO2 air_fns=" + af.toString() + " mir_fns=" + mf.toString() + " mir_insts=" + mi.toString() + " neg_rejected=" + rnAir[1].toString() + "/" + rnAir[2].toString() + " a64_neg=" + ra64[1].toString() + " " + ra64[4].toString() + " ct_leaf_units=" + cl[1],
                                                 renc[1] + " elf_mir_binding=OK"
                                             )
                                         }

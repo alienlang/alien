@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -101,6 +104,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -273,9 +287,13 @@ func xaeLookupTdeclParams(nm string, smap XaeSymMap) any {
 	return alGet(smap, alSym(alCat("__typ_params:", nm)))
 }
 
-// Looks up a registered type alias record #(tparams rhs) by lowercase name, returning nil when absent.
+// Looks up a registered type alias record #(tparams rhs) by lowercase name, skipping symbol interning when no aliases exist.
 func xaeLookupAlias(nm string, smap XaeSymMap) any {
-	return alGet(smap, alSym(alCat("__typ_alias:", nm)))
+	if (alGet(smap, alSym("__xae_has_alias")) == nil) {
+		return nil
+	} else {
+		return alGet(smap, alSym(alCat("__typ_alias:", nm)))
+	}
 }
 
 // Collects all alias names referenced across a list of type expressions for cycle detection.
@@ -2146,9 +2164,9 @@ func xaeNormSymTypeIn(s string, smap any) any {
 	}
 }
 
-// Checks whether a runtime descriptor value is a string starting with the given prefix.
+// Checks whether a runtime descriptor value is a string starting with the given prefix (zero substring allocation).
 func xaeStrPfxP(s any, pfx string) bool {
-	return (stringp(s) && (alLen(s) >= alLen(pfx)) && alEqual(alSub(s, 0, alLen(pfx)), pfx))
+	return (stringp(s) && alTruthy(stringEqAt(s, 0, pfx)))
 }
 
 // Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding.
@@ -2740,31 +2758,32 @@ func xaeExactNumPtP(pt any) bool {
 	return (alEqual(pt, "int") || alEqual(pt, "num") || alEqual(pt, "opt:int") || alEqual(pt, "opt:num"))
 }
 
-// Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors (only a
-// plain i64 parameter reports the i64-specific message; a nullable (? i64) one fails with "Runtime type error" like compiled code).
+// Checks all typed call arguments against parameter descriptors, fast-pathing `any` (0) and `i64` (1) inline.
 func xaeCheckPtypes(pts any, vals any, smap any, cname any) any {
 	if ((pts == nil) || (vals == nil)) {
 		return true
-	} else if alTruthy(xaeTypeOkP(alHead(pts), alHead(vals), smap)) {
-		return xaeCheckPtypes(alTail(pts), alTail(vals), smap, cname)
-	} else if alEqual(alHead(pts), 1) {
-		if (numberp(alHead(vals)) && (!f64p(alHead(vals)))) {
-			return xaeRaise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
-		} else {
-			return xaeRaise(alCat("Type error: expected i64, got ", xaeTypeName(alHead(vals))))
-		}
-	} else if alEqual(alHead(pts), "i64raw") {
-		if (numberp(alHead(vals)) && (!f64p(alHead(vals)))) {
-			return xaeRaise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
-		} else {
-			return xaeRaise(alCat("Type error: expected i64, got ", xaeTypeName(alHead(vals))))
-		}
-	} else if (alTruthy(xaeUnionPtP(alHead(pts))) ||
-		alTruthy(xaeExactNumPtP(alHead(pts))) ||
-		alTruthy(xaeT12NamedPtP(alHead(pts)))) {
-		return xaeRaise(alCat("Type error: expected ", xaeTypeExpectedName(alHead(pts)), ", got ", xaeTypeName(alHead(vals))))
 	} else {
-		return xaeRaise("Runtime type error")
+		pt := alHead(pts)
+		v := alHead(vals)
+		if (alEq(pt, 0) || (alEq(pt, 1) && alTruthy(fixnump(v))) || alTruthy(xaeTypeOkP(pt, v, smap))) {
+			return xaeCheckPtypes(alTail(pts), alTail(vals), smap, cname)
+		} else if alEqual(pt, 1) {
+			if (numberp(v) && (!f64p(v))) {
+				return xaeRaise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
+			} else {
+				return xaeRaise(alCat("Type error: expected i64, got ", xaeTypeName(v)))
+			}
+		} else if alEqual(pt, "i64raw") {
+			if (numberp(v) && (!f64p(v))) {
+				return xaeRaise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
+			} else {
+				return xaeRaise(alCat("Type error: expected i64, got ", xaeTypeName(v)))
+			}
+		} else if (alTruthy(xaeUnionPtP(pt)) || alTruthy(xaeExactNumPtP(pt)) || alTruthy(xaeT12NamedPtP(pt))) {
+			return xaeRaise(alCat("Type error: expected ", xaeTypeExpectedName(pt), ", got ", xaeTypeName(v)))
+		} else {
+			return xaeRaise("Runtime type error")
+		}
 	}
 }
 
@@ -2879,21 +2898,25 @@ func xaePtRemove(pt any, xs []any, acc []any) []any {
 // moving each tail return type to the front (deduplicated) to preserve exact inner-to-outer error ordering.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalSeqRtD(body any, lenv any, cgenv any, rt any, cname any, d int64) any {
-	cur := xaeGenvChk(cgenv)
+	cur := alAt(cgenv, 10)
 	if ((!(cur == nil)) && (alHead(cur) == d)) {
 		ps := alTail(cur)
-		g1 := func() any { if (pairp(ps) && alEqual(rt, alHead(ps))) { return cgenv }; return xaeGenvWithChk(cgenv, alCons(d, alCons(rt, xaePtRemove(rt, ps, nil)))) }()
-		return xaeEvalSeqD(body, lenv, g1, d)
-	} else if alTruthy(xaeDepthLimitP(d, cgenv)) {
+		g1 := func() any { if (pairp(ps) && (alEq(rt, alHead(ps)) || alEqual(rt, alHead(ps)))) { return cgenv }; return xaeGenvWithChk(cgenv, alCons(d, alCons(rt, xaePtRemove(rt, ps, nil)))) }()
+		if (pairp(body) && (alTail(body) == nil)) {
+			return xaeEvalRawD(alHead(body), lenv, g1, d)
+		} else {
+			return xaeEvalSeqD(body, lenv, g1, d)
+		}
+	} else if alTruthy(xaeDepthLimitM(d, cgenv)) {
 		return xaeRaise("Maximum recursion depth exceeded")
 	} else {
 		nd := alWrap((d + 1))
 		g1 := xaeGenvWithChk(cgenv, alCons(nd, []any{rt}))
-		res, ng := xaeEvalSeqD(body, lenv, g1, nd)
-		pendPair := xaeGenvChk(ng)
+		res, ng := func() any { if (pairp(body) && (alTail(body) == nil)) { return xaeEvalRawD(alHead(body), lenv, g1, nd) }; return xaeEvalSeqD(body, lenv, g1, nd) }()
+		pendPair := alAt(ng, 10)
 		pend := func() any { if (pairp(pendPair) && (alHead(pendPair) == nd)) { return alTail(pendPair) }; return []any{rt} }()
 		ng1 := func() any { if alEq(ng, g1) { return cgenv }; return xaeGenvWithChk(ng, cur) }()
-		res1 := xaeCheckRets(pend, res, xaeGenvStructs(ng1), cname)
+		res1 := func() any { if (pairp(pend) && (alTail(pend) == nil) && alEq(alHead(pend), 1) && alTruthy(fixnump(res))) { return res }; return xaeCheckRets(pend, res, alAt(ng1, 5), cname) }()
 		return alValues(res1, ng1)
 	}
 }
@@ -3300,7 +3323,14 @@ func xaeEvalDefstruct(args any, genv any) any {
 				)
 			}
 		}()
-		g1 := xaeGenvWithStructs(genv, smap1)
+		g1 := func() any {
+			g0 := xaeGenvWithStructs(genv, smap1)
+			if (rawKind == nil) {
+				return g0
+			} else {
+				return alPut(g0, 17, nil)
+			}
+		}()
 		g2 := xaeEnvDefineGlobal(
 			mksym,
 			func() any {
@@ -3810,7 +3840,7 @@ func xaeEvalType(args any, genv any) any {
 		} else if (!(decl == nil)) {
 			return xaeRaise(alCat("Type error: duplicate type definition ", aname))
 		} else {
-			smap1 := alPut(alPut(alPut(smap, alSym(alCat("__typ_decl:", aname)), ntparams), alSym(alCat("__typ_params:", aname)), tparams), alSym(alCat("__typ_alias:", aname)), []any{tparams, rhs})
+			smap1 := alPut(alPut(alPut(alPut(smap, alSym("__xae_has_alias"), true), alSym(alCat("__typ_decl:", aname)), ntparams), alSym(alCat("__typ_params:", aname)), tparams), alSym(alCat("__typ_alias:", aname)), []any{tparams, rhs})
 			_cyc := xaeAliasCheckDfs(aname, map[any]any{}, map[any]any{}, smap1)
 			_val := xaeValidateAndExpandRetType(
 				rhs,

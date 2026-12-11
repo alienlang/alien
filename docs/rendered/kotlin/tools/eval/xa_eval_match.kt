@@ -2964,7 +2964,7 @@ fun xaeEvalProgram(forms0: Any?, genv: Any?): Any? {
     val ntr = xaeT21nRewrite(expandedT15, smap1)
     val g1 = xaeGenvWithStructs(genv, if (ntr[1] == null) smap1d else (smap1d + ("__t21n_dflt" to ntr[1])))
     val evalForms = if (xaeGenvCtr(genv) != null) xaeT12eWrProgram(ntr[0], smap1) else ntr[0]
-    val g2 = if (genv[17] == "check-maps") (g1 + (17L to if (!(hasmac != null) && !(hasm != null) && xaePlainMapProgramP(expandedT15)) "plain-maps" else null)) else g1
+    val g2 = if (genv[17] == "check-maps") (g1 + (17L to "plain-maps")) else g1
     val (v, ng) = xaeEvalFormsLoop(xaeTraitOrder(evalForms), g2, null)
     val smap2 = xaeGenvStructs(ng)
     xaeImplChkPending(reverse(smap2.getOrDefault("__xat_pending_sup", null)), smap2)

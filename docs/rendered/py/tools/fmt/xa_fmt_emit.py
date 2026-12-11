@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 60 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 65 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -698,37 +698,95 @@ def xaf_raw_skip_ws(src: str, i: int, n: int) -> int:
     else:
         return p
 
+# Skip a balanced S-expression starting with `depth >= 1`, returning `(values 'fb p)` early if it passes `limit`.
+# local
+def xaf_raw_skip_balanced_lim(src: str, i: int, n: int, limit: int, depth: int):
+    if (i >= n):
+        return (None, n)
+    else:
+        c0 = al_at(src, i)
+        p = (i if (al_num_eq(c0, 41) or al_num_eq(c0, 40)) else ((
+            lambda j:
+                (
+                    j
+                    if ((j < n) and
+                        al_truthy((lambda c1: (al_bool((c1 > 32)) and al_bool((not al_num_eq(c1, 59)))))(al_at(src, j))))
+                    else xaf_raw_skip_ws(src, j, n)
+                )
+        )(al_wrap((i + 1))) if al_num_eq(c0, 32) else (i if ((c0 > 32) and (not al_num_eq(c0, 59))) else xaf_raw_skip_ws(src, i, n))))
+        if (p >= n):
+            return (None, n)
+        elif (p > limit):
+            return (sym("fb"), p)
+        else:
+            c = al_at(src, p)
+            if al_num_eq(c, 41):
+                if (depth <= 1):
+                    return (True, al_wrap((p + 1)))
+                else:
+                    return xaf_raw_skip_balanced_lim(src, al_wrap((p + 1)), n, limit, al_wrap((depth - 1)))
+            elif al_num_eq(c, 40):
+                return xaf_raw_skip_balanced_lim(src, al_wrap((p + 1)), n, limit, al_wrap((depth + 1)))
+            elif (al_num_eq(c, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40)):
+                return xaf_raw_skip_balanced_lim(src, al_wrap((p + 2)), n, limit, al_wrap((depth + 1)))
+            elif (al_num_eq(c, 34) or al_num_eq(c, 124)):
+                ok, end_pos, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, -1)
+                if (ok is None):
+                    return (None, n)
+                else:
+                    return xaf_raw_skip_balanced_lim(src, end_pos, n, limit, depth)
+            elif (al_num_eq(c, 39) or al_num_eq(c, 96)):
+                return xaf_raw_skip_balanced_lim(src, al_wrap((p + 1)), n, limit, depth)
+            elif al_num_eq(c, 44):
+                step = (2 if ((al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 64)) else 1)
+                return xaf_raw_skip_balanced_lim(src, al_wrap((p + step)), n, limit, depth)
+            else:
+                end = bytes_scan_atom(src, p)
+                return xaf_raw_skip_balanced_lim(src, (al_wrap((p + 1)) if (end <= p) else end), n, limit, depth)
+
 # Skip a balanced S-expression starting with `depth >= 1` after `(` or `#(`, returning `(values ok next-pos)` without CST allocation.
 # local
 def xaf_raw_skip_balanced(src: str, i: int, n: int, depth: int):
-    p = xaf_raw_skip_ws(src, i, n)
-    if (p >= n):
+    if (i >= n):
         return (None, n)
     else:
-        c = al_at(src, p)
-        if al_num_eq(c, 41):
-            if (depth <= 1):
-                return (True, al_wrap((p + 1)))
-            else:
-                return xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, al_wrap((depth - 1)))
-        elif al_num_eq(c, 40):
-            return xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, al_wrap((depth + 1)))
-        elif (al_num_eq(c, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40)):
-            return xaf_raw_skip_balanced(src, al_wrap((p + 2)), n, al_wrap((depth + 1)))
-        elif (al_num_eq(c, 34) or al_num_eq(c, 124)):
-            ok, end_pos, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, 0)
-            if (ok is None):
-                return (None, n)
-            else:
-                return xaf_raw_skip_balanced(src, end_pos, n, depth)
-        elif (al_num_eq(c, 39) or al_num_eq(c, 96)):
-            return xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, depth)
-        elif al_num_eq(c, 44):
-            step = (2 if ((al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 64)) else 1)
-            return xaf_raw_skip_balanced(src, al_wrap((p + step)), n, depth)
+        c0 = al_at(src, i)
+        p = (i if (al_num_eq(c0, 41) or al_num_eq(c0, 40)) else ((
+            lambda j:
+                (
+                    j
+                    if ((j < n) and
+                        al_truthy((lambda c1: (al_bool((c1 > 32)) and al_bool((not al_num_eq(c1, 59)))))(al_at(src, j))))
+                    else xaf_raw_skip_ws(src, j, n)
+                )
+        )(al_wrap((i + 1))) if al_num_eq(c0, 32) else (i if ((c0 > 32) and (not al_num_eq(c0, 59))) else xaf_raw_skip_ws(src, i, n))))
+        if (p >= n):
+            return (None, n)
         else:
-            end = bytes_scan_atom(src, p)
-            return xaf_raw_skip_balanced(src, (al_wrap((p + 1)) if (end <= p) else end), n, depth)
+            c = al_at(src, p)
+            if al_num_eq(c, 41):
+                if (depth <= 1):
+                    return (True, al_wrap((p + 1)))
+                else:
+                    return xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, al_wrap((depth - 1)))
+            elif al_num_eq(c, 40):
+                return xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, al_wrap((depth + 1)))
+            elif (al_num_eq(c, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40)):
+                return xaf_raw_skip_balanced(src, al_wrap((p + 2)), n, al_wrap((depth + 1)))
+            elif (al_num_eq(c, 34) or al_num_eq(c, 124)):
+                ok, end_pos, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, -1)
+                if (ok is None):
+                    return (None, n)
+                else:
+                    return xaf_raw_skip_balanced(src, end_pos, n, depth)
+            elif (al_num_eq(c, 39) or al_num_eq(c, 96)):
+                return xaf_raw_skip_balanced(src, al_wrap((p + 1)), n, depth)
+            elif al_num_eq(c, 44):
+                step = (2 if ((al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 64)) else 1)
+                return xaf_raw_skip_balanced(src, al_wrap((p + step)), n, depth)
+            else:
+                end = bytes_scan_atom(src, p)
+                return xaf_raw_skip_balanced(src, (al_wrap((p + 1)) if (end <= p) else end), n, depth)
 
 # Skip one single raw datum (used for quoted forms that `xaf-items-have-uq-or-imp-loop` does not descend into).
 # local
@@ -745,7 +803,7 @@ def xaf_raw_skip_datum(src: str, i: int, n: int):
         elif (al_num_eq(c, 35) and (al_wrap((p + 1)) < n) and al_num_eq(al_at(src, al_wrap((p + 1))), 40)):
             return xaf_raw_skip_balanced(src, al_wrap((p + 2)), n, 1)
         elif (al_num_eq(c, 34) or al_num_eq(c, 124)):
-            ok, end_pos, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, 0)
+            ok, end_pos, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, c, -1)
             if (ok is None):
                 return (None, n)
             else:
@@ -796,13 +854,13 @@ def xaf_scan_uq_and_skip(src: str, i: int, n: int, depth: int, at_head: bool, ha
             else:
                 return xaf_scan_uq_and_skip(src, end, n, depth, None, has_uq)
         elif al_num_eq(c, 34):
-            ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 34, 0)
+            ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 34, -1)
             if (ok is None):
                 return (None, n, has_uq)
             else:
                 return xaf_scan_uq_and_skip(src, end, n, depth, None, has_uq)
         elif al_num_eq(c, 124):
-            ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 124, 0)
+            ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 124, -1)
             if (ok is None):
                 return (None, n, has_uq)
             else:
@@ -827,7 +885,7 @@ def xaf_scan_uq_and_skip(src: str, i: int, n: int, depth: int, at_head: bool, ha
                     return xaf_scan_uq_and_skip(src, end, n, depth, None, None)
         else:
             end = bytes_scan_atom(src, p)
-            nuq = (True if al_truthy(has_uq) else (al_bool((not al_truthy(xaf_cap_sym_p(xaf_fast_downcase(al_sub(src, p, end)))))) if (al_num_eq(c, 33) and (al_wrap((end - p)) > 1)) else (al_equal(xaf_fast_downcase(al_sub(src, p, end)), "import") if (al_truthy(at_head) and
+            nuq = (True if al_truthy(has_uq) else (al_bool((not al_truthy(xaf_cap_sym_p(string_downcase(al_sub(src, p, end)))))) if (al_num_eq(c, 33) and (al_wrap((end - p)) > 1)) else (al_equal(string_downcase(al_sub(src, p, end)), "import") if (al_truthy(at_head) and
                 al_num_eq(al_wrap((end - p)), 6) and
                 (al_num_eq(c, 105) or al_num_eq(c, 73))) else None)))
             if al_truthy(nuq):
@@ -857,7 +915,7 @@ def xaf_raw_peek_defun_name(src: str, i: int, n: int) -> Any:
                 al_num_eq(c, 44)):
                 return None
             elif al_num_eq(c, 124):
-                ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 124, 0)
+                ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 124, -1)
                 if al_truthy(ok):
                     return xaf_bar_low(al_sub(src, p, end))
                 else:
@@ -865,11 +923,12 @@ def xaf_raw_peek_defun_name(src: str, i: int, n: int) -> Any:
             else:
                 end = bytes_scan_atom(src, p)
                 raw = al_sub(src, p, end)
-                if ((al_num_eq(c, 45) or al_num_eq(c, 43) or ((c >= 48) and (c <= 57))) and
+                if ((c <= 57) and
+                    ((c >= 48) or al_num_eq(c, 45) or al_num_eq(c, 43)) and
                     al_truthy(xaf_atom_is_num_p(raw))):
                     return None
                 else:
-                    return xaf_fast_downcase(raw)
+                    return string_downcase(raw)
 
 # Confirm a raw `has-uq` hit on one top-level form at offset `p` via exact CST `xaf-items-have-uq-or-imp-loop` inside an arena.
 # local
@@ -895,17 +954,30 @@ def xaf_prescan_decl(src: str, pos: int, n: int, decls: list[list[Any]], ldefs: 
 # Skip a non-declaration list, confirming the first suspected unique type or import against exact CST syntax.
 # local
 def xaf_prescan_list_body(src: str, start: int, body: int, n: int, decls: list[list[Any]], ldefs: dict[Any, Any], has_uq: bool, scan_uq: bool):
-    ok, end, found_uq = xaf_scan_uq_and_skip(src, body, n, 1, None, scan_uq)
-    if (ok is None):
-        return (sym("err"), None, ldefs, has_uq)
-    elif ((not al_truthy(has_uq)) and al_truthy(found_uq)):
-        cf = xaf_stream_confirm_uq(src, start, n)
-        if al_eq(cf, sym("err")):
+    if al_truthy(scan_uq):
+        ok, end = xaf_raw_skip_balanced(src, body, n, 1)
+        if (ok is None):
             return (sym("err"), None, ldefs, has_uq)
+        elif (not al_truthy(has_uq)):
+            cf = xaf_stream_confirm_uq(src, start, n)
+            if al_eq(cf, sym("err")):
+                return (sym("err"), None, ldefs, has_uq)
+            else:
+                return xaf_stream_prescan(src, end, n, decls, ldefs, al_eq(cf, sym("yes")))
         else:
-            return xaf_stream_prescan(src, end, n, decls, ldefs, al_eq(cf, sym("yes")))
+            return xaf_stream_prescan(src, end, n, decls, ldefs, True)
     else:
-        return xaf_stream_prescan(src, end, n, decls, ldefs, has_uq)
+        ok, end, found_uq = xaf_scan_uq_and_skip(src, body, n, 1, None, None)
+        if (ok is None):
+            return (sym("err"), None, ldefs, has_uq)
+        elif ((not al_truthy(has_uq)) and al_truthy(found_uq)):
+            cf = xaf_stream_confirm_uq(src, start, n)
+            if al_eq(cf, sym("err")):
+                return (sym("err"), None, ldefs, has_uq)
+            else:
+                return xaf_stream_prescan(src, end, n, decls, ldefs, al_eq(cf, sym("yes")))
+        else:
+            return xaf_stream_prescan(src, end, n, decls, ldefs, has_uq)
 
 # Pass 1 of streaming formatter: scan top-level forms collecting declaration CST items, local def names, and `!Type`/`import` presence.
 # local
@@ -935,13 +1007,13 @@ def xaf_stream_prescan(src: str, i: int, n: int, decls: list[list[Any]], ldefs: 
             else:
                 return xaf_stream_prescan(src, end, n, decls, ldefs, has_uq)
         elif al_num_eq(c, 34):
-            ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 34, 0)
+            ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 34, -1)
             if (ok is None):
                 return (sym("err"), None, ldefs, has_uq)
             else:
                 return xaf_stream_prescan(src, end, n, decls, ldefs, has_uq)
         elif al_num_eq(c, 124):
-            ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 124, 0)
+            ok, end, _ls = xaf_skip_lit_loop(src, al_wrap((p + 1)), n, 124, -1)
             if (ok is None):
                 return (sym("err"), None, ldefs, has_uq)
             else:
@@ -977,12 +1049,12 @@ def xaf_stream_prescan(src: str, i: int, n: int, decls: list[list[Any]], ldefs: 
                 else:
                     hend = bytes_scan_atom(src, hp)
                     hlen = al_wrap((hend - hp))
-                    hn = xaf_fast_downcase(al_sub(src, hp, hend))
+                    hn = string_downcase(al_sub(src, hp, hend))
                     if al_equal(hn, "module"):
-                        ok, end = xaf_raw_skip_balanced(src, hend, n, 1)
+                        ok, end = xaf_raw_skip_balanced_lim(src, hend, n, al_wrap((p + (n >> 2))), 1)
                         if (ok is None):
                             return (sym("err"), None, ldefs, has_uq)
-                        elif (al_wrap((al_wrap((end - p)) * 4)) > n):
+                        elif (al_eq(ok, sym("fb")) or (al_wrap((al_wrap((end - p)) * 4)) > n)):
                             return (sym("fallback"), None, ldefs, has_uq)
                         else:
                             return xaf_prescan_decl(src, p, n, decls, ldefs, has_uq)
@@ -1024,35 +1096,37 @@ def xaf_stream_prescan(src: str, i: int, n: int, decls: list[list[Any]], ldefs: 
                     al_bool(al_num_eq(c, 33)) and
                     (
                         al_bool((al_wrap((end - p)) > 1)) and
-                        al_bool((not al_truthy(xaf_cap_sym_p(xaf_fast_downcase(al_sub(src, p, end))))))
+                        al_bool((not al_truthy(xaf_cap_sym_p(string_downcase(al_sub(src, p, end))))))
                     )
                 )
             )
             return xaf_stream_prescan(src, end, n, decls, ldefs, nuq)
 
-# Pass 2 of streaming formatter: parse and check one top-level form at a time inside its own small arena.
+# Pass 2 of streaming formatter: parse, check structural indentation (when `chk-ind`), and check flattening one top-level form at a time inside its own arena.
 # local
-def xaf_stream_check_loop(src: str, pos: int, n: int, ls: int, b0: dict[Any, Any], flags: list[Any]) -> str:
+def xaf_stream_check_loop(src: str, pos: int, n: int, ls: int, b0: dict[Any, Any], flags: list[Any], chk_ind: bool) -> str:
     step = (
         lambda st, it, next_pos, next_ls:
-            ([sym("eof"), next_pos, next_ls] if al_eq(st, sym("eof")) else ([sym("err"), 0, 0] if al_eq(st, sym("err")) else (
+            ((
+                [sym("changed"), next_pos, next_ls]
+                if (al_truthy(chk_ind) and (not (xaf_ind_gap_edits(src, pos, n, 0, 0, None) is None)))
+                else [sym("eof"), next_pos, next_ls]
+            ) if al_eq(st, sym("eof")) else ([sym("err"), 0, 0] if al_eq(st, sym("err")) else (
                 lambda nd:
-                    (
-                        (
-                            lambda chg, _nd2:
-                                [(sym("changed") if al_truthy(chg) else sym("ok")), next_pos, next_ls]
-                        )(*(xaf_xform_type_decl_node(nd, b0, flags)))
-                        if al_equal(xaf_list_head_low(nd), "type")
-                        else (
-                            lambda chg, _nd2:
-                                [(sym("changed") if al_truthy(chg) else sym("ok")), next_pos, next_ls]
-                        )(*(xaf_xform_node(nd, b0, flags)))
-                    )
+                    ([sym("changed"), next_pos, next_ls] if (al_truthy(chk_ind) and
+                        ((not (xaf_ind_gap_edits(src, pos, xaf_node_start(nd), 0, 0, None) is None)) or
+                            (not (xaf_ind_top_edits(src, nd) is None)))) else ((
+                        lambda chg, _nd2:
+                            [(sym("changed") if al_truthy(chg) else sym("ok")), next_pos, next_ls]
+                    )(*(xaf_xform_type_decl_node(nd, b0, flags))) if al_equal(xaf_list_head_low(nd), "type") else (
+                        lambda chg, _nd2:
+                            [(sym("changed") if al_truthy(chg) else sym("ok")), next_pos, next_ls]
+                    )(*(xaf_xform_node(nd, b0, flags)))))
             )(xaf_item_node(it))))
     )(*(xaf_parse_one_loop(src, pos, n, ls, None, None, None)))
     st = al_at(step, 0)
     if al_eq(st, sym("ok")):
-        return xaf_stream_check_loop(src, al_at(step, 1), n, al_at(step, 2), b0, flags)
+        return xaf_stream_check_loop(src, al_at(step, 1), n, al_at(step, 2), b0, flags, chk_ind)
     elif al_eq(st, sym("eof")):
         return sym("clean")
     elif al_eq(st, sym("changed")):
@@ -1174,20 +1248,34 @@ def xaf_ind_skip_hws(src: str, i: int, end: int) -> int:
     else:
         return i
 
+# Return column of `pos` when only horizontal whitespace precedes it on its line, or -1 otherwise.
+# local
+def xaf_ind_lead_col_loop(src: str, i: int, pos: int) -> int:
+    if (i <= 0):
+        return pos
+    elif al_num_eq(al_at(src, al_wrap((i - 1))), 10):
+        return al_wrap((pos - i))
+    elif al_truthy(xaf_ind_hws_p(al_at(src, al_wrap((i - 1))))):
+        return xaf_ind_lead_col_loop(src, al_wrap((i - 1)), pos)
+    else:
+        return -1
+
 # Shift spans for the line-leading `;` comments in the gap [i, end) between items: each moves to `target` unless the
-# shift `pd` of the enclosing span already puts it there.
+# shift `pd` of the enclosing span already puts it there. Uses bounded SIMD scan to skip comment-free gaps immediately.
 # local
 def xaf_ind_gap_edits(src: str, i: int, end: int, target: int, pd: int, acc: list[list[Any]]) -> list[list[Any]]:
-    p = xaf_ind_skip_hws(src, i, end)
-    if (p >= end):
-        return reverse(acc)
-    elif (not al_num_eq(al_at(src, p), 59)):
-        return xaf_ind_gap_edits(src, al_wrap((p + 1)), end, target, pd, acc)
+    p = bytes_find_byte_in(src, i, end, 59)
+    if (p < 0):
+        if (acc is None):
+            return None
+        else:
+            return reverse(acc)
     else:
-        nl = bytes_find_byte(src, p, 10)
-        eol = (end if ((nl < 0) or (nl > end)) else nl)
-        delta = al_wrap((target - al_wrap((p - al_wrap((xaf_find_last_nl(src, al_wrap((p - 1))) + 1))))))
-        rec = (xaf_ind_lead_p(src, p) if (not al_num_eq(delta, pd)) else None)
+        nl = bytes_find_byte_in(src, p, end, 10)
+        eol = (end if (nl < 0) else nl)
+        col = xaf_ind_lead_col_loop(src, p, p)
+        delta = al_wrap((target - col))
+        rec = (al_bool((col >= 0)) and al_bool((not al_num_eq(delta, pd))))
         return xaf_ind_gap_edits(src, eol, end, target, pd, (cons([p, eol, delta], acc) if al_truthy(rec) else acc))
 
 # Shift spans for the body items of a module (`mod-p`) or definition and the comments around them, in source order:
@@ -1351,9 +1439,22 @@ def xaf_indent_normalize(src: str) -> Any:
         else:
             return sym("drift")
 
-# Public formatting pipeline: canonicalize structural indentation (Section 5c), then flatten the result, so `-i`,
-# stdout and `--check` all compare against the same text; "changed" means exactly that the output bytes differ.
-def xaf_format_source(src: str, flags: list[Any]):
+# Check whether every top-level item and comment gap in already-parsed `items` already conforms to structural indentation.
+# local
+def xaf_ind_items_clean_p(src: str, pos: int, n: int, items: list[list[Any]]) -> bool:
+    if (items is None):
+        return al_bool((xaf_ind_gap_edits(src, pos, n, 0, 0, None) is None))
+    else:
+        nd = xaf_item_node(head(items))
+        if ((not (xaf_ind_gap_edits(src, pos, xaf_node_start(nd), 0, 0, None) is None)) or
+            (not (xaf_ind_top_edits(src, nd) is None))):
+            return None
+        else:
+            return xaf_ind_items_clean_p(src, xaf_node_end(nd), n, tail(items))
+
+# Full two-phase fallback: canonicalize structural indentation, then flatten the normalized text.
+# local
+def xaf_format_source_slow(src: str, flags: list[Any]):
     norm = xaf_indent_normalize(src)
     if al_eq(norm, sym("drift")):
         return (None, "internal error: indentation normalization would change the program (scanner/reader disagreement)", None)
@@ -1365,6 +1466,63 @@ def xaf_format_source(src: str, flags: list[Any]):
             return (ok, chg, out)
         else:
             return (True, al_bool((not al_equal(src, out))), out)
+
+# Single-parse fast path for small or `--fold-macros` inputs: check indentation on the parsed CST before formatting.
+# local
+def xaf_format_source_small(src: str, flags: list[Any]):
+    n = al_len(src)
+    sb_end = xaf_shebang_end(src)
+    start = (
+        al_wrap((sb_end - 1))
+        if ((sb_end > 0) and al_num_eq(al_at(src, al_wrap((sb_end - 1))), 10))
+        else sb_end
+    )
+    res = (
+        lambda ok, items, trail:
+            ([sym("parse-err"), items, None] if (ok is None) else ([sym("ind-dirty"), None, None] if (not al_truthy(xaf_ind_items_clean_p(src, start, n, items))) else (lambda fok, chg, out: [fok, chg, out])(*(xaf_format_parsed(src, flags, items, trail)))))
+    )(*(xaf_parse_cst(src)))
+    if al_eq(al_at(res, 0), sym("ind-dirty")):
+        return xaf_format_source_slow(src, flags)
+    elif al_eq(al_at(res, 0), sym("parse-err")):
+        ref = xaf_ref_parse(src)
+        if al_truthy(head(ref)):
+            return (None, ("internal reader disagreement (parse-lisp accepts this source): " + al_at(res, 1)), None)
+        else:
+            return (None, tail(ref), None)
+    elif (al_truthy(al_at(res, 0)) and al_truthy(al_at(res, 1))):
+        return xaf_stabilize_out(src, al_at(res, 2), flags, 3)
+    else:
+        return (al_at(res, 0), al_at(res, 1), al_at(res, 2))
+
+# Public formatting pipeline: fuse structural indentation checks with the single streaming/full CST pass on clean inputs,
+# falling back to full two-phase indent normalization + flattening whenever any indentation or flattening edit triggers.
+def xaf_format_source(src: str, flags: list[Any]):
+    n = al_len(src)
+    if (al_truthy(al_vec_get_or(flags, 4, None)) or (n <= 4096)):
+        return xaf_format_source_small(src, flags)
+    else:
+        sb_end = xaf_shebang_end(src)
+        start = (
+            al_wrap((sb_end - 1))
+            if ((sb_end > 0) and al_num_eq(al_at(src, al_wrap((sb_end - 1))), 10))
+            else sb_end
+        )
+        pst, decls, ldefs, has_uq0 = xaf_stream_prescan(src, sb_end, n, None, {}, None)
+        if al_eq(pst, sym("fallback")):
+            return xaf_format_source_small(src, flags)
+        elif al_eq(pst, sym("err")):
+            return xaf_format_source_slow(src, flags)
+        else:
+            has_uq = (has_uq0 if al_truthy(has_uq0) else xaf_items_have_uq_or_imp_loop(decls, None))
+            init_b00 = map_put({}, "__xaf_src__", src)
+            init_b0 = (map_put(init_b00, "__xaf_uq_file__", True) if al_truthy(has_uq) else init_b00)
+            init_b = (map_put(init_b0, "__xaf_ldef_set__", ldefs) if (al_len(ldefs) > 0) else init_b0)
+            b0, _mm, _me = xaf_collect_macros_with_mods(decls, init_b)
+            res = xaf_stream_check_loop(src, start, n, sb_end, b0, flags, True)
+            if al_eq(res, sym("clean")):
+                return (True, None, src)
+            else:
+                return xaf_format_source_slow(src, flags)
 
 # Flattening pipeline: use per-form arena streaming on large standard-mode inputs, falling back to full-file CST emit on edits or `try-parse-lisp` on parse errors.
 # local
@@ -1390,7 +1548,7 @@ def xaf_format_flatten(src: str, flags: list[Any]):
             init_b0 = (map_put(init_b00, "__xaf_uq_file__", True) if al_truthy(has_uq) else init_b00)
             init_b = (map_put(init_b0, "__xaf_ldef_set__", ldefs) if (al_len(ldefs) > 0) else init_b0)
             b0, _mm, _me = xaf_collect_macros_with_mods(decls, init_b)
-            res = xaf_stream_check_loop(src, start, n, sb_end, b0, flags)
+            res = xaf_stream_check_loop(src, start, n, sb_end, b0, flags, None)
             if al_eq(res, sym("clean")):
                 return (True, None, src)
             else:

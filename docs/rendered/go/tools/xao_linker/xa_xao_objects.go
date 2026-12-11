@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 252 fns, 0 structs | 41 effectful]
+// [Alien pure view (go) | 255 fns, 0 structs | 41 effectful]
 // effects: sys-exec=9, spawn=1
 package alien
 
@@ -2420,6 +2420,60 @@ func xalXao7Slices(raw string, pv []any, i int64, end int64, tail any) []any {
 	}
 }
 
+// Validate packed `[u32 off, u32 slen, sym]*` definition table framing and optional max-offset bound (`max-off < 0` skips).
+// local
+func xalValidateDefsBin(bin string, pos int64, end int64, maxOff int64) bool {
+	if (pos >= end) {
+		return (pos == end)
+	} else if (alWrap((pos + 8)) > end) {
+		return nil
+	} else {
+		off := bytesU32At(bin, pos)
+		slen := bytesU32At(bin, alWrap((pos + 4)))
+		if (((maxOff >= 0) && (off > maxOff)) ||
+			(slen > 268435456) ||
+			(slen > alWrap((end - alWrap((pos + 8)))))) {
+			return nil
+		} else {
+			return xalValidateDefsBin(bin, alWrap((alWrap((pos + 8)) + slen)), end, maxOff)
+		}
+	}
+}
+
+// Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`).
+// local
+func xalValidateSymsBin(bin string, pos int64, end int64) bool {
+	if (pos >= end) {
+		return (pos == end)
+	} else if (alWrap((pos + 4)) > end) {
+		return nil
+	} else {
+		slen := bytesU32At(bin, pos)
+		if ((slen > 268435456) || (slen > alWrap((end - alWrap((pos + 4)))))) {
+			return nil
+		} else {
+			return xalValidateSymsBin(bin, alWrap((alWrap((pos + 4)) + slen)), end)
+		}
+	}
+}
+
+// Validate packed `[u32 slen, name, u64 val]*` metadata table framing (`uexp`, `uchk`, `cexp`).
+// local
+func xalValidateU64TblBin(bin string, pos int64, end int64) bool {
+	if (pos >= end) {
+		return (pos == end)
+	} else if (alWrap((pos + 4)) > end) {
+		return nil
+	} else {
+		slen := bytesU32At(bin, pos)
+		if ((slen > 268435456) || (alWrap((slen + 8)) > alWrap((end - alWrap((pos + 4)))))) {
+			return nil
+		} else {
+			return xalValidateU64TblBin(bin, alWrap((alWrap((pos + 12)) + slen)), end)
+		}
+	}
+}
+
 // Validate XAO7 / XAO8 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 27-slot
 // XaoObject. An `XAO8` object (Wave-T18) carries two more sections, the borrow masks `bexp` / `bchk` (slots 25 and
 // 26); an `XAO7` object decodes with both empty.
@@ -2442,6 +2496,8 @@ func xalDecodeXao2(raw string) any {
 		)
 		lId := alWrap((alAt(pv, 1) - alAt(pv, 0)))
 		lTb := alWrap((alAt(pv, 3) - alAt(pv, 2)))
+		lGb := alWrap((alAt(pv, 4) - alAt(pv, 3)))
+		lMb := alWrap((alAt(pv, 5) - alAt(pv, 4)))
 		lCb := alWrap((alAt(pv, 6) - alAt(pv, 5)))
 		lTr := alWrap((alAt(pv, 11) - alAt(pv, 10)))
 		lCr := alWrap((alAt(pv, 12) - alAt(pv, 11)))
@@ -2459,6 +2515,16 @@ func xalDecodeXao2(raw string) any {
 			panic("Corrupted XAO7 payload length mismatch")
 		} else if ((!(ute == nil)) && ((ute < 0) || (ute > lTb) || (alTruthy(isA64) && (!((ute & 3) == 0))))) {
 			panic("Malformed XAO7 user_text_end")
+		} else if (!(alTruthy(xalValidateDefsBin(raw, alAt(pv, 6), alAt(pv, 7), lTb)) &&
+			alTruthy(xalValidateDefsBin(raw, alAt(pv, 7), alAt(pv, 8), lGb)) &&
+			alTruthy(xalValidateDefsBin(raw, alAt(pv, 8), alAt(pv, 9), lMb)) &&
+			alTruthy(xalValidateDefsBin(raw, alAt(pv, 9), alAt(pv, 10), lCb)) &&
+			alTruthy(xalValidateSymsBin(raw, alAt(pv, 12), alAt(pv, 13))) &&
+			alTruthy(xalValidateDefsBin(raw, alAt(pv, 14), alAt(pv, 15), -1)) &&
+			alTruthy(xalValidateU64TblBin(raw, alAt(pv, 15), alAt(pv, 16))) &&
+			alTruthy(xalValidateU64TblBin(raw, alAt(pv, 16), alAt(pv, 17))) &&
+			alTruthy(xalValidateU64TblBin(raw, alAt(pv, 17), alAt(pv, 18))))) {
+			panic("Malformed XAO7 packed symbol or metadata table")
 		} else if (!(alTruthy(xalValidateCchkBin(raw, alAt(pv, 18), alAt(pv, 19))))) {
 			panic("Malformed XAO7 cchk section")
 		} else if (!(alTruthy(xalValidateBtblBin(raw, alAt(pv, 19), alAt(pv, 20), lCb)))) {

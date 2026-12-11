@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 140 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -10,16 +10,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -41,7 +39,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -362,7 +361,7 @@ export function xafHasTrailingLineCmt(s: unknown): unknown {
 }
 
 /** Scan backward for the final newline byte to isolate a string's last line. */
-export function xafFindLastNl(s: unknown, i: unknown): unknown {
+export function xafFindLastNl(s: string, i: bigint): bigint {
   if ((i < 0n)) {
     return -1n;
   } else if ((al_at(s, i) === 10n)) {
@@ -373,38 +372,38 @@ export function xafFindLastNl(s: unknown, i: unknown): unknown {
 }
 
 /** Construct a CST item pairing a node with its leading trivia and end-of-line comment. */
+// macro
 export function xafMkItem(triv: unknown, node: unknown, eol: unknown): unknown {
-  return [sym("item"), triv, node, eol];
+  return [sym("vec"), [sym("quote"), sym("item")], triv, node, eol];
 }
 
 /** Access the leading comments and blank-line markers attached to a CST item. */
+// macro
 export function xafItemTriv(it: unknown): unknown {
-  return al_at(it, 1n);
+  return [sym("at"), it, 1n];
 }
 
 /** Access the underlying CST node wrapped by an item. */
+// macro
 export function xafItemNode(it: unknown): unknown {
-  return al_at(it, 2n);
+  return [sym("at"), it, 2n];
 }
 
 /** Access the trailing same-line comment string attached to a CST item. */
+// macro
 export function xafItemEol(it: unknown): unknown {
-  return al_at(it, 3n);
+  return [sym("at"), it, 3n];
 }
 
 /** Read the structural tag ('atom, 'quote, 'list, 'vec, or 'dot) of a CST node. */
+// macro
 export function xafNodeKind(nd: unknown): unknown {
-  return al_at(nd, 0n);
+  return [sym("at"), nd, 0n];
 }
 
 /** Read a CST node's original source start offset (-1 for rewritten synthetic nodes). */
-export function xafNodeStart(nd: unknown): unknown {
-  const k = al_at(nd, 0n);
-  if (al_eq(k, sym("atom"))) {
-    return al_at(nd, 3n);
-  } else if (al_eq(k, sym("quote"))) {
-    return al_at(nd, 3n);
-  } else if (al_eq(k, sym("dot"))) {
+export function xafNodeStart(nd: readonly unknown[]): bigint {
+  if (al_eq(al_at(nd, 0n), sym("dot"))) {
     return al_at(nd, 4n);
   } else {
     return al_at(nd, 3n);
@@ -412,13 +411,8 @@ export function xafNodeStart(nd: unknown): unknown {
 }
 
 /** Read a CST node's original source end offset for verbatim span emission. */
-export function xafNodeEnd(nd: unknown): unknown {
-  const k = al_at(nd, 0n);
-  if (al_eq(k, sym("atom"))) {
-    return al_at(nd, 4n);
-  } else if (al_eq(k, sym("quote"))) {
-    return al_at(nd, 4n);
-  } else if (al_eq(k, sym("dot"))) {
+export function xafNodeEnd(nd: readonly unknown[]): bigint {
+  if (al_eq(al_at(nd, 0n), sym("dot"))) {
     return al_at(nd, 5n);
   } else {
     return al_at(nd, 4n);
@@ -426,13 +420,8 @@ export function xafNodeEnd(nd: unknown): unknown {
 }
 
 /** Read a CST node's original starting column to compute reindentation deltas. */
-export function xafNodeCol(nd: unknown): unknown {
-  const k = al_at(nd, 0n);
-  if (al_eq(k, sym("atom"))) {
-    return al_at(nd, 5n);
-  } else if (al_eq(k, sym("quote"))) {
-    return al_at(nd, 5n);
-  } else if (al_eq(k, sym("dot"))) {
+export function xafNodeCol(nd: readonly unknown[]): bigint {
+  if (al_eq(al_at(nd, 0n), sym("dot"))) {
     return al_at(nd, 6n);
   } else {
     return al_at(nd, 5n);
@@ -440,8 +429,9 @@ export function xafNodeCol(nd: unknown): unknown {
 }
 
 /** Distinguish symbol atoms (including |...| escapes) from strings and numeric literals. */
+// macro
 export function xafIsSymNode(nd: unknown): unknown {
-  return (al_eq(al_at(nd, 0n), sym("atom")) ? al_at(nd, 6n) : null);
+  return [sym("let"), [[sym("nd#"), nd]], [sym("and"), [sym("eq"), [sym("at"), sym("nd#"), 0n], [sym("quote"), sym("atom")]], [sym("at"), sym("nd#"), 6n]]];
 }
 
 /**
@@ -464,11 +454,18 @@ export function xafDigitsEnd(s: string, i: bigint, n: bigint): bigint {
 }
 
 /** Validate and advance past an optional float exponent (`e`/`E` with sign and digits). */
-export function xafExpEnd(s: unknown, i: unknown, n: unknown): unknown {
-  if (((i < n) && ((al_at(s, i) === 101n) || (al_at(s, i) === 69n)))) {
+export function xafExpEnd(s: string, i: bigint, n: bigint): bigint {
+  if (((i < n) &&
+    al_truthy((() => {
+      const c = al_at(s, i);
+      return (al_bool((c === 101n)) || al_bool((c === 69n)));
+    })()))) {
     const j = (
       ((al_wrap((i + 1n)) < n) &&
-        ((al_at(s, al_wrap((i + 1n))) === 45n) || (al_at(s, al_wrap((i + 1n))) === 43n)))
+        al_truthy((() => {
+          const c1 = al_at(s, al_wrap((i + 1n)));
+          return (al_bool((c1 === 45n)) || al_bool((c1 === 43n)));
+        })()))
         ? al_wrap((i + 2n))
         : al_wrap((i + 1n))
     );
@@ -484,13 +481,13 @@ export function xafExpEnd(s: unknown, i: unknown, n: unknown): unknown {
 }
 
 /** Classify whether an unquoted atom token parses as an integer or f64 literal in parse-lisp. */
-export function xafAtomIsNumP(raw: unknown): unknown {
+export function xafAtomIsNumP(raw: string): boolean {
   const n = al_len(raw);
   if ((n === 0n)) {
     return null;
   } else {
     const c0 = al_at(raw, 0n);
-    if ((!(((c0 >= 48n) && (c0 <= 57n)) || (c0 === 45n) || (c0 === 43n)))) {
+    if (((c0 > 57n) || (!((c0 >= 48n) || (c0 === 45n) || (c0 === 43n))))) {
       return null;
     } else {
       const i1 = (((c0 === 45n) || (c0 === 43n)) ? 1n : 0n);
@@ -550,12 +547,9 @@ export function xafBarLow(raw: unknown): unknown {
 }
 
 /** Return the canonical lowercased matching key of a symbol node, or nil for non-symbols. */
+// macro
 export function xafSymLow(nd: unknown): unknown {
-  if (al_truthy(xafIsSymNode(nd))) {
-    return al_at(nd, 2n);
-  } else {
-    return null;
-  }
+  return [sym("let"), [[sym("nd#"), nd]], [sym("if"), [sym("and"), [sym("eq"), [sym("at"), sym("nd#"), 0n], [sym("quote"), sym("atom")]], [sym("at"), sym("nd#"), 6n]], [sym("at"), sym("nd#"), 2n], null]];
 }
 
 /** Extract the lowercased head symbol name of a non-empty list node for form dispatch. */
@@ -572,51 +566,45 @@ export function xafListHeadLow(nd: readonly unknown[]): unknown {
   }
 }
 
-/** Scan an escaped string or |symbol| in one pass, carrying the last line start. */
+/** Advance line-start offset `ls` to the byte immediately after the last `\n` in `[i, end)` using SIMD byte search. */
+// local
+function xafLastNlIn(src: string, i: bigint, end: bigint, ls: bigint): bigint {
+  const nl = bytesFindByteIn(src, i, end, 10n);
+  if ((nl < 0n)) {
+    return ls;
+  } else {
+    return xafLastNlIn(src, al_wrap((nl + 1n)), end, al_wrap((nl + 1n)));
+  }
+}
+
+/** Scan an escaped string or |symbol| using SIMD delimiter/escape search, carrying the last line start (skip when `ls < 0`). */
 export function xafSkipLitLoop(src: string, i: bigint, n: bigint, term: bigint, ls: bigint): unknown {
   if ((i >= n)) {
     return [null, ((term === 34n) ? "Unterminated string literal" : "Unterminated |symbol|"), ls];
   } else {
-    const c = al_at(src, i);
-    const next = al_wrap((i + 1n));
-    if ((c === term)) {
-      return [true, next, ls];
-    } else if ((c === 92n)) {
-      if ((next >= n)) {
-        return xafSkipLitLoop(src, n, n, term, ls);
+    const q = bytesFindByteIn(src, i, n, term);
+    if ((q < 0n)) {
+      return [null, ((term === 34n) ? "Unterminated string literal" : "Unterminated |symbol|"), ls];
+    } else {
+      const bs = bytesFindByteIn(src, i, q, 92n);
+      if ((bs < 0n)) {
+        return [true, al_wrap((q + 1n)), ((ls < 0n) ? ls : xafLastNlIn(src, i, q, ls))];
       } else {
-        const after = al_wrap((next + 1n));
-        return xafSkipLitLoop(src, after, n, term, ((al_at(src, next) === 10n) ? after : ls));
+        const after = al_wrap((bs + 2n));
+        if ((after >= n)) {
+          return [null, ((term === 34n) ? "Unterminated string literal" : "Unterminated |symbol|"), ls];
+        } else {
+          return xafSkipLitLoop(src, after, n, term, ((ls < 0n) ? ls : xafLastNlIn(src, i, after, ls)));
+        }
       }
-    } else {
-      return xafSkipLitLoop(src, next, n, term, ((c === 10n) ? next : ls));
     }
   }
 }
 
-/** Check whether an ASCII string contains any uppercase A..Z byte, avoiding string-downcase allocation when already lowercase. */
-// local
-function xafHasUpperP(s: string, i: bigint, n: bigint): boolean {
-  if ((i >= n)) {
-    return null;
-  } else {
-    const c = al_at(s, i);
-    if (((c >= 65n) && (c <= 90n))) {
-      return true;
-    } else {
-      return xafHasUpperP(s, al_wrap((i + 1n)), n);
-    }
-  }
-}
-
-/** Return `s` unchanged when already lowercase, falling back to `string-downcase` only when A..Z is present. */
-// local
-function xafFastDowncase(s: string): string {
-  if (al_truthy(xafHasUpperP(s, 0n, al_len(s)))) {
-    return stringDowncase(s);
-  } else {
-    return s;
-  }
+/** Return `s` lowercased via the runtime SWAR zero-alloc fast path (returns `s` directly when already lowercase). */
+// macro
+export function xafFastDowncase(s: unknown): unknown {
+  return [sym("string-downcase"), s];
 }
 
 /** Advance past contiguous horizontal ASCII whitespace (` `, `\t`, `\r`) in a tight loop. */
@@ -648,22 +636,31 @@ export function xafScanEolCmt(src: string, i: bigint, n: bigint): unknown {
 }
 
 /**
- * Advance past leading trivia, also tracking current line-start offset ls in O(1).
+ * Advance past leading trivia, also tracking current line-start offset ls in O(1) via SIMD newline checks.
  * Collect leading comments and blank-line separators preceding the next token.
  */
 export function xafScanTriviaLoop(src: string, i: bigint, n: bigint, nls: bigint, ls: bigint, acc: unknown): unknown {
   if ((i >= n)) {
-    return [reverse(acc), i, ls];
+    return [((acc === null) ? null : reverse(acc)), i, ls];
   } else {
     const c = al_at(src, i);
     if (((c === 32n) || (c === 9n) || (c === 13n))) {
       return xafScanTriviaLoop(src, xafSkipHorizWs(src, al_wrap((i + 1n)), n), n, nls, ls, acc);
     } else if ((c === 10n)) {
-      const next = bytesSkipWs(src, al_wrap((i + 1n)));
-      const last = xafFindLastNl(src, al_wrap((next - 1n)));
-      const blank = (al_bool((nls > 0n)) || al_bool((last > i)));
-      const n2 = (al_truthy(blank) ? 2n : 1n);
-      return xafScanTriviaLoop(src, next, n, n2, al_wrap((last + 1n)), ((al_truthy(blank) && (nls < 2n)) ? cons(cons(sym("blank"), 1n), acc) : acc));
+      const i1 = al_wrap((i + 1n));
+      const next = bytesSkipWs(src, i1);
+      const nl2 = bytesFindByteIn(src, i1, next, 10n);
+      if ((nl2 < 0n)) {
+        if (((nls === 0n) && (acc === null) && (next < n) && (!(al_at(src, next) === 59n)))) {
+          return [null, next, i1];
+        } else {
+          const blank = al_bool((nls > 0n));
+          return xafScanTriviaLoop(src, next, n, (al_truthy(blank) ? 2n : 1n), i1, ((al_truthy(blank) && (nls < 2n)) ? cons(cons(sym("blank"), 1n), acc) : acc));
+        }
+      } else {
+        const ls2 = xafLastNlIn(src, al_wrap((nl2 + 1n)), next, al_wrap((nl2 + 1n)));
+        return xafScanTriviaLoop(src, next, n, 2n, ls2, ((nls < 2n) ? cons(cons(sym("blank"), 1n), acc) : acc));
+      }
     } else if ((c === 59n)) {
       const nl = bytesFindByte(src, i, 10n);
       const end = ((nl < 0n) ? n : nl);
@@ -672,7 +669,7 @@ export function xafScanTriviaLoop(src: string, i: bigint, n: bigint, nls: bigint
       const ls2 = ((nl < 0n) ? ls : al_wrap((nl + 1n)));
       return xafScanTriviaLoop(src, nxt, n, 1n, ls2, cons(cons(sym("cmt"), txt), acc));
     } else {
-      return [reverse(acc), i, ls];
+      return [((acc === null) ? null : reverse(acc)), i, ls];
     }
   }
 }
@@ -723,6 +720,107 @@ export function xafMergeDotTail(dotIt: unknown, tailIt: unknown): unknown {
   return xafMkItem(xafAppend(xafItemTriv(dotIt), xafAppend(extra, xafItemTriv(tailIt))), xafItemNode(tailIt), xafItemEol(tailIt));
 }
 
+/** Constant 94-entry printable ASCII 1-byte string table (bytes 33..126) stored in read-only data so 1-char atoms avoid `sub` and allocation. */
+// local
+function xafAscii33(): readonly unknown[] {
+  return [
+    "!",
+    "\"",
+    "#",
+    "$",
+    "%",
+    "&",
+    "'",
+    "(",
+    ")",
+    "*",
+    "+",
+    ",",
+    "-",
+    ".",
+    "/",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    ":",
+    ";",
+    "<",
+    "=",
+    ">",
+    "?",
+    "@",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "[",
+    "\\",
+    "]",
+    "^",
+    "_",
+    "`",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "{",
+    "|",
+    "}",
+    "~"
+  ];
+}
+
 /** Finish one streaming item at top level; otherwise tail-call the specialized reader. */
 // macro
 export function xafParseNext(single: unknown, loop: unknown, src: unknown, pos: unknown, n: unknown, ls: unknown, frames: unknown, item: unknown, ritems: unknown): unknown {
@@ -750,14 +848,30 @@ export function xafDefineParseAdd(single: unknown, name: unknown, loop: unknown)
   return [sym("def-"), name, [[sym("src"), sym("str")], [sym("end-pos"), sym("i64")], [sym("n"), sym("i64")], [sym("ls"), sym("i64")], [sym("frames"), [sym("list"), sym("vec")]], [sym("quotes"), [sym("list"), sym("vec")]], [sym("triv"), [sym("list"), sym("pair")]], [sym("ritems"), [sym("list"), sym("vec")]], [sym("node"), sym("vec")]], [sym("cond"), [[sym("not"), [sym("null"), sym("quotes")]], [sym("bind"), [sym("next"), sym("item")], [sym("xaf-attach-node"), sym("src"), sym("node"), sym("end-pos"), sym("quotes"), sym("triv")], [sym("xaf-parse-next"), single, loop, sym("src"), sym("next"), sym("n"), sym("ls"), sym("frames"), sym("item"), sym("ritems")]]], [[sym("fx>="), sym("end-pos"), sym("n")], [sym("xaf-parse-next"), single, loop, sym("src"), sym("n"), sym("n"), sym("ls"), sym("frames"), [sym("vec"), [sym("quote"), sym("item")], sym("triv"), sym("node"), ""], sym("ritems")]], [true, [sym("let"), [[sym("c1"), [sym("byte"), sym("src"), sym("end-pos")]]], [sym("cond"), [[sym("or"), [sym("fx="), sym("c1"), 41n], [sym("fx="), sym("c1"), 10n]], [sym("xaf-parse-next"), single, loop, sym("src"), sym("end-pos"), sym("n"), sym("ls"), sym("frames"), [sym("vec"), [sym("quote"), sym("item")], sym("triv"), sym("node"), ""], sym("ritems")]], [[sym("and"), [sym("fx="), sym("c1"), 32n], [sym("fx<"), [sym("fx+"), sym("end-pos"), 1n], sym("n")], [sym("let"), [[sym("c2"), [sym("byte"), sym("src"), [sym("fx+"), sym("end-pos"), 1n]]]], [sym("and"), [sym("fx>"), sym("c2"), 32n], [sym("not"), [sym("fx="), sym("c2"), 59n]]]]], [sym("xaf-parse-next"), single, loop, sym("src"), [sym("fx+"), sym("end-pos"), 1n], sym("n"), sym("ls"), sym("frames"), [sym("vec"), [sym("quote"), sym("item")], sym("triv"), sym("node"), ""], sym("ritems")]], [true, [sym("bind"), [sym("eol"), sym("next")], [sym("xaf-scan-eol-cmt"), sym("src"), sym("end-pos"), sym("n")], [sym("xaf-parse-next"), single, loop, sym("src"), sym("next"), sym("n"), sym("ls"), sym("frames"), [sym("vec"), [sym("quote"), sym("item")], sym("triv"), sym("node"), sym("eol")], sym("ritems")]]]]]]]];
 }
 
+/** Inline common-case attach when `quotes` is nil and next byte is `)` or ` ` + non-comment token, skipping the call to `attach`. */
+// macro
+export function xafParseAttachFast(single: unknown, loop: unknown, attach: unknown, src: unknown, endPos: unknown, n: unknown, ls: unknown, frames: unknown, quotes: unknown, triv: unknown, ritems: unknown, node: unknown): unknown {
+  return [sym("let"), [[sym("ep#"), endPos], [sym("nd#"), node]], [sym("if"), [sym("and"), [sym("null"), quotes], [sym("fx<"), sym("ep#"), n]], [sym("let"), [[sym("c1#"), [sym("byte"), src, sym("ep#")]]], [sym("cond"), [[sym("or"), [sym("fx="), sym("c1#"), 41n], [sym("fx="), sym("c1#"), 10n]], [sym("xaf-parse-next"), single, loop, src, sym("ep#"), n, ls, frames, [sym("vec"), [sym("quote"), sym("item")], triv, sym("nd#"), ""], ritems]], [[sym("and"), [sym("fx="), sym("c1#"), 32n], [sym("fx<"), [sym("fx+"), sym("ep#"), 1n], n], [sym("let"), [[sym("c2#"), [sym("byte"), src, [sym("fx+"), sym("ep#"), 1n]]]], [sym("and"), [sym("fx>"), sym("c2#"), 32n], [sym("not"), [sym("fx="), sym("c2#"), 59n]]]]], [sym("xaf-parse-next"), single, loop, src, [sym("fx+"), sym("ep#"), 1n], n, ls, frames, [sym("vec"), [sym("quote"), sym("item")], triv, sym("nd#"), ""], ritems]], [true, [attach, src, sym("ep#"), n, ls, frames, quotes, triv, ritems, sym("nd#")]]]], [attach, src, sym("ep#"), n, ls, frames, quotes, triv, ritems, sym("nd#")]]];
+}
+
 /** Generate both readers from one scanner so full and streaming mode recognize identical tokens. */
 // macro
 export function xafDefineParseLoop(single: unknown, loop: unknown, attach: unknown): unknown {
   return [sym("def-"), loop, [[sym("src"), sym("str")], [sym("i"), sym("i64")], [sym("n"), sym("i64")], [sym("ls"), sym("i64")], [sym("frames"), [sym("list"), sym("vec")]], [sym("quotes"), [sym("list"), sym("vec")]], [sym("ritems"), [sym("list"), sym("vec")]]], [sym("bind"), [sym("triv"), sym("p"), sym("ls1")], [sym("if"), [sym("and"), [sym("fx<"), sym("i"), sym("n")], [sym("let"), [[sym("c0"), [sym("byte"), sym("src"), sym("i")]]], [sym("and"), [sym("fx>"), sym("c0"), 32n], [sym("not"), [sym("fx="), sym("c0"), 59n]]]]], [sym("values"), null, sym("i"), sym("ls")], [sym("xaf-scan-trivia-loop"), sym("src"), sym("i"), sym("n"), 0n, sym("ls"), null]], [sym("if"), [sym("fx>="), sym("p"), sym("n")], [sym("if"), [sym("or"), [sym("pairp"), sym("frames")], [sym("pairp"), sym("quotes")]], [sym("xaf-parse-error"), single, "Unclosed '(' or '#(' or dangling quote", sym("n"), sym("ls1")], (
     al_truthy(single)
       ? [sym("values"), [sym("quote"), sym("eof")], null, sym("n"), sym("ls1")]
-      : [sym("values"), true, [sym("reverse"), sym("ritems")], sym("triv")]
-  )], [sym("let"), [[sym("c"), [sym("byte"), sym("src"), sym("p")]]], [sym("cond"), [[sym("or"), [sym("fx="), sym("c"), 39n], [sym("fx="), sym("c"), 96n], [sym("fx="), sym("c"), 44n]], [sym("let*"), [[sym("splice"), [sym("and"), [sym("fx="), sym("c"), 44n], [sym("fx<"), [sym("fx+"), sym("p"), 1n], sym("n")], [sym("fx="), [sym("byte"), sym("src"), [sym("fx+"), sym("p"), 1n]], 64n]]], [sym("qstr"), [sym("cond"), [[sym("fx="), sym("c"), 39n], "'"], [[sym("fx="), sym("c"), 96n], "`"], [sym("splice"), ",@"], [true, ","]]], [sym("next"), [sym("fx+"), sym("p"), [sym("if"), sym("splice"), 2n, 1n]]]], [loop, sym("src"), sym("next"), sym("n"), sym("ls1"), sym("frames"), [sym("cons"), [sym("vec"), sym("qstr"), sym("p"), [sym("fx-"), sym("p"), sym("ls1")], sym("triv")], sym("quotes")], sym("ritems")]]], [[sym("or"), [sym("fx="), sym("c"), 40n], [sym("and"), [sym("fx="), sym("c"), 35n], [sym("fx<"), [sym("fx+"), sym("p"), 1n], sym("n")], [sym("fx="), [sym("byte"), sym("src"), [sym("fx+"), sym("p"), 1n]], 40n]]], [sym("let"), [[sym("fr"), [sym("vec"), [sym("if"), [sym("fx="), sym("c"), 40n], [sym("quote"), sym("list")], [sym("quote"), sym("vec")]], sym("p"), [sym("fx-"), sym("p"), sym("ls1")], sym("ritems"), sym("quotes"), sym("triv")]]], [loop, sym("src"), [sym("fx+"), sym("p"), [sym("if"), [sym("fx="), sym("c"), 40n], 1n, 2n]], sym("n"), sym("ls1"), [sym("cons"), sym("fr"), sym("frames")], null, null]]], [[sym("fx="), sym("c"), 41n], [sym("if"), [sym("or"), [sym("null"), sym("frames")], [sym("pairp"), sym("quotes")]], [sym("xaf-parse-error"), single, "Unexpected ')'", sym("p"), sym("ls1")], [sym("let*"), [[sym("fr"), [sym("car"), sym("frames")]], [sym("kind"), [sym("at"), sym("fr"), 0n]], [sym("start"), [sym("at"), sym("fr"), 1n]], [sym("col"), [sym("at"), sym("fr"), 2n]], [sym("end-pos"), [sym("fx+"), sym("p"), 1n]], [sym("dotted"), [sym("xaf-dot-penult-p"), sym("ritems")]]], [sym("if"), [sym("and"), sym("dotted"), [sym("eq"), sym("kind"), [sym("quote"), sym("vec")]]], [sym("xaf-parse-error"), single, "Dotted pair syntax not allowed inside vector literal", sym("p"), sym("ls1")], [sym("let"), [[sym("node"), [sym("if"), sym("dotted"), [sym("vec"), [sym("quote"), sym("dot")], [sym("reverse"), [sym("cddr"), sym("ritems")]], [sym("xaf-merge-dot-tail"), [sym("cadr"), sym("ritems")], [sym("car"), sym("ritems")]], sym("triv"), sym("start"), sym("end-pos"), sym("col")], [sym("vec"), sym("kind"), [sym("reverse"), sym("ritems")], sym("triv"), sym("start"), sym("end-pos"), sym("col")]]]], [attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), [sym("cdr"), sym("frames")], [sym("at"), sym("fr"), 4n], [sym("at"), sym("fr"), 5n], [sym("at"), sym("fr"), 3n], sym("node")]]]]]], [[sym("or"), [sym("fx="), sym("c"), 34n], [sym("fx="), sym("c"), 124n]], [sym("bind"), [sym("ok"), sym("end-pos"), sym("ls2")], [sym("xaf-skip-lit-loop"), sym("src"), [sym("fx+"), sym("p"), 1n], sym("n"), sym("c"), sym("ls1")], [sym("if"), [sym("null"), sym("ok")], [sym("xaf-parse-error"), single, sym("end-pos"), sym("p"), sym("ls1")], [sym("let*"), [[sym("raw"), [sym("sub"), sym("src"), sym("p"), sym("end-pos")]], [sym("node"), [sym("vec"), [sym("quote"), sym("atom")], sym("raw"), [sym("if"), [sym("fx="), sym("c"), 34n], sym("raw"), [sym("xaf-bar-low"), sym("raw")]], sym("p"), sym("end-pos"), [sym("fx-"), sym("p"), sym("ls1")], [sym("not"), [sym("fx="), sym("c"), 34n]]]]], [attach, sym("src"), sym("end-pos"), sym("n"), sym("ls2"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]]]]], [true, [sym("let*"), [[sym("end-pos"), [sym("bytes-scan-atom"), sym("src"), sym("p")]], [sym("raw"), [sym("sub"), sym("src"), sym("p"), sym("end-pos")]], [sym("numeric"), [sym("and"), [sym("or"), [sym("fx="), sym("c"), 45n], [sym("fx="), sym("c"), 43n], [sym("and"), [sym("fx>="), sym("c"), 48n], [sym("fx<="), sym("c"), 57n]]], [sym("xaf-atom-is-num-p"), sym("raw")]]], [sym("node"), [sym("vec"), [sym("quote"), sym("atom")], sym("raw"), [sym("xaf-fast-downcase"), sym("raw")], sym("p"), sym("end-pos"), [sym("fx-"), sym("p"), sym("ls1")], [sym("not"), sym("numeric")]]]], [attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]]]]]]]];
+      : [
+        sym("values"),
+        true,
+        [
+          sym("if"),
+          [sym("or"), [sym("null"), sym("ritems")], [sym("null"), [sym("cdr"), sym("ritems")]]],
+          sym("ritems"),
+          [sym("reverse"), sym("ritems")]
+        ],
+        sym("triv")
+      ]
+  )], [sym("let"), [[sym("c"), [sym("byte"), sym("src"), sym("p")]]], [sym("cond"), [[sym("or"), [sym("fx="), sym("c"), 39n], [sym("fx="), sym("c"), 96n], [sym("fx="), sym("c"), 44n]], [sym("let*"), [[sym("splice"), [sym("and"), [sym("fx="), sym("c"), 44n], [sym("fx<"), [sym("fx+"), sym("p"), 1n], sym("n")], [sym("fx="), [sym("byte"), sym("src"), [sym("fx+"), sym("p"), 1n]], 64n]]], [sym("qstr"), [sym("cond"), [[sym("fx="), sym("c"), 39n], "'"], [[sym("fx="), sym("c"), 96n], "`"], [sym("splice"), ",@"], [true, ","]]], [sym("next"), [sym("fx+"), sym("p"), [sym("if"), sym("splice"), 2n, 1n]]]], [loop, sym("src"), sym("next"), sym("n"), sym("ls1"), sym("frames"), [sym("cons"), [sym("vec"), sym("qstr"), sym("p"), [sym("fx-"), sym("p"), sym("ls1")], sym("triv")], sym("quotes")], sym("ritems")]]], [[sym("or"), [sym("fx="), sym("c"), 40n], [sym("and"), [sym("fx="), sym("c"), 35n], [sym("fx<"), [sym("fx+"), sym("p"), 1n], sym("n")], [sym("fx="), [sym("byte"), sym("src"), [sym("fx+"), sym("p"), 1n]], 40n]]], [sym("let"), [[sym("fr"), [sym("vec"), [sym("if"), [sym("fx="), sym("c"), 40n], [sym("quote"), sym("list")], [sym("quote"), sym("vec")]], sym("p"), [sym("fx-"), sym("p"), sym("ls1")], sym("ritems"), sym("quotes"), sym("triv")]]], [loop, sym("src"), [sym("fx+"), sym("p"), [sym("if"), [sym("fx="), sym("c"), 40n], 1n, 2n]], sym("n"), sym("ls1"), [sym("cons"), sym("fr"), sym("frames")], null, null]]], [[sym("fx="), sym("c"), 41n], [sym("if"), [sym("or"), [sym("null"), sym("frames")], [sym("pairp"), sym("quotes")]], [sym("xaf-parse-error"), single, "Unexpected ')'", sym("p"), sym("ls1")], [sym("let*"), [[sym("fr"), [sym("car"), sym("frames")]], [sym("kind"), [sym("at"), sym("fr"), 0n]], [sym("start"), [sym("at"), sym("fr"), 1n]], [sym("col"), [sym("at"), sym("fr"), 2n]], [sym("end-pos"), [sym("fx+"), sym("p"), 1n]], [sym("dotted"), [sym("and"), [sym("pairp"), sym("ritems")], [sym("pairp"), [sym("cdr"), sym("ritems")]], [sym("pairp"), [sym("cddr"), sym("ritems")]], [sym("let"), [[sym("dnd"), [sym("at"), [sym("cadr"), sym("ritems")], 2n]]], [sym("and"), [sym("eq"), [sym("at"), sym("dnd"), 0n], [sym("quote"), sym("atom")]], [sym("let"), [[sym("draw"), [sym("at"), sym("dnd"), 1n]]], [sym("and"), [sym("fx="), [sym("len"), sym("draw")], 1n], [sym("fx="), [sym("byte"), sym("draw"), 0n], 46n]]]]]]]], [sym("if"), [sym("and"), sym("dotted"), [sym("eq"), sym("kind"), [sym("quote"), sym("vec")]]], [sym("xaf-parse-error"), single, "Dotted pair syntax not allowed inside vector literal", sym("p"), sym("ls1")], [sym("let"), [[sym("node"), [sym("if"), sym("dotted"), [sym("vec"), [sym("quote"), sym("dot")], [sym("reverse"), [sym("cddr"), sym("ritems")]], [sym("xaf-merge-dot-tail"), [sym("cadr"), sym("ritems")], [sym("car"), sym("ritems")]], sym("triv"), sym("start"), sym("end-pos"), sym("col")], [sym("vec"), sym("kind"), [sym("if"), [sym("or"), [sym("null"), sym("ritems")], [sym("null"), [sym("cdr"), sym("ritems")]]], sym("ritems"), [sym("reverse"), sym("ritems")]], sym("triv"), sym("start"), sym("end-pos"), sym("col")]]]], [sym("xaf-parse-attach-fast"), single, loop, attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), [sym("cdr"), sym("frames")], [sym("at"), sym("fr"), 4n], [sym("at"), sym("fr"), 5n], [sym("at"), sym("fr"), 3n], sym("node")]]]]]], [[sym("or"), [sym("fx="), sym("c"), 34n], [sym("fx="), sym("c"), 124n]], [sym("bind"), [sym("ok"), sym("end-pos"), sym("ls2")], [sym("xaf-skip-lit-loop"), sym("src"), [sym("fx+"), sym("p"), 1n], sym("n"), sym("c"), sym("ls1")], [sym("if"), [sym("null"), sym("ok")], [sym("xaf-parse-error"), single, sym("end-pos"), sym("p"), sym("ls1")], [sym("let*"), [[sym("raw"), [sym("sub"), sym("src"), sym("p"), sym("end-pos")]], [sym("node"), [sym("vec"), [sym("quote"), sym("atom")], sym("raw"), [sym("if"), [sym("fx="), sym("c"), 34n], sym("raw"), [sym("xaf-bar-low"), sym("raw")]], sym("p"), sym("end-pos"), [sym("fx-"), sym("p"), sym("ls1")], [sym("not"), [sym("fx="), sym("c"), 34n]]]]], [attach, sym("src"), sym("end-pos"), sym("n"), sym("ls2"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]]]]], [true, [sym("let"), [[sym("end-pos"), [sym("bytes-scan-atom"), sym("src"), sym("p")]]], [sym("if"), [sym("and"), [sym("fx="), [sym("fx-"), sym("end-pos"), sym("p")], 1n], [sym("fx>="), sym("c"), 33n], [sym("fx<="), sym("c"), 126n]], [sym("let*"), [[sym("tbl"), [sym("xaf-ascii33")]], [sym("raw"), [sym("at"), sym("tbl"), [sym("fx-"), sym("c"), 33n]]], [sym("low"), [sym("if"), [sym("and"), [sym("fx>="), sym("c"), 65n], [sym("fx<="), sym("c"), 90n]], [sym("at"), sym("tbl"), [sym("fx-"), sym("c"), 1n]], sym("raw")]], [sym("symp"), [sym("not"), [sym("and"), [sym("fx>="), sym("c"), 48n], [sym("fx<="), sym("c"), 57n]]]], [sym("node"), [sym("vec"), [sym("quote"), sym("atom")], sym("raw"), sym("low"), sym("p"), sym("end-pos"), [sym("fx-"), sym("p"), sym("ls1")], sym("symp")]]], [sym("xaf-parse-attach-fast"), single, loop, attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]], [sym("let*"), [[sym("raw"), [sym("sub"), sym("src"), sym("p"), sym("end-pos")]], [sym("numeric"), [sym("and"), [sym("fx<="), sym("c"), 57n], [sym("or"), [sym("fx>="), sym("c"), 48n], [sym("fx="), sym("c"), 45n], [sym("fx="), sym("c"), 43n]], [sym("xaf-atom-is-num-p"), sym("raw")]]], [sym("node"), [sym("vec"), [sym("quote"), sym("atom")], sym("raw"), [sym("string-downcase"), sym("raw")], sym("p"), sym("end-pos"), [sym("fx-"), sym("p"), sym("ls1")], [sym("not"), sym("numeric")]]]], [sym("xaf-parse-attach-fast"), single, loop, attach, sym("src"), sym("end-pos"), sym("n"), sym("ls1"), sym("frames"), sym("quotes"), sym("triv"), sym("ritems"), sym("node")]]]]]]]]]];
 }
 
 xafDefineParseAdd(null, xafParseAddFast, xafParseLoop);
@@ -965,15 +1079,15 @@ export function xafHasKwArgP(items: readonly (readonly unknown[])[]): boolean {
 /** Test whether `name` is registered in `bound`'s macro set without allocating a prefixed lookup key. */
 // local
 function xafHasMacP(name: string, bound: ReadonlyMap<unknown, unknown>): boolean {
-  const ms = (bound.get("__xaf_mac_set__") ?? null);
+  const ms = al_map_get_or(bound, sym("__xaf_mac_set__"), null);
   return (al_bool((!(ms === null))) && al_bool(ms.has(name)));
 }
 
-/** Record one macro name into `bound`'s `"__xaf_mac_set__"` sub-map. */
+/** Record one macro name into `bound`'s `'__xaf_mac_set__` sub-map. */
 // local
 function xafPutMac(bmap: ReadonlyMap<unknown, unknown>, name: string): ReadonlyMap<unknown, unknown> {
-  const ms = (bmap.get("__xaf_mac_set__") ?? null);
-  return mapPut(bmap, "__xaf_mac_set__", mapPut(((ms === null) ? new Map() : ms), name, true));
+  const ms = al_map_get_or(bmap, sym("__xaf_mac_set__"), null);
+  return mapPut(bmap, sym("__xaf_mac_set__"), mapPut(((ms === null) ? new Map() : ms), name, true));
 }
 
 /** Record one local top-level def name into `bound`'s `"__xaf_ldef_set__"` sub-map. */
@@ -998,7 +1112,7 @@ export function xafIsUserMacP(hn: unknown, bound: unknown): unknown {
           : al_or(
             xafHasMacP(hn, bound),
             () => (
-              bound.has("__xaf_ext_imp__")
+              (!(al_map_get_or(bound, sym("__xaf_ext_imp__"), null) === null))
                 ? (
                   al_truthy((() => {
                     const ls = (bound.get("__xaf_ldef_set__") ?? null);
@@ -1290,7 +1404,7 @@ export function xafCollectImportsPass2(items: unknown, mmods: unknown, bmap: unk
         if ((modn === null)) {
           return xafCollectImportsPass2(tail(items), mmods, bmap);
         } else if ((!mmods.has(modn))) {
-          return xafCollectImportsPass2(tail(items), mmods, mapPut(bmap, "__xaf_ext_imp__", true));
+          return xafCollectImportsPass2(tail(items), mmods, mapPut(bmap, sym("__xaf_ext_imp__"), true));
         } else {
           const mmacs = al_map_get_or(mmods, modn, null);
           const rest = tail(tail(xs));
@@ -2614,7 +2728,10 @@ export function xafLhsIsUniqP(lhsNd: unknown, bmap: unknown): unknown {
                 const allTmaps = ((bmap === null) ? null : (bmap.get("__xaf_mtypes__") ?? null));
                 const fnTps = ((bmap === null) ? null : (bmap.get("__xaf_fn_tparams__") ?? null));
                 const evars = ((bmap === null) ? null : (bmap.get("__xaf_evars__") ?? null));
-                const hasExt = (al_bool((!(bmap === null))) && al_bool(bmap.has("__xaf_ext_imp__")));
+                const hasExt = (
+                  al_bool((!(bmap === null))) &&
+                  al_bool((!(al_map_get_or(bmap, sym("__xaf_ext_imp__"), null) === null)))
+                );
                 return xafNodeHasBangTypeLoop([[xafItemNode(head(tail(al_at(lhsNd, 1n)))), tmap, fnTps, true]], allTmaps, hasExt, evars, new Map());
               })()
               : null

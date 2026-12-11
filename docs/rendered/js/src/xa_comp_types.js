@@ -1787,6 +1787,20 @@ function xaTypBuiltinVec3Arg(hn, argc, idx) {
     } else {
       return "i64-vec";
     }
+  } else if ((al_equal(argc, 9n) && al_equal(hn, "u8-vec-png-unfilter-row"))) {
+    if ((al_equal(idx, 2n) || al_equal(idx, 6n))) {
+      return "u8-vec";
+    } else if (al_equal(idx, 4n)) {
+      return 0n;
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 6n) && al_equal(hn, "u8-vec-vp8-lpf"))) {
+    if (al_equal(idx, 1n)) {
+      return "u8-vec";
+    } else {
+      return 1n;
+    }
   } else {
     return null;
   }

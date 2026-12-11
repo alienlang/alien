@@ -1283,7 +1283,7 @@ xa_x64_r4_media_leaf_ir(Fname) ->
                             true -> xa_r4x_resample_h_ir();
                             false -> case (Fname =:= "rt_r4_resample_v16_hw") of
                                 true -> xa_r4x_resample_v16_ir();
-                                false -> nil
+                                false -> xa_x64_r5_media_leaf_ir(Fname)
                             end
                         end
                     end

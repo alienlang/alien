@@ -468,12 +468,14 @@ func xaXaoAeEvex(tx string, s int64, p int64, n int64) any {
 	if (alWrap((p + 4)) >= n) {
 		return nil
 	} else {
-		mp := (alAt(tx, alWrap((p + 1))) & 7)
+		p0 := alAt(tx, alWrap((p + 1)))
+		p1 := alAt(tx, alWrap((p + 2)))
+		mp := (p0 & 7)
 		b := alAt(tx, alWrap((p + 4)))
 		imm := ((mp == 3) ||
 			((mp == 1) &&
 				(((b >= 112) && (b <= 115)) || (b == 194) || (b == 196) || (b == 197) || (b == 198))))
-		if (!((mp == 1) || (mp == 2) || (mp == 3))) {
+		if ((!((p0 & 12) == 0)) || ((p1 & 4) == 0) || (!((mp == 1) || (mp == 2) || (mp == 3)))) {
 			return nil
 		} else {
 			return xaXaoAeFinish(
@@ -690,13 +692,21 @@ func xaXaoAeLocalTextTgts(rbin string, pos int64, acc []any) []any {
 	}
 }
 
-// Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`).
+// Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`), returning `(vec ok offs)`
+// and failing closed (`ok = nil`) on truncated headers or overflowing `slen` instead of silently dropping entries.
 func xaXaoAeDefOffs(bin string, pos int64, acc []any) []any {
-	if (alWrap((pos + 8)) > alLen(bin)) {
-		return acc
+	n := alLen(bin)
+	if (pos == n) {
+		return []any{true, acc}
+	} else if (alWrap((pos + 8)) > n) {
+		return []any{nil, nil}
 	} else {
 		slen := bytesU32At(bin, alWrap((pos + 4)))
-		return xaXaoAeDefOffs(bin, alWrap((alWrap((pos + 8)) + slen)), alCons(bytesU32At(bin, pos), acc))
+		if ((slen < 0) || (slen > alWrap((n - alWrap((pos + 8)))))) {
+			return []any{nil, nil}
+		} else {
+			return xaXaoAeDefOffs(bin, alWrap((alWrap((pos + 8)) + slen)), alCons(bytesU32At(bin, pos), acc))
+		}
 	}
 }
 
@@ -736,14 +746,17 @@ func xaXaoAeX64Layout(obj []any) []any {
 		}
 	} else {
 		iv := alAt(d, 0)
-		defs := xaXaoAeDefOffs(
+		dr := xaXaoAeDefOffs(
 			alAt(obj, 7),
 			0,
 			xaXaoAeLocalTextTgts(alAt(obj, 11), 0, xaXaoAeLocalTextTgts(alAt(obj, 12), 0, nil)),
 		)
-		nb := xaXaoAeOffNotBoundary(iv, defs)
-		fb := func() any { if (nb >= 0) { return -1 }; return xaXaoAeFieldBad(iv, xaXaoAeAllOffs(alAt(obj, 11), 0, nil)) }()
-		if (nb >= 0) {
+		defsOk := alAt(dr, 0)
+		nb := func() any { if alTruthy(defsOk) { return xaXaoAeOffNotBoundary(iv, alAt(dr, 1)) }; return -1 }()
+		fb := func() any { if (alTruthy(defsOk) && (nb < 0)) { return xaXaoAeFieldBad(iv, xaXaoAeAllOffs(alAt(obj, 11), 0, nil)) }; return -1 }()
+		if (!alTruthy(defsOk)) {
+			return []any{alCat("Link error: ", alCat(oid, ": malformed or truncated text_defs table")), iv}
+		} else if (nb >= 0) {
 			return []any{
 				alCat("Link error: ", alCat(oid, alCat(": text definition at ", alCat(alStr(nb), " is not on a decoded instruction boundary")))),
 				iv,
@@ -1167,7 +1180,7 @@ func xaXaoAbiEntryRelOkP(sym string, oi int64, obj []any, iobjs []XalIdxobjpair,
 }
 
 // `(vec owners err)` after recording every `__air_w_*` definition of the packed `[u32 off, u32 slen, sym]*` table
-// `bin` of object `oi` in `owners`; `err` names an alias a second object defines (no COMDAT folding), else nil.
+// `bin` of object `oi` in `owners`; `err` names any duplicate definition (same or foreign object), else nil.
 func xaXaoAbiEntryOwnersBin(bin string, pos int64, n int64, oi int64, owners XalIntmap) []any {
 	if (pos >= n) {
 		return []any{owners, nil}
@@ -1179,7 +1192,7 @@ func xaXaoAbiEntryOwnersBin(bin string, pos int64, n int64, oi int64, owners Xal
 		prev := func() any { if alTruthy(wP) { return alGet(owners, sym) }; return nil }()
 		if (!alTruthy(wP)) {
 			return xaXaoAbiEntryOwnersBin(bin, alWrap((s0 + slen)), n, oi, owners)
-		} else if ((!(prev == nil)) && (!(prev == oi))) {
+		} else if (!(prev == nil)) {
 			return []any{
 				owners,
 				alCat("Link error: guard-eliding worker alias ", sym, " is defined twice or by a foreign object"),
@@ -1190,15 +1203,15 @@ func xaXaoAbiEntryOwnersBin(bin string, pos int64, n int64, oi int64, owners Xal
 	}
 }
 
-// `(vec owners err)` over the global text and deferred closure definition tables of every user object of `iobjs`
-// (the objects xal-check-dup-syms walks), pinning each worker alias to its one defining object.
+// `(vec owners err)` over the global text and deferred closure definition tables of every non-runtime object of
+// `iobjs`, pinning each worker alias to its one defining object (including objects lacking a local prefix).
 func xaXaoAbiEntryOwners(iobjs []XalIdxobjpair, owners XalIntmap) []any {
 	if (iobjs == nil) {
 		return []any{owners, nil}
 	} else {
 		oi := alHead(alHead(iobjs))
 		obj := alTail(alHead(iobjs))
-		if (alTruthy(alAt(obj, 2)) || (!(alTruthy(xalObjHasLocalPfx(alAt(obj, 0)))))) {
+		if alTruthy(alAt(obj, 2)) {
 			return xaXaoAbiEntryOwners(alTail(iobjs), owners)
 		} else {
 			r1 := xaXaoAbiEntryOwnersBin(alAt(obj, 7), 0, alLen(alAt(obj, 7)), oi, owners)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 192 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -105,6 +108,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -761,34 +775,100 @@ func xavT2CheckAirAbiBlks(fnm string, blks any, fmap any) (bool, string) {
 	}
 }
 
-// Check every call/tailcall form in one AIR-L block body against `fmap`.
+// Check every call/tailcall form in one AIR-L block body against `fmap` (fast symbol identity check before string alloc).
 // local
 func xavT2CheckAirAbiBody(fnm string, forms any, fmap any) (bool, string) {
 	if (!pairp(forms)) {
 		return true, "OK"
 	} else {
 		f := alHead(forms)
-		isEq := (pairp(f) && alEqual(xavAirId(alHead(f)), "=") && (xavListLen(f) >= 3))
-		lhs := func() any { if alTruthy(isEq) { return nth(1, f) }; return nil }()
+		fh := func() any { if pairp(f) { return alHead(f) }; return nil }()
+		isEq := (pairp(f) &&
+			(alEq(fh, alSym("=")) || (stringp(fh) && alEqual(fh, "="))) &&
+			pairp(alTail(f)) &&
+			pairp(alTail(alTail(f))))
 		rhs := func() any { if alTruthy(isEq) { return nth(2, f) }; return f }()
-		cls := func() any {
-			if alTruthy(isEq) {
-				return alTail(alTail(alTail(f)))
-			} else if pairp(f) {
-				return alTail(f)
-			} else {
-				return nil
-			}
-		}()
-		op := func() any { if pairp(rhs) { return xavAirId(alHead(rhs)) }; return "" }()
-		isDir := (alEqual(op, "call") ||
-			alEqual(op, "call.u") ||
-			alEqual(op, "tailcall") ||
-			alEqual(op, "tailcall.u"))
+		rh := func() any { if pairp(rhs) { return alHead(rhs) }; return nil }()
+		isDir := alOr(
+			alEq(rh, alSym("call")),
+			func() any {
+				return alOr(
+					alEq(rh, alSym("call.u")),
+					func() any {
+						return alOr(
+							alEq(rh, alSym("tailcall")),
+							func() any {
+								return alOr(
+									alEq(rh, alSym("tailcall.u")),
+									func() any {
+										return alOr(
+											alAnd(
+												stringp(rh),
+												func() any {
+													return func() any {
+														op := stringDowncase(rh)
+														return (alEqual(op, "call") ||
+															alEqual(op, "call.u") ||
+															alEqual(op, "tailcall") ||
+															alEqual(op, "tailcall.u"))
+													}()
+												},
+											),
+											func() any {
+												return alAnd(
+													symbolp(rh),
+													func() any {
+														return alAnd(
+															(!(rh == nil)),
+															func() any {
+																return func() any {
+																	s := alStr(rh)
+																	return alAnd(
+																		(alLen(s) > 0),
+																		func() any {
+																			return alAnd(
+																				(alAt(s, 0) <= 90),
+																				func() any {
+																					return func() any {
+																						op := stringDowncase(s)
+																						return (alEqual(op, "call") ||
+																							alEqual(op, "call.u") ||
+																							alEqual(op, "tailcall") ||
+																							alEqual(op, "tailcall.u"))
+																					}()
+																				},
+																			)
+																		},
+																	)
+																}()
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
 		cname := func() any { if alTruthy(isDir) { return xavT2CallCallee(rhs) }; return nil }()
 		if ((cname == nil) || (!(alHas(fmap, cname)))) {
 			return xavT2CheckAirAbiBody(fnm, alTail(forms), fmap)
 		} else {
+			lhs := func() any { if alTruthy(isEq) { return nth(1, f) }; return nil }()
+			cls := func() any {
+				if alTruthy(isEq) {
+					return alTail(alTail(alTail(f)))
+				} else if pairp(f) {
+					return alTail(f)
+				} else {
+					return nil
+				}
+			}()
 			callee := alGet(fmap, cname)
 			cp := xavT2AirFnParts(callee)
 			fconv := xavT2AirConv(nth(2, cp))
@@ -1031,6 +1111,18 @@ func xavT2InLoadDst(arch string, ins any, j int64) int64 {
 	}
 }
 
+// Return true when `xs` has at least `n` cons cells (O(n) without walking the entire tail).
+// local
+func xavT2AtLeastP(xs any, n int64) bool {
+	if (n <= 0) {
+		return true
+	} else if (!pairp(xs)) {
+		return nil
+	} else {
+		return xavT2AtLeastP(alTail(xs), alWrap((n - 1)))
+	}
+}
+
 // Validate `(entry-copy START END (J AIR-VID MACH-IDX LOC) ...)` against `imap` and bound `slot-m`.
 // Returns `(values ok msg cdef-map)` where `cdef-map` maps `MACH-IDX -> (list (cons dst-reg air-vid) ...)`.
 // local
@@ -1045,21 +1137,25 @@ func xavT2CheckEntry(arch string, fnName string, ec any, mIn int64, liveIn int64
 		s0 := nth(1, ec)
 		e0 := nth(2, ec)
 		rows := alTail(alTail(alTail(ec)))
-		n := alLen(imap)
-		firstCall := xavT2FirstCallIdx(arch, imap, 0, n)
 		if ((mIn == 0) && (!(rows == nil))) {
 			return nil, alCat(fnName, ": non-empty entry-copy for M-IN=0"), map[any]any{}
 		} else if ((liveIn > 0) && (xavListLen(rows) < liveIn)) {
 			return nil, alCat(fnName, ": missing Tier-2 entry-copy row for live incoming parameter"), map[any]any{}
-		} else if ((!(rows == nil)) && ((s0 < 0) || (e0 > n) || (s0 > e0) || (e0 > firstCall))) {
-			return nil, alCat(fnName, ": Tier-2 entry-copy range lies after first call or out of bounds"), map[any]any{}
+		} else if ((mIn == 0) && (rows == nil)) {
+			return true, "OK", map[any]any{}
 		} else {
-			ok, msg, _, cdefs := xavT2CheckEntryRows(arch, fnName, rows, s0, e0, mIn, slotM, imap, map[any]any{}, map[any]any{})
-			if (!alTruthy(ok)) {
-				return nil, msg, cdefs
+			n := alLen(imap)
+			firstCall := func() any { if (rows == nil) { return n }; return xavT2FirstCallIdx(arch, imap, 0, n) }()
+			if ((!(rows == nil)) && ((s0 < 0) || (e0 > n) || (s0 > e0) || (e0 > firstCall))) {
+				return nil, alCat(fnName, ": Tier-2 entry-copy range lies after first call or out of bounds"), map[any]any{}
 			} else {
-				ok2, msg2 := xavT2CheckNoStrayInLoads(arch, fnName, imap, 0, n, s0, e0, mIn)
-				return ok2, msg2, cdefs
+				ok, msg, _, cdefs := xavT2CheckEntryRows(arch, fnName, rows, s0, e0, mIn, slotM, imap, map[any]any{}, map[any]any{})
+				if (!alTruthy(ok)) {
+					return nil, msg, cdefs
+				} else {
+					ok2, msg2 := xavT2CheckNoStrayInLoads(arch, fnName, imap, 0, n, s0, e0, mIn)
+					return ok2, msg2, cdefs
+				}
 			}
 		}
 	}
@@ -2594,7 +2690,7 @@ func xavT2X64NowriteOpP(op any) bool {
 		alTruthy(func() any {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case 0, 3, 5, 6, 7, 8, 9, 10, 13, 17, 18, 20, 21, 22, 28, 39, 41, 43, 45, 46, 47, 48, 49, 50, 51, 59, 60, 71, 75, 91, 96, 98, 105, 107, 115, 122, 128, 136, 142, 144, 150, 151, 178, 186, 188, 190, 191, 211:
+			case 0, 3, 5, 6, 7, 8, 9, 10, 13, 17, 18, 20, 21, 22, 28, 39, 41, 43, 45, 46, 47, 48, 49, 50, 51, 59, 60, 71, 75, 91, 96, 98, 105, 107, 115, 122, 128, 136, 142, 144, 150, 151, 178, 186, 188, 190, 191, 211, 248:
 				return true
 			default:
 				return nil
@@ -4529,10 +4625,9 @@ func xavTier2VerifyBound(arch string, fent []any, imap any, afn any, v2P bool, h
 				acalls := xavT2ScanAirCalls(arch, airBlks, nil, 0, nil)
 				airCallList := nth(0, acalls)
 				expOb := xavT2Bytes(nth(1, acalls))
-				pinfo := xavT2InParamInfo(nth(2, afn), expRows, airBlks, map[any]any{}, map[any]any{}, 0)
-				slotM := nth(0, pinfo)
-				liveIn := nth(2, pinfo)
-				airToks := xavT2BuildAirTokens(nth(2, afn), airBlks)
+				pinfo := func() any { if (expMin == 0) { return nil }; return xavT2InParamInfo(nth(2, afn), expRows, airBlks, map[any]any{}, map[any]any{}, 0) }()
+				slotM := func() any { if (pinfo == nil) { return map[any]any{} }; return nth(0, pinfo) }()
+				liveIn := func() any { if (pinfo == nil) { return 0 }; return nth(2, pinfo) }()
 				if (!(alTruthy(xavT2RepsEqP(sigPreps, airPreps)) &&
 					alTruthy(xavT2RepsEqP(sigRreps, airRreps)) &&
 					alTruthy(xavT2ConvEqP(sigConv, airConv)))) {
@@ -4546,28 +4641,77 @@ func xavTier2VerifyBound(arch string, fent []any, imap any, afn any, v2P bool, h
 				} else if (!(outB == expOb)) {
 					return nil, alCat(fnName, ": tier2-v1 OUT-BYTES disagrees with derived AIR-L Tier-2 calls")
 				} else {
-					ok1, msg1, cdefs := xavT2CheckEntry(arch, fnName, ec, mIn, liveIn, slotM, imap)
+					rawMvP := xavT2ConvHasP(airConv, "raw-mv")
+					needImap := alOr(
+						(mIn > 0),
+						func() any {
+							return alOr(
+								(outB > 0),
+								func() any {
+									return alOr(
+										pairp(airCallList),
+										func() any {
+											return alOr(
+												rawMvP,
+												func() any {
+													return alOr(
+														(pairp(cs) && pairp(alTail(cs))),
+														func() any {
+															return alAnd(pairp(ec), func() any { return xavT2AtLeastP(ec, 4) })
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+					imap1 := func() any {
+						if (!alTruthy(needImap)) {
+							return []any{}
+						} else if vecp(imap) {
+							return imap
+						} else {
+							ins := func() any { if (pairp(fent) && (flen >= 5)) { return nth(4, fent) }; return nil }()
+							if pairp(ins) {
+								return xavT2ListToVec(ins)
+							} else {
+								return []any{}
+							}
+						}
+					}()
+					ok1, msg1, cdefs := xavT2CheckEntry(arch, fnName, ec, mIn, liveIn, slotM, imap1)
 					if (!alTruthy(ok1)) {
 						return nil, msg1
 					} else {
-						wantS := func() any { if (pairp(cs) && alEqual(xavAirId(alHead(cs)), "calls")) { return xavT2CollectStoreIdxs(alTail(cs), map[any]any{}) }; return map[any]any{} }()
-						rmap := xavT2RodataMap(nth(6, fent))
-						proSp := func() any { if (alLen(wantS) == 0) { return nil }; return xavT2ProveFrameSp(arch, imap, 0, alLen(imap), nil, nil, true, nil) }()
-						tmap0 := xavT2SeedEntryTokens(
-							arch,
-							nth(2, afn),
-							expRows,
-							alPut(alPut(map[any]any{}, "hclean", "1"), "f64clean", "1"),
-						)
-						okS, msgS, snaps := func() any { if (alLen(wantS) == 0) { return alValues(true, "OK", map[any]any{}) }; return xavT2RunTokensCfg(arch, fnName, fent, imap, cdefs, rmap, proSp, lblToAir, wantS, tmap0) }()
+						wantS := func() any { if (pairp(cs) && pairp(alTail(cs)) && alEqual(xavAirId(alHead(cs)), "calls")) { return xavT2CollectStoreIdxs(alTail(cs), map[any]any{}) }; return map[any]any{} }()
+						hasWs := (alLen(wantS) > 0)
+						rmap := func() any { if alTruthy(hasWs) { return xavT2RodataMap(nth(6, fent)) }; return map[any]any{} }()
+						proSp := func() any { if (!alTruthy(hasWs)) { return nil }; return xavT2ProveFrameSp(arch, imap1, 0, alLen(imap1), nil, nil, true, nil) }()
+						tmap0 := func() any {
+							if (!alTruthy(hasWs)) {
+								return map[any]any{}
+							} else {
+								return xavT2SeedEntryTokens(
+									arch,
+									nth(2, afn),
+									expRows,
+									alPut(alPut(map[any]any{}, "hclean", "1"), "f64clean", "1"),
+								)
+							}
+						}()
+						okS, msgS, snaps := func() any { if (!alTruthy(hasWs)) { return alValues(true, "OK", map[any]any{}) }; return xavT2RunTokensCfg(arch, fnName, fent, imap1, cdefs, rmap, proSp, lblToAir, wantS, tmap0) }()
 						if (!alTruthy(okS)) {
 							return nil, msgS
 						} else {
-							ok2, msg2 := xavT2CheckCalls(arch, fnName, cs, airCallList, outB, totBytes, imap, airToks, snaps)
+							airToks := func() any { if pairp(airCallList) { return xavT2BuildAirTokens(nth(2, afn), airBlks) }; return map[any]any{} }()
+							ok2, msg2 := xavT2CheckCalls(arch, fnName, cs, airCallList, outB, totBytes, imap1, airToks, snaps)
 							if (!alTruthy(ok2)) {
 								return nil, msg2
-							} else if alTruthy(xavT2ConvHasP(airConv, "raw-mv")) {
-								return xavT2CheckRawMvNoTc(arch, fnName, imap, 0, alLen(imap))
+							} else if alTruthy(rawMvP) {
+								return xavT2CheckRawMvNoTc(arch, fnName, imap1, 0, alLen(imap1))
 							} else {
 								return true, "OK"
 							}
@@ -4603,19 +4747,20 @@ func xavA64Tier2Check(fent []any, imap any, cfg any, lmod any) (bool, string) {
 	}
 }
 
-// Fill vector `v` from index `i` with elements of list `xs`.
+// Fill mutable `!vec` `v` from index `i` with elements of list `xs` in O(N) in place.
 // local
-func xavT2FillVec(xs any, v any, i int64) any {
+// !unique: v: (!vec any)
+func xavT2FillVec(xs any, v []any, i int64) []any {
 	if (!pairp(xs)) {
 		return v
 	} else {
-		return xavT2FillVec(alTail(xs), vecSet(v, i, alHead(xs)), alWrap((i + 1)))
+		return xavT2FillVec(alTail(xs), alPut(v, i, alHead(xs)), alWrap((i + 1)))
 	}
 }
 
-// Convert proper list `xs` into a vector of the same elements.
+// Convert proper list `xs` into a vector of the same elements in O(N).
 // local
-func xavT2ListToVec(xs any) any {
+func xavT2ListToVec(xs any) []any {
 	n := xavListLen(xs)
 	if (n <= 0) {
 		return []any{}
@@ -5235,8 +5380,6 @@ func xavTier2VerifyLoop(arch string, fents any, posAfns any, fmap any, seenAfns 
 		fe := alHead(fents)
 		posAfn := func() any { if pairp(posAfns) { return alHead(posAfns) }; return nil }()
 		fnName := func() any { if (pairp(fe) && stringp(nth(0, fe))) { return nth(0, fe) }; return "?" }()
-		insts := func() any { if (pairp(fe) && (xavListLen(fe) >= 5)) { return nth(4, fe) }; return nil }()
-		imap := func() any { if pairp(insts) { return xavT2ListToVec(insts) }; return []any{} }()
 		okB, msgB, afn := xavT2BindOneAirFn(fe, fnName, fmap, posAfn, hasLmod)
 		if (!alTruthy(okB)) {
 			return nil, msgB
@@ -5245,7 +5388,7 @@ func xavTier2VerifyLoop(arch string, fents any, posAfns any, fmap any, seenAfns 
 			if (stringp(anm) && alHas(seenAfns, anm)) {
 				return nil, alCat(fnName, ": AIR-L function '", anm, "' already bound to MIR entry '", alGet(seenAfns, anm), "'")
 			} else {
-				ok, msg := xavTier2VerifyBound(arch, fe, imap, afn, v2P, hasLmod, lblToAir)
+				ok, msg := xavTier2VerifyBound(arch, fe, nil, afn, v2P, hasLmod, lblToAir)
 				if (!alTruthy(ok)) {
 					return nil, msg
 				} else {

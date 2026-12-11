@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 185 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 188 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,7 +28,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -53,8 +53,8 @@ def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings pa
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -1678,10 +1678,10 @@ def xaire_reg_insts_types(insts: XaaeAnyVec, i: int, n: int, valtypes: XaaeStrMa
         ins = al_vec_ref(insts, i)
         return xaire_reg_insts_types(insts, al_wrap((i + 1)), n, xaire_reg_dsts_types(nth(1, ins), nth(2, ins), nth(3, ins), valtypes))
 
-# Parses all basic blocks of a function into a block map, tracking the entry block name and accumulated `valtypes`.
-def xaire_parse_blocks_loop(bforms: XaaeAnyList, blk_map: XaaeStrMap, first_blk: Any, valtypes: XaaeStrMap) -> XaaeParseRes:
+# Parses all basic blocks of a function into a block list, tracking the entry block name and accumulated `valtypes`.
+def xaire_parse_blocks_loop(bforms: XaaeAnyList, blks_rev: XaaeAnyList, first_blk: Any, valtypes: XaaeStrMap) -> XaaeParseRes:
     if (bforms is None):
-        return xaire_ok([blk_map, first_blk, valtypes])
+        return xaire_ok([reverse(blks_rev), first_blk, valtypes])
     else:
         br1 = xaire_parse_block(head(bforms))
         if al_truthy(xaire_err_p(br1)):
@@ -1693,9 +1693,9 @@ def xaire_parse_blocks_loop(bforms: XaaeAnyList, blk_map: XaaeStrMap, first_blk:
             vt1 = xaire_reg_params_types(nth(2, blk), valtypes)
             insts = nth(3, blk)
             vt2 = xaire_reg_insts_types(insts, 0, al_len(insts), vt1)
-            return xaire_parse_blocks_loop(tail(bforms), map_put(blk_map, bn, blk), fb, vt2)
+            return xaire_parse_blocks_loop(tail(bforms), cons(blk, blks_rev), fb, vt2)
 
-# Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into an executable `fn` record.
+# Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into a compiled `fn` vector.
 def xaire_parse_func(form: Any) -> XaaeParseRes:
     if (not (pairp(form) and al_truthy(xaire_proper_list_p(form)) and (xaire_list_len(form) >= 4))):
         return xaire_err("malformed func")
@@ -1746,7 +1746,7 @@ def xaire_parse_func(form: Any) -> XaaeParseRes:
                     if (bforms is None):
                         return xaire_err("func requires at least one block")
                     else:
-                        br1 = xaire_parse_blocks_loop(bforms, {}, None, xaire_reg_params_types(tail(pr), {}))
+                        br1 = xaire_parse_blocks_loop(bforms, None, None, xaire_reg_params_types(tail(pr), {}))
                         if al_truthy(xaire_err_p(br1)):
                             return br1
                         else:
@@ -1756,10 +1756,15 @@ def xaire_parse_func(form: Any) -> XaaeParseRes:
                                 fname,
                                 tail(pr),
                                 tail(rr),
-                                nth(0, bi),
+                                None,
                                 nth(1, bi),
                                 nth(2, bi),
-                                (tail(head(body0)) if al_truthy(has_attrs) else None)
+                                (tail(head(body0)) if al_truthy(has_attrs) else None),
+                                None,
+                                -1,
+                                nth(0, bi),
+                                None,
+                                None
                             ])
 
 # Checks that a data payload element is an integer byte in 0..255.
@@ -1882,7 +1887,7 @@ def xaire_parse_mod_items(items: XaaeAnyList, data_map: XaaeStrMap, fn_map: Xaae
                     return fr
                 else:
                     fn = tail(fr)
-                    return xaire_parse_mod_items(tail(items), data_map, map_put(fn_map, nth(1, fn), fn), cons(nth(1, fn), fn_order))
+                    return xaire_parse_mod_items(tail(items), data_map, map_put(fn_map, al_at(fn, 1), fn), cons(al_at(fn, 1), fn_order))
             else:
                 return xaire_err(("unknown module item " + (hd if stringp(hd) else "")))
 
@@ -2030,7 +2035,7 @@ def xaire_st_cur_clo(st: XaaeState):
 
 # Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
 # local
-def xaire_st_with_pc(st: XaaeState, fn: XaaeAnyList, blk: XaaeAnyList, pc: int, env: XaaeEnvMap) -> XaaeState:
+def xaire_st_with_pc(st: XaaeState, fn: list[Any], blk: list[Any], pc: int, env: XaaeEnvMap) -> XaaeState:
     return [
         fn,
         blk,
@@ -2100,18 +2105,24 @@ def xaire_req_f64(v: Any, op: str):
     else:
         return (None, [sym("trap"), "type", (op + ": expected f64, got " + xaire_format_val(v))])
 
-# Marks a failed environment lookup without confusing it with a bound AIR nil value.
-# local
-def xaire_missing_operand():
-    return None
-
-# Evaluates a parsed AIR operand using one environment lookup, preserving bound nil and operand traps.
+# Evaluates a parsed AIR operand via dense O(1) register-file indexing, preserving bound nil and operand traps.
 # local
 def xaire_eval_op(op: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap):
     __xar_case_k = head(op)
     if al_equal(__xar_case_k, sym("var")):
-        nm = head(tail(op))
-        v = al_map_get_or(env, nm, xaire_missing_operand)
+        r1 = tail(op)
+        nm = head(r1)
+        v = (
+            (
+                lambda r2:
+                    (
+                        lambda sl:
+                            (al_at(env, sl) if (sl >= 2) else xaire_missing_operand)
+                    )((head(r2) if pairp(r2) else al_map_get_or(al_at(env, 1), nm, -1)))
+            )(tail(r1))
+            if vecp(env)
+            else al_map_get_or(env, nm, xaire_missing_operand)
+        )
         if al_eq(v, xaire_missing_operand):
             return (None, [sym("trap"), "user", ("undefined SSA variable: " + nm)])
         else:
@@ -2186,6 +2197,29 @@ def xaire_op_val_type(op: XaaeAnyList, valtypes: XaaeStrMap):
     else:
         return "val"
 
+# Writes parameter bindings in place into a thawed register-file `!vec` with arity checking.
+# local
+# !unique: regs: (!vec any)
+def xaire_bind_params_mut(params: XaaeAnyList, vals: XaaeAnyList, regs: list[Any], ctx: str):
+    if ((params is None) and (vals is None)):
+        return (True, regs)
+    elif ((params is None) or (vals is None)):
+        return (None, [sym("trap"), "arity", (ctx + ": parameter arity mismatch")])
+    else:
+        p = head(params)
+        sl = nth(3, p)
+        return xaire_bind_params_mut(tail(params), tail(vals), (map_put(regs, sl, head(vals)) if (sl >= 2) else regs), ctx)
+
+# Writes parameter bindings into a string-keyed environment map in O(arity) with zero vector copies.
+# local
+def xaire_bind_params_map(params: XaaeAnyList, vals: XaaeAnyList, env: dict[Any, Any], ctx: str):
+    if ((params is None) and (vals is None)):
+        return (True, env)
+    elif ((params is None) or (vals is None)):
+        return (None, [sym("trap"), "arity", (ctx + ": parameter arity mismatch")])
+    else:
+        return xaire_bind_params_map(tail(params), tail(vals), map_put(env, head(head(params)), head(vals)), ctx)
+
 # Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings.
 # local
 def xaire_bind_params_env(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, ctx: str):
@@ -2193,8 +2227,10 @@ def xaire_bind_params_env(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMa
         return (True, env)
     elif ((params is None) or (vals is None)):
         return (None, [sym("trap"), "arity", (ctx + ": parameter arity mismatch")])
+    elif vecp(env):
+        return xaire_bind_params_mut(params, vals, xaire_thaw_regs(env), ctx)
     else:
-        return xaire_bind_params_env(tail(params), tail(vals), map_put(env, nth(0, head(params)), head(vals)), ctx)
+        return xaire_bind_params_map(params, vals, env, ctx)
 
 # Runs `--check-facts` assertions on every parameter after the full parameter environment has been bound.
 def xaire_check_params_facts(params: XaaeAnyList, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):
@@ -2207,7 +2243,8 @@ def xaire_check_params_facts(params: XaaeAnyList, env: XaaeEnvMap, dead_gens: Xa
         if (facts is None):
             return xaire_check_params_facts(tail(params), env, dead_gens, mem, ctx)
         else:
-            ok, err = xaire_check_facts_list(env.get(nm), facts, env, dead_gens, mem, (ctx + " param " + nm))
+            pv = (al_at(env, nth(3, p)) if vecp(env) else al_map_get_or(env, nm, xaire_missing_operand))
+            ok, err = xaire_check_facts_list(pv, facts, env, dead_gens, mem, (ctx + " param " + nm))
             if (ok is None):
                 return (None, err)
             else:
@@ -2227,6 +2264,28 @@ def xaire_bind_params_loop(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvM
         else:
             return (True, nenv)
 
+# Writes multi-destination bindings into a thawed register-file `!vec` in place.
+# local
+# !unique: regs: (!vec any)
+def xaire_bind_dsts_mut(dsts: XaaeAnyList, vals: XaaeAnyList, regs: list[Any], ctx: str):
+    if (dsts is None):
+        return (True, regs)
+    elif (vals is None):
+        return (None, [sym("trap"), "arity", (ctx + ": missing return value")])
+    else:
+        sl = nth(2, head(dsts))
+        return xaire_bind_dsts_mut(tail(dsts), tail(vals), (map_put(regs, sl, head(vals)) if (sl >= 2) else regs), ctx)
+
+# Writes multi-destination bindings into a string-keyed environment map in O(k).
+# local
+def xaire_bind_dsts_map(dsts: XaaeAnyList, vals: XaaeAnyList, env: dict[Any, Any], ctx: str):
+    if (dsts is None):
+        return (True, env)
+    elif (vals is None):
+        return (None, [sym("trap"), "arity", (ctx + ": missing return value")])
+    else:
+        return xaire_bind_dsts_map(tail(dsts), tail(vals), map_put(env, head(head(dsts)), head(vals)), ctx)
+
 # Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only.
 # local
 def xaire_bind_dsts_loop(dsts: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, facts: XaaeAnyList, chk_facts: bool, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):
@@ -2234,40 +2293,58 @@ def xaire_bind_dsts_loop(dsts: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, 
         return (True, env)
     elif (vals is None):
         return (None, [sym("trap"), "arity", (ctx + ": missing return value")])
-    else:
+    elif (tail(dsts) is None):
         d = head(dsts)
         nm = head(d)
         v = head(vals)
-        env1 = map_put(env, nm, v)
-        rest = tail(dsts)
+        env1 = (
+            (lambda sl: (vec_set(env, sl, v) if (sl >= 2) else env))(nth(2, d))
+            if vecp(env)
+            else map_put(env, nm, v)
+        )
         if (al_truthy(chk_facts) and (not (facts is None))):
             ok, err = xaire_check_facts_list(v, facts, env1, dead_gens, mem, (ctx + " dst " + nm))
             if (ok is None):
                 return (None, err)
-            elif (rest is None):
-                return (True, env1)
             else:
-                return xaire_bind_dsts_loop(rest, tail(vals), env1, None, chk_facts, dead_gens, mem, ctx)
-        elif (rest is None):
-            return (True, env1)
+                return (True, env1)
         else:
-            return xaire_bind_dsts_loop(rest, tail(vals), env1, None, chk_facts, dead_gens, mem, ctx)
+            return (True, env1)
+    else:
+        d0 = head(dsts)
+        nm0 = head(d0)
+        v0 = head(vals)
+        ok1, env1 = (
+    xaire_bind_dsts_mut(dsts, vals, xaire_thaw_regs(env), ctx)
+    if vecp(env)
+    else xaire_bind_dsts_map(dsts, vals, env, ctx)
+)
+        if (ok1 is None):
+            return (None, env1)
+        elif (al_truthy(chk_facts) and (not (facts is None))):
+            ok2, err = xaire_check_facts_list(v0, facts, env1, dead_gens, mem, (ctx + " dst " + nm0))
+            if (ok2 is None):
+                return (None, err)
+            else:
+                return (True, env1)
+        else:
+            return (True, env1)
 
 # Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control.
-def xaire_jump_to_blk(st: XaaeState, fn: XaaeAnyList, bname: str, edge_arg_ops: XaaeAnyList):
-    blk_map = nth(4, fn)
+def xaire_jump_to_blk(st: XaaeState, fn: list[Any], bname: str, edge_arg_ops: XaaeAnyList):
+    blk_map = al_at(fn, 4)
     tblk = blk_map.get(bname)
     if (tblk is None):
         return (None, [sym("trap"), "user", ("unknown block: " + bname)])
     else:
         env = xaire_st_env(st)
-        vt = nth(6, fn)
+        vt = al_at(fn, 6)
         mdata = xaire_st_data(st)
         ok, eargs = xaire_eval_ops(edge_arg_ops, env, mdata, vt)
         if (ok is None):
             return (None, eargs)
         else:
-            ok2, nenv = xaire_bind_params_loop(nth(2, tblk), eargs, env, xaire_st_chkf(st), xaire_st_dgen(st), xaire_st_mem(st), (nth(1, fn) + ":" + bname))
+            ok2, nenv = xaire_bind_params_loop(al_at(tblk, 2), eargs, env, xaire_st_chkf(st), xaire_st_dgen(st), xaire_st_mem(st), (al_at(fn, 1) + ":" + bname))
             if (ok2 is None):
                 return (None, nenv)
             else:
@@ -3384,7 +3461,7 @@ def xaire_rt_map_op(rname: str, vals: XaaeAnyList, dgen: XaaeGenSet, agen: XaaeI
                     return (None, err)
 
 # Builds the map in source order so the last occurrence of each key wins.
-def xaire_rt_map_pairs(xs, m: XaaeEnvMap, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap, astk: XaaeArenaStack):
+def xaire_rt_map_pairs(xs, m: XaaeAnyMap, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap, astk: XaaeArenaStack):
     ok, v = xaire_deref_mem(xs, dgen, mem)
     if (ok is None):
         return (None, v)

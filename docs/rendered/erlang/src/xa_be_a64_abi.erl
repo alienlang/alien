@@ -136,13 +136,15 @@ xa_be_a64_rt_nogc_p(RtName) ->
                     (RtName =:= "rt_b_slice_eq") orelse
                     (RtName =:= "rt_val_to_i64") orelse
                     (RtName =:= "rt_ryu_ent_mv") orelse
-                    (RtName =:= "rt_ryu_format"));
+                    (RtName =:= "rt_ryu_format") orelse
+                    (RtName =:= "rt_err_u8_rng"));
                 14 -> ((RtName =:= "rt_b_functionp") orelse
                     (RtName =:= "rt_b_slice_len") orelse
                     (RtName =:= "rt_b_char_code") orelse
                     (RtName =:= "rt_b_slice_ref") orelse
                     (RtName =:= "rt_arena_enter") orelse
-                    (RtName =:= "rt_big_cmp_abs"));
+                    (RtName =:= "rt_big_cmp_abs") orelse
+                    (RtName =:= "rt_err_i32_rng"));
                 15 -> ((RtName =:= "rt_b_u8_vec_len") orelse
                     (RtName =:= "rt_b_u8_vec_ref") orelse
                     (RtName =:= "rt_b_u8_vec_sum") orelse
@@ -158,7 +160,8 @@ xa_be_a64_rt_nogc_p(RtName) ->
                     (RtName =:= "rt_b_u8_vec_find") orelse
                     (RtName =:= "rt_b_map_get_raw") orelse
                     (RtName =:= "rt_b_map_has_raw") orelse
-                    (RtName =:= "rt_arena_exit_mv"));
+                    (RtName =:= "rt_arena_exit_mv") orelse
+                    (RtName =:= "rt_w1d_hash_seed"));
                 17 -> ((RtName =:= "rt_b_char_code_at") orelse
                     (RtName =:= "rt_b_string_eq_at") orelse
                     (RtName =:= "rt_b_bytes_u32_at") orelse
@@ -172,10 +175,12 @@ xa_be_a64_rt_nogc_p(RtName) ->
                     (RtName =:= "rt_b_f64_vec_dot_u"));
                 19 -> ((RtName =:= "rt_b_recv_stash_put") orelse
                     (RtName =:= "rt_b_shm_ring_close") orelse
-                    (RtName =:= "rt_w1d_vec_writable"));
+                    (RtName =:= "rt_w1d_vec_writable") orelse
+                    (RtName =:= "rt_b_map_get_id_sub"));
                 20 -> ((RtName =:= "rt_map_get_str_range") orelse
                     (RtName =:= "rt_b_map_get_sym_raw") orelse
                     (RtName =:= "rt_b_map_has_sym_raw") orelse
+                    (RtName =:= "rt_b_map_get_str_sub") orelse
                     (RtName =:= "rt_b_bytes_find_byte") orelse
                     (RtName =:= "rt_b_recv_stash_take") orelse
                     (RtName =:= "rt_b_shm_ring_attach") orelse
@@ -355,7 +360,8 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                                         end;
                                         13 -> case ((RtName =:= "rt_b_cli_args") orelse
                                             (RtName =:= "rt_b_make_map") orelse
-                                            (RtName =:= "rt_b_sys_argv")) of
+                                            (RtName =:= "rt_b_sys_argv") orelse
+                                            (RtName =:= "rt_err_u8_rng")) of
                                             true -> 0;
                                             false -> case ((RtName =:= "rt_arena_exit") orelse
                                                 (RtName =:= "rt_b_f32_vecp") orelse
@@ -383,7 +389,9 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                                                 end
                                             end
                                         end;
-                                        14 -> case ((RtName =:= "rt_arena_enter") orelse (RtName =:= "rt_b_read_line")) of
+                                        14 -> case ((RtName =:= "rt_arena_enter") orelse
+                                            (RtName =:= "rt_b_read_line") orelse
+                                            (RtName =:= "rt_err_i32_rng")) of
                                             true -> 0;
                                             false -> case ((RtName =:= "rt_b_bytes_u32") orelse
                                                 (RtName =:= "rt_b_bytes_u64") orelse
@@ -567,7 +575,9 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
             (RtName =:= "rt_b_shm_ring_close") orelse
             (RtName =:= "rt_b_unix_read_line")) of
             true -> 1;
-            false -> case ((RtName =:= "rt_str_range_to_str") orelse (RtName =:= "rt_str_range_to_sym")) of
+            false -> case ((RtName =:= "rt_str_range_to_str") orelse
+                (RtName =:= "rt_str_range_to_sym") orelse
+                (RtName =:= "rt_b_map_get_id_sub")) of
                 true -> 3;
                 false -> case (RtName =:= "rt_jit_invoke_tramp") of
                     true -> 7;
@@ -593,6 +603,7 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
                     true -> 2;
                     false -> case ((RtName =:= "rt_b_bytes_find_byte") orelse
                         (RtName =:= "rt_b_bytes_patch_u32") orelse
+                        (RtName =:= "rt_b_map_get_str_sub") orelse
                         (RtName =:= "rt_ffi_f64_dot_ptr_u") orelse
                         (RtName =:= "rt_sha1_blocks_shani")) of
                         true -> 3;

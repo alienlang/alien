@@ -5316,7 +5316,7 @@ xav_a64_verify_air_file_rt(AirPath, RtTbls) ->
             case (not ((is_tuple(Rf) andalso element(1, Rf) =:= al_vec) andalso (al_at(Rf, 0) =:= ok))) of
                 true -> {values, nil, ("AIR read error in " ++ AirPath ++ ": " ++ al_str(al_at(Rf, 1))), 0, 0, 0};
                 false ->
-                    Pr = al_try(fun() -> parse_lisp(al_at(Rf, 1)) end),
+                    Pr = al_try_parse_lisp(al_at(Rf, 1)),
                     case (not ((is_tuple(Pr) andalso element(1, Pr) =:= al_vec) andalso (al_at(Pr, 0) =:= ok))) of
                         true -> {values, nil, ("AIR parse error in " ++ AirPath ++ ": " ++ al_str(al_at(Pr, 1))), 0, 0, 0};
                         false ->
@@ -5431,6 +5431,9 @@ al_map_get_or(_, _, _) -> erlang:error(badarg).
 al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
     maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
 al_map_fold(_, _, _) -> erlang:error(badarg).
+
+al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);
+al_try_parse_lisp(_) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

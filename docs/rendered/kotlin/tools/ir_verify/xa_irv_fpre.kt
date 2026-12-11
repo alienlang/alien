@@ -1886,16 +1886,17 @@ fun xavFpDecodeOne(s: String, p: Long, end: Long, pc: Long): List<Any?> {
     return xavFpDecPfx(s, p, p, end, pc, null, null, null, null, null)
 }
 
-// Convert a list to a vector in O(N).
+// Convert a list to a vector in O(N) via in-place `!vec` updates.
+// !unique: v: (!vec any)
 private fun xavFpL2vLoop(xs: List<Any?>, v: List<Any?>, i: Long): List<Any?> {
     if (xs == null) {
         return v
     } else {
-        return xavFpL2vLoop(xs.second, vecSet(v, i, xs.first), i + 1L)
+        return xavFpL2vLoop(xs.second, (v + (i to xs.first)), i + 1L)
     }
 }
 
-// Allocate and fill a vector from list `xs`.
+// Allocate and fill a vector from list `xs` in O(N).
 private fun xavFpListToVec(xs: List<Any?>): List<Any?> {
     return xavFpL2vLoop(xs, vecMake(xavListLen(xs), null), 0L)
 }
@@ -2952,7 +2953,7 @@ private fun xavFpAirExplicitTargets(x: Any?, selfLbl: String, ulbl: Map<Any?, An
                 val ref = cadr(x)
                 val raw = if (pairp(ref) && pairp(ref.second)) cadr(ref).toString() else ""
                 val lbl = ulbl.getOrDefault(raw, raw)
-                val inlP = (lbl == "rt_w1d_in_nursery" || lbl == "rt_w1d_vec_writable")
+                val inlP = (lbl == "rt_w1d_in_nursery" || lbl == "rt_w1d_vec_writable" || lbl == "rt_w1d_hash_seed")
                 val selfTailP = ((hd == "tailcall" || hd == "tailcall.rt") && lbl == selfLbl)
                 return xavFpAirExplicitTargets(
                     x.second,

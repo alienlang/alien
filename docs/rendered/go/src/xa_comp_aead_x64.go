@@ -44,6 +44,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1848,8 +1859,15 @@ func xaAeadGcmTailOnto(acc any, nr any, p any) any {
 		subRi(1, 16),
 		jmp(alCat(p, "_bulk1")),
 		label(alCat(p, "_rem")),
+		movRm(8, 4, 272),
+		movRm(0, 8, 104),
 		cmpRi(1, 0),
+		jcc("ne", alCat(p, "_rem_go")),
+		cmpRi(9, 0),
+		jcc("ne", alCat(p, "_payload_done")),
+		cmpRi(0, 0),
 		jcc("e", alCat(p, "_payload_done")),
+		label(alCat(p, "_rem_go")),
 		movdquXm(12, 4, 304),
 		padddXx(11, 12),
 		movdqaXx(0, 11),
@@ -1862,6 +1880,8 @@ func xaAeadGcmTailOnto(acc any, nr any, p any) any {
 		pxorXx(1, 1),
 		movdquMx(4, 288, 1),
 		xorRr(10, 10),
+		cmpRi(1, 0),
+		jcc("e", alCat(p, "_rem_tail")),
 		label(alCat(p, "_rem_lp")),
 		movzxRm8(0, 6, 0),
 		movRr(11, 4),
@@ -1881,6 +1901,25 @@ func xaAeadGcmTailOnto(acc any, nr any, p any) any {
 		addRi(10, 1),
 		cmpRr(10, 1),
 		jcc("b", alCat(p, "_rem_lp")),
+		label(alCat(p, "_rem_tail")),
+		cmpRi(9, 0),
+		jcc("ne", alCat(p, "_rem_gh")),
+		movRm(8, 4, 272),
+		movRm(0, 8, 104),
+		cmpRi(0, 0),
+		jcc("e", alCat(p, "_rem_gh")),
+		andRi(0, 255),
+		movRr(11, 4),
+		addRi(11, 256),
+		addRr(11, 10),
+		movzxRm8(8, 11, 0),
+		xorRr(8, 0),
+		movMr8(2, 0, 8),
+		movRr(11, 4),
+		addRi(11, 288),
+		addRr(11, 10),
+		movMr8(11, 0, 8),
+		label(alCat(p, "_rem_gh")),
 		movdquXm(0, 4, 288),
 	)
 	return xaAeadGhashBlock(a6, 0)
@@ -2103,6 +2142,13 @@ func xaRtAeadGcmOnto(acc any, nr any, name any, p any) any {
 		label(alCat(p, "_payload_done")),
 		movRm(8, 4, 272),
 		movRm(0, 8, 40),
+		cmpRi(9, 0),
+		jcc("ne", alCat(p, "_len_nt")),
+		movRm(10, 8, 104),
+		cmpRi(10, 0),
+		jcc("e", alCat(p, "_len_nt")),
+		addRi(0, 1),
+		label(alCat(p, "_len_nt")),
 		shlRi(0, 3),
 		movMr(4, 256, 0),
 		movRm(0, 8, 24),
@@ -4208,6 +4254,8 @@ func xaRtAeadNeededP(rtNames any) any {
 		(!(xaSbHasP("rt_fbip_secret_slot_aead_seal_into", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_secret_slot_aead_open_into", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_fbip_secret_slot_aead_open_into", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_secret_slot_tls13_seal", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_secret_slot_tls13_open", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_secret_slot_aes128_ecb", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_secret_slot_hmac_into", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_secret_slot_hkdf_expand", rtNames) == nil)) ||

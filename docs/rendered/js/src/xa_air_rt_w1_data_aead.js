@@ -2079,7 +2079,7 @@ function xaAirRtW1dAeadAesBuiltins() {
               [
                 [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", [sym("+"), sym("plen"), 16n]]],
                 [sym("op"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2n], 16n]],
-                [sym("ctx"), sym("ptr"), [sym("alloca"), 104n]]
+                [sym("ctx"), sym("ptr"), [sym("alloca"), 112n]]
               ],
               [
                 sym("store"),
@@ -2117,6 +2117,7 @@ function xaAirRtW1dAeadAesBuiltins() {
               [sym("store"), sym("i64"), sym("ctx"), 80n, sym("nlen")],
               [sym("store"), sym("i64"), sym("ctx"), 88n, 0n],
               [sym("store"), sym("i64"), sym("ctx"), 96n, 0n],
+              [sym("store"), sym("i64"), sym("ctx"), 104n, 0n],
               [
                 sym("if"),
                 [
@@ -2252,7 +2253,7 @@ function xaAirRtW1dAeadAesBuiltins() {
                 [
                   [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("clen")]],
                   [sym("cp"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("ct")], 2n], 16n]],
-                  [sym("ctx"), sym("ptr"), [sym("alloca"), 104n]]
+                  [sym("ctx"), sym("ptr"), [sym("alloca"), 112n]]
                 ],
                 [
                   sym("store"),
@@ -2290,6 +2291,7 @@ function xaAirRtW1dAeadAesBuiltins() {
                 [sym("store"), sym("i64"), sym("ctx"), 80n, sym("nlen")],
                 [sym("store"), sym("i64"), sym("ctx"), 88n, 0n],
                 [sym("store"), sym("i64"), sym("ctx"), 96n, 0n],
+                [sym("store"), sym("i64"), sym("ctx"), 104n, 0n],
                 [
                   sym("if"),
                   [

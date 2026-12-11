@@ -1643,6 +1643,20 @@ func xaTypBuiltinVec3Arg(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         } else {
             return "i64-vec"
         }
+    } else if (argc == 9 && hn == "u8-vec-png-unfilter-row") {
+        if (idx == 2 || idx == 6) {
+            return "u8-vec"
+        } else if idx == 4 {
+            return 0
+        } else {
+            return 1
+        }
+    } else if (argc == 6 && hn == "u8-vec-vp8-lpf") {
+        if idx == 1 {
+            return "u8-vec"
+        } else {
+            return 1
+        }
     } else {
         return nil
     }

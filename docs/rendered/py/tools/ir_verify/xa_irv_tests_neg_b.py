@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 27 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 28 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -10806,6 +10806,46 @@ def xav_air_neg_group_45() -> list[Any]:
         )
     ]
 
+# Fail-closed MIR negative tests for u64 raw-return R1 separation and tagged-val argument provenance.
+# local
+def xav_air_neg_u64_cases():
+    return [
+        xav_amir_neg(
+            "air-mir-neg-u64-unbox-raw-root",
+            "xfn_u64w_674b",
+            1,
+            True,
+            [0, "xfn_u64w_674b"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 1],
+            [12, 4, 8],
+            [142, 5, -16, 7],
+            [9, "rt_w1d_val_to_low_u64"],
+            [3, 5, -16, 0],
+            [9, "rt_b_cons"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-u64-raw-to-val-arg",
+            "xfn_u64w_674c",
+            0,
+            True,
+            [0, "xfn_u64w_674c"],
+            [18, 5],
+            [1, 5, 4],
+            [20, 0],
+            [9, "rt_w1d_val_to_low_u64"],
+            [1, 7, 0],
+            [9, "rt_w1d_val_to_low_u64"],
+            [1, 4, 5],
+            [19, 5],
+            [21]
+        )
+    ]
+
 # Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 def xav_air_negative_tests():
     return xav_amir_cat_segs(
@@ -10870,7 +10910,8 @@ def xav_air_negative_tests():
             xav_air_neg_group_48(),
             xav_air_neg_group_49(),
             xav_air_neg_group_50(),
-            xav_air_neg_group_51()
+            xav_air_neg_group_51(),
+            xav_air_neg_u64_cases()
         ],
         None
     )

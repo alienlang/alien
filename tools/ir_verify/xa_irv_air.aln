@@ -392,7 +392,8 @@
      (values nil nil nil nil nil (cat fn-name ": malformed block list (dotted tail)")))
     (t
      (let ((f (car forms)))
-       (if (not (and (pairp f) (equal (xav-air-id (car f)) "block") (fx>= (xav-list-len f) 3)))
+       (if (not (and (pairp f) (equal (xav-air-id (car f)) "block")
+                     (pairp (cdr f)) (pairp (cddr f))))
          (values nil nil nil nil nil (cat fn-name ": expected (block <name> (<params>...) ...)"))
          (let ((bname (xav-air-id (nth 1 f)))
                (pform (nth 2 f))
@@ -2092,7 +2093,9 @@
 
 ;; Verify a single parsed AIR (func ...) form; `menv` is (vec op-map sig-map builtin-clo-set) for the type-discipline pass.
 (def xav-air-verify-fn-form (fform (fn-eff-map xai-str-set) (menv vec))
-  (if (not (and (pairp fform) (equal (xav-air-id (car fform)) "func") (fx>= (xav-list-len fform) 6)))
+  (if (not (and (pairp fform) (equal (xav-air-id (car fform)) "func")
+                (pairp (cdr fform)) (pairp (cddr fform)) (pairp (cdr (cddr fform)))
+                (pairp (cddr (cddr fform))) (pairp (cdr (cddr (cddr fform))))))
     (values nil "malformed (func ...) form")
     (let ((fn-name (xav-air-id (nth 1 fform)))
           (pform (nth 2 fform))
@@ -2153,15 +2156,17 @@
                                           ((not (null dom-err)) (values nil dom-err))
                                           ((not (null ty-err)) (values nil ty-err))
                                           (t
-                                           (let* ((blk-m (xav-air-index-blks-m blks (map)))
-                                                  (e-defd (xav-air-p1-add-param-ptrs fparams (map)))
-                                                  (in0 (put (map) 0 (list e-defd (map) (map))))
-                                                  (p1-steps (xav-air-p1-step-bound (xav-list-len blks)
-                                                              (xav-air-count-ptr-vals val-ty)))
-                                                  (p1-err (xav-air-p1-wl-loop (list 0) blk-m b2i fn-eff-map in0 fn-name p1-steps)))
-                                             (if (not (null p1-err))
-                                               (values nil p1-err)
-                                               (values t "OK"))))))))))))))))))))))))))
+                                           (let ((nptrs (xav-air-count-ptr-vals val-ty)))
+                                             (if (fx= nptrs 0)
+                                               (values t "OK")
+                                               (let* ((blk-m (xav-air-index-blks-m blks (map)))
+                                                      (e-defd (xav-air-p1-add-param-ptrs fparams (map)))
+                                                      (in0 (put (map) 0 (list e-defd (map) (map))))
+                                                      (p1-steps (xav-air-p1-step-bound (xav-list-len blks) nptrs))
+                                                      (p1-err (xav-air-p1-wl-loop (list 0) blk-m b2i fn-eff-map in0 fn-name p1-steps)))
+                                                 (if (not (null p1-err))
+                                                   (values nil p1-err)
+                                                   (values t "OK"))))))))))))))))))))))))))))
 
 ;; Mark every parameter name in `ps` in a lookup set (used to identify entry function parameters).
 (def xav-air-p1-add-param-ptrs-all ((ps xai-str-pair-list) (m xai-str-set)) -> xai-str-set

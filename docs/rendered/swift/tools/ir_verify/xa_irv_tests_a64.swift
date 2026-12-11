@@ -205,6 +205,24 @@ private func xavA64PosCases() -> [Any] {
                     ["ret"]
                 ]
             )
+        ],
+        [
+            "a64-pos-strict-u64-helpers",
+            true,
+            xavA64Dump(
+                "xfn_a64p9",
+                [
+                    ["lbl", "xfn_a64p9"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["bl", "rt_w1d_val_to_low_u64"],
+                    ["bl", "rt_w1d_u64_to_val"],
+                    ["adr-lbl-add", 0, "rt_clo_u64_add", 4],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            )
         ]
     ]
 }

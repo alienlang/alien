@@ -3671,6 +3671,7 @@ private func xavAirNegExpectedGroup02() -> XaiStrPairList {
         ("air-neg-r26-l1-call-rt-ptr-dst", "f/entry: call.rt cannot define a ptr destination (its result types are unchecked)"),
         ("air-neg-r26-l1-call-clo-ptr-dst", "f/entry: call.clo destination 'p' must be val (got ptr)"),
         ("air-neg-r26-l1-handler-omit-unit", "hnd/entry: handler edge to 'hnd' omits its arguments but the target has non-val parameters"),
+        ("air-neg-t2-str-call-missing-abi", "caller: call to callee missing required (abi ...) clause"),
         ("air-neg-r26-nogc-call-rt", "f/entry: Rule P1 violation: derived ptr 'p' used after safepoint"),
         ("air-neg-r26-nogc-tailcall-rt", "f/entry: Rule P1 violation: live heap ptr 'p' passed to safepointing tailcall.rt"),
         ("air-neg-r26-privileged-module", "air-module declares the privileged attr: alien-ir-verify checks unprivileged modules only"),
@@ -4182,8 +4183,10 @@ private func xavAirNegExpectedGroup06() -> XaiStrPairList {
         ("air-mir-neg-o2r37-l2-quad-undefined-numeric", "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"),
         ("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         ("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        ("air-mir-neg-u64-unbox-raw-root", "xfn_u64w_674b@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+        ("air-mir-neg-u64-raw-to-val-arg", "xfn_u64w_674c@6: raw/unboxed value passed in rdi to rt_w1d_val_to_low_u64"),
         ("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        ("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..244: 182"),
+        ("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..248: 182"),
         ("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         ("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"),
         ("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -4703,9 +4706,8 @@ func xavRunAirNegRtLoop(_ tests: XaiNegCaseList, _ rtTbls: [Any], _ cnt: Int64, 
     }
 }
 
-/// Negative checks that are not a single dump form, each `(name accepted-p msg)`: a file holding a trailing second
-/// dump form, and a handler edge omitting its arguments into a non-val parameter (the CFG arity check on h.catch.enter
-/// targets rejects that first in any whole module, so the type rule behind it is exercised directly).
+/// Negative checks that are not a single dump form, each `(name accepted-p msg)`: a trailing second dump form, a
+/// handler edge omitting its arguments into a non-val parameter, and a string-headed `("call" ...)` missing `(abi ...)`.
 func xavAirExtraNegResults(_ rtTbls: [Any]) -> [Any] {
     let (tok, tmsg, _tm, _ta, _tf) = xavVerifyAirFormsRt(xavAirTrailingFormCase(), rtTbls, "self-test")
     let hmsg = xavAirEdgesTypesErr(
@@ -4715,9 +4717,38 @@ func xavAirExtraNegResults(_ rtTbls: [Any]) -> [Any] {
         [:],
         "hnd/entry: "
     )
+    let strCallMod = [
+        "air-module",
+        "m",
+        [
+            "func",
+            "callee",
+            [["a", "val"]],
+            "->",
+            ["val"],
+            ["attrs", "raw-mv"],
+            ["block", "entry", [["a", "val"]], ["ret", "a"]]
+        ],
+        [
+            "func",
+            "caller",
+            [["a", "val"]],
+            "->",
+            ["val"],
+            [
+                "block",
+                "entry",
+                [["a", "val"]],
+                ["=", ["r", "val"], ["call", ["sym", "callee"], "a"]],
+                ["ret", "r"]
+            ]
+        ]
+    ]
+    let (scok, scmsg) = xavT2CheckAirAbiMod(strCallMod)
     return [
         ["air-neg-r16-trailing-form", tok, tmsg],
-        ["air-neg-r26-l1-handler-omit-unit", hmsg == nil, (hmsg == nil ? "" : hmsg)]
+        ["air-neg-r26-l1-handler-omit-unit", hmsg == nil, (hmsg == nil ? "" : hmsg)],
+        ["air-neg-t2-str-call-missing-abi", scok, scmsg]
     ]
 }
 
@@ -5079,6 +5110,12 @@ func xavStRunOneRaw(_ job: Any?, _ comp: String, _ td: String, _ rtTbls: [Any], 
                 }
             }
         }
+    } else if kind == "ct-leaf" {
+        let cl = xclSelftest()
+        return [cl.0, cl.1]
+    } else if kind == "fpre-dec" {
+        let fe = xavFpreDecoderUnitTests()
+        return [fe == "", fe]
     } else {
         return [nil, "unknown self-test job kind: " + String(kind)]
     }
@@ -5946,13 +5983,16 @@ func xavRunSelfTest(_ comp: String, _ td: String, _ verbose: Any?, _ jobs: Int64
     let tfLp = xavWriteTailfallReg(td)
     let gqlLp = xavWriteGqlReg(comp, td)
     let allJobs = [
+        ["air-o2", "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"],
         ["neg-air", "neg:air"],
         ["a64", "a64"],
         ["sip", "sip"],
-        ["m4b-o2", "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"],
-        ["native-typing", "native-typing"],
         ["air", "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil],
         ["air", "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true],
+        ["m4b-o2", "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"],
+        ["native-typing", "native-typing"],
+        ["ct-leaf", "ct-leaf"],
+        ["fpre-dec", "fpre-dec"],
         ["air", "air:reg_gql:air", gqlLp, "reg_gql_air", nil],
         ["air", "air:reg_gql:m4b", gqlLp, "reg_gql_m4b", true],
         ["enc", "enc"],
@@ -5982,7 +6022,6 @@ func xavRunSelfTest(_ comp: String, _ td: String, _ verbose: Any?, _ jobs: Int64
             "multicore_actors_air_o2"
         ],
         ["air-o2", "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"],
-        ["air-o2", "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"],
         ["air", "air:reg_n22:air", n22Lp, "reg_n22_air", nil],
         ["air", "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true],
         ["air-o2", "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"],
@@ -6067,11 +6106,12 @@ func xavRunSelfTest(_ comp: String, _ td: String, _ verbose: Any?, _ jobs: Int64
                                 if pairp(ra64[3]) {
                                     xavPrintLines(ra64[3])
                                 }
-                                let cl = xclSelftest()
+                                let cl = rmap["ct-leaf", default: [nil, "missing worker result"]]
+                                let fp = rmap["fpre-dec", default: [nil, "missing worker result"]]
                                 if ra64[0] == nil {
                                     return (nil, "AArch64 MIR verification failed: " + String(ra64[4]))
-                                } else if cl.0 == nil {
-                                    return (nil, "CT leaf auditor unit failed: " + cl.1)
+                                } else if cl[0] == nil {
+                                    return (nil, "CT leaf auditor unit failed: " + String(cl[1]))
                                 } else if !((rmap["m4b-o2", default: [nil, "missing worker result"]])[0] != nil) {
                                     return (nil, "Shaken -O2 self-test: " + (rmap["m4b-o2", default: [nil, "missing worker result"]])[1])
                                 } else if !((rmap["native-typing", default: [nil, "missing worker result"]])[0] != nil) {
@@ -6080,13 +6120,13 @@ func xavRunSelfTest(_ comp: String, _ td: String, _ verbose: Any?, _ jobs: Int64
                                     return (nil, "ELF/MIR binding self-test: missing worker result")
                                 } else if !(rmap["sip"][0] != nil) {
                                     return (nil, "ELF/MIR binding self-test: " + rmap["sip"][1])
-                                } else if !(xavFpreDecoderUnitTests() == "") {
-                                    return (nil, "fpre decoder hardening unit failed: " + xavFpreDecoderUnitTests())
+                                } else if fp[0] == nil {
+                                    return (nil, "fpre decoder hardening unit failed: " + String(fp[1]))
                                 } else {
                                     return xavStGcdSummary(
                                         rmap["gcd"],
                                         rmap["sh"],
-                                        "targets=5x2+6xO2 air_fns=" + String(af) + " mir_fns=" + String(mf) + " mir_insts=" + String(mi) + " neg_rejected=" + String(rnAir[1]) + "/" + String(rnAir[2]) + " a64_neg=" + String(ra64[1]) + " " + String(ra64[4]) + " ct_leaf_units=" + cl.1,
+                                        "targets=5x2+6xO2 air_fns=" + String(af) + " mir_fns=" + String(mf) + " mir_insts=" + String(mi) + " neg_rejected=" + String(rnAir[1]) + "/" + String(rnAir[2]) + " a64_neg=" + String(ra64[1]) + " " + String(ra64[4]) + " ct_leaf_units=" + cl[1],
                                         renc[1] + " elf_mir_binding=OK"
                                     )
                                 }

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 217 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -11,16 +11,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -42,7 +40,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
@@ -525,12 +524,18 @@ export function xaAirOptLicmSumOp(op: unknown, sum_2: unknown): unknown {
   }
 }
 
-/** Folds every instruction of one block into a loop summary. */
+/** Folds every instruction of one block into a loop summary (`rt_w1d_hash_seed` is an inline pure read). */
 export function xaAirOptLicmSumInsts(insts: unknown, i: bigint, n: bigint, sum_2: unknown): unknown {
   if ((i >= n)) {
     return sum_2;
   } else {
-    return xaAirOptLicmSumInsts(insts, al_wrap((i + 1n)), n, xaAirOptLicmSumOp(xaAirOptLicmOpstr(xaAirInstOp(al_vec_ref(insts, i))), sum_2));
+    const ins = al_vec_ref(insts, i);
+    const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
+    return xaAirOptLicmSumInsts(insts, al_wrap((i + 1n)), n, (
+      (al_equal(op, "call.rt") && al_equal(xaAirVCalleeName(xaAirInstArgs(ins)), "rt_w1d_hash_seed"))
+        ? sum_2
+        : xaAirOptLicmSumOp(op, sum_2)
+    ));
   }
 }
 
@@ -616,9 +621,9 @@ export function xaAirOptLicmAllSameP(argLists: unknown, k: bigint, x: unknown): 
 
 /**
  * Maps each header parameter that every latch passes back unchanged to its preheader value: the variable on every
- * preheader edge (same type, facts covering the parameter's facts), or the parameter itself for a new entry preheader.
+ * preheader edge (same type, facts holding at `pre`), or the parameter itself for a new entry preheader.
  */
-export function xaAirOptLicmInvParams(params: unknown, k: bigint, latchArgs: unknown, preArgs: unknown, entryP: unknown, valtbl: unknown, ps: unknown): unknown {
+export function xaAirOptLicmInvParams(params: unknown, k: bigint, latchArgs: unknown, preArgs: unknown, entryP: unknown, pre: unknown, blocks: unknown, blkidx: unknown, predsM: unknown, idom: unknown, valtbl: unknown, ps: unknown): unknown {
   if ((params === null)) {
     return ps;
   } else {
@@ -637,7 +642,7 @@ export function xaAirOptLicmInvParams(params: unknown, k: bigint, latchArgs: unk
                   al_truthy(xaAirOptLicmAllSameP(preArgs, k, x))
                     ? (
                       al_equal(xaAirOptLicmTypeOf(nth(1n, x), valtbl), nth(1n, p))
-                        ? xaAirOptLicmFactsSubP(nth(2n, p), xaAirOptLicmFactsOf(nth(1n, x), valtbl))
+                        ? xaAirOptLicmFactsAtPreP(nth(2n, p), nth(1n, x), pre, blocks, blkidx, predsM, idom, valtbl)
                         : null
                     )
                     : null
@@ -647,7 +652,7 @@ export function xaAirOptLicmInvParams(params: unknown, k: bigint, latchArgs: unk
         )
         : null
     );
-    return xaAirOptLicmInvParams(tail(params), al_wrap((k + 1n)), latchArgs, preArgs, entryP, valtbl, (al_truthy(ok) ? mapPut(ps, pn, x) : ps));
+    return xaAirOptLicmInvParams(tail(params), al_wrap((k + 1n)), latchArgs, preArgs, entryP, pre, blocks, blkidx, predsM, idom, valtbl, (al_truthy(ok) ? mapPut(ps, pn, x) : ps));
   }
 }
 
@@ -882,6 +887,13 @@ export function xaAirOptLicmCand(ins: unknown, cx: unknown, sel: unknown, prefix
 export function xaAirOptLicmCandOp(ins: unknown, dsts: unknown, dty: unknown, op: unknown, cx: unknown, sel: unknown, prefixOk: unknown): unknown {
   const cls = xaAirOptLicmOpClass(op);
   const args = xaAirInstArgs(ins);
+  const hsP = (
+    al_equal(op, "call.rt") &&
+    (
+      al_equal(dty, "i64") &&
+      (al_bool((xaListLen(args) === 1n)) && al_equal(xaAirVCalleeName(args), "rt_w1d_hash_seed"))
+    )
+  );
   const sbP = (
     (!(al_truthy(al_vec_ref(cx, 5n))))
       ? (al_eq(cls, sym("tc-load")) ? xaAirOptLicmSandboxTcP(op, args) : null)
@@ -896,8 +908,9 @@ export function xaAirOptLicmCandOp(ins: unknown, dsts: unknown, dty: unknown, op
       )
       : null
   );
-  if (((cls === null) ||
-    ((!al_truthy(sbP)) &&
+  if ((((cls === null) && (!al_truthy(hsP))) ||
+    ((!al_truthy(hsP)) &&
+      (!al_truthy(sbP)) &&
       (!al_truthy(vlP)) &&
       (!(al_truthy(xaAirOptLicmClassOkP(cls, args, dty, cx, prefixOk))))) ||
     (!(al_truthy(xaAirOptLicmFactsOkP(xaAirInstFacts(ins), cx, sel)))))) {
@@ -906,9 +919,12 @@ export function xaAirOptLicmCandOp(ins: unknown, dsts: unknown, dty: unknown, op
     const nargs = xaAirOptLicmMapArgs(args, cx, sel, null);
     if (al_eq(nargs, sym("no"))) {
       return null;
-    } else if ((al_truthy(vlP) && (!(al_truthy(xaAirOptLicmVecLenArgsP(nargs, al_vec_ref(cx, 3n))))))) {
+    } else if ((al_truthy(vlP) &&
+      (!(al_truthy(xaAirOptLicmVecLenArgsP(nargs, al_vec_ref(cx, 3n))))) &&
+      (!(al_vec_ref(cx, 2n)).has(nth(1n, nth(1n, args)))))) {
       return null;
-    } else if (((!al_truthy(sbP)) &&
+    } else if (((!al_truthy(hsP)) &&
+      (!al_truthy(sbP)) &&
       (!al_truthy(vlP)) &&
       al_truthy(al_vec_ref(cx, 5n)) &&
       (!(al_equal(dty, "val"))) &&
@@ -1116,11 +1132,13 @@ export function xaAirOptLicmVecAppend(v: unknown, i: bigint, n: bigint, tail_2: 
   }
 }
 
-/**
- * Loop analysis for header `h`: `(body bids pre ps sp mem call hot-call)` with pre = preheader id, 'entry or nil
- * (not transformable, including loops with a region barrier).
- */
+/** Loop analysis for header `h` (9-arg wrapper without dominator-guard fact recovery). */
 export function xaAirOptLicmLoopInfo(h: unknown, hm: unknown, predsM: unknown, rn: unknown, rpo: unknown, bm: unknown, blocks: unknown, blkidx: unknown, valtbl: unknown): unknown {
+  return xaAirOptLicmLoopInfoDom(h, hm, predsM, rn, rpo, null, bm, blocks, blkidx, valtbl);
+}
+
+/** Loop analysis for header `h` with dominator tree `idom`: `(body bids pre ps sp mem call hot-call)`. */
+export function xaAirOptLicmLoopInfoDom(h: unknown, hm: unknown, predsM: unknown, rn: unknown, rpo: unknown, idom: unknown, bm: unknown, blocks: unknown, blkidx: unknown, valtbl: unknown): unknown {
   const body = xaAirOptLicmBodyWl((hm.get(h) ?? null), mapPut(new Map(), h, true), predsM, rn);
   const bids = xaAirOptLicmBodyOrder(rpo, body, null);
   const outs = xaAirOptLicmOutsidePreds((predsM.get(h) ?? null), body, null);
@@ -1134,7 +1152,7 @@ export function xaAirOptLicmLoopInfo(h: unknown, hm: unknown, predsM: unknown, r
   const ps = (
     ((pre === null) || al_truthy(nth(2n, sum_2)))
       ? new Map()
-      : xaAirOptLicmInvParams(xaAirBlkParams(hblk), 0n, latchArgs, preArgs, entryP, valtbl, new Map())
+      : xaAirOptLicmInvParams(xaAirBlkParams(hblk), 0n, latchArgs, preArgs, entryP, pre, blocks, blkidx, predsM, idom, valtbl, new Map())
   );
   return [
     body,
@@ -1225,10 +1243,10 @@ function xaAirOptLicmAppendPre(pv: unknown, blk: unknown, kept: unknown): unknow
 }
 
 /** Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state. */
-export function xaAirOptLicmOne(h: unknown, hm: unknown, predsM: unknown, rn: unknown, rpo: unknown, blocks: unknown, blkidx: unknown, valtbl: unknown, gs: unknown): unknown {
+export function xaAirOptLicmOne(h: unknown, hm: unknown, predsM: unknown, rn: unknown, rpo: unknown, idom: unknown, blocks: unknown, blkidx: unknown, valtbl: unknown, gs: unknown): unknown {
   const bm = al_vec_ref(gs, 0n);
   const dm = al_vec_ref(gs, 1n);
-  const li = xaAirOptLicmLoopInfo(h, hm, predsM, rn, rpo, bm, blocks, blkidx, valtbl);
+  const li = xaAirOptLicmLoopInfoDom(h, hm, predsM, rn, rpo, idom, bm, blocks, blkidx, valtbl);
   const pre = nth(2n, li);
   if ((pre === null)) {
     return gs;
@@ -1307,11 +1325,11 @@ export function xaAirOptLicmCommit(pre: unknown, bids: unknown, dd: unknown, opt
 }
 
 /** Runs xa-air-opt-licm-one over the headers (inner loops first, the entry loop last). */
-export function xaAirOptLicmLoops(hdrs: unknown, hm: unknown, predsM: unknown, rn: unknown, rpo: unknown, blocks: unknown, blkidx: unknown, valtbl: unknown, gs: unknown): unknown {
+export function xaAirOptLicmLoops(hdrs: unknown, hm: unknown, predsM: unknown, rn: unknown, rpo: unknown, idom: unknown, blocks: unknown, blkidx: unknown, valtbl: unknown, gs: unknown): unknown {
   if ((hdrs === null)) {
     return gs;
   } else {
-    return xaAirOptLicmLoops(tail(hdrs), hm, predsM, rn, rpo, blocks, blkidx, valtbl, xaAirOptLicmOne(head(hdrs), hm, predsM, rn, rpo, blocks, blkidx, valtbl, gs));
+    return xaAirOptLicmLoops(tail(hdrs), hm, predsM, rn, rpo, idom, blocks, blkidx, valtbl, xaAirOptLicmOne(head(hdrs), hm, predsM, rn, rpo, idom, blocks, blkidx, valtbl, gs));
   }
 }
 
@@ -1419,7 +1437,7 @@ export function xaAirOptLicmRun(fn: unknown, blocks: unknown, blkidx: unknown, v
     return fn;
   } else {
     const rn = xaAirOptBuildRpoNum(rpo, 0n, new Map());
-    const gs = xaAirOptLicmLoops(xaAirOptLicmHeaders(rpo, hm, null), hm, predsM, rn, rpo, blocks, blkidx, valtbl, [xaAirOptLicmBmInit(blocks, 0n, nb, new Map()), new Map(), null, 0n, new Map()]);
+    const gs = xaAirOptLicmLoops(xaAirOptLicmHeaders(rpo, hm, null), hm, predsM, rn, rpo, idom, blocks, blkidx, valtbl, [xaAirOptLicmBmInit(blocks, 0n, nb, new Map()), new Map(), null, 0n, new Map()]);
     if ((al_vec_ref(gs, 3n) === 0n)) {
       return fn;
     } else {

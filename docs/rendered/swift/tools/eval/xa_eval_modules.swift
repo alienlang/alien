@@ -4098,7 +4098,7 @@ func xaePrescanCollectLoop(_ forms: Any?, _ smap: Any?, _ sdSeen: Any?, _ alSeen
                     } else if (sdSeen.index(forKey: nm) != nil) {
                         return xaeRaise("Type error: duplicate type definition " + nm)
                     } else {
-                        let sm1 = ((smap.merging([sym("__typ_decl:" + nm): ar]) { _, new in new }).merging([sym("__typ_params:" + nm): tps]) { _, new in new }).merging([sym("__typ_alias:" + nm): [tps, rhs]]) { _, new in new }
+                        let sm1 = (((smap.merging(["__xae_has_alias": true]) { _, new in new }).merging([sym("__typ_decl:" + nm): ar]) { _, new in new }).merging([sym("__typ_params:" + nm): tps]) { _, new in new }).merging([sym("__typ_alias:" + nm): [tps, rhs]]) { _, new in new }
                         return xaePrescanCollectLoop(
                             forms.1,
                             sm1,

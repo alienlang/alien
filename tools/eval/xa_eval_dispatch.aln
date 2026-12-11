@@ -337,7 +337,7 @@
     (sys-argv (values (xae-b-sys-argv arg-vals genv) genv))
     (sys-time-ns (values (xae-b-sys-time-ns arg-vals genv) genv))
     (sys-wall-seconds (values (xae-b-sys-wall-seconds arg-vals genv) genv))
-    (xa-jit-call (values (xae-b-xa-jit-call arg-vals genv) genv))
+    (xa-jit-call (values (xae-b-xa-jit-call arg-vals genv) (if (eq (at genv 17) 'plain-maps) (put genv 17 nil) genv)))
     (pmap (xae-b-pmap arg-vals genv))
     (xa-try (bind (v ng) (xae-b-xa-try arg-vals genv) (values v (xae-genv-with-caps ng (xae-genv-caps genv)))))
     (pmap-vec (xae-b-pmap-vec arg-vals genv))
@@ -382,6 +382,35 @@
       (xae-reg-builtins (put m sym (xae-make-builtin sym)) (cdr specs)))))
 
 ;; Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
+;; Populates a symbol-to-integer dispatch table from a static alternating `#(sym code ...)` vector.
+(def- xae-put-sym-codes ((v vec) (i i64) (n i64) (m (map sym i64))) -> (map sym i64)
+  (if (fx>= i n)
+    m
+    (xae-put-sym-codes v (fx+ i 2) n (put m (at v i) (at v (fx+ i 1))))))
+
+;; Builds the O(1) symbol-to-opcode map stored in `genv` slot 19 for `xae-eval-special-d`.
+(def- xae-make-special-map () -> (map sym i64)
+  (let ((v '#(byte 1 mod 2 * 3 < 4 > 5 <= 6 >= 7 cadr 8 cddr 9 nth 10
+              numberp 11 symbolp 12 pairp 13 stringp 14 equal 15 map-get 16 get 16
+              map-put 17 fx* 18 list 19 null 20 not 20 eq 21 funcall 22 apply 23
+              f64+ 24 f64- 25 fx> 26 fx<= 27 fx>= 28 quote 29 ffi-callback 30
+              par-let 31 values 32 mv-let 33 bind 33 progn 34 with-arena 35
+              and 36 or 37 cond 38 case 39 lambda 40 let* 41 future 42
+              quasiquote 43 unquote 44 unquote-splicing 45 ->> 46
+              defvar 47 setq 47 while 47 catch-return 48 return-val 49 export 50
+              defun 51 defun-local 51 def 51 def- 51 extern-c 51 export-c 51
+              defstruct 51 struct 51 data 51 trait 51 impl 51
+              pack-dyn 52 __xae_b_tcon_chk 53 __xae_b_ref_all 54 __xae_b_nt_ok_p 55
+              newtype 56 match 57 recv-match 58 if-some 59 when-some 59
+              if-match 60 when-match 60 module 61 import 62 __xa_vec_lit 63
+              __xae_b_vec 64 __xae_b_vecp 64 __xae_b_vec-len 64 __xae_b_vec-ref 64
+              __xae_b_vec-set 64 __xae_b_plain-vec-p 64 __xae_b_raw-f64-struct-p 64
+              __xae_b_raw-i64-struct-p 64 __xae_b_eq 64 __xae_b_fx= 64 __xae_b_fx>= 64
+              __xae_b_fx< 64 __xae_b_fx- 64 __xae_b_fx+ 64 __xae_b_>= 64 __xae_b_< 64
+              __xae_b_numberp 64 fxshl 65 fxshr 65)))
+    (xae-put-sym-codes v 0 (len v) (map))))
+
+;; Constructs a fresh evaluator environment with all builtins, capability mask, and slot-19 special-form opcode map.
 (def xae-make-env-ex ((is-child bool)) -> vec
   (let* ((m0 (map))
          (m1 (xae-reg-builtins m0
@@ -439,7 +468,7 @@
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
                  sys-fd-read-bytes sys-fd-write-bytes))))
     (vec (xae-t21-reg-builtins (xae-word-reg-builtins m2)) 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0 nil
-         (xae-caps-all))))
+         (xae-caps-all) (xae-make-special-map))))
 
 ;; Removes a list of keys from a map (used to strip impure builtins from macro environments).
 (def (xae-del-syms k v) ((m (map k v)) (syms (list k))) -> (map k v)

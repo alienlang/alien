@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 112 fns, 0 structs | 13 effectful]
+// [Alien pure view (ts) | 116 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9,16 +9,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -40,7 +38,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -322,14 +321,35 @@ export function xavListFold<A, B>(f: ((a0: B, a1: A) => B), acc: B, xs: readonly
   }
 }
 
-/** Tail-recursive proper-list length counter returning -1 on improper/dotted lists. */
+/** Tail-recursive proper-list length counter returning -1 on improper/dotted lists (4x unrolled). */
 export function xavListLenLoop(xs: unknown, acc: bigint): bigint {
   if ((xs === null)) {
     return acc;
-  } else if (pairp(xs)) {
-    return xavListLenLoop(tail(xs), al_wrap((acc + 1n)));
-  } else {
+  } else if ((!pairp(xs))) {
     return -1n;
+  } else {
+    const t1 = tail(xs);
+    if ((t1 === null)) {
+      return al_wrap((acc + 1n));
+    } else if ((!pairp(t1))) {
+      return -1n;
+    } else {
+      const t2 = tail(t1);
+      if ((t2 === null)) {
+        return al_wrap((acc + 2n));
+      } else if ((!pairp(t2))) {
+        return -1n;
+      } else {
+        const t3 = tail(t2);
+        if ((t3 === null)) {
+          return al_wrap((acc + 3n));
+        } else if ((!pairp(t3))) {
+          return -1n;
+        } else {
+          return xavListLenLoop(tail(t3), al_wrap((acc + 4n)));
+        }
+      }
+    }
   }
 }
 
@@ -1493,23 +1513,146 @@ export function xavBuildMaskMapLoop<K, V>(xs: readonly K[], mask: V, m: Readonly
 }
 
 /**
- * Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
- * in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
- * `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
+ * Identifies runtime calls whose result in `rax` is raw/unboxed or undefined/clobbered (never a valid GC-traced
+ * Alien `val`): integer/u64/bool unboxers and probes, float/vector-scratch helpers returning in `xmm0` or frame
+ * scratch, void helpers, and raw/void-returning `rt_ffi_*` helpers.
  */
 export function xavRtI64UnboxP(tgt: unknown): unknown {
   return (
-    al_equal(tgt, "rt_val_to_i64") ||
-    (
-      al_equal(tgt, "rt_val_to_raw_i64") ||
-      (
-        al_equal(tgt, "rt_w1d_in_nursery") ||
-        (
-          al_equal(tgt, "rt_w1d_strbuf_writable") ||
-          (al_equal(tgt, "rt_w1d_vec_writable") || al_bool((xavAmirVecScratchSize(tgt) > 0n)))
-        )
+    al_equal(tgt, "rt_val_to_i64")
+      ? true
+      : (
+        al_equal(tgt, "rt_val_to_raw_i64")
+          ? true
+          : (
+            al_equal(tgt, "rt_w1d_val_to_low_u64")
+              ? true
+              : (
+                al_equal(tgt, "rt_w1d_in_nursery")
+                  ? true
+                  : (
+                    al_equal(tgt, "rt_w1d_strbuf_writable")
+                      ? true
+                      : (
+                        al_equal(tgt, "rt_w1d_vec_writable")
+                          ? true
+                          : (
+                            al_equal(tgt, "rt_w1d_hash_seed")
+                              ? true
+                              : (
+                                al_equal(tgt, "rt_b_i64_bit_raw")
+                                  ? true
+                                  : (
+                                    al_equal(tgt, "rt_cmp")
+                                      ? true
+                                      : (
+                                        al_equal(tgt, "rt_cmp_i")
+                                          ? true
+                                          : (
+                                            al_equal(tgt, "rt_equal_bool")
+                                              ? true
+                                              : (
+                                                al_equal(tgt, "rt_f32_to_f16")
+                                                  ? true
+                                                  : (
+                                                    al_equal(tgt, "rt_f64_unbox")
+                                                      ? true
+                                                      : (
+                                                        al_equal(tgt, "rt_f64_both")
+                                                          ? true
+                                                          : (
+                                                            al_equal(tgt, "rt_f16_to_f32")
+                                                              ? true
+                                                              : (
+                                                                al_equal(tgt, "rt_b_f64_vec_sum_u")
+                                                                  ? true
+                                                                  : (
+                                                                    al_equal(tgt, "rt_b_f64_vec_dot_u")
+                                                                      ? true
+                                                                      : (
+                                                                        al_equal(tgt, "rt_fma_soft_f64")
+                                                                          ? true
+                                                                          : (
+                                                                            al_equal(tgt, "rt_fma_soft_f32")
+                                                                              ? true
+                                                                              : (
+                                                                                al_equal(tgt, "rt_fmsub_soft_f64")
+                                                                                  ? true
+                                                                                  : (
+                                                                                    al_equal(tgt, "rt_fmsub_soft_f32")
+                                                                                      ? true
+                                                                                      : (
+                                                                                        al_equal(tgt, "rt_rem_slot")
+                                                                                          ? true
+                                                                                          : (
+                                                                                            al_equal(tgt, "rt_arena_enter")
+                                                                                              ? true
+                                                                                              : (
+                                                                                                al_equal(tgt, "rt_arena_unwind_to")
+                                                                                                  ? true
+                                                                                                  : (
+                                                                                                    al_equal(tgt, "rt_arena_unwind_to_depth")
+                                                                                                      ? true
+                                                                                                      : (
+                                                                                                        al_equal(tgt, "rt_arena_exit_mv")
+                                                                                                          ? true
+                                                                                                          : (
+                                                                                                            al_equal(tgt, "rt_sandbox_tick")
+                                                                                                              ? true
+                                                                                                              : (
+                                                                                                                al_equal(tgt, "rt_ffi_f64_dot_ptr_u")
+                                                                                                                  ? true
+                                                                                                                  : (
+                                                                                                                    al_equal(tgt, "rt_ffi_cleanup_pop_one")
+                                                                                                                      ? true
+                                                                                                                      : (
+                                                                                                                        al_equal(tgt, "rt_ffi_cleanup_unwind")
+                                                                                                                          ? true
+                                                                                                                          : (
+                                                                                                                            al_equal(tgt, "rt_ffi_set_last_err")
+                                                                                                                              ? true
+                                                                                                                              : (
+                                                                                                                                al_equal(tgt, "rt_ffi_clear_last_err")
+                                                                                                                                  ? true
+                                                                                                                                  : (
+                                                                                                                                    al_equal(tgt, "rt_ffi_set_last_err_val")
+                                                                                                                                      ? true
+                                                                                                                                      : al_or(
+                                                                                                                                        (stringp(tgt) ? stringEqAt(tgt, 0n, "rt_ffi_val_to_") : null),
+                                                                                                                                        () => al_bool((xavAmirVecScratchSize(tgt) > 0n))
+                                                                                                                                      )
+                                                                                                                                  )
+                                                                                                                              )
+                                                                                                                          )
+                                                                                                                      )
+                                                                                                                  )
+                                                                                                              )
+                                                                                                          )
+                                                                                                      )
+                                                                                                  )
+                                                                                              )
+                                                                                          )
+                                                                                      )
+                                                                                  )
+                                                                              )
+                                                                          )
+                                                                      )
+                                                                  )
+                                                              )
+                                                          )
+                                                      )
+                                                  )
+                                              )
+                                          )
+                                      )
+                                  )
+                              )
+                          )
+                      )
+                  )
+              )
+          )
       )
-    )
   );
 }
 
@@ -1589,6 +1732,14 @@ export function xavRtStrictNoallocSet(): XaiStrSet {
     "rt_b_bytes_u16be_at",
     "rt_b_bytes_u32be_at",
     "rt_b_fxmulhi",
+    "rt_w1d_val_to_low_u64",
+    "rt_b_u64_add_carry",
+    "rt_b_u64_sub_borrow",
+    "rt_b_u64_eq",
+    "rt_b_u64_lt",
+    "rt_b_u64_le",
+    "rt_b_u64_gt",
+    "rt_b_u64_ge",
     "rt_b_i64_bit_raw",
     "rt_b_i64_popcnt",
     "rt_b_i64_ctz",
@@ -1606,6 +1757,7 @@ export function xavRtStrictNoallocSet(): XaiStrSet {
     "rt_w1d_strbuf_writable",
     "rt_w1d_in_nursery",
     "rt_w1d_vec_writable",
+    "rt_w1d_hash_seed",
     "rt_b_i32_vec_ref",
     "rt_b_u8_vec_ref",
     "rt_b_u8_vec_u16_at",
@@ -1624,6 +1776,8 @@ export function xavRtStrictNoallocSet(): XaiStrSet {
     "rt_b_map_has_raw",
     "rt_b_map_get_sym_raw",
     "rt_b_map_has_sym_raw",
+    "rt_b_map_get_id_sub",
+    "rt_b_map_get_str_sub",
     "rt_map_get_str_range",
     "rt_b_string_eq_at",
     "rt_b_string_find",
@@ -1894,6 +2048,34 @@ export function xavRtXmmPreserveSet(): XaiStrSet {
     "rt_b_bytes_u16be_at",
     "rt_b_bytes_u32be_at",
     "rt_b_fxmulhi",
+    "rt_w1d_val_to_low_u64",
+    "rt_w1d_u64_to_val",
+    "rt_w1d_i64_to_val",
+    "rt_b_u64",
+    "rt_b_u64_to_i64",
+    "rt_b_u64_not",
+    "rt_b_u64_bswap",
+    "rt_b_u64_add",
+    "rt_b_u64_sub",
+    "rt_b_u64_mul",
+    "rt_b_u64_mulhi",
+    "rt_b_u64_div",
+    "rt_b_u64_rem",
+    "rt_b_u64_add_carry",
+    "rt_b_u64_sub_borrow",
+    "rt_b_u64_and",
+    "rt_b_u64_or",
+    "rt_b_u64_xor",
+    "rt_b_u64_shl",
+    "rt_b_u64_shr",
+    "rt_b_u64_sar",
+    "rt_b_u64_rotl",
+    "rt_b_u64_rotr",
+    "rt_b_u64_eq",
+    "rt_b_u64_lt",
+    "rt_b_u64_le",
+    "rt_b_u64_gt",
+    "rt_b_u64_ge",
     "rt_b_i64_bit_raw",
     "rt_b_i64_popcnt",
     "rt_b_i64_ctz",
@@ -1904,6 +2086,7 @@ export function xavRtXmmPreserveSet(): XaiStrSet {
     "rt_b_bytes_write_file",
     "rt_b_make_map",
     "rt_b_map_get_sym_raw",
+    "rt_b_map_get_id_sub",
     "rt_b_map_has_sym_raw",
     "rt_map_get_str_range",
     "rt_b_read_file",
@@ -1962,6 +2145,7 @@ export function xavRtXmmPartialMap(): XaiStrIntMap {
     "rt_b_u8_vec_find",
     "rt_b_map_get",
     "rt_b_map_get_raw",
+    "rt_b_map_get_str_sub",
     "rt_b_map_has",
     "rt_b_map_has_raw",
     "rt_b_map_put",
@@ -2017,18 +2201,58 @@ export function xavMakeRtTables(): readonly unknown[] {
   ];
 }
 
-/**
- * Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
- * MIR summaries in slots 5..12), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
- * list on every call or jump the step verifies.
- */
-export function xavRtTbl(rtTbls: readonly unknown[], k: bigint, dflt: unknown): unknown {
+/** Fallback k-step walk for legacy list-shaped runtime tables. */
+// local
+function xavRtTblList(rtTbls: unknown, k: bigint, dflt: unknown): unknown {
   if ((!pairp(rtTbls))) {
     return dflt;
   } else if ((k <= 0n)) {
     return head(rtTbls);
   } else {
-    return xavRtTbl(tail(rtTbls), al_wrap((k - 1n)), dflt);
+    return xavRtTblList(tail(rtTbls), al_wrap((k - 1n)), dflt);
+  }
+}
+
+/** Slot `k` of the runtime tables record (O(1) on vec `tbls`, k-step walk on legacy list `rt-tbls`), or `dflt`. */
+export function xavRtTbl(rtTbls: unknown, k: bigint, dflt: unknown): unknown {
+  if (vecp(rtTbls)) {
+    if (((k >= 0n) && (k < al_len(rtTbls)))) {
+      return al_at(rtTbls, k);
+    } else {
+      return dflt;
+    }
+  } else {
+    return xavRtTblList(rtTbls, k, dflt);
+  }
+}
+
+/** Return true if `fn-name` is in `mir-nhr` (O(1) cached slot 18 on per-fn vec `rt-tbls`, else map lookup). */
+export function xavRtInNhrP(rtTbls: unknown, fnName: string): boolean {
+  if ((vecp(rtTbls) && (al_len(rtTbls) >= 22n))) {
+    return al_at(rtTbls, 18n);
+  } else {
+    const mnhr = xavRtTbl(rtTbls, 5n, null);
+    return (al_bool((!(mnhr === null))) && al_bool(mnhr.has(fnName)));
+  }
+}
+
+/** Return true if `fn-name` is a bound AIR-L `raw-mv` function (O(1) cached slot 19 on per-fn vec `rt-tbls`). */
+export function xavRtInRawMvP(rtTbls: unknown, fnName: string): boolean {
+  if ((vecp(rtTbls) && (al_len(rtTbls) >= 22n))) {
+    return al_at(rtTbls, 19n);
+  } else {
+    const rm = xavRtTbl(rtTbls, 16n, null);
+    return (al_bool((!(rm === null))) && al_bool(rm.has(fnName)));
+  }
+}
+
+/** Return true if `fn-name` is in `mir-ipra` (O(1) cached slot 21 on per-fn vec `rt-tbls`). */
+export function xavRtInIpraP(rtTbls: unknown, fnName: string): boolean {
+  if ((vecp(rtTbls) && (al_len(rtTbls) >= 22n))) {
+    return al_at(rtTbls, 21n);
+  } else {
+    const mp = xavRtTbl(rtTbls, 13n, null);
+    return (al_bool((!(mp === null))) && al_bool(mp.has(fnName)));
   }
 }
 
@@ -2064,11 +2288,11 @@ export function xavMvUserCallP(lbl: unknown): boolean {
 }
 
 /** Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target */
-export function xavCallClobberMasks(lbl: unknown, rtTbls: readonly unknown[], fnMvMin: XaiStrIntMap): [bigint, bigint, bigint, bigint] {
-  const raxOnly = nth(1n, rtTbls);
-  const ccaSet = nth(2n, rtTbls);
-  const xmmPres = nth(3n, rtTbls);
-  const xmmPart = nth(4n, rtTbls);
+export function xavCallClobberMasks(lbl: unknown, rtTbls: unknown, fnMvMin: XaiStrIntMap): [bigint, bigint, bigint, bigint] {
+  const raxOnly = (vecp(rtTbls) ? al_at(rtTbls, 1n) : nth(1n, rtTbls));
+  const ccaSet = (vecp(rtTbls) ? al_at(rtTbls, 2n) : nth(2n, rtTbls));
+  const xmmPres = (vecp(rtTbls) ? al_at(rtTbls, 3n) : nth(3n, rtTbls));
+  const xmmPart = (vecp(rtTbls) ? al_at(rtTbls, 4n) : nth(4n, rtTbls));
   if (al_truthy(xavMvUserCallP(lbl))) {
     const isF64abi = (stringp(lbl) ? xavStrEndsWithP(lbl, "$f64") : null);
     const mvn = (
@@ -3084,6 +3308,12 @@ export function xavX64LowerEdges(): readonly unknown[] {
       [sym("remove"), [sym("call"), "rt_w1d_vec_writable"]]
     ],
     [
+      "call.rt",
+      sym("rt-hash-seed-0x1"),
+      [sym("add")],
+      [sym("remove"), [sym("call"), "rt_w1d_hash_seed"]]
+    ],
+    [
       "br",
       sym("fused-writable-probe"),
       [sym("add")],
@@ -3201,6 +3431,8 @@ export function xavX64LowerEdgeNonEdges(): readonly unknown[] {
     "rt_b_map_has",
     "rt_b_map_get_sym_raw",
     "rt_b_map_get_raw",
+    "rt_b_map_get_id_sub",
+    "rt_b_map_get_str_sub",
     "rt_b_map_get",
     "rt_b_fx_sub",
     "rt_b_fx_mul",
@@ -3216,7 +3448,7 @@ export function xavX64LowerEdgeNonEdges(): readonly unknown[] {
 
 /** RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges. */
 export function xavX64LowerEdgeDataSyms(): readonly unknown[] {
-  return ["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c"];
+  return ["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c", "rt_hash_seed"];
 }
 
 /** True for a well-formed edge `(KIND CALLEE)` of the lowering edge table. */

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 235 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9,16 +9,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -40,7 +38,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -382,9 +381,9 @@ export function xaeTraitJoinKeys(ps: unknown, args: unknown, tp: string, tr: str
  * variable, joining their keys with the most-specific join of xae-tcon-bind-loop (fixnum with BigInt selects int,
  * an int or i64 with an f64 under a num impl selects num). When the keys do not join (or the join has no impl) the
  * self argument decides, and the argument checks then report the mismatch. Returns nil when no impl applies.
+ * Fast trait dispatch helper reusing pre-fetched `trec` to avoid duplicate trait registry lookups and symbol interning.
  */
-export function xaeTraitDispKey(tr: string, m: string, self: bigint, argVals: unknown, smap: unknown): unknown {
-  const trec = xaeLookupTrait(tr, smap);
+export function xaeTraitDispKeyTrec(trec: unknown, tr: string, m: string, self: bigint, argVals: unknown, smap: unknown): unknown {
   const rec = ((trec === null) ? null : xaeTraitMethodRec(al_at(trec, 2n), m));
   const j = ((rec === null) ? "" : xaeTraitJoinKeys(al_at(rec, 1n), argVals, al_at(trec, 1n), tr, smap, ""));
   if (((!(al_equal(j, ""))) && (!(xaeLookupImpl(tr, j, smap) === null)))) {
@@ -392,6 +391,11 @@ export function xaeTraitDispKey(tr: string, m: string, self: bigint, argVals: un
   } else {
     return xaeTraitResolveVal(tr, nth(self, argVals), smap);
   }
+}
+
+/** Resolves the concrete impl type name for a trait method call via `xae-lookup-trait` and `xae-trait-disp-key-trec`. */
+export function xaeTraitDispKey(tr: string, m: string, self: bigint, argVals: unknown, smap: unknown): unknown {
+  return xaeTraitDispKeyTrec(xaeLookupTrait(tr, smap), tr, m, self, argVals, smap);
 }
 
 /** Registry key of a parameterized impl's element constraints #(kind position-names position-traits). */
@@ -653,9 +657,9 @@ export function xaeTraitChkArgLoop(ps: unknown, args: unknown, tp: string, ty: s
 /**
  * Gives a dispatched trait-method call the typechecker's argument-type diagnostic instead of the generic
  * parameter guard, so `alien-eval` rejects a mixed-type call with the same message the compiler emits.
+ * Fast argument-type check reusing pre-fetched `trec` to skip redundant trait table interning.
  */
-export function xaeTraitChkArgTys(tr: string, m: string, ty: string, argVals: unknown, smap: unknown): boolean {
-  const trec = xaeLookupTrait(tr, smap);
+export function xaeTraitChkArgTysTrec(trec: unknown, tr: string, m: string, ty: string, argVals: unknown, smap: unknown): boolean {
   if ((trec === null)) {
     return true;
   } else {
@@ -668,12 +672,14 @@ export function xaeTraitChkArgTys(tr: string, m: string, ty: string, argVals: un
   }
 }
 
-/**
- * Wraps a trait method in a dispatcher descriptor closure so an ordinary call resolves the impl at run time while
- * still honouring lexical shadowing (a let/param binding of the name is found before this global).
- */
+/** Checks dispatched trait-method arguments against the trait signature, delegating to `xae-trait-chk-arg-tys-trec`. */
+export function xaeTraitChkArgTys(tr: string, m: string, ty: string, argVals: unknown, smap: unknown): boolean {
+  return xaeTraitChkArgTysTrec(xaeLookupTrait(tr, smap), tr, m, ty, argVals, smap);
+}
+
+/** Wraps a trait method in a dispatcher descriptor closure with pre-interned trait registry key and method symbol. */
 export function xaeMakeTraitDisp(tr: string, m: string, self: bigint, ar: bigint): XaeCallable {
-  const desc = [sym("xae-trait-disp"), tr, m, self, ar];
+  const desc = [sym("xae-trait-disp"), tr, m, self, ar, xaeTraitKey(tr), stringToSymbol(m)];
   return (() => {
     return desc;
   });

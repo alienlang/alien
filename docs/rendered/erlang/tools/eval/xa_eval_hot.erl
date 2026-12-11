@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 90 fns, 0 structs | 42 effectful]
+% [Alien pure view (erlang) | 90 fns, 0 structs | 43 effectful]
 -module(alien_mod).
 -export([xae_xat_depth_cap/0, xae_xat_expand_one/4, xae_xat_expand/4, xae_xat_bfs/4, xae_xat_roots/4, xae_xat_put/3, xae_xat_decl_head_p/1, xae_xat_param_preds/2, xae_xat_hdr_tpset_loop/2, xae_xat_prescan_def/2, xae_xat_prescan_defs/2, xae_xat_register_def/11, xae_xat_audit_top_def/2, xae_xat_audit_top_impl/2, xae_xat_audit_top_form/2, xae_xat_audit_program/2, xae_tcon_wrap_body/2, xae_parse_recv_clauses_loop/4, xae_recv_match_adt_p/2, xae_recv_check_pcls/3, xae_recv_reconcile_prefix/4, xae_recv_reconcile/5, xae_recv_match_first_arm_d/10, xae_recv_match_loop_d/11, xae_eval_recv_match_d/4, xae_mtp_shielded_bi_p/1, xae_shielded_bi_alias_name/1, xae_ffi_param_types/2, xae_eval_and_d/4, xae_eval_or_d/4, xae_eval_cond_clauses_d/4, xae_vec_to_list/4, xae_eval_case_clauses_d/5, xae_eval_qq_vec_loop/7, xae_eval_qq_veclit_loop/5, xae_eval_qq/4, xae_proper_list_p/1, xae_thread_bad_head_p/1, xae_thread_validate_step/1, xae_thread_validate_steps/1, xae_thread_build_step/2, xae_eval_thread_steps_d/5, xae_eval_raw/3, xae_eval_top_progn/3, xae_top_decl_head_p/1, xae_eval/2, xae_t18c_bor_head_p/1, xae_t18c_erase_type/1, xae_t18c_erase_params/2, xae_rev_append_tail/2, xae_t18c_erase_form/1, xae_t18c_erase_forms/2, xae_test_t18c/0]).
 
@@ -720,11 +720,10 @@ xae_eval_call_slow(Hd, Args, Lenv, Genv, D) ->
         false -> xae_call_fn_direct_d(xae_env_lookup(Hd, Lenv, Genv), Args, Lenv, Genv, D)
     end.
 
-%% Returns t iff no hot builtin has been globally redefined or lexically shadowed.
-% local
-% -spec xae_hot_unshadowed_p(list()) -> boolean().
+%% Inline check that no hot builtin has been globally redefined or lexically shadowed (slot 16 == 0).
+% @macro
 xae_hot_unshadowed_p(Genv) ->
-    (xae_genv_hot_redef(Genv) =:= 0).
+    ['fx=', [at, Genv, 16], 0].
 
 %% Evaluates a single hot operand once, using the caller's binder only inside the fast expression.
 % @macro
@@ -733,7 +732,7 @@ xae_hot_unary(Ctx, Arg, Expr) ->
     Lenv = al_nth(2, Ctx),
     Genv = al_nth(3, Ctx),
     Depth = al_nth(4, Ctx),
-    ['if', ['and', [pairp, Args], [null, [cdr, Args]], ['xae-hot-unshadowed-p', Genv]], [bind, [Arg, 'ng#'], ['xae-eval-nt-d', [car, Args], Lenv, Genv, Depth], [values, Expr, 'ng#']], (['xae-eval-call-slow'] ++ Ctx)].
+    ['if', ['and', [pairp, Args], [null, [cdr, Args]], ['fx=', [at, Genv, 16], 0]], [bind, [Arg, 'ng#'], ['xae-eval-nt-d', [car, Args], Lenv, Genv, Depth], [values, Expr, 'ng#']], (['xae-eval-call-slow'] ++ Ctx)].
 
 %% Binds two operands after shape validation, preserving operand order and the resulting environment.
 % @macro
@@ -749,7 +748,7 @@ xae_bind_evaluated_pair(Ctx, Names, Body) ->
 xae_hot_binary(Ctx, Names, Body) ->
     Args = al_nth(1, Ctx),
     Genv = al_nth(3, Ctx),
-    ['if', ['and', [pairp, Args], [pairp, [cdr, Args]], [null, [cddr, Args]], ['xae-hot-unshadowed-p', Genv]], ['xae-bind-evaluated-pair', Ctx, Names, Body], (['xae-eval-call-slow'] ++ Ctx)].
+    ['if', ['and', [pairp, Args], [pairp, [cdr, Args]], [null, [cddr, Args]], ['fx=', [at, Genv, 16], 0]], ['xae-bind-evaluated-pair', Ctx, Names, Body], (['xae-eval-call-slow'] ++ Ctx)].
 
 %% Keeps native numeric fast paths specialized and falls back to the original handler for type errors.
 % @macro
@@ -760,7 +759,7 @@ xae_hot_binop(Ctx, Op, Kind, Fallback) ->
     Guard = case Kind of
         int -> ['and', [numberp, A], [numberp, B]];
         float -> ['and', [f64p, A], [f64p, B]];
-        fix -> ['and', [numberp, A], ['xae-fix61p', A], [numberp, B], ['xae-fix61p', B]];
+        fix -> ['and', [fixnump, A], [fixnump, B]];
         _ -> error("xae-hot-binop: unknown operand kind")
     end,
     ['xae-hot-binary', Ctx, [A, B, G], ['if', Guard, [values, [Op, A, B], G], [values, [Fallback, [list, A, B], G], G]]].
@@ -1473,79 +1472,67 @@ xae_eval_literal_shift_d(Hd, Args, Lenv, Genv, D) ->
         false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
     end.
 
-%% Dispatches forms directly while preserving unboxed evaluator depth and unshadowed builtin fast paths.
+%% Dense integer jump-table dispatch (codes 1..65 from `genv` slot 19) for all secondary hot builtins and special forms.
 % local
 % !caps: (!io !fs !net !exec !actors !jit !try)
-% -spec xae_eval_special_d(any(), any(), any(), any(), integer()) -> any().
-xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
-    case Hd of
-        byte -> xae_eval_hot_byte_d(Hd, Args, Lenv, Genv, D);
-        'if' -> xae_eval_if_d(Args, Lenv, Genv, D);
-        '=' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), '=', int, 'xae-b-num-eq');
-        '-' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), '-', int, 'xae-b-sub');
-        '+' -> xae_eval_hot_add_d(Hd, Args, Lenv, Genv, D);
-        mod -> xae_eval_hot_mod_d(Hd, Args, Lenv, Genv, D);
-        '*' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), '*', int, 'xae-b-mul');
-        '<' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), '<', int, 'xae-b-lt');
-        '>' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), '>', int, 'xae-b-gt');
-        '<=' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), '<=', int, 'xae-b-le');
-        '>=' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), '>=', int, 'xae-b-ge');
-        cons -> xae_hot_binary(Hd(Args, Lenv, Genv, D), a(b, ng2), {values, al_cons(a, b), ng2});
-        car -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, xae_safe_car(a, "car"));
-        cdr -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, xae_safe_cdr(a, "cdr"));
-        cadr -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, xae_safe_car(xae_safe_cdr(a, "cadr"), "cadr"));
-        cddr -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, xae_safe_cdr(xae_safe_cdr(a, "cddr"), "cddr"));
-        nth -> xae_eval_hot_nth_d(Hd, Args, Lenv, Genv, D);
-        numberp -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, is_number(a));
-        symbolp -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, is_atom(a));
-        pairp -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, (is_list(a) andalso a =/= []));
-        stringp -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, is_list(a));
-        equal -> xae_eval_hot_equal_d(Hd, Args, Lenv, Genv, D);
-        AlCase_1 when AlCase_1 =:= 'map-get'; AlCase_1 =:= get -> xae_eval_hot_map_get_d(Hd, Args, Lenv, Genv, D);
-        'map-put' -> xae_eval_hot_map_put_d(Hd, Args, Lenv, Genv, D);
-        'fx*' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx*', fix, 'xae-b-fx-mul');
-        list -> case al_truthy(xae_hot_unshadowed_p(Genv)) of
+% -spec xae_eval_special_code_d(integer(), any(), any(), any(), any(), integer()) -> any().
+xae_eval_special_code_d(Code, Hd, Args, Lenv, Genv, D) ->
+    case Code of
+        1 -> xae_eval_hot_byte_d(Hd, Args, Lenv, Genv, D);
+        2 -> xae_eval_hot_mod_d(Hd, Args, Lenv, Genv, D);
+        3 -> xae_hot_binop(Hd(Args, Lenv, Genv, D), '*', int, 'xae-b-mul');
+        4 -> xae_hot_binop(Hd(Args, Lenv, Genv, D), '<', int, 'xae-b-lt');
+        5 -> xae_hot_binop(Hd(Args, Lenv, Genv, D), '>', int, 'xae-b-gt');
+        6 -> xae_hot_binop(Hd(Args, Lenv, Genv, D), '<=', int, 'xae-b-le');
+        7 -> xae_hot_binop(Hd(Args, Lenv, Genv, D), '>=', int, 'xae-b-ge');
+        8 -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, xae_safe_car(xae_safe_cdr(a, "cadr"), "cadr"));
+        9 -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, xae_safe_cdr(xae_safe_cdr(a, "cddr"), "cddr"));
+        10 -> xae_eval_hot_nth_d(Hd, Args, Lenv, Genv, D);
+        11 -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, is_number(a));
+        12 -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, is_atom(a));
+        13 -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, (is_list(a) andalso a =/= []));
+        14 -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, is_list(a));
+        15 -> xae_eval_hot_equal_d(Hd, Args, Lenv, Genv, D);
+        16 -> xae_eval_hot_map_get_d(Hd, Args, Lenv, Genv, D);
+        17 -> xae_eval_hot_map_put_d(Hd, Args, Lenv, Genv, D);
+        18 -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx*', fix, 'xae-b-fx-mul');
+        19 -> case al_truthy(xae_hot_unshadowed_p(Genv)) of
             true -> xae_eval_args_d(Args, Lenv, Genv, D);
             false -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
         end;
-        AlCase_2 when AlCase_2 =:= null; AlCase_2 =:= 'not' -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, (a =:= nil orelse a =:= []));
-        eq -> xae_hot_binary(Hd(Args, Lenv, Genv, D), a(b, ng2), {values, (a =:= b), ng2});
-        funcall -> xae_eval_hot_funcall_d(Hd, Args, Lenv, Genv, D);
-        apply -> xae_eval_hot_apply_d(Hd, Args, Lenv, Genv, D);
-        'f64+' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'f64+', float, 'xae-b-f64-add');
-        'f64-' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'f64-', float, 'xae-b-f64-sub');
-        'fx+' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx+', fix, 'xae-b-fx-add');
-        'fx-' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx-', fix, 'xae-b-fx-sub');
-        'fx=' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx=', fix, 'xae-b-fx-eq');
-        'fx<' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx<', fix, 'xae-b-fx-lt');
-        'fx>' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx>', fix, 'xae-b-fx-gt');
-        'fx<=' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx<=', fix, 'xae-b-fx-le');
-        'fx>=' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx>=', fix, 'xae-b-fx-ge');
-        quote -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
+        20 -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, (a =:= nil orelse a =:= []));
+        21 -> xae_hot_binary(Hd(Args, Lenv, Genv, D), a(b, ng2), {values, (a =:= b), ng2});
+        22 -> xae_eval_hot_funcall_d(Hd, Args, Lenv, Genv, D);
+        23 -> xae_eval_hot_apply_d(Hd, Args, Lenv, Genv, D);
+        24 -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'f64+', float, 'xae-b-f64-add');
+        25 -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'f64-', float, 'xae-b-f64-sub');
+        26 -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx>', fix, 'xae-b-fx-gt');
+        27 -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx<=', fix, 'xae-b-fx-le');
+        28 -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx>=', fix, 'xae-b-fx-ge');
+        29 -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
             true -> {values, al_car(Args), Genv};
             false -> xae_raise("quote expects 1 arg")
         end;
-        'ffi-callback' -> xae_eval_ffi_callback(Args);
-        'let' -> xae_eval_let_d(Args, Lenv, Genv, D);
-        'par-let' -> xae_eval_par_let_d(Args, Lenv, Genv, D);
-        values -> xae_eval_values_d(Args, Lenv, Genv, D);
-        AlCase_3 when AlCase_3 =:= 'mv-let'; AlCase_3 =:= bind -> xae_eval_bind_d(Hd, Args, Lenv, Genv, D);
-        progn -> xae_eval_seq_d(Args, Lenv, Genv, D);
-        'with-arena' -> xae_eval_with_arena_d(Args, Lenv, Genv, D);
-        'and' -> xae_eval_and_d(Args, Lenv, Genv, D);
-        'or' -> xae_eval_or_d(Args, Lenv, Genv, D);
-        'cond' -> xae_eval_cond_clauses_d(Args, Lenv, Genv, D);
-        'case' -> xae_eval_case_d(Args, Lenv, Genv, D);
-        lambda -> xae_eval_lambda_form(Args, Lenv, Genv);
-        'let*' -> xae_eval_letstar_d(Args, Lenv, Genv, D);
-        future -> xae_eval_future_form(Args, Lenv, Genv);
-        quasiquote -> xae_eval_quasiquote_d(Args, Lenv, Genv, D);
-        unquote -> xae_raise("unquote (,) outside quasiquote");
-        'unquote-splicing' -> xae_raise("unquote-splicing (,@) outside quasiquote");
-        '->>' -> xae_eval_thread_d(Args, Lenv, Genv, D);
-        AlCase_4 when AlCase_4 =:= defvar; AlCase_4 =:= setq; AlCase_4 =:= while -> xae_raise(("Pure error: Alien is strictly pure; " ++ al_str(Hd) ++ " is not supported"));
-        'catch-return' -> xae_eval_catch_return_d(Args, Lenv, Genv, D);
-        'return-val' -> GSync = xae_sync_depth(Genv, D),
+        30 -> xae_eval_ffi_callback(Args);
+        31 -> xae_eval_par_let_d(Args, Lenv, Genv, D);
+        32 -> xae_eval_values_d(Args, Lenv, Genv, D);
+        33 -> xae_eval_bind_d(Hd, Args, Lenv, Genv, D);
+        34 -> xae_eval_seq_d(Args, Lenv, Genv, D);
+        35 -> xae_eval_with_arena_d(Args, Lenv, Genv, D);
+        36 -> xae_eval_and_d(Args, Lenv, Genv, D);
+        37 -> xae_eval_or_d(Args, Lenv, Genv, D);
+        38 -> xae_eval_cond_clauses_d(Args, Lenv, Genv, D);
+        39 -> xae_eval_case_d(Args, Lenv, Genv, D);
+        40 -> xae_eval_lambda_form(Args, Lenv, Genv);
+        41 -> xae_eval_letstar_d(Args, Lenv, Genv, D);
+        42 -> xae_eval_future_form(Args, Lenv, Genv);
+        43 -> xae_eval_quasiquote_d(Args, Lenv, Genv, D);
+        44 -> xae_raise("unquote (,) outside quasiquote");
+        45 -> xae_raise("unquote-splicing (,@) outside quasiquote");
+        46 -> xae_eval_thread_d(Args, Lenv, Genv, D);
+        47 -> xae_raise(("Pure error: Alien is strictly pure; " ++ al_str(Hd) ++ " is not supported"));
+        48 -> xae_eval_catch_return_d(Args, Lenv, Genv, D);
+        49 -> GSync = xae_sync_depth(Genv, D),
         {values, V, Ng1} = case (is_list(Args) andalso Args =/= []) of
             true -> xae_eval_raw(al_car(Args), Lenv, GSync);
             false -> {values, nil, GSync}
@@ -1554,30 +1541,64 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
             true -> xae_raise("return-val outside catch-return");
             false -> throw({al_return, al_vec(['xae-ret-sentinel', V, Ng1])})
         end;
-        export -> xae_check_sym_list(Args, "export"),
+        50 -> xae_check_sym_list(Args, "export"),
         {values, nil, Genv};
-        AlCase_5 when AlCase_5 =:= defun; AlCase_5 =:= 'defun-local'; AlCase_5 =:= def; AlCase_5 =:= 'def-'; AlCase_5 =:= 'extern-c'; AlCase_5 =:= 'export-c'; AlCase_5 =:= defstruct; AlCase_5 =:= struct; AlCase_5 =:= data; AlCase_5 =:= trait; AlCase_5 =:= impl -> xae_eval_nontop_decl_d(Hd, Args, Lenv, Genv, D);
-        'pack-dyn' -> xae_t18b_eval_pack_dyn_d(Args, Lenv, Genv, D);
-        '__xae_b_tcon_chk' -> xae_eval_trait_check_form(Args, Lenv, Genv);
-        '__xae_b_ref_all' -> xae_t12e_eval_ref_all_d(Args, Lenv, Genv, D);
-        '__xae_b_nt_ok_p' -> xae_t21a_eval_nt_ok_p(Args, Lenv, Genv, D);
-        newtype -> case (al_truthy(xae_lenv_find(Hd, Lenv)) orelse maps:is_key(Hd, xae_genv_bindings(Genv))) of
+        51 -> xae_eval_nontop_decl_d(Hd, Args, Lenv, Genv, D);
+        52 -> xae_t18b_eval_pack_dyn_d(Args, Lenv, Genv, D);
+        53 -> xae_eval_trait_check_form(Args, Lenv, Genv);
+        54 -> xae_t12e_eval_ref_all_d(Args, Lenv, Genv, D);
+        55 -> xae_t21a_eval_nt_ok_p(Args, Lenv, Genv, D);
+        56 -> case (al_truthy(xae_lenv_find(Hd, Lenv)) orelse maps:is_key(Hd, al_at(Genv, 0))) of
             true -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D);
             false -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
                 true -> xae_raise("newtype: a newtype declaration is only allowed at top level or directly inside a module");
                 false -> xae_eval_nontop_decl_d(Hd, Args, Lenv, Genv, D)
             end
         end;
-        match -> xae_eval_match_d(Args, Lenv, Genv, D);
-        'recv-match' -> xae_eval_recv_match_d(Args, Lenv, Genv, D);
-        AlCase_6 when AlCase_6 =:= 'if-some'; AlCase_6 =:= 'when-some' -> xae_t18_eval_some_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
-        AlCase_7 when AlCase_7 =:= 'if-match'; AlCase_7 =:= 'when-match' -> xae_t18_eval_ifmatch_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
-        module -> xae_raise("Module error: module must be at top level");
-        import -> xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)");
-        '__xa_vec_lit' -> {values, al_apply(vec, Args), Genv};
-        AlCase_8 when AlCase_8 =:= '__xae_b_vec'; AlCase_8 =:= '__xae_b_vecp'; AlCase_8 =:= '__xae_b_vec-len'; AlCase_8 =:= '__xae_b_vec-ref'; AlCase_8 =:= '__xae_b_vec-set'; AlCase_8 =:= '__xae_b_plain-vec-p'; AlCase_8 =:= '__xae_b_raw-f64-struct-p'; AlCase_8 =:= '__xae_b_raw-i64-struct-p'; AlCase_8 =:= '__xae_b_eq'; AlCase_8 =:= '__xae_b_fx='; AlCase_8 =:= '__xae_b_fx>='; AlCase_8 =:= '__xae_b_fx<'; AlCase_8 =:= '__xae_b_fx-'; AlCase_8 =:= '__xae_b_fx+'; AlCase_8 =:= '__xae_b_>='; AlCase_8 =:= '__xae_b_<'; AlCase_8 =:= '__xae_b_numberp' -> xae_eval_internal_builtin_d(Hd, Args, Lenv, Genv, D);
-        AlCase_9 when AlCase_9 =:= fxshl; AlCase_9 =:= fxshr -> xae_eval_literal_shift_d(Hd, Args, Lenv, Genv, D);
+        57 -> xae_eval_match_d(Args, Lenv, Genv, D);
+        58 -> xae_eval_recv_match_d(
+            Args,
+            Lenv,
+            case (al_at(Genv, 17) =:= 'plain-maps') of
+                true -> al_put(Genv, 17, nil);
+                false -> Genv
+            end,
+            D
+        );
+        59 -> xae_t18_eval_some_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
+        60 -> xae_t18_eval_ifmatch_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
+        61 -> xae_raise("Module error: module must be at top level");
+        62 -> xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)");
+        63 -> {values, al_apply(vec, Args), Genv};
+        64 -> xae_eval_internal_builtin_d(Hd, Args, Lenv, Genv, D);
+        65 -> xae_eval_literal_shift_d(Hd, Args, Lenv, Genv, D);
         _ -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D)
+    end.
+
+%% Dispatches the top 12 hottest forms inline and routes all other symbols in O(1) via `genv` slot 19 jump table.
+% local
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_eval_special_d(any(), any(), any(), any(), integer()) -> any().
+xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
+    case Hd of
+        'if' -> xae_eval_if_d(Args, Lenv, Genv, D);
+        '=' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), '=', int, 'xae-b-num-eq');
+        '-' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), '-', int, 'xae-b-sub');
+        '+' -> xae_eval_hot_add_d(Hd, Args, Lenv, Genv, D);
+        'let' -> xae_eval_let_d(Args, Lenv, Genv, D);
+        'fx+' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx+', fix, 'xae-b-fx-add');
+        'fx-' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx-', fix, 'xae-b-fx-sub');
+        'fx=' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx=', fix, 'xae-b-fx-eq');
+        'fx<' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx<', fix, 'xae-b-fx-lt');
+        'fx<=' -> xae_hot_binop(Hd(Args, Lenv, Genv, D), 'fx<=', fix, 'xae-b-fx-le');
+        cons -> xae_hot_binary(Hd(Args, Lenv, Genv, D), a(b, ng2), {values, al_cons(a, b), ng2});
+        car -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, xae_safe_car(a, "car"));
+        cdr -> xae_hot_unary(Hd(Args, Lenv, Genv, D), a, xae_safe_cdr(a, "cdr"));
+        _ -> Code = al_map_get_or(al_at(Genv, 19), Hd, 0),
+        case (Code =:= 0) of
+            true -> xae_eval_call_slow(Hd, Args, Lenv, Genv, D);
+            false -> xae_eval_special_code_d(Code, Hd, Args, Lenv, Genv, D)
+        end
     end.
 
 %% Short-circuiting logical conjunction threading unboxed depth `d` and preserving tail position on the final form.
@@ -1918,17 +1939,25 @@ xae_eval_thread_steps_d(Steps, Val, Lenv, Genv, D) ->
             xae_eval_thread_steps_d(al_cdr(Steps), Nv, Lenv, Ng1, D)
     end.
 
-%% Core tail-position expression evaluator threading unboxed depth `d` without per-subexpression genv copies.
+%% Core tail-position expression evaluator threading unboxed depth `d` with inline 2-frame lexical hit fast path.
 % local
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_eval_raw_d(any(), any(), any(), integer()) -> any().
 xae_eval_raw_d(Expr, Lenv, Genv, D) ->
     case is_atom(Expr) of
-        true -> V = xae_env_lookup(Expr, Lenv, Genv),
-        {values, case al_truthy(functionp(V)) of
+        true -> case ((is_list(Lenv) andalso Lenv =/= []) andalso (al_car(al_car(Lenv)) =:= Expr)) of
+            true -> {values, al_cdr(al_car(Lenv)), Genv};
+            false -> case ((is_list(Lenv) andalso Lenv =/= []) andalso
+                al_pairp(al_cdr(Lenv)) andalso
+                (al_car(al_car(al_cdr(Lenv))) =:= Expr)) of
+                true -> {values, al_cdr(al_car(al_cdr(Lenv))), Genv};
+                false -> V = xae_env_lookup(Expr, Lenv, Genv),
+                {values, case al_truthy(functionp(V)) of
     true -> xae_chk_not_trait_value(Expr, V);
     false -> V
-end, Genv};
+end, Genv}
+            end
+        end;
         false -> case (not (is_list(Expr) andalso Expr =/= [])) of
             true -> {values, Expr, Genv};
             false -> Hd = al_car(Expr),

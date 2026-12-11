@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 235 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -319,8 +319,8 @@ pub fn xae_trait_join_keys(ps: Val, args: Val, tp: String, tr: String, smap: Val
 /// variable, joining their keys with the most-specific join of xae-tcon-bind-loop (fixnum with BigInt selects int,
 /// an int or i64 with an f64 under a num impl selects num). When the keys do not join (or the join has no impl) the
 /// self argument decides, and the argument checks then report the mismatch. Returns nil when no impl applies.
-pub fn xae_trait_disp_key(tr: String, m: String, self_: i64, arg_vals: Val, smap: Val) -> Val {
-    let trec = xae_lookup_trait(tr, smap);
+/// Fast trait dispatch helper reusing pre-fetched `trec` to avoid duplicate trait registry lookups and symbol interning.
+pub fn xae_trait_disp_key_trec(trec: Val, tr: String, m: String, self_: i64, arg_vals: Val, smap: Val) -> Val {
     let rec = (if trec.is_none() { None } else { xae_trait_method_rec(al_at(trec, 2), m) });
     let j = if rec.is_none() {
         ""
@@ -332,6 +332,11 @@ pub fn xae_trait_disp_key(tr: String, m: String, self_: i64, arg_vals: Val, smap
     } else {
         xae_trait_resolve_val(tr, nth(self_, arg_vals), smap)
     }
+}
+
+/// Resolves the concrete impl type name for a trait method call via `xae-lookup-trait` and `xae-trait-disp-key-trec`.
+pub fn xae_trait_disp_key(tr: String, m: String, self_: i64, arg_vals: Val, smap: Val) -> Val {
+    xae_trait_disp_key_trec(xae_lookup_trait(tr, smap), tr, m, self_, arg_vals, smap)
 }
 
 /// Registry key of a parameterized impl's element constraints #(kind position-names position-traits).
@@ -582,8 +587,8 @@ pub fn xae_trait_chk_arg_loop(ps: Val, args: Val, tp: String, ty: String, tr: St
 
 /// Gives a dispatched trait-method call the typechecker's argument-type diagnostic instead of the generic
 /// parameter guard, so `alien-eval` rejects a mixed-type call with the same message the compiler emits.
-pub fn xae_trait_chk_arg_tys(tr: String, m: String, ty: String, arg_vals: Val, smap: Val) -> bool {
-    let trec = xae_lookup_trait(tr, smap);
+/// Fast argument-type check reusing pre-fetched `trec` to skip redundant trait table interning.
+pub fn xae_trait_chk_arg_tys_trec(trec: Val, tr: String, m: String, ty: String, arg_vals: Val, smap: Val) -> bool {
     if trec.is_none() {
         true
     } else {
@@ -596,10 +601,14 @@ pub fn xae_trait_chk_arg_tys(tr: String, m: String, ty: String, arg_vals: Val, s
     }
 }
 
-/// Wraps a trait method in a dispatcher descriptor closure so an ordinary call resolves the impl at run time while
-/// still honouring lexical shadowing (a let/param binding of the name is found before this global).
+/// Checks dispatched trait-method arguments against the trait signature, delegating to `xae-trait-chk-arg-tys-trec`.
+pub fn xae_trait_chk_arg_tys(tr: String, m: String, ty: String, arg_vals: Val, smap: Val) -> bool {
+    xae_trait_chk_arg_tys_trec(xae_lookup_trait(tr, smap), tr, m, ty, arg_vals, smap)
+}
+
+/// Wraps a trait method in a dispatcher descriptor closure with pre-interned trait registry key and method symbol.
 pub fn xae_make_trait_disp(tr: String, m: String, self_: i64, ar: i64) -> XaeCallable {
-    let desc = vec![sym("xae-trait-disp"), tr, m, self_, ar];
+    let desc = vec![sym("xae-trait-disp"), tr, m, self_, ar, xae_trait_key(tr), string_to_symbol(m)];
     (|| {
         desc
     })

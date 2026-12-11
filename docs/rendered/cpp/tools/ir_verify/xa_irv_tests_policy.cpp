@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 83 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -272,8 +272,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -370,7 +369,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -689,6 +693,28 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_list(int64_t{4}, int64_t{7}, int64_t{0}),
           al_list(int64_t{4}, int64_t{6}, int64_t{0}),
           al_list(int64_t{9}, "rt_ffi_read_u8"),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      )
+    ),
+    al_list(
+      "v1-pos-strict-u64-helpers",
+      true,
+      xav_pol_dump(
+        "xfn_v1p7",
+        int64_t{0},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_v1p7"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{0}),
+          al_list(int64_t{9}, "rt_w1d_val_to_low_u64"),
+          al_list(int64_t{1}, int64_t{7}, int64_t{0}),
+          al_list(int64_t{9}, "rt_w1d_u64_to_val"),
+          al_list(int64_t{15}, int64_t{0}, "rt_clo_u64_add"),
+          al_list(int64_t{11}, int64_t{0}, int64_t{4}),
           al_list(int64_t{1}, int64_t{4}, int64_t{5}),
           al_list(int64_t{19}, int64_t{5}),
           al_list(int64_t{21}),
@@ -10597,6 +10623,211 @@ template <typename C> inline auto al_reverse(const C& xs) {
   };
 }
 
+/// Negative soundness regressions for raw-return GC-root forgery, Tier A pal/lib wildcards, strict-unpriv
+/// capability bypasses (`secret_slot_random`, `make_pid`, `rt_clo_pal_*`), and raw pointers into `rt_b_map_*_raw`.
+// local
+[[nodiscard]] std::vector<AlVal> xav_pol_neg_r360_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "r360-neg-i64-bit-raw-gc-forge",
+      nullptr,
+      xav_pol_dump(
+        "xfn_r360n1",
+        int64_t{1},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_r360n1"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{1}),
+          al_list(int64_t{20}, int64_t{7}),
+          al_list(int64_t{4}, int64_t{7}, int64_t{16}),
+          al_list(int64_t{9}, "rt_b_i64_bit_raw"),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{0}),
+          al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+          al_list(int64_t{9}, "rt_b_str"),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      ),
+      "R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    al_list(
+      "r360-neg-cmp-gc-forge",
+      nullptr,
+      xav_pol_dump(
+        "xfn_r360n2",
+        int64_t{1},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_r360n2"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{1}),
+          al_list(int64_t{20}, int64_t{7}),
+          al_list(int64_t{4}, int64_t{7}, int64_t{8}),
+          al_list(int64_t{4}, int64_t{6}, int64_t{16}),
+          al_list(int64_t{9}, "rt_cmp"),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{0}),
+          al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+          al_list(int64_t{9}, "rt_b_str"),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      ),
+      "R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    al_list(
+      "r360-neg-f64-unbox-gc-forge",
+      nullptr,
+      xav_pol_dump(
+        "xfn_r360n3",
+        int64_t{1},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_r360n3"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{1}),
+          al_list(int64_t{20}, int64_t{7}),
+          al_list(int64_t{4}, int64_t{7}, int64_t{8}),
+          al_list(int64_t{9}, "rt_f64_unbox"),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{0}),
+          al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+          al_list(int64_t{9}, "rt_b_str"),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      ),
+      "R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    al_list(
+      "r360-neg-arena-enter-gc-forge",
+      nullptr,
+      xav_pol_dump(
+        "xfn_r360n4",
+        int64_t{1},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_r360n4"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{1}),
+          al_list(int64_t{20}, int64_t{7}),
+          al_list(int64_t{9}, "rt_arena_enter"),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{0}),
+          al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+          al_list(int64_t{9}, "rt_b_str"),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      ),
+      "R1 violation: raw/uninit value live in GC-root slot"
+    ),
+    al_list(
+      "r360-neg-strict-secret-slot-random",
+      true,
+      xav_pol_dump(
+        "xfn_r360n5",
+        int64_t{0},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_r360n5"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{0}),
+          al_list(int64_t{4}, int64_t{7}, int64_t{256}),
+          al_list(int64_t{9}, "rt_b_secret_slot_random"),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      ),
+      "forbidden effectful runtime routine under --strict-unpriv: rt_b_secret_slot_random"
+    ),
+    al_list(
+      "r360-neg-strict-make-pid",
+      true,
+      xav_pol_dump(
+        "xfn_r360n6",
+        int64_t{0},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_r360n6"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{0}),
+          al_list(int64_t{4}, int64_t{7}, int64_t{8}),
+          al_list(int64_t{9}, "rt_b_make_pid"),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      ),
+      "forbidden effectful runtime routine under --strict-unpriv: rt_b_make_pid"
+    ),
+    al_list(
+      "r360-neg-strict-clo-pal-mmap",
+      true,
+      xav_pol_dump(
+        "xfn_r360n7",
+        int64_t{0},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_r360n7"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{0}),
+          al_list(int64_t{15}, int64_t{0}, "rt_clo_pal_mmap"),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      ),
+      "forbidden lea-rip of effectful builtin closure under --strict-unpriv: rt_clo_pal_mmap"
+    ),
+    al_list(
+      "r360-neg-tiera-fbip-lib",
+      nullptr,
+      xav_pol_dump(
+        "xfn_r360n8",
+        int64_t{0},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_r360n8"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{0}),
+          al_list(int64_t{4}, int64_t{7}, int64_t{0}),
+          al_list(int64_t{9}, "rt_fbip_lib_init"),
+          al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      ),
+      "non-user-callable runtime routine: rt_fbip_lib_init"
+    ),
+    al_list(
+      "r360-neg-raw-map-get-raw",
+      nullptr,
+      xav_pol_dump(
+        "xfn_r360n9",
+        int64_t{0},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_r360n9"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{0}),
+          al_list(int64_t{4}, int64_t{7}, int64_t{4098}),
+          al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+          al_list(int64_t{9}, "rt_b_map_get_raw"),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      ),
+      "raw/unboxed value passed in rdi to rt_b_map_get_raw"
+    ),
+  };
+}
+
 /// Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 /// the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xav_run_v1_policy_tests(std::vector<AlVal> rt_a) {
@@ -10607,7 +10838,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
   const auto negs = xav_pol_acr_neg(
     xav_pol_acr_internal(),
-    al_append(xav_pol_neg_jtbl_cases(), al_append(xav_pol_neg_call_cases(), al_append(xav_pol_neg_v2_jtbl_cases(), al_append(xav_pol_neg_v2_policy_cases(), al_append(xav_pol_neg_v3_cases(), al_append(xav_pol_neg_arity_cases(), al_append(xav_pol_neg_clo_cases(), al_append(xav_pol_neg_s1_frame_cases(), al_append(al_append(xav_pol_neg_s1_nhr_cases(), al_append(xav_pol_neg_s1_nhr_join_cases(), al_append(xav_pol_neg_s1_nhr_slot_cases(), al_append(xav_pol_neg_s1_nhr_slot2_cases(), al_append(xav_pol_neg_s1_nhr_dead_cases(), al_append(xav_pol_neg_s1_nhr_dead2_cases(), al_append(xav_pol_neg_s1_nhr_scope_cases(), al_append(xav_pol_neg_s1_nhr_lane_slot_cases(), al_append(xav_pol_neg_s1_nhr_fphdr_cases(), xav_pol_neg_s1_nhr_cmp_cases()))))))))), al_append(xav_pol_neg_s1_ipra_cases(), al_append(xav_pol_neg_s1_r2_cases(), al_append(xav_pol_neg_isr_cases(), al_append(al_append(xav_pol_neg_tsv_all(), xav_pol_neg_fp3_cases()), al_append(xav_pol_neg_bsx_cases(), al_append(al_append(xav_pol_neg_link_cases_a(), xav_pol_neg_link_cases_b()), al_append(xav_pol_neg_link_adr_cases(), al_append(xav_pol_neg_vscr_cases(), al_append(xav_pol_neg_vscr_ext_cases(), xav_pol_neg_r191_low4_cases()))))))))))))))))))
+    al_append(xav_pol_neg_jtbl_cases(), al_append(xav_pol_neg_call_cases(), al_append(xav_pol_neg_v2_jtbl_cases(), al_append(xav_pol_neg_v2_policy_cases(), al_append(xav_pol_neg_v3_cases(), al_append(xav_pol_neg_arity_cases(), al_append(xav_pol_neg_clo_cases(), al_append(xav_pol_neg_s1_frame_cases(), al_append(al_append(xav_pol_neg_s1_nhr_cases(), al_append(xav_pol_neg_s1_nhr_join_cases(), al_append(xav_pol_neg_s1_nhr_slot_cases(), al_append(xav_pol_neg_s1_nhr_slot2_cases(), al_append(xav_pol_neg_s1_nhr_dead_cases(), al_append(xav_pol_neg_s1_nhr_dead2_cases(), al_append(xav_pol_neg_s1_nhr_scope_cases(), al_append(xav_pol_neg_s1_nhr_lane_slot_cases(), al_append(xav_pol_neg_s1_nhr_fphdr_cases(), xav_pol_neg_s1_nhr_cmp_cases()))))))))), al_append(xav_pol_neg_s1_ipra_cases(), al_append(xav_pol_neg_s1_r2_cases(), al_append(xav_pol_neg_isr_cases(), al_append(al_append(xav_pol_neg_tsv_all(), xav_pol_neg_fp3_cases()), al_append(xav_pol_neg_bsx_cases(), al_append(al_append(xav_pol_neg_link_cases_a(), xav_pol_neg_link_cases_b()), al_append(xav_pol_neg_link_adr_cases(), al_append(xav_pol_neg_vscr_cases(), al_append(xav_pol_neg_vscr_ext_cases(), al_append(xav_pol_neg_r191_low4_cases(), xav_pol_neg_r360_cases())))))))))))))))))))
   );
   const auto [oku, erru] = xav_run_rslots_ubnd_unit_tests(rt_a);
   if (al_is_null(oku)) {

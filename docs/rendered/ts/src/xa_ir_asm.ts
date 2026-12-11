@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -338,6 +337,14 @@ export function xaOpIdM2(op: string): bigint {
     return 142n;
   } else if (al_equal(op, "movsx-rm16")) {
     return 143n;
+  } else if (al_equal(op, "movzx-rm16")) {
+    return 245n;
+  } else if (al_equal(op, "movzx-rx16")) {
+    return 246n;
+  } else if (al_equal(op, "mov-rx32-1")) {
+    return 247n;
+  } else if (al_equal(op, "mov-xr32-1")) {
+    return 248n;
   } else if (al_equal(op, "mov-mr16")) {
     return 144n;
   } else if (al_equal(op, "movsx-rr")) {
@@ -2506,6 +2513,9 @@ export function xaPeepFwdDst(x: unknown): unknown {
     case 44n:
     case 187n:
     case 163n:
+    case 245n:
+    case 246n:
+    case 247n:
     {
       return nth(1n, x);
     }
@@ -2644,6 +2654,7 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 45n:
     case 188n:
     case 190n:
+    case 248n:
     case 71n:
     case 75n:
     case 136n:
@@ -2784,6 +2795,9 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 42n:
     case 44n:
     case 187n:
+    case 245n:
+    case 246n:
+    case 247n:
     case 56n:
     case 57n:
     case 58n:
@@ -2907,6 +2921,10 @@ export function xaPeepEflagsDeadP(xs: unknown, depth: unknown): unknown {
         case 197n:
         case 210n:
         case 211n:
+        case 245n:
+        case 246n:
+        case 247n:
+        case 248n:
         case 56n:
         case 70n:
         case 71n:
@@ -3761,6 +3779,7 @@ export function xaGcdMemop(ins: unknown): unknown {
     case 2n:
     case 135n:
     case 143n:
+    case 245n:
     case 38n:
     {
       return [
@@ -3777,6 +3796,7 @@ export function xaGcdMemop(ins: unknown): unknown {
               return 4n;
             }
             case 143n:
+            case 245n:
             {
               return 2n;
             }
@@ -3912,6 +3932,8 @@ export function xaGcdMemop(ins: unknown): unknown {
     case 210n:
     case 120n:
     case 148n:
+    case 246n:
+    case 247n:
     {
       return [nth(2n, ins), null, null, 5n];
     }
@@ -3921,6 +3943,7 @@ export function xaGcdMemop(ins: unknown): unknown {
     case 188n:
     case 190n:
     case 211n:
+    case 248n:
     {
       return [nth(1n, ins), null, null, 5n];
     }
@@ -4045,6 +4068,7 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 38n:
     case 135n:
     case 143n:
+    case 245n:
     {
       return [1n];
     }
@@ -4072,6 +4096,8 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 187n:
     case 120n:
     case 148n:
+    case 246n:
+    case 247n:
     {
       return [1n, 3n];
     }
@@ -4090,6 +4116,7 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 45n:
     case 188n:
     case 190n:
+    case 248n:
     {
       return [2n, 3n];
     }
@@ -6026,6 +6053,22 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     case 244n:
     {
       return "  rep stosq\n";
+    }
+    case 245n:
+    {
+      return xaCat5("  movzx ", xaRegName(nth(1n, ins)), ", word ptr ", xaGasMem(nth(2n, ins), nth(3n, ins)), "\n");
+    }
+    case 246n:
+    {
+      return xaGasRxDisp("  movzx ", xaRegName(nth(1n, ins)), ", word ptr ", nth(2n, ins), nth(3n, ins), 1n, xaIdxDisp(ins));
+    }
+    case 247n:
+    {
+      return xaGasRxDisp("  mov ", xaReg32Name(nth(1n, ins)), ", dword ptr ", nth(2n, ins), nth(3n, ins), 1n, xaIdxDisp(ins));
+    }
+    case 248n:
+    {
+      return xaGasXrDisp("  mov dword ptr ", nth(1n, ins), nth(2n, ins), 1n, xaIdxDisp(ins), xaReg32Name(nth(3n, ins)));
     }
     case 161n:
     {

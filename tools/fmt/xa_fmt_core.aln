@@ -200,10 +200,10 @@
       (xaf-line-has-cmt-loop s st n m0 nil))))
 
 ;; Scan backward for the final newline byte to isolate a string's last line.
-(def xaf-find-last-nl (s i)
+(def xaf-find-last-nl ((s str) (i i64)) -> i64
   (cond
     ((fx< i 0) -1)
-    ((fx= (at s i) 10) i)
+    ((fx= (byte s i) 10) i)
     (t (xaf-find-last-nl s (fx- i 1)))))
 
 ;;; ============================================================================
@@ -221,49 +221,34 @@
 ;;; Synthetic/modified nodes have start = -1.
 
 ;; Construct a CST item pairing a node with its leading trivia and end-of-line comment.
-(def xaf-mk-item (triv node eol)
-  (vec 'item triv node eol))
+(defmacro xaf-mk-item (triv node eol)
+  `(vec 'item ,triv ,node ,eol))
 
 ;; Access the leading comments and blank-line markers attached to a CST item.
-(def xaf-item-triv (it) (at it 1))
+(defmacro xaf-item-triv (it) `(at ,it 1))
 ;; Access the underlying CST node wrapped by an item.
-(def xaf-item-node (it) (at it 2))
+(defmacro xaf-item-node (it) `(at ,it 2))
 ;; Access the trailing same-line comment string attached to a CST item.
-(def xaf-item-eol (it) (at it 3))
+(defmacro xaf-item-eol (it) `(at ,it 3))
 
 ;; Read the structural tag ('atom, 'quote, 'list, 'vec, or 'dot) of a CST node.
-(def xaf-node-kind (nd) (at nd 0))
+(defmacro xaf-node-kind (nd) `(at ,nd 0))
 
 ;; Read a CST node's original source start offset (-1 for rewritten synthetic nodes).
-(def xaf-node-start (nd)
-  (let ((k (at nd 0)))
-    (cond
-      ((eq k 'atom) (at nd 3))
-      ((eq k 'quote) (at nd 3))
-      ((eq k 'dot) (at nd 4))
-      (t (at nd 3)))))
+(def xaf-node-start ((nd vec)) -> i64
+  (if (eq (at nd 0) 'dot) (at nd 4) (at nd 3)))
 
 ;; Read a CST node's original source end offset for verbatim span emission.
-(def xaf-node-end (nd)
-  (let ((k (at nd 0)))
-    (cond
-      ((eq k 'atom) (at nd 4))
-      ((eq k 'quote) (at nd 4))
-      ((eq k 'dot) (at nd 5))
-      (t (at nd 4)))))
+(def xaf-node-end ((nd vec)) -> i64
+  (if (eq (at nd 0) 'dot) (at nd 5) (at nd 4)))
 
 ;; Read a CST node's original starting column to compute reindentation deltas.
-(def xaf-node-col (nd)
-  (let ((k (at nd 0)))
-    (cond
-      ((eq k 'atom) (at nd 5))
-      ((eq k 'quote) (at nd 5))
-      ((eq k 'dot) (at nd 6))
-      (t (at nd 5)))))
+(def xaf-node-col ((nd vec)) -> i64
+  (if (eq (at nd 0) 'dot) (at nd 6) (at nd 5)))
 
 ;; Distinguish symbol atoms (including |...| escapes) from strings and numeric literals.
-(def xaf-is-sym-node (nd)
-  (and (eq (at nd 0) 'atom) (at nd 6)))
+(defmacro xaf-is-sym-node (nd)
+  `(let ((nd# ,nd)) (and (eq (at nd# 0) 'atom) (at nd# 6))))
 
 ;; Exactly parse-lisp's number grammar (xa-std-is-int-str / xa-std-fl-lit-p): an integer is -?DIGITS; an f64 literal is
 ;; [+-]?DIGITS(.DIGITS)?([eE][+-]?DIGITS)? with a fraction or an exponent and nothing left over. Everything else (`+5`, `1.`,
@@ -276,26 +261,29 @@
       (if (and (fx>= c 48) (fx<= c 57)) (xaf-digits-end s (fx+ i 1) n) i))))
 
 ;; Validate and advance past an optional float exponent (`e`/`E` with sign and digits).
-(def xaf-exp-end (s i n)
-  (if (and (fx< i n) (or (fx= (at s i) 101) (fx= (at s i) 69)))
-    (let* ((j (if (and (fx< (fx+ i 1) n) (or (fx= (at s (fx+ i 1)) 45) (fx= (at s (fx+ i 1)) 43))) (fx+ i 2) (fx+ i 1)))
+(def xaf-exp-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (let ((c (byte s i))) (or (fx= c 101) (fx= c 69))))
+    (let* ((j (if (and (fx< (fx+ i 1) n)
+                       (let ((c1 (byte s (fx+ i 1)))) (or (fx= c1 45) (fx= c1 43))))
+                (fx+ i 2)
+                (fx+ i 1)))
            (k (xaf-digits-end s j n)))
       (if (fx= k j) -1 k))
     i))
 
 ;; Classify whether an unquoted atom token parses as an integer or f64 literal in parse-lisp.
-(def xaf-atom-is-num-p (raw)
+(def xaf-atom-is-num-p ((raw str)) -> bool
   (let ((n (len raw)))
     (if (fx= n 0)
       nil
-      (let ((c0 (at raw 0)))
-        (if (not (or (and (fx>= c0 48) (fx<= c0 57)) (fx= c0 45) (fx= c0 43)))
+      (let ((c0 (byte raw 0)))
+        (if (or (fx> c0 57) (not (or (fx>= c0 48) (fx= c0 45) (fx= c0 43))))
           nil
           (let* ((i1 (if (or (fx= c0 45) (fx= c0 43)) 1 0))
                  (e1 (xaf-digits-end raw i1 n)))
             (if (fx= e1 i1)
               nil
-              (let* ((dot (and (fx< e1 n) (fx= (at raw e1) 46)))
+              (let* ((dot (and (fx< e1 n) (fx= (byte raw e1) 46)))
                      (e2 (if dot (xaf-digits-end raw (fx+ e1 1) n) e1)))
                 (cond
                   ((and dot (fx= e2 (fx+ e1 1))) nil)
@@ -326,8 +314,8 @@
       low)))
 
 ;; Return the canonical lowercased matching key of a symbol node, or nil for non-symbols.
-(def xaf-sym-low (nd)
-  (if (xaf-is-sym-node nd) (at nd 2) nil))
+(defmacro xaf-sym-low (nd)
+  `(let ((nd# ,nd)) (if (and (eq (at nd# 0) 'atom) (at nd# 6)) (at nd# 2) nil)))
 
 ;; Extract the lowercased head symbol name of a non-empty list node for form dispatch.
 (def xaf-list-head-low ((nd vec))
@@ -336,33 +324,30 @@
       (if (null hd) nil (xaf-sym-low (xaf-item-node hd))))
     nil))
 
-;; Scan an escaped string or |symbol| in one pass, carrying the last line start.
+;; Advance line-start offset `ls` to the byte immediately after the last `\n` in `[i, end)` using SIMD byte search.
+(def- xaf-last-nl-in ((src str) (i i64) (end i64) (ls i64)) -> i64
+  (let ((nl (bytes-find-byte-in src i end 10)))
+    (if (fx< nl 0) ls (xaf-last-nl-in src (fx+ nl 1) end (fx+ nl 1)))))
+
+;; Scan an escaped string or |symbol| using SIMD delimiter/escape search, carrying the last line start (skip when `ls < 0`).
 (def xaf-skip-lit-loop ((src str) (i i64) (n i64) (term i64) (ls i64))
   (if (fx>= i n)
     (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|") ls)
-    (let* ((c (byte src i))
-           (next (fx+ i 1)))
-      (cond
-        ((fx= c term) (values t next ls))
-        ((fx= c 92)
-         (if (fx>= next n)
-           (xaf-skip-lit-loop src n n term ls)
-           (let ((after (fx+ next 1)))
-             (xaf-skip-lit-loop src after n term (if (fx= (byte src next) 10) after ls)))))
-        (t (xaf-skip-lit-loop src next n term (if (fx= c 10) next ls)))))))
+    (let ((q (bytes-find-byte-in src i n term)))
+      (if (fx< q 0)
+        (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|") ls)
+        (let ((bs (bytes-find-byte-in src i q 92)))
+          (if (fx< bs 0)
+            (values t (fx+ q 1) (if (fx< ls 0) ls (xaf-last-nl-in src i q ls)))
+            (let ((after (fx+ bs 2)))
+              (if (fx>= after n)
+                (values nil (if (fx= term 34) "Unterminated string literal" "Unterminated |symbol|") ls)
+                (xaf-skip-lit-loop src after n term
+                  (if (fx< ls 0) ls (xaf-last-nl-in src i after ls)))))))))))
 
-;; Check whether an ASCII string contains any uppercase A..Z byte, avoiding string-downcase allocation when already lowercase.
-(def- xaf-has-upper-p ((s str) (i i64) (n i64)) -> bool
-  (if (fx>= i n)
-    nil
-    (let ((c (byte s i)))
-      (if (and (fx>= c 65) (fx<= c 90))
-        t
-        (xaf-has-upper-p s (fx+ i 1) n)))))
-
-;; Return `s` unchanged when already lowercase, falling back to `string-downcase` only when A..Z is present.
-(def- xaf-fast-downcase ((s str)) -> str
-  (if (xaf-has-upper-p s 0 (len s)) (string-downcase s) s))
+;; Return `s` lowercased via the runtime SWAR zero-alloc fast path (returns `s` directly when already lowercase).
+(defmacro xaf-fast-downcase (s)
+  `(string-downcase ,s))
 
 ;; Advance past contiguous horizontal ASCII whitespace (` `, `\t`, `\r`) in a tight loop.
 (def- xaf-skip-horiz-ws ((src str) (i i64) (n i64)) -> i64
@@ -383,23 +368,29 @@
         (values txt end))
       (values "" p))))
 
-;; Advance past leading trivia, also tracking current line-start offset ls in O(1).
+;; Advance past leading trivia, also tracking current line-start offset ls in O(1) via SIMD newline checks.
 ;; Collect leading comments and blank-line separators preceding the next token.
 (def xaf-scan-trivia-loop ((src str) (i i64) (n i64) (nls i64) (ls i64) acc)
   (if (fx>= i n)
-    (values (reverse acc) i ls)
+    (values (if (null acc) nil (reverse acc)) i ls)
     (let ((c (byte src i)))
       (cond
         ((or (fx= c 32) (fx= c 9) (fx= c 13))
          (xaf-scan-trivia-loop src (xaf-skip-horiz-ws src (fx+ i 1) n) n nls ls acc))
         ((fx= c 10)
          ;; Keep the latest line start and emit a blank marker exactly when the count reaches two.
-         (let* ((next (bytes-skip-ws src (fx+ i 1)))
-                (last (xaf-find-last-nl src (fx- next 1)))
-                (blank (or (fx> nls 0) (fx> last i)))
-                (n2 (if blank 2 1)))
-           (xaf-scan-trivia-loop src next n n2 (fx+ last 1)
-             (if (and blank (fx< nls 2)) (cons (cons 'blank 1) acc) acc))))
+         (let* ((i1 (fx+ i 1))
+                (next (bytes-skip-ws src i1))
+                (nl2 (bytes-find-byte-in src i1 next 10)))
+           (if (fx< nl2 0)
+             (if (and (fx= nls 0) (null acc) (fx< next n) (not (fx= (byte src next) 59)))
+               (values nil next i1)
+               (let ((blank (fx> nls 0)))
+                 (xaf-scan-trivia-loop src next n (if blank 2 1) i1
+                   (if (and blank (fx< nls 2)) (cons (cons 'blank 1) acc) acc))))
+             (let ((ls2 (xaf-last-nl-in src (fx+ nl2 1) next (fx+ nl2 1))))
+               (xaf-scan-trivia-loop src next n 2 ls2
+                 (if (fx< nls 2) (cons (cons 'blank 1) acc) acc))))))
         ((fx= c 59)
          (let* ((nl (bytes-find-byte src i 10))
                 (end (if (fx< nl 0) n nl))
@@ -407,7 +398,7 @@
                 (nxt (if (fx< nl 0) n (fx+ nl 1)))
                 (ls2 (if (fx< nl 0) ls (fx+ nl 1))))
            (xaf-scan-trivia-loop src nxt n 1 ls2 (cons (cons 'cmt txt) acc))))
-        (t (values (reverse acc) i ls))))))
+        (t (values (if (null acc) nil (reverse acc)) i ls))))))
 
 ;; Wrap pending quote prefixes inside-out, scanning for trailing comments only on the complete item.
 (def- xaf-attach-node ((src str) (node vec) (end-pos i64) (quotes (list vec)) (triv (list pair)))
@@ -441,6 +432,15 @@
                  (xaf-item-node tail-it)
                  (xaf-item-eol tail-it))))
 
+;; Constant 94-entry printable ASCII 1-byte string table (bytes 33..126) stored in read-only data so 1-char atoms avoid `sub` and allocation.
+(def- xaf-ascii33 () -> vec
+  '#("!" "\"" "#" "$" "%" "&" "'" "(" ")" "*" "+" "," "-" "." "/"
+     "0" "1" "2" "3" "4" "5" "6" "7" "8" "9" ":" ";" "<" "=" ">" "?"
+     "@" "A" "B" "C" "D" "E" "F" "G" "H" "I" "J" "K" "L" "M" "N" "O"
+     "P" "Q" "R" "S" "T" "U" "V" "W" "X" "Y" "Z" "[" "\\" "]" "^" "_"
+     "`" "a" "b" "c" "d" "e" "f" "g" "h" "i" "j" "k" "l" "m" "n" "o"
+     "p" "q" "r" "s" "t" "u" "v" "w" "x" "y" "z" "{" "|" "}" "~"))
+
 ;; Finish one streaming item at top level; otherwise tail-call the specialized reader.
 (defmacro xaf-parse-next (single loop src pos n ls frames item ritems)
   (let ((resume `(,loop ,src ,pos ,n ,ls ,frames nil (cons ,item ,ritems))))
@@ -473,6 +473,20 @@
              (bind (eol next) (xaf-scan-eol-cmt src end-pos n)
                (xaf-parse-next ,single ,loop src next n ls frames (vec 'item triv node eol) ritems)))))))))
 
+;; Inline common-case attach when `quotes` is nil and next byte is `)` or ` ` + non-comment token, skipping the call to `attach`.
+(defmacro xaf-parse-attach-fast (single loop attach src end-pos n ls frames quotes triv ritems node)
+  `(let ((ep# ,end-pos) (nd# ,node))
+     (if (and (null ,quotes) (fx< ep# ,n))
+       (let ((c1# (byte ,src ep#)))
+         (cond
+           ((or (fx= c1# 41) (fx= c1# 10))
+            (xaf-parse-next ,single ,loop ,src ep# ,n ,ls ,frames (vec 'item ,triv nd# "") ,ritems))
+           ((and (fx= c1# 32) (fx< (fx+ ep# 1) ,n)
+                 (let ((c2# (byte ,src (fx+ ep# 1)))) (and (fx> c2# 32) (not (fx= c2# 59)))))
+            (xaf-parse-next ,single ,loop ,src (fx+ ep# 1) ,n ,ls ,frames (vec 'item ,triv nd# "") ,ritems))
+           (t (,attach ,src ep# ,n ,ls ,frames ,quotes ,triv ,ritems nd#))))
+       (,attach ,src ep# ,n ,ls ,frames ,quotes ,triv ,ritems nd#))))
+
 ;; Generate both readers from one scanner so full and streaming mode recognize identical tokens.
 (defmacro xaf-define-parse-loop (single loop attach)
   `(def- ,loop ((src str) (i i64) (n i64) (ls i64) (frames (list vec))
@@ -484,7 +498,7 @@
        (if (fx>= p n)
          (if (or (pairp frames) (pairp quotes))
            (xaf-parse-error ,single "Unclosed '(' or '#(' or dangling quote" n ls1)
-           ,(if single '(values 'eof nil n ls1) '(values t (reverse ritems) triv)))
+           ,(if single '(values 'eof nil n ls1) '(values t (if (or (null ritems) (null (cdr ritems))) ritems (reverse ritems)) triv)))
          (let ((c (byte src p)))
            (cond
              ((or (fx= c 39) (fx= c 96) (fx= c 44))
@@ -503,14 +517,19 @@
                        (start (at fr 1))
                        (col (at fr 2))
                        (end-pos (fx+ p 1))
-                       (dotted (xaf-dot-penult-p ritems)))
+                       (dotted (and (pairp ritems) (pairp (cdr ritems)) (pairp (cddr ritems))
+                                    (let ((dnd (at (cadr ritems) 2)))
+                                      (and (eq (at dnd 0) 'atom)
+                                           (let ((draw (at dnd 1)))
+                                             (and (fx= (len draw) 1) (fx= (byte draw 0) 46))))))))
                   (if (and dotted (eq kind 'vec))
                     (xaf-parse-error ,single "Dotted pair syntax not allowed inside vector literal" p ls1)
                     (let ((node (if dotted
                                   (vec 'dot (reverse (cddr ritems)) (xaf-merge-dot-tail (cadr ritems) (car ritems))
                                     triv start end-pos col)
-                                  (vec kind (reverse ritems) triv start end-pos col))))
-                      (,attach src end-pos n ls1 (cdr frames) (at fr 4) (at fr 5) (at fr 3) node))))))
+                                  (vec kind (if (or (null ritems) (null (cdr ritems))) ritems (reverse ritems))
+                                    triv start end-pos col))))
+                      (xaf-parse-attach-fast ,single ,loop ,attach src end-pos n ls1 (cdr frames) (at fr 4) (at fr 5) (at fr 3) node))))))
              ((or (fx= c 34) (fx= c 124))
               (bind (ok end-pos ls2) (xaf-skip-lit-loop src (fx+ p 1) n c ls1)
                 (if (null ok)
@@ -519,11 +538,18 @@
                          (node (vec 'atom raw (if (fx= c 34) raw (xaf-bar-low raw)) p end-pos (fx- p ls1) (not (fx= c 34)))))
                     (,attach src end-pos n ls2 frames quotes triv ritems node)))))
              (t
-              (let* ((end-pos (bytes-scan-atom src p))
-                     (raw (sub src p end-pos))
-                     (numeric (and (or (fx= c 45) (fx= c 43) (and (fx>= c 48) (fx<= c 57))) (xaf-atom-is-num-p raw)))
-                     (node (vec 'atom raw (xaf-fast-downcase raw) p end-pos (fx- p ls1) (not numeric))))
-                (,attach src end-pos n ls1 frames quotes triv ritems node)))))))))
+              (let ((end-pos (bytes-scan-atom src p)))
+                (if (and (fx= (fx- end-pos p) 1) (fx>= c 33) (fx<= c 126))
+                  (let* ((tbl (xaf-ascii33))
+                         (raw (at tbl (fx- c 33)))
+                         (low (if (and (fx>= c 65) (fx<= c 90)) (at tbl (fx- c 1)) raw))
+                         (symp (not (and (fx>= c 48) (fx<= c 57))))
+                         (node (vec 'atom raw low p end-pos (fx- p ls1) symp)))
+                    (xaf-parse-attach-fast ,single ,loop ,attach src end-pos n ls1 frames quotes triv ritems node))
+                  (let* ((raw (sub src p end-pos))
+                         (numeric (and (fx<= c 57) (or (fx>= c 48) (fx= c 45) (fx= c 43)) (xaf-atom-is-num-p raw)))
+                         (node (vec 'atom raw (string-downcase raw) p end-pos (fx- p ls1) (not numeric))))
+                    (xaf-parse-attach-fast ,single ,loop ,attach src end-pos n ls1 frames quotes triv ritems node)))))))))))
 
 ;; Full-file reader collects the top-level items and trailing trivia.
 (xaf-define-parse-add nil xaf-parse-add-fast xaf-parse-loop)
@@ -587,13 +613,13 @@
 
 ;; Test whether `name` is registered in `bound`'s macro set without allocating a prefixed lookup key.
 (def- xaf-has-mac-p ((name str) (bound map)) -> bool
-  (let ((ms (get bound "__xaf_mac_set__")))
+  (let ((ms (get-or bound '__xaf_mac_set__ nil)))
     (and (not (null ms)) (has ms name))))
 
-;; Record one macro name into `bound`'s `"__xaf_mac_set__"` sub-map.
+;; Record one macro name into `bound`'s `'__xaf_mac_set__` sub-map.
 (def- xaf-put-mac ((bmap map) (name str)) -> map
-  (let ((ms (get bmap "__xaf_mac_set__")))
-    (put bmap "__xaf_mac_set__" (put (if (null ms) (map) ms) name t))))
+  (let ((ms (get-or bmap '__xaf_mac_set__ nil)))
+    (put bmap '__xaf_mac_set__ (put (if (null ms) (map) ms) name t))))
 
 ;; Record one local top-level def name into `bound`'s `"__xaf_ldef_set__"` sub-map.
 (def- xaf-put-ldef ((bmap map) (name str)) -> map
@@ -607,7 +633,7 @@
                 (or (equal hn "xa-asm") (equal hn "xa-emit")
                     (equal hn "xa-cmod-upd") (equal hn "xa-fnctx-upd")))
            (xaf-has-mac-p hn bound)
-           (and (has bound "__xaf_ext_imp__")
+           (and (not (null (get-or bound '__xaf_ext_imp__ nil)))
                 (let ((ls (get bound "__xaf_ldef_set__")))
                   (or (null ls) (not (has ls hn))))
                 (not (xaf-thread-bad-head-p hn))
@@ -713,7 +739,7 @@
                (cond
                  ((null modn) (xaf-collect-imports-pass2 (cdr items) mmods bmap))
                  ((not (has mmods modn))
-                  (xaf-collect-imports-pass2 (cdr items) mmods (put bmap "__xaf_ext_imp__" t)))
+                  (xaf-collect-imports-pass2 (cdr items) mmods (put bmap '__xaf_ext_imp__ t)))
                  (t
                   (let* ((mmacs (get-or mmods modn nil))
                          (rest (cddr xs))
@@ -1445,7 +1471,7 @@
              (all-tmaps (if (null bmap) nil (get bmap "__xaf_mtypes__")))
              (fn-tps (if (null bmap) nil (get bmap "__xaf_fn_tparams__")))
              (evars (if (null bmap) nil (get bmap "__xaf_evars__")))
-             (has-ext (and (not (null bmap)) (has bmap "__xaf_ext_imp__"))))
+             (has-ext (and (not (null bmap)) (not (null (get-or bmap '__xaf_ext_imp__ nil))))))
          (xaf-node-has-bang-type-loop
            (list (vec (xaf-item-node (cadr (at lhs-nd 1))) tmap fn-tps t))
            all-tmaps has-ext evars (map)))))

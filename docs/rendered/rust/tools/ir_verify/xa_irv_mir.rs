@@ -235,7 +235,11 @@ fn xav_amir_rrip_raw_lbl_p(lbl: Val, code_lbls: XaiStrSet) -> bool {
                 if (lbl == "rt_has_f16c") {
                     true
                 } else {
-                    (if (lbl == "rt_has_fsgsbase") { true } else { xav_str_starts_with_p(lbl, "xpc_") })
+                    if (lbl == "rt_has_fsgsbase") {
+                        true
+                    } else {
+                        (if (lbl == "rt_hash_seed") { true } else { xav_str_starts_with_p(lbl, "xpc_") })
+                    }
                 }
             }
         } else {
@@ -863,7 +867,7 @@ fn xav_amir_d4a_priv_op_p(op: i64) -> bool {
     (((op >= 227) && (op <= 234)) || (op == 237))
 }
 
-/// Scan one MIR instruction list `insts` for D4a privileged ISA opcodes in an unprivileged AIR-bound dump.
+/// Scan one MIR instruction list `insts` for D4a privileged ISA opcodes (`227..234`, `237`) with zero helper calls.
 // local
 fn xav_amir_unpriv_d4a_insts(insts: Val, fn_name: String, idx: i64) -> Option<String> {
     if insts.is_none() {
@@ -871,8 +875,10 @@ fn xav_amir_unpriv_d4a_insts(insts: Val, fn_name: String, idx: i64) -> Option<St
     } else {
         let ins = head(insts);
         if (pairp(ins) &&
-            al_truthy(&(fixnump(head(ins)))) &&
-            al_truthy(&(xav_amir_d4a_priv_op_p(head(ins))))) {
+            al_truthy(&({
+                let op = head(ins);
+                (if al_truthy(&(fixnump(op))) { ((op >= 227) && ((op <= 234) || (op == 237))) } else { None })
+            }))) {
             concat(fn_name, "@", idx.to_string(), ": forbidden privileged ISA op in unprivileged AIR-bound MIR: ", head(ins).to_string())
         } else {
             xav_amir_unpriv_d4a_insts(tail(insts), fn_name, al_wrap((idx + 1)))
@@ -886,8 +892,13 @@ pub fn xav_amir_check_unpriv_d4a_fns(mir_fns: Val) -> Option<String> {
         None
     } else {
         let fe = head(mir_fns);
-        let e = if (pairp(fe) && (xav_list_len(fe) >= 5) && pairp(nth(4, fe))) {
-            xav_amir_unpriv_d4a_insts(nth(4, fe), (nth(0, fe)).to_string(), 0)
+        let t4 = if (pairp(fe) && pairp(tail(fe)) && pairp(tail(tail(fe))) && pairp(tail(tail(tail(fe))))) {
+            tail(tail(tail(tail(fe))))
+        } else {
+            None
+        };
+        let e = if (pairp(t4) && pairp(head(t4))) {
+            xav_amir_unpriv_d4a_insts(head(t4), head(fe).to_string(), 0)
         } else {
             None
         };
@@ -930,12 +941,12 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
         let alen = xav_list_len(ins);
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 244) ||
+            (op > 248) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
             (op == 182)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..244: ", op.to_string())
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..248: ", op.to_string())
         } else {
             match op {
                 0 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
@@ -992,7 +1003,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": invalid VEX yyy operand in op ", op.to_string())
                     }
                 }
-                40 | 42 | 44 | 187 | 120 => {
+                40 | 42 | 44 | 187 | 120 | 246 | 247 => {
                     if (!(((alen == 4) || (alen == 5)) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
@@ -1040,7 +1051,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         None
                     }
                 }
-                41 | 43 | 45 | 188 => {
+                41 | 43 | 45 | 188 | 248 => {
                     if (!(((alen == 4) || (alen == 5)) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
@@ -1079,14 +1090,14 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": invalid mov-mi64 operand in op 142")
                     }
                 }
-                143 => {
+                143 | 245 => {
                     if ((alen == 4) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
                         al_truthy(&(xav_i32_ok_p(xav_i3(ins))))) {
                         None
                     } else {
-                        concat(fn_name, "@", idx.to_string(), ": invalid movzx-rm16 operand in op 143")
+                        concat(fn_name, "@", idx.to_string(), ": invalid movzx-rm16 operand in op ", op.to_string())
                     }
                 }
                 144 => {
@@ -1462,7 +1473,7 @@ pub fn xav_amir_rw_masks(ins: Val) -> Val {
             let b = xav_bitm(xav_i1(ins));
             (b, b, 0, 0)
         }
-        143 => {
+        143 | 245 => {
             (xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)), 0, 0)
         }
         144 => {
@@ -1493,7 +1504,7 @@ pub fn xav_amir_mem_info(ins: Val) -> Val {
         3 | 142 => {
             (3, xav_i1(ins), xav_i2(ins), 8)
         }
-        143 => {
+        143 | 245 => {
             (1, xav_i2(ins), xav_i3(ins), 2)
         }
         144 => {
@@ -1886,7 +1897,10 @@ pub fn xav_amir_rt_nhr_safe_p(tgt: String, strict_noalloc: XaiStrSet) -> bool {
                     (!(tgt == "rt_rem_slot")) &&
                     (
                         (!(tgt == "rt_w1d_in_nursery")) &&
-                        ((!(tgt == "rt_w1d_vec_writable")) && (!(al_truthy(&(string_eq_at(tgt, 0, "rt_arena_"))))))
+                        (
+                            (!(tgt == "rt_w1d_vec_writable")) &&
+                            ((!(tgt == "rt_w1d_hash_seed")) && (!(al_truthy(&(string_eq_at(tgt, 0, "rt_arena_"))))))
+                        )
                     )
                 )
             )
@@ -2222,7 +2236,7 @@ fn xav_amir_nhr_scan_insts(insts: Vec<Val>, idx: i64, blk_start: i64, imap: Val,
         };
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 244) ||
+            (op > 248) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
@@ -3264,7 +3278,7 @@ pub fn xav_amir_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_au
             let d = xav_i2(ins);
             (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
-        141 | 143 => {
+        141 | 143 | 245 => {
             let d = xav_i1(ins);
             (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
         }
@@ -3727,7 +3741,7 @@ fn xav_amir_update_vkind_b(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux:
 /// GPR-to-XMM movq/cvtsi2sd (79/92). A frame address copied there would reload with no frame provenance.
 pub fn xav_amir_escape_src(ins: Vec<Val>) -> i64 {
     match head(ins) {
-        3 | 39 | 41 | 43 | 45 | 188 | 190 | 72 | 73 | 74 | 136 | 144 => {
+        3 | 39 | 41 | 43 | 45 | 188 | 190 | 248 | 72 | 73 | 74 | 136 | 144 => {
             xav_i3(ins)
         }
         17 | 71 | 79 | 92 => {
@@ -4546,14 +4560,14 @@ fn xav_amir_llbl_step(ins: Vec<Val>, prev_ins: Val, fpm: XaiFpMap, fpm1: XaiFpMa
         } else {
             (m0 & ((b ^ 65535) & 65535))
         }
-    } } else { (if ((op == 2) || (op == 38) || (op == 135) || (op == 143)) { {
+    } } else { (if ((op == 2) || (op == 38) || (op == 135) || (op == 143) || (op == 245)) { {
         let b = xav_bit(nth(1, ins));
         let w = {
             match op {
                 38 => {
                     1
                 }
-                143 => {
+                143 | 245 => {
                     2
                 }
                 135 => {
@@ -4570,7 +4584,13 @@ fn xav_amir_llbl_step(ins: Vec<Val>, prev_ins: Val, fpm: XaiFpMap, fpm1: XaiFpMa
         } else {
             (m0 & ((b ^ 65535) & 65535))
         }
-    } } else { (if ((op == 40) || (op == 42) || (op == 44) || (op == 187) || (op == 120)) { {
+    } } else { (if ((op == 40) ||
+        (op == 42) ||
+        (op == 44) ||
+        (op == 187) ||
+        (op == 120) ||
+        (op == 246) ||
+        (op == 247)) { {
         let b = xav_bit(nth(1, ins));
         if (al_truthy(&(xav_amir_llbl_reg_p(fpm, nth(2, ins)))) ||
             al_truthy(&(xav_amir_llbl_reg_p(fpm, nth(3, ins)))) ||
@@ -4682,7 +4702,16 @@ fn xav_amir_addr_read_op_p(op: i64) -> bool {
                                     (op == 187) ||
                                     (
                                         (op == 53) ||
-                                        ((op == 70) || ((op == 72) || ((op == 73) || ((op == 120) || ((op == 135) || (op == 143))))))
+                                        (
+                                            (op == 70) ||
+                                            (
+                                                (op == 72) ||
+                                                (
+                                                    (op == 73) ||
+                                                    ((op == 120) || ((op == 135) || ((op == 143) || ((op == 245) || ((op == 246) || (op == 247))))))
+                                                )
+                                            )
+                                        )
                                     )
                                 )
                             )

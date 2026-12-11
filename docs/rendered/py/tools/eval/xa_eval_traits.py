@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 233 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
 # effects: pmap=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -16,10 +16,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -29,7 +29,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -41,8 +41,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -315,8 +315,8 @@ def xae_trait_join_keys(ps, args, tp: str, tr: str, smap, acc: str) -> str:
 # variable, joining their keys with the most-specific join of xae-tcon-bind-loop (fixnum with BigInt selects int,
 # an int or i64 with an f64 under a num impl selects num). When the keys do not join (or the join has no impl) the
 # self argument decides, and the argument checks then report the mismatch. Returns nil when no impl applies.
-def xae_trait_disp_key(tr: str, m: str, self: int, arg_vals, smap):
-    trec = xae_lookup_trait(tr, smap)
+# Fast trait dispatch helper reusing pre-fetched `trec` to avoid duplicate trait registry lookups and symbol interning.
+def xae_trait_disp_key_trec(trec, tr: str, m: str, self: int, arg_vals, smap):
     rec = (None if (trec is None) else xae_trait_method_rec(al_at(trec, 2), m))
     j = (
         ""
@@ -327,6 +327,10 @@ def xae_trait_disp_key(tr: str, m: str, self: int, arg_vals, smap):
         return j
     else:
         return xae_trait_resolve_val(tr, nth(self, arg_vals), smap)
+
+# Resolves the concrete impl type name for a trait method call via `xae-lookup-trait` and `xae-trait-disp-key-trec`.
+def xae_trait_disp_key(tr: str, m: str, self: int, arg_vals, smap):
+    return xae_trait_disp_key_trec(xae_lookup_trait(tr, smap), tr, m, self, arg_vals, smap)
 
 # Registry key of a parameterized impl's element constraints #(kind position-names position-traits).
 def xae_impl_par_key(tr: str, ty: str) -> str:
@@ -538,8 +542,8 @@ def xae_trait_chk_arg_loop(ps, args, tp: str, ty: str, tr: str, m: str, i: int, 
 
 # Gives a dispatched trait-method call the typechecker's argument-type diagnostic instead of the generic
 # parameter guard, so `alien-eval` rejects a mixed-type call with the same message the compiler emits.
-def xae_trait_chk_arg_tys(tr: str, m: str, ty: str, arg_vals, smap) -> bool:
-    trec = xae_lookup_trait(tr, smap)
+# Fast argument-type check reusing pre-fetched `trec` to skip redundant trait table interning.
+def xae_trait_chk_arg_tys_trec(trec, tr: str, m: str, ty: str, arg_vals, smap) -> bool:
     if (trec is None):
         return True
     else:
@@ -549,10 +553,13 @@ def xae_trait_chk_arg_tys(tr: str, m: str, ty: str, arg_vals, smap) -> bool:
         else:
             return xae_trait_chk_arg_loop(al_at(rec, 1), arg_vals, al_at(trec, 1), ty, tr, m, 1, smap)
 
-# Wraps a trait method in a dispatcher descriptor closure so an ordinary call resolves the impl at run time while
-# still honouring lexical shadowing (a let/param binding of the name is found before this global).
+# Checks dispatched trait-method arguments against the trait signature, delegating to `xae-trait-chk-arg-tys-trec`.
+def xae_trait_chk_arg_tys(tr: str, m: str, ty: str, arg_vals, smap) -> bool:
+    return xae_trait_chk_arg_tys_trec(xae_lookup_trait(tr, smap), tr, m, ty, arg_vals, smap)
+
+# Wraps a trait method in a dispatcher descriptor closure with pre-interned trait registry key and method symbol.
 def xae_make_trait_disp(tr: str, m: str, self: int, ar: int) -> XaeCallable:
-    desc = [sym("xae-trait-disp"), tr, m, self, ar]
+    desc = [sym("xae-trait-disp"), tr, m, self, ar, xae_trait_key(tr), string_to_symbol(m)]
     return (lambda : desc)
 
 # Validates the `(Name a)` header of a trait declaration, returning (values lowercase-name tparam).

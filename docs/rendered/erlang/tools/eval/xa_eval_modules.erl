@@ -5097,7 +5097,7 @@ xae_prescan_collect_loop(Forms, Smap, SdSeen, AlSeen, AlNames) ->
                                             true -> xae_raise(("Type error: duplicate type alias " ++ Nm_2));
                                             false -> case maps:is_key(Nm_2, SdSeen) of
                                                 true -> xae_raise(("Type error: duplicate type definition " ++ Nm_2));
-                                                false -> Sm1 = al_put(al_put(al_put(Smap, al_sym(("__typ_decl:" ++ Nm_2)), Ar_1), al_sym(("__typ_params:" ++ Nm_2)), Tps_1), al_sym(("__typ_alias:" ++ Nm_2)), al_vec([Tps_1, Rhs])),
+                                                false -> Sm1 = al_put(al_put(al_put(al_put(Smap, '__xae_has_alias', true), al_sym(("__typ_decl:" ++ Nm_2)), Ar_1), al_sym(("__typ_params:" ++ Nm_2)), Tps_1), al_sym(("__typ_alias:" ++ Nm_2)), al_vec([Tps_1, Rhs])),
                                                 xae_prescan_collect_loop(
                                                     al_cdr(Forms),
                                                     Sm1,

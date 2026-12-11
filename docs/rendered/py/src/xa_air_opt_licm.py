@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 217 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -438,12 +438,19 @@ def xa_air_opt_licm_sum_op(op, sum_2):
             call
         ]
 
-# Folds every instruction of one block into a loop summary.
+# Folds every instruction of one block into a loop summary (`rt_w1d_hash_seed` is an inline pure read).
 def xa_air_opt_licm_sum_insts(insts, i: int, n: int, sum_2):
     if (i >= n):
         return sum_2
     else:
-        return xa_air_opt_licm_sum_insts(insts, al_wrap((i + 1)), n, xa_air_opt_licm_sum_op(xa_air_opt_licm_opstr(xa_air_inst_op(al_vec_ref(insts, i))), sum_2))
+        ins = al_vec_ref(insts, i)
+        op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
+        return xa_air_opt_licm_sum_insts(insts, al_wrap((i + 1)), n, (
+            sum_2
+            if (al_equal(op, "call.rt") and
+                al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), "rt_w1d_hash_seed"))
+            else xa_air_opt_licm_sum_op(op, sum_2)
+        ))
 
 # Summary `(sp mem bar call hot-call)` of all loop body blocks; a terminator with effects counts as a barrier, and
 # `hot-call` marks a call outside the `cold` blocks (whose calls save the caller-saved registers around themselves).
@@ -513,8 +520,8 @@ def xa_air_opt_licm_all_same_p(arg_lists, k: int, x):
         return None
 
 # Maps each header parameter that every latch passes back unchanged to its preheader value: the variable on every
-# preheader edge (same type, facts covering the parameter's facts), or the parameter itself for a new entry preheader.
-def xa_air_opt_licm_inv_params(params, k: int, latch_args, pre_args, entry_p, valtbl, ps):
+# preheader edge (same type, facts holding at `pre`), or the parameter itself for a new entry preheader.
+def xa_air_opt_licm_inv_params(params, k: int, latch_args, pre_args, entry_p, pre, blocks, blkidx, preds_m, idom, valtbl, ps):
     if (params is None):
         return ps
     else:
@@ -529,7 +536,7 @@ def xa_air_opt_licm_inv_params(params, k: int, latch_args, pre_args, entry_p, va
                 else (
                     (
                         (
-                            xa_air_opt_licm_facts_sub_p(nth(2, p), xa_air_opt_licm_facts_of(nth(1, x), valtbl))
+                            xa_air_opt_licm_facts_at_pre_p(nth(2, p), nth(1, x), pre, blocks, blkidx, preds_m, idom, valtbl)
                             if al_equal(xa_air_opt_licm_type_of(nth(1, x), valtbl), nth(1, p))
                             else None
                         )
@@ -543,7 +550,7 @@ def xa_air_opt_licm_inv_params(params, k: int, latch_args, pre_args, entry_p, va
             if (not (x is None))
             else None
         )
-        return xa_air_opt_licm_inv_params(tail(params), al_wrap((k + 1)), latch_args, pre_args, entry_p, valtbl, (map_put(ps, pn, x) if al_truthy(ok) else ps))
+        return xa_air_opt_licm_inv_params(tail(params), al_wrap((k + 1)), latch_args, pre_args, entry_p, pre, blocks, blkidx, preds_m, idom, valtbl, (map_put(ps, pn, x) if al_truthy(ok) else ps))
 
 # Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call), where
 # `merged` maps every hoisted duplicate merged so far (section 6b) to the operand of the copy that replaced it, `call`
@@ -737,6 +744,16 @@ def xa_air_opt_licm_cand(ins, cx, sel, prefix_ok):
 def xa_air_opt_licm_cand_op(ins, dsts, dty, op, cx, sel, prefix_ok):
     cls = xa_air_opt_licm_op_class(op)
     args = xa_air_inst_args(ins)
+    hs_p = (
+        al_equal(op, "call.rt") and
+        (
+            al_equal(dty, "i64") and
+            (
+                al_bool(al_num_eq(xa_list_len(args), 1)) and
+                al_equal(xa_air_v_callee_name(args), "rt_w1d_hash_seed")
+            )
+        )
+    )
     sb_p = (
         (xa_air_opt_licm_sandbox_tc_p(op, args) if al_eq(cls, sym("tc-load")) else None)
         if (not al_truthy(cx[5]))
@@ -751,8 +768,9 @@ def xa_air_opt_licm_cand_op(ins, dsts, dty, op, cx, sel, prefix_ok):
         if (not al_truthy(cx[11]))
         else None
     )
-    if ((cls is None) or
-        ((not al_truthy(sb_p)) and
+    if (((cls is None) and (not al_truthy(hs_p))) or
+        ((not al_truthy(hs_p)) and
+            (not al_truthy(sb_p)) and
             (not al_truthy(vl_p)) and
             (not al_truthy(xa_air_opt_licm_class_ok_p(cls, args, dty, cx, prefix_ok)))) or
         (not al_truthy(xa_air_opt_licm_facts_ok_p(xa_air_inst_facts(ins), cx, sel)))):
@@ -761,9 +779,12 @@ def xa_air_opt_licm_cand_op(ins, dsts, dty, op, cx, sel, prefix_ok):
         nargs = xa_air_opt_licm_map_args(args, cx, sel, None)
         if al_eq(nargs, sym("no")):
             return None
-        elif (al_truthy(vl_p) and (not al_truthy(xa_air_opt_licm_vec_len_args_p(nargs, cx[3])))):
+        elif (al_truthy(vl_p) and
+            (not al_truthy(xa_air_opt_licm_vec_len_args_p(nargs, cx[3]))) and
+            (not (nth(1, nth(1, args)) in cx[2]))):
             return None
-        elif ((not al_truthy(sb_p)) and
+        elif ((not al_truthy(hs_p)) and
+            (not al_truthy(sb_p)) and
             (not al_truthy(vl_p)) and
             al_truthy(cx[5]) and
             (not al_equal(dty, "val")) and
@@ -949,9 +970,12 @@ def xa_air_opt_licm_vec_append(v, i: int, n: int, tail_2, acc):
     else:
         return xa_air_opt_licm_vec_append(v, al_wrap((i + 1)), n, tail_2, cons(al_vec_ref(v, i), acc))
 
-# Loop analysis for header `h`: `(body bids pre ps sp mem call hot-call)` with pre = preheader id, 'entry or nil
-# (not transformable, including loops with a region barrier).
+# Loop analysis for header `h` (9-arg wrapper without dominator-guard fact recovery).
 def xa_air_opt_licm_loop_info(h, hm, preds_m, rn, rpo, bm, blocks, blkidx, valtbl):
+    return xa_air_opt_licm_loop_info_dom(h, hm, preds_m, rn, rpo, None, bm, blocks, blkidx, valtbl)
+
+# Loop analysis for header `h` with dominator tree `idom`: `(body bids pre ps sp mem call hot-call)`.
+def xa_air_opt_licm_loop_info_dom(h, hm, preds_m, rn, rpo, idom, bm, blocks, blkidx, valtbl):
     body = xa_air_opt_licm_body_wl(hm.get(h), map_put({}, h, True), preds_m, rn)
     bids = xa_air_opt_licm_body_order(rpo, body, None)
     outs = xa_air_opt_licm_outside_preds(preds_m.get(h), body, None)
@@ -965,7 +989,7 @@ def xa_air_opt_licm_loop_info(h, hm, preds_m, rn, rpo, bm, blocks, blkidx, valtb
     ps = (
         {}
         if ((pre is None) or al_truthy(nth(2, sum_2)))
-        else xa_air_opt_licm_inv_params(xa_air_blk_params(hblk), 0, latch_args, pre_args, entry_p, valtbl, {})
+        else xa_air_opt_licm_inv_params(xa_air_blk_params(hblk), 0, latch_args, pre_args, entry_p, pre, blocks, blkidx, preds_m, idom, valtbl, {})
     )
     return [
         body,
@@ -1048,10 +1072,10 @@ def xa_air_opt_licm_append_pre(pv, blk, kept):
         return xa_air_opt_licm_vec_append(pv, 0, n, kept, None)
 
 # Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state.
-def xa_air_opt_licm_one(h, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, gs):
+def xa_air_opt_licm_one(h, hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl, gs):
     bm = gs[0]
     dm = gs[1]
-    li = xa_air_opt_licm_loop_info(h, hm, preds_m, rn, rpo, bm, blocks, blkidx, valtbl)
+    li = xa_air_opt_licm_loop_info_dom(h, hm, preds_m, rn, rpo, idom, bm, blocks, blkidx, valtbl)
     pre = nth(2, li)
     if (pre is None):
         return gs
@@ -1115,11 +1139,11 @@ def xa_air_opt_licm_commit(pre, bids, dd, opt, bm, cx, gs):
             ]
 
 # Runs xa-air-opt-licm-one over the headers (inner loops first, the entry loop last).
-def xa_air_opt_licm_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, gs):
+def xa_air_opt_licm_loops(hdrs, hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl, gs):
     if (hdrs is None):
         return gs
     else:
-        return xa_air_opt_licm_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, xa_air_opt_licm_one(head(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, gs))
+        return xa_air_opt_licm_loops(tail(hdrs), hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl, xa_air_opt_licm_one(head(hdrs), hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl, gs))
 
 # Initial block -> instructions map.
 # !unique: bm: !map, -> !map
@@ -1212,7 +1236,7 @@ def xa_air_opt_licm_run(fn, blocks, blkidx, valtbl):
         return fn
     else:
         rn = xa_air_opt_build_rpo_num(rpo, 0, {})
-        gs = xa_air_opt_licm_loops(xa_air_opt_licm_headers(rpo, hm, None), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, [xa_air_opt_licm_bm_init(blocks, 0, nb, {}), {}, None, 0, {}])
+        gs = xa_air_opt_licm_loops(xa_air_opt_licm_headers(rpo, hm, None), hm, preds_m, rn, rpo, idom, blocks, blkidx, valtbl, [xa_air_opt_licm_bm_init(blocks, 0, nb, {}), {}, None, 0, {}])
         if al_num_eq(gs[3], 0):
             return fn
         else:

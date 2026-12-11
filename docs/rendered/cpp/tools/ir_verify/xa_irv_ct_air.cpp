@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 234 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -299,8 +299,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -417,7 +416,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -540,10 +544,12 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_ecc(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_keccak(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_hmac(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
+[[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_sha256_mid(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_blake2b(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_aead(XaiCfgMap c, std::string kind, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_argon2_fill(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_sslot_aead_into(XaiCfgMap c, bool opn, std::string name, std::vector<AlVal> args, std::string site, std::string where);
+[[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_sslot_tls13(XaiCfgMap c, bool opn, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_modexp(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] AlVal xct_hash_ln(std::string name, auto a3);
 [[nodiscard]] int64_t xct_last_colon(std::string s, int64_t i);
@@ -2106,6 +2112,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     al_equal(name, "rt_b_bytes_sha1") ||
     al_equal(name, "rt_b_bytes_hmac_sha256_init") ||
     al_equal(name, "rt_b_sha256") ||
+    al_equal(name, "rt_b_bytes_sha256_midstate") ||
     al_equal(name, "rt_b_bytes_keccak_f1600_4x") ||
     al_equal(name, "rt_b_bytes_keccak_xof4x")) {
     return "keccak";
@@ -2113,6 +2120,8 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     al_equal(name, "rt_b_bytes_hmac_sha1") ||
     al_equal(name, "rt_b_bytes_hmac_sha256_mac")) {
     return "hmac";
+  } else if (al_equal(name, "rt_b_bytes_sha256_from_midstate")) {
+    return "sha256-mid";
   } else if (al_equal(name, "rt_b_bytes_blake2b") || al_equal(name, "rt_b_bytes_blake2b_param")) {
     return "blake2b";
   } else if (al_equal(name, "rt_b_bytes_aes128_ecb_block")) {
@@ -2137,6 +2146,10 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   } else if (al_equal(name, "rt_b_secret_slot_aead_open_into") ||
     al_equal(name, "rt_fbip_secret_slot_aead_open_into")) {
     return "sslot-open-into";
+  } else if (al_equal(name, "rt_b_secret_slot_tls13_seal")) {
+    return "sslot-tls13-seal";
+  } else if (al_equal(name, "rt_b_secret_slot_tls13_open")) {
+    return "sslot-tls13-open";
   } else if (al_equal(name, "rt_b_i32_vec_argon2_fill_block") ||
     al_equal(name, "rt_fbip_i32_vec_argon2_fill_block")) {
     return "argon2-fill";
@@ -2155,9 +2168,12 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     return "sbstr";
   } else if (al_equal(name, "rt_str_append2") || al_equal(name, "rt_b_substring")) {
     return "strcopy";
+  } else if (al_equal(name, "rt_b_bytes_patch_u32")) {
+    return "patch32";
   } else if (al_equal(name, "rt_w1d_vec_writable") ||
     al_equal(name, "rt_w1d_strbuf_writable") ||
-    al_equal(name, "rt_w1d_in_nursery")) {
+    al_equal(name, "rt_w1d_in_nursery") ||
+    al_equal(name, "rt_w1d_hash_seed")) {
     return "meta0";
   } else if (al_equal(name, "rt_b_fxmulhi")) {
     return "mulhi";
@@ -2261,18 +2277,41 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     return xct_rt_keccak(c, name, args, site, where);
   } else if (al_equal(kind, "hmac")) {
     return xct_rt_hmac(c, name, args, site, where);
+  } else if (al_equal(kind, "sha256-mid")) {
+    return xct_rt_sha256_mid(c, name, args, site, where);
   } else if (al_equal(kind, "blake2b")) {
     return xct_rt_blake2b(c, name, args, site, where);
   } else if (al_equal(kind, "aead-ecb") || al_equal(kind, "aead-seal") || al_equal(kind, "aead-open")) {
     return xct_rt_aead(c, kind, name, args, site, where);
   } else if (al_equal(kind, "sslot-seal-into") || al_equal(kind, "sslot-open-into")) {
     return xct_rt_sslot_aead_into(c, al_equal(kind, "sslot-open-into"), name, args, site, where);
+  } else if (al_equal(kind, "sslot-tls13-seal") || al_equal(kind, "sslot-tls13-open")) {
+    return xct_rt_sslot_tls13(c, al_equal(kind, "sslot-tls13-open"), name, args, site, where);
   } else if (al_equal(kind, "argon2-fill")) {
     return xct_rt_argon2_fill(c, name, args, site, where);
   } else if (al_equal(kind, "modexp")) {
     return xct_rt_modexp(c, name, args, site, where);
   } else if (al_equal(kind, "strcopy")) {
     return xct_rt_strcopy(c, name, args, site, where);
+  } else if (al_equal(kind, "patch32")) {
+    const auto c1 = xct_need_pub(
+      xct_need_pub(c, a0, al_cat("string pointer passed to ", name), where),
+      a1,
+      al_cat("offset passed to ", name),
+      where
+    );
+    const auto c2 = xct_need_fixnum(c1, a2, name, where);
+    const auto ids = xct_base_ids(a0);
+    const auto [ms, mfx] = xct_rg_read_meta(c2, ids);
+    const auto [cs, cfx] = xct_rg_read_loop(c2, ids, int64_t{16}, nullptr, true);
+    return std::make_tuple(xct_rg_put(
+      al_if(al_truthy(ms), [&]() { return xct_viol(c2, al_cat(where, ": secret string length passed to ", name)); }, [&]() { return c2; }),
+      site,
+      nullptr,
+      al_or(cs, [&]() -> AlVal { return xct_s(a2); }),
+      nullptr,
+      "str"
+    ), xct_with_ln(xct_ptr_av(site, "str"), xct_ln(a0)));
   } else if (al_equal(kind, "vmake")) {
     const auto c1 = xct_need_fixnum(
       xct_need_pub(c, a0, al_cat("allocation length passed to ", name), where),
@@ -2606,6 +2645,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
       al_equal(name, "rt_b_bytes_sha384") ||
       al_equal(name, "rt_b_bytes_sha1") ||
       al_equal(name, "rt_b_bytes_hmac_sha256_init") ||
+      al_equal(name, "rt_b_bytes_sha256_midstate") ||
       al_equal(name, "rt_b_bytes_keccak_f1600_4x")) {
       return int64_t{1};
     } else if (al_equal(name, "rt_b_bytes_keccak_absorb")) {
@@ -2676,6 +2716,64 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   const auto c3 = al_if(al_truthy(ms), [&]() { return xct_viol(c2, al_cat(where, ": secret message length passed to ", name)); }, [&]() { return c2; });
   const auto dlen = (al_equal(name, "rt_b_bytes_hmac_sha1") ? int64_t{20} : int64_t{32});
   return std::make_tuple(xct_rg_put(c3, site, nullptr, al_or(kc, [&]() -> AlVal { return mc; }), nullptr, "str"), xct_with_ln(xct_ptr_av(site, "str"), al_put(AlMap{}, dlen, true)));
+}
+
+/// CT summary of `bytes-sha256-from-midstate`: all three string pointers/lengths, prefix-bytes, and out-len must be
+/// public (they fix block counts, padding, and allocation); compression is data-independent, so content taints of
+/// st32, hdr, and msg join into the fresh out-len-byte digest string. Each string's region list is read independently
+/// so an unknown (nil) region on one operand never collapses into another operand's known public region.
+[[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_sha256_mid(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where) {
+  const auto a0 = xct_arg(args, int64_t{0});
+  const auto a1 = xct_arg(args, int64_t{1});
+  const auto a2 = xct_arg(args, int64_t{2});
+  const auto a3 = xct_arg(args, int64_t{3});
+  const auto a4 = xct_arg(args, int64_t{4});
+  const auto c1 = xct_need_pub(
+    xct_need_pub(
+      xct_need_pub(c, a0, al_cat("midstate pointer passed to ", name), where),
+      a1,
+      al_cat("header pointer passed to ", name),
+      where
+    ),
+    a2,
+    al_cat("message pointer passed to ", name),
+    where
+  );
+  const auto c2 = xct_need_pub(
+    xct_need_pub(c1, a3, al_cat("prefix length passed to ", name), where),
+    a4,
+    al_cat("output length passed to ", name),
+    where
+  );
+  const auto i0 = xct_base_ids(a0);
+  const auto i1 = xct_base_ids(a1);
+  const auto i2 = xct_base_ids(a2);
+  const auto ln = [&]() -> AlVal {
+    if (xct_known_p(a4) &&
+      ((xct_ko(a4) & int64_t{7}) == int64_t{0}) &&
+      (al_shr(xct_ko(a4), int64_t{3}) >= int64_t{1}) &&
+      (al_shr(xct_ko(a4), int64_t{3}) <= int64_t{32})) {
+      return al_put(AlMap{}, al_shr(xct_ko(a4), int64_t{3}), true);
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto [ms0, mfx0] = xct_rg_read_meta(c2, i0);
+  const auto [ms1, mfx1] = xct_rg_read_meta(c2, i1);
+  const auto [ms2, mfx2] = xct_rg_read_meta(c2, i2);
+  const auto [cs0, cfx0] = xct_rg_read_loop(c2, i0, int64_t{16}, nullptr, true);
+  const auto [cs1, cfx1] = xct_rg_read_loop(c2, i1, int64_t{16}, nullptr, true);
+  const auto [cs2, cfx2] = xct_rg_read_loop(c2, i2, int64_t{16}, nullptr, true);
+  const auto ms = al_or(ms0, [&]() -> AlVal { return al_or(ms1, [&]() -> AlVal { return ms2; }); });
+  const auto cs = al_or(cs0, [&]() -> AlVal { return al_or(cs1, [&]() -> AlVal { return cs2; }); });
+  return std::make_tuple(xct_rg_put(
+    al_if(al_truthy(ms), [&]() { return xct_viol(c2, al_cat(where, ": secret string length passed to ", name)); }, [&]() { return c2; }),
+    site,
+    nullptr,
+    cs,
+    nullptr,
+    "str"
+  ), xct_with_ln(xct_ptr_av(site, "str"), ln));
 }
 
 /// CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
@@ -2929,6 +3027,55 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   return std::make_tuple(c5, ret);
 }
 
+/// CT summary of `secret-slot-tls13-{seal,open}`: suite, handle, seq, ict (for seal), and body/rec pointer & length
+/// must be public; SecretSlot traffic key taints output bytes (`open` returns a declassified `str | nil` verdict).
+[[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_sslot_tls13(XaiCfgMap c, bool opn, std::string name, std::vector<AlVal> args, std::string site, std::string where) {
+  const auto a0 = xct_arg(args, int64_t{0});
+  const auto a1 = xct_arg(args, int64_t{1});
+  const auto a2 = xct_arg(args, int64_t{2});
+  const auto a3 = xct_arg(args, int64_t{3});
+  const auto str_a = al_if(opn, [&]() { return a3; }, [&]() { return xct_arg(args, int64_t{4}); });
+  const auto c1 = xct_need_pub(
+    xct_need_pub(
+      xct_need_pub(c, a0, al_cat("suite passed to ", name), where),
+      a1,
+      al_cat("secret-slot handle passed to ", name),
+      where
+    ),
+    a2,
+    al_cat("seq passed to ", name),
+    where
+  );
+  const auto c2 = [&]() -> AlVal {
+    if (opn) {
+      return xct_need_pub(c1, a3, al_cat("record pointer passed to ", name), where);
+    } else {
+      return xct_need_pub(
+        xct_need_pub(c1, a3, al_cat("content-type passed to ", name), where),
+        str_a,
+        al_cat("body pointer passed to ", name),
+        where
+      );
+    }
+  }();
+  const auto sids = xct_base_ids(str_a);
+  const auto [ms, _mfx] = xct_rg_read_meta(c2, sids);
+  const auto c3 = al_if(al_truthy(ms), [&]() { return xct_viol(c2, al_cat(where, ": secret length passed to ", name)); }, [&]() { return c2; });
+  const auto c4 = xct_rg_put(c3, site, nullptr, true, nullptr, "str");
+  const auto rs = al_put(AlMap{}, site, true);
+  const auto ret = [&]() -> AlVal {
+    if (opn) {
+      return xct_with_po(
+        xct_mk(nullptr, int64_t{0}, int64_t{0}, nullptr, nullptr, rs, nullptr),
+        int64_t{2}
+      );
+    } else {
+      return xct_with_rs(xct_ptr_av(site, "str"), rs, nullptr);
+    }
+  }();
+  return std::make_tuple(c4, ret);
+}
+
 /// CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
 /// (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
 /// linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
@@ -2966,7 +3113,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     return al_put(AlMap{}, int64_t{20}, true);
   } else if (al_equal(name, "rt_b_bytes_hmac_sha256_init")) {
     return al_put(AlMap{}, int64_t{64}, true);
-  } else if (al_equal(name, "rt_b_sha256")) {
+  } else if (al_equal(name, "rt_b_sha256") || al_equal(name, "rt_b_bytes_sha256_midstate")) {
     return al_put(AlMap{}, int64_t{32}, true);
   } else if (al_equal(name, "rt_b_bytes_sha512")) {
     return al_put(AlMap{}, int64_t{64}, true);

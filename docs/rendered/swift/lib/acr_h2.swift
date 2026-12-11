@@ -273,11 +273,11 @@ enum AcrH2 {
                 let payload = sub(buf, 9, 9 + plen)
                 let rest = (blen == (9 + plen) ? "" : sub(buf, 9 + plen, blen))
                 let frame = makeH2frame(ftype, flags, sid, payload)
-                let __xar_t18_tmp887 = Hp.validateH2Frame(frame)
-                if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+                let __xar_t18_tmp889 = Hp.validateH2Frame(frame)
+                if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
                     return H2FrameDecodeRes.h2frameok(frame, rest)
                 } else {
-                    let verr = __alienT18Unwrap(__xar_t18_tmp887)
+                    let verr = __alienT18Unwrap(__xar_t18_tmp889)
                     return H2FrameDecodeRes.h2frameerr(verr.0, verr.1)
                 }
             }
@@ -522,11 +522,11 @@ enum AcrH2 {
         if n == 0 {
             return true
         } else {
-            let __xar_t18_tmp887 = transportWrite(tr, data, timeoutMs)
-            if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+            let __xar_t18_tmp889 = transportWrite(tr, data, timeoutMs)
+            if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
                 return nil
             } else {
-                let wrote = __alienT18Unwrap(__xar_t18_tmp887)
+                let wrote = __alienT18Unwrap(__xar_t18_tmp889)
                 if wrote <= 0 {
                     return nil
                 } else if wrote >= n {
@@ -541,11 +541,11 @@ enum AcrH2 {
     /// Gather short transport reads without recopying the accumulated prefix on every read.
     // !caps: (!io !actors)
     private static func transportReadMore(_ tr: H2Transport, _ rem: Int64, _ timeoutMs: Int64, _ chunks: [String]) -> H2exactres {
-        let __xar_t18_tmp887 = transportRead(tr, Hp.fxMax(4096, rem), timeoutMs)
-        if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+        let __xar_t18_tmp889 = transportRead(tr, Hp.fxMax(4096, rem), timeoutMs)
+        if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
             return h2exacteof()
         } else {
-            let chunk = __alienT18Unwrap(__xar_t18_tmp887)
+            let chunk = __alienT18Unwrap(__xar_t18_tmp889)
             let n = Int64(chunk.count)
             if n == 0 {
                 return h2exacteof()
@@ -583,10 +583,10 @@ enum AcrH2 {
 
     /// Return the :method string from an HTTP/2 request record.
     static func acrH2ReqMethod(_ req: H2ReqMap) -> String {
-        let __xar_t18_tmp887 = req
-        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp887)) &&
-            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp887, ":method"))) {
-            let m = ({ (_ x: Any?) -> String in x as! String }(({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp887, ":method"))))
+        let __xar_t18_tmp889 = req
+        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp889)) &&
+            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp889, ":method"))) {
+            let m = ({ (_ x: Any?) -> String in x as! String }(({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp889, ":method"))))
             return m
         } else {
             fatalError("Match failure")
@@ -595,10 +595,10 @@ enum AcrH2 {
 
     /// Return the :path string from an HTTP/2 request record.
     static func acrH2ReqPath(_ req: H2ReqMap) -> String {
-        let __xar_t18_tmp887 = req
-        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp887)) &&
-            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp887, ":path"))) {
-            let p = ({ (_ x: Any?) -> String in x as! String }(({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp887, ":path"))))
+        let __xar_t18_tmp889 = req
+        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp889)) &&
+            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp889, ":path"))) {
+            let p = ({ (_ x: Any?) -> String in x as! String }(({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp889, ":path"))))
             return p
         } else {
             fatalError("Match failure")
@@ -607,10 +607,10 @@ enum AcrH2 {
 
     /// Return the :scheme string from an HTTP/2 request record.
     static func acrH2ReqScheme(_ req: H2ReqMap) -> String {
-        let __xar_t18_tmp887 = req
-        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp887)) &&
-            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp887, ":scheme"))) {
-            let s = ({ (_ x: Any?) -> String in x as! String }(({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp887, ":scheme"))))
+        let __xar_t18_tmp889 = req
+        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp889)) &&
+            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp889, ":scheme"))) {
+            let s = ({ (_ x: Any?) -> String in x as! String }(({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp889, ":scheme"))))
             return s
         } else {
             fatalError("Match failure")
@@ -619,10 +619,10 @@ enum AcrH2 {
 
     /// Return the :authority string from an HTTP/2 request record.
     static func acrH2ReqAuthority(_ req: H2ReqMap) -> String {
-        let __xar_t18_tmp887 = req
-        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp887)) &&
-            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp887, ":authority"))) {
-            let a = ({ (_ x: Any?) -> String in x as! String }(({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp887, ":authority"))))
+        let __xar_t18_tmp889 = req
+        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp889)) &&
+            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp889, ":authority"))) {
+            let a = ({ (_ x: Any?) -> String in x as! String }(({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp889, ":authority"))))
             return a
         } else {
             fatalError("Match failure")
@@ -631,10 +631,10 @@ enum AcrH2 {
 
     /// Return the :headers map from an HTTP/2 request record.
     static func acrH2ReqHeaders(_ req: H2ReqMap) -> [String: String] {
-        let __xar_t18_tmp887 = req
-        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp887)) &&
-            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp887, ":headers"))) {
-            let h = ({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp887, ":headers"))
+        let __xar_t18_tmp889 = req
+        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp889)) &&
+            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp889, ":headers"))) {
+            let h = ({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp889, ":headers"))
             return h
         } else {
             fatalError("Match failure")
@@ -643,10 +643,10 @@ enum AcrH2 {
 
     /// Return the :body string from an HTTP/2 request record.
     static func acrH2ReqBody(_ req: H2ReqMap) -> String {
-        let __xar_t18_tmp887 = req
-        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp887)) &&
-            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp887, ":body"))) {
-            let b = ({ (_ x: Any?) -> String in x as! String }(({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp887, ":body"))))
+        let __xar_t18_tmp889 = req
+        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp889)) &&
+            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp889, ":body"))) {
+            let b = ({ (_ x: Any?) -> String in x as! String }(({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp889, ":body"))))
             return b
         } else {
             fatalError("Match failure")
@@ -655,10 +655,10 @@ enum AcrH2 {
 
     /// Return the :status code from an HTTP/2 response record.
     static func acrH2RespStatus(_ resp: H2RespMap) -> Int64 {
-        let __xar_t18_tmp887 = resp
-        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp887)) &&
-            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp887, ":status"))) {
-            let s = ({ (_ x: Any?) -> Int64 in if let n = x as? Int64 { return n }; if let n = x as? Int { return Int64(n) }; fatalError("Match narrow failed") }(({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp887, ":status"))))
+        let __xar_t18_tmp889 = resp
+        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp889)) &&
+            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp889, ":status"))) {
+            let s = ({ (_ x: Any?) -> Int64 in if let n = x as? Int64 { return n }; if let n = x as? Int { return Int64(n) }; fatalError("Match narrow failed") }(({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp889, ":status"))))
             return s
         } else {
             fatalError("Match failure")
@@ -667,10 +667,10 @@ enum AcrH2 {
 
     /// Return the :headers map from an HTTP/2 response record.
     static func acrH2RespHeaders(_ resp: H2RespMap) -> [String: String] {
-        let __xar_t18_tmp887 = resp
-        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp887)) &&
-            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp887, ":headers"))) {
-            let h = ({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp887, ":headers"))
+        let __xar_t18_tmp889 = resp
+        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp889)) &&
+            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp889, ":headers"))) {
+            let h = ({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp889, ":headers"))
             return h
         } else {
             fatalError("Match failure")
@@ -679,10 +679,10 @@ enum AcrH2 {
 
     /// Return the :body string from an HTTP/2 response record.
     static func acrH2RespBody(_ resp: H2RespMap) -> String {
-        let __xar_t18_tmp887 = resp
-        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp887)) &&
-            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp887, ":body"))) {
-            let b = ({ (_ x: Any?) -> String in x as! String }(({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp887, ":body"))))
+        let __xar_t18_tmp889 = resp
+        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp889)) &&
+            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp889, ":body"))) {
+            let b = ({ (_ x: Any?) -> String in x as! String }(({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp889, ":body"))))
             return b
         } else {
             fatalError("Match failure")
@@ -691,10 +691,10 @@ enum AcrH2 {
 
     /// Return the request trailer fields (kept apart from :headers so trailers never override them).
     static func acrH2ReqTrailers(_ req: H2ReqMap) -> [String: String] {
-        let __xar_t18_tmp887 = req
-        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp887)) &&
-            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp887, ":trailers"))) {
-            let tr = ({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp887, ":trailers"))
+        let __xar_t18_tmp889 = req
+        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp889)) &&
+            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp889, ":trailers"))) {
+            let tr = ({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp889, ":trailers"))
             return tr
         } else {
             fatalError("Match failure")
@@ -787,29 +787,29 @@ enum AcrH2 {
             let co = ws.cliOwner
             let ev = evs.0
             if ev < 0 {
-                let __xar_t18_tmp887 = so
-                if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+                let __xar_t18_tmp889 = so
+                if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
                 } else {
-                    let s = __alienT18Unwrap(__xar_t18_tmp887)
+                    let s = __alienT18Unwrap(__xar_t18_tmp889)
                     send(s, h2srvctlack())
                 }
-                let __xar_t18_tmp887 = co
-                if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+                let __xar_t18_tmp889 = co
+                if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
                 } else {
-                    let c = __alienT18Unwrap(__xar_t18_tmp887)
+                    let c = __alienT18Unwrap(__xar_t18_tmp889)
                     send(c, H2ClientCmd.h2clictlack)
                 }
             } else {
-                let __xar_t18_tmp887 = so
-                if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+                let __xar_t18_tmp889 = so
+                if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
                 } else {
-                    let s = __alienT18Unwrap(__xar_t18_tmp887)
+                    let s = __alienT18Unwrap(__xar_t18_tmp889)
                     send(s, h2srvwriterev(ev / 2, ev & 1))
                 }
-                let __xar_t18_tmp887 = co
-                if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+                let __xar_t18_tmp889 = co
+                if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
                 } else {
-                    let c = __alienT18Unwrap(__xar_t18_tmp887)
+                    let c = __alienT18Unwrap(__xar_t18_tmp889)
                     send(c, H2ClientCmd.h2cliwriterev(ev / 2, ev & 1))
                 }
             }
@@ -1143,14 +1143,14 @@ enum AcrH2 {
     /// to retire the worker (srv-small-job-p).
     // !caps: (!io !actors !e)
     private static func srvWorkerRun(_ handler: (H2ReqMap) -> H2RespMap, _ writer: Any /* pid<H2writercmd> */, _ coord: Any /* pid<H2srvcoordmsg> */, _ sid: Int64, _ req: H2ReqMap) -> Bool {
-        let __xar_t18_tmp887 = handler(req)
-        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp887)) &&
-            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp887, ":status")) &&
-            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp887, ":headers")) &&
-            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp887, ":body"))) {
-            let status = ({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp887, ":status"))
-            let hdrs = ({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp887, ":headers"))
-            let body = ({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp887, ":body"))
+        let __xar_t18_tmp889 = handler(req)
+        if (({ (_ x: Any?) -> Bool in guard let v = x else { return false }; return v is [AnyHashable: Any] }(__xar_t18_tmp889)) &&
+            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp889, ":status")) &&
+            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp889, ":headers")) &&
+            ({ (_ m: Any?, _ k: AnyHashable) -> Bool in guard let d = m as? [AnyHashable: Any] else { return false }; return d.index(forKey: k) != nil }(__xar_t18_tmp889, ":body"))) {
+            let status = ({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp889, ":status"))
+            let hdrs = ({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp889, ":headers"))
+            let body = ({ (_ m: Any?, _ k: AnyHashable) -> Any? in guard let d = m as? [AnyHashable: Any], let v = d[k] else { return nil }; if case Optional<Any>.none = v { return nil }; return v }(__xar_t18_tmp889, ":body"))
             send(coord, h2srvworkerdone(sid, `self`(), srvSmallJobP(acrH2ReqBody(req), body)))
             srvSendResp(writer, sid, status, hdrs, body)
             return true
@@ -1210,11 +1210,11 @@ enum AcrH2 {
     // !caps: (!io !actors !e)
     private static func srvDispatch(_ ss: H2srvstate, _ sid: Int64, _ method: String, _ path: String, _ scheme: String, _ authority: String, _ headers: [String: String], _ trailers: [String: String], _ body: String, _ handler: (H2ReqMap) -> H2RespMap) -> H2srvstate {
         let w = ({
-            let __xar_t18_tmp887 = srvWorkerTake(ss)
-            if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+            let __xar_t18_tmp889 = srvWorkerTake(ss)
+            if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
                 return spawnSrvWorker(handler, h2srvstateWriter(ss))
             } else {
-                let pooled = __alienT18Unwrap(__xar_t18_tmp887)
+                let pooled = __alienT18Unwrap(__xar_t18_tmp889)
                 return pooled
             }
         }())
@@ -1349,7 +1349,9 @@ enum AcrH2 {
             let frag = Hp.stripHeadersEnvelope(flags, h2framePayload(frame))
             let es = !((flags & 1) == 0)
             let eh = !((flags & 4) == 0)
-            let ss1 = h2srvstateWithLastSid(ss, Hp.fxMax(sid, h2srvstateLastSid(ss)))
+            let isNew = !(h2srvstateStreams(ss).index(forKey: sid) != nil)
+            let ss0 = (isNew != nil ? srvNoteOpen(ss) : ss)
+            let ss1 = h2srvstateWithLastSid(ss0, Hp.fxMax(sid, h2srvstateLastSid(ss0)))
             if !(eh != nil) {
                 return h2srvstateWithContEs(h2srvstateWithContChunks(h2srvstateWithContSid(ss1, sid), [frag]), es)
             } else {
@@ -1487,11 +1489,7 @@ enum AcrH2 {
             if srvIdleP(ss, sid) != nil {
                 return srvGoaway(ss, 1, "RST_STREAM on idle stream")
             } else {
-                send(writer, h2wcancelstream(sid))
-                return srvWorkerCancel(
-                    h2srvstateWithActive(srvDropStream(ss, sid), activeClear(h2srvstateActive(ss), sid, 1)),
-                    sid
-                )
+                return srvOnRst(ss, sid)
             }
         } else if ftype == 7 {
             send(writer, h2wstop(nil))
@@ -1604,11 +1602,11 @@ enum AcrH2 {
     /// Start a multiplexed HTTP/2 (h2c) server with explicit max request body and max concurrent streams.
     // !caps: (!io !actors !e)
     static func acrH2StartOpts(_ port: Int64, _ handler: (H2ReqMap) -> H2RespMap, _ maxBody: Int64, _ maxStreams: Int64) -> H2Server? {
-        let __xar_t18_tmp887 = Net.acrTcpListenOpt(port)
-        if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+        let __xar_t18_tmp889 = Net.acrTcpListenOpt(port)
+        if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
             return nil
         } else {
-            let lp = __alienT18Unwrap(__xar_t18_tmp887)
+            let lp = __alienT18Unwrap(__xar_t18_tmp889)
             let lfd = lp.0
             let bport = lp.1
             let mgr = spawn(
@@ -1692,10 +1690,10 @@ enum AcrH2 {
             return true
         } else {
             let w = waiters[ks.0]
-            let __xar_t18_tmp887 = w.replyTo
-            if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+            let __xar_t18_tmp889 = w.replyTo
+            if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
             } else {
-                let rt = __alienT18Unwrap(__xar_t18_tmp887)
+                let rt = __alienT18Unwrap(__xar_t18_tmp889)
                 send(rt, H2ClientReply.h2pingans(cself, w.token, nil))
             }
             return failAllPingWaiters(waiters, ks.1, cself)
@@ -1753,11 +1751,11 @@ enum AcrH2 {
     /// Reserve credit for one control reply and queue it.
     // !caps: !actors
     private static func cliSendCtl(_ cs: H2CliState, _ wire: String) -> H2CliState? {
-        let __xar_t18_tmp887 = cliCtlReserve(cs)
-        if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+        let __xar_t18_tmp889 = cliCtlReserve(cs)
+        if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
             return nil
         } else {
-            let res = __alienT18Unwrap(__xar_t18_tmp887)
+            let res = __alienT18Unwrap(__xar_t18_tmp889)
             return cliCtlEmit(res, wire)
         }
     }
@@ -1983,11 +1981,11 @@ enum AcrH2 {
         if !(Hp.h2settingsvalsOk(sv) != nil) {
             return cliFatal(cs, Hp.h2settingsvalsErrCode(sv), "invalid peer SETTINGS")
         } else {
-            let __xar_t18_tmp887 = cliCtlReserve(cs)
-            if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+            let __xar_t18_tmp889 = cliCtlReserve(cs)
+            if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
                 return nil
             } else {
-                let acked = __alienT18Unwrap(__xar_t18_tmp887)
+                let acked = __alienT18Unwrap(__xar_t18_tmp889)
                 let writer = acked.writer
                 send(
                     writer,
@@ -2049,10 +2047,10 @@ enum AcrH2 {
             return cs
         } else {
             let w = pings[payload]
-            let __xar_t18_tmp887 = w.replyTo
-            if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+            let __xar_t18_tmp889 = w.replyTo
+            if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
             } else {
-                let rt = __alienT18Unwrap(__xar_t18_tmp887)
+                let rt = __alienT18Unwrap(__xar_t18_tmp889)
                 send(rt, H2ClientReply.h2pingans(`self`(), w.token, payload))
             }
             return h2clistateWithPings(cs, pings.filter { $0.key != payload })
@@ -2283,11 +2281,11 @@ enum AcrH2 {
             cliFailEverything(cs, H2Result.h2err(detail))
             return "proto-err"
         case .h2cliinframe(let frame):
-            let __xar_t18_tmp887 = cliOnFrame(cs, frame)
-            if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+            let __xar_t18_tmp889 = cliOnFrame(cs, frame)
+            if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
                 return "closed"
             } else {
-                let r = __alienT18Unwrap(__xar_t18_tmp887)
+                let r = __alienT18Unwrap(__xar_t18_tmp889)
                 return h2CliCoordLoop(cliGrantCredit(r))
             }
         }
@@ -2336,11 +2334,11 @@ enum AcrH2 {
     /// Connect a cleartext HTTP/2 (h2c) client to host:port with an explicit response body bound.
     // !caps: (!io !actors)
     static func acrH2ConnectOpts(_ host: String, _ port: Int64, _ maxBody: Int64) -> H2Client? {
-        let __xar_t18_tmp887 = Net.acrTcpConnectOpt(host, port, 10000)
-        if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp887)) {
+        let __xar_t18_tmp889 = Net.acrTcpConnectOpt(host, port, 10000)
+        if ({ (_ x: Any?) -> Bool in guard let v = x else { return true }; if let b = v as? Bool { return !b }; if case Optional<Any>.none = v { return true }; return false }(__xar_t18_tmp889)) {
             return nil
         } else {
-            let fd = __alienT18Unwrap(__xar_t18_tmp887)
+            let fd = __alienT18Unwrap(__xar_t18_tmp889)
             return acrH2ConnectTransportOpts(acrH2TcpTransport(fd), host + ":" + String(port), "http", maxBody)
         }
     }

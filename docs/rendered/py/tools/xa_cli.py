@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -97,6 +97,7 @@ def xac_compiler_modules() -> XacStrlist:
         "xa_air_rt_w1_sys_gc_b.aln",
         "xa_air_rt_w1_sys_io.aln",
         "xa_air_rt_w1_fd.aln",
+        "xa_air_rt_w1_r5.aln",
         "xa_air_rt_w1_uring.aln",
         "xa_air_rt_w2_sb.aln",
         "xa_air_rt_w2_sb_iso.aln",
@@ -118,6 +119,7 @@ def xac_compiler_modules() -> XacStrlist:
         "xa_air_opt_ipa.aln",
         "xa_air_opt_ipa_ret.aln",
         "xa_air_opt_airl_a.aln",
+        "xa_air_opt_airl_a2.aln",
         "xa_air_opt_licm.aln",
         "xa_air_opt_loop.aln",
         "xa_air_opt_loop_vec.aln",
@@ -135,15 +137,18 @@ def xac_compiler_modules() -> XacStrlist:
         "xa_be_x64.aln",
         "xa_be_x64_isel_a.aln",
         "xa_be_x64_isel_b.aln",
+        "xa_be_x64_isel_c.aln",
         "xa_be_x64_term.aln",
         "xa_be_x64_peep.aln",
         "xa_be_x64_opts_a.aln",
         "xa_be_x64_opts_b.aln",
         "xa_be_x64_api.aln",
+        "xa_be_x64_api_b.aln",
         "xa_be_x64_selftest_a.aln",
         "xa_be_x64_selftest_b.aln",
         "xa_be_x64_leaf.aln",
         "xa_be_x64_media_leaf.aln",
+        "xa_be_x64_r5_leaf.aln",
         "xa_be_a64.aln",
         "xa_be_a64_asm_a.aln",
         "xa_be_a64_asm_b.aln",
@@ -158,20 +163,24 @@ def xac_compiler_modules() -> XacStrlist:
         "xa_be_a64_prog_a.aln",
         "xa_be_a64_prog_b.aln",
         "xa_be_a64_media_leaf.aln",
+        "xa_be_a64_r5_leaf.aln",
         "xa_be_a64_selftest_a.aln",
         "xa_be_a64_selftest_b.aln",
         "xa_be_wasm.aln",
         "xa_be_wasm_isel.aln",
+        "xa_be_wasm_isel_b.aln",
         "xa_be_wasm_vec.aln",
         "xa_be_wasm_diet.aln",
         "xa_be_wasm_cfg.aln",
         "xa_be_wasm_media_leaf.aln",
+        "xa_be_wasm_r5_leaf.aln",
         "xa_comp_mac.aln",
         "xa_comp_mac_struct.aln",
         "xa_comp_newtype.aln",
         "xa_comp_mac_match.aln",
         "xa_comp_mpat.aln",
         "xa_comp_mac_expand.aln",
+        "xa_comp_mac_expand_b.aln",
         "xa_comp_mac_hygiene.aln",
         "xa_comp_mac_module.aln",
         "xa_comp_traits.aln",

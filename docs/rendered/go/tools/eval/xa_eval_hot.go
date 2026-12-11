@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 90 fns, 0 structs | 42 effectful]
+// [Alien pure view (go) | 90 fns, 0 structs | 43 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -49,6 +49,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -122,6 +125,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -871,10 +885,10 @@ func xaeEvalCallSlow(hd any, args any, lenv any, genv any, d int64) any {
 	}
 }
 
-// Returns t iff no hot builtin has been globally redefined or lexically shadowed.
-// local
-func xaeHotUnshadowedP(genv []any) bool {
-	return (xaeGenvHotRedef(genv) == 0)
+// Inline check that no hot builtin has been globally redefined or lexically shadowed (slot 16 == 0).
+// macro
+func xaeHotUnshadowedP(genv any) any {
+	return alQuasiquote(alList(alSym("fx="), alList(alSym("at"), alUnquote(genv), 16), 0))
 }
 
 // Evaluates a single hot operand once, using the caller's binder only inside the fast expression.
@@ -884,7 +898,7 @@ func xaeHotUnary(ctx any, arg any, expr any) any {
 	lenv := nth(2, ctx)
 	genv := nth(3, ctx)
 	depth := nth(4, ctx)
-	return alQuasiquote(alList(alSym("if"), alList(alSym("and"), alList(alSym("pairp"), alUnquote(args)), alList(alSym("null"), alList(alSym("cdr"), alUnquote(args))), alList(alSym("xae-hot-unshadowed-p"), alUnquote(genv))), alList(alSym("bind"), alList(alUnquote(arg), alSym("ng#")), alList(alSym("xae-eval-nt-d"), alList(alSym("car"), alUnquote(args)), alUnquote(lenv), alUnquote(genv), alUnquote(depth)), alList(alSym("values"), alUnquote(expr), alSym("ng#"))), alList(alSym("xae-eval-call-slow"), alUnquoteSplice(ctx))))
+	return alQuasiquote(alList(alSym("if"), alList(alSym("and"), alList(alSym("pairp"), alUnquote(args)), alList(alSym("null"), alList(alSym("cdr"), alUnquote(args))), alList(alSym("fx="), alList(alSym("at"), alUnquote(genv), 16), 0)), alList(alSym("bind"), alList(alUnquote(arg), alSym("ng#")), alList(alSym("xae-eval-nt-d"), alList(alSym("car"), alUnquote(args)), alUnquote(lenv), alUnquote(genv), alUnquote(depth)), alList(alSym("values"), alUnquote(expr), alSym("ng#"))), alList(alSym("xae-eval-call-slow"), alUnquoteSplice(ctx))))
 }
 
 // Binds two operands after shape validation, preserving operand order and the resulting environment.
@@ -902,7 +916,7 @@ func xaeBindEvaluatedPair(ctx any, names any, body any) any {
 func xaeHotBinary(ctx any, names any, body any) any {
 	args := nth(1, ctx)
 	genv := nth(3, ctx)
-	return alQuasiquote(alList(alSym("if"), alList(alSym("and"), alList(alSym("pairp"), alUnquote(args)), alList(alSym("pairp"), alList(alSym("cdr"), alUnquote(args))), alList(alSym("null"), alList(alSym("cddr"), alUnquote(args))), alList(alSym("xae-hot-unshadowed-p"), alUnquote(genv))), alList(alSym("xae-bind-evaluated-pair"), alUnquote(ctx), alUnquote(names), alUnquote(body)), alList(alSym("xae-eval-call-slow"), alUnquoteSplice(ctx))))
+	return alQuasiquote(alList(alSym("if"), alList(alSym("and"), alList(alSym("pairp"), alUnquote(args)), alList(alSym("pairp"), alList(alSym("cdr"), alUnquote(args))), alList(alSym("null"), alList(alSym("cddr"), alUnquote(args))), alList(alSym("fx="), alList(alSym("at"), alUnquote(genv), 16), 0)), alList(alSym("xae-bind-evaluated-pair"), alUnquote(ctx), alUnquote(names), alUnquote(body)), alList(alSym("xae-eval-call-slow"), alUnquoteSplice(ctx))))
 }
 
 // Keeps native numeric fast paths specialized and falls back to the original handler for type errors.
@@ -919,7 +933,7 @@ func xaeHotBinop(ctx any, op any, kind any, fallback any) any {
 		case alSym("float"):
 			return alQuasiquote(alList(alSym("and"), alList(alSym("f64p"), alUnquote(a)), alList(alSym("f64p"), alUnquote(b))))
 		case alSym("fix"):
-			return alQuasiquote(alList(alSym("and"), alList(alSym("numberp"), alUnquote(a)), alList(alSym("xae-fix61p"), alUnquote(a)), alList(alSym("numberp"), alUnquote(b)), alList(alSym("xae-fix61p"), alUnquote(b))))
+			return alQuasiquote(alList(alSym("and"), alList(alSym("fixnump"), alUnquote(a)), alList(alSym("fixnump"), alUnquote(b))))
 		default:
 			panic("xae-hot-binop: unknown operand kind")
 		}
@@ -1532,14 +1546,179 @@ func xaeEvalLiteralShiftD(hd any, args any, lenv any, genv any, d int64) any {
 	}
 }
 
-// Dispatches forms directly while preserving unboxed evaluator depth and unshadowed builtin fast paths.
+// Dense integer jump-table dispatch (codes 1..65 from `genv` slot 19) for all secondary hot builtins and special forms.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeEvalSpecialCodeD(code int64, hd any, args any, lenv any, genv any, d int64) any {
+	__xar_case_k := code
+	switch __xar_case_k {
+	case 1:
+		return xaeEvalHotByteD(hd, args, lenv, genv, d)
+	case 2:
+		return xaeEvalHotModD(hd, args, lenv, genv, d)
+	case 3:
+		return xaeHotBinop(hd(args, lenv, genv, d), Star, int, xaeBMul)
+	case 4:
+		return xaeHotBinop(hd(args, lenv, genv, d), Lt, int, xaeBLt)
+	case 5:
+		return xaeHotBinop(hd(args, lenv, genv, d), Gt, int, xaeBGt)
+	case 6:
+		return xaeHotBinop(hd(args, lenv, genv, d), LtEq, int, xaeBLe)
+	case 7:
+		return xaeHotBinop(hd(args, lenv, genv, d), GtEq, int, xaeBGe)
+	case 8:
+		return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCar(xaeSafeCdr(a, "cadr"), "cadr"))
+	case 9:
+		return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCdr(xaeSafeCdr(a, "cddr"), "cddr"))
+	case 10:
+		return xaeEvalHotNthD(hd, args, lenv, genv, d)
+	case 11:
+		return xaeHotUnary(hd(args, lenv, genv, d), a, numberp(a))
+	case 12:
+		return xaeHotUnary(hd(args, lenv, genv, d), a, symbolp(a))
+	case 13:
+		return xaeHotUnary(hd(args, lenv, genv, d), a, pairp(a))
+	case 14:
+		return xaeHotUnary(hd(args, lenv, genv, d), a, stringp(a))
+	case 15:
+		return xaeEvalHotEqualD(hd, args, lenv, genv, d)
+	case 16:
+		return xaeEvalHotMapGetD(hd, args, lenv, genv, d)
+	case 17:
+		return xaeEvalHotMapPutD(hd, args, lenv, genv, d)
+	case 18:
+		return xaeHotBinop(hd(args, lenv, genv, d), fxStar, fix, xaeBFxMul)
+	case 19:
+		if alTruthy(xaeHotUnshadowedP(genv)) {
+			return xaeEvalArgsD(args, lenv, genv, d)
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
+	case 20:
+		return xaeHotUnary(hd(args, lenv, genv, d), a, (a == nil))
+	case 21:
+		return xaeHotBinary(hd(args, lenv, genv, d), a(b, ng2), alValues(alEq(a, b), ng2))
+	case 22:
+		return xaeEvalHotFuncallD(hd, args, lenv, genv, d)
+	case 23:
+		return xaeEvalHotApplyD(hd, args, lenv, genv, d)
+	case 24:
+		return xaeHotBinop(hd(args, lenv, genv, d), f64Plus, float, xaeBF64Add)
+	case 25:
+		return xaeHotBinop(hd(args, lenv, genv, d), f64, float, xaeBF64Sub)
+	case 26:
+		return xaeHotBinop(hd(args, lenv, genv, d), fxGt, fix, xaeBFxGt)
+	case 27:
+		return xaeHotBinop(hd(args, lenv, genv, d), fxLtEq, fix, xaeBFxLe)
+	case 28:
+		return xaeHotBinop(hd(args, lenv, genv, d), fxGtEq, fix, xaeBFxGe)
+	case 29:
+		if (pairp(args) && (alTail(args) == nil)) {
+			return alValues(alHead(args), genv)
+		} else {
+			return xaeRaise("quote expects 1 arg")
+		}
+	case 30:
+		return xaeEvalFfiCallback(args)
+	case 31:
+		return xaeEvalParLetD(args, lenv, genv, d)
+	case 32:
+		return xaeEvalValuesD(args, lenv, genv, d)
+	case 33:
+		return xaeEvalBindD(hd, args, lenv, genv, d)
+	case 34:
+		return xaeEvalSeqD(args, lenv, genv, d)
+	case 35:
+		return xaeEvalWithArenaD(args, lenv, genv, d)
+	case 36:
+		return xaeEvalAndD(args, lenv, genv, d)
+	case 37:
+		return xaeEvalOrD(args, lenv, genv, d)
+	case 38:
+		return xaeEvalCondClausesD(args, lenv, genv, d)
+	case 39:
+		return xaeEvalCaseD(args, lenv, genv, d)
+	case 40:
+		return xaeEvalLambdaForm(args, lenv, genv)
+	case 41:
+		return xaeEvalLetstarD(args, lenv, genv, d)
+	case 42:
+		return xaeEvalFutureForm(args, lenv, genv)
+	case 43:
+		return xaeEvalQuasiquoteD(args, lenv, genv, d)
+	case 44:
+		return xaeRaise("unquote (,) outside quasiquote")
+	case 45:
+		return xaeRaise("unquote-splicing (,@) outside quasiquote")
+	case 46:
+		return xaeEvalThreadD(args, lenv, genv, d)
+	case 47:
+		return xaeRaise(alCat("Pure error: Alien is strictly pure; ", alStr(hd), " is not supported"))
+	case 48:
+		return xaeEvalCatchReturnD(args, lenv, genv, d)
+	case 49:
+		gSync := xaeSyncDepth(genv, d)
+		v, ng1 := func() any { if pairp(args) { return xaeEvalRaw(alHead(args), lenv, gSync) }; return alValues(nil, gSync) }()
+		if alTruthy(xaeGenvBarrier(ng1)) {
+			return xaeRaise("return-val outside catch-return")
+		} else {
+			alReturnVal([]any{xaeRetSentinel, v, ng1})
+		}
+	case 50:
+		xaeCheckSymList(args, "export")
+		return alValues(nil, genv)
+	case 51:
+		return xaeEvalNontopDeclD(hd, args, lenv, genv, d)
+	case 52:
+		return xaeT18bEvalPackDynD(args, lenv, genv, d)
+	case 53:
+		return xaeEvalTraitCheckForm(args, lenv, genv)
+	case 54:
+		return xaeT12eEvalRefAllD(args, lenv, genv, d)
+	case 55:
+		return xaeT21aEvalNtOkP(args, lenv, genv, d)
+	case 56:
+		if (alTruthy(xaeLenvFind(hd, lenv)) || alHas(alAt(genv, 0), hd)) {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		} else if (pairp(args) && pairp(alTail(args))) {
+			return xaeRaise("newtype: a newtype declaration is only allowed at top level or directly inside a module")
+		} else {
+			return xaeEvalNontopDeclD(hd, args, lenv, genv, d)
+		}
+	case 57:
+		return xaeEvalMatchD(args, lenv, genv, d)
+	case 58:
+		return xaeEvalRecvMatchD(
+			args,
+			lenv,
+			func() any { if alEq(alAt(genv, 17), alSym("plain-maps")) { return alPut(genv, 17, nil) }; return genv }(),
+			d,
+		)
+	case 59:
+		return xaeT18EvalSomeD(stringDowncase(alStr(hd)), args, lenv, genv, d)
+	case 60:
+		return xaeT18EvalIfmatchD(stringDowncase(alStr(hd)), args, lenv, genv, d)
+	case 61:
+		return xaeRaise("Module error: module must be at top level")
+	case 62:
+		return xaeRaise("Module error: (import ...) is only allowed at top level or inside (module ...)")
+	case 63:
+		return alValues(alApply(vec, args), genv)
+	case 64:
+		return xaeEvalInternalBuiltinD(hd, args, lenv, genv, d)
+	case 65:
+		return xaeEvalLiteralShiftD(hd, args, lenv, genv, d)
+	default:
+		return xaeEvalCallSlow(hd, args, lenv, genv, d)
+	}
+}
+
+// Dispatches the top 12 hottest forms inline and routes all other symbols in O(1) via `genv` slot 19 jump table.
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 	__xar_case_k := hd
 	switch __xar_case_k {
-	case alSym("byte"):
-		return xaeEvalHotByteD(hd, args, lenv, genv, d)
 	case alSym("if"):
 		return xaeEvalIfD(args, lenv, genv, d)
 	case alSym("="):
@@ -1548,64 +1727,8 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		return xaeHotBinop(hd(args, lenv, genv, d), v_, int, xaeBSub)
 	case alSym("+"):
 		return xaeEvalHotAddD(hd, args, lenv, genv, d)
-	case alSym("mod"):
-		return xaeEvalHotModD(hd, args, lenv, genv, d)
-	case alSym("*"):
-		return xaeHotBinop(hd(args, lenv, genv, d), Star, int, xaeBMul)
-	case alSym("<"):
-		return xaeHotBinop(hd(args, lenv, genv, d), Lt, int, xaeBLt)
-	case alSym(">"):
-		return xaeHotBinop(hd(args, lenv, genv, d), Gt, int, xaeBGt)
-	case alSym("<="):
-		return xaeHotBinop(hd(args, lenv, genv, d), LtEq, int, xaeBLe)
-	case alSym(">="):
-		return xaeHotBinop(hd(args, lenv, genv, d), GtEq, int, xaeBGe)
-	case alSym("cons"):
-		return xaeHotBinary(hd(args, lenv, genv, d), a(b, ng2), alValues(alCons(a, b), ng2))
-	case alSym("car"):
-		return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCar(a, "car"))
-	case alSym("cdr"):
-		return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCdr(a, "cdr"))
-	case alSym("cadr"):
-		return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCar(xaeSafeCdr(a, "cadr"), "cadr"))
-	case alSym("cddr"):
-		return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCdr(xaeSafeCdr(a, "cddr"), "cddr"))
-	case alSym("nth"):
-		return xaeEvalHotNthD(hd, args, lenv, genv, d)
-	case alSym("numberp"):
-		return xaeHotUnary(hd(args, lenv, genv, d), a, numberp(a))
-	case alSym("symbolp"):
-		return xaeHotUnary(hd(args, lenv, genv, d), a, symbolp(a))
-	case alSym("pairp"):
-		return xaeHotUnary(hd(args, lenv, genv, d), a, pairp(a))
-	case alSym("stringp"):
-		return xaeHotUnary(hd(args, lenv, genv, d), a, stringp(a))
-	case alSym("equal"):
-		return xaeEvalHotEqualD(hd, args, lenv, genv, d)
-	case alSym("map-get"), alSym("get"):
-		return xaeEvalHotMapGetD(hd, args, lenv, genv, d)
-	case alSym("map-put"):
-		return xaeEvalHotMapPutD(hd, args, lenv, genv, d)
-	case alSym("fx*"):
-		return xaeHotBinop(hd(args, lenv, genv, d), fxStar, fix, xaeBFxMul)
-	case alSym("list"):
-		if alTruthy(xaeHotUnshadowedP(genv)) {
-			return xaeEvalArgsD(args, lenv, genv, d)
-		} else {
-			return xaeEvalCallSlow(hd, args, lenv, genv, d)
-		}
-	case alSym("null"), alSym("not"):
-		return xaeHotUnary(hd(args, lenv, genv, d), a, (a == nil))
-	case alSym("eq"):
-		return xaeHotBinary(hd(args, lenv, genv, d), a(b, ng2), alValues(alEq(a, b), ng2))
-	case alSym("funcall"):
-		return xaeEvalHotFuncallD(hd, args, lenv, genv, d)
-	case alSym("apply"):
-		return xaeEvalHotApplyD(hd, args, lenv, genv, d)
-	case alSym("f64+"):
-		return xaeHotBinop(hd(args, lenv, genv, d), f64Plus, float, xaeBF64Add)
-	case alSym("f64-"):
-		return xaeHotBinop(hd(args, lenv, genv, d), f64, float, xaeBF64Sub)
+	case alSym("let"):
+		return xaeEvalLetD(args, lenv, genv, d)
 	case alSym("fx+"):
 		return xaeHotBinop(hd(args, lenv, genv, d), fxPlus, fix, xaeBFxAdd)
 	case alSym("fx-"):
@@ -1614,107 +1737,21 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		return xaeHotBinop(hd(args, lenv, genv, d), fxEq, fix, xaeBFxEq)
 	case alSym("fx<"):
 		return xaeHotBinop(hd(args, lenv, genv, d), fxLt, fix, xaeBFxLt)
-	case alSym("fx>"):
-		return xaeHotBinop(hd(args, lenv, genv, d), fxGt, fix, xaeBFxGt)
 	case alSym("fx<="):
 		return xaeHotBinop(hd(args, lenv, genv, d), fxLtEq, fix, xaeBFxLe)
-	case alSym("fx>="):
-		return xaeHotBinop(hd(args, lenv, genv, d), fxGtEq, fix, xaeBFxGe)
-	case alSym("quote"):
-		if (pairp(args) && (alTail(args) == nil)) {
-			return alValues(alHead(args), genv)
-		} else {
-			return xaeRaise("quote expects 1 arg")
-		}
-	case alSym("ffi-callback"):
-		return xaeEvalFfiCallback(args)
-	case alSym("let"):
-		return xaeEvalLetD(args, lenv, genv, d)
-	case alSym("par-let"):
-		return xaeEvalParLetD(args, lenv, genv, d)
-	case alSym("values"):
-		return xaeEvalValuesD(args, lenv, genv, d)
-	case alSym("mv-let"), alSym("bind"):
-		return xaeEvalBindD(hd, args, lenv, genv, d)
-	case alSym("progn"):
-		return xaeEvalSeqD(args, lenv, genv, d)
-	case alSym("with-arena"):
-		return xaeEvalWithArenaD(args, lenv, genv, d)
-	case alSym("and"):
-		return xaeEvalAndD(args, lenv, genv, d)
-	case alSym("or"):
-		return xaeEvalOrD(args, lenv, genv, d)
-	case alSym("cond"):
-		return xaeEvalCondClausesD(args, lenv, genv, d)
-	case alSym("case"):
-		return xaeEvalCaseD(args, lenv, genv, d)
-	case alSym("lambda"):
-		return xaeEvalLambdaForm(args, lenv, genv)
-	case alSym("let*"):
-		return xaeEvalLetstarD(args, lenv, genv, d)
-	case alSym("future"):
-		return xaeEvalFutureForm(args, lenv, genv)
-	case alSym("quasiquote"):
-		return xaeEvalQuasiquoteD(args, lenv, genv, d)
-	case alSym("unquote"):
-		return xaeRaise("unquote (,) outside quasiquote")
-	case alSym("unquote-splicing"):
-		return xaeRaise("unquote-splicing (,@) outside quasiquote")
-	case alSym("->>"):
-		return xaeEvalThreadD(args, lenv, genv, d)
-	case alSym("defvar"), alSym("setq"), alSym("while"):
-		return xaeRaise(alCat("Pure error: Alien is strictly pure; ", alStr(hd), " is not supported"))
-	case alSym("catch-return"):
-		return xaeEvalCatchReturnD(args, lenv, genv, d)
-	case alSym("return-val"):
-		gSync := xaeSyncDepth(genv, d)
-		v, ng1 := func() any { if pairp(args) { return xaeEvalRaw(alHead(args), lenv, gSync) }; return alValues(nil, gSync) }()
-		if alTruthy(xaeGenvBarrier(ng1)) {
-			return xaeRaise("return-val outside catch-return")
-		} else {
-			alReturnVal([]any{xaeRetSentinel, v, ng1})
-		}
-	case alSym("export"):
-		xaeCheckSymList(args, "export")
-		return alValues(nil, genv)
-	case alSym("defun"), alSym("defun-local"), alSym("def"), alSym("def-"), alSym("extern-c"), alSym("export-c"), alSym("defstruct"), alSym("struct"), alSym("data"), alSym("trait"), alSym("impl"):
-		return xaeEvalNontopDeclD(hd, args, lenv, genv, d)
-	case alSym("pack-dyn"):
-		return xaeT18bEvalPackDynD(args, lenv, genv, d)
-	case alSym("__xae_b_tcon_chk"):
-		return xaeEvalTraitCheckForm(args, lenv, genv)
-	case alSym("__xae_b_ref_all"):
-		return xaeT12eEvalRefAllD(args, lenv, genv, d)
-	case alSym("__xae_b_nt_ok_p"):
-		return xaeT21aEvalNtOkP(args, lenv, genv, d)
-	case alSym("newtype"):
-		if (alTruthy(xaeLenvFind(hd, lenv)) || alHas(xaeGenvBindings(genv), hd)) {
-			return xaeEvalCallSlow(hd, args, lenv, genv, d)
-		} else if (pairp(args) && pairp(alTail(args))) {
-			return xaeRaise("newtype: a newtype declaration is only allowed at top level or directly inside a module")
-		} else {
-			return xaeEvalNontopDeclD(hd, args, lenv, genv, d)
-		}
-	case alSym("match"):
-		return xaeEvalMatchD(args, lenv, genv, d)
-	case alSym("recv-match"):
-		return xaeEvalRecvMatchD(args, lenv, genv, d)
-	case alSym("if-some"), alSym("when-some"):
-		return xaeT18EvalSomeD(stringDowncase(alStr(hd)), args, lenv, genv, d)
-	case alSym("if-match"), alSym("when-match"):
-		return xaeT18EvalIfmatchD(stringDowncase(alStr(hd)), args, lenv, genv, d)
-	case alSym("module"):
-		return xaeRaise("Module error: module must be at top level")
-	case alSym("import"):
-		return xaeRaise("Module error: (import ...) is only allowed at top level or inside (module ...)")
-	case alSym("__xa_vec_lit"):
-		return alValues(alApply(vec, args), genv)
-	case alSym("__xae_b_vec"), alSym("__xae_b_vecp"), alSym("__xae_b_vec-len"), alSym("__xae_b_vec-ref"), alSym("__xae_b_vec-set"), alSym("__xae_b_plain-vec-p"), alSym("__xae_b_raw-f64-struct-p"), alSym("__xae_b_raw-i64-struct-p"), alSym("__xae_b_eq"), alSym("__xae_b_fx="), alSym("__xae_b_fx>="), alSym("__xae_b_fx<"), alSym("__xae_b_fx-"), alSym("__xae_b_fx+"), alSym("__xae_b_>="), alSym("__xae_b_<"), alSym("__xae_b_numberp"):
-		return xaeEvalInternalBuiltinD(hd, args, lenv, genv, d)
-	case alSym("fxshl"), alSym("fxshr"):
-		return xaeEvalLiteralShiftD(hd, args, lenv, genv, d)
+	case alSym("cons"):
+		return xaeHotBinary(hd(args, lenv, genv, d), a(b, ng2), alValues(alCons(a, b), ng2))
+	case alSym("car"):
+		return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCar(a, "car"))
+	case alSym("cdr"):
+		return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCdr(a, "cdr"))
 	default:
-		return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		code := alMapGetOr(alAt(genv, 19), hd, 0)
+		if (code == 0) {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		} else {
+			return xaeEvalSpecialCodeD(code, hd, args, lenv, genv, d)
+		}
 	}
 }
 
@@ -2055,13 +2092,19 @@ func xaeEvalThreadStepsD(steps any, val any, lenv any, genv any, d int64) any {
 	}
 }
 
-// Core tail-position expression evaluator threading unboxed depth `d` without per-subexpression genv copies.
+// Core tail-position expression evaluator threading unboxed depth `d` with inline 2-frame lexical hit fast path.
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalRawD(expr any, lenv any, genv any, d int64) any {
 	if symbolp(expr) {
-		v := xaeEnvLookup(expr, lenv, genv)
-		return alValues(func() any { if alTruthy(functionp(v)) { return xaeChkNotTraitValue(expr, v) }; return v }(), genv)
+		if (pairp(lenv) && alEq(alHead(alHead(lenv)), expr)) {
+			return alValues(alTail(alHead(lenv)), genv)
+		} else if (pairp(lenv) && pairp(alTail(lenv)) && alEq(alHead(alHead(alTail(lenv))), expr)) {
+			return alValues(alTail(alHead(alTail(lenv))), genv)
+		} else {
+			v := xaeEnvLookup(expr, lenv, genv)
+			return alValues(func() any { if alTruthy(functionp(v)) { return xaeChkNotTraitValue(expr, v) }; return v }(), genv)
+		}
 	} else if (!pairp(expr)) {
 		return alValues(expr, genv)
 	} else {

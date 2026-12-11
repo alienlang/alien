@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -101,6 +104,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1374,9 +1388,13 @@ func xcbStepMem(c XaiCfgMap, st any, ins any, idx int64) any {
 		return xcbLd(c, st, idx, nth(1, ins), nth(2, ins), -1, nth(3, ins), 4, nil)
 	} else if (op == 143) {
 		return xcbLd(c, st, idx, nth(1, ins), nth(2, ins), -1, nth(3, ins), 2, true)
+	} else if (op == 245) {
+		return xcbLd(c, st, idx, nth(1, ins), nth(2, ins), -1, nth(3, ins), 2, nil)
 	} else if (op == 40) {
 		return xcbLd(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcbIdxDisp(ins), 1, nil)
-	} else if (op == 42) {
+	} else if (op == 246) {
+		return xcbLd(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcbIdxDisp(ins), 2, nil)
+	} else if ((op == 42) || (op == 247)) {
 		return xcbLd(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcbIdxDisp(ins), 4, nil)
 	} else if ((op == 44) || (op == 187)) {
 		return xcbLd(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcbIdxDisp(ins), 8, nil)
@@ -1431,7 +1449,7 @@ func xcbStepMem(c XaiCfgMap, st any, ins any, idx int64) any {
 		return xcbSt(c, st, idx, nth(1, ins), -1, nth(2, ins), 8, xctConst(nth(3, ins)))
 	} else if (op == 41) {
 		return xcbSt(c, st, idx, nth(1, ins), nth(2, ins), xcbIdxDisp(ins), 1, xcbReg(st, nth(3, ins)))
-	} else if (op == 43) {
+	} else if ((op == 43) || (op == 248)) {
 		return xcbSt(c, st, idx, nth(1, ins), nth(2, ins), xcbIdxDisp(ins), 4, xcbReg(st, nth(3, ins)))
 	} else if ((op == 45) || (op == 188)) {
 		return xcbSt(c, st, idx, nth(1, ins), nth(2, ins), xcbIdxDisp(ins), 8, xcbReg(st, nth(3, ins)))
@@ -2681,6 +2699,10 @@ func xcbStep(c XaiCfgMap, st any, ins any, idx int64) any {
 			197,
 			210,
 			211,
+			245,
+			246,
+			247,
+			248,
 			81,
 			95,
 			96,

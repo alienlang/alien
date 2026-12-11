@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 82 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 83 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_run_v1_policy_tests/1]).
 
@@ -254,6 +254,28 @@ xav_pol_pos_cases() ->
                     [4, 7, 0],
                     [4, 6, 0],
                     [9, "rt_ffi_read_u8"],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "v1-pos-strict-u64-helpers",
+            true,
+            xav_pol_dump(
+                "xfn_v1p7",
+                0,
+                [
+                    [0, "xfn_v1p7"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [9, "rt_w1d_val_to_low_u64"],
+                    [1, 7, 0],
+                    [9, "rt_w1d_u64_to_val"],
+                    [15, 0, "rt_clo_u64_add"],
+                    [11, 0, 4],
                     [1, 4, 5],
                     [19, 5],
                     [21]
@@ -7987,6 +8009,211 @@ xav_pol_neg_vscr_cases() ->
         ]
     ].
 
+%% Negative soundness regressions for raw-return GC-root forgery, Tier A pal/lib wildcards, strict-unpriv
+%% capability bypasses (`secret_slot_random`, `make_pid`, `rt_clo_pal_*`), and raw pointers into `rt_b_map_*_raw`.
+% local
+% -spec xav_pol_neg_r360_cases() -> list().
+xav_pol_neg_r360_cases() ->
+    [
+        [
+            "r360-neg-i64-bit-raw-gc-forge",
+            nil,
+            xav_pol_dump(
+                "xfn_r360n1",
+                1,
+                [
+                    [0, "xfn_r360n1"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1],
+                    [20, 7],
+                    [4, 7, 16],
+                    [9, "rt_b_i64_bit_raw"],
+                    [3, 5, -16, 0],
+                    [4, 7, 7],
+                    [9, "rt_b_str"],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "r360-neg-cmp-gc-forge",
+            nil,
+            xav_pol_dump(
+                "xfn_r360n2",
+                1,
+                [
+                    [0, "xfn_r360n2"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1],
+                    [20, 7],
+                    [4, 7, 8],
+                    [4, 6, 16],
+                    [9, "rt_cmp"],
+                    [3, 5, -16, 0],
+                    [4, 7, 7],
+                    [9, "rt_b_str"],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "r360-neg-f64-unbox-gc-forge",
+            nil,
+            xav_pol_dump(
+                "xfn_r360n3",
+                1,
+                [
+                    [0, "xfn_r360n3"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1],
+                    [20, 7],
+                    [4, 7, 8],
+                    [9, "rt_f64_unbox"],
+                    [3, 5, -16, 0],
+                    [4, 7, 7],
+                    [9, "rt_b_str"],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "r360-neg-arena-enter-gc-forge",
+            nil,
+            xav_pol_dump(
+                "xfn_r360n4",
+                1,
+                [
+                    [0, "xfn_r360n4"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 1],
+                    [20, 7],
+                    [9, "rt_arena_enter"],
+                    [3, 5, -16, 0],
+                    [4, 7, 7],
+                    [9, "rt_b_str"],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "r360-neg-strict-secret-slot-random",
+            true,
+            xav_pol_dump(
+                "xfn_r360n5",
+                0,
+                [
+                    [0, "xfn_r360n5"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [4, 7, 256],
+                    [9, "rt_b_secret_slot_random"],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "forbidden effectful runtime routine under --strict-unpriv: rt_b_secret_slot_random"
+        ],
+        [
+            "r360-neg-strict-make-pid",
+            true,
+            xav_pol_dump(
+                "xfn_r360n6",
+                0,
+                [
+                    [0, "xfn_r360n6"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [4, 7, 8],
+                    [9, "rt_b_make_pid"],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "forbidden effectful runtime routine under --strict-unpriv: rt_b_make_pid"
+        ],
+        [
+            "r360-neg-strict-clo-pal-mmap",
+            true,
+            xav_pol_dump(
+                "xfn_r360n7",
+                0,
+                [
+                    [0, "xfn_r360n7"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [15, 0, "rt_clo_pal_mmap"],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "forbidden lea-rip of effectful builtin closure under --strict-unpriv: rt_clo_pal_mmap"
+        ],
+        [
+            "r360-neg-tiera-fbip-lib",
+            nil,
+            xav_pol_dump(
+                "xfn_r360n8",
+                0,
+                [
+                    [0, "xfn_r360n8"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [4, 7, 0],
+                    [9, "rt_fbip_lib_init"],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "non-user-callable runtime routine: rt_fbip_lib_init"
+        ],
+        [
+            "r360-neg-raw-map-get-raw",
+            nil,
+            xav_pol_dump(
+                "xfn_r360n9",
+                0,
+                [
+                    [0, "xfn_r360n9"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [4, 7, 4098],
+                    [4, 6, 7],
+                    [9, "rt_b_map_get_raw"],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "raw/unboxed value passed in rdi to rt_b_map_get_raw"
+        ]
+    ].
+
 %% Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 %% the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 % -spec xav_run_v1_policy_tests(list()) -> any().
@@ -7998,7 +8225,7 @@ xav_run_v1_policy_tests(RtA) ->
     ),
     Negs = xav_pol_acr_neg(
         xav_pol_acr_internal(),
-        (xav_pol_neg_jtbl_cases() ++ (xav_pol_neg_call_cases() ++ (xav_pol_neg_v2_jtbl_cases() ++ (xav_pol_neg_v2_policy_cases() ++ (xav_pol_neg_v3_cases() ++ (xav_pol_neg_arity_cases() ++ (xav_pol_neg_clo_cases() ++ (xav_pol_neg_s1_frame_cases() ++ ((xav_pol_neg_s1_nhr_cases() ++ (xav_pol_neg_s1_nhr_join_cases() ++ (xav_pol_neg_s1_nhr_slot_cases() ++ (xav_pol_neg_s1_nhr_slot2_cases() ++ (xav_pol_neg_s1_nhr_dead_cases() ++ (xav_pol_neg_s1_nhr_dead2_cases() ++ (xav_pol_neg_s1_nhr_scope_cases() ++ (xav_pol_neg_s1_nhr_lane_slot_cases() ++ (xav_pol_neg_s1_nhr_fphdr_cases() ++ xav_pol_neg_s1_nhr_cmp_cases()))))))))) ++ (xav_pol_neg_s1_ipra_cases() ++ (xav_pol_neg_s1_r2_cases() ++ (xav_pol_neg_isr_cases() ++ ((xav_pol_neg_tsv_all() ++ xav_pol_neg_fp3_cases()) ++ (xav_pol_neg_bsx_cases() ++ ((xav_pol_neg_link_cases_a() ++ xav_pol_neg_link_cases_b()) ++ (xav_pol_neg_link_adr_cases() ++ (xav_pol_neg_vscr_cases() ++ (xav_pol_neg_vscr_ext_cases() ++ xav_pol_neg_r191_low4_cases()))))))))))))))))))
+        (xav_pol_neg_jtbl_cases() ++ (xav_pol_neg_call_cases() ++ (xav_pol_neg_v2_jtbl_cases() ++ (xav_pol_neg_v2_policy_cases() ++ (xav_pol_neg_v3_cases() ++ (xav_pol_neg_arity_cases() ++ (xav_pol_neg_clo_cases() ++ (xav_pol_neg_s1_frame_cases() ++ ((xav_pol_neg_s1_nhr_cases() ++ (xav_pol_neg_s1_nhr_join_cases() ++ (xav_pol_neg_s1_nhr_slot_cases() ++ (xav_pol_neg_s1_nhr_slot2_cases() ++ (xav_pol_neg_s1_nhr_dead_cases() ++ (xav_pol_neg_s1_nhr_dead2_cases() ++ (xav_pol_neg_s1_nhr_scope_cases() ++ (xav_pol_neg_s1_nhr_lane_slot_cases() ++ (xav_pol_neg_s1_nhr_fphdr_cases() ++ xav_pol_neg_s1_nhr_cmp_cases()))))))))) ++ (xav_pol_neg_s1_ipra_cases() ++ (xav_pol_neg_s1_r2_cases() ++ (xav_pol_neg_isr_cases() ++ ((xav_pol_neg_tsv_all() ++ xav_pol_neg_fp3_cases()) ++ (xav_pol_neg_bsx_cases() ++ ((xav_pol_neg_link_cases_a() ++ xav_pol_neg_link_cases_b()) ++ (xav_pol_neg_link_adr_cases() ++ (xav_pol_neg_vscr_cases() ++ (xav_pol_neg_vscr_ext_cases() ++ (xav_pol_neg_r191_low4_cases() ++ xav_pol_neg_r360_cases())))))))))))))))))))
     ),
     {values, Oku, Erru} = xav_run_rslots_ubnd_unit_tests(RtA),
     case (Oku =:= nil orelse Oku =:= []) of

@@ -286,8 +286,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -392,7 +391,12 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -709,6 +713,8 @@ template <typename A>
 struct BoundedReceiver;
 template <typename A = AlVal>
 [[nodiscard]] bool chan_ctrl_loop(AlPid<ChanReply> owner, AlPid<BoundedFrame<A>> worker, int64_t credits, PendingSend<A> pending_send, bool waiting_close);
+template <typename M = AlVal>
+[[nodiscard]] bool _x_acr_rt_pid_alive(AlPid<M> p);
 
 /// Start a local typed worker with an explicit per-lane credit window.
 /// Each endpoint monitors its peer; call session-close or receive DOWN to finish cleanly.
@@ -882,7 +888,8 @@ template <typename A = AlVal, typename B = AlVal>
   }
 }
 
-/// Spend one outgoing credit before sending a frame; record peer DOWN if observed.
+/// Spend one outgoing credit before sending a frame; record peer DOWN if observed, and fail
+/// immediately if the peer is already dead with its DOWN previously consumed.
 // local
 // effects: !actors
 template <typename A = AlVal, typename B = AlVal>
@@ -924,38 +931,85 @@ template <typename A = AlVal, typename B = AlVal>
     if (al_truthy(dead)) {
       return false;
     } else {
-      const auto xar_msg = al_recv(); // recv-match
-      if (const auto* xar_v = al_get_if<SessionAck>(xar_msg)) {
-        const auto from = xar_v->from;
-        const auto count = xar_v->count;
-        if (al_equal(from, peer)) {
-          if (count > int64_t{1}) {
-            (void)(al_send(owner, SessionAck{from, al_fx_sub(count, int64_t{1})}));
+      const auto fast = [&]() -> AlVal {
+        const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+        if (al_is_null(xar_msg)) {
+          return al_sym("none");
+        } else {
+          const auto xar_m = al_at_c<1>(xar_msg);
+          if (const auto* xar_v = al_get_if<SessionAck>(xar_m)) {
+            const auto from = xar_v->from;
+            const auto count = xar_v->count;
+            if (al_equal(from, peer)) {
+              if (count > int64_t{1}) {
+                (void)(al_send(owner, SessionAck{from, al_fx_sub(count, int64_t{1})}));
+              }
+              return al_sym("ok");
+            }
           }
-          return true;
+          if (const auto* xar_v = al_get_if<SessionPeerDown>(xar_m)) {
+            const auto from = xar_v->from;
+            const auto reason = xar_v->reason;
+            if (al_equal(from, peer)) {
+              (void)(al_send(owner, SessionPeerDown{from, reason}));
+              return al_sym("dead");
+            }
+          }
+          if (al_is_pair(xar_m) &&
+            al_eq(al_head(xar_m), al_sym("down")) &&
+            (al_is_pair(al_tail(xar_m)) &&
+              (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
+            const auto from = al_head(al_tail(xar_m));
+            const auto reason = al_head(al_tail(al_tail(xar_m)));
+            if (al_equal(from, peer)) {
+              (void)(session_drain_acks(peer));
+              (void)(al_send(owner, SessionPeerDown{from, reason}));
+              return al_sym("dead");
+            }
+          }
+          return nullptr;
         }
-      }
-      if (const auto* xar_v = al_get_if<SessionPeerDown>(xar_msg)) {
-        const auto from = xar_v->from;
-        const auto reason = xar_v->reason;
-        if (al_equal(from, peer)) {
-          (void)(al_send(owner, SessionPeerDown{from, reason}));
-          return false;
+      }();
+      if (al_eq(fast, al_sym("ok"))) {
+        return true;
+      } else if (al_eq(fast, al_sym("dead"))) {
+        return false;
+      } else if (!_x_acr_rt_pid_alive(peer)) {
+        return false;
+      } else {
+        const auto xar_msg = al_recv(); // recv-match
+        if (const auto* xar_v = al_get_if<SessionAck>(xar_msg)) {
+          const auto from = xar_v->from;
+          const auto count = xar_v->count;
+          if (al_equal(from, peer)) {
+            if (count > int64_t{1}) {
+              (void)(al_send(owner, SessionAck{from, al_fx_sub(count, int64_t{1})}));
+            }
+            return true;
+          }
         }
-      }
-      if (al_is_pair(xar_msg) &&
-        al_eq(al_head(xar_msg), al_sym("down")) &&
-        (al_is_pair(al_tail(xar_msg)) &&
-          (al_is_pair(al_tail(al_tail(xar_msg))) && al_is_null(al_tail(al_tail(al_tail(xar_msg))))))) {
-        const auto from = al_head(al_tail(xar_msg));
-        const auto reason = al_head(al_tail(al_tail(xar_msg)));
-        if (al_equal(from, peer)) {
-          (void)(session_drain_acks(peer));
-          (void)(al_send(owner, SessionPeerDown{from, reason}));
-          return false;
+        if (const auto* xar_v = al_get_if<SessionPeerDown>(xar_msg)) {
+          const auto from = xar_v->from;
+          const auto reason = xar_v->reason;
+          if (al_equal(from, peer)) {
+            (void)(al_send(owner, SessionPeerDown{from, reason}));
+            return false;
+          }
         }
+        if (al_is_pair(xar_msg) &&
+          al_eq(al_head(xar_msg), al_sym("down")) &&
+          (al_is_pair(al_tail(xar_msg)) &&
+            (al_is_pair(al_tail(al_tail(xar_msg))) && al_is_null(al_tail(al_tail(al_tail(xar_msg))))))) {
+          const auto from = al_head(al_tail(xar_msg));
+          const auto reason = al_head(al_tail(al_tail(xar_msg)));
+          if (al_equal(from, peer)) {
+            (void)(session_drain_acks(peer));
+            (void)(al_send(owner, SessionPeerDown{from, reason}));
+            return false;
+          }
+        }
+        return false;
       }
-      return false;
     }
   }
 }
@@ -984,42 +1038,92 @@ template <typename A = AlVal, typename B = AlVal>
   if (!(al_equal(al_self(), owner))) {
     return make_sessionclosed(al_sym("not-owner"));
   } else {
-    const auto xar_msg = al_recv(); // recv-match
-    if (const auto* xar_v = al_get_if<SessionData>(xar_msg)) {
-      const auto from = xar_v->from;
-      const auto value = xar_v->value;
-      if (al_equal(from, peer)) {
-        (void)(session_return_credit(owner, peer, peer_id, cap));
-        return make_sessionreply(value);
+    const auto queued = [&]() -> AlVal {
+      const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+      if (al_is_null(xar_msg)) {
+        return nullptr;
+      } else {
+        const auto xar_m = al_at_c<1>(xar_msg);
+        if (const auto* xar_v = al_get_if<SessionData>(xar_m)) {
+          const auto from = xar_v->from;
+          const auto value = xar_v->value;
+          if (al_equal(from, peer)) {
+            (void)(session_return_credit(owner, peer, peer_id, cap));
+            return make_sessionreply(value);
+          }
+        }
+        if (const auto* xar_v = al_get_if<Select>(xar_m)) {
+          const auto from = xar_v->from;
+          if (al_equal(from, peer)) {
+            (void)(session_return_credit(owner, peer, peer_id, cap));
+            return make_sessionclosed(al_sym("protocol"));
+          }
+        }
+        if (const auto* xar_v = al_get_if<SessionPeerDown>(xar_m)) {
+          const auto from = xar_v->from;
+          const auto reason = xar_v->reason;
+          if (al_equal(from, peer)) {
+            (void)(session_drain_acks(peer));
+            return make_sessionclosed(reason);
+          }
+        }
+        if (al_is_pair(xar_m) &&
+          al_eq(al_head(xar_m), al_sym("down")) &&
+          (al_is_pair(al_tail(xar_m)) &&
+            (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
+          const auto from = al_head(al_tail(xar_m));
+          const auto reason = al_head(al_tail(al_tail(xar_m)));
+          if (al_equal(from, peer)) {
+            (void)(session_drain_acks(peer));
+            return make_sessionclosed(reason);
+          }
+        }
+        return nullptr;
       }
-    }
-    if (const auto* xar_v = al_get_if<Select>(xar_msg)) {
-      const auto from = xar_v->from;
-      if (al_equal(from, peer)) {
-        (void)(session_return_credit(owner, peer, peer_id, cap));
-        return make_sessionclosed(al_sym("protocol"));
+    }();
+    if (!al_is_null(queued)) {
+      return queued;
+    } else if (!_x_acr_rt_pid_alive(peer)) {
+      (void)(session_drain_acks(peer));
+      return make_sessionclosed(al_sym("closed"));
+    } else {
+      const auto xar_msg = al_recv(); // recv-match
+      if (const auto* xar_v = al_get_if<SessionData>(xar_msg)) {
+        const auto from = xar_v->from;
+        const auto value = xar_v->value;
+        if (al_equal(from, peer)) {
+          (void)(session_return_credit(owner, peer, peer_id, cap));
+          return make_sessionreply(value);
+        }
       }
-    }
-    if (const auto* xar_v = al_get_if<SessionPeerDown>(xar_msg)) {
-      const auto from = xar_v->from;
-      const auto reason = xar_v->reason;
-      if (al_equal(from, peer)) {
-        (void)(session_drain_acks(peer));
-        return make_sessionclosed(reason);
+      if (const auto* xar_v = al_get_if<Select>(xar_msg)) {
+        const auto from = xar_v->from;
+        if (al_equal(from, peer)) {
+          (void)(session_return_credit(owner, peer, peer_id, cap));
+          return make_sessionclosed(al_sym("protocol"));
+        }
       }
-    }
-    if (al_is_pair(xar_msg) &&
-      al_eq(al_head(xar_msg), al_sym("down")) &&
-      (al_is_pair(al_tail(xar_msg)) &&
-        (al_is_pair(al_tail(al_tail(xar_msg))) && al_is_null(al_tail(al_tail(al_tail(xar_msg))))))) {
-      const auto from = al_head(al_tail(xar_msg));
-      const auto reason = al_head(al_tail(al_tail(xar_msg)));
-      if (al_equal(from, peer)) {
-        (void)(session_drain_acks(peer));
-        return make_sessionclosed(reason);
+      if (const auto* xar_v = al_get_if<SessionPeerDown>(xar_msg)) {
+        const auto from = xar_v->from;
+        const auto reason = xar_v->reason;
+        if (al_equal(from, peer)) {
+          (void)(session_drain_acks(peer));
+          return make_sessionclosed(reason);
+        }
       }
+      if (al_is_pair(xar_msg) &&
+        al_eq(al_head(xar_msg), al_sym("down")) &&
+        (al_is_pair(al_tail(xar_msg)) &&
+          (al_is_pair(al_tail(al_tail(xar_msg))) && al_is_null(al_tail(al_tail(al_tail(xar_msg))))))) {
+        const auto from = al_head(al_tail(xar_msg));
+        const auto reason = al_head(al_tail(al_tail(xar_msg)));
+        if (al_equal(from, peer)) {
+          (void)(session_drain_acks(peer));
+          return make_sessionclosed(reason);
+        }
+      }
+      return {};
     }
-    return {};
   }
 }
 
@@ -1046,28 +1150,180 @@ template <typename A = AlVal, typename B = AlVal>
   if (!(al_equal(al_self(), owner))) {
     return make_sessionclosed(al_sym("not-owner"));
   } else {
+    const auto queued = [&]() -> AlVal {
+      const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+      if (al_is_null(xar_msg)) {
+        return nullptr;
+      } else {
+        const auto xar_m = al_at_c<1>(xar_msg);
+        if (const auto* xar_v = al_get_if<Select>(xar_m)) {
+          const auto from = xar_v->from;
+          const auto right = xar_v->right;
+          if (al_equal(from, peer)) {
+            (void)(session_return_credit(owner, peer, peer_id, cap));
+            return make_offer(right);
+          }
+        }
+        if (const auto* xar_v = al_get_if<SessionData>(xar_m)) {
+          const auto from = xar_v->from;
+          if (al_equal(from, peer)) {
+            (void)(session_return_credit(owner, peer, peer_id, cap));
+            return make_sessionclosed(al_sym("protocol"));
+          }
+        }
+        if (const auto* xar_v = al_get_if<SessionPeerDown>(xar_m)) {
+          const auto from = xar_v->from;
+          const auto reason = xar_v->reason;
+          if (al_equal(from, peer)) {
+            (void)(session_drain_acks(peer));
+            return make_sessionclosed(reason);
+          }
+        }
+        if (al_is_pair(xar_m) &&
+          al_eq(al_head(xar_m), al_sym("down")) &&
+          (al_is_pair(al_tail(xar_m)) &&
+            (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
+          const auto from = al_head(al_tail(xar_m));
+          const auto reason = al_head(al_tail(al_tail(xar_m)));
+          if (al_equal(from, peer)) {
+            (void)(session_drain_acks(peer));
+            return make_sessionclosed(reason);
+          }
+        }
+        return nullptr;
+      }
+    }();
+    if (!al_is_null(queued)) {
+      return queued;
+    } else if (!_x_acr_rt_pid_alive(peer)) {
+      (void)(session_drain_acks(peer));
+      return make_sessionclosed(al_sym("closed"));
+    } else {
+      const auto xar_msg = al_recv(); // recv-match
+      if (const auto* xar_v = al_get_if<Select>(xar_msg)) {
+        const auto from = xar_v->from;
+        const auto right = xar_v->right;
+        if (al_equal(from, peer)) {
+          (void)(session_return_credit(owner, peer, peer_id, cap));
+          return make_offer(right);
+        }
+      }
+      if (const auto* xar_v = al_get_if<SessionData>(xar_msg)) {
+        const auto from = xar_v->from;
+        if (al_equal(from, peer)) {
+          (void)(session_return_credit(owner, peer, peer_id, cap));
+          return make_sessionclosed(al_sym("protocol"));
+        }
+      }
+      if (const auto* xar_v = al_get_if<SessionPeerDown>(xar_msg)) {
+        const auto from = xar_v->from;
+        const auto reason = xar_v->reason;
+        if (al_equal(from, peer)) {
+          (void)(session_drain_acks(peer));
+          return make_sessionclosed(reason);
+        }
+      }
+      if (al_is_pair(xar_msg) &&
+        al_eq(al_head(xar_msg), al_sym("down")) &&
+        (al_is_pair(al_tail(xar_msg)) &&
+          (al_is_pair(al_tail(al_tail(xar_msg))) && al_is_null(al_tail(al_tail(al_tail(xar_msg))))))) {
+        const auto from = al_head(al_tail(xar_msg));
+        const auto reason = al_head(al_tail(al_tail(xar_msg)));
+        if (al_equal(from, peer)) {
+          (void)(session_drain_acks(peer));
+          return make_sessionclosed(reason);
+        }
+      }
+      return {};
+    }
+  }
+}
+
+/// Drain remaining peer frames and credits until the peer's terminal DOWN arrives, or return
+/// SessionClosed 'closed immediately if the peer is already dead with its DOWN already consumed.
+// local
+// effects: !actors
+template <typename M = AlVal>
+[[nodiscard]] AlVal /* bool | SessionClosed */ session_join_peer(AlPid<M> peer) {
+  const auto step = [&]() -> AlVal {
+    const auto xar_msg = al_recv_timeout(int64_t{0}); // recv-match
+    if (al_is_null(xar_msg)) {
+      return al_sym("empty");
+    } else {
+      const auto xar_m = al_at_c<1>(xar_msg);
+      if (const auto* xar_v = al_get_if<SessionPeerDown>(xar_m)) {
+        const auto from = xar_v->from;
+        const auto reason = xar_v->reason;
+        if (al_equal(from, peer)) {
+          (void)(session_drain_acks(peer));
+          if (al_eq(reason, al_sym("normal"))) {
+            return true;
+          } else {
+            return make_sessionclosed(reason);
+          }
+        }
+      }
+      if (al_is_pair(xar_m) &&
+        al_eq(al_head(xar_m), al_sym("down")) &&
+        (al_is_pair(al_tail(xar_m)) &&
+          (al_is_pair(al_tail(al_tail(xar_m))) && al_is_null(al_tail(al_tail(al_tail(xar_m))))))) {
+        const auto from = al_head(al_tail(xar_m));
+        const auto reason = al_head(al_tail(al_tail(xar_m)));
+        if (al_equal(from, peer)) {
+          (void)(session_drain_acks(peer));
+          if (al_eq(reason, al_sym("normal"))) {
+            return true;
+          } else {
+            return make_sessionclosed(reason);
+          }
+        }
+      }
+      if (const auto* xar_v = al_get_if<SessionAck>(xar_m)) {
+        const auto from = xar_v->from;
+        if (al_equal(from, peer)) {
+          return al_sym("more");
+        }
+      }
+      if (const auto* xar_v = al_get_if<SessionPending>(xar_m)) {
+        const auto from = xar_v->from;
+        if (al_equal(from, peer)) {
+          return al_sym("more");
+        }
+      }
+      if (const auto* xar_v = al_get_if<SessionData>(xar_m)) {
+        const auto from = xar_v->from;
+        if (al_equal(from, peer)) {
+          return al_sym("more");
+        }
+      }
+      if (const auto* xar_v = al_get_if<Select>(xar_m)) {
+        const auto from = xar_v->from;
+        if (al_equal(from, peer)) {
+          return al_sym("more");
+        }
+      }
+      return nullptr;
+    }
+  }();
+  if (al_eq(step, al_sym("more"))) {
+    return session_join_peer(peer);
+  } else if (!(al_eq(step, al_sym("empty")))) {
+    return step;
+  } else if (!_x_acr_rt_pid_alive(peer)) {
+    (void)(session_drain_acks(peer));
+    return make_sessionclosed(al_sym("closed"));
+  } else {
     const auto xar_msg = al_recv(); // recv-match
-    if (const auto* xar_v = al_get_if<Select>(xar_msg)) {
-      const auto from = xar_v->from;
-      const auto right = xar_v->right;
-      if (al_equal(from, peer)) {
-        (void)(session_return_credit(owner, peer, peer_id, cap));
-        return make_offer(right);
-      }
-    }
-    if (const auto* xar_v = al_get_if<SessionData>(xar_msg)) {
-      const auto from = xar_v->from;
-      if (al_equal(from, peer)) {
-        (void)(session_return_credit(owner, peer, peer_id, cap));
-        return make_sessionclosed(al_sym("protocol"));
-      }
-    }
     if (const auto* xar_v = al_get_if<SessionPeerDown>(xar_msg)) {
       const auto from = xar_v->from;
       const auto reason = xar_v->reason;
       if (al_equal(from, peer)) {
         (void)(session_drain_acks(peer));
-        return make_sessionclosed(reason);
+        if (al_eq(reason, al_sym("normal"))) {
+          return true;
+        } else {
+          return make_sessionclosed(reason);
+        }
       }
     }
     if (al_is_pair(xar_msg) &&
@@ -1078,71 +1334,39 @@ template <typename A = AlVal, typename B = AlVal>
       const auto reason = al_head(al_tail(al_tail(xar_msg)));
       if (al_equal(from, peer)) {
         (void)(session_drain_acks(peer));
-        return make_sessionclosed(reason);
+        if (al_eq(reason, al_sym("normal"))) {
+          return true;
+        } else {
+          return make_sessionclosed(reason);
+        }
+      }
+    }
+    if (const auto* xar_v = al_get_if<SessionAck>(xar_msg)) {
+      const auto from = xar_v->from;
+      if (al_equal(from, peer)) {
+        return session_join_peer(peer);
+      }
+    }
+    if (const auto* xar_v = al_get_if<SessionPending>(xar_msg)) {
+      const auto from = xar_v->from;
+      if (al_equal(from, peer)) {
+        return session_join_peer(peer);
+      }
+    }
+    if (const auto* xar_v = al_get_if<SessionData>(xar_msg)) {
+      const auto from = xar_v->from;
+      if (al_equal(from, peer)) {
+        return session_join_peer(peer);
+      }
+    }
+    if (const auto* xar_v = al_get_if<Select>(xar_msg)) {
+      const auto from = xar_v->from;
+      if (al_equal(from, peer)) {
+        return session_join_peer(peer);
       }
     }
     return {};
   }
-}
-
-/// Drain remaining peer frames and credits until the peer's terminal DOWN arrives.
-// local
-// effects: !actors
-template <typename M = AlVal>
-[[nodiscard]] AlVal /* bool | SessionClosed */ session_join_peer(AlPid<M> peer) {
-  const auto xar_msg = al_recv(); // recv-match
-  if (const auto* xar_v = al_get_if<SessionPeerDown>(xar_msg)) {
-    const auto from = xar_v->from;
-    const auto reason = xar_v->reason;
-    if (al_equal(from, peer)) {
-      (void)(session_drain_acks(peer));
-      if (al_eq(reason, al_sym("normal"))) {
-        return true;
-      } else {
-        return make_sessionclosed(reason);
-      }
-    }
-  }
-  if (al_is_pair(xar_msg) &&
-    al_eq(al_head(xar_msg), al_sym("down")) &&
-    (al_is_pair(al_tail(xar_msg)) &&
-      (al_is_pair(al_tail(al_tail(xar_msg))) && al_is_null(al_tail(al_tail(al_tail(xar_msg))))))) {
-    const auto from = al_head(al_tail(xar_msg));
-    const auto reason = al_head(al_tail(al_tail(xar_msg)));
-    if (al_equal(from, peer)) {
-      (void)(session_drain_acks(peer));
-      if (al_eq(reason, al_sym("normal"))) {
-        return true;
-      } else {
-        return make_sessionclosed(reason);
-      }
-    }
-  }
-  if (const auto* xar_v = al_get_if<SessionAck>(xar_msg)) {
-    const auto from = xar_v->from;
-    if (al_equal(from, peer)) {
-      return session_join_peer(peer);
-    }
-  }
-  if (const auto* xar_v = al_get_if<SessionPending>(xar_msg)) {
-    const auto from = xar_v->from;
-    if (al_equal(from, peer)) {
-      return session_join_peer(peer);
-    }
-  }
-  if (const auto* xar_v = al_get_if<SessionData>(xar_msg)) {
-    const auto from = xar_v->from;
-    if (al_equal(from, peer)) {
-      return session_join_peer(peer);
-    }
-  }
-  if (const auto* xar_v = al_get_if<Select>(xar_msg)) {
-    const auto from = xar_v->from;
-    if (al_equal(from, peer)) {
-      return session_join_peer(peer);
-    }
-  }
-  return {};
 }
 
 /// Finish a local session cleanly when the owner ends on send/select, draining
@@ -1453,7 +1677,7 @@ template <typename A = AlVal, typename Ignored = AlVal>
 /// Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
 // local
 // effects: !actors
-template <typename M = AlVal>
+template <typename M>
 [[nodiscard]] bool _x_acr_rt_pid_alive(AlPid<M> p) {
   [[maybe_unused]] const auto _s = al_self();
   if (al_eq(p, _s)) {

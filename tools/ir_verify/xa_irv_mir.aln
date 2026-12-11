@@ -338,12 +338,14 @@
 (def- xav-amir-d4a-priv-op-p ((op i64)) -> bool
   (or (and (fx>= op 227) (fx<= op 234)) (fx= op 237)))
 
-;; Scan one MIR instruction list `insts` for D4a privileged ISA opcodes in an unprivileged AIR-bound dump.
+;; Scan one MIR instruction list `insts` for D4a privileged ISA opcodes (`227..234`, `237`) with zero helper calls.
 (def- xav-amir-unpriv-d4a-insts (insts (fn-name str) (idx i64)) -> (? str)
   (if (null insts)
     nil
     (let ((ins (car insts)))
-      (if (and (pairp ins) (fixnump (car ins)) (xav-amir-d4a-priv-op-p (car ins)))
+      (if (and (pairp ins)
+               (let ((op (car ins)))
+                 (and (fixnump op) (fx>= op 227) (or (fx<= op 234) (fx= op 237)))))
         (cat fn-name "@" (str idx) ": forbidden privileged ISA op in unprivileged AIR-bound MIR: " (str (car ins)))
         (xav-amir-unpriv-d4a-insts (cdr insts) fn-name (fx+ idx 1))))))
 
@@ -352,8 +354,11 @@
   (if (null mir-fns)
     nil
     (let* ((fe (car mir-fns))
-           (e (if (and (pairp fe) (fx>= (xav-list-len fe) 5) (pairp (nth 4 fe)))
-                (xav-amir-unpriv-d4a-insts (nth 4 fe) (str (nth 0 fe)) 0)
+           (t4 (if (and (pairp fe) (pairp (cdr fe)) (pairp (cddr fe)) (pairp (cdr (cddr fe))))
+                 (cddr (cddr fe))
+                 nil))
+           (e (if (and (pairp t4) (pairp (car t4)))
+                (xav-amir-unpriv-d4a-insts (car t4) (str (car fe)) 0)
                 nil)))
       (if (not (null e)) e (xav-amir-check-unpriv-d4a-fns (cdr mir-fns))))))
 

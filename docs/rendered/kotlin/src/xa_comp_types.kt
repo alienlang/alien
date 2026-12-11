@@ -1979,6 +1979,26 @@ fun xaTypBuiltinVec3Arg(hn: Any?, argc: Any?, idx: Any?): Any? {
                 }
             }
         }
+        (argc == 9L && hn == "u8-vec-png-unfilter-row") -> {
+            when {
+                (idx == 2L || idx == 6L) -> {
+                    return "u8-vec"
+                }
+                idx == 4L -> {
+                    return 0L
+                }
+                else -> {
+                    return 1L
+                }
+            }
+        }
+        (argc == 6L && hn == "u8-vec-vp8-lpf") -> {
+            if (idx == 1L) {
+                return "u8-vec"
+            } else {
+                return 1L
+            }
+        }
         else -> {
             return null
         }

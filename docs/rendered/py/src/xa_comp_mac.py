@@ -1598,6 +1598,10 @@ def xa_builtin_info_i32(name):
         return [5, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"]
     elif al_equal(name, "i32-vec-argon2-fill-block"):
         return [7, "rt_b_i32_vec_argon2_fill_block", "rt_clo_i32_vec_argon2_fill_block"]
+    elif al_equal(name, "i32-vec-vp8l-xform"):
+        return [6, "rt_b_i32_vec_vp8l_xform", "rt_clo_i32_vec_vp8l_xform"]
+    elif al_equal(name, "i32-vec-jpeg-idct8x8"):
+        return [5, "rt_b_i32_vec_jpeg_idct8x8", "rt_clo_i32_vec_jpeg_idct8x8"]
     else:
         return None
 
@@ -1633,6 +1637,8 @@ def xa_builtin_info_i(name):
         return [4, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"]
     elif al_equal(name, "i64-vec-ecc"):
         return [4, "rt_b_i64_vec_ecc", "rt_clo_i64_vec_ecc"]
+    elif al_equal(name, "i64-vec-jpeg-fdct8x8"):
+        return [7, "rt_b_i64_vec_jpeg_fdct8x8", "rt_clo_i64_vec_jpeg_fdct8x8"]
     elif al_equal(name, "i64-popcnt"):
         return [1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"]
     elif al_equal(name, "i64-ctz"):
@@ -1697,6 +1703,10 @@ def xa_builtin_info_u8(name):
         return [8, "rt_b_u8_vec_resample_h", "rt_clo_u8_vec_resample_h"]
     elif al_equal(name, "u8-vec-resample-v16"):
         return [8, "rt_b_u8_vec_resample_v16", "rt_clo_u8_vec_resample_v16"]
+    elif al_equal(name, "u8-vec-png-unfilter-row"):
+        return [9, "rt_b_u8_vec_png_unfilter_row", "rt_clo_u8_vec_png_unfilter_row"]
+    elif al_equal(name, "u8-vec-vp8-lpf"):
+        return [6, "rt_b_u8_vec_vp8_lpf", "rt_clo_u8_vec_vp8_lpf"]
     elif al_equal(name, "u8-vec-find"):
         return [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     elif al_equal(name, "u8-vec-sum"):
@@ -3576,7 +3586,8 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 3) and
                     al_truthy(xa_str_in(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"))) or
                 (al_equal(argc, 4) and
-                    al_truthy(xa_str_in(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))):
+                    al_truthy(xa_str_in(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) or
+                (al_equal(argc, 7) and al_equal(hname, "i64-vec-jpeg-fdct8x8"))):
                 return "i64-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "i32-vec-from-list")) or
                 (al_equal(argc, 2) and al_truthy(xa_str_in(hname, "i32-vec-make", "i32-vec-add"))) or
@@ -3584,7 +3595,8 @@ def xa_typ_builtin_ret(hname, argc):
                     al_truthy(xa_str_in(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"))) or
                 (al_equal(argc, 4) and al_equal(hname, "i32-vec-filter-sel")) or
                 (al_equal(argc, 5) and
-                    al_truthy(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel"))) or
+                    al_truthy(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel", "i32-vec-jpeg-idct8x8"))) or
+                (al_equal(argc, 6) and al_equal(hname, "i32-vec-vp8l-xform")) or
                 (al_equal(argc, 7) and
                     al_truthy(xa_str_in(hname, "i32-vec-pack-cond", "i32-vec-argon2-fill-block"))) or
                 (al_equal(argc, 8) and al_equal(hname, "u8-vec-resample-h")) or
@@ -3599,10 +3611,11 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 5) and
                     al_truthy(xa_str_in(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy"))) or
                 (al_equal(argc, 6) and
-                    al_truthy(xa_str_in(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4"))) or
+                    al_truthy(xa_str_in(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4", "u8-vec-vp8-lpf"))) or
                 (al_equal(argc, 7) and al_truthy(xa_str_in(hname, "u8-vec-deinterleave", "u8-vec-interleave"))) or
                 (al_equal(argc, 8) and
-                    al_truthy(xa_str_in(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16")))):
+                    al_truthy(xa_str_in(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16"))) or
+                (al_equal(argc, 9) and al_equal(hname, "u8-vec-png-unfilter-row"))):
                 return "u8-vec"
             elif (al_equal(argc, 2) and al_equal(hname, "ffi-read-cstr")):
                 return "opt:str"

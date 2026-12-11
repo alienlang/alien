@@ -368,11 +368,13 @@ fun xaXaoAeEvex(tx: String, s: Long, p: Long, n: Long): Any? {
     if ((p + 4L) >= n) {
         return null
     } else {
-        val mp = tx[(p + 1L).toInt()] and 7L
+        val p0 = tx[(p + 1L).toInt()]
+        val p1 = tx[(p + 2L).toInt()]
+        val mp = p0 and 7L
         val b = tx[(p + 4L).toInt()]
         val imm = (mp == 3L ||
             (mp == 1L && ((b >= 112L && b <= 115L) || b == 194L || b == 196L || b == 197L || b == 198L)))
-        if (!(mp == 1L || mp == 2L || mp == 3L)) {
+        if (!((p0 and 12L) == 0L) || (p1 and 4L) == 0L || !(mp == 1L || mp == 2L || mp == 3L)) {
             return null
         } else {
             return xaXaoAeFinish(tx, s, p + 5L, n, listOf(true, if (imm != null) 1L else 0L), 1280L + b)
@@ -565,13 +567,25 @@ fun xaXaoAeLocalTextTgts(rbin: String, pos: Long, acc: List<Any?>): List<Any?> {
     }
 }
 
-// Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`).
+// Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`), returning `(vec ok offs)`
+// and failing closed (`ok = nil`) on truncated headers or overflowing `slen` instead of silently dropping entries.
 fun xaXaoAeDefOffs(bin: String, pos: Long, acc: List<Any?>): List<Any?> {
-    if ((pos + 8L) > bin.length) {
-        return acc
-    } else {
-        val slen = bytesU32At(bin, pos + 4L)
-        return xaXaoAeDefOffs(bin, (pos + 8L) + slen, Pair(bytesU32At(bin, pos), acc))
+    val n = bin.length
+    when {
+        pos == n -> {
+            return listOf(true, acc)
+        }
+        (pos + 8L) > n -> {
+            return listOf(null, null)
+        }
+        else -> {
+            val slen = bytesU32At(bin, pos + 4L)
+            if (slen < 0L || slen > (n - (pos + 8L))) {
+                return listOf(null, null)
+            } else {
+                return xaXaoAeDefOffs(bin, (pos + 8L) + slen, Pair(bytesU32At(bin, pos), acc))
+            }
+        }
     }
 }
 
@@ -619,14 +633,18 @@ fun xaXaoAeX64Layout(obj: List<Any?>): List<Any?> {
         )
     } else {
         val iv = d[0]
-        val defs = xaXaoAeDefOffs(
+        val dr = xaXaoAeDefOffs(
             obj[7],
             0L,
             xaXaoAeLocalTextTgts(obj[11], 0L, xaXaoAeLocalTextTgts(obj[12], 0L, null))
         )
-        val nb = xaXaoAeOffNotBoundary(iv, defs)
-        val fb = if (nb >= 0L) -1L else xaXaoAeFieldBad(iv, xaXaoAeAllOffs(obj[11], 0L, null))
+        val defsOk = dr[0]
+        val nb = if (defsOk != null) xaXaoAeOffNotBoundary(iv, dr[1]) else -1L
+        val fb = if (defsOk != null && nb < 0L) xaXaoAeFieldBad(iv, xaXaoAeAllOffs(obj[11], 0L, null)) else -1L
         when {
+            !(defsOk != null) -> {
+                return listOf("Link error: " + oid + ": malformed or truncated text_defs table", iv)
+            }
             nb >= 0L -> {
                 return listOf(
                     "Link error: " + oid + ": text definition at " + nb.toString() + " is not on a decoded instruction boundary",
@@ -1042,7 +1060,7 @@ fun xaXaoAbiEntryRelOkP(sym: String, oi: Long, obj: List<Any?>, iobjs: List<XalI
 }
 
 // `(vec owners err)` after recording every `__air_w_*` definition of the packed `[u32 off, u32 slen, sym]*` table
-// `bin` of object `oi` in `owners`; `err` names an alias a second object defines (no COMDAT folding), else nil.
+// `bin` of object `oi` in `owners`; `err` names any duplicate definition (same or foreign object), else nil.
 fun xaXaoAbiEntryOwnersBin(bin: String, pos: Long, n: Long, oi: Long, owners: XalIntmap): List<Any?> {
     if (pos >= n) {
         return listOf(owners, null)
@@ -1056,7 +1074,7 @@ fun xaXaoAbiEntryOwnersBin(bin: String, pos: Long, n: Long, oi: Long, owners: Xa
             !(wP != null) -> {
                 return xaXaoAbiEntryOwnersBin(bin, s0 + slen, n, oi, owners)
             }
-            (prev != null && !(prev == oi)) -> {
+            prev != null -> {
                 return listOf(
                     owners,
                     "Link error: guard-eliding worker alias " + sym + " is defined twice or by a foreign object"
@@ -1069,15 +1087,15 @@ fun xaXaoAbiEntryOwnersBin(bin: String, pos: Long, n: Long, oi: Long, owners: Xa
     }
 }
 
-// `(vec owners err)` over the global text and deferred closure definition tables of every user object of `iobjs`
-// (the objects xal-check-dup-syms walks), pinning each worker alias to its one defining object.
+// `(vec owners err)` over the global text and deferred closure definition tables of every non-runtime object of
+// `iobjs`, pinning each worker alias to its one defining object (including objects lacking a local prefix).
 fun xaXaoAbiEntryOwners(iobjs: List<XalIdxobjpair>, owners: XalIntmap): List<Any?> {
     if (iobjs == null) {
         return listOf(owners, null)
     } else {
         val oi = iobjs.first.first
         val obj = iobjs.first.second
-        if (obj[2] != null || !(xalObjHasLocalPfx(obj[0]) != null)) {
+        if (obj[2] != null) {
             return xaXaoAbiEntryOwners(iobjs.second, owners)
         } else {
             val r1 = xaXaoAbiEntryOwnersBin(obj[7], 0L, obj[7].size, oi, owners)

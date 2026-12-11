@@ -8,16 +8,14 @@ const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ??
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -2060,6 +2059,7 @@ function xavAirNegExpectedGroup02(): XaiStrPairList {
       "air-neg-r26-l1-handler-omit-unit",
       "hnd/entry: handler edge to 'hnd' omits its arguments but the target has non-val parameters"
     ),
+    cons("air-neg-t2-str-call-missing-abi", "caller: call to callee missing required (abi ...) clause"),
     cons("air-neg-r26-nogc-call-rt", "f/entry: Rule P1 violation: derived ptr 'p' used after safepoint"),
     cons(
       "air-neg-r26-nogc-tailcall-rt",
@@ -3910,8 +3910,16 @@ function xavAirNegExpectedGroup06(): XaiStrPairList {
       "air-mir-neg-r16-in-nursery-raw-root",
       "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
     ),
+    cons(
+      "air-mir-neg-u64-unbox-raw-root",
+      "xfn_u64w_674b@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+    ),
+    cons(
+      "air-mir-neg-u64-raw-to-val-arg",
+      "xfn_u64w_674c@6: raw/unboxed value passed in rdi to rt_w1d_val_to_low_u64"
+    ),
     cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..244: 182"),
+    cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..248: 182"),
     cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
     cons(
       "air-mir-neg-w10-nhr-wrong-slot",
@@ -5414,9 +5422,8 @@ export function xavRunAirNegRtLoop(tests: XaiNegCaseList, rtTbls: readonly unkno
 }
 
 /**
- * Negative checks that are not a single dump form, each `(name accepted-p msg)`: a file holding a trailing second
- * dump form, and a handler edge omitting its arguments into a non-val parameter (the CFG arity check on h.catch.enter
- * targets rejects that first in any whole module, so the type rule behind it is exercised directly).
+ * Negative checks that are not a single dump form, each `(name accepted-p msg)`: a trailing second dump form, a
+ * handler edge omitting its arguments into a non-val parameter, and a string-headed `("call" ...)` missing `(abi ...)`.
  */
 export function xavAirExtraNegResults(rtTbls: readonly unknown[]): readonly unknown[] {
   const [tok, tmsg, _tm, _ta, _tf] = xavVerifyAirFormsRt(xavAirTrailingFormCase(), rtTbls, "self-test");
@@ -5427,9 +5434,38 @@ export function xavAirExtraNegResults(rtTbls: readonly unknown[]): readonly unkn
     new Map(),
     "hnd/entry: "
   );
+  const strCallMod = [
+    sym("air-module"),
+    sym("m"),
+    [
+      sym("func"),
+      sym("callee"),
+      [[sym("a"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("raw-mv")],
+      [sym("block"), sym("entry"), [[sym("a"), sym("val")]], [sym("ret"), sym("a")]]
+    ],
+    [
+      sym("func"),
+      sym("caller"),
+      [[sym("a"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("block"),
+        sym("entry"),
+        [[sym("a"), sym("val")]],
+        [sym("="), [sym("r"), sym("val")], ["call", [sym("sym"), sym("callee")], sym("a")]],
+        [sym("ret"), sym("r")]
+      ]
+    ]
+  ];
+  const [scok, scmsg] = xavT2CheckAirAbiMod(strCallMod);
   return [
     ["air-neg-r16-trailing-form", tok, tmsg],
-    ["air-neg-r26-l1-handler-omit-unit", al_bool((hmsg === null)), ((hmsg === null) ? "" : hmsg)]
+    ["air-neg-r26-l1-handler-omit-unit", al_bool((hmsg === null)), ((hmsg === null) ? "" : hmsg)],
+    ["air-neg-t2-str-call-missing-abi", scok, scmsg]
   ];
 }
 
@@ -5876,6 +5912,12 @@ export function xavStRunOneRaw(job: unknown, comp: string, td: string, rtTbls: r
         }
       }
     }
+  } else if (al_eq(kind, sym("ct-leaf"))) {
+    const cl = xclSelftest();
+    return [head(cl), tail(cl)];
+  } else if (al_eq(kind, sym("fpre-dec"))) {
+    const fe = xavFpreDecoderUnitTests();
+    return [al_equal(fe, ""), fe];
   } else {
     return [null, ("unknown self-test job kind: " + al_str(kind))];
   }
@@ -6732,13 +6774,16 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
   const tfLp = xavWriteTailfallReg(td);
   const gqlLp = xavWriteGqlReg(comp, td);
   const allJobs = [
+    [sym("air-o2"), "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"],
     [sym("neg-air"), "neg:air"],
     [sym("a64"), "a64"],
     [sym("sip"), "sip"],
-    [sym("m4b-o2"), "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"],
-    [sym("native-typing"), "native-typing"],
     [sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", null],
     [sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true],
+    [sym("m4b-o2"), "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"],
+    [sym("native-typing"), "native-typing"],
+    [sym("ct-leaf"), "ct-leaf"],
+    [sym("fpre-dec"), "fpre-dec"],
     [sym("air"), "air:reg_gql:air", gqlLp, "reg_gql_air", null],
     [sym("air"), "air:reg_gql:m4b", gqlLp, "reg_gql_m4b", true],
     [sym("enc"), "enc"],
@@ -6768,7 +6813,6 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
       "multicore_actors_air_o2"
     ],
     [sym("air-o2"), "air:verif_targets:o2", "bench/verify/verif_targets.aln", "verif_targets_air_o2"],
-    [sym("air-o2"), "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"],
     [sym("air"), "air:reg_n22:air", n22Lp, "reg_n22_air", null],
     [sym("air"), "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true],
     [sym("air-o2"), "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"],
@@ -6853,11 +6897,12 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
                 if (pairp(al_at(ra64, 3n))) {
                   xavPrintLines(al_at(ra64, 3n));
                 }
-                const cl = xclSelftest();
+                const cl = al_map_get_or(rmap, "ct-leaf", [null, "missing worker result"]);
+                const fp = al_map_get_or(rmap, "fpre-dec", [null, "missing worker result"]);
                 if ((al_at(ra64, 0n) === null)) {
                   return [null, ("AArch64 MIR verification failed: " + al_str(al_at(ra64, 4n)))];
-                } else if ((head(cl) === null)) {
-                  return [null, ("CT leaf auditor unit failed: " + tail(cl))];
+                } else if ((al_at(cl, 0n) === null)) {
+                  return [null, ("CT leaf auditor unit failed: " + al_str(al_at(cl, 1n)))];
                 } else if ((!(al_truthy(al_at(al_map_get_or(rmap, "m4b-o2", [null, "missing worker result"]), 0n))))) {
                   return [null, ("Shaken -O2 self-test: " + al_at(al_map_get_or(rmap, "m4b-o2", [null, "missing worker result"]), 1n))];
                 } else if ((!(al_truthy(al_at(al_map_get_or(rmap, "native-typing", [null, "missing worker result"]), 0n))))) {
@@ -6866,10 +6911,10 @@ export function xavRunSelfTest(comp: string, td: string, verbose: unknown, jobs:
                   return [null, "ELF/MIR binding self-test: missing worker result"];
                 } else if ((!(al_truthy(al_at((rmap.get("sip") ?? null), 0n))))) {
                   return [null, ("ELF/MIR binding self-test: " + al_at((rmap.get("sip") ?? null), 1n))];
-                } else if ((!(al_equal(xavFpreDecoderUnitTests(), "")))) {
-                  return [null, ("fpre decoder hardening unit failed: " + xavFpreDecoderUnitTests())];
+                } else if ((al_at(fp, 0n) === null)) {
+                  return [null, ("fpre decoder hardening unit failed: " + al_str(al_at(fp, 1n)))];
                 } else {
-                  return xavStGcdSummary((rmap.get("gcd") ?? null), (rmap.get("sh") ?? null), ("targets=5x2+6xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n)) + " a64_neg=" + al_str(al_at(ra64, 1n)) + " " + al_str(al_at(ra64, 4n)) + " ct_leaf_units=" + tail(cl)), (al_at(renc, 1n) + " elf_mir_binding=OK"));
+                  return xavStGcdSummary((rmap.get("gcd") ?? null), (rmap.get("sh") ?? null), ("targets=5x2+6xO2 air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi) + " neg_rejected=" + al_str(al_at(rnAir, 1n)) + "/" + al_str(al_at(rnAir, 2n)) + " a64_neg=" + al_str(al_at(ra64, 1n)) + " " + al_str(al_at(ra64, 4n)) + " ct_leaf_units=" + al_at(cl, 1n)), (al_at(renc, 1n) + " elf_mir_binding=OK"));
                 }
               }
             }

@@ -2478,7 +2478,7 @@ func xaeEvalProgram(_ forms0: Any?, _ genv: Any?) -> Any? {
         (ntr[1] == nil ? smap1d : smap1d.merging(["__t21n_dflt": ntr[1]]) { _, new in new })
     )
     let evalForms = (xaeGenvCtr(genv) != nil ? xaeT12eWrProgram(ntr[0], smap1) : ntr[0])
-    let g2 = (genv[17] == "check-maps" ? g1.merging([17: ((!(hasmac != nil) && !(hasm != nil) && xaePlainMapProgramP(expandedT15)) ? "plain-maps" : nil)]) { _, new in new } : g1)
+    let g2 = (genv[17] == "check-maps" ? g1.merging([17: "plain-maps"]) { _, new in new } : g1)
     let (v, ng) = xaeEvalFormsLoop(xaeTraitOrder(evalForms), g2, nil)
     let smap2 = xaeGenvStructs(ng)
     xaeImplChkPending(reverse(smap2["__xat_pending_sup", default: nil]), smap2)

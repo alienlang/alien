@@ -22,8 +22,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
             return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
         return a / b
     raise TypeError("Cannot mix integer and float operands")
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 
 # Concatenate a list of raw byte integers into a binary string for `(ascii ...)`.
 # local
@@ -1249,8 +1249,15 @@ def xa_aead_gcm_tail_onto(acc, nr, p):
         sub_ri(1, 16),
         jmp((p + "_bulk1")),
         label((p + "_rem")),
+        mov_rm(8, 4, 272),
+        mov_rm(0, 8, 104),
         cmp_ri(1, 0),
+        jcc("ne", (p + "_rem_go")),
+        cmp_ri(9, 0),
+        jcc("ne", (p + "_payload_done")),
+        cmp_ri(0, 0),
         jcc("e", (p + "_payload_done")),
+        label((p + "_rem_go")),
         movdqu_xm(12, 4, 304),
         paddd_xx(11, 12),
         movdqa_xx(0, 11),
@@ -1263,6 +1270,8 @@ def xa_aead_gcm_tail_onto(acc, nr, p):
         pxor_xx(1, 1),
         movdqu_mx(4, 288, 1),
         xor_rr(10, 10),
+        cmp_ri(1, 0),
+        jcc("e", (p + "_rem_tail")),
         label((p + "_rem_lp")),
         movzx_rm8(0, 6, 0),
         mov_rr(11, 4),
@@ -1282,6 +1291,25 @@ def xa_aead_gcm_tail_onto(acc, nr, p):
         add_ri(10, 1),
         cmp_rr(10, 1),
         jcc("b", (p + "_rem_lp")),
+        label((p + "_rem_tail")),
+        cmp_ri(9, 0),
+        jcc("ne", (p + "_rem_gh")),
+        mov_rm(8, 4, 272),
+        mov_rm(0, 8, 104),
+        cmp_ri(0, 0),
+        jcc("e", (p + "_rem_gh")),
+        and_ri(0, 255),
+        mov_rr(11, 4),
+        add_ri(11, 256),
+        add_rr(11, 10),
+        movzx_rm8(8, 11, 0),
+        xor_rr(8, 0),
+        mov_mr8(2, 0, 8),
+        mov_rr(11, 4),
+        add_ri(11, 288),
+        add_rr(11, 10),
+        mov_mr8(11, 0, 8),
+        label((p + "_rem_gh")),
         movdqu_xm(0, 4, 288)
     )
     return xa_aead_ghash_block(a6, 0)
@@ -1477,6 +1505,13 @@ def xa_rt_aead_gcm_onto(acc, nr, name, p):
         label((p + "_payload_done")),
         mov_rm(8, 4, 272),
         mov_rm(0, 8, 40),
+        cmp_ri(9, 0),
+        jcc("ne", (p + "_len_nt")),
+        mov_rm(10, 8, 104),
+        cmp_ri(10, 0),
+        jcc("e", (p + "_len_nt")),
+        add_ri(0, 1),
+        label((p + "_len_nt")),
         shl_ri(0, 3),
         mov_mr(4, 256, 0),
         mov_rm(0, 8, 24),
@@ -2897,20 +2932,26 @@ def xa_rt_aead_needed_p(rt_names):
                                                                             (
                                                                                 al_bool((not (xa_sb_has_p("rt_fbip_secret_slot_aead_open_into", rt_names) is None))) or
                                                                                 (
-                                                                                    al_bool((not (xa_sb_has_p("rt_b_secret_slot_aes128_ecb", rt_names) is None))) or
+                                                                                    al_bool((not (xa_sb_has_p("rt_b_secret_slot_tls13_seal", rt_names) is None))) or
                                                                                     (
-                                                                                        al_bool((not (xa_sb_has_p("rt_b_secret_slot_hmac_into", rt_names) is None))) or
+                                                                                        al_bool((not (xa_sb_has_p("rt_b_secret_slot_tls13_open", rt_names) is None))) or
                                                                                         (
-                                                                                            al_bool((not (xa_sb_has_p("rt_b_secret_slot_hkdf_expand", rt_names) is None))) or
+                                                                                            al_bool((not (xa_sb_has_p("rt_b_secret_slot_aes128_ecb", rt_names) is None))) or
                                                                                             (
-                                                                                                al_bool((not (xa_sb_has_p("rt_b_bytes_sha512", rt_names) is None))) or
+                                                                                                al_bool((not (xa_sb_has_p("rt_b_secret_slot_hmac_into", rt_names) is None))) or
                                                                                                 (
-                                                                                                    al_bool((not (xa_sb_has_p("rt_b_bytes_sha384", rt_names) is None))) or
+                                                                                                    al_bool((not (xa_sb_has_p("rt_b_secret_slot_hkdf_expand", rt_names) is None))) or
                                                                                                     (
-                                                                                                        al_bool((not (xa_sb_has_p("rt_b_i32_vec_argon2_fill_block", rt_names) is None))) or
+                                                                                                        al_bool((not (xa_sb_has_p("rt_b_bytes_sha512", rt_names) is None))) or
                                                                                                         (
-                                                                                                            al_bool((not (xa_sb_has_p("rt_fbip_i32_vec_argon2_fill_block", rt_names) is None))) or
-                                                                                                            al_bool((not (xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names) is None)))
+                                                                                                            al_bool((not (xa_sb_has_p("rt_b_bytes_sha384", rt_names) is None))) or
+                                                                                                            (
+                                                                                                                al_bool((not (xa_sb_has_p("rt_b_i32_vec_argon2_fill_block", rt_names) is None))) or
+                                                                                                                (
+                                                                                                                    al_bool((not (xa_sb_has_p("rt_fbip_i32_vec_argon2_fill_block", rt_names) is None))) or
+                                                                                                                    al_bool((not (xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names) is None)))
+                                                                                                                )
+                                                                                                            )
                                                                                                         )
                                                                                                     )
                                                                                                 )

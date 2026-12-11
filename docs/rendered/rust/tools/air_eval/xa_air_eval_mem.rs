@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 185 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 188 fns, 0 structs | 4 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1853,10 +1853,10 @@ pub fn xaire_reg_insts_types(insts: XaaeAnyVec, i: i64, n: i64, valtypes: XaaeSt
     }
 }
 
-/// Parses all basic blocks of a function into a block map, tracking the entry block name and accumulated `valtypes`.
-pub fn xaire_parse_blocks_loop(bforms: XaaeAnyList, blk_map: XaaeStrMap, first_blk: Val, valtypes: XaaeStrMap) -> XaaeParseRes {
+/// Parses all basic blocks of a function into a block list, tracking the entry block name and accumulated `valtypes`.
+pub fn xaire_parse_blocks_loop(bforms: XaaeAnyList, blks_rev: XaaeAnyList, first_blk: Val, valtypes: XaaeStrMap) -> XaaeParseRes {
     if bforms.is_none() {
-        xaire_ok(vec![blk_map, first_blk, valtypes])
+        xaire_ok(vec![reverse(blks_rev), first_blk, valtypes])
     } else {
         let br1 = xaire_parse_block(head(bforms));
         if al_truthy(&(xaire_err_p(br1))) {
@@ -1868,12 +1868,12 @@ pub fn xaire_parse_blocks_loop(bforms: XaaeAnyList, blk_map: XaaeStrMap, first_b
             let vt1 = xaire_reg_params_types(nth(2, blk), valtypes);
             let insts = nth(3, blk);
             let vt2 = xaire_reg_insts_types(insts, 0, insts.len(), vt1);
-            xaire_parse_blocks_loop(tail(bforms), map_put(blk_map, bn, blk), fb, vt2)
+            xaire_parse_blocks_loop(tail(bforms), cons(blk, blks_rev), fb, vt2)
         }
     }
 }
 
-/// Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into an executable `fn` record.
+/// Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into a compiled `fn` vector.
 pub fn xaire_parse_func(form: Val) -> XaaeParseRes {
     if (!(pairp(form) && al_truthy(&(xaire_proper_list_p(form))) && (xaire_list_len(form) >= 4))) {
         xaire_err("malformed func")
@@ -1924,7 +1924,7 @@ pub fn xaire_parse_func(form: Val) -> XaaeParseRes {
                     if bforms.is_none() {
                         xaire_err("func requires at least one block")
                     } else {
-                        let br1 = xaire_parse_blocks_loop(bforms, HashMap::new(), None, xaire_reg_params_types(tail(pr), HashMap::new()));
+                        let br1 = xaire_parse_blocks_loop(bforms, None, None, xaire_reg_params_types(tail(pr), HashMap::new()));
                         if al_truthy(&(xaire_err_p(br1))) {
                             br1
                         } else {
@@ -1934,10 +1934,15 @@ pub fn xaire_parse_func(form: Val) -> XaaeParseRes {
                                 fname,
                                 tail(pr),
                                 tail(rr),
-                                nth(0, bi),
+                                None,
                                 nth(1, bi),
                                 nth(2, bi),
-                                (if al_truthy(&(has_attrs)) { tail(head(body0)) } else { None })
+                                (if al_truthy(&(has_attrs)) { tail(head(body0)) } else { None }),
+                                None,
+                                -1,
+                                nth(0, bi),
+                                None,
+                                None
                             ])
                         }
                     }
@@ -2096,7 +2101,7 @@ pub fn xaire_parse_mod_items(items: XaaeAnyList, data_map: XaaeStrMap, fn_map: X
                     fr
                 } else {
                     let fn_ = tail(fr);
-                    xaire_parse_mod_items(tail(items), data_map, map_put(fn_map, nth(1, fn_), fn_), cons(nth(1, fn_), fn_order))
+                    xaire_parse_mod_items(tail(items), data_map, map_put(fn_map, al_at(fn_, 1), fn_), cons(al_at(fn_, 1), fn_order))
                 }
             } else {
                 xaire_err(concat("unknown module item ", (if stringp(hd) { hd } else { "" })))
@@ -2277,7 +2282,7 @@ fn xaire_st_cur_clo(st: XaaeState) -> Val {
 
 /// Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
 // local
-fn xaire_st_with_pc(st: XaaeState, fn_: XaaeAnyList, blk: XaaeAnyList, pc: i64, env: XaaeEnvMap) -> XaaeState {
+fn xaire_st_with_pc(st: XaaeState, fn_: Vec<Val>, blk: Vec<Val>, pc: i64, env: XaaeEnvMap) -> XaaeState {
     vec![
         fn_,
         blk,
@@ -2353,19 +2358,26 @@ pub fn xaire_req_f64(v: Val, op: String) -> Val {
     }
 }
 
-/// Marks a failed environment lookup without confusing it with a bound AIR nil value.
-// local
-fn xaire_missing_operand() -> Val {
-    None
-}
-
-/// Evaluates a parsed AIR operand using one environment lookup, preserving bound nil and operand traps.
+/// Evaluates a parsed AIR operand via dense O(1) register-file indexing, preserving bound nil and operand traps.
 // local
 fn xaire_eval_op(op: XaaeAnyList, env: XaaeEnvMap, mod_data: XaaeStrMap, valtypes: XaaeStrMap) -> Val {
     let __xar_case_k = head(op);
     if __xar_case_k == sym("var") {
-        let nm = head(tail(op));
-        let v = al_map_get_or(env, nm, xaire_missing_operand);
+        let r1 = tail(op);
+        let nm = head(r1);
+        let v = if vecp(env) {
+            {
+                let r2 = tail(r1);
+                let sl = (if pairp(r2) { head(r2) } else { al_map_get_or(al_at(env, 1), nm, -1) });
+                if (sl >= 2) {
+                    al_at(env, sl)
+                } else {
+                    xaire_missing_operand
+                }
+            }
+        } else {
+            al_map_get_or(env, nm, xaire_missing_operand)
+        };
         if al_eq(v, xaire_missing_operand) {
             (None, vec![sym("trap"), "user", concat("undefined SSA variable: ", nm)])
         } else {
@@ -2455,6 +2467,33 @@ pub fn xaire_op_val_type(op: XaaeAnyList, valtypes: XaaeStrMap) -> Val {
     }
 }
 
+/// Writes parameter bindings in place into a thawed register-file `!vec` with arity checking.
+// local
+// !unique: regs: (!vec any)
+fn xaire_bind_params_mut(params: XaaeAnyList, vals: XaaeAnyList, regs: Vec<Val>, ctx: String) -> Val {
+    if (params.is_none() && vals.is_none()) {
+        (true, regs)
+    } else if (params.is_none() || vals.is_none()) {
+        (None, vec![sym("trap"), "arity", concat(ctx, ": parameter arity mismatch")])
+    } else {
+        let p = head(params);
+        let sl = nth(3, p);
+        xaire_bind_params_mut(tail(params), tail(vals), (if (sl >= 2) { map_put(regs, sl, head(vals)) } else { regs }), ctx)
+    }
+}
+
+/// Writes parameter bindings into a string-keyed environment map in O(arity) with zero vector copies.
+// local
+fn xaire_bind_params_map(params: XaaeAnyList, vals: XaaeAnyList, env: HashMap<Val, Val>, ctx: String) -> Val {
+    if (params.is_none() && vals.is_none()) {
+        (true, env)
+    } else if (params.is_none() || vals.is_none()) {
+        (None, vec![sym("trap"), "arity", concat(ctx, ": parameter arity mismatch")])
+    } else {
+        xaire_bind_params_map(tail(params), tail(vals), map_put(env, head(head(params)), head(vals)), ctx)
+    }
+}
+
 /// Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings.
 // local
 fn xaire_bind_params_env(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, ctx: String) -> Val {
@@ -2462,8 +2501,10 @@ fn xaire_bind_params_env(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap
         (true, env)
     } else if (params.is_none() || vals.is_none()) {
         (None, vec![sym("trap"), "arity", concat(ctx, ": parameter arity mismatch")])
+    } else if vecp(env) {
+        xaire_bind_params_mut(params, vals, xaire_thaw_regs(env), ctx)
     } else {
-        xaire_bind_params_env(tail(params), tail(vals), map_put(env, nth(0, head(params)), head(vals)), ctx)
+        xaire_bind_params_map(params, vals, env, ctx)
     }
 }
 
@@ -2478,7 +2519,8 @@ pub fn xaire_check_params_facts(params: XaaeAnyList, env: XaaeEnvMap, dead_gens:
         if facts.is_none() {
             xaire_check_params_facts(tail(params), env, dead_gens, mem, ctx)
         } else {
-            let (ok, err) = xaire_check_facts_list(env.get(nm), facts, env, dead_gens, mem, concat(ctx, " param ", nm));
+            let pv = (if vecp(env) { al_at(env, nth(3, p)) } else { al_map_get_or(env, nm, xaire_missing_operand) });
+            let (ok, err) = xaire_check_facts_list(pv, facts, env, dead_gens, mem, concat(ctx, " param ", nm));
             if ok.is_none() {
                 (None, err)
             } else {
@@ -2505,6 +2547,32 @@ pub fn xaire_bind_params_loop(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeE
     }
 }
 
+/// Writes multi-destination bindings into a thawed register-file `!vec` in place.
+// local
+// !unique: regs: (!vec any)
+fn xaire_bind_dsts_mut(dsts: XaaeAnyList, vals: XaaeAnyList, regs: Vec<Val>, ctx: String) -> Val {
+    if dsts.is_none() {
+        (true, regs)
+    } else if vals.is_none() {
+        (None, vec![sym("trap"), "arity", concat(ctx, ": missing return value")])
+    } else {
+        let sl = nth(2, head(dsts));
+        xaire_bind_dsts_mut(tail(dsts), tail(vals), (if (sl >= 2) { map_put(regs, sl, head(vals)) } else { regs }), ctx)
+    }
+}
+
+/// Writes multi-destination bindings into a string-keyed environment map in O(k).
+// local
+fn xaire_bind_dsts_map(dsts: XaaeAnyList, vals: XaaeAnyList, env: HashMap<Val, Val>, ctx: String) -> Val {
+    if dsts.is_none() {
+        (true, env)
+    } else if vals.is_none() {
+        (None, vec![sym("trap"), "arity", concat(ctx, ": missing return value")])
+    } else {
+        xaire_bind_dsts_map(tail(dsts), tail(vals), map_put(env, head(head(dsts)), head(vals)), ctx)
+    }
+}
+
 /// Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only.
 // local
 fn xaire_bind_dsts_loop(dsts: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, facts: XaaeAnyList, chk_facts: bool, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: String) -> Val {
@@ -2512,44 +2580,71 @@ fn xaire_bind_dsts_loop(dsts: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, f
         (true, env)
     } else if vals.is_none() {
         (None, vec![sym("trap"), "arity", concat(ctx, ": missing return value")])
-    } else {
+    } else if tail(dsts).is_none() {
         let d = head(dsts);
         let nm = head(d);
         let v = head(vals);
-        let env1 = map_put(env, nm, v);
-        let rest = tail(dsts);
+        let env1 = if vecp(env) {
+            {
+                let sl = nth(2, d);
+                if (sl >= 2) {
+                    vec_set(env, sl, v)
+                } else {
+                    env
+                }
+            }
+        } else {
+            map_put(env, nm, v)
+        };
         if (al_truthy(&(chk_facts)) && (!facts.is_none())) {
             let (ok, err) = xaire_check_facts_list(v, facts, env1, dead_gens, mem, concat(ctx, " dst ", nm));
             if ok.is_none() {
                 (None, err)
-            } else if rest.is_none() {
-                (true, env1)
             } else {
-                xaire_bind_dsts_loop(rest, tail(vals), env1, None, chk_facts, dead_gens, mem, ctx)
+                (true, env1)
             }
-        } else if rest.is_none() {
-            (true, env1)
         } else {
-            xaire_bind_dsts_loop(rest, tail(vals), env1, None, chk_facts, dead_gens, mem, ctx)
+            (true, env1)
+        }
+    } else {
+        let d0 = head(dsts);
+        let nm0 = head(d0);
+        let v0 = head(vals);
+        let (ok1, env1) = if vecp(env) {
+    xaire_bind_dsts_mut(dsts, vals, xaire_thaw_regs(env), ctx)
+} else {
+    xaire_bind_dsts_map(dsts, vals, env, ctx)
+};
+        if ok1.is_none() {
+            (None, env1)
+        } else if (al_truthy(&(chk_facts)) && (!facts.is_none())) {
+            let (ok2, err) = xaire_check_facts_list(v0, facts, env1, dead_gens, mem, concat(ctx, " dst ", nm0));
+            if ok2.is_none() {
+                (None, err)
+            } else {
+                (true, env1)
+            }
+        } else {
+            (true, env1)
         }
     }
 }
 
 /// Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control.
-pub fn xaire_jump_to_blk(st: XaaeState, fn_: XaaeAnyList, bname: String, edge_arg_ops: XaaeAnyList) -> Val {
-    let blk_map = nth(4, fn_);
+pub fn xaire_jump_to_blk(st: XaaeState, fn_: Vec<Val>, bname: String, edge_arg_ops: XaaeAnyList) -> Val {
+    let blk_map = al_at(fn_, 4);
     let tblk = blk_map.get(bname);
     if tblk.is_none() {
         (None, vec![sym("trap"), "user", concat("unknown block: ", bname)])
     } else {
         let env = xaire_st_env(st);
-        let vt = nth(6, fn_);
+        let vt = al_at(fn_, 6);
         let mdata = xaire_st_data(st);
         let (ok, eargs) = xaire_eval_ops(edge_arg_ops, env, mdata, vt);
         if ok.is_none() {
             (None, eargs)
         } else {
-            let (ok2, nenv) = xaire_bind_params_loop(nth(2, tblk), eargs, env, xaire_st_chkf(st), xaire_st_dgen(st), xaire_st_mem(st), concat(nth(1, fn_), ":", bname));
+            let (ok2, nenv) = xaire_bind_params_loop(al_at(tblk, 2), eargs, env, xaire_st_chkf(st), xaire_st_dgen(st), xaire_st_mem(st), concat(al_at(fn_, 1), ":", bname));
             if ok2.is_none() {
                 (None, nenv)
             } else {
@@ -3990,7 +4085,7 @@ pub fn xaire_rt_map_op(rname: String, vals: XaaeAnyList, dgen: XaaeGenSet, agen:
 }
 
 /// Builds the map in source order so the last occurrence of each key wins.
-pub fn xaire_rt_map_pairs(xs: Val, m: XaaeEnvMap, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap, astk: XaaeArenaStack) -> Val {
+pub fn xaire_rt_map_pairs(xs: Val, m: XaaeAnyMap, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap, astk: XaaeArenaStack) -> Val {
     let (ok, v) = xaire_deref_mem(xs, dgen, mem);
     if ok.is_none() {
         (None, v)

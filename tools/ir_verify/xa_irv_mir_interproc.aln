@@ -734,13 +734,9 @@
       (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc (fxor used (fxand rm avail))
         (if full-w (fxor defd (fxand wm 53199)) defd) callees))))
 
-;; Summarize every block `b` in `[b, nb)` of one MIR function into `(vec use-mask def-mask succs callees)`; a block
-;; whose successors cannot be resolved reads every GPR (53199): unreachable it adds nothing, reachable the verifier
-;; rejects its function anyway. Returns (values t acc acyclic cl), `acyclic` when every successor follows its block
-;; (one backward pass then reaches the liveness fixed point) and `cl` every user callee target, `fn-name` included,
-;; which also stands for a jump back to the function's own entry block 0 (re-entering its entry environment).
+;; Summarize every block `b` in `[b, nb)` of one MIR function into `!vec` slot `b` = `(vec use-mask def-mask succs callees)`.
 (def- xav-amir-fn-arg-blks ((b i64) (nb i64) (bmap xai-blk-vec) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map)
-                            (fn-name str) (ngc i64) (has-jtbl bool) (jtbl-map xai-jtbl-map) (acc (map i64 any)) (acyc bool)
+                            (fn-name str) (ngc i64) (has-jtbl bool) (jtbl-map xai-jtbl-map) (acc (!vec any)) (acyc bool)
                             (cl list))
   (if (fx>= b nb)
     (values t acc acyc cl)
@@ -766,16 +762,18 @@
 (def- xav-amir-succs-after-p ((succs xai-int-list) (b i64)) -> bool
   (cond ((null succs) t) ((fx<= (car succs) b) nil) (t (xav-amir-succs-after-p (cdr succs) b))))
 
-;; Live-on-entry mask of block 0 under the current callee masks: one backward pass for an acyclic CFG, else the
-;; iterated fixed point (xav-amir-fn-liveness-fix).
-(def- xav-amir-fn-live-in ((nb i64) (bsum (map i64 any)) (masks xai-str-int-map) (acyc bool)) -> i64
-  (if acyc
-    (bind (lin2 _chg) (xav-amir-fn-liveness-pass (fx- nb 1) bsum masks (map) nil) (get-or lin2 0 0))
-    (xav-amir-fn-liveness-fix nb bsum masks (map) (fx+ 24 nb))))
+;; Live-on-entry mask of block 0 under the current callee masks using a flat `!i64-vec` (slot `nb` = changed flag).
+(def- xav-amir-fn-live-in ((nb i64) (bsum vec) (masks xai-str-int-map) (acyc bool)) -> i64
+  (cond
+    ((fx<= nb 0) 0)
+    (acyc
+     (i64-vec-ref (xav-amir-fn-liveness-pass (fx- nb 1) nb bsum masks (i64-vec-make (fx+ nb 1) 0)) 0))
+    (t
+     (xav-amir-fn-liveness-fix nb bsum masks (i64-vec-make (fx+ nb 1) 0) (fx+ 24 nb)))))
 
-;; Union the live-in masks `lin` of successor blocks `succs`.
-(def- xav-amir-succ-live-or ((succs xai-int-list) (lin xai-int-int-map) (acc i64)) -> i64
-  (if (null succs) acc (xav-amir-succ-live-or (cdr succs) lin (fxor acc (get-or lin (car succs) 0)))))
+;; Union the live-in masks `lin` (borrowed `&i64-vec`) of successor blocks `succs`.
+(def- xav-amir-succ-live-or ((succs xai-int-list) (lin &i64-vec) (acc i64)) -> i64
+  (if (null succs) acc (xav-amir-succ-live-or (cdr succs) lin (fxor acc (i64-vec-ref lin (car succs))))))
 
 ;; Fold the current callee masks `masks` over one block's `(tgt . avail)` callee list.
 (def- xav-amir-arg-edges-or ((cs list) (masks xai-str-int-map) (acc i64)) -> i64
@@ -784,31 +782,33 @@
     (let ((c (car cs)))
       (xav-amir-arg-edges-or (cdr cs) masks (fxor acc (fxand (get-or masks (car c) 53199) (cdr c)))))))
 
-;; One backward liveness pass over blocks `b` down to 0: (values lin changed).
-(def- xav-amir-fn-liveness-pass ((b i64) (bsum (map i64 any)) (masks xai-str-int-map) (lin xai-int-int-map) (chg bool))
+;; One in-place backward liveness pass over blocks `b` down to 0 on `!i64-vec` `lin` (sets `lin[nb] = 1` on change).
+(def- xav-amir-fn-liveness-pass ((b i64) (nb i64) (bsum vec) (masks xai-str-int-map) (lin !i64-vec)) -> !i64-vec
   (if (fx< b 0)
-    (values lin chg)
-    (let* ((v (get bsum b))
+    lin
+    (let* ((v (at bsum b))
            (cs (at v 3))
            (u (if (null cs) (at v 0) (xav-amir-arg-edges-or cs masks (at v 0))))
            (nv (fxor u (fxand (xav-amir-succ-live-or (at v 2) lin 0) (fxand 53199 (fxxor (at v 1) 65535)))))
-           (ov (get-or lin b 0)))
+           (ov (i64-vec-ref lin b)))
       (if (fx= nv ov)
-        (xav-amir-fn-liveness-pass (fx- b 1) bsum masks lin chg)
-        (xav-amir-fn-liveness-pass (fx- b 1) bsum masks (put lin b nv) t)))))
+        (xav-amir-fn-liveness-pass (fx- b 1) nb bsum masks lin)
+        (xav-amir-fn-liveness-pass (fx- b 1) nb bsum masks (i64-vec-set (i64-vec-set lin b nv) nb 1))))))
 
-;; Iterate intra-procedural liveness to its fixed point and return block 0's live-in mask (53199 if not converged).
-(def- xav-amir-fn-liveness-fix ((nb i64) (bsum (map i64 any)) (masks xai-str-int-map) (lin xai-int-int-map) (steps i64)) -> i64
+;; Iterate intra-procedural liveness to its fixed point in place on `!i64-vec` and return block 0's live-in mask.
+(def- xav-amir-fn-liveness-fix ((nb i64) (bsum vec) (masks xai-str-int-map) (lin !i64-vec) (steps i64)) -> i64
   (if (fx<= steps 0)
     53199
-    (bind (lin2 chg) (xav-amir-fn-liveness-pass (fx- nb 1) bsum masks lin nil)
-      (if chg (xav-amir-fn-liveness-fix nb bsum masks lin2 (fx- steps 1)) (get-or lin2 0 0)))))
+    (let (((lin2 !i64-vec) (xav-amir-fn-liveness-pass (fx- nb 1) nb bsum masks (i64-vec-set lin nb 0))))
+      (if (fx= (i64-vec-ref lin2 nb) 1)
+        (xav-amir-fn-liveness-fix nb bsum masks lin2 (fx- steps 1))
+        (i64-vec-ref lin2 0)))))
 
 ;; True when some block in `[b, nb)` has a user callee.
-(def- xav-amir-fn-has-callees-p ((b i64) (nb i64) (bsum (map i64 any))) -> bool
+(def- xav-amir-fn-has-callees-p ((b i64) (nb i64) (bsum vec)) -> bool
   (cond
     ((fx>= b nb) nil)
-    ((not (null (at (get bsum b) 3))) t)
+    ((not (null (at (at bsum b) 3))) t)
     (t (xav-amir-fn-has-callees-p (fx+ b 1) nb bsum))))
 
 ;; Minimum straight-line MV count over every `ret` of a function and its non-local tail callees: (values k callees);
@@ -858,7 +858,7 @@
          (jmap (if has-jtbl
                  (bind (jok _je jm _cl) (xav-amir-build-jtbl-map (nth 5 fe) l2b fn-name (map) (map)) (if jok jm (map)))
                  (map))))
-    (bind (ok-s bsum acyc cl) (xav-amir-fn-arg-blks 0 nb bmap imap llist l2b fn-name (nth 1 fe) has-jtbl jmap (map) t nil)
+    (bind (ok-s bsum acyc cl) (xav-amir-fn-arg-blks 0 nb bmap imap llist l2b fn-name (nth 1 fe) has-jtbl jmap (vec-make nb nil) t nil)
       (bind (mk tcs) (xav-amir-fn-mv-scan imap 0 n l2b 5 nil)
         (let* ((m0 (if ok-s (xav-amir-fn-live-in nb bsum masks acyc) 53199))
                (init-k (cond ((fx<= mk 1) 1) ((fx> mk 4) (if (null tcs) 1 4)) (t mk)))

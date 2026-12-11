@@ -413,6 +413,12 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
         "opt:u8-vec"
     } else if ((argc == 7) && (hn == "i32-vec-argon2-fill-block")) {
         "i32-vec"
+    } else if ((argc == 6) && (hn == "i32-vec-vp8l-xform")) {
+        "i32-vec"
+    } else if ((argc == 5) && (hn == "i32-vec-jpeg-idct8x8")) {
+        "i32-vec"
+    } else if ((argc == 7) && (hn == "i64-vec-jpeg-fdct8x8")) {
+        "i64-vec"
     } else if ((argc == 3) && (hn == "secret-slot-hmac-into")) {
         1
     } else if ((argc == 4) && (hn == "secret-slot-hkdf-expand")) {
@@ -549,6 +555,28 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
             "i32-vec"
         } else if ((idx == 2) || (idx == 4)) {
             0
+        } else {
+            1
+        }
+    } else if ((argc == 6) && (hn == "i32-vec-vp8l-xform")) {
+        if ((idx == 1) || (idx == 3)) {
+            "i32-vec"
+        } else {
+            1
+        }
+    } else if ((argc == 5) && (hn == "i32-vec-jpeg-idct8x8")) {
+        if (idx == 0) {
+            "i32-vec"
+        } else if (idx == 3) {
+            "i64-vec"
+        } else {
+            1
+        }
+    } else if ((argc == 7) && (hn == "i64-vec-jpeg-fdct8x8")) {
+        if ((idx == 0) || (idx == 5)) {
+            "i64-vec"
+        } else if (idx == 2) {
+            "u8-vec"
         } else {
             1
         }
@@ -791,7 +819,11 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_b_u8_vec_macc_u8",
         "rt_fbip_u8_vec_macc_u8",
         "rt_b_u8_vec_resample_v16",
-        "rt_fbip_u8_vec_resample_v16"
+        "rt_fbip_u8_vec_resample_v16",
+        "rt_b_u8_vec_png_unfilter_row",
+        "rt_fbip_u8_vec_png_unfilter_row",
+        "rt_b_u8_vec_vp8_lpf",
+        "rt_fbip_u8_vec_vp8_lpf"
     ))) {
         "u8-vec"
     } else if al_truthy(&(xa_str_in(
@@ -799,9 +831,15 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_b_u8_vec_resample_h",
         "rt_fbip_u8_vec_resample_h",
         "rt_b_i32_vec_argon2_fill_block",
-        "rt_fbip_i32_vec_argon2_fill_block"
+        "rt_fbip_i32_vec_argon2_fill_block",
+        "rt_b_i32_vec_vp8l_xform",
+        "rt_fbip_i32_vec_vp8l_xform",
+        "rt_b_i32_vec_jpeg_idct8x8",
+        "rt_fbip_i32_vec_jpeg_idct8x8"
     ))) {
         "i32-vec"
+    } else if al_truthy(&(xa_str_in(rtn, "rt_b_i64_vec_jpeg_fdct8x8", "rt_fbip_i64_vec_jpeg_fdct8x8"))) {
+        "i64-vec"
     } else if al_truthy(&(xa_word_strbuf_rt_p(rtn))) {
         "strbuf"
     } else {
@@ -829,7 +867,7 @@ pub fn xa_word_strbuf_rt_p(rtn: Val) -> Val {
 /// fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
 pub fn xa_word_rt_kind_fact(rtn: Val) -> Val {
     let k = xa_word_rt_kind(rtn);
-    if ((k == "vec") || (k == "strbuf") || (k == "u8-vec") || (k == "i32-vec")) {
+    if ((k == "vec") || (k == "strbuf") || (k == "u8-vec") || (k == "i32-vec") || (k == "i64-vec")) {
         vec!["kind", k]
     } else {
         None
@@ -890,6 +928,11 @@ pub fn xa_word_rt_nogc_p(rtn: Val) -> Val {
                     "rt_r4_macc_u8_hw",
                     "rt_r4_resample_h_hw",
                     "rt_r4_resample_v16_hw",
+                    "rt_r5_png_unfilter_hw",
+                    "rt_r5_vp8l_xform_hw",
+                    "rt_r5_idct8x8_hw",
+                    "rt_r5_fdct8x8_hw",
+                    "rt_r5_vp8_lpf_hw",
                     "rt_b_crc32_ieee_str",
                     "rt_b_crc32_ieee_u8_vec",
                     "rt_b_adler32_update",
@@ -1072,11 +1115,14 @@ pub fn xa_word_rt_arity5_p(rtn: Val) -> Val {
         "rt_b_u8_vec_eq_range",
         "rt_keccak1x_absorb_avx512",
         "rt_r4_swizzle4_hw",
-        "rt_r4_macc_u8_hw"
+        "rt_r4_macc_u8_hw",
+        "rt_r5_png_unfilter_hw",
+        "rt_b_i32_vec_jpeg_idct8x8",
+        "rt_fbip_i32_vec_jpeg_idct8x8"
     )
 }
 
-/// Runtime labels taking exactly six arguments for the backend ABI descriptors: R4 6-arg builtins and HW leaves.
+/// Runtime labels taking exactly six arguments for the backend ABI descriptors: R4/R5 6-arg builtins and HW leaves.
 pub fn xa_word_rt_arity6_p(rtn: Val) -> Val {
     xa_str_in(
         rtn,
@@ -1088,11 +1134,16 @@ pub fn xa_word_rt_arity6_p(rtn: Val) -> Val {
         "rt_r4_deinterleave_hw",
         "rt_r4_interleave_hw",
         "rt_r4_resample_h_hw",
-        "rt_r4_resample_v16_hw"
+        "rt_r4_resample_v16_hw",
+        "rt_r5_fdct8x8_hw",
+        "rt_b_i32_vec_vp8l_xform",
+        "rt_fbip_i32_vec_vp8l_xform",
+        "rt_b_u8_vec_vp8_lpf",
+        "rt_fbip_u8_vec_vp8_lpf"
     )
 }
 
-/// Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4 deinterleave/interleave.
+/// Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4/R5 7-arg builtins.
 pub fn xa_word_rt_arity7_p(rtn: Val) -> Val {
     xa_str_in(
         rtn,
@@ -1101,7 +1152,9 @@ pub fn xa_word_rt_arity7_p(rtn: Val) -> Val {
         "rt_b_u8_vec_interleave",
         "rt_fbip_u8_vec_interleave",
         "rt_b_i32_vec_argon2_fill_block",
-        "rt_fbip_i32_vec_argon2_fill_block"
+        "rt_fbip_i32_vec_argon2_fill_block",
+        "rt_b_i64_vec_jpeg_fdct8x8",
+        "rt_fbip_i64_vec_jpeg_fdct8x8"
     )
 }
 
@@ -1163,7 +1216,10 @@ pub fn xa_word_rt_arity4_p(rtn: Val) -> Val {
         "rt_b_adler32_update",
         "rt_adler32_hw",
         "rt_b_u8_vec_fill",
-        "rt_fbip_u8_vec_fill"
+        "rt_fbip_u8_vec_fill",
+        "rt_r5_vp8l_xform_hw",
+        "rt_r5_idct8x8_hw",
+        "rt_r5_vp8_lpf_hw"
     )
 }
 

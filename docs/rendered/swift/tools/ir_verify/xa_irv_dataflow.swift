@@ -490,13 +490,13 @@ func xavStepFpmCore(_ ins: [Any], _ rsp: Int64, _ framed: Bool, _ fpm: XaiFpMap,
         } else {
             return xavFpmLoadDst(f0, fpm, d, base, disp, 8)
         }
-    case 38, 135, 143:
+    case 38, 135, 143, 245:
         let d = xavI1(ins)
         let w = ({
             switch op {
             case 38:
                 return 1
-            case 143:
+            case 143, 245:
                 return 2
             default:
                 return 4
@@ -508,7 +508,7 @@ func xavStepFpmCore(_ ins: [Any], _ rsp: Int64, _ framed: Bool, _ fpm: XaiFpMap,
         } else {
             return xavFpmLoadDst(f0, fpm, d, xavI2(ins), xavI3(ins), w)
         }
-    case 40, 42, 44, 187, 120:
+    case 40, 42, 44, 187, 120, 246, 247:
         let d = xavI1(ins)
         let f0 = xavFpmDelReg(fpm, xavI1(ins))
         if (d == 4 ||
@@ -628,8 +628,15 @@ func xavFpmUsPut(_ fpm: XaiFpMap, _ u: Any?) -> XaiFpMap {
 /// provenance, label, catch or no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact.
 func xavFpmBareP(_ fpm: XaiFpMap) -> Bool {
     let n = Int64(fpm.count)
-    return (n == 0 ||
-        n == ((((fpm.index(forKey: 40) != nil) ? 1 : 0)) + (((fpm.index(forKey: 41) != nil) ? 1 : 0))))
+    if n == 0 {
+        return true
+    } else if n > 2 {
+        return nil
+    } else if n == 1 {
+        return ((fpm.index(forKey: 40) != nil) || (fpm.index(forKey: 41) != nil))
+    } else {
+        return ((fpm.index(forKey: 40) != nil) && (fpm.index(forKey: 41) != nil))
+    }
 }
 
 /// Nursery headroom state (fpm key 41): `(list hp-rem alloc-grant rdi-k hp-cand hp-pre)` or nil when all empty.
@@ -767,93 +774,124 @@ func xavAmirHpR12OkP(_ ins: [Any], _ fpm: XaiFpMap, _ r12b: Int64) -> Bool {
     }
 }
 
-/// Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing onto `fpm-out`.
+/// Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing
+/// onto `fpm-out` with zero list/map allocations when headroom state is absent or unchanged.
 func xavAmirHpStep(_ ins: [Any], _ op: Int64, _ wmask: Int64, _ r12BorrowedP: Bool, _ fpm: XaiFpMap, _ fpmOut: XaiFpMap) -> XaiFpMap {
     if r12BorrowedP {
-        return xavFpmHpPut(fpmOut, nil)
+        if (fpmOut == fpm && xavFpmHp(fpm) == nil) {
+            return fpmOut
+        } else {
+            return xavFpmHpPut(fpmOut, nil)
+        }
     } else {
         let hp = xavFpmHp(fpm)
-        let rem = (hp == nil ? 0 : nth(0, hp))
-        let grant = (hp == nil ? 0 : nth(1, hp))
-        let rk = (hp == nil ? 0 : nth(2, hp))
-        let hc = (hp == nil ? 0 : nth(3, hp))
-        let pre = (hp == nil ? nil : nth(4, hp))
-        let rk1 = ({
-            if (op == 4 && xavI1(ins) == 7) {
-                let k = xavI2(ins)
-                if (fixnump(k) != nil && k > 0 && (k & 7) == 0) {
-                    return k
-                } else {
-                    return 0
-                }
-            } else if !((wmask & 128) == 0) {
-                return 0
+        if (hp == nil && !(op == 4 || op == 14 || op == 1)) {
+            if fpmOut == fpm {
+                return fpmOut
             } else {
-                return rk
+                return xavFpmHpPut(fpmOut, nil)
             }
-        }())
-        if !((wmask & 8192) == 0) {
-            return xavFpmHpPut(fpmOut, [0, 0, rk1, 0, nil])
-        } else if !((wmask & 4096) == 0) {
-            let rem1 = ({
-                if (op == 11 && xavI1(ins) == 12 && fixnump(xavI2(ins)) != nil && rem >= xavI2(ins)) {
-                    return rem - xavI2(ins)
-                } else if (op == 14 &&
-                    xavI1(ins) == 12 &&
-                    xavI2(ins) == 0 &&
-                    fixnump(xavI3(ins)) != nil &&
-                    grant >= xavI3(ins)) {
-                    return grant - xavI3(ins)
-                } else if (op == 14 &&
-                    xavI1(ins) == 12 &&
-                    xavI2(ins) == 12 &&
-                    fixnump(xavI3(ins)) != nil &&
-                    rem >= xavI3(ins)) {
-                    return rem - xavI3(ins)
-                } else {
-                    return 0
-                }
-            }())
-            return xavFpmHpPut(fpmOut, [rem1, 0, rk1, 0, nil])
         } else {
-            let grant1 = ((wmask & 1) == 0 ? grant : 0)
-            let hc1 = hc & ((wmask ^ 65535) & 65535)
-            let pre0 = (pre == nil ? nil : xavHpPreDelMask(pre, wmask, nil))
-            let pre1 = ({
-                if (op == 14 &&
-                    !(xavI1(ins) == 12) &&
-                    fixnump(xavI3(ins)) != nil &&
-                    xavI3(ins) > 0 &&
-                    (xavI3(ins) & 7) == 0) {
-                    let b = xavI2(ins)
-                    if b == 12 {
-                        return xavHpPrePut(pre0, xavI1(ins), xavI3(ins), nil)
-                    } else if xavHpPreGet(pre, b) >= 0 {
-                        return xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, b) + xavI3(ins), nil)
+            let rem = (hp == nil ? 0 : nth(0, hp))
+            let grant = (hp == nil ? 0 : nth(1, hp))
+            let rk = (hp == nil ? 0 : nth(2, hp))
+            let hc = (hp == nil ? 0 : nth(3, hp))
+            let pre = (hp == nil ? nil : nth(4, hp))
+            let rk1 = ({
+                if (op == 4 && xavI1(ins) == 7) {
+                    let k = xavI2(ins)
+                    if (fixnump(k) != nil && k > 0 && (k & 7) == 0) {
+                        return k
                     } else {
-                        return pre0
+                        return 0
                     }
-                } else if (op == 11 &&
-                    !(xavI1(ins) == 12) &&
-                    fixnump(xavI2(ins)) != nil &&
-                    xavI2(ins) > 0 &&
-                    (xavI2(ins) & 7) == 0 &&
-                    xavHpPreGet(pre, xavI1(ins)) >= 0) {
-                    return xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, xavI1(ins)) + xavI2(ins), nil)
-                } else if (op == 1 && !(xavI1(ins) == 12)) {
-                    let s = xavI2(ins)
-                    if s == 12 {
-                        return xavHpPrePut(pre0, xavI1(ins), 0, nil)
-                    } else if xavHpPreGet(pre, s) >= 0 {
-                        return xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, s), nil)
-                    } else {
-                        return pre0
-                    }
+                } else if !((wmask & 128) == 0) {
+                    return 0
                 } else {
-                    return pre0
+                    return rk
                 }
             }())
-            return xavFpmHpPut(fpmOut, [rem, grant1, rk1, hc1, pre1])
+            if !((wmask & 8192) == 0) {
+                if (hp == nil && rk1 == 0 && fpmOut == fpm) {
+                    return fpmOut
+                } else {
+                    return xavFpmHpPut(fpmOut, [0, 0, rk1, 0, nil])
+                }
+            } else if !((wmask & 4096) == 0) {
+                let rem1 = ({
+                    if (op == 11 && xavI1(ins) == 12 && fixnump(xavI2(ins)) != nil && rem >= xavI2(ins)) {
+                        return rem - xavI2(ins)
+                    } else if (op == 14 &&
+                        xavI1(ins) == 12 &&
+                        xavI2(ins) == 0 &&
+                        fixnump(xavI3(ins)) != nil &&
+                        grant >= xavI3(ins)) {
+                        return grant - xavI3(ins)
+                    } else if (op == 14 &&
+                        xavI1(ins) == 12 &&
+                        xavI2(ins) == 12 &&
+                        fixnump(xavI3(ins)) != nil &&
+                        rem >= xavI3(ins)) {
+                        return rem - xavI3(ins)
+                    } else {
+                        return 0
+                    }
+                }())
+                if (hp == nil && rem1 == 0 && rk1 == 0 && fpmOut == fpm) {
+                    return fpmOut
+                } else {
+                    return xavFpmHpPut(fpmOut, [rem1, 0, rk1, 0, nil])
+                }
+            } else {
+                let grant1 = ((wmask & 1) == 0 ? grant : 0)
+                let hc1 = hc & ((wmask ^ 65535) & 65535)
+                let pre0 = (pre == nil ? nil : xavHpPreDelMask(pre, wmask, nil))
+                let pre1 = ({
+                    if (op == 14 &&
+                        !(xavI1(ins) == 12) &&
+                        fixnump(xavI3(ins)) != nil &&
+                        xavI3(ins) > 0 &&
+                        (xavI3(ins) & 7) == 0) {
+                        let b = xavI2(ins)
+                        if b == 12 {
+                            return xavHpPrePut(pre0, xavI1(ins), xavI3(ins), nil)
+                        } else if xavHpPreGet(pre, b) >= 0 {
+                            return xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, b) + xavI3(ins), nil)
+                        } else {
+                            return pre0
+                        }
+                    } else if (op == 11 &&
+                        !(xavI1(ins) == 12) &&
+                        fixnump(xavI2(ins)) != nil &&
+                        xavI2(ins) > 0 &&
+                        (xavI2(ins) & 7) == 0 &&
+                        xavHpPreGet(pre, xavI1(ins)) >= 0) {
+                        return xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, xavI1(ins)) + xavI2(ins), nil)
+                    } else if (op == 1 && !(xavI1(ins) == 12)) {
+                        let s = xavI2(ins)
+                        if s == 12 {
+                            return xavHpPrePut(pre0, xavI1(ins), 0, nil)
+                        } else if xavHpPreGet(pre, s) >= 0 {
+                            return xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, s), nil)
+                        } else {
+                            return pre0
+                        }
+                    } else {
+                        return pre0
+                    }
+                }())
+                if (fpmOut == fpm && grant1 == grant && rk1 == rk && hc1 == hc && pre1 == pre) {
+                    return fpmOut
+                } else if (rem == 0 && grant1 == 0 && rk1 == 0 && hc1 == 0 && pre1 == nil) {
+                    if (hp == nil && fpmOut == fpm) {
+                        return fpmOut
+                    } else {
+                        return xavFpmHpPut(fpmOut, nil)
+                    }
+                } else {
+                    return xavFpmHpPut(fpmOut, [rem, grant1, rk1, hc1, pre1])
+                }
+            }
         }
     }
 }
@@ -1302,9 +1340,9 @@ func xavInstRwMasks(_ ins: Any?) -> Any? {
         let d = xavI1(ins)
         let s = xavI2(ins)
         return (xavBitm(d) | xavBitm(s), xavBitm(d), 0, 0)
-    case 40, 42, 44, 187, 120:
+    case 40, 42, 44, 187, 120, 246, 247:
         return (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)), xavBitm(xavI1(ins)), 0, 0)
-    case 41, 43, 45, 188, 190:
+    case 41, 43, 45, 188, 190, 248:
         return (xavBitm(xavI1(ins)) | (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins))), 0, 0, 0)
     case 52:
         return (1, 4, 0, 0)
@@ -1652,7 +1690,9 @@ func xavMemAccessInfo(_ ins: Any?) -> Any? {
         return (5, xavI1(ins), xavI2(ins), 32)
     case 40:
         return (6, xavI2(ins), 0, 1)
-    case 42:
+    case 246:
+        return (6, xavI2(ins), 0, 2)
+    case 42, 247:
         return (6, xavI2(ins), 0, 4)
     case 44:
         return (6, xavI2(ins), 0, 8)
@@ -1668,7 +1708,7 @@ func xavMemAccessInfo(_ ins: Any?) -> Any? {
         return (6, xavI2(ins), 0, 4)
     case 41:
         return (7, xavI1(ins), 0, 1)
-    case 43:
+    case 43, 248:
         return (7, xavI1(ins), 0, 4)
     case 45:
         return (7, xavI1(ins), 0, 8)
@@ -1743,7 +1783,7 @@ func xavRtNonfxRetP(_ tgt: Any?) -> Any? {
 func xavUpdateVkind(_ ins: [Any], _ prevIns: Any?, _ prevVk: Int64, _ prevNfx: Int64, _ rsp: Int64, _ framed: Bool, _ nslots: Int64, _ vk: Int64, _ rslots: XaiRslotsMap, _ r10Alloc: Bool, _ nfx: Int64, _ codeLbls: XaiStrSet, _ fpm: XaiFpMap) -> Any? {
     let op = ins.0
     switch op {
-    case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 183, 235, 236:
+    case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 183, 235, 236, 245, 246, 247:
         let d = xavI1(ins)
         return (xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
     case 53, 227, 228, 229:
@@ -2256,7 +2296,7 @@ func xavGprWriteSuperset(_ ins: [Any]) -> Int64 {
         return 16
     case 19:
         return xavBitm(xavI1(ins)) | 16
-    case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 188, 190, 46, 47, 48, 49, 50, 51, 191, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 230, 231, 232, 234, 237, 239, 240, 241, 242:
+    case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 188, 190, 248, 46, 47, 48, 49, 50, 51, 191, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 230, 231, 232, 234, 237, 239, 240, 241, 242:
         return 0
     default:
         let (_r, wm, _xr, _xw) = xavAmirRwMasks(ins)
@@ -2456,7 +2496,7 @@ func xavImplIdiomW(_ imap: XaiInstVec, _ lo: Int64, _ idx: Int64, _ f: Int64) ->
 /// True when x86-64 MIR opcode `op` never writes to stack or heap memory (fail-closed allowlist for must frame-slot equality).
 private func xavSlotEqPureOpP(_ op: Int64) -> Bool {
     switch op {
-    case 0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 34, 35, 36, 38, 40, 42, 44, 52, 56, 60, 63, 69, 70, 75, 76, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 99, 100, 101, 102, 114, 116, 117, 118, 119, 120, 135, 139, 140, 141, 143, 145, 148, 152, 153, 154, 155, 156, 157, 163, 168, 169, 170, 179, 180, 181, 184, 185, 187, 192, 193, 195, 199, 200, 201, 202, 203, 204, 205, 206:
+    case 0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 34, 35, 36, 38, 40, 42, 44, 52, 56, 60, 63, 69, 70, 75, 76, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 99, 100, 101, 102, 114, 116, 117, 118, 119, 120, 135, 139, 140, 141, 143, 145, 148, 152, 153, 154, 155, 156, 157, 163, 168, 169, 170, 179, 180, 181, 184, 185, 187, 192, 193, 195, 199, 200, 201, 202, 203, 204, 205, 206, 245, 246, 247:
         return true
     default:
         return nil

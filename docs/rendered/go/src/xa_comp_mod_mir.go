@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -105,6 +108,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2859,7 +2873,9 @@ func xaAirM4bRtShaniNeededP(rtNames any) any {
 		(!(xaSbHasP("rt_sha256_raw", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_hmac_sha256_raw", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_w1d_hmac_sha256_init_raw", rtNames) == nil)) ||
-		(!(xaSbHasP("rt_w1d_hmac_sha256_mac_raw", rtNames) == nil)))
+		(!(xaSbHasP("rt_w1d_hmac_sha256_mac_raw", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_w1d_sha256_midstate_raw", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_w1d_sha256_from_mid_raw", rtNames) == nil)))
 }
 
 // Emit all mutable runtime global scalars, spinlocks, actor/pool/networking state, and CLI option slots for M4b.

@@ -528,7 +528,7 @@ pub fn xa_a64_r4_media_leaf_ir(fname: Val, lbl: Val) -> Val {
     } else if (fname == "rt_r4_resample_v16_hw") {
         xa_r4a_resample_v16_ir(lbl)
     } else {
-        None
+        xa_a64_r5_media_leaf_ir(fname, lbl)
     }
 }
 

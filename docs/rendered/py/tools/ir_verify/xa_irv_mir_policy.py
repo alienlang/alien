@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -49,7 +49,7 @@ def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each e
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`).
-def xav_rt_strict_unpriv_p(rt_tbls: list[Any]) -> bool:
+def xav_rt_strict_unpriv_p(rt_tbls: Any) -> bool:
     return al_bool((not (xav_rt_tbl(rt_tbls, 6, None) is None)))
 
 # Construct `rt-tbls` with optional Tier B `--strict-unpriv` capability-free policy enabled (slot 5 = placeholder mir-nhr).
@@ -61,7 +61,7 @@ def xav_make_rt_tables_image() -> list[Any]:
     return append(xav_make_rt_tables(), [{}, None, True])
 
 # Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
-def xav_rt_image_fpx_p(rt_tbls: list[Any]) -> bool:
+def xav_rt_image_fpx_p(rt_tbls: Any) -> bool:
     return al_bool((not (xav_rt_tbl(rt_tbls, 7, None) is None)))
 
 # Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests.
@@ -526,7 +526,19 @@ def xav_amir_rt_core_allow_p(lbl: str) -> bool:
         elif al_equal(__xar_case_k, 119):
             return (
                 al_equal(lbl, "rt_w1d_in_nursery") or
-                (al_equal(lbl, "rt_w1d_vec_writable") or al_equal(lbl, "rt_w1d_strbuf_writable"))
+                (
+                    al_equal(lbl, "rt_w1d_vec_writable") or
+                    (
+                        al_equal(lbl, "rt_w1d_strbuf_writable") or
+                        (
+                            al_equal(lbl, "rt_w1d_hash_seed") or
+                            (
+                                al_equal(lbl, "rt_w1d_u64_to_val") or
+                                (al_equal(lbl, "rt_w1d_i64_to_val") or al_equal(lbl, "rt_w1d_val_to_low_u64"))
+                            )
+                        )
+                    )
+                )
             )
         else:
             return None
@@ -768,13 +780,16 @@ def xav_amir_rt_internal_err_p(lbl: str) -> bool:
     )
 
 # Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
-# Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers matched by `xav-trap-label-p`.
+# Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers and `pal_`/`lib_` sub-prefixes.
 # local
 def xav_amir_rt_callable_fast_p(lbl: str) -> bool:
     if al_truthy(xav_amir_rt_internal_err_p(lbl)):
         return None
     elif al_truthy(string_eq_at(lbl, 0, "rt_b_")):
-        return True
+        return (
+            al_bool((not al_truthy(string_eq_at(lbl, 5, "pal_")))) and
+            al_bool((not al_truthy(string_eq_at(lbl, 5, "lib_"))))
+        )
     elif al_truthy(xav_trap_label_p(lbl)):
         return True
     elif al_truthy(string_eq_at(lbl, 0, "rt_err_")):
@@ -782,7 +797,10 @@ def xav_amir_rt_callable_fast_p(lbl: str) -> bool:
     elif al_truthy(string_eq_at(lbl, 0, "rt_prim_")):
         return True
     elif al_truthy(string_eq_at(lbl, 0, "rt_fbip_")):
-        return True
+        return (
+            al_bool((not al_truthy(string_eq_at(lbl, 8, "pal_")))) and
+            al_bool((not al_truthy(string_eq_at(lbl, 8, "lib_"))))
+        )
     elif al_truthy(string_eq_at(lbl, 0, "rt_ffi_")):
         return xav_amir_rt_ffi_allow_p(lbl)
     elif al_truthy(string_eq_at(lbl, 0, "rt_acr_")):
@@ -838,11 +856,17 @@ def xav_amir_effectful_builtin_suffix_p(suf: str) -> bool:
         elif al_equal(__xar_case_k, 103):
             return string_eq_at(suf, 0, "getenv")
         elif al_equal(__xar_case_k, 108):
-            return al_or(string_eq_at(suf, 0, "link"), lambda: string_eq_at(suf, 0, "load"))
+            return al_or(
+                string_eq_at(suf, 0, "link"),
+                lambda: al_or(string_eq_at(suf, 0, "load"), lambda: string_eq_at(suf, 0, "lib_"))
+            )
         elif al_equal(__xar_case_k, 109):
             return al_or(
                 string_eq_at(suf, 0, "mmap_"),
-                lambda: al_or(string_eq_at(suf, 0, "monitor"), lambda: string_eq_at(suf, 0, "monotonic_"))
+                lambda: al_or(
+                    string_eq_at(suf, 0, "monitor"),
+                    lambda: al_or(string_eq_at(suf, 0, "monotonic_"), lambda: string_eq_at(suf, 0, "make_pid"))
+                )
             )
         elif al_equal(__xar_case_k, 110):
             return string_eq_at(suf, 0, "node_")
@@ -855,7 +879,10 @@ def xav_amir_effectful_builtin_suffix_p(suf: str) -> bool:
                         string_eq_at(suf, 0, "pid_alive"),
                         lambda: al_or(
                             string_eq_at(suf, 0, "par_run"),
-                            lambda: al_or(string_eq_at(suf, 0, "pmap"), lambda: string_eq_at(suf, 0, "pfold"))
+                            lambda: al_or(
+                                string_eq_at(suf, 0, "pmap"),
+                                lambda: al_or(string_eq_at(suf, 0, "pfold"), lambda: string_eq_at(suf, 0, "pal_"))
+                            )
                         )
                     )
                 )
@@ -871,7 +898,10 @@ def xav_amir_effectful_builtin_suffix_p(suf: str) -> bool:
                         string_eq_at(suf, 0, "spawn"),
                         lambda: al_or(
                             string_eq_at(suf, 0, "send"),
-                            lambda: al_or(string_eq_at(suf, 0, "self"), lambda: string_eq_at(suf, 0, "sleep"))
+                            lambda: al_or(
+                                string_eq_at(suf, 0, "self"),
+                                lambda: al_or(string_eq_at(suf, 0, "sleep"), lambda: string_eq_at(suf, 0, "secret_slot_random"))
+                            )
                         )
                     )
                 )
@@ -1144,6 +1174,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_sha384") or
             al_equal(nm, "rt_b_bytes_sha1") or
             al_equal(nm, "rt_b_bytes_hmac_sha256_init") or
+            al_equal(nm, "rt_b_bytes_sha256_midstate") or
             al_equal(nm, "rt_b_bytes_keccak_f1600_4x")):
             return 1
         elif (al_equal(nm, "rt_b_bytes_u32_at") or
@@ -1198,7 +1229,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_keccak_sponge") or
             al_equal(nm, "rt_b_bytes_keccak_xof4x")):
             return 4
-        elif al_equal(nm, "rt_b_bytes_blake2b_param"):
+        elif (al_equal(nm, "rt_b_bytes_blake2b_param") or al_equal(nm, "rt_b_bytes_sha256_from_midstate")):
             return 5
         else:
             return -1
@@ -1385,7 +1416,10 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             return 0
         elif al_equal(nm, "rt_b_monotonic_ns"):
             return 0
-        elif (al_equal(nm, "rt_b_map_put") or al_equal(nm, "rt_b_map_fold")):
+        elif (al_equal(nm, "rt_b_map_put") or
+            al_equal(nm, "rt_b_map_fold") or
+            al_equal(nm, "rt_b_map_get_id_sub") or
+            al_equal(nm, "rt_b_map_get_str_sub")):
             return 3
         elif (al_equal(nm, "rt_b_mapp") or
             al_equal(nm, "rt_b_map_len") or
@@ -1472,9 +1506,13 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
         elif (al_equal(nm, "rt_b_secret_slot_aead_seal_into") or
             al_equal(nm, "rt_b_secret_slot_aead_open_into")):
             return 6
-        elif (al_equal(nm, "rt_b_secret_slot_aead_seal") or al_equal(nm, "rt_b_secret_slot_aead_open")):
+        elif (al_equal(nm, "rt_b_secret_slot_aead_seal") or
+            al_equal(nm, "rt_b_secret_slot_aead_open") or
+            al_equal(nm, "rt_b_secret_slot_tls13_seal")):
             return 5
-        elif (al_equal(nm, "rt_b_sys_fd_write_bytes") or al_equal(nm, "rt_b_secret_slot_hkdf_expand")):
+        elif (al_equal(nm, "rt_b_sys_fd_write_bytes") or
+            al_equal(nm, "rt_b_secret_slot_hkdf_expand") or
+            al_equal(nm, "rt_b_secret_slot_tls13_open")):
             return 4
         elif al_equal(nm, "rt_b_strbuf_push_slice"):
             return 4
@@ -1544,6 +1582,33 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
     elif al_equal(__xar_case_k, 117):
         if al_equal(nm, "rt_b_uring_probe"):
             return 0
+        elif (al_equal(nm, "rt_b_u64") or
+            al_equal(nm, "rt_b_u64_to_i64") or
+            al_equal(nm, "rt_b_u64_not") or
+            al_equal(nm, "rt_b_u64_bswap")):
+            return 1
+        elif (al_equal(nm, "rt_b_u64_add") or
+            al_equal(nm, "rt_b_u64_sub") or
+            al_equal(nm, "rt_b_u64_mul") or
+            al_equal(nm, "rt_b_u64_mulhi") or
+            al_equal(nm, "rt_b_u64_div") or
+            al_equal(nm, "rt_b_u64_rem") or
+            al_equal(nm, "rt_b_u64_add_carry") or
+            al_equal(nm, "rt_b_u64_sub_borrow") or
+            al_equal(nm, "rt_b_u64_and") or
+            al_equal(nm, "rt_b_u64_or") or
+            al_equal(nm, "rt_b_u64_xor") or
+            al_equal(nm, "rt_b_u64_shl") or
+            al_equal(nm, "rt_b_u64_shr") or
+            al_equal(nm, "rt_b_u64_sar") or
+            al_equal(nm, "rt_b_u64_rotl") or
+            al_equal(nm, "rt_b_u64_rotr") or
+            al_equal(nm, "rt_b_u64_eq") or
+            al_equal(nm, "rt_b_u64_lt") or
+            al_equal(nm, "rt_b_u64_le") or
+            al_equal(nm, "rt_b_u64_gt") or
+            al_equal(nm, "rt_b_u64_ge")):
+            return 2
         elif (al_equal(nm, "rt_b_uring_open") or al_equal(nm, "rt_b_uring_close")):
             return 1
         elif (al_equal(nm, "rt_b_uring_batch_pwrite_sync") or
@@ -1956,6 +2021,10 @@ def xav_amir_rt_arity(tgt: str) -> int:
         al_equal(tgt, "rt_w1d_in_nursery") or
         al_equal(tgt, "rt_w1d_vec_writable") or
         al_equal(tgt, "rt_w1d_strbuf_writable") or
+        al_equal(tgt, "rt_w1d_hash_seed") or
+        al_equal(tgt, "rt_w1d_u64_to_val") or
+        al_equal(tgt, "rt_w1d_i64_to_val") or
+        al_equal(tgt, "rt_w1d_val_to_low_u64") or
         al_equal(tgt, "rt_f64_unbox") or
         al_equal(tgt, "rt_i64_to_val") or
         al_equal(tgt, "rt_u64_to_val") or
@@ -2037,7 +2106,7 @@ def xav_amir_staged_cnt_pos_p(st: XaiAmirSt, r: int) -> bool:
 # a function of the dump has its computed mask, any other callee (another unit, never verified here) every GPR but
 # rsp/rbp/r12/r13 (53199, fail closed).
 # local
-def xav_amir_user_callee_mask(tgt, rt_tbls: list[Any]) -> int:
+def xav_amir_user_callee_mask(tgt, rt_tbls: Any) -> int:
     amap = xav_rt_tbl(rt_tbls, 7, None)
     if ((not (amap is None)) and (tgt in amap)):
         return amap.get(tgt)
@@ -2147,6 +2216,7 @@ def xav_amir_vec_scratch_err(st: XaiAmirSt, sz: int, tgt: str, fn_name: str, idx
 # local
 def xav_amir_rt_val_arg_n(tgt: str) -> int:
     if (al_equal(tgt, "rt_err_i64_val") or
+        al_equal(tgt, "rt_w1d_val_to_low_u64") or
         al_equal(tgt, "rt_neg") or
         al_equal(tgt, "rt_f64_unbox") or
         al_equal(tgt, "rt_val_to_i64") or
@@ -2215,6 +2285,7 @@ def xav_amir_rt_val_arg_n(tgt: str) -> int:
                 return 0
         elif al_equal(__xar_case_k, 105):
             if (al_equal(tgt, "rt_b_int") or
+                al_equal(tgt, "rt_b_i64_bit_raw") or
                 al_equal(tgt, "rt_b_i64_vecp") or
                 al_equal(tgt, "rt_b_i64_vec_len") or
                 al_equal(tgt, "rt_b_i32_vecp") or
@@ -2237,6 +2308,10 @@ def xav_amir_rt_val_arg_n(tgt: str) -> int:
                 return 1
             elif (al_equal(tgt, "rt_b_map_get") or
                 al_equal(tgt, "rt_b_map_has") or
+                al_equal(tgt, "rt_b_map_get_raw") or
+                al_equal(tgt, "rt_b_map_has_raw") or
+                al_equal(tgt, "rt_b_map_get_sym_raw") or
+                al_equal(tgt, "rt_b_map_has_sym_raw") or
                 al_equal(tgt, "rt_b_map_del") or
                 al_equal(tgt, "rt_b_map_merge") or
                 al_equal(tgt, "rt_b_member")):
@@ -2299,8 +2374,35 @@ def xav_amir_rt_val_arg_n(tgt: str) -> int:
             else:
                 return 0
         elif al_equal(__xar_case_k, 117):
-            if (al_equal(tgt, "rt_b_u8_vecp") or al_equal(tgt, "rt_b_u8_vec_len")):
+            if (al_equal(tgt, "rt_b_u8_vecp") or
+                al_equal(tgt, "rt_b_u8_vec_len") or
+                al_equal(tgt, "rt_b_u64") or
+                al_equal(tgt, "rt_b_u64_to_i64") or
+                al_equal(tgt, "rt_b_u64_not") or
+                al_equal(tgt, "rt_b_u64_bswap")):
                 return 1
+            elif (al_equal(tgt, "rt_b_u64_add") or
+                al_equal(tgt, "rt_b_u64_sub") or
+                al_equal(tgt, "rt_b_u64_mul") or
+                al_equal(tgt, "rt_b_u64_mulhi") or
+                al_equal(tgt, "rt_b_u64_div") or
+                al_equal(tgt, "rt_b_u64_rem") or
+                al_equal(tgt, "rt_b_u64_add_carry") or
+                al_equal(tgt, "rt_b_u64_sub_borrow") or
+                al_equal(tgt, "rt_b_u64_and") or
+                al_equal(tgt, "rt_b_u64_or") or
+                al_equal(tgt, "rt_b_u64_xor") or
+                al_equal(tgt, "rt_b_u64_shl") or
+                al_equal(tgt, "rt_b_u64_shr") or
+                al_equal(tgt, "rt_b_u64_sar") or
+                al_equal(tgt, "rt_b_u64_rotl") or
+                al_equal(tgt, "rt_b_u64_rotr") or
+                al_equal(tgt, "rt_b_u64_eq") or
+                al_equal(tgt, "rt_b_u64_lt") or
+                al_equal(tgt, "rt_b_u64_le") or
+                al_equal(tgt, "rt_b_u64_gt") or
+                al_equal(tgt, "rt_b_u64_ge")):
+                return 2
             else:
                 return 0
         elif al_equal(__xar_case_k, 118):
@@ -2334,7 +2436,7 @@ def xav_amir_rt_val_arg_err(tgt: str, vk: int, fn_name: str, idx: int) -> str:
 # callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
 # frame-pointer, call-clobbered-dead and raw-in-val-arg rules (with audited exceptions for `rt_alloc_clo`,
 # `rt_tail_guard`, `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers).
-def xav_amir_call_prov_err(op: int, tgt, st: XaiAmirSt, rt_tbls: list[Any], fn_name: str, idx: int) -> str:
+def xav_amir_call_prov_err(op: int, tgt, st: XaiAmirSt, rt_tbls: Any, fn_name: str, idx: int) -> str:
     fpm = al_at(st, 10)
     dm = xav_cd_dead(al_at(st, 13))
     clean = (al_bool(al_num_eq(dm, 0)) if al_truthy(xav_fpm_bare_p(fpm)) else None)
@@ -2720,7 +2822,7 @@ def xav_amir_clob_dead_err(ins: list[Any], mkind: int, base: int, rsp: int, fram
 # callee's live-on-entry mask when the same-block `lea-rip r11` names a user function, rax/rdi/rsi for the rt_b_apply
 # and rt_b_funcall dispatchers, otherwise rax/r10 plus the closure arity proven by a `(2 r clo 12) (10 r K)` check, all
 # six SysV arguments when unproven) must not be a call-clobbered dead register (r11 itself is checked as an argument).
-def xav_amir_tg_clob_err(st: XaiAmirSt, imap: XaiInstVec, rt_tbls: list[Any], fn_name: str, idx: int) -> str:
+def xav_amir_tg_clob_err(st: XaiAmirSt, imap: XaiInstVec, rt_tbls: Any, fn_name: str, idx: int) -> str:
     c0 = xav_cd_dead(al_at(st, 13))
     if al_num_eq(c0, 0):
         return ""
@@ -3856,7 +3958,7 @@ def xav_amir_mark_clo_edges(edges: XaiEdgeList, gi, acc: XaiEdgeList) -> XaiEdge
 # by xav-amir-compute-interproc): a closure body that takes its captured values from the closure in r10. A function of
 # another unit is verified there, against the same rule for its own callers.
 # local
-def xav_amir_env_reader_p(lbl, rt_tbls: list[Any]) -> bool:
+def xav_amir_env_reader_p(lbl, rt_tbls: Any) -> bool:
     amap = xav_rt_tbl(rt_tbls, 7, None)
     return (
         stringp(lbl) and
@@ -3937,7 +4039,7 @@ def xav_amir_half_ok_p(st: XaiAmirSt, imap: XaiInstVec, idx: int) -> bool:
 # transfer through an exact entry address (E, resolved to its same-block lea-rip by xav-amir-lrip-src, unresolved
 # while the dump has a reader: fail closed), except a self transfer whose r10 is still its entry closure (EN).
 # Also verifies that `rt_f16_widen_v`'s `half` selector in `rsi` is proven in `{0, 1}`.
-def xav_amir_cfi_env_err(ins: list[Any], st: XaiAmirSt, imap: XaiInstVec, rt_tbls: list[Any], idx: int, fn_name: str) -> str:
+def xav_amir_cfi_env_err(ins: list[Any], st: XaiAmirSt, imap: XaiInstVec, rt_tbls: Any, idx: int, fn_name: str) -> str:
     op = head(ins)
     tgt = (xav_i1(ins) if (al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)) else (xav_i2(ins) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else None))
     ireg = (xav_i1(ins) if (al_num_eq(op, 59) or al_num_eq(op, 60)) else (11 if al_equal(tgt, "rt_tail_guard") else -1))
@@ -4024,7 +4126,7 @@ def xav_amir_arity_need(m: int) -> int:
 # address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
 # define (but in Tier A another unit's export) fail closed.
 # local
-def xav_amir_alloc_clo_err(st: XaiAmirSt, imap: XaiInstVec, idx: int, rt_tbls: list[Any]) -> str:
+def xav_amir_alloc_clo_err(st: XaiAmirSt, imap: XaiInstVec, idx: int, rt_tbls: Any) -> str:
     if (not al_truthy(xav_cfi_has_p(al_at(st, 14), 32, 7))):
         return ""
     else:

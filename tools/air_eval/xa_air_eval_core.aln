@@ -29,8 +29,12 @@
 ;; String-keyed metadata table (blocks, functions, data labels, SSA valtypes, CLI config).
 (type xaae-str-map (map str any))
 
-;; Runtime SSA environment mapping string var names and symbol MV-count tags to values.
-(type xaae-env-map (map any any))
+;; Heterogeneous host map used for user-level AIR map values.
+(type xaae-any-map (map any any))
+
+;; Runtime SSA environment: dense `vec` when `nregs <= 48` (slot 0 = MV map, slot 1 = slot-map, slots `2..n-1` = values),
+;; or string-keyed `(map any any)` when `nregs > 48` (O(1) init and updates with zero dead-block precompilation).
+(type xaae-env-map any)
 
 ;; Stack of active arena frames pairing `(gen-id . owner-frame-id)`.
 (type xaae-arena-stack (list (pair i64 i64)))
@@ -1184,7 +1188,7 @@
 
 ;; Host map of reified (key . value) entries; a key containing NaN gets its own entry with its value kept in the map's
 ;; registry (as xaire-map-put-key does), so displaying the reified map still shows it.
-(def xaire-map-from-reified ((ps (xaae-pair-list any any)) (m xaae-env-map)) -> xaae-env-map
+(def xaire-map-from-reified ((ps (xaae-pair-list any any)) (m xaae-any-map)) -> xaae-any-map
   (if (null ps)
     m
     (let ((k (car (car ps)))
@@ -1247,14 +1251,14 @@
   (and (vecp k) (= (vec-len k) 2) (eq (at k 0) xaire-mkv-tag)))
 
 ;; The NaN-key entry boxes #(tag original-key value canonical-key) of a host map (nil when it has none).
-(def xaire-map-nanreg ((m xaae-env-map)) -> xaae-any-list
+(def xaire-map-nanreg ((m xaae-any-map)) -> xaae-any-list
   (get-or m (xaire-nanreg-key) nil))
 
 ;; Insert KEY -> VAL with structural key semantics. A key needing canonicalization is stored under its reified form with
 ;; the value boxed together with the original key object, so map-keys returns what the program put. A key containing
 ;; NaN never equals itself, so (exactly as natively) each such put adds an entry that no get/has/del can find; its host
 ;; entry only orders it among the keys, and its data lives in the map's registry, matched back by xaire-map-entries.
-(def xaire-map-put-key ((m xaae-env-map) k v (mem xaae-mem-map)) -> xaae-env-map
+(def xaire-map-put-key ((m xaae-any-map) k v (mem xaae-mem-map)) -> xaae-any-map
   (let ((ck (xaire-map-key k mem)))
     (cond
       ((not (equal ck ck))
@@ -1263,15 +1267,15 @@
       (t (put m ck (vec xaire-mkv-tag k v))))))
 
 ;; Look up KEY with structural key semantics, unboxing canonical-key entries (nil when absent).
-(def xaire-map-get-key ((m xaae-env-map) k (mem xaae-mem-map))
+(def xaire-map-get-key ((m xaae-any-map) k (mem xaae-mem-map))
   (xaire-mkv-val (get m (xaire-map-key k mem))))
 
 ;; Number of program entries of a host map (the NaN-key registry is not one).
-(def xaire-map-count ((m xaae-env-map)) -> i64
+(def xaire-map-count ((m xaae-any-map)) -> i64
   (if (has m (xaire-nanreg-key)) (- (map-len m) 1) (map-len m)))
 
 ;; Merge two host maps like map-merge: NaN-key entries never collide, so both registries survive.
-(def xaire-map-merge ((a xaae-env-map) (b xaae-env-map)) -> xaae-env-map
+(def xaire-map-merge ((a xaae-any-map) (b xaae-any-map)) -> xaae-any-map
   (let ((ra (xaire-map-nanreg a))
         (rb (xaire-map-nanreg b))
         (m (map-merge a b)))
@@ -1327,7 +1331,7 @@
 
 ;; (host-key . stored-value) entries of a host map in its (canonical, native-matching) key order, without the registry;
 ;; each NaN key takes one matching registry box (entries with equal-up-to-NaN keys are indistinguishable natively).
-(def xaire-map-entries-loop ((ks xaae-any-list) (m xaae-env-map) (reg xaae-any-list) (acc (xaae-pair-list any any))) -> (xaae-pair-list any any)
+(def xaire-map-entries-loop ((ks xaae-any-list) (m xaae-any-map) (reg xaae-any-list) (acc (xaae-pair-list any any))) -> (xaae-pair-list any any)
   (cond
     ((null ks) (reverse acc))
     ((xaire-nanreg-key-p (car ks)) (xaire-map-entries-loop (cdr ks) m reg acc))
@@ -1337,11 +1341,11 @@
        (xaire-map-entries-loop (cdr ks) m reg1 (cons (cons (car ks) box) acc))))))
 
 ;; All program entries of a host map as (host-key . stored-value), in key order.
-(def xaire-map-entries ((m xaae-env-map)) -> (xaae-pair-list any any)
+(def xaire-map-entries ((m xaae-any-map)) -> (xaae-pair-list any any)
   (xaire-map-entries-loop (map-keys m) m (xaire-map-nanreg m) nil))
 
 ;; Original key objects of a host map in its (canonical, native-matching) key order.
-(def xaire-map-orig-keys ((m xaae-env-map)) -> xaae-any-list
+(def xaire-map-orig-keys ((m xaae-any-map)) -> xaae-any-list
   (xaire-entries-orig-keys (xaire-map-entries m) nil))
 
 ;; Original key objects of host-map entries.
@@ -1351,7 +1355,7 @@
     (xaire-entries-orig-keys (cdr es) (cons (xaire-mkv-key (car (car es)) (cdr (car es))) acc))))
 
 ;; True when any stored value of the map is a canonical-key entry box.
-(def xaire-map-has-mkv-p ((ks xaae-any-list) (m xaae-env-map)) -> bool
+(def xaire-map-has-mkv-p ((ks xaae-any-list) (m xaae-any-map)) -> bool
   (cond
     ((null ks) nil)
     ((xaire-mkv-p (get m (car ks))) t)
@@ -1359,19 +1363,19 @@
 
 ;; Rebuild a host map with canonical-key entry boxes replaced by their values and no registry (for printing, equality
 ;; and reification, where the canonical key prints and compares exactly like the original object).
-(def xaire-map-plain ((m xaae-env-map)) -> xaae-env-map
+(def xaire-map-plain ((m xaae-any-map)) -> xaae-any-map
   (if (and (not (has m (xaire-nanreg-key))) (not (xaire-map-has-mkv-p (map-keys m) m)))
     m
     (xaire-plain-from-entries (xaire-map-entries m) (map))))
 
 ;; Host map of (host-key -> program-value) from entries (a NaN key is re-added as its own entry, as natively).
-(def xaire-plain-from-entries ((es (xaae-pair-list any any)) (acc xaae-env-map)) -> xaae-env-map
+(def xaire-plain-from-entries ((es (xaae-pair-list any any)) (acc xaae-any-map)) -> xaae-any-map
   (if (null es)
     acc
     (xaire-plain-from-entries (cdr es) (put acc (car (car es)) (xaire-mkv-val (cdr (car es)))))))
 
 ;; (canonical-key . program-value) pairs of a host map in key order, unboxing canonical-key entries.
-(def xaire-map-plain-pairs ((m xaae-env-map)) -> (xaae-pair-list any any)
+(def xaire-map-plain-pairs ((m xaae-any-map)) -> (xaae-pair-list any any)
   (xaire-entries-plain-pairs (xaire-map-entries m) nil))
 
 ;; (host-key . program-value) pairs of host-map entries.
@@ -2106,6 +2110,16 @@
       ((null dv) (values t 0))
       (t (values t nil)))))
 
+;; Marks an unbound SSA slot without confusing it with a bound AIR nil value.
+(def xaire-missing-operand () nil)
+
+;; Looks up an SSA variable by name in the register-file vector via its slot-map at index 1.
+(def xaire-env-get-by-name ((env xaae-env-map) (nm str)) -> any
+  (if (vecp env)
+    (let ((sl (get-or (at env 1) nm -1)))
+      (if (fx>= sl 2) (at env sl) xaire-missing-operand))
+    (get-or env nm xaire-missing-operand)))
+
 ;; Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of, len-lin, shape) under --check-facts.
 (def xaire-check-fact ((v any) (fact any) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
   (bind (ok0 dv) (xaire-deref v dead-gens)
@@ -2160,10 +2174,10 @@
            ((equal hd "len-of")
             (let* ((tname (nth 1 fact))
                    (nv (xaire-unwrap-strict-int dv))
-                   (th (has env tname)))
-              (if (not th)
+                   (tv (xaire-env-get-by-name env tname)))
+              (if (eq tv xaire-missing-operand)
                 (values nil (list 'fact-fail (cat ctx ": len-of target not in scope: " tname)))
-                (bind (ok tlen) (xaire-val-len (get env tname) dead-gens mem)
+                (bind (ok tlen) (xaire-val-len tv dead-gens mem)
                   (cond
                     ((null ok) (values nil tlen))
                     ((and (numberp nv) (numberp tlen) (= nv tlen))
@@ -2179,10 +2193,11 @@
 (def xaire-len-lin-rhs ((ts any) (acc any) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
   (if (null ts)
     (values t acc)
-    (let ((pn (str (nth 1 (car ts)))))
-      (if (not (has env pn))
+    (let* ((pn (str (nth 1 (car ts))))
+           (pv (xaire-env-get-by-name env pn)))
+      (if (eq pv xaire-missing-operand)
         (values nil (list 'fact-fail (cat ctx ": len-lin peer not in scope: " pn)))
-        (bind (ok l) (xaire-val-len (get env pn) dead-gens mem)
+        (bind (ok l) (xaire-val-len pv dead-gens mem)
           (cond
             ((null ok) (values nil l))
             ((not (numberp l)) (values nil (list 'fact-fail (cat ctx ": len-lin peer " (cat pn " has no length")))))

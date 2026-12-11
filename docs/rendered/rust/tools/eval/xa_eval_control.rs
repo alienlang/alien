@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 111 fns, 0 structs | 28 effectful]
+// [Alien pure view (rust) | 113 fns, 0 structs | 30 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -50,7 +50,7 @@ pub fn xae_unsync_depth(genv: Vec<Val>, g_sync: Vec<Val>, ng: Vec<Val>) -> Vec<V
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_eval_nt_raw_d(expr: Val, lenv: Val, genv: Val, d: i64) -> Val {
     if pairp(expr) {
-        if al_truthy(&(xae_depth_limit_p(d, genv))) {
+        if al_truthy(&(xae_depth_limit_m(d, genv))) {
             xae_raise("Maximum recursion depth exceeded")
         } else {
             xae_eval_raw_d(expr, lenv, genv, al_wrap((d + 1)))
@@ -67,19 +67,25 @@ pub fn xae_eval_nt_raw(expr: Val, lenv: Val, genv: Val) -> Val {
     xae_eval_nt_raw_d(expr, lenv, genv, xae_genv_depth(genv))
 }
 
-/// Fast single-value non-tail evaluation threading unboxed depth `d` (bound variables never hold multi-value envelopes).
+/// Fast single-value non-tail evaluation threading unboxed depth `d`, with inline 2-frame lexical hit fast path.
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 fn xae_eval_nt_d(expr: Val, lenv: Val, genv: Val, d: i64) -> Val {
     if symbolp(expr) {
-        let v = xae_env_lookup(expr, lenv, genv);
-        ((if al_truthy(&(functionp(v))) { xae_chk_not_trait_value(expr, v) } else { v }), genv)
+        if (pairp(lenv) && al_eq(head(head(lenv)), expr)) {
+            (tail(head(lenv)), genv)
+        } else if (pairp(lenv) && pairp(tail(lenv)) && al_eq(head(head(tail(lenv))), expr)) {
+            (tail(head(tail(lenv))), genv)
+        } else {
+            let v = xae_env_lookup(expr, lenv, genv);
+            ((if al_truthy(&(functionp(v))) { xae_chk_not_trait_value(expr, v) } else { v }), genv)
+        }
     } else if pairp(expr) {
-        if al_truthy(&(xae_depth_limit_p(d, genv))) {
+        if al_truthy(&(xae_depth_limit_m(d, genv))) {
             xae_raise("Maximum recursion depth exceeded")
         } else {
             let (v, ng) = xae_eval_raw_d(expr, lenv, genv, al_wrap((d + 1)));
-            (xae_single(v), ng)
+            (xae_single_m(v), ng)
         }
     } else {
         (expr, genv)
@@ -211,40 +217,57 @@ pub fn xae_eval_let_bnds_d(bnds: Val, lenv: Val, genv: Val, d: i64, body_env: Xa
         (body_env, genv)
     } else if pairp(bnds) {
         let b = head(bnds);
-        let vsym = if (pairp(b) && pairp(tail(b)) && tail(tail(b)).is_none()) {
-            if symbolp(head(b)) {
-                head(b)
-            } else {
-                xae_t21a_extract_bind_lhs(head(b), xae_genv_structs(genv))
-            }
+        let rest = tail(bnds);
+        if (seen.is_none() &&
+            rest.is_none() &&
+            pairp(b) &&
+            symbolp(head(b)) &&
+            (!head(b).is_none()) &&
+            pairp(tail(b)) &&
+            tail(tail(b)).is_none()) {
+            let vsym = head(b);
+            let (v, ng0) = xae_eval_nt_d(head(tail(b)), lenv, genv, d);
+            (cons(cons(vsym, v), body_env), xae_genv_mark_hot_if(vsym, ng0))
         } else {
-            None
-        };
-        if (!vsym.is_none()) {
-            let key = string_downcase(vsym.to_string());
-            if (al_truthy(&(seen)) && seen.contains_key(key)) {
-                xae_raise(concat("Duplicate binding ", vsym.to_string(), " in ", who))
+            let lhs = (if pairp(b) { head(b) } else { None });
+            let vsym = if (pairp(b) && pairp(tail(b)) && tail(tail(b)).is_none()) {
+                (if symbolp(lhs) { lhs } else { xae_t21a_extract_bind_lhs(lhs, xae_genv_structs(genv)) })
             } else {
-                let (v, ng0) = xae_eval_nt_d(head(tail(b)), lenv, genv, d);
-                let rest = tail(bnds);
-                let ng1 = xae_genv_mark_hot_if(vsym, ng0);
-                let next_env = cons(cons(vsym, v), body_env);
-                let (_ok, ng) = xae_t12_check_typed_binder(head(b), cons(cons(vsym, v), lenv), ng1, who);
-                if rest.is_none() {
-                    (next_env, ng)
+                None
+            };
+            if (!vsym.is_none()) {
+                let key = string_downcase(vsym.to_string());
+                if (al_truthy(&(seen)) && seen.contains_key(key)) {
+                    xae_raise(concat("Duplicate binding ", vsym.to_string(), " in ", who))
                 } else {
-                    xae_eval_let_bnds_d(rest, lenv, ng, d, next_env, map_put((if al_truthy(&(seen)) { seen } else { HashMap::new() }), key, true), who)
+                    let (v, ng0) = xae_eval_nt_d(head(tail(b)), lenv, genv, d);
+                    let ng1 = xae_genv_mark_hot_if(vsym, ng0);
+                    let next_env = cons(cons(vsym, v), body_env);
+                    if symbolp(lhs) {
+                        if rest.is_none() {
+                            (next_env, ng1)
+                        } else {
+                            xae_eval_let_bnds_d(rest, lenv, ng1, d, next_env, map_put((if al_truthy(&(seen)) { seen } else { HashMap::new() }), key, true), who)
+                        }
+                    } else {
+                        let (_ok, ng) = xae_t12_check_typed_binder(lhs, cons(cons(vsym, v), lenv), ng1, who);
+                        if rest.is_none() {
+                            (next_env, ng)
+                        } else {
+                            xae_eval_let_bnds_d(rest, lenv, ng, d, next_env, map_put((if al_truthy(&(seen)) { seen } else { HashMap::new() }), key, true), who)
+                        }
+                    }
                 }
+            } else {
+                xae_raise(concat("Invalid ", who, " binding: ", xae_format_sexp(b)))
             }
-        } else {
-            xae_raise(concat("Invalid ", who, " binding: ", xae_format_sexp(b)))
         }
     } else {
         xae_raise(concat("Malformed ", who, " bindings list"))
     }
 }
 
-/// Evaluates sequential let* bindings left-to-right, extending the lexical environment after each initializer.
+/// Evaluates sequential let* bindings left-to-right, fast-pathing plain untyped symbol binders.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_eval_letstar_bnds_d(bnds: Val, lenv: Val, genv: Val, d: i64) -> Val {
     if bnds.is_none() {
@@ -258,8 +281,12 @@ pub fn xae_eval_letstar_bnds_d(bnds: Val, lenv: Val, genv: Val, d: i64) -> Val {
                 let (v, ng0) = xae_eval_nt_d(head(tail(b)), lenv, genv, d);
                 let nlenv = cons(cons(vsym, v), lenv);
                 let ng1 = xae_genv_mark_hot_if(vsym, ng0);
-                let (_ok, ng2) = xae_t12_check_typed_binder(lhs, nlenv, ng1, "let*");
-                xae_eval_letstar_bnds_d(tail(bnds), nlenv, ng2, d)
+                if symbolp(lhs) {
+                    xae_eval_letstar_bnds_d(tail(bnds), nlenv, ng1, d)
+                } else {
+                    let (_ok, ng2) = xae_t12_check_typed_binder(lhs, nlenv, ng1, "let*");
+                    xae_eval_letstar_bnds_d(tail(bnds), nlenv, ng2, d)
+                }
             } else {
                 xae_raise(concat("Invalid let* binding: ", xae_format_sexp(b)))
             }
@@ -692,13 +719,21 @@ fn xae_dispatch_builtin_d(bname: Symbol, arg_vals: Val, genv: Val, d: i64) -> Va
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 fn xae_apply_clo_caps_d(desc: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
-    let ctx = xae_genv_caps(genv);
-    let nctx = xae_caps_narrow(ctx, xae_caps_resolve(al_vec_get_or(desc, 13, -1), arg_vals, genv));
-    if (nctx == ctx) {
+    let dc = (if (desc.len() > 13) { al_at(desc, 13) } else { -1 });
+    if (al_truthy(&(fixnump(dc))) && (dc < 0)) {
         xae_apply_clo_d(desc, arg_vals, genv, d)
     } else {
-        let (res, ng) = xae_apply_clo_d(desc, arg_vals, xae_genv_with_caps(genv, nctx), d);
-        (res, xae_genv_with_caps(ng, ctx))
+        let ctx = (if (genv.len() > 18) { al_at(genv, 18) } else { 767 });
+        let nctx = xae_caps_narrow(
+            ctx,
+            (if al_truthy(&(fixnump(dc))) { dc } else { xae_caps_resolve(dc, arg_vals, genv) })
+        );
+        if (nctx == ctx) {
+            xae_apply_clo_d(desc, arg_vals, genv, d)
+        } else {
+            let (res, ng) = xae_apply_clo_d(desc, arg_vals, map_put(genv, 18, nctx), d);
+            (res, map_put(ng, 18, ctx))
+        }
     }
 }
 
@@ -714,7 +749,7 @@ fn xae_apply_desc_d(desc: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
     }
 }
 
-/// Applies an interpreted closure: binds parameters, runs guards and contracts, then evaluates the body.
+/// Applies an interpreted closure: fast-paths untyped and plain-typed same-env defs before general guards/contracts.
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 fn xae_apply_clo_d(desc: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
@@ -724,7 +759,7 @@ fn xae_apply_clo_d(desc: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
     let cgenv = al_at(desc, 4);
     let cname = al_at(desc, 5);
     let flags = al_at(desc, 11);
-    let same_env = al_eq(xae_genv_id(cgenv), xae_genv_id(genv));
+    let same_env = al_eq(al_at(cgenv, 7), al_at(genv, 7));
     if ((flags == 0) && al_truthy(&(same_env))) {
         let call_lenv = xae_bind_params_fast(params, arg_vals, clenv, cname);
         if (pairp(body) && tail(body).is_none()) {
@@ -732,6 +767,12 @@ fn xae_apply_clo_d(desc: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
         } else {
             xae_eval_seq_d(body, call_lenv, genv, d)
         }
+    } else if (al_truthy(&(same_env)) && ((flags & -135) == 0)) {
+        let call_lenv = xae_bind_params_fast(params, arg_vals, clenv, cname);
+        if (!((flags & 2) == 0)) {
+            xae_check_ptypes(al_at(desc, 9), arg_vals, al_at(genv, 5), cname);
+        }
+        xae_call_typed_body_d(body, call_lenv, genv, flags, al_at(desc, 10), cname, d)
     } else {
         let reqs = al_at(desc, 6);
         let ens = al_at(desc, 7);
@@ -755,13 +796,14 @@ fn xae_apply_clo_d(desc: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
                 xae_genv_caps(genv)
             )
         };
-        let use_genv = if ((!((flags & 32) == 0)) && (xae_genv_hot_redef(use_genv0) == 0)) {
+        let use_genv = if ((!((flags & 32) == 0)) && (al_at(use_genv0, 16) == 0)) {
             map_put(use_genv0, 16, 1)
         } else {
             use_genv0
         };
         let chk_ctr = xae_genv_ctr(use_genv);
         let has_rt = (!((flags & 4) == 0));
+        let has_lg = (!((flags & 64) == 0));
         let eff_args = if ((flags & 16) == 0) {
             arg_vals
         } else {
@@ -771,16 +813,20 @@ fn xae_apply_clo_d(desc: Val, arg_vals: Val, genv: Val, d: i64) -> Val {
         let _ptchk = if (!((flags & 2) == 0)) {
             if ((flags & 8) == 0) {
                 {
-                    xae_check_ptypes(ptypes, eff_args, xae_genv_structs(use_genv), cname);
-                    xae_t21_check_entry_guards(ptypes, raw_rt, eff_args, cname)
+                    xae_check_ptypes(ptypes, eff_args, al_at(use_genv, 5), cname);
+                    if al_truthy(&(has_lg)) {
+                        xae_t21_check_entry_guards(ptypes, raw_rt, eff_args, cname)
+                    } else {
+                        true
+                    }
                 }
             } else {
-                xae_check_lam_ptypes(params, ptypes, eff_args, xae_genv_structs(use_genv))
+                xae_check_lam_ptypes(params, ptypes, eff_args, al_at(use_genv, 5))
             }
         } else {
             None
         };
-        let rt = if (al_truthy(&(has_rt)) && ((flags & 8) == 0)) {
+        let rt = if (al_truthy(&(has_rt)) && al_truthy(&(has_lg)) && ((flags & 8) == 0)) {
             xae_t21_rt_lenvar(raw_rt, ptypes, eff_args)
         } else {
             raw_rt
@@ -883,29 +929,30 @@ fn xae_apply_desc_other_d(kind: Val, desc: Val, arg_vals: Val, genv: Val, d: i64
         if (!(n == ar)) {
             xae_raise(concat("Type error: trait method ", m, " expects ", ar.to_string(), " arguments"))
         } else {
-            let smap = xae_genv_structs(genv);
-            let trec = xae_lookup_trait(tr, smap);
+            let smap = al_at(genv, 5);
+            let trec = smap.get((if (desc.len() > 5) { al_at(desc, 5) } else { xae_trait_key(tr) }));
             if ((self_ == 0) && pairp(arg_vals) && al_truthy(&(xae_t18b_dyn_val_p(head(arg_vals))))) {
                 xae_t18b_disp_dyn(head(arg_vals), tr, m, arg_vals, smap, genv, d)
             } else if ((!trec.is_none()) && al_truthy(&(xae_t15_mp_trait_p(trec)))) {
                 xae_t15_disp_mp(trec, tr, m, arg_vals, smap, genv, d)
             } else {
                 let sv = nth(self_, arg_vals);
-                let rty = xae_trait_disp_key(tr, m, self_, arg_vals, smap);
+                let rty = xae_trait_disp_key_trec(trec, tr, m, self_, arg_vals, smap);
                 let ty = (if rty.is_none() { xae_trait_val_tyname(sv, smap) } else { rty });
                 let impl_ = (if rty.is_none() { None } else { xae_lookup_impl(tr, ty, smap) });
                 if impl_.is_none() {
                     xae_raise(concat("Type error: type ", ty, " does not implement trait ", tr, " (calling trait method ", m, ")"))
                 } else {
-                    let fn_ = if impl_.get(string_to_symbol(m)).is_none() {
+                    let msym = (if (desc.len() > 6) { al_at(desc, 6) } else { string_to_symbol(m) });
+                    let fn_ = if impl_.get(msym).is_none() {
                         None
                     } else {
-                        xae_genv_bindings(genv).get(xae_impl_fn_sym(tr, ty, m))
+                        (al_at(genv, 0)).get(xae_impl_fn_sym(tr, ty, m))
                     };
                     if (!al_truthy(&(functionp(fn_)))) {
                         xae_raise(concat("Type error: impl of trait ", tr, " for type ", ty, " defines no method ", m))
                     } else {
-                        let _at = xae_trait_chk_arg_tys(tr, m, ty, arg_vals, smap);
+                        let _at = xae_trait_chk_arg_tys_trec(trec, tr, m, ty, arg_vals, smap);
                         xae_apply_tail_d(fn_, arg_vals, genv, d)
                     }
                 }
@@ -994,7 +1041,100 @@ fn xae_call_plain_d(desc: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
     }
 }
 
-/// Directly evaluates up to four arguments for a plain same-environment closure.
+/// Fast typed body entry for `xae-call-typed-d` avoiding genv slot-10 copies when bit 7 (`no-tc`) is set,
+/// hot builtins are unshadowed, and no enclosing tail-return check frame matches the current depth.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+fn xae_call_typed_body_d(body: Val, frame: Val, genv: Val, flags: i64, rt: Val, cname: Val, d: i64) -> Val {
+    if ((flags & 4) == 0) {
+        xae_call_plain_body(body, frame, genv, d)
+    } else if ((!((flags & 128) == 0)) &&
+        (al_at(genv, 16) == 0) &&
+        al_truthy(&({
+            let cur = al_at(genv, 10);
+            (cur.is_none() || (!(head(cur) == d)))
+        }))) {
+        if al_truthy(&(xae_depth_limit_m(d, genv))) {
+            xae_raise("Maximum recursion depth exceeded")
+        } else {
+            let (res, ng) = if (pairp(body) && tail(body).is_none()) {
+    xae_eval_raw_d(head(body), frame, genv, al_wrap((d + 1)))
+} else {
+    xae_eval_seq_d(body, frame, genv, al_wrap((d + 1)))
+};
+            (if (al_eq(rt, 1) && al_truthy(&(fixnump(res)))) {
+                res
+            } else {
+                xae_check_rets(vec![rt], res, al_at(ng, 5), cname)
+            }, ng)
+        }
+    } else {
+        xae_eval_seq_rt_d(body, frame, genv, rt, cname, d)
+    }
+}
+
+/// Inline scalar parameter type check (0=any, 1=i64 fixnum) falling back to `xae-check-ptypes` for compound types or errors.
+// macro
+pub fn xae_pt_ok_fast(pt: Val, v: Val) -> Val {
+    vec![sym("or"), vec![sym("eq"), pt, 0], vec![sym("and"), vec![sym("eq"), pt, 1], vec![sym("fixnump"), v]]]
+}
+
+/// Directly evaluates 1..3 arguments for a plain-typed same-environment closure (flags in {2,4,6,130,132,134})
+/// without allocating an argument list or calling `xae-apply-clo-d`.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+fn xae_call_typed_d(desc: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
+    let params = al_at(desc, 1);
+    let body = al_at(desc, 2);
+    let clenv = al_at(desc, 3);
+    let cname = al_at(desc, 5);
+    let pts = al_at(desc, 9);
+    let rt = al_at(desc, 10);
+    let flags = al_at(desc, 11);
+    if (params.is_none() && args.is_none()) {
+        xae_call_typed_body_d(body, clenv, genv, flags, rt, cname, d)
+    } else if (!(pairp(params) && pairp(args))) {
+        xae_eval_call_args_d(desc, args, lenv, genv, d)
+    } else {
+        let p1 = tail(params);
+        let a1 = tail(args);
+        if (p1.is_none() && a1.is_none()) {
+            let (v0, ng1) = xae_eval_nt_d(head(args), lenv, genv, d);
+            if ((!((flags & 2) == 0)) && pairp(pts) && (!(al_truthy(&(xae_pt_ok_fast(head(pts), v0)))))) {
+                xae_check_ptypes(pts, vec![v0], al_at(ng1, 5), cname);
+            }
+            xae_call_typed_body_d(body, cons(cons(head(params), v0), clenv), ng1, flags, rt, cname, d)
+        } else if (!(pairp(p1) && pairp(a1))) {
+            xae_eval_call_args_d(desc, args, lenv, genv, d)
+        } else {
+            let p2 = tail(p1);
+            let a2 = tail(a1);
+            if (p2.is_none() && a2.is_none()) {
+                let (v0, ng1) = xae_eval_nt_d(head(args), lenv, genv, d);
+                let (v1, ng2) = xae_eval_nt_d(head(a1), lenv, ng1, d);
+                if ((!((flags & 2) == 0)) &&
+                    pairp(pts) &&
+                    ((!(al_truthy(&(xae_pt_ok_fast(head(pts), v0))))) ||
+                        (pairp(tail(pts)) && (!(al_truthy(&(xae_pt_ok_fast(head(tail(pts)), v1)))))))) {
+                    xae_check_ptypes(pts, vec![v0, v1], al_at(ng2, 5), cname);
+                }
+                xae_call_typed_body_d(body, cons(cons(head(p1), v1), cons(cons(head(params), v0), clenv)), ng2, flags, rt, cname, d)
+            } else if (pairp(p2) && tail(p2).is_none() && pairp(a2) && tail(a2).is_none()) {
+                let (v0, ng1) = xae_eval_nt_d(head(args), lenv, genv, d);
+                let (v1, ng2) = xae_eval_nt_d(head(a1), lenv, ng1, d);
+                let (v2, ng3) = xae_eval_nt_d(head(a2), lenv, ng2, d);
+                if (!((flags & 2) == 0)) {
+                    xae_check_ptypes(pts, vec![v0, v1, v2], al_at(ng3, 5), cname);
+                }
+                xae_call_typed_body_d(body, cons(cons(head(p2), v2), cons(cons(head(p1), v1), cons(cons(head(params), v0), clenv))), ng3, flags, rt, cname, d)
+            } else {
+                xae_eval_call_args_d(desc, args, lenv, genv, d)
+            }
+        }
+    }
+}
+
+/// Directly evaluates up to four arguments for a plain or simple-typed same-environment closure.
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 fn xae_call_fn_direct_d(fn_: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
@@ -1004,10 +1144,22 @@ fn xae_call_fn_direct_d(fn_: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Va
     } else {
         let desc = fn_();
         if (al_eq(al_at(desc, 0), sym("xae-clo")) &&
-            (al_at(desc, 11) == 0) &&
-            al_eq(xae_genv_id(al_at(desc, 4)), xae_genv_id(genv)) &&
-            al_truthy(&(xae_caps_keeps_p(xae_genv_caps(genv), al_vec_get_or(desc, 13, -1))))) {
-            xae_call_plain_d(desc, args, lenv, genv, d)
+            al_eq(al_at(al_at(desc, 4), 7), al_at(genv, 7)) &&
+            al_truthy(&({
+                let dc = (if (desc.len() > 13) { al_at(desc, 13) } else { -1 });
+                al_or(
+                    (if al_truthy(&(fixnump(dc))) { (dc < 0) } else { None }),
+                    || xae_caps_keeps_p((if (genv.len() > 18) { al_at(genv, 18) } else { 767 }), dc)
+                )
+            }))) {
+            let fl = al_at(desc, 11);
+            if (fl == 0) {
+                xae_call_plain_d(desc, args, lenv, genv, d)
+            } else if ((fl & -135) == 0) {
+                xae_call_typed_d(desc, args, lenv, genv, d)
+            } else {
+                xae_eval_call_args_d(desc, args, lenv, genv, d)
+            }
         } else {
             xae_eval_call_args_d(desc, args, lenv, genv, d)
         }

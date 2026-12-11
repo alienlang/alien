@@ -46,6 +46,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -97,6 +100,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -295,13 +309,19 @@ func xavGenSibForBase(base int64, idxs XaiIntList, acc []any) []any {
 		__th_15 := alCons([]any{187, 13, base, idx}, __th_14)
 		__th_16 := alCons([]any{188, base, idx, 2}, __th_15)
 		__th_17 := alCons([]any{188, base, idx, 15}, __th_16)
-		__th_18 := alCons([]any{190, base, idx, 3, 0, 26}, __th_17)
-		__th_19 := alCons([]any{190, base, idx, 14, 0, 23}, __th_18)
-		__th_20 := alCons([]any{196, 0, base, idx, 0, 0}, __th_19)
-		__th_21 := alCons([]any{196, 15, base, idx, 0, 3}, __th_20)
-		__th_22 := alCons([]any{197, 8, base, idx, 0, 2}, __th_21)
-		__th_23 := alCons([]any{197, 7, base, idx, 0, 1}, __th_22)
-		return xavGenSibForBase(base, alTail(idxs), __th_23)
+		__th_18 := alCons([]any{246, 0, base, idx}, __th_17)
+		__th_19 := alCons([]any{246, 15, base, idx}, __th_18)
+		__th_20 := alCons([]any{247, 0, base, idx}, __th_19)
+		__th_21 := alCons([]any{247, 12, base, idx}, __th_20)
+		__th_22 := alCons([]any{248, base, idx, 1}, __th_21)
+		__th_23 := alCons([]any{248, base, idx, 14}, __th_22)
+		__th_24 := alCons([]any{190, base, idx, 3, 0, 26}, __th_23)
+		__th_25 := alCons([]any{190, base, idx, 14, 0, 23}, __th_24)
+		__th_26 := alCons([]any{196, 0, base, idx, 0, 0}, __th_25)
+		__th_27 := alCons([]any{196, 15, base, idx, 0, 3}, __th_26)
+		__th_28 := alCons([]any{197, 8, base, idx, 0, 2}, __th_27)
+		__th_29 := alCons([]any{197, 7, base, idx, 0, 1}, __th_28)
+		return xavGenSibForBase(base, alTail(idxs), __th_29)
 	}
 }
 
@@ -518,39 +538,43 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 	__th_3 := xavGenCross(141, []any{regs16}, __th_2)
 	__th_4 := xavGenCross(142, []any{tb, ds, []any{-1, -2147483648, 0, 127, 2147483647}}, __th_3)
 	__th_5 := xavGenCross(143, []any{[]any{0, 8, 15}, tb, ds}, __th_4)
-	__th_6 := xavGenCross(144, []any{tb, ds, []any{0, 3, 4, 5, 8, 12, 15}}, __th_5)
-	__th_7 := xavGenCross(145, []any{[]any{8, 16, 32}, []any{0, 5, 8, 15}, regs16}, __th_6)
-	__th_8 := xavGenCross(148, []any{dst, []any{0, 3, 4, 5, 12, 13}, ti, []any{0, 1, 2, 3}, ids}, __th_7)
-	__th_9 := xavGenCross(
+	__th_6 := xavGenCross(245, []any{[]any{0, 8, 15}, tb, ds}, __th_5)
+	__th_7 := xavGenCross(144, []any{tb, ds, []any{0, 3, 4, 5, 8, 12, 15}}, __th_6)
+	__th_8 := xavGenCross(145, []any{[]any{8, 16, 32}, []any{0, 5, 8, 15}, regs16}, __th_7)
+	__th_9 := xavGenCross(148, []any{dst, []any{0, 3, 4, 5, 12, 13}, ti, []any{0, 1, 2, 3}, ids}, __th_8)
+	__th_10 := xavGenCross(
 		150,
 		[]any{[]any{0, 8, 4096, 65496, 63424, 2147483647}, []any{-1, -2147483648, 0, 2147483647, 7}},
-		__th_8,
+		__th_9,
 	)
-	__th_10 := xavGenCross(40, []any{dst, []any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, ids}, __th_9)
-	__th_11 := xavGenCross(41, []any{[]any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, dst, ids}, __th_10)
-	__th_12 := xavGenCross(42, []any{dst, []any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, ids}, __th_11)
-	__th_13 := xavGenCross(43, []any{[]any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, dst, ids}, __th_12)
-	__th_14 := xavGenCross(44, []any{dst, []any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, ids}, __th_13)
-	__th_15 := xavGenCross(45, []any{[]any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, dst, ids}, __th_14)
-	__th_16 := xavGenCross(187, []any{dst, []any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, ids}, __th_15)
-	__th_17 := xavGenCross(188, []any{[]any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, dst, ids}, __th_16)
-	__th_18 := xavGenCross(
+	__th_11 := xavGenCross(40, []any{dst, []any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, ids}, __th_10)
+	__th_12 := xavGenCross(41, []any{[]any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, dst, ids}, __th_11)
+	__th_13 := xavGenCross(42, []any{dst, []any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, ids}, __th_12)
+	__th_14 := xavGenCross(43, []any{[]any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, dst, ids}, __th_13)
+	__th_15 := xavGenCross(44, []any{dst, []any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, ids}, __th_14)
+	__th_16 := xavGenCross(45, []any{[]any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, dst, ids}, __th_15)
+	__th_17 := xavGenCross(187, []any{dst, []any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, ids}, __th_16)
+	__th_18 := xavGenCross(188, []any{[]any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, dst, ids}, __th_17)
+	__th_19 := xavGenCross(246, []any{dst, []any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, ids}, __th_18)
+	__th_20 := xavGenCross(247, []any{dst, []any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, ids}, __th_19)
+	__th_21 := xavGenCross(248, []any{[]any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, dst, ids}, __th_20)
+	__th_22 := xavGenCross(
 		190,
 		[]any{[]any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, dst, ids, []any{23, 24, 25, 26, 27}},
-		__th_17,
+		__th_21,
 	)
-	__th_19 := xavGenCross(120, []any{dst, []any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, ids}, __th_18)
-	__th_20 := xavGenCross(
+	__th_23 := xavGenCross(120, []any{dst, []any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, ids}, __th_22)
+	__th_24 := xavGenCross(
 		196,
 		[]any{[]any{0, 7, 8, 15}, []any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, ids, []any{0, 1, 2, 3}},
-		__th_19,
+		__th_23,
 	)
-	__th_21 := xavGenCross(
+	__th_25 := xavGenCross(
 		197,
 		[]any{[]any{0, 7, 8, 15}, []any{0, 4, 5, 12, 13}, []any{1, 5, 12, 15}, ids, []any{0, 1, 2, 3}},
-		__th_20,
+		__th_24,
 	)
-	__th_22 := xavGenCross(
+	__th_26 := xavGenCross(
 		210,
 		[]any{
 			[]any{0, 7, 8, 15},
@@ -560,9 +584,9 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 			[]any{0, 3},
 			[]any{0, 1, 2, 3},
 		},
-		__th_21,
+		__th_25,
 	)
-	__th_23 := xavGenCross(
+	__th_27 := xavGenCross(
 		211,
 		[]any{
 			[]any{0, 4, 5, 8, 12, 13},
@@ -572,16 +596,16 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 			[]any{0, 3},
 			[]any{0, 1, 2, 3},
 		},
-		__th_22,
+		__th_26,
 	)
-	__th_24 := xavGenSseMem(
+	__th_28 := xavGenSseMem(
 		151,
 		[]any{0, 7, 8, 12, 15},
 		[]any{0, 4, 5, 12, 13},
 		[]any{0, 16, -16, 256},
-		__th_23,
+		__th_27,
 	)
-	__th_25 := xavGenRrOps(
+	__th_29 := xavGenRrOps(
 		[]any{
 			152,
 			153,
@@ -614,41 +638,41 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 			242,
 		},
 		[]any{alCons(0, 1), alCons(0, 7), alCons(7, 8), alCons(8, 12), alCons(12, 15), alCons(15, 0)},
-		__th_24,
+		__th_28,
 	)
-	__th_26 := xavGenCross(239, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 1, 2, 3}}, __th_25)
-	__th_27 := xavGenCross(
+	__th_30 := xavGenCross(239, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 1, 2, 3}}, __th_29)
+	__th_31 := xavGenCross(
 		155,
 		[]any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 14, 27, 177, 255}},
-		__th_26,
+		__th_30,
 	)
-	__th_28 := xavGenCross(
+	__th_32 := xavGenCross(
 		157,
 		[]any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 4, 8, 12, 16, 255}},
-		__th_27,
-	)
-	__th_29 := xavGenCross(161, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 7, 8, 15}}, __th_28)
-	__th_30 := xavGenCross(162, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 7, 8, 15}}, __th_29)
-	__th_31 := xavGenCross(163, []any{regs16, regs16}, __th_30)
-	__th_32 := xavGenRrOps(
-		[]any{164, 165, 166, 167, 168, 169, 170, 173},
-		[]any{alCons(0, 1), alCons(0, 7), alCons(7, 8), alCons(8, 12), alCons(12, 15), alCons(15, 0)},
 		__th_31,
 	)
-	__th_33 := xavGenSseMem(
+	__th_33 := xavGenCross(161, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 7, 8, 15}}, __th_32)
+	__th_34 := xavGenCross(162, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 7, 8, 15}}, __th_33)
+	__th_35 := xavGenCross(163, []any{regs16, regs16}, __th_34)
+	__th_36 := xavGenRrOps(
+		[]any{164, 165, 166, 167, 168, 169, 170, 173},
+		[]any{alCons(0, 1), alCons(0, 7), alCons(7, 8), alCons(8, 12), alCons(12, 15), alCons(15, 0)},
+		__th_35,
+	)
+	__th_37 := xavGenSseMem(
 		171,
 		[]any{0, 7, 8, 12, 15},
 		[]any{0, 4, 5, 12, 13},
 		[]any{0, 16, -16, 256},
-		__th_32,
+		__th_36,
 	)
-	__th_34 := xavGenCross(172, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_33)
-	__th_35 := xavGenCross(174, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_34)
-	__th_36 := xavGenCross(175, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_35)
-	__th_37 := xavGenCross(176, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_36)
-	__th_38 := xavGenCross(212, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 7, 8, 15}}, __th_37)
-	__th_39 := xavGenCross(213, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 7, 8, 15}}, __th_38)
-	__th_40 := xavGenRrOps(
+	__th_38 := xavGenCross(172, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_37)
+	__th_39 := xavGenCross(174, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_38)
+	__th_40 := xavGenCross(175, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_39)
+	__th_41 := xavGenCross(176, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_40)
+	__th_42 := xavGenCross(212, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 7, 8, 15}}, __th_41)
+	__th_43 := xavGenCross(213, []any{[]any{0, 7, 8, 15}, []any{0, 7, 8, 15}, []any{0, 7, 8, 15}}, __th_42)
+	__th_44 := xavGenRrOps(
 		[]any{214},
 		[]any{
 			alCons(0, 1),
@@ -659,11 +683,11 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 			alCons(15, 0),
 			alCons(9, 9),
 		},
-		__th_39,
+		__th_43,
 	)
-	__th_41 := xavGenFpxOps(__th_40)
-	__th_42 := xavGenCross(177, []any{regs16}, __th_41)
-	return xavGenCross(178, []any{regs16}, __th_42)
+	__th_45 := xavGenFpxOps(__th_44)
+	__th_46 := xavGenCross(177, []any{regs16}, __th_45)
+	return xavGenCross(178, []any{regs16}, __th_46)
 }
 
 // Exercise both REX/VEX extension bits and each VEX.vvvv extension independently.

@@ -6732,10 +6732,16 @@ template <typename A = AlVal>
   return (al_at(bs, off) | al_shl(al_at(bs, al_fx_add(off, int64_t{1})), int64_t{8}));
 }
 
-/// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+/// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`, returning -1 when >= 2^60
+/// so hostile high-bit ELF64 offsets/sizes fail closed instead of wrapping in 61-bit fixnum arithmetic.
 // local
 [[nodiscard]] int64_t xal_elf_u64le(std::string bs, int64_t off) {
-  return (xal_u32_le(bs, off) | al_shl(xal_u32_le(bs, al_fx_add(off, int64_t{4})), int64_t{32}));
+  const auto hi = xal_u32_le(bs, al_fx_add(off, int64_t{4}));
+  if (hi >= int64_t{268435456}) {
+    return int64_t{-1};
+  } else {
+    return (xal_u32_le(bs, off) | al_shl(hi, int64_t{32}));
+  }
 }
 
 /// True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`.
@@ -6841,7 +6847,9 @@ template <typename A = AlVal>
       const auto sh_addr = xal_elf_u64le(bs, al_fx_add(bss_hdr, int64_t{16}));
       const auto sh_sz_off = al_fx_add(bss_hdr, int64_t{32});
       const auto sh_sz = xal_elf_u64le(bs, sh_sz_off);
-      if (!((sh_addr >= p_vaddr) &&
+      if (!((p_vaddr >= int64_t{0}) &&
+        (p_memsz >= int64_t{0}) &&
+        (sh_addr >= p_vaddr) &&
         (sh_sz >= int64_t{0}) &&
         (al_fx_add(sh_addr, sh_sz) == al_fx_add(p_vaddr, p_memsz)))) {
         return std::nullopt;

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 111 fns, 0 structs | 28 effectful]
+// [Alien pure view (ts) | 113 fns, 0 structs | 30 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -95,7 +94,7 @@ export function xaeUnsyncDepth(genv: readonly unknown[], gSync: readonly unknown
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeEvalNtRawD(expr: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   if (pairp(expr)) {
-    if (al_truthy(xaeDepthLimitP(d, genv))) {
+    if (al_truthy(xaeDepthLimitM(d, genv))) {
       return xaeRaise("Maximum recursion depth exceeded");
     } else {
       return xaeEvalRawD(expr, lenv, genv, al_wrap((d + 1n)));
@@ -114,19 +113,25 @@ export function xaeEvalNtRaw(expr: unknown, lenv: unknown, genv: unknown): unkno
   return xaeEvalNtRawD(expr, lenv, genv, xaeGenvDepth(genv));
 }
 
-/** Fast single-value non-tail evaluation threading unboxed depth `d` (bound variables never hold multi-value envelopes). */
+/** Fast single-value non-tail evaluation threading unboxed depth `d`, with inline 2-frame lexical hit fast path. */
 // local
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalNtD(expr: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   if (symbolp(expr)) {
-    const v = xaeEnvLookup(expr, lenv, genv);
-    return [(al_truthy(functionp(v)) ? xaeChkNotTraitValue(expr, v) : v), genv];
+    if ((pairp(lenv) && al_eq(head(head(lenv)), expr))) {
+      return [tail(head(lenv)), genv];
+    } else if ((pairp(lenv) && pairp(tail(lenv)) && al_eq(head(head(tail(lenv))), expr))) {
+      return [tail(head(tail(lenv))), genv];
+    } else {
+      const v = xaeEnvLookup(expr, lenv, genv);
+      return [(al_truthy(functionp(v)) ? xaeChkNotTraitValue(expr, v) : v), genv];
+    }
   } else if (pairp(expr)) {
-    if (al_truthy(xaeDepthLimitP(d, genv))) {
+    if (al_truthy(xaeDepthLimitM(d, genv))) {
       return xaeRaise("Maximum recursion depth exceeded");
     } else {
       const [v, ng] = xaeEvalRawD(expr, lenv, genv, al_wrap((d + 1n)));
-      return [xaeSingle(v), ng];
+      return [xaeSingleM(v), ng];
     }
   } else {
     return [expr, genv];
@@ -262,36 +267,57 @@ export function xaeEvalLetBndsD(bnds: unknown, lenv: unknown, genv: unknown, d: 
     return [bodyEnv, genv];
   } else if (pairp(bnds)) {
     const b = head(bnds);
-    const vsym = (
-      (pairp(b) && pairp(tail(b)) && (tail(tail(b)) === null))
-        ? (symbolp(head(b)) ? head(b) : xaeT21aExtractBindLhs(head(b), xaeGenvStructs(genv)))
-        : null
-    );
-    if ((!(vsym === null))) {
-      const key = stringDowncase(al_str(vsym));
-      if ((al_truthy(seen) && seen.has(key))) {
-        return xaeRaise(("Duplicate binding " + al_str(vsym) + " in " + who));
-      } else {
-        const [v, ng0] = xaeEvalNtD(head(tail(b)), lenv, genv, d);
-        const rest = tail(bnds);
-        const ng1 = xaeGenvMarkHotIf(vsym, ng0);
-        const nextEnv = cons(cons(vsym, v), bodyEnv);
-        const [_ok, ng] = xaeT12CheckTypedBinder(head(b), cons(cons(vsym, v), lenv), ng1, who);
-        if ((rest === null)) {
-          return [nextEnv, ng];
-        } else {
-          return xaeEvalLetBndsD(rest, lenv, ng, d, nextEnv, mapPut((al_truthy(seen) ? seen : new Map()), key, true), who);
-        }
-      }
+    const rest = tail(bnds);
+    if (((seen === null) &&
+      (rest === null) &&
+      pairp(b) &&
+      symbolp(head(b)) &&
+      (!(head(b) === null)) &&
+      pairp(tail(b)) &&
+      (tail(tail(b)) === null))) {
+      const vsym = head(b);
+      const [v, ng0] = xaeEvalNtD(head(tail(b)), lenv, genv, d);
+      return [cons(cons(vsym, v), bodyEnv), xaeGenvMarkHotIf(vsym, ng0)];
     } else {
-      return xaeRaise(("Invalid " + who + " binding: " + xaeFormatSexp(b)));
+      const lhs = (pairp(b) ? head(b) : null);
+      const vsym = (
+        (pairp(b) && pairp(tail(b)) && (tail(tail(b)) === null))
+          ? (symbolp(lhs) ? lhs : xaeT21aExtractBindLhs(lhs, xaeGenvStructs(genv)))
+          : null
+      );
+      if ((!(vsym === null))) {
+        const key = stringDowncase(al_str(vsym));
+        if ((al_truthy(seen) && seen.has(key))) {
+          return xaeRaise(("Duplicate binding " + al_str(vsym) + " in " + who));
+        } else {
+          const [v, ng0] = xaeEvalNtD(head(tail(b)), lenv, genv, d);
+          const ng1 = xaeGenvMarkHotIf(vsym, ng0);
+          const nextEnv = cons(cons(vsym, v), bodyEnv);
+          if (symbolp(lhs)) {
+            if ((rest === null)) {
+              return [nextEnv, ng1];
+            } else {
+              return xaeEvalLetBndsD(rest, lenv, ng1, d, nextEnv, mapPut((al_truthy(seen) ? seen : new Map()), key, true), who);
+            }
+          } else {
+            const [_ok, ng] = xaeT12CheckTypedBinder(lhs, cons(cons(vsym, v), lenv), ng1, who);
+            if ((rest === null)) {
+              return [nextEnv, ng];
+            } else {
+              return xaeEvalLetBndsD(rest, lenv, ng, d, nextEnv, mapPut((al_truthy(seen) ? seen : new Map()), key, true), who);
+            }
+          }
+        }
+      } else {
+        return xaeRaise(("Invalid " + who + " binding: " + xaeFormatSexp(b)));
+      }
     }
   } else {
     return xaeRaise(("Malformed " + who + " bindings list"));
   }
 }
 
-/** Evaluates sequential let* bindings left-to-right, extending the lexical environment after each initializer. */
+/** Evaluates sequential let* bindings left-to-right, fast-pathing plain untyped symbol binders. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeEvalLetstarBndsD(bnds: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   if ((bnds === null)) {
@@ -305,8 +331,12 @@ export function xaeEvalLetstarBndsD(bnds: unknown, lenv: unknown, genv: unknown,
         const [v, ng0] = xaeEvalNtD(head(tail(b)), lenv, genv, d);
         const nlenv = cons(cons(vsym, v), lenv);
         const ng1 = xaeGenvMarkHotIf(vsym, ng0);
-        const [_ok, ng2] = xaeT12CheckTypedBinder(lhs, nlenv, ng1, "let*");
-        return xaeEvalLetstarBndsD(tail(bnds), nlenv, ng2, d);
+        if (symbolp(lhs)) {
+          return xaeEvalLetstarBndsD(tail(bnds), nlenv, ng1, d);
+        } else {
+          const [_ok, ng2] = xaeT12CheckTypedBinder(lhs, nlenv, ng1, "let*");
+          return xaeEvalLetstarBndsD(tail(bnds), nlenv, ng2, d);
+        }
       } else {
         return xaeRaise(("Invalid let* binding: " + xaeFormatSexp(b)));
       }
@@ -813,13 +843,18 @@ function xaeDispatchBuiltinD(bname: string, argVals: unknown, genv: unknown, d: 
 // local
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeApplyCloCapsD(desc: unknown, argVals: unknown, genv: unknown, d: bigint): unknown {
-  const ctx = xaeGenvCaps(genv);
-  const nctx = xaeCapsNarrow(ctx, xaeCapsResolve(al_vec_get_or(desc, 13n, -1n), argVals, genv));
-  if ((nctx === ctx)) {
+  const dc = ((al_len(desc) > 13n) ? al_at(desc, 13n) : -1n);
+  if ((al_truthy(fixnump(dc)) && (dc < 0n))) {
     return xaeApplyCloD(desc, argVals, genv, d);
   } else {
-    const [res, ng] = xaeApplyCloD(desc, argVals, xaeGenvWithCaps(genv, nctx), d);
-    return [res, xaeGenvWithCaps(ng, ctx)];
+    const ctx = ((al_len(genv) > 18n) ? al_at(genv, 18n) : 767n);
+    const nctx = xaeCapsNarrow(ctx, (al_truthy(fixnump(dc)) ? dc : xaeCapsResolve(dc, argVals, genv)));
+    if ((nctx === ctx)) {
+      return xaeApplyCloD(desc, argVals, genv, d);
+    } else {
+      const [res, ng] = xaeApplyCloD(desc, argVals, mapPut(genv, 18n, nctx), d);
+      return [res, mapPut(ng, 18n, ctx)];
+    }
   }
 }
 
@@ -835,7 +870,7 @@ function xaeApplyDescD(desc: unknown, argVals: unknown, genv: unknown, d: bigint
   }
 }
 
-/** Applies an interpreted closure: binds parameters, runs guards and contracts, then evaluates the body. */
+/** Applies an interpreted closure: fast-paths untyped and plain-typed same-env defs before general guards/contracts. */
 // local
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeApplyCloD(desc: unknown, argVals: unknown, genv: unknown, d: bigint): unknown {
@@ -845,7 +880,7 @@ function xaeApplyCloD(desc: unknown, argVals: unknown, genv: unknown, d: bigint)
   const cgenv = al_at(desc, 4n);
   const cname = al_at(desc, 5n);
   const flags = al_at(desc, 11n);
-  const sameEnv = al_eq(xaeGenvId(cgenv), xaeGenvId(genv));
+  const sameEnv = al_eq(al_at(cgenv, 7n), al_at(genv, 7n));
   if (((flags === 0n) && al_truthy(sameEnv))) {
     const callLenv = xaeBindParamsFast(params, argVals, clenv, cname);
     if ((pairp(body) && (tail(body) === null))) {
@@ -853,6 +888,12 @@ function xaeApplyCloD(desc: unknown, argVals: unknown, genv: unknown, d: bigint)
     } else {
       return xaeEvalSeqD(body, callLenv, genv, d);
     }
+  } else if ((al_truthy(sameEnv) && ((flags & -135n) === 0n))) {
+    const callLenv = xaeBindParamsFast(params, argVals, clenv, cname);
+    if ((!((flags & 2n) === 0n))) {
+      xaeCheckPtypes(al_at(desc, 9n), argVals, al_at(genv, 5n), cname);
+    }
+    return xaeCallTypedBodyD(body, callLenv, genv, flags, al_at(desc, 10n), cname, d);
   } else {
     const reqs = al_at(desc, 6n);
     const ens = al_at(desc, 7n);
@@ -877,12 +918,13 @@ function xaeApplyCloD(desc: unknown, argVals: unknown, genv: unknown, d: bigint)
         )
     );
     const useGenv = (
-      ((!((flags & 32n) === 0n)) && (xaeGenvHotRedef(useGenv0) === 0n))
+      ((!((flags & 32n) === 0n)) && (al_at(useGenv0, 16n) === 0n))
         ? mapPut(useGenv0, 16n, 1n)
         : useGenv0
     );
     const chkCtr = xaeGenvCtr(useGenv);
     const hasRt = al_bool((!((flags & 4n) === 0n)));
+    const hasLg = al_bool((!((flags & 64n) === 0n)));
     const effArgs = (((flags & 16n) === 0n) ? argVals : xaePackRestArgs(argVals, al_at(desc, 12n), cname));
     const callLenv = xaeBindParamsFast(params, effArgs, clenv, cname);
     const _ptchk = (
@@ -890,14 +932,22 @@ function xaeApplyCloD(desc: unknown, argVals: unknown, genv: unknown, d: bigint)
         ? (
           ((flags & 8n) === 0n)
             ? (() => {
-              xaeCheckPtypes(ptypes, effArgs, xaeGenvStructs(useGenv), cname);
-              return xaeT21CheckEntryGuards(ptypes, rawRt, effArgs, cname);
+              xaeCheckPtypes(ptypes, effArgs, al_at(useGenv, 5n), cname);
+              if (al_truthy(hasLg)) {
+                return xaeT21CheckEntryGuards(ptypes, rawRt, effArgs, cname);
+              } else {
+                return true;
+              }
             })()
-            : xaeCheckLamPtypes(params, ptypes, effArgs, xaeGenvStructs(useGenv))
+            : xaeCheckLamPtypes(params, ptypes, effArgs, al_at(useGenv, 5n))
         )
         : null
     );
-    const rt = ((al_truthy(hasRt) && ((flags & 8n) === 0n)) ? xaeT21RtLenvar(rawRt, ptypes, effArgs) : rawRt);
+    const rt = (
+      (al_truthy(hasRt) && al_truthy(hasLg) && ((flags & 8n) === 0n))
+        ? xaeT21RtLenvar(rawRt, ptypes, effArgs)
+        : rawRt
+    );
     if ((((chkCtr === null) || ((flags & 1n) === 0n)) && al_truthy(sameEnv))) {
       if (al_truthy(hasRt)) {
         return xaeEvalSeqRtD(body, callLenv, useGenv, rt, cname, d);
@@ -996,29 +1046,30 @@ function xaeApplyDescOtherD(kind: unknown, desc: unknown, argVals: unknown, genv
     if ((!(n === ar))) {
       return xaeRaise(("Type error: trait method " + m + " expects " + al_str(ar) + " arguments"));
     } else {
-      const smap = xaeGenvStructs(genv);
-      const trec = xaeLookupTrait(tr, smap);
+      const smap = al_at(genv, 5n);
+      const trec = (smap.get(((al_len(desc) > 5n) ? al_at(desc, 5n) : xaeTraitKey(tr))) ?? null);
       if (((self === 0n) && pairp(argVals) && al_truthy(xaeT18bDynValP(head(argVals))))) {
         return xaeT18bDispDyn(head(argVals), tr, m, argVals, smap, genv, d);
       } else if (((!(trec === null)) && al_truthy(xaeT15MpTraitP(trec)))) {
         return xaeT15DispMp(trec, tr, m, argVals, smap, genv, d);
       } else {
         const sv = nth(self, argVals);
-        const rty = xaeTraitDispKey(tr, m, self, argVals, smap);
+        const rty = xaeTraitDispKeyTrec(trec, tr, m, self, argVals, smap);
         const ty = ((rty === null) ? xaeTraitValTyname(sv, smap) : rty);
         const impl = ((rty === null) ? null : xaeLookupImpl(tr, ty, smap));
         if ((impl === null)) {
           return xaeRaise(("Type error: type " + ty + " does not implement trait " + tr + " (calling trait method " + m + ")"));
         } else {
+          const msym = ((al_len(desc) > 6n) ? al_at(desc, 6n) : stringToSymbol(m));
           const fn = (
-            ((impl.get(stringToSymbol(m)) ?? null) === null)
+            ((impl.get(msym) ?? null) === null)
               ? null
-              : (xaeGenvBindings(genv).get(xaeImplFnSym(tr, ty, m)) ?? null)
+              : ((al_at(genv, 0n)).get(xaeImplFnSym(tr, ty, m)) ?? null)
           );
           if ((!al_truthy(functionp(fn)))) {
             return xaeRaise(("Type error: impl of trait " + tr + " for type " + ty + " defines no method " + m));
           } else {
-            const _at = xaeTraitChkArgTys(tr, m, ty, argVals, smap);
+            const _at = xaeTraitChkArgTysTrec(trec, tr, m, ty, argVals, smap);
             return xaeApplyTailD(fn, argVals, genv, d);
           }
         }
@@ -1107,7 +1158,104 @@ function xaeCallPlainD(desc: unknown, args: unknown, lenv: unknown, genv: unknow
   }
 }
 
-/** Directly evaluates up to four arguments for a plain same-environment closure. */
+/**
+ * Fast typed body entry for `xae-call-typed-d` avoiding genv slot-10 copies when bit 7 (`no-tc`) is set,
+ * hot builtins are unshadowed, and no enclosing tail-return check frame matches the current depth.
+ */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeCallTypedBodyD(body: unknown, frame: unknown, genv: unknown, flags: bigint, rt: unknown, cname: unknown, d: bigint): unknown {
+  if (((flags & 4n) === 0n)) {
+    return xaeCallPlainBody(body, frame, genv, d);
+  } else if (((!((flags & 128n) === 0n)) &&
+    (al_at(genv, 16n) === 0n) &&
+    al_truthy((() => {
+      const cur = al_at(genv, 10n);
+      return (al_bool((cur === null)) || al_bool((!(head(cur) === d))));
+    })()))) {
+    if (al_truthy(xaeDepthLimitM(d, genv))) {
+      return xaeRaise("Maximum recursion depth exceeded");
+    } else {
+      const [res, ng] = (
+  (pairp(body) && (tail(body) === null))
+    ? xaeEvalRawD(head(body), frame, genv, al_wrap((d + 1n)))
+    : xaeEvalSeqD(body, frame, genv, al_wrap((d + 1n)))
+);
+      return [(
+        (al_eq(rt, 1n) && al_truthy(fixnump(res)))
+          ? res
+          : xaeCheckRets([rt], res, al_at(ng, 5n), cname)
+      ), ng];
+    }
+  } else {
+    return xaeEvalSeqRtD(body, frame, genv, rt, cname, d);
+  }
+}
+
+/** Inline scalar parameter type check (0=any, 1=i64 fixnum) falling back to `xae-check-ptypes` for compound types or errors. */
+// macro
+export function xaePtOkFast(pt: unknown, v: unknown): unknown {
+  return [sym("or"), [sym("eq"), pt, 0n], [sym("and"), [sym("eq"), pt, 1n], [sym("fixnump"), v]]];
+}
+
+/**
+ * Directly evaluates 1..3 arguments for a plain-typed same-environment closure (flags in {2,4,6,130,132,134})
+ * without allocating an argument list or calling `xae-apply-clo-d`.
+ */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeCallTypedD(desc: unknown, args: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  const params = al_at(desc, 1n);
+  const body = al_at(desc, 2n);
+  const clenv = al_at(desc, 3n);
+  const cname = al_at(desc, 5n);
+  const pts = al_at(desc, 9n);
+  const rt = al_at(desc, 10n);
+  const flags = al_at(desc, 11n);
+  if (((params === null) && (args === null))) {
+    return xaeCallTypedBodyD(body, clenv, genv, flags, rt, cname, d);
+  } else if ((!(pairp(params) && pairp(args)))) {
+    return xaeEvalCallArgsD(desc, args, lenv, genv, d);
+  } else {
+    const p1 = tail(params);
+    const a1 = tail(args);
+    if (((p1 === null) && (a1 === null))) {
+      const [v0, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+      if (((!((flags & 2n) === 0n)) && pairp(pts) && (!(al_truthy(xaePtOkFast(head(pts), v0)))))) {
+        xaeCheckPtypes(pts, [v0], al_at(ng1, 5n), cname);
+      }
+      return xaeCallTypedBodyD(body, cons(cons(head(params), v0), clenv), ng1, flags, rt, cname, d);
+    } else if ((!(pairp(p1) && pairp(a1)))) {
+      return xaeEvalCallArgsD(desc, args, lenv, genv, d);
+    } else {
+      const p2 = tail(p1);
+      const a2 = tail(a1);
+      if (((p2 === null) && (a2 === null))) {
+        const [v0, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [v1, ng2] = xaeEvalNtD(head(a1), lenv, ng1, d);
+        if (((!((flags & 2n) === 0n)) &&
+          pairp(pts) &&
+          ((!(al_truthy(xaePtOkFast(head(pts), v0)))) ||
+            (pairp(tail(pts)) && (!(al_truthy(xaePtOkFast(head(tail(pts)), v1)))))))) {
+          xaeCheckPtypes(pts, [v0, v1], al_at(ng2, 5n), cname);
+        }
+        return xaeCallTypedBodyD(body, cons(cons(head(p1), v1), cons(cons(head(params), v0), clenv)), ng2, flags, rt, cname, d);
+      } else if ((pairp(p2) && (tail(p2) === null) && pairp(a2) && (tail(a2) === null))) {
+        const [v0, ng1] = xaeEvalNtD(head(args), lenv, genv, d);
+        const [v1, ng2] = xaeEvalNtD(head(a1), lenv, ng1, d);
+        const [v2, ng3] = xaeEvalNtD(head(a2), lenv, ng2, d);
+        if ((!((flags & 2n) === 0n))) {
+          xaeCheckPtypes(pts, [v0, v1, v2], al_at(ng3, 5n), cname);
+        }
+        return xaeCallTypedBodyD(body, cons(cons(head(p2), v2), cons(cons(head(p1), v1), cons(cons(head(params), v0), clenv))), ng3, flags, rt, cname, d);
+      } else {
+        return xaeEvalCallArgsD(desc, args, lenv, genv, d);
+      }
+    }
+  }
+}
+
+/** Directly evaluates up to four arguments for a plain or simple-typed same-environment closure. */
 // local
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeCallFnDirectD(fn: unknown, args: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
@@ -1117,10 +1265,22 @@ function xaeCallFnDirectD(fn: unknown, args: unknown, lenv: unknown, genv: unkno
   } else {
     const desc = fn();
     if ((al_eq(al_at(desc, 0n), sym("xae-clo")) &&
-      (al_at(desc, 11n) === 0n) &&
-      al_eq(xaeGenvId(al_at(desc, 4n)), xaeGenvId(genv)) &&
-      al_truthy(xaeCapsKeepsP(xaeGenvCaps(genv), al_vec_get_or(desc, 13n, -1n))))) {
-      return xaeCallPlainD(desc, args, lenv, genv, d);
+      al_eq(al_at(al_at(desc, 4n), 7n), al_at(genv, 7n)) &&
+      al_truthy((() => {
+        const dc = ((al_len(desc) > 13n) ? al_at(desc, 13n) : -1n);
+        return al_or(
+          (al_truthy(fixnump(dc)) ? al_bool((dc < 0n)) : null),
+          () => xaeCapsKeepsP(((al_len(genv) > 18n) ? al_at(genv, 18n) : 767n), dc)
+        );
+      })()))) {
+      const fl = al_at(desc, 11n);
+      if ((fl === 0n)) {
+        return xaeCallPlainD(desc, args, lenv, genv, d);
+      } else if (((fl & -135n) === 0n)) {
+        return xaeCallTypedD(desc, args, lenv, genv, d);
+      } else {
+        return xaeEvalCallArgsD(desc, args, lenv, genv, d);
+      }
     } else {
       return xaeEvalCallArgsD(desc, args, lenv, genv, d);
     }

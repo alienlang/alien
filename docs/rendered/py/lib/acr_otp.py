@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 56 fns, 14 structs | 46 effectful]
-# effects: spawn=7
+# [Alien pure view (python) | 65 fns, 14 structs | 52 effectful]
+# effects: spawn=8
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
@@ -22,10 +22,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -35,20 +35,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
-def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
-    if type(a) is int and type(b) is int: return a // b
-    if type(a) is float and type(b) is float:
-        if b == 0.0:
-            if a == 0.0 or a != a: return float("nan")
-            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
-        return a / b
-    raise TypeError("Cannot mix integer and float operands")
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # module acr_otp
@@ -56,6 +48,8 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 # export: genmsg, genreply, gen-start, gen-call, gen-cast, gen-stop, dynsupcmd, dynsupreply, dyn-sup-start, dyn-sup-start-child, dyn-sup-terminate-child, dyn-sup-which-children, dyn-sup-stop, taskpoolcmd, taskpoolreply, tpworkercmd, tpdone, task-pool-start, task-pool-start-opts, task-pool-submit, task-pool-stop, pubsubcmd, pubsubreply, pubsubsubmsg, psevent, psctrl, pubsub-start, pubsub-subscribe, pubsub-unsubscribe, pubsub-publish, pubsub-stop, acr-otp-self-check
 
 import acr_supervisor as sup
+
+import acr_ref as ref
 
 # Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_demonitor) ref).
 # local
@@ -67,11 +61,41 @@ def acr_otp____acr_rt_demonitor(ref: int) -> bool:
     else:
         return None
 
+# Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+# local
+# !caps: !actors
+def acr_otp____acr_rt_pid_alive[M](p: Pid[M]) -> bool:
+    _s = self()
+    if al_eq(p, _s):
+        return True
+    else:
+        return pidp(p)
+
 # Cancel an active remote monitor by reference to avoid stale down messages.
 # local
 # !caps: !actors
 def acr_otp__otp_demonitor(ref: int) -> bool:
     return acr_otp____acr_rt_demonitor(ref)
+
+# Allocate a process-wide unique correlation reference (falling back to clock only on stock runtime).
+# local
+# !caps: (!io !actors)
+def acr_otp__otp_fresh_ref() -> int:
+    r = ref.acr_make_ref()
+    if (r is None):
+        return sys_time_ns()
+    else:
+        return r
+
+# Clamp a non-negative millisecond duration to 1_000_000_000 ms so ns scaling and grace additions never wrap i64.
+# local
+def acr_otp__otp_clamp_ms(ms: int) -> int:
+    if (ms <= 0):
+        return 0
+    elif (ms > 1000000000):
+        return 1000000000
+    else:
+        return ms
 
 # Emit a recv-match blocking forever when neg-expr < 0 or timing out after after-expr with default-expr.
 # macro
@@ -123,17 +147,17 @@ AcrOtp__GenMsg = AcrOtp__GenCall[Q, R, K] | AcrOtp__GenCast[Q, R, K] | AcrOtp__G
 def acr_otp__gen_srv_loop[S, Q, R, K](state: S, handle_call: Callable[[S, Q], tuple[S, R]], handle_cast: Callable[[S, K], S]) -> str:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
-        case AcrOtp__GenCall(ref, from_, req):
+        case AcrOtp__GenCall(ref_2, from_, req):
             result = handle_call(state, req)
             new_state = head(result)
             reply = tail(result)
-            send(from_, AcrOtp__GenCallReply(ref, reply))
+            send(from_, AcrOtp__GenCallReply(ref_2, reply))
             return acr_otp__gen_srv_loop(new_state, handle_call, handle_cast)
         case AcrOtp__GenCast(msg):
             new_state = handle_cast(state, msg)
             return acr_otp__gen_srv_loop(new_state, handle_call, handle_cast)
-        case AcrOtp__GenStop(ref, from_):
-            send(from_, AcrOtp__GenStopped(ref))
+        case AcrOtp__GenStop(ref_2, from_):
+            send(from_, AcrOtp__GenStopped(ref_2))
             return sym("stopped")
         case _:
             return acr_otp__gen_srv_loop(state, handle_call, handle_cast)
@@ -211,9 +235,10 @@ def acr_otp__gen_call_proxy[Q, R, K](srv: Pid[AcrOtp__GenMsg[Q, R, K]], req: Q, 
 def acr_otp__gen_call[Q, R, K](srv: Pid[AcrOtp__GenMsg[Q, R, K]], req: Q, timeout_ms: int) -> R | None:
     acr_otp__gen_flush_stale()
     me: Pid[AcrOtp__GenReply[R]] = self()
-    ref = sys_time_ns()
-    _p_2 = spawn((lambda : acr_otp__gen_call_proxy(srv, req, ref, me, timeout_ms)), None)
-    return acr_otp__recv_match_opt(timeout_ms, al_wrap((timeout_ms + 2000)), None, (AcrOtp__GenCallReply(r2, reply))(_when, al_bool(al_num_eq(r2, ref)), reply), AcrOtp__GenCallFailed(r2)(_when, al_bool(al_num_eq(r2, ref)), None))
+    ref_2 = acr_otp__otp_fresh_ref()
+    tms = (-1 if (timeout_ms < 0) else acr_otp__otp_clamp_ms(timeout_ms))
+    _p_2 = spawn((lambda : acr_otp__gen_call_proxy(srv, req, ref_2, me, tms)), None)
+    return acr_otp__recv_match_opt(tms, al_wrap((tms + 2000)), None, (AcrOtp__GenCallReply(r2, reply))(_when, al_bool(al_num_eq(r2, ref_2)), reply), AcrOtp__GenCallFailed(r2)(_when, al_bool(al_num_eq(r2, ref_2)), None))
 
 # Asynchronous fire-and-forget cast to a gen-server.
 # !caps: !actors
@@ -226,9 +251,10 @@ def acr_otp__gen_cast[Q, R, K](srv: Pid[AcrOtp__GenMsg[Q, R, K]], msg: K) -> boo
 def acr_otp__gen_stop[Q, R, K](srv: Pid[AcrOtp__GenMsg[Q, R, K]], timeout_ms: int) -> bool:
     acr_otp__gen_flush_stale()
     me: Pid[AcrOtp__GenReply[R]] = self()
-    ref = sys_time_ns()
+    ref_2 = acr_otp__otp_fresh_ref()
+    tms = acr_otp__otp_clamp_ms(timeout_ms)
     mref = monitor(srv)
-    send(srv, AcrOtp__GenStop(ref, me))
+    send(srv, AcrOtp__GenStop(ref_2, me))
     how = (
         lambda __xar_msg:
             (
@@ -238,7 +264,7 @@ def acr_otp__gen_stop[Q, R, K](srv: Pid[AcrOtp__GenMsg[Q, R, K]], timeout_ms: in
                     lambda __xar_m:
                         (
                             (lambda r2: sym("stopped"))(__xar_m.ref)
-                            if (isinstance(__xar_m, AcrOtp__GenStopped) and (lambda r2: al_num_eq(r2, ref))(__xar_m.ref))
+                            if (isinstance(__xar_m, AcrOtp__GenStopped) and (lambda r2: al_num_eq(r2, ref_2))(__xar_m.ref))
                             else (
                                 (lambda p: sym("down"))(head(tail(__xar_m)))
                                 if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda p: (al_truthy(pidp(p)) and al_equal(p, srv)))(head(tail(__xar_m))))
@@ -251,7 +277,7 @@ def acr_otp__gen_stop[Q, R, K](srv: Pid[AcrOtp__GenMsg[Q, R, K]], timeout_ms: in
                         )
                 )(__xar_msg[1])
             )
-    )(recv_timeout(timeout_ms))
+    )(recv_timeout(tms))
     if numberp(mref):
         acr_otp__otp_demonitor(al_wrap((mref + 0)))
     if (how is None):
@@ -325,15 +351,15 @@ class AcrOtp__DsupState(Generic[M]):
     max_restarts: int
     max_seconds: int
 
-# Prune restart timestamps older than the sliding window cutoff.
+# Prune restart timestamps strictly older than window-ns relative to now (overflow-proof age check).
 # local
-def acr_otp__dsup_prune_ts(ts: list[int], cutoff: int, acc: list[int]) -> list[int]:
+def acr_otp__dsup_prune_ts(ts: list[int], now: int, window_ns: int, acc: list[int]) -> list[int]:
     if (ts is None):
         return reverse(acc)
-    elif (head(ts) >= cutoff):
-        return acr_otp__dsup_prune_ts(tail(ts), cutoff, cons(head(ts), acc))
+    elif (al_wrap((now - head(ts))) <= window_ns):
+        return acr_otp__dsup_prune_ts(tail(ts), now, window_ns, cons(head(ts), acc))
     else:
-        return acr_otp__dsup_prune_ts(tail(ts), cutoff, acc)
+        return acr_otp__dsup_prune_ts(tail(ts), now, window_ns, acc)
 
 # Spawn a child that links itself to the supervisor before running its body, so a fast
 # normal exit can never race the link into a spurious noproc crash report.
@@ -350,10 +376,11 @@ def acr_otp__dsup_await_downs[M](waiting: dict[Pid[M], bool], deadline_ns: int) 
     if al_num_eq(al_len(waiting), 0):
         return waiting
     else:
-        rem_ms = al_div((deadline_ns - sys_time_ns()), 1000000)
-        if (rem_ms <= 0):
+        rem = al_wrap((deadline_ns - sys_time_ns()))
+        if (rem <= 0):
             return waiting
         else:
+            rem_ms = al_wrap((1 + al_wrap((al_wrap((rem - 1)) // 1000000))))
             __xar_msg = recv_timeout(rem_ms)  # recv-match
             if __xar_msg is None:
                 return waiting
@@ -387,8 +414,19 @@ def acr_otp__dsup_pids_of[M](ks: list[str], ch: dict[str, Pid[M]], acc: list[Pid
 # local
 # !caps: (!io !actors)
 def acr_otp__dsup_kill_all[M](ch: dict[str, Pid[M]], timeout_ms: int) -> bool:
+    tms = acr_otp__otp_clamp_ms(timeout_ms)
     waiting = acr_otp__dsup_kill_pids(acr_otp__dsup_pids_of(map_keys(ch), ch, None), {})
-    left = acr_otp__dsup_await_downs(waiting, (sys_time_ns() + (timeout_ms * 1000000)))
+    left = acr_otp__dsup_await_downs(waiting, al_wrap((sys_time_ns() + al_wrap((tms * 1000000)))))
+    return al_bool(al_num_eq(al_len(left), 0))
+
+# Kill both live children and unreaped zombies concurrently under one shared deadline.
+# local
+# !caps: (!io !actors)
+def acr_otp__dsup_kill_both[M](ch: dict[str, Pid[M]], zs: dict[str, Pid[M]], timeout_ms: int) -> bool:
+    tms = acr_otp__otp_clamp_ms(timeout_ms)
+    all_pids = acr_otp__dsup_pids_of(map_keys(zs), zs, acr_otp__dsup_pids_of(map_keys(ch), ch, None))
+    waiting = acr_otp__dsup_kill_pids(all_pids, {})
+    left = acr_otp__dsup_await_downs(waiting, al_wrap((sys_time_ns() + al_wrap((tms * 1000000)))))
     return al_bool(al_num_eq(al_len(left), 0))
 
 # Collect (pair id pid) entries from the children map tail-recursively.
@@ -440,32 +478,32 @@ def acr_otp__dsup_loop[M, R](body: Callable[[str], R], st: AcrOtp__DsupState[M])
     zombies = acr_otp__dsupstate_zombies(st)
     __xar_msg = recv()  # recv-match
     match __xar_msg:
-        case AcrOtp__DynSupStartChild(ref, from_, cid):
+        case AcrOtp__DynSupStartChild(ref_2, from_, cid):
             if ((cid in children) or (cid in zombies)):
-                send(from_, AcrOtp__DynSupStarted(ref, None))
+                send(from_, AcrOtp__DynSupStarted(ref_2, None))
                 return acr_otp__dsup_loop(body, st)
             else:
                 cpid = acr_otp__dsup_spawn_child(me, body, cid)
-                send(from_, AcrOtp__DynSupStarted(ref, cpid))
+                send(from_, AcrOtp__DynSupStarted(ref_2, cpid))
                 return acr_otp__dsup_loop(body, acr_otp__dsup_with(st, map_put(children, cid, cpid), zombies))
-        case AcrOtp__DynSupTermChild(ref, from_, cid):
+        case AcrOtp__DynSupTermChild(ref_2, from_, cid):
             if (not (cid in children)):
-                send(from_, AcrOtp__DynSupTermed(ref, None))
+                send(from_, AcrOtp__DynSupTermed(ref_2, None))
                 return acr_otp__dsup_loop(body, st)
             else:
                 cpid = children.get(cid)
                 dead = acr_otp__dsup_kill_all(map_put({}, cid, cpid), 5000)
-                send(from_, AcrOtp__DynSupTermed(ref, dead))
+                send(from_, AcrOtp__DynSupTermed(ref_2, dead))
                 return acr_otp__dsup_loop(body, acr_otp__dsup_with(st, map_del(children, cid), (zombies if al_truthy(dead) else map_put(zombies, cid, cpid))))
-        case AcrOtp__DynSupWhichChildren(ref, from_):
+        case AcrOtp__DynSupWhichChildren(ref_2, from_):
             send(
                 from_,
-                AcrOtp__DynSupChildren(ref, acr_otp__dsup_children_list(map_keys(children), children, None))
+                AcrOtp__DynSupChildren(ref_2, acr_otp__dsup_children_list(map_keys(children), children, None))
             )
             return acr_otp__dsup_loop(body, st)
-        case AcrOtp__DynSupStop(ref, from_):
-            acr_otp__dsup_kill_all(children, 5000)
-            send(from_, AcrOtp__DynSupStopped(ref))
+        case AcrOtp__DynSupStop(ref_2, from_):
+            acr_otp__dsup_kill_both(children, zombies, 5000)
+            send(from_, AcrOtp__DynSupStopped(ref_2))
             return sym("stopped")
         case [_xa_m0, dead_pid, _] if _xa_m0 == sym("down"):
             return acr_otp__dsup_loop(body, (acr_otp__dsup_reap_zombie(st, dead_pid) if al_truthy(pidp(dead_pid)) else st))
@@ -481,11 +519,14 @@ def acr_otp__dsup_loop[M, R](body: Callable[[str], R], st: AcrOtp__DsupState[M])
                 return acr_otp__dsup_loop(body, acr_otp__dsup_with(st, map_del(children, cid), zombies))
             else:
                 now = sys_time_ns()
-                window_ns = (acr_otp__dsupstate_max_seconds(st) * 1000000000)
-                cutoff = (now - window_ns)
-                recent = cons(now, acr_otp__dsup_prune_ts(acr_otp__dsupstate_restart_ts(st), cutoff, None))
+                win_sec = (
+                    lambda s0:
+                        (1 if (s0 < 1) else (1000000000 if (s0 > 1000000000) else s0))
+                )(acr_otp__dsupstate_max_seconds(st))
+                window_ns = al_wrap((win_sec * 1000000000))
+                recent = cons(now, acr_otp__dsup_prune_ts(acr_otp__dsupstate_restart_ts(st), now, window_ns, None))
                 if (al_len(recent) > acr_otp__dsupstate_max_restarts(st)):
-                    acr_otp__dsup_kill_all(map_del(children, cid), 5000)
+                    acr_otp__dsup_kill_both(map_del(children, cid), zombies, 5000)
                     return sym("max-restarts")
                 else:
                     new_pid = acr_otp__dsup_spawn_child(me, body, cid)
@@ -503,10 +544,16 @@ def acr_otp__dsup_loop[M, R](body: Callable[[str], R], st: AcrOtp__DsupState[M])
 # restart-intensity window; each child is linked to the supervisor before its body starts.
 # !caps: (!io !actors !ef)
 def acr_otp__dyn_sup_start[M, R](max_restarts: int, max_seconds: int, child_body: Callable[[str], R]) -> Pid[AcrOtp__DynSupCmd[M]]:
-    return spawn(
-        (lambda : (sup.trap_exit(True), acr_otp__dsup_loop(child_body, acr_otp__make_dsupstate({}, {}, None, max_restarts, max_seconds)))[-1]),
-        None
-    )
+    if (max_restarts < 0):
+        raise RuntimeError(("dyn-sup: max-restarts must be >= 0, got: " + str(max_restarts)))
+    elif (max_seconds < 1):
+        raise RuntimeError(("dyn-sup: max-seconds must be >= 1, got: " + str(max_seconds)))
+    else:
+        wsec = (1000000000 if (max_seconds > 1000000000) else max_seconds)
+        return spawn(
+            (lambda : (sup.trap_exit(True), acr_otp__dsup_loop(child_body, acr_otp__make_dsupstate({}, {}, None, max_restarts, wsec)))[-1]),
+            None
+        )
 
 # Discard dynamic-supervisor replies left over from earlier timed-out calls.
 # local
@@ -527,25 +574,30 @@ def acr_otp__dsup_flush_stale[M]() -> bool:
             case AcrOtp__DynSupStopped(_):
                 return acr_otp__dsup_flush_stale()
 
-# Emit a synchronous dynamic-supervisor RPC: flush stale replies, send msg-ctor, match reply-ctor on ref.
+# Emit a synchronous dynamic-supervisor RPC: fast-fail if dead, flush stale replies, match on fresh ref.
 # macro
 def acr_otp__dsup_rpc(sup_pid, msg_ctor, msg_args, reply_ctor, has_val):
     reply_pat = ([reply_ctor, sym("r2"), sym("val")] if al_truthy(has_val) else [reply_ctor, sym("r2")])
     reply_res = (sym("val") if al_truthy(has_val) else True)
     return [
-        sym("progn"),
-        [sym("dsup-flush-stale")],
+        sym("if"),
+        [sym("not"), [sym("__acr_rt_pid_alive"), sup_pid]],
+        None,
         [
-            sym("let*"),
+            sym("progn"),
+            [sym("dsup-flush-stale")],
             [
-                [[sym("me"), [sym("pid"), [sym("dynsupreply"), sym("m")]]], [sym("self")]],
-                [sym("ref"), [sym("sys-time-ns")]]
-            ],
-            [sym("send"), sup_pid, cons(msg_ctor, cons(sym("ref"), cons(sym("me"), msg_args)))],
-            [
-                sym("recv-match"),
-                [reply_pat, sym(":when"), [sym("fx="), sym("r2"), sym("ref")], reply_res],
-                [[sym(":after"), 10000], None]
+                sym("let*"),
+                [
+                    [[sym("me"), [sym("pid"), [sym("dynsupreply"), sym("m")]]], [sym("self")]],
+                    [sym("ref"), [sym("otp-fresh-ref")]]
+                ],
+                [sym("send"), sup_pid, cons(msg_ctor, cons(sym("ref"), cons(sym("me"), msg_args)))],
+                [
+                    sym("recv-match"),
+                    [reply_pat, sym(":when"), [sym("fx="), sym("r2"), sym("ref")], reply_res],
+                    [[sym(":after"), 10000], None]
+                ]
             ]
         ]
     ]
@@ -677,9 +729,9 @@ def acr_otp__tp_worker_loop[A, R](pool: Pid[AcrOtp__TaskPoolCmd[A, R]], worker_f
     me: Pid[AcrOtp__TpWorkerCmd[A, R]] = self()
     __xar_msg = recv()  # recv-match
     match __xar_msg:
-        case AcrOtp__TpRunTask(ref, caller, arg):
+        case AcrOtp__TpRunTask(ref_2, caller, arg):
             result = worker_fn(arg)
-            send(pool, AcrOtp__TpDone(ref, caller, result, me))
+            send(pool, AcrOtp__TpDone(ref_2, caller, result, me))
             return acr_otp__tp_worker_loop(pool, worker_fn)
         case AcrOtp__TpWorkerStop():
             return sym("stopped")
@@ -733,6 +785,26 @@ def acr_otp__tp_spawn_workers[A, R](pool: Pid[AcrOtp__TaskPoolCmd[A, R]], worker
         return acc
     else:
         return acr_otp__tp_spawn_workers(pool, worker_fn, al_wrap((n - 1)), cons(acr_otp__tp_spawn_worker(pool, worker_fn), acc))
+
+# Keep only non-expired pending tasks in FIFO order, counting how many survive.
+# local
+def acr_otp__tp_filter_live[A, R](xs: list[AcrOtp__TpPending[A, R]], now: int, acc: list[AcrOtp__TpPending[A, R]], n: int) -> tuple[list[AcrOtp__TpPending[A, R]], int]:
+    if (xs is None):
+        return cons(reverse(acc), n)
+    else:
+        task = head(xs)
+        dl = acr_otp__tppending_deadline(task)
+        if ((dl > 0) and (now > dl)):
+            return acr_otp__tp_filter_live(tail(xs), now, acc, n)
+        else:
+            return acr_otp__tp_filter_live(tail(xs), now, cons(task, acc), al_wrap((n + 1)))
+
+# Purge expired entries from both pending lists before enforcing max-pend so dead tasks cannot cause TpFull.
+# local
+def acr_otp__tp_purge_expired[A, R](st: AcrOtp__TpState[A, R], now: int) -> AcrOtp__TpState[A, R]:
+    all = append(acr_otp__tpstate_front(st), reverse(acr_otp__tpstate_back(st)))
+    kept = acr_otp__tp_filter_live(all, now, None, 0)
+    return acr_otp__upd_tpstate(st, _front(head(kept)), _back(None), _npend(tail(kept)))
 
 # Pop the next pending task whose caller has not given up, dropping expired ones; returns
 # (pair task-or-nil state).
@@ -804,21 +876,30 @@ def acr_otp__tp_pool_loop[A, R](pool_self: Pid[AcrOtp__TaskPoolCmd[A, R]], worke
     busy = acr_otp__tpstate_busy(st)
     __xar_msg = recv()  # recv-match
     match __xar_msg:
-        case AcrOtp__TpSubmit(ref, caller, arg, dl):
-            if (not (idle is None)):
-                w = head(idle)
-                send(w, AcrOtp__TpRunTask(ref, caller, arg))
-                return acr_otp__tp_pool_loop(pool_self, worker_fn, acr_otp__upd_tpstate(st, _idle(tail(idle)), _busy(map_put(busy, w, acr_otp__make_tpinflight(ref, caller)))))
-            elif (acr_otp__tpstate_npend(st) >= acr_otp__tpstate_max_pend(st)):
-                send(caller, AcrOtp__TpFull(ref))
+        case AcrOtp__TpSubmit(ref_2, caller, arg, dl):
+            now = sys_time_ns()
+            if ((dl > 0) and (now > dl)):
                 return acr_otp__tp_pool_loop(pool_self, worker_fn, st)
+            elif (not (idle is None)):
+                w = head(idle)
+                send(w, AcrOtp__TpRunTask(ref_2, caller, arg))
+                return acr_otp__tp_pool_loop(pool_self, worker_fn, acr_otp__upd_tpstate(st, _idle(tail(idle)), _busy(map_put(busy, w, acr_otp__make_tpinflight(ref_2, caller)))))
             else:
-                return acr_otp__tp_pool_loop(pool_self, worker_fn, acr_otp__upd_tpstate(st, _back(cons(acr_otp__make_tppending(ref, caller, arg, dl), acr_otp__tpstate_back(st))), _npend(al_wrap((acr_otp__tpstate_npend(st) + 1)))))
-        case AcrOtp__TpDone(ref, caller, result, worker_pid):
+                st1 = (
+                    acr_otp__tp_purge_expired(st, now)
+                    if (acr_otp__tpstate_npend(st) >= acr_otp__tpstate_max_pend(st))
+                    else st
+                )
+                if (acr_otp__tpstate_npend(st1) >= acr_otp__tpstate_max_pend(st1)):
+                    send(caller, AcrOtp__TpFull(ref_2))
+                    return acr_otp__tp_pool_loop(pool_self, worker_fn, st1)
+                else:
+                    return acr_otp__tp_pool_loop(pool_self, worker_fn, acr_otp__upd_tpstate(st1, _back(cons(acr_otp__make_tppending(ref_2, caller, arg, dl), acr_otp__tpstate_back(st1))), _npend(al_wrap((acr_otp__tpstate_npend(st1) + 1)))))
+        case AcrOtp__TpDone(ref_2, caller, result, worker_pid):
             if ((worker_pid in busy) and
-                al_num_eq(acr_otp__tpinflight_ref(busy.get(worker_pid)), ref) and
+                al_num_eq(acr_otp__tpinflight_ref(busy.get(worker_pid)), ref_2) and
                 al_equal(acr_otp__tpinflight_caller(busy.get(worker_pid)), caller)):
-                send(caller, AcrOtp__TpResult(ref, result))
+                send(caller, AcrOtp__TpResult(ref_2, result))
                 return acr_otp__tp_pool_loop(pool_self, worker_fn, acr_otp__tp_assign(acr_otp__upd_tpstate(st, _busy(map_del(busy, worker_pid))), worker_pid))
             else:
                 return acr_otp__tp_pool_loop(pool_self, worker_fn, st)
@@ -886,16 +967,62 @@ def acr_otp__tp_flush_stale[R]() -> bool:
             case AcrOtp__TpFull(_):
                 return acr_otp__tp_flush_stale()
 
-# Submit a serializable argument and block until result, worker crash, full queue, or timeout
+# Wait in a task-pool submit proxy for the pool reply, pool exit (link/monitor), or timeout.
+# local
+# !caps: (!io !actors)
+def acr_otp__tp_proxy_wait[A, R](pool: Pid[AcrOtp__TaskPoolCmd[A, R]], ref: int, mref: int, timeout_ms: int) -> AcrOtp__TaskPoolReply[R]:
+    return acr_otp__recv_match_opt(timeout_ms, timeout_ms, AcrOtp__TpError(ref), (AcrOtp__TpResult(r2, result))(_when, al_bool(al_num_eq(r2, ref)), AcrOtp__TpResult(ref, result)), AcrOtp__TpError(r2)(_when, al_bool(al_num_eq(r2, ref)), AcrOtp__TpError(ref)), AcrOtp__TpFull(r2)(_when, al_bool(al_num_eq(r2, ref)), AcrOtp__TpFull(ref)), [sym("exit"), p, _](_when, al_equal(p, pool), AcrOtp__TpError(ref)), [sym(":down"), mr, _, _](_when, (al_bool((mref > 0)) and al_equal(mr, mref)), AcrOtp__TpError(ref)))
+
+# One-shot submit proxy: watches pool via a removable link (or remote monitor) so a dead or
+# crashing pool fast-fails even with timeout-ms < 0 without leaking monitors on the pool.
+# local
+# !caps: (!io !actors)
+def acr_otp__tp_submit_proxy[A, R](pool: Pid[AcrOtp__TaskPoolCmd[A, R]], arg: A, ref: int, dl: int, caller: Pid[AcrOtp__TaskPoolReply[R]], timeout_ms: int) -> str:
+    sup.trap_exit(True)
+    sup.link(pool)
+    me: Pid[AcrOtp__TaskPoolReply[R]] = self()
+    mref = (
+        lambda __xar_msg:
+            (
+                0
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda p, why: (lambda m: (al_wrap((m + 0)) if numberp(m) else -1))(monitor(pool)))(head(tail(__xar_m)), head(tail(tail(__xar_m))))
+                            if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("exit")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda p, why: (al_equal(p, pool) and al_eq(why, sym("noproc"))))(head(tail(__xar_m)), head(tail(tail(__xar_m)))))
+                            else None
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(0))
+    if (mref < 0):
+        send(caller, AcrOtp__TpError(ref))
+        return sym("noproc")
+    else:
+        send(pool, AcrOtp__TpSubmit(ref, me, arg, dl))
+        rep = acr_otp__tp_proxy_wait(pool, ref, mref, timeout_ms)
+        if (mref > 0):
+            acr_otp__otp_demonitor(mref)
+        else:
+            sup.unlink(pool)
+        send(caller, rep)
+        return sym("done")
+
+# Submit a serializable argument and block until result, worker/pool crash, full queue, or timeout
 # (nil for all failures); a task still queued at its deadline is dropped unexecuted.
 # !caps: (!io !actors)
 def acr_otp__task_pool_submit[A, R](pool: Pid[AcrOtp__TaskPoolCmd[A, R]], arg: A, timeout_ms: int) -> R | None:
-    acr_otp__tp_flush_stale()
-    me: Pid[AcrOtp__TaskPoolReply[R]] = self()
-    ref = sys_time_ns()
-    dl = (0 if (timeout_ms < 0) else al_wrap((ref + al_wrap((timeout_ms * 1000000)))))
-    send(pool, AcrOtp__TpSubmit(ref, me, arg, dl))
-    return acr_otp__recv_match_opt(timeout_ms, timeout_ms, None, (AcrOtp__TpResult(r2, result))(_when, al_bool(al_num_eq(r2, ref)), result), AcrOtp__TpError(r2)(_when, al_bool(al_num_eq(r2, ref)), None), AcrOtp__TpFull(r2)(_when, al_bool(al_num_eq(r2, ref)), None))
+    if (not al_truthy(acr_otp____acr_rt_pid_alive(pool))):
+        return None
+    else:
+        acr_otp__tp_flush_stale()
+        me: Pid[AcrOtp__TaskPoolReply[R]] = self()
+        ref_2 = acr_otp__otp_fresh_ref()
+        tms = (-1 if (timeout_ms < 0) else acr_otp__otp_clamp_ms(timeout_ms))
+        dl = (0 if (tms < 0) else al_wrap((sys_time_ns() + al_wrap((tms * 1000000)))))
+        _p_2 = spawn((lambda : acr_otp__tp_submit_proxy(pool, arg, ref_2, dl, me, tms)), None)
+        return acr_otp__recv_match_opt(tms, al_wrap((tms + 2000)), None, (AcrOtp__TpResult(r2, result))(_when, al_bool(al_num_eq(r2, ref_2)), result), AcrOtp__TpError(r2)(_when, al_bool(al_num_eq(r2, ref_2)), None), AcrOtp__TpFull(r2)(_when, al_bool(al_num_eq(r2, ref_2)), None))
 
 # Stop the task pool: queued and in-flight callers get TpError, then all workers stop.
 # !caps: !actors
@@ -1081,8 +1208,8 @@ def acr_otp__ps_loop[Q](topics: dict[str, dict[Pid[AcrOtp__PubSubSubMsg[Q]], boo
                 return acr_otp__ps_loop(acr_otp__ps_evict_from_all(topics, map_keys(topics), dead_pid), map_del(monitored, dead_pid))
             else:
                 return acr_otp__ps_loop(topics, monitored)
-        case AcrOtp__PsStop(ref, from_):
-            acr_otp__ps_ack_stop(from_, AcrOtp__PubSubStopped(ref), 50)
+        case AcrOtp__PsStop(ref_2, from_):
+            acr_otp__ps_ack_stop(from_, AcrOtp__PubSubStopped(ref_2), 50)
             return sym("stopped")
         case _:
             return acr_otp__ps_loop(topics, monitored)
@@ -1108,18 +1235,35 @@ def acr_otp__pubsub_unsubscribe[Q](ps: Pid[AcrOtp__PubSubCmd[Q]], topic: str, su
 def acr_otp__pubsub_publish[Q](ps: Pid[AcrOtp__PubSubCmd[Q]], topic: str, msg: Q) -> bool:
     return send(ps, AcrOtp__PsPublish(topic, msg))
 
-# Request broker shutdown and wait for its acknowledgment, preserving unrelated caller messages.
-# !caps: (!io !actors)
-def acr_otp__pubsub_stop[Q](ps: Pid[AcrOtp__PubSubCmd[Q]]) -> bool:
-    me: Pid[AcrOtp__PubSubReply] = self()
-    ref = sys_time_ns()
-    send(ps, AcrOtp__PsStop(ref, me))
-    __xar_msg = recv_timeout(5000)  # recv-match
+# Discard pub-sub stop replies left over from earlier timed-out calls.
+# local
+# !caps: !actors
+def acr_otp__ps_flush_stale() -> bool:
+    __xar_msg = recv_timeout(0)  # recv-match
     if __xar_msg is None:
-        return None
+        return True
     else:
         __xar_m = __xar_msg[1]
         match __xar_m:
-            case AcrOtp__PubSubStopped(r2) if al_num_eq(r2, ref):
-                return True
+            case AcrOtp__PubSubStopped(_):
+                return acr_otp__ps_flush_stale()
+
+# Request broker shutdown and wait for its acknowledgment, preserving unrelated caller messages.
+# !caps: (!io !actors)
+def acr_otp__pubsub_stop[Q](ps: Pid[AcrOtp__PubSubCmd[Q]]) -> bool:
+    if (not al_truthy(acr_otp____acr_rt_pid_alive(ps))):
+        return None
+    else:
+        acr_otp__ps_flush_stale()
+        me: Pid[AcrOtp__PubSubReply] = self()
+        ref_2 = acr_otp__otp_fresh_ref()
+        send(ps, AcrOtp__PsStop(ref_2, me))
+        __xar_msg = recv_timeout(5000)  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrOtp__PubSubStopped(r2) if al_num_eq(r2, ref_2):
+                    return True
 

@@ -300,8 +300,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -367,6 +366,13 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename T> inline double al_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
+  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
+  else { (void)x; return 0.0; }
+}
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string>) return x;
@@ -404,10 +410,25 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
 template <typename C> inline auto al_vec_from_list(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<D, std::string>) return xs;
   else { (void)xs; return std::vector<AlVal>{}; }
+}
+inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }
+inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
 }
 template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
@@ -417,7 +438,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -530,8 +556,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xav_amir_blk_arg_plain(XaiInstVec imap, std::vector<AlVal> ins, int64_t op, int64_t idx, int64_t end, XaiStrIntMap l2b, bool is_jtbl, bool trap_succ, bool entry_p, int64_t ngc, int64_t used, int64_t defd, std::vector<AlVal> callees, int64_t avail);
 [[nodiscard]] bool xav_amir_has_blk_p(XaiIntList succs, int64_t k);
 [[nodiscard]] bool xav_amir_succs_after_p(XaiIntList succs, int64_t b);
-[[nodiscard]] std::tuple<AlVal, AlVal> xav_amir_fn_liveness_pass(int64_t b, std::unordered_map<int64_t, AlVal> bsum, XaiStrIntMap masks, XaiIntIntMap lin, bool chg);
-[[nodiscard]] int64_t xav_amir_fn_liveness_fix(int64_t nb, std::unordered_map<int64_t, AlVal> bsum, XaiStrIntMap masks, XaiIntIntMap lin, int64_t steps);
+[[nodiscard]] std::vector<int64_t> xav_amir_fn_liveness_pass(int64_t b, int64_t nb, std::vector<AlVal> bsum, XaiStrIntMap masks, std::vector<int64_t> lin);
+[[nodiscard]] int64_t xav_amir_fn_liveness_fix(int64_t nb, std::vector<AlVal> bsum, XaiStrIntMap masks, std::vector<int64_t> lin, int64_t steps);
 [[nodiscard]] std::vector<AlVal> xav_amir_cs_tgts(std::vector<AlVal> cs, auto acc);
 [[nodiscard]] AlMap xav_env_rev_tgts(std::vector<AlVal> ts, auto fn, XaiStrSet nset, AlMap rev);
 [[nodiscard]] std::tuple<XaiStrSet, std::vector<AlVal>> xav_env_ground_tgts(std::vector<AlVal> ts, XaiStrSet g, std::vector<AlVal> wl);
@@ -2343,13 +2369,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Summarize every block `b` in `[b, nb)` of one MIR function into `(vec use-mask def-mask succs callees)`; a block
-/// whose successors cannot be resolved reads every GPR (53199): unreachable it adds nothing, reachable the verifier
-/// rejects its function anyway. Returns (values t acc acyclic cl), `acyclic` when every successor follows its block
-/// (one backward pass then reaches the liveness fixed point) and `cl` every user callee target, `fn-name` included,
-/// which also stands for a jump back to the function's own entry block 0 (re-entering its entry environment).
+/// Summarize every block `b` in `[b, nb)` of one MIR function into `!vec` slot `b` = `(vec use-mask def-mask succs callees)`.
 // local
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xav_amir_fn_arg_blks(int64_t b, int64_t nb, XaiBlkVec bmap, XaiInstVec imap, std::vector<AlVal> llist, XaiStrIntMap l2b, std::string fn_name, int64_t ngc, bool has_jtbl, XaiJtblMap jtbl_map, std::unordered_map<int64_t, AlVal> acc, bool acyc, std::vector<AlVal> cl) {
+// !unique: acc: (!vec any)
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xav_amir_fn_arg_blks(int64_t b, int64_t nb, XaiBlkVec bmap, XaiInstVec imap, std::vector<AlVal> llist, XaiStrIntMap l2b, std::string fn_name, int64_t ngc, bool has_jtbl, XaiJtblMap jtbl_map, std::vector<AlVal> acc, bool acyc, std::vector<AlVal> cl) {
   if (b >= nb) {
     return std::make_tuple(true, acc, acyc, cl);
   } else {
@@ -2449,29 +2472,37 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Live-on-entry mask of block 0 under the current callee masks: one backward pass for an acyclic CFG, else the
-/// iterated fixed point (xav-amir-fn-liveness-fix).
+/// Live-on-entry mask of block 0 under the current callee masks using a flat `!i64-vec` (slot `nb` = changed flag).
 // local
-[[nodiscard]] int64_t xav_amir_fn_live_in(int64_t nb, std::unordered_map<int64_t, AlVal> bsum, XaiStrIntMap masks, bool acyc) {
-  if (acyc) {
-    const auto [lin2, _chg] = xav_amir_fn_liveness_pass(al_fx_sub(nb, int64_t{1}), bsum, masks, AlMap{}, false);
-    return al_narrow<int64_t>(al_map_get_or(lin2, int64_t{0}, int64_t{0}));
+[[nodiscard]] int64_t xav_amir_fn_live_in(int64_t nb, std::vector<AlVal> bsum, XaiStrIntMap masks, bool acyc) {
+  if (nb <= int64_t{0}) {
+    return int64_t{0};
+  } else if (acyc) {
+    return al_at_c<0>(xav_amir_fn_liveness_pass(
+      al_fx_sub(nb, int64_t{1}),
+      nb,
+      bsum,
+      masks,
+      al_i64_vec_make(al_fx_add(nb, int64_t{1}), int64_t{0})
+    ));
   } else {
-    return xav_amir_fn_liveness_fix(nb, bsum, masks, AlMap{}, al_fx_add(int64_t{24}, nb));
+    return xav_amir_fn_liveness_fix(
+      nb,
+      bsum,
+      masks,
+      al_i64_vec_make(al_fx_add(nb, int64_t{1}), int64_t{0}),
+      al_fx_add(int64_t{24}, nb)
+    );
   }
 }
 
-/// Union the live-in masks `lin` of successor blocks `succs`.
+/// Union the live-in masks `lin` (borrowed `&i64-vec`) of successor blocks `succs`.
 // local
-[[nodiscard]] int64_t xav_amir_succ_live_or(XaiIntList succs, XaiIntIntMap lin, int64_t acc) {
+[[nodiscard]] int64_t xav_amir_succ_live_or(XaiIntList succs, const std::vector<int64_t>& lin, int64_t acc) {
   if (al_is_null(succs)) {
     return acc;
   } else {
-    return xav_amir_succ_live_or(
-      al_tail(succs),
-      lin,
-      (acc | al_map_get_or(lin, al_head(succs), int64_t{0}))
-    );
+    return xav_amir_succ_live_or(al_tail(succs), lin, (acc | al_vec_ref(lin, al_head(succs))));
   }
 }
 
@@ -2490,52 +2521,60 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// One backward liveness pass over blocks `b` down to 0: (values lin changed).
+/// One in-place backward liveness pass over blocks `b` down to 0 on `!i64-vec` `lin` (sets `lin[nb] = 1` on change).
 // local
-[[nodiscard]] std::tuple<AlVal, AlVal> xav_amir_fn_liveness_pass(int64_t b, std::unordered_map<int64_t, AlVal> bsum, XaiStrIntMap masks, XaiIntIntMap lin, bool chg) {
+// !unique: lin: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xav_amir_fn_liveness_pass(int64_t b, int64_t nb, std::vector<AlVal> bsum, XaiStrIntMap masks, std::vector<int64_t> lin) {
   if (b < int64_t{0}) {
-    return std::make_tuple(lin, chg);
+    return lin;
   } else {
-    const auto v = al_get(bsum, b);
+    const auto v = al_at(bsum, b);
     const auto cs = al_at_c<3>(v);
     const auto u = al_if(al_is_null(cs), [&]() { return al_at_c<0>(v); }, [&]() { return xav_amir_arg_edges_or(cs, masks, al_at_c<0>(v)); });
     const auto nv = (u | (xav_amir_succ_live_or(al_at_c<2>(v), lin, int64_t{0}) & (int64_t{53199} & (al_at_c<1>(v) ^ int64_t{65535}))));
-    const auto ov = al_map_get_or(lin, b, int64_t{0});
+    const auto ov = al_vec_ref(lin, b);
     if (nv == ov) {
-      return xav_amir_fn_liveness_pass(al_fx_sub(b, int64_t{1}), bsum, masks, lin, chg);
+      return xav_amir_fn_liveness_pass(al_fx_sub(b, int64_t{1}), nb, bsum, masks, lin);
     } else {
       return xav_amir_fn_liveness_pass(
         al_fx_sub(b, int64_t{1}),
+        nb,
         bsum,
         masks,
-        al_put(lin, b, nv),
-        true
+        al_vec_set(al_vec_set(lin, b, nv), nb, int64_t{1})
       );
     }
   }
 }
 
-/// Iterate intra-procedural liveness to its fixed point and return block 0's live-in mask (53199 if not converged).
+/// Iterate intra-procedural liveness to its fixed point in place on `!i64-vec` and return block 0's live-in mask.
 // local
-[[nodiscard]] int64_t xav_amir_fn_liveness_fix(int64_t nb, std::unordered_map<int64_t, AlVal> bsum, XaiStrIntMap masks, XaiIntIntMap lin, int64_t steps) {
+// !unique: lin: !i64-vec
+[[nodiscard]] int64_t xav_amir_fn_liveness_fix(int64_t nb, std::vector<AlVal> bsum, XaiStrIntMap masks, std::vector<int64_t> lin, int64_t steps) {
   if (steps <= int64_t{0}) {
     return int64_t{53199};
   } else {
-    const auto [lin2, chg] = xav_amir_fn_liveness_pass(al_fx_sub(nb, int64_t{1}), bsum, masks, lin, false);
-    if (al_truthy(chg)) {
+    const std::vector<int64_t> lin2 = xav_amir_fn_liveness_pass(
+      al_fx_sub(nb, int64_t{1}),
+      nb,
+      bsum,
+      masks,
+      al_vec_set(lin, nb, int64_t{0})
+    ); // !unique
+    if (al_vec_ref(lin2, nb) == int64_t{1}) {
       return xav_amir_fn_liveness_fix(nb, bsum, masks, lin2, al_fx_sub(steps, int64_t{1}));
     } else {
-      return al_narrow<int64_t>(al_map_get_or(lin2, int64_t{0}, int64_t{0}));
+      return al_at_c<0>(lin2);
     }
   }
 }
 
 /// True when some block in `[b, nb)` has a user callee.
 // local
-[[nodiscard]] bool xav_amir_fn_has_callees_p(int64_t b, int64_t nb, std::unordered_map<int64_t, AlVal> bsum) {
+[[nodiscard]] bool xav_amir_fn_has_callees_p(int64_t b, int64_t nb, std::vector<AlVal> bsum) {
   if (b >= nb) {
     return false;
-  } else if (!(al_is_null(al_at_c<3>(al_get(bsum, b))))) {
+  } else if (!(al_is_null(al_at_c<3>(al_at(bsum, b))))) {
     return true;
   } else {
     return xav_amir_fn_has_callees_p(al_fx_add(b, int64_t{1}), nb, bsum);
@@ -2652,7 +2691,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_nth(int64_t{1}, fe),
     al_truthy(has_jtbl),
     jmap,
-    {},
+    al_vec_make(nb, nullptr),
     true,
     {}
   );
