@@ -663,10 +663,11 @@ pub mod acr_grpc {
         pub buf_bytes: i64,
         pub watchers: HashMap<Pid<GsWatchMsg>, i64>,
         pub idle: Vec<Pid<GsWatchMsg>>,
+        pub flood: gc::Gsflood,
     }
 
-    pub fn make_gsconn(tr: h2::H2transport, dec: h2::Hpackctx, enc: h2::Hpackctx, streams: HashMap<i64, GsStream>, last_sid: i64, cont_sid: i64, cont_chunks: Vec<String>, cont_es: bool, conn_recv_win: i64, conn_unacked: i64, conn_send_win: i64, peer_init_win: i64, peer_max_frame: i64, got_settings: bool, goaway_in: bool, wbuf: Vec<String>, wbytes: i64, routes_dispatch: GsDisp, routes_paths: HashMap<String, i64>, opts: GrpcServerOpts, peer_cert: String, preface_until: i64, cont_at: i64, progress_at: i64, activity: i64, rx_progress: i64, buf_bytes: i64, watchers: HashMap<Pid<GsWatchMsg>, i64>, idle: Vec<Pid<GsWatchMsg>>) -> GsConn {
-        GsConn { tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, wbytes, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, buf_bytes, watchers, idle }
+    pub fn make_gsconn(tr: h2::H2transport, dec: h2::Hpackctx, enc: h2::Hpackctx, streams: HashMap<i64, GsStream>, last_sid: i64, cont_sid: i64, cont_chunks: Vec<String>, cont_es: bool, conn_recv_win: i64, conn_unacked: i64, conn_send_win: i64, peer_init_win: i64, peer_max_frame: i64, got_settings: bool, goaway_in: bool, wbuf: Vec<String>, wbytes: i64, routes_dispatch: GsDisp, routes_paths: HashMap<String, i64>, opts: GrpcServerOpts, peer_cert: String, preface_until: i64, cont_at: i64, progress_at: i64, activity: i64, rx_progress: i64, buf_bytes: i64, watchers: HashMap<Pid<GsWatchMsg>, i64>, idle: Vec<Pid<GsWatchMsg>>, flood: gc::Gsflood) -> GsConn {
+        GsConn { tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, wbytes, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, buf_bytes, watchers, idle, flood }
     }
 
     /// Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
@@ -2176,7 +2177,7 @@ pub mod acr_grpc {
             } else if (sid <= gsconn_last_sid(st1)) {
                 gs_push(st1, h2::acr_h2_frame_rst_stream(sid, 5))
             } else {
-                let st2 = gsconn_with_last_sid(st1, sid);
+                let st2 = gsconn_with_flood(gsconn_with_last_sid(st1, sid), gc::gs_flood_open(gsconn_flood(st1)));
                 if al_truthy(&(gsconn_goaway_in(st2))) {
                     gs_push(st2, h2::acr_h2_frame_rst_stream(sid, 7))
                 } else if ((gsconn_streams(st2).len() >= grpcserveropts_max_streams(gsconn_opts(st2))) ||
@@ -2525,30 +2526,48 @@ pub mod acr_grpc {
             if ((!gsconn_streams(st).contains_key(sid)) && al_truthy(&(gs_idle_sid_p(st, sid)))) {
                 gs_fatal(st, 1, "RST_STREAM on idle stream")
             } else {
-                gs_drop(st, sid)
+                let fl = gc::gs_flood_reset(gsconn_flood(st));
+                if fl.is_none() {
+                    gs_fatal(st, 11, "rapid reset flood")
+                } else {
+                    gs_drop(gsconn_with_flood(st, fl), sid)
+                }
             }
         } else if (ftype == 4) {
             if (!((flags & 1) == 0)) {
                 st
             } else {
-                let r = gs_settings_loop(if al_truthy(&(gsconn_got_settings(st))) {
-                    st
+                let fl = gc::gs_flood_ctl(gsconn_flood(st));
+                if fl.is_none() {
+                    gs_fatal(st, 11, "control frame flood")
                 } else {
-                    gs_bump(gsconn_with_got_settings(st, true))
-                }, payload, 0);
-                if (gsset_err(r) == 0) {
-                    gs_drain(gs_push(gsset_st(r), h2::acr_h2_frame_settings_ack()))
-                } else {
-                    gs_fatal(st, gsset_err(r), "invalid SETTINGS")
+                    let r = gs_settings_loop(gsconn_with_flood(
+                        if al_truthy(&(gsconn_got_settings(st))) {
+                            st
+                        } else {
+                            gs_bump(gsconn_with_got_settings(st, true))
+                        },
+                        fl
+                    ), payload, 0);
+                    if (gsset_err(r) == 0) {
+                        gs_drain(gs_push(gsset_st(r), h2::acr_h2_frame_settings_ack()))
+                    } else {
+                        gs_fatal(st, gsset_err(r), "invalid SETTINGS")
+                    }
                 }
             }
         } else if (ftype == 5) {
             gs_fatal(st, 1, "PUSH_PROMISE from client")
         } else if (ftype == 6) {
-            if ((flags & 1) == 0) {
-                gs_push(st, h2::acr_h2_frame_ping(payload, true))
-            } else {
+            if (!((flags & 1) == 0)) {
                 st
+            } else {
+                let fl = gc::gs_flood_ctl(gsconn_flood(st));
+                if fl.is_none() {
+                    gs_fatal(st, 11, "control frame flood")
+                } else {
+                    gs_push(gsconn_with_flood(st, fl), h2::acr_h2_frame_ping(payload, true))
+                }
             }
         } else if (ftype == 7) {
             gsconn_with_goaway_in(st, true)
@@ -2955,7 +2974,8 @@ pub mod acr_grpc {
             0,
             0,
             HashMap::new(),
-            None
+            None,
+            gc::gs_flood_new()
         );
         monitor(reader);
         gs_loop(st, reader, 0, 0)

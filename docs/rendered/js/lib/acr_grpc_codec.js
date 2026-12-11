@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 65 fns, 1 structs | 0 effectful]
+// [Alien pure view (js) | 76 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -66,7 +66,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_grpc_codec
 
-// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
+// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
 // import acr_h2 as h2
 
@@ -637,6 +637,50 @@ class AcrGrpcCodec__GsReqHdrs {
   }
 }
 
+/** Per-connection HTTP/2 control-frame and rapid-reset flood counters (CVE-2019-9512/9515, CVE-2023-44487). */
+class AcrGrpcCodec__GsFlood {
+  constructor(ctlFrames, opened, resets) {
+    this.ctlFrames = ctlFrames;
+    this.opened = opened;
+    this.resets = resets;
+    Object.freeze(this);
+  }
+}
+
+/** Construct zeroed flood counters for a fresh gRPC HTTP/2 connection. */
+/** @returns {AcrGrpcCodec__GsFlood} */
+function acr_grpc_codec__gsFloodNew() {
+  return acr_grpc_codec__makeGsflood(0n, 0n, 0n);
+}
+
+/** Count one non-ACK PING or SETTINGS control frame; returns nil once the 1024-frame flood cap is exceeded. */
+/** @param {AcrGrpcCodec__GsFlood} fl @returns {(AcrGrpcCodec__GsFlood | null)} */
+function acr_grpc_codec__gsFloodCtl(fl) {
+  const n = al_wrap((acr_grpc_codec__gsfloodCtlFrames(fl) + 1n));
+  if ((n > 1024n)) {
+    return null;
+  } else {
+    return acr_grpc_codec__gsfloodWithCtlFrames(fl, n);
+  }
+}
+
+/** Count one newly opened peer stream for rapid-reset ratio accounting. */
+/** @param {AcrGrpcCodec__GsFlood} fl @returns {AcrGrpcCodec__GsFlood} */
+function acr_grpc_codec__gsFloodOpen(fl) {
+  return acr_grpc_codec__gsfloodWithOpened(fl, al_wrap((acr_grpc_codec__gsfloodOpened(fl) + 1n)));
+}
+
+/** Count one peer RST_STREAM; returns nil once resets exceed opened/2 + 100 (CVE-2023-44487 rapid-reset cap). */
+/** @param {AcrGrpcCodec__GsFlood} fl @returns {(AcrGrpcCodec__GsFlood | null)} */
+function acr_grpc_codec__gsFloodReset(fl) {
+  const nr = al_wrap((acr_grpc_codec__gsfloodResets(fl) + 1n));
+  if ((nr > al_wrap(((acr_grpc_codec__gsfloodOpened(fl) >> 1n) + 100n)))) {
+    return null;
+  } else {
+    return acr_grpc_codec__gsfloodWithResets(fl, nr);
+  }
+}
+
 /** Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2). */
 // local
 /** @param {string} k @returns {boolean} */
@@ -653,7 +697,7 @@ function acr_grpc_codec__connSpecificP(k) {
   );
 }
 
-/** True when a header value holds no NUL, CR or LF byte. */
+/** True when a header value holds only RFC 9110 field-content bytes (HTAB, SP, VCHAR, obs-text; no CTL/DEL). */
 // local
 /** @param {string} v @param {bigint} i @param {bigint} n @returns {boolean} */
 function acr_grpc_codec__hvOkLoop(v, i, n) {
@@ -661,7 +705,7 @@ function acr_grpc_codec__hvOkLoop(v, i, n) {
     return true;
   } else if (al_truthy((() => {
     const c = al_at(v, i);
-    return (al_bool((c === 0n)) || (al_bool((c === 10n)) || al_bool((c === 13n))));
+    return ((al_bool((c < 32n)) && al_bool((!(c === 9n)))) || al_bool((c === 127n)));
   })())) {
     return null;
   } else {
@@ -676,10 +720,7 @@ function acr_grpc_codec__wsByteP(c) {
   return (al_bool((c === 32n)) || al_bool((c === 9n)));
 }
 
-/**
- * RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
- * SP or HTAB.
- */
+/** RFC 9113 Section 8.2.1 field value check: valid field-content bytes only and no leading or trailing SP/HTAB. */
 // local
 /** @param {string} v @returns {boolean} */
 function acr_grpc_codec__hvOk(v) {
@@ -695,23 +736,168 @@ function acr_grpc_codec__hvOk(v) {
   );
 }
 
-/** True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte. */
+/** True for a lowercase RFC 9110 tchar byte (RFC 9113 Section 8.2.1 regular field-name alphabet). */
+// local
+/** @param {bigint} c @returns {boolean} */
+function acr_grpc_codec__hnTcharLowerP(c) {
+  return (
+    (al_bool((c >= 97n)) && al_bool((c <= 122n))) ||
+    (
+      (al_bool((c >= 48n)) && al_bool((c <= 57n))) ||
+      (
+        al_bool((c === 45n)) ||
+        (
+          al_bool((c === 95n)) ||
+          (
+            al_bool((c === 46n)) ||
+            (
+              al_bool((c === 33n)) ||
+              (
+                al_bool((c === 35n)) ||
+                (
+                  al_bool((c === 36n)) ||
+                  (
+                    al_bool((c === 37n)) ||
+                    (
+                      al_bool((c === 38n)) ||
+                      (
+                        al_bool((c === 39n)) ||
+                        (
+                          al_bool((c === 42n)) ||
+                          (
+                            al_bool((c === 43n)) ||
+                            (
+                              al_bool((c === 94n)) ||
+                              (al_bool((c === 96n)) || (al_bool((c === 124n)) || al_bool((c === 126n))))
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when a header name consists strictly of lowercase RFC 9110 tchar bytes. */
 // local
 /** @param {string} k @param {bigint} i @param {bigint} n @returns {boolean} */
 function acr_grpc_codec__hnOkLoop(k, i, n) {
   if ((i >= n)) {
     return true;
+  } else if (al_truthy(acr_grpc_codec__hnTcharLowerP(al_at(k, i)))) {
+    return acr_grpc_codec__hnOkLoop(k, al_wrap((i + 1n)), n);
+  } else {
+    return null;
+  }
+}
+
+/** True for a non-empty RFC 9110 token (tchar including A-Z, for :method). */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
+function acr_grpc_codec__pseudoTokenLoop(s, i, n) {
+  if ((i >= n)) {
+    return al_bool((n > 0n));
   } else if (al_truthy((() => {
-    const c = al_at(k, i);
-    return (
-      al_bool((c <= 32n)) ||
-      (al_bool((c >= 127n)) || ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || al_bool((c === 58n))))
+    const c = al_at(s, i);
+    return (((c >= 65n) && (c <= 90n)) ? true : acr_grpc_codec__hnTcharLowerP(c));
+  })())) {
+    return acr_grpc_codec__pseudoTokenLoop(s, al_wrap((i + 1n)), n);
+  } else {
+    return null;
+  }
+}
+
+/** True for an ASCII letter (A-Z or a-z). */
+// local
+/** @param {bigint} c @returns {boolean} */
+function acr_grpc_codec__asciiAlphaP(c) {
+  return ((al_bool((c >= 65n)) && al_bool((c <= 90n))) || (al_bool((c >= 97n)) && al_bool((c <= 122n))));
+}
+
+/** True for an RFC 3986 Section 3.1 scheme tail: *(ALPHA / DIGIT / "+" / "-" / "."). */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
+function acr_grpc_codec__pseudoSchemeLoop(s, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy((() => {
+    const c = al_at(s, i);
+    return al_or(
+      acr_grpc_codec__asciiAlphaP(c),
+      () => (
+        (al_bool((c >= 48n)) && al_bool((c <= 57n))) ||
+        (al_bool((c === 43n)) || (al_bool((c === 45n)) || al_bool((c === 46n))))
+      )
     );
   })())) {
-    return null;
+    return acr_grpc_codec__pseudoSchemeLoop(s, al_wrap((i + 1n)), n);
   } else {
-    return acr_grpc_codec__hnOkLoop(k, al_wrap((i + 1n)), n);
+    return null;
   }
+}
+
+/** True for a valid RFC 3986 :scheme pseudo-header. */
+// local
+/** @param {string} s @returns {boolean} */
+function acr_grpc_codec__pseudoSchemeOk(s) {
+  return (
+    (al_len(s) > 0n)
+      ? (
+        al_truthy(acr_grpc_codec__asciiAlphaP(al_at(s, 0n)))
+          ? acr_grpc_codec__pseudoSchemeLoop(s, 1n, al_len(s))
+          : null
+      )
+      : null
+  );
+}
+
+/** True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path). */
+// local
+/** @param {string} a @returns {boolean} */
+function acr_grpc_codec__pseudoAuthorityOk(a) {
+  const n = al_len(a);
+  return (
+    (n > 0n)
+      ? (
+        al_truthy(acr_grpc_codec__pathOkLoop(a, 0n, n))
+          ? (
+            al_bool((bytesFindByte(a, 0n, 64n) < 0n)) &&
+            (
+              al_bool((bytesFindByte(a, 0n, 47n) < 0n)) &&
+              (al_bool((bytesFindByte(a, 0n, 63n) < 0n)) && al_bool((bytesFindByte(a, 0n, 35n) < 0n)))
+            )
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS). */
+// local
+/** @param {string} method @param {string} scheme @param {string} path @returns {boolean} */
+function acr_grpc_codec__pseudoPathOk(method, scheme, path) {
+  const n = al_len(path);
+  const sl = stringDowncase(scheme);
+  return (
+    (n > 0n)
+      ? (
+        al_truthy(acr_grpc_codec__pathOkLoop(path, 0n, n))
+          ? (
+            al_bool((!(al_equal(sl, "http") || al_equal(sl, "https")))) ||
+            (al_bool((al_at(path, 0n) === 47n)) || (al_equal(method, "OPTIONS") && al_equal(path, "*")))
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** A failed header validation result carrying detail d. */
@@ -783,7 +969,7 @@ function acr_grpc_codec__gsParseHdrs(pairs, trailersP, seenReg, r, frags) {
   }
 }
 
-/** Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1). */
+/** Check required request pseudo-headers and their syntax after parsing (RFC 9113 Section 8.3.1). */
 /** @param {readonly [string, string][]} pairs @returns {AcrGrpcCodec__GsReqHdrs} */
 function acr_grpc_codec__gsReqHdrs(pairs) {
   const r = acr_grpc_codec__gsParseHdrs(pairs, null, null, acr_grpc_codec__makeGsreqhdrs("", new Map(), new Map()), new Map());
@@ -792,12 +978,22 @@ function acr_grpc_codec__gsReqHdrs(pairs) {
     return r;
   } else if ((!(ps.has(":method") && ps.has(":scheme") && ps.has(":path")))) {
     return acr_grpc_codec__gsreqhdrsWithErr(r, "missing required pseudo-header");
-  } else if (((al_len((ps.get(":method") ?? null)) === 0n) ||
-    (al_len((ps.get(":scheme") ?? null)) === 0n) ||
-    (al_len((ps.get(":path") ?? null)) === 0n))) {
-    return acr_grpc_codec__gsreqhdrsWithErr(r, "empty required pseudo-header");
   } else {
-    return r;
+    const m = (ps.get(":method") ?? null);
+    const sc = (ps.get(":scheme") ?? null);
+    const p = (ps.get(":path") ?? null);
+    if ((!(al_truthy(acr_grpc_codec__pseudoTokenLoop(m, 0n, al_len(m)))))) {
+      return acr_grpc_codec__gsreqhdrsWithErr(r, "invalid :method pseudo-header");
+    } else if ((!al_truthy(acr_grpc_codec__pseudoSchemeOk(sc)))) {
+      return acr_grpc_codec__gsreqhdrsWithErr(r, "invalid :scheme pseudo-header");
+    } else if ((!(al_truthy(acr_grpc_codec__pseudoPathOk(m, sc, p))))) {
+      return acr_grpc_codec__gsreqhdrsWithErr(r, "invalid :path pseudo-header");
+    } else if ((ps.has(":authority") &&
+      (!(al_truthy(acr_grpc_codec__pseudoAuthorityOk((ps.get(":authority") ?? null))))))) {
+      return acr_grpc_codec__gsreqhdrsWithErr(r, "invalid :authority pseudo-header");
+    } else {
+      return r;
+    }
   }
 }
 

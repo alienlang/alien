@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 65 fns, 1 structs | 0 effectful]
+// [Alien pure view (cpp) | 76 fns, 2 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -486,7 +486,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 
 namespace acr_grpc_codec {
 
-// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
+// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
 // namespace h2 = acr_h2  (import acr_h2)
 
@@ -501,10 +501,23 @@ struct GsReqHdrs {
   return GsReqHdrs{std::move(err), std::move(pseudo), std::move(headers)};
 }
 
+/// Per-connection HTTP/2 control-frame and rapid-reset flood counters (CVE-2019-9512/9515, CVE-2023-44487).
+struct GsFlood {
+  int64_t ctl_frames;
+  int64_t opened;
+  int64_t resets;
+};
+
+[[nodiscard]] inline GsFlood make_gsflood(int64_t ctl_frames, int64_t opened, int64_t resets) {
+  return GsFlood{std::move(ctl_frames), std::move(opened), std::move(resets)};
+}
+
 struct GsReqHdrs;
+struct GsFlood;
 [[nodiscard]] int64_t ceil_div(int64_t a, int64_t b);
 [[nodiscard]] int64_t md_left(std::string s, int64_t i, int64_t end);
 [[nodiscard]] int64_t md_right(std::string s, int64_t start, int64_t end);
+[[nodiscard]] bool path_ok_loop(std::string s, int64_t i, int64_t n);
 
 /// Smaller of two integers.
 [[nodiscard]] int64_t imin(int64_t a, int64_t b) {
@@ -1031,6 +1044,36 @@ struct GsReqHdrs;
     starts_with(c, "application/grpc;"));
 }
 
+/// Construct zeroed flood counters for a fresh gRPC HTTP/2 connection.
+[[nodiscard]] GsFlood gs_flood_new() {
+  return make_gsflood(int64_t{0}, int64_t{0}, int64_t{0});
+}
+
+/// Count one non-ACK PING or SETTINGS control frame; returns nil once the 1024-frame flood cap is exceeded.
+[[nodiscard]] std::optional<GsFlood> gs_flood_ctl(GsFlood fl) {
+  const auto n = al_fx_add(fl.ctl_frames, int64_t{1});
+  if (n > int64_t{1024}) {
+    return std::nullopt;
+  } else {
+    return gsflood_with_ctl_frames(fl, n);
+  }
+}
+
+/// Count one newly opened peer stream for rapid-reset ratio accounting.
+[[nodiscard]] GsFlood gs_flood_open(GsFlood fl) {
+  return gsflood_with_opened(fl, al_fx_add(fl.opened, int64_t{1}));
+}
+
+/// Count one peer RST_STREAM; returns nil once resets exceed opened/2 + 100 (CVE-2023-44487 rapid-reset cap).
+[[nodiscard]] std::optional<GsFlood> gs_flood_reset(GsFlood fl) {
+  const auto nr = al_fx_add(fl.resets, int64_t{1});
+  if (nr > al_fx_add(al_shr(fl.opened, int64_t{1}), int64_t{100})) {
+    return std::nullopt;
+  } else {
+    return gsflood_with_resets(fl, nr);
+  }
+}
+
 /// Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2).
 // local
 [[nodiscard]] bool conn_specific_p(std::string k) {
@@ -1041,14 +1084,14 @@ struct GsReqHdrs;
     al_equal(k, "upgrade"));
 }
 
-/// True when a header value holds no NUL, CR or LF byte.
+/// True when a header value holds only RFC 9110 field-content bytes (HTAB, SP, VCHAR, obs-text; no CTL/DEL).
 // local
 [[nodiscard]] bool hv_ok_loop(std::string v, int64_t i, int64_t n) {
   if (i >= n) {
     return true;
   } else if (al_truthy([&]() -> AlVal {
     const auto c = al_at(v, i);
-    return ((c == int64_t{0}) || (c == int64_t{10}) || (c == int64_t{13}));
+    return (((c < int64_t{32}) && (!(c == int64_t{9}))) || (c == int64_t{127}));
   }())) {
     return false;
   } else {
@@ -1062,8 +1105,7 @@ struct GsReqHdrs;
   return ((c == int64_t{32}) || (c == int64_t{9}));
 }
 
-/// RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
-/// SP or HTAB.
+/// RFC 9113 Section 8.2.1 field value check: valid field-content bytes only and no leading or trailing SP/HTAB.
 // local
 [[nodiscard]] bool hv_ok(std::string v) {
   const auto n = al_len(v);
@@ -1072,22 +1114,110 @@ struct GsReqHdrs;
       (!(ws_byte_p(al_at_c<0>(v)) || ws_byte_p(al_at(v, al_fx_sub(n, int64_t{1})))))));
 }
 
-/// True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte.
+/// True for a lowercase RFC 9110 tchar byte (RFC 9113 Section 8.2.1 regular field-name alphabet).
+// local
+[[nodiscard]] bool hn_tchar_lower_p(int64_t c) {
+  return (((c >= int64_t{97}) && (c <= int64_t{122})) ||
+    ((c >= int64_t{48}) && (c <= int64_t{57})) ||
+    (c == int64_t{45}) ||
+    (c == int64_t{95}) ||
+    (c == int64_t{46}) ||
+    (c == int64_t{33}) ||
+    (c == int64_t{35}) ||
+    (c == int64_t{36}) ||
+    (c == int64_t{37}) ||
+    (c == int64_t{38}) ||
+    (c == int64_t{39}) ||
+    (c == int64_t{42}) ||
+    (c == int64_t{43}) ||
+    (c == int64_t{94}) ||
+    (c == int64_t{96}) ||
+    (c == int64_t{124}) ||
+    (c == int64_t{126}));
+}
+
+/// True when a header name consists strictly of lowercase RFC 9110 tchar bytes.
 // local
 [[nodiscard]] bool hn_ok_loop(std::string k, int64_t i, int64_t n) {
   if (i >= n) {
     return true;
-  } else if (al_truthy([&]() -> AlVal {
-    const auto c = al_at(k, i);
-    return ((c <= int64_t{32}) ||
-      (c >= int64_t{127}) ||
-      ((c >= int64_t{65}) && (c <= int64_t{90})) ||
-      (c == int64_t{58}));
-  }())) {
-    return false;
-  } else {
+  } else if (hn_tchar_lower_p(al_at(k, i))) {
     return hn_ok_loop(k, al_fx_add(i, int64_t{1}), n);
+  } else {
+    return false;
   }
+}
+
+/// True for a non-empty RFC 9110 token (tchar including A-Z, for :method).
+// local
+[[nodiscard]] bool pseudo_token_loop(std::string s, int64_t i, int64_t n) {
+  if (i >= n) {
+    return (n > int64_t{0});
+  } else if (al_truthy([&]() -> AlVal {
+    const auto c = al_at(s, i);
+    return (((c >= int64_t{65}) && (c <= int64_t{90})) || hn_tchar_lower_p(c));
+  }())) {
+    return pseudo_token_loop(s, al_fx_add(i, int64_t{1}), n);
+  } else {
+    return false;
+  }
+}
+
+/// True for an ASCII letter (A-Z or a-z).
+// local
+[[nodiscard]] bool ascii_alpha_p(int64_t c) {
+  return (((c >= int64_t{65}) && (c <= int64_t{90})) || ((c >= int64_t{97}) && (c <= int64_t{122})));
+}
+
+/// True for an RFC 3986 Section 3.1 scheme tail: *(ALPHA / DIGIT / "+" / "-" / ".").
+// local
+[[nodiscard]] bool pseudo_scheme_loop(std::string s, int64_t i, int64_t n) {
+  if (i >= n) {
+    return true;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto c = al_at(s, i);
+    return (ascii_alpha_p(c) ||
+      ((c >= int64_t{48}) && (c <= int64_t{57})) ||
+      (c == int64_t{43}) ||
+      (c == int64_t{45}) ||
+      (c == int64_t{46}));
+  }())) {
+    return pseudo_scheme_loop(s, al_fx_add(i, int64_t{1}), n);
+  } else {
+    return false;
+  }
+}
+
+/// True for a valid RFC 3986 :scheme pseudo-header.
+// local
+[[nodiscard]] bool pseudo_scheme_ok(std::string s) {
+  return ((al_len(s) > int64_t{0}) &&
+    ascii_alpha_p(al_at_c<0>(s)) &&
+    pseudo_scheme_loop(s, int64_t{1}, al_len(s)));
+}
+
+/// True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path).
+// local
+[[nodiscard]] bool pseudo_authority_ok(std::string a) {
+  const auto n = al_len(a);
+  return ((n > int64_t{0}) &&
+    path_ok_loop(a, int64_t{0}, n) &&
+    (al_bytes_find_byte(a, int64_t{0}, int64_t{64}) < int64_t{0}) &&
+    (al_bytes_find_byte(a, int64_t{0}, int64_t{47}) < int64_t{0}) &&
+    (al_bytes_find_byte(a, int64_t{0}, int64_t{63}) < int64_t{0}) &&
+    (al_bytes_find_byte(a, int64_t{0}, int64_t{35}) < int64_t{0}));
+}
+
+/// True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).
+// local
+[[nodiscard]] bool pseudo_path_ok(std::string method, std::string scheme, std::string path) {
+  const auto n = al_len(path);
+  const auto sl = al_string_downcase(scheme);
+  return ((n > int64_t{0}) &&
+    path_ok_loop(path, int64_t{0}, n) &&
+    ((!(al_equal(sl, "http") || al_equal(sl, "https"))) ||
+      (al_at_c<0>(path) == int64_t{47}) ||
+      (al_equal(method, "OPTIONS") && al_equal(path, "*"))));
 }
 
 /// A failed header validation result carrying detail d.
@@ -1164,7 +1294,7 @@ struct GsReqHdrs;
   }
 }
 
-/// Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1).
+/// Check required request pseudo-headers and their syntax after parsing (RFC 9113 Section 8.3.1).
 [[nodiscard]] GsReqHdrs gs_req_hdrs(std::vector<std::pair<std::string, std::string>> pairs) {
   const auto r = gs_parse_hdrs(pairs, false, false, make_gsreqhdrs("", AlMap{}, AlMap{}), {});
   const auto ps = r.pseudo;
@@ -1172,12 +1302,22 @@ struct GsReqHdrs;
     return r;
   } else if (!(al_has(ps, ":method") && al_has(ps, ":scheme") && al_has(ps, ":path"))) {
     return gsreqhdrs_with_err(r, "missing required pseudo-header");
-  } else if ((al_len(al_get(ps, ":method")) == int64_t{0}) ||
-    (al_len(al_get(ps, ":scheme")) == int64_t{0}) ||
-    (al_len(al_get(ps, ":path")) == int64_t{0})) {
-    return gsreqhdrs_with_err(r, "empty required pseudo-header");
   } else {
-    return r;
+    const auto m = al_get(ps, ":method");
+    const auto sc = al_get(ps, ":scheme");
+    const auto p = al_get(ps, ":path");
+    if (!(pseudo_token_loop(m, int64_t{0}, al_len(m)))) {
+      return gsreqhdrs_with_err(r, "invalid :method pseudo-header");
+    } else if (!pseudo_scheme_ok(sc)) {
+      return gsreqhdrs_with_err(r, "invalid :scheme pseudo-header");
+    } else if (!(pseudo_path_ok(m, sc, p))) {
+      return gsreqhdrs_with_err(r, "invalid :path pseudo-header");
+    } else if (al_has(ps, ":authority") &&
+      (!(pseudo_authority_ok(al_narrow<std::string>(al_get(ps, ":authority")))))) {
+      return gsreqhdrs_with_err(r, "invalid :authority pseudo-header");
+    } else {
+      return r;
+    }
   }
 }
 

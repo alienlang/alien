@@ -742,7 +742,7 @@ class AcrGrpc__GsDisp {
  * its stream finished); idle holds the watchers that reported their handler gone and may take a new stream.
  */
 class AcrGrpc__GsConn {
-  constructor(tr, dec, enc, streams, lastSid, contSid, contChunks, contEs, connRecvWin, connUnacked, connSendWin, peerInitWin, peerMaxFrame, gotSettings, goawayIn, wbuf, wbytes, routesDispatch, routesPaths, opts, peerCert, prefaceUntil, contAt, progressAt, activity, rxProgress, bufBytes, watchers, idle) {
+  constructor(tr, dec, enc, streams, lastSid, contSid, contChunks, contEs, connRecvWin, connUnacked, connSendWin, peerInitWin, peerMaxFrame, gotSettings, goawayIn, wbuf, wbytes, routesDispatch, routesPaths, opts, peerCert, prefaceUntil, contAt, progressAt, activity, rxProgress, bufBytes, watchers, idle, flood) {
     this.tr = tr;
     this.dec = dec;
     this.enc = enc;
@@ -772,6 +772,7 @@ class AcrGrpc__GsConn {
     this.bufBytes = bufBytes;
     this.watchers = watchers;
     this.idle = idle;
+    this.flood = flood;
     Object.freeze(this);
   }
 }
@@ -2401,7 +2402,10 @@ function acr_grpc__gsFinishHeaders(st, sid, block, es, atNs) {
     } else if ((sid <= acr_grpc__gsconnLastSid(st1))) {
       return acr_grpc__gsPush(st1, h2.acrH2FrameRstStream(sid, 5n));
     } else {
-      const st2 = acr_grpc__gsconnWithLastSid(st1, sid);
+      const st2 = acr_grpc__gsconnWithFlood(
+        acr_grpc__gsconnWithLastSid(st1, sid),
+        gc.gsFloodOpen(acr_grpc__gsconnFlood(st1))
+      );
       if (al_truthy(acr_grpc__gsconnGoawayIn(st2))) {
         return acr_grpc__gsPush(st2, h2.acrH2FrameRstStream(sid, 7n));
       } else if (((al_len(acr_grpc__gsconnStreams(st2)) >= acr_grpc__grpcserveroptsMaxStreams(acr_grpc__gsconnOpts(st2))) ||
@@ -2781,30 +2785,48 @@ function acr_grpc__gsOnFrame(st, frame, atNs) {
     if (((!acr_grpc__gsconnStreams(st).has(sid)) && al_truthy(acr_grpc__gsIdleSidP(st, sid)))) {
       return acr_grpc__gsFatal(st, 1n, "RST_STREAM on idle stream");
     } else {
-      return acr_grpc__gsDrop(st, sid);
+      const fl = gc.gsFloodReset(acr_grpc__gsconnFlood(st));
+      if ((fl === null)) {
+        return acr_grpc__gsFatal(st, 11n, "rapid reset flood");
+      } else {
+        return acr_grpc__gsDrop(acr_grpc__gsconnWithFlood(st, fl), sid);
+      }
     }
   } else if ((ftype === 4n)) {
     if ((!((flags & 1n) === 0n))) {
       return st;
     } else {
-      const r = acr_grpc__gsSettingsLoop((
-        al_truthy(acr_grpc__gsconnGotSettings(st))
-          ? st
-          : acr_grpc__gsBump(acr_grpc__gsconnWithGotSettings(st, true))
-      ), payload, 0n);
-      if ((acr_grpc__gssetErr(r) === 0n)) {
-        return acr_grpc__gsDrain(acr_grpc__gsPush(acr_grpc__gssetSt(r), h2.acrH2FrameSettingsAck()));
+      const fl = gc.gsFloodCtl(acr_grpc__gsconnFlood(st));
+      if ((fl === null)) {
+        return acr_grpc__gsFatal(st, 11n, "control frame flood");
       } else {
-        return acr_grpc__gsFatal(st, acr_grpc__gssetErr(r), "invalid SETTINGS");
+        const r = acr_grpc__gsSettingsLoop(acr_grpc__gsconnWithFlood(
+          (
+            al_truthy(acr_grpc__gsconnGotSettings(st))
+              ? st
+              : acr_grpc__gsBump(acr_grpc__gsconnWithGotSettings(st, true))
+          ),
+          fl
+        ), payload, 0n);
+        if ((acr_grpc__gssetErr(r) === 0n)) {
+          return acr_grpc__gsDrain(acr_grpc__gsPush(acr_grpc__gssetSt(r), h2.acrH2FrameSettingsAck()));
+        } else {
+          return acr_grpc__gsFatal(st, acr_grpc__gssetErr(r), "invalid SETTINGS");
+        }
       }
     }
   } else if ((ftype === 5n)) {
     return acr_grpc__gsFatal(st, 1n, "PUSH_PROMISE from client");
   } else if ((ftype === 6n)) {
-    if (((flags & 1n) === 0n)) {
-      return acr_grpc__gsPush(st, h2.acrH2FramePing(payload, true));
-    } else {
+    if ((!((flags & 1n) === 0n))) {
       return st;
+    } else {
+      const fl = gc.gsFloodCtl(acr_grpc__gsconnFlood(st));
+      if ((fl === null)) {
+        return acr_grpc__gsFatal(st, 11n, "control frame flood");
+      } else {
+        return acr_grpc__gsPush(acr_grpc__gsconnWithFlood(st, fl), h2.acrH2FramePing(payload, true));
+      }
     }
   } else if ((ftype === 7n)) {
     return acr_grpc__gsconnWithGoawayIn(st, true);
@@ -3247,7 +3269,8 @@ function acr_grpc__gsConnRun(tr, dispatch, paths, opts, peerCert) {
     0n,
     0n,
     new Map(),
-    null
+    null,
+    gc.gsFloodNew()
   );
   monitor(reader);
   return acr_grpc__gsLoop(st, reader, 0n, 0n);

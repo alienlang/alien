@@ -628,6 +628,7 @@ class AcrGrpc__GsConn:
     buf_bytes: int
     watchers: dict[Pid[AcrGrpc__GsWatchMsg], int]
     idle: list[Pid[AcrGrpc__GsWatchMsg]]
+    flood: gc.Gsflood
 
 # Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
 @dataclass(frozen=True)
@@ -1906,7 +1907,10 @@ def acr_grpc__gs_finish_headers(st: AcrGrpc__GsConn, sid: int, block: str, es: b
         elif (sid <= acr_grpc__gsconn_last_sid(st1)):
             return acr_grpc__gs_push(st1, h2.acr_h2_frame_rst_stream(sid, 5))
         else:
-            st2 = acr_grpc__gsconn_with_last_sid(st1, sid)
+            st2 = acr_grpc__gsconn_with_flood(
+                acr_grpc__gsconn_with_last_sid(st1, sid),
+                gc.gs_flood_open(acr_grpc__gsconn_flood(st1))
+            )
             if al_truthy(acr_grpc__gsconn_goaway_in(st2)):
                 return acr_grpc__gs_push(st2, h2.acr_h2_frame_rst_stream(sid, 7))
             elif ((al_len(acr_grpc__gsconn_streams(st2)) >= acr_grpc__grpcserveropts_max_streams(acr_grpc__gsconn_opts(st2))) or
@@ -2239,27 +2243,42 @@ def acr_grpc__gs_on_frame(st: AcrGrpc__GsConn, frame: h2.H2frame, at_ns: int) ->
         if ((not (sid in acr_grpc__gsconn_streams(st))) and al_truthy(acr_grpc__gs_idle_sid_p(st, sid))):
             return acr_grpc__gs_fatal(st, 1, "RST_STREAM on idle stream")
         else:
-            return acr_grpc__gs_drop(st, sid)
+            fl = gc.gs_flood_reset(acr_grpc__gsconn_flood(st))
+            if (fl is None):
+                return acr_grpc__gs_fatal(st, 11, "rapid reset flood")
+            else:
+                return acr_grpc__gs_drop(acr_grpc__gsconn_with_flood(st, fl), sid)
     elif al_num_eq(ftype, 4):
         if (not al_num_eq((flags & 1), 0)):
             return st
         else:
-            r = acr_grpc__gs_settings_loop((
-                st
-                if al_truthy(acr_grpc__gsconn_got_settings(st))
-                else acr_grpc__gs_bump(acr_grpc__gsconn_with_got_settings(st, True))
-            ), payload, 0)
-            if al_num_eq(acr_grpc__gsset_err(r), 0):
-                return acr_grpc__gs_drain(acr_grpc__gs_push(acr_grpc__gsset_st(r), h2.acr_h2_frame_settings_ack()))
+            fl = gc.gs_flood_ctl(acr_grpc__gsconn_flood(st))
+            if (fl is None):
+                return acr_grpc__gs_fatal(st, 11, "control frame flood")
             else:
-                return acr_grpc__gs_fatal(st, acr_grpc__gsset_err(r), "invalid SETTINGS")
+                r = acr_grpc__gs_settings_loop(acr_grpc__gsconn_with_flood(
+                    (
+                        st
+                        if al_truthy(acr_grpc__gsconn_got_settings(st))
+                        else acr_grpc__gs_bump(acr_grpc__gsconn_with_got_settings(st, True))
+                    ),
+                    fl
+                ), payload, 0)
+                if al_num_eq(acr_grpc__gsset_err(r), 0):
+                    return acr_grpc__gs_drain(acr_grpc__gs_push(acr_grpc__gsset_st(r), h2.acr_h2_frame_settings_ack()))
+                else:
+                    return acr_grpc__gs_fatal(st, acr_grpc__gsset_err(r), "invalid SETTINGS")
     elif al_num_eq(ftype, 5):
         return acr_grpc__gs_fatal(st, 1, "PUSH_PROMISE from client")
     elif al_num_eq(ftype, 6):
-        if al_num_eq((flags & 1), 0):
-            return acr_grpc__gs_push(st, h2.acr_h2_frame_ping(payload, True))
-        else:
+        if (not al_num_eq((flags & 1), 0)):
             return st
+        else:
+            fl = gc.gs_flood_ctl(acr_grpc__gsconn_flood(st))
+            if (fl is None):
+                return acr_grpc__gs_fatal(st, 11, "control frame flood")
+            else:
+                return acr_grpc__gs_push(acr_grpc__gsconn_with_flood(st, fl), h2.acr_h2_frame_ping(payload, True))
     elif al_num_eq(ftype, 7):
         return acr_grpc__gsconn_with_goaway_in(st, True)
     elif al_num_eq(ftype, 8):
@@ -2623,7 +2642,8 @@ def acr_grpc__gs_conn_run(tr: h2.H2transport, dispatch: AcrGrpc__GsDisp, paths: 
         0,
         0,
         {},
-        None
+        None,
+        gc.gs_flood_new()
     )
     monitor(reader)
     return acr_grpc__gs_loop(st, reader, 0, 0)

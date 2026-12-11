@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 65 fns, 1 structs | 0 effectful]
+# [Alien pure view (python) | 76 fns, 2 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -35,7 +35,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_grpc_codec
 
-# export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
+# export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
 import acr_h2 as h2
 
@@ -479,6 +479,37 @@ class AcrGrpcCodec__GsReqHdrs:
     pseudo: dict[str, str]
     headers: dict[str, str]
 
+# Per-connection HTTP/2 control-frame and rapid-reset flood counters (CVE-2019-9512/9515, CVE-2023-44487).
+@dataclass(frozen=True)
+class AcrGrpcCodec__GsFlood:
+    ctl_frames: int
+    opened: int
+    resets: int
+
+# Construct zeroed flood counters for a fresh gRPC HTTP/2 connection.
+def acr_grpc_codec__gs_flood_new() -> AcrGrpcCodec__GsFlood:
+    return acr_grpc_codec__make_gsflood(0, 0, 0)
+
+# Count one non-ACK PING or SETTINGS control frame; returns nil once the 1024-frame flood cap is exceeded.
+def acr_grpc_codec__gs_flood_ctl(fl: AcrGrpcCodec__GsFlood) -> AcrGrpcCodec__GsFlood | None:
+    n = al_wrap((acr_grpc_codec__gsflood_ctl_frames(fl) + 1))
+    if (n > 1024):
+        return None
+    else:
+        return acr_grpc_codec__gsflood_with_ctl_frames(fl, n)
+
+# Count one newly opened peer stream for rapid-reset ratio accounting.
+def acr_grpc_codec__gs_flood_open(fl: AcrGrpcCodec__GsFlood) -> AcrGrpcCodec__GsFlood:
+    return acr_grpc_codec__gsflood_with_opened(fl, al_wrap((acr_grpc_codec__gsflood_opened(fl) + 1)))
+
+# Count one peer RST_STREAM; returns nil once resets exceed opened/2 + 100 (CVE-2023-44487 rapid-reset cap).
+def acr_grpc_codec__gs_flood_reset(fl: AcrGrpcCodec__GsFlood) -> AcrGrpcCodec__GsFlood | None:
+    nr = al_wrap((acr_grpc_codec__gsflood_resets(fl) + 1))
+    if (nr > al_wrap(((acr_grpc_codec__gsflood_opened(fl) >> 1) + 100))):
+        return None
+    else:
+        return acr_grpc_codec__gsflood_with_resets(fl, nr)
+
 # Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2).
 # local
 def acr_grpc_codec__conn_specific_p(k: str) -> bool:
@@ -493,14 +524,14 @@ def acr_grpc_codec__conn_specific_p(k: str) -> bool:
         )
     )
 
-# True when a header value holds no NUL, CR or LF byte.
+# True when a header value holds only RFC 9110 field-content bytes (HTAB, SP, VCHAR, obs-text; no CTL/DEL).
 # local
 def acr_grpc_codec__hv_ok_loop(v: str, i: int, n: int) -> bool:
     if (i >= n):
         return True
     elif al_truthy((
         lambda c:
-            (al_bool(al_num_eq(c, 0)) or (al_bool(al_num_eq(c, 10)) or al_bool(al_num_eq(c, 13))))
+            ((al_bool((c < 32)) and al_bool((not al_num_eq(c, 9)))) or al_bool(al_num_eq(c, 127)))
     )(al_at(v, i))):
         return None
     else:
@@ -511,8 +542,7 @@ def acr_grpc_codec__hv_ok_loop(v: str, i: int, n: int) -> bool:
 def acr_grpc_codec__ws_byte_p(c: int) -> bool:
     return (al_bool(al_num_eq(c, 32)) or al_bool(al_num_eq(c, 9)))
 
-# RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
-# SP or HTAB.
+# RFC 9113 Section 8.2.1 field value check: valid field-content bytes only and no leading or trailing SP/HTAB.
 # local
 def acr_grpc_codec__hv_ok(v: str) -> bool:
     n = al_len(v)
@@ -526,24 +556,153 @@ def acr_grpc_codec__hv_ok(v: str) -> bool:
         else None
     )
 
-# True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte.
+# True for a lowercase RFC 9110 tchar byte (RFC 9113 Section 8.2.1 regular field-name alphabet).
+# local
+def acr_grpc_codec__hn_tchar_lower_p(c: int) -> bool:
+    return (
+        (al_bool((c >= 97)) and al_bool((c <= 122))) or
+        (
+            (al_bool((c >= 48)) and al_bool((c <= 57))) or
+            (
+                al_bool(al_num_eq(c, 45)) or
+                (
+                    al_bool(al_num_eq(c, 95)) or
+                    (
+                        al_bool(al_num_eq(c, 46)) or
+                        (
+                            al_bool(al_num_eq(c, 33)) or
+                            (
+                                al_bool(al_num_eq(c, 35)) or
+                                (
+                                    al_bool(al_num_eq(c, 36)) or
+                                    (
+                                        al_bool(al_num_eq(c, 37)) or
+                                        (
+                                            al_bool(al_num_eq(c, 38)) or
+                                            (
+                                                al_bool(al_num_eq(c, 39)) or
+                                                (
+                                                    al_bool(al_num_eq(c, 42)) or
+                                                    (
+                                                        al_bool(al_num_eq(c, 43)) or
+                                                        (
+                                                            al_bool(al_num_eq(c, 94)) or
+                                                            (al_bool(al_num_eq(c, 96)) or (al_bool(al_num_eq(c, 124)) or al_bool(al_num_eq(c, 126))))
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when a header name consists strictly of lowercase RFC 9110 tchar bytes.
 # local
 def acr_grpc_codec__hn_ok_loop(k: str, i: int, n: int) -> bool:
     if (i >= n):
         return True
+    elif al_truthy(acr_grpc_codec__hn_tchar_lower_p(al_at(k, i))):
+        return acr_grpc_codec__hn_ok_loop(k, al_wrap((i + 1)), n)
+    else:
+        return None
+
+# True for a non-empty RFC 9110 token (tchar including A-Z, for :method).
+# local
+def acr_grpc_codec__pseudo_token_loop(s: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return al_bool((n > 0))
     elif al_truthy((
         lambda c:
-            (
-                al_bool((c <= 32)) or
-                (
-                    al_bool((c >= 127)) or
-                    ((al_bool((c >= 65)) and al_bool((c <= 90))) or al_bool(al_num_eq(c, 58)))
+            (True if ((c >= 65) and (c <= 90)) else acr_grpc_codec__hn_tchar_lower_p(c))
+    )(al_at(s, i))):
+        return acr_grpc_codec__pseudo_token_loop(s, al_wrap((i + 1)), n)
+    else:
+        return None
+
+# True for an ASCII letter (A-Z or a-z).
+# local
+def acr_grpc_codec__ascii_alpha_p(c: int) -> bool:
+    return ((al_bool((c >= 65)) and al_bool((c <= 90))) or (al_bool((c >= 97)) and al_bool((c <= 122))))
+
+# True for an RFC 3986 Section 3.1 scheme tail: *(ALPHA / DIGIT / "+" / "-" / ".").
+# local
+def acr_grpc_codec__pseudo_scheme_loop(s: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return True
+    elif al_truthy((
+        lambda c:
+            al_or(
+                acr_grpc_codec__ascii_alpha_p(c),
+                lambda: (
+                    (al_bool((c >= 48)) and al_bool((c <= 57))) or
+                    (al_bool(al_num_eq(c, 43)) or (al_bool(al_num_eq(c, 45)) or al_bool(al_num_eq(c, 46))))
                 )
             )
-    )(al_at(k, i))):
-        return None
+    )(al_at(s, i))):
+        return acr_grpc_codec__pseudo_scheme_loop(s, al_wrap((i + 1)), n)
     else:
-        return acr_grpc_codec__hn_ok_loop(k, al_wrap((i + 1)), n)
+        return None
+
+# True for a valid RFC 3986 :scheme pseudo-header.
+# local
+def acr_grpc_codec__pseudo_scheme_ok(s: str) -> bool:
+    return (
+        (
+            acr_grpc_codec__pseudo_scheme_loop(s, 1, al_len(s))
+            if al_truthy(acr_grpc_codec__ascii_alpha_p(al_at(s, 0)))
+            else None
+        )
+        if (al_len(s) > 0)
+        else None
+    )
+
+# True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path).
+# local
+def acr_grpc_codec__pseudo_authority_ok(a: str) -> bool:
+    n = al_len(a)
+    return (
+        (
+            (
+                al_bool((bytes_find_byte(a, 0, 64) < 0)) and
+                (
+                    al_bool((bytes_find_byte(a, 0, 47) < 0)) and
+                    (al_bool((bytes_find_byte(a, 0, 63) < 0)) and al_bool((bytes_find_byte(a, 0, 35) < 0)))
+                )
+            )
+            if al_truthy(acr_grpc_codec__path_ok_loop(a, 0, n))
+            else None
+        )
+        if (n > 0)
+        else None
+    )
+
+# True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).
+# local
+def acr_grpc_codec__pseudo_path_ok(method: str, scheme: str, path: str) -> bool:
+    n = al_len(path)
+    sl = string_downcase(scheme)
+    return (
+        (
+            (
+                al_bool((not (al_equal(sl, "http") or al_equal(sl, "https")))) or
+                (
+                    al_bool(al_num_eq(al_at(path, 0), 47)) or
+                    (al_equal(method, "OPTIONS") and al_equal(path, "*"))
+                )
+            )
+            if al_truthy(acr_grpc_codec__path_ok_loop(path, 0, n))
+            else None
+        )
+        if (n > 0)
+        else None
+    )
 
 # A failed header validation result carrying detail d.
 def acr_grpc_codec__make_gsreqhdrs_err(ps: dict[str, str], hs: dict[str, str], d: str) -> AcrGrpcCodec__GsReqHdrs:
@@ -600,7 +759,7 @@ def acr_grpc_codec__gs_parse_hdrs(pairs: list[tuple[str, str]], trailers_p: bool
             parts = ([v] if (prev is None) else cons(v, cons(("; " if al_equal(k, "cookie") else ", "), prev)))
             return acr_grpc_codec__gs_parse_hdrs(tail(pairs), trailers_p, True, r, (frags if al_truthy(trailers_p) else map_put(frags, k, parts)))
 
-# Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1).
+# Check required request pseudo-headers and their syntax after parsing (RFC 9113 Section 8.3.1).
 def acr_grpc_codec__gs_req_hdrs(pairs: list[tuple[str, str]]) -> AcrGrpcCodec__GsReqHdrs:
     r = acr_grpc_codec__gs_parse_hdrs(pairs, None, None, acr_grpc_codec__make_gsreqhdrs("", {}, {}), {})
     ps = acr_grpc_codec__gsreqhdrs_pseudo(r)
@@ -608,12 +767,21 @@ def acr_grpc_codec__gs_req_hdrs(pairs: list[tuple[str, str]]) -> AcrGrpcCodec__G
         return r
     elif (not ((":method" in ps) and (":scheme" in ps) and (":path" in ps))):
         return acr_grpc_codec__gsreqhdrs_with_err(r, "missing required pseudo-header")
-    elif (al_num_eq(al_len(ps.get(":method")), 0) or
-        al_num_eq(al_len(ps.get(":scheme")), 0) or
-        al_num_eq(al_len(ps.get(":path")), 0)):
-        return acr_grpc_codec__gsreqhdrs_with_err(r, "empty required pseudo-header")
     else:
-        return r
+        m = ps.get(":method")
+        sc = ps.get(":scheme")
+        p = ps.get(":path")
+        if (not al_truthy(acr_grpc_codec__pseudo_token_loop(m, 0, al_len(m)))):
+            return acr_grpc_codec__gsreqhdrs_with_err(r, "invalid :method pseudo-header")
+        elif (not al_truthy(acr_grpc_codec__pseudo_scheme_ok(sc))):
+            return acr_grpc_codec__gsreqhdrs_with_err(r, "invalid :scheme pseudo-header")
+        elif (not al_truthy(acr_grpc_codec__pseudo_path_ok(m, sc, p))):
+            return acr_grpc_codec__gsreqhdrs_with_err(r, "invalid :path pseudo-header")
+        elif ((":authority" in ps) and
+            (not al_truthy(acr_grpc_codec__pseudo_authority_ok(ps.get(":authority"))))):
+            return acr_grpc_codec__gsreqhdrs_with_err(r, "invalid :authority pseudo-header")
+        else:
+            return r
 
 # Skip a length-prefixed HPACK literal without decoding its string bytes.
 # local

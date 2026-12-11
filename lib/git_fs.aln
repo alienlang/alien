@@ -62,9 +62,13 @@
       (ep/normalize-lexical rel)
       (ep/normalize-lexical (path-join base rel))))
 
+  ;; True iff s contains a NUL byte (bounded SIMD scan, zero byte-by-byte loop).
+  (def- has-nul? ((s str)) -> bool
+    (fx>= (bytes-find-byte-in s 0 (len s) 0) 0))
+
   ;; Run sys-stat under xa-try so ELOOP, EACCES, and other OS errors return Err instead of raising.
   (def- try-stat ((path str)) -> (res/Result (? StatInfo) str) (!fs-ro !try)
-    (if (or (fx= (len path) 0) (ep/has-nul-p path))
+    (if (or (fx= (len path) 0) (has-nul? path))
       (res/Err "git: invalid path")
       (match (res/from-try (xa-try (lambda () -> (? StatInfo)
                                      (let ((st (sys-stat path)))
@@ -74,7 +78,7 @@
 
   ;; Run sys-lstat under xa-try without following symlinks.
   (def- try-lstat ((path str)) -> (res/Result (? StatInfo) str) (!fs-ro !try)
-    (if (or (fx= (len path) 0) (ep/has-nul-p path))
+    (if (or (fx= (len path) 0) (has-nul? path))
       (res/Err "git: invalid path")
       (match (res/from-try (xa-try (lambda () -> (? StatInfo)
                                      (let ((st (sys-lstat path)))
@@ -84,7 +88,7 @@
 
   ;; Run sys-readdir under xa-try so permission or race errors return Err instead of raising.
   (def- try-readdir ((path str)) -> (res/Result (list str) str) (!fs-ro !try)
-    (if (or (fx= (len path) 0) (ep/has-nul-p path))
+    (if (or (fx= (len path) 0) (has-nul? path))
       (res/Err "git: invalid directory path")
       (match (res/from-try (xa-try (lambda () -> (list str) (sys-readdir path))))
         ((res/Ok ents) (res/Ok ents))
@@ -167,28 +171,58 @@
           ((fx= end (len s)) s)
           (t (sub s 0 end))))))
 
-  ;; Lexicographically compare two strings by unsigned byte order for deterministic directory sorting.
-  (def- str-lt-loop ((a str) (la i64) (b str) (lb i64) (i i64)) -> bool
-    (cond
-      ((and (fx< i la) (fx< i lb))
-       (let ((ca (byte a i))
-             (cb (byte b i)))
-         (cond
-           ((fx< ca cb) t)
-           ((fx> ca cb) nil)
-           (t (str-lt-loop a la b lb (fx+ i 1))))))
-      (t (fx< la lb))))
+  ;; Lexicographically compare a <= b by unsigned byte order for deterministic directory sorting.
+  (def- str-le-loop ((a str) (la i64) (b str) (lb i64) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      (fx<= la lb)
+      (let ((ca (byte a i)) (cb (byte b i)))
+        (cond
+          ((fx< ca cb) t)
+          ((fx> ca cb) nil)
+          (t (str-le-loop a la b lb (fx+ i 1) n))))))
 
-  ;; Insert string x into ascending sorted list xs.
-  (def- insert-sorted ((x str) (xs (list str))) -> (list str)
-    (cond
-      ((null xs) (list x))
-      ((str-lt-loop x (len x) (car xs) (len (car xs)) 0) (cons x xs))
-      (t (cons (car xs) (insert-sorted x (cdr xs))))))
+  ;; Return true iff a <= b in unsigned byte order.
+  (def- str-le? ((a str) (b str)) -> bool
+    (let* ((la (len a)) (lb (len b)) (n (if (fx< la lb) la lb)))
+      (str-le-loop a la b lb 0 n)))
 
-  ;; Sort a list of filenames in ascending byte order.
-  (def- sort-names ((xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) acc (sort-names (cdr xs) (insert-sorted (car xs) acc))))
+  ;; Prepend reversed prefix acc onto tail in O(|acc|) time.
+  (def- rev-onto-str ((acc (list str)) (tail (list str))) -> (list str)
+    (if (null acc) tail (rev-onto-str (cdr acc) (cons (car acc) tail))))
+
+  ;; Tail-recursively merge two ascending string lists in O(|xs| + |ys|) time.
+  (def- merge-str-runs ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (rev-onto-str acc ys))
+      ((null ys) (rev-onto-str acc xs))
+      ((str-le? (car xs) (car ys)) (merge-str-runs (cdr xs) ys (cons (car xs) acc)))
+      (t (merge-str-runs xs (cdr ys) (cons (car ys) acc)))))
+
+  ;; Partition xs into maximal ascending runs (O(N) on already-sorted readdir results).
+  (def- split-str-runs ((xs (list str)) (cur (list str)) (runs (list (list str)))) -> (list (list str))
+    (cond
+      ((null xs) (if (null cur) runs (cons (reverse cur) runs)))
+      ((null cur) (split-str-runs (cdr xs) (list (car xs)) runs))
+      ((str-le? (car cur) (car xs)) (split-str-runs (cdr xs) (cons (car xs) cur) runs))
+      (t (split-str-runs (cdr xs) (list (car xs)) (cons (reverse cur) runs)))))
+
+  ;; Pairwise merge one pass over sorted string runs.
+  (def- merge-str-pass ((runs (list (list str))) (acc (list (list str)))) -> (list (list str))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-str-pass (cdr (cdr runs)) (cons (merge-str-runs (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Repeatedly merge passes until one sorted list remains.
+  (def- merge-str-all ((runs (list (list str)))) -> (list str)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-str-all (reverse (merge-str-pass runs nil))))))
+
+  ;; Stable O(N log N) (O(1) stack) natural-run bottom-up merge sort on directory filenames.
+  (def- sort-names ((xs (list str))) -> (list str)
+    (merge-str-all (reverse (split-str-runs xs nil nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; Repository Discovery and Pack Index Loading
@@ -241,7 +275,7 @@
              ((res/Err m) (res/Err m))
              ((res/Ok txt)
               (let ((rel (trim-right-nl txt)))
-                (if (or (fx= (len rel) 0) (ep/has-nul-p rel))
+                (if (or (fx= (len rel) 0) (has-nul? rel))
                   (res/Err "git: invalid commondir file")
                   (let ((cd (resolve-rel gitdir rel)))
                     (if (and (dir-exists-p cd) (dir-exists-p (path-join cd "objects")))
@@ -281,7 +315,7 @@
            (match (try-readdir pack-dir)
              ((res/Err m) (res/Err m))
              ((res/Ok ents)
-              (match (collect-pack-slots pack-dir (sort-names ents nil) 0 lim nil)
+              (match (collect-pack-slots pack-dir (sort-names ents) 0 lim nil)
                 ((res/Err m) (res/Err m))
                 ((res/Ok slots) (res/Ok (apply vec slots)))))))))))
 
@@ -380,12 +414,19 @@
   (def- worktree-root-ref? ((name str)) -> bool
     (or (equal name "HEAD") (equal name "ORIG_HEAD") (equal name "FETCH_HEAD") (equal name "MERGE_HEAD")))
 
+  ;; Linear membership test for tiny visited lists (<= 16 symbolic ref hops; avoids per-call map allocation).
+  (def- str-in-list? ((x str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal x (car xs)) t)
+      (t (str-in-list? x (cdr xs)))))
+
   ;; Resolve a loose or packed ref name, chasing symbolic refs up to hops times with cycle detection.
-  (def- resolve-ref-fs-loop ((repo GitFsRepo) (name str) (hops i64) (seen (map str bool)))
+  (def- resolve-ref-fs-loop ((repo GitFsRepo) (name str) (hops i64) (seen (list str)))
     -> (res/Result str str) (!fs-ro !try)
     (cond
       ((fx<= hops 0) (res/Err "git: symbolic ref depth exceeded"))
-      ((has seen name) (res/Err "git: symbolic ref cycle detected"))
+      ((str-in-list? name seen) (res/Err "git: symbolic ref cycle detected"))
       ((and (not (worktree-root-ref? name)) (not (g/valid-ref-name? name)))
        (res/Err "git: invalid ref name"))
       (t
@@ -399,7 +440,7 @@
               ((res/Some tgt)
                (match tgt
                  ((g/DirectRef oid) (res/Ok oid))
-                 ((g/SymRef next) (resolve-ref-fs-loop repo next (fx- hops 1) (put seen name t)))))
+                 ((g/SymRef next) (resolve-ref-fs-loop repo next (fx- hops 1) (cons name seen)))))
               ((res/None)
                (let ((p2 (path-join cd name)))
                  (match (if (equal p1 p2) (res/Ok (res/None)) (read-loose-ref-file p2))
@@ -409,7 +450,7 @@
                       ((res/Some tgt)
                        (match tgt
                          ((g/DirectRef oid) (res/Ok oid))
-                         ((g/SymRef next) (resolve-ref-fs-loop repo next (fx- hops 1) (put seen name t)))))
+                         ((g/SymRef next) (resolve-ref-fs-loop repo next (fx- hops 1) (cons name seen)))))
                       ((res/None)
                        (let ((pr (get (gitfsrepo-packed-refs repo) name)))
                          (if (not (null pr))
@@ -418,7 +459,7 @@
 
   ;; Resolve a full Git ref name (such as "HEAD" or "refs/heads/main") to its 20-byte raw OID.
   (def git-fs-resolve-ref ((repo GitFsRepo) (name str)) -> (res/Result str str) (!fs-ro !try)
-    (resolve-ref-fs-loop repo name 16 (map)))
+    (resolve-ref-fs-loop repo name 16 nil))
 
   ;; Resolve the repository HEAD (symbolic or detached) to its 20-byte raw OID.
   (def git-fs-resolve-head ((repo GitFsRepo)) -> (res/Result str str) (!fs-ro !try)
@@ -463,7 +504,7 @@
       (match (try-readdir base-dir)
         ((res/Err _) (res/Ok (cons acc cnt)))
         ((res/Ok ents)
-         (scan-refs-entries repo base-dir pfx depth cnt (sort-names ents nil) acc)))))
+         (scan-refs-entries repo base-dir pfx depth cnt (sort-names ents) acc)))))
 
   ;; Walk sorted entries of one refs subdirectory using try-lstat so symlink loops never cause ELOOP or recursion blowup.
   (def- scan-refs-entries ((repo GitFsRepo) (base-dir str) (pfx str) (depth i64) (cnt i64) (names (list str))
@@ -525,11 +566,21 @@
            ((res/None) (search-pack-indices packs (fx+ i 1) n oid20))
            ((res/Some off) (res/Ok (cons i off))))))))
 
+  ;; Build <commondir>/objects/<hh>/<38-hex> into one affine strbuf (single allocation).
+  (def- loose-obj-path ((cd str) (hex str)) -> str
+    (let* ((nc (len cd))
+           (has-slash (and (fx> nc 0) (fx= (byte cd (fx- nc 1)) 47)))
+           ((s0 !strbuf) (strbuf-new (fx+ nc 51)))
+           ((s1 !strbuf) (if (fx= nc 0) s0 (strbuf-push-str! s0 cd)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (if (or (fx= nc 0) has-slash) "objects/" "/objects/")))
+           ((s3 !strbuf) (strbuf-push-slice! s2 hex 0 2))
+           ((s4 !strbuf) (strbuf-push-byte! s3 47)))
+      (strbuf-to-str (strbuf-push-slice! s4 hex 2 40))))
+
   ;; Read a loose object from <commondir>/objects/<hh>/<38-hex> under lim if present.
   (def- read-loose-obj-with ((repo GitFsRepo) (oid20 str) (lim obj/GitLimits)) -> (res/Result obj/GitObject str) (!fs-ro !try)
     (let* ((hex (obj/oid-to-hex oid20))
-           (p (path-join (path-join (path-join (gitfsrepo-commondir repo) "objects") (sub hex 0 2))
-                         (sub hex 2 40)))
+           (p (loose-obj-path (gitfsrepo-commondir repo) hex))
            (cl (obj/clamp-limits lim))
            (max-obj (obj/gitlimits-max-object-bytes cl))
            (cap (fx+ max-obj (fx+ (fxshr max-obj 8) 4096))))

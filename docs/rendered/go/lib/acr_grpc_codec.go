@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 65 fns, 1 structs | 0 effectful]
+// [Alien pure view (go) | 76 fns, 2 structs | 0 effectful]
 package acr_grpc_codec
 
 // Alien semantics helpers used below
@@ -8,6 +8,7 @@ type AlPair struct {
 }
 
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -166,7 +167,7 @@ func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k
 
 // module acr_grpc_codec
 
-// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
+// export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
 // import acr_h2 as h2
 
@@ -674,6 +675,47 @@ func makeGsreqhdrs(err string, pseudo map[string]string, headers map[string]stri
 	return GsReqHdrs{Err: err, Pseudo: pseudo, Headers: headers}
 }
 
+// Per-connection HTTP/2 control-frame and rapid-reset flood counters (CVE-2019-9512/9515, CVE-2023-44487).
+type GsFlood struct {
+	CtlFrames int64
+	Opened int64
+	Resets int64
+}
+
+func makeGsflood(ctlFrames int64, opened int64, resets int64) GsFlood {
+	return GsFlood{CtlFrames: ctlFrames, Opened: opened, Resets: resets}
+}
+
+// Construct zeroed flood counters for a fresh gRPC HTTP/2 connection.
+func gsFloodNew() GsFlood {
+	return makeGsflood(0, 0, 0)
+}
+
+// Count one non-ACK PING or SETTINGS control frame; returns nil once the 1024-frame flood cap is exceeded.
+func gsFloodCtl(fl GsFlood) *GsFlood {
+	n := alWrap((gsfloodCtlFrames(fl) + 1))
+	if (n > 1024) {
+		return nil
+	} else {
+		return gsfloodWithCtlFrames(fl, n)
+	}
+}
+
+// Count one newly opened peer stream for rapid-reset ratio accounting.
+func gsFloodOpen(fl GsFlood) GsFlood {
+	return gsfloodWithOpened(fl, alWrap((gsfloodOpened(fl) + 1)))
+}
+
+// Count one peer RST_STREAM; returns nil once resets exceed opened/2 + 100 (CVE-2023-44487 rapid-reset cap).
+func gsFloodReset(fl GsFlood) *GsFlood {
+	nr := alWrap((gsfloodResets(fl) + 1))
+	if (nr > alWrap((alShr(gsfloodOpened(fl), 1) + 100))) {
+		return nil
+	} else {
+		return gsfloodWithResets(fl, nr)
+	}
+}
+
 // Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2).
 // local
 func connSpecificP(k string) bool {
@@ -684,14 +726,14 @@ func connSpecificP(k string) bool {
 		alEqual(k, "upgrade"))
 }
 
-// True when a header value holds no NUL, CR or LF byte.
+// True when a header value holds only RFC 9110 field-content bytes (HTAB, SP, VCHAR, obs-text; no CTL/DEL).
 // local
 func hvOkLoop(v string, i int64, n int64) bool {
 	if (i >= n) {
 		return true
 	} else if alTruthy(func() any {
 		c := alAt(v, i)
-		return ((c == 0) || (c == 10) || (c == 13))
+		return (((c < 32) && (!(c == 9))) || (c == 127))
 	}()) {
 		return nil
 	} else {
@@ -705,8 +747,7 @@ func wsByteP(c int64) bool {
 	return ((c == 32) || (c == 9))
 }
 
-// RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
-// SP or HTAB.
+// RFC 9113 Section 8.2.1 field value check: valid field-content bytes only and no leading or trailing SP/HTAB.
 // local
 func hvOk(v string) bool {
 	n := alLen(v)
@@ -714,19 +755,111 @@ func hvOk(v string) bool {
 		((n == 0) || (!(alTruthy(wsByteP(alAt(v, 0))) || alTruthy(wsByteP(alAt(v, alWrap((n - 1)))))))))
 }
 
-// True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte.
+// True for a lowercase RFC 9110 tchar byte (RFC 9113 Section 8.2.1 regular field-name alphabet).
+// local
+func hnTcharLowerP(c int64) bool {
+	return (((c >= 97) && (c <= 122)) ||
+		((c >= 48) && (c <= 57)) ||
+		(c == 45) ||
+		(c == 95) ||
+		(c == 46) ||
+		(c == 33) ||
+		(c == 35) ||
+		(c == 36) ||
+		(c == 37) ||
+		(c == 38) ||
+		(c == 39) ||
+		(c == 42) ||
+		(c == 43) ||
+		(c == 94) ||
+		(c == 96) ||
+		(c == 124) ||
+		(c == 126))
+}
+
+// True when a header name consists strictly of lowercase RFC 9110 tchar bytes.
 // local
 func hnOkLoop(k string, i int64, n int64) bool {
 	if (i >= n) {
 		return true
-	} else if alTruthy(func() any {
-		c := alAt(k, i)
-		return ((c <= 32) || (c >= 127) || ((c >= 65) && (c <= 90)) || (c == 58))
-	}()) {
-		return nil
-	} else {
+	} else if alTruthy(hnTcharLowerP(alAt(k, i))) {
 		return hnOkLoop(k, alWrap((i + 1)), n)
+	} else {
+		return nil
 	}
+}
+
+// True for a non-empty RFC 9110 token (tchar including A-Z, for :method).
+// local
+func pseudoTokenLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return (n > 0)
+	} else if alTruthy(func() any {
+		c := alAt(s, i)
+		return alOr(((c >= 65) && (c <= 90)), func() any { return hnTcharLowerP(c) })
+	}()) {
+		return pseudoTokenLoop(s, alWrap((i + 1)), n)
+	} else {
+		return nil
+	}
+}
+
+// True for an ASCII letter (A-Z or a-z).
+// local
+func asciiAlphaP(c int64) bool {
+	return (((c >= 65) && (c <= 90)) || ((c >= 97) && (c <= 122)))
+}
+
+// True for an RFC 3986 Section 3.1 scheme tail: *(ALPHA / DIGIT / "+" / "-" / ".").
+// local
+func pseudoSchemeLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else if alTruthy(func() any {
+		c := alAt(s, i)
+		return alOr(
+			asciiAlphaP(c),
+			func() any {
+				return (((c >= 48) && (c <= 57)) || (c == 43) || (c == 45) || (c == 46))
+			},
+		)
+	}()) {
+		return pseudoSchemeLoop(s, alWrap((i + 1)), n)
+	} else {
+		return nil
+	}
+}
+
+// True for a valid RFC 3986 :scheme pseudo-header.
+// local
+func pseudoSchemeOk(s string) bool {
+	return ((alLen(s) > 0) &&
+		alTruthy(asciiAlphaP(alAt(s, 0))) &&
+		alTruthy(pseudoSchemeLoop(s, 1, alLen(s))))
+}
+
+// True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path).
+// local
+func pseudoAuthorityOk(a string) bool {
+	n := alLen(a)
+	return ((n > 0) &&
+		alTruthy(pathOkLoop(a, 0, n)) &&
+		(bytesFindByte(a, 0, 64) < 0) &&
+		(bytesFindByte(a, 0, 47) < 0) &&
+		(bytesFindByte(a, 0, 63) < 0) &&
+		(bytesFindByte(a, 0, 35) < 0))
+}
+
+// True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).
+// local
+func pseudoPathOk(method string, scheme string, path string) bool {
+	n := alLen(path)
+	sl := stringDowncase(scheme)
+	return ((n > 0) &&
+		alTruthy(pathOkLoop(path, 0, n)) &&
+		((!(alEqual(sl, "http") || alEqual(sl, "https"))) ||
+			(alAt(path, 0) == 47) ||
+			(alEqual(method, "OPTIONS") && alEqual(path, "*"))))
 }
 
 // A failed header validation result carrying detail d.
@@ -797,7 +930,7 @@ func gsParseHdrs(pairs []struct{ Head string; Tail string }, trailersP bool, see
 	}
 }
 
-// Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1).
+// Check required request pseudo-headers and their syntax after parsing (RFC 9113 Section 8.3.1).
 func gsReqHdrs(pairs []struct{ Head string; Tail string }) GsReqHdrs {
 	r := gsParseHdrs(pairs, nil, nil, makeGsreqhdrs("", map[any]any{}, map[any]any{}), map[any]any{})
 	ps := gsreqhdrsPseudo(r)
@@ -805,12 +938,21 @@ func gsReqHdrs(pairs []struct{ Head string; Tail string }) GsReqHdrs {
 		return r
 	} else if (!(alHas(ps, ":method") && alHas(ps, ":scheme") && alHas(ps, ":path"))) {
 		return gsreqhdrsWithErr(r, "missing required pseudo-header")
-	} else if ((alLen(alGet(ps, ":method")) == 0) ||
-		(alLen(alGet(ps, ":scheme")) == 0) ||
-		(alLen(alGet(ps, ":path")) == 0)) {
-		return gsreqhdrsWithErr(r, "empty required pseudo-header")
 	} else {
-		return r
+		m := alGet(ps, ":method")
+		sc := alGet(ps, ":scheme")
+		p := alGet(ps, ":path")
+		if (!(alTruthy(pseudoTokenLoop(m, 0, alLen(m))))) {
+			return gsreqhdrsWithErr(r, "invalid :method pseudo-header")
+		} else if (!alTruthy(pseudoSchemeOk(sc))) {
+			return gsreqhdrsWithErr(r, "invalid :scheme pseudo-header")
+		} else if (!(alTruthy(pseudoPathOk(m, sc, p)))) {
+			return gsreqhdrsWithErr(r, "invalid :path pseudo-header")
+		} else if (alHas(ps, ":authority") && (!(alTruthy(pseudoAuthorityOk(alGet(ps, ":authority")))))) {
+			return gsreqhdrsWithErr(r, "invalid :authority pseudo-header")
+		} else {
+			return r
+		}
 	}
 }
 

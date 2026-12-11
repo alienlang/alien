@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 99 fns, 23 structs | 75 effectful]
+// [Alien pure view (cpp) | 100 fns, 23 structs | 75 effectful]
 // effects: spawn=9
 
 #include <any>
@@ -1965,7 +1965,15 @@ struct WssRdOut;
   ));
 }
 
-/// Validate the Upgrade request in order: request line, version, then headers.
+/// True when an HTTP/1.1 Upgrade request carries Transfer-Encoding or a non-zero/duplicate Content-Length
+/// (RFC 9112 / RFC 6455 request smuggling: body bytes would otherwise be parsed as WebSocket frames).
+// local
+[[nodiscard]] bool ws_req_body_framing_p(std::unordered_map<std::string, std::string> hdrs) {
+  return (al_has(hdrs, "transfer-encoding") ||
+    (al_has(hdrs, "content-length") && (!(al_equal(al_get(hdrs, "content-length"), "0")))));
+}
+
+/// Validate the Upgrade request in order: request line, body framing, version, then headers.
 /// Run the matching rejection and return nil, or run the success form.
 // macro
 [[nodiscard]] AlVal ws_upgrade_dispatch(auto path, auto hdrs, auto bad_req, auto bad_ver, auto bad_hdrs, auto ok) {
@@ -1975,7 +1983,8 @@ struct WssRdOut;
       sexp(
         al_sym("or"),
         sexp(al_sym("null"), al_unquote(path)),
-        sexp(al_sym("null"), al_unquote(hdrs))
+        sexp(al_sym("null"), al_unquote(hdrs)),
+        sexp(al_sym("ws-req-body-framing-p"), al_unquote(hdrs))
       ),
       al_unquote(bad_req),
       nullptr
@@ -2057,13 +2066,16 @@ struct WssRdOut;
   ));
 }
 
-/// t when the parsed 101 response hdrs is non-nil, upgrades to websocket, offers neither a subprotocol nor
-/// an extension (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
+/// t when the parsed 101 response hdrs is non-nil, carries no forbidden 1xx body framing headers
+/// (RFC 9112 Section 6.1/6.3), upgrades to websocket, offers neither a subprotocol nor an extension
+/// (the client offered none), and carries the exact expected Sec-WebSocket-Accept.
 // macro
 [[nodiscard]] AlVal ws_client_resp_ok_p(auto hdrs, auto expected_accept) {
   return al_quasiquote(sexp(
     al_sym("and"),
     sexp(al_sym("not"), sexp(al_sym("null"), al_unquote(hdrs))),
+    sexp(al_sym("not"), sexp(al_sym("has"), al_unquote(hdrs), "transfer-encoding")),
+    sexp(al_sym("not"), sexp(al_sym("has"), al_unquote(hdrs), "content-length")),
     sexp(
       al_sym("wire/header-has-token-ci"),
       sexp(al_sym("get-or"), al_unquote(hdrs), "upgrade", ""),
