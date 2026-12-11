@@ -4472,8 +4472,19 @@ xav_amir_blk_desc(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap, J
                                 false -> nil
                             end
                         ),
+                        {values, Zb, Zm} = xav_zero_guard_edge(
+                            Imap,
+                            S,
+                            E,
+                            L2b,
+                            Nb1,
+                            case (is_list(Pre) andalso Pre =/= []) of
+                                true -> al_nth(0, Pre);
+                                false -> nil
+                            end
+                        ),
                         case (Gb >= 0) of
-                            true -> {values, Gb, Gm, -1, 0};
+                            true -> {values, Gb, Gm, Zb, Zm};
                             false ->
                                 {values, Ib, Im} = xav_impl_guard_edge(
                                     Imap,
@@ -4483,17 +4494,6 @@ xav_amir_blk_desc(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap, J
                                     Nb1,
                                     case (is_list(Pre) andalso Pre =/= []) of
                                         true -> al_nth(1, Pre);
-                                        false -> nil
-                                    end
-                                ),
-                                {values, Zb, Zm} = xav_zero_guard_edge(
-                                    Imap,
-                                    S,
-                                    E,
-                                    L2b,
-                                    Nb1,
-                                    case (is_list(Pre) andalso Pre =/= []) of
-                                        true -> al_nth(0, Pre);
                                         false -> nil
                                     end
                                 ),

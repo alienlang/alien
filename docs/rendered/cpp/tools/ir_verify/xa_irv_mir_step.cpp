@@ -4954,8 +4954,16 @@ inline std::string al_read_file(const std::string&) { return {}; }
           nb1,
           al_if(al_is_pair(pre), [&]() { return al_nth(int64_t{0}, pre); }, [&]() { return nullptr; })
         );
+        const auto [zb, zm] = xav_zero_guard_edge(
+          imap,
+          s,
+          e,
+          l2b,
+          nb1,
+          al_if(al_is_pair(pre), [&]() { return al_nth(int64_t{0}, pre); }, [&]() { return nullptr; })
+        );
         if (gb >= int64_t{0}) {
-          return std::make_tuple(gb, gm, int64_t{-1}, int64_t{0});
+          return std::make_tuple(gb, gm, zb, zm);
         } else {
           const auto [ib, im] = xav_impl_guard_edge(
             imap,
@@ -4964,14 +4972,6 @@ inline std::string al_read_file(const std::string&) { return {}; }
             l2b,
             nb1,
             al_if(al_is_pair(pre), [&]() { return al_nth(int64_t{1}, pre); }, [&]() { return nullptr; })
-          );
-          const auto [zb, zm] = xav_zero_guard_edge(
-            imap,
-            s,
-            e,
-            l2b,
-            nb1,
-            al_if(al_is_pair(pre), [&]() { return al_nth(int64_t{0}, pre); }, [&]() { return nullptr; })
           );
           if (ib >= int64_t{0}) {
             return std::make_tuple(ib, im, zb, zm);

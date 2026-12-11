@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 83 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 84 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5256,6 +5256,202 @@ function xavPolPosFp3Cases() {
         [19n, 5n],
         [21n]
       ])
+    ],
+    [
+      "fp3-pos-and-ri-copy-fx7",
+      true,
+      xavPolDump("xfn_fp3p8", 2n, [
+        [0n, "xfn_fp3p8"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 2n],
+        [18n, 3n],
+        [20n, 7n],
+        [12n, 4n, 64n],
+        [1n, 1n, 7n],
+        [1n, 2n, 1n],
+        [31n, 2n, 7n],
+        [5n, "e", 9n],
+        [4n, 0n, 7n],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 9n],
+        [23n, 1n, 1n],
+        [3n, 5n, -24n, 1n],
+        [9n, "rt_b_cons"],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ],
+    [
+      "fp3-pos-and-ri-setcc-movzx-jne",
+      true,
+      xavPolDump("xfn_fp3p9", 2n, [
+        [0n, "xfn_fp3p9"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 2n],
+        [18n, 3n],
+        [20n, 7n],
+        [12n, 4n, 64n],
+        [1n, 1n, 7n],
+        [1n, 2n, 1n],
+        [31n, 2n, 7n],
+        [140n, "e", 6n],
+        [141n, 6n],
+        [5n, "ne", 9n],
+        [23n, 1n, 1n],
+        [3n, 5n, -24n, 1n],
+        [4n, 6n, 7n],
+        [9n, "rt_b_cons"],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n],
+        [0n, 9n],
+        [3n, 5n, -24n, 6n],
+        [9n, "rt_b_cons"],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ],
+    [
+      "fp3-pos-fx-guard-slot-intervening-load",
+      true,
+      xavPolDump("xfn_fp3p10", 2n, [
+        [0n, "xfn_fp3p10"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 2n],
+        [18n, 3n],
+        [20n, 7n],
+        [12n, 4n, 64n],
+        [3n, 5n, -48n, 6n],
+        [3n, 5n, -56n, 7n],
+        [2n, 1n, 5n, -56n],
+        [2n, 2n, 5n, -48n],
+        [13n, 1n, 7n],
+        [5n, "ne", 9n],
+        [9n, "rt_b_cons"],
+        [2n, 0n, 5n, -56n],
+        [12n, 0n, 8n],
+        [3n, 5n, -24n, 0n],
+        [4n, 7n, 7n],
+        [4n, 6n, 7n],
+        [9n, "rt_b_cons"],
+        [0n, 9n],
+        [4n, 0n, 7n],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ])
+    ]
+  ];
+}
+
+/**
+ * Companion negative cases for `and r, 7; setcc; movzx; jcc` copy-clobber and `xav-fx-guard-slot` intervening
+ * store / register-clobber boundaries.
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavPolNegFp3bCases() {
+  return [
+    [
+      "fp3-neg-and-ri-setcc-clobbers-copy",
+      true,
+      xavPolDump("xfn_fp3n3b", 2n, [
+        [0n, "xfn_fp3n3b"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 2n],
+        [18n, 3n],
+        [20n, 7n],
+        [12n, 4n, 64n],
+        [1n, 1n, 7n],
+        [1n, 2n, 1n],
+        [31n, 2n, 7n],
+        [140n, "e", 1n],
+        [141n, 1n],
+        [5n, "ne", 9n],
+        [3n, 5n, -24n, 1n],
+        [9n, "rt_b_cons"],
+        [0n, 9n],
+        [4n, 0n, 7n],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "R1 violation"
+    ],
+    [
+      "fp3-neg-fx-guard-slot-intervening-store",
+      true,
+      xavPolDump("xfn_fp3n3c", 2n, [
+        [0n, "xfn_fp3n3c"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 2n],
+        [18n, 3n],
+        [20n, 7n],
+        [12n, 4n, 64n],
+        [4n, 6n, 7n],
+        [3n, 5n, -56n, 7n],
+        [2n, 1n, 5n, -56n],
+        [3n, 5n, -56n, 6n],
+        [13n, 1n, 7n],
+        [5n, "ne", 9n],
+        [2n, 0n, 5n, -56n],
+        [12n, 0n, 8n],
+        [3n, 5n, -24n, 0n],
+        [9n, "rt_b_cons"],
+        [0n, 9n],
+        [4n, 0n, 7n],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "R1 violation"
+    ],
+    [
+      "fp3-neg-fx-guard-slot-intervening-clobber-tr",
+      true,
+      xavPolDump("xfn_fp3n3d", 2n, [
+        [0n, "xfn_fp3n3d"],
+        [18n, 5n],
+        [1n, 5n, 4n],
+        [20n, 2n],
+        [18n, 3n],
+        [20n, 7n],
+        [12n, 4n, 64n],
+        [4n, 6n, 7n],
+        [3n, 5n, -56n, 6n],
+        [3n, 5n, -64n, 7n],
+        [2n, 1n, 5n, -56n],
+        [2n, 1n, 5n, -64n],
+        [13n, 1n, 7n],
+        [5n, "ne", 9n],
+        [2n, 0n, 5n, -56n],
+        [12n, 0n, 8n],
+        [3n, 5n, -24n, 0n],
+        [9n, "rt_b_cons"],
+        [0n, 9n],
+        [4n, 0n, 7n],
+        [2n, 3n, 5n, -16n],
+        [1n, 4n, 5n],
+        [19n, 5n],
+        [21n]
+      ]),
+      "R1 violation"
     ]
   ];
 }
@@ -5304,7 +5500,7 @@ function xavPolNegFp3Cases() {
         [4n, 2n, 8n],
         [31n, 2n, 1n],
         [1n, 6n, 2n],
-        [31n, 6n, 7n],
+        [31n, 6n, 8n],
         [5n, "e", 9n],
         [4n, 0n, 7n],
         [2n, 3n, 5n, -16n],
@@ -7968,7 +8164,7 @@ function xavRunV1PolicyTests(rtA) {
                         append(
                           xavPolNegIsrCases(),
                           append(
-                            append(xavPolNegTsvAll(), xavPolNegFp3Cases()),
+                            append(xavPolNegTsvAll(), append(xavPolNegFp3Cases(), xavPolNegFp3bCases())),
                             append(
                               xavPolNegBsxCases(),
                               append(

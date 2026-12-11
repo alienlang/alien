@@ -3632,11 +3632,11 @@ private func xavAmirBlkDesc(_ b: Int64, _ nb: Int64, _ bmap: XaiBlkVec, _ imap: 
             let (fxBlk, fxMask, zBlk, zMask) = ({
                 let pre = (Int64(eqM.count) == 0 ? nil : eqM[b])
                 let (gb, gm) = xavFxGuardEdge(imap, s, e, l2b, nb1, (pairp(pre) ? nth(0, pre) : nil))
+                let (zb, zm) = xavZeroGuardEdge(imap, s, e, l2b, nb1, (pairp(pre) ? nth(0, pre) : nil))
                 if gb >= 0 {
-                    return (gb, gm, -1, 0)
+                    return (gb, gm, zb, zm)
                 } else {
                     let (ib, im) = xavImplGuardEdge(imap, s, e, l2b, nb1, (pairp(pre) ? nth(1, pre) : nil))
-                    let (zb, zm) = xavZeroGuardEdge(imap, s, e, l2b, nb1, (pairp(pre) ? nth(0, pre) : nil))
                     if ib >= 0 {
                         return (ib, im, zb, zm)
                     } else {
