@@ -950,6 +950,9 @@ fun xaAirLRoUpdIdx(bn: Any?, argc: Any?): Any? {
         (argc == 9L && bn == "ext-bytes-f32-dot-batch") -> {
             return 8L
         }
+        (argc == 4L && bn == "ext-bytes-f32-beam-search") -> {
+            return 3L
+        }
         (argc == 9L && bn == "u8-vec-png-unfilter-row") -> {
             return 2L
         }

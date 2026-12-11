@@ -1901,6 +1901,22 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
           } else {
             return 1n;
           }
+        } else if ((al_equal(argc, 5n) && al_equal(hn, "ext-bytes-f32-certify-slab"))) {
+          if (al_equal(idx, 0n)) {
+            return "ext-bytes";
+          } else {
+            return 1n;
+          }
+        } else if ((al_equal(argc, 4n) && al_equal(hn, "ext-bytes-f32-beam-search"))) {
+          if (al_equal(idx, 0n)) {
+            return "f32-vec";
+          } else if (al_equal(idx, 1n)) {
+            return "ext-bytes";
+          } else if (al_equal(idx, 2n)) {
+            return "i64-vec";
+          } else {
+            return "f64-vec";
+          }
         } else {
           return 0n;
         }

@@ -6813,6 +6813,64 @@ func xaBeWasmDietCompactFbipBeamRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_fbip_ext_bytes_f32_beam_search",
+			[]any{
+				[]any{alSym("q"), alSym("val")},
+				[]any{alSym("eb"), alSym("val")},
+				[]any{alSym("meta"), alSym("val")},
+				[]any{alSym("s"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("=="),
+					[]any{alSym("call"), "rt_w1d_eb_beam_chk", alSym("q"), alSym("eb"), alSym("meta"), alSym("s")},
+					0,
+				},
+				[]any{alSym("ret"), []any{nil}},
+			},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{
+						alSym("c"),
+						alSym("val"),
+						[]any{
+							alSym("if"),
+							[]any{alSym("!="), []any{alSym("call"), "rt_w1d_f64v_inplace", alSym("s")}, 0},
+							alSym("s"),
+							[]any{alSym("call"), "rt_w1d_f64v_copy", alSym("s")},
+						},
+					},
+				},
+				[]any{
+					alSym("let-mv"),
+					[]any{[]any{alSym("base"), alSym("i64")}, []any{alSym("_blen"), alSym("i64")}},
+					[]any{alSym("call"), "rt_ext_bytes_resolve", alSym("eb")},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("=="),
+							[]any{
+								alSym("call"),
+								"rt_w1d_eb_beam_run",
+								[]any{alSym("val->i64"), alSym("q")},
+								alSym("base"),
+								[]any{alSym("val->i64"), alSym("meta")},
+								[]any{alSym("val->i64"), alSym("c")},
+							},
+							0,
+						},
+						[]any{alSym("ret"), []any{nil}},
+					},
+				},
+				[]any{alSym("ret"), alSym("c")},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_fbip_f32_vec_rng_select",
 			[]any{
 				[]any{alSym("g"), alSym("val")},

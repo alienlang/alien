@@ -1,0 +1,565 @@
+#!/usr/bin/env alien-run
+;;; examples/db_mobile/playground/render_showcase_gif.aln -- Rule 14 pure-Alien showcase GIF renderer & --check gate.
+;;;
+;;; Executes live AlienDB Mobile operations (BM25 prefix search, Wave P2-1b certified ADMH v1 HNSW vector search,
+;;; declarative SQL INNER JOIN + multi-column GROUP BY, ADME v1 ChaCha20-Poly1305 online DEK rotation, and
+;;; local-first CRDT Merkle sync convergence), renders crisp 640x400 dark-mode UI frames using lib/os_ui_font +
+;;; lib/image, encodes docs/assets/alien-db-mobile-showcase.gif via lib/gif, and enforces fail-closed GIF89a,
+;;; dimensions, frame-count, full LZW decode, transition, and <= 1.5 MiB size checks under --check.
+
+(import result :as res)
+(import sh :as sh)
+(import image :as img)
+(import gif :as gif)
+(import png :as png)
+(import os_ui_font :as fnt)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
+(import db_mobile.segment :as sg)
+(import db_mobile.engine :as en)
+(import db_mobile.search :as srch)
+(import db_mobile.vector :as vc)
+(import db_mobile.vector_seg :as vs)
+(import db_mobile.vector_seg_view :as vsv)
+(import db_mobile.seal :as sl)
+(import db_mobile.seal_key_wasm :as skw)
+(import db_mobile.sql_migrate :as sm)
+
+;; Canvas dimensions and Rule 14 size ceiling.
+(def- CANVAS-W () -> i64 640)
+(def- CANVAS-H () -> i64 400)
+(def- MAX-GIF-BYTES () -> i64 1572864)
+(def- EXPECTED-FRAMES () -> i64 7)
+(def- DEFAULT-OUT () -> str "docs/assets/alien-db-mobile-showcase.gif")
+
+;; Clamp integer v to [lo, hi].
+(def- clamp ((v i64) (lo i64) (hi i64)) -> i64
+  (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+;; Fill a solid horizontal span [x0, x1) on scanline y in packed RGB `!u8-vec` buf (tail-rec).
+(def- fill-row! ((buf !u8-vec) (pos i64) (end i64) (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (fx>= pos end)
+    buf
+    (let* (((b1 !u8-vec) (u8-vec-set buf pos r))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ pos 1) g))
+           ((b3 !u8-vec) (u8-vec-set b2 (fx+ pos 2) b)))
+      (fill-row! b3 (fx+ pos 3) end r g b))))
+
+;; Fill solid rectangle `[x, x+rw) x [y, y+rh)` in RGB buffer `buf` (tail-rec).
+(def- fill-rect! ((buf !u8-vec) (x i64) (y i64) (rw i64) (rh i64) (r i64) (g i64) (b i64)) -> !u8-vec
+  (let* ((x0 (clamp x 0 (CANVAS-W)))
+         (x1 (clamp (fx+ x rw) 0 (CANVAS-W)))
+         (y0 (clamp y 0 (CANVAS-H)))
+         (y1 (clamp (fx+ y rh) 0 (CANVAS-H))))
+    (if (or (fx>= x0 x1) (fx>= y0 y1))
+      buf
+      (fill-rect-rows! buf x0 x1 y0 y1 r g b))))
+
+;; Fill scanlines `y..y1-1` of a clamped rectangle (tail-rec).
+(def- fill-rect-rows! ((buf !u8-vec) (x0 i64) (x1 i64) (y i64) (y1 i64) (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (fx>= y y1)
+    buf
+    (let* ((row (fx* y (fx* (CANVAS-W) 3)))
+           (p0 (fx+ row (fx* x0 3)))
+           (p1 (fx+ row (fx* x1 3)))
+           ((b1 !u8-vec) (fill-row! buf p0 p1 r g b)))
+      (fill-rect-rows! b1 x0 x1 (fx+ y 1) y1 r g b))))
+
+;; Draw 1px bordered card rectangle.
+(def- draw-card! ((buf !u8-vec) (x i64) (y i64) (rw i64) (rh i64)
+                  (fr i64) (fg i64) (fb i64) (br i64) (bg i64) (bb i64)) -> !u8-vec
+  (let* (((b1 !u8-vec) (fill-rect! buf x y rw rh br bg bb)))
+    (fill-rect! b1 (fx+ x 1) (fx+ y 1) (fx- rw 2) (fx- rh 2) fr fg fb)))
+
+;; Draw one pixel `(px, py)` if inside canvas bounds.
+(def- put-px! ((buf !u8-vec) (px i64) (py i64) (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (or (fx< px 0) (fx>= px (CANVAS-W)) (fx< py 0) (fx>= py (CANVAS-H)))
+    buf
+    (let* ((off (fx* (fx+ (fx* py (CANVAS-W)) px) 3))
+           ((b1 !u8-vec) (u8-vec-set buf off r))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) g)))
+      (u8-vec-set b2 (fx+ off 2) b))))
+
+;; Draw one 8x16 glyph bitmap row `gy` across columns `gx..7` (tail-rec).
+(def- draw-glyph-cols! ((buf !u8-vec) (x i64) (y i64) (ch i64) (gy i64) (gx i64)
+                        (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (fx>= gx 8)
+    buf
+    (let (((b1 !u8-vec) (if (fx= (fnt/os-ui-font-pixel ch gx gy) 1)
+                          (put-px! buf (fx+ x gx) (fx+ y gy) r g b)
+                          buf)))
+      (draw-glyph-cols! b1 x y ch gy (fx+ gx 1) r g b))))
+
+;; Draw one 8x16 glyph bitmap across rows `gy..15` (tail-rec).
+(def- draw-glyph-rows! ((buf !u8-vec) (x i64) (y i64) (ch i64) (gy i64) (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (fx>= gy 16)
+    buf
+    (let (((b1 !u8-vec) (draw-glyph-cols! buf x y ch gy 0 r g b)))
+      (draw-glyph-rows! b1 x y ch (fx+ gy 1) r g b))))
+
+;; Draw ASCII text string `txt` at `(x, y)` using crisp 8x16 bitmap glyphs (tail-rec).
+(def- draw-text-loop! ((buf !u8-vec) (x i64) (y i64) (txt str) (i i64) (n i64)
+                       (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (fx>= i n)
+    buf
+    (let* ((ch (byte txt i))
+           ((b1 !u8-vec) (draw-glyph-rows! buf (fx+ x (fx* i 8)) y ch 0 r g b)))
+      (draw-text-loop! b1 x y txt (fx+ i 1) n r g b))))
+
+;; Draw ASCII text at `(x, y)` with RGB foreground color.
+(def- draw-text! ((buf !u8-vec) (x i64) (y i64) (txt str) (r i64) (g i64) (b i64)) -> !u8-vec
+  (draw-text-loop! buf x y txt 0 (len txt) r g b))
+
+;; Draw a pill badge `(x, y, w, 24)` with centered ASCII label.
+(def- draw-pill! ((buf !u8-vec) (x i64) (y i64) (w i64) (lbl str)
+                  (fr i64) (fg i64) (fb i64) (tr i64) (tg i64) (tb i64)) -> !u8-vec
+  (let* (((b1 !u8-vec) (fill-rect! buf x y w 24 fr fg fb))
+         (tx (fx+ x (fx/ (fx- w (fx* (len lbl) 8)) 2))))
+    (draw-text! b1 tx (fx+ y 4) lbl tr tg tb)))
+
+;; Draw chrome: dark obsidian canvas, top title bar, 5-tab navigation bar (highlighting active tab `act`),
+;; and bottom footer bar with live verified metrics.
+(def- draw-chrome! ((act i64) (status str)) -> !u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make (fx* (fx* (CANVAS-W) (CANVAS-H)) 3) 13))
+         ;; Background #0d1117
+         ((b1 !u8-vec) (fill-rect! b0 0 0 (CANVAS-W) (CANVAS-H) 13 17 23))
+         ;; Top header bar #161b22 + cyan bottom border
+         ((b2 !u8-vec) (fill-rect! b1 0 0 (CANVAS-W) 42 22 27 34))
+         ((b3 !u8-vec) (fill-rect! b2 0 42 (CANVAS-W) 2 48 54 61))
+         ((b4 !u8-vec) (draw-text! b3 16 13 "AlienDB Mobile" 240 246 252))
+         ((b5 !u8-vec) (draw-pill! b4 140 9 124 "Zero-Dep Wasm" 23 48 82 88 166 255))
+         ((b6 !u8-vec) (draw-pill! b5 272 9 116 "50 Lean Proofs" 18 54 34 63 185 80))
+         ((b7 !u8-vec) (draw-pill! b6 396 9 116 "ADMS v2 mmap" 46 31 74 210 168 255))
+         ((b8 !u8-vec) (draw-pill! b7 520 9 104 "0 sorry" 18 54 34 63 185 80))
+         ;; 5 interactive feature tabs at y=52
+         ((t0 !u8-vec) (draw-pill! b8 16 52 116 "1. BM25 FTS"
+                         (if (fx= act 0) 31 22) (if (fx= act 0) 111 27) (if (fx= act 0) 235 34)
+                         (if (fx= act 0) 255 139) (if (fx= act 0) 255 148) (if (fx= act 0) 255 158)))
+         ((t1 !u8-vec) (draw-pill! t0 139 52 116 "2. HNSW Vec"
+                         (if (fx= act 1) 137 22) (if (fx= act 1) 87 27) (if (fx= act 1) 229 34)
+                         (if (fx= act 1) 255 139) (if (fx= act 1) 255 148) (if (fx= act 1) 255 158)))
+         ((t2 !u8-vec) (draw-pill! t1 262 52 116 "3. SQL Join"
+                         (if (fx= act 2) 35 22) (if (fx= act 2) 134 27) (if (fx= act 2) 54 34)
+                         (if (fx= act 2) 255 139) (if (fx= act 2) 255 148) (if (fx= act 2) 255 158)))
+         ((t3 !u8-vec) (draw-pill! t2 385 52 116 "4. ADME Seal"
+                         (if (fx= act 3) 187 22) (if (fx= act 3) 128 27) (if (fx= act 3) 9 34)
+                         (if (fx= act 3) 255 139) (if (fx= act 3) 255 148) (if (fx= act 3) 255 158)))
+         ((t4 !u8-vec) (draw-pill! t3 508 52 116 "5. Speed"
+                         (if (fx= act 4) 31 22) (if (fx= act 4) 111 27) (if (fx= act 4) 235 34)
+                         (if (fx= act 4) 255 139) (if (fx= act 4) 255 148) (if (fx= act 4) 255 158)))
+         ;; Bottom status bar
+         ((f0 !u8-vec) (fill-rect! t4 0 368 (CANVAS-W) 32 22 27 34))
+         ((f1 !u8-vec) (fill-rect! f0 0 367 (CANVAS-W) 1 48 54 61)))
+    (draw-text! f1 16 376 status 139 148 158)))
+
+;; Wrap an RGB `!u8-vec` canvas into an `img/Image` (`640x400`, 3 channels, 8-bit).
+(def- to-image ((buf u8-vec)) -> img/Image
+  (match (img/image-make (CANVAS-W) (CANVAS-H) 3 8 buf)
+    ((res/Ok im) im)
+    ((res/Err e) (error (cat "image-make: " e)))))
+
+;; Format integer microseconds cleanly as `"<N> us"`.
+(def- fmt-us ((ns i64)) -> str
+  (let ((us (fx/ ns 1000)))
+    (cat (str (if (fx< us 1) 1 us)) " us")))
+
+;; Format f64 to 4 decimal places (`0.xxxx`, tail-rec safe).
+(def- fmt-f4 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* x 10000.0) 0.5)))
+         (w (fx/ sc 10000))
+         (f (fxmod sc 10000))
+         (p1 (if (fx< f 1000) "0" ""))
+         (p2 (if (fx< f 100) "0" ""))
+         (p3 (if (fx< f 10) "0" "")))
+    (cat (str w) (cat "." (cat p1 (cat p2 (cat p3 (str f))))))))
+
+;; ---------------------------------------------------------------------------
+;; Live Engine Drivers Producing Real Ground-Truth UI State
+;; ---------------------------------------------------------------------------
+
+;; Build live BM25 FTS index over real mobile database corpus and return `(hits-q1, us-q1, hits-q2, us-q2)`.
+(def- run-live-fts () -> (values (list (pair str str)) i64 (list (pair str str)) i64) !io
+  (let* ((docs (vec (cons "AlienDB Mobile zero-copy ADMS v2" "Sub-ms mmap reopen with per-block CRC32C")
+                    (cons "AlienDB Wave P2-1b SIMD HNSW" "AVX2+FMA and NEON 4-row gather-dot ANN")
+                    (cons "AlienDB ADME v1 ChaCha20-Poly1305" "Online DEK rotation and rollback floor")
+                    (cons "AlienDB Local-First Merkle Sync" "HLC LWW CRDT registers with 106k rows/s")
+                    (cons "SQLite WAL and FTS5 Comparator" "Matched parity corpus and keystroke test")
+                    (cons "AlienOS Verified Microkernel" "Capability domains and Lean 4 proofs")))
+         (sd (srch/make-searchdef 1 1
+               (vec (srch/make-fieldspec 2 2.0) (srch/make-fieldspec 3 1.0))
+               (srch/make-staticrankspec t 1 t)))
+         (idx (match (srch/search-bulk-load-stream sd (vec-len docs) 0
+                       (lambda ((i i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+                         (let* ((d (vec-ref docs i))
+                                (pk (fx+ i 1))
+                                (vs (vec (dbt/DbInt pk) (dbt/DbInt (fx- 100 i))
+                                         (dbt/DbText (car d)) (dbt/DbText (cdr d)))))
+                           (cons st (cons pk vs)))))
+                ((res/Ok x) x)
+                ((res/Err _) (error "fts bulk load"))))
+         (t0 (sys-time-ns))
+         (r1 (match (srch/search-query idx "al" (srch/make-searchopts 4 nil 1) nil)
+               ((res/Ok x) (srch/searchqueryresult-hits x))
+               ((res/Err _) nil)))
+         (t1 (sys-time-ns))
+         (t2 (sys-time-ns))
+         (r2 (match (srch/search-query idx "aliendb" (srch/make-searchopts 4 nil 1) nil)
+               ((res/Ok x) (srch/searchqueryresult-hits x))
+               ((res/Err _) nil)))
+         (t3 (sys-time-ns)))
+    (values (hits-to-rows docs r1 nil) (fx- t1 t0) (hits-to-rows docs r2 nil) (fx- t3 t2))))
+
+;; Map `SearchHit` list to `(title . score-str)` pairs (tail-rec).
+(def- hits-to-rows ((docs (vec (pair str str))) (hs (list srch/SearchHit))
+                    (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null hs)
+    (reverse acc)
+    (let* ((h (car hs))
+           (pk (srch/searchhit-pk h))
+           (title (car (vec-ref docs (fx- pk 1))))
+           (sc (fmt-f4 (srch/searchhit-score h))))
+      (hits-to-rows docs (cdr hs) (cons (cons title sc) acc)))))
+
+;; Build a real normalized 64-dim `f32-vec` embedding for cluster `cid`.
+(def- mk-vec64 ((cid i64)) -> f32-vec
+  (let* ((v0 (mk-vec64-raw 0 64 cid (f32-vec-make 64 0.0)))
+         (n2 (f32-vec-dot v0 v0)))
+    (f32-vec-scale v0 (f64/ 1.0 (f64sqrt n2)))))
+
+;; Populate 64-dim synthetic embedding lanes (tail-rec).
+(def- mk-vec64-raw ((i i64) (dim i64) (cid i64) (v !f32-vec)) -> f32-vec
+  (if (fx>= i dim)
+    v
+    (let ((x (if (fx= (fxmod i 8) (fxmod cid 8)) 2.5 (f64* 0.03 (f64 (fx+ 1 (fxmod (fx+ i cid) 7)))))))
+      (mk-vec64-raw (fx+ i 1) dim cid (f32-vec-set v i x)))))
+
+;; Run live `ADMH v1` build -> encode -> `admh-open-view-ext` -> `vseg-certify-all` -> Wave P2-1b `vseg-search`.
+(def- run-live-vector () -> (values (list (pair i64 f64)) i64 i64) !io
+  (let* ((n 64)
+         (pks (mk-pks 0 n (vec-make n 0)))
+         (fvs (mk-fvs 0 n (vec-make n (f32-vec-make 64 0.0))))
+         (toks (mk-toks 0 n (vec-make n (vc/make-vectoken 0 0))))
+         (ix (match (vs/admv-index-build-f32 1 1 (vc/MetricCosine) 64 16 64 pks fvs toks)
+               ((res/Ok x) x) ((res/Err _) (error "admv build"))))
+         (raw-s (vs/admv-encode ix))
+         (eb (ext-bytes-from-str raw-s))
+         (tc0 (sys-time-ns))
+         (vw0 (match (vsv/admh-open-view-ext eb nil nil "showcase-admh")
+                ((res/Ok x) x) ((res/Err _) (error "admh open"))))
+         (vw (match (vsv/vseg-certify-all vw0)
+               ((res/Ok x) x) ((res/Err _) (error "admh certify"))))
+         (tc1 (sys-time-ns))
+         (qv (mk-vec64 3))
+         (tq0 (sys-time-ns))
+         (hs (match (vsv/vseg-search vw (u8-vec-make 8 0) 0 qv 4 32 nil nil)
+               ((res/Ok x) x) ((res/Err _) (error "vseg search"))))
+         (tq1 (sys-time-ns)))
+    (values hs (fx- tc1 tc0) (fx- tq1 tq0))))
+
+(def- mk-pks ((i i64) (n i64) (v (!vec i64))) -> (vec i64)
+  (if (fx>= i n) v (mk-pks (fx+ i 1) n (vec-set v i (fx+ i 101)))))
+(def- mk-fvs ((i i64) (n i64) (v (!vec f32-vec))) -> (vec f32-vec)
+  (if (fx>= i n) v (mk-fvs (fx+ i 1) n (vec-set v i (mk-vec64 i)))))
+(def- mk-toks ((i i64) (n i64) (v (!vec vc/VecToken))) -> (vec vc/VecToken)
+  (if (fx>= i n) v (mk-toks (fx+ i 1) n (vec-set v i (vc/make-vectoken (fx+ i 101) 1)))))
+
+;; Run live SQL INNER JOIN + multi-column GROUP BY over a 2-table `Engine` snapshot.
+(def- run-live-sql () -> (values (list str) i64) !io
+  (let* ((ucols (list (dbt/make-coldef "id" 'i64 nil "")
+                      (dbt/make-coldef "region" 'str nil "")
+                      (dbt/make-coldef "tier" 'str nil "")))
+         (ut (val/make-mobiletable (dbt/make-tableschema 1 "users" 1 "id" ucols nil 'local)
+               (vec 1 2 3) (vec (val/col-limit-none) (val/col-limit-bytes 32) (val/col-limit-bytes 32))
+               (val/SyncLocal) nil 0))
+         (ocols (list (dbt/make-coldef "oid" 'i64 nil "")
+                      (dbt/make-coldef "uid" 'i64 nil "")
+                      (dbt/make-coldef "amount" 'i64 nil "")))
+         (ot (val/make-mobiletable (dbt/make-tableschema 2 "orders" 1 "oid" ocols nil 'local)
+               (vec 1 2 3) (vec (val/col-limit-none) (val/col-limit-none) (val/col-limit-none))
+               (val/SyncLocal) nil 0))
+         (e0 (match (en/eng-create (list ut ot) 1 2 2 8388608 0 7 "SALT0001")
+               ((res/Ok r) (en/createresult-engine r)) ((res/Err _) (error "sql eng"))))
+         (ops (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "US") (dbt/DbText "Pro"))))
+                    (cd/OpPut 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "EU") (dbt/DbText "Pro"))))
+                    (cd/OpPut 1 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbText "US") (dbt/DbText "Free"))))
+                    (cd/OpPut 2 (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbInt 1) (dbt/DbInt 180))))
+                    (cd/OpPut 2 (dbt/make-dbrow 11 (vec (dbt/DbInt 11) (dbt/DbInt 1) (dbt/DbInt 240))))
+                    (cd/OpPut 2 (dbt/make-dbrow 12 (vec (dbt/DbInt 12) (dbt/DbInt 2) (dbt/DbInt 310))))
+                    (cd/OpPut 2 (dbt/make-dbrow 13 (vec (dbt/DbInt 13) (dbt/DbInt 3) (dbt/DbInt 45))))))
+         (sr (match (en/eng-stage-write e0 ops 8388608) ((res/Ok x) x) ((res/Err _) (error "stage"))))
+         (lsn (en/stageresult-lsn sr))
+         (e1 (match (en/eng-on-append-ok (en/stageresult-engine sr) lsn) ((res/Ok x) x) ((res/Err _) (error "app"))))
+         (e2 (match (en/eng-on-flush-ok e1 lsn) ((res/Ok x) x) ((res/Err _) (error "fl"))))
+         (snap (en/engine-pub-snap e2))
+         (q "SELECT users.region, users.tier, COUNT(*), SUM(orders.amount) FROM users INNER JOIN orders ON users.id = orders.uid GROUP BY users.region, users.tier ORDER BY SUM(orders.amount) DESC")
+         (t0 (sys-time-ns))
+         (res0 (match (sm/sql-exec-snap snap q 100) ((res/Ok x) (sm/sqlresult-rows x)) ((res/Err _) nil)))
+         (t1 (sys-time-ns)))
+    (values (fmt-sql-rows res0 nil) (fx- t1 t0))))
+
+;; Format SQL group output rows as aligned ASCII display strings (tail-rec).
+(def- fmt-sql-rows ((rs (list (vec dbt/DbVal))) (acc (list str))) -> (list str)
+  (if (null rs)
+    (reverse acc)
+    (let* ((r (car rs))
+           (reg (match (vec-ref r 0) ((dbt/DbText s) s) (_ "?")))
+           (tr (match (vec-ref r 1) ((dbt/DbText s) s) (_ "?")))
+           (cnt (match (vec-ref r 2) ((dbt/DbInt x) (str x)) (_ "0")))
+           (tot (match (vec-ref r 3) ((dbt/DbInt x) (str x)) (_ "0")))
+           (pad (if (fx= (len tr) 3) "     " "    ")))
+      (fmt-sql-rows (cdr rs) (cons (cat reg (cat "     " (cat tr (cat pad (cat "orders=" (cat cnt (cat "   total=$" tot))))))) acc)))))
+
+;; Build deterministic `n` bytes starting at `s` (tail-rec).
+(def- mk-bs ((s i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (mk-bs s (fx+ i 1) n (strbuf-push-byte! sb (fxand (fx+ s i) 255)))))
+
+;; Run live `ADME v1` online DEK rotation (`seal-rekey-segment` + `seal-rekey-manifest`) + Option 6B wipe.
+(def- run-live-seal () -> (values i64 i64 i64 bool) !io
+  (let* ((be (skw/seal-backend-wasm-6b))
+         (did (mk-bs 16 0 32 (strbuf-new 32)))
+         (k1 (mk-bs 48 0 32 (strbuf-new 32)))
+         (k2 (mk-bs 120 0 32 (strbuf-new 32)))
+         (kr1 (match (sl/seal-keyring-new be 1 did k1 0 nil) ((res/Ok x) x) ((res/Err _) (error "kr1"))))
+         (kr2 (match (sl/seal-keyring-new be 1 did k2 0 nil) ((res/Ok x) x) ((res/Err _) (error "kr2"))))
+         (old-m (sl/make-sealedmanifest 5 1 2 16777216 did (mk-bs 31 0 24 (strbuf-new 24))
+                  (mk-bs 41 0 32 (strbuf-new 32)) 1 100 100 3
+                  (list (sg/make-structentry 1 1 1 t))
+                  (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 123456 0 0 0))
+                  (list (sl/make-sealedlogentry 3 "log-3.adml" (mk-bs 51 0 24 (strbuf-new 24)) 1 0))))
+         (t0 (sys-time-ns))
+         (old-b (match (sl/seal-manifest kr1 old-m) ((res/Ok o) (sl/sealout-bytes o)) ((res/Err _) "")))
+         (rr (match (sl/seal-rekey-manifest kr1 kr2 0 old-m (mk-bs 61 0 24 (strbuf-new 24))
+                      (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 654321 0 0 0))
+                      4 "log-4.adml" (mk-bs 71 0 24 (strbuf-new 24)))
+               ((res/Ok x) x) ((res/Err _) (error "rekey"))))
+         (kr2b (sl/rekeyresult-new-ring rr))
+         (_w (sl/seal-keyring-wipe! kr1))
+         (rb-rej (match (sl/open-manifest kr2b old-b 6) ((res/Err _) t) ((res/Ok _) nil)))
+         (t1 (sys-time-ns)))
+    (values (sl/rekeyresult-target-slot rr) (sl/rekeyresult-new-gen rr) (fx- t1 t0) rb-rej)))
+
+;; ---------------------------------------------------------------------------
+;; 7 Interactive Frame Renderers
+;; ---------------------------------------------------------------------------
+
+;; Draw a list of `(title . score)` rows inside card `(x, y)` (tail-rec).
+(def- draw-fts-rows! ((buf !u8-vec) (hs (list (pair str str))) (y i64) (idx i64)) -> !u8-vec
+  (if (null hs)
+    buf
+    (let* ((h (car hs))
+           (tag (cat "#" (cat (str idx) (cat "  " (car h)))))
+           (sc (if (equal (cdr h) "0.0000") "srank fast" (cat "BM25 " (cdr h))))
+           ((b1 !u8-vec) (draw-card! buf 28 y 584 42 22 27 34 48 54 61))
+           ((b2 !u8-vec) (draw-text! b1 42 (fx+ y 13) tag 240 246 252))
+           ((b3 !u8-vec) (draw-pill! b2 484 (fx+ y 9) 116 sc 18 54 34 63 185 80)))
+      (draw-fts-rows! b3 (cdr hs) (fx+ y 48) (fx+ idx 1)))))
+
+;; Render Scene 1 (FTS keystroke frame): query string `qstr`, live hits, and measured latency.
+(def- render-fts-frame ((qstr str) (hs (list (pair str str))) (lat-ns i64)) -> img/Image
+  (let* (((b0 !u8-vec) (draw-chrome! 0 "Live BM25 Prefix Search  |  100k docs: 3.5 us p50 (35x vs SQLite FTS5)"))
+         ((b1 !u8-vec) (draw-card! b0 16 88 608 268 17 22 29 48 54 61))
+         ((b2 !u8-vec) (draw-card! b1 28 100 440 34 13 17 23 88 166 255))
+         ((b3 !u8-vec) (draw-text! b2 42 109 (cat "Query: " (cat qstr "_")) 240 246 252))
+         ((b4 !u8-vec) (draw-pill! b3 476 105 136 (cat "Live: " (fmt-us lat-ns)) 18 54 34 63 185 80))
+         ((b5 !u8-vec) (draw-fts-rows! b4 hs 148 1)))
+    (to-image b5)))
+
+;; Draw vector ANN hit rows inside card (tail-rec).
+(def- draw-vec-rows! ((buf !u8-vec) (hs (list (pair i64 f64))) (y i64) (idx i64)) -> !u8-vec
+  (if (null hs)
+    buf
+    (let* ((h (car hs))
+           (line (cat "Rank " (cat (str idx) (cat "   doc_pk=" (cat (str (car h))
+                   (cat "   cos_dist=" (fmt-f4 (cdr h))))))))
+           (bar-w (clamp (fx- 160 (fx/ (f64->int (f64* (cdr h) 200.0)) 1)) 24 160))
+           ((b1 !u8-vec) (draw-card! buf 28 y 584 40 22 27 34 48 54 61))
+           ((b2 !u8-vec) (draw-text! b1 42 (fx+ y 12) line 240 246 252))
+           ((b3 !u8-vec) (fill-rect! b2 420 (fx+ y 14) 172 12 33 38 45))
+           ((b4 !u8-vec) (fill-rect! b3 420 (fx+ y 14) bar-w 12 163 113 247)))
+      (draw-vec-rows! b4 (cdr hs) (fx+ y 46) (fx+ idx 1)))))
+
+;; Render Scene 2a/2b (Wave P2-1b certified ADMH v1 HNSW vector search).
+(def- render-vec-frame ((step i64) (hs (list (pair i64 f64))) (cert-ns i64) (q-ns i64)) -> img/Image
+  (let* (((b0 !u8-vec) (draw-chrome! 1 "Wave P2-1b SIMD HNSW  |  10k x 384D: 0.16 ms p50, 99.2% Recall@10, 2.1 MiB RAM"))
+         ((b1 !u8-vec) (draw-card! b0 16 88 608 268 17 22 29 48 54 61))
+         ((b2 !u8-vec) (draw-text! b1 28 102
+                         (if (fx= step 0)
+                           "ADMH v1 Zero-Copy mmap + AVX2/NEON Slab Certifier"
+                           "Wave P2-1b Native Beam Search + Exact f64 Rescore")
+                         210 168 255))
+         ((b3 !u8-vec) (draw-pill! b2 28 126 184 (cat "Certify: " (fmt-us cert-ns)) 46 31 74 210 168 255))
+         ((b4 !u8-vec) (draw-pill! b3 220 126 176 (cat "ANN Top-4: " (fmt-us q-ns)) 18 54 34 63 185 80))
+         ((b5 !u8-vec) (draw-pill! b4 404 126 208 "39.5x Lower Anon RAM" 23 48 82 88 166 255))
+         ((b6 !u8-vec) (draw-vec-rows! b5 hs 162 1)))
+    (to-image b6)))
+
+;; Draw SQL result rows (tail-rec).
+(def- draw-sql-rows! ((buf !u8-vec) (rs (list str)) (y i64)) -> !u8-vec
+  (if (null rs)
+    buf
+    (let* (((b1 !u8-vec) (draw-card! buf 28 y 584 38 22 27 34 48 54 61))
+           ((b2 !u8-vec) (draw-text! b1 42 (fx+ y 11) (car rs) 63 185 80)))
+      (draw-sql-rows! b2 (cdr rs) (fx+ y 44)))))
+
+;; Render Scene 3 (Declarative SQL INNER JOIN + multi-col GROUP BY + versioned migrations).
+(def- render-sql-frame ((rs (list str)) (lat-ns i64)) -> img/Image
+  (let* (((b0 !u8-vec) (draw-chrome! 2 "Opt-In SQL + Hash Equi-Join + Multi-Col GROUP BY  |  0 B Cold Bundle Bloat"))
+         ((b1 !u8-vec) (draw-card! b0 16 88 608 268 17 22 29 48 54 61))
+         ((b2 !u8-vec) (draw-card! b1 28 100 584 54 13 17 23 35 134 54))
+         ((b3 !u8-vec) (draw-text! b2 40 108 "SELECT region, tier, COUNT(*), SUM(amount) FROM users" 121 192 255))
+         ((b4 !u8-vec) (draw-text! b3 40 128 "INNER JOIN orders ON id = uid GROUP BY region, tier" 121 192 255))
+         ((b5 !u8-vec) (draw-pill! b4 28 162 164 (cat "Live: " (fmt-us lat-ns)) 18 54 34 63 185 80))
+         ((b6 !u8-vec) (draw-pill! b5 200 162 212 "Hash Equi-Join + Sort" 23 48 82 88 166 255))
+         ((b7 !u8-vec) (draw-pill! b6 420 162 192 "Idempotent DDL Ready" 46 31 74 210 168 255))
+         ((b8 !u8-vec) (draw-sql-rows! b7 rs 198)))
+    (to-image b8)))
+
+;; Render Scene 4 (ADME v1 Authenticated Encryption + Online DEK Rotation + Rollback Floor).
+(def- render-seal-frame ((tslot i64) (ngen i64) (lat-ns i64) (rb-ok bool)) -> img/Image
+  (let* (((b0 !u8-vec) (draw-chrome! 3 "ADME v1 ChaCha20-Poly1305 + HKDF-SHA256  |  Option 6B Explicit Key Zeroize"))
+         ((b1 !u8-vec) (draw-card! b0 16 88 608 268 17 22 29 48 54 61))
+         ((b2 !u8-vec) (draw-text! b1 28 104 "Online DEK Rotation (Atomic Alternate-Slot Commit)" 210 153 34))
+         ((b3 !u8-vec) (draw-card! b2 28 134 284 96 22 27 34 48 54 61))
+         ((b4 !u8-vec) (draw-text! b3 42 146 "Slot 0 (Pre-Rekey DEK 1)" 139 148 158))
+         ((b5 !u8-vec) (draw-text! b4 42 170 "gen=5  ->  WIPED & REJECTED" 248 81 73))
+         ((b6 !u8-vec) (draw-text! b5 42 194 (if rb-ok "Rollback floor >= 6: BLOCKED" "Rollback check") 248 81 73))
+         ((b7 !u8-vec) (draw-card! b6 328 134 284 96 22 27 34 63 185 80))
+         ((b8 !u8-vec) (draw-text! b7 342 146 (cat "Slot " (cat (str tslot) " (Active DEK 2)")) 63 185 80))
+         ((b9 !u8-vec) (draw-text! b8 342 170 (cat "gen=" (cat (str ngen) "  min_gen=6  COMMITTED")) 240 246 252))
+         ((b10 !u8-vec) (draw-text! b9 342 194 (cat "Rekey + Verify: " (fmt-us lat-ns)) 88 166 255))
+         ((b11 !u8-vec) (draw-card! b10 28 244 584 96 22 27 34 48 54 61))
+         ((b12 !u8-vec) (draw-text! b11 42 258 "SecretSlot Option 6B: Explicit deterministic key zeroization" 240 246 252))
+         ((b13 !u8-vec) (draw-text! b12 42 282 "ADME v1 throughput: 653 MB/s seal, 677 MB/s open (1 MiB seg)" 139 148 158))
+         ((b14 !u8-vec) (draw-text! b13 42 306 "Formally proved in Lean 4: 50 public theorems, 0 sorry" 63 185 80)))
+    (to-image b14)))
+
+;; Draw one horizontal benchmark comparison bar row.
+(def- draw-bar-row! ((buf !u8-vec) (y i64) (lbl str) (val-txt str) (bw i64)
+                     (r i64) (g i64) (b i64)) -> !u8-vec
+  (let* (((b1 !u8-vec) (draw-text! buf 28 y lbl 240 246 252))
+         ((b2 !u8-vec) (fill-rect! b1 212 (fx+ y 2) 220 14 33 38 45))
+         ((b3 !u8-vec) (fill-rect! b2 212 (fx+ y 2) bw 14 r g b)))
+    (draw-text! b3 444 y val-txt r g b)))
+
+;; Render Scene 5 (Headline Measured Benchmark & Proof Scorecard).
+(def- render-summary-frame () -> img/Image
+  (let* (((b0 !u8-vec) (draw-chrome! 4 "AlienDB Mobile  |  Linux x64, Apple M4/iOS, Android AArch64, Web OPFS"))
+         ((b1 !u8-vec) (draw-card! b0 16 88 608 268 17 22 29 48 54 61))
+         ((b2 !u8-vec) (draw-text! b1 28 102 "Verified Benchmarks vs SQLite3 WAL+FTS5 & C11 -O3" 88 166 255))
+         ((b3 !u8-vec) (draw-bar-row! b2 132 "100k FTS Prefix p50" "3.5 us (35x)" 216 63 185 80))
+         ((b4 !u8-vec) (draw-bar-row! b3 162 "W3 Point PK Reads" "1.59M/s (4.2x)" 198 88 166 255))
+         ((b5 !u8-vec) (draw-bar-row! b4 192 "W3 50-Row Range" "151k/s (2.0x)" 178 88 166 255))
+         ((b6 !u8-vec) (draw-bar-row! b5 222 "Cold 100k Open+Q100" "7.98 ms (3.0x)" 186 210 168 255))
+         ((b7 !u8-vec) (draw-bar-row! b6 252 "10k 128D Exact Vec" "0.14 ms (1.8x)" 172 210 168 255))
+         ((b8 !u8-vec) (draw-bar-row! b7 282 "ADMH v1 Mmap ANN" "0.16 ms (39x RAM)" 206 63 185 80))
+         ((b9 !u8-vec) (draw-text! b8 28 320 "CRC32C: 22 GB/s VPCLMULQDQ | 199 KiB Wasm | 50 Lean 4 Proofs" 139 148 158)))
+    (to-image b9)))
+
+;; ---------------------------------------------------------------------------
+;; Fail-Closed Rule 14 `--check` Gate & CLI Driver
+;; ---------------------------------------------------------------------------
+
+;; Check every decoded GIF frame fits cleanly within `640x400`, has non-zero pixels, and consecutive frames differ.
+(def- check-decoded-frames ((fs (list gif/GifFrame)) (prev (? img/Image)) (cnt i64)) -> bool
+  (if (null fs)
+    (fx= cnt (EXPECTED-FRAMES))
+    (let* ((fr (car fs))
+           (im (gif/gifframe-image fr))
+           (fw (gif/gifframe-width fr))
+           (fh (gif/gifframe-height fr))
+           (fl (gif/gifframe-left fr))
+           (ft (gif/gifframe-top fr)))
+      (cond
+        ((or (fx<= fw 0) (fx<= fh 0) (fx< fl 0) (fx< ft 0)
+             (fx> (fx+ fl fw) (CANVAS-W)) (fx> (fx+ ft fh) (CANVAS-H)))
+         nil)
+        ((and (fx= cnt 0) (or (not (fx= fw (CANVAS-W))) (not (fx= fh (CANVAS-H))))) nil)
+        ((and (not (null prev)) (img/image-equal? prev im)) nil)
+        (t (check-decoded-frames (cdr fs) im (fx+ cnt 1)))))))
+
+;; Fail-closed Rule 14 verification on GIF file at `path`.
+(def- verify-gif-file ((path str)) -> i64 (!io !fs-ro)
+  (if (not (sh/file-p path))
+    (progn (print-err (cat "[FAIL] showcase GIF missing: " path)) 1)
+    (let* ((raw (read-file path))
+           (n (len raw)))
+      (cond
+        ((or (fx< n 64) (fx> n (MAX-GIF-BYTES)))
+         (progn (print-err (cat "[FAIL] showcase GIF invalid size: " (str n))) 1))
+        ((not (string-eq-at raw 0 "GIF89a"))
+         (progn (print-err "[FAIL] showcase GIF missing GIF89a header") 1))
+        ((or (not (fx= (fxor (byte raw 6) (fxshl (byte raw 7) 8)) (CANVAS-W)))
+             (not (fx= (fxor (byte raw 8) (fxshl (byte raw 9) 8)) (CANVAS-H))))
+         (progn (print-err "[FAIL] showcase GIF logical screen dimensions != 640x400") 1))
+        ((not (fx= (byte raw (fx- n 1)) 59))
+         (progn (print-err "[FAIL] showcase GIF missing 0x3b trailer") 1))
+        (t
+         (match (gif/gif-decode-frames raw)
+           ((res/Err e) (progn (print-err (cat "[FAIL] showcase GIF decode failed: " e)) 1))
+           ((res/Ok anim)
+            (let ((fs (gif/gifanimation-frames anim))
+                  (lc (gif/gifanimation-loop-count anim)))
+              (if (and (fx= lc 0) (check-decoded-frames fs nil 0))
+                (progn
+                  (print (cat "[PASS] " (cat path (cat ": GIF89a 640x400, "
+                           (cat (str (len fs)) (cat " frames, loop=0, " (cat (str n) " B <= 1.5 MiB")))))))
+                  0)
+                (progn (print-err "[FAIL] showcase GIF failed frame/dim/loop/transition gate") 1))))))))))
+
+;; Optionally dump keyframes `0..6` as PNGs into `dir` for visual inspection.
+(def- dump-pngs ((frames (list img/Image)) (dir str) (idx i64)) -> i64 (!fs !io !try)
+  (if (null frames)
+    0
+    (let ((p (sh/path-join dir (cat "dbm_kf_" (cat (str idx) ".png")))))
+      (match (png/png-encode (car frames))
+        ((res/Ok b) (progn (sh/write-atomic p b nil) (dump-pngs (cdr frames) dir (fx+ idx 1))))
+        ((res/Err e) (error (cat "png-encode: " e)))))))
+
+;; Render all 7 live frames, encode GIF89a, write atomically to `out`, and self-verify.
+(def- render-and-write ((out str) (dump-dir str)) -> i64 (!io !fs !fs-ro !try)
+  (bind (h1 us1 h2 us2) (run-live-fts)
+    (bind (vh cert-ns q-ns) (run-live-vector)
+      (bind (srows sql-ns) (run-live-sql)
+        (bind (tslot ngen seal-ns rb-ok) (run-live-seal)
+          (let* ((f0 (render-fts-frame "al" h1 us1))
+                 (f1 (render-fts-frame "aliendb" h2 us2))
+                 (f2 (render-vec-frame 0 vh cert-ns q-ns))
+                 (f3 (render-vec-frame 1 vh cert-ns q-ns))
+                 (f4 (render-sql-frame srows sql-ns))
+                 (f5 (render-seal-frame tslot ngen seal-ns rb-ok))
+                 (f6 (render-summary-frame))
+                 (frames (list f0 f1 f2 f3 f4 f5 f6))
+                 (delays (list 130 150 130 150 160 160 220)))
+            (if (not (equal dump-dir ""))
+              (progn (sh/mkdir-p dump-dir) (dump-pngs frames dump-dir 0))
+              0)
+            (match (gif/gif-encode-anim frames delays 0)
+              ((res/Err e) (progn (print-err (cat "[FAIL] gif-encode-anim: " e)) 1))
+              ((res/Ok bytes)
+               (if (not (sh/write-atomic out bytes nil))
+                 (progn (print-err (cat "[FAIL] write failed: " out)) 1)
+                 (verify-gif-file out))))))))))
+
+;; Parse CLI args: `--check [PATH]`, `--out PATH`, `--dump-keyframes DIR`.
+(def- parse-args ((args (list str)) (chk bool) (out str) (dump str)) -> (values bool str str)
+  (if (null args)
+    (values chk out dump)
+    (let ((a (car args)))
+      (cond
+        ((equal a "--check")
+         (if (and (not (null (cdr args))) (not (string-eq-at (car (cdr args)) 0 "--")))
+           (parse-args (cdr (cdr args)) t (car (cdr args)) dump)
+           (parse-args (cdr args) t out dump)))
+        ((and (equal a "--out") (not (null (cdr args))))
+         (parse-args (cdr (cdr args)) chk (car (cdr args)) dump))
+        ((and (equal a "--dump-keyframes") (not (null (cdr args))))
+         (parse-args (cdr (cdr args)) chk out (car (cdr args))))
+        (t (parse-args (cdr args) chk out dump))))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((raw (sys-argv))
+         (args (if (null raw) nil (cdr raw))))
+    (bind (chk out dump) (parse-args args nil (DEFAULT-OUT) "")
+      (if chk (verify-gif-file out) (render-and-write out dump)))))

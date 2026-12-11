@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 114 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 117 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1910,6 +1910,69 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
+/// Collect callback Alien target names from `cbs` into root list `acc`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_cb_targets(auto cbs, auto acc) {
+  if (al_is_null(cbs)) {
+    return acc;
+  } else {
+    return xa_be_wasm_cb_targets(al_tail(cbs), al_cons(al_nth(int64_t{1}, al_head(cbs)), acc));
+  }
+}
+
+/// Map every live AIR function name in `kept` to its function code label `flbl` via `fn-lbl-map`.
+// local
+[[nodiscard]] AlVal xa_obj_kept_flbls(auto kept, auto flm, auto m) {
+  if (al_is_null(kept)) {
+    return m;
+  } else {
+    const auto nm = xa_air_fn_name(al_head(kept));
+    const auto h = al_get(flm, nm);
+    return xa_obj_kept_flbls(
+      al_tail(kept),
+      flm,
+      al_if((al_is_pair(h) && al_is_str(al_nth(int64_t{0}, h))), [&]() { return al_put(m, al_nth(int64_t{0}, h), true); }, [&]() { return m; })
+    );
+  }
+}
+
+/// Shake dead user AIR functions from entry roots (`main`/`xa-cli-main`, `top-fn`, `export-c` and `ffi-callback`
+/// targets) before codegen & runtime lowering. Returns `(list shaken-lmod kept-fn-map kept-flbl-map)`.
+[[nodiscard]] AlVal xa_obj_shake_user_lmod_pair(auto lmod, [[maybe_unused]] auto cmod, auto top_fn, auto fn_lbl_map, auto lib_p, auto exps, auto cbs) {
+  const auto ufns = xa_air_mod_funcs(lmod);
+  const auto idx = xa_be_wasm_index_fns(ufns, AlMap{}, AlMap{});
+  const auto fn_m = al_head(idx);
+  const auto ufn_set = al_tail(idx);
+  const auto lbl_rev = xa_be_wasm_ufn_lbl_rev(fn_lbl_map, al_map_keys(fn_lbl_map), AlMap{});
+  const auto r0 = xa_be_wasm_cb_targets(cbs, xa_be_wasm_exp_targets(exps, nullptr));
+  const auto r1 = al_if((al_is_str(top_fn) && (!(al_is_null(al_get(ufn_set, top_fn))))), [&]() { return al_cons(top_fn, r0); }, [&]() { return r0; });
+  const auto r2 = [&]() -> AlVal {
+    if (al_truthy(lib_p)) {
+      return r1;
+    } else {
+      const auto ra = al_if((!(al_is_null(al_get(ufn_set, "xa-cli-main")))), [&]() { return al_cons("xa-cli-main", r1); }, [&]() { return r1; });
+      if (!(al_is_null(al_get(ufn_set, "main")))) {
+        return al_cons("main", ra);
+      } else {
+        return ra;
+      }
+    }
+  }();
+  const auto seen = xa_be_wasm_ufn_reach(r2, AlMap{}, fn_m, ufn_set, lbl_rev);
+  const auto kept = xa_be_wasm_filter_air_fns(ufns, seen, nullptr);
+  const auto kflbls = xa_obj_kept_flbls(kept, fn_lbl_map, AlMap{});
+  return al_list(
+    xa_air_mk_mod(
+      xa_air_mod_name(lmod),
+      xa_air_mod_data(lmod),
+      kept,
+      xa_air_mod_attrs(lmod)
+    ),
+    seen,
+    kflbls
+  );
+}
+
 /// Shake dead user AIR functions from Wasm32 entry roots (`main`/`xa-cli-main`, `top-fn`, `export-c` targets) before
 /// runtime lowering so dead user modules never pull in runtime routines, symbols, or quotes.
 [[nodiscard]] AlVal xa_be_wasm_shake_user_lmod(auto lmod, auto cmod, auto top_fn, auto fn_lbl_map, auto lib_p, auto exps) {
@@ -2091,7 +2154,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     }();
     const auto m6 = [&]() -> AlVal {
       if (al_truthy(xa_be_wasm_str_has_p(nm, "f64_vec")) ||
-        al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_dot_batch"))) {
+        al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_dot_batch")) ||
+        al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_beam_search"))) {
         return al_put(m5, "has-f64v", true);
       } else {
         return m5;
@@ -2105,7 +2169,14 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         return m6;
       }
     }();
-    const auto m8 = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "i64_vec")), [&]() { return al_put(m7, "has-i64v", true); }, [&]() { return m7; });
+    const auto m8 = [&]() -> AlVal {
+      if (al_truthy(xa_be_wasm_str_has_p(nm, "i64_vec")) ||
+        al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_beam_search"))) {
+        return al_put(m7, "has-i64v", true);
+      } else {
+        return m7;
+      }
+    }();
     const auto m9 = al_if((al_truthy(xa_be_wasm_str_has_p(nm, "u8_vec")) || al_equal(nm, "rt_b_bytes_from_tvec")), [&]() { return al_put(m8, "has-u8v", true); }, [&]() { return m8; });
     const auto m10 = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "slice")), [&]() { return al_put(m9, "has-slice", true); }, [&]() { return m9; });
     const auto m10b = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes")), [&]() { return al_put(m10, "has-ext-bytes", true); }, [&]() { return m10; });

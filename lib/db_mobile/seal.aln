@@ -53,7 +53,11 @@
     seal-adms-segment open-adms-segment
     seal-log-header open-log-header seal-log-frame open-log-frame scan-sealed-log
     check-sealed-higher-unlisted-log
-    seal-sync-msg open-sync-msg seal-self-test)
+    seal-sync-msg open-sync-msg
+    RekeyResult make-rekeyresult rekeyresult-new-ring rekeyresult-target-slot rekeyresult-new-gen
+    rekeyresult-min-gen rekeyresult-manifest-bytes rekeyresult-log-hdr-bytes
+    seal-rekey-segment seal-rekey-manifest
+    seal-self-test)
 
   (import result :as res)
   (import db_mobile.segment :as sg)
@@ -1680,6 +1684,88 @@
             (match (scan-sealed-log kr1 (cat lhdr fr) 2 lsalt 11 10 11 -1 nil 8)
               ((res/Err _) (res/Err 13))
               ((res/Ok _) (res/Ok kr1)))))))))
+
+  ;; Result of an atomic online ADME v1 DEK rotation (`seal-rekey-manifest`): publishes to `target-slot = 1 - old-slot`
+  ;; with strictly incremented `new-gen = old-gen + 1` and matching `min-gen` rollback floor.
+  (struct RekeyResult
+    (new-ring SealKeyRing)
+    (target-slot i64)
+    (new-gen i64)
+    (min-gen i64)
+    (manifest-bytes str)
+    (log-hdr-bytes str))
+
+  ;; Check that old and new key rings are both live at-rest rings for the exact same `db-id` with distinct DEKs.
+  (def- check-rekey-rings ((old-kr SealKeyRing) (new-kr SealKeyRing)) -> (? SealErr)
+    (let ((e1 (check-atrest-live old-kr))
+          (e2 (check-atrest-live new-kr)))
+      (cond
+        ((not (null e1)) e1)
+        ((not (null e2)) e2)
+        ((not (ct-bytes-eq (sealkeyring-db-id old-kr) (sealkeyring-db-id new-kr))) (SealBadDbId))
+        ((funcall (sealbackend-ct-eq (sealkeyring-backend old-kr))
+                  (sealkeyring-prk-manifest old-kr) (sealkeyring-prk-manifest new-kr))
+         (SealKeySeparationViolation))
+        (t nil))))
+
+  ;; Online ADME v1 segment DEK rotation: opens `old-env` under `old-kr` and re-seals plaintext under `new-kr`
+  ;; with fresh `new-salt`, preserving `(seg-kind, filename, chunk-size)` and rejecting identical DEKs or db-id mismatch.
+  (def seal-rekey-segment ((old-kr SealKeyRing) (new-kr SealKeyRing) (seg-kind i64) (filename str)
+                           (old-env str) (new-salt str)) -> (res/Result SealOut SealErr)
+    (let ((re (check-rekey-rings old-kr new-kr)))
+      (if (not (null re))
+        (res/Err re)
+        (match (open-segment-header old-env)
+          ((res/Err e) (res/Err e))
+          ((res/Ok hdr)
+           (if (not (fx= (sealedsegheader-seg-kind hdr) seg-kind))
+             (res/Err (SealBadHeader))
+             (match (open-segment old-kr seg-kind filename old-env)
+               ((res/Err e) (res/Err e))
+               ((res/Ok pt)
+                (seal-segment new-kr seg-kind filename new-salt (sealedsegheader-chunk-size hdr) pt)))))))))
+
+  ;; Online ADME v1 manifest & active-log DEK rotation: targets alternate slot `1 - old-slot`, increments
+  ;; `generation = old-gen + 1` (and `min-gen = old-gen + 1` rollback floor), seals rotated empty log header +
+  ;; new 64 KiB ADMN manifest under `new-kr`. Caller persists new segments & log, atomically commits `target-slot`,
+  ;; persists `min-gen`, and wipes `old-kr` via `seal-keyring-wipe!`.
+  (def seal-rekey-manifest ((old-kr SealKeyRing) (new-kr SealKeyRing) (old-slot i64) (old-man SealedManifest)
+                            (new-msalt str) (new-segs (list sg/SegEntry)) (new-log-seq i64)
+                            (new-log-name str) (new-log-salt str)) -> (res/Result RekeyResult SealErr)
+    (let ((re (check-rekey-rings old-kr new-kr)))
+      (cond
+        ((not (null re)) (res/Err re))
+        ((and (not (fx= old-slot 0)) (not (fx= old-slot 1))) (res/Err (SealBadHeader)))
+        ((not (fx= (sealedmanifest-cut-lsn old-man) (sealedmanifest-durable-frontier old-man))) (res/Err (SealBadHeader)))
+        ((fx<= new-log-seq (sealedmanifest-active-log-seq old-man)) (res/Err (SealBadHeader)))
+        (t
+         (let* ((target-slot (fx- 1 old-slot))
+                (new-gen (fx+ (sealedmanifest-generation old-man) 1))
+                (first-lsn (fx+ (sealedmanifest-cut-lsn old-man) 1)))
+           (match (seal-log-header new-kr new-log-seq first-lsn new-log-salt)
+             ((res/Err e) (res/Err e))
+             ((res/Ok lout)
+              (let* ((kr1 (sealout-ring lout))
+                     (lhdr (sealout-bytes lout))
+                     (lentry (make-sealedlogentry new-log-seq new-log-name new-log-salt first-lsn 0))
+                     (new-man (make-sealedmanifest new-gen (sealedmanifest-dur-mode old-man)
+                                                   (sealedmanifest-dur-class old-man)
+                                                   (sealedmanifest-heap-budget old-man)
+                                                   (sealedmanifest-db-id old-man)
+                                                   new-msalt
+                                                   (sealedmanifest-schema-fp old-man)
+                                                   (sealedmanifest-schema-version old-man)
+                                                   (sealedmanifest-cut-lsn old-man)
+                                                   (sealedmanifest-durable-frontier old-man)
+                                                   new-log-seq
+                                                   (sealedmanifest-structs old-man)
+                                                   new-segs
+                                                   (list lentry))))
+                (match (seal-manifest kr1 new-man)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok mout)
+                   (res/Ok (make-rekeyresult (sealout-ring mout) target-slot new-gen new-gen
+                                             (sealout-bytes mout) lhdr))))))))))))
 
   ;; Self-test helper: seal and open an ADMC sync message, then wipe and verify SealKeyWiped (19).
   (def- st-check-sync-and-wipe ((kr SealKeyRing) (rsalt str)) -> i64

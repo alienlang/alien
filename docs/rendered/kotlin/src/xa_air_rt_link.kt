@@ -670,6 +670,7 @@ private fun xaAirRtBcloTableB(m1: Any?): Any? {
             listOf("ext_bytes_cmp_str_range", 4L, "rt_ext_bytes_cmp_str_range"),
             listOf("ext_bytes_f32_dot_at", 4L, "rt_ext_bytes_f32_dot_at"),
             listOf("ext_bytes_f32_l2_at", 4L, "rt_ext_bytes_f32_l2_at"),
+            listOf("ext_bytes_f32_certify_slab", 5L, "rt_b_ext_bytes_f32_certify_slab"),
             listOf("ffi_secret_alloc", 1L, "rt_ffi_secret_alloc"),
             listOf("ffi_zeroize", 2L, "rt_ffi_zeroize"),
             listOf("sys_fd_read_ptr", 3L),
@@ -737,6 +738,7 @@ private fun xaAirRtBcloTableB(m1: Any?): Any? {
             listOf("f32_vec_dot_rows", 7L),
             listOf("f32_vec_dot_at", 5L),
             listOf("ext_bytes_f32_dot_batch", 9L),
+            listOf("ext_bytes_f32_beam_search", 4L),
             listOf("f64_beam_reset", 4L),
             listOf("f64_beam_merge", 7L),
             listOf("f64_beam_pop", 2L),
@@ -851,6 +853,8 @@ fun xaAirRtSimdFact(rtn: Any?): Any? {
             rtn == "rt_fbip_f32_vec_dot_batch" ||
             rtn == "rt_b_ext_bytes_f32_dot_batch" ||
             rtn == "rt_fbip_ext_bytes_f32_dot_batch" ||
+            rtn == "rt_b_ext_bytes_f32_beam_search" ||
+            rtn == "rt_fbip_ext_bytes_f32_beam_search" ||
             rtn == "rt_b_f32_vec_dot_rows" ||
             rtn == "rt_fbip_f32_vec_dot_rows" ||
             stringEqAt(rtn, 0L, "rt_b_f64_beam_") != null ||

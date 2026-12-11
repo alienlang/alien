@@ -1272,6 +1272,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       sexp("ext_bytes_cmp_str_range", int64_t{4}, "rt_ext_bytes_cmp_str_range"),
       sexp("ext_bytes_f32_dot_at", int64_t{4}, "rt_ext_bytes_f32_dot_at"),
       sexp("ext_bytes_f32_l2_at", int64_t{4}, "rt_ext_bytes_f32_l2_at"),
+      sexp("ext_bytes_f32_certify_slab", int64_t{5}, "rt_b_ext_bytes_f32_certify_slab"),
       sexp("ffi_secret_alloc", int64_t{1}, "rt_ffi_secret_alloc"),
       sexp("ffi_zeroize", int64_t{2}, "rt_ffi_zeroize"),
       sexp("sys_fd_read_ptr", int64_t{3}),
@@ -1339,6 +1340,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       sexp("f32_vec_dot_rows", int64_t{7}),
       sexp("f32_vec_dot_at", int64_t{5}),
       sexp("ext_bytes_f32_dot_batch", int64_t{9}),
+      sexp("ext_bytes_f32_beam_search", int64_t{4}),
       sexp("f64_beam_reset", int64_t{4}),
       sexp("f64_beam_merge", int64_t{7}),
       sexp("f64_beam_pop", int64_t{2}),
@@ -1450,6 +1452,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(rtn, "rt_fbip_f32_vec_dot_batch") ||
     al_equal(rtn, "rt_b_ext_bytes_f32_dot_batch") ||
     al_equal(rtn, "rt_fbip_ext_bytes_f32_dot_batch") ||
+    al_equal(rtn, "rt_b_ext_bytes_f32_beam_search") ||
+    al_equal(rtn, "rt_fbip_ext_bytes_f32_beam_search") ||
     al_equal(rtn, "rt_b_f32_vec_dot_rows") ||
     al_equal(rtn, "rt_fbip_f32_vec_dot_rows") ||
     al_string_eq_at(rtn, int64_t{0}, "rt_b_f64_beam_") ||

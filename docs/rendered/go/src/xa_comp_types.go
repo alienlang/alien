@@ -2104,6 +2104,22 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 				} else {
 					return 1
 				}
+			} else if (alEqual(argc, 5) && alEqual(hn, "ext-bytes-f32-certify-slab")) {
+				if alEqual(idx, 0) {
+					return "ext-bytes"
+				} else {
+					return 1
+				}
+			} else if (alEqual(argc, 4) && alEqual(hn, "ext-bytes-f32-beam-search")) {
+				if alEqual(idx, 0) {
+					return "f32-vec"
+				} else if alEqual(idx, 1) {
+					return "ext-bytes"
+				} else if alEqual(idx, 2) {
+					return "i64-vec"
+				} else {
+					return "f64-vec"
+				}
 			} else {
 				return 0
 			}

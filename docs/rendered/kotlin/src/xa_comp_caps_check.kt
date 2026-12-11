@@ -1030,6 +1030,9 @@ fun xaUqRoUpdIdx(hn: Any?, argc: Any?): Any? {
         (argc == 9L && hn == "ext-bytes-f32-dot-batch") -> {
             return 8L
         }
+        (argc == 4L && hn == "ext-bytes-f32-beam-search") -> {
+            return 3L
+        }
         (argc == 9L && hn == "u8-vec-png-unfilter-row") -> {
             return 2L
         }

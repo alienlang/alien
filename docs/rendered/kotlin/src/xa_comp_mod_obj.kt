@@ -1683,7 +1683,7 @@ private fun xaObjEmitElfWithDbg(bundle: Any?, cmod: Any?, td: Any?): Any? {
 
 // Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 // !caps: (!fs-ro !try)
-private fun xaObjFinishX64Tmpl(cmod0: Any?, topFn: Any?, libP: Any?, libPfx: Any?, exps: Any?, exts: Any?, tgtDesc: Any?, raTgt: Any?, bcloTbl: Any?, bcloRefs0: Any?, hasFfi: Any?, cmod2: Any?, uIrs: Any?, expIr: Any?, cbIr: Any?, saP: Any?, cbEnterIr: Any?, entryIr: Any?, extraRoots: Any?, uRefs0: Any?, objAlts: Any?, linkMode: Any?): Any? {
+private fun xaObjFinishX64Tmpl(cmod0: Any?, topFn: Any?, libP: Any?, libPfx: Any?, exps: Any?, exts: Any?, tgtDesc: Any?, raTgt: Any?, bcloTbl: Any?, bcloRefs0: Any?, hasFfi: Any?, cmod2: Any?, uIrs: Any?, expIr: Any?, cbIr: Any?, saP: Any?, cbEnterIr: Any?, entryIr: Any?, extraRoots: Any?, uRefs0: Any?, objAlts: Any?, linkMode: Any?, keptFns: Any?, keptFlbls: Any?): Any? {
     val _chkChain = if (xaAirRtTargetChain("x86-64") == Pair("static", xaAirRtTargetChain("x86-64-linux"))) null else error("xa-obj-finish-x64-tmpl: x86-64 impl chain diverged")
     val hyb = xaObjX64CompileRtHybrid(
         tgtDesc, uRefs0, extraRoots, linkMode, bcloRefs0, bcloTbl, cmod0, cmod2,
@@ -1702,7 +1702,7 @@ private fun xaObjFinishX64Tmpl(cmod0: Any?, topFn: Any?, libP: Any?, libPfx: Any
     val bcloRefs = xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf))
     val tmplRefs = xaObjX64CaccRefLbls(rtCacc, emptyMap())
     val codeRefs = run {
-        val __th_1 = xaObjX64CollectRefLbls(xaCmodXcmdata(modf), tmplRefs)
+        val __th_1 = xaObjX64CollectRefLbls(xaFilterXcmdataLive(xaCmodXcmdata(modf), keptFlbls), tmplRefs)
         val __th_2 = xaObjX64CollectRefLbls(entryIr, __th_1)
         val __th_3 = xaObjX64CollectRefLbls(cbEnterIr, __th_2)
         val __th_4 = xaObjX64CollectRefLbls(expIr, __th_3)
@@ -1712,7 +1712,7 @@ private fun xaObjFinishX64Tmpl(cmod0: Any?, topFn: Any?, libP: Any?, libPfx: Any
         val __th_8 = xaObjX64IrsCollectRefLbls(uIrs, __th_7)
         xaObjAddBcloFlbls(bcloRefs, bcloTbl, __th_8)
     }
-    val udata0 = xaBuildUserDataShaken(modf, codeRefs)
+    val udata0 = xaBuildUserDataShakenFns(modf, codeRefs, keptFns, keptFlbls)
     val udata = if (saP != null) xaAppendFast(udata0, xaObjX64SaAnchorData()) else udata0
     val preRefs = xaObjX64CollectRefLbls(udata, codeRefs)
     val trampBase = xaObjX64TrampsShaken(
@@ -1803,13 +1803,23 @@ fun xaObjFinishX64(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap
     val androidP = (tgtDesc != null && xaTgtAndroidP(tgtDesc) != null)
     val raTgt = xaAirRaTargetForX64Td(tgtDesc)
     val bcloTbl = xaAirRtBcloTable()
-    val bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0)
-    val bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null)
+    val bcloPre = xaAirRtCollectBcloRefs(lmod, cmod0)
     val cbs = xaFfiCollectCallbacks(cmod0)
     val hasFfi = (exps != null || exts != null || cbs != null)
-    val usesJitP = xaAirM4bModUsesJitP(lmod, bcloRefs0)
+    val usesJitP = xaAirM4bModUsesJitP(lmod, bcloPre)
+    val coffP = (tgtDesc != null && xaTgtCoffP(tgtDesc) != null)
+    val shakeP = (!(usesJitP != null) &&
+        !(coffP != null) &&
+        !(xaCmodSandboxP(cmod0) != null) &&
+        xaCmodXcmprof(cmod0) == null)
+    val shkPr = if (shakeP != null) xaObjShakeUserLmodPair(lmod, cmod0, topFn, fnLblMap, libP, exps, cbs) else listOf(lmod, null, null)
+    val lmod1 = nth(0L, shkPr)
+    val keptFns = nth(1L, shkPr)
+    val keptFlbls = nth(2L, shkPr)
+    val bcloRefs0 = if (shakeP != null) xaAirRtCollectBcloRefs(lmod1, cmod0) else bcloPre
+    val bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null)
     val ur = xaObjX64CompileFnsTdIr(
-        xaAirModFuncs(lmod),
+        xaAirModFuncs(lmod1),
         fnLblMap,
         dataMap,
         cmod0,
@@ -1820,7 +1830,7 @@ fun xaObjFinishX64(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap
     )
     val cmod2 = ur.first
     val uIrs = ur.second
-    val expIr = xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs)
+    val expIr = xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod1), uIrs)
     val cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), tgtDesc, fnLblMap)
     val saP = xaObjSaAnchorP(libP, exps, cbs)
     val cbEnterIr = if (saP != null) xaObjX64StandaloneCbEnterIr((tcR15P != null || win64P != null)) else null
@@ -1851,12 +1861,12 @@ fun xaObjFinishX64(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap
         }
     }
     val ebRoots = if (libP != null && xaFfiTgtHasEbHostP(tgtDesc) != null) xaFfiEbRtRoots() else null
-    val qsP = (tgtDesc != null && xaTgtCoffP(tgtDesc) != null && !(xaCmodSandboxP(cmod2) != null))
+    val qsP = (coffP != null && !(xaCmodSandboxP(cmod2) != null))
     val extraRoots = xaAppendFast(
         ebRoots,
         xaObjRtRootsForOptsQs(cmod2, libP, hasFfi, exactP, null, qsP, irRefs, bcloFlbls)
     )
-    val uRefs0 = if (usesJitP != null) null else xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null)
+    val uRefs0 = if (usesJitP != null) null else xaAirRtShakeScanModFns(xaAirModFuncs(lmod1), null)
     val ffiFl = if (usesJitP != null) Pair(true, true) else xaObjFfiTyFlags(exps, exts, cbs)
     val objAlts = if (usesJitP != null) null else xaAirRtCompactObjAltsExt(uRefs0, extraRoots, libP, hasFfi, ffiFl.first, ffiFl.second, cmod2)
     val linkMode = if (usesJitP != null) null else Pair(if (libP != null) "compact-lib" else "compact", objAlts)
@@ -1868,10 +1878,10 @@ fun xaObjFinishX64(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap
         return xaObjFinishX64Tmpl(
             cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0,
             hasFfi, cmod2, uIrs, expIr, cbIr, saP, cbEnterIr, entryIr, extraRoots,
-            uRefs0, objAlts, linkMode
+            uRefs0, objAlts, linkMode, keptFns, keptFlbls
         )
     } else {
-        val rtPr = xaAirRtShakenModAndLblMapMode(tgtDesc, lmod, extraRoots, null, linkMode)
+        val rtPr = xaAirRtShakenModAndLblMapMode(tgtDesc, lmod1, extraRoots, null, linkMode)
         val rtMod = rtPr.first
         val rtLblMap = rtPr.second
         val bcloRefs1 = xaAirM4bMergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0))
@@ -1893,7 +1903,22 @@ fun xaObjFinishX64(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap
         val initIr = nth(1L, ipr)
         val qsData = nth(2L, ipr)
         val bcloRefs = xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf))
-        val udata0 = xaAirM4bUserDataQs(modf, qsData)
+        val codeRefsNt = run {
+            if (qsData == null && keptFns != null) {
+                val __th_1 = xaObjX64CollectRefLbls(xaFilterXcmdataLive(xaCmodXcmdata(modf), keptFlbls), emptyMap())
+                val __th_2 = xaObjX64CollectRefLbls(entryIr, __th_1)
+                val __th_3 = xaObjX64CollectRefLbls(cbEnterIr, __th_2)
+                val __th_4 = xaObjX64CollectRefLbls(expIr, __th_3)
+                val __th_5 = xaObjX64CollectRefLbls(cbIr, __th_4)
+                val __th_6 = xaObjX64CollectRefLbls(initIr, __th_5)
+                val __th_7 = xaObjX64IrsCollectRefLbls(rtIrs, __th_6)
+                val __th_8 = xaObjX64IrsCollectRefLbls(uIrs, __th_7)
+                xaObjAddBcloFlbls(bcloRefs, bcloTbl, __th_8)
+            } else {
+                null
+            }
+        }
+        val udata0 = if (codeRefsNt != null) xaBuildUserDataShakenFns(modf, codeRefsNt, keptFns, keptFlbls) else xaAirM4bUserDataQs(modf, qsData)
         val udata = if (saP != null) xaAppendFast(udata0, xaObjX64SaAnchorData()) else udata0
         val preRefs = run {
             val __th_1 = xaObjX64CollectRefLbls(udata, emptyMap())
@@ -2196,25 +2221,31 @@ private fun xaObjA64BcloFilter(ks: Any?, bcloTbl: Any?, acc: Any?): Any? {
 fun xaObjA64BuildIr(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap: Any?, libP: Any?, libPfx: Any?, minos: Any?, exps: Any?, exts: Any?, tgtDesc: Any?, nurseryBytes: Any?, checkP: Any?): Any? {
     val appleP = xaTgtAppleP(tgtDesc)
     val bcloTbl = xaAirRtBcloTable()
-    val bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0)
-    val bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null)
+    val bcloPre = xaAirRtCollectBcloRefs(lmod, cmod0)
     val cbs = xaFfiCollectCallbacks(cmod0)
     val hasFfi = (exps != null || exts != null || cbs != null)
-    val usesJitP = xaAirM4bModUsesJitP(lmod, bcloRefs0)
+    val usesJitP = xaAirM4bModUsesJitP(lmod, bcloPre)
+    val shakeP = (!(usesJitP != null) && !(xaCmodSandboxP(cmod0) != null) && xaCmodXcmprof(cmod0) == null)
+    val shkPr = if (shakeP != null) xaObjShakeUserLmodPair(lmod, cmod0, topFn, fnLblMap, libP, exps, cbs) else listOf(lmod, null, null)
+    val lmod1 = nth(0L, shkPr)
+    val keptFns = nth(1L, shkPr)
+    val keptFlbls = nth(2L, shkPr)
+    val bcloRefs0 = if (shakeP != null) xaAirRtCollectBcloRefs(lmod1, cmod0) else bcloPre
+    val bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null)
     val raTgt = xaAirRaTargetA64()
     val ur = xaObjA64CompileFnsNhr(
-        xaAirModFuncs(lmod),
+        xaAirModFuncs(lmod1),
         fnLblMap,
         dataMap,
         cmod0,
         raTgt,
-        xaBeA64UserNhrFns(xaAirModFuncs(lmod), cmod0),
+        xaBeA64UserNhrFns(xaAirModFuncs(lmod1), cmod0),
         checkP,
         null
     )
     val cmod2 = ur.first
     val uIrs = ur.second
-    val expIdx = if (libP != null && pairp(exps)) xaBeA64LeafIndex(xaAirModFuncs(lmod), uIrs, emptyMap()) else null
+    val expIdx = if (libP != null && pairp(exps)) xaBeA64LeafIndex(xaAirModFuncs(lmod1), uIrs, emptyMap()) else null
     val expIr = xaObjA64EmitTrampsIndexed(
         exps,
         libPfx,
@@ -2267,7 +2298,7 @@ fun xaObjA64BuildIr(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMa
             )
         )
     )
-    val uRefs0 = xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null)
+    val uRefs0 = xaAirRtShakeScanModFns(xaAirModFuncs(lmod1), null)
     val ffiFl = if (usesJitP != null) Pair(true, true) else xaObjFfiTyFlags(exps, exts, cbs)
     val objAlts = if (usesJitP != null) null else xaAirRtCompactObjAltsExt(uRefs0, extraRoots, libP, hasFfi, ffiFl.first, ffiFl.second, cmod2)
     val linkMode = if (usesJitP != null) null else Pair(if (libP != null) "compact-lib" else "compact", objAlts)
@@ -2308,7 +2339,7 @@ fun xaObjA64BuildIr(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMa
         if (usesJitP != null) {
             null
         } else {
-            val __th_1 = xaObjX64CollectRefLbls(xaCmodXcmdata(modf), tRefs)
+            val __th_1 = xaObjX64CollectRefLbls(xaFilterXcmdataLive(xaCmodXcmdata(modf), keptFlbls), tRefs)
             val __th_2 = xaObjA64CollectRefLbls(entryIr, __th_1)
             val __th_3 = xaObjA64CollectRefLbls(expIr, __th_2)
             val __th_4 = xaObjA64CollectRefLbls(cbIr, __th_3)
@@ -2316,7 +2347,7 @@ fun xaObjA64BuildIr(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMa
             xaObjAddBcloFlbls(bcloRefs, bcloTbl, __th_5)
         }
     }
-    val udata0 = xaBeA64X86dataToA64Loop(xaBuildUserDataShaken(modf, codeRefs), null)
+    val udata0 = xaBeA64X86dataToA64Loop(xaBuildUserDataShakenFns(modf, codeRefs, keptFns, keptFlbls), null)
     val udata = if (saP != null) xaAppendFast(udata0, xaObjA64SaAnchorData()) else udata0
     val preRefs = if (usesJitP != null) null else xaObjA64CollectRefLbls(udata, codeRefs)
     val shaniP = (usesJitP != null || xaSbHasP("rt_sha256_blocks_shani", preRefs) != null)

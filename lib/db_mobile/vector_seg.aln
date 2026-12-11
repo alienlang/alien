@@ -16,7 +16,7 @@
     admvheader-tid admvheader-col-id admvheader-dim admvheader-metric admvheader-m-param
     admvheader-ef-con admvheader-max-level admvheader-entry-point admvheader-n-nodes
     admvheader-n-live admvheader-flags admvheader-prng-state admvheader-total-upper
-    AdmvIndex admv-index-new admv-index-build admv-index-from-shard
+    AdmvIndex admv-index-new admv-index-build admv-index-build-f32 admv-index-from-shard
     admv-index-tid admv-index-col-id admv-index-dim admv-index-metric
     admv-index-n-nodes admv-index-live-count admv-index-delta-count admv-index-tombstone-count
     admv-index-hnsw admv-index-get admv-index-token
@@ -288,6 +288,43 @@
         (if (has acc pk)
           (res/Err (vc/VecBadArg))
           (check-unique-pks pks (fx+ i 1) n (put acc pk i))))))
+
+  ;; Validate `n` pre-packed canonical `f32-vec` embeddings in place (zero boxed `f64` copy, zero extra vector alloc).
+  (def- check-canon-f32-vecs ((metric vc/VecMetric) (dim i64) (raw-vecs (vec f32-vec)) (i i64) (n i64))
+      -> (res/Result bool vc/VecErr)
+    (if (fx>= i n)
+      (res/Ok t)
+      (match (vc/vec-validate-canon-f32 metric dim (vec-ref raw-vecs i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (check-canon-f32-vecs metric dim raw-vecs (fx+ i 1) n)))))
+
+  ;; Bulk-build a new `AdmvIndex` directly from `(pks, raw-vecs: vec f32-vec, toks)` (zero boxed `f64` corpus).
+  (def admv-index-build-f32 ((tid i64) (col-id i64) (metric vc/VecMetric) (dim i64) (m-param i64)
+                             (ef-con i64) (pks (vec i64)) (raw-vecs (vec f32-vec))
+                             (toks (vec vc/VecToken))) -> (res/Result AdmvIndex vc/VecErr)
+    (let ((n (vec-len pks)))
+      (cond
+        ((or (fx< tid 0) (fx> tid (ADMV-MAX-U32)) (fx< col-id 0) (fx> col-id (ADMV-MAX-U32))
+             (fx< m-param 2) (fx> m-param 255)
+             (fx< ef-con 1) (fx> ef-con (ADMV-MAX-EF-CON))
+             (not (fx= (vec-len raw-vecs) n)) (not (fx= (vec-len toks) n)))
+         (res/Err (vc/VecBadArg)))
+        ((or (fx< dim (vc/VEC-MIN-DIM)) (fx> dim (vc/VEC-MAX-DIM)))
+         (res/Err (vc/VecBadDim)))
+        ((fx= n 0) (admv-index-new tid col-id metric dim m-param ef-con))
+        (t
+         (match (check-unique-pks pks 0 n (map))
+           ((res/Err e) (res/Err e))
+           ((res/Ok p2o)
+            (match (check-canon-f32-vecs metric dim raw-vecs 0 n)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _)
+               (let ((h (dv/hnsw-build-batch (metric->dv metric) dim m-param ef-con raw-vecs)))
+                 (res/Ok (make-admvindex tid col-id metric dim (dv/hnswindex-m-param h) (dv/hnswindex-ef-con h)
+                                         (dv/hnswindex-max-level h) (dv/hnswindex-entry-point h)
+                                         (dv/hnswindex-levels h) (dv/hnswindex-utot h) (dv/hnswindex-cap h)
+                                         (dv/hnswindex-prng-state h)
+                                         h pks toks p2o (map) n (empty-delta))))))))))))
 
   ;; Bulk-build a new `AdmvIndex` directly from `(pks, raw-vecs, toks)` via `dv/hnsw-build-batch`.
   (def admv-index-build ((tid i64) (col-id i64) (metric vc/VecMetric) (dim i64) (m-param i64)
