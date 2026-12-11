@@ -57,7 +57,7 @@
     net-ifc-starter-relinquish net-ifc-note-respawn-refusal
     net-ifc-start-recovery net-ifc-on-resume net-ifc-hal-ready-p
     net-ifc-publish-up net-ifc-publish-up-hal
-    net-ifc-link-kind net-ifc-update-dynamic-ip
+    net-ifc-link-kind net-ifc-owe-unauth-ap-p net-ifc-update-dynamic-ip
     ;; Pure IPv4 prefix & sliding rate-window helpers (link-layer independent, Sections 5.3, 5.4)
     NetRateWindow make-netratewindow netratewindow-p
     netratewindow-limit netratewindow-events
@@ -1087,6 +1087,18 @@
   ;; Look up the certified policy link-kind for ifc-id in NetBrokerState (0 if absent).
   (def net-ifc-link-kind ((st cs/NetBrokerState) (ifc-id i64)) -> i64
     (ifc-spec-link-kind (prof/netpolicy-interfaces (cs/netbrokerstate-policy st)) ifc-id))
+
+  ;; True iff policy interface ifc-id carries wl_ifc_flags bit 4 (owe_unauth_ap == 1).
+  (def- ifc-spec-owe-p ((specs (list prof/NetInterfaceSpec)) (ifc-id i64)) -> bool
+    (cond
+      ((null specs) nil)
+      ((fx= (prof/netinterfacespec-ifc-id (car specs)) ifc-id)
+       (not (fx= (fxand (prof/netinterfacespec-wl-flags (car specs)) 16) 0)))
+      (t (ifc-spec-owe-p (cdr specs) ifc-id))))
+
+  ;; Look up whether certified policy interface ifc-id is an unauthenticated OWE AP.
+  (def net-ifc-owe-unauth-ap-p ((st cs/NetBrokerState) (ifc-id i64)) -> bool
+    (ifc-spec-owe-p (prof/netpolicy-interfaces (cs/netbrokerstate-policy st)) ifc-id))
 
   ;; Read big-endian 16-bit hextet idx (0..7) from a 16-byte raw IPv6 string.
   (def- dyn-v6-hextet ((b str) (idx i64)) -> i64
