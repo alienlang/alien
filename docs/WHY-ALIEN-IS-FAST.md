@@ -316,9 +316,9 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Function-level `AMBC v1`/`AMDP v1` hot reload: **0.46 ms** incremental compile at 25k LOC; **1.28 ms** Android (**4,613x** native SDK) and **8.42 ms** iOS (**287x** SwiftUI) state-preserving live edits.
 - **AlienGames:**
   - Two-pass branch-free + 4x-unrolled read-only fast-reject `!f64-vec` SoA simulation over hoisted FBIP and Wasm32 SIMD128 SLP.
-  - `G1` (6,512 entities x 300 ticks): **11.03 ms** on Node V8 (**1.29x** JS, **2.68x** Go) and **10.97 ms** on Bun JSC (**1.19x** JS, **2.69x** Go).
-  - `G2A` (200 circles): **18.20 ms** on Node V8 (**1.33x** JS, **1.83x** Go); on Bun JSC, Alien runs **21.76 ms** (**1.53x** Go) while JS `Float64Array` leads at `13.94 ms` (`0.64x`).
-  - Footprint & live coding: **22.7 KiB** gz9 kernel (**25.73x** smaller than Go) and **42.9 KiB** gz9 in-browser `livec` Wasm compiler (**0.32 ms** compile / **2.34 ms** E2E mid-frame hot reload).
+  - `G1` (6,512 entities x 300 ticks): **9.21 ms** on Node V8 (**1.28x** JS, **1.61x** Go) and **9.39 ms** on Bun JSC (**1.22x** JS, **1.58x** Go).
+  - `G2A` (200 circles): **14.77 ms** on Node V8 (**1.22x** Go, `0.95x` JS `13.99 ms`) and **17.74 ms** on Bun JSC (**1.01x** Go, `0.61x` JS `10.86 ms`).
+  - Footprint & live coding: **22.7 KiB** gz9 kernel (**25.73x** smaller than Go), 8 live 2D/3D games in **46.9-72.3 KiB** gz9, and **35.5 KiB** gz9 in-browser `livec` Wasm compiler (**0.26 ms** compile / **1.80 ms** E2E mid-frame hot reload).
 
 ### AlienAudio (`audio_rt`) and Mobile Media ([`AUDIO-DSP.md`](AUDIO-DSP.md), [`MEDIA-GUIDE.md`](MEDIA-GUIDE.md))
 
@@ -394,7 +394,7 @@ A rigorous performance survey must also state where Alien does not yet win or de
 
 - **Irregular pointer-chasing and data-dependent indirect indices:**
   - Identical-search CDCL SAT (`173.5 ms` vs C `99.0 ms`, Rust `114.4 ms`, Go `129.8 ms`) and DLX exact cover (`187.9 ms` vs C `97.0 ms`) defeat affine loop BCE and expose the gap between single-pass linear-scan RA and LLVM/GCC graph-coloring RA + instruction scheduling.
-  - On AlienGames `G2A` under Bun JSC, JS `Float64Array` leads Alien Wasm32 (`13.94` vs `21.76 ms`, `0.64x`) because conditional `f64-vec-set` writes inside the pairwise loop still emit inner-loop writability and bounds checks.
+  - On AlienGames `G2A`, JS `Float64Array` edges Node V8 (`13.99` vs `14.77 ms`, `0.95x`) and leads Bun JSC (`10.86` vs `17.74 ms`, `0.61x`) because the Wasm32 backend still emits inline `memlim` checks on `l.loadx` inside the pairwise loop.
 - **Scalar bit-level codecs and hand-tuned assembly libraries:**
   - Lossy `VP8` decode (`3.63x` slower than SIMD `libwebp`), lossless `VP8L` decode (`1.63x-1.92x` `libwebp`), 1080p camera primitives vs AVX2 `libyuv`, and `SLH-DSA-SHA2-128f` (`0.74x-0.84x` OpenSSL) still trail hand-written C/assembly loops.
 - **Extreme register pressure and strict IEEE-754 determinism:**
