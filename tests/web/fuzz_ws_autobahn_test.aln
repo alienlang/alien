@@ -399,7 +399,16 @@
                     (up "U.27 duplicate version" "GET"
                       (append (hs "websocket" "Upgrade" "13" k o) (list (cons "Sec-WebSocket-Version" "8"))) 400)
                     (up "U.28 upgrade split across headers" "GET"
-                      (cons (cons "upgrade" "h2c") (hs "websocket" "Upgrade" "13" k o)) 0)))
+                      (cons (cons "upgrade" "h2c") (hs "websocket" "Upgrade" "13" k o)) 0)
+                    (up "U.31 upgrade transfer-encoding smuggling" "GET"
+                      (cons (cons "transfer-encoding" "chunked") (hs "websocket" "Upgrade" "13" k o)) 400)
+                    (up "U.32 upgrade content-length non-zero smuggling" "GET"
+                      (cons (cons "content-length" "16") (hs "websocket" "Upgrade" "13" k o)) 400)
+                    (up "U.33 upgrade duplicate content-length smuggling" "GET"
+                      (append (list (cons "content-length" "0") (cons "Content-Length" "0"))
+                              (hs "websocket" "Upgrade" "13" k o)) 400)
+                    (up "U.34 upgrade single content-length 0 accepted" "GET"
+                      (cons (cons "content-length" "0") (hs "websocket" "Upgrade" "13" k o)) 0)))
          (len (list (chk1 "U.29 empty allowlist forbidden"
                       (match (ws/ws-upgrade-validate (req "GET" (hs "websocket" "Upgrade" "13" k o)) nil)
                         ((res/Err e) (fx= (wt/web-err-status e) 403))
@@ -438,6 +447,14 @@
         ((ws/WsFrame d _) (if (fx<= (len (ws/wsframedata-payload d)) 125) (close-encode-sweep s (fx+ n 1) hi) nil))
         (_ (chk (cat "W4 close encode sweep n=" (str n)) nil))))))
 
+;; Feed left empty continuation frames into an open fragmented message; returns the first error code or 0.
+(def- zero-frag-bomb ((st ws/WsFragment) (left i64)) -> i64
+  (if (fx<= left 0)
+    0
+    (match (ws/ws-fragment-step st (ws/make-wsframedata nil 0 t "") 4096)
+      ((res/Err code) code)
+      ((res/Ok next) (zero-frag-bomb next (fx- left 1))))))
+
 ;; Wave-4 section: exhaustive close-code sweep and encoder-side control payload clamping.
 (def- sec-w4 () -> i64
   (let ((euro (rep (bs (list 226 130 172)) 70))
@@ -462,7 +479,11 @@
                (cs "W4.8 euro split across three fragments" (list (mf 1 (bs (list 226))) (mf 0 (bs (list 130))) (mf 128 (bs (list 172)))) 0)
                (cs "W4.9 overlong split across fragments" (list (mf 1 (bs (list 224))) (mf 128 (bs (list 128 175)))) 1007)
                (cs "W4.10 RSV1 on continuation" (list (mf 1 "a") (mf 192 "b")) 1002)
-               (cs "W4.11 ping between fragments" (list (mf 1 "a") (mf 137 "") (mf 128 "b")) 0)))))
+               (cs "W4.11 ping between fragments" (list (mf 1 "a") (mf 137 "") (mf 128 "b")) 0)
+               (chk1 "W4.12 zero-byte continuation fragment bomb capped with 1009"
+                 (match (ws/ws-fragment-step (ws/ws-fragment-new) (ws/make-wsframedata nil 1 t "") 4096)
+                   ((res/Ok st1) (fx= (zero-frag-bomb st1 4100) 1009))
+                   (_ nil)))))))
 
 ;; Run every section, require at least 80 Autobahn-style cases, and return the case count.
 (def main () -> i64
