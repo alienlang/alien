@@ -130,23 +130,23 @@
       (let ((qi (f64+ (f64-vec-ref q i) (f64* eps (f64* (f64-vec-ref metric i) (f64-vec-ref v i))))))
         (drift-ok! q v metric eps (fx+ i 1) n (f64+ z (f64- qi qi)) (f64-vec-set out i qi)))))
 
-  ;; Second half kick v + half * g in place for public bayes-leapfrog.
-  (def- kick-in! ((v !f64-vec) (g f64-vec) (half f64) (i i64) (n i64) (z f64)) -> (values f64-vec f64)
-    (if (fx>= i n) (values v z)
+  ;; Second half kick v + half * g in place for public bayes-leapfrog (empty sentinel on nonfinite, zero values boxing).
+  (def- kick-in! ((v !f64-vec) (g f64-vec) (half f64) (i i64) (n i64) (z f64)) -> f64-vec
+    (if (fx>= i n) (if (f64= z 0.0) v (f64-vec-make 0 0.0))
       (let* ((a (f64-vec-ref v i)) (b (f64-vec-ref g i)) (x (f64+ a (f64* half b))))
         (kick-in! (f64-vec-set v i x) g half (fx+ i 1) n
           (f64+ z (f64+ (f64+ (f64- a a) (f64- b b)) (f64- x x)))))))
 
   ;; Takes a signed, symmetric kick-drift-kick step for public bayes-leapfrog.
   (def- integrate ((target b/GaussianTarget) (x Phase) (metric f64-vec) (eps f64)) -> (r/Option Phase)
-    (let* ((h (f64* 0.5 eps)) (q (phase-q x)) (n (len q))
+    (let* ((h (f64* 0.5 eps)) (q (phase-q x)) (n (f64-vec-len q))
            ((v !f64-vec) (half-kick! (phase-p x) (phase-grad x) h 0 n (f64-vec-make n 0.0)))
            (next (drift-ok! q v metric eps 0 n 0.0 (f64-vec-make n 0.0))))
-      (if (fx= (len next) 0) (r/None)
+      (if (fx= (f64-vec-len next) 0) (r/None)
         (let* ((y (funcall target next)) (lp (car y)) (g (cdr y)))
-          (if (not (and (fin? lp) (fx= n (len g)))) (r/None)
-            (bind ((w f64-vec) (z f64)) (kick-in! v g h 0 n 0.0)
-              (if (f64= z 0.0) (r/Some (make-Phase next w lp g)) (r/None))))))))
+          (if (not (and (fin? lp) (fx= n (f64-vec-len g)))) (r/None)
+            (let ((w (kick-in! v g h 0 n 0.0)))
+              (if (fx> (f64-vec-len w) 0) (r/Some (make-Phase next w lp g)) (r/None))))))))
 
   ;; Rejects nonpositive inverse masses without taking square roots or reciprocals.
   (def- metric? ((v f64-vec) (i i64) (n i64)) -> bool
@@ -221,7 +221,7 @@
   ;; Records a divergence once per transition while keeping all visited acceptance contributions.
   (def- invalid-leaf ((x Phase)) -> Tree (make-Tree x x x (phase-p x) 0.0 0.0 0.0 1 t nil))
 
-  ;; Closing half-kick + kinetic dot + direct Tree construction with all f64s kept strictly unboxed in registers.
+  ;; Closing half-kick + kinetic dot + direct Tree construction with all f64s unboxed (zero cons or f64 boxing per leaf).
   (def- leaf-kk! ((v !f64-vec) (g f64-vec) (metric f64-vec) (half f64) (i i64) (n i64)
                   (z f64) (kin f64) (x Phase) (o Orbit) (next f64-vec) (lp f64)) -> Tree
     (if (fx>= i n)
@@ -237,25 +237,25 @@
           (f64+ kin (f64* w (f64* w (f64-vec-ref metric i)))) x o next lp))))
 
   ;; Evaluates the target at the drifted position and finishes the leaf with the closing half-kick.
-  (def- leaf-eval ((x Phase) (o Orbit) (h f64) (v !f64-vec) (next f64-vec)) -> Tree
-    (let* ((n (len next)) (y (funcall (orbit-target o) next)) (lp (car y)) (g (cdr y)))
-      (if (not (and (fin? lp) (fx= n (len g)))) (invalid-leaf x)
+  (def- leaf-eval ((x Phase) (o Orbit) (h f64) (v !f64-vec) (next f64-vec) (n i64)) -> Tree
+    (let* ((y (funcall (orbit-target o) next)) (lp (car y)) (g (cdr y)))
+      (if (not (and (fin? lp) (fx= n (f64-vec-len g)))) (invalid-leaf x)
         (leaf-kk! v g (orbit-metric o) h 0 n 0.0 0.0 x o next lp))))
 
   ;; Fused first half-kick and drift of one leaf: v = p + h g and next = q + eps (metric * v) in one pass, with the
-  ;; drift's finiteness sum z; the exit evaluates the target, as half-kick! followed by drift-ok! would.
+  ;; drift's finiteness sum z; the exit calls leaf-eval with tight 8-param leaf-kk-loop! (zero lp boxing).
   (def- kick-drift! ((p f64-vec) (g f64-vec) (q f64-vec) (metric f64-vec) (h f64) (eps f64) (i i64) (n i64) (z f64)
                      (v !f64-vec) (next !f64-vec) (x Phase) (o Orbit)) -> Tree
     (if (fx>= i n)
-      (if (f64= z 0.0) (leaf-eval x o h v next) (invalid-leaf x))
+      (if (f64= z 0.0) (leaf-eval x o h v next n) (invalid-leaf x))
       (let* ((vi (f64+ (f64-vec-ref p i) (f64* h (f64-vec-ref g i))))
              (qi (f64+ (f64-vec-ref q i) (f64* eps (f64* (f64-vec-ref metric i) vi))))
              ((v1 !f64-vec) (f64-vec-set v i vi)))
         (kick-drift! p g q metric h eps (fx+ i 1) n (f64+ z (f64- qi qi)) v1 (f64-vec-set next i qi) x o))))
 
-  ;; Integrates one leaf with the fused kick-drift pass, the target, and leaf-kk!, with zero f64 boxing.
+  ;; Integrates one leaf with the fused kick-drift pass, target, and zero-spill leaf-kk-loop!.
   (def- leaf ((x Phase) (o Orbit) (eps f64)) -> Tree
-    (let* ((q (phase-q x)) (n (len q)))
+    (let* ((q (phase-q x)) (n (f64-vec-len q)))
       (kick-drift! (phase-p x) (phase-grad x) q (orbit-metric o) (f64* 0.5 eps) eps 0 n 0.0 (f64-vec-make n 0.0)
         (f64-vec-make n 0.0) x o)))
 
@@ -281,7 +281,7 @@
            (nl (fxand lo1 4294967295))
            (pick (if (or (ge? w den) (f64< (f64* (bits-unif-m (sm-mix60-m nh nl)) den) w))
                    (tree-pick new) (tree-pick old)))
-           (n (len v))
+           (n (f64-vec-len v))
            (rl (tree-rho left))
            (rr (tree-rho right))
            (lm (phase-p (tree-lo left)))
@@ -293,7 +293,7 @@
                   (rho-turn3! rl rr lm lp rm rp v (f64-vec-make n 0.0) 0 n 0.0 0.0 0.0 0.0 0.0 0.0))))
       (values (make-Tree (tree-lo left) (tree-hi right) pick rho peak mass
                 (f64+ (tree-alpha old) (tree-alpha new)) (fx+ (tree-steps old) (tree-steps new))
-                nil (fx> (len rho) 0))
+                nil (fx> (f64-vec-len rho) 0))
         nh nl)))
 
   ;; Discards a rejected subtree from proposal selection, never from diagnostics.
@@ -329,8 +329,12 @@
               (merge-tree old new (if back new old) (if back old new) (orbit-metric o) rh2 rl2 t)
               (double merged o eps (fx+ i 1) cap rh3 rl3)))))))
 
-  ;; Draws N(0, M) momentum and computes 0.5 * p^T V p in one pass, tail-calling double with zero f64 boxing.
-  (def- draw-move! ((target b/GaussianTarget) (x Phase) (metric f64-vec) (eps f64) (depth i64)
+  ;; Precomputes sqrt(metric[i]) once per metric window (eliminates per-draw sqrtsd, 100% bit-identical f64/ z sqrt_vi).
+  (def- sqrt-vec! ((metric f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out (sqrt-vec! metric (fx+ i 1) n (f64-vec-set out i (f64sqrt (f64-vec-ref metric i))))))
+
+  ;; Draws N(0, M) momentum using precomputed sqrt-metric and computes 0.5 * p^T V p in one pass, tail-calling double.
+  (def- draw-move! ((target b/GaussianTarget) (x Phase) (metric f64-vec) (smet f64-vec) (eps f64) (depth i64)
                     (rh i64) (rl i64) (i i64) (n i64) (kin f64) (out !f64-vec)) -> (values Move i64 i64)
     (if (fx>= i n)
       (let* (((p f64-vec) out) (start (make-Phase (phase-q x) p (phase-logp x) (phase-grad x))))
@@ -344,15 +348,15 @@
              (l2 (fxand lo2 4294967295))
              (z (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m (sm-mix60-m h1 l1)))))
                   (m/cos (f64* 6.283185307179586 (bits-unif-m (sm-mix60-m h2 l2))))))
-             (vi (f64-vec-ref metric i)) (pi (f64/ z (f64sqrt vi))))
-        (draw-move! target x metric eps depth h2 l2 (fx+ i 1) n (f64+ kin (f64* pi (f64* pi vi)))
+             (vi (f64-vec-ref metric i)) (pi (f64/ z (f64-vec-ref smet i))))
+        (draw-move! target x metric smet eps depth h2 l2 (fx+ i 1) n (f64+ kin (f64* pi (f64* pi vi)))
           (f64-vec-set out i pi)))))
 
   ;; Starts a trajectory at its initial state with unit relative probability mass.
-  (def- move ((target b/GaussianTarget) (x Phase) (metric f64-vec) (eps f64) (depth i64)
+  (def- move ((target b/GaussianTarget) (x Phase) (metric f64-vec) (smet f64-vec) (eps f64) (depth i64)
               (rh i64) (rl i64)) -> (values Move i64 i64)
-    (let ((n (len metric)))
-      (draw-move! target x metric eps depth rh rl 0 n 0.0 (f64-vec-make n 0.0))))
+    (let ((n (f64-vec-len metric)))
+      (draw-move! target x metric smet eps depth rh rl 0 n 0.0 (f64-vec-make n 0.0))))
 
   ;; Restarts dual averaging after an inverse-mass change.
   (def- average-start ((eps f64)) -> Average
@@ -394,52 +398,54 @@
   (def- zero-buf! ((wbuf !f64-vec) (i i64) (end i64)) -> !f64-vec
     (if (fx>= i end) wbuf (zero-buf! (f64-vec-set wbuf i 0.0) (fx+ i 1) end)))
 
-  ;; Runs warmup and sampling in a single tail loop with in-place Welford workspace and unboxed RNG state.
-  (def- sample! ((target b/GaussianTarget) (cur Phase) (eps f64) (metric f64-vec) (avg Average)
+  ;; Runs warmup and sampling in a single tail loop with in-place Welford workspace and precomputed sqrt(metric).
+  (def- sample! ((target b/GaussianTarget) (cur Phase) (eps f64) (metric f64-vec) (smet f64-vec) (avg Average)
                  (wlo i64) (whi i64) (wstop i64) (wcnt i64) (wbuf !f64-vec)
                  (rh i64) (rl i64) (i i64) (warm i64) (end i64) (depth i64) (ta f64)
                  (badw i64) (bad i64) (hits i64) (out !f64-vec)) -> NutsChain
     (if (fx>= i end)
       (vec out metric eps badw bad hits)
       (bind ((mv Move) (rh1 i64) (rl1 i64))
-        (move target cur metric eps depth rh rl)
+        (move target cur metric smet eps depth rh rl)
         (let* ((p (move-pick mv))
                (div (if (move-diverged mv) 1 0))
                (j (fx+ i 1))
-               (n (len metric)))
+               (n (f64-vec-len metric)))
           (if (fx< i warm)
             (let* ((v (adapt-log avg (move-accept mv) ta))
                    (a (adapt-next avg (move-accept mv) ta v))
                    (eps1 (if (fx= j warm) (m/exp (average-log-step a)) (m/exp v))))
               (if (not (and (fx>= i wlo) (fx< i whi)))
-                (sample! target p eps1 metric a wlo whi wstop wcnt wbuf rh1 rl1 j warm end depth ta
+                (sample! target p eps1 metric smet a wlo whi wstop wcnt wbuf rh1 rl1 j warm end depth ta
                   (fx+ badw div) bad hits out)
                 (let* ((c1 (fx+ wcnt 1)) ((wb1 !f64-vec) (welford-in! (phase-q p) wbuf 0 n (f64 c1))))
                   (if (fx< j whi)
-                    (sample! target p eps1 metric a wlo whi wstop c1 wb1 rh1 rl1 j warm end depth ta
+                    (sample! target p eps1 metric smet a wlo whi wstop c1 wb1 rh1 rl1 j warm end depth ta
                       (fx+ badw div) bad hits out)
                     (let* ((restart (m/exp (average-log-step a)))
                            (met1 (estimate-in! wb1 metric (f64 c1) 0 n (f64-vec-make n 0.0)))
+                           (smet1 (sqrt-vec! met1 0 n (f64-vec-make n 0.0)))
                            ((wb2 !f64-vec) (zero-buf! wb1 0 (fx* 2 n)))
                            (span (fx* 2 (fx- whi wlo)))
                            (nhi (if (fx> (fx+ whi (fx* 3 span)) wstop) wstop (fx+ whi span))))
-                      (sample! target p restart met1 (average-start restart) whi nhi wstop 0 wb2
+                      (sample! target p restart met1 smet1 (average-start restart) whi nhi wstop 0 wb2
                         rh1 rl1 j warm end depth ta (fx+ badw div) bad hits out))))))
-            (sample! target p eps metric avg wlo whi wstop wcnt wbuf rh1 rl1 j warm end depth ta
+            (sample! target p eps metric smet avg wlo whi wstop wcnt wbuf rh1 rl1 j warm end depth ta
               badw (fx+ bad div) (fx+ hits (if (move-depth-hit mv) 1 0))
               (b/store! (phase-q p) (fx* (fx- i warm) n) out)))))))
 
   ;; Begins from a finite gradient and an identity mass matrix.
   (def- run ((target b/GaussianTarget) (start f64-vec) (o NutsOptions) (seed rng/PropRng)) -> (r/Result NutsChain str)
-    (let* ((n (len start)) (w (b/as-fix (nutsoptions-warmup o))) (d (b/as-fix (nutsoptions-draws o)))
+    (let* ((n (f64-vec-len start)) (w (b/as-fix (nutsoptions-warmup o))) (d (b/as-fix (nutsoptions-draws o)))
            (depth (b/as-fix (nutsoptions-max-tree-depth o))) (eps (nutsoptions-step-size o)))
       (match (evaluate target start (f64-vec-make n 0.0))
         ((r/None) (r/Err "nuts: nonfinite start or invalid gradient"))
         ((r/Some x)
          (let* ((wlo (cond ((fx< w 20) w) ((fx>= w 150) 75) (t (fx/ (fx* 15 w) 100))))
                 (wstop (cond ((fx< w 20) w) ((fx>= w 150) (fx- w 50)) (t (fx- w (fx/ w 10)))))
-                (whi (cond ((fx< w 20) w) ((fx>= w 150) (if (fx< wstop 150) wstop 100)) (t wstop))))
-           (r/Ok (sample! target x eps (f64-vec-make n 1.0) (average-start eps) wlo whi wstop 0
+                (whi (cond ((fx< w 20) w) ((fx>= w 150) (if (fx< wstop 150) wstop 100)) (t wstop)))
+                (ones (f64-vec-make n 1.0)))
+           (r/Ok (sample! target x eps ones ones (average-start eps) wlo whi wstop 0
                    (f64-vec-make (fx* 2 n) 0.0) (rng/proprng-hi seed) (rng/proprng-lo seed)
                    0 w (fx+ w d) depth (nutsoptions-target-accept o) 0 0 0 (f64-vec-make (fx* n d) 0.0))))))))
 

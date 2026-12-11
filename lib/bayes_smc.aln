@@ -182,10 +182,10 @@
            (dl (if (fin? d) (f64* beta d) (f64- (f64* beta ll) (f64* beta (particle-ll x))))))
       (f64+ (f64- p (particle-prior x)) dl)))
 
-  ;; Applies a log-space Hastings decision with an optional kinetic energy correction.
+  ;; Applies a log-space Hastings decision with an optional kinetic energy correction (skips log(u) when ratio > 0).
   (def- metropolis ((prior Density) (like Density) (x Particle) (q f64-vec) (beta f64)
                      (ke f64) (s rng/PropRng)) -> (r/Result Particle str)
-    (if (not (fin-vec? q 0 (len q))) (r/Ok x)
+    (if (not (fin-vec? q 0 (f64-vec-len q))) (r/Ok x)
       (let ((p (funcall prior q)))
         (cond
           ((not (log-mass? p)) (r/Err "smc: nonfinite proposal log prior"))
@@ -196,7 +196,7 @@
                  ((not (fin? ll)) (r/Ok x))
                  (t (let ((ratio (f64+ (density-ratio x p ll beta) ke)))
                       (cond
-                        ((f64> ratio (m/log (unif s))) (r/Ok (make-Particle q p ll)))
+                        ((or (f64> ratio 0.0) (f64> ratio (m/log (unif s)))) (r/Ok (make-Particle q p ll)))
                         ((f64= ratio ratio) (r/Ok x))
                         (t (r/Err "smc: indeterminate Metropolis ratio"))))))))))))
 
@@ -209,15 +209,15 @@
             ((r/Err msg) (r/Err msg))
             ((r/Ok y) (r/Ok (cons y (rng/rng-next (cdr q))))))))))
 
-  ;; Fills a proposal q[j] = x[j] + scale * z_j with one standard normal per lane from SplitMix64 state (h, l),
-  ;; consuming two words per lane exactly as b/normal-axpy does.
-  (def- walk! ((x f64-vec) (scale f64) (h i64) (l i64) (j i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= j n) out
+  ;; Fills proposal q[j] = x[j] + scale * z_j and fuses finiteness check (returns empty f64-vec if any lane nonfinite).
+  (def- walk! ((x f64-vec) (scale f64) (h i64) (l i64) (j i64) (n i64) (zchk f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= j n) (if (f64= zchk 0.0) out (f64-vec-make 0 0.0))
       (let* ((lo1 (fx+ l 2135587861)) (h1 (step-hi h lo1)) (l1 (fxand lo1 4294967295))
              (lo2 (fx+ l1 2135587861)) (h2 (step-hi h1 lo2)) (l2 (fxand lo2 4294967295))
              (z (f64* (f64sqrt (f64* -2.0 (m/log (bits-unif-m (sm-mix60-m h1 l1)))))
-                  (m/cos (f64* 6.283185307179586 (bits-unif-m (sm-mix60-m h2 l2)))))))
-        (walk! x scale h2 l2 (fx+ j 1) n (f64-vec-set out j (f64+ (f64-vec-ref x j) (f64* scale z)))))))
+                  (m/cos (f64* 6.283185307179586 (bits-unif-m (sm-mix60-m h2 l2))))))
+             (qi (f64+ (f64-vec-ref x j) (f64* scale z))))
+        (walk! x scale h2 l2 (fx+ j 1) n (f64+ zchk (f64- qi qi)) (f64-vec-set out j qi)))))
 
   ;; Advances SplitMix64 state (h, l) by steps words (0 <= steps <= 2^26, so no product leaves the fixnum range) as
   ;; one exact 64-bit add of steps * gamma, without allocating a PropRng.
@@ -225,9 +225,9 @@
     (let ((lo (fx+ l (fx* steps 2135587861))))
       (values (fxand (fx+ (fx+ h (fx* steps 2654435769)) (fxshr lo 32)) 4294967295) (fxand lo 4294967295))))
 
-  ;; The Metropolis decision of rw-kernel for proposal q, with the accept word drawn from state (h, l).
+  ;; The Metropolis decision of rw-kernel for proposal q (short-circuits ratio > 0 to skip ~50% of m/log calls).
   (def- walk-decide ((w Walk) (x Particle) (q f64-vec) (beta f64) (h i64) (l i64)) -> (r/Result Particle str)
-    (if (not (fin-vec? q 0 (len q))) (r/Ok x)
+    (if (fx= (f64-vec-len q) 0) (r/Ok x)
       (let ((p (funcall (walk-prior w) q)))
         (cond
           ((not (log-mass? p)) (r/Err "smc: nonfinite proposal log prior"))
@@ -238,7 +238,8 @@
                  ((not (fin? ll)) (r/Ok x))
                  (t (let ((ratio (f64+ (density-ratio x p ll beta) 0.0)))
                       (cond
-                        ((f64> ratio (m/log (bits-unif-m (sm-mix60-m h l)))) (r/Ok (make-Particle q p ll)))
+                        ((or (f64> ratio 0.0) (f64> ratio (m/log (bits-unif-m (sm-mix60-m h l)))))
+                         (r/Ok (make-Particle q p ll)))
                         ((f64= ratio ratio) (r/Ok x))
                         (t (r/Err "smc: indeterminate Metropolis ratio"))))))))))))
 
@@ -246,7 +247,7 @@
   ;; outcome; returns the particle (or the first error) and the advanced state.
   (def- walk-moves ((w Walk) (x Particle) (beta f64) (h i64) (l i64) (left i64)) -> (values (r/Result Particle str) i64 i64)
     (if (fx<= left 0) (values (r/Ok x) h l)
-      (let* ((v (particle-x x)) (n (len v)) (q (walk! v (walk-scale w) h l 0 n (f64-vec-make n 0.0))))
+      (let* ((v (particle-x x)) (n (f64-vec-len v)) (q (walk! v (walk-scale w) h l 0 n 0.0 (f64-vec-make n 0.0))))
         (bind ((h1 i64) (l1 i64)) (skip h l (fx* 2 n))
           (let* ((lo2 (fx+ l1 2135587861)) (h2 (step-hi h1 lo2)) (l2 (fxand lo2 4294967295)))
             (match (walk-decide w x q beta h2 l2)

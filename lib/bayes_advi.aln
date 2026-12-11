@@ -124,76 +124,61 @@
     (let ((lo (fx+ l (fx* steps 2135587861))))
       (values (fxand (fx+ (fx+ h (fx* steps 2654435769)) (fxshr lo 32)) 4294967295) (fxand lo 4294967295))))
 
-  ;; Computes the strictly lower part of one Cholesky row times the noise stored in ws.
-  (def- lower-dot ((ws &f64-vec) (base i64) (eps-off i64) (j i64) (i i64) (acc f64)) -> f64
-    (if (fx>= j i) acc
-      (lower-dot ws base eps-off (fx+ j 1) i
-        (f64+ acc (f64* (f64-vec-ref ws (fx+ base j)) (f64-vec-ref ws (fx+ eps-off j)))))))
-
-  ;; Reparameterizes a draw as mu + sign * L * eps into fresh vector out for target, checking finiteness in one pass.
-  (def- reparam! ((ws &f64-vec) (sd-off i64) (eps-off i64) (full bool) (i i64) (n i64)
-                  (rbase i64) (sign f64) (zchk f64) (out !f64-vec)) -> (values f64-vec f64)
-    (if (fx>= i n) (values out zchk)
+  ;; Reparameterizes a mean-field draw as mu + sign * sd * eps into fresh vector out (empty sentinel on nonfinite).
+  (def- reparam-mf! ((ws &f64-vec) (sd-off i64) (eps-off i64) (i i64) (n i64)
+                     (sign f64) (zchk f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) (if (f64= zchk 0.0) out (f64-vec-make 0 0.0))
       (let* ((z (f64* (f64-vec-ref ws (fx+ sd-off i)) (f64-vec-ref ws (fx+ eps-off i))))
-             (v (if full (lower-dot ws rbase eps-off 0 i z) z))
-             (q (f64+ (f64-vec-ref ws i) (f64* sign v))))
-        (reparam! ws sd-off eps-off full (fx+ i 1) n (fx+ rbase (if full (fx+ i 1) 1)) sign
-          (f64+ zchk (f64- q q)) (f64-vec-set out i q)))))
+             (q (f64+ (f64-vec-ref ws i) (f64* sign z))))
+        (reparam-mf! ws sd-off eps-off (fx+ i 1) n sign (f64+ zchk (f64- q q)) (f64-vec-set out i q)))))
 
-  ;; Computes every full-rank reparameterization row vc[i] = sd_i eps_i + sum_{j<i} L_ij eps_j, summed in lane order,
-  ;; in one flat pass over the packed rows (no per-row loop entry); rbase is row i's first packed lane. The antithetic
-  ;; negative sample reuses these rows, since its parameters, scales and noise are unchanged.
-  (def- chol-rows! ((ws &f64-vec) (sd-off i64) (eps-off i64) (i i64) (j i64) (n i64) (rbase i64) (acc f64)
-                    (vc !f64-vec)) -> !f64-vec
-    (if (fx< j i)
-      (chol-rows! ws sd-off eps-off i (fx+ j 1) n rbase
-        (f64+ acc (f64* (f64-vec-ref ws (fx+ rbase j)) (f64-vec-ref ws (fx+ eps-off j)))) vc)
-      (let* (((v1 !f64-vec) (f64-vec-set vc i acc)) (i1 (fx+ i 1)))
-        (if (fx>= i1 n) v1
-          (chol-rows! ws sd-off eps-off i1 0 n (fx+ rbase i1)
-            (f64* (f64-vec-ref ws (fx+ sd-off i1)) (f64-vec-ref ws (fx+ eps-off i1))) v1)))))
+  ;; Single-latch inner dot product for one strictly-lower Cholesky row (6 params -> #505 BCE, zero TLS spills).
+  (def- chol-row-dot ((ws &f64-vec) (rbase i64) (eps-off i64) (j i64) (i i64) (acc f64)) -> f64
+    (if (fx>= j i) acc
+      (chol-row-dot ws rbase eps-off (fx+ j 1) i
+        (f64+ acc (f64* (f64-vec-ref ws (fx+ rbase j)) (f64-vec-ref ws (fx+ eps-off j)))))))
 
-  ;; Forms a draw mu + sign * vc into fresh vector out for target, checking finiteness in the same pass.
-  (def- reparam-rows! ((ws &f64-vec) (vc &f64-vec) (sign f64) (i i64) (n i64) (zchk f64) (out !f64-vec))
-    -> (values f64-vec f64)
-    (if (fx>= i n) (values out zchk)
+  ;; Computes every full-rank reparameterization row vc[i] = sd_i eps_i + sum_{j<i} L_ij eps_j for antithetic reuse.
+  (def- chol-rows! ((ws &f64-vec) (sd-off i64) (eps-off i64) (i i64) (n i64) (rbase i64) (vc !f64-vec)) -> !f64-vec
+    (if (fx>= i n) vc
+      (let* ((d (f64* (f64-vec-ref ws (fx+ sd-off i)) (f64-vec-ref ws (fx+ eps-off i))))
+             (v (if (fx> i 0) (chol-row-dot ws rbase eps-off 0 i d) d)))
+        (chol-rows! ws sd-off eps-off (fx+ i 1) n (fx+ rbase (fx+ i 1)) (f64-vec-set vc i v)))))
+
+  ;; Forms a full-rank draw mu + sign * vc into fresh vector out (empty sentinel on nonfinite, zero values boxing).
+  (def- reparam-rows! ((ws &f64-vec) (vc &f64-vec) (sign f64) (i i64) (n i64) (zchk f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) (if (f64= zchk 0.0) out (f64-vec-make 0 0.0))
       (let ((q (f64+ (f64-vec-ref ws i) (f64* sign (f64-vec-ref vc i)))))
         (reparam-rows! ws vc sign (fx+ i 1) n (f64+ zchk (f64- q q)) (f64-vec-set out i q)))))
 
-  ;; Full-rank chain rule in one flat pass: at each row start the mean lane gains weight * g_i and the log-diagonal
-  ;; lane gains (z eps_i) sd_i, then each strictly lower lane gains z eps_j; every lane gets one addition per sample.
-  (def- grad-rows! ((ws !f64-vec) (g f64-vec) (sd-off i64) (eps-off i64) (g-off i64) (i i64) (j i64) (n i64)
-                    (gb i64) (z f64) (sign f64) (weight f64)) -> !f64-vec
-    (cond
-      ((fx< j i)
-       (let ((k (fx+ gb j)))
-         (grad-rows! (f64-vec-set ws k (f64+ (f64-vec-ref ws k) (f64* z (f64-vec-ref ws (fx+ eps-off j)))))
-           g sd-off eps-off g-off i (fx+ j 1) n gb z sign weight)))
-      ((fx>= (fx+ i 1) n) ws)
-      (t (let* ((i1 (fx+ i 1)) (gb1 (fx+ gb i1)) (a (f64* weight (f64-vec-ref g i1))) (z1 (f64* sign a))
-                (d (fx+ gb1 i1)) (v (f64* (f64* z1 (f64-vec-ref ws (fx+ eps-off i1))) (f64-vec-ref ws (fx+ sd-off i1))))
-                (gi (fx+ g-off i1))
-                ((w1 !f64-vec) (f64-vec-set ws gi (f64+ (f64-vec-ref ws gi) a))))
-           (grad-rows! (f64-vec-set w1 d (f64+ (f64-vec-ref w1 d) v)) g sd-off eps-off g-off i1 0 n gb1 z1 sign weight)))))
-
-  ;; Accumulates off-diagonal derivatives g_i * eps_j in one packed row inside ws[g-off..].
-  (def- lower-grad! ((ws !f64-vec) (eps-off i64) (scale f64) (gbase i64) (j i64) (i i64)) -> !f64-vec
+  ;; Single-latch inner loop accumulating off-diagonal derivatives g_i * eps_j (6 params -> #505 BCE, zero TLS spills).
+  (def- grad-row-j! ((ws !f64-vec) (eps-off i64) (gb i64) (z f64) (j i64) (i i64)) -> !f64-vec
     (if (fx>= j i) ws
-      (let* ((k (fx+ gbase j)) (nv (f64+ (f64-vec-ref ws k) (f64* scale (f64-vec-ref ws (fx+ eps-off j))))))
-        (lower-grad! (f64-vec-set ws k nv) eps-off scale gbase (fx+ j 1) i))))
+      (let ((k (fx+ gb j)))
+        (grad-row-j! (f64-vec-set ws k (f64+ (f64-vec-ref ws k) (f64* z (f64-vec-ref ws (fx+ eps-off j)))))
+          eps-off gb z (fx+ j 1) i))))
 
-  ;; Applies chain rule to mean, free lower lanes, and exponentiated diagonal parameters in place inside ws.
-  (def- gradient! ((ws !f64-vec) (g f64-vec) (sd-off i64) (eps-off i64) (g-off i64) (full bool)
-                   (i i64) (n i64) (rbase i64) (sign f64) (weight f64)) -> !f64-vec
+  ;; Full-rank chain rule across all rows i = 0..n-1 dispatching strictly lower updates to single-latch grad-row-j!.
+  (def- grad-rows! ((ws !f64-vec) (g f64-vec) (sd-off i64) (eps-off i64) (g-off i64)
+                    (i i64) (n i64) (gb i64) (sign f64) (weight f64)) -> !f64-vec
     (if (fx>= i n) ws
       (let* ((a (f64* weight (f64-vec-ref g i))) (z (f64* sign a))
-             (d (fx+ g-off (fx+ rbase (if full i 0))))
-             (v (f64* (f64* z (f64-vec-ref ws (fx+ eps-off i))) (f64-vec-ref ws (fx+ sd-off i))))
+             (d (fx+ gb i)) (v (f64* (f64* z (f64-vec-ref ws (fx+ eps-off i))) (f64-vec-ref ws (fx+ sd-off i))))
              (gi (fx+ g-off i))
-             ((ws !f64-vec) (f64-vec-set ws gi (f64+ (f64-vec-ref ws gi) a)))
-             ((ws !f64-vec) (f64-vec-set ws d (f64+ (f64-vec-ref ws d) v)))
-             ((ws !f64-vec) (if full (lower-grad! ws eps-off z (fx+ g-off rbase) 0 i) ws)))
-        (gradient! ws g sd-off eps-off g-off full (fx+ i 1) n (fx+ rbase (if full (fx+ i 1) 1)) sign weight))))
+             ((w1 !f64-vec) (f64-vec-set ws gi (f64+ (f64-vec-ref ws gi) a)))
+             ((w2 !f64-vec) (f64-vec-set w1 d (f64+ (f64-vec-ref w1 d) v)))
+             ((w3 !f64-vec) (if (fx> i 0) (grad-row-j! w2 eps-off gb z 0 i) w2)))
+        (grad-rows! w3 g sd-off eps-off g-off (fx+ i 1) n (fx+ gb (fx+ i 1)) sign weight))))
+
+  ;; Applies mean-field chain rule to mean and log-scale parameters in place inside ws.
+  (def- gradient-mf! ((ws !f64-vec) (g f64-vec) (sd-off i64) (eps-off i64) (g-off i64)
+                      (i i64) (n i64) (sign f64) (weight f64)) -> !f64-vec
+    (if (fx>= i n) ws
+      (let* ((a (f64* weight (f64-vec-ref g i))) (z (f64* sign a))
+             (gi (fx+ g-off i)) (d (fx+ gi n))
+             (v (f64* (f64* z (f64-vec-ref ws (fx+ eps-off i))) (f64-vec-ref ws (fx+ sd-off i))))
+             ((w1 !f64-vec) (f64-vec-set ws gi (f64+ (f64-vec-ref ws gi) a))))
+        (gradient-mf! (f64-vec-set w1 d (f64+ (f64-vec-ref w1 d) v)) g sd-off eps-off g-off (fx+ i 1) n sign weight))))
 
   ;; Adds exact Gaussian entropy and its unit log-diagonal derivative in place, storing final ELBO in ws[scr-off].
   (def- entropy! ((ws !f64-vec) (g-off i64) (scr-off i64) (full bool) (i i64) (n i64) (diag i64) (elbo f64)) -> !f64-vec
@@ -206,12 +191,13 @@
   (def- fin-slice? ((ws &f64-vec) (p i64) (end i64)) -> bool
     (cond ((fx>= p end) t) ((fin? (f64-vec-ref ws p)) (fin-slice? ws (fx+ p 1) end)) (t nil)))
 
-  ;; Evaluates one Adam step in place with all slice offsets and rate hoisted so #505 loop-BCE fires cleanly.
-  (def- update-adam! ((ws !f64-vec) (m1-off i64) (m2-off i64) (g-off i64) (scr-off i64) (full bool)
-                      (rate f64) (d1 f64) (d2 f64) (i i64) (p i64) (row i64) (next-d i64)) -> !f64-vec
+  ;; Evaluates one Adam step in place deriving slice offsets from p (m1=p, m2=2p, g=3p -> 4 fewer GPR params, zero spills).
+  (def- update-adam! ((ws !f64-vec) (scr-off i64) (full bool) (rate f64) (d1 f64) (d2 f64)
+                      (i i64) (p i64) (row i64) (next-d i64)) -> !f64-vec
     (if (fx>= i p) (f64-vec-set ws scr-off 1.0)
-      (let* ((a (f64-vec-ref ws (fx+ g-off i)))
-             (m1p (fx+ m1-off i)) (m2p (fx+ m2-off i))
+      (let* ((p2 (fxshl p 1))
+             (a (f64-vec-ref ws (fx+ (fx+ p2 p) i)))
+             (m1p (fx+ p i)) (m2p (fx+ p2 i))
              (u (f64+ (f64* 0.9 (f64-vec-ref ws m1p)) (f64* 0.1 a)))
              (v (f64+ (f64* 0.999 (f64-vec-ref ws m2p)) (f64* (f64* 0.0010000000000000009 a) a)))
              (h (f64/ u d1)) (z (f64/ v d2))
@@ -221,14 +207,15 @@
           (let ((y2 (if diag (cond ((f64< y -30.0) -30.0) ((f64> y 30.0) 30.0) (t y)) y))
                 (nd2 (if diag (fx+ next-d (if full (fx+ row 2) 1)) next-d)))
             (update-adam! (f64-vec-set (f64-vec-set (f64-vec-set ws i y2) m1p u) m2p v)
-              m1-off m2-off g-off scr-off full rate d1 d2 (fx+ i 1) p (if diag (fx+ row 1) row) nd2))))))
+              scr-off full rate d1 d2 (fx+ i 1) p (if diag (fx+ row 1) row) nd2))))))
 
-  ;; Evaluates one uncentered RMSProp step in place with all slice offsets and rate hoisted for #505 loop-BCE.
-  (def- update-rms! ((ws !f64-vec) (m2-off i64) (g-off i64) (scr-off i64) (full bool)
-                     (rate f64) (i i64) (p i64) (row i64) (next-d i64)) -> !f64-vec
+  ;; Evaluates one uncentered RMSProp step in place deriving slice offsets from p (m2=2p, g=3p -> leaner Wasm32).
+  (def- update-rms! ((ws !f64-vec) (scr-off i64) (full bool) (rate f64)
+                     (i i64) (p i64) (row i64) (next-d i64)) -> !f64-vec
     (if (fx>= i p) (f64-vec-set ws scr-off 1.0)
-      (let* ((a (f64-vec-ref ws (fx+ g-off i)))
-             (m2p (fx+ m2-off i))
+      (let* ((p2 (fxshl p 1))
+             (a (f64-vec-ref ws (fx+ (fx+ p2 p) i)))
+             (m2p (fx+ p2 i))
              (v (f64+ (f64* 0.9 (f64-vec-ref ws m2p)) (f64* (f64* 0.09999999999999998 a) a)))
              (y (f64+ (f64-vec-ref ws i) (f64* rate (f64/ a (f64+ (f64sqrt v) 1e-8)))))
              (diag (fx= i next-d)))
@@ -236,7 +223,7 @@
           (let ((y2 (if diag (cond ((f64< y -30.0) -30.0) ((f64> y 30.0) 30.0) (t y)) y))
                 (nd2 (if diag (fx+ next-d (if full (fx+ row 2) 1)) next-d)))
             (update-rms! (f64-vec-set (f64-vec-set ws i y2) m2p v)
-              m2-off g-off scr-off full rate (fx+ i 1) p (if diag (fx+ row 1) row) nd2))))))
+              scr-off full rate (fx+ i 1) p (if diag (fx+ row 1) row) nd2))))))
 
   ;; Reads a Cholesky cell on or below the diagonal using its decoded scale.
   (def- chol ((x f64-vec) (sd f64-vec) (l Layout) (i i64) (j i64)) -> f64
@@ -294,9 +281,9 @@
            (r/Err "advi: nonfinite ELBO or pathwise gradient")
            (let* ((c1 (f64* 0.9 b1)) (c2 (f64* 0.999 b2))
                   ((ws2 !f64-vec) (if (layout-adam l)
-                                    (update-adam! ws1 (layout-m1-off l) (layout-m2-off l) g-off scr (layout-full l)
+                                    (update-adam! ws1 scr (layout-full l)
                                       (layout-rate l) (f64- 1.0 c1) (f64- 1.0 c2) 0 p 0 n)
-                                    (update-rms! ws1 (layout-m2-off l) g-off scr (layout-full l)
+                                    (update-rms! ws1 scr (layout-full l)
                                       (layout-rate l) 0 p 0 n))))
              (if (f64= (f64-vec-ref ws2 scr) 0.0) (r/Err "advi: optimizer arithmetic overflow")
                (let* (((ws3 !f64-vec) (f64-vec-set ws2 (fx+ (layout-hist-off l) step) elbo-f))
@@ -308,22 +295,18 @@
       (t (let* ((n (layout-n l)) (pos (fx= (fxand sample 1) 0)) (sign (if pos 1.0 -1.0))
                 (eps-off (layout-eps-off l)) (sd-off (layout-sd-off l)) (full (layout-full l))
                 ((ws1 !f64-vec) (if pos (fill-noise! ws eps-off 0 n rh rl) ws))
-                ((vc1 !f64-vec) (if (and pos full)
-                                  (chol-rows! ws1 sd-off eps-off 0 0 n n
-                                    (f64* (f64-vec-ref ws1 sd-off) (f64-vec-ref ws1 eps-off)) vc)
-                                  vc)))
+                ((vc1 !f64-vec) (if (and pos full) (chol-rows! ws1 sd-off eps-off 0 n n vc) vc)))
            (bind ((rh2 i64) (rl2 i64)) (if pos (advance-rng rh rl (fxshl n 1)) (values rh rl))
-             (bind ((z f64-vec) (zchk f64))
-               (if full (reparam-rows! ws1 vc1 sign 0 n 0.0 (f64-vec-make n 0.0))
-                 (reparam! ws1 sd-off eps-off nil 0 n n sign 0.0 (f64-vec-make n 0.0)))
-               (if (not (f64= zchk 0.0)) (r/Err "advi: nonfinite reparameterized draw")
+             (let ((z (if full (reparam-rows! ws1 vc1 sign 0 n 0.0 (f64-vec-make n 0.0))
+                        (reparam-mf! ws1 sd-off eps-off 0 n sign 0.0 (f64-vec-make n 0.0)))))
+               (if (fx= (f64-vec-len z) 0) (r/Err "advi: nonfinite reparameterized draw")
                  (let* ((y (funcall target z)) (lp (car y)) (g (cdr y)))
-                   (if (not (and (fin? lp) (fx= (len g) n) (fin-vec? g 0 n)))
+                   (if (not (and (fin? lp) (fx= (f64-vec-len g) n) (fin-vec? g 0 n)))
                      (r/Err "advi: nonfinite target or invalid gradient")
                      (let (((ws2 !f64-vec) (if full
-                                             (grad-rows! ws1 g sd-off eps-off (layout-g-off l) -1 0 n
-                                               (fx+ (layout-g-off l) n) 0.0 sign weight)
-                                             (gradient! ws1 g sd-off eps-off (layout-g-off l) nil 0 n n sign weight))))
+                                             (grad-rows! ws1 g sd-off eps-off (layout-g-off l) 0 n
+                                               (fx+ (layout-g-off l) n) sign weight)
+                                             (gradient-mf! ws1 g sd-off eps-off (layout-g-off l) 0 n sign weight))))
                        (optimize-loop! target l ws2 vc1 rh2 rl2 step steps (fx+ sample 1) samples weight
                          (f64+ elbo (f64* weight lp)) b1 b2)))))))))))
 
