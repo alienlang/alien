@@ -229,7 +229,7 @@ fn xa_air_rt_pal_core_open_flags() -> Val {
                 sym("impl"),
                 vec![sym("static"), vec![sym("ret")]],
                 vec![
-                    sym("x86-64-linux"),
+                    sym("x86-64"),
                     vec![
                         sym("let*"),
                         vec![

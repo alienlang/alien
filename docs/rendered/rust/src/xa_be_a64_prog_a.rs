@@ -295,7 +295,10 @@ fn xa_be_a64_rt_data_hw_tail_opts(tgt_desc: Val, minos: Val, shani_p: Val) -> Va
             vec![sym("lbl"), "rt_has_sha_ni"],
             vec![sym("u64"), (if al_truthy(&(apple_p)) { 1 } else { 0 })],
             vec![sym("lbl"), "rt_has_sse42"],
-            vec![sym("u64"), (if al_truthy(&(crc32_p)) { 1 } else { 2 })]
+            vec![
+                sym("u64"),
+                (if al_truthy(&(crc32_p)) { 1 } else { (if ((!tgt_desc.is_none()) && al_truthy(&(xa_tgt_linux_kernel_p(tgt_desc)))) { 0 } else { 2 }) })
+            ]
         ],
         xa_append_fast(
             if al_truthy(&(shani_p)) {

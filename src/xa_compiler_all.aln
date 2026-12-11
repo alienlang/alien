@@ -851,16 +851,27 @@
     (label ".Lrt_sse42_noavx_key")
     (ascii "ALIEN_NO_AVX2=")))
 
-;; Emit `rt_x64_detect_avx2_fma()`: probe CPUID + OSXSAVE + XGETBV(0) + AVX2 for C-hosted `--out-obj`/`--lib` binaries
-;; that skip static-ELF `m4b_detect_cpu_features`, storing 1 into `rt_has_avx2_fma` when AVX2+FMA+YMM are active. Keeps rbx.
+;; Emit `rt_x64_detect_avx2_fma()`: probe CPUID + OSXSAVE + XGETBV(0) + F16C + AVX2 for C-hosted `--out-obj`/`--lib`
+;; binaries that skip static-ELF `m4b_detect_cpu_features`, storing 1 into `rt_has_f16c` and `rt_has_avx2_fma` when
+;; active. Preserves rbx.
 (def xa-rt-x64-detect-avx2-onto (acc)
   (xa-asm acc
     (label "rt_x64_detect_avx2_fma")
     (push 3)
     (mov-ri 0 0) (cpuid)
-    (cmp-ri 0 7) (jcc "b" ".Lrt_det_avx2_done")
+    (mov-rr 8 0)
+    (cmp-ri 8 1) (jcc "b" ".Lrt_det_avx2_done")
     (mov-ri 0 1) (cpuid)
-    (and-ri 1 402657280) (cmp-ri 1 402657280) (jcc "ne" ".Lrt_det_avx2_done")
+    (mov-rr 9 1)
+    (mov-rr 10 9)
+    (and-ri 10 939524096) (cmp-ri 10 939524096) (jcc "ne" ".Lrt_det_chk_avx2")
+    (xor-rr 1 1) (xgetbv)
+    (and-ri 0 6) (cmp-ri 0 6) (jcc "ne" ".Lrt_det_avx2_done")
+    (mov-ri 0 1) (mov-ripr "rt_has_f16c" 0)
+    (label ".Lrt_det_chk_avx2")
+    (cmp-ri 8 7) (jcc "b" ".Lrt_det_avx2_done")
+    (mov-rr 10 9)
+    (and-ri 10 402657280) (cmp-ri 10 402657280) (jcc "ne" ".Lrt_det_avx2_done")
     (xor-rr 1 1) (xgetbv)
     (and-ri 0 6) (cmp-ri 0 6) (jcc "ne" ".Lrt_det_avx2_done")
     (mov-ri 0 7) (xor-rr 1 1) (cpuid)
@@ -65363,13 +65374,13 @@
   '(
     ;; Apple arms sign-extend libSystem int results, (sext i64 (trunc i32 ...)): AAPCS64 leaves the upper half
     ;; of x0 unspecified for a 32-bit return, so a -1 would otherwise read as 4294967295.
-    ;; Probe Linux x86-64 AT_HWCAP2(26) bit 1 (HWCAP2_FSGSBASE=2) and AVX2+FMA CPUID/XGETBV for C-hosted objects/libs,
-    ;; honoring ALIEN_NO_AVX2=1, ALIEN_FORCE_NO_FMA3=1, and ALIEN_NO_SSE42=1 matching static-ELF startup semantics.
+    ;; Probe Linux/Android x86-64 AT_HWCAP2(26) bit 1 (HWCAP2_FSGSBASE=2) and AVX2+FMA+F16C CPUID/XGETBV for C-hosted
+    ;; objects/libs, honoring ALIEN_NO_AVX2=1, ALIEN_FORCE_NO_FMA3=1, and ALIEN_NO_SSE42=1 matching static-ELF startup.
     (routine "rt_pal_init_fsgsbase" () -> ()
       (attrs noguard no-tc)
       (impl
         (static (ret))
-        (x86-64-linux
+        (x86-64
           (let* ((hw2 i64 (call-ext-raw "getauxval" 0 26))
                  (p_no_avx i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_pal_no_avx2")) 14)))
                  (p_no_fma i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_pal_no_fma3")) 14)))
@@ -67757,7 +67768,9 @@
           (if (> n 0)
             (progn
               (store i64 pp (- totb 8) 0)
-              (memcpy (i64->ptr (+ raw 16)) (i64->ptr p) n)))
+              (impl
+                (aarch64 (call "rt_ffi_memcpy_raw" (+ raw 16) p n))
+                (portable (memcpy (i64->ptr (+ raw 16)) (i64->ptr p) n)))))
           (ret (i64->val (or raw 5))))))
 
     ;; Builtin (ffi-write-bytes p cap b): write Alien u8-vec OR str b into foreign buffer p[0..cap); returns len.
@@ -67836,7 +67849,9 @@
         (let* ((s val (call "rt_str_alloc" n))
                (dst i64 (+ (- (val->i64 s) 2) 16)))
           (if (> n 0)
-            (memcpy (i64->ptr dst) (i64->ptr p) n))
+            (impl
+              (aarch64 (call "rt_ffi_memcpy_raw" dst p n))
+              (portable (memcpy (i64->ptr dst) (i64->ptr p) n))))
           (ret s))))
 
     ;; Builtin (ffi-read-cstr p max-n): read NUL-terminated C string up to min(max_n, 16 MiB); returns nil if p == 0.
@@ -68240,7 +68255,9 @@
           (store i64 pp 0 (or (shl totb 8) 56))
           (store i64 pp 8 n)
           (if (> n 0)
-            (memcpy (i64->ptr (+ raw 16)) (i64->ptr p) (shl n 3)))
+            (impl
+              (aarch64 (call "rt_ffi_memcpy_raw" (+ raw 16) p (shl n 3)))
+              (portable (memcpy (i64->ptr (+ raw 16)) (i64->ptr p) (shl n 3)))))
           (ret (i64->val (or raw 5))))))
 
     ;; Builtin (ffi-read-f64-vec-into! dst p n), shared path: dst may be aliased (a plain f64-vec, a first-class
@@ -68298,7 +68315,9 @@
             (if (> n 0)
               (progn
                 (call "rt_ffi_ptr_add_raw" p (shl n 3))
-                (memcpy (i64->ptr (+ ov 16)) (i64->ptr p) (shl n 3))))
+                (impl
+                  (aarch64 (call "rt_ffi_memcpy_raw" (+ ov 16) p (shl n 3)))
+                  (portable (memcpy (i64->ptr (+ ov 16)) (i64->ptr p) (shl n 3))))))
             (ret dstv)))))
 
     ;; Builtin (ffi-write-f64-vec p cap v): bulk memcpy from f64-vec v into foreign p[0..cap*8); returns len(v).
@@ -68321,7 +68340,9 @@
               (if (> n 0)
                 (progn
                   (call "rt_ffi_ptr_add_raw" p (shl n 3))
-                  (memcpy (i64->ptr p) (i64->ptr (+ ov 16)) (shl n 3))))
+                  (impl
+                    (aarch64 (call "rt_ffi_memcpy_raw" p (+ ov 16) (shl n 3)))
+                    (portable (memcpy (i64->ptr p) (i64->ptr (+ ov 16)) (shl n 3))))))
               (tailcall "rt_ffi_i64_to_val" n))))))
    ))
 
@@ -68347,7 +68368,9 @@
           (store i64 pp 0 (or (shl totb 8) 136))
           (store i64 pp 8 n)
           (if (> n 0)
-            (memcpy (i64->ptr (+ raw 16)) (i64->ptr p) (shl n 3)))
+            (impl
+              (aarch64 (call "rt_ffi_memcpy_raw" (+ raw 16) p (shl n 3)))
+              (portable (memcpy (i64->ptr (+ raw 16)) (i64->ptr p) (shl n 3)))))
           (ret (i64->val (or raw 5))))))
 
     ;; Builtin (ffi-write-i64-vec p cap v): bulk memcpy from i64-vec v into foreign p[0..cap*8); returns len(v).
@@ -68370,7 +68393,9 @@
               (if (> n 0)
                 (progn
                   (call "rt_ffi_ptr_add_raw" p (shl n 3))
-                  (memcpy (i64->ptr p) (i64->ptr (+ ov 16)) (shl n 3))))
+                  (impl
+                    (aarch64 (call "rt_ffi_memcpy_raw" p (+ ov 16) (shl n 3)))
+                    (portable (memcpy (i64->ptr p) (i64->ptr (+ ov 16)) (shl n 3))))))
               (tailcall "rt_ffi_i64_to_val" n))))))
    ))
 
@@ -70203,7 +70228,37 @@
       ;; Internal non-overlapping raw memcpy (n in [0, 256 MiB] fits 61-bit fixnum directly); runtime callee loads before storing up to 64B.
       (routine "rt_ffi_memcpy_raw" ((d i64) (s i64) (n i64)) -> (val)
         (attrs noguard)
-        (if (u> n 64) (progn (memcpy (i64->ptr d) (i64->ptr s) n) (ret (fix-word (shl n 3)))))
+        (if (u> n 64)
+          (impl
+            (aarch64
+              (let ((dp i64 d) (sp i64 s) (rem i64 n))
+                (while (u>= rem 64)
+                  (let* ((sv ptr (i64->ptr sp))
+                         (dv ptr (i64->ptr dp))
+                         (v0 (vec i8 16) (vload (vec i8 16) sv 0))
+                         (v1 (vec i8 16) (vload (vec i8 16) sv 16))
+                         (v2 (vec i8 16) (vload (vec i8 16) sv 32))
+                         (v3 (vec i8 16) (vload (vec i8 16) sv 48)))
+                    (vstore (vec i8 16) dv 0 v0)
+                    (vstore (vec i8 16) dv 16 v1)
+                    (vstore (vec i8 16) dv 32 v2)
+                    (vstore (vec i8 16) dv 48 v3)
+                    (set! sp (+ sp 64))
+                    (set! dp (+ dp 64))
+                    (set! rem (- rem 64))))
+                (if (> rem 0)
+                  (let* ((sv ptr (i64->ptr (- (+ s n) 64)))
+                         (dv ptr (i64->ptr (- (+ d n) 64)))
+                         (v0 (vec i8 16) (vload (vec i8 16) sv 0))
+                         (v1 (vec i8 16) (vload (vec i8 16) sv 16))
+                         (v2 (vec i8 16) (vload (vec i8 16) sv 32))
+                         (v3 (vec i8 16) (vload (vec i8 16) sv 48)))
+                    (vstore (vec i8 16) dv 0 v0)
+                    (vstore (vec i8 16) dv 16 v1)
+                    (vstore (vec i8 16) dv 32 v2)
+                    (vstore (vec i8 16) dv 48 v3)))
+                (ret (fix-word (shl n 3)))))
+            (portable (progn (memcpy (i64->ptr d) (i64->ptr s) n) (ret (fix-word (shl n 3)))))))
         (if (<= n 0) (ret (fix-word 0)))
         (let ((dp ptr (i64->ptr d)) (sp ptr (i64->ptr s)))
           (if (u<= n 8)
@@ -114853,6 +114908,8 @@
     '(data "rt_d_w1f_bad_u8v" "string" "fd-*: expected u8-vec")
     '(data "rt_d_w1f_bad_adler_state" "string" "adler32-*: non-canonical state (expected a, b in 0..65520)")
     '(data "rt_d_w1f_bad_adler_len" "string" "adler32-combine: len2 must be non-negative")
+    '(data "rt_d_w1f_no_hw_media" "string" "ALIEN_NO_HW_MEDIA")
+    '(data "rt_d_w1f_a64_crc32" "string" "ALIEN_A64_CRC32")
     (list 'data "rt_d_w1f_crc32c_tab" "raw" (xa-air-rt-w1f-crc-table-bytes))
     (list 'data "rt_d_w1f_crc32_ieee_t0" "raw" (xa-air-rt-w1f-crc-ieee-t0-bytes))
     (list 'data "rt_d_w1f_crc32_ieee_s8" "raw" (xa-air-rt-w1f-crc-ieee-s8-bytes))
@@ -115219,12 +115276,42 @@
 (def xa-air-rt-w1f-crc32c-raw-routine ()
   '(routine "rt_crc32c_raw" ((seed i64) (base i64) (len i64)) -> (i64)
      (attrs noguard)
-     (let ((f i64 (load i64 (i64->ptr (sym-addr "rt_has_sse42")) 0)))
-       (if (== (and f 3) 0)
-         (set! f (call "rt_crc32c_hw" 0 0 -1)))
-       (if (!= (and f 1) 0)
-         (tailcall "rt_crc32c_hw" (and seed 4294967295) base len))
-       (tailcall "rt_crc32c_sw" seed base len))))
+     (impl
+       (static
+         (let ((f i64 (load i64 (i64->ptr (sym-addr "rt_has_sse42")) 0)))
+           (if (== (and f 3) 0)
+             (set! f (call "rt_crc32c_hw" 0 0 -1)))
+           (if (!= (and f 1) 0)
+             (tailcall "rt_crc32c_hw" (and seed 4294967295) base len))
+           (tailcall "rt_crc32c_sw" seed base len)))
+       (apple
+         (let ((f i64 (load i64 (i64->ptr (sym-addr "rt_has_sse42")) 0)))
+           (if (== (and f 3) 0)
+             (set! f (call "rt_crc32c_hw" 0 0 -1)))
+           (if (!= (and f 1) 0)
+             (tailcall "rt_crc32c_hw" (and seed 4294967295) base len))
+           (tailcall "rt_crc32c_sw" seed base len)))
+       (aarch64
+         (let* ((p ptr (i64->ptr (sym-addr "rt_has_sse42")))
+                (f i64 (load-acq i64 p 0)))
+           (if (== (and f 3) 0)
+             (let* ((p_ov i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_w1f_a64_crc32")) 14)))
+                    (dis i64 (if (and (!= p_ov 0)
+                                      (== (zext i64 (load i8 (i64->ptr p_ov) 0)) 48)
+                                      (== (zext i64 (load i8 (i64->ptr p_ov) 1)) 0)) 1 0))
+                    (hw i64 (if (== dis 0) (call-ext-raw "getauxval" 0 16) 0)))
+               (set! f (if (and (== dis 0) (!= (and hw 128) 0)) 1 2))
+               (store-rel i64 p 0 f)))
+           (if (!= (and f 1) 0)
+             (tailcall "rt_crc32c_hw" (and seed 4294967295) base len))
+           (tailcall "rt_crc32c_sw" seed base len)))
+       (portable
+         (let ((f i64 (load i64 (i64->ptr (sym-addr "rt_has_sse42")) 0)))
+           (if (== (and f 3) 0)
+             (set! f (call "rt_crc32c_hw" 0 0 -1)))
+           (if (!= (and f 1) 0)
+             (tailcall "rt_crc32c_hw" (and seed 4294967295) base len))
+           (tailcall "rt_crc32c_sw" seed base len))))))
 
 ;; Pure CRC32C builtin for u8-vec: (crc32c-u8-vec seed buf off len) -> i64.
 (def xa-air-rt-w1f-crc32c-u8-vec-routine ()
@@ -115344,6 +115431,31 @@
                 (f i64 (load-acq i64 p 0)))
            (if (!= f 0) (ret f))
            (let ((v i64 (if (== (arch-id) 1) 7 1)))
+             (store-rel i64 p 0 v)
+             (ret v))))
+       (static
+         (let* ((p ptr (i64->ptr (sym-addr "rt_media_hw_flags")))
+                (f i64 (load-acq i64 p 0)))
+           (if (!= f 0) (ret f))
+           (let ((v i64 (call "rt_media_hw_probe" (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0))))
+             (store-rel i64 p 0 v)
+             (ret v))))
+       (aarch64
+         (let* ((p ptr (i64->ptr (sym-addr "rt_media_hw_flags")))
+                (f i64 (load-acq i64 p 0)))
+           (if (!= f 0) (ret f))
+           (let* ((envp i64 (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0))
+                  (v i64 1))
+             (if (!= envp 0)
+               (set! v (call "rt_media_hw_probe" envp))
+               (let* ((p_no i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_w1f_no_hw_media")) 14)))
+                      (dis i64 (if (and (!= p_no 0)
+                                        (== (zext i64 (load i8 (i64->ptr p_no) 0)) 49)
+                                        (== (zext i64 (load i8 (i64->ptr p_no) 1)) 0)) 1 0)))
+                 (if (== dis 0)
+                   (let ((hw i64 (call-ext-raw "getauxval" 0 16)))
+                     (if (or (== hw 0) (!= (and hw 2) 0))
+                       (set! v (if (!= (and hw 16) 0) 7 5)))))))
              (store-rel i64 p 0 v)
              (ret v))))
        (portable
@@ -240489,7 +240601,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
             (equal rt-name "rt_arena_exit_mv") (equal rt-name "rt_w1d_hash_seed")))
     (17 (or (equal rt-name "rt_b_char_code_at") (equal rt-name "rt_b_string_eq_at")
             (equal rt-name "rt_b_bytes_u32_at") (equal rt-name "rt_val_to_raw_i64")
-            (equal rt-name "rt_w1d_in_nursery")))
+            (equal rt-name "rt_w1d_in_nursery") (equal rt-name "rt_ffi_memcpy_raw")))
     (18 (or (equal rt-name "rt_b_string_length") (equal rt-name "rt_b_bytes_skip_ws")
             (equal rt-name "rt_arena_unwind_to") (equal rt-name "rt_b_recv_deadline")
             (equal rt-name "rt_b_f64_vec_sum_u") (equal rt-name "rt_b_f64_vec_dot_u")))
@@ -260916,7 +261028,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (list
         (list 'lbl "rt_has_avx2_fma") (list 'u64 1)
         (list 'lbl "rt_has_sha_ni") (list 'u64 (if apple-p 1 0))
-        (list 'lbl "rt_has_sse42") (list 'u64 (if crc32-p 1 2)))
+        (list 'lbl "rt_has_sse42")
+        (list 'u64 (cond (crc32-p 1) ((and (not (null tgt-desc)) (xa-tgt-linux-kernel-p tgt-desc)) 0) (t 2))))
       (xa-append-fast
         (if shani-p
           (list (list 'align16) (list 'lbl "a64_sha256_k64") (list 'bytes (xa-be-a64-sha256-k64-bytes)))
