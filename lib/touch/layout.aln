@@ -432,60 +432,70 @@
                (admit-frames profile (cons (cons (ui/vnode-children c) c) rest) (fx- rem 1)))))))))
 
   ;; First construction error among the subtrees cs, in order, at depth, threading remaining visit budget `rem`.
-  (def- admit-kids ((profile i64) (cs (list ui/VNode)) (depth i64) (rem i64)) -> (pair i64 i64)
+  ;; Returns remaining budget >= 0 on success or negative AM_ERR_* on failure (zero cons allocations).
+  (def- admit-kids-rem ((profile i64) (cs (list ui/VNode)) (depth i64) (rem i64)) -> i64
     (cond
-      ((null cs) (cons 0 rem))
-      ((<= rem 0) (cons (p/AM-ERR-OOM) 0))
+      ((null cs) rem)
+      ((<= rem 0) (p/AM-ERR-OOM))
       (t
        (let* ((c (car cs))
               (r (if (null (ui/vnode-children c))
                    (let ((e (node-admit-err profile c)))
-                     (cons e (fx- rem 1)))
-                   (admit-subtree profile c depth rem))))
-         (if (= (car r) 0) (admit-kids profile (cdr cs) depth (cdr r)) r)))))
+                     (if (= e 0) (fx- rem 1) e))
+                   (admit-subtree-rem profile c depth rem))))
+         (if (>= r 0) (admit-kids-rem profile (cdr cs) depth r) r)))))
 
   ;; First construction error building n's subtree (children in order, then n itself), bounded by `rem` visits.
-  ;; Charges `n` upon entry before descending so deep chains cannot bypass AM-ADMIT-MAX-NODES.
-  (def- admit-subtree ((profile i64) (n ui/VNode) (depth i64) (rem i64)) -> (pair i64 i64)
+  ;; Charges `n` upon entry before descending; returns remaining budget >= 0 or negative AM_ERR_*.
+  (def- admit-subtree-rem ((profile i64) (n ui/VNode) (depth i64) (rem i64)) -> i64
     (cond
-      ((<= rem 0) (cons (p/AM-ERR-OOM) 0))
-      ((>= depth 64) (admit-frames profile (list (cons (ui/vnode-children n) n)) (fx- rem 1)))
+      ((<= rem 0) (p/AM-ERR-OOM))
+      ((>= depth 64)
+       (let ((pr (admit-frames profile (list (cons (ui/vnode-children n) n)) (fx- rem 1))))
+         (if (= (car pr) 0) (cdr pr) (car pr))))
       (t
-       (let ((r (admit-kids profile (ui/vnode-children n) (fx+ depth 1) (fx- rem 1))))
-         (if (not (= (car r) 0))
+       (let ((r (admit-kids-rem profile (ui/vnode-children n) (fx+ depth 1) (fx- rem 1))))
+         (if (< r 0)
            r
-           (cons (node-admit-err profile n) (cdr r)))))))
+           (let ((e (node-admit-err profile n)))
+             (if (= e 0) r e)))))))
 
   ;; First am_rt_mk_str / am_rt_mk_vnode error building root's whole tree under profile, else 0.
   (def- tree-admit-err ((profile i64) (root ui/VNode)) -> i64
     (if (null (ui/vnode-children root))
       (node-admit-err profile root)
-      (car (admit-subtree profile root 0 (AM-ADMIT-MAX-NODES)))))
+      (let ((r (admit-subtree-rem profile root 0 (AM-ADMIT-MAX-NODES))))
+        (if (< r 0) r 0))))
 
   ;; ---------------------------------------------------------------------------
   ;; Whole-view admission: construction of every root, then the lay_build_roots / lay_fill order
   ;; ---------------------------------------------------------------------------
 
   ;; lay_fill's checks on n's subtree in pre-order from depth (roots are depth 1), threading the aggregate
-  ;; AM_PROP_NATIVE_CONFIG bytes agg: a node deeper than AM_MAX_TREE_DEPTH, or in a lazy row (in-row) a LAZY_LIST or
-  ;; AM_VIEW_NATIVE, is INVALID; agg past the 64 KiB cap of the AM_SLAB_MAX tier this engine models is OOM. Returns
-  ;; (error-or-0 . agg). The tree was admitted first, so only childless AM_VIEW_NATIVE nodes carry NATIVE_CONFIG.
-  (def- fill-err ((n ui/VNode) (depth i64) (in-row bool) (agg i64)) -> (pair i64 i64)
+  ;; AM_PROP_NATIVE_CONFIG bytes agg: returns updated agg >= 0 on success or negative AM_ERR_* on failure.
+  (def- fill-err-agg ((n ui/VNode) (depth i64) (in-row bool) (agg i64)) -> i64
     (let ((kind (ui/vnode-kind n)))
       (cond
-        ((> depth (p/AM-MAX-TREE-DEPTH)) (cons (p/AM-ERR-INVALID) agg))
-        ((and in-row (or (= kind (p/AM-VIEW-LAZY-LIST)) (= kind (p/AM-VIEW-NATIVE)))) (cons (p/AM-ERR-INVALID) agg))
+        ((> depth (p/AM-MAX-TREE-DEPTH)) (p/AM-ERR-INVALID))
+        ((and in-row (or (= kind (p/AM-VIEW-LAZY-LIST)) (= kind (p/AM-VIEW-NATIVE)))) (p/AM-ERR-INVALID))
         ((= kind (p/AM-VIEW-NATIVE))
          (let ((agg1 (fx+ agg (len (ui/vnode-get-str n (p/AM-PROP-NATIVE-CONFIG))))))
-           (cons (if (> agg1 (p/AM-NATIVE-CONFIG-AGG-LARGE)) (p/AM-ERR-OOM) 0) agg1)))
-        (t (fill-kids-err (ui/vnode-children n) (fx+ depth 1) in-row agg)))))
+           (if (> agg1 (p/AM-NATIVE-CONFIG-AGG-LARGE)) (p/AM-ERR-OOM) agg1)))
+        (t
+         (let ((kids (ui/vnode-children n)))
+           (if (null kids) agg (fill-kids-err-agg kids (fx+ depth 1) in-row agg)))))))
 
-  ;; fill-err over the sibling subtrees ns in order, stopping at the first error.
-  (def- fill-kids-err ((ns (list ui/VNode)) (depth i64) (in-row bool) (agg i64)) -> (pair i64 i64)
+  ;; fill-err-agg over sibling subtrees ns in order, stopping at the first negative error code.
+  (def- fill-kids-err-agg ((ns (list ui/VNode)) (depth i64) (in-row bool) (agg i64)) -> i64
     (if (null ns)
-      (cons 0 agg)
-      (let ((r (fill-err (car ns) depth in-row agg)))
-        (if (= (car r) 0) (fill-kids-err (cdr ns) depth in-row (cdr r)) r))))
+      agg
+      (let ((r (fill-err-agg (car ns) depth in-row agg)))
+        (if (>= r 0) (fill-kids-err-agg (cdr ns) depth in-row r) r))))
+
+  ;; Legacy pair wrapper over fill-err-agg for callers expecting (error-or-0 . agg).
+  (def- fill-err ((n ui/VNode) (depth i64) (in-row bool) (agg i64)) -> (pair i64 i64)
+    (let ((r (fill-err-agg n depth in-row agg)))
+      (if (< r 0) (cons r agg) (cons 0 r))))
 
   ;; First construction error of the presentation entries ps in stack order, else 0: each entry's title string
   ;; (am_rt_mk_str, AM_ERR_UTF8), then its root tree, in make-present's argument order.
@@ -527,10 +537,14 @@
       (cond
         ((not (= e 0)) e)
         ((> (len ps) (p/AM-MAX-PRESENT-DEPTH)) (p/AM-ERR-INVALID))
-        (t (let ((r (match (ui/viewtree-root vt)
-                      ((res/None) (cons 0 0))
-                      ((res/Some rn) (fill-err rn 1 nil 0)))))
-             (if (= (car r) 0) (pres-fill-err ps (cdr r) (map)) (car r)))))))
+        (t
+         (let ((agg (match (ui/viewtree-root vt)
+                      ((res/None) 0)
+                      ((res/Some rn) (fill-err-agg rn 1 nil 0)))))
+           (cond
+             ((< agg 0) agg)
+             ((null ps) 0)
+             (t (pres-fill-err ps agg (map)))))))))
 
   ;; Plan intrinsic widths bottom-up; height measurement does not participate in this pass. A node below
   ;; depth AM_MAX_TREE_DEPTH (roots are depth 1) and a LAZY_LIST at or below a materialized lazy row (in-row)
