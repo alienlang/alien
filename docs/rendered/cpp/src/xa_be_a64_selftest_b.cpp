@@ -2033,10 +2033,54 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       al_list(al_sym("ret"))
     )
   );
+  const auto thr_bp_ir = xa_be_a64_peep_thread_jmps_bp(
+    al_list(
+      al_list(al_sym("tbnz"), int64_t{23}, int64_t{63}, int64_t{10}),
+      al_list(al_sym("tbnz"), int64_t{23}, int64_t{63}, int64_t{30}),
+      al_list(al_sym("tbnz"), int64_t{23}, int64_t{63}, int64_t{40}),
+      al_list(al_sym("ret")),
+      al_list(al_sym("lbl"), int64_t{10}),
+      al_list(al_sym("tbnz"), int64_t{23}, int64_t{63}, int64_t{20}),
+      al_list(al_sym("ret")),
+      al_list(al_sym("lbl"), int64_t{30}),
+      al_list(al_sym("tbnz"), int64_t{23}, int64_t{63}, int64_t{20}),
+      al_list(al_sym("ret")),
+      al_list(al_sym("lbl"), int64_t{40}),
+      al_list(al_sym("tbnz"), int64_t{23}, int64_t{63}, int64_t{10}),
+      al_list(al_sym("ret")),
+      al_list(al_sym("lbl"), int64_t{20}),
+      al_list(al_sym("ret"))
+    ),
+    al_put(AlMap{}, int64_t{10}, true)
+  );
   const auto thr_ok = al_and(
     xa_be_a64_ir_has_exact_op_p(thr_ir, al_list(al_sym("cbnz"), int64_t{0}, int64_t{11})),
     [&]() -> AlVal {
-      return xa_be_a64_ir_has_exact_op_p(thr_ir, al_list(al_sym("cbz"), int64_t{0}, int64_t{20}));
+      return al_and(
+        xa_be_a64_ir_has_exact_op_p(thr_ir, al_list(al_sym("cbz"), int64_t{0}, int64_t{20})),
+        [&]() -> AlVal {
+          return al_and(
+            xa_be_a64_ir_has_exact_op_p(
+              thr_bp_ir,
+              al_list(al_sym("tbnz"), int64_t{23}, int64_t{63}, int64_t{10})
+            ),
+            [&]() -> AlVal {
+              return al_and(
+                xa_be_a64_ir_has_exact_op_p(
+                  thr_bp_ir,
+                  al_list(al_sym("tbnz"), int64_t{23}, int64_t{63}, int64_t{20})
+                ),
+                [&]() -> AlVal {
+                  return xa_be_a64_ir_has_exact_op_p(
+                    thr_bp_ir,
+                    al_list(al_sym("tbnz"), int64_t{23}, int64_t{63}, int64_t{40})
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
     }
   );
   const auto sm_out = xa_be_a64_peephole(

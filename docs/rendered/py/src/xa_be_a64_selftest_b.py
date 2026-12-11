@@ -1286,8 +1286,40 @@ def xa_be_a64_r12_selftest():
             [sym("ret")]
         ]
     )
+    thr_bp_ir = xa_be_a64_peep_thread_jmps_bp(
+        [
+            [sym("tbnz"), 23, 63, 10],
+            [sym("tbnz"), 23, 63, 30],
+            [sym("tbnz"), 23, 63, 40],
+            [sym("ret")],
+            [sym("lbl"), 10],
+            [sym("tbnz"), 23, 63, 20],
+            [sym("ret")],
+            [sym("lbl"), 30],
+            [sym("tbnz"), 23, 63, 20],
+            [sym("ret")],
+            [sym("lbl"), 40],
+            [sym("tbnz"), 23, 63, 10],
+            [sym("ret")],
+            [sym("lbl"), 20],
+            [sym("ret")]
+        ],
+        map_put({}, 10, True)
+    )
     thr_ok = (
-        xa_be_a64_ir_has_exact_op_p(thr_ir, [sym("cbz"), 0, 20])
+        (
+            (
+                (
+                    xa_be_a64_ir_has_exact_op_p(thr_bp_ir, [sym("tbnz"), 23, 63, 40])
+                    if al_truthy(xa_be_a64_ir_has_exact_op_p(thr_bp_ir, [sym("tbnz"), 23, 63, 20]))
+                    else None
+                )
+                if al_truthy(xa_be_a64_ir_has_exact_op_p(thr_bp_ir, [sym("tbnz"), 23, 63, 10]))
+                else None
+            )
+            if al_truthy(xa_be_a64_ir_has_exact_op_p(thr_ir, [sym("cbz"), 0, 20]))
+            else None
+        )
         if al_truthy(xa_be_a64_ir_has_exact_op_p(thr_ir, [sym("cbnz"), 0, 11]))
         else None
     )
