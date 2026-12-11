@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import {
-  AlienGameHost, encodeAgin, encodeAgmpShareUrl, decodeAgmpFromLocation
+  AlienGameHost, encodeAgin, encodeAgmpShareUrl, decodeAgmpFromLocation, renderAgdlToCanvas2D
 } from '../../ext/game/web/alien_game_host.mjs';
 
 const ROOT = process.cwd();
@@ -20,11 +20,45 @@ async function verifyStudioPageAndShareLinks() {
   assert.ok(html.includes('ALLOWED_GAMES'), 'studio must allowlist game ids');
   assert.ok(!html.includes('innerHTML'), 'studio must not use innerHTML');
   assert.ok(html.includes('Chaos Director'), 'studio must expose serverless Chaos Director');
+  assert.ok(html.includes('res.mutatorGen') && !html.includes('res.activeMutatorGen'), 'studio must read validateAgdl res.mutatorGen');
 
   const sample = '(agmp-mutator 1 (set-param 0 1.45) (set-param 1 1.65))';
   const url = encodeAgmpShareUrl('https://alienlang.github.io/alien/games/studio/?game=hyperion_3d', sample);
   const parsed = decodeAgmpFromLocation(new URL(url).search);
   assert.equal(parsed, sample, 'studio ?agmp= round-trip must match exact source');
+}
+
+function verifyCanvas2DHardening() {
+  let fillCalls = 0;
+  const mockCtx = {
+    fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: '', textBaseline: '',
+    globalCompositeOperation: 'source-over',
+    fillRect() { fillCalls++; },
+    beginPath() {}, rect() {}, arc() {}, moveTo() {}, lineTo() {}, closePath() {},
+    fill() {}, stroke() {}, save() {}, restore() {}, translate() {}, rotate() {},
+    fillText() {}, ellipse() {},
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+  };
+  // 1. Truncated op=2 (claims 1 command, only 8 bytes after 40 B header) MUST NOT throw RangeError
+  const trunc = new Uint8Array(48);
+  const tdv = new DataView(trunc.buffer);
+  tdv.setUint32(40, 2, true);
+  renderAgdlToCanvas2D(mockCtx, { dv: tdv, bytes: trunc, cmdCount: 1, totalBytes: 48, vw: 360, vh: 640, commitSeq: 1 });
+
+  // 2. Unknown opcode (op=99) MUST break cleanly without spinning
+  const unk = new Uint8Array(48);
+  const udv = new DataView(unk.buffer);
+  udv.setUint32(40, 99, true);
+  renderAgdlToCanvas2D(mockCtx, { dv: udv, bytes: unk, cmdCount: 1000, totalBytes: 48, vw: 360, vh: 640, commitSeq: 2 });
+
+  // 3. Oversized starfield count (op=7, b=65535) MUST be capped at 256 stars
+  fillCalls = 0;
+  const starBuf = new Uint8Array(60);
+  const sdv = new DataView(starBuf.buffer);
+  sdv.setUint32(40, 7 | (65535 << 16), true);
+  renderAgdlToCanvas2D(mockCtx, { dv: sdv, bytes: starBuf, cmdCount: 1, totalBytes: 60, vw: 360, vh: 640, commitSeq: 3 });
+  assert.ok(fillCalls <= 256, `starfield must cap at 256 draws, got ${fillCalls}`);
 }
 
 async function verifyAll7GamesBootAndDeterministicHash() {
@@ -111,6 +145,7 @@ async function verifyCrossIsaLockstep() {
 
 async function main() {
   await verifyStudioPageAndShareLinks();
+  verifyCanvas2DHardening();
   const hashes = await verifyAll7GamesBootAndDeterministicHash();
   const xisa = await verifyCrossIsaLockstep();
   console.log(`[PASS] games_w10_studio: /games/studio/ CSP + Chaos Director + 7/7 games lockstep (${Object.keys(hashes).length}/7) + cross-ISA ${xisa} verified`);

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 45 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 46 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -192,6 +192,31 @@ fn xav_a64_csp_pos_cases() -> Vec<Val> {
             "a64-csp-pos-trap-user-far-scrub",
             None,
             xav_a64_csp_t_dump("xfn_csp3f", 5, xav_a64_csp_subst(xav_a64_csp_f_trapu("xfn_csp3f"), vec![sym("stur-x"), 16, 29, -40], vec![vec![sym("sub-i"), 17, 29, 40], vec![sym("str-x"), 16, 17, 0]]))
+        ],
+        vec![
+            "a64-pos-x27-dyn-bounded-aligned",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_dyn_ok", 0, vec![
+                vec![sym("lbl"), "xfn_x27_dyn_ok"],
+                vec![sym("movz"), 16, 8192, 1],
+                vec![sym("cmp-r"), 0, 16],
+                vec![sym("bcond"), "hi", ".Lslow"],
+                vec![sym("cmp-i"), 0, 0],
+                vec![sym("bcond"), "gt", ".Lnz"],
+                vec![sym("movz"), 0, 8, 0],
+                vec![sym("lbl"), ".Lnz"],
+                vec![sym("add-i"), 0, 0, 7],
+                vec![sym("and-bm"), 0, 0, 61, 60],
+                vec![sym("add-r"), 16, 27, 0],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Lslow"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Lslow"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ])
         ],
         vec!["a64-csp-pos-div-trap", None, xav_a64_csp_t_dump("xfn_csp4", 0, xav_a64_csp_f_div("xfn_csp4"))],
         vec![
@@ -507,6 +532,757 @@ fn xav_a64_neg_l2_cases() -> Vec<Val> {
                 vec![sym("ret")]
             ]),
             "xfn_a64l1_1@6: unaligned or unchecked batch bump on x27 after rt_alloc"
+        ],
+        vec![
+            "a64-neg-x27-unbounded-add-r",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n1", 0, vec![
+                vec![sym("lbl"), "xfn_x27_n1"],
+                vec![sym("add-r"), 16, 27, 0],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Lslow"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Lslow"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_n1@4: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-neg-const-add-r",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n2", 0, vec![
+                vec![sym("lbl"), "xfn_x27_n2"],
+                vec![sym("movn"), 1, 7, 0],
+                vec![sym("add-r"), 16, 27, 1],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Lslow"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Lslow"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_n2@5: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-unaligned-add-i",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n3", 0, vec![
+                vec![sym("lbl"), "xfn_x27_n3"],
+                vec![sym("add-i"), 16, 27, 3],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Lslow"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Lslow"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_n3@4: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-bounded-unaligned-add-r",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n4", 0, vec![
+                vec![sym("lbl"), "xfn_x27_n4"],
+                vec![sym("movz"), 16, 8192, 1],
+                vec![sym("cmp-r"), 0, 16],
+                vec![sym("bcond"), "hi", ".Lslow"],
+                vec![sym("add-r"), 16, 27, 0],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Lslow"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Lslow"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_n4@7: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-stale-hp-pre-across-call",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n6", 0, vec![
+                vec![sym("lbl"), "xfn_x27_n6"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("stp-off"), 19, 20, 31, 0],
+                vec![sym("add-i"), 19, 27, 16],
+                vec![sym("movz"), 0, 16, 0],
+                vec![sym("bl"), "rt_alloc"],
+                vec![sym("cmp-r"), 19, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 19],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("ldp-off"), 19, 20, 31, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_n6@10: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-stale-dyn-hp-pre-across-call",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n7", 0, vec![
+                vec![sym("lbl"), "xfn_x27_n7"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("stp-off"), 19, 20, 31, 0],
+                vec![sym("movz"), 16, 64, 0],
+                vec![sym("cmp-r"), 0, 16],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("and-bm"), 0, 0, 61, 60],
+                vec![sym("add-r"), 19, 27, 0],
+                vec![sym("movz"), 0, 16, 0],
+                vec![sym("bl"), "rt_alloc"],
+                vec![sym("cmp-r"), 19, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 19],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("ldp-off"), 19, 20, 31, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_n7@14: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-stale-hp-cand-across-call",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n8", 0, vec![
+                vec![sym("lbl"), "xfn_x27_n8"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 32],
+                vec![sym("stp-off"), 19, 20, 31, 0],
+                vec![sym("add-i"), 19, 27, 16],
+                vec![sym("cmp-r"), 19, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("movz"), 0, 16, 0],
+                vec![sym("bl"), "rt_alloc"],
+                vec![sym("mov-rr"), 27, 19],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("ldp-off"), 19, 20, 31, 0],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_n8@10: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-aligned-unbounded-add-r",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n5", 0, vec![
+                vec![sym("lbl"), "xfn_x27_n5"],
+                vec![sym("and-bm"), 0, 0, 61, 60],
+                vec![sym("add-r"), 16, 27, 0],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Lslow"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Lslow"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_n5@5: corrupted heap pointer x27"
+        ],
+        vec![
+            "t2-neg-a64-raw-mv-stur-tc216",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump-v2"),
+                "a64-t2",
+                None,
+                vec![
+                    sym("air-module"),
+                    "m",
+                    vec![
+                        sym("func"),
+                        "f_rmv",
+                        vec![vec![sym("x"), sym("val")], vec![sym("y"), sym("val")]],
+                        sym("->"),
+                        vec![sym("val"), sym("val")],
+                        vec![sym("attrs"), vec![sym("conv"), sym("raw-mv")]],
+                        vec![
+                            sym("block"),
+                            sym("entry"),
+                            vec![vec![sym("x"), sym("val")], vec![sym("y"), sym("val")]],
+                            vec![sym("ret"), sym("x"), sym("y")]
+                        ]
+                    ]
+                ],
+                vec![
+                    vec![
+                        "xfn_f_rmv",
+                        0,
+                        16,
+                        None,
+                        vec![vec![sym("lbl"), "xfn_f_rmv"], vec![sym("stur-x"), 31, 28, 216], vec![sym("ret")]],
+                        None,
+                        vec![
+                            sym("ev"),
+                            1,
+                            vec![
+                                sym("csp-v1"),
+                                0,
+                                -1,
+                                vec![sym("imap"), vec![sym("fn"), "f_rmv"], vec![0, 0, sym("main"), 1, 3]],
+                                vec![
+                                    sym("def"),
+                                    vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                                    vec!["y", vec![vec![sym("main"), -2, 0]], "x1"]
+                                ],
+                                vec![sym("use")],
+                                vec![sym("calls")]
+                            ],
+                            vec![sym("air-fn"), "f_rmv"],
+                            vec![
+                                sym("tier2-v1"),
+                                vec![
+                                    sym("sig"),
+                                    vec![sym("params"), sym("val"), sym("val")],
+                                    vec![sym("rets"), sym("val"), sym("val")],
+                                    vec![sym("raw-mv")]
+                                ],
+                                vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0], vec![1, sym("val"), sym("gpr"), 1]],
+                                0,
+                                0,
+                                vec![sym("entry-copy"), 0, 0],
+                                vec![sym("calls")]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            "xfn_f_rmv@1: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)"
+        ]
+    ]
+}
+
+/// Pin fixtures for AArch64 x27 bump bounds/alignment/merge, raw-mv TC with call, and non-x28 TC copy stores.
+// local
+fn xav_a64_neg_x27_pin_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-x27-cmp-r-signed-gt",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_c04", 0, vec![
+                vec![sym("lbl"), "xfn_x27_c04"],
+                vec![sym("movz"), 16, 64, 0],
+                vec![sym("cmp-r"), 0, 16],
+                vec![sym("bcond"), "gt", ".Ls"],
+                vec![sym("and-bm"), 0, 0, 61, 60],
+                vec![sym("add-r"), 16, 27, 0],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_c04@8: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-cmp-r-1g-hi",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h02", 0, vec![
+                vec![sym("lbl"), "xfn_x27_h02"],
+                vec![sym("movz"), 16, 16384, 1],
+                vec![sym("cmp-r"), 0, 16],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("and-bm"), 0, 0, 61, 60],
+                vec![sym("add-r"), 16, 27, 0],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_h02@8: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-cmp-r-flag-collision",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_c02", 0, vec![
+                vec![sym("lbl"), "xfn_x27_c02"],
+                vec![sym("movz"), 16, 4, 0],
+                vec![sym("movk"), 16, 32768, 1],
+                vec![sym("cmp-r"), 0, 16],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("and-bm"), 0, 0, 61, 60],
+                vec![sym("add-r"), 16, 27, 0],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_c02@9: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-const-unaligned-add-r",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h04", 0, vec![
+                vec![sym("lbl"), "xfn_x27_h04"],
+                vec![sym("movz"), 1, 12, 0],
+                vec![sym("add-r"), 16, 27, 1],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_h04@5: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-chain-unaligned-step",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h10", 0, vec![
+                vec![sym("lbl"), "xfn_x27_h10"],
+                vec![sym("add-i"), 16, 27, 8],
+                vec![sym("add-i"), 17, 16, 7],
+                vec![sym("cmp-r"), 17, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 17],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_h10@5: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-aligned-plus-add-i4",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h12", 0, vec![
+                vec![sym("lbl"), "xfn_x27_h12"],
+                vec![sym("movz"), 16, 64, 0],
+                vec![sym("and-bm"), 0, 0, 61, 60],
+                vec![sym("add-i"), 0, 0, 4],
+                vec![sym("cmp-r"), 0, 16],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("add-r"), 16, 27, 0],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_h12@9: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-ubfm-lsl2",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h14", 0, vec![
+                vec![sym("lbl"), "xfn_x27_h14"],
+                vec![sym("movz"), 16, 64, 0],
+                vec![sym("cmp-r"), 0, 16],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("ubfm"), 0, 0, 62, 61],
+                vec![sym("add-r"), 16, 27, 0],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_h14@8: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-movrr-unaligned",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h15", 0, vec![
+                vec![sym("lbl"), "xfn_x27_h15"],
+                vec![sym("add-i"), 17, 27, 8],
+                vec![sym("mov-rr"), 1, 0],
+                vec![sym("movz"), 16, 64, 0],
+                vec![sym("cmp-r"), 1, 16],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("add-r"), 16, 27, 1],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_h15@9: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-andbm-lowmask",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h16", 0, vec![
+                vec![sym("lbl"), "xfn_x27_h16"],
+                vec![sym("add-i"), 17, 27, 8],
+                vec![sym("and-bm"), 0, 0, 0, 5],
+                vec![sym("add-r"), 16, 27, 0],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_h16@6: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-aligned-then-ldrb",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h17", 0, vec![
+                vec![sym("lbl"), "xfn_x27_h17"],
+                vec![sym("add-i"), 17, 27, 8],
+                vec![sym("and-bm"), 0, 0, 61, 60],
+                vec![sym("ldr-b"), 0, 1, 0],
+                vec![sym("add-r"), 16, 27, 0],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_h17@7: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-merge-nonempty-align",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h18", 0, vec![
+                vec![sym("lbl"), "xfn_x27_h18"],
+                vec![sym("add-i"), 17, 27, 8],
+                vec![sym("and-bm"), 1, 1, 61, 60],
+                vec![sym("movz"), 16, 64, 0],
+                vec![sym("cmp-r"), 0, 16],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("cbz"), 2, ".Lj"],
+                vec![sym("and-bm"), 0, 0, 61, 60],
+                vec![sym("lbl"), ".Lj"],
+                vec![sym("add-r"), 16, 27, 0],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_h18@12: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-merge-left-delta",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h19", 0, vec![
+                vec![sym("lbl"), "xfn_x27_h19"],
+                vec![sym("cbz"), 2, ".La"],
+                vec![sym("add-i"), 16, 27, 8],
+                vec![sym("b"), ".Lj"],
+                vec![sym("lbl"), ".La"],
+                vec![sym("add-i"), 17, 27, 8],
+                vec![sym("sub-i"), 16, 27, 64],
+                vec![sym("lbl"), ".Lj"],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_h19@10: corrupted heap pointer x27"
+        ],
+        vec![
+            "a64-neg-x27-merge-right-delta",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h19b", 0, vec![
+                vec![sym("lbl"), "xfn_x27_h19b"],
+                vec![sym("cbz"), 2, ".La"],
+                vec![sym("add-i"), 17, 27, 8],
+                vec![sym("sub-i"), 16, 27, 64],
+                vec![sym("b"), ".Lj"],
+                vec![sym("lbl"), ".La"],
+                vec![sym("add-i"), 16, 27, 8],
+                vec![sym("lbl"), ".Lj"],
+                vec![sym("cmp-r"), 16, 26],
+                vec![sym("bcond"), "hi", ".Ls"],
+                vec![sym("mov-rr"), 27, 16],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Ls"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("ret")]
+            ]),
+            "xfn_x27_h19b@10: corrupted heap pointer x27"
+        ],
+        vec![
+            "t2-neg-a64-raw-mv-xzr216-with-call",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump-v2"),
+                "a64-t2",
+                None,
+                vec![
+                    sym("air-module"),
+                    "m",
+                    vec![
+                        sym("func"),
+                        "f_rmv2",
+                        vec![vec![sym("x"), sym("val")], vec![sym("y"), sym("val")]],
+                        sym("->"),
+                        vec![sym("val"), sym("val")],
+                        vec![sym("attrs"), vec![sym("conv"), sym("raw-mv")]],
+                        vec![
+                            sym("block"),
+                            sym("entry"),
+                            vec![vec![sym("x"), sym("val")], vec![sym("y"), sym("val")]],
+                            vec![sym("ret"), sym("x"), sym("y")]
+                        ]
+                    ]
+                ],
+                vec![
+                    vec![
+                        "xfn_f_rmv2",
+                        0,
+                        16,
+                        None,
+                        vec![
+                            vec![sym("lbl"), "xfn_f_rmv2"],
+                            vec![sym("stp-pre"), 29, 30, 31, -2],
+                            vec![sym("mov-rr"), 29, 31],
+                            vec![sym("sub-i"), 31, 31, 16],
+                            vec![sym("stur-x"), 31, 28, 216],
+                            vec![sym("movz"), 0, 16, 0],
+                            vec![sym("bl"), "rt_alloc"],
+                            vec![sym("movz"), 0, 7, 0],
+                            vec![sym("movz"), 1, 7, 0],
+                            vec![sym("add-i"), 31, 31, 16],
+                            vec![sym("ldp-post"), 29, 30, 31, 2],
+                            vec![sym("ret")]
+                        ],
+                        None,
+                        vec![
+                            sym("ev"),
+                            1,
+                            vec![
+                                sym("csp-v1"),
+                                0,
+                                -1,
+                                vec![sym("imap"), vec![sym("fn"), "f_rmv2"], vec![0, 0, sym("main"), 1, 12]],
+                                vec![
+                                    sym("def"),
+                                    vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                                    vec!["y", vec![vec![sym("main"), -2, 0]], "x1"]
+                                ],
+                                vec![sym("use")],
+                                vec![sym("calls"), vec![6, vec![sym("rt"), sym("alloc")], 1]]
+                            ],
+                            vec![sym("air-fn"), "f_rmv2"],
+                            vec![
+                                sym("tier2-v1"),
+                                vec![
+                                    sym("sig"),
+                                    vec![sym("params"), sym("val"), sym("val")],
+                                    vec![sym("rets"), sym("val"), sym("val")],
+                                    vec![sym("raw-mv")]
+                                ],
+                                vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0], vec![1, sym("val"), sym("gpr"), 1]],
+                                0,
+                                0,
+                                vec![sym("entry-copy"), 0, 0],
+                                vec![sym("calls")]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            "xfn_f_rmv2@4: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)"
+        ],
+        vec![
+            "t2-neg-a64-raw-mv-tc232-copy",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump-v2"),
+                "a64-t2",
+                None,
+                vec![
+                    sym("air-module"),
+                    "m",
+                    vec![
+                        sym("func"),
+                        "f_rmv3",
+                        vec![vec![sym("x"), sym("val")], vec![sym("y"), sym("val")]],
+                        sym("->"),
+                        vec![sym("val"), sym("val")],
+                        vec![sym("attrs"), vec![sym("conv"), sym("raw-mv")]],
+                        vec![
+                            sym("block"),
+                            sym("entry"),
+                            vec![vec![sym("x"), sym("val")], vec![sym("y"), sym("val")]],
+                            vec![sym("ret"), sym("x"), sym("y")]
+                        ]
+                    ]
+                ],
+                vec![
+                    vec![
+                        "xfn_f_rmv3",
+                        0,
+                        16,
+                        None,
+                        vec![
+                            vec![sym("lbl"), "xfn_f_rmv3"],
+                            vec![sym("add-i"), 5, 28, 232],
+                            vec![sym("stur-x"), 31, 5, 0],
+                            vec![sym("ret")]
+                        ],
+                        None,
+                        vec![
+                            sym("ev"),
+                            1,
+                            vec![
+                                sym("csp-v1"),
+                                0,
+                                -1,
+                                vec![sym("imap"), vec![sym("fn"), "f_rmv3"], vec![0, 0, sym("main"), 1, 4]],
+                                vec![
+                                    sym("def"),
+                                    vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                                    vec!["y", vec![vec![sym("main"), -2, 0]], "x1"]
+                                ],
+                                vec![sym("use")],
+                                vec![sym("calls")]
+                            ],
+                            vec![sym("air-fn"), "f_rmv3"],
+                            vec![
+                                sym("tier2-v1"),
+                                vec![
+                                    sym("sig"),
+                                    vec![sym("params"), sym("val"), sym("val")],
+                                    vec![sym("rets"), sym("val"), sym("val")],
+                                    vec![sym("raw-mv")]
+                                ],
+                                vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0], vec![1, sym("val"), sym("gpr"), 1]],
+                                0,
+                                0,
+                                vec![sym("entry-copy"), 0, 0],
+                                vec![sym("calls")]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            "xfn_f_rmv3@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 232]"
+        ],
+        vec![
+            "t2-neg-a64-raw-mv-tc240-strx-copy",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump-v2"),
+                "a64-t2",
+                None,
+                vec![
+                    sym("air-module"),
+                    "m",
+                    vec![
+                        sym("func"),
+                        "f_rmv4",
+                        vec![vec![sym("x"), sym("val")], vec![sym("y"), sym("val")]],
+                        sym("->"),
+                        vec![sym("val"), sym("val")],
+                        vec![sym("attrs"), vec![sym("conv"), sym("raw-mv")]],
+                        vec![
+                            sym("block"),
+                            sym("entry"),
+                            vec![vec![sym("x"), sym("val")], vec![sym("y"), sym("val")]],
+                            vec![sym("ret"), sym("x"), sym("y")]
+                        ]
+                    ]
+                ],
+                vec![
+                    vec![
+                        "xfn_f_rmv4",
+                        0,
+                        16,
+                        None,
+                        vec![
+                            vec![sym("lbl"), "xfn_f_rmv4"],
+                            vec![sym("add-i"), 5, 28, 8],
+                            vec![sym("str-x"), 0, 5, 240],
+                            vec![sym("ret")]
+                        ],
+                        None,
+                        vec![
+                            sym("ev"),
+                            1,
+                            vec![
+                                sym("csp-v1"),
+                                0,
+                                -1,
+                                vec![sym("imap"), vec![sym("fn"), "f_rmv4"], vec![0, 0, sym("main"), 1, 4]],
+                                vec![
+                                    sym("def"),
+                                    vec!["x", vec![vec![sym("main"), -2, 0]], "x0"],
+                                    vec!["y", vec![vec![sym("main"), -2, 0]], "x1"]
+                                ],
+                                vec![sym("use")],
+                                vec![sym("calls")]
+                            ],
+                            vec![sym("air-fn"), "f_rmv4"],
+                            vec![
+                                sym("tier2-v1"),
+                                vec![
+                                    sym("sig"),
+                                    vec![sym("params"), sym("val"), sym("val")],
+                                    vec![sym("rets"), sym("val"), sym("val")],
+                                    vec![sym("raw-mv")]
+                                ],
+                                vec![sym("layout"), vec![0, sym("val"), sym("gpr"), 0], vec![1, sym("val"), sym("gpr"), 1]],
+                                0,
+                                0,
+                                vec![sym("entry-copy"), 0, 0],
+                                vec![sym("calls")]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            "xfn_f_rmv4@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 248]"
         ]
     ]
 }
@@ -516,7 +1292,10 @@ fn xav_a64_neg_l2_cases() -> Vec<Val> {
 fn xav_a64_neg_csp_cases() -> Vec<Val> {
     append(
         xav_a64_neg_csp_cases_a(),
-        append(xav_a64_neg_csp_cases_b(), append(xav_a64_neg_csp_cases_c(), xav_a64_neg_l2_cases()))
+        append(
+            xav_a64_neg_csp_cases_b(),
+            append(xav_a64_neg_csp_cases_c(), append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))
+        )
     )
 }
 

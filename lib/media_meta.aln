@@ -1,0 +1,1159 @@
+;;; lib/media_meta.aln -- Lightweight unified ICC / EXIF / XMP metadata extraction and lossless injection.
+;;; Pure (--caps none --strict-types), zero full PNG/JPEG/WebP codec imports.
+
+(module media_meta
+  (export MetaLimits make-metalimits
+          metalimits-max-icc-bytes metalimits-max-exif-bytes metalimits-max-xmp-bytes
+          metalimits-max-input-bytes metalimits-max-output-bytes
+          metalimits-max-working-bytes metalimits-max-work
+          meta-default-limits
+          MediaMeta make-mediameta
+          mediameta-icc mediameta-exif mediameta-xmp
+          media-extract-meta media-inject-meta)
+
+  (import result :as res)
+  (import deflate :as z)
+  (import media_meta_geom :as geom)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public data types and defaults
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resource and payload caps for metadata extraction and injection.
+  (struct MetaLimits
+    (max-icc-bytes i64)
+    (max-exif-bytes i64)
+    (max-xmp-bytes i64)
+    (max-input-bytes i64)
+    (max-output-bytes i64)
+    (max-working-bytes i64)
+    (max-work i64))
+
+  ;; Extracted or injected container metadata (raw ICC, normalized raw TIFF EXIF, NUL-free UTF-8 XMP).
+  (struct MediaMeta
+    (icc (? str))
+    (exif (? str))
+    (xmp (? str)))
+
+  ;; Returns default metadata limits (4 MiB ICC, 1 MiB EXIF/XMP, 64 MiB I/O/scratch, 2 Gi work).
+  (def meta-default-limits () -> MetaLimits
+    (make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 2147483648))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Binary helpers and protocol constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reads unsigned 16-bit big-endian integer from s at offset p.
+  (def- u16be-at ((s str) (p i64)) -> i64
+    (fxor (fxshl (byte s p) 8) (byte s (fx+ p 1))))
+
+  ;; Reads unsigned 32-bit big-endian integer from s at offset p.
+  (def- u32be-at ((s str) (p i64)) -> i64
+    (fxor (fxor (fxshl (byte s p) 24) (fxshl (byte s (fx+ p 1)) 16))
+          (fxor (fxshl (byte s (fx+ p 2)) 8) (byte s (fx+ p 3)))))
+
+  ;; Reads unsigned 16-bit little-endian integer from s at offset p.
+  (def- u16le-at ((s str) (p i64)) -> i64
+    (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))
+
+  ;; Reads unsigned 24-bit little-endian integer from s at offset p.
+  (def- u24le-at ((s str) (p i64)) -> i64
+    (fxor (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))
+          (fxshl (byte s (fx+ p 2)) 16)))
+
+  ;; Reads unsigned 32-bit little-endian integer from s at offset p.
+  (def- u32le-at ((s str) (p i64)) -> i64
+    (bytes-u32-at s p))
+
+  ;; Encodes unsigned 16-bit integer as 2 big-endian bytes.
+  (def- enc-u16be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Encodes unsigned 32-bit integer as 4 big-endian bytes.
+  (def- enc-u32be ((v i64)) -> str
+    (cat (enc-u16be (fxand (fxshr v 16) 65535)) (enc-u16be (fxand v 65535))))
+
+  ;; Encodes unsigned 24-bit integer as 3 little-endian bytes.
+  (def- enc-u24le ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255))
+         (cat (bytes-byte (fxand (fxshr v 8) 255))
+              (bytes-byte (fxand (fxshr v 16) 255)))))
+
+  ;; Encodes unsigned 32-bit integer as 4 little-endian bytes.
+  (def- enc-u32le ((v i64)) -> str
+    (bytes-u32 (fxand v 4294967295)))
+
+  ;; Reads 16-bit integer in little-endian (is-le=t) or big-endian order.
+  (def- rd16 ((s str) (p i64) (is-le bool)) -> i64
+    (if is-le (u16le-at s p) (u16be-at s p)))
+
+  ;; Reads 32-bit integer in little-endian (is-le=t) or big-endian order.
+  (def- rd32 ((s str) (p i64) (is-le bool)) -> i64
+    (if is-le (u32le-at s p) (u32be-at s p)))
+
+  ;; Scans s[off..end) for the first occurrence of byte b; returns index or -1 if absent.
+  (def- find-byte ((s str) (off i64) (end i64) (b i64)) -> i64
+    (cond
+      ((fx>= off end) -1)
+      ((fx= (byte s off) b) off)
+      (t (find-byte s (fx+ off 1) end b))))
+
+  ;; Returns optional string byte length, or 0 when nil.
+  (def- opt-len ((s (? str))) -> i64
+    (if (null s) 0 (len s)))
+
+  ;; 8-byte PNG signature constant.
+  (def- png-sig () -> str
+    (cat (bytes-byte 137)
+         (cat "PNG" (cat (bytes-byte 13) (cat (bytes-byte 10) (cat (bytes-byte 26) (bytes-byte 10)))))))
+
+  ;; 6-byte JPEG/WebP EXIF header prefix "Exif\0\0".
+  (def- exif-hdr () -> str
+    (cat "Exif" (cat (bytes-byte 0) (bytes-byte 0))))
+
+  ;; 29-byte JPEG APP1 standard XMP prefix "http://ns.adobe.com/xap/1.0/\0".
+  (def- xmp-hdr () -> str
+    (cat "http://ns.adobe.com/xap/1.0/" (bytes-byte 0)))
+
+  ;; 35-byte JPEG APP1 Extended XMP prefix "http://ns.adobe.com/xmp/extension/\0".
+  (def- xmp-ext-hdr () -> str
+    (cat "http://ns.adobe.com/xmp/extension/" (bytes-byte 0)))
+
+  ;; 12-byte JPEG APP2 ICC profile prefix "ICC_PROFILE\0".
+  (def- icc-hdr () -> str
+    (cat "ICC_PROFILE" (bytes-byte 0)))
+
+  ;; 22-byte PNG uncompressed XMP iTXt header ("XML:com.adobe.xmp\0\0\0\0\0").
+  (def- itxt-xmp-hdr () -> str
+    (cat "XML:com.adobe.xmp"
+         (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0)))))))
+
+  ;; 5-byte PNG iCCP header ("ICC\0\0").
+  (def- iccp-hdr () -> str
+    (cat "ICC" (cat (bytes-byte 0) (bytes-byte 0))))
+
+  ;; Strips an optional 6-byte "Exif\0\0" prefix from a raw EXIF payload slice.
+  (def- strip-exif-prefix ((s str) (off i64) (slen i64)) -> (pair i64 i64)
+    (if (and (fx>= slen 6) (string-eq-at s off (exif-hdr)))
+      (cons (fx+ off 6) (fx- slen 6))
+      (cons off slen)))
+
+  ;; Computes total byte length of a list of string pieces without allocating.
+  (def- list-str-len ((xs (list str)) (acc i64)) -> i64
+    (if (null xs) acc (list-str-len (cdr xs) (fx+ acc (len (car xs))))))
+
+  ;; Appends all string pieces in xs into sb.
+  (def- push-pieces! ((xs (list str)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (push-pieces! (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; Joins string pieces after checking total byte length against lim.max-output-bytes <= 64 MiB.
+  (def- join-checked ((pieces (list str)) (lim MetaLimits)) -> (res/Result str str)
+    (let ((total (list-str-len pieces 0))
+          (cap (metalimits-max-output-bytes lim)))
+      (if (or (fx> total cap) (fx> total 67108864))
+        (res/Err "meta: output exceeds max-output-bytes")
+        (res/Ok (strbuf-to-str (push-pieces! pieces (strbuf-new total)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Limits validation and strict NUL-free RFC 3629 UTF-8 validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates MetaLimits field bounds before starting extraction or injection.
+  (def- limits-ok? ((lim MetaLimits)) -> bool
+    (and (fx>= (metalimits-max-icc-bytes lim) 0)
+         (fx<= (metalimits-max-icc-bytes lim) 16777216)
+         (fx>= (metalimits-max-exif-bytes lim) 0)
+         (fx<= (metalimits-max-exif-bytes lim) 16777216)
+         (fx>= (metalimits-max-xmp-bytes lim) 0)
+         (fx<= (metalimits-max-xmp-bytes lim) 16777216)
+         (fx>= (metalimits-max-input-bytes lim) 1)
+         (fx<= (metalimits-max-input-bytes lim) 67108864)
+         (fx>= (metalimits-max-output-bytes lim) 1)
+         (fx<= (metalimits-max-output-bytes lim) 67108864)
+         (fx>= (metalimits-max-working-bytes lim) 0)
+         (fx<= (metalimits-max-working-bytes lim) 268435456)
+         (fx>= (metalimits-max-work lim) 0)))
+
+  ;; True iff byte b is a valid UTF-8 continuation byte (0x80..0xBF).
+  (def- utf8-cont? ((b i64)) -> bool
+    (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Validates s[i..n) as strict NUL-free RFC 3629 UTF-8 (rejects 0x00, surrogates, overlongs, > U+10FFFF).
+  (def- utf8-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b0 (byte s i)))
+        (cond
+          ((fx= b0 0) nil)
+          ((fx<= b0 127) (utf8-loop s (fx+ i 1) n))
+          ((and (fx>= b0 194) (fx<= b0 223))
+           (if (and (fx< (fx+ i 1) n) (utf8-cont? (byte s (fx+ i 1))))
+             (utf8-loop s (fx+ i 2) n)
+             nil))
+          ((fx= b0 224)
+           (if (and (fx< (fx+ i 2) n)
+                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 160) (fx<= b1 191)))
+                    (utf8-cont? (byte s (fx+ i 2))))
+             (utf8-loop s (fx+ i 3) n)
+             nil))
+          ((and (fx>= b0 225) (fx<= b0 236))
+           (if (and (fx< (fx+ i 2) n)
+                    (utf8-cont? (byte s (fx+ i 1)))
+                    (utf8-cont? (byte s (fx+ i 2))))
+             (utf8-loop s (fx+ i 3) n)
+             nil))
+          ((fx= b0 237)
+           (if (and (fx< (fx+ i 2) n)
+                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 159)))
+                    (utf8-cont? (byte s (fx+ i 2))))
+             (utf8-loop s (fx+ i 3) n)
+             nil))
+          ((or (fx= b0 238) (fx= b0 239))
+           (if (and (fx< (fx+ i 2) n)
+                    (utf8-cont? (byte s (fx+ i 1)))
+                    (utf8-cont? (byte s (fx+ i 2))))
+             (utf8-loop s (fx+ i 3) n)
+             nil))
+          ((fx= b0 240)
+           (if (and (fx< (fx+ i 3) n)
+                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 144) (fx<= b1 191)))
+                    (utf8-cont? (byte s (fx+ i 2)))
+                    (utf8-cont? (byte s (fx+ i 3))))
+             (utf8-loop s (fx+ i 4) n)
+             nil))
+          ((and (fx>= b0 241) (fx<= b0 243))
+           (if (and (fx< (fx+ i 3) n)
+                    (utf8-cont? (byte s (fx+ i 1)))
+                    (utf8-cont? (byte s (fx+ i 2)))
+                    (utf8-cont? (byte s (fx+ i 3))))
+             (utf8-loop s (fx+ i 4) n)
+             nil))
+          ((fx= b0 244)
+           (if (and (fx< (fx+ i 3) n)
+                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 143)))
+                    (utf8-cont? (byte s (fx+ i 2)))
+                    (utf8-cont? (byte s (fx+ i 3))))
+             (utf8-loop s (fx+ i 4) n)
+             nil))
+          (t nil)))))
+
+  ;; True iff s is valid NUL-free RFC 3629 UTF-8.
+  (def- valid-xmp-utf8? ((s str)) -> bool
+    (utf8-loop s 0 (len s)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Private bounded IFD0 tag 0x0112 locator for 'normalize-to-1
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scans all IFD0 entries for tag 0x0112, rejecting duplicates or non-SHORT/non-1 count.
+  ;; Returns Ok -1 when absent, Ok value-offset when unique and valid, or Err on malformed tag.
+  (def- locate-orient-ifd0 ((exif str) (base i64) (i i64) (cnt i64) (is-le bool) (found i64)) -> (res/Result i64 str)
+    (if (fx>= i cnt)
+      (res/Ok found)
+      (let* ((p (fx+ base (fx* i 12)))
+             (tag (rd16 exif p is-le)))
+        (if (fx= tag 274)
+          (if (fx>= found 0)
+            (res/Err "meta: duplicate EXIF orientation tag")
+            (let ((ty (rd16 exif (fx+ p 2) is-le))
+                  (vcnt (rd32 exif (fx+ p 4) is-le)))
+              (if (and (fx= ty 3) (fx= vcnt 1))
+                (locate-orient-ifd0 exif base (fx+ i 1) cnt is-le (fx+ p 8))
+                (res/Err "meta: invalid EXIF orientation tag type or count"))))
+          (locate-orient-ifd0 exif base (fx+ i 1) cnt is-le found)))))
+
+  ;; Validates raw TIFF EXIF and patches IFD0 tag 0x0112 inline value to 1 (no-op if absent).
+  (def- normalize-exif-to-1 ((exif str)) -> (res/Result str str)
+    (let ((elen (len exif)))
+      (if (fx< elen 8)
+        (res/Err "meta: malformed TIFF EXIF header")
+        (let* ((b0 (byte exif 0))
+               (b1 (byte exif 1))
+               (is-le (and (fx= b0 73) (fx= b1 73)))
+               (is-be (and (fx= b0 77) (fx= b1 77))))
+          (if (not (or is-le is-be))
+            (res/Err "meta: malformed TIFF byte order")
+            (let ((magic (rd16 exif 2 is-le))
+                  (ifd0-off (rd32 exif 4 is-le)))
+              (cond
+                ((not (fx= magic 42)) (res/Err "meta: malformed TIFF magic"))
+                ((or (fx< ifd0-off 8) (fx> ifd0-off (fx- elen 2)))
+                 (res/Err "meta: malformed TIFF IFD0 offset"))
+                (t (let ((cnt (rd16 exif ifd0-off is-le)))
+                     (if (or (fx< cnt 0) (fx> cnt 1024)
+                             (fx> (fx+ 6 (fx* 12 cnt)) (fx- elen ifd0-off)))
+                       (res/Err "meta: malformed TIFF IFD0 entry bounds")
+                       (match (locate-orient-ifd0 exif (fx+ ifd0-off 2) 0 cnt is-le -1)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok voff)
+                          (if (fx< voff 0)
+                            (res/Ok exif)
+                            (let ((one2 (if is-le
+                                          (cat (bytes-byte 1) (bytes-byte 0))
+                                          (cat (bytes-byte 0) (bytes-byte 1)))))
+                              (res/Ok (cat (sub exif 0 voff)
+                                           (cat one2 (sub exif (fx+ voff 2) elen))))))))))))))))))
+
+  ;; Resolves effective EXIF bytes according to orient-policy ('verbatim, 'normalize-to-1, 'strip-exif).
+  (def- apply-orient-policy ((exif (? str)) (policy sym)) -> (res/Result (? str) str)
+    (cond
+      ((eq policy 'verbatim) (res/Ok exif))
+      ((eq policy 'strip-exif) (res/Ok nil))
+      ((eq policy 'normalize-to-1)
+       (if (null exif)
+         (res/Ok nil)
+         (match (normalize-exif-to-1 exif)
+           ((res/Err e) (res/Err e))
+           ((res/Ok s) (res/Ok s)))))
+      (t (res/Err "meta: invalid orient-policy"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared bounded zlib inflation for PNG iCCP and compressed iTXt
+  ;; ---------------------------------------------------------------------------
+
+  ;; Inflates a PNG metadata zlib payload with upfront scratch and joint work budget admission.
+  (def- inflate-meta ((zdata str) (chunk-len i64) (cap i64) (already i64)
+                      (lim MetaLimits) (rem-work i64)) -> (res/Result (pair str i64) str)
+    (let* ((scratch (fx+ already (fx+ (fx* 3 cap) 262144)))
+           (blocks (fx+ 67 (fx/ cap 1024)))
+           (iwork (fx+ (fx* cap 4) (fx+ (fx* chunk-len 256) (fx* blocks 2048)))))
+      (cond
+        ((fx> scratch (metalimits-max-working-bytes lim))
+         (res/Err "meta: working memory budget exceeded"))
+        ((fx> iwork rem-work)
+         (res/Err "meta: work budget exceeded"))
+        (t (match (z/zlib-decompress-budget zdata cap 64)
+             ((res/Ok out) (res/Ok (cons out (fx- rem-work iwork))))
+             ((res/Err err)
+              (match err
+                ((z/DeflateOutputLimit) (res/Err "meta: inflated metadata exceeds limit"))
+                ((z/DeflateWorkBudget) (res/Err "meta: inflate work budget exceeded"))
+                ((z/DeflateTrailing) (res/Err "meta: trailing bytes after zlib stream"))
+                ((z/DeflateCorrupt msg) (res/Err (cat "meta: corrupt zlib stream: " msg))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; JPEG metadata extraction and injection
+  ;; ---------------------------------------------------------------------------
+
+  ;; State carried across pre-SOS JPEG marker segments during extraction.
+  (struct JpegExtSt
+    (exif (? str))
+    (xmp (? str))
+    (icc-cnt i64)
+    (icc-seen i64)
+    (icc-total i64)
+    (icc-slots (vec (? str)))
+    (rem-work i64))
+
+  ;; Skips consecutive 0xFF JPEG marker fill bytes starting at pos.
+  (def- jpeg-skip-ff ((data str) (pos i64) (n i64)) -> i64
+    (if (and (fx< pos n) (fx= (byte data pos) 255))
+      (jpeg-skip-ff data (fx+ pos 1) n)
+      pos))
+
+  ;; Handles one JPEG APP1 segment (EXIF or standard XMP).
+  (def- jpeg-ext-app1 ((data str) (pstart i64) (plen i64) (lim MetaLimits) (st JpegExtSt)) -> (res/Result JpegExtSt str)
+    (let ((pend (fx+ pstart plen))
+          (rw (jpegextst-rem-work st)))
+      (cond
+        ((and (fx>= plen 6) (string-eq-at data pstart (exif-hdr)))
+         (if (not (null (jpegextst-exif st)))
+           (res/Ok st)
+           (let ((tlen (fx- plen 6)))
+             (cond
+               ((not (geom/meta-chunk-len-ok? tlen (metalimits-max-exif-bytes lim)))
+                (res/Err "meta: EXIF exceeds max-exif-bytes"))
+               ((fx> tlen rw) (res/Err "meta: work budget exceeded"))
+               ((fx> (fx+ (fx+ (opt-len (jpegextst-xmp st)) (jpegextst-icc-total st)) tlen)
+                     (metalimits-max-working-bytes lim))
+                (res/Err "meta: working memory budget exceeded"))
+               (t (res/Ok (make-jpegextst (sub data (fx+ pstart 6) pend)
+                                          (jpegextst-xmp st)
+                                          (jpegextst-icc-cnt st) (jpegextst-icc-seen st)
+                                          (jpegextst-icc-total st) (jpegextst-icc-slots st)
+                                          (fx- rw tlen))))))))
+        ((and (fx>= plen 29) (string-eq-at data pstart (xmp-hdr)))
+         (if (not (null (jpegextst-xmp st)))
+           (res/Ok st)
+           (let ((xlen (fx- plen 29)))
+             (cond
+               ((not (geom/meta-chunk-len-ok? xlen (metalimits-max-xmp-bytes lim)))
+                (res/Err "meta: XMP exceeds max-xmp-bytes"))
+               ((fx> xlen rw) (res/Err "meta: work budget exceeded"))
+               ((fx> (fx+ (fx+ (opt-len (jpegextst-exif st)) (jpegextst-icc-total st)) xlen)
+                     (metalimits-max-working-bytes lim))
+                (res/Err "meta: working memory budget exceeded"))
+               (t (let ((xs (sub data (fx+ pstart 29) pend)))
+                    (if (not (valid-xmp-utf8? xs))
+                      (res/Err "meta: invalid XMP UTF-8")
+                      (res/Ok (make-jpegextst (jpegextst-exif st) xs
+                                              (jpegextst-icc-cnt st) (jpegextst-icc-seen st)
+                                              (jpegextst-icc-total st) (jpegextst-icc-slots st)
+                                              (fx- rw xlen))))))))))
+        (t (res/Ok st)))))
+
+  ;; Handles one JPEG APP2 ICC_PROFILE segment (in-order or reordered 1..cnt).
+  (def- jpeg-ext-app2 ((data str) (pstart i64) (plen i64) (lim MetaLimits) (st JpegExtSt)) -> (res/Result JpegExtSt str)
+    (cond
+      ((not (and (fx>= plen 12) (string-eq-at data pstart (icc-hdr))))
+       (res/Ok st))
+      ((fx< plen 14) (res/Err "meta: truncated JPEG ICC_PROFILE segment"))
+      (t
+       (let ((seq (byte data (fx+ pstart 12)))
+             (cnt (byte data (fx+ pstart 13)))
+             (dlen (fx- plen 14))
+             (cur-cnt (jpegextst-icc-cnt st))
+             (cur-tot (jpegextst-icc-total st))
+             (rw (jpegextst-rem-work st)))
+         (cond
+           ((not (geom/meta-icc-seq-ok? seq cnt))
+            (res/Err "meta: invalid JPEG ICC sequence or count"))
+           ((and (fx> cur-cnt 0) (not (fx= cnt cur-cnt)))
+            (res/Err "meta: mismatched JPEG ICC segment count"))
+           ((not (geom/meta-icc-total-ok? cur-tot dlen (metalimits-max-icc-bytes lim)))
+            (res/Err "meta: ICC exceeds max-icc-bytes"))
+           ((fx> dlen rw) (res/Err "meta: work budget exceeded"))
+           ((fx> (fx+ (fx+ (opt-len (jpegextst-exif st)) (opt-len (jpegextst-xmp st))) (fx+ cur-tot dlen))
+                 (metalimits-max-working-bytes lim))
+            (res/Err "meta: working memory budget exceeded"))
+           (t (let* ((slots (if (fx= cur-cnt 0) (vec-make cnt nil) (jpegextst-icc-slots st)))
+                     (idx (fx- seq 1)))
+                (if (not (null (vec-ref slots idx)))
+                  (res/Err "meta: duplicate JPEG ICC segment")
+                  (let ((slots2 (vec-set slots idx (sub data (fx+ pstart 14) (fx+ pstart plen)))))
+                    (res/Ok (make-jpegextst (jpegextst-exif st) (jpegextst-xmp st)
+                                            cnt (fx+ (jpegextst-icc-seen st) 1)
+                                            (fx+ cur-tot dlen) slots2 (fx- rw dlen))))))))))))
+
+  ;; Concatenates collected JPEG ICC segments 0..cnt-1 into one strbuf.
+  (def- jpeg-join-icc ((slots (vec (? str))) (i i64) (cnt i64) (sb !strbuf)) -> str
+    (if (fx>= i cnt)
+      (strbuf-to-str sb)
+      (let ((seg (vec-ref slots i)))
+        (jpeg-join-icc slots (fx+ i 1) cnt (if (null seg) sb (strbuf-push-str! sb seg))))))
+
+  ;; Finalizes JPEG extraction state, verifying complete 1..cnt ICC coverage.
+  (def- jpeg-ext-finish ((st JpegExtSt) (lim MetaLimits)) -> (res/Result MediaMeta str)
+    (let ((cnt (jpegextst-icc-cnt st))
+          (seen (jpegextst-icc-seen st))
+          (tot (jpegextst-icc-total st)))
+      (cond
+        ((fx= cnt 0) (res/Ok (make-mediameta nil (jpegextst-exif st) (jpegextst-xmp st))))
+        ((not (fx= seen cnt)) (res/Err "meta: incomplete JPEG ICC_PROFILE segments"))
+        ((fx> (fx+ (fx+ (opt-len (jpegextst-exif st)) (opt-len (jpegextst-xmp st))) tot)
+              (metalimits-max-working-bytes lim))
+         (res/Err "meta: working memory budget exceeded"))
+        (t (res/Ok (make-mediameta (jpeg-join-icc (jpegextst-icc-slots st) 0 cnt (strbuf-new tot))
+                                   (jpegextst-exif st) (jpegextst-xmp st)))))))
+
+  ;; Walks pre-SOS JPEG marker segments starting at pos and extracts ICC/EXIF/XMP.
+  (def- jpeg-ext-walk ((data str) (pos i64) (n i64) (lim MetaLimits) (st JpegExtSt)) -> (res/Result MediaMeta str)
+    (cond
+      ((fx>= pos n) (jpeg-ext-finish st lim))
+      ((not (fx= (byte data pos) 255))
+       (res/Err "meta: invalid JPEG marker prefix"))
+      (t
+       (let ((mpos (jpeg-skip-ff data pos n)))
+         (if (fx>= mpos n)
+           (res/Err "meta: truncated JPEG marker")
+           (let ((mk (byte data mpos))
+                 (p (fx+ mpos 1)))
+             (cond
+               ((or (fx= mk 218) (fx= mk 217)) (jpeg-ext-finish st lim))
+               ((fx= mk 0) (res/Err "meta: invalid JPEG 0xFF00 marker in header"))
+               ((or (fx= mk 1) (and (fx>= mk 208) (fx<= mk 215)))
+                (jpeg-ext-walk data p n lim st))
+               ((fx> (fx+ p 2) n) (res/Err "meta: truncated JPEG segment length"))
+               (t (let ((slen (u16be-at data p)))
+                    (if (or (fx< slen 2) (fx> slen (fx- n p)))
+                      (res/Err "meta: truncated JPEG segment")
+                      (let* ((pstart (fx+ p 2))
+                             (plen (fx- slen 2))
+                             (pend (fx+ p slen))
+                             (r (cond
+                                  ((fx= mk 225) (jpeg-ext-app1 data pstart plen lim st))
+                                  ((fx= mk 226) (jpeg-ext-app2 data pstart plen lim st))
+                                  (t (res/Ok st)))))
+                        (match r
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok st2) (jpeg-ext-walk data pend n lim st2))))))))))))))
+
+  ;; Extracts metadata from a JPEG byte stream.
+  (def- jpeg-extract-meta ((data str) (lim MetaLimits) (rem-work i64)) -> (res/Result MediaMeta str)
+    (jpeg-ext-walk data 2 (len data) lim (make-jpegextst nil nil 0 0 0 (vec-make 0 nil) rem-work)))
+
+  ;; True iff a JPEG APP1/APP2 segment payload is existing metadata that injection must strip.
+  (def- jpeg-strip-seg? ((data str) (mk i64) (pstart i64) (plen i64)) -> bool
+    (cond
+      ((fx= mk 225)
+       (or (and (fx>= plen 6) (string-eq-at data pstart (exif-hdr)))
+           (and (fx>= plen 29) (string-eq-at data pstart (xmp-hdr)))
+           (and (fx>= plen 35) (string-eq-at data pstart (xmp-ext-hdr)))))
+      ((fx= mk 226)
+       (and (fx>= plen 12) (string-eq-at data pstart (icc-hdr))))
+      (t nil)))
+
+  ;; Splits ICC profile into <= 255 JPEG APP2 segments of up to 65,519 payload bytes each.
+  (def- jpeg-build-icc-segs ((icc str) (off i64) (seq i64) (cnt i64) (acc (list str))) -> (list str)
+    (if (fx> seq cnt)
+      (reverse acc)
+      (let* ((rem (fx- (len icc) off))
+             (slen (if (fx> rem 65519) 65519 rem))
+             (seg (cat (cat (bytes-byte 255) (bytes-byte 226))
+                       (cat (enc-u16be (fx+ 16 slen))
+                            (cat (icc-hdr)
+                                 (cat (bytes-byte seq)
+                                      (cat (bytes-byte cnt)
+                                           (sub icc off (fx+ off slen)))))))))
+        (jpeg-build-icc-segs icc (fx+ off slen) (fx+ seq 1) cnt (cons seg acc)))))
+
+  ;; Builds new JPEG metadata segments (EXIF, XMP, ICC) in canonical order.
+  (def- jpeg-build-meta-segs ((icc (? str)) (exif (? str)) (xmp (? str))) -> (res/Result (list str) str)
+    (let ((exif-ok (or (null exif) (geom/meta-jpeg-seg-len-ok? (len exif) 6)))
+          (xmp-ok (or (null xmp) (geom/meta-jpeg-seg-len-ok? (len xmp) 29))))
+      (cond
+        ((not exif-ok) (res/Err "meta: JPEG EXIF exceeds APP1 65527-byte cap"))
+        ((not xmp-ok) (res/Err "meta: JPEG XMP exceeds APP1 65504-byte cap"))
+        (t (let* ((icc-cnt (cond
+                             ((null icc) 0)
+                             ((fx= (len icc) 0) 1)
+                             (t (fx/ (fx+ (len icc) 65518) 65519)))))
+             (if (fx> icc-cnt 255)
+               (res/Err "meta: JPEG ICC exceeds 255 APP2 segments")
+               (let* ((s-icc (if (null icc) nil (jpeg-build-icc-segs icc 0 1 icc-cnt nil)))
+                      (s-xmp (if (null xmp) s-icc
+                               (cons (cat (cat (bytes-byte 255) (bytes-byte 225))
+                                          (cat (enc-u16be (fx+ 31 (len xmp))) (cat (xmp-hdr) xmp)))
+                                     s-icc)))
+                      (s-all (if (null exif) s-xmp
+                               (cons (cat (cat (bytes-byte 255) (bytes-byte 225))
+                                          (cat (enc-u16be (fx+ 8 (len exif))) (cat (exif-hdr) exif)))
+                                     s-xmp))))
+                 (res/Ok s-all))))))))
+
+  ;; Walks pre-SOS JPEG segments for injection, separating leading APP0 JFIF, kept pre-SOS, and tail.
+  (def- jpeg-inj-walk ((data str) (pos i64) (n i64) (first bool) (lead (? str))
+                       (kept (list str))) -> (res/Result (pair (? str) (list str)) str)
+    (cond
+      ((fx>= pos n) (res/Ok (cons lead (reverse kept))))
+      ((not (fx= (byte data pos) 255))
+       (res/Err "meta: invalid JPEG marker prefix"))
+      (t
+       (let ((mpos (jpeg-skip-ff data pos n)))
+         (if (fx>= mpos n)
+           (res/Err "meta: truncated JPEG marker")
+           (let ((mk (byte data mpos))
+                 (p (fx+ mpos 1)))
+             (cond
+               ((or (fx= mk 218) (fx= mk 217))
+                (res/Ok (cons lead (reverse (cons (sub data pos n) kept)))))
+               ((fx= mk 0) (res/Err "meta: invalid JPEG 0xFF00 marker in header"))
+               ((or (fx= mk 1) (and (fx>= mk 208) (fx<= mk 215)))
+                (jpeg-inj-walk data p n nil lead (cons (sub data pos p) kept)))
+               ((fx> (fx+ p 2) n) (res/Err "meta: truncated JPEG segment length"))
+               (t (let ((slen (u16be-at data p)))
+                    (if (or (fx< slen 2) (fx> slen (fx- n p)))
+                      (res/Err "meta: truncated JPEG segment")
+                      (let ((pstart (fx+ p 2))
+                            (plen (fx- slen 2))
+                            (pend (fx+ p slen)))
+                        (cond
+                          ((and first (fx= mk 224) (fx>= plen 5) (string-eq-at data pstart (cat "JFIF" (bytes-byte 0))))
+                           (jpeg-inj-walk data pend n nil (sub data pos pend) kept))
+                          ((jpeg-strip-seg? data mk pstart plen)
+                           (jpeg-inj-walk data pend n nil lead kept))
+                          (t (jpeg-inj-walk data pend n nil lead (cons (sub data pos pend) kept)))))))))))))))
+
+  ;; Injects metadata into a JPEG byte stream, stripping prior pre-SOS metadata segments.
+  (def- jpeg-inject-meta ((data str) (icc (? str)) (exif (? str)) (xmp (? str))
+                          (lim MetaLimits)) -> (res/Result str str)
+    (let ((wmem (fx+ (opt-len icc) (fx+ (opt-len exif) (opt-len xmp)))))
+      (if (fx> wmem (metalimits-max-working-bytes lim))
+        (res/Err "meta: working memory budget exceeded")
+        (match (jpeg-build-meta-segs icc exif xmp)
+          ((res/Err e) (res/Err e))
+          ((res/Ok msegs)
+           (match (jpeg-inj-walk data 2 (len data) t nil nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok parsed)
+              (let* ((lead (car parsed))
+                     (rest (cdr parsed))
+                     (soi (cat (bytes-byte 255) (bytes-byte 216)))
+                     (after-lead (append msegs rest))
+                     (pieces (if (null lead) (cons soi after-lead) (cons soi (cons lead after-lead)))))
+                (join-checked pieces lim)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; PNG metadata extraction and injection
+  ;; ---------------------------------------------------------------------------
+
+  ;; State carried while walking PNG chunks during extraction.
+  (struct PngExtSt
+    (saw-ihdr bool)
+    (saw-iend bool)
+    (icc (? str))
+    (exif (? str))
+    (xmp (? str))
+    (rem-work i64))
+
+  ;; Verifies CRC-32 for a PNG chunk whose 4-byte type begins at ctype-off with clen data bytes.
+  (def- png-crc-ok? ((data str) (ctype-off i64) (clen i64)) -> bool
+    (let ((expected (u32be-at data (fx+ (fx+ ctype-off 4) clen)))
+          (actual (crc32-ieee-str 0 data ctype-off (fx+ 4 clen))))
+      (fx= actual expected)))
+
+  ;; Builds a framed PNG chunk (4-byte length + 4-byte type + payload + 4-byte CRC-32).
+  (def- png-make-chunk ((ctype str) (payload str)) -> str
+    (let* ((body (cat ctype payload))
+           (crc (crc32-ieee-str 0 body 0 (len body))))
+      (cat (enc-u32be (len payload)) (cat body (enc-u32be crc)))))
+
+  ;; Parses and extracts a PNG iCCP chunk payload.
+  (def- png-ext-iccp ((data str) (poff i64) (clen i64) (lim MetaLimits) (st PngExtSt)) -> (res/Result PngExtSt str)
+    (if (not (null (pngextst-icc st)))
+      (res/Err "meta: duplicate PNG iCCP chunk")
+      (let* ((pend (fx+ poff clen))
+             (scan-end (if (fx< (fx+ poff 80) pend) (fx+ poff 80) pend))
+             (nul (find-byte data poff scan-end 0))
+             (nlen (fx- nul poff)))
+        (cond
+          ((or (fx< nul 0) (fx< nlen 1) (fx> nlen 79))
+           (res/Err "meta: invalid PNG iCCP profile name"))
+          ((fx> (fx+ nul 2) pend)
+           (res/Err "meta: truncated PNG iCCP chunk"))
+          ((not (fx= (byte data (fx+ nul 1)) 0))
+           (res/Err "meta: unsupported PNG iCCP compression method"))
+          (t (let* ((already (fx+ (opt-len (pngextst-exif st)) (opt-len (pngextst-xmp st))))
+                    (zoff (fx+ nul 2))
+                    (zlen (fx- pend zoff))
+                    (cap (metalimits-max-icc-bytes lim)))
+               (if (fx> (fx+ already (fx+ zlen (fx+ (fx* 3 cap) 262144))) (metalimits-max-working-bytes lim))
+                 (res/Err "meta: working memory budget exceeded")
+                 (let ((zdata (sub data zoff pend)))
+                   (match (inflate-meta zdata clen cap (fx+ already zlen) lim (pngextst-rem-work st))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok pair)
+                      (res/Ok (make-pngextst t nil (car pair) (pngextst-exif st) (pngextst-xmp st) (cdr pair)))))))))))))
+
+  ;; Parses and extracts a PNG eXIf chunk payload.
+  (def- png-ext-exif ((data str) (poff i64) (clen i64) (lim MetaLimits) (st PngExtSt)) -> (res/Result PngExtSt str)
+    (if (not (null (pngextst-exif st)))
+      (res/Err "meta: duplicate PNG eXIf chunk")
+      (let* ((sp (strip-exif-prefix data poff clen))
+             (toff (car sp))
+             (tlen (cdr sp))
+             (already (fx+ (opt-len (pngextst-icc st)) (opt-len (pngextst-xmp st))))
+             (rw (pngextst-rem-work st)))
+        (cond
+          ((not (geom/meta-chunk-len-ok? tlen (metalimits-max-exif-bytes lim)))
+           (res/Err "meta: EXIF exceeds max-exif-bytes"))
+          ((fx> tlen rw) (res/Err "meta: work budget exceeded"))
+          ((fx> (fx+ already tlen) (metalimits-max-working-bytes lim))
+           (res/Err "meta: working memory budget exceeded"))
+          (t (res/Ok (make-pngextst t nil (pngextst-icc st) (sub data toff (fx+ toff tlen))
+                                    (pngextst-xmp st) (fx- rw tlen))))))))
+
+  ;; Parses a PNG iTXt chunk using the exact 5-field Third Edition grammar; extracts XMP when keyword matches.
+  (def- png-ext-itxt ((data str) (poff i64) (clen i64) (lim MetaLimits) (st PngExtSt)) -> (res/Result PngExtSt str)
+    (let* ((pend (fx+ poff clen))
+           (nul1 (find-byte data poff pend 0))
+           (klen (fx- nul1 poff)))
+      (cond
+        ((or (fx< nul1 0) (fx< klen 1) (fx> klen 79))
+         (res/Err "meta: malformed PNG iTXt keyword"))
+        ((fx> (fx+ nul1 3) pend)
+         (res/Err "meta: truncated PNG iTXt compression header"))
+        (t
+         (let ((cflag (byte data (fx+ nul1 1)))
+               (cmeth (byte data (fx+ nul1 2))))
+           (cond
+             ((and (not (fx= cflag 0)) (not (fx= cflag 1)))
+              (res/Err "meta: invalid PNG iTXt compression flag"))
+             ((not (fx= cmeth 0))
+              (res/Err "meta: invalid PNG iTXt compression method"))
+             (t
+              (let ((nul2 (find-byte data (fx+ nul1 3) pend 0)))
+                (if (fx< nul2 0)
+                  (res/Err "meta: truncated PNG iTXt language tag")
+                  (let ((nul3 (find-byte data (fx+ nul2 1) pend 0)))
+                    (cond
+                      ((fx< nul3 0)
+                       (res/Err "meta: truncated PNG iTXt translated keyword"))
+                      ((not (and (fx= klen 17) (string-eq-at data poff "XML:com.adobe.xmp")))
+                       (res/Ok st))
+                      ((not (null (pngextst-xmp st)))
+                       (res/Err "meta: duplicate PNG XMP iTXt chunk"))
+                      (t
+                       (png-ext-itxt-xmp data (fx+ nul3 1) pend clen cflag lim st)))))))))))))
+
+  ;; Extracts and validates the XMP text payload of a matched PNG iTXt chunk.
+  (def- png-ext-itxt-xmp ((data str) (toff i64) (pend i64) (clen i64) (cflag i64)
+                          (lim MetaLimits) (st PngExtSt)) -> (res/Result PngExtSt str)
+    (let ((tlen (fx- pend toff))
+          (already (fx+ (opt-len (pngextst-icc st)) (opt-len (pngextst-exif st))))
+          (rw (pngextst-rem-work st)))
+      (if (fx= cflag 0)
+        (cond
+          ((not (geom/meta-chunk-len-ok? tlen (metalimits-max-xmp-bytes lim)))
+           (res/Err "meta: XMP exceeds max-xmp-bytes"))
+          ((fx> tlen rw) (res/Err "meta: work budget exceeded"))
+          ((fx> (fx+ already tlen) (metalimits-max-working-bytes lim))
+           (res/Err "meta: working memory budget exceeded"))
+          (t (let ((xs (sub data toff pend)))
+               (if (not (valid-xmp-utf8? xs))
+                 (res/Err "meta: invalid XMP UTF-8")
+                 (res/Ok (make-pngextst t nil (pngextst-icc st) (pngextst-exif st) xs (fx- rw tlen)))))))
+        (match (inflate-meta (sub data toff pend) clen (metalimits-max-xmp-bytes lim) already lim rw)
+          ((res/Err e) (res/Err e))
+          ((res/Ok pair)
+           (let ((xs (car pair))
+                 (rw2 (cdr pair)))
+             (cond
+               ((fx> (len xs) rw2) (res/Err "meta: work budget exceeded"))
+               ((not (valid-xmp-utf8? xs)) (res/Err "meta: invalid XMP UTF-8"))
+               (t (res/Ok (make-pngextst t nil (pngextst-icc st) (pngextst-exif st) xs (fx- rw2 (len xs))))))))))))
+
+  ;; Walks PNG chunks starting at pos, validating IHDR, IEND, bounds, and metadata CRCs.
+  (def- png-ext-walk ((data str) (pos i64) (n i64) (lim MetaLimits) (st PngExtSt)) -> (res/Result MediaMeta str)
+    (cond
+      ((fx>= pos n)
+       (if (and (pngextst-saw-ihdr st) (pngextst-saw-iend st))
+         (res/Ok (make-mediameta (pngextst-icc st) (pngextst-exif st) (pngextst-xmp st)))
+         (res/Err "meta: missing PNG IHDR or IEND")))
+      ((fx> (fx+ pos 12) n) (res/Err "meta: truncated PNG chunk header"))
+      (t
+       (let ((clen (u32be-at data pos)))
+         (cond
+           ((fx> clen 2147483647) (res/Err "meta: PNG chunk length exceeds 2^31-1"))
+           ((fx> clen (fx- (fx- n pos) 12)) (res/Err "meta: truncated PNG chunk payload"))
+           (t (let ((ctoff (fx+ pos 4))
+                    (poff (fx+ pos 8))
+                    (nxt (fx+ (fx+ pos 12) clen)))
+                (cond
+                  ((fx= pos 8)
+                   (cond
+                     ((or (not (string-eq-at data ctoff "IHDR")) (not (fx= clen 13)))
+                      (res/Err "meta: missing or invalid PNG IHDR"))
+                     ((not (png-crc-ok? data ctoff clen))
+                      (res/Err "meta: PNG IHDR CRC-32 mismatch"))
+                     (t (png-ext-walk data nxt n lim
+                                      (make-pngextst t nil nil nil nil (pngextst-rem-work st))))))
+                  ((string-eq-at data ctoff "IHDR")
+                   (res/Err "meta: duplicate PNG IHDR"))
+                  ((string-eq-at data ctoff "IEND")
+                   (cond
+                     ((not (fx= clen 0)) (res/Err "meta: PNG IEND must be empty"))
+                     ((not (png-crc-ok? data ctoff clen)) (res/Err "meta: PNG IEND CRC-32 mismatch"))
+                     ((not (fx= nxt n)) (res/Err "meta: trailing bytes after PNG IEND"))
+                     (t (res/Ok (make-mediameta (pngextst-icc st) (pngextst-exif st) (pngextst-xmp st))))))
+                  ((string-eq-at data ctoff "iCCP")
+                   (if (not (png-crc-ok? data ctoff clen))
+                     (res/Err "meta: PNG iCCP CRC-32 mismatch")
+                     (match (png-ext-iccp data poff clen lim st)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok st2) (png-ext-walk data nxt n lim st2)))))
+                  ((string-eq-at data ctoff "eXIf")
+                   (if (not (png-crc-ok? data ctoff clen))
+                     (res/Err "meta: PNG eXIf CRC-32 mismatch")
+                     (match (png-ext-exif data poff clen lim st)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok st2) (png-ext-walk data nxt n lim st2)))))
+                  ((string-eq-at data ctoff "iTXt")
+                   (if (not (png-crc-ok? data ctoff clen))
+                     (res/Err "meta: PNG iTXt CRC-32 mismatch")
+                     (match (png-ext-itxt data poff clen lim st)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok st2) (png-ext-walk data nxt n lim st2)))))
+                  (t (png-ext-walk data nxt n lim st))))))))))
+
+  ;; Extracts metadata from a PNG byte stream.
+  (def- png-extract-meta ((data str) (lim MetaLimits) (rem-work i64)) -> (res/Result MediaMeta str)
+    (png-ext-walk data 8 (len data) lim (make-pngextst nil nil nil nil nil rem-work)))
+
+  ;; True iff a PNG iTXt chunk has keyword "XML:com.adobe.xmp".
+  (def- png-itxt-is-xmp? ((data str) (poff i64) (clen i64)) -> bool
+    (let ((nul1 (find-byte data poff (fx+ poff clen) 0)))
+      (and (fx= (fx- nul1 poff) 17)
+           (string-eq-at data poff "XML:com.adobe.xmp"))))
+
+  ;; Validates ICC header (>= 128 B) and color-space bytes 16..19 against PNG IHDR color type.
+  (def- png-icc-matches-ct? ((icc str) (ct i64)) -> (res/Result bool str)
+    (cond
+      ((fx< (len icc) 128)
+       (res/Err "meta: ICC profile shorter than 128-byte header"))
+      ((or (fx= ct 0) (fx= ct 4))
+       (if (string-eq-at icc 16 "GRAY")
+         (res/Ok t)
+         (res/Err "meta: ICC color space does not match grayscale PNG")))
+      ((or (fx= ct 2) (fx= ct 3) (fx= ct 6))
+       (if (string-eq-at icc 16 "RGB ")
+         (res/Ok t)
+         (res/Err "meta: ICC color space does not match RGB PNG")))
+      (t (res/Err "meta: unsupported PNG IHDR color type"))))
+
+  ;; Walks PNG chunks for injection, validating structure and stripping replaced metadata (and sRGB when injecting ICC).
+  (def- png-inj-walk ((data str) (pos i64) (n i64) (has-icc bool)
+                      (ihdr (? str)) (kept (list str))) -> (res/Result (pair str (list str)) str)
+    (cond
+      ((fx>= pos n) (res/Err "meta: missing PNG IEND"))
+      ((fx> (fx+ pos 12) n) (res/Err "meta: truncated PNG chunk header"))
+      (t
+       (let ((clen (u32be-at data pos)))
+         (cond
+           ((fx> clen 2147483647) (res/Err "meta: PNG chunk length exceeds 2^31-1"))
+           ((fx> clen (fx- (fx- n pos) 12)) (res/Err "meta: truncated PNG chunk payload"))
+           (t (let ((ctoff (fx+ pos 4))
+                    (poff (fx+ pos 8))
+                    (nxt (fx+ (fx+ pos 12) clen)))
+                (cond
+                  ((fx= pos 8)
+                   (cond
+                     ((or (not (string-eq-at data ctoff "IHDR")) (not (fx= clen 13)))
+                      (res/Err "meta: missing or invalid PNG IHDR"))
+                     ((not (png-crc-ok? data ctoff clen))
+                      (res/Err "meta: PNG IHDR CRC-32 mismatch"))
+                     (t (png-inj-walk data nxt n has-icc (sub data pos nxt) kept))))
+                  ((string-eq-at data ctoff "IHDR")
+                   (res/Err "meta: duplicate PNG IHDR"))
+                  ((string-eq-at data ctoff "IEND")
+                   (cond
+                     ((not (fx= clen 0)) (res/Err "meta: PNG IEND must be empty"))
+                     ((not (png-crc-ok? data ctoff clen)) (res/Err "meta: PNG IEND CRC-32 mismatch"))
+                     ((not (fx= nxt n)) (res/Err "meta: trailing bytes after PNG IEND"))
+                     ((null ihdr) (res/Err "meta: missing PNG IHDR"))
+                     (t (res/Ok (cons ihdr (reverse (cons (sub data pos nxt) kept)))))))
+                  ((and has-icc (string-eq-at data ctoff "cICP"))
+                   (res/Err "meta: destination PNG has cICP color signaling"))
+                  ((and has-icc (string-eq-at data ctoff "sRGB"))
+                   (png-inj-walk data nxt n has-icc ihdr kept))
+                  ((or (string-eq-at data ctoff "iCCP") (string-eq-at data ctoff "eXIf"))
+                   (png-inj-walk data nxt n has-icc ihdr kept))
+                  ((and (string-eq-at data ctoff "iTXt") (png-itxt-is-xmp? data poff clen))
+                   (png-inj-walk data nxt n has-icc ihdr kept))
+                  (t (png-inj-walk data nxt n has-icc ihdr (cons (sub data pos nxt) kept)))))))))))
+
+  ;; Builds optional eXIf and iTXt XMP PNG chunks after memory and work budgets have been admitted.
+  (def- png-build-ex-xmp ((exif (? str)) (xmp (? str))) -> (list str)
+    (let ((tail (if (null xmp) nil (list (png-make-chunk "iTXt" (cat (itxt-xmp-hdr) xmp))))))
+      (if (null exif) tail (cons (png-make-chunk "eXIf" exif) tail))))
+
+  ;; Builds new PNG metadata chunks (iCCP with level-1 zlib, eXIf, uncompressed iTXt) with upfront budget checks.
+  (def- png-build-meta-chunks ((icc (? str)) (exif (? str)) (xmp (? str)) (ihdr-ct i64)
+                               (lim MetaLimits) (rem-work i64)) -> (res/Result (list str) str)
+    (let ((icc-len (opt-len icc))
+          (exif-len (opt-len exif))
+          (xmp-len (opt-len xmp)))
+      (cond
+        ((not (or (fx= ihdr-ct 0) (fx= ihdr-ct 2) (fx= ihdr-ct 3) (fx= ihdr-ct 4) (fx= ihdr-ct 6)))
+         (res/Err "meta: invalid PNG IHDR color type"))
+        ((null icc)
+         (if (fx> (fx+ exif-len xmp-len) (metalimits-max-working-bytes lim))
+           (res/Err "meta: working memory budget exceeded")
+           (res/Ok (png-build-ex-xmp exif xmp))))
+        (t (match (png-icc-matches-ct? icc ihdr-ct)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (let ((scratch (fx+ (fx* 4 icc-len) (fx+ (fx+ exif-len xmp-len) 524288)))
+                    (cwork (fx+ (fx* icc-len 320) 65536)))
+                (cond
+                  ((fx> scratch (metalimits-max-working-bytes lim))
+                   (res/Err "meta: working memory budget exceeded"))
+                  ((fx> cwork rem-work)
+                   (res/Err "meta: work budget exceeded"))
+                  (t (let* ((ziccp (z/zlib-compress-level icc 1))
+                            (iccp-chunk (png-make-chunk "iCCP" (cat (iccp-hdr) ziccp))))
+                       (res/Ok (cons iccp-chunk (png-build-ex-xmp exif xmp)))))))))))))
+
+  ;; Injects metadata into a PNG byte stream strictly after IHDR and before PLTE/IDAT.
+  (def- png-inject-meta ((data str) (icc (? str)) (exif (? str)) (xmp (? str))
+                         (lim MetaLimits) (rem-work i64)) -> (res/Result str str)
+    (match (png-inj-walk data 8 (len data) (not (null icc)) nil nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok parsed)
+       (let* ((ihdr (car parsed))
+              (rest (cdr parsed))
+              (ihdr-ct (byte ihdr 17)))
+         (match (png-build-meta-chunks icc exif xmp ihdr-ct lim rem-work)
+           ((res/Err e) (res/Err e))
+           ((res/Ok mchunks)
+            (join-checked (cons (png-sig) (cons ihdr (append mchunks rest))) lim)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; WebP independent RIFF metadata extraction and injection
+  ;; ---------------------------------------------------------------------------
+
+  ;; Walks WebP RIFF chunks bounded by <= 65,536 chunks and extracts ICCP, EXIF, and XMP.
+  (def- webp-ext-walk ((data str) (pos i64) (rend i64) (cnt i64) (lim MetaLimits)
+                       (icc (? str)) (exif (? str)) (xmp (? str)) (rem-work i64)) -> (res/Result MediaMeta str)
+    (cond
+      ((fx>= pos rend) (res/Ok (make-mediameta icc exif xmp)))
+      ((fx>= cnt 65536) (res/Err "meta: WebP chunk count exceeds 65536"))
+      ((fx> (fx+ pos 8) rend) (res/Err "meta: truncated WebP chunk header"))
+      (t (let* ((clen (u32le-at data (fx+ pos 4)))
+                (padded (fx+ clen (fxand clen 1)))
+                (poff (fx+ pos 8))
+                (avail (fx- rend poff)))
+           (if (or (fx> clen avail) (fx> padded avail))
+             (res/Err "meta: truncated WebP chunk payload")
+             (let ((nxt (fx+ poff padded))
+                   (already (fx+ (opt-len icc) (fx+ (opt-len exif) (opt-len xmp)))))
+               (cond
+                 ((and (string-eq-at data pos "ICCP") (null icc))
+                  (cond
+                    ((not (geom/meta-chunk-len-ok? clen (metalimits-max-icc-bytes lim)))
+                     (res/Err "meta: ICC exceeds max-icc-bytes"))
+                    ((fx> clen rem-work) (res/Err "meta: work budget exceeded"))
+                    ((fx> (fx+ already clen) (metalimits-max-working-bytes lim))
+                     (res/Err "meta: working memory budget exceeded"))
+                    (t (webp-ext-walk data nxt rend (fx+ cnt 1) lim
+                                      (sub data poff (fx+ poff clen)) exif xmp (fx- rem-work clen)))))
+                 ((and (string-eq-at data pos "EXIF") (null exif))
+                  (let* ((sp (strip-exif-prefix data poff clen))
+                         (toff (car sp))
+                         (tlen (cdr sp)))
+                    (cond
+                      ((not (geom/meta-chunk-len-ok? tlen (metalimits-max-exif-bytes lim)))
+                       (res/Err "meta: EXIF exceeds max-exif-bytes"))
+                      ((fx> tlen rem-work) (res/Err "meta: work budget exceeded"))
+                      ((fx> (fx+ already tlen) (metalimits-max-working-bytes lim))
+                       (res/Err "meta: working memory budget exceeded"))
+                      (t (webp-ext-walk data nxt rend (fx+ cnt 1) lim
+                                        icc (sub data toff (fx+ toff tlen)) xmp (fx- rem-work tlen))))))
+                 ((and (string-eq-at data pos "XMP ") (null xmp))
+                  (cond
+                    ((not (geom/meta-chunk-len-ok? clen (metalimits-max-xmp-bytes lim)))
+                     (res/Err "meta: XMP exceeds max-xmp-bytes"))
+                    ((fx> clen rem-work) (res/Err "meta: work budget exceeded"))
+                    ((fx> (fx+ already clen) (metalimits-max-working-bytes lim))
+                     (res/Err "meta: working memory budget exceeded"))
+                    (t (let ((xs (sub data poff (fx+ poff clen))))
+                         (if (not (valid-xmp-utf8? xs))
+                           (res/Err "meta: invalid XMP UTF-8")
+                           (webp-ext-walk data nxt rend (fx+ cnt 1) lim
+                                          icc exif xs (fx- rem-work clen)))))))
+                 (t (webp-ext-walk data nxt rend (fx+ cnt 1) lim icc exif xmp rem-work)))))))))
+
+  ;; Extracts metadata from a WebP RIFF byte stream.
+  (def- webp-extract-meta ((data str) (lim MetaLimits) (rem-work i64)) -> (res/Result MediaMeta str)
+    (let ((n (len data))
+          (rsize (u32le-at data 4)))
+      (if (or (fx< rsize 4) (fx> rsize (fx- n 8)))
+        (res/Err "meta: invalid WebP RIFF size")
+        (webp-ext-walk data 12 (fx+ 8 rsize) 0 lim nil nil nil rem-work))))
+
+  ;; Classified WebP chunks collected during RIFF remuxing.
+  (struct WebpInjSt
+    (has-vp8x bool)
+    (vp8x-flags i64)
+    (w-m1 i64)
+    (h-m1 i64)
+    (has-simple-dims bool)
+    (simple-alpha bool)
+    (img-chunks (list str))
+    (unk-chunks (list str)))
+
+  ;; True iff the 4-byte chunk FourCC at data[pos..pos+4) is a WebP image/animation chunk.
+  (def- webp-img-chunk? ((data str) (pos i64)) -> bool
+    (or (string-eq-at data pos "ALPH")
+        (string-eq-at data pos "VP8 ")
+        (string-eq-at data pos "VP8L")
+        (string-eq-at data pos "ANIM")
+        (string-eq-at data pos "ANMF")))
+
+  ;; True iff the 4-byte chunk FourCC at data[pos..pos+4) is a WebP metadata chunk stripped on inject.
+  (def- webp-meta-chunk? ((data str) (pos i64)) -> bool
+    (or (string-eq-at data pos "ICCP")
+        (string-eq-at data pos "EXIF")
+        (string-eq-at data pos "XMP ")))
+
+  ;; Parses canvas (w-1, h-1) and alpha flag from a simple VP8 or VP8L chunk payload.
+  (def- webp-parse-simple-hdr ((data str) (pos i64) (poff i64) (clen i64)
+                               (st WebpInjSt)) -> (res/Result WebpInjSt str)
+    (cond
+      ((or (webpinjst-has-vp8x st) (webpinjst-has-simple-dims st)) (res/Ok st))
+      ((string-eq-at data pos "VP8 ")
+       (if (or (fx< clen 10)
+               (not (fx= (fxand (byte data poff) 1) 0))
+               (not (fx= (byte data (fx+ poff 3)) 157))
+               (not (fx= (byte data (fx+ poff 4)) 1))
+               (not (fx= (byte data (fx+ poff 5)) 42)))
+         (res/Err "meta: invalid simple VP8 keyframe header")
+         (let ((w (fxand (u16le-at data (fx+ poff 6)) 16383))
+               (h (fxand (u16le-at data (fx+ poff 8)) 16383)))
+           (if (or (fx< w 1) (fx< h 1))
+             (res/Err "meta: invalid VP8 dimensions")
+             (res/Ok (make-webpinjst nil 0 (fx- w 1) (fx- h 1) t nil
+                                     (webpinjst-img-chunks st) (webpinjst-unk-chunks st)))))))
+      ((string-eq-at data pos "VP8L")
+       (if (or (fx< clen 5) (not (fx= (byte data poff) 47)))
+         (res/Err "meta: invalid simple VP8L header")
+         (let* ((bits (u32le-at data (fx+ poff 1)))
+                (wm1 (fxand bits 16383))
+                (hm1 (fxand (fxshr bits 14) 16383))
+                (alpha (not (fx= (fxand (fxshr bits 28) 1) 0))))
+           (res/Ok (make-webpinjst nil 0 wm1 hm1 t alpha
+                                   (webpinjst-img-chunks st) (webpinjst-unk-chunks st))))))
+      (t (res/Ok st))))
+
+  ;; Walks WebP RIFF chunks for injection, preserving image/animation and unknown chunks verbatim.
+  (def- webp-inj-walk ((data str) (pos i64) (rend i64) (cnt i64) (st WebpInjSt)) -> (res/Result WebpInjSt str)
+    (cond
+      ((fx>= pos rend) (res/Ok st))
+      ((fx>= cnt 65536) (res/Err "meta: WebP chunk count exceeds 65536"))
+      ((fx> (fx+ pos 8) rend) (res/Err "meta: truncated WebP chunk header"))
+      (t (let* ((clen (u32le-at data (fx+ pos 4)))
+                (padded (fx+ clen (fxand clen 1)))
+                (poff (fx+ pos 8))
+                (avail (fx- rend poff)))
+           (if (or (fx> clen avail) (fx> padded avail))
+             (res/Err "meta: truncated WebP chunk payload")
+             (let ((nxt (fx+ poff padded)))
+               (cond
+                 ((string-eq-at data pos "VP8X")
+                  (if (not (fx= clen 10))
+                    (res/Err "meta: invalid WebP VP8X chunk size")
+                    (webp-inj-walk data nxt rend (fx+ cnt 1)
+                                   (make-webpinjst t (byte data poff)
+                                                   (u24le-at data (fx+ poff 4))
+                                                   (u24le-at data (fx+ poff 7))
+                                                   t (webpinjst-simple-alpha st)
+                                                   (webpinjst-img-chunks st)
+                                                   (webpinjst-unk-chunks st)))))
+                 ((webp-meta-chunk? data pos)
+                  (webp-inj-walk data nxt rend (fx+ cnt 1) st))
+                 ((webp-img-chunk? data pos)
+                  (match (webp-parse-simple-hdr data pos poff clen st)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok st2)
+                     (webp-inj-walk data nxt rend (fx+ cnt 1)
+                                    (make-webpinjst (webpinjst-has-vp8x st2) (webpinjst-vp8x-flags st2)
+                                                    (webpinjst-w-m1 st2) (webpinjst-h-m1 st2)
+                                                    (webpinjst-has-simple-dims st2) (webpinjst-simple-alpha st2)
+                                                    (cons (sub data pos nxt) (webpinjst-img-chunks st2))
+                                                    (webpinjst-unk-chunks st2))))))
+                 (t (webp-inj-walk data nxt rend (fx+ cnt 1)
+                                   (make-webpinjst (webpinjst-has-vp8x st) (webpinjst-vp8x-flags st)
+                                                   (webpinjst-w-m1 st) (webpinjst-h-m1 st)
+                                                   (webpinjst-has-simple-dims st) (webpinjst-simple-alpha st)
+                                                   (webpinjst-img-chunks st)
+                                                   (cons (sub data pos nxt) (webpinjst-unk-chunks st))))))))))))
+
+  ;; Builds a padded WebP RIFF chunk (4-byte FourCC + u32le length + payload + optional 0x00 pad).
+  (def- webp-make-chunk ((fcc str) (payload str)) -> str
+    (let ((plen (len payload)))
+      (if (fx= (fxand plen 1) 1)
+        (cat fcc (cat (enc-u32le plen) (cat payload (bytes-byte 0))))
+        (cat fcc (cat (enc-u32le plen) payload)))))
+
+  ;; Builds a 18-byte VP8X chunk from flags and (w-1, h-1).
+  (def- webp-make-vp8x ((flags i64) (wm1 i64) (hm1 i64)) -> str
+    (cat "VP8X"
+         (cat (enc-u32le 10)
+              (cat (bytes-byte flags)
+                   (cat (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0)))
+                        (cat (enc-u24le wm1) (enc-u24le hm1)))))))
+
+  ;; Injects metadata into a WebP RIFF byte stream, promoting simple VP8/VP8L to VP8X when needed.
+  (def- webp-inject-meta ((data str) (icc (? str)) (exif (? str)) (xmp (? str))
+                          (lim MetaLimits)) -> (res/Result str str)
+    (let ((n (len data))
+          (rsize (u32le-at data 4))
+          (wmem (fx+ (opt-len icc) (fx+ (opt-len exif) (opt-len xmp)))))
+      (cond
+        ((or (fx< rsize 4) (fx> rsize (fx- n 8))) (res/Err "meta: invalid WebP RIFF size"))
+        ((fx> wmem (metalimits-max-working-bytes lim)) (res/Err "meta: working memory budget exceeded"))
+        (t
+         (match (webp-inj-walk data 12 (fx+ 8 rsize) 0 (make-webpinjst nil 0 0 0 nil nil nil nil))
+           ((res/Err e) (res/Err e))
+           ((res/Ok st)
+             (let* ((imgs (reverse (webpinjst-img-chunks st)))
+                    (unks (reverse (webpinjst-unk-chunks st)))
+                    (has-meta (or (not (null icc)) (not (null exif)) (not (null xmp))))
+                    (need-vp8x (or (webpinjst-has-vp8x st) has-meta)))
+               (if (and need-vp8x (not (webpinjst-has-vp8x st)) (not (webpinjst-has-simple-dims st)))
+                 (res/Err "meta: cannot promote WebP without VP8/VP8L header")
+                 (let* ((tail1 (if (null xmp) nil (list (webp-make-chunk "XMP " xmp))))
+                        (tail2 (if (null exif) tail1 (cons (webp-make-chunk "EXIF" exif) tail1)))
+                        (mid (append imgs (append unks tail2)))
+                        (body
+                          (if (not need-vp8x)
+                            mid
+                            (let* ((base-f
+                                     (cond
+                                       ((webpinjst-has-vp8x st)
+                                        (fxand (webpinjst-vp8x-flags st) 18))
+                                       ((webpinjst-simple-alpha st) 16)
+                                       (t 0)))
+                                   (f1 (if (null icc) base-f (fxor base-f 32)))
+                                   (f2 (if (null exif) f1 (fxor f1 8)))
+                                   (f3 (if (null xmp) f2 (fxor f2 4)))
+                                   (vp8x (webp-make-vp8x f3 (webpinjst-w-m1 st) (webpinjst-h-m1 st)))
+                                   (with-icc (if (null icc) mid (cons (webp-make-chunk "ICCP" icc) mid))))
+                              (cons vp8x with-icc))))
+                        (body-len (list-str-len body 0))
+                        (riff-hdr (cat "RIFF" (cat (enc-u32le (fx+ 4 body-len)) "WEBP"))))
+                   (join-checked (cons riff-hdr body) lim))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public unified entrypoints
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extracts ICC, EXIF (raw TIFF), and NUL-free UTF-8 XMP metadata from JPEG, PNG, or WebP bytes.
+  (def media-extract-meta ((data str) (lim MetaLimits)) -> (res/Result MediaMeta str)
+    (let ((n (len data)))
+      (cond
+        ((not (limits-ok? lim)) (res/Err "meta: invalid MetaLimits"))
+        ((or (fx> n (metalimits-max-input-bytes lim)) (fx> n 67108864))
+         (res/Err "meta: input exceeds max-input-bytes"))
+        ((fx> (fx* 2 n) (metalimits-max-work lim))
+         (res/Err "meta: work budget exceeded"))
+        (t (let ((rw (fx- (metalimits-max-work lim) (fx* 2 n))))
+             (cond
+               ((and (fx>= n 2) (fx= (byte data 0) 255) (fx= (byte data 1) 216))
+                (jpeg-extract-meta data lim rw))
+               ((and (fx>= n 8) (string-eq-at data 0 (png-sig)))
+                (png-extract-meta data lim rw))
+               ((and (fx>= n 12) (string-eq-at data 0 "RIFF") (string-eq-at data 8 "WEBP"))
+                (webp-extract-meta data lim rw))
+               (t (res/Err "meta: unsupported image format"))))))))
+
+  ;; Injects ICC, EXIF (subject to orient-policy), and NUL-free UTF-8 XMP losslessly into JPEG, PNG, or WebP.
+  (def media-inject-meta ((encoded str) (meta MediaMeta) (orient-policy sym)
+                          (lim MetaLimits)) -> (res/Result str str)
+    (let* ((n (len encoded))
+           (eff-icc (mediameta-icc meta))
+           (raw-exif (mediameta-exif meta))
+           (eff-xmp (mediameta-xmp meta))
+           (icc-len (opt-len eff-icc))
+           (raw-exif-len (if (eq orient-policy 'strip-exif) 0 (opt-len raw-exif)))
+           (xmp-len (opt-len eff-xmp))
+           (base-work (fx+ (fx* 2 n) (fx+ icc-len (fx+ raw-exif-len xmp-len)))))
+      (cond
+        ((not (limits-ok? lim)) (res/Err "meta: invalid MetaLimits"))
+        ((or (fx> n (metalimits-max-input-bytes lim)) (fx> n 67108864))
+         (res/Err "meta: input exceeds max-input-bytes"))
+        ((and (not (null eff-icc))
+              (not (geom/meta-chunk-len-ok? icc-len (metalimits-max-icc-bytes lim))))
+         (res/Err "meta: ICC exceeds max-icc-bytes"))
+        ((and (not (eq orient-policy 'strip-exif)) (not (null raw-exif))
+              (not (geom/meta-chunk-len-ok? raw-exif-len (metalimits-max-exif-bytes lim))))
+         (res/Err "meta: EXIF exceeds max-exif-bytes"))
+        ((and (not (null eff-xmp))
+              (not (geom/meta-chunk-len-ok? xmp-len (metalimits-max-xmp-bytes lim))))
+         (res/Err "meta: XMP exceeds max-xmp-bytes"))
+        ((fx> base-work (metalimits-max-work lim))
+         (res/Err "meta: work budget exceeded"))
+        ((and (not (null eff-xmp)) (not (valid-xmp-utf8? eff-xmp)))
+         (res/Err "meta: invalid XMP UTF-8"))
+        (t (match (apply-orient-policy raw-exif orient-policy)
+             ((res/Err e) (res/Err e))
+             ((res/Ok eff-exif)
+              (let ((rw (fx- (metalimits-max-work lim) base-work)))
+                (cond
+                  ((and (fx>= n 2) (fx= (byte encoded 0) 255) (fx= (byte encoded 1) 216))
+                   (jpeg-inject-meta encoded eff-icc eff-exif eff-xmp lim))
+                  ((and (fx>= n 8) (string-eq-at encoded 0 (png-sig)))
+                   (png-inject-meta encoded eff-icc eff-exif eff-xmp lim rw))
+                  ((and (fx>= n 12) (string-eq-at encoded 0 "RIFF") (string-eq-at encoded 8 "WEBP"))
+                   (webp-inject-meta encoded eff-icc eff-exif eff-xmp lim))
+                  (t (res/Err "meta: unsupported image format")))))))))))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 45 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 46 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -204,6 +204,31 @@ def xav_a64_csp_pos_cases() -> list[Any]:
             "a64-csp-pos-trap-user-far-scrub",
             None,
             xav_a64_csp_t_dump("xfn_csp3f", 5, xav_a64_csp_subst(xav_a64_csp_f_trapu("xfn_csp3f"), [sym("stur-x"), 16, 29, -40], [[sym("sub-i"), 17, 29, 40], [sym("str-x"), 16, 17, 0]]))
+        ],
+        [
+            "a64-pos-x27-dyn-bounded-aligned",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_dyn_ok", 0, [
+                [sym("lbl"), "xfn_x27_dyn_ok"],
+                [sym("movz"), 16, 8192, 1],
+                [sym("cmp-r"), 0, 16],
+                [sym("bcond"), "hi", ".Lslow"],
+                [sym("cmp-i"), 0, 0],
+                [sym("bcond"), "gt", ".Lnz"],
+                [sym("movz"), 0, 8, 0],
+                [sym("lbl"), ".Lnz"],
+                [sym("add-i"), 0, 0, 7],
+                [sym("and-bm"), 0, 0, 61, 60],
+                [sym("add-r"), 16, 27, 0],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Lslow"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Lslow"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ])
         ],
         ["a64-csp-pos-div-trap", None, xav_a64_csp_t_dump("xfn_csp4", 0, xav_a64_csp_f_div("xfn_csp4"))],
         [
@@ -452,6 +477,730 @@ def xav_a64_neg_l2_cases() -> list[Any]:
                 [sym("ret")]
             ]),
             "xfn_a64l1_1@6: unaligned or unchecked batch bump on x27 after rt_alloc"
+        ],
+        [
+            "a64-neg-x27-unbounded-add-r",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n1", 0, [
+                [sym("lbl"), "xfn_x27_n1"],
+                [sym("add-r"), 16, 27, 0],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Lslow"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Lslow"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_n1@4: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-neg-const-add-r",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n2", 0, [
+                [sym("lbl"), "xfn_x27_n2"],
+                [sym("movn"), 1, 7, 0],
+                [sym("add-r"), 16, 27, 1],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Lslow"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Lslow"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_n2@5: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-unaligned-add-i",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n3", 0, [
+                [sym("lbl"), "xfn_x27_n3"],
+                [sym("add-i"), 16, 27, 3],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Lslow"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Lslow"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_n3@4: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-bounded-unaligned-add-r",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n4", 0, [
+                [sym("lbl"), "xfn_x27_n4"],
+                [sym("movz"), 16, 8192, 1],
+                [sym("cmp-r"), 0, 16],
+                [sym("bcond"), "hi", ".Lslow"],
+                [sym("add-r"), 16, 27, 0],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Lslow"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Lslow"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_n4@7: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-stale-hp-pre-across-call",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n6", 0, [
+                [sym("lbl"), "xfn_x27_n6"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("stp-off"), 19, 20, 31, 0],
+                [sym("add-i"), 19, 27, 16],
+                [sym("movz"), 0, 16, 0],
+                [sym("bl"), "rt_alloc"],
+                [sym("cmp-r"), 19, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 19],
+                [sym("lbl"), ".Ls"],
+                [sym("ldp-off"), 19, 20, 31, 0],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("movz"), 0, 7, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_n6@10: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-stale-dyn-hp-pre-across-call",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n7", 0, [
+                [sym("lbl"), "xfn_x27_n7"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("stp-off"), 19, 20, 31, 0],
+                [sym("movz"), 16, 64, 0],
+                [sym("cmp-r"), 0, 16],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("and-bm"), 0, 0, 61, 60],
+                [sym("add-r"), 19, 27, 0],
+                [sym("movz"), 0, 16, 0],
+                [sym("bl"), "rt_alloc"],
+                [sym("cmp-r"), 19, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 19],
+                [sym("lbl"), ".Ls"],
+                [sym("ldp-off"), 19, 20, 31, 0],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("movz"), 0, 7, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_n7@14: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-stale-hp-cand-across-call",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n8", 0, [
+                [sym("lbl"), "xfn_x27_n8"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("stp-off"), 19, 20, 31, 0],
+                [sym("add-i"), 19, 27, 16],
+                [sym("cmp-r"), 19, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("movz"), 0, 16, 0],
+                [sym("bl"), "rt_alloc"],
+                [sym("mov-rr"), 27, 19],
+                [sym("lbl"), ".Ls"],
+                [sym("ldp-off"), 19, 20, 31, 0],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("movz"), 0, 7, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_n8@10: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-aligned-unbounded-add-r",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_n5", 0, [
+                [sym("lbl"), "xfn_x27_n5"],
+                [sym("and-bm"), 0, 0, 61, 60],
+                [sym("add-r"), 16, 27, 0],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Lslow"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Lslow"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_n5@5: corrupted heap pointer x27"
+        ],
+        [
+            "t2-neg-a64-raw-mv-stur-tc216",
+            None,
+            [
+                sym("xa-air-a64-mir-dump-v2"),
+                "a64-t2",
+                None,
+                [
+                    sym("air-module"),
+                    "m",
+                    [
+                        sym("func"),
+                        "f_rmv",
+                        [[sym("x"), sym("val")], [sym("y"), sym("val")]],
+                        sym("->"),
+                        [sym("val"), sym("val")],
+                        [sym("attrs"), [sym("conv"), sym("raw-mv")]],
+                        [
+                            sym("block"),
+                            sym("entry"),
+                            [[sym("x"), sym("val")], [sym("y"), sym("val")]],
+                            [sym("ret"), sym("x"), sym("y")]
+                        ]
+                    ]
+                ],
+                [
+                    [
+                        "xfn_f_rmv",
+                        0,
+                        16,
+                        None,
+                        [[sym("lbl"), "xfn_f_rmv"], [sym("stur-x"), 31, 28, 216], [sym("ret")]],
+                        None,
+                        [
+                            sym("ev"),
+                            1,
+                            [
+                                sym("csp-v1"),
+                                0,
+                                -1,
+                                [sym("imap"), [sym("fn"), "f_rmv"], [0, 0, sym("main"), 1, 3]],
+                                [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"], ["y", [[sym("main"), -2, 0]], "x1"]],
+                                [sym("use")],
+                                [sym("calls")]
+                            ],
+                            [sym("air-fn"), "f_rmv"],
+                            [
+                                sym("tier2-v1"),
+                                [
+                                    sym("sig"),
+                                    [sym("params"), sym("val"), sym("val")],
+                                    [sym("rets"), sym("val"), sym("val")],
+                                    [sym("raw-mv")]
+                                ],
+                                [sym("layout"), [0, sym("val"), sym("gpr"), 0], [1, sym("val"), sym("gpr"), 1]],
+                                0,
+                                0,
+                                [sym("entry-copy"), 0, 0],
+                                [sym("calls")]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            "xfn_f_rmv@1: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)"
+        ]
+    ]
+
+# Pin fixtures for AArch64 x27 bump bounds/alignment/merge, raw-mv TC with call, and non-x28 TC copy stores.
+# local
+def xav_a64_neg_x27_pin_cases() -> list[Any]:
+    return [
+        [
+            "a64-neg-x27-cmp-r-signed-gt",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_c04", 0, [
+                [sym("lbl"), "xfn_x27_c04"],
+                [sym("movz"), 16, 64, 0],
+                [sym("cmp-r"), 0, 16],
+                [sym("bcond"), "gt", ".Ls"],
+                [sym("and-bm"), 0, 0, 61, 60],
+                [sym("add-r"), 16, 27, 0],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Ls"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_c04@8: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-cmp-r-1g-hi",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h02", 0, [
+                [sym("lbl"), "xfn_x27_h02"],
+                [sym("movz"), 16, 16384, 1],
+                [sym("cmp-r"), 0, 16],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("and-bm"), 0, 0, 61, 60],
+                [sym("add-r"), 16, 27, 0],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Ls"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_h02@8: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-cmp-r-flag-collision",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_c02", 0, [
+                [sym("lbl"), "xfn_x27_c02"],
+                [sym("movz"), 16, 4, 0],
+                [sym("movk"), 16, 32768, 1],
+                [sym("cmp-r"), 0, 16],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("and-bm"), 0, 0, 61, 60],
+                [sym("add-r"), 16, 27, 0],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Ls"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_c02@9: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-const-unaligned-add-r",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h04", 0, [
+                [sym("lbl"), "xfn_x27_h04"],
+                [sym("movz"), 1, 12, 0],
+                [sym("add-r"), 16, 27, 1],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Ls"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_h04@5: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-chain-unaligned-step",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h10", 0, [
+                [sym("lbl"), "xfn_x27_h10"],
+                [sym("add-i"), 16, 27, 8],
+                [sym("add-i"), 17, 16, 7],
+                [sym("cmp-r"), 17, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 17],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Ls"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_h10@5: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-aligned-plus-add-i4",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h12", 0, [
+                [sym("lbl"), "xfn_x27_h12"],
+                [sym("movz"), 16, 64, 0],
+                [sym("and-bm"), 0, 0, 61, 60],
+                [sym("add-i"), 0, 0, 4],
+                [sym("cmp-r"), 0, 16],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("add-r"), 16, 27, 0],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Ls"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_h12@9: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-ubfm-lsl2",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h14", 0, [
+                [sym("lbl"), "xfn_x27_h14"],
+                [sym("movz"), 16, 64, 0],
+                [sym("cmp-r"), 0, 16],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("ubfm"), 0, 0, 62, 61],
+                [sym("add-r"), 16, 27, 0],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Ls"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_h14@8: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-movrr-unaligned",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h15", 0, [
+                [sym("lbl"), "xfn_x27_h15"],
+                [sym("add-i"), 17, 27, 8],
+                [sym("mov-rr"), 1, 0],
+                [sym("movz"), 16, 64, 0],
+                [sym("cmp-r"), 1, 16],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("add-r"), 16, 27, 1],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Ls"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_h15@9: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-andbm-lowmask",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h16", 0, [
+                [sym("lbl"), "xfn_x27_h16"],
+                [sym("add-i"), 17, 27, 8],
+                [sym("and-bm"), 0, 0, 0, 5],
+                [sym("add-r"), 16, 27, 0],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Ls"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_h16@6: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-aligned-then-ldrb",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h17", 0, [
+                [sym("lbl"), "xfn_x27_h17"],
+                [sym("add-i"), 17, 27, 8],
+                [sym("and-bm"), 0, 0, 61, 60],
+                [sym("ldr-b"), 0, 1, 0],
+                [sym("add-r"), 16, 27, 0],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Ls"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_h17@7: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-merge-nonempty-align",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h18", 0, [
+                [sym("lbl"), "xfn_x27_h18"],
+                [sym("add-i"), 17, 27, 8],
+                [sym("and-bm"), 1, 1, 61, 60],
+                [sym("movz"), 16, 64, 0],
+                [sym("cmp-r"), 0, 16],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("cbz"), 2, ".Lj"],
+                [sym("and-bm"), 0, 0, 61, 60],
+                [sym("lbl"), ".Lj"],
+                [sym("add-r"), 16, 27, 0],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Ls"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_h18@12: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-merge-left-delta",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h19", 0, [
+                [sym("lbl"), "xfn_x27_h19"],
+                [sym("cbz"), 2, ".La"],
+                [sym("add-i"), 16, 27, 8],
+                [sym("b"), ".Lj"],
+                [sym("lbl"), ".La"],
+                [sym("add-i"), 17, 27, 8],
+                [sym("sub-i"), 16, 27, 64],
+                [sym("lbl"), ".Lj"],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Ls"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_h19@10: corrupted heap pointer x27"
+        ],
+        [
+            "a64-neg-x27-merge-right-delta",
+            None,
+            xav_a64_csp_t_dump("xfn_x27_h19b", 0, [
+                [sym("lbl"), "xfn_x27_h19b"],
+                [sym("cbz"), 2, ".La"],
+                [sym("add-i"), 17, 27, 8],
+                [sym("sub-i"), 16, 27, 64],
+                [sym("b"), ".Lj"],
+                [sym("lbl"), ".La"],
+                [sym("add-i"), 16, 27, 8],
+                [sym("lbl"), ".Lj"],
+                [sym("cmp-r"), 16, 26],
+                [sym("bcond"), "hi", ".Ls"],
+                [sym("mov-rr"), 27, 16],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")],
+                [sym("lbl"), ".Ls"],
+                [sym("movz"), 0, 0, 0],
+                [sym("ret")]
+            ]),
+            "xfn_x27_h19b@10: corrupted heap pointer x27"
+        ],
+        [
+            "t2-neg-a64-raw-mv-xzr216-with-call",
+            None,
+            [
+                sym("xa-air-a64-mir-dump-v2"),
+                "a64-t2",
+                None,
+                [
+                    sym("air-module"),
+                    "m",
+                    [
+                        sym("func"),
+                        "f_rmv2",
+                        [[sym("x"), sym("val")], [sym("y"), sym("val")]],
+                        sym("->"),
+                        [sym("val"), sym("val")],
+                        [sym("attrs"), [sym("conv"), sym("raw-mv")]],
+                        [
+                            sym("block"),
+                            sym("entry"),
+                            [[sym("x"), sym("val")], [sym("y"), sym("val")]],
+                            [sym("ret"), sym("x"), sym("y")]
+                        ]
+                    ]
+                ],
+                [
+                    [
+                        "xfn_f_rmv2",
+                        0,
+                        16,
+                        None,
+                        [
+                            [sym("lbl"), "xfn_f_rmv2"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("sub-i"), 31, 31, 16],
+                            [sym("stur-x"), 31, 28, 216],
+                            [sym("movz"), 0, 16, 0],
+                            [sym("bl"), "rt_alloc"],
+                            [sym("movz"), 0, 7, 0],
+                            [sym("movz"), 1, 7, 0],
+                            [sym("add-i"), 31, 31, 16],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ],
+                        None,
+                        [
+                            sym("ev"),
+                            1,
+                            [
+                                sym("csp-v1"),
+                                0,
+                                -1,
+                                [sym("imap"), [sym("fn"), "f_rmv2"], [0, 0, sym("main"), 1, 12]],
+                                [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"], ["y", [[sym("main"), -2, 0]], "x1"]],
+                                [sym("use")],
+                                [sym("calls"), [6, [sym("rt"), sym("alloc")], 1]]
+                            ],
+                            [sym("air-fn"), "f_rmv2"],
+                            [
+                                sym("tier2-v1"),
+                                [
+                                    sym("sig"),
+                                    [sym("params"), sym("val"), sym("val")],
+                                    [sym("rets"), sym("val"), sym("val")],
+                                    [sym("raw-mv")]
+                                ],
+                                [sym("layout"), [0, sym("val"), sym("gpr"), 0], [1, sym("val"), sym("gpr"), 1]],
+                                0,
+                                0,
+                                [sym("entry-copy"), 0, 0],
+                                [sym("calls")]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            "xfn_f_rmv2@4: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)"
+        ],
+        [
+            "t2-neg-a64-raw-mv-tc232-copy",
+            None,
+            [
+                sym("xa-air-a64-mir-dump-v2"),
+                "a64-t2",
+                None,
+                [
+                    sym("air-module"),
+                    "m",
+                    [
+                        sym("func"),
+                        "f_rmv3",
+                        [[sym("x"), sym("val")], [sym("y"), sym("val")]],
+                        sym("->"),
+                        [sym("val"), sym("val")],
+                        [sym("attrs"), [sym("conv"), sym("raw-mv")]],
+                        [
+                            sym("block"),
+                            sym("entry"),
+                            [[sym("x"), sym("val")], [sym("y"), sym("val")]],
+                            [sym("ret"), sym("x"), sym("y")]
+                        ]
+                    ]
+                ],
+                [
+                    [
+                        "xfn_f_rmv3",
+                        0,
+                        16,
+                        None,
+                        [[sym("lbl"), "xfn_f_rmv3"], [sym("add-i"), 5, 28, 232], [sym("stur-x"), 31, 5, 0], [sym("ret")]],
+                        None,
+                        [
+                            sym("ev"),
+                            1,
+                            [
+                                sym("csp-v1"),
+                                0,
+                                -1,
+                                [sym("imap"), [sym("fn"), "f_rmv3"], [0, 0, sym("main"), 1, 4]],
+                                [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"], ["y", [[sym("main"), -2, 0]], "x1"]],
+                                [sym("use")],
+                                [sym("calls")]
+                            ],
+                            [sym("air-fn"), "f_rmv3"],
+                            [
+                                sym("tier2-v1"),
+                                [
+                                    sym("sig"),
+                                    [sym("params"), sym("val"), sym("val")],
+                                    [sym("rets"), sym("val"), sym("val")],
+                                    [sym("raw-mv")]
+                                ],
+                                [sym("layout"), [0, sym("val"), sym("gpr"), 0], [1, sym("val"), sym("gpr"), 1]],
+                                0,
+                                0,
+                                [sym("entry-copy"), 0, 0],
+                                [sym("calls")]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            "xfn_f_rmv3@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 232]"
+        ],
+        [
+            "t2-neg-a64-raw-mv-tc240-strx-copy",
+            None,
+            [
+                sym("xa-air-a64-mir-dump-v2"),
+                "a64-t2",
+                None,
+                [
+                    sym("air-module"),
+                    "m",
+                    [
+                        sym("func"),
+                        "f_rmv4",
+                        [[sym("x"), sym("val")], [sym("y"), sym("val")]],
+                        sym("->"),
+                        [sym("val"), sym("val")],
+                        [sym("attrs"), [sym("conv"), sym("raw-mv")]],
+                        [
+                            sym("block"),
+                            sym("entry"),
+                            [[sym("x"), sym("val")], [sym("y"), sym("val")]],
+                            [sym("ret"), sym("x"), sym("y")]
+                        ]
+                    ]
+                ],
+                [
+                    [
+                        "xfn_f_rmv4",
+                        0,
+                        16,
+                        None,
+                        [[sym("lbl"), "xfn_f_rmv4"], [sym("add-i"), 5, 28, 8], [sym("str-x"), 0, 5, 240], [sym("ret")]],
+                        None,
+                        [
+                            sym("ev"),
+                            1,
+                            [
+                                sym("csp-v1"),
+                                0,
+                                -1,
+                                [sym("imap"), [sym("fn"), "f_rmv4"], [0, 0, sym("main"), 1, 4]],
+                                [sym("def"), ["x", [[sym("main"), -2, 0]], "x0"], ["y", [[sym("main"), -2, 0]], "x1"]],
+                                [sym("use")],
+                                [sym("calls")]
+                            ],
+                            [sym("air-fn"), "f_rmv4"],
+                            [
+                                sym("tier2-v1"),
+                                [
+                                    sym("sig"),
+                                    [sym("params"), sym("val"), sym("val")],
+                                    [sym("rets"), sym("val"), sym("val")],
+                                    [sym("raw-mv")]
+                                ],
+                                [sym("layout"), [0, sym("val"), sym("gpr"), 0], [1, sym("val"), sym("gpr"), 1]],
+                                0,
+                                0,
+                                [sym("entry-copy"), 0, 0],
+                                [sym("calls")]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            "xfn_f_rmv4@2: raw-mv function must not write TC mv-count/mv-marker/mv-roots through non-x28 TC copy [x28 + 248]"
         ]
     ]
 
@@ -460,7 +1209,10 @@ def xav_a64_neg_l2_cases() -> list[Any]:
 def xav_a64_neg_csp_cases() -> list[Any]:
     return append(
         xav_a64_neg_csp_cases_a(),
-        append(xav_a64_neg_csp_cases_b(), append(xav_a64_neg_csp_cases_c(), xav_a64_neg_l2_cases()))
+        append(
+            xav_a64_neg_csp_cases_b(),
+            append(xav_a64_neg_csp_cases_c(), append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))
+        )
     )
 
 # `xs` without its first `k` elements.

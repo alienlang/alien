@@ -743,12 +743,12 @@
       "    for(int m=0;m<=12;m++) err |= exec_f32_trap_child(argv[0],dir,m);"
       "    for(int m=0;m<=10;m++) err |= exec_zdb_trap_child(argv[0],dir,4,m);"
       "    for(int m=0;m<=7;m++) if(m!=4) err |= exec_zdb_trap_child(argv[0],dir,1,m);"
-      "    for(int m=0;m<=10;m++) err |= exec_dw_trap_child(argv[0],dir,m);"
-      "    for(int m=0;m<=5;m++) err |= exec_dw_red_trap_child(argv[0],dir,m);"
-      "    for(int m=0;m<=7;m++) err |= exec_dw4_trap_child(argv[0],dir,m);"
-      "    for(int m=0;m<=4;m++) err |= exec_dw_red4_trap_child(argv[0],dir,m);"
+      "    for(int m=0;m<=12;m++) err |= exec_dw_trap_child(argv[0],dir,m);"
+      "    for(int m=0;m<=7;m++) err |= exec_dw_red_trap_child(argv[0],dir,m);"
+      "    for(int m=0;m<=9;m++) err |= exec_dw4_trap_child(argv[0],dir,m);"
+      "    for(int m=0;m<=6;m++) err |= exec_dw_red4_trap_child(argv[0],dir,m);"
       "  }"
-      "  if(!err) printf(\"[OK] c_driver (fwd + bwd_dx_prep + bwd_dw/dw4 + zero_db + f32_fwd parity + guard bands + fallback + %s)\\n\", san?\"sanitize\":\"81x 719 traps + 12x OK controls\");"
+      "  if(!err) printf(\"[OK] c_driver (fwd + bwd_dx_prep + bwd_dw/dw4 + zero_db + f32_fwd parity + guard bands + fallback + %s)\\n\", san?\"sanitize\":\"89x 719 traps + 12x OK controls\");"
       "  return err;"
       "}")
     "\n"))
@@ -813,6 +813,7 @@
       "  p_cuMemAlloc(&dc,lc*2+16); p_cuMemAlloc(&dws,lws*4+16);"
       "  if(mode==1) bx=64; if(mode==2) sm=49152; if(mode==3) M=0; if(mode==4) lws=100; if(mode==5) dc=da;"
       "  if(mode==6) gx=3; if(mode==7) S=17; if(mode==8) da+=1; if(mode==9) dws=da; if(mode==10){ K=16777216; la=(uint64_t)K*M; lb=(uint64_t)K*N; }"
+      "  if(mode==11) da=0; if(mode==12) dws=0;"
       "  void *a[]={&da,&la,&db,&lb,&dc,&lc,&dws,&lws,&M,&N,&K};"
       "  CUresult r=p_cuLaunchKernel(fn,gx,S,1,bx,1,1,sm,0,a,0); if(r==0) r=p_cuCtxSynchronize();"
       "  return (mode==0)?(r==0?0:1):(r==719?0:1);"
@@ -876,7 +877,7 @@
       "  if(load_fn(dir,\"alien_dcn_tc_wide_bwd_dw_red_bf16\",&mod,&fn)) return 2;"
       "  uint32_t M=128,N=128,S=2,gx=16; uint64_t lws=32768, lc=16384;"
       "  CUdeviceptr dws,dc; p_cuMemAlloc(&dws,lws*4+16); p_cuMemAlloc(&dc,lc*2+16);"
-      "  if(mode==1) gx=8; if(mode==2) lws=100; if(mode==3) S=0; if(mode==4) S=17; if(mode==5) dc=dws;"
+      "  if(mode==1) gx=8; if(mode==2) lws=100; if(mode==3) S=0; if(mode==4) S=17; if(mode==5) dc=dws; if(mode==6) dws=0; if(mode==7) dc=0;"
       "  void *a[]={&dws,&lws,&dc,&lc,&M,&N,&S};"
       "  CUresult r=p_cuLaunchKernel(fn,gx,1,1,128,1,1,0,0,a,0); if(r==0) r=p_cuCtxSynchronize();"
       "  return (mode==0)?(r==0?0:1):(r==719?0:1);"
@@ -906,7 +907,7 @@
       "  for(int i=0;i<4;i++){ p_cuMemAlloc(&da[i],la[i]*2+16); p_cuMemAlloc(&db[i],lb[i]*2+16);"
       "    p_cuMemAlloc(&dc[i],lc[i]*2+16); p_cuMemAlloc(&dws[i],lws[i]*4+16); }"
       "  if(mode==1) gz=3; if(mode==2) lc[3]=100; if(mode==3) dws[2]+=4;"
-      "  if(mode==4) dc[1]=dc[0]; if(mode==5) dws[2]=dws[0]; if(mode==6) dc[3]=da[0]+64; if(mode==7) dc[2]=dws[0]+64;"
+      "  if(mode==4) dc[1]=dc[0]; if(mode==5) dws[2]=dws[0]; if(mode==6) dc[3]=da[0]+64; if(mode==7) dc[2]=dws[0]+64; if(mode==8) da[3]=0; if(mode==9) dws[3]=0;"
       "  void *a[]={&da[0],&la[0],&da[1],&la[1],&da[2],&la[2],&da[3],&la[3],"
       "             &db[0],&lb[0],&db[1],&lb[1],&db[2],&lb[2],&db[3],&lb[3],"
       "             &dc[0],&lc[0],&dc[1],&lc[1],&dc[2],&lc[2],&dc[3],&lc[3],"
@@ -929,7 +930,7 @@
       "  uint64_t lws[4]={32768,32768,32768,32768}, lc[4]={16384,16384,16384,16384};"
       "  CUdeviceptr dws[4], dc[4];"
       "  for(int i=0;i<4;i++){ p_cuMemAlloc(&dws[i],lws[i]*4+16); p_cuMemAlloc(&dc[i],lc[i]*2+16); }"
-      "  if(mode==1) gy=3; if(mode==2) lws[3]=100; if(mode==3) dc[2]=dc[0]; if(mode==4) dc[3]=dws[0]+64;"
+      "  if(mode==1) gy=3; if(mode==2) lws[3]=100; if(mode==3) dc[2]=dc[0]; if(mode==4) dc[3]=dws[0]+64; if(mode==5) dc[3]=0; if(mode==6) dws[3]=0;"
       "  void *a[]={&dws[0],&lws[0],&dws[1],&lws[1],&dws[2],&lws[2],&dws[3],&lws[3],"
       "             &dc[0],&lc[0],&dc[1],&lc[1],&dc[2],&lc[2],&dc[3],&lc[3],&M,&N,&S};"
       "  CUresult r=p_cuLaunchKernel(fn,gx,gy,1,128,1,1,0,0,a,0); if(r==0) r=p_cuCtxSynchronize();"
@@ -1359,12 +1360,20 @@
 (def- g-unbrack ((tok str)) -> str
   (let ((t0 (s/trim tok))) (sub t0 1 (fx- (len t0) 1))))
 
-;; Evaluates one guard-prologue PTX instruction, returning ('trap), ('done . p15), or ('cont . (regs . preds)).
+;; Skips forward in PTX lines until matching "lbl:" label line (for forward guard branches).
+(def- g-skip-to-label ((ls (list str)) (lbl str)) -> (list str)
+  (let ((want (cat lbl ":")))
+    (cond
+      ((null ls) nil)
+      ((equal (s/trim (car ls)) want) (cdr ls))
+      (t (g-skip-to-label (cdr ls) lbl)))))
+
+;; Evaluates one guard-prologue PTX instruction, returning ('trap), ('done . scalar?), ('bra . lbl), or ('cont . (regs . preds)).
 (def- g-step ((line str) (params (map str i64)) (regs (map str i64)) (preds (map str bool))) -> any
   (let* ((tr (s/trim line))
          (st (if (s/ends-with tr ";") (sub tr 0 (fx- (len tr) 1)) tr)))
     (cond
-      ((or (equal st "") (s/starts-with st "//") (s/starts-with st ".") (equal st "{") (equal st "}"))
+      ((or (equal st "") (s/starts-with st "//") (s/starts-with st ".") (s/ends-with st ":") (equal st "{") (equal st "}"))
        (cons 'cont (cons regs preds)))
       ((s/starts-with st "@")
        (let* ((sp (string-find st " " 0))
@@ -1375,24 +1384,31 @@
               (taken (and (has preds pnm) (get preds pnm))))
          (cond
            ((equal act "trap") (if taken (list 'trap) (cons 'cont (cons regs preds))))
-           ((or (s/starts-with act "bra L_tc_scalar") (s/starts-with act "bra L_z_sc")) (cons 'done taken))
+           ((or (s/starts-with act "bra L_tc_scalar") (s/starts-with act "bra L_z_sc") (s/starts-with act "bra L_dw_scalar"))
+            (cons 'done taken))
+           ((s/starts-with act "bra ")
+            (if taken (cons 'bra (s/trim (sub act 4 (len act)))) (cons 'cont (cons regs preds))))
            (t (cons 'cont (cons regs preds))))))
       (t
        (let* ((sp (string-find st " " 0))
               (op (if (fx< sp 0) st (sub st 0 sp)))
               (ops (if (fx< sp 0) nil (g-ops (sub st (fx+ sp 1) (len st))))))
          (cond
+           ((equal op "bra") (cons 'bra (at ops 0)))
+           ((equal op "ld.global.ca.v4.f32") (cons 'done (and (has preds "%p9") (get preds "%p9"))))
            ((or (equal op "ld.param.u32") (equal op "ld.param.u64"))
             (cons 'cont (cons (put regs (at ops 0) (get params (g-unbrack (at ops 1)))) preds)))
            ((or (equal op "mov.u32") (equal op "cvt.u64.u32"))
             (cons 'cont (cons (put regs (at ops 0) (g-val regs (at ops 1))) preds)))
+           ((equal op "mov.pred")
+            (cons 'cont (cons regs (put preds (at ops 0) (and (has preds (at ops 1)) (get preds (at ops 1)))))))
            ((or (equal op "add.u32") (equal op "add.u64"))
             (cons 'cont (cons (put regs (at ops 0) (fx+ (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
            ((equal op "shr.u32")
             (cons 'cont (cons (put regs (at ops 0) (fxshr (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
            ((or (equal op "shl.b32") (equal op "shl.b64"))
             (cons 'cont (cons (put regs (at ops 0) (fxshl (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
-           ((equal op "mul.wide.u32")
+           ((or (equal op "mul.wide.u32") (equal op "mul.lo.u64"))
             (cons 'cont (cons (put regs (at ops 0) (fx* (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
            ((or (equal op "and.b32") (equal op "and.b64"))
             (cons 'cont (cons (put regs (at ops 0) (fxand (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
@@ -1400,6 +1416,8 @@
             (cons 'cont (cons (put regs (at ops 0) (fxor (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
            ((equal op "or.pred")
             (cons 'cont (cons regs (put preds (at ops 0) (or (get preds (at ops 1)) (get preds (at ops 2)))))))
+           ((equal op "and.pred")
+            (cons 'cont (cons regs (put preds (at ops 0) (and (get preds (at ops 1)) (get preds (at ops 2)))))))
            ((or (equal op "setp.eq.u32") (equal op "setp.eq.u64"))
             (cons 'cont (cons regs (put preds (at ops 0) (fx= (g-val regs (at ops 1)) (g-val regs (at ops 2)))))))
            ((or (equal op "setp.ne.u32") (equal op "setp.ne.u64"))
@@ -1408,15 +1426,18 @@
             (cons 'cont (cons regs (put preds (at ops 0) (fx> (g-val regs (at ops 1)) (g-val regs (at ops 2)))))))
            ((or (equal op "setp.lt.u32") (equal op "setp.lt.u64"))
             (cons 'cont (cons regs (put preds (at ops 0) (fx< (g-val regs (at ops 1)) (g-val regs (at ops 2)))))))
+           ((or (equal op "setp.le.u32") (equal op "setp.le.u64"))
+            (cons 'cont (cons regs (put preds (at ops 0) (fx<= (g-val regs (at ops 1)) (g-val regs (at ops 2)))))))
            (t (cons 'cont (cons regs preds)))))))))
 
-;; Recursively steps guard-prologue PTX lines until trap or @%p15 bra L_tc_scalar.
+;; Recursively steps guard-prologue PTX lines until trap or scalar/vec branch.
 (def- eval-guards-go ((ls (list str)) (params (map str i64)) (rg (map str i64)) (pr (map str bool))) -> sym
   (if (null ls) 'err
     (let ((r (g-step (car ls) params rg pr)))
       (cond
         ((eq (car r) 'trap) 'trap)
         ((eq (car r) 'done) (if (cdr r) 'scalar 'vec))
+        ((eq (car r) 'bra) (eval-guards-go (g-skip-to-label (cdr ls) (cdr r)) params rg pr))
         (t (eval-guards-go (cdr ls) params (car (cdr r)) (cdr (cdr r))))))))
 
 ;; Runs emitted wide-kernel guard PTX to trap or @%p15 bra L_tc_scalar; returns 'trap, 'vec, or 'scalar.
@@ -1526,14 +1547,81 @@
     (check-short-lens! z1-nm z1-ptx zp rp1 (list "p0_len"))
     t))
 
-;; Runs GPU-free guard-prologue PTX evaluation across all 27 wide+aux kernels (16 fwd/train + 8 bwd_dx_prep + 3 aux).
+;; Valid disjoint 1 MiB-spaced params for Split-K bwd_dw/dw4/dw_red/dw_red4 (M=128, N=128, K=256, S=2, tiles=2).
+(def- dw-guard-params () -> (map str i64)
+  (let* ((mb 1048576)
+         (p0 (put (put (put (put (map) "p_m" 128) "p_n" 128) "p_k" 256) "p_s" 2))
+         (p1 (put (put (put (put p0 "p_a" mb) "p_a_len" 32768) "p_b" (fx* 2 mb)) "p_b_len" 32768))
+         (p2 (put (put (put (put p1 "p_c" (fx* 3 mb)) "p_c_len" 16384) "p_ws" (fx* 4 mb)) "p_ws_len" 32768))
+         (p3 (put (put (put (put p2 "p_a0" mb) "p_a0_len" 32768) "p_a1" (fx* 2 mb)) "p_a1_len" 32768))
+         (p4 (put (put (put (put p3 "p_a2" (fx* 3 mb)) "p_a2_len" 32768) "p_a3" (fx* 4 mb)) "p_a3_len" 32768))
+         (p5 (put (put (put (put p4 "p_b0" (fx* 5 mb)) "p_b0_len" 32768) "p_b1" (fx* 6 mb)) "p_b1_len" 32768))
+         (p6 (put (put (put (put p5 "p_b2" (fx* 7 mb)) "p_b2_len" 32768) "p_b3" (fx* 8 mb)) "p_b3_len" 32768))
+         (p7 (put (put (put (put p6 "p_c0" (fx* 9 mb)) "p_c0_len" 16384) "p_c1" (fx* 10 mb)) "p_c1_len" 16384))
+         (p8 (put (put (put (put p7 "p_c2" (fx* 11 mb)) "p_c2_len" 16384) "p_c3" (fx* 12 mb)) "p_c3_len" 16384))
+         (p9 (put (put (put (put p8 "p_ws0" (fx* 13 mb)) "p_ws0_len" 32768) "p_ws1" (fx* 14 mb)) "p_ws1_len" 32768))
+         (p10 (put (put (put (put p9 "p_ws2" (fx* 15 mb)) "p_ws2_len" 32768) "p_ws3" (fx* 16 mb)) "p_ws3_len" 32768)))
+    p10))
+
+;; Verifies Split-K bwd_dw, bwd_dw4, bwd_dw_red, bwd_dw_red4 guards for one dtype (NULL, len, align, smem, S, aliasing, fallback).
+(def- verify-dw-guards-dt! ((dt sym)) -> bool
+  (let* ((bp (dw-guard-params))
+         (r-dw (put (put (put (base-guard-regs) "%nctaid.y" 2) "%dynamic_smem_size" 73728) "%ctaid.z" 0))
+         (r-dw4 (put (put r-dw "%nctaid.z" 4) "%ctaid.z" 2))
+         (r-red (put (base-guard-regs) "%nctaid.x" 16))
+         (r-red4 (put (put r-red "%nctaid.y" 4) "%ctaid.y" 2))
+         (nm1 (w/dcn-tc-wide-bwd-dw-name dt)) (p1 (w/dcn-tc-wide-bwd-dw-ptx dt))
+         (nm4 (w/dcn-tc-wide-bwd-dw4-name dt)) (p4 (w/dcn-tc-wide-bwd-dw4-ptx dt))
+         (nr1 (w/dcn-tc-wide-bwd-dw-red-name dt)) (pr1 (w/dcn-tc-wide-bwd-dw-red-ptx dt))
+         (nr4 (w/dcn-tc-wide-bwd-dw-red4-name dt)) (pr4 (w/dcn-tc-wide-bwd-dw-red4-ptx dt)))
+    ;; Single-layer bwd_dw
+    (check (cat nm1 ": valid -> vec") (eq (eval-wide-guards p1 bp r-dw) 'vec))
+    (check (cat nm1 ": +2B p_a -> scalar") (eq (eval-wide-guards p1 (put bp "p_a" 1048578) r-dw) 'scalar))
+    (check (cat nm1 ": smem<73728 -> trap") (eq (eval-wide-guards p1 bp (put r-dw "%dynamic_smem_size" 49152)) 'trap))
+    (check (cat nm1 ": S=0 -> trap") (eq (eval-wide-guards p1 bp (put r-dw "%nctaid.y" 0)) 'trap))
+    (check (cat nm1 ": S=17 -> trap") (eq (eval-wide-guards p1 bp (put r-dw "%nctaid.y" 17)) 'trap))
+    (check (cat nm1 ": alias c==a -> trap") (eq (eval-wide-guards p1 (put bp "p_c" (get bp "p_a")) r-dw) 'trap))
+    (check (cat nm1 ": alias ws==a -> trap") (eq (eval-wide-guards p1 (put bp "p_ws" (get bp "p_a")) r-dw) 'trap))
+    (check-null-ptrs! nm1 p1 bp r-dw (list "p_a" "p_b" "p_c" "p_ws"))
+    (check-null-ptrs! (cat nm1 " S=1") p1 bp (put r-dw "%nctaid.y" 1) (list "p_a" "p_b" "p_c"))
+    (check-short-lens! nm1 p1 bp r-dw (list "p_a_len" "p_b_len" "p_c_len" "p_ws_len"))
+    ;; Batched 4-layer bwd_dw4 (checks ALL 16 pointers NULL + cross-layer aliasing)
+    (check (cat nm4 ": valid -> vec") (eq (eval-wide-guards p4 bp r-dw4) 'vec))
+    (check (cat nm4 ": +2B p_a2 -> scalar") (eq (eval-wide-guards p4 (put bp "p_a2" (fx+ (get bp "p_a2") 2)) r-dw4) 'scalar))
+    (check (cat nm4 ": bad nctaid.z -> trap") (eq (eval-wide-guards p4 bp (put r-dw4 "%nctaid.z" 3)) 'trap))
+    (check (cat nm4 ": alias c2==c0 -> trap") (eq (eval-wide-guards p4 (put bp "p_c2" (get bp "p_c0")) r-dw4) 'trap))
+    (check (cat nm4 ": alias ws2==ws0 -> trap") (eq (eval-wide-guards p4 (put bp "p_ws2" (get bp "p_ws0")) r-dw4) 'trap))
+    (check-null-ptrs! nm4 p4 bp r-dw4 (list "p_a0" "p_a1" "p_a2" "p_a3" "p_b0" "p_b1" "p_b2" "p_b3"
+                                            "p_c0" "p_c1" "p_c2" "p_c3" "p_ws0" "p_ws1" "p_ws2" "p_ws3"))
+    (check-short-lens! nm4 p4 bp r-dw4 (list "p_a2_len" "p_b2_len" "p_c2_len" "p_ws2_len"))
+    ;; Single-layer bwd_dw_red
+    (check (cat nr1 ": valid -> vec") (eq (eval-wide-guards pr1 bp r-red) 'vec))
+    (check (cat nr1 ": +2B p_c -> scalar") (eq (eval-wide-guards pr1 (put bp "p_c" (fx+ (get bp "p_c") 2)) r-red) 'scalar))
+    (check (cat nr1 ": S=0 -> trap") (eq (eval-wide-guards pr1 (put bp "p_s" 0) r-red) 'trap))
+    (check (cat nr1 ": S=17 -> trap") (eq (eval-wide-guards pr1 (put bp "p_s" 17) r-red) 'trap))
+    (check (cat nr1 ": alias c==ws -> trap") (eq (eval-wide-guards pr1 (put bp "p_c" (get bp "p_ws")) r-red) 'trap))
+    (check-null-ptrs! nr1 pr1 bp r-red (list "p_ws" "p_c"))
+    (check-short-lens! nr1 pr1 bp r-red (list "p_ws_len" "p_c_len"))
+    ;; Batched 4-layer bwd_dw_red4 (checks ALL 8 pointers NULL + cross-layer aliasing)
+    (check (cat nr4 ": valid -> vec") (eq (eval-wide-guards pr4 bp r-red4) 'vec))
+    (check (cat nr4 ": +2B p_c2 -> scalar") (eq (eval-wide-guards pr4 (put bp "p_c2" (fx+ (get bp "p_c2") 2)) r-red4) 'scalar))
+    (check (cat nr4 ": bad nctaid.y -> trap") (eq (eval-wide-guards pr4 bp (put r-red4 "%nctaid.y" 3)) 'trap))
+    (check (cat nr4 ": alias c2==c0 -> trap") (eq (eval-wide-guards pr4 (put bp "p_c2" (get bp "p_c0")) r-red4) 'trap))
+    (check (cat nr4 ": alias c2==ws0 -> trap") (eq (eval-wide-guards pr4 (put bp "p_c2" (get bp "p_ws0")) r-red4) 'trap))
+    (check-null-ptrs! nr4 pr4 bp r-red4 (list "p_ws0" "p_ws1" "p_ws2" "p_ws3" "p_c0" "p_c1" "p_c2" "p_c3"))
+    (check-short-lens! nr4 pr4 bp r-red4 (list "p_ws2_len" "p_c2_len"))
+    t))
+
+;; Runs GPU-free guard-prologue PTX evaluation across all 35 wide+aux+dw kernels (16 fwd/train + 8 bwd_dx_prep + 3 aux + 8 bwd_dw).
 (def- gate-guard-eval! () -> bool !io
   (guard-eval-dt-tb! 'bf16 t)
   (guard-eval-dt-tb! 'bf16 nil)
   (guard-eval-dt-tb! 'f16 t)
   (guard-eval-dt-tb! 'f16 nil)
   (verify-aux-guards!)
-  (print "[OK] cr19_guard_eval (27/27 wide+aux kernels: vec/scalar + every NULL ptr + short len + align + dim/grid traps)")
+  (verify-dw-guards-dt! 'bf16)
+  (verify-dw-guards-dt! 'f16)
+  (print "[OK] cr19_guard_eval (35/35 wide+aux+dw kernels: vec/scalar + every NULL ptr + short len + align + dim/grid + alias traps)")
   t)
 
 ;; Main test entrypoint with sh/with-temp-dir cleanup.

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 166 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 168 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3708,6 +3708,8 @@ func xavA64UbndAluVal(op AlSym, ins []any, sub0 int64) int64 {
 			(imms < immr) &&
 			(alWrap((alWrap((64 - immr)) + alWrap((imms + 1)))) <= 31)) {
 			return alWrap((alWrap(alShl(alWrap((alWrap(alShl(1, alWrap((imms + 1)))) - 1)), alWrap((64 - immr)))) + 1))
+		} else if (sub > 0) {
+			return sub0
 		} else {
 			return 0
 		}
@@ -3746,6 +3748,140 @@ func xavA64UbndAluVal(op AlSym, ins []any, sub0 int64) int64 {
 		}
 	default:
 		return 0
+	}
+}
+
+// Merge two AArch64 `hp-pre` maps at a CFG join: keep identical register deltas (`0..30`) and intersect the 8-byte
+// alignment bitmask stored under key `100` via bitwise `and`.
+func xavA64HpPreMerge(a XaiIntIntMap, b XaiIntIntMap) XaiIntIntMap {
+	if alEq(a, b) {
+		return a
+	} else if ((alLen(a) == 0) || (alLen(b) == 0)) {
+		return map[any]any{}
+	} else {
+		a8 := (alMapGetOr(a, 100, 0) & alMapGetOr(b, 100, 0))
+		m0 := alMapFold(func(acc XaiIntIntMap, k int64, v int64) XaiIntIntMap {
+			if ((k < 31) && alHas(b, k) && (v == alGet(b, k))) {
+				return alNarrow[XaiIntIntMap](alPut(acc, k, v))
+			} else {
+				return acc
+			}
+		}, map[any]any{}, a)
+		if (a8 == 0) {
+			return m0
+		} else {
+			return alNarrow[XaiIntIntMap](alPut(m0, 100, a8))
+		}
+	}
+}
+
+// Advance AArch64 `hp-pre` (`0..30 -> positive 8-byte-aligned delta above x27`, or `-1` for a dynamic bump proven
+// non-negative, non-wrapping `<= 1 GiB` via `ubnds` and 8-byte aligned via key `100`); clears on any `x27`/`x26` write.
+func xavA64HpPreStep(ins []any, hpPre XaiIntIntMap, consts XaiIntIntMap, ubnds XaiIntIntMap, um int64, wmask int64) XaiIntIntMap {
+	if (!((wmask & (xavBit(27) | xavBit(26))) == 0)) {
+		return map[any]any{}
+	} else {
+		op := alHead(ins)
+		hp0 := func() any {
+			if (alLen(hpPre) == 0) {
+				return hpPre
+			} else {
+				return alMapFold(func(acc XaiIntIntMap, k int64, _v any) XaiIntIntMap {
+					if ((k < 31) && (!((wmask & xavBit(k)) == 0))) {
+						return alNarrow[XaiIntIntMap](alDel(acc, k))
+					} else {
+						return acc
+					}
+				}, hpPre, hpPre)
+			}
+		}()
+		a8In := alMapGetOr(hpPre, 100, 0)
+		a80 := (a8In & (wmask ^ 2147483647))
+		rd := func() any { if (pairp(alTail(ins)) && alTruthy(fixnump(xavI1(ins)))) { return xavI1(ins) }; return -1 }()
+		a8Gen := func() any {
+			if ((rd < 0) || (rd >= 31)) {
+				return 0
+			} else if (alEq(op, alSym("and-bm")) && alEqual(xavI3(ins), 61) && alEqual(xavI4(ins), 60)) {
+				return xavBit(rd)
+			} else if (alEq(op, alSym("ubfm")) &&
+				alTruthy(fixnump(xavI3(ins))) &&
+				alTruthy(fixnump(xavI4(ins))) &&
+				(xavI3(ins) >= 33) &&
+				(xavI3(ins) <= 61) &&
+				(xavI3(ins) == alWrap((xavI4(ins) + 1)))) {
+				return xavBit(rd)
+			} else if (alEq(op, alSym("mov-rr")) &&
+				alTruthy(fixnump(xavI2(ins))) &&
+				(xavI2(ins) < 31) &&
+				(!((a8In & xavBit(xavI2(ins))) == 0))) {
+				return xavBit(rd)
+			} else if ((alEq(op, alSym("add-i")) || alEq(op, alSym("sub-i"))) &&
+				alTruthy(fixnump(xavI2(ins))) &&
+				(xavI2(ins) < 31) &&
+				(!((a8In & xavBit(xavI2(ins))) == 0)) &&
+				((xavI3(ins) & 7) == 0)) {
+				return xavBit(rd)
+			} else if ((alEq(op, alSym("add-i12")) || alEq(op, alSym("sub-i12"))) &&
+				alTruthy(fixnump(xavI2(ins))) &&
+				(xavI2(ins) < 31) &&
+				(!((a8In & xavBit(xavI2(ins))) == 0))) {
+				return xavBit(rd)
+			} else {
+				return 0
+			}
+		}()
+		a81 := (a80 | a8Gen)
+		hp1 := func() any {
+			if (!(a81 == 0)) {
+				return alPut(hp0, 100, a81)
+			} else if alHas(hp0, 100) {
+				return alDel(hp0, 100)
+			} else {
+				return hp0
+			}
+		}()
+		if ((rd < 0) || (rd >= 31)) {
+			return hp1
+		} else if ((alEq(op, alSym("add-i")) || alEq(op, alSym("add-i12"))) && (xavI2(ins) == 27)) {
+			d := func() any { if alEq(op, alSym("add-i12")) { return alWrap((xavI3(ins) * 4096)) }; return xavI3(ins) }()
+			if ((d > 0) && ((d & 7) == 0) && (d <= 1073741824)) {
+				return alNarrow[XaiIntIntMap](alPut(hp1, rd, d))
+			} else {
+				return hp1
+			}
+		} else if ((alEq(op, alSym("add-i")) || alEq(op, alSym("add-i12"))) &&
+			(xavI2(ins) < 31) &&
+			alHas(hpPre, xavI2(ins))) {
+			b := alGet(hpPre, xavI2(ins))
+			d := func() any { if alEq(op, alSym("add-i12")) { return alWrap((xavI3(ins) * 4096)) }; return xavI3(ins) }()
+			if ((b > 0) && ((b & 7) == 0) && (d > 0) && ((d & 7) == 0) && (alWrap((b + d)) <= 1073741824)) {
+				return alNarrow[XaiIntIntMap](alPut(hp1, rd, alWrap((b + d))))
+			} else {
+				return hp1
+			}
+		} else if ((alEq(op, alSym("add-r")) || alEq(op, alSym("add-ext"))) && (xavI2(ins) == 27)) {
+			rm := xavI3(ins)
+			if alHas(consts, rm) {
+				c := alGet(consts, rm)
+				if ((c > 0) && (c <= 1073741824) && ((c & 7) == 0)) {
+					return alNarrow[XaiIntIntMap](alPut(hp1, rd, c))
+				} else {
+					return hp1
+				}
+			} else if ((rm < 31) &&
+				(!((um & xavBit(rm)) == 0)) &&
+				(!((a8In & xavBit(rm)) == 0)) &&
+				alTruthy(func() any {
+					u := (alGet(ubnds, rm) & 2147483647)
+					return ((u > 0) && (u <= 1073741824))
+				}())) {
+				return alNarrow[XaiIntIntMap](alPut(hp1, rd, -1))
+			} else {
+				return hp1
+			}
+		} else {
+			return hp1
+		}
 	}
 }
 

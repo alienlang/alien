@@ -571,7 +571,7 @@ pub fn xav_amir_step_inst(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: 
 
 /// Lazy escape/TC/label/root-word check stage returning `""` on pass or the exact diagnostic suffix.
 // local
-fn xav_amir_step_regs_err(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, l2b: XaiStrIntMap, mkind: i64, base: i64, disp: i64, width: i64, be: Val) -> String {
+fn xav_amir_step_regs_err(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, l2b: XaiStrIntMap, mkind: i64, base: i64, disp: i64, width: i64, be: Val, raw_mv_p: bool) -> String {
     let op = head(ins);
     let rsp = al_at(st, 0);
     let framed = xav_flag_pm(al_at(st, 2), 1);
@@ -591,6 +591,36 @@ fn xav_amir_step_regs_err(ins: Vec<Val>, prev_ins: Val, st: XaiAmirSt, l2b: XaiS
         al_truthy(&(is_wr)) &&
         (!(xav_amir_tc_write_err(ins, base, disp, width, fpm, xav_amir_hlbl_p(ins, prev_ins, l2b)) == ""))) {
         xav_amir_tc_write_err(ins, base, disp, width, fpm, xav_amir_hlbl_p(ins, prev_ins, l2b))
+    } else if (al_truthy(&(raw_mv_p)) &&
+        al_truthy(&(fpm_ne)) &&
+        al_truthy(&(is_bd)) &&
+        al_truthy(&(is_wr)) &&
+        al_truthy(&({
+            let tcbp = xav_fpm_tc_prov(fpm, base);
+            (
+                pairp(tcbp) &&
+                (
+                    al_eq(head(tcbp), sym("tcb")) &&
+                    (
+                        numberp(tail(tcbp)) &&
+                        (
+                            numberp(disp) &&
+                            (
+                                (disp >= -1000000000) &&
+                                (
+                                    (disp <= 1000000000) &&
+                                    (
+                                        (al_wrap((tail(tcbp) + disp)) < 264) &&
+                                        (al_wrap((al_wrap((tail(tcbp) + disp)) + width)) > 216)
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        }))) {
+        "raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"
     } else if (al_truthy(&(fpm_ne)) &&
         al_truthy(&(is_sib_wr)) &&
         ((!(xav_fpm_tc_prov(fpm, base)).is_none()) || (!(xav_fpm_tc_prov(fpm, xav_i2(ins))).is_none()))) {
@@ -1002,7 +1032,10 @@ fn xav_amir_step_regs(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux: i64,
                 (op == 150)))) {
         ""
     } else {
-        xav_amir_step_regs_err(ins, prev_ins, st, l2b, mkind, base, disp, width, be)
+        xav_amir_step_regs_err(ins, prev_ins, st, l2b, mkind, base, disp, width, be, {
+            let rm = xav_rt_tbl(rt_tbls, 16, None);
+            ((!rm.is_none()) && rm.contains_key(fn_name))
+        })
     };
     let nhr_rerr = if (rerr == "") {
         xav_amir_nhr_read_err(ins, prev_ins, st, fn_name, idx, meta_ngc, rt_tbls, rmask, is_uncounted_cs_save)
@@ -3661,14 +3694,14 @@ fn xav_amir_fn_bounds_err(fent: Val, ll: Val, fn_entries: XaiStrSet, code_lbls: 
 /// Worklist verification of one function body from its entry state `in0` (xav-amir-wl-loop; `has-jt` with the jump-table
 /// maps): (values ok msg). A rejected body runs once more with `need` bit 3, which turns the stack read guard
 /// (xav-amir-stack-read-err) off, and that run's error is the one reported when it has one: the guard only rejects
-/// bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 16 runs only that
+/// bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 17 runs only that
 /// second pass, xav-amir-mir-fail-msg). The block-visit budget grows with
 /// the block count `nb` (64 visits per block over a base of 40000), as the unwritten-byte sets (fpm key 40) of a large
 /// frame can widen a block's entry state many times (a 22,255-instruction -O2 function needs 53,049 visits).
 // local
 fn xav_amir_wl_run(nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, in0: XaiStateMap, fn_name: String, meta_ngc: Val, rt_tbls: Vec<Val>, code_lbls: XaiStrSet, has_jt: bool, jtbl_map: XaiJtblMap, jspan_map: XaiStrIntMap, eq_m: HashMap<Val, Val>, need: i64) -> Val {
     let fuel = al_wrap((40000 + al_wrap((64 * nb))));
-    let (ok, msg) = xav_amir_wl_loop(vec![0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, code_lbls, has_jt, jtbl_map, jspan_map, HashMap::new(), fuel, eq_m, (if al_truthy(&(xav_rt_tbl(rt_tbls, 16, None))) { (need | 8) } else { need }), HashMap::new());
+    let (ok, msg) = xav_amir_wl_loop(vec![0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, code_lbls, has_jt, jtbl_map, jspan_map, HashMap::new(), fuel, eq_m, (if al_truthy(&(xav_rt_tbl(rt_tbls, 17, None))) { (need | 8) } else { need }), HashMap::new());
     if al_truthy(&(ok)) {
         (true, msg)
     } else {
@@ -4055,7 +4088,8 @@ pub fn xav_verify_air_form_rt(form: Val, rt_tbls: Vec<Val>) -> Val {
                             env_ext,
                             mir_ipra,
                             dump_no_tc,
-                            xav_t2_in_bytes_map(nth(4, form), lmod, HashMap::new())
+                            xav_t2_in_bytes_map(nth(4, form), lmod, HashMap::new()),
+                            xav_t2_raw_mv_set(nth(4, form), lmod)
                         ];
                         let (ok_m, msg_m, m_fns, m_insts) = (if mir_fns.is_none() { (true, "OK", 0, 0) } else { (if (!dup_err.is_none()) { (None, dup_err, 0, 0) } else { (if (!b_err.is_none()) { (None, b_err, 0, 0) } else { xav_amir_verify_fns_loop(mir_fns, fn_entries, tbls, code_lbls, 0, 0) }) }) });
                         if ok_m.is_none() {
@@ -4084,7 +4118,7 @@ pub fn xav_verify_air_form_rt(form: Val, rt_tbls: Vec<Val>) -> Val {
 
 /// The error to report when the x86-64 MIR functions `mir-fns` of dump `form` failed verification with `tbls` and `msg`
 /// (`mode` tags it): the Tier-2 evidence error (xav-x64-tier2-verify-mod over `lmod`) when the functions verify with the
-/// stack read guard off (rt-tbls slot 16) and that evidence fails, as the guard only rejects what every other rule
+/// stack read guard off (rt-tbls slot 17) and that evidence fails, as the guard only rejects what every other rule
 /// accepts and so must not hide a Tier-2 diagnostic; else `msg` itself as an MIR error.
 // local
 fn xav_amir_mir_fail_msg(mir_fns: Val, fn_entries: Val, tbls: Vec<Val>, code_lbls: Val, form: Val, lmod: Val, mode: String, msg: String) -> String {

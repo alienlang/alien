@@ -4244,7 +4244,10 @@ function xavA64CspMidRen(st: readonly unknown[], v: readonly unknown[], j: bigin
   }
 }
 
-/** Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner). */
+/**
+ * Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner, a wrong-operand
+ * `csel` before the start clobbered on both arms, including the `csneg` arm that renames after its step).
+ */
 // local
 function xavA64CspRunBlk(v: readonly unknown[], j: bigint, e: bigint, st: readonly unknown[], cx: readonly unknown[], ax: readonly unknown[], bstart: ReadonlyMap<unknown, unknown>, s: bigint): readonly unknown[] {
   if ((j >= e)) {
@@ -4254,8 +4257,14 @@ function xavA64CspRunBlk(v: readonly unknown[], j: bigint, e: bigint, st: readon
     const ins = al_at(v, j);
     if (((bid >= 0n) && al_eq(head(ins), sym("csneg")))) {
       const st1 = xavA64CspStep(st, ins, j, cx);
-      const st2 = xavA64CspRenameChain(st1, xavA64CspEdgeRen(ax, al_at(al_at(ax, 2n), al_wrap((j - 1n))), bid, al_at(al_at(ax, 2n), j)), al_at(ax, 8n));
-      return xavA64CspRunBlk(v, al_wrap((j + 1n)), e, st2, cx, ax, bstart, s);
+      const ch = xavA64CspEdgeRen(ax, al_at(al_at(ax, 2n), al_wrap((j - 1n))), bid, al_at(al_at(ax, 2n), j));
+      const st2 = xavA64CspRenameChain(st1, ch, al_at(ax, 8n));
+      const st3 = (
+        pairp(ch)
+          ? xavA64CspBadSelClobIns(st1, st2, al_at(v, al_wrap((j - 1n))), ch, al_at(ax, 8n))
+          : st2
+      );
+      return xavA64CspRunBlk(v, al_wrap((j + 1n)), e, st3, cx, ax, bstart, s);
     } else {
       const st1 = ((bid >= 0n) ? xavA64CspMidRen(st, v, j, bid, ax) : st);
       return xavA64CspRunBlk(v, al_wrap((j + 1n)), e, xavA64CspStep(st1, ins, j, cx), cx, ax, bstart, s);

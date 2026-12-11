@@ -41,10 +41,20 @@ extern int64_t     amm_native_camera_grade(const void *nv21_ptr, int64_t nv21_le
                                            int64_t preset_id, int64_t frame_seed,
                                            void *out_ptr, int64_t out_cap,
                                            void *err_ptr, int64_t err_cap);
+extern int64_t     amm_native_probe(const void *in_ptr, int64_t in_len,
+                                    void *probe_ptr, void *err_ptr, int64_t err_cap);
+extern int64_t     amm_native_decode_region(const void *in_ptr, int64_t in_len,
+                                            int64_t rx, int64_t ry, int64_t rw, int64_t rh,
+                                            const void *limits_ptr, void *alloc_ctx,
+                                            void *meta_ptr, void *err_ptr, int64_t err_cap);
+extern int64_t     amm_native_extract_meta(const void *in_ptr, int64_t in_len,
+                                           void *meta_alloc_ctx, void *lens_ptr,
+                                           void *err_ptr, int64_t err_cap);
 #endif
 
-#define AMM_MAX_SPAN_BYTES UINT64_C(268435456) /* 256 MiB */
-#define AMM_U60_MAX        ((UINT64_C(1) << 60) - UINT64_C(1))
+#define AMM_MAX_SPAN_BYTES  UINT64_C(268435456) /* 256 MiB */
+#define AMM_W12_INPUT_CAP   UINT64_C(67108864)  /* 64 MiB runtime str cap */
+#define AMM_U60_MAX         ((UINT64_C(1) << 60) - UINT64_C(1))
 
 typedef enum AmmLifecycle {
     AMM_LC_INIT = 0,
@@ -60,7 +70,10 @@ typedef enum AmmCmdKind {
     AMM_CMD_DECODE = 2,
     AMM_CMD_ENCODE = 3,
     AMM_CMD_CAMERA = 4,
-    AMM_CMD_STOP = 5
+    AMM_CMD_STOP = 5,
+    AMM_CMD_PROBE = 6,
+    AMM_CMD_DECODE_REGION = 7,
+    AMM_CMD_EXTRACT_META = 8
 } AmmCmdKind;
 
 typedef struct AmmAllocCtx {
@@ -68,14 +81,23 @@ typedef struct AmmAllocCtx {
     size_t   len;
 } AmmAllocCtx;
 
+typedef struct AmmMetaAllocCtx {
+    uint8_t *buf[3];
+    size_t   len[3];
+} AmmMetaAllocCtx;
+
 typedef struct AmmRequest {
     AmmCmdKind         kind;
     const uint8_t     *in_ptr;
     size_t             in_len;
     uint8_t            limits_wire[56];
     uint8_t            meta_wire[24];
+    uint8_t            probe_wire[32];
+    uint8_t            meta_lens_wire[16];
     uint32_t           w;
     uint32_t           h;
+    uint32_t           rx;
+    uint32_t           ry;
     uint32_t           y_stride;
     uint32_t           uv_stride;
     uint32_t           dst_w;
@@ -88,6 +110,7 @@ typedef struct AmmRequest {
     uint8_t           *out_rgba;
     size_t             out_cap;
     AmmAllocCtx        alloc_ctx;
+    AmmMetaAllocCtx    meta_alloc_ctx;
     uint8_t            out_orient;
     AmmError           rc;
     bool               done;
@@ -267,6 +290,36 @@ void *amm_host_alloc(void *vctx, int64_t nbytes) {
     return p;
 }
 
+#if AMM_PROFILE >= 1
+#ifdef AMM_TESTING
+static int g_amm_fail_meta_slot = -1;
+void amm_test_set_fail_meta_slot(int slot) {
+    g_amm_fail_meta_slot = slot;
+}
+#endif
+
+void *amm_host_alloc_meta(void *vctx, int64_t slot, int64_t nbytes) {
+    AmmMetaAllocCtx *ctx = (AmmMetaAllocCtx *)vctx;
+    if (ctx == NULL || slot < 0 || slot >= 3 || nbytes < 0 ||
+        (uint64_t)nbytes > AMM_MAX_SPAN_BYTES || ctx->buf[slot] != NULL) {
+        return NULL;
+    }
+#ifdef AMM_TESTING
+    if (g_amm_fail_meta_slot >= 0 && slot == (int64_t)g_amm_fail_meta_slot) {
+        return NULL;
+    }
+#endif
+    size_t sz = (nbytes > 0) ? (size_t)nbytes : 1u;
+    uint8_t *p = (uint8_t *)malloc(sz);
+    if (p == NULL) {
+        return NULL;
+    }
+    ctx->buf[slot] = p;
+    ctx->len[slot] = (size_t)nbytes;
+    return p;
+}
+#endif
+
 static void amm_worker_fetch_trap_err(char dst[512]) {
     dst[0] = '\0';
     const char *e = amm_alien_last_error();
@@ -280,6 +333,11 @@ static void amm_worker_fetch_trap_err(char dst[512]) {
         return;
     }
     memcpy(dst, "amm: runtime trap", 18u);
+}
+
+static bool amm_out_contract_ok(const AmmRequest *req) {
+    return req->alloc_ctx.buf != NULL &&
+           (size_t)amm_load_u32_le(req->meta_wire + 20) == req->alloc_ctx.len;
 }
 
 static void amm_worker_exec_req(AmmRequest *req, bool *out_trapped) {
@@ -325,9 +383,12 @@ static void amm_worker_exec_req(AmmRequest *req, bool *out_trapped) {
         raw_rc = amm_native_decode(req->in_ptr, (int64_t)req->in_len,
                                    req->limits_wire, &req->alloc_ctx, req->meta_wire,
                                    req->err_msg, (int64_t)sizeof(req->err_msg));
-        if (raw_rc == 1) {
+        if (raw_rc == 1 && amm_out_contract_ok(req)) {
             req->rc = AMM_OK;
             return;
+        }
+        if (raw_rc == 1) {
+            raw_rc = 0; /* output contract violated: trap under g_cmd_mu at completion */
         }
         break;
 #if AMM_PROFILE >= 1
@@ -338,9 +399,12 @@ static void amm_worker_exec_req(AmmRequest *req, bool *out_trapped) {
                                    (int64_t)req->quality, req->limits_wire,
                                    &req->alloc_ctx, req->meta_wire,
                                    req->err_msg, (int64_t)sizeof(req->err_msg));
-        if (raw_rc == 1) {
+        if (raw_rc == 1 && amm_out_contract_ok(req)) {
             req->rc = AMM_OK;
             return;
+        }
+        if (raw_rc == 1) {
+            raw_rc = 0; /* output contract violated: trap under g_cmd_mu at completion */
         }
         break;
     case AMM_CMD_CAMERA:
@@ -356,6 +420,34 @@ static void amm_worker_exec_req(AmmRequest *req, bool *out_trapped) {
             return;
         }
         break;
+    case AMM_CMD_PROBE:
+        raw_rc = amm_native_probe(req->in_ptr, (int64_t)req->in_len,
+                                  req->probe_wire, req->err_msg, (int64_t)sizeof(req->err_msg));
+        if (raw_rc == 1) {
+            req->rc = AMM_OK;
+            return;
+        }
+        break;
+    case AMM_CMD_DECODE_REGION:
+        raw_rc = amm_native_decode_region(req->in_ptr, (int64_t)req->in_len,
+                                          (int64_t)req->rx, (int64_t)req->ry,
+                                          (int64_t)req->w, (int64_t)req->h,
+                                          req->limits_wire, &req->alloc_ctx, req->meta_wire,
+                                          req->err_msg, (int64_t)sizeof(req->err_msg));
+        if (raw_rc == 1) {
+            req->rc = AMM_OK;
+            return;
+        }
+        break;
+    case AMM_CMD_EXTRACT_META:
+        raw_rc = amm_native_extract_meta(req->in_ptr, (int64_t)req->in_len,
+                                         &req->meta_alloc_ctx, req->meta_lens_wire,
+                                         req->err_msg, (int64_t)sizeof(req->err_msg));
+        if (raw_rc == 1) {
+            req->rc = AMM_OK;
+            return;
+        }
+        break;
 #endif
     default:
         raw_rc = -AMM_ERR_INVALID_ARG;
@@ -365,12 +457,21 @@ static void amm_worker_exec_req(AmmRequest *req, bool *out_trapped) {
 #ifdef AMM_TESTING
 handle_rc:
 #endif
-    /* Unconditionally release any single-pass host allocation on error or trap. */
+    /* Unconditionally release any single-pass host allocations on error or trap. */
     if (req->alloc_ctx.buf != NULL) {
         free(req->alloc_ctx.buf);
         req->alloc_ctx.buf = NULL;
         req->alloc_ctx.len = 0u;
     }
+#if AMM_PROFILE >= 1
+    for (int i = 0; i < 3; ++i) {
+        if (req->meta_alloc_ctx.buf[i] != NULL) {
+            free(req->meta_alloc_ctx.buf[i]);
+            req->meta_alloc_ctx.buf[i] = NULL;
+            req->meta_alloc_ctx.len[i] = 0u;
+        }
+    }
+#endif
     if (raw_rc == 0) {
         *out_trapped = true;
         req->rc = AMM_ERR_TRAPPED;
@@ -605,6 +706,38 @@ void amm_image_init(AmmImage *img) {
     }
     memset(img, 0, sizeof(*img));
     img->struct_size = (uint32_t)sizeof(AmmImage);
+}
+
+void amm_probe_init(AmmProbe *out) {
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->struct_size = (uint32_t)sizeof(AmmProbe);
+}
+
+void amm_meta_init(AmmMeta *out) {
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->struct_size = (uint32_t)sizeof(AmmMeta);
+}
+
+void amm_meta_free(AmmMeta *meta) {
+    if (meta == NULL) {
+        return;
+    }
+    if (meta->icc_data != NULL) {
+        amm_buffer_free(meta->icc_data);
+    }
+    if (meta->exif_data != NULL) {
+        amm_buffer_free(meta->exif_data);
+    }
+    if (meta->xmp_data != NULL) {
+        amm_buffer_free(meta->xmp_data);
+    }
+    amm_meta_init(meta);
 }
 
 AmmLimits amm_limits_default(void) {
@@ -911,6 +1044,222 @@ AmmError amm_camera_nv21_grade(const uint8_t *nv21, size_t nv21_len, uint32_t sr
     req.out_rgba = out_rgba;
     req.out_cap = (size_t)dst_bytes;
     return amm_submit(&req);
+#endif
+}
+
+AmmError amm_probe(const uint8_t *data, size_t len, AmmProbe *out) {
+    /* Step 1: validate out without mutating out. */
+    if (out == NULL || out->struct_size != (uint32_t)sizeof(AmmProbe)) {
+        amm_set_tls_err("amm: out must be non-NULL and initialized via amm_probe_init");
+        return AMM_ERR_INVALID_ARG;
+    }
+    /* Step 2: AMM_PROFILE=0 disabled stub without mutating out. */
+#if AMM_PROFILE < 1
+    (void)data;
+    (void)len;
+    amm_set_tls_err("amm: probe disabled in AMM_PROFILE=0 (decode-only)");
+    return AMM_ERR_PROFILE_DISABLED;
+#else
+    if (data != NULL && len > 0u && amm_spans_overlap(data, len, out, sizeof(*out))) {
+        amm_set_tls_err("amm: overlapping probe arguments");
+        return AMM_ERR_INVALID_ARG;
+    }
+    /* Step 4: validate raw input span without mutating out. */
+    if (data == NULL || len == 0u || (uint64_t)len > AMM_MAX_SPAN_BYTES) {
+        amm_set_tls_err("amm: invalid input span");
+        return AMM_ERR_INVALID_ARG;
+    }
+    /* Step 5: enforce eff_max_input (64 MiB) without mutating out. */
+    if ((uint64_t)len > AMM_W12_INPUT_CAP) {
+        amm_set_tls_err("amm: input exceeds 64 MiB probe limit");
+        return AMM_ERR_LIMIT_EXCEEDED;
+    }
+    /* Step 6: submit to worker thread. */
+    AmmRequest req;
+    memset(&req, 0, sizeof(req));
+    req.kind = AMM_CMD_PROBE;
+    req.in_ptr = data;
+    req.in_len = len;
+
+    AmmError rc = amm_submit(&req);
+    if (rc != AMM_OK) {
+        /* Step 7: reset out to initialized-empty preserving struct_size. */
+        amm_probe_init(out);
+        return rc;
+    }
+    out->format = amm_load_u32_le(req.probe_wire + 0);
+    out->width = amm_load_u32_le(req.probe_wire + 4);
+    out->height = amm_load_u32_le(req.probe_wire + 8);
+    out->channels = (uint8_t)amm_load_u32_le(req.probe_wire + 12);
+    out->bit_depth = (uint8_t)amm_load_u32_le(req.probe_wire + 16);
+    out->interlaced = (uint8_t)amm_load_u32_le(req.probe_wire + 20);
+    out->progressive = (uint8_t)amm_load_u32_le(req.probe_wire + 24);
+    out->orientation = (uint8_t)amm_load_u32_le(req.probe_wire + 28);
+    return AMM_OK;
+#endif
+}
+
+AmmError amm_decode_region(const uint8_t *data, size_t len, uint32_t rx, uint32_t ry,
+                           uint32_t rw, uint32_t rh, const AmmLimits *limits, AmmImage *out) {
+    /* Step 1: validate out without mutating out. */
+    if (out == NULL || out->struct_size != (uint32_t)sizeof(AmmImage) || out->data != NULL) {
+        amm_set_tls_err("amm: out must be non-NULL, initialized, with out->data == NULL");
+        return AMM_ERR_INVALID_ARG;
+    }
+    /* Step 2: AMM_PROFILE=0 disabled stub without mutating out. */
+#if AMM_PROFILE < 1
+    (void)data;
+    (void)len;
+    (void)rx;
+    (void)ry;
+    (void)rw;
+    (void)rh;
+    (void)limits;
+    amm_set_tls_err("amm: decode_region disabled in AMM_PROFILE=0 (decode-only)");
+    return AMM_ERR_PROFILE_DISABLED;
+#else
+    size_t lim_span = 0u;
+    if (limits != NULL) {
+        lim_span = (limits->struct_size == (uint32_t)sizeof(AmmLimits))
+                       ? sizeof(AmmLimits)
+                       : sizeof(uint32_t);
+    }
+    if ((data != NULL && len > 0u && amm_spans_overlap(data, len, out, sizeof(*out))) ||
+        (limits != NULL && amm_spans_overlap(limits, lim_span, out, sizeof(*out)))) {
+        amm_set_tls_err("amm: overlapping decode_region arguments");
+        return AMM_ERR_INVALID_ARG;
+    }
+    /* Step 3: validate limits without mutating out. */
+    AmmLimits eff;
+    uint8_t lwire[56];
+    if (!amm_load_and_pack_limits(limits, &eff, lwire)) {
+        amm_set_tls_err("amm: invalid AmmLimits");
+        return AMM_ERR_INVALID_ARG;
+    }
+    /* Step 4: validate raw input span and rw/rh without mutating out. */
+    if (data == NULL || len == 0u || (uint64_t)len > AMM_MAX_SPAN_BYTES || rw == 0u || rh == 0u) {
+        amm_set_tls_err("amm: invalid decode_region input span or region dimensions");
+        return AMM_ERR_INVALID_ARG;
+    }
+    /* Step 5: enforce eff_max_input = min(lim.max_input_bytes, 64 MiB) without mutating out. */
+    uint64_t eff_max_input = ((uint64_t)eff.max_input_bytes < AMM_W12_INPUT_CAP)
+                                 ? (uint64_t)eff.max_input_bytes
+                                 : AMM_W12_INPUT_CAP;
+    if ((uint64_t)len > eff_max_input) {
+        amm_set_tls_err("amm: input exceeds effective max_input_bytes");
+        return AMM_ERR_LIMIT_EXCEEDED;
+    }
+    /* Step 6: submit to worker thread. */
+    AmmRequest req;
+    memset(&req, 0, sizeof(req));
+    req.kind = AMM_CMD_DECODE_REGION;
+    req.in_ptr = data;
+    req.in_len = len;
+    req.rx = rx;
+    req.ry = ry;
+    req.w = rw;
+    req.h = rh;
+    memcpy(req.limits_wire, lwire, sizeof(lwire));
+
+    AmmError rc = amm_submit(&req);
+    if (rc != AMM_OK) {
+        /* Step 7: reset out to initialized-empty preserving struct_size. */
+        amm_image_init(out);
+        return rc;
+    }
+
+    uint32_t w = amm_load_u32_le(req.meta_wire + 0);
+    uint32_t h = amm_load_u32_le(req.meta_wire + 4);
+    uint32_t ch = amm_load_u32_le(req.meta_wire + 8);
+    uint32_t pfmt = amm_load_u32_le(req.meta_wire + 12);
+    uint32_t olen = amm_load_u32_le(req.meta_wire + 20);
+    if (req.alloc_ctx.buf == NULL || (size_t)olen != req.alloc_ctx.len) {
+        free(req.alloc_ctx.buf);
+        amm_image_init(out);
+        amm_latch_trapped();
+        amm_set_tls_err("amm: internal decode_region output length mismatch");
+        return AMM_ERR_TRAPPED;
+    }
+
+    out->data = req.alloc_ctx.buf;
+    out->len = (size_t)olen;
+    out->width = w;
+    out->height = h;
+    out->channels = (uint8_t)ch;
+    out->pixel_format = pfmt;
+    out->orientation = 1u;
+    out->orientation_applied = 0u;
+    return AMM_OK;
+#endif
+}
+
+AmmError amm_extract_meta(const uint8_t *data, size_t len, AmmMeta *out) {
+    /* Step 1: validate out without mutating out. */
+    if (out == NULL || out->struct_size != (uint32_t)sizeof(AmmMeta) ||
+        out->icc_data != NULL || out->exif_data != NULL || out->xmp_data != NULL) {
+        amm_set_tls_err("amm: out must be non-NULL, initialized, with all owned pointers NULL");
+        return AMM_ERR_INVALID_ARG;
+    }
+    /* Step 2: AMM_PROFILE=0 disabled stub without mutating out. */
+#if AMM_PROFILE < 1
+    (void)data;
+    (void)len;
+    amm_set_tls_err("amm: extract_meta disabled in AMM_PROFILE=0 (decode-only)");
+    return AMM_ERR_PROFILE_DISABLED;
+#else
+    if (data != NULL && len > 0u && amm_spans_overlap(data, len, out, sizeof(*out))) {
+        amm_set_tls_err("amm: overlapping extract_meta arguments");
+        return AMM_ERR_INVALID_ARG;
+    }
+    /* Step 4: validate raw input span without mutating out. */
+    if (data == NULL || len == 0u || (uint64_t)len > AMM_MAX_SPAN_BYTES) {
+        amm_set_tls_err("amm: invalid input span");
+        return AMM_ERR_INVALID_ARG;
+    }
+    /* Step 5: enforce eff_max_input (64 MiB) without mutating out. */
+    if ((uint64_t)len > AMM_W12_INPUT_CAP) {
+        amm_set_tls_err("amm: input exceeds 64 MiB extract_meta limit");
+        return AMM_ERR_LIMIT_EXCEEDED;
+    }
+    /* Step 6: submit to worker thread. */
+    AmmRequest req;
+    memset(&req, 0, sizeof(req));
+    req.kind = AMM_CMD_EXTRACT_META;
+    req.in_ptr = data;
+    req.in_len = len;
+
+    AmmError rc = amm_submit(&req);
+    if (rc != AMM_OK) {
+        /* Step 7: reset out to initialized-empty preserving struct_size. */
+        amm_meta_init(out);
+        return rc;
+    }
+
+    uint32_t lens[3];
+    lens[0] = amm_load_u32_le(req.meta_lens_wire + 0);
+    lens[1] = amm_load_u32_le(req.meta_lens_wire + 4);
+    lens[2] = amm_load_u32_le(req.meta_lens_wire + 8);
+    for (int i = 0; i < 3; ++i) {
+        if ((lens[i] > 0u && (req.meta_alloc_ctx.buf[i] == NULL ||
+                              req.meta_alloc_ctx.len[i] != (size_t)lens[i])) ||
+            (lens[i] == 0u && req.meta_alloc_ctx.buf[i] != NULL)) {
+            for (int j = 0; j < 3; ++j) {
+                free(req.meta_alloc_ctx.buf[j]);
+            }
+            amm_meta_init(out);
+            amm_latch_trapped();
+            amm_set_tls_err("amm: internal extract_meta output length mismatch");
+            return AMM_ERR_TRAPPED;
+        }
+    }
+
+    out->icc_data = req.meta_alloc_ctx.buf[0];
+    out->icc_len = (size_t)lens[0];
+    out->exif_data = req.meta_alloc_ctx.buf[1];
+    out->exif_len = (size_t)lens[1];
+    out->xmp_data = req.meta_alloc_ctx.buf[2];
+    out->xmp_len = (size_t)lens[2];
+    return AMM_OK;
 #endif
 }
 

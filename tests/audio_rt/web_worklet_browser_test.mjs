@@ -676,6 +676,16 @@ async function runHeadlessContractSelfCheck(spec) {
         if (Math.abs(yFlat[i] - xn[i]) > 1e-6) throw new Error(`studio EQ boot is not the UI's flat EQ (${forceVariant}): |y-x|=${Math.abs(yFlat[i] - xn[i])} at ${i}`);
       }
       const eqBank = Array.from(studio.buildEqBank(48000, new Float32Array([6, -6, 3, -3, 6, -6, 3, -3])));
+      // Independent RBJ peaking oracle (q = 1.2): every band >= 350 Hz carries its own section, and only the 60 Hz and
+      // 170 Hz bands (Schur-Cohn margin 1 + a2 - |a1| < 0.0011 at 48 kHz) fall back to the exact pass-through. The
+      // cascade check below uses eqBank itself, so without this an over-strict admission rule passes silently.
+      [60, 170, 350, 1000, 2500, 5000, 10000, 14000].forEach((f, sct) => {
+        const A = Math.pow(10, [6, -6, 3, -3, 6, -6, 3, -3][sct] / 40), w0 = (2 * Math.PI * f) / 48000, al = Math.sin(w0) / 2.4, a0 = 1 + al / A;
+        const want = sct < 2 ? [1, 0, 0, 0, 0] : [(1 + al * A) / a0, (-2 * Math.cos(w0)) / a0, (1 - al * A) / a0, (-2 * Math.cos(w0)) / a0, (1 - al / A) / a0];
+        for (let j = 0; j < 5; j++) {
+          if (Math.abs(eqBank[sct * 5 + j] - want[j]) > 1e-6) throw new Error(`studio EQ ${f} Hz coeff ${j}: ${eqBank[sct * 5 + j]} != ${want[j]} (${forceVariant})`);
+        }
+      });
       if (studio.sendBankUpdate(eqH, 0, Float32Array.from(eqBank)) !== ADSP_OK) throw new Error("studio EQ sendBankUpdate rc");
       await runEq(eqH, new Float32Array(2048), 2048);
       const yEq = await runEq(eqH, xn, 4096);
@@ -759,6 +769,12 @@ async function runHeadlessContractSelfCheck(spec) {
     const convTbls = studio.buildConvolverSetupTables("hall", fakeTblMeta);
     if (convTbls.length !== 4 || convTbls.some((t, idx) => t.id !== idx || t.values.length !== 132 * 8 || !Number.isFinite(t.values[0]))) {
       throw new Error("buildConvolverSetupTables produced invalid spectral table layout");
+    }
+    // 5b. The Studio boots convolver_1s with exactly those 4 IR spectra as setupTables (else the reverb runs on empty tables).
+    const cvOpt = studio.studioBundleOptions("convolver_1s", { tables: fakeTblMeta }, 48000, "hall");
+    if (!Array.isArray(cvOpt.setupTables) || cvOpt.setupTables.length !== 4 || cvOpt.setupTables.some((t, idx) => t.id !== convTbls[idx].id
+        || t.values.length !== convTbls[idx].values.length || t.values.some((v, k) => v !== convTbls[idx].values[k]))) {
+      throw new Error("studioBundleOptions(convolver_1s) must pass the 4 partitioned IR tables as setupTables");
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

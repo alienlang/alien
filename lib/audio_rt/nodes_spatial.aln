@@ -463,12 +463,11 @@
       (let ((w (f64* gain (f64* 0.5 (f64- 1.0 (mp/cos (f64/ (f64* 6.2831853071795864769 (f64 i)) 1024.0)))))))
         (pv-hann-vals (fx+ i 1) gain (cons (ev/VF (fe/f32-round w)) acc)))))
 
-  ;; Build bin angular frequencies `omega_k = f32(k * (two_pi_f32 / 1024.0))` for `k = 0..512`.
-  (def- pv-omega-vals ((k i64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx>= k 513) (reverse acc)
-      (let* ((step (fe/f32-div (fe/f32-of-bits (TWO-PI-F32-BITS)) 1024.0))
-             (om (fe/f32-mul (fe/f32-round (f64 k)) step)))
-        (pv-omega-vals (fx+ k 1) (cons (ev/VF om) acc)))))
+  ;; Compute bin angular frequency `omega_k = f32(k * (two_pi_f32 / 1024.0))` inline (0-ULP identical, -2 KB rodata).
+  (def- pv-omega-expr ((k ir/IExpr)) -> ir/Expr
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32))
+          (step (fe/f32-div (fe/f32-of-bits (TWO-PI-F32-BITS)) 1024.0)))
+      (ir/XFBin (ir/FMul) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx k)) (kf32 step))))
 
   ;; Build exact pre-reduced nominal hop advances `nom_adv[k & 3] in {0, pi/2, pi, -pi/2}`.
   (def- pv-nom-adv-vals () -> (list ev/Val)
@@ -477,14 +476,12 @@
           (ev/VF (fe/f32-of-bits (PI-F32-BITS)))
           (ev/VF (fe/f32-round -1.5707963267948966))))
 
-  ;; `KConst` regions for `NPitchShift`.
+  ;; `KConst` regions for `NPitchShift` (`pv_win_syn` folded into `1/1536` IFFT scale; `pv_omega` computed inline).
   (def pv-const-regions () -> (list ir/Region)
     (append
       (nfft/fft-const-regions "pv" 1024)
       (list
         (ir/make-region "pv_win" (ir/EF32) 1024 16 (ir/KConst) "")
-        (ir/make-region "pv_win_syn" (ir/EF32) 1024 16 (ir/KConst) "")
-        (ir/make-region "pv_omega" (ir/EF32) 513 16 (ir/KConst) "")
         (ir/make-region "pv_nom_adv" (ir/EF32) 4 16 (ir/KConst) ""))))
 
   ;; `ConstInit` payloads for `NPitchShift`.
@@ -493,8 +490,6 @@
       (nfft/fft-const-inits "pv" 1024)
       (list
         (sc/make-constinit "pv_win" (pv-hann-vals 0 1.0 nil))
-        (sc/make-constinit "pv_win_syn" (pv-hann-vals 0 (f64/ 2.0 3.0) nil))
-        (sc/make-constinit "pv_omega" (pv-omega-vals 0 nil))
         (sc/make-constinit "pv_nom_adv" (pv-nom-adv-vals)))))
 
   ;; Per-channel `KState` regions for channel `c` (`0` or `1`) of `NPitchShift`.
@@ -518,47 +513,53 @@
           (ir/make-region "prev_rv" (ir/EI32) 513 16 (ir/KState) "pv")
           (ir/make-region "pv_ctrl" (ir/EI32) 8 16 (ir/KState) "pv")))))
 
-  ;; Per-channel `KScratch` regions for channel `c` of `NPitchShift`.
-  (def- pv-chan-scratch-regions ((c i64)) -> (list ir/Region)
+  ;; Per-channel `KScratch` regions for channel `c` of `NPitchShift` (`516` half-spectrum for stereo 2-in-1 FFT).
+  (def- pv-chan-scratch-regions ((c i64) (spec-n i64)) -> (list ir/Region)
     (let ((s (str c)))
       (list
-        (ir/make-region (cat "an_re_" s) (ir/EF32) 1024 16 (ir/KScratch) "pv")
-        (ir/make-region (cat "an_im_" s) (ir/EF32) 1024 16 (ir/KScratch) "pv")
+        (ir/make-region (cat "an_re_" s) (ir/EF32) spec-n 16 (ir/KScratch) "pv")
+        (ir/make-region (cat "an_im_" s) (ir/EF32) spec-n 16 (ir/KScratch) "pv")
         (ir/make-region (cat "mag_" s) (ir/EF32) 513 16 (ir/KScratch) "pv")
         (ir/make-region (cat "phi_" s) (ir/EF32) 513 16 (ir/KScratch) "pv")
         (ir/make-region (cat "mv_" s) (ir/EI32) 513 16 (ir/KScratch) "pv")
         (ir/make-region (cat "h2_" s) (ir/EI32) 513 16 (ir/KScratch) "pv")
         (ir/make-region (cat "tf_" s) (ir/EF32) 513 16 (ir/KScratch) "pv")
-        (ir/make-region (cat "syn_re_" s) (ir/EF32) 1024 16 (ir/KScratch) "pv")
-        (ir/make-region (cat "syn_im_" s) (ir/EF32) 1024 16 (ir/KScratch) "pv")
+        (ir/make-region (cat "syn_re_" s) (ir/EF32) spec-n 16 (ir/KScratch) "pv")
+        (ir/make-region (cat "syn_im_" s) (ir/EF32) spec-n 16 (ir/KScratch) "pv")
         (ir/make-region (cat "ola_out_" s) (ir/EF32) 256 16 (ir/KScratch) "pv"))))
 
   ;; All `KScratch` regions for `NPitchShift`.
   (def pv-scratch-regions ((chans i64)) -> (list ir/Region)
-    (append
-      (list (ir/make-region "re" (ir/EF32) 1024 16 (ir/KScratch) "pv")
-            (ir/make-region "im" (ir/EF32) 1024 16 (ir/KScratch) "pv"))
+    (let ((spec-n (if (fx= chans 2) 516 1024)))
       (append
-        (pv-chan-scratch-regions 0)
+        (list (ir/make-region "re" (ir/EF32) 1024 16 (ir/KScratch) "pv")
+              (ir/make-region "im" (ir/EF32) 1024 16 (ir/KScratch) "pv"))
         (append
-          (if (fx= chans 2) (pv-chan-scratch-regions 1) nil)
-          (list
-            (ir/make-region "en" (ir/EF32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "is_pk" (ir/EI32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "cur_pk" (ir/EI32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "best_pk" (ir/EI32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "best_pk_e" (ir/EF32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "pk_delta" (ir/EI32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "pk_tf" (ir/EF32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "pk_won" (ir/EI32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "pk_dth" (ir/EF32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "pk_cos" (ir/EF32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "pk_sin" (ir/EF32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "syn_bmag" (ir/EF32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "sk_src" (ir/EI32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "sk_rot" (ir/EF32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "nxt_rot" (ir/EF32) 513 16 (ir/KScratch) "pv")
-            (ir/make-region "nxt_rv" (ir/EI32) 513 16 (ir/KScratch) "pv"))))))
+          (if (fx= chans 2)
+            (list (ir/make-region "pk_re" (ir/EF32) 1024 16 (ir/KScratch) "pv")
+                  (ir/make-region "pk_im" (ir/EF32) 1024 16 (ir/KScratch) "pv"))
+            nil)
+          (append
+            (pv-chan-scratch-regions 0 spec-n)
+            (append
+              (if (fx= chans 2) (pv-chan-scratch-regions 1 spec-n) nil)
+              (list
+                (ir/make-region "en" (ir/EF32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "is_pk" (ir/EI32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "cur_pk" (ir/EI32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "best_pk" (ir/EI32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "best_pk_e" (ir/EF32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "pk_delta" (ir/EI32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "pk_tf" (ir/EF32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "pk_won" (ir/EI32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "pk_dth" (ir/EF32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "pk_cos" (ir/EF32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "pk_sin" (ir/EF32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "syn_bmag" (ir/EF32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "sk_src" (ir/EI32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "sk_rot" (ir/EF32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "nxt_rot" (ir/EF32) 513 16 (ir/KScratch) "pv")
+                (ir/make-region "nxt_rv" (ir/EI32) 513 16 (ir/KScratch) "pv"))))))))
 
   ;; Pass 1a: compute `mag_c[k]`, `phi_c[k]` and update `pv_fpeak` across bins `0..512` for channel `c`.
   (def- emit-pv-mag-phi ((c i64) (fused bool)) -> (list ir/Stmt)
@@ -605,7 +606,7 @@
             (append
               (wrap-pi-stmts "dp" (ir/XVar "raw_dp") "dphi")
               (list
-                (ir/SLet "om" f32 (ir/XLoad f32 "pv_omega" k))
+                (ir/SLet "om" f32 (pv-omega-expr k))
                 (ir/SLet "tf_e" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "om")
                                               (ir/XFBin (ir/FMul) f32 (ir/XVar "dphi") (kf32 0.00390625))))
                 (ir/SStore f32 (cat "tf_" s) k (ir/XSelect f32 (ir/XVar "h2_m") (ir/XVar "tf_e") (ir/XVar "om"))))))))))
@@ -613,6 +614,7 @@
   ;; Zero all synthesis scratch arrays unconditionally before branch dispatch (satisfies `check.aln` dominance).
   (def- emit-pv-zero-scratch ((chans i64)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+           (spec-v4 (if (fx= chans 2) 129 256))
            (z4 (kf32x4 0.0)) (zf (kf32 0.0)) (zi (ir/XInt i32 0)) (zm1 (ir/XInt i32 -1))
            (z-ch (lambda ((c i64)) -> (list ir/Stmt)
                    (let ((s (str c)) (ix (ir/IMulc 4 (ir/IVar "z"))))
@@ -621,7 +623,7 @@
            (z-ola (lambda ((c i64)) -> (list ir/Stmt)
                     (list (ir/SStore v4 (cat "ola_out_" (str c)) (ir/IMulc 4 (ir/IVar "z")) z4)))))
       (list
-        (ir/SFor "z" 256 (append (z-ch 0) (if (fx= chans 2) (z-ch 1) nil)))
+        (ir/SFor "z" spec-v4 (append (z-ch 0) (if (fx= chans 2) (z-ch 1) nil)))
         (ir/SFor "z" 64 (append (z-ola 0) (if (fx= chans 2) (z-ola 1) nil)))
         (ir/SFor "z" 513
           (let ((k (ir/IVar "z")))
@@ -643,51 +645,49 @@
               (ir/SStore f32 "nxt_rot" k zf)
               (ir/SStore i32 "nxt_rv" k zi)))))))
 
-  ;; Unity-ratio branch: copy full analysis spectrum `0..1023` verbatim and mark `nxt_rot = 0, nxt_rv = 1`.
+  ;; Unity-ratio branch: copy analysis spectrum verbatim and mark `nxt_rot = 0, nxt_rv = 1`.
   (def- emit-pv-unity-copy ((chans i64)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+           (spec-v4 (if (fx= chans 2) 129 256))
            (cp-c (lambda ((c i64)) -> (list ir/Stmt)
                    (let ((s (str c)) (ix (ir/IMulc 4 (ir/IVar "i"))))
                      (list (ir/SStore v4 (cat "syn_re_" s) ix (ir/XLoad v4 (cat "an_re_" s) ix))
                            (ir/SStore v4 (cat "syn_im_" s) ix (ir/XLoad v4 (cat "an_im_" s) ix)))))))
       (list
-        (ir/SFor "i" 256 (append (cp-c 0) (if (fx= chans 2) (cp-c 1) nil)))
+        (ir/SFor "i" spec-v4 (append (cp-c 0) (if (fx= chans 2) (cp-c 1) nil)))
         (ir/SFor "k" 513
           (list (ir/SStore f32 "nxt_rot" (ir/IVar "k") (kf32 0.0))
                 (ir/SStore i32 "nxt_rv" (ir/IVar "k") (ir/XInt i32 1)))))))
 
-  ;; Compute shared energy `E[k]` (`|X|^2` mono; `|M|^2 + |S|^2` stereo), detect local peaks
+  ;; Compute normalized shared energy `E[k]` in `[0, 1]` via `mag_c[k] / pv_fpeak` (overflow-safe up to `FLT_MAX`:
+  ;; `(|M|^2 + |S|^2) / pv_fpeak^2 == 0.5 * ((mag_0/pv_fpeak)^2 + (mag_1/pv_fpeak)^2)`), detect local peaks
   ;; (`E[k] > E[k-1] && E[k] >= E[k+1]`), and run two-pass `O(N)` ROI nearest-peak assignment (lower-bin tie-break).
   (def- emit-pv-peaks-roi ((chans i64) (fused bool)) -> (list ir/Stmt)
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
            (k (ir/IVar "k"))
+           (fp-pos (ir/XFCmp (ir/FLt) f32 (kf32 0.0) (ir/XVar "pv_fpeak")))
            (en-body
              (if (fx= chans 1)
                (list
-                 (ir/SLet "r0" f32 (ir/XLoad f32 "an_re_0" k))
-                 (ir/SLet "m0" f32 (ir/XLoad f32 "an_im_0" k))
-                 (ir/SStore f32 "en" k (safe-f (fmac fused f32 nil (ir/XVar "r0") (ir/XVar "r0")
-                                                     (ir/XFBin (ir/FMul) f32 (ir/XVar "m0") (ir/XVar "m0"))))))
+                 (ir/SLet "m0" f32 (ir/XSelect f32 fp-pos
+                                               (ir/XFBin (ir/FDiv) f32 (ir/XLoad f32 "mag_0" k) (ir/XVar "pv_fpeak"))
+                                               (kf32 0.0)))
+                 (ir/SStore f32 "en" k (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "m0") (ir/XVar "m0")))))
                (list
-                 (ir/SLet "lr" f32 (ir/XLoad f32 "an_re_0" k))
-                 (ir/SLet "lm" f32 (ir/XLoad f32 "an_im_0" k))
-                 (ir/SLet "rr" f32 (ir/XLoad f32 "an_re_1" k))
-                 (ir/SLet "rm" f32 (ir/XLoad f32 "an_im_1" k))
-                 (ir/SLet "mr" f32 (ir/XFBin (ir/FMul) f32 (kf32 0.5) (ir/XFBin (ir/FAdd) f32 (ir/XVar "lr") (ir/XVar "rr"))))
-                 (ir/SLet "mm" f32 (ir/XFBin (ir/FMul) f32 (kf32 0.5) (ir/XFBin (ir/FAdd) f32 (ir/XVar "lm") (ir/XVar "rm"))))
-                 (ir/SLet "sr" f32 (ir/XFBin (ir/FMul) f32 (kf32 0.5) (ir/XFBin (ir/FSub) f32 (ir/XVar "lr") (ir/XVar "rr"))))
-                 (ir/SLet "sm" f32 (ir/XFBin (ir/FMul) f32 (kf32 0.5) (ir/XFBin (ir/FSub) f32 (ir/XVar "lm") (ir/XVar "rm"))))
-                 (ir/SLet "em" f32 (fmac fused f32 nil (ir/XVar "mr") (ir/XVar "mr")
-                                         (ir/XFBin (ir/FMul) f32 (ir/XVar "mm") (ir/XVar "mm"))))
-                 (ir/SLet "es" f32 (fmac fused f32 nil (ir/XVar "sr") (ir/XVar "sr")
-                                         (ir/XFBin (ir/FMul) f32 (ir/XVar "sm") (ir/XVar "sm"))))
-                 (ir/SStore f32 "en" k (safe-f (ir/XFBin (ir/FAdd) f32 (ir/XVar "em") (ir/XVar "es"))))))))
+                 (ir/SLet "m0" f32 (ir/XSelect f32 fp-pos
+                                               (ir/XFBin (ir/FDiv) f32 (ir/XLoad f32 "mag_0" k) (ir/XVar "pv_fpeak"))
+                                               (kf32 0.0)))
+                 (ir/SLet "m1" f32 (ir/XSelect f32 fp-pos
+                                               (ir/XFBin (ir/FDiv) f32 (ir/XLoad f32 "mag_1" k) (ir/XVar "pv_fpeak"))
+                                               (kf32 0.0)))
+                 (ir/SStore f32 "en" k
+                            (safe-f (ir/XFBin (ir/FMul) f32 (kf32 0.5)
+                                              (fmac fused f32 nil (ir/XVar "m0") (ir/XVar "m0")
+                                                    (ir/XFBin (ir/FMul) f32 (ir/XVar "m1") (ir/XVar "m1"))))))))))
       (list
         (ir/SFor "k" 513 en-body)
-        ;; Require peak energy strictly above the -120 dB `mag_valid` floor (`(pv_fpeak * 1e-6)^2`) so
-        ;; f32 FFT rounding dust (~1e-14) cannot become spurious Tier-1 peaks overwriting Hann skirts at ratio=0.5.
-        (ir/SLet "pk_thr_m" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "pv_fpeak") (kf32 1.0e-6)))
-        (ir/SLet "pk_en_thr" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "pk_thr_m") (ir/XVar "pk_thr_m")))
+        ;; Require normalized peak energy strictly above the -120 dB `mag_valid` floor (`(1e-6)^2 = 1e-12`).
+        (ir/SLet "pk_en_thr" f32 (kf32 1.0e-12))
         (ir/SLet "npk" i32 (ir/XInt i32 0))
         (ir/SLet "last_l" i32 (ir/XInt i32 -1))
         (ir/SFor "k0" 511
@@ -746,7 +746,7 @@
                  (ir/SLet "h2r" i32 (ir/XLoad i32 "h2_1" p))
                  (ir/SLet "tfl" f32 (ir/XLoad f32 "tf_0" p))
                  (ir/SLet "tfr" f32 (ir/XLoad f32 "tf_1" p))
-                 (ir/SLet "om" f32 (ir/XLoad f32 "pv_omega" p))
+                 (ir/SLet "om" f32 (pv-omega-expr p))
                  (ir/SLet "both" (ir/TMask) (ir/XICmp (ir/IEqI) i32
                                                       (ir/XIBin (ir/IAnd) i32 (ir/XVar "h2l") (ir/XVar "h2r"))
                                                       (ir/XInt i32 1)))
@@ -800,23 +800,27 @@
                     nil)))
               nil))))))
 
-  ;; Write rotated analysis bin `src-ix` -> destination `dst-ix` and Hermitian mirror `mir-ix` for channel `c`.
-  (def- emit-pv-write-rot-chan ((c i64) (fused bool) (src-ix ir/IExpr) (dst-ix ir/IExpr) (mir-ix ir/IExpr)
+  ;; Write rotated analysis bin `src-ix` -> destination `dst-ix` (and Hermitian mirror `mir-ix` for mono only).
+  (def- emit-pv-write-rot-chan ((c i64) (chans i64) (fused bool) (src-ix ir/IExpr) (dst-ix ir/IExpr) (mir-ix ir/IExpr)
                                 (cos-v str) (sin-v str)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (s (str c)))
-      (list
-        (ir/SLet (cat "ar" s) f32 (ir/XLoad f32 (cat "an_re_" s) src-ix))
-        (ir/SLet (cat "am" s) f32 (ir/XLoad f32 (cat "an_im_" s) src-ix))
-        (ir/SLet (cat "sr" s) f32
-                 (fmac fused f32 t (ir/XVar (cat "am" s)) (ir/XVar sin-v)
-                       (ir/XFBin (ir/FMul) f32 (ir/XVar (cat "ar" s)) (ir/XVar cos-v))))
-        (ir/SLet (cat "sm" s) f32
-                 (fmac fused f32 nil (ir/XVar (cat "am" s)) (ir/XVar cos-v)
-                       (ir/XFBin (ir/FMul) f32 (ir/XVar (cat "ar" s)) (ir/XVar sin-v))))
-        (ir/SStore f32 (cat "syn_re_" s) dst-ix (ir/XVar (cat "sr" s)))
-        (ir/SStore f32 (cat "syn_im_" s) dst-ix (ir/XVar (cat "sm" s)))
-        (ir/SStore f32 (cat "syn_re_" s) mir-ix (ir/XVar (cat "sr" s)))
-        (ir/SStore f32 (cat "syn_im_" s) mir-ix (ir/XFUn (ir/FNeg) f32 (ir/XVar (cat "sm" s)))))))
+      (append
+        (list
+          (ir/SLet (cat "ar" s) f32 (ir/XLoad f32 (cat "an_re_" s) src-ix))
+          (ir/SLet (cat "am" s) f32 (ir/XLoad f32 (cat "an_im_" s) src-ix))
+          (ir/SLet (cat "sr" s) f32
+                   (fmac fused f32 t (ir/XVar (cat "am" s)) (ir/XVar sin-v)
+                         (ir/XFBin (ir/FMul) f32 (ir/XVar (cat "ar" s)) (ir/XVar cos-v))))
+          (ir/SLet (cat "sm" s) f32
+                   (fmac fused f32 nil (ir/XVar (cat "am" s)) (ir/XVar cos-v)
+                         (ir/XFBin (ir/FMul) f32 (ir/XVar (cat "ar" s)) (ir/XVar sin-v))))
+          (ir/SStore f32 (cat "syn_re_" s) dst-ix (ir/XVar (cat "sr" s)))
+          (ir/SStore f32 (cat "syn_im_" s) dst-ix (ir/XVar (cat "sm" s))))
+        (if (fx= chans 1)
+          (list
+            (ir/SStore f32 (cat "syn_re_" s) mir-ix (ir/XVar (cat "sr" s)))
+            (ir/SStore f32 (cat "syn_im_" s) mir-ix (ir/XFUn (ir/FNeg) f32 (ir/XVar (cat "sm" s)))))
+          nil))))
 
   ;; Tier 1: compute channel-independent `dtheta` and `(cos_r, sin_r)` for every winning peak `p = best_pk[p']`,
   ;; write peak centers unconditionally, and record `nxt_rot[p] = dtheta, nxt_rv[p] = 1`.
@@ -854,8 +858,8 @@
                           (ir/SStore f32 "pk_sin" sp-ix (ir/XVar "sr"))
                           (ir/SStore f32 "nxt_rot" sp-ix (ir/XVar "dth"))
                           (ir/SStore i32 "nxt_rv" sp-ix (ir/XInt i32 1)))
-                        (append (emit-pv-write-rot-chan 0 fused sp-ix tp mtp "cr" "sr")
-                                (if (fx= chans 2) (emit-pv-write-rot-chan 1 fused sp-ix tp mtp "cr" "sr") nil)))))))
+                        (append (emit-pv-write-rot-chan 0 chans fused sp-ix tp mtp "cr" "sr")
+                                (if (fx= chans 2) (emit-pv-write-rot-chan 1 chans fused sp-ix tp mtp "cr" "sr") nil)))))))
               nil))))))
 
   ;; Tier 2: evaluate non-peak skirt bins `k in 1..511` of winning peaks (skipping `best_pk[k'] != -1`,
@@ -874,8 +878,8 @@
                  (ir/SStore f32 "sk_rot" kp-ix (ir/XLoad f32 "pk_dth" p-ix))
                  (ir/SLet "cr" f32 (ir/XLoad f32 "pk_cos" p-ix))
                  (ir/SLet "sr" f32 (ir/XLoad f32 "pk_sin" p-ix)))
-               (append (emit-pv-write-rot-chan 0 fused k kp-ix mkp-ix "cr" "sr")
-                       (if (fx= chans 2) (emit-pv-write-rot-chan 1 fused k kp-ix mkp-ix "cr" "sr") nil)))))
+               (append (emit-pv-write-rot-chan 0 chans fused k kp-ix mkp-ix "cr" "sr")
+                       (if (fx= chans 2) (emit-pv-write-rot-chan 1 chans fused k kp-ix mkp-ix "cr" "sr") nil)))))
       (list
         (ir/SFor "k0" 511
           (list
@@ -970,9 +974,34 @@
                       (list (ir/SIf (ir/XVar "pv_is_uni") (emit-pv-unity-copy chans) non-uni))
                       (emit-pv-tier3-and-commit chans)))))))))))
 
-  ;; Emit forward circular-`fftshift` Hann analysis FFT for channel `c` (`in_c` -> `an_re_c`, `an_im_c`).
-  (def- emit-pv-fwd-fft-chan ((c i64) (fused bool)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)) (s (str c)))
+  ;; Scale 1024-pt complex IFFT output `(re, im)` by `(2/3)/1024 = 1/1536` in `TF32x4` (folds `pv_win_syn`).
+  (def- emit-pv-scale-1536 () -> (list ir/Stmt)
+    (let ((v4 (ir/TF32x4)) (sv (kf32x4 (f64/ 1.0 1536.0))))
+      (list
+        (ir/SFor "i" 256
+          (let ((ix (ir/IMulc 4 (ir/IVar "i"))))
+            (list
+              (ir/SStore v4 "re" ix (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "re" ix) sv))
+              (ir/SStore v4 "im" ix (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "im" ix) sv))))))))
+
+  ;; Shift `ola_c` out into `ola_out_c` (256 samples) and zero-fill trailing 256 samples.
+  (def- emit-pv-ola-shift-chan ((c i64)) -> (list ir/Stmt)
+    (let ((v4 (ir/TF32x4)) (s (str c)))
+      (list
+        (ir/SFor "i" 64
+          (let ((ix (ir/IMulc 4 (ir/IVar "i"))))
+            (list (ir/SStore v4 (cat "ola_out_" s) ix (ir/XLoad v4 (cat "ola_" s) ix)))))
+        (ir/SFor "i" 192
+          (let ((ix (ir/IMulc 4 (ir/IVar "i")))
+                (hi (ir/IAdd (ir/IConst 256) (ir/IMulc 4 (ir/IVar "i")))))
+            (list (ir/SStore v4 (cat "ola_" s) ix (safe-t v4 (ir/XLoad v4 (cat "ola_" s) hi))))))
+        (ir/SFor "i" 64
+          (let ((hi (ir/IAdd (ir/IConst 768) (ir/IMulc 4 (ir/IVar "i")))))
+            (list (ir/SStore v4 (cat "ola_" s) hi (safe-t v4 (kf32x4 0.0)))))))))
+
+  ;; Emit forward circular-`fftshift` Hann analysis FFT for mono (`in_0` -> `an_re_0`, `an_im_0`).
+  (def- emit-pv-fwd-fft-mono ((fused bool)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)))
       (append
         (list
           (ir/SFor "i" 1024
@@ -980,44 +1009,121 @@
               (list
                 (ir/SLet "p" i32 (ir/XLoad i32 "pv_perm" (ir/IVar "i")))
                 (ir/SStore f32 "re" (ir/IVar "i")
-                           (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 (cat "in_" s) sh-ix) (ir/XLoad f32 "pv_win" sh-ix)))
+                           (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "in_0" sh-ix) (ir/XLoad f32 "pv_win" sh-ix)))
                 (ir/SStore f32 "im" (ir/IVar "i") (kf32 0.0))))))
         (append
           (nfft/emit-fft-stages 1024 nil fused "re" "im" "pv_tw")
           (list
             (ir/SFor "i" 256
               (let ((ix (ir/IMulc 4 (ir/IVar "i"))))
-                (list (ir/SStore v4 (cat "an_re_" s) ix (ir/XLoad v4 "re" ix))
-                      (ir/SStore v4 (cat "an_im_" s) ix (ir/XLoad v4 "im" ix))))))))))
+                (list (ir/SStore v4 "an_re_0" ix (ir/XLoad v4 "re" ix))
+                      (ir/SStore v4 "an_im_0" ix (ir/XLoad v4 "im" ix))))))))))
 
-  ;; Emit inverse FFT + circular `fftshift` + Hann*(2/3) + OLA accumulation & shift for channel `c`.
-  (def- emit-pv-inv-ola-chan ((c i64) (fused bool)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (s (str c)))
+  ;; Emit single 2-in-1 forward circular-`fftshift` Hann analysis FFT for stereo (`in_0 + i*in_1`), preserving
+  ;; 0-ULP exact `L+R==0` anti-phase symmetry via `pv_anti`.
+  (def- emit-pv-fwd-fft-stereo ((fused bool)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)) (z4 (kf32x4 0.0)))
       (append
-        (nfft/emit-fft-perm-load-bufs 1024 "pv_perm" (cat "syn_re_" s) (cat "syn_im_" s) "re" "im")
+        (list
+          (ir/SFor "z" 129
+            (let ((ix (ir/IMulc 4 (ir/IVar "z"))))
+              (list (ir/SStore v4 "an_re_0" ix z4) (ir/SStore v4 "an_im_0" ix z4)
+                    (ir/SStore v4 "an_re_1" ix z4) (ir/SStore v4 "an_im_1" ix z4))))
+          (ir/SLet "pv_anti" i32 (ir/XInt i32 1))
+          (ir/SFor "i" 1024
+            (list
+              (ir/SIf (ir/XFCmp (ir/FEq) f32
+                                (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "in_0" (ir/IVar "i"))
+                                          (ir/XLoad f32 "in_1" (ir/IVar "i")))
+                                (kf32 0.0))
+                nil
+                (list (ir/SSet "pv_anti" (ir/XInt i32 0))))))
+          (ir/SLet "pv_anti_m" (ir/TMask) (ir/XICmp (ir/IEqI) i32 (ir/XVar "pv_anti") (ir/XInt i32 1)))
+          (ir/SFor "i" 1024
+            (let ((sh-ix (ir/IMask 10 (ir/IAdd (ir/IVar "p") (ir/IConst 512)))))
+              (list
+                (ir/SLet "p" i32 (ir/XLoad i32 "pv_perm" (ir/IVar "i")))
+                (ir/SLet "w" f32 (ir/XLoad f32 "pv_win" sh-ix))
+                (ir/SStore f32 "re" (ir/IVar "i")
+                           (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "in_0" sh-ix) (ir/XVar "w")))
+                (ir/SStore f32 "im" (ir/IVar "i")
+                           (ir/XSelect f32 (ir/XVar "pv_anti_m") (kf32 0.0)
+                                       (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "in_1" sh-ix) (ir/XVar "w"))))))))
+        (append
+          (nfft/emit-fft-stages 1024 nil fused "re" "im" "pv_tw")
+          (list
+            (ir/SIf (ir/XVar "pv_anti_m")
+              (list
+                (ir/SFor "i" 129
+                  (let ((ix (ir/IMulc 4 (ir/IVar "i"))))
+                    (list
+                      (ir/SLet "rr" v4 (ir/XLoad v4 "re" ix))
+                      (ir/SLet "rm" v4 (ir/XLoad v4 "im" ix))
+                      (ir/SStore v4 "an_re_0" ix (ir/XVar "rr"))
+                      (ir/SStore v4 "an_im_0" ix (ir/XVar "rm"))
+                      (ir/SStore v4 "an_re_1" ix (ir/XFUn (ir/FNeg) v4 (ir/XVar "rr")))
+                      (ir/SStore v4 "an_im_1" ix (ir/XFUn (ir/FNeg) v4 (ir/XVar "rm")))))))
+              (nfft/emit-stereo-fft-unpack 1024 "re" "im" "an_re_0" "an_im_0" "an_re_1" "an_im_1")))))))
+
+  ;; Emit inverse FFT + circular `fftshift` + Hann*(2/3) + OLA accumulation & shift for mono.
+  (def- emit-pv-inv-ola-mono ((fused bool)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)))
+      (append
+        (nfft/emit-fft-perm-load-bufs 1024 "pv_perm" "syn_re_0" "syn_im_0" "re" "im")
         (append
           (nfft/emit-fft-stages 1024 t fused "re" "im" "pv_tw")
           (append
-            (nfft/emit-fft-scale 1024 "re" "im")
+            (emit-pv-scale-1536)
+            (append
+              (list
+                (ir/SFor "n" 1024
+                  (let ((un-ix (ir/IMask 10 (ir/IAdd (ir/IVar "n") (ir/IConst 512)))))
+                    (list
+                      (ir/SLet "yn" f32 (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "re" un-ix)
+                                                  (ir/XLoad f32 "pv_win" (ir/IVar "n"))))
+                      (ir/SStore f32 "ola_0" (ir/IVar "n")
+                                 (safe-f (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "ola_0" (ir/IVar "n"))
+                                                   (ir/XVar "yn"))))))))
+              (emit-pv-ola-shift-chan 0)))))))
+
+  ;; Emit single 2-in-1 inverse FFT + circular `fftshift` + Hann*(2/3) + OLA for stereo (0-ULP anti-phase).
+  (def- emit-pv-inv-ola-stereo ((fused bool)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (z4 (kf32x4 0.0)))
+      (append
+        (list
+          (ir/SFor "z" 256
+            (let ((ix (ir/IMulc 4 (ir/IVar "z"))))
+              (list (ir/SStore v4 "pk_re" ix z4) (ir/SStore v4 "pk_im" ix z4))))
+          (ir/SIf (ir/XVar "pv_anti_m")
             (list
-              (ir/SFor "n" 1024
-                (let ((un-ix (ir/IMask 10 (ir/IAdd (ir/IVar "n") (ir/IConst 512)))))
+              (ir/SFor "z" 129
+                (let ((ix (ir/IMulc 4 (ir/IVar "z"))))
+                  (list (ir/SStore v4 "syn_re_1" ix z4) (ir/SStore v4 "syn_im_1" ix z4)))))
+            nil))
+        (append
+          (nfft/emit-stereo-ifft-pack 1024 "syn_re_0" "syn_im_0" "syn_re_1" "syn_im_1" "pk_re" "pk_im")
+          (append
+            (nfft/emit-fft-perm-load-bufs 1024 "pv_perm" "pk_re" "pk_im" "re" "im")
+            (append
+              (nfft/emit-fft-stages 1024 t fused "re" "im" "pv_tw")
+              (append
+                (emit-pv-scale-1536)
+                (append
                   (list
-                    (ir/SLet "yn" f32 (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "re" un-ix)
-                                                (ir/XLoad f32 "pv_win_syn" (ir/IVar "n"))))
-                    (ir/SStore f32 (cat "ola_" s) (ir/IVar "n")
-                               (safe-f (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 (cat "ola_" s) (ir/IVar "n"))
-                                                 (ir/XVar "yn")))))))
-              (ir/SFor "i" 64
-                (let ((ix (ir/IMulc 4 (ir/IVar "i"))))
-                  (list (ir/SStore v4 (cat "ola_out_" s) ix (ir/XLoad v4 (cat "ola_" s) ix)))))
-              (ir/SFor "i" 192
-                (let ((ix (ir/IMulc 4 (ir/IVar "i")))
-                      (hi (ir/IAdd (ir/IConst 256) (ir/IMulc 4 (ir/IVar "i")))))
-                  (list (ir/SStore v4 (cat "ola_" s) ix (safe-t v4 (ir/XLoad v4 (cat "ola_" s) hi))))))
-              (ir/SFor "i" 64
-                (let ((hi (ir/IAdd (ir/IConst 768) (ir/IMulc 4 (ir/IVar "i")))))
-                  (list (ir/SStore v4 (cat "ola_" s) hi (safe-t v4 (kf32x4 0.0))))))))))))
+                    (ir/SFor "n" 1024
+                      (let ((un-ix (ir/IMask 10 (ir/IAdd (ir/IVar "n") (ir/IConst 512)))))
+                        (list
+                          (ir/SLet "w" f32 (ir/XLoad f32 "pv_win" (ir/IVar "n")))
+                          (ir/SLet "y0" f32 (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "re" un-ix) (ir/XVar "w")))
+                          (ir/SLet "y1" f32
+                                   (ir/XSelect f32 (ir/XVar "pv_anti_m")
+                                               (ir/XFUn (ir/FNeg) f32 (ir/XVar "y0"))
+                                               (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "im" un-ix) (ir/XVar "w"))))
+                          (ir/SStore f32 "ola_0" (ir/IVar "n")
+                                     (safe-f (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "ola_0" (ir/IVar "n")) (ir/XVar "y0"))))
+                          (ir/SStore f32 "ola_1" (ir/IVar "n")
+                                     (safe-f (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "ola_1" (ir/IVar "n")) (ir/XVar "y1"))))))))
+                  (append (emit-pv-ola-shift-chan 0) (emit-pv-ola-shift-chan 1))))))))))
 
   ;; Emit 4-hop (`1024`-sample) latency-aligned dry-delay unity handoff sharing `dry_mix_pos` across channels.
   (def- emit-pv-dry-blend ((chans i64)) -> (list ir/Stmt)
@@ -1097,12 +1203,10 @@
                 (append blk-head
                   (append (emit-pv-shift-in 0)
                     (append (if (fx= chans 2) (emit-pv-shift-in 1) nil)
-                      (append (emit-pv-fwd-fft-chan 0 fused)
-                        (append (if (fx= chans 2) (emit-pv-fwd-fft-chan 1 fused) nil)
-                          (append (emit-pv-spectral-core chans fused)
-                            (append (emit-pv-inv-ola-chan 0 fused)
-                              (append (if (fx= chans 2) (emit-pv-inv-ola-chan 1 fused) nil)
-                                      (emit-pv-dry-blend chans))))))))))
+                      (append (if (fx= chans 2) (emit-pv-fwd-fft-stereo fused) (emit-pv-fwd-fft-mono fused))
+                        (append (emit-pv-spectral-core chans fused)
+                          (append (if (fx= chans 2) (emit-pv-inv-ola-stereo fused) (emit-pv-inv-ola-mono fused))
+                                  (emit-pv-dry-blend chans))))))))
               (fr-outs (if (fx= chans 1)
                          (list (ir/SOut 0 (ir/XLoad f32 "out_0" (ir/IMask 8 (ir/IVar "ri")))))
                          (list (ir/SOut 0 (ir/XLoad f32 "out_0" (ir/IMask 8 (ir/IVar "ri"))))

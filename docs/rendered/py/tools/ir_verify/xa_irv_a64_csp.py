@@ -3170,7 +3170,8 @@ def xav_a64_csp_mid_ren(st: list[Any], v: list[Any], j: int, bid: int, ax: list[
     else:
         return st
 
-# Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner).
+# Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner, a wrong-operand
+# `csel` before the start clobbered on both arms, including the `csneg` arm that renames after its step).
 # local
 def xav_a64_csp_run_blk(v: list[Any], j: int, e: int, st: list[Any], cx: list[Any], ax: list[Any], bstart: dict[Any, Any], s: int) -> list[Any]:
     if (j >= e):
@@ -3180,8 +3181,14 @@ def xav_a64_csp_run_blk(v: list[Any], j: int, e: int, st: list[Any], cx: list[An
         ins = al_at(v, j)
         if ((bid >= 0) and al_eq(head(ins), sym("csneg"))):
             st1 = xav_a64_csp_step(st, ins, j, cx)
-            st2 = xav_a64_csp_rename_chain(st1, xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j)), al_at(ax, 8))
-            return xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, st2, cx, ax, bstart, s)
+            ch = xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j))
+            st2 = xav_a64_csp_rename_chain(st1, ch, al_at(ax, 8))
+            st3 = (
+                xav_a64_csp_bad_sel_clob_ins(st1, st2, al_at(v, al_wrap((j - 1))), ch, al_at(ax, 8))
+                if pairp(ch)
+                else st2
+            )
+            return xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, st3, cx, ax, bstart, s)
         else:
             st1 = (xav_a64_csp_mid_ren(st, v, j, bid, ax) if (bid >= 0) else st)
             return xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, xav_a64_csp_step(st1, ins, j, cx), cx, ax, bstart, s)

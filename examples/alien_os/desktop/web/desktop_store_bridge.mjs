@@ -158,10 +158,16 @@ function parseVerifierMemSection(bytes, start, end) {
     if (flags !== 0 && flags !== 1) {
       throw makeCodedError('ERR_CORRUPT', `invalid memory limits flags ${flags}`);
     }
-    const [, p1] = readLebU32(bytes, pos, end);
+    const [mmin, p1] = readLebU32(bytes, pos, end);
+    if (mmin > 1024) {
+      throw makeCodedError('ERR_LIMIT', `verifier memory min pages ${mmin} exceeds 1024 cap`);
+    }
     pos = p1;
     if (flags === 1) {
-      const [, p2] = readLebU32(bytes, pos, end);
+      const [mmax, p2] = readLebU32(bytes, pos, end);
+      if (mmax < mmin || mmax > 1024) {
+        throw makeCodedError('ERR_LIMIT', `verifier memory limits [${mmin}, ${mmax}] invalid or exceed 1024 cap`);
+      }
       pos = p2;
     }
   }
@@ -372,24 +378,44 @@ function encodeAnchorBounded(anchorObjOrStr) {
   return { ok: true, bytes: anchorBytes };
 }
 
-function extractAospkg2WasmPayload(pkgBytes) {
+function extractAospkg2Parts(pkgBytes) {
   if (pkgBytes.byteLength < 17) return null;
   const dv = new DataView(pkgBytes.buffer, pkgBytes.byteOffset, pkgBytes.byteLength);
   const sbLen = dv.getUint32(9, true);
   if (sbLen < 4 || sbLen > pkgBytes.byteLength - 17) return null;
   const aosaLen = dv.getUint32(13, true);
-  if (aosaLen > sbLen - 4) return null;
+  if (aosaLen <= 0 || aosaLen > sbLen - 4) return null;
   const wasmOff = 17 + aosaLen;
   const wasmLen = sbLen - 4 - aosaLen;
   if (wasmLen <= 0 || wasmOff + wasmLen > pkgBytes.byteLength) return null;
-  return pkgBytes.subarray(wasmOff, wasmOff + wasmLen);
+  return {
+    aosaBytes: pkgBytes.subarray(17, wasmOff),
+    wasmPayload: pkgBytes.subarray(wasmOff, wasmOff + wasmLen),
+  };
 }
 
-async function validateOkReportAndPayload(report, pkgBytes) {
+function extractExpectedAnchorKeyId(anchorObjOrStr) {
+  if (anchorObjOrStr && typeof anchorObjOrStr === 'object' && typeof anchorObjOrStr.key_id === 'string') {
+    return anchorObjOrStr.key_id;
+  }
+  if (typeof anchorObjOrStr === 'string') {
+    try {
+      const parsed = JSON.parse(anchorObjOrStr);
+      if (parsed && typeof parsed === 'object' && typeof parsed.key_id === 'string') {
+        return parsed.key_id;
+      }
+    } catch (_) {}
+  }
+  return '';
+}
+
+async function validateOkReportAndPayload(report, pkgBytes, expectedAnchorKeyId) {
   if (
     report.code !== 'OK' ||
     typeof report.manifest_sha256 !== 'string' || !HEX64_RE.test(report.manifest_sha256) ||
     typeof report.wasm_sha256 !== 'string' || !HEX64_RE.test(report.wasm_sha256) ||
+    typeof report.anchor_key_id !== 'string' || !HEX64_RE.test(report.anchor_key_id) ||
+    (expectedAnchorKeyId && report.anchor_key_id !== expectedAnchorKeyId) ||
     report.tc1_ok !== 1 ||
     !Number.isInteger(report.thr_store) || report.thr_store < 1 ||
     !Number.isInteger(report.n_store) || report.n_store < report.thr_store ||
@@ -400,15 +426,19 @@ async function validateOkReportAndPayload(report, pkgBytes) {
   ) {
     return { ok: false, code: 'ERR_CORRUPT', err: 'verifier ok report failed required field invariants' };
   }
-  const wasmPayload = extractAospkg2WasmPayload(pkgBytes);
-  if (!wasmPayload || wasmPayload.byteLength !== report.wasm_len) {
+  const parts = extractAospkg2Parts(pkgBytes);
+  if (!parts || parts.wasmPayload.byteLength !== report.wasm_len) {
     return { ok: false, code: 'ERR_CORRUPT', err: 'verified wasm payload length mismatch' };
   }
-  const actualWasmSha = await sha256Hex(wasmPayload);
+  const actualManSha = await sha256Hex(parts.aosaBytes);
+  if (actualManSha !== report.manifest_sha256) {
+    return { ok: false, code: 'ERR_CORRUPT', err: 'verified manifest AOSA1 SHA-256 mismatch' };
+  }
+  const actualWasmSha = await sha256Hex(parts.wasmPayload);
   if (actualWasmSha !== report.wasm_sha256) {
     return { ok: false, code: 'ERR_CORRUPT', err: 'verified wasm payload SHA-256 mismatch' };
   }
-  if (!WebAssembly.validate(wasmPayload)) {
+  if (!WebAssembly.validate(parts.wasmPayload)) {
     return { ok: false, code: 'ERR_WASM_ABI', err: 'WebAssembly.validate rejected verified wasm payload' };
   }
   return report;
@@ -596,7 +626,7 @@ export class DesktopStoreBridge {
       return { ok: false, code: 'ERR_CORRUPT', err: 'verifier report ok flag disagrees with return code' };
     }
     if (rc === 1) {
-      return validateOkReportAndPayload(report, pkgBytes);
+      return validateOkReportAndPayload(report, pkgBytes, extractExpectedAnchorKeyId(anchorObjOrStr));
     }
     return report;
   }

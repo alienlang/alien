@@ -433,38 +433,43 @@
                         (list (ir/SStore v4 "aec_swr" ix (safe-t v4 (ir/XLoad v4 "aec_wr" ix)))
                               (ir/SStore v4 "aec_swm" ix (safe-t v4 (ir/XLoad v4 "aec_wm" ix)))))))
                   nil)))))
-        ;; 3. Residual echo suppressor: true unity bypass during double-talk or silent far-end.
+        ;; 3. Residual echo suppressor: true unity bypass during double-talk, silent far-end, or invalid capture.
         (ir/SFor "j" 33
           (list (ir/SStore v4 "aec_zr" bin-ix (kv4 0.0)) (ir/SStore v4 "aec_zm" bin-ix (kv4 0.0))))
-        (ir/SIf (ir/XVar "far_act")
+        (ir/SIf (ir/XVar "cap_m")
           (list
-            (ir/SIf (ir/XVar "dt_res")
-              nil
+            (ir/SIf (ir/XVar "far_act")
               (list
-                (ir/SFor "j" 33
+                (ir/SIf (ir/XVar "dt_res")
+                  nil
                   (list
-                    (ir/SLet "er" v4 (ir/XLoad v4 "aec_er" bin-ix))
-                    (ir/SLet "em" v4 (ir/XLoad v4 "aec_em" bin-ix))
-                    (ir/SLet "yr" v4 (ir/XLoad v4 "aec_yr" bin-ix))
-                    (ir/SLet "ym" v4 (ir/XLoad v4 "aec_ym" bin-ix))
-                    (ir/SLet "pe" v4 (fmac fused v4 nil (ir/XVar "er") (ir/XVar "er") (ir/XFBin (ir/FMul) v4 (ir/XVar "em") (ir/XVar "em"))))
-                    (ir/SLet "py" v4 (fmac fused v4 nil (ir/XVar "yr") (ir/XVar "yr") (ir/XFBin (ir/FMul) v4 (ir/XVar "ym") (ir/XVar "ym"))))
-                    (ir/SLet "spe" v4 (fmac fused v4 nil (kv4 0.5) (ir/XLoad v4 "aec_spe" bin-ix) (ir/XFBin (ir/FMul) v4 (kv4 0.5) (ir/XVar "pe"))))
-                    (ir/SLet "spy" v4 (fmac fused v4 nil (kv4 0.5) (ir/XLoad v4 "aec_spy" bin-ix) (ir/XFBin (ir/FMul) v4 (kv4 0.5) (ir/XVar "py"))))
-                    (ir/SStore v4 "aec_spe" bin-ix (safe-t v4 (ir/XVar "spe")))
-                    (ir/SStore v4 "aec_spy" bin-ix (safe-t v4 (ir/XVar "spy")))
-                    (ir/SLet "num" v4 (ir/XFBin (ir/FPmax) v4 (kv4 0.0)
-                                                (ir/XFBin (ir/FSub) v4 (ir/XVar "spe") (ir/XFBin (ir/FMul) v4 (kv4 0.15) (ir/XVar "spy")))))
-                    (ir/SLet "gn" v4 (ir/XFBin (ir/FPmax) v4 (kv4 0.05)
-                                               (ir/XFBin (ir/FDiv) v4 (ir/XVar "num") (ir/XFBin (ir/FAdd) v4 (ir/XVar "spe") (kv4 1.0e-8)))))
-                    (ir/SStore v4 "aec_er" bin-ix (safe-t v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "er") (ir/XVar "gn"))))
-                    (ir/SStore v4 "aec_em" bin-ix (safe-t v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "em") (ir/XVar "gn")))))))))
+                    (ir/SFor "j" 33
+                      (list
+                        (ir/SLet "er" v4 (ir/XLoad v4 "aec_er" bin-ix))
+                        (ir/SLet "em" v4 (ir/XLoad v4 "aec_em" bin-ix))
+                        (ir/SLet "yr" v4 (ir/XLoad v4 "aec_yr" bin-ix))
+                        (ir/SLet "ym" v4 (ir/XLoad v4 "aec_ym" bin-ix))
+                        (ir/SLet "pe" v4 (fmac fused v4 nil (ir/XVar "er") (ir/XVar "er") (ir/XFBin (ir/FMul) v4 (ir/XVar "em") (ir/XVar "em"))))
+                        (ir/SLet "py" v4 (fmac fused v4 nil (ir/XVar "yr") (ir/XVar "yr") (ir/XFBin (ir/FMul) v4 (ir/XVar "ym") (ir/XVar "ym"))))
+                        (ir/SLet "spe" v4 (fmac fused v4 nil (kv4 0.5) (ir/XLoad v4 "aec_spe" bin-ix) (ir/XFBin (ir/FMul) v4 (kv4 0.5) (ir/XVar "pe"))))
+                        (ir/SLet "spy" v4 (fmac fused v4 nil (kv4 0.5) (ir/XLoad v4 "aec_spy" bin-ix) (ir/XFBin (ir/FMul) v4 (kv4 0.5) (ir/XVar "py"))))
+                        (ir/SStore v4 "aec_spe" bin-ix (safe-t v4 (ir/XVar "spe")))
+                        (ir/SStore v4 "aec_spy" bin-ix (safe-t v4 (ir/XVar "spy")))
+                        (ir/SLet "num" v4 (ir/XFBin (ir/FPmax) v4 (kv4 0.0)
+                                                    (ir/XFBin (ir/FSub) v4 (ir/XVar "spe") (ir/XFBin (ir/FMul) v4 (kv4 0.15) (ir/XVar "spy")))))
+                        (ir/SLet "gn" v4 (ir/XFBin (ir/FPmax) v4 (kv4 0.05)
+                                                   (ir/XFBin (ir/FDiv) v4 (ir/XVar "num") (ir/XFBin (ir/FAdd) v4 (ir/XVar "spe") (kv4 1.0e-8)))))
+                        (ir/SStore v4 "aec_er" bin-ix (safe-t v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "er") (ir/XVar "gn"))))
+                        (ir/SStore v4 "aec_em" bin-ix (safe-t v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "em") (ir/XVar "gn")))))))))
+              nil))
           nil))))
 
   ;; Build certified W9 Acoustic Echo Canceller Program (`sr` in `{16000, 32000, 48000}`, `B = 128`, `latency = 128`,
   ;; 3 in `[capture, far_end, capture_validity]` -> 2 out `[speaker, send]`).
   (def w9-aec-program ((sr i64) (fused bool)) -> sc/Program
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+    (let* ((_ (if (or (fx= sr 16000) (fx= sr 32000) (fx= sr 48000)) t
+                (error (cat "audio_rt.nodes_aec: unsupported AEC sample rate " (str sr)))))
+           (f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
            (kname (cat "adsp_w9_aec_" (str (fx/ sr 1000)) "k"))
            (regs (append (nfft/fft-const-regions "aec256" 256)
                          (list

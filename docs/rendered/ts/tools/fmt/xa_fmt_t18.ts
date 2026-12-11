@@ -1068,6 +1068,11 @@ function xafStT18FormsAndDiscovery(): unknown {
       ("(def f (v)\n" + "  (match v\n" + "    ((record (:and)) (and (and 1 2) 3))))\n"),
       all
     ),
+    xafStUnchanged(
+      "t18-fold-record-pun-shadows-import-blocked",
+      ("(module foo (export bar) (def bar () -> i64 999))\n" + "(import foo)\n" + "(defmacro match-bar (x b)\n" + "  `(match ,x\n" + "     ((record (:bar)) ,b)))\n" + "(def main (r)\n" + "  (match r\n" + "    ((record (:bar)) (+ bar 1))))\n"),
+      [true, true, true, true, true, null]
+    ),
     xafStT18Bool("t18-disc-alpha-default-uses-outer-binder", (() => {
       const [_ok, its, _tr] = xafParseCst("(let ((a 1)) (match v ((record (:a) (:b :opt b (+ a 1))) (+ a b))))");
       const nd = xafItemNode(head(its));

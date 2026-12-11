@@ -7,7 +7,9 @@
 //   2. AudioWorklet & reactive mutator-gen audio_rt module syntax/export checks.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { AlienGameHost } from '../../ext/game/web/alien_game_host.mjs';
 import {
   AlienRollbackSession,
@@ -219,6 +221,64 @@ function verifyHtmlAndRendererGuards() {
   assert.equal(comp.glCanvas.height, 1280, 'AlienCompositeRenderer must sync glCanvas height on resize');
 }
 
+// A Reset that lands while a lab tick awaits a macrotask (as fault recovery does while it instantiates a fresh Wasm)
+// must not stop the rAF tick loop: run rollback_lab.html's real module script on the real game_rollback_net.mjs.
+async function verifyLabTickLoopSurvivesReset() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'w9-lab-'));
+  const g = globalThis, keys = ['document', 'window', 'location', 'requestAnimationFrame', 'fetch', 'RTCPeerConnection'];
+  const saved = Object.fromEntries(keys.map((k) => [k, g[k]]));
+  const st = { steps: 0, boots: 0, slow: false, stop: false, h: new Map() };
+  st.fire = (id, type) => { for (const f of (st.h.get(id + ':' + type) || [])) f({}); };
+  g.__w9lab = st;
+  try {
+    fs.mkdirSync(path.join(dir, 'assets')); fs.mkdirSync(path.join(dir, 'rollback-lab'));
+    fs.copyFileSync(path.join(SITE, 'assets/game_rollback_net.mjs'), path.join(dir, 'assets/game_rollback_net.mjs'));
+    fs.writeFileSync(path.join(dir, 'assets/alien_game_host.mjs'), `const st = globalThis.__w9lab;
+export function encodeAgin() { return new Uint8Array(16); }
+export class AlienGameHost {
+  constructor() { this.state = 7; this.tick = 0; }
+  async boot() { await new Promise((r) => setTimeout(r, 2)); this.state = 7; this.tick = 0; st.boots++; return true; }
+  snapshot() { const b = new Uint8Array(68); const dv = new DataView(b.buffer); dv.setUint32(0, this.state); dv.setUint32(4, this.tick); return b; }
+  restore(s) { const dv = new DataView(s.buffer, s.byteOffset); this.state = dv.getUint32(0); this.tick = dv.getUint32(4); return 0; }
+  async stepAndRender(agin) {
+    if (st.slow) { st.slow = false; setTimeout(() => st.fire('btn-reset', 'click'), 1); await new Promise((r) => setTimeout(r, 20)); }
+    this.state = Math.imul(this.state ^ (agin.keysDown | 0) ^ (agin.ptrX | 0), 16777619) >>> 0;
+    this.tick++; st.steps++;
+    return { tick: this.tick };
+  }
+  render() {}
+}
+`);
+    const html = fs.readFileSync(path.join(SITE, 'rollback-lab/index.html'), 'utf8');
+    fs.writeFileSync(path.join(dir, 'rollback-lab/page.mjs'), html.match(/<script type="module">([\s\S]*?)<\/script>/)[1]);
+    const els = new Map();
+    g.document = { getElementById: (id) => {
+      if (!els.has(id)) els.set(id, { id, value: id === 'game-select' ? 'plasma_rift' : (id.includes('slider') ? '64' : ''), textContent: '', hidden: true, className: '',
+        addEventListener(t, f) { const k = id + ':' + t; st.h.set(k, [...(st.h.get(k) || []), f]); }, getBoundingClientRect: () => ({ left: 0, top: 0, width: 360, height: 640 }) });
+      return els.get(id);
+    } };
+    g.window = { addEventListener() {} };
+    g.location = { search: '' };
+    g.requestAnimationFrame = (cb) => (st.stop ? 0 : setTimeout(() => cb(0), 2));
+    g.fetch = async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(8) });
+    g.RTCPeerConnection = class {};
+    const until = async (pred, ms) => { const t0 = Date.now(); while (!pred()) { if (Date.now() - t0 > ms) return false; await new Promise((r) => setTimeout(r, 5)); } return true; };
+    await import(pathToFileURL(path.join(dir, 'rollback-lab/page.mjs')).href);
+    assert.ok(await until(() => st.steps >= 20, 10000), 'rollback_lab.html tick loop must start');
+    const b0 = st.boots;
+    st.slow = true;
+    assert.ok(await until(() => st.boots >= b0 + 2, 10000), 'rollback_lab.html Reset must reboot both sessions');
+    const s1 = st.steps;
+    assert.ok(await until(() => st.steps >= s1 + 20, 10000), `rollback_lab.html tick loop must survive a Reset during an in-flight tick (steps ${s1} -> ${st.steps})`);
+  } finally {
+    st.stop = true;
+    await new Promise((r) => setTimeout(r, 50));
+    for (const k of keys) { if (saved[k] === undefined) delete g[k]; else g[k] = saved[k]; }
+    delete g.__w9lab;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const r2d = await verifyRollbackConvergence('plasma_rift', path.join(SITE, 'plasma_rift/plasma_rift.wasm'));
   const r3d = await verifyRollbackConvergence('hyperion_3d', path.join(SITE, 'hyperion_3d/hyperion_3d.wasm'));
@@ -230,6 +290,7 @@ async function main() {
   const sfxBytes = new Uint8Array(fs.readFileSync(path.join(SITE, 'assets/adsp_game_sfx.unshared.wasm')));
   await verifyAudioWorkletAndEngine(sfxBytes);
   verifyHtmlAndRendererGuards();
+  await verifyLabTickLoopSurvivesReset();
 
   const au = new AlienAudioRtEngine();
   await au.initWasm(sfxBytes);

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 134 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 135 fns, 0 structs | 4 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -1636,7 +1636,7 @@ fn xav_a64_st_merge(a: Vec<Val>, b: Vec<Val>, fn_name: String, blk: i64) -> (boo
     }
 };
         let cs_saves = (if al_eq(al_at(a, 5), al_at(b, 5)) { al_at(a, 5) } else { (if (((al_at(a, 5)).len() == 0) || ((al_at(b, 5)).len() == 0)) { HashMap::new() } else { xav_a64_map_eq_inter_loop(map_keys(al_at(a, 5)), al_at(a, 5), al_at(b, 5), HashMap::new()) }) });
-        let hp_pre = (if al_eq(al_at(a, 8), al_at(b, 8)) { al_at(a, 8) } else { (if (((al_at(a, 8)).len() == 0) || ((al_at(b, 8)).len() == 0)) { HashMap::new() } else { xav_a64_map_eq_inter_loop(map_keys(al_at(a, 8)), al_at(a, 8), al_at(b, 8), HashMap::new()) }) });
+        let hp_pre = xav_a64_hp_pre_merge(al_at(a, 8), al_at(b, 8));
         let consts0 = (if al_eq(al_at(a, 13), al_at(b, 13)) { al_at(a, 13) } else { (if (((al_at(a, 13)).len() == 0) || ((al_at(b, 13)).len() == 0)) { HashMap::new() } else { xav_a64_map_eq_inter_loop(map_keys(al_at(a, 13)), al_at(a, 13), al_at(b, 13), HashMap::new()) }) });
         let consts = xav_a64_merge_disc_consts(
             consts0,
@@ -2774,43 +2774,31 @@ fn xav_a64_step_ptrs(ins: Vec<Val>, st: Vec<Val>, wmask: i64, framed: bool, sp_o
     }
 }
 
-/// Advance `hp-pre` (`r -> exact positive byte delta above x27`, or `-1` for dynamic size); clears completely
-/// whenever `x27` or `x26` is modified so stale pre-bump sums cannot re-lift `hp-rem`.
+/// Write mask of `ins` for facts anchored on the current `x27` (`hp-pre`, `hp-cand`): a call may allocate or collect,
+/// moving `x27` and `x26`, so `bl`/`blr` count as writing both.
 // local
-fn xav_a64_step_hp_pre(ins: Vec<Val>, hp_pre: XaiIntIntMap, consts: XaiIntIntMap, wmask: i64) -> XaiIntIntMap {
-    if (!((wmask & (xav_bit(27) | xav_bit(26))) == 0)) {
-        HashMap::new()
+fn xav_a64_hp_wmask(ins: Vec<Val>, wmask: i64) -> i64 {
+    if (al_eq(head(ins), sym("bl")) || al_eq(head(ins), sym("blr"))) {
+        (wmask | (xav_bit(27) | xav_bit(26)))
     } else {
-        let op = head(ins);
-        let hp0 = xav_a64_del_mask_loop(hp_pre, wmask, 0);
-        let rd = (if (pairp(tail(ins)) && al_truthy(&(fixnump(xav_i1(ins))))) { xav_i1(ins) } else { -1 });
-        if ((rd < 0) || (rd >= 31)) {
-            hp0
-        } else if ((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) && (xav_i2(ins) == 27)) {
-            let d = (if al_eq(op, sym("add-i12")) { al_wrap((xav_i3(ins) * 4096)) } else { xav_i3(ins) });
-            if (d > 0) {
-                map_put(hp0, rd, d)
-            } else {
-                hp0
-            }
-        } else if ((al_eq(op, sym("add-i")) || al_eq(op, sym("add-i12"))) && hp_pre.contains_key(xav_i2(ins))) {
-            let b = hp_pre.get(xav_i2(ins));
-            let d = (if al_eq(op, sym("add-i12")) { al_wrap((xav_i3(ins) * 4096)) } else { xav_i3(ins) });
-            if ((b > 0) && (d > 0)) {
-                map_put(hp0, rd, al_wrap((b + d)))
-            } else {
-                map_put(hp0, rd, -1)
-            }
-        } else if ((al_eq(op, sym("add-r")) || al_eq(op, sym("add-ext"))) && (xav_i2(ins) == 27)) {
-            let rm = xav_i3(ins);
-            if (consts.contains_key(rm) && (consts.get(rm) > 0)) {
-                map_put(hp0, rd, consts.get(rm))
-            } else {
-                map_put(hp0, rd, -1)
-            }
-        } else {
-            hp0
-        }
+        wmask
+    }
+}
+
+/// Advance `hp-pre` (positive 8-byte-aligned deltas above `x27` and dynamic alignment mask `100`, xav-a64-hp-pre-step).
+// local
+fn xav_a64_step_hp_pre(ins: Vec<Val>, hp_pre: XaiIntIntMap, consts: XaiIntIntMap, ubnds: XaiIntIntMap, um: i64, wmask: i64) -> XaiIntIntMap {
+    let op = head(ins);
+    if ((hp_pre.len() == 0) &&
+        (!(al_eq(op, sym("add-i")) ||
+            al_eq(op, sym("add-i12")) ||
+            al_eq(op, sym("add-r")) ||
+            al_eq(op, sym("add-ext")) ||
+            al_eq(op, sym("ubfm")) ||
+            (al_eq(op, sym("and-bm")) && (xav_i3(ins) == 61) && (xav_i4(ins) == 60))))) {
+        hp_pre
+    } else {
+        xav_a64_hp_pre_step(ins, hp_pre, consts, ubnds, um, wmask)
     }
 }
 
@@ -3577,7 +3565,7 @@ fn xav_a64_step_inst(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSet, local_l
     let e_st = if al_truthy(&(nonst_gpr)) {
         ""
     } else {
-        xav_a64_check_store(ins, st, strict_p, fn_name, idx, in_pat)
+        xav_a64_check_store(ins, st, strict_p, fn_name, idx, in_pat, al_at(ctx, 10))
     };
     if (!(e_st == "")) {
         (None, st, e_st)
@@ -3659,17 +3647,10 @@ fn xav_a64_step_inst(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSet, local_l
                 } else {
                     xav_a64_inval_disc_consts(nconsts0, ins, st, wmask, nsp)
                 };
-                let nhp_pre = if (((al_at(st, 8)).len() == 0) &&
-                        (!(al_eq(op, sym("add-i")) ||
-                            al_eq(op, sym("add-i12")) ||
-                            al_eq(op, sym("add-r")) ||
-                            al_eq(op, sym("add-ext"))))) {
-                    al_at(st, 8)
-                } else {
-                    xav_a64_step_hp_pre(ins, al_at(st, 8), al_at(st, 13), wmask)
-                };
+                let hwm = xav_a64_hp_wmask(ins, wmask);
+                let nhp_pre = xav_a64_step_hp_pre(ins, al_at(st, 8), al_at(st, 13), al_at(st, 6), al_at(st, 7), hwm);
                 let keep = (wmask ^ 2147483647);
-                let hp_cand = (if (!((wmask & (xav_bit(27) | xav_bit(26))) == 0)) { 0 } else { (al_at(st, 9) & keep) });
+                let hp_cand = (if (!((hwm & (xav_bit(27) | xav_bit(26))) == 0)) { 0 } else { (al_at(st, 9) & keep) });
                 let f0 = (al_at(st, 20) & if (al_truthy(&(is_call)) ||
                         ((al_eq(op, sym("str-x")) ||
                                 al_eq(op, sym("stur-x")) ||
@@ -4061,6 +4042,25 @@ fn xav_a64_refine_branch(imap: Vec<Val>, s: i64, e: i64, st: Vec<Val>) -> (Vec<V
                     (st, xav_a64_st_promote_crec(st, r))
                 } else if ((cc == "cc") || (cc == "lo") || (cc == "b")) {
                     (xav_a64_st_promote_crec(st, r), st)
+                } else {
+                    (st, st)
+                }
+            } else if (al_eq(op1, sym("cmp-r")) &&
+                (xav_i1(ins1) < 31) &&
+                (xav_i2(ins1) < 31) &&
+                (al_at(st, 13)).contains_key(xav_i2(ins1))) {
+                let r = xav_i1(ins1);
+                let k = (al_at(st, 13)).get(xav_i2(ins1));
+                if ((k <= 0) || (k > 1073741824)) {
+                    (st, st)
+                } else if ((cc == "hi") || (cc == "a")) {
+                    (st, xav_a64_st_with_ubnd(st, r, al_wrap((k + 1))))
+                } else if ((cc == "ls") || (cc == "be")) {
+                    (xav_a64_st_with_ubnd(st, r, al_wrap((k + 1))), st)
+                } else if ((cc == "cs") || (cc == "hs") || (cc == "ae")) {
+                    (st, xav_a64_st_with_ubnd(st, r, k))
+                } else if ((cc == "cc") || (cc == "lo") || (cc == "b")) {
+                    (xav_a64_st_with_ubnd(st, r, k), st)
                 } else {
                     (st, st)
                 }
@@ -4915,7 +4915,8 @@ pub fn xav_a64_verify_fn(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool) 
             HashMap::new(),
             HashMap::new(),
             None
-        ]
+        ],
+        HashMap::new()
     ])
 }
 
@@ -4989,7 +4990,8 @@ fn xav_a64_verify_fn_cfg(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool, 
     al_map_get_or(al_at(ctx, 1), fn_name, 1),
     mv_en,
     mv_wr,
-    al_at(ctx, 9)
+    al_at(ctx, 9),
+    (al_at(ctx, 10)).contains_key(fn_name)
 ]);
                     let (ok1, msg1) = (if al_truthy(&(ok)) { xav_a64_csp_check(fent, imap, cfg, lmod) } else { (ok, msg) });
                     (ok1, msg1, n)
@@ -5117,7 +5119,19 @@ pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i6
                     let v2_p = (nth(1, xav_mir_dump_root_of(form, "a64")) == 2);
                     let (rmv_m, t2_pm) = xav_t2_a64_air_maps(mir_fns, lmod);
                     let sa_info = xav_a64_build_sa_ret(cfgs, cfgm, mv_sets, rmv_m, mir_fns, lmod);
-                    let ctx = vec![am1, rmv_m, cfgm, None, mv_sets, t2_pm, 1, None, None, sa_info];
+                    let ctx = vec![
+                        am1,
+                        rmv_m,
+                        cfgm,
+                        None,
+                        mv_sets,
+                        t2_pm,
+                        1,
+                        None,
+                        None,
+                        sa_info,
+                        xav_t2_raw_mv_set(mir_fns, lmod)
+                    ];
                     let (ok_m, msg_m, mf, mi) = xav_a64_verify_fns_loop(mir_fns, entries, strict_p, roots, cfgm, ctx, 0, 0, xav_a64_csp_prep_form(form, lmod, mir_fns, rt_tbls));
                     if (!al_truthy(&(ok_m))) {
                         (None, xav_a64_mir_fail_msg(mir_fns, lmod, v2_p, mode, msg_m), al_wrap((nf_h + nf_l)), mf, mi)
