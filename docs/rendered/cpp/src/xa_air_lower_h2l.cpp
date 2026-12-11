@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 206 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2454,10 +2454,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
+/// True when every element in `[i, n)` of static vector datum `v` is an inline 61-bit fixnum (never BigInt/f64/heap).
+[[nodiscard]] AlVal xa_air_h2l_all_fix_vec_p(auto v, auto i, auto n) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto e = al_vec_ref(v, i);
+    if (al_is_int(e) &&
+      al_is_null(al_is_f64(e)) &&
+      (e >= int64_t{-1152921504606846976LL}) &&
+      (e <= int64_t{1152921504606846975LL})) {
+      return xa_air_h2l_all_fix_vec_p(v, al_fx_add(i, int64_t{1}), n);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
 /// Fact / kind helpers for H->L
 /// Map each module data label to its runtime kind string (`string`, `f64`, `vec`, `pair`, `bigint`); a string
-/// payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, and an `f64`
-/// payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`.
+/// payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, an `f64`
+/// payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`, and a plain subtag-104 `vec` literal's exact
+/// length under "$vl:<label>" (plus "$vf:<label>" = t when every element is a fixnum).
 [[nodiscard]] AlVal xa_air_h2l_build_data_kinds(auto data, auto acc) {
   if (al_is_null(data)) {
     return acc;
@@ -2477,6 +2495,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             return xa_sb_put(al_cat("$s:", al_nth(int64_t{0}, d)), al_nth(int64_t{2}, d), acc1);
           } else if (al_equal(k, "f64") && al_truthy(pl_p) && al_is_f64(al_nth(int64_t{2}, d))) {
             return xa_sb_put(al_cat("$f:", al_nth(int64_t{0}, d)), al_nth(int64_t{2}, d), acc1);
+          } else if (al_equal(k, "vec") && al_truthy(pl_p) && al_is_vec(al_nth(int64_t{2}, d))) {
+            const auto v = al_nth(int64_t{2}, d);
+            const auto vn = al_len(v);
+            const auto acc2 = xa_sb_put(al_cat("$vl:", al_nth(int64_t{0}, d)), vn, acc1);
+            if (al_truthy(xa_air_h2l_all_fix_vec_p(v, int64_t{0}, vn))) {
+              return xa_sb_put(al_cat("$vf:", al_nth(int64_t{0}, d)), true, acc2);
+            } else {
+              return acc2;
+            }
           } else if (al_equal(k, "bigint") &&
             al_truthy(pl_p) &&
             al_is_int(al_nth(int64_t{2}, d)) &&

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 201 fns, 0 structs | 68 effectful]
+# [Alien pure view (python) | 200 fns, 0 structs | 68 effectful]
 # effects: sys-exec=14, spawn=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3317,29 +3317,25 @@ def xal_coff_x64_valid_p(bs: str) -> bool:
             )
         )
 
-# Scan up to `lim` bytes in `bs` starting at `i` for a NUL terminator.
+# Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name within `strtab-end`).
 # local
-def xal_coff_nul_end(bs: str, i: int, lim: int) -> int:
-    if ((i >= lim) or al_num_eq(al_at(bs, i), 0)):
-        return i
-    else:
-        return xal_coff_nul_end(bs, al_wrap((i + 1)), lim)
-
-# Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name).
-# local
-def xal_coff_sym_name(bs: str, pos: int, strtab_off: int, n: int) -> str:
+def xal_coff_sym_name(bs: str, pos: int, strtab_off: int, strtab_end: int) -> str:
     if al_num_eq(xal_u32_le(bs, pos), 0):
-        soff = al_wrap((strtab_off + xal_u32_le(bs, al_wrap((pos + 4)))))
-        if ((soff < strtab_off) or (soff >= n)):
+        rel = xal_u32_le(bs, al_wrap((pos + 4)))
+        soff = al_wrap((strtab_off + rel))
+        if ((rel < 4) or (soff >= strtab_end)):
             return ""
         else:
-            return al_sub(bs, soff, xal_coff_nul_end(bs, soff, n))
+            nul = bytes_find_byte_in(bs, soff, strtab_end, 0)
+            return al_sub(bs, soff, (nul if (nul >= soff) else strtab_end))
     else:
-        return al_sub(bs, pos, xal_coff_nul_end(bs, pos, al_wrap((pos + 8))))
+        lim = al_wrap((pos + 8))
+        nul = bytes_find_byte_in(bs, pos, lim, 0)
+        return al_sub(bs, pos, (nul if (nul >= pos) else lim))
 
 # Collect all defined external symbol names (`SectionNumber > 0`, `StorageClass == 2`) from a COFF `.obj`.
 # local
-def xal_coff_ext_syms_loop(bs: str, sym_off: int, nsyms: int, strtab_off: int, n: int, idx: int, acc: XalStrlist) -> XalStrlist:
+def xal_coff_ext_syms_loop(bs: str, sym_off: int, nsyms: int, strtab_off: int, strtab_end: int, idx: int, acc: XalStrlist) -> XalStrlist:
     if (idx >= nsyms):
         return reverse(acc)
     else:
@@ -3349,10 +3345,10 @@ def xal_coff_ext_syms_loop(bs: str, sym_off: int, nsyms: int, strtab_off: int, n
         naux = al_at(bs, al_wrap((pos + 17)))
         next_idx = al_wrap((idx + al_wrap((1 + naux))))
         if ((sec > 0) and (sec < 32768) and al_num_eq(sclass, 2)):
-            nm = xal_coff_sym_name(bs, pos, strtab_off, n)
-            return xal_coff_ext_syms_loop(bs, sym_off, nsyms, strtab_off, n, next_idx, (cons(nm, acc) if (al_len(nm) > 0) else acc))
+            nm = xal_coff_sym_name(bs, pos, strtab_off, strtab_end)
+            return xal_coff_ext_syms_loop(bs, sym_off, nsyms, strtab_off, strtab_end, next_idx, (cons(nm, acc) if (al_len(nm) > 0) else acc))
         else:
-            return xal_coff_ext_syms_loop(bs, sym_off, nsyms, strtab_off, n, next_idx, acc)
+            return xal_coff_ext_syms_loop(bs, sym_off, nsyms, strtab_off, strtab_end, next_idx, acc)
 
 # Right-pad `s` with ASCII spaces to exact width `w` (truncating if longer) for `ar` headers.
 # local
@@ -3393,8 +3389,14 @@ def xal_coff_lib_pack(member_name: str, obj_bytes: str) -> str:
     sym_off = xal_u32_le(obj_bytes, 8)
     nsyms = xal_u32_le(obj_bytes, 12)
     strtab_off = al_wrap((sym_off + al_wrap((nsyms * 18))))
+    strtab_sz = (xal_u32_le(obj_bytes, strtab_off) if (al_wrap((strtab_off + 4)) <= n) else 0)
+    strtab_end = (
+        strtab_off
+        if (strtab_sz < 4)
+        else (lambda e: (e if (e < n) else n))(al_wrap((strtab_off + strtab_sz)))
+    )
     syms = (
-        xal_coff_ext_syms_loop(obj_bytes, sym_off, nsyms, strtab_off, n, 0, None)
+        xal_coff_ext_syms_loop(obj_bytes, sym_off, nsyms, strtab_off, strtab_end, 0, None)
         if ((sym_off > 0) and (nsyms > 0))
         else None
     )

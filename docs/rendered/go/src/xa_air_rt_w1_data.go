@@ -7021,6 +7021,24 @@ func xaAirRtW1dSimdPart07() any {
 					[]any{alSym("if"), []any{alSym("=="), alSym("pa"), alSym("pb")}, []any{alSym("ret"), 1}},
 					[]any{
 						alSym("if"),
+						[]any{
+							alSym("and"),
+							[]any{alSym(">="), alSym("n"), 64},
+							[]any{
+								alSym("!="),
+								[]any{
+									alSym("load"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_has_avx2_fma"}},
+									0,
+								},
+								0,
+							},
+						},
+						[]any{alSym("tailcall"), "rt_w1x_eq_bytes_avx", alSym("pa"), alSym("pb"), alSym("n")},
+					},
+					[]any{
+						alSym("if"),
 						[]any{alSym(">="), alSym("n"), 16},
 						[]any{
 							alSym("let"),

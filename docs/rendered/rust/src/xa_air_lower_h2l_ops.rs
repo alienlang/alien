@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 137 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1502,24 +1502,130 @@ pub fn xa_air_h2l_box_i64_idx(idx_op: Val, st: Val) -> Val {
     }
 }
 
-/// Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (emitting a single `l.load`
-/// with zero extra blocks when known plain subtag-104 vec + proven in-bounds constant index, skipping tag-5
-/// checks when `known-vec`, trapping `bounds` directly for known-nonneg constant OOB, and omitting cold
-/// `rt_b_vec_ref` when unreachable).
-pub fn xa_air_h2l_emit_vec_ref(v_op: Val, idx_op: Val, is_i64_idx: Val, known_fix_idx: Val, known_vec_new: Val, known_vec: Val, const_k: Val, dst: Val, st: Val) -> Val {
-    let inb = if ((!const_k.is_none()) || (!al_truthy(&(is_i64_idx)))) {
-        xa_air_h2l_vs_inb_p(dst, st)
+/// True when `idx-op` is a proven non-negative fixnum (constant `>= 0` or `(range lo hi)` fact with `lo >= 0`),
+/// so any OOB `vec-ref` on plain subtag-104 `vec` is always a fatal `bounds` trap with zero `rt_b_vec_ref` call.
+// local
+fn xa_air_h2l_facts_nonneg_p(fs: Val) -> Val {
+    if fs.is_none() {
+        None
+    } else if (pairp(head(fs)) &&
+        (head(head(fs)).to_string() == "range") &&
+        pairp(tail(head(fs))) &&
+        numberp(nth(1, head(fs))) &&
+        (!(f64p(nth(1, head(fs))))) &&
+        (nth(1, head(fs)) >= 0)) {
+        true
+    } else {
+        xa_air_h2l_facts_nonneg_p(tail(fs))
+    }
+}
+
+/// If `v-op` is defined by `(h.const (data NAME))` referencing a static subtag-104 `vec` literal in `data-map`,
+/// returns `(cons vlen all-fix-p)`, else nil.
+// local
+fn xa_air_h2l_const_vec_info(v_op: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
+    if (!(al_eq(xa_air_v_op_tag(v_op), sym("var")))) {
+        None
+    } else {
+        let ve = xa_air_v_val_entry(xa_air_v_op_arg1(v_op), valtbl);
+        if (ve.is_none() || (!((nth(5, ve)).to_string() == "h.const"))) {
+            None
+        } else {
+            let ins = xa_air_v_inst_at(xa_air_blk_insts(al_vec_ref(blocks, nth(3, ve))), nth(4, ve));
+            let args = xa_air_inst_args(ins);
+            if (!(pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-data")))) {
+                None
+            } else {
+                let dn = xa_air_v_op_arg1(head(args)).to_string();
+                let dm = xa_air_h2l_st_dkmap(st);
+                let vl = xa_sb_get_val(concat("$vl:", dn), dm);
+                if vl.is_none() {
+                    None
+                } else {
+                    cons(vl, (!(xa_sb_get_val(concat("$vf:", dn), dm)).is_none()))
+                }
+            }
+        }
+    }
+}
+
+/// True when `idx-op` is produced by `h.str.byte` (always a fixnum byte in `0..255`).
+// local
+fn xa_air_h2l_str_byte_idx_p(idx_op: Val, valtbl: Val) -> Val {
+    if al_eq(xa_air_v_op_tag(idx_op), sym("var")) {
+        {
+            let ve = xa_air_v_val_entry(xa_air_v_op_arg1(idx_op), valtbl);
+            ((!ve.is_none()) && ((nth(5, ve)).to_string() == "h.str.byte"))
+        }
     } else {
         None
+    }
+}
+
+/// True when `idx-op` carries a proven non-negative range fact, is produced by `h.str.byte`, or is a non-negative const.
+// local
+fn xa_air_h2l_idx_nonneg_p(idx_op: Val, const_k: Val, valtbl: Val) -> Val {
+    if (!const_k.is_none()) {
+        true
+    } else {
+        al_or(
+            xa_air_h2l_str_byte_idx_p(idx_op, valtbl),
+            || if al_eq(xa_air_v_op_tag(idx_op), sym("var")) {
+                xa_air_h2l_facts_nonneg_p(xa_air_v_val_facts(xa_air_v_op_arg1(idx_op), valtbl))
+            } else {
+                None
+            }
+        )
+    }
+}
+
+/// Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (emitting a single `l.load`/`l.loadx`
+/// with zero extra blocks when known plain subtag-104 vec + proven in-bounds index, skipping tag-5 checks when
+/// `known-vec`, trapping `bounds` directly for proven non-negative OOB, and omitting cold `rt_b_vec_ref` when unreachable).
+pub fn xa_air_h2l_emit_vec_ref(v_op: Val, idx_op: Val, is_i64_idx: Val, known_fix_idx: Val, nonneg_idx: Val, known_vec_new: Val, known_vec: Val, const_k: Val, cvi_inb: Val, cvi_fix: Val, dst: Val, st: Val) -> Val {
+    let inb = if al_truthy(&(cvi_inb)) {
+        cvi_inb
+    } else {
+        if ((!const_k.is_none()) || (!al_truthy(&(is_i64_idx)))) {
+            xa_air_h2l_vs_inb_p(dst, st)
+        } else {
+            None
+        }
     };
+    let efacts = (if al_truthy(&(cvi_fix)) { vec!["fix"] } else { None });
     if (al_truthy(&(known_vec_new)) && al_truthy(&(inb)) && (!const_k.is_none())) {
-        xa_air_h2l_emit_dst(
-            dst,
-            "val",
+        xa_air_h2l_emit_facts(
+            vec![vec![dst, "val"]],
             "l.load",
             vec![vec![sym("imm-type"), "val"], v_op, vec![sym("imm-i"), (11 + (8 * const_k))]],
+            efacts,
             None,
             st
+        )
+    } else if (al_truthy(&(known_vec_new)) &&
+        al_truthy(&(inb)) &&
+        (al_truthy(&(is_i64_idx)) || al_truthy(&(known_fix_idx)))) {
+        let uir = if al_truthy(&(is_i64_idx)) {
+            cons(idx_op, st)
+        } else {
+            {
+                let wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", vec![idx_op], st);
+                cons(vec![sym("var"), head(wir)], tail(wir))
+            }
+        };
+        xa_air_h2l_emit_facts(
+            vec![vec![dst, "val"]],
+            "l.loadx",
+            vec![
+                vec![sym("imm-type"), "val"],
+                v_op,
+                head(uir),
+                vec![sym("imm-i"), (if al_truthy(&(is_i64_idx)) { 8 } else { 1 })],
+                vec![sym("imm-i"), 11]
+            ],
+            efacts,
+            None,
+            tail(uir)
         )
     } else {
         let src = xa_air_h2l_st_src(st);
@@ -1529,8 +1635,9 @@ pub fn xa_air_h2l_emit_vec_ref(v_op: Val, idx_op: Val, is_i64_idx: Val, known_fi
         } else {
             (if al_truthy(&(known_fix_idx)) { known_fix_idx } else { has_const_k })
         };
+        let nn_trap = (if al_truthy(&(nonneg_idx)) { idx_known } else { None });
         let no_sblk = al_or(
-            (if al_truthy(&(known_vec_new)) { has_const_k } else { None }),
+            (if al_truthy(&(known_vec_new)) { nn_trap } else { None }),
             || if al_truthy(&(known_vec)) {
                 (if al_truthy(&(has_const_k)) { (const_k == 0) } else { None })
             } else {
@@ -1731,7 +1838,7 @@ pub fn xa_air_h2l_emit_vec_ref(v_op: Val, idx_op: Val, is_i64_idx: Val, known_fi
                     lr0
                 };
                 let bndr = xa_air_h2l_emit_fresh("b1", "l.ult", vec![ui_op, vec![sym("var"), head(lr)]], tail(lr));
-                let st5 = if al_truthy(&(has_const_k)) {
+                let st5 = if al_truthy(&(nn_trap)) {
                     {
                         let brt = xa_air_h2l_ensure_type_trap_blk("bounds", src, tail(bndr));
                         let tblk = head(brt);
@@ -1781,7 +1888,7 @@ pub fn xa_air_h2l_emit_vec_ref(v_op: Val, idx_op: Val, is_i64_idx: Val, known_fi
                 xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(svr)], src), tail(svr))
             }
         };
-        xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st9)
+        xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", efacts]], None, st9)
     }
 }
 
@@ -4534,7 +4641,12 @@ fn xa_air_h2l_lower_vec_ref_op(orig_args: Val, args: Val, valtbl: Val, blocks: V
     } else {
         xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks)
     };
-    let kvn = al_or(xa_air_h2l_known_vec_new_p(nth(0, args), valtbl), || xa_air_h2l_vs_plain_p(dst, st0));
+    let cvi = xa_air_h2l_const_vec_info(nth(0, args), valtbl, blocks, st0);
+    let kvn = if (!cvi.is_none()) {
+        true
+    } else {
+        al_or(xa_air_h2l_known_vec_new_p(nth(0, args), valtbl), || xa_air_h2l_vs_plain_p(dst, st0))
+    };
     let kv = if al_truthy(&(kvn)) {
         kvn
     } else {
@@ -4556,7 +4668,22 @@ fn xa_air_h2l_lower_vec_ref_op(orig_args: Val, args: Val, valtbl: Val, blocks: V
     };
     let ck0 = xa_air_h2l_const_nonneg_idx(nth(1, args), is_i64, b_const, 268435454);
     let ck = (if ck0.is_none() { xa_air_h2l_vs_negk(dst, st0) } else { ck0 });
-    xa_air_h2l_emit_vec_ref(nth(0, args), nth(1, args), is_i64, kfix1, kvn, kv, ck, dst, st0)
+    let nn = xa_air_h2l_idx_nonneg_p(nth(1, args), ck, valtbl);
+    let cvi_inb = if (!cvi.is_none()) {
+        if ((!ck.is_none()) && (ck < head(cvi))) {
+            true
+        } else {
+            if al_truthy(&(xa_air_h2l_str_byte_idx_p(nth(1, args), valtbl))) {
+                (head(cvi) >= 256)
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let cvi_fix = (if (!cvi.is_none()) { tail(cvi) } else { None });
+    xa_air_h2l_emit_vec_ref(nth(0, args), nth(1, args), is_i64, kfix1, nn, kvn, kv, ck, cvi_inb, cvi_fix, dst, st0)
 }
 
 /// Use a known string kind to omit the redundant length guard.
@@ -4925,7 +5052,19 @@ fn xa_air_h2l_lower_rt_at(ins: Val, dsts: Val, orig_args: Val, args: Val, facts:
     if al_truthy(&(ks)) {
         xa_air_h2l_emit_str_byte(a0, a1, None, true, kf2, ck, dst, st0)
     } else if al_truthy(&(kv)) {
-        xa_air_h2l_emit_vec_ref(a0, a1, None, kf2, kvn, true, ck, dst, st0)
+        let cvi = xa_air_h2l_const_vec_info(a0, valtbl, blocks, st0);
+        let kvn1 = (if al_truthy(&(kvn)) { kvn } else { (!cvi.is_none()) });
+        let cvi_inb = if (!cvi.is_none()) {
+            if ((!ck.is_none()) && (ck < head(cvi))) {
+                true
+            } else {
+                (if al_truthy(&(xa_air_h2l_str_byte_idx_p(a1, valtbl))) { (head(cvi) >= 256) } else { None })
+            }
+        } else {
+            None
+        };
+        let cvi_fix = (if (!cvi.is_none()) { tail(cvi) } else { None });
+        xa_air_h2l_emit_vec_ref(a0, a1, None, kf2, xa_air_h2l_idx_nonneg_p(a1, ck, valtbl), kvn1, true, ck, cvi_inb, cvi_fix, dst, st0)
     } else if (al_eq(xa_air_v_op_tag(a0), sym("var")) &&
         al_eq(xa_air_v_op_tag(a1), sym("var")) &&
         (!dst.is_none()) &&

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 248 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 251 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2643,6 +2643,31 @@ function xaAirPtwTrapRtP(rtn) {
   );
 }
 
+/**
+ * Pure read-only zero-alloc-on-return runtime callees safe inside `<fn>__pwf` twins (cannot allocate or trigger GC on
+ * any returning path, so the entry `rt_w1d_vec_writable` proof holds; `rt_b_vec_ref` is excluded because raw-f64
+ * structs box via `rt_f64_box`; `rt_b_u8_vec_eq_range` never charges sandbox fuel since twin entry proves `sandbox != 2`).
+ */
+// local
+function xaAirPtwRoRtP(rtn) {
+  return (
+    stringp(rtn) &&
+    (
+      al_equal(rtn, "rt_b_u8_vec_ref") ||
+      (
+        al_equal(rtn, "rt_b_i32_vec_ref") ||
+        (
+          al_equal(rtn, "rt_b_char_code_at") ||
+          (
+            al_equal(rtn, "rt_b_u8_vec_eq_range") ||
+            (al_equal(rtn, "rt_b_car") || al_equal(rtn, "rt_b_cdr"))
+          )
+        )
+      )
+    )
+  );
+}
+
 // local
 function xaAirPtwFbipRtP(rtn) {
   const k = xaAirPwfRtKind(rtn);
@@ -2816,7 +2841,9 @@ function xaAirPtwScanInsts(insts, i, n, callees) {
       return xaAirPtwScanInsts(insts, al_wrap((i + 1n)), n, callees);
     } else if (al_equal(op, "call.rt")) {
       const rtn = xaAirVCalleeName(args);
-      if ((al_truthy(xaAirPtwTrapRtP(rtn)) || al_truthy(xaAirPtwFbipRtP(rtn)))) {
+      if ((al_truthy(xaAirPtwTrapRtP(rtn)) ||
+        al_truthy(xaAirPtwFbipRtP(rtn)) ||
+        al_truthy(xaAirPtwRoRtP(rtn)))) {
         return xaAirPtwScanInsts(insts, al_wrap((i + 1n)), n, callees);
       } else {
         return cons(null, null);
@@ -3917,6 +3944,341 @@ function xaAirPtwExpandColdFbox(blk, b, sk, bSt, uses) {
   }
 }
 
+/**
+ * Inline a cold 1-inst `rt_fbip_u8_vec_set_u{16,32,56}` fallback block inside `<fn>__pwf` into zero-alloc `nogc`
+ * AIR-L matching `rt_w1f_u8_set_word` bit-for-bit (unsigned bounds -> `bounds` trap, non-fixnum val -> `int` trap).
+ */
+// local
+function xaAirPtwU8wStoreInsts(width, vOp, vBi, vIv, fs) {
+  const vT1 = xaAirPtwNm("wt1", fs);
+  const vS1 = xaAirPtwNm("ws1", fs);
+  const vT2 = xaAirPtwNm("wt2", fs);
+  const vS2 = xaAirPtwNm("ws2", fs);
+  const vT3 = xaAirPtwNm("wt3", fs);
+  if ((width === 2n)) {
+    return [
+      xaAirMkInst(
+        [[vT1, "i16"]],
+        "l.trunc",
+        [[sym("imm-type"), "i16"], [sym("var"), vIv]],
+        null,
+        null,
+        null
+      ),
+      xaAirMkInst(
+        null,
+        "l.storex",
+        [
+          [sym("imm-type"), "i16"],
+          vOp,
+          [sym("var"), vBi],
+          [sym("imm-i"), 1n],
+          [sym("imm-i"), 11n],
+          [sym("var"), vT1]
+        ],
+        null,
+        null,
+        null
+      )
+    ];
+  } else if ((width === 4n)) {
+    return [
+      xaAirMkInst(
+        [[vT1, "i32"]],
+        "l.trunc",
+        [[sym("imm-type"), "i32"], [sym("var"), vIv]],
+        null,
+        null,
+        null
+      ),
+      xaAirMkInst(
+        null,
+        "l.storex",
+        [
+          [sym("imm-type"), "i32"],
+          vOp,
+          [sym("var"), vBi],
+          [sym("imm-i"), 1n],
+          [sym("imm-i"), 11n],
+          [sym("var"), vT1]
+        ],
+        null,
+        null,
+        null
+      )
+    ];
+  } else {
+    return [
+      xaAirMkInst(
+        [[vT1, "i32"]],
+        "l.trunc",
+        [[sym("imm-type"), "i32"], [sym("var"), vIv]],
+        null,
+        null,
+        null
+      ),
+      xaAirMkInst(
+        null,
+        "l.storex",
+        [
+          [sym("imm-type"), "i32"],
+          vOp,
+          [sym("var"), vBi],
+          [sym("imm-i"), 1n],
+          [sym("imm-i"), 11n],
+          [sym("var"), vT1]
+        ],
+        null,
+        null,
+        null
+      ),
+      xaAirMkInst([[vS1, "i64"]], "l.shr", [[sym("var"), vIv], [sym("imm-i"), 32n]], null, null, null),
+      xaAirMkInst(
+        [[vT2, "i16"]],
+        "l.trunc",
+        [[sym("imm-type"), "i16"], [sym("var"), vS1]],
+        null,
+        null,
+        null
+      ),
+      xaAirMkInst(
+        null,
+        "l.storex",
+        [
+          [sym("imm-type"), "i16"],
+          vOp,
+          [sym("var"), vBi],
+          [sym("imm-i"), 1n],
+          [sym("imm-i"), 15n],
+          [sym("var"), vT2]
+        ],
+        null,
+        null,
+        null
+      ),
+      xaAirMkInst([[vS2, "i64"]], "l.shr", [[sym("var"), vIv], [sym("imm-i"), 48n]], null, null, null),
+      xaAirMkInst(
+        [[vT3, "i8"]],
+        "l.trunc",
+        [[sym("imm-type"), "i8"], [sym("var"), vS2]],
+        null,
+        null,
+        null
+      ),
+      xaAirMkInst(
+        null,
+        "l.storex",
+        [
+          [sym("imm-type"), "i8"],
+          vOp,
+          [sym("var"), vBi],
+          [sym("imm-i"), 1n],
+          [sym("imm-i"), 17n],
+          [sym("var"), vT3]
+        ],
+        null,
+        null,
+        null
+      )
+    ];
+  }
+}
+
+/**
+ * Inline a cold 1-inst `rt_fbip_u8_vec_set_u{16,32,56}` fallback block inside `<fn>__pwf` into zero-alloc `nogc`
+ * AIR-L matching `rt_w1f_u8_set_word` error kinds/order (`bounds` on non-fix/OOB `off`, `int` on non-fix `val`).
+ */
+// local
+function xaAirPtwExpandColdU8w(blk, b, sk, bSt, uses) {
+  const insts = xaAirBlkInsts(blk);
+  const term = xaAirBlkTerm(blk);
+  const targs = ((term === null) ? null : xaAirTermArgs(term));
+  if ((!(al_eq(sk, sym("u8")) &&
+    al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold")) &&
+    (xaAirBlkParams(blk) === null) &&
+    (xaAirVNinsts(insts) === 1n) &&
+    (!(term === null)) &&
+    al_equal(al_str(xaAirTermOp(term)), "jump") &&
+    pairp(targs) &&
+    (tail(targs) === null) &&
+    al_eq(xaAirVOpTag(head(targs)), sym("blk-ref"))))) {
+    return null;
+  } else {
+    const ins = xaAirVInstAt(insts, 0n);
+    const args = xaAirInstArgs(ins);
+    const dst = xaAirPwfDst(ins);
+    const rtn = (
+      (al_equal(xaAirPwfOp(ins), "call.rt") &&
+        (xaAirInstAttrs(ins) === null) &&
+        (xaListLen(args) === 4n) &&
+        (!(dst === null)))
+        ? xaAirVCalleeName(args)
+        : null
+    );
+    const w = (al_equal(rtn, "rt_fbip_u8_vec_set_u16") ? 2n : (al_equal(rtn, "rt_fbip_u8_vec_set_u32") ? 4n : (al_equal(rtn, "rt_fbip_u8_vec_set_u56") ? 7n : 0n)));
+    const vnm = ((w > 0n) ? xaAirPwfVar(nth(1n, args)) : null);
+    const jops = xaAirVOpArg2(head(targs));
+    if ((!((w > 0n) &&
+      (!(vnm === null)) &&
+      (!(bSt === null)) &&
+      al_eq((bSt.get(vnm) ?? null), sym("u8")) &&
+      (xaAirPtwUseCnt(uses, dst) === xaAirPtwCountVarOps(jops, dst, 0n))))) {
+      return null;
+    } else {
+      const vOp = nth(1n, args);
+      const idxOp = nth(2n, args);
+      const valOp = nth(3n, args);
+      const jbn = xaAirVOpArg1(head(targs));
+      const jargs = xaAirOptSubstOps(jops, mapPut(new Map(), dst, vOp), null);
+      const fs = al_str(b);
+      const bI1 = xaAirPtwNm("wi1", fs);
+      const bI2 = xaAirPtwNm("wi2", fs);
+      const bCv = xaAirPtwNm("wcv", fs);
+      const bStN = xaAirPtwNm("wst", fs);
+      const bOob = xaAirPtwNm("woob", fs);
+      const bTi = xaAirPtwNm("wti", fs);
+      const vWi = xaAirPtwNm("wwi", fs);
+      const vItg = xaAirPtwNm("wit", fs);
+      const vIok = xaAirPtwNm("wik", fs);
+      const vI = xaAirPtwNm("wi", fs);
+      const vN = xaAirPtwNm("wn", fs);
+      const vOkn = xaAirPtwNm("won", fs);
+      const vLim = xaAirPtwNm("wlm", fs);
+      const vIc = xaAirPtwNm("wic", fs);
+      const vWv = xaAirPtwNm("wwv", fs);
+      const vVtg = xaAirPtwNm("wvt", fs);
+      const vVok = xaAirPtwNm("wvk", fs);
+      const vIv = xaAirPtwNm("wiv", fs);
+      const b0 = xaAirMkBlk(
+        b,
+        xaAirBlkName(blk),
+        null,
+        xaAirListToVec(
+          [
+            xaAirMkInst([[vWi, "i64"]], "l.val.bits", [idxOp], null, null, null),
+            xaAirMkInst([[vItg, "i64"]], "l.and", [[sym("var"), vWi], [sym("imm-i"), 7n]], null, null, null),
+            xaAirMkInst([[vIok, "b1"]], "l.eq", [[sym("var"), vItg], [sym("imm-i"), 0n]], null, null, null)
+          ]
+        ),
+        xaAirMkTerm(
+          "br",
+          [[sym("var"), vIok], [sym("blk-ref"), bI1, null], [sym("blk-ref"), bOob, null]],
+          null,
+          null
+        ),
+        ["cold"]
+      );
+      const b1 = xaAirMkBlk(
+        0n,
+        bI1,
+        null,
+        xaAirListToVec(
+          [
+            xaAirMkInst([[vI, "i64"]], "l.sar", [[sym("var"), vWi], [sym("imm-i"), 3n]], null, null, null),
+            xaAirMkInst(
+              [[vN, "i64"]],
+              "l.load",
+              [[sym("imm-type"), "i64"], vOp, [sym("imm-i"), 3n]],
+              null,
+              null,
+              null
+            ),
+            xaAirMkInst(
+              [[vOkn, "b1"]],
+              "l.ule",
+              [[sym("imm-i"), al_wrap((w - 1n))], [sym("var"), vN]],
+              null,
+              null,
+              null
+            )
+          ]
+        ),
+        xaAirMkTerm(
+          "br",
+          [[sym("var"), vOkn], [sym("blk-ref"), bI2, null], [sym("blk-ref"), bOob, null]],
+          null,
+          null
+        ),
+        ["cold"]
+      );
+      const b2 = xaAirMkBlk(
+        0n,
+        bI2,
+        null,
+        xaAirListToVec(
+          [
+            xaAirMkInst(
+              [[vLim, "i64"]],
+              "l.sub",
+              [[sym("var"), vN], [sym("imm-i"), al_wrap((w - 1n))]],
+              null,
+              null,
+              null
+            ),
+            xaAirMkInst([[vIc, "b1"]], "l.ult", [[sym("var"), vI], [sym("var"), vLim]], null, null, null)
+          ]
+        ),
+        xaAirMkTerm(
+          "br",
+          [[sym("var"), vIc], [sym("blk-ref"), bCv, null], [sym("blk-ref"), bOob, null]],
+          null,
+          null
+        ),
+        ["cold"]
+      );
+      const b3 = xaAirMkBlk(
+        0n,
+        bCv,
+        null,
+        xaAirListToVec(
+          [
+            xaAirMkInst([[vWv, "i64"]], "l.val.bits", [valOp], null, null, null),
+            xaAirMkInst([[vVtg, "i64"]], "l.and", [[sym("var"), vWv], [sym("imm-i"), 7n]], null, null, null),
+            xaAirMkInst([[vVok, "b1"]], "l.eq", [[sym("var"), vVtg], [sym("imm-i"), 0n]], null, null, null)
+          ]
+        ),
+        xaAirMkTerm(
+          "br",
+          [[sym("var"), vVok], [sym("blk-ref"), bStN, null], [sym("blk-ref"), bTi, null]],
+          null,
+          null
+        ),
+        ["cold"]
+      );
+      const b4 = xaAirMkBlk(
+        0n,
+        bStN,
+        null,
+        xaAirListToVec(
+          cons(
+            xaAirMkInst([[vIv, "i64"]], "l.sar", [[sym("var"), vWv], [sym("imm-i"), 3n]], null, null, null),
+            xaAirPtwU8wStoreInsts(w, vOp, vI, vIv, fs)
+          )
+        ),
+        xaAirMkTerm("jump", [[sym("blk-ref"), jbn, jargs]], null, null),
+        ["cold"]
+      );
+      const b5 = xaAirMkBlk(
+        0n,
+        bOob,
+        null,
+        xaAirListToVec(null),
+        xaAirMkTerm("trap", [[sym("imm-sym"), "bounds"]], null, null),
+        ["cold"]
+      );
+      const b6 = xaAirMkBlk(
+        0n,
+        bTi,
+        null,
+        xaAirListToVec(null),
+        xaAirMkTerm("trap", [[sym("imm-sym"), "int"]], null, null),
+        ["cold"]
+      );
+      return cons(b0, [b1, b2, b3, b4, b5, b6]);
+    }
+  }
+}
+
 // local
 function xaAirPtwInlineColdBlks(blocks, b, nb, sk, nameSt, uses, acc, extra) {
   if ((b >= nb)) {
@@ -3925,7 +4287,8 @@ function xaAirPtwInlineColdBlks(blocks, b, nb, sk, nameSt, uses, acc, extra) {
     const blk = al_vec_ref(blocks, b);
     const bSt = (nameSt.get(xaAirBlkName(blk)) ?? null);
     const er0 = xaAirPtwExpandColdFbip(blk, b, sk, bSt, uses);
-    const er = ((er0 === null) ? xaAirPtwExpandColdFbox(blk, b, sk, bSt, uses) : er0);
+    const er1 = ((er0 === null) ? xaAirPtwExpandColdU8w(blk, b, sk, bSt, uses) : er0);
+    const er = ((er1 === null) ? xaAirPtwExpandColdFbox(blk, b, sk, bSt, uses) : er1);
     if ((er === null)) {
       return xaAirPtwInlineColdBlks(blocks, al_wrap((b + 1n)), nb, sk, nameSt, uses, cons(blk, acc), extra);
     } else {

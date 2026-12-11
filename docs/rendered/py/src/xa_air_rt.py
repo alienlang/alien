@@ -2657,8 +2657,9 @@ def xa_air_rt_step_expr_simd(hd, form, kstk, st):
         al_equal(hd, "vmul") or
         al_equal(hd, "veq") or
         al_equal(hd, "vgt") or
-        al_equal(hd, "vor")):
-        return xa_air_rt_eval_args(sym("vbin"), ("v.add" if al_equal(hd, "vadd") else ("v.mul" if al_equal(hd, "vmul") else ("v.or" if al_equal(hd, "vor") else ("v.cmpgt" if al_equal(hd, "vgt") else "v.cmpeq")))), [nth(1, form), nth(2, form)], None, kstk, st)
+        al_equal(hd, "vor") or
+        al_equal(hd, "vxor")):
+        return xa_air_rt_eval_args(sym("vbin"), ("v.add" if al_equal(hd, "vadd") else ("v.mul" if al_equal(hd, "vmul") else ("v.or" if al_equal(hd, "vor") else ("v.xor" if al_equal(hd, "vxor") else ("v.cmpgt" if al_equal(hd, "vgt") else "v.cmpeq"))))), [nth(1, form), nth(2, form)], None, kstk, st)
     elif al_equal(hd, "vfma"):
         return xa_air_rt_eval_args(sym("vfma"), None, [nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
     elif al_equal(hd, "vbcast"):

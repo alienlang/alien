@@ -1081,8 +1081,9 @@ object AcrQuicWire {
     }
 
     // Authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2) and fold its limits into fl,
-    // or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and,
-    // without Retry, neither side sends 0x10.
+    // or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10),
+    // 0x02 (stateless_reset_token) must be 16 bytes, 0x0d (preferred_address) must be 41 + cid_len (cid_len <= 20),
+    // and without Retry neither side sends 0x10.
     fun peerTpFlow(m: Map<Long, String>, fl: QFlow, client: Boolean, dcid: String, odcid: String): QFlow? {
         val idle = tpGet(m, 1L, 0L)
         val udp = tpGet(m, 3L, 65527L)
@@ -1096,10 +1097,22 @@ object AcrQuicWire {
         val mad = tpGet(m, 11L, 25L)
         val acl = tpGet(m, 14L, 2L)
         val migBad = (m.containsKey(12L) && !(m[12L].size == 0L))
+        val srtBad = (m.containsKey(2L) && !(m[2L].size == 16L))
+        val paBad = (m.containsKey(13L) &&
+            run {
+                val pa = m[13L]
+                (pa.size < 41L ||
+                    run {
+                        val cl = byte(pa, 24L)
+                        (cl > 20L || !(pa.size == (41L + cl)))
+                    })
+            } != null)
         val cidOk = (m.containsKey(15L) && m[15L] == dcid)
         val odcidOk = (!client || (m.containsKey(0L) && m[0L] == odcid))
         val roleOk = if (client) !m.containsKey(16L) else !(m.containsKey(0L) || m.containsKey(2L) || m.containsKey(13L) || m.containsKey(16L))
         val bad = (migBad != null ||
+            srtBad != null ||
+            paBad != null ||
             idle < 0L ||
             udp < 1200L ||
             md < 0L ||

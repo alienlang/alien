@@ -2059,34 +2059,60 @@
 ;; AVX2 byte-range equality (`rt_w1x_eq_bytes_avx_val`) and SIMD 64-bit word fill (`rt_w1x_fill64`).
 (def xa-air-rt-w1d-simd-extra-a ()
   '(
-    ;; AVX2 byte-range equality for n >= 64 returning (true)/(nil): tail-first 64B check, then 128B/iter loop and
-    ;; optional 64B block. Peak 2 YMMs (Win64-safe); vzeroupper on every exit.
+    ;; AVX2 byte-range equality for n >= 64 returning (true)/(nil): streams monotonically forward (head 32B, align `a`
+    ;; to 32B, 256B/iter disp8-biased 8x vpxor+vpor, 32B loop, tail 32B last) so HW L1/L2 stream prefetchers stay hot.
+    ;; Peak <= 5 YMMs (Win64-safe); vzeroupper on every exit.
     (routine "rt_w1x_eq_bytes_avx_val" ((a ptr) (b ptr) (n i64)) -> (val)
-      (attrs noguard)
+      (attrs noguard x64-hw-leaf)
       (impl
         (x86-64
-          (let ((all i64 4294967295))
-            (if (!= (and (vmask (veq (vload (vec i8 32) a (- n 64)) (vload (vec i8 32) b (- n 64))))
-                         (vmask (veq (vload (vec i8 32) a (- n 32)) (vload (vec i8 32) b (- n 32))))) all)
+          (let ((ae ptr (ptr+ a (- n 32)))
+                (be ptr (ptr+ b (- n 32)))
+                (z (vec i8 32) (vzero (vec i8 32))))
+            (if (!= (shl (+ (vmask (veq (vload (vec i8 32) a 0) (vload (vec i8 32) b 0))) 1) 32) 0)
               (progn (vzeroupper) (ret (nil))))
-            (let ((rem i64 (- n 1))
-                  (k i64 (shr (- n 1) 7)))
-              (while (> k 0)
-                (let ((m0 i64 (and (vmask (veq (vload (vec i8 32) a 0) (vload (vec i8 32) b 0)))
-                                   (vmask (veq (vload (vec i8 32) a 32) (vload (vec i8 32) b 32)))))
-                      (m1 i64 (and (vmask (veq (vload (vec i8 32) a 64) (vload (vec i8 32) b 64)))
-                                   (vmask (veq (vload (vec i8 32) a 96) (vload (vec i8 32) b 96))))))
-                  (if (!= (and m0 m1) all) (progn (vzeroupper) (ret (nil)))))
-                (set! a (ptr+ a 128))
-                (set! b (ptr+ b 128))
-                (set! k (- k 1)))
-              (if (!= (and rem 64) 0)
-                (if (!= (and (vmask (veq (vload (vec i8 32) a 0) (vload (vec i8 32) b 0)))
-                             (vmask (veq (vload (vec i8 32) a 32) (vload (vec i8 32) b 32)))) all)
+            (let* ((adv i64 (- 32 (and (ptr->i64 a) 31)))
+                   (rem i64 (- n adv)))
+              (set! a (ptr+ a adv))
+              (set! b (ptr+ b adv))
+              (if (>= rem 256)
+                (progn
+                  (set! a (ptr+ a 128))
+                  (set! b (ptr+ b 128))
+                  (while (>= rem 256)
+                    (let* ((m0 (vec i8 32) (vor (vxor (vload (vec i8 32) a -128) (vload (vec i8 32) b -128))
+                                                (vxor (vload (vec i8 32) a -96) (vload (vec i8 32) b -96))))
+                           (m1 (vec i8 32) (vor (vxor (vload (vec i8 32) a -64) (vload (vec i8 32) b -64))
+                                                (vxor (vload (vec i8 32) a -32) (vload (vec i8 32) b -32))))
+                           (m01 (vec i8 32) (vor m0 m1))
+                           (m2 (vec i8 32) (vor (vxor (vload (vec i8 32) a 0) (vload (vec i8 32) b 0))
+                                                (vxor (vload (vec i8 32) a 32) (vload (vec i8 32) b 32))))
+                           (m3 (vec i8 32) (vor (vxor (vload (vec i8 32) a 64) (vload (vec i8 32) b 64))
+                                                (vxor (vload (vec i8 32) a 96) (vload (vec i8 32) b 96)))))
+                      (if (!= (shl (+ (vmask (veq (vor m01 (vor m2 m3)) z)) 1) 32) 0)
+                        (progn (vzeroupper) (ret (nil)))))
+                    (set! a (ptr+ a 256))
+                    (set! b (ptr+ b 256))
+                    (set! rem (- rem 256)))
+                  (set! a (ptr+ a -128))
+                  (set! b (ptr+ b -128))))
+              (while (>= rem 32)
+                (if (!= (shl (+ (vmask (veq (vload (vec i8 32) a 0) (vload (vec i8 32) b 0))) 1) 32) 0)
+                  (progn (vzeroupper) (ret (nil))))
+                (set! a (ptr+ a 32))
+                (set! b (ptr+ b 32))
+                (set! rem (- rem 32)))
+              (if (> rem 0)
+                (if (!= (shl (+ (vmask (veq (vload (vec i8 32) ae 0) (vload (vec i8 32) be 0))) 1) 32) 0)
                   (progn (vzeroupper) (ret (nil))))))
             (vzeroupper)
             (ret (true))))
-        (portable (ret (nil)))))
+        (portable (tailcall "rt_w1d_eq_bytes_val" (ptr->i64 pa) n (ptr->i64 pb) n))))
+
+    ;; Tail-callable i64 (1/0) wrapper around `rt_w1x_eq_bytes_avx_val` so `rt_w1x_eq_bytes` stays a 0-prologue leaf.
+    (routine "rt_w1x_eq_bytes_avx" ((pa i64) (pb i64) (n i64)) -> (i64)
+      (attrs noguard noinline)
+      (ret (select (== (val->i64 (call "rt_w1x_eq_bytes_avx_val" (i64->ptr pa) (i64->ptr pb) n)) 7) 0 1)))
 
     ;; SIMD 64-bit word fill over nw words at dp, returning res for frameless tail-call dispatch from *-vec-make.
     ;; Uses 128B/iter AVX2 stores (1 YMM, Win64-safe), 64B/iter SSE2/NEON stores, and 4x8B portable scalar stores.

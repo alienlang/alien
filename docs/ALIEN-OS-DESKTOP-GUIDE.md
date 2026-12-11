@@ -94,7 +94,7 @@ AlienOS Desktop separates every application, media decoder, browser tab, and sys
 Verified metrics from [`bench/alien_os/desktop_results.json`](../bench/alien_os/desktop_results.json) (byte-exact `1280x40` strip FNV-1a `1105983313066077` across Alien Native, C11 `-O3`, V8 JS, and Alien Wasm32) and `build_desktop.aln`:
 
 - **Cold Kernel Footprint (`alien_os_desktop.wasm`, with built-in persistent AlienFS, WM 2.0, Capability Clipboard, AlienStore staging & Lean-extracted session/V2 SMs):**
-  - **506.7 KiB** gzip (`518,862 B` gzip `<= 521,420 B` cap / `1,391,983 B` raw)
+  - **444.4 KiB** gzip (`455,022 B` gzip `<= 521,420 B` cap / `1,177,919 B` raw)
   - **0** Wasm imports (`18` C-ABI exports)
   - **0 B** `T2` desktop symbol delta
 - **Lazy Opt-In Wasm32 Modules (`0 B` fetched on cold boot):**
@@ -102,17 +102,17 @@ Verified metrics from [`bench/alien_os/desktop_results.json`](../bench/alien_os/
   - `alien_term.wasm` (`dom=4` TC1): **~13.7 KiB** gzip (`<= 45 KiB` cap, `<= 64` pages)
   - `alien_calc.wasm` (signed `AOSPKG2` Store demo, TC1): **~15.2 KiB** gzip (`<= 35 KiB` cap, `<= 64` pages)
   - `alien_pkg_verify.wasm` (hybrid Ed25519 + ML-DSA-65 `AOSPKG2` verifier): **~110 KiB** gzip (`<= 160 KiB` cap, `0` imports)
-  - `alien_browser_v16.wasm`: **246.7 KiB** gzip (`252,615 B` gz / `672,141 B` raw, `0` imports)
-- **Compositor & Input Routing Latency (Native x86-64, `host_load_1m = 81.26`):**
-  - **14.00 us** p50 `1280x800` 10% clustered damage composition (**1.01x** faster than C11 `-O3` at `14.17 us`, **1.53x** faster than V8 JS at `21.48 us`)
-  - **170.08 us** p50 (`201.91 us` p99) `1280x800` 100% full damage composition (**1.37x** faster than C11 `-O3` at `233.31 us` / `298.06 us`)
-  - **0.032 us** (`32 ns`) p50 input focus routing; **23 ns** p50 (`25 ns` p99) `Root6` commit guard; **11.64 us** `Compact48` decode; **1.99 ms** still PNG encode
-  - **11.00 us** p50 TCB strip verification and paint (**1.60x** faster than C11 full strip `17.55 us`, **9.18x** faster than V8 JS at `101.02 us`)
+  - `alien_browser_v16.wasm`: **236.1 KiB** gzip (`241,764 B` gz / `632,695 B` raw, `0` imports)
+- **Compositor & Input Routing Latency (Native x86-64, `host_load_1m = 40.23`):**
+  - **11.91 us** p50 (`23.92 us` p99) `1280x800` 10% clustered damage composition (parity with C11 `-O3` at `11.78 us` p50 with **1.49x** tighter p99 vs `35.74 us`, **1.76x** faster than V8 JS at `20.98 us`)
+  - **160.43 us** p50 (`202.25 us` p99) `1280x800` 100% full damage composition (**1.12x** faster than C11 `-O3` at `179.66 us` / `222.00 us`, **1.10x** faster than V8 JS at `176.52 us` / `402.84 us`)
+  - **0.031 us** (`31 ns`) p50 input focus routing; **1 ns** p50 (`2 ns` p99) inlined `Root6` commit guard (C11 `desktop_c_ref.c` marks `root6_commit_ok` `noinline, noipa` -> `9 ns`, different call contract; V8 JS `15.64 ns`); **11.96 us** `Compact48` decode; **1.82 ms** still PNG encode
+  - **5.64 us** p50 (`7.94 us` p99) safe dynamic 1-row L1 TCB strip self-check (hardcoded raw-pointer C11 1-row L1 ref `3.49 us`; full 204.8 KiB scratch render+compare: C11 `12.92 us`, V8 JS fresh-alloc+render `95.67 us`)
 - **Compositor & Input Routing Latency (`T3-Wasm`):**
-  - **14.48 us** p50 `1280x800` 10% clustered damage composition (**1.48x** faster p50, **8.66x** tighter p99 vs V8 JS at `21.48 us` / `127.76 us`)
-  - **190.20 us** p50 (`204.99 us` p99) `1280x800` 100% full damage composition (**1.09x** tighter p99 vs V8 JS at `163.97 us` / `224.29 us`)
-  - **0.18 us** p50 input focus routing; **19.94 ns** p50 (`20.63 ns` p99, **1.49x** tighter p99 vs V8 JS) `Root6`; **53.83 us** `Compact48`
-  - **35.36 us** p50 TCB strip verification and paint (**2.86x** faster p50 and **14.35x** tighter p99 vs V8 JS at `101.02 us` / `531.68 us`)
+  - **14.88 us** p50 (`15.44 us` p99) `1280x800` 10% clustered damage composition (**1.41x** faster p50, **5.90x** tighter p99 vs V8 JS at `20.98 us` / `91.14 us`)
+  - **186.78 us** p50 (`219.26 us` p99) `1280x800` 100% full damage composition (**1.84x** tighter p99 vs V8 JS at `176.52 us` / `402.84 us`)
+  - **0.16 us** p50 input focus routing; **1.85 ns** p50 (`2.25 ns` p99) inlined `Root6`; **53.95 us** `Compact48`
+  - **32.06 us** p50 (`34.34 us` p99) 1-row L1 TCB strip self-check (vs V8 JS full 204.8 KiB scratch alloc+render at `95.67 us` / `1,622.71 us`)
 
 ---
 

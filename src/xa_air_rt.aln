@@ -2301,16 +2301,16 @@
 ;; Lowers the SIMD vector expression ops of xa-air-rt-step-expr; errors on any unsupported op.
 (def- xa-air-rt-step-expr-simd (hd form kstk st)
   (cond
-    ;; SIMD vectors: (vload TY base off), (vadd a b), (vmul a b), (veq a b), (vgt a b), (vor a b), (vfma a b c) = a*b+c,
-    ;; (vbcast TY x), (vzero TY), (vmask v) -> i64 lane-MSB bitmask, (vwiden TY v) widens the low lanes
-    ;; (f32 -> f64, i32 -> i64), (vget TY v k) extracts lane k (scalar TY) or half k (vector TY),
+    ;; SIMD vectors: (vload TY base off), (vadd a b), (vmul a b), (veq a b), (vgt a b), (vor a b), (vxor a b),
+    ;; (vfma a b c) = a*b+c, (vbcast TY x), (vzero TY), (vmask v) -> i64 lane-MSB bitmask, (vwiden TY v) widens
+    ;; the low lanes (f32 -> f64, i32 -> i64), (vget TY v k) extracts lane k (scalar TY) or half k (vector TY),
     ;; (vred OP v) folds the lanes with OP (add mul min max and or xor; integer min/max signed) to the element type.
     ((equal hd "vload")
      (xa-air-rt-eval-args 'vload (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form) (nth 3 form)) nil kstk st))
-    ((or (equal hd "vadd") (equal hd "vmul") (equal hd "veq") (equal hd "vgt") (equal hd "vor"))
+    ((or (equal hd "vadd") (equal hd "vmul") (equal hd "veq") (equal hd "vgt") (equal hd "vor") (equal hd "vxor"))
      (xa-air-rt-eval-args 'vbin
        (cond ((equal hd "vadd") "v.add") ((equal hd "vmul") "v.mul") ((equal hd "vor") "v.or")
-             ((equal hd "vgt") "v.cmpgt") (t "v.cmpeq"))
+             ((equal hd "vxor") "v.xor") ((equal hd "vgt") "v.cmpgt") (t "v.cmpeq"))
        (list (nth 1 form) (nth 2 form)) nil kstk st))
     ((equal hd "vfma")
      (xa-air-rt-eval-args 'vfma nil (list (nth 1 form) (nth 2 form) (nth 3 form)) nil kstk st))

@@ -924,8 +924,9 @@ def acr_quic_wire__tp_stream_count(m: dict[int, str], id: int, dflt: int) -> int
             return -1
 
 # Authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2) and fold its limits into fl,
-# or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and,
-# without Retry, neither side sends 0x10.
+# or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10),
+# 0x02 (stateless_reset_token) must be 16 bytes, 0x0d (preferred_address) must be 41 + cid_len (cid_len <= 20),
+# and without Retry neither side sends 0x10.
 def acr_quic_wire__peer_tp_flow(m: dict[int, str], fl: AcrQuicWire__QFlow, client: bool, dcid: str, odcid: str) -> AcrQuicWire__QFlow | None:
     idle = acr_quic_wire__tp_get(m, 1, 0)
     udp = acr_quic_wire__tp_get(m, 3, 65527)
@@ -939,6 +940,22 @@ def acr_quic_wire__peer_tp_flow(m: dict[int, str], fl: AcrQuicWire__QFlow, clien
     mad = acr_quic_wire__tp_get(m, 11, 25)
     acl = acr_quic_wire__tp_get(m, 14, 2)
     mig_bad = (al_bool((12 in m)) and al_bool((not al_num_eq(al_len(m.get(12)), 0))))
+    srt_bad = (al_bool((2 in m)) and al_bool((not al_num_eq(al_len(m.get(2)), 16))))
+    pa_bad = (
+        (
+            lambda pa:
+                (
+                    True
+                    if (al_len(pa) < 41)
+                    else (
+                        lambda cl:
+                            (al_bool((cl > 20)) or al_bool((not al_num_eq(al_len(pa), al_wrap((41 + cl))))))
+                    )(al_at(pa, 24))
+                )
+        )(m.get(13))
+        if (13 in m)
+        else None
+    )
     cid_ok = (al_bool((15 in m)) and al_equal(m.get(15), dcid))
     odcid_ok = (al_bool((not al_truthy(client))) or (al_bool((0 in m)) and al_equal(m.get(0), odcid)))
     role_ok = (
@@ -950,24 +967,32 @@ def acr_quic_wire__peer_tp_flow(m: dict[int, str], fl: AcrQuicWire__QFlow, clien
         mig_bad
         if al_truthy(mig_bad)
         else (
-            al_bool((idle < 0)) or
-            (
-                al_bool((udp < 1200)) or
-                (
-                    al_bool((md < 0)) or
+            srt_bad
+            if al_truthy(srt_bad)
+            else (
+                pa_bad
+                if al_truthy(pa_bad)
+                else (
+                    al_bool((idle < 0)) or
                     (
-                        al_bool((bl < 0)) or
+                        al_bool((udp < 1200)) or
                         (
-                            al_bool((br < 0)) or
+                            al_bool((md < 0)) or
                             (
-                                al_bool((uni < 0)) or
+                                al_bool((bl < 0)) or
                                 (
-                                    al_bool((mb < 0)) or
+                                    al_bool((br < 0)) or
                                     (
-                                        al_bool((mu < 0)) or
+                                        al_bool((uni < 0)) or
                                         (
-                                            al_bool((ade < 0)) or
-                                            (al_bool((ade > 20)) or (al_bool((mad < 0)) or (al_bool((mad >= 16384)) or al_bool((acl < 2)))))
+                                            al_bool((mb < 0)) or
+                                            (
+                                                al_bool((mu < 0)) or
+                                                (
+                                                    al_bool((ade < 0)) or
+                                                    (al_bool((ade > 20)) or (al_bool((mad < 0)) or (al_bool((mad >= 16384)) or al_bool((acl < 2)))))
+                                                )
+                                            )
                                         )
                                     )
                                 )

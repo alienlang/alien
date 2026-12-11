@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 255 fns, 0 structs | 41 effectful]
-% effects: sys-exec=9, spawn=1
+% [Alien pure view (erlang) | 256 fns, 0 structs | 42 effectful]
+% effects: sys-exec=10, spawn=1
 -module(alien_mod).
 -export([xal_min2/2, xal_list_len_acc/2, xal_list_len/1, xal_rev_append/2, xal_align_pad/2, xal_page_align_4096/1, xal_slice_opt/3, xal_repeat_chunk/3, xal_zeros/1, xal_nops/1, xal_a64_nops/1, xal_bytes_of_loop/2, xal_bytes_of/1, xal_u32_to_i32/1, xal_check_range/4, xal_check_sec_len/2, xal_read_u32_at/2, xal_read_u64_at/2, xal_read_slice_at/4, xal_split_prefix/3, xal_v256_chunks/2, xal_list_to_v256/1, xal_v256_ref/2, xal_str_cmp_byte_loop/4, xal_str_cmp_loop/4, xal_str_lt_/2, xal_merge_str_car/3, xal_merge_str_pass/2, xal_runs_str_car/3, xal_msort_str_runs/1, xal_sort_by_car_str/1, xal_merge_str_list/3, xal_merge_str_list_pass/2, xal_runs_str_list/3, xal_msort_str_list_runs/1, xal_sort_str_list/1, xal_merge_fx_car/3, xal_merge_fx_pass/2, xal_runs_fx_car/3, xal_msort_fx_runs/1, xal_sort_by_car_fx/1, xal_merge_vdesc/4, xal_merge_vdesc_pass/3, xal_runs_vdesc/4, xal_msort_vdesc_runs/2, xal_sort_vdesc/2, xal_rfind_byte/3, xal_path_dirname/1, xal_path_basename/1, xal_path_join/2, xal_strip_ext/1, xal_is_stem_ok/1, xal_safe_stem_loop/5, xal_safe_stem/2, xal_mkdir_p_loop/3, xal_mkdir_p/1, xal_atomic_write_ts/5, xal_atomic_write/4, xal_mac_msg/2, xal_mac_path/1, xal_lstat_or_err/1, xal_stat_quiet/1, xal_lstat_quiet/1, xal_readlink_quiet/1, xal_read_regular/1, xal_read_authentic/2, xal_read_authentic_notry/2, xal_authentic_p/2, xal_read_plan_objects/3, xal_plan_obj_worker/2, xal_spawn_plan_workers/4, xal_plan_pool_loop/3, xal_mk_idx_path_jobs/3, xal_collect_plan_raws/4, xal_atomic_write_auth_ts/6, xal_atomic_write_auth/5, xal_sh_me_script/0, xal_chk_pfx_script/0, xal_pgsafe_defs_script/0, xal_check_ancestors_script/0, xal_cache_secret_script/0, xal_resolve_cache_secret_with_path/0, xal_output_staging/1, xal_rm_empty_stage/1, xal_publish_elf/2, xal_publish_elf_with_stage/3, xal_hex_ch/1, xal_hash16/1, xal_hash8/1, xal_hash16_multi_loop/2, xal_hash16_multi/1, xal_sha256_hex/1, xal_frame_parts_loop/2, xal_sha256_multi_hex/1, xal_hex_nib/1, xal_hex_dec_tail/4, xal_hex_dec_u32/5, xal_hex_decode/3, xal_hex_enc_loop/4, xal_hex_encode/1, xal_parse_int_digits/4, xal_parse_int_slice/3, xal_all_digits_slice/3, xal_is_int_slice/3, xal_parse_u60_digits/4, xal_parse_u60_slice/3, xal_obj_has_local_pfx/1, xal_body_suffix_p/1, xal_body_name_closures/2, xal_is_private_sym/3, xal_is_private_text_sym/2, xal_split_defs_loop/8, xal_split_defs/7, xal_split_cdata_defs_loop/8, xal_split_cdata_defs/3, xal_intern_rels_loop/6, xal_intern_rels/5, xal_pack_rel_pairs_loop/2, xal_pack_rel_pairs/1, xal_tag_off29/2, xal_untag_rel_pairs/2, xal_pack_rel_pairs_a64/1, xal_pack_syms_loop/2, xal_parse_cdata_ref/3, xal_pack_exports_loop/5, xal_has_start_def/1, xal_pack_u64_map_loop/3, xal_pack_u64_map/1, xal_unpack_u64_map_loop/4, xal_unpack_u64_map/1, xal_build_cdata_off_map/2, xal_pack_btbl_field/5, xal_pack_btbl_loop/4, xal_build_obj_full/17, xal_build_obj_arch/15, xal_build_obj/14, xal_encode_xao2/1, xal_btbl_field_end/5, xal_validate_btbl_bin/4, xal_cchk_mask_valid_p/1, xal_validate_cchk_bin/3, xal_decode_xao2/1, xal_decode_xao2_safe/1, xal_load_xao2_file/2, xal_unpack_syms_v256_loop/4, xal_unpack_syms_v256/1, xal_esc_rep/1, xal_esc_loop/5, xal_esc/1, xal_unesc_loop/5, xal_unesc_slice/3, xal_ser_defs_loop/5, xal_ser_rels_loop/6, xal_read_exp_field_str/2, xal_ser_exports_loop/4, xal_ser_btbl_loop/4, xal_ser_uniq_lines_loop/5, xal_a64_rel_tag/1, xal_ser_a64_rels_loop/5, xal_serialize_xao1/1, xal_is_line_ws/1, xal_skip_ws_l/3, xal_trim_ws_r/3, xal_scan_nonws/3, xal_next_tok/3, xal_parse_def_args/3, xal_parse_rel_args/3, xal_parse_exp_args/3, xal_parse_btbl_args/3, xal_check_btbl_field_bounds/6, xal_check_exports_bounds/4, xal_check_btbl_bounds/4, xal_parse_uniq_args/3, xal_parse_flag_arg/3, xal_check_defs_bounds/5, xal_check_rels_bounds/5, xal_xao1_finish/2, xal_xao1_sec_len_ok/2, xal_parse_a64_rel_line/7, xal_xao1_line/5, xal_parse_xao1_loop/5, xal_parse_xao1/1, xal_macho_arm64_valid_p/1, xal_dbg_obj_cli_flags/3, xal_build_macho_manifest/6]).
 -export_type([xal_strlist/0, xal_intlist/0, xal_veclist/0, xal_intmap/0, xal_strset/0, xal_vecmap/0, xal_idxintmap/0, xal_idxset/0, xal_idxstrmap/0, xal_idxvecmap/0, xal_uniqstrset/0, xal_uniqintmap/0, xal_uniqvecmap/0, xal_uniqanymap/0, xal_ownermaskmap/0, xal_uniqownermaskmap/0, xal_strpair/0, xal_strintpair/0, xal_intstrpair/0, xal_intpair/0, xal_idxobjpair/0, xal_stranypair/0, xal_strv256/0]).
@@ -2077,7 +2077,7 @@ end)))),
         end | al_cons(bytes_u32(Flags), xal_rev_append(xal_u32_lens_rev(Secs8, nil), al_cons(bytes_u32(UteU32), Secs8)))]
     ).
 
-%% Return the next packed BTBL field offset, or -1 for truncated or out-of-bounds data.
+%% Return the next packed BTBL/EXPORT field offset, or -1 for truncated or out-of-bounds data.
 % -spec xal_btbl_field_end(string(), integer(), integer(), integer(), integer()) -> integer().
 xal_btbl_field_end(Bin, Pos, N, Clen, Need) ->
     P1 = al_wrap((Pos + 4)),
@@ -2090,10 +2090,10 @@ xal_btbl_field_end(Bin, Pos, N, Clen, Need) ->
                 case (P2 > N) of
                     true -> -1;
                     false ->
-                        End = al_wrap((P2 + bytes_u32_at(Bin, P1))),
-                        case (End =< N) of
-                            true -> End;
-                            false -> -1
+                        Slen = bytes_u32_at(Bin, P1),
+                        case ((Slen > 268435456) orelse (Slen > al_wrap((N - P2)))) of
+                            true -> -1;
+                            false -> al_wrap((P2 + Slen))
                         end
                 end;
                 false -> case (al_wrap((Off + Need)) =< Clen) of
@@ -2228,18 +2228,94 @@ xal_validate_defs_bin(Bin, Pos, End, MaxOff) ->
         end
     end.
 
-%% Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`).
+%% Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`), returning entry count or -1 if malformed.
 % local
-% -spec xal_validate_syms_bin(string(), integer(), integer()) -> boolean().
-xal_validate_syms_bin(Bin, Pos, End) ->
+% -spec xal_count_syms_bin(string(), integer(), integer(), integer()) -> integer().
+xal_count_syms_bin(Bin, Pos, End, Cnt) ->
+    case (Pos >= End) of
+        true -> case (Pos =:= End) of
+            true -> Cnt;
+            false -> -1
+        end;
+        false -> case (al_wrap((Pos + 4)) > End) of
+            true -> -1;
+            false -> Slen = bytes_u32_at(Bin, Pos),
+            case ((Slen > 268435456) orelse (Slen > al_wrap((End - al_wrap((Pos + 4)))))) of
+                true -> -1;
+                false -> xal_count_syms_bin(Bin, al_wrap((al_wrap((Pos + 4)) + Slen)), End, al_wrap((Cnt + 1)))
+            end
+        end
+    end.
+
+%% Validate packed EXPORT records (`[u32 fnlen, fn, clo-field, cstr-field, u32 arity]*`) and local .cdata bounds.
+% local
+% -spec xal_validate_exports_bin(string(), integer(), integer(), integer()) -> boolean().
+xal_validate_exports_bin(Bin, Pos, End, Clen) ->
     case (Pos >= End) of
         true -> (Pos =:= End);
         false -> case (al_wrap((Pos + 4)) > End) of
             true -> nil;
-            false -> Slen = bytes_u32_at(Bin, Pos),
-            case ((Slen > 268435456) orelse (Slen > al_wrap((End - al_wrap((Pos + 4)))))) of
+            false -> Fnlen = bytes_u32_at(Bin, Pos),
+            case ((Fnlen > 268435456) orelse (Fnlen > al_wrap((End - al_wrap((Pos + 4)))))) of
                 true -> nil;
-                false -> xal_validate_syms_bin(Bin, al_wrap((al_wrap((Pos + 4)) + Slen)), End)
+                false ->
+                    P1 = al_wrap((al_wrap((Pos + 4)) + Fnlen)),
+                    P2 = xal_btbl_field_end(Bin, P1, End, Clen, 16),
+                    case (P2 < 0) of
+                        true -> nil;
+                        false ->
+                            P3 = xal_btbl_field_end(Bin, P2, End, Clen, 8),
+                            case (P3 >= 0) of
+                                true ->
+                                    case (al_wrap((P3 + 4)) =< End) of
+                                        true ->
+                                            xal_validate_exports_bin(Bin, al_wrap((P3 + 4)), End, Clen);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end
+                    end
+            end
+        end
+    end.
+
+%% Validate packed relocation records (`[u32 off, u32 tc]*`): patch site bounds, local section bounds, and ext sym index.
+% local
+% -spec xal_validate_rels_bin(string(), integer(), integer(), list(integer()), integer(), boolean(), boolean()) -> boolean().
+xal_validate_rels_bin(Bin, Pos, End, SecLens, Nsyms, IsText, IsA64) ->
+    case (Pos >= End) of
+        true -> (Pos =:= End);
+        false -> case (al_wrap((Pos + 8)) > End) of
+            true -> nil;
+            false -> RawOff = bytes_u32_at(Bin, Pos),
+            Tc = bytes_u32_at(Bin, al_wrap((Pos + 4))),
+            SiteOk = case (al_truthy(IsText) andalso al_truthy(IsA64)) of
+                true -> Kind = (RawOff bsr 29),
+                Off = (RawOff band 536870911),
+                Sz = case (Kind >= 2) of
+                    true -> 8;
+                    false -> 4
+                end,
+                ((Kind =< 3) andalso
+                    ((Kind =:= 3) orelse ((Off band 3) =:= 0)) andalso
+                    (al_wrap((Off + Sz)) =< al_at(SecLens, 0)));
+                false -> case al_truthy(IsText) of
+                    true -> (al_wrap((RawOff + 4)) =< al_at(SecLens, 0));
+                    false -> (al_wrap((RawOff + 8)) =< al_at(SecLens, 3))
+                end
+            end,
+            TgtOk = case (Tc >= 2147483648) of
+                true -> ((Tc band 536870911) =< al_at(SecLens, ((Tc bsr 29) band 3)));
+                false -> (Tc < Nsyms)
+            end,
+            case al_truthy(SiteOk) of
+                true ->
+                    case al_truthy(TgtOk) of
+                        true ->
+                            xal_validate_rels_bin(Bin, al_wrap((Pos + 8)), End, SecLens, Nsyms, IsText, IsA64);
+                        false -> nil
+                    end;
+                false -> nil
             end
         end
     end.
@@ -2302,6 +2378,8 @@ xal_decode_xao2(Raw) ->
                 true -> nil;
                 false -> UteRaw
             end,
+            Nsyms = xal_count_syms_bin(Raw, al_at(Pv, 12), al_at(Pv, 13), 0),
+            SecLens = al_vec([LTb, LGb, LMb, LCb]),
             case (not ((Flags band -32) =:= 0)) of
                 true -> error("Malformed XAO7 flags");
                 false -> case (LId =:= 0) of
@@ -2315,11 +2393,14 @@ xal_decode_xao2(Raw) ->
                                 false -> case ((not (Ute =:= nil orelse Ute =:= [])) andalso
                                     ((Ute < 0) orelse (Ute > LTb) orelse (al_truthy(IsA64) andalso (not ((Ute band 3) =:= 0))))) of
                                     true -> error("Malformed XAO7 user_text_end");
-                                    false -> case (not (al_truthy(xal_validate_defs_bin(Raw, al_at(Pv, 6), al_at(Pv, 7), LTb)) andalso
+                                    false -> case (not ((Nsyms >= 0) andalso
+                                        al_truthy(xal_validate_defs_bin(Raw, al_at(Pv, 6), al_at(Pv, 7), LTb)) andalso
                                         al_truthy(xal_validate_defs_bin(Raw, al_at(Pv, 7), al_at(Pv, 8), LGb)) andalso
                                         al_truthy(xal_validate_defs_bin(Raw, al_at(Pv, 8), al_at(Pv, 9), LMb)) andalso
                                         al_truthy(xal_validate_defs_bin(Raw, al_at(Pv, 9), al_at(Pv, 10), LCb)) andalso
-                                        al_truthy(xal_validate_syms_bin(Raw, al_at(Pv, 12), al_at(Pv, 13))) andalso
+                                        al_truthy(xal_validate_rels_bin(Raw, al_at(Pv, 10), al_at(Pv, 11), SecLens, Nsyms, true, IsA64)) andalso
+                                        al_truthy(xal_validate_rels_bin(Raw, al_at(Pv, 11), al_at(Pv, 12), SecLens, Nsyms, nil, IsA64)) andalso
+                                        al_truthy(xal_validate_exports_bin(Raw, al_at(Pv, 13), al_at(Pv, 14), LCb)) andalso
                                         al_truthy(xal_validate_defs_bin(Raw, al_at(Pv, 14), al_at(Pv, 15), -1)) andalso
                                         al_truthy(xal_validate_u64_tbl_bin(Raw, al_at(Pv, 15), al_at(Pv, 16))) andalso
                                         al_truthy(xal_validate_u64_tbl_bin(Raw, al_at(Pv, 16), al_at(Pv, 17))) andalso
@@ -3506,7 +3587,7 @@ xal_macho_find_symtab(Bs, Off, Rem, N) ->
 %% Extract all external defined (`N_SECT | N_EXT`, non-stab, non-private-ext) symbol names from a Mach-O 64-bit symtab.
 % local
 % -spec xal_macho_collect_ext_syms(string(), integer(), integer(), integer(), integer(), integer(), integer(), xal_strlist()) -> xal_strlist().
-xal_macho_collect_ext_syms(Bs, Symoff, I, Nsyms, Stroff, Strsize, N, Acc) ->
+xal_macho_collect_ext_syms(Bs, Symoff, I, Nsyms, Stroff, Strlim, N, Acc) ->
     case (I >= Nsyms) of
         true -> Acc;
         false ->
@@ -3516,20 +3597,13 @@ xal_macho_collect_ext_syms(Bs, Symoff, I, Nsyms, Stroff, Strsize, N, Acc) ->
                 false ->
                     Strx = xal_u32_le(Bs, Eoff),
                     Ntype = al_at(Bs, al_wrap((Eoff + 4))),
-                    case ((Ntype =:= 15) andalso
-                        (Strx > 0) andalso
-                        (Strx < Strsize) andalso
-                        (al_wrap((Stroff + Strx)) < N)) of
+                    case ((Ntype =:= 15) andalso (Strx > 0) andalso (al_wrap((Stroff + Strx)) < Strlim)) of
                         true ->
                             S0 = al_wrap((Stroff + Strx)),
-                            Lim = case (al_wrap((Stroff + Strsize)) < N) of
-                                true -> al_wrap((Stroff + Strsize));
-                                false -> N
-                            end,
-                            Nul = bytes_find_byte(Bs, S0, 0),
-                            S1 = case ((Nul >= S0) andalso (Nul =< Lim)) of
+                            Nul = bytes_find_byte_in(Bs, S0, Strlim, 0),
+                            S1 = case (Nul >= S0) of
                                 true -> Nul;
-                                false -> Lim
+                                false -> Strlim
                             end,
                             Nm = al_sub(Bs, S0, S1),
                             xal_macho_collect_ext_syms(
@@ -3538,64 +3612,33 @@ xal_macho_collect_ext_syms(Bs, Symoff, I, Nsyms, Stroff, Strsize, N, Acc) ->
                                 al_wrap((I + 1)),
                                 Nsyms,
                                 Stroff,
-                                Strsize,
+                                Strlim,
                                 N,
                                 case (al_len(Nm) > 0) of
                                     true -> al_cons(Nm, Acc);
                                     false -> Acc
                                 end
                             );
-                        false -> xal_macho_collect_ext_syms(Bs, Symoff, al_wrap((I + 1)), Nsyms, Stroff, Strsize, N, Acc)
+                        false -> xal_macho_collect_ext_syms(Bs, Symoff, al_wrap((I + 1)), Nsyms, Stroff, Strlim, N, Acc)
                     end
             end
     end.
 
-%% Lexicographical byte-order comparison `a < b` for BSD `__.SYMDEF SORTED` symbol sorting.
+%% Tail-recursively deduplicate adjacent repeats from an already-sorted string list.
 % local
-% -spec xal_str_lt_loop(string(), string(), integer(), integer(), integer()) -> boolean().
-xal_str_lt_loop(A, B, I, Na, Nb) ->
-    case ((I >= Na) andalso (I >= Nb)) of
-        true -> nil;
-        false -> case (I >= Na) of
-            true -> true;
-            false -> case (I >= Nb) of
-                true -> nil;
-                false -> case (al_at(A, I) < al_at(B, I)) of
-                    true -> true;
-                    false -> case (al_at(A, I) > al_at(B, I)) of
-                        true -> nil;
-                        false -> xal_str_lt_loop(A, B, al_wrap((I + 1)), Na, Nb)
-                    end
-                end
-            end
-        end
-    end.
-
-%% Insert string `x` into a sorted ascending list of strings (deduplicating exact repeats).
-% local
-% -spec xal_str_insert_sorted(string(), xal_strlist()) -> xal_strlist().
-xal_str_insert_sorted(X, Xs) ->
+% -spec xal_dedup_sorted_strs(xal_strlist(), any(), xal_strlist()) -> xal_strlist().
+xal_dedup_sorted_strs(Xs, Prev, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
-        true -> [X];
-        false -> case (X =:= al_car(Xs)) of
-            true -> Xs;
-            false -> case al_truthy(xal_str_lt_loop(X, al_car(Xs), 0, al_len(X), al_len(al_car(Xs)))) of
-                true -> al_cons(X, Xs);
-                false -> al_cons(al_car(Xs), xal_str_insert_sorted(X, al_cdr(Xs)))
+        true -> lists:reverse(Acc);
+        false ->
+            X = al_car(Xs),
+            case (is_list(Prev) andalso (X =:= Prev)) of
+                true -> xal_dedup_sorted_strs(al_cdr(Xs), Prev, Acc);
+                false -> xal_dedup_sorted_strs(al_cdr(Xs), X, al_cons(X, Acc))
             end
-        end
     end.
 
-%% Sort a list of symbol names lexicographically (ascending) for `__.SYMDEF SORTED`.
-% local
-% -spec xal_str_sort_loop(xal_strlist(), xal_strlist()) -> xal_strlist().
-xal_str_sort_loop(Xs, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> Acc;
-        false -> xal_str_sort_loop(al_cdr(Xs), xal_str_insert_sorted(al_car(Xs), Acc))
-    end.
-
-%% Extract sorted external defined symbol names from a Mach-O 64-bit object file.
+%% Extract sorted, deduplicated external defined symbol names from a Mach-O 64-bit object file in O(N log N).
 % local
 % -spec xal_macho_ext_syms(string()) -> xal_strlist().
 xal_macho_ext_syms(Bs) ->
@@ -3608,8 +3651,20 @@ xal_macho_ext_syms(Bs) ->
     case (St =:= nil orelse St =:= []) of
         true -> nil;
         false ->
-            xal_str_sort_loop(
-                xal_macho_collect_ext_syms(Bs, al_at(St, 0), 0, al_at(St, 1), al_at(St, 2), al_at(St, 3), N, nil),
+            Stroff = al_at(St, 2),
+            Strsize = al_at(St, 3),
+            Strlim = case ((Stroff < 0) orelse (Stroff > N)) of
+                true -> N;
+                false ->
+                    E = al_wrap((Stroff + Strsize)),
+                    case (E < N) of
+                        true -> E;
+                        false -> N
+                    end
+            end,
+            xal_dedup_sorted_strs(
+                xal_sort_str_list(xal_macho_collect_ext_syms(Bs, al_at(St, 0), 0, al_at(St, 1), Stroff, Strlim, N, nil)),
+                nil,
                 nil
             )
     end.
@@ -4286,11 +4341,16 @@ xal_macho_ensure_obj(TopoIdxs, Fvec, OrderedHashes, SrcMap, Compiler, TcMode, Ca
                                                 false ->
                                                     Dig = xal_sha256_hex(("MACHO-OBJ-V2\n" ++ Okey ++ "\n" ++ Bs)),
                                                     TmpSha = (ShaPath ++ ".tmp." ++ TmpTag),
-                                                    PubOk = case al_truthy(bytes_write_file(Dig, TmpSha, 384)) of
+                                                    ChOk = (al_car(sys_exec(["/bin/chmod", "0600", TmpObj], "")) =:= 0),
+                                                    PubOk = case al_truthy(ChOk) of
                                                         true ->
-                                                            case al_truthy(sys_rename(TmpObj, ObjPath)) of
+                                                            case al_truthy(bytes_write_file(Dig, TmpSha, 384)) of
                                                                 true ->
-                                                                    sys_rename(TmpSha, ShaPath);
+                                                                    case al_truthy(sys_rename(TmpObj, ObjPath)) of
+                                                                        true ->
+                                                                            sys_rename(TmpSha, ShaPath);
+                                                                        false -> nil
+                                                                    end;
                                                                 false -> nil
                                                             end;
                                                         false -> nil
@@ -4571,6 +4631,54 @@ xal_darwin_link_dbg(OutPath, ObjBytes, StageInfo) ->
         end
     end.
 
+%% Link a cached non-debug Mach-O arm64 `.o` on macOS into a private staging dir and atomically rename to `out-path`.
+% local
+% !caps: (!io !fs !exec !try)
+% -spec xal_darwin_link_plain(string(), string(), any()) -> any().
+xal_darwin_link_plain(OutPath, ObjPath, StageInfo) ->
+    Base = xal_path_basename(OutPath),
+    case ((Base =:= "") orelse (Base =:= ".") orelse (Base =:= "..")) of
+        true -> ("Invalid Darwin output path: " ++ OutPath);
+        false -> case al_truthy(xal_lstat_symlink_p(OutPath)) of
+            true -> ("Refusing symlinked Darwin output: " ++ OutPath);
+            false -> HaveStage = case al_truthy(StageInfo) of true -> (al_at(StageInfo, 0) =:= stage); false -> nil end,
+            StRes = case al_truthy(HaveStage) of
+                true -> [al_at(StageInfo, 1)];
+                false ->
+                    {values, D, E} = xal_output_staging(OutPath),
+                    al_cons(D, E)
+            end,
+            Staging = al_car(StRes),
+            Serr = al_cdr(StRes),
+            case al_truthy(Serr) of
+                true -> Serr;
+                false ->
+                    Odir = xal_path_dirname(Staging),
+                    StagedExe = xal_path_join(Staging, Base),
+                    OutDst = xal_path_join(Odir, Base),
+                    Lx = sys_exec(["clang", "-arch", "arm64", "-Wl,-dead_strip", ObjPath, "-o", StagedExe], ""),
+                    Err = case (not (al_car(Lx) =:= 0)) of
+                        true -> ("clang arm64 link failed: " ++ al_nth(2, Lx));
+                        false -> case al_truthy(xal_lstat_symlink_p(OutDst)) of
+                            true -> ("Refusing symlinked Darwin output: " ++ OutDst);
+                            false -> case (not al_truthy(sys_rename(StagedExe, OutDst))) of
+                                true -> ("Cannot publish Darwin executable: " ++ OutDst);
+                                false -> nil
+                            end
+                        end
+                    end,
+                    case al_truthy(Err) of
+                        true -> xal_rm_temp_dir(Staging);
+                        false -> case al_truthy(HaveStage) of
+                            true -> nil;
+                            false -> xal_rm_empty_stage(Staging)
+                        end
+                    end,
+                    Err
+            end
+        end
+    end.
+
 %% Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
 %% Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
 %% Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
@@ -4645,11 +4753,7 @@ xal_build_macho_manifest(ManifestPath, OutPath, Compiler, CacheDir, WbPair, TTot
                                             LinkErr = case (al_truthy(UseDarwinLd) andalso al_truthy(DbgP)) of
                                                 true -> xal_darwin_link_dbg(OutPath, ObjBytes, StageInfo);
                                                 false -> case al_truthy(UseDarwinLd) of
-                                                    true -> Lx = sys_exec(["clang", "-arch", "arm64", "-Wl,-dead_strip", ObjPath, "-o", OutPath], ""),
-                                                    case (al_car(Lx) =:= 0) of
-                                                        true -> nil;
-                                                        false -> ("clang arm64 link failed: " ++ al_nth(2, Lx))
-                                                    end;
+                                                    true -> xal_darwin_link_plain(OutPath, ObjPath, StageInfo);
                                                     false -> ArBytes = xal_bsd_ar_pack("app.o", ObjBytes),
                                                     PlanJson = xal_macho_link_plan_json(OutPath, ObjPath, ParseHits, ParseMisses, ObjHit, DbgP),
                                                     xal_macho_publish_pair(OutPath, ArBytes, PlanP, PlanJson, StageInfo)

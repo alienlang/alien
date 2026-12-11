@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 97 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3111,6 +3111,131 @@ func xaAirOptLSbPosCore(blocks any, blkidx any, rrOpt any, hasHnd any, hasHcase 
 				}
 			}
 		}
+	}
+}
+
+// Find 0-based parameter slot index of `pname` in `bparams`, or -1 if absent.
+// local
+func xaAirOptLScParamPos(bparams any, pname any, j any) any {
+	if (bparams == nil) {
+		return -1
+	} else if alEqual(xaAirVParamName(alHead(bparams)), pname) {
+		return j
+	} else {
+		return xaAirOptLScParamPos(alTail(bparams), pname, alWrap((j + 1)))
+	}
+}
+
+// Push every incoming `'var` argument at slot `j` across `edges` onto `(wl . m)` when not yet visited.
+// local
+func xaAirOptLScPushEdges(edges any, j any, wl any, m any) any {
+	if (edges == nil) {
+		return alCons(wl, m)
+	} else {
+		ea := alHead(edges)
+		arg := func() any { if (j < xaListLen(ea)) { return nth(j, ea) }; return nil }()
+		if ((!(arg == nil)) && alEq(xaAirVOpTag(arg), alSym("var"))) {
+			an := xaAirVOpArg1(arg)
+			if alHas(m, an) {
+				return xaAirOptLScPushEdges(alTail(edges), j, wl, m)
+			} else {
+				return xaAirOptLScPushEdges(alTail(edges), j, alCons(an, wl), alPut(m, an, true))
+			}
+		} else {
+			return xaAirOptLScPushEdges(alTail(edges), j, wl, m)
+		}
+	}
+}
+
+// Full O(V+E) backward worklist closure from mutating base vars across both `h.refine` origins and CFG block-param
+// edges (`in-edges-m`), guaranteeing no single or composed substitution can feed an immutable value to `l.store.wb`,
+// `l.memcpy`, or `l.memset`.
+// local
+func xaAirOptLScMutWl(wl any, m any, valtbl any, origBlocks any, inEdgesM any) any {
+	if (wl == nil) {
+		return m
+	} else {
+		vn := alHead(wl)
+		rest := alTail(wl)
+		ri := xaAirVRefineInfo(vn, valtbl, origBlocks)
+		p1 := func() any { if ((!(ri == nil)) && (!(alHead(ri) == nil)) && (!(alHas(m, alHead(ri))))) { return alCons(alCons(alHead(ri), rest), alPut(m, alHead(ri), true)) }; return alCons(rest, m) }()
+		ve := alGet(valtbl, vn)
+		if ((!(ve == nil)) && alEqual(alStr(nth(5, ve)), "param")) {
+			b := nth(3, ve)
+			edges := alGet(inEdgesM, b)
+			j := func() any { if (edges == nil) { return -1 }; return xaAirOptLScParamPos(xaAirBlkParams(alVecRef(origBlocks, b)), vn, 0) }()
+			p2 := func() any { if (j >= 0) { return xaAirOptLScPushEdges(edges, j, alHead(p1), alTail(p1)) }; return p1 }()
+			return xaAirOptLScMutWl(alHead(p2), alTail(p2), valtbl, origBlocks, inEdgesM)
+		} else {
+			return xaAirOptLScMutWl(alHead(p1), alTail(p1), valtbl, origBlocks, inEdgesM)
+		}
+	}
+}
+
+// Collect direct `'var` base operands of `l.store.wb`/`l.memcpy`/`l.memset` in instructions `[i, ni)` onto `(wl . m)`.
+// local
+func xaAirOptLScSeedInsts(insts any, i any, ni any, wl any, m any) any {
+	if (i >= ni) {
+		return alCons(wl, m)
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		base := func() any {
+			if alEqual(op, "l.store.wb") {
+				return nth(1, xaAirVMemOperands(args))
+			} else if (alEqual(op, "l.memcpy") || alEqual(op, "l.memset")) {
+				if pairp(args) {
+					return alHead(args)
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		}()
+		if ((!(base == nil)) && alEq(xaAirVOpTag(base), alSym("var"))) {
+			bn := xaAirVOpArg1(base)
+			if alHas(m, bn) {
+				return xaAirOptLScSeedInsts(insts, alWrap((i + 1)), ni, wl, m)
+			} else {
+				return xaAirOptLScSeedInsts(insts, alWrap((i + 1)), ni, alCons(bn, wl), alPut(m, bn, true))
+			}
+		} else {
+			return xaAirOptLScSeedInsts(insts, alWrap((i + 1)), ni, wl, m)
+		}
+	}
+}
+
+// Scan all blocks `[b, nb)` once to collect initial mutating base seeds.
+// local
+func xaAirOptLScSeedBlks(blocks any, b any, nb any, wl any, m any) any {
+	if (b >= nb) {
+		return alCons(wl, m)
+	} else {
+		is := xaAirBlkInsts(alVecRef(blocks, b))
+		p := xaAirOptLScSeedInsts(is, 0, alLen(is), wl, m)
+		return xaAirOptLScSeedBlks(blocks, alWrap((b + 1)), nb, alHead(p), alTail(p))
+	}
+}
+
+// Compute once per function the backward closure of all SSA vars that can reach `l.store.wb`/`l.memcpy`/`l.memset`.
+func xaAirOptLScBuildMutSet(origBlocks any, inEdgesM any, valtbl any) any {
+	seeds := xaAirOptLScSeedBlks(origBlocks, 0, alLen(origBlocks), nil, map[any]any{})
+	if (alHead(seeds) == nil) {
+		return alTail(seeds)
+	} else {
+		return xaAirOptLScMutWl(alHead(seeds), alTail(seeds), valtbl, origBlocks, inEdgesM)
+	}
+}
+
+// True when substituting `pname` with `root-nm` preserves AIR verifier immutability rules: always true for non-immutable
+// values, and also true for immediate fixnum constants (`(facts fix)`) provided `pname` is not in `mut-m`.
+func xaAirOptLScImmOkP(pname any, rootNm any, ve any, valtbl any, origBlocks any, mutM any) any {
+	if (!(alTruthy(xaAirVValImmutableP(rootNm, valtbl, origBlocks)))) {
+		return true
+	} else {
+		return alAnd(xaAirOptTagsHasP(nth(2, ve), "fix"), func() any { return (!(alHas(mutM, pname))) })
 	}
 }
 

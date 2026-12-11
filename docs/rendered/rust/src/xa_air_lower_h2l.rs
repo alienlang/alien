@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 206 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1572,10 +1572,25 @@ pub fn xa_air_h2l_emit_trap_blk(bname: Val, trap_kind: Val, src: Val, st: Val) -
     xa_air_h2l_close_blk(xa_air_mk_term("trap", vec![vec![sym("imm-sym"), trap_kind]], src, None), __th_2)
 }
 
+/// True when every element in `[i, n)` of static vector datum `v` is an inline 61-bit fixnum (never BigInt/f64/heap).
+pub fn xa_air_h2l_all_fix_vec_p(v: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let e = al_vec_ref(v, i);
+        if (numberp(e) && f64p(e).is_none() && (e >= -1152921504606846976) && (e <= 1152921504606846975)) {
+            xa_air_h2l_all_fix_vec_p(v, al_wrap((i + 1)), n)
+        } else {
+            None
+        }
+    }
+}
+
 /// Fact / kind helpers for H->L
 /// Map each module data label to its runtime kind string (`string`, `f64`, `vec`, `pair`, `bigint`); a string
-/// payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, and an `f64`
-/// payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`.
+/// payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, an `f64`
+/// payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`, and a plain subtag-104 `vec` literal's exact
+/// length under "$vl:<label>" (plus "$vf:<label>" = t when every element is a fixnum).
 pub fn xa_air_h2l_build_data_kinds(data: Val, acc: Val) -> Val {
     if data.is_none() {
         acc
@@ -1590,6 +1605,15 @@ pub fn xa_air_h2l_build_data_kinds(data: Val, acc: Val) -> Val {
                     xa_sb_put(concat("$s:", nth(0, d)), nth(2, d), acc1)
                 } else if ((k == "f64") && al_truthy(&(pl_p)) && f64p(nth(2, d))) {
                     xa_sb_put(concat("$f:", nth(0, d)), nth(2, d), acc1)
+                } else if ((k == "vec") && al_truthy(&(pl_p)) && vecp(nth(2, d))) {
+                    let v = nth(2, d);
+                    let vn = v.len();
+                    let acc2 = xa_sb_put(concat("$vl:", nth(0, d)), vn, acc1);
+                    if al_truthy(&(xa_air_h2l_all_fix_vec_p(v, 0, vn))) {
+                        xa_sb_put(concat("$vf:", nth(0, d)), true, acc2)
+                    } else {
+                        acc2
+                    }
                 } else if ((k == "bigint") && al_truthy(&(pl_p)) && numberp(nth(2, d)) && (f64p(nth(2, d))).is_none()) {
                     let nv = nth(2, d);
                     let u64 = al_mod(nv, 18446744073709551616i128);
