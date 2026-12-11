@@ -1000,7 +1000,7 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - Zero-import Wasm32 desktop kernel hosting compiled app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser`, `Inspector`) with TCB Launcher, Consent, and SAK overlays
     - Live `1280x800` bare-metal `/dev/kvm` target with Ring-3 CR3 isolation, LAPIC preemption, VirtIO-Blk persistence, and TPM 2.0 CRB NV anti-rollback
   - **AlienKey Credential Vault & Blind Agent Auth ([v1](docs/ALIEN-OS-VAULT-DESIGN.md) · [v2](docs/ALIEN-OS-VAULT-V2-DESIGN.md) · [PQ](docs/ALIEN-OS-VAULT-V2-PQ-DESIGN.md) · [results](bench/alien_os/alienvault_results.json)):**
-    - **9/9 (100%) #1** vs C11 `-O3` + OpenSSL `3.5.9` with split zero-import Wasm32 (`vaultd.wasm` **122.0 KiB**, `vaultd_v2.wasm` **196.4 KiB**, `vaultd_pq.wasm` **141.9 KiB**, `alien_key.wasm` **6.2 KiB** gz9), Worker-pinned SHA-256 zero-plaintext import/export, real 19.5 MiB Argon2id OPFS + stale-slot scrub, Wasm-enforced 400 ms scope-bound HMAC consent tokens, standalone `tools/alienkey.aln` CLI, and zero secret bytes exposed to agents over live `X25519MLKEM768` TLS 1.3
+    - Split zero-import Wasm32 (`vaultd.wasm` **122.0 KiB**, `alien_key.wasm` **6.2 KiB** gz9) exposing zero secret bytes to agents over live `X25519MLKEM768` TLS 1.3
     - **3.02x** faster `AES-256-GCM-SIV` (**1.56 us** vs OpenSSL `3.5.9` `4.70 us`, beating OpenSSL `AES-256-GCM` `1.74 us`)
     - **2.84x** faster 19.5 MiB `Argon2id` (**12.28 ms** vs OpenSSL `3.5.9` `34.82 ms`; `68.66 ms` Wasm32)
     - **1.86x** faster all-18-root pure decision kernel (**1.02 ns/root** vs C11 `-O3` `1.90 ns/root`)
