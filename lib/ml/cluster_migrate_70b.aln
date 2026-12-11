@@ -24,19 +24,35 @@
   ;; Wire RPC helpers
   ;; ---------------------------------------------------------------------------
 
+  ;; Returns true when tok contains whitespace or ASCII control bytes that would break V1 tokenization.
+  (def- bad-token-loop ((tok str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((or (fx<= (byte tok i) 32) (fx= (byte tok i) 127)) t)
+      (t (bad-token-loop tok (fx+ i 1) n))))
+
+  ;; Returns true when every token in parts is a non-empty single V1 wire token.
+  (def- clean-tokens-p ((parts (list str))) -> bool
+    (cond
+      ((null parts) t)
+      ((or (fx= (len (car parts)) 0) (bad-token-loop (car parts) 0 (len (car parts)))) nil)
+      (t (clean-tokens-p (cdr parts)))))
+
   ;; Sends one V1-framed LLAMA3_MIG_* command and verifies the echoed request id.
   (def- mig-req! ((sess rt/RtSession) (parts (list str))) -> (pair sym any) (!io !net !try)
-    (let* ((id (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
-           (ack (cat "OK " id))
-           (line (cat "V1 " id " " (string-join parts " ")))
-           (reply (if (fx<= (len line) 2008) (rt/rt-fast-raw-rpc! sess line) (rt/rt-raw-rpc sess line))))
-      (if (eq (car reply) 'err)
-        reply
-        (let ((resp (s/rstrip-nl (cdr reply))))
-          (cond
-            ((equal resp ack) (cons 'ok ""))
-            ((s/starts-with resp (cat ack " ")) (cons 'ok (sub resp (fx+ (len ack) 1) (len resp))))
-            (t (cons 'err resp)))))))
+    (if (or (null parts) (not (clean-tokens-p parts)))
+      (cons 'err "migration RPC: arguments must be non-empty tokens without whitespace or control bytes")
+      (let* ((id (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
+             (ack (cat "OK " id))
+             (line (cat "V1 " id " " (string-join parts " ")))
+             (reply (if (fx<= (len line) 2008) (rt/rt-fast-raw-rpc! sess line) (rt/rt-raw-rpc sess line))))
+        (if (eq (car reply) 'err)
+          reply
+          (let ((resp (s/rstrip-nl (cdr reply))))
+            (cond
+              ((equal resp ack) (cons 'ok ""))
+              ((s/starts-with resp (cat ack " ")) (cons 'ok (sub resp (fx+ (len ack) 1) (len resp))))
+              (t (cons 'err resp))))))))
 
   ;; Strictly parses a list of nonnegative integer fields.
   (def- parse-u64s ((fields (list str)) (acc (list i64))) -> (pair sym any)
@@ -189,7 +205,7 @@
                                   send-mode (fx+ bseq 1) nil nil)))
           (if (eq (car lp) 'err)
             lp
-            (let* ((n-hops (fx- (len decode-segs) 1))
+            (let* ((n-hops (if (null decode-segs) 0 (fx- (len decode-segs) 1)))
                    (final-owner (if (fx= (fxmod n-hops 2) 0) 0 1))
                    (total-pos (fx+ prompt-len (sum-i64 decode-segs 0)))
                    (rc (if (and reclaim-final (on-replica-p m final-owner))
@@ -250,38 +266,38 @@
                                       (fx+ xus (nth 0 v)) rus
                                       (fx+ bytes (nth 1 v)) (fx+ blks (nth 5 v))))))))))
 
-  ;; Live-migrates k active mid-generation streams from overloaded Replica 0 (batch B -> B - k)
-  ;; to idle Replica 1 (batch 0 -> k), reclaiming all migrated KV pages and resizing both
-  ;; replicas' CUDA Graphs in place with zero weight reload.
+  ;; Live-migrates k-move tail streams [b-total - k-move .. b-total - 1] from Replica 0 (batch B -> B - k-move)
+  ;; to idle Replica 1 (batch 0 -> k-move), reclaiming migrated KV pages and resizing both replicas in place.
   ;; Returns (ok . (xfer-us reclaim-us switch-us bytes blocks)).
   (def mig-rebalance-split! ((sess rt/RtSession) (m pd/PdMesh) (b-total i64) (k-move i64)
                              (seq-pos i64) (last-toks (list i64)) (mode str) (bseq i64))
     -> (pair sym any) (!io !net !try)
-    (let* ((pairs (mig-plan-rebalance b-total 0))
-           (take-p (take-pairs pairs k-move nil))
-           (wb0 (rt/rt-dist-barrier sess (pd/pdmesh-world-pg m) bseq)))
-      (if (eq (car wb0) 'err)
-        wb0
-        (let ((xr (rebalance-xfer-loop! sess m 0 seq-pos last-toks take-p mode 0 0 0 0)))
-          (if (eq (car xr) 'err)
-            xr
-            (let* ((xv (cdr xr))
-                   (target-b (if (on-replica-p m 0) (fx- b-total k-move) k-move))
-                   (sw (mig-set-batch! sess target-b)))
-              (if (eq (car sw) 'err)
-                sw
-                (let ((st (if (on-replica-p m 1) (mig-set-step! sess seq-pos) (cons 'ok nil))))
-                  (if (eq (car st) 'err)
-                    st
-                    (let ((wb1 (rt/rt-dist-barrier sess (pd/pdmesh-world-pg m) (fx+ bseq 1))))
-                      (if (eq (car wb1) 'err)
-                        wb1
-                        (cons 'ok (list (nth 0 xv) (nth 1 xv) (nth 0 (cdr sw))
-                                        (nth 2 xv) (nth 3 xv))))))))))))))
-
-  ;; Takes the first n pairs from xs.
-  (def- take-pairs ((xs (list (pair i64 i64))) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-pairs (cdr xs) (fx- n 1) (cons (car xs) acc))))
+    (cond
+      ((or (fx< b-total 2) (fx< k-move 1) (fx>= k-move b-total) (fx< seq-pos 0))
+       (cons 'err "mig-rebalance-split!: requires b-total >= 2, 1 <= k-move < b-total, and seq-pos >= 0"))
+      ((and (on-replica-p m 0) (fx< (len last-toks) b-total))
+       (cons 'err "mig-rebalance-split!: last-toks shorter than b-total"))
+      (t
+       (let* ((take-p (plan-pairs-go (fx- b-total k-move) 0 k-move nil))
+              (wb0 (rt/rt-dist-barrier sess (pd/pdmesh-world-pg m) bseq)))
+         (if (eq (car wb0) 'err)
+           wb0
+           (let ((xr (rebalance-xfer-loop! sess m 0 seq-pos last-toks take-p mode 0 0 0 0)))
+             (if (eq (car xr) 'err)
+               xr
+               (let* ((xv (cdr xr))
+                      (target-b (if (on-replica-p m 0) (fx- b-total k-move) k-move))
+                      (sw (mig-set-batch! sess target-b)))
+                 (if (eq (car sw) 'err)
+                   sw
+                   (let ((st (if (on-replica-p m 1) (mig-set-step! sess seq-pos) (cons 'ok nil))))
+                     (if (eq (car st) 'err)
+                       st
+                       (let ((wb1 (rt/rt-dist-barrier sess (pd/pdmesh-world-pg m) (fx+ bseq 1))))
+                         (if (eq (car wb1) 'err)
+                           wb1
+                           (cons 'ok (list (nth 0 xv) (nth 1 xv) (nth 0 (cdr sw))
+                                           (nth 2 xv) (nth 3 xv))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; DP=2 x TP=4 Simultaneous 1B -> 70B Speculative Serving Cluster Helpers
@@ -319,20 +335,22 @@
   ;; Pure Rebalance Policy, Page Accounting & Cluster Metrics (Zero Effects)
   ;; ---------------------------------------------------------------------------
 
-  ;; Number of 16-token KV pages required to hold n-tokens.
+  ;; Number of 16-token KV pages required to hold n-tokens without 61-bit addition wraparound.
   (def mig-blocks-for-tokens ((n-tokens i64)) -> i64
-    (if (fx<= n-tokens 0) 0 (fx/ (fx+ n-tokens 15) 16)))
+    (if (fx<= n-tokens 0) 0 (fx+ (fxshr (fx- n-tokens 1) 4) 1)))
 
-  ;; Returns true when replica load skew warrants live migration (|load0 - load1| >= min-delta).
+  ;; Returns true when nonnegative replica loads warrant live migration (|load0 - load1| >= min-delta).
   (def mig-should-rebalance ((load0 i64) (load1 i64) (min-delta i64)) -> bool
-    (let ((diff (if (fx>= load0 load1) (fx- load0 load1) (fx- load1 load0))))
-      (and (fx> min-delta 0) (fx>= diff min-delta))))
+    (if (or (fx< load0 0) (fx< load1 0) (fx<= min-delta 0))
+      nil
+      (let ((diff (if (fx>= load0 load1) (fx- load0 load1) (fx- load1 load0))))
+        (fx>= diff min-delta))))
 
-  ;; Builds tail-slot migration pairs (src-slot . dst-slot) to equalize load0 -> load1.
+  ;; Builds tail-slot migration pairs (src-slot . dst-slot) to equalize nonnegative load0 -> load1.
   ;; Always moves tail slots [load0 - k .. load0 - 1] into [load1 .. load1 + k - 1] so the
   ;; source replica's remaining slots stay contiguous [0 .. load0 - k - 1] for in-place SET_BATCH.
   (def mig-plan-rebalance ((load0 i64) (load1 i64)) -> (list (pair i64 i64))
-    (if (fx<= load0 (fx+ load1 1))
+    (if (or (fx< load0 0) (fx< load1 0) (fx<= load0 (fx+ load1 1)))
       nil
       (let ((k (fx/ (fx- load0 load1) 2)))
         (plan-pairs-go (fx- load0 k) load1 k nil))))
