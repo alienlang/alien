@@ -3932,7 +3932,7 @@ xa_be_wasm_compile_mod_opts_v(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx
     end,
     AllAirFns = xa_append_fast(Ufns, xa_append_fast(Rfns, OwnFns)),
     Nogc0 = xa_be_wasm_nogc_set(AllAirFns),
-    Mc0c = al_put(al_put(al_put(al_put(Mc0b, "nogc", Nogc0), "nat-leaf", xa_be_wasm_nat_leaf_set(AllAirFns, Nogc0)), "noframe-nat", xa_be_wasm_noframe_nat_set(AllAirFns, Nogc0, xa_be_wasm_o(Mc0b, "no-tail-call"))), "mvn-obs", xa_be_wasm_mvn_obs_set(AllAirFns, BcloFlbls, Cmod1, FnLblMap, RtLblMap)),
+    Mc0c = al_put(al_put(al_put(Mc0b, "nogc", Nogc0), "nat-leaf", xa_be_wasm_nat_leaf_set(AllAirFns, Nogc0)), "mvn-obs", xa_be_wasm_mvn_obs_set(AllAirFns, BcloFlbls, Cmod1, FnLblMap, RtLblMap)),
     StubSpecs = xa_be_wasm_stub_specs(),
     R0 = xa_be_wasm_reg_named(StubSpecs, Nimp, Mc0c),
     R1 = xa_be_wasm_reg_air(Ufns, al_cdr(R0), al_car(R0), true),
@@ -3962,8 +3962,9 @@ xa_be_wasm_compile_mod_opts_v(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx
     end,
     Mc1 = begin
         _Th1_2 = al_car(R5),
-        _Th2_2 = xa_be_wasm_mput("lbl2name", Lbl2, _Th1_2),
-        xa_be_wasm_mput("data-lbls", Dlbls2, _Th2_2)
+        _Th2_2 = xa_be_wasm_mput("noframe-nat", xa_be_wasm_noframe_nat_set(AllAirFns, Nogc0, al_car(R5)), _Th1_2),
+        _Th3_2 = xa_be_wasm_mput("lbl2name", Lbl2, _Th2_2),
+        xa_be_wasm_mput("data-lbls", Dlbls2, _Th3_2)
     end,
     Cu = xa_be_wasm_compile_fns_par(Ufns, DataMap, FnLblMap, nil, Mc1),
     Cr = xa_be_wasm_compile_fns_par(Rfns, RtDm, RtLblMap, true, al_cdr(Cu)),

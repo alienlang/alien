@@ -7215,7 +7215,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }();
   const auto all_air_fns = xa_append_fast(ufns, xa_append_fast(rfns, own_fns));
   const auto nogc0 = xa_be_wasm_nogc_set(all_air_fns);
-  const auto mc0c = al_put(al_put(al_put(al_put(mc0b, "nogc", nogc0), "nat-leaf", xa_be_wasm_nat_leaf_set(all_air_fns, nogc0)), "noframe-nat", xa_be_wasm_noframe_nat_set(all_air_fns, nogc0, xa_be_wasm_o(mc0b, "no-tail-call"))), "mvn-obs", xa_be_wasm_mvn_obs_set(all_air_fns, bclo_flbls, cmod1, fn_lbl_map, rt_lbl_map));
+  const auto mc0c = al_put(al_put(al_put(mc0b, "nogc", nogc0), "nat-leaf", xa_be_wasm_nat_leaf_set(all_air_fns, nogc0)), "mvn-obs", xa_be_wasm_mvn_obs_set(all_air_fns, bclo_flbls, cmod1, fn_lbl_map, rt_lbl_map));
   const auto stub_specs = xa_be_wasm_stub_specs();
   const auto r0 = xa_be_wasm_reg_named(stub_specs, nimp, mc0c);
   const auto r1 = xa_be_wasm_reg_air(ufns, al_tail(r0), al_head(r0), true);
@@ -7249,8 +7249,13 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }();
   const auto mc1 = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = al_head(r5);
-    [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_mput("lbl2name", lbl2, _x_th_1);
-    return xa_be_wasm_mput("data-lbls", dlbls2, _x_th_2);
+    [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_mput(
+      "noframe-nat",
+      xa_be_wasm_noframe_nat_set(all_air_fns, nogc0, al_head(r5)),
+      _x_th_1
+    );
+    [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_mput("lbl2name", lbl2, _x_th_2);
+    return xa_be_wasm_mput("data-lbls", dlbls2, _x_th_3);
   }();
   const auto cu = xa_be_wasm_compile_fns_par(ufns, data_map, fn_lbl_map, nullptr, mc1);
   const auto cr = xa_be_wasm_compile_fns_par(rfns, rt_dm, rt_lbl_map, true, al_tail(cu));
