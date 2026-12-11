@@ -451,22 +451,33 @@
                                   wp)))))
             (if (not (equal out "42")) (error (cat "wasm32 pure != 42, got: " out))))
           (print "[PASS] wasm32 pure ext-bytes + direct/first-class ffi-ext-bytes-wrap reject + clean header"))))
-    ;; 4. Cross-target --lib checks: Win64 (0 R2 exports), Apple arm64 (--verify-ir Rule P1 clean), and --acr --lib
+    ;; 4. Cross-target --lib checks: Win64 (0 R2 exports + P2-1b f32 SIMD leaves), Apple arm64 (Rule-P1), and --acr --lib
     (let ((lmin (cat work "/r2_min_lib.aln"))
+          (lwin (cat work "/r2_win_f32.aln"))
           (wh (cat work "/r2_win.h"))
           (mh (cat work "/r2_mac.h")))
       (write-file lmin "(export-c \"min_add\" min-add ((x i64)) -> i64)\n(def min-add (x) (+ x 1))\n")
+      (write-file lwin
+        (cat "(def win-p21b ((x i64)) -> i64\n"
+             "  (let* ((eb (ext-bytes-from-str \"0123456789abcdef0123456789abcdef\"))\n"
+             "         (q (f32-vec-make 8 1.0)) (ids (i32-vec-make 1 0))\n"
+             "         (d (ext-bytes-f32-dot-at eb 0 q 8)) (l (ext-bytes-f32-l2-at eb 0 q 8))\n"
+             "         (o (ext-bytes-f32-dot-batch q eb 0 8 8 ids 0 1 (f64-vec-make 1 0.0))))\n"
+             "    (if (and (f64= d d) (f64= l l) (f64= (f64-vec-ref o 0) (f64-vec-ref o 0))) x 0)))\n"
+             "(export-c \"win_p21b\" win-p21b ((x i64)) -> i64)\n"))
       (r2-exec-ok "win64-lib-build"
         (list "./build/alien" "--file" lmin "--target" "x86-64-pc-windows-msvc" "--lib" "--out-obj" (cat work "/r2_win.obj") "--emit-header" wh))
       (if (>= (string-find (read-file wh) "alien_ext_bytes" 0) 0)
         (error "win64 --emit-header leaked native alien_ext_bytes_* declarations"))
+      (r2-exec-ok "win64-p21b-f32-build"
+        (list "./build/alien" "--file" lwin "--target" "x86-64-pc-windows-msvc" "--lib" "--out-obj" (cat work "/r2_win_f32.obj") "--verify-ir"))
       (r2-exec-ok "apple-a64-lib-build"
         (list "./build/alien" "--file" lmin "--target" "aarch64-apple-darwin" "--lib" "--out-obj" (cat work "/r2_mac.o") "--emit-header" mh "--verify-ir"))
       (if (< (string-find (read-file mh) "alien_ext_bytes_registry_init" 0) 0)
         (error "apple --emit-header missing alien_ext_bytes_registry_init"))
       (r2-exec-ok "acr-x64-lib-build"
         (list "./build/alien" "--acr" "--lib" "--lib-prefix" "ac_" "--target" "x86-64-linux" "--file" lmin "--out-obj" (cat work "/r2_acr.o")))
-      (print "[PASS] cross-target --lib checks (Win64 + Apple arm64 Rule-P1 --verify-ir + --acr --lib)"))
+      (print "[PASS] cross-target --lib checks (Win64 + Win64 P2-1b f32 SIMD + Apple arm64 Rule-P1 + --acr --lib)"))
     t))
 
 ;; Build dual-prefixed native --lib objects (db_ and DB_) and run the C99 + C++17 host lifecycle suite.

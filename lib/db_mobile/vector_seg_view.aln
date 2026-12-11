@@ -1157,13 +1157,20 @@
            (rescore-approx-sorted view qv (cdr xs) (fx- rem 1) cutoff
                                   (cons (cons (read-node-pk-unchecked view u) d) acc)))))))
 
-  ;; Sort Wave P2-1b `rvec[0..rsz)` survivors by approximate SIMD distance and rescore the top-`k+4` (+ `1e-4` margin)
-  ;; with exact left-to-right scalar `f64` (`vseg-scalar-dist`).
+  ;; Sort Wave P2-1b `rvec[0..rsz)` survivors by approximate SIMD distance and rescore the top-`k+4` plus every
+  ;; survivor within a metric-sound error bound (relative `1e-3 * |dk| + 1e-4` for L2, full beam for IP cancellation,
+  ;; `5e-4` for unit-norm Cosine across `dim <= 4096`) using exact left-to-right scalar `f64` (`vseg-scalar-dist`).
   (def- maxheap-rescore-exact ((view VectorSegView) (qv f32-vec) (rvec f64-vec) (rsz i64) (k i64))
       -> (res/Result (list (pair i64 f64)) i64)
-    (let* ((sorted (sort-hits-runs (hits-to-runs (maxheap-to-ord-list rvec 0 rsz nil) nil)))
-           (dk (nth-approx-d sorted k 0.0)))
-      (rescore-approx-sorted view qv sorted (fx+ k 4) (f64+ dk 1.0e-4) nil)))
+    (let* ((mc (vsegheader-metric-code (vectorsegview-hdr view)))
+           (sorted (sort-hits-runs (hits-to-runs (maxheap-to-ord-list rvec 0 rsz nil) nil)))
+           (dk (nth-approx-d sorted k 0.0))
+           (cutoff (cond
+                     ((fx= mc (VSEG-METRIC-IP)) 1.0e308)
+                     ((fx= mc (VSEG-METRIC-L2))
+                      (f64+ dk (f64+ 1.0e-4 (f64* (if (f64< dk 0.0) (f64- 0.0 dk) dk) 1.0e-3))))
+                     (t (f64+ dk 5.0e-4)))))
+      (rescore-approx-sorted view qv sorted (fx+ k 4) cutoff nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; Upper-Layer Greedy Descent & Layer-0 Beam Search (Wave P2-1a + Wave P2-1b)
@@ -1450,7 +1457,7 @@
                (msort (imin rn (fx+ k 4)))
                (s1 (f64-beam-sort s bb msort))
                (dk (if (fx> rn 0) (f64-vec-ref s1 (fx+ rbase (fxshl (fx- (imin rn k) 1) 1))) 0.0)))
-          (p21b-rescore-beam-loop (p21bctx-view ctx) (p21bctx-qv ctx) s1 rbase 0 rn k (f64+ dk 1.0e-5) nil))
+          (p21b-rescore-beam-loop (p21bctx-view ctx) (p21bctx-qv ctx) s1 rbase 0 rn k (f64+ dk 5.0e-4) nil))
         (let* ((u (f64->int (f64-vec-ref s (fx+ cbase 1))))
                ((s1 !f64-vec) (f64-beam-pop s bb))
                (raw (p21bctx-raw ctx))
