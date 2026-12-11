@@ -38,6 +38,7 @@
     wwandradiostate-allowed-families wwandradiostate-reg-state wwandradiostate-roaming-allowed
     wwandradiostate-roaming-consent wwandradiostate-plmn-consent-match wwandradiostate-ip-cfg
     wwandradiostate-ledger wwandradiostate-last-quota-reset-digest
+    wwandradiostate-consumed-quota-digests
     wwandradiostate-pub-word wwandradiostate-gate wwandradiostate-g-ack
     wwandradiostate-term-commit-word wwandradiostate-term-teardown-sched
     wwandradiostate-containment-failed wwandradiostate-state-rev
@@ -124,6 +125,7 @@
     (allowed-families i64) (reg-state i64) (roaming-allowed bool)
     (roaming-consent bool) (plmn-consent-match bool)
     (ip-cfg (? wwan/WwanIpConfig)) (ledger wwan/WwanQuotaLedger) (last-quota-reset-digest str)
+    (consumed-quota-digests (map str bool))
     (pub-word abi/ScanPubCommit) (gate abi/RadioGateWord) (g-ack i64)
     (term-commit-word i64) (term-teardown-sched bool) (containment-failed bool) (state-rev i64)
     (outstanding-cuts (map i64 WwandCutToken)) (outstanding-closes (map i64 bool))
@@ -233,8 +235,34 @@
       reset-inc rf-ep reg-gen pdn-gen ifc-ep fw-qual alt1 ops-seen nxt-txn ptxn ntbp
       d-in d-out d-32 sid used-sids drain-ep (wwandradiostate-allowed-families r)
       reg-st (wwandradiostate-roaming-allowed r) roam-c plmn-m icfg ledg q-dig
+      (wwandradiostate-consumed-quota-digests r)
       pw g g-ack term-w td-sched c-fail (fx+ (wwandradiostate-state-rev r) 1)
       ocuts ocloses cseqs cseq l3q tx-log))
+
+  ;; Clone WwandRadioState recording a newly consumed quota-reset consent digest and updated ledger.
+  (def- with-quota-reset ((r WwandRadioState) (ledg wwan/WwanQuotaLedger) (q-dig str)
+                          (q-set (map str bool)) (tx-log (list str))) -> WwandRadioState
+    (make-wwandradiostate
+      (wwandradiostate-boot-id r) (wwandradiostate-radio-id r)
+      (wwandradiostate-att-gen r) (wwandradiostate-ifc-id r) (wwandradiostate-qual-flags r)
+      (wwandradiostate-reset-inc r) (wwandradiostate-rf-power-epoch r)
+      (wwandradiostate-reg-gen r) (wwandradiostate-pdn-gen r) (wwandradiostate-ifc-epoch r)
+      (wwandradiostate-fw-qualified r) (wwandradiostate-data-alt-active r)
+      (wwandradiostate-requal-ops-seen r) (wwandradiostate-next-txn-id r)
+      (wwandradiostate-pending-txn r) (wwandradiostate-ntb-params r)
+      (wwandradiostate-dev-max-ntb-in r) (wwandradiostate-dev-max-ntb-out r)
+      (wwandradiostate-dev-supports-ntb32 r)
+      (wwandradiostate-session-id r) (wwandradiostate-used-session-ids r)
+      (wwandradiostate-last-drain-epoch r) (wwandradiostate-allowed-families r)
+      (wwandradiostate-reg-state r) (wwandradiostate-roaming-allowed r)
+      (wwandradiostate-roaming-consent r) (wwandradiostate-plmn-consent-match r)
+      (wwandradiostate-ip-cfg r) ledg q-dig q-set
+      (wwandradiostate-pub-word r) (wwandradiostate-gate r) (wwandradiostate-g-ack r)
+      (wwandradiostate-term-commit-word r) (wwandradiostate-term-teardown-sched r)
+      (wwandradiostate-containment-failed r) (fx+ (wwandradiostate-state-rev r) 1)
+      (wwandradiostate-outstanding-cuts r) (wwandradiostate-outstanding-closes r)
+      (wwandradiostate-consumed-rx-seqs r) (wwandradiostate-next-cut-seq r)
+      (wwandradiostate-l3-queue r) tx-log))
 
   ;; Clone WwandRadioState updating pub-word, gate, teardown-sched, cut-seq, and token maps.
   (def- with-pub-gate ((r WwandRadioState) (pw abi/ScanPubCommit) (g abi/RadioGateWord)
@@ -362,6 +390,8 @@
            (fx>= (wwandradiostate-next-cut-seq nxt) (wwandradiostate-next-cut-seq old))
            (fx>= (length (map-keys (wwandradiostate-consumed-rx-seqs nxt)))
                  (length (map-keys (wwandradiostate-consumed-rx-seqs old))))
+           (fx>= (length (map-keys (wwandradiostate-consumed-quota-digests nxt)))
+                 (length (map-keys (wwandradiostate-consumed-quota-digests old))))
            (fx>= (abi/scanpubcommit-pub-seq npw) (abi/scanpubcommit-pub-seq opw)))))
 
   ;; ---------------------------------------------------------------------------
@@ -378,7 +408,7 @@
         boot-id radio-id att-gen ifc-id qual-flags
         1 0 1 1 1 nil nil 0 1 nil nil
         0 0 nil 0 nil 0 allowed-families (wwan/WWAN-REG-UNKNOWN) roaming-allowed nil nil
-        nil ledger "" pw g 1 0 nil nil 0
+        nil ledger "" (map) pw g 1 0 nil nil 0
         (map) (map) (map) 0 (hlink/hal-l3-queue-new 16) nil)))
 
   ;; Pure read-only projection of radio_state (0=ACTIVE, 2=REQUALIFYING, 3=DEAD) from pub-word & gate.
@@ -596,7 +626,7 @@
          (wwandradiostate-session-id r) (wwandradiostate-used-session-ids r)
          (wwandradiostate-last-drain-epoch r) (wwandradiostate-reg-state r)
          (wwandradiostate-roaming-consent r) (wwandradiostate-plmn-consent-match r)
-         (wwandradiostate-ip-cfg r) (wwandradiostate-ledger r)
+         nil (wwandradiostate-ledger r)
          (wwandradiostate-last-quota-reset-digest r)
          (wwandradiostate-pub-word r) (wwandradiostate-gate r) (wwandradiostate-g-ack r)
          (wwandradiostate-term-commit-word r) (wwandradiostate-term-teardown-sched r)
@@ -617,7 +647,7 @@
          (wwandradiostate-session-id r) (wwandradiostate-used-session-ids r)
          (wwandradiostate-last-drain-epoch r) (wwandradiostate-reg-state r)
          (wwandradiostate-roaming-consent r) (wwandradiostate-plmn-consent-match r)
-         (wwandradiostate-ip-cfg r) (wwandradiostate-ledger r)
+         nil (wwandradiostate-ledger r)
          (wwandradiostate-last-quota-reset-digest r)
          (wwandradiostate-pub-word r) (wwandradiostate-gate r) (wwandradiostate-g-ack r)
          (wwandradiostate-term-commit-word r) (wwandradiostate-term-teardown-sched r)
@@ -652,8 +682,13 @@
   (def wwand-on-mbim-reply ((r WwandRadioState) (msg-type i64) (attach-gen i64) (reset-inc i64)
                             (txn-id i64) (uuid str) (cid i64) (frag-count i64)
                             (total-bytes i64) (ind-reg-state i64)) -> (res/Result WwandRadioState str)
-    (let ((ptxn (wwandradiostate-pending-txn r)))
+    (let ((ptxn (wwandradiostate-pending-txn r))
+          (pw (wwandradiostate-pub-word r))
+          (g (wwandradiostate-gate r)))
       (cond
+        ((or (abi/radiogateword-gate-dead g) (abi/scanpubcommit-term-latch pw)
+             (abi/wl-pub-word-exhausted-p pw))
+         (res/Err (sys/os-err "ERR_STATE" "WWAN MBIM reply/indication refused on DEAD radio")))
         ((or (not (fx= attach-gen (wwandradiostate-att-gen r)))
              (not (fx= reset-inc (wwandradiostate-reset-inc r))))
          (res/Err (sys/os-err "ERR_STALE" "stale pre-reset MBIM reply or indication flushed")))
@@ -796,8 +831,10 @@
         ((or (fx< new-session-id 0) (fx> new-session-id 255) (fx< drain-epoch 0))
          (res/Err (sys/os-err "ERR_ARG" "WWAN session-id must be 0..255 and drain-epoch >= 0")))
         ((or (abi/radiogateword-gate-dead g) (abi/scanpubcommit-term-latch pw)
-             (abi/wl-pub-word-exhausted-p pw))
-         (res/Err (sys/os-err "ERR_STATE" "WWAN PDN replace refused on DEAD radio")))
+             (abi/scanpubcommit-quarantined pw) (abi/wl-pub-word-exhausted-p pw)
+             (not (fx= (wwand-radio-state r) (abi/WL-RADIO-ACTIVE)))
+             (not (wwandradiostate-fw-qualified r)))
+         (res/Err (sys/os-err "ERR_STATE" "WWAN PDN replace refused: radio not ACTIVE or quarantined/DEAD")))
         ((and reusing (not (wwan/wwan-session-reuse-allowed-p (wwandradiostate-qual-flags r))))
          (res/Err "ERR_NOSYS: mbim_session_purge_unqualified"))
         ((and reusing (not deactivate-acked))
@@ -841,8 +878,10 @@
     (let ((pw (wwandradiostate-pub-word r))
           (g (wwandradiostate-gate r)))
       (if (or (abi/radiogateword-gate-dead g) (abi/scanpubcommit-term-latch pw)
-              (abi/wl-pub-word-exhausted-p pw))
-        (res/Err (sys/os-err "ERR_STATE" "WWAN IP config refused on DEAD radio"))
+              (abi/scanpubcommit-quarantined pw) (abi/wl-pub-word-exhausted-p pw)
+              (not (fx= (wwand-radio-state r) (abi/WL-RADIO-ACTIVE)))
+              (not (wwandradiostate-fw-qualified r)))
+        (res/Err (sys/os-err "ERR_STATE" "WWAN IP config refused: radio not ACTIVE or quarantined/DEAD"))
         (match (wwan/wwan-validate-modem-ip (wwandradiostate-allowed-families r) v4 v6)
           ((res/Err e) (res/Err e))
           ((res/Ok cfg)
@@ -887,7 +926,7 @@
         (wwandradiostate-dev-supports-ntb32 r)
         (wwandradiostate-session-id r) (wwandradiostate-used-session-ids r)
         (wwandradiostate-last-drain-epoch r) new-reg-state roaming-consent plmn-match
-        (wwandradiostate-ip-cfg r) (wwandradiostate-ledger r)
+        (if ok (wwandradiostate-ip-cfg r) nil) (wwandradiostate-ledger r)
         (wwandradiostate-last-quota-reset-digest r)
         (wwandradiostate-pub-word r) (wwandradiostate-gate r) (wwandradiostate-g-ack r)
         (wwandradiostate-term-commit-word r) (wwandradiostate-term-teardown-sched r)
@@ -898,32 +937,28 @@
         (log-append (wwandradiostate-hw-tx-log r) entry))))
 
   ;; Reset boot-lifetime metered quota ledger bytes-used to 0 only with single-use WlConsentReservation.
+  ;; Rejects DEAD/quarantined radios and any previously consumed consent digest across the radio's boot lifetime.
   (def wwand-reset-quota-with-consent ((r WwandRadioState) (consent abi/WlConsentReservation)
                                        (now-ms i64)) -> (res/Result WwandRadioState str)
-    (match (wwan/wwan-quota-reset-with-consent
-             (wwandradiostate-ledger r) consent (wwandradiostate-boot-id r)
-             (wwandradiostate-att-gen r) (wwandradiostate-rf-power-epoch r)
-             now-ms (wwandradiostate-last-quota-reset-digest r))
-      ((res/Err e) (res/Err e))
-      ((res/Ok pr)
-       (res/Ok (clone-radio r (wwandradiostate-reset-inc r) (wwandradiostate-rf-power-epoch r)
-                 (wwandradiostate-reg-gen r) (wwandradiostate-pdn-gen r)
-                 (wwandradiostate-ifc-epoch r) (wwandradiostate-fw-qualified r)
-                 (wwandradiostate-data-alt-active r) (wwandradiostate-requal-ops-seen r)
-                 (wwandradiostate-next-txn-id r) (wwandradiostate-pending-txn r)
-                 (wwandradiostate-ntb-params r) (wwandradiostate-dev-max-ntb-in r)
-                 (wwandradiostate-dev-max-ntb-out r) (wwandradiostate-dev-supports-ntb32 r)
-                 (wwandradiostate-session-id r) (wwandradiostate-used-session-ids r)
-                 (wwandradiostate-last-drain-epoch r) (wwandradiostate-reg-state r)
-                 (wwandradiostate-roaming-consent r) (wwandradiostate-plmn-consent-match r)
-                 (wwandradiostate-ip-cfg r) (car pr) (cdr pr)
-                 (wwandradiostate-pub-word r) (wwandradiostate-gate r) (wwandradiostate-g-ack r)
-                 (wwandradiostate-term-commit-word r) (wwandradiostate-term-teardown-sched r)
-                 (wwandradiostate-containment-failed r)
-                 (wwandradiostate-outstanding-cuts r) (wwandradiostate-outstanding-closes r)
-                 (wwandradiostate-consumed-rx-seqs r)
-                 (wwandradiostate-next-cut-seq r) (wwandradiostate-l3-queue r)
-                 (log-append (wwandradiostate-hw-tx-log r) "WWAN-QUOTA-RESET"))))))
+    (let ((pw (wwandradiostate-pub-word r))
+          (g (wwandradiostate-gate r))
+          (c-dig (abi/wlconsentreservation-target-digest consent))
+          (q-set (wwandradiostate-consumed-quota-digests r)))
+      (cond
+        ((or (abi/radiogateword-gate-dead g) (abi/scanpubcommit-term-latch pw)
+             (abi/scanpubcommit-quarantined pw) (abi/wl-pub-word-exhausted-p pw))
+         (res/Err (sys/os-err "ERR_STATE" "WWAN quota reset refused on DEAD or quarantined radio")))
+        ((has q-set c-dig)
+         (res/Err "ERR_REPLAY: consent reservation digest already consumed"))
+        (t
+         (match (wwan/wwan-quota-reset-with-consent
+                  (wwandradiostate-ledger r) consent (wwandradiostate-boot-id r)
+                  (wwandradiostate-att-gen r) (wwandradiostate-rf-power-epoch r)
+                  now-ms (wwandradiostate-last-quota-reset-digest r))
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (res/Ok (with-quota-reset r (car pr) (cdr pr) (put q-set (cdr pr) t)
+                      (log-append (wwandradiostate-hw-tx-log r) "WWAN-QUOTA-RESET")))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Read-Only RadioGateWord Checked Cuts (RX Deframe & TX Frame/Post)
