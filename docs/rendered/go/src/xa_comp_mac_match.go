@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2737,12 +2737,12 @@ func xaMacRwList(xs any, kstk any, stbl any, gid any) any {
 }
 
 // Explicit-stack continuation helper macro-expanding `case` clause bodies while leaving key datums intact.
+// Delegates to `xa-mac-rw-clauses-mode` with `pat-p` nil so literal `case` datum keys never shadow `map`.
 func xaMacRwClauses(cls any, kstk any, stbl any, gid any) any {
 	if (cls == nil) {
 		return xaMacRwCont(nil, kstk, stbl, gid)
 	} else {
-		cl0 := alHead(cls)
-		return xaMacRwList(alTail(cl0), alCons([]any{4, nil, alTail(cls), alHead(cl0)}, kstk), stbl, gid)
+		return xaMacRwClausesMode(cls, nil, kstk, stbl, gid)
 	}
 }
 
@@ -3718,6 +3718,19 @@ func xaMacRwThread(args any, kstk any, stbl any, gid any) any {
 			_sbx := xaMacSbxChk(form, stbl)
 			return xaMacRwEval(form, kstk, stbl, gid1)
 		}
+	}
+}
+
+// Continuation helper for `case` (`pat-p` nil) and `match`/`recv-match` (`pat-p` t) clauses; when a pattern
+// binds `map`, shadows `map` for that clause's guard and body while restoring the outer `stbl` before the next clause.
+func xaMacRwClausesMode(cls any, patP any, kstk any, stbl any, gid any) any {
+	if (cls == nil) {
+		return xaMacRwCont(nil, kstk, stbl, gid)
+	} else {
+		cl0 := alHead(cls)
+		k1 := alCons([]any{4, nil, alTail(cls), alHead(cl0), patP}, kstk)
+		sc := xaMacWithMapShad(alAnd(patP, func() any { return xaMacPatBindsMapP(alHead(cl0)) }), stbl, k1)
+		return xaMacRwList(alTail(cl0), alTail(sc), alHead(sc), gid)
 	}
 }
 

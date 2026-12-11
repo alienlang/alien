@@ -2184,7 +2184,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Expected types of the arguments of a constructor under the expected type `w` of the whole call (Section 2.6
 /// table): `cons` / `list` / `vec` / `values` / `map` / `?` and struct or ADT constructors; nil when none.
-[[nodiscard]] AlVal xa_trmp_want_ctor(auto hn, auto n, auto w0, auto ctx) {
+[[nodiscard]] AlVal xa_trmp_want_ctor(auto hn0, auto n, auto w0, auto ctx) {
+  const auto hn = xa_bi_name(hn0);
   const auto w = xa_trmp_unopt(w0);
   const auto wh = al_if((al_is_pair(w) && al_is_sym(al_head(w))), [&]() { return al_string_downcase(al_str(al_head(w))); }, [&]() { return nullptr; });
   const auto wa = al_if(al_is_pair(w), [&]() { return al_tail(w); }, [&]() { return nullptr; });
@@ -2225,7 +2226,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return nullptr;
     }
   } else {
-    return xa_trmp_want_fields(hn, w, ctx);
+    return xa_trmp_want_fields(hn0, w, ctx);
   }
 }
 

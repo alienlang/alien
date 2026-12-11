@@ -3639,6 +3639,7 @@ pub fn xa_gtyp_chk_apply_each_claim(hn: Val, ets: Val, tk: Val, state: Val, dyn_
     let _bs = xa_gtyp_chk_apply_sinks(hn, ets, tk, state, dyn_);
     let sp = state[10];
     if (al_truthy(&(xa_gtyp_eff_claim_p(vec![tk], head(dyn_), 0))) ||
+        al_truthy(&(xa_gtyp_type_has_nt_p(tk, state[3], head(dyn_)))) ||
         (al_truthy(&(sp)) &&
             (al_truthy(&(xa_gtyp_type_has_typed_pid_p(tk, head(dyn_)))) ||
                 al_truthy(&(xa_gtyp_type_has_fn_p(tk, head(dyn_))))))) {
@@ -3675,7 +3676,7 @@ pub fn xa_gtyp_chk_apply_sinks(hn: Val, ets: Val, tk: Val, state: Val, dyn_: Val
     }
 }
 
-/// Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, strict typed-pid, or strict function parameter type `tk`.
+/// Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, newtype, strict typed-pid, or strict function parameter `tk`.
 pub fn xa_gtyp_chk_apply_hard_loop(hn: Val, ets: Val, tk: Val, state: Val, dyn_: Val) -> Val {
     if ets.is_none() {
         dyn_
@@ -3684,7 +3685,8 @@ pub fn xa_gtyp_chk_apply_hard_loop(hn: Val, ets: Val, tk: Val, state: Val, dyn_:
         if (ta.is_none() &&
             al_truthy(&(state[10])) &&
             (al_truthy(&(xa_gtyp_type_has_typed_pid_p(tk, head(dyn_)))) ||
-                al_truthy(&(xa_gtyp_type_has_fn_p(tk, head(dyn_)))))) {
+                al_truthy(&(xa_gtyp_type_has_fn_p(tk, head(dyn_)))) ||
+                al_truthy(&(xa_gtyp_type_has_nt_p(tk, state[3], head(dyn_)))))) {
             panic!("{}", concat("Type error in ", concat(state[0], concat(": argument to ", concat(hn, concat(" expected ", concat(xa_gtyp_fmt_eval(tk, head(dyn_), None), ", got any")))))));
         } else {
             xa_gtyp_chk_apply_hard_loop(hn, tail(ets), tk, state, xa_gtyp_chk_arg_pairs(hn, vec![ta], vec![tk], state, dyn_))
