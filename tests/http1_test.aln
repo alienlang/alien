@@ -1041,6 +1041,27 @@
                    (hdrs-eq? (http/httprequest-trailers p) (list (cons "X-Sig" "ok")))))
              (_ nil))))))))
 
+;; Repeats string s n times using an affine string builder.
+(def- rep-str-h1 ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str-h1 s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Tests self-tail-recursive HTAB header scanning and streaming chunk decoding (O(1) stack on no-tail-call Wasm32).
+(def- t-stack-safety ((f Tally)) -> Tally
+  (let* ((htab-val (rep-str-h1 "\tX" 2500 (strbuf-new 5200)))
+         (htab-req (cat "GET / HTTP/1.1\r\nHost: a\r\nX-Test: " htab-val "\r\n\r\n"))
+         (chunks-body (cat (rep-str-h1 "1\r\na\r\n" 1500 (strbuf-new 9500)) "0\r\n\r\n"))
+         (d0 (http/http-chunk-decoder-new)))
+    (->> f
+      (ck "stack-safety: 2500 HTAB header transitions parse cleanly"
+        (match (http/http-parse-request htab-req)
+          ((res/Ok (http/Complete p)) (fx= (len (http/httprequest-headers p)) 2))
+          (_ nil)))
+      (ck "stack-safety: 1500 streaming chunks decode cleanly"
+        (match (http/http-chunk-decoder-feed d0 chunks-body)
+          ((res/Ok (http/ChunkDone data _ _ tot cnt))
+           (and (fx= (len data) 1500) (fx= tot 1500) (fx= cnt 1500)))
+          (_ nil))))))
+
 ;; Formats failure labels separated by newlines for readable test output.
 (def- join-fails ((xs (list str))) -> str
   (cond
@@ -1058,7 +1079,8 @@
               (t-structured-headers)
               (t-caps-and-clamping)
               (t-audit-regressions)
-              (t-r59-regressions))))
+              (t-r59-regressions)
+              (t-stack-safety))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "http1_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

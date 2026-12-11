@@ -102,20 +102,22 @@
       ((vchar? (byte s i)) (all-vchar-loop s (fx+ i 1) end))
       (t nil)))
 
-  ;; Checks remaining bytes s[i .. end) after skip-field-words stops (trailing <= 6 bytes or HTAB/invalid CTL).
-  (def- field-bytes-tail ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end)
-      t
-      (let ((b (byte s i)))
-        (cond
-          ((or (and (fx>= b 32) (fx<= b 126)) (fx>= b 128)) (field-bytes-tail s (fx+ i 1) end))
-          ((fx= b 9) (all-field-bytes-loop s (skip-htabs s (fx+ i 1) end) end))
-          (t nil)))))
+  ;; Self-tail-recursive field-byte validator skipping 7-byte printable/UTF-8 runs and HTAB sequences.
+  (def- all-field-bytes-go ((s str) (i i64) (end i64) (swar bool)) -> bool
+    (let ((p (if (and swar (fx>= (fx- end i) 7)) (skip-field-words s i end) i)))
+      (if (fx>= p end)
+        t
+        (let ((b (byte s p)))
+          (cond
+            ((or (and (fx>= b 32) (fx<= b 126)) (fx>= b 128))
+             (all-field-bytes-go s (fx+ p 1) end nil))
+            ((fx= b 9)
+             (all-field-bytes-go s (skip-htabs s (fx+ p 1) end) end t))
+            (t nil))))))
 
   ;; Returns t when every byte in s[i .. end) satisfies field-byte? (zero CTL/CR/LF/NUL/DEL).
   (def- all-field-bytes-loop ((s str) (i i64) (end i64)) -> bool
-    (let ((p (if (fx>= (fx- end i) 7) (skip-field-words s i end) i)))
-      (if (fx>= p end) t (field-bytes-tail s p end))))
+    (all-field-bytes-go s i end t))
 
   ;; Returns t when slices a[0..n) and b[0..n) match under ASCII case-insensitive comparison.
   (def- ascii-ieq-loop ((a str) (b str) (i i64) (n i64)) -> bool
@@ -406,42 +408,37 @@
            ((fx< comma 0) (res/Ok v))
            (t (parse-cl-field-loop s (fx+ comma 1) n t v)))))))
 
-  ;; Tail byte scan after skip-printable-ascii stops: avoids re-running 7-byte word loads on the final <= 6 bytes.
-  (def- scan-line-tail ((raw str) (p i64) (scan-hi i64) (n i64) (i i64)
-                        (max-line i64) (hdr-limit i64) (line-le-hdr bool)) -> (values i64 i64 i64 str)
-    (if (fx>= p scan-hi)
-      (cond
-        ((fx< scan-hi n)
-         (let ((nb (byte raw scan-hi)))
-           (cond
-             ((fx= nb 10) (values 2 0 0 "http1: bare LF not allowed"))
-             ((and (not (fx= nb 13)) (not (field-byte? nb)))
-              (values 2 0 0 "http1: invalid control character"))
-             (t (values 2 0 0 (if line-le-hdr
-                                "http1: line exceeds max-line-bytes"
-                                "http1: headers exceed max-header-bytes"))))))
-        ((fx> (fx- n i) max-line) (values 2 0 0 "http1: line exceeds max-line-bytes"))
-        ((fx> (fx+ n 2) hdr-limit) (values 2 0 0 "http1: headers exceed max-header-bytes"))
-        (t (values 1 0 0 "")))
-      (let ((b (byte raw p)))
-        (cond
-          ((or (and (fx>= b 32) (fx<= b 126)) (fx>= b 128))
-           (scan-line-tail raw (fx+ p 1) scan-hi n i max-line hdr-limit line-le-hdr))
-          ((fx= b 13)
-           (cond
-             ((fx>= (fx+ p 1) n) (values 1 0 0 ""))
-             ((fx= (byte raw (fx+ p 1)) 10) (values 0 p (fx+ p 2) ""))
-             (t (values 2 0 0 "http1: bare CR not allowed"))))
-          ((fx= b 10) (values 2 0 0 "http1: bare LF not allowed"))
-          ((fx= b 9)
-           (scan-line-loop raw (skip-htabs raw (fx+ p 1) scan-hi) scan-hi n i max-line hdr-limit line-le-hdr))
-          (t (values 2 0 0 "http1: invalid control character"))))))
-
   ;; Single-pass strict CRLF scanner over raw[start .. scan-hi), skipping 7-byte ASCII and obs-text/UTF-8 runs.
   (def- scan-line-loop ((raw str) (start i64) (scan-hi i64) (n i64) (i i64)
-                        (max-line i64) (hdr-limit i64) (line-le-hdr bool)) -> (values i64 i64 i64 str)
-    (let ((p (if (fx>= (fx- scan-hi start) 7) (skip-field-words raw start scan-hi) start)))
-      (scan-line-tail raw p scan-hi n i max-line hdr-limit line-le-hdr)))
+                        (max-line i64) (hdr-limit i64) (line-le-hdr bool) (swar bool)) -> (values i64 i64 i64 str)
+    (let ((p (if (and swar (fx>= (fx- scan-hi start) 7)) (skip-field-words raw start scan-hi) start)))
+      (if (fx>= p scan-hi)
+        (cond
+          ((fx< scan-hi n)
+           (let ((nb (byte raw scan-hi)))
+             (cond
+               ((fx= nb 10) (values 2 0 0 "http1: bare LF not allowed"))
+               ((and (not (fx= nb 13)) (not (field-byte? nb)))
+                (values 2 0 0 "http1: invalid control character"))
+               (t (values 2 0 0 (if line-le-hdr
+                                  "http1: line exceeds max-line-bytes"
+                                  "http1: headers exceed max-header-bytes"))))))
+          ((fx> (fx- n i) max-line) (values 2 0 0 "http1: line exceeds max-line-bytes"))
+          ((fx> (fx+ n 2) hdr-limit) (values 2 0 0 "http1: headers exceed max-header-bytes"))
+          (t (values 1 0 0 "")))
+        (let ((b (byte raw p)))
+          (cond
+            ((or (and (fx>= b 32) (fx<= b 126)) (fx>= b 128))
+             (scan-line-loop raw (fx+ p 1) scan-hi n i max-line hdr-limit line-le-hdr nil))
+            ((fx= b 13)
+             (cond
+               ((fx>= (fx+ p 1) n) (values 1 0 0 ""))
+               ((fx= (byte raw (fx+ p 1)) 10) (values 0 p (fx+ p 2) ""))
+               (t (values 2 0 0 "http1: bare CR not allowed"))))
+            ((fx= b 10) (values 2 0 0 "http1: bare LF not allowed"))
+            ((fx= b 9)
+             (scan-line-loop raw (skip-htabs raw (fx+ p 1) scan-hi) scan-hi n i max-line hdr-limit line-le-hdr t))
+            (t (values 2 0 0 "http1: invalid control character")))))))
 
   ;; Scans one strict CRLF-terminated line starting at i within [i .. n), returning (values tag le next msg).
   (def- scan-line ((raw str) (i i64) (n i64) (max-line i64) (hdr-limit i64)) -> (values i64 i64 i64 str)
@@ -454,7 +451,7 @@
                         "http1: line exceeds max-line-bytes"))
         (let* ((cand-hi (fx+ max-cr 1))
                (scan-hi (if (fx< cand-hi n) cand-hi n)))
-          (scan-line-loop raw i scan-hi n i max-line hdr-limit (fx<= line-max-cr hdr-max-cr))))))
+          (scan-line-loop raw i scan-hi n i max-line hdr-limit (fx<= line-max-cr hdr-max-cr) t)))))
 
   ;; Interns common HTTP method slices without allocating a fresh substring.
   (def- intern-method ((raw str) (n i64)) -> str

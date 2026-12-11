@@ -118,10 +118,26 @@
          (match (s/geom3d-marching-cubes box-only lo2 hi2 3 3 3 l)
            ((r/Ok m1) (fx= (len (mesh/mesh-tris m1)) 0))
            ((r/Err _) nil)))))
+;; Repeats s n times into a fresh string builder for large-mesh stack-safety tests.
+(def- rep-mesh-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-mesh-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Verifies 2,500-face OBJ and 2,500-facet ASCII STL parse in O(1) stack on no-tail-call Wasm32.
+(def- mesh-stack-safety () -> bool
+  (let* ((obj-s (cat "v 0 0 0\nv 1 0 0\nv 0 1 0\n" (rep-mesh-str "f 1 2 3\n" 2500 (strbuf-new 22000))))
+         (fac "facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\n")
+         (stl-s (cat "solid s\n" (rep-mesh-str fac 2500 (strbuf-new 250000)) "endsolid s\n")))
+    (and (match (mesh/obj-parse obj-s)
+           ((r/Ok mo) (fx= (mesh/mesh-tri-count mo) 2500))
+           ((r/Err _) nil))
+         (match (mesh/stl-parse stl-s)
+           ((r/Ok ms) (fx= (mesh/mesh-tri-count ms) 2500))
+           ((r/Err _) nil)))))
+
 ;; Compiled test entry, not a shell script.
 (def main () -> str
   (let ((f (fixtures)))
     (if (and (sentinels (list 1152921504606846976 4611686018427387904 -9223372036854775808) f)
-             (zero-area f) (bs-tiny-underflow f) (fuzz 51200 799983 f))
+             (zero-area f) (bs-tiny-underflow f) (mesh-stack-safety) (fuzz 51200 799983 f))
       "geom3d: 51,200 malformed inputs, zero raises ALL_TESTS_PASSED"
       (error "geom3d incomplete edge run"))))
