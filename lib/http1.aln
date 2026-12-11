@@ -720,63 +720,69 @@
   (def- join-parts ((out-parts (list str))) -> str
     (if (null out-parts) "" (bytes-concat (reverse out-parts))))
 
-  ;; Applies a complete chunk-size/ext line line-src[lstart .. lend) to dec and continues feeding chunk from next-pos.
+  ;; Applies a complete chunk-size/ext line line-src[lstart .. lend) to dec, returning (values tag dec2 next-pos res)
+  ;; where tag 0 continues chunk-feed-loop at next-pos and tag 1 returns res immediately.
   (def- chunk-apply-size-line ((dec HttpChunkDecoder) (line-src str) (lstart i64) (lend i64)
-                               (chunk str) (next-pos i64) (n i64)
-                               (out-parts (list str))) -> (res/Result HttpChunkStep str)
+                               (next-pos i64)) -> (values i64 HttpChunkDecoder i64 (? (res/Result HttpChunkStep str)))
     (let* ((opts (httpchunkdecoder-opts dec))
            (ext-rem (httpchunkdecoder-ext-rem dec))
            (rem-body (fx- (httpopts-max-body-bytes opts) (httpchunkdecoder-body-bytes dec))))
-      (ok-let ((sz-pos (parse-chunk-size-loop line-src lstart lend 0 0 rem-body)))
-        (let* ((csz (car sz-pos))
-               (ext-start (cdr sz-pos))
-               (ext-len (fx- lend ext-start))
-               (chunks2 (fx+ (httpchunkdecoder-chunks dec) 1)))
-          (cond
-            ((fx> ext-len ext-rem) (res/Err "http1: chunk extensions exceed max-header-bytes"))
-            (t
-             (ok-let ((_ (parse-chunk-ext-loop line-src ext-start lend)))
-               (let ((ext-rem2 (fx- ext-rem ext-len)))
-                 (cond
-                   ((fx= csz 0)
-                    (chunk-feed-loop (dec-with dec (phase 4) (pending "") (rem-data 0) (ext-rem ext-rem2))
-                                     chunk next-pos n out-parts))
-                   ((fx> chunks2 (httpopts-max-chunks opts)) (res/Err "http1: chunk count exceeds max-chunks"))
-                   (t
-                    (chunk-feed-loop (dec-with dec (phase 1) (pending "") (rem-data csz) (chunks chunks2) (ext-rem ext-rem2))
-                                     chunk next-pos n out-parts)))))))))))
+      (match (parse-chunk-size-loop line-src lstart lend 0 0 rem-body)
+        ((res/Err e) (values 1 dec next-pos (res/Err e)))
+        ((res/Ok sz-pos)
+         (let* ((csz (car sz-pos))
+                (ext-start (cdr sz-pos))
+                (ext-len (fx- lend ext-start))
+                (chunks2 (fx+ (httpchunkdecoder-chunks dec) 1)))
+           (if (fx> ext-len ext-rem)
+             (values 1 dec next-pos (res/Err "http1: chunk extensions exceed max-header-bytes"))
+             (match (parse-chunk-ext-loop line-src ext-start lend)
+               ((res/Err e) (values 1 dec next-pos (res/Err e)))
+               ((res/Ok _)
+                (let ((ext-rem2 (fx- ext-rem ext-len)))
+                  (cond
+                    ((fx= csz 0)
+                     (values 0 (dec-with dec (phase 4) (pending "") (rem-data 0) (ext-rem ext-rem2)) next-pos nil))
+                    ((fx> chunks2 (httpopts-max-chunks opts))
+                     (values 1 dec next-pos (res/Err "http1: chunk count exceeds max-chunks")))
+                    (t
+                     (values 0 (dec-with dec (phase 1) (pending "") (rem-data csz) (chunks chunks2) (ext-rem ext-rem2))
+                             next-pos nil))))))))))))
 
-  ;; Applies a complete trailer line line-src[lstart .. lend) to dec, finishing on an empty line or continuing.
+  ;; Applies a complete trailer line line-src[lstart .. lend) to dec, returning (values tag dec2 next-pos res).
   (def- chunk-apply-trailer-line ((dec HttpChunkDecoder) (line-src str) (lstart i64) (lend i64)
-                                  (chunk str) (next-pos i64) (n i64)
-                                  (out-parts (list str))) -> (res/Result HttpChunkStep str)
+                                  (next-pos i64) (out-parts (list str)))
+    -> (values i64 HttpChunkDecoder i64 (? (res/Result HttpChunkStep str)))
     (let ((ext-rem (httpchunkdecoder-ext-rem dec))
           (trs (httpchunkdecoder-trailers dec))
           (line-cost (fx+ (fx- lend lstart) 2))
           (cnt2 (fx+ (httpchunkdecoder-hdr-count dec) 1)))
       (cond
         ((fx= lstart lend)
-         (res/Ok (ChunkDone (join-parts out-parts) (reverse trs) next-pos (httpchunkdecoder-body-bytes dec)
-                            (httpchunkdecoder-chunks dec))))
-        ((fx> line-cost ext-rem) (res/Err "http1: headers exceed max-header-bytes"))
-        ((fx> cnt2 (httpopts-max-headers (httpchunkdecoder-opts dec))) (res/Err "http1: header count exceeds max-headers"))
+         (values 1 dec next-pos
+                 (res/Ok (ChunkDone (join-parts out-parts) (reverse trs) next-pos (httpchunkdecoder-body-bytes dec)
+                                    (httpchunkdecoder-chunks dec)))))
+        ((fx> line-cost ext-rem) (values 1 dec next-pos (res/Err "http1: headers exceed max-header-bytes")))
+        ((fx> cnt2 (httpopts-max-headers (httpchunkdecoder-opts dec)))
+         (values 1 dec next-pos (res/Err "http1: header count exceeds max-headers")))
         (t
          (bind ((name str) (val str) (herr (? str))) (parse-header-line-mv line-src lstart lend nil)
            (cond
-             ((not (null herr)) (res/Err herr))
+             ((not (null herr)) (values 1 dec next-pos (res/Err herr)))
              ((forbidden-trailer-name? name)
-              (res/Err "http1: forbidden framing or routing header in chunked trailer"))
+              (values 1 dec next-pos (res/Err "http1: forbidden framing or routing header in chunked trailer")))
              (t
-              (chunk-feed-loop (dec-with dec (phase 4) (pending "") (rem-data 0) (hdr-count cnt2)
-                                         (ext-rem (fx- ext-rem line-cost)) (trailers (cons (cons name val) trs)))
-                               chunk next-pos n out-parts))))))))
+              (values 0 (dec-with dec (phase 4) (pending "") (rem-data 0) (hdr-count cnt2)
+                                  (ext-rem (fx- ext-rem line-cost)) (trailers (cons (cons name val) trs)))
+                      next-pos nil))))))))
 
   ;; Applies a complete size line (phase 0) or trailer line (phase 4) line-src[lstart .. lend).
-  (def- chunk-apply-line ((dec HttpChunkDecoder) (line-src str) (lstart i64) (lend i64) (chunk str) (next-pos i64)
-                          (n i64) (out-parts (list str)) (ph i64)) -> (res/Result HttpChunkStep str)
+  (def- chunk-apply-line ((dec HttpChunkDecoder) (line-src str) (lstart i64) (lend i64) (next-pos i64)
+                          (out-parts (list str)) (ph i64))
+    -> (values i64 HttpChunkDecoder i64 (? (res/Result HttpChunkStep str)))
     (if (fx= ph 0)
-      (chunk-apply-size-line dec line-src lstart lend chunk next-pos n out-parts)
-      (chunk-apply-trailer-line dec line-src lstart lend chunk next-pos n out-parts)))
+      (chunk-apply-size-line dec line-src lstart lend next-pos)
+      (chunk-apply-trailer-line dec line-src lstart lend next-pos out-parts)))
 
   ;; Prefix-checks the unterminated line src[start .. end) and keeps it pending in phase ph, having consumed the
   ;; whole n-byte chunk.
@@ -791,9 +797,9 @@
       (res/Ok (ChunkMore (dec-with dec (phase ph) (pending pending) (rem-data 0)) (join-parts out-parts) n))))
 
   ;; Reads the size line (phase 0) or a trailer line (phase 4) from chunk[pos .. n), joined to any pending partial
-  ;; line. A size line may span 16 hex digits plus the extension budget and a trailer line the header budget left.
+  ;; line. Returns (values tag dec2 next-pos res) so chunk-feed-loop stays strictly self-tail-recursive.
   (def- chunk-feed-line ((dec HttpChunkDecoder) (chunk str) (pos i64) (n i64) (out-parts (list str)) (ph i64))
-    -> (res/Result HttpChunkStep str)
+    -> (values i64 HttpChunkDecoder i64 (? (res/Result HttpChunkStep str)))
     (let* ((max-line (httpopts-max-line-bytes (httpchunkdecoder-opts dec)))
            (ext-rem (httpchunkdecoder-ext-rem dec))
            (cap (if (fx= ph 0) (fx+ 16 ext-rem) ext-rem))
@@ -803,24 +809,24 @@
         ((fx= plen 0)
          (bind ((stag i64) (le i64) (next i64) (smsg str)) (scan-line chunk pos n max-line (fx+ (fx+ pos cap) 2))
            (cond
-             ((fx= stag 2) (res/Err smsg))
-             ((fx= stag 0) (chunk-apply-line dec chunk pos le chunk next n out-parts ph))
-             (t (chunk-pend-line dec chunk pos n (sub chunk pos n) n out-parts ph)))))
+             ((fx= stag 2) (values 1 dec pos (res/Err smsg)))
+             ((fx= stag 0) (chunk-apply-line dec chunk pos le next out-parts ph))
+             (t (values 1 dec n (chunk-pend-line dec chunk pos n (sub chunk pos n) n out-parts ph))))))
         ((fx= (byte pend (fx- plen 1)) 13)
          (if (fx= (byte chunk pos) 10)
-           (chunk-apply-line dec pend 0 (fx- plen 1) chunk (fx+ pos 1) n out-parts ph)
-           (res/Err "http1: bare CR not allowed")))
+           (chunk-apply-line dec pend 0 (fx- plen 1) (fx+ pos 1) out-parts ph)
+           (values 1 dec pos (res/Err "http1: bare CR not allowed"))))
         (t
          (bind ((stag i64) (le i64) (next i64) (smsg str))
                (scan-line chunk pos n (fx- max-line plen) (fx+ (fx+ pos (fx- cap plen)) (if (fx= ph 0) 2 0)))
            (cond
-             ((fx= stag 2) (res/Err smsg))
+             ((fx= stag 2) (values 1 dec pos (res/Err smsg)))
              ((fx= stag 0)
               (let ((joined (cat pend (sub chunk pos le))))
-                (chunk-apply-line dec joined 0 (len joined) chunk next n out-parts ph)))
+                (chunk-apply-line dec joined 0 (len joined) next out-parts ph)))
              (t
               (let ((joined (cat pend (sub chunk pos n))))
-                (chunk-pend-line dec joined 0 (len joined) joined n out-parts ph)))))))))
+                (values 1 dec n (chunk-pend-line dec joined 0 (len joined) joined n out-parts ph))))))))))
 
   ;; Tail-recursively advances a streaming HttpChunkDecoder across chunk[pos .. n) in strict O(n - pos) time.
   (def- chunk-feed-loop ((dec HttpChunkDecoder) (chunk str) (pos i64) (n i64)
@@ -845,7 +851,13 @@
          (if (fx= (byte chunk pos) 10)
            (chunk-feed-loop (dec-with dec (phase 0) (pending "") (rem-data 0)) chunk (fx+ pos 1) n out-parts)
            (res/Err "http1: missing CRLF after chunk data")))
-        (t (chunk-feed-line dec chunk pos n out-parts ph)))))
+        (t
+         (bind ((tag i64) (dec2 HttpChunkDecoder) (npos i64) (res (? (res/Result HttpChunkStep str))))
+           (chunk-feed-line dec chunk pos n out-parts ph)
+           (cond
+             ((fx= tag 0) (chunk-feed-loop dec2 chunk npos n out-parts))
+             ((null res) (res/Err "http1: internal chunk decoder error"))
+             (t res)))))))
 
   ;; Feeds a slice of incoming TCP bytes into dec in O(len chunk) time, returning newly decoded bytes or ChunkDone.
   (def http-chunk-decoder-feed ((dec HttpChunkDecoder) (chunk str)) -> (res/Result HttpChunkStep str)
