@@ -1853,17 +1853,23 @@
                (progn (print (cat "[FAIL] wasm32 reachability audit (neg2 export mutation): " (s/trim (cat (at r-neg2 2) (at r-neg2 1))))) 1))
               (t (progn (print "[PASS] wasm32 §6.2 emitted-Wasm non-custom-section identity + reachability audit (decode forbid 6 + full require 6 + 2 neg self-tests)") 0)))))))))
 
-;; Runs examples/media/studio/e2e_test.mjs against the freshly built Wasm32 SDK dist.
-(def- run-studio-e2e-check ((dist str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs-ro !exec)
+;; Builds Studio v2 via build_studio.aln (8192-page heap) into tmp and runs examples/media/studio/e2e_test.mjs.
+(def- run-studio-e2e-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
   (let ((eng (cond ((equal (car node-st) "ok") (cdr node-st))
                    ((equal (car bun-st) "ok") (cdr bun-st))
                    (t ""))))
     (if (fx= (len eng) 0)
       (progn (print "[SKIP] studio e2e_test.mjs: no node/bun runtime found") 0)
-      (let ((r (sh/exec-cmd (list eng "examples/media/studio/e2e_test.mjs" dist) "")))
-        (if (= (at r 0) 0)
-          (progn (print (cat "[PASS] studio e2e_test.mjs: " (s/trim (at r 1)))) 0)
-          (progn (print (cat "[FAIL] studio e2e_test.mjs: " (s/trim (cat (at r 2) (at r 1))))) 1))))))
+      (let* ((sdist (sh/path-join tmp "studio_e2e_dist"))
+             (_ (sh/mkdir-p sdist))
+             (sb (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
+                                    "examples/media/studio/build_studio.aln" sdist alien) "")))
+        (if (not (= (at sb 0) 0))
+          (progn (print (cat "[FAIL] studio build_studio.aln: " (s/trim (cat (at sb 2) (at sb 1))))) 1)
+          (let ((r (sh/exec-cmd (list eng "examples/media/studio/e2e_test.mjs" sdist) "")))
+            (if (= (at r 0) 0)
+              (progn (print (cat "[PASS] studio e2e_test.mjs: " (s/trim (at r 1)))) 0)
+              (progn (print (cat "[FAIL] studio e2e_test.mjs: " (s/trim (cat (at r 2) (at r 1))))) 1))))))))
 
 ;; Builds zero-import Wasm32 SDK modules and runs ext/media_mobile/web/test_web_sdk.mjs on available engines.
 ;; Returns (list fail-count status-tag) where status-tag is "ok", "build-only", or "fail".
@@ -1890,7 +1896,7 @@
                               (if (= (at r 0) 0)
                                 0
                                 (progn (print (cat "[FAIL] web sdk " nm ": " (s/trim (at r 2)))) 1))))))
-                  (f-e2e (run-studio-e2e-check dist node-st bun-st))
+                  (f-e2e (run-studio-e2e-check alien tmp node-st bun-st))
                   (f (+ (+ (run1 node-st "node") (run1 bun-st "bun")) f-e2e))
                   (eng-label (cond ((and has-node has-bun) "node+bun") (has-node "node") (t "bun"))))
              (if (= f 0)
