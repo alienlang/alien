@@ -59,25 +59,25 @@
     (let ((h (hex-val (byte s i))) (l (hex-val (byte s (fx+ i 1)))))
       (if (or (fx< h 0) (fx< l 0)) -1 (fxor (fxshl h 4) l))))
 
-  ;; Parses #RGB, #RGBA, #RRGGBB, or #RRGGBBAA into Color or nil.
-  (def- parse-hex-color ((s str)) -> (? sc/Color)
-    (let ((n (len s)))
+  ;; Parses #RGB, #RGBA, #RRGGBB, or #RRGGBBAA directly from s[a..b) into Color or nil (zero allocations).
+  (def- parse-hex-color-range ((s str) (a i64) (b i64)) -> (? sc/Color)
+    (let ((n (fx- b a)))
       (cond
         ((fx= n 4)
-         (let ((r (hex-val (byte s 1))) (g (hex-val (byte s 2))) (b (hex-val (byte s 3))))
-           (if (or (fx< r 0) (fx< g 0) (fx< b 0)) nil
-             (sc/rgba (fx* r 17) (fx* g 17) (fx* b 17) 255))))
+         (let ((r (hex-val (byte s (fx+ a 1)))) (g (hex-val (byte s (fx+ a 2)))) (b0 (hex-val (byte s (fx+ a 3)))))
+           (if (or (fx< r 0) (fx< g 0) (fx< b0 0)) nil
+             (sc/rgba (fx* r 17) (fx* g 17) (fx* b0 17) 255))))
         ((fx= n 5)
-         (let ((r (hex-val (byte s 1))) (g (hex-val (byte s 2)))
-               (b (hex-val (byte s 3))) (a (hex-val (byte s 4))))
-           (if (or (fx< r 0) (fx< g 0) (fx< b 0) (fx< a 0)) nil
-             (sc/rgba (fx* r 17) (fx* g 17) (fx* b 17) (fx* a 17)))))
+         (let ((r (hex-val (byte s (fx+ a 1)))) (g (hex-val (byte s (fx+ a 2))))
+               (b0 (hex-val (byte s (fx+ a 3)))) (al (hex-val (byte s (fx+ a 4)))))
+           (if (or (fx< r 0) (fx< g 0) (fx< b0 0) (fx< al 0)) nil
+             (sc/rgba (fx* r 17) (fx* g 17) (fx* b0 17) (fx* al 17)))))
         ((fx= n 7)
-         (let ((r (hex2 s 1)) (g (hex2 s 3)) (b (hex2 s 5)))
-           (if (or (fx< r 0) (fx< g 0) (fx< b 0)) nil (sc/rgba r g b 255))))
+         (let ((r (hex2 s (fx+ a 1))) (g (hex2 s (fx+ a 3))) (b0 (hex2 s (fx+ a 5))))
+           (if (or (fx< r 0) (fx< g 0) (fx< b0 0)) nil (sc/rgba r g b0 255))))
         ((fx= n 9)
-         (let ((r (hex2 s 1)) (g (hex2 s 3)) (b (hex2 s 5)) (a (hex2 s 7)))
-           (if (or (fx< r 0) (fx< g 0) (fx< b 0) (fx< a 0)) nil (sc/rgba r g b a))))
+         (let ((r (hex2 s (fx+ a 1))) (g (hex2 s (fx+ a 3))) (b0 (hex2 s (fx+ a 5))) (al (hex2 s (fx+ a 7))))
+           (if (or (fx< r 0) (fx< g 0) (fx< b0 0) (fx< al 0)) nil (sc/rgba r g b0 al))))
         (t nil))))
 
   ;; Parses one RGB channel (number 0..255 or percentage 0%..100%) inside rgb()/rgba().
@@ -90,10 +90,9 @@
            (values t (m/safe-round-i64 (f64* v 2.55) 0 255) (fx+ np 1)))
           (t (values t (m/safe-round-i64 v 0 255) np))))))
 
-  ;; Parses rgb(...) or rgba(...) with comma or CSS4 space/slash syntax.
-  (def- parse-rgb-func ((s str) (start i64)) -> (? sc/Color)
-    (let* ((n (len s))
-           (close (bytes-find-byte s start 41)))
+  ;; Parses rgb(...) or rgba(...) from s[start..end) with comma or CSS4 space/slash syntax.
+  (def- parse-rgb-func ((s str) (start i64) (end i64)) -> (? sc/Color)
+    (let ((close (bytes-find-byte-in s start end 41)))
       (if (fx< close 0)
         nil
         (bind (ok1 r p1) (parse-rgb-chan s start close)
@@ -117,9 +116,12 @@
                                            (m/safe-round-i64 (f64* av 255.0) 0 255))))
                                   (sc/rgba r g b a)))))))))))))))))
 
-  ;; Packed CSS/SVG named colors table ("name=RRGGBB;") covering standard CSS3/SVG 1.1 keywords.
+  ;; Concatenates literal string segments at macro-expansion time into one static read-only string (zero runtime alloc).
+  (defmacro static-str (&rest parts) (apply cat parts))
+
+  ;; Packed CSS/SVG named colors table ("name=RRGGBB;") covering standard CSS3/SVG 1.1 keywords as a single static literal.
   (def- css-color-table () -> str
-    (cat
+    (static-str
       ";aliceblue=f0f8ff;antiquewhite=faebd7;aqua=00ffff;aquamarine=7fffd4;azure=f0ffff;"
       "beige=f5f5dc;bisque=ffe4c4;black=000000;blanchedalmond=ffebcd;blue=0000ff;"
       "blueviolet=8a2be2;brown=a52a2a;burlywood=deb887;cadetblue=5f9ea0;chartreuse=7fff00;"
@@ -153,86 +155,126 @@
       "thistle=d8bfd8;tomato=ff6347;turquoise=40e0d0;violet=ee82ee;wheat=f5deb3;"
       "white=ffffff;whitesmoke=f5f5f5;yellow=ffff00;yellowgreen=9acd32;"))
 
-  ;; Looks up a lowercased CSS named color in the static table via SIMD string-find.
-  (def- lookup-named-color ((low str)) -> (? sc/Color)
-    (if (or (fx= (len low) 0) (fx> (len low) 24))
-      nil
-      (let* ((tab (css-color-table))
-             (needle (cat ";" (cat low "=")))
-             (pos (string-find tab needle 0)))
-        (if (fx< pos 0)
-          nil
-          (let* ((off (fx+ pos (len needle)))
-                 (r (hex2 tab off))
-                 (g (hex2 tab (fx+ off 2)))
-                 (b (hex2 tab (fx+ off 4))))
-            (if (or (fx< r 0) (fx< g 0) (fx< b 0)) nil (sc/rgba r g b 255)))))))
+  ;; Scans static named-color table for ";<low>=" with full bounds check (ensuring 6 hex digits follow "=").
+  (def- find-named-entry ((tab str) (low str) (n i64) (from i64)) -> i64
+    (let ((pos (string-find tab low from)) (tlen (len tab)))
+      (cond
+        ((or (fx< pos 1) (fx> (fx+ pos (fx+ n 7)) tlen)) -1)
+        ((and (fx= (byte tab (fx- pos 1)) 59) (fx= (byte tab (fx+ pos n)) 61)) (fx+ (fx+ pos n) 1))
+        (t (find-named-entry tab low n (fx+ pos 1))))))
 
-  ;; Extracts gradient ID from url(#id), url('#id'), or url("#id").
-  (def- parse-url-id ((raw str)) -> (? str)
-    (let* ((n (len raw))
-           (close (bytes-find-byte raw 4 41)))
-      (if (or (fx< close 5) (fx>= close n))
+  ;; True iff s[a..b) contains an ASCII uppercase letter 'A'..'Z'.
+  (def- has-upper? ((s str) (a i64) (b i64)) -> bool
+    (if (fx>= a b) nil
+      (let ((c (byte s a)))
+        (if (and (fx>= c 65) (fx<= c 90)) t (has-upper? s (fx+ a 1) b)))))
+
+  ;; True iff s[a..a+len(lit)) matches lowercase ASCII literal lit case-insensitively (zero alloc).
+  (def- ci-prefix? ((s str) (a i64) (b i64) (lit str) (i i64) (m i64)) -> bool
+    (cond
+      ((fx< (fx- b a) m) nil)
+      ((fx>= i m) t)
+      (t (let* ((c (byte s (fx+ a i)))
+                (cl (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
+           (if (fx= cl (byte lit i)) (ci-prefix? s a b lit (fx+ i 1) m) nil)))))
+
+  ;; True iff s[a..b) equals lowercase ASCII literal lit case-insensitively (zero alloc).
+  (def- ci-eq? ((s str) (a i64) (b i64) (lit str)) -> bool
+    (let ((m (len lit)))
+      (and (fx= (fx- b a) m) (ci-prefix? s a b lit 0 m))))
+
+  ;; Looks up a lowercased CSS named color in the static table via zero-alloc SIMD string-find.
+  (def- lookup-named-color ((low str)) -> (? sc/Color)
+    (let ((n (len low)))
+      (if (or (fx= n 0) (fx> n 24) (fx>= (bytes-find-byte low 0 59) 0) (fx>= (bytes-find-byte low 0 61) 0))
         nil
-        (let* ((inner (trim-ws (sub raw 4 close)))
-               (in-len (len inner))
-               (unq (if (and (fx>= in-len 2)
-                             (or (and (fx= (byte inner 0) 34) (fx= (byte inner (fx- in-len 1)) 34))
-                                 (and (fx= (byte inner 0) 39) (fx= (byte inner (fx- in-len 1)) 39))))
-                      (trim-ws (sub inner 1 (fx- in-len 1)))
-                      inner)))
-          (if (and (fx>= (len unq) 2) (fx= (byte unq 0) 35))
-            (sub unq 1 (len unq))
+        (let* ((tab (css-color-table))
+               (off (find-named-entry tab low n 1)))
+          (if (fx< off 0)
+            nil
+            (let ((r (hex2 tab off))
+                  (g (hex2 tab (fx+ off 2)))
+                  (b (hex2 tab (fx+ off 4))))
+              (if (or (fx< r 0) (fx< g 0) (fx< b 0)) nil (sc/rgba r g b 255))))))))
+
+  ;; Extracts gradient ID from url(#id), url('#id'), or url("#id") within raw[a..b) with minimal slicing.
+  (def- parse-url-id-range ((raw str) (a i64) (b i64)) -> (? str)
+    (let ((close (bytes-find-byte-in raw (fx+ a 4) b 41)))
+      (if (fx<= close (fx+ a 4))
+        nil
+        (let* ((ia (skip-ws raw (fx+ a 4) close))
+               (ib (rskip-ws raw ia close))
+               (in-len (fx- ib ia))
+               (quoted (and (fx>= in-len 2)
+                            (or (and (fx= (byte raw ia) 34) (fx= (byte raw (fx- ib 1)) 34))
+                                (and (fx= (byte raw ia) 39) (fx= (byte raw (fx- ib 1)) 39)))))
+               (ua (if quoted (skip-ws raw (fx+ ia 1) (fx- ib 1)) ia))
+               (ub (if quoted (rskip-ws raw ua (fx- ib 1)) ib)))
+          (if (and (fx>= (fx- ub ua) 2) (fx= (byte raw ua) 35))
+            (sub raw (fx+ ua 1) ub)
             nil)))))
 
   ;; Parses an SVG paint/color string (#RGB, #RRGGBB, #RRGGBBAA, rgb(), rgba(), named CSS color, url(#id), none).
   (def svg-parse-color ((raw str)) -> (? SvgPaint)
-    (let* ((t1 (trim-ws raw))
-           (n (len t1)))
-      (if (fx= n 0)
+    (let* ((rn (len raw))
+           (a (skip-ws raw 0 rn))
+           (b (rskip-ws raw a rn))
+           (n (fx- b a)))
+      (if (fx<= n 0)
         nil
-        (let ((low (bytes-ascii-downcase t1)))
+        (let ((b0 (byte raw a)))
           (cond
-            ((equal low "none") (SvgPaintNone))
-            ((equal low "transparent") (SvgPaintColor (sc/rgba 0 0 0 0)))
-            ((equal low "currentcolor") (SvgPaintCurrent))
-            ((fx= (byte t1 0) 35)
-             (let ((c (parse-hex-color t1))) (if (null c) nil (SvgPaintColor c))))
-            ((and (fx>= n 5) (string-eq-at low 0 "url("))
-             (let ((id (parse-url-id t1))) (if (null id) nil (SvgPaintUrl id))))
-            ((and (fx>= n 5) (string-eq-at low 0 "rgb("))
-             (let ((c (parse-rgb-func low 4))) (if (null c) nil (SvgPaintColor c))))
-            ((and (fx>= n 6) (string-eq-at low 0 "rgba("))
-             (let ((c (parse-rgb-func low 5))) (if (null c) nil (SvgPaintColor c))))
-            (t (let ((c (lookup-named-color low))) (if (null c) nil (SvgPaintColor c)))))))))
+            ((fx= b0 35)
+             (let ((c (parse-hex-color-range raw a b))) (if (null c) nil (SvgPaintColor c))))
+            ((and (fx= n 4) (ci-eq? raw a b "none")) (SvgPaintNone))
+            ((and (fx= n 11) (ci-eq? raw a b "transparent")) (SvgPaintColor (sc/rgba 0 0 0 0)))
+            ((and (fx= n 12) (ci-eq? raw a b "currentcolor")) (SvgPaintCurrent))
+            ((and (fx>= n 5) (ci-prefix? raw a b "url(" 0 4))
+             (let ((id (parse-url-id-range raw a b))) (if (null id) nil (SvgPaintUrl id))))
+            ((and (fx>= n 5) (ci-prefix? raw a b "rgb(" 0 4))
+             (let ((c (parse-rgb-func raw (fx+ a 4) b))) (if (null c) nil (SvgPaintColor c))))
+            ((and (fx>= n 6) (ci-prefix? raw a b "rgba(" 0 5))
+             (let ((c (parse-rgb-func raw (fx+ a 5) b))) (if (null c) nil (SvgPaintColor c))))
+            (t (let* ((sl (if (and (fx= a 0) (fx= b rn)) raw (sub raw a b)))
+                      (low (if (has-upper? sl 0 n) (bytes-ascii-downcase sl) sl))
+                      (c (lookup-named-color low)))
+                 (if (null c) nil (SvgPaintColor c)))))))))
 
-  ;; Parses an SVG length with optional unit (px, pt, pc, mm, cm, in, %, em) relative to ref-size.
+  ;; Parses an SVG length with optional unit (px, pt, pc, mm, cm, in, %, em) relative to ref-size (zero alloc).
   (def svg-parse-length ((raw str) (ref-size f64) (default-val f64)) -> f64
-    (let* ((s (trim-ws raw))
-           (n (len s)))
-      (if (fx= n 0)
+    (let* ((rn (len raw))
+           (a (skip-ws raw 0 rn))
+           (b (rskip-ws raw a rn)))
+      (if (fx>= a b)
         default-val
-        (bind (ok v np) (m/parse-f64-scan s 0 n)
+        (bind (ok v np) (m/parse-f64-scan raw a b)
           (if (not ok)
             default-val
-            (let* ((u (bytes-ascii-downcase (trim-ws (sub s np n))))
+            (let* ((u0 (skip-ws raw np b))
+                   (ulen (fx- b u0))
                    (scaled (cond
-                             ((or (equal u "") (equal u "px")) v)
-                             ((equal u "%") (f64* (f64* v 0.01) ref-size))
-                             ((equal u "pt") (f64* v 1.3333333333333333))
-                             ((equal u "pc") (f64* v 16.0))
-                             ((equal u "in") (f64* v 96.0))
-                             ((equal u "cm") (f64* v 37.79527559055118))
-                             ((equal u "mm") (f64* v 3.779527559055118))
-                             ((equal u "em") (f64* v 16.0))
+                             ((fx<= ulen 0) v)
+                             ((and (fx= ulen 1) (fx= (byte raw u0) 37)) (f64* (f64* v 0.01) ref-size))
+                             ((fx= ulen 2)
+                              (let ((c0 (fxor (byte raw u0) 32)) (c1 (fxor (byte raw (fx+ u0 1)) 32)))
+                                (cond
+                                  ((and (fx= c0 112) (fx= c1 120)) v)
+                                  ((and (fx= c0 112) (fx= c1 116)) (f64* v 1.3333333333333333))
+                                  ((and (fx= c0 112) (fx= c1 99)) (f64* v 16.0))
+                                  ((and (fx= c0 105) (fx= c1 110)) (f64* v 96.0))
+                                  ((and (fx= c0 99) (fx= c1 109)) (f64* v 37.79527559055118))
+                                  ((and (fx= c0 109) (fx= c1 109)) (f64* v 3.779527559055118))
+                                  ((and (fx= c0 101) (fx= c1 109)) (f64* v 16.0))
+                                  (t v))))
                              (t v))))
               (if (m/f64-finite? scaled) scaled default-val)))))))
 
-  ;; Parses a single finite f64 from raw, returning default-val if missing or invalid.
+  ;; Parses a single finite f64 from raw, returning default-val if missing or invalid (zero alloc).
   (def svg-parse-f64-default ((raw str) (default-val f64)) -> f64
-    (let* ((s (trim-ws raw)) (n (len s)))
-      (bind (ok v _) (m/parse-f64-scan s 0 n)
-        (if ok v default-val))))
+    (let* ((n (len raw)) (a (skip-ws raw 0 n)))
+      (if (fx>= a n) default-val
+        (bind (ok v _) (m/parse-f64-scan raw a n)
+          (if ok v default-val)))))
 
   ;; Scans up to max-n whitespace/comma-separated finite floats from s.
   (def- scan-num-list ((s str) (pos i64) (n i64) (rem i64) (acc (list f64))) -> (list f64)
@@ -258,51 +300,50 @@
   (def svg-parse-points ((s str) (max-pts i64)) -> (list (pair f64 f64))
     (pair-floats (svg-parse-number-list s (fxshl max-pts 1)) nil))
 
-  ;; Parses one SVG transform function (matrix, translate, scale, rotate, skewX, skewY) into a Matrix.
-  (def- eval-transform-fn ((name str) (args (list f64))) -> m/Matrix
-    (let ((k (length args)))
+  ;; Parses one SVG transform function (matrix, translate, scale, rotate, skewX, skewY) from raw[fa..fb) into a Matrix.
+  (def- eval-transform-fn-range ((raw str) (fa i64) (fb i64) (args (list f64))) -> m/Matrix
+    (let ((k (length args)) (fl (fx- fb fa)))
       (cond
-        ((and (equal name "matrix") (fx>= k 6))
+        ((and (fx= fl 6) (ci-eq? raw fa fb "matrix") (fx>= k 6))
          (m/make-matrix (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args)))
-        ((and (equal name "translate") (fx>= k 1))
+        ((and (fx= fl 9) (ci-eq? raw fa fb "translate") (fx>= k 1))
          (m/mat-translate (nth 0 args) (if (fx>= k 2) (nth 1 args) 0.0)))
-        ((and (equal name "scale") (fx>= k 1))
+        ((and (fx= fl 5) (ci-eq? raw fa fb "scale") (fx>= k 1))
          (let ((sx (nth 0 args))) (m/mat-scale sx (if (fx>= k 2) (nth 1 args) sx))))
-        ((and (equal name "rotate") (fx>= k 1))
+        ((and (fx= fl 6) (ci-eq? raw fa fb "rotate") (fx>= k 1))
          (let ((r (m/mat-rotate-deg (nth 0 args))))
            (if (fx>= k 3)
              (let ((cx (nth 1 args)) (cy (nth 2 args)))
                (m/mat-mul (m/mat-translate cx cy) (m/mat-mul r (m/mat-translate (f64- 0.0 cx) (f64- 0.0 cy)))))
              r)))
-        ((and (equal name "skewx") (fx>= k 1))
+        ((and (fx= fl 5) (ci-eq? raw fa fb "skewx") (fx>= k 1))
          (m/mat-skew-x (m/deg-to-rad (nth 0 args))))
-        ((and (equal name "skewy") (fx>= k 1))
+        ((and (fx= fl 5) (ci-eq? raw fa fb "skewy") (fx>= k 1))
          (m/mat-skew-y (m/deg-to-rad (nth 0 args))))
         (t (m/mat-id)))))
 
-  ;; Iteratively parses chained SVG transform functions from low[pos .. n).
-  (def- parse-xform-loop ((low str) (pos i64) (n i64) (cur m/Matrix) (rem i64)) -> m/Matrix
-    (let ((p (skip-ws-comma low pos n)))
+  ;; Iteratively parses chained SVG transform functions from raw[pos .. n) without downcasing or slicing names.
+  (def- parse-xform-loop ((raw str) (pos i64) (n i64) (cur m/Matrix) (rem i64)) -> m/Matrix
+    (let ((p (skip-ws-comma raw pos n)))
       (if (or (fx>= p n) (fx<= rem 0))
         cur
-        (let ((op (bytes-find-byte low p 40)))
+        (let ((op (bytes-find-byte-in raw p n 40)))
           (if (fx< op 0)
             cur
-            (let ((cp (bytes-find-byte low (fx+ op 1) 41)))
+            (let ((cp (bytes-find-byte-in raw (fx+ op 1) n 41)))
               (if (fx< cp 0)
                 cur
-                (let* ((fname (trim-ws (sub low p op)))
-                       (args (scan-num-list low (fx+ op 1) cp 8 nil))
-                       (nxt (eval-transform-fn fname args))
+                (let* ((fb (rskip-ws raw p op))
+                       (args (scan-num-list raw (fx+ op 1) cp 8 nil))
+                       (nxt (eval-transform-fn-range raw p fb args))
                        (prod (m/mat-mul cur nxt)))
                   (if (and (m/mat-finite? nxt) (m/mat-finite? prod))
-                    (parse-xform-loop low (fx+ cp 1) n prod (fx- rem 1))
+                    (parse-xform-loop raw (fx+ cp 1) n prod (fx- rem 1))
                     cur)))))))))
 
   ;; Parses an SVG transform="..." attribute into a composed 3x2 affine Matrix (identity on empty/malformed).
   (def svg-parse-transform ((raw str)) -> m/Matrix
-    (let ((low (bytes-ascii-downcase raw)))
-      (parse-xform-loop low 0 (len low) (m/mat-id) 64)))
+    (parse-xform-loop raw 0 (len raw) (m/mat-id) 64))
 
   ;; True iff byte b is an ASCII SVG path command letter (ASCII case differs only in bit 5).
   (def- path-cmd-byte? ((b i64)) -> bool
@@ -320,11 +361,11 @@
             ((fx= b 49) (values t t (fx+ p 1)))
             (t (values nil nil pos)))))))
 
-  ;; True for digits, the decimal point and exponent markers that can extend a short integer token.
+  ;; True for digits, the decimal point and exponent markers that can extend an integer token.
   (def- number-tail? ((b i64)) -> bool
     (or (and (fx>= b 48) (fx<= b 57)) (fx= b 46) (fx= b 101) (fx= b 69)))
 
-  ;; Reads a finite path argument. Exact one- and two-digit integers need no general decimal scan.
+  ;; Reads a finite path argument; inline 1..3-digit integer fast path avoids recursive MV overhead and general decimal scan.
   (def- read-arg ((s str) (pos i64) (n i64)) -> (values bool f64 i64)
     (let ((p (skip-ws-comma s pos n)))
       (if (fx>= p n)
@@ -334,21 +375,28 @@
                (d (if (or neg (fx= b 43)) (fx+ p 1) p)))
           (if (fx>= d n)
             (values nil 0.0 p)
-            (let* ((v (fx- (byte s d) 48))
-                   (q (fx+ d 1)))
-              (if (or (fx< v 0) (fx> v 9))
+            (let ((v0 (fx- (byte s d) 48)))
+              (if (or (fx< v0 0) (fx> v0 9))
                 (m/parse-f64-scan s p n)
-                (let* ((next (if (fx< q n) (byte s q) -1))
-                       (two (and (fx>= next 48) (fx<= next 57)))
-                       (end (if two (fx+ q 1) q))
-                       (tail
-                         (cond
-                           ((and two (fx< end n)) (byte s end))
-                           (two -1)
-                           (t next))))
-                  (if (number-tail? tail) (m/parse-f64-scan s p n)
-                    (let ((mag (f64 (if two (fx+ (fx* v 10) (fx- next 48)) v))))
-                      (values t (if neg (f64- 0.0 mag) mag) end)))))))))))
+                (let* ((q1 (fx+ d 1))
+                       (c1 (if (fx< q1 n) (byte s q1) -1)))
+                  (if (or (fx< c1 48) (fx> c1 57))
+                    (if (or (fx= c1 46) (fx= c1 101) (fx= c1 69))
+                      (m/parse-f64-scan s p n)
+                      (let ((mag (f64 v0))) (values t (if neg (f64- 0.0 mag) mag) q1)))
+                    (let* ((v1 (fx+ (fx* v0 10) (fx- c1 48)))
+                           (q2 (fx+ q1 1))
+                           (c2 (if (fx< q2 n) (byte s q2) -1)))
+                      (if (or (fx< c2 48) (fx> c2 57))
+                        (if (or (fx= c2 46) (fx= c2 101) (fx= c2 69))
+                          (m/parse-f64-scan s p n)
+                          (let ((mag (f64 v1))) (values t (if neg (f64- 0.0 mag) mag) q2)))
+                        (let* ((v2 (fx+ (fx* v1 10) (fx- c2 48)))
+                               (q3 (fx+ q2 1))
+                               (c3 (if (fx< q3 n) (byte s q3) -1)))
+                          (if (number-tail? c3)
+                            (m/parse-f64-scan s p n)
+                            (let ((mag (f64 v2))) (values t (if neg (f64- 0.0 mag) mag) q3)))))))))))))))
 
   ;; Reads 2 finite float arguments.
   (def- read-2 ((s str) (pos i64) (n i64)) -> (values bool f64 f64 i64)
@@ -372,156 +420,132 @@
           (if (not ok2) (values nil 0.0 0.0 0.0 0.0 0.0 0.0 pos)
             (values t v1 v2 v3 v4 v5 v6 p2))))))
 
-  ;; Mutable cursor state threaded through the SVG path-d parser.
-  (struct PathSt
-    (path rp/Path)
-    (cx f64) (cy f64)
-    (sx f64) (sy f64)
-    (lcx f64) (lcy f64)
-    (prev-cmd i64)
-    (budget i64))
+  ;; Evaluates one non-cubic curve/arc step (S/s/Q/q/T/t/A/a), returning (ok next-pos next-path nx ny nlcx nlcy)
+  ;; so parse-path-loop remains strictly self-tail-recursive (O(1) stack under --wasm-no-tail-call).
+  (def- step-path-curves ((s str) (pos i64) (n i64) (cmd i64) (p rp/Path)
+                          (cx f64) (cy f64) (lcx f64) (lcy f64) (prev-cmd i64))
+    -> (values bool i64 rp/Path f64 f64 f64 f64)
+    (cond
+      ((or (fx= cmd 83) (fx= cmd 115))
+       (bind (ok x2 y2 x y np) (read-4 s pos n)
+         (if (not ok) (values nil pos p cx cy lcx lcy)
+           (let* ((has-c (or (fx= prev-cmd 67) (fx= prev-cmd 99) (fx= prev-cmd 83) (fx= prev-cmd 115)))
+                  (rx1 (if has-c (f64- (f64* 2.0 cx) lcx) cx))
+                  (ry1 (if has-c (f64- (f64* 2.0 cy) lcy) cy))
+                  (rel (fx= cmd 115))
+                  (ax2 (if rel (f64+ cx x2) x2)) (ay2 (if rel (f64+ cy y2) y2))
+                  (ax (if rel (f64+ cx x) x)) (ay (if rel (f64+ cy y) y)))
+             (values t np (rp/path-cubic-to p rx1 ry1 ax2 ay2 ax ay) ax ay ax2 ay2)))))
+      ((or (fx= cmd 81) (fx= cmd 113))
+       (bind (ok qx qy x y np) (read-4 s pos n)
+         (if (not ok) (values nil pos p cx cy lcx lcy)
+           (let* ((rel (fx= cmd 113))
+                  (aqx (if rel (f64+ cx qx) qx)) (aqy (if rel (f64+ cy qy) qy))
+                  (ax (if rel (f64+ cx x) x)) (ay (if rel (f64+ cy y) y)))
+             (values t np (rp/path-quad-to p aqx aqy ax ay) ax ay aqx aqy)))))
+      ((or (fx= cmd 84) (fx= cmd 116))
+       (bind (ok x y np) (read-2 s pos n)
+         (if (not ok) (values nil pos p cx cy lcx lcy)
+           (let* ((has-q (or (fx= prev-cmd 81) (fx= prev-cmd 113) (fx= prev-cmd 84) (fx= prev-cmd 116)))
+                  (rx1 (if has-q (f64- (f64* 2.0 cx) lcx) cx))
+                  (ry1 (if has-q (f64- (f64* 2.0 cy) lcy) cy))
+                  (rel (fx= cmd 116))
+                  (ax (if rel (f64+ cx x) x)) (ay (if rel (f64+ cy y) y)))
+             (values t np (rp/path-quad-to p rx1 ry1 ax ay) ax ay rx1 ry1)))))
+      ((or (fx= cmd 65) (fx= cmd 97))
+       (bind (ok1 rx ry p1) (read-2 s pos n)
+         (if (not ok1) (values nil pos p cx cy lcx lcy)
+           (bind (ok2 xrot p2) (read-arg s p1 n)
+             (if (not ok2) (values nil pos p cx cy lcx lcy)
+               (bind (ok3 la p3) (parse-arc-flag s p2 n)
+                 (if (not ok3) (values nil pos p cx cy lcx lcy)
+                   (bind (ok4 sw p4) (parse-arc-flag s p3 n)
+                     (if (not ok4) (values nil pos p cx cy lcx lcy)
+                       (bind (ok5 x y p5) (read-2 s p4 n)
+                         (if (not ok5) (values nil pos p cx cy lcx lcy)
+                           (let* ((rel (fx= cmd 97))
+                                  (ax (if rel (f64+ cx x) x))
+                                  (ay (if rel (f64+ cy y) y)))
+                             (values t p5 (rp/path-arc-to p rx ry xrot la sw ax ay) ax ay ax ay)))))))))))))
+      (t (values nil pos p cx cy lcx lcy))))
 
-  ;; Reflected control point for smooth cubic S/s (prev C/c/S/s) or smooth quad T/t (prev Q/q/T/t).
-  (def- reflect-ctrl ((st PathSt) (is-cubic bool)) -> (values f64 f64)
-    (let ((pc (pathst-prev-cmd st))
-          (cx (pathst-cx st)) (cy (pathst-cy st)))
-      (if (if is-cubic
-            (or (fx= pc 67) (fx= pc 99) (fx= pc 83) (fx= pc 115))
-            (or (fx= pc 81) (fx= pc 113) (fx= pc 84) (fx= pc 116)))
-        (values (f64- (f64* 2.0 cx) (pathst-lcx st)) (f64- (f64* 2.0 cy) (pathst-lcy st)))
-        (values cx cy))))
-
-  ;; Executes one parameter tuple for command byte cmd (all 20 SVG commands M/m/L/l/H/h/V/v/C/c/S/s/Q/q/T/t/A/a/Z/z).
-  ;; Returns (values status next-pos next-cmd next-st) where status: 0 = stop/done, 1 = ok, -1 = limit exceeded.
-  (def- step-path-cmd ((s str) (pos i64) (n i64) (cmd i64) (st PathSt)) -> (values i64 i64 i64 PathSt)
-    (if (fx<= (pathst-budget st) 0)
-      (values -1 pos cmd st)
-      (let ((cx (pathst-cx st)) (cy (pathst-cy st))
-            (sx (pathst-sx st)) (sy (pathst-sy st))
-            (p (pathst-path st)) (b1 (fx- (pathst-budget st) 1)))
-        (cond
-          ((or (fx= cmd 90) (fx= cmd 122))
-           (values 1 pos 0 (make-pathst (rp/path-close p) sx sy sx sy sx sy cmd b1)))
-          ((or (fx= cmd 77) (fx= cmd 109))
-           (bind (ok x y np) (read-2 s pos n)
-             (if (not ok) (values 0 pos 0 st)
-               (let* ((nx (if (fx= cmd 109) (f64+ cx x) x))
-                      (ny (if (fx= cmd 109) (f64+ cy y) y))
-                      (ncmd (if (fx= cmd 109) 108 76)))
-                 (values 1 np ncmd (make-pathst (rp/path-move-to p nx ny) nx ny nx ny nx ny cmd b1))))))
-          ((or (fx= cmd 76) (fx= cmd 108))
-           (bind (ok x y np) (read-2 s pos n)
-             (if (not ok) (values 0 pos 0 st)
-               (let ((nx (if (fx= cmd 108) (f64+ cx x) x))
-                     (ny (if (fx= cmd 108) (f64+ cy y) y)))
-                 (values 1 np cmd (make-pathst (rp/path-line-to p nx ny) nx ny sx sy nx ny cmd b1))))))
-          ((or (fx= cmd 72) (fx= cmd 104))
-           (bind (ok x np) (read-arg s pos n)
-             (if (not ok) (values 0 pos 0 st)
-               (let ((nx (if (fx= cmd 104) (f64+ cx x) x)))
-                 (values 1 np cmd (make-pathst (rp/path-line-to p nx cy) nx cy sx sy nx cy cmd b1))))))
-          ((or (fx= cmd 86) (fx= cmd 118))
-           (bind (ok y np) (read-arg s pos n)
-             (if (not ok) (values 0 pos 0 st)
-               (let ((ny (if (fx= cmd 118) (f64+ cy y) y)))
-                 (values 1 np cmd (make-pathst (rp/path-line-to p cx ny) cx ny sx sy cx ny cmd b1))))))
-          (t (step-path-curves s pos n cmd st))))))
-
-  ;; Executes one parameter tuple for curve and arc commands (C/c/S/s/Q/q/T/t/A/a).
-  (def- step-path-curves ((s str) (pos i64) (n i64) (cmd i64) (st PathSt)) -> (values i64 i64 i64 PathSt)
-    (let ((cx (pathst-cx st)) (cy (pathst-cy st))
-          (sx (pathst-sx st)) (sy (pathst-sy st))
-          (p (pathst-path st)) (b1 (fx- (pathst-budget st) 1)))
-      (cond
-        ((or (fx= cmd 67) (fx= cmd 99))
-         (bind (ok x1 y1 x2 y2 x y np) (read-6 s pos n)
-           (if (not ok) (values 0 pos 0 st)
-             (let* ((rel (fx= cmd 99))
-                    (ax1 (if rel (f64+ cx x1) x1)) (ay1 (if rel (f64+ cy y1) y1))
-                    (ax2 (if rel (f64+ cx x2) x2)) (ay2 (if rel (f64+ cy y2) y2))
-                    (ax (if rel (f64+ cx x) x)) (ay (if rel (f64+ cy y) y)))
-               (values 1 np cmd
-                 (make-pathst (rp/path-cubic-to p ax1 ay1 ax2 ay2 ax ay) ax ay sx sy ax2 ay2 cmd b1))))))
-        ((or (fx= cmd 83) (fx= cmd 115))
-         (bind (ok x2 y2 x y np) (read-4 s pos n)
-           (if (not ok) (values 0 pos 0 st)
-             (bind (rx1 ry1) (reflect-ctrl st t)
-               (let* ((rel (fx= cmd 115))
-                      (ax2 (if rel (f64+ cx x2) x2)) (ay2 (if rel (f64+ cy y2) y2))
-                      (ax (if rel (f64+ cx x) x)) (ay (if rel (f64+ cy y) y)))
-                 (values 1 np cmd
-                   (make-pathst (rp/path-cubic-to p rx1 ry1 ax2 ay2 ax ay) ax ay sx sy ax2 ay2 cmd b1)))))))
-        ((or (fx= cmd 81) (fx= cmd 113))
-         (bind (ok qx qy x y np) (read-4 s pos n)
-           (if (not ok) (values 0 pos 0 st)
-             (let* ((rel (fx= cmd 113))
-                    (aqx (if rel (f64+ cx qx) qx)) (aqy (if rel (f64+ cy qy) qy))
-                    (ax (if rel (f64+ cx x) x)) (ay (if rel (f64+ cy y) y)))
-               (values 1 np cmd
-                 (make-pathst (rp/path-quad-to p aqx aqy ax ay) ax ay sx sy aqx aqy cmd b1))))))
-        ((or (fx= cmd 84) (fx= cmd 116))
-         (bind (ok x y np) (read-2 s pos n)
-           (if (not ok) (values 0 pos 0 st)
-             (bind (rx1 ry1) (reflect-ctrl st nil)
-               (let* ((rel (fx= cmd 116))
-                      (ax (if rel (f64+ cx x) x)) (ay (if rel (f64+ cy y) y)))
-                 (values 1 np cmd
-                   (make-pathst (rp/path-quad-to p rx1 ry1 ax ay) ax ay sx sy rx1 ry1 cmd b1)))))))
-        ((or (fx= cmd 65) (fx= cmd 97))
-         (bind (ok1 rx ry p1) (read-2 s pos n)
-           (if (not ok1) (values 0 pos 0 st)
-             (bind (ok2 xrot p2) (read-arg s p1 n)
-               (if (not ok2) (values 0 pos 0 st)
-                 (bind (ok3 la p3) (parse-arc-flag s p2 n)
-                   (if (not ok3) (values 0 pos 0 st)
-                     (bind (ok4 sw p4) (parse-arc-flag s p3 n)
-                       (if (not ok4) (values 0 pos 0 st)
-                         (bind (ok5 x y p5) (read-2 s p4 n)
-                           (if (not ok5) (values 0 pos 0 st)
-                             (let* ((rel (fx= cmd 97))
-                                    (ax (if rel (f64+ cx x) x))
-                                    (ay (if rel (f64+ cy y) y)))
-                               (values 1 p5 cmd
-                                 (make-pathst (rp/path-arc-to p rx ry xrot la sw ax ay)
-                                              ax ay sx sy ax ay cmd b1))))))))))))))
-        (t (values 0 pos 0 st)))))
-
-  ;; Main loop parsing SVG path d="..." data with implicit command repetition and budget cap.
-  (def- parse-path-loop ((s str) (pos i64) (n i64) (cmd i64) (st PathSt)) -> (res/Result rp/Path str)
-    (let ((p (skip-ws-comma s pos n)))
-      (if (fx>= p n)
-        (res/Ok (pathst-path st))
-        (let ((b (byte s p)))
+  ;; Strictly self-tail-recursive loop parsing SVG path d="..." data (O(1) stack under --wasm-no-tail-call).
+  (def- parse-path-loop ((s str) (pos i64) (n i64) (cmd i64) (p rp/Path)
+                         (cx f64) (cy f64) (sx f64) (sy f64) (lcx f64) (lcy f64)
+                         (prev-cmd i64) (budget i64)) -> (res/Result rp/Path str)
+    (let ((q (skip-ws-comma s pos n)))
+      (if (fx>= q n)
+        (res/Ok p)
+        (let* ((b (byte s q))
+               (is-cmd (path-cmd-byte? b))
+               (acmd (if is-cmd b cmd))
+               (apos (if is-cmd (fx+ q 1) q)))
           (cond
-            ((path-cmd-byte? b)
-             (bind (rc np ncmd st1) (step-path-cmd s (fx+ p 1) n b st)
-               (cond
-                 ((fx< rc 0) (res/Err "svg: path exceeds segment limit"))
-                 ((fx= rc 0) (res/Ok (pathst-path st1)))
-                 (t (parse-path-loop s np n ncmd st1)))))
-            ((fx= cmd 0) (res/Ok (pathst-path st)))
+            ((fx= acmd 0) (res/Ok p))
+            ((fx<= budget 0) (res/Err "svg: path exceeds segment limit"))
             (t
-             (bind (rc np ncmd st1) (step-path-cmd s p n cmd st)
+             (let ((b1 (fx- budget 1)))
                (cond
-                 ((fx< rc 0) (res/Err "svg: path exceeds segment limit"))
-                 ((fx= rc 0) (res/Ok (pathst-path st1)))
-                 (t (parse-path-loop s np n ncmd st1))))))))))
+                 ((or (fx= acmd 90) (fx= acmd 122))
+                  (parse-path-loop s apos n 0 (rp/path-close p) sx sy sx sy sx sy acmd b1))
+                 ((or (fx= acmd 77) (fx= acmd 109))
+                  (bind (ok x y np) (read-2 s apos n)
+                    (if (not ok) (res/Ok p)
+                      (let* ((nx (if (fx= acmd 109) (f64+ cx x) x))
+                             (ny (if (fx= acmd 109) (f64+ cy y) y))
+                             (ncmd (if (fx= acmd 109) 108 76)))
+                        (parse-path-loop s np n ncmd (rp/path-move-to p nx ny) nx ny nx ny nx ny acmd b1)))))
+                 ((or (fx= acmd 76) (fx= acmd 108))
+                  (bind (ok x y np) (read-2 s apos n)
+                    (if (not ok) (res/Ok p)
+                      (let ((nx (if (fx= acmd 108) (f64+ cx x) x))
+                            (ny (if (fx= acmd 108) (f64+ cy y) y)))
+                        (parse-path-loop s np n acmd (rp/path-line-to p nx ny) nx ny sx sy nx ny acmd b1)))))
+                 ((or (fx= acmd 72) (fx= acmd 104))
+                  (bind (ok x np) (read-arg s apos n)
+                    (if (not ok) (res/Ok p)
+                      (let ((nx (if (fx= acmd 104) (f64+ cx x) x)))
+                        (parse-path-loop s np n acmd (rp/path-line-to p nx cy) nx cy sx sy nx cy acmd b1)))))
+                 ((or (fx= acmd 86) (fx= acmd 118))
+                  (bind (ok y np) (read-arg s apos n)
+                    (if (not ok) (res/Ok p)
+                      (let ((ny (if (fx= acmd 118) (f64+ cy y) y)))
+                        (parse-path-loop s np n acmd (rp/path-line-to p cx ny) cx ny sx sy cx ny acmd b1)))))
+                 ((or (fx= acmd 67) (fx= acmd 99))
+                  (bind (ok x1 y1 x2 y2 x y np) (read-6 s apos n)
+                    (if (not ok) (res/Ok p)
+                      (let* ((rel (fx= acmd 99))
+                             (ax1 (if rel (f64+ cx x1) x1)) (ay1 (if rel (f64+ cy y1) y1))
+                             (ax2 (if rel (f64+ cx x2) x2)) (ay2 (if rel (f64+ cy y2) y2))
+                             (ax (if rel (f64+ cx x) x)) (ay (if rel (f64+ cy y) y)))
+                        (parse-path-loop s np n acmd (rp/path-cubic-to p ax1 ay1 ax2 ay2 ax ay)
+                                         ax ay sx sy ax2 ay2 acmd b1)))))
+                 (t
+                  (bind (ok np p1 ax ay ax2 ay2) (step-path-curves s apos n acmd p cx cy lcx lcy prev-cmd)
+                    (if (not ok) (res/Ok p)
+                      (parse-path-loop s np n acmd p1 ax ay sx sy ax2 ay2 acmd b1))))))))))))
 
   ;; Parses an SVG <path d="..."> attribute into an raster_path/Path enforcing max-segments.
   (def svg-parse-path-d ((d str) (max-segments i64)) -> (res/Result rp/Path str)
-    (parse-path-loop d 0 (len d) 0 (make-pathst (rp/path-empty) 0.0 0.0 0.0 0.0 0.0 0.0 0 max-segments)))
+    (parse-path-loop d 0 (len d) 0 (rp/path-empty) 0.0 0.0 0.0 0.0 0.0 0.0 0 max-segments))
 
-  ;; Parses semicolon-delimited CSS declarations from style="..." into a lowercase-key map.
+  ;; Parses semicolon-delimited CSS declarations from style="..." into a lowercase-key map with minimal slicing.
   (def- parse-style-loop ((s str) (pos i64) (n i64) (acc (map str str)) (rem i64)) -> (map str str)
     (if (or (fx>= pos n) (fx<= rem 0))
       acc
-      (let* ((semi (bytes-find-byte s pos 59))
+      (let* ((semi (bytes-find-byte-in s pos n 59))
              (end (if (fx< semi 0) n semi))
-             (colon (bytes-find-byte s pos 58))
-             (acc1 (if (and (fx> colon pos) (fx< colon end))
-                     (let ((k (bytes-ascii-downcase (trim-ws (sub s pos colon))))
-                           (v (trim-ws (sub s (fx+ colon 1) end))))
-                       (if (fx> (len k) 0) (put acc k v) acc))
+             (colon (bytes-find-byte-in s pos end 58))
+             (acc1 (if (fx> colon pos)
+                     (let* ((ka (skip-ws s pos colon))
+                            (kb (rskip-ws s ka colon)))
+                       (if (fx< ka kb)
+                         (let* ((kr (sub s ka kb))
+                                (k (if (has-upper? kr 0 (fx- kb ka)) (bytes-ascii-downcase kr) kr))
+                                (va (skip-ws s (fx+ colon 1) end))
+                                (vb (rskip-ws s va end)))
+                           (put acc k (sub s va vb)))
+                         acc))
                      acc)))
         (parse-style-loop s (fx+ end 1) n acc1 (fx- rem 1)))))
 

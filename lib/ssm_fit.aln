@@ -215,26 +215,6 @@
       `(k1-22s ,w ,a0 ,b0 ,s ,d ,s0 ,s1 ,u0 ,u1
          (unroll-22s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,u0 ,u1 ,body))))
 
-  ;; Recursive macro expanding k = d..n-1 of 1x4 tile with constant stride s.
-  (defmacro unroll-14s (w a0 b0 s d n s0 s1 s2 s3 body)
-    (if (fx>= d n) body
-      (let ((o0 d) (o1 (fx+ s d)) (o2 (fx+ (fx* 2 s) d)) (o3 (fx+ (fx* 3 s) d)))
-        `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
-                (,s0 (f64+ ,s0 (f64* x# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))))
-                (,s1 (f64+ ,s1 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o1)))))
-                (,s2 (f64+ ,s2 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o2)))))
-                (,s3 (f64+ ,s3 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o3))))))
-           (unroll-14s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,s2 ,s3 ,body)))))
-
-  ;; Recursive macro expanding k = d..n-1 of 1x2 tile with constant stride s.
-  (defmacro unroll-12s (w a0 b0 s d n s0 s1 body)
-    (if (fx>= d n) body
-      (let ((o0 d) (o1 (fx+ s d)))
-        `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
-                (,s0 (f64+ ,s0 (f64* x# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))))
-                (,s1 (f64+ ,s1 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o1))))))
-           (unroll-12s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,body)))))
-
   ;; Two rows of A against four rows of B for general inner dimension.
   (def- dot24 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (cols i64)
                (s0 f64) (s1 f64) (s2 f64) (s3 f64) (u0 f64) (u1 f64) (u2 f64) (u3 f64)) -> !f64-vec
@@ -301,41 +281,6 @@
              (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)) (o2 (fx+ out cols)))
                (mmt-k6 (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1) a b c rows cols r (fx+ j 2))))))))
 
-  ;; Single-row 1x4 + 1x2 C = a * B^T for inner == 6.
-  (def- mmt-1k6 ((w !f64-vec) (a i64) (b i64) (c i64) (cols i64) (j i64)) -> !f64-vec
-    (cond
-      ((fx>= j cols) w)
-      ((fx<= (fx+ j 4) cols)
-       (let ((b0 (fx+ b (fx* j 6))) (out (fx+ c j)) (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0))
-         (unroll-14s w a b0 6 0 6 s0 s1 s2 s3
-           (mmt-1k6 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
-                      (fx+ out 2) s2) (fx+ out 3) s3) a b c cols (fx+ j 4)))))
-      (t (let ((b0 (fx+ b (fx* j 6))) (out (fx+ c j)) (s0 0.0) (s1 0.0))
-           (unroll-12s w a b0 6 0 6 s0 s1
-             (mmt-1k6 (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1) a b c cols (fx+ j 2)))))))
-
-  ;; Single-call 2x4 tiled C = A B^T for inner == 8.
-  (def- mmt-k8 ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (cols i64) (r i64) (j i64)) -> !f64-vec
-    (cond
-      ((fx>= r rows) w)
-      ((fx>= j cols) (mmt-k8 w a b c rows cols (fx+ r 2) 0))
-      (t (let ((a0 (fx+ a (fx* r 8))) (b0 (fx+ b (fx* j 8))) (out (fx+ c (fx+ (fx* r cols) j)))
-               (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0) (u0 0.0) (u1 0.0) (u2 0.0) (u3 0.0))
-           (unroll-24s w a0 b0 8 0 8 s0 s1 s2 s3 u0 u1 u2 u3
-             (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
-                                     (fx+ out 2) s2) (fx+ out 3) s3))
-                    (o2 (fx+ out cols)))
-               (mmt-k8 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1)
-                         (fx+ o2 2) u2) (fx+ o2 3) u3) a b c rows cols r (fx+ j 4))))))))
-
-  ;; Single-row 1x4 C = a * B^T for inner == 8.
-  (def- mmt-1k8 ((w !f64-vec) (a i64) (b i64) (c i64) (cols i64) (j i64)) -> !f64-vec
-    (if (fx>= j cols) w
-      (let ((b0 (fx+ b (fx* j 8))) (out (fx+ c j)) (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0))
-        (unroll-14s w a b0 8 0 8 s0 s1 s2 s3
-          (mmt-1k8 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
-                     (fx+ out 2) s2) (fx+ out 3) s3) a b c cols (fx+ j 4))))))
-
   ;; General fallback for C = A B^T.
   (def- mmt-gen ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (inner i64) (cols i64) (r i64) (j i64)) -> !f64-vec
     (let ((pair (fx< (fx+ r 1) rows)))
@@ -354,21 +299,11 @@
                           a b c rows inner cols r (fx+ j 1)))
                (t (mmt-gen (dot11 w ia ib inner out 0.0) a b c rows inner cols r (fx+ j 1)))))))))
 
-  ;; Product C = A B^T into the row-major rows x cols block at c, dispatching single-call kernels for inner 6 and 8.
+  ;; Product C = A B^T into the row-major rows x cols block at c, dispatching single-call 2x4 kernel for inner == 6.
   (def- mmt ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (inner i64) (cols i64) (r i64) (j i64)) -> !f64-vec
-    (cond
-      ((and (fx= r 0) (fx= j 0))
-       (cond
-         ((and (fx= inner 6) (fx= (fxand cols 1) 0))
-          (cond ((fx= (fxand rows 1) 0) (mmt-k6 w a b c rows cols 0 0))
-                ((fx= rows 1) (mmt-1k6 w a b c cols 0))
-                (t (mmt-gen w a b c rows inner cols 0 0))))
-         ((and (fx= inner 8) (fx= (fxand cols 3) 0))
-          (cond ((fx= (fxand rows 1) 0) (mmt-k8 w a b c rows cols 0 0))
-                ((fx= rows 1) (mmt-1k8 w a b c cols 0))
-                (t (mmt-gen w a b c rows inner cols 0 0))))
-         (t (mmt-gen w a b c rows inner cols 0 0))))
-      (t (mmt-gen w a b c rows inner cols r j))))
+    (if (and (fx= r 0) (fx= j 0) (fx= inner 6) (fx= (fxand rows 1) 0) (fx= (fxand cols 1) 0))
+      (mmt-k6 w a b c rows cols 0 0)
+      (mmt-gen w a b c rows inner cols r j)))
 
   ;; Load n lanes of a packed vector at `from` into the workspace at `to` via single-latch loop (#641 SIMD movupd).
   (def- vload ((w !f64-vec) (src f64-vec) (from i64) (to i64) (i i64) (n i64)) -> !f64-vec
@@ -473,37 +408,36 @@
            ((w2 !f64-vec) (mmt (mmt w1 (blk h bs) vc (blk hv bs) p n n 0 0) (blk hv bs) (blk h bs) (blk hc bs) p n p 0 0)))
       (r-acc w2 p bs 0 0)))
 
-  ;; Frame loop of the allocation-free sums: x and V ping-pong, so the previous frame stays loaded for the process
-  ;; residual, which (like covariance-sums) starts at the second frame.
-  (def- sums-loop ((sm s/SsmSmooth) (y f64-vec) (n i64) (p i64) (bs i64) (fit-q bool) (fit-r bool) (i i64) (t0 i64)
-                   (cur i64) (w !f64-vec)) -> !f64-vec
+  ;; Frame loop of the allocation-free sums: x and V ping-pong with unpacked means/covs/lags (zero per-frame tuple indexing).
+  (def- sums-loop ((means f64-vec) (covs f64-vec) (lags f64-vec) (y f64-vec) (n i64) (p i64) (bs i64)
+                   (fit-q bool) (fit-r bool) (i i64) (t0 i64) (cur i64) (w !f64-vec)) -> !f64-vec
     (if (fx= i t0) w
       (let* ((nn (fx* n n)) (xc (if (fx= cur 0) (blk x0 bs) (blk x1 bs))) (vc (if (fx= cur 0) (blk v0 bs) (blk v1 bs)))
              (xo (if (fx= cur 0) (blk x1 bs) (blk x0 bs))) (vo (if (fx= cur 0) (blk v1 bs) (blk v0 bs)))
-             ((w1 !f64-vec) (vload (vload w (at sm 1) (fx* i n) xc 0 n) (at sm 2) (fx* i nn) vc 0 nn))
+             ((w1 !f64-vec) (vload (vload w means (fx* i n) xc 0 n) covs (fx* i nn) vc 0 nn))
              ((w2 !f64-vec) (if (and fit-q (fx> i 0))
-                              (q-step (vload w1 (at sm 3) (fx* (fx- i 1) nn) (blk lag bs) 0 nn) n bs xc vc xo vo) w1))
+                              (q-step (vload w1 lags (fx* (fx- i 1) nn) (blk lag bs) 0 nn) n bs xc vc xo vo) w1))
              ((w3 !f64-vec) (if fit-r (r-step w2 y n p bs (fx* i p) xc vc) w2)))
-        (sums-loop sm y n p bs fit-q fit-r (fx+ i 1) t0 (fx- 1 cur) w3))))
+        (sums-loop means covs lags y n p bs fit-q fit-r (fx+ i 1) t0 (fx- 1 cur) w3))))
 
   ;; Complete-data covariance sums in a workspace that fits the lane policy, as (Q sum . R sum).
   (def- fast-sums ((sm s/SsmSmooth) (y f64-vec) (f f64-vec) (h f64-vec) (n i64) (p i64) (bs i64) (fit-q bool) (fit-r bool)
                    (t0 i64)) -> (pair f64-vec f64-vec)
     (let* (((w0 !f64-vec) (vload (vload (f64-vec-make (blk end bs) 0.0) f 0 (blk f bs) 0 (fx* n n)) h 0 (blk h bs) 0 (fx* p n)))
-           ((w !f64-vec) (sums-loop sm y n p bs fit-q fit-r 0 t0 0 w0)))
+           ((w !f64-vec) (sums-loop (at sm 1) (at sm 2) (at sm 3) y n p bs fit-q fit-r 0 t0 0 w0)))
       (cons (span-out w (blk qs bs) 0 (f64-vec-make (fx* n n) 0.0)) (span-out w (blk rs bs) 0 (f64-vec-make (fx* p p) 0.0)))))
 
   ;; Keeps fixed blocks and corrects the prior covariance for any fixed initial mean; complete data whose workspace
   ;; fits the lane cap takes the allocation-free covariance sums.
   (def- maximization ((m k/SsmData) (sm s/SsmSmooth) (y f64-vec) (mask u8-vec) (dist (r/Option s/SsmDisturbance))
-                      (fix u8-vec) (t0 i64) (cap i64)) -> k/SsmData
+                      (fix u8-vec) (t0 i64) (cap i64) (full bool)) -> k/SsmData
     (let* ((n (at m 0)) (p (at m 1)) (nn (fx* n n)) (transitions (fx- t0 1))
            (coef (coefficients m y mask sm dist fix t0)) (f (car coef)) (h (cdr coef))
            (fit-q (and (fx> transitions 0) (not (set? fix 2)))) (fit-r (not (set? fix 3)))
            (z (f64-vec-make nn 0.0)) (bs (if (fx> n p) nn (fx* p p)))
            (sums (cond
                    ((not (or fit-q fit-r)) (cons (at m 4) (at m 5)))
-                   ((and (complete? mask 0 (u8-vec-len mask)) (fx>= (d/ctrl-checked-mul 18 bs cap) 0))
+                   ((and full (fx>= (d/ctrl-checked-mul 18 bs cap) 0))
                     (fast-sums sm y f h n p bs fit-q fit-r t0))
                    (t (covariance-sums m y mask sm dist f h fit-q fit-r 0 t0 (f64-vec-make n 0.0) z z (f64-vec-make (fx* p p) 0.0)))))
            (q (if fit-q (d/mat-symmetrize (d/mat-scale (car sums) (f64/ 1.0 (f64 transitions))) n) (at m 4)))
@@ -550,20 +484,19 @@
 
   ;; Runs one constrained M-step, reusing the accepted E-step at the next iteration.
   (def- em-update ((state EmState) (y f64-vec) (mask u8-vec) (t0 i64) (fix u8-vec) (lim k/SsmLimits)
-                    (q (r/Option s/SsmDisturbance))) -> EmState
-    (let ((cap (match (k/ssm-budget lim) ((r/Err _) 0) ((r/Ok b) (at b 0)))))
-      (accept state (maximization (at state 1) (at state 2) y mask q fix t0 cap) fix y mask t0 lim 1.0 16)))
+                    (cap i64) (full bool) (q (r/Option s/SsmDisturbance))) -> EmState
+    (accept state (maximization (at state 1) (at state 2) y mask q fix t0 cap full) fix y mask t0 lim 1.0 16))
 
   ;; Includes the current likelihood at every index, including a retained iterate at a plateau.
   (def- em-loop ((state EmState) (y f64-vec) (mask u8-vec) (t0 i64) (fix u8-vec) (lim k/SsmLimits)
-                  (full bool) (i i64) (iters i64) (history !f64-vec)) -> (r/Result SsmEm str)
+                  (cap i64) (full bool) (i i64) (iters i64) (history !f64-vec)) -> (r/Result SsmEm str)
     (let (((out !f64-vec) (f64-vec-set history i (at (at state 2) 0))))
       (cond
         ((fx= i iters) (let (((z SsmEm) (vec (at state 0) out))) (r/Ok z)))
-        (full (em-loop (em-update state y mask t0 fix lim (r/None)) y mask t0 fix lim full (fx+ i 1) iters out))
+        (full (em-loop (em-update state y mask t0 fix lim cap full (r/None)) y mask t0 fix lim cap full (fx+ i 1) iters out))
         (t (match (s/ssm-disturbance-smooth (at state 0) y mask t0 lim)
              ((r/Err e) (r/Err e))
-             ((r/Ok q) (em-loop (em-update state y mask t0 fix lim (r/Some q)) y mask t0 fix lim full (fx+ i 1) iters out)))))))
+             ((r/Ok q) (em-loop (em-update state y mask t0 fix lim cap full (r/Some q)) y mask t0 fix lim cap full (fx+ i 1) iters out)))))))
 
   ;; Fits observed-data Gaussian likelihood by exact EM with complete-data augmentation for missing observations.
   (def (ssm-em-fit m l) ((model m) (y f64-vec) (mask u8-vec) (steps int) (fix u8-vec) (iters int) (limits l)) -> (r/Result SsmEm str)
@@ -586,7 +519,7 @@
                   (match (s/ssm-rts-smooth source y mask steps lim)
                     ((r/Err e) (r/Err e))
                     ((r/Ok sm)
-                     (em-loop (vec source data sm) y mask steps fix lim (complete? mask 0 (u8-vec-len mask))
+                     (em-loop (vec source data sm) y mask steps fix lim (at b 0) (complete? mask 0 (u8-vec-len mask))
                        0 iters (f64-vec-make (fx+ iters 1) 0.0))))))))))))))
 
   ;; A diffuse structural system with zero finite initialization and a selected diagonal Q basis.
@@ -710,13 +643,16 @@
          (match (k/ssm-diffuse-components m (at c 6) (at p 1) (at p 2) (at p 3) lim)
            ((r/Err e) (r/Err e))
            ((r/Ok f)
-            (let* ((df (f64- (f64 (at p 4)) (f64 (at f 2))))
-                   (scale (f64/ (at f 1) df))
-                   (scale-log (f64+ 1.0 (f64+ (d/ctrl-fast-log scale) (f64* 2.0 (d/ctrl-fast-log (at p 5))))))
-                   (ll (f64- (at f 0) (f64* (f64* 0.5 df) scale-log))))
-              (if (and (f64> df 0.0) (f64> scale 0.0) (d/ctrl-finite? scale) (d/ctrl-finite? ll))
-                (r/Ok (cons ll scale))
-                (r/Err "ssm: structural variance scale is unidentified")))))))))
+            (let ((n-diff (at f 2)))
+              (if (not (fixnump n-diff))
+                (r/Err "ssm: structural variance scale is unidentified")
+                (let* ((df (f64- (f64 (at p 4)) (f64 n-diff)))
+                       (scale (f64/ (at f 1) df))
+                       (scale-log (f64+ 1.0 (f64+ (d/ctrl-fast-log scale) (f64* 2.0 (d/ctrl-fast-log (at p 5))))))
+                       (ll (f64- (at f 0) (f64* (f64* 0.5 df) scale-log))))
+                  (if (and (f64> df 0.0) (f64> scale 0.0) (d/ctrl-finite? scale) (d/ctrl-finite? ll))
+                    (r/Ok (cons ll scale))
+                    (r/Err "ssm: structural variance scale is unidentified")))))))))))
 
   ;; Encodes a feasible simplex edge, including the three possible boundary models for a split Q.
   (def- edge ((x f64) (axis i64) (split bool)) -> f64-vec
@@ -791,10 +727,20 @@
     (f64/ (f64+ (f64* 45.0 (f64- lp1 lm1))
             (f64+ (f64* -9.0 (f64- lp2 lm2)) (f64- lp3 lm3))) (f64* 60.0 h)))
 
-  ;; Estimates local gradient and curvature well above one ulp of the profiled likelihood.
-  (def- derivatives ((f (fn (f64) f64)) (z f64) (center f64) (h f64)) -> (pair f64 f64)
-    (let* ((a (f (f64- z h))) (b (f (f64+ z h))) (two (f64* 2.0 h)) (three (f64* 3.0 h)))
-      (cons (score-stencil (f (f64- z three)) (f (f64- z two)) a b (f (f64+ z two)) (f (f64+ z three)) h)
+  ;; Evaluates the profiled loss at log-ratio coordinates (a, b) directly without closure allocation or rt_tail_guard.
+  (def- ratio-loss ((p Profile) (split bool) (a f64) (b f64)) -> f64
+    (loss p (ratio a b split)))
+
+  ;; Estimates local gradient and curvature along axis x (vary-y = nil) or y (vary-y = t) directly without closures.
+  (def- derivatives ((p Profile) (split bool) (x f64) (y f64) (vary-y bool) (center f64) (h f64)) -> (pair f64 f64)
+    (let* ((two (f64* 2.0 h)) (three (f64* 3.0 h))
+           (a (if vary-y (ratio-loss p split x (f64- y h)) (ratio-loss p split (f64- x h) y)))
+           (b (if vary-y (ratio-loss p split x (f64+ y h)) (ratio-loss p split (f64+ x h) y)))
+           (m3 (if vary-y (ratio-loss p split x (f64- y three)) (ratio-loss p split (f64- x three) y)))
+           (m2 (if vary-y (ratio-loss p split x (f64- y two)) (ratio-loss p split (f64- x two) y)))
+           (p2 (if vary-y (ratio-loss p split x (f64+ y two)) (ratio-loss p split (f64+ x two) y)))
+           (p3 (if vary-y (ratio-loss p split x (f64+ y three)) (ratio-loss p split (f64+ x three) y))))
+      (cons (score-stencil m3 m2 a b p2 p3 h)
         (f64/ (f64+ (f64- a center) (f64- b center)) (f64* h h)))))
 
   ;; Applies a local Newton correction only at an interior minimum with reliable positive curvature.
@@ -804,12 +750,13 @@
       (if (or (fx= left 0) (not (and (f64> a0 1.0e-9) (f64> b0 1.0e-9) (f64> z0 1.0e-9)))) best
         (let* ((x (f64- (d/ctrl-fast-log a0) (d/ctrl-fast-log z0)))
                (y (if split (f64- (d/ctrl-fast-log b0) (d/ctrl-fast-log z0)) 0.0)) (h 0.004)
-               (f (lambda ((a f64) (b f64)) -> f64 (loss p (ratio a b split))))
-               (center (f x y))
-               (ax (derivatives (lambda ((v f64)) -> f64 (f v y)) x center h))
-               (ay (if split (derivatives (lambda ((v f64)) -> f64 (f x v)) y center h) (cons 0.0 1.0)))
-               (cross (if split (f64/ (f64- (f64- (f (f64+ x h) (f64+ y h)) (f (f64+ x h) (f64- y h)))
-                                           (f64- (f (f64- x h) (f64+ y h)) (f (f64- x h) (f64- y h))))
+               (center (ratio-loss p split x y))
+               (ax (derivatives p split x y nil center h))
+               (ay (if split (derivatives p split x y t center h) (cons 0.0 1.0)))
+               (cross (if split (f64/ (f64- (f64- (ratio-loss p split (f64+ x h) (f64+ y h))
+                                                  (ratio-loss p split (f64+ x h) (f64- y h)))
+                                            (f64- (ratio-loss p split (f64- x h) (f64+ y h))
+                                                  (ratio-loss p split (f64- x h) (f64- y h))))
                                     (f64* 4.0 (f64* h h))) 0.0))
                (det (f64- (f64* (cdr ax) (cdr ay)) (f64* cross cross)))
                (dx (f64/ (f64- (f64* cross (car ay)) (f64* (cdr ay) (car ax))) det))

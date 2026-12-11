@@ -277,16 +277,26 @@
          (c0 (f64-vec-ref re (fx+ j 2))) (d0 (f64-vec-ref im (fx+ j 2))))
     (c/ctrl-abs (f64- (f64+ (f64+ (f64* a a) (f64* b b)) (f64+ (f64* c0 c0) (f64* d0 d0))) 1.0))))
 
-;; Exercises a roundoff-sized zero mode in a rotated basis and a resolvable tiny nonzero mode.
+;; Exercises a roundoff-sized zero mode, a resolvable tiny nonzero mode, and a 1e-16-separated eigenvector block.
 (def- mode-regression ((lim d/SysidLimits)) -> (r/Result f64 str)
-  (let* ((x (fv 1.0 0.3 -0.7 2.0)) (y (c/mat-mul (fv 0.5 0.5 0.5 0.5) x 2 2 2)))
+  (let* ((x (fv 1.0 0.3 -0.7 2.0)) (y (c/mat-mul (fv 0.5 0.5 0.5 0.5) x 2 2 2))
+         (ym (fv 1.0 0.0 0.0 0.0 1.0e-16 1.0e-16 0.0 1.0e-16 1.0e-16)))
     (mac/let-result (r/Ok r/Err) ((slow (d/sysid-dmd-fit (c/mat-eye 2) (fv 1.0 0.0 0.0 1.0e-14) 2 2 2 nil lim))
         (zero (d/sysid-dmd-fit x y 2 2 2 nil lim)) (a (d/sysid-dmd-data slow lim)) (b (d/sysid-dmd-data zero lim))
-        (z (d/sysid-dmd-reconstruct zero 3 lim)))
-      (let ((e (c/ctrl-max-f (max-error z (fv 1.0 0.15 0.15 -0.7 0.15 0.15))
-                 (c/ctrl-max-f (c/ctrl-max-f (mode-length-error a 0) (mode-length-error a 1))
-                   (c/ctrl-max-f (mode-length-error b 0) (mode-length-error b 1))))))
-        (if (f64< e 1.0e-12) (r/Ok e) (r/Err "wrong projected or normalized DMD modes"))))))
+        (z (d/sysid-dmd-reconstruct zero 3 lim))
+        (tiny-blk (d/sysid-dmd-fit (c/mat-eye 3) ym 3 3 3 nil lim)) (md (d/sysid-dmd-data tiny-blk lim)))
+      (let* ((vr (at md 4)) (er (at md 2))
+             (r0 (c/mat-sub (c/mat-mul ym vr 3 3 3)
+                            (fv (f64* (f64-vec-ref er 0) (f64-vec-ref vr 0)) (f64* (f64-vec-ref er 1) (f64-vec-ref vr 1))
+                                (f64* (f64-vec-ref er 2) (f64-vec-ref vr 2)) (f64* (f64-vec-ref er 0) (f64-vec-ref vr 3))
+                                (f64* (f64-vec-ref er 1) (f64-vec-ref vr 4)) (f64* (f64-vec-ref er 2) (f64-vec-ref vr 5))
+                                (f64* (f64-vec-ref er 0) (f64-vec-ref vr 6)) (f64* (f64-vec-ref er 1) (f64-vec-ref vr 7))
+                                (f64* (f64-vec-ref er 2) (f64-vec-ref vr 8)))))
+             (blk-ok (f64< (c/mat-max-abs r0) 1.0e-28))
+             (e (c/ctrl-max-f (max-error z (fv 1.0 0.15 0.15 -0.7 0.15 0.15))
+                  (c/ctrl-max-f (c/ctrl-max-f (mode-length-error a 0) (mode-length-error a 1))
+                    (c/ctrl-max-f (mode-length-error b 0) (mode-length-error b 1))))))
+        (if (and blk-ok (f64< e 1.0e-12)) (r/Ok e) (r/Err "wrong projected, mixed-scale, or normalized DMD modes"))))))
 
 ;; Fits and simulates after uniformly rescaling both measured channels and commands.
 (def- n4sid-units ((u f64-vec) (y f64-vec) (scale f64) (lim d/SysidLimits)) -> (r/Result f64 str)
