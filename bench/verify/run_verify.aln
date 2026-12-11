@@ -10943,6 +10943,14 @@
     ((equal label "GameProofs.lean") (rv-game-required-theorems))
     ((equal label "AlienDbExtractedProof.lean") (rv-db-extracted-required-theorems))
     ((equal label "AlienDbSafety.lean") (rv-db-safety-required-theorems))
+    ((equal label "PlaygroundGuardProofs.lean")
+     (rv-prefix-names "PlaygroundGuardProofs."
+       (list "wh_guard_sound_rows" "wh_guard_sound_cols" "wh_guard_sound_joins"
+             "wh_guard_sound_ctes" "wh_guard_all_windows_bounded" "wh_guard_join_no_cartesian"
+             "os_framed_ro_sticky_step" "os_framed_ro_sticky_trace" "os_boot_id_monotone_step"
+             "os_boot_id_monotone_trace" "os_safe_inv_step" "os_nonfaulted_enforces_revocations"
+             "os_failed_recovery_halts_fail_closed" "os_faulted_blocks_exec"
+             "wasm_region_no_wrap32" "wasm_disjoint_no_byte_alias" "wasm_resize_cap_bounded")))
     ((equal label "OsAccessSafety.lean") (rv-prefix-names "OsAccessSafety." (rv-alienfs-safety-stems)))
     ((equal label "OsAccessObligations.lean") (rv-alienfs-obligations-required))
     ((equal label "AlienOsAccessCert.lean") (rv-alienfs-cert-required))
