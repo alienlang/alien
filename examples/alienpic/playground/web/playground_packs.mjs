@@ -97,14 +97,23 @@ export function createPackManager({
 } = {}) {
   const memCache = new Map();
   let manifest = null;
+  let manifestPromise = null;
 
   async function loadManifest() {
     if (manifest) return manifest;
+    if (manifestPromise) return manifestPromise;
     if (!fetchImpl) throw new Error("fetch unavailable");
-    const r = await fetchImpl(`${packsBase}manifest.json`, { cache: "no-cache" });
-    if (!r.ok) throw new Error(`HTTP ${r.status} loading packs/manifest.json`);
-    manifest = await r.json();
-    return manifest;
+    manifestPromise = (async () => {
+      try {
+        const r = await fetchImpl(`${packsBase}manifest.json`, { cache: "no-cache" });
+        if (!r.ok) throw new Error(`HTTP ${r.status} loading packs/manifest.json`);
+        manifest = await r.json();
+        return manifest;
+      } finally {
+        manifestPromise = null;
+      }
+    })();
+    return manifestPromise;
   }
 
   /** Fetch, SHA-256 verify, and cache a named pack entry from manifest.json. */
