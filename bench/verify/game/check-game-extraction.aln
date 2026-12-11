@@ -108,11 +108,11 @@
          (cond
            ((has-forbidden-token? proof-src)
             (progn (print "[FAIL] verify-game: forbidden proof token in GameProofs.lean") 1))
-           ((not (fx= pub-count 105))
-            (progn (print (cat "[FAIL] verify-game: expected 105 public theorems, found " (str pub-count))) 1))
+           ((not (fx= pub-count 120))
+            (progn (print (cat "[FAIL] verify-game: expected 120 public theorems, found " (str pub-count))) 1))
            (t
             (let* ((tmp (sh/mktemp-dir "alien-verify-game"))
-                   (merged (cat tmp "/game_all15.aln"))
+                   (merged (cat tmp "/game_all17.aln"))
                    (fresh (cat tmp "/GameExtracted.lean"))
                    (srcs (cat (read-file "lib/game/core_step.aln")
                               (read-file "lib/game/agin_frame.aln")
@@ -128,7 +128,9 @@
                               (read-file "lib/game/agmp_v2_guard.aln")
                               (read-file "lib/game/depth3d_guard.aln")
                               (read-file "lib/game/metal_depth_guard.aln")
-                              (read-file "lib/game/remote_agmp_guard.aln"))))
+                              (read-file "lib/game/remote_agmp_guard.aln")
+                              (read-file "lib/game/studio_replay_guard.aln")
+                              (read-file "lib/game/wasm_iv32_guard.aln"))))
               (write-file merged srcs)
               (let ((r-ext (sh/exec-cmd (list lean-ext "--import-prelude" "--file" merged
                                               "--module" "GameExtracted" "--out" fresh) "")))
@@ -160,5 +162,5 @@
                                  (if (not (fx= audited pub-count))
                                    (progn (print (cat "[FAIL] axiom audit rejected GameProofs.lean (audited=" (str audited) ", expected=" (str pub-count) "):\n" (at r3 1))) 1)
                                    (progn
-                                     (print (cat "[PASS] verify-game: extraction fresh + " (str audited) "/" (str pub-count) " theorems (G-P1..G-P14) verified by Lean 4 (allowlist axioms only)"))
+                                     (print (cat "[PASS] verify-game: extraction fresh + " (str audited) "/" (str pub-count) " theorems (G-P1..G-P16) verified by Lean 4 (allowlist axioms only)"))
                                      0))))))))))))))))))))

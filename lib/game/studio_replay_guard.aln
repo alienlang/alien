@@ -1,0 +1,41 @@
+;;; lib/game/studio_replay_guard.aln -- Pure float-free Studio timeline scrubber, telemetry & GIF guards (G-P15).
+;;; Extracted directly into Lean 4 (`bench/verify/game/GameExtracted.lean`).
+
+(module game.studio_replay_guard
+  (export g15-snap-ring-cap-ok g15-scrub-idx-clamp g15-replay-log-cap-ok
+          g15-tel-slot-valid g15-snap-stride-ok g15-gif-size-ok
+          g15-alpha-q16-valid g15-studio-epoch-inc)
+
+  ;; Enforces bounded 30-snapshot Studio timeline ring [1, 30].
+  (def g15-snap-ring-cap-ok ((n i64)) -> i64
+    (if (and (fx>= n 1) (fx<= n 30)) 1 0))
+
+  ;; Clamps timeline scrubber cursor into [0, n - 1] (or 0 when ring is empty).
+  (def g15-scrub-idx-clamp ((idx i64) (n i64)) -> i64
+    (if (fx<= n 0) 0
+      (if (fx< idx 0) 0
+        (if (fx>= idx n) (fx- n 1) idx))))
+
+  ;; Enforces bounded 300-frame ?replay= Ghost Racing input log [0, 300].
+  (def g15-replay-log-cap-ok ((n i64)) -> i64
+    (if (and (fx>= n 0) (fx<= n 300)) 1 0))
+
+  ;; Validates Live Studio named telemetry monitor slot index [0, 7].
+  (def g15-tel-slot-valid ((slot i64)) -> i64
+    (if (and (fx>= slot 0) (fx<= slot 7)) 1 0))
+
+  ;; Validates periodic snapshot capture stride [5, 60] ticks.
+  (def g15-snap-stride-ok ((s i64)) -> i64
+    (if (and (fx>= s 5) (fx<= s 60)) 1 0))
+
+  ;; Enforces showcase GIF byte cap [1, 1572864] (1.5 MiB).
+  (def g15-gif-size-ok ((bytes i64)) -> i64
+    (if (and (fx>= bytes 1) (fx<= bytes 1572864)) 1 0))
+
+  ;; Enforces valid AGDL v1 interpolation alpha_q16 strictly within [0, 65535].
+  (def g15-alpha-q16-valid ((a i64)) -> i64
+    (if (and (fx>= a 0) (fx<= a 65535)) 1 0))
+
+  ;; Monotonic non-wrapping Studio bootEpoch increment for cross-game race isolation.
+  (def g15-studio-epoch-inc ((e i64)) -> i64
+    (if (or (fx< e 0) (fx>= e 1000000000)) 1 (fx+ e 1))))
