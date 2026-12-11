@@ -1855,7 +1855,7 @@
            (raw (car r))
            (kind (if (and is-a64 (not is-cdata)) (fxshr raw 29) 0))
            (off (if (and is-a64 (not is-cdata)) (fxand raw 536870911) raw))
-           (need (cond (is-cdata 8) ((and is-a64 (fx= kind 3)) 8) (t 4)))
+           (need (cond (is-cdata 8) ((and is-a64 (fx>= kind 2)) 8) (t 4)))
            (tag
              (cond
                (is-cdata "CDATA_REL64")
