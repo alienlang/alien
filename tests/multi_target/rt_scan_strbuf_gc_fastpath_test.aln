@@ -1,0 +1,234 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/rt_scan_strbuf_gc_fastpath_test.aln
+;;; Multi-target boundary and parity regression suite for frameless SIMD byte/string scanners,
+;;; strbuf SIMD copy/to-str/clear/reserve paths, loop-free Ryu shortening, HAMT root-prefetch
+;;; lookups, and major GC sbin all-marked fast-path bypass.
+;;; Verifies exact parity across x86-64 (-O1, -O2 --verify-ir, -O2 --gc-size 65536),
+;;; AArch64 (qemu-aarch64, default and GC64K), and sandbox mode 2 via xa-jit-sandbox.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Prints a PASS or FAIL line and returns 0 on pass or 1 on failure.
+(def- ck ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " label)) 0)
+    (progn (print (cat "  [FAIL] " label ": " detail)) 1)))
+
+;; Runs an external command and returns (ok . trimmed-output).
+(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (cons (fx= (at r 0) 0) (s/trim (if (fx= (at r 0) 0) (at r 1) (cat (at r 1) (at r 2)))))))
+
+;; Portable test source Part 1: bounded byte/JSON/string-find and string-eq-at/equal boundaries.
+(def- src-part1 () -> str
+  (cat "(def- mk-fill ((sb !strbuf) (ch i64) (n i64)) -> str\n"
+       "  (if (fx<= n 0) (strbuf-to-str sb)\n"
+       "    (mk-fill (strbuf-push-byte! sb ch) ch (fx- n 1))))\n"
+       "(def- mk-rep ((ch i64) (n i64)) -> str (mk-fill (strbuf-new (if (fx> n 16) n 16)) ch n))\n"
+       "(def- put-byte-at ((n i64) (pos i64) (ch i64)) -> str\n"
+       "  (let* ((sb (strbuf-push-str! (strbuf-new (fx+ n 4)) (mk-rep 97 pos)))\n"
+       "         (sb1 (strbuf-push-byte! sb ch))\n"
+       "         (sb2 (strbuf-push-str! sb1 (mk-rep 98 (fx- (fx- n pos) 1)))))\n"
+       "    (strbuf-to-str sb2)))\n"
+       "(def- test-find-byte-lens ((xs (list i64)) (ok i64)) -> i64\n"
+       "  (if (null xs) ok\n"
+       "    (let* ((n (car xs))\n"
+       "           (s-first (if (fx> n 0) (put-byte-at n 0 64) \"\"))\n"
+       "           (s-last (if (fx> n 0) (put-byte-at n (fx- n 1) 64) \"\"))\n"
+       "           (s-none (mk-rep 97 n))\n"
+       "           (c0 (if (fx= n 0)\n"
+       "                 (and (fx= (bytes-find-byte s-none 0 64) -1)\n"
+       "                      (fx= (bytes-find-byte-in s-none 0 0 64) -1))\n"
+       "                 (and (fx= (bytes-find-byte s-first 0 64) 0)\n"
+       "                      (fx= (bytes-find-byte s-last 0 64) (fx- n 1))\n"
+       "                      (fx= (bytes-find-byte s-last (fx- n 1) 64) (fx- n 1))\n"
+       "                      (fx= (bytes-find-byte s-none 0 64) -1)\n"
+       "                      (fx= (bytes-find-byte-in s-last 0 (fx- n 1) 64) -1)\n"
+       "                      (fx= (bytes-find-byte-in s-last 0 n 64) (fx- n 1))\n"
+       "                      (fx= (bytes-find-byte-in s-last (if (fx> n 5) (fx- n 5) 0) n 64) (fx- n 1))\n"
+       "                      (fx= (bytes-find-byte-in s-first -3 999 64) 0)\n"
+       "                      (fx= (bytes-find-byte-in s-first 5 2 64) -1)))))\n"
+       "      (test-find-byte-lens (cdr xs) (if c0 (fx+ ok 1) ok)))))\n"
+       "(def- test-json-spec-lens ((xs (list i64)) (ok i64)) -> i64\n"
+       "  (if (null xs) ok\n"
+       "    (let* ((n (car xs))\n"
+       "           (s-none (mk-rep 120 n))\n"
+       "           (s-q (if (fx> n 0) (put-byte-at n (fx- n 1) 34) \"\"))\n"
+       "           (s-bs (if (fx> n 0) (put-byte-at n (fx/ n 2) 92) \"\"))\n"
+       "           (s-ctl (if (fx> n 0) (put-byte-at n 0 10) \"\"))\n"
+       "           (s-hi (if (fx> n 0) (put-byte-at n (fx- n 1) 200) \"\"))\n"
+       "           (c0 (if (fx= n 0)\n"
+       "                 (fx= (bytes-find-json-special s-none 0 0) 0)\n"
+       "                 (and (fx= (bytes-find-json-special s-none 0 n) n)\n"
+       "                      (fx= (bytes-find-json-special s-q 0 n) (fx- n 1))\n"
+       "                      (fx= (bytes-find-json-special s-q 0 (fx- n 1)) (fx- n 1))\n"
+       "                      (fx= (bytes-find-json-special s-q (if (fx> n 7) (fx- n 7) 0) n) (fx- n 1))\n"
+       "                      (fx= (bytes-find-json-special s-bs 0 n) (fx/ n 2))\n"
+       "                      (fx= (bytes-find-json-special s-ctl 0 n) 0)\n"
+       "                      (fx= (bytes-find-json-special s-hi 0 n) (fx- n 1))\n"
+       "                      (fx= (bytes-find-json-special s-hi -5 999) (fx- n 1))))))\n"
+       "      (test-json-spec-lens (cdr xs) (if c0 (fx+ ok 1) ok)))))\n"
+       "(def- test-sfind () -> i64\n"
+       "  (let* ((em \"123456789012345:12@example.org\")\n"
+       "         (fp \"abcdxaxxxbxxxaxxxaxbxxaxxyb\")\n"
+       "         (long32 (cat (mk-rep 97 30) \"0123456789abcdef\" \"tail\"))\n"
+       "         (c0 (and (fx= (string-find em \"\" 0) 0)\n"
+       "                  (fx= (string-find em \"\" 30) 30)\n"
+       "                  (fx= (string-find em \"\" 31) -1)\n"
+       "                  (fx= (string-find em \"@\" 0) 18)\n"
+       "                  (fx= (string-find em \"@\" 19) -1)\n"
+       "                  (fx= (string-find em \":\" -4) 15)\n"
+       "                  (fx= (string-find em \".org\" 18) 26)\n"
+       "                  (fx= (string-find em \".com\" 18) -1)\n"
+       "                  (fx= (string-find em \"example\" 15) 19)\n"
+       "                  (fx= (string-find em \"example.org\" 16) 19)\n"
+       "                  (fx= (string-find em \"123456789012345:12\" 0) 0)\n"
+       "                  (fx= (string-find fp \"axb\" 14) 17)\n"
+       "                  (fx= (string-find fp \"axxyb\" 15) 22)\n"
+       "                  (fx= (string-find long32 \"0123456789abcdef\" 25) 30)\n"
+       "                  (fx= (string-find long32 \"0123456789abcdeg\" 25) -1))))\n"
+       "    (if c0 1 0)))\n"))
+
+;; Portable test source Part 2: strbuf SIMD push/slice/to-str/clear/reserve, Ryu shortening, HAMT, and GC LOS.
+(def- src-part2 () -> str
+  (cat "(def- test-strbuf-lens ((xs (list i64)) (ok i64)) -> i64\n"
+       "  (if (null xs) ok\n"
+       "    (let* ((n (car xs))\n"
+       "           (src (mk-rep (fx+ 65 (fxmod n 26)) n))\n"
+       "           (pad (cat \"!@#\" src \"$%^\"))\n"
+       "           (sb0 (strbuf-new 8))\n"
+       "           (sb1 (strbuf-push-str! sb0 src))\n"
+       "           (s1 (strbuf-to-str sb1))\n"
+       "           (sb2 (strbuf-clear! sb1))\n"
+       "           (sb3 (strbuf-push-slice! sb2 pad 3 (fx+ 3 n)))\n"
+       "           (s2 (strbuf-to-str sb3))\n"
+       "           (sh0 (strbuf-new 4))\n"
+       "           (sh (strbuf-push-str! sh0 src))\n"
+       "           (s3 (strbuf-to-str sh))\n"
+       "           (c0 (and (equal s1 src) (equal s2 src) (equal s3 src) (fx= (strbuf-len sh0) 0)\n"
+       "                    (string-eq-at pad 3 s1) (not (string-eq-at pad 2 (if (fx> n 0) s1 \"X\"))))))\n"
+       "      (test-strbuf-lens (cdr xs) (if c0 (fx+ ok 1) ok)))))\n"
+       "(def- check-ryu-list ((xs (list (pair f64 str))) (ok i64)) -> i64\n"
+       "  (if (null xs) ok\n"
+       "    (let* ((p (car xs))\n"
+       "           (got (f64->str (car p)))\n"
+       "           (rt (f64 got))\n"
+       "           (c0 (and (equal got (cdr p)) (f64= rt (car p)))))\n"
+       "      (check-ryu-list (cdr xs) (if c0 (fx+ ok 1) ok)))))\n"
+       "(def- test-ryu () -> i64\n"
+       "  (let ((cases (list (cons 0.0 \"0.0\") (cons 1.0 \"1.0\") (cons 0.1 \"0.1\") (cons 0.2 \"0.2\")\n"
+       "                     (cons 0.3 \"0.3\") (cons 0.5 \"0.5\") (cons 1.5 \"1.5\")\n"
+       "                     (cons 3.141592653589793 \"3.141592653589793\")\n"
+       "                     (cons 1e20 \"1.0e+20\") (cons 1e-20 \"1.0e-20\") (cons 1e308 \"1.0e+308\")\n"
+       "                     (cons 5e-324 \"5.0e-324\") (cons 2.2250738585072014e-308 \"2.2250738585072014e-308\")\n"
+       "                     (cons 1.7976931348623157e308 \"1.7976931348623157e+308\")\n"
+       "                     (cons 1.25e-10 \"1.25e-10\") (cons 1.35e-10 \"1.35e-10\")\n"
+       "                     (cons 100000000.0 \"100000000.0\") (cons 123456789012345.0 \"123456789012345.0\")\n"
+       "                     (cons 9.999999999999997e22 \"9.999999999999997e+22\"))))\n"
+       "    (check-ryu-list cases 0)))\n"
+       "(def- fill-map ((m any) (i i64) (n i64)) -> any\n"
+       "  (if (fx>= i n) m\n"
+       "    (let ((k (if (fx= (fxmod i 5) 0) (cat \"long_key_prefix_0123456789abcdef_\" (str i))\n"
+       "               (cat \"k\" (str i)))))\n"
+       "      (fill-map (put m k (fx+ i 100)) (fx+ i 1) n))))\n"
+       "(def- check-map ((m any) (i i64) (n i64) (ok i64)) -> i64\n"
+       "  (if (fx>= i n) ok\n"
+       "    (let* ((k (if (fx= (fxmod i 5) 0) (cat \"long_key_prefix_0123456789abcdef_\" (str i))\n"
+       "                (cat \"k\" (str i))))\n"
+       "           (c0 (and (has m k) (fx= (int (get m k)) (fx+ i 100)) (not (has m (cat k \"!\"))))))\n"
+       "      (check-map m (fx+ i 1) n (if c0 (fx+ ok 1) ok)))))\n"
+       "(def- mk-tagged-los ((tag str) (n i64)) -> str\n"
+       "  (let* ((sb0 (strbuf-push-str! (strbuf-new (fx+ n 32)) tag))\n"
+       "         (sb1 (strbuf-push-str! sb0 (mk-rep 67 n)))\n"
+       "         (sb2 (strbuf-push-str! sb1 \"END_MARK!\")))\n"
+       "    (strbuf-to-str sb2)))\n"
+       "(def- gc-los-stress ((holder any) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n)\n"
+       "    (let* ((los1 (car holder))\n"
+       "           (los2 (vec-ref (cdr holder) 1))\n"
+       "           (ok1 (and (fx= (string-find los1 \"ROOT_LOS\" 0) 0) (fx= (string-find los1 \"END_MARK!\" 299990) 300008)))\n"
+       "           (ok2 (and (fx= (string-find los2 \"HEAP_LOS\" 0) 0) (fx= (string-find los2 \"END_MARK!\" 299990) 300008))))\n"
+       "      (if (and ok1 ok2) (fx+ acc (fx+ (len los1) (len los2))) -1))\n"
+       "    (let* ((dead (if (fx= (fxmod i 40) 0) (mk-rep 66 280000) \"\"))\n"
+       "           (m (fill-map (map) 0 12))\n"
+       "           (w (with-arena (strbuf-to-str (strbuf-push-str! (strbuf-new 32) \"arena-ok-payload-1234567890\")))))\n"
+       "      (gc-los-stress holder (fx+ i 1) n (fx+ acc (fx+ (len dead) (fx+ (len w) (int (get m \"k3\")))))))))\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let* ((lens '(0 1 2 3 4 7 8 9 15 16 17 31 32 33 63 64 65 143 144 255 256 271 272 273 300))\n"
+       "         (sb-lens '(0 1 2 3 4 7 8 15 16 17 31 32 33 48 63 64 65 511 512 513 2047 2048 2049))\n"
+       "         (r1 (test-find-byte-lens lens 0))\n"
+       "         (r2 (test-json-spec-lens lens 0))\n"
+       "         (r3 (test-sfind))\n"
+       "         (r4 (test-strbuf-lens sb-lens 0))\n"
+       "         (r5 (test-ryu))\n"
+       "         (r6 (check-map (fill-map (map) 0 80) 0 80 0))\n"
+       "         (holder (cons (mk-tagged-los \"ROOT_LOS\" 300000) (vec 1 (mk-tagged-los \"HEAP_LOS\" 300000))))\n"
+       "         (r7 (gc-los-stress holder 0 120 0))\n"
+       "         (out (cat (str r1) \":\" (str r2) \":\" (str r3) \":\" (str r4)\n"
+       "                   \":\" (str r5) \":\" (str r6) \":\" (str r7))))\n"
+       "    (print out)\n"
+       "    (if (and (fx= r1 25) (fx= r2 25) (fx= r3 1) (fx= r4 23) (fx= r5 19) (fx= r6 80) (fx= r7 1455634))\n"
+       "      0 1)))\n"))
+
+;; Portable sandbox mode 2 parity source: invokes scanners, strbuf, Ryu, and HAMT inside xa-jit-sandbox.
+(def- src-sandbox () -> str
+  (cat "(def main () !jit\n"
+       "  (let* ((sb-src '((def main ()\n"
+       "                     (let* ((s \"123456789012345:12@example.org\")\n"
+       "                            (a (bytes-find-byte s 0 64))\n"
+       "                            (b (bytes-find-byte-in s 5 25 64))\n"
+       "                            (c (bytes-find-json-special (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new 16) \"hello\") 34)) 0 6))\n"
+       "                            (d (string-find s \".org\" 10))\n"
+       "                            (e (if (string-eq-at s 19 \"example.org\") 1 0))\n"
+       "                            (sb (strbuf-push-slice! (strbuf-push-str! (strbuf-new 8) \"abcdef0123456789abcdef0123456789xy\") s 18 30))\n"
+       "                            (st (strbuf-to-str sb))\n"
+       "                            (f (f64->str 3.141592653589793))\n"
+       "                            (m (put (map) \"k\" 42)))\n"
+       "                       (list a b c d e (len st) f (get m \"k\"))))))\n"
+       "         (sbr (xa-jit-sandbox sb-src \"main\" nil \"none\" 16777216 5000000))\n"
+       "         (want '(18 18 5 26 1 46 \"3.141592653589793\" 42)))\n"
+       "    (if (and (equal (at sbr 0) 'ok) (equal (at sbr 1) want)) 1 sbr)))\n"))
+
+;; Compiles and executes the core parity matrix across x86-64 (-O1/-O2/GC64K), AArch64, and sandbox mode 2.
+(def xa-cli-main () (!io !fs !exec !try)
+  (print "=== rt_scan_strbuf_gc_fastpath_test ===")
+  (sh/with-temp-dir "rt_scan_strbuf_gc_fastpath"
+    (lambda ((td str)) -> i64
+      (let* ((alien "./build/alien")
+             (src-p (cat td "/core.aln"))
+             (sb-p (cat td "/sb.aln"))
+             (b-o1 (cat td "/core_o1"))
+             (b-o2 (cat td "/core_o2"))
+             (b-a64 (cat td "/core_a64"))
+             (_w1 (write-file src-p (cat (src-part1) (src-part2))))
+             (_w2 (write-file sb-p (src-sandbox)))
+             (c-o1 (run-bin (list alien "-O1" "--file" src-p "--bin" b-o1)))
+             (c-o2 (run-bin (list alien "-O2" "--verify-ir" "--file" src-p "--bin" b-o2)))
+             (c-a64 (run-bin (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" src-p "--bin" b-a64)))
+             (fails 0)
+             (fails (fx+ fails (ck (car c-o1) "build x86-64 -O1" (cdr c-o1))))
+             (fails (fx+ fails (ck (car c-o2) "build x86-64 -O2 --verify-ir" (cdr c-o2))))
+             (fails (fx+ fails (ck (car c-a64) "build aarch64 -O2 --verify-ir" (cdr c-a64))))
+             (r-o1 (if (car c-o1) (run-bin (list b-o1)) (cons nil "skip")))
+             (r-o2 (if (car c-o2) (run-bin (list b-o2)) (cons nil "skip")))
+             (r-64k (if (car c-o2) (run-bin (list b-o2 "--gc-size" "65536")) (cons nil "skip")))
+             (r-sb (run-bin (list "./build/alien-compiler" "--jit-aln" sb-p "--call" "main")))
+             (fails (fx+ fails (ck (car r-o1) "run x86-64 -O1" (cdr r-o1))))
+             (fails (fx+ fails (ck (and (car r-o2) (equal (cdr r-o2) (cdr r-o1))) "parity -O1 == -O2" (cdr r-o2))))
+             (fails (fx+ fails (ck (and (car r-64k) (equal (cdr r-64k) (cdr r-o1))) "parity -O1 == GC64K" (cdr r-64k))))
+             (fails (fx+ fails (ck (and (car r-sb) (equal (cdr r-sb) "1")) "sandbox mode 2 parity" (cdr r-sb))))
+             (q-bin (or (sh/find-qemu-aarch64)
+                        (let ((h (sh/getenv "HOME")))
+                          (if (and (stringp h) (sh/exec-p (cat h "/bin/qemu-aarch64")))
+                            (cat h "/bin/qemu-aarch64") nil))))
+             (fails (if (and (stringp q-bin) (fx> (len q-bin) 0))
+                      (let* ((r-a64 (run-bin (list q-bin b-a64)))
+                             (r-a64-64k (run-bin (list q-bin b-a64 "--gc-size" "65536")))
+                             (f1 (ck (and (car r-a64) (equal (cdr r-a64) (cdr r-o1))) "parity aarch64 == x86-64" (cdr r-a64)))
+                             (f2 (ck (and (car r-a64-64k) (equal (cdr r-a64-64k) (cdr r-o1))) "parity aarch64 GC64K == x86-64" (cdr r-a64-64k))))
+                        (fx+ fails (fx+ f1 f2)))
+                      (progn (print "  [SKIP] qemu-aarch64 run: qemu-aarch64 not found") fails))))
+        (if (fx= fails 0)
+          (progn (print "ALL rt_scan_strbuf_gc_fastpath_test CHECKS PASSED") 0)
+          (progn (print (cat "FAILED: " (str fails) " check(s)")) 1))))))

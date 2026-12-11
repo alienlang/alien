@@ -159,6 +159,8 @@ export namespace acr_http_client {
           } else {
             return readHttpResponseCap(fd, rest0, method, timeoutMs, al_wrap((rem1xx - 1n)), maxBody);
           }
+        } else if ((((status === 101n) || (status === 204n)) && (al_truthy(hasTe) || al_truthy(hasCl)))) {
+          return cons(null, null);
         } else if (al_truthy(noBody)) {
           return cons(
             new Map<any, any>([
@@ -314,6 +316,8 @@ export namespace acr_http_client {
           } else {
             return tlsReadHttpResponseCap(c1, rest0, method, timeoutMs, al_wrap((rem1xx - 1n)), maxBody);
           }
+        } else if ((((status === 101n) || (status === 204n)) && (al_truthy(hasTe) || al_truthy(hasCl)))) {
+          return [sym("err"), null, "", c1];
         } else if (al_truthy(noBody)) {
           return [
             sym("ok"),
@@ -774,11 +778,11 @@ export namespace acr_http_client {
         )
       )
     );
-    const br = (al_truthy(noBody) ? makeDlres(sym("ok"), "", rest, s) : ((al_truthy(hasTe) && al_truthy(hasCl)) ? makeDlres(sym("bad"), "transfer-encoding with content-length", "", s) : (al_truthy(hasTe) ? (
+    const br = (((status === 204n) && (al_truthy(hasTe) || al_truthy(hasCl))) ? makeDlres(sym("bad"), "framing header in 204 response", "", s) : (al_truthy(noBody) ? makeDlres(sym("ok"), "", rest, s) : ((al_truthy(hasTe) && al_truthy(hasCl)) ? makeDlres(sym("bad"), "transfer-encoding with content-length", "", s) : (al_truthy(hasTe) ? (
       al_equal(httpAsciiLower(httpTrimOws(te)), "chunked")
         ? readChunkedLoopDl(s, rest, maxBody, dl, 0n, null)
         : makeDlres(sym("bad"), "unsupported transfer encoding", "", s)
-    ) : ((al_truthy(hasCl) && (cl < 0n)) ? makeDlres(sym("bad"), "invalid content length", "", s) : ((al_truthy(hasCl) && (cl > maxBody)) ? makeDlres(sym("too-large"), "body too large", "", s) : (al_truthy(hasCl) ? readExactLoopDl(s, rest, cl, dl) : readUntilEofDl(s, (al_equal(rest, "") ? null : [rest]), al_len(rest), maxBody, dl)))))));
+    ) : ((al_truthy(hasCl) && (cl < 0n)) ? makeDlres(sym("bad"), "invalid content length", "", s) : ((al_truthy(hasCl) && (cl > maxBody)) ? makeDlres(sym("too-large"), "body too large", "", s) : (al_truthy(hasCl) ? readExactLoopDl(s, rest, cl, dl) : readUntilEofDl(s, (al_equal(rest, "") ? null : [rest]), al_len(rest), maxBody, dl))))))));
     if ((!(al_eq(dlresTag(br), sym("ok"))))) {
       return exFail(br, null, sym("body-too-large"));
     } else {

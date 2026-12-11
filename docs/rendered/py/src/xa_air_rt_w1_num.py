@@ -3233,9 +3233,8 @@ def xa_air_rt_w1n_flt_part_2():
                         ]
                     ],
                     [
-                        sym("let*"),
+                        sym("let"),
                         [
-                            [sym("qvr0"), sym("i64"), [sym("shr"), [sym("umulh"), sym("vr"), -3689348814741910323], 3]],
                             [sym("qvp2"), sym("i64"), [sym("shr"), [sym("umulh"), sym("qvp1"), -3689348814741910323], 3]],
                             [sym("qvm2"), sym("i64"), [sym("shr"), [sym("umulh"), sym("qvm1"), -3689348814741910323], 3]]
                         ],
@@ -3245,11 +3244,15 @@ def xa_air_rt_w1n_flt_part_2():
                             [
                                 sym("let*"),
                                 [
-                                    [sym("qvr1"), sym("i64"), [sym("shr"), [sym("umulh"), sym("qvr0"), -3689348814741910323], 3]],
+                                    [
+                                        sym("qvr1"),
+                                        sym("i64"),
+                                        [sym("shr"), [sym("umulh"), [sym("shr"), sym("vr"), 2], 2951479051793528259], 2]
+                                    ],
                                     [
                                         sym("ru1"),
                                         sym("i64"),
-                                        [sym("select"), [sym("u>="), [sym("-"), sym("qvr0"), [sym("*"), sym("qvr1"), 10]], 5], 1, 0]
+                                        [sym("select"), [sym("u>="), [sym("-"), sym("vr"), [sym("*"), sym("qvr1"), 100]], 50], 1, 0]
                                     ]
                                 ],
                                 [
@@ -3265,10 +3268,10 @@ def xa_air_rt_w1n_flt_part_2():
                         [
                             sym("tailcall"),
                             "rt_w1n_ryu_shorten_long",
-                            [sym("shr"), [sym("umulh"), sym("qvr0"), -3689348814741910323], 3],
-                            sym("qvp1"),
-                            sym("qvm1"),
-                            [sym("+"), sym("jf"), 131072],
+                            sym("vr"),
+                            sym("qvp2"),
+                            sym("qvm2"),
+                            [sym("+"), [sym("and"), sym("jf"), -16], 196608],
                             sym("buf")
                         ]
                     ]
@@ -3297,39 +3300,24 @@ def xa_air_rt_w1n_flt_part_3():
             [
                 sym("let"),
                 [
-                    [sym("vr"), sym("i64"), sym("vr_in")],
                     [sym("vp"), sym("i64"), sym("vp_in")],
                     [sym("vm"), sym("i64"), sym("vm_in")],
-                    [sym("jf"), sym("i64"), sym("jf_in")],
-                    [sym("round_up"), sym("i64"), 0]
+                    [sym("jf"), sym("i64"), sym("jf_in")]
                 ],
                 [
-                    sym("while"),
-                    [sym("=="), 1, 1],
+                    sym("let"),
                     [
-                        sym("let"),
+                        [sym("qvp"), sym("i64"), [sym("shr"), [sym("umulh"), sym("vp"), -6067343680855748867], 26]],
+                        [sym("qvm"), sym("i64"), [sym("shr"), [sym("umulh"), sym("vm"), -6067343680855748867], 26]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("u>"), sym("qvp"), sym("qvm")],
                         [
-                            [sym("qvp"), sym("i64"), [sym("shr"), [sym("umulh"), sym("vp"), -6067343680855748867], 26]],
-                            [sym("qvm"), sym("i64"), [sym("shr"), [sym("umulh"), sym("vm"), -6067343680855748867], 26]]
-                        ],
-                        [sym("if"), [sym("u<="), sym("qvp"), sym("qvm")], [sym("break")]],
-                        [
-                            sym("let"),
-                            [[sym("qvr"), sym("i64"), [sym("shr"), [sym("umulh"), sym("vr"), -6067343680855748867], 26]]],
-                            [
-                                sym("set!"),
-                                sym("round_up"),
-                                [
-                                    sym("select"),
-                                    [sym("u>="), [sym("-"), sym("vr"), [sym("*"), sym("qvr"), 100000000]], 50000000],
-                                    1,
-                                    0
-                                ]
-                            ],
-                            [sym("set!"), sym("vr"), sym("qvr")],
+                            sym("progn"),
                             [sym("set!"), sym("vp"), sym("qvp")],
                             [sym("set!"), sym("vm"), sym("qvm")],
-                            [sym("set!"), sym("jf"), [sym("+"), sym("jf"), 524288]]
+                            [sym("set!"), sym("jf"), [sym("+"), sym("jf"), 524296]]
                         ]
                     ]
                 ],
@@ -3343,17 +3331,10 @@ def xa_air_rt_w1n_flt_part_3():
                         sym("if"),
                         [sym("u>"), sym("qvp"), sym("qvm")],
                         [
-                            sym("let"),
-                            [[sym("qvr"), sym("i64"), [sym("shr"), [sym("umulh"), sym("vr"), 3777893186295716171], 11]]],
-                            [
-                                sym("set!"),
-                                sym("round_up"),
-                                [sym("select"), [sym("u>="), [sym("-"), sym("vr"), [sym("*"), sym("qvr"), 10000]], 5000], 1, 0]
-                            ],
-                            [sym("set!"), sym("vr"), sym("qvr")],
+                            sym("progn"),
                             [sym("set!"), sym("vp"), sym("qvp")],
                             [sym("set!"), sym("vm"), sym("qvm")],
-                            [sym("set!"), sym("jf"), [sym("+"), sym("jf"), 262144]]
+                            [sym("set!"), sym("jf"), [sym("+"), sym("jf"), 262148]]
                         ]
                     ]
                 ],
@@ -3375,23 +3356,10 @@ def xa_air_rt_w1n_flt_part_3():
                         sym("if"),
                         [sym("u>"), sym("qvp"), sym("qvm")],
                         [
-                            sym("let"),
-                            [
-                                [
-                                    sym("qvr"),
-                                    sym("i64"),
-                                    [sym("shr"), [sym("umulh"), [sym("shr"), sym("vr"), 2], 2951479051793528259], 2]
-                                ]
-                            ],
-                            [
-                                sym("set!"),
-                                sym("round_up"),
-                                [sym("select"), [sym("u>="), [sym("-"), sym("vr"), [sym("*"), sym("qvr"), 100]], 50], 1, 0]
-                            ],
-                            [sym("set!"), sym("vr"), sym("qvr")],
+                            sym("progn"),
                             [sym("set!"), sym("vp"), sym("qvp")],
                             [sym("set!"), sym("vm"), sym("qvm")],
-                            [sym("set!"), sym("jf"), [sym("+"), sym("jf"), 131072]]
+                            [sym("set!"), sym("jf"), [sym("+"), sym("jf"), 131074]]
                         ]
                     ]
                 ],
@@ -3405,27 +3373,86 @@ def xa_air_rt_w1n_flt_part_3():
                         sym("if"),
                         [sym("u>"), sym("qvp"), sym("qvm")],
                         [
-                            sym("let"),
-                            [[sym("qvr"), sym("i64"), [sym("shr"), [sym("umulh"), sym("vr"), -3689348814741910323], 3]]],
-                            [
-                                sym("set!"),
-                                sym("round_up"),
-                                [sym("select"), [sym("u>="), [sym("-"), sym("vr"), [sym("*"), sym("qvr"), 10]], 5], 1, 0]
-                            ],
-                            [sym("set!"), sym("vr"), sym("qvr")],
+                            sym("progn"),
                             [sym("set!"), sym("vp"), sym("qvp")],
                             [sym("set!"), sym("vm"), sym("qvm")],
-                            [sym("set!"), sym("jf"), [sym("+"), sym("jf"), 65536]]
+                            [sym("set!"), sym("jf"), [sym("+"), sym("jf"), 65537]]
                         ]
                     ]
                 ],
                 [
-                    sym("tailcall"),
-                    "rt_ryu_emit_digits",
-                    [sym("+"), sym("vr"), [sym("select"), [sym("=="), sym("vr"), sym("vm")], 1, sym("round_up")]],
-                    [sym("sar"), sym("jf"), 16],
-                    [sym("and"), [sym("shr"), sym("jf"), 8], 1],
-                    sym("buf")
+                    sym("let"),
+                    [
+                        [
+                            sym("vr"),
+                            sym("i64"),
+                            [sym("shr"), [sym("umulh"), [sym("shr"), sym("vr_in"), 3], 2361183241434822607], 4]
+                        ],
+                        [sym("rem"), sym("i64"), [sym("and"), sym("jf"), 15]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("and"), sym("rem"), 8], 0],
+                        [sym("set!"), sym("vr"), [sym("shr"), [sym("umulh"), sym("vr"), -6067343680855748867], 26]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("and"), sym("rem"), 4], 0],
+                        [sym("set!"), sym("vr"), [sym("shr"), [sym("umulh"), sym("vr"), 3777893186295716171], 11]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("and"), sym("rem"), 2], 0],
+                        [
+                            sym("set!"),
+                            sym("vr"),
+                            [sym("shr"), [sym("umulh"), [sym("shr"), sym("vr"), 2], 2951479051793528259], 2]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), [sym("and"), sym("rem"), 1], 0],
+                        [sym("set!"), sym("vr"), [sym("shr"), [sym("umulh"), sym("vr"), -3689348814741910323], 3]]
+                    ],
+                    [
+                        sym("let*"),
+                        [
+                            [
+                                sym("p10"),
+                                sym("i64"),
+                                [
+                                    sym("loadx"),
+                                    sym("i64"),
+                                    [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_ryu_pow10_u64"]]],
+                                    [sym("+"), sym("rem"), 3],
+                                    8,
+                                    0
+                                ]
+                            ],
+                            [
+                                sym("ru"),
+                                sym("i64"),
+                                [
+                                    sym("select"),
+                                    [
+                                        sym("u>="),
+                                        [sym("-"), sym("vr_in"), [sym("*"), sym("vr"), sym("p10")]],
+                                        [sym("shr"), sym("p10"), 1]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("tailcall"),
+                            "rt_ryu_emit_digits",
+                            [sym("+"), sym("vr"), [sym("select"), [sym("=="), sym("vr"), sym("vm")], 1, sym("ru")]],
+                            [sym("sar"), sym("jf"), 16],
+                            [sym("and"), [sym("shr"), sym("jf"), 8], 1],
+                            sym("buf")
+                        ]
+                    ]
                 ]
             ]
         ],

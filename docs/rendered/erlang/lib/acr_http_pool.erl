@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 109 fns, 17 structs | 70 effectful]
+% [Alien pure view (erlang) | 110 fns, 17 structs | 70 effectful]
 % effects: spawn=4
 -module(acr_http_pool).
 -export([http_pool_default_opts/0, http_pool_new/1, http_pool_request_opts/10, http_pool_dial/4, http_pool_dial_error/4, http_pool_request_pinned/9, http_pool_request/8, http_pool_stats/1, http_pool_close/1, http_pool_req_opts_default/1, http_pool_request_pinned_ex/9]).
@@ -323,6 +323,24 @@ strip_host_headers(Hdrs, Ks, Acc) ->
                     false -> al_put(Acc, K, maps:get(K, Hdrs, nil))
                 end
             )
+    end.
+
+%% Reject caller-controlled HTTP/1.1 framing and connection headers (case-insensitive, OWS-trimmed) so a
+%% caller cannot smuggle pipelined requests or desynchronize keep-alive state on a pooled connection.
+% local
+% -spec pool_h1_headers_safe_p(#{string() => string()}, list(string())) -> boolean().
+pool_h1_headers_safe_p(Headers, Keys) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> true;
+        false ->
+            Name = acr_http_parse:http_ascii_lower(acr_http_parse:http_trim_ows(al_car(Keys))),
+            case (not ((Name =:= "transfer-encoding") orelse
+                (Name =:= "content-length") orelse
+                (Name =:= "connection"))) of
+                true ->
+                    pool_h1_headers_safe_p(Headers, al_cdr(Keys));
+                false -> nil
+            end
     end.
 
 %% Pool key binding partition-key, scheme, dial-ip, port, authority, body cap (an H2 connection's max-body) and,
@@ -1006,8 +1024,11 @@ coord_checkout_h1(St, Origin, ReplyTo, Tok, Now) ->
                         true -> al_car(G_1);
                         false -> abandon_h1(al_car(G_1), Origin, ReplyTo, Tok, nil)
                     end;
-                    false -> O1_2 = originst_with_waiters(O, (originst_waiters(O) ++ [al_cons(ReplyTo, Tok)])),
-                    poolst_with_origins(St0, al_put(poolst_origins(St0), Origin, O1_2))
+                    false -> case al_truthy(a___acr_rt_pid_alive(ReplyTo)) of
+                        true -> O1_2 = originst_with_waiters(O, (originst_waiters(O) ++ [al_cons(ReplyTo, Tok)])),
+                        poolst_with_origins(St0, al_put(poolst_origins(St0), Origin, O1_2));
+                        false -> St0
+                    end
                 end
             end
     end.
@@ -1029,39 +1050,46 @@ coord_checkout_h2(St, Origin, ReplyTo, Tok, Now) ->
             LiveCnt = h2_live_slot_count(originst_h2_slots(O), 0),
             Acq = h2_acquire_slot(originst_h2_slots(O), MaxS, Now, nil),
             Slot = al_car(Acq),
-            case (not (Slot =:= nil orelse Slot =:= [])) of
-                true -> St1 = track_lease(
-                    poolst_with_h2_streams_muxed(
-                        poolst_with_reuses(
-                            poolst_with_origins(
-                                St0,
-                                al_put(poolst_origins(St0), Origin, originst_with_h2_slots(O, al_cdr(Acq)))
-                            ),
-                            al_wrap((poolst_reuses(St0) + 1))
-                        ),
-                        al_wrap((poolst_h2_streams_muxed(St0) + 1))
-                    ),
-                    ReplyTo,
-                    Tok,
-                    {leaseh2stream, Origin, h2slot_id(Slot)}
-                ),
-                safe_send(ReplyTo, {checkouth2use, Tok, h2slot_id(Slot), h2slot_client(Slot), true}),
-                St1;
-                false -> case ((LiveCnt =:= 0) andalso (originst_h2_connecting(O) > 0)) of
-                    true -> O1 = originst_with_h2_waiters(O, (originst_h2_waiters(O) ++ [al_cons(ReplyTo, Tok)])),
-                    poolst_with_origins(St0, al_put(poolst_origins(St0), Origin, O1));
-                    false -> case (al_wrap((LiveCnt + originst_h2_connecting(O))) < MaxC) of
-                        true -> O1_1 = originst_with_h2_connecting(O, al_wrap((originst_h2_connecting(O) + 1))),
-                        St1_1 = track_lease(
-                            poolst_with_origins(St0, al_put(poolst_origins(St0), Origin, O1_1)),
-                            ReplyTo,
-                            Tok,
-                            {leaseh2conn, Origin}
-                        ),
-                        safe_send(ReplyTo, {checkouth2connect, Tok, originst_ticket(O)}),
-                        St1_1;
-                        false -> O1_2 = originst_with_h2_waiters(O, (originst_h2_waiters(O) ++ [al_cons(ReplyTo, Tok)])),
-                        poolst_with_origins(St0, al_put(poolst_origins(St0), Origin, O1_2))
+            case (not al_truthy(a___acr_rt_pid_alive(ReplyTo))) of
+                true -> St0;
+                false -> case (not (Slot =:= nil orelse Slot =:= [])) of
+                    true -> case al_truthy(safe_send(ReplyTo, {checkouth2use, Tok, h2slot_id(Slot), h2slot_client(Slot), true})) of
+                        true ->
+                            track_lease(
+                                poolst_with_h2_streams_muxed(
+                                    poolst_with_reuses(
+                                        poolst_with_origins(
+                                            St0,
+                                            al_put(poolst_origins(St0), Origin, originst_with_h2_slots(O, al_cdr(Acq)))
+                                        ),
+                                        al_wrap((poolst_reuses(St0) + 1))
+                                    ),
+                                    al_wrap((poolst_h2_streams_muxed(St0) + 1))
+                                ),
+                                ReplyTo,
+                                Tok,
+                                {leaseh2stream, Origin, h2slot_id(Slot)}
+                            );
+                        false -> St0
+                    end;
+                    false -> case ((LiveCnt =:= 0) andalso (originst_h2_connecting(O) > 0)) of
+                        true -> O1 = originst_with_h2_waiters(O, (originst_h2_waiters(O) ++ [al_cons(ReplyTo, Tok)])),
+                        poolst_with_origins(St0, al_put(poolst_origins(St0), Origin, O1));
+                        false -> case (al_wrap((LiveCnt + originst_h2_connecting(O))) < MaxC) of
+                            true -> case al_truthy(safe_send(ReplyTo, {checkouth2connect, Tok, originst_ticket(O)})) of
+                                true ->
+                                    O1_1 = originst_with_h2_connecting(O, al_wrap((originst_h2_connecting(O) + 1))),
+                                    track_lease(
+                                        poolst_with_origins(St0, al_put(poolst_origins(St0), Origin, O1_1)),
+                                        ReplyTo,
+                                        Tok,
+                                        {leaseh2conn, Origin}
+                                    );
+                                false -> St0
+                            end;
+                            false -> O1_2 = originst_with_h2_waiters(O, (originst_h2_waiters(O) ++ [al_cons(ReplyTo, Tok)])),
+                            poolst_with_origins(St0, al_put(poolst_origins(St0), Origin, O1_2))
+                        end
                     end
                 end
             end
@@ -1082,30 +1110,38 @@ h2_wake_waiters(St, Origin, O, Now) ->
             LiveCnt = h2_live_slot_count(originst_h2_slots(O), 0),
             Acq = h2_acquire_slot(originst_h2_slots(O), MaxS, Now, nil),
             Slot = al_car(Acq),
-            case (not (Slot =:= nil orelse Slot =:= [])) of
-                true -> O1 = originst_with_h2_waiters(originst_with_h2_slots(O, al_cdr(Acq)), al_cdr(Ws)),
-                St1 = track_lease(
-                    poolst_with_h2_streams_muxed(
-                        poolst_with_reuses(St, al_wrap((poolst_reuses(St) + 1))),
-                        al_wrap((poolst_h2_streams_muxed(St) + 1))
-                    ),
-                    al_car(W),
-                    al_cdr(W),
-                    {leaseh2stream, Origin, h2slot_id(Slot)}
-                ),
-                safe_send(al_car(W), {checkouth2use, al_cdr(W), h2slot_id(Slot), h2slot_client(Slot), true}),
-                h2_wake_waiters(St1, Origin, O1, Now);
-                false -> case ((originst_h2_connecting(O) =:= 0) andalso (LiveCnt < MaxC)) of
-                    true -> O1_1 = originst_with_h2_connecting(originst_with_h2_waiters(O, al_cdr(Ws)), 1),
-                    St1_1 = track_lease(
-                        poolst_with_origins(St, al_put(poolst_origins(St), Origin, O1_1)),
-                        al_car(W),
-                        al_cdr(W),
-                        {leaseh2conn, Origin}
-                    ),
-                    safe_send(al_car(W), {checkouth2connect, al_cdr(W), originst_ticket(O)}),
-                    St1_1;
-                    false -> poolst_with_origins(St, al_put(poolst_origins(St), Origin, O))
+            case (not al_truthy(a___acr_rt_pid_alive(al_car(W)))) of
+                true -> h2_wake_waiters(St, Origin, originst_with_h2_waiters(O, al_cdr(Ws)), Now);
+                false -> case (not (Slot =:= nil orelse Slot =:= [])) of
+                    true -> case al_truthy(safe_send(al_car(W), {checkouth2use, al_cdr(W), h2slot_id(Slot), h2slot_client(Slot), true})) of
+                        true ->
+                            O1 = originst_with_h2_waiters(originst_with_h2_slots(O, al_cdr(Acq)), al_cdr(Ws)),
+                            St1 = track_lease(
+                                poolst_with_h2_streams_muxed(
+                                    poolst_with_reuses(St, al_wrap((poolst_reuses(St) + 1))),
+                                    al_wrap((poolst_h2_streams_muxed(St) + 1))
+                                ),
+                                al_car(W),
+                                al_cdr(W),
+                                {leaseh2stream, Origin, h2slot_id(Slot)}
+                            ),
+                            h2_wake_waiters(St1, Origin, O1, Now);
+                        false -> h2_wake_waiters(St, Origin, originst_with_h2_waiters(O, al_cdr(Ws)), Now)
+                    end;
+                    false -> case ((originst_h2_connecting(O) =:= 0) andalso (LiveCnt < MaxC)) of
+                        true -> case al_truthy(safe_send(al_car(W), {checkouth2connect, al_cdr(W), originst_ticket(O)})) of
+                            true ->
+                                O1_1 = originst_with_h2_connecting(originst_with_h2_waiters(O, al_cdr(Ws)), 1),
+                                track_lease(
+                                    poolst_with_origins(St, al_put(poolst_origins(St), Origin, O1_1)),
+                                    al_car(W),
+                                    al_cdr(W),
+                                    {leaseh2conn, Origin}
+                                );
+                            false -> h2_wake_waiters(St, Origin, originst_with_h2_waiters(O, al_cdr(Ws)), Now)
+                        end;
+                        false -> poolst_with_origins(St, al_put(poolst_origins(St), Origin, O))
+                    end
                 end
             end
     end.
@@ -1284,30 +1320,45 @@ coord_h2_register(St, Origin, Client, Resumed, Ticket, ReplyTo, ConnTok, RegTok,
                     h2_wake_waiters(St0, Origin, O1_1, Now);
                 false ->
                     Sid = poolst_next_h2_id(St0),
-                    Slot = make_h2slot(Sid, Client, 1, Now, nil),
-                    O2 = originst_with_h2_slots(O1_1, al_cons(Slot, originst_h2_slots(O1_1))),
-                    St1 = track_lease(
-                        poolst_with_h2_streams_muxed(
-                            poolst_with_h2_conns_opened(
-                                poolst_with_psk_resumptions(
-                                    poolst_with_connects(
-                                        poolst_with_next_h2_id(St0, al_wrap((Sid + 1))),
-                                        al_wrap((poolst_connects(St0) + 1))
-                                    ),
-                                    case al_truthy(Resumed) of
-                                        true -> al_wrap((poolst_psk_resumptions(St0) + 1));
-                                        false -> poolst_psk_resumptions(St0)
-                                    end
-                                ),
-                                al_wrap((poolst_h2_conns_opened(St0) + 1))
-                            ),
-                            al_wrap((poolst_h2_streams_muxed(St0) + 1))
-                        ),
-                        ReplyTo,
-                        RegTok,
-                        {leaseh2stream, Origin, Sid}
+                    Delivered = case al_truthy(a___acr_rt_pid_alive(ReplyTo)) of
+                        true ->
+                            safe_send(ReplyTo, {checkouth2use, RegTok, Sid, Client, nil});
+                        false -> nil
+                    end,
+                    Slot = make_h2slot(
+                        Sid,
+                        Client,
+                        case al_truthy(Delivered) of
+                            true -> 1;
+                            false -> 0
+                        end,
+                        Now,
+                        nil
                     ),
-                    safe_send(ReplyTo, {checkouth2use, RegTok, Sid, Client, nil}),
+                    O2 = originst_with_h2_slots(O1_1, al_cons(Slot, originst_h2_slots(O1_1))),
+                    StBase = poolst_with_h2_conns_opened(
+                        poolst_with_psk_resumptions(
+                            poolst_with_connects(
+                                poolst_with_next_h2_id(St0, al_wrap((Sid + 1))),
+                                al_wrap((poolst_connects(St0) + 1))
+                            ),
+                            case al_truthy(Resumed) of
+                                true -> al_wrap((poolst_psk_resumptions(St0) + 1));
+                                false -> poolst_psk_resumptions(St0)
+                            end
+                        ),
+                        al_wrap((poolst_h2_conns_opened(St0) + 1))
+                    ),
+                    St1 = case al_truthy(Delivered) of
+                        true ->
+                            track_lease(
+                                poolst_with_h2_streams_muxed(StBase, al_wrap((poolst_h2_streams_muxed(StBase) + 1))),
+                                ReplyTo,
+                                RegTok,
+                                {leaseh2stream, Origin, Sid}
+                            );
+                        false -> StBase
+                    end,
                     h2_wake_waiters(St1, Origin, O2, Now)
             end
     end.
@@ -2186,46 +2237,55 @@ exec_h2(Pool, Origin, TlsP, Host, Auth, Port, Method, Path, Headers, Body, Deadl
                 Tkt1 = al_at(Cr, 2),
                 Tok2 = next_tok(Pool),
                 RMs = ms_left(DeadlineNs),
-                case ((Tok2 < 0) orelse
-                    (not al_truthy(safe_send(Coord, {poolh2register, Origin, Cli_1, Resumed, Tkt1, Me, Tok, Tok2})))) of
+                case (Tok2 < 0) of
                     true -> case (not (Cli_1 =:= nil orelse Cli_1 =:= [])) of
                         true -> close_h2_async(Cli_1);
                         false -> nil
                     end,
+                    safe_send(Coord, {poolh2register, Origin, nil, nil, "", Me, Tok, 0}),
                     nil;
-                    false -> Reg = receive
-                        {checkouth2use, T0_3, Sid_1, C0, Reused_1} when (T0_3 =:= Tok2) -> {checkouth2use, T0_3, Sid_1, C0, Reused_1};
-                        {checkoutdenied, T0_4, R_1} when (T0_4 =:= Tok2) -> {checkoutdenied, T0_4, R_1}
-                    after case (RMs > 0) of
+                    false -> case (not al_truthy(safe_send(Coord, {poolh2register, Origin, Cli_1, Resumed, Tkt1, Me, Tok, Tok2}))) of
+                        true -> case (not (Cli_1 =:= nil orelse Cli_1 =:= [])) of
+                            true -> close_h2_async(Cli_1);
+                            false -> nil
+                        end,
+                        nil;
+                        false -> Reg = receive
+                            {checkouth2use, T0_3, Sid_1, C0, Reused_1} when (T0_3 =:= Tok2) -> {checkouth2use, T0_3, Sid_1, C0, Reused_1};
+                            {checkoutdenied, T0_4, R_1} when (T0_4 =:= Tok2) -> {checkoutdenied, T0_4, R_1}
+                        after case (RMs > 0) of
     true -> RMs;
     false -> 500
 end ->
-                        {checkoutdenied, Tok2, "register timeout"}
-                    end,
-                    case Reg of
-                        {checkouth2use, _, Sid_2, C0_1, Reused_2} -> run_h2_on_slot(
-                            Pool,
-                            Origin,
-                            TlsP,
-                            Host,
-                            Auth,
-                            Port,
-                            Method,
-                            Path,
-                            Headers,
-                            Body,
-                            DeadlineNs,
-                            Cap,
-                            Topts,
-                            Sid_2,
-                            C0_1,
-                            Reused_2,
-                            Resumed,
-                            CanRetry,
-                            Me,
-                            Tok2
-                        );
-                        _ -> nil
+                            safe_send(Coord, {poolwaitcancel, Origin, true, Me, Tok2}),
+                            drain_cancel_h2(Coord, Origin, Me, Tok2),
+                            {checkoutdenied, Tok2, "register timeout"}
+                        end,
+                        case Reg of
+                            {checkouth2use, _, Sid_2, C0_1, Reused_2} -> run_h2_on_slot(
+                                Pool,
+                                Origin,
+                                TlsP,
+                                Host,
+                                Auth,
+                                Port,
+                                Method,
+                                Path,
+                                Headers,
+                                Body,
+                                DeadlineNs,
+                                Cap,
+                                Topts,
+                                Sid_2,
+                                C0_1,
+                                Reused_2,
+                                Resumed,
+                                CanRetry,
+                                Me,
+                                Tok2
+                            );
+                            _ -> nil
+                        end
                     end
                 end;
                 {checkouth2use, _, Sid_3, Cli_2, Reused_3} -> run_h2_on_slot(
@@ -2430,9 +2490,15 @@ pool_dispatch(Pool, Scheme, Origin, Host, Auth, Port, Method, Path, Headers, Bod
         (Port > 0))) of
         true -> nil;
         false -> case (Scheme =:= "http") of
-            true -> exec_h1(Pool, Origin, nil, Host, Port, Method, ReqPath, Headers, Body, DeadlineNs, Cap, Topts);
+            true -> case al_truthy(pool_h1_headers_safe_p(Headers, maps:keys(Headers))) of
+                true -> exec_h1(Pool, Origin, nil, Host, Port, Method, ReqPath, Headers, Body, DeadlineNs, Cap, Topts);
+                false -> nil
+            end;
             false -> case (Scheme =:= "https") of
-                true -> exec_h1(Pool, Origin, true, Host, Port, Method, ReqPath, Headers, Body, DeadlineNs, Cap, Topts);
+                true -> case al_truthy(pool_h1_headers_safe_p(Headers, maps:keys(Headers))) of
+                    true -> exec_h1(Pool, Origin, true, Host, Port, Method, ReqPath, Headers, Body, DeadlineNs, Cap, Topts);
+                    false -> nil
+                end;
                 false -> case (Scheme =:= "h2c") of
                     true -> exec_h2(
                         Pool,
@@ -3068,7 +3134,8 @@ http_pool_request_pinned_ex(Pool, Scheme, D, Port, Method, Path, Headers, Body, 
                 true -> result:err({poolerrinvalid, "ERR_POOL_SCHEME"});
                 false -> case (not (al_truthy(acr_http_parse:http_token_range_p(Method, 0, al_len(Method))) andalso
                     (not (Method =:= "CONNECT")) andalso
-                    al_truthy(acr_http_parse:wire_atom_p(ReqPath)))) of
+                    al_truthy(acr_http_parse:wire_atom_p(ReqPath)) andalso
+                    al_truthy(pool_h1_headers_safe_p(Headers, maps:keys(Headers))))) of
                     true -> result:err({poolerrinvalid, "ERR_POOL_REQUEST"});
                     false -> case ((Mh < 64) orelse
                         (Mh > 1048576) orelse

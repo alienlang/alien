@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 100 fns, 23 structs | 75 effectful]
+% [Alien pure view (erlang) | 105 fns, 23 structs | 80 effectful]
 % effects: spawn=9
 -module(acr_ws).
 -export([acr_ws_sha1/1, acr_ws_base64_encode/1, acr_ws_accept_key/1, acr_ws_rand_bytes/1, acr_ws_default_opts/0, acr_ws_upgrade/2, acr_ws_connect_opts/4, acr_ws_connect/3, acr_ws_send_text/2, acr_ws_send_binary/2, acr_ws_send_fragment/4, acr_ws_ping/2, acr_ws_recv_timeout/2, acr_ws_recv/1, acr_ws_close/3, acr_ws_serve_opts/3, acr_ws_serve/2, acr_ws_port/1, acr_ws_stop/1, acr_wss_connect_pinned/5, acr_wss_connect_ca/6, acr_wss_serve_opts/5, acr_wss_serve/4]).
@@ -446,6 +446,18 @@ end};
         _ -> nil
     end.
 
+%% Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p):
+%% registration-free local actor liveness check (no monitor allocation per send/recv).
+% local
+% !caps: !actors
+% -spec a___acr_rt_pid_alive(pid()) -> boolean().
+a___acr_rt_pid_alive(P) ->
+    _S = self(),
+    case (P =:= _S) of
+        true -> true;
+        false -> is_pid(P)
+    end.
+
 %% Discard writer acknowledgements left over from an earlier timed-out request (requests are synchronous).
 % local
 % !caps: !actors
@@ -457,18 +469,62 @@ ws_flush_write_acks() ->
         true
     end.
 
-%% Synchronously request writer actor to transmit one frame, returning t on success.
+%% Wait up to rem-ms for writer's acknowledgement, checking liveness on doubling slices so a closed or
+%% crashed writer returns nil promptly instead of stalling for 30 s.
+% local
+% !caps: !actors
+% -spec ws_await_write_ack(pid(), integer(), integer()) -> boolean().
+ws_await_write_ack(Writer, SliceMs, RemMs) ->
+    case (RemMs =< 0) of
+        true -> nil;
+        false ->
+            W = case (RemMs < SliceMs) of
+                true -> RemMs;
+                false -> SliceMs
+            end,
+            St = receive
+                {wswriteack, From, Ok, _} when (From =:= Writer) -> case al_truthy(Ok) of
+                    true -> ok;
+                    false -> fail
+                end
+            after W ->
+                wait
+            end,
+            case (St =:= ok) of
+                true -> true;
+                false -> case (St =:= fail) of
+                    true -> nil;
+                    false -> case al_truthy(a___acr_rt_pid_alive(Writer)) of
+                        true -> ws_await_write_ack(
+                            Writer,
+                            case (SliceMs < 500) of
+                                true -> al_wrap((SliceMs * 2));
+                                false -> 500
+                            end,
+                            al_wrap((RemMs - W))
+                        );
+                        false -> receive
+                            {wswriteack, From_1, Ok_1, _} when (From_1 =:= Writer) -> Ok_1
+                        after 0 ->
+                            nil
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Synchronously request writer actor to transmit one frame, returning t on success (nil immediately if dead).
 % local
 % !caps: !actors
 % -spec writer_send_frame(pid(), integer(), boolean(), string()) -> boolean().
 writer_send_frame(Writer, Opcode, Fin, Payload) ->
     ws_flush_write_acks(),
-    Me = self(),
-    (Writer ! {wswriteframe, Me, Opcode, Fin, Payload}),
-    receive
-        {wswriteack, From, Ok, _} when (From =:= Writer) -> Ok
-    after 30000 ->
-        nil
+    case (not al_truthy(a___acr_rt_pid_alive(Writer))) of
+        true -> nil;
+        false ->
+            Me = self(),
+            (Writer ! {wswriteframe, Me, Opcode, Fin, Payload}),
+            ws_await_write_ack(Writer, 50, 30000)
     end.
 
 %% Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd.
@@ -930,10 +986,10 @@ ws_upgrade_dispatch(Path, Hdrs, BadReq, BadVer, BadHdrs, Ok) ->
 ws_101_wire(Accept) ->
     [cat, "HTTP/1.1 101 Switching Protocols\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Accept: ", Accept, "\r\n\r\n"].
 
-%% The client Upgrade request for host:port at req-path with key ws-key.
+%% The client Upgrade request for host:port at req-path with key ws-key (bracketing raw IPv6 literals).
 % @macro
 ws_client_req_wire(ReqPath, Host, Port, WsKey) ->
-    [cat, "GET ", ReqPath, " HTTP/1.1\r\n", "Host: ", Host, ":", [str, Port], "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", WsKey, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"].
+    ['let', [['host-hdr#', ['if', ['and', ['fx>', [len, Host], 0], ['fx>=', ['bytes-find-byte', Host, 0, 58], 0], ['not', ['fx=', [byte, Host, 0], 91]]], [cat, "[", Host, "]"], Host]]], [cat, "GET ", ReqPath, " HTTP/1.1\r\n", "Host: ", 'host-hdr#', ":", [str, Port], "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", WsKey, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"]].
 
 %% t when the parsed 101 response hdrs is non-nil, carries no forbidden 1xx body framing headers
 %% (RFC 9112 Section 6.1/6.3), upgrades to websocket, offers neither a subprotocol nor an extension
@@ -1136,27 +1192,93 @@ ws_abandon_reader(Reader) ->
     end,
     ws_flush_read_answers().
 
+%% Wait indefinitely for reader's answer, checking liveness on doubling slices so a closed/dead reader never hangs.
+% local
+% !caps: !actors
+% -spec ws_await_read_inf(pid(), integer()) -> wsmessage() | nil.
+ws_await_read_inf(Reader, SliceMs) ->
+    Got = receive
+        {wsreadans, From, Msg} when (From =:= Reader) -> al_cons(true, Msg)
+    after SliceMs ->
+        [nil]
+    end,
+    case al_truthy(al_car(Got)) of
+        true -> al_cdr(Got);
+        false -> case al_truthy(a___acr_rt_pid_alive(Reader)) of
+            true -> ws_await_read_inf(
+                Reader,
+                case (SliceMs < 500) of
+                    true -> al_wrap((SliceMs * 2));
+                    false -> 1000
+                end
+            );
+            false -> receive
+                {wsreadans, From_1, Msg_1} when (From_1 =:= Reader) -> Msg_1
+            after 0 ->
+                nil
+            end
+        end
+    end.
+
+%% Wait up to rem-ms for reader's answer, returning nil promptly if reader exits and abandoning it on deadline miss.
+% local
+% !caps: !actors
+% -spec ws_await_read_bounded(pid(), integer(), integer()) -> wsmessage() | nil.
+ws_await_read_bounded(Reader, SliceMs, RemMs) ->
+    case (RemMs =< 0) of
+        true ->
+            ws_abandon_reader(Reader),
+            nil;
+        false ->
+            W = case (RemMs < SliceMs) of
+                true -> RemMs;
+                false -> SliceMs
+            end,
+            Got = receive
+                {wsreadans, From, Msg} when (From =:= Reader) -> al_cons(true, Msg)
+            after W ->
+                [nil]
+            end,
+            case al_truthy(al_car(Got)) of
+                true -> al_cdr(Got);
+                false -> case (al_wrap((RemMs - W)) =< 0) of
+                    true -> ws_abandon_reader(Reader),
+                    nil;
+                    false -> case al_truthy(a___acr_rt_pid_alive(Reader)) of
+                        true -> ws_await_read_bounded(
+                            Reader,
+                            case (SliceMs < 500) of
+                                true -> al_wrap((SliceMs * 2));
+                                false -> 1000
+                            end,
+                            al_wrap((RemMs - W))
+                        );
+                        false -> receive
+                            {wsreadans, From_1, Msg_1} when (From_1 =:= Reader) -> Msg_1
+                        after 0 ->
+                            nil
+                        end
+                    end
+                end
+            end
+    end.
+
 %% Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
-%% Values < 0 or > 1e12 ms wait indefinitely, 0 polls non-blockingly, and other values return nil on
-%% timeout (killing an unresponsive reader after timeout-ms + 5 s so the connection reads as closed).
+%% Values < 0 or > 1e12 ms wait until a message arrives or the reader exits, 0 polls non-blockingly, and
+%% other values return nil on timeout (killing an unresponsive reader after timeout-ms + 5 s).
 % !caps: !actors
 % -spec acr_ws_recv_timeout(wsconn(), integer()) -> wsmessage() | nil.
 acr_ws_recv_timeout(Conn, TimeoutMs) ->
     Me = self(),
     Reader = wsconn_reader(Conn),
     ws_flush_read_answers(),
-    (Reader ! {wsreadmsg, Me, TimeoutMs}),
-    case ((TimeoutMs < 0) orelse (TimeoutMs > 1000000000000)) of
-        true ->
-            receive
-                {wsreadans, From, Msg} when (From =:= Reader) -> Msg
-            end;
+    case (not al_truthy(a___acr_rt_pid_alive(Reader))) of
+        true -> nil;
         false ->
-            receive
-                {wsreadans, From_1, Msg_1} when (From_1 =:= Reader) -> Msg_1
-            after al_wrap((TimeoutMs + 5000)) ->
-                ws_abandon_reader(Reader),
-                nil
+            (Reader ! {wsreadmsg, Me, TimeoutMs}),
+            case ((TimeoutMs < 0) orelse (TimeoutMs > 1000000000000)) of
+                true -> ws_await_read_inf(Reader, 50);
+                false -> ws_await_read_bounded(Reader, 50, al_wrap((TimeoutMs + 5000)))
             end
     end.
 
@@ -1944,9 +2066,16 @@ wss_rd_close_frame(Writer, Payload) ->
         end
     end.
 
-%% Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
-%% chunk consumed and retiring the in-flight Pong on each writer acknowledgement; on timeout the state is
-%% returned with a nil message.
+%% True when a non-negative WSS deadline has elapsed.
+% local
+% !caps: !io
+% -spec wss_deadline_expired_p(integer()) -> boolean().
+wss_deadline_expired_p(DeadlineNs) ->
+    ((DeadlineNs >= 0) andalso (wss_ms_left(DeadlineNs) =:= 0)).
+
+%% Wait (until the deadline, -1 = forever, 0 ms = non-blocking poll of already-queued pump chunks) for the
+%% pump's next chunk or EOF, returning credit for each chunk consumed and retiring the in-flight Pong on each
+%% writer acknowledgement; on timeout the state is returned with a nil message.
 % local
 % !caps: (!io !actors)
 % -spec wss_rd_wait(wssrd(), boolean(), integer(), pid(), pid() | nil, integer()) -> wssrdout().
@@ -1955,10 +2084,9 @@ wss_rd_wait(St, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs) ->
         true -> -1;
         false -> wss_ms_left(DeadlineNs)
     end,
-    case (Ms =:= 0) of
-        true -> make_wssrdout(St, nil);
-        false -> case (Ms < 0) of
-            true -> receive
+    case (Ms < 0) of
+        true ->
+            receive
                 {wsreaderpumpdata, Chunk} -> case (Pump =:= nil orelse Pump =:= []) of
                     true -> nil;
                     false -> (Pump ! {wsspumpcredit, 1})
@@ -1967,7 +2095,8 @@ wss_rd_wait(St, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs) ->
                 {wsreaderpumpeof} -> wss_rd_next(wss_rd_set_eof(St), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs);
                 {wswriteack, _, _, _} -> wss_rd_wait(wss_rd_pong_acked(St, Writer), IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs)
             end;
-            false -> receive
+        false ->
+            receive
                 {wsreaderpumpdata, Chunk_1} -> case (Pump =:= nil orelse Pump =:= []) of
                     true -> nil;
                     false -> (Pump ! {wsspumpcredit, 1})
@@ -1978,7 +2107,6 @@ wss_rd_wait(St, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs) ->
             after Ms ->
                 make_wssrdout(St, nil)
             end
-        end
     end.
 
 %% Apply one parsed frame: answer Pings through the one-Pong window, deliver Pongs outside fragmentation,
@@ -1995,19 +2123,20 @@ wss_rd_frame(St, Fin, Opcode, Payload, Used, IsClient, MaxFrameBytes, Writer, Pu
     Off1 = al_wrap((wssrd_off(St) + Used)),
     Plen = al_len(Payload),
     case (Opcode =:= 9) of
-        true -> wss_rd_next(
-            wss_rd_queue_pong(wss_rd_with(St, Buf, Off1, 2, FragOp, FragLen, Parts, Fcount), Writer, Payload),
-            IsClient,
-            MaxFrameBytes,
-            Writer,
-            Pump,
-            DeadlineNs
-        );
+        true -> St1 = wss_rd_queue_pong(wss_rd_with(St, Buf, Off1, 2, FragOp, FragLen, Parts, Fcount), Writer, Payload),
+        case al_truthy(wss_deadline_expired_p(DeadlineNs)) of
+            true -> make_wssrdout(St1, nil);
+            false -> wss_rd_next(St1, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs)
+        end;
         false -> case (Opcode =:= 10) of
-            true -> St1 = wss_rd_with(St, Buf, Off1, 2, FragOp, FragLen, Parts, Fcount),
+            true -> St1_1 = wss_rd_with(St, Buf, Off1, 2, FragOp, FragLen, Parts, Fcount),
             case (FragOp > 0) of
-                true -> wss_rd_next(St1, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs);
-                false -> make_wssrdout(St1, make_wsmessage(pong, Payload, 0))
+                true ->
+                    case al_truthy(wss_deadline_expired_p(DeadlineNs)) of
+                        true -> make_wssrdout(St1_1, nil);
+                        false -> wss_rd_next(St1_1, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs)
+                    end;
+                false -> make_wssrdout(St1_1, make_wsmessage(pong, Payload, 0))
             end;
             false -> case (Opcode =:= 8) of
                 true -> wss_rd_close_frame(Writer, Payload);
@@ -2040,26 +2169,23 @@ wss_rd_frame(St, Fin, Opcode, Payload, Used, IsClient, MaxFrameBytes, Writer, Pu
                                                 )
                                             )
                                     end;
-                                    false -> wss_rd_next(
-                                        wss_rd_with(
-                                            St,
-                                            Buf,
-                                            Off1,
-                                            2,
-                                            FragOp,
-                                            al_wrap((FragLen + Plen)),
-                                            case (Plen =:= 0) of
-                                                true -> Parts;
-                                                false -> al_cons(Payload, Parts)
-                                            end,
-                                            al_wrap((Fcount + 1))
-                                        ),
-                                        IsClient,
-                                        MaxFrameBytes,
-                                        Writer,
-                                        Pump,
-                                        DeadlineNs
-                                    )
+                                    false -> St1_2 = wss_rd_with(
+                                        St,
+                                        Buf,
+                                        Off1,
+                                        2,
+                                        FragOp,
+                                        al_wrap((FragLen + Plen)),
+                                        case (Plen =:= 0) of
+                                            true -> Parts;
+                                            false -> al_cons(Payload, Parts)
+                                        end,
+                                        al_wrap((Fcount + 1))
+                                    ),
+                                    case al_truthy(wss_deadline_expired_p(DeadlineNs)) of
+                                        true -> make_wssrdout(St1_2, nil);
+                                        false -> wss_rd_next(St1_2, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs)
+                                    end
                                 end
                             end
                         end
@@ -2082,26 +2208,23 @@ wss_rd_frame(St, Fin, Opcode, Payload, Used, IsClient, MaxFrameBytes, Writer, Pu
                                         )
                                     )
                             end;
-                            false -> wss_rd_next(
-                                wss_rd_with(
-                                    St,
-                                    Buf,
-                                    Off1,
-                                    2,
-                                    Opcode,
-                                    Plen,
-                                    case (Plen =:= 0) of
-                                        true -> nil;
-                                        false -> [Payload]
-                                    end,
-                                    1
-                                ),
-                                IsClient,
-                                MaxFrameBytes,
-                                Writer,
-                                Pump,
-                                DeadlineNs
-                            )
+                            false -> St1_3 = wss_rd_with(
+                                St,
+                                Buf,
+                                Off1,
+                                2,
+                                Opcode,
+                                Plen,
+                                case (Plen =:= 0) of
+                                    true -> nil;
+                                    false -> [Payload]
+                                end,
+                                1
+                            ),
+                            case al_truthy(wss_deadline_expired_p(DeadlineNs)) of
+                                true -> make_wssrdout(St1_3, nil);
+                                false -> wss_rd_next(St1_3, IsClient, MaxFrameBytes, Writer, Pump, DeadlineNs)
+                            end
                         end
                     end
                 end

@@ -5748,19 +5748,6 @@ function xaAirRtW1dSimdPart07(): unknown {
           [sym("if"), [sym("=="), sym("pa"), sym("pb")], [sym("ret"), 1n]],
           [
             sym("if"),
-            [
-              sym("and"),
-              [sym(">="), sym("n"), 64n],
-              [
-                sym("!="),
-                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0n],
-                0n
-              ]
-            ],
-            [sym("tailcall"), "rt_w1x_eq_bytes_avx", sym("pa"), sym("pb"), sym("n")]
-          ],
-          [
-            sym("if"),
             [sym(">="), sym("n"), 16n],
             [
               sym("let"),
@@ -5770,22 +5757,21 @@ function xaAirRtW1dSimdPart07(): unknown {
               ],
               [
                 sym("if"),
-                [sym(">="), sym("n"), 32n],
+                [sym("<="), sym("n"), 32n],
                 [
-                  sym("let"),
-                  [[sym("k"), sym("i64"), [sym("shr"), [sym("-"), sym("n"), 1n], 5n]]],
+                  sym("ret"),
                   [
-                    sym("if"),
+                    sym("select"),
                     [
-                      sym("!="),
+                      sym("=="),
                       [
                         sym("and"),
                         [
                           sym("vmask"),
                           [
                             sym("veq"),
-                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("a"), [sym("-"), sym("n"), 32n]],
-                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("b"), [sym("-"), sym("n"), 32n]]
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("a"), 0n],
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("b"), 0n]
                           ]
                         ],
                         [
@@ -5799,59 +5785,43 @@ function xaAirRtW1dSimdPart07(): unknown {
                       ],
                       65535n
                     ],
-                    [sym("ret"), 0n]
-                  ],
-                  [
-                    sym("while"),
-                    [sym(">"), sym("k"), 0n],
-                    [
-                      sym("if"),
-                      [
-                        sym("!="),
-                        [
-                          sym("and"),
-                          [
-                            sym("vmask"),
-                            [
-                              sym("veq"),
-                              [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("a"), 0n],
-                              [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("b"), 0n]
-                            ]
-                          ],
-                          [
-                            sym("vmask"),
-                            [
-                              sym("veq"),
-                              [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("a"), 16n],
-                              [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("b"), 16n]
-                            ]
-                          ]
-                        ],
-                        65535n
-                      ],
-                      [sym("ret"), 0n]
-                    ],
-                    [sym("set!"), sym("a"), [sym("ptr+"), sym("a"), 32n]],
-                    [sym("set!"), sym("b"), [sym("ptr+"), sym("b"), 32n]],
-                    [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
-                  ],
-                  [sym("ret"), 1n]
+                    1n,
+                    0n
+                  ]
                 ]
               ],
               [
-                sym("ret"),
+                sym("if"),
                 [
-                  sym("select"),
+                  sym("and"),
+                  [sym(">="), sym("n"), 64n],
                   [
-                    sym("=="),
+                    sym("!="),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0n],
+                    0n
+                  ]
+                ],
+                [sym("tailcall"), "rt_w1x_eq_bytes_avx", sym("pa"), sym("pb"), sym("n")]
+              ],
+              [
+                sym("let"),
+                [
+                  [sym("a0"), sym("ptr"), sym("a")],
+                  [sym("b0"), sym("ptr"), sym("b")],
+                  [sym("k"), sym("i64"), [sym("shr"), [sym("-"), sym("n"), 1n], 5n]]
+                ],
+                [
+                  sym("if"),
+                  [
+                    sym("!="),
                     [
                       sym("and"),
                       [
                         sym("vmask"),
                         [
                           sym("veq"),
-                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("a"), 0n],
-                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("b"), 0n]
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("a"), [sym("-"), sym("n"), 32n]],
+                          [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("b"), [sym("-"), sym("n"), 32n]]
                         ]
                       ],
                       [
@@ -5865,9 +5835,43 @@ function xaAirRtW1dSimdPart07(): unknown {
                     ],
                     65535n
                   ],
-                  1n,
-                  0n
-                ]
+                  [sym("ret"), 0n]
+                ],
+                [
+                  sym("while"),
+                  [sym(">"), sym("k"), 0n],
+                  [
+                    sym("if"),
+                    [
+                      sym("!="),
+                      [
+                        sym("and"),
+                        [
+                          sym("vmask"),
+                          [
+                            sym("veq"),
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("a"), 0n],
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("b"), 0n]
+                          ]
+                        ],
+                        [
+                          sym("vmask"),
+                          [
+                            sym("veq"),
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("a"), 16n],
+                            [sym("vload"), [sym("vec"), sym("i8"), 16n], sym("b"), 16n]
+                          ]
+                        ]
+                      ],
+                      65535n
+                    ],
+                    [sym("ret"), 0n]
+                  ],
+                  [sym("set!"), sym("a"), [sym("ptr+"), sym("a"), 32n]],
+                  [sym("set!"), sym("b"), [sym("ptr+"), sym("b"), 32n]],
+                  [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
+                ],
+                [sym("ret"), 1n]
               ]
             ]
           ],
