@@ -1440,6 +1440,146 @@ theorem gp14_bloom_reduced_pct_bounds (r : Int) (h0 : -100 ≤ r) (h1 : r ≤ 10
   rw [wrap_id r (by omega) (by omega), wrap_id 1 (by decide) (by decide)]
   split <;> omega
 
+-- ===========================================================================
+-- G-P15: Studio Timeline Scrubber, Telemetry & GIF Guards (lib/game/studio_replay_guard.aln)
+-- ===========================================================================
+
+theorem gp15_snap_ring_cap_ok_iff (n : Int) (h0 : -1000 ≤ n) (h1 : n ≤ 1000) :
+    game_studio_replay_guard_g15_snap_ring_cap_ok_typed n = 1 ↔ (1 ≤ n ∧ n ≤ 30) := by
+  unfold game_studio_replay_guard_g15_snap_ring_cap_ok_typed
+  rw [wrap_id n (by omega) (by omega), wrap_id 1 (by decide) (by decide), wrap_id 30 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp15_scrub_idx_clamp_bounds (idx n : Int)
+    (hi0 : -10000 ≤ idx) (hi1 : idx ≤ 10000) (hn0 : 1 ≤ n) (hn1 : n ≤ 1000) :
+    0 ≤ game_studio_replay_guard_g15_scrub_idx_clamp_typed idx n ∧
+    game_studio_replay_guard_g15_scrub_idx_clamp_typed idx n < n := by
+  unfold game_studio_replay_guard_g15_scrub_idx_clamp_typed
+  rw [wrap_id idx (by omega) (by omega), wrap_id n (by omega) (by omega), wrap_id 0 (by decide) (by decide)]
+  have hpos : ¬ (n ≤ 0) := by omega
+  simp only [hpos, ↓reduceDIte]
+  by_cases c1 : idx < 0
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : idx ≥ n
+    · simp only [c2, ↓reduceDIte]
+      rw [sub_id n 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+      omega
+    · simp only [c2, ↓reduceDIte]; omega
+
+theorem gp15_replay_log_cap_ok_iff (n : Int) (h0 : -10000 ≤ n) (h1 : n ≤ 10000) :
+    game_studio_replay_guard_g15_replay_log_cap_ok_typed n = 1 ↔ (0 ≤ n ∧ n ≤ 300) := by
+  unfold game_studio_replay_guard_g15_replay_log_cap_ok_typed
+  rw [wrap_id n (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 300 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp15_tel_slot_valid_iff (slot : Int) (h0 : -1000 ≤ slot) (h1 : slot ≤ 1000) :
+    game_studio_replay_guard_g15_tel_slot_valid_typed slot = 1 ↔ (0 ≤ slot ∧ slot ≤ 7) := by
+  unfold game_studio_replay_guard_g15_tel_slot_valid_typed
+  rw [wrap_id slot (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 7 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp15_snap_stride_ok_iff (s : Int) (h0 : -1000 ≤ s) (h1 : s ≤ 1000) :
+    game_studio_replay_guard_g15_snap_stride_ok_typed s = 1 ↔ (5 ≤ s ∧ s ≤ 60) := by
+  unfold game_studio_replay_guard_g15_snap_stride_ok_typed
+  rw [wrap_id s (by omega) (by omega), wrap_id 5 (by decide) (by decide), wrap_id 60 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp15_gif_size_ok_iff (b : Int) (h0 : -10000000 ≤ b) (h1 : b ≤ 10000000) :
+    game_studio_replay_guard_g15_gif_size_ok_typed b = 1 ↔ (1 ≤ b ∧ b ≤ 1572864) := by
+  unfold game_studio_replay_guard_g15_gif_size_ok_typed
+  rw [wrap_id b (by omega) (by omega), wrap_id 1 (by decide) (by decide), wrap_id 1572864 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp15_alpha_q16_valid_iff (a : Int) (h0 : -100000 ≤ a) (h1 : a ≤ 100000) :
+    game_studio_replay_guard_g15_alpha_q16_valid_typed a = 1 ↔ (0 ≤ a ∧ a ≤ 65535) := by
+  unfold game_studio_replay_guard_g15_alpha_q16_valid_typed
+  rw [wrap_id a (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 65535 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp15_studio_epoch_inc_positive (e : Int) (h0 : 0 ≤ e) (h1 : e < 1000000000) :
+    e < game_studio_replay_guard_g15_studio_epoch_inc_typed e ∧
+    game_studio_replay_guard_g15_studio_epoch_inc_typed e ≤ 1000000000 := by
+  unfold game_studio_replay_guard_g15_studio_epoch_inc_typed
+  rw [wrap_id e (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 1000000000 (by decide) (by decide)]
+  simp only [Bool.or_eq_true, decide_eq_true_eq]
+  have hnot : ¬ (e < 0 ∨ e ≥ 1000000000) := by omega
+  simp only [hnot, ↓reduceDIte]
+  rw [add_id e 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+  omega
+
+-- ===========================================================================
+-- G-P16: Wasm32 b32/tiv32 Hoist & Differential Oracle Guards (lib/game/wasm_iv32_guard.aln)
+-- ===========================================================================
+
+theorem gp16_b32_slot_limit_bounds (k : Int) (h0 : -1000 ≤ k) (h1 : k ≤ 1000) :
+    0 ≤ game_wasm_iv32_guard_g16_b32_slot_limit_typed k ∧
+    game_wasm_iv32_guard_g16_b32_slot_limit_typed k ≤ 2 := by
+  unfold game_wasm_iv32_guard_g16_b32_slot_limit_typed
+  rw [wrap_id k (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 2 (by decide) (by decide)]
+  by_cases c1 : k < 0
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : k > 2
+    · simp only [c2, ↓reduceDIte]; omega
+    · simp only [c2, ↓reduceDIte]; omega
+
+theorem gp16_iv32_byte_offset_safe_no_i32_overflow (idx : Int) (h0 : 0 ≤ idx) (h1 : idx ≤ 268435455) :
+    0 ≤ game_wasm_iv32_guard_g16_iv32_byte_offset_safe_typed idx ∧
+    game_wasm_iv32_guard_g16_iv32_byte_offset_safe_typed idx ≤ 2147483640 := by
+  unfold game_wasm_iv32_guard_g16_iv32_byte_offset_safe_typed
+  rw [wrap_id idx (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 268435455 (by decide) (by decide)]
+  simp only [Bool.or_eq_true, decide_eq_true_eq]
+  have hnot : ¬ (idx < 0 ∨ idx > 268435455) := by omega
+  simp only [hnot, ↓reduceDIte]
+  rw [mul_id idx 8 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+  omega
+
+theorem gp16_stride_pow2_ok_bounds (s : Int) (h0 : -100 ≤ s) (h1 : s ≤ 100) :
+    game_wasm_iv32_guard_g16_stride_pow2_ok_typed s = 1 → (1 ≤ s ∧ s ≤ 8) := by
+  unfold game_wasm_iv32_guard_g16_stride_pow2_ok_typed
+  rw [wrap_id s (by omega) (by omega), wrap_id 1 (by decide) (by decide),
+      wrap_id 2 (by decide) (by decide), wrap_id 4 (by decide) (by decide), wrap_id 8 (by decide) (by decide)]
+  simp only [Bool.or_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp16_moff_inline_ok_iff (k : Int) (h0 : -100000 ≤ k) (h1 : k ≤ 100000) :
+    game_wasm_iv32_guard_g16_moff_inline_ok_typed k = 1 ↔ (0 ≤ k ∧ k ≤ 4096) := by
+  unfold game_wasm_iv32_guard_g16_moff_inline_ok_typed
+  rw [wrap_id k (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 4096 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp16_tlim8_guard_page_bounds (addr : Int) (h0 : 4096 ≤ addr) (h1 : addr ≤ 1073741824) :
+    0 ≤ game_wasm_iv32_guard_g16_tlim8_guard_page_typed addr ∧
+    game_wasm_iv32_guard_g16_tlim8_guard_page_typed addr ≤ 1073737728 := by
+  unfold game_wasm_iv32_guard_g16_tlim8_guard_page_typed
+  rw [wrap_id addr (by omega) (by omega), wrap_id 4096 (by decide) (by decide), wrap_id 1073741824 (by decide) (by decide)]
+  simp only [Bool.or_eq_true, decide_eq_true_eq]
+  have hnot : ¬ (addr < 4096 ∨ addr > 1073741824) := by omega
+  simp only [hnot, ↓reduceDIte]
+  rw [sub_id addr 4096 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+  omega
+
+theorem gp16_diff_cases_valid_iff (n : Int) (h0 : -100000 ≤ n) (h1 : n ≤ 100000) :
+    game_wasm_iv32_guard_g16_diff_cases_valid_typed n = 1 ↔ (1000 ≤ n ∧ n ≤ 20000) := by
+  unfold game_wasm_iv32_guard_g16_diff_cases_valid_typed
+  rw [wrap_id n (by omega) (by omega), wrap_id 1000 (by decide) (by decide), wrap_id 20000 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp16_diff_ulp_zero_iff (m : Int) (h0 : -1000 ≤ m) (h1 : m ≤ 1000) :
+    game_wasm_iv32_guard_g16_diff_ulp_zero_typed m = 1 ↔ m = 0 := by
+  unfold game_wasm_iv32_guard_g16_diff_ulp_zero_typed
+  rw [wrap_id m (by omega) (by omega), wrap_id 0 (by decide) (by decide)]
+  split <;> omega
+
 end GameProofs
 
 -- ===========================================================================
@@ -1550,3 +1690,18 @@ end GameProofs
 #print axioms GameProofs.gp14_remote_session_match_iff
 #print axioms GameProofs.gp14_pwa_icon_size_valid_bounds
 #print axioms GameProofs.gp14_bloom_reduced_pct_bounds
+#print axioms GameProofs.gp15_snap_ring_cap_ok_iff
+#print axioms GameProofs.gp15_scrub_idx_clamp_bounds
+#print axioms GameProofs.gp15_replay_log_cap_ok_iff
+#print axioms GameProofs.gp15_tel_slot_valid_iff
+#print axioms GameProofs.gp15_snap_stride_ok_iff
+#print axioms GameProofs.gp15_gif_size_ok_iff
+#print axioms GameProofs.gp15_alpha_q16_valid_iff
+#print axioms GameProofs.gp15_studio_epoch_inc_positive
+#print axioms GameProofs.gp16_b32_slot_limit_bounds
+#print axioms GameProofs.gp16_iv32_byte_offset_safe_no_i32_overflow
+#print axioms GameProofs.gp16_stride_pow2_ok_bounds
+#print axioms GameProofs.gp16_moff_inline_ok_iff
+#print axioms GameProofs.gp16_tlim8_guard_page_bounds
+#print axioms GameProofs.gp16_diff_cases_valid_iff
+#print axioms GameProofs.gp16_diff_ulp_zero_iff

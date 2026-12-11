@@ -20,6 +20,7 @@
 (import plasma_rift :as pr)
 (import hyperion_3d :as h3)
 (import aether_drift_3d :as ad)
+(import void_sentinel_3d :as vs)
 
 (def- clamp255 ((v i64)) -> i64
   (if (fx< v 0) 0 (if (fx> v 255) 255 v)))
@@ -350,6 +351,12 @@
       (if (fx< (car res) 0) (error "ad-step rejected agov")
         (step-ad-n (cdr res) (fx- n 1) (fx+ tick 1) agov)))))
 
+(def- step-vs-n ((st vs/VoidSentinelState) (n i64) (tick i64) (agov str)) -> vs/VoidSentinelState
+  (if (fx<= n 0) st
+    (let* ((in (mk-agin (if (fx< (fxmod tick 48) 24) 8 4) (if (fx= (fxmod tick 12) 0) 16 0) 180.0 500.0))
+           (ns (vs/vs-step st in agov 16667)))
+      (step-vs-n ns (fx- n 1) (fx+ tick 1) agov))))
+
 ;; Overlay a live code-reload drawer + flash pulse directly over a viewport rectangle
 ;; phase: 0=baseline(GEN 0), 1=editing .aln, 2=COMMIT FLASH(RELOAD!), 3=applied badge, 4=GEN 1 LIVE
 (def- draw-reload-overlay ((buf !u8-vec) (cw i64) (ch i64) (px0 i64) (py0 i64) (pw i64) (ph i64)
@@ -528,6 +535,16 @@
                  "  (SET-PARAM 0 1.85) TURBO)")))
       (build-solo-ad nsa ova (fx+ i 1) n (fx+ tick 4) (cons im acc-im) (cons (delay-for-frame i) acc-d)))))
 
+(def- build-solo-vs ((sv vs/VoidSentinelState) (ovv str) (i i64) (n i64) (tick i64)
+                     (acc-im (list img/Image)) (acc-d (list i64))) -> (pair (list img/Image) (list i64))
+  (if (fx>= i n) (cons (reverse acc-im) (reverse acc-d))
+    (let* ((ph (phase-for-frame i))
+           (nsv (step-vs-n sv 4 tick (if (fx>= ph 2) ovv "")))
+           (im (render-solo-frame (vs/vs-render nsv 0) "VOID SENTINEL 3D  Z-BUF" 244 114 182 ph
+                 "(SET-PARAM 0 (PULSE .05 1 2))"
+                 "(SET-PARAM 1 2.6) BOSS RAGE")))
+      (build-solo-vs nsv ovv (fx+ i 1) n (fx+ tick 4) (cons im acc-im) (cons (delay-for-frame i) acc-d)))))
+
 (def- emit-or-check ((out-path str) (fd (pair (list img/Image) (list i64))) (label str) (chk bool)) -> i64 (!io !fs !fs-ro)
   (match (gife/encode (car fd) (cdr fd) 0 nil (ic/codec-default-limits))
     ((r/Err e) (progn (print (cat "[FAIL] " label ": " e "\n")) 1))
@@ -555,14 +572,19 @@
          (ova (compile-audit-eval-agmp
                 "(begin (set-param 0 1.85) (set-param 2 1.75) (when (>= (tel tick) 0.0) (set-param 3 1.45)))"
                 (ad/ad-param-contract) 1))
+         (ovv (compile-audit-eval-agmp
+                "(begin (set-param 0 (pulse 0.05 1.0 2.4)) (set-param 1 2.6) (when (>= (tel tick) 0.0) (set-param 4 3.0)))"
+                (vs/vs-param-contract) 1))
          (s2 (step-pr-n (pr/pr-init 20261210 360 640) 24 0 ""))
          (s3 (step-h3-n (h3/h3-init 20263000 360 640) 20 0 ""))
          (sa (step-ad-n (ad/ad-init 20268000 360 640) 20 0 ""))
+         (sv (step-vs-n (vs/vs-init 20269001 360 640) 24 0 ""))
          (rc0 (emit-or-check "docs/assets/alien-games-showcase.gif" (build-dual s2 s3 ov2 ov3 0 32 24 nil nil) "showcase-dual" chk))
          (rc1 (emit-or-check "docs/assets/alien-games-2d-plasma-rift.gif" (build-solo-2d s2 ov2 0 30 24 nil nil) "showcase-2d" chk))
          (rc2 (emit-or-check "docs/assets/alien-games-3d-hyperion.gif" (build-solo-3d s3 ov3 0 30 20 nil nil) "showcase-3d" chk))
-         (rc3 (emit-or-check "docs/assets/alien-games-3d-aether-drift.gif" (build-solo-ad sa ova 0 30 20 nil nil) "showcase-aether-3d" chk)))
-    (if (and (fx= rc0 0) (fx= rc1 0) (fx= rc2 0) (fx= rc3 0)) 0 1)))
+         (rc3 (emit-or-check "docs/assets/alien-games-3d-aether-drift.gif" (build-solo-ad sa ova 0 30 20 nil nil) "showcase-aether-3d" chk))
+         (rc4 (emit-or-check "docs/assets/alien-games-3d-void-sentinel.gif" (build-solo-vs sv ovv 0 30 24 nil nil) "showcase-void-sentinel-3d" chk)))
+    (if (and (fx= rc0 0) (fx= rc1 0) (fx= rc2 0) (fx= rc3 0) (fx= rc4 0)) 0 1)))
 
 (def main-gen () -> i64 (!io !fs !fs-ro) (run-all nil))
 (def main-check () -> i64 (!io !fs !fs-ro) (run-all t))
