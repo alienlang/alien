@@ -3,7 +3,7 @@ export { AM };
 const Q4MIN = AM.AM_Q4_COORD_MIN, Q4MAX = AM.AM_Q4_COORD_MAX;
 const q4 = (v, m = Q4MIN) => v >= m && v <= Q4MAX;
 export const cl = (v, a, b) => Math.max(a, Math.min(b, v));
-const isI32 = (v) => Number.isInteger(v) && v >= -2147483648 && v <= 2147483647;
+const isI32 = (v) => typeof v === "number" && (v | 0) === v, fin = (v) => (v - v === 0 ? Math.round(v) : 0);
 export const viewCount = AM.amProfileViewCount, propIsI32 = AM.amProfilePropI32Admitted, propIsStr = AM.amProfilePropStrAdmitted;
 export const evAdmitted = AM.amProfileEventAdmitted;
 export const effAdmitted = AM.amProfileEffectAdmitted;
@@ -20,10 +20,10 @@ export function capUtf8(s, n = 65535) { const b = utf8(s); if (b.length <= n) re
 export function utf8Decode(b) { try { return TD.decode(b); } catch { return null; } }
 export function trsInvert(w, h, tx, ty, rot, sc, px, py) {
 const r = (rot / 16) * Math.PI / 180, s = sc / 256, c = Math.cos(r), n = Math.sin(r), dx = px - w / 2 - tx / 16, dy = py - h / 2 - ty / 16;
-return [w / 2 + (dx * c + dy * n) / s, h / 2 + (-dx * n + dy * c) / s];
+return s > 0 ? [w / 2 + (dx * c + dy * n) / s, h / 2 + (-dx * n + dy * c) / s] : [w / 2, h / 2];
 }
 export const cssTransform = (tx, ty, rot, sc) => `translate3d(${tx / 16}px, ${ty / 16}px, 0) rotate(${rot / 16}deg) scale(${sc / 256})`;
-export function packVel(vx, vy) { const c = (v) => cl(Math.round(v), -32767, 32767) & 0xffff; return ((c(vx) << 16) | c(vy)) >>> 0; }
+export function packVel(vx, vy) { const c = (v) => cl(fin(v), -32767, 32767) & 0xffff; return ((c(vx) << 16) | c(vy)) >>> 0; }
 export class AmInvalid extends Error { constructor(m, st = -1) { super(m); this.status = st; } }
 const fail = (m, st) => { throw new AmInvalid(m, st); };
 export function reader(b, p = 0) {
@@ -46,20 +46,20 @@ export function encodeEv(r) {
 const s = utf8(r.str ?? ""), w = writer(44 + s.length);
 if (s.length > 65535) fail("str_len");
 w.u8(r.kind); w.u8(0); w.u16(s.length);
-[r.target, r.handler, r.ts | 0].forEach(w.u32);
-w.i64(r.arg0 || 0); w.u32(r.arg1 || 0); w.i32(r.arg2 || 0);
-[r.arg3 || 0, r.arg4 || 0, r.aux || 0].forEach(w.u32);
+[r.target, r.handler, r.ts].forEach(w.u32);
+w.i64(fin(r.arg0)); w.u32(r.arg1); w.i32(r.arg2);
+[r.arg3, r.arg4, r.aux].forEach(w.u32);
 w.bytes(s); return w.b;
 }
-export function encodeEvBatch(flags, viewEpoch, frameSeq, recs) {
-const parts = recs.map(encodeEv), w = writer(parts.reduce((a, p) => a + p.length, 20));
-w.u32(AM.AM_MAGIC_AMEV); w.u16(1); w.u16(flags); [viewEpoch, frameSeq, recs.length].forEach(w.u32); parts.forEach(w.bytes); return w.b;
+export function encodeEvBatch(f, e, q, rs) {
+const ps = rs.map(encodeEv), w = writer(ps.reduce((a, p) => a + p.length, 20));
+w.u32(AM.AM_MAGIC_AMEV); w.u16(1); w.u16(f); [e, q, rs.length].forEach(w.u32); ps.forEach(w.bytes); return w.b;
 }
 const OPS = [, "id kind:8", "id", , "parent child", "id", "parent child index", "parent child index", "id prop:16 val:i",
 "id prop:16 str:s", "id prop:16", "id ev:8 handler", "id x:i y:i w:i h:i",
 "id list total first end itemH:i contentH:l origin:l restore:l scrollGen jump", "id target:l jump", "id target:l jump"];
 const RD = { 8: "u8", 16: "u16", i: "i32", l: "i64", undefined: "u32" };
-export function decodeAmbp(b, profile) {
+export function decodeAmbp(b, p) {
 if (b.length < 20 || b.length > 4194304) fail("sz");
 const r = reader(b); header(r, AM.AM_MAGIC_AMBP);
 const flags = r.u16(), viewEpoch = r.u32(), frameSeq = r.u32(), n = r.u32(), ops = [];
@@ -77,9 +77,9 @@ o.entries.push(e);
 } else if (!L) fail("op");
 else for (const f of L.split(" ")) { const [k, t] = f.split(":"); o[k] = t === "s" ? r.str(r.u16()) : r[RD[t]](); }
 const bad = {
-1: o.kind >= viewCount(profile), 2: 0, 3: 0, 4: !o.parent || !o.child || o.parent === o.child || o.index >= 65536,
-8: !propValid(profile, o.prop, o.val), 9: !propIsStr(profile, o.prop), 10: !propIsI32(profile, o.prop) && !propIsStr(profile, o.prop),
-11: !evBindable(profile, o.ev), 12: !q4(o.x) || !q4(o.y) || !q4(o.w, 0) || !q4(o.h, 0),
+1: o.kind >= viewCount(p), 4: !o.parent || !o.child || o.parent === o.child || o.index >= 65536,
+8: !propValid(p, o.prop, o.val), 9: !propIsStr(p, o.prop), 10: !propIsI32(p, o.prop) && !propIsStr(p, o.prop),
+11: !evBindable(p, o.ev), 12: !q4(o.x) || !q4(o.y) || !q4(o.w, 0) || !q4(o.h, 0),
 13: o.total > 16777216 || o.itemH < 16 || o.itemH > 65536 || o.first > o.end || o.end > o.total || o.end - o.first > 256
 || o.contentH !== o.total * o.itemH || o.origin !== o.first * o.itemH || o.restore < 0 || o.restore > o.contentH || o.scrollGen >= 0xffffff00 || !o.list,
 14: o.target < 0,

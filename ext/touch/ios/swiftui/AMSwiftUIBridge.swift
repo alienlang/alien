@@ -26,6 +26,12 @@ private final class AMSwiftUISeqBox: @unchecked Sendable {
         return !destroyed && seq == latestSeq
     }
 
+    func isAlive() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !destroyed
+    }
+
     func markDestroyed() {
         lock.lock()
         destroyed = true
@@ -51,13 +57,20 @@ private final class AMSwiftUIStrongContainerBox: @unchecked Sendable {
 public final class AMSwiftUIConfigBox: ObservableObject {
     @Published public var config: String
     private var emitHandler: ((Int32, UInt32, Int32, String) -> Void)?
+    private let seqBox: AMSwiftUISeqBox?
     public private(set) var emitEvent: (Int32, UInt32, Int32, String) -> Void = { _, _, _, _ in }
 
-    public init(config: String, emitEvent: @escaping (Int32, UInt32, Int32, String) -> Void) {
+    public convenience init(config: String, emitEvent: @escaping (Int32, UInt32, Int32, String) -> Void) {
+        self.init(config: config, seqBox: nil, emitEvent: emitEvent)
+    }
+
+    fileprivate init(config: String, seqBox: AMSwiftUISeqBox?, emitEvent: @escaping (Int32, UInt32, Int32, String) -> Void) {
         self.config = config
+        self.seqBox = seqBox
         self.emitHandler = emitEvent
         self.emitEvent = { [weak self] code, arg1, arg2, payload in
-            self?.emitHandler?(code, arg1, arg2, payload)
+            guard let self = self, self.seqBox?.isAlive() ?? true else { return }
+            self.emitHandler?(code, arg1, arg2, payload)
         }
     }
 
@@ -88,13 +101,13 @@ public enum AMSwiftUIBridge {
             kind,
             create: { _, initialConfig, parentVC, emitObjC in
                 return MainActor.assumeIsolated {
-                    let box = AMSwiftUIConfigBox(config: initialConfig ?? "") { code, arg1, arg2, payload in
+                    let container = AMSwiftUIHostContainerView(frame: .zero)
+                    container.backgroundColor = .clear
+                    let box = AMSwiftUIConfigBox(config: initialConfig ?? "", seqBox: container.seqBox) { code, arg1, arg2, payload in
                         emitObjC?(code, arg1, arg2, payload)
                     }
                     let hosting = UIHostingController(rootView: content(box))
                     hosting.view.backgroundColor = .clear
-                    let container = AMSwiftUIHostContainerView(frame: .zero)
-                    container.backgroundColor = .clear
                     container.hostingController = hosting
                     container.configBox = box
 
