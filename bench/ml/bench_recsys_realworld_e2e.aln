@@ -1,0 +1,1980 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_recsys_realworld_e2e.aln -- Synthetic Zipfian CTR (DLRM-V2) & Jagged
+;;; Sequential Ranking (HSTU) End-to-End Validation and Benchmark Suite (Stages A, B, C, D).
+;;;
+;;; Stage A: Multi-epoch GPU convergence & warmed-up steady-state wall-time parity vs PyTorch
+;;;          on identical exported synthetic_criteo_zipf115 (discrete Zipf(1.15) sparse +
+;;;          log-skewed dense) and synthetic_movielens_jagged (deduplicated candidate sequential
+;;;          ranking) datasets with bit-identical initial weights and 1 untimed warm-up epoch.
+;;; Stage B: Atomic .safetensors v1 checkpoint save and exact mid-epoch resume parity (f64-le 1e-6).
+;;; Stage C: Calibrated INT8 & INT4 embedding/MLP quantization held-out ROC-AUC & compression check.
+;;; Stage D: Live warmed-up concurrent HTTP serving soak against examples/ml/serve_recsys.aln with
+;;;          offline score-drift parity (f64-le 1e-4) and zero-downtime mid-traffic /v1/reload (v1 -> v2).
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import cli :as cli)
+(import ml.math_pure :as mp)
+(import ml.tensor :as ten)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_optim :as co)
+(import ml.cuda_dlrm_train_fused :as dtf)
+(import ml.recsys :as rec)
+(import ml.recsys_dataloader :as dl)
+(import ml.recsys_metrics :as rm)
+(import ml.recsys_trainer :as tr)
+(import ml.recsys_quant_serve :as rqs)
+(import ml.recsys_serve :as rs)
+(import ml.data :as mdata)
+
+;; ---------------------------------------------------------------------------
+;; Utilities: unwrap, assertions, deterministic PRNG, NDCG@10, percentiles
+;; ---------------------------------------------------------------------------
+
+;; Unwraps (ok . v) or raises an error with context label.
+(def- must ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "realworld_e2e " label ": " (format-sexp r)))))
+
+;; Asserts cond is true or raises an error with label.
+(def- assert-true ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "realworld_e2e ASSERT FAILED: " label))))
+
+
+;; Returns t iff float64 a >= b.
+(def- f64-ge ((a f64) (b f64)) -> bool (not (f64< a b)))
+
+;; Returns t iff float64 a <= b.
+(def- f64-le ((a f64) (b f64)) -> bool (not (f64> a b)))
+
+;; Returns absolute value of a float64.
+(def- abs-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Converts a JSON number (int or float) to f64.
+(def- jnum ((v any)) -> f64
+  (if (f64p v) v (f64 v)))
+
+;; Deterministic 31-bit integer hash for reproducible synthetic real-world datasets.
+(def- hash31 ((x i64) (seed i64)) -> i64
+  (let* ((a (fxand (fx+ (fx* (fx+ x 1) 1103515245) (fx+ (fx* seed 2654435761) 12345)) 2147483647))
+         (b (fxxor a (fxshr a 13))))
+    (fxand (fx* b 1274126177) 2147483647)))
+
+;; Deterministic uniform float in (0, 1) from integer coordinates.
+(def- rand-u01 ((x i64) (seed i64)) -> f64
+  (f64/ (f64 (fx+ 1 (fxmod (hash31 x seed) 1048575))) 1048576.0))
+
+;; Computes unnormalized Zipf harmonic sum sum_{k=1..vocab} k^(-alpha).
+(def- zipf-norm-loop ((k i64) (vocab i64) (alpha f64) (acc f64)) -> f64
+  (if (fx> k vocab) acc
+    (zipf-norm-loop (fx+ k 1) vocab alpha (f64+ acc (f64/ 1.0 (mp/pow (f64 k) alpha))))))
+
+;; Fills normalized discrete Zipf(alpha) CDF table in place.
+(def- zipf-cdf-loop ((v !f64-vec) (i i64) (vocab i64) (alpha f64) (inv-z f64) (cum f64)) -> f64-vec
+  (if (fx>= i vocab)
+    (f64-vec-set v (fx- vocab 1) 1.0)
+    (let* ((w (f64* (f64/ 1.0 (mp/pow (f64 (fx+ i 1)) alpha)) inv-z))
+           (c1 (f64+ cum w)))
+      (zipf-cdf-loop (f64-vec-set v i c1) (fx+ i 1) vocab alpha inv-z c1))))
+
+;; Precomputes a discrete Zipf(alpha) inverse CDF table of length vocab.
+(def- make-zipf-cdf ((vocab i64) (alpha f64)) -> f64-vec
+  (let* ((z (zipf-norm-loop 1 vocab alpha 0.0))
+         ((v0 !f64-vec) (f64-vec-make vocab 0.0)))
+    (zipf-cdf-loop v0 0 vocab alpha (f64/ 1.0 z) 0.0)))
+
+;; Binary search for smallest index i in [lo, hi] with cdf[i] >= u.
+(def- zipf-bsearch ((cdf f64-vec) (u f64) (lo i64) (hi i64)) -> i64
+  (if (fx>= lo hi) lo
+    (let ((mid (fx/ (fx+ lo hi) 2)))
+      (if (f64< (f64-vec-ref cdf mid) u)
+        (zipf-bsearch cdf u (fx+ mid 1) hi)
+        (zipf-bsearch cdf u lo mid)))))
+
+;; Samples a discrete Zipf(1.15) categorical ID in [0, vocab-1] via precomputed inverse CDF.
+(def- sample-zipf-cdf ((cdf f64-vec) (x i64) (seed i64)) -> i64
+  (zipf-bsearch cdf (rand-u01 x seed) 0 (fx- (f64-vec-len cdf) 1)))
+
+;; Converts an f32-vec to an f64-vec of equal length.
+(def- f32v->f64v-loop ((src f32-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) dst (f32v->f64v-loop src (f64-vec-set dst i (f32-vec-ref src i)) (fx+ i 1) n)))
+
+
+;; Converts an f32-vec to a list of f64 values.
+(def- f32v->list-loop ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (f32v->list-loop v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+
+;; Builds an f32 ml.tensor from shape and f32-vec.
+(def- f32v->tensor ((shape (list i64)) (v f32-vec)) -> ten/Tensor
+  (ten/tensor-from-f32-list shape (f32v->list-loop v (fx- (f32-vec-len v) 1) nil)))
+
+;; Converts an f32-vec to a fresh f64-vec.
+(def- f32v->f64v ((src f32-vec)) -> f64-vec
+  (let* ((n (f32-vec-len src))
+         ((d0 !f64-vec) (f64-vec-make n 0.0)))
+    (f32v->f64v-loop src d0 0 n)))
+
+;; Copies a slice of f32-vec [start, start+cnt) into a new f32-vec.
+(def- slice-f32v-loop ((src f32-vec) (dst !f32-vec) (start i64) (i i64) (cnt i64)) -> f32-vec
+  (if (fx>= i cnt) dst
+    (slice-f32v-loop src (f32-vec-set dst i (f32-vec-ref src (fx+ start i))) start (fx+ i 1) cnt)))
+
+;; Returns a sub-vector of length cnt starting at start.
+(def- slice-f32v ((src f32-vec) (start i64) (cnt i64)) -> f32-vec
+  (let (((d0 !f32-vec) (f32-vec-make cnt 0.0)))
+    (slice-f32v-loop src d0 start 0 cnt)))
+
+;; Computes max absolute difference between two f32-vecs.
+(def- max-diff-f32v-loop ((a f32-vec) (b f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let ((d (abs-f64 (f64- (f32-vec-ref a i) (f32-vec-ref b i)))))
+      (max-diff-f32v-loop a b (fx+ i 1) n (if (f64> d acc) d acc)))))
+
+;; Inserts (score . label) into descending-score sorted list (stable ascending-index tie-break).
+(def- insert-desc-pair ((p (pair f64 f64)) (xs (list (pair f64 f64)))) -> (list (pair f64 f64))
+  (cond
+    ((null xs) (list p))
+    ((f64> (car p) (car (car xs))) (cons p xs))
+    (t (cons (car xs) (insert-desc-pair p (cdr xs))))))
+
+;; Computes DCG@k over a descending-sorted list of (score . label) pairs.
+(def- dcg-at-k-loop ((xs (list (pair f64 f64))) (r i64) (k i64) (acc f64)) -> f64
+  (if (or (null xs) (fx>= r k)) acc
+    (let* ((rel (cdr (car xs)))
+           (disc (f64/ (mp/log 2.0) (mp/log (f64 (fx+ r 2))))))
+      (dcg-at-k-loop (cdr xs) (fx+ r 1) k (f64+ acc (f64* rel disc))))))
+
+;; Collects one query's (score . label) pairs sorted descending by score.
+(def- query-pairs-loop ((sc f64-vec) (lb f64-vec) (base i64) (c i64) (nc i64)
+                        (acc (list (pair f64 f64)))) -> (list (pair f64 f64))
+  (if (fx>= c nc) acc
+    (let ((p (cons (f64-vec-ref sc (fx+ base c)) (f64-vec-ref lb (fx+ base c)))))
+      (query-pairs-loop sc lb base (fx+ c 1) nc (insert-desc-pair p acc)))))
+
+;; Collects ideal descending (label . label) pairs for IDCG@k.
+(def- ideal-pairs-loop ((lb f64-vec) (base i64) (c i64) (nc i64)
+                        (acc (list (pair f64 f64)))) -> (list (pair f64 f64))
+  (if (fx>= c nc) acc
+    (let ((y (f64-vec-ref lb (fx+ base c))))
+      (ideal-pairs-loop lb base (fx+ c 1) nc (insert-desc-pair (cons y y) acc)))))
+
+;; Computes mean NDCG@k over n-queries rows of nc candidates each.
+(def- ndcg-at-k-loop ((sc f64-vec) (lb f64-vec) (q i64) (nq i64) (nc i64) (k i64)
+                      (sum f64) (valid i64)) -> f64
+  (if (fx>= q nq)
+    (if (fx> valid 0) (f64/ sum (f64 valid)) 0.0)
+    (let* ((base (fx* q nc))
+           (dcg (dcg-at-k-loop (query-pairs-loop sc lb base 0 nc nil) 0 k 0.0))
+           (idcg (dcg-at-k-loop (ideal-pairs-loop lb base 0 nc nil) 0 k 0.0)))
+      (if (f64> idcg 0.0)
+        (ndcg-at-k-loop sc lb (fx+ q 1) nq nc k (f64+ sum (f64/ dcg idcg)) (fx+ valid 1))
+        (ndcg-at-k-loop sc lb (fx+ q 1) nq nc k sum valid)))))
+
+;; Inserts an f64 into an ascending-sorted list.
+(def- insert-asc-f64 ((v f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list v))
+    ((f64-le v (car xs)) (cons v xs))
+    (t (cons (car xs) (insert-asc-f64 v (cdr xs))))))
+
+;; Sorts a list of f64 values ascending.
+(def- sort-f64-list ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64-list (cdr xs) (insert-asc-f64 (car xs) acc))))
+
+;; Returns the p-th percentile (0.0..1.0) of a non-empty ascending-sorted f64 list.
+(def- pct-of-sorted ((xs (list f64)) (p f64)) -> f64
+  (let* ((n (length xs))
+         (idx (int (f64* p (f64 (fx- n 1)))))
+         (clamped (cond ((fx< idx 0) 0) ((fx>= idx n) (fx- n 1)) (t idx))))
+    (nth clamped xs)))
+
+;; Builds a list of n identical integer values.
+(def- repeat-i64 ((n i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (repeat-i64 (fx- n 1) v (cons v acc))))
+
+;; ---------------------------------------------------------------------------
+;; Synthetic Zipfian CTR Dataset Generator (Criteo-Like Distributions) (Zipfian Sparse + Log-Skewed Dense)
+;; ---------------------------------------------------------------------------
+
+;; Holds one pre-generated CTR dataset split (dense, table-major local indices, global indices, labels).
+(struct CtrSplit
+  (n-samples i64)
+  (batch-size i64)
+  (n-batches i64)
+  (in-dim i64)
+  (nt i64)
+  (vocab i64)
+  (bag-len i64)
+  (dense f32-vec)
+  (local-idx i32-vec)
+  (global-idx i32-vec)
+  (labels f32-vec))
+
+;; Computes true latent weight in [-1, 1] for table t, category id, latent dim k.
+(def- ctr-true-emb ((t-idx i64) (cid i64) (k i64)) -> f64
+  (f64- (f64* 2.0 (rand-u01 (fx+ (fx* (fx+ (fx* t-idx 1024) cid) 17) k) 9901)) 1.0))
+
+;; Fills one sample's 16 log-skewed continuous features in place.
+(def- ctr-fill-dense-sample ((dv !f32-vec) (sid i64) (din i64) (j i64) (seed i64)) -> !f32-vec
+  (if (fx>= j din)
+    dv
+    (let* ((u (rand-u01 (fx+ (fx* sid 37) j) (fx+ seed 11)))
+           (x (f64- (mp/log (f64+ 1.0 (mp/exp (f64- (f64* 3.0 u) 1.5)))) 0.8))
+           ((dv1 !f32-vec) (f32-vec-set dv (fx+ (fx* sid din) j) x)))
+      (ctr-fill-dense-sample dv1 sid din (fx+ j 1) seed))))
+
+;; Computes dense latent summary (z0 . z1) for one sample.
+(def- ctr-dense-latent ((sid i64) (din i64) (j i64) (seed i64) (z0 f64) (z1 f64)) -> (pair f64 f64)
+  (if (fx>= j din)
+    (cons z0 z1)
+    (let* ((u (rand-u01 (fx+ (fx* sid 37) j) (fx+ seed 11)))
+           (x (f64- (mp/log (f64+ 1.0 (mp/exp (f64- (f64* 3.0 u) 1.5)))) 0.8))
+           (w0 (f64- (f64* 2.0 (rand-u01 j 7711)) 1.0))
+           (w1 (f64- (f64* 2.0 (rand-u01 (fx+ j 100) 7723)) 1.0)))
+      (ctr-dense-latent sid din (fx+ j 1) seed (f64+ z0 (f64* w0 x)) (f64+ z1 (f64* w1 x))))))
+
+;; Fills one sample's Zipfian sparse bags into local or global buffer (global-p adds t*vocab).
+(def- ctr-fill-sparse-buf ((buf !i32-vec) (cdf f64-vec) (sid i64) (bi i64) (row i64) (bs i64) (nt i64)
+                           (vocab i64) (bag i64) (t-idx i64) (k i64) (seed i64) (global-p bool)) -> !i32-vec
+  (cond
+    ((fx>= t-idx nt) buf)
+    ((fx>= k bag)
+     (ctr-fill-sparse-buf buf cdf sid bi row bs nt vocab bag (fx+ t-idx 1) 0 seed global-p))
+    (t
+     (let* ((cid (sample-zipf-cdf cdf (fx+ (fx* sid 53) (fx+ (fx* t-idx 7) k)) (fx+ seed 29)))
+            (b-stride (fx* (fx* nt bs) bag))
+            (pos (fx+ (fx* bi b-stride) (fx+ (fx* (fx+ (fx* t-idx bs) row) bag) k)))
+            (val (if global-p (fx+ (fx* t-idx vocab) cid) cid))
+            ((buf1 !i32-vec) (i32-vec-set buf pos val)))
+       (ctr-fill-sparse-buf buf1 cdf sid bi row bs nt vocab bag t-idx (fx+ k 1) seed global-p)))))
+
+;; Computes sparse latent summary (s0 . s1) for one sample.
+(def- ctr-sparse-latent ((cdf f64-vec) (sid i64) (nt i64) (bag i64) (t-idx i64) (k i64)
+                         (seed i64) (s0 f64) (s1 f64)) -> (pair f64 f64)
+  (cond
+    ((fx>= t-idx nt) (cons s0 s1))
+    ((fx>= k bag) (ctr-sparse-latent cdf sid nt bag (fx+ t-idx 1) 0 seed s0 s1))
+    (t
+     (let* ((cid (sample-zipf-cdf cdf (fx+ (fx* sid 53) (fx+ (fx* t-idx 7) k)) (fx+ seed 29)))
+            (e0 (ctr-true-emb t-idx cid 0))
+            (e1 (ctr-true-emb t-idx cid 1)))
+       (ctr-sparse-latent cdf sid nt bag t-idx (fx+ k 1) seed (f64+ s0 e0) (f64+ s1 e1))))))
+
+;; Generates all samples for one synthetic Zipf(1.15) CTR split with non-linear interaction labels.
+(def- ctr-gen-loop ((dv !f32-vec) (li !i32-vec) (gi !i32-vec) (yv !f32-vec) (cdf f64-vec)
+                    (sid i64) (n i64) (bs i64) (din i64) (nt i64) (vocab i64) (bag i64)
+                    (seed i64)) -> CtrSplit
+  (if (fx>= sid n)
+    (make-ctrsplit n bs (fx/ n bs) din nt vocab bag dv li gi yv)
+    (let* ((bi (fx/ sid bs))
+           (row (fxmod sid bs))
+           ((dv1 !f32-vec) (ctr-fill-dense-sample dv sid din 0 seed))
+           (dz (ctr-dense-latent sid din 0 seed 0.0 0.0))
+           (z0 (car dz))
+           (z1 (cdr dz))
+           ((li1 !i32-vec) (ctr-fill-sparse-buf li cdf sid bi row bs nt vocab bag 0 0 seed nil))
+           ((gi1 !i32-vec) (ctr-fill-sparse-buf gi cdf sid bi row bs nt vocab bag 0 0 seed t))
+           (sz (ctr-sparse-latent cdf sid nt bag 0 0 seed 0.0 0.0))
+           (s0 (car sz))
+           (s1 (cdr sz))
+           (logit (f64+ -0.6
+                        (f64+ (f64* 1.4 z0)
+                              (f64+ (f64* 1.2 s0)
+                                    (f64+ (f64* 0.9 (f64* z1 s1))
+                                          (f64* 0.3 (f64* z0 z1)))))))
+           (prob (mp/sigmoid logit))
+           (u-lbl (rand-u01 (fx+ (fx* sid 97) 3) (fx+ seed 503)))
+           (lbl (if (f64< u-lbl prob) 1.0 0.0))
+           ((yv1 !f32-vec) (f32-vec-set yv sid lbl)))
+      (ctr-gen-loop dv1 li1 gi1 yv1 cdf (fx+ sid 1) n bs din nt vocab bag seed))))
+
+;; Builds a deterministic synthetic Zipf(1.15) CtrSplit.
+(def- gen-ctr-split ((n i64) (bs i64) (din i64) (nt i64) (vocab i64) (bag i64) (seed i64)) -> CtrSplit
+  (let* ((cdf (make-zipf-cdf vocab 1.15))
+         ((dv !f32-vec) (f32-vec-make (fx* n din) 0.0))
+         (nnz-all (fx* (fx* n nt) bag))
+         ((li !i32-vec) (i32-vec-make nnz-all 0))
+         ((gi !i32-vec) (i32-vec-make nnz-all 0))
+         ((yv !f32-vec) (f32-vec-make n 0.0)))
+    (ctr-gen-loop dv li gi yv cdf 0 n bs din nt vocab bag seed)))
+
+;; Packs an i32-vec into little-endian bytes for .safetensors export.
+(def- pack-i32v-loop ((v i32-vec) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (pack-i32v-loop v (fx+ i 1) n (cons (bytes-u32 (fxand (i32-vec-ref v i) 4294967295)) acc))))
+
+;; Packs an i32-vec to raw I32 safetensors bytes.
+(def- pack-i32v ((v i32-vec)) -> str
+  (pack-i32v-loop v 0 (i32-vec-len v) nil))
+
+;; Exports train and val CtrSplits to a single .safetensors file for exact PyTorch parity.
+(def- export-ctr-dataset! ((path str) (tr-s CtrSplit) (va-s CtrSplit)
+                           (emb-dim i64) (epochs i64) (lr f64) (tbe-lr f64)
+                           (wd f64) (max-gn f64)) -> bool (!fs !try)
+  (let* ((bs (ctrsplit-batch-size tr-s))
+         (nt (ctrsplit-nt tr-s))
+         (bag (ctrsplit-bag-len tr-s))
+         (din (ctrsplit-in-dim tr-s))
+         (ents (list
+                 (rm/make-stentry "train_dense" "F32" (list (ctrsplit-n-samples tr-s) din)
+                                  (rm/st-pack-f32v (ctrsplit-dense tr-s)))
+                 (rm/make-stentry "train_indices" "I32" (list (ctrsplit-n-batches tr-s) nt bs bag)
+                                  (pack-i32v (ctrsplit-global-idx tr-s)))
+                 (rm/make-stentry "train_labels" "F32" (list (ctrsplit-n-samples tr-s))
+                                  (rm/st-pack-f32v (ctrsplit-labels tr-s)))
+                 (rm/make-stentry "val_dense" "F32" (list (ctrsplit-n-samples va-s) din)
+                                  (rm/st-pack-f32v (ctrsplit-dense va-s)))
+                 (rm/make-stentry "val_indices" "I32" (list (ctrsplit-n-batches va-s) nt bs bag)
+                                  (pack-i32v (ctrsplit-global-idx va-s)))
+                 (rm/make-stentry "val_labels" "F32" (list (ctrsplit-n-samples va-s))
+                                  (rm/st-pack-f32v (ctrsplit-labels va-s)))))
+         (meta (put (put (put (put (put (put (put (put (put (put (make-map)
+                  "num_tables" (str nt))
+                  "vocab_size" (str (ctrsplit-vocab tr-s)))
+                  "bag_len" (str bag))
+                  "emb_dim" (str emb-dim))
+                  "batch_size" (str bs))
+                  "epochs" (str epochs))
+                  "lr" (str lr))
+                  "tbe_lr" (str tbe-lr))
+                  "wd" (str wd))
+                  "max_grad_norm" (str max-gn)))
+         (enc (must "encode ctr dataset" (rm/st-encode ents meta))))
+    (assert-true "write ctr_dataset.safetensors" (sh/write-atomic path enc 384))))
+
+;; Uploads all batches of a CtrSplit to GPU handles, returning list of dl/RecSysBatch.
+(def- upload-ctr-batches-loop! ((sess rt/RtSession) (sp CtrSplit) (off-h i64) (bi i64)
+                                (acc (list dl/RecSysBatch))) -> (list dl/RecSysBatch) (!io !fs !net !try)
+  (if (fx>= bi (ctrsplit-n-batches sp))
+    (reverse acc)
+    (let* ((bs (ctrsplit-batch-size sp))
+           (din (ctrsplit-in-dim sp))
+           (nt (ctrsplit-nt sp))
+           (bag (ctrsplit-bag-len sp))
+           (xv (slice-f32v (ctrsplit-dense sp) (fx* bi (fx* bs din)) (fx* bs din)))
+           (yv (slice-f32v (ctrsplit-labels sp) (fx* bi bs) bs))
+           (b-nnz (fx* (fx* nt bs) bag))
+           (idx-start (fx* bi b-nnz))
+           (iv (let (((v0 !i32-vec) (i32-vec-make b-nnz 0)))
+                 (copy-i32v-slice (ctrsplit-local-idx sp) v0 idx-start 0 b-nnz)))
+           (xh (must "up x" (rt/rt-upload-f32 sess xv)))
+           (ih (must "up idx" (rt/rt-upload-i32 sess iv)))
+           (yh (must "up y" (rt/rt-upload-f32 sess yv)))
+           (batch (dl/make-recsysbatch 'dlrm bi 0 bs 0 nil xh ih off-h 0 yh
+                                       (f32v->f64v yv) din nt (ctrsplit-vocab sp) bag 'f32)))
+      (upload-ctr-batches-loop! sess sp off-h (fx+ bi 1) (cons batch acc)))))
+
+;; Copies a slice of i32-vec [start, start+cnt) into dst.
+(def- copy-i32v-slice ((src i32-vec) (dst !i32-vec) (start i64) (i i64) (cnt i64)) -> i32-vec
+  (if (fx>= i cnt) dst
+    (copy-i32v-slice src (i32-vec-set dst i (i32-vec-ref src (fx+ start i))) start (fx+ i 1) cnt)))
+
+;; Builds constant fixed-bag-length CSR offsets [0, bag, 2*bag, ..., nt*bs*bag].
+(def- make-csr-offs-loop ((v !i32-vec) (i i64) (n i64) (bag i64)) -> i32-vec
+  (if (fx> i n) v (make-csr-offs-loop (i32-vec-set v i (fx* i bag)) (fx+ i 1) n bag)))
+
+;; Frees GPU handles owned by a list of uploaded CtrSplit batches.
+(def- free-ctr-batches! ((sess rt/RtSession) (bs (list dl/RecSysBatch))) -> bool (!io !net !try)
+  (if (null bs) t
+    (let ((b (car bs)))
+      (must "free x" (rt/rt-free sess (dl/recsysbatch-x-h b)))
+      (must "free idx" (rt/rt-free sess (dl/recsysbatch-idx-h b)))
+      (must "free y" (rt/rt-free sess (dl/recsysbatch-y-h b)))
+      (free-ctr-batches! sess (cdr bs)))))
+
+;; Runs one training epoch of RecSysTrainer over pre-uploaded batches, returning (avg-loss . next-tr).
+(def- train-dlrm-batches-loop! ((sess rt/RtSession) (tr0 tr/RecSysTrainer) (bs (list dl/RecSysBatch))
+                                (lsum f64) (cnt i64)) -> (pair f64 tr/RecSysTrainer) (!io !fs !net !try)
+  (if (null bs)
+    (cons (f64/ lsum (f64 cnt)) tr0)
+    (let* ((sr (must "dlrm train step" (tr/recsys-train-step! sess tr0 (car bs) t)))
+           (lv (car sr))
+           (tr1 (cdr sr)))
+      (train-dlrm-batches-loop! sess tr1 (cdr bs) (f64+ lsum lv) (fx+ cnt 1)))))
+
+;; Trains RecSysTrainer for n-epochs over pre-uploaded batches, returning (epoch-losses . final-tr).
+(def- train-dlrm-epochs-loop! ((sess rt/RtSession) (tr0 tr/RecSysTrainer) (bs (list dl/RecSysBatch))
+                               (ep i64) (n-ep i64) (acc (list f64)))
+  -> (pair (list f64) tr/RecSysTrainer) (!io !fs !net !try)
+  (if (fx>= ep n-ep)
+    (cons (reverse acc) tr0)
+    (let ((er (train-dlrm-batches-loop! sess tr0 bs 0.0 0)))
+      (train-dlrm-epochs-loop! sess (cdr er) bs (fx+ ep 1) n-ep (cons (car er) acc)))))
+
+;; Evaluates trained DLRM weights (from checkpoint .safetensors) on a CtrSplit via FP32 CPU ref for exact logits.
+(def- eval-dlrm-ckpt-on-split ((sf rm/StFile) (sp CtrSplit) (bot-dims (list i64)) (top-dims (list i64))
+                               (d i64)) -> (pair rm/MetricsSummary f64-vec)
+  (let* ((nt (ctrsplit-nt sp))
+         (vocab (ctrsplit-vocab sp))
+         (bs (ctrsplit-batch-size sp))
+         (bag (ctrsplit-bag-len sp))
+         (din (ctrsplit-in-dim sp))
+         (tbe-v (must "unpack tbe" (rm/st-unpack-f32v (rm/sttensor-raw (get (rm/stfile-tensors sf) "tbe.tables")))))
+         (cfg (rec/make-dlrmcfg din d (make-table-names 0 nt nil) (repeat-i64 nt vocab nil)
+                                bot-dims top-dims 'sum))
+         (flat (ckpt-sf-to-serve-flat sf nt vocab d din bot-dims top-dims))
+         (params (rec/unflatten-param-tree flat))
+         (n (ctrsplit-n-samples sp))
+         ((logits !f64-vec) (f64-vec-make n 0.0))
+         (logits-done (eval-dlrm-batches-cpu cfg params sp 0 logits))
+         (acc (must "eval metrics" (rm/metrics-acc-update-logits (rm/metrics-acc-init) logits-done
+                                                                 (f32v->f64v (ctrsplit-labels sp))))))
+    (cons (must "summary" (rm/metrics-acc-summary acc)) logits-done)))
+
+;; Builds table names ("t0" "t1" ...).
+(def- make-table-names ((i i64) (nt i64) (acc (list str))) -> (list str)
+  (if (fx>= i nt) (reverse acc) (make-table-names (fx+ i 1) nt (cons (cat "t" (str i)) acc))))
+
+;; Extracts MLP weights from trainer checkpoint into serve-bundle flat map (transposed to [out, in]).
+(def- ckpt-mlp-to-flat-loop ((ts (map str rm/StTensor)) (tr-pfx str) (sv-pfx str) (idx i64)
+                             (prev-dim i64) (dims (list i64)) (flat (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null dims)
+    flat
+    (let* ((cur (car dims))
+           (wv (must "unpack w" (rm/st-unpack-f32v (rm/sttensor-raw (get ts (cat tr-pfx "." (str idx) ".w"))))))
+           (bv (must "unpack b" (rm/st-unpack-f32v (rm/sttensor-raw (get ts (cat tr-pfx "." (str idx) ".b"))))))
+           (t-w (f32v->tensor (list cur prev-dim) wv)))
+      (->> (f32v->tensor (list cur) bv)
+        (put (put flat (cat "dense." sv-pfx "." (str idx) ".w") t-w)
+          (cat "dense." sv-pfx "." (str idx) ".b"))
+        (ckpt-mlp-to-flat-loop ts tr-pfx sv-pfx (fx+ idx 1) cur (cdr dims))))))
+
+;; Splits concatenated tbe.tables [nt*vocab, d] into per-table sparse.t<i> tensors.
+(def- ckpt-sparse-to-flat-loop ((tbe f32-vec) (i i64) (nt i64) (vocab i64) (d i64)
+                                (flat (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (fx>= i nt)
+    flat
+    (let* ((sub-v (slice-f32v tbe (fx* i (fx* vocab d)) (fx* vocab d)))
+           (t-s (f32v->tensor (list vocab d) sub-v)))
+      (ckpt-sparse-to-flat-loop tbe (fx+ i 1) nt vocab d (put flat (cat "sparse.t" (str i)) t-s)))))
+
+;; Converts a RecSysTrainer .safetensors checkpoint into the flat parameter map expected by serve_recsys.
+(def- ckpt-sf-to-serve-flat ((sf rm/StFile) (nt i64) (vocab i64) (d i64) (din i64)
+                             (bot-dims (list i64)) (top-dims (list i64))) -> (map str ten/Tensor)
+  (let* ((ts (rm/stfile-tensors sf))
+         (tbe (must "unpack tbe" (rm/st-unpack-f32v (rm/sttensor-raw (get ts "tbe.tables")))))
+         (idim (rqs/quant-dlrm-inter-dim nt d)))
+    (->> (ckpt-sparse-to-flat-loop tbe 0 nt vocab d (make-map))
+      (ckpt-mlp-to-flat-loop ts "dense_arch" "dense_arch" 0 din bot-dims)
+      (ckpt-mlp-to-flat-loop ts "over_arch" "over_arch" 0 idim top-dims))))
+
+;; Extracts one batch's CSR bags for rec/dlrm-forward-csr from a CtrSplit.
+(def- ctr-batch-bags-loop ((sp CtrSplit) (bi i64) (t-idx i64) (bags (map str rec/CsrBag)))
+  -> (map str rec/CsrBag)
+  (if (fx>= t-idx (ctrsplit-nt sp))
+    bags
+    (let* ((bs (ctrsplit-batch-size sp))
+           (bag (ctrsplit-bag-len sp))
+           (nt (ctrsplit-nt sp))
+           (b-stride (fx* (fx* nt bs) bag))
+           (base (fx+ (fx* bi b-stride) (fx* (fx* t-idx bs) bag)))
+           (ids (extract-i32-list (ctrsplit-local-idx sp) base (fx* bs bag) nil))
+           (lens (repeat-i64 bs bag nil))
+           (cb (rec/csr-bag-from-lengths lens ids nil)))
+      (ctr-batch-bags-loop sp bi (fx+ t-idx 1) (put bags (cat "t" (str t-idx)) cb)))))
+
+;; Extracts cnt integers from an i32-vec starting at base into a list.
+(def- extract-i32-list ((v i32-vec) (base i64) (cnt i64) (acc (list i64))) -> (list i64)
+  (if (fx<= cnt 0) acc
+    (extract-i32-list v base (fx- cnt 1) (cons (i32-vec-ref v (fx+ base (fx- cnt 1))) acc))))
+
+;; Evaluates all batches of CtrSplit via pure rec/dlrm-forward-csr and writes logits into dst.
+(def- eval-dlrm-batches-cpu ((cfg rec/DlrmCfg) (params (map str (map str ten/Tensor)))
+                             (sp CtrSplit) (bi i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= bi (ctrsplit-n-batches sp))
+    dst
+    (let* ((bs (ctrsplit-batch-size sp))
+           (din (ctrsplit-in-dim sp))
+           (xv (slice-f32v (ctrsplit-dense sp) (fx* bi (fx* bs din)) (fx* bs din)))
+           (xt (f32v->tensor (list bs din) xv))
+           (bags (ctr-batch-bags-loop sp bi 0 (make-map)))
+           (zt (rec/dlrm-forward-csr cfg params xt bags nil))
+           (zl (ten/tensor-to-list zt))
+           ((dst1 !f64-vec) (write-list-f64v dst zl (fx* bi bs))))
+      (eval-dlrm-batches-cpu cfg params sp (fx+ bi 1) dst1))))
+
+;; Writes a list of f64 values into dst starting at off.
+(def- write-list-f64v ((dst !f64-vec) (xs (list f64)) (off i64)) -> !f64-vec
+  (if (null xs) dst
+    (write-list-f64v (f64-vec-set dst off (car xs)) (cdr xs) (fx+ off 1))))
+
+;; ---------------------------------------------------------------------------
+;; Synthetic Sequential Ranking (HSTU) Dataset & GPU Trainer
+;; ---------------------------------------------------------------------------
+
+;; Holds one sequential ranking split: padded hist_ids [N, S], seq_lens [N], cand_ids [N, C], labels [N, C].
+(struct HstuSplit
+  (n-users i64)
+  (batch-size i64)
+  (n-batches i64)
+  (seq-len i64)
+  (n-cands i64)
+  (vocab i64)
+  (hist i32-vec)
+  (seq-lens i32-vec)
+  (cand i32-vec)
+  (labels f32-vec))
+
+;; Returns true topic cluster in [0, 7] for item id (deterministic MovieLens genre structure).
+(def- item-topic ((iid i64)) -> i64
+  (fxmod (hash31 iid 4409) 8))
+
+;; Fills one user's item history [0..sl-1] (0-padded after sl) weighted toward user's preferred topics.
+(def- hstu-fill-hist ((hv !i32-vec) (cdf f64-vec) (base i64) (t-pos i64) (s-max i64) (sl i64)
+                     (t0 i64) (t1 i64) (vocab i64) (uid i64) (seed i64)) -> !i32-vec
+  (if (fx>= t-pos s-max)
+    hv
+    (let* ((iid
+             (if (fx>= t-pos sl)
+               0
+               (let* ((raw (sample-zipf-cdf cdf (fx+ (fx* uid 31) t-pos) (fx+ seed 41)))
+                      (u (rand-u01 (fx+ (fx* uid 61) t-pos) (fx+ seed 71)))
+                      (want
+                        (cond
+                          ((f64< u 0.65) t0)
+                          ((f64< u 0.85) t1)
+                          (t (item-topic raw)))))
+                 (pick-item-of-topic raw want vocab))))
+           ((hv1 !i32-vec) (i32-vec-set hv (fx+ base t-pos) iid)))
+      (hstu-fill-hist hv1 cdf base (fx+ t-pos 1) s-max sl t0 t1 vocab uid seed))))
+
+;; Finds an item id near raw whose topic matches want.
+(def- pick-item-of-topic ((raw i64) (want i64) (vocab i64)) -> i64
+  (pick-topic-step raw want vocab 0))
+
+;; Linear probe to find nearest item id matching desired genre topic.
+(def- pick-topic-step ((cur i64) (want i64) (vocab i64) (tries i64)) -> i64
+  (let ((c (fxmod cur vocab)))
+    (if (or (fx= (item-topic c) want) (fx>= tries 32)) c
+      (pick-topic-step (fx+ cur 1) want vocab (fx+ tries 1)))))
+
+;; Returns t iff cid already appears in used candidate list.
+(def- cand-used-p ((used (list i64)) (cid i64)) -> bool
+  (cond
+    ((null used) nil)
+    ((fx= (car used) cid) t)
+    (t (cand-used-p (cdr used) cid))))
+
+;; Linearly probes for an unused candidate ID (preferring want-topic when >= 0).
+(def- pick-unique-cand ((used (list i64)) (cur i64) (want-topic i64)
+                        (vocab i64) (tries i64)) -> i64
+  (let ((cand (fxmod cur vocab)))
+    (cond
+      ((fx>= tries vocab)
+       (if (fx>= want-topic 0) (pick-unique-cand used cur -1 vocab 0) cand))
+      ((and (not (cand-used-p used cand))
+            (or (fx< want-topic 0) (fx= (item-topic cand) want-topic)))
+       cand)
+      (t (pick-unique-cand used (fx+ cur 1) want-topic vocab (fx+ tries 1))))))
+
+;; Generates nc strictly unique candidate IDs for one user as a list in slot order.
+(def- hstu-gen-cand-list ((cdf f64-vec) (c i64) (nc i64) (t0 i64) (vocab i64)
+                          (uid i64) (seed i64) (used (list i64))) -> (list i64)
+  (if (fx>= c nc) (reverse used)
+    (let* ((raw (sample-zipf-cdf cdf (fx+ (fx* uid 47) c) (fx+ seed 101)))
+           (want (if (fx< c 4) t0 -1))
+           (cid (pick-unique-cand used raw want vocab 0)))
+      (hstu-gen-cand-list cdf (fx+ c 1) nc t0 vocab uid seed (cons cid used)))))
+
+;; Writes a user's candidate ID list into cv starting at base.
+(def- hstu-write-cand-ids ((cv !i32-vec) (base i64) (c i64) (cids (list i64))) -> !i32-vec
+  (if (null cids) cv
+    (hstu-write-cand-ids (i32-vec-set cv (fx+ base c) (car cids)) base (fx+ c 1) (cdr cids))))
+
+;; Fills one user's nc candidate relevance labels from the deduplicated candidate ID list.
+(def- hstu-fill-cand-lbls ((cids (list i64)) (yv !f32-vec) (base i64) (c i64) (t0 i64) (last-t i64)
+                           (uid i64) (seed i64)) -> !f32-vec
+  (if (null cids) yv
+    (let* ((cid (car cids))
+           (ct (item-topic cid))
+           (logit (f64+ -1.5
+                        (f64+ (if (fx= ct t0) 3.2 0.0)
+                              (f64+ (if (fx= ct last-t) 2.4 0.0)
+                                    (f64* 0.35 (f64- (f64* 2.0 (rand-u01 cid 8801)) 1.0))))))
+           (p (mp/sigmoid logit))
+           (u (rand-u01 (fx+ (fx* uid 89) c) (fx+ seed 211)))
+           (lbl (if (f64< u p) 1.0 0.0))
+           ((yv1 !f32-vec) (f32-vec-set yv (fx+ base c) lbl)))
+      (hstu-fill-cand-lbls (cdr cids) yv1 base (fx+ c 1) t0 last-t uid seed))))
+
+;; Generates all users for a synthetic jagged sequential ranking HstuSplit.
+(def- hstu-gen-loop ((hv !i32-vec) (slv !i32-vec) (cv !i32-vec) (yv !f32-vec) (cdf f64-vec)
+                     (uid i64) (nu i64) (bs i64) (s-max i64) (nc i64) (vocab i64) (seed i64)) -> HstuSplit
+  (if (fx>= uid nu)
+    (make-hstusplit nu bs (fx/ nu bs) s-max nc vocab hv slv cv yv)
+    (let* ((sl (fx+ 6 (fxmod (hash31 uid (fx+ seed 3)) (fx- s-max 5))))
+           (pref-topic (fxmod (hash31 uid (fx+ seed 17)) 8))
+           (sec-topic (fxmod (fx+ pref-topic 3) 8))
+           ((slv1 !i32-vec) (i32-vec-set slv uid sl))
+           ((hv1 !i32-vec) (hstu-fill-hist hv cdf (fx* uid s-max) 0 s-max sl pref-topic sec-topic vocab uid seed))
+           (last-item (i32-vec-ref hv1 (fx+ (fx* uid s-max) (fx- sl 1))))
+           (last-topic (item-topic last-item))
+           (cids (hstu-gen-cand-list cdf 0 nc pref-topic vocab uid seed nil))
+           ((cv1 !i32-vec) (hstu-write-cand-ids cv (fx* uid nc) 0 cids))
+           ((yv1 !f32-vec) (hstu-fill-cand-lbls cids yv (fx* uid nc) 0 pref-topic last-topic uid seed)))
+      (hstu-gen-loop hv1 slv1 cv1 yv1 cdf (fx+ uid 1) nu bs s-max nc vocab seed))))
+
+;; Creates a deterministic synthetic jagged sequential ranking HstuSplit.
+(def- gen-hstu-split ((nu i64) (bs i64) (s-max i64) (nc i64) (vocab i64) (seed i64)) -> HstuSplit
+  (let* ((cdf (make-zipf-cdf vocab 1.15))
+         ((hv !i32-vec) (i32-vec-make (fx* nu s-max) 0))
+         ((slv !i32-vec) (i32-vec-make nu 0))
+         ((cv !i32-vec) (i32-vec-make (fx* nu nc) 0))
+         ((yv !f32-vec) (f32-vec-make (fx* nu nc) 0.0)))
+    (hstu-gen-loop hv slv cv yv cdf 0 nu bs s-max nc vocab seed)))
+
+;; Exports train and val HstuSplits to .safetensors for exact PyTorch parity.
+(def- export-hstu-dataset! ((path str) (tr-s HstuSplit) (va-s HstuSplit)
+                            (nh i64) (hd i64) (epochs i64) (lr f64) (wd f64)) -> bool (!fs !try)
+  (let* ((ents (list
+                 (rm/make-stentry "train_hist" "I32" (list (hstusplit-n-users tr-s) (hstusplit-seq-len tr-s))
+                                  (pack-i32v (hstusplit-hist tr-s)))
+                 (rm/make-stentry "train_seq_lens" "I32" (list (hstusplit-n-users tr-s))
+                                  (pack-i32v (hstusplit-seq-lens tr-s)))
+                 (rm/make-stentry "train_cand" "I32" (list (hstusplit-n-users tr-s) (hstusplit-n-cands tr-s))
+                                  (pack-i32v (hstusplit-cand tr-s)))
+                 (rm/make-stentry "train_labels" "F32" (list (hstusplit-n-users tr-s) (hstusplit-n-cands tr-s))
+                                  (rm/st-pack-f32v (hstusplit-labels tr-s)))
+                 (rm/make-stentry "val_hist" "I32" (list (hstusplit-n-users va-s) (hstusplit-seq-len va-s))
+                                  (pack-i32v (hstusplit-hist va-s)))
+                 (rm/make-stentry "val_seq_lens" "I32" (list (hstusplit-n-users va-s))
+                                  (pack-i32v (hstusplit-seq-lens va-s)))
+                 (rm/make-stentry "val_cand" "I32" (list (hstusplit-n-users va-s) (hstusplit-n-cands va-s))
+                                  (pack-i32v (hstusplit-cand va-s)))
+                 (rm/make-stentry "val_labels" "F32" (list (hstusplit-n-users va-s) (hstusplit-n-cands va-s))
+                                  (rm/st-pack-f32v (hstusplit-labels va-s)))))
+         (meta (put (put (put (put (put (put (make-map)
+                  "num_heads" (str nh))
+                  "head_dim" (str hd))
+                  "batch_size" (str (hstusplit-batch-size tr-s)))
+                  "epochs" (str epochs))
+                  "lr" (str lr))
+                  "wd" (str wd)))
+         (enc (must "encode hstu dataset" (rm/st-encode ents meta))))
+    (assert-true "write hstu_dataset.safetensors" (sh/write-atomic path enc 384))))
+
+;; ---------------------------------------------------------------------------
+;; GPU HSTU Sequential Ranker (Fused HSTU_ATTN_FWD/BWD + GEMM/BMM + AdamW)
+;; ---------------------------------------------------------------------------
+
+;; Live GPU HSTU sequential ranker parameter & optimizer handles.
+(struct HstuModel
+  (vocab i64)
+  (d i64)
+  (nh i64)
+  (hd i64)
+  (emb i64) (g-emb i64) (m-emb i64) (v-emb i64)
+  (wq i64)  (g-wq i64)  (m-wq i64)  (v-wq i64)
+  (wk i64)  (g-wk i64)  (m-wk i64)  (v-wk i64)
+  (wv i64)  (g-wv i64)  (m-wv i64)  (v-wv i64)
+  (wu i64)  (g-wu i64)  (m-wu i64)  (v-wu i64)
+  (wo i64)  (g-wo i64)  (m-wo i64)  (v-wo i64)
+  (bo i64)  (g-bo i64)  (m-bo i64)  (v-bo i64)
+  (opt-list co/OptimList)
+  (opt-state i64)
+  (k-gfwd i64)
+  (k-gbwd i64)
+  (k-bce i64)
+  (k-add2 i64)
+  (k-split3 i64))
+
+;; PTX 7.0 kernel: out[i] = silu(upre[i]) * attn[i] for i in [0, n).
+(def- ptx-hstu-gate-fwd () -> str
+  (cat ".version 7.0\n.target sm_70\n.address_size 64\n"
+       ".visible .entry hstu_gate_fwd(.param .u64 p_u, .param .u64 p_ul, .param .u64 p_a, .param .u64 p_al,\n"
+       "                              .param .u64 p_o, .param .u64 p_ol, .param .u32 p_n) {\n"
+       "  .reg .pred %p0;\n  .reg .u32 %rtid, %rctaid, %rntid, %idx, %n;\n  .reg .u64 %pu, %pa, %po, %off;\n"
+       "  .reg .f32 %x, %a, %nx, %ex, %den, %sig, %res;\n"
+       "  ld.param.u32 %n, [p_n]; mov.u32 %rtid, %tid.x; mov.u32 %rctaid, %ctaid.x; mov.u32 %rntid, %ntid.x;\n"
+       "  mad.lo.u32 %idx, %rctaid, %rntid, %rtid; setp.ge.u32 %p0, %idx, %n; @%p0 bra DONE;\n"
+       "  ld.param.u64 %pu, [p_u]; ld.param.u64 %pa, [p_a]; ld.param.u64 %po, [p_o];\n"
+       "  mul.wide.u32 %off, %idx, 4; add.u64 %pu, %pu, %off; add.u64 %pa, %pa, %off; add.u64 %po, %po, %off;\n"
+       "  ld.global.f32 %x, [%pu]; ld.global.f32 %a, [%pa];\n"
+       "  mul.f32 %nx, %x, 0fBFB8AA3B; ex2.approx.f32 %ex, %nx; add.f32 %den, %ex, 0f3F800000;\n"
+       "  rcp.approx.f32 %sig, %den; mul.f32 %res, %x, %sig; mul.f32 %res, %res, %a;\n"
+       "  st.global.f32 [%po], %res;\nDONE:\n  ret;\n}\n"))
+
+;; PTX 7.0 kernel: dattn[i] = dh[i]*silu(u[i]), dupre[i] = dh[i]*a[i]*sig(u)*(1 + u*(1-sig(u))).
+(def- ptx-hstu-gate-bwd () -> str
+  (cat ".version 7.0\n.target sm_70\n.address_size 64\n"
+       ".visible .entry hstu_gate_bwd(.param .u64 p_dh, .param .u64 p_dhl, .param .u64 p_u, .param .u64 p_ul,\n"
+       "                              .param .u64 p_a, .param .u64 p_al, .param .u64 p_da, .param .u64 p_dal,\n"
+       "                              .param .u64 p_du, .param .u64 p_dul, .param .u32 p_n) {\n"
+       "  .reg .pred %p0;\n  .reg .u32 %rtid, %rctaid, %rntid, %idx, %n;\n"
+       "  .reg .u64 %pdh, %pu, %pa, %pda, %pdu, %off;\n"
+       "  .reg .f32 %dh, %x, %a, %nx, %ex, %den, %sig, %silu, %oms, %sp, %da, %du;\n"
+       "  ld.param.u32 %n, [p_n]; mov.u32 %rtid, %tid.x; mov.u32 %rctaid, %ctaid.x; mov.u32 %rntid, %ntid.x;\n"
+       "  mad.lo.u32 %idx, %rctaid, %rntid, %rtid; setp.ge.u32 %p0, %idx, %n; @%p0 bra DONE;\n"
+       "  ld.param.u64 %pdh, [p_dh]; ld.param.u64 %pu, [p_u]; ld.param.u64 %pa, [p_a];\n"
+       "  ld.param.u64 %pda, [p_da]; ld.param.u64 %pdu, [p_du];\n"
+       "  mul.wide.u32 %off, %idx, 4;\n"
+       "  add.u64 %pdh, %pdh, %off; add.u64 %pu, %pu, %off; add.u64 %pa, %pa, %off;\n"
+       "  add.u64 %pda, %pda, %off; add.u64 %pdu, %pdu, %off;\n"
+       "  ld.global.f32 %dh, [%pdh]; ld.global.f32 %x, [%pu]; ld.global.f32 %a, [%pa];\n"
+       "  mul.f32 %nx, %x, 0fBFB8AA3B; ex2.approx.f32 %ex, %nx; add.f32 %den, %ex, 0f3F800000;\n"
+       "  rcp.approx.f32 %sig, %den; mul.f32 %silu, %x, %sig;\n"
+       "  mul.f32 %da, %dh, %silu; st.global.f32 [%pda], %da;\n"
+       "  sub.f32 %oms, 0f3F800000, %sig; fma.rn.f32 %sp, %x, %oms, 0f3F800000;\n"
+       "  mul.f32 %sp, %sig, %sp; mul.f32 %du, %dh, %a; mul.f32 %du, %du, %sp;\n"
+       "  st.global.f32 [%pdu], %du;\nDONE:\n  ret;\n}\n"))
+
+;; PTX 7.0 kernel: z[i] = ldot[i] + bo[0]; if bwd!=0, dlog[i]=(sig(z)-y[i])/n and atomicAdd(dbo, dlog[i]).
+(def- ptx-hstu-bce () -> str
+  (cat ".version 7.0\n.target sm_70\n.address_size 64\n"
+       ".visible .entry hstu_bce(.param .u64 p_ld, .param .u64 p_ldl, .param .u64 p_bo, .param .u64 p_bol,\n"
+       "                         .param .u64 p_y, .param .u64 p_yl, .param .u64 p_z, .param .u64 p_zl,\n"
+       "                         .param .u64 p_dl, .param .u64 p_dll, .param .u64 p_db, .param .u64 p_dbl,\n"
+       "                         .param .u32 p_n, .param .u32 p_bwd) {\n"
+       "  .reg .pred %p0, %pb;\n  .reg .u32 %rtid, %rctaid, %rntid, %idx, %n, %bwd;\n"
+       "  .reg .u64 %pld, %pbo, %py, %pz, %pdl, %pdb, %off;\n"
+       "  .reg .f32 %ld, %bo, %z, %y, %nz, %ex, %den, %sig, %nf, %invn, %dl, %old;\n"
+       "  ld.param.u32 %n, [p_n]; ld.param.u32 %bwd, [p_bwd];\n"
+       "  mov.u32 %rtid, %tid.x; mov.u32 %rctaid, %ctaid.x; mov.u32 %rntid, %ntid.x;\n"
+       "  mad.lo.u32 %idx, %rctaid, %rntid, %rtid; setp.ge.u32 %p0, %idx, %n; @%p0 bra DONE;\n"
+       "  ld.param.u64 %pld, [p_ld]; ld.param.u64 %pbo, [p_bo]; ld.param.u64 %pz, [p_z];\n"
+       "  mul.wide.u32 %off, %idx, 4; add.u64 %pld, %pld, %off; add.u64 %pz, %pz, %off;\n"
+       "  ld.global.f32 %ld, [%pld]; ld.global.f32 %bo, [%pbo]; add.f32 %z, %ld, %bo;\n"
+       "  st.global.f32 [%pz], %z;\n"
+       "  setp.eq.u32 %pb, %bwd, 0; @%pb bra DONE;\n"
+       "  ld.param.u64 %py, [p_y]; ld.param.u64 %pdl, [p_dl]; ld.param.u64 %pdb, [p_db];\n"
+       "  add.u64 %py, %py, %off; add.u64 %pdl, %pdl, %off; ld.global.f32 %y, [%py];\n"
+       "  mul.f32 %nz, %z, 0fBFB8AA3B; ex2.approx.f32 %ex, %nz; add.f32 %den, %ex, 0f3F800000;\n"
+       "  rcp.approx.f32 %sig, %den; sub.f32 %dl, %sig, %y;\n"
+       "  cvt.rn.f32.u32 %nf, %n; rcp.approx.f32 %invn, %nf; mul.f32 %dl, %dl, %invn;\n"
+       "  st.global.f32 [%pdl], %dl; atom.global.add.f32 %old, [%pdb], %dl;\n"
+       "DONE:\n  ret;\n}\n"))
+
+;; PTX 7.0 kernel: out[i] = a[i] + b[i].
+(def- ptx-hstu-add2 () -> str
+  (cat ".version 7.0\n.target sm_70\n.address_size 64\n"
+       ".visible .entry hstu_add2(.param .u64 p_a, .param .u64 p_al, .param .u64 p_b, .param .u64 p_bl,\n"
+       "                          .param .u64 p_o, .param .u64 p_ol, .param .u32 p_n) {\n"
+       "  .reg .pred %p0;\n  .reg .u32 %rtid, %rctaid, %rntid, %idx, %n;\n  .reg .u64 %pa, %pb, %po, %off;\n"
+       "  .reg .f32 %a, %b, %o;\n"
+       "  ld.param.u32 %n, [p_n]; mov.u32 %rtid, %tid.x; mov.u32 %rctaid, %ctaid.x; mov.u32 %rntid, %ntid.x;\n"
+       "  mad.lo.u32 %idx, %rctaid, %rntid, %rtid; setp.ge.u32 %p0, %idx, %n; @%p0 bra DONE;\n"
+       "  ld.param.u64 %pa, [p_a]; ld.param.u64 %pb, [p_b]; ld.param.u64 %po, [p_o];\n"
+       "  mul.wide.u32 %off, %idx, 4; add.u64 %pa, %pa, %off; add.u64 %pb, %pb, %off; add.u64 %po, %po, %off;\n"
+       "  ld.global.f32 %a, [%pa]; ld.global.f32 %b, [%pb]; add.f32 %o, %a, %b; st.global.f32 [%po], %o;\n"
+       "DONE:\n  ret;\n}\n"))
+
+;; PTX 7.0 kernel: splits packed [dQ | dK | dV] of 3*n f32s into dq, dk, dv of n f32s each.
+(def- ptx-hstu-split3 () -> str
+  (cat ".version 7.0\n.target sm_70\n.address_size 64\n"
+       ".visible .entry hstu_split3(.param .u64 p_s, .param .u64 p_sl, .param .u64 p_q, .param .u64 p_ql,\n"
+       "                            .param .u64 p_k, .param .u64 p_kl, .param .u64 p_v, .param .u64 p_vl,\n"
+       "                            .param .u32 p_n) {\n"
+       "  .reg .pred %p0;\n  .reg .u32 %rtid, %rctaid, %rntid, %idx, %n;\n"
+       "  .reg .u64 %ps, %pq, %pk, %pv, %off, %strd, %p1, %p2;\n  .reg .f32 %vq, %vk, %vv;\n"
+       "  ld.param.u32 %n, [p_n]; mov.u32 %rtid, %tid.x; mov.u32 %rctaid, %ctaid.x; mov.u32 %rntid, %ntid.x;\n"
+       "  mad.lo.u32 %idx, %rctaid, %rntid, %rtid; setp.ge.u32 %p0, %idx, %n; @%p0 bra DONE;\n"
+       "  ld.param.u64 %ps, [p_s]; ld.param.u64 %pq, [p_q]; ld.param.u64 %pk, [p_k]; ld.param.u64 %pv, [p_v];\n"
+       "  mul.wide.u32 %off, %idx, 4; mul.wide.u32 %strd, %n, 4;\n"
+       "  add.u64 %ps, %ps, %off; add.u64 %p1, %ps, %strd; add.u64 %p2, %p1, %strd;\n"
+       "  add.u64 %pq, %pq, %off; add.u64 %pk, %pk, %off; add.u64 %pv, %pv, %off;\n"
+       "  ld.global.f32 %vq, [%ps]; ld.global.f32 %vk, [%p1]; ld.global.f32 %vv, [%p2];\n"
+       "  st.global.f32 [%pq], %vq; st.global.f32 [%pk], %vk; st.global.f32 [%pv], %vv;\n"
+       "DONE:\n  ret;\n}\n"))
+
+;; Computes ceiling grid size for n elements at 256 threads/block.
+(def- grid256 ((n i64)) -> i64
+  (fx/ (fx+ n 255) 256))
+
+;; Adds two f32 GPU buffers via PTX kernel hstu_add2.
+(def- gpu-add2! ((sess rt/RtSession) (kid i64) (a-h i64) (b-h i64) (n i64)) -> i64 (!io !net !try)
+  (let ((o-h (must "alloc add2" (cg/cg-alloc! sess "f32" n))))
+    (must "launch add2" (rt/rt-kernel-launch sess kid (list (grid256 n)) (list 256) nil
+                                             (list (list 'w 'f32 a-h) (list 'w 'f32 b-h)
+                                                   (list 'w 'f32 o-h) (list 'scalar 'u32 n))))
+    o-h))
+
+;; Deterministic uniform init f32-vec in [-scale, scale].
+(def- init-f32v-loop ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> f32-vec
+  (if (fx>= i n) v
+    (let* ((u (f64- (f64* 2.0 (rand-u01 i seed)) 1.0))
+           ((v1 !f32-vec) (f32-vec-set v i (f64* u scale))))
+      (init-f32v-loop v1 (fx+ i 1) n seed scale))))
+
+;; Allocates one (p g m v) parameter tuple on GPU and returns (p g m v f32-vec).
+(def- alloc-hstu-param! ((sess rt/RtSession) (n i64) (seed i64) (scale f64)) -> (list any) (!io !fs !net !try)
+  (let* ((pv (if (f64= scale 0.0) (f32-vec-make n 0.0)
+               (let (((v0 !f32-vec) (f32-vec-make n 0.0))) (init-f32v-loop v0 0 n seed scale))))
+         (ph (must "up param" (rt/rt-upload-f32 sess pv)))
+         (gh (must "g" (rt/rt-fill sess "f32" n 0.0)))
+         (mh (must "m" (rt/rt-fill sess "f32" n 0.0)))
+         (vh (must "v" (rt/rt-fill sess "f32" n 0.0))))
+    (list ph gh mh vh pv)))
+
+;; Creates an initialized GPU HstuModel and exports init_hstu.safetensors for PyTorch parity.
+(def- create-hstu-model! ((sess rt/RtSession) (vocab i64) (nh i64) (hd i64) (init-path str))
+  -> HstuModel (!io !fs !net !try)
+  (let* ((d (fx* nh hd))
+         (sc (f64/ 1.2 (f64sqrt (f64 d))))
+         (pe (alloc-hstu-param! sess (fx* vocab d) 6101 0.35))
+         (pq (alloc-hstu-param! sess (fx* d d) 6102 sc))
+         (pk (alloc-hstu-param! sess (fx* d d) 6103 sc))
+         (pv (alloc-hstu-param! sess (fx* d d) 6104 sc))
+         (pu (alloc-hstu-param! sess (fx* d d) 6105 sc))
+         (po (alloc-hstu-param! sess (fx* d d) 6106 sc))
+         (pb (alloc-hstu-param! sess 1 6107 0.0))
+         (ents (list
+                 (rm/make-stentry "hstu.emb" "F32" (list vocab d) (rm/st-pack-f32v (at pe 4)))
+                 (rm/make-stentry "hstu.wq" "F32" (list d d) (rm/st-pack-f32v (at pq 4)))
+                 (rm/make-stentry "hstu.wk" "F32" (list d d) (rm/st-pack-f32v (at pk 4)))
+                 (rm/make-stentry "hstu.wv" "F32" (list d d) (rm/st-pack-f32v (at pv 4)))
+                 (rm/make-stentry "hstu.wu" "F32" (list d d) (rm/st-pack-f32v (at pu 4)))
+                 (rm/make-stentry "hstu.w_out" "F32" (list d d) (rm/st-pack-f32v (at po 4)))
+                 (rm/make-stentry "hstu.b_out" "F32" (list 1) (rm/st-pack-f32v (at pb 4)))))
+         (_w (if (fx> (len init-path) 0)
+               (let ((enc (must "encode init hstu" (rm/st-encode ents (make-map)))))
+                 (assert-true "write init_hstu.safetensors" (sh/write-atomic init-path enc 384)))
+               t))
+         (tuples (list (list (at pe 0) (at pe 1) (at pe 2) (at pe 3))
+                       (list (at pq 0) (at pq 1) (at pq 2) (at pq 3))
+                       (list (at pk 0) (at pk 1) (at pk 2) (at pk 3))
+                       (list (at pv 0) (at pv 1) (at pv 2) (at pv 3))
+                       (list (at pu 0) (at pu 1) (at pu 2) (at pu 3))
+                       (list (at po 0) (at po 1) (at po 2) (at po 3))
+                       (list (at pb 0) (at pb 1) (at pb 2) (at pb 3))))
+         (ol (must "hstu optim pack" (co/optim-pack-list! sess "ADAM" tuples nil 0)))
+         (ost (must "hstu optim state" (co/optim-state-new! sess 1.0 2.0 0.5 2000)))
+         (kgf (must "load gfwd" (rt/rt-kernel-load-ptx sess "hstu_gate_fwd" (ptx-hstu-gate-fwd) 256)))
+         (kgb (must "load gbwd" (rt/rt-kernel-load-ptx sess "hstu_gate_bwd" (ptx-hstu-gate-bwd) 256)))
+         (kbc (must "load bce" (rt/rt-kernel-load-ptx sess "hstu_bce" (ptx-hstu-bce) 256)))
+         (kad (must "load add2" (rt/rt-kernel-load-ptx sess "hstu_add2" (ptx-hstu-add2) 256)))
+         (ksp (must "load split3" (rt/rt-kernel-load-ptx sess "hstu_split3" (ptx-hstu-split3) 256))))
+    (make-hstumodel vocab d nh hd
+                    (at pe 0) (at pe 1) (at pe 2) (at pe 3)
+                    (at pq 0) (at pq 1) (at pq 2) (at pq 3)
+                    (at pk 0) (at pk 1) (at pk 2) (at pk 3)
+                    (at pv 0) (at pv 1) (at pv 2) (at pv 3)
+                    (at pu 0) (at pu 1) (at pu 2) (at pu 3)
+                    (at po 0) (at po 1) (at po 2) (at po 3)
+                    (at pb 0) (at pb 1) (at pb 2) (at pb 3)
+                    ol ost kgf kgb kbc kad ksp)))
+
+;; Releases all GPU handles owned by HstuModel.
+(def- free-hstu-model! ((sess rt/RtSession) (m HstuModel)) -> bool (!io !net !try)
+  (must "free ol" (co/optim-list-free! sess (hstumodel-opt-list m)))
+  (let ((hs (list (hstumodel-opt-state m)
+                  (hstumodel-emb m) (hstumodel-g-emb m) (hstumodel-m-emb m) (hstumodel-v-emb m)
+                  (hstumodel-wq m)  (hstumodel-g-wq m)  (hstumodel-m-wq m)  (hstumodel-v-wq m)
+                  (hstumodel-wk m)  (hstumodel-g-wk m)  (hstumodel-m-wk m)  (hstumodel-v-wk m)
+                  (hstumodel-wv m)  (hstumodel-g-wv m)  (hstumodel-m-wv m)  (hstumodel-v-wv m)
+                  (hstumodel-wu m)  (hstumodel-g-wu m)  (hstumodel-m-wu m)  (hstumodel-v-wu m)
+                  (hstumodel-wo m)  (hstumodel-g-wo m)  (hstumodel-m-wo m)  (hstumodel-v-wo m)
+                  (hstumodel-bo m)  (hstumodel-g-bo m)  (hstumodel-m-bo m)  (hstumodel-v-bo m))))
+    (free-h-list! sess hs)))
+
+;; Frees a list of GPU tensor handles.
+(def- free-h-list! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (must "rt-free" (rt/rt-free sess (car hs))) (free-h-list! sess (cdr hs)))))
+
+;; Builds prefix offsets for bs users starting at u0.
+(def- pack-jagged-offs ((slv i32-vec) (u0 i64) (i i64) (bs i64) (pos i64) (offs !i64-vec)) -> i64-vec
+  (if (fx>= i bs)
+    (i64-vec-set offs bs pos)
+    (let ((sl (i32-vec-ref slv (fx+ u0 i))))
+      (pack-jagged-offs slv u0 (fx+ i 1) bs (fx+ pos sl) (i64-vec-set offs i pos)))))
+
+;; Builds last-token indices for bs users starting at u0.
+(def- pack-jagged-lidx ((slv i32-vec) (u0 i64) (i i64) (bs i64) (pos i64) (lidx !i64-vec)) -> i64-vec
+  (if (fx>= i bs)
+    lidx
+    (let ((sl (i32-vec-ref slv (fx+ u0 i))))
+      (pack-jagged-lidx slv u0 (fx+ i 1) bs (fx+ pos sl) (i64-vec-set lidx i (fx- (fx+ pos sl) 1))))))
+
+;; Packs jagged history item IDs for bs users starting at u0.
+(def- pack-jagged-ids ((hv i32-vec) (slv i32-vec) (u0 i64) (i i64) (bs i64) (s-max i64)
+                       (pos i64) (jh !i64-vec)) -> i64-vec
+  (if (fx>= i bs)
+    jh
+    (let* ((sl (i32-vec-ref slv (fx+ u0 i)))
+           ((jh1 !i64-vec) (copy-user-hist hv jh (fx* (fx+ u0 i) s-max) pos 0 sl)))
+      (pack-jagged-ids hv slv u0 (fx+ i 1) bs s-max (fx+ pos sl) jh1))))
+
+;; Packs one HstuSplit batch into jagged GPU buffers: (total-l, offs-h, jhist-h, last-idx-h, cand-h, y-h).
+(def- upload-hstu-batch! ((sess rt/RtSession) (sp HstuSplit) (bi i64)) -> (list any) (!io !fs !net !try)
+  (let* ((bs (hstusplit-batch-size sp))
+         (s-max (hstusplit-seq-len sp))
+         (nc (hstusplit-n-cands sp))
+         (u0 (fx* bi bs))
+         (tot-l (sum-seqlens (hstusplit-seq-lens sp) u0 0 bs 0))
+         ((offs0 !i64-vec) (i64-vec-make (fx+ bs 1) 0))
+         ((jhist0 !i64-vec) (i64-vec-make tot-l 0))
+         ((lidx0 !i64-vec) (i64-vec-make bs 0))
+         (offs-v (pack-jagged-offs (hstusplit-seq-lens sp) u0 0 bs 0 offs0))
+         (jhist-v (pack-jagged-ids (hstusplit-hist sp) (hstusplit-seq-lens sp) u0 0 bs s-max 0 jhist0))
+         (lidx-v (pack-jagged-lidx (hstusplit-seq-lens sp) u0 0 bs 0 lidx0))
+         ((cand0 !i64-vec) (i64-vec-make (fx* bs nc) 0))
+         (cand-v (copy-i32-to-i64v (hstusplit-cand sp) cand0 (fx* u0 nc) 0 (fx* bs nc)))
+         (y-v (slice-f32v (hstusplit-labels sp) (fx* u0 nc) (fx* bs nc)))
+         (oh (must "up offs" (rt/rt-upload-i64 sess offs-v)))
+         (jh (must "up jhist" (rt/rt-upload-i64 sess jhist-v)))
+         (lh (must "up lidx" (rt/rt-upload-i64 sess lidx-v)))
+         (ch (must "up cand" (rt/rt-upload-i64 sess cand-v)))
+         (yh (must "up hy" (rt/rt-upload-f32 sess y-v))))
+    (list tot-l oh jh lh ch yh)))
+
+;; Sums sequence lengths for bs users starting at u0.
+(def- sum-seqlens ((slv i32-vec) (u0 i64) (i i64) (bs i64) (acc i64)) -> i64
+  (if (fx>= i bs) acc (sum-seqlens slv u0 (fx+ i 1) bs (fx+ acc (i32-vec-ref slv (fx+ u0 i))))))
+
+;; Copies one user's sl history items into jh starting at dst-pos.
+(def- copy-user-hist ((hv i32-vec) (jh !i64-vec) (src-base i64) (dst-pos i64) (k i64) (sl i64)) -> !i64-vec
+  (if (fx>= k sl) jh
+    (copy-user-hist hv (i64-vec-set jh (fx+ dst-pos k) (i32-vec-ref hv (fx+ src-base k)))
+                    src-base dst-pos (fx+ k 1) sl)))
+
+;; Copies cnt entries from i32-vec into i64-vec.
+(def- copy-i32-to-i64v ((src i32-vec) (dst !i64-vec) (start i64) (i i64) (cnt i64)) -> i64-vec
+  (if (fx>= i cnt) dst
+    (copy-i32-to-i64v src (i64-vec-set dst i (i32-vec-ref src (fx+ start i))) start (fx+ i 1) cnt)))
+
+;; Uploads all batches of an HstuSplit to GPU.
+(def- upload-hstu-batches-loop! ((sess rt/RtSession) (sp HstuSplit) (bi i64) (acc (list (list any))))
+  -> (list (list any)) (!io !fs !net !try)
+  (if (fx>= bi (hstusplit-n-batches sp)) (reverse acc)
+    (upload-hstu-batches-loop! sess sp (fx+ bi 1) (cons (upload-hstu-batch! sess sp bi) acc))))
+
+;; Frees GPU buffers of uploaded HSTU batches.
+(def- free-hstu-batches! ((sess rt/RtSession) (bs (list (list any)))) -> bool (!io !net !try)
+  (if (null bs) t
+    (let ((b (car bs)))
+      (free-h-list! sess (list (at b 1) (at b 2) (at b 3) (at b 4) (at b 5)))
+      (free-hstu-batches! sess (cdr bs)))))
+
+;; Fills an i64-vec with 0, 1, ..., n-1.
+(def- fill-arange-i64 ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v (fill-arange-i64 (i64-vec-set v i i) (fx+ i 1) n)))
+
+;; CUDA/CPU-portable row gather via EMBEDDING_BAG with unit offsets [0, 1, ..., n-idx].
+(def- gpu-gather! ((sess rt/RtSession) (table-h i64) (idx-h i64) (rows i64) (cols i64) (n-idx i64))
+  -> i64 (!io !fs !net !try)
+  (let* (((v0 !i64-vec) (i64-vec-make (fx+ n-idx 1) 0))
+         (offs-h (must "g-offs" (rt/rt-upload-i64 sess (fill-arange-i64 v0 0 (fx+ n-idx 1))))))
+    (must "emb-bag gather" (rt/rt-embedding-bag sess table-h idx-h offs-h nil rows n-idx cols 0))))
+
+;; CUDA/CPU-portable scatter-add into [rows, cols] via EMBEDDING_BAG_BWD with unit offsets.
+(def- gpu-scatter-add! ((sess rt/RtSession) (rows i64) (cols i64) (idx-h i64) (src-h i64) (n-idx i64))
+  -> i64 (!io !fs !net !try)
+  (let* (((v0 !i64-vec) (i64-vec-make (fx+ n-idx 1) 0))
+         (offs-h (must "s-offs" (rt/rt-upload-i64 sess (fill-arange-i64 v0 0 (fx+ n-idx 1))))))
+    (must "emb-bag scatter" (rt/rt-embedding-bag-bwd sess src-h idx-h offs-h nil rows n-idx cols 0))))
+
+;; Runs one GPU HSTU forward + optional backward + AdamW step inside an epoch (zero leaks).
+;; When train-p is nil, returns f32-vec of [bs * nc] logits; when train-p is t, returns f64 BCE loss.
+(def- hstu-step-gpu! ((sess rt/RtSession) (m HstuModel) (b-info (list any)) (bs i64)
+                      (s-max i64) (nc i64) (lr f64) (wd f64) (train-p bool)) -> any (!io !fs !net !try)
+  (let* ((ep-id (must "ep push" (rt/rt-epoch-push sess)))
+         (tot-l (at b-info 0))
+         (offs-h (at b-info 1))
+         (jhist-h (at b-info 2))
+         (lidx-h (at b-info 3))
+         (cand-h (at b-info 4))
+         (y-h (at b-info 5))
+         (d (hstumodel-d m))
+         (nh (hstumodel-nh m))
+         (hd (hstumodel-hd m))
+         (scale (f64/ 1.0 (f64sqrt (f64 hd))))
+         ;; Forward
+         (x-h (gpu-gather! sess (hstumodel-emb m) jhist-h (hstumodel-vocab m) d tot-l))
+         (q-h (must "q" (rt/rt-gemm sess x-h (hstumodel-wq m) tot-l d d nil nil)))
+         (k-h (must "k" (rt/rt-gemm sess x-h (hstumodel-wk m) tot-l d d nil nil)))
+         (v-h (must "v" (rt/rt-gemm sess x-h (hstumodel-wv m) tot-l d d nil nil)))
+         (upre-h (must "u_pre" (rt/rt-gemm sess x-h (hstumodel-wu m) tot-l d d nil nil)))
+         (attn-h (must "hstu fwd" (rt/rt-hstu-attn-fwd sess q-h k-h v-h offs-h nil bs tot-l nh hd s-max 0 scale 0 t)))
+         (n-tok (fx* tot-l d))
+         (h-h (must "alloc h" (cg/cg-alloc! sess "f32" n-tok)))
+         (_gf (must "launch gfwd"
+                    (rt/rt-kernel-launch sess (hstumodel-k-gfwd m) (list (grid256 n-tok)) (list 256) nil
+                                         (list (list 'w 'f32 upre-h) (list 'w 'f32 attn-h)
+                                               (list 'w 'f32 h-h) (list 'scalar 'u32 n-tok)))))
+         (uvec-h (gpu-gather! sess h-h lidx-h tot-l d bs))
+         (uproj-h (must "uproj" (rt/rt-gemm sess uvec-h (hstumodel-wo m) bs d d nil nil)))
+         (cemb-h (gpu-gather! sess (hstumodel-emb m) cand-h (hstumodel-vocab m) d (fx* bs nc)))
+         (ldot-h (must "bmm logits" (rt/rt-bmm sess cemb-h uproj-h bs nc 1 d nil nil)))
+         (n-out (fx* bs nc))
+         (logits-h (must "alloc z" (cg/cg-alloc! sess "f32" n-out)))
+         (dlog-h (must "alloc dl" (cg/cg-alloc! sess "f32" n-out)))
+         (dbo-h (must "zero dbo" (rt/rt-fill sess "f32" 1 0.0)))
+         (_kb (must "launch bce"
+                    (rt/rt-kernel-launch sess (hstumodel-k-bce m) (list (grid256 n-out)) (list 256) nil
+                                         (list (list 'w 'f32 ldot-h) (list 'w 'f32 (hstumodel-bo m))
+                                               (list 'w 'f32 y-h) (list 'w 'f32 logits-h)
+                                               (list 'w 'f32 dlog-h) (list 'w 'f32 dbo-h)
+                                               (list 'scalar 'u32 n-out) (list 'scalar 'u32 (if train-p 1 0))))))
+         (res
+           (if (not train-p)
+             (must "dl logits" (rt/rt-download-f32 sess logits-h))
+             (hstu-backward-and-step! sess m tot-l offs-h jhist-h lidx-h cand-h y-h
+                                      x-h q-h k-h v-h upre-h attn-h uvec-h uproj-h cemb-h
+                                      logits-h dlog-h dbo-h bs s-max nc scale lr wd))))
+    (must "ep pop" (rt/rt-epoch-pop sess nil))
+    res))
+
+;; Analytical GPU backward + AdamW update for HstuModel inside an active rt-epoch.
+(def- hstu-backward-and-step! ((sess rt/RtSession) (m HstuModel) (tot-l i64)
+                               (offs-h i64) (jhist-h i64) (lidx-h i64) (cand-h i64) (y-h i64)
+                               (x-h i64) (q-h i64) (k-h i64) (v-h i64) (upre-h i64)
+                               (attn-h i64) (uvec-h i64) (uproj-h i64) (cemb-h i64)
+                               (logits-h i64) (dlog-h i64) (dbo-h i64)
+                               (bs i64) (s-max i64) (nc i64) (scale f64) (lr f64) (wd f64))
+  -> f64 (!io !fs !net !try)
+  (let* ((d (hstumodel-d m))
+         (nh (hstumodel-nh m))
+         (hd (hstumodel-hd m))
+         (n-qkv (fx* tot-l d))
+         (kadd (hstumodel-k-add2 m))
+         (duproj-h (must "duproj" (rt/rt-bmm sess dlog-h cemb-h bs 1 d nc nil nil)))
+         (dcemb-h (must "dcemb" (rt/rt-bmm sess dlog-h uproj-h bs nc d 1 nil nil)))
+         (dwo-h (must "dwo" (rt/rt-gemm sess uvec-h duproj-h d d bs t nil)))
+         (duvec-h (must "duvec" (rt/rt-gemm sess duproj-h (hstumodel-wo m) bs d d nil t)))
+         (dh-h (gpu-scatter-add! sess tot-l d lidx-h duvec-h bs))
+         (dattn-h (must "alloc da" (cg/cg-alloc! sess "f32" n-qkv)))
+         (dupre-h (must "alloc du" (cg/cg-alloc! sess "f32" n-qkv)))
+         (_gb (must "launch gbwd"
+                    (rt/rt-kernel-launch sess (hstumodel-k-gbwd m) (list (grid256 n-qkv)) (list 256) nil
+                                         (list (list 'w 'f32 dh-h) (list 'w 'f32 upre-h)
+                                               (list 'w 'f32 attn-h) (list 'w 'f32 dattn-h)
+                                               (list 'w 'f32 dupre-h) (list 'scalar 'u32 n-qkv)))))
+         (dqkv-h (must "hstu bwd" (rt/rt-hstu-attn-bwd sess dattn-h q-h k-h v-h offs-h nil
+                                                       bs tot-l nh hd s-max 0 scale 0 t)))
+         (dq-h (must "alloc dq" (cg/cg-alloc! sess "f32" n-qkv)))
+         (dk-h (must "alloc dk" (cg/cg-alloc! sess "f32" n-qkv)))
+         (dv-h (must "alloc dv" (cg/cg-alloc! sess "f32" n-qkv)))
+         (_sp3 (must "launch split3"
+                     (rt/rt-kernel-launch sess (hstumodel-k-split3 m) (list (grid256 n-qkv)) (list 256) nil
+                                          (list (list 'w 'f32 dqkv-h) (list 'w 'f32 dq-h)
+                                                (list 'w 'f32 dk-h) (list 'w 'f32 dv-h)
+                                                (list 'scalar 'u32 n-qkv)))))
+         (dwq-h (must "dwq" (rt/rt-gemm sess x-h dq-h d d tot-l t nil)))
+         (dwk-h (must "dwk" (rt/rt-gemm sess x-h dk-h d d tot-l t nil)))
+         (dwv-h (must "dwv" (rt/rt-gemm sess x-h dv-h d d tot-l t nil)))
+         (dwu-h (must "dwu" (rt/rt-gemm sess x-h dupre-h d d tot-l t nil)))
+         (dx0-h (must "dx0" (rt/rt-gemm sess dq-h (hstumodel-wq m) tot-l d d nil t)))
+         (dx1-h (must "dx1" (rt/rt-gemm sess dk-h (hstumodel-wk m) tot-l d d nil t)))
+         (dx2-h (must "dx2" (rt/rt-gemm sess dv-h (hstumodel-wv m) tot-l d d nil t)))
+         (dx3-h (must "dx3" (rt/rt-gemm sess dupre-h (hstumodel-wu m) tot-l d d nil t)))
+         (dx01-h (gpu-add2! sess kadd dx0-h dx1-h n-qkv))
+         (dx23-h (gpu-add2! sess kadd dx2-h dx3-h n-qkv))
+         (dx-h (gpu-add2! sess kadd dx01-h dx23-h n-qkv))
+         (de0-h (gpu-scatter-add! sess (hstumodel-vocab m) d jhist-h dx-h tot-l))
+         (de1-h (gpu-scatter-add! sess (hstumodel-vocab m) d cand-h dcemb-h (fx* bs nc)))
+         (de-h (gpu-add2! sess kadd de0-h de1-h (fx* (hstumodel-vocab m) d)))
+         (_c0 (must "cp ge" (cg/cg-copy-into! sess de-h (hstumodel-g-emb m))))
+         (_c1 (must "cp gq" (cg/cg-copy-into! sess dwq-h (hstumodel-g-wq m))))
+         (_c2 (must "cp gk" (cg/cg-copy-into! sess dwk-h (hstumodel-g-wk m))))
+         (_c3 (must "cp gv" (cg/cg-copy-into! sess dwv-h (hstumodel-g-wv m))))
+         (_c4 (must "cp gu" (cg/cg-copy-into! sess dwu-h (hstumodel-g-wu m))))
+         (_c5 (must "cp go" (cg/cg-copy-into! sess dwo-h (hstumodel-g-wo m))))
+         (_c6 (must "cp gb" (cg/cg-copy-into! sess dbo-h (hstumodel-g-bo m))))
+         (_st (must "hstu adamw" (co/optim-adamw! sess (hstumodel-opt-list m) (hstumodel-opt-state m)
+                                                  lr 0.9 0.999 1.0e-8 wd
+                                                  (co/optim-flags (list 'decoupled)))))
+         (lv (must "dl log" (rt/rt-download-f32 sess logits-h)))
+         (yv (must "dl y" (rt/rt-download-f32 sess y-h)))
+         (acc (must "bce" (rm/metrics-acc-update-logits (rm/metrics-acc-init) (f32v->f64v lv) (f32v->f64v yv)))))
+    (rm/metricssummary-log-loss (must "summary" (rm/metrics-acc-summary acc)))))
+
+;; Evaluates GPU HstuModel on all val batches, returning (logloss ne auc ndcg10).
+(def- eval-hstu-gpu! ((sess rt/RtSession) (m HstuModel) (va-sp HstuSplit) (va-bs (list (list any))))
+  -> (list f64) (!io !fs !net !try)
+  (let* ((nu (hstusplit-n-users va-sp))
+         (bs (hstusplit-batch-size va-sp))
+         (s-max (hstusplit-seq-len va-sp))
+         (nc (hstusplit-n-cands va-sp))
+         ((all-z !f64-vec) (f64-vec-make (fx* nu nc) 0.0))
+         (z-done (eval-hstu-batches-loop! sess m va-bs bs s-max nc 0 all-z))
+         (y64 (f32v->f64v (hstusplit-labels va-sp)))
+         (acc (must "hstu eval acc" (rm/metrics-acc-update-logits (rm/metrics-acc-init) z-done y64)))
+         (sm (must "summary" (rm/metrics-acc-summary acc)))
+         (ndcg (ndcg-at-k-loop z-done y64 0 nu nc 10 0.0 0)))
+    (list (rm/metricssummary-log-loss sm) (rm/metricssummary-ne sm)
+          (rm/metricssummary-roc-auc sm) ndcg)))
+
+;; Evaluates HSTU batches sequentially into all-z.
+(def- eval-hstu-batches-loop! ((sess rt/RtSession) (m HstuModel) (bs-list (list (list any)))
+                               (bs i64) (s-max i64) (nc i64) (bi i64) (dst !f64-vec)) -> f64-vec (!io !fs !net !try)
+  (if (null bs-list) dst
+    (let* ((lv (hstu-step-gpu! sess m (car bs-list) bs s-max nc 0.0 0.0 nil))
+           (n (fx* bs nc))
+           ((dst1 !f64-vec) (copy-f32v-to-f64v-at lv dst (fx* bi n) 0 n)))
+      (eval-hstu-batches-loop! sess m (cdr bs-list) bs s-max nc (fx+ bi 1) dst1))))
+
+;; Copies f32-vec into f64-vec starting at off.
+(def- copy-f32v-to-f64v-at ((src f32-vec) (dst !f64-vec) (off i64) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) dst
+    (copy-f32v-to-f64v-at src (f64-vec-set dst (fx+ off i) (f32-vec-ref src i)) off (fx+ i 1) n)))
+
+;; Trains GPU HstuModel for one epoch, returning average BCE loss.
+(def- train-hstu-epoch-loop! ((sess rt/RtSession) (m HstuModel) (bs-list (list (list any)))
+                              (bs i64) (s-max i64) (nc i64) (lr f64) (wd f64) (lsum f64) (cnt i64))
+  -> f64 (!io !fs !net !try)
+  (if (null bs-list)
+    (f64/ lsum (f64 cnt))
+    (let ((lv (hstu-step-gpu! sess m (car bs-list) bs s-max nc lr wd t)))
+      (train-hstu-epoch-loop! sess m (cdr bs-list) bs s-max nc lr wd (f64+ lsum lv) (fx+ cnt 1)))))
+
+;; Trains GPU HstuModel for n-ep epochs, returning list of epoch losses.
+(def- train-hstu-epochs-loop! ((sess rt/RtSession) (m HstuModel) (bs-list (list (list any)))
+                               (bs i64) (s-max i64) (nc i64) (lr f64) (wd f64) (ep i64) (n-ep i64)
+                               (acc (list f64))) -> (list f64) (!io !fs !net !try)
+  (if (fx>= ep n-ep) (reverse acc)
+    (let ((el (train-hstu-epoch-loop! sess m bs-list bs s-max nc lr wd 0.0 0)))
+      (train-hstu-epochs-loop! sess m bs-list bs s-max nc lr wd (fx+ ep 1) n-ep (cons el acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Stage B: Versioned Checkpoint Save & Exact Mid-Epoch Resume Parity
+;; ---------------------------------------------------------------------------
+
+;; Runs uninterrupted training vs mid-epoch save/reload/resume and returns (max-loss-diff . max-param-diff).
+(def- run-stage-b-checkpoint-resume! ((sess rt/RtSession) (tcfg tr/RecSysTrainCfg) (tr-sp CtrSplit)
+                                      (tr-bs (list dl/RecSysBatch)) (workdir str))
+  -> (pair f64 f64) (!io !fs !fs-ro !net !try)
+  (let* ((dummy-dcfg (dl/make-dlrmdatacfg (ctrsplit-n-samples tr-sp) (ctrsplit-batch-size tr-sp)
+                                          (ctrsplit-in-dim tr-sp) (ctrsplit-nt tr-sp)
+                                          (ctrsplit-vocab tr-sp) (ctrsplit-bag-len tr-sp) 'f32 7 nil nil))
+         (dummy-ld (must "dummy ld" (dl/recsys-loader-create! sess dummy-dcfg)))
+         (n-half (fx/ (length tr-bs) 2))
+         (bs-first (take-n-batches tr-bs n-half nil))
+         (bs-second (drop-n-batches tr-bs n-half))
+         ;; Uninterrupted run: 1 full epoch + half epoch
+         (tr-u0 (must "u create" (tr/recsys-train-create! sess tcfg)))
+         (ru1 (train-dlrm-batches-loop! sess tr-u0 tr-bs 0.0 0))
+         (ru2 (train-dlrm-batches-loop! sess (cdr ru1) bs-first 0.0 0))
+         (u-ckpt (sh/path-join workdir "stage_b_uninterrupted.safetensors"))
+         (_su (must "save u" (tr/recsys-checkpoint-save! sess (cdr ru2) dummy-ld u-ckpt)))
+         (_fu (must "free u" (tr/recsys-train-free! sess (cdr ru2))))
+         ;; Split run: half epoch -> save -> free -> fresh create -> load -> remaining batches
+         (tr-r0 (must "r create" (tr/recsys-train-create! sess tcfg)))
+         (rr1 (train-dlrm-batches-loop! sess tr-r0 bs-first 0.0 0))
+         (mid-ckpt (sh/path-join workdir "stage_b_mid_v1.safetensors"))
+         (_sm (must "save mid" (tr/recsys-checkpoint-save! sess (cdr rr1) dummy-ld mid-ckpt)))
+         (_fr1 (must "free r1" (tr/recsys-train-free! sess (cdr rr1))))
+         (tr-r2 (must "r2 create" (tr/recsys-train-create! sess tcfg)))
+         (loaded (must "load mid" (tr/recsys-checkpoint-load! sess tr-r2 dummy-ld mid-ckpt)))
+         (tr-res (car loaded))
+         (ld-res (cdr loaded))
+         (rr2 (train-dlrm-batches-loop! sess tr-res bs-second 0.0 0))
+         (rr3 (train-dlrm-batches-loop! sess (cdr rr2) bs-first 0.0 0))
+         (r-ckpt (sh/path-join workdir "stage_b_resumed.safetensors"))
+         (_sr (must "save r" (tr/recsys-checkpoint-save! sess (cdr rr3) ld-res r-ckpt)))
+         (_fr2 (must "free r2" (tr/recsys-train-free! sess (cdr rr3))))
+         (_fld (must "free dummy ld" (dl/recsys-loader-free! sess ld-res)))
+         ;; Compare final loss and all parameter tensors
+         (loss-diff (abs-f64 (f64- (car ru2) (car rr3))))
+         (sf-u (must "dec u" (rm/st-decode (read-file u-ckpt))))
+         (sf-r (must "dec r" (rm/st-decode (read-file r-ckpt))))
+         (param-diff (max-ckpt-tensor-diff sf-u sf-r (rm/stfile-keys sf-u) 0.0)))
+    (cons loss-diff param-diff)))
+
+;; Returns first n elements of xs.
+(def- take-n-batches ((xs (list dl/RecSysBatch)) (n i64) (acc (list dl/RecSysBatch))) -> (list dl/RecSysBatch)
+  (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n-batches (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Drops first n elements of xs.
+(def- drop-n-batches ((xs (list dl/RecSysBatch)) (n i64)) -> (list dl/RecSysBatch)
+  (if (or (null xs) (fx<= n 0)) xs (drop-n-batches (cdr xs) (fx- n 1))))
+
+;; Computes maximum absolute difference across all F32 tensors in two checkpoints.
+(def- max-ckpt-tensor-diff ((a rm/StFile) (b rm/StFile) (ks (list str)) (acc f64)) -> f64
+  (if (null ks) acc
+    (let* ((k (car ks))
+           (va (must "u a" (rm/st-unpack-f32v (rm/sttensor-raw (get (rm/stfile-tensors a) k)))))
+           (vb (must "u b" (rm/st-unpack-f32v (rm/sttensor-raw (get (rm/stfile-tensors b) k)))))
+           (d (max-diff-f32v-loop va vb 0 (f32-vec-len va) 0.0)))
+      (max-ckpt-tensor-diff a b (cdr ks) (if (f64> d acc) d acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Stage C: Calibrated INT8 & INT4 Embedding/MLP Quantization Accuracy Check
+;; ---------------------------------------------------------------------------
+
+;; Extracts transposed [out, in] MLP weight lists and bias lists from trainer checkpoint.
+(def- extract-mlp-wb-lists ((ts (map str rm/StTensor)) (pfx str) (idx i64) (prev-dim i64)
+                            (dims (list i64)) (ws (list f32-vec)) (bs (list f32-vec)))
+  -> (pair (list f32-vec) (list f32-vec))
+  (if (null dims)
+    (cons (reverse ws) (reverse bs))
+    (let* ((cur (car dims))
+           (wv (must "w" (rm/st-unpack-f32v (rm/sttensor-raw (get ts (cat pfx "." (str idx) ".w"))))))
+           (bv (must "b" (rm/st-unpack-f32v (rm/sttensor-raw (get ts (cat pfx "." (str idx) ".b"))))))
+           )
+      (extract-mlp-wb-lists ts pfx (fx+ idx 1) cur (cdr dims) (cons wv ws) (cons bv bs)))))
+
+;; Evaluates a QuantDlrmModel across all batches of CtrSplit via quant-dlrm-cpu-fp64-ref.
+(def- eval-quant-batches-loop ((qm rqs/QuantDlrmModel) (sp CtrSplit) (offs i32-vec) (troffs i32-vec)
+                               (bi i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= bi (ctrsplit-n-batches sp))
+    dst
+    (let* ((bs (ctrsplit-batch-size sp))
+           (din (ctrsplit-in-dim sp))
+           (nt (ctrsplit-nt sp))
+           (bag (ctrsplit-bag-len sp))
+           (xv (slice-f32v (ctrsplit-dense sp) (fx* bi (fx* bs din)) (fx* bs din)))
+           (b-nnz (fx* (fx* nt bs) bag))
+           (iv (let (((v0 !i32-vec) (i32-vec-make b-nnz 0)))
+                 (copy-i32v-slice (ctrsplit-local-idx sp) v0 (fx* bi b-nnz) 0 b-nnz)))
+           (zv (rqs/quant-dlrm-cpu-fp64-ref qm xv iv offs troffs))
+           ((dst1 !f64-vec) (copy-f64v-at zv dst (fx* bi bs) 0 bs)))
+      (eval-quant-batches-loop qm sp offs troffs (fx+ bi 1) dst1))))
+
+;; Copies f64-vec into dst starting at off.
+(def- copy-f64v-at ((src f64-vec) (dst !f64-vec) (off i64) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) dst
+    (copy-f64v-at src (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)) off (fx+ i 1) n)))
+
+;; Builds i32 table row offsets [0, vocab, 2*vocab, ..., (nt-1)*vocab].
+(def- make-troffs-i32 ((v !i32-vec) (i i64) (nt i64) (vocab i64)) -> i32-vec
+  (if (fx>= i nt) v (make-troffs-i32 (i32-vec-set v i (fx* i vocab)) (fx+ i 1) nt vocab)))
+
+;; Packs trained FP32 DLRM checkpoint into QuantDlrmModel (ebits, mbits) and returns (auc logloss comp-ratio).
+(def- eval-quant-mode ((sf rm/StFile) (va-sp CtrSplit) (bot-dims (list i64)) (top-dims (list i64))
+                       (d i64) (ebits i64) (mbits i64)) -> (list f64)
+  (let* ((ts (rm/stfile-tensors sf))
+         (nt (ctrsplit-nt va-sp))
+         (vocab (ctrsplit-vocab va-sp))
+         (bs (ctrsplit-batch-size va-sp))
+         (din (ctrsplit-in-dim va-sp))
+         (bag (ctrsplit-bag-len va-sp))
+         (idim (rqs/quant-dlrm-inter-dim nt d))
+         (qcfg (rqs/make-quantdlrmcfg bs nt d din bot-dims top-dims ebits 'f32 mbits 'bf16))
+         (tbe (must "tbe" (rm/st-unpack-f32v (rm/sttensor-raw (get ts "tbe.tables")))))
+         (bot-wb (extract-mlp-wb-lists ts "dense_arch" 0 din bot-dims nil nil))
+         (top-wb (extract-mlp-wb-lists ts "over_arch" 0 idim top-dims nil nil))
+         (qm (rqs/quant-dlrm-pack-from-fp32 qcfg (repeat-i64 nt vocab nil) tbe
+                                            (car bot-wb) (cdr bot-wb) (car top-wb) (cdr top-wb)))
+         (offs (let (((v0 !i32-vec) (i32-vec-make (fx+ (fx* nt bs) 1) 0)))
+                 (make-csr-offs-loop v0 0 (fx* nt bs) bag)))
+         (troffs (let (((v0 !i32-vec) (i32-vec-make nt 0))) (make-troffs-i32 v0 0 nt vocab)))
+         ((z0 !f64-vec) (f64-vec-make (ctrsplit-n-samples va-sp) 0.0))
+         (zv (eval-quant-batches-loop qm va-sp offs troffs 0 z0))
+         (acc (must "q acc" (rm/metrics-acc-update-logits (rm/metrics-acc-init) zv
+                                                          (f32v->f64v (ctrsplit-labels va-sp)))))
+         (sm (must "summary" (rm/metrics-acc-summary acc)))
+         (st (rqs/quantdlrmmodel-stats qm)))
+    (list (rm/metricssummary-roc-auc sm) (rm/metricssummary-log-loss sm)
+          (rqs/quantmemorystats-compression-vs-fp32 st))))
+
+;; ---------------------------------------------------------------------------
+;; Stage D: Live Concurrent HTTP Serving Soak & Zero-Downtime Hot Reload
+;; ---------------------------------------------------------------------------
+
+;; Formats one CtrSplit sample as a /v1/predict JSON request body.
+(def- ctr-sample-to-json ((sp CtrSplit) (sid i64) (rid str)) -> str
+  (let* ((din (ctrsplit-in-dim sp))
+         (nt (ctrsplit-nt sp))
+         (bs (ctrsplit-batch-size sp))
+         (bag (ctrsplit-bag-len sp))
+         (bi (fx/ sid bs))
+         (row (fxmod sid bs))
+         (d-strs (fmt-dense-loop (ctrsplit-dense sp) (fx* sid din) 0 din nil))
+         (s-strs (fmt-sparse-loop (ctrsplit-local-idx sp) bi row bs nt bag 0 nil)))
+    (cat "{\"request_id\":\"" rid "\",\"items\":[{\"dense\":[" (string-join d-strs ",")
+         "],\"sparse\":[" (string-join s-strs ",") "]}]}")))
+
+;; Formats din float32 values as strings.
+(def- fmt-dense-loop ((dv f32-vec) (base i64) (j i64) (din i64) (acc (list str))) -> (list str)
+  (if (fx>= j din) (reverse acc)
+    (fmt-dense-loop dv base (fx+ j 1) din (cons (f64->str (f32-vec-ref dv (fx+ base j))) acc))))
+
+;; Formats nt sparse bags for one sample as JSON arrays.
+(def- fmt-sparse-loop ((li i32-vec) (bi i64) (row i64) (bs i64) (nt i64) (bag i64)
+                       (t-idx i64) (acc (list str))) -> (list str)
+  (if (fx>= t-idx nt) (reverse acc)
+    (let* ((b-stride (fx* (fx* nt bs) bag))
+           (base (fx+ (fx* bi b-stride) (fx* (fx+ (fx* t-idx bs) row) bag)))
+           (xs (fmt-i32-bag li base 0 bag nil)))
+      (fmt-sparse-loop li bi row bs nt bag (fx+ t-idx 1) (cons (cat "[" (string-join xs ",") "]") acc)))))
+
+;; Formats bag integer IDs as decimal strings.
+(def- fmt-i32-bag ((li i32-vec) (base i64) (k i64) (bag i64) (acc (list str))) -> (list str)
+  (if (fx>= k bag) (reverse acc)
+    (fmt-i32-bag li base (fx+ k 1) bag (cons (str (i32-vec-ref li (fx+ base k))) acc))))
+
+;; Polls port-file until serve_recsys writes its bound ephemeral port.
+(def- wait-port-file! ((path str) (retries i64)) -> i64 (!io !fs-ro !exec !try)
+  (cond
+    ((fx<= retries 0) (error (cat "timed out waiting for port file " path)))
+    ((sh/file-p path)
+     (let ((p (s/parse-int-strict (s/trim (read-file path)))))
+       (if (and (not (null p)) (fx> p 0)) p
+         (progn (sh/exec-cmd (list "sleep" "0.02") "") (wait-port-file! path (fx- retries 1))))))
+    (t (sh/exec-cmd (list "sleep" "0.02") "") (wait-port-file! path (fx- retries 1)))))
+
+;; Returns Alien source for the ACR warmed-up worker-pool HTTP soak & live hot-reload client.
+(def- soak-client-source () -> str
+  (cat
+    "(import acr_net :as net)\n"
+    "(import str :as s)\n"
+    "(def- send-all! ((fd i64) (buf str) (off i64) (n i64)) -> bool (!io !net !try)\n"
+    "  (if (fx>= off n) t\n"
+    "    (let ((w (net/acr-tcp-write fd (sub buf off n) 5000)))\n"
+    "      (if (fx<= w 0) nil (send-all! fd buf (fx+ off w) n)))))\n"
+    "(def- read-all! ((fd i64) (acc (list str))) -> str (!io !net !try)\n"
+    "  (let ((c (net/acr-tcp-read fd 65536 5000)))\n"
+    "    (if (or (null c) (fx= (len c) 0)) (string-join (reverse acc) \"\") (read-all! fd (cons c acc)))))\n"
+    "(def- do-post! ((port i64) (path str) (body str)) -> (list any) (!io !net !try)\n"
+    "  (let* ((t0 (sys-time-ns))\n"
+    "         (fd (net/acr-tcp-connect \"127.0.0.1\" port 5000)))\n"
+    "    (if (fx< fd 0) (list 0 \"\" 0)\n"
+    "      (let* ((req (cat \"POST \" path \" HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\"\n"
+    "                       \"Content-Type: application/json\\r\\nContent-Length: \" (str (len body)) \"\\r\\n\\r\\n\" body))\n"
+    "             (_w (send-all! fd req 0 (len req)))\n"
+    "             (raw (read-all! fd nil))\n"
+    "             (_c (net/acr-tcp-close fd))\n"
+    "             (us (/ (- (sys-time-ns) t0) 1000))\n"
+    "             (sep (string-find raw \"\\r\\n\\r\\n\" 0))\n"
+    "             (sp1 (string-find raw \" \" 0))\n"
+    "             (code (if (and (fx> sp1 0) (fx>= (len raw) (fx+ sp1 4)))\n"
+    "                     (let ((p (s/parse-int-strict (sub raw (fx+ sp1 1) (fx+ sp1 4))))) (if (null p) 0 p)) 0))\n"
+    "             (rbody (if (fx>= sep 0) (sub raw (fx+ sep 4) (len raw)) \"\")))\n"
+    "        (list code rbody us)))))\n"
+    "(def- fill-vec ((v !vec) (xs (list str)) (i i64)) -> vec\n"
+    "  (if (null xs) v (fill-vec (vec-set v i (car xs)) (cdr xs) (fx+ i 1))))\n"
+    "(def- warmup-loop! ((port i64) (bvec vec) (i i64) (n i64)) -> i64 (!io !net !try)\n"
+    "  (if (fx>= i n) i\n"
+    "    (progn (do-post! port \"/v1/predict\" (at bvec (fxmod i (len bvec))))\n"
+    "           (warmup-loop! port bvec (fx+ i 1) n))))\n"
+    "(def- worker-loop! ((port i64) (bvec vec) (idx i64) (stride i64) (n-reqs i64)\n"
+    "                    (step i64) (half i64) (rl-pid any) (me pid) (acc (list (list any))))\n"
+    "  -> i64 (!io !net !actors !try)\n"
+    "  (if (fx>= idx n-reqs)\n"
+    "    (progn (send me (list 'w-done acc)) 0)\n"
+    "    (progn\n"
+    "      (if (and (not (null rl-pid)) (fx= step half)) (send rl-pid 'trigger-reload) nil)\n"
+    "      (let* ((b (at bvec (fxmod idx (len bvec))))\n"
+    "             (r (do-post! port \"/v1/predict\" b)))\n"
+    "        (worker-loop! port bvec (fx+ idx stride) stride n-reqs (fx+ step 1) half rl-pid me\n"
+    "                      (cons (list idx (at r 0) (at r 1) (at r 2)) acc))))))\n"
+    "(def- spawn-workers! ((port i64) (bvec vec) (w i64) (nw i64) (n-reqs i64)\n"
+    "                      (rl-pid pid) (me pid)) -> i64 (!io !net !actors !try)\n"
+    "  (if (fx>= w nw) nw\n"
+    "    (let ((half (fx/ (fx/ n-reqs nw) 2))\n"
+    "          (rpid (if (fx= w 0) rl-pid nil)))\n"
+    "      (spawn (lambda () (worker-loop! port bvec w nw n-reqs 0 half rpid me nil)) nil)\n"
+    "      (spawn-workers! port bvec (fx+ w 1) nw n-reqs rl-pid me))))\n"
+    "(def- collect-workers ((rem i64) (acc (list (list any)))) -> (list (list any)) (!io !actors)\n"
+    "  (if (fx<= rem 0) acc\n"
+    "    (let ((m (recv)))\n"
+    "      (if (eq (car m) 'w-done)\n"
+    "        (collect-workers (fx- rem 1) (append (nth 1 m) acc))\n"
+    "        (collect-workers (fx- rem 1) (cons (list (nth 1 m) (nth 2 m) (nth 3 m) (nth 4 m)) acc))))))\n"
+    "(def- print-rows ((rs (list (list any)))) -> i64 !io\n"
+    "  (if (null rs) 0\n"
+    "    (let ((r (car rs)))\n"
+    "      (print (cat (str (at r 0)) \"\\t\" (str (at r 1)) \"\\t\" (str (at r 3)) \"\\t\" (at r 2)))\n"
+    "      (print-rows (cdr rs)))))\n"
+    "(def xa-cli-main () -> i64 (!io !fs-ro !net !actors !try)\n"
+    "  (let* ((args (cdr (sys-argv)))\n"
+    "         (port (s/parse-int-strict (nth 0 args)))\n"
+    "         (mode (nth 1 args))\n"
+    "         (arg2 (nth 2 args)))\n"
+    "    (cond\n"
+    "      ((equal mode \"POST\")\n"
+    "       (let ((r (do-post! port arg2 (nth 3 args))))\n"
+    "         (print (cat (str (at r 0)) \"\\t\" (str (at r 2)) \"\\t\" (at r 1))) 0))\n"
+    "      ((equal mode \"SOAK_RELOAD\")\n"
+    "       (let* ((bodies (s/split-lines (s/trim (read-file arg2))))\n"
+    "              (bvec (fill-vec (vec-make (length bodies) \"\") bodies 0))\n"
+    "              (reload-body (nth 3 args))\n"
+    "              (n-reqs (s/parse-int-strict (nth 4 args)))\n"
+    "              (nw (s/parse-int-strict (nth 5 args)))\n"
+    "              (_warm (warmup-loop! port bvec 0 32))\n"
+    "              (me (self))\n"
+    "              (rl-pid (spawn (lambda ()\n"
+    "                               (let* ((_sig (recv))\n"
+    "                                      (r (do-post! port \"/v1/reload\" reload-body)))\n"
+    "                                 (send me (list 'rl-done -1 (at r 0) (at r 1) (at r 2))))) nil))\n"
+    "              (t0 (sys-time-ns))\n"
+    "              (_sw (spawn-workers! port bvec 0 nw n-reqs rl-pid me))\n"
+    "              (rows (collect-workers (fx+ nw 1) nil))\n"
+    "              (wall-us (/ (- (sys-time-ns) t0) 1000)))\n"
+    "         (print (cat \"WALL_US\\t\" (str wall-us)))\n"
+    "         (print-rows rows) 0))\n"
+    "      (t 1))))\n"))
+
+;; Strictly parses SOAK_RELOAD output lines; unknown bundle_version or bad JSON counts as failed.
+(def- analyze-soak-lines ((lines (list str)) (z-v1 f64-vec) (z-v2 f64-vec) (n-va i64)
+                          (ok-cnt i64) (fail-cnt i64) (v1-cnt i64) (v2-cnt i64)
+                          (reload-ok bool) (max-drift f64) (lats (list f64)) (wall-us i64)) -> (list any)
+  (if (null lines)
+    (list ok-cnt fail-cnt v1-cnt v2-cnt reload-ok max-drift lats wall-us)
+    (let* ((ln (car lines))
+           (t1 (string-find ln "\t" 0)))
+      (cond
+        ((fx< t1 0)
+         (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt fail-cnt v1-cnt v2-cnt reload-ok max-drift lats wall-us))
+        ((equal (sub ln 0 t1) "WALL_US")
+         (let ((w (s/parse-int-strict (sub ln (fx+ t1 1) (len ln)))))
+           (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt fail-cnt v1-cnt v2-cnt reload-ok max-drift lats
+                               (if (null w) wall-us w))))
+        (t
+         (let* ((idx (s/parse-int-strict (sub ln 0 t1)))
+                (rest1 (sub ln (fx+ t1 1) (len ln)))
+                (t2 (string-find rest1 "\t" 0))
+                (code (s/parse-int-strict (sub rest1 0 t2)))
+                (rest2 (sub rest1 (fx+ t2 1) (len rest1)))
+                (t3 (string-find rest2 "\t" 0))
+                (us (s/parse-int-strict (sub rest2 0 t3)))
+                (body (sub rest2 (fx+ t3 1) (len rest2))))
+           (cond
+             ((and (not (null idx)) (fx= idx -1))
+              (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt fail-cnt v1-cnt v2-cnt
+                                  (and (not (null code)) (fx= code 200)) max-drift lats wall-us))
+             ((or (null idx) (null code) (not (fx= code 200)))
+              (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt (fx+ fail-cnt 1) v1-cnt v2-cnt
+                                  reload-ok max-drift lats wall-us))
+             (t
+              (let ((jr (sj/decode body)))
+                (if (not (and (pairp jr) (eq (car jr) 'ok)))
+                  (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt (fx+ fail-cnt 1) v1-cnt v2-cnt
+                                      reload-ok max-drift lats wall-us)
+                  (let* ((j (cdr jr))
+                         (ver (get j "bundle_version"))
+                         (lgs (get j "logits")))
+                    (if (not (and (or (equal ver 1) (equal ver 2))
+                                  (not (null lgs)) (fx> (len lgs) 0)))
+                      (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va ok-cnt (fx+ fail-cnt 1) v1-cnt v2-cnt
+                                          reload-ok max-drift lats wall-us)
+                      (let* ((sidx (fxmod idx n-va))
+                             (got-z (jnum (at lgs 0)))
+                             (ref-z (if (fx= ver 2) (f64-vec-ref z-v2 sidx) (f64-vec-ref z-v1 sidx)))
+                             (dr (abs-f64 (f64- got-z ref-z)))
+                             (md (if (f64> dr max-drift) dr max-drift))
+                             (lat-ms (f64/ (f64 (if (null us) 0 us)) 1000.0)))
+                        (analyze-soak-lines (cdr lines) z-v1 z-v2 n-va (fx+ ok-cnt 1) fail-cnt
+                                            (if (fx= ver 1) (fx+ v1-cnt 1) v1-cnt)
+                                            (if (fx= ver 2) (fx+ v2-cnt 1) v2-cnt)
+                                            reload-ok md (cons lat-ms lats) wall-us))))))))))))))
+
+;; Strictly parses post-reload POST output and asserts HTTP 200, bundle_version == 2, and drift <= 1e-4 vs z-v2[0].
+(def- verify-post-reload-v2! ((out str) (ref-z2 f64)) -> f64
+  (let* ((ln (s/trim out))
+         (t1 (string-find ln "\t" 0))
+         (_c0 (assert-true "post-reload output has status tab" (fx> t1 0)))
+         (code (s/parse-int-strict (sub ln 0 t1)))
+         (rest1 (sub ln (fx+ t1 1) (len ln)))
+         (t2 (string-find rest1 "\t" 0))
+         (_c1 (assert-true "post-reload output has body tab" (fx>= t2 0)))
+         (body (sub rest1 (fx+ t2 1) (len rest1)))
+         (_c2 (assert-true (cat "post-reload HTTP 200 (got " (str code) ")")
+                           (and (not (null code)) (fx= code 200))))
+         (j (must "post-reload json" (sj/decode body)))
+         (ver (get j "bundle_version"))
+         (_c3 (assert-true (cat "post-reload bundle_version == 2 (got " (str ver) ")")
+                           (equal ver 2)))
+         (lgs (get j "logits"))
+         (_c4 (assert-true "post-reload logits non-empty" (and (not (null lgs)) (fx> (len lgs) 0))))
+         (dr (abs-f64 (f64- (jnum (at lgs 0)) ref-z2))))
+    (assert-true (cat "post-reload score drift <= 1e-4 (got " (f64->str dr) ")") (f64-le dr 1.0e-4))
+    dr))
+
+;; Best-effort force kill of serve_recsys and its child daemon processes using its PID file.
+(def- kill-pid-tree! ((pidf str)) -> bool (!fs-ro !exec !try)
+  (if (sh/file-p pidf)
+    (let ((p (s/trim (read-file pidf))))
+      (if (fx> (len p) 0)
+        (progn
+          (sh/exec-cmd (list "/bin/sh" "-c"
+                             (cat "kill -TERM " p " 2>/dev/null; pkill -KILL -P " p
+                                  " 2>/dev/null; kill -KILL " p " 2>/dev/null; true")) "")
+          t)
+        t))
+    t))
+
+;; Generates n-req JSON bodies from va-sp for live HTTP soak.
+(def- build-soak-bodies-loop ((sp CtrSplit) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (build-soak-bodies-loop sp (fx+ i 1) n (cons (ctr-sample-to-json sp i (cat "soak-" (str i))) acc))))
+
+;; Runs Stage D: exports v1/v2 bundles, boots decomposed serve_recsys, runs warmed-up concurrent soak + live hot reload.
+;; Always cleans up the server process tree even on timeout or assertion failure.
+(def- run-stage-d-serving-soak! ((sf-v1 rm/StFile) (sf-v2 rm/StFile) (va-sp CtrSplit)
+                                 (z-v1 f64-vec) (z-v2 f64-vec) (bot-dims (list i64)) (top-dims (list i64))
+                                 (d i64) (n-reqs i64) (workdir str)) -> (list any) (!io !fs !fs-ro !exec !try)
+  (let* ((nt (ctrsplit-nt va-sp))
+         (vocab (ctrsplit-vocab va-sp))
+         (din (ctrsplit-in-dim va-sp))
+         (n-va (ctrsplit-n-samples va-sp))
+         (cfg (rec/make-dlrmcfg din d (make-table-names 0 nt nil) (repeat-i64 nt vocab nil)
+                                bot-dims top-dims 'sum))
+         (cfg-map (rs/dlrm-cfg-to-config-map cfg))
+         (v1-dir (sh/path-join workdir "serve_bundle_v1"))
+         (v2-dir (sh/path-join workdir "serve_bundle_v2"))
+         (_sv1 (must "save v1" (mdata/save-infer-bundle v1-dir "DLRM" 1 cfg-map
+                                                        (ckpt-sf-to-serve-flat sf-v1 nt vocab d din bot-dims top-dims))))
+         (_sv2 (must "save v2" (mdata/save-infer-bundle v2-dir "DLRM" 2 cfg-map
+                                                        (ckpt-sf-to-serve-flat sf-v2 nt vocab d din bot-dims top-dims))))
+         (srv-bin (sh/path-join workdir "serve_recsys_bin"))
+         (cli-src (sh/path-join workdir "soak_client.aln"))
+         (cli-bin (sh/path-join workdir "soak_client_bin"))
+         (_wc (write-file cli-src (soak-client-source)))
+         (r-bsrv (sh/exec-timeout 120 nil (list "./build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                                                "--file" "examples/ml/serve_recsys.aln" "--bin" srv-bin) ""))
+         (_c1 (assert-true (cat "compile serve_recsys: " (at r-bsrv 2)) (fx= (at r-bsrv 0) 0)))
+         (r-bcli (sh/exec-timeout 120 nil (list "./build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                                                "--file" cli-src "--bin" cli-bin) ""))
+         (_c2 (assert-true (cat "compile soak_client: " (at r-bcli 2)) (fx= (at r-bcli 0) 0)))
+         (pfile (sh/path-join workdir "serve.port"))
+         (pidf (sh/path-join workdir "serve.pid"))
+         (launch-cmd (cat "echo $$ > '" pidf "'; exec '" srv-bin "' --port 0 --bundle '" v1-dir
+                          "' --workers 2 --engine fused --max-batch 32 --max-queue 512 --port-file '" pfile "'"))
+         (ph (proc-spawn (list "/bin/sh" "-c" launch-cmd)))
+         (n-bodies (if (fx< n-va 256) n-va 256))
+         (bodies (build-soak-bodies-loop va-sp 0 n-bodies nil))
+         (bf (sh/path-join workdir "soak_bodies.txt"))
+         (_wb (write-file bf (cat (string-join bodies "\n") "\n")))
+         (reload-body (cat "{\"bundle_dir\":\"" v2-dir "\"}"))
+         (tr-res
+           (xa-try
+             (lambda ()
+               (let* ((port (wait-port-file! pfile 250))
+                      (r-soak (sh/exec-timeout 120 nil
+                                (list cli-bin (str port) "SOAK_RELOAD" bf reload-body (str n-reqs) "16") ""))
+                      (_c3 (assert-true (cat "soak_client failed: " (at r-soak 2)) (fx= (at r-soak 0) 0)))
+                      (r-post (sh/exec-timeout 30 nil (list cli-bin (str port) "POST" "/v1/predict" (car bodies)) ""))
+                      (_c4 (assert-true "post-reload predict exec failed" (fx= (at r-post 0) 0)))
+                      (post-drift (verify-post-reload-v2! (at r-post 1) (f64-vec-ref z-v2 0)))
+                      (_sd (sh/exec-timeout 30 nil (list cli-bin (str port) "POST" "/v1/shutdown" "{}") ""))
+                      (_c_sd (assert-true "graceful /v1/shutdown RPC failed" (fx= (at _sd 0) 0))))
+                 (list (at r-soak 1) post-drift))))))
+    (if (not (and (vecp tr-res) (eq (at tr-res 0) 'ok)))
+      (progn
+        (kill-pid-tree! pidf)
+        (xa-try (lambda () (proc-wait ph)))
+        (error (cat "Stage D serving soak failed: " (str (at tr-res 1)))))
+      (let* ((exit-code (proc-wait ph))
+             (_c5 (assert-true (cat "serve_recsys graceful shutdown exit=" (str exit-code)) (fx= exit-code 0)))
+             (soak-out (at (at tr-res 1) 0))
+             (post-drift (at (at tr-res 1) 1))
+             (an (analyze-soak-lines (s/split-lines (s/trim soak-out)) z-v1 z-v2 n-bodies 0 0 0 0 nil 0.0 nil 1))
+             (_c6 (assert-true "Stage D requests_ok + requests_failed != n_reqs" (fx= (fx+ (at an 0) (at an 1)) n-reqs)))
+             (_c6 (assert-true "Stage D requests_ok + requests_failed != n_reqs" (fx= (fx+ (at an 0) (at an 1)) n-reqs)))
+             (max-drift (if (f64> post-drift (at an 5)) post-drift (at an 5)))
+             (sorted-lats (sort-f64-list (at an 6) nil))
+             (wall-s (f64/ (f64 (at an 7)) 1000000.0))
+             (rps (if (f64> wall-s 0.0) (f64/ (f64 (at an 0)) wall-s) 0.0))
+             (p50 (pct-of-sorted sorted-lats 0.50))
+             (p95 (pct-of-sorted sorted-lats 0.95))
+             (p99 (pct-of-sorted sorted-lats 0.99))
+             (p999 (pct-of-sorted sorted-lats 0.999))
+             (max-lat (pct-of-sorted sorted-lats 1.0)))
+        (list (at an 0) (at an 1) (at an 2) (at an 3) (at an 4) max-drift p50 p95 p99 p999 max-lat rps)))))
+
+;; ---------------------------------------------------------------------------
+;; Main Orchestrator & JSON Results Writer
+;; ---------------------------------------------------------------------------
+
+;; Formats a list of f64 values as a JSON number array.
+(def- fmt-f64-json-arr ((xs (list f64))) -> str
+  (cat "[" (string-join (map-f64->str xs nil) ", ") "]"))
+
+;; Converts a list of f64 values to strings.
+(def- map-f64->str ((xs (list f64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-f64->str (cdr xs) (cons (f64->str (car xs)) acc))))
+
+;; Resolves the alien-ml-rt daemon binary path.
+(def- resolve-rt-bin! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((env-b (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((and (fx> (len env-b) 0) (sh/file-p env-b)) env-b)
+      ((sh/file-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
+      (t (must "rt-build-daemon" (rt/rt-build-daemon "ext/ml" t))))))
+
+;; Resolves the current git HEAD short SHA for results metadata.
+(def- current-git-commit () -> str (!exec !try)
+  (let ((r (sh/exec-cmd (list "git" "rev-parse" "--short" "HEAD") "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "unknown")))
+
+;; Stage A1: Runs 1 untimed warm-up epoch then timed DLRM-V2 convergence epochs on GPU.
+;; Returns (list dlrm-ms sm-init sm-v1 d-losses sf-v1 sf-v2 ev-v1 ev-v2 tcfg tr-ctr va-ctr tr-bs off-h).
+(def- run-stage-a1-dlrm! ((sess rt/RtSession) (workdir str) (quick-p bool) (epochs i64)
+                          (bot-dims (list i64)) (top-dims (list i64)) (d i64))
+  -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((n-tr (if quick-p 2048 8192))
+         (n-va (if quick-p 512 2048))
+         (bs 128) (din 16) (nt 8) (vocab 128) (bag 2)
+         (lr 1.5e-3) (tbe-lr 1.0e-2) (wd 2.0e-3) (max-gn 5.0)
+         (tr-ctr (gen-ctr-split n-tr bs din nt vocab bag 1001))
+         (va-ctr (gen-ctr-split n-va bs din nt vocab bag 2002))
+         (_ec (export-ctr-dataset! (sh/path-join workdir "ctr_dataset.safetensors")
+                                   tr-ctr va-ctr d epochs lr tbe-lr wd max-gn))
+         (offs-v (let (((v0 !i32-vec) (i32-vec-make (fx+ (fx* nt bs) 1) 0)))
+                   (make-csr-offs-loop v0 0 (fx* nt bs) bag)))
+         (off-h (must "up offs" (rt/rt-upload-i32 sess offs-v)))
+         (tr-bs (upload-ctr-batches-loop! sess tr-ctr off-h 0 nil))
+         (dc (dtf/make-dlrmtraincfg 'f32 bs din nt d bot-dims top-dims 'bce))
+         (tcfg (tr/make-recsystraincfg dc vocab bag nil lr tbe-lr 0.9 0.999 1.0e-8 wd max-gn 42 nil))
+         (dummy-dcfg (dl/make-dlrmdatacfg n-tr bs din nt vocab bag 'f32 1 nil nil))
+         (dummy-ld (must "dummy ld" (dl/recsys-loader-create! sess dummy-dcfg)))
+         (ls-fp32 (must "ls 1.0" (rm/loss-scaler-init 1.0 2.0 0.5 1000000 1.0 1.0)))
+         ;; 1 untimed warm-up epoch on a separate trainer to eliminate cold cuBLAS/JIT startup
+         (tr-warm (must "set ls warm" (tr/recsys-train-set-loss-scaler!
+                                        sess (must "create warm dlrm" (tr/recsys-train-create! sess tcfg)) ls-fp32)))
+         (w-run (train-dlrm-batches-loop! sess tr-warm tr-bs 0.0 0))
+         (_fw (must "free warm dlrm" (tr/recsys-train-free! sess (cdr w-run))))
+         (_sw (must "sync warm" (rt/rt-sync sess)))
+         ;; Fresh timed trainer with bit-identical initial weights
+         (tr0 (must "set ls" (tr/recsys-train-set-loss-scaler!
+                               sess (must "create dlrm" (tr/recsys-train-create! sess tcfg)) ls-fp32)))
+         (init-dlrm-p (sh/path-join workdir "init_dlrm.safetensors"))
+         (_si (must "save init dlrm" (tr/recsys-checkpoint-save! sess tr0 dummy-ld init-dlrm-p)))
+         (sf-init (must "dec init" (rm/st-decode (read-file init-dlrm-p))))
+         (ev-init (eval-dlrm-ckpt-on-split sf-init va-ctr bot-dims top-dims d))
+         (_s0 (must "sync" (rt/rt-sync sess)))
+         (t-d0 (sys-time-ns))
+         (d-run (train-dlrm-epochs-loop! sess tr0 tr-bs 0 epochs nil))
+         (_s1 (must "sync" (rt/rt-sync sess)))
+         (dlrm-ms (f64/ (f64 (- (sys-time-ns) t-d0)) 1000000.0))
+         (dlrm-v1-p (sh/path-join workdir "dlrm_v1.safetensors"))
+         (_sv1 (must "save dlrm v1" (tr/recsys-checkpoint-save! sess (cdr d-run) dummy-ld dlrm-v1-p)))
+         ;; +1 extra epoch for Stage D v2 hot-reload bundle
+         (d-v2 (train-dlrm-batches-loop! sess (cdr d-run) tr-bs 0.0 0))
+         (dlrm-v2-p (sh/path-join workdir "dlrm_v2.safetensors"))
+         (_sv2 (must "save dlrm v2" (tr/recsys-checkpoint-save! sess (cdr d-v2) dummy-ld dlrm-v2-p)))
+         (_ft1 (must "free tr" (tr/recsys-train-free! sess (cdr d-v2))))
+         (_fld (must "free dld" (dl/recsys-loader-free! sess dummy-ld)))
+         (sf-v1 (must "dec v1" (rm/st-decode (read-file dlrm-v1-p))))
+         (sf-v2 (must "dec v2" (rm/st-decode (read-file dlrm-v2-p))))
+         (ev-v1 (eval-dlrm-ckpt-on-split sf-v1 va-ctr bot-dims top-dims d))
+         (ev-v2 (eval-dlrm-ckpt-on-split sf-v2 va-ctr bot-dims top-dims d)))
+    (list dlrm-ms (car ev-init) (car ev-v1) (car d-run) sf-v1 sf-v2 ev-v1 ev-v2 tcfg tr-ctr va-ctr tr-bs off-h)))
+
+;; Stage A2: Runs 1 untimed warm-up epoch then timed HSTU sequential ranking convergence epochs on GPU.
+;; Returns (list hstu-ms h-init h-fin h-losses).
+(def- run-stage-a2-hstu! ((sess rt/RtSession) (workdir str) (quick-p bool) (h-epochs i64))
+  -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((h-tr-u (if quick-p 512 2048))
+         (h-va-u (if quick-p 128 512))
+         (h-bs 64) (h-s 16) (h-nc 16) (h-voc 256) (h-nh 2) (h-hd 16)
+         (h-lr 4.0e-3) (h-wd 1.0e-2)
+         (tr-hstu (gen-hstu-split h-tr-u h-bs h-s h-nc h-voc 3003))
+         (va-hstu (gen-hstu-split h-va-u h-bs h-s h-nc h-voc 4004))
+         (_eh (export-hstu-dataset! (sh/path-join workdir "hstu_dataset.safetensors")
+                                    tr-hstu va-hstu h-nh h-hd h-epochs h-lr h-wd))
+         (h-tr-bs (upload-hstu-batches-loop! sess tr-hstu 0 nil))
+         (h-va-bs (upload-hstu-batches-loop! sess va-hstu 0 nil))
+         ;; 1 untimed warm-up epoch on a separate model to eliminate cold cuBLAS/PTX JIT startup
+         (h-warm (create-hstu-model! sess h-voc h-nh h-hd ""))
+         (_hw (train-hstu-epoch-loop! sess h-warm h-tr-bs h-bs h-s h-nc h-lr h-wd 0.0 0))
+         (_fhw (free-hstu-model! sess h-warm))
+         (_sw (must "sync hstu warm" (rt/rt-sync sess)))
+         ;; Fresh timed model with bit-identical initial weights
+         (h-mdl (create-hstu-model! sess h-voc h-nh h-hd (sh/path-join workdir "init_hstu.safetensors")))
+         (h-init (eval-hstu-gpu! sess h-mdl va-hstu h-va-bs))
+         (_s2 (must "sync" (rt/rt-sync sess)))
+         (t-h0 (sys-time-ns))
+         (h-losses (train-hstu-epochs-loop! sess h-mdl h-tr-bs h-bs h-s h-nc h-lr h-wd 0 h-epochs nil))
+         (_s3 (must "sync" (rt/rt-sync sess)))
+         (hstu-ms (f64/ (f64 (- (sys-time-ns) t-h0)) 1000000.0))
+         (h-fin (eval-hstu-gpu! sess h-mdl va-hstu h-va-bs))
+         (_fh1 (free-hstu-model! sess h-mdl))
+         (_fh2 (free-hstu-batches! sess h-tr-bs))
+         (_fh3 (free-hstu-batches! sess h-va-bs)))
+    (list hstu-ms h-init h-fin h-losses)))
+
+;; Prints human-readable summaries across Stages A, B, C, D and optional PyTorch parity.
+(def- print-e2e-summary ((epochs i64) (h-epochs i64) (dlrm-ms f64) (hstu-ms f64)
+                          (sm-init rm/MetricsSummary) (sm-v1 rm/MetricsSummary) (d-losses (list f64))
+                          (h-init (list f64)) (h-fin (list f64)) (sb (pair f64 f64))
+                          (q-i8 (list f64)) (q-i4 (list f64)) (i8-delta f64) (i4-delta f64)
+                          (sd (list any)) (pt-json any)) -> bool !io
+  (print (cat "Stage A DLRM-V2 (Alien): Val LogLoss " (f64->str (rm/metricssummary-log-loss sm-init))
+              " -> " (f64->str (rm/metricssummary-log-loss sm-v1))
+              " | AUC " (f64->str (rm/metricssummary-roc-auc sm-init))
+              " -> " (f64->str (rm/metricssummary-roc-auc sm-v1))
+              " | train_losses=" (fmt-f64-json-arr d-losses)
+              " | epoch=" (f64->str (f64/ dlrm-ms (f64 epochs))) " ms"))
+  (print (cat "Stage A HSTU    (Alien): Val LogLoss " (f64->str (at h-init 0))
+              " -> " (f64->str (at h-fin 0)) " | AUC " (f64->str (at h-init 2))
+              " -> " (f64->str (at h-fin 2)) " | NDCG@10 " (f64->str (at h-init 3))
+              " -> " (f64->str (at h-fin 3)) " | epoch=" (f64->str (f64/ hstu-ms (f64 h-epochs))) " ms"))
+  (print (cat "Stage B Resume Parity : loss_diff=" (f64->str (car sb)) " param_diff=" (f64->str (cdr sb))))
+  (print (cat "Stage C Quantization  : INT8 AUC=" (f64->str (at q-i8 0)) " (delta=" (f64->str i8-delta)
+              ", comp=" (f64->str (at q-i8 2)) "x) | INT4 AUC=" (f64->str (at q-i4 0))
+              " (delta=" (f64->str i4-delta) ", comp=" (f64->str (at q-i4 2)) "x)"))
+  (print (cat "Stage D HTTP Soak     : ok=" (str (at sd 0)) " fail=" (str (at sd 1))
+              " v1=" (str (at sd 2)) " v2=" (str (at sd 3))
+              " reload_ok=" (if (at sd 4) "true" "false") " max_drift=" (f64->str (at sd 5))
+              " p50=" (f64->str (at sd 6)) "ms p95=" (f64->str (at sd 7))
+              "ms p99=" (f64->str (at sd 8)) "ms p99.9=" (f64->str (at sd 9))
+              "ms max=" (f64->str (at sd 10)) "ms rps=" (f64->str (at sd 11))))
+  (if (not (null pt-json))
+    (let ((pt-d (get pt-json "dlrm"))
+          (pt-h (get pt-json "hstu")))
+      (print (cat "Stage A DLRM-V2 (PT   ): Val LogLoss " (f64->str (jnum (get pt-d "init_val_logloss")))
+                  " -> " (f64->str (jnum (get pt-d "final_val_logloss")))
+                  " | AUC " (f64->str (jnum (get pt-d "init_val_auc")))
+                  " -> " (f64->str (jnum (get pt-d "final_val_auc")))
+                  " | train_losses=" (str (get pt-d "epoch_losses")) " | epoch=" (f64->str (jnum (get pt-d "epoch_wall_ms"))) " ms"))
+      (print (cat "Stage A HSTU    (PT   ): Val LogLoss " (f64->str (jnum (get pt-h "init_val_logloss")))
+                  " -> " (f64->str (jnum (get pt-h "final_val_logloss")))
+                  " | AUC " (f64->str (jnum (get pt-h "init_val_auc")))
+                  " -> " (f64->str (jnum (get pt-h "final_val_auc")))
+                  " | NDCG@10 " (f64->str (jnum (get pt-h "init_val_ndcg10")))
+                  " -> " (f64->str (jnum (get pt-h "final_val_ndcg10")))
+                  " | epoch=" (f64->str (jnum (get pt-h "epoch_wall_ms"))) " ms"))
+      t)
+    t))
+
+;; Enforces all hard numerical, convergence, quantization, and live-serving gates.
+(def- assert-e2e-gates! ((sm-init rm/MetricsSummary) (sm-v1 rm/MetricsSummary)
+                          (h-init (list f64)) (h-fin (list f64)) (sb (pair f64 f64))
+                          (i8-delta f64) (i4-delta f64) (sd (list any))) -> bool
+  (let ((a-dlrm-ll (rm/metricssummary-log-loss sm-v1))
+        (a-dlrm-auc (rm/metricssummary-roc-auc sm-v1))
+        (a-hstu-ll (at h-fin 0))
+        (a-hstu-auc (at h-fin 2))
+        (a-hstu-ndcg (at h-fin 3)))
+    (assert-true "Stage A DLRM AUC >= 0.80" (f64-ge a-dlrm-auc 0.80))
+    (assert-true "Stage A DLRM LogLoss dropped" (f64< a-dlrm-ll (rm/metricssummary-log-loss sm-init)))
+    (assert-true "Stage A HSTU AUC >= 0.80" (f64-ge a-hstu-auc 0.80))
+    (assert-true "Stage A HSTU LogLoss dropped meaningfully" (f64< a-hstu-ll (f64- (at h-init 0) 0.10)))
+    (assert-true "Stage A HSTU NDCG@10 rose strongly" (f64> a-hstu-ndcg (f64+ (at h-init 3) 0.10)))
+    (assert-true "Stage B resume loss_diff <= 1e-6" (f64-le (car sb) 1.0e-6))
+    (assert-true "Stage B resume param_diff <= 1e-6" (f64-le (cdr sb) 1.0e-6))
+    (assert-true "Stage C INT8 AUC delta <= 0.001" (f64-le i8-delta 0.001))
+    (assert-true "Stage C INT4 AUC delta <= 0.005" (f64-le i4-delta 0.005))
+    (assert-true "Stage D 0 failed requests" (fx= (at sd 1) 0))
+    (assert-true "Stage D reload succeeded" (at sd 4))
+    (assert-true "Stage D served_v2 >= 1" (fx>= (at sd 3) 1))
+    (assert-true "Stage D v1 + v2 == ok" (fx= (fx+ (at sd 2) (at sd 3)) (at sd 0)))
+    (assert-true "Stage D score drift <= 1e-4" (f64-le (at sd 5) 1.0e-4))
+    t))
+
+;; Runs GPU stages (A1, A2, B) inside an active RtSession and returns their results before session teardown.
+(def- run-gpu-stages! ((sess rt/RtSession) (workdir str) (quick-p bool) (epochs i64) (h-epochs i64)
+                       (bot-dims (list i64)) (top-dims (list i64)) (d i64)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((a1 (run-stage-a1-dlrm! sess workdir quick-p epochs bot-dims top-dims d))
+         (a2 (run-stage-a2-hstu! sess workdir quick-p h-epochs))
+         (sb (run-stage-b-checkpoint-resume! sess (at a1 8) (at a1 9) (at a1 11) workdir))
+         (_fc1 (free-ctr-batches! sess (at a1 11)))
+         (_fc2 (must "free offs" (rt/rt-free sess (at a1 12)))))
+    (list a1 a2 sb)))
+
+;; Runs all 4 stages (A, B, C, D) with leak-free cleanup of GPU session and temp workdir on any error.
+(def- run-realworld-e2e! ((backend str) (out-json str) (py-bin str) (skip-pt bool) (quick-p bool))
+  -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((workdir (sh/mktemp-dir "m2_realworld_e2e_"))
+         (rt-bin (resolve-rt-bin!))
+         (bot-dims (list 32 16))
+         (top-dims (list 64 32 1))
+         (d 16)
+         (epochs 3)
+         (h-epochs (if quick-p 6 8))
+         (tr-all
+           (xa-try
+             (lambda ()
+               (let* ((sess (must "rt-start" (rt/rt-start rt-bin backend)))
+                      (gpu-res (xa-try (lambda () (run-gpu-stages! sess workdir quick-p epochs h-epochs bot-dims top-dims d))))
+                      (_rst (xa-try (lambda () (rt/rt-stop sess)))))
+                 (if (not (and (vecp gpu-res) (eq (at gpu-res 0) 'ok)))
+                   (error (str (at gpu-res 1)))
+                   (let* ((gr (at gpu-res 1))
+                          (a1 (at gr 0)) (a2 (at gr 1)) (sb (at gr 2))
+                          (dlrm-ms (at a1 0)) (sm-init (at a1 1)) (sm-v1 (at a1 2)) (d-losses (at a1 3))
+                          (sf-v1 (at a1 4)) (sf-v2 (at a1 5)) (ev-v1 (at a1 6)) (ev-v2 (at a1 7))
+                          (va-ctr (at a1 10))
+                          (hstu-ms (at a2 0)) (h-init (at a2 1)) (h-fin (at a2 2)) (h-losses (at a2 3))
+                          (q-i8 (eval-quant-mode sf-v1 va-ctr bot-dims top-dims d 8 8))
+                          (q-i4 (eval-quant-mode sf-v1 va-ctr bot-dims top-dims d 4 8))
+                          (n-soak (if quick-p 256 2048))
+                          (sd (run-stage-d-serving-soak! sf-v1 sf-v2 va-ctr (cdr ev-v1) (cdr ev-v2)
+                                                         bot-dims top-dims d n-soak workdir))
+                          (pt-json
+                            (if skip-pt nil
+                              (let* ((pt-out (sh/path-join workdir "pt_res.json"))
+                                     (r-pt (sh/exec-timeout 300 nil
+                                             (list py-bin "bench/ml/bench_recsys_realworld_e2e_pt.py"
+                                                   "--workdir" workdir "--device" backend "--out-json" pt-out) "")))
+                                (assert-true (cat "PyTorch parity script failed: " (at r-pt 2)) (fx= (at r-pt 0) 0))
+                                (must "parse pt json" (sj/decode (read-file pt-out))))))
+                          (a-dlrm-auc (rm/metricssummary-roc-auc sm-v1))
+                          (i8-delta (abs-f64 (f64- (at q-i8 0) a-dlrm-auc)))
+                          (i4-delta (abs-f64 (f64- (at q-i4 0) a-dlrm-auc))))
+                     (print-e2e-summary epochs h-epochs dlrm-ms hstu-ms sm-init sm-v1 d-losses
+                                        h-init h-fin sb q-i8 q-i4 i8-delta i4-delta sd pt-json)
+                     (assert-e2e-gates! sm-init sm-v1 h-init h-fin sb i8-delta i4-delta sd)
+                     (if (not (null pt-json))
+                       (verify-and-write-results! out-json backend epochs h-epochs dlrm-ms hstu-ms
+                                                  sm-init sm-v1 d-losses h-init h-fin h-losses
+                                                  sb q-i8 q-i4 i8-delta i4-delta sd pt-json)
+                       t))))))))
+    (sh/rm-rf workdir)
+    (if (not (and (vecp tr-all) (eq (at tr-all 0) 'ok)))
+      (error (str (at tr-all 1)))
+      (progn (print "REALWORLD_RECSYS_E2E_ALL_PASSED") 0))))
+
+;; Formats the complete E2E benchmark results JSON payload.
+(def- format-results-json ((backend str) (git-sha str) (epochs i64) (h-epochs i64)
+                           (dlrm-ms f64) (hstu-ms f64) (d-ep-ms f64) (h-ep-ms f64)
+                           (sm-init rm/MetricsSummary) (sm-v1 rm/MetricsSummary) (d-losses (list f64))
+                           (h-init (list f64)) (h-fin (list f64)) (h-losses (list f64))
+                           (sb (pair f64 f64)) (q-i8 (list f64)) (q-i4 (list f64))
+                           (i8-delta f64) (i4-delta f64) (sd (list any)) (pt-json map)
+                           (d-ll-diff f64) (d-auc-diff f64) (h-ll-diff f64) (h-auc-diff f64)
+                           (h-ndcg-diff f64)) -> str
+  (let* ((pt-d (get pt-json "dlrm"))
+         (pt-h (get pt-json "hstu"))
+         (pt-d-ep-ms (jnum (get pt-d "epoch_wall_ms")))
+         (pt-h-ep-ms (jnum (get pt-h "epoch_wall_ms"))))
+    (cat
+      "{\n"
+      "  \"suite\": \"recsys_realworld_e2e_v1\",\n"
+      "  \"git_commit\": \"" git-sha "\",\n"
+      "  \"backend\": \"" backend "\",\n"
+      "  \"pytorch_device\": \"" (str (get pt-json "device")) "\",\n"
+      "  \"torch_version\": \"" (str (get pt-json "torch_version")) "\",\n"
+      "  \"repro_cmd\": \"./build/alien -O1 --lib-dir lib --file bench/ml/bench_recsys_realworld_e2e.aln --out-elf /tmp/bench_rw_e2e && /tmp/bench_rw_e2e --backend cuda --out-json bench/ml/results_a100_recsys_realworld_e2e.json\",\n"
+      "  \"stage_a_dlrm_v2\": {\n"
+      "    \"dataset\": \"synthetic_criteo_zipf115\",\n"
+      "    \"warmup_epochs\": 1,\n"
+      "    \"epochs\": " (str epochs) ",\n"
+      "    \"alien\": {\n"
+      "      \"init_val_logloss\": " (f64->str (rm/metricssummary-log-loss sm-init)) ",\n"
+      "      \"init_val_auc\": " (f64->str (rm/metricssummary-roc-auc sm-init)) ",\n"
+      "      \"final_val_logloss\": " (f64->str (rm/metricssummary-log-loss sm-v1)) ",\n"
+      "      \"final_val_ne\": " (f64->str (rm/metricssummary-ne sm-v1)) ",\n"
+      "      \"final_val_auc\": " (f64->str (rm/metricssummary-roc-auc sm-v1)) ",\n"
+      "      \"epoch_losses\": " (fmt-f64-json-arr d-losses) ",\n"
+      "      \"epoch_wall_ms\": " (f64->str d-ep-ms) ",\n"
+      "      \"total_train_ms\": " (f64->str dlrm-ms) "\n"
+      "    },\n"
+      "    \"pytorch\": {\n"
+      "      \"init_val_logloss\": " (f64->str (jnum (get pt-d "init_val_logloss"))) ",\n"
+      "      \"init_val_auc\": " (f64->str (jnum (get pt-d "init_val_auc"))) ",\n"
+      "      \"final_val_logloss\": " (f64->str (jnum (get pt-d "final_val_logloss"))) ",\n"
+      "      \"final_val_ne\": " (f64->str (jnum (get pt-d "final_val_ne"))) ",\n"
+      "      \"final_val_auc\": " (f64->str (jnum (get pt-d "final_val_auc"))) ",\n"
+      "      \"epoch_wall_ms\": " (f64->str pt-d-ep-ms) ",\n"
+      "      \"total_train_ms\": " (f64->str (jnum (get pt-d "total_train_ms"))) "\n"
+      "    },\n"
+      "    \"parity\": {\n"
+      "      \"logloss_diff\": " (f64->str d-ll-diff) ",\n"
+      "      \"auc_diff\": " (f64->str d-auc-diff) ",\n"
+      "      \"speedup_vs_pytorch\": " (f64->str (f64/ pt-d-ep-ms d-ep-ms)) "\n"
+      "    }\n"
+      "  },\n"
+      "  \"stage_a_hstu_seq\": {\n"
+      "    \"dataset\": \"synthetic_movielens_jagged\",\n"
+      "    \"warmup_epochs\": 1,\n"
+      "    \"epochs\": " (str h-epochs) ",\n"
+      "    \"alien\": {\n"
+      "      \"init_val_logloss\": " (f64->str (at h-init 0)) ",\n"
+      "      \"init_val_auc\": " (f64->str (at h-init 2)) ",\n"
+      "      \"init_val_ndcg10\": " (f64->str (at h-init 3)) ",\n"
+      "      \"final_val_logloss\": " (f64->str (at h-fin 0)) ",\n"
+      "      \"final_val_auc\": " (f64->str (at h-fin 2)) ",\n"
+      "      \"final_val_ndcg10\": " (f64->str (at h-fin 3)) ",\n"
+      "      \"epoch_losses\": " (fmt-f64-json-arr h-losses) ",\n"
+      "      \"epoch_wall_ms\": " (f64->str h-ep-ms) ",\n"
+      "      \"total_train_ms\": " (f64->str hstu-ms) "\n"
+      "    },\n"
+      "    \"pytorch\": {\n"
+      "      \"init_val_logloss\": " (f64->str (jnum (get pt-h "init_val_logloss"))) ",\n"
+      "      \"init_val_auc\": " (f64->str (jnum (get pt-h "init_val_auc"))) ",\n"
+      "      \"init_val_ndcg10\": " (f64->str (jnum (get pt-h "init_val_ndcg10"))) ",\n"
+      "      \"final_val_logloss\": " (f64->str (jnum (get pt-h "final_val_logloss"))) ",\n"
+      "      \"final_val_auc\": " (f64->str (jnum (get pt-h "final_val_auc"))) ",\n"
+      "      \"final_val_ndcg10\": " (f64->str (jnum (get pt-h "final_val_ndcg10"))) ",\n"
+      "      \"epoch_wall_ms\": " (f64->str pt-h-ep-ms) ",\n"
+      "      \"total_train_ms\": " (f64->str (jnum (get pt-h "total_train_ms"))) "\n"
+      "    },\n"
+      "    \"parity\": {\n"
+      "      \"logloss_diff\": " (f64->str h-ll-diff) ",\n"
+      "      \"auc_diff\": " (f64->str h-auc-diff) ",\n"
+      "      \"ndcg10_diff\": " (f64->str h-ndcg-diff) ",\n"
+      "      \"speedup_vs_pytorch\": " (f64->str (f64/ pt-h-ep-ms h-ep-ms)) "\n"
+      "    }\n"
+      "  },\n"
+      "  \"stage_b_checkpoint_resume\": {\n"
+      "    \"loss_diff\": " (f64->str (car sb)) ",\n"
+      "    \"max_param_diff\": " (f64->str (cdr sb)) "\n"
+      "  },\n"
+      "  \"stage_c_quantization\": {\n"
+      "    \"eval_ref\": \"quant-dlrm-cpu-fp64-ref\",\n"
+      "    \"fp32_val_auc\": " (f64->str (rm/metricssummary-roc-auc sm-v1)) ",\n"
+      "    \"int8_val_auc\": " (f64->str (at q-i8 0)) ",\n"
+      "    \"int8_auc_delta\": " (f64->str i8-delta) ",\n"
+      "    \"int8_compression_vs_fp32\": " (f64->str (at q-i8 2)) ",\n"
+      "    \"int4_val_auc\": " (f64->str (at q-i4 0)) ",\n"
+      "    \"int4_auc_delta\": " (f64->str i4-delta) ",\n"
+      "    \"int4_compression_vs_fp32\": " (f64->str (at q-i4 2)) "\n"
+      "  },\n"
+      "  \"stage_d_http_serving_soak\": {\n"
+      "    \"serving_backend\": \"cpu\",\n"
+      "    \"requests_ok\": " (str (at sd 0)) ",\n"
+      "    \"requests_failed\": " (str (at sd 1)) ",\n"
+      "    \"served_v1\": " (str (at sd 2)) ",\n"
+      "    \"served_v2\": " (str (at sd 3)) ",\n"
+      "    \"hot_reload_ok\": " (if (at sd 4) "true" "false") ",\n"
+      "    \"max_score_drift\": " (f64->str (at sd 5)) ",\n"
+      "    \"p50_ms\": " (f64->str (at sd 6)) ",\n"
+      "    \"p95_ms\": " (f64->str (at sd 7)) ",\n"
+      "    \"p99_ms\": " (f64->str (at sd 8)) ",\n"
+      "    \"p999_ms\": " (f64->str (at sd 9)) ",\n"
+      "    \"max_ms\": " (f64->str (at sd 10)) ",\n"
+      "    \"throughput_rps\": " (f64->str (at sd 11)) "\n"
+      "  }\n"
+      "}\n")))
+
+;; Verifies PyTorch CUDA device & convergence parity tolerances and writes the clean JSON results file.
+(def- verify-and-write-results! ((out-json str) (backend str) (epochs i64) (h-epochs i64) (dlrm-ms f64) (hstu-ms f64)
+                                  (sm-init rm/MetricsSummary) (sm-v1 rm/MetricsSummary) (d-losses (list f64))
+                                  (h-init (list f64)) (h-fin (list f64)) (h-losses (list f64))
+                                  (sb (pair f64 f64)) (q-i8 (list f64)) (q-i4 (list f64))
+                                  (i8-delta f64) (i4-delta f64) (sd (list any)) (pt-json map)) -> bool (!io !fs !exec !try)
+  (assert-true "PyTorch ran on cuda" (equal (get pt-json "device") "cuda"))
+  (let* ((pt-d (get pt-json "dlrm"))
+         (pt-h (get pt-json "hstu"))
+         (d-ll-diff (abs-f64 (f64- (rm/metricssummary-log-loss sm-v1) (jnum (get pt-d "final_val_logloss")))))
+         (d-auc-diff (abs-f64 (f64- (rm/metricssummary-roc-auc sm-v1) (jnum (get pt-d "final_val_auc")))))
+         (h-ll-diff (abs-f64 (f64- (at h-fin 0) (jnum (get pt-h "final_val_logloss")))))
+         (h-auc-diff (abs-f64 (f64- (at h-fin 2) (jnum (get pt-h "final_val_auc")))))
+         (h-ndcg-diff (abs-f64 (f64- (at h-fin 3) (jnum (get pt-h "final_val_ndcg10")))))
+         (d-ep-ms (f64/ dlrm-ms (f64 epochs)))
+         (h-ep-ms (f64/ hstu-ms (f64 h-epochs)))
+         (pt-d-ep-ms (jnum (get pt-d "epoch_wall_ms")))
+         (pt-h-ep-ms (jnum (get pt-h "epoch_wall_ms"))))
+    (print (cat "Stage A PyTorch Parity DLRM: ll_diff=" (f64->str d-ll-diff)
+                " auc_diff=" (f64->str d-auc-diff)
+                " | PT epoch=" (f64->str pt-d-ep-ms) "ms vs Alien=" (f64->str d-ep-ms) "ms ("
+                (f64->str (f64/ pt-d-ep-ms d-ep-ms)) "x)"))
+    (print (cat "Stage A PyTorch Parity HSTU: ll_diff=" (f64->str h-ll-diff)
+                " auc_diff=" (f64->str h-auc-diff) " ndcg10_diff=" (f64->str h-ndcg-diff)
+                " | PT epoch=" (f64->str pt-h-ep-ms) "ms vs Alien=" (f64->str h-ep-ms) "ms ("
+                (f64->str (f64/ pt-h-ep-ms h-ep-ms)) "x)"))
+    (assert-true "DLRM LogLoss parity <= 0.005" (f64-le d-ll-diff 0.005))
+    (assert-true "DLRM AUC parity <= 0.003" (f64-le d-auc-diff 0.003))
+    (assert-true "HSTU LogLoss parity <= 0.005" (f64-le h-ll-diff 0.005))
+    (assert-true "HSTU AUC parity <= 0.003" (f64-le h-auc-diff 0.003))
+    (assert-true "HSTU NDCG@10 parity <= 1e-4" (f64-le h-ndcg-diff 1.0e-4))
+    (if (fx> (len out-json) 0)
+      (let* ((git-sha (current-git-commit))
+             (body (format-results-json backend git-sha epochs h-epochs dlrm-ms hstu-ms d-ep-ms h-ep-ms
+                                        sm-init sm-v1 d-losses h-init h-fin h-losses sb q-i8 q-i4
+                                        i8-delta i4-delta sd pt-json d-ll-diff d-auc-diff
+                                        h-ll-diff h-auc-diff h-ndcg-diff)))
+        (assert-true (cat "write " out-json) (sh/write-atomic out-json body 420)))
+      t)))
+
+;; CLI entrypoint for bench_recsys_realworld_e2e.aln (CUDA only).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((specs (list
+                  (list "backend" 'str "" "cuda" "Compute backend (cuda only)")
+                  (list "out-json" 'str "" "" "Optional path to write JSON benchmark results")
+                  (list "py-bin" 'str "" (sh/getenv-or "ALIEN_PY_BIN" "python3") "Python runner with PyTorch")
+                  (list "skip-pt" 'flag "" nil "Skip PyTorch parity baseline")
+                  (list "quick" 'flag "" nil "Run smaller quick validation dataset")))
+         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (str (cdr parsed))) 1)
+      (let* ((opts (cdr parsed))
+             (backend (get opts "backend")))
+        (if (not (equal backend "cuda"))
+          (progn (print-err (cat "ERROR: bench_recsys_realworld_e2e only supports --backend cuda (got '" backend "')")) 1)
+          (run-realworld-e2e! backend (get opts "out-json")
+                              (get opts "py-bin") (get opts "skip-pt") (get opts "quick")))))))

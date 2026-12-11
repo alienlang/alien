@@ -1,0 +1,1337 @@
+;;; lib/ml/recsys_serve_cli.aln -- Daemon IPC, worker pool, and CLI helpers for RecSys serving v2.5.
+;;;
+;;; Extracted from examples/ml/serve_recsys.aln so the serving entrypoint stays compact while
+;;; keeping the hardened ACR SHM/AF_UNIX daemon session, worker actor, and CLI/bootstrap helpers
+;;; reusable across serving binaries and E2E harnesses.
+
+(module ml.recsys_serve_cli
+  (import acr_net :as net)
+  (import sjson :as sjson)
+  (import str :as strx)
+  (import cli :as cli)
+  (import sh :as sh)
+  (import ml.recsys_serve :as rs)
+  (import ml.serve_quant :as sq)
+  (export
+    RtSess make-rtsess rtsess-p rtsess-proc rtsess-daemon-pid rtsess-inner-pid
+    rtsess-sock rtsess-backend rtsess-dir rtsess-shm-handle rtsess-shm-cap
+    rtsess-transport rtsess-rpc-timeout-ms rtsess-notify rtsess-wid
+    rtsess-reader rtsess-generation rtsess-restart-on-timeout
+    next-rpc-id int-in-bounds-p parse-i64-res
+    kill-pid-9! safe-cleanup-sess-dir! kill-and-reap-daemon!
+    rts-start! rts-attach! rts-rpc-tmo! rts-rpc! rts-info-leaks!
+    rts-ping-ok! rts-stop! rts-abort! rts-rpc-i64!
+    rts-upload-bytes! rts-download-bytes! sess-link
+    HttpReply make-httpreply httpreply-p httpreply-receiver httpreply-nonce
+    httpreply-relay httpreply-worker httpreply-batch
+    http-reply-target send-http-reply!
+    QueuedReq make-queuedreq queuedreq-p queuedreq-reply queuedreq-req
+    queuedreq-is-bin queuedreq-enqueue-ns queuedreq-wire-bytes
+    queuedreq-deadline-ns queuedreq-wire queuedreq-n-items
+    queuedreq-with-req queuedreq-with-wire
+    queuedreq-src queued-to-reqs remaining-ms
+    WorkerCfg make-workercfg workercfg-p workercfg-rt-bin workercfg-backend
+    workercfg-threads-per-worker workercfg-engine workercfg-shm-mode
+    workercfg-rpc-timeout-ms workercfg-max-batch workercfg-restart-p
+    WState make-wstate wstate-p wstate-sess wstate-mdl wstate-staged
+    wstate-dir wstate-stopped
+    live-sess-p dead-sess worker-actor-loop reply-batch-unavailable-loop
+    shm-wait-capacity cli-specs write-port-file! resolve-rt-bin!
+    shutdown-scheduler! select-shm-mode cleanup-init-workers!
+    init-daemons-loop! spawn-worker-actors-loop
+    pvec-fill-i64 pvec-fill-str inflight-init
+    resolve-engine resolve-recommend!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Daemon process management (#230: exact PIDs, reap-once, session-dir cleanup)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Live daemon session: launcher PID, inner daemon PID (from the session dir; differs when a wrapper or proxy
+  ;; interposes), AF_UNIX socket and optional SHM ring, per-RPC stall threshold, owning pool slot, frame reader,
+  ;; generation, and the restart-on-timeout fault policy.
+  (struct RtSess
+    (proc i64)
+    (daemon-pid i64)
+    (inner-pid i64)
+    (sock i64)
+    (backend str)
+    (dir str)
+    (shm-handle i64)
+    (shm-cap i64)
+    (transport str)
+    (rpc-timeout-ms i64)
+    (notify (? pid))
+    (wid i64)
+    (reader (? pid))
+    (generation i64)
+    (restart-on-timeout bool))
+
+  ;; Uses the monotonic clock for the positive ID of the session's single outstanding V1 command.
+  (def next-rpc-id () -> i64 !io
+    (fx+ 1 (fxand (net/acr-monotonic-ns) 72057594037927935)))
+
+  ;; Returns t iff v is an exact integer within the inclusive fixnum range [lo, hi] (BigInt-safe).
+  (def int-in-bounds-p ((v any) (lo i64) (hi i64)) -> bool
+    (and (numberp v) (not (f64p v)) (>= v lo) (<= v hi)))
+
+  ;; Parses a strict decimal fixnum token within 61-bit signed bounds, returning (ok . i64) or (err . msg).
+  (def parse-i64-res ((tok str) (ctx str)) -> (pair sym any)
+    (let ((v (strx/parse-int-strict (strx/trim tok))))
+      (cond
+        ((null v) (cons 'err (cat ctx ": expected integer, got " tok)))
+        ((or (< v -1152921504606846976) (> v 1152921504606846975))
+         (cons 'err (cat ctx ": integer overflows fixnum range: " tok)))
+        (t (cons 'ok v)))))
+
+  ;; Returns a copy of sess with proc, PIDs, socket, SHM ring and dir cleared after reaping (never signalled again).
+  (def- rtsess-mark-reaped ((sess RtSess)) -> RtSess
+    (make-rtsess 0 0 0 -1 (rtsess-backend sess) "" 0 0 (rtsess-transport sess) (rtsess-rpc-timeout-ms sess)
+                 (rtsess-notify sess) (rtsess-wid sess) nil (rtsess-generation sess)
+                 (rtsess-restart-on-timeout sess)))
+
+  ;; Returns a copy of sess whose transport handles are marked closed so every later RPC fails fast.
+  (def- rtsess-mark-closed ((sess RtSess)) -> RtSess
+    (rtsess-with-shm-handle (rtsess-with-sock sess -1) 0))
+
+  ;; Extracts the daemon OS PID embedded in session dir ".../alien-ml-<uid>-<pid>-<nonce>", or 0.
+  (def- parse-sess-dir-pid ((sess-dir str)) -> i64
+    (let ((base (sh/basename sess-dir)))
+      (if (strx/starts-with base "alien-ml-")
+        (let ((parts (strx/split-char (sub base 9 (len base)) 45)))
+          (if (fx>= (len parts) 3)
+            (let ((p (strx/parse-int-strict (nth 1 parts))))
+              (if (int-in-bounds-p p 1 2147483647) p 0))
+            0))
+        0)))
+
+  ;; Sends SIGKILL to os-pid when positive (waking and terminating even SIGSTOPped daemons).
+  (def kill-pid-9! ((os-pid i64)) -> bool (!exec !try)
+    (if (fx> os-pid 0)
+      (progn
+        (xa-try (lambda () (progn (sys-exec (list "kill" "-9" (str os-pid)) "") t)))
+        t)
+      t))
+
+  ;; Removes a killed daemon's session directory under /dev/shm/alien-ml-* or /tmp/alien-ml-*.
+  (def safe-cleanup-sess-dir! ((sess-dir str)) -> bool (!fs !fs-ro !exec !try)
+    (if (and (fx> (len sess-dir) 0)
+             (or (strx/starts-with sess-dir "/dev/shm/alien-ml-")
+                 (strx/starts-with sess-dir "/tmp/alien-ml-"))
+             (not (strx/contains sess-dir "..")))
+      (progn
+        (xa-try (lambda () (sh/rm-rf sess-dir)))
+        t)
+      t))
+
+  ;; Force-kills a retired/hung/crashed daemon (and a distinct inner daemon) BEFORE proc-wait so SIGSTOP cannot hang.
+  (def kill-and-reap-daemon! ((ph i64) (daemon-pid i64) (inner-pid i64)
+                               (sess-dir str)) -> bool (!fs !fs-ro !exec !try)
+    (kill-pid-9! daemon-pid)
+    (if (and (fx> inner-pid 0) (not (fx= inner-pid daemon-pid)))
+      (kill-pid-9! inner-pid)
+      t)
+    (if (fx> ph 0)
+      (progn
+        (xa-try (lambda () (proc-write ph nil)))
+        (xa-try (lambda () (proc-wait ph)))
+        t)
+      t)
+    (safe-cleanup-sess-dir! sess-dir)
+    t)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Daemon startup and transport negotiation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maps a V1 dtype name string to its binary SHM RtDtype code, or -1 if unknown.
+  (def- shm-dtype-code ((dt-s str)) -> i64
+    (cond
+      ((equal dt-s "f32") 0)
+      ((equal dt-s "f64") 1)
+      ((equal dt-s "i32") 2)
+      ((equal dt-s "u32") 3)
+      ((equal dt-s "i64") 4)
+      ((equal dt-s "u64") 5)
+      ((equal dt-s "bool") 6)
+      ((equal dt-s "f16") 7)
+      ((equal dt-s "bf16") 8)
+      ((equal dt-s "u8") 9)
+      (t -1)))
+
+  ;; Negotiates SHM over AF_UNIX. Zero keeps the clean socket; -1 requires a fresh AF_UNIX session.
+  (def- try-enable-shm! ((fd i64) (tmo-ms i64)) -> (pair i64 i64) (!net !try)
+    (let ((wr1 (xa-try (lambda () (unix-write-bounded fd "V1 2 SHM_INIT 4194304\n" tmo-ms)))))
+      (if (or (not (eq (at wr1 0) 'ok)) (null (at wr1 1)))
+        (cons -1 0)
+        (let ((rd1 (xa-try (lambda () (unix-read-line-bounded fd 8388608 tmo-ms)))))
+          (if (or (not (eq (at rd1 0) 'ok)) (null (at rd1 1)))
+            (cons -1 0)
+            (let* ((resp1 (strx/rstrip-nl (at rd1 1)))
+                   (parts (strx/split-ws resp1)))
+              (if (or (not (fx= (len parts) 5))
+                      (not (equal (nth 0 parts) "OK"))
+                      (not (equal (nth 1 parts) "2"))
+                      (not (equal (nth 2 parts) "SHM")))
+                (if (strx/starts-with resp1 "ERR 2 ") (cons 0 0) (cons -1 0))
+                (let* ((shm-path (nth 3 parts))
+                       (att (xa-try (lambda () (shm-ring-attach shm-path)))))
+                  (if (or (not (eq (at att 0) 'ok))
+                          (null (at att 1))
+                          (not (numberp (at att 1)))
+                          (fx<= (at att 1) 0))
+                    (cons 0 0)
+                    (let* ((shm-h (at att 1))
+                           (wr2 (xa-try (lambda () (unix-write-bounded fd "V1 3 SHM_ENTER\n" tmo-ms)))))
+                      (if (or (not (eq (at wr2 0) 'ok)) (null (at wr2 1)))
+                        (progn (xa-try (lambda () (shm-ring-close shm-h))) (cons -1 0))
+                        (let ((rd2 (xa-try (lambda () (unix-read-line-bounded fd 8388608 tmo-ms)))))
+                          (if (and (eq (at rd2 0) 'ok)
+                                   (stringp (at rd2 1))
+                                   (equal (strx/rstrip-nl (at rd2 1)) "OK 3 SHM_READY"))
+                            (cons shm-h 4194304)
+                            (progn (xa-try (lambda () (shm-ring-close shm-h))) (cons -1 0)))))))))))))))
+
+  ;; Reads one launcher/daemon stdout line on a helper actor so a silent child cannot hold a worker forever.
+  (def- read-startup-line! ((ph i64) (tmo-ms i64)) -> (pair sym any) (!io !actors !exec !try)
+    (let* ((owner (self)) (id (next-rpc-id)))
+      (spawn (lambda () (send owner (list 'startup-line id (xa-try (lambda () (proc-read-line ph)))))) nil)
+      (recv-match
+        ((list 'startup-line ref result) :when (fx= ref id)
+         (if (and (eq (at result 0) 'ok) (stringp (at result 1))) (cons 'ok (at result 1)) (cons 'err nil)))
+        ((:after tmo-ms) (cons 'err nil)))))
+
+  ;; Spawns the runtime under a fixed sh launcher that prints its exact PID before exec, bounds the READY
+  ;; handshake, connects AF_UNIX and negotiates SHM when shm-mode is "shm", or "auto" without an interposer
+  ;; (a wrapper/proxy whose session-dir PID differs keeps AF_UNIX so it stays in the data path).
+  (def rts-start! ((rt-bin str) (backend str) (threads-per-worker i64) (shm-mode str)
+                    (rpc-timeout-ms i64) (restart-p bool)) -> (pair sym any) (!io !fs !fs-ro !net !exec !try !actors)
+    (let* ((env-bin (if (fx> threads-per-worker 0) (sh/sys-which "env") nil))
+           (argv (if (and (fx> threads-per-worker 0) (stringp env-bin))
+                   (list env-bin (cat "ALIEN_ML_THREADS=" (str threads-per-worker)) rt-bin "--backend" backend)
+                   (list rt-bin "--backend" backend)))
+           (launch (append (list "/bin/sh" "-c" "printf '%s\\n' \"$$\"; exec \"$@\"" "alien-ml-rt") argv))
+           (spr (xa-try (lambda () (proc-spawn launch)))))
+      (if (not (eq (at spr 0) 'ok))
+        (cons 'err (cat "rts-start: proc-spawn failed: " (str (at spr 1))))
+        (let* ((ph (at spr 1))
+               (pl (read-startup-line! ph 5000))
+               (pr (if (eq (car pl) 'ok) (parse-i64-res (cdr pl) "launcher pid") (cons 'err nil)))
+               (dpid (if (and (eq (car pr) 'ok) (int-in-bounds-p (cdr pr) 1 2147483647)) (cdr pr) 0))
+               (rl (if (fx> dpid 0) (read-startup-line! ph 5000) (cons 'err nil))))
+          (if (eq (car rl) 'err)
+            (progn
+              (kill-and-reap-daemon! ph dpid 0 "")
+              (cons 'err "rts-start: READY timeout or EOF"))
+            (let* ((line (strx/trim (cdr rl)))
+                   (parts (strx/split-ws line)))
+              (if (or (not (fx= (len parts) 4)) (not (equal (car parts) "READY")))
+                (progn
+                  (kill-and-reap-daemon! ph dpid 0 "")
+                  (cons 'err (cat "rts-start: malformed READY handshake: " (if (fx> (len line) 64) (sub line 0 64) line))))
+                (let* ((sock-path (nth 1 parts))
+                       (sess-dir (nth 2 parts))
+                       (actual-be (nth 3 parts))
+                       (ipid (parse-sess-dir-pid sess-dir))
+                       (conn (xa-try (lambda () (unix-connect sock-path)))))
+                  (if (or (not (eq (at conn 0) 'ok))
+                          (null (at conn 1))
+                          (not (numberp (at conn 1)))
+                          (fx< (at conn 1) 0))
+                    (progn
+                      (kill-and-reap-daemon! ph dpid ipid sess-dir)
+                      (cons 'err (cat "rts-start: unix-connect failed on " sock-path)))
+                    (let* ((fd (at conn 1))
+                           (interposed (not (fx= ipid dpid)))
+                           (want-shm (or (equal shm-mode "shm") (and (equal shm-mode "auto") (not interposed))))
+                           (shm-info (if want-shm (try-enable-shm! fd rpc-timeout-ms) (cons 0 0)))
+                           (shm-h (car shm-info)))
+                      (if (fx< shm-h 0)
+                        (progn
+                          (xa-try (lambda () (unix-close fd)))
+                          (kill-and-reap-daemon! ph dpid ipid sess-dir)
+                          (rts-start! rt-bin backend threads-per-worker "unix" rpc-timeout-ms restart-p))
+                        (cons 'ok (make-rtsess ph dpid ipid fd actual-be sess-dir shm-h (cdr shm-info)
+                                               (if (fx> shm-h 0) "shm" "unix") rpc-timeout-ms nil -1 nil
+                                               (next-rpc-id) restart-p)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Correlated V1 RPC over SHM / AF_UNIX
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reads complete AF_UNIX frames independently of the worker's soft stall timer. The hard read deadline is
+  ;; terminal: callers kill/reap the daemon instead of reading any remainder as a subsequent reply.
+  (def- rts-reader-loop ((fd i64)) -> sym (!net !actors !try)
+    (let ((msg (recv)))
+      (if (eq msg 'stop)
+        'stopped
+        (let* ((owner (nth 0 msg))
+               (ref (nth 1 msg))
+               (rd (xa-try (lambda () (unix-read-line-bounded fd 8388608 60000)))))
+          (send owner (list 'rpc-reply ref (if (eq (at rd 0) 'ok) (at rd 1) nil)))
+          (if (and (eq (at rd 0) 'ok) (stringp (at rd 1))) (rts-reader-loop fd) 'dead)))))
+
+  ;; Attaches the coordinator listener and the AF_UNIX frame reader after a worker has loaded its model.
+  (def rts-attach! ((sess RtSess) (coord pid) (wid i64)) -> RtSess (!net !actors !try)
+    (let* ((fd (rtsess-sock sess))
+           (reader (if (and (equal (rtsess-transport sess) "unix") (fx>= fd 0))
+                     (spawn (lambda () (rts-reader-loop fd)) nil)
+                     nil)))
+      (rtsess-with-reader (rtsess-with-wid (rtsess-with-notify sess coord) wid) reader)))
+
+  ;; Reports a link transition to the owning pool slot; startup has no listener.
+  (def- rts-notify! ((sess RtSess) (state sym)) -> bool (!actors)
+    (let ((np (rtsess-notify sess)))
+      (if (not (null np)) (send np (list 'link-state (rtsess-wid sess) state)) nil)
+      t))
+
+  ;; Closes the transport handles so cleanup RPCs fail fast. Fail-closed links report 'dead; restart-mode links
+  ;; return an "rts-restart: " error instead so the worker kills, respawns and reloads the daemon.
+  (def- rts-link-dead! ((sess RtSess) (msg str)) -> (pair sym any) (!net !actors !try)
+    (let ((h (rtsess-shm-handle sess)))
+      (if (fx> h 0) (xa-try (lambda () (shm-ring-close h))) nil))
+    (if (fx>= (rtsess-sock sess) 0) (xa-try (lambda () (unix-close (rtsess-sock sess)))) nil)
+    (if (rtsess-restart-on-timeout sess)
+      (cons 'err (cat "rts-restart: " msg))
+      (progn
+        (rts-notify! sess 'dead)
+        (cons 'err (cat "rts-link: " msg)))))
+
+  ;; Returns the request-ID token of a daemon reply body (the text after "OK " or "ERR ").
+  (def- reply-id-token ((rest str)) -> str
+    (let ((p (strx/index-of rest " ")))
+      (if (fx< p 0) rest (sub rest 0 p))))
+
+  ;; Classifies one daemon reply line against the expected ID as (ok . payload), (err . msg), or (desync . msg).
+  (def- classify-rt-reply ((resp str) (id-str str)) -> (pair sym str)
+    (cond
+      ((strx/starts-with resp "OK ")
+       (let* ((rest (sub resp 3 (len resp)))
+              (rid (reply-id-token rest)))
+         (cond
+           ((not (equal rid id-str)) (cons 'desync (cat "response id mismatch: " rid)))
+           ((fx= (len rid) (len rest)) (cons 'ok ""))
+           (t (cons 'ok (sub rest (fx+ (len rid) 1) (len rest)))))))
+      ((strx/starts-with resp "ERR ")
+       (let* ((rest (sub resp 4 (len resp)))
+              (rid (reply-id-token rest)))
+         (cond
+           ((not (equal rid id-str)) (cons 'desync (cat "response id mismatch: " rid)))
+           ((fx= (len rid) (len rest)) (cons 'desync "malformed daemon ERR response"))
+           (t (cons 'err (cat "rts-rpc: " resp))))))
+      (t (cons 'desync (cat "malformed daemon reply: " (if (fx> (len resp) 64) (sub resp 0 64) resp))))))
+
+  ;; Matches a reply on either transport; a mismatched OK or ERR, or a poisoned session, retires the link.
+  (def- rts-match-reply! ((sess RtSess) (resp any) (id-str str)) -> (pair sym any) (!net !actors !try)
+    (if (not (stringp resp))
+      (rts-link-dead! sess "runtime daemon connection closed or failed")
+      (let ((cr (classify-rt-reply (strx/rstrip-nl resp) id-str)))
+        (cond
+          ((eq (car cr) 'desync) (rts-link-dead! sess (cdr cr)))
+          ((and (eq (car cr) 'err) (strx/contains (cdr cr) " ERR_SESSION_POISONED "))
+           (rts-link-dead! sess "daemon reported a poisoned session"))
+          (t cr)))))
+
+  ;; Waits for the reply to id-str. Fail-closed: one soft stall notification after tmo, then the very same frame
+  ;; read continues (no second RPC, so a late reply can never desync). Restart mode: a timeout is terminal.
+  (def- rts-await-reply! ((sess RtSess) (id-str str) (tmo i64)) -> (pair sym any) (!net !actors !try)
+    (let ((rd (recv-match
+                ((list 'rpc-reply r body) :when (equal r id-str) (cons 'reply body))
+                ((:after tmo) nil))))
+      (cond
+        ((not (null rd)) (rts-match-reply! sess (cdr rd) id-str))
+        ((rtsess-restart-on-timeout sess)
+         (rts-link-dead! sess (cat "daemon timed out within " (str tmo) " ms")))
+        (t
+         (rts-notify! sess 'stalled)
+         (let ((result (recv-match
+                         ((list 'rpc-reply r body) :when (equal r id-str)
+                          (rts-match-reply! sess body id-str))
+                         ((:after 61000) (rts-link-dead! sess "hard daemon reply deadline exceeded")))))
+           (if (not (sq/link-fatal-err-p (if (eq (car result) 'err) (str (cdr result)) "")))
+             (rts-notify! sess 'ok)
+             nil)
+           result)))))
+
+  ;; Sends one V1 command and returns its own response. A ring timeout is terminal (no wait-only primitive);
+  ;; a closed session fails fast.
+  (def rts-rpc-tmo! ((sess RtSess) (cmd str) (tmo i64)) -> (pair sym any) (!io !net !actors !try)
+    (let* ((id-str (str (next-rpc-id)))
+           (wire (cat "V1 " id-str " " cmd))
+           (shm-h (rtsess-shm-handle sess)))
+      (cond
+        ((fx> shm-h 0)
+         (let ((rr (xa-try (lambda () (shm-ring-call shm-h wire tmo)))))
+           (cond
+             ((and (eq (at rr 0) 'ok) (stringp (at rr 1))) (rts-match-reply! sess (at rr 1) id-str))
+             ((eq (at rr 0) 'ok) (rts-link-dead! sess (cat "SHM call timed out within " (str tmo) " ms")))
+             (t (rts-link-dead! sess "SHM call failed (ring closed or daemon gone)")))))
+        ((fx< (rtsess-sock sess) 0) (rts-link-dead! sess "session closed"))
+        (t
+         (let* ((fd (rtsess-sock sess))
+                (wr (xa-try (lambda () (unix-write-bounded fd (cat wire "\n") tmo))))
+                (reader (rtsess-reader sess)))
+           (cond
+             ((or (not (eq (at wr 0) 'ok)) (null (at wr 1)))
+              (rts-link-dead! sess "socket write failed"))
+             ((null reader)
+              (let ((rd (xa-try (lambda () (unix-read-line-bounded fd 8388608 tmo)))))
+                (if (eq (at rd 0) 'ok)
+                  (rts-match-reply! sess (at rd 1) id-str)
+                  (rts-link-dead! sess (cat "no daemon reply within " (str tmo) " ms")))))
+             (t
+              (send reader (list (self) id-str))
+              (let ((soft (rtsess-rpc-timeout-ms sess)))
+                (rts-await-reply! sess id-str (if (fx< tmo soft) tmo soft))))))))))
+
+  ;; Uses the session's configured per-RPC stall threshold.
+  (def rts-rpc! ((sess RtSess) (cmd str)) -> (pair sym any) (!io !net !actors !try)
+    (rts-rpc-tmo! sess cmd (rtsess-rpc-timeout-ms sess)))
+
+  ;; Extracts a key=value integer field from a whitespace-tokenized daemon INFO payload.
+  (def- find-info-kv-loop ((parts (list str)) (prefix str)) -> (? i64)
+    (cond
+      ((null parts) nil)
+      ((strx/starts-with (car parts) prefix)
+       (let ((r (parse-i64-res (sub (car parts) (len prefix) (len (car parts))) "rts-info")))
+         (if (eq (car r) 'ok) (cdr r) nil)))
+      (t (find-info-kv-loop (cdr parts) prefix))))
+
+  ;; Queries daemon INFO and returns (ok . (active-handles . active-blobs)) or (err . msg).
+  (def rts-info-leaks! ((sess RtSess)) -> (pair sym any) (!io !net !actors !try)
+    (let ((ri (rts-rpc! sess "INFO")))
+      (if (eq (car ri) 'err)
+        ri
+        (let* ((parts (strx/split-ws (cdr ri)))
+               (ah (find-info-kv-loop parts "active_handles="))
+               (ab (find-info-kv-loop parts "active_blobs=")))
+          (if (or (null ah) (null ab))
+            (cons 'err "rts-info: missing active_handles or active_blobs")
+            (cons 'ok (cons ah ab)))))))
+
+  ;; Sends a PING health check with the session stall threshold returning t iff daemon replies PONG.
+  (def rts-ping-ok! ((sess RtSess)) -> bool (!io !net !actors !try)
+    (let ((r (rts-rpc! sess "PING")))
+      (and (eq (car r) 'ok) (equal (cdr r) "PONG"))))
+
+  ;; Stops the idle frame-reader actor before the owner closes the session.
+  (def- rts-stop-reader! ((sess RtSess)) -> bool !actors
+    (let ((reader (rtsess-reader sess)))
+      (if (null reader) nil (send reader 'stop))
+      t))
+
+  ;; Sends a bounded SHUTDOWN, closes the transport, kills+reaps a hung daemon, and returns a cleared RtSess
+  ;; (no-op when the session was already reaped, so a recycled PID is never signalled).
+  (def rts-stop! ((sess RtSess)) -> RtSess (!io !fs !fs-ro !net !actors !exec !try)
+    (if (and (fx<= (rtsess-proc sess) 0) (fx<= (rtsess-daemon-pid sess) 0) (fx<= (rtsess-inner-pid sess) 0))
+      sess
+      (let* ((_sr (rts-stop-reader! sess))
+             (open-p (or (fx> (rtsess-shm-handle sess) 0) (fx>= (rtsess-sock sess) 0)))
+             (sd-tmo (if (fx< (rtsess-rpc-timeout-ms sess) 2000) (rtsess-rpc-timeout-ms sess) 2000))
+             (r (if open-p
+                  (rts-rpc-tmo! (rtsess-with-notify (rtsess-with-reader sess nil) nil) "SHUTDOWN" sd-tmo)
+                  (cons 'err "session closed"))))
+        (let ((shm-h (rtsess-shm-handle sess)))
+          (if (fx> shm-h 0) (xa-try (lambda () (shm-ring-close shm-h))) nil))
+        (if (fx>= (rtsess-sock sess) 0) (xa-try (lambda () (unix-close (rtsess-sock sess)))) nil)
+        (if (eq (car r) 'ok)
+          (progn
+            (xa-try (lambda () (proc-write (rtsess-proc sess) nil)))
+            (xa-try (lambda () (proc-wait (rtsess-proc sess))))
+            (safe-cleanup-sess-dir! (rtsess-dir sess))
+            (rtsess-mark-reaped sess))
+          (progn
+            (kill-and-reap-daemon! (rtsess-proc sess) (rtsess-daemon-pid sess) (rtsess-inner-pid sess) (rtsess-dir sess))
+            (rtsess-mark-reaped sess))))))
+
+  ;; Immediately closes the transport, SIGKILLs+reaps the daemon, removes its session dir, and returns a cleared RtSess.
+  (def rts-abort! ((sess RtSess)) -> RtSess (!io !fs !fs-ro !net !exec !try !actors)
+    (rts-stop-reader! sess)
+    (let ((shm-h (rtsess-shm-handle sess)))
+      (if (fx> shm-h 0) (xa-try (lambda () (shm-ring-close shm-h))) nil))
+    (if (fx>= (rtsess-sock sess) 0) (xa-try (lambda () (unix-close (rtsess-sock sess)))) nil)
+    (if (or (fx> (rtsess-proc sess) 0) (fx> (rtsess-daemon-pid sess) 0) (fx> (rtsess-inner-pid sess) 0))
+      (kill-and-reap-daemon! (rtsess-proc sess) (rtsess-daemon-pid sess) (rtsess-inner-pid sess) (rtsess-dir sess))
+      nil)
+    (rtsess-mark-reaped sess))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tensor upload / download (SHM binary frames, inline hex, or session-dir blobs)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Accepts only numeric blob IDs and direct files beneath the private daemon session directory.
+  (def- valid-blob-location-p ((sess RtSess) (payload str) (sp i64)) -> bool
+    (and (fx> sp 0)
+         (let* ((id (parse-i64-res (sub payload 0 sp) "blob"))
+                (path (sub payload (fx+ sp 1) (len payload)))
+                (base (cat (rtsess-dir sess) "/")))
+           (and (eq (car id) 'ok) (fx>= (cdr id) 0)
+                (strx/starts-with path base) (fx> (len path) (len base))
+                (fx< (string-find path "/" (len base)) 0)
+                (not (equal (sub path (len base) (len path)) "."))
+                (not (equal (sub path (len base) (len path)) ".."))))))
+
+  ;; Sends an RPC expecting a single non-negative integer handle; a malformed one retires the link.
+  (def rts-rpc-i64! ((sess RtSess) (cmd str) (ctx str)) -> (pair sym any) (!io !net !actors !try)
+    (let ((r (rts-rpc! sess cmd)))
+      (if (eq (car r) 'err)
+        r
+        (let ((parsed (parse-i64-res (cdr r) ctx)))
+          (if (and (eq (car parsed) 'ok) (fx>= (cdr parsed) 0))
+            parsed
+            (rts-link-dead! sess (cat ctx ": malformed resource identifier")))))))
+
+  ;; Uploads raw bytes via binary SHM framing (0x01 header), returning (ok . handle) or (err . msg).
+  (def- rts-upload-bytes-shm! ((sess RtSess) (dt-code i64) (numel i64) (raw str)) -> (pair sym any) (!net !actors !try)
+    (let* ((hdr (cat (bytes-byte 1) (bytes-byte dt-code) (bytes-byte 0) (bytes-byte 0) (bytes-u64 numel)))
+           (req (if (fx= (len raw) 0) hdr (cat hdr raw)))
+           (tmo (rtsess-rpc-timeout-ms sess))
+           (rr (xa-try (lambda () (shm-ring-call (rtsess-shm-handle sess) req tmo)))))
+      (if (or (not (eq (at rr 0) 'ok)) (null (at rr 1)) (not (stringp (at rr 1))))
+        (rts-link-dead! sess (cat "SHM upload failed or timed out within " (str tmo) " ms"))
+        (let ((resp (strx/rstrip-nl (at rr 1))))
+          (cond
+            ((strx/starts-with resp "OK ")
+             (let ((r (parse-i64-res (sub resp 3 (len resp)) "rts-upload-bytes")))
+               (if (and (eq (car r) 'ok) (fx>= (cdr r) 0)) r (rts-link-dead! sess "malformed SHM upload handle"))))
+            ((strx/contains resp " ERR_SESSION_POISONED ") (rts-link-dead! sess "daemon reported a poisoned session"))
+            ((strx/starts-with resp "ERR ") (cons 'err (cat "rts-upload-bytes: " resp)))
+            (t (rts-link-dead! sess "malformed SHM upload reply")))))))
+
+  ;; Uploads raw bytes via the binary SHM fast path, UPLOAD_INLINE, or BLOB_ALLOC + UPLOAD.
+  (def rts-upload-bytes! ((sess RtSess) (dtype str) (numel i64) (raw str)) -> (pair sym any) (!io !fs !net !actors !try)
+    (let* ((rlen (len raw))
+           (shm-h (rtsess-shm-handle sess))
+           (dt-code (if (fx> shm-h 0) (shm-dtype-code dtype) -1)))
+      (cond
+        ((and (fx> shm-h 0) (fx>= dt-code 0) (fx>= numel 0) (fx<= (fx+ 12 rlen) (fx- (rtsess-shm-cap sess) 64)))
+         (rts-upload-bytes-shm! sess dt-code numel raw))
+        ((fx<= rlen 256)
+         (rts-rpc-i64! sess (if (fx= rlen 0)
+                              (cat "UPLOAD_INLINE " dtype " " (str numel))
+                              (cat "UPLOAD_INLINE " dtype " " (str numel) " " (strx/bytes-to-hex raw)))
+                       "rts-upload-bytes"))
+        (t
+         (let ((ra (rts-rpc! sess (cat "BLOB_ALLOC " (str rlen)))))
+           (if (eq (car ra) 'err)
+             ra
+             (let* ((payload (cdr ra))
+                    (p (strx/index-of payload " ")))
+               (if (not (valid-blob-location-p sess payload p))
+                 (rts-link-dead! sess "malformed BLOB_ALLOC result")
+                 (let* ((blob-id (sub payload 0 p))
+                        (abs-path (sub payload (fx+ p 1) (len payload)))
+                        (wr (xa-try (lambda () (write-file abs-path raw)))))
+                   (if (not (eq (at wr 0) 'ok))
+                     (progn
+                       (rts-rpc! sess (cat "BLOB_ACK " blob-id))
+                       (cons 'err (cat "blob write-file failed: " (str (at wr 1)))))
+                     (let ((ru (rts-rpc-i64! sess (cat "UPLOAD " blob-id " " dtype " " (str numel)) "rts-upload-bytes")))
+                       (if (eq (car ru) 'err)
+                         (progn (rts-rpc! sess (cat "BLOB_ACK " blob-id)) ru)
+                         ru))))))))))))
+
+  ;; Downloads a daemon handle via DOWNLOAD_INLINE (inline hex or read-file blob).
+  (def- rts-download-bytes-rpc! ((sess RtSess) (h i64)) -> (pair sym any) (!io !fs-ro !net !actors !try)
+    (let ((rd (rts-rpc! sess (cat "DOWNLOAD_INLINE " (str h)))))
+      (if (eq (car rd) 'err)
+        rd
+        (let* ((payload (cdr rd))
+               (parts (strx/split-ws payload)))
+          (cond
+            ((and (strx/starts-with payload "INLINE ") (fx= (len parts) 2))
+             (let ((rnb (parse-i64-res (nth 1 parts) "rts-download-bytes")))
+               (cond
+                 ((eq (car rnb) 'err) rnb)
+                 ((fx= (cdr rnb) 0) (cons 'ok ""))
+                 (t (cons 'err "rts-download-bytes: missing inline hex")))))
+            ((and (strx/starts-with payload "INLINE ") (fx= (len parts) 3))
+             (let ((rnb (parse-i64-res (nth 1 parts) "rts-download-bytes")))
+               (if (eq (car rnb) 'err)
+                 rnb
+                 (let ((decoded (strx/hex-to-bytes (nth 2 parts))))
+                   (if (or (null decoded) (not (fx= (len decoded) (cdr rnb))))
+                     (cons 'err "rts-download-bytes: invalid inline hex")
+                     (cons 'ok decoded))))))
+            ((strx/starts-with payload "BLOB ")
+             (if (or (not (fx= (len parts) 4))
+                     (not (valid-blob-location-p sess (cat (nth 1 parts) " " (nth 2 parts)) (len (nth 1 parts)))))
+               (rts-link-dead! sess "malformed DOWNLOAD_INLINE blob")
+               (let* ((blob-id (nth 1 parts))
+                      (rnb (parse-i64-res (nth 3 parts) "rts-download-bytes"))
+                      (rf (if (and (eq (car rnb) 'ok) (fx> (cdr rnb) 0))
+                            (xa-try (lambda () (read-file (nth 2 parts))))
+                            (vec 'ok "")))
+                      (_ack (rts-rpc! sess (cat "BLOB_ACK " blob-id))))
+                 (cond
+                   ((eq (car rnb) 'err) rnb)
+                   ((not (eq (at rf 0) 'ok)) (cons 'err (cat "rts-download-bytes: read-file failed: " (str (at rf 1)))))
+                   ((not (fx= (len (at rf 1)) (cdr rnb))) (cons 'err "rts-download-bytes: byte length mismatch"))
+                   (t (cons 'ok (at rf 1)))))))
+            (t (cons 'err (cat "rts-download-bytes: unexpected payload: " payload))))))))
+
+  ;; Downloads a daemon buffer handle via the binary SHM fast path (0x02) or DOWNLOAD_INLINE.
+  (def rts-download-bytes! ((sess RtSess) (h i64)) -> (pair sym any) (!io !fs-ro !net !actors !try)
+    (let ((shm-h (rtsess-shm-handle sess)))
+      (if (and (fx> shm-h 0) (fx>= h 0))
+        (let* ((req (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-u64 h)))
+               (tmo (rtsess-rpc-timeout-ms sess))
+               (rr (xa-try (lambda () (shm-ring-call shm-h req tmo)))))
+          (if (or (not (eq (at rr 0) 'ok)) (null (at rr 1)) (not (stringp (at rr 1))))
+            (rts-link-dead! sess (cat "SHM download failed or timed out within " (str tmo) " ms"))
+            (let* ((resp (at rr 1))
+                   (rlen (len resp)))
+              (cond
+                ((and (fx>= rlen 12) (fx= (byte resp 0) 0))
+                 (let ((nbytes (bytes-i64-at resp 4)))
+                   (if (not (= nbytes (fx- rlen 12)))
+                     (rts-link-dead! sess "malformed SHM download length")
+                     (cons 'ok (if (fx= nbytes 0) "" (sub resp 12 rlen))))))
+                ((and (fx>= rlen 1) (fx= (byte resp 0) 255))
+                 (let ((emsg (sub resp 1 rlen)))
+                   (cond
+                     ((strx/starts-with emsg "ERR_TOO_LARGE") (rts-download-bytes-rpc! sess h))
+                     ((strx/starts-with emsg "ERR_SESSION_POISONED ")
+                      (rts-link-dead! sess "daemon reported a poisoned session"))
+                     (t (cons 'err emsg)))))
+                (t (rts-link-dead! sess "malformed SHM download reply"))))))
+        (rts-download-bytes-rpc! sess h))))
+
+  ;; Wraps a live session as the shared ml.serve_quant link (loader + executor run unchanged on it).
+  (def sess-link ((sess RtSess)) -> (sq/RtLink (!io !fs !fs-ro !net !actors !try)) (!io !fs !fs-ro !net !actors !try !dyn)
+    (sq/make-rtlink (lambda ((cmd str) (tmo i64)) -> (pair sym any)
+                      (rts-rpc-tmo! sess cmd (if (fx> tmo 0) tmo (rtsess-rpc-timeout-ms sess))))
+                    (lambda ((dtype str) (numel i64) (raw str)) -> (pair sym any)
+                      (rts-upload-bytes! sess dtype numel raw))
+                    (lambda ((h i64)) -> (pair sym any) (rts-download-bytes! sess h))
+                    (rtsess-backend sess)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; HTTP reply routing and queued request records
+  ;; ---------------------------------------------------------------------------
+
+  ;; Routes a reply to one HTTP request, not merely to its keep-alive connection actor.
+  (struct HttpReply
+    (receiver pid)
+    (nonce i64)
+    (relay (? pid))
+    (worker i64)
+    (batch i64))
+
+  ;; Allocates a connection-local token. Requests on one actor are serial, so the positive receive timeout
+  ;; guarantees a later request has a newer token if a reply can be late.
+  (def http-reply-target () -> HttpReply (!io !actors)
+    (make-httpreply (self) (net/acr-monotonic-ns) nil -1 0))
+
+  ;; AF_UNIX worker replies are ordered with their link events before they reach the connection.
+  (def send-http-reply! ((target HttpReply) (answer (list any))) -> bool (!io !actors)
+    (let ((relay (httpreply-relay target)))
+      (if (null relay)
+        (send (httpreply-receiver target) (cons (httpreply-nonce target) answer))
+        (send relay (list 'worker-reply (httpreply-worker target) (httpreply-batch target)
+                          (httpreply-receiver target) (httpreply-nonce target) answer)))))
+
+  ;; Queued prediction request (validated) with its absolute per-request deadline. A binary body accepted by
+  ;; rs/scan-predict-binary-schema is kept verbatim in wire (req is then an empty placeholder) and passed through
+  ;; to the worker undecoded; JSON, recommend and HSTU requests carry the parsed req and an empty wire.
+  (struct QueuedReq
+    (reply HttpReply)
+    (req rs/PredictRequest)
+    (is-bin bool)
+    (enqueue-ns i64)
+    (wire-bytes i64)
+    (deadline-ns i64)
+    (wire str)
+    (n-items i64))
+
+  ;; Returns the executor input of a queued request: its validated binary body when passed through, else its
+  ;; parsed PredictRequest.
+  (def queuedreq-src ((q QueuedReq)) -> any
+    (if (fx> (len (queuedreq-wire q)) 0) (queuedreq-wire q) (queuedreq-req q)))
+
+  ;; Extracts the executor inputs (binary bodies or PredictRequests) of a FIFO-ordered list of QueuedReq entries.
+  (def queued-to-reqs ((qs (list QueuedReq)) (acc (list any))) -> (list any)
+    (if (null qs)
+      (reverse acc)
+      (queued-to-reqs (cdr qs) (cons (queuedreq-src (car qs)) acc))))
+
+  ;; Computes remaining milliseconds until deadline-ns (ceiling to >= 1ms when positive, 0 when expired).
+  (def remaining-ms ((deadline-ns i64)) -> i64 !io
+    (let ((rem-ns (- deadline-ns (sys-time-ns))))
+      (if (<= rem-ns 0)
+        0
+        (/ (+ rem-ns 999999) 1000000))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Daemon worker actor (1 actor = 1 daemon = 1 SHM / AF_UNIX channel)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Static configuration shared across all daemon worker actors.
+  (struct WorkerCfg
+    (rt-bin str)
+    (backend str)
+    (threads-per-worker i64)
+    (engine sym)
+    (shm-mode str)
+    (rpc-timeout-ms i64)
+    (max-batch i64)
+    (restart-p bool))
+
+  ;; Mutable-by-replacement worker actor state: live session, active / staged models, active bundle dir.
+  (struct WState
+    (sess RtSess)
+    (mdl (? sq/ServeModel))
+    (staged (? sq/ServeModel))
+    (dir str)
+    (stopped bool))
+
+  ;; Returns t iff the worker owns a session whose transport is still open.
+  (def live-sess-p ((sess RtSess)) -> bool
+    (or (fx> (rtsess-shm-handle sess) 0) (fx>= (rtsess-sock sess) 0)))
+
+  ;; Returns the reaped, closed placeholder session of a worker without a daemon (never signalled, RPCs fail fast).
+  (def dead-sess () -> RtSess
+    (make-rtsess 0 0 0 -1 "cpu" "" 0 0 "unix" 1000 nil -1 nil 0 nil))
+
+  ;; Publishes the worker's daemon identity so the coordinator can force-kill it on shutdown timeout; zeros
+  ;; mean the daemon was reaped (its PID must never be signalled again).
+  (def- publish-daemon! ((coord pid) (wid i64) (sess RtSess)) -> bool (!io !actors)
+    (if (fx<= (rtsess-daemon-pid sess) 0)
+      (send coord (list 'daemon-active wid 0 0 0 ""))
+      (send coord (list 'daemon-active wid (rtsess-daemon-pid sess) (rtsess-inner-pid sess) (rtsess-proc sess)
+                        (rtsess-dir sess))))
+    t)
+
+  ;; Sends a successful per-request reply to every waiting HTTP handler and returns latencies (us).
+  (def- reply-batch-ok-loop ((qs (list QueuedReq)) (splits (list (list f64))) (ver i64) (batch-size i64)
+                             (n-tasks i64) (now-ns i64) (lat-acc (list i64))) -> (list i64) (!io !actors)
+    (if (null qs)
+      (reverse lat-acc)
+      (let* ((q (car qs))
+             (logits (car splits))
+             (lat-us (let ((d (/ (- now-ns (queuedreq-enqueue-ns q)) 1000))) (if (fx< d 0) 0 d))))
+        (send-http-reply! (queuedreq-reply q)
+                          (list 'ok logits (rs/logits-to-probs logits) ver batch-size lat-us (queuedreq-is-bin q) n-tasks))
+        (reply-batch-ok-loop (cdr qs) (cdr splits) ver batch-size n-tasks now-ns (cons lat-us lat-acc)))))
+
+  ;; Sends one answer tag/message to every waiting HTTP handler in qs.
+  (def- reply-batch-loop ((qs (list QueuedReq)) (tag sym) (msg str)) -> bool (!io !actors)
+    (if (null qs)
+      t
+      (progn
+        (send-http-reply! (queuedreq-reply (car qs)) (list tag msg))
+        (reply-batch-loop (cdr qs) tag msg))))
+
+  ;; Returns t iff a daemon error was caused by non-finite (NaN/Inf) numeric overflow in inference.
+  (def- non-finite-err-p ((emsg str)) -> bool
+    (fx>= (string-find emsg "NON_FINITE" 0) 0))
+
+  ;; Scales per-request item counts by the number of task outputs per item.
+  (def- scale-splits ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc) (scale-splits (cdr xs) k (cons (fx* (car xs) k) acc))))
+
+  ;; Kills and reaps the old daemon, then starts a fresh one and reloads bundle-dir onto it.
+  ;; Returns (ok . (sess . mdl)) or (err . msg); a failed start never leaves a live or half-reaped daemon.
+  (def- restart-worker-daemon! ((wcfg WorkerCfg) (old-sess RtSess) (bundle-dir str) (coord pid) (wid i64))
+    -> (pair sym any) (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    (rts-abort! old-sess)
+    (publish-daemon! coord wid (dead-sess))
+    (let ((rs0 (rts-start! (workercfg-rt-bin wcfg) (workercfg-backend wcfg) (workercfg-threads-per-worker wcfg)
+                           (workercfg-shm-mode wcfg) (workercfg-rpc-timeout-ms wcfg) (workercfg-restart-p wcfg))))
+      (if (eq (car rs0) 'err)
+        rs0
+        (let* ((new-sess (cdr rs0))
+               (_p (publish-daemon! coord wid new-sess))
+               (rm (sq/load-model-bundle-with! (sess-link new-sess) bundle-dir (workercfg-engine wcfg))))
+          (if (eq (car rm) 'err)
+            (progn
+              (if (sq/link-fatal-err-p (str (cdr rm))) (rts-abort! new-sess) (rts-stop! new-sess))
+              (publish-daemon! coord wid (dead-sess))
+              rm)
+            (cons 'ok (cons (rts-attach! new-sess coord wid) (cdr rm))))))))
+
+  ;; Frees an optional model on a live session (no-op for nil).
+  (def- free-opt-model! ((sess RtSess) (m (? sq/ServeModel))) -> bool (!io !fs !fs-ro !net !actors !try !dyn)
+    (if (null m) t (sq/free-model-with! (sess-link sess) m)))
+
+  ;; Reports a recovered worker (new transport, version, dir, daemon PID, digest, generation) to the coordinator.
+  (def- send-recovered! ((coord pid) (wid i64) (sess RtSess) (mdl sq/ServeModel) (dir str)) -> bool (!io !actors)
+    (send coord (list 'worker-recovered wid (rtsess-transport sess) (sq/servemodel-version mdl) dir
+                      (rtsess-daemon-pid sess) (sq/servemodel-digest mdl) (rtsess-generation sess)))
+    t)
+
+  ;; Handles a terminal daemon fault. Restart mode kills, respawns and reloads active-dir (publishing the new
+  ;; identity); fail-closed mode keeps the dead link closed (the coordinator already saw 'dead) and never restarts.
+  (def- worker-fault! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (emsg str))
+    -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    (let ((sess (wstate-sess st)))
+      (if (workercfg-restart-p wcfg)
+        (progn
+          (send coord (list 'worker-crashed wid emsg))
+          (let ((rr (restart-worker-daemon! wcfg sess (wstate-dir st) coord wid)))
+            (if (eq (car rr) 'ok)
+              (let ((ns (car (cdr rr))) (nm (cdr (cdr rr))))
+                (send-recovered! coord wid ns nm (wstate-dir st))
+                (make-wstate ns nm nil (wstate-dir st) nil))
+              (progn
+                (send coord (list 'worker-unhealthy wid (str (cdr rr))))
+                (make-wstate (dead-sess) nil nil (wstate-dir st) nil)))))
+        (progn
+          (rts-notify! sess 'dead)
+          (make-wstate (rtsess-mark-closed sess) (wstate-mdl st) nil (wstate-dir st) nil)))))
+
+  ;; Re-runs each request of a NON_FINITE-failing micro-batch alone, so one bad client gets 400 while innocent
+  ;; coalesced clients still receive 200. Returns (ok . (list mdl n-ok items lats)), or (fault . (msg . qs)) on a
+  ;; terminal link fault, where qs are the requests not yet answered (the failing one included).
+  (def- isolate-non-finite-loop! ((sess RtSess) (mdl sq/ServeModel) (qs (list QueuedReq)) (max-batch i64)
+                                  (n-ok i64) (n-items i64) (lats (list i64)))
+    -> (pair sym any) (!io !fs !fs-ro !net !actors !try !dyn)
+    (if (null qs)
+      (cons 'ok (list mdl n-ok n-items (reverse lats)))
+      (let* ((q (car qs))
+             (r (sq/eval-batch-with! (sess-link sess) mdl (list (queuedreq-src q)) max-batch)))
+        (if (eq (car r) 'ok)
+          (let* ((flat (nth 0 (cdr r)))
+                 (mdl2 (nth 1 (cdr r)))
+                 (b (nth 3 (cdr r)))
+                 (lat-us (let ((d (/ (- (sys-time-ns) (queuedreq-enqueue-ns q)) 1000))) (if (fx< d 0) 0 d))))
+            (send-http-reply! (queuedreq-reply q)
+                              (list 'ok flat (rs/logits-to-probs flat) (sq/servemodel-version mdl2) b lat-us
+                                    (queuedreq-is-bin q) (sq/servemodel-num-tasks mdl2)))
+            (isolate-non-finite-loop! sess mdl2 (cdr qs) max-batch (fx+ n-ok 1) (fx+ n-items b) (cons lat-us lats)))
+          (let ((emsg (str (cdr r))))
+            (cond
+              ((sq/link-fatal-err-p emsg) (cons 'fault (cons emsg qs)))
+              ((non-finite-err-p emsg)
+               (send-http-reply! (queuedreq-reply q) (list 'bad-request "input features caused numeric overflow during inference"))
+               (isolate-non-finite-loop! sess mdl (cdr qs) max-batch n-ok n-items lats))
+              (t
+               (send-http-reply! (queuedreq-reply q) (list 'error "inference failed"))
+               (isolate-non-finite-loop! sess mdl (cdr qs) max-batch n-ok n-items lats))))))))
+
+  ;; Relays AF_UNIX predictions through the coordinator so a late success cannot overtake a soft-stall event.
+  (def- relay-batch ((qs (list QueuedReq)) (coord pid) (wid i64) (id i64) (acc (list QueuedReq))) -> (list QueuedReq)
+    (if (null qs)
+      (reverse acc)
+      (let* ((q (car qs)) (rt (queuedreq-reply q))
+             (r (make-httpreply (httpreply-receiver rt) (httpreply-nonce rt) coord wid id)))
+        (relay-batch (cdr qs) coord wid id (cons (queuedreq-with-reply q r) acc)))))
+
+  ;; True iff a terminal link fault was a reply timeout (stalled daemon) rather than a dead connection.
+  (def- timeout-fault-p ((emsg str)) -> bool
+    (or (strx/contains emsg "timed out") (strx/contains emsg "deadline exceeded") (strx/contains emsg "no daemon reply")))
+
+  ;; Answers a terminal batch fault. Restart mode replies 500 when the daemon timed out (it was killed and
+  ;; replaced mid-request) and 503 when it was already dead; fail-closed always replies 503.
+  (def- reply-fault-loop ((qs (list QueuedReq)) (wcfg WorkerCfg) (emsg str)) -> bool (!io !actors)
+    (if (and (workercfg-restart-p wcfg) (timeout-fault-p emsg))
+      (reply-batch-loop qs 'error "inference failed: runtime daemon timed out and was restarted")
+      (reply-batch-loop qs 'unavailable "inference runtime unavailable")))
+
+  ;; Executes one dispatched micro-batch and replies directly (or via the coordinator relay) to every handler.
+  (def- worker-exec! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (msg (list any)))
+    -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    (let* ((sess (wstate-sess st))
+           (mdl (wstate-mdl st))
+           (id (nth 2 msg))
+           (requests (nth 1 msg))
+           (qs (if (and (live-sess-p sess) (equal (rtsess-transport sess) "unix")) (relay-batch requests coord wid id nil) requests)))
+      (if (or (not (live-sess-p sess)) (null mdl) (not (fx= (rtsess-generation sess) (nth 3 msg)))
+              (not (equal (sq/servemodel-digest mdl) (nth 4 msg))))
+        (progn
+          (reply-batch-loop qs 'unavailable "inference runtime unavailable")
+          (send coord (list 'worker-failed wid id))
+          st)
+        (let* ((t0 (sys-time-ns))
+               (exec-r (sq/eval-batch-with! (sess-link sess) mdl (queued-to-reqs qs nil) (workercfg-max-batch wcfg)))
+               (dt-us (/ (- (sys-time-ns) t0) 1000)))
+          (if (eq (car exec-r) 'ok)
+            (let* ((res (cdr exec-r))
+                   (mdl2 (nth 1 res))
+                   (nt (sq/servemodel-num-tasks mdl2))
+                   (b-size (nth 3 res))
+                   (per-req (rs/split-predict-outputs (nth 0 res) (scale-splits (nth 2 res) nt nil)))
+                   (lats (reply-batch-ok-loop qs per-req (sq/servemodel-version mdl2) b-size nt (sys-time-ns) nil)))
+              (send coord (list 'worker-done wid id (len qs) b-size lats dt-us))
+              (wstate-with-mdl st mdl2))
+            (let ((emsg (str (cdr exec-r))))
+              (cond
+                ((sq/link-fatal-err-p emsg)
+                 (reply-fault-loop qs wcfg emsg)
+                 (send coord (list 'worker-failed wid id))
+                 (worker-fault! wid coord wcfg st emsg))
+                ((non-finite-err-p emsg)
+                 (if (fx<= (len qs) 1)
+                   (progn
+                     (reply-batch-loop qs 'bad-request "input features caused numeric overflow during inference")
+                     (send coord (list 'worker-failed wid id))
+                     st)
+                   (let ((iso (isolate-non-finite-loop! sess mdl qs (workercfg-max-batch wcfg) 0 0 nil)))
+                     (if (eq (car iso) 'ok)
+                       (let ((r (cdr iso)))
+                         (if (fx> (nth 1 r) 0)
+                           (send coord (list 'worker-done wid id (nth 1 r) (nth 2 r) (nth 3 r) dt-us))
+                           (send coord (list 'worker-failed wid id)))
+                         (wstate-with-mdl st (nth 0 r)))
+                       (let ((fmsg (str (car (cdr iso)))))
+                         ;; Answer every request the isolation pass had not reached (503/500 now, never a 504 later).
+                         (reply-fault-loop (cdr (cdr iso)) wcfg fmsg)
+                         (send coord (list 'worker-failed wid id))
+                         (worker-fault! wid coord wcfg st fmsg))))))
+                ((rts-ping-ok! sess)
+                 (reply-batch-loop qs 'error "inference failed")
+                 (send coord (list 'worker-failed wid id))
+                 st)
+                (t
+                 (reply-fault-loop qs wcfg emsg)
+                 (send coord (list 'worker-failed wid id))
+                 (worker-fault! wid coord wcfg st emsg)))))))))
+
+  ;; Stages a reload beside the live model; a terminal fault restarts (restart mode) or retires the link.
+  (def- worker-stage! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (txn-id i64) (new-dir str))
+    -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    (let ((sess (wstate-sess st)))
+      (if (not (live-sess-p sess))
+        (progn
+          (send coord (list 'stage-err wid txn-id "rts-link: worker daemon offline during reload"))
+          st)
+        (let ((rl (sq/load-model-bundle-with! (sess-link sess) new-dir (workercfg-engine wcfg))))
+          (if (eq (car rl) 'err)
+            (let ((emsg (str (cdr rl))))
+              (cond
+                ((sq/link-fatal-err-p emsg)
+                 (send coord (list 'stage-err wid txn-id emsg))
+                 (worker-fault! wid coord wcfg st emsg))
+                ((rts-ping-ok! sess)
+                 (send coord (list 'stage-err wid txn-id emsg))
+                 st)
+                (t
+                 (send coord (list 'stage-err wid txn-id (cat "rts-link: " emsg)))
+                 (worker-fault! wid coord wcfg st emsg))))
+            (let ((smdl (cdr rl)))
+              (free-opt-model! sess (wstate-staged st))
+              (send coord (list 'stage-ok wid txn-id (sq/servemodel-version smdl) (sq/servemodel-schema smdl)
+                                (sq/servemodel-fp32-bytes smdl) (sq/servemodel-active-bytes smdl)
+                                (sq/servemodel-digest smdl)))
+              (wstate-with-staged st smdl)))))))
+
+  ;; Commits a staged reload: frees the old model, proves the session still owns the staged one, and reports.
+  (def- worker-commit! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (txn-id i64) (new-dir str))
+    -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    (let ((sess (wstate-sess st))
+          (staged (wstate-staged st)))
+      (if (and (live-sess-p sess) (not (null staged)))
+        (progn
+          (free-opt-model! sess (wstate-mdl st))
+          (if (rts-ping-ok! sess)
+            (progn
+              (send coord (list 'commit-ok wid txn-id (sq/servemodel-version staged) new-dir))
+              (make-wstate sess staged nil new-dir nil))
+            (progn
+              (send coord (list 'commit-err wid txn-id "staged daemon unavailable"))
+              (worker-fault! wid coord wcfg (make-wstate sess nil nil (wstate-dir st) nil) "staged daemon unavailable"))))
+        (progn
+          (send coord (list 'commit-err wid txn-id "worker has no staged model to commit"))
+          (wstate-with-staged st nil)))))
+
+  ;; Re-synchronizes a worker to the coordinator's active bundle identity (after a reload it missed, or a
+  ;; restart-mode recovery retry). Fail-closed workers without a live session stay down.
+  (def- worker-sync! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (target-dir str) (target-ver i64)
+                      (target-digest str)) -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    (let ((sess (wstate-sess st))
+          (mdl (wstate-mdl st)))
+      (cond
+        ((and (live-sess-p sess) (not (null mdl)) (equal (wstate-dir st) target-dir)
+              (fx= (sq/servemodel-version mdl) target-ver) (equal (sq/servemodel-digest mdl) target-digest)
+              (rts-ping-ok! sess))
+         (send-recovered! coord wid sess mdl target-dir)
+         st)
+        ((live-sess-p sess)
+         (let ((rl (sq/load-model-bundle-with! (sess-link sess) target-dir (workercfg-engine wcfg))))
+           (if (eq (car rl) 'ok)
+             (let ((nm (cdr rl)))
+               (free-opt-model! sess (wstate-staged st))
+               (free-opt-model! sess mdl)
+               (send-recovered! coord wid sess nm target-dir)
+               (make-wstate sess nm nil target-dir nil))
+             (let ((emsg (str (cdr rl))))
+               (if (or (sq/link-fatal-err-p emsg) (not (rts-ping-ok! sess)))
+                 (worker-fault! wid coord wcfg (wstate-with-dir st target-dir) emsg)
+                 (progn
+                   (send coord (list 'worker-unhealthy wid emsg))
+                   st))))))
+        ((workercfg-restart-p wcfg)
+         (let ((rr (restart-worker-daemon! wcfg sess target-dir coord wid)))
+           (if (eq (car rr) 'ok)
+             (let ((ns (car (cdr rr))) (nm (cdr (cdr rr))))
+               (send-recovered! coord wid ns nm target-dir)
+               (make-wstate ns nm nil target-dir nil))
+             (progn
+               (send coord (list 'worker-unhealthy wid (str (cdr rr))))
+               (make-wstate (dead-sess) nil nil target-dir nil)))))
+        (t
+         (send coord (list 'worker-unhealthy wid "inference runtime unavailable"))
+         st))))
+
+  ;; Answers a /readyz probe with live INFO counts; in restart mode a probe fault first replaces the daemon.
+  (def- worker-probe! ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (ref i64) (gen i64))
+    -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    (let* ((sess (wstate-sess st))
+           (mdl (wstate-mdl st))
+           (ok-sess (and (live-sess-p sess) (fx= (rtsess-generation sess) gen)))
+           (ri (if ok-sess (rts-info-leaks! sess) (cons 'err "inference runtime unavailable")))
+           (fatal (and ok-sess (eq (car ri) 'err) (sq/link-fatal-err-p (str (cdr ri))))))
+      (if (and fatal (workercfg-restart-p wcfg))
+        (let* ((st1 (worker-fault! wid coord wcfg st (str (cdr ri))))
+               (s1 (wstate-sess st1))
+               (m1 (wstate-mdl st1))
+               (ri2 (if (live-sess-p s1) (rts-info-leaks! s1) (cons 'err "inference runtime unavailable"))))
+          (send coord (list 'probe-done wid ref (if (eq (car ri2) 'ok) ri2 (cons 'err (str (cdr ri2))))
+                            (if (null m1) -1 (sq/servemodel-version m1)) (if (null m1) "" (sq/servemodel-digest m1))
+                            (rtsess-generation s1)))
+          (if (and (eq (car ri2) 'err) (live-sess-p s1) (sq/link-fatal-err-p (str (cdr ri2))))
+            (worker-fault! wid coord wcfg st1 (str (cdr ri2)))
+            st1))
+        (progn
+          (send coord (list 'probe-done wid ref ri (if (null mdl) -1 (sq/servemodel-version mdl))
+                            (if (null mdl) "" (sq/servemodel-digest mdl)) gen))
+          (if fatal (worker-fault! wid coord wcfg st (str (cdr ri))) st)))))
+
+  ;; Runs n consecutive PING RPCs to measure exact in-server per-RPC latency.
+  (def- bench-ping-loop! ((sess RtSess) (i i64) (n i64)) -> bool (!io !net !actors !try)
+    (if (fx>= i n)
+      t
+      (let ((r (rts-rpc! sess "PING")))
+        (if (eq (car r) 'ok) (bench-ping-loop! sess (fx+ i 1) n) nil))))
+
+  ;; Stops the worker: a bounded INFO first (so a stopped daemon cannot delay shutdown), then frees models,
+  ;; reads the final leak counts and stops (or kills and reaps) the daemon.
+  (def- worker-shutdown! ((wid i64) (coord pid) (st WState) (reply-pid pid)) -> bool
+                         (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    (let ((sess (wstate-sess st)))
+      (if (not (live-sess-p sess))
+        (progn
+          (rts-abort! sess)
+          (publish-daemon! coord wid (dead-sess))
+          (send reply-pid (list 'worker-stopped wid -1 -1))
+          t)
+        (let* ((_sr (rts-stop-reader! sess))
+               (sd-tmo (if (fx< (rtsess-rpc-timeout-ms sess) 2000) (rtsess-rpc-timeout-ms sess) 2000))
+               (fast (rtsess-with-rpc-timeout-ms (rtsess-with-notify (rtsess-with-reader sess nil) nil) sd-tmo))
+               (ri0 (rts-info-leaks! fast)))
+          (if (eq (car ri0) 'err)
+            (progn
+              (rts-abort! fast)
+              (publish-daemon! coord wid (dead-sess))
+              (send reply-pid (list 'worker-stopped wid -1 -1))
+              t)
+            (let* ((_fs (free-opt-model! fast (wstate-staged st)))
+                   (_fm (free-opt-model! fast (wstate-mdl st)))
+                   (ri (rts-info-leaks! fast))
+                   (_st (rts-stop! fast)))
+              (publish-daemon! coord wid (dead-sess))
+              (send reply-pid (list 'worker-stopped wid (if (eq (car ri) 'ok) (car (cdr ri)) -1)
+                                    (if (eq (car ri) 'ok) (cdr (cdr ri)) -1)))
+              t))))))
+
+  ;; Processes one worker message and returns the next state (wstate-stopped ends the actor).
+  (def- worker-step ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState) (msg any))
+    -> WState (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    (let ((tag (if (pairp msg) (car msg) nil))
+          (sess (wstate-sess st)))
+      (cond
+        ((eq tag 'exec) (worker-exec! wid coord wcfg st msg))
+        ((eq tag 'stage-reload) (worker-stage! wid coord wcfg st (nth 1 msg) (nth 2 msg)))
+        ((eq tag 'commit-reload) (worker-commit! wid coord wcfg st (nth 1 msg) (nth 2 msg)))
+        ((eq tag 'abort-reload)
+         (if (live-sess-p sess) (free-opt-model! sess (wstate-staged st)) nil)
+         (wstate-with-staged st nil))
+        ((eq tag 'sync-bundle) (worker-sync! wid coord wcfg st (nth 1 msg) (nth 2 msg) (nth 3 msg)))
+        ((eq tag 'probe) (worker-probe! wid coord wcfg st (nth 1 msg) (nth 2 msg)))
+        ((eq tag 'health-ping)
+         ;; Every outcome releases the coordinator's control reservation (health-done) AFTER the fault or sync
+         ;; is reported, so a failed fail-closed ping can never leave the slot reserved and wedge /v1/reload.
+         (let ((st1 (cond
+                      ((and (pairp (cdr (cdr msg))) (not (fx= (rtsess-generation sess) (nth 2 msg)))) st)
+                      ((not (live-sess-p sess))
+                       (if (workercfg-restart-p wcfg)
+                         (worker-sync! wid coord wcfg st (wstate-dir st) -1 "")
+                         st))
+                      ((rts-ping-ok! sess) st)
+                      (t (worker-fault! wid coord wcfg st "periodic health ping failed")))))
+           (if (fx> (nth 1 msg) 0) (send coord (list 'health-done wid (nth 1 msg))) nil)
+           st1))
+        ((eq tag 'bench-rpc)
+         (let ((reply (nth 1 msg))
+               (n-iters (nth 2 msg)))
+           (if (or (not (live-sess-p sess)) (fx= (remaining-ms (nth 3 msg)) 0))
+             (send-http-reply! reply (list 'err "bench-rpc expired or worker daemon offline"))
+             (let* ((_w (bench-ping-loop! sess 0 10))
+                    (t0 (sys-time-ns))
+                    (ok (bench-ping-loop! sess 0 n-iters))
+                    (dt-ns (- (sys-time-ns) t0)))
+               (if ok
+                 (send-http-reply! reply (list 'ok (rtsess-transport sess) n-iters dt-ns))
+                 (send-http-reply! reply (list 'err "bench-rpc ping failed")))))
+           (send coord (list 'bench-done wid (httpreply-nonce reply)))
+           st))
+        ((eq tag 'shutdown)
+         (worker-shutdown! wid coord st (nth 1 msg))
+         (wstate-with-stopped st t))
+        (t st))))
+
+  ;; Tail-recursive daemon worker actor loop; each message runs under xa-try so an unexpected error can never
+  ;; kill the actor (a failed exec still answers its handlers and frees its pool slot).
+  (def worker-actor-loop ((wid i64) (coord pid) (wcfg WorkerCfg) (st WState)) -> sym
+                          (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    (let* ((msg (recv))
+           (tr (xa-try (lambda () (worker-step wid coord wcfg st msg)))))
+      (if (eq (at tr 0) 'ok)
+        (let ((st1 (at tr 1)))
+          (if (wstate-stopped st1) 'stopped (worker-actor-loop wid coord wcfg st1)))
+        (progn
+          (worker-step-failed! wid coord msg)
+          (if (and (pairp msg) (eq (car msg) 'shutdown))
+            (progn
+              (send (nth 1 msg) (list 'worker-stopped wid -1 -1))
+              'stopped)
+            (worker-actor-loop wid coord wcfg st))))))
+
+  ;; After an unexpected worker-step error, answers or releases whatever the message held at the coordinator
+  ;; (batch slot, control reservation, readiness probe, bench slot, reload phase, sync), so a failed step can
+  ;; never leave the pool wedged.
+  (def- worker-step-failed! ((wid i64) (coord pid) (msg any)) -> bool (!io !actors)
+    (let ((tag (if (pairp msg) (car msg) nil)))
+      (cond
+        ((eq tag 'exec)
+         (reply-batch-loop (nth 1 msg) 'error "inference failed")
+         (send coord (list 'worker-failed wid (nth 2 msg))))
+        ((eq tag 'health-ping) (send coord (list 'health-done wid (nth 1 msg))))
+        ((eq tag 'probe)
+         (send coord (list 'probe-done wid (nth 1 msg) (cons 'err "inference runtime unavailable") -1 "" (nth 2 msg))))
+        ((eq tag 'bench-rpc)
+         (send-http-reply! (nth 1 msg) (list 'err "bench-rpc failed"))
+         (send coord (list 'bench-done wid (httpreply-nonce (nth 1 msg)))))
+        ((eq tag 'stage-reload) (send coord (list 'stage-err wid (nth 1 msg) "worker failed while staging the reload")))
+        ((eq tag 'commit-reload)
+         (send coord (list 'commit-err wid (nth 1 msg) "worker failed while committing the reload")))
+        ((eq tag 'sync-bundle) (send coord (list 'worker-unhealthy wid "worker failed while syncing the bundle")))
+        (t nil))
+      t))
+
+  ;; Sends an HTTP 503 unavailable reply to every waiting HTTP handler in a failed or rejected batch.
+  (def reply-batch-unavailable-loop ((qs (list QueuedReq)) (msg str)) -> bool (!io !actors)
+    (reply-batch-loop qs 'unavailable msg))
+  ;; ---------------------------------------------------------------------------
+  ;; Multi-Worker Batching Coordinator Actor (least-loaded + two-phase reload)
+
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum concurrent SHM ring waits the ACR dirty-I/O fast lane parks (its blocking-class cap); workers
+  ;; beyond it would serialize on the lane, so auto mode keeps AF_UNIX above this count.
+  (def shm-wait-capacity () -> i64 24)
+
+  ;; Returns declarative CLI option specifications for serve_recsys v2.5.
+  (def cli-specs () -> (list any)
+    (list
+      (list "port" 'int "-p" 8080 "TCP listen port (0 for ephemeral loopback port)")
+      (list "bundle" 'str "-b" "" "Initial SHA-256 verified inference bundle directory (required)")
+      (list "rt-bin" 'str nil "" "Optional path to alien-ml-rt daemon binary")
+      (list "max-batch" 'pos-int nil 32 "Maximum items per dynamic micro-batch (1..4096)")
+      (list "max-wait-ms" 'int nil 2 "Maximum micro-batch coalescing window in milliseconds (0..60000)")
+      (list "max-queue" 'pos-int nil 128 "Maximum pending requests before HTTP 429 (1..65536)")
+      (list "backend" 'str nil "cpu" "Compute backend: cpu or cuda (cuda serves the legacy FP32 engine)")
+      (list "workers" 'pos-int "-w" 1 "Number of alien-ml-rt daemon worker instances (1..64)")
+      (list "threads-per-worker" 'int nil 0 "ALIEN_ML_THREADS per daemon worker (0 inherits env)")
+      (list "engine" 'str nil "legacy" "Execution engine: legacy (per-table FP32 plan, v1) or fused (TBE + GEMM_EPI + INTERACT_DOT_FWD)")
+      (list "quant" 'str nil "none" "Weight format for the fused engine: none (FP32), bf16, int8 or int4 (CPU only)")
+      (list "transport" 'str nil "auto" "Daemon IPC transport: auto, shm, or unix")
+      (list "rpc-timeout-ms" 'pos-int nil 30000 "Daemon RPC timeout/stall threshold in ms (1..60000)")
+      (list "reload-timeout-ms" 'pos-int nil 60000 "POST /v1/reload wait before cancellation and 504 (1..600000)")
+      (list "predict-timeout-ms" 'pos-int nil 30000 "POST /v1/predict wait before 504 and queue pruning (1..600000)")
+      (list "shutdown-timeout-ms" 'pos-int nil 10000 "Graceful shutdown wait before force-killing daemons (1..600000)")
+      (list "daemon-recovery" 'str nil "fail-closed" "Daemon fault policy: fail-closed or restart (SIGKILL & respawn on timeout)")
+      (list "health-interval-ms" 'int nil -1 "Idle worker health ping interval in ms (0 disables; -1 = 2000 in restart mode, else 0)")
+      (list "ann-index" 'str nil "" "ANN index file enabling POST /v1/recommend (overrides the manifest 'recommend' block)")
+      (list "recommend-candidate-feature" 'int nil -1 "Ranker sparse feature receiving candidate IDs (-1 = manifest/default)")
+      (list "port-file" 'str nil "" "Optional file path where bound TCP port is written")))
+
+  ;; Atomically writes the bound TCP port to port-file when requested, returning (ok . t) or (err . msg).
+  (def write-port-file! ((path str) (port i64)) -> (pair sym any) (!fs !try)
+    (if (fx= (len path) 0)
+      (cons 'ok t)
+      (let ((tr (xa-try
+                  (lambda ()
+                    (let ((tmp (cat path ".tmp")))
+                      (write-file tmp (str port))
+                      (sys-rename tmp path)
+                      t)))))
+        (if (eq (at tr 0) 'ok)
+          (cons 'ok t)
+          (cons 'err (cat "failed to write port-file " path ": " (str (at tr 1))))))))
+
+  ;; Normalizes an executable path so the sh exec launcher invokes the exact file rather than searching PATH.
+  (def- normalize-exec-path ((p str)) -> str (!fs-ro !exec)
+    (let ((ap (sh/abs-path p)))
+      (cond
+        ((and (stringp ap) (fx> (len ap) 0)) ap)
+        ((fx< (strx/index-of p "/") 0) (cat "./" p))
+        (t p))))
+
+  ;; Resolves the alien-ml-rt daemon binary path, building ext/ml/build/alien-ml-rt when needed.
+  (def resolve-rt-bin! ((rt-bin-opt str)) -> (pair sym any) (!io !fs !fs-ro !exec !try)
+    (if (fx> (len rt-bin-opt) 0)
+      (if (and (sh/file-p rt-bin-opt) (sh/exec-p rt-bin-opt))
+        (cons 'ok (normalize-exec-path rt-bin-opt))
+        (cons 'err (cat "rt-bin not found or not executable: " rt-bin-opt)))
+      (let ((default-bin "ext/ml/build/alien-ml-rt"))
+        (if (and (sh/file-p default-bin) (sh/exec-p default-bin))
+          (cons 'ok (normalize-exec-path default-bin))
+          (let ((gcc (sh/sys-which "gcc")))
+            (if (null gcc)
+              (cons 'err "alien-ml-rt not found and gcc is unavailable")
+              (progn
+                (sh/mkdir-p "ext/ml/build")
+                (let ((rc (sh/exec-cmd
+                            (list gcc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                  "ext/ml/alien_ml_rt.c" "-o" default-bin "-pthread" "-ldl" "-lm")
+                            "")))
+                  (if (fx= (at rc 0) 0)
+                    (cons 'ok (normalize-exec-path default-bin))
+                    (cons 'err (cat "failed to compile alien-ml-rt: " (at rc 2))))))))))))
+
+  ;; Cleanly shuts down the coordinator, workers and daemons and verifies zero leaked handles/blobs. On timeout
+  ;; (e.g. a SIGSTOPped daemon in fail-closed mode) it forces SIGKILL of every daemon so none can be orphaned.
+  (def shutdown-scheduler! ((sched pid) (main-pid pid) (timeout-ms i64)) -> i64 (!io !actors)
+    (send sched (list 'shutdown main-pid))
+    (recv-match
+      ((list 'shutdown-done ah ab)
+       (cond
+         ((and (fx= ah 0) (fx= ab 0)) 0)
+         ((or (fx< ah 0) (fx< ab 0))
+          (print-err "serve_recsys: could not verify runtime teardown (inference runtime unavailable)")
+          2)
+         (t
+          (print-err (cat "serve_recsys: leaked runtime resources on teardown: active_handles="
+                          (str ah) " active_blobs=" (str ab)))
+          2)))
+      ((:after timeout-ms)
+       (print-err "serve_recsys: timed out waiting for clean shutdown; force-killing runtime daemons")
+       (send sched (list 'force-shutdown main-pid))
+       (recv-match
+         ((list 'force-shutdown-done) 2)
+         ((:after 3000) 2)))))
+
+  ;; Selects the daemon transport mode: explicit shm/unix win; auto negotiates SHM in restart mode when the
+  ;; worker count fits the dirty-I/O SHM wait capacity (ALIEN_ML_SHM=0 disables). Fail-closed auto keeps
+  ;; AF_UNIX because only AF_UNIX can hold an in-flight reply across a stall.
+  (def select-shm-mode ((transport-mode str) (num-workers i64) (restart-p bool)) -> str !exec
+    (cond
+      ((equal transport-mode "unix") "unix")
+      ((equal transport-mode "shm") "shm")
+      ((equal (sh/getenv "ALIEN_ML_SHM") "0") "unix")
+      ((not restart-p) "unix")
+      ((fx> num-workers (shm-wait-capacity)) "unix")
+      (t "auto")))
+
+  ;; Stops and cleans up partially initialized (sess . mdl) workers on startup failure.
+  (def cleanup-init-workers! ((pairs (list (pair RtSess sq/ServeModel)))) -> bool (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    (if (null pairs)
+      t
+      (let* ((p (car pairs))
+             (s (car p)))
+        (sq/free-model-with! (sess-link s) (cdr p))
+        (rts-stop! s)
+        (cleanup-init-workers! (cdr pairs)))))
+
+  ;; Starts N daemons and loads the initial bundle onto each before accepting traffic.
+  (def init-daemons-loop! ((i i64) (n i64) (wcfg WorkerCfg) (bundle-dir str)
+                            (acc (list (pair RtSess sq/ServeModel)))) -> (pair sym any) (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((rs0 (rts-start! (workercfg-rt-bin wcfg) (workercfg-backend wcfg) (workercfg-threads-per-worker wcfg)
+                             (workercfg-shm-mode wcfg) (workercfg-rpc-timeout-ms wcfg) (workercfg-restart-p wcfg))))
+        (if (eq (car rs0) 'err)
+          (progn (cleanup-init-workers! acc) rs0)
+          (let* ((sess (cdr rs0))
+                 (rm (sq/load-model-bundle-with! (sess-link sess) bundle-dir (workercfg-engine wcfg))))
+            (cond
+              ((eq (car rm) 'err)
+               (if (sq/link-fatal-err-p (str (cdr rm))) (rts-abort! sess) (rts-stop! sess))
+               (cleanup-init-workers! acc)
+               rm)
+              ((and (not (null acc)) (not (equal (sq/servemodel-digest (cdr (car acc))) (sq/servemodel-digest (cdr rm)))))
+               (cleanup-init-workers! (cons (cons sess (cdr rm)) acc))
+               (cons 'err "bundle changed during worker startup"))
+              (t (init-daemons-loop! (fx+ i 1) n wcfg bundle-dir (cons (cons sess (cdr rm)) acc)))))))))
+
+  ;; Spawns worker actors for all initialized (sess . mdl) pairs, collecting pids, transports, PIDs and generations.
+  (def spawn-worker-actors-loop ((i i64) (pairs (list (pair RtSess sq/ServeModel))) (coord pid) (wcfg WorkerCfg)
+                                  (bundle-dir str) (pids-acc (pvec pid)) (tr-acc (list str)) (dp-acc (pvec i64))
+                                  (gen-acc (pvec i64))) -> (list any) (!io !fs !fs-ro !net !actors !exec !try !dyn)
+    (if (null pairs)
+      (list pids-acc (reverse tr-acc) dp-acc gen-acc)
+      (let* ((p (car pairs))
+             (s (car p))
+             (m (cdr p))
+             (wid i)
+             (wpid (spawn (lambda () (worker-actor-loop wid coord wcfg (make-wstate (rts-attach! s coord wid) m nil bundle-dir nil)))
+                          nil)))
+        (publish-daemon! coord wid s)
+        (spawn-worker-actors-loop (fx+ i 1) (cdr pairs) coord wcfg bundle-dir
+                                  (pvec-push pids-acc wpid) (cons (rtsess-transport s) tr-acc)
+                                  (pvec-push dp-acc (rtsess-daemon-pid s)) (pvec-push gen-acc (rtsess-generation s))))))
+
+  ;; Builds a pvec of n copies of v.
+  (def pvec-fill-i64 ((n i64) (v i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx<= n 0) acc (pvec-fill-i64 (fx- n 1) v (pvec-push acc v))))
+
+  ;; Builds a pvec of n copies of s.
+  (def pvec-fill-str ((n i64) (s str) (acc (pvec str))) -> (pvec str)
+    (if (fx<= n 0) acc (pvec-fill-str (fx- n 1) s (pvec-push acc s))))
+
+  ;; Creates one empty in-flight request list per worker slot.
+  (def inflight-init ((n i64) (acc (pvec (list QueuedReq)))) -> (pvec (list QueuedReq))
+    (if (fx<= n 0) acc (inflight-init (fx- n 1) (pvec-push acc nil))))
+
+  ;; Resolves the engine symbol from --engine / --quant, or (err . msg).
+  (def resolve-engine ((engine-s str) (quant-s str) (backend str)) -> (pair sym any)
+    (let ((e (cond ((equal engine-s "legacy") 'legacy) ((equal engine-s "fused") 'fused) (t nil)))
+          (q (cond ((equal quant-s "none") 'none) ((equal quant-s "bf16") 'bf16) ((equal quant-s "int8") 'int8)
+                   ((equal quant-s "int4") 'int4) (t nil))))
+      (cond
+        ((null e) (cons 'err "--engine must be legacy or fused"))
+        ((null q) (cons 'err "--quant must be none, bf16, int8, or int4"))
+        ((and (equal backend "cuda") (not (eq q 'none)))
+         (cons 'err "--backend cuda requires --quant none (FP32); bf16, int8 and int4 are CPU-only"))
+        ((equal backend "cuda") (cons 'ok 'legacy))
+        ((not (eq q 'none)) (cons 'ok q))
+        (t (cons 'ok e)))))
+
+  ;; Reads the bundle manifest "recommend" block (if any) for the /v1/recommend stage.
+  (def- manifest-recommend-block! ((bundle-dir str)) -> any (!fs-ro !try)
+    (let ((mr (sq/read-regular-file-checked! (sh/path-join bundle-dir "manifest.json") "manifest.json" 16777216)))
+      (if (eq (car mr) 'err)
+        nil
+        (let ((jr (sjson/decode (cdr mr))))
+          (if (and (eq (car jr) 'ok) (mapp (cdr jr))) (map-get-or (cdr jr) "recommend" nil) nil)))))
+
+  ;; Resolves the optional recommend configuration: (ok . nil) when disabled, (ok . RecommendCfg), or (err . msg).
+  ;; A relative manifest ann_index path is resolved against the bundle directory.
+  (def resolve-recommend! ((bundle-dir str) (ann-cli str) (cand-cli i64) (schema rs/ServeSchema) (max-batch i64))
+    -> (pair sym any) (!fs-ro !exec !try)
+    (let ((blk (manifest-recommend-block! bundle-dir)))
+      (if (and (null blk) (fx= (len ann-cli) 0))
+        (cons 'ok nil)
+        (let* ((blk2 (cond
+                       ((not (mapp blk)) (make-map))
+                       (t blk)))
+               (blk3 (if (fx>= cand-cli 0) (put blk2 "candidate_feature" cand-cli) blk2))
+               (rc (rs/parse-recommend-config-map blk3 ann-cli (len (rs/serveschema-table-names schema)) max-batch)))
+          (if (eq (car rc) 'err)
+            rc
+            (let* ((cfg (cdr rc))
+                   (p (rs/recommendcfg-ann-index cfg))
+                   (abs-p (if (strx/starts-with p "/") p (sh/path-join bundle-dir p))))
+              (cons 'ok (rs/make-recommendcfg (normalize-exec-path abs-p) (rs/recommendcfg-cand-slot cfg) (rs/recommendcfg-k-max cfg)
+                                              (rs/recommendcfg-spec cfg) (rs/recommendcfg-fp-sparse-slots cfg)))))))))
+)

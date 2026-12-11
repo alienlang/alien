@@ -900,6 +900,8 @@
         nil "M10_SERVE_RECSYS_E2E_ALL_PASSED" (ml-modes))
       (run-modes repo-dir alien "m32_recsys_security_fuzz_test" "tests/ml/m32_recsys_security_fuzz_test.aln"
         nil "M32_RECSYS_SECURITY_FUZZ_OK" (ml-modes))
+      (run-modes repo-dir alien "m32_recsys_realworld_e2e_test" "tests/ml/m32_recsys_realworld_e2e_test.aln"
+        nil "M32_RECSYS_REALWORLD_E2E_PASS" (list 'o1))
       (run-modes repo-dir alien "m32_recsys_security_fuzz_test" "tests/ml/m32_recsys_security_fuzz_test.aln"
         nil "M32_RECSYS_SECURITY_FUZZ_OK" (ml-modes))
       (run-modes repo-dir alien "m32_recsys_security_fuzz_test" "tests/ml/m32_recsys_security_fuzz_test.aln"
