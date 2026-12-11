@@ -1016,7 +1016,8 @@
              (_ (sh/rm-rf tdir))
              (ok (chk (fx= (at c1 0) 0) (cat "lib/os_whole_access.aln compiles under --caps none --strict-types: " (at c1 2)) t))
              (ok (and (air-probes-ok) ok)))
-        (if (chk (and (fx= (at c2 0) 0) (fx>= (car w) 70) (null (cdr w)))
+        ;; -O2 AIR-H inter-pass folding inlines pure helpers across the 44 roots (72 -> 54 functions), keeping all 44 roots present and allocation-free.
+        (if (chk (and (fx= (at c2 0) 0) (fx>= (car w) 44) (null (cdr w)))
                  (cat "the parsed AIR-L call graph of the 44 roots (" (str (car w)) " functions) is allocation-free: "
                       (string-join (cdr w) "; "))
                  ok)

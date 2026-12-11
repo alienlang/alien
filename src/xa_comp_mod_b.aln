@@ -1586,12 +1586,12 @@
             (string-eq-at (string-downcase s) (fx- n 8) "/newtype"))))
     (t nil)))
 
-;; Inspect symbol `sym` under quote state `in-q` and update fused prescan flags (bit 2: non-quoted `__*`, bit 32: `__mg_*`).
-(def- xa-umac-ps-sym (x in-q (fl i64)) -> i64
+;; Inspect symbol `x` and update fused prescan flags (bit 2: `__*`, bit 32: `__mg_*`).
+(def- xa-umac-ps-sym (x (fl i64)) -> i64
   (let* ((s (str x))
          (n (len s)))
     (if (and (fx>= n 2) (fx= (at s 0) 95) (fx= (at s 1) 95))
-      (let ((fl1 (if in-q fl (fxor fl 2))))
+      (let ((fl1 (fxor fl 2)))
         (if (and (fx>= n 7) (fx= (at s 4) 95)
                  (let ((c2 (at s 2)) (c3 (at s 3)))
                    (and (or (fx= c2 109) (fx= c2 77)) (or (fx= c3 103) (fx= c3 71)))))
@@ -1600,81 +1600,73 @@
       fl)))
 
 ;; Fast zero-alloc cdr-spine prescan inside a single form body (below declaration level), updating `fl`
-;; (bit 1: vecp or f64p, bit 2: non-quoted `__*`, bit 4: non-quoted nested decl head, bit 32: `__mg_*`).
-;; `is-hd` is true only at the head of a fresh list (never on cdr tails or vector elements), preventing non-head `quote`
-;; atoms from masking subsequent elements.
-(def- xa-umac-ps-walk (x in-q is-hd stk (fl i64)) -> i64
+;; (bit 1: vecp or f64p, bit 2: `__*`, bit 4: nested decl head, bit 32: `__mg_*`). Over-approximates across `quote`
+;; heads so `case`/`match`/`let` clauses headed by `quote` never bypass `xa-nt-desugar-forms` or `xa-mod-chk-nested-modimp`.
+(def- xa-umac-ps-walk (x is-hd stk (fl i64)) -> i64
   (cond
     ((pairp x)
      (let ((hd (car x)) (tl (cdr x)))
        (cond
-         ((and is-hd (not in-q) (eq hd 'quote))
-          (xa-umac-ps-walk tl t nil stk fl))
          ((pairp hd)
           (let* ((hd0 (car hd))
-                 (is-q (and (not in-q) (eq hd0 'quote)))
-                 (fl1 (if (and (not in-q) (not is-q) (symbolp hd0) (not (null hd0)))
-                        (let* ((s (str hd0)) (n (len s)) (fl0 (xa-umac-ps-sym hd0 nil fl)))
+                 (fl1 (if (and (symbolp hd0) (not (null hd0)))
+                        (let* ((s (str hd0)) (n (len s)) (fl0 (xa-umac-ps-sym hd0 fl)))
                           (if (xa-umac-decl-cand-p s n) (fxor fl0 4) fl0))
                         fl)))
-            (if is-q
-              (xa-umac-ps-walk (cdr hd) t nil (if (null tl) stk (cons (list tl nil nil) stk)) fl1)
-              (xa-umac-ps-walk (if (and (not in-q) (symbolp hd0)) (cdr hd) hd) in-q (not (and (not in-q) (symbolp hd0)))
-                (if (null tl) stk (cons (list tl in-q nil) stk)) fl1))))
+            (xa-umac-ps-walk (if (symbolp hd0) (cdr hd) hd) (not (symbolp hd0))
+              (if (null tl) stk (cons (cons tl nil) stk)) fl1)))
          ((and (symbolp hd) (not (null hd)))
-          (let* ((fl0 (xa-umac-ps-sym hd in-q fl))
-                 (fl1 (if (and is-hd (not in-q) (xa-umac-decl-cand-p (str hd) (len (str hd)))) (fxor fl0 4) fl0)))
-            (xa-umac-ps-walk tl in-q nil stk fl1)))
+          (let* ((fl0 (xa-umac-ps-sym hd fl))
+                 (fl1 (if (and is-hd (xa-umac-decl-cand-p (str hd) (len (str hd)))) (fxor fl0 4) fl0)))
+            (xa-umac-ps-walk tl nil stk fl1)))
          ((vecp hd)
-          (xa-umac-ps-walk tl in-q nil (xa-umac-push-vec-q hd 0 (len hd) in-q stk) (fxor fl 1)))
+          (xa-umac-ps-walk tl nil (xa-umac-push-vec-q hd 0 (len hd) stk) (fxor fl 1)))
          ((f64p hd)
-          (xa-umac-ps-walk tl in-q nil stk (fxor fl 1)))
-         (t (xa-umac-ps-walk tl in-q nil stk fl)))))
+          (xa-umac-ps-walk tl nil stk (fxor fl 1)))
+         (t (xa-umac-ps-walk tl nil stk fl)))))
     ((and (symbolp x) (not (null x)))
-     (let ((fl1 (xa-umac-ps-sym x in-q fl)))
-       (if (null stk) fl1 (let ((it (car stk))) (xa-umac-ps-walk (nth 0 it) (nth 1 it) (nth 2 it) (cdr stk) fl1)))))
+     (let ((fl1 (xa-umac-ps-sym x fl)))
+       (if (null stk) fl1 (let ((it (car stk))) (xa-umac-ps-walk (car it) (cdr it) (cdr stk) fl1)))))
     ((vecp x)
-     (let ((s1 (xa-umac-push-vec-q x 0 (len x) in-q stk))
+     (let ((s1 (xa-umac-push-vec-q x 0 (len x) stk))
            (fl1 (fxor fl 1)))
-       (if (null s1) fl1 (let ((it (car s1))) (xa-umac-ps-walk (nth 0 it) (nth 1 it) (nth 2 it) (cdr s1) fl1)))))
+       (if (null s1) fl1 (let ((it (car s1))) (xa-umac-ps-walk (car it) (cdr it) (cdr s1) fl1)))))
     ((f64p x)
      (let ((fl1 (fxor fl 1)))
-       (if (null stk) fl1 (let ((it (car stk))) (xa-umac-ps-walk (nth 0 it) (nth 1 it) (nth 2 it) (cdr stk) fl1)))))
+       (if (null stk) fl1 (let ((it (car stk))) (xa-umac-ps-walk (car it) (cdr it) (cdr stk) fl1)))))
     ((null stk) fl)
-    (t (let ((it (car stk))) (xa-umac-ps-walk (nth 0 it) (nth 1 it) (nth 2 it) (cdr stk) fl)))))
+    (t (let ((it (car stk))) (xa-umac-ps-walk (car it) (cdr it) (cdr stk) fl)))))
 
-;; Push elements of vector `v[i..n)` paired with quote state `in-q` (`is-hd` true per element) onto prescan stack `stk`.
-(def- xa-umac-push-vec-q (v (i i64) (n i64) in-q stk)
-  (if (fx>= i n) stk (xa-umac-push-vec-q v (fx+ i 1) n in-q (cons (list (at v i) in-q t) stk))))
+;; Push elements of vector `v[i..n)` (`is-hd` true per element) onto prescan stack `stk`.
+(def- xa-umac-push-vec-q (v (i i64) (n i64) stk)
+  (if (fx>= i n) stk (xa-umac-push-vec-q v (fx+ i 1) n (cons (cons (at v i) t) stk))))
 
 ;; Tail-recursive worker for `xa-umac-prescan-top` using explicit continuation stack `stk` for top-level `(module ...)` bodies.
 (def- xa-umac-prescan-top-stk (forms in-mod stk (fl i64)) -> i64
   (if (not (pairp forms))
-    (let ((fl1 (if (null forms) fl (xa-umac-ps-walk forms nil t nil fl))))
+    (let ((fl1 (if (null forms) fl (xa-umac-ps-walk forms t nil fl))))
       (if (null stk) fl1 (xa-umac-prescan-top-stk (car (car stk)) (cdr (car stk)) (cdr stk) fl1)))
     (let ((f (car forms)) (rem (cdr forms)))
       (if (and (pairp f) (symbolp (car f)) (not (null (car f))))
         (let* ((hd (car f))
                (s (str hd))
                (n (len s))
-               (fl0 (xa-umac-ps-sym hd nil fl)))
+               (fl0 (xa-umac-ps-sym hd fl)))
           (cond
-            ((eq hd 'quote)
-             (xa-umac-prescan-top-stk rem in-mod stk (xa-umac-ps-walk (cdr f) t nil nil fl0)))
             ((and (fx= n 6) (let ((c0 (at s 0))) (or (fx= c0 109) (fx= c0 77))) (equal (string-downcase s) "module"))
              (let ((fl1 (if in-mod (fxor fl0 12) (fxor fl0 8))))
                (if (and (not in-mod) (pairp (cdr f)))
-                 (xa-umac-prescan-top-stk (cdr (cdr f)) t (cons (cons rem nil) stk) (xa-umac-ps-walk (car (cdr f)) nil t nil fl1))
-                 (xa-umac-prescan-top-stk rem in-mod stk (xa-umac-ps-walk (cdr f) nil nil nil fl1)))))
+                 (xa-umac-prescan-top-stk (cdr (cdr f)) t (cons (cons rem nil) stk) (xa-umac-ps-walk (car (cdr f)) t nil fl1))
+                 (xa-umac-prescan-top-stk rem in-mod stk (xa-umac-ps-walk (cdr f) nil nil fl1)))))
             ((and (fx= n 6) (let ((c0 (at s 0))) (or (fx= c0 105) (fx= c0 73))) (equal (string-downcase s) "import"))
-             (xa-umac-prescan-top-stk rem in-mod stk (xa-umac-ps-walk (cdr f) nil nil nil (fxor fl0 8))))
+             (xa-umac-prescan-top-stk rem in-mod stk (xa-umac-ps-walk (cdr f) nil nil (fxor fl0 8))))
             ((xa-umac-decl-cand-p s n)
              (let* ((low (string-downcase s))
                     (fl1 (if (xa-nt-head-any-p low) (fxor fl0 16) fl0)))
-               (xa-umac-prescan-top-stk rem in-mod stk (xa-umac-ps-walk (cdr f) nil nil nil fl1))))
+               (xa-umac-prescan-top-stk rem in-mod stk (xa-umac-ps-walk (cdr f) nil nil fl1))))
             (t
-             (xa-umac-prescan-top-stk rem in-mod stk (xa-umac-ps-walk (cdr f) nil nil nil fl0)))))
-        (xa-umac-prescan-top-stk rem in-mod stk (xa-umac-ps-walk f nil t nil fl))))))
+             (xa-umac-prescan-top-stk rem in-mod stk (xa-umac-ps-walk (cdr f) nil nil fl0)))))
+        (xa-umac-prescan-top-stk rem in-mod stk (xa-umac-ps-walk f t nil fl))))))
 
 ;; Scan one top-level or direct module-body form list `forms` for the fused `xa-expand-user-macros-pm` prescan:
 ;; bit 1 `vecp`, bit 2 non-quoted `__*`, bit 4 nested decl, bit 8 top `module`/`import`, bit 16 top/mod `newtype`, bit 32 `__mg_*`.
