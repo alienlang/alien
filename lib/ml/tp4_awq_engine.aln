@@ -14,7 +14,7 @@
   (export tp4-start! tp4-stop! tp4-active-handles! tp4-peak-bytes! tp4-nccl-version!
           tp4-load-awq! tp4-model-free!
           tp4-engine-new! tp4-engine-free! tp4-set-row! tp4-prep-dec-half! tp4-step! tp4-check-err!
-          tp4-validate-tmax! tp4-buckets tp4-bucket-of tp4-meta-image tp4-bt-row tp4-split-segs
+          tp4-validate-tmax! tp4-ceil-bucket tp4-buckets tp4-bucket-of tp4-meta-image tp4-bt-row tp4-split-segs
           tp4-rpc-each! tp4-rpc-all! tp4-alloc4! tp4-zalloc4! tp4-free4! tp4-free4-list!
           tp4-map-parse-i tp4-parse-i! tp4-hoff tp4-j tp4-csv tp4-filter-le
           tp4-load-bf16-all! tp4-load-lm-head-tp4! tp4-alloc-kv-pools! tp4-alloc-meta-half!
@@ -89,15 +89,25 @@
     (if (null xs) (reverse acc)
       (parse-csv-go (cdr xs) (cons (parse-i! (car xs) "csv") acc))))
 
+  ;; Canonical supported token buckets up to 2048 (every bucket >= 12 is even for mb=2 half splitting).
+  (def- all-buckets () -> (list i64)
+    (list 1 2 4 8 16 32 48 64 96 128 160 192 256 384 512 544 576 640 768 1024 1536 2048))
+
   ;; Validates engine tmax is within supported bucket range [1, 2048].
   (def tp4-validate-tmax! ((tmax i64)) -> i64
     (if (or (fx<= tmax 0) (fx> tmax 2048))
       (error (cat "tp4_awq_engine: tmax must be in [1, 2048], got " (str tmax)))
       tmax))
 
-  ;; Padded token buckets captured as CUDA Graphs / pre-compiled EXT_MULTI batches (up to tmax <= 2048).
+  ;; Smallest supported canonical bucket >= tmax so any valid tmax in [1, 2048] has full step coverage.
+  (def tp4-ceil-bucket ((tmax i64)) -> i64
+    (tp4-bucket-of (all-buckets) (tp4-validate-tmax! tmax)))
+
+  ;; Padded token buckets captured as CUDA Graphs / pre-compiled EXT_MULTI batches (covering 1..tmax).
   (def tp4-buckets ((tmax i64)) -> (list i64)
-    (filter-le (list 1 2 4 8 16 32 48 64 96 128 160 192 256 384 512 544 576 640 768 1024 1536 2048) tmax nil))
+    (if (fx<= tmax 0)
+      nil
+      (filter-le (all-buckets) (tp4-ceil-bucket tmax) nil)))
 
   ;; Filters buckets <= tmax.
   (def- filter-le ((bs (list i64)) (tmax i64) (acc (list i64))) -> (list i64)
@@ -1066,7 +1076,7 @@
            (hd (get c 'head-dim)) (half (fx/ hd 2)) (vl (fx/ (get c 'vocab) 4))
            (nl (get c 'n-layers)) (ql (fx* hq hd))
            (ns (map-get-or opts 'max-seqs 64)) (pmax (map-get-or opts 'max-ctx 4096))
-           (mbps (cdiv pmax 16)) (tmax (tp4-validate-tmax! (map-get-or opts 'tmax 128)))
+           (mbps (cdiv pmax 16)) (tmax (tp4-ceil-bucket (map-get-or opts 'tmax 128)))
            (rmax (map-get-or opts 'rmax ns))
            (nblocks (map-get-or opts 'nblocks 2048))
            (dense-on (map-get-or opts 'dense-prefill t))
