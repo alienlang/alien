@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 255 fns, 0 structs | 41 effectful]
-// effects: sys-exec=9, spawn=1
+// [Alien pure view (ts) | 256 fns, 0 structs | 42 effectful]
+// effects: sys-exec=10, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2043,7 +2043,7 @@ export function xalEncodeXao2(obj: readonly unknown[]): string {
   );
 }
 
-/** Return the next packed BTBL field offset, or -1 for truncated or out-of-bounds data. */
+/** Return the next packed BTBL/EXPORT field offset, or -1 for truncated or out-of-bounds data. */
 export function xalBtblFieldEnd(bin: string, pos: bigint, n: bigint, clen: bigint, need: bigint): bigint {
   const p1 = al_wrap((pos + 4n));
   if ((p1 > n)) {
@@ -2055,11 +2055,11 @@ export function xalBtblFieldEnd(bin: string, pos: bigint, n: bigint, clen: bigin
       if ((p2 > n)) {
         return -1n;
       } else {
-        const end = al_wrap((p2 + bytesU32At(bin, p1)));
-        if ((end <= n)) {
-          return end;
-        } else {
+        const slen = bytesU32At(bin, p1);
+        if (((slen > 268435456n) || (slen > al_wrap((n - p2))))) {
           return -1n;
+        } else {
+          return al_wrap((p2 + slen));
         }
       }
     } else if ((al_wrap((off + need)) <= clen)) {
@@ -2191,20 +2191,91 @@ function xalValidateDefsBin(bin: string, pos: bigint, end: bigint, maxOff: bigin
   }
 }
 
-/** Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`). */
+/** Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`), returning entry count or -1 if malformed. */
 // local
-function xalValidateSymsBin(bin: string, pos: bigint, end: bigint): boolean {
+function xalCountSymsBin(bin: string, pos: bigint, end: bigint, cnt: bigint): bigint {
+  if ((pos >= end)) {
+    if ((pos === end)) {
+      return cnt;
+    } else {
+      return -1n;
+    }
+  } else if ((al_wrap((pos + 4n)) > end)) {
+    return -1n;
+  } else {
+    const slen = bytesU32At(bin, pos);
+    if (((slen > 268435456n) || (slen > al_wrap((end - al_wrap((pos + 4n))))))) {
+      return -1n;
+    } else {
+      return xalCountSymsBin(bin, al_wrap((al_wrap((pos + 4n)) + slen)), end, al_wrap((cnt + 1n)));
+    }
+  }
+}
+
+/** Validate packed EXPORT records (`[u32 fnlen, fn, clo-field, cstr-field, u32 arity]*`) and local .cdata bounds. */
+// local
+function xalValidateExportsBin(bin: string, pos: bigint, end: bigint, clen: bigint): boolean {
   if ((pos >= end)) {
     return al_bool((pos === end));
   } else if ((al_wrap((pos + 4n)) > end)) {
     return null;
   } else {
-    const slen = bytesU32At(bin, pos);
-    if (((slen > 268435456n) || (slen > al_wrap((end - al_wrap((pos + 4n))))))) {
+    const fnlen = bytesU32At(bin, pos);
+    if (((fnlen > 268435456n) || (fnlen > al_wrap((end - al_wrap((pos + 4n))))))) {
       return null;
     } else {
-      return xalValidateSymsBin(bin, al_wrap((al_wrap((pos + 4n)) + slen)), end);
+      const p1 = al_wrap((al_wrap((pos + 4n)) + fnlen));
+      const p2 = xalBtblFieldEnd(bin, p1, end, clen, 16n);
+      if ((p2 < 0n)) {
+        return null;
+      } else {
+        const p3 = xalBtblFieldEnd(bin, p2, end, clen, 8n);
+        return (
+          (p3 >= 0n)
+            ? ((al_wrap((p3 + 4n)) <= end) ? xalValidateExportsBin(bin, al_wrap((p3 + 4n)), end, clen) : null)
+            : null
+        );
+      }
     }
+  }
+}
+
+/** Validate packed relocation records (`[u32 off, u32 tc]*`): patch site bounds, local section bounds, and ext sym index. */
+// local
+function xalValidateRelsBin(bin: string, pos: bigint, end: bigint, secLens: readonly bigint[], nsyms: bigint, isText: boolean, isA64: boolean): boolean {
+  if ((pos >= end)) {
+    return al_bool((pos === end));
+  } else if ((al_wrap((pos + 8n)) > end)) {
+    return null;
+  } else {
+    const rawOff = bytesU32At(bin, pos);
+    const tc = bytesU32At(bin, al_wrap((pos + 4n)));
+    const siteOk = ((al_truthy(isText) && al_truthy(isA64)) ? (() => {
+      const kind = (rawOff >> 29n);
+      const off = (rawOff & 536870911n);
+      const sz = ((kind >= 2n) ? 8n : 4n);
+      return (
+        al_bool((kind <= 3n)) &&
+        (
+          (al_bool((kind === 3n)) || al_bool(((off & 3n) === 0n))) &&
+          al_bool((al_wrap((off + sz)) <= al_at(secLens, 0n)))
+        )
+      );
+    })() : (al_truthy(isText) ? al_bool((al_wrap((rawOff + 4n)) <= al_at(secLens, 0n))) : al_bool((al_wrap((rawOff + 8n)) <= al_at(secLens, 3n)))));
+    const tgtOk = (
+      (tc >= 2147483648n)
+        ? al_bool(((tc & 536870911n) <= al_at(secLens, ((tc >> 29n) & 3n))))
+        : al_bool((tc < nsyms))
+    );
+    return (
+      al_truthy(siteOk)
+        ? (
+          al_truthy(tgtOk)
+            ? xalValidateRelsBin(bin, al_wrap((pos + 8n)), end, secLens, nsyms, isText, isA64)
+            : null
+        )
+        : null
+    );
   }
 }
 
@@ -2250,6 +2321,8 @@ export function xalDecodeXao2(raw: string): unknown {
     const lCr = al_wrap((al_at(pv, 12n) - al_at(pv, 11n)));
     const uteRaw = bytesU32At(raw, al_wrap((hdr - 4n)));
     const ute = ((uteRaw === 4294967295n) ? null : uteRaw);
+    const nsyms = xalCountSymsBin(raw, al_at(pv, 12n), al_at(pv, 13n), 0n);
+    const secLens = [lTb, lGb, lMb, lCb];
     if ((!((flags & -32n) === 0n))) {
       throw new Error("Malformed XAO7 flags");
     } else if ((lId === 0n)) {
@@ -2263,11 +2336,14 @@ export function xalDecodeXao2(raw: string): unknown {
     } else if (((!(ute === null)) &&
       ((ute < 0n) || (ute > lTb) || (al_truthy(isA64) && (!((ute & 3n) === 0n)))))) {
       throw new Error("Malformed XAO7 user_text_end");
-    } else if ((!(al_truthy(xalValidateDefsBin(raw, al_at(pv, 6n), al_at(pv, 7n), lTb)) &&
+    } else if ((!((nsyms >= 0n) &&
+      al_truthy(xalValidateDefsBin(raw, al_at(pv, 6n), al_at(pv, 7n), lTb)) &&
       al_truthy(xalValidateDefsBin(raw, al_at(pv, 7n), al_at(pv, 8n), lGb)) &&
       al_truthy(xalValidateDefsBin(raw, al_at(pv, 8n), al_at(pv, 9n), lMb)) &&
       al_truthy(xalValidateDefsBin(raw, al_at(pv, 9n), al_at(pv, 10n), lCb)) &&
-      al_truthy(xalValidateSymsBin(raw, al_at(pv, 12n), al_at(pv, 13n))) &&
+      al_truthy(xalValidateRelsBin(raw, al_at(pv, 10n), al_at(pv, 11n), secLens, nsyms, true, isA64)) &&
+      al_truthy(xalValidateRelsBin(raw, al_at(pv, 11n), al_at(pv, 12n), secLens, nsyms, null, isA64)) &&
+      al_truthy(xalValidateExportsBin(raw, al_at(pv, 13n), al_at(pv, 14n), lCb)) &&
       al_truthy(xalValidateDefsBin(raw, al_at(pv, 14n), al_at(pv, 15n), -1n)) &&
       al_truthy(xalValidateU64TblBin(raw, al_at(pv, 15n), al_at(pv, 16n))) &&
       al_truthy(xalValidateU64TblBin(raw, al_at(pv, 16n), al_at(pv, 17n))) &&
@@ -3310,7 +3386,7 @@ function xalMachoFindSymtab(bs: string, off: bigint, rem: bigint, n: bigint): un
 
 /** Extract all external defined (`N_SECT | N_EXT`, non-stab, non-private-ext) symbol names from a Mach-O 64-bit symtab. */
 // local
-function xalMachoCollectExtSyms(bs: string, symoff: bigint, i: bigint, nsyms: bigint, stroff: bigint, strsize: bigint, n: bigint, acc: XalStrList): XalStrList {
+function xalMachoCollectExtSyms(bs: string, symoff: bigint, i: bigint, nsyms: bigint, stroff: bigint, strlim: bigint, n: bigint, acc: XalStrList): XalStrList {
   if ((i >= nsyms)) {
     return acc;
   } else {
@@ -3320,63 +3396,35 @@ function xalMachoCollectExtSyms(bs: string, symoff: bigint, i: bigint, nsyms: bi
     } else {
       const strx = xalU32Le(bs, eoff);
       const ntype = al_at(bs, al_wrap((eoff + 4n)));
-      if (((ntype === 15n) && (strx > 0n) && (strx < strsize) && (al_wrap((stroff + strx)) < n))) {
+      if (((ntype === 15n) && (strx > 0n) && (al_wrap((stroff + strx)) < strlim))) {
         const s0 = al_wrap((stroff + strx));
-        const lim = ((al_wrap((stroff + strsize)) < n) ? al_wrap((stroff + strsize)) : n);
-        const nul = bytesFindByte(bs, s0, 0n);
-        const s1 = (((nul >= s0) && (nul <= lim)) ? nul : lim);
+        const nul = bytesFindByteIn(bs, s0, strlim, 0n);
+        const s1 = ((nul >= s0) ? nul : strlim);
         const nm = al_sub(bs, s0, s1);
-        return xalMachoCollectExtSyms(bs, symoff, al_wrap((i + 1n)), nsyms, stroff, strsize, n, ((al_len(nm) > 0n) ? cons(nm, acc) : acc));
+        return xalMachoCollectExtSyms(bs, symoff, al_wrap((i + 1n)), nsyms, stroff, strlim, n, ((al_len(nm) > 0n) ? cons(nm, acc) : acc));
       } else {
-        return xalMachoCollectExtSyms(bs, symoff, al_wrap((i + 1n)), nsyms, stroff, strsize, n, acc);
+        return xalMachoCollectExtSyms(bs, symoff, al_wrap((i + 1n)), nsyms, stroff, strlim, n, acc);
       }
     }
   }
 }
 
-/** Lexicographical byte-order comparison `a < b` for BSD `__.SYMDEF SORTED` symbol sorting. */
+/** Tail-recursively deduplicate adjacent repeats from an already-sorted string list. */
 // local
-function xalStrLtLoop(a: string, b: string, i: bigint, na: bigint, nb: bigint): boolean {
-  if (((i >= na) && (i >= nb))) {
-    return null;
-  } else if ((i >= na)) {
-    return true;
-  } else if ((i >= nb)) {
-    return null;
-  } else if ((al_at(a, i) < al_at(b, i))) {
-    return true;
-  } else if ((al_at(a, i) > al_at(b, i))) {
-    return null;
-  } else {
-    return xalStrLtLoop(a, b, al_wrap((i + 1n)), na, nb);
-  }
-}
-
-/** Insert string `x` into a sorted ascending list of strings (deduplicating exact repeats). */
-// local
-function xalStrInsertSorted(x: string, xs: XalStrList): XalStrList {
+function xalDedupSortedStrs(xs: XalStrList, prev: unknown, acc: XalStrList): XalStrList {
   if ((xs === null)) {
-    return [x];
-  } else if (al_equal(x, head(xs))) {
-    return xs;
-  } else if (al_truthy(xalStrLtLoop(x, head(xs), 0n, al_len(x), al_len(head(xs))))) {
-    return cons(x, xs);
+    return reverse(acc);
   } else {
-    return cons(head(xs), xalStrInsertSorted(x, tail(xs)));
+    const x = head(xs);
+    if ((stringp(prev) && al_equal(x, prev))) {
+      return xalDedupSortedStrs(tail(xs), prev, acc);
+    } else {
+      return xalDedupSortedStrs(tail(xs), x, cons(x, acc));
+    }
   }
 }
 
-/** Sort a list of symbol names lexicographically (ascending) for `__.SYMDEF SORTED`. */
-// local
-function xalStrSortLoop(xs: XalStrList, acc: XalStrList): XalStrList {
-  if ((xs === null)) {
-    return acc;
-  } else {
-    return xalStrSortLoop(tail(xs), xalStrInsertSorted(head(xs), acc));
-  }
-}
-
-/** Extract sorted external defined symbol names from a Mach-O 64-bit object file. */
+/** Extract sorted, deduplicated external defined symbol names from a Mach-O 64-bit object file in O(N log N). */
 // local
 function xalMachoExtSyms(bs: string): XalStrList {
   const n = al_len(bs);
@@ -3385,7 +3433,21 @@ function xalMachoExtSyms(bs: string): XalStrList {
   if ((st === null)) {
     return null;
   } else {
-    return xalStrSortLoop(xalMachoCollectExtSyms(bs, al_at(st, 0n), 0n, al_at(st, 1n), al_at(st, 2n), al_at(st, 3n), n, null), null);
+    const stroff = al_at(st, 2n);
+    const strsize = al_at(st, 3n);
+    const strlim = (
+      ((stroff < 0n) || (stroff > n))
+        ? n
+        : (() => {
+          const e = al_wrap((stroff + strsize));
+          if ((e < n)) {
+            return e;
+          } else {
+            return n;
+          }
+        })()
+    );
+    return xalDedupSortedStrs(xalSortStrList(xalMachoCollectExtSyms(bs, al_at(st, 0n), 0n, al_at(st, 1n), stroff, strlim, n, null)), null, null);
   }
 }
 
@@ -3966,9 +4028,14 @@ function xalMachoEnsureObj(topoIdxs: readonly bigint[], fvec: readonly unknown[]
             } else {
               const dig = xalSha256Hex(("MACHO-OBJ-V2\n" + okey + "\n" + bs));
               const tmpSha = (shaPath + ".tmp." + tmpTag);
+              const chOk = al_bool((head(sysExec(["/bin/chmod", "0600", tmpObj], "")) === 0n));
               const pubOk = (
-                al_truthy(bytesWriteFile(dig, tmpSha, 384n))
-                  ? (al_truthy(sysRename(tmpObj, objPath)) ? sysRename(tmpSha, shaPath) : null)
+                al_truthy(chOk)
+                  ? (
+                    al_truthy(bytesWriteFile(dig, tmpSha, 384n))
+                      ? (al_truthy(sysRename(tmpObj, objPath)) ? sysRename(tmpSha, shaPath) : null)
+                      : null
+                  )
                   : null
               );
               if (al_truthy(pubOk)) {
@@ -4259,6 +4326,47 @@ function xalDarwinLinkDbg(outPath: string, objBytes: string, stageInfo: unknown)
   }
 }
 
+/** Link a cached non-debug Mach-O arm64 `.o` on macOS into a private staging dir and atomically rename to `out-path`. */
+// local
+/** @caps (!io !fs !exec !try) */
+function xalDarwinLinkPlain(outPath: string, objPath: string, stageInfo: unknown): unknown {
+  const base = xalPathBasename(outPath);
+  if ((al_equal(base, "") || al_equal(base, ".") || al_equal(base, ".."))) {
+    return ("Invalid Darwin output path: " + outPath);
+  } else if (al_truthy(xalLstatSymlinkP(outPath))) {
+    return ("Refusing symlinked Darwin output: " + outPath);
+  } else {
+    const haveStage = (al_truthy(stageInfo) ? al_eq(al_at(stageInfo, 0n), sym("stage")) : null);
+    const stRes = (
+      al_truthy(haveStage)
+        ? cons(al_at(stageInfo, 1n), null)
+        : (() => {
+          const [d, e] = xalOutputStaging(outPath);
+          return cons(d, e);
+        })()
+    );
+    const staging = head(stRes);
+    const serr = tail(stRes);
+    if (al_truthy(serr)) {
+      return serr;
+    } else {
+      const odir = xalPathDirname(staging);
+      const stagedExe = xalPathJoin(staging, base);
+      const outDst = xalPathJoin(odir, base);
+      const lx = sysExec(["clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", stagedExe], "");
+      const err = ((!(head(lx) === 0n)) ? ("clang arm64 link failed: " + nth(2n, lx)) : (al_truthy(xalLstatSymlinkP(outDst)) ? ("Refusing symlinked Darwin output: " + outDst) : ((!(al_truthy(sysRename(stagedExe, outDst)))) ? ("Cannot publish Darwin executable: " + outDst) : null)));
+      if (al_truthy(err)) {
+        xalRmTempDir(staging);
+      } else if (al_truthy(haveStage)) {
+        null;
+      } else {
+        xalRmEmptyStage(staging);
+      }
+      return err;
+    }
+  }
+}
+
 /**
  * Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
  * Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
@@ -4318,14 +4426,7 @@ export function xalBuildMachoManifest(manifestPath: string, outPath: string, com
           } else {
             const compNs = al_wrap((sysTimeNs() - tComp0));
             const tLnk0 = sysTimeNs();
-            const linkErr = ((al_truthy(useDarwinLd) && al_truthy(dbgP)) ? xalDarwinLinkDbg(outPath, objBytes, stageInfo) : (al_truthy(useDarwinLd) ? (() => {
-              const lx = sysExec(["clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", outPath], "");
-              if ((head(lx) === 0n)) {
-                return null;
-              } else {
-                return ("clang arm64 link failed: " + nth(2n, lx));
-              }
-            })() : (() => {
+            const linkErr = ((al_truthy(useDarwinLd) && al_truthy(dbgP)) ? xalDarwinLinkDbg(outPath, objBytes, stageInfo) : (al_truthy(useDarwinLd) ? xalDarwinLinkPlain(outPath, objPath, stageInfo) : (() => {
               const arBytes = xalBsdArPack("app.o", objBytes);
               const planJson = xalMachoLinkPlanJson(outPath, objPath, parseHits, parseMisses, objHit, dbgP);
               return xalMachoPublishPair(outPath, arBytes, planP, planJson, stageInfo);

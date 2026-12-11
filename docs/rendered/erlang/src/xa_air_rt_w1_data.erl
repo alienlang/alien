@@ -3729,6 +3729,11 @@ xa_air_rt_w1d_simd_part_07() ->
                     ['if', ['==', pa, pb], [ret, 1]],
                     [
                         'if',
+                        ['and', ['>=', n, 64], ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0], 0]],
+                        [tailcall, "rt_w1x_eq_bytes_avx", pa, pb, n]
+                    ],
+                    [
+                        'if',
                         ['>=', n, 16],
                         [
                             'let',

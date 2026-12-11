@@ -1229,8 +1229,9 @@ function acr_quic_wire__tpStreamCount(m, id, dflt) {
 
 /**
  * Authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2) and fold its limits into fl,
- * or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and,
- * without Retry, neither side sends 0x10.
+ * or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10),
+ * 0x02 (stateless_reset_token) must be 16 bytes, 0x0d (preferred_address) must be 41 + cid_len (cid_len <= 20),
+ * and without Retry neither side sends 0x10.
  */
 /** @param {ReadonlyMap<bigint, string>} m @param {AcrQuicWire__QFlow} fl @param {boolean} client @param {string} dcid @param {string} odcid @returns {(AcrQuicWire__QFlow | null)} */
 function acr_quic_wire__peerTpFlow(m, fl, client, dcid, odcid) {
@@ -1246,6 +1247,22 @@ function acr_quic_wire__peerTpFlow(m, fl, client, dcid, odcid) {
   const mad = acr_quic_wire__tpGet(m, 11n, 25n);
   const acl = acr_quic_wire__tpGet(m, 14n, 2n);
   const migBad = (al_bool(m.has(12n)) && al_bool((!(al_len((m.get(12n) ?? null)) === 0n))));
+  const srtBad = (al_bool(m.has(2n)) && al_bool((!(al_len((m.get(2n) ?? null)) === 16n))));
+  const paBad = (
+    m.has(13n)
+      ? (() => {
+        const pa = (m.get(13n) ?? null);
+        return (
+          (al_len(pa) < 41n)
+            ? true
+            : (() => {
+              const cl = al_at(pa, 24n);
+              return (al_bool((cl > 20n)) || al_bool((!(al_len(pa) === al_wrap((41n + cl))))));
+            })()
+        );
+      })()
+      : null
+  );
   const cidOk = (al_bool(m.has(15n)) && al_equal((m.get(15n) ?? null), dcid));
   const odcidOk = (al_bool((!al_truthy(client))) || (al_bool(m.has(0n)) && al_equal((m.get(0n) ?? null), odcid)));
   const roleOk = (
@@ -1257,35 +1274,43 @@ function acr_quic_wire__peerTpFlow(m, fl, client, dcid, odcid) {
     al_truthy(migBad)
       ? migBad
       : (
-        al_bool((idle < 0n)) ||
-        (
-          al_bool((udp < 1200n)) ||
-          (
-            al_bool((md < 0n)) ||
-            (
-              al_bool((bl < 0n)) ||
-              (
-                al_bool((br < 0n)) ||
+        al_truthy(srtBad)
+          ? srtBad
+          : (
+            al_truthy(paBad)
+              ? paBad
+              : (
+                al_bool((idle < 0n)) ||
                 (
-                  al_bool((uni < 0n)) ||
+                  al_bool((udp < 1200n)) ||
                   (
-                    al_bool((mb < 0n)) ||
+                    al_bool((md < 0n)) ||
                     (
-                      al_bool((mu < 0n)) ||
+                      al_bool((bl < 0n)) ||
                       (
-                        al_bool((ade < 0n)) ||
+                        al_bool((br < 0n)) ||
                         (
-                          al_bool((ade > 20n)) ||
-                          (al_bool((mad < 0n)) || (al_bool((mad >= 16384n)) || al_bool((acl < 2n))))
+                          al_bool((uni < 0n)) ||
+                          (
+                            al_bool((mb < 0n)) ||
+                            (
+                              al_bool((mu < 0n)) ||
+                              (
+                                al_bool((ade < 0n)) ||
+                                (
+                                  al_bool((ade > 20n)) ||
+                                  (al_bool((mad < 0n)) || (al_bool((mad >= 16384n)) || al_bool((acl < 2n))))
+                                )
+                              )
+                            )
+                          )
                         )
                       )
                     )
                   )
                 )
               )
-            )
           )
-        )
       )
   );
   if ((al_truthy(bad) || (!al_truthy(cidOk)) || (!al_truthy(odcidOk)) || (!al_truthy(roleOk)))) {

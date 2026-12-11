@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 206 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1737,10 +1737,25 @@ func xaAirH2lEmitTrapBlk(bname any, trapKind any, src any, st any) any {
 	)
 }
 
+// True when every element in `[i, n)` of static vector datum `v` is an inline 61-bit fixnum (never BigInt/f64/heap).
+func xaAirH2lAllFixVecP(v any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else {
+		e := alVecRef(v, i)
+		if (numberp(e) && (f64p(e) == nil) && (e >= -1152921504606846976) && (e <= 1152921504606846975)) {
+			return xaAirH2lAllFixVecP(v, alWrap((i + 1)), n)
+		} else {
+			return nil
+		}
+	}
+}
+
 // Fact / kind helpers for H->L
 // Map each module data label to its runtime kind string (`string`, `f64`, `vec`, `pair`, `bigint`); a string
-// payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, and an `f64`
-// payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`.
+// payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, an `f64`
+// payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`, and a plain subtag-104 `vec` literal's exact
+// length under "$vl:<label>" (plus "$vf:<label>" = t when every element is a fixnum).
 func xaAirH2lBuildDataKinds(data any, acc any) any {
 	if (data == nil) {
 		return acc
@@ -1757,6 +1772,15 @@ func xaAirH2lBuildDataKinds(data any, acc any) any {
 						return xaSbPut(alCat("$s:", nth(0, d)), nth(2, d), acc1)
 					} else if (alEqual(k, "f64") && alTruthy(plP) && f64p(nth(2, d))) {
 						return xaSbPut(alCat("$f:", nth(0, d)), nth(2, d), acc1)
+					} else if (alEqual(k, "vec") && alTruthy(plP) && vecp(nth(2, d))) {
+						v := nth(2, d)
+						vn := alLen(v)
+						acc2 := xaSbPut(alCat("$vl:", nth(0, d)), vn, acc1)
+						if alTruthy(xaAirH2lAllFixVecP(v, 0, vn)) {
+							return xaSbPut(alCat("$vf:", nth(0, d)), true, acc2)
+						} else {
+							return acc2
+						}
 					} else if (alEqual(k, "bigint") && alTruthy(plP) && numberp(nth(2, d)) && (f64p(nth(2, d)) == nil)) {
 						nv := nth(2, d)
 						u64 := alMod(nv, alBigInt("18446744073709551616"))

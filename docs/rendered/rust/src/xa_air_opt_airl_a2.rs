@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 97 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2692,6 +2692,131 @@ pub fn xa_air_opt_l_sb_pos_core(blocks: Val, blkidx: Val, rr_opt: Val, has_hnd: 
                     }
                 }
             }
+        }
+    }
+}
+
+/// Find 0-based parameter slot index of `pname` in `bparams`, or -1 if absent.
+// local
+fn xa_air_opt_l_sc_param_pos(bparams: Val, pname: Val, j: Val) -> Val {
+    if bparams.is_none() {
+        -1
+    } else if (xa_air_v_param_name(head(bparams)) == pname) {
+        j
+    } else {
+        xa_air_opt_l_sc_param_pos(tail(bparams), pname, al_wrap((j + 1)))
+    }
+}
+
+/// Push every incoming `'var` argument at slot `j` across `edges` onto `(wl . m)` when not yet visited.
+// local
+fn xa_air_opt_l_sc_push_edges(edges: Val, j: Val, wl: Val, m: Val) -> Val {
+    if edges.is_none() {
+        cons(wl, m)
+    } else {
+        let ea = head(edges);
+        let arg = (if (j < xa_list_len(ea)) { nth(j, ea) } else { None });
+        if ((!arg.is_none()) && al_eq(xa_air_v_op_tag(arg), sym("var"))) {
+            let an = xa_air_v_op_arg1(arg);
+            if m.contains_key(an) {
+                xa_air_opt_l_sc_push_edges(tail(edges), j, wl, m)
+            } else {
+                xa_air_opt_l_sc_push_edges(tail(edges), j, cons(an, wl), map_put(m, an, true))
+            }
+        } else {
+            xa_air_opt_l_sc_push_edges(tail(edges), j, wl, m)
+        }
+    }
+}
+
+/// Full O(V+E) backward worklist closure from mutating base vars across both `h.refine` origins and CFG block-param
+/// edges (`in-edges-m`), guaranteeing no single or composed substitution can feed an immutable value to `l.store.wb`,
+/// `l.memcpy`, or `l.memset`.
+// local
+fn xa_air_opt_l_sc_mut_wl(wl: Val, m: Val, valtbl: Val, orig_blocks: Val, in_edges_m: Val) -> Val {
+    if wl.is_none() {
+        m
+    } else {
+        let vn = head(wl);
+        let rest = tail(wl);
+        let ri = xa_air_v_refine_info(vn, valtbl, orig_blocks);
+        let p1 = if ((!ri.is_none()) && (!head(ri).is_none()) && (!m.contains_key(head(ri)))) {
+            cons(cons(head(ri), rest), map_put(m, head(ri), true))
+        } else {
+            cons(rest, m)
+        };
+        let ve = valtbl.get(vn);
+        if ((!ve.is_none()) && ((nth(5, ve)).to_string() == "param")) {
+            let b = nth(3, ve);
+            let edges = in_edges_m.get(b);
+            let j = if edges.is_none() {
+                -1
+            } else {
+                xa_air_opt_l_sc_param_pos(xa_air_blk_params(al_vec_ref(orig_blocks, b)), vn, 0)
+            };
+            let p2 = (if (j >= 0) { xa_air_opt_l_sc_push_edges(edges, j, head(p1), tail(p1)) } else { p1 });
+            xa_air_opt_l_sc_mut_wl(head(p2), tail(p2), valtbl, orig_blocks, in_edges_m)
+        } else {
+            xa_air_opt_l_sc_mut_wl(head(p1), tail(p1), valtbl, orig_blocks, in_edges_m)
+        }
+    }
+}
+
+/// Collect direct `'var` base operands of `l.store.wb`/`l.memcpy`/`l.memset` in instructions `[i, ni)` onto `(wl . m)`.
+// local
+fn xa_air_opt_l_sc_seed_insts(insts: Val, i: Val, ni: Val, wl: Val, m: Val) -> Val {
+    if (i >= ni) {
+        cons(wl, m)
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let base = (if (op == "l.store.wb") { nth(1, xa_air_v_mem_operands(args)) } else { (if ((op == "l.memcpy") || (op == "l.memset")) { (if pairp(args) { head(args) } else { None }) } else { None }) });
+        if ((!base.is_none()) && al_eq(xa_air_v_op_tag(base), sym("var"))) {
+            let bn = xa_air_v_op_arg1(base);
+            if m.contains_key(bn) {
+                xa_air_opt_l_sc_seed_insts(insts, al_wrap((i + 1)), ni, wl, m)
+            } else {
+                xa_air_opt_l_sc_seed_insts(insts, al_wrap((i + 1)), ni, cons(bn, wl), map_put(m, bn, true))
+            }
+        } else {
+            xa_air_opt_l_sc_seed_insts(insts, al_wrap((i + 1)), ni, wl, m)
+        }
+    }
+}
+
+/// Scan all blocks `[b, nb)` once to collect initial mutating base seeds.
+// local
+fn xa_air_opt_l_sc_seed_blks(blocks: Val, b: Val, nb: Val, wl: Val, m: Val) -> Val {
+    if (b >= nb) {
+        cons(wl, m)
+    } else {
+        let is = xa_air_blk_insts(al_vec_ref(blocks, b));
+        let p = xa_air_opt_l_sc_seed_insts(is, 0, is.len(), wl, m);
+        xa_air_opt_l_sc_seed_blks(blocks, al_wrap((b + 1)), nb, head(p), tail(p))
+    }
+}
+
+/// Compute once per function the backward closure of all SSA vars that can reach `l.store.wb`/`l.memcpy`/`l.memset`.
+pub fn xa_air_opt_l_sc_build_mut_set(orig_blocks: Val, in_edges_m: Val, valtbl: Val) -> Val {
+    let seeds = xa_air_opt_l_sc_seed_blks(orig_blocks, 0, orig_blocks.len(), None, HashMap::new());
+    if head(seeds).is_none() {
+        tail(seeds)
+    } else {
+        xa_air_opt_l_sc_mut_wl(head(seeds), tail(seeds), valtbl, orig_blocks, in_edges_m)
+    }
+}
+
+/// True when substituting `pname` with `root-nm` preserves AIR verifier immutability rules: always true for non-immutable
+/// values, and also true for immediate fixnum constants (`(facts fix)`) provided `pname` is not in `mut-m`.
+pub fn xa_air_opt_l_sc_imm_ok_p(pname: Val, root_nm: Val, ve: Val, valtbl: Val, orig_blocks: Val, mut_m: Val) -> Val {
+    if (!(al_truthy(&(xa_air_v_val_immutable_p(root_nm, valtbl, orig_blocks))))) {
+        true
+    } else {
+        if al_truthy(&(xa_air_opt_tags_has_p(nth(2, ve), "fix"))) {
+            (!mut_m.contains_key(pname))
+        } else {
+            None
         }
     }
 }

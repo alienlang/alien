@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 42 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 44 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -982,6 +982,8 @@ pub fn xa_x64_r4_media_leaf_ir(fname: Val) -> Val {
         xa_r4x_resample_h_ir()
     } else if (fname == "rt_r4_resample_v16_hw") {
         xa_r4x_resample_v16_ir()
+    } else if (fname == "rt_w1x_eq_bytes_avx_val") {
+        xa_r4x_eq_bytes_avx_val_ir()
     } else {
         xa_x64_r5_media_leaf_ir(fname)
     }
@@ -1001,7 +1003,7 @@ fn xa_crcx_vpclmul(acc: Val, l: Val, dst: Val, src1: Val, src2: Val, imm: Val) -
     xa_r4x_vex(acc, 3, 0, l, src1, 68, dst, src2, imm)
 }
 
-/// Emit 3-byte VEX `vpxor ymm_dst, ymm_src, [base + disp]` (`base` != rsp/rbp/r12/r13, `0 <= disp <= 127`).
+/// Emit 3-byte VEX `vpxor ymm_dst, ymm_src, [base + disp]` (`base` != rsp/rbp/r12/r13, `-128 <= disp <= 127`).
 // local
 fn xa_crcx_vpxor_ym(acc: Val, dst: Val, src: Val, base: Val, disp: Val) -> Val {
     let r_inv = (if (dst >= 8) { 0 } else { 128 });
@@ -1011,8 +1013,105 @@ fn xa_crcx_vpxor_ym(acc: Val, dst: Val, src: Val, base: Val, disp: Val) -> Val {
     if (disp == 0) {
         xa_r4x_raw(acc, vec![196, b1, b2, 239, ((al_mod(dst, 8) * 8) + al_mod(base, 8))])
     } else {
-        xa_r4x_raw(acc, vec![196, b1, b2, 239, (64 + (al_mod(dst, 8) * 8) + al_mod(base, 8)), disp])
+        xa_r4x_raw(acc, vec![196, b1, b2, 239, (64 + (al_mod(dst, 8) * 8) + al_mod(base, 8)), al_mod((disp + 256), 256)])
     }
+}
+
+/// Emit 3-byte VEX `vptest ymm_a, ymm_b` (`ZF=1` iff `(ymm_a & ymm_b) == 0`; `mmmmm=0F38(2), W=0, L=1, pp=66(1)`).
+// local
+fn xa_r4x_vptest_yy(acc: Val, a: Val, b: Val) -> Val {
+    xa_r4x_vex(acc, 2, 0, 1, 0, 23, a, b, -1)
+}
+
+/// Emit `rt_w1x_eq_bytes_avx_val(rdi=a, rsi=b, rdx=n >= 64) -> rax=rt_val_t/7` (SysV x86-64 `x64-hw-leaf`).
+/// Streams monotonically forward (head 32B, 32B-aligned 256B/iter memory-fused 8x `vpxor` + `vptest`, 32B tail loop,
+/// final overlapping 32B tail last) using only `ymm1..ymm4` and caller-saved GPRs; `vzeroupper` on every exit.
+// local
+fn xa_r4x_eq_bytes_avx_val_ir() -> Val {
+    let a0 = xa_asm(
+        None,
+        align16(),
+        label("rt_w1x_eq_bytes_avx_val"),
+        mov_rr(8, 7),
+        add_rr(8, 2),
+        sub_ri(8, 32),
+        mov_rr(9, 6),
+        add_rr(9, 2),
+        sub_ri(9, 32),
+        vmovdqu_ym(1, 7, 0)
+    );
+    let a1 = xa_asm(
+        xa_r4x_vptest_yy(xa_crcx_vpxor_ym(a0, 1, 1, 6, 0), 1, 1),
+        jcc("ne", 5),
+        mov_rr(1, 7),
+        and_ri(1, 31),
+        mov_ri(10, 32),
+        sub_rr(10, 1),
+        add_rr(7, 10),
+        add_rr(6, 10),
+        sub_rr(2, 10),
+        cmp_ri(2, 256),
+        jcc("b", 3),
+        add_ri(7, 128),
+        add_ri(6, 128),
+        align16(),
+        label(1),
+        vmovdqu_ym(1, 7, -128)
+    );
+    let a2 = xa_asm(xa_crcx_vpxor_ym(a1, 1, 1, 6, -128), vmovdqu_ym(2, 7, -96));
+    let a3 = xa_asm(xa_crcx_vpxor_ym(a2, 2, 2, 6, -96), vpor_yyy(1, 1, 2), vmovdqu_ym(2, 7, -64));
+    let a4 = xa_asm(xa_crcx_vpxor_ym(a3, 2, 2, 6, -64), vmovdqu_ym(3, 7, -32));
+    let a5 = xa_asm(
+        xa_crcx_vpxor_ym(a4, 3, 3, 6, -32),
+        vpor_yyy(2, 2, 3),
+        vpor_yyy(1, 1, 2),
+        vmovdqu_ym(2, 7, 0)
+    );
+    let a6 = xa_asm(xa_crcx_vpxor_ym(a5, 2, 2, 6, 0), vmovdqu_ym(3, 7, 32));
+    let a7 = xa_asm(xa_crcx_vpxor_ym(a6, 3, 3, 6, 32), vpor_yyy(2, 2, 3), vmovdqu_ym(3, 7, 64));
+    let a8 = xa_asm(xa_crcx_vpxor_ym(a7, 3, 3, 6, 64), vmovdqu_ym(4, 7, 96));
+    let a9 = xa_asm(
+        xa_r4x_vptest_yy(xa_asm(xa_crcx_vpxor_ym(a8, 4, 4, 6, 96), vpor_yyy(3, 3, 4), vpor_yyy(2, 2, 3), vpor_yyy(1, 1, 2)), 1, 1),
+        jcc("ne", 5),
+        add_ri(7, 256),
+        add_ri(6, 256),
+        sub_ri(2, 256),
+        cmp_ri(2, 256),
+        jcc("ae", 1),
+        sub_ri(7, 128),
+        sub_ri(6, 128),
+        label(3),
+        cmp_ri(2, 32),
+        jcc("b", 4),
+        vmovdqu_ym(1, 7, 0)
+    );
+    let aa = xa_asm(
+        xa_r4x_vptest_yy(xa_crcx_vpxor_ym(a9, 1, 1, 6, 0), 1, 1),
+        jcc("ne", 5),
+        add_ri(7, 32),
+        add_ri(6, 32),
+        sub_ri(2, 32),
+        jmp(3),
+        label(4),
+        test_rr(2, 2),
+        jcc("e", 6),
+        vmovdqu_ym(1, 8, 0)
+    );
+    let ab = xa_asm(
+        xa_r4x_vptest_yy(xa_crcx_vpxor_ym(aa, 1, 1, 9, 0), 1, 1),
+        jcc("ne", 5),
+        label(6),
+        vzeroupper(),
+        mov_rrip(0, "rt_val_t"),
+        mov_gsi64(224, 0),
+        ret(),
+        label(5),
+        vzeroupper(),
+        mov_ri(0, 7),
+        mov_gsi64(224, 0),
+        ret()
+    );
+    reverse(ab)
 }
 
 /// Load 128-bit `{lo64, hi64}` into legacy `xmm` via pure GPR moves + `punpcklqdq` (zero STLF; clobbers r9, tmp).

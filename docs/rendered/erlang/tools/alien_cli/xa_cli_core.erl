@@ -2322,19 +2322,26 @@ xac_take_apple_ver(Flag, Rest, Opts, Key) ->
             end
     end.
 
-%% Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or leading-dash values.
+%% Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or flag-injecting prefixes.
 % -spec xac_take_link_arg(string(), xac_strlist(), xac_opts(), string()) -> xac_result(any()).
 xac_take_link_arg(Flag, Rest, Opts, Key) ->
     case (Rest =:= nil orelse Rest =:= []) of
         true -> al_cons(nil, ("missing value for " ++ Flag));
         false ->
             Val = al_car(Rest),
+            C0 = case (al_len(Val) > 0) of
+                true -> al_at(Val, 0);
+                false -> -1
+            end,
             case ((al_len(Val) =:= 0) orelse al_truthy(xac_has_bad_path_ctrl_p(Val))) of
                 true -> al_cons(nil, ("invalid " ++ Flag ++ " value (empty or contains control characters)"));
-                false -> case (al_at(Val, 0) =:= 45) of
+                false -> case (C0 =:= 45) of
                     true -> al_cons(nil, ("invalid " ++ Flag ++ " value: " ++ Val ++ " (leading '-' is forbidden)"));
-                    false -> Prev = al_map_get_or(Opts, Key, nil),
-                    xac_parse_args_loop(al_cdr(Rest), al_put(Opts, Key, al_cons(Val, Prev)))
+                    false -> case ((Flag =:= "--link-lib") andalso ((C0 =:= 47) orelse (C0 =:= 92) orelse (C0 =:= 64))) of
+                        true -> al_cons(nil, ("invalid --link-lib value: " ++ Val ++ " (leading '/', '\\', or '@' is forbidden)"));
+                        false -> Prev = al_map_get_or(Opts, Key, nil),
+                        xac_parse_args_loop(al_cdr(Rest), al_put(Opts, Key, al_cons(Val, Prev)))
+                    end
                 end
             end
     end.

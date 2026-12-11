@@ -2570,7 +2570,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join (a
 /// 64-bit word outside the fixnum range joins from a cold `rtn` call that returns the exact BigInt).
 [[nodiscard]] AlVal xa_air_h2l_emit_str_word(auto s_op, auto idx_op, auto is_i64_idx, auto known_str, auto known_fix_idx, auto const_k, auto ty, auto rtn, auto dst, auto st) {
-  const auto src = xa_air_h2l_st_src(st);
   const auto has_const_k = (!al_is_null(const_k));
   const auto span = xa_air_h2l_word_span(ty);
   const auto mem = xa_air_h2l_word_mem(ty);
@@ -2580,114 +2579,165 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_or(known_fix_idx, [&]() -> AlVal { return has_const_k; });
     }
   );
-  const auto brg = xa_air_h2l_fresh_blk(st);
-  const auto brt = xa_air_h2l_ensure_type_trap_blk("bounds", src, al_tail(brg));
-  const auto st4 = xa_air_h2l_word_str_guards(
-    s_op,
-    idx_op,
-    known_str,
-    idx_known,
-    al_head(brg),
-    src,
-    al_tail(brt)
-  );
-  const auto uir = xa_air_h2l_word_raw_idx(idx_op, is_i64_idx, const_k, st4);
-  const auto lr = xa_air_h2l_emit_fresh(
-    "i64",
-    "l.load",
-    al_list(al_list(al_sym("imm-type"), "i64"), s_op, al_list(al_sym("imm-i"), int64_t{6})),
-    al_tail(uir)
-  );
-  const auto cr = xa_air_h2l_word_bounds_tr(
-    al_head(uir),
-    al_head(lr),
-    span,
-    ((span == int64_t{1}) && (!al_truthy(has_const_k))),
-    al_head(brt),
-    src,
-    al_tail(lr)
-  );
-  const auto st5 = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = al_tail(al_tail(cr));
-    [[maybe_unused]] const auto _x_th_2 = xa_air_h2l_finish_local_trap_blk("bounds", al_head(brt), src, _x_th_1);
-    return xa_air_h2l_word_guard_trap(
-      al_and(known_str, [&]() -> AlVal { return idx_known; }),
-      al_head(brg),
-      s_op,
-      idx_op,
-      is_i64_idx,
-      rtn,
-      src,
-      _x_th_2
-    );
-  }();
-  const auto st6 = xa_air_h2l_open_blk(
-    al_head(cr),
-    al_if(al_is_null(al_nth(int64_t{1}, cr)), [&]() { return nullptr; }, [&]() { return al_list(al_list(al_nth(int64_t{1}, cr), "i64", nullptr)); }),
-    nullptr,
-    st5
-  );
-  const auto ui_op = al_if(al_is_null(al_nth(int64_t{1}, cr)), [&]() { return al_head(uir); }, [&]() { return al_list(al_sym("var"), al_nth(int64_t{1}, cr)); });
-  const auto b8r = [&]() -> AlVal {
-    if (al_truthy(has_const_k)) {
-      return xa_air_h2l_emit_fresh(
-        al_head(mem),
-        "l.load",
-        al_list(
-          al_list(al_sym("imm-type"), al_head(mem)),
-          s_op,
-          al_list(al_sym("imm-i"), (al_tail(mem) + const_k))
-        ),
-        st6
-      );
-    } else {
-      return xa_air_h2l_emit_fresh(
-        al_head(mem),
-        "l.loadx",
-        al_list(
-          al_list(al_sym("imm-type"), al_head(mem)),
-          s_op,
-          ui_op,
-          al_list(al_sym("imm-i"), int64_t{1}),
-          al_list(al_sym("imm-i"), al_tail(mem))
-        ),
-        st6
-      );
-    }
-  }();
-  const auto zr = xa_air_h2l_word_value(ty, al_head(mem), al_head(b8r), al_tail(b8r));
-  if (al_truthy(xa_str_in(ty, "i64s", "u64")) &&
-    al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(al_tail(zr))))) {
-    return xa_word_u64_put_map(dst, al_head(zr), al_equal(ty, "i64s"), al_tail(zr));
-  } else {
+  if ((span == int64_t{1}) &&
+    al_truthy(known_str) &&
+    al_truthy(idx_known) &&
+    (!al_truthy(is_i64_idx)) &&
+    al_truthy(xa_air_h2l_vs_inb_p(dst, st))) {
+    const auto uir = xa_air_h2l_word_raw_idx(idx_op, nullptr, const_k, st);
+    const auto b8r = [&]() -> AlVal {
+      if (al_truthy(has_const_k)) {
+        return xa_air_h2l_emit_fresh(
+          al_head(mem),
+          "l.load",
+          al_list(
+            al_list(al_sym("imm-type"), al_head(mem)),
+            s_op,
+            al_list(al_sym("imm-i"), (al_tail(mem) + const_k))
+          ),
+          al_tail(uir)
+        );
+      } else {
+        return xa_air_h2l_emit_fresh(
+          al_head(mem),
+          "l.loadx",
+          al_list(
+            al_list(al_sym("imm-type"), al_head(mem)),
+            s_op,
+            al_head(uir),
+            al_list(al_sym("imm-i"), int64_t{1}),
+            al_list(al_sym("imm-i"), al_tail(mem))
+          ),
+          al_tail(uir)
+        );
+      }
+    }();
+    const auto zr = xa_air_h2l_word_value(ty, al_head(mem), al_head(b8r), al_tail(b8r));
     const auto shr = xa_air_h2l_emit_fresh(
       "i64",
       "l.shl",
       al_list(al_list(al_sym("var"), al_head(zr)), al_list(al_sym("imm-i"), int64_t{3})),
       al_tail(zr)
     );
-    if (al_truthy(xa_str_in(ty, "i64s", "u64"))) {
-      return xa_air_h2l_word_emit_wide(
-        ty,
-        al_head(zr),
-        al_head(shr),
+    return xa_air_h2l_emit_dst(
+      dst,
+      "val",
+      "l.fix.word",
+      al_list(al_list(al_sym("var"), al_head(shr))),
+      al_list(al_list("tag0", true)),
+      al_tail(shr)
+    );
+  } else {
+    const auto src = xa_air_h2l_st_src(st);
+    const auto brg = xa_air_h2l_fresh_blk(st);
+    const auto brt = xa_air_h2l_ensure_type_trap_blk("bounds", src, al_tail(brg));
+    const auto st4 = xa_air_h2l_word_str_guards(
+      s_op,
+      idx_op,
+      known_str,
+      idx_known,
+      al_head(brg),
+      src,
+      al_tail(brt)
+    );
+    const auto uir = xa_air_h2l_word_raw_idx(idx_op, is_i64_idx, const_k, st4);
+    const auto lr = xa_air_h2l_emit_fresh(
+      "i64",
+      "l.load",
+      al_list(al_list(al_sym("imm-type"), "i64"), s_op, al_list(al_sym("imm-i"), int64_t{6})),
+      al_tail(uir)
+    );
+    const auto cr = xa_air_h2l_word_bounds_tr(
+      al_head(uir),
+      al_head(lr),
+      span,
+      ((span == int64_t{1}) && (!al_truthy(has_const_k))),
+      al_head(brt),
+      src,
+      al_tail(lr)
+    );
+    const auto st5 = [&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = al_tail(al_tail(cr));
+      [[maybe_unused]] const auto _x_th_2 = xa_air_h2l_finish_local_trap_blk("bounds", al_head(brt), src, _x_th_1);
+      return xa_air_h2l_word_guard_trap(
+        al_and(known_str, [&]() -> AlVal { return idx_known; }),
+        al_head(brg),
         s_op,
         idx_op,
         is_i64_idx,
         rtn,
-        dst,
         src,
-        al_tail(shr)
+        _x_th_2
       );
+    }();
+    const auto st6 = xa_air_h2l_open_blk(
+      al_head(cr),
+      al_if(al_is_null(al_nth(int64_t{1}, cr)), [&]() { return nullptr; }, [&]() { return al_list(al_list(al_nth(int64_t{1}, cr), "i64", nullptr)); }),
+      nullptr,
+      st5
+    );
+    const auto ui_op = al_if(al_is_null(al_nth(int64_t{1}, cr)), [&]() { return al_head(uir); }, [&]() { return al_list(al_sym("var"), al_nth(int64_t{1}, cr)); });
+    const auto b8r = [&]() -> AlVal {
+      if (al_truthy(has_const_k)) {
+        return xa_air_h2l_emit_fresh(
+          al_head(mem),
+          "l.load",
+          al_list(
+            al_list(al_sym("imm-type"), al_head(mem)),
+            s_op,
+            al_list(al_sym("imm-i"), (al_tail(mem) + const_k))
+          ),
+          st6
+        );
+      } else {
+        return xa_air_h2l_emit_fresh(
+          al_head(mem),
+          "l.loadx",
+          al_list(
+            al_list(al_sym("imm-type"), al_head(mem)),
+            s_op,
+            ui_op,
+            al_list(al_sym("imm-i"), int64_t{1}),
+            al_list(al_sym("imm-i"), al_tail(mem))
+          ),
+          st6
+        );
+      }
+    }();
+    const auto zr = xa_air_h2l_word_value(ty, al_head(mem), al_head(b8r), al_tail(b8r));
+    if (al_truthy(xa_str_in(ty, "i64s", "u64")) &&
+      al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(al_tail(zr))))) {
+      return xa_word_u64_put_map(dst, al_head(zr), al_equal(ty, "i64s"), al_tail(zr));
     } else {
-      return xa_air_h2l_emit_dst(
-        dst,
-        "val",
-        "l.fix.word",
-        al_list(al_list(al_sym("var"), al_head(shr))),
-        al_list(al_list("tag0", true)),
-        al_tail(shr)
+      const auto shr = xa_air_h2l_emit_fresh(
+        "i64",
+        "l.shl",
+        al_list(al_list(al_sym("var"), al_head(zr)), al_list(al_sym("imm-i"), int64_t{3})),
+        al_tail(zr)
       );
+      if (al_truthy(xa_str_in(ty, "i64s", "u64"))) {
+        return xa_air_h2l_word_emit_wide(
+          ty,
+          al_head(zr),
+          al_head(shr),
+          s_op,
+          idx_op,
+          is_i64_idx,
+          rtn,
+          dst,
+          src,
+          al_tail(shr)
+        );
+      } else {
+        return xa_air_h2l_emit_dst(
+          dst,
+          "val",
+          "l.fix.word",
+          al_list(al_list(al_sym("var"), al_head(shr))),
+          al_list(al_list("tag0", true)),
+          al_tail(shr)
+        );
+      }
     }
   }
 }
@@ -3998,27 +4048,30 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_tail(iw)
       );
       const auto sb1 = xa_air_h2l_word_guard(
-        "l.ult",
-        al_list(al_list(al_sym("var"), al_head(ui)), al_list(al_sym("var"), al_head(lenr))),
+        "l.ule",
+        al_list(
+          al_list(al_sym("imm-i"), (width - int64_t{1})),
+          al_list(al_sym("var"), al_head(lenr))
+        ),
         fail,
         src,
         al_tail(ui)
       );
-      const auto lst = xa_air_h2l_emit_fresh(
+      const auto lim = xa_air_h2l_emit_fresh(
         "i64",
-        "l.add",
+        "l.sub",
         al_list(
-          al_list(al_sym("var"), al_head(ui)),
+          al_list(al_sym("var"), al_head(lenr)),
           al_list(al_sym("imm-i"), (width - int64_t{1}))
         ),
         sb1
       );
       return al_cons(al_list(al_sym("var"), al_head(ui)), xa_air_h2l_word_guard(
         "l.ult",
-        al_list(al_list(al_sym("var"), al_head(lst)), al_list(al_sym("var"), al_head(lenr))),
+        al_list(al_list(al_sym("var"), al_head(ui)), al_list(al_sym("var"), al_head(lim))),
         fail,
         src,
-        al_tail(lst)
+        al_tail(lim)
       ));
     }
   }();
@@ -7480,7 +7533,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 /// params without facts), or nil if non-trivial.
-[[nodiscard]] AlVal xa_word_l_sc_resolve_param(auto pname, auto pty, auto pfacts, auto vfacts, auto edges, auto j, auto bp_set, auto b_rpo, auto rpo_num, auto valtbl, auto orig_blocks, auto subst) {
+[[nodiscard]] AlVal xa_word_l_sc_resolve_param(auto pname, auto pty, auto pfacts, auto vfacts, auto edges, auto j, auto bp_set, auto b_rpo, auto rpo_num, auto valtbl, auto orig_blocks, auto mut_m, auto subst) {
   if (al_truthy(xa_air_opt_l_sc_protected_fact_p(pfacts)) ||
     al_truthy(xa_air_opt_l_sc_protected_fact_p(vfacts))) {
     return nullptr;
@@ -7499,7 +7552,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_truthy(xa_air_opt_l_sc_facts_compat_p(vfacts, al_nth(int64_t{2}, ve))) &&
         (!(al_truthy(xa_air_opt_tags_has_p(al_nth(int64_t{2}, ve), "unique")))) &&
         (!(al_truthy(xa_air_opt_tags_has_p(al_nth(int64_t{2}, ve), "young")))) &&
-        (!(al_truthy(xa_air_v_val_immutable_p(root_nm, valtbl, orig_blocks))))) {
+        al_truthy(xa_air_opt_l_sc_imm_ok_p(pname, root_nm, ve, valtbl, orig_blocks, mut_m))) {
         return root_op;
       } else if (al_is_pair(root_op) &&
         al_eq(al_head(root_op), al_sym("imm-i")) &&

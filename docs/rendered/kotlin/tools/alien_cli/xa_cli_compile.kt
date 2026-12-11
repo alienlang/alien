@@ -2445,37 +2445,36 @@ private fun xacAppleSymlinkP(path: String): Boolean {
     return (lst != null && (nth(2L, lst) and 61440L) == 40960L)
 }
 
-// Run `dsymutil <dest> -o <dest>.dSYM.tmp.<ns>` while `staged-obj` still exists, refuse pre-existing
-// `<dest>.dSYM` symlinks, atomically publish only on success, and clean up `dest` + partial bundle on failure.
+// Run `dsymutil` into private `tmp-dir` while `staged-obj` exists, guard leading-`-` paths and symlinks, and publish atomically.
 // !caps: (!io !fs !exec !try)
 private fun xacFinishAppleDsym(opts: XacOpts, dsymutil: String, dest: String, stagedObj: String, tmpDir: String, emitOk: Boolean, willRun: Boolean, tmpLink: Boolean, bname: String, lerr: String, t0: Long): Long {
     val dsymOut = dest + ".dSYM"
-    val stagedDsym = dsymOut + ".tmp." + sysTimeNs().toString()
+    val stagedDsym = xacPathJoin(tmpDir, "out.dSYM")
+    val destArg = if (dest.length > 0L && dest[0] == 45L) "./" + dest else dest
     if (xacAppleSymlinkP(dsymOut)) {
         xacSafeUnlink(stagedObj)
         xacRmTempDir(tmpDir)
         xacSafeUnlink(dest)
         return xacErrOpts(opts, "compile", "refusing symlinked dSYM output: " + dsymOut, 1L, t0)
     } else {
-        val dex = sysExec(listOf(dsymutil, dest, "-o", stagedDsym), "")
+        val dex = sysExec(listOf(dsymutil, destArg, "-o", stagedDsym), "")
         val drc = nth(0L, dex)
         val dout = nth(1L, dex)
         val derr = nth(2L, dex)
         xacSafeUnlink(stagedObj)
-        xacRmTempDir(tmpDir)
         when {
             !(drc == 0L) -> {
-                xacRmTempDir(stagedDsym)
+                xacRmTempDir(tmpDir)
                 xacSafeUnlink(dest)
                 return xacEmitBuildFail(opts, dout, derr, drc, "dsymutil failed", t0)
             }
             xacTryStat(stagedDsym) == null -> {
-                xacRmTempDir(stagedDsym)
+                xacRmTempDir(tmpDir)
                 xacSafeUnlink(dest)
                 return xacErrOpts(opts, "compile", "dsymutil did not produce expected bundle: " + dsymOut, 1L, t0)
             }
             xacAppleSymlinkP(dsymOut) -> {
-                xacRmTempDir(stagedDsym)
+                xacRmTempDir(tmpDir)
                 xacSafeUnlink(dest)
                 return xacErrOpts(opts, "compile", "refusing symlinked dSYM output: " + dsymOut, 1L, t0)
             }
@@ -2483,8 +2482,9 @@ private fun xacFinishAppleDsym(opts: XacOpts, dsymutil: String, dest: String, st
                 if (xacTryLstat(dsymOut) != null) {
                     xacRmTempDir(dsymOut)
                 }
-                if (!(sysRename(stagedDsym, dsymOut) != null)) {
-                    xacRmTempDir(stagedDsym)
+                val pubOk = sysRename(stagedDsym, dsymOut)
+                xacRmTempDir(tmpDir)
+                if (!(pubOk != null)) {
                     xacSafeUnlink(dest)
                     return xacErrOpts(opts, "compile", "could not publish dSYM bundle: " + dsymOut, 1L, t0)
                 } else {

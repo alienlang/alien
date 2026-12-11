@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 137 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2292,29 +2292,144 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (emitting a single `l.load`
-/// with zero extra blocks when known plain subtag-104 vec + proven in-bounds constant index, skipping tag-5
-/// checks when `known-vec`, trapping `bounds` directly for known-nonneg constant OOB, and omitting cold
-/// `rt_b_vec_ref` when unreachable).
-[[nodiscard]] AlVal xa_air_h2l_emit_vec_ref(auto v_op, auto idx_op, auto is_i64_idx, auto known_fix_idx, auto known_vec_new, auto known_vec, auto const_k, auto dst, auto st) {
-  const auto inb = al_and(
-    ((!al_is_null(const_k)) || (!al_truthy(is_i64_idx))),
+/// True when `idx-op` is a proven non-negative fixnum (constant `>= 0` or `(range lo hi)` fact with `lo >= 0`),
+/// so any OOB `vec-ref` on plain subtag-104 `vec` is always a fatal `bounds` trap with zero `rt_b_vec_ref` call.
+// local
+[[nodiscard]] AlVal xa_air_h2l_facts_nonneg_p(auto fs) {
+  if (al_is_null(fs)) {
+    return nullptr;
+  } else if (al_is_pair(al_head(fs)) &&
+    al_equal(al_str(al_head(al_head(fs))), "range") &&
+    al_is_pair(al_tail(al_head(fs))) &&
+    al_is_int(al_nth(int64_t{1}, al_head(fs))) &&
+    (!(al_is_f64(al_nth(int64_t{1}, al_head(fs))))) &&
+    (al_nth(int64_t{1}, al_head(fs)) >= int64_t{0})) {
+    return true;
+  } else {
+    return xa_air_h2l_facts_nonneg_p(al_tail(fs));
+  }
+}
+
+/// If `v-op` is defined by `(h.const (data NAME))` referencing a static subtag-104 `vec` literal in `data-map`,
+/// returns `(cons vlen all-fix-p)`, else nil.
+// local
+[[nodiscard]] AlVal xa_air_h2l_const_vec_info(auto v_op, auto valtbl, auto blocks, auto st) {
+  if (!(al_eq(xa_air_v_op_tag(v_op), al_sym("var")))) {
+    return nullptr;
+  } else {
+    const auto ve = xa_air_v_val_entry(xa_air_v_op_arg1(v_op), valtbl);
+    if (al_is_null(ve) || (!(al_equal(al_str(al_nth(int64_t{5}, ve)), "h.const")))) {
+      return nullptr;
+    } else {
+      const auto ins = xa_air_v_inst_at(
+        xa_air_blk_insts(al_vec_ref(blocks, al_nth(int64_t{3}, ve))),
+        al_nth(int64_t{4}, ve)
+      );
+      const auto args = xa_air_inst_args(ins);
+      if (!(al_is_pair(args) && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-data")))) {
+        return nullptr;
+      } else {
+        const auto dn = al_str(xa_air_v_op_arg1(al_head(args)));
+        const auto dm = xa_air_h2l_st_dkmap(st);
+        const auto vl = xa_sb_get_val(al_cat("$vl:", dn), dm);
+        if (al_is_null(vl)) {
+          return nullptr;
+        } else {
+          return al_cons(vl, (!(al_is_null(xa_sb_get_val(al_cat("$vf:", dn), dm)))));
+        }
+      }
+    }
+  }
+}
+
+/// True when `idx-op` is produced by `h.str.byte` (always a fixnum byte in `0..255`).
+// local
+[[nodiscard]] AlVal xa_air_h2l_str_byte_idx_p(auto idx_op, auto valtbl) {
+  return al_and(
+    al_eq(xa_air_v_op_tag(idx_op), al_sym("var")),
     [&]() -> AlVal {
-      return xa_air_h2l_vs_inb_p(dst, st);
+      return [&]() -> AlVal {
+        const auto ve = xa_air_v_val_entry(xa_air_v_op_arg1(idx_op), valtbl);
+        return ((!al_is_null(ve)) && al_equal(al_str(al_nth(int64_t{5}, ve)), "h.str.byte"));
+      }();
     }
   );
+}
+
+/// True when `idx-op` carries a proven non-negative range fact, is produced by `h.str.byte`, or is a non-negative const.
+// local
+[[nodiscard]] AlVal xa_air_h2l_idx_nonneg_p(auto idx_op, auto const_k, auto valtbl) {
+  return al_or(
+    (!al_is_null(const_k)),
+    [&]() -> AlVal {
+      return al_or(
+        xa_air_h2l_str_byte_idx_p(idx_op, valtbl),
+        [&]() -> AlVal {
+          return al_and(
+            al_eq(xa_air_v_op_tag(idx_op), al_sym("var")),
+            [&]() -> AlVal {
+              return xa_air_h2l_facts_nonneg_p(xa_air_v_val_facts(xa_air_v_op_arg1(idx_op), valtbl));
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (emitting a single `l.load`/`l.loadx`
+/// with zero extra blocks when known plain subtag-104 vec + proven in-bounds index, skipping tag-5 checks when
+/// `known-vec`, trapping `bounds` directly for proven non-negative OOB, and omitting cold `rt_b_vec_ref` when unreachable).
+[[nodiscard]] AlVal xa_air_h2l_emit_vec_ref(auto v_op, auto idx_op, auto is_i64_idx, auto known_fix_idx, auto nonneg_idx, auto known_vec_new, auto known_vec, auto const_k, auto cvi_inb, auto cvi_fix, auto dst, auto st) {
+  const auto inb = al_or(
+    cvi_inb,
+    [&]() -> AlVal {
+      return al_and(
+        ((!al_is_null(const_k)) || (!al_truthy(is_i64_idx))),
+        [&]() -> AlVal {
+          return xa_air_h2l_vs_inb_p(dst, st);
+        }
+      );
+    }
+  );
+  const auto efacts = al_if(al_truthy(cvi_fix), [&]() { return al_list("fix"); }, [&]() { return nullptr; });
   if (al_truthy(known_vec_new) && al_truthy(inb) && (!al_is_null(const_k))) {
-    return xa_air_h2l_emit_dst(
-      dst,
-      "val",
+    return xa_air_h2l_emit_facts(
+      al_list(al_list(dst, "val")),
       "l.load",
       al_list(
         al_list(al_sym("imm-type"), "val"),
         v_op,
         al_list(al_sym("imm-i"), (int64_t{11} + (int64_t{8} * const_k)))
       ),
+      efacts,
       nullptr,
       st
+    );
+  } else if (al_truthy(known_vec_new) &&
+    al_truthy(inb) &&
+    (al_truthy(is_i64_idx) || al_truthy(known_fix_idx))) {
+    const auto uir = [&]() -> AlVal {
+      if (al_truthy(is_i64_idx)) {
+        return al_cons(idx_op, st);
+      } else {
+        const auto wir = xa_air_h2l_emit_fresh("i64", "l.val.bits", al_list(idx_op), st);
+        return al_cons(al_list(al_sym("var"), al_head(wir)), al_tail(wir));
+      }
+    }();
+    return xa_air_h2l_emit_facts(
+      al_list(al_list(dst, "val")),
+      "l.loadx",
+      al_list(
+        al_list(al_sym("imm-type"), "val"),
+        v_op,
+        al_head(uir),
+        al_list(al_sym("imm-i"), (al_truthy(is_i64_idx) ? int64_t{8} : int64_t{1})),
+        al_list(al_sym("imm-i"), int64_t{11})
+      ),
+      efacts,
+      nullptr,
+      al_tail(uir)
     );
   } else {
     const auto src = xa_air_h2l_st_src(st);
@@ -2325,8 +2440,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return al_or(known_fix_idx, [&]() -> AlVal { return has_const_k; });
       }
     );
+    const auto nn_trap = al_and(nonneg_idx, [&]() -> AlVal { return idx_known; });
     const auto no_sblk = al_or(
-      al_and(known_vec_new, [&]() -> AlVal { return has_const_k; }),
+      al_and(known_vec_new, [&]() -> AlVal { return nn_trap; }),
       [&]() -> AlVal {
         return al_and(
           known_vec,
@@ -2593,7 +2709,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_tail(lr)
         );
         const auto st5 = [&]() -> AlVal {
-          if (al_truthy(has_const_k)) {
+          if (al_truthy(nn_trap)) {
             const auto brt = xa_air_h2l_ensure_type_trap_blk("bounds", src, al_tail(bndr));
             const auto tblk = al_head(brt);
             [[maybe_unused]] const auto _x_th_1 = xa_air_h2l_close_blk(
@@ -2657,7 +2773,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     }();
-    return xa_air_h2l_open_blk(jblk, al_list(al_list(dst, "val", nullptr)), nullptr, st9);
+    return xa_air_h2l_open_blk(jblk, al_list(al_list(dst, "val", efacts)), nullptr, st9);
   }
 }
 
@@ -6420,10 +6536,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_air_h2l_arg_fix_p(int64_t{1}, ak1, orig_args, args, kmap, valtbl, blocks);
     }
   );
+  const auto cvi = xa_air_h2l_const_vec_info(al_nth(int64_t{0}, args), valtbl, blocks, st0);
   const auto kvn = al_or(
-    xa_air_h2l_known_vec_new_p(al_nth(int64_t{0}, args), valtbl),
+    (!al_is_null(cvi)),
     [&]() -> AlVal {
-      return xa_air_h2l_vs_plain_p(dst, st0);
+      return al_or(
+        xa_air_h2l_known_vec_new_p(al_nth(int64_t{0}, args), valtbl),
+        [&]() -> AlVal {
+          return xa_air_h2l_vs_plain_p(dst, st0);
+        }
+      );
     }
   );
   const auto kv = al_or(
@@ -6469,14 +6591,35 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     int64_t{268435454}
   );
   const auto ck = al_if(al_is_null(ck0), [&]() { return xa_air_h2l_vs_negk(dst, st0); }, [&]() { return ck0; });
+  const auto nn = xa_air_h2l_idx_nonneg_p(al_nth(int64_t{1}, args), ck, valtbl);
+  const auto cvi_inb = al_and(
+    (!al_is_null(cvi)),
+    [&]() -> AlVal {
+      return al_or(
+        ((!al_is_null(ck)) && (ck < al_head(cvi))),
+        [&]() -> AlVal {
+          return al_and(
+            xa_air_h2l_str_byte_idx_p(al_nth(int64_t{1}, args), valtbl),
+            [&]() -> AlVal {
+              return (al_head(cvi) >= int64_t{256});
+            }
+          );
+        }
+      );
+    }
+  );
+  const auto cvi_fix = al_and((!al_is_null(cvi)), [&]() -> AlVal { return al_tail(cvi); });
   return xa_air_h2l_emit_vec_ref(
     al_nth(int64_t{0}, args),
     al_nth(int64_t{1}, args),
     is_i64,
     kfix1,
+    nn,
     kvn,
     kv,
     ck,
+    cvi_inb,
+    cvi_fix,
     dst,
     st0
   );
@@ -7024,7 +7167,39 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_truthy(ks)) {
     return xa_air_h2l_emit_str_byte(a0, a1, nullptr, true, kf2, ck, dst, st0);
   } else if (al_truthy(kv)) {
-    return xa_air_h2l_emit_vec_ref(a0, a1, nullptr, kf2, kvn, true, ck, dst, st0);
+    const auto cvi = xa_air_h2l_const_vec_info(a0, valtbl, blocks, st0);
+    const auto kvn1 = al_or(kvn, [&]() -> AlVal { return (!al_is_null(cvi)); });
+    const auto cvi_inb = al_and(
+      (!al_is_null(cvi)),
+      [&]() -> AlVal {
+        return al_or(
+          ((!al_is_null(ck)) && (ck < al_head(cvi))),
+          [&]() -> AlVal {
+            return al_and(
+              xa_air_h2l_str_byte_idx_p(a1, valtbl),
+              [&]() -> AlVal {
+                return (al_head(cvi) >= int64_t{256});
+              }
+            );
+          }
+        );
+      }
+    );
+    const auto cvi_fix = al_and((!al_is_null(cvi)), [&]() -> AlVal { return al_tail(cvi); });
+    return xa_air_h2l_emit_vec_ref(
+      a0,
+      a1,
+      nullptr,
+      kf2,
+      xa_air_h2l_idx_nonneg_p(a1, ck, valtbl),
+      kvn1,
+      true,
+      ck,
+      cvi_inb,
+      cvi_fix,
+      dst,
+      st0
+    );
   } else if (al_eq(xa_air_v_op_tag(a0), al_sym("var")) &&
     al_eq(xa_air_v_op_tag(a1), al_sym("var")) &&
     (!al_is_null(dst)) &&

@@ -3960,8 +3960,8 @@ func xaAirOptLScCheckParam(edges any, j any, pname any, rep any) any {
 }
 
 // Inspects one block's parameters for trivial single-pred or loop-invariant SSA definitions; returns (kept mask subst any-drop).
-// Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and rejects immutable/const/unique/young reps.
-func xaAirOptLScParamsLoop(bparams any, j any, edges any, bpSet any, bRpo any, rpoNum any, valtbl any, origBlocks any, keptAcc any, maskAcc any, subst any, anyDrop any) any {
+// Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and guards immutable/unique/young reps.
+func xaAirOptLScParamsLoop(bparams any, j any, edges any, bpSet any, bRpo any, rpoNum any, valtbl any, origBlocks any, mutM any, keptAcc any, maskAcc any, subst any, anyDrop any) any {
 	if (bparams == nil) {
 		return []any{reverse(keptAcc), reverse(maskAcc), subst, anyDrop}
 	} else {
@@ -3982,6 +3982,7 @@ func xaAirOptLScParamsLoop(bparams any, j any, edges any, bpSet any, bRpo any, r
 			rpoNum,
 			valtbl,
 			origBlocks,
+			mutM,
 			subst,
 		)
 		if (!(rootOp == nil)) {
@@ -3994,6 +3995,7 @@ func xaAirOptLScParamsLoop(bparams any, j any, edges any, bpSet any, bRpo any, r
 				rpoNum,
 				valtbl,
 				origBlocks,
+				mutM,
 				keptAcc,
 				alCons(nil, maskAcc),
 				alPut(subst, pname, rootOp),
@@ -4009,6 +4011,7 @@ func xaAirOptLScParamsLoop(bparams any, j any, edges any, bpSet any, bRpo any, r
 				rpoNum,
 				valtbl,
 				origBlocks,
+				mutM,
 				alCons(p, keptAcc),
 				alCons(true, maskAcc),
 				subst,
@@ -4019,7 +4022,7 @@ func xaAirOptLScParamsLoop(bparams any, j any, edges any, bpSet any, bRpo any, r
 }
 
 // Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks.
-func xaAirOptLScFindElim(rpo any, blocks any, origBlocks any, inEdgesM any, abnormalM any, rpoNum any, valtbl any, dropM any, newBpM any, subst any) any {
+func xaAirOptLScFindElim(rpo any, blocks any, origBlocks any, inEdgesM any, abnormalM any, rpoNum any, valtbl any, mutM any, dropM any, newBpM any, subst any) any {
 	if (rpo == nil) {
 		return []any{dropM, newBpM, subst}
 	} else {
@@ -4038,6 +4041,7 @@ func xaAirOptLScFindElim(rpo any, blocks any, origBlocks any, inEdgesM any, abno
 				abnormalM,
 				rpoNum,
 				valtbl,
+				mutM,
 				dropM,
 				newBpM,
 				subst,
@@ -4053,6 +4057,7 @@ func xaAirOptLScFindElim(rpo any, blocks any, origBlocks any, inEdgesM any, abno
 					abnormalM,
 					rpoNum,
 					valtbl,
+					mutM,
 					dropM,
 					newBpM,
 					subst,
@@ -4068,6 +4073,7 @@ func xaAirOptLScFindElim(rpo any, blocks any, origBlocks any, inEdgesM any, abno
 					rpoNum,
 					valtbl,
 					origBlocks,
+					mutM,
 					nil,
 					nil,
 					subst,
@@ -4082,6 +4088,7 @@ func xaAirOptLScFindElim(rpo any, blocks any, origBlocks any, inEdgesM any, abno
 						abnormalM,
 						rpoNum,
 						valtbl,
+						mutM,
 						dropM,
 						newBpM,
 						subst,
@@ -4095,6 +4102,7 @@ func xaAirOptLScFindElim(rpo any, blocks any, origBlocks any, inEdgesM any, abno
 						abnormalM,
 						rpoNum,
 						valtbl,
+						mutM,
 						alPut(dropM, xaAirBlkName(blk), nth(1, pr)),
 						alPut(newBpM, b, nth(0, pr)),
 						nth(2, pr),
@@ -4477,6 +4485,7 @@ func xaAirOptLSimpCfgCore(blocks any, origBlocks any, blkidx any, valtbl any, rr
 		rr1 := func() any { if (rw == nil) { return rr }; return xaAirOptBlksRpoOpt(bs, blkidx, nil) }()
 		rpo1 := alHead(rr1)
 		rn1 := alTail(rr1)
+		mutM := xaAirOptLScBuildMutSet(origBlocks, inEdgesM, valtbl)
 		el := xaAirOptLScFindElim(
 			rpo1,
 			bs,
@@ -4485,6 +4494,7 @@ func xaAirOptLSimpCfgCore(blocks any, origBlocks any, blkidx any, valtbl any, rr
 			abnormalM,
 			rn1,
 			valtbl,
+			mutM,
 			map[any]any{},
 			map[any]any{},
 			map[any]any{},

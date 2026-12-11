@@ -2190,16 +2190,19 @@ func xacTakeAppleVer(_ flag: String, _ rest: XacStrList, _ opts: XacOpts, _ key:
     }
 }
 
-/// Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or leading-dash values.
+/// Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or flag-injecting prefixes.
 func xacTakeLinkArg(_ flag: String, _ rest: XacStrList, _ opts: XacOpts, _ key: String) -> XacResult<Any> {
     if rest == nil {
         return (nil, "missing value for " + flag)
     } else {
         let val = rest.0
+        let c0 = (Int64(val.count) > 0 ? val[0] : -1)
         if (Int64(val.count) == 0 || xacHasBadPathCtrlP(val)) {
             return (nil, "invalid " + flag + " value (empty or contains control characters)")
-        } else if val[0] == 45 {
+        } else if c0 == 45 {
             return (nil, "invalid " + flag + " value: " + val + " (leading '-' is forbidden)")
+        } else if (flag == "--link-lib" && (c0 == 47 || c0 == 92 || c0 == 64)) {
+            return (nil, "invalid --link-lib value: " + val + " (leading '/', '\\', or '@' is forbidden)")
         } else {
             let prev = opts[key, default: nil]
             return xacParseArgsLoop(rest.1, opts.merging([key: (val, prev)]) { _, new in new })

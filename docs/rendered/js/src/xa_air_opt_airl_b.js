@@ -3099,9 +3099,9 @@ function xaAirOptLScCheckParam(edges, j, pname, rep) {
 
 /**
  * Inspects one block's parameters for trivial single-pred or loop-invariant SSA definitions; returns (kept mask subst any-drop).
- * Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and rejects immutable/const/unique/young reps.
+ * Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and guards immutable/unique/young reps.
  */
-function xaAirOptLScParamsLoop(bparams, j, edges, bpSet, bRpo, rpoNum, valtbl, origBlocks, keptAcc, maskAcc, subst, anyDrop) {
+function xaAirOptLScParamsLoop(bparams, j, edges, bpSet, bRpo, rpoNum, valtbl, origBlocks, mutM, keptAcc, maskAcc, subst, anyDrop) {
   if ((bparams === null)) {
     return [reverse(keptAcc), reverse(maskAcc), subst, anyDrop];
   } else {
@@ -3122,18 +3122,19 @@ function xaAirOptLScParamsLoop(bparams, j, edges, bpSet, bRpo, rpoNum, valtbl, o
       rpoNum,
       valtbl,
       origBlocks,
+      mutM,
       subst
     );
     if ((!(rootOp === null))) {
-      return xaAirOptLScParamsLoop(tail(bparams), al_wrap((j + 1n)), edges, bpSet, bRpo, rpoNum, valtbl, origBlocks, keptAcc, cons(null, maskAcc), mapPut(subst, pname, rootOp), true);
+      return xaAirOptLScParamsLoop(tail(bparams), al_wrap((j + 1n)), edges, bpSet, bRpo, rpoNum, valtbl, origBlocks, mutM, keptAcc, cons(null, maskAcc), mapPut(subst, pname, rootOp), true);
     } else {
-      return xaAirOptLScParamsLoop(tail(bparams), al_wrap((j + 1n)), edges, bpSet, bRpo, rpoNum, valtbl, origBlocks, cons(p, keptAcc), cons(true, maskAcc), subst, anyDrop);
+      return xaAirOptLScParamsLoop(tail(bparams), al_wrap((j + 1n)), edges, bpSet, bRpo, rpoNum, valtbl, origBlocks, mutM, cons(p, keptAcc), cons(true, maskAcc), subst, anyDrop);
     }
   }
 }
 
 /** Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks. */
-function xaAirOptLScFindElim(rpo, blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, dropM, newBpM, subst) {
+function xaAirOptLScFindElim(rpo, blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, mutM, dropM, newBpM, subst) {
   if ((rpo === null)) {
     return [dropM, newBpM, subst];
   } else {
@@ -3144,18 +3145,18 @@ function xaAirOptLScFindElim(rpo, blocks, origBlocks, inEdgesM, abnormalM, rpoNu
       (bparams === null) ||
       abnormalM.has(b) ||
       al_truthy(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")))) {
-      return xaAirOptLScFindElim(tail(rpo), blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, dropM, newBpM, subst);
+      return xaAirOptLScFindElim(tail(rpo), blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, mutM, dropM, newBpM, subst);
     } else {
       const edges = (inEdgesM.get(b) ?? null);
       if ((edges === null)) {
-        return xaAirOptLScFindElim(tail(rpo), blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, dropM, newBpM, subst);
+        return xaAirOptLScFindElim(tail(rpo), blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, mutM, dropM, newBpM, subst);
       } else {
         const bpSet = xaAirOptLScBparamSet(bparams, new Map());
-        const pr = xaAirOptLScParamsLoop(bparams, 0n, edges, bpSet, xaAirOptRnGet(rpoNum, b), rpoNum, valtbl, origBlocks, null, null, subst, null);
+        const pr = xaAirOptLScParamsLoop(bparams, 0n, edges, bpSet, xaAirOptRnGet(rpoNum, b), rpoNum, valtbl, origBlocks, mutM, null, null, subst, null);
         if ((nth(3n, pr) === null)) {
-          return xaAirOptLScFindElim(tail(rpo), blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, dropM, newBpM, subst);
+          return xaAirOptLScFindElim(tail(rpo), blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, mutM, dropM, newBpM, subst);
         } else {
-          return xaAirOptLScFindElim(tail(rpo), blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, mapPut(dropM, xaAirBlkName(blk), nth(1n, pr)), mapPut(newBpM, b, nth(0n, pr)), nth(2n, pr));
+          return xaAirOptLScFindElim(tail(rpo), blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, mutM, mapPut(dropM, xaAirBlkName(blk), nth(1n, pr)), mapPut(newBpM, b, nth(0n, pr)), nth(2n, pr));
         }
       }
     }
@@ -3436,7 +3437,8 @@ function xaAirOptLSimpCfgCore(blocks, origBlocks, blkidx, valtbl, rrOpt, hasHnd,
     const rr1 = ((rw === null) ? rr : xaAirOptBlksRpoOpt(bs, blkidx, null));
     const rpo1 = head(rr1);
     const rn1 = tail(rr1);
-    const el = xaAirOptLScFindElim(rpo1, bs, origBlocks, inEdgesM, abnormalM, rn1, valtbl, new Map(), new Map(), new Map());
+    const mutM = xaAirOptLScBuildMutSet(origBlocks, inEdgesM, valtbl);
+    const el = xaAirOptLScFindElim(rpo1, bs, origBlocks, inEdgesM, abnormalM, rn1, valtbl, mutM, new Map(), new Map(), new Map());
     const dropM = nth(0n, el);
     const newBpM = nth(1n, el);
     const subst = nth(2n, el);

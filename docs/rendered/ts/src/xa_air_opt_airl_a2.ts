@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 97 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2684,6 +2684,131 @@ export function xaAirOptLSbPosCore(blocks: unknown, blkidx: unknown, rrOpt: unkn
         }
       }
     }
+  }
+}
+
+/** Find 0-based parameter slot index of `pname` in `bparams`, or -1 if absent. */
+// local
+function xaAirOptLScParamPos(bparams: unknown, pname: unknown, j: unknown): unknown {
+  if ((bparams === null)) {
+    return -1n;
+  } else if (al_equal(xaAirVParamName(head(bparams)), pname)) {
+    return j;
+  } else {
+    return xaAirOptLScParamPos(tail(bparams), pname, al_wrap((j + 1n)));
+  }
+}
+
+/** Push every incoming `'var` argument at slot `j` across `edges` onto `(wl . m)` when not yet visited. */
+// local
+function xaAirOptLScPushEdges(edges: unknown, j: unknown, wl: unknown, m: unknown): unknown {
+  if ((edges === null)) {
+    return cons(wl, m);
+  } else {
+    const ea = head(edges);
+    const arg = ((j < xaListLen(ea)) ? nth(j, ea) : null);
+    if (((!(arg === null)) && al_eq(xaAirVOpTag(arg), sym("var")))) {
+      const an = xaAirVOpArg1(arg);
+      if (m.has(an)) {
+        return xaAirOptLScPushEdges(tail(edges), j, wl, m);
+      } else {
+        return xaAirOptLScPushEdges(tail(edges), j, cons(an, wl), mapPut(m, an, true));
+      }
+    } else {
+      return xaAirOptLScPushEdges(tail(edges), j, wl, m);
+    }
+  }
+}
+
+/**
+ * Full O(V+E) backward worklist closure from mutating base vars across both `h.refine` origins and CFG block-param
+ * edges (`in-edges-m`), guaranteeing no single or composed substitution can feed an immutable value to `l.store.wb`,
+ * `l.memcpy`, or `l.memset`.
+ */
+// local
+function xaAirOptLScMutWl(wl: unknown, m: unknown, valtbl: unknown, origBlocks: unknown, inEdgesM: unknown): unknown {
+  if ((wl === null)) {
+    return m;
+  } else {
+    const vn = head(wl);
+    const rest = tail(wl);
+    const ri = xaAirVRefineInfo(vn, valtbl, origBlocks);
+    const p1 = (
+      ((!(ri === null)) && (!(head(ri) === null)) && (!m.has(head(ri))))
+        ? cons(cons(head(ri), rest), mapPut(m, head(ri), true))
+        : cons(rest, m)
+    );
+    const ve = (valtbl.get(vn) ?? null);
+    if (((!(ve === null)) && al_equal(al_str(nth(5n, ve)), "param"))) {
+      const b = nth(3n, ve);
+      const edges = (inEdgesM.get(b) ?? null);
+      const j = (
+        (edges === null)
+          ? -1n
+          : xaAirOptLScParamPos(xaAirBlkParams(al_vec_ref(origBlocks, b)), vn, 0n)
+      );
+      const p2 = ((j >= 0n) ? xaAirOptLScPushEdges(edges, j, head(p1), tail(p1)) : p1);
+      return xaAirOptLScMutWl(head(p2), tail(p2), valtbl, origBlocks, inEdgesM);
+    } else {
+      return xaAirOptLScMutWl(head(p1), tail(p1), valtbl, origBlocks, inEdgesM);
+    }
+  }
+}
+
+/** Collect direct `'var` base operands of `l.store.wb`/`l.memcpy`/`l.memset` in instructions `[i, ni)` onto `(wl . m)`. */
+// local
+function xaAirOptLScSeedInsts(insts: unknown, i: unknown, ni: unknown, wl: unknown, m: unknown): unknown {
+  if ((i >= ni)) {
+    return cons(wl, m);
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const base = (al_equal(op, "l.store.wb") ? nth(1n, xaAirVMemOperands(args)) : ((al_equal(op, "l.memcpy") || al_equal(op, "l.memset")) ? (pairp(args) ? head(args) : null) : null));
+    if (((!(base === null)) && al_eq(xaAirVOpTag(base), sym("var")))) {
+      const bn = xaAirVOpArg1(base);
+      if (m.has(bn)) {
+        return xaAirOptLScSeedInsts(insts, al_wrap((i + 1n)), ni, wl, m);
+      } else {
+        return xaAirOptLScSeedInsts(insts, al_wrap((i + 1n)), ni, cons(bn, wl), mapPut(m, bn, true));
+      }
+    } else {
+      return xaAirOptLScSeedInsts(insts, al_wrap((i + 1n)), ni, wl, m);
+    }
+  }
+}
+
+/** Scan all blocks `[b, nb)` once to collect initial mutating base seeds. */
+// local
+function xaAirOptLScSeedBlks(blocks: unknown, b: unknown, nb: unknown, wl: unknown, m: unknown): unknown {
+  if ((b >= nb)) {
+    return cons(wl, m);
+  } else {
+    const is = xaAirBlkInsts(al_vec_ref(blocks, b));
+    const p = xaAirOptLScSeedInsts(is, 0n, al_len(is), wl, m);
+    return xaAirOptLScSeedBlks(blocks, al_wrap((b + 1n)), nb, head(p), tail(p));
+  }
+}
+
+/** Compute once per function the backward closure of all SSA vars that can reach `l.store.wb`/`l.memcpy`/`l.memset`. */
+export function xaAirOptLScBuildMutSet(origBlocks: unknown, inEdgesM: unknown, valtbl: unknown): unknown {
+  const seeds = xaAirOptLScSeedBlks(origBlocks, 0n, al_len(origBlocks), null, new Map());
+  if ((head(seeds) === null)) {
+    return tail(seeds);
+  } else {
+    return xaAirOptLScMutWl(head(seeds), tail(seeds), valtbl, origBlocks, inEdgesM);
+  }
+}
+
+/**
+ * True when substituting `pname` with `root-nm` preserves AIR verifier immutability rules: always true for non-immutable
+ * values, and also true for immediate fixnum constants (`(facts fix)`) provided `pname` is not in `mut-m`.
+ */
+export function xaAirOptLScImmOkP(pname: unknown, rootNm: unknown, ve: unknown, valtbl: unknown, origBlocks: unknown, mutM: unknown): unknown {
+  if ((!(al_truthy(xaAirVValImmutableP(rootNm, valtbl, origBlocks))))) {
+    return true;
+  } else {
+    return (al_truthy(xaAirOptTagsHasP(nth(2n, ve), "fix")) ? al_bool((!mutM.has(pname))) : null);
   }
 }
 

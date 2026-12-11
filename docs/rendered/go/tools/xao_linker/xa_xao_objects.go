@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 255 fns, 0 structs | 41 effectful]
-// effects: sys-exec=9, spawn=1
+// [Alien pure view (go) | 256 fns, 0 structs | 42 effectful]
+// effects: sys-exec=10, spawn=1
 package alien
 
 // Alien semantics helpers used below
@@ -2303,7 +2303,7 @@ func xalEncodeXao2(obj []any) string {
 	return bytesConcat(alCons(func() any { if alTruthy(is8) { return "XAO8" }; return "XAO7" }(), alCons(bytesU32(flags), xalRevAppend(xalU32LensRev(secs8, nil), alCons(bytesU32(uteU32), secs8)))))
 }
 
-// Return the next packed BTBL field offset, or -1 for truncated or out-of-bounds data.
+// Return the next packed BTBL/EXPORT field offset, or -1 for truncated or out-of-bounds data.
 func xalBtblFieldEnd(bin string, pos int64, n int64, clen int64, need int64) int64 {
 	p1 := alWrap((pos + 4))
 	if (p1 > n) {
@@ -2315,11 +2315,11 @@ func xalBtblFieldEnd(bin string, pos int64, n int64, clen int64, need int64) int
 			if (p2 > n) {
 				return -1
 			} else {
-				end := alWrap((p2 + bytesU32At(bin, p1)))
-				if (end <= n) {
-					return end
-				} else {
+				slen := bytesU32At(bin, p1)
+				if ((slen > 268435456) || (slen > alWrap((n - p2)))) {
 					return -1
+				} else {
+					return alWrap((p2 + slen))
 				}
 			}
 		} else if (alWrap((off + need)) <= clen) {
@@ -2440,20 +2440,79 @@ func xalValidateDefsBin(bin string, pos int64, end int64, maxOff int64) bool {
 	}
 }
 
-// Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`).
+// Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`), returning entry count or -1 if malformed.
 // local
-func xalValidateSymsBin(bin string, pos int64, end int64) bool {
+func xalCountSymsBin(bin string, pos int64, end int64, cnt int64) int64 {
+	if (pos >= end) {
+		if (pos == end) {
+			return cnt
+		} else {
+			return -1
+		}
+	} else if (alWrap((pos + 4)) > end) {
+		return -1
+	} else {
+		slen := bytesU32At(bin, pos)
+		if ((slen > 268435456) || (slen > alWrap((end - alWrap((pos + 4)))))) {
+			return -1
+		} else {
+			return xalCountSymsBin(bin, alWrap((alWrap((pos + 4)) + slen)), end, alWrap((cnt + 1)))
+		}
+	}
+}
+
+// Validate packed EXPORT records (`[u32 fnlen, fn, clo-field, cstr-field, u32 arity]*`) and local .cdata bounds.
+// local
+func xalValidateExportsBin(bin string, pos int64, end int64, clen int64) bool {
 	if (pos >= end) {
 		return (pos == end)
 	} else if (alWrap((pos + 4)) > end) {
 		return nil
 	} else {
-		slen := bytesU32At(bin, pos)
-		if ((slen > 268435456) || (slen > alWrap((end - alWrap((pos + 4)))))) {
+		fnlen := bytesU32At(bin, pos)
+		if ((fnlen > 268435456) || (fnlen > alWrap((end - alWrap((pos + 4)))))) {
 			return nil
 		} else {
-			return xalValidateSymsBin(bin, alWrap((alWrap((pos + 4)) + slen)), end)
+			p1 := alWrap((alWrap((pos + 4)) + fnlen))
+			p2 := xalBtblFieldEnd(bin, p1, end, clen, 16)
+			if (p2 < 0) {
+				return nil
+			} else {
+				p3 := xalBtblFieldEnd(bin, p2, end, clen, 8)
+				return ((p3 >= 0) &&
+					(alWrap((p3 + 4)) <= end) &&
+					alTruthy(xalValidateExportsBin(bin, alWrap((p3 + 4)), end, clen)))
+			}
 		}
+	}
+}
+
+// Validate packed relocation records (`[u32 off, u32 tc]*`): patch site bounds, local section bounds, and ext sym index.
+// local
+func xalValidateRelsBin(bin string, pos int64, end int64, secLens []int64, nsyms int64, isText bool, isA64 bool) bool {
+	if (pos >= end) {
+		return (pos == end)
+	} else if (alWrap((pos + 8)) > end) {
+		return nil
+	} else {
+		rawOff := bytesU32At(bin, pos)
+		tc := bytesU32At(bin, alWrap((pos + 4)))
+		siteOk := func() any {
+			if (alTruthy(isText) && alTruthy(isA64)) {
+				kind := alShr(rawOff, 29)
+				off := (rawOff & 536870911)
+				sz := func() any { if (kind >= 2) { return 8 }; return 4 }()
+				return ((kind <= 3) && ((kind == 3) || ((off & 3) == 0)) && (alWrap((off + sz)) <= alAt(secLens, 0)))
+			} else if alTruthy(isText) {
+				return (alWrap((rawOff + 4)) <= alAt(secLens, 0))
+			} else {
+				return (alWrap((rawOff + 8)) <= alAt(secLens, 3))
+			}
+		}()
+		tgtOk := func() any { if (tc >= 2147483648) { return ((tc & 536870911) <= alAt(secLens, (alShr(tc, 29) & 3))) }; return (tc < nsyms) }()
+		return (alTruthy(siteOk) &&
+			alTruthy(tgtOk) &&
+			alTruthy(xalValidateRelsBin(bin, alWrap((pos + 8)), end, secLens, nsyms, isText, isA64)))
 	}
 }
 
@@ -2503,6 +2562,8 @@ func xalDecodeXao2(raw string) any {
 		lCr := alWrap((alAt(pv, 12) - alAt(pv, 11)))
 		uteRaw := bytesU32At(raw, alWrap((hdr - 4)))
 		ute := func() any { if (uteRaw == 4294967295) { return nil }; return uteRaw }()
+		nsyms := xalCountSymsBin(raw, alAt(pv, 12), alAt(pv, 13), 0)
+		secLens := []any{lTb, lGb, lMb, lCb}
 		if (!((flags & -32) == 0)) {
 			panic("Malformed XAO7 flags")
 		} else if (lId == 0) {
@@ -2515,11 +2576,14 @@ func xalDecodeXao2(raw string) any {
 			panic("Corrupted XAO7 payload length mismatch")
 		} else if ((!(ute == nil)) && ((ute < 0) || (ute > lTb) || (alTruthy(isA64) && (!((ute & 3) == 0))))) {
 			panic("Malformed XAO7 user_text_end")
-		} else if (!(alTruthy(xalValidateDefsBin(raw, alAt(pv, 6), alAt(pv, 7), lTb)) &&
+		} else if (!((nsyms >= 0) &&
+			alTruthy(xalValidateDefsBin(raw, alAt(pv, 6), alAt(pv, 7), lTb)) &&
 			alTruthy(xalValidateDefsBin(raw, alAt(pv, 7), alAt(pv, 8), lGb)) &&
 			alTruthy(xalValidateDefsBin(raw, alAt(pv, 8), alAt(pv, 9), lMb)) &&
 			alTruthy(xalValidateDefsBin(raw, alAt(pv, 9), alAt(pv, 10), lCb)) &&
-			alTruthy(xalValidateSymsBin(raw, alAt(pv, 12), alAt(pv, 13))) &&
+			alTruthy(xalValidateRelsBin(raw, alAt(pv, 10), alAt(pv, 11), secLens, nsyms, true, isA64)) &&
+			alTruthy(xalValidateRelsBin(raw, alAt(pv, 11), alAt(pv, 12), secLens, nsyms, nil, isA64)) &&
+			alTruthy(xalValidateExportsBin(raw, alAt(pv, 13), alAt(pv, 14), lCb)) &&
 			alTruthy(xalValidateDefsBin(raw, alAt(pv, 14), alAt(pv, 15), -1)) &&
 			alTruthy(xalValidateU64TblBin(raw, alAt(pv, 15), alAt(pv, 16))) &&
 			alTruthy(xalValidateU64TblBin(raw, alAt(pv, 16), alAt(pv, 17))) &&
@@ -3642,7 +3706,7 @@ func xalMachoFindSymtab(bs string, off int64, rem int64, n int64) any {
 
 // Extract all external defined (`N_SECT | N_EXT`, non-stab, non-private-ext) symbol names from a Mach-O 64-bit symtab.
 // local
-func xalMachoCollectExtSyms(bs string, symoff int64, i int64, nsyms int64, stroff int64, strsize int64, n int64, acc XalStrList) XalStrList {
+func xalMachoCollectExtSyms(bs string, symoff int64, i int64, nsyms int64, stroff int64, strlim int64, n int64, acc XalStrList) XalStrList {
 	if (i >= nsyms) {
 		return acc
 	} else {
@@ -3652,11 +3716,10 @@ func xalMachoCollectExtSyms(bs string, symoff int64, i int64, nsyms int64, strof
 		} else {
 			strx := xalU32Le(bs, eoff)
 			ntype := alAt(bs, alWrap((eoff + 4)))
-			if ((ntype == 15) && (strx > 0) && (strx < strsize) && (alWrap((stroff + strx)) < n)) {
+			if ((ntype == 15) && (strx > 0) && (alWrap((stroff + strx)) < strlim)) {
 				s0 := alWrap((stroff + strx))
-				lim := func() any { if (alWrap((stroff + strsize)) < n) { return alWrap((stroff + strsize)) }; return n }()
-				nul := bytesFindByte(bs, s0, 0)
-				s1 := func() any { if ((nul >= s0) && (nul <= lim)) { return nul }; return lim }()
+				nul := bytesFindByteIn(bs, s0, strlim, 0)
+				s1 := func() any { if (nul >= s0) { return nul }; return strlim }()
 				nm := alSub(bs, s0, s1)
 				return xalMachoCollectExtSyms(
 					bs,
@@ -3664,60 +3727,33 @@ func xalMachoCollectExtSyms(bs string, symoff int64, i int64, nsyms int64, strof
 					alWrap((i + 1)),
 					nsyms,
 					stroff,
-					strsize,
+					strlim,
 					n,
 					func() any { if (alLen(nm) > 0) { return alCons(nm, acc) }; return acc }(),
 				)
 			} else {
-				return xalMachoCollectExtSyms(bs, symoff, alWrap((i + 1)), nsyms, stroff, strsize, n, acc)
+				return xalMachoCollectExtSyms(bs, symoff, alWrap((i + 1)), nsyms, stroff, strlim, n, acc)
 			}
 		}
 	}
 }
 
-// Lexicographical byte-order comparison `a < b` for BSD `__.SYMDEF SORTED` symbol sorting.
+// Tail-recursively deduplicate adjacent repeats from an already-sorted string list.
 // local
-func xalStrLtLoop(a string, b string, i int64, na int64, nb int64) bool {
-	if ((i >= na) && (i >= nb)) {
-		return nil
-	} else if (i >= na) {
-		return true
-	} else if (i >= nb) {
-		return nil
-	} else if (alAt(a, i) < alAt(b, i)) {
-		return true
-	} else if (alAt(a, i) > alAt(b, i)) {
-		return nil
-	} else {
-		return xalStrLtLoop(a, b, alWrap((i + 1)), na, nb)
-	}
-}
-
-// Insert string `x` into a sorted ascending list of strings (deduplicating exact repeats).
-// local
-func xalStrInsertSorted(x string, xs XalStrList) XalStrList {
+func xalDedupSortedStrs(xs XalStrList, prev any, acc XalStrList) XalStrList {
 	if (xs == nil) {
-		return []any{x}
-	} else if alEqual(x, alHead(xs)) {
-		return xs
-	} else if alTruthy(xalStrLtLoop(x, alHead(xs), 0, alLen(x), alLen(alHead(xs)))) {
-		return alCons(x, xs)
+		return reverse(acc)
 	} else {
-		return alCons(alHead(xs), xalStrInsertSorted(x, alTail(xs)))
+		x := alHead(xs)
+		if (stringp(prev) && alEqual(x, prev)) {
+			return xalDedupSortedStrs(alTail(xs), prev, acc)
+		} else {
+			return xalDedupSortedStrs(alTail(xs), x, alCons(x, acc))
+		}
 	}
 }
 
-// Sort a list of symbol names lexicographically (ascending) for `__.SYMDEF SORTED`.
-// local
-func xalStrSortLoop(xs XalStrList, acc XalStrList) XalStrList {
-	if (xs == nil) {
-		return acc
-	} else {
-		return xalStrSortLoop(alTail(xs), xalStrInsertSorted(alHead(xs), acc))
-	}
-}
-
-// Extract sorted external defined symbol names from a Mach-O 64-bit object file.
+// Extract sorted, deduplicated external defined symbol names from a Mach-O 64-bit object file in O(N log N).
 // local
 func xalMachoExtSyms(bs string) XalStrList {
 	n := alLen(bs)
@@ -3726,8 +3762,23 @@ func xalMachoExtSyms(bs string) XalStrList {
 	if (st == nil) {
 		return nil
 	} else {
-		return xalStrSortLoop(
-			xalMachoCollectExtSyms(bs, alAt(st, 0), 0, alAt(st, 1), alAt(st, 2), alAt(st, 3), n, nil),
+		stroff := alAt(st, 2)
+		strsize := alAt(st, 3)
+		strlim := func() any {
+			if ((stroff < 0) || (stroff > n)) {
+				return n
+			} else {
+				e := alWrap((stroff + strsize))
+				if (e < n) {
+					return e
+				} else {
+					return n
+				}
+			}
+		}()
+		return xalDedupSortedStrs(
+			xalSortStrList(xalMachoCollectExtSyms(bs, alAt(st, 0), 0, alAt(st, 1), stroff, strlim, n, nil)),
+			nil,
 			nil,
 		)
 	}
@@ -4368,10 +4419,16 @@ func xalMachoEnsureObj(topoIdxs []int64, fvec []any, orderedHashes XalStrList, s
 						} else {
 							dig := xalSha256Hex(alCat("MACHO-OBJ-V2\n", okey, "\n", bs))
 							tmpSha := alCat(shaPath, ".tmp.", tmpTag)
+							chOk := (alHead(sysExec([]any{"/bin/chmod", "0600", tmpObj}, "")) == 0)
 							pubOk := alAnd(
-								bytesWriteFile(dig, tmpSha, 384),
+								chOk,
 								func() any {
-									return alAnd(sysRename(tmpObj, objPath), func() any { return sysRename(tmpSha, shaPath) })
+									return alAnd(
+										bytesWriteFile(dig, tmpSha, 384),
+										func() any {
+											return alAnd(sysRename(tmpObj, objPath), func() any { return sysRename(tmpSha, shaPath) })
+										},
+									)
 								},
 							)
 							if alTruthy(pubOk) {
@@ -4660,6 +4717,57 @@ func xalDarwinLinkDbg(outPath string, objBytes string, stageInfo any) any {
 	}
 }
 
+// Link a cached non-debug Mach-O arm64 `.o` on macOS into a private staging dir and atomically rename to `out-path`.
+// local
+// !caps: (!io !fs !exec !try)
+func xalDarwinLinkPlain(outPath string, objPath string, stageInfo any) any {
+	base := xalPathBasename(outPath)
+	if (alEqual(base, "") || alEqual(base, ".") || alEqual(base, "..")) {
+		return alCat("Invalid Darwin output path: ", outPath)
+	} else if alTruthy(xalLstatSymlinkP(outPath)) {
+		return alCat("Refusing symlinked Darwin output: ", outPath)
+	} else {
+		haveStage := alAnd(stageInfo, func() any { return alEq(alAt(stageInfo, 0), alSym("stage")) })
+		stRes := func() any {
+			if alTruthy(haveStage) {
+				return alCons(alAt(stageInfo, 1), nil)
+			} else {
+				d, e := xalOutputStaging(outPath)
+				return alCons(d, e)
+			}
+		}()
+		staging := alHead(stRes)
+		serr := alTail(stRes)
+		if alTruthy(serr) {
+			return serr
+		} else {
+			odir := xalPathDirname(staging)
+			stagedExe := xalPathJoin(staging, base)
+			outDst := xalPathJoin(odir, base)
+			lx := sysExec([]any{"clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", stagedExe}, "")
+			err := func() any {
+				if (!(alHead(lx) == 0)) {
+					return alCat("clang arm64 link failed: ", nth(2, lx))
+				} else if alTruthy(xalLstatSymlinkP(outDst)) {
+					return alCat("Refusing symlinked Darwin output: ", outDst)
+				} else if (!(alTruthy(sysRename(stagedExe, outDst)))) {
+					return alCat("Cannot publish Darwin executable: ", outDst)
+				} else {
+					return nil
+				}
+			}()
+			if alTruthy(err) {
+				xalRmTempDir(staging)
+			} else if alTruthy(haveStage) {
+				_ = nil
+			} else {
+				xalRmEmptyStage(staging)
+			}
+			return err
+		}
+	}
+}
+
 // Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
 // Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
 // Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
@@ -4729,12 +4837,7 @@ func xalBuildMachoManifest(manifestPath string, outPath string, compiler []any, 
 							if (alTruthy(useDarwinLd) && alTruthy(dbgP)) {
 								return xalDarwinLinkDbg(outPath, objBytes, stageInfo)
 							} else if alTruthy(useDarwinLd) {
-								lx := sysExec([]any{"clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", outPath}, "")
-								if (alHead(lx) == 0) {
-									return nil
-								} else {
-									return alCat("clang arm64 link failed: ", nth(2, lx))
-								}
+								return xalDarwinLinkPlain(outPath, objPath, stageInfo)
 							} else {
 								arBytes := xalBsdArPack("app.o", objBytes)
 								planJson := xalMachoLinkPlanJson(outPath, objPath, parseHits, parseMisses, objHit, dbgP)

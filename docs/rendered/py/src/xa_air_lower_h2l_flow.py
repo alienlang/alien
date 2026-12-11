@@ -1784,6 +1784,8 @@ def xa_air_h2l_vs_len_kt(cn):
         return "i32v"
     elif al_equal(cn, "rt_b_u8_vec_len"):
         return "u8v"
+    elif al_equal(cn, "rt_b_string_length"):
+        return "str"
     else:
         return None
 
@@ -1806,13 +1808,15 @@ def xa_air_h2l_vs_tag_kt(tag):
         return "i32v"
     elif al_equal(tag, "Nu8v"):
         return "u8v"
+    elif al_equal(tag, "Nstr"):
+        return "str"
     else:
         return None
 
 # Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
-# each one was established by a routine that proved its vector kind before returning the element count.
+# each one was established by a routine that proved its container kind before returning the element/byte count.
 def xa_air_h2l_vs_kind_tags():
-    return ["vec", "f64v", "i64v", "f32v", "i32v", "u8v"]
+    return ["vec", "f64v", "i64v", "f32v", "i32v", "u8v", "str"]
 
 # True for the runtime element-read routines of a typed vector: a completed read proves the stored count
 # exceeds the index (unlike `rt_b_at` on a list, which yields nil past the end).
@@ -1844,7 +1848,9 @@ def xa_air_h2l_vs_neg_idx(io, valtbl, blocks):
 # typed `rt_b_*_vec_ref`, "G" negative constant-index `vec-ref` / typed `*-vec-ref`, "V" `h.vec.new`
 # (root = its result, k = its length).
 def xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks):
-    if (not (al_equal(op, "call.rt") or al_truthy(string_eq_at(op, 0, "h.vec.")))):
+    if (not (al_equal(op, "call.rt") or
+        al_equal(op, "h.str.len") or
+        al_truthy(string_eq_at(op, 0, "h.vec.")))):
         return None
     else:
         args = xa_air_inst_args(ins)
@@ -1857,6 +1863,12 @@ def xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks):
                 return None
             else:
                 return ["L", r, None]
+        elif al_equal(op, "h.str.len"):
+            r = (xa_air_h2l_vs_root(head(args), subst) if pairp(args) else None)
+            if (r is None):
+                return None
+            else:
+                return ["Nstr", r, None]
         elif al_equal(op, "h.vec.ref"):
             if (pairp(args) and pairp(tail(args))):
                 r = xa_air_h2l_vs_root(head(args), subst)
@@ -2726,7 +2738,7 @@ def xa_air_h2l_bce_var_read(op, ins, subst, valtbl, blocks):
     dsts = xa_air_inst_dsts(ins)
     if (not (pairp(dsts) and (tail(dsts) is None))):
         return None
-    elif (al_equal(op, "h.vec.ref") and al_num_eq(xa_list_len(args), 2)):
+    elif ((al_equal(op, "h.vec.ref") or al_equal(op, "h.str.byte")) and al_num_eq(xa_list_len(args), 2)):
         return xa_air_h2l_bce_var_read_ops(nth(0, args), nth(1, args), subst, valtbl, blocks)
     elif (al_equal(op, "call.rt") and
         al_num_eq(xa_list_len(args), 3) and

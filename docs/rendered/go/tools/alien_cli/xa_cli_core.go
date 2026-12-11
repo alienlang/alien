@@ -2458,16 +2458,19 @@ func xacTakeAppleVer(flag string, rest XacStrList, opts XacOpts, key string) Xac
 	}
 }
 
-// Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or leading-dash values.
+// Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or flag-injecting prefixes.
 func xacTakeLinkArg(flag string, rest XacStrList, opts XacOpts, key string) XacResult[any] {
 	if (rest == nil) {
 		return alCons(nil, alCat("missing value for ", flag))
 	} else {
 		val := alHead(rest)
+		c0 := func() any { if (alLen(val) > 0) { return alAt(val, 0) }; return -1 }()
 		if ((alLen(val) == 0) || alTruthy(xacHasBadPathCtrlP(val))) {
 			return alCons(nil, alCat("invalid ", flag, " value (empty or contains control characters)"))
-		} else if (alAt(val, 0) == 45) {
+		} else if (c0 == 45) {
 			return alCons(nil, alCat("invalid ", flag, " value: ", val, " (leading '-' is forbidden)"))
+		} else if (alEqual(flag, "--link-lib") && ((c0 == 47) || (c0 == 92) || (c0 == 64))) {
+			return alCons(nil, alCat("invalid --link-lib value: ", val, " (leading '/', '\\', or '@' is forbidden)"))
 		} else {
 			prev := alMapGetOr(opts, key, nil)
 			return xacParseArgsLoop(alTail(rest), alPut(opts, key, alCons(val, prev)))

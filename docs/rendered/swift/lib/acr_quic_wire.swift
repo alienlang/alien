@@ -954,8 +954,9 @@ enum AcrQuicWire {
     }
 
     /// Authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2) and fold its limits into fl,
-    /// or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and,
-    /// without Retry, neither side sends 0x10.
+    /// or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10),
+    /// 0x02 (stateless_reset_token) must be 16 bytes, 0x0d (preferred_address) must be 41 + cid_len (cid_len <= 20),
+    /// and without Retry neither side sends 0x10.
     static func peerTpFlow(_ m: [Int64: String], _ fl: QFlow, _ client: Bool, _ dcid: String, _ odcid: String) -> QFlow? {
         let idle = tpGet(m, 1, 0)
         let udp = tpGet(m, 3, 65527)
@@ -969,6 +970,16 @@ enum AcrQuicWire {
         let mad = tpGet(m, 11, 25)
         let acl = tpGet(m, 14, 2)
         let migBad = ((m.index(forKey: 12) != nil) && !(Int64(m[12].count) == 0))
+        let srtBad = ((m.index(forKey: 2) != nil) && !(Int64(m[2].count) == 16))
+        let paBad = ((m.index(forKey: 13) != nil) &&
+            ({
+                let pa = m[13]
+                return (Int64(pa.count) < 41 ||
+                    ({
+                        let cl = byte(pa, 24)
+                        return (cl > 20 || !(Int64(pa.count) == (41 + cl)))
+                    }()))
+            }()) != nil)
         let cidOk = ((m.index(forKey: 15) != nil) && m[15] == dcid)
         let odcidOk = (!client || ((m.index(forKey: 0) != nil) && m[0] == odcid))
         let roleOk = ({
@@ -982,6 +993,8 @@ enum AcrQuicWire {
             }
         }())
         let bad = (migBad != nil ||
+            srtBad != nil ||
+            paBad != nil ||
             idle < 0 ||
             udp < 1200 ||
             md < 0 ||

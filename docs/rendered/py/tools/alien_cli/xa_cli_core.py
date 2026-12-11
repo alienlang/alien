@@ -1994,16 +1994,19 @@ def xac_take_apple_ver(flag: str, rest: XacStrList, opts: XacOpts, key: str) -> 
         else:
             return cons(None, ("invalid " + flag + " value: " + ver + " (expected numeric major.minor[.patch])"))
 
-# Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or leading-dash values.
+# Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or flag-injecting prefixes.
 def xac_take_link_arg(flag: str, rest: XacStrList, opts: XacOpts, key: str) -> XacResult[Any]:
     if (rest is None):
         return cons(None, ("missing value for " + flag))
     else:
         val = head(rest)
+        c0 = (al_at(val, 0) if (al_len(val) > 0) else -1)
         if (al_num_eq(al_len(val), 0) or al_truthy(xac_has_bad_path_ctrl_p(val))):
             return cons(None, ("invalid " + flag + " value (empty or contains control characters)"))
-        elif al_num_eq(al_at(val, 0), 45):
+        elif al_num_eq(c0, 45):
             return cons(None, ("invalid " + flag + " value: " + val + " (leading '-' is forbidden)"))
+        elif (al_equal(flag, "--link-lib") and (al_num_eq(c0, 47) or al_num_eq(c0, 92) or al_num_eq(c0, 64))):
+            return cons(None, ("invalid --link-lib value: " + val + " (leading '/', '\\', or '@' is forbidden)"))
         else:
             prev = al_map_get_or(opts, key, None)
             return xac_parse_args_loop(tail(rest), map_put(opts, key, cons(val, prev)))

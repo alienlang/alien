@@ -2731,7 +2731,10 @@ xa_air_h2l_vs_len_kt(Cn) ->
                             true -> "i32v";
                             false -> case (Cn =:= "rt_b_u8_vec_len") of
                                 true -> "u8v";
-                                false -> nil
+                                false -> case (Cn =:= "rt_b_string_length") of
+                                    true -> "str";
+                                    false -> nil
+                                end
                             end
                         end
                     end
@@ -2759,7 +2762,10 @@ xa_air_h2l_vs_tag_kt(Tag) ->
                                 true -> "i32v";
                                 false -> case (Tag =:= "Nu8v") of
                                     true -> "u8v";
-                                    false -> nil
+                                    false -> case (Tag =:= "Nstr") of
+                                        true -> "str";
+                                        false -> nil
+                                    end
                                 end
                             end
                         end
@@ -2770,9 +2776,9 @@ xa_air_h2l_vs_tag_kt(Tag) ->
     end.
 
 %% Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
-%% each one was established by a routine that proved its vector kind before returning the element count.
+%% each one was established by a routine that proved its container kind before returning the element/byte count.
 xa_air_h2l_vs_kind_tags() ->
-    ["vec", "f64v", "i64v", "f32v", "i32v", "u8v"].
+    ["vec", "f64v", "i64v", "f32v", "i32v", "u8v", "str"].
 
 %% True for the runtime element-read routines of a typed vector: a completed read proves the stored count
 %% exceeds the index (unlike `rt_b_at` on a list, which yields nil past the end).
@@ -2809,7 +2815,7 @@ xa_air_h2l_vs_neg_idx(Io, Valtbl, Blocks) ->
 %% typed `rt_b_*_vec_ref`, "G" negative constant-index `vec-ref` / typed `*-vec-ref`, "V" `h.vec.new`
 %% (root = its result, k = its length).
 xa_air_h2l_vs_desc(Op, Ins, Subst, Valtbl, Blocks) ->
-    case (not ((Op =:= "call.rt") orelse al_truthy(string_eq_at(Op, 0, "h.vec.")))) of
+    case (not ((Op =:= "call.rt") orelse (Op =:= "h.str.len") orelse al_truthy(string_eq_at(Op, 0, "h.vec.")))) of
         true -> nil;
         false ->
             Args = xa_air_inst_args(Ins),
@@ -2827,62 +2833,72 @@ xa_air_h2l_vs_desc(Op, Ins, Subst, Valtbl, Blocks) ->
                         true -> nil;
                         false -> ["L", R, nil]
                     end;
-                    false -> case (Op =:= "h.vec.ref") of
-                        true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                            true ->
-                                R_1 = xa_air_h2l_vs_root(al_car(Args), Subst),
-                                K = xa_air_h2l_vs_const_idx(al_nth(1, Args), Valtbl, Blocks),
-                                case (R_1 =:= nil orelse R_1 =:= []) of
-                                    true -> nil;
-                                    false -> case (not (K =:= nil orelse K =:= [])) of
-                                        true -> ["R", R_1, K];
-                                        false -> Nk = xa_air_h2l_vs_neg_idx(al_nth(1, Args), Valtbl, Blocks),
-                                        case (Nk =:= nil orelse Nk =:= []) of
-                                            true -> nil;
-                                            false -> ["G", R_1, Nk]
-                                        end
-                                    end
-                                end;
+                    false -> case (Op =:= "h.str.len") of
+                        true -> R_1 = case (is_list(Args) andalso Args =/= []) of
+                            true -> xa_air_h2l_vs_root(al_car(Args), Subst);
                             false -> nil
+                        end,
+                        case (R_1 =:= nil orelse R_1 =:= []) of
+                            true -> nil;
+                            false -> ["Nstr", R_1, nil]
                         end;
-                        false -> case (Op =:= "h.vec.new") of
-                            true -> ["V", al_car(al_car(Dsts)), xa_list_len(Args)];
-                            false -> case ((Op =:= "call.rt") andalso
-                                (is_list(Args) andalso Args =/= []) andalso
-                                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
-                                true -> Cn = al_str(xa_air_v_op_arg1(al_car(Args))),
-                                case ((not al_null(xa_air_h2l_vs_len_kt(Cn))) andalso (xa_list_len(Args) =:= 2)) of
-                                    true -> R_2 = xa_air_h2l_vs_root(al_nth(1, Args), Subst),
+                        false -> case (Op =:= "h.vec.ref") of
+                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                true ->
+                                    R_2 = xa_air_h2l_vs_root(al_car(Args), Subst),
+                                    K = xa_air_h2l_vs_const_idx(al_nth(1, Args), Valtbl, Blocks),
                                     case (R_2 =:= nil orelse R_2 =:= []) of
                                         true -> nil;
-                                        false -> [("N" ++ xa_air_h2l_vs_len_kt(Cn)), R_2, nil]
-                                    end;
-                                    false -> case ((Cn =:= "rt_b_at") andalso (xa_list_len(Args) =:= 3)) of
-                                        true -> R_3 = xa_air_h2l_vs_root(al_nth(1, Args), Subst),
-                                        K_1 = xa_air_h2l_vs_const_idx(al_nth(2, Args), Valtbl, Blocks),
-                                        case ((R_3 =:= nil orelse R_3 =:= []) orelse (K_1 =:= nil orelse K_1 =:= [])) of
-                                            true -> nil;
-                                            false -> ["A", R_3, K_1]
-                                        end;
-                                        false -> case (al_truthy(xa_air_h2l_vs_tref_rt_p(Cn)) andalso (xa_list_len(Args) =:= 3)) of
-                                            true -> R_4 = xa_air_h2l_vs_root(al_nth(1, Args), Subst),
-                                            K_2 = xa_air_h2l_vs_const_idx(al_nth(2, Args), Valtbl, Blocks),
-                                            case (R_4 =:= nil orelse R_4 =:= []) of
+                                        false -> case (not (K =:= nil orelse K =:= [])) of
+                                            true -> ["R", R_2, K];
+                                            false -> Nk = xa_air_h2l_vs_neg_idx(al_nth(1, Args), Valtbl, Blocks),
+                                            case (Nk =:= nil orelse Nk =:= []) of
                                                 true -> nil;
-                                                false -> case (not (K_2 =:= nil orelse K_2 =:= [])) of
-                                                    true -> ["T", R_4, K_2];
-                                                    false -> Nk_1 = xa_air_h2l_vs_neg_idx(al_nth(2, Args), Valtbl, Blocks),
-                                                    case (Nk_1 =:= nil orelse Nk_1 =:= []) of
-                                                        true -> nil;
-                                                        false -> ["G", R_4, Nk_1]
-                                                    end
-                                                end
-                                            end;
-                                            false -> nil
+                                                false -> ["G", R_2, Nk]
+                                            end
                                         end
-                                    end
-                                end;
+                                    end;
                                 false -> nil
+                            end;
+                            false -> case (Op =:= "h.vec.new") of
+                                true -> ["V", al_car(al_car(Dsts)), xa_list_len(Args)];
+                                false -> case ((Op =:= "call.rt") andalso
+                                    (is_list(Args) andalso Args =/= []) andalso
+                                    (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
+                                    true -> Cn = al_str(xa_air_v_op_arg1(al_car(Args))),
+                                    case ((not al_null(xa_air_h2l_vs_len_kt(Cn))) andalso (xa_list_len(Args) =:= 2)) of
+                                        true -> R_3 = xa_air_h2l_vs_root(al_nth(1, Args), Subst),
+                                        case (R_3 =:= nil orelse R_3 =:= []) of
+                                            true -> nil;
+                                            false -> [("N" ++ xa_air_h2l_vs_len_kt(Cn)), R_3, nil]
+                                        end;
+                                        false -> case ((Cn =:= "rt_b_at") andalso (xa_list_len(Args) =:= 3)) of
+                                            true -> R_4 = xa_air_h2l_vs_root(al_nth(1, Args), Subst),
+                                            K_1 = xa_air_h2l_vs_const_idx(al_nth(2, Args), Valtbl, Blocks),
+                                            case ((R_4 =:= nil orelse R_4 =:= []) orelse (K_1 =:= nil orelse K_1 =:= [])) of
+                                                true -> nil;
+                                                false -> ["A", R_4, K_1]
+                                            end;
+                                            false -> case (al_truthy(xa_air_h2l_vs_tref_rt_p(Cn)) andalso (xa_list_len(Args) =:= 3)) of
+                                                true -> R_5 = xa_air_h2l_vs_root(al_nth(1, Args), Subst),
+                                                K_2 = xa_air_h2l_vs_const_idx(al_nth(2, Args), Valtbl, Blocks),
+                                                case (R_5 =:= nil orelse R_5 =:= []) of
+                                                    true -> nil;
+                                                    false -> case (not (K_2 =:= nil orelse K_2 =:= [])) of
+                                                        true -> ["T", R_5, K_2];
+                                                        false -> Nk_1 = xa_air_h2l_vs_neg_idx(al_nth(2, Args), Valtbl, Blocks),
+                                                        case (Nk_1 =:= nil orelse Nk_1 =:= []) of
+                                                            true -> nil;
+                                                            false -> ["G", R_5, Nk_1]
+                                                        end
+                                                    end
+                                                end;
+                                                false -> nil
+                                            end
+                                        end
+                                    end;
+                                    false -> nil
+                                end
                             end
                         end
                     end
@@ -4087,7 +4103,7 @@ xa_air_h2l_bce_var_read(Op, Ins, Subst, Valtbl, Blocks) ->
     Dsts = xa_air_inst_dsts(Ins),
     case (not ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts)))) of
         true -> nil;
-        false -> case ((Op =:= "h.vec.ref") andalso (xa_list_len(Args) =:= 2)) of
+        false -> case (((Op =:= "h.vec.ref") orelse (Op =:= "h.str.byte")) andalso (xa_list_len(Args) =:= 2)) of
             true -> xa_air_h2l_bce_var_read_ops(al_nth(0, Args), al_nth(1, Args), Subst, Valtbl, Blocks);
             false -> case ((Op =:= "call.rt") andalso
                 (xa_list_len(Args) =:= 3) andalso

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 42 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 44 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1000,6 +1000,8 @@ function xaX64R4MediaLeafIr(fname) {
     return xaR4xResampleHIr();
   } else if (al_equal(fname, "rt_r4_resample_v16_hw")) {
     return xaR4xResampleV16Ir();
+  } else if (al_equal(fname, "rt_w1x_eq_bytes_avx_val")) {
+    return xaR4xEqBytesAvxValIr();
   } else {
     return xaX64R5MediaLeafIr(fname);
   }
@@ -1019,7 +1021,7 @@ function xaCrcxVpclmul(acc, l, dst, src1, src2, imm) {
   return xaR4xVex(acc, 3n, 0n, l, src1, 68n, dst, src2, imm);
 }
 
-/** Emit 3-byte VEX `vpxor ymm_dst, ymm_src, [base + disp]` (`base` != rsp/rbp/r12/r13, `0 <= disp <= 127`). */
+/** Emit 3-byte VEX `vpxor ymm_dst, ymm_src, [base + disp]` (`base` != rsp/rbp/r12/r13, `-128 <= disp <= 127`). */
 // local
 function xaCrcxVpxorYm(acc, dst, src, base, disp) {
   const rInv = ((dst >= 8n) ? 0n : 128n);
@@ -1029,8 +1031,112 @@ function xaCrcxVpxorYm(acc, dst, src, base, disp) {
   if ((disp === 0n)) {
     return xaR4xRaw(acc, [196n, b1, b2, 239n, ((al_mod(dst, 8n) * 8n) + al_mod(base, 8n))]);
   } else {
-    return xaR4xRaw(acc, [196n, b1, b2, 239n, (64n + (al_mod(dst, 8n) * 8n) + al_mod(base, 8n)), disp]);
+    return xaR4xRaw(acc, [196n, b1, b2, 239n, (64n + (al_mod(dst, 8n) * 8n) + al_mod(base, 8n)), al_mod((disp + 256n), 256n)]);
   }
+}
+
+/** Emit 3-byte VEX `vptest ymm_a, ymm_b` (`ZF=1` iff `(ymm_a & ymm_b) == 0`; `mmmmm=0F38(2), W=0, L=1, pp=66(1)`). */
+// local
+function xaR4xVptestYy(acc, a, b) {
+  return xaR4xVex(acc, 2n, 0n, 1n, 0n, 23n, a, b, -1n);
+}
+
+/**
+ * Emit `rt_w1x_eq_bytes_avx_val(rdi=a, rsi=b, rdx=n >= 64) -> rax=rt_val_t/7` (SysV x86-64 `x64-hw-leaf`).
+ * Streams monotonically forward (head 32B, 32B-aligned 256B/iter memory-fused 8x `vpxor` + `vptest`, 32B tail loop,
+ * final overlapping 32B tail last) using only `ymm1..ymm4` and caller-saved GPRs; `vzeroupper` on every exit.
+ */
+// local
+function xaR4xEqBytesAvxValIr() {
+  const a0 = xaAsm(
+    null,
+    align16(),
+    label("rt_w1x_eq_bytes_avx_val"),
+    movRr(8n, 7n),
+    addRr(8n, 2n),
+    subRi(8n, 32n),
+    movRr(9n, 6n),
+    addRr(9n, 2n),
+    subRi(9n, 32n),
+    vmovdquYm(1n, 7n, 0n)
+  );
+  const a1 = xaAsm(
+    xaR4xVptestYy(xaCrcxVpxorYm(a0, 1n, 1n, 6n, 0n), 1n, 1n),
+    jcc("ne", 5n),
+    movRr(1n, 7n),
+    andRi(1n, 31n),
+    movRi(10n, 32n),
+    subRr(10n, 1n),
+    addRr(7n, 10n),
+    addRr(6n, 10n),
+    subRr(2n, 10n),
+    cmpRi(2n, 256n),
+    jcc("b", 3n),
+    addRi(7n, 128n),
+    addRi(6n, 128n),
+    align16(),
+    label(1n),
+    vmovdquYm(1n, 7n, -128n)
+  );
+  const a2 = xaAsm(xaCrcxVpxorYm(a1, 1n, 1n, 6n, -128n), vmovdquYm(2n, 7n, -96n));
+  const a3 = xaAsm(xaCrcxVpxorYm(a2, 2n, 2n, 6n, -96n), vporYyy(1n, 1n, 2n), vmovdquYm(2n, 7n, -64n));
+  const a4 = xaAsm(xaCrcxVpxorYm(a3, 2n, 2n, 6n, -64n), vmovdquYm(3n, 7n, -32n));
+  const a5 = xaAsm(
+    xaCrcxVpxorYm(a4, 3n, 3n, 6n, -32n),
+    vporYyy(2n, 2n, 3n),
+    vporYyy(1n, 1n, 2n),
+    vmovdquYm(2n, 7n, 0n)
+  );
+  const a6 = xaAsm(xaCrcxVpxorYm(a5, 2n, 2n, 6n, 0n), vmovdquYm(3n, 7n, 32n));
+  const a7 = xaAsm(xaCrcxVpxorYm(a6, 3n, 3n, 6n, 32n), vporYyy(2n, 2n, 3n), vmovdquYm(3n, 7n, 64n));
+  const a8 = xaAsm(xaCrcxVpxorYm(a7, 3n, 3n, 6n, 64n), vmovdquYm(4n, 7n, 96n));
+  const a9 = xaAsm(
+    xaR4xVptestYy(xaAsm(
+      xaCrcxVpxorYm(a8, 4n, 4n, 6n, 96n),
+      vporYyy(3n, 3n, 4n),
+      vporYyy(2n, 2n, 3n),
+      vporYyy(1n, 1n, 2n)
+    ), 1n, 1n),
+    jcc("ne", 5n),
+    addRi(7n, 256n),
+    addRi(6n, 256n),
+    subRi(2n, 256n),
+    cmpRi(2n, 256n),
+    jcc("ae", 1n),
+    subRi(7n, 128n),
+    subRi(6n, 128n),
+    label(3n),
+    cmpRi(2n, 32n),
+    jcc("b", 4n),
+    vmovdquYm(1n, 7n, 0n)
+  );
+  const aa = xaAsm(
+    xaR4xVptestYy(xaCrcxVpxorYm(a9, 1n, 1n, 6n, 0n), 1n, 1n),
+    jcc("ne", 5n),
+    addRi(7n, 32n),
+    addRi(6n, 32n),
+    subRi(2n, 32n),
+    jmp(3n),
+    label(4n),
+    testRr(2n, 2n),
+    jcc("e", 6n),
+    vmovdquYm(1n, 8n, 0n)
+  );
+  const ab = xaAsm(
+    xaR4xVptestYy(xaCrcxVpxorYm(aa, 1n, 1n, 9n, 0n), 1n, 1n),
+    jcc("ne", 5n),
+    label(6n),
+    vzeroupper(),
+    movRrip(0n, "rt_val_t"),
+    movGsi64(224n, 0n),
+    ret(),
+    label(5n),
+    vzeroupper(),
+    movRi(0n, 7n),
+    movGsi64(224n, 0n),
+    ret()
+  );
+  return reverse(ab);
 }
 
 /** Load 128-bit `{lo64, hi64}` into legacy `xmm` via pure GPR moves + `punpcklqdq` (zero STLF; clobbers r9, tmp). */

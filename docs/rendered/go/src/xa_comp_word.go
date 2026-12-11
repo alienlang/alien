@@ -2104,107 +2104,153 @@ func xaAirH2lWordFixCheck(ty any, raw any, sh any, sblk any, src any, st any) an
 // reaches the shared `bounds` trap and a failed guard re-runs `rtn`, so the hot path keeps no call and no join (a
 // 64-bit word outside the fixnum range joins from a cold `rtn` call that returns the exact BigInt).
 func xaAirH2lEmitStrWord(sOp any, idxOp any, isI64Idx any, knownStr any, knownFixIdx any, constK any, ty any, rtn any, dst any, st any) any {
-	src := xaAirH2lStSrc(st)
 	hasConstK := (!(constK == nil))
 	span := xaAirH2lWordSpan(ty)
 	mem := xaAirH2lWordMem(ty)
 	idxKnown := alOr(isI64Idx, func() any { return alOr(knownFixIdx, func() any { return hasConstK }) })
-	brg := xaAirH2lFreshBlk(st)
-	brt := xaAirH2lEnsureTypeTrapBlk("bounds", src, alTail(brg))
-	st4 := xaAirH2lWordStrGuards(sOp, idxOp, knownStr, idxKnown, alHead(brg), src, alTail(brt))
-	uir := xaAirH2lWordRawIdx(idxOp, isI64Idx, constK, st4)
-	lr := xaAirH2lEmitFresh(
-		"i64",
-		"l.load",
-		[]any{[]any{alSym("imm-type"), "i64"}, sOp, []any{alSym("imm-i"), 6}},
-		alTail(uir),
-	)
-	cr := xaAirH2lWordBoundsTr(
-		alHead(uir),
-		alHead(lr),
-		span,
-		((span == 1) && (!alTruthy(hasConstK))),
-		alHead(brt),
-		src,
-		alTail(lr),
-	)
-	st5 := func() any {
-		__th_1 := alTail(alTail(cr))
-		__th_2 := xaAirH2lFinishLocalTrapBlk("bounds", alHead(brt), src, __th_1)
-		return xaAirH2lWordGuardTrap(
-			alAnd(knownStr, func() any { return idxKnown }),
-			alHead(brg),
-			sOp,
-			idxOp,
-			isI64Idx,
-			rtn,
-			src,
-			__th_2,
-		)
-	}()
-	st6 := xaAirH2lOpenBlk(
-		alHead(cr),
-		func() any { if (nth(1, cr) == nil) { return nil }; return []any{[]any{nth(1, cr), "i64", nil}} }(),
-		nil,
-		st5,
-	)
-	uiOp := func() any { if (nth(1, cr) == nil) { return alHead(uir) }; return []any{alSym("var"), nth(1, cr)} }()
-	b8r := func() any {
-		if alTruthy(hasConstK) {
-			return xaAirH2lEmitFresh(
-				alHead(mem),
-				"l.load",
-				[]any{[]any{alSym("imm-type"), alHead(mem)}, sOp, []any{alSym("imm-i"), (alTail(mem) + constK)}},
-				st6,
-			)
-		} else {
-			return xaAirH2lEmitFresh(
-				alHead(mem),
-				"l.loadx",
-				[]any{
-					[]any{alSym("imm-type"), alHead(mem)},
-					sOp,
-					uiOp,
-					[]any{alSym("imm-i"), 1},
-					[]any{alSym("imm-i"), alTail(mem)},
-				},
-				st6,
-			)
-		}
-	}()
-	zr := xaAirH2lWordValue(ty, alHead(mem), alHead(b8r), alTail(b8r))
-	if (alTruthy(xaStrIn(ty, "i64s", "u64")) &&
-		alTruthy(xaSbHasP(dst, xaAirH2lStElideu64(alTail(zr))))) {
-		return xaWordU64PutMap(dst, alHead(zr), alEqual(ty, "i64s"), alTail(zr))
-	} else {
+	if ((span == 1) &&
+		alTruthy(knownStr) &&
+		alTruthy(idxKnown) &&
+		(!alTruthy(isI64Idx)) &&
+		alTruthy(xaAirH2lVsInbP(dst, st))) {
+		uir := xaAirH2lWordRawIdx(idxOp, nil, constK, st)
+		b8r := func() any {
+			if alTruthy(hasConstK) {
+				return xaAirH2lEmitFresh(
+					alHead(mem),
+					"l.load",
+					[]any{[]any{alSym("imm-type"), alHead(mem)}, sOp, []any{alSym("imm-i"), (alTail(mem) + constK)}},
+					alTail(uir),
+				)
+			} else {
+				return xaAirH2lEmitFresh(
+					alHead(mem),
+					"l.loadx",
+					[]any{
+						[]any{alSym("imm-type"), alHead(mem)},
+						sOp,
+						alHead(uir),
+						[]any{alSym("imm-i"), 1},
+						[]any{alSym("imm-i"), alTail(mem)},
+					},
+					alTail(uir),
+				)
+			}
+		}()
+		zr := xaAirH2lWordValue(ty, alHead(mem), alHead(b8r), alTail(b8r))
 		shr := xaAirH2lEmitFresh(
 			"i64",
 			"l.shl",
 			[]any{[]any{alSym("var"), alHead(zr)}, []any{alSym("imm-i"), 3}},
 			alTail(zr),
 		)
-		if alTruthy(xaStrIn(ty, "i64s", "u64")) {
-			return xaAirH2lWordEmitWide(
-				ty,
-				alHead(zr),
-				alHead(shr),
+		return xaAirH2lEmitDst(
+			dst,
+			"val",
+			"l.fix.word",
+			[]any{[]any{alSym("var"), alHead(shr)}},
+			[]any{[]any{"tag0", true}},
+			alTail(shr),
+		)
+	} else {
+		src := xaAirH2lStSrc(st)
+		brg := xaAirH2lFreshBlk(st)
+		brt := xaAirH2lEnsureTypeTrapBlk("bounds", src, alTail(brg))
+		st4 := xaAirH2lWordStrGuards(sOp, idxOp, knownStr, idxKnown, alHead(brg), src, alTail(brt))
+		uir := xaAirH2lWordRawIdx(idxOp, isI64Idx, constK, st4)
+		lr := xaAirH2lEmitFresh(
+			"i64",
+			"l.load",
+			[]any{[]any{alSym("imm-type"), "i64"}, sOp, []any{alSym("imm-i"), 6}},
+			alTail(uir),
+		)
+		cr := xaAirH2lWordBoundsTr(
+			alHead(uir),
+			alHead(lr),
+			span,
+			((span == 1) && (!alTruthy(hasConstK))),
+			alHead(brt),
+			src,
+			alTail(lr),
+		)
+		st5 := func() any {
+			__th_1 := alTail(alTail(cr))
+			__th_2 := xaAirH2lFinishLocalTrapBlk("bounds", alHead(brt), src, __th_1)
+			return xaAirH2lWordGuardTrap(
+				alAnd(knownStr, func() any { return idxKnown }),
+				alHead(brg),
 				sOp,
 				idxOp,
 				isI64Idx,
 				rtn,
-				dst,
 				src,
-				alTail(shr),
+				__th_2,
 			)
+		}()
+		st6 := xaAirH2lOpenBlk(
+			alHead(cr),
+			func() any { if (nth(1, cr) == nil) { return nil }; return []any{[]any{nth(1, cr), "i64", nil}} }(),
+			nil,
+			st5,
+		)
+		uiOp := func() any { if (nth(1, cr) == nil) { return alHead(uir) }; return []any{alSym("var"), nth(1, cr)} }()
+		b8r := func() any {
+			if alTruthy(hasConstK) {
+				return xaAirH2lEmitFresh(
+					alHead(mem),
+					"l.load",
+					[]any{[]any{alSym("imm-type"), alHead(mem)}, sOp, []any{alSym("imm-i"), (alTail(mem) + constK)}},
+					st6,
+				)
+			} else {
+				return xaAirH2lEmitFresh(
+					alHead(mem),
+					"l.loadx",
+					[]any{
+						[]any{alSym("imm-type"), alHead(mem)},
+						sOp,
+						uiOp,
+						[]any{alSym("imm-i"), 1},
+						[]any{alSym("imm-i"), alTail(mem)},
+					},
+					st6,
+				)
+			}
+		}()
+		zr := xaAirH2lWordValue(ty, alHead(mem), alHead(b8r), alTail(b8r))
+		if (alTruthy(xaStrIn(ty, "i64s", "u64")) &&
+			alTruthy(xaSbHasP(dst, xaAirH2lStElideu64(alTail(zr))))) {
+			return xaWordU64PutMap(dst, alHead(zr), alEqual(ty, "i64s"), alTail(zr))
 		} else {
-			return xaAirH2lEmitDst(
-				dst,
-				"val",
-				"l.fix.word",
-				[]any{[]any{alSym("var"), alHead(shr)}},
-				[]any{[]any{"tag0", true}},
-				alTail(shr),
+			shr := xaAirH2lEmitFresh(
+				"i64",
+				"l.shl",
+				[]any{[]any{alSym("var"), alHead(zr)}, []any{alSym("imm-i"), 3}},
+				alTail(zr),
 			)
+			if alTruthy(xaStrIn(ty, "i64s", "u64")) {
+				return xaAirH2lWordEmitWide(
+					ty,
+					alHead(zr),
+					alHead(shr),
+					sOp,
+					idxOp,
+					isI64Idx,
+					rtn,
+					dst,
+					src,
+					alTail(shr),
+				)
+			} else {
+				return xaAirH2lEmitDst(
+					dst,
+					"val",
+					"l.fix.word",
+					[]any{[]any{alSym("var"), alHead(shr)}},
+					[]any{[]any{"tag0", true}},
+					alTail(shr),
+				)
+			}
 		}
 	}
 }
@@ -3315,24 +3361,24 @@ func xaAirH2lWordEmitU8set(width any, args any, knownV any, knownI any, knownX a
 				alTail(iw),
 			)
 			sb1 := xaAirH2lWordGuard(
-				"l.ult",
-				[]any{[]any{alSym("var"), alHead(ui)}, []any{alSym("var"), alHead(lenr)}},
+				"l.ule",
+				[]any{[]any{alSym("imm-i"), (width - 1)}, []any{alSym("var"), alHead(lenr)}},
 				fail,
 				src,
 				alTail(ui),
 			)
-			lst := xaAirH2lEmitFresh(
+			lim := xaAirH2lEmitFresh(
 				"i64",
-				"l.add",
-				[]any{[]any{alSym("var"), alHead(ui)}, []any{alSym("imm-i"), (width - 1)}},
+				"l.sub",
+				[]any{[]any{alSym("var"), alHead(lenr)}, []any{alSym("imm-i"), (width - 1)}},
 				sb1,
 			)
 			return alCons([]any{alSym("var"), alHead(ui)}, xaAirH2lWordGuard(
 				"l.ult",
-				[]any{[]any{alSym("var"), alHead(lst)}, []any{alSym("var"), alHead(lenr)}},
+				[]any{[]any{alSym("var"), alHead(ui)}, []any{alSym("var"), alHead(lim)}},
 				fail,
 				src,
-				alTail(lst),
+				alTail(lim),
 			))
 		}
 	}()
@@ -6279,7 +6325,7 @@ func xaWordLSrUmulhStep(insts []any, i int64, n int64, valtbl any, blocks any, t
 
 // Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
 // params without facts), or nil if non-trivial.
-func xaWordLScResolveParam(pname any, pty any, pfacts any, vfacts any, edges any, j any, bpSet any, bRpo any, rpoNum any, valtbl any, origBlocks any, subst any) any {
+func xaWordLScResolveParam(pname any, pty any, pfacts any, vfacts any, edges any, j any, bpSet any, bRpo any, rpoNum any, valtbl any, origBlocks any, mutM any, subst any) any {
 	if (alTruthy(xaAirOptLScProtectedFactP(pfacts)) || alTruthy(xaAirOptLScProtectedFactP(vfacts))) {
 		return nil
 	} else {
@@ -6297,7 +6343,7 @@ func xaWordLScResolveParam(pname any, pty any, pfacts any, vfacts any, edges any
 				alTruthy(xaAirOptLScFactsCompatP(vfacts, nth(2, ve))) &&
 				(!(alTruthy(xaAirOptTagsHasP(nth(2, ve), "unique")))) &&
 				(!(alTruthy(xaAirOptTagsHasP(nth(2, ve), "young")))) &&
-				(!(alTruthy(xaAirVValImmutableP(rootNm, valtbl, origBlocks))))) {
+				alTruthy(xaAirOptLScImmOkP(pname, rootNm, ve, valtbl, origBlocks, mutM))) {
 				return rootOp
 			} else if (pairp(rootOp) &&
 				alEq(alHead(rootOp), alSym("imm-i")) &&

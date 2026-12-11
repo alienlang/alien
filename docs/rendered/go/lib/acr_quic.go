@@ -2846,18 +2846,14 @@ func onMigDgram(c QConn, d string, ip string, port int64, now int64) QConn {
 			if (st == 0) {
 				return openFailed(cEx, ku2)
 			} else if alTruthy(reservedSet(nil, qtx.kuopenresB0(res))) {
-				if (st == 2) {
-					return fail(cEx, 10, "reserved header bits set")
-				} else {
-					return cEx
-				}
+				return fail(cEx, 10, "reserved header bits set")
 			} else if alTruthy(quicPnWindowDup(qspaceRxRanges(sp2), qspaceRxFloor(sp2), qtx.kuopenresPn(res))) {
 				return cEx
 			} else {
 				up := makeQpacket(qtx.kuopenresPn(res), qtx.kuopenresPayload(res), qtx.kuopenresB0(res))
 				fs := quicDecodeFrames(qpacketPayload(up))
 				if (fs == nil) {
-					return cEx
+					return fail(cEx, 7, "frame encoding error")
 				} else {
 					c0 := commit1rttKu(cEx, sp2, rx, res, st, ku2, now)
 					sp2b := qconnSp2(c0)

@@ -5550,6 +5550,19 @@ def xa_air_rt_w1d_simd_part_07():
                     [sym("if"), [sym("=="), sym("pa"), sym("pb")], [sym("ret"), 1]],
                     [
                         sym("if"),
+                        [
+                            sym("and"),
+                            [sym(">="), sym("n"), 64],
+                            [
+                                sym("!="),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0],
+                                0
+                            ]
+                        ],
+                        [sym("tailcall"), "rt_w1x_eq_bytes_avx", sym("pa"), sym("pb"), sym("n")]
+                    ],
+                    [
+                        sym("if"),
                         [sym(">="), sym("n"), 16],
                         [
                             sym("let"),

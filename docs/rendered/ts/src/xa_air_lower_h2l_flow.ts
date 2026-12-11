@@ -2080,6 +2080,8 @@ export function xaAirH2lVsLenKt(cn: unknown): unknown {
     return "i32v";
   } else if (al_equal(cn, "rt_b_u8_vec_len")) {
     return "u8v";
+  } else if (al_equal(cn, "rt_b_string_length")) {
+    return "str";
   } else {
     return null;
   }
@@ -2106,6 +2108,8 @@ export function xaAirH2lVsTagKt(tag: unknown): unknown {
     return "i32v";
   } else if (al_equal(tag, "Nu8v")) {
     return "u8v";
+  } else if (al_equal(tag, "Nstr")) {
+    return "str";
   } else {
     return null;
   }
@@ -2113,10 +2117,10 @@ export function xaAirH2lVsTagKt(tag: unknown): unknown {
 
 /**
  * Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
- * each one was established by a routine that proved its vector kind before returning the element count.
+ * each one was established by a routine that proved its container kind before returning the element/byte count.
  */
 export function xaAirH2lVsKindTags(): unknown {
-  return ["vec", "f64v", "i64v", "f32v", "i32v", "u8v"];
+  return ["vec", "f64v", "i64v", "f32v", "i32v", "u8v", "str"];
 }
 
 /**
@@ -2165,7 +2169,9 @@ export function xaAirH2lVsNegIdx(io: unknown, valtbl: unknown, blocks: unknown):
  * (root = its result, k = its length).
  */
 export function xaAirH2lVsDesc(op: unknown, ins: unknown, subst: unknown, valtbl: unknown, blocks: unknown): unknown {
-  if ((!(al_equal(op, "call.rt") || al_truthy(stringEqAt(op, 0n, "h.vec."))))) {
+  if ((!(al_equal(op, "call.rt") ||
+    al_equal(op, "h.str.len") ||
+    al_truthy(stringEqAt(op, 0n, "h.vec."))))) {
     return null;
   } else {
     const args = xaAirInstArgs(ins);
@@ -2178,6 +2184,13 @@ export function xaAirH2lVsDesc(op: unknown, ins: unknown, subst: unknown, valtbl
         return null;
       } else {
         return ["L", r, null];
+      }
+    } else if (al_equal(op, "h.str.len")) {
+      const r = (pairp(args) ? xaAirH2lVsRoot(head(args), subst) : null);
+      if ((r === null)) {
+        return null;
+      } else {
+        return ["Nstr", r, null];
       }
     } else if (al_equal(op, "h.vec.ref")) {
       if ((pairp(args) && pairp(tail(args)))) {
@@ -3205,7 +3218,7 @@ export function xaAirH2lBceVarRead(op: unknown, ins: unknown, subst: unknown, va
   const dsts = xaAirInstDsts(ins);
   if ((!(pairp(dsts) && (tail(dsts) === null)))) {
     return null;
-  } else if ((al_equal(op, "h.vec.ref") && (xaListLen(args) === 2n))) {
+  } else if (((al_equal(op, "h.vec.ref") || al_equal(op, "h.str.byte")) && (xaListLen(args) === 2n))) {
     return xaAirH2lBceVarReadOps(nth(0n, args), nth(1n, args), subst, valtbl, blocks);
   } else if ((al_equal(op, "call.rt") &&
     (xaListLen(args) === 3n) &&

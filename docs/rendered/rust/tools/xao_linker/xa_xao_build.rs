@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 201 fns, 0 structs | 68 effectful]
+// [Alien pure view (rust) | 200 fns, 0 structs | 68 effectful]
 // effects: sys-exec=14, spawn=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -3817,34 +3817,28 @@ fn xal_coff_x64_valid_p(bs: String) -> bool {
     }
 }
 
-/// Scan up to `lim` bytes in `bs` starting at `i` for a NUL terminator.
+/// Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name within `strtab-end`).
 // local
-fn xal_coff_nul_end(bs: String, i: i64, lim: i64) -> i64 {
-    if ((i >= lim) || (al_at(bs, i) == 0)) {
-        i
-    } else {
-        xal_coff_nul_end(bs, al_wrap((i + 1)), lim)
-    }
-}
-
-/// Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name).
-// local
-fn xal_coff_sym_name(bs: String, pos: i64, strtab_off: i64, n: i64) -> String {
+fn xal_coff_sym_name(bs: String, pos: i64, strtab_off: i64, strtab_end: i64) -> String {
     if (xal_u32_le(bs, pos) == 0) {
-        let soff = al_wrap((strtab_off + xal_u32_le(bs, al_wrap((pos + 4)))));
-        if ((soff < strtab_off) || (soff >= n)) {
+        let rel = xal_u32_le(bs, al_wrap((pos + 4)));
+        let soff = al_wrap((strtab_off + rel));
+        if ((rel < 4) || (soff >= strtab_end)) {
             ""
         } else {
-            (&bs[soff..xal_coff_nul_end(bs, soff, n)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            let nul = bytes_find_byte_in(bs, soff, strtab_end, 0);
+            (&bs[soff..(if (nul >= soff) { nul } else { strtab_end })] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         }
     } else {
-        (&bs[pos..xal_coff_nul_end(bs, pos, al_wrap((pos + 8)))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        let lim = al_wrap((pos + 8));
+        let nul = bytes_find_byte_in(bs, pos, lim, 0);
+        (&bs[pos..(if (nul >= pos) { nul } else { lim })] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     }
 }
 
 /// Collect all defined external symbol names (`SectionNumber > 0`, `StorageClass == 2`) from a COFF `.obj`.
 // local
-fn xal_coff_ext_syms_loop(bs: String, sym_off: i64, nsyms: i64, strtab_off: i64, n: i64, idx: i64, acc: XalStrlist) -> XalStrlist {
+fn xal_coff_ext_syms_loop(bs: String, sym_off: i64, nsyms: i64, strtab_off: i64, strtab_end: i64, idx: i64, acc: XalStrlist) -> XalStrlist {
     if (idx >= nsyms) {
         reverse(acc)
     } else {
@@ -3854,10 +3848,10 @@ fn xal_coff_ext_syms_loop(bs: String, sym_off: i64, nsyms: i64, strtab_off: i64,
         let naux = al_at(bs, al_wrap((pos + 17)));
         let next_idx = al_wrap((idx + al_wrap((1 + naux))));
         if ((sec > 0) && (sec < 32768) && (sclass == 2)) {
-            let nm = xal_coff_sym_name(bs, pos, strtab_off, n);
-            xal_coff_ext_syms_loop(bs, sym_off, nsyms, strtab_off, n, next_idx, (if (nm.len() > 0) { cons(nm, acc) } else { acc }))
+            let nm = xal_coff_sym_name(bs, pos, strtab_off, strtab_end);
+            xal_coff_ext_syms_loop(bs, sym_off, nsyms, strtab_off, strtab_end, next_idx, (if (nm.len() > 0) { cons(nm, acc) } else { acc }))
         } else {
-            xal_coff_ext_syms_loop(bs, sym_off, nsyms, strtab_off, n, next_idx, acc)
+            xal_coff_ext_syms_loop(bs, sym_off, nsyms, strtab_off, strtab_end, next_idx, acc)
         }
     }
 }
@@ -3908,8 +3902,21 @@ fn xal_coff_lib_pack(member_name: String, obj_bytes: String) -> String {
     let sym_off = xal_u32_le(obj_bytes, 8);
     let nsyms = xal_u32_le(obj_bytes, 12);
     let strtab_off = al_wrap((sym_off + al_wrap((nsyms * 18))));
+    let strtab_sz = (if (al_wrap((strtab_off + 4)) <= n) { xal_u32_le(obj_bytes, strtab_off) } else { 0 });
+    let strtab_end = if (strtab_sz < 4) {
+        strtab_off
+    } else {
+        {
+            let e = al_wrap((strtab_off + strtab_sz));
+            if (e < n) {
+                e
+            } else {
+                n
+            }
+        }
+    };
     let syms = if ((sym_off > 0) && (nsyms > 0)) {
-        xal_coff_ext_syms_loop(obj_bytes, sym_off, nsyms, strtab_off, n, 0, None)
+        xal_coff_ext_syms_loop(obj_bytes, sym_off, nsyms, strtab_off, strtab_end, 0, None)
     } else {
         None
     };

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 137 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1730,32 +1730,143 @@ func xaAirH2lBoxI64Idx(idxOp any, st any) any {
 	}
 }
 
-// Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (emitting a single `l.load`
-// with zero extra blocks when known plain subtag-104 vec + proven in-bounds constant index, skipping tag-5
-// checks when `known-vec`, trapping `bounds` directly for known-nonneg constant OOB, and omitting cold
-// `rt_b_vec_ref` when unreachable).
-func xaAirH2lEmitVecRef(vOp any, idxOp any, isI64Idx any, knownFixIdx any, knownVecNew any, knownVec any, constK any, dst any, st any) any {
-	inb := alAnd(
-		((!(constK == nil)) || (!alTruthy(isI64Idx))),
+// True when `idx-op` is a proven non-negative fixnum (constant `>= 0` or `(range lo hi)` fact with `lo >= 0`),
+// so any OOB `vec-ref` on plain subtag-104 `vec` is always a fatal `bounds` trap with zero `rt_b_vec_ref` call.
+// local
+func xaAirH2lFactsNonnegP(fs any) any {
+	if (fs == nil) {
+		return nil
+	} else if (pairp(alHead(fs)) &&
+		alEqual(alStr(alHead(alHead(fs))), "range") &&
+		pairp(alTail(alHead(fs))) &&
+		numberp(nth(1, alHead(fs))) &&
+		(!(f64p(nth(1, alHead(fs))))) &&
+		(nth(1, alHead(fs)) >= 0)) {
+		return true
+	} else {
+		return xaAirH2lFactsNonnegP(alTail(fs))
+	}
+}
+
+// If `v-op` is defined by `(h.const (data NAME))` referencing a static subtag-104 `vec` literal in `data-map`,
+// returns `(cons vlen all-fix-p)`, else nil.
+// local
+func xaAirH2lConstVecInfo(vOp any, valtbl any, blocks any, st any) any {
+	if (!(alEq(xaAirVOpTag(vOp), alSym("var")))) {
+		return nil
+	} else {
+		ve := xaAirVValEntry(xaAirVOpArg1(vOp), valtbl)
+		if ((ve == nil) || (!(alEqual(alStr(nth(5, ve)), "h.const")))) {
+			return nil
+		} else {
+			ins := xaAirVInstAt(xaAirBlkInsts(alVecRef(blocks, nth(3, ve))), nth(4, ve))
+			args := xaAirInstArgs(ins)
+			if (!(pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("imm-data")))) {
+				return nil
+			} else {
+				dn := alStr(xaAirVOpArg1(alHead(args)))
+				dm := xaAirH2lStDkmap(st)
+				vl := xaSbGetVal(alCat("$vl:", dn), dm)
+				if (vl == nil) {
+					return nil
+				} else {
+					return alCons(vl, (!(xaSbGetVal(alCat("$vf:", dn), dm) == nil)))
+				}
+			}
+		}
+	}
+}
+
+// True when `idx-op` is produced by `h.str.byte` (always a fixnum byte in `0..255`).
+// local
+func xaAirH2lStrByteIdxP(idxOp any, valtbl any) any {
+	return alAnd(
+		alEq(xaAirVOpTag(idxOp), alSym("var")),
 		func() any {
-			return xaAirH2lVsInbP(dst, st)
+			return func() any {
+				ve := xaAirVValEntry(xaAirVOpArg1(idxOp), valtbl)
+				return ((!(ve == nil)) && alEqual(alStr(nth(5, ve)), "h.str.byte"))
+			}()
 		},
 	)
+}
+
+// True when `idx-op` carries a proven non-negative range fact, is produced by `h.str.byte`, or is a non-negative const.
+// local
+func xaAirH2lIdxNonnegP(idxOp any, constK any, valtbl any) any {
+	return alOr(
+		(!(constK == nil)),
+		func() any {
+			return alOr(
+				xaAirH2lStrByteIdxP(idxOp, valtbl),
+				func() any {
+					return alAnd(
+						alEq(xaAirVOpTag(idxOp), alSym("var")),
+						func() any {
+							return xaAirH2lFactsNonnegP(xaAirVValFacts(xaAirVOpArg1(idxOp), valtbl))
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (emitting a single `l.load`/`l.loadx`
+// with zero extra blocks when known plain subtag-104 vec + proven in-bounds index, skipping tag-5 checks when
+// `known-vec`, trapping `bounds` directly for proven non-negative OOB, and omitting cold `rt_b_vec_ref` when unreachable).
+func xaAirH2lEmitVecRef(vOp any, idxOp any, isI64Idx any, knownFixIdx any, nonnegIdx any, knownVecNew any, knownVec any, constK any, cviInb any, cviFix any, dst any, st any) any {
+	inb := alOr(
+		cviInb,
+		func() any {
+			return alAnd(
+				((!(constK == nil)) || (!alTruthy(isI64Idx))),
+				func() any {
+					return xaAirH2lVsInbP(dst, st)
+				},
+			)
+		},
+	)
+	efacts := func() any { if alTruthy(cviFix) { return []any{"fix"} }; return nil }()
 	if (alTruthy(knownVecNew) && alTruthy(inb) && (!(constK == nil))) {
-		return xaAirH2lEmitDst(
-			dst,
-			"val",
+		return xaAirH2lEmitFacts(
+			[]any{[]any{dst, "val"}},
 			"l.load",
 			[]any{[]any{alSym("imm-type"), "val"}, vOp, []any{alSym("imm-i"), (11 + (8 * constK))}},
+			efacts,
 			nil,
 			st,
+		)
+	} else if (alTruthy(knownVecNew) && alTruthy(inb) && (alTruthy(isI64Idx) || alTruthy(knownFixIdx))) {
+		uir := func() any {
+			if alTruthy(isI64Idx) {
+				return alCons(idxOp, st)
+			} else {
+				wir := xaAirH2lEmitFresh("i64", "l.val.bits", []any{idxOp}, st)
+				return alCons([]any{alSym("var"), alHead(wir)}, alTail(wir))
+			}
+		}()
+		return xaAirH2lEmitFacts(
+			[]any{[]any{dst, "val"}},
+			"l.loadx",
+			[]any{
+				[]any{alSym("imm-type"), "val"},
+				vOp,
+				alHead(uir),
+				[]any{alSym("imm-i"), func() any { if alTruthy(isI64Idx) { return 8 }; return 1 }()},
+				[]any{alSym("imm-i"), 11},
+			},
+			efacts,
+			nil,
+			alTail(uir),
 		)
 	} else {
 		src := xaAirH2lStSrc(st)
 		hasConstK := (!(constK == nil))
 		idxKnown := alOr(isI64Idx, func() any { return alOr(knownFixIdx, func() any { return hasConstK }) })
+		nnTrap := alAnd(nonnegIdx, func() any { return idxKnown })
 		noSblk := alOr(
-			alAnd(knownVecNew, func() any { return hasConstK }),
+			alAnd(knownVecNew, func() any { return nnTrap }),
 			func() any {
 				return alAnd(knownVec, func() any { return alAnd(hasConstK, func() any { return (constK == 0) }) })
 			},
@@ -1970,7 +2081,7 @@ func xaAirH2lEmitVecRef(vOp any, idxOp any, isI64Idx any, knownFixIdx any, known
 				}()
 				bndr := xaAirH2lEmitFresh("b1", "l.ult", []any{uiOp, []any{alSym("var"), alHead(lr)}}, alTail(lr))
 				st5 := func() any {
-					if alTruthy(hasConstK) {
+					if alTruthy(nnTrap) {
 						brt := xaAirH2lEnsureTypeTrapBlk("bounds", src, alTail(bndr))
 						tblk := alHead(brt)
 						__th_1 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(bndr), fblk, nil, tblk, nil, src), alTail(brt))
@@ -2021,7 +2132,7 @@ func xaAirH2lEmitVecRef(vOp any, idxOp any, isI64Idx any, knownFixIdx any, known
 				return xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(svr)}, src), alTail(svr))
 			}
 		}()
-		return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st9)
+		return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", efacts}}, nil, st9)
 	}
 }
 
@@ -5038,10 +5149,16 @@ func xaAirH2lLowerVecRefOp(origArgs any, args any, valtbl any, blocks any, st0 a
 			return xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)
 		},
 	)
+	cvi := xaAirH2lConstVecInfo(nth(0, args), valtbl, blocks, st0)
 	kvn := alOr(
-		xaAirH2lKnownVecNewP(nth(0, args), valtbl),
+		(!(cvi == nil)),
 		func() any {
-			return xaAirH2lVsPlainP(dst, st0)
+			return alOr(
+				xaAirH2lKnownVecNewP(nth(0, args), valtbl),
+				func() any {
+					return xaAirH2lVsPlainP(dst, st0)
+				},
+			)
 		},
 	)
 	kv := alOr(
@@ -5067,7 +5184,33 @@ func xaAirH2lLowerVecRefOp(origArgs any, args any, valtbl any, blocks any, st0 a
 	)
 	ck0 := xaAirH2lConstNonnegIdx(nth(1, args), isI64, bConst, 268435454)
 	ck := func() any { if (ck0 == nil) { return xaAirH2lVsNegk(dst, st0) }; return ck0 }()
-	return xaAirH2lEmitVecRef(nth(0, args), nth(1, args), isI64, kfix1, kvn, kv, ck, dst, st0)
+	nn := xaAirH2lIdxNonnegP(nth(1, args), ck, valtbl)
+	cviInb := alAnd(
+		(!(cvi == nil)),
+		func() any {
+			return alOr(
+				((!(ck == nil)) && (ck < alHead(cvi))),
+				func() any {
+					return alAnd(xaAirH2lStrByteIdxP(nth(1, args), valtbl), func() any { return (alHead(cvi) >= 256) })
+				},
+			)
+		},
+	)
+	cviFix := alAnd((!(cvi == nil)), func() any { return alTail(cvi) })
+	return xaAirH2lEmitVecRef(
+		nth(0, args),
+		nth(1, args),
+		isI64,
+		kfix1,
+		nn,
+		kvn,
+		kv,
+		ck,
+		cviInb,
+		cviFix,
+		dst,
+		st0,
+	)
 }
 
 // Use a known string kind to omit the redundant length guard.
@@ -5532,7 +5675,34 @@ func xaAirH2lLowerRtAt(ins any, dsts any, origArgs any, args any, facts any, src
 	if alTruthy(ks) {
 		return xaAirH2lEmitStrByte(a0, a1, nil, true, kf2, ck, dst, st0)
 	} else if alTruthy(kv) {
-		return xaAirH2lEmitVecRef(a0, a1, nil, kf2, kvn, true, ck, dst, st0)
+		cvi := xaAirH2lConstVecInfo(a0, valtbl, blocks, st0)
+		kvn1 := alOr(kvn, func() any { return (!(cvi == nil)) })
+		cviInb := alAnd(
+			(!(cvi == nil)),
+			func() any {
+				return alOr(
+					((!(ck == nil)) && (ck < alHead(cvi))),
+					func() any {
+						return alAnd(xaAirH2lStrByteIdxP(a1, valtbl), func() any { return (alHead(cvi) >= 256) })
+					},
+				)
+			},
+		)
+		cviFix := alAnd((!(cvi == nil)), func() any { return alTail(cvi) })
+		return xaAirH2lEmitVecRef(
+			a0,
+			a1,
+			nil,
+			kf2,
+			xaAirH2lIdxNonnegP(a1, ck, valtbl),
+			kvn1,
+			true,
+			ck,
+			cviInb,
+			cviFix,
+			dst,
+			st0,
+		)
 	} else if (alEq(xaAirVOpTag(a0), alSym("var")) &&
 		alEq(xaAirVOpTag(a1), alSym("var")) &&
 		(!(dst == nil)) &&

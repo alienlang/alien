@@ -2130,17 +2130,14 @@ def acr_quic__on_mig_dgram(c: AcrQuic__QConn, d: str, ip: str, port: int, now: i
             if al_num_eq(st, 0):
                 return acr_quic__open_failed(c_ex, ku2)
             elif al_truthy(reserved_set(None, qtx.kuopenres_b0(res))):
-                if al_num_eq(st, 2):
-                    return acr_quic__fail(c_ex, 10, "reserved header bits set")
-                else:
-                    return c_ex
+                return acr_quic__fail(c_ex, 10, "reserved header bits set")
             elif al_truthy(acr_quic__quic_pn_window_dup(acr_quic__qspace_rx_ranges(sp2), acr_quic__qspace_rx_floor(sp2), qtx.kuopenres_pn(res))):
                 return c_ex
             else:
                 up = acr_quic__make_qpacket(qtx.kuopenres_pn(res), qtx.kuopenres_payload(res), qtx.kuopenres_b0(res))
                 fs = acr_quic__quic_decode_frames(acr_quic__qpacket_payload(up))
                 if (fs is None):
-                    return c_ex
+                    return acr_quic__fail(c_ex, 7, "frame encoding error")
                 else:
                     c0 = acr_quic__commit_1rtt_ku(c_ex, sp2, rx, res, st, ku2, now)
                     sp2b = acr_quic__qconn_sp2(c0)

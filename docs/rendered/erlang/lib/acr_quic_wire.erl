@@ -1104,8 +1104,9 @@ tp_stream_count(M, Id, Dflt) ->
     end.
 
 %% Authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2) and fold its limits into fl,
-%% or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and,
-%% without Retry, neither side sends 0x10.
+%% or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10),
+%% 0x02 (stateless_reset_token) must be 16 bytes, 0x0d (preferred_address) must be 41 + cid_len (cid_len <= 20),
+%% and without Retry neither side sends 0x10.
 % -spec peer_tp_flow(#{integer() => string()}, qflow(), boolean(), string(), string()) -> qflow() | nil.
 peer_tp_flow(M, Fl, Client, Dcid, Odcid) ->
     Idle = tp_get(M, 1, 0),
@@ -1120,6 +1121,22 @@ peer_tp_flow(M, Fl, Client, Dcid, Odcid) ->
     Mad = tp_get(M, 11, 25),
     Acl = tp_get(M, 14, 2),
     MigBad = (maps:is_key(12, M) andalso (not (al_len(maps:get(12, M, nil)) =:= 0))),
+    SrtBad = (maps:is_key(2, M) andalso (not (al_len(maps:get(2, M, nil)) =:= 16))),
+    PaBad = case maps:is_key(13, M) of
+        true ->
+            begin
+                Pa = maps:get(13, M, nil),
+                case (al_len(Pa) < 41) of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        begin
+                            Cl = al_at(Pa, 24),
+                            ((Cl > 20) orelse (not (al_len(Pa) =:= al_wrap((41 + Cl)))))
+                        end
+                end
+            end;
+        false -> nil
+    end,
     CidOk = (maps:is_key(15, M) andalso (maps:get(15, M, nil) =:= Dcid)),
     OdcidOk = ((not al_truthy(Client)) orelse (maps:is_key(0, M) andalso (maps:get(0, M, nil) =:= Odcid))),
     RoleOk = case al_truthy(Client) of
@@ -1127,21 +1144,29 @@ peer_tp_flow(M, Fl, Client, Dcid, Odcid) ->
         false -> (not (maps:is_key(0, M) orelse maps:is_key(2, M) orelse maps:is_key(13, M) orelse maps:is_key(16, M)))
     end,
     Bad = case MigBad of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
         _ ->
-            ((Idle < 0) orelse
-                (Udp < 1200) orelse
-                (Md < 0) orelse
-                (Bl < 0) orelse
-                (Br < 0) orelse
-                (Uni < 0) orelse
-                (Mb < 0) orelse
-                (Mu < 0) orelse
-                (Ade < 0) orelse
-                (Ade > 20) orelse
-                (Mad < 0) orelse
-                (Mad >= 16384) orelse
-                (Acl < 2))
+            case SrtBad of
+                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                _ ->
+                    case PaBad of
+                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                        _ ->
+                            ((Idle < 0) orelse
+                                (Udp < 1200) orelse
+                                (Md < 0) orelse
+                                (Bl < 0) orelse
+                                (Br < 0) orelse
+                                (Uni < 0) orelse
+                                (Mb < 0) orelse
+                                (Mu < 0) orelse
+                                (Ade < 0) orelse
+                                (Ade > 20) orelse
+                                (Mad < 0) orelse
+                                (Mad >= 16384) orelse
+                                (Acl < 2))
+                    end
+            end
     end,
     case (al_truthy(Bad) orelse
         (not al_truthy(CidOk)) orelse

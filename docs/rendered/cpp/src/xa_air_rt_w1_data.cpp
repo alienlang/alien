@@ -8961,6 +8961,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
           ),
           sexp(
             al_sym("if"),
+            sexp(
+              al_sym("and"),
+              sexp(al_sym(">="), al_sym("n"), int64_t{64}),
+              sexp(
+                al_sym("!="),
+                sexp(
+                  al_sym("load"),
+                  al_sym("i64"),
+                  sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_has_avx2_fma")),
+                  int64_t{0}
+                ),
+                int64_t{0}
+              )
+            ),
+            sexp(al_sym("tailcall"), "rt_w1x_eq_bytes_avx", al_sym("pa"), al_sym("pb"), al_sym("n"))
+          ),
+          sexp(
+            al_sym("if"),
             sexp(al_sym(">="), al_sym("n"), int64_t{16}),
             sexp(
               al_sym("let"),

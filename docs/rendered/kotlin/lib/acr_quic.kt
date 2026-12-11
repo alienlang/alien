@@ -1976,11 +1976,7 @@ object AcrQuic {
                         return openFailed(cEx, ku2)
                     }
                     reservedSet(null, Qtx.kuopenresB0(res)) != null -> {
-                        if (st == 2L) {
-                            return fail(cEx, 10L, "reserved header bits set")
-                        } else {
-                            return cEx
-                        }
+                        return fail(cEx, 10L, "reserved header bits set")
                     }
                     quicPnWindowDup(sp2.rxRanges, sp2.rxFloor, Qtx.kuopenresPn(res)) -> {
                         return cEx
@@ -1989,7 +1985,7 @@ object AcrQuic {
                         val up = QPacket(Qtx.kuopenresPn(res), Qtx.kuopenresPayload(res), Qtx.kuopenresB0(res))
                         val fs = quicDecodeFrames(up.payload)
                         if (fs == null) {
-                            return cEx
+                            return fail(cEx, 7L, "frame encoding error")
                         } else {
                             val c0 = commit1rttKu(cEx, sp2, rx, res, st, ku2, now)
                             val sp2b = c0.sp2

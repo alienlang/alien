@@ -1823,49 +1823,75 @@ export function xaAirH2lWordFixCheck(ty: unknown, raw: unknown, sh: unknown, sbl
  * 64-bit word outside the fixnum range joins from a cold `rtn` call that returns the exact BigInt).
  */
 export function xaAirH2lEmitStrWord(sOp: unknown, idxOp: unknown, isI64Idx: unknown, knownStr: unknown, knownFixIdx: unknown, constK: unknown, ty: unknown, rtn: unknown, dst: unknown, st: unknown): unknown {
-  const src = xaAirH2lStSrc(st);
   const hasConstK = al_bool((!(constK === null)));
   const span = xaAirH2lWordSpan(ty);
   const mem = xaAirH2lWordMem(ty);
   const idxKnown = (al_truthy(isI64Idx) ? isI64Idx : (al_truthy(knownFixIdx) ? knownFixIdx : hasConstK));
-  const brg = xaAirH2lFreshBlk(st);
-  const brt = xaAirH2lEnsureTypeTrapBlk("bounds", src, tail(brg));
-  const st4 = xaAirH2lWordStrGuards(sOp, idxOp, knownStr, idxKnown, head(brg), src, tail(brt));
-  const uir = xaAirH2lWordRawIdx(idxOp, isI64Idx, constK, st4);
-  const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sOp, [sym("imm-i"), 6n]], tail(uir));
-  const cr = xaAirH2lWordBoundsTr(head(uir), head(lr), span, (al_bool((span === 1n)) && al_bool((!al_truthy(hasConstK)))), head(brt), src, tail(lr));
-  const st5 = (() => {
-    const __th_1 = tail(tail(cr));
-    const __th_2 = xaAirH2lFinishLocalTrapBlk("bounds", head(brt), src, __th_1);
-    return xaAirH2lWordGuardTrap((al_truthy(knownStr) ? idxKnown : null), head(brg), sOp, idxOp, isI64Idx, rtn, src, __th_2);
-  })();
-  const st6 = xaAirH2lOpenBlk(head(cr), ((nth(1n, cr) === null) ? null : [[nth(1n, cr), "i64", null]]), null, st5);
-  const uiOp = ((nth(1n, cr) === null) ? head(uir) : [sym("var"), nth(1n, cr)]);
-  const b8r = (
-    al_truthy(hasConstK)
-      ? xaAirH2lEmitFresh(
-        head(mem),
-        "l.load",
-        [[sym("imm-type"), head(mem)], sOp, [sym("imm-i"), (tail(mem) + constK)]],
-        st6
-      )
-      : xaAirH2lEmitFresh(
-        head(mem),
-        "l.loadx",
-        [[sym("imm-type"), head(mem)], sOp, uiOp, [sym("imm-i"), 1n], [sym("imm-i"), tail(mem)]],
-        st6
-      )
-  );
-  const zr = xaAirH2lWordValue(ty, head(mem), head(b8r), tail(b8r));
-  if ((al_truthy(xaStrIn(ty, "i64s", "u64")) &&
-    al_truthy(xaSbHasP(dst, xaAirH2lStElideu64(tail(zr)))))) {
-    return xaWordU64PutMap(dst, head(zr), al_equal(ty, "i64s"), tail(zr));
-  } else {
+  if (((span === 1n) &&
+    al_truthy(knownStr) &&
+    al_truthy(idxKnown) &&
+    (!al_truthy(isI64Idx)) &&
+    al_truthy(xaAirH2lVsInbP(dst, st)))) {
+    const uir = xaAirH2lWordRawIdx(idxOp, null, constK, st);
+    const b8r = (
+      al_truthy(hasConstK)
+        ? xaAirH2lEmitFresh(
+          head(mem),
+          "l.load",
+          [[sym("imm-type"), head(mem)], sOp, [sym("imm-i"), (tail(mem) + constK)]],
+          tail(uir)
+        )
+        : xaAirH2lEmitFresh(
+          head(mem),
+          "l.loadx",
+          [[sym("imm-type"), head(mem)], sOp, head(uir), [sym("imm-i"), 1n], [sym("imm-i"), tail(mem)]],
+          tail(uir)
+        )
+    );
+    const zr = xaAirH2lWordValue(ty, head(mem), head(b8r), tail(b8r));
     const shr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(zr)], [sym("imm-i"), 3n]], tail(zr));
-    if (al_truthy(xaStrIn(ty, "i64s", "u64"))) {
-      return xaAirH2lWordEmitWide(ty, head(zr), head(shr), sOp, idxOp, isI64Idx, rtn, dst, src, tail(shr));
+    return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(shr)]], [["tag0", true]], tail(shr));
+  } else {
+    const src = xaAirH2lStSrc(st);
+    const brg = xaAirH2lFreshBlk(st);
+    const brt = xaAirH2lEnsureTypeTrapBlk("bounds", src, tail(brg));
+    const st4 = xaAirH2lWordStrGuards(sOp, idxOp, knownStr, idxKnown, head(brg), src, tail(brt));
+    const uir = xaAirH2lWordRawIdx(idxOp, isI64Idx, constK, st4);
+    const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], sOp, [sym("imm-i"), 6n]], tail(uir));
+    const cr = xaAirH2lWordBoundsTr(head(uir), head(lr), span, (al_bool((span === 1n)) && al_bool((!al_truthy(hasConstK)))), head(brt), src, tail(lr));
+    const st5 = (() => {
+      const __th_1 = tail(tail(cr));
+      const __th_2 = xaAirH2lFinishLocalTrapBlk("bounds", head(brt), src, __th_1);
+      return xaAirH2lWordGuardTrap((al_truthy(knownStr) ? idxKnown : null), head(brg), sOp, idxOp, isI64Idx, rtn, src, __th_2);
+    })();
+    const st6 = xaAirH2lOpenBlk(head(cr), ((nth(1n, cr) === null) ? null : [[nth(1n, cr), "i64", null]]), null, st5);
+    const uiOp = ((nth(1n, cr) === null) ? head(uir) : [sym("var"), nth(1n, cr)]);
+    const b8r = (
+      al_truthy(hasConstK)
+        ? xaAirH2lEmitFresh(
+          head(mem),
+          "l.load",
+          [[sym("imm-type"), head(mem)], sOp, [sym("imm-i"), (tail(mem) + constK)]],
+          st6
+        )
+        : xaAirH2lEmitFresh(
+          head(mem),
+          "l.loadx",
+          [[sym("imm-type"), head(mem)], sOp, uiOp, [sym("imm-i"), 1n], [sym("imm-i"), tail(mem)]],
+          st6
+        )
+    );
+    const zr = xaAirH2lWordValue(ty, head(mem), head(b8r), tail(b8r));
+    if ((al_truthy(xaStrIn(ty, "i64s", "u64")) &&
+      al_truthy(xaSbHasP(dst, xaAirH2lStElideu64(tail(zr)))))) {
+      return xaWordU64PutMap(dst, head(zr), al_equal(ty, "i64s"), tail(zr));
     } else {
-      return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(shr)]], [["tag0", true]], tail(shr));
+      const shr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(zr)], [sym("imm-i"), 3n]], tail(zr));
+      if (al_truthy(xaStrIn(ty, "i64s", "u64"))) {
+        return xaAirH2lWordEmitWide(ty, head(zr), head(shr), sOp, idxOp, isI64Idx, rtn, dst, src, tail(shr));
+      } else {
+        return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(shr)]], [["tag0", true]], tail(shr));
+      }
     }
   }
 }
@@ -2589,11 +2615,11 @@ export function xaAirH2lWordEmitU8set(width: unknown, args: unknown, knownV: unk
       : (() => {
         const iw = xaAirH2lEmitFresh("i64", "l.val.bits", [idx], tail(lenr));
         const ui = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(iw)], [sym("imm-i"), 3n]], tail(iw));
-        const sb1 = xaAirH2lWordGuard("l.ult", [[sym("var"), head(ui)], [sym("var"), head(lenr)]], fail, src, tail(ui));
-        const lst = xaAirH2lEmitFresh("i64", "l.add", [[sym("var"), head(ui)], [sym("imm-i"), (width - 1n)]], sb1);
+        const sb1 = xaAirH2lWordGuard("l.ule", [[sym("imm-i"), (width - 1n)], [sym("var"), head(lenr)]], fail, src, tail(ui));
+        const lim = xaAirH2lEmitFresh("i64", "l.sub", [[sym("var"), head(lenr)], [sym("imm-i"), (width - 1n)]], sb1);
         return cons(
           [sym("var"), head(ui)],
-          xaAirH2lWordGuard("l.ult", [[sym("var"), head(lst)], [sym("var"), head(lenr)]], fail, src, tail(lst))
+          xaAirH2lWordGuard("l.ult", [[sym("var"), head(ui)], [sym("var"), head(lim)]], fail, src, tail(lim))
         );
       })()
   );
@@ -4879,7 +4905,7 @@ export function xaWordLSrUmulhStep(insts: readonly unknown[], i: bigint, n: bigi
  * Resolve one block parameter `p` to an invariant dominating `'var` or an agreeing `'imm-i` constant (for raw `i64`
  * params without facts), or nil if non-trivial.
  */
-export function xaWordLScResolveParam(pname: unknown, pty: unknown, pfacts: unknown, vfacts: unknown, edges: unknown, j: unknown, bpSet: unknown, bRpo: unknown, rpoNum: unknown, valtbl: unknown, origBlocks: unknown, subst: unknown): unknown {
+export function xaWordLScResolveParam(pname: unknown, pty: unknown, pfacts: unknown, vfacts: unknown, edges: unknown, j: unknown, bpSet: unknown, bRpo: unknown, rpoNum: unknown, valtbl: unknown, origBlocks: unknown, mutM: unknown, subst: unknown): unknown {
   if ((al_truthy(xaAirOptLScProtectedFactP(pfacts)) || al_truthy(xaAirOptLScProtectedFactP(vfacts)))) {
     return null;
   } else {
@@ -4897,7 +4923,7 @@ export function xaWordLScResolveParam(pname: unknown, pty: unknown, pfacts: unkn
         al_truthy(xaAirOptLScFactsCompatP(vfacts, nth(2n, ve))) &&
         (!(al_truthy(xaAirOptTagsHasP(nth(2n, ve), "unique")))) &&
         (!(al_truthy(xaAirOptTagsHasP(nth(2n, ve), "young")))) &&
-        (!(al_truthy(xaAirVValImmutableP(rootNm, valtbl, origBlocks)))))) {
+        al_truthy(xaAirOptLScImmOkP(pname, rootNm, ve, valtbl, origBlocks, mutM)))) {
         return rootOp;
       } else if ((pairp(rootOp) &&
         al_eq(head(rootOp), sym("imm-i")) &&

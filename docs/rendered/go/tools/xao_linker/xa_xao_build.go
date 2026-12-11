@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 201 fns, 0 structs | 68 effectful]
+// [Alien pure view (go) | 200 fns, 0 structs | 68 effectful]
 // effects: sys-exec=14, spawn=2
 package alien
 
@@ -4233,34 +4233,28 @@ func xalCoffX64ValidP(bs string) bool {
 	}
 }
 
-// Scan up to `lim` bytes in `bs` starting at `i` for a NUL terminator.
+// Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name within `strtab-end`).
 // local
-func xalCoffNulEnd(bs string, i int64, lim int64) int64 {
-	if ((i >= lim) || (alAt(bs, i) == 0)) {
-		return i
-	} else {
-		return xalCoffNulEnd(bs, alWrap((i + 1)), lim)
-	}
-}
-
-// Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name).
-// local
-func xalCoffSymName(bs string, pos int64, strtabOff int64, n int64) string {
+func xalCoffSymName(bs string, pos int64, strtabOff int64, strtabEnd int64) string {
 	if (xalU32Le(bs, pos) == 0) {
-		soff := alWrap((strtabOff + xalU32Le(bs, alWrap((pos + 4)))))
-		if ((soff < strtabOff) || (soff >= n)) {
+		rel := xalU32Le(bs, alWrap((pos + 4)))
+		soff := alWrap((strtabOff + rel))
+		if ((rel < 4) || (soff >= strtabEnd)) {
 			return ""
 		} else {
-			return alSub(bs, soff, xalCoffNulEnd(bs, soff, n))
+			nul := bytesFindByteIn(bs, soff, strtabEnd, 0)
+			return alSub(bs, soff, func() any { if (nul >= soff) { return nul }; return strtabEnd }())
 		}
 	} else {
-		return alSub(bs, pos, xalCoffNulEnd(bs, pos, alWrap((pos + 8))))
+		lim := alWrap((pos + 8))
+		nul := bytesFindByteIn(bs, pos, lim, 0)
+		return alSub(bs, pos, func() any { if (nul >= pos) { return nul }; return lim }())
 	}
 }
 
 // Collect all defined external symbol names (`SectionNumber > 0`, `StorageClass == 2`) from a COFF `.obj`.
 // local
-func xalCoffExtSymsLoop(bs string, symOff int64, nsyms int64, strtabOff int64, n int64, idx int64, acc XalStrlist) XalStrlist {
+func xalCoffExtSymsLoop(bs string, symOff int64, nsyms int64, strtabOff int64, strtabEnd int64, idx int64, acc XalStrlist) XalStrlist {
 	if (idx >= nsyms) {
 		return reverse(acc)
 	} else {
@@ -4270,18 +4264,18 @@ func xalCoffExtSymsLoop(bs string, symOff int64, nsyms int64, strtabOff int64, n
 		naux := alAt(bs, alWrap((pos + 17)))
 		nextIdx := alWrap((idx + alWrap((1 + naux))))
 		if ((sec > 0) && (sec < 32768) && (sclass == 2)) {
-			nm := xalCoffSymName(bs, pos, strtabOff, n)
+			nm := xalCoffSymName(bs, pos, strtabOff, strtabEnd)
 			return xalCoffExtSymsLoop(
 				bs,
 				symOff,
 				nsyms,
 				strtabOff,
-				n,
+				strtabEnd,
 				nextIdx,
 				func() any { if (alLen(nm) > 0) { return alCons(nm, acc) }; return acc }(),
 			)
 		} else {
-			return xalCoffExtSymsLoop(bs, symOff, nsyms, strtabOff, n, nextIdx, acc)
+			return xalCoffExtSymsLoop(bs, symOff, nsyms, strtabOff, strtabEnd, nextIdx, acc)
 		}
 	}
 }
@@ -4332,7 +4326,20 @@ func xalCoffLibPack(memberName string, objBytes string) string {
 	symOff := xalU32Le(objBytes, 8)
 	nsyms := xalU32Le(objBytes, 12)
 	strtabOff := alWrap((symOff + alWrap((nsyms * 18))))
-	syms := func() any { if ((symOff > 0) && (nsyms > 0)) { return xalCoffExtSymsLoop(objBytes, symOff, nsyms, strtabOff, n, 0, nil) }; return nil }()
+	strtabSz := func() any { if (alWrap((strtabOff + 4)) <= n) { return xalU32Le(objBytes, strtabOff) }; return 0 }()
+	strtabEnd := func() any {
+		if (strtabSz < 4) {
+			return strtabOff
+		} else {
+			e := alWrap((strtabOff + strtabSz))
+			if (e < n) {
+				return e
+			} else {
+				return n
+			}
+		}
+	}()
+	syms := func() any { if ((symOff > 0) && (nsyms > 0)) { return xalCoffExtSymsLoop(objBytes, symOff, nsyms, strtabOff, strtabEnd, 0, nil) }; return nil }()
 	cnt := xalListLen(syms)
 	strTbl := xalCoffNulJoin(syms, nil)
 	tocLen := alWrap((4 + alWrap((alWrap((cnt * 4)) + alLen(strTbl)))))

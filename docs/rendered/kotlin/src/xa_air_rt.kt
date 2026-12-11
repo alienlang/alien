@@ -3961,7 +3961,7 @@ private fun xaAirRtStepExprSimd(hd: Any?, form: Any?, kstk: Any?, st: Any?): Any
                 st
             )
         }
-        (hd == "vadd" || hd == "vmul" || hd == "veq" || hd == "vgt" || hd == "vor") -> {
+        (hd == "vadd" || hd == "vmul" || hd == "veq" || hd == "vgt" || hd == "vor" || hd == "vxor") -> {
             return xaAirRtEvalArgs(
                 "vbin",
                 run {
@@ -3974,6 +3974,9 @@ private fun xaAirRtStepExprSimd(hd: Any?, form: Any?, kstk: Any?, st: Any?): Any
                         }
                         hd == "vor" -> {
                             "v.or"
+                        }
+                        hd == "vxor" -> {
+                            "v.xor"
                         }
                         hd == "vgt" -> {
                             "v.cmpgt"

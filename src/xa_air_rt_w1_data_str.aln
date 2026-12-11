@@ -452,8 +452,8 @@
                        (true) (nil)))))
             (tailcall "rt_w1d_eq_bytes_val" (+ ws (+ i 14)) n (+ wsub 14) n)))))
 
-    ;; (true)/(nil) byte equality of two raw ranges (tail-callable form of rt_w1d_eq_bytes_raw). The x86-64/AArch64
-    ;; arms use 32-byte unrolled SIMD for >= 32B, 2x16B for 16..31B, and branchless XOR-OR word loads below 16B.
+    ;; (true)/(nil) byte equality of two raw ranges (tail-callable form of rt_w1d_eq_bytes_raw). On x86-64 dispatches
+    ;; n >= 64 to 32B-aligned 256B/iter AVX2 (`rt_w1x_eq_bytes_avx_val`) when available, else 32B SSE2/NEON and word loads.
     (routine "rt_w1d_eq_bytes_val" ((pa i64) (n i64) (pb i64) (lb i64)) -> (val)
       (attrs noguard)
       (impl

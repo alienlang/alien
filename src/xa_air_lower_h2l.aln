@@ -697,10 +697,22 @@
     (xa-air-h2l-open-blk bname nil (list "cold"))
     (xa-air-h2l-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym trap-kind)) src nil))))
 
+;; True when every element in `[i, n)` of static vector datum `v` is an inline 61-bit fixnum (never BigInt/f64/heap).
+(def xa-air-h2l-all-fix-vec-p (v i n)
+  (cond
+    ((fx>= i n) t)
+    (t
+     (let ((e (vec-ref v i)))
+       (if (and (numberp e) (null (f64p e))
+                (>= e -1152921504606846976) (<= e 1152921504606846975))
+         (xa-air-h2l-all-fix-vec-p v (fx+ i 1) n)
+         nil)))))
+
 ;; Fact / kind helpers for H->L
 ;; Map each module data label to its runtime kind string (`string`, `f64`, `vec`, `pair`, `bigint`); a string
-;; payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, and an `f64`
-;; payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`.
+;; payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, an `f64`
+;; payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`, and a plain subtag-104 `vec` literal's exact
+;; length under "$vl:<label>" (plus "$vf:<label>" = t when every element is a fixnum).
 (def xa-air-h2l-build-data-kinds (data acc)
   (if (null data)
     acc
@@ -714,6 +726,13 @@
               ((and (equal k "string") pl-p (stringp (nth 2 d)) (fx<= (len (nth 2 d)) 32))
                (xa-sb-put (cat "$s:" (nth 0 d)) (nth 2 d) acc1))
               ((and (equal k "f64") pl-p (f64p (nth 2 d))) (xa-sb-put (cat "$f:" (nth 0 d)) (nth 2 d) acc1))
+              ((and (equal k "vec") pl-p (vecp (nth 2 d)))
+               (let* ((v (nth 2 d))
+                      (vn (vec-len v))
+                      (acc2 (xa-sb-put (cat "$vl:" (nth 0 d)) vn acc1)))
+                 (if (xa-air-h2l-all-fix-vec-p v 0 vn)
+                   (xa-sb-put (cat "$vf:" (nth 0 d)) t acc2)
+                   acc2)))
               ((and (equal k "bigint") pl-p (numberp (nth 2 d)) (null (f64p (nth 2 d))))
                (let* ((nv (nth 2 d))
                       (u64 (mod nv 18446744073709551616))

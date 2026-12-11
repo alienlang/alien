@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 62 fns, 0 structs | 36 effectful]
+% [Alien pure view (erlang) | 64 fns, 0 structs | 37 effectful]
 % effects: sys-exec=21
 -module(alien_mod).
--export([xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_mk_entries/3, xal_st_cache_entry_checks/1, xal_st_moved_plan_check/1, xal_st_bad_comp_script/0, xal_st_unsigned_p/1, xal_st_compiler_output_check/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_init_freeze_top_order/0, xal_st_check_btbl_elf/6, xal_st_btbl_short_clo_guards/1, xal_st_btbl_and_xao7/0, xal_st_reloc_slice_bias/0, xal_st_btbl_framing/0, xal_st_a64_tests/0, xal_st_xif_write_units/4, xal_st_xif_backends/7, xal_st_xif_build_on/7, xal_st_xif_build/5, xal_st_which_in/2, xal_st_which_local/1, xal_st_which/1, xal_st_find_qemu/0, xal_st_xif_resolution/1, xal_st_xif_t9c_cross_unit/1, xal_st_xif_adt_bases/2, xal_st_r16_malformed/0, xal_st_r18_alias_chain_loop/4, xal_st_r18_alias_chain/2, xal_st_r16_xao_checks/2, xal_run_self_test_all/1]).
+-export([xal_parse_cli/2, xalj_hex_nibble/1, xalj_json_esc_char/1, xalj_cont_at_p/5, xalj_utf8_len/3, xalj_json_esc_loop/5, xal_json_esc_loop/4, xal_json_str/1, xal_json_bool/1, xal_print_build_json/1, xal_print_build_text/1, xal_st_name_escape/0, xal_st_hex_ok_p/1, xal_st_cache_checks_1/0, xal_st_cache_dir_checks/1, xal_st_refused_dir_check/1, xal_st_alias_expect_hit/7, xal_st_alias_expect_ok/6, xal_st_cli_alias_reject/8, xal_st_cache_alias_checks/1, xal_st_mk_entries/3, xal_st_cache_entry_checks/1, xal_st_moved_plan_check/1, xal_st_bad_comp_script/0, xal_st_unsigned_p/1, xal_st_compiler_output_check/1, xal_st_cache_checks/0, xal_st_a64_xao6_and_parse/0, xal_st_a64_link_and_relocs/0, xal_st_a64_veneer_and_guards/0, xal_st_a64_fwd_veneer_and_guards/0, xal_st_init_freeze_top_order/0, xal_st_check_btbl_elf/6, xal_st_btbl_short_clo_guards/1, xal_st_btbl_and_xao7/0, xal_st_reloc_slice_bias/0, xal_st_btbl_framing/0, xal_st_xao7_hostile_decode/0, xal_st_a64_tests/0, xal_st_xif_write_units/4, xal_st_xif_backends/7, xal_st_xif_build_on/7, xal_st_xif_build/5, xal_st_which_in/2, xal_st_which_local/1, xal_st_which/1, xal_st_find_qemu/0, xal_st_xif_resolution/1, xal_st_xif_t9c_cross_unit/1, xal_st_xif_adt_bases/2, xal_st_r16_malformed/0, xal_st_r18_alias_chain_loop/4, xal_st_r18_alias_chain/2, xal_st_r16_xao_checks/2, xal_run_self_test_all/1]).
 
 %% Options vec (16 slots):
 %% 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
@@ -2679,6 +2679,150 @@ xal_st_btbl_framing() ->
         end
     end.
 
+%% Build a synthetic Mach-O 64-bit object with `n` external symbols in reverse name order plus one trailing duplicate.
+% local
+% -spec xal_st_make_macho_syms(integer(), integer(), integer(), xal_strlist(), xal_strlist()) -> list().
+xal_st_make_macho_syms(K, N, StOff, NlistAcc, StrAcc) ->
+    case (K >= N) of
+        true ->
+            Dup = bytes_concat([bytes_u32(1), bytes_byte(15), bytes_byte(1), xal_bytes_of([0, 0]), xal_zeros(8)]),
+            Nlists = bytes_concat(lists:reverse(al_cons(Dup, NlistAcc))),
+            Strtab = bytes_concat(al_cons(bytes_byte(0), lists:reverse(StrAcc))),
+            al_vec([Nlists, Strtab]);
+        false ->
+            Nm = ("_s" ++ al_str(al_wrap((N - K)))),
+            Rec = bytes_concat([bytes_u32(StOff), bytes_byte(15), bytes_byte(1), xal_bytes_of([0, 0]), xal_zeros(8)]),
+            xal_st_make_macho_syms(
+                al_wrap((K + 1)),
+                N,
+                al_wrap((StOff + al_wrap((al_len(Nm) + 1)))),
+                al_cons(Rec, NlistAcc),
+                al_cons((Nm ++ bytes_byte(0)), StrAcc)
+            )
+    end.
+
+%% Verify XAO7 decode rejects hostile exports/relocs, Mach-O symtab sorts O(N log N) within strsize, and COFF rejects offset < 4.
+% !caps: !try
+% -spec xal_st_xao7_hostile_decode() -> any().
+xal_st_xao7_hostile_decode() ->
+    Base = xal_build_obj_full(
+        "o_h_",
+        nil,
+        nil,
+        xal_bytes_of([195, 195, 195, 195]),
+        nil,
+        nil,
+        "",
+        nil,
+        "",
+        nil,
+        xal_zeros(16),
+        nil,
+        nil,
+        nil,
+        nil,
+        nil,
+        nil
+    ),
+    BadExpTrunc = xal_encode_xao2(al_put(Base, 14, "abc")),
+    BadExpClo = xal_encode_xao2(al_put(Base, 14, bytes_concat([bytes_u32(1), "f", bytes_u32(8), bytes_u32(0), bytes_u32(0)]))),
+    BadExpCstr = xal_encode_xao2(al_put(Base, 14, bytes_concat([bytes_u32(1), "f", bytes_u32(0), bytes_u32(12), bytes_u32(0)]))),
+    BadRelLoc = xal_encode_xao2(al_put(Base, 11, (bytes_u32(0) ++ bytes_u32(2684354559)))),
+    BadRelExt = xal_encode_xao2(al_put(Base, 11, (bytes_u32(0) ++ bytes_u32(9)))),
+    BadCrelOff = xal_encode_xao2(al_put(Base, 12, (bytes_u32(12) ++ bytes_u32(2147483648)))),
+    Ms = xal_st_make_macho_syms(0, 512, 1, nil, nil),
+    Nlists = al_at(Ms, 0),
+    Strtab = al_at(Ms, 1),
+    Symoff = 56,
+    Stroff = al_wrap((Symoff + al_len(Nlists))),
+    Lc = bytes_concat(
+        [
+            bytes_u32(2),
+            bytes_u32(24),
+            bytes_u32(Symoff),
+            bytes_u32(513),
+            bytes_u32(Stroff),
+            bytes_u32(al_len(Strtab))
+        ]
+    ),
+    Mh = bytes_concat(
+        [
+            bytes_u32(4277009103),
+            bytes_u32(16777228),
+            bytes_u32(0),
+            bytes_u32(1),
+            bytes_u32(1),
+            bytes_u32(24),
+            bytes_u32(0),
+            bytes_u32(0)
+        ]
+    ),
+    Mobj = bytes_concat([Mh, Lc, Nlists, Strtab, "TRAILING_GARBAGE"]),
+    Msyms = xal_macho_ext_syms(Mobj),
+    Cstr = (bytes_u32(16) ++ "_ok_long_sym"),
+    CsymBad = bytes_concat([bytes_u32(0), bytes_u32(2), bytes_u32(0), xal_bytes_of([1, 0, 0, 0, 2, 0])]),
+    CsymOk = bytes_concat([bytes_u32(0), bytes_u32(4), bytes_u32(0), xal_bytes_of([1, 0, 0, 0, 2, 0])]),
+    Cobj = bytes_concat(
+        [
+            xal_bytes_of([100, 134, 1, 0]),
+            xal_zeros(4),
+            bytes_u32(20),
+            bytes_u32(2),
+            xal_zeros(4),
+            CsymBad,
+            CsymOk,
+            Cstr,
+            "JUNK"
+        ]
+    ),
+    Csyms = xal_coff_ext_syms_loop(Cobj, 20, 2, 56, 72, 0, nil),
+    case al_null(begin
+        {values, _O, E} = xal_decode_xao2_safe(BadExpTrunc),
+        E
+    end) of
+        true -> "Hostile truncated XAO7 exports accepted";
+        false -> case al_null(begin
+            {values, _O_1, E_1} = xal_decode_xao2_safe(BadExpClo),
+            E_1
+        end) of
+            true -> "Hostile OOB XAO7 export closure accepted";
+            false -> case al_null(begin
+                {values, _O_2, E_2} = xal_decode_xao2_safe(BadExpCstr),
+                E_2
+            end) of
+                true -> "Hostile OOB XAO7 export cstring accepted";
+                false -> case al_null(begin
+                    {values, _O_3, E_3} = xal_decode_xao2_safe(BadRelLoc),
+                    E_3
+                end) of
+                    true -> "Hostile OOB XAO7 local reloc target accepted";
+                    false -> case al_null(begin
+                        {values, _O_4, E_4} = xal_decode_xao2_safe(BadRelExt),
+                        E_4
+                    end) of
+                        true -> "Hostile OOB XAO7 ext reloc index accepted";
+                        false -> case al_null(begin
+                            {values, _O_5, E_5} = xal_decode_xao2_safe(BadCrelOff),
+                            E_5
+                        end) of
+                            true -> "Hostile OOB XAO7 crel patch site accepted";
+                            false -> case (not (xal_list_len(Msyms) =:= 512)) of
+                                true -> "Mach-O ext sym sort/dedup count mismatch";
+                                false -> case (not (al_car(Msyms) =:= "_s1")) of
+                                    true -> "Mach-O ext sym sort order mismatch";
+                                    false -> case (not (Csyms =:= ["_ok_long_sym"])) of
+                                        true -> "COFF ext-syms failed strtab boundary/header-offset check";
+                                        false -> nil
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Run all AArch64, init-freeze-top, and XAO7/BTBL linker self-test suites in sequence.
 % !caps: (!fs !exec !actors !try)
 xal_st_a64_tests() ->
@@ -2688,22 +2832,26 @@ xal_st_a64_tests() ->
             case xal_st_btbl_framing() of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    case xal_st_init_freeze_top_order() of
+                    case xal_st_xao7_hostile_decode() of
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            case xal_st_a64_xao6_and_parse() of
+                            case xal_st_init_freeze_top_order() of
                                 AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                 _ ->
-                                    case xal_st_a64_link_and_relocs() of
+                                    case xal_st_a64_xao6_and_parse() of
                                         AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                                         _ ->
-                                            case xal_st_a64_veneer_and_guards() of
+                                            case xal_st_a64_link_and_relocs() of
                                                 AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                                                 _ ->
-                                                    case xal_st_a64_fwd_veneer_and_guards() of
+                                                    case xal_st_a64_veneer_and_guards() of
                                                         AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                                         _ ->
-                                                            xal_st_btbl_and_xao7()
+                                                            case xal_st_a64_fwd_veneer_and_guards() of
+                                                                AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                _ ->
+                                                                    xal_st_btbl_and_xao7()
+                                                            end
                                                     end
                                             end
                                     end

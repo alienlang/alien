@@ -3869,7 +3869,8 @@ func xaAirRtStepExprSimd(hd any, form any, kstk any, st any) any {
 		alEqual(hd, "vmul") ||
 		alEqual(hd, "veq") ||
 		alEqual(hd, "vgt") ||
-		alEqual(hd, "vor")) {
+		alEqual(hd, "vor") ||
+		alEqual(hd, "vxor")) {
 		return xaAirRtEvalArgs(
 			alSym("vbin"),
 			func() any {
@@ -3879,6 +3880,8 @@ func xaAirRtStepExprSimd(hd any, form any, kstk any, st any) any {
 					return "v.mul"
 				} else if alEqual(hd, "vor") {
 					return "v.or"
+				} else if alEqual(hd, "vxor") {
+					return "v.xor"
 				} else if alEqual(hd, "vgt") {
 					return "v.cmpgt"
 				} else {

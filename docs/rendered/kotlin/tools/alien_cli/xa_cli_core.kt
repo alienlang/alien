@@ -2367,18 +2367,22 @@ fun xacTakeAppleVer(flag: String, rest: XacStrList, opts: XacOpts, key: String):
     }
 }
 
-// Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or leading-dash values.
+// Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or flag-injecting prefixes.
 fun xacTakeLinkArg(flag: String, rest: XacStrList, opts: XacOpts, key: String): XacResult<Any?> {
     if (rest == null) {
         return Pair(null, "missing value for " + flag)
     } else {
         val `val` = rest.first
+        val c0 = if (`val`.size > 0L) `val`[0] else -1L
         when {
             (`val`.size == 0L || xacHasBadPathCtrlP(`val`)) -> {
                 return Pair(null, "invalid " + flag + " value (empty or contains control characters)")
             }
-            `val`[0] == 45L -> {
+            c0 == 45L -> {
                 return Pair(null, "invalid " + flag + " value: " + `val` + " (leading '-' is forbidden)")
+            }
+            (flag == "--link-lib" && (c0 == 47L || c0 == 92L || c0 == 64L)) -> {
+                return Pair(null, "invalid --link-lib value: " + `val` + " (leading '/', '\\', or '@' is forbidden)")
             }
             else -> {
                 val prev = opts.getOrDefault(key, null)

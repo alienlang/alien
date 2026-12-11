@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 206 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1789,11 +1789,29 @@ function xaAirH2lEmitTrapBlk(bname, trapKind, src, st) {
   return xaAirH2lCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), trapKind]], src, null), __th_2);
 }
 
+/** True when every element in `[i, n)` of static vector datum `v` is an inline 61-bit fixnum (never BigInt/f64/heap). */
+function xaAirH2lAllFixVecP(v, i, n) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const e = al_vec_ref(v, i);
+    if ((numberp(e) &&
+      (f64p(e) === null) &&
+      (e >= -1152921504606846976n) &&
+      (e <= 1152921504606846975n))) {
+      return xaAirH2lAllFixVecP(v, al_wrap((i + 1n)), n);
+    } else {
+      return null;
+    }
+  }
+}
+
 /**
  * Fact / kind helpers for H->L
  * Map each module data label to its runtime kind string (`string`, `f64`, `vec`, `pair`, `bigint`); a string
- * payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, and an `f64`
- * payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`.
+ * payload of at most 32 bytes is also kept under "$s:<label>" for `xa-air-h2l-short-str-const`, an `f64`
+ * payload under "$f:<label>" for `xa-air-h2l-f64-const-raw`, and a plain subtag-104 `vec` literal's exact
+ * length under "$vl:<label>" (plus "$vf:<label>" = t when every element is a fixnum).
  */
 function xaAirH2lBuildDataKinds(data, acc) {
   if ((data === null)) {
@@ -1810,6 +1828,15 @@ function xaAirH2lBuildDataKinds(data, acc) {
             return xaSbPut(("$s:" + nth(0n, d)), nth(2n, d), acc1);
           } else if ((al_equal(k, "f64") && al_truthy(plP) && f64p(nth(2n, d)))) {
             return xaSbPut(("$f:" + nth(0n, d)), nth(2n, d), acc1);
+          } else if ((al_equal(k, "vec") && al_truthy(plP) && vecp(nth(2n, d)))) {
+            const v = nth(2n, d);
+            const vn = al_len(v);
+            const acc2 = xaSbPut(("$vl:" + nth(0n, d)), vn, acc1);
+            if (al_truthy(xaAirH2lAllFixVecP(v, 0n, vn))) {
+              return xaSbPut(("$vf:" + nth(0n, d)), true, acc2);
+            } else {
+              return acc2;
+            }
           } else if ((al_equal(k, "bigint") && al_truthy(plP) && numberp(nth(2n, d)) && (f64p(nth(2n, d)) === null))) {
             const nv = nth(2n, d);
             const u64 = al_mod(nv, 18446744073709551616n);

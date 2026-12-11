@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 42 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 44 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1282,6 +1282,8 @@ func xaX64R4MediaLeafIr(fname any) any {
 		return xaR4xResampleHIr()
 	} else if alEqual(fname, "rt_r4_resample_v16_hw") {
 		return xaR4xResampleV16Ir()
+	} else if alEqual(fname, "rt_w1x_eq_bytes_avx_val") {
+		return xaR4xEqBytesAvxValIr()
 	} else {
 		return xaX64R5MediaLeafIr(fname)
 	}
@@ -1304,7 +1306,7 @@ func xaCrcxVpclmul(acc any, l any, dst any, src1 any, src2 any, imm any) any {
 	return xaR4xVex(acc, 3, 0, l, src1, 68, dst, src2, imm)
 }
 
-// Emit 3-byte VEX `vpxor ymm_dst, ymm_src, [base + disp]` (`base` != rsp/rbp/r12/r13, `0 <= disp <= 127`).
+// Emit 3-byte VEX `vpxor ymm_dst, ymm_src, [base + disp]` (`base` != rsp/rbp/r12/r13, `-128 <= disp <= 127`).
 // local
 func xaCrcxVpxorYm(acc any, dst any, src any, base any, disp any) any {
 	rInv := func() any { if (dst >= 8) { return 0 }; return 128 }()
@@ -1314,8 +1316,107 @@ func xaCrcxVpxorYm(acc any, dst any, src any, base any, disp any) any {
 	if (disp == 0) {
 		return xaR4xRaw(acc, []any{196, b1, b2, 239, ((alMod(dst, 8) * 8) + alMod(base, 8))})
 	} else {
-		return xaR4xRaw(acc, []any{196, b1, b2, 239, (64 + (alMod(dst, 8) * 8) + alMod(base, 8)), disp})
+		return xaR4xRaw(
+			acc,
+			[]any{196, b1, b2, 239, (64 + (alMod(dst, 8) * 8) + alMod(base, 8)), alMod((disp + 256), 256)},
+		)
 	}
+}
+
+// Emit 3-byte VEX `vptest ymm_a, ymm_b` (`ZF=1` iff `(ymm_a & ymm_b) == 0`; `mmmmm=0F38(2), W=0, L=1, pp=66(1)`).
+// local
+func xaR4xVptestYy(acc any, a any, b any) any {
+	return xaR4xVex(acc, 2, 0, 1, 0, 23, a, b, -1)
+}
+
+// Emit `rt_w1x_eq_bytes_avx_val(rdi=a, rsi=b, rdx=n >= 64) -> rax=rt_val_t/7` (SysV x86-64 `x64-hw-leaf`).
+// Streams monotonically forward (head 32B, 32B-aligned 256B/iter memory-fused 8x `vpxor` + `vptest`, 32B tail loop,
+// final overlapping 32B tail last) using only `ymm1..ymm4` and caller-saved GPRs; `vzeroupper` on every exit.
+// local
+func xaR4xEqBytesAvxValIr() any {
+	a0 := xaAsm(
+		nil,
+		align16(),
+		label("rt_w1x_eq_bytes_avx_val"),
+		movRr(8, 7),
+		addRr(8, 2),
+		subRi(8, 32),
+		movRr(9, 6),
+		addRr(9, 2),
+		subRi(9, 32),
+		vmovdquYm(1, 7, 0),
+	)
+	a1 := xaAsm(
+		xaR4xVptestYy(xaCrcxVpxorYm(a0, 1, 1, 6, 0), 1, 1),
+		jcc("ne", 5),
+		movRr(1, 7),
+		andRi(1, 31),
+		movRi(10, 32),
+		subRr(10, 1),
+		addRr(7, 10),
+		addRr(6, 10),
+		subRr(2, 10),
+		cmpRi(2, 256),
+		jcc("b", 3),
+		addRi(7, 128),
+		addRi(6, 128),
+		align16(),
+		label(1),
+		vmovdquYm(1, 7, -128),
+	)
+	a2 := xaAsm(xaCrcxVpxorYm(a1, 1, 1, 6, -128), vmovdquYm(2, 7, -96))
+	a3 := xaAsm(xaCrcxVpxorYm(a2, 2, 2, 6, -96), vporYyy(1, 1, 2), vmovdquYm(2, 7, -64))
+	a4 := xaAsm(xaCrcxVpxorYm(a3, 2, 2, 6, -64), vmovdquYm(3, 7, -32))
+	a5 := xaAsm(xaCrcxVpxorYm(a4, 3, 3, 6, -32), vporYyy(2, 2, 3), vporYyy(1, 1, 2), vmovdquYm(2, 7, 0))
+	a6 := xaAsm(xaCrcxVpxorYm(a5, 2, 2, 6, 0), vmovdquYm(3, 7, 32))
+	a7 := xaAsm(xaCrcxVpxorYm(a6, 3, 3, 6, 32), vporYyy(2, 2, 3), vmovdquYm(3, 7, 64))
+	a8 := xaAsm(xaCrcxVpxorYm(a7, 3, 3, 6, 64), vmovdquYm(4, 7, 96))
+	a9 := xaAsm(
+		xaR4xVptestYy(
+			xaAsm(xaCrcxVpxorYm(a8, 4, 4, 6, 96), vporYyy(3, 3, 4), vporYyy(2, 2, 3), vporYyy(1, 1, 2)),
+			1,
+			1,
+		),
+		jcc("ne", 5),
+		addRi(7, 256),
+		addRi(6, 256),
+		subRi(2, 256),
+		cmpRi(2, 256),
+		jcc("ae", 1),
+		subRi(7, 128),
+		subRi(6, 128),
+		label(3),
+		cmpRi(2, 32),
+		jcc("b", 4),
+		vmovdquYm(1, 7, 0),
+	)
+	aa := xaAsm(
+		xaR4xVptestYy(xaCrcxVpxorYm(a9, 1, 1, 6, 0), 1, 1),
+		jcc("ne", 5),
+		addRi(7, 32),
+		addRi(6, 32),
+		subRi(2, 32),
+		jmp(3),
+		label(4),
+		testRr(2, 2),
+		jcc("e", 6),
+		vmovdquYm(1, 8, 0),
+	)
+	ab := xaAsm(
+		xaR4xVptestYy(xaCrcxVpxorYm(aa, 1, 1, 9, 0), 1, 1),
+		jcc("ne", 5),
+		label(6),
+		vzeroupper(),
+		movRrip(0, "rt_val_t"),
+		movGsi64(224, 0),
+		ret(),
+		label(5),
+		vzeroupper(),
+		movRi(0, 7),
+		movGsi64(224, 0),
+		ret(),
+	)
+	return reverse(ab)
 }
 
 // Load 128-bit `{lo64, hi64}` into legacy `xmm` via pure GPR moves + `punpcklqdq` (zero STLF; clobbers r9, tmp).

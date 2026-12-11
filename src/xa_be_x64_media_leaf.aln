@@ -443,6 +443,7 @@
     ((equal fname "rt_r4_macc_u8_hw") (xa-r4x-macc-u8-ir))
     ((equal fname "rt_r4_resample_h_hw") (xa-r4x-resample-h-ir))
     ((equal fname "rt_r4_resample_v16_hw") (xa-r4x-resample-v16-ir))
+    ((equal fname "rt_w1x_eq_bytes_avx_val") (xa-r4x-eq-bytes-avx-val-ir))
     (t (xa-x64-r5-media-leaf-ir fname))))
 
 ;;; ----------------------------------------------------------------------------
@@ -460,7 +461,7 @@
 (def- xa-crcx-vpclmul (acc l dst src1 src2 imm)
   (xa-r4x-vex acc 3 0 l src1 68 dst src2 imm))
 
-;; Emit 3-byte VEX `vpxor ymm_dst, ymm_src, [base + disp]` (`base` != rsp/rbp/r12/r13, `0 <= disp <= 127`).
+;; Emit 3-byte VEX `vpxor ymm_dst, ymm_src, [base + disp]` (`base` != rsp/rbp/r12/r13, `-128 <= disp <= 127`).
 (def- xa-crcx-vpxor-ym (acc dst src base disp)
   (let* ((r-inv (if (>= dst 8) 0 128))
          (b-inv (if (>= base 8) 0 32))
@@ -468,7 +469,57 @@
          (b2 (+ (* (- 15 src) 8) 5)))
     (if (= disp 0)
       (xa-r4x-raw acc (list 196 b1 b2 239 (+ (* (mod dst 8) 8) (mod base 8))))
-      (xa-r4x-raw acc (list 196 b1 b2 239 (+ 64 (* (mod dst 8) 8) (mod base 8)) disp)))))
+      (xa-r4x-raw acc (list 196 b1 b2 239 (+ 64 (* (mod dst 8) 8) (mod base 8)) (mod (+ disp 256) 256))))))
+
+;; Emit 3-byte VEX `vptest ymm_a, ymm_b` (`ZF=1` iff `(ymm_a & ymm_b) == 0`; `mmmmm=0F38(2), W=0, L=1, pp=66(1)`).
+(def- xa-r4x-vptest-yy (acc a b)
+  (xa-r4x-vex acc 2 0 1 0 23 a b -1))
+
+;; Emit `rt_w1x_eq_bytes_avx_val(rdi=a, rsi=b, rdx=n >= 64) -> rax=rt_val_t/7` (SysV x86-64 `x64-hw-leaf`).
+;; Streams monotonically forward (head 32B, 32B-aligned 256B/iter memory-fused 8x `vpxor` + `vptest`, 32B tail loop,
+;; final overlapping 32B tail last) using only `ymm1..ymm4` and caller-saved GPRs; `vzeroupper` on every exit.
+(def- xa-r4x-eq-bytes-avx-val-ir ()
+  (let* ((a0 (xa-asm nil
+               (align16)
+               (label "rt_w1x_eq_bytes_avx_val")
+               (mov-rr 8 7) (add-rr 8 2) (sub-ri 8 32)
+               (mov-rr 9 6) (add-rr 9 2) (sub-ri 9 32)
+               (vmovdqu-ym 1 7 0)))
+         (a1 (xa-asm (xa-r4x-vptest-yy (xa-crcx-vpxor-ym a0 1 1 6 0) 1 1)
+               (jcc "ne" 5)
+               (mov-rr 1 7) (and-ri 1 31) (mov-ri 10 32) (sub-rr 10 1)
+               (add-rr 7 10) (add-rr 6 10) (sub-rr 2 10)
+               (cmp-ri 2 256) (jcc "b" 3)
+               (add-ri 7 128) (add-ri 6 128)
+               (align16)
+               (label 1)
+               (vmovdqu-ym 1 7 -128)))
+         (a2 (xa-asm (xa-crcx-vpxor-ym a1 1 1 6 -128) (vmovdqu-ym 2 7 -96)))
+         (a3 (xa-asm (xa-crcx-vpxor-ym a2 2 2 6 -96) (vpor-yyy 1 1 2) (vmovdqu-ym 2 7 -64)))
+         (a4 (xa-asm (xa-crcx-vpxor-ym a3 2 2 6 -64) (vmovdqu-ym 3 7 -32)))
+         (a5 (xa-asm (xa-crcx-vpxor-ym a4 3 3 6 -32) (vpor-yyy 2 2 3) (vpor-yyy 1 1 2) (vmovdqu-ym 2 7 0)))
+         (a6 (xa-asm (xa-crcx-vpxor-ym a5 2 2 6 0) (vmovdqu-ym 3 7 32)))
+         (a7 (xa-asm (xa-crcx-vpxor-ym a6 3 3 6 32) (vpor-yyy 2 2 3) (vmovdqu-ym 3 7 64)))
+         (a8 (xa-asm (xa-crcx-vpxor-ym a7 3 3 6 64) (vmovdqu-ym 4 7 96)))
+         (a9 (xa-asm (xa-r4x-vptest-yy (xa-asm (xa-crcx-vpxor-ym a8 4 4 6 96)
+                                         (vpor-yyy 3 3 4) (vpor-yyy 2 2 3) (vpor-yyy 1 1 2)) 1 1)
+               (jcc "ne" 5)
+               (add-ri 7 256) (add-ri 6 256) (sub-ri 2 256) (cmp-ri 2 256) (jcc "ae" 1)
+               (sub-ri 7 128) (sub-ri 6 128)
+               (label 3)
+               (cmp-ri 2 32) (jcc "b" 4)
+               (vmovdqu-ym 1 7 0)))
+         (aa (xa-asm (xa-r4x-vptest-yy (xa-crcx-vpxor-ym a9 1 1 6 0) 1 1)
+               (jcc "ne" 5)
+               (add-ri 7 32) (add-ri 6 32) (sub-ri 2 32) (jmp 3)
+               (label 4)
+               (test-rr 2 2) (jcc "e" 6)
+               (vmovdqu-ym 1 8 0)))
+         (ab (xa-asm (xa-r4x-vptest-yy (xa-crcx-vpxor-ym aa 1 1 9 0) 1 1)
+               (jcc "ne" 5)
+               (label 6) (vzeroupper) (mov-rrip 0 "rt_val_t") (mov-gsi64 224 0) (ret)
+               (label 5) (vzeroupper) (mov-ri 0 7) (mov-gsi64 224 0) (ret))))
+    (reverse ab)))
 
 ;; Load 128-bit `{lo64, hi64}` into legacy `xmm` via pure GPR moves + `punpcklqdq` (zero STLF; clobbers r9, tmp).
 (def- xa-crcx-load-xmm-q (acc xmm tmp lo64 hi64)

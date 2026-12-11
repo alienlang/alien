@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 62 fns, 0 structs | 36 effectful]
+// [Alien pure view (rust) | 64 fns, 0 structs | 37 effectful]
 // effects: sys-exec=21
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2591,6 +2591,136 @@ pub fn xal_st_btbl_framing() -> Val {
     }
 }
 
+/// Build a synthetic Mach-O 64-bit object with `n` external symbols in reverse name order plus one trailing duplicate.
+// local
+fn xal_st_make_macho_syms(k: i64, n: i64, st_off: i64, nlist_acc: XalStrlist, str_acc: XalStrlist) -> Vec<Val> {
+    if (k >= n) {
+        let dup = bytes_concat(vec![bytes_u32(1), bytes_byte(15), bytes_byte(1), xal_bytes_of(vec![0, 0]), xal_zeros(8)]);
+        let nlists = bytes_concat(reverse(cons(dup, nlist_acc)));
+        let strtab = bytes_concat(cons(bytes_byte(0), reverse(str_acc)));
+        vec![nlists, strtab]
+    } else {
+        let nm = concat("_s", (al_wrap((n - k))).to_string());
+        let rec = bytes_concat(vec![bytes_u32(st_off), bytes_byte(15), bytes_byte(1), xal_bytes_of(vec![0, 0]), xal_zeros(8)]);
+        xal_st_make_macho_syms(al_wrap((k + 1)), n, al_wrap((st_off + al_wrap((nm.len() + 1)))), cons(rec, nlist_acc), cons(concat(nm, bytes_byte(0)), str_acc))
+    }
+}
+
+/// Verify XAO7 decode rejects hostile exports/relocs, Mach-O symtab sorts O(N log N) within strsize, and COFF rejects offset < 4.
+// !caps: !try
+pub fn xal_st_xao7_hostile_decode() -> Val {
+    let base = xal_build_obj_full(
+        "o_h_",
+        None,
+        None,
+        xal_bytes_of(vec![195, 195, 195, 195]),
+        None,
+        None,
+        "",
+        None,
+        "",
+        None,
+        xal_zeros(16),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None
+    );
+    let bad_exp_trunc = xal_encode_xao2(map_put(base, 14, "abc"));
+    let bad_exp_clo = xal_encode_xao2(map_put(base, 14, bytes_concat(vec![bytes_u32(1), "f", bytes_u32(8), bytes_u32(0), bytes_u32(0)])));
+    let bad_exp_cstr = xal_encode_xao2(map_put(base, 14, bytes_concat(vec![bytes_u32(1), "f", bytes_u32(0), bytes_u32(12), bytes_u32(0)])));
+    let bad_rel_loc = xal_encode_xao2(map_put(base, 11, concat(bytes_u32(0), bytes_u32(2684354559))));
+    let bad_rel_ext = xal_encode_xao2(map_put(base, 11, concat(bytes_u32(0), bytes_u32(9))));
+    let bad_crel_off = xal_encode_xao2(map_put(base, 12, concat(bytes_u32(12), bytes_u32(2147483648))));
+    let ms = xal_st_make_macho_syms(0, 512, 1, None, None);
+    let nlists = al_at(ms, 0);
+    let strtab = al_at(ms, 1);
+    let symoff = 56;
+    let stroff = al_wrap((symoff + nlists.len()));
+    let lc = bytes_concat(
+        vec![
+            bytes_u32(2),
+            bytes_u32(24),
+            bytes_u32(symoff),
+            bytes_u32(513),
+            bytes_u32(stroff),
+            bytes_u32(strtab.len())
+        ]
+    );
+    let mh = bytes_concat(
+        vec![
+            bytes_u32(4277009103),
+            bytes_u32(16777228),
+            bytes_u32(0),
+            bytes_u32(1),
+            bytes_u32(1),
+            bytes_u32(24),
+            bytes_u32(0),
+            bytes_u32(0)
+        ]
+    );
+    let mobj = bytes_concat(vec![mh, lc, nlists, strtab, "TRAILING_GARBAGE"]);
+    let msyms = xal_macho_ext_syms(mobj);
+    let cstr = concat(bytes_u32(16), "_ok_long_sym");
+    let csym_bad = bytes_concat(vec![bytes_u32(0), bytes_u32(2), bytes_u32(0), xal_bytes_of(vec![1, 0, 0, 0, 2, 0])]);
+    let csym_ok = bytes_concat(vec![bytes_u32(0), bytes_u32(4), bytes_u32(0), xal_bytes_of(vec![1, 0, 0, 0, 2, 0])]);
+    let cobj = bytes_concat(
+        vec![
+            xal_bytes_of(vec![100, 134, 1, 0]),
+            xal_zeros(4),
+            bytes_u32(20),
+            bytes_u32(2),
+            xal_zeros(4),
+            csym_bad,
+            csym_ok,
+            cstr,
+            "JUNK"
+        ]
+    );
+    let csyms = xal_coff_ext_syms_loop(cobj, 20, 2, 56, 72, 0, None);
+    if ({
+        let (_o, e) = xal_decode_xao2_safe(bad_exp_trunc);
+        e
+    }).is_none() {
+        "Hostile truncated XAO7 exports accepted"
+    } else if ({
+        let (_o, e) = xal_decode_xao2_safe(bad_exp_clo);
+        e
+    }).is_none() {
+        "Hostile OOB XAO7 export closure accepted"
+    } else if ({
+        let (_o, e) = xal_decode_xao2_safe(bad_exp_cstr);
+        e
+    }).is_none() {
+        "Hostile OOB XAO7 export cstring accepted"
+    } else if ({
+        let (_o, e) = xal_decode_xao2_safe(bad_rel_loc);
+        e
+    }).is_none() {
+        "Hostile OOB XAO7 local reloc target accepted"
+    } else if ({
+        let (_o, e) = xal_decode_xao2_safe(bad_rel_ext);
+        e
+    }).is_none() {
+        "Hostile OOB XAO7 ext reloc index accepted"
+    } else if ({
+        let (_o, e) = xal_decode_xao2_safe(bad_crel_off);
+        e
+    }).is_none() {
+        "Hostile OOB XAO7 crel patch site accepted"
+    } else if (!(xal_list_len(msyms) == 512)) {
+        "Mach-O ext sym sort/dedup count mismatch"
+    } else if (!(head(msyms) == "_s1")) {
+        "Mach-O ext sym sort order mismatch"
+    } else if (!(csyms == vec!["_ok_long_sym"])) {
+        "COFF ext-syms failed strtab boundary/header-offset check"
+    } else {
+        None
+    }
+}
+
 /// Run all AArch64, init-freeze-top, and XAO7/BTBL linker self-test suites in sequence.
 // !caps: (!fs !exec !actors !try)
 pub fn xal_st_a64_tests() -> Val {
@@ -2599,14 +2729,17 @@ pub fn xal_st_a64_tests() -> Val {
         || al_or(
             xal_st_btbl_framing(),
             || al_or(
-                xal_st_init_freeze_top_order(),
+                xal_st_xao7_hostile_decode(),
                 || al_or(
-                    xal_st_a64_xao6_and_parse(),
+                    xal_st_init_freeze_top_order(),
                     || al_or(
-                        xal_st_a64_link_and_relocs(),
+                        xal_st_a64_xao6_and_parse(),
                         || al_or(
-                            xal_st_a64_veneer_and_guards(),
-                            || al_or(xal_st_a64_fwd_veneer_and_guards(), || xal_st_btbl_and_xao7())
+                            xal_st_a64_link_and_relocs(),
+                            || al_or(
+                                xal_st_a64_veneer_and_guards(),
+                                || al_or(xal_st_a64_fwd_veneer_and_guards(), || xal_st_btbl_and_xao7())
+                            )
                         )
                     )
                 )

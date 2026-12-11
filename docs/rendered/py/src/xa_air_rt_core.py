@@ -5463,58 +5463,170 @@ def xa_air_rt_w1d_simd_extra_a():
             [[sym("a"), sym("ptr")], [sym("b"), sym("ptr")], [sym("n"), sym("i64")]],
             sym("->"),
             [sym("val")],
-            [sym("attrs"), sym("noguard")],
+            [sym("attrs"), sym("noguard"), sym("x64-hw-leaf")],
             [
                 sym("impl"),
                 [
                     sym("x86-64"),
                     [
                         sym("let"),
-                        [[sym("all"), sym("i64"), 4294967295]],
+                        [
+                            [sym("ae"), sym("ptr"), [sym("ptr+"), sym("a"), [sym("-"), sym("n"), 32]]],
+                            [sym("be"), sym("ptr"), [sym("ptr+"), sym("b"), [sym("-"), sym("n"), 32]]],
+                            [sym("z"), [sym("vec"), sym("i8"), 32], [sym("vzero"), [sym("vec"), sym("i8"), 32]]]
+                        ],
                         [
                             sym("if"),
                             [
                                 sym("!="),
                                 [
-                                    sym("and"),
+                                    sym("shl"),
                                     [
-                                        sym("vmask"),
+                                        sym("+"),
                                         [
-                                            sym("veq"),
-                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), [sym("-"), sym("n"), 64]],
-                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), [sym("-"), sym("n"), 64]]
-                                        ]
+                                            sym("vmask"),
+                                            [
+                                                sym("veq"),
+                                                [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), 0],
+                                                [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), 0]
+                                            ]
+                                        ],
+                                        1
                                     ],
-                                    [
-                                        sym("vmask"),
-                                        [
-                                            sym("veq"),
-                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), [sym("-"), sym("n"), 32]],
-                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), [sym("-"), sym("n"), 32]]
-                                        ]
-                                    ]
+                                    32
                                 ],
-                                sym("all")
+                                0
                             ],
                             [sym("progn"), [sym("vzeroupper")], [sym("ret"), [None]]]
                         ],
                         [
-                            sym("let"),
+                            sym("let*"),
                             [
-                                [sym("rem"), sym("i64"), [sym("-"), sym("n"), 1]],
-                                [sym("k"), sym("i64"), [sym("shr"), [sym("-"), sym("n"), 1], 7]]
+                                [sym("adv"), sym("i64"), [sym("-"), 32, [sym("and"), [sym("ptr->i64"), sym("a")], 31]]],
+                                [sym("rem"), sym("i64"), [sym("-"), sym("n"), sym("adv")]]
+                            ],
+                            [sym("set!"), sym("a"), [sym("ptr+"), sym("a"), sym("adv")]],
+                            [sym("set!"), sym("b"), [sym("ptr+"), sym("b"), sym("adv")]],
+                            [
+                                sym("if"),
+                                [sym(">="), sym("rem"), 256],
+                                [
+                                    sym("progn"),
+                                    [sym("set!"), sym("a"), [sym("ptr+"), sym("a"), 128]],
+                                    [sym("set!"), sym("b"), [sym("ptr+"), sym("b"), 128]],
+                                    [
+                                        sym("while"),
+                                        [sym(">="), sym("rem"), 256],
+                                        [
+                                            sym("let*"),
+                                            [
+                                                [
+                                                    sym("m0"),
+                                                    [sym("vec"), sym("i8"), 32],
+                                                    [
+                                                        sym("vor"),
+                                                        [
+                                                            sym("vxor"),
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), -128],
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), -128]
+                                                        ],
+                                                        [
+                                                            sym("vxor"),
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), -96],
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), -96]
+                                                        ]
+                                                    ]
+                                                ],
+                                                [
+                                                    sym("m1"),
+                                                    [sym("vec"), sym("i8"), 32],
+                                                    [
+                                                        sym("vor"),
+                                                        [
+                                                            sym("vxor"),
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), -64],
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), -64]
+                                                        ],
+                                                        [
+                                                            sym("vxor"),
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), -32],
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), -32]
+                                                        ]
+                                                    ]
+                                                ],
+                                                [sym("m01"), [sym("vec"), sym("i8"), 32], [sym("vor"), sym("m0"), sym("m1")]],
+                                                [
+                                                    sym("m2"),
+                                                    [sym("vec"), sym("i8"), 32],
+                                                    [
+                                                        sym("vor"),
+                                                        [
+                                                            sym("vxor"),
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), 0],
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), 0]
+                                                        ],
+                                                        [
+                                                            sym("vxor"),
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), 32],
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), 32]
+                                                        ]
+                                                    ]
+                                                ],
+                                                [
+                                                    sym("m3"),
+                                                    [sym("vec"), sym("i8"), 32],
+                                                    [
+                                                        sym("vor"),
+                                                        [
+                                                            sym("vxor"),
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), 64],
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), 64]
+                                                        ],
+                                                        [
+                                                            sym("vxor"),
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), 96],
+                                                            [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), 96]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ],
+                                            [
+                                                sym("if"),
+                                                [
+                                                    sym("!="),
+                                                    [
+                                                        sym("shl"),
+                                                        [
+                                                            sym("+"),
+                                                            [sym("vmask"), [sym("veq"), [sym("vor"), sym("m01"), [sym("vor"), sym("m2"), sym("m3")]], sym("z")]],
+                                                            1
+                                                        ],
+                                                        32
+                                                    ],
+                                                    0
+                                                ],
+                                                [sym("progn"), [sym("vzeroupper")], [sym("ret"), [None]]]
+                                            ]
+                                        ],
+                                        [sym("set!"), sym("a"), [sym("ptr+"), sym("a"), 256]],
+                                        [sym("set!"), sym("b"), [sym("ptr+"), sym("b"), 256]],
+                                        [sym("set!"), sym("rem"), [sym("-"), sym("rem"), 256]]
+                                    ],
+                                    [sym("set!"), sym("a"), [sym("ptr+"), sym("a"), -128]],
+                                    [sym("set!"), sym("b"), [sym("ptr+"), sym("b"), -128]]
+                                ]
                             ],
                             [
                                 sym("while"),
-                                [sym(">"), sym("k"), 0],
+                                [sym(">="), sym("rem"), 32],
                                 [
-                                    sym("let"),
+                                    sym("if"),
                                     [
+                                        sym("!="),
                                         [
-                                            sym("m0"),
-                                            sym("i64"),
+                                            sym("shl"),
                                             [
-                                                sym("and"),
+                                                sym("+"),
                                                 [
                                                     sym("vmask"),
                                                     [
@@ -5523,77 +5635,42 @@ def xa_air_rt_w1d_simd_extra_a():
                                                         [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), 0]
                                                     ]
                                                 ],
-                                                [
-                                                    sym("vmask"),
-                                                    [
-                                                        sym("veq"),
-                                                        [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), 32],
-                                                        [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), 32]
-                                                    ]
-                                                ]
-                                            ]
+                                                1
+                                            ],
+                                            32
                                         ],
-                                        [
-                                            sym("m1"),
-                                            sym("i64"),
-                                            [
-                                                sym("and"),
-                                                [
-                                                    sym("vmask"),
-                                                    [
-                                                        sym("veq"),
-                                                        [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), 64],
-                                                        [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), 64]
-                                                    ]
-                                                ],
-                                                [
-                                                    sym("vmask"),
-                                                    [
-                                                        sym("veq"),
-                                                        [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), 96],
-                                                        [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), 96]
-                                                    ]
-                                                ]
-                                            ]
-                                        ]
+                                        0
                                     ],
-                                    [
-                                        sym("if"),
-                                        [sym("!="), [sym("and"), sym("m0"), sym("m1")], sym("all")],
-                                        [sym("progn"), [sym("vzeroupper")], [sym("ret"), [None]]]
-                                    ]
+                                    [sym("progn"), [sym("vzeroupper")], [sym("ret"), [None]]]
                                 ],
-                                [sym("set!"), sym("a"), [sym("ptr+"), sym("a"), 128]],
-                                [sym("set!"), sym("b"), [sym("ptr+"), sym("b"), 128]],
-                                [sym("set!"), sym("k"), [sym("-"), sym("k"), 1]]
+                                [sym("set!"), sym("a"), [sym("ptr+"), sym("a"), 32]],
+                                [sym("set!"), sym("b"), [sym("ptr+"), sym("b"), 32]],
+                                [sym("set!"), sym("rem"), [sym("-"), sym("rem"), 32]]
                             ],
                             [
                                 sym("if"),
-                                [sym("!="), [sym("and"), sym("rem"), 64], 0],
+                                [sym(">"), sym("rem"), 0],
                                 [
                                     sym("if"),
                                     [
                                         sym("!="),
                                         [
-                                            sym("and"),
+                                            sym("shl"),
                                             [
-                                                sym("vmask"),
+                                                sym("+"),
                                                 [
-                                                    sym("veq"),
-                                                    [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), 0],
-                                                    [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), 0]
-                                                ]
+                                                    sym("vmask"),
+                                                    [
+                                                        sym("veq"),
+                                                        [sym("vload"), [sym("vec"), sym("i8"), 32], sym("ae"), 0],
+                                                        [sym("vload"), [sym("vec"), sym("i8"), 32], sym("be"), 0]
+                                                    ]
+                                                ],
+                                                1
                                             ],
-                                            [
-                                                sym("vmask"),
-                                                [
-                                                    sym("veq"),
-                                                    [sym("vload"), [sym("vec"), sym("i8"), 32], sym("a"), 32],
-                                                    [sym("vload"), [sym("vec"), sym("i8"), 32], sym("b"), 32]
-                                                ]
-                                            ]
+                                            32
                                         ],
-                                        sym("all")
+                                        0
                                     ],
                                     [sym("progn"), [sym("vzeroupper")], [sym("ret"), [None]]]
                                 ]
@@ -5603,7 +5680,47 @@ def xa_air_rt_w1d_simd_extra_a():
                         [sym("ret"), [sym("true")]]
                     ]
                 ],
-                [sym("portable"), [sym("ret"), [None]]]
+                [
+                    sym("portable"),
+                    [
+                        sym("tailcall"),
+                        "rt_w1d_eq_bytes_val",
+                        [sym("ptr->i64"), sym("pa")],
+                        sym("n"),
+                        [sym("ptr->i64"), sym("pb")],
+                        sym("n")
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1x_eq_bytes_avx",
+            [[sym("pa"), sym("i64")], [sym("pb"), sym("i64")], [sym("n"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard"), sym("noinline")],
+            [
+                sym("ret"),
+                [
+                    sym("select"),
+                    [
+                        sym("=="),
+                        [
+                            sym("val->i64"),
+                            [
+                                sym("call"),
+                                "rt_w1x_eq_bytes_avx_val",
+                                [sym("i64->ptr"), sym("pa")],
+                                [sym("i64->ptr"), sym("pb")],
+                                sym("n")
+                            ]
+                        ],
+                        7
+                    ],
+                    0,
+                    1
+                ]
             ]
         ],
         [

@@ -8,6 +8,7 @@ type AlPair struct {
 }
 
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
@@ -1292,8 +1293,9 @@ func tpStreamCount(m map[int64]string, id int64, dflt int64) int64 {
 }
 
 // Authenticate the peer's transport parameters (RFC 9000 Sections 7.3, 18.2) and fold its limits into fl,
-// or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10) and,
-// without Retry, neither side sends 0x10.
+// or nil on any violation: a client must not send server-only parameters (0x00, 0x02, 0x0d, 0x10),
+// 0x02 (stateless_reset_token) must be 16 bytes, 0x0d (preferred_address) must be 41 + cid_len (cid_len <= 20),
+// and without Retry neither side sends 0x10.
 func peerTpFlow(m map[int64]string, fl QFlow, client bool, dcid string, odcid string) *QFlow {
 	idle := tpGet(m, 1, 0)
 	udp := tpGet(m, 3, 65527)
@@ -1307,25 +1309,53 @@ func peerTpFlow(m map[int64]string, fl QFlow, client bool, dcid string, odcid st
 	mad := tpGet(m, 11, 25)
 	acl := tpGet(m, 14, 2)
 	migBad := (alHas(m, 12) && (!(alLen(m[12]) == 0)))
+	srtBad := (alHas(m, 2) && (!(alLen(m[2]) == 16)))
+	paBad := alAnd(
+		alHas(m, 13),
+		func() any {
+			return func() any {
+				pa := m[13]
+				return alOr(
+					(alLen(pa) < 41),
+					func() any {
+						return func() any {
+							cl := alAt(pa, 24)
+							return ((cl > 20) || (!(alLen(pa) == alWrap((41 + cl)))))
+						}()
+					},
+				)
+			}()
+		},
+	)
 	cidOk := (alHas(m, 15) && alEqual(m[15], dcid))
 	odcidOk := ((!alTruthy(client)) || (alHas(m, 0) && alEqual(m[0], odcid)))
 	roleOk := func() any { if alTruthy(client) { return (!(alHas(m, 16))) }; return (!(alHas(m, 0) || alHas(m, 2) || alHas(m, 13) || alHas(m, 16))) }()
 	bad := alOr(
 		migBad,
 		func() any {
-			return ((idle < 0) ||
-				(udp < 1200) ||
-				(md < 0) ||
-				(bl < 0) ||
-				(br < 0) ||
-				(uni < 0) ||
-				(mb < 0) ||
-				(mu < 0) ||
-				(ade < 0) ||
-				(ade > 20) ||
-				(mad < 0) ||
-				(mad >= 16384) ||
-				(acl < 2))
+			return alOr(
+				srtBad,
+				func() any {
+					return alOr(
+						paBad,
+						func() any {
+							return ((idle < 0) ||
+								(udp < 1200) ||
+								(md < 0) ||
+								(bl < 0) ||
+								(br < 0) ||
+								(uni < 0) ||
+								(mb < 0) ||
+								(mu < 0) ||
+								(ade < 0) ||
+								(ade > 20) ||
+								(mad < 0) ||
+								(mad >= 16384) ||
+								(acl < 2))
+						},
+					)
+				},
+			)
 		},
 	)
 	if (alTruthy(bad) || (!alTruthy(cidOk)) || (!alTruthy(odcidOk)) || (!alTruthy(roleOk))) {

@@ -3153,13 +3153,13 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   return ((!al_is_null(lst)) && ((al_nth(int64_t{2}, lst) & int64_t{61440}) == int64_t{40960}));
 }
 
-/// Run `dsymutil <dest> -o <dest>.dSYM.tmp.<ns>` while `staged-obj` still exists, refuse pre-existing
-/// `<dest>.dSYM` symlinks, atomically publish only on success, and clean up `dest` + partial bundle on failure.
+/// Run `dsymutil` into private `tmp-dir` while `staged-obj` exists, guard leading-`-` paths and symlinks, and publish atomically.
 // local
 // effects: (!io !fs !exec !try)
 [[nodiscard]] int64_t xac_finish_apple_dsym(XacOpts opts, std::string dsymutil, std::string dest, std::string staged_obj, std::string tmp_dir, bool emit_ok, bool will_run, bool tmp_link, std::string bname, std::string lerr, int64_t t0) {
   const auto dsym_out = al_cat(dest, ".dSYM");
-  const auto staged_dsym = al_cat(dsym_out, ".tmp.", al_str(al_sys_time_ns()));
+  const auto staged_dsym = xac_path_join(tmp_dir, "out.dSYM");
+  const auto dest_arg = al_if(((al_len(dest) > int64_t{0}) && (al_at_c<0>(dest) == int64_t{45})), [&]() { return al_cat("./", dest); }, [&]() { return dest; });
   if (xac_apple_symlink_p(dsym_out)) {
     (void)(xac_safe_unlink(staged_obj));
     (void)(xac_rm_temp_dir(tmp_dir));
@@ -3172,18 +3172,17 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       t0
     );
   } else {
-    const auto dex = al_sys_exec(al_list(dsymutil, dest, "-o", staged_dsym), "");
+    const auto dex = al_sys_exec(al_list(dsymutil, dest_arg, "-o", staged_dsym), "");
     const auto drc = al_nth(int64_t{0}, dex);
     const auto dout = al_nth(int64_t{1}, dex);
     const auto derr = al_nth(int64_t{2}, dex);
     (void)(xac_safe_unlink(staged_obj));
-    (void)(xac_rm_temp_dir(tmp_dir));
     if (!(drc == int64_t{0})) {
-      (void)(xac_rm_temp_dir(staged_dsym));
+      (void)(xac_rm_temp_dir(tmp_dir));
       (void)(xac_safe_unlink(dest));
       return xac_emit_build_fail(opts, dout, derr, drc, "dsymutil failed", t0);
     } else if (al_is_null(xac_try_stat(staged_dsym))) {
-      (void)(xac_rm_temp_dir(staged_dsym));
+      (void)(xac_rm_temp_dir(tmp_dir));
       (void)(xac_safe_unlink(dest));
       return xac_err_opts(
         opts,
@@ -3193,7 +3192,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         t0
       );
     } else if (xac_apple_symlink_p(dsym_out)) {
-      (void)(xac_rm_temp_dir(staged_dsym));
+      (void)(xac_rm_temp_dir(tmp_dir));
       (void)(xac_safe_unlink(dest));
       return xac_err_opts(
         opts,
@@ -3206,8 +3205,9 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       if (!al_is_null(xac_try_lstat(dsym_out))) {
         (void)(xac_rm_temp_dir(dsym_out));
       }
-      if (!(al_truthy(sys_rename(staged_dsym, dsym_out)))) {
-        (void)(xac_rm_temp_dir(staged_dsym));
+      const auto pub_ok = sys_rename(staged_dsym, dsym_out);
+      (void)(xac_rm_temp_dir(tmp_dir));
+      if (!al_truthy(pub_ok)) {
         (void)(xac_safe_unlink(dest));
         return xac_err_opts(
           opts,

@@ -5748,6 +5748,19 @@ function xaAirRtW1dSimdPart07() {
           [sym("if"), [sym("=="), sym("pa"), sym("pb")], [sym("ret"), 1n]],
           [
             sym("if"),
+            [
+              sym("and"),
+              [sym(">="), sym("n"), 64n],
+              [
+                sym("!="),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0n],
+                0n
+              ]
+            ],
+            [sym("tailcall"), "rt_w1x_eq_bytes_avx", sym("pa"), sym("pb"), sym("n")]
+          ],
+          [
+            sym("if"),
             [sym(">="), sym("n"), 16n],
             [
               sym("let"),

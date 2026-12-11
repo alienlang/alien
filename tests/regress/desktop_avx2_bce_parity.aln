@@ -1,0 +1,150 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression coverage for AVX2 byte-range equality (`rt_w1x_eq_bytes_avx_val`, exhaustive per-offset mismatch
+;; sweep across sizes 64..512), 32B-aligned 256B AVX2 `u8-vec-copy`/`u8-vec-fill` (scalar oracle over full spans
+;; with 0x00/0x80/0xff + overlap), `a`-first error diagnostic parity, static vector literal `$vl`/`$vf` immutability,
+;; `h.str.len`+`h.str.byte` relational BCE on multibyte UTF-8, `GC64K` raw-f64 struct read between affine `!u8-vec`
+;; writes, and single-pred AIR-L immutable-fixnum block-param folding.
+
+(struct RawPair (x f64) (y f64))
+
+;; 16-entry all-fixnum static vector literal (`$vl=16`, `$vf=t`).
+(def- fix-lut () -> (vec i64)
+  #(10 20 30 40 50 60 70 80 90 100 110 120 130 140 150 160))
+
+;; 256-entry all-fixnum static vector literal indexed directly by `(byte s i)` (`$vl=256`, `$vf=t`).
+(def- byte-lut256 () -> (vec i64)
+  #(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+    32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
+    64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95
+    96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127
+    128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159
+    160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191
+    192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223
+    224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255))
+
+;; Heterogeneous static vector literal (must NOT carry `$vf=t`).
+(def- mix-lut () -> (vec any)
+  #(1 "two" 3.5 nil t #(6)))
+
+;; BigInt static vector literal (must NOT carry `$vf=t`).
+(def- big-lut () -> (vec any)
+  #(999999999999999999999999999999 -999999999999999999999999999999 42))
+
+;; Assert condition or raise diagnostic error.
+(def- chk ((cond bool) (msg str)) -> i64
+  (if cond 0 (error (cat "FAIL: " msg))))
+
+;; Sum bytes of `s` via relational `h.str.len`+`h.str.byte` BCE and 256-entry static LUT.
+(def- sum-str-lut ((s str) (i i64) (acc i64)) -> i64
+  (if (or (fx< i 0) (fx>= i (len s)))
+    acc
+    (sum-str-lut s (fx+ i 1) (fx+ acc (vec-ref (byte-lut256) (byte s i))))))
+
+;; Verify every byte in `[0, n)` of `v` matches `inside` on `[off, off+sz)` and `guard` elsewhere.
+(def- check-span-oracle ((v u8-vec) (i i64) (n i64) (off i64) (sz i64) (inside i64) (guard i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((and (fx>= i off) (fx< i (fx+ off sz)))
+     (and (fx= (u8-vec-ref v i) inside) (check-span-oracle v (fx+ i 1) n off sz inside guard)))
+    (t (and (fx= (u8-vec-ref v i) guard) (check-span-oracle v (fx+ i 1) n off sz inside guard)))))
+
+;; Exhaustively flip every single byte position `pos` in `[0, sz)` and verify `u8-vec-eq-range` detects it.
+(def- sweep-eq-pos ((a u8-vec) (b !u8-vec) (aoff i64) (boff i64) (sz i64) (pos i64)) -> i64
+  (if (fx>= pos sz)
+    (chk (u8-vec-eq-range a aoff b boff sz) (cat "eq-end sz=" (str sz)))
+    (let* (((b1 !u8-vec) (u8-vec-set b (fx+ boff pos) 78))
+           (_0 (chk (not (u8-vec-eq-range a aoff b1 boff sz)) (cat "neq sz=" (str sz) " pos=" (str pos))))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ boff pos) 77)))
+      (sweep-eq-pos a b2 aoff boff sz (fx+ pos 1)))))
+
+;; Run exhaustive per-offset mismatch sweep over key AVX2 boundary lengths (`64..512`).
+(def- sweep-eq-sizes ((szs (list i64))) -> i64
+  (if (null szs)
+    0
+    (let* ((sz (car szs))
+           (aoff (fxand (fx* sz 3) 31))
+           (boff (fxand (fx+ sz 11) 31))
+           (a (u8-vec-make (fx+ sz 64) 77))
+           ((b !u8-vec) (u8-vec-make (fx+ sz 64) 77))
+           (_0 (chk (u8-vec-eq-range a aoff b boff sz) (cat "eq-init sz=" (str sz))))
+           (_1 (sweep-eq-pos a b aoff boff sz 0)))
+      (sweep-eq-sizes (cdr szs)))))
+
+;; Verify full-span `u8-vec-fill` and `u8-vec-copy` against scalar oracle with `0x00`, `0x80`, and `0xff`.
+(def- test-copy-fill-byte ((sz i64) (doff i64) (soff i64) (fill-b i64)) -> i64
+  (let* ((tot (fx+ sz 80))
+         ((dst0 !u8-vec) (u8-vec-make tot 11))
+         ((src0 !u8-vec) (u8-vec-make tot 22))
+         (src1 (u8-vec-fill src0 soff sz fill-b))
+         (_0 (chk (check-span-oracle src1 0 tot soff sz fill-b 22) (cat "fill-oracle sz=" (str sz))))
+         (dst1 (u8-vec-copy dst0 doff src1 soff sz))
+         (_1 (chk (check-span-oracle dst1 0 tot doff sz fill-b 11) (cat "copy-oracle sz=" (str sz))))
+         (_2 (chk (u8-vec-eq-range dst1 doff src1 soff sz) (cat "copy-eq sz=" (str sz)))))
+    0))
+
+;; Sweep copy/fill across boundary lengths with high-bit (`0x80`, `0xff`) and zero (`0x00`) bytes.
+(def- test-cf-sizes ((szs (list i64))) -> i64
+  (if (null szs)
+    0
+    (let* ((sz (car szs))
+           (doff (fx+ 1 (fxand sz 31)))
+           (soff (fx+ 1 (fxand (fx+ sz 13) 31)))
+           (_0 (test-copy-fill-byte sz doff soff 0))
+           (_1 (test-copy-fill-byte sz doff soff 128))
+           (_2 (test-copy-fill-byte sz doff soff 255)))
+      (test-cf-sizes (cdr szs)))))
+
+;; Affine `!u8-vec` loop reading a raw-f64 struct field (`rt_b_vec_ref` -> `rt_f64_box` GC under `GC64K`)
+;; between two `u8-vec-set-u32` stores (guards Sol #1: `rt_b_vec_ref` must not be whitelisted in `__pwf`).
+(def- gc-raw-f64-between-writes ((buf !u8-vec) (rp RawPair) (i i64) (acc f64)) -> !u8-vec
+  (if (fx>= i 1600)
+    buf
+    (let* (((b1 !u8-vec) (u8-vec-set-u32 buf 0 (fx+ i 1)))
+           (v (vec-ref rp 1))
+           ((b2 !u8-vec) (u8-vec-set-u32 b1 4 (fx+ i 2))))
+      (gc-raw-f64-between-writes b2 rp (fx+ i 1) (f64+ acc v)))))
+
+;; Erase static type to `any` so runtime error-order checks reach `rt_b_u8_vec_eq_range`.
+(def- as-any ((x any)) -> any x)
+
+;; Inlineable constant-folding helper testing single-pred immutable fixnum folding.
+(def- inl-const-fold ((k i64) (a i64) (b i64) (c i64)) -> i64
+  (if (fx= k 0) 0 (fx+ (fx+ a b) (fx+ c k))))
+
+;; Run exhaustive AVX2 equality/copy/fill, error-order, static-vec immutability, UTF-8 BCE, and GC64K checks.
+(def main () -> str !try
+  (let* ((_a (sweep-eq-sizes (list 0 1 31 32 63 64 65 95 96 127 128 129 255 256 257 320 512)))
+         (_b (test-cf-sizes (list 0 1 15 16 31 32 63 64 95 96 127 128 129 255 256 257 384 640)))
+         ((b0 !u8-vec) (u8-vec-make 600 0))
+         ((b1 !u8-vec) (u8-vec-fill b0 0 200 11))
+         ((b2 !u8-vec) (u8-vec-fill b1 200 200 22))
+         ((b3 !u8-vec) (u8-vec-copy b2 50 b2 0 250))
+         (_o0 (chk (and (fx= (u8-vec-ref b3 50) 11) (fx= (u8-vec-ref b3 249) 11)
+                        (fx= (u8-vec-ref b3 250) 22) (fx= (u8-vec-ref b3 299) 22)) "overlap-fwd"))
+         ((b4 !u8-vec) (u8-vec-fill b3 0 160 199))
+         ((b5 !u8-vec) (u8-vec-copy b4 160 b4 0 160))
+         (_o1 (chk (u8-vec-eq-range b5 0 b5 160 160) "disjoint-same-buf"))
+         ;; Exact a-first diagnostic parity when `a` has tag 5 wrong subtag and `b` has wrong tag (Sol #2 / Opus M3).
+         (ea (xa-try (lambda () (u8-vec-eq-range (as-any #(1)) 0 (u8-vec-make 1 0) 0 0))))
+         (eab (xa-try (lambda () (u8-vec-eq-range (as-any #(1)) 0 (as-any 0) 0 0))))
+         (_eo (chk (and (eq (vec-ref ea 0) 'err) (eq (vec-ref eab 0) 'err)
+                        (equal (vec-ref ea 1) (vec-ref eab 1))) "eq-range-err-order"))
+         ;; Static-vec literal immutability: `vec-set` copies on write and never mutates static `.data` (Opus H1).
+         (mut-v (vec-set (as-any (fix-lut)) 0 "x"))
+         (_d (chk (and (equal (vec-ref mut-v 0) "x") (fx= (vec-ref (fix-lut) 0) 10)
+                       (fx= (vec-ref (fix-lut) 15) 160)) "fix-lut-immut"))
+         (_e (chk (equal (vec-ref (mix-lut) 1) "two") "mix-lut-str"))
+         (_f (chk (equal (vec-ref (big-lut) 0) 999999999999999999999999999999) "big-lut"))
+         (_g (chk (eq (vec-ref (xa-try (lambda () (vec-ref (fix-lut) 16))) 0) 'err) "fix-lut-oob"))
+         ;; String relational BCE including multibyte UTF-8 last byte (Opus L7).
+         (_h (chk (fx= (sum-str-lut "" 0 0) 0) "str-empty"))
+         (_i (chk (fx= (sum-str-lut "ABC" 0 0) 198) "str-abc"))
+         (_j (chk (fx= (sum-str-lut "Keys: AlienPic" 0 0) 1275) "str-long"))
+         (u8s "héllo")
+         (_u8 (chk (and (fx= (len u8s) 6) (fx= (byte u8s 5) 111) (fx= (sum-str-lut u8s 0 0) 795)) "str-utf8"))
+         (_k (chk (eq (vec-ref (xa-try (lambda () (byte "AB" 2))) 0) 'err) "str-oob"))
+         ;; GC64K raw-f64 struct read between affine u8-vec-set-u32 writes (Sol #1).
+         ((gb !u8-vec) (gc-raw-f64-between-writes (u8-vec-make 16 0) (make-rawpair 1.5 2.25) 0 0.0))
+         (_gc (chk (and (fx= (u8-vec-u32-at gb 0) 1600) (fx= (u8-vec-u32-at gb 4) 1601)) "gc-raw-f64-u8w"))
+         (_l (chk (fx= (fx+ (inl-const-fold 0 10 20 30) (inl-const-fold 5 10 20 30)) 65) "inl-const-fold")))
+    "DESKTOP_AVX2_BCE_PARITY_OK"))
