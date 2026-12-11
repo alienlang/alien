@@ -3172,14 +3172,18 @@ private func xaBeWasmQNeedLoop(_ stk: Any?, _ mx: Any?) -> Any? {
         let rem = stk.1
         let mx1 = ((d + 1) > mx ? d + 1 : mx)
         if (pairp(qv) && qv.0 == "__xa_vec_lit") {
-            let n = xaListLen(qv.1)
-            if n >= 32 {
-                let mx2 = ((d + 2) > mx1 ? d + 2 : mx1)
-                return xaBeWasmQNeedLoop(xaBeWasmQNeedList(qv.1, d, rem), mx2)
+            if !(xaAirProperListP(qv.1) != nil) {
+                fatalError("Malformed vector literal: improper argument list")
             } else {
-                let need = (d + n) + 1
-                let mx2 = (need > mx1 ? need : mx1)
-                return xaBeWasmQNeedLoop(xaBeWasmQNeedVec(qv.1, d + 1, rem), mx2)
+                let n = xaListLen(qv.1)
+                if n >= 32 {
+                    let mx2 = ((d + 2) > mx1 ? d + 2 : mx1)
+                    return xaBeWasmQNeedLoop(xaBeWasmQNeedList(qv.1, d, rem), mx2)
+                } else {
+                    let need = (d + n) + 1
+                    let mx2 = (need > mx1 ? need : mx1)
+                    return xaBeWasmQNeedLoop(xaBeWasmQNeedVec(qv.1, d + 1, rem), mx2)
+                }
             }
         } else if (pairp(qv) && qv.0 == "__xa_map_lit") {
             return xaBeWasmQNeedLoop(((d + 1, qv.1), rem), mx1)

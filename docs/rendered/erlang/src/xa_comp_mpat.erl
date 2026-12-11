@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 170 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mpat_hn/1, xa_mpat_rec_p/1, xa_mpat_ty_p/1, xa_mpat_many/1, xa_mpat_mark/2, xa_mpat_rec_items/2, xa_mpat_bad_field/1, xa_mpat_tnil_p/1, xa_mpat_tnil_err/3, xa_mpat_parse_dflt/2, xa_mpat_parse_field/1, xa_mpat_parse_fields/3, xa_mpat_parse_rec/1, xa_mpat_parse_ty/1, xa_mpat_field_subs/2, xa_mpat_has_dflt_p/1, xa_mpat_kids/1, xa_mpat_push_kids/3, xa_mpat_validate_loop/2, xa_mpat_chk_var_binders/2, xa_mpat_has_loop/2, xa_mpat_rich_p/1, xa_mpat_has_rec_p/1, xa_mpat_view_eval/3, xa_mpat_view_list/4, xa_mpat_view_cont/3, xa_mpat_view_scls/3, xa_mpat_binders/3, xa_mpat_field_item/2, xa_mpat_field_items/3, xa_mpat_decompose/1, xa_mpat_recompose/2, xa_mpat_cross_one/3, xa_mpat_cross/3, xa_mpat_recompose_all/3, xa_mpat_alts_eval/2, xa_mpat_alts_cont/2, xa_mpat_untestable/1, xa_mpat_fix_test/1, xa_mpat_tt_prim/2, xa_mpat_wilds/2, xa_mpat_tt_variants/5, xa_mpat_tt_nominal/4, xa_mpat_tt_name/4, xa_mpat_refine_form_p/1, xa_mpat_tt_rec_start/5, xa_mpat_tt_rec_next/4, xa_mpat_tt_rec_done/1, xa_mpat_count_expr/2, xa_mpat_tt_eval/5, xa_mpat_tt_cont/4, xa_mpat_type_test/4, xa_mpat_wild_p/1, xa_mpat_fsdx/4, xa_mpat_pc_slots/9, xa_mpat_vref_reads/4, xa_mpat_var_sds/7, xa_mpat_rev_items/2, xa_mpat_pc_nominal/8, xa_mpat_nom_in_stbl_p/2, xa_mpat_rawt_nonnil_loop/3, xa_mpat_rawt_nonnil_p/2, xa_mpat_rejects_nil_p/3, xa_mpat_srt_fields_loop/2, xa_mpat_srt_rec/1, xa_mpat_field_hkind/4, xa_mpat_pc_fields/10, xa_mpat_pc_record/8, xa_mpat_pc_field/6, xa_mpat_pc_pat/6, xa_mpat_pc_loop/6, xa_mpat_pc_dflts/5, xa_mpat_probe/4, xa_mpat_fold/3, xa_mpat_out_of/2, xa_mpat_outs_for/4, xa_mpat_succ/2, xa_mpat_fail/1, xa_mpat_alt_codes/7, xa_mpat_gensyms/3, xa_mpat_chain_alts/4, xa_mpat_msrc/3, xa_mpat_member_equal_p/2, xa_mpat_site_binds/5, xa_mpat_pk_slots/4, xa_mpat_syms_in/2, xa_mpat_needed_binds/3, xa_mpat_let_star_/2, xa_mpat_simple_arm/8, xa_mpat_trivial_fail_p/1, xa_mpat_count_tests/2, xa_mpat_small_expr_loop/3, xa_mpat_small_expr_p/2, xa_mpat_direct_rec_arm/6, xa_mpat_mv_wrap/9, xa_mpat_rich_arm/7, xa_mpat_mv_arm/9, xa_mpat_irref_p/3, xa_mpat_all_irref_p/3, xa_mpat_sum_atom/1, xa_mpat_sum_nominal/4, xa_mpat_sum_eval/4, xa_mpat_sum_cont/4, xa_mpat_summary/3, xa_mpat_sum_data/1, xa_mpat_sum_data_loop/2, xa_mpat_sum_datas/2, xa_mpat_data_scls/4, xa_mpat_missing_vars/5, xa_mpat_vnames/2, xa_mpat_adt_info/5, xa_mpat_syn_p/1, xa_mpat_top_data/2, xa_mpat_top_alts/3, xa_mpat_scan_scls/6, xa_mpat_scan_alts/7, xa_mpat_match_kind/2, xa_mpat_desyn_clauses/2, xa_mpat_rich_loop/9, xa_mpat_priors/4, xa_mpat_typed_arm/11, xa_mpat_typed_loop/11, xa_mpat_count_rec_fields/5, xa_mpat_run_key_stats/5, xa_mpat_select_hoist/5, xa_mpat_alloc_fcache/6, xa_mpat_chunk_arms/7, xa_mpat_flush_run/4, xa_mpat_compile_rec_run/8, xa_mpat_compile_chunks/8, xa_mpat_summaries/4, xa_mpat_mexh_arms/5, xa_mpat_syn_split/1, xa_mpat_expand_match/5, xa_mpat_validate_all/2, xa_mpat_bform_name_p/1, xa_mpat_var_ok_p/1, xa_mpat_bnd_ok_p/1, xa_mpat_bnds_ok_p/1, xa_mpat_some_bnds/2, xa_mpat_bnd_as/2, xa_mpat_some_binds/3, xa_mpat_some_chain/5, xa_mpat_if_some/5, xa_mpat_binding_form/3, xa_mpat_pslots_p/1, xa_mpat_push_items/2, xa_mpat_pslot_item/3, xa_mpat_pslots_loop/3, xa_mpat_pslots/1, xa_mpat_pslots_full/1, xa_mpat_pfill_item/3, xa_mpat_pfill_items/4, xa_mpat_pfill_eval/4, xa_mpat_pfill_cont/4, xa_mpat_pfill/2, xa_mpat_pfill_full/2, xa_mpat_dflt_exprs/1, xa_mpat_dflt_exprs_loop/2, xa_mpat_slot_vals/2, xa_mpat_ref_mark_slots/3, xa_mpat_names_refined_p/2, xa_mpat_ref_mark_eval/3, xa_mpat_ref_mark_cont/3, xa_mpat_ref_unsentinel/1, xa_mpat_ref_mark_cls/3, xa_mpat_ref_mark/2, xa_mpat_alias_defs/3, xa_mpat_ref_closure/3, xa_mpat_ref_closure_step/3]).
+-export([xa_mpat_hn/1, xa_mpat_rec_p/1, xa_mpat_ty_p/1, xa_mpat_many/1, xa_mpat_mark/2, xa_mpat_rec_items/2, xa_mpat_bad_field/1, xa_mpat_tnil_p/1, xa_mpat_tnil_err/3, xa_mpat_parse_dflt/2, xa_mpat_parse_field/1, xa_mpat_parse_fields/3, xa_mpat_parse_rec/1, xa_mpat_parse_ty/1, xa_mpat_field_subs/2, xa_mpat_has_dflt_p/1, xa_mpat_kids/1, xa_mpat_push_kids/3, xa_mpat_validate_loop/2, xa_mpat_chk_var_binders/2, xa_mpat_has_loop/2, xa_mpat_rich_p/1, xa_mpat_has_rec_p/1, xa_mpat_view_eval/3, xa_mpat_view_list/4, xa_mpat_view_cont/3, xa_mpat_view_scls/3, xa_mpat_binders/3, xa_mpat_field_item/2, xa_mpat_field_items/3, xa_mpat_decompose/1, xa_mpat_recompose/2, xa_mpat_cross_one/3, xa_mpat_cross/3, xa_mpat_recompose_all/3, xa_mpat_alts_eval/2, xa_mpat_alts_cont/2, xa_mpat_untestable/1, xa_mpat_fix_test/1, xa_mpat_tt_prim/2, xa_mpat_wilds/2, xa_mpat_tt_variants/5, xa_mpat_tt_nominal/4, xa_mpat_tt_name/4, xa_mpat_refine_form_p/1, xa_mpat_tt_rec_start/5, xa_mpat_tt_rec_next/4, xa_mpat_tt_rec_done/1, xa_mpat_count_expr/2, xa_mpat_tt_eval/5, xa_mpat_tt_cont/4, xa_mpat_type_test/4, xa_mpat_wild_p/1, xa_mpat_fsdx/5, xa_mpat_pc_slots/9, xa_mpat_vref_reads/4, xa_mpat_var_sds/7, xa_mpat_rev_items/2, xa_mpat_pc_nominal/8, xa_mpat_nom_in_stbl_p/2, xa_mpat_rawt_nonnil_loop/3, xa_mpat_rawt_nonnil_p/2, xa_mpat_rejects_nil_p/3, xa_mpat_srt_fields_loop/2, xa_mpat_srt_rec/1, xa_mpat_field_hkind/4, xa_mpat_pc_fields/11, xa_mpat_pc_record/8, xa_mpat_pc_field/6, xa_mpat_pc_pat/6, xa_mpat_pc_loop/6, xa_mpat_pc_dflts/5, xa_mpat_probe/4, xa_mpat_fold/3, xa_mpat_out_of/2, xa_mpat_outs_for/4, xa_mpat_succ/2, xa_mpat_fail/1, xa_mpat_alt_codes/7, xa_mpat_gensyms/3, xa_mpat_chain_alts/4, xa_mpat_msrc/3, xa_mpat_member_equal_p/2, xa_mpat_site_binds/5, xa_mpat_pk_slots/4, xa_mpat_syms_in/2, xa_mpat_needed_binds/3, xa_mpat_let_star_/2, xa_mpat_simple_arm/8, xa_mpat_trivial_fail_p/1, xa_mpat_count_tests/2, xa_mpat_small_expr_loop/3, xa_mpat_small_expr_p/2, xa_mpat_direct_rec_arm/6, xa_mpat_mv_wrap/9, xa_mpat_rich_arm/7, xa_mpat_mv_arm/9, xa_mpat_irref_p/3, xa_mpat_all_irref_p/3, xa_mpat_sum_atom/1, xa_mpat_sum_nominal/4, xa_mpat_sum_eval/4, xa_mpat_sum_cont/4, xa_mpat_summary/3, xa_mpat_sum_data/1, xa_mpat_sum_data_loop/2, xa_mpat_sum_datas/2, xa_mpat_data_scls/4, xa_mpat_missing_vars/5, xa_mpat_vnames/2, xa_mpat_adt_info/5, xa_mpat_syn_p/1, xa_mpat_top_data/2, xa_mpat_top_alts/3, xa_mpat_scan_scls/6, xa_mpat_scan_alts/7, xa_mpat_match_kind/2, xa_mpat_desyn_clauses/2, xa_mpat_rich_loop/9, xa_mpat_priors/4, xa_mpat_typed_arm/11, xa_mpat_typed_loop/11, xa_mpat_count_rec_fields/5, xa_mpat_run_key_stats/5, xa_mpat_select_hoist/5, xa_mpat_alloc_fcache/6, xa_mpat_chunk_arms/7, xa_mpat_flush_run/4, xa_mpat_compile_rec_run/8, xa_mpat_compile_chunks/8, xa_mpat_summaries/4, xa_mpat_mexh_arms/5, xa_mpat_syn_split/1, xa_mpat_expand_match/5, xa_mpat_validate_all/2, xa_mpat_bform_name_p/1, xa_mpat_var_ok_p/1, xa_mpat_bnd_ok_p/1, xa_mpat_bnds_ok_p/1, xa_mpat_some_bnds/2, xa_mpat_bnd_as/2, xa_mpat_some_binds/3, xa_mpat_some_chain/5, xa_mpat_if_some/5, xa_mpat_binding_form/3, xa_mpat_pslots_p/1, xa_mpat_push_items/2, xa_mpat_pslot_item/3, xa_mpat_pslots_loop/3, xa_mpat_pslots/1, xa_mpat_pslots_full/1, xa_mpat_pfill_item/3, xa_mpat_pfill_items/4, xa_mpat_pfill_eval/4, xa_mpat_pfill_cont/4, xa_mpat_pfill/2, xa_mpat_pfill_full/2, xa_mpat_dflt_exprs/1, xa_mpat_dflt_exprs_loop/2, xa_mpat_slot_vals/2, xa_mpat_ref_mark_slots/3, xa_mpat_names_refined_p/2, xa_mpat_ref_mark_eval/3, xa_mpat_ref_mark_cont/3, xa_mpat_ref_unsentinel/1, xa_mpat_ref_mark_cls/3, xa_mpat_ref_mark/2, xa_mpat_alias_defs/3, xa_mpat_ref_closure/3, xa_mpat_ref_closure_step/3]).
 
 %% Lowercased head name of a compound pattern, or "" for an atom or a non-symbol head.
 xa_mpat_hn(P) ->
@@ -871,9 +871,9 @@ xa_mpat_type_test(Rt, V, Stbl, Gid) ->
 xa_mpat_wild_p(P) ->
     (is_atom(P) andalso (not (P =:= nil orelse P =:= [])) andalso (al_str(P) =:= "_")).
 
-%% Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`.
-xa_mpat_fsdx(Msdx, Kstr, Mode, Pri) ->
-    xa_mpat_mark(nil, ['__xa_mfld', Msdx, al_sym(Kstr), Mode, Pri]).
+%% Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
+xa_mpat_fsdx(Msdx, Kstr, Mode, Pri, Rsum) ->
+    xa_mpat_mark(nil, ['__xa_mfld', Msdx, al_sym(Kstr), Mode, Pri, Rsum]).
 
 %% Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
 %% `rd` builds the runtime read of slot `i` and `sd` its descriptor. Returns `(stk steps gid)`.
@@ -1267,7 +1267,7 @@ xa_mpat_field_hkind(F, Closed, Top, Ctx) ->
     end.
 
 %% Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-xa_mpat_pc_fields(Fs, M, Msdx, Top, Closed, Ctx, Items, Hks, Nreq, Gid) ->
+xa_mpat_pc_fields(Fs, M, Msdx, Top, Closed, Rsum, Ctx, Items, Hks, Nreq, Gid) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> [lists:reverse(Items), Hks, Nreq, Gid];
         false ->
@@ -1317,8 +1317,9 @@ xa_mpat_pc_fields(Fs, M, Msdx, Top, Closed, Ctx, Items, Hks, Nreq, Gid) ->
                 Msdx,
                 Top,
                 Closed,
+                Rsum,
                 Ctx,
-                al_cons([1, F, M, Msdx, Rk, H, Top, Cached, Hkd, DeferP], Items),
+                al_cons([1, F, M, Msdx, Rk, H, Top, Cached, Hkd, DeferP, Rsum], Items),
                 Hks1,
                 Nreq1,
                 al_cdr(G2)
@@ -1330,6 +1331,7 @@ xa_mpat_pc_fields(Fs, M, Msdx, Top, Closed, Ctx, Items, Hks, Nreq, Gid) ->
 xa_mpat_pc_record(P, V, Sdx, Top, Rem, Steps, Gid, Ctx) ->
     Pr = xa_mpat_parse_rec(P),
     Closed = (not al_truthy(al_nth(1, Pr))),
+    Rsum = xa_mpat_summary(P, al_nth(2, Ctx), al_nth(3, Ctx)),
     Sm = case al_truthy(Top) of
         true -> al_nth(6, Ctx);
         false -> nil
@@ -1341,7 +1343,7 @@ xa_mpat_pc_record(P, V, Sdx, Top, Rem, Steps, Gid, Ctx) ->
             false -> al_cons([true, ['__xa_b_mapp', V]], Steps)
         end
     end,
-    Fr = xa_mpat_pc_fields(al_nth(0, Pr), V, Sdx, Top, Closed, Ctx, nil, nil, 0, Gid),
+    Fr = xa_mpat_pc_fields(al_nth(0, Pr), V, Sdx, Top, Closed, Rsum, Ctx, nil, nil, 0, Gid),
     Tail = case al_truthy(Closed) of
         true -> al_cons([2, V, al_nth(2, Fr), lists:reverse(al_nth(1, Fr))], Rem);
         false -> Rem
@@ -1363,6 +1365,7 @@ xa_mpat_pc_field(It, Rem, Steps, Dflts, Gid, Ctx) ->
     Cached = al_nth(7, It),
     Hkd = al_nth(8, It),
     DeferP = al_nth(9, It),
+    Rsum = al_nth(10, It),
     Kstr = al_car(F),
     Mode = al_nth(1, F),
     Qk = [quote, al_sym(Kstr)],
@@ -1376,13 +1379,14 @@ xa_mpat_pc_field(It, Rem, Steps, Dflts, Gid, Ctx) ->
                     Rk,
                     Hk,
                     al_nth(3, F),
-                    xa_mpat_fsdx(Msdx, Kstr, dflt, Pri),
+                    xa_mpat_fsdx(Msdx, Kstr, dflt, Pri, Rsum),
                     Msdx,
                     Kstr,
                     Pri,
                     M,
                     Qk,
-                    Hkd
+                    Hkd,
+                    Rsum
                 ], Dflts),
                 Gid
             ];
@@ -1404,7 +1408,7 @@ xa_mpat_pc_field(It, Rem, Steps, Dflts, Gid, Ctx) ->
             end,
             case (Mode =:= "req") of
                 true -> [
-                    al_cons([0, al_nth(2, F), Rk, xa_mpat_fsdx(Msdx, Kstr, req, Pri), nil], Rem),
+                    al_cons([0, al_nth(2, F), Rk, xa_mpat_fsdx(Msdx, Kstr, req, Pri, Rsum), nil], Rem),
                     case (Pres =:= nil orelse Pres =:= []) of
                         true -> S2;
                         false -> al_cons([true, Pres], S2)
@@ -1413,7 +1417,7 @@ xa_mpat_pc_field(It, Rem, Steps, Dflts, Gid, Ctx) ->
                     Gid
                 ];
                 false -> case (Mode =:= "opt") of
-                    true -> [al_cons([0, al_nth(2, F), Rk, xa_mpat_fsdx(Msdx, Kstr, opt, Pri), nil], Rem), S2, Dflts, Gid];
+                    true -> [al_cons([0, al_nth(2, F), Rk, xa_mpat_fsdx(Msdx, Kstr, opt, Pri, Rsum), nil], Rem), S2, Dflts, Gid];
                     false -> [
                         Rem,
                         S2,
@@ -1422,13 +1426,14 @@ xa_mpat_pc_field(It, Rem, Steps, Dflts, Gid, Ctx) ->
                             Rk,
                             Pres,
                             al_nth(3, F),
-                            xa_mpat_fsdx(Msdx, Kstr, dflt, Pri),
+                            xa_mpat_fsdx(Msdx, Kstr, dflt, Pri, Rsum),
                             Msdx,
                             Kstr,
                             Pri,
                             nil,
                             nil,
-                            nil
+                            nil,
+                            Rsum
                         ], Dflts),
                         Gid
                     ]
@@ -1591,7 +1596,10 @@ xa_mpat_pc_dflts(Ds, Binds, Outs, Gid, Stbl) ->
                 false -> Pres0
             end,
             Rw = xa_mac_rw_eval(al_nth(3, D), nil, Stbl, Gid),
-            Wrapped = xa_mpat_mark(al_car(Rw), ['__xa_mdflt', al_nth(5, D), al_sym(al_nth(6, D)), al_nth(7, D)]),
+            Wrapped = xa_mpat_mark(
+                al_car(Rw),
+                ['__xa_mdflt', al_nth(5, D), al_sym(al_nth(6, D)), al_nth(7, D), al_nth(11, D)]
+            ),
             Gp = xa_mac_gensym(al_cdr(Rw)),
             Tmp = al_car(Gp),
             xa_mpat_pc_dflts(

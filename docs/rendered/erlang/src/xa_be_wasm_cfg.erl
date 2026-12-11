@@ -3612,21 +3612,25 @@ xa_be_wasm_q_need_loop(Stk, Mx) ->
                 false -> Mx
             end,
             case ((is_list(Qv) andalso Qv =/= []) andalso (al_car(Qv) =:= '__xa_vec_lit')) of
-                true -> N = xa_list_len(al_cdr(Qv)),
-                case (N >= 32) of
-                    true ->
-                        Mx2 = case (al_wrap((D + 2)) > Mx1) of
-                            true -> al_wrap((D + 2));
-                            false -> Mx1
-                        end,
-                        xa_be_wasm_q_need_loop(xa_be_wasm_q_need_list(al_cdr(Qv), D, Rem), Mx2);
+                true -> case (not al_truthy(xa_air_proper_list_p(al_cdr(Qv)))) of
+                    true -> error("Malformed vector literal: improper argument list");
                     false ->
-                        Need = al_wrap((al_wrap((D + N)) + 1)),
-                        Mx2_1 = case (Need > Mx1) of
-                            true -> Need;
-                            false -> Mx1
-                        end,
-                        xa_be_wasm_q_need_loop(xa_be_wasm_q_need_vec(al_cdr(Qv), al_wrap((D + 1)), Rem), Mx2_1)
+                        N = xa_list_len(al_cdr(Qv)),
+                        case (N >= 32) of
+                            true ->
+                                Mx2 = case (al_wrap((D + 2)) > Mx1) of
+                                    true -> al_wrap((D + 2));
+                                    false -> Mx1
+                                end,
+                                xa_be_wasm_q_need_loop(xa_be_wasm_q_need_list(al_cdr(Qv), D, Rem), Mx2);
+                            false ->
+                                Need = al_wrap((al_wrap((D + N)) + 1)),
+                                Mx2_1 = case (Need > Mx1) of
+                                    true -> Need;
+                                    false -> Mx1
+                                end,
+                                xa_be_wasm_q_need_loop(xa_be_wasm_q_need_vec(al_cdr(Qv), al_wrap((D + 1)), Rem), Mx2_1)
+                        end
                 end;
                 false -> case ((is_list(Qv) andalso Qv =/= []) andalso (al_car(Qv) =:= '__xa_map_lit')) of
                     true -> xa_be_wasm_q_need_loop(al_cons(al_cons(al_wrap((D + 1)), al_cdr(Qv)), Rem), Mx1);

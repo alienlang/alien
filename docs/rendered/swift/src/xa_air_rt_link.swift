@@ -740,7 +740,7 @@ private func xaAirRtBcloTableB(_ m1: Any?) -> Any? {
         ],
         __th_2
     )
-    return xaAirRtBcloAddSpecs(
+    let __th_4 = xaAirRtBcloAddSpecs(
         [
             ["bytes_u16_at", 2],
             ["bytes_u56_at", 2],
@@ -811,6 +811,7 @@ private func xaAirRtBcloTableB(_ m1: Any?) -> Any? {
         ],
         __th_3
     )
+    return xaAirRtBcloAddSpecs(xaWordU64BcloSpecs(), __th_4)
 }
 
 /// Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
@@ -1422,19 +1423,23 @@ private func xaAirRtScanQvalLoop(_ stk: Any?, _ flags: Any?) -> Any? {
                 return xaAirRtScanQvalLoop(((slot, x.1), rem), flags | 4)
             } else if (symbolp(hd) && String(hd) == "__xa_vec_lit") {
                 let elems = x.1
-                let n = xaListLen(elems)
-                let staged = (n == 0 || xaInitQvecStagedP(slot, n) != nil)
-                let slot1 = ({
-                    if n == 0 {
-                        return slot
-                    } else if staged != nil {
-                        return slot + n
-                    } else {
-                        return slot + 1
-                    }
-                }())
-                let f1 = flags | ((staged != nil ? 64 : 72))
-                return xaAirRtScanQvalLoop(xaAirRtQvalPushElems(elems, slot1, rem), f1)
+                if !(xaAirProperListP(elems) != nil) {
+                    fatalError("Malformed vector literal: improper argument list")
+                } else {
+                    let n = xaListLen(elems)
+                    let staged = (n == 0 || xaInitQvecStagedP(slot, n) != nil)
+                    let slot1 = ({
+                        if n == 0 {
+                            return slot
+                        } else if staged != nil {
+                            return slot + n
+                        } else {
+                            return slot + 1
+                        }
+                    }())
+                    let f1 = flags | ((staged != nil ? 64 : 72))
+                    return xaAirRtScanQvalLoop(xaAirRtQvalPushElems(elems, slot1, rem), f1)
+                }
             } else {
                 let s1 = slot + 1
                 return xaAirRtScanQvalLoop(xaAirRtQvalPushList(x.1, s1, ((s1, x.0), rem)), flags | 16)

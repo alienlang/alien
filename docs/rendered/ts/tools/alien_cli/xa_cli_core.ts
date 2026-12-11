@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 236 fns, 0 structs | 53 effectful]
+// [Alien pure view (ts) | 242 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3085,6 +3085,43 @@ function xacWarnBindParams(ps: unknown, env: XacStrSet): XacStrSet {
   }
 }
 
+/** True when every element of `xs` is a `!`-prefixed capability/effect symbol (e.g. `(!io !fs)`). */
+// local
+function xacWarnEffListLoop(xs: unknown): boolean {
+  if ((xs === null)) {
+    return true;
+  } else if ((!pairp(xs))) {
+    return null;
+  } else {
+    const s = xacWarnSymStr(head(xs));
+    if (((al_len(s) > 1n) && (al_at(s, 0n) === 33n))) {
+      return xacWarnEffListLoop(tail(xs));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when `xs` is a non-empty proper list of `!`-prefixed effect symbols, never a function call like `(!fn x)`. */
+// local
+function xacWarnEffListP(xs: unknown): boolean {
+  if ((!pairp(xs))) {
+    return null;
+  } else {
+    return xacWarnEffListLoop(xs);
+  }
+}
+
+/** Skip an optional `-> RetType` before a lambda body: lambdas take no body effect tag, so a leading `!x` or `(!f !x)` is an expression. */
+// local
+function xacWarnSkipRet(body: unknown): unknown {
+  if ((pairp(body) && al_equal(xacWarnSymStr(head(body)), "->") && pairp(tail(body)))) {
+    return tail(tail(body));
+  } else {
+    return body;
+  }
+}
+
 /** Skip optional `-> RetType` and optional effect tag (`!io` or `(!io !fs)`) before a function body. */
 // local
 function xacWarnSkipRetEff(body: unknown): unknown {
@@ -3095,11 +3132,7 @@ function xacWarnSkipRetEff(body: unknown): unknown {
   );
   const h = (pairp(b1) ? head(b1) : null);
   const hs = xacWarnSymStr(h);
-  const hcs = (pairp(h) ? xacWarnSymStr(head(h)) : "");
-  const isEff = (
-    (al_bool((al_len(hs) > 1n)) && al_bool((al_at(hs, 0n) === 33n))) ||
-    (al_bool((al_len(hcs) > 1n)) && al_bool((al_at(hcs, 0n) === 33n)))
-  );
+  const isEff = (((al_len(hs) > 1n) && (al_at(hs, 0n) === 33n)) ? true : xacWarnEffListP(h));
   if ((al_truthy(isEff) && pairp(tail(b1)))) {
     return tail(b1);
   } else {
@@ -3342,6 +3375,81 @@ function xacWarnPatVarP(p: unknown, ctors: XacStrSet): boolean {
   }
 }
 
+/** Extract binders and sub-patterns from `(record ...)` field specs, ignoring `:opt` default expressions. */
+// local
+function xacWarnBindRecFields(fs: unknown, stk: readonly unknown[], env: XacStrSet): [readonly unknown[], XacStrSet] {
+  if ((!pairp(fs))) {
+    return cons(stk, env);
+  } else {
+    const f = head(fs);
+    if ((!pairp(f))) {
+      return xacWarnBindRecFields(tail(fs), stk, env);
+    } else {
+      const ks = xacWarnSymStr(head(f));
+      const r = tail(f);
+      if ((r === null)) {
+        const e1 = (
+          ((al_len(ks) > 1n) && (al_at(ks, 0n) === 58n))
+            ? mapPut(env, al_sub(ks, 1n, al_len(ks)), true)
+            : env
+        );
+        return xacWarnBindRecFields(tail(fs), stk, e1);
+      } else if ((al_equal(xacWarnSymStr(head(r)), ":opt") && pairp(tail(r)))) {
+        return xacWarnBindRecFields(tail(fs), cons(nth(1n, r), stk), env);
+      } else {
+        return xacWarnBindRecFields(tail(fs), cons(head(r), stk), env);
+      }
+    }
+  }
+}
+
+/** Collect `:opt` default expressions and nested sub-patterns from `(record ...)` field specs. */
+// local
+function xacWarnRecDflts(fs: unknown, stk: readonly unknown[], acc: readonly unknown[]): [readonly unknown[], readonly unknown[]] {
+  if ((!pairp(fs))) {
+    return cons(stk, acc);
+  } else {
+    const f = head(fs);
+    if ((pairp(f) && pairp(tail(f)))) {
+      const r = tail(f);
+      if ((al_equal(xacWarnSymStr(head(r)), ":opt") && pairp(tail(r)))) {
+        const acc1 = (pairp(tail(tail(r))) ? cons(nth(2n, r), acc) : acc);
+        return xacWarnRecDflts(tail(fs), cons(nth(1n, r), stk), acc1);
+      } else {
+        return xacWarnRecDflts(tail(fs), cons(head(r), stk), acc);
+      }
+    } else {
+      return xacWarnRecDflts(tail(fs), stk, acc);
+    }
+  }
+}
+
+/** Collect all `:opt` default expressions embedded in `(record ...)` patterns so free-var and shadow walks visit them. */
+// local
+function xacWarnCollectPatDflts(stk: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const p = head(stk);
+    const rest = tail(stk);
+    if ((!pairp(p))) {
+      return xacWarnCollectPatDflts(rest, acc);
+    } else {
+      const h = xacWarnSymStr(head(p));
+      if ((al_equal(h, "quote") || al_equal(h, "quasiquote"))) {
+        return xacWarnCollectPatDflts(rest, acc);
+      } else if (al_equal(h, ":")) {
+        return xacWarnCollectPatDflts((pairp(tail(p)) ? cons(nth(1n, p), rest) : rest), acc);
+      } else if (al_equal(h, "record")) {
+        const r = xacWarnRecDflts(tail(p), rest, acc);
+        return xacWarnCollectPatDflts(r[0], r[1]);
+      } else {
+        return xacWarnCollectPatDflts(xacWarnPushList(tail(p), rest), acc);
+      }
+    }
+  }
+}
+
 /** Bind pattern variables from a `match` pattern into `env`. */
 // local
 function xacWarnBindPatStk(stk: readonly unknown[], ctors: XacStrSet, env: XacStrSet): XacStrSet {
@@ -3356,6 +3464,11 @@ function xacWarnBindPatStk(stk: readonly unknown[], ctors: XacStrSet, env: XacSt
       const h = xacWarnSymStr(head(p));
       if ((al_equal(h, "quote") || al_equal(h, "quasiquote"))) {
         return xacWarnBindPatStk(rest, ctors, env);
+      } else if (al_equal(h, ":")) {
+        return xacWarnBindPatStk((pairp(tail(p)) ? cons(nth(1n, p), rest) : rest), ctors, env);
+      } else if (al_equal(h, "record")) {
+        const r = xacWarnBindRecFields(tail(p), rest, env);
+        return xacWarnBindPatStk(r[0], ctors, r[1]);
       } else {
         return xacWarnBindPatStk(xacWarnPushList(tail(p), rest), ctors, env);
       }
@@ -3428,15 +3541,22 @@ function xacWarnPushCaseFree(cls: unknown, stk: readonly unknown[]): readonly un
   }
 }
 
-/** Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`. */
+/** Push `match` record-pattern defaults and non-shadowed clause bodies onto `stk`. */
 // local
 function xacWarnPushMatchFree(cls: unknown, target: string, ctors: XacStrSet, stk: readonly unknown[]): readonly unknown[] {
   if ((!pairp(cls))) {
     return stk;
   } else {
     const cl = head(cls);
-    if ((pairp(cl) && (!(xacWarnBindPatStk([head(cl)], ctors, new Map())).has(target)))) {
-      return xacWarnPushMatchFree(tail(cls), target, ctors, xacWarnPushQlist(tail(cl), 0n, stk));
+    if (pairp(cl)) {
+      const dflts = xacWarnCollectPatDflts([head(cl)], null);
+      const s1 = xacWarnPushQlist(dflts, 0n, stk);
+      const s2 = (
+        (!(xacWarnBindPatStk([head(cl)], ctors, new Map())).has(target))
+          ? xacWarnPushQlist(tail(cl), 0n, s1)
+          : s1
+      );
+      return xacWarnPushMatchFree(tail(cls), target, ctors, s2);
     } else {
       return xacWarnPushMatchFree(tail(cls), target, ctors, stk);
     }
@@ -3516,7 +3636,7 @@ function xacWarnFreeStk(target: string, ctx: [XacStrSet, XacStrSet], stk: readon
         if ((xacWarnBindParams(head(args), new Map())).has(target)) {
           return xacWarnFreeStk(target, ctx, rest);
         } else {
-          return xacWarnFreeStk(target, ctx, xacWarnPushQlist(xacWarnSkipRetEff(tail(args)), 0n, rest));
+          return xacWarnFreeStk(target, ctx, xacWarnPushQlist(xacWarnSkipRet(tail(args)), 0n, rest));
         }
       } else if (((al_equal(h, "bind") || al_equal(h, "mv-let")) && pairp(args) && pairp(tail(args)))) {
         const s1 = cons(cons(nth(1n, args), 0n), rest);
@@ -3624,7 +3744,7 @@ function xacWarnPushCaseFrames(cls: unknown, env: XacStrSet, lenv: XacStrSet, st
   }
 }
 
-/** Push `match` clause bodies onto `stk` with each clause's pattern variables bound. */
+/** Push `match` record-pattern defaults (in outer `env`/`lenv`) and clause bodies (with pattern vars bound) onto `stk`. */
 // local
 function xacWarnPushMatchFrames(cls: unknown, env: XacStrSet, lenv: XacStrSet, ctors: XacStrSet, stk: readonly (readonly unknown[])[]): readonly (readonly unknown[])[] {
   if ((!pairp(cls))) {
@@ -3632,9 +3752,11 @@ function xacWarnPushMatchFrames(cls: unknown, env: XacStrSet, lenv: XacStrSet, c
   } else {
     const cl = head(cls);
     if (pairp(cl)) {
+      const dflts = xacWarnCollectPatDflts([head(cl)], null);
+      const s1 = xacWarnPushFrames(dflts, env, 0n, lenv, stk);
       const env2 = xacWarnBindPatStk([head(cl)], ctors, env);
       const lenv2 = xacWarnBindPatStk([head(cl)], ctors, lenv);
-      return xacWarnPushMatchFrames(tail(cls), env, lenv, ctors, xacWarnPushFrames(tail(cl), env2, 0n, lenv2, stk));
+      return xacWarnPushMatchFrames(tail(cls), env, lenv, ctors, xacWarnPushFrames(tail(cl), env2, 0n, lenv2, s1));
     } else {
       return xacWarnPushMatchFrames(tail(cls), env, lenv, ctors, stk);
     }
@@ -3688,7 +3810,7 @@ function xacWarnWalkFn(stk: readonly (readonly unknown[])[], mask: bigint, ctx: 
       } else if ((al_equal(h, "lambda") && pairp(args))) {
         const env2 = xacWarnBindParams(head(args), env);
         const lenv2 = xacWarnBindParams(head(args), lenv);
-        return xacWarnWalkFn(xacWarnPushFrames(xacWarnSkipRetEff(tail(args)), env2, 0n, lenv2, rest), mask, ctx, fn, warns);
+        return xacWarnWalkFn(xacWarnPushFrames(xacWarnSkipRet(tail(args)), env2, 0n, lenv2, rest), mask, ctx, fn, warns);
       } else if (((al_equal(h, "bind") || al_equal(h, "mv-let")) && pairp(args) && pairp(tail(args)))) {
         const env2 = xacWarnBindParams(head(args), env);
         const lenv2 = xacWarnBindParams(head(args), lenv);
