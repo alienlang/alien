@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **184** Lean 4 proof files prove **9,561 public / 11,940 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **185** Lean 4 proof files prove **9,648 public / 12,106 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -629,6 +629,12 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 64
   - **Total Theorems:** 108
   - **Make Target / Notes:** `make verify-os-whole-access` (also run by `make verify` and `make check`; V2 `W5-V2` 26 `rfl` bridges, 6 named mask derivations, and `W7..W9` over Roots `21..33` composing frozen Wireless `os_net_wl_access` and AlienKey Vault `os_vault_access` with 0 B impact on `T0`/`T1`/`T1-Enc`/Stage-1; see [Whole-OS Composed Proven Access V2](ALIEN-OS-WHOLE-ACCESS-V2-DESIGN.md))
+- **AlienOS Whole-OS Composed Proven Access V3 (`AOSW3`):**
+  - **Directory / Files:** [`bench/verify/whole_v3/`](../bench/verify/whole_v3/) (`OsWholeSystemSafetyV3`)
+  - **Files:** 1
+  - **Public Theorems:** 87
+  - **Total Theorems:** 166
+  - **Make Target / Notes:** `make verify-os-whole-access` checks `W5-V3` bridges and `W10..W12` over Roots `34..44`, covering IPv6/TCP server policy, Vault V2, Desktop V2, and composed epoch coherence. See [Whole-OS Composed Proven Access V3](ALIEN-OS-WHOLE-ACCESS-V3-DESIGN.md).
 - **AlienOS Extracted Code & SMP:**
   - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedS1`, `S1RefinementProofs`, `ConcurrentSmpProofs`)
   - **Files:** 3
@@ -680,9 +686,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 v1 roots of `lib/os_vault_access.aln`, stateful `lib/os_vault_sm.aln`, 11 v2 roots of `lib/os_vault_v2_access.aln`, stateful `lib/os_vault_v2_sm.aln`, and 7 PQ hybrid roots `PQ-0..PQ-6` of `lib/os_vault_pq_access.aln`, universal `V1..V20`, multi-step inductive `S1..S6`, v2 `V2_1..V2_17`, multi-step inductive `VS1..VS8`, PQ hybrid `PQ1..PQ11` incl. constructive finite-set quorum intersection & chain-wide vote-linearization unique finality, strict lock DAG acyclicity, 60 executable witnesses, 70+ mutants, byte-mutation fuzz suite, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](ALIEN-OS-VAULT-DESIGN.md), [AlienKey v2 Amendment](ALIEN-OS-VAULT-V2-DESIGN.md), and [AlienKey v2.1 PQ Hybrid Amendment](ALIEN-OS-VAULT-V2-PQ-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **184**
-  - **Public Theorems:** **9,561**
-  - **Total Theorems:** **11,940**
+  - **Files:** **185**
+  - **Public Theorems:** **9,648**
+  - **Total Theorems:** **12,106**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

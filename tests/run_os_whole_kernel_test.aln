@@ -105,8 +105,9 @@
 ;; The exact scalar kernel roots the composed roots and their def- helpers may call (V1 Section 3.2 + V2 AOSW2 Section 3);
 ;; every other kernel export is rejected.
 (def- kernel-allow () -> (list str)
-  (list "acc/os-acc-hwm-next" "acc/os-acc-lifecycle-ok" "acc/os-acc-entry-visible-core" "acc/os-acc-egress-allowed-core"
-        "acc/os-acc-flow-allowed-core" "acc/os-acc-fs-allowed-core" "acc/os-acc-valid-masks-p" "acc/os-acc-valid-id-p"
+  (list "acc/os-acc-hwm-next" "acc/os-acc-hwm-recv" "acc/os-acc-lifecycle-ok" "acc/os-acc-entry-visible-core"
+        "acc/os-acc-egress-allowed-core" "acc/os-acc-flow-allowed-core" "acc/os-acc-fs-allowed-core"
+        "acc/os-acc-valid-masks-p" "acc/os-acc-valid-id-p"
         "net/os-net-prov-ok" "net/os-net-cap-live-nq-p" "net/os-net-flow-pair-ok" "net/os-net-ops-shape-p"
         "net/os-net-sinks-shape-p" "net/os-net-cap-scheme-tls-p" "net/os-net-valid-ts-p" "ui/os-ui-lifecycle-ok"
         "ui/os-ui-commit-allowed-core" "ui/os-ui-consent-complete-ok-core" "dev/os-dev-lifecycle-ok"
@@ -116,7 +117,20 @@
         "wl/os-wl-scan-admit-ok" "wl/os-wl-ble-att-ok" "wl/os-wl-wpan-tx-ok" "wl/os-wl-wwan-pdn-ok"
         "wl/os-wl-route-ifc-ok" "wl/os-wl-tx-emit-ok" "wl/os-wl-profile-matrix-ok"
         "vlt/os-vlt-valid-id-p" "vlt/os-vlt-state-unlocked-ok" "vlt/os-vlt-reveal-ok" "vlt/os-vlt-lease-live-ok"
-        "vlt/os-vlt-os-cred-use-ok" "vlt/os-vlt-profile-matrix-ok" "vlt/os-vlt-publish-commit-ok"))
+        "vlt/os-vlt-os-cred-use-ok" "vlt/os-vlt-profile-matrix-ok" "vlt/os-vlt-publish-commit-ok"
+        "v6/os-net-v6-hdr-ok" "v6/os-net-v6-icmp-type-ok" "v6/os-net-v6-ifc-finalize" "v6/os-net-v6-link-local-p"
+        "v6/os-net-v6-mss-clamp" "v6/os-net-v6-ndp-cache-ok" "v6/os-net-v6-ndp-tx-ok" "v6/os-net-v6-norm-family"
+        "v6/os-net-v6-pmtu-clamp" "v6/os-net-v6-wire-addr-ok" "v6/os-net-v6-wire-src-ok"
+        "srv/os-net-tcp-srv-listen-ok" "srv/os-net-tcp-srv-syn-admit-ok" "srv/os-net-tcp-srv-accept-ok"
+        "srv/os-net-tcp-srv-tx-ok" "srv/os-net-tcp-srv-rx-pub-ok" "srv/os-net-loopback-event-class-ok"
+        "srv/os-net-loopback-join-ok"
+        "vlt2/os-vlt-v2-import-ok" "vlt2/os-vlt-v2-export-ok" "vlt2/os-vlt-v2-restore-ok"
+        "vlt2/os-vlt-v2-hw-unlock-ok" "vlt2/os-vlt-v2-passkey-uv1-admit-ok" "vlt2/os-vlt-v2-passkey-uv1-sign-ok"
+        "vlt2/os-vlt-v2-sync-wire-admit-ok" "vlt2/os-vlt-v2-group-ctrl-recv-ok" "vlt2/os-vlt-v2-group-op-ok"
+        "ui2/os-ui-v2-clip-write-ok" "ui2/os-ui-v2-clip-grant-mint-ok" "ui2/os-ui-v2-clip-read-ok"
+        "ui2/os-ui-v2-install-ceiling-ok" "ui2/os-ui-v2-install-commit-ok"
+        "ui2/os-ui-v2-hw-media-acquire-ok" "ui2/os-ui-v2-hw-media-pending-ok"
+        "ui2/os-ui-v2-hw-media-active-ok" "ui2/os-ui-v2-hw-media-retire-complete-ok"))
 
 ;; True when a parameter list is a proper list of (name i64) pairs.
 (def- i64-params-p ((ps any)) -> bool
@@ -139,6 +153,7 @@
 ;; Scan context: (vec scope-names earlier-helpers kernel-allowlist self-name).
 (def- scan-expr ((e any) (ctx any)) -> bool
   (cond
+    ((null e) t)
     ((fixnump e) t)
     ((symbolp e)
      (let ((nm (str e)))
@@ -191,7 +206,11 @@
                    (list "ui" "lib/os_ui_access.aln" "os_ui_access") (list "dev" "lib/os_dev_access.aln" "os_dev_access")
                    (list "ba" "lib/os_boot_access.aln" "os_boot_access")
                    (list "wl" "lib/os_net_wl_access.aln" "os_net_wl_access")
-                   (list "vlt" "lib/os_vault_access.aln" "os_vault_access")))
+                   (list "vlt" "lib/os_vault_access.aln" "os_vault_access")
+                   (list "v6" "lib/os_net_ipv6_access.aln" "os_net_ipv6_access")
+                   (list "srv" "lib/os_net_tcp_srv_access.aln" "os_net_tcp_srv_access")
+                   (list "vlt2" "lib/os_vault_v2_access.aln" "os_vault_v2_access")
+                   (list "ui2" "lib/os_ui_v2_sm.aln" "os_ui_v2_sm")))
          (bad (kernel-sig-bad root ks (kernel-allow) nil)))
     (if (chk (null bad) (cat "every allowlisted kernel root is an exported scalar def (" (string-join bad ",") ")") t)
       (kernel-allow)
@@ -293,19 +312,27 @@
         "os-wc-vault-ui-reveal-ok" "os-wc-vault-os-cred-ok"
         "os-wc-v2-ext-coherent-p" "os-wc-v2-ext-epoch-revokes-p"))
 
+;; The 11 V3 composed roots (Roots 34..44, AOSW3 Section 4).
+(def- v3-root-names () -> (list str)
+  (list "os-wc-v6-wire-route-ok" "os-wc-tcp-srv-op-ok" "os-wc-tcp-srv-loopback-ok"
+        "os-wc-vault-v2-portability-ok" "os-wc-vault-v2-hw-uv1-ok" "os-wc-vault-v2-sync-transit-ok"
+        "os-wc-ui-v2-clipboard-ok" "os-wc-ui-v2-store-install-ok" "os-wc-ui-v2-media-slot-ok"
+        "os-wc-v3-ext-coherent-p" "os-wc-v3-ext-epoch-revokes-p"))
+
 ;; Item 1: LOC caps, docblocks, imports, operator scan, root inventory and the ceilings import boundary.
 (def- test-discipline ((root str)) -> bool (!io !fs-ro !try)
   (let* ((src (read-file (sh/path-join root "lib/os_whole_access.aln")))
          (lines (s/split-lines src))
          (n (len lines))
          (items (read-module root "lib/os_whole_access.aln" "os_whole_access"))
-         (ok (chk (fx<= n 1400) (cat "lib/os_whole_access.aln is <= 1400 LOC (" (str n) ")") t))
+         (ok (chk (fx<= n 1800) (cat "lib/os_whole_access.aln is <= 1800 LOC (" (str n) ")") t))
          (dl (defs-loop lines 0 n 0 ok))
          (ok (cdr dl))
          (ok (chk (equal (body-imports items nil)
                          (list "result" "os_access" "os_net_access" "os_ui_access" "os_dev_access" "os_boot_access"
-                               "os_net_wl_access" "os_vault_access"))
-                  "imports are exactly result plus the seven kernels" ok))
+                               "os_net_wl_access" "os_vault_access"
+                               "os_net_ipv6_access" "os_net_tcp_srv_access" "os_vault_v2_access" "os_ui_v2_sm"))
+                  "imports are exactly result plus the eleven kernels" ok))
          (kh (kernel-heads root))
          (sc (scan-defs items nil kh ok 0))
          (ok (chk (and (not (null kh)) (fx= (car sc) (fx- (len (body-def-names items nil)) 3))) (cat "the operator scan covered every root, constant and helper ("
@@ -316,13 +343,13 @@
                                (str (len (scan-probes))) " scanner probes")) nil))
          (ex (body-exports items))
          (roots (s/sort-strings (s/uniq-sorted (s/sort-strings (append nil (root-names))))))
-         (all-roots (append (root-names) (v2-root-names)))
-         (ok (chk (and (fx= (wc/WC-ROOT-COUNT) 20) (fx= (wc/WC-ROOT-COUNT-V2) 33)
-                       (fx= (len (root-names)) 20) (fx= (len roots) 20) (fx= (len all-roots) 33)
+         (all-roots (append (root-names) (append (v2-root-names) (v3-root-names))))
+         (ok (chk (and (fx= (wc/WC-ROOT-COUNT) 20) (fx= (wc/WC-ROOT-COUNT-V2) 33) (fx= (wc/WC-ROOT-COUNT-V3) 44)
+                       (fx= (len (root-names)) 20) (fx= (len roots) 20) (fx= (len all-roots) 44)
                        (all-in all-roots ex) (all-in all-roots (body-def-names items nil)))
-                  "WC-ROOT-COUNT = 20, WC-ROOT-COUNT-V2 = 33 and all 33 roots are defined and exported" ok))
-         (ok (chk (fx= (count-prefix "os-wc-" ex 0) 42)
-                  "exports carry the 33 roots, 6 V2 pure helpers and 3 adapters" ok))
+                  "WC-ROOT-COUNT = 20, WC-ROOT-COUNT-V2 = 33, WC-ROOT-COUNT-V3 = 44 and all 44 roots are defined and exported" ok))
+         (ok (chk (fx= (count-prefix "os-wc-" ex 0) 55)
+                  "exports carry the 44 roots, 8 V2+V3 pure helpers and 3 adapters" ok))
          (cp (sh/path-join root "lib/os_whole_ceilings.aln"))
          (ok (chk (and (sh/file-p cp)
                        (equal (body-imports (read-module root "lib/os_whole_ceilings.aln" "os_whole_ceilings") nil)
@@ -680,6 +707,7 @@
       (s/starts-with p "lib/crypto") (s/starts-with p "lib/os_access") (s/starts-with p "lib/os_fs_")
       (s/starts-with p "lib/os_net_wl_") (s/starts-with p "lib/os_vault_") (s/starts-with p "bench/verify/vault/")
       (member-p p (list "lib/os_net_access.aln" "lib/os_ui_access.aln" "lib/os_dev_access.aln" "lib/os_boot_access.aln"
+                        "lib/os_net_ipv6_access.aln" "lib/os_net_tcp_srv_access.aln" "lib/os_ui_v2_sm.aln"
                         "lib/os_sys.aln"))
       (s/starts-with p "examples/alien_os/embedded/")
       (and (s/starts-with p "bench/verify/os/")
@@ -981,15 +1009,15 @@
              (c2 (sh/exec-cmd (append cmd (list "--emit-air-l" "--out" out)) ""))
              (txt (if (fx= (at c2 0) 0) (read-file out) ""))
              (fm (air-funcs txt))
-             (w (air-walk fm (prefix-all "os_whole_access/" (append (root-names) (v2-root-names)) nil) (map) nil))
+             (w (air-walk fm (prefix-all "os_whole_access/" (append (root-names) (append (v2-root-names) (v3-root-names))) nil) (map) nil))
              (_ (sh/rm-rf tdir))
              (ok (chk (fx= (at c1 0) 0) (cat "lib/os_whole_access.aln compiles under --caps none --strict-types: " (at c1 2)) t))
              (ok (and (air-probes-ok) ok)))
-        (if (chk (and (fx= (at c2 0) 0) (fx>= (car w) 40) (null (cdr w)))
-                 (cat "the parsed AIR-L call graph of the 20 roots (" (str (car w)) " functions) is allocation-free: "
+        (if (chk (and (fx= (at c2 0) 0) (fx>= (car w) 70) (null (cdr w)))
+                 (cat "the parsed AIR-L call graph of the 44 roots (" (str (car w)) " functions) is allocation-free: "
                       (string-join (cdr w) "; "))
                  ok)
-          (progn (print (cat "[OK] os_whole_kernel: strict compile; parsed AIR-L call graph of the 20 roots (" (str (car w))
+          (progn (print (cat "[OK] os_whole_kernel: strict compile; parsed AIR-L call graph of the 44 roots (" (str (car w))
                              " functions, 11 opcode probes) has no allocation, runtime, closure or indirect call"))
                  t)
           nil)))))
@@ -1069,6 +1097,132 @@
                   "Roots 28..33 blind commit, UI reveal (12578879 + stale disp_ep), OS cred & 7-sub coherence/revocation" ok)))
     ok))
 
+;; Trusted V3 state-adapter helpers exercising interface-table fold, carried listener generation,
+;; reconciled boot-anchor state, and operation+Root-43 commit-fence binding (Section 4.3).
+(def- v3-ifc-fold ((ifcs (list (list i64))) (best-pmtu i64) (any-fenced i64)) -> (pair i64 i64)
+  (if (null ifcs) (cons best-pmtu any-fenced)
+    (let* ((r (car ifcs)) (up (at r 0)) (pmtu (at r 1)) (fenced (at r 2))
+           (bp (if (and (fx= up 1) (fx< pmtu best-pmtu)) pmtu best-pmtu)))
+      (v3-ifc-fold (cdr ifcs) bp (if (fx= fenced 1) 1 any-fenced)))))
+
+(def- v3-commit-fence-v6 ((subs i64) (boot i64) (gen i64) (rec-v6 i64) (live-v6 i64)
+                          (ifcs (list (list i64))) (dom i64) (held i64)) -> bool
+  (let ((folded (v3-ifc-fold ifcs 9000 0)))
+    (and (fx= (fxand subs 1) 1)
+         (wc/os-wc-v3-ext-coherent-p subs dom gen boot boot gen rec-v6 0 0 0 0 0 live-v6 1 1 1 1 1)
+         (wc/os-wc-v6-wire-route-ok 1 dom held 6 6 64 0 0 8193 3512 0 0 0 0 0 1 8193 3512 0 0 0 0 0 2
+                                    3 4 0 (car folded) (fx- (car folded) 60) 4 256 1 32 0 (cdr folded)))))
+
+(def- v3-tcp-srv-lifecycle-step ((rec-gen i64) (live-gen i64) (dom i64) (held i64) (bz i64)) -> bool
+  (and (wc/os-wc-v3-ext-coherent-p 2 dom 1 7 7 1 0 rec-gen 0 0 0 0 1 live-gen 1 1 1 1)
+       (wc/os-wc-tcp-srv-op-ok 1 1 dom held 1 3 2 bz 0 0 8 0 0 0 0)
+       (wc/os-wc-tcp-srv-op-ok 2 1 dom held 0 3 2 bz bz 64 0 0 32 1 0)
+       (wc/os-wc-tcp-srv-op-ok 3 1 dom held 1 3 2 bz 1 1 1 100 30000 0 0)))
+
+(def- v3-anchor-reconcile ((subs i64) (rec-aep i64) (live-aep i64) (mode i64)) -> bool
+  (and (fx= (fxand subs 4) 4)
+       (wc/os-wc-v3-ext-coherent-p subs 19 1 7 7 1 0 0 1 rec-aep 0 0 1 1 1 live-aep 1 1)
+       (wc/os-wc-vault-v2-hw-uv1-ok 1 1 5 0 1 19 4194304 mode 7 7 rec-aep live-aep 7 1 0 0 0 0 0
+                                    100 50 0 16 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 32 1 0 1 0 0 0)))
+
+;; V3 Wave tests: T-V3-V6-FOLD, T-V3-TCPSRV-LIFECYCLE, T-V3-ANCHOR-BIND, T-V3-COH-BIND across Roots 34..44.
+(def- test-v3-roots () -> bool !io
+  (let* ((ok (chk (and (fx= (wc/WC-ROOT-COUNT-V3) 44) (fx= (wc/WC-HELD-V3-MAX) 268435455)
+                       (fx= (wc/WC-HELD-V3-PRIV) 40300576) (fx= (wc/WC-HELD-NET-TCP-SRV) 16777216)
+                       (fx= (wc/WC-HELD-VLT-V2-SYNC) 33554432) (fx= (wc/WC-HELD-UI-CLIPBOARD) 67108864)
+                       (fx= (wc/WC-HELD-UI-STORE-APP) 134217728) (fx= (wc/WC-HELD-V3-TCP-SRV-FORBID) 251592224)
+                       (fx= (wc/WC-HELD-V3-VLT-SYNC-FORBID) 228388920) (fx= (wc/WC-HELD-V3-VLT-UI-FORBID) 230686271)
+                       (fx= (wc/WC-HELD-V3-CLIP-FORBID) 201256992) (fx= (wc/WC-HELD-V3-STORE-FORBID) 134217279)
+                       (fx= (wc/WC-HELD-V3-MEDIA-SLOT-FORBID) 174063616) (fx= (wc/os-wc-v3-media-sensor-bit 3) 512)
+                       (fx= (wc/os-wc-v3-media-sensor-bit 4) 1024) (fx= (wc/os-wc-v3-media-sensor-bit 5) 0))
+                  "V3 constants, 28-bit forbid masks and exact media sensor bit mapping match AOSW3 spec" t))
+         ;; T-V3-V6-FOLD: multi-entry interface table fold + Root 34 positive TCP/UDP/ICMPv6-NDP + 11 denials
+         (ifcs-ok (list (list 1 1500 0) (list 1 1420 0)))
+         (ifcs-fenced (list (list 1 1500 0) (list 1 1420 1)))
+         (ok (chk (and (v3-commit-fence-v6 1 7 1 3 3 ifcs-ok 5 8)
+                       (not (v3-commit-fence-v6 0 7 1 3 3 ifcs-ok 5 8))
+                       (not (v3-commit-fence-v6 1 7 1 3 4 ifcs-ok 5 8))
+                       (not (v3-commit-fence-v6 1 7 1 3 3 ifcs-fenced 5 8))
+                       (wc/os-wc-v6-wire-route-ok 1 5 8 6 6 64 0 0 8193 3512 0 0 0 0 0 1 8193 3512 0 0 0 0 0 2 3 4 0 1500 1440 4 256 1 32 0 0)
+                       (wc/os-wc-v6-wire-route-ok 1 5 8 6 17 64 1234 0 8193 3512 0 0 0 0 0 1 8193 3512 0 0 0 0 0 2 3 4 0 1500 1440 4 256 1 32 0 0)
+                       (wc/os-wc-v6-wire-route-ok 1 5 8 6 58 255 0 135 65152 0 0 0 0 0 0 1 65152 0 0 0 0 0 0 2 2 2 1 1500 1440 4 256 1 32 0 0)
+                       (not (wc/os-wc-v6-wire-route-ok 0 5 8 6 6 64 0 0 8193 3512 0 0 0 0 0 1 8193 3512 0 0 0 0 0 2 3 4 0 1500 1440 4 256 1 32 0 0))
+                       (not (wc/os-wc-v6-wire-route-ok 1 5 8 6 44 64 0 0 8193 3512 0 0 0 0 0 1 8193 3512 0 0 0 0 0 2 3 4 0 1500 1440 4 256 1 32 0 0))
+                       (not (wc/os-wc-v6-wire-route-ok 1 5 8 6 17 64 0 0 8193 3512 0 0 0 0 0 1 8193 3512 0 0 0 0 0 2 3 4 0 1500 1440 4 256 1 32 0 0))
+                       (not (wc/os-wc-v6-wire-route-ok 1 5 8 6 58 64 0 2 8193 3512 0 0 0 0 0 1 8193 3512 0 0 0 0 0 2 3 4 0 1500 1440 4 256 1 32 0 0))
+                       (not (wc/os-wc-v6-wire-route-ok 1 5 8 6 58 64 0 135 65152 0 0 0 0 0 0 1 65152 0 0 0 0 0 0 2 2 2 1 1500 1440 4 256 1 32 0 0))
+                       (not (wc/os-wc-v6-wire-route-ok 1 5 8 6 6 64 0 0 0 0 0 0 0 65535 49320 1 8193 3512 0 0 0 0 0 2 3 4 0 1500 1440 4 256 1 32 0 0))
+                       (not (wc/os-wc-v6-wire-route-ok 1 5 8 6 6 64 0 0 100 65435 0 0 0 0 49320 1 8193 3512 0 0 0 0 0 2 3 4 0 1500 1440 4 256 1 32 0 0))
+                       (not (wc/os-wc-v6-wire-route-ok 1 5 8 6 6 64 0 0 8193 3512 0 0 0 0 0 1 8193 3512 0 0 0 0 0 2 4 4 0 1500 1440 4 256 1 32 0 0))
+                       (not (wc/os-wc-v6-wire-route-ok 1 5 8 6 6 64 0 0 8193 3512 0 0 0 0 0 1 8193 3512 0 0 0 0 0 2 1 1 0 1500 1440 4 256 1 32 0 0))
+                       (not (wc/os-wc-v6-wire-route-ok 1 18 8 6 6 64 0 0 8193 3512 0 0 0 0 0 1 8193 3512 0 0 0 0 0 2 3 4 0 1500 1440 4 256 1 32 0 0))
+                       (not (wc/os-wc-v6-wire-route-ok 1 64 8 6 6 64 0 0 8193 3512 0 0 0 0 0 1 8193 3512 0 0 0 0 0 2 3 4 0 1500 1440 4 256 1 32 0 0)))
+                  "T-V3-V6-FOLD: multi-entry interface table fold, commit fence & Root 34 probes" ok))
+         ;; T-V3-TCPSRV-LIFECYCLE: carried listen-gen across BIND/SYN/ACCEPT + stale listen-gen rejection + Root 35..36
+         (ok (chk (and (v3-tcp-srv-lifecycle-step 4 4 5 16777232 2)
+                       (not (v3-tcp-srv-lifecycle-step 4 5 5 16777232 2))
+                       (wc/os-wc-tcp-srv-op-ok 1 1 5 16777232 1 3 2 2 0 0 8 0 0 0 0)
+                       (wc/os-wc-tcp-srv-op-ok 2 1 5 16777232 0 3 2 2 2 64 0 0 32 1 0)
+                       (wc/os-wc-tcp-srv-op-ok 3 1 5 16777232 1 3 2 2 1 1 1 100 30000 0 0)
+                       (wc/os-wc-tcp-srv-op-ok 4 1 5 16777232 0 3 2 2 1 3 1 1 1 1 0)
+                       (wc/os-wc-tcp-srv-op-ok 5 1 5 16777232 0 3 2 2 1 3 1 1 1 1 0)
+                       (not (wc/os-wc-tcp-srv-op-ok 1 0 5 16777232 1 3 2 2 0 0 8 0 0 0 0))
+                       (not (wc/os-wc-tcp-srv-op-ok 1 1 5 16777232 1 3 2 3 0 0 8 0 0 0 0))
+                       (not (wc/os-wc-tcp-srv-op-ok 2 1 5 16777232 0 3 2 1 2 64 0 0 32 1 0))
+                       (not (wc/os-wc-tcp-srv-op-ok 4 1 5 16777232 0 3 2 2 1 3 1 1 1 1 1))
+                       (not (wc/os-wc-tcp-srv-op-ok 1 1 5 83886096 1 3 2 2 0 0 8 0 0 0 0))
+                       (wc/os-wc-tcp-srv-loopback-ok 0 3 8 1 5 16777232 1 0 8 0 0 8 3 64 0 1 0 1 1)
+                       (wc/os-wc-tcp-srv-loopback-ok 1 3 8 1 5 16777232 0 0 8 1 0 8 3 64 0 1 0 1 1)
+                       (not (wc/os-wc-tcp-srv-loopback-ok 0 3 8 1 5 16777232 2 0 8 0 0 8 3 64 0 1 0 1 1))
+                       (not (wc/os-wc-tcp-srv-loopback-ok 0 3 8 1 5 16777232 1 0 1 0 0 8 3 64 0 1 0 1 1))
+                       (not (wc/os-wc-tcp-srv-loopback-ok 0 3 0 1 5 16777232 1 0 8 0 0 8 3 64 0 1 0 1 1))
+                       (not (wc/os-wc-tcp-srv-loopback-ok 0 40 8 1 5 16777232 1 0 8 0 0 8 3 64 0 1 0 1 1)))
+                  "T-V3-TCPSRV-LIFECYCLE: carried listen-gen, Roots 35..36 5-phase lifecycle, loopback both dirs & denials" ok))
+         ;; T-V3-ANCHOR-BIND: reconciled boot-anchor adapter + Roots 37..39 portability, HW anchor / UV1, sync transit
+         (ok (chk (and (v3-anchor-reconcile 4 5 5 2)
+                       (not (v3-anchor-reconcile 4 5 6 2))
+                       (not (v3-anchor-reconcile 0 5 5 2))
+                       (not (v3-anchor-reconcile 4 5 5 0))
+                       (wc/os-wc-vault-v2-portability-ok 1 1 5 0 1 19 0 4194304 1 1 1 1 1 1 0 0 0 0 0 1024 0 0 0 0 0 0 0 0 0 1 0 1 1 1 1 18 7 128 1 1 1 1 1 1 100 200)
+                       (wc/os-wc-vault-v2-portability-ok 2 1 5 0 1 19 0 4194304 1 1 1 1 1 1 0 0 0 0 0 0 1 1 1 1 1 0 0 0 0 0 0 0 0 1 1 18 7 256 1 1 1 1 1 1 100 200)
+                       (not (wc/os-wc-vault-v2-portability-ok 2 1 5 0 1 19 0 4194304 1 1 1 1 1 1 0 0 0 0 0 0 0 1 1 1 1 0 0 0 0 0 0 0 0 1 1 18 7 256 1 1 1 1 1 1 100 200))
+                       (wc/os-wc-vault-v2-portability-ok 3 1 5 0 1 19 0 4194304 1 1 1 0 0 0 0 0 2 1 16 1024 1 1 1 0 0 0 0 0 0 1 0 1 1 1 1 18 7 1024 1 1 1 1 1 1 100 200)
+                       (not (wc/os-wc-vault-v2-portability-ok 1 0 5 0 1 19 0 4194304 1 1 1 1 1 1 0 0 0 0 0 1024 0 0 0 0 0 0 0 0 0 1 0 1 1 1 1 18 7 128 1 1 1 1 1 1 100 200))
+                       (wc/os-wc-vault-v2-hw-uv1-ok 1 1 5 0 1 19 4194304 2 1 1 5 5 1 1 0 0 0 0 0 100 50 0 16 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 32 1 0 1 0 0 0)
+                       (not (wc/os-wc-vault-v2-hw-uv1-ok 1 1 5 0 1 19 4194304 0 1 1 5 5 1 1 0 0 0 0 0 100 50 0 16 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 32 1 0 1 0 0 0))
+                       (not (wc/os-wc-vault-v2-hw-uv1-ok 1 1 5 0 1 19 4194304 2 1 1 5 6 1 1 0 0 0 0 0 100 50 0 16 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 32 1 0 1 0 0 0))
+                       (wc/os-wc-vault-v2-hw-uv1-ok 2 1 5 0 1 19 4194304 0 1 1 1 1 1 1 1 7 7 0 0 0 0 9 1 1 1 1 1 19 7 1 100 200 1 1 0 1 1 18 7 2048 1 1 1 1 1 1 200 300)
+                       (not (wc/os-wc-vault-v2-hw-uv1-ok 2 1 5 0 1 19 4194304 0 1 1 1 1 1 1 1 7 7 0 0 0 1 9 1 1 1 1 1 19 7 1 100 200 1 1 0 1 1 18 7 2048 1 1 1 1 1 1 200 300))
+                       (wc/os-wc-vault-v2-hw-uv1-ok 3 1 5 0 1 19 4194304 0 1 1 1 1 1 1 1 7 7 0 0 1 7 100 200 1 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
+                       (not (wc/os-wc-vault-v2-hw-uv1-ok 3 1 5 0 1 19 4194304 0 1 1 1 1 1 1 1 7 7 0 0 1 7 100 200 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+                       (wc/os-wc-vault-v2-sync-transit-ok 1 1 1 5 0 1 18 35651585 17 8 0 1 1 1 1 1 1 0 0 1 1 0 1 1 1 1 256 1 1 0 0 1 1 1000 1000 0 1 0 1 0 0 0)
+                       (wc/os-wc-vault-v2-sync-transit-ok 2 1 1 5 0 1 18 35651585 17 8 0 1 1 1 1 1 1 0 0 1 1 0 1 2 1 1 1 1 2 2 1 1 0 0 0 0 0 0 0 0 0 0)
+                       (wc/os-wc-vault-v2-sync-transit-ok 3 1 1 5 0 1 19 37749184 0 0 0 1 1 1 1 1 1 0 0 0 1 1 1 2 2 1 1 1 1 1 1 18 7 4096 1 1 1 1 1 1 100 200)
+                       (not (wc/os-wc-vault-v2-sync-transit-ok 1 1 0 5 0 1 18 35651585 17 8 0 1 1 1 1 1 1 0 0 1 1 0 1 1 1 1 256 1 1 0 0 1 1 1000 1000 0 1 0 1 0 0 0))
+                       (not (wc/os-wc-vault-v2-sync-transit-ok 1 1 1 5 0 1 18 35651585 17 8 1 1 1 1 1 1 1 0 0 1 1 0 1 1 1 1 256 1 1 0 0 1 1 1000 1000 0 1 0 1 0 0 0)))
+                  "T-V3-ANCHOR-BIND: Roots 37..39 portability, HW anchor/UV1, sync transit & denials" ok))
+         ;; T-V3-COH-BIND: Roots 40..44 clipboard, TC-STORE, media slots & 11-sub coherence/revocation
+         (ok (chk (and (wc/os-wc-ui-v2-clipboard-ok 1 5 67108864 0 1 0 0 0 3 5 1 5 1 1 64 1 1 0 6 6 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
+                       (wc/os-wc-ui-v2-clipboard-ok 2 5 67108864 67108864 1 1 0 0 1 1 0 1 1 1 1 1 3 3 1 1 5 5 1 1 1 1 1 1 1 1 100 0 0 0 0 0 0 0 0 0 0 0 0)
+                       (wc/os-wc-ui-v2-clipboard-ok 3 5 67108864 0 1 0 0 0 3 5 1 5 1 1 0 0 0 1 3 1 1 0 1 1 1 3 5 1 1 1 1 1 1 1 100 5000 200 1 0 6 0 0 6)
+                       (not (wc/os-wc-ui-v2-clipboard-ok 1 18 67108864 0 1 0 0 0 3 18 1 18 1 1 64 1 1 0 6 6 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+                       (wc/os-wc-ui-v2-store-install-ok 1 134218176 1 0 0 1 2 1 0 1 1 1 1 1 1 1 2 1 0 3 0 0 0 0 1 0 0 0 0 0 2 1048576 2 64 0 0 0 1 0)
+                       (wc/os-wc-ui-v2-store-install-ok 2 134218176 1 0 0 2 1 1 1 1 1 64 64 1 1 1 1 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
+                       (not (wc/os-wc-ui-v2-store-install-ok 1 134218177 1 0 0 1 2 1 0 1 1 1 1 1 1 1 2 1 0 3 0 0 0 0 1 0 0 0 0 0 2 1048576 2 64 0 0 0 1 0))
+                       (wc/os-wc-ui-v2-media-slot-ok 1 1 512 0 1 0 0 0 0 0 1 1 1 1 3 3 1 1 1 1 1 1 1 1 1 1 100 200 1)
+                       (wc/os-wc-ui-v2-media-slot-ok 2 1 1024 1 1 0 0 1 1 1 1 1 1 1 4 4 1 1 1 1 1 1 1 1 1 1 100 200 1)
+                       (wc/os-wc-ui-v2-media-slot-ok 3 1 512 1 1 0 0 2 1 1 1 1 1 1 3 3 1 1 1 1 1 1 1 1 1 1 100 200 1)
+                       (wc/os-wc-ui-v2-media-slot-ok 4 0 512 0 0 1 1 3 0 0 1 1 1 1 1 1 1 0 100 200 0 0 0 0 0 0 0 0 0)
+                       (not (wc/os-wc-ui-v2-media-slot-ok 1 1 2048 0 1 0 0 0 0 0 1 1 1 1 3 3 1 1 1 1 1 1 1 1 1 1 100 200 1))
+                       (not (wc/os-wc-ui-v2-media-slot-ok 1 0 512 0 1 0 0 0 0 0 1 1 1 1 3 3 1 1 1 1 1 1 1 1 1 1 100 200 1))
+                       (wc/os-wc-v3-ext-coherent-p 1 5 1 7 7 1 1 0 0 0 0 0 1 1 1 1 1 1)
+                       (wc/os-wc-v3-ext-epoch-revokes-p 1 7 1 1 1 1 1 1 1 7 1 2 1 1 1 1 1)
+                       (wc/os-wc-v3-ext-epoch-revokes-p 15 7 9 9 9 3 4 9 9 8 1 1 1 3 4 1 1)
+                       (not (wc/os-wc-v3-ext-epoch-revokes-p 2 7 1 1 1 1 1 1 1 7 1 2 1 1 1 1 1))
+                       (not (wc/os-wc-v3-ext-epoch-revokes-p 15 7 9 9 9 3 4 9 9 8 1 1 1 2 4 1 1)))
+                  "T-V3-COH-BIND: Roots 40..44 clipboard, TC-STORE, media slots & V3 coherence/revocation" ok)))
+    ok))
+
 ;; The gate itself.
 (def- main-gate ((args (list str))) -> i64 (!io !fs !exec !try)
   (let* (
@@ -1081,8 +1235,9 @@
          (ok4 (test-witnesses))
          (ok5 (test-scalar-parity))
          (ok5b (test-v2-roots))
+         (ok5c (test-v3-roots))
          (ok6 (test-no-alloc root))
          (ze (test-zero-edit root (base-ref args) strict)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok5b ok6 (fx>= ze 0))
-      (progn (print "[PASS] run_os_whole_kernel_test: discipline, adapters, Appendix C, V2 Roots 21..33, scalar parity and zero-edit OK") 0)
+    (if (and ok1 ok2 ok3 ok4 ok5 ok5b ok5c ok6 (fx>= ze 0))
+      (progn (print "[PASS] run_os_whole_kernel_test: discipline, adapters, Appendix C, V2+V3 Roots 21..44, scalar parity and zero-edit OK") 0)
       1)))

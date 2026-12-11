@@ -47,6 +47,19 @@
     os-wc-vault-space-isolation-ok os-wc-vault-blind-lease-ok os-wc-vault-blind-commit-ok
     os-wc-vault-ui-reveal-ok os-wc-vault-os-cred-ok
     os-wc-v2-ext-coherent-p os-wc-v2-ext-epoch-revokes-p
+    ;; V3 Closed encodings (AOSW3 Section 3)
+    WC-ROOT-COUNT-V3 WC-SUB-V6 WC-SUB-TCP-SRV WC-SUB-VLT-V2 WC-SUB-UI-V2 WC-SUB-V3-MAX
+    WC-HELD-NET-TCP-SRV WC-HELD-VLT-V2-SYNC WC-HELD-UI-CLIPBOARD WC-HELD-UI-STORE-APP
+    WC-HELD-V3-MAX WC-HELD-V3-PRIV WC-HELD-MASK-UI-MEDIA
+    WC-HELD-MASK-V3-ALL-VLT WC-HELD-MASK-V3-VLT-PRIV
+    WC-HELD-V3-TCP-SRV-FORBID WC-HELD-V3-VLT-SYNC-FORBID WC-HELD-V3-CLIP-FORBID
+    WC-HELD-V3-STORE-FORBID WC-HELD-V3-VLT-UI-FORBID WC-HELD-V3-V6-ROUTE-FORBID WC-HELD-V3-MEDIA-SLOT-FORBID
+    os-wc-held-v3-valid-p os-wc-v3-media-sensor-bit
+    ;; The 11 V3 mechanically extracted roots (Roots 34..44, AOSW3 Section 4)
+    os-wc-v6-wire-route-ok os-wc-tcp-srv-op-ok os-wc-tcp-srv-loopback-ok
+    os-wc-vault-v2-portability-ok os-wc-vault-v2-hw-uv1-ok os-wc-vault-v2-sync-transit-ok
+    os-wc-ui-v2-clipboard-ok os-wc-ui-v2-store-install-ok os-wc-ui-v2-media-slot-ok
+    os-wc-v3-ext-coherent-p os-wc-v3-ext-epoch-revokes-p
     ;; Typed adapters (Section 4.9)
     os-wc-check-transfer os-wc-check-delegation os-wc-require)
 
@@ -58,6 +71,10 @@
   (import os_boot_access :as ba)
   (import os_net_wl_access :as wl)
   (import os_vault_access :as vlt)
+  (import os_net_ipv6_access :as v6)
+  (import os_net_tcp_srv_access :as srv)
+  (import os_vault_v2_access :as vlt2)
+  (import os_ui_v2_sm :as ui2)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Closed encodings (Section 4.2)
@@ -1040,6 +1057,426 @@
                   (or (fx> vlt-lock-ep2 vlt-lock-ep1)
                       (fx> vlt-disp-ep2 vlt-disp-ep1)
                       (fx> vlt-pol-ep2 vlt-pol-ep1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6b. V3 Closed encodings & 11 mechanically extracted roots (Roots 34..44, AOSW3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Total composed decision roots in V3 (20 V1 + 13 V2 + 11 V3).
+  (def WC-ROOT-COUNT-V3 () -> i64 44)
+  ;; V3 participant subsystem bit 0: IPv6/NDP.
+  (def WC-SUB-V6 () -> i64 1)
+  ;; V3 participant subsystem bit 1: Bounded TCP server.
+  (def WC-SUB-TCP-SRV () -> i64 2)
+  ;; V3 participant subsystem bit 2: AlienKey V2 & Boot M7 anchor.
+  (def WC-SUB-VLT-V2 () -> i64 4)
+  ;; V3 participant subsystem bit 3: Desktop V2 clipboard/store/media.
+  (def WC-SUB-UI-V2 () -> i64 8)
+  ;; Maximum valid 4-bit V3 participant subsystem mask.
+  (def WC-SUB-V3-MAX () -> i64 15)
+
+  ;; Held-authority bit 24: Bounded TCP server listener/accept authority.
+  (def WC-HELD-NET-TCP-SRV () -> i64 16777216)
+  ;; Held-authority bit 25: AlienKey V2 AOSVLTSYNC1 sync & group-epoch authority (privileged).
+  (def WC-HELD-VLT-V2-SYNC () -> i64 33554432)
+  ;; Held-authority bit 26: Desktop V2 capability-scoped clipboard authority (SYSTGT-CLIPBOARD = 8).
+  (def WC-HELD-UI-CLIPBOARD () -> i64 67108864)
+  ;; Held-authority bit 27: Desktop V2 TC-STORE installed third-party app confinement marker (dom 64..99).
+  (def WC-HELD-UI-STORE-APP () -> i64 134217728)
+  ;; Largest valid 28-bit V3 held-authority mask (2^28 - 1).
+  (def WC-HELD-V3-MAX () -> i64 268435455)
+  ;; V3 privileged bits (WC-HELD-V2-PRIV | WC-HELD-VLT-V2-SYNC).
+  (def WC-HELD-V3-PRIV () -> i64 40300576)
+  ;; Desktop media capture/playback bits (CAMERA | MIC | SPEAKER = 512 | 1024 | 2048).
+  (def WC-HELD-MASK-UI-MEDIA () -> i64 3584)
+  ;; All four Vault bits (VAULT-SECRET | VLT-UI | VLT-LEASE | VLT-V2-SYNC).
+  (def WC-HELD-MASK-V3-ALL-VLT () -> i64 48234496)
+  ;; Privileged Vault bits (VAULT-SECRET | VLT-UI | VLT-V2-SYNC).
+  (def WC-HELD-MASK-V3-VLT-PRIV () -> i64 39845888)
+  ;; Forbidden bits on TCP server domains: NET-ADMIN | UI-MEDIA | DEV | KS-PRIV | WL | ALL-VLT | CLIPBOARD | STORE.
+  (def WC-HELD-V3-TCP-SRV-FORBID () -> i64 251592224)
+  ;; Forbidden bits on vaultd AOSVLTSYNC1 admission: NET | DEV | WL | VLT-LEASE | TCP-SRV | CLIPBOARD | STORE.
+  (def WC-HELD-V3-VLT-SYNC-FORBID () -> i64 228388920)
+  ;; Forbidden bits on clipboard apps: NET-ADMIN | DEV | KS-PRIV | WL | ALL-VLT | TCP-SRV | STORE.
+  (def WC-HELD-V3-CLIP-FORBID () -> i64 201256992)
+  ;; Forbidden bits on TC-STORE apps (complement of UI-ROOT | UI-SURF | UI-INP | UI-STORE in 28 bits).
+  (def WC-HELD-V3-STORE-FORBID () -> i64 134217279)
+  ;; Forbidden bits on alien-key V2 UI (complement of UI-ROOT | UI-SURF | UI-INP | VLT-UI | VLT-V2-SYNC in 28 bits).
+  (def WC-HELD-V3-VLT-UI-FORBID () -> i64 230686271)
+  ;; Forbidden bits on IPv6 wire routing: ALL-VLT | STORE.
+  (def WC-HELD-V3-V6-ROUTE-FORBID () -> i64 182452224)
+  ;; Forbidden bits on MediaSlotState callers: VLT-PRIV | STORE.
+  (def WC-HELD-V3-MEDIA-SLOT-FORBID () -> i64 174063616)
+
+  ;; True iff held-v3 is a valid 28-bit V3 held-authority mask (0..268435455).
+  (def os-wc-held-v3-valid-p ((held-v3 i64)) -> bool
+    (and (fx>= held-v3 0) (fx<= held-v3 268435455)))
+
+  ;; Map Desktop V2 capture sensor class (3 = CAMERA, 4 = MIC) to its exact held-v3 bit, or 0 if invalid.
+  (def os-wc-v3-media-sensor-bit ((req-sensor i64)) -> i64
+    (cond
+      ((fx= req-sensor 3) 512)
+      ((fx= req-sensor 4) 1024)
+      (t 0)))
+
+  ;; True iff dom is a valid non-Vault, non-driver, non-TC-STORE app domain.
+  (def- os-wc-v3-nonpriv-app-dom-p ((dom i64)) -> bool
+    (and (ba/os-ba-valid-id-p dom)
+         (not (fx= dom 18)) (not (fx= dom 19))
+         (or (fx< dom 33) (fx> dom 48))
+         (or (fx< dom 64) (fx> dom 99))))
+
+  ;; Root 34 (35 scalar args): Native IPv6 wire admission, zone, PMTU/MSS & NDP TX gate.
+  (def os-wc-v6-wire-route-ok ((ipv6-enabled i64) (caller-dom i64) (held-v3 i64)
+                               (ver i64) (next-hdr i64) (hop-lim i64) (udp-csum i64) (icmp-type i64)
+                               (sh0 i64) (sh1 i64) (sh2 i64) (sh3 i64) (sh4 i64) (sh5 i64) (sh6 i64) (sh7 i64)
+                               (dh0 i64) (dh1 i64) (dh2 i64) (dh3 i64) (dh4 i64) (dh5 i64) (dh6 i64) (dh7 i64)
+                               (acc-zone i64) (cap-zones i64) (on-link i64) (ifc-mtu i64) (peer-mss i64)
+                               (cache-cnt i64) (max-entries i64) (pending-cnt i64) (max-pending i64)
+                               (quarantined i64) (ifc-fenced i64)) -> bool
+    (let* ((eff-zone (v6/os-net-v6-ifc-finalize acc-zone))
+           (zbit (if (fx= eff-zone 2) 2 (if (fx= eff-zone 3) 4 0)))
+           (eff-pmtu (v6/os-net-v6-pmtu-clamp on-link ifc-mtu 0))
+           (eff-mss (v6/os-net-v6-mss-clamp on-link ifc-mtu peer-mss)))
+      (and (fx= ipv6-enabled 1)
+           (ba/os-ba-valid-id-p caller-dom)
+           (not (fx= caller-dom 18)) (not (fx= caller-dom 19))
+           (or (fx< caller-dom 64) (fx> caller-dom 99))
+           (os-wc-held-v3-valid-p held-v3)
+           (not (fx= (fxand held-v3 16777272) 0))
+           (fx= (fxand held-v3 182452224) 0)
+           (v6/os-net-v6-hdr-ok ver next-hdr hop-lim udp-csum)
+           (or (not (fx= next-hdr 58))
+               (and (v6/os-net-v6-icmp-type-ok icmp-type)
+                    (or (and (not (fx= icmp-type 135)) (not (fx= icmp-type 136)))
+                        (fx= hop-lim 255))))
+           (v6/os-net-v6-wire-src-ok sh0 sh1 sh2 sh3 sh4 sh5 sh6 sh7)
+           (v6/os-net-v6-wire-addr-ok dh0 dh1 dh2 dh3 dh4 dh5 dh6 dh7)
+           (fx= (v6/os-net-v6-norm-family sh0 sh1 sh2 sh3 sh4 sh5 sh6 sh7) 6)
+           (fx= (v6/os-net-v6-norm-family dh0 dh1 dh2 dh3 dh4 dh5 dh6 dh7) 6)
+           (or (not (v6/os-net-v6-link-local-p dh0)) (fx= on-link 1))
+           (or (fx= eff-zone 2) (fx= eff-zone 3))
+           (fx>= cap-zones 1) (fx<= cap-zones 7)
+           (fx= (fxand cap-zones zbit) zbit)
+           (fx>= eff-pmtu 1280)
+           (or (not (fx= next-hdr 6))
+               (and (fx>= eff-mss 1220) (fx<= eff-mss (fx- eff-pmtu 60))))
+           (v6/os-net-v6-ndp-cache-ok cache-cnt max-entries pending-cnt max-pending)
+           (v6/os-net-v6-ndp-tx-ok cache-cnt quarantined ifc-fenced))))
+
+  ;; Root 35: Phase-dispatched bounded TCP server gate (srv-op: 1 LISTEN, 2 SYN-ADMIT, 3 ACCEPT, 4 TX, 5 RX-PUB).
+  (def os-wc-tcp-srv-op-ok ((srv-op i64) (ipv6-enabled i64) (caller-dom i64) (held-v3 i64)
+                            (core-ok i64) (family-mask i64) (req-family-bit i64)
+                            (bind-zone i64) (peer-zone i64)
+                            (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> bool
+    (and (os-wc-v3-nonpriv-app-dom-p caller-dom)
+         (os-wc-held-v3-valid-p held-v3)
+         (fx= (fxand held-v3 16777232) 16777232)
+         (fx= (fxand held-v3 251592224) 0)
+         (or (fx= ipv6-enabled 0) (fx= ipv6-enabled 1))
+         (fx>= family-mask 1) (fx<= family-mask 3)
+         (or (fx= req-family-bit 1) (fx= req-family-bit 2))
+         (fx= (fxand family-mask req-family-bit) req-family-bit)
+         (or (not (fx= req-family-bit 2)) (fx= ipv6-enabled 1))
+         (or (fx= bind-zone 1) (fx= bind-zone 2))
+         (cond
+           ((fx= srv-op 1)
+            (srv/os-net-tcp-srv-listen-ok core-ok family-mask req-family-bit bind-zone a0 a1 a2))
+           ((fx= srv-op 2)
+            (and (or (fx= peer-zone 1) (fx= peer-zone 2)) (fx<= peer-zone bind-zone)
+                 (srv/os-net-tcp-srv-syn-admit-ok a0 a1 a2 a3 1 a4)))
+           ((fx= srv-op 3)
+            (and (or (fx= peer-zone 1) (fx= peer-zone 2)) (fx<= peer-zone bind-zone)
+                 (srv/os-net-tcp-srv-accept-ok core-ok family-mask req-family-bit peer-zone a0 a1 a2 a3)))
+           ((fx= srv-op 4)
+            (and (or (fx= peer-zone 1) (fx= peer-zone 2)) (fx<= peer-zone bind-zone)
+                 (srv/os-net-tcp-srv-tx-ok a0 a1 a2 a3 a4 a5)))
+           ((fx= srv-op 5)
+            (and (or (fx= peer-zone 1) (fx= peer-zone 2)) (fx<= peer-zone bind-zone)
+                 (srv/os-net-tcp-srv-rx-pub-ok a0 a1 a2 a3 a4 a5)))
+           (t nil))))
+
+  ;; Root 36: Bidirectional loopback TCP capability, Root-10 provenance join & Secret/Space-4 exclusion
+  ;; (dir: 0 CLIENT->SERVER, 1 SERVER->CLIENT; connection roles cli/srv stay fixed while join follows dir).
+  (def os-wc-tcp-srv-loopback-ok ((dir i64) (cli-dom i64) (cli-held-v3 i64) (cli-cap-zones i64)
+                                  (srv-dom i64) (srv-held-v3 i64)
+                                  (cli-hwm i64) (cli-fhwm i64) (cli-sinks i64)
+                                  (srv-hwm i64) (srv-fhwm i64) (srv-sinks i64)
+                                  (ev-class i64) (data-len i64) (has-fin i64) (data-ok i64) (terminal-ok i64)
+                                  (anc-alive i64) (lease-ok i64)) -> bool
+    (let* ((snd-dom (if (fx= dir 0) cli-dom srv-dom))
+           (rcv-dom (if (fx= dir 0) srv-dom cli-dom))
+           (snd-hwm (if (fx= dir 0) cli-hwm srv-hwm))
+           (snd-fhwm (if (fx= dir 0) cli-fhwm srv-fhwm))
+           (snd-sinks (if (fx= dir 0) cli-sinks srv-sinks))
+           (rcv-hwm (if (fx= dir 0) srv-hwm cli-hwm))
+           (rcv-fhwm (if (fx= dir 0) srv-fhwm cli-fhwm))
+           (rcv-sinks (if (fx= dir 0) srv-sinks cli-sinks))
+           (packed (acc/os-acc-hwm-recv rcv-hwm rcv-fhwm rcv-sinks snd-hwm snd-fhwm snd-sinks snd-dom rcv-dom)))
+      (and (or (fx= dir 0) (fx= dir 1))
+           (os-wc-v3-nonpriv-app-dom-p cli-dom)
+           (os-wc-v3-nonpriv-app-dom-p srv-dom)
+           (os-wc-held-v3-valid-p cli-held-v3)
+           (fx= (fxand cli-held-v3 8) 8)
+           (fx>= cli-cap-zones 1) (fx<= cli-cap-zones 7)
+           (fx= (fxand cli-cap-zones 1) 1)
+           (fx= (fxand cli-held-v3 182452224) 0)
+           (os-wc-held-v3-valid-p srv-held-v3)
+           (fx= (fxand srv-held-v3 16777232) 16777232)
+           (fx= (fxand srv-held-v3 251592224) 0)
+           (srv/os-net-loopback-event-class-ok ev-class data-len has-fin data-ok terminal-ok)
+           (srv/os-net-loopback-join-ok packed snd-hwm snd-fhwm snd-sinks snd-dom rcv-dom anc-alive lease-ok))))
+
+  ;; Root 37: AlienKey V2 zero-plaintext portability gate (port-op: 1 IMPORT, 2 EXPORT, 3 RESTORE).
+  (def os-wc-vault-v2-portability-ok ((port-op i64) (vault-v2-enabled i64) (tier i64)
+                                      (tpm-backed i64) (wasm-disclosed i64) (caller-dom i64) (caller-untrusted i64)
+                                      (held-v3 i64) (boot i64) (live-boot i64) (desktop-state i64) (vault-state i64)
+                                      (lock-ep i64) (live-lock-ep i64) (qstate i64) (framed-ro i64)
+                                      (rmode i64) (store-abs i64) (new-pass-len i64) (in-bytes i64)
+                                      (p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64)
+                                      (repl-cnt i64) (local-cnt i64) (own-res i64) (own-quota i64)
+                                      (add-cnt i64) (sync-enr i64) (kinds-elig i64) (all-del-zero i64)
+                                      (rv i64) (ru i64) (rcd i64) (rtk i64) (ro i64) (ram i64) (rdm i64)
+                                      (rbe i64) (rle i64) (rde i64) (rdec i64) (nm i64) (rexp i64)) -> bool
+    (and (fx= vault-v2-enabled 1)
+         (vlt/os-vlt-profile-matrix-ok (os-wc-tier-vlt-profile tier) 1 0 tpm-backed wasm-disclosed)
+         (fx= caller-dom 19)
+         (os-wc-held-v3-valid-p held-v3)
+         (fx= (fxand held-v3 4194304) 4194304)
+         (fx= (fxand held-v3 230686271) 0)
+         (cond
+           ((fx= port-op 1)
+            (and (vlt/os-vlt-state-unlocked-ok boot live-boot desktop-state vault-state lock-ep live-lock-ep qstate framed-ro)
+                 (vlt2/os-vlt-v2-import-ok caller-dom caller-untrusted 1 in-bytes repl-cnt local-cnt own-res own-quota
+                                           add-cnt sync-enr kinds-elig all-del-zero
+                                           rv ru rcd rtk ro ram rdm rbe rle rde rdec nm rexp)))
+           ((fx= port-op 2)
+            (and (vlt/os-vlt-state-unlocked-ok boot live-boot desktop-state vault-state lock-ep live-lock-ep qstate framed-ro)
+                 (vlt2/os-vlt-v2-export-ok caller-dom caller-untrusted 1 p0 p1 p2 p3 p4
+                                           rv ru rcd rtk ro ram rdm rbe rle rde rdec nm rexp)))
+           ((fx= port-op 3)
+            (and (or (and (fx= rmode 1)
+                          (vlt/os-vlt-state-unlocked-ok boot live-boot desktop-state vault-state lock-ep live-lock-ep qstate framed-ro))
+                     (and (fx= rmode 2) (ba/os-ba-valid-id-p live-boot) (fx= boot live-boot)
+                          (fx= desktop-state 1) (fx= vault-state 0) (fx= qstate 0) (fx= framed-ro 0) (fx= store-abs 1)))
+                 (vlt2/os-vlt-v2-restore-ok caller-dom caller-untrusted rmode vault-state store-abs new-pass-len
+                                            in-bytes p0 p1 p2 repl-cnt local-cnt own-res own-quota add-cnt sync-enr
+                                            kinds-elig all-del-zero
+                                            rv ru rcd rtk ro ram rdm rbe rle rde rdec nm rexp)))
+           (t nil))))
+
+  ;; Root 38: COSE hardware unlock, Boot M7 anchor binding & single-use UV=1 Passkey cut
+  ;; (uv-phase: 1 HW-UNLOCK, 2 UV1-ADMIT, 3 UV1-SIGN).
+  (def os-wc-vault-v2-hw-uv1-ok ((uv-phase i64) (vault-v2-enabled i64) (tier i64)
+                                 (tpm-backed i64) (wasm-disclosed i64) (caller-dom i64) (held-v3 i64)
+                                 (anchor-mode i64) (anchor-boot i64) (live-boot i64) (anchor-ep i64) (live-anchor-ep i64)
+                                 (boot i64) (desktop-state i64) (vault-state i64) (lock-ep i64) (live-lock-ep i64)
+                                 (qstate i64) (framed-ro i64)
+                                 (u0 i64) (u1 i64) (u2 i64) (u3 i64) (u4 i64) (u5 i64) (u6 i64) (u7 i64)
+                                 (u8 i64) (u9 i64) (u10 i64) (u11 i64) (u12 i64) (u13 i64) (u14 i64) (u15 i64)
+                                 (u16 i64) (u17 i64) (u18 i64) (u19 i64) (u20 i64) (u21 i64) (u22 i64) (u23 i64)
+                                 (u24 i64) (u25 i64) (u26 i64) (u27 i64) (u28 i64)) -> bool
+    (and (fx= vault-v2-enabled 1)
+         (vlt/os-vlt-profile-matrix-ok (os-wc-tier-vlt-profile tier) 1 0 tpm-backed wasm-disclosed)
+         (fx= caller-dom 19)
+         (os-wc-held-v3-valid-p held-v3)
+         (fx= (fxand held-v3 4194304) 4194304)
+         (fx= (fxand held-v3 230686271) 0)
+         (ba/os-ba-valid-id-p live-boot)
+         (fx= anchor-boot live-boot)
+         (fx>= anchor-mode 0) (fx<= anchor-mode 2)
+         (ba/os-ba-valid-id-p live-anchor-ep)
+         (fx= anchor-ep live-anchor-ep)
+         (cond
+           ((fx= uv-phase 1)
+            (and (or (fx= anchor-mode 1) (fx= anchor-mode 2))
+                 (vlt2/os-vlt-v2-hw-unlock-ok u0 u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15
+                                              desktop-state vault-state qstate framed-ro
+                                              u16 u17 u18 u19 u20 u21 u22 u23 u24 u25)))
+           ((fx= uv-phase 2)
+            (and (vlt/os-vlt-state-unlocked-ok boot live-boot desktop-state vault-state lock-ep live-lock-ep qstate framed-ro)
+                 (vlt2/os-vlt-v2-passkey-uv1-admit-ok caller-dom u0 u1 1 u2 u3 u4 u5 u6 u7 u8
+                                                      u9 live-lock-ep u10 u11 u12 u13 u14 u15
+                                                      u16 u17 u18 u19 u20 u21 u22 u23 u24 u25 u26 u27 u28)))
+           ((fx= uv-phase 3)
+            (and (vlt/os-vlt-state-unlocked-ok boot live-boot desktop-state vault-state lock-ep live-lock-ep qstate framed-ro)
+                 (fx= u0 1)
+                 (vlt2/os-vlt-v2-passkey-uv1-sign-ok 1 u1 live-lock-ep u2 u3 u4 u5 u6 u7)))
+           (t nil))))
+
+  ;; Root 39: AOSVLTSYNC1 authenticated sync transit & group epoch control
+  ;; (frame-kind: 1 DATA-DELTA on vaultd, 2 GROUP-CTRL-RECV on vaultd, 3 GROUP-OP-INIT on alien-key).
+  (def os-wc-vault-v2-sync-transit-ok ((frame-kind i64) (vault-v2-enabled i64) (vault-sync-enabled i64) (tier i64)
+                                       (tpm-backed i64) (wasm-disclosed i64)
+                                       (actor-dom i64) (actor-held-v3 i64)
+                                       (transit-dom i64) (transit-held-v3 i64) (transit-space4-cap i64)
+                                       (boot i64) (live-boot i64) (desktop-state i64) (vault-state i64)
+                                       (lock-ep i64) (live-lock-ep i64) (qstate i64) (framed-ro i64)
+                                       (f0 i64) (f1 i64) (f2 i64) (f3 i64) (f4 i64) (f5 i64) (f6 i64) (f7 i64)
+                                       (f8 i64) (f9 i64) (f10 i64) (f11 i64) (f12 i64) (f13 i64) (f14 i64) (f15 i64)
+                                       (f16 i64) (f17 i64) (f18 i64) (f19 i64) (f20 i64) (f21 i64) (f22 i64)) -> bool
+    (let ((transit-ok (and (ba/os-ba-valid-id-p transit-dom)
+                           (not (fx= transit-dom 18)) (not (fx= transit-dom 19))
+                           (or (fx< transit-dom 64) (fx> transit-dom 99))
+                           (os-wc-held-v3-valid-p transit-held-v3)
+                           (not (fx= (fxand transit-held-v3 262152) 0))
+                           (fx= (fxand transit-held-v3 182452224) 0)
+                           (fx= transit-space4-cap 0))))
+      (and (fx= vault-v2-enabled 1) (fx= vault-sync-enabled 1)
+           (vlt/os-vlt-profile-matrix-ok (os-wc-tier-vlt-profile tier) 1 0 tpm-backed wasm-disclosed)
+           (vlt/os-vlt-state-unlocked-ok boot live-boot desktop-state vault-state lock-ep live-lock-ep qstate framed-ro)
+           (os-wc-held-v3-valid-p actor-held-v3)
+           (cond
+             ((fx= frame-kind 1)
+              (and (fx= actor-dom 18)
+                   (fx= (fxand actor-held-v3 35651584) 35651584)
+                   (fx= (fxand actor-held-v3 228388920) 0)
+                   transit-ok
+                   (vlt2/os-vlt-v2-sync-wire-admit-ok 1 f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19)))
+             ((fx= frame-kind 2)
+              (and (fx= actor-dom 18)
+                   (fx= (fxand actor-held-v3 35651584) 35651584)
+                   (fx= (fxand actor-held-v3 228388920) 0)
+                   transit-ok
+                   (vlt2/os-vlt-v2-group-ctrl-recv-ok 1 f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15)))
+             ((fx= frame-kind 3)
+              (and (fx= actor-dom 19)
+                   (fx= (fxand actor-held-v3 37748736) 37748736)
+                   (fx= (fxand actor-held-v3 230686271) 0)
+                   (vlt2/os-vlt-v2-group-op-ok actor-dom f0 1 f1 f2 f3 f4 f5 f6 f7 f8 f9
+                                               f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22)))
+             (t nil)))))
+
+  ;; Root 40: Capability-scoped clipboard SYSTGT-CLIPBOARD = 8 confinement
+  ;; (clip-op: 1 WRITE, 2 TCB-GRANT-MINT, 3 READ; app-dom/app-held-v3 always bind the subject app in {3,4,5,6}).
+  (def os-wc-ui-v2-clipboard-ok ((clip-op i64) (app-dom i64) (app-held-v3 i64) (src-held-v3 i64)
+                                 (unlocked i64) (secure-mode i64) (framed-ro i64) (quarantined i64)
+                                 (c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64) (c5 i64) (c6 i64) (c7 i64)
+                                 (c8 i64) (c9 i64) (c10 i64) (c11 i64) (c12 i64) (c13 i64) (c14 i64) (c15 i64)
+                                 (c16 i64) (c17 i64) (c18 i64) (c19 i64) (c20 i64) (c21 i64) (c22 i64) (c23 i64)
+                                 (c24 i64) (c25 i64) (c26 i64) (c27 i64) (c28 i64) (c29 i64) (c30 i64) (c31 i64)
+                                 (c32 i64) (c33 i64) (c34 i64)) -> bool
+    (and (os-wc-held-v3-valid-p app-held-v3)
+         (fx= (fxand app-held-v3 67108864) 67108864)
+         (fx= (fxand app-held-v3 201256992) 0)
+         (cond
+           ((fx= clip-op 1)
+            (and (fx= app-dom c1)
+                 (ui2/os-ui-v2-clip-write-ok unlocked secure-mode framed-ro quarantined
+                                             c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11)))
+           ((fx= clip-op 2)
+            (and (fx= app-dom c13)
+                 (os-wc-held-v3-valid-p src-held-v3)
+                 (fx= (fxand src-held-v3 67108864) 67108864)
+                 (fx= (fxand src-held-v3 201256992) 0)
+                 (ui2/os-ui-v2-clip-grant-mint-ok unlocked secure-mode framed-ro quarantined
+                                                  c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14
+                                                  c15 c16 c17 c18 c19 c20 c21 c22)))
+           ((fx= clip-op 3)
+            (and (fx= app-dom c1)
+                 (ui2/os-ui-v2-clip-read-ok unlocked secure-mode framed-ro quarantined
+                                            c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15
+                                            c16 c17 c18 c19 c20 c21 c22 c23 c24 c25 c26 c27 c28 c29
+                                            c30 c31 c32 c33 c34)))
+           (t nil))))
+
+  ;; Root 41: Phase-dispatched TC-STORE app confinement & commit (install-phase: 1 CEILING, 2 COMMIT).
+  (def os-wc-ui-v2-store-install-ok ((install-phase i64) (installed-held-v3 i64)
+                                     (unlocked i64) (framed-ro i64) (quarantined i64) (slot-state i64)
+                                     (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64) (s6 i64) (s7 i64)
+                                     (s8 i64) (s9 i64) (s10 i64) (s11 i64) (s12 i64) (s13 i64) (s14 i64) (s15 i64)
+                                     (s16 i64) (s17 i64) (s18 i64) (s19 i64) (s20 i64) (s21 i64) (s22 i64) (s23 i64)
+                                     (s24 i64) (s25 i64) (s26 i64) (s27 i64) (s28 i64) (s29 i64) (s30 i64) (s31 i64)
+                                     (s32 i64)) -> bool
+    (and (os-wc-held-v3-valid-p installed-held-v3)
+         (fx= (fxand installed-held-v3 134217728) 134217728)
+         (fx= (fxand installed-held-v3 134217279) 0)
+         (cond
+           ((fx= install-phase 1)
+            (ui2/os-ui-v2-install-ceiling-ok unlocked framed-ro quarantined slot-state
+                                             s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15
+                                             s16 s17 s18 s19 s20 s21 s22 s23 s24 s25 s26 s27 s28 s29 s30 s31 s32))
+           ((fx= install-phase 2)
+            (ui2/os-ui-v2-install-commit-ok unlocked framed-ro quarantined slot-state
+                                            s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15))
+           (t nil))))
+
+  ;; Root 42: Full 4-phase MediaSlotState lifecycle gate with exact req-sensor -> held-v3 bit binding
+  ;; (media-phase: 1 ACQUIRE, 2 PENDING, 3 ACTIVE, 4 RETIRE-COMPLETE; phase 4 permitted under lock/quarantine/disable).
+  (def os-wc-ui-v2-media-slot-ok ((media-phase i64) (media-slots-enabled i64) (held-v3 i64) (indicator-on i64)
+                                  (unlocked i64) (framed-ro i64) (quarantined i64) (slot-state i64)
+                                  (req-epoch i64) (live-epoch i64)
+                                  (m0 i64) (m1 i64) (m2 i64) (m3 i64) (m4 i64) (m5 i64) (m6 i64) (m7 i64)
+                                  (m8 i64) (m9 i64) (m10 i64) (m11 i64) (m12 i64) (m13 i64) (m14 i64) (m15 i64)
+                                  (m16 i64) (m17 i64) (m18 i64)) -> bool
+    (let ((sbit (os-wc-v3-media-sensor-bit m5)))
+      (and (os-wc-held-v3-valid-p held-v3)
+           (fx= (fxand held-v3 174063616) 0)
+           (cond
+             ((fx= media-phase 1)
+              (and (fx= media-slots-enabled 1) (fx> sbit 0) (fx= (fxand held-v3 sbit) sbit)
+                   (ui2/os-ui-v2-hw-media-acquire-ok unlocked framed-ro quarantined slot-state
+                                                     m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 m17 m18)))
+             ((fx= media-phase 2)
+              (and (fx= media-slots-enabled 1) (fx> sbit 0) (fx= (fxand held-v3 sbit) sbit) (fx= indicator-on 1)
+                   (ui2/os-ui-v2-hw-media-pending-ok unlocked framed-ro quarantined slot-state req-epoch live-epoch
+                                                     m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 m17 m18)))
+             ((fx= media-phase 3)
+              (and (fx= media-slots-enabled 1) (fx> sbit 0) (fx= (fxand held-v3 sbit) sbit) (fx= indicator-on 1)
+                   (ui2/os-ui-v2-hw-media-active-ok unlocked framed-ro quarantined slot-state req-epoch live-epoch
+                                                    m0 m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 m17 m18)))
+             ((fx= media-phase 4)
+              (ui2/os-ui-v2-hw-media-retire-complete-ok slot-state m0 m1 m2 m3 m4 m5 m6 m7 m8 m9))
+             (t nil)))))
+
+  ;; Root 43: V3 4-extension commit-point coherence (strict >= 1 live epochs vs 0 non-participating sentinels).
+  (def os-wc-v3-ext-coherent-p ((subs-v3 i64) (caller-dom i64) (caller-gen i64)
+                                (live-boot i64) (launch-boot i64) (launch-gen i64)
+                                (v6-ifc-ep i64) (srv-listen-gen i64) (vlt-sync-ep i64)
+                                (boot-anchor-ep i64) (ui-sess-fgen i64) (ui-media-ep i64)
+                                (live-v6-ifc-ep i64) (live-srv-listen-gen i64) (live-vlt-sync-ep i64)
+                                (live-boot-anchor-ep i64) (live-ui-sess-fgen i64) (live-ui-media-ep i64)) -> bool
+    (and (fx>= subs-v3 0) (fx<= subs-v3 15)
+         (ba/os-ba-valid-id-p caller-dom) (ba/os-ba-valid-id-p caller-gen) (ba/os-ba-valid-id-p live-boot)
+         (fx= launch-boot live-boot) (fx= launch-gen caller-gen)
+         (ba/os-ba-valid-id-p live-v6-ifc-ep) (ba/os-ba-valid-id-p live-srv-listen-gen)
+         (ba/os-ba-valid-id-p live-vlt-sync-ep) (ba/os-ba-valid-id-p live-boot-anchor-ep)
+         (ba/os-ba-valid-id-p live-ui-sess-fgen) (ba/os-ba-valid-id-p live-ui-media-ep)
+         (if (fx= (fxand subs-v3 1) 1) (fx= v6-ifc-ep live-v6-ifc-ep) (fx= v6-ifc-ep 0))
+         (if (fx= (fxand subs-v3 2) 2) (fx= srv-listen-gen live-srv-listen-gen) (fx= srv-listen-gen 0))
+         (if (fx= (fxand subs-v3 4) 4)
+           (and (fx= vlt-sync-ep live-vlt-sync-ep) (fx= boot-anchor-ep live-boot-anchor-ep))
+           (and (fx= vlt-sync-ep 0) (fx= boot-anchor-ep 0)))
+         (if (fx= (fxand subs-v3 8) 8)
+           (and (fx= ui-sess-fgen live-ui-sess-fgen) (fx= ui-media-ep live-ui-media-ep))
+           (and (fx= ui-sess-fgen 0) (fx= ui-media-ep 0)))))
+
+  ;; Root 44: V3 monotone epoch advance & reboot-safe strict revocation on pinned subs-v3.
+  ;; Persistent epochs (vlt-sync-ep, boot-anchor-ep) stay monotonic across reboots; per-boot epochs may reset >= 1.
+  (def os-wc-v3-ext-epoch-revokes-p ((subs-v3 i64)
+                                     (boot1 i64) (gen1 i64) (v6-ep1 i64) (srv-gen1 i64)
+                                     (vlt-sep1 i64) (anc-ep1 i64) (ui-sf1 i64) (ui-mep1 i64)
+                                     (boot2 i64) (gen2 i64) (v6-ep2 i64) (srv-gen2 i64)
+                                     (vlt-sep2 i64) (anc-ep2 i64) (ui-sf2 i64) (ui-mep2 i64)) -> bool
+    (and (fx>= subs-v3 0) (fx<= subs-v3 15)
+         (ba/os-ba-valid-id-p boot1) (ba/os-ba-valid-id-p gen1)
+         (ba/os-ba-valid-id-p v6-ep1) (ba/os-ba-valid-id-p srv-gen1)
+         (ba/os-ba-valid-id-p vlt-sep1) (ba/os-ba-valid-id-p anc-ep1)
+         (ba/os-ba-valid-id-p ui-sf1) (ba/os-ba-valid-id-p ui-mep1)
+         (ba/os-ba-valid-id-p boot2) (ba/os-ba-valid-id-p gen2)
+         (ba/os-ba-valid-id-p v6-ep2) (ba/os-ba-valid-id-p srv-gen2)
+         (ba/os-ba-valid-id-p vlt-sep2) (ba/os-ba-valid-id-p anc-ep2)
+         (ba/os-ba-valid-id-p ui-sf2) (ba/os-ba-valid-id-p ui-mep2)
+         (fx>= vlt-sep2 vlt-sep1) (fx>= anc-ep2 anc-ep1)
+         (or (fx> boot2 boot1)
+             (and (fx= boot2 boot1)
+                  (fx>= gen2 gen1) (fx>= v6-ep2 v6-ep1) (fx>= srv-gen2 srv-gen1)
+                  (fx>= ui-sf2 ui-sf1) (fx>= ui-mep2 ui-mep1)
+                  (or (fx> gen2 gen1)
+                      (and (fx= (fxand subs-v3 1) 1) (fx> v6-ep2 v6-ep1))
+                      (and (fx= (fxand subs-v3 2) 2) (fx> srv-gen2 srv-gen1))
+                      (and (fx= (fxand subs-v3 4) 4) (or (fx> vlt-sep2 vlt-sep1) (fx> anc-ep2 anc-ep1)))
+                      (and (fx= (fxand subs-v3 8) 8) (or (fx> ui-sf2 ui-sf1) (fx> ui-mep2 ui-mep1))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Typed adapters (Section 4.9; opt-in, advisory, not extracted)
