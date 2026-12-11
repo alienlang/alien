@@ -1,0 +1,121 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-os-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-os-banner-light.svg">
+    <img src="assets/alien-os-banner-light.svg" alt="AlienOS Wireless Networking User Guide" width="440">
+  </picture>
+</p>
+
+# AlienOS Wireless Networking User Guide
+
+**AlienOS Wireless Networking** (`lib/os_net_wl*.aln`, `lib/os_net_wpa3.aln`, `lib/os_net_ble*.aln`, `lib/os_net_wpan*.aln`, `lib/os_net_wwan*.aln`) is a capability-isolated, modern-only wireless stack spanning four radio families: **FullMAC Wi-Fi (WPA3-SAE-H2E, IPv6 OWE, 802.11w PMF)**, **Bluetooth Low Energy 5.x (LESC Numeric Comparison, ATT/GATT Robust Caching)**, **IEEE 802.15.4 + 6LoWPAN (CCM* + RFC 6282)**, and **Cellular LTE/5G WWAN (USB MBIM 1.0/2.0, NTB16/NTB32)**.
+
+Wired and browser profiles pay **0 B** of wireless code (`0` wireless modules in every wired and Wasm closure fixture), and every security decision is backed by **102 public (139 total)** Init-only Lean 4.36.0 theorems (`0 sorry`, `0 axiom`).
+
+---
+
+## Core Security Architecture
+
+- **Zero SoftMAC, Zero Baseband RF in Kernel Space:**
+  - AlienOS targets strictly hardware-MAC controllers (FullMAC Wi-Fi, standard BLE 5.x HCI, IEEE 802.15.4 hardware-MAC transceivers, and USB-IF MBIM cellular modems).
+  - Every radio family splits into a **trusted, hardware-free policy broker** over pure `--caps none --strict-types` protocol modules and an **untrusted RX-only scheduling adapter** carrying zero `NetCap`, zero AlienFS caps, and zero `KeystoreCap` (`net_recv_ok = 0`).
+- **Sole Trusted TX Authority & Immutable RX Snapshots:**
+  - Outbound hardware writes flow strictly through trusted brokers via one-use, SHA-256-bound `WlTxTicket` tokens verified against `RadioGateWord` at `hal-checked-post`.
+  - Inbound frames are snapshotted into immutable, generation-bound `WlRxCompletion` handles before parsing so untrusted RX adapters cannot forge controller security events or mutate bytes mid-validation.
+- **One-Way Terminal RFKILL & Lock-Free Closure (`RadioGateWord`):**
+  - Every operational cut linearizes on the per-radio 64-bit `RadioGateWord` (`GATE_CLOSED`, `pending_closes`, sticky `GATE_DEAD`, monotonic `gate_epoch`, `active_cuts`) plus sticky `BIT59` `pub_commit_word` exhaustion.
+  - Runtime RFKILL is strictly one-way terminal until reboot, immediately closing admission, fencing active handles, and powering off the radio rail.
+- **Radio Scans Are Location Sensors (`AOSWLP1` + `CLS-SENSITIVE`):**
+  - Scan results require an active, TCB-consented, time-bounded `AOSWLP1` permit (`88 B` canonical page) with a live top-strip indicator and expire-only renewal (`permit_gen++`, anti-revival).
+  - Every published scan entry carries `CLS-SENSITIVE` provenance confinement so location-revealing BSSID/BLE advertisement lists cannot leak to untrusted sinks.
+- **Zero Inline Cryptography (`CRYPTO_HITS = 0`):**
+  - All wireless modules contain zero inline cryptographic primitives. Secret key material stays inside opaque, port-bound locked `SecretBuf` handles (`KeySlotId`) mediated by `lib/os_net_wl_crypto_port.aln`.
+  - Production radio boot entrypoints fail closed (`ERR_NOSYS`) until live `C-WL1..C-WL5` crypto seams and `AOSH1` v6 hardware bindings are attached.
+
+---
+
+## Four Radio Families
+
+### 1. FullMAC Wi-Fi (`os_net_wpa3`, `os_net_wland`, `os_net_wlan_drv`)
+- **Modern Auth Floor Only:** Admits strictly **WPA3-SAE-H2E** (`AKM 00-0F-AC:8`, status `126`, Group 19 P-256) or non-transition **IPv6 OWE** (`AKM 00-0F-AC:18`, RFC 8110) with mandatory `802.11w` PMF (`MFPR = 1`, `MFPC = 1`), `CCMP-128`, and `BIP-CMAC-128`. Unconditionally rejects WEP, TKIP, WPA1, WPA2-PSK, SAE hunting-and-pecking, open Wi-Fi, and OWE Transition Mode.
+- **KRACK & Replay Defense:** Enforces strict 64-bit EAPOL-Key replay counter growth, verified M3/GTK-M1 install gates, separated `kdf-sha256-512` vs `kdf-sha256-384` slots, and index-independent `key_fp` duplicate-key rejection.
+- **Unauthenticated OWE Isolation:** OWE links are confined by `route-unauth-link-ok` (exact 432-point parity with Lean Root 21) to host-map / literal `ZONE-PUBLIC` TLS (`tls_mode >= 1`) outbound traffic only, with zero UDP DNS, zero RFC-1918 LAN routing, and zero inbound `LISTEN`.
+- **Profiles:** `T1-WLAN` (`examples/alien_os/embedded/embedded_net_t1_wlan.aln`, SAE-H2E only) and `T3-HW-WLAN` (`examples/alien_os/net/net_t3_hw_wlan.aln`).
+
+### 2. Bluetooth Low Energy 5.x (`os_net_ble_hci`, `os_net_ble_lesc`, `os_net_ble_gatt`, `os_net_bled`, `os_net_ble_drv`)
+- **Single-Connection Scoped LESC:** Enforces `MAX_BLE_CONNS = 1` per radio with mandatory **LESC Numeric Comparison** (`SC = 1`, `MITM = 1`, `128-bit` key size, P-256 ECDH with peer X-coordinate non-equality and non-zero DHKey, Bluetooth 5.3+ `HCI_Encryption_Change [v2]` `0x59`). Rejects Classic BR/EDR, Legacy Pairing, Just Works, and `0x08` v1 encryption events.
+- **Monotonic Handle & Four Closed TX Lanes:** Tracks boot-monotonic odd/even `ble_handle_word` (`2k + 1` pre-encryption Lane A, `2k + 2` encrypted `live_sec_gen`), single-use `odd_enc_armed_once` promotion after a Bulk-IN pre-encryption drain barrier (`BleBulkDrainProof`), and four explicit outbound ACL lanes (`Lane A`, `Lane B-Boot`, `Lane B`, `Lane C`) behind sticky-exhaustion `ble_tx_gate_word`.
+- **GATT Robust Caching & Request Correlation:** Performs trusted arrival-order L2CAP fixed-CID SDU reassembly with first-fragment `(live_att_req_gen, pending_att_opcode)` binding, 6-step Bluetooth 5.1+ Robust Caching verification before any write, and immediate `HANDLE_FENCING + TX_FENCED` on `ATT_ERROR_RSP 0x12 (Database Out Of Sync)` or `Service Changed (0x2A05)` indications.
+- **Profile:** `T3-HW-BLE` (`examples/alien_os/net/net_t3_hw_ble.aln`).
+
+### 3. IEEE 802.15.4 + 6LoWPAN (`os_net_wpan`, `os_net_wpand`, `os_net_wpan_drv`)
+- **Pairwise CCM* & Crash-Ordered Counters:** Enforces exact per-peer `sec_level` in `{6, 7}` (`MIC-64` or `MIC-128`), 13-byte CCM* nonces, 125-byte PSDU limits, 256-wide durable TX counter block reservations (`wpan-peer-ctr-restore` skips unspent block nonces on reboot so nonces never repeat), and durable RX floor commits before L3 delivery.
+- **Pure Stateless RFC 6282 & FRAG1-First Reassembly:** Decompresses stateless IPHC + UDP NHC frames (rejecting mesh headers, stateful CID/SAC/DAC, and elided UDP checksums) across up to 4 epoch-bound 1,280 B reassembly slots with 10 s TTL sweeps, strict non-overlap checking, and static peer `src_ipv6` verification into `os_net_hal_link/L3DeliveryQueue`.
+- **Profile:** `T1-WPAN` (`examples/alien_os/embedded/embedded_net_t1_wpan.aln`).
+
+### 4. Cellular LTE / 5G WWAN (`os_net_wwan`, `os_net_wwand`, `os_net_wwan_drv`)
+- **Closed MBIM 1.0/2.0 Basic Connect & NTB16/NTB32:** Restricts `REQUAL-INIT` to 6 non-RF init operations, validates full directional `GET_NTB_PARAMETERS` layout (`max_ntb_in`/`max_ntb_out <= 16,384 B`, alignment/divisor/remainder, `wNtbOutMaxDatagrams`), enforces strict NTB16 (`NCMH`/`IPS`) or NTB32 (`ncmh`/`ips`) single-format framing/deframing with non-overlapping region checks and `(0, 0)` terminators, and blocks boot-lifetime `session_id` reuse without `WL-QUAL-MBIM-SESSION-PURGE` + fresh `WwanPipeDrainProof`.
+- **Dynamic IP & Point-to-Point Public Routing:** Settles `link_kind = 2` dynamic modem IP assignment via `net-ifc-update-dynamic-ip` (accepting PUBLIC IPv4/IPv6 or CGNAT `100.64.0.0/10` local source only inside `allowed_wwan_families`), installing a gateway-less p2p `ZONE-PUBLIC` default route with `/32`/`/128` own-address deny and `route-unauth-link-ok` enforcement (host-map TLS outbound only, zero LAN, zero plaintext, zero inbound `LISTEN`).
+- **Profiles:** `T3-HW-WWAN` (`examples/alien_os/net/net_t3_hw_wwan.aln`) and multi-radio `T3-HW-Wireless` (`examples/alien_os/net/net_t3_hw_wireless.aln`).
+
+---
+
+## Certified Policies (`AOSWL1` & `AOSN1` v5)
+
+- **`lib/os_net_wl_profiles.aln` (`AOSWL1`):** Canonical binary wireless policy codec and 12-rule fail-closed validator (`WV1..WV12`) joining `AOSWL1`, `AOSN1` v5, and `AOSH1` v6 device attachments. Five canonical demo policies are pinned byte-for-byte by SHA-256 digest in [`bench/verify/os/AlienOsWlCert.lean`](../bench/verify/os/AlienOsWlCert.lean).
+- **`lib/os_net_profiles_v5.aln` (`AOSN1` v5):** Backwards-compatible v5 network policy extension adding `wl_ifc_flags` (`is_wireless`, `has_v4`, `has_v6`, `dynamic_wwan_ip`, `owe_unauth_ap`) and `V15` rules while keeping `0` wireless imports in wired `os_net_profiles`.
+- **Whole-OS Composition (`AOSW2`):** All 23 frozen decision roots in `lib/os_net_wl_access.aln` compose directly into Whole-OS Proven Access V2 (`lib/os_whole_access.aln`, `bench/verify/whole_v2/OsWholeSystemSafetyV2.lean`).
+
+---
+
+## Performance & Formal Verification
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bench-aliennet-wireless-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/bench-aliennet-wireless-light.svg">
+    <img src="assets/bench-aliennet-wireless-light.svg" alt="AlienOS Wireless v3 Native -O2 Benchmarks" width="390">
+  </picture>
+</p>
+
+- **Measured Native `-O2` x86-64 Latency ([`aliennet_wireless_results.json`](../bench/alien_os/aliennet_wireless_results.json)):**
+  - **Proven access roots (100k ops, p50):** `os-wl-wpan-rx-ok` **9.37 ns**, `os-wl-wifi-auth-ok` **9.55 ns**, `os-wl-wwan-pdn-ok` **10.57 ns**, `os-wl-tx-emit-ok` **13.63 ns**, `os-wl-eapol-rx-ok` **24.38 ns**, `os-wl-ble-att-ok` **28.67 ns**.
+  - **Pure sans-I/O codecs (10k ops, p50):** WPA3 EAPOL-M3 parse+classify (123 B) **65.39 ns**, WWAN NTB32 4x1500 B deframe **441.56 ns**, WWAN NTB16 4x1500 B deframe **447.47 ns**, BLE GATT 256 B 10-frag+reasm **466.70 ns**, and 6LoWPAN IPHC 1280 B 12-frag reassembly **1.56 us** (1 slot) / **2.86 us** (4 slots).
+  - **Reference baselines:** Wire-compatible stack-buffer C11 `-O3` ([`aliennet_wireless_c_ref.c`](../bench/alien_os/aliennet_wireless_c_ref.c)) and Rust `-C opt-level=3` ([`aliennet_wireless_rs_ref.rs`](../bench/alien_os/aliennet_wireless_rs_ref.rs)) match all 18/18 checksums (`1.7..2.7 ns` scalar roots; `26.2 / 13.2 ns` EAPOL-M3; `100.6 / 89.3 ns` BLE 10-frag; `247 / 231 ns` 6LoWPAN 12-frag; `105.6 / 169.1 ns` WWAN NTB16).
+  - **Zero wired leakage:** `0` wireless modules in `t1`, `t1_tls`, `t2_host`, and `t3_wasm_prod` closure fixtures (`254/254` modularity checks passing).
+- **Lean 4.36.0 Formal Proofs (**102 public / 139 total**, `0 sorry`, `0 axiom`):**
+  - [`OsNetWlExtracted.lean`](../bench/verify/os/OsNetWlExtracted.lean): mechanical `alien-lean` extraction of all 23 roots of `lib/os_net_wl_access.aln`.
+  - [`OsNetWlSafety.lean`](../bench/verify/os/OsNetWlSafety.lean) & [`OsNetWlObligations.lean`](../bench/verify/os/OsNetWlObligations.lean): universal `WL1..WL12` safety theorems + 46 executable root witnesses + 14 killed core mutants.
+  - [`OsNetWlSmSafety.lean`](../bench/verify/os/OsNetWlSmSafety.lean): 20 broker state-machine safety theorems (`WSM1..WSM20`) proving `RadioGateWord` rundown/reopen/saturation, BLE `ble_handle_word`/`ble_tx_gate_word` monotonicity, WPAN 256-block CCM* counter non-reuse across reboots, and WWAN session purge / single-use cut-token / consumed-set RX replay defense.
+  - [`AlienOsWlCert.lean`](../bench/verify/os/AlienOsWlCert.lean): byte-exact SHA-256 pins for all 5 canonical `AOSWL1` demo policies and OWE/WWAN isolation certificates.
+
+---
+
+## Quickstart: Run Tests, Proofs & Benchmarks
+
+```bash
+# Run all wireless unit, adversarial & 1,000-trial property fuzz suites
+./build/alien-run --lib-dir lib tests/run_os_net_wl_access_test.aln --require-lean
+./build/alien-run --lib-dir lib tests/run_os_net_wpa3_test.aln
+./build/alien-run --lib-dir lib tests/run_os_net_ble_test.aln
+./build/alien-run --lib-dir lib tests/run_os_net_wpan_test.aln
+./build/alien-run --lib-dir lib tests/run_os_net_wwan_test.aln
+./build/alien-run --lib-dir lib tests/run_os_net_wl_fuzz_test.aln
+
+# Verify 0 B wireless closure across wired/Wasm profiles and CRYPTO_HITS = 0
+./build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln
+
+# Run the compiled -O2 wireless benchmark and check Light/Dark SVG freshness
+./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_wireless_bench.aln --bin /tmp/aliennet_wl_bench
+/tmp/aliennet_wl_bench --check
+./build/alien-run --lib-dir lib bench/alien_os/gen_wireless_svgs.aln --check
+```
+
+---
+
+## Related Documentation
+
+- **[AlienOS Wireless Networking Specification (v3)](ALIEN-OS-WIRELESS-DESIGN.md):** Full architectural contract, lock ordering, hardware qualification flags, and `AOSWL1` wire layout.
+- **[AlienOS Networking & Proven Egress Specification](ALIEN-OS-NETWORKING-DESIGN.md):** Base `AOSN1`, `NetBroker` S0..S9 pipeline, and provenance lattice.
+- **[AlienOS App API & SDK](ALIEN-OS-API.md):** Capability-injected application and driver interfaces.
+- **[Verification & Security](verification-and-security.md):** Complete Lean 4 verification inventory and compiler security gates.
