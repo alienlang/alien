@@ -983,11 +983,11 @@
         "fsqrt" "fsin" "fcos" "fptan" "fpatan" "fprem" "fscale" "frndint" "fyl2x" "f2xm1" "fcmov"
         "ftst" "fxam" "finit" "fninit" "fclex" "fnclex" "fwait" "fsave" "fnsave" "frstor" "ffree"
         "fdecstp" "fincstp" "fnop" "fiadd" "fisub" "fimul" "fidiv" "ficom" "femms" "fxsave" "fxrstor"
-        "fbld" "fbstp" "fxtract" "frstpm" "fsetpm" "fndisi" "fneni" "clts"
+        "fbld" "fbstp" "fxtract" "frstpm" "fsetpm" "fnsetpm" "fndisi" "fdisi" "fneni" "feni" "clts"
         "emms" "wait" "xsave" "xrstor" "xsetbv" "xgetbv" "ldmxcsr" "stmxcsr" "vldmxcsr" "vstmxcsr"
         "movaps" "movups" "movdqa" "movdqu" "pxor" "vmov" "vpxor" "vzeroupper" "vzeroall"
         "kmov" "kand" "kor" "kxor" "knot" "kadd" "kshift" "ktest" "kortest"
-        "ldtilecfg" "sttilecfg" "tilezero" "tilerelease" "tileloadd" "tilestored" "tdpb"))
+        "ldtilecfg" "sttilecfg" "tile" "tdpb" "tdpf" "tcmm" "ttrans" "t2rpnt" "tconj"))
 
 ;; True when token `tok` is an x86-64 instruction prefix printed before the opcode mnemonic by objdump.
 (def- x86-insn-prefix-p ((tok str)) -> bool

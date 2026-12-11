@@ -1,0 +1,362 @@
+def inFix61 (n : Int) : Prop := -aFxHalf ≤ n ∧ n < aFxHalf
+
+theorem t1_profile_valid_exact (p : Int) :
+    touch_proto_ids_am_profile_valid_p_typed p = true ↔ p = 0 ∨ p = 1 ∨ p = 2
+
+theorem t2_profile_view_count_and_admitted (p k : Int) :
+    (touch_proto_ids_am_profile_view_count_typed 0 = 12 ∧
+     touch_proto_ids_am_profile_view_count_typed 1 = 12 ∧
+     touch_proto_ids_am_profile_view_count_typed 2 = 13) ∧
+    (touch_proto_ids_am_profile_view_admitted_p_typed p k = true ↔
+      ((p = 0 ∨ p = 1) ∧ 0 ≤ k ∧ k < 12) ∨ (p = 2 ∧ 0 ≤ k ∧ k < 13))
+
+theorem t3_profile_view_monotone (k : Int) :
+    (touch_proto_ids_am_profile_view_admitted_p_typed 0 k = true →
+      touch_proto_ids_am_profile_view_admitted_p_typed 1 k = true) ∧
+    (touch_proto_ids_am_profile_view_admitted_p_typed 1 k = true →
+      touch_proto_ids_am_profile_view_admitted_p_typed 2 k = true)
+
+theorem t4_profile_prop_i32_str_disjoint (p pid : Int) :
+    ¬ (touch_proto_ids_am_profile_prop_i32_p_typed p pid = true ∧
+       touch_proto_ids_am_profile_prop_str_p_typed p pid = true)
+
+theorem t5_profile_prop_i32_monotone (pid : Int) :
+    (touch_proto_ids_am_profile_prop_i32_p_typed 0 pid = true →
+      touch_proto_ids_am_profile_prop_i32_p_typed 1 pid = true) ∧
+    (touch_proto_ids_am_profile_prop_i32_p_typed 1 pid = true →
+      touch_proto_ids_am_profile_prop_i32_p_typed 2 pid = true)
+
+theorem t6_profile_prop_str_monotone (pid : Int) :
+    (touch_proto_ids_am_profile_prop_str_p_typed 0 pid = true →
+      touch_proto_ids_am_profile_prop_str_p_typed 1 pid = true) ∧
+    (touch_proto_ids_am_profile_prop_str_p_typed 1 pid = true →
+      touch_proto_ids_am_profile_prop_str_p_typed 2 pid = true)
+
+theorem t7_prop_i32_default_always_valid (pid : Int)
+    (h : touch_proto_ids_am_profile_prop_i32_p_typed 2 pid = true) :
+    touch_proto_ids_am_prop_i32_valid_p_typed pid (touch_proto_ids_am_prop_i32_default_typed pid) = true
+
+theorem t8_prop_i32_out_of_range_rejected (pid val : Int) (h : pid ≤ 0 ∨ pid ≥ 33) :
+    touch_proto_ids_am_prop_i32_valid_p_typed pid val = false
+
+theorem t9_event_hole10_permanently_rejected (p vk : Int) :
+    touch_proto_ids_am_profile_event_admitted_p_typed p 10 = false ∧
+    touch_proto_ids_am_profile_event_bindable_p_typed p vk 10 = false
+
+theorem t10_lifecycle_ui_v1_only_never_bindable (p vk : Int) :
+    (touch_proto_ids_am_profile_event_admitted_p_typed p 19 = true ↔ p = 2) ∧
+    touch_proto_ids_am_profile_event_bindable_p_typed p vk 19 = false
+
+theorem t11_event_bindable_implies_view_and_event_admitted (p vk ek : Int)
+    (h : touch_proto_ids_am_profile_event_bindable_p_typed p vk ek = true) :
+    touch_proto_ids_am_profile_view_admitted_p_typed p vk = true ∧
+    touch_proto_ids_am_profile_event_admitted_p_typed p ek = true
+
+theorem t12_native_event_only_on_native_view (p vk : Int) :
+    touch_proto_ids_am_profile_event_bindable_p_typed p vk 18 = true ↔ p = 2 ∧ vk = 12
+
+theorem t13_event_admitted_monotone (ek : Int) :
+    (touch_proto_ids_am_profile_event_admitted_p_typed 0 ek = true →
+      touch_proto_ids_am_profile_event_admitted_p_typed 1 ek = true) ∧
+    (touch_proto_ids_am_profile_event_admitted_p_typed 1 ek = true →
+      touch_proto_ids_am_profile_event_admitted_p_typed 2 ek = true)
+
+theorem t14_event_bindable_monotone (vk ek : Int) :
+    (touch_proto_ids_am_profile_event_bindable_p_typed 0 vk ek = true →
+      touch_proto_ids_am_profile_event_bindable_p_typed 1 vk ek = true) ∧
+    (touch_proto_ids_am_profile_event_bindable_p_typed 1 vk ek = true →
+      touch_proto_ids_am_profile_event_bindable_p_typed 2 vk ek = true)
+
+theorem t15_effect_and_cap_mask_monotone (p ef : Int) :
+    (touch_proto_ids_am_profile_effect_admitted_p_typed 0 ef = true ↔ 1 ≤ ef ∧ ef ≤ 5) ∧
+    (touch_proto_ids_am_profile_effect_admitted_p_typed 1 ef = true ↔ 1 ≤ ef ∧ ef ≤ 5) ∧
+    (touch_proto_ids_am_profile_effect_admitted_p_typed 2 ef = true ↔ 1 ≤ ef ∧ ef ≤ 6) ∧
+    (touch_proto_ids_am_profile_effect_admitted_p_typed 0 ef = true →
+      touch_proto_ids_am_profile_effect_admitted_p_typed 1 ef = true) ∧
+    (touch_proto_ids_am_profile_effect_admitted_p_typed 1 ef = true →
+      touch_proto_ids_am_profile_effect_admitted_p_typed 2 ef = true) ∧
+    touch_proto_ids_am_profile_cap_mask_typed 0 = 31 ∧
+    touch_proto_ids_am_profile_cap_mask_typed 1 = 31 ∧
+    touch_proto_ids_am_profile_cap_mask_typed 2 = 63 ∧
+    (p < 0 ∨ p ≥ 3 →
+      touch_proto_ids_am_profile_cap_mask_typed p = 0 ∧
+      touch_proto_ids_am_profile_effect_admitted_p_typed p ef = false)
+
+theorem t16_clamp_i64_bounds_and_idempotent (x lo hi : Int) (h : lo ≤ hi) :
+    lo ≤ touch_proto_ids_am_clamp_i64_typed x lo hi ∧
+    touch_proto_ids_am_clamp_i64_typed x lo hi ≤ hi ∧
+    touch_proto_ids_am_clamp_i64_typed (touch_proto_ids_am_clamp_i64_typed x lo hi) lo hi =
+      touch_proto_ids_am_clamp_i64_typed x lo hi
+
+theorem t17_lazy_phys_surface_double_window_span (scale : Int)
+    (hlo : 16 ≤ scale) (hhi : scale ≤ 128) :
+    let span := Int.fdiv (2097152 * 256) scale
+    touch_proto_ids_am_lazy_max_window_span_q4 (AVal.int scale) = AVal.int span ∧
+    touch_proto_ids_am_lazy_phys_surface_q4 (AVal.int scale) = AVal.int (2 * span) ∧
+    4194304 ≤ span ∧ span ≤ 33554432
+
+theorem t18_lazy_max_rows_bounded (scale item_h : Int)
+    (hs0 : 16 ≤ scale) (hs1 : scale ≤ 128) (hh0 : 16 ≤ item_h) (hh1 : item_h ≤ 65536) :
+    ∃ r : Int, touch_proto_ids_am_lazy_max_rows (AVal.int scale) (AVal.int item_h) = AVal.int r ∧
+      64 ≤ r ∧ r ≤ 256
+
+theorem t19_lazy_worst_vis_rows_bounded (total vp item_h : Int)
+    (ht0 : 0 ≤ total) (ht1 : total ≤ 1000000) (hv0 : -1000000 ≤ vp) (hv1 : vp ≤ 536870911)
+    (hh0 : 16 ≤ item_h) (hh1 : item_h ≤ 65536) :
+    ∃ w : Int, touch_proto_ids_am_lazy_worst_vis_rows (AVal.int total) (AVal.int vp) (AVal.int item_h) = AVal.int w ∧
+      0 ≤ w ∧ w ≤ total
+
+theorem t20_lazy_logical_base_bounded (orig span content_h scale : Int)
+    (ho0 : 0 ≤ orig) (ho1 : orig ≤ 100000000000)
+    (hsp0 : 0 ≤ span) (hsp1 : span ≤ 536870911)
+    (hc0 : 0 ≤ content_h) (hc1 : content_h ≤ 100000000000)
+    (hs0 : 16 ≤ scale) (hs1 : scale ≤ 128) :
+    let s_phys := 2 * Int.fdiv (2097152 * 256) scale
+    ∃ b : Int,
+      touch_proto_ids_am_lazy_logical_base_q4 (AVal.int orig) (AVal.int span) (AVal.int content_h) (AVal.int scale) = AVal.int b ∧
+      0 ≤ b ∧ b ≤ content_h ∧
+      (content_h ≤ s_phys → b = 0) ∧
+      (content_h > s_phys → b + s_phys ≤ content_h)
+
+theorem t21_lazy_viewport_covered_rejects_oob (y ch fh lb sp wo ws : Int) :
+    ((y < 0 ∨ (ch ≥ fh ∧ y > ch - fh) ∨ (ch < fh ∧ y > 0)) →
+      touch_proto_ids_am_lazy_is_viewport_covered_typed y ch fh lb sp wo ws = false) ∧
+    (0 ≤ y ∧ 0 < fh ∧ y + fh ≤ ch →
+      (touch_proto_ids_am_lazy_is_viewport_covered_typed y ch fh lb sp wo ws = true ↔
+        (ch ≤ sp ∨ (lb ≤ y ∧ y + fh ≤ lb + sp)) ∧
+        (wo ≤ y ∧ y + fh ≤ wo + ws)))
+
+theorem t22_cc_invert_involutive (cc : Int) (h0 : 0 ≤ cc) (h1 : cc < 16) :
+    touch_aot_arm64_enc_cc_invert_typed (touch_aot_arm64_enc_cc_invert_typed cc) = cc ∧
+    touch_aot_arm64_enc_cc_invert_typed cc ≠ cc ∧
+    0 ≤ touch_aot_arm64_enc_cc_invert_typed cc ∧
+    touch_aot_arm64_enc_cc_invert_typed cc < 16 ∧
+    (cc < 14 → touch_aot_arm64_enc_cc_invert_typed cc < 14)
+
+theorem t23_ins_add_sub_imm_u32_and_distinct (rd rn imm12 rd' rn' imm12' : Nat)
+    (hrd : rd < 32) (hrn : rn < 32) (himm : imm12 < 4096)
+    (hrd' : rd' < 32) (hrn' : rn' < 32) (himm' : imm12' < 4096) :
+    let w_add  := touch_aot_arm64_enc_ins_add_imm_typed (rd : Int) (rn : Int) (imm12 : Int)
+    let w_sub  := touch_aot_arm64_enc_ins_sub_imm_typed (rd : Int) (rn : Int) (imm12 : Int)
+    let w_adds := touch_aot_arm64_enc_ins_adds_imm_typed (rd : Int) (rn : Int) (imm12 : Int)
+    let w_subs := touch_aot_arm64_enc_ins_subs_imm_typed (rd : Int) (rn : Int) (imm12 : Int)
+    w_add  = ((2432696320 + imm12 * 1024 + rn * 32 + rd : Nat) : Int) ∧
+    w_sub  = ((3506438144 + imm12 * 1024 + rn * 32 + rd : Nat) : Int) ∧
+    w_adds = ((2969567232 + imm12 * 1024 + rn * 32 + rd : Nat) : Int) ∧
+    w_subs = ((4043309056 + imm12 * 1024 + rn * 32 + rd : Nat) : Int) ∧
+    0 ≤ w_add ∧ w_add < 4294967296 ∧
+    0 ≤ w_sub ∧ w_sub < 4294967296 ∧
+    0 ≤ w_adds ∧ w_adds < 4294967296 ∧
+    0 ≤ w_subs ∧ w_subs < 4294967296 ∧
+    w_add ≠ w_sub ∧ w_add ≠ w_adds ∧ w_add ≠ w_subs ∧
+    w_sub ≠ w_adds ∧ w_sub ≠ w_subs ∧ w_adds ≠ w_subs ∧
+    (w_add = touch_aot_arm64_enc_ins_add_imm_typed (rd' : Int) (rn' : Int) (imm12' : Int) →
+      rd = rd' ∧ rn = rn' ∧ imm12 = imm12') ∧
+    (w_sub = touch_aot_arm64_enc_ins_sub_imm_typed (rd' : Int) (rn' : Int) (imm12' : Int) →
+      rd = rd' ∧ rn = rn' ∧ imm12 = imm12') ∧
+    (w_adds = touch_aot_arm64_enc_ins_adds_imm_typed (rd' : Int) (rn' : Int) (imm12' : Int) →
+      rd = rd' ∧ rn = rn' ∧ imm12 = imm12') ∧
+    (w_subs = touch_aot_arm64_enc_ins_subs_imm_typed (rd' : Int) (rn' : Int) (imm12' : Int) →
+      rd = rd' ∧ rn = rn' ∧ imm12 = imm12')
+
+theorem t24_ins_cmp_cmn_imm_rd_xzr_and_distinct (rn imm12 : Nat)
+    (hrn : rn < 32) (himm : imm12 < 4096) :
+    touch_aot_arm64_enc_ins_cmp_imm_typed (rn : Int) (imm12 : Int) =
+      touch_aot_arm64_enc_ins_subs_imm_typed 31 (rn : Int) (imm12 : Int) ∧
+    touch_aot_arm64_enc_ins_cmn_imm_typed (rn : Int) (imm12 : Int) =
+      touch_aot_arm64_enc_ins_adds_imm_typed 31 (rn : Int) (imm12 : Int) ∧
+    touch_aot_arm64_enc_ins_cmp_imm_typed (rn : Int) (imm12 : Int) ≠
+      touch_aot_arm64_enc_ins_cmn_imm_typed (rn : Int) (imm12 : Int)
+
+theorem t25_ins_movz_movn_movk_u32_and_disjoint (rd imm16 hw rd' imm16' hw' : Nat)
+    (hrd : rd < 32) (himm : imm16 < 65536) (hhw : hw < 4)
+    (hrd' : rd' < 32) (himm' : imm16' < 65536) (hhw' : hw' < 4) :
+    let wz := touch_aot_arm64_enc_ins_movz_typed (rd : Int) (imm16 : Int) (hw : Int)
+    let wn := touch_aot_arm64_enc_ins_movn_typed (rd : Int) (imm16 : Int) (hw : Int)
+    let wk := touch_aot_arm64_enc_ins_movk_typed (rd : Int) (imm16 : Int) (hw : Int)
+    wz = ((3531603968 + hw * 2097152 + imm16 * 32 + rd : Nat) : Int) ∧
+    wn = ((2457862144 + hw * 2097152 + imm16 * 32 + rd : Nat) : Int) ∧
+    wk = ((4068474880 + hw * 2097152 + imm16 * 32 + rd : Nat) : Int) ∧
+    0 ≤ wz ∧ wz < 4294967296 ∧
+    0 ≤ wn ∧ wn < 4294967296 ∧
+    0 ≤ wk ∧ wk < 4294967296 ∧
+    wz ≠ wn ∧ wz ≠ wk ∧ wn ≠ wk ∧
+    (wz = touch_aot_arm64_enc_ins_movz_typed (rd' : Int) (imm16' : Int) (hw' : Int) →
+      rd = rd' ∧ imm16 = imm16' ∧ hw = hw') ∧
+    (wn = touch_aot_arm64_enc_ins_movn_typed (rd' : Int) (imm16' : Int) (hw' : Int) →
+      rd = rd' ∧ imm16 = imm16' ∧ hw = hw') ∧
+    (wk = touch_aot_arm64_enc_ins_movk_typed (rd' : Int) (imm16' : Int) (hw' : Int) →
+      rd = rd' ∧ imm16 = imm16' ∧ hw = hw')
+
+theorem t26_ins_b_bl_bcond_u32_and_disjoint (simm26 simm19 cc : Int) :
+    let wb := touch_aot_arm64_enc_ins_b_typed simm26
+    let wbl := touch_aot_arm64_enc_ins_bl_typed simm26
+    let wbc := touch_aot_arm64_enc_ins_bcond_typed cc simm19
+    let m26 := aFxAndInt simm26 67108863
+    let m19 := aFxAndInt simm19 524287
+    let m4  := aFxAndInt cc 15
+    wb  = 335544320 + m26 ∧
+    wbl = 2483027968 + m26 ∧
+    wbc = 1409286144 + m19 * 32 + m4 ∧
+    (wbc / 16) % 2 = 0 ∧
+    335544320 ≤ wb ∧ wb < 402653184 ∧
+    2483027968 ≤ wbl ∧ wbl < 2550136832 ∧
+    1409286144 ≤ wbc ∧ wbc < 1426063360 ∧
+    wb ≠ wbl ∧ wb ≠ wbc ∧ wbl ≠ wbc
+
+theorem t27_ins_ldr_str_x_u32_and_disjoint (rt rn uimm12 rt' rn' uimm12' : Nat)
+    (hrt : rt < 32) (hrn : rn < 32) (himm : uimm12 < 4096)
+    (hrt' : rt' < 32) (hrn' : rn' < 32) (himm' : uimm12' < 4096) :
+    let w_ldr := touch_aot_arm64_enc_ins_ldr_x_typed (rt : Int) (rn : Int) (uimm12 : Int)
+    let w_str := touch_aot_arm64_enc_ins_str_x_typed (rt : Int) (rn : Int) (uimm12 : Int)
+    w_ldr = ((4181721088 + uimm12 * 1024 + rn * 32 + rt : Nat) : Int) ∧
+    w_str = ((4177526784 + uimm12 * 1024 + rn * 32 + rt : Nat) : Int) ∧
+    0 ≤ w_ldr ∧ w_ldr < 4294967296 ∧
+    0 ≤ w_str ∧ w_str < 4294967296 ∧
+    w_ldr ≠ w_str ∧
+    (w_ldr = touch_aot_arm64_enc_ins_ldr_x_typed (rt' : Int) (rn' : Int) (uimm12' : Int) →
+      rt = rt' ∧ rn = rn' ∧ uimm12 = uimm12') ∧
+    (w_str = touch_aot_arm64_enc_ins_str_x_typed (rt' : Int) (rn' : Int) (uimm12' : Int) →
+      rt = rt' ∧ rn = rn' ∧ uimm12 = uimm12')
+
+theorem t28_ins_ret_nop_cset_csel_u32_and_fields (rd rn rm cc : Nat)
+    (hrd : rd < 32) (hrn : rn < 32) (hrm : rm < 32) (hcc : cc < 14) :
+    let w_nop  := touch_aot_arm64_enc_ins_nop_typed
+    let w_ret  := touch_aot_arm64_enc_ins_ret_typed (rn : Int)
+    let w_cset := touch_aot_arm64_enc_ins_cset_typed (rd : Int) (cc : Int)
+    let w_csel := touch_aot_arm64_enc_ins_csel_typed (rd : Int) (rn : Int) (rm : Int) (cc : Int)
+    w_nop  = 3573751839 ∧
+    w_ret  = ((3596550144 + rn * 32 : Nat) : Int) ∧
+    w_cset = ((2594113504 + (cc ^^^ 1) * 4096 + rd : Nat) : Int) ∧
+    w_csel = ((2592079872 + rm * 65536 + cc * 4096 + rn * 32 + rd : Nat) : Int) ∧
+    0 ≤ w_ret ∧ w_ret < 4294967296 ∧
+    0 ≤ w_cset ∧ w_cset < 4294967296 ∧
+    0 ≤ w_csel ∧ w_csel < 4294967296 ∧
+    w_nop ≠ w_ret ∧ w_nop ≠ w_cset ∧ w_nop ≠ w_csel ∧
+    w_ret ≠ w_cset ∧ w_ret ≠ w_csel ∧ w_cset ≠ w_csel
+
+theorem t29_varlist_clamp_height_and_lv2_len_bounds (h v : Int) (hv : inFix61 v) :
+    (16 ≤ touch_layout_v2_varlist_clamp_height_typed h ∧
+     touch_layout_v2_varlist_clamp_height_typed h ≤ 65536 ∧
+     touch_layout_v2_varlist_clamp_height_typed (touch_layout_v2_varlist_clamp_height_typed h) =
+       touch_layout_v2_varlist_clamp_height_typed h) ∧
+    (0 ≤ touch_layout_v2_lv2_len_typed v ∧
+     touch_layout_v2_lv2_len_typed v ≤ 536870911 ∧
+     (0 ≤ v ∧ v ≤ 536870911 → touch_layout_v2_lv2_len_typed v = v) ∧
+     (v < 0 → touch_layout_v2_lv2_len_typed v = 0) ∧
+     (v > 536870911 → touch_layout_v2_lv2_len_typed v = 536870911))
+
+theorem t30_layout_mirror_rtl_x_involutive (cw x w : Int)
+    (hcw : inFix61 cw) (hx : inFix61 x) (hw : inFix61 w)
+    (hm : inFix61 ((cw - x) - w)) :
+    touch_layout_v2_layout_mirror_rtl_x_typed cw
+      (touch_layout_v2_layout_mirror_rtl_x_typed cw x w) w = x ∧
+    (0 ≤ x ∧ x + w ≤ cw →
+      0 ≤ touch_layout_v2_layout_mirror_rtl_x_typed cw x w ∧
+      touch_layout_v2_layout_mirror_rtl_x_typed cw x w + w ≤ cw) ∧
+    touch_layout_v2_layout_mirror_rtl_x (AVal.int cw)
+      (touch_layout_v2_layout_mirror_rtl_x (AVal.int cw) (AVal.int x) (AVal.int w)) (AVal.int w) =
+      AVal.int x
+
+theorem t31_legacy_prop_helpers_and_i_mob_range (pid x : Int) :
+    (touch_proto_ids_am_prop_is_i32_typed pid = true ↔ 1 ≤ pid ∧ pid ≤ 17) ∧
+    (touch_proto_ids_am_prop_is_str_typed pid = true ↔ 100 ≤ pid ∧ pid ≤ 105) ∧
+    ¬ (touch_proto_ids_am_prop_is_i32_typed pid = true ∧ touch_proto_ids_am_prop_is_str_typed pid = true) ∧
+    touch_proto_ids_am_prop_is_i32_typed pid = touch_proto_ids_am_profile_prop_i32_p_typed 0 pid ∧
+    touch_proto_ids_am_prop_is_str_typed pid = touch_proto_ids_am_profile_prop_str_p_typed 0 pid ∧
+    (touch_proto_ids_am_i_mob_in_range_typed x = true ↔ -288230376151711744 ≤ x ∧ x ≤ 288230376151711743) ∧
+    (touch_proto_ids_am_i_mob_in_range_typed x = true → inFix61 x)
+
+theorem t32_ins_mov_u32_injective_and_distinct (rd rm rd' rm' rn cc : Nat)
+    (hrd : rd < 32) (hrm : rm < 32) (hrd' : rd' < 32) (hrm' : rm' < 32)
+    (hrn : rn < 32) (hcc : cc < 14) :
+    let w_mov := touch_aot_arm64_enc_ins_mov_typed (rd : Int) (rm : Int)
+    w_mov = ((2852127712 + rm * 65536 + rd : Nat) : Int) ∧
+    0 ≤ w_mov ∧ w_mov < 4294967296 ∧
+    (w_mov = touch_aot_arm64_enc_ins_mov_typed (rd' : Int) (rm' : Int) → rd = rd' ∧ rm = rm') ∧
+    w_mov ≠ touch_aot_arm64_enc_ins_nop_typed ∧
+    w_mov ≠ touch_aot_arm64_enc_ins_ret_typed (rn : Int) ∧
+    w_mov ≠ touch_aot_arm64_enc_ins_cset_typed (rd : Int) (cc : Int) ∧
+    w_mov ≠ touch_aot_arm64_enc_ins_csel_typed (rd : Int) (rn : Int) (rm : Int) (cc : Int)
+
+theorem t33_aval_proto_ids_bridge (p k pid val vk ek ef x lo hi : Int)
+    (hp : inFix61 p) (hk : inFix61 k) (hpid : inFix61 pid) (hval : inFix61 val)
+    (hvk : inFix61 vk) (hek : inFix61 ek) (hef : inFix61 ef)
+    (hx : inFix61 x) (hlo : inFix61 lo) (hhi : inFix61 hi) :
+    touch_proto_ids_am_profile_valid_p (AVal.int p) = aBool (touch_proto_ids_am_profile_valid_p_typed p) ∧
+    touch_proto_ids_am_profile_view_count (AVal.int p) = AVal.int (touch_proto_ids_am_profile_view_count_typed p) ∧
+    touch_proto_ids_am_profile_view_admitted_p (AVal.int p) (AVal.int k) =
+      aBool (touch_proto_ids_am_profile_view_admitted_p_typed p k) ∧
+    touch_proto_ids_am_profile_prop_i32_p (AVal.int p) (AVal.int pid) =
+      aBool (touch_proto_ids_am_profile_prop_i32_p_typed p pid) ∧
+    touch_proto_ids_am_profile_prop_str_p (AVal.int p) (AVal.int pid) =
+      aBool (touch_proto_ids_am_profile_prop_str_p_typed p pid) ∧
+    touch_proto_ids_am_profile_event_admitted_p (AVal.int p) (AVal.int ek) =
+      aBool (touch_proto_ids_am_profile_event_admitted_p_typed p ek) ∧
+    touch_proto_ids_am_profile_event_bindable_p (AVal.int p) (AVal.int vk) (AVal.int ek) =
+      aBool (touch_proto_ids_am_profile_event_bindable_p_typed p vk ek) ∧
+    touch_proto_ids_am_profile_effect_admitted_p (AVal.int p) (AVal.int ef) =
+      aBool (touch_proto_ids_am_profile_effect_admitted_p_typed p ef) ∧
+    touch_proto_ids_am_profile_cap_mask (AVal.int p) = AVal.int (touch_proto_ids_am_profile_cap_mask_typed p) ∧
+    touch_proto_ids_am_prop_is_i32 (AVal.int pid) = aBool (touch_proto_ids_am_prop_is_i32_typed pid) ∧
+    touch_proto_ids_am_prop_is_str (AVal.int pid) = aBool (touch_proto_ids_am_prop_is_str_typed pid) ∧
+    touch_proto_ids_am_prop_i32_default (AVal.int pid) = AVal.int (touch_proto_ids_am_prop_i32_default_typed pid) ∧
+    touch_proto_ids_am_prop_i32_valid_p (AVal.int pid) (AVal.int val) =
+      aBool (touch_proto_ids_am_prop_i32_valid_p_typed pid val) ∧
+    touch_proto_ids_am_i_mob_in_range (AVal.int x) = aBool (touch_proto_ids_am_i_mob_in_range_typed x) ∧
+    touch_proto_ids_am_clamp_i64 (AVal.int x) (AVal.int lo) (AVal.int hi) =
+      AVal.int (touch_proto_ids_am_clamp_i64_typed x lo hi)
+
+theorem t34_aval_arm64_enc_bridge (rd rn rm rt imm12 imm16 hw simm26 simm19 cc : Int)
+    (hrd : inFix61 rd) (hrn : inFix61 rn) (hrm : inFix61 rm) (hrt : inFix61 rt)
+    (hi12 : inFix61 imm12) (hi16 : inFix61 imm16) (hhw : inFix61 hw)
+    (hs26 : inFix61 simm26) (hs19 : inFix61 simm19) (hcc : inFix61 cc) :
+    touch_aot_arm64_enc_cc_invert (AVal.int cc) = AVal.int (touch_aot_arm64_enc_cc_invert_typed cc) ∧
+    touch_aot_arm64_enc_ins_mov (AVal.int rd) (AVal.int rm) = AVal.int (touch_aot_arm64_enc_ins_mov_typed rd rm) ∧
+    touch_aot_arm64_enc_ins_add_imm (AVal.int rd) (AVal.int rn) (AVal.int imm12) =
+      AVal.int (touch_aot_arm64_enc_ins_add_imm_typed rd rn imm12) ∧
+    touch_aot_arm64_enc_ins_sub_imm (AVal.int rd) (AVal.int rn) (AVal.int imm12) =
+      AVal.int (touch_aot_arm64_enc_ins_sub_imm_typed rd rn imm12) ∧
+    touch_aot_arm64_enc_ins_adds_imm (AVal.int rd) (AVal.int rn) (AVal.int imm12) =
+      AVal.int (touch_aot_arm64_enc_ins_adds_imm_typed rd rn imm12) ∧
+    touch_aot_arm64_enc_ins_subs_imm (AVal.int rd) (AVal.int rn) (AVal.int imm12) =
+      AVal.int (touch_aot_arm64_enc_ins_subs_imm_typed rd rn imm12) ∧
+    touch_aot_arm64_enc_ins_cmp_imm (AVal.int rn) (AVal.int imm12) =
+      AVal.int (touch_aot_arm64_enc_ins_cmp_imm_typed rn imm12) ∧
+    touch_aot_arm64_enc_ins_cmn_imm (AVal.int rn) (AVal.int imm12) =
+      AVal.int (touch_aot_arm64_enc_ins_cmn_imm_typed rn imm12) ∧
+    touch_aot_arm64_enc_ins_movz (AVal.int rd) (AVal.int imm16) (AVal.int hw) =
+      AVal.int (touch_aot_arm64_enc_ins_movz_typed rd imm16 hw) ∧
+    touch_aot_arm64_enc_ins_movn (AVal.int rd) (AVal.int imm16) (AVal.int hw) =
+      AVal.int (touch_aot_arm64_enc_ins_movn_typed rd imm16 hw) ∧
+    touch_aot_arm64_enc_ins_movk (AVal.int rd) (AVal.int imm16) (AVal.int hw) =
+      AVal.int (touch_aot_arm64_enc_ins_movk_typed rd imm16 hw) ∧
+    touch_aot_arm64_enc_ins_b (AVal.int simm26) = AVal.int (touch_aot_arm64_enc_ins_b_typed simm26) ∧
+    touch_aot_arm64_enc_ins_bl (AVal.int simm26) = AVal.int (touch_aot_arm64_enc_ins_bl_typed simm26) ∧
+    touch_aot_arm64_enc_ins_bcond (AVal.int cc) (AVal.int simm19) =
+      AVal.int (touch_aot_arm64_enc_ins_bcond_typed cc simm19) ∧
+    touch_aot_arm64_enc_ins_ldr_x (AVal.int rt) (AVal.int rn) (AVal.int imm12) =
+      AVal.int (touch_aot_arm64_enc_ins_ldr_x_typed rt rn imm12) ∧
+    touch_aot_arm64_enc_ins_str_x (AVal.int rt) (AVal.int rn) (AVal.int imm12) =
+      AVal.int (touch_aot_arm64_enc_ins_str_x_typed rt rn imm12) ∧
+    touch_aot_arm64_enc_ins_ret (AVal.int rn) = AVal.int (touch_aot_arm64_enc_ins_ret_typed rn) ∧
+    touch_aot_arm64_enc_ins_nop = AVal.int touch_aot_arm64_enc_ins_nop_typed ∧
+    touch_aot_arm64_enc_ins_cset (AVal.int rd) (AVal.int cc) =
+      AVal.int (touch_aot_arm64_enc_ins_cset_typed rd cc) ∧
+    touch_aot_arm64_enc_ins_csel (AVal.int rd) (AVal.int rn) (AVal.int rm) (AVal.int cc) =
+      AVal.int (touch_aot_arm64_enc_ins_csel_typed rd rn rm cc)
+
+theorem t35_aval_layout_v2_bridge (h v cw x w y ch fh lb sp wo ws : Int)
+    (hh : inFix61 h) (hv : inFix61 v) (hcw : inFix61 cw) (hx : inFix61 x) (hw : inFix61 w)
+    (hm : inFix61 ((cw - x) - w))
+    (hy : inFix61 y) (hch : inFix61 ch) (hfh : inFix61 fh) (hlb : inFix61 lb) (hsp : inFix61 sp)
+    (hwo : inFix61 wo) (hws : inFix61 ws) (hyfh : inFix61 (y + fh)) :
+    touch_layout_v2_varlist_clamp_height (AVal.int h) =
+      AVal.int (touch_layout_v2_varlist_clamp_height_typed h) ∧
+    touch_layout_v2_lv2_len (AVal.int v) =
+      AVal.int (touch_layout_v2_lv2_len_typed v) ∧
+    touch_layout_v2_layout_mirror_rtl_x (AVal.int cw) (AVal.int x) (AVal.int w) =
+      AVal.int (touch_layout_v2_layout_mirror_rtl_x_typed cw x w) ∧
+    touch_proto_ids_am_lazy_is_viewport_covered
+      (AVal.int y) (AVal.int ch) (AVal.int fh) (AVal.int lb) (AVal.int sp) (AVal.int wo) (AVal.int ws) =
+      aBool (touch_proto_ids_am_lazy_is_viewport_covered_typed y ch fh lb sp wo ws)
