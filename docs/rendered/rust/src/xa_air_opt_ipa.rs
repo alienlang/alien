@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 228 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4059,9 +4059,35 @@ fn xa_be_x64_ovf_del_overlap(keys: Val, off: Val, m: Val) -> Val {
     }
 }
 
+/// Collect all local label definitions `(0 lbl)` in `xs` into map `defs`.
+// local
+fn xa_be_x64_ovf_collect_defs(xs: Val, defs: Val) -> Val {
+    if xs.is_none() {
+        defs
+    } else {
+        let ins = head(xs);
+        xa_be_x64_ovf_collect_defs(tail(xs), (if (head(ins) == 0) { map_put(defs, nth(1, ins), true) } else { defs }))
+    }
+}
+
+/// True when `(7 tgt)` or `(9 tgt)` targets an external symbol that never reads `r11` as a live input.
+// local
+fn xa_be_x64_r11_ext_clobber_p(tgt: Val, defs: Val) -> Val {
+    (
+        stringp(tgt) &&
+        (
+            (!defs.contains_key(tgt)) &&
+            (
+                (!(tgt == "rt_tail_guard")) &&
+                ((!(tgt == "rt_tail_guard_chk")) && (string_find(tgt, "_r11", 0) < 0))
+            )
+        )
+    )
+}
+
 /// True when `r11` (scratch reg 11) is provably dead at the head of `xs` (overwritten or clobbered before any read).
 // local
-fn xa_be_x64_r11_dead_at_p(xs: Val) -> Val {
+fn xa_be_x64_r11_dead_at_p(xs: Val, defs: Val) -> Val {
     if xs.is_none() {
         None
     } else {
@@ -4073,8 +4099,10 @@ fn xa_be_x64_r11_dead_at_p(xs: Val) -> Val {
             true
         } else if (((op == 4) || (op == 70)) && (nth(1, ins) == 11)) {
             true
-        } else if ((op == 9) || (op == 7) || (op == 21)) {
+        } else if (op == 21) {
             true
+        } else if ((op == 9) || (op == 7)) {
+            xa_be_x64_r11_ext_clobber_p(nth(1, ins), defs)
         } else if ((op == 150) ||
             ((op == 1) && (!(nth(2, ins) == 11))) ||
             ((op == 2) && (!(nth(1, ins) == 11)) && (!(nth(2, ins) == 11))) ||
@@ -4085,7 +4113,7 @@ fn xa_be_x64_r11_dead_at_p(xs: Val) -> Val {
             ((op == 137) && (!(nth(1, ins) == 11))) ||
             ((op == 31) && (!(nth(1, ins) == 11))) ||
             ((op == 10) && (!(nth(1, ins) == 11)))) {
-            xa_be_x64_r11_dead_at_p(tail(xs))
+            xa_be_x64_r11_dead_at_p(tail(xs), defs)
         } else {
             None
         }
@@ -4116,9 +4144,77 @@ fn xa_be_x64_ovf_emit_imm150s(offs: Val, imm: Val, acc: Val) -> Val {
     }
 }
 
+/// Fail-closed check: true only when `ins` cannot modify `rbp` (reg 5), escape a frame address, or store into `[rbp-k]`.
+// local
+fn xa_be_x64_ovf_slot_safe_p(op: Val, ins: Val) -> Val {
+    let u = xa_be_x64_lv_sc_rw_mask(ins, 0);
+    if ((op == 2) && (nth(2, ins) == 5)) {
+        (!(nth(1, ins) == 5))
+    } else if ((u >= 0) && ((u & 32) == 0)) {
+        true
+    } else if ((op == 75) ||
+        (op == 82) ||
+        (op == 83) ||
+        (op == 85) ||
+        (op == 86) ||
+        (op == 87) ||
+        (op == 88) ||
+        (op == 89) ||
+        (op == 90) ||
+        (op == 91) ||
+        (op == 94) ||
+        (op == 99) ||
+        (op == 100) ||
+        (op == 101) ||
+        (op == 102) ||
+        (op == 116) ||
+        (op == 117) ||
+        (op == 118) ||
+        (op == 119) ||
+        (op == 152) ||
+        (op == 168) ||
+        (op == 179) ||
+        (op == 180) ||
+        (op == 181) ||
+        (op == 184) ||
+        (op == 185) ||
+        (op == 186) ||
+        (op == 191) ||
+        (op == 192) ||
+        (op == 193) ||
+        (op == 194) ||
+        (op == 195) ||
+        ((op >= 198) && (op <= 206)) ||
+        (op == 208) ||
+        (op == 209) ||
+        ((op >= 212) && (op <= 226))) {
+        true
+    } else if ((op == 79) || (op == 81) || (op == 92) || (op == 95) || (op == 97) || (op == 114)) {
+        (!(nth(2, ins) == 5))
+    } else if ((op == 57) ||
+        (op == 58) ||
+        (op == 63) ||
+        (op == 64) ||
+        (op == 65) ||
+        (op == 66) ||
+        (op == 67) ||
+        (op == 80) ||
+        (op == 84) ||
+        (op == 93) ||
+        (op == 137) ||
+        (op == 138) ||
+        (op == 183) ||
+        (op == 207) ||
+        (op == 238)) {
+        (!(nth(1, ins) == 5))
+    } else {
+        None
+    }
+}
+
 /// Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
 // local
-fn xa_be_x64_fwd_imm_ovf_loop(xs: Val, safe_slot_min: Val, reg_m: Val, slot_m: Val, acc: Val, chg: Val) -> Val {
+fn xa_be_x64_fwd_imm_ovf_loop(xs: Val, safe_slot_min: Val, defs: Val, reg_m: Val, slot_m: Val, acc: Val, chg: Val) -> Val {
     if xs.is_none() {
         cons((if al_truthy(&(chg)) { reverse(acc) } else { None }), chg)
     } else {
@@ -4130,23 +4226,23 @@ fn xa_be_x64_fwd_imm_ovf_loop(xs: Val, safe_slot_min: Val, reg_m: Val, slot_m: V
             let tk = xa_be_x64_ovf_take_r11_tcstores(r1, None);
             let offs = head(tk);
             let rest = tail(tk);
-            if (pairp(offs) && al_truthy(&(xa_be_x64_r11_dead_at_p(rest)))) {
-                xa_be_x64_fwd_imm_ovf_loop(rest, safe_slot_min, map_del(reg_m, 11), slot_m, xa_be_x64_ovf_emit_imm150s(reverse(offs), imm, acc), true)
+            if (pairp(offs) && al_truthy(&(xa_be_x64_r11_dead_at_p(rest, defs)))) {
+                xa_be_x64_fwd_imm_ovf_loop(rest, safe_slot_min, defs, map_del(reg_m, 11), slot_m, xa_be_x64_ovf_emit_imm150s(reverse(offs), imm, acc), true)
             } else {
-                xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, map_put(reg_m, 11, imm), slot_m, cons(ins, acc), chg)
+                xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, map_put(reg_m, 11, imm), slot_m, cons(ins, acc), chg)
             }
         } else if ((op == 142) && (nth(1, ins) == 5) && (nth(2, ins) < 0) && (nth(2, ins) >= safe_slot_min)) {
             let off = nth(2, ins);
             let imm = nth(3, ins);
             let sm0 = xa_be_x64_ovf_del_overlap(map_keys(slot_m), off, slot_m);
             let sm1 = (if al_truthy(&(xa_be_x64_ovf_i32_p(imm))) { map_put(sm0, off, imm) } else { sm0 });
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, reg_m, sm1, cons(ins, acc), chg)
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, sm1, cons(ins, acc), chg)
         } else if ((op == 3) && (nth(1, ins) == 5) && (nth(2, ins) < 0) && (nth(2, ins) >= safe_slot_min)) {
             let off = nth(2, ins);
             let src = nth(3, ins);
             let sm0 = xa_be_x64_ovf_del_overlap(map_keys(slot_m), off, slot_m);
             let sm1 = (if reg_m.contains_key(src) { map_put(sm0, off, reg_m.get(src)) } else { sm0 });
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, reg_m, sm1, cons(ins, acc), chg)
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, sm1, cons(ins, acc), chg)
         } else if ((op == 4) && (!(nth(1, ins) == 4)) && (!(nth(1, ins) == 5))) {
             let r = nth(1, ins);
             let imm = nth(2, ins);
@@ -4155,39 +4251,15 @@ fn xa_be_x64_fwd_imm_ovf_loop(xs: Val, safe_slot_min: Val, reg_m: Val, slot_m: V
             } else {
                 map_del(reg_m, r)
             };
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, rm1, slot_m, cons(ins, acc), chg)
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, rm1, slot_m, cons(ins, acc), chg)
         } else if ((op == 163) && (nth(1, ins) == nth(2, ins)) && (!(nth(1, ins) == 4)) && (!(nth(1, ins) == 5))) {
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, map_put(reg_m, nth(1, ins), 0), slot_m, cons(ins, acc), chg)
-        } else if ((op == 0) ||
-            (op == 5) ||
-            (op == 6) ||
-            (op == 7) ||
-            (op == 8) ||
-            (op == 9) ||
-            (op == 21) ||
-            (op == 53) ||
-            (op == 59) ||
-            (op == 60) ||
-            (op == 18) ||
-            (op == 19) ||
-            (op == 20)) {
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, HashMap::new(), HashMap::new(), cons(ins, acc), chg)
-        } else if ((((op == 39) ||
-                    (op == 136) ||
-                    (op == 144) ||
-                    (op == 96) ||
-                    (op == 98) ||
-                    (op == 115) ||
-                    (op == 3) ||
-                    (op == 142)) &&
-                (nth(1, ins) == 5)) ||
-            (((op == 41) || (op == 43) || (op == 45) || (op == 188) || (op == 211)) &&
-                ((nth(1, ins) == 5) || (nth(2, ins) == 5)))) {
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, HashMap::new(), HashMap::new(), cons(ins, acc), chg)
-        } else if ((op == 71) || (op == 150) || (op == 3) || (op == 142)) {
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, reg_m, slot_m, cons(ins, acc), chg)
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, map_put(reg_m, nth(1, ins), 0), slot_m, cons(ins, acc), chg)
+        } else if ((op == 71) || (op == 150) || (((op == 3) || (op == 142)) && (!(nth(1, ins) == 5)))) {
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, reg_m, slot_m, cons(ins, acc), chg)
+        } else if al_truthy(&(xa_be_x64_ovf_slot_safe_p(op, ins))) {
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, HashMap::new(), slot_m, cons(ins, acc), chg)
         } else {
-            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, HashMap::new(), slot_m, cons(ins, acc), chg)
+            xa_be_x64_fwd_imm_ovf_loop(r1, safe_slot_min, defs, HashMap::new(), HashMap::new(), cons(ins, acc), chg)
         }
     }
 }
@@ -4197,7 +4269,8 @@ pub fn xa_be_x64_fwd_imm_ovf_stores(ir: Val, safe_slot_min: Val) -> Val {
     if (ir.is_none() || (safe_slot_min >= 0)) {
         ir
     } else {
-        let r = xa_be_x64_fwd_imm_ovf_loop(ir, safe_slot_min, HashMap::new(), HashMap::new(), None, None);
+        let defs = xa_be_x64_ovf_collect_defs(ir, HashMap::new());
+        let r = xa_be_x64_fwd_imm_ovf_loop(ir, safe_slot_min, defs, HashMap::new(), HashMap::new(), None, None);
         if al_truthy(&(tail(r))) {
             head(r)
         } else {
@@ -4359,7 +4432,7 @@ fn xa_be_x64_tc_ovf_cfg_build(xs: Val, cur_lbl: Val, defs: Val, succs_m: Val) ->
                 succs_m
             };
             xa_be_x64_tc_ovf_cfg_build(r1, None, defs, sm1)
-        } else if ((op == 21) || (op == 75) || (op == 9)) {
+        } else if ((op == 21) || (op == 9)) {
             xa_be_x64_tc_ovf_cfg_build(r1, None, defs, succs_m)
         } else {
             xa_be_x64_tc_ovf_cfg_build(r1, cur_lbl, defs, succs_m)
@@ -4503,8 +4576,6 @@ fn xa_be_x64_tc_ovf_find_slots(xs: Val, ref_lbls: Val, wr_cnt: Val, bad_slot: Va
             (op == 10) ||
             (op == 22) ||
             (op == 28) ||
-            (op == 31) ||
-            (op == 137) ||
             (op == 150) ||
             (op == 71) ||
             (op == 18) ||
@@ -4519,7 +4590,8 @@ fn xa_be_x64_tc_ovf_find_slots(xs: Val, ref_lbls: Val, wr_cnt: Val, bad_slot: Va
             (op == 16) ||
             (op == 70) ||
             ((op >= 23) && (op <= 27)) ||
-            ((op >= 32) && (op <= 36)) ||
+            ((op >= 31) && (op <= 36)) ||
+            (op == 137) ||
             (op == 163)) {
             xa_be_x64_tc_ovf_find_slots(tail(xs), ref_lbls, wr_cnt, bad_slot, map_del(reg_m, nth(1, ins)), slot_m)
         } else {
@@ -4530,7 +4602,7 @@ fn xa_be_x64_tc_ovf_find_slots(xs: Val, ref_lbls: Val, wr_cnt: Val, bad_slot: Va
 
 /// Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
 // local
-fn xa_be_x64_tc_ovf_rewrite(xs: Val, slot_m: Val, acc: Val) -> Val {
+fn xa_be_x64_tc_ovf_rewrite(xs: Val, slot_m: Val, defs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
@@ -4548,14 +4620,14 @@ fn xa_be_x64_tc_ovf_rewrite(xs: Val, slot_m: Val, acc: Val) -> Val {
                     ((nth(1, n1) == 5) && ((nth(3, n1) == 11) && slot_m.contains_key(nth(2, n1))))
                 )
             })) &&
-            al_truthy(&(xa_be_x64_r11_dead_at_p(tail(r1))))) {
-            xa_be_x64_tc_ovf_rewrite(tail(r1), slot_m, acc)
+            al_truthy(&(xa_be_x64_r11_dead_at_p(tail(r1), defs)))) {
+            xa_be_x64_tc_ovf_rewrite(tail(r1), slot_m, defs, acc)
         } else if ((op == 3) && (nth(1, ins) == 5) && slot_m.contains_key(nth(2, ins))) {
-            xa_be_x64_tc_ovf_rewrite(r1, slot_m, acc)
+            xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, acc)
         } else if ((op == 2) && (nth(2, ins) == 5) && slot_m.contains_key(nth(3, ins))) {
-            xa_be_x64_tc_ovf_rewrite(r1, slot_m, cons(vec![70, nth(1, ins), slot_m.get(nth(3, ins))], acc))
+            xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, cons(vec![70, nth(1, ins), slot_m.get(nth(3, ins))], acc))
         } else {
-            xa_be_x64_tc_ovf_rewrite(r1, slot_m, cons(ins, acc))
+            xa_be_x64_tc_ovf_rewrite(r1, slot_m, defs, cons(ins, acc))
         }
     }
 }
@@ -4578,7 +4650,7 @@ pub fn xa_be_x64_tc_ovf_leaf_fwd(ir: Val) -> Val {
                 if (slot_m.len() == 0) {
                     ir
                 } else {
-                    xa_be_x64_tc_ovf_rewrite(ir, slot_m, None)
+                    xa_be_x64_tc_ovf_rewrite(ir, slot_m, defs, None)
                 }
             }
         }
@@ -4735,9 +4807,13 @@ fn xa_air_ipa_fix_op_p(opnd: Val, blks: Val, vt: Val, inc_m: Val, fuel: i64) -> 
             let blk = al_vec_ref(blks, nth(3, ve));
             let pos = xa_air_ipa_fix_bp_pos(xa_air_blk_params(blk), vn, 0);
             let eds = inc_m.get(xa_air_blk_name(blk));
-            if (pos >= 0) {
-                if pairp(eds) {
-                    xa_air_ipa_fix_edges_ok_p(eds, pos, blks, vt, inc_m, al_wrap((fuel - 1)))
+            if (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))))) {
+                if (pos >= 0) {
+                    if pairp(eds) {
+                        xa_air_ipa_fix_edges_ok_p(eds, pos, blks, vt, inc_m, al_wrap((fuel - 1)))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
