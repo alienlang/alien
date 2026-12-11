@@ -1565,7 +1565,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Reject modes that do not compile user code through a verified native backend.
+/// Reject modes that do not compile user code through a verified backend.
 // local
 [[nodiscard]] AlVal xac_verify_ir_conflict_err(XacOpts opts) {
   if (al_truthy(al_get(opts, "verify-ir"))) {
@@ -1578,12 +1578,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
             return al_or(
               al_if(al_truthy(al_get(opts, "assemble")), [&]() { return "--assemble"; }, [&]() { return nullptr; }),
               [&]() -> AlVal {
-                return al_or(
-                  al_if(al_truthy(al_get(opts, "acr")), [&]() { return "--acr"; }, [&]() { return nullptr; }),
-                  [&]() -> AlVal {
-                    return al_if(al_truthy(xac_wasm_target_p(opts)), [&]() { return "--target wasm32"; }, [&]() { return nullptr; });
-                  }
-                );
+                return al_if(al_truthy(al_get(opts, "acr")), [&]() { return "--acr"; }, [&]() { return nullptr; });
               }
             );
           }

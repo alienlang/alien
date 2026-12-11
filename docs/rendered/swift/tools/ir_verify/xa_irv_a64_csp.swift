@@ -1005,7 +1005,14 @@ private func xavA64CspRtNogcNames() -> [Any] {
         "rt_ffi_write_zigzag_from",
         "rt_ffi_write_zigzag_array",
         "rt_ffi_write_bytes",
-        "rt_ffi_write_i64_dec"
+        "rt_ffi_write_i64_dec",
+        "rt_ext_bytes_f32_dot_at_u",
+        "rt_ext_bytes_f32_l2_at_u",
+        "rt_r5_fdct8x8_hw",
+        "rt_r5_idct8x8_hw",
+        "rt_r5_png_unfilter_hw",
+        "rt_r5_vp8_lpf_hw",
+        "rt_r5_vp8l_xform_hw"
     ]
 }
 

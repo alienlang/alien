@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 151 fns, 0 structs | 18 effectful]
+% [Alien pure view (erlang) | 161 fns, 0 structs | 20 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
--export([xat_phase0_t7_selfcheck/0, xat_phase0_t9a_selfcheck/0, xat_phase0_t9b_selfcheck/0, xat_phase0_t11_selfcheck/0, xat_phase0_t9c_selfcheck/0, xat_phase0_regress_lint/1, xat_phase0_regress_lint_loop/2, xat_sl_root/1, xat_sl_loc/1, xat_sl_scan_defs/1, xat_sl_parse_ratchet/1, xat_sl_check/2, xat_sl_errs/1, xat_sl_discover/1, xat_phase0_size_lint/1, xat_phase0_r2_lint/1, xat_phase0_modlist_sync/1, xat_phase0_t18_selfcheck/1, xat_phase0_size_lint_selfcheck/0, xat_phase0_init_prefix_budget/0, xat_phase0_init_prefix_host_p/1, xat_phase0_init_prefix/1, xat_run_phase0/1, xat_ir_test_args_str/0, xat_t18c_bor_head_p/1, xat_phase0_t18c_borrow_guard/1, xat_t18c_guard_loop/1, xat_phase0_t18c_guard_selfcheck/0, xat_phase0_forward_macro_guard/1, xat_phase0_forward_macro_guard_compiler/1, xat_phase0_forward_macro_selfcheck/0]).
+-export([xat_phase0_t7_selfcheck/0, xat_phase0_t9a_selfcheck/0, xat_phase0_t9b_selfcheck/0, xat_phase0_t11_selfcheck/0, xat_phase0_t9c_selfcheck/0, xat_phase0_regress_lint/1, xat_phase0_regress_lint_loop/2, xat_sl_root/1, xat_sl_loc/1, xat_sl_scan_defs/1, xat_sl_parse_ratchet/1, xat_sl_check/2, xat_sl_errs/1, xat_sl_discover/1, xat_phase0_size_lint/1, xat_phase0_r2_lint/1, xat_phase0_modlist_sync/1, xat_phase0_t18_selfcheck/1, xat_phase0_irv_parity/1, xat_phase0_size_lint_selfcheck/0, xat_phase0_init_prefix_budget/0, xat_phase0_init_prefix_host_p/1, xat_phase0_init_prefix/1, xat_run_phase0/1, xat_ir_test_args_str/0, xat_t18c_bor_head_p/1, xat_phase0_t18c_borrow_guard/1, xat_t18c_guard_loop/1, xat_phase0_t18c_guard_selfcheck/0, xat_phase0_forward_macro_guard/1, xat_phase0_forward_macro_guard_compiler/1, xat_phase0_forward_macro_selfcheck/0]).
 
 %% Verify Phase 0 auditor handles Wave T7 forms (typed lambda/bind, effect-poly def, ?/tuple/future/values) while catching bugs and non-tail recursion.
 xat_phase0_t7_selfcheck() ->
@@ -2427,6 +2427,270 @@ xat_sl_selfcheck_scan() ->
         ]
     ).
 
+%% Return top-level `def`/`def-` forms in `forms` whose name is in `names`.
+% local
+xat_irvp_defs(Forms, Names, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Forms),
+            xat_irvp_defs(
+                al_cdr(Forms),
+                Names,
+                case ((is_list(F) andalso F =/= []) andalso
+                    al_pairp(al_cdr(F)) andalso
+                    is_atom(al_car(F)) andalso
+                    is_atom(al_car(al_cdr(F))) andalso
+                    ((al_str(al_car(F)) =:= "def") orelse (al_str(al_car(F)) =:= "def-")) andalso
+                    al_truthy(xat_member_str_p(al_str(al_car(al_cdr(F))), Names))) of
+                    true -> al_cons(F, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Collect string literals inside S-expression worklist `todo` matching predicate `pred` into set map `acc`.
+% local
+xat_irvp_strs(Todo, Pred, Acc) ->
+    case (Todo =:= nil orelse Todo =:= []) of
+        true -> Acc;
+        false ->
+            X = al_car(Todo),
+            R = al_cdr(Todo),
+            case is_list(X) of
+                true -> xat_irvp_strs(
+                    R,
+                    Pred,
+                    case al_truthy(Pred(X)) of
+                        true -> al_put(Acc, X, true);
+                        false -> Acc
+                    end
+                );
+                false -> case (is_list(X) andalso X =/= []) of
+                    true -> xat_irvp_strs([al_car(X) | al_cons(al_cdr(X), R)], Pred, Acc);
+                    false -> xat_irvp_strs(R, Pred, Acc)
+                end
+            end
+    end.
+
+%% True when string `s` is an `rt_*` runtime symbol literal.
+% local
+xat_irvp_rt_p(S) ->
+    ((al_len(S) > 3) andalso (al_sub(S, 0, 3) =:= "rt_")).
+
+%% Return the first key in list `ks` absent from map `have`, or nil.
+% local
+xat_irvp_first_missing(Ks, Have) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> nil;
+        false -> case al_null(maps:get(al_car(Ks), Have, nil)) of
+            true -> al_car(Ks);
+            false -> xat_irvp_first_missing(al_cdr(Ks), Have)
+        end
+    end.
+
+%% Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses in worklist `todo`.
+% local
+xat_irvp_bi_pairs(Todo, Acc) ->
+    case (Todo =:= nil orelse Todo =:= []) of
+        true -> Acc;
+        false ->
+            X = al_car(Todo),
+            R = al_cdr(Todo),
+            case (not (is_list(X) andalso X =/= [])) of
+                true -> xat_irvp_bi_pairs(R, Acc);
+                false ->
+                    Hit = case al_pairp(al_car(X)) of
+                        true ->
+                            case al_pairp(al_cdr(X)) of
+                                true ->
+                                    case al_pairp(al_car(al_cdr(X))) of
+                                        true ->
+                                            case al_null(al_cdr(al_cdr(X))) of
+                                                true ->
+                                                    begin
+                                                        Tst = al_car(X),
+                                                        Res = al_car(al_cdr(X)),
+                                                        ((al_car(Tst) =:= equal) andalso
+                                                            al_pairp(al_cdr(Tst)) andalso
+                                                            (al_car(al_cdr(Tst)) =:= name) andalso
+                                                            al_pairp(al_cdr(al_cdr(Tst))) andalso
+                                                            is_list(al_nth(2, Tst)) andalso
+                                                            (al_car(Res) =:= list) andalso
+                                                            (xat_list_len(Res) =:= 4) andalso
+                                                            is_list(al_nth(3, Res)) andalso
+                                                            (al_len(al_nth(3, Res)) > 7) andalso
+                                                            (al_sub(al_nth(3, Res), 0, 7) =:= "rt_clo_"))
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    xat_irvp_bi_pairs(
+                        [al_car(X) | al_cons(al_cdr(X), R)],
+                        case al_truthy(Hit) of
+                            true -> al_cons(al_cons(al_nth(2, al_car(X)), al_nth(3, al_car(al_cdr(X)))), Acc);
+                            false -> Acc
+                        end
+                    )
+            end
+    end.
+
+%% Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`.
+% local
+xat_irvp_bclo_descs(Todo, Acc) ->
+    case (Todo =:= nil orelse Todo =:= []) of
+        true -> Acc;
+        false ->
+            X = al_car(Todo),
+            R = al_cdr(Todo),
+            case (not (is_list(X) andalso X =/= [])) of
+                true -> xat_irvp_bclo_descs(R, Acc);
+                false ->
+                    Acc1 = case (is_list(al_car(X)) andalso al_pairp(al_cdr(X)) andalso is_number(al_car(al_cdr(X)))) of
+                        true -> al_put(Acc, ("rt_clo_" ++ al_car(X)), true);
+                        false -> Acc
+                    end,
+                    xat_irvp_bclo_descs([al_car(X) | al_cons(al_cdr(X), R)], Acc1)
+            end
+    end.
+
+%% Return the first builtin in `pairs` whose closure is in `descs` but whose name is absent from `have`, or nil.
+% local
+xat_irvp_bclo_missing(Pairs, Descs, Have) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> nil;
+        false ->
+            P = al_car(Pairs),
+            case ((not al_null(maps:get(al_cdr(P), Descs, nil))) andalso al_null(maps:get(al_car(P), Have, nil))) of
+                true -> al_car(P);
+                false -> xat_irvp_bclo_missing(al_cdr(Pairs), Descs, Have)
+            end
+    end.
+
+%% Parse top-level forms of `rel` under `root` and extract definitions named in `names`.
+% local
+% !caps: !fs-ro
+xat_irvp_read_defs(Root, Rel, Names) ->
+    xat_irvp_defs(xa_std_parse_lisp(read_file(xat_path_join(Root, Rel))), Names, nil).
+
+%% Self-check for the Phase 0 compiler<->verifier helper-table parity helpers (both directions & empty-def refusal).
+% local
+xat_irvp_selfcheck() ->
+    SrcM = xat_irvp_strs(
+        xat_irvp_defs(
+            xa_std_parse_lisp("(def f () (or (equal x \"rt_a\") (equal x \"rt_b\")))"),
+            ["f"],
+            nil
+        ),
+        fun xat_irvp_rt_p/1,
+        #{}
+    ),
+    IrvOk = al_put(al_put(#{}, "rt_a", true), "rt_b", true),
+    IrvMiss = al_put(#{}, "rt_a", true),
+    IrvExtra = al_put(al_put(al_put(#{}, "rt_a", true), "rt_b", true), "rt_stale", true),
+    xat_first_err(
+        [
+            case al_null(xat_irvp_first_missing(maps:keys(SrcM), IrvOk)) of
+                true -> nil;
+                false -> "irv-parity false positive"
+            end,
+            case (xat_irvp_first_missing(maps:keys(SrcM), IrvMiss) =:= "rt_b") of
+                true -> nil;
+                false -> "irv-parity missed dropped rt_b"
+            end,
+            case (xat_irvp_first_missing(maps:keys(IrvExtra), SrcM) =:= "rt_stale") of
+                true -> nil;
+                false -> "irv-parity missed stale verifier helper"
+            end,
+            case (xat_irvp_bclo_missing([al_cons("foo", "rt_clo_foo")], al_put(#{}, "rt_clo_foo", true), #{}) =:= "foo") of
+                true -> nil;
+                false -> "irv-parity missed dropped builtin closure"
+            end
+        ]
+    ).
+
+%% Phase 0 compiler<->verifier helper-table parity gate: verifies bidirectional AArch64 nogc equality,
+%% x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing/empty defs.
+% !caps: !fs-ro
+xat_phase0_irv_parity(Root) ->
+    case ((not al_truthy(xat_stat_exists(xat_path_join(Root, "tools/ir_verify/xa_irv_a64_csp.aln")))) orelse
+        (not al_truthy(xat_stat_exists(xat_path_join(Root, "src/xa_be_a64_abi.aln"))))) of
+        true -> nil;
+        false ->
+            A64Src = xat_irvp_strs(
+                (xat_irvp_read_defs(Root, "src/xa_be_a64_abi.aln", ["xa-be-a64-rt-nogc-p"]) ++ (xat_irvp_read_defs(Root, "src/xa_air.aln", ["xa-air-ffi-nogc-p"]) ++ xat_irvp_read_defs(
+                    Root,
+                    "src/xa_comp_word.aln",
+                    ["xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"]
+                ))),
+                fun xat_irvp_rt_p/1,
+                #{}
+            ),
+            A64Irv = xat_irvp_strs(
+                xat_irvp_read_defs(Root, "tools/ir_verify/xa_irv_a64_csp.aln", ["xav-a64-csp-rt-nogc-names"]),
+                fun xat_irvp_rt_p/1,
+                #{}
+            ),
+            MA64 = xat_irvp_first_missing(maps:keys(A64Src), A64Irv),
+            XA64 = xat_irvp_first_missing(maps:keys(A64Irv), A64Src),
+            FpxSrc = xat_irvp_strs(
+                xat_irvp_read_defs(Root, "src/xa_be_x64.aln", ["xa-be-x64-fpx-soft-nogc-p"]),
+                fun xat_irvp_rt_p/1,
+                #{}
+            ),
+            FpxIrv = xat_irvp_strs(
+                xat_irvp_read_defs(Root, "tools/ir_verify/xa_irv_core.aln", ["xav-rt-strict-noalloc-set"]),
+                fun xat_irvp_rt_p/1,
+                #{}
+            ),
+            MFpx = xat_irvp_first_missing(maps:keys(FpxSrc), FpxIrv),
+            BiPairs = xat_irvp_bi_pairs(xa_std_parse_lisp(read_file(xat_path_join(Root, "src/xa_comp_mac.aln"))), nil),
+            BcloDescs = xat_irvp_bclo_descs(
+                xat_irvp_read_defs(
+                    Root,
+                    "src/xa_air_rt_link.aln",
+                    ["xa-air-rt-bclo-table-a", "xa-air-rt-bclo-table-b"]
+                ),
+                #{}
+            ),
+            BcloIrv = xat_irvp_strs(
+                xat_irvp_read_defs(Root, "tools/ir_verify/xa_irv_air.aln", ["xav-air-builtin-clo-names"]),
+                fun(S) -> is_list(S) end,
+                #{}
+            ),
+            MBclo = xat_irvp_bclo_missing(BiPairs, BcloDescs, BcloIrv),
+            case (al_len(A64Src) < 150) of
+                true -> "failed to extract AArch64 nogc helpers from src/ (check predicate names)";
+                false -> case (al_len(FpxSrc) < 8) of
+                    true -> "failed to extract x86-64 fpx-soft nogc helpers from src/xa_be_x64.aln";
+                    false -> case (xat_list_len(BiPairs) < 100) of
+                        true -> "failed to extract xa-builtin-info clauses from src/xa_comp_mac.aln";
+                        false -> case (al_len(BcloDescs) < 100) of
+                            true -> "failed to extract xa-air-rt-bclo-table descriptors from src/xa_air_rt_link.aln";
+                            false -> case (not (MA64 =:= nil orelse MA64 =:= [])) of
+                                true -> ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) missing compiler nogc helper: " ++ MA64);
+                                false -> case (not (XA64 =:= nil orelse XA64 =:= [])) of
+                                    true -> ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) has stale/unsound nogc helper absent from src/: " ++ XA64);
+                                    false -> case (not (MFpx =:= nil orelse MFpx =:= [])) of
+                                        true -> ("tools/ir_verify/xa_irv_core.aln (xav-rt-strict-noalloc-set) missing fpx-soft nogc helper: " ++ MFpx);
+                                        false -> case (not (MBclo =:= nil orelse MBclo =:= [])) of
+                                            true -> ("tools/ir_verify/xa_irv_air.aln (xav-air-builtin-clo-names) missing bclo builtin: " ++ MBclo);
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
 %% Phase 0 unit self-test for the size ratchet lint and module-list parity helpers (positive and negative fixtures).
 xat_phase0_size_lint_selfcheck() ->
     Mk = "all:\nCOMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln)\nX := 1\n",
@@ -2471,7 +2735,8 @@ xat_phase0_size_lint_selfcheck() ->
             end,
             xat_sl_selfcheck_schema(),
             xat_sl_selfcheck_caps(),
-            xat_sl_selfcheck_scan()
+            xat_sl_selfcheck_scan(),
+            xat_irvp_selfcheck()
         ]
     ).
 
@@ -2706,6 +2971,24 @@ xat_run_phase0(Cfg) ->
                                                                 true -> nil;
                                                                 false -> xat_phase0_r2_lint(Root)
                                                             end,
+                                                            IrvpErr = case (al_truthy(Dups) orelse
+                                                                al_truthy(W12Sc) orelse
+                                                                al_truthy(T7Sc) orelse
+                                                                al_truthy(T9aSc) orelse
+                                                                al_truthy(T9bSc) orelse
+                                                                al_truthy(T9cSc) orelse
+                                                                al_truthy(T11Sc) orelse
+                                                                al_truthy(SlSc) orelse
+                                                                al_truthy(ObjErr) orelse
+                                                                al_truthy(EmbedErr) orelse
+                                                                al_truthy(RgErr) orelse
+                                                                al_truthy(MlErr) orelse
+                                                                al_truthy(T18Err) orelse
+                                                                al_truthy(SizeErr) orelse
+                                                                al_truthy(R2Err)) of
+                                                                true -> nil;
+                                                                false -> xat_phase0_irv_parity(Root)
+                                                            end,
                                                             SlMs = xat_ms_since(TSl),
                                                             Ip = case (al_truthy(Dups) orelse
                                                                 al_truthy(W12Sc) orelse
@@ -2721,7 +3004,8 @@ xat_run_phase0(Cfg) ->
                                                                 al_truthy(MlErr) orelse
                                                                 al_truthy(T18Err) orelse
                                                                 al_truthy(SizeErr) orelse
-                                                                al_truthy(R2Err)) of
+                                                                al_truthy(R2Err) orelse
+                                                                al_truthy(IrvpErr)) of
                                                                 true -> nil;
                                                                 false -> xat_phase0_init_prefix(Comp)
                                                             end,
@@ -2756,20 +3040,23 @@ xat_run_phase0(Cfg) ->
                                                                                                                     true -> ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " ++ SizeErr);
                                                                                                                     false -> case al_truthy(R2Err) of
                                                                                                                         true -> ("Phase 0 R2 kind-64 / TC-offset lint: " ++ R2Err);
-                                                                                                                        false -> case is_list(Ip) of
-                                                                                                                            true -> ("Phase 0 init-prefix budget (docs/internals.md): " ++ Ip);
-                                                                                                                            false -> case (Fcnt < 8) of
-                                                                                                                                true -> ("Phase 0 tools scan found only " ++ al_str(Fcnt) ++ " tools/*.aln files (expected >= 8) in " ++ ToolsDir);
-                                                                                                                                false -> print(
-                                                                                                                                    ("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ al_str(xat_list_len(xat_compiler_modules())) ++ "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " ++ case (Ip < 0) of
-                                                                                                                                        true -> "init prefix skipped (unsupported host), ";
-                                                                                                                                        false -> ("init prefix " ++ al_str(Ip) ++ " B <= " ++ al_str(xat_phase0_init_prefix_budget()) ++ " B, ")
-                                                                                                                                    end ++ case al_truthy(xat_stat_exists(xat_path_join(Root, "tools/size_ratchet.sexp"))) of
-                                                                                                                                        true -> "module lists in sync + size ratchet OK (";
-                                                                                                                                        false -> "module lists + size ratchet skipped (scratch --dir without a Makefile) ("
-                                                                                                                                    end ++ al_str(SlMs) ++ " ms)")
-                                                                                                                                ),
-                                                                                                                                nil
+                                                                                                                        false -> case al_truthy(IrvpErr) of
+                                                                                                                            true -> ("Phase 0 compiler<->ir-verify helper-table parity: " ++ IrvpErr);
+                                                                                                                            false -> case is_list(Ip) of
+                                                                                                                                true -> ("Phase 0 init-prefix budget (docs/internals.md): " ++ Ip);
+                                                                                                                                false -> case (Fcnt < 8) of
+                                                                                                                                    true -> ("Phase 0 tools scan found only " ++ al_str(Fcnt) ++ " tools/*.aln files (expected >= 8) in " ++ ToolsDir);
+                                                                                                                                    false -> print(
+                                                                                                                                        ("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ al_str(xat_list_len(xat_compiler_modules())) ++ "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " ++ case (Ip < 0) of
+                                                                                                                                            true -> "init prefix skipped (unsupported host), ";
+                                                                                                                                            false -> ("init prefix " ++ al_str(Ip) ++ " B <= " ++ al_str(xat_phase0_init_prefix_budget()) ++ " B, ")
+                                                                                                                                        end ++ case al_truthy(xat_stat_exists(xat_path_join(Root, "tools/size_ratchet.sexp"))) of
+                                                                                                                                            true -> "module lists in sync + size ratchet OK (";
+                                                                                                                                            false -> "module lists + size ratchet skipped (scratch --dir without a Makefile) ("
+                                                                                                                                        end ++ al_str(SlMs) ++ " ms)")
+                                                                                                                                    ),
+                                                                                                                                    nil
+                                                                                                                                end
                                                                                                                             end
                                                                                                                         end
                                                                                                                     end

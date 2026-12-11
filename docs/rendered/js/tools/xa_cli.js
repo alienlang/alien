@@ -1337,7 +1337,7 @@ function xacActiveNonCompileFlag(opts) {
   }
 }
 
-/** Reject modes that do not compile user code through a verified native backend. */
+/** Reject modes that do not compile user code through a verified backend. */
 // local
 /** @param {XacOpts} opts @returns {unknown} */
 function xacVerifyIrConflictErr(opts) {
@@ -1348,10 +1348,7 @@ function xacVerifyIrConflictErr(opts) {
         (al_truthy((opts.get("check-only") ?? null)) ? "--check-only" : null),
         () => al_or(
           (al_truthy((opts.get("assemble") ?? null)) ? "--assemble" : null),
-          () => al_or(
-            (al_truthy((opts.get("acr") ?? null)) ? "--acr" : null),
-            () => (al_truthy(xacWasmTargetP(opts)) ? "--target wasm32" : null)
-          )
+          () => (al_truthy((opts.get("acr") ?? null)) ? "--acr" : null)
         )
       )
     );
