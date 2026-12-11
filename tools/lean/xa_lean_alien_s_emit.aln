@@ -1,30 +1,33 @@
 ;;; xa_lean_alien_s_emit.aln -- Pure Typed Alien-S -> Lean 4 expression emitter, MutState & call-leaf writeback
 ;;; Pure --caps none module (< 1,000 LOC, every def <= 150 LOC).
 
-;; Returns true if Lean identifier `nm` collides with AlienSModel prelude symbols or reserved parameter names.
-(def- xal-as-prelude-ident-p ((s str)) -> bool
-  (or (equal s "oracle") (equal s "io") (equal s "fuel")
-      (equal s "Word") (equal s "Slice") (equal s "SRes") (equal s "Flow")
-      (equal s "FenceKind") (equal s "IoOp") (equal s "IoReply") (equal s "IoEvent") (equal s "IoEnv")
-      (equal s "defaultFuel") (equal s "widthMask") (equal s "normalizeReply") (equal s "mkEvent")
-      (equal s "sWord") (equal s "sShl") (equal s "sShr") (equal s "sSar")
-      (equal s "sUmulh") (equal s "sMulh") (equal s "byteAt") (equal s "sBswap64")
-      (equal s "sCtz") (equal s "sClz") (equal s "sPopcnt") (equal s "sPopcntSwar")
-      (equal s "sFence") (equal s "sIsaWord") (equal s "sIsaVoid") (equal s "sIsaPair") (equal s "sIsaQuad")
-      (equal s "valFits") (equal s "checkBytes") (equal s "popcnt8Nat")))
-
-;; Converts a Typed Alien-S leaf or struct name into a valid Lean 4 identifier without clobbering prelude symbols.
+;; Converts a validated Alien-S leaf, struct, or field name into its readable Lean 4 definition identifier.
 (def xal-as-fn-ident ((raw str)) -> str
-  (let ((id (xal-lean-ident raw)))
-    (if (xal-as-prelude-ident-p id) (cat id "_fn") id)))
+  (let ((r (xal-as-lean-def-ident raw)))
+    (if (car r) (cdr r) (xal-lean-ident raw))))
 
-;; Converts a Typed Alien-S parameter or local name into a clean Lean 4 identifier avoiding reserved names.
+;; Returns the 2-character lowercase hex escape `_xHH_` for byte `b` in 0..255.
+(def- xal-as-hex-escape ((b i64)) -> str
+  (let* ((hex "0123456789abcdef")
+         (hi (fxand (fxshr b 4) 15))
+         (lo (fxand b 15)))
+    (cat "_x" (sub hex hi (fx+ hi 1)) (sub hex lo (fx+ lo 1)) "_")))
+
+;; Tail-recursively encodes each byte of `s` with a prefix-free injective code (`_` -> `_u`, `-` -> `_d`, other -> `_xHH_`).
+(def- xal-as-var-encode-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((c (at s i)))
+      (cond
+        ((or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)))
+         (xal-as-var-encode-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))
+        ((fx= c 95) (xal-as-var-encode-loop s (fx+ i 1) n (cons "_u" acc)))
+        ((fx= c 45) (xal-as-var-encode-loop s (fx+ i 1) n (cons "_d" acc)))
+        (t (xal-as-var-encode-loop s (fx+ i 1) n (cons (xal-as-hex-escape c) acc)))))))
+
+;; Injectively encodes an Alien-S parameter or local name under the `v_` prefix, disjoint from `t_*`, keywords, and prelude symbols.
 (def xal-as-var-base ((raw str)) -> str
-  (let ((id (xal-lean-ident raw)))
-    (cond
-      ((xal-as-prelude-ident-p id) (cat "p_" id))
-      ((and (fx> (len id) 0) (fx= (at id 0) 95)) (cat "p" id))
-      (t id))))
+  (cat "v_" (xal-as-var-encode-loop raw 0 (len raw) nil)))
 
 ;; Returns true if ASCII byte `c` can appear inside a Lean 4 identifier token.
 (def- xal-as-ident-byte-p ((c i64)) -> bool
@@ -101,10 +104,10 @@
     (reverse acc)
     (xal-as-live-vars (cdr mslots) live (cons (get live (car (car mslots))) acc))))
 
-;; Allocates a fresh Lean variable name with prefix `pfx`, returning `(cons fresh-name est')`.
-(def xal-as-fresh-var ((pfx str) (est vec)) -> (pair str vec)
+;; Allocates a fresh SSA temporary strictly under the disjoint `t_<n>` prefix, returning `(cons fresh-name est')`.
+(def xal-as-fresh-var ((_pfx str) (est vec)) -> (pair str vec)
   (let* ((id (at est 0))
-         (nm (cat pfx "_" (str id))))
+         (nm (cat "t_" (str id))))
     (cons nm (vec (fx+ id 1) (at est 1) (at est 2) (at est 3) (at est 4) (at est 5) (at est 6)))))
 
 ;; Allocates a fresh lexical variable id `lid`, returning `(cons lid est')`.
@@ -357,9 +360,10 @@
          (full-args (if cio
                       (xal-append-fast a-strs (list "oracle" (get live-before "io")))
                       a-strs))
+         (cal-ref (cat (at ectx 9) "." (xal-as-fn-ident cnm)))
          (call-expr (if (null full-args)
-                      (xal-as-fn-ident cnm)
-                      (cat (xal-as-fn-ident cnm) " " (xal-join full-args " "))))
+                      cal-ref
+                      (cat cal-ref " " (xal-join full-args " "))))
          (mapped (xal-as-map-callee-slots cms sl-map nil))
          (rv (xal-as-fresh-var "rv" e1))
          (tr (xal-as-fresh-slots mapped live-before (cdr rv) nil))
