@@ -92,18 +92,17 @@
     "  float *out_c = (float*)calloc((size_t)NF*480, sizeof(float));\n"
     "  float *out_af = (float*)calloc((size_t)NF*480, sizeof(float));\n"
     "  float *out_au = (float*)calloc((size_t)NF*480, sizeof(float));\n"
-    "  build_corpus(noisy, clean, NF);\n"
     "  DenoiseState *st = rnnoise_create(NULL);\n"
     "  void *sl_t = aligned_alloc(128, ((adsp_rnnoise_trace_slab_bytes()+127u)/128u)*128u);\n"
     "  void *sl_u = aligned_alloc(128, ((adsp_w8b_u_slab_bytes()+127u)/128u)*128u);\n"
-    "  adsp_rnnoise_trace_init(sl_t, 48000u);\n"
-    "  adsp_w8b_u_init(sl_u, 48000u);\n"
+    "  if(!noisy || !clean || !out_c || !out_af || !out_au || !st || !sl_t || !sl_u){ fprintf(stderr, \"[FAIL] OOM\\n\"); return 1; }\n"
+    "  build_corpus(noisy, clean, NF);\n"
+    "  if(adsp_rnnoise_trace_init(sl_t, 48000u) != 0 || adsp_w8b_u_init(sl_u, 48000u) != 0){ fprintf(stderr, \"[FAIL] init\\n\"); return 1; }\n"
     "  float ob0[480], tr[480], obu[480];\n"
     "  float *o_tr[2] = { ob0, tr }; float *o_u[1] = { obu };\n"
     "  // Prime frame 0 (1-frame SKBlock latency)\n"
     "  { const float *in0[1] = { &noisy[0] };\n"
-    "    adsp_rnnoise_trace_process(sl_t, in0, o_tr, 480u);\n"
-    "    adsp_w8b_u_process(sl_u, in0, o_u, 480u); }\n"
+    "    if(adsp_rnnoise_trace_process(sl_t, in0, o_tr, 480u) != 0 || adsp_w8b_u_process(sl_u, in0, o_u, 480u) != 0){ fprintf(stderr, \"[FAIL] prime\\n\"); return 1; } }\n"
     "  double max_ex_rel = 0.0, max_feat_err = 0.0, max_g_err = 0.0;\n"
     "  int tp=0, fp=0, fn=0, state_err=0;\n"
     "  double sig_e = 0.0, err_f = 0.0, err_u = 0.0;\n"
@@ -129,8 +128,7 @@
     "    for(int i=0;i<480;i++) out_c[f*480+i] = y_c[i] * (1.0f / 32768.0f);\n"
     "    // Run Alien on next input frame (outputs telemetry + audio for frame `f`)\n"
     "    const float *in_n[1] = { &noisy[(f+1)*480] };\n"
-    "    adsp_rnnoise_trace_process(sl_t, in_n, o_tr, 480u);\n"
-    "    adsp_w8b_u_process(sl_u, in_n, o_u, 480u);\n"
+    "    if(adsp_rnnoise_trace_process(sl_t, in_n, o_tr, 480u) != 0 || adsp_w8b_u_process(sl_u, in_n, o_u, 480u) != 0){ fprintf(stderr, \"[FAIL] process\\n\"); return 1; }\n"
     "    for(int i=0;i<480;i++){\n"
     "      out_af[f*480+i] = ob0[i]; out_au[f*480+i] = obu[i];\n"
     "      double r = out_c[f*480+i]; double df = ob0[i] - r; double du = obu[i] - r;\n"
@@ -188,7 +186,6 @@
          (rn-c (list (sh/path-join ssrc "rnn.c") (sh/path-join ssrc "rnn_data.c")
                      (sh/path-join ssrc "pitch.c") (sh/path-join ssrc "celt_lpc.c")
                      (sh/path-join ssrc "kiss_fft.c")))
-         (rn-all (cons (sh/path-join ssrc "denoise.c") rn-c))
          ;; Emit Alien trace (fused), W8b (unfused), W8b (fused C11 + direct x64 ELF64)
          (c-tr (sh/path-join tdir "rn_trace.c"))
          (c-wu (sh/path-join tdir "w8b_u.c"))
@@ -229,9 +226,11 @@
                     (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "pitch.c") "-o" (sh/path-join tdir "pitch.o")) "") 0) 0)
                     (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "celt_lpc.c") "-o" (sh/path-join tdir "celt_lpc.o")) "") 0) 0)
                     (fx= (at (sh/exec-cmd (list cc "-O3" "-march=native" "-I" inc "-I" ssrc "-c" (sh/path-join ssrc "kiss_fft.c") "-o" (sh/path-join tdir "kiss_fft.o")) "") 0) 0)))
-             (bx-cmd (append (list cxx "-O3" "-march=native" "-I" inc "bench/audio_rt/bench_rnnoise.cc" o-wx)
+             (root-dir (let ((e (or (sh/getenv "ALIEN_AUDIO_RT_ROOT") ""))) (if (equal e "") "." e)))
+             (bench-cc (sh/path-join root-dir "bench/audio_rt/bench_rnnoise.cc"))
+             (bx-cmd (append (list cxx "-O3" "-march=native" "-I" inc bench-cc o-wx)
                              (append rn-objs (list "-lm" "-o" bb-x64))))
-             (bc-cmd (append (list cxx "-O3" "-march=native" "-I" inc "bench/audio_rt/bench_rnnoise.cc" o-wf)
+             (bc-cmd (append (list cxx "-O3" "-march=native" "-I" inc bench-cc o-wf)
                              (append rn-objs (list "-lm" "-o" bb-c11))))
              (rbx (sh/exec-cmd bx-cmd ""))
              (rbc (sh/exec-cmd bc-cmd "")))
