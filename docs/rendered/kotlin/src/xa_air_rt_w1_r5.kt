@@ -2711,14 +2711,29 @@ private fun xaAirRtW1r5FdctRoutine(): Any? {
                                 listOf(listOf("fl", "i64", listOf("call", "rt_w1f_media_hw_flags"))),
                                 listOf(
                                     "if",
-                                    listOf("!=", listOf("and", "fl", 12L), 0L),
                                     listOf(
-                                        "let",
+                                        "and",
+                                        listOf("!=", listOf("and", "fl", 12L), 0L),
+                                        listOf(">=", "coff", 0L),
+                                        listOf("<", "coff", 4294967296L)
+                                    ),
+                                    listOf(
+                                        "let*",
                                         listOf(
+                                            listOf(
+                                                "coff_m",
+                                                "i64",
+                                                listOf(
+                                                    "if",
+                                                    listOf("!=", listOf("and", "fl", 8L), 0L),
+                                                    listOf("or", "coff", 4294967296L),
+                                                    "coff"
+                                                )
+                                            ),
                                             listOf(
                                                 "hd",
                                                 "i64",
-                                                listOf("call", "rt_r5_fdct8x8_hw", "wsp", "coff", "sp", "stride", "qp", "rtab")
+                                                listOf("call", "rt_r5_fdct8x8_hw", "wsp", "coff_m", "sp", "stride", "qp", "rtab")
                                             )
                                         ),
                                         listOf("if", listOf(">", "hd", 0L), listOf("set!", "done", "hd"))

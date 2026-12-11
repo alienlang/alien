@@ -1752,10 +1752,13 @@ xa_air_rt_w1r5_fdct_routine() ->
                                 [[fl, i64, [call, "rt_w1f_media_hw_flags"]]],
                                 [
                                     'if',
-                                    ['!=', ['and', fl, 12], 0],
+                                    ['and', ['!=', ['and', fl, 12], 0], ['>=', coff, 0], ['<', coff, 4294967296]],
                                     [
-                                        'let',
-                                        [[hd, i64, [call, "rt_r5_fdct8x8_hw", wsp, coff, sp, stride, qp, rtab]]],
+                                        'let*',
+                                        [
+                                            [coff_m, i64, ['if', ['!=', ['and', fl, 8], 0], ['or', coff, 4294967296], coff]],
+                                            [hd, i64, [call, "rt_r5_fdct8x8_hw", wsp, coff_m, sp, stride, qp, rtab]]
+                                        ],
                                         ['if', ['>', hd, 0], ['set!', done, hd]]
                                     ]
                                 ]
