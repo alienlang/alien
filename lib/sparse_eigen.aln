@@ -30,6 +30,7 @@
 
   (import result :as res)
   (import sparse :as sp)
+  (import sparse_core :as sc)
   (import sparse_amd :as amd)
   (import sparse_direct :as sd)
 
@@ -163,162 +164,17 @@
   (def- vec-scale-inplace ((v !f64-vec) (s f64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) v (vec-scale-inplace (f64-vec-set v i (f64* (f64-vec-ref v i) s)) s (fx+ i 1) n)))
 
-  ;; CSR SpMV over rows [i, nr) from entry k of row i (row end end): one tail-recursive loop, four terms per step, that
-  ;; sums each row in entry order from 0.0; long irregular rows run fastest through this single loop.
-  (def- fast-spmv-inner ((ap i32-vec) (ai i32-vec) (ad f64-vec) (x f64-vec)
-                         (y !f64-vec) (i i64) (nr i64) (k i64) (end i64) (acc f64)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ k 4) end)
-       (fast-spmv-inner ap ai ad x y i nr (fx+ k 4) end
-         (f64+ (f64+ (f64+ (f64+ acc (f64* (f64-vec-ref ad k) (f64-vec-ref x (i32-vec-ref ai k))))
-                           (f64* (f64-vec-ref ad (fx+ k 1)) (f64-vec-ref x (i32-vec-ref ai (fx+ k 1)))))
-                     (f64* (f64-vec-ref ad (fx+ k 2)) (f64-vec-ref x (i32-vec-ref ai (fx+ k 2)))))
-               (f64* (f64-vec-ref ad (fx+ k 3)) (f64-vec-ref x (i32-vec-ref ai (fx+ k 3)))))))
-      ((fx< k end)
-       (fast-spmv-inner ap ai ad x y i nr (fx+ k 1) end
-         (f64+ acc (f64* (f64-vec-ref ad k) (f64-vec-ref x (i32-vec-ref ai k))))))
-      (t
-       (let (((y1 !f64-vec) (f64-vec-set y i acc))
-             (i1 (fx+ i 1)))
-         (if (fx>= i1 nr)
-           y1
-           (fast-spmv-inner ap ai ad x y1 i1 nr end (i32-vec-ref ap (fx+ i1 1)) 0.0))))))
+  ;; Shared validated SpMV operator alias from sparse_core (stencil-run AVX2 diagonal + fast CSR).
+  (type SpOp sc/SpOp)
 
-  ;; ---------------------------------------------------------------------------
-  ;; Stencil-Run SpMV Plan (diagonal storage for runs of equal-offset CSR rows)
-  ;; ---------------------------------------------------------------------------
+  ;; Builds the one-time SpMV plan via sparse_core/build-spop.
+  (def- build-spop ((a sp/CsrMatrix)) -> SpOp (sc/build-spop a))
 
-  ;; A validated CSR operator with its one-time SpMV plan. Maximal runs of at least 8 consecutive rows of one width
-  ;; w in [2, 8] whose column offsets col - row agree entry by entry keep a copy of their values in dia, diagonal
-  ;; by diagonal, so their products index x and dia affinely; all other rows stay CSR. runs holds 5 lanes per run:
-  ;; first row, end row, w (0 for a CSR run), base of the run's w offsets in offs, base of its w * rows dia block.
-  (struct SpOp (a sp/CsrMatrix) (runs i32-vec) (offs i32-vec) (dia f64-vec) (nruns i64))
+  ;; Extracts the underlying CSR matrix from an SpOp.
+  (def- spop-a ((op SpOp)) -> sp/CsrMatrix (sc/spop-a op))
 
-  ;; Whether rows i0 and i1 (entries from k0 and k1) have equal offsets col - row at every lane j..w-1.
-  (def- same-offs-p ((ai i32-vec) (k0 i64) (i0 i64) (k1 i64) (i1 i64) (j i64) (w i64)) -> bool
-    (cond
-      ((fx>= j w) t)
-      ((not (fx= (fx- (i32-vec-ref ai (fx+ k0 j)) i0) (fx- (i32-vec-ref ai (fx+ k1 j)) i1))) nil)
-      (t (same-offs-p ai k0 i0 k1 i1 (fx+ j 1) w))))
-
-  ;; First row at or after i that leaves the run of width-w rows sharing row i0's offsets.
-  (def- stencil-run-end ((ap i32-vec) (ai i32-vec) (i0 i64) (k0 i64) (w i64) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((k (i32-vec-ref ap i)))
-        (if (and (fx= (fx- (i32-vec-ref ap (fx+ i 1)) k) w) (same-offs-p ai k0 i0 k i 0 w))
-          (stencil-run-end ap ai i0 k0 w (fx+ i 1) n)
-          i))))
-
-  ;; Records run r as rows [s, e) of width w (0 = CSR) with offsets at ob and diagonal values at db.
-  (def- plan-put-run ((runs !i32-vec) (r i64) (s i64) (e i64) (w i64) (ob i64) (db i64)) -> !i32-vec
-    (let ((b (fx* r 5)))
-      (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set runs b s) (fx+ b 1) e) (fx+ b 2) w)
-                                (fx+ b 3) ob)
-                   (fx+ b 4) db)))
-
-  ;; Stores row i0's offsets col - row (entries from k0) at offs[ob + j] for lanes j..w-1.
-  (def- plan-copy-offs ((ai i32-vec) (k0 i64) (i0 i64) (offs !i32-vec) (ob i64) (j i64) (w i64)) -> !i32-vec
-    (if (fx>= j w)
-      offs
-      (plan-copy-offs ai k0 i0 (i32-vec-set offs (fx+ ob j) (fx- (i32-vec-ref ai (fx+ k0 j)) i0)) ob (fx+ j 1) w)))
-
-  ;; Copies diagonal j.. of run rows [s, e) into dia[db + j * (e - s) + (i - s)], row i's lane j first to last.
-  (def- plan-copy-dia ((ap i32-vec) (ad f64-vec) (dia !f64-vec) (db i64) (s i64) (e i64) (w i64) (i i64) (j i64))
-      -> !f64-vec
-    (cond
-      ((fx>= j w) dia)
-      ((fx>= i e) (plan-copy-dia ap ad dia db s e w s (fx+ j 1)))
-      (t (plan-copy-dia ap ad (f64-vec-set dia (fx+ db (fx+ (fx* j (fx- e s)) (fx- i s))) (f64-vec-ref ad (fx+ (i32-vec-ref ap i) j)))
-                        db s e w (fx+ i 1) j))))
-
-  ;; Scans rows i..n-1, closing the pending CSR run [gs, i) before each stencil run it finds.
-  (def- plan-scan ((a sp/CsrMatrix) (n i64) (i i64) (gs i64) (r i64) (ob i64) (db i64)
-                   (runs !i32-vec) (offs !i32-vec) (dia !f64-vec)) -> SpOp
-    (if (fx>= i n)
-      (if (fx< gs n) (make-spop a (plan-put-run runs r gs n 0 0 0) offs dia (fx+ r 1)) (make-spop a runs offs dia r))
-      (let* ((ap (sp/csrmatrix-indptr a)) (ai (sp/csrmatrix-indices a))
-             (k0 (i32-vec-ref ap i)) (w (fx- (i32-vec-ref ap (fx+ i 1)) k0))
-             (e (if (and (fx>= w 2) (fx<= w 8)) (stencil-run-end ap ai i k0 w (fx+ i 1) n) i)))
-        (if (fx>= (fx- e i) 8)
-          (let* ((open-p (fx< gs i))
-                 ((r1 !i32-vec) (if open-p (plan-put-run runs r gs i 0 0 0) runs))
-                 (rr (if open-p (fx+ r 1) r)))
-            (plan-scan a n e e (fx+ rr 1) (fx+ ob w) (fx+ db (fx* w (fx- e i)))
-                       (plan-put-run r1 rr i e w ob db) (plan-copy-offs ai k0 i offs ob 0 w)
-                       (plan-copy-dia ap (sp/csrmatrix-data a) dia db i e w i 0)))
-          (plan-scan a n (fx+ i 1) gs r ob db runs offs dia)))))
-
-  ;; Builds the SpMV plan of validated canonical CSR a; past 4,194,304 rows (or with no rows) every row stays CSR,
-  ;; so the tables (at most n / 4 + 1 runs, n offsets and nnz values) always fit the packed-vector lane cap.
-  (def- build-spop ((a sp/CsrMatrix)) -> SpOp
-    (let* ((n (sp/csrmatrix-nrows a)) (e32 (i32-vec-make 0 0)) (e64 (f64-vec-make 0 0.0)))
-      (cond
-        ((fx<= n 0) (make-spop a e32 e32 e64 0))
-        ((fx> n 4194304) (make-spop a (plan-put-run (i32-vec-make 5 0) 0 0 n 0 0 0) e32 e64 1))
-        (t (plan-scan a n 0 0 0 0 0 (i32-vec-make (fx* 5 (fx+ (fx/ n 4) 2)) 0) (i32-vec-make n 0)
-                      (f64-vec-make (i32-vec-ref (sp/csrmatrix-indptr a) n) 0.0))))))
-
-  ;; Five-diagonal run rows [i, e): y[i] = 0.0 + d0 x[i+c0] + ... + d4 x[i+c4] in entry order, with lane j of row i
-  ;; at d[oj + i]. An affine elementwise map, so the loop is bounds-check versioned and SIMD-widened bit-exactly.
-  (def- dia5-rows ((d f64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64) (o4 i64) (x f64-vec)
-                   (c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64) (y !f64-vec) (i i64) (e i64)) -> !f64-vec
-    (if (fx>= i e)
-      y
-      (dia5-rows d o0 o1 o2 o3 o4 x c0 c1 c2 c3 c4
-        (f64-vec-set y i (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64-vec-ref d (fx+ o0 i)) (f64-vec-ref x (fx+ i c0))))
-                                                  (f64* (f64-vec-ref d (fx+ o1 i)) (f64-vec-ref x (fx+ i c1))))
-                                            (f64* (f64-vec-ref d (fx+ o2 i)) (f64-vec-ref x (fx+ i c2))))
-                                      (f64* (f64-vec-ref d (fx+ o3 i)) (f64-vec-ref x (fx+ i c3))))
-                                (f64* (f64-vec-ref d (fx+ o4 i)) (f64-vec-ref x (fx+ i c4)))))
-        (fx+ i 1) e)))
-
-  ;; First diagonal pass over run rows [i, e): y[i] = 0.0 + d[o + i] * x[i + c].
-  (def- dia-first ((d f64-vec) (o i64) (x f64-vec) (c i64) (y !f64-vec) (i i64) (e i64)) -> !f64-vec
-    (if (fx>= i e)
-      y
-      (dia-first d o x c (f64-vec-set y i (f64+ 0.0 (f64* (f64-vec-ref d (fx+ o i)) (f64-vec-ref x (fx+ i c))))) (fx+ i 1) e)))
-
-  ;; Later diagonal pass over run rows [i, e): y[i] += d[o + i] * x[i + c], the next term of each row's sum.
-  (def- dia-next ((d f64-vec) (o i64) (x f64-vec) (c i64) (y !f64-vec) (i i64) (e i64)) -> !f64-vec
-    (if (fx>= i e)
-      y
-      (dia-next d o x c (f64-vec-set y i (f64+ (f64-vec-ref y i) (f64* (f64-vec-ref d (fx+ o i)) (f64-vec-ref x (fx+ i c)))))
-                (fx+ i 1) e)))
-
-  ;; Applies diagonals j..w-1 of the width-w run [s, e) one pass each, so every row adds its terms in entry order.
-  (def- dia-passes ((op SpOp) (x f64-vec) (y !f64-vec) (s i64) (e i64) (w i64) (ob i64) (db i64) (j i64)) -> !f64-vec
-    (if (fx>= j w)
-      y
-      (let ((o (fx- (fx+ db (fx* j (fx- e s))) s)) (c (i32-vec-ref (spop-offs op) (fx+ ob j))))
-        (dia-passes op x (if (fx= j 0) (dia-first (spop-dia op) o x c y s e) (dia-next (spop-dia op) o x c y s e))
-                    s e w ob db (fx+ j 1)))))
-
-  ;; Applies the width-w stencil run [s, e) with offsets at ob and values at db (w = 5 fused, else per diagonal).
-  (def- dia-run ((op SpOp) (x f64-vec) (y !f64-vec) (s i64) (e i64) (w i64) (ob i64) (db i64)) -> !f64-vec
-    (if (fx= w 5)
-      (let ((len (fx- e s)) (b0 (fx- db s)) (of (spop-offs op)))
-        (dia5-rows (spop-dia op) b0 (fx+ b0 len) (fx+ b0 (fx* 2 len)) (fx+ b0 (fx* 3 len)) (fx+ b0 (fx* 4 len)) x
-                   (i32-vec-ref of ob) (i32-vec-ref of (fx+ ob 1)) (i32-vec-ref of (fx+ ob 2)) (i32-vec-ref of (fx+ ob 3))
-                   (i32-vec-ref of (fx+ ob 4)) y s e))
-      (dia-passes op x y s e w ob db 0)))
-
-  ;; Applies plan runs r.. to x; each row's terms are summed in CSR entry order from 0.0 on every path.
-  (def- spop-apply ((op SpOp) (x f64-vec) (y !f64-vec) (r i64)) -> !f64-vec
-    (if (fx>= r (spop-nruns op))
-      y
-      (let* ((rt (spop-runs op)) (b (fx* r 5)) (s (i32-vec-ref rt b)) (e (i32-vec-ref rt (fx+ b 1)))
-             (w (i32-vec-ref rt (fx+ b 2))) (a (spop-a op)) (ap (sp/csrmatrix-indptr a)))
-        (spop-apply op x
-          (if (fx= w 0)
-            (fast-spmv-inner ap (sp/csrmatrix-indices a) (sp/csrmatrix-data a) x y s e (i32-vec-ref ap s)
-                             (i32-vec-ref ap (fx+ s 1)) 0.0)
-            (dia-run op x y s e w (i32-vec-ref rt (fx+ b 3)) (i32-vec-ref rt (fx+ b 4))))
-          (fx+ r 1)))))
-
-  ;; Fast SpMV y = A x returning a fresh unique !f64-vec for a planned validated canonical CSR operator.
-  (def- fast-spmv ((op SpOp) (x f64-vec)) -> !f64-vec
-    (spop-apply op x (f64-vec-make (sp/csrmatrix-nrows (spop-a op)) 0.0) 0))
+  ;; Fast SpMV y = A x returning a fresh unique !f64-vec via sparse_core/spop-apply-fresh.
+  (def- fast-spmv ((op SpOp) (x f64-vec)) -> !f64-vec (sc/spop-apply-fresh op x))
 
   ;; ---------------------------------------------------------------------------
   ;; Reorthogonalization (MGS + DGKS) & Deterministic Deflation Vectors

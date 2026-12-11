@@ -4643,52 +4643,21 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     const auto pty = xa_air_v_param_type(p);
     const auto pfacts = xa_air_v_param_facts(p);
     const auto vfacts = xa_air_v_val_facts(pname, valtbl);
-    const auto rep = [&]() -> AlVal {
-      if (al_truthy(xa_air_opt_l_sc_protected_fact_p(pfacts)) ||
-        al_truthy(xa_air_opt_l_sc_protected_fact_p(vfacts))) {
-        return nullptr;
-      } else {
-        return xa_air_opt_l_sc_check_param(edges, j, pname, nullptr);
-      }
-    }();
-    const auto root_op = al_if(((!al_is_null(rep)) && (!(al_has(bp_set, rep)))), [&]() { return xa_air_opt_subst_resolve(al_list(al_sym("var"), rep), subst, int64_t{0}); }, [&]() { return nullptr; });
-    const auto root_nm = al_if((al_is_pair(root_op) && al_eq(al_head(root_op), al_sym("var"))), [&]() { return al_head(al_tail(root_op)); }, [&]() { return nullptr; });
-    const auto ve = al_if(((!al_is_null(root_nm)) && (!(al_has(bp_set, root_nm)))), [&]() { return al_get(valtbl, root_nm); }, [&]() { return nullptr; });
-    const auto def_rpo = al_if(al_is_null(ve), [&]() { return nullptr; }, [&]() { return xa_air_opt_rn_get(rpo_num, al_nth(int64_t{3}, ve)); });
-    const auto ok = al_and(
-      (!al_is_null(ve)),
-      [&]() -> AlVal {
-        return al_and(
-          (!al_is_null(def_rpo)),
-          [&]() -> AlVal {
-            return al_and(
-              (def_rpo < b_rpo),
-              [&]() -> AlVal {
-                return al_and(
-                  xa_air_type_eq_p(pty, al_nth(int64_t{1}, ve)),
-                  [&]() -> AlVal {
-                    return al_and(
-                      xa_air_opt_l_sc_facts_compat_p(pfacts, al_nth(int64_t{2}, ve)),
-                      [&]() -> AlVal {
-                        return al_and(
-                          xa_air_opt_l_sc_facts_compat_p(vfacts, al_nth(int64_t{2}, ve)),
-                          [&]() -> AlVal {
-                            return ((!(al_truthy(xa_air_opt_tags_has_p(al_nth(int64_t{2}, ve), "unique")))) &&
-                              (!(al_truthy(xa_air_opt_tags_has_p(al_nth(int64_t{2}, ve), "young")))) &&
-                              (!(al_truthy(xa_air_v_val_immutable_p(root_nm, valtbl, orig_blocks)))));
-                          }
-                        );
-                      }
-                    );
-                  }
-                );
-              }
-            );
-          }
-        );
-      }
+    const auto root_op = xa_word_l_sc_resolve_param(
+      pname,
+      pty,
+      pfacts,
+      vfacts,
+      edges,
+      j,
+      bp_set,
+      b_rpo,
+      rpo_num,
+      valtbl,
+      orig_blocks,
+      subst
     );
-    if (al_truthy(ok)) {
+    if (!al_is_null(root_op)) {
       return xa_air_opt_l_sc_params_loop(
         al_tail(bparams),
         al_fx_add(j, int64_t{1}),
@@ -6457,7 +6426,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 /// strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 /// reduction folds the branches they decide.
 [[nodiscard]] AlVal xa_air_opt_l_fn_core(auto fn0) {
-  const auto fn = xa_air_opt_l_dom_prop_fn(xa_air_opt_kd_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0)))));
+  const auto fn = xa_word_l_cse_addc_fn(xa_air_opt_l_dom_prop_fn(xa_air_opt_kd_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0))))));
   const auto blocks0 = xa_air_fn_blocks(fn);
   const auto valtbl0 = xa_air_fn_valtbl(fn);
   const auto blkidx0 = xa_air_fn_blkidx(fn);

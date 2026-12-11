@@ -1974,26 +1974,8 @@
            (pty (xa-air-v-param-type p))
            (pfacts (xa-air-v-param-facts p))
            (vfacts (xa-air-v-val-facts pname valtbl))
-           (rep (if (or (xa-air-opt-l-sc-protected-fact-p pfacts)
-                        (xa-air-opt-l-sc-protected-fact-p vfacts))
-                  nil
-                  (xa-air-opt-l-sc-check-param edges j pname nil)))
-           (root-op (if (and (not (null rep)) (not (has bp-set rep)))
-                      (xa-air-opt-subst-resolve (list 'var rep) subst 0)
-                      nil))
-           (root-nm (if (and (pairp root-op) (eq (car root-op) 'var)) (cadr root-op) nil))
-           (ve (if (and (not (null root-nm)) (not (has bp-set root-nm))) (get valtbl root-nm) nil))
-           (def-rpo (if (null ve) nil (xa-air-opt-rn-get rpo-num (nth 3 ve))))
-           (ok (and (not (null ve))
-                    (not (null def-rpo))
-                    (fx< def-rpo b-rpo)
-                    (xa-air-type-eq-p pty (nth 1 ve))
-                    (xa-air-opt-l-sc-facts-compat-p pfacts (nth 2 ve))
-                    (xa-air-opt-l-sc-facts-compat-p vfacts (nth 2 ve))
-                    (not (xa-air-opt-tags-has-p (nth 2 ve) "unique"))
-                    (not (xa-air-opt-tags-has-p (nth 2 ve) "young"))
-                    (not (xa-air-v-val-immutable-p root-nm valtbl orig-blocks)))))
-      (if ok
+           (root-op (xa-word-l-sc-resolve-param pname pty pfacts vfacts edges j bp-set b-rpo rpo-num valtbl orig-blocks subst)))
+      (if (not (null root-op))
         (xa-air-opt-l-sc-params-loop (cdr bparams) (fx+ j 1) edges bp-set b-rpo rpo-num valtbl orig-blocks
           kept-acc (cons nil mask-acc) (put subst pname root-op) t)
         (xa-air-opt-l-sc-params-loop (cdr bparams) (fx+ j 1) edges bp-set b-rpo rpo-num valtbl orig-blocks
@@ -2838,7 +2820,7 @@
 ;; strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 ;; reduction folds the branches they decide.
 (def xa-air-opt-l-fn-core (fn0)
-  (let* ((fn (xa-air-opt-l-dom-prop-fn (xa-air-opt-kd-fn (xa-air-opt-kb-fn (xa-air-opt-kb-f64-fn (xa-air-opt-l-kind-guard-fold fn0))))))
+  (let* ((fn (xa-word-l-cse-addc-fn (xa-air-opt-l-dom-prop-fn (xa-air-opt-kd-fn (xa-air-opt-kb-fn (xa-air-opt-kb-f64-fn (xa-air-opt-l-kind-guard-fold fn0)))))))
          (blocks0 (xa-air-fn-blocks fn))
          (valtbl0 (xa-air-fn-valtbl fn))
          (blkidx0 (xa-air-fn-blkidx fn))

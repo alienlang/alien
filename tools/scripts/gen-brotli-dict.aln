@@ -282,14 +282,17 @@
              ((not (equal (c/sha256-hex raw) (DICT-SHA256-HEX))) (res/Err "dictionary SHA-256 mismatch"))
              (t (res/Ok raw)))))))
 
-;; Write or drift-check one generated file against expected bytes.
-(def- sync-file ((path str) (expected str) (check-p bool)) -> (res/Result bool str) (!fs-ro !fs)
-  (if check-p
-    (cond
-      ((not (sh/file-p path)) (res/Err (cat "missing generated file: " path)))
-      ((equal (read-file path) expected) (res/Ok t))
-      (t (res/Err (cat "drift detected in " path))))
-    (progn (write-file path expected) (res/Ok t))))
+;; Write atomically (refusing symlinks) or drift-check one generated file against expected bytes.
+(def- sync-file ((path str) (expected str) (check-p bool)) -> (res/Result bool str) (!fs-ro !fs !try)
+  (cond
+    ((sh/symlink-p path) (res/Err (cat "refusing symlinked path: " path)))
+    (check-p
+     (cond
+       ((not (sh/file-p path)) (res/Err (cat "missing generated file: " path)))
+       ((equal (read-file path) expected) (res/Ok t))
+       (t (res/Err (cat "drift detected in " path)))))
+    ((sh/write-atomic path expected 420) (res/Ok t))
+    (t (res/Err (cat "failed to atomically write generated file: " path)))))
 
 ;; Standalone CLI entrypoint for gen-brotli-dict.aln.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !try)

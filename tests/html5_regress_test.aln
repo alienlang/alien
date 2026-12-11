@@ -201,8 +201,19 @@
       (lambda () -> bool (is-err? (css/css-query-all doc "b:nth-child(n of :nth-child(n of :nth-child(n of :nth-child(n of *))))")))
       fails)))
 
+;; R361: small max-output cap in html-serialize-opts stops immediately inside push-escaped, raw text, and comments.
+(def- r361 ((fails (list str))) -> (list str) !try
+  (let ((d-amp (doc-of (h/html-parse (rep "&" 100000))))
+        (d-raw (doc-of (h/html-parse (cat "<script>" (rep "x" 100000) "</script>"))))
+        (d-cmt (doc-of (h/html-parse (cat "<!--" (rep "y" 100000) "-->"))))
+        (small (h/html-limits 67108864 512 2000000 256 100)))
+    (->> fails
+      (probe "R361 small cap on escaped text" (lambda () -> bool (is-err? (h/html-serialize-opts d-amp small))))
+      (probe "R361 small cap on raw script text" (lambda () -> bool (is-err? (h/html-serialize-opts d-raw small))))
+      (probe "R361 small cap on comment" (lambda () -> bool (is-err? (h/html-serialize-opts d-cmt small)))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
-  (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4)))))
+  (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

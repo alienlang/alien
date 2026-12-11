@@ -4,9 +4,9 @@
 Ruthlessly fair, zero-sandbag live HTTP/1.1 + Server-Sent Events benchmark on real 94-layer
 Qwen3-235B-A22B-GPTQ-Int4 (128 experts, top-8, 22B active, QK-Norm, 16:1 GQA) comparing:
   1. Alien-ML (Native ACR HTTP/SSE + 4x A100 TP4 Qwen3-MoE GPTQ-INT4 + Radix KV Prefix Cache +
-               Bucketed Whole-Step CUDA Graphs T=1..48 / dec 1..32 & SHM DMA EXT_MULTI T=64..2048
+               Bucketed Whole-Step CUDA Graphs T=1..32 / dec 1..32 & 1-RPC SHM DMA EXT_MULTI T=48..2048
                with mb=2 overlap, FlashDecoding pure-decode, direct W4 MoE at T<6 & zero-repack
-               TC grouped W4 MoE at T>=6, 2 KiB sharded argmax)
+               TC grouped W4 MoE at T>=6, router GEMV at hb<=16, 2 KiB sharded argmax)
   2. vLLM 0.34.0 (GPTQ-Marlin MoE, --enable-prefix-caching, --enable-chunked-prefill,
                   --max-num-batched-tokens 2048, CUDA Graphs ON)
   3. SGLang 1.0.0 (gptq_marlin MoE, UnifiedRadixCache ON, chunked prefill ON, CUDA Graphs ON)
@@ -51,8 +51,8 @@ def main() -> int:
     parser.add_argument("--base-port", type=int, default=31610)
     parser.add_argument("--alien-tmax", type=int, default=2048)
     parser.add_argument("--alien-chunk", type=int, default=2048)
-    parser.add_argument("--alien-mix-budget", type=int, default=160)
-    parser.add_argument("--alien-pf-mode", default="aged-srpf")
+    parser.add_argument("--alien-mix-budget", type=int, default=192)
+    parser.add_argument("--alien-pf-mode", default="fcfs")
     parser.add_argument("--alien-pf-win", type=int, default=12)
     parser.add_argument("--alien-no-dense-prefill", action="store_true")
     parser.add_argument("--vllm-max-batched-tokens", type=int, default=2048)
@@ -114,21 +114,24 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
             cmd.append("--no-dense-prefill")
         bkts = ",".join(
             str(b)
-            for b in [1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 160, 192, 256, 384, 512, 544, 576, 640, 768, 1024, 1536, 2048]
+            for b in [1, 2, 4, 8, 16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 256, 384, 512, 544, 576, 640, 768, 1024, 1536, 2048]
             if b <= args.alien_tmax
         )
+        cg_bkts = ",".join(str(b) for b in [1, 2, 4, 8, 16, 32] if b <= args.alien_tmax)
         launch_flags["alien_ml"] = [
             "--max-seqs 64", "--max-ctx 4096", "--nblocks 2048",
             f"--tmax {args.alien_tmax}", f"--chunk {args.alien_chunk}",
             f"--mix-budget {args.alien_mix_budget}",
             f"--pf-mode {args.alien_pf_mode}", f"--pf-win {args.alien_pf_win}",
-            "scheduler=decode-first-chunked-prefill-aged-srpf",
+            f"scheduler=decode-first-chunked-prefill-{args.alien_pf_mode}",
             "prefix-cache=on",
             f"dense_attn_bf16_cache={'on' if dense_attn_on else 'off'}",
             "moe=direct_sk4(T<6)+dstc_tc_sk2(T*K<E)+dstc_tc_i512(T*K>=E)",
-            f"graphs=bucketed({bkts})",
+            "router=gemv(hb<=16)+xform_gemm(hb>16)",
+            f"buckets=({bkts})",
+            f"graphs=bucketed({cg_bkts})",
             "dec-graphs=bucketed(1,2,4,8,12,16,20,24,28,32)",
-            "shm-dma-ar=ext_multi(T>=64)",
+            "shm-dma-ar=ext_multi_1rpc(T>=48)",
             "mb=2(T>=12)", "sharded-argmax=2KiB", "oneshot=1MiB",
         ]
         env = os.environ.copy()
@@ -279,9 +282,9 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
             sha[rel] = file_sha256(fp)
 
     prec_str = (
-        "W4A16 GPTQ-Int4 MoE experts; BF16 dequantized attention weights at hb>=12 "
-        "(T>=24 incl. C=32 decode) [3.35 GiB/GPU]; vLLM & SGLang: GPTQ-Marlin W4A16; "
-        "BF16/FP16 activations & KV cache"
+        "W4A16 GPTQ-Int4 pure 4-bit across all decode steps (C=1/C=8/C=32 pure decode, T<=32) and "
+        "all MoE experts; BF16 dequantized attention weight cache for mixed/prefill steps at T>=48 "
+        "[3.35 GiB/GPU]; vLLM & SGLang: GPTQ-Marlin W4A16; BF16/FP16 activations & KV cache"
         if dense_attn_on
         else "W4A16 g128 symmetric GPTQ-INT4 weights (pure 4-bit across all 3 engines), BF16/FP16 activations & KV cache"
     )

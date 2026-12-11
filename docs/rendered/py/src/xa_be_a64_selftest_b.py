@@ -4645,6 +4645,93 @@ def xa_be_a64_scalar_dens_selftest():
             [sym("ret")]
         ]
     )
+    x30_sink_neg = xa_be_a64_peep_post(
+        [
+            [sym("lbl"), "f17"],
+            [sym("and-bm"), 9, 30, 0, 0],
+            [sym("mov-rr"), 30, 0],
+            [sym("cbnz"), 9, 10],
+            [sym("movz"), 0, 1, 0],
+            [sym("ret")],
+            [sym("lbl"), 10],
+            [sym("movz"), 0, 2, 0],
+            [sym("ret")]
+        ]
+    )
+    x29_sink_neg = xa_be_a64_peep_post(
+        [
+            [sym("lbl"), "f18"],
+            [sym("and-bm"), 9, 29, 0, 0],
+            [sym("ldp-post"), 29, 30, 31, 2],
+            [sym("cbnz"), 9, 10],
+            [sym("movz"), 0, 1, 0],
+            [sym("ret")],
+            [sym("lbl"), 10],
+            [sym("movz"), 0, 2, 0],
+            [sym("ret")]
+        ]
+    )
+    stppre_b1_neg = xa_be_a64_peep_post(
+        [
+            [sym("lbl"), "f19"],
+            [sym("movz"), 1, 1, 0],
+            [sym("stp-pre"), 5, 6, 1, -16],
+            [sym("cmp-i"), 2, 3],
+            [sym("cset"), 9, "eq"],
+            [sym("orr-r"), 0, 1, 9],
+            [sym("ret")]
+        ]
+    )
+    stppre_and_neg = xa_be_a64_peep_post(
+        [
+            [sym("lbl"), "f20"],
+            [sym("and-bm"), 9, 1, 0, 0],
+            [sym("stp-pre"), 5, 6, 1, -16],
+            [sym("cbnz"), 9, 10],
+            [sym("movz"), 0, 1, 0],
+            [sym("ret")],
+            [sym("lbl"), 10],
+            [sym("movz"), 0, 2, 0],
+            [sym("ret")]
+        ]
+    )
+    stppre_idx_neg = xa_be_a64_peep_post(
+        [
+            [sym("lbl"), "f21"],
+            [sym("add-i"), 16, 20, 11],
+            [sym("ldr-rd"), 0, 16, 1, 0],
+            [sym("stp-pre"), 5, 6, 1, -16],
+            [sym("add-i"), 16, 21, 11],
+            [sym("ldr-rd"), 1, 16, 1, 0],
+            [sym("fadd-d"), 0, 0, 1],
+            [sym("movz"), 16, 0, 0],
+            [sym("ret")]
+        ]
+    )
+    c16_hdr_neg = xa_be_a64_peep_pair_ldst(
+        [
+            [sym("lbl"), "f22"],
+            [sym("ldur-x"), 16, 29, -40],
+            [sym("stur-x"), 16, 29, -16],
+            [sym("ldur-x"), 16, 29, -32],
+            [sym("stur-x"), 16, 29, -8],
+            [sym("movz"), 16, 0, 0],
+            [sym("movz"), 17, 0, 0],
+            [sym("ret")]
+        ],
+        None
+    )
+    x18_bl_neg = xa_be_a64_peep_post(
+        [
+            [sym("lbl"), "f23"],
+            [sym("movz"), 18, 1, 0],
+            [sym("bl"), "foo"],
+            [sym("cmp-i"), 2, 3],
+            [sym("cset"), 9, "eq"],
+            [sym("orr-r"), 0, 18, 9],
+            [sym("ret")]
+        ]
+    )
     ok = (
         (
             (
@@ -4670,7 +4757,29 @@ def xa_be_a64_scalar_dens_selftest():
                                                                                             (
                                                                                                 (
                                                                                                     (
-                                                                                                        xa_be_a64_ir_has_op_p(msr_neg, sym("cset"))
+                                                                                                        (
+                                                                                                            (
+                                                                                                                al_bool((not al_truthy(xa_be_a64_ir_has_op_p(x30_sink_neg, sym("tbnz"))))) and
+                                                                                                                (
+                                                                                                                    al_bool((not al_truthy(xa_be_a64_ir_has_op_p(x29_sink_neg, sym("tbnz"))))) and
+                                                                                                                    (
+                                                                                                                        al_bool((not al_truthy(xa_be_a64_ir_has_op_p(stppre_b1_neg, sym("csinc"))))) and
+                                                                                                                        (
+                                                                                                                            al_bool((not al_truthy(xa_be_a64_ir_has_op_p(stppre_and_neg, sym("tbnz"))))) and
+                                                                                                                            (
+                                                                                                                                al_bool((not al_truthy(xa_be_a64_ir_has_exact_op_p(stppre_idx_neg, [sym("add-i"), 16, 1, 11])))) and
+                                                                                                                                (
+                                                                                                                                    al_bool((not al_truthy(xa_be_a64_ir_has_op_p(c16_hdr_neg, sym("stp-off"))))) and
+                                                                                                                                    al_bool((not al_truthy(xa_be_a64_ir_has_op_p(x18_bl_neg, sym("csinc")))))
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                            if al_truthy(xa_be_a64_ir_has_op_p(msr_neg, sym("cset")))
+                                                                                                            else None
+                                                                                                        )
                                                                                                         if (not al_truthy(xa_be_a64_ir_has_op_p(unk_neg, sym("csel"))))
                                                                                                         else None
                                                                                                     )

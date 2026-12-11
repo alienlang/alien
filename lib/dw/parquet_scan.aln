@@ -1394,7 +1394,7 @@
                         (fc0 i64) (lo0 i64) (hi0 i64) (dlo f64) (dhi f64) (has-dlo bool) (has-dhi bool)
                         (fc2 i64) (qhi i64)) -> (? DirectGlobPlan)
     (if (null ps)
-      (if (and (fx>= fc0 0) (fx>= fc2 0) has-dlo has-dhi (fx<= lo0 hi0) (or (f64< dlo dhi) (f64= dlo dhi)))
+      (if (and (fx>= fc0 0) (fx>= fc2 0) (not (fx= fc0 fc2)) has-dlo has-dhi (fx<= lo0 hi0) (or (f64< dlo dhi) (f64= dlo dhi)))
         (make-directglobplan 0 fc0 lo0 hi0 cd dlo dhi fc2 (s/DW-I61-MIN) qhi ce cd)
         nil)
       (match (car ps)
@@ -1402,7 +1402,8 @@
          (let ((fv (if (fx= c cd) (val->f64 v) nil)))
            (cond
              ((not (null fv))
-              (match-q6-preds sc (cdr ps) ce cd fc0 lo0 hi0 fv dhi t has-dhi fc2 qhi))
+              (if (not (f64= fv fv)) nil
+                (match-q6-preds sc (cdr ps) ce cd fc0 lo0 hi0 (if (and has-dlo (f64> dlo fv)) dlo fv) dhi t has-dhi fc2 qhi)))
              ((and (dw-i32-ty-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) c)))
                    (match v ((s/DwValI32 _) t) ((s/DwValI64 _) t) (_ nil)))
               (let ((x (match v ((s/DwValI32 z) z) ((s/DwValI64 z) z) (_ 0))))
@@ -1414,7 +1415,8 @@
          (let ((fv (if (fx= c cd) (val->f64 v) nil)))
            (cond
              ((not (null fv))
-              (match-q6-preds sc (cdr ps) ce cd fc0 lo0 hi0 dlo fv has-dlo t fc2 qhi))
+              (if (not (f64= fv fv)) nil
+                (match-q6-preds sc (cdr ps) ce cd fc0 lo0 hi0 dlo (if (and has-dhi (f64< dhi fv)) dhi fv) has-dlo t fc2 qhi)))
              ((and (dw-i32-ty-p (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) c)))
                    (match v ((s/DwValI32 _) t) ((s/DwValI64 _) t) (_ nil)))
               (let ((x (match v ((s/DwValI32 z) z) ((s/DwValI64 z) z) (_ 0))))

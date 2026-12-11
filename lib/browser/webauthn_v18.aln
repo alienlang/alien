@@ -68,11 +68,12 @@
           (equal lo "s3.amazonaws.com") (equal lo "azurewebsites.net")
           (equal lo "web.app") (equal lo "firebaseapp.com"))))
 
-  ;; Count non-empty dot-separated DNS labels (requires >= 2 labels for Contract #82 `rp-min2`).
+  ;; Verify non-empty dot-separated DNS labels (requires >= 2 labels and rejects `..` empty labels).
   (def- has-min2-labels? ((rp str)) -> bool
     (let ((n (len rp)) (dot (bytes-find-byte rp 0 46)))
       (and (fx>= n 3) (fx<= n 253) (fx>= dot 1) (fx< dot (fx- n 1))
-           (not (fx= (byte rp 0) 46)) (not (fx= (byte rp (fx- n 1)) 46)))))
+           (not (fx= (byte rp 0) 46)) (not (fx= (byte rp (fx- n 1)) 46))
+           (fx< (string-find rp ".." 0) 0))))
 
   ;; Fail-closed exact-host RP-ID policy matching Contract #82 (`rp-exact = 1`, `rp-not-ip = 1`, `rp-min2 = 1`):
   ;; requires top-level canonical `https://` origin, non-IP >=2-label DNS hostname, not a multi-tenant suffix,
@@ -127,7 +128,8 @@
            (rp-ok (v18-webauthn-rp-id-ok? rp orig top?))
            (cred-ok (and (fx> (len cr) 0) (fx<= (len cr) (V18-WEBAUTHN-MAX-CRED-ID))))
            (fresh-cid (and (fx> cid 0) (fx<= cid 2147483647) (fx> cid (bv18/vaultv18ceremonystate-last-ceremony-id cst))))
-           (dom-ok (if uvr? (fx= caller-dom 19) (or (fx= caller-dom 5) (fx= caller-dom 19))))
+           ;; Match os_vault_browser_v18 (d110f4005): dom=19 for UV=1, dom=5/19 for UP=1, non-agent on both paths.
+           (dom-ok (and (not is-agent) (if uvr? (fx= caller-dom 19) (or (fx= caller-dom 5) (fx= caller-dom 19)))))
            (has-hw (and (not (null uv-ev)) (not (null rcpt))))
            (rcpt-ok (if (null rcpt) nil
                       (and (vhw/vaultactionrcptv2-valid rcpt)

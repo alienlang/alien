@@ -2928,6 +2928,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_equal(al_nth(int64_t{2}, ins), int64_t{28}) &&
       al_equal(al_nth(int64_t{3}, ins), int64_t{224})) {
       return nullptr;
+    } else if ((al_eq(op, al_sym("ldp-off")) || al_eq(op, al_sym("stp-off"))) &&
+      al_equal(al_nth(int64_t{3}, ins), int64_t{28}) &&
+      (al_equal(al_nth(int64_t{4}, ins), int64_t{27}) ||
+        al_equal(al_nth(int64_t{4}, ins), int64_t{28}))) {
+      return nullptr;
     } else if ((al_eq(op, al_sym("str-x")) || al_eq(op, al_sym("stur-x"))) &&
       al_equal(al_nth(int64_t{2}, ins), int64_t{28}) &&
       al_equal(al_nth(int64_t{3}, ins), int64_t{224}) &&

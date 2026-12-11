@@ -1,0 +1,415 @@
+;;; audio_rt.opus_toc -- RFC 6716 sections 3.1-3.2 Opus TOC byte and packet framing parser/serializer
+;;; (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md sections 3.1 and 8). Pure (`--caps none --strict-types`).
+;;; Enforces all explicit RFC 6716 and Phase 3 ceilings before any codec allocation:
+;;;   - per-frame payload <= 1275 B, 1 <= frames <= 48, total frame payload <= 61200 B
+;;;   - total packet length <= 61440 B, TOC duration frames * frame_dur_half_ms <= 240 (<= 120 ms)
+(module audio_rt.opus_toc
+  (export
+    OPUS-MAX-FRAME-BYTES OPUS-MAX-FRAMES OPUS-MAX-PAYLOAD-BYTES OPUS-MAX-PACKET-BYTES OPUS-MAX-DUR-HALF-MS
+    OpusMode ModeSilk ModeHybrid ModeCelt mode-name
+    OpusBw BwNb BwMb BwWb BwSwb BwFb bw-name
+    OpusToc make-opustoc opustoc-config opustoc-mode opustoc-bw opustoc-stereo opustoc-code
+    opustoc-dur-half-ms opustoc-frame-samples-48k opustoc-silk-rate opustoc-celt-end-band
+    OpusFrameSlice make-opusframeslice opusframeslice-offset opusframeslice-length
+    OpusPacket make-opuspacket opuspacket-toc opuspacket-frames opuspacket-vbr opuspacket-padding
+    opuspacket-total-payload opuspacket-total-samples-48k
+    opus-toc-parse opus-toc-byte opus-config-for
+    opus-packet-parse opus-packet-serialize opus-packet-serialize-opts)
+
+  (import result :as res)
+
+  ;; Maximum bytes in a single RFC 6716 Opus frame payload.
+  (def OPUS-MAX-FRAME-BYTES () -> i64 1275)
+
+  ;; Maximum frames permitted in a single RFC 6716 Opus packet.
+  (def OPUS-MAX-FRAMES () -> i64 48)
+
+  ;; Maximum sum of frame payload bytes in a single Opus packet (48 * 1275).
+  (def OPUS-MAX-PAYLOAD-BYTES () -> i64 61200)
+
+  ;; Maximum total byte length of a framed Opus packet (including TOC, counts, VBR lengths, and padding).
+  (def OPUS-MAX-PACKET-BYTES () -> i64 61440)
+
+  ;; Maximum packet duration in half-milliseconds (240 half-ms = 120 ms = 5760 samples @ 48 kHz).
+  (def OPUS-MAX-DUR-HALF-MS () -> i64 240)
+
+  ;; Opus coding mode from TOC config 0..31.
+  (data OpusMode (ModeSilk) (ModeHybrid) (ModeCelt))
+
+  ;; Canonical mode name string.
+  (def mode-name ((m OpusMode)) -> str
+    (match m ((ModeSilk) "silk") ((ModeHybrid) "hybrid") ((ModeCelt) "celt")))
+
+  ;; Opus audio bandwidth from TOC config 0..31.
+  (data OpusBw (BwNb) (BwMb) (BwWb) (BwSwb) (BwFb))
+
+  ;; Canonical bandwidth name string.
+  (def bw-name ((b OpusBw)) -> str
+    (match b ((BwNb) "nb") ((BwMb) "mb") ((BwWb) "wb") ((BwSwb) "swb") ((BwFb) "fb")))
+
+  ;; Decoded RFC 6716 section 3.1 TOC byte metadata.
+  (struct OpusToc
+    (config i64)
+    (mode OpusMode)
+    (bw OpusBw)
+    (stereo bool)
+    (code i64)
+    (dur-half-ms i64)
+    (frame-samples-48k i64)
+    (silk-rate i64)
+    (celt-end-band i64))
+
+  ;; Byte slice `[offset, offset + length)` of one Opus frame inside a packet buffer.
+  (struct OpusFrameSlice
+    (offset i64)
+    (length i64))
+
+  ;; Validated RFC 6716 section 3.2 Opus packet framing result.
+  (struct OpusPacket
+    (toc OpusToc)
+    (frames (list OpusFrameSlice))
+    (vbr bool)
+    (padding i64)
+    (total-payload i64)
+    (total-samples-48k i64))
+
+  ;; Coding mode for TOC config `0..31`.
+  (def- config-mode ((cfg i64)) -> OpusMode
+    (cond
+      ((fx< cfg 12) (ModeSilk))
+      ((fx< cfg 16) (ModeHybrid))
+      (t (ModeCelt))))
+
+  ;; Audio bandwidth for TOC config `0..31`.
+  (def- config-bw ((cfg i64)) -> OpusBw
+    (cond
+      ((fx< cfg 4) (BwNb))
+      ((fx< cfg 8) (BwMb))
+      ((fx< cfg 12) (BwWb))
+      ((fx< cfg 14) (BwSwb))
+      ((fx< cfg 16) (BwFb))
+      ((fx< cfg 20) (BwNb))
+      ((fx< cfg 24) (BwWb))
+      ((fx< cfg 28) (BwSwb))
+      (t (BwFb))))
+
+  ;; Frame duration in half-milliseconds (`5, 10, 20, 40, 80, 120`) for TOC config `0..31`.
+  (def- config-dur-half-ms ((cfg i64)) -> i64
+    (cond
+      ((fx< cfg 12)
+       (case (fxand cfg 3) (0 20) (1 40) (2 80) (else 120)))
+      ((fx< cfg 16)
+       (if (fx= (fxand cfg 1) 0) 20 40))
+      (t
+       (case (fxand cfg 3) (0 5) (1 10) (2 20) (else 40)))))
+
+  ;; Internal SILK sampling rate (`8000, 12000, 16000`) or `0` for CELT-only configs.
+  (def- config-silk-rate ((cfg i64)) -> i64
+    (cond
+      ((fx< cfg 4) 8000)
+      ((fx< cfg 8) 12000)
+      ((fx< cfg 16) 16000)
+      (t 0)))
+
+  ;; CELT exclusive end band (`13, 17, 19, 21`) or `0` for SILK-only configs.
+  (def- config-celt-end-band ((cfg i64)) -> i64
+    (cond
+      ((fx< cfg 12) 0)
+      ((fx< cfg 14) 19)
+      ((fx< cfg 16) 21)
+      ((fx< cfg 20) 13)
+      ((fx< cfg 24) 17)
+      ((fx< cfg 28) 19)
+      (t 21)))
+
+  ;; Decode an RFC 6716 section 3.1 TOC byte into an `OpusToc`.
+  (def opus-toc-parse ((toc-byte i64)) -> OpusToc
+    (let* ((b (fxand toc-byte 255))
+           (cfg (fxshr b 3))
+           (stereo (not (fx= (fxand b 4) 0)))
+           (code (fxand b 3))
+           (dur (config-dur-half-ms cfg)))
+      (make-opustoc cfg (config-mode cfg) (config-bw cfg) stereo code dur
+                    (fx* dur 24) (config-silk-rate cfg) (config-celt-end-band cfg))))
+
+  ;; Encode `(config, stereo, code)` into an RFC 6716 TOC byte.
+  (def opus-toc-byte ((cfg i64) (stereo bool) (code i64)) -> i64
+    (fxor (fxshl (fxand cfg 31) 3) (fxor (if stereo 4 0) (fxand code 3))))
+
+  ;; Compute TOC config `0..31` for `(mode, bw, frame-dur-half-ms)`, or error on invalid combinations.
+  (def opus-config-for ((mode OpusMode) (bw OpusBw) (dur-half-ms i64)) -> (res/Result i64 str)
+    (match mode
+      ((ModeSilk)
+       (let ((d-idx (case dur-half-ms (20 0) (40 1) (80 2) (120 3) (else -1)))
+             (b-off (match bw ((BwNb) 0) ((BwMb) 4) ((BwWb) 8) (_ -1))))
+         (if (or (fx< d-idx 0) (fx< b-off 0))
+           (res/Err "opus_toc: invalid SILK bandwidth or duration")
+           (res/Ok (fx+ b-off d-idx)))))
+      ((ModeHybrid)
+       (let ((d-idx (case dur-half-ms (20 0) (40 1) (else -1)))
+             (b-off (match bw ((BwSwb) 12) ((BwFb) 14) (_ -1))))
+         (if (or (fx< d-idx 0) (fx< b-off 0))
+           (res/Err "opus_toc: invalid Hybrid bandwidth or duration")
+           (res/Ok (fx+ b-off d-idx)))))
+      ((ModeCelt)
+       (let ((d-idx (case dur-half-ms (5 0) (10 1) (20 2) (40 3) (else -1)))
+             (b-off (match bw ((BwNb) 16) ((BwWb) 20) ((BwSwb) 24) ((BwFb) 28) (_ -1))))
+         (if (or (fx< d-idx 0) (fx< b-off 0))
+           (res/Err "opus_toc: invalid CELT bandwidth or duration")
+           (res/Ok (fx+ b-off d-idx)))))))
+
+  ;; Decode one RFC 6716 section 3.2.1 1- or 2-byte frame length starting at `pos < limit`.
+  (def- parse-frame-len ((pkt str) (pos i64) (limit i64)) -> (res/Result (pair i64 i64) str)
+    (if (fx>= pos limit)
+      (res/Err "opus_toc: truncated frame length")
+      (let ((b0 (byte pkt pos)))
+        (cond
+          ((fx< b0 252) (res/Ok (cons b0 (fx+ pos 1))))
+          ((fx>= (fx+ pos 1) limit)
+           (res/Err "opus_toc: truncated 2-byte frame length"))
+          (t
+           (let* ((b1 (byte pkt (fx+ pos 1)))
+                  (sz (fx+ (fx* 4 b1) b0)))
+             (if (fx> sz (OPUS-MAX-FRAME-BYTES))
+               (res/Err "opus_toc: frame length exceeds 1275 bytes")
+               (res/Ok (cons sz (fx+ pos 2))))))))))
+
+  ;; Parse Code 3 padding length bytes starting at `pos`, returning `(cons pad-bytes new-pos)`.
+  (def- parse-padding ((pkt str) (pos i64) (pkt-len i64) (acc-pad i64)) -> (res/Result (pair i64 i64) str)
+    (if (fx>= pos pkt-len)
+      (res/Err "opus_toc: truncated code-3 padding header")
+      (let* ((b (byte pkt pos))
+             (next-pos (fx+ pos 1))
+             (add (if (fx= b 255) 254 b))
+             (new-pad (fx+ acc-pad add)))
+        (cond
+          ((fx> (fx+ next-pos new-pad) pkt-len)
+           (res/Err "opus_toc: code-3 padding exceeds packet length"))
+          ((fx= b 255) (parse-padding pkt next-pos pkt-len new-pad))
+          (t (res/Ok (cons new-pad next-pos)))))))
+
+  ;; Build `count` equal-size CBR frame slices starting at `off`.
+  (def- build-cbr-slices ((off i64) (sz i64) (rem i64) (acc (list OpusFrameSlice))) -> (list OpusFrameSlice)
+    (if (fx<= rem 0)
+      (reverse acc)
+      (build-cbr-slices (fx+ off sz) sz (fx- rem 1) (cons (make-opusframeslice off sz) acc))))
+
+  ;; Parse `rem` VBR frame length fields starting at `pos < data-end`.
+  (def- parse-vbr-lens ((pkt str) (pos i64) (data-end i64) (rem i64) (sum i64) (acc (list i64)))
+    -> (res/Result (pair (list i64) (pair i64 i64)) str)
+    (if (fx<= rem 0)
+      (res/Ok (cons (reverse acc) (cons pos sum)))
+      (match (parse-frame-len pkt pos data-end)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let* ((sz (car pr))
+                (npos (cdr pr))
+                (nsum (fx+ sum sz)))
+           (if (fx> (fx+ npos nsum) data-end)
+             (res/Err "opus_toc: VBR frame lengths exceed payload")
+             (parse-vbr-lens pkt npos data-end (fx- rem 1) nsum (cons sz acc))))))))
+
+  ;; Convert a list of frame sizes into sequential slices starting at `off`.
+  (def- sizes-to-slices ((off i64) (sizes (list i64)) (acc (list OpusFrameSlice))) -> (list OpusFrameSlice)
+    (if (null sizes)
+      (reverse acc)
+      (let ((sz (car sizes)))
+        (sizes-to-slices (fx+ off sz) (cdr sizes) (cons (make-opusframeslice off sz) acc)))))
+
+  ;; Finalize an `OpusPacket` after checking payload sum and total duration ceilings.
+  (def- finish-packet ((toc OpusToc) (frames (list OpusFrameSlice)) (vbr bool) (pad i64) (payload i64))
+    -> (res/Result OpusPacket str)
+    (let ((m (len frames)))
+      (cond
+        ((or (fx< m 1) (fx> m (OPUS-MAX-FRAMES))) (res/Err "opus_toc: invalid frame count"))
+        ((fx> payload (OPUS-MAX-PAYLOAD-BYTES)) (res/Err "opus_toc: total payload exceeds 61200 bytes"))
+        ((fx> (fx* m (opustoc-dur-half-ms toc)) (OPUS-MAX-DUR-HALF-MS))
+         (res/Err "opus_toc: packet duration exceeds 120 ms"))
+        (t (res/Ok (make-opuspacket toc frames vbr pad payload (fx* m (opustoc-frame-samples-48k toc))))))))
+
+  ;; Parse Code 3 framing after reading the TOC byte.
+  (def- parse-code3 ((pkt str) (pkt-len i64) (toc OpusToc)) -> (res/Result OpusPacket str)
+    (if (fx< pkt-len 2)
+      (res/Err "opus_toc: truncated code-3 frame count byte")
+      (let* ((fcb (byte pkt 1))
+             (vbr (not (fx= (fxand fcb 128) 0)))
+             (has-pad (not (fx= (fxand fcb 64) 0)))
+             (m (fxand fcb 63)))
+        (cond
+          ((or (fx< m 1) (fx> m (OPUS-MAX-FRAMES))) (res/Err "opus_toc: code-3 frame count out of 1..48"))
+          ((fx> (fx* m (opustoc-dur-half-ms toc)) (OPUS-MAX-DUR-HALF-MS))
+           (res/Err "opus_toc: code-3 duration exceeds 120 ms"))
+          (t
+           (let ((pr-pad (if has-pad (parse-padding pkt 2 pkt-len 0) (res/Ok (cons 0 2)))))
+             (match pr-pad
+               ((res/Err e) (res/Err e))
+               ((res/Ok pp)
+                (let* ((pad (car pp))
+                       (pos (cdr pp))
+                       (data-end (fx- pkt-len pad)))
+                  (if (not vbr)
+                    (let ((rem (fx- data-end pos)))
+                      (cond
+                        ((fx< rem 0) (res/Err "opus_toc: negative CBR payload"))
+                        ((not (fx= (fx- rem (fx* (fx/ rem m) m)) 0))
+                         (res/Err "opus_toc: CBR payload not divisible by frame count"))
+                        ((fx> (fx/ rem m) (OPUS-MAX-FRAME-BYTES)) (res/Err "opus_toc: CBR frame exceeds 1275 bytes"))
+                        (t (finish-packet toc (build-cbr-slices pos (fx/ rem m) m nil) nil pad rem))))
+                    (match (parse-vbr-lens pkt pos data-end (fx- m 1) 0 nil)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok vr)
+                       (let* ((lens0 (car vr))
+                              (data-pos (car (cdr vr)))
+                              (sum0 (cdr (cdr vr)))
+                              (last-sz (fx- (fx- data-end data-pos) sum0))
+                              (tot (fx+ sum0 last-sz)))
+                         (cond
+                           ((fx< last-sz 0) (res/Err "opus_toc: VBR last frame negative"))
+                           ((fx> last-sz (OPUS-MAX-FRAME-BYTES)) (res/Err "opus_toc: VBR last frame exceeds 1275 bytes"))
+                           (t (finish-packet toc (sizes-to-slices data-pos (append lens0 (list last-sz)) nil)
+                                             t pad tot))))))))))))))))
+
+  ;; Parse an RFC 6716 section 3.1-3.2 Opus packet, validating all framing and size/duration ceilings.
+  (def opus-packet-parse ((pkt str)) -> (res/Result OpusPacket str)
+    (let ((n (len pkt)))
+      (cond
+        ((fx< n 1) (res/Err "opus_toc: empty packet"))
+        ((fx> n (OPUS-MAX-PACKET-BYTES)) (res/Err "opus_toc: packet exceeds 61440 bytes"))
+        (t
+         (let* ((toc (opus-toc-parse (byte pkt 0)))
+                (code (opustoc-code toc)))
+           (case code
+             (0
+              (let ((sz (fx- n 1)))
+                (if (fx> sz (OPUS-MAX-FRAME-BYTES))
+                  (res/Err "opus_toc: code-0 frame exceeds 1275 bytes")
+                  (finish-packet toc (list (make-opusframeslice 1 sz)) nil 0 sz))))
+             (1
+              (let ((rem (fx- n 1)))
+                (cond
+                  ((not (fx= (fxand rem 1) 0)) (res/Err "opus_toc: code-1 payload must be even"))
+                  ((fx> (fxshr rem 1) (OPUS-MAX-FRAME-BYTES)) (res/Err "opus_toc: code-1 frame exceeds 1275 bytes"))
+                  (t (let ((sz (fxshr rem 1)))
+                       (finish-packet toc (list (make-opusframeslice 1 sz) (make-opusframeslice (fx+ 1 sz) sz))
+                                      nil 0 rem))))))
+             (2
+              (match (parse-frame-len pkt 1 n)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr)
+                 (let* ((sz0 (car pr))
+                        (off0 (cdr pr))
+                        (sz1 (fx- n (fx+ off0 sz0))))
+                   (cond
+                     ((fx< sz1 0) (res/Err "opus_toc: code-2 first frame exceeds packet"))
+                     ((fx> sz1 (OPUS-MAX-FRAME-BYTES)) (res/Err "opus_toc: code-2 second frame exceeds 1275 bytes"))
+                     (t (finish-packet toc (list (make-opusframeslice off0 sz0)
+                                                 (make-opusframeslice (fx+ off0 sz0) sz1))
+                                       t 0 (fx+ sz0 sz1))))))))
+             (else (parse-code3 pkt n toc))))))))
+
+  ;; Push a single 1- or 2-byte RFC 6716 section 3.2.1 frame length onto `sb`.
+  (def- push-frame-len ((sb !strbuf) (sz i64)) -> !strbuf
+    (if (fx< sz 252)
+      (strbuf-push-byte! sb sz)
+      (let* ((b0 (fx+ 252 (fxand sz 3)))
+             (b1 (fxshr (fx- sz b0) 2)))
+        (strbuf-push-byte! (strbuf-push-byte! sb b0) b1))))
+
+  ;; Byte length required to encode frame length `sz` (1 or 2 bytes).
+  (def- frame-len-bytes ((sz i64)) -> i64 (if (fx< sz 252) 1 2))
+
+  ;; Number of padding header bytes required for `pad-bytes` (> 0) of trailing zero padding.
+  (def- pad-header-bytes ((pad-bytes i64)) -> i64
+    (if (fx<= pad-bytes 0) 0 (fx+ (fx/ (fx- pad-bytes 1) 254) 1)))
+
+  ;; Push Code 3 padding length indicator bytes for `rem` (> 0) trailing padding bytes.
+  (def- push-pad-header ((sb !strbuf) (rem i64)) -> !strbuf
+    (if (fx> rem 254)
+      (push-pad-header (strbuf-push-byte! sb 255) (fx- rem 254))
+      (strbuf-push-byte! sb rem)))
+
+  ;; Push `n` zero padding bytes onto `sb`.
+  (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Push all frame payload strings sequentially onto `sb`.
+  (def- push-frames ((sb !strbuf) (frames (list str))) -> !strbuf
+    (if (null frames) sb (push-frames (strbuf-push-str! sb (car frames)) (cdr frames))))
+
+  ;; Validate frames list, returning `(cons all-equal total-payload)` or error.
+  (def- check-frames-meta ((frames (list str)) (first-sz i64) (all-eq bool) (tot i64))
+    -> (res/Result (pair bool i64) str)
+    (if (null frames)
+      (if (fx> tot (OPUS-MAX-PAYLOAD-BYTES))
+        (res/Err "opus_toc: serialized payload exceeds 61200 bytes")
+        (res/Ok (cons all-eq tot)))
+      (let ((sz (len (car frames))))
+        (if (fx> sz (OPUS-MAX-FRAME-BYTES))
+          (res/Err "opus_toc: frame exceeds 1275 bytes")
+          (check-frames-meta (cdr frames) first-sz (and all-eq (fx= sz first-sz)) (fx+ tot sz))))))
+
+  ;; Sum encoded length-prefix sizes for the first `rem` frames of a VBR Code 3 packet.
+  (def- vbr-hdr-bytes ((frames (list str)) (rem i64) (acc i64)) -> i64
+    (if (or (fx<= rem 0) (null frames))
+      acc
+      (vbr-hdr-bytes (cdr frames) (fx- rem 1) (fx+ acc (frame-len-bytes (len (car frames)))))))
+
+  ;; Push the first `rem` VBR frame lengths onto `sb`.
+  (def- push-vbr-lens ((sb !strbuf) (frames (list str)) (rem i64)) -> !strbuf
+    (if (or (fx<= rem 0) (null frames))
+      sb
+      (push-vbr-lens (push-frame-len sb (len (car frames))) (cdr frames) (fx- rem 1))))
+
+  ;; Serialize a Code 3 Opus packet after validation.
+  (def- serialize-code3 ((cfg i64) (stereo bool) (frames (list str)) (m i64) (all-eq bool) (tot-pay i64) (pad-bytes i64))
+    -> (res/Result str str)
+    (let* ((vbr (not all-eq))
+           (p-hdr (pad-header-bytes pad-bytes))
+           (v-hdr (if vbr (vbr-hdr-bytes frames (fx- m 1) 0) 0))
+           (tot (fx+ (fx+ (fx+ 2 p-hdr) (fx+ v-hdr tot-pay)) pad-bytes)))
+      (if (fx> tot (OPUS-MAX-PACKET-BYTES))
+        (res/Err "opus_toc: serialized packet exceeds 61440 bytes")
+        (let* ((fcb (fxor (if vbr 128 0) (fxor (if (fx> pad-bytes 0) 64 0) m)))
+               ((s0 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-new tot) (opus-toc-byte cfg stereo 3)) fcb))
+               ((s1 !strbuf) (if (fx> pad-bytes 0) (push-pad-header s0 pad-bytes) s0))
+               ((s2 !strbuf) (if vbr (push-vbr-lens s1 frames (fx- m 1)) s1))
+               ((s3 !strbuf) (push-frames s2 frames)))
+          (res/Ok (strbuf-to-str (push-zeros s3 pad-bytes)))))))
+
+  ;; Serialize an RFC 6716 Opus packet with optional `pad-bytes` (`>= 0`) and `force-code3`.
+  (def opus-packet-serialize-opts ((cfg i64) (stereo bool) (frames (list str)) (pad-bytes i64) (force-code3 bool)) -> (res/Result str str)
+    (let ((m (len frames)))
+      (cond
+        ((or (fx< cfg 0) (fx> cfg 31)) (res/Err "opus_toc: config out of 0..31"))
+        ((or (fx< m 1) (fx> m (OPUS-MAX-FRAMES))) (res/Err "opus_toc: frame count out of 1..48"))
+        ((fx< pad-bytes 0) (res/Err "opus_toc: negative padding"))
+        ((fx> (fx* m (config-dur-half-ms cfg)) (OPUS-MAX-DUR-HALF-MS))
+         (res/Err "opus_toc: packet duration exceeds 120 ms"))
+        (t
+         (match (check-frames-meta frames (len (car frames)) t 0)
+           ((res/Err e) (res/Err e))
+           ((res/Ok meta)
+             (let* ((all-eq (car meta))
+                    (tot-pay (cdr meta))
+                    (use-c3 (or force-code3 (fx> pad-bytes 0) (fx> m 2))))
+               (cond
+                 (use-c3
+                  (serialize-code3 cfg stereo frames m all-eq tot-pay pad-bytes))
+                 ((fx= m 1)
+                  (let* ((tot (fx+ 1 tot-pay))
+                         ((s0 !strbuf) (strbuf-push-byte! (strbuf-new tot) (opus-toc-byte cfg stereo 0))))
+                    (res/Ok (strbuf-to-str (push-frames s0 frames)))))
+                 (all-eq
+                  (let* ((tot (fx+ 1 tot-pay))
+                         ((s0 !strbuf) (strbuf-push-byte! (strbuf-new tot) (opus-toc-byte cfg stereo 1))))
+                    (res/Ok (strbuf-to-str (push-frames s0 frames)))))
+                 (t
+                  (let* ((sz0 (len (car frames)))
+                         (hdr (fx+ 1 (frame-len-bytes sz0)))
+                         (tot (fx+ hdr tot-pay))
+                         ((s0 !strbuf) (push-frame-len (strbuf-push-byte! (strbuf-new tot) (opus-toc-byte cfg stereo 2)) sz0)))
+                    (res/Ok (strbuf-to-str (push-frames s0 frames)))))))))))))
+
+  ;; Serialize an RFC 6716 Opus packet using canonical minimal framing with zero padding.
+  (def opus-packet-serialize ((cfg i64) (stereo bool) (frames (list str))) -> (res/Result str str)
+    (opus-packet-serialize-opts cfg stereo frames 0 nil)))

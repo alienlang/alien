@@ -129,9 +129,11 @@
                (ir/SLet s2 f32 (clamp-f (ir/XLoad f32 "zdf_st" (ir/IConst (fx+ b 2))) -4.0 4.0 0.0))
                (ir/SLet s3 f32 (clamp-f (ir/XLoad f32 "zdf_st" (ir/IConst (fx+ b 3))) -4.0 4.0 0.0))
                (ir/SLet vS f32
-                 (fmac fused (ir/XVar "G3") (ir/XVar s0)
-                   (fmac fused (ir/XVar "G2") (ir/XVar s1)
-                     (fmac fused (ir/XVar "G") (ir/XVar s2) (ir/XVar s3)))))
+                 (ir/XFBin (ir/FMul) f32
+                   (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "G"))
+                   (fmac fused (ir/XVar "G3") (ir/XVar s0)
+                     (fmac fused (ir/XVar "G2") (ir/XVar s1)
+                       (fmac fused (ir/XVar "G") (ir/XVar s2) (ir/XVar s3))))))
                (ir/SLet u0 f32 (clamp-f (ir/XFBin (ir/FSub) f32 (ir/XVar xin) (ir/XFBin (ir/FMul) f32 (ir/XVar "k") (ir/XVar vS))) -3.0 3.0 0.0))))
            (n1 (emit-zdf-newton fused u0 vS xin (cat p "_n1") u1))
            (n2 (emit-zdf-newton fused u1 vS xin (cat p "_n2") u2))

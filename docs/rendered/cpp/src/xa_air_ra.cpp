@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 277 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 290 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -309,8 +309,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -466,7 +465,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -2374,6 +2378,8 @@ template <typename A = AlVal>
     al_equal(opstr, "l.sar") ||
     al_equal(opstr, "l.add.ovf") ||
     al_equal(opstr, "l.sub.ovf") ||
+    al_equal(opstr, "l.add.c") ||
+    al_equal(opstr, "l.sub.c") ||
     al_equal(opstr, "h.fx.add") ||
     al_equal(opstr, "h.fx.sub") ||
     al_equal(opstr, "h.fx.and") ||
@@ -4532,7 +4538,7 @@ template <typename A = AlVal>
 }
 
 /// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+/// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
 /// handler, catch or arena region.
 [[nodiscard]] AlVal xa_air_ra_xc_mark_exit_calls(auto air_fn, auto target) {
   const auto blocks = xa_air_fn_blocks(air_fn);
@@ -5879,6 +5885,335 @@ template <typename A = AlVal>
       al,
       xa_air_ra_rpo_ins_depth(s, xa_air_ra_rpo_edge_depth(s, al), al, acc, nullptr)
     );
+  }
+}
+
+/// Builds full per-register occupancy lists `(end . (ranges . iv))` from all register-assigned intervals in `ivs`.
+// local
+[[nodiscard]] AlVal xa_air_ra_lx_refill_occ(auto ivs, auto loc_map, auto idx_m, auto occ) {
+  if (al_is_null(ivs)) {
+    return occ;
+  } else {
+    const auto iv = al_head(ivs);
+    const auto s = al_at_c<2>(iv);
+    const auto loc = al_if((s < int64_t{0}), [&]() { return nullptr; }, [&]() { return al_get(loc_map, al_at_c<0>(iv)); });
+    const auto i = al_if(al_is_str(loc), [&]() { return al_get(idx_m, loc); }, [&]() { return nullptr; });
+    return xa_air_ra_lx_refill_occ(
+      al_tail(ivs),
+      loc_map,
+      idx_m,
+      al_if(al_is_null(i), [&]() { return occ; }, [&]() { return al_vec_set(occ, i, al_cons(al_cons(al_at_c<3>(iv), al_cons(xa_air_ra_iv_ranges(iv), iv)), al_vec_ref(occ, i))); })
+    );
+  }
+}
+
+/// Tags each spilled interval with negated spill weight so `xa-air-ra-sort-car` orders heaviest spills first.
+// local
+[[nodiscard]] AlVal xa_air_ra_lx_refill_tag(auto spills, auto wm, auto acc) {
+  if (al_is_null(spills)) {
+    return xa_air_ra_sort_car(acc);
+  } else {
+    const auto iv = al_head(spills);
+    return xa_air_ra_lx_refill_tag(
+      al_tail(spills),
+      wm,
+      al_cons(al_cons(al_fx_sub(int64_t{0}, xa_air_ra_iv_weight(al_at_c<0>(iv), wm)), iv), acc)
+    );
+  }
+}
+
+/// Picks the first register in `cands` present in `elig` whose full occupancy list in `occ` does not meet `rs`, or -1.
+// local
+[[nodiscard]] int64_t xa_air_ra_lx_refill_pick(auto cands, int64_t elig, auto occ, auto rs) {
+  if (al_is_null(cands)) {
+    return int64_t{-1};
+  } else {
+    const auto r = al_head(cands);
+    if ((!((elig & al_shl(int64_t{1}, r)) == int64_t{0})) &&
+      al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, r), rs))) {
+      return r;
+    } else {
+      return xa_air_ra_lx_refill_pick(al_tail(cands), elig, occ, rs);
+    }
+  }
+}
+
+/// Retries spilled intervals against full occupancy after eviction freed earlier holes (preferring zero-new-save regs).
+// local
+[[nodiscard]] AlVal xa_air_ra_lx_refill_loop(auto pairs, auto cx, auto loc_map, auto occ, int64_t used, auto rem) {
+  if (al_is_null(pairs)) {
+    return al_list(loc_map, rem, used);
+  } else {
+    const auto p = al_head(pairs);
+    const auto w = al_fx_sub(int64_t{0}, al_head(p));
+    const auto iv = al_tail(p);
+    const auto s = al_at_c<2>(iv);
+    const auto code0 = al_if((s < int64_t{0}), [&]() { return nullptr; }, [&]() { return xa_air_ra_lx_cand_code(iv, al_at_c<3>(cx)); });
+    if (al_is_null(code0)) {
+      return xa_air_ra_lx_refill_loop(al_tail(pairs), cx, loc_map, occ, used, al_cons(iv, rem));
+    } else {
+      const auto rs = xa_air_ra_iv_ranges(iv);
+      const auto rp = al_at_c<12>(cx);
+      const auto val_p = (code0 == int64_t{1});
+      const auto hot = al_and(
+        val_p,
+        [&]() -> AlVal {
+          return al_and((!al_is_null(rp)), [&]() -> AlVal { return xa_air_ra_raw_hot_p(rp, rs); });
+        }
+      );
+      const auto code = al_if(al_truthy(hot), [&]() { return int64_t{9}; }, [&]() { return code0; });
+      const auto cands = al_vec_ref(al_at_c<6>(cx), code);
+      const auto pmask = al_at_c<7>(cx);
+      const auto cmask = [&]() -> AlVal {
+        if (al_truthy(hot)) {
+          return al_at_c<0>(pmask);
+        } else if (al_truthy(val_p) && al_has(al_at_c<13>(cx), xa_air_ra_iv_class(iv))) {
+          return xa_air_ra_bm_andnot(al_at_c<1>(pmask), al_at_c<0>(pmask));
+        } else {
+          return al_vec_ref(pmask, code);
+        }
+      }();
+      const auto elig = xa_air_ra_bm_andnot(cmask, xa_air_ra_lx_clob_mask(iv, cx));
+      const auto elig1 = (elig & (al_at_c<10>(cx) | used));
+      const auto fi = xa_air_ra_lx_cand_idx(al_at_c<6>(iv), al_at_c<5>(cx), elig1);
+      const auto r0 = [&]() -> AlVal {
+        if ((fi >= int64_t{0}) && al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, fi), rs))) {
+          return fi;
+        } else if (!(elig1 == int64_t{0})) {
+          return xa_air_ra_lx_refill_pick(cands, elig1, occ, rs);
+        } else {
+          return int64_t{-1};
+        }
+      }();
+      const auto r = al_if(((r0 < int64_t{0}) && (w >= int64_t{40}) && (!(elig == elig1))), [&]() { return xa_air_ra_lx_refill_pick(cands, elig, occ, rs); }, [&]() { return r0; });
+      if (r < int64_t{0}) {
+        return xa_air_ra_lx_refill_loop(al_tail(pairs), cx, loc_map, occ, used, al_cons(iv, rem));
+      } else {
+        return xa_air_ra_lx_refill_loop(
+          al_tail(pairs),
+          cx,
+          al_put(loc_map, al_at_c<0>(iv), al_vec_ref(al_at_c<4>(cx), r)),
+          al_vec_set(occ, r, al_cons(al_cons(al_at_c<3>(iv), al_cons(rs, iv)), al_vec_ref(occ, r))),
+          (used | al_shl(int64_t{1}, r)),
+          rem
+        );
+      }
+    }
+  }
+}
+
+/// Post-eviction spill refill: when the linear scan ran eviction and left spills, earlier-spilled intervals may now
+/// fit in registers whose blocking occupant was later evicted by a non-overlapping denser interval. Zero cost otherwise.
+[[nodiscard]] AlVal xa_air_ra_lx_refill_spills(auto sorted_ivs, auto cx, auto st) {
+  const auto spills = al_at_c<2>(st);
+  const auto wm = al_at_c<3>(st);
+  if (al_is_null(spills) || al_is_vec(wm)) {
+    return st;
+  } else {
+    const auto n = al_len(al_at_c<4>(cx));
+    const auto occ = xa_air_ra_lx_refill_occ(
+      sorted_ivs,
+      al_at_c<0>(st),
+      al_at_c<5>(cx),
+      xa_air_list_to_vec(xa_air_ra_lx_nils(n, nullptr))
+    );
+    const auto res = xa_air_ra_lx_refill_loop(
+      xa_air_ra_lx_refill_tag(spills, wm, nullptr),
+      cx,
+      al_at_c<0>(st),
+      occ,
+      al_at_c<4>(st),
+      nullptr
+    );
+    return std::vector<AlVal>{
+      al_nth(int64_t{0}, res),
+      al_at_c<1>(st),
+      al_nth(int64_t{1}, res),
+      wm,
+      al_nth(int64_t{2}, res),
+      al_at_c<5>(st),
+    };
+  }
+}
+
+/// True when AIR-L instruction `ins` is an x86-64 RIP-relative global constant (`imm-t`, `imm-sym`, or empty `imm-str`).
+// local
+[[nodiscard]] AlVal xa_air_ra_remat_rip_p(auto ins) {
+  return al_and(
+    (!al_is_null(ins)),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(al_str(xa_air_inst_op(ins)), "h.const"),
+        [&]() -> AlVal {
+          return [&]() -> AlVal {
+            const auto args = xa_air_inst_args(ins);
+            return al_and(
+              al_is_pair(args),
+              [&]() -> AlVal {
+                return al_and(
+                  al_is_pair(al_head(args)),
+                  [&]() -> AlVal {
+                    return [&]() -> AlVal {
+                      const auto tag = al_head(al_head(args));
+                      return (al_eq(tag, al_sym("imm-t")) ||
+                        al_eq(tag, al_sym("imm-sym")) ||
+                        al_eq(tag, al_sym("imm-str")));
+                    }();
+                  }
+                );
+              }
+            );
+          }();
+        }
+      );
+    }
+  );
+}
+
+/// True when any name in `ks` maps in `defs` to a RIP-relative global constant.
+// local
+[[nodiscard]] AlVal xa_air_ra_remat_any_rip_p(auto ks, auto defs) {
+  if (al_is_null(ks)) {
+    return nullptr;
+  } else if (al_truthy(xa_air_ra_remat_rip_p(al_get(defs, al_head(ks))))) {
+    return true;
+  } else {
+    return xa_air_ra_remat_any_rip_p(al_tail(ks), defs);
+  }
+}
+
+/// Drops all RIP-relative global constants from `split` (preserving immediates and f64 zero).
+// local
+[[nodiscard]] AlVal xa_air_ra_remat_drop_rips(auto ks, auto defs, auto split) {
+  if (al_is_null(ks)) {
+    return split;
+  } else if (al_truthy(xa_air_ra_remat_rip_p(al_get(defs, al_head(ks))))) {
+    return xa_air_ra_remat_drop_rips(al_tail(ks), defs, al_del(split, al_head(ks)));
+  } else {
+    return xa_air_ra_remat_drop_rips(al_tail(ks), defs, split);
+  }
+}
+
+/// Increments use counts in `cnts` for every variable in `vns` present in `rips`.
+// local
+[[nodiscard]] AlVal xa_air_ra_remat_bump_uses(auto vns, auto rips, auto cnts) {
+  if (al_is_null(vns)) {
+    return cnts;
+  } else {
+    const auto vn = al_head(vns);
+    return xa_air_ra_remat_bump_uses(
+      al_tail(vns),
+      rips,
+      [&]() -> AlVal {
+        if (al_has(rips, vn)) {
+          const auto c = al_get(cnts, vn);
+          return al_put(cnts, vn, al_if(al_is_null(c), [&]() { return int64_t{1}; }, [&]() { return al_fx_add(c, int64_t{1}); }));
+        } else {
+          return cnts;
+        }
+      }()
+    );
+  }
+}
+
+/// Counts uses of RIP-relative candidates across instructions `i..n` of one block.
+// local
+[[nodiscard]] AlVal xa_air_ra_remat_cnt_insts(auto insts, int64_t i, int64_t n, auto rips, auto cnts) {
+  if (i >= n) {
+    return cnts;
+  } else {
+    return xa_air_ra_remat_cnt_insts(
+      insts,
+      al_fx_add(i, int64_t{1}),
+      n,
+      rips,
+      xa_air_ra_remat_bump_uses(
+        xa_air_ra_remat_all_vars(xa_air_inst_args(al_vec_ref(insts, i)), nullptr),
+        rips,
+        cnts
+      )
+    );
+  }
+}
+
+/// Counts uses of RIP-relative candidates across blocks `b..nb`.
+// local
+[[nodiscard]] AlVal xa_air_ra_remat_cnt_blks(auto blocks, int64_t b, int64_t nb, auto rips, auto cnts) {
+  if (b >= nb) {
+    return cnts;
+  } else {
+    const auto blk = al_vec_ref(blocks, b);
+    const auto is = xa_air_blk_insts(blk);
+    const auto c1 = xa_air_ra_remat_cnt_insts(is, int64_t{0}, al_len(is), rips, cnts);
+    const auto tm = xa_air_blk_term(blk);
+    return xa_air_ra_remat_cnt_blks(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      rips,
+      [&]() -> AlVal {
+        if (al_is_null(tm)) {
+          return c1;
+        } else {
+          return xa_air_ra_remat_bump_uses(
+            xa_air_ra_remat_all_vars(xa_air_term_args(tm), nullptr),
+            rips,
+            c1
+          );
+        }
+      }()
+    );
+  }
+}
+
+/// Drops RIP-relative candidates from `split` whose use count in `cnts` exceeds `max-uses`.
+// local
+[[nodiscard]] AlVal xa_air_ra_remat_prune_rip_uses(auto ks, auto defs, auto cnts, int64_t max_uses, auto split) {
+  if (al_is_null(ks)) {
+    return split;
+  } else if (al_truthy(xa_air_ra_remat_rip_p(al_get(defs, al_head(ks)))) &&
+    al_truthy([&]() -> AlVal {
+      const auto c = al_get(cnts, al_head(ks));
+      return ((!al_is_null(c)) && (c > max_uses));
+    }())) {
+    return xa_air_ra_remat_prune_rip_uses(
+      al_tail(ks),
+      defs,
+      cnts,
+      max_uses,
+      al_del(split, al_head(ks))
+    );
+  } else {
+    return xa_air_ra_remat_prune_rip_uses(al_tail(ks), defs, cnts, max_uses, split);
+  }
+}
+
+/// Filters `split` for x86-64 pre-allocation splitting: keeps RIP-relative symbol/t constants only in loop-free
+/// functions and with at most 3 uses (preventing loop-sinking and code bloat while freeing callee-saved roots across calls).
+[[nodiscard]] AlVal xa_air_ra_remat_presplit_keep_blks(auto split, auto defs, auto target, auto air_fn) {
+  if (!(al_equal(xa_air_ra_tgt_name(al_narrow<std::vector<AlVal>>(target)), "x86-64"))) {
+    return xa_air_ra_remat_keep_val(al_map_keys(split), defs, split);
+  } else {
+    const auto ks = al_map_keys(split);
+    if (!(al_truthy(xa_air_ra_remat_any_rip_p(ks, defs)))) {
+      return split;
+    } else {
+      const auto blocks = xa_air_fn_blocks(air_fn);
+      const auto nb = al_len(blocks);
+      const auto bi0 = xa_air_fn_blkidx(air_fn);
+      const auto bmap = al_if((al_is_map(bi0) && (al_len(bi0) == nb)), [&]() { return bi0; }, [&]() { return xa_air_ra_bridge_blk_map_loop(blocks, int64_t{0}, nb, {}); });
+      if (al_truthy(xa_air_opt_licm_has_retreat_p(blocks, int64_t{0}, nb, bmap))) {
+        return xa_air_ra_remat_drop_rips(ks, defs, split);
+      } else {
+        return xa_air_ra_remat_prune_rip_uses(
+          ks,
+          defs,
+          xa_air_ra_remat_cnt_blks(blocks, int64_t{0}, nb, split, AlMap{}),
+          int64_t{3},
+          split
+        );
+      }
+    }
   }
 }
 

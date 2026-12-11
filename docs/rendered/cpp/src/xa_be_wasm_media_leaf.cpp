@@ -6866,9 +6866,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Try to match adjacent 2x128-bit `v.load`/`v.store` pair at `ii, ii+1` against loop counter `iv-nm`, updating `cands`.
-[[nodiscard]] AlVal xa_be_wasm_lh_match_vpair(auto insts, auto ii, auto n, auto bi, auto is_body, auto iv_nm, auto defs, auto hpm, auto inv_map, auto valtbl, auto aff, auto sar3, auto cands) {
-  if (al_fx_add(ii, int64_t{1}) >= n) {
+/// Try to match a fused 2x128-bit `v.load`/`v.store` pair at `(bi, ii)` against loop counter `iv-nm`, updating `cands`.
+[[nodiscard]] AlVal xa_be_wasm_lh_match_vpair(auto insts, auto ii, auto n, auto bi, auto is_body, auto iv_nm, auto defs, auto hpm, auto inv_map, auto valtbl, auto aff, auto sar3, auto vp_pos, auto cands) {
+  const auto key = al_fx_add(al_fx_mul(bi, int64_t{4294967296LL}), ii);
+  if ((al_fx_add(ii, int64_t{1}) >= n) || al_is_null(vp_pos) || al_is_null(al_get(vp_pos, key))) {
     return nullptr;
   } else {
     const auto ins0 = xa_air_v_inst_at(insts, ii);
@@ -6924,10 +6925,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
           const auto e = (k + int64_t{32});
           const auto ck = al_cat(bnm, al_cat(al_bytes_byte(int64_t{0}), al_cat("1:", al_str(sh))));
           const auto prev = al_get(cands, ck);
-          const auto vk = al_cat(al_str(bi), al_cat(":", al_cat(bnm, al_cat(":", onm0))));
           const auto ent = [&]() -> AlVal {
             if (al_is_null(prev)) {
-              return al_list(bsym, int64_t{1}, sh, k, e, nullptr, is_body, al_list(vk));
+              return al_list(bsym, int64_t{1}, sh, k, e, nullptr, is_body, al_list(key));
             } else {
               return al_list(
                 bsym,
@@ -6937,7 +6937,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
                 al_if((e > al_nth(int64_t{4}, prev)), [&]() { return e; }, [&]() { return al_nth(int64_t{4}, prev); }),
                 al_nth(int64_t{5}, prev),
                 al_or(al_nth(int64_t{6}, prev), [&]() -> AlVal { return is_body; }),
-                al_cons(vk, al_nth(int64_t{7}, prev))
+                al_cons(key, al_nth(int64_t{7}, prev))
               );
             }
           }();
@@ -6951,7 +6951,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// Collect all eligible `l.loadx`/`l.storex`/32B-`vpair` candidates across blocks `bi..le` for guarded hoisting.
-[[nodiscard]] AlVal xa_be_wasm_lh_collect_all_blks(auto blks, auto bi, auto le, auto iv_nm, auto defs, auto hpm, auto inv_map, auto valtbl, auto aff, auto sar3, auto cands) {
+[[nodiscard]] AlVal xa_be_wasm_lh_collect_all_blks(auto blks, auto bi, auto le, auto iv_nm, auto defs, auto hpm, auto inv_map, auto valtbl, auto aff, auto sar3, auto vp_pos, auto cands) {
   if (bi > le) {
     return cands;
   } else {
@@ -6969,6 +6969,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       valtbl,
       aff,
       sar3,
+      vp_pos,
       cands
     );
     return xa_be_wasm_lh_collect_all_blks(
@@ -6982,6 +6983,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       valtbl,
       aff,
       sar3,
+      vp_pos,
       c2
     );
   }
@@ -7038,7 +7040,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// Plan Mode 1 (trapping preheader) or Mode 2 (non-trapping guarded fast/slow split) hoisting for one validated loop.
-[[nodiscard]] AlVal xa_be_wasm_lh_plan_loop(auto blks, auto lh, auto le, auto body_bi, auto bidx, auto all_hs, auto iv_sym, auto iv_nm, auto lim_norm, auto step, auto le_p, auto trap_ok, auto ninsts, auto defs, auto hpm, auto inv_map, auto valtbl, auto aff, auto sar3, auto skip, auto vp_skip, auto lhoist, auto ghoist) {
+[[nodiscard]] AlVal xa_be_wasm_lh_plan_loop(auto blks, auto lh, auto le, auto body_bi, auto bidx, auto all_hs, auto iv_sym, auto iv_nm, auto lim_norm, auto step, auto le_p, auto trap_ok, auto ninsts, auto defs, auto hpm, auto inv_map, auto valtbl, auto aff, auto sar3, auto vp_pos, auto skip, auto vp_skip, auto lhoist, auto ghoist) {
   const auto cm1 = [&]() -> AlVal {
     if (al_truthy(trap_ok)) {
       const auto c1 = xa_be_wasm_lh_collect_chain(
@@ -7054,6 +7056,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         valtbl,
         aff,
         sar3,
+        vp_pos,
         AlMap{}
       );
       return xa_be_wasm_lh_commit_v(
@@ -7090,6 +7093,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       valtbl,
       aff,
       sar3,
+      vp_pos,
       AlMap{}
     );
     const auto cm2 = xa_be_wasm_lh_commit_v(
@@ -8507,7 +8511,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// True when AIR type `ty` is a 64-bit integer/word type (`i64`, `val`, or `ptr`).
-// local
 [[nodiscard]] AlVal xa_be_wasm_vlh_i64_ty_p(auto ty) {
   const auto s = xa_be_wasm_tyname(ty);
   return (al_equal(s, "i64") || al_equal(s, "val") || al_equal(s, "ptr"));
@@ -8741,7 +8744,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Verify a 2-block loop `(lh, body)` has no safepoints/growth and collect defs in `lh..body`.
+/// Verify a 2-block loop `(lh, body)` has no safepoints/growth and collect all defs in `lh..body`.
 // local
 [[nodiscard]] AlVal xa_be_wasm_vlh_scan_pure(auto insts, auto ii, auto n, auto ng, auto defs) {
   if (ii >= n) {
@@ -8751,13 +8754,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     if (al_truthy(xa_be_wasm_safepoint_p(ins, ng)) || al_truthy(xa_be_wasm_may_grow_p(ins, ng))) {
       return al_cons(nullptr, defs);
     } else {
-      const auto ds = xa_air_inst_dsts(ins);
       return xa_be_wasm_vlh_scan_pure(
         insts,
         al_fx_add(ii, int64_t{1}),
         n,
         ng,
-        al_if(al_is_pair(ds), [&]() { return al_put(defs, al_str(xa_air_v_dst_name(al_head(ds))), true); }, [&]() { return defs; })
+        xa_be_wasm_lh_add_params(xa_air_inst_dsts(ins), defs)
       );
     }
   }

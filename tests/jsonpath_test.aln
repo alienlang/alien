@@ -748,7 +748,16 @@
       (ck "jval-from-json rejects a 1025-level raw map chain (linear error path)"
         (match (jp/jval-from-json (raw-chain 1025)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
       (ck "jval-from-json rejects a non-JSON leaf 60 levels down (linear error path)"
-        (match (jp/jval-from-json (raw-chain 60)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil))))))
+        (match (jp/jval-from-json (raw-chain 60)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      ;; 11. exact >2^53 JInt vs JFloat ordering on the @.k <op> lit fast path
+      (ck-q "fast > 2^53 exact" "$[?@.x > 9007199254740992.0].x"
+        (pj "[{'x':9007199254740993},{'x':9007199254740995},{'x':-9007199254740993}]") "[9007199254740993,9007199254740995]")
+      (ck-q "fast <= 2^53 exact" "$[?@.x <= 9007199254740992.0].x"
+        (pj "[{'x':9007199254740993},{'x':9007199254740995},{'x':-9007199254740993}]") "[-9007199254740993]")
+      (ck-q "fast < 2^53+4 exact" "$[?@.x < 9007199254740996.0].x"
+        (pj "[{'x':9007199254740993},{'x':9007199254740995},{'x':-9007199254740993}]") "[9007199254740993,9007199254740995,-9007199254740993]")
+      (ck-q "fast < -2^53 exact" "$[?@.x < -9007199254740992.0].x"
+        (pj "[{'x':9007199254740993},{'x':9007199254740995},{'x':-9007199254740993}]") "[-9007199254740993]"))))
 
 ;; Erases a value's static type, so raw maps of any depth can be built for the bridge checks.
 (def- (erase a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))

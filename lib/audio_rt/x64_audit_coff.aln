@@ -890,7 +890,8 @@
           (ro-spans (ro-slab-spans p (ir/kernel-regions (sc/program-kernel p)) nil)))
       (audit-proc-slab-loop nm insns ro-spans slab-sz 0 0 nil)))
 
-  ;; Loop checking direct `[rbx+disp]` bounds and `cons@256`/`pos@260` single publications.
+  ;; Loop checking direct `[rbx+disp]`, SIB `[rbx+idx*s+disp]`, forbidden `[r12]` (`const in`) writes,
+  ;; and `cons@256`/`pos@260` single publications inside `_process`/`_process_interleaved`.
   (def- audit-proc-slab-loop ((nm str) (insns (list dec/DecInsn)) (ro-spans (list (pair i64 i64)))
                               (slab-sz i64) (n-cons i64) (n-pos i64) (errs (list str))) -> (list str)
     (if (null insns)
@@ -902,8 +903,17 @@
              (mb (dec/decinsn-mem-base i)) (mi (dec/decinsn-mem-idx i))
              (md (dec/decinsn-mem-disp i)) (mw (dec/decinsn-width i))
              (is-sd (and wr (fx= mb 3) (fx= mi -1)))
-             (e (if (and is-sd (or (fx< md 0) (fx> (fx+ md mw) slab-sz) (hits-ro-span-p md mw ro-spans)))
-                  (cat "x64_audit_coff: forbidden slab store [rbx+" (str md) "] in " nm) ""))
+             (is-sib-slab (and wr (fx= mb 3) (fx>= mi 0)))
+             (e (cond
+                  ((and wr (fx= mb 12))
+                   (cat "x64_audit_coff: forbidden write to const host input [r12] in " nm))
+                  ((and wr (fx= mb -1))
+                   (cat "x64_audit_coff: forbidden RIP-relative/absolute write in " nm))
+                  ((and is-sd (or (fx< md 0) (fx> (fx+ md mw) slab-sz) (hits-ro-span-p md mw ro-spans)))
+                   (cat "x64_audit_coff: forbidden slab store [rbx+" (str md) "] in " nm))
+                  ((and is-sib-slab (or (fx< md 0) (fx>= md slab-sz) (and (fx> md 0) (hits-ro-span-p md mw ro-spans))))
+                   (cat "x64_audit_coff: forbidden SIB slab store base [rbx+" (str md) "+idx] in " nm))
+                  (t "")))
              (nc1 (if (and is-sd (fx= md 256) (fx= mw 4)) (fx+ n-cons 1) n-cons))
              (np1 (if (and is-sd (fx= md 260) (fx= mw 4)) (fx+ n-pos 1) n-pos)))
         (audit-proc-slab-loop nm (cdr insns) ro-spans slab-sz nc1 np1 (add-err errs e)))))
@@ -924,6 +934,38 @@
                                                              (fx= (dec/decinsn-off ins) end-off))))))
         (loop-has-progress-p insns (fx+ i 1) hi s1 c1 x1 end-off))))
 
+  ;; True when an unsigned `div r` at `idx` is directly guarded by `xor edx, edx` + `test r, r; je <forward>`.
+  (def- div-guarded-p ((insns (list dec/DecInsn)) (idx i64) (div-reg i64)) -> bool
+    (if (fx< idx 3) nil
+      (let* ((p1 (nth (fx- idx 1) insns)) (p2 (nth (fx- idx 2) insns)) (p3 (nth (fx- idx 3) insns))
+             (cur-off (dec/decinsn-off (nth idx insns)))
+             (has-je (and (fx= (dec/decinsn-op p1) (dec/OP-JCC)) (fx= (dec/decinsn-cc p1) 4)
+                          (fx> (dec/decinsn-target p1) cur-off)))
+             (has-test (and (fx= (dec/decinsn-op p2) (dec/OP-TEST))
+                            (fx= (dec/decinsn-dst p2) div-reg) (fx= (dec/decinsn-src1 p2) div-reg)))
+             (has-zdx (and (fx= (dec/decinsn-op p3) (dec/OP-ALU)) (fx= (dec/decinsn-subop p3) 6)
+                           (fx= (dec/decinsn-dst p3) 2) (fx= (dec/decinsn-src1 p3) 2))))
+        (and has-je has-test has-zdx))))
+
+  ;; True when signed `idiv r` at `idx` is directly guarded by `test r, r; je <fwd>` + `INT32_MIN/-1` check + `cdq`.
+  (def- idiv-guarded-p ((insns (list dec/DecInsn)) (idx i64) (div-reg i64)) -> bool
+    (if (fx< idx 7) nil
+      (let* ((p1 (nth (fx- idx 1) insns)) (cur-off (dec/decinsn-off (nth idx insns)))
+             (has-cdq (fx= (dec/decinsn-op p1) (dec/OP-CDQ)))
+             (has-tz (loop-has-div0-guard-p insns (fx- idx 7) (fx- idx 2) div-reg cur-off)))
+        (and has-cdq has-tz))))
+
+  ;; Scan `[lo, hi]` for `test div-reg, div-reg` followed by forward `je` (`cc == 4`).
+  (def- loop-has-div0-guard-p ((insns (list dec/DecInsn)) (lo i64) (hi i64) (div-reg i64) (cur-off i64)) -> bool
+    (if (fx>= lo hi) nil
+      (let ((a (nth lo insns)) (b (nth (fx+ lo 1) insns)))
+        (if (and (fx= (dec/decinsn-op a) (dec/OP-TEST))
+                 (fx= (dec/decinsn-dst a) div-reg) (fx= (dec/decinsn-src1 a) div-reg)
+                 (fx= (dec/decinsn-op b) (dec/OP-JCC)) (fx= (dec/decinsn-cc b) 4)
+                 (fx> (dec/decinsn-target b) cur-off))
+          t
+          (loop-has-div0-guard-p insns (fx+ lo 1) hi div-reg cur-off)))))
+
   ;; Audit CFG targets, loop progress, and dominating `#DE` guards on `idiv`/`div`.
   (def- audit-cfg ((nm str) (insns (list dec/DecInsn)) (off-idx (map i64 i64)) (idx i64) (n i64)
                    (errs (list str))) -> (list str)
@@ -939,10 +981,10 @@
                       (cat "x64_audit_coff: non-advancing loop back-edge in " nm))
                      (t "")))
                   ((fx= op (dec/OP-IDIV))
-                   (if (and (fx>= idx 7) (fx= (dec/decinsn-op (nth (fx- idx 1) insns)) (dec/OP-CDQ))) ""
+                   (if (idiv-guarded-p insns idx (dec/decinsn-src1 ins)) ""
                      (cat "x64_audit_coff: unguarded idiv in " nm)))
                   ((fx= op (dec/OP-DIV))
-                   (if (and (fx>= idx 3) (fx= (dec/decinsn-op (nth (fx- idx 1) insns)) (dec/OP-JCC))) ""
+                   (if (div-guarded-p insns idx (dec/decinsn-src1 ins)) ""
                      (cat "x64_audit_coff: unguarded div in " nm)))
                   (t ""))))
         (audit-cfg nm insns off-idx (fx+ idx 1) n (add-err errs e)))))

@@ -46,7 +46,7 @@ static int create(void *c, uint32_t id, AmViewKind k) {
   v->alive = true;
   v->node_id = id;
   v->kind = k;
-  for (uint32_t p = 1; p <= AM_PROP_SHEET_DETENT; p++)
+  for (uint32_t p = 1; p <= AM_PROP_FOCUSED; p++)
     v->props[p] = am_prop_i32_default((uint16_t)p);
   v->bg_rgba = v->props[AM_PROP_BG_RGBA];
   v->fg_rgba = v->props[AM_PROP_FG_RGBA];
@@ -250,7 +250,7 @@ static int bind_event(void *c, uint32_t id, uint8_t ev, uint32_t hd,
   if (rc)
     return rc;
   AmMockView *v = find(m, id);
-  if (!v || !am_profile_event_admitted(AM_PROFILE_UI_V1, ev))
+  if (!v || ev > AM_EV_KIND_MAX_UI || !am_profile_event_bindable(AM_PROFILE_UI_V1, v->kind, ev))
     return AM_ERR_INVALID;
   v->handlers[ev] = hd;
   v->handler_epoch[ev] = ep;

@@ -19,6 +19,13 @@
     (Fields (items (map i64 Compact)))
     (Uuid (bytes str)))
 
+  ;; Explicit encoder worklist frame pushed only when descending into nested containers.
+  (data EncFrame
+    (FSeq (xs (list Compact)) (tag i64) (d i64))
+    (FMap (xs (list (pair Compact Compact))) (kt i64) (vt i64) (d i64))
+    (FMapVal (v Compact) (vt i64) (d i64))
+    (FFields (m (map i64 Compact)) (ids (list i64)) (prev i64) (d i64)))
+
   ;; The structural nesting ceiling shared by the decoder and the encoder.
   (def max-depth () -> i64 64)
 
@@ -148,32 +155,12 @@
       ((r/Err e) (r/Err e))
       ((r/Ok p) (if (fx= (car p) (len s)) (r/Ok (cdr p)) (r/Err "thrift compact: trailing bytes")))))
 
-  ;; Keeps all encoded pieces in reverse order until their total length is proven safe.
-  (struct Emit (parts (list str)) (bytes i64) (fuel i64) (err str))
-
-  ;; Carries a sticky error without concatenating or allocating an oversized intermediate string.
-  (def- push-bytes ((o Emit) (s str)) -> Emit
-    (let ((n (fx+ (emit-bytes o) (len s))))
-      (cond ((not (equal (emit-err o) "")) o)
-            ((fx> n (w/string-limit)) (make-emit nil 0 0 (w/string-limit-error)))
-            (t (make-emit (cons s (emit-parts o)) n (emit-fuel o) "")))))
-
   ;; Returns the concrete field tag; bool container items may use either bool value tag.
   (def- value-tag ((v Compact)) -> i64
     (match v
       ((Flag b) (if b 1 2)) ((Number k _) (if (and (fx>= k 3) (fx<= k 6)) k 0))
       ((DoubleBits _) 7) ((Binary _) 8) ((Seq k _ _) (if (or (fx= k 9) (fx= k 10)) k 0))
       ((Assoc _ _ _) 11) ((Fields _) 12) ((Uuid _) 13) (_ 0)))
-
-  ;; Emits and validates a payload independent of the struct header.
-  (def- put-value ((v Compact) (tag i64) (d i64) (o Emit)) -> Emit
-    (let ((k (value-tag v)))
-      (cond
-        ((not (equal (emit-err o) "")) o)
-        ((or (fx<= d 0) (fx<= (emit-fuel o) 0) (not (tag? tag))
-             (and (not (fx= k tag)) (not (and (fx>= k 1) (fx<= k 2) (fx<= tag 2)))))
-         (make-emit nil 0 0 "thrift compact: invalid value or budget"))
-        (t (emit-payload v (fx- d 1) (emit-with-fuel o (fx- (emit-fuel o) 1)))))))
 
   ;; Checks a signed integer against the width of its Compact tag before encoding it.
   (def- width-ok? ((k i64) (n int)) -> bool
@@ -183,61 +170,236 @@
       ((5) (and (>= n -2147483648) (<= n 2147483647)))
       (else (and (>= n -9223372036854775808) (<= n 9223372036854775807)))))
 
-  ;; Encodes each admitted wire shape, rejecting width violations rather than truncating.
-  (def- emit-payload ((v Compact) (d i64) (o Emit)) -> Emit
+  ;; Appends a nonnegative fixnum as unsigned LEB128 directly into sb (caller verified headroom).
+  (def- push-uvar-fx! ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx< n 128)
+      (strbuf-push-byte! sb n)
+      (push-uvar-fx! (strbuf-push-byte! sb (fxor 128 (fxand n 127))) (fxshr n 7))))
+
+  ;; Exact byte count of a nonnegative fixnum encoded as unsigned LEB128.
+  (def- uvar-fx-len ((n i64) (acc i64)) -> i64
+    (if (fx< n 128) (fx+ acc 1) (uvar-fx-len (fxshr n 7) (fx+ acc 1))))
+
+  ;; Returns 0 if leaf value v is valid and fits the 64 MiB cap, 1 on width error, 2 on string-limit error.
+  (def- leaf-check ((v Compact) (cur-len i64)) -> i64
+    (let ((rem (fx- 67108864 cur-len)))
+      (match v
+        ((Flag _) (if (fx< rem 1) 2 0))
+        ((Number k n)
+         (cond
+           ((not (width-ok? k n)) 1)
+           ((fx= k 3) (if (fx< rem 1) 2 0))
+           ((fx>= rem 10) 0)
+           (t (if (fx> (len (w/zz-uvar n)) rem) 2 0))))
+        ((DoubleBits b) (cond ((not (fx= (len b) 8)) 1) ((fx< rem 8) 2) (t 0)))
+        ((Uuid b) (cond ((not (fx= (len b) 16)) 1) ((fx< rem 16) 2) (t 0)))
+        ((Binary b) (let ((bl (len b))) (if (fx> (fx+ (uvar-fx-len bl 0) bl) rem) 2 0)))
+        (_ 1))))
+
+  ;; Emits a pre-validated leaf value directly into sb without pushing any stack frame.
+  (def- push-leaf! ((v Compact) (sb !strbuf)) -> !strbuf
     (match v
-      ((Flag b) (push-bytes o (bytes-byte (if b 1 2))))
-      ((Number k n) (cond ((not (width-ok? k n)) (bad-width))
-                          ((fx= k 3) (push-bytes o (bytes-byte (if (< n 0) (+ n 256) n))))
-                          (t (push-bytes o (w/zz-uvar n)))))
-      ((DoubleBits b) (if (fx= (len b) 8) (push-bytes o b) (bad-width)))
-      ((Uuid b) (if (fx= (len b) 16) (push-bytes o b) (bad-width)))
-      ((Binary b) (push-bytes (push-bytes o (w/uvar (len b))) b))
-      ((Seq _ tag xs) (let ((n (len xs)))
-                        (if (and (tag? tag) (fx<= n (emit-fuel o)))
-                          (put-seq xs tag d
-                            (if (fx< n 15) (push-bytes o (bytes-byte (fxor (fxshl n 4) tag)))
-                              (push-bytes (push-bytes o (bytes-byte (fxor 240 tag))) (w/uvar n))))
-                          (bad-width))))
-      ((Assoc kt vt xs) (let ((n (len xs)))
-                          (cond
-                            ((fx= n 0) (push-bytes o (bytes-byte 0)))
-                            ((and (tag? kt) (tag? vt) (fx<= (fx* 2 n) (emit-fuel o)))
-                             (put-map xs kt vt d (push-bytes (push-bytes o (w/uvar n)) (bytes-byte (fxor (fxshl kt 4) vt)))))
-                            (t (bad-width)))))
-      ((Fields m) (put-fields m (map-keys m) 0 d o))
-      (_ (bad-width))))
+      ((Flag b) (strbuf-push-byte! sb (if b 1 2)))
+      ((Number k n)
+       (cond
+         ((fx= k 3) (strbuf-push-byte! sb (if (and (fixnump n) (fx< n 0)) (fx+ n 256) (if (fixnump n) n 0))))
+         ((and (fixnump n) (fx>= n -576460752303423487) (fx<= n 576460752303423487))
+          (push-uvar-fx! sb (if (fx< n 0) (fx- (fxshl (fx- 0 n) 1) 1) (fxshl n 1))))
+         (t (strbuf-push-str! sb (w/zz-uvar n)))))
+      ((DoubleBits b) (strbuf-push-str! sb b))
+      ((Uuid b) (strbuf-push-str! sb b))
+      ((Binary b) (strbuf-push-str! (push-uvar-fx! sb (len b)) b))
+      (_ sb)))
 
-  ;; Reports an invalid user-constructed wire value.
-  (def- bad-width () -> Emit (make-emit nil 0 0 "thrift compact: invalid type or width"))
+  ;; Returns the payload string if v is a Binary of >= 4096 bytes (eligible for zero-copy chunk borrowing), else nil.
+  (def- large-bin ((v Compact)) -> (? str)
+    (match v
+      ((Binary b) (if (fx>= (len b) 4096) b nil))
+      (_ nil)))
 
-  ;; Streams collection elements into the bounded piece accumulator.
-  (def- put-seq ((xs (list Compact)) (tag i64) (d i64) (o Emit)) -> Emit
-    (if (or (null xs) (not (equal (emit-err o) ""))) o
-      (put-seq (cdr xs) tag d (put-value (car xs) tag d o))))
+  ;; True when wire tag denotes a scalar/leaf value that needs no worklist frame.
+  (def- leaf-tag? ((tag i64)) -> bool (or (fx<= tag 8) (fx= tag 13)))
 
-  ;; Streams typed map keys and values in wire order.
-  (def- put-map ((xs (list (pair Compact Compact))) (kt i64) (vt i64) (d i64) (o Emit)) -> Emit
-    (if (or (null xs) (not (equal (emit-err o) ""))) o
-      (let ((kv (car xs))) (put-map (cdr xs) kt vt d (put-value (cdr kv) vt d (put-value (car kv) kt d o))))))
+  ;; Translates leaf-check failure code (1 width, 2 string limit) into its exact Err string.
+  (def- leaf-err ((code i64)) -> (r/Result str str)
+    (if (fx= code 2) (r/Err (w/string-limit-error)) (r/Err "thrift compact: invalid type or width")))
 
-  ;; Emits the compact delta form when possible; bool fields store their value in the header.
-  (def- put-fields ((m (map i64 Compact)) (ids (list i64)) (prev i64) (d i64) (o Emit)) -> Emit
-    (cond
-      ((not (equal (emit-err o) "")) o)
-      ((null ids) (push-bytes o (bytes-byte 0)))
-      (t (let* ((id (car ids)) (v (get-or m id (Missing))) (tag (value-tag v)))
-           (if (or (fx< id -32768) (fx> id 32767) (not (tag? tag)) (fx<= (emit-fuel o) 0)) (bad-width)
-             (let* ((delta (fx- id prev))
-                    (p (if (and (fx> delta 0) (fx< delta 16)) (push-bytes o (bytes-byte (fxor (fxshl delta 4) tag)))
-                         (push-bytes (push-bytes o (bytes-byte tag)) (w/zz-uvar id)))))
-               (put-fields m (cdr ids) id d
-                 (if (fx<= tag 2) (emit-with-fuel p (fx- (emit-fuel p) 1)) (put-value v tag d p)))))))))
+  ;; True when value tag k matches expected container/field tag (allowing bool tags 1 and 2 interchangeably).
+  (def- tag-match? ((k i64) (tag i64)) -> bool
+    (or (fx= k tag) (and (fx>= k 1) (fx<= k 2) (fx<= tag 2))))
 
-  ;; Serializes a single struct body with bounded work and a single final concatenation.
+  ;; Emits a container value (Seq, Assoc, or Fields) and tail-calls directly into its inner loop.
+  (def- enc-container ((v Compact) (d i64) (stack (list EncFrame)) (fuel i64)
+                       (prev-b i64) (chunks (list str)) (sb !strbuf)) -> (r/Result str str)
+    (match v
+      ((Seq _ tag xs)
+       (let ((n (len xs)))
+         (if (not (and (tag? tag) (fx<= n fuel)))
+           (r/Err "thrift compact: invalid type or width")
+           (let ((need (if (fx< n 15) 1 (fx+ 1 (uvar-fx-len n 0))))
+                 (cur (fx+ prev-b (strbuf-len sb))))
+             (if (fx> need (fx- 67108864 cur))
+               (r/Err (w/string-limit-error))
+               (let (((sb1 !strbuf) (if (fx< n 15) (strbuf-push-byte! sb (fxor (fxshl n 4) tag))
+                                      (push-uvar-fx! (strbuf-push-byte! sb (fxor 240 tag)) n))))
+                 (enc-seq xs tag d stack fuel prev-b chunks sb1)))))))
+      ((Assoc kt vt xs)
+       (let ((n (len xs))
+             (cur (fx+ prev-b (strbuf-len sb))))
+         (cond
+           ((fx= n 0)
+            (if (fx>= cur 67108864)
+              (r/Err (w/string-limit-error))
+              (enc-pop stack fuel prev-b chunks (strbuf-push-byte! sb 0))))
+           ((not (and (tag? kt) (tag? vt) (fx<= (fx* 2 n) fuel)))
+            (r/Err "thrift compact: invalid type or width"))
+           ((fx> (fx+ (uvar-fx-len n 0) 1) (fx- 67108864 cur))
+            (r/Err (w/string-limit-error)))
+           (t (enc-map xs kt vt d stack fuel prev-b chunks (strbuf-push-byte! (push-uvar-fx! sb n) (fxor (fxshl kt 4) vt)))))))
+      ((Fields m) (enc-fields m (map-keys m) 0 d stack fuel prev-b chunks sb))
+      (_ (r/Err "thrift compact: invalid type or width"))))
+
+  ;; Emits one value checked against tag, depth and fuel, then pops the continuation stack.
+  (def- enc-value ((v Compact) (tag i64) (d i64) (stack (list EncFrame)) (fuel i64)
+                   (prev-b i64) (chunks (list str)) (sb !strbuf)) -> (r/Result str str)
+    (let ((k (value-tag v)))
+      (cond
+        ((or (fx<= d 0) (fx<= fuel 0) (not (tag? tag)) (not (tag-match? k tag)))
+         (r/Err "thrift compact: invalid value or budget"))
+        ((leaf-tag? k)
+         (let ((ec (leaf-check v (fx+ prev-b (strbuf-len sb)))))
+           (if (not (fx= ec 0))
+             (leaf-err ec)
+             (let ((lb (if (fx= k 8) (large-bin v) nil)))
+               (if (null lb)
+                 (enc-pop stack (fx- fuel 1) prev-b chunks (push-leaf! v sb))
+                 (let ((hdr (strbuf-to-str (push-uvar-fx! sb (len lb)))))
+                   (enc-pop stack (fx- fuel 1) (fx+ prev-b (fx+ (len hdr) (len lb)))
+                     (cons lb (cons hdr chunks)) (strbuf-new 64))))))))
+        (t (enc-container v (fx- d 1) stack (fx- fuel 1) prev-b chunks sb)))))
+
+  ;; Direct zero-frame loop for Seq items; borrows large Binary payloads by reference without growing sb.
+  (def- enc-seq ((xs (list Compact)) (tag i64) (d i64) (stack (list EncFrame)) (fuel i64)
+                 (prev-b i64) (chunks (list str)) (sb !strbuf)) -> (r/Result str str)
+    (if (null xs)
+      (enc-pop stack fuel prev-b chunks sb)
+      (let* ((v (car xs))
+             (k (value-tag v)))
+        (cond
+          ((or (fx<= d 0) (fx<= fuel 0) (not (tag? tag)) (not (tag-match? k tag)))
+           (r/Err "thrift compact: invalid value or budget"))
+          ((leaf-tag? k)
+           (let ((ec (leaf-check v (fx+ prev-b (strbuf-len sb)))))
+             (if (not (fx= ec 0))
+               (leaf-err ec)
+               (let ((lb (if (fx= k 8) (large-bin v) nil)))
+                 (if (null lb)
+                   (enc-seq (cdr xs) tag d stack (fx- fuel 1) prev-b chunks (push-leaf! v sb))
+                   (let ((hdr (strbuf-to-str (push-uvar-fx! sb (len lb)))))
+                     (enc-seq (cdr xs) tag d stack (fx- fuel 1) (fx+ prev-b (fx+ (len hdr) (len lb)))
+                       (cons lb (cons hdr chunks)) (strbuf-new 64))))))))
+          (t (enc-container v (fx- d 1) (cons (FSeq (cdr xs) tag d) stack) (fx- fuel 1) prev-b chunks sb))))))
+
+  ;; Direct zero-frame loop for Assoc entries with leaf keys/values; borrows large Binary payloads by reference.
+  (def- enc-map ((xs (list (pair Compact Compact))) (kt i64) (vt i64) (d i64)
+                 (stack (list EncFrame)) (fuel i64) (prev-b i64) (chunks (list str)) (sb !strbuf))
+    -> (r/Result str str)
+    (if (null xs)
+      (enc-pop stack fuel prev-b chunks sb)
+      (let* ((kv (car xs))
+             (k (car kv))
+             (v (cdr kv))
+             (kk (value-tag k)))
+        (cond
+          ((or (fx<= d 0) (fx<= fuel 0) (not (tag? kt)) (not (tag-match? kk kt)))
+           (r/Err "thrift compact: invalid value or budget"))
+          ((leaf-tag? kk)
+           (let ((ec (leaf-check k (fx+ prev-b (strbuf-len sb)))))
+             (if (not (fx= ec 0))
+               (leaf-err ec)
+               (let ((lbk (if (fx= kk 8) (large-bin k) nil)))
+                 (if (not (null lbk))
+                   (let ((hdr (strbuf-to-str (push-uvar-fx! sb (len lbk)))))
+                     (enc-value v vt d (cons (FMap (cdr xs) kt vt d) stack) (fx- fuel 1)
+                       (fx+ prev-b (fx+ (len hdr) (len lbk))) (cons lbk (cons hdr chunks)) (strbuf-new 64)))
+                   (let* (((sb1 !strbuf) (push-leaf! k sb))
+                          (f1 (fx- fuel 1))
+                          (vk (value-tag v)))
+                     (cond
+                       ((or (fx<= d 0) (fx<= f1 0) (not (tag? vt)) (not (tag-match? vk vt)))
+                        (r/Err "thrift compact: invalid value or budget"))
+                       ((leaf-tag? vk)
+                        (let ((ec2 (leaf-check v (fx+ prev-b (strbuf-len sb1)))))
+                          (if (not (fx= ec2 0))
+                            (leaf-err ec2)
+                            (let ((lbv (if (fx= vk 8) (large-bin v) nil)))
+                              (if (null lbv)
+                                (enc-map (cdr xs) kt vt d stack (fx- f1 1) prev-b chunks (push-leaf! v sb1))
+                                (let ((hdr (strbuf-to-str (push-uvar-fx! sb1 (len lbv)))))
+                                  (enc-map (cdr xs) kt vt d stack (fx- f1 1) (fx+ prev-b (fx+ (len hdr) (len lbv)))
+                                    (cons lbv (cons hdr chunks)) (strbuf-new 64))))))))
+                       (t (enc-container v (fx- d 1) (cons (FMap (cdr xs) kt vt d) stack) (fx- f1 1) prev-b chunks sb1)))))))))
+          (t (enc-container k (fx- d 1) (cons (FMapVal v vt d) (cons (FMap (cdr xs) kt vt d) stack))
+               (fx- fuel 1) prev-b chunks sb))))))
+
+  ;; Direct zero-frame loop for struct fields; borrows large Binary payloads by reference without growing sb.
+  (def- enc-fields ((m (map i64 Compact)) (ids (list i64)) (prev i64) (d i64)
+                    (stack (list EncFrame)) (fuel i64) (prev-b i64) (chunks (list str)) (sb !strbuf))
+    -> (r/Result str str)
+    (if (null ids)
+      (if (fx>= (fx+ prev-b (strbuf-len sb)) 67108864)
+        (r/Err (w/string-limit-error))
+        (enc-pop stack fuel prev-b chunks (strbuf-push-byte! sb 0)))
+      (let* ((id (car ids))
+             (rest (cdr ids))
+             (v (get-or m id (Missing)))
+             (tag (value-tag v)))
+        (if (or (fx< id -32768) (fx> id 32767) (not (tag? tag)) (fx<= fuel 0))
+          (r/Err "thrift compact: invalid type or width")
+          (let* ((delta (fx- id prev))
+                 (short (and (fx> delta 0) (fx< delta 16)))
+                 (u
+                   (cond
+                     (short 0)
+                     ((fx< id 0) (fx- (fxshl (fx- 0 id) 1) 1))
+                     (t (fxshl id 1))))
+                 (need (if short 1 (fx+ 1 (uvar-fx-len u 0)))))
+            (if (fx> need (fx- 67108864 (fx+ prev-b (strbuf-len sb))))
+              (r/Err (w/string-limit-error))
+              (let (((sb1 !strbuf) (if short (strbuf-push-byte! sb (fxor (fxshl delta 4) tag))
+                                     (push-uvar-fx! (strbuf-push-byte! sb tag) u))))
+                (cond
+                  ((fx<= tag 2) (enc-fields m rest id d stack (fx- fuel 1) prev-b chunks sb1))
+                  ((fx<= d 0) (r/Err "thrift compact: invalid value or budget"))
+                  ((leaf-tag? tag)
+                   (let ((ec (leaf-check v (fx+ prev-b (strbuf-len sb1)))))
+                     (if (not (fx= ec 0))
+                       (leaf-err ec)
+                       (let ((lb (if (fx= tag 8) (large-bin v) nil)))
+                         (if (null lb)
+                           (enc-fields m rest id d stack (fx- fuel 1) prev-b chunks (push-leaf! v sb1))
+                           (let ((hdr (strbuf-to-str (push-uvar-fx! sb1 (len lb)))))
+                             (enc-fields m rest id d stack (fx- fuel 1) (fx+ prev-b (fx+ (len hdr) (len lb)))
+                               (cons lb (cons hdr chunks)) (strbuf-new 64))))))))
+                  (t (enc-container v (fx- d 1) (cons (FFields m rest id d) stack)
+                       (fx- fuel 1) prev-b chunks sb1))))))))))
+
+  ;; Resumes the next pending container frame or freezes the completed buffer (zero-concat fast path when chunks is nil).
+  (def- enc-pop ((stack (list EncFrame)) (fuel i64) (prev-b i64) (chunks (list str)) (sb !strbuf)) -> (r/Result str str)
+    (if (null stack)
+      (if (null chunks)
+        (r/Ok (strbuf-to-str sb))
+        (let ((all (if (fx> (strbuf-len sb) 0) (cons (strbuf-to-str sb) chunks) chunks)))
+          (r/Ok (bytes-concat (reverse all)))))
+      (let ((rest (cdr stack)))
+        (match (car stack)
+          ((FFields m ids prev d) (enc-fields m ids prev d rest fuel prev-b chunks sb))
+          ((FSeq xs tag d) (enc-seq xs tag d rest fuel prev-b chunks sb))
+          ((FMap xs kt vt d) (enc-map xs kt vt d rest fuel prev-b chunks sb))
+          ((FMapVal v vt d) (enc-value v vt d rest fuel prev-b chunks sb))))))
+
+  ;; Serializes a single struct body with bounded work into an affine strbuf (borrowing large Binary blobs by ref).
   (def encode ((v Compact)) -> (r/Result str str)
     (match v
-      ((Fields m)
-       (let ((o (put-fields m (map-keys m) 0 (max-depth) (make-emit nil 0 4000000 ""))))
-         (if (equal (emit-err o) "") (r/Ok (bytes-concat (reverse (emit-parts o)))) (r/Err (emit-err o)))))
+      ((Fields m) (enc-fields m (map-keys m) 0 (max-depth) nil 4000000 0 nil (strbuf-new 256)))
       (_ (r/Err "thrift compact: expected struct")))))

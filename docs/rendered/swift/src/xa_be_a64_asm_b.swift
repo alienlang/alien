@@ -5334,8 +5334,10 @@ func xaBeA64PeepLiveUd(_ ins: Any?, _ blUse: Any?, _ trapLive: Any?, _ callUseM:
         return xaBeA64PeepGbit(nth(3, ins)) | ((xaBeA64PeepGbit(cadr(ins)) | xaBeA64PeepGbit(nth(2, ins))) << 29)
     case "ldp-post":
         return xaBeA64PeepGbit(nth(3, ins)) | ((xaBeA64PeepGbit(cadr(ins)) | (xaBeA64PeepGbit(nth(2, ins)) | xaBeA64PeepGbit(nth(3, ins)))) << 29)
-    case "stp-off", "stp-pre":
+    case "stp-off":
         return xaBeA64PeepGbit(cadr(ins)) | (xaBeA64PeepGbit(nth(2, ins)) | xaBeA64PeepGbit(nth(3, ins)))
+    case "stp-pre":
+        return (xaBeA64PeepGbit(cadr(ins)) | (xaBeA64PeepGbit(nth(2, ins)) | xaBeA64PeepGbit(nth(3, ins)))) | (xaBeA64PeepGbit(nth(3, ins)) << 29)
     case "stp-d-off", "ldp-d-off", "stp-q-off", "ldp-q-off", "v-dup-gpr":
         return xaBeA64PeepGbit(nth(3, ins))
     case "bl":

@@ -1124,7 +1124,7 @@ export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknow
   const sl = xaBeWasmAssignSlots(mapKeys(across), across, new Map(), 0n);
   const srm = xaBeWasmSlotResMap(head(sl), across, uses, blks);
   const vpair = xaBeWasmVpairPlan(blks, nb, nth(1n, al), valtbl, uses, srm, head(sl));
-  const mchk = xaBeWasmMchkPlan(blks, infos, nb, scfg, (mc.get("nogc") ?? null), valtbl);
+  const mchk = xaBeWasmMchkPlan(blks, infos, nb, scfg, (mc.get("nogc") ?? null), valtbl, head(vpair));
   const ilb = ((scfg === null) ? null : nth(4n, scfg));
   const useTlim8 = (
     al_bool((!(al_truthy(xaBeWasmO(mc, "compact"))))) &&

@@ -5171,22 +5171,14 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// True when a 32-byte `vpair` access `(base, off)` in the current block is proven in-bounds by a hoisted loop preheader.
+/// True when the 32-byte `vpair` access at instruction key `k0` is proven in-bounds by a hoisted loop preheader.
 // local
-[[nodiscard]] AlVal xa_be_wasm_vpair_skip_p(auto bop, auto oop, auto fx) {
-  const auto bi = al_get(fx, "cur-bi");
-  if ((!al_is_null(bi)) &&
-    al_eq(xa_air_v_op_tag(bop), al_sym("var")) &&
-    al_eq(xa_air_v_op_tag(oop), al_sym("var"))) {
-    const auto vk = al_cat(al_str(bi), ":", al_str(xa_air_v_op_arg1(bop)), ":", al_str(xa_air_v_op_arg1(oop)));
-    const auto vp1 = al_get(fx, "vp-skip");
-    const auto sp = al_get(fx, "mchk-span");
-    const auto vp2 = al_if(al_is_null(sp), [&]() { return nullptr; }, [&]() { return al_get(sp, "vp-skip"); });
-    return (((!al_is_null(vp1)) && (!(al_is_null(al_get(vp1, vk))))) ||
-      ((!al_is_null(vp2)) && (!(al_is_null(al_get(vp2, vk))))));
-  } else {
-    return nullptr;
-  }
+[[nodiscard]] AlVal xa_be_wasm_vpair_skip_p(auto k0, auto fx) {
+  const auto vp1 = al_get(fx, "vp-skip");
+  const auto sp = al_get(fx, "mchk-span");
+  const auto vp2 = al_if(al_is_null(sp), [&]() { return nullptr; }, [&]() { return al_get(sp, "vp-skip"); });
+  return (((!al_is_null(vp1)) && (!(al_is_null(al_get(vp1, k0))))) ||
+    ((!al_is_null(vp2)) && (!(al_is_null(al_get(vp2, k0))))));
 }
 
 /// Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
@@ -5203,7 +5195,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     (!(al_is_null(al_get(skip, k0)))) &&
     (!(al_is_null(al_get(skip, al_fx_add(k0, int64_t{1}))))));
   const auto r0 = [&]() -> AlVal {
-    if (al_truthy(xa_be_wasm_vpair_skip_p(bop, oop, fx))) {
+    if (al_truthy(xa_be_wasm_vpair_skip_p(k0, fx))) {
       const auto rb = xa_be_wasm_op(bop, int64_t{126}, nullptr, fx, mc, acc);
       const auto ro = xa_be_wasm_op(
         oop,

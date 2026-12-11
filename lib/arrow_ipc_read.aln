@@ -173,7 +173,7 @@
   (def index-at ((s str) (p i64) (w i64) (signed bool)) -> i64
     (case w
       ((1) (let ((x (byte s p))) (if (and signed (fx>= x 128)) -1 x)))
-      ((2) (let ((x (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))) (if (and signed (fx>= x 32768)) -1 x)))
+      ((2) (let ((x (bytes-u16-at s p))) (if (and signed (fx>= x 32768)) -1 x)))
       ((4) (let ((x (bytes-u32-at s p))) (if (and signed (fx>= x 2147483648)) -1 x)))
       (else (m/u60-at s p))))
 
@@ -391,42 +391,58 @@
     (if (fx= i (len fs)) (cons nodes bufs)
       (totals fs (fx+ i 1) (fx+ nodes (m/count-nodes (at fs i))) (fx+ bufs (m/count-buffers (at fs i))))))
 
-  ;; Loads the wanted top-level fields in schema order, skipping the others' nodes and buffers unread.
-  (def- load-top ((b Body) (fs (vec m/Field)) (want (vec bool)) (ds Dicts) (c Cur) (i i64) (out (map i64 m/Array)))
-    -> (r/Result (pair (map i64 m/Array) Cur) str)
+  ;; Empty placeholder array used when pre-sizing flat column vectors.
+  (def- dummy-array () -> m/Array
+    (m/make-array (m/TNull) 0 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec) nil))
+
+  ;; True when sel is the identity selection [0, 1, ..., n - 1].
+  (def- identity-sel? ((sel (vec i64)) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fx= (at sel i) i) (identity-sel? sel (fx+ i 1) n))))
+
+  ;; Loads the wanted (or all, when all? is true) top-level fields in schema order into a flat affine vector.
+  (def- load-top ((b Body) (fs (vec m/Field)) (want i32-vec) (all? bool) (ds Dicts) (c Cur) (i i64) (out (!vec m/Array)))
+    -> (r/Result (pair (vec m/Array) Cur) str)
     (cond ((fx= i (len fs)) (r/Ok (cons out c)))
-          ((not (at want i))
-           (load-top b fs want ds (skip c (m/count-nodes (at fs i)) (m/count-buffers (at fs i))) (fx+ i 1) out))
+          ((and (not all?) (fx= (i32-vec-ref want i) 0))
+           (load-top b fs want nil ds (skip c (m/count-nodes (at fs i)) (m/count-buffers (at fs i))) (fx+ i 1) out))
           (t (ok-let ((x (load-field b (at fs i) ds c)))
                (if (not (fx= (m/array-length (car x)) (m/rbheader-length (body-hdr b)))) (r/Err "arrow: column length differs from the batch length")
-                 (load-top b fs want ds (cdr x) (fx+ i 1) (put out i (car x))))))))
+                 (load-top b fs want all? ds (cdr x) (fx+ i 1) (vec-set out i (car x))))))))
 
-  ;; Marks the selected fields, refusing duplicates and indices out of range.
-  (def- selection ((sel (vec i64)) (i i64) (want (vec bool))) -> (r/Result (vec bool) str)
+  ;; Marks the selected fields in an affine i32-vec mask, refusing duplicates and indices out of range.
+  (def- selection ((sel (vec i64)) (i i64) (want !i32-vec)) -> (r/Result i32-vec str)
     (if (fx= i (len sel)) (r/Ok want)
       (let ((k (at sel i)))
-        (if (or (fx< k 0) (fx>= k (len want)) (at want k)) (r/Err "arrow: invalid or duplicate column selection")
-          (selection sel (fx+ i 1) (put want k t))))))
+        (if (or (fx< k 0) (fx>= k (i32-vec-len want)) (not (fx= (i32-vec-ref want k) 0)))
+          (r/Err "arrow: invalid or duplicate column selection")
+          (selection sel (fx+ i 1) (i32-vec-set want k 1))))))
 
-  ;; Arrays of the selection in its order.
-  (def- columns-in ((sel (vec i64)) (got (map i64 m/Array)) (i i64) (acc (list m/Array))) -> (vec m/Array)
-    (if (fx< i 0) (apply vec acc) (columns-in sel got (fx- i 1) (cons (get-or got (at sel i) (m/make-array (m/TNull) 0 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec) nil)) acc))))
+  ;; Gathers selected columns in projection order into a flat affine vector.
+  (def- columns-in ((sel (vec i64)) (got (vec m/Array)) (i i64) (out (!vec m/Array))) -> (vec m/Array)
+    (if (fx>= i (len sel)) out (columns-in sel got (fx+ i 1) (vec-set out i (at got (at sel i))))))
 
   ;; Walks the selected top-level columns of a record batch body [start, start + size) of s (sel lists field
   ;; indices in output order); the header must describe exactly the schema's nodes and buffers.
-  (def- walk-batch ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (ds Dicts) (lim m/Limits) (c Cur))
-    -> (r/Result (pair (map i64 m/Array) Cur) str)
-    (let* ((fs (m/schema-fields sc)) (tot (totals fs 0 0 0)))
-      (if (not (and (fx= (car tot) (m/rbheader-node-count h)) (fx= (cdr tot) (m/rbheader-buffer-count h))))
-        (r/Err "arrow: record batch node or buffer count does not match the schema")
-        (ok-let ((want (selection sel 0 (vec-make (len fs) nil)))) (load-top (make-body s start size h lim) fs want ds c 0 (map))))))
+  (def- walk-batch ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (ds Dicts) (lim m/Limits) (c Cur)) -> (r/Result (pair (vec m/Array) Cur) str)
+    (let* ((fs (m/schema-fields sc))
+           (nf (len fs))
+           (tot (totals fs 0 0 0)))
+      (cond
+        ((not (and (fx= (car tot) (m/rbheader-node-count h)) (fx= (cdr tot) (m/rbheader-buffer-count h))))
+         (r/Err "arrow: record batch node or buffer count does not match the schema"))
+        ((and (fx= (len sel) nf) (identity-sel? sel 0 nf))
+         (load-top (make-body s start size h lim) fs (i32-vec-make 0 0) t ds c 0 (vec-make nf (dummy-array))))
+        (t
+         (ok-let ((want (selection sel 0 (i32-vec-make nf 0)))
+                  (got (load-top (make-body s start size h lim) fs want nil ds c 0 (vec-make nf (dummy-array)))))
+           (r/Ok (cons (columns-in sel (car got) 0 (vec-make (len sel) (dummy-array))) (cdr got))))))))
 
   ;; Loads the selected columns of a record batch, taking compressed buffers from pre (decompressed ahead of time
   ;; and already charged) or decompressing them inline. Returns the batch and the updated materialized bytes.
   (def load-batch ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (ds Dicts) (lim m/Limits) (used i64)
                    (pre (map i64 m/Buf))) -> (r/Result (pair m/Batch i64) str)
     (ok-let ((got (walk-batch s start size h sc sel ds lim (start-cur used pre nil))))
-      (r/Ok (cons (m/make-batch (m/rbheader-length h) (columns-in sel (car got) (fx- (len sel) 1) nil) sel) (cur-used (cdr got))))))
+      (r/Ok (cons (m/make-batch (m/rbheader-length h) (car got) sel) (cur-used (cdr got))))))
 
   ;; The decompression jobs (by buffer index, in order) that loading the selected columns would run.
   (def plan-batch ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (lim m/Limits))
@@ -478,14 +494,10 @@
                              ((not (m/dbheader-delta d)) (r/Ok (cons (put ds id (m/make-dict id (m/dictenc-index de) (vec a) (m/array-length a))) (cur-used (cdr x)))))
                              ((fx> (m/array-length a) (fx- 2147483647 (m/dict-count old))) (r/Err "arrow: dictionary exceeds 2^31 - 1 entries"))
                              ((fx>= (len (m/dict-chunks old)) (max-deltas lim)) (r/Err "arrow: too many dictionary deltas"))
-                             (t (r/Ok (cons (put ds id (m/make-dict id (m/dictenc-index de) (apply vec (append (vec->list (m/dict-chunks old) 0 nil) (list a)))
+                             (t (r/Ok (cons (put ds id (m/make-dict id (m/dictenc-index de) (vec-push (m/dict-chunks old) a)
                                                                     (fx+ (m/dict-count old) (m/array-length a))))
                                             (cur-used (cdr x))))))))))))))
 
   ;; Chunks a dictionary may accumulate: each delta copies the chunk vector, so the count is capped at 4096 (and
   ;; the message limit) to keep a stream of deltas linear.
-  (def- max-deltas ((lim m/Limits)) -> i64 (if (fx< (m/limits-batches lim) 4096) (m/limits-batches lim) 4096))
-
-  ;; The elements of a vector as a list.
-  (def- vec->list ((v (vec m/Array)) (i i64) (acc (list m/Array))) -> (list m/Array)
-    (if (fx= i (len v)) (reverse acc) (vec->list v (fx+ i 1) (cons (at v i) acc)))))
+  (def- max-deltas ((lim m/Limits)) -> i64 (if (fx< (m/limits-batches lim) 4096) (m/limits-batches lim) 4096)))

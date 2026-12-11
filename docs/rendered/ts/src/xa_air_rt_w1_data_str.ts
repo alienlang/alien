@@ -2533,7 +2533,15 @@ function xaAirRtW1dSlicePart05(): unknown {
                 sym("x86-64"),
                 [
                   sym("if"),
-                  [sym("and"), [sym(">="), sym("step"), 32n], [sym(">="), sym("span"), 31n]],
+                  [
+                    sym("and"),
+                    [sym(">="), sym("span"), 31n],
+                    [
+                      sym("!="),
+                      [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0n],
+                      0n
+                    ]
+                  ],
                   [sym("tailcall"), "rt_w1d_sfind_avx2", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
                 ],
                 [

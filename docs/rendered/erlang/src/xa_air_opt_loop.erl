@@ -4194,23 +4194,7 @@ xa_air_opt_loop_factor(Lp, Iv, Fx) ->
         Blocks,
         [nil, nil, nil]
     ),
-    case ((xa_list_len(Bids) > 4) orelse
-        (N > 16) orelse
-        al_truthy(al_nth(0, Sum)) orelse
-        al_truthy(al_nth(1, Sum)) orelse
-        al_truthy(al_nth(2, Sum))) of
-        true -> 0;
-        false -> case (not al_truthy(xa_air_opt_loop_no_cold_p(Bids, Blocks))) of
-            true -> 0;
-            false -> case (not al_truthy(xa_air_opt_loop_closed_p(Bids, al_at(Lp, 0), al_at(Lp, 1), Blocks, al_at(Fx, 1)))) of
-                true -> 0;
-                false -> case (N =< 10) of
-                    true -> 4;
-                    false -> 2
-                end
-            end
-        end
-    end.
+    xa_word_loop_unroll_factor(Bids, Blocks, N, Sum, Lp, Fx).
 
 %% Clones the loop `f` times: returns (copies . taken) with copies a list of #(blocks bmap vmap).
 % -spec xa_air_opt_loop_copies(any(), any(), integer(), any(), any()) -> any().
@@ -4235,7 +4219,15 @@ xa_air_opt_loop_unroll_copy(Cl, NextHn, Lp, Iv, Fx, Lm, Cu) ->
     false -> 1
 end, xa_air_term_args(xa_air_blk_term(Hb))),
     Hb2 = case (Cu =:= nil orelse Cu =:= []) of
-        true -> xa_air_opt_loop_with(Hb, xa_air_blk_insts(Hb), xa_air_opt_loop_jump(Tref));
+        true ->
+            xa_air_mk_blk(
+                -1,
+                xa_air_blk_name(Hb),
+                xa_word_loop_strip_range_params(xa_air_blk_params(Hb), nil),
+                xa_air_blk_insts(Hb),
+                xa_air_opt_loop_jump(Tref),
+                xa_air_blk_attrs(Hb)
+            );
         false -> xa_air_opt_loop_unroll_head(Hb, Tref, Lp, Iv, Vmap, Lm, Cu)
     end,
     B0 = xa_air_opt_loop_replace_named(al_at(Cl, 0), Hn, Hb2, nil),
@@ -4856,9 +4848,17 @@ xa_air_opt_loop_phases(Fn) ->
             false -> nil
         end
     ),
-    F1 = case (al_nth(2, P1) > 0) of
+    F1a = case (al_nth(2, P1) > 0) of
         true -> xa_air_opt_l_fn_core(al_nth(0, P1));
         false -> al_nth(0, P1)
+    end,
+    F1b = case (al_nth(2, P1) > 0) of
+        true -> xa_word_l_bce_sar_fn(F1a);
+        false -> F1a
+    end,
+    F1 = case (F1b =:= F1a) of
+        true -> F1a;
+        false -> xa_air_opt_l_fn_core(F1b)
     end,
     NoVec = xa_air_opt_licm_tag_p(xa_air_fn_attrs(F1), "no-loop-vec"),
     Pv = case al_truthy(NoVec) of
@@ -4904,7 +4904,7 @@ xa_air_opt_loop_fn(Fn) ->
                         false -> R = xa_air_opt_loop_phases(Fn),
                         case (al_nth(1, R) =:= 0) of
                             true -> Fn;
-                            false -> xa_air_opt_licm_fn(xa_air_opt_l_fn_core(al_nth(0, R)))
+                            false -> xa_word_loop_post_opt(al_nth(0, R))
                         end
                     end
                 end

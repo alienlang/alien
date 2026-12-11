@@ -2213,12 +2213,7 @@
          (n (xa-air-opt-loop-ninsts bids blocks 0))
          (sum (xa-air-opt-licm-summary bids (xa-air-opt-licm-bm-init blocks 0 (vec-len blocks) (map)) blocks
                 (list nil nil nil))))
-    (cond
-      ((or (fx> (xa-list-len bids) 4) (fx> n 16) (nth 0 sum) (nth 1 sum) (nth 2 sum)) 0)
-      ((not (xa-air-opt-loop-no-cold-p bids blocks)) 0)
-      ((not (xa-air-opt-loop-closed-p bids (vec-ref lp 0) (vec-ref lp 1) blocks (vec-ref fx 1))) 0)
-      ((fx<= n 10) 4)
-      (t 2))))
+    (xa-word-loop-unroll-factor bids blocks n sum lp fx)))
 
 ;; Clones the loop `f` times: returns (copies . taken) with copies a list of #(blocks bmap vmap).
 (def xa-air-opt-loop-copies (blks fx (f i64) taken acc)
@@ -2237,7 +2232,8 @@
          (hb (xa-air-opt-loop-find-named (vec-ref cl 0) hn))
          (tref (nth (if (vec-ref iv 11) 2 1) (xa-air-term-args (xa-air-blk-term hb))))
          (hb2 (if (null cu)
-                (xa-air-opt-loop-with hb (xa-air-blk-insts hb) (xa-air-opt-loop-jump tref))
+                (xa-air-mk-blk -1 (xa-air-blk-name hb) (xa-word-loop-strip-range-params (xa-air-blk-params hb) nil)
+                  (xa-air-blk-insts hb) (xa-air-opt-loop-jump tref) (xa-air-blk-attrs hb))
                 (xa-air-opt-loop-unroll-head hb tref lp iv vmap lm cu)))
          (b0 (xa-air-opt-loop-replace-named (vec-ref cl 0) hn hb2 nil))
          (b1 (if (null cu) b0 (xa-air-opt-loop-move-tick b0 hn (nth 1 tref))))
@@ -2543,7 +2539,9 @@
   (let* ((fx0 (xa-air-opt-loop-fcx fn))
          (f0 (if (null fx0) fn (xa-air-opt-loop-prop-facts-fx fn fx0)))
          (p1 (xa-air-opt-loop-phase-c 'bce f0 (map) 0 6 (if (eq f0 fn) (cons fn fx0) nil)))
-         (f1 (if (fx> (nth 2 p1) 0) (xa-air-opt-l-fn-core (nth 0 p1)) (nth 0 p1)))
+         (f1a (if (fx> (nth 2 p1) 0) (xa-air-opt-l-fn-core (nth 0 p1)) (nth 0 p1)))
+         (f1b (if (fx> (nth 2 p1) 0) (xa-word-l-bce-sar-fn f1a) f1a))
+         (f1 (if (eq f1b f1a) f1a (xa-air-opt-l-fn-core f1b)))
          (no-vec (xa-air-opt-licm-tag-p (xa-air-fn-attrs f1) "no-loop-vec"))
          (pv (if no-vec (list f1 (nth 1 p1) (nth 2 p1)) (xa-air-opt-loop-vec-phase f1 (nth 1 p1) (nth 2 p1) 4)))
          (vd (fx> (nth 2 pv) (nth 2 p1)))
@@ -2570,7 +2568,7 @@
        (let ((r (xa-air-opt-loop-phases fn)))
          (if (fx= (nth 1 r) 0)
            fn
-           (xa-air-opt-licm-fn (xa-air-opt-l-fn-core (nth 0 r)))))))))
+           (xa-word-loop-post-opt (nth 0 r))))))))
 
 ;; Applies xa-air-opt-loop-fn to every function of an AIR-L module record.
 (def xa-air-opt-loop-mod (lmod)

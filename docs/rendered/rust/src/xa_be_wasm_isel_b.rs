@@ -1112,7 +1112,7 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
     let sl = xa_be_wasm_assign_slots(map_keys(across), across, HashMap::new(), 0);
     let srm = xa_be_wasm_slot_res_map(head(sl), across, uses, blks);
     let vpair = xa_be_wasm_vpair_plan(blks, nb, nth(1, al), valtbl, uses, srm, head(sl));
-    let mchk = xa_be_wasm_mchk_plan(blks, infos, nb, scfg, mc.get("nogc"), valtbl);
+    let mchk = xa_be_wasm_mchk_plan(blks, infos, nb, scfg, mc.get("nogc"), valtbl, head(vpair));
     let ilb = (if scfg.is_none() { None } else { nth(4, scfg) });
     let use_tlim8 = (
         (!(al_truthy(&(xa_be_wasm_o(mc, "compact"))))) &&

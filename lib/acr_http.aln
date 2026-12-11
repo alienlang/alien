@@ -859,29 +859,31 @@
       (let ((rt (legacy-route (car routes))))
         (legacy-routes (cdr routes) (if (null rt) acc (cons rt acc))))))
 
-  ;; Dispatches a single exact legacy route in one fused closure: single mapp refinement (2 inline HAMT lookups),
-  ;; pointer-identity method match, inline u32 compare for 4..8B paths, tailcall.clo, inline 3-key check.
+  ;; Dispatches a single exact legacy route in one fused closure: specializes exact-method 4..8B paths into a
+  ;; 6-capture closure and keeps a compact fused closure for wildcard or non-4..8B paths (zero extra closure hops).
   (def- (legacy-single-exact-router h) ((method0 str) (path str) (handler h)) -> (fn (HttpReq) HttpHandlerOut) !dyn
-    (let* ((method (http-intern-method method0)) (any-method (equal method "*")) (plen (string-length path))
-           (short (and (fx>= plen 4) (fx<= plen 8))) (w0 (if short (bytes-u32-at path 0) 0))
-           (off1 (if short (fx- plen 4) 0)) (w1 (if short (bytes-u32-at path off1) 0)))
-      (lambda (req)
-        (if (not (mapp req)) (acr-http-text 404 "Not Found")
-          (let ((m (get req ':method)) (p (get req ':path)))
-            (if (and (or any-method (eq method m) (equal method m))
-                     (if (stringp p)
-                       (if short
-                         (and (fx= (string-length p) plen) (fx= (bytes-u32-at p 0) w0) (fx= (bytes-u32-at p off1) w1))
-                         (or (eq path p) (equal path p)))
-                       nil))
-              (let* ((out (invoke-legacy-raw handler req)) (res (if (fx= 0 1) 'res out)))
-                (cond ((not (mapp res)) (acr-http-text 500 "Invalid Handler Response"))
-                      ((and (fx= (len res) 3)
-                            (let ((st (get res ':status))) (and (fixnump st) (fx>= st 100) (fx<= st 999)))
-                            (mapp (get res ':headers)) (stringp (get res ':body)))
-                       out)
-                      (t (normalize-handler-map res))))
-              (acr-http-text 404 "Not Found")))))))
+    (let* ((method (http-intern-method method0)) (any-method (equal method "*")) (plen (string-length path)))
+      (if (and (not any-method) (fx>= plen 4) (fx<= plen 8))
+        (let ((w0 (bytes-u32-at path 0)) (off1 (fx- plen 4)) (w1 (bytes-u32-at path (fx- plen 4))))
+          (lambda (req)
+            (if (not (mapp req)) (acr-http-text 404 "Not Found")
+              (let ((m (get req ':method)) (p (get req ':path)))
+                (if (and (or (eq method m) (equal method m)) (stringp p) (fx= (string-length p) plen)
+                         (fx= (bytes-u32-at p 0) w0) (fx= (bytes-u32-at p off1) w1))
+                  (let* ((out (invoke-legacy-raw handler req)) (res (if (fx= 0 1) 'res out)))
+                    (cond ((not (mapp res)) (acr-http-text 500 "Invalid Handler Response"))
+                          ((and (fx= (len res) 3) (let ((st (get res ':status))) (and (fixnump st) (fx>= st 100) (fx<= st 999)))
+                                (mapp (get res ':headers)) (stringp (get res ':body))) out)
+                          (t (normalize-handler-map res))))
+                  (acr-http-text 404 "Not Found"))))))
+        (lambda (req)
+          (if (not (mapp req)) (acr-http-text 404 "Not Found")
+            (let ((m (get req ':method)) (p (get req ':path)))
+              (if (and (or any-method (eq method m) (equal method m)) (stringp p) (or (eq path p) (equal path p)))
+                (let* ((out (invoke-legacy-raw handler req)) (res (if (fx= 0 1) 'res out)))
+                  (cond ((not (mapp res)) (acr-http-text 500 "Invalid Handler Response"))
+                        ((normalized-resp-p res) out) (t (normalize-handler-map res))))
+                (acr-http-text 404 "Not Found"))))))))
 
   ;; Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
   ;; Legacy route lists carry untyped handlers, so their effects stay dynamic; acr-http-router-typed takes static tables.
@@ -1010,9 +1012,10 @@
            (fx= (fxand (fx+ w 282578800148737) high) 0))))
 
   ;; Private zero-guard keep-alive memo delta fast path (status 2 = updated, 1 = exact repeat, 0 = full parse).
-  (def- (conn-memo-delta u) ((chunk str) (w str) (req (map sym u)) (hdrs HttpHeaders) (memo DeltaMemo))
-                            -> (values i64 (map sym u) HttpHeaders (? DeltaMemo))
-    (let* ((cn (string-length chunk)) (vlo0 (at memo 2)) (nel (fx- cn (at memo 3))))
+  (def- (conn-memo-delta u) ((chunk str) (w str) (req (map sym u)) (hdrs HttpHeaders) (memo DeltaMemo)) -> (values i64 (map sym u) HttpHeaders (? DeltaMemo))
+    (let* ((cn (string-length chunk))
+           (vlo0 (at memo 2))
+           (nel (fx- cn (at memo 3))))
       (cond
         ((not (and (fx<= cn 256) (fx<= vlo0 nel) (string-eq-at chunk nel (at memo 1)) (string-eq-at chunk 0 (at memo 0))))
          (try-delta-step chunk w req hdrs (at memo 4)))
@@ -1030,7 +1033,10 @@
                       (t (http-no-ctl-p chunk vlo0 nel)))))
          (values 0 req hdrs nil))
         (t
-         (let* ((vlo (if (and (fx< vlo0 nel) (fx<= (byte chunk vlo0) 32)) (http-trim-left chunk vlo0 nel) vlo0))
+         (let* ((v1 (fx+ vlo0 1))
+                (vlo (if (and (fx< vlo0 nel) (fx<= (byte chunk vlo0) 32))
+                       (if (and (fx= (byte chunk vlo0) 32) (fx< v1 nel) (fx> (byte chunk v1) 32)) v1 (http-trim-left chunk vlo0 nel))
+                       vlo0))
                 (vhi (if (and (fx> nel vlo) (fx<= (byte chunk (fx- nel 1)) 32)) (http-trim-right chunk vlo nel) nel))
                 (nhdrs (map-put hdrs (at memo 4) (if (fx< vlo vhi) (sub chunk vlo vhi) "")))
                 (nreq (map-put req ':headers (if (fx= 0 1) (get req ':headers) nhdrs))))
