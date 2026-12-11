@@ -244,7 +244,103 @@
     "  }\n"
     "  process.exit(0);\n"
     "}\n"
+    (wd-js-runner-guards)
     "console.error('unknown mode:', mode); process.exit(9);\n"))
+
+;; JS runner modes verifying --wasm-compact per-function struct/ADT guard outlining (shapes B/C) and 17 trap paths.
+(def- wd-js-runner-guards () -> str
+  (cat
+    "if (mode === 'check-guards-o1' || mode === 'check-guards-o2') {\n"
+    "  const leb = (b, i) => {\n"
+    "    let v = 0, s = 0;\n"
+    "    while (true) { const x = b[i++]; v |= (x & 127) << s; if (x < 128) return [v, i]; s += 7; }\n"
+    "  };\n"
+    "  let pos = 8, impCount = 0, codeStart = -1;\n"
+    "  const names = new Map(), byIdx = new Map();\n"
+    "  while (pos < buf.length) {\n"
+    "    const sid = buf[pos++]; const [sz, b0] = leb(buf, pos); const end = b0 + sz;\n"
+    "    if (sid === 2) {\n"
+    "      let [cnt, q] = leb(buf, b0);\n"
+    "      for (let k = 0; k < cnt; k++) {\n"
+    "        let [ml, q1] = leb(buf, q); q = q1 + ml; let [nl, q2] = leb(buf, q); q = q2 + nl;\n"
+    "        const kind = buf[q++];\n"
+    "        if (kind === 0) { impCount++; [, q] = leb(buf, q); }\n"
+    "        else if (kind === 1) { q++; const f = buf[q++]; [, q] = leb(buf, q); if (f & 1) [, q] = leb(buf, q); }\n"
+    "        else if (kind === 2) { const f = buf[q++]; [, q] = leb(buf, q); if (f & 1) [, q] = leb(buf, q); }\n"
+    "        else if (kind === 3) { q += 2; }\n"
+    "      }\n"
+    "    } else if (sid === 0) {\n"
+    "      const [nl, p0] = leb(buf, b0); const sn = Buffer.from(buf.subarray(p0, p0 + nl)).toString('utf8');\n"
+    "      let p = p0 + nl;\n"
+    "      if (sn === 'name') {\n"
+    "        while (p < end) {\n"
+    "          const sub = buf[p++]; const [ssz, q0] = leb(buf, p); const send = q0 + ssz;\n"
+    "          if (sub === 1) {\n"
+    "            let [cnt, q] = leb(buf, q0);\n"
+    "            for (let k = 0; k < cnt; k++) {\n"
+    "              const [fi, q1] = leb(buf, q); const [fnl, q2] = leb(buf, q1);\n"
+    "              const fnm = Buffer.from(buf.subarray(q2, q2 + fnl)).toString('utf8');\n"
+    "              names.set(fnm, fi); byIdx.set(fi, fnm); q = q2 + fnl;\n"
+    "            }\n"
+    "          }\n"
+    "          p = send;\n"
+    "        }\n"
+    "      }\n"
+    "    } else if (sid === 10) { codeStart = b0; }\n"
+    "    pos = end;\n"
+    "  }\n"
+    "  const stIdx = names.get('rt_wasm_chk_struct');\n"
+    "  const adtIdx = names.get('rt_wasm_chk_adt');\n"
+    "  if (stIdx === undefined || adtIdx === undefined || codeStart < 0) {\n"
+    "    console.error('missing outlined guard helpers:', { stIdx, adtIdx, wasmPath }); process.exit(13);\n"
+    "  }\n"
+    "  const encCall = (idx) => { const out = [0x10]; let x = idx; while (true) { let byte = x & 127; x >>>= 7; if (x) byte |= 128; out.push(byte); if (!x) break; } return Buffer.from(out); };\n"
+    "  const stPat = encCall(stIdx), adtPat = encCall(adtIdx);\n"
+    "  const countPat = (b, pat) => { let c = 0, i = 0; while ((i = b.indexOf(pat, i)) >= 0) { c++; i += pat.length; } return c; };\n"
+    "  const stByFn = new Map(), adtByFn = new Map();\n"
+    "  let totSt = 0, totAdt = 0;\n"
+    "  let [nc, q] = leb(buf, codeStart);\n"
+    "  for (let i = 0; i < nc; i++) {\n"
+    "    const [bsz, b0] = leb(buf, q); const body = Buffer.from(buf.subarray(b0, b0 + bsz)); q = b0 + bsz;\n"
+    "    const fnm = byIdx.get(impCount + i) || '';\n"
+    "    const sc = countPat(body, stPat), ac = countPat(body, adtPat);\n"
+    "    if (sc) { stByFn.set(fnm, (stByFn.get(fnm) || 0) + sc); totSt += sc; }\n"
+    "    if (ac) { adtByFn.set(fnm, (adtByFn.get(fnm) || 0) + ac); totAdt += ac; }\n"
+    "  }\n"
+    "  const isO2 = mode === 'check-guards-o2';\n"
+    "  const minSt = isO2 ? 1 : 13, minAdt = isO2 ? 7 : 10;\n"
+    "  const reqSt = isO2 ? ['typed-recb'] : ['typed-reca', 'typed-recb', 'wgd-st'];\n"
+    "  const reqAdt = isO2 ? ['typed-area', 'adt-live-lfx', 'wrap-v', 'adt-dead-lfx', 'id-shape', 'id-box1']\n"
+    "                      : ['typed-area', 'adt-live-lfx', 'adt-dead-lfx', 'id-shape', 'id-box1', 'wgd-adt'];\n"
+    "  const missSt = reqSt.filter((f) => !(stByFn.get(f) > 0));\n"
+    "  const missAdt = reqAdt.filter((f) => !(adtByFn.get(f) > 0));\n"
+    "  if (totSt < minSt || totAdt < minAdt || missSt.length || missAdt.length) {\n"
+    "    console.error('guard outline check failed:', { mode, totSt, minSt, totAdt, minAdt, missSt, missAdt, wasmPath });\n"
+    "    process.exit(14);\n"
+    "  }\n"
+    "  process.exit(0);\n"
+    "}\n"
+    "if (mode === 'lib-guards') {\n"
+    "  const e = new WebAssembly.Instance(mod).exports;\n"
+    "  if (e.alien_lib_init() !== 0) { console.error('lib-guards init failed'); process.exit(15); }\n"
+    "  if (e.ok_sum(10n, 20n) !== 150n) { console.error('lib-guards ok_sum wrong:', e.ok_sum(10n, 20n)); process.exit(16); }\n"
+    "  const badFns = [\n"
+    "    'bad_tag', 'bad_str', 'bad_sub120', 'bad_sub152', 'bad_len', 'bad_sym', 'bad_wrong_struct',\n"
+    "    'bad_adt_tag', 'bad_adt_sub120', 'bad_adt_sub152', 'bad_adt_empty',\n"
+    "    'bad_adt_lo', 'bad_adt_hi', 'bad_adt_str', 'bad_adt_big', 'bad_box1_wrong', 'bad_circle_r'\n"
+    "  ];\n"
+    "  for (const fn of badFns) {\n"
+    "    let trapped = false;\n"
+    "    try { e[fn](); } catch (_) { trapped = true; }\n"
+    "    const msg = readErr(e).trim();\n"
+    "    if (!msg.includes('Runtime type error')) {\n"
+    "      console.error('lib-guards', fn, 'expected Runtime type error, got:', JSON.stringify(msg), 'trapped=', trapped);\n"
+    "      process.exit(17);\n"
+    "    }\n"
+    "  }\n"
+    "  if (e.ok_sum(3n, 4n) !== 20n) { console.error('lib-guards recovery wrong:', e.ok_sum(3n, 4n)); process.exit(18); }\n"
+    "  process.exit(0);\n"
+    "}\n"))
 
 ;; Run one JS engine check on a compiled Wasm file and optionally assert exact stdout equality.
 (def- wd-run-js ((engine str) (runner str) (mode str) (wasm str) (want str)) -> i64 (!io !exec)
@@ -646,6 +742,172 @@
       (print (cat "[PASS] " eng ": regress(pconst-wrap + rt-subtypes + ffi-read-bytes + compact-fixes + diet-seal/stress + raw-air-18)"))
       (wd-run-soundness-engines (cdr engines) runner dir w-pc w-st w-ff w-cf))))
 
+;; Regression fixture exercising --wasm-compact struct/ADT guard outlining (shapes B/C), all 9 fresh-name collision sites, and parity.
+(def- wd-compact-guards-src () -> str
+  (cat
+    "(struct RecA (a any) (b str) (c i64) (d any) (e i64) (f any))\n"
+    "(struct RecB (x any) (y str) (z i64) (w any))\n"
+    "(data Shape (Circle (r i64)) (Rect (w i64) (h i64)) (Unit))\n"
+    "(data Box1 (Wrap (v i64)))\n"
+    "(data PairAdt (PaA (x i64)) (PaB (s str)))\n"
+    "(def typed-reca ((r RecA)) -> i64 (+ (reca-c r) (reca-e r)))\n"
+    "(def typed-recb ((r RecB)) -> i64 (+ (recb-z r) (len (recb-y r))))\n"
+    "(def typed-area ((s Shape)) -> i64 (match s ((Circle r) (* r r)) ((Rect w h) (* w h)) ((Unit) 0)))\n"
+    "(def adt-live-lfx ((s Shape) (k i64)) -> i64 (match s ((Circle r) (+ (* r r) k)) ((Rect w h) (+ (* w h) k)) ((Unit) k)))\n"
+    "(def adt-dead-lfx ((s Shape) (k i64)) -> Shape (if (= k 999) (Unit) s))\n"
+    "(def id-shape ((s Shape)) -> Shape s)\n"
+    "(def id-box1 ((b Box1)) -> Box1 b)\n"
+    "(def wgd-st ((__wgd_0 i64) (r RecB)) -> i64 (+ __wgd_0 (recb-z r)))\n"
+    "(def wgd-adt ((__wgd_0 any) (s Shape)) -> any (cons __wgd_0 (id-shape s)))\n"
+    "(def wgd-tm (__wgd_0 x) (if (symbolp x) __wgd_0 (error \"wgd: not a symbol\")))\n"
+    "(def wm2-a ((__wm2a_0 any) (x any) (n i64)) -> any\n"
+    "  (if (fx<= n 0) (cons __wm2a_0 0)\n"
+    "    (cons __wm2a_0 (fx+ (match x ((PaA v) (fx+ v 10)) ((PaB s) (fx+ (len s) 100))) (cdr (wm2-a __wm2a_0 x (fx- n 1)))))))\n"
+    "(def wm2-f ((__wm2f_0 any) (x any) (n i64)) -> any\n"
+    "  (if (fx<= n 0) (cons __wm2f_0 0)\n"
+    "    (cons __wm2f_0 (fx+ (match x ((PaA v) (fx+ v 10)) ((PaB s) (fx+ (len s) 100))) (cdr (wm2-f __wm2f_0 x (fx- n 1)))))))\n"
+    "(def wm2-r ((__wm2r_0 i64) (x any) (n i64)) -> i64\n"
+    "  (if (fx<= n 0) __wm2r_0\n"
+    "    (fx+ (match x ((PaA v) (fx+ v 10)) ((PaB s) (fx+ (len s) 100))) (wm2-r __wm2r_0 x (fx- n 1)))))\n"
+    "(def wm2-c ((__wm2c_0 any) (x any) (n i64)) -> any\n"
+    "  (if (fx<= n 0) (cons __wm2c_0 0)\n"
+    "    (cons __wm2c_0 (fx+ (match x ((PaA v) (fx+ v 10)) ((PaB s) (fx+ (len s) 100))) (cdr (wm2-c __wm2c_0 x (fx- n 1)))))))\n"
+    "(def wdm-sb ((__wdm_0 any) (sb !strbuf) (n i64)) -> any\n"
+    "  (if (fx<= n 0) (cons __wdm_0 (len (strbuf-to-str sb)))\n"
+    "    (wdm-sb __wdm_0 (strbuf-push-byte! sb 65) (fx- n 1))))\n"
+    "(def wdm-p1 ((__wdm_0 any) (v any) (n i64)) -> any\n"
+    "  (if (fx<= n 0) (cons __wdm_0 0)\n"
+    "    (let ((l (vec-len v)) (e0 (vec-ref v 0)) (e1 (vec-ref v 1)))\n"
+    "      (cons __wdm_0 (fx+ l (if (equal e0 e1) 1 (fx+ 2 (cdr (wdm-p1 __wdm_0 v (fx- n 1))))))))))\n"
+    "(def wdm-p2 ((__wdm_0 any) (v (vec any)) (n i64)) -> any\n"
+    "  (if (fx<= n 0) (cons __wdm_0 0)\n"
+    "    (let ((l (vec-len v)))\n"
+    "      (cons __wdm_0 (fx+ l (cdr (wdm-p2 __wdm_0 v (fx- n 1))))))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((ra (make-reca 'k \"alpha\" 11 'm 22 '(1 2)))\n"
+    "         (rb (make-recb 'q \"beta\" 33 nil))\n"
+    "         (sc (Circle 7))\n"
+    "         (sr (Rect 4 9))\n"
+    "         (su (Unit))\n"
+    "         (b1 (Wrap 55))\n"
+    "         (pa (PaA 7))\n"
+    "         (pb (PaB \"hi\"))\n"
+    "         (v3 (vec 10 20 30)))\n"
+    "    (print (list (reca-a ra) (reca-b ra) (reca-c ra) (reca-d ra) (reca-e ra) (reca-f ra) (typed-reca ra)))\n"
+    "    (print (list (recb-x rb) (recb-y rb) (recb-z rb) (recb-w rb) (typed-recb rb)))\n"
+    "    (print (list (typed-area (id-shape sc)) (typed-area sr) (typed-area su) (circle-r sc) (rect-w sr) (rect-h sr) (wrap-v (id-box1 b1))))\n"
+    "    (print (list (adt-live-lfx sc 5) (adt-live-lfx sr 6) (adt-live-lfx su 7) (adt-dead-lfx sc 10) (adt-dead-lfx sr 20)))\n"
+    "    (print (list (reca-p ra) (reca-p rb) (reca-p (f64-vec-make 7 1.0)) (reca-p (i64-vec-make 7 1))))\n"
+    "    (print (list (circle-p sc) (rect-p sr) (unit-p su) (wrap-p b1) (circle-p sr) (wrap-p sc)))\n"
+    "    (print (list (wgd-st 1000 rb) (car (wgd-adt \"keep\" sr)) (wgd-tm \"kept\" 'ok)))\n"
+    "    (print (list (wm2-a \"ka\" pa 2) (wm2-f \"kf\" pb 2) (wm2-r 5000 pa 2) (wm2-c \"kc\" pb 2)))\n"
+    "    (print (list (wdm-sb \"ksb\" (strbuf-new 4) 3) (wdm-p1 \"kp1\" v3 2) (wdm-p2 \"kp2\" v3 2)))\n"
+    "    0))\n"))
+
+;; Library fixture exercising uncaught --wasm-compact struct/ADT guard traps (17 negative paths) and post-trap recovery.
+(def- wd-compact-guards-lib-src () -> str
+  (cat
+    "(struct RecA (a any) (b str) (c i64) (d any) (e i64) (f any))\n"
+    "(struct RecB (x any) (y str) (z i64) (w any))\n"
+    "(data Shape (Circle (r i64)) (Rect (w i64) (h i64)) (Unit))\n"
+    "(data Box1 (Wrap (v i64)))\n"
+    "(def typed-reca ((r RecA)) -> i64 (+ (reca-c r) (reca-e r)))\n"
+    "(def typed-area ((s Shape)) -> i64 (match s ((Circle r) (* r r)) ((Rect w h) (* w h)) ((Unit) 0)))\n"
+    "(def id-box1 ((b Box1)) -> Box1 b)\n"
+    "(def dyn-reca (x) (reca-c x))\n"
+    "(def dyn-treca (x) (typed-reca x))\n"
+    "(def dyn-area (x) (typed-area x))\n"
+    "(def dyn-box1 (x) (wrap-v (id-box1 x)))\n"
+    "(def dyn-cr (x) (circle-r x))\n"
+    "(def ok-sum ((a i64) (b i64)) -> i64\n"
+    "  (let ((r (make-reca 1 \"ok\" a 2 b 3)))\n"
+    "    (+ (reca-c r) (+ (reca-e r) (+ (typed-area (Circle a)) (+ (typed-area (Unit)) (wrap-v (id-box1 (Wrap b)))))))))\n"
+    "(def bad-tag () -> i64 (dyn-reca 42))\n"
+    "(def bad-str () -> i64 (dyn-reca \"nope\"))\n"
+    "(def bad-sub120 () -> i64 (dyn-reca (f64-vec-make 7 1.0)))\n"
+    "(def bad-sub152 () -> i64 (dyn-reca (i64-vec-make 7 1)))\n"
+    "(def bad-len () -> i64 (dyn-reca (vec '__struct_reca 1 2)))\n"
+    "(def bad-sym () -> i64 (dyn-reca (vec '__struct_wrong 1 \"a\" 2 3 4 5)))\n"
+    "(def bad-wrong-struct () -> i64 (dyn-treca (make-recb 1 \"x\" 2 3)))\n"
+    "(def bad-adt-tag () -> i64 (dyn-area 42))\n"
+    "(def bad-adt-sub120 () -> i64 (dyn-area (f64-vec-make 3 1.0)))\n"
+    "(def bad-adt-sub152 () -> i64 (dyn-area (i64-vec-make 3 1)))\n"
+    "(def bad-adt-empty () -> i64 (dyn-area (vec)))\n"
+    "(def bad-adt-lo () -> i64 (dyn-area (vec 0 1)))\n"
+    "(def bad-adt-hi () -> i64 (dyn-area (vec 999999999 1)))\n"
+    "(def bad-adt-str () -> i64 (dyn-area (vec \"bad\" 1)))\n"
+    "(def bad-adt-big () -> i64 (dyn-area (vec (+ 1000000000000000000000000 1) 1)))\n"
+    "(def bad-box1-wrong () -> i64 (dyn-box1 (Circle 5)))\n"
+    "(def bad-circle-r () -> i64 (dyn-cr (vec 0 1)))\n"
+    "(export-c \"ok_sum\" ok-sum ((a i64) (b i64)) -> i64)\n"
+    "(export-c \"bad_tag\" bad-tag () -> i64)\n"
+    "(export-c \"bad_str\" bad-str () -> i64)\n"
+    "(export-c \"bad_sub120\" bad-sub120 () -> i64)\n"
+    "(export-c \"bad_sub152\" bad-sub152 () -> i64)\n"
+    "(export-c \"bad_len\" bad-len () -> i64)\n"
+    "(export-c \"bad_sym\" bad-sym () -> i64)\n"
+    "(export-c \"bad_wrong_struct\" bad-wrong-struct () -> i64)\n"
+    "(export-c \"bad_adt_tag\" bad-adt-tag () -> i64)\n"
+    "(export-c \"bad_adt_sub120\" bad-adt-sub120 () -> i64)\n"
+    "(export-c \"bad_adt_sub152\" bad-adt-sub152 () -> i64)\n"
+    "(export-c \"bad_adt_empty\" bad-adt-empty () -> i64)\n"
+    "(export-c \"bad_adt_lo\" bad-adt-lo () -> i64)\n"
+    "(export-c \"bad_adt_hi\" bad-adt-hi () -> i64)\n"
+    "(export-c \"bad_adt_str\" bad-adt-str () -> i64)\n"
+    "(export-c \"bad_adt_big\" bad-adt-big () -> i64)\n"
+    "(export-c \"bad_box1_wrong\" bad-box1-wrong () -> i64)\n"
+    "(export-c \"bad_circle_r\" bad-circle-r () -> i64)\n"))
+
+;; Execute struct/ADT guard outlining, fresh-name collision, trap parity, and compact-mode checks on every discovered JS engine.
+(def- wd-run-compact-guards-engines ((engines (list str)) (runner str) (dir str) (want str)) -> i64 (!io !exec)
+  (if (null engines)
+    0
+    (let ((eng (car engines)))
+      (wd-run-js eng runner "check-guards-o1" (cat dir "/r_gd_o1_cmp.wasm") "")
+      (wd-run-js eng runner "check-guards-o2" (cat dir "/r_gd_o2_cmp.wasm") "")
+      (wd-run-js eng runner "run" (cat dir "/r_gd_o1.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_gd_o2.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_gd_o1_cmp.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_gd_o2_cmp.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_gd_o1_strip.wasm") want)
+      (wd-run-js eng runner "run" (cat dir "/r_gd_o2_strip.wasm") want)
+      (wd-run-js eng runner "lib-guards" (cat dir "/r_gd_lib_o1.wasm") "")
+      (wd-run-js eng runner "lib-guards" (cat dir "/r_gd_lib_o2.wasm") "")
+      (print (cat "[PASS] " eng ": regress(compact-struct-adt-guards: O1/O2/compact/strip + fresh-names + traps + helper-hits)"))
+      (wd-run-compact-guards-engines (cdr engines) runner dir want))))
+
+;; Verify --wasm-compact outlines struct/ADT guards with collision-free fresh names, full x86-64 parity, and size savings.
+(def- wd-run-compact-guards ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
+  (let* ((s-gd (cat dir "/r_gd.aln"))
+         (s-lib (cat dir "/r_gd_lib.aln")))
+    (write-file s-gd (wd-compact-guards-src))
+    (write-file s-lib (wd-compact-guards-lib-src))
+    (wd-exec-ok "nat-gd-o1" (list "./build/alien" "-O1" "--file" s-gd "--out-elf" (cat dir "/r_gd_nat_o1")))
+    (wd-exec-ok "nat-gd-o2" (list "./build/alien" "-O2" "--file" s-gd "--out-elf" (cat dir "/r_gd_nat_o2")))
+    (let* ((w-o1 (wd-exec-ok "run-gd-nat-o1" (list (cat dir "/r_gd_nat_o1"))))
+           (w-o2 (wd-exec-ok "run-gd-nat-o2" (list (cat dir "/r_gd_nat_o2")))))
+      (if (not (equal w-o1 w-o2))
+        (error (cat "compact-guards native -O1 != -O2:\nO1:\n" w-o1 "\nO2:\n" w-o2)))
+      (wd-exec-ok "w-gd-o1" (list "./build/alien" "--target" "wasm32-web" "-O1" "--file" s-gd "--out-obj" (cat dir "/r_gd_o1.wasm")))
+      (wd-exec-ok "w-gd-o2" (list "./build/alien" "--target" "wasm32-web" "-O2" "--file" s-gd "--out-obj" (cat dir "/r_gd_o2.wasm")))
+      (wd-exec-ok "w-gd-o1-cmp" (list "./build/alien" "--target" "wasm32-web" "-O1" "--wasm-compact" "--file" s-gd "--out-obj" (cat dir "/r_gd_o1_cmp.wasm")))
+      (wd-exec-ok "w-gd-o2-cmp" (list "./build/alien" "--target" "wasm32-web" "-O2" "--wasm-compact" "--file" s-gd "--out-obj" (cat dir "/r_gd_o2_cmp.wasm")))
+      (wd-exec-ok "w-gd-o1-strip" (list "./build/alien" "--target" "wasm32-web" "-O1" "--wasm-compact" "--wasm-strip" "--file" s-gd "--out-obj" (cat dir "/r_gd_o1_strip.wasm")))
+      (wd-exec-ok "w-gd-o2-strip" (list "./build/alien" "--target" "wasm32-web" "-O2" "--wasm-compact" "--wasm-strip" "--file" s-gd "--out-obj" (cat dir "/r_gd_o2_strip.wasm")))
+      (wd-exec-ok "w-gd-lib-o1" (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact" "--wasm-strip" "--file" s-lib "--out-obj" (cat dir "/r_gd_lib_o1.wasm")))
+      (wd-exec-ok "w-gd-lib-o2" (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-strip" "--file" s-lib "--out-obj" (cat dir "/r_gd_lib_o2.wasm")))
+      (let* ((sz-o1-raw (at (wd-measure-size (cat dir "/r_gd_o1.wasm")) 0))
+             (sz-o1-cmp (at (wd-measure-size (cat dir "/r_gd_o1_cmp.wasm")) 0))
+             (sz-o2-raw (at (wd-measure-size (cat dir "/r_gd_o2.wasm")) 0))
+             (sz-o2-cmp (at (wd-measure-size (cat dir "/r_gd_o2_cmp.wasm")) 0)))
+        (if (>= sz-o1-cmp (- sz-o1-raw 6800))
+          (error (cat "compact-guards -O1 did not shrink by >= 6800 B: base=" (str sz-o1-raw) " cmp=" (str sz-o1-cmp))))
+        (if (>= sz-o2-cmp (- sz-o2-raw 5800))
+          (error (cat "compact-guards -O2 did not shrink by >= 5800 B: base=" (str sz-o2-raw) " cmp=" (str sz-o2-cmp))))
+        (print (cat "[PASS] compact-guards delta: -O1 " (str sz-o1-raw) " -> " (str sz-o1-cmp) " B (-" (str (- sz-o1-raw sz-o1-cmp))
+                    " B), -O2 " (str sz-o2-raw) " -> " (str sz-o2-cmp) " B (-" (str (- sz-o2-raw sz-o2-cmp)) " B)")))
+      (wd-run-compact-guards-engines engines runner dir w-o2))))
+
 ;; Compile and verify all adversarial regression suites on each JS engine against x86-64 -O2.
 (def- wd-run-regress-suite ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
   (let* ((s-ar (cat dir "/r_arena_sym.aln"))
@@ -671,7 +933,8 @@
       (wd-exec-ok "w-gc" (list "./build/alien" "--target" "wasm32-web" "--gc-size" "65536" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-gc "--out-obj" (cat dir "/r_gc.wasm")))
       (wd-run-regress-engines engines runner dir w-ar w-big w-fv w-gc)
       (wd-run-track3-checks dir runner engines)
-      (wd-run-diet-soundness dir runner engines))))
+      (wd-run-diet-soundness dir runner engines)
+      (wd-run-compact-guards dir runner engines))))
 
 ;; No-BigInt fixnum -> f32 rounding and f64 unbox parity fixture (exercises --wasm-compact no-BigInt overrides).
 (def- wd-nobig-f32-src () -> str
