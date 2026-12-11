@@ -118,9 +118,21 @@
       (if (if (fx< k 32) (kd-case k w (fxshr s 10) a) (fit-case (fx- k 32) w a))
         (fuzz (fx+ i 1) s a) (error (cat "unexpected pcloud validation result: case=" (str k) " trial=" (str i)))))))
 
-;; Validates both safe failures and finite Ok values in the seeded corpus.
+;; Builds a 5,000-point reversed-order cloud exercising partition swaps in O(1) stack on no-tail-call Wasm32.
+(def- make-rev-cloud ((n i64) (i i64) (v !f64-vec)) -> f64-vec
+  (if (fx>= i n) v
+    (let ((x (f64 (fx- n i))) (o (fx* i 3)))
+      (make-rev-cloud n (fx+ i 1)
+        (f64-vec-set (f64-vec-set (f64-vec-set v o x) (fx+ o 1) (f64 (fxmod i 7))) (fx+ o 2) (f64 (fxmod i 13)))))))
+
+;; Validates both safe failures and finite Ok values in the seeded corpus, plus reversed-cloud KD-tree stack safety.
 (def main () -> str
-  (let* ((l (kd/pcloud-default-limits)) (p (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 2.0 0.0 0.0 0.0 3.0))))
+  (let* ((l (kd/pcloud-default-limits))
+         (p (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 2.0 0.0 0.0 0.0 3.0)))
+         (rev-pts (make-rev-cloud 5000 0 (f64-vec-make 15000 0.0)))
+         (_ (match (kd/pcloud-kdtree-build rev-pts l)
+              ((r/Ok _) t)
+              ((r/Err e) (error (cat "reversed 5000-point kdtree build failed: " e))))))
     (fuzz 0 232 (make-fixture l (ok (kd/pcloud-limits 64 100)) p (xyz 1.0 2.0 3.0)
       (f64-vec-make 12 1.0) (f64-vec-make 0 0.0) (ok (kd/pcloud-kdtree-build p l)) (icp/pcloud-identity)
       (f64/ 0.0 0.0) (f64/ 1.0 0.0) (f64-vec-make 66 0.0)))))

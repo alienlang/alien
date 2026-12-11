@@ -361,10 +361,11 @@
              (nw (fxor (fxand pw 16777215) (fxshl na 24))))
         (scale-lut-loop src (fx+ i 1) op (i64-vec-set dst i nw)))))
 
-  ;; Returns lut unchanged when op >= 1.0, or a 256-entry copy with alpha scaled by clamped op.
+  ;; Returns lut unchanged when lut is shorter than 256 or op >= 1.0, or a 256-entry copy with alpha scaled by op.
   (def grad-lut-scale-alpha ((lut i64-vec) (op f64)) -> i64-vec
     (let ((op1 (m/f64-clamp op 0.0 1.0)))
       (cond
+        ((fx< (i64-vec-len lut) 256) lut)
         ((not (f64< op1 1.0)) lut)
         ((not (f64> op1 0.0)) (i64-vec-make 256 0))
         (t (scale-lut-loop lut 0 op1 (i64-vec-make 256 0))))))
@@ -891,12 +892,10 @@
       px
       (fill-span-opaque! (i32-vec-set px pi opw) (fx+ pi 1) pend opw)))
 
-  ;; Fallback for one non-opaque destination pixel in a constant-alpha span, then resumes the opaque fast loop.
-  (def- fill-span-semi-slow! ((px !i32-vec) (pi i64) (pend i64) (rb-clo i64) (g-clo i64)
-                              (inv i64) (opw i64)) -> !i32-vec
-    (let (((px !i32-vec) (blend-px32! px pi (fxand opw 255) (fxand (fxshr opw 8) 255)
-                                      (fxand (fxshr opw 16) 255) (fx- 255 inv))))
-      (fill-span-semi-opq1! px (fx+ pi 1) pend rb-clo g-clo inv opw)))
+  ;; Fallback blending one non-opaque destination pixel in a constant-alpha span (returns directly to keep opq1! self-tail).
+  (def- fill-span-semi-slow! ((px !i32-vec) (pi i64) (inv i64) (opw i64)) -> !i32-vec
+    (blend-px32! px pi (fxand opw 255) (fxand (fxshr opw 8) 255)
+                 (fxand (fxshr opw 16) 255) (fx- 255 inv)))
 
   ;; 1-pixel leaf loop for constant-alpha span [pi, pend) over opaque destinations (2-lane SWAR, #505 writable-BCE).
   (def- fill-span-semi-opq1! ((px !i32-vec) (pi i64) (pend i64) (rb-clo i64) (g-clo i64)
@@ -907,7 +906,8 @@
         (if (fx= (fxshr dp 24) -1)
           (fill-span-semi-opq1! (i32-vec-set px pi (blend-rbg dp rb-clo g-clo inv))
                                 (fx+ pi 1) pend rb-clo g-clo inv opw)
-          (fill-span-semi-slow! px pi pend rb-clo g-clo inv opw)))))
+          (fill-span-semi-opq1! (fill-span-semi-slow! px pi inv opw)
+                                (fx+ pi 1) pend rb-clo g-clo inv opw)))))
 
   ;; 2x-unrolled leaf loop for constant-alpha span [pi, pend2) over opaque destinations (#505 writable-BCE + 2x ILP).
   (def- fill-span-semi-opq2! ((px !i32-vec) (pi i64) (pend2 i64) (rb-clo i64) (g-clo i64)
@@ -920,7 +920,7 @@
           (let* (((px !i32-vec) (i32-vec-set px pi (blend-rbg dp0 rb-clo g-clo inv)))
                  ((px !i32-vec) (i32-vec-set px (fx+ pi 1) (blend-rbg dp1 rb-clo g-clo inv))))
             (fill-span-semi-opq2! px (fx+ pi 2) pend2 rb-clo g-clo inv opw))
-          (fill-span-semi-slow! px pi pend2 rb-clo g-clo inv opw)))))
+          (fill-span-semi-opq1! px pi pend2 rb-clo g-clo inv opw)))))
 
   ;; Paints constant-alpha pixels [pi, pend) using 2x-unrolled leaf loop plus optional odd tail pixel.
   (def- fill-span-semi-range! ((px !i32-vec) (pi i64) (pend i64) (rb-clo i64) (g-clo i64)
@@ -1101,12 +1101,11 @@
          ((fx>= ltf 1073741824) 255)
          (t (fxshr (fx+ (fx* ltf 255) 536870912) 30)))))
 
-  ;; Fallback for one non-opaque destination pixel inside fill-lin-int-opq!/2!, reading raw LUT from cpl[256..511].
-  (def- fill-lin-int-slow! ((px !i32-vec) (pi i64) (pend i64) (u i64) (du i64) (cpl i64-vec)) -> !i32-vec
-    (let* ((pw (i64-vec-ref cpl (fx+ 256 (fxshr u 30))))
-           ((px !i32-vec) (blend-px32! px pi (fxand pw 255) (fxand (fxshr pw 8) 255)
-                                       (fxand (fxshr pw 16) 255) (fxand (fxshr pw 24) 255))))
-      (fill-lin-int-opq! px (fx+ pi 1) pend (fx+ u du) du cpl)))
+  ;; Fallback blending one non-opaque destination pixel inside fill-lin-int-opq!, reading raw LUT from cpl[256..511].
+  (def- fill-lin-int-slow! ((px !i32-vec) (pi i64) (u i64) (cpl i64-vec)) -> !i32-vec
+    (let ((pw (i64-vec-ref cpl (fx+ 256 (fxshr u 30)))))
+      (blend-px32! px pi (fxand pw 255) (fxand (fxshr pw 8) 255)
+                   (fxand (fxshr pw 16) 255) (fxand (fxshr pw 24) 255))))
 
   ;; 6-GPR zero-spill linear gradient interior span over opaque destinations (#505 writable-BCE, zero imul).
   (def- fill-lin-int-opq! ((px !i32-vec) (pi i64) (pend i64) (u i64) (du i64) (cpl i64-vec)) -> !i32-vec
@@ -1116,7 +1115,8 @@
         (if (fx= (fxshr dp 24) -1)
           (fill-lin-int-opq! (i32-vec-set px pi (blend-cp dp (i64-vec-ref cpl (fxshr u 30))))
                              (fx+ pi 1) pend (fx+ u du) du cpl)
-          (fill-lin-int-slow! px pi pend u du cpl)))))
+          (fill-lin-int-opq! (fill-lin-int-slow! px pi u cpl)
+                             (fx+ pi 1) pend (fx+ u du) du cpl)))))
 
   ;; 2x-unrolled all-opaque linear gradient interior span (cpl[512] == 1): zero dst reads, zero blend arithmetic.
   (def- fill-lin-int-solid2! ((px !i32-vec) (pi i64) (pend2 i64) (u i64) (du i64) (cpl i64-vec)) -> !i32-vec
@@ -1129,12 +1129,11 @@
              ((px !i32-vec) (i32-vec-set px (fx+ pi 1) w1)))
         (fill-lin-int-solid2! px (fx+ pi 2) pend2 (fx+ u1 du) du cpl))))
 
-  ;; Fallback for one non-opaque destination pixel inside fill-lin-clamped-opq!, reading raw LUT from cpl[256..511].
-  (def- fill-lin-clamped-slow! ((px !i32-vec) (pi i64) (pend i64) (tfp i64) (dtfp i64) (cpl i64-vec)) -> !i32-vec
-    (let* ((pw (i64-vec-ref cpl (fx+ 256 (lin-lut-idx tfp))))
-           ((px !i32-vec) (blend-px32! px pi (fxand pw 255) (fxand (fxshr pw 8) 255)
-                                       (fxand (fxshr pw 16) 255) (fxand (fxshr pw 24) 255))))
-      (fill-lin-clamped-opq! px (fx+ pi 1) pend (fx+ tfp dtfp) dtfp cpl)))
+  ;; Fallback blending one non-opaque destination pixel inside fill-lin-clamped-opq!, reading raw LUT from cpl[256..511].
+  (def- fill-lin-clamped-slow! ((px !i32-vec) (pi i64) (tfp i64) (cpl i64-vec)) -> !i32-vec
+    (let ((pw (i64-vec-ref cpl (fx+ 256 (lin-lut-idx tfp)))))
+      (blend-px32! px pi (fxand pw 255) (fxand (fxshr pw 8) 255)
+                   (fxand (fxshr pw 16) 255) (fxand (fxshr pw 24) 255))))
 
   ;; 6-GPR clamped Q30 linear gradient span [pi, pend) over opaque destinations (#505 writable-BCE leaf loop).
   (def- fill-lin-clamped-opq! ((px !i32-vec) (pi i64) (pend i64) (tfp i64) (dtfp i64) (cpl i64-vec)) -> !i32-vec
@@ -1144,7 +1143,8 @@
         (if (fx= (fxshr dp 24) -1)
           (fill-lin-clamped-opq! (i32-vec-set px pi (blend-cp dp (i64-vec-ref cpl (lin-lut-idx tfp))))
                                  (fx+ pi 1) pend (fx+ tfp dtfp) dtfp cpl)
-          (fill-lin-clamped-slow! px pi pend tfp dtfp cpl)))))
+          (fill-lin-clamped-opq! (fill-lin-clamped-slow! px pi tfp cpl)
+                                 (fx+ pi 1) pend (fx+ tfp dtfp) dtfp cpl)))))
 
   ;; Paints solid clamped LUT endpoint lidx over [pi, pend) using fill-span-opaque! or fill-span-semi-range!.
   (def- fill-lut-solid! ((px !i32-vec) (pi i64) (pend i64) (cpl i64-vec) (lut i64-vec) (lidx i64)) -> !i32-vec
@@ -1171,7 +1171,7 @@
                  ((px !i32-vec) (i32-vec-set px pi (blend-cp dp0 cp0)))
                  ((px !i32-vec) (i32-vec-set px (fx+ pi 1) (blend-cp dp1 cp1))))
             (fill-lin-int-opq2! px (fx+ pi 2) pend2 (fx+ u1 du) du cpl))
-          (fill-lin-int-slow! px pi pend2 u du cpl)))))
+          (fill-lin-int-opq! px pi pend2 u du cpl)))))
 
   ;; Dispatches a full-coverage linear-gradient span [pi, pi + span) to solid clamp, all-opaque, or 6-GPR 2x loops.
   (def- fill-lin-cp-full! ((px !i32-vec) (pi i64) (span i64) (tfp i64) (dtfp i64) (cpl i64-vec)
@@ -1383,13 +1383,12 @@
                     (t px))))
             (sweep-row-rad-ctr-nz! px delta (fx+ di 1) dend (fx+ pi 1) acc1 (f64+ dx 1.0) dy2 r lut))))))
 
-  ;; Fallback for one non-opaque destination pixel inside fill-rad-opq1!/2!, reading raw LUT from cpl[256..511].
-  (def- fill-rad-opq-slow! ((px !i32-vec) (pi i64) (pend i64) (cpl i64-vec)
-                            (dx f64) (dy2 f64) (r2 f64) (r f64) (one f64) (half f64) (c255 f64)) -> !i32-vec
-    (let* ((pw (i64-vec-ref cpl (fx+ 256 (rad-idx-fast-c dx dy2 r2 r c255 half))))
-           ((px !i32-vec) (blend-px32! px pi (fxand pw 255) (fxand (fxshr pw 8) 255)
-                                       (fxand (fxshr pw 16) 255) (fxand (fxshr pw 24) 255))))
-      (fill-rad-opq1! px (fx+ pi 1) pend cpl (f64+ dx one) dy2 r2 r one half c255)))
+  ;; Fallback blending one non-opaque destination pixel inside fill-rad-opq1!, reading raw LUT from cpl[256..511].
+  (def- fill-rad-opq-slow! ((px !i32-vec) (pi i64) (cpl i64-vec)
+                            (dx f64) (dy2 f64) (r2 f64) (r f64) (half f64) (c255 f64)) -> !i32-vec
+    (let ((pw (i64-vec-ref cpl (fx+ 256 (rad-idx-fast-c dx dy2 r2 r c255 half)))))
+      (blend-px32! px pi (fxand pw 255) (fxand (fxshr pw 8) 255)
+                   (fxand (fxshr pw 16) 255) (fxand (fxshr pw 24) 255))))
 
   ;; 4-GPR + 7-XMM zero-spill 1-pixel radial gradient loop over opaque destinations (#505 writable-BCE, bit-exact).
   (def- fill-rad-opq1! ((px !i32-vec) (pi i64) (pend i64) (cpl i64-vec)
@@ -1401,7 +1400,8 @@
           (let ((idx (rad-idx-fast-c dx dy2 r2 r c255 half)))
             (fill-rad-opq1! (i32-vec-set px pi (blend-cp dp (i64-vec-ref cpl idx)))
                             (fx+ pi 1) pend cpl (f64+ dx one) dy2 r2 r one half c255))
-          (fill-rad-opq-slow! px pi pend cpl dx dy2 r2 r one half c255)))))
+          (fill-rad-opq1! (fill-rad-opq-slow! px pi cpl dx dy2 r2 r half c255)
+                          (fx+ pi 1) pend cpl (f64+ dx one) dy2 r2 r one half c255)))))
 
   ;; 4-GPR + 7-XMM zero-spill 2x-unrolled radial gradient loop over opaque destinations (#505 writable-BCE, bit-exact).
   (def- fill-rad-opq2! ((px !i32-vec) (pi i64) (pend2 i64) (cpl i64-vec)
@@ -1417,7 +1417,7 @@
                  ((px !i32-vec) (i32-vec-set px pi (blend-cp dp0 (i64-vec-ref cpl i0))))
                  ((px !i32-vec) (i32-vec-set px (fx+ pi 1) (blend-cp dp1 (i64-vec-ref cpl i1)))))
             (fill-rad-opq2! px (fx+ pi 2) pend2 cpl (f64+ dx1 one) dy2 r2 r one half c255))
-          (fill-rad-opq-slow! px pi pend2 cpl dx dy2 r2 r one half c255)))))
+          (fill-rad-opq1! px pi pend2 cpl dx dy2 r2 r one half c255)))))
 
   ;; 2x-unrolled all-opaque radial gradient span (cpl[512] == 1): zero dst reads, zero blend arithmetic.
   (def- fill-rad-solid2! ((px !i32-vec) (pi i64) (pend2 i64) (cpl i64-vec)
