@@ -2285,7 +2285,10 @@ fn xa_be_a64_r3_codegen_selftest_full_air_l_compilation(fr_cnt: Val) -> Val {
                                 (xa_be_a64_rt_fixed_arity_1("rt_b_self") == 0) &&
                                 (
                                     (xa_be_a64_rt_fixed_arity_1("rt_jit_invoke_tramp") == 7) &&
-                                    (xa_be_a64_rt_fixed_arity_1("rt_unknown_xyz") == -1)
+                                    (
+                                        (xa_be_a64_rt_fixed_arity_1("rt_b_bytes_find_non_ascii") == 2) &&
+                                        (xa_be_a64_rt_fixed_arity_1("rt_unknown_xyz") == -1)
+                                    )
                                 )
                             )
                         )

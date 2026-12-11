@@ -5280,6 +5280,7 @@ private fun xaBeX64PpRawLoop(xs: Any?, ltM: Any?, align32P: Any?, singleRetP: An
             (op == 4L &&
                 numberp(nth(2L, ins)) &&
                 nth(2L, ins) > 0L &&
+                nth(2L, ins) <= 9223372036854775807L &&
                 pairp(r1) &&
                 r1.first.first == 28L &&
                 cadr(r1.first) == cadr(ins) &&

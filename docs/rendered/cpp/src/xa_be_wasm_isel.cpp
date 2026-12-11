@@ -2065,6 +2065,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto a1 = [&]() -> AlVal {
     if (al_equal(kind, "shr") && (!al_is_null(zm))) {
       return al_cons(int64_t{131}, xa_obj_wasm_i64_const(zm, al_head(r0)));
+    } else if (al_equal(kind, "sar") && (!al_is_null(zm))) {
+      return xa_be_wasm_wrap(dt, al_head(r0));
     } else {
       return al_head(r0);
     }

@@ -2324,7 +2324,10 @@ function xaBeA64R3CodegenSelftestFullAirLCompilation(frCnt) {
                           al_bool((xaBeA64RtFixedArity1("rt_b_self") === 0n)) &&
                           (
                             al_bool((xaBeA64RtFixedArity1("rt_jit_invoke_tramp") === 7n)) &&
-                            al_bool((xaBeA64RtFixedArity1("rt_unknown_xyz") === -1n))
+                            (
+                              al_bool((xaBeA64RtFixedArity1("rt_b_bytes_find_non_ascii") === 2n)) &&
+                              al_bool((xaBeA64RtFixedArity1("rt_unknown_xyz") === -1n))
+                            )
                           )
                         )
                       )
