@@ -71,9 +71,9 @@ xal_parse_cli(Args, Opts) ->
             Tgt = al_at(Opts, 8),
             case ((string_find(Tcm, "+dmap:", 0) >= 0) andalso (string_find(Tcm, "+dbg", 0) < 0)) of
                 true -> {values, nil, "CLI error: --debug-prefix-map requires -g"};
-                false -> case ((string_find(Tcm, "+dbg", 0) >= 0) andalso
+                false -> case ((not (al_vec_get_or(Opts, 13, "") =:= "")) andalso
                     (not ((Tgt =:= "x86_64-linux") orelse (Tgt =:= "aarch64-linux")))) of
-                    true -> {values, nil, ("CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not " ++ Tgt)};
+                    true -> {values, nil, ("CLI error: --acr / --acr-coop is not supported on --target " ++ Tgt ++ " in alien-link")};
                     false -> {values, Opts, nil}
                 end
             end;
@@ -3704,7 +3704,11 @@ xal_run_self_test_all(Comp) ->
                     case xal_st_cache_checks() of
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            xal_st_a64_tests()
+                            case xal_st_a64_tests() of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    xal_st_dbg_parity()
+                            end
                     end
             end
     end,
@@ -3731,10 +3735,10 @@ xal_run_self_test_all(Comp) ->
                     false -> Comp
                 end,
                 Err = case xal_st_verify_ir(C) of
-                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                    AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
                     _ ->
                         case xal_st_xif_resolution(C) of
-                            AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                            AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                             _ ->
                                 xal_st_xif_t9c_cross_unit(C)
                         end
@@ -3755,10 +3759,10 @@ xal_run_self_test_all(Comp) ->
                                     false -> print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")
                                 end,
                                 R16err = case xal_st_r16_xao_checks(C, Qemu) of
-                                    AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                    AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                                     _ ->
                                         case xal_st_xif_t14_cross_unit(C, Qemu) of
-                                            AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                            AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                                             _ ->
                                                 xal_st_t18c_xif(C)
                                         end
