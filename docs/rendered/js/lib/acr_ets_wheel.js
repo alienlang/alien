@@ -1,7 +1,8 @@
-// [Alien pure view (js) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 50 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
@@ -266,23 +267,29 @@ function acr_ets_wheel__wheelSetHt(w, nid, newHt) {
   }
 }
 
-/** Compute target bucket index (0..160) for exp > cur across the 5 wheel levels + overflow. */
+/** Compute target bucket index (0..160) for exp across the 5 wheel levels + overflow (handles exp <= cur & 61-bit delta overflow). */
 // local
 /** @param {bigint} cur @param {bigint} exp @returns {bigint} */
 function acr_ets_wheel__bucketFor(cur, exp) {
-  const d = al_wrap((exp - cur));
-  if ((d < 32n)) {
-    return (exp & 31n);
-  } else if ((d < 1024n)) {
-    return al_wrap((32n + ((exp >> 5n) & 31n)));
-  } else if ((d < 32768n)) {
-    return al_wrap((64n + ((exp >> 10n) & 31n)));
-  } else if ((d < 1048576n)) {
-    return al_wrap((96n + ((exp >> 15n) & 31n)));
-  } else if ((d < 33554432n)) {
-    return al_wrap((128n + ((exp >> 20n) & 31n)));
-  } else {
+  if ((exp <= cur)) {
+    return (al_wrap((cur + 1n)) & 31n);
+  } else if (((cur < 0n) && (exp > al_wrap((1152921504606846975n + cur))))) {
     return acr_ets_wheel__wBktOvf();
+  } else {
+    const d = al_wrap((exp - cur));
+    if ((d < 32n)) {
+      return (exp & 31n);
+    } else if ((d < 1024n)) {
+      return al_wrap((32n + ((exp >> 5n) & 31n)));
+    } else if ((d < 32768n)) {
+      return al_wrap((64n + ((exp >> 10n) & 31n)));
+    } else if ((d < 1048576n)) {
+      return al_wrap((96n + ((exp >> 15n) & 31n)));
+    } else if ((d < 33554432n)) {
+      return al_wrap((128n + ((exp >> 20n) & 31n)));
+    } else {
+      return acr_ets_wheel__wBktOvf();
+    }
   }
 }
 
@@ -410,15 +417,51 @@ function acr_ets_wheel__wheelFreeNode(w, nid) {
   );
 }
 
-/** Schedule or refresh a TTL for ht-slot at exp > cur; returns new/reused nid in wheel-ret0. */
+/** Unlink a pending expired node nid from the doubly-linked W-EXP-HEAD list in O(1). */
+// local
+/** @param {bigint[]} w @param {bigint} nid @unique w: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function acr_ets_wheel__wheelUnlinkExp(w, nid) {
+  const nb = acr_ets_wheel__nodeBase(nid);
+  const prev = al_vec_ref(w, al_wrap((nb + 1n)));
+  const nxt = al_vec_ref(w, al_wrap((nb + 2n)));
+  const meta = al_vec_ref(w, al_wrap((nb + 3n)));
+  const ec = al_vec_ref(w, acr_ets_wheel__wOffExpCnt());
+  const w1 = (
+    (prev >= 0n)
+      ? i64VecSet(w, al_wrap((acr_ets_wheel__nodeBase(prev) + 2n)), nxt)
+      : i64VecSet(w, acr_ets_wheel__wOffExpHead(), nxt)
+  ); // !unique
+  const w2 = ((nxt >= 0n) ? i64VecSet(w1, al_wrap((acr_ets_wheel__nodeBase(nxt) + 1n)), prev) : w1); // !unique
+  return i64VecSet(
+    i64VecSet(w2, acr_ets_wheel__wOffExpCnt(), ((ec > 0n) ? al_wrap((ec - 1n)) : 0n)),
+    al_wrap((nb + 3n)),
+    acr_ets_wheel__packMeta(acr_ets_wheel__wBktNone(), acr_ets_wheel__metaHt(meta))
+  );
+}
+
+/** Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0. */
 /** @param {bigint[]} w @param {bigint} oldNid @param {bigint} ht @param {bigint} exp @unique w: !i64-vec, -> !i64-vec @returns {bigint[]} */
 function acr_ets_wheel__wheelSchedule(w, oldNid, ht, exp) {
   const cur = al_vec_ref(w, acr_ets_wheel__wOffCur());
   const bkt = acr_ets_wheel__bucketFor(cur, exp);
-  if ((oldNid >= 0n)) {
+  const obkt = (
+    (oldNid >= 0n)
+      ? acr_ets_wheel__metaBkt(al_vec_ref(w, al_wrap((acr_ets_wheel__nodeBase(oldNid) + 3n))))
+      : acr_ets_wheel__wBktNone()
+  );
+  if ((obkt < 161n)) {
     const w1 = acr_ets_wheel__wheelUnlink(w, oldNid); // !unique
     const w2 = acr_ets_wheel__wheelLink(w1, oldNid, bkt, ht, exp); // !unique
     return i64VecSet(w2, acr_ets_wheel__wOffRet0(), oldNid);
+  } else if ((obkt === acr_ets_wheel__wBktExp())) {
+    const w1 = acr_ets_wheel__wheelUnlinkExp(w, oldNid); // !unique
+    const w2 = acr_ets_wheel__wheelLink(w1, oldNid, bkt, ht, exp); // !unique
+    const live = al_vec_ref(w2, acr_ets_wheel__wOffLive());
+    return i64VecSet(
+      i64VecSet(w2, acr_ets_wheel__wOffLive(), al_wrap((live + 1n))),
+      acr_ets_wheel__wOffRet0(),
+      oldNid
+    );
   } else {
     const w1 = acr_ets_wheel__wheelAllocNode(w); // !unique
     const nid = al_vec_ref(w1, acr_ets_wheel__wOffRet0());
@@ -432,16 +475,23 @@ function acr_ets_wheel__wheelSchedule(w, oldNid, ht, exp) {
   }
 }
 
-/** Cancel an active TTL node in O(1) and return it to the freelist. */
+/** Cancel an active or pending-expired TTL node in O(1) and return it to the freelist (idempotent on free nodes). */
 /** @param {bigint[]} w @param {bigint} nid @unique w: !i64-vec, -> !i64-vec @returns {bigint[]} */
 function acr_ets_wheel__wheelCancel(w, nid) {
   if ((nid < 0n)) {
     return w;
   } else {
-    const w1 = acr_ets_wheel__wheelUnlink(w, nid); // !unique
-    const w2 = acr_ets_wheel__wheelFreeNode(w1, nid); // !unique
-    const live = al_vec_ref(w2, acr_ets_wheel__wOffLive());
-    return i64VecSet(w2, acr_ets_wheel__wOffLive(), ((live > 0n) ? al_wrap((live - 1n)) : 0n));
+    const bkt = acr_ets_wheel__metaBkt(al_vec_ref(w, al_wrap((acr_ets_wheel__nodeBase(nid) + 3n))));
+    if ((bkt === acr_ets_wheel__wBktNone())) {
+      return w;
+    } else if ((bkt === acr_ets_wheel__wBktExp())) {
+      return acr_ets_wheel__wheelFreeNode(acr_ets_wheel__wheelUnlinkExp(w, nid), nid);
+    } else {
+      const w1 = acr_ets_wheel__wheelUnlink(w, nid); // !unique
+      const w2 = acr_ets_wheel__wheelFreeNode(w1, nid); // !unique
+      const live = al_vec_ref(w2, acr_ets_wheel__wOffLive());
+      return i64VecSet(w2, acr_ets_wheel__wOffLive(), ((live > 0n) ? al_wrap((live - 1n)) : 0n));
+    }
   }
 }
 
@@ -458,7 +508,7 @@ function acr_ets_wheel__rangeMask32(lo, hi) {
   }
 }
 
-/** Walk a detached bucket chain: queue exp <= now nodes on W-EXP-HEAD and re-insert survivors at now. */
+/** Walk a detached bucket chain: queue exp <= now nodes on doubly-linked W-EXP-HEAD and re-insert survivors at now. */
 // local
 /** @param {bigint[]} w @param {bigint} nid @param {bigint} now @unique w: !i64-vec, -> !i64-vec @returns {bigint[]} */
 function acr_ets_wheel__drainChain(w, nid, now) {
@@ -478,9 +528,10 @@ function acr_ets_wheel__drainChain(w, nid, now) {
         al_wrap((nb + 3n)),
         acr_ets_wheel__packMeta(acr_ets_wheel__wBktExp(), ht)
       ); // !unique
+      const w1b = ((eh >= 0n) ? i64VecSet(w1, al_wrap((acr_ets_wheel__nodeBase(eh) + 1n)), nid) : w1); // !unique
       const w2 = i64VecSet(
         i64VecSet(
-          i64VecSet(w1, acr_ets_wheel__wOffExpHead(), nid),
+          i64VecSet(w1b, acr_ets_wheel__wOffExpHead(), nid),
           acr_ets_wheel__wOffExpCnt(),
           al_wrap((ec + 1n))
         ),
@@ -522,16 +573,16 @@ function acr_ets_wheel__sweepLevel(w, lvl, cur, now) {
   const shift = al_wrap((lvl * 5n));
   const cLo = (cur >> (shift & 63n));
   const cHi = (now >> (shift & 63n));
-  const step = al_wrap((cHi - cLo));
-  if ((step <= 0n)) {
+  if ((cHi <= cLo)) {
     return w;
   } else {
     const bm = al_vec_ref(w, al_wrap((acr_ets_wheel__wOffBm0() + lvl)));
     if ((bm === 0n)) {
       return w;
     } else {
+      const ovf = (al_bool((cLo < 0n)) && al_bool((cHi > al_wrap((1152921504606846975n + cLo)))));
       const todo = (
-        (step >= 32n)
+        (al_truthy(ovf) || (al_wrap((cHi - cLo)) >= 32n))
           ? bm
           : (bm & acr_ets_wheel__rangeMask32((al_wrap((cLo + 1n)) & 31n), (cHi & 31n)))
       );
@@ -587,8 +638,9 @@ function acr_ets_wheel__wheelPopExpired(w) {
     const nxt = al_vec_ref(w, al_wrap((nb + 2n)));
     const ht = acr_ets_wheel__metaHt(al_vec_ref(w, al_wrap((nb + 3n))));
     const ec = al_vec_ref(w, acr_ets_wheel__wOffExpCnt());
+    const w0 = ((nxt >= 0n) ? i64VecSet(w, al_wrap((acr_ets_wheel__nodeBase(nxt) + 1n)), -1n) : w); // !unique
     const w1 = i64VecSet(
-      i64VecSet(w, acr_ets_wheel__wOffExpHead(), nxt),
+      i64VecSet(w0, acr_ets_wheel__wOffExpHead(), nxt),
       acr_ets_wheel__wOffExpCnt(),
       ((ec > 0n) ? al_wrap((ec - 1n)) : 0n)
     ); // !unique

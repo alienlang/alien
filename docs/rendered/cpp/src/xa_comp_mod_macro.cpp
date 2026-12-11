@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 221 fns, 0 structs | 20 effectful]
+// [Alien pure view (cpp) | 224 fns, 0 structs | 21 effectful]
 // effects: xa-jit-call=2
 
 #include <any>
@@ -513,6 +513,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 [[nodiscard]] AlVal xa_expand_user_macros_try_core(auto forms0);
 [[nodiscard]] AlVal xa_expand_user_macros_if(auto forms0, auto allow_stash, auto ifm);
 [[nodiscard]] AlVal xa_fmt_src_loop(auto stk, auto out, auto lp, auto rp);
+[[nodiscard]] AlVal xa_umac_build_rmeta_ex(auto ready, auto rset, auto m0, auto m1, auto m2, auto hi, auto lmask, auto lm0, auto lm1, auto lm2, auto lhi);
 
 /// Check whether an S-expression form is a `(defmacro ...)` definition.
 [[nodiscard]] AlVal xa_umac_form_is_defmacro_p(auto f) {
@@ -3243,50 +3244,36 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Build `#(rset m0 m1 m2 hi-p)` pre-filter matching both lowercase and uppercase ASCII first bytes of `ready` macros.
+/// Build `#(rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)` pre-filter matching length, first byte, and last byte of `ready` macros.
 // local
 [[nodiscard]] AlVal xa_umac_build_rmeta(auto ready, auto rset, auto m0, auto m1, auto m2, auto hi) {
-  if (al_is_null(ready)) {
-    return std::vector<AlVal>{rset, m0, m1, m2, hi};
-  } else {
-    const auto mn = al_string_downcase(al_str(al_nth(int64_t{1}, al_head(ready))));
-    const auto c = al_if((al_len(mn) > int64_t{0}), [&]() { return al_at_c<0>(mn); }, [&]() { return int64_t{0}; });
-    const auto v1 = xa_umac_mask_add_byte(c, m0, m1, m2, hi);
-    const auto v2 = [&]() -> AlVal {
-      if ((c >= int64_t{97}) && (c <= int64_t{122})) {
-        return xa_umac_mask_add_byte(
-          al_fx_sub(c, int64_t{32}),
-          al_at_c<0>(v1),
-          al_at_c<1>(v1),
-          al_at_c<2>(v1),
-          al_at_c<3>(v1)
-        );
-      } else {
-        return v1;
-      }
-    }();
-    return xa_umac_build_rmeta(
-      al_tail(ready),
-      rset,
-      al_at_c<0>(v2),
-      al_at_c<1>(v2),
-      al_at_c<2>(v2),
-      al_at_c<3>(v2)
-    );
-  }
+  return xa_umac_build_rmeta_ex(
+    ready,
+    rset,
+    m0,
+    m1,
+    m2,
+    hi,
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    nullptr
+  );
 }
 
-/// Test whether symbol `sym` could match `rmeta` (`#(rset m0 m1 m2 hi-p)`), rejecting non-matching first bytes
-/// without allocating `string-downcase` or hashing into `rset`.
+/// Test whether symbol `s` could match `rmeta`, rejecting non-matching length, first byte, or last byte without hashing `rset`.
 // local
 [[nodiscard]] AlVal xa_umac_sym_in_rmeta_p(auto s, auto rmeta) {
   const auto raw = al_str(s);
   const auto n = al_len(raw);
   if (n == int64_t{0}) {
     return xa_sb_has_p("", al_at_c<0>(rmeta));
+  } else if ((al_at_c<5>(rmeta) & al_shl(int64_t{1}, al_if((n < int64_t{60}), [&]() { return n; }, [&]() { return int64_t{60}; }))) == int64_t{0}) {
+    return nullptr;
   } else {
     const auto c = al_at_c<0>(raw);
-    const auto cand = [&]() -> AlVal {
+    const auto cand1 = [&]() -> AlVal {
       if (c < int64_t{60}) {
         return (!((al_at_c<1>(rmeta) & al_shl(int64_t{1}, c)) == int64_t{0}));
       } else if (c < int64_t{120}) {
@@ -3297,21 +3284,37 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         return al_at_c<4>(rmeta);
       }
     }();
-    if (al_truthy(cand)) {
-      const auto rset = al_at_c<0>(rmeta);
-      return al_or(
-        xa_sb_has_p(raw, rset),
-        [&]() -> AlVal {
-          return al_and(
-            xa_str_has_upper_p(raw, int64_t{0}, n),
-            [&]() -> AlVal {
-              return xa_sb_has_p(al_string_downcase(raw), rset);
-            }
-          );
-        }
-      );
-    } else {
+    if (!al_truthy(cand1)) {
       return nullptr;
+    } else {
+      const auto lc = al_at(raw, al_fx_sub(n, int64_t{1}));
+      const auto cand2 = [&]() -> AlVal {
+        if (lc < int64_t{60}) {
+          return (!((al_at_c<6>(rmeta) & al_shl(int64_t{1}, lc)) == int64_t{0}));
+        } else if (lc < int64_t{120}) {
+          return (!((al_at_c<7>(rmeta) & al_shl(int64_t{1}, al_fx_sub(lc, int64_t{60}))) == int64_t{0}));
+        } else if (lc < int64_t{128}) {
+          return (!((al_at_c<8>(rmeta) & al_shl(int64_t{1}, al_fx_sub(lc, int64_t{120}))) == int64_t{0}));
+        } else {
+          return al_at_c<9>(rmeta);
+        }
+      }();
+      if (al_truthy(cand2)) {
+        const auto rset = al_at_c<0>(rmeta);
+        return al_or(
+          xa_sb_has_p(raw, rset),
+          [&]() -> AlVal {
+            return al_and(
+              xa_str_has_upper_p(raw, int64_t{0}, n),
+              [&]() -> AlVal {
+                return xa_sb_has_p(al_string_downcase(raw), rset);
+              }
+            );
+          }
+        );
+      } else {
+        return nullptr;
+      }
     }
   }
 }
@@ -3824,25 +3827,31 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
-/// Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
-/// check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
-/// builds; returns `(hasm mforms start-id imp-unqual)`.
-[[nodiscard]] AlVal xa_umac_prep_opts(auto forms0, auto allow_stash, auto ifm) {
-  const auto forms = xa_norm_vec_lits(forms0);
-  [[maybe_unused]] const auto _chk = xa_check_no_internal_syms_only_opts(forms, allow_stash);
+/// Pre-validate user forms before macro expansion, reusing fused prescan flags `pf` (`>= 0`) to skip absent passes.
+// local
+[[nodiscard]] AlVal xa_umac_prep_opts_pf(auto forms0, auto allow_stash, auto ifm, int64_t pf) {
+  const auto forms = al_if(((pf >= int64_t{0}) && ((pf & int64_t{1}) == int64_t{0})), [&]() { return forms0; }, [&]() { return xa_norm_vec_lits(forms0); });
+  [[maybe_unused]] const auto _chk = al_if(((pf >= int64_t{0}) && ((pf & int64_t{2}) == int64_t{0})), [&]() { return true; }, [&]() { return xa_check_no_internal_syms_only_opts(forms, allow_stash); });
   [[maybe_unused]] const auto _chkx = xa_umac_chk_no_xam_defs(forms);
-  [[maybe_unused]] const auto _nchk = xa_mod_chk_nested_modimp(forms);
-  const auto hasm = xa_mod_has_forms_p(forms);
+  [[maybe_unused]] const auto _nchk = al_if(((pf >= int64_t{0}) && ((pf & int64_t{4}) == int64_t{0})), [&]() { return true; }, [&]() { return xa_mod_chk_nested_modimp(forms); });
+  const auto hasm = al_if(((pf >= int64_t{0}) && ((pf & int64_t{8}) == int64_t{0})), [&]() { return nullptr; }, [&]() { return xa_mod_has_forms_p(forms); });
   const auto mres = al_if(al_truthy(hasm), [&]() { return xa_expand_modules_if_ext(forms, ifm); }, [&]() { return al_cons(forms, nullptr); });
   const auto mforms = al_head(mres);
   const auto imp_unqual = al_tail(mres);
   [[maybe_unused]] const auto _pchk = al_if(al_truthy(hasm), [&]() { return xa_mod_enforce_privs(mforms); }, [&]() { return nullptr; });
   [[maybe_unused]] const auto _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, nullptr));
   [[maybe_unused]] const auto _tmc = xa_tr_chk_macro_collide(mforms, ifm);
-  const auto max_mg = xa_umac_max_mg_loop(al_list(mforms), int64_t{-1});
+  const auto max_mg = al_if(((!al_truthy(hasm)) && (pf >= int64_t{0}) && ((pf & int64_t{32}) == int64_t{0})), [&]() { return int64_t{-1}; }, [&]() { return xa_umac_max_mg_loop(al_list(mforms), int64_t{-1}); });
   const auto start_id = al_if((max_mg < int64_t{0}), [&]() { return int64_t{1}; }, [&]() { return (max_mg + int64_t{1}); });
   const auto scope = al_if(al_truthy(hasm), [&]() { return xa_mod_scope_bind_map(forms, ifm); }, [&]() { return nullptr; });
   return al_list(hasm, mforms, start_id, imp_unqual, scope, (max_mg < int64_t{0}));
+}
+
+/// Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
+/// check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
+/// builds; returns `(hasm mforms start-id imp-unqual)`.
+[[nodiscard]] AlVal xa_umac_prep_opts(auto forms0, auto allow_stash, auto ifm) {
+  return xa_umac_prep_opts_pf(forms0, allow_stash, ifm, int64_t{-1});
 }
 
 /// Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
@@ -4219,7 +4228,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     (!(al_truthy(xa_umac_fw_arg_ok_p(al_list(al_cons(args, int64_t{0})), int64_t{16384}, int64_t{256}))))) {
     return nullptr;
   } else {
-    const auto cmem = al_if((wmem < int64_t{4194304}), [&]() { return wmem; }, [&]() { return int64_t{4194304}; });
+    const auto cmem = al_if((wmem < int64_t{16777216}), [&]() { return wmem; }, [&]() { return int64_t{16777216}; });
     const auto ev = xa_fev_call_macro(hn, args, mid, al_at_c<0>(ctx), fuel, cmem);
     if (al_is_null(ev)) {
       return nullptr;
@@ -5398,7 +5407,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
           );
         }
       }();
-      const auto st0 = std::vector<AlVal>{start_id, int64_t{0}, gm0, wcap, int64_t{16777216}};
+      const auto st0 = std::vector<AlVal>{start_id, int64_t{0}, gm0, wcap, int64_t{33554432}};
       const auto res = xa_umac_fw_work_loop(work, nullptr, ctx, st0);
       if (al_is_null(res)) {
         return nullptr;
@@ -5899,11 +5908,11 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   return xa_mod_localize_priv_defs(forms, pm, nullptr);
 }
 
-/// Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+/// Body of `xa-expand-user-macros-safe-opts` with fused prescan flags `pf` (`>= 0`) after `defmacro` detection.
 // local
 // effects: !jit
-[[nodiscard]] AlVal xa_expand_user_macros_safe_body(auto forms0, auto allow_stash, auto ifm) {
-  const auto pr = xa_umac_prep_opts(forms0, allow_stash, ifm);
+[[nodiscard]] AlVal xa_expand_user_macros_safe_body_pf(auto forms0, auto allow_stash, auto ifm, int64_t pf) {
+  const auto pr = xa_umac_prep_opts_pf(forms0, allow_stash, ifm, pf);
   const auto hasm = al_nth(int64_t{0}, pr);
   const auto mforms = al_nth(int64_t{1}, pr);
   const auto start_id = al_nth(int64_t{2}, pr);
@@ -5933,6 +5942,13 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     const auto out = xa_umac_prune_dead_helpers(out1, hset);
     return al_cons(true, al_cons(out, xa_umac_out_privmap(hasm, out0)));
   }
+}
+
+/// Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+// local
+// effects: !jit
+[[nodiscard]] AlVal xa_expand_user_macros_safe_body(auto forms0, auto allow_stash, auto ifm) {
+  return xa_expand_user_macros_safe_body_pf(forms0, allow_stash, ifm, int64_t{-1});
 }
 
 /// Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
@@ -6043,14 +6059,17 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 /// returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
 // effects: !jit
 [[nodiscard]] AlVal xa_expand_user_macros_pm(auto forms0, auto allow_stash, auto ifm) {
-  const auto forms1 = xa_nt_desugar_forms(forms0);
+  const auto pf0 = xa_umac_prescan_top(forms0, nullptr, int64_t{0});
+  const auto nt_clean = ((pf0 & int64_t{20}) == int64_t{0});
+  const auto forms1 = al_if(al_truthy(nt_clean), [&]() { return forms0; }, [&]() { return xa_nt_desugar_forms(forms0); });
+  const auto pf = al_if(al_eq(forms1, forms0), [&]() { return pf0; }, [&]() { return int64_t{-1}; });
   const auto spm = nullptr;
   if (al_is_null(xa_umac_scan_mf_top(forms1, nullptr, nullptr))) {
     return al_cons(forms1, spm);
   } else {
-    const auto r = xa_expand_user_macros_safe_body(forms1, allow_stash, ifm);
+    const auto r = xa_expand_user_macros_safe_body_pf(forms1, allow_stash, ifm, pf);
     if (al_truthy(al_head(r))) {
-      return al_cons(xa_nt_desugar_forms(al_head(al_tail(r))), al_if(al_is_null(al_tail(al_tail(r))), [&]() { return spm; }, [&]() { return al_tail(al_tail(r)); }));
+      return al_cons(xa_umac_nt_desugar_fast(al_head(al_tail(r))), al_if(al_is_null(al_tail(al_tail(r))), [&]() { return spm; }, [&]() { return al_tail(al_tail(r)); }));
     } else {
       throw std::runtime_error(al_str(al_cat("Macro expansion error: ", al_tail(r))));
     }
@@ -6361,6 +6380,61 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
     } else {
       return xa_fmt_src_prog_loop(nxt, al_cons("\n\n", al_cons(fstr, acc)), lp, rp);
     }
+  }
+}
+
+/// Build `#(rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)` pre-filter matching length, first byte, and last byte of `ready` macros.
+// local
+[[nodiscard]] AlVal xa_umac_build_rmeta_ex(auto ready, auto rset, auto m0, auto m1, auto m2, auto hi, auto lmask, auto lm0, auto lm1, auto lm2, auto lhi) {
+  if (al_is_null(ready)) {
+    return std::vector<AlVal>{rset, m0, m1, m2, hi, lmask, lm0, lm1, lm2, lhi};
+  } else {
+    const auto mn = al_string_downcase(al_str(al_nth(int64_t{1}, al_head(ready))));
+    const auto n = al_len(mn);
+    const auto c = al_if((n > int64_t{0}), [&]() { return al_at_c<0>(mn); }, [&]() { return int64_t{0}; });
+    const auto lc = al_if((n > int64_t{0}), [&]() { return al_at(mn, al_fx_sub(n, int64_t{1})); }, [&]() { return int64_t{0}; });
+    const auto nlm = (lmask | al_shl(int64_t{1}, al_if((n < int64_t{60}), [&]() { return n; }, [&]() { return int64_t{60}; })));
+    const auto v1 = xa_umac_mask_add_byte(c, m0, m1, m2, hi);
+    const auto v2 = [&]() -> AlVal {
+      if ((c >= int64_t{97}) && (c <= int64_t{122})) {
+        return xa_umac_mask_add_byte(
+          al_fx_sub(c, int64_t{32}),
+          al_at_c<0>(v1),
+          al_at_c<1>(v1),
+          al_at_c<2>(v1),
+          al_at_c<3>(v1)
+        );
+      } else {
+        return v1;
+      }
+    }();
+    const auto lv1 = xa_umac_mask_add_byte(lc, lm0, lm1, lm2, lhi);
+    const auto lv2 = [&]() -> AlVal {
+      if ((lc >= int64_t{97}) && (lc <= int64_t{122})) {
+        return xa_umac_mask_add_byte(
+          al_fx_sub(lc, int64_t{32}),
+          al_at_c<0>(lv1),
+          al_at_c<1>(lv1),
+          al_at_c<2>(lv1),
+          al_at_c<3>(lv1)
+        );
+      } else {
+        return lv1;
+      }
+    }();
+    return xa_umac_build_rmeta_ex(
+      al_tail(ready),
+      rset,
+      al_at_c<0>(v2),
+      al_at_c<1>(v2),
+      al_at_c<2>(v2),
+      al_at_c<3>(v2),
+      nlm,
+      al_at_c<0>(lv2),
+      al_at_c<1>(lv2),
+      al_at_c<2>(lv2),
+      al_at_c<3>(lv2)
+    );
   }
 }
 

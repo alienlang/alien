@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 106 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1057,8 +1057,9 @@ pub fn xa_check_pure_syntax(forms: Val) -> Val {
     xa_pure_syntax_loop(xa_pure_push_items(forms, None, true, None))
 }
 
-/// True when raw AST worklist `stk` contains a vector object or `__xa_vec_lit` symbol (failing closed to sandbox
-/// so quoted vector literals `'#(1 2)` compile as true vectors rather than lists).
+/// True when raw AST worklist `stk` holds a vector object, `__xa_vec_lit`, `__xa_qs`, or the empty symbol `||` (failing
+/// closed to sandbox: quoted vectors compile as vectors, only quasiquote `__xa_qs` binders are admitted, and the sandbox
+/// types `'||` as the singleton `sym:` that never widens to `sym`).
 // local
 fn xa_fev_has_veclit_p(stk: Val) -> Val {
     if stk.is_none() {
@@ -1069,7 +1070,8 @@ fn xa_fev_has_veclit_p(stk: Val) -> Val {
         if vecp(x) {
             true
         } else if symbolp(x) {
-            if (string_downcase(x.to_string()) == "__xa_vec_lit") {
+            let s = string_downcase(x.to_string());
+            if ((s == "__xa_vec_lit") || (s == "__xa_qs") || (s == "")) {
                 true
             } else {
                 xa_fev_has_veclit_p(rem)
@@ -1179,12 +1181,16 @@ fn xa_fev_bi_arity_ok_p(hn: Val, argc: Val) -> Val {
         "f64p",
         "vecp",
         "str",
+        "symbol-to-string",
         "sym",
         "string-to-symbol",
         "string-downcase",
         "len",
         "length",
         "string-length",
+        "bytes-concat",
+        "bytes-byte",
+        "bytes-u32",
         "format-sexp",
         "error",
         "__xam_spl",
@@ -1212,9 +1218,7 @@ fn xa_fev_bi_arity_ok_p(hn: Val, argc: Val) -> Val {
         "fx>",
         "fx<=",
         "fx>=",
-        "+",
         "-",
-        "*",
         "/",
         "mod",
         "=",
@@ -1227,6 +1231,8 @@ fn xa_fev_bi_arity_ok_p(hn: Val, argc: Val) -> Val {
         "__xam_drop"
     ))) {
         (argc == 2)
+    } else if ((hn == "+") || (hn == "*")) {
+        (argc >= 2)
     } else if al_truthy(&(xa_str_in(hn, "sub", "substring", "string-find", "string-eq-at"))) {
         (argc == 3)
     } else {
@@ -1246,7 +1252,7 @@ fn xa_fev_let_bnds_ok_p(bs: Val, is_star: Val, seen: Val) -> Val {
         (!head(head(bs)).is_none()) &&
         (!(al_eq(head(head(bs)), true)))) {
         let bn = string_downcase(head(head(bs)).to_string());
-        if (al_truthy(&(xa_chk_bad_bind_p(bn, None))) ||
+        if ((al_truthy(&(xa_chk_bad_bind_p(bn, None))) && (!(bn == "__xa_qs"))) ||
             ((!al_truthy(&(is_star))) && seen.contains_key(bn))) {
             None
         } else {
@@ -1254,6 +1260,33 @@ fn xa_fev_let_bnds_ok_p(bs: Val, is_star: Val, seen: Val) -> Val {
         }
     } else {
         None
+    }
+}
+
+/// Validate plain unannotated `lambda` parameter list into `(t . lowercase-symbols)`, or `nil` on invalid/duplicate params.
+// local
+fn xa_fev_lam_params_ok(ps: Val, seen: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        cons(true, reverse(acc))
+    } else if (pairp(ps) && symbolp(head(ps)) && (!head(ps).is_none()) && (!(al_eq(head(ps), true)))) {
+        let bn = string_downcase(head(ps).to_string());
+        if ((bn == "&rest") || al_truthy(&(xa_chk_bad_bind_p(bn, None))) || seen.contains_key(bn)) {
+            None
+        } else {
+            xa_fev_lam_params_ok(tail(ps), map_put(seen, bn, true), cons(string_to_symbol(bn), acc))
+        }
+    } else {
+        None
+    }
+}
+
+/// Bind lowercase symbols `xs` into lowercase-string lexical scope map `lex` (allowing shadowing of outer names).
+// local
+fn xa_fev_shadow_names(xs: Val, lex: Val) -> Val {
+    if xs.is_none() {
+        lex
+    } else {
+        xa_fev_shadow_names(tail(xs), map_put(lex, head(xs).to_string(), true))
     }
 }
 
@@ -1321,15 +1354,16 @@ fn xa_fev_case_key_add(k: Val, is_last: Val, seen: Val) -> Val {
     }
 }
 
-/// Pre-pass one expression for the direct host macro evaluator, lowering `quasiquote` and `->>`, checking static lexical
-/// bindings, shadowed builtin/helper call heads, duplicate `let`/`case` keys, and exact call arities; returns `(t . expr)` or `nil`.
+/// Pre-pass one expression for the direct host macro evaluator, lowering `quasiquote` and `->>`, normalizing variable and
+/// call-head symbols to lowercase interned symbols, and checking bindings, shadowing, and exact arities; returns `(t . expr)` or `nil`.
 // local
 fn xa_fev_prep_ev(e: Val, lex: Val, harity: Val, kstk: Val) -> Val {
     if (e.is_none() || al_eq(e, true) || numberp(e) || f64p(e) || stringp(e)) {
         xa_fev_prep_co(e, harity, kstk)
     } else if symbolp(e) {
-        if lex.contains_key(string_downcase(e.to_string())) {
-            xa_fev_prep_co(e, harity, kstk)
+        let nm = string_downcase(e.to_string());
+        if lex.contains_key(nm) {
+            xa_fev_prep_co(string_to_symbol(nm), harity, kstk)
         } else {
             None
         }
@@ -1338,12 +1372,12 @@ fn xa_fev_prep_ev(e: Val, lex: Val, harity: Val, kstk: Val) -> Val {
     } else if ((!symbolp(head(e))) || head(e).is_none() || (xa_fev_plen(e, 0) < 1)) {
         None
     } else {
-        let hd = head(e);
         let args = tail(e);
         let hn = string_downcase(head(e).to_string());
+        let hd = string_to_symbol(hn);
         if (hn == "quote") {
             if (pairp(args) && tail(args).is_none() && (!al_truthy(&(xa_fev_has_veclit_p(vec![head(args)]))))) {
-                xa_fev_prep_co(e, harity, kstk)
+                xa_fev_prep_co(cons(sym("quote"), args), harity, kstk)
             } else {
                 None
             }
@@ -1390,8 +1424,24 @@ fn xa_fev_prep_ev(e: Val, lex: Val, harity: Val, kstk: Val) -> Val {
             } else {
                 None
             }
+        } else if (hn == "lambda") {
+            if (pairp(args) &&
+                pairp(tail(args)) &&
+                (!(symbolp(nth(1, args)) && (string_downcase((nth(1, args)).to_string()) == "->")))) {
+                let pr = xa_fev_lam_params_ok(head(args), HashMap::new(), None);
+                if pr.is_none() {
+                    None
+                } else {
+                    let pnames = tail(pr);
+                    let body = tail(args);
+                    let b0 = (if tail(body).is_none() { head(body) } else { cons(sym("progn"), body) });
+                    xa_fev_prep_ev(b0, xa_fev_shadow_names(pnames, lex), harity, cons(vec![7, hd, pnames], kstk))
+                }
+            } else {
+                None
+            }
         } else if lex.contains_key(hn) {
-            None
+            xa_fev_prep_list(args, lex, harity, cons(vec![1, hd], kstk))
         } else if harity.contains_key(hn) {
             if (xa_fev_plen(args, 0) == harity.get(hn)) {
                 xa_fev_prep_list(args, lex, harity, cons(vec![1, hd], kstk))
@@ -1425,7 +1475,10 @@ fn xa_fev_prep_bnds(bs: Val, done: Val, body: Val, hd: Val, olex: Val, blex: Val
         let b = head(bs);
         let bn = string_downcase(head(b).to_string());
         let ilev = (if al_truthy(&(is_st)) { blex } else { olex });
-        xa_fev_prep_ev(nth(1, b), ilev, harity, cons(vec![3, hd, head(b), done, tail(bs), body, olex, map_put(blex, bn, true), is_st], kstk))
+        xa_fev_prep_ev(nth(1, b), ilev, harity, cons(
+            vec![3, hd, string_to_symbol(bn), done, tail(bs), body, olex, map_put(blex, bn, true), is_st],
+            kstk
+        ))
     }
 }
 
@@ -1442,7 +1495,7 @@ fn xa_fev_prep_cond(cls: Val, done: Val, hd: Val, lex: Val, harity: Val, kstk: V
                 if tail(cl).is_none() {
                     None
                 } else {
-                    xa_fev_prep_list(tail(cl), lex, harity, cons(vec![1, ct], cons(vec![5, hd, done, tail(cls), lex], kstk)))
+                    xa_fev_prep_list(tail(cl), lex, harity, cons(vec![1, sym("else")], cons(vec![5, hd, done, tail(cls), lex], kstk)))
                 }
             } else {
                 xa_fev_prep_list(cl, lex, harity, cons(vec![5, hd, done, tail(cls), lex], kstk))
@@ -1501,25 +1554,49 @@ fn xa_fev_prep_co(val: Val, harity: Val, kstk: Val) -> Val {
             xa_fev_prep_case(nth(2, fr), None, nth(1, fr), val, nth(3, fr), harity, HashMap::new(), rem)
         } else if (k == 5) {
             xa_fev_prep_cond(nth(3, fr), cons(val, nth(2, fr)), nth(1, fr), nth(4, fr), harity, rem)
-        } else {
+        } else if (k == 6) {
             xa_fev_prep_case(nth(5, fr), cons(cons(nth(3, fr), val), nth(4, fr)), nth(1, fr), nth(2, fr), nth(6, fr), harity, nth(7, fr), rem)
+        } else {
+            xa_fev_prep_co(vec![nth(1, fr), nth(2, fr), val], harity, rem)
         }
     }
 }
 
-/// Normalize a simple scalar/list type annotation (`i64`, `str`, `bool`, `sym`, `any`, `list`) to a tag, else `nil`.
+/// Wrap base type tag `ty` in `d` nested `(list-of ...)` constructors.
 // local
-fn xa_fev_scalar_ty(rawt: Val) -> Val {
+fn xa_fev_wrap_list_ty(ty: Val, d: i64) -> Val {
+    if (d <= 0) {
+        ty
+    } else {
+        xa_fev_wrap_list_ty(cons(sym("list-of"), ty), al_wrap((d - 1)))
+    }
+}
+
+/// Tail-recursive parser for scalar/list or nested `(list T)` type annotations (up to depth 4), else `nil`.
+// local
+fn xa_fev_scalar_ty_loop(rawt: Val, d: i64) -> Val {
     if (symbolp(rawt) && (!rawt.is_none())) {
         let s = string_downcase(rawt.to_string());
         if ((s == "i64") || (s == "str") || (s == "bool") || (s == "sym") || (s == "any") || (s == "list")) {
-            s
+            xa_fev_wrap_list_ty(s, d)
         } else {
             None
         }
+    } else if ((d < 4) &&
+        pairp(rawt) &&
+        (xa_fev_plen(rawt, 0) == 2) &&
+        symbolp(head(rawt)) &&
+        (string_downcase(head(rawt).to_string()) == "list")) {
+        xa_fev_scalar_ty_loop(nth(1, rawt), al_wrap((d + 1)))
     } else {
         None
     }
+}
+
+/// Normalize a simple scalar/list or nested `(list T)` type annotation to a tag, else `nil`.
+// local
+fn xa_fev_scalar_ty(rawt: Val) -> Val {
+    xa_fev_scalar_ty_loop(rawt, 0)
 }
 
 /// Parse helper parameter specs (bare symbols or 2-elem `(sym ScalarType)`) into `(names . tys)`, else `nil`.
@@ -1609,6 +1686,16 @@ fn xa_fev_any_ty_p(tys: Val) -> Val {
     }
 }
 
+/// Convert a list of lowercase string names to interned symbols for zero-alloc symbol-keyed `xa-fev-eval` envs.
+// local
+fn xa_fev_strs_to_syms(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        xa_fev_strs_to_syms(tail(xs), cons(string_to_symbol(head(xs)), acc))
+    }
+}
+
 /// Index eligible pure helpers into `(fn-map . has-typed-p)`, checking lexical scope, arity, and rejecting vector literals.
 // local
 fn xa_fev_index_helpers(helpers: Val, harity: Val, fn_map: Val, typed_p: Val) -> Val {
@@ -1643,7 +1730,7 @@ fn xa_fev_index_helpers(helpers: Val, harity: Val, fn_map: Val, typed_p: Val) ->
                     None
                 } else {
                     let rty1 = (if al_eq(rty, sym("none")) { None } else { rty });
-                    xa_fev_index_helpers(tail(helpers), harity, map_put(fn_map, hnm, vec![head(pinfo), tail(pinfo), rty1, tail(bp)]), if al_truthy(&(typed_p)) {
+                    xa_fev_index_helpers(tail(helpers), harity, map_put(fn_map, string_to_symbol(hnm), vec![xa_fev_strs_to_syms(head(pinfo), None), tail(pinfo), rty1, tail(bp)]), if al_truthy(&(typed_p)) {
                         typed_p
                     } else {
                         (if (!rty1.is_none()) { true } else { xa_fev_any_ty_p(tail(pinfo)) })
@@ -1691,20 +1778,57 @@ fn xa_fev_index_macros(ready: Val, harity: Val, mac_map: Val) -> Val {
         if bp.is_none() {
             None
         } else {
-            xa_fev_index_macros(tail(ready), harity, map_put(mac_map, mname, vec![fixed, rname, xa_fev_plen(fixed, 0), tail(bp)]))
+            xa_fev_index_macros(tail(ready), harity, map_put(mac_map, mname, vec![
+                xa_fev_strs_to_syms(fixed, None),
+                (if rname.is_none() { None } else { string_to_symbol(rname) }),
+                xa_fev_plen(fixed, 0),
+                tail(bp)
+            ]))
         }
     }
 }
 
 /// True when static type `act` is compatible with declared target type `exp` under Alien gradual typing.
+/// True when static type `ty` is a `lambda` function descriptor `('fn arity . ret)`.
+// local
+fn xa_fev_fn_ty_p(ty: Val) -> Val {
+    (pairp(ty) && al_eq(head(ty), sym("fn")))
+}
+
+/// Check whether actual static type `act` is compatible with expected `exp` (treating `"lam-p"` like `"any"` for builtins).
 // local
 fn xa_fev_ty_compat_p(act: Val, exp: Val) -> Val {
-    if (exp.is_none() || (exp == "any") || (act == "any") || (act == "bot") || (act == exp)) {
+    if (exp.is_none() ||
+        (exp == "any") ||
+        (act == "any") ||
+        (act == "lam-p") ||
+        (act == "bot") ||
+        (act == exp)) {
         true
-    } else if ((act == "nil") && ((exp == "bool") || (exp == "list"))) {
+    } else if ((act == "nil") &&
+        ((exp == "bool") || (exp == "list") || (pairp(exp) && al_eq(head(exp), sym("list-of"))))) {
         true
     } else if ((act == "pair") && (exp == "list")) {
         true
+    } else if (pairp(act) && al_eq(head(act), sym("list-of")) && (exp == "list")) {
+        true
+    } else {
+        None
+    }
+}
+
+/// Check helper-call argument types `atys` against `ptys`, rejecting unannotated lambda parameters (`"lam-p"`) into
+/// concrete typed helper parameters so dead-branch call mismatches fall back to the sandbox compiler.
+// local
+fn xa_fev_tchk_uargs_p(atys: Val, ptys: Val) -> Val {
+    if (atys.is_none() && ptys.is_none()) {
+        true
+    } else if (atys.is_none() || ptys.is_none()) {
+        None
+    } else if ((head(atys) == "lam-p") && (!head(ptys).is_none()) && (!(head(ptys) == "any"))) {
+        None
+    } else if al_truthy(&(xa_fev_ty_compat_p(head(atys), head(ptys)))) {
+        xa_fev_tchk_uargs_p(tail(atys), tail(ptys))
     } else {
         None
     }
@@ -1721,11 +1845,14 @@ fn xa_fev_ty_join(t1: Val, t2: Val) -> Val {
         t1
     } else if ((t1 == "unk") || (t2 == "unk")) {
         "unk"
-    } else if (((t1 == "pair") || (t1 == "list")) && ((t2 == "pair") || (t2 == "list"))) {
+    } else if (((t1 == "pair") || (t1 == "list") || (pairp(t1) && al_eq(head(t1), sym("list-of")))) &&
+        ((t2 == "pair") || (t2 == "list") || (pairp(t2) && al_eq(head(t2), sym("list-of"))))) {
         "list"
-    } else if ((t1 == "nil") && ((t2 == "bool") || (t2 == "list"))) {
+    } else if ((t1 == "nil") &&
+        ((t2 == "bool") || (t2 == "list") || (pairp(t2) && al_eq(head(t2), sym("list-of"))))) {
         t2
-    } else if ((t2 == "nil") && ((t1 == "bool") || (t1 == "list"))) {
+    } else if ((t2 == "nil") &&
+        ((t1 == "bool") || (t1 == "list") || (pairp(t1) && al_eq(head(t1), sym("list-of"))))) {
         t1
     } else {
         "any"
@@ -1810,9 +1937,14 @@ fn xa_fev_bi_tchk(hn: Val, atys: Val) -> Val {
             None
         }
     } else if al_truthy(&(xa_str_in(hn, "len", "length"))) {
-        "i64"
+        if al_truthy(&(xa_fev_fn_ty_p(head(atys)))) {
+            None
+        } else {
+            "i64"
+        }
     } else if (hn == "at") {
-        if al_truthy(&(xa_fev_ty_compat_p(nth(1, atys), "i64"))) {
+        if ((!al_truthy(&(xa_fev_fn_ty_p(head(atys))))) &&
+            al_truthy(&(xa_fev_ty_compat_p(nth(1, atys), "i64")))) {
             if (head(atys) == "str") {
                 "i64"
             } else if (head(atys) == "unk") {
@@ -1825,10 +1957,34 @@ fn xa_fev_bi_tchk(hn: Val, atys: Val) -> Val {
         }
     } else if al_truthy(&(xa_str_in(hn, "str", "format-sexp"))) {
         "str"
+    } else if (hn == "symbol-to-string") {
+        if al_truthy(&(xa_fev_tchk_args_p(atys, vec!["sym"]))) {
+            "str"
+        } else {
+            None
+        }
+    } else if al_truthy(&(xa_str_in(hn, "bytes-byte", "bytes-u32"))) {
+        if al_truthy(&(xa_fev_tchk_args_p(atys, vec!["i64"]))) {
+            "str"
+        } else {
+            None
+        }
+    } else if (hn == "bytes-concat") {
+        if al_truthy(&(xa_fev_tchk_args_p(atys, vec!["list"]))) {
+            "str"
+        } else {
+            None
+        }
     } else if al_truthy(&(xa_str_in(hn, "sym", "string-to-symbol"))) {
         "sym"
-    } else if al_truthy(&(xa_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "+", "-", "*", "/", "mod"))) {
+    } else if al_truthy(&(xa_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "-", "/", "mod"))) {
         if al_truthy(&(xa_fev_tchk_args_p(atys, vec!["i64", "i64"]))) {
+            "i64"
+        } else {
+            None
+        }
+    } else if ((hn == "+") || (hn == "*")) {
+        if al_truthy(&(xa_fev_tchk_all_p(atys, "i64"))) {
             "i64"
         } else {
             None
@@ -1912,7 +2068,7 @@ fn xa_fev_tchk_ev(e: Val, tenv: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
         xa_fev_tchk_co("str", fn_map, req, kstk)
     } else if symbolp(e) {
         xa_fev_tchk_co({
-            let v = tenv.get(string_downcase(e.to_string()));
+            let v = tenv.get(e);
             if v.is_none() {
                 "any"
             } else {
@@ -1920,11 +2076,11 @@ fn xa_fev_tchk_ev(e: Val, tenv: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
             }
         }, fn_map, req, kstk)
     } else {
-        let hn = string_downcase(head(e).to_string());
+        let hd = head(e);
         let args = tail(e);
-        if (hn == "quote") {
+        if al_eq(hd, sym("quote")) {
             let q = head(args);
-            xa_fev_tchk_co((if q.is_none() { "nil" } else { (if al_eq(q, true) { "bool" } else { (if symbolp(q) { "sym" } else { (if stringp(q) { "str" } else { (if f64p(q) { "f64" } else { (if numberp(q) { {
+            xa_fev_tchk_co((if (pairp(req) && al_eq(head(req), sym("list-of")) && (xa_fev_val_ty_fuel(q, req, 65536) > 0)) { req } else { (if q.is_none() { "nil" } else { (if al_eq(q, true) { "bool" } else { (if symbolp(q) { "sym" } else { (if stringp(q) { "str" } else { (if f64p(q) { "f64" } else { (if numberp(q) { {
                 let d = xa_typ_int_lit_type(q);
                 if (d == 1) {
                     "i64"
@@ -1933,52 +2089,62 @@ fn xa_fev_tchk_ev(e: Val, tenv: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
                 } else {
                     "int"
                 }
-            } } else { (if pairp(q) { "list" } else { "any" }) }) }) }) }) }) }), fn_map, req, kstk)
-        } else if (hn == "if") {
+            } } else { (if pairp(q) { "list" } else { "any" }) }) }) }) }) }) }) }), fn_map, req, kstk)
+        } else if al_eq(hd, sym("lambda")) {
+            let pnames = head(args);
+            let body = nth(1, args);
+            xa_fev_tchk_ev(body, xa_fev_tchk_lam_penv(pnames, tenv), fn_map, None, cons(vec![12, xa_fev_plen(pnames, 0), req], kstk))
+        } else if al_eq(hd, sym("if")) {
             xa_fev_tchk_ev(head(args), tenv, fn_map, None, cons(
                 vec![0, nth(1, args), (if pairp(tail(tail(args))) { nth(2, args) } else { None }), tenv, req],
                 kstk
             ))
-        } else if (hn == "progn") {
+        } else if al_eq(hd, sym("progn")) {
             xa_fev_tchk_seq(args, tenv, fn_map, req, kstk)
-        } else if ((hn == "and") || (hn == "or")) {
+        } else if (al_eq(hd, sym("and")) || al_eq(hd, sym("or"))) {
             if args.is_none() {
                 xa_fev_tchk_co("bool", fn_map, req, kstk)
             } else {
-                xa_fev_tchk_list(args, tenv, fn_map, cons(vec![7, (hn == "or"), req], kstk))
+                xa_fev_tchk_list(args, tenv, fn_map, cons(vec![7, al_eq(hd, sym("or")), req], kstk))
             }
-        } else if ((hn == "let") || (hn == "let*")) {
+        } else if (al_eq(hd, sym("let")) || al_eq(hd, sym("let*"))) {
             let bs = head(args);
             let body = tail(args);
             if bs.is_none() {
                 xa_fev_tchk_seq(body, tenv, fn_map, req, kstk)
             } else {
-                xa_fev_tchk_ev(nth(1, head(bs)), tenv, fn_map, None, cons(
-                    vec![
-                        2,
-                        string_downcase(head(head(bs)).to_string()),
-                        tail(bs),
-                        body,
-                        tenv,
-                        tenv,
-                        (hn == "let*"),
-                        req
-                    ],
-                    kstk
-                ))
+                xa_fev_tchk_ev(nth(1, head(bs)), tenv, fn_map, None, cons(vec![2, head(head(bs)), tail(bs), body, tenv, tenv, al_eq(hd, sym("let*")), req], kstk))
             }
-        } else if (hn == "cond") {
+        } else if al_eq(hd, sym("cond")) {
             if args.is_none() {
                 xa_fev_tchk_co("nil", fn_map, req, kstk)
             } else {
                 xa_fev_tchk_cond(args, "bot", None, tenv, fn_map, req, kstk)
             }
-        } else if (hn == "case") {
+        } else if al_eq(hd, sym("case")) {
             xa_fev_tchk_ev(head(args), tenv, fn_map, None, cons(vec![4, tail(args), tenv, req], kstk))
+        } else if tenv.contains_key(hd) {
+            let tv = tenv.get(hd);
+            if ((tv == "any") || (tv == "lam-p")) {
+                if args.is_none() {
+                    xa_fev_tchk_co("any", fn_map, req, kstk)
+                } else {
+                    xa_fev_tchk_list(args, tenv, fn_map, cons(vec![13, "any", req], kstk))
+                }
+            } else if (pairp(tv) && al_eq(head(tv), sym("fn")) && (head(tail(tv)) == xa_fev_plen(args, 0))) {
+                let rt = tail(tail(tv));
+                if args.is_none() {
+                    xa_fev_tchk_co(rt, fn_map, req, kstk)
+                } else {
+                    xa_fev_tchk_list(args, tenv, fn_map, cons(vec![13, rt, req], kstk))
+                }
+            } else {
+                None
+            }
         } else if args.is_none() {
-            xa_fev_tchk_call(hn, None, fn_map, req, kstk)
+            xa_fev_tchk_call(hd, None, fn_map, req, kstk)
         } else {
-            xa_fev_tchk_list(args, tenv, fn_map, cons(vec![6, hn, req], kstk))
+            xa_fev_tchk_list(args, tenv, fn_map, cons(vec![6, hd, req], kstk))
         }
     }
 }
@@ -2024,7 +2190,7 @@ fn xa_fev_tchk_cond(cls: Val, acc_ty: Val, has_def: Val, tenv: Val, fn_map: Val,
         let cl = head(cls);
         let ct = head(cl);
         let cb = tail(cl);
-        if (symbolp(ct) && (string_downcase(ct.to_string()) == "else") && (!tenv.contains_key("else"))) {
+        if (al_eq(ct, sym("else")) && (!tenv.contains_key(sym("else")))) {
             xa_fev_tchk_seq(cb, tenv, fn_map, req, cons(vec![3, tail(cls), acc_ty, true, tenv, req], kstk))
         } else {
             xa_fev_tchk_ev(ct, tenv, fn_map, None, cons(
@@ -2070,12 +2236,12 @@ fn xa_fev_tchk_case(cls: Val, acc_ty: Val, has_def: Val, tenv: Val, fn_map: Val,
     }
 }
 
-/// Verify call `(hn . atys)` against helper signature or builtin table.
+/// Verify call `(hd . atys)` against helper signature or builtin table.
 // local
-fn xa_fev_tchk_call(hn: Val, atys: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
-    if fn_map.contains_key(hn) {
-        let hf = fn_map.get(hn);
-        if al_truthy(&(xa_fev_tchk_args_p(atys, nth(1, hf)))) {
+fn xa_fev_tchk_call(hd: Val, atys: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
+    if fn_map.contains_key(hd) {
+        let hf = fn_map.get(hd);
+        if al_truthy(&(xa_fev_tchk_uargs_p(atys, nth(1, hf)))) {
             xa_fev_tchk_co({
                 let rt = nth(2, hf);
                 if rt.is_none() {
@@ -2093,7 +2259,7 @@ fn xa_fev_tchk_call(hn: Val, atys: Val, fn_map: Val, req: Val, kstk: Val) -> Val
             None
         }
     } else {
-        let rt = xa_fev_bi_tchk(hn, atys);
+        let rt = xa_fev_bi_tchk(hd.to_string(), atys);
         if rt.is_none() {
             None
         } else {
@@ -2124,19 +2290,7 @@ fn xa_fev_tchk_co(ty: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
             if td.is_none() {
                 xa_fev_tchk_seq(nth(3, fr), nenv, fn_map, nth(7, fr), rem)
             } else {
-                xa_fev_tchk_ev(nth(1, head(td)), (if al_truthy(&(is_st)) { nenv } else { nth(4, fr) }), fn_map, None, cons(
-                    vec![
-                        2,
-                        string_downcase(head(head(td)).to_string()),
-                        tail(td),
-                        nth(3, fr),
-                        nth(4, fr),
-                        nenv,
-                        is_st,
-                        nth(7, fr)
-                    ],
-                    rem
-                ))
+                xa_fev_tchk_ev(nth(1, head(td)), (if al_truthy(&(is_st)) { nenv } else { nth(4, fr) }), fn_map, None, cons(vec![2, head(head(td)), tail(td), nth(3, fr), nth(4, fr), nenv, is_st, nth(7, fr)], rem))
             }
         } else if (k == 3) {
             xa_fev_tchk_cond(nth(1, fr), xa_fev_ty_join(nth(2, fr), ty), nth(3, fr), nth(4, fr), fn_map, nth(5, fr), rem)
@@ -2164,9 +2318,73 @@ fn xa_fev_tchk_co(ty: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
             }
         } else if (k == 10) {
             xa_fev_tchk_case(nth(1, fr), xa_fev_ty_join(nth(2, fr), ty), nth(3, fr), nth(4, fr), fn_map, nth(5, fr), rem)
-        } else {
+        } else if (k == 11) {
             xa_fev_tchk_co(xa_fev_ty_join(nth(1, fr), ty), fn_map, nth(2, fr), rem)
+        } else if (k == 12) {
+            xa_fev_tchk_co(cons(sym("fn"), cons(nth(1, fr), ty)), fn_map, nth(2, fr), rem)
+        } else {
+            xa_fev_tchk_co(nth(1, fr), fn_map, nth(2, fr), rem)
         }
+    }
+}
+
+/// Bind unannotated `lambda` parameters to `"lam-p"` in `tenv` so typed user helper calls on them fall back cleanly.
+// local
+fn xa_fev_tchk_lam_penv(pnames: Val, env: Val) -> Val {
+    if pnames.is_none() {
+        env
+    } else {
+        xa_fev_tchk_lam_penv(tail(pnames), map_put(env, head(pnames), "lam-p"))
+    }
+}
+
+/// Push every element of list `xs` onto stack `stk` (elements only, never list tails).
+// local
+fn xa_fev_push_elems(xs: Val, stk: Val) -> Val {
+    if pairp(xs) {
+        xa_fev_push_elems(tail(xs), cons(head(xs), stk))
+    } else {
+        stk
+    }
+}
+
+/// True when any non-quoted subexpression in element stack `stk` is a `(lambda ...)` form.
+// local
+fn xa_fev_expr_has_lam_p(stk: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let e = head(stk);
+        let rem = tail(stk);
+        if (!pairp(e)) {
+            xa_fev_expr_has_lam_p(rem)
+        } else if al_eq(head(e), sym("quote")) {
+            xa_fev_expr_has_lam_p(rem)
+        } else if al_eq(head(e), sym("lambda")) {
+            true
+        } else {
+            xa_fev_expr_has_lam_p(xa_fev_push_elems(e, rem))
+        }
+    }
+}
+
+/// True when any indexed helper or macro body contains a `(lambda ...)` form.
+// local
+fn xa_fev_env_has_lam_p(fks: Val, fn_map: Val, mks: Val, mac_map: Val) -> Val {
+    if pairp(fks) {
+        if al_truthy(&(xa_fev_expr_has_lam_p(vec![nth(3, fn_map.get(head(fks)))]))) {
+            true
+        } else {
+            xa_fev_env_has_lam_p(tail(fks), fn_map, mks, mac_map)
+        }
+    } else if pairp(mks) {
+        if al_truthy(&(xa_fev_expr_has_lam_p(vec![nth(3, mac_map.get(head(mks)))]))) {
+            true
+        } else {
+            xa_fev_env_has_lam_p(None, fn_map, tail(mks), mac_map)
+        }
+    } else {
+        None
     }
 }
 
@@ -2203,7 +2421,7 @@ fn xa_fev_tchk_macros(ks: Val, mac_map: Val, fn_map: Val) -> Val {
         true
     } else {
         let mf = mac_map.get(head(ks));
-        let t0 = map_put(HashMap::new(), "__xam_mid", "i64");
+        let t0 = map_put(HashMap::new(), sym("__xam_mid"), "i64");
         let t1 = (if (nth(1, mf)).is_none() { t0 } else { map_put(t0, nth(1, mf), "list") });
         let tenv = xa_fev_tchk_penv(nth(0, mf), None, t1);
         if (xa_fev_tchk_ev(nth(3, mf), tenv, fn_map, None, None)).is_none() {
@@ -2267,7 +2485,8 @@ pub fn xa_fev_build_env(ready: Val, helpers: Val, forms: Val) -> Val {
                 let mac_map = xa_fev_index_macros(ready, hset, HashMap::new());
                 if (fn_map.is_none() || mac_map.is_none()) {
                     None
-                } else if (al_truthy(&(typed_p)) &&
+                } else if ((al_truthy(&(typed_p)) ||
+                        al_truthy(&(xa_fev_env_has_lam_p(map_keys(fn_map), fn_map, map_keys(mac_map), mac_map)))) &&
                     ((xa_fev_tchk_helpers(map_keys(fn_map), fn_map)).is_none() ||
                         (xa_fev_tchk_macros(map_keys(mac_map), mac_map, fn_map)).is_none())) {
                     None
@@ -2279,11 +2498,72 @@ pub fn xa_fev_build_env(ready: Val, helpers: Val, forms: Val) -> Val {
     }
 }
 
-/// Check whether runtime value `v` satisfies scalar/list guard `ty`, charging fuel on `list` checks; returns remaining fuel or -1.
+/// Iterative fuel-charged runtime value guard supporting scalar, `list`, and nested `(list-of T)` specs; returns remaining fuel or -1.
+// local
+fn xa_fev_val_ty_stk(stk: Val, fuel: Val) -> Val {
+    if (fuel <= 0) {
+        -1
+    } else if stk.is_none() {
+        fuel
+    } else {
+        let it = head(stk);
+        let rem = tail(stk);
+        let v = head(it);
+        let ty = tail(it);
+        if (ty.is_none() || (ty == "any")) {
+            xa_fev_val_ty_stk(rem, fuel)
+        } else if (ty == "bool") {
+            if (v.is_none() || al_eq(v, true)) {
+                xa_fev_val_ty_stk(rem, fuel)
+            } else {
+                -1
+            }
+        } else if (ty == "i64") {
+            if (numberp(v) && (!f64p(v)) && al_truthy(&(xa_fixnum_fits(v)))) {
+                xa_fev_val_ty_stk(rem, fuel)
+            } else {
+                -1
+            }
+        } else if (ty == "str") {
+            if stringp(v) {
+                xa_fev_val_ty_stk(rem, fuel)
+            } else {
+                -1
+            }
+        } else if (ty == "sym") {
+            if symbolp(v) {
+                xa_fev_val_ty_stk(rem, fuel)
+            } else {
+                -1
+            }
+        } else if (ty == "list") {
+            let pl = xa_fev_plen_lim(v, 0, fuel);
+            if (pl >= 0) {
+                xa_fev_val_ty_stk(rem, al_wrap((fuel - al_wrap((pl + 1)))))
+            } else {
+                -1
+            }
+        } else if (pairp(ty) && al_eq(head(ty), sym("list-of"))) {
+            if v.is_none() {
+                xa_fev_val_ty_stk(rem, al_wrap((fuel - 1)))
+            } else if pairp(v) {
+                xa_fev_val_ty_stk(cons(cons(head(v), tail(ty)), cons(cons(tail(v), ty), rem)), al_wrap((fuel - 1)))
+            } else {
+                -1
+            }
+        } else {
+            -1
+        }
+    }
+}
+
+/// Check whether runtime value `v` satisfies scalar/list/`(list T)` guard `ty`, charging fuel; returns remaining fuel or -1.
 // local
 fn xa_fev_val_ty_fuel(v: Val, ty: Val, fuel: Val) -> Val {
     if (ty.is_none() || (ty == "any")) {
         fuel
+    } else if pairp(ty) {
+        xa_fev_val_ty_stk(vec![cons(v, ty)], fuel)
     } else if (ty == "bool") {
         if (v.is_none() || al_eq(v, true)) {
             fuel
@@ -2320,6 +2600,18 @@ fn xa_fev_val_ty_fuel(v: Val, ty: Val, fuel: Val) -> Val {
     }
 }
 
+/// Fast pointer-`eq` lookup of interned symbol `sy` in alist `env`, returning the `(sy . val)` cell or `nil`.
+// local
+fn xa_fev_env_find(sy: Val, env: Val) -> Val {
+    if env.is_none() {
+        None
+    } else if al_eq(head(head(env)), sy) {
+        head(env)
+    } else {
+        xa_fev_env_find(sy, tail(env))
+    }
+}
+
 /// Bind helper arguments `vals` to `pnames` checking scalar/list guards and charging fuel; returns `(cons env rem-fuel)` or `nil`.
 // local
 fn xa_fev_bind_hargs(pnames: Val, ptys: Val, vals: Val, env: Val, fuel: Val) -> Val {
@@ -2332,26 +2624,26 @@ fn xa_fev_bind_hargs(pnames: Val, ptys: Val, vals: Val, env: Val, fuel: Val) -> 
         if (f1 <= 0) {
             None
         } else {
-            xa_fev_bind_hargs(tail(pnames), tail(ptys), tail(vals), map_put(env, head(pnames), head(vals)), f1)
+            xa_fev_bind_hargs(tail(pnames), tail(ptys), tail(vals), cons(cons(head(pnames), head(vals)), env), f1)
         }
     }
 }
 
-/// Bind macro call arguments `args` against `(fixed-names rest-name)` plus `__xam_mid`, returning env or `nil` on arity error.
+/// Bind macro call arguments `args` against `(fixed-names rest-name)` plus `__xam_mid`, returning alist env or `'bad` on arity error.
 // local
 fn xa_fev_bind_margs(fixed: Val, rest_name: Val, args: Val, env: Val) -> Val {
     if fixed.is_none() {
         if (!rest_name.is_none()) {
-            map_put(env, rest_name, args)
+            cons(cons(rest_name, args), env)
         } else if args.is_none() {
             env
         } else {
-            None
+            sym("bad")
         }
     } else if pairp(args).is_none() {
-        None
+        sym("bad")
     } else {
-        xa_fev_bind_margs(tail(fixed), rest_name, tail(args), map_put(env, head(fixed), head(args)))
+        xa_fev_bind_margs(tail(fixed), rest_name, tail(args), cons(cons(head(fixed), head(args)), env))
     }
 }
 
@@ -2416,34 +2708,41 @@ fn xa_fev_eval(e: Val, env: Val, fn_map: Val, fuel: Val, mem: Val, depth: Val, k
         if (e.is_none() || al_eq(e, true) || numberp(e) || f64p(e) || stringp(e)) {
             xa_fev_co(e, fn_map, f1, mem, depth, kstk)
         } else if symbolp(e) {
-            let nm = string_downcase(e.to_string());
-            if env.contains_key(nm) {
-                xa_fev_co(env.get(nm), fn_map, f1, mem, depth, kstk)
+            let hit = xa_fev_env_find(e, env);
+            if (!hit.is_none()) {
+                xa_fev_co(tail(hit), fn_map, f1, mem, depth, kstk)
             } else {
                 None
             }
         } else if (!pairp(e)) {
             None
         } else {
-            let hn = string_downcase(head(e).to_string());
+            let hd = head(e);
             let args = tail(e);
-            if (hn == "quote") {
+            if al_eq(hd, sym("quote")) {
                 xa_fev_co(head(args), fn_map, f1, mem, depth, kstk)
-            } else if (hn == "if") {
+            } else if al_eq(hd, sym("lambda")) {
+                let m1 = al_wrap((mem - 64));
+                if (m1 <= 0) {
+                    None
+                } else {
+                    xa_fev_co(vec![sym("__fev_clo"), head(args), nth(1, args), env], fn_map, f1, m1, depth, kstk)
+                }
+            } else if al_eq(hd, sym("if")) {
                 xa_fev_eval(head(args), env, fn_map, f1, mem, depth, cons(vec![0, nth(1, args), (if pairp(tail(tail(args))) { nth(2, args) } else { None }), env], kstk))
-            } else if (hn == "cond") {
+            } else if al_eq(hd, sym("cond")) {
                 if args.is_none() {
                     xa_fev_co(None, fn_map, f1, mem, depth, kstk)
                 } else {
                     let ct = head(head(args));
                     let cb = tail(head(args));
-                    if (symbolp(ct) && (string_downcase(ct.to_string()) == "else") && (!env.contains_key("else"))) {
+                    if (al_eq(ct, sym("else")) && (xa_fev_env_find(sym("else"), env)).is_none()) {
                         xa_fev_eval_seq(cb, env, fn_map, f1, mem, depth, kstk)
                     } else {
                         xa_fev_eval(ct, env, fn_map, f1, mem, depth, cons(vec![1, cb, tail(args), env], kstk))
                     }
                 }
-            } else if (hn == "and") {
+            } else if al_eq(hd, sym("and")) {
                 if args.is_none() {
                     xa_fev_co(true, fn_map, f1, mem, depth, kstk)
                 } else if tail(args).is_none() {
@@ -2451,7 +2750,7 @@ fn xa_fev_eval(e: Val, env: Val, fn_map: Val, fuel: Val, mem: Val, depth: Val, k
                 } else {
                     xa_fev_eval(head(args), env, fn_map, f1, mem, depth, cons(vec![2, tail(args), env], kstk))
                 }
-            } else if (hn == "or") {
+            } else if al_eq(hd, sym("or")) {
                 if args.is_none() {
                     xa_fev_co(None, fn_map, f1, mem, depth, kstk)
                 } else if tail(args).is_none() {
@@ -2459,66 +2758,89 @@ fn xa_fev_eval(e: Val, env: Val, fn_map: Val, fuel: Val, mem: Val, depth: Val, k
                 } else {
                     xa_fev_eval(head(args), env, fn_map, f1, mem, depth, cons(vec![3, tail(args), env], kstk))
                 }
-            } else if (hn == "progn") {
+            } else if al_eq(hd, sym("progn")) {
                 xa_fev_eval_seq(args, env, fn_map, f1, mem, depth, kstk)
-            } else if ((hn == "let") || (hn == "let*")) {
+            } else if (al_eq(hd, sym("let")) || al_eq(hd, sym("let*"))) {
                 let bs = head(args);
                 let body = tail(args);
                 if bs.is_none() {
                     xa_fev_eval_seq(body, env, fn_map, f1, mem, depth, kstk)
                 } else {
-                    xa_fev_eval(nth(1, head(bs)), env, fn_map, f1, al_wrap((mem - 64)), depth, cons(
-                        vec![5, string_downcase(head(head(bs)).to_string()), None, tail(bs), body, env, env, (hn == "let*")],
-                        kstk
-                    ))
+                    xa_fev_eval(nth(1, head(bs)), env, fn_map, f1, al_wrap((mem - 64)), depth, cons(vec![5, head(head(bs)), None, tail(bs), body, env, env, al_eq(hd, sym("let*"))], kstk))
                 }
-            } else if (hn == "case") {
+            } else if al_eq(hd, sym("case")) {
                 xa_fev_eval(head(args), env, fn_map, f1, mem, depth, cons(vec![6, tail(args), env], kstk))
             } else if args.is_none() {
-                xa_fev_apply_call(hn, None, fn_map, f1, mem, depth, kstk)
+                xa_fev_apply_call(hd, None, env, fn_map, f1, mem, depth, kstk)
             } else {
-                xa_fev_eval(head(args), env, fn_map, f1, mem, depth, cons(vec![7, hn, None, tail(args), env], kstk))
+                xa_fev_eval(head(args), env, fn_map, f1, mem, depth, cons(vec![7, hd, None, tail(args), env], kstk))
             }
         }
     }
 }
 
-/// Bind parallel `let` results `(name . val)` onto `env`.
+/// Bind parallel `let` results `(name . val)` onto alist `env`.
 // local
 fn xa_fev_bind_pairs(ps: Val, env: Val) -> Val {
     if ps.is_none() {
         env
     } else {
-        xa_fev_bind_pairs(tail(ps), map_put(env, head(head(ps)), tail(head(ps))))
+        xa_fev_bind_pairs(tail(ps), cons(head(ps), env))
     }
 }
 
-/// Apply evaluated call `(hn . vals)` to a pure builtin or helper in `fn-map` with tail-call frame reuse.
+/// Bind unannotated lambda parameter list `pnames` to `vals` on captured alist `env`, returning `'bad` on arity mismatch.
 // local
-fn xa_fev_apply_call(hn: Val, vals: Val, fn_map: Val, fuel: Val, mem: Val, depth: Val, kstk: Val) -> Val {
-    if fn_map.contains_key(hn) {
-        let hf = fn_map.get(hn);
-        let br = xa_fev_bind_hargs(nth(0, hf), nth(1, hf), vals, HashMap::new(), fuel);
+fn xa_fev_bind_cargs(pnames: Val, vals: Val, env: Val) -> Val {
+    if (pnames.is_none() && vals.is_none()) {
+        env
+    } else if (pnames.is_none() || vals.is_none()) {
+        sym("bad")
+    } else {
+        xa_fev_bind_cargs(tail(pnames), tail(vals), cons(cons(head(pnames), head(vals)), env))
+    }
+}
+
+/// Apply evaluated call `(hd . vals)` to a lexical closure, helper in `fn-map`, or pure builtin with tail-call frame reuse.
+// local
+fn xa_fev_apply_call(hd: Val, vals: Val, env: Val, fn_map: Val, fuel: Val, mem: Val, depth: Val, kstk: Val) -> Val {
+    let ehit = xa_fev_env_find(hd, env);
+    if (!ehit.is_none()) {
+        let clo = tail(ehit);
+        if (!al_truthy(&(xa_fev_clo_p(clo)))) {
+            None
+        } else {
+            let nenv = xa_fev_bind_cargs(clo[1], vals, clo[3]);
+            if al_eq(nenv, sym("bad")) {
+                None
+            } else if (kstk.is_none() || (head(head(kstk)) == 8)) {
+                xa_fev_eval(clo[2], nenv, fn_map, fuel, mem, depth, kstk)
+            } else if ((depth >= 256) || (mem <= 64)) {
+                None
+            } else {
+                xa_fev_eval(clo[2], nenv, fn_map, fuel, al_wrap((mem - 64)), al_wrap((depth + 1)), cons(vec![8, None, depth], kstk))
+            }
+        }
+    } else if fn_map.contains_key(hd) {
+        let hf = fn_map.get(hd);
+        let br = xa_fev_bind_hargs(nth(0, hf), nth(1, hf), vals, None, fuel);
         if br.is_none() {
             None
         } else {
             let nenv = head(br);
             let f1 = tail(br);
-            let m1 = al_wrap((mem - 64));
             let rty = nth(2, hf);
             let tail_ok = (rty.is_none() || (pairp(kstk) && ((head(head(kstk)) == 8) && (nth(1, head(kstk)) == rty))));
-            if (m1 <= 0) {
-                None
-            } else if (al_truthy(&(tail_ok)) && (kstk.is_none() || (head(head(kstk)) == 8))) {
-                xa_fev_eval(nth(3, hf), nenv, fn_map, f1, m1, depth, kstk)
-            } else if (depth >= 64) {
+            if (al_truthy(&(tail_ok)) && (kstk.is_none() || (head(head(kstk)) == 8))) {
+                xa_fev_eval(nth(3, hf), nenv, fn_map, f1, mem, depth, kstk)
+            } else if ((depth >= 256) || (mem <= 64)) {
                 None
             } else {
-                xa_fev_eval(nth(3, hf), nenv, fn_map, f1, m1, al_wrap((depth + 1)), cons(vec![8, rty, depth], kstk))
+                xa_fev_eval(nth(3, hf), nenv, fn_map, f1, al_wrap((mem - 64)), al_wrap((depth + 1)), cons(vec![8, rty, depth], kstk))
             }
         }
     } else {
-        let r = xa_fev_apply_bi(hn, vals, fuel, mem);
+        let r = xa_fev_apply_bi_sym(hd, vals, fuel, mem);
         if r.is_none() {
             None
         } else {
@@ -2553,9 +2875,7 @@ fn xa_fev_co(val: Val, fn_map: Val, fuel: Val, mem: Val, depth: Val, kstk: Val) 
                 } else {
                     let ct = head(head(rc));
                     let cb = tail(head(rc));
-                    if (symbolp(ct) &&
-                        (string_downcase(ct.to_string()) == "else") &&
-                        (!(nth(3, fr)).contains_key("else"))) {
+                    if (al_eq(ct, sym("else")) && (xa_fev_env_find(sym("else"), nth(3, fr))).is_none()) {
                         xa_fev_eval_seq(cb, nth(3, fr), fn_map, fuel, mem, depth, rem)
                     } else {
                         xa_fev_eval(ct, nth(3, fr), fn_map, fuel, mem, depth, cons(vec![1, cb, tail(rc), nth(3, fr)], rem))
@@ -2589,16 +2909,13 @@ fn xa_fev_co(val: Val, fn_map: Val, fuel: Val, mem: Val, depth: Val, kstk: Val) 
         } else if (k == 5) {
             let is_st = nth(7, fr);
             let td = nth(3, fr);
-            let nenv = (if al_truthy(&(is_st)) { map_put(nth(6, fr), nth(1, fr), val) } else { nth(6, fr) });
+            let nenv = (if al_truthy(&(is_st)) { cons(cons(nth(1, fr), val), nth(6, fr)) } else { nth(6, fr) });
             let nd = (if al_truthy(&(is_st)) { None } else { cons(cons(nth(1, fr), val), nth(2, fr)) });
             if td.is_none() {
                 xa_fev_eval_seq(nth(4, fr), (if al_truthy(&(is_st)) { nenv } else { xa_fev_bind_pairs(reverse(nd), nth(5, fr)) }), fn_map, fuel, mem, depth, rem)
             } else {
                 let b = head(td);
-                xa_fev_eval(nth(1, b), (if al_truthy(&(is_st)) { nenv } else { nth(5, fr) }), fn_map, fuel, mem, depth, cons(
-                    vec![5, string_downcase(head(b).to_string()), nd, tail(td), nth(4, fr), nth(5, fr), nenv, is_st],
-                    rem
-                ))
+                xa_fev_eval(nth(1, b), (if al_truthy(&(is_st)) { nenv } else { nth(5, fr) }), fn_map, fuel, mem, depth, cons(vec![5, head(b), nd, tail(td), nth(4, fr), nth(5, fr), nenv, is_st], rem))
             }
         } else if (k == 6) {
             xa_fev_case_step(val, nth(1, fr), nth(2, fr), fn_map, fuel, mem, depth, rem)
@@ -2606,7 +2923,7 @@ fn xa_fev_co(val: Val, fn_map: Val, fuel: Val, mem: Val, depth: Val, kstk: Val) 
             let nd = cons(val, nth(2, fr));
             let td = nth(3, fr);
             if td.is_none() {
-                xa_fev_apply_call(nth(1, fr), reverse(nd), fn_map, fuel, mem, depth, rem)
+                xa_fev_apply_call(nth(1, fr), reverse(nd), nth(4, fr), fn_map, fuel, mem, depth, rem)
             } else {
                 xa_fev_eval(head(td), nth(4, fr), fn_map, fuel, mem, depth, cons(vec![7, nth(1, fr), nd, tail(td), nth(4, fr)], rem))
             }
@@ -2630,11 +2947,16 @@ pub fn xa_fev_call_macro(mname: Val, args: Val, mid: Val, fenv: Val, fuel: Val, 
     if mspec.is_none() {
         None
     } else {
-        let menv = xa_fev_bind_margs(nth(0, mspec), nth(1, mspec), args, map_put(HashMap::new(), "__xam_mid", mid));
-        if menv.is_none() {
+        let menv = xa_fev_bind_margs(nth(0, mspec), nth(1, mspec), args, vec![cons(sym("__xam_mid"), mid)]);
+        if al_eq(menv, sym("bad")) {
             None
         } else {
-            xa_fev_eval(nth(3, mspec), menv, fn_map, fuel, mem, 0, None)
+            let r = xa_fev_eval(nth(3, mspec), menv, fn_map, fuel, mem, 0, None);
+            if (r.is_none() || al_truthy(&(xa_fev_has_clo_p(vec![nth(1, r)])))) {
+                None
+            } else {
+                r
+            }
         }
     }
 }

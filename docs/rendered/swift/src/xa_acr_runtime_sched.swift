@@ -585,13 +585,17 @@ private func xaAcrRtSchedDeliveryWakeLoop() -> Any? {
                                                         "let*",
                                                         [
                                                             ["cidx", "i64", ["load", "i64", ["i64->ptr", "cur_w"], 72]],
+                                                            ["aid", "i64", ["load", "i64", ["i64->ptr", "act"], 0]],
+                                                            ["nmask", "i64", ["-", "nwk", 1]],
+                                                            ["r", "i64", ["and", "aid", "nmask"]],
                                                             [
                                                                 "oidx",
                                                                 "i64",
                                                                 [
-                                                                    "urem",
-                                                                    ["+", ["+", "cidx", 1], ["urem", ["load", "i64", ["i64->ptr", "act"], 0], ["-", "nwk", 1]]],
-                                                                    "nwk"
+                                                                    "if",
+                                                                    ["==", ["and", "nwk", "nmask"], 0],
+                                                                    ["if", ["==", "r", "cidx"], ["and", ["+", "r", 1], "nmask"], "r"],
+                                                                    ["urem", ["+", ["+", "cidx", 1], ["urem", "aid", "nmask"]], "nwk"]
                                                                 ]
                                                             ],
                                                             ["ow", "i64", ["+", "warr", ["*", "oidx", 192]]]
@@ -613,28 +617,13 @@ private func xaAcrRtSchedDeliveryWakeLoop() -> Any? {
                                             ["call-void", "rt_acr_runq_push_locked", "w", "act"]
                                         ],
                                         [
-                                            "let",
-                                            [["w_cl1", "i64", 0]],
-                                            xaAcrClLenSetForm("w", "w_cl1"),
-                                            [
-                                                "let",
-                                                [["ql", "i64", ["+", ["load", "i64", ["i64->ptr", "w"], 152], "w_cl1"]]],
-                                                [
-                                                    "if",
-                                                    [
-                                                        "or",
-                                                        ["<=", "ql", 2],
-                                                        ["==", ["and", "ql", 255], 0],
-                                                        ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0], 0],
-                                                        ["<=", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_live_actors"]], 0], 256]
-                                                    ],
-                                                    ["set!", "wake_peer", 1]
-                                                ]
-                                            ]
+                                            "if",
+                                            ["!=", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_idle_sleepers"]], 0], 0],
+                                            ["set!", "wake_peer", 1]
                                         ],
                                         [
                                             "if",
-                                            ["!=", "w", "cur_w"],
+                                            ["and", ["!=", "w", "cur_w"], ["!=", ["load-acq", "i64", ["i64->ptr", "w"], 176], 0]],
                                             ["set!", "need_wake", ["call", "rt_acr_claim_worker_wake_ex", "w"]]
                                         ]
                                     ]

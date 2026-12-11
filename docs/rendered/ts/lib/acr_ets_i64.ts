@@ -721,7 +721,9 @@ export namespace acr_ets_i64 {
       } else {
         const nms = ((nowNs > 0n) ? nowMs : al_wrap(al_div(sysTimeNs(), 1000000n)));
         const w1: bigint[] = wh.wheelAdvance(w, nms); // !unique
-        return i64TtlPut(tab, tn, w1, key, val, true, i64CalcExp(nms, ttlMs), from, ref_2);
+        const wcur = wh.wheelCur(w1);
+        const effMs = ((nms < wcur) ? wcur : nms);
+        return i64TtlPut(tab, tn, w1, key, val, true, i64CalcExp(effMs, ttlMs), from, ref_2);
       }
     }
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "EtsI64CmdGet")) {

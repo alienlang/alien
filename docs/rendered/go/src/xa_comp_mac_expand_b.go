@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 92 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 106 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -57,6 +57,34 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -1195,8 +1223,9 @@ func xaCheckPureSyntax(forms any) any {
 	return xaPureSyntaxLoop(xaPurePushItems(forms, nil, true, nil))
 }
 
-// True when raw AST worklist `stk` contains a vector object or `__xa_vec_lit` symbol (failing closed to sandbox
-// so quoted vector literals `'#(1 2)` compile as true vectors rather than lists).
+// True when raw AST worklist `stk` holds a vector object, `__xa_vec_lit`, `__xa_qs`, or the empty symbol `||` (failing
+// closed to sandbox: quoted vectors compile as vectors, only quasiquote `__xa_qs` binders are admitted, and the sandbox
+// types `'||` as the singleton `sym:` that never widens to `sym`).
 // local
 func xaFevHasVeclitP(stk any) any {
 	if (stk == nil) {
@@ -1207,7 +1236,8 @@ func xaFevHasVeclitP(stk any) any {
 		if vecp(x) {
 			return true
 		} else if symbolp(x) {
-			if alEqual(stringDowncase(alStr(x)), "__xa_vec_lit") {
+			s := stringDowncase(alStr(x))
+			if (alEqual(s, "__xa_vec_lit") || alEqual(s, "__xa_qs") || alEqual(s, "")) {
 				return true
 			} else {
 				return xaFevHasVeclitP(rem)
@@ -1317,12 +1347,16 @@ func xaFevBiArityOkP(hn any, argc any) any {
 		"f64p",
 		"vecp",
 		"str",
+		"symbol-to-string",
 		"sym",
 		"string-to-symbol",
 		"string-downcase",
 		"len",
 		"length",
 		"string-length",
+		"bytes-concat",
+		"bytes-byte",
+		"bytes-u32",
 		"format-sexp",
 		"error",
 		"__xam_spl",
@@ -1350,9 +1384,7 @@ func xaFevBiArityOkP(hn any, argc any) any {
 		"fx>",
 		"fx<=",
 		"fx>=",
-		"+",
 		"-",
-		"*",
 		"/",
 		"mod",
 		"=",
@@ -1365,6 +1397,8 @@ func xaFevBiArityOkP(hn any, argc any) any {
 		"__xam_drop",
 	)) {
 		return (argc == 2)
+	} else if (alEqual(hn, "+") || alEqual(hn, "*")) {
+		return (argc >= 2)
 	} else if alTruthy(xaStrIn(hn, "sub", "substring", "string-find", "string-eq-at")) {
 		return (argc == 3)
 	} else {
@@ -1384,7 +1418,8 @@ func xaFevLetBndsOkP(bs any, isStar any, seen any) any {
 		(!(alHead(alHead(bs)) == nil)) &&
 		(!(alEq(alHead(alHead(bs)), true)))) {
 		bn := stringDowncase(alStr(alHead(alHead(bs))))
-		if (alTruthy(xaChkBadBindP(bn, nil)) || ((!alTruthy(isStar)) && alHas(seen, bn))) {
+		if ((alTruthy(xaChkBadBindP(bn, nil)) && (!(alEqual(bn, "__xa_qs")))) ||
+			((!alTruthy(isStar)) && alHas(seen, bn))) {
 			return nil
 		} else {
 			return xaFevLetBndsOkP(
@@ -1395,6 +1430,33 @@ func xaFevLetBndsOkP(bs any, isStar any, seen any) any {
 		}
 	} else {
 		return nil
+	}
+}
+
+// Validate plain unannotated `lambda` parameter list into `(t . lowercase-symbols)`, or `nil` on invalid/duplicate params.
+// local
+func xaFevLamParamsOk(ps any, seen any, acc any) any {
+	if (ps == nil) {
+		return alCons(true, reverse(acc))
+	} else if (pairp(ps) && symbolp(alHead(ps)) && (!(alHead(ps) == nil)) && (!(alEq(alHead(ps), true)))) {
+		bn := stringDowncase(alStr(alHead(ps)))
+		if (alEqual(bn, "&rest") || alTruthy(xaChkBadBindP(bn, nil)) || alHas(seen, bn)) {
+			return nil
+		} else {
+			return xaFevLamParamsOk(alTail(ps), alPut(seen, bn, true), alCons(alSym(bn), acc))
+		}
+	} else {
+		return nil
+	}
+}
+
+// Bind lowercase symbols `xs` into lowercase-string lexical scope map `lex` (allowing shadowing of outer names).
+// local
+func xaFevShadowNames(xs any, lex any) any {
+	if (xs == nil) {
+		return lex
+	} else {
+		return xaFevShadowNames(alTail(xs), alPut(lex, alStr(alHead(xs)), true))
 	}
 }
 
@@ -1462,15 +1524,16 @@ func xaFevCaseKeyAdd(k any, isLast any, seen any) any {
 	}
 }
 
-// Pre-pass one expression for the direct host macro evaluator, lowering `quasiquote` and `->>`, checking static lexical
-// bindings, shadowed builtin/helper call heads, duplicate `let`/`case` keys, and exact call arities; returns `(t . expr)` or `nil`.
+// Pre-pass one expression for the direct host macro evaluator, lowering `quasiquote` and `->>`, normalizing variable and
+// call-head symbols to lowercase interned symbols, and checking bindings, shadowing, and exact arities; returns `(t . expr)` or `nil`.
 // local
 func xaFevPrepEv(e any, lex any, harity any, kstk any) any {
 	if ((e == nil) || alEq(e, true) || numberp(e) || f64p(e) || stringp(e)) {
 		return xaFevPrepCo(e, harity, kstk)
 	} else if symbolp(e) {
-		if alHas(lex, stringDowncase(alStr(e))) {
-			return xaFevPrepCo(e, harity, kstk)
+		nm := stringDowncase(alStr(e))
+		if alHas(lex, nm) {
+			return xaFevPrepCo(alSym(nm), harity, kstk)
 		} else {
 			return nil
 		}
@@ -1479,12 +1542,12 @@ func xaFevPrepEv(e any, lex any, harity any, kstk any) any {
 	} else if ((!symbolp(alHead(e))) || (alHead(e) == nil) || (xaFevPlen(e, 0) < 1)) {
 		return nil
 	} else {
-		hd := alHead(e)
 		args := alTail(e)
 		hn := stringDowncase(alStr(alHead(e)))
+		hd := alSym(hn)
 		if alEqual(hn, "quote") {
 			if (pairp(args) && (alTail(args) == nil) && (!alTruthy(xaFevHasVeclitP([]any{alHead(args)})))) {
-				return xaFevPrepCo(e, harity, kstk)
+				return xaFevPrepCo(alCons(alSym("quote"), args), harity, kstk)
 			} else {
 				return nil
 			}
@@ -1531,8 +1594,24 @@ func xaFevPrepEv(e any, lex any, harity any, kstk any) any {
 			} else {
 				return nil
 			}
+		} else if alEqual(hn, "lambda") {
+			if (pairp(args) &&
+				pairp(alTail(args)) &&
+				(!(symbolp(nth(1, args)) && alEqual(stringDowncase(alStr(nth(1, args))), "->")))) {
+				pr := xaFevLamParamsOk(alHead(args), map[any]any{}, nil)
+				if (pr == nil) {
+					return nil
+				} else {
+					pnames := alTail(pr)
+					body := alTail(args)
+					b0 := func() any { if (alTail(body) == nil) { return alHead(body) }; return alCons(alSym("progn"), body) }()
+					return xaFevPrepEv(b0, xaFevShadowNames(pnames, lex), harity, alCons([]any{7, hd, pnames}, kstk))
+				}
+			} else {
+				return nil
+			}
 		} else if alHas(lex, hn) {
-			return nil
+			return xaFevPrepList(args, lex, harity, alCons([]any{1, hd}, kstk))
 		} else if alHas(harity, hn) {
 			if (xaFevPlen(args, 0) == alGet(harity, hn)) {
 				return xaFevPrepList(args, lex, harity, alCons([]any{1, hd}, kstk))
@@ -1570,7 +1649,7 @@ func xaFevPrepBnds(bs any, done any, body any, hd any, olex any, blex any, isSt 
 			nth(1, b),
 			ilev,
 			harity,
-			alCons([]any{3, hd, alHead(b), done, alTail(bs), body, olex, alPut(blex, bn, true), isSt}, kstk),
+			alCons([]any{3, hd, alSym(bn), done, alTail(bs), body, olex, alPut(blex, bn, true), isSt}, kstk),
 		)
 	}
 }
@@ -1592,7 +1671,7 @@ func xaFevPrepCond(cls any, done any, hd any, lex any, harity any, kstk any) any
 						alTail(cl),
 						lex,
 						harity,
-						alCons([]any{1, ct}, alCons([]any{5, hd, done, alTail(cls), lex}, kstk)),
+						alCons([]any{1, alSym("else")}, alCons([]any{5, hd, done, alTail(cls), lex}, kstk)),
 					)
 				}
 			} else {
@@ -1667,7 +1746,7 @@ func xaFevPrepCo(val any, harity any, kstk any) any {
 			return xaFevPrepCase(nth(2, fr), nil, nth(1, fr), val, nth(3, fr), harity, map[any]any{}, rem)
 		} else if (k == 5) {
 			return xaFevPrepCond(nth(3, fr), alCons(val, nth(2, fr)), nth(1, fr), nth(4, fr), harity, rem)
-		} else {
+		} else if (k == 6) {
 			return xaFevPrepCase(
 				nth(5, fr),
 				alCons(alCons(nth(3, fr), val), nth(4, fr)),
@@ -1678,13 +1757,25 @@ func xaFevPrepCo(val any, harity any, kstk any) any {
 				nth(7, fr),
 				rem,
 			)
+		} else {
+			return xaFevPrepCo([]any{nth(1, fr), nth(2, fr), val}, harity, rem)
 		}
 	}
 }
 
-// Normalize a simple scalar/list type annotation (`i64`, `str`, `bool`, `sym`, `any`, `list`) to a tag, else `nil`.
+// Wrap base type tag `ty` in `d` nested `(list-of ...)` constructors.
 // local
-func xaFevScalarTy(rawt any) any {
+func xaFevWrapListTy(ty any, d int64) any {
+	if (d <= 0) {
+		return ty
+	} else {
+		return xaFevWrapListTy(alCons(alSym("list-of"), ty), alWrap((d - 1)))
+	}
+}
+
+// Tail-recursive parser for scalar/list or nested `(list T)` type annotations (up to depth 4), else `nil`.
+// local
+func xaFevScalarTyLoop(rawt any, d int64) any {
 	if (symbolp(rawt) && (!(rawt == nil))) {
 		s := stringDowncase(alStr(rawt))
 		if (alEqual(s, "i64") ||
@@ -1693,13 +1784,25 @@ func xaFevScalarTy(rawt any) any {
 			alEqual(s, "sym") ||
 			alEqual(s, "any") ||
 			alEqual(s, "list")) {
-			return s
+			return xaFevWrapListTy(s, d)
 		} else {
 			return nil
 		}
+	} else if ((d < 4) &&
+		pairp(rawt) &&
+		(xaFevPlen(rawt, 0) == 2) &&
+		symbolp(alHead(rawt)) &&
+		alEqual(stringDowncase(alStr(alHead(rawt))), "list")) {
+		return xaFevScalarTyLoop(nth(1, rawt), alWrap((d + 1)))
 	} else {
 		return nil
 	}
+}
+
+// Normalize a simple scalar/list or nested `(list T)` type annotation to a tag, else `nil`.
+// local
+func xaFevScalarTy(rawt any) any {
+	return xaFevScalarTyLoop(rawt, 0)
 }
 
 // Parse helper parameter specs (bare symbols or 2-elem `(sym ScalarType)`) into `(names . tys)`, else `nil`.
@@ -1795,6 +1898,16 @@ func xaFevAnyTyP(tys any) any {
 	}
 }
 
+// Convert a list of lowercase string names to interned symbols for zero-alloc symbol-keyed `xa-fev-eval` envs.
+// local
+func xaFevStrsToSyms(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaFevStrsToSyms(alTail(xs), alCons(alSym(alHead(xs)), acc))
+	}
+}
+
 // Index eligible pure helpers into `(fn-map . has-typed-p)`, checking lexical scope, arity, and rejecting vector literals.
 // local
 func xaFevIndexHelpers(helpers any, harity any, fnMap any, typedP any) any {
@@ -1832,7 +1945,7 @@ func xaFevIndexHelpers(helpers any, harity any, fnMap any, typedP any) any {
 					return xaFevIndexHelpers(
 						alTail(helpers),
 						harity,
-						alPut(fnMap, hnm, []any{alHead(pinfo), alTail(pinfo), rty1, alTail(bp)}),
+						alPut(fnMap, alSym(hnm), []any{xaFevStrsToSyms(alHead(pinfo), nil), alTail(pinfo), rty1, alTail(bp)}),
 						alOr(
 							typedP,
 							func() any {
@@ -1881,25 +1994,62 @@ func xaFevIndexMacros(ready any, harity any, macMap any) any {
 			return xaFevIndexMacros(
 				alTail(ready),
 				harity,
-				alPut(macMap, mname, []any{fixed, rname, xaFevPlen(fixed, 0), alTail(bp)}),
+				alPut(macMap, mname, []any{
+					xaFevStrsToSyms(fixed, nil),
+					func() any { if (rname == nil) { return nil }; return alSym(rname) }(),
+					xaFevPlen(fixed, 0),
+					alTail(bp),
+				}),
 			)
 		}
 	}
 }
 
 // True when static type `act` is compatible with declared target type `exp` under Alien gradual typing.
+// True when static type `ty` is a `lambda` function descriptor `('fn arity . ret)`.
+// local
+func xaFevFnTyP(ty any) any {
+	return (pairp(ty) && alEq(alHead(ty), alSym("fn")))
+}
+
+// Check whether actual static type `act` is compatible with expected `exp` (treating `"lam-p"` like `"any"` for builtins).
 // local
 func xaFevTyCompatP(act any, exp any) any {
 	if ((exp == nil) ||
 		alEqual(exp, "any") ||
 		alEqual(act, "any") ||
+		alEqual(act, "lam-p") ||
 		alEqual(act, "bot") ||
 		alEqual(act, exp)) {
 		return true
-	} else if (alEqual(act, "nil") && (alEqual(exp, "bool") || alEqual(exp, "list"))) {
+	} else if (alEqual(act, "nil") &&
+		(alEqual(exp, "bool") ||
+			alEqual(exp, "list") ||
+			(pairp(exp) && alEq(alHead(exp), alSym("list-of"))))) {
 		return true
 	} else if (alEqual(act, "pair") && alEqual(exp, "list")) {
 		return true
+	} else if (pairp(act) && alEq(alHead(act), alSym("list-of")) && alEqual(exp, "list")) {
+		return true
+	} else {
+		return nil
+	}
+}
+
+// Check helper-call argument types `atys` against `ptys`, rejecting unannotated lambda parameters (`"lam-p"`) into
+// concrete typed helper parameters so dead-branch call mismatches fall back to the sandbox compiler.
+// local
+func xaFevTchkUargsP(atys any, ptys any) any {
+	if ((atys == nil) && (ptys == nil)) {
+		return true
+	} else if ((atys == nil) || (ptys == nil)) {
+		return nil
+	} else if (alEqual(alHead(atys), "lam-p") &&
+		(!(alHead(ptys) == nil)) &&
+		(!(alEqual(alHead(ptys), "any")))) {
+		return nil
+	} else if alTruthy(xaFevTyCompatP(alHead(atys), alHead(ptys))) {
+		return xaFevTchkUargsP(alTail(atys), alTail(ptys))
 	} else {
 		return nil
 	}
@@ -1916,11 +2066,22 @@ func xaFevTyJoin(t1 any, t2 any) any {
 		return t1
 	} else if (alEqual(t1, "unk") || alEqual(t2, "unk")) {
 		return "unk"
-	} else if ((alEqual(t1, "pair") || alEqual(t1, "list")) && (alEqual(t2, "pair") || alEqual(t2, "list"))) {
+	} else if ((alEqual(t1, "pair") ||
+			alEqual(t1, "list") ||
+			(pairp(t1) && alEq(alHead(t1), alSym("list-of")))) &&
+		(alEqual(t2, "pair") ||
+			alEqual(t2, "list") ||
+			(pairp(t2) && alEq(alHead(t2), alSym("list-of"))))) {
 		return "list"
-	} else if (alEqual(t1, "nil") && (alEqual(t2, "bool") || alEqual(t2, "list"))) {
+	} else if (alEqual(t1, "nil") &&
+		(alEqual(t2, "bool") ||
+			alEqual(t2, "list") ||
+			(pairp(t2) && alEq(alHead(t2), alSym("list-of"))))) {
 		return t2
-	} else if (alEqual(t2, "nil") && (alEqual(t1, "bool") || alEqual(t1, "list"))) {
+	} else if (alEqual(t2, "nil") &&
+		(alEqual(t1, "bool") ||
+			alEqual(t1, "list") ||
+			(pairp(t1) && alEq(alHead(t1), alSym("list-of"))))) {
 		return t1
 	} else {
 		return "any"
@@ -2005,9 +2166,13 @@ func xaFevBiTchk(hn any, atys any) any {
 			return nil
 		}
 	} else if alTruthy(xaStrIn(hn, "len", "length")) {
-		return "i64"
+		if alTruthy(xaFevFnTyP(alHead(atys))) {
+			return nil
+		} else {
+			return "i64"
+		}
 	} else if alEqual(hn, "at") {
-		if alTruthy(xaFevTyCompatP(nth(1, atys), "i64")) {
+		if ((!alTruthy(xaFevFnTyP(alHead(atys)))) && alTruthy(xaFevTyCompatP(nth(1, atys), "i64"))) {
 			if alEqual(alHead(atys), "str") {
 				return "i64"
 			} else if alEqual(alHead(atys), "unk") {
@@ -2020,10 +2185,34 @@ func xaFevBiTchk(hn any, atys any) any {
 		}
 	} else if alTruthy(xaStrIn(hn, "str", "format-sexp")) {
 		return "str"
+	} else if alEqual(hn, "symbol-to-string") {
+		if alTruthy(xaFevTchkArgsP(atys, []any{"sym"})) {
+			return "str"
+		} else {
+			return nil
+		}
+	} else if alTruthy(xaStrIn(hn, "bytes-byte", "bytes-u32")) {
+		if alTruthy(xaFevTchkArgsP(atys, []any{"i64"})) {
+			return "str"
+		} else {
+			return nil
+		}
+	} else if alEqual(hn, "bytes-concat") {
+		if alTruthy(xaFevTchkArgsP(atys, []any{"list"})) {
+			return "str"
+		} else {
+			return nil
+		}
 	} else if alTruthy(xaStrIn(hn, "sym", "string-to-symbol")) {
 		return "sym"
-	} else if alTruthy(xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "+", "-", "*", "/", "mod")) {
+	} else if alTruthy(xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "-", "/", "mod")) {
 		if alTruthy(xaFevTchkArgsP(atys, []any{"i64", "i64"})) {
+			return "i64"
+		} else {
+			return nil
+		}
+	} else if (alEqual(hn, "+") || alEqual(hn, "*")) {
+		if alTruthy(xaFevTchkAllP(atys, "i64")) {
 			return "i64"
 		} else {
 			return nil
@@ -2113,7 +2302,7 @@ func xaFevTchkEv(e any, tenv any, fnMap any, req any, kstk any) any {
 	} else if symbolp(e) {
 		return xaFevTchkCo(
 			func() any {
-				v := alGet(tenv, stringDowncase(alStr(e)))
+				v := alGet(tenv, e)
 				if (v == nil) {
 					return "any"
 				} else {
@@ -2125,13 +2314,15 @@ func xaFevTchkEv(e any, tenv any, fnMap any, req any, kstk any) any {
 			kstk,
 		)
 	} else {
-		hn := stringDowncase(alStr(alHead(e)))
+		hd := alHead(e)
 		args := alTail(e)
-		if alEqual(hn, "quote") {
+		if alEq(hd, alSym("quote")) {
 			q := alHead(args)
 			return xaFevTchkCo(
 				func() any {
-					if (q == nil) {
+					if (pairp(req) && alEq(alHead(req), alSym("list-of")) && (xaFevValTyFuel(q, req, 65536) > 0)) {
+						return req
+					} else if (q == nil) {
 						return "nil"
 					} else if alEq(q, true) {
 						return "bool"
@@ -2160,7 +2351,17 @@ func xaFevTchkEv(e any, tenv any, fnMap any, req any, kstk any) any {
 				req,
 				kstk,
 			)
-		} else if alEqual(hn, "if") {
+		} else if alEq(hd, alSym("lambda")) {
+			pnames := alHead(args)
+			body := nth(1, args)
+			return xaFevTchkEv(
+				body,
+				xaFevTchkLamPenv(pnames, tenv),
+				fnMap,
+				nil,
+				alCons([]any{12, xaFevPlen(pnames, 0), req}, kstk),
+			)
+		} else if alEq(hd, alSym("if")) {
 			return xaFevTchkEv(
 				alHead(args),
 				tenv,
@@ -2174,15 +2375,15 @@ func xaFevTchkEv(e any, tenv any, fnMap any, req any, kstk any) any {
 					req,
 				}, kstk),
 			)
-		} else if alEqual(hn, "progn") {
+		} else if alEq(hd, alSym("progn")) {
 			return xaFevTchkSeq(args, tenv, fnMap, req, kstk)
-		} else if (alEqual(hn, "and") || alEqual(hn, "or")) {
+		} else if (alEq(hd, alSym("and")) || alEq(hd, alSym("or"))) {
 			if (args == nil) {
 				return xaFevTchkCo("bool", fnMap, req, kstk)
 			} else {
-				return xaFevTchkList(args, tenv, fnMap, alCons([]any{7, alEqual(hn, "or"), req}, kstk))
+				return xaFevTchkList(args, tenv, fnMap, alCons([]any{7, alEq(hd, alSym("or")), req}, kstk))
 			}
-		} else if (alEqual(hn, "let") || alEqual(hn, "let*")) {
+		} else if (alEq(hd, alSym("let")) || alEq(hd, alSym("let*"))) {
 			bs := alHead(args)
 			body := alTail(args)
 			if (bs == nil) {
@@ -2193,30 +2394,39 @@ func xaFevTchkEv(e any, tenv any, fnMap any, req any, kstk any) any {
 					tenv,
 					fnMap,
 					nil,
-					alCons([]any{
-						2,
-						stringDowncase(alStr(alHead(alHead(bs)))),
-						alTail(bs),
-						body,
-						tenv,
-						tenv,
-						alEqual(hn, "let*"),
-						req,
-					}, kstk),
+					alCons([]any{2, alHead(alHead(bs)), alTail(bs), body, tenv, tenv, alEq(hd, alSym("let*")), req}, kstk),
 				)
 			}
-		} else if alEqual(hn, "cond") {
+		} else if alEq(hd, alSym("cond")) {
 			if (args == nil) {
 				return xaFevTchkCo("nil", fnMap, req, kstk)
 			} else {
 				return xaFevTchkCond(args, "bot", nil, tenv, fnMap, req, kstk)
 			}
-		} else if alEqual(hn, "case") {
+		} else if alEq(hd, alSym("case")) {
 			return xaFevTchkEv(alHead(args), tenv, fnMap, nil, alCons([]any{4, alTail(args), tenv, req}, kstk))
+		} else if alHas(tenv, hd) {
+			tv := alGet(tenv, hd)
+			if (alEqual(tv, "any") || alEqual(tv, "lam-p")) {
+				if (args == nil) {
+					return xaFevTchkCo("any", fnMap, req, kstk)
+				} else {
+					return xaFevTchkList(args, tenv, fnMap, alCons([]any{13, "any", req}, kstk))
+				}
+			} else if (pairp(tv) && alEq(alHead(tv), alSym("fn")) && (alHead(alTail(tv)) == xaFevPlen(args, 0))) {
+				rt := alTail(alTail(tv))
+				if (args == nil) {
+					return xaFevTchkCo(rt, fnMap, req, kstk)
+				} else {
+					return xaFevTchkList(args, tenv, fnMap, alCons([]any{13, rt, req}, kstk))
+				}
+			} else {
+				return nil
+			}
 		} else if (args == nil) {
-			return xaFevTchkCall(hn, nil, fnMap, req, kstk)
+			return xaFevTchkCall(hd, nil, fnMap, req, kstk)
 		} else {
-			return xaFevTchkList(args, tenv, fnMap, alCons([]any{6, hn, req}, kstk))
+			return xaFevTchkList(args, tenv, fnMap, alCons([]any{6, hd, req}, kstk))
 		}
 	}
 }
@@ -2261,7 +2471,7 @@ func xaFevTchkCond(cls any, accTy any, hasDef any, tenv any, fnMap any, req any,
 		cl := alHead(cls)
 		ct := alHead(cl)
 		cb := alTail(cl)
-		if (symbolp(ct) && alEqual(stringDowncase(alStr(ct)), "else") && (!(alHas(tenv, "else")))) {
+		if (alEq(ct, alSym("else")) && (!(alHas(tenv, alSym("else"))))) {
 			return xaFevTchkSeq(cb, tenv, fnMap, req, alCons([]any{3, alTail(cls), accTy, true, tenv, req}, kstk))
 		} else {
 			return xaFevTchkEv(
@@ -2308,12 +2518,12 @@ func xaFevTchkCase(cls any, accTy any, hasDef any, tenv any, fnMap any, req any,
 	}
 }
 
-// Verify call `(hn . atys)` against helper signature or builtin table.
+// Verify call `(hd . atys)` against helper signature or builtin table.
 // local
-func xaFevTchkCall(hn any, atys any, fnMap any, req any, kstk any) any {
-	if alHas(fnMap, hn) {
-		hf := alGet(fnMap, hn)
-		if alTruthy(xaFevTchkArgsP(atys, nth(1, hf))) {
+func xaFevTchkCall(hd any, atys any, fnMap any, req any, kstk any) any {
+	if alHas(fnMap, hd) {
+		hf := alGet(fnMap, hd)
+		if alTruthy(xaFevTchkUargsP(atys, nth(1, hf))) {
 			return xaFevTchkCo(
 				func() any {
 					rt := nth(2, hf)
@@ -2336,7 +2546,7 @@ func xaFevTchkCall(hn any, atys any, fnMap any, req any, kstk any) any {
 			return nil
 		}
 	} else {
-		rt := xaFevBiTchk(hn, atys)
+		rt := xaFevBiTchk(alStr(hd), atys)
 		if (rt == nil) {
 			return nil
 		} else {
@@ -2378,16 +2588,7 @@ func xaFevTchkCo(ty any, fnMap any, req any, kstk any) any {
 					func() any { if alTruthy(isSt) { return nenv }; return nth(4, fr) }(),
 					fnMap,
 					nil,
-					alCons([]any{
-						2,
-						stringDowncase(alStr(alHead(alHead(td)))),
-						alTail(td),
-						nth(3, fr),
-						nth(4, fr),
-						nenv,
-						isSt,
-						nth(7, fr),
-					}, rem),
+					alCons([]any{2, alHead(alHead(td)), alTail(td), nth(3, fr), nth(4, fr), nenv, isSt, nth(7, fr)}, rem),
 				)
 			}
 		} else if (k == 3) {
@@ -2465,9 +2666,73 @@ func xaFevTchkCo(ty any, fnMap any, req any, kstk any) any {
 				nth(5, fr),
 				rem,
 			)
-		} else {
+		} else if (k == 11) {
 			return xaFevTchkCo(xaFevTyJoin(nth(1, fr), ty), fnMap, nth(2, fr), rem)
+		} else if (k == 12) {
+			return xaFevTchkCo(alCons(alSym("fn"), alCons(nth(1, fr), ty)), fnMap, nth(2, fr), rem)
+		} else {
+			return xaFevTchkCo(nth(1, fr), fnMap, nth(2, fr), rem)
 		}
+	}
+}
+
+// Bind unannotated `lambda` parameters to `"lam-p"` in `tenv` so typed user helper calls on them fall back cleanly.
+// local
+func xaFevTchkLamPenv(pnames any, env any) any {
+	if (pnames == nil) {
+		return env
+	} else {
+		return xaFevTchkLamPenv(alTail(pnames), alPut(env, alHead(pnames), "lam-p"))
+	}
+}
+
+// Push every element of list `xs` onto stack `stk` (elements only, never list tails).
+// local
+func xaFevPushElems(xs any, stk any) any {
+	if pairp(xs) {
+		return xaFevPushElems(alTail(xs), alCons(alHead(xs), stk))
+	} else {
+		return stk
+	}
+}
+
+// True when any non-quoted subexpression in element stack `stk` is a `(lambda ...)` form.
+// local
+func xaFevExprHasLamP(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if (!pairp(e)) {
+			return xaFevExprHasLamP(rem)
+		} else if alEq(alHead(e), alSym("quote")) {
+			return xaFevExprHasLamP(rem)
+		} else if alEq(alHead(e), alSym("lambda")) {
+			return true
+		} else {
+			return xaFevExprHasLamP(xaFevPushElems(e, rem))
+		}
+	}
+}
+
+// True when any indexed helper or macro body contains a `(lambda ...)` form.
+// local
+func xaFevEnvHasLamP(fks any, fnMap any, mks any, macMap any) any {
+	if pairp(fks) {
+		if alTruthy(xaFevExprHasLamP([]any{nth(3, alGet(fnMap, alHead(fks)))})) {
+			return true
+		} else {
+			return xaFevEnvHasLamP(alTail(fks), fnMap, mks, macMap)
+		}
+	} else if pairp(mks) {
+		if alTruthy(xaFevExprHasLamP([]any{nth(3, alGet(macMap, alHead(mks)))})) {
+			return true
+		} else {
+			return xaFevEnvHasLamP(nil, fnMap, alTail(mks), macMap)
+		}
+	} else {
+		return nil
 	}
 }
 
@@ -2508,7 +2773,7 @@ func xaFevTchkMacros(ks any, macMap any, fnMap any) any {
 		return true
 	} else {
 		mf := alGet(macMap, alHead(ks))
-		t0 := alPut(map[any]any{}, "__xam_mid", "i64")
+		t0 := alPut(map[any]any{}, alSym("__xam_mid"), "i64")
 		t1 := func() any { if (nth(1, mf) == nil) { return t0 }; return alPut(t0, nth(1, mf), "list") }()
 		tenv := xaFevTchkPenv(nth(0, mf), nil, t1)
 		if (xaFevTchkEv(nth(3, mf), tenv, fnMap, nil, nil) == nil) {
@@ -2573,7 +2838,7 @@ func xaFevBuildEnv(ready any, helpers any, forms any) any {
 				macMap := xaFevIndexMacros(ready, hset, map[any]any{})
 				if ((fnMap == nil) || (macMap == nil)) {
 					return nil
-				} else if (alTruthy(typedP) &&
+				} else if ((alTruthy(typedP) || alTruthy(xaFevEnvHasLamP(mapKeys(fnMap), fnMap, mapKeys(macMap), macMap))) &&
 					((xaFevTchkHelpers(mapKeys(fnMap), fnMap) == nil) ||
 						(xaFevTchkMacros(mapKeys(macMap), macMap, fnMap) == nil))) {
 					return nil
@@ -2585,11 +2850,75 @@ func xaFevBuildEnv(ready any, helpers any, forms any) any {
 	}
 }
 
-// Check whether runtime value `v` satisfies scalar/list guard `ty`, charging fuel on `list` checks; returns remaining fuel or -1.
+// Iterative fuel-charged runtime value guard supporting scalar, `list`, and nested `(list-of T)` specs; returns remaining fuel or -1.
+// local
+func xaFevValTyStk(stk any, fuel any) any {
+	if (fuel <= 0) {
+		return -1
+	} else if (stk == nil) {
+		return fuel
+	} else {
+		it := alHead(stk)
+		rem := alTail(stk)
+		v := alHead(it)
+		ty := alTail(it)
+		if ((ty == nil) || alEqual(ty, "any")) {
+			return xaFevValTyStk(rem, fuel)
+		} else if alEqual(ty, "bool") {
+			if ((v == nil) || alEq(v, true)) {
+				return xaFevValTyStk(rem, fuel)
+			} else {
+				return -1
+			}
+		} else if alEqual(ty, "i64") {
+			if (numberp(v) && (!f64p(v)) && alTruthy(xaFixnumFits(v))) {
+				return xaFevValTyStk(rem, fuel)
+			} else {
+				return -1
+			}
+		} else if alEqual(ty, "str") {
+			if stringp(v) {
+				return xaFevValTyStk(rem, fuel)
+			} else {
+				return -1
+			}
+		} else if alEqual(ty, "sym") {
+			if symbolp(v) {
+				return xaFevValTyStk(rem, fuel)
+			} else {
+				return -1
+			}
+		} else if alEqual(ty, "list") {
+			pl := xaFevPlenLim(v, 0, fuel)
+			if (pl >= 0) {
+				return xaFevValTyStk(rem, alWrap((fuel - alWrap((pl + 1)))))
+			} else {
+				return -1
+			}
+		} else if (pairp(ty) && alEq(alHead(ty), alSym("list-of"))) {
+			if (v == nil) {
+				return xaFevValTyStk(rem, alWrap((fuel - 1)))
+			} else if pairp(v) {
+				return xaFevValTyStk(
+					alCons(alCons(alHead(v), alTail(ty)), alCons(alCons(alTail(v), ty), rem)),
+					alWrap((fuel - 1)),
+				)
+			} else {
+				return -1
+			}
+		} else {
+			return -1
+		}
+	}
+}
+
+// Check whether runtime value `v` satisfies scalar/list/`(list T)` guard `ty`, charging fuel; returns remaining fuel or -1.
 // local
 func xaFevValTyFuel(v any, ty any, fuel any) any {
 	if ((ty == nil) || alEqual(ty, "any")) {
 		return fuel
+	} else if pairp(ty) {
+		return xaFevValTyStk([]any{alCons(v, ty)}, fuel)
 	} else if alEqual(ty, "bool") {
 		if ((v == nil) || alEq(v, true)) {
 			return fuel
@@ -2626,6 +2955,18 @@ func xaFevValTyFuel(v any, ty any, fuel any) any {
 	}
 }
 
+// Fast pointer-`eq` lookup of interned symbol `sy` in alist `env`, returning the `(sy . val)` cell or `nil`.
+// local
+func xaFevEnvFind(sy any, env any) any {
+	if (env == nil) {
+		return nil
+	} else if alEq(alHead(alHead(env)), sy) {
+		return alHead(env)
+	} else {
+		return xaFevEnvFind(sy, alTail(env))
+	}
+}
+
 // Bind helper arguments `vals` to `pnames` checking scalar/list guards and charging fuel; returns `(cons env rem-fuel)` or `nil`.
 // local
 func xaFevBindHargs(pnames any, ptys any, vals any, env any, fuel any) any {
@@ -2642,28 +2983,33 @@ func xaFevBindHargs(pnames any, ptys any, vals any, env any, fuel any) any {
 				alTail(pnames),
 				alTail(ptys),
 				alTail(vals),
-				alPut(env, alHead(pnames), alHead(vals)),
+				alCons(alCons(alHead(pnames), alHead(vals)), env),
 				f1,
 			)
 		}
 	}
 }
 
-// Bind macro call arguments `args` against `(fixed-names rest-name)` plus `__xam_mid`, returning env or `nil` on arity error.
+// Bind macro call arguments `args` against `(fixed-names rest-name)` plus `__xam_mid`, returning alist env or `'bad` on arity error.
 // local
 func xaFevBindMargs(fixed any, restName any, args any, env any) any {
 	if (fixed == nil) {
 		if (!(restName == nil)) {
-			return alPut(env, restName, args)
+			return alCons(alCons(restName, args), env)
 		} else if (args == nil) {
 			return env
 		} else {
-			return nil
+			return alSym("bad")
 		}
 	} else if (pairp(args) == nil) {
-		return nil
+		return alSym("bad")
 	} else {
-		return xaFevBindMargs(alTail(fixed), restName, alTail(args), alPut(env, alHead(fixed), alHead(args)))
+		return xaFevBindMargs(
+			alTail(fixed),
+			restName,
+			alTail(args),
+			alCons(alCons(alHead(fixed), alHead(args)), env),
+		)
 	}
 }
 
@@ -2728,20 +3074,27 @@ func xaFevEval(e any, env any, fnMap any, fuel any, mem any, depth any, kstk any
 		if ((e == nil) || alEq(e, true) || numberp(e) || f64p(e) || stringp(e)) {
 			return xaFevCo(e, fnMap, f1, mem, depth, kstk)
 		} else if symbolp(e) {
-			nm := stringDowncase(alStr(e))
-			if alHas(env, nm) {
-				return xaFevCo(alGet(env, nm), fnMap, f1, mem, depth, kstk)
+			hit := xaFevEnvFind(e, env)
+			if (!(hit == nil)) {
+				return xaFevCo(alTail(hit), fnMap, f1, mem, depth, kstk)
 			} else {
 				return nil
 			}
 		} else if (!pairp(e)) {
 			return nil
 		} else {
-			hn := stringDowncase(alStr(alHead(e)))
+			hd := alHead(e)
 			args := alTail(e)
-			if alEqual(hn, "quote") {
+			if alEq(hd, alSym("quote")) {
 				return xaFevCo(alHead(args), fnMap, f1, mem, depth, kstk)
-			} else if alEqual(hn, "if") {
+			} else if alEq(hd, alSym("lambda")) {
+				m1 := alWrap((mem - 64))
+				if (m1 <= 0) {
+					return nil
+				} else {
+					return xaFevCo([]any{alSym("__fev_clo"), alHead(args), nth(1, args), env}, fnMap, f1, m1, depth, kstk)
+				}
+			} else if alEq(hd, alSym("if")) {
 				return xaFevEval(
 					alHead(args),
 					env,
@@ -2756,19 +3109,19 @@ func xaFevEval(e any, env any, fnMap any, fuel any, mem any, depth any, kstk any
 						env,
 					}, kstk),
 				)
-			} else if alEqual(hn, "cond") {
+			} else if alEq(hd, alSym("cond")) {
 				if (args == nil) {
 					return xaFevCo(nil, fnMap, f1, mem, depth, kstk)
 				} else {
 					ct := alHead(alHead(args))
 					cb := alTail(alHead(args))
-					if (symbolp(ct) && alEqual(stringDowncase(alStr(ct)), "else") && (!(alHas(env, "else")))) {
+					if (alEq(ct, alSym("else")) && (xaFevEnvFind(alSym("else"), env) == nil)) {
 						return xaFevEvalSeq(cb, env, fnMap, f1, mem, depth, kstk)
 					} else {
 						return xaFevEval(ct, env, fnMap, f1, mem, depth, alCons([]any{1, cb, alTail(args), env}, kstk))
 					}
 				}
-			} else if alEqual(hn, "and") {
+			} else if alEq(hd, alSym("and")) {
 				if (args == nil) {
 					return xaFevCo(true, fnMap, f1, mem, depth, kstk)
 				} else if (alTail(args) == nil) {
@@ -2776,7 +3129,7 @@ func xaFevEval(e any, env any, fnMap any, fuel any, mem any, depth any, kstk any
 				} else {
 					return xaFevEval(alHead(args), env, fnMap, f1, mem, depth, alCons([]any{2, alTail(args), env}, kstk))
 				}
-			} else if alEqual(hn, "or") {
+			} else if alEq(hd, alSym("or")) {
 				if (args == nil) {
 					return xaFevCo(nil, fnMap, f1, mem, depth, kstk)
 				} else if (alTail(args) == nil) {
@@ -2784,9 +3137,9 @@ func xaFevEval(e any, env any, fnMap any, fuel any, mem any, depth any, kstk any
 				} else {
 					return xaFevEval(alHead(args), env, fnMap, f1, mem, depth, alCons([]any{3, alTail(args), env}, kstk))
 				}
-			} else if alEqual(hn, "progn") {
+			} else if alEq(hd, alSym("progn")) {
 				return xaFevEvalSeq(args, env, fnMap, f1, mem, depth, kstk)
-			} else if (alEqual(hn, "let") || alEqual(hn, "let*")) {
+			} else if (alEq(hd, alSym("let")) || alEq(hd, alSym("let*"))) {
 				bs := alHead(args)
 				body := alTail(args)
 				if (bs == nil) {
@@ -2799,22 +3152,13 @@ func xaFevEval(e any, env any, fnMap any, fuel any, mem any, depth any, kstk any
 						f1,
 						alWrap((mem - 64)),
 						depth,
-						alCons([]any{
-							5,
-							stringDowncase(alStr(alHead(alHead(bs)))),
-							nil,
-							alTail(bs),
-							body,
-							env,
-							env,
-							alEqual(hn, "let*"),
-						}, kstk),
+						alCons([]any{5, alHead(alHead(bs)), nil, alTail(bs), body, env, env, alEq(hd, alSym("let*"))}, kstk),
 					)
 				}
-			} else if alEqual(hn, "case") {
+			} else if alEq(hd, alSym("case")) {
 				return xaFevEval(alHead(args), env, fnMap, f1, mem, depth, alCons([]any{6, alTail(args), env}, kstk))
 			} else if (args == nil) {
-				return xaFevApplyCall(hn, nil, fnMap, f1, mem, depth, kstk)
+				return xaFevApplyCall(hd, nil, env, fnMap, f1, mem, depth, kstk)
 			} else {
 				return xaFevEval(
 					alHead(args),
@@ -2823,43 +3167,77 @@ func xaFevEval(e any, env any, fnMap any, fuel any, mem any, depth any, kstk any
 					f1,
 					mem,
 					depth,
-					alCons([]any{7, hn, nil, alTail(args), env}, kstk),
+					alCons([]any{7, hd, nil, alTail(args), env}, kstk),
 				)
 			}
 		}
 	}
 }
 
-// Bind parallel `let` results `(name . val)` onto `env`.
+// Bind parallel `let` results `(name . val)` onto alist `env`.
 // local
 func xaFevBindPairs(ps any, env any) any {
 	if (ps == nil) {
 		return env
 	} else {
-		return xaFevBindPairs(alTail(ps), alPut(env, alHead(alHead(ps)), alTail(alHead(ps))))
+		return xaFevBindPairs(alTail(ps), alCons(alHead(ps), env))
 	}
 }
 
-// Apply evaluated call `(hn . vals)` to a pure builtin or helper in `fn-map` with tail-call frame reuse.
+// Bind unannotated lambda parameter list `pnames` to `vals` on captured alist `env`, returning `'bad` on arity mismatch.
 // local
-func xaFevApplyCall(hn any, vals any, fnMap any, fuel any, mem any, depth any, kstk any) any {
-	if alHas(fnMap, hn) {
-		hf := alGet(fnMap, hn)
-		br := xaFevBindHargs(nth(0, hf), nth(1, hf), vals, map[any]any{}, fuel)
+func xaFevBindCargs(pnames any, vals any, env any) any {
+	if ((pnames == nil) && (vals == nil)) {
+		return env
+	} else if ((pnames == nil) || (vals == nil)) {
+		return alSym("bad")
+	} else {
+		return xaFevBindCargs(alTail(pnames), alTail(vals), alCons(alCons(alHead(pnames), alHead(vals)), env))
+	}
+}
+
+// Apply evaluated call `(hd . vals)` to a lexical closure, helper in `fn-map`, or pure builtin with tail-call frame reuse.
+// local
+func xaFevApplyCall(hd any, vals any, env any, fnMap any, fuel any, mem any, depth any, kstk any) any {
+	ehit := xaFevEnvFind(hd, env)
+	if (!(ehit == nil)) {
+		clo := alTail(ehit)
+		if (!alTruthy(xaFevCloP(clo))) {
+			return nil
+		} else {
+			nenv := xaFevBindCargs(alVecRef(clo, 1), vals, alVecRef(clo, 3))
+			if alEq(nenv, alSym("bad")) {
+				return nil
+			} else if ((kstk == nil) || (alHead(alHead(kstk)) == 8)) {
+				return xaFevEval(alVecRef(clo, 2), nenv, fnMap, fuel, mem, depth, kstk)
+			} else if ((depth >= 256) || (mem <= 64)) {
+				return nil
+			} else {
+				return xaFevEval(
+					alVecRef(clo, 2),
+					nenv,
+					fnMap,
+					fuel,
+					alWrap((mem - 64)),
+					alWrap((depth + 1)),
+					alCons([]any{8, nil, depth}, kstk),
+				)
+			}
+		}
+	} else if alHas(fnMap, hd) {
+		hf := alGet(fnMap, hd)
+		br := xaFevBindHargs(nth(0, hf), nth(1, hf), vals, nil, fuel)
 		if (br == nil) {
 			return nil
 		} else {
 			nenv := alHead(br)
 			f1 := alTail(br)
-			m1 := alWrap((mem - 64))
 			rty := nth(2, hf)
 			tailOk := ((rty == nil) ||
 				(pairp(kstk) && (alHead(alHead(kstk)) == 8) && alEqual(nth(1, alHead(kstk)), rty)))
-			if (m1 <= 0) {
-				return nil
-			} else if (alTruthy(tailOk) && ((kstk == nil) || (alHead(alHead(kstk)) == 8))) {
-				return xaFevEval(nth(3, hf), nenv, fnMap, f1, m1, depth, kstk)
-			} else if (depth >= 64) {
+			if (alTruthy(tailOk) && ((kstk == nil) || (alHead(alHead(kstk)) == 8))) {
+				return xaFevEval(nth(3, hf), nenv, fnMap, f1, mem, depth, kstk)
+			} else if ((depth >= 256) || (mem <= 64)) {
 				return nil
 			} else {
 				return xaFevEval(
@@ -2867,14 +3245,14 @@ func xaFevApplyCall(hn any, vals any, fnMap any, fuel any, mem any, depth any, k
 					nenv,
 					fnMap,
 					f1,
-					m1,
+					alWrap((mem - 64)),
 					alWrap((depth + 1)),
 					alCons([]any{8, rty, depth}, kstk),
 				)
 			}
 		}
 	} else {
-		r := xaFevApplyBi(hn, vals, fuel, mem)
+		r := xaFevApplyBiSym(hd, vals, fuel, mem)
 		if (r == nil) {
 			return nil
 		} else {
@@ -2917,7 +3295,7 @@ func xaFevCo(val any, fnMap any, fuel any, mem any, depth any, kstk any) any {
 				} else {
 					ct := alHead(alHead(rc))
 					cb := alTail(alHead(rc))
-					if (symbolp(ct) && alEqual(stringDowncase(alStr(ct)), "else") && (!(alHas(nth(3, fr), "else")))) {
+					if (alEq(ct, alSym("else")) && (xaFevEnvFind(alSym("else"), nth(3, fr)) == nil)) {
 						return xaFevEvalSeq(cb, nth(3, fr), fnMap, fuel, mem, depth, rem)
 					} else {
 						return xaFevEval(
@@ -2975,7 +3353,7 @@ func xaFevCo(val any, fnMap any, fuel any, mem any, depth any, kstk any) any {
 		} else if (k == 5) {
 			isSt := nth(7, fr)
 			td := nth(3, fr)
-			nenv := func() any { if alTruthy(isSt) { return alPut(nth(6, fr), nth(1, fr), val) }; return nth(6, fr) }()
+			nenv := func() any { if alTruthy(isSt) { return alCons(alCons(nth(1, fr), val), nth(6, fr)) }; return nth(6, fr) }()
 			nd := func() any { if alTruthy(isSt) { return nil }; return alCons(alCons(nth(1, fr), val), nth(2, fr)) }()
 			if (td == nil) {
 				return xaFevEvalSeq(
@@ -2996,7 +3374,7 @@ func xaFevCo(val any, fnMap any, fuel any, mem any, depth any, kstk any) any {
 					fuel,
 					mem,
 					depth,
-					alCons([]any{5, stringDowncase(alStr(alHead(b))), nd, alTail(td), nth(4, fr), nth(5, fr), nenv, isSt}, rem),
+					alCons([]any{5, alHead(b), nd, alTail(td), nth(4, fr), nth(5, fr), nenv, isSt}, rem),
 				)
 			}
 		} else if (k == 6) {
@@ -3005,7 +3383,7 @@ func xaFevCo(val any, fnMap any, fuel any, mem any, depth any, kstk any) any {
 			nd := alCons(val, nth(2, fr))
 			td := nth(3, fr)
 			if (td == nil) {
-				return xaFevApplyCall(nth(1, fr), reverse(nd), fnMap, fuel, mem, depth, rem)
+				return xaFevApplyCall(nth(1, fr), reverse(nd), nth(4, fr), fnMap, fuel, mem, depth, rem)
 			} else {
 				return xaFevEval(
 					alHead(td),
@@ -3037,11 +3415,16 @@ func xaFevCallMacro(mname any, args any, mid any, fenv any, fuel any, mem any) a
 	if (mspec == nil) {
 		return nil
 	} else {
-		menv := xaFevBindMargs(nth(0, mspec), nth(1, mspec), args, alPut(map[any]any{}, "__xam_mid", mid))
-		if (menv == nil) {
+		menv := xaFevBindMargs(nth(0, mspec), nth(1, mspec), args, []any{alCons(alSym("__xam_mid"), mid)})
+		if alEq(menv, alSym("bad")) {
 			return nil
 		} else {
-			return xaFevEval(nth(3, mspec), menv, fnMap, fuel, mem, 0, nil)
+			r := xaFevEval(nth(3, mspec), menv, fnMap, fuel, mem, 0, nil)
+			if ((r == nil) || alTruthy(xaFevHasCloP([]any{nth(1, r)}))) {
+				return nil
+			} else {
+				return r
+			}
 		}
 	}
 }
