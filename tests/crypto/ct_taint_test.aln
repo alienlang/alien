@@ -194,7 +194,7 @@
        "(def- leak-tls13-seal-seq ((h i64) (q i64)) -> str (secret-slot-tls13-seal 1 h q 23 \"pt\"))\n"
        "(def- leak-tls13-seal-ict ((h i64) (c i64)) -> str (secret-slot-tls13-seal 1 h 0 c \"pt\"))\n"
        "(def- leak-tls13-seal-out ((h i64) (m str)) -> i64 (if (fx= (byte (secret-slot-tls13-seal 1 h 0 23 m) 5) 0) 1 2))\n"
-       "(def- leak-tls13-open-out ((h i64) (r str)) -> i64 (let ((p (secret-slot-tls13-open 1 h 0 r))) (if (and (stringp p) (fx= (byte p 0) 0)) 1 2)))\n"
+       "(def- leak-tls13-open-out ((h i64) (r str)) -> i64 (let ((p (secret-slot-tls13-open 1 h 0 r))) (if (and (pairp p) (fx= (byte (cdr p) 0) 0)) 1 2)))\n"
        "(def call-neg-dyn ((n i64) (av i32-vec)) !io\n"
        "  (progn (print (leak-branch n 4)) (print (leak-table \"abcdefgh\" n)) (print (leak-div n))\n"
        "         (print (leak-shift n)) (print (leak-len n)) (print (leak-alias n \"abcdefgh\"))\n"

@@ -165,16 +165,19 @@
 (def xa-air-opt-kb-k (c) (list 'k 0 c c c))
 
 ;; Normalized abstract value: a non-negative mask bounds the range to [0, m], a bounded non-negative range narrows
-;; the mask, a one-point range or zero mask becomes a constant, a trivial value becomes nil (unknown), and an empty
-;; range, which only code no execution reaches can produce, gives up to nil.
+;; the mask, low-zero mask bits align non-negative bounds to multiples of `2^k`, a one-point range or zero mask becomes
+;; a constant, a trivial value becomes nil (unknown), and an empty range gives up to nil.
 (def xa-air-opt-kb-mk (src (s i64) m lo hi)
   (cond
     ((eq src 'k) (xa-air-opt-kb-k m))
     ((= m 0) (xa-air-opt-kb-k 0))
     (t
      (let* ((pos (>= m 0))
-            (lo1 (if (and pos (or (null lo) (< lo 0))) 0 lo))
-            (hi1 (if (and pos (or (null hi) (> hi m))) m hi))
+            (step (if (= (mod m 2) 0) (xa-air-opt-kb-low-step m 1) 1))
+            (lo0 (if (and pos (or (null lo) (< lo 0))) 0 lo))
+            (hi0 (if (and pos (or (null hi) (> hi m))) m hi))
+            (lo1 (if (fx> step 1) (xa-air-opt-kb-align-lo lo0 step) lo0))
+            (hi1 (if (fx> step 1) (xa-air-opt-kb-align-hi hi0 step) hi0))
             (both (and (not (null lo1)) (not (null hi1)))))
        (cond
          ((and both (> lo1 hi1)) nil)

@@ -392,7 +392,7 @@
                     (client-scid (sub cid-seed 8 16))
                     (tls-pol (qv1/make-quictlspolicy sni pins kex-policy))
                     (cr0 (qv1/make-quiccryptoctx 1 1 (qv1/QUIC-SUITE-GCM128)
-                                                 (qa/QUIC-AEAD-LIMIT-GCM) 0 0 0 0 nil nil 1))
+                                                 (qa/QUIC-AEAD-LIMIT-GCM) 0 0 0 0 nil nil 1 ""))
                     (eff-to (if (fx> timeout-ms 0) timeout-ms 5000)))
                (match (qv1/os-net-quic-conn-new peer-ip port sni orig-dcid client-scid 4 cr0)
                  ((res/Err e) (res/Err e))
