@@ -30103,7 +30103,7 @@ static void rt_vit_gemm_sweep(RtState *st, VtGemmEntry *e, CUdeviceptr a, CUdevi
                               CUdeviceptr ws, CUevent ev0, CUevent ev1, float *best) {
     struct RtCublasLt *lt = st->cublaslt;
     const char *env = getenv("ALIEN_ML_VIT_GEMM_SWEEP");
-    if (e->dt != DT_F32 || (env && env[0] == '0') || !lt->algo_check || !lt->algo_cfg_set) return;
+    if (e->dt != DT_F32 || (env && env[0] == '0') || !lt->lib || !lt->algo_check || !lt->algo_cfg_set) return;
     VtLtAlgoIdsFn get_ids = (VtLtAlgoIdsFn)dlsym(lt->lib, "cublasLtMatmulAlgoGetIds");
     VtLtAlgoInitFn init = (VtLtAlgoInitFn)dlsym(lt->lib, "cublasLtMatmulAlgoInit");
     VtLtAlgoCapFn cap = (VtLtAlgoCapFn)dlsym(lt->lib, "cublasLtMatmulAlgoCapGetAttribute");
@@ -30111,12 +30111,14 @@ static void rt_vit_gemm_sweep(RtState *st, VtGemmEntry *e, CUdeviceptr a, CUdevi
     const char *benv = getenv("ALIEN_ML_VIT_GEMM_SWEEP_MS");
     long budget_ms = benv && benv[0] ? strtol(benv, NULL, 10) : VT_GEMM_SWEEP_MS_DEFAULT;
     if (budget_ms <= 0) budget_ms = VT_GEMM_SWEEP_MS_DEFAULT;
+    if (budget_ms > 3600000L) budget_ms = 3600000L;
     const int64_t deadline = rt_vit_now_ns() + (int64_t)budget_ms * 1000000LL;
     enum { COMPUTE_32F = 68, R_32F = 0, CAP_SPLITK = 0, CAP_RED = 1, CAP_SWZ = 2, CAP_TILES = 6, CAP_STAGES = 13,
            CFG_TILE = 1, CFG_SPLITK = 2, CFG_RED = 3, CFG_SWZ = 4, CFG_STAGES = 6 };
     int ids[128], nids = 0;
     if (get_ids(lt->handle, COMPUTE_32F, R_32F, R_32F, R_32F, R_32F, R_32F, 128, ids, &nids) != CUBLAS_STATUS_SUCCESS)
         return;
+    if (nids > 128) nids = 128;
     RtLtAlgo keep[VT_GEMM_SWEEP_KEEP];
     size_t keep_ws[VT_GEMM_SWEEP_KEEP];
     float keep_ms[VT_GEMM_SWEEP_KEEP];
@@ -30134,6 +30136,8 @@ static void rt_vit_gemm_sweep(RtState *st, VtGemmEntry *e, CUdeviceptr a, CUdevi
         int ntile = 0, nst = 0;
         if (cap(&base, CAP_TILES, tiles, sizeof(tiles), &sz) == CUBLAS_STATUS_SUCCESS) ntile = (int)(sz / sizeof(int));
         if (cap(&base, CAP_STAGES, stages, sizeof(stages), &sz) == CUBLAS_STATUS_SUCCESS) nst = (int)(sz / sizeof(int));
+        if (ntile > 64) ntile = 64;
+        if (nst > 64) nst = 64;
         if (ntile <= 0) { tiles[0] = 0; ntile = 1; }
         if (nst <= 0) { stages[0] = 0; nst = 1; }
         (void)cap(&base, CAP_SPLITK, &splitk, sizeof(splitk), &sz);
@@ -30159,7 +30163,7 @@ static void rt_vit_gemm_sweep(RtState *st, VtGemmEntry *e, CUdeviceptr a, CUdevi
                             memset(&chk, 0, sizeof(chk));
                             if (lt->algo_check(lt->handle, e->op, e->first, e->second, e->out, e->out, &cfg, &chk) !=
                                     CUBLAS_STATUS_SUCCESS ||
-                                (int64_t)chk.workspace_size > e->ws)
+                                chk.state != CUBLAS_STATUS_SUCCESS || (int64_t)chk.workspace_size > e->ws)
                                 continue;
                             stop = ++tried >= VT_GEMM_SWEEP_MAX || rt_vit_now_ns() > deadline;
                             float ms = rt_vit_gemm_time(st, e, &cfg, chk.workspace_size, a, b, d, ws, ev0, ev1, 3,
