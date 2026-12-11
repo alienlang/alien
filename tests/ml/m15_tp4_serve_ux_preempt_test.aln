@@ -1,0 +1,641 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_tp4_serve_ux_preempt_test.aln -- Serving UX, OpenAI stop / max_completion_tokens / multi-part chat,
+;;; and KV-exhaustion LIFO preemption tests for tools/scripts/alien-ml-serve.aln and ml.tp4_oai_server.
+;;;
+;;; CPU sections (every host):
+;;;   1. alien-ml-serve.aln --plan-only / --json over sparse mock model dirs (70B AWQ, 235B GPTQ MoE, 8B BF16, Gemma4 NVFP4,
+;;;      GPT-OSS MXFP4, GGUF) plus fail-closed exit 1 on malformed / missing configs and bad arguments.
+;;;   2. Host-side stop strings: tp4-stop-feed units and end-to-end scheduler + tp4-dispatch-emits runs with a byte-level
+;;;      tokenizer (single-token stop, stop split across token chunks, earliest of several stops, UTF-8 safe hold-back,
+;;;      finish_reason "stop", no text after the stop, KV blocks released).
+;;;   3. max_completion_tokens precedence / validation and multi-part chat content (valid, malformed, chat rendering).
+;;;   4. Tight-KV preemption soak (nblocks 12, max-seqs 8, max-ctx 128): preemption fires, no deadlock, every request
+;;;      completes with tokens identical to an unconstrained reference run, exact KV partition and GPU block-table
+;;;      mirror every step, 0 leaks at drain; a shared-prefix (radix cache) variant; and a single over-capacity request
+;;;      finishing with "length".
+;;; Live section (4 GPUs + checkpoints; else [SKIP-SUITE]): alien-ml-serve --plan-only on the real 70B / 235B checkpoints and
+;;; a live 70B HTTP server launched by alien-ml-serve on GPUs 0..3 exercising stop strings and max_completion_tokens.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import testkit :as tk)
+(import ml.llama3_tokenizer :as l3t)
+(import ml.tp4_oai_server :as srv)
+
+;; Asserts ok or aborts with label.
+(def- check! ((lbl str) (ok bool)) -> bool
+  (if ok t (error (cat "m15_tp4_serve_ux_preempt_test FAILED: " lbl))))
+
+;; Integers [start, start + n).
+(def- iota ((start i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) (reverse acc) (iota (fx+ start 1) (fx- n 1) (cons start acc))))
+
+;; ---------------------------------------------------------------------------
+;; 1. alien-ml-serve.aln --plan-only over mock model directories
+;; ---------------------------------------------------------------------------
+
+;; Writes a sparse file of exactly n bytes (one byte at offset n - 1).
+(def- sparse-file! ((path str) (n i64)) -> bool (!fs)
+  (let ((fd (fd-open path 77 420)))
+    (check! (cat "create " path) (fx>= fd 0))
+    (fd-pwrite fd "x" (fx- n 1))
+    (fd-close fd)
+    t))
+
+;; Writes k sparse shards model-0000i-of-0000k.safetensors of n bytes each into dir.
+(def- shards! ((dir str) (k i64) (n i64) (i i64)) -> bool (!fs)
+  (if (fx> i k) t
+    (progn
+      (sparse-file! (cat dir "/model-" (s/pad-left (str i) 5 "0") "-of-" (s/pad-left (str k) 5 "0") ".safetensors") n)
+      (shards! dir k n (fx+ i 1)))))
+
+;; Creates mock model dir root/name with config.json text cfg, optional hf_quant_config.json, and k shards of n bytes.
+(def- mock-dir! ((root str) (name str) (cfg str) (hfq str) (k i64) (n i64)) -> str (!fs)
+  (let ((d (cat root "/" name)))
+    (sh/mkdir-p d)
+    (write-file (cat d "/config.json") cfg)
+    (if (fx> (len hfq) 0) (write-file (cat d "/hf_quant_config.json") hfq) nil)
+    (if (fx> k 0) (shards! d k n 1) t)
+    d))
+
+;; Runs alien-ml-serve.aln with args, returning (exit-code stdout stderr).
+(def- serve-run ((args (list str))) -> any (!exec)
+  (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "tools/scripts/alien-ml-serve.aln") args) ""))
+
+;; Runs alien-ml-serve --plan-only --json on dir at vram and returns the decoded plan map (checks exit 0).
+(def- plan-json ((dir str) (vram str)) -> any (!exec)
+  (let* ((r (serve-run (list "--model" dir "--vram-gb" vram "--plan-only" "--json")))
+         (dec (sj/decode (s/trim (at r 1)))))
+    (check! (cat "plan exit 0 for " dir " (stderr: " (at r 2) ")") (fx= (at r 0) 0))
+    (check! (cat "plan JSON decodes for " dir) (and (eq (car dec) 'ok) (mapp (cdr dec))))
+    (cdr dec)))
+
+;; True when plan pm reports engine, arch, quant, shard count and tp.
+(def- plan-is-p ((pm any) (engine str) (arch str) (quant str) (shards i64) (tp i64)) -> bool
+  (and (equal (get pm "engine") engine) (equal (get pm "arch") arch) (equal (get pm "quant") quant)
+       (fx= (get pm "shards") shards) (fx= (get pm "tp") tp)))
+
+;; True when the plan's env list holds ALIEN_ML_SHM=0 and its launch line carries it.
+(def- plan-shm0-p ((pm any)) -> bool
+  (let ((env (get pm "env")))
+    (and (vecp env) (fx>= (len env) 1) (equal (at env 0) "ALIEN_ML_SHM=0") (s/contains (get pm "launch") "ALIEN_ML_SHM=0"))))
+
+;; Llama-3-70B shaped config members.
+(def- llama70b () -> str
+  (cat "\"hidden_size\":8192,\"num_hidden_layers\":80,\"vocab_size\":128256,\"num_attention_heads\":64,"
+       "\"num_key_value_heads\":8,\"intermediate_size\":28672"))
+
+;; Builds every mock dir under root and checks each --plan-only --json plan.
+(def- test-plans-ok ((root str)) -> bool (!io !fs !exec)
+  (let* ((awq (mock-dir! root "l70awq" (cat "{\"model_type\":\"llama\",\"quantization_config\":{\"quant_method\":\"awq\",\"bits\":4},"
+                                            (llama70b) "}") "" 9 4422000000))
+         (q3 (mock-dir! root "q235" (cat "{\"architectures\":[\"Qwen3MoeForCausalLM\"],\"num_attention_heads\":64,"
+                                         "\"num_key_value_heads\":4,\"quantization_config\":{\"quant_method\":\"gptq\",\"bits\":4}}")
+                        "" 25 5000000000))
+         (bf (mock-dir! root "l8bf16" (cat "{\"model_type\":\"llama\",\"torch_dtype\":\"bfloat16\",\"hidden_size\":4096,"
+                                           "\"num_hidden_layers\":32,\"vocab_size\":128256,\"num_attention_heads\":32,"
+                                           "\"num_key_value_heads\":8,\"intermediate_size\":14336}") "" 4 4000000000))
+         (nv (mock-dir! root "g4nvfp4" "{\"model_type\":\"gemma4\",\"num_attention_heads\":32}"
+                        "{\"quantization\":{\"quant_algo\":\"NVFP4\"}}" 4 4000000000))
+         (mx (mock-dir! root "gptoss" "{\"model_type\":\"gpt_oss\",\"num_attention_heads\":64,\"quantization_config\":{\"quant_method\":\"mxfp4\"}}"
+                        "" 15 4350000000))
+         (gg (mock-dir! root "gguf" "{\"model_type\":\"llama\"}" "" 0 0))
+         (_g (sparse-file! (cat gg "/Llama-3-8B-Q4_0.gguf") 4661000000))
+         (p-awq24 (plan-json awq "24")) (p-awq80 (plan-json awq "80")) (p-q3 (plan-json q3 "80")))
+    (check! "70B AWQ @24 GiB -> tp4-awq tp 4" (plan-is-p p-awq24 "tp4-awq" "llama" "awq-int4" 9 4))
+    (check! "70B AWQ tp4 plan carries ALIEN_ML_SHM=0" (plan-shm0-p p-awq24))
+    (check! "70B AWQ tp4 plan is live-launchable with awq backend"
+            (and (sj/json-true-p (get p-awq24 "live_launch")) (equal (get p-awq24 "backend") "awq")))
+    (check! "70B AWQ @80 GiB -> awq-gptq-serve tp 1 (plan only)"
+            (and (plan-is-p p-awq80 "awq-gptq-serve" "llama" "awq-int4" 9 1) (sj/json-false-p (get p-awq80 "live_launch"))))
+    (check! "235B GPTQ MoE -> tp4-qwen3 tp 4" (plan-is-p p-q3 "tp4-qwen3" "qwen3_moe" "gptq-int4" 25 4))
+    (check! "235B plan: qwen3-moe backend, fcfs / mix 192, ALIEN_ML_SHM=0"
+            (and (equal (get p-q3 "backend") "qwen3-moe") (equal (get p-q3 "pf_mode") "fcfs")
+                 (fx= (get p-q3 "mix_budget") 192) (plan-shm0-p p-q3)))
+    (check! "8B BF16 -> llama3-serve" (plan-is-p (plan-json bf "80") "llama3-serve" "llama" "bf16" 4 1))
+    (check! "Gemma4 NVFP4 -> gemma4-nvfp4" (plan-is-p (plan-json nv "80") "gemma4-nvfp4" "gemma4" "nvfp4" 4 1))
+    (check! "GPT-OSS MXFP4 -> gpt-oss-mxfp4" (plan-is-p (plan-json mx "80") "gpt-oss-mxfp4" "gpt_oss" "mxfp4" 15 1))
+    (check! "GGUF -> gguf-cpu" (plan-is-p (plan-json gg "16") "gguf-cpu" "llama" "gguf" 1 1))
+    (check! "70B weight bytes exact" (fx= (get p-awq24 "weight_bytes") 39798000000))
+    t))
+
+;; Exit code of alien-ml-serve.aln run with cwd /tmp (outside the repo root) using absolute paths.
+(def- outside-root-rc ((args (list str))) -> i64 (!exec !fs-ro)
+  (let ((root (s/trim (at (sh/exec-cmd (list "/bin/pwd") "") 1))))
+    (at (sh/exec-in-dir "/tmp" nil (append (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                                                 (cat root "/tools/scripts/alien-ml-serve.aln")) args) "") 0)))
+
+;; Copies the 70B AWQ mock into a dir whose name needs shell quoting ("q dir'x").
+(def- mock-quote-dir! ((root str) (src str)) -> str (!fs !exec)
+  (let ((d (cat root "/q dir'x")))
+    (sh/exec-cmd (list "/bin/cp" "-r" src d) "")
+    d))
+
+;; Exit code of alien-ml-serve.aln with args.
+(def- rc ((args (list str))) -> i64 (!exec) (at (serve-run args) 0))
+
+;; Checks fail-closed exit 1 paths and the human-readable plan / --help.
+(def- test-plans-fail ((root str)) -> bool (!io !fs !exec)
+  (let* ((bad (mock-dir! root "badjson" "{\"model_type\":" "" 1 1000))
+         (nocfg (cat root "/nocfg"))
+         (_m (sh/mkdir-p nocfg))
+         (unk (mock-dir! root "unknown" "{\"model_type\":\"mamba\"}" "" 1 1000))
+         (awq (cat root "/l70awq"))
+         (txt (serve-run (list "--model" awq "--vram-gb" "24" "--plan-only"))))
+    (check! "text plan exits 0 with ALIEN_SERVE_PLAN header and launch line"
+            (and (fx= (at txt 0) 0) (s/contains (at txt 1) "ALIEN_SERVE_PLAN") (s/contains (at txt 1) "launch:")))
+    (check! "--help exits 0 and prints usage" (let ((h (serve-run (list "--help")))) (and (fx= (at h 0) 0) (s/contains (at h 1) "usage:"))))
+    (check! "malformed config.json exits 1" (fx= (rc (list "--model" bad "--plan-only")) 1))
+    (check! "missing config.json exits 1" (fx= (rc (list "--model" nocfg "--plan-only")) 1))
+    (check! "unsupported architecture exits 1" (fx= (rc (list "--model" unk "--plan-only")) 1))
+    (check! "nonexistent dir exits 1" (fx= (rc (list "--model" (cat root "/nope") "--plan-only")) 1))
+    (check! "missing --model exits 1" (fx= (rc (list "--plan-only")) 1))
+    (check! "unknown flag exits 1" (fx= (rc (list "--model" awq "--bogus")) 1))
+    (check! "--model without value exits 1" (fx= (rc (list "--model")) 1))
+    (check! "--vram-gb 0 exits 1" (fx= (rc (list "--model" awq "--vram-gb" "0" "--plan-only")) 1))
+    (check! "--vram-gb abc exits 1" (fx= (rc (list "--model" awq "--vram-gb" "abc" "--plan-only")) 1))
+    (check! "--port 70000 exits 1" (fx= (rc (list "--model" awq "--port" "70000" "--plan-only")) 1))
+    (check! "--tmax 100 (not a bucket) exits 1" (fx= (rc (list "--model" awq "--tmax" "100" "--plan-only")) 1))
+    (check! "duplicate --model exits 1" (fx= (rc (list "--model" awq "--model" awq "--plan-only")) 1))
+    (check! "live launch of a plan-only engine exits 1" (fx= (rc (list "--model" (cat root "/l8bf16"))) 1))
+    (check! "flag-shaped value for --model exits 1" (fx= (rc (list "--model" "--plan-only")) 1))
+    (check! "--port 0 exits 1" (fx= (rc (list "--model" awq "--port" "0" "--plan-only")) 1))
+    (check! "live tp4 launch outside the repo root exits 1" (fx= (outside-root-rc (list "--model" awq "--vram-gb" "24")) 1))
+    (let ((pb (plan-json (cat root "/l8bf16") "80")))
+      (check! "llama3-serve plan routes to the standalone build/alien-serve server"
+              (s/starts-with (get pb "launch") "make alien-serve && build/alien-serve --call main -- --ckpt-dir ")))
+    (check! "launch line shell-quotes unsafe paths"
+            (s/contains (get (plan-json (mock-quote-dir! root awq) "24") "launch") "--model '"))
+    t))
+
+;; Runs the alien-ml-serve plan tests in a temp root.
+(def- test-serve-cli () -> bool (!io !fs !exec)
+  (let ((root (cat "" (sh/mktemp-dir "w21-ux-serve"))))
+    (test-plans-ok root)
+    (test-plans-fail root)
+    (sh/rm-rf root)
+    (print "  [PASS] alien-ml-serve.aln --plan-only / --json over 6 mock model dirs + fail-closed / quoting / routing CLI checks")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 2. Host-side stop strings (tp4-stop-feed + scheduler + tp4-dispatch-emits)
+;; ---------------------------------------------------------------------------
+
+;; UTF-8 for U+00EF (i with diaeresis).
+(def- i-uml () -> str (cat (bytes-byte 195) (bytes-byte 175)))
+
+;; UTF-8 for U+00E9 (e with acute).
+(def- e-acute () -> str (cat (bytes-byte 195) (bytes-byte 169)))
+
+;; UTF-8 for U+20AC (euro sign).
+(def- euro () -> str (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+
+;; Unit-tests tp4-stop-feed hold-back, earliest match, UTF-8 boundaries and final flush.
+(def- test-stop-feed () -> bool !io
+  (let* ((a (srv/tp4-stop-feed "" "Hello wor" (list "world") nil))
+        (b (srv/tp4-stop-feed (nth 1 a) "ld!" (list "world") nil))
+        (c (srv/tp4-stop-feed "" "abcXYdefZ" (list "Z" "XY") nil))
+        (d (srv/tp4-stop-feed "" (cat "na" (i-uml) "ve") (list "abcd") nil))
+        (e (srv/tp4-stop-feed "ab" "c" (list "zzzz") t))
+        (f (srv/tp4-stop-feed "" "STOP" (list "STOP") nil)))
+    (check! "feed holds back longest-stop - 1 bytes" (and (equal (nth 0 a) "Hello") (equal (nth 1 a) " wor") (not (nth 2 a))))
+    (check! "feed catches a stop split across chunks" (and (equal (nth 0 b) " ") (nth 2 b)))
+    (check! "feed cuts at the earliest of several stops" (and (equal (nth 0 c) "abc") (nth 2 c)))
+    (check! "feed never splits a UTF-8 character" (and (equal (cat (nth 0 d) (nth 1 d)) (cat "na" (i-uml) "ve"))
+                                                       (not (fx= (fxand (byte (cat (nth 1 d) " ") 0) 192) 128))))
+    (check! "final feed flushes held text" (and (equal (nth 0 e) "abc") (equal (nth 1 e) "") (not (nth 2 e))))
+    (check! "stop at offset 0 emits nothing" (and (equal (nth 0 f) "") (nth 2 f)))
+    t))
+
+;; Byte tokens of text (synthetic tokenizer ids 0..255 are raw bytes).
+(def- byte-toks ((text str) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i (len text)) (reverse acc) (byte-toks text (fx+ i 1) (cons (byte text i) acc))))
+
+;; Runs one request (rid 1) whose model output is the byte stream of text through scheduler + dispatcher until its
+;; client finishes; returns (chunks done-msg final-sched).
+(def- run-stream ((text str) (stops (list str)) (max-new i64)) -> (list any) (!io !actors)
+  (let* ((tok (l3t/l3tok-make-synthetic 300))
+         (sc (srv/tp4-sched-submit (srv/tp4-sched-new 4 64 64 64 t (list 299)) 1 (list 10 11 12 13 14) max-new t))
+         (cl (map 'pid (self) 'tag 1 'ignore-eos t 'utf8 (l3t/l3tok-utf8-new) 'stops stops 'held ""))
+         (st (map 'tok tok 'sched sc 'clients (map 1 cl) 'pid-to-req (map))))
+    (stream-go st (byte-toks text 0 nil) nil nil 0)))
+
+;; Tail loop of run-stream (bounded at 512 steps).
+(def- stream-go ((st any) (outs (list i64)) (chunks (list str)) (done any) (n i64)) -> (list any) (!io !actors)
+  (if (or (not (null done)) (fx>= n 512) (srv/tp4-sched-idle-p (get st 'sched)))
+    (list (reverse chunks) done (get st 'sched))
+    (let* ((pl (srv/tp4-sched-plan (get st 'sched)))
+           (lr (nth 2 pl))
+           (o (if (null lr) nil (list (if (null outs) 65 (car outs)))))
+           (ar (srv/tp4-sched-apply-outs (nth 0 pl) lr o (nth 3 pl)))
+           (dr (srv/tp4-dispatch-emits (put st 'sched (car ar)) (cdr ar)))
+           (box (cdr dr)))
+      (stream-go (car dr) (if (and (not (null lr)) (not (null outs))) (cdr outs) outs)
+                 (box-chunks box chunks) (box-done box done) (fx+ n 1)))))
+
+;; Prepends chunk texts of outbox messages to acc (newest first).
+(def- box-chunks ((box (list any)) (acc (list str))) -> (list str)
+  (cond ((null box) acc)
+        ((eq (car (cdr (car box))) 'chunk) (box-chunks (cdr box) (cons (nth 2 (cdr (car box))) acc)))
+        (t (box-chunks (cdr box) acc))))
+
+;; The 'done message of an outbox, or prev.
+(def- box-done ((box (list any)) (prev any)) -> any
+  (cond ((null box) prev) ((eq (car (cdr (car box))) 'done) (cdr (car box))) (t (box-done (cdr box) prev))))
+
+;; True when no chunk starts with a UTF-8 continuation byte.
+(def- chunks-utf8-p ((cs (list str))) -> bool
+  (cond ((null cs) t)
+        ((and (fx> (len (car cs)) 0) (fx= (fxand (byte (car cs) 0) 192) 128)) nil)
+        (t (chunks-utf8-p (cdr cs)))))
+
+;; Checks one stop scenario: emitted text, finish reason, generated-token count bound, and 0 KV leaks.
+(def- stop-case! ((lbl str) (text str) (stops (list str)) (max-new i64) (want str) (reason str)) -> bool (!io !actors)
+  (let* ((r (run-stream text stops max-new)) (got (string-join (nth 0 r) "")) (dn (nth 1 r))
+         (lc (srv/tp4-sched-leak-check (nth 2 r))))
+    (check! (cat lbl ": emitted text == '" want "' (got '" got "')") (equal got want))
+    (check! (cat lbl ": finish_reason " reason) (and (not (null dn)) (equal (nth 2 dn) reason)))
+    (check! (cat lbl ": chunks never split UTF-8") (chunks-utf8-p (nth 0 r)))
+    (check! (cat lbl ": scheduler idle and 0 KV leaks after finish") (and (srv/tp4-sched-idle-p (nth 2 r)) (nth 0 lc)))
+    t))
+
+;; End-to-end stop-string scenarios over the scheduler and dispatcher.
+(def- test-stop-e2e () -> bool (!io !actors)
+  (stop-case! "single-token stop" "Hello.World" (list ".") 64 "Hello" "stop")
+  (stop-case! "multi-token stop split across chunks" "count 1 2 3 STOP 4 5" (list "STOP") 64 "count 1 2 3 " "stop")
+  (stop-case! "earliest of several stops" "alpha beta gamma delta" (list "delta" "beta" "gamma") 64 "alpha " "stop")
+  (stop-case! "UTF-8 multibyte stop" (cat "caf" (e-acute) " " (euro) " 12 " (euro)) (list (euro)) 64 (cat "caf" (e-acute) " ") "stop")
+  (stop-case! "stop never reached -> length" "abcdefgh" (list "zz") 8 "abcdefgh" "length")
+  (stop-case! "no stop strings (direct path) -> length" "abcdefgh" nil 8 "abcdefgh" "length")
+  (stop-case! "stop completed by the final token" "xyzEND" (list "END") 6 "xyz" "stop")
+  (print "  [PASS] host-side stop strings: feed units + 7 scheduler/dispatcher scenarios (no text after stop, 0 KV leaks)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 3. max_completion_tokens and multi-part chat content
+;; ---------------------------------------------------------------------------
+
+;; Completions body with prompt "hi" plus extra members.
+(def- cb ((extra str)) -> str (cat "{\"prompt\":\"hi\"" extra "}"))
+
+;; Chat body with messages JSON array text.
+(def- chat ((msgs str) (extra str)) -> str (cat "{\"messages\":" msgs extra "}"))
+
+;; Validator result kind for a completions body.
+(def- comp-kind ((body str)) -> sym (car (srv/tp4-validate-comp-req body 4096 "m")))
+
+;; Validator result kind for a chat body.
+(def- chat-kind ((body str)) -> sym (car (srv/tp4-validate-chat-req body 4096 "m")))
+
+;; Spec max-tokens of an accepted completions body.
+(def- comp-mt ((body str)) -> i64 (get (cdr (srv/tp4-validate-comp-req body 4096 "m")) 'max-tokens))
+
+;; Checks max_completion_tokens precedence and bounds.
+(def- test-mct () -> bool !io
+  (check! "mct 5 -> max-tokens 5" (fx= (comp-mt (cb ",\"max_completion_tokens\":5")) 5))
+  (check! "mct preferred over max_tokens" (fx= (comp-mt (cb ",\"max_completion_tokens\":5,\"max_tokens\":7")) 5))
+  (check! "mct null falls back to max_tokens" (fx= (comp-mt (cb ",\"max_completion_tokens\":null,\"max_tokens\":9")) 9))
+  (check! "mct 5 beside a null max_tokens is accepted" (fx= (comp-mt (cb ",\"max_completion_tokens\":5,\"max_tokens\":null")) 5))
+  (check! "default max-tokens 128" (fx= (comp-mt (cb "")) 128))
+  (check! "mct 4095 accepted" (eq (comp-kind (cb ",\"max_completion_tokens\":4095")) 'ok))
+  (check! "mct 0 rejected" (eq (comp-kind (cb ",\"max_completion_tokens\":0")) 'err))
+  (check! "mct 4096 rejected" (eq (comp-kind (cb ",\"max_completion_tokens\":4096")) 'err))
+  (check! "mct string rejected" (eq (comp-kind (cb ",\"max_completion_tokens\":\"5\"")) 'err))
+  (check! "mct float rejected" (eq (comp-kind (cb ",\"max_completion_tokens\":2.5")) 'err))
+  (check! "mct valid + invalid max_tokens rejected" (eq (comp-kind (cb ",\"max_completion_tokens\":5,\"max_tokens\":-1")) 'err))
+  (check! "mct error names the field"
+          (s/contains (cdr (srv/tp4-validate-comp-req (cb ",\"max_completion_tokens\":0") 4096 "m")) "max_completion_tokens"))
+  (check! "chat mct 3 -> max-tokens 3"
+          (fx= (get (cdr (srv/tp4-validate-chat-req (chat "[{\"role\":\"user\",\"content\":\"x\"}]" ",\"max_completion_tokens\":3") 4096 "m"))
+                    'max-tokens) 3))
+  (check! "chat mct 0 rejected" (eq (chat-kind (chat "[{\"role\":\"user\",\"content\":\"x\"}]" ",\"max_completion_tokens\":0")) 'err))
+  (check! "spec carries stop list" (equal (get (cdr (srv/tp4-validate-comp-req (cb ",\"stop\":[\"a\",\"b\"]") 4096 "m")) 'stop) (list "a" "b")))
+  (check! "spec stop string -> 1-list" (equal (get (cdr (srv/tp4-validate-comp-req (cb ",\"stop\":\"\\n\"") 4096 "m")) 'stop) (list "\n")))
+  (check! "spec without stop -> nil" (null (get (cdr (srv/tp4-validate-comp-req (cb "") 4096 "m")) 'stop)))
+  t)
+
+;; Content text of the first validated chat message of body.
+(def- first-content ((body str)) -> str
+  (get (car (get (cdr (srv/tp4-validate-chat-req body 4096 "m")) 'messages)) "content"))
+
+;; Checks multi-part chat content normalization, fail-closed parts and identical chat rendering.
+(def- test-multipart () -> bool !io
+  (let* ((parts "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"},{\"type\":\"text\",\"text\":\"world\"}]}]")
+         (plain "[{\"role\":\"user\",\"content\":\"hello\\nworld\"}]")
+         (tok (l3t/l3tok-make-synthetic 300))
+         (mp (get (cdr (srv/tp4-validate-chat-req (chat parts "") 4096 "m")) 'messages))
+         (ms (get (cdr (srv/tp4-validate-chat-req (chat plain "") 4096 "m")) 'messages)))
+    (check! "text parts joined with newline" (equal (first-content (chat parts "")) "hello\nworld"))
+    (check! "single text part" (equal (first-content (chat "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]" "")) "hi"))
+    (check! "mixed string and part messages accepted"
+            (eq (chat-kind (chat "[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"u\"}]}]" "")) 'ok))
+    (check! "parts render to the same chat tokens as the joined string"
+            (equal (l3t/l3tok-encode-chat tok mp) (l3t/l3tok-encode-chat tok ms)))
+    (check! "image_url part rejected"
+            (eq (chat-kind (chat "[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"x\"}}]}]" "")) 'err))
+    (check! "unsupported part error names the type"
+            (s/contains (cdr (srv/tp4-validate-chat-req (chat "[{\"role\":\"user\",\"content\":[{\"type\":\"input_audio\"}]}]" "") 4096 "m"))
+                        "input_audio"))
+    (check! "text part without text rejected" (eq (chat-kind (chat "[{\"role\":\"user\",\"content\":[{\"type\":\"text\"}]}]" "")) 'err))
+    (check! "text part with numeric text rejected"
+            (eq (chat-kind (chat "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":5}]}]" "")) 'err))
+    (check! "non-object part rejected" (eq (chat-kind (chat "[{\"role\":\"user\",\"content\":[\"hi\"]}]" "")) 'err))
+    (check! "empty part array rejected" (eq (chat-kind (chat "[{\"role\":\"user\",\"content\":[]}]" "")) 'err))
+    (check! "part without type rejected" (eq (chat-kind (chat "[{\"role\":\"user\",\"content\":[{\"text\":\"x\"}]}]" "")) 'err))
+    (check! "numeric content rejected" (eq (chat-kind (chat "[{\"role\":\"user\",\"content\":7}]" "")) 'err))
+    (check! "null content rejected" (eq (chat-kind (chat "[{\"role\":\"user\",\"content\":null}]" "")) 'err))
+    (print "  [PASS] max_completion_tokens precedence/bounds + multi-part chat content (valid, fail-closed, rendering)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 4. Tight-KV LIFO preemption soak
+;; ---------------------------------------------------------------------------
+
+;; Deterministic fake model: next token from the last input token and its position (never a stop id).
+(def- fake-next ((tok i64) (pos i64)) -> i64
+  (fx+ 1000 (fxmod (fx+ (fx* tok 31) (fx* pos 17)) 20000)))
+
+;; Fake outputs for every logit segment (in segment order, matching the plan's logit rids).
+(def- fake-outs ((segs (list any)) (acc (list i64))) -> (list i64)
+  (if (null segs) (reverse acc)
+    (let ((sg (car segs)))
+      (fake-outs (cdr segs)
+                 (if (nth 3 sg)
+                   (let ((n (length (nth 2 sg)))) (cons (fake-next (nth (fx- n 1) (nth 2 sg)) (fx+ (nth 1 sg) (fx- n 1))) acc))
+                   acc)))))
+
+;; Applies dirty (row . blocks) uploads onto the GPU block-table mirror.
+(def- mirror-apply ((mir any) (dirty (list any))) -> any
+  (if (null dirty) mir (mirror-apply (put mir (car (car dirty)) (cdr (car dirty))) (cdr dirty))))
+
+;; Every segment's row maps (in the uploaded mirror) to blocks covering its positions [pos, pos + n).
+(def- segs-covered-p ((mir any) (segs (list any))) -> bool
+  (if (null segs) t
+    (let* ((sg (car segs)) (bs (map-get-or mir (nth 0 sg) nil))
+           (last-pos (fx+ (nth 1 sg) (fx- (length (nth 2 sg)) 1))))
+      (and (not (null bs)) (fx< (fx/ last-pos 16) (length bs)) (segs-covered-p mir (cdr segs))))))
+
+;; Records each emission's token per rid and finish reasons; returns (toks-map . reasons-map).
+(def- record-emits ((ems (list any)) (tm any) (rm any)) -> (pair any any)
+  (if (null ems) (cons tm rm)
+    (let* ((em (car ems)) (rid (nth 0 em)) (tk (nth 1 em)))
+      (record-emits (cdr ems)
+                    (if (fx>= tk 0) (put tm rid (cons tk (map-get-or tm rid nil))) tm)
+                    (if (nth 2 em) (put rm rid (nth 3 em)) rm)))))
+
+;; Runs the 8-decoder workload to drain on nblocks, checking per-step invariants; returns
+;; (toks-map reasons-map preempts steps final-sched).
+(def- kv-run ((nblocks i64) (prompts (list any)) (max-new i64)) -> (list any)
+  (kv-go (kv-submit (srv/tp4-sched-new 8 nblocks 64 64 t (list 127999)) prompts 1 max-new) (map) (map) (map) 0))
+
+;; Submits prompts as rids 1..n.
+(def- kv-submit ((sc any) (ps (list any)) (rid i64) (mx i64)) -> any
+  (if (null ps) sc (kv-submit (srv/tp4-sched-submit sc rid (car ps) mx t) (cdr ps) (fx+ rid 1) mx)))
+
+;; Tail loop of kv-run (fails on deadlock: a non-idle step that plans nothing and retires nothing).
+(def- kv-go ((sc any) (mir any) (tm any) (rm any) (n i64)) -> (list any)
+  (cond
+    ((srv/tp4-sched-idle-p sc) (list tm rm (get sc 'preempts) n sc))
+    ((fx>= n 20000) (error "tight-KV soak did not drain"))
+    (t (let* ((pl (srv/tp4-sched-plan sc)) (segs (nth 1 pl))
+              (_d (check! (cat "no deadlock at step " (str n)) (or (not (null segs)) (not (null (nth 5 pl))))))
+              (mir1 (mirror-apply mir (nth 4 pl)))
+              (_c (check! "every segment's uploaded block table covers its positions" (segs-covered-p mir1 segs)))
+              (_r (check! "preemption keeps rows partitioned and waiting sequences block-free" (rows-ok-p (nth 0 pl))))
+              (_p (check! (cat "exact KV block partition at step " (str n)) (blocks-partition-p (nth 0 pl))))
+              (ar (srv/tp4-sched-apply-outs (nth 0 pl) (nth 2 pl) (fake-outs segs nil) (nth 3 pl)))
+              (r1 (record-emits (nth 5 pl) tm rm))
+              (r2 (record-emits (cdr ar) (car r1) (cdr r1))))
+         (kv-go (car ar) mir1 (car r2) (cdr r2) (fx+ n 1))))))
+
+;; Adds k to cnt[b] for every block b in bs.
+(def- mark-add ((bs (list i64)) (k i64) (cnt !i64-vec)) -> !i64-vec
+  (if (null bs) cnt
+    (let* ((b (car bs)) (old (at cnt b)))
+      (mark-add (cdr bs) k (i64-vec-set cnt b (fx+ old k))))))
+
+;; Adds 1000 for each radix node's physical block.
+(def- mark-nodes ((nodes any) (ks (list any)) (cnt !i64-vec)) -> !i64-vec
+  (if (null ks) cnt
+    (let* ((b (get (get nodes (car ks)) 'block)) (old (at cnt b)))
+      (mark-nodes nodes (cdr ks) (i64-vec-set cnt b (fx+ old 1000))))))
+
+;; Adds 1 for each private (non-radix-node) block of every live sequence.
+(def- mark-seqs ((seqs any) (ks (list any)) (cnt !i64-vec)) -> !i64-vec
+  (if (null ks) cnt
+    (mark-seqs seqs (cdr ks) (mark-priv (pv-list (get (get seqs (car ks)) 'blocks) (fx- (pvec-len (get (get seqs (car ks)) 'blocks)) 1) nil) cnt))))
+
+;; Adds 1 for each block of bs not already tagged as a radix node block (>= 1000).
+(def- mark-priv ((bs (list i64)) (cnt !i64-vec)) -> !i64-vec
+  (if (null bs) cnt
+    (let* ((b (car bs)) (old (at cnt b)))
+      (mark-priv (cdr bs) (if (fx>= old 1000) cnt (i64-vec-set cnt b (fx+ old 1)))))))
+
+;; Elements [0, i] of pvec pv as a list.
+(def- pv-list ((pv any) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (pv-list pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+;; Counts blocks whose tag is not exactly 1 (free xor one private owner) or 1000 (one radix node).
+(def- bad-blocks ((cnt i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((v (at cnt i))) (bad-blocks cnt (fx+ i 1) n (if (or (fx= v 1) (fx= v 1000)) acc (fx+ acc 1))))))
+
+;; Exact KV block partition: the free list, radix node blocks and live private blocks tile [0, nblocks) with no
+;; overlap, no double ownership and no leaked block, and nfree equals the free-list length.
+(def- blocks-partition-p ((sc any)) -> bool
+  (let* ((c (get sc 'cache)) (nb (get sc 'nblocks)) (nodes (get c 'nodes)) (seqs (get sc 'seqs))
+         ((c0 !i64-vec) (i64-vec-make nb 0))
+         ((c1 !i64-vec) (mark-add (get c 'free) 1 c0))
+         ((c2 !i64-vec) (mark-nodes nodes (map-keys nodes) c1))
+         ((c3 !i64-vec) (mark-seqs seqs (map-keys seqs) c2)))
+    (and (fx= (get c 'nfree) (length (get c 'free))) (fx= (bad-blocks c3 0 nb 0) 0))))
+
+;; Rows held by running sequences plus free rows tile [0, max-seqs); waiting sequences hold no row or block.
+(def- rows-ok-p ((sc any)) -> bool
+  (let* ((seqs (get sc 'seqs)) (held (held-rows seqs (get sc 'running) nil)))
+    (and (fx= (fx+ (length held) (length (get sc 'rows))) (get sc 'max-seqs))
+         (waiting-empty-p seqs (get sc 'waiting)))))
+
+;; Rows of running rids.
+(def- held-rows ((seqs any) (rids (list i64)) (acc (list i64))) -> (list i64)
+  (if (null rids) acc (held-rows seqs (cdr rids) (cons (get (get seqs (car rids)) 'row) acc))))
+
+;; True when every waiting sequence holds no row and no block.
+(def- waiting-empty-p ((seqs any) (rids (list i64))) -> bool
+  (cond ((null rids) t)
+        ((let ((sq (get seqs (car rids)))) (or (fx>= (get sq 'row) 0) (fx> (pvec-len (get sq 'blocks)) 0))) nil)
+        (t (waiting-empty-p seqs (cdr rids)))))
+
+;; 40-token prompts for 8 requests sharing one 32-token (2-block) system prefix with distinct 8-token suffixes.
+(def- kv-shared-prompts ((i i64) (acc (list any))) -> (list any)
+  (if (fx> i 8) (reverse acc) (kv-shared-prompts (fx+ i 1) (cons (append (iota 5000 32 nil) (iota (fx* i 100) 8 nil)) acc))))
+
+;; Distinct 20-token prompts for 8 requests.
+(def- kv-prompts ((i i64) (acc (list any))) -> (list any)
+  (if (fx> i 8) (reverse acc) (kv-prompts (fx+ i 1) (cons (iota (fx* i 100) 20 nil) acc))))
+
+;; Checks every rid finished with reason and holds exactly max-new tokens equal to the reference.
+(def- same-results-p ((tm any) (rm any) (ref any) (rid i64) (mx i64)) -> bool
+  (cond ((fx> rid 8) t)
+        ((not (equal (map-get-or rm rid "") "length")) nil)
+        ((not (fx= (length (map-get-or tm rid nil)) mx)) nil)
+        ((not (equal (map-get-or tm rid nil) (map-get-or ref rid nil))) nil)
+        (t (same-results-p tm rm ref (fx+ rid 1) mx))))
+
+;; Tight-KV soak: 8 x (20-token prompt + 100 decode tokens) on 12 blocks (192 tokens) vs an unconstrained reference.
+(def- test-preempt-soak () -> bool !io
+  (let* ((ps (kv-prompts 1 nil))
+         (ref (kv-run 512 ps 100))
+         (tight (kv-run 12 ps 100))
+         (lc (srv/tp4-sched-leak-check (nth 4 tight))))
+    (check! "reference run never preempts (zero-overhead common path)" (fx= (nth 2 ref) 0))
+    (check! "reference run: 8 requests finish with 100 tokens" (same-results-p (nth 0 ref) (nth 1 ref) (nth 0 ref) 1 100))
+    (check! (cat "tight run preempts (" (str (nth 2 tight)) " preemptions)") (fx> (nth 2 tight) 0))
+    (check! "tight run: every request completes with tokens identical to the reference"
+            (same-results-p (nth 0 tight) (nth 1 tight) (nth 0 ref) 1 100))
+    (check! "tight run drains idle with 0 KV / row leaks" (and (srv/tp4-sched-idle-p (nth 4 tight)) (nth 0 lc)))
+    (print (cat "  [PASS] tight-KV LIFO preemption soak: 8 decoders on 12 blocks, " (str (nth 2 tight)) " preemptions, "
+                (str (nth 3 tight)) " steps (reference " (str (nth 3 ref)) "), exact tokens, 0 leaks"))
+    t))
+
+;; Shared-prefix variant: 8 x (32 shared + 8 unique prompt tokens + 80 decode tokens) on 12 blocks with the radix prefix
+;; cache on, so preemption releases and re-acquires shared radix references (checked by the per-step partition).
+(def- test-preempt-shared () -> bool !io
+  (let* ((ps (kv-shared-prompts 1 nil))
+         (ref (kv-run 512 ps 80))
+         (tight (kv-run 12 ps 80))
+         (lc (srv/tp4-sched-leak-check (nth 4 tight))))
+    (check! "shared reference run never preempts" (fx= (nth 2 ref) 0))
+    (check! (cat "shared tight run reuses the radix prefix (" (str (get (nth 4 tight) 'hit-toks)) " hit tokens)")
+            (fx> (get (nth 4 tight) 'hit-toks) 0))
+    (check! (cat "shared tight run preempts (" (str (nth 2 tight)) " preemptions)") (fx> (nth 2 tight) 0))
+    (check! "shared tight run: tokens identical to the reference" (same-results-p (nth 0 tight) (nth 1 tight) (nth 0 ref) 1 80))
+    (check! "shared tight run drains idle with 0 KV / radix / row leaks" (and (srv/tp4-sched-idle-p (nth 4 tight)) (nth 0 lc)))
+    (print (cat "  [PASS] shared-prefix tight-KV preemption soak: " (str (nth 2 tight)) " preemptions, " (str (get (nth 4 tight) 'hit-toks))
+                " radix hit tokens, exact tokens, 0 leaks"))
+    t))
+
+;; A single request that outgrows the whole pool finishes with "length" instead of deadlocking.
+(def- test-over-capacity () -> bool !io
+  (let* ((r (kv-run 4 (list (iota 7 20 nil)) 100))
+         (toks (map-get-or (nth 0 r) 1 nil))
+         (lc (srv/tp4-sched-leak-check (nth 4 r))))
+    (check! "over-capacity request finishes with length" (equal (map-get-or (nth 1 r) 1 "") "length"))
+    (check! (cat "over-capacity request keeps every token that fit (" (str (length toks)) ")")
+            (and (fx> (length toks) 0) (fx< (length toks) 100)))
+    (check! "over-capacity drain leaks 0 blocks" (nth 0 lc))
+    (print (cat "  [PASS] single over-capacity request (4 blocks) retires with length after " (str (length toks)) " tokens, 0 leaks"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 5. Live 4xA100 section
+;; ---------------------------------------------------------------------------
+
+;; Counts visible CUDA GPUs via nvidia-smi (0 when absent or ALIEN_ML_SKIP_GPU=1).
+(def- count-cuda-gpus () -> i64 (!io !exec !try)
+  (if (equal (sh/getenv-or "ALIEN_ML_SKIP_GPU" "") "1")
+    0
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | wc -l || echo 0") "")))
+      (if (fx= (at r 0) 0) (let ((v (s/parse-int-strict (s/trim (at r 1))))) (if (null v) 0 v)) 0))))
+
+;; Polls path until it holds a port number (100 ms steps, up to left polls); "" on timeout.
+(def- wait-ready ((path str) (left i64)) -> str (!io !fs-ro !exec)
+  (cond ((and (sh/file-p path) (fx> (len (s/trim (read-file path))) 0)) (s/trim (read-file path)))
+        ((fx<= left 0) "")
+        (t (progn (sh/exec-cmd (list "/bin/sleep" "0.1") "") (wait-ready path (fx- left 1))))))
+
+;; POSTs JSON body to the local server path with curl, returning the response body ("" on failure).
+(def- curl-post ((port str) (path str) (body str)) -> str (!exec)
+  (let ((r (sh/exec-cmd (list "/usr/bin/curl" "-sS" "--max-time" "120" "-H" "content-type: application/json"
+                              "-d" body (cat "http://127.0.0.1:" port path)) "")))
+    (if (fx= (at r 0) 0) (at r 1) "")))
+
+;; Decoded first choice and finish reason of a non-streaming completion response.
+(def- comp-choice ((resp str)) -> any
+  (let ((d (sj/decode resp))) (if (and (eq (car d) 'ok) (mapp (cdr d)) (has (cdr d) "choices")) (at (get (cdr d) "choices") 0) nil)))
+
+;; Live stop-string / max_completion_tokens checks against a running server on port.
+(def- live-requests! ((port str)) -> bool (!io !exec)
+  (let* ((p "Count from one: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,")
+         (full (comp-choice (curl-post port "/v1/completions" (cat "{\"prompt\":\"" p "\",\"max_completion_tokens\":24,\"ignore_eos\":true}"))))
+         (stop (comp-choice (curl-post port "/v1/completions" (cat "{\"prompt\":\"" p "\",\"max_completion_tokens\":24,\"stop\":[\" 16\"]}"))))
+         (mct (comp-choice (curl-post port "/v1/completions" (cat "{\"prompt\":\"" p "\",\"max_completion_tokens\":3,\"max_tokens\":50,\"ignore_eos\":true}"))))
+         (sse (curl-post port "/v1/completions" (cat "{\"prompt\":\"" p "\",\"max_tokens\":24,\"stop\":\" 16\",\"stream\":true}")))
+         (chat (comp-choice (curl-post port "/v1/chat/completions"
+                                       "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Say hi.\"}]}],\"max_completion_tokens\":8}"))))
+    (print (cat "    live full: " (str (get full "text"))))
+    (print (cat "    live stop: " (str (get stop "text")) " finish=" (str (get stop "finish_reason"))))
+    (check! "live full completion counts past 16" (s/contains (get full "text") " 16"))
+    (check! "live stop completion finishes with stop" (equal (get stop "finish_reason") "stop"))
+    (check! "live stop text excludes the stop string and is a prefix of the full text"
+            (and (not (s/contains (get stop "text") " 16")) (s/starts-with (get full "text") (get stop "text"))))
+    (check! "live max_completion_tokens 3 wins over max_tokens 50" (equal (get mct "finish_reason") "length"))
+    (check! "live SSE stop stream ends with finish_reason stop and [DONE]"
+            (and (s/contains sse "\"finish_reason\":\"stop\"") (s/contains sse "data: [DONE]") (not (s/contains sse " 16\""))))
+    (check! "live multi-part chat completes" (not (null chat)))
+    t))
+
+;; Reads the child's remaining stdout lines until EOF.
+(def- read-all-lines ((ph i64) (acc (list str))) -> str (!exec)
+  (let ((ln (proc-read-line ph)))
+    (if (null ln) (string-join (reverse acc) "\n") (read-all-lines ph (cons ln acc)))))
+
+;; Launches the 70B server through alien-ml-serve (argv-safe proc-spawn) on GPUs 0..3, runs live requests, stops it,
+;; and checks the shutdown line reports 0 leaks.
+(def- live-server! ((ckpt str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ready (cat tmp "/ready")) (stopf (cat tmp "/stop"))
+         (port0 (str (fx+ 31000 (fxmod (fxand (sys-time-ns) 1048575) 2000))))
+         (ph (proc-spawn (list "/usr/bin/env" "ALIEN_ML_SHM=0" "CUDA_VISIBLE_DEVICES=0,1,2,3" "build/alien-run" "--lib-dir" "lib"
+                               "tools/scripts/alien-ml-serve.aln" "--model" ckpt "--vram-gb" "24" "--port" port0
+                               "--max-seqs" "8" "--max-ctx" "1024" "--nblocks" "256" "--tmax" "256"
+                               "--rt-bin" (sh/getenv-or "ALIEN_ML_RT_BIN" "build/alien-ml-rt")
+                               "--ready-file" ready "--stop-file" stopf)))
+         (port (wait-ready ready 3000))
+         (lr (xa-try (lambda () (progn (check! "live server became ready" (fx> (len port) 0)) (live-requests! port)))))
+         (_s (write-file stopf "stop\n"))
+         (log (read-all-lines ph nil))
+         (_w (proc-wait ph)))
+    (if (eq (at lr 0) 'ok) t (error (cat (str (at lr 1)) "\nserver log:\n" log)))
+    (check! "live server shutdown reports leak_ok=true active_handles=0"
+            (and (s/contains log "leak_ok=true") (s/contains log "active_handles=0")))
+    (print "  [PASS] live 4xA100 70B server via alien-ml-serve: stop strings (JSON + SSE), max_completion_tokens, multi-part chat, 0 leaks")
+    t))
+
+;; Live section: plan-only on real checkpoints and the live 70B server (GPUs 0..3 only).
+(def- test-live! () -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ck70 (sh/getenv-or "ALIEN_70B_CKPT" "/tmp/ckpts/llama3_3_70b_awq_int4"))
+        (ck235 (sh/getenv-or "ALIEN_235B_CKPT" "/tmp/ckpts/qwen3_235b_a22b_gptq_int4")))
+    (cond
+      ((fx< (count-cuda-gpus) 4) (tk/skip-suite! "m15_tp4_serve_ux live 4xA100" "requires 4 CUDA GPUs"))
+      ((not (and (sh/file-p (cat ck70 "/config.json")) (sh/file-p (cat ck235 "/config.json"))))
+       (tk/skip-suite! "m15_tp4_serve_ux live 4xA100" "70B / 235B checkpoints absent"))
+      ((not (sh/file-p "/usr/bin/curl")) (tk/skip-suite! "m15_tp4_serve_ux live 4xA100" "curl not found"))
+      (t (let ((p70 (plan-json ck70 "24")) (p235 (plan-json ck235 "80")))
+           (print (cat "    real 70B plan: engine=" (get p70 "engine") " shards=" (str (get p70 "shards"))
+                       " weight_gib=" (str (get p70 "weight_gib"))))
+           (print (cat "    real 235B plan: engine=" (get p235 "engine") " shards=" (str (get p235 "shards"))
+                       " weight_gib=" (str (get p235 "weight_gib"))))
+           (check! "real 70B AWQ checkpoint plans tp4-awq with ALIEN_ML_SHM=0"
+                   (and (equal (get p70 "engine") "tp4-awq") (plan-shm0-p p70)))
+           (check! "real 235B GPTQ checkpoint plans tp4-qwen3 with ALIEN_ML_SHM=0"
+                   (and (equal (get p235 "engine") "tp4-qwen3") (plan-shm0-p p235)))
+           (let ((tmp (cat "" (sh/mktemp-dir "w21_ux_live"))))
+             (live-server! ck70 tmp)
+             (sh/rm-rf tmp)
+             t))))))
+
+;; Entry point: CPU sections always; the live section runs with 4 GPUs + checkpoints, else [SKIP-SUITE].
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (print "=== m15_tp4_serve_ux_preempt_test ===")
+  (test-serve-cli)
+  (test-stop-feed)
+  (test-stop-e2e)
+  (test-mct)
+  (test-multipart)
+  (test-preempt-soak)
+  (test-preempt-shared)
+  (test-over-capacity)
+  (test-live!)
+  (print "M15_TP4_SERVE_UX_PREEMPT_PASS")
+  0)

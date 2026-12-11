@@ -1,0 +1,265 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/alien-ml-serve.aln -- Unified single-command Alien-ML OpenAI serving launcher
+;;;
+;;; Auto-detects a HuggingFace / local model directory with lib/ml/model_detect.aln (architecture, quantization,
+;;; shard count, weight GiB, memory TP, TP degree, recommended engine), prints a startup plan with the exact launch
+;;; command and environment, and launches the native OpenAI HTTP/SSE server for the 4-GPU TP4 engines. Single-GPU
+;;; dense Llama checkpoints (engine llama3-serve) get a launch line for the standalone build/alien-serve server
+;;; (tools/ml/alien_serve.aln, `make alien-serve`).
+;;; Usage:
+;;;   tools/scripts/alien-ml-serve.aln --model <dir> [--vram-gb N] [--port P] [--plan-only] [--json]
+;;;                                 [--max-seqs N] [--max-ctx N] [--nblocks N] [--tmax N] [--rt-bin PATH]
+;;;                                 [--ready-file PATH] [--stop-file PATH] [--alien-bin PATH] [--help]
+;;;   --plan-only  print the plan and exit 0 (CPU-only, no GPU or daemon touched)
+;;;   --json       print the plan as one JSON object
+;;; Exit 1 with a diagnostic on invalid arguments, any model_detect error, or an engine with no live launcher. Live
+;;; launches run from the repo root and compile an ACR build of this CLI (build/alien --acr) for the HTTP server; the
+;;; relaunched server gets ALIEN_ML_SHM=0 and CUDA_VISIBLE_DEVICES=0,1,2,3 (unless already set) automatically.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import result :as res)
+(import ml.model_detect :as md)
+(import ml.tp4_awq_engine :as tp4)
+(import ml.tp4_oai_server :as srv)
+
+;; Usage text printed by --help and on argument errors.
+(def- usage () -> str
+  (cat "usage: alien-ml-serve.aln --model <dir> [--vram-gb N] [--port P] [--plan-only] [--json]\n"
+       "                          [--max-seqs N] [--max-ctx N] [--nblocks N] [--tmax N] [--rt-bin PATH]\n"
+       "                          [--ready-file PATH] [--stop-file PATH] [--alien-bin PATH] [--help]\n"))
+
+;; Flags that take a value, with their default value strings.
+(def- value-flags () -> (list (pair str str))
+  (list (cons "--model" "") (cons "--vram-gb" "80") (cons "--port" "8080") (cons "--max-seqs" "64")
+        (cons "--max-ctx" "4096") (cons "--nblocks" "2048") (cons "--tmax" "2048") (cons "--rt-bin" "build/alien-ml-rt")
+        (cons "--ready-file" "") (cons "--stop-file" "") (cons "--alien-bin" "build/alien")))
+
+;; True when flag is one of the boolean switches.
+(def- switch-p ((flag str)) -> bool
+  (or (equal flag "--plan-only") (equal flag "--json") (equal flag "--help")))
+
+;; True when flag takes a value.
+(def- value-flag-p ((flag str) (fs (list (pair str str)))) -> bool
+  (cond ((null fs) nil) ((equal (car (car fs)) flag) t) (t (value-flag-p flag (cdr fs)))))
+
+;; Parses argv into a string-keyed option map: (ok . opts) or (err . message) on unknown/duplicate/missing values.
+(def- parse-args ((args (list str)) (m any)) -> (pair sym any)
+  (cond
+    ((null args) (cons 'ok m))
+    ((switch-p (car args)) (parse-args (cdr args) (put m (car args) "1")))
+    ((value-flag-p (car args) (value-flags))
+     (cond ((or (null (cdr args)) (s/starts-with (car (cdr args)) "--")) (cons 'err (cat "missing value for " (car args))))
+           ((has m (car args)) (cons 'err (cat "duplicate flag " (car args))))
+           (t (parse-args (cdr (cdr args)) (put m (car args) (car (cdr args)))))))
+    (t (cons 'err (cat "unknown argument '" (car args) "'")))))
+
+;; String option value or its default.
+(def- opt-str ((m any) (flag str)) -> str
+  (map-get-or m flag (opt-default flag (value-flags))))
+
+;; Default value string of flag.
+(def- opt-default ((flag str) (fs (list (pair str str)))) -> str
+  (cond ((null fs) "") ((equal (car (car fs)) flag) (cdr (car fs))) (t (opt-default flag (cdr fs)))))
+
+;; Integer option in [lo, hi], or -1 when malformed or out of range.
+(def- opt-int ((m any) (flag str) (lo i64) (hi i64)) -> i64
+  (let ((v (s/parse-int-strict (opt-str m flag))))
+    (if (and (not (null v)) (fixnump v) (fx>= v lo) (fx<= v hi)) v -1)))
+
+;; Validates integer options: nil when valid, else the error message.
+(def- int-opts-err ((m any)) -> any
+  (cond
+    ((fx< (opt-int m "--vram-gb" 1 1048576) 0) "--vram-gb must be an integer in [1, 1048576]")
+    ((fx< (opt-int m "--port" 1 65535) 0) "--port must be an integer in [1, 65535]")
+    ((fx< (opt-int m "--max-seqs" 1 256) 0) "--max-seqs must be an integer in [1, 256]")
+    ((fx< (opt-int m "--max-ctx" 2 131072) 0) "--max-ctx must be an integer in [2, 131072]")
+    ((fx< (opt-int m "--nblocks" 1 1048576) 0) "--nblocks must be an integer in [1, 1048576]")
+    ((fx< (opt-int m "--tmax" 1 2048) 0) "--tmax must be a supported token bucket in [1, 2048]")
+    ((not (fx= (tp4/tp4-ceil-bucket (opt-int m "--tmax" 1 2048)) (opt-int m "--tmax" 1 2048)))
+     "--tmax must be a supported token bucket (1 2 4 8 16 32 48 64 80 96 112 128 160 192 256 384 512 544 576 640 768 1024 1536 2048)")
+    (t nil)))
+
+;; True for the native 4-GPU TP4 engines that this CLI launches live.
+(def- tp4-engine-p ((engine str)) -> bool
+  (or (equal engine "tp4-awq") (equal engine "tp4-qwen3")))
+
+;; Server backend symbol name for a TP4 engine.
+(def- backend-of ((engine str)) -> str
+  (if (equal engine "tp4-qwen3") "qwen3-moe" "awq"))
+
+;; Prefill policy defaults per engine (the 235B MoE engine ships starvation-free fcfs with a 192 mix budget).
+(def- policy-of ((engine str)) -> (pair str i64)
+  (if (equal engine "tp4-qwen3") (cons "fcfs" 192) (cons "aged-srpf" 128)))
+
+;; Environment the launch needs: TP4 engines drive daemons over raw sockets on GPUs 0..3.
+(def- launch-env ((engine str)) -> (list str)
+  (if (tp4-engine-p engine) (list "ALIEN_ML_SHM=0" "CUDA_VISIBLE_DEVICES=0,1,2,3") nil))
+
+;; True when every byte of st is shell-safe ([A-Za-z0-9_./=,:@+-]).
+(def- shell-safe-p ((st str) (i i64)) -> bool
+  (if (fx>= i (len st)) t
+    (let ((c (byte st i)))
+      (and (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57))
+               (fx= c 95) (fx= c 46) (fx= c 47) (fx= c 61) (fx= c 44) (fx= c 58) (fx= c 64) (fx= c 43) (fx= c 45))
+           (shell-safe-p st (fx+ i 1))))))
+
+;; POSIX-shell quoting of one argument: unchanged when shell-safe, else single-quoted with ' escaped as '\''.
+(def- shq ((st str)) -> str
+  (if (and (fx> (len st) 0) (shell-safe-p st 0)) st (cat "'" (s/replace-all st "'" "'\\''") "'")))
+
+;; Shell-quoted, space-joined argument list.
+(def- shq-join ((xs (list str)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) " ") (shq-join (cdr xs) (cons (shq (car xs)) acc))))
+
+;; (flag value) pairs for each flag in fs that was given explicitly or (when all-p) has a non-empty value.
+(def- flag-args ((m any) (fs (list str)) (all-p bool) (acc (list str))) -> (list str)
+  (if (null fs) acc
+    (let ((v (opt-str m (car fs))))
+      (flag-args m (cdr fs) all-p
+                 (if (or (has m (car fs)) (and all-p (fx> (len v) 0))) (append acc (list (car fs) v)) acc)))))
+
+;; Exact launch command line: the environment plus this CLI with every serving flag for TP4 engines, the standalone
+;; build/alien-serve server for llama3-serve, or "" when no launcher is wired for the engine.
+(def- launch-cmd ((m any) (engine str)) -> str
+  (cond
+    ((tp4-engine-p engine)
+     (shq-join (append (launch-env engine)
+                       (cons "tools/scripts/alien-ml-serve.aln"
+                             (flag-args m (list "--model" "--vram-gb" "--port" "--max-seqs" "--max-ctx" "--nblocks" "--tmax"
+                                                "--rt-bin" "--ready-file" "--stop-file") t
+                                        (flag-args m (list "--alien-bin") nil nil))))
+               nil))
+    ((equal engine "llama3-serve")
+     (cat "make alien-serve && "
+          (shq-join (append (list "build/alien-serve" "--call" "main" "--" "--ckpt-dir" (opt-str m "--model")
+                                  "--port" (opt-str m "--port") "--rt-bin" (opt-str m "--rt-bin"))
+                            (flag-args m (list "--max-seqs" "--max-ctx" "--nblocks" "--tmax" "--ready-file" "--stop-file") nil nil))
+                    nil)))
+    (t "")))
+
+;; Startup plan as a string-keyed map (JSON-ready).
+(def- plan-map ((m any) (info any)) -> any
+  (let* ((engine (get info 'engine)) (pol (policy-of engine)))
+    (map "model" (opt-str m "--model") "arch" (get info 'arch) "quant" (get info 'quant)
+         "model_type" (get info 'model-type) "shards" (get info 'shards)
+         "weight_bytes" (get info 'weight-bytes) "weight_gib" (get info 'weight-gib) "params" (get info 'params)
+         "vram_gb" (opt-int m "--vram-gb" 1 1048576) "mem_tp" (get info 'mem-tp) "tp" (get info 'tp)
+         "engine" engine "engine_gpus" (get info 'engine-gpus) "port" (opt-int m "--port" 1 65535)
+         "live_launch" (if (tp4-engine-p engine) (sj/json-true) (sj/json-false))
+         "backend" (if (tp4-engine-p engine) (backend-of engine) "")
+         "pf_mode" (car pol) "mix_budget" (cdr pol)
+         "max_seqs" (opt-int m "--max-seqs" 1 256) "max_ctx" (opt-int m "--max-ctx" 2 131072)
+         "nblocks" (opt-int m "--nblocks" 1 1048576) "tmax" (opt-int m "--tmax" 1 2048)
+         "env" (list->vec (launch-env engine)) "launch" (launch-cmd m engine))))
+
+;; Converts a list to a vector.
+(def- list->vec ((xs (list str))) -> any
+  (lv-go xs (vec)))
+
+;; Tail helper of list->vec.
+(def- lv-go ((xs (list str)) (acc any)) -> any
+  (if (null xs) acc (lv-go (cdr xs) (vec-push acc (car xs)))))
+
+;; Prints the plan in human-readable form.
+(def- print-plan ((pm any) (info any)) -> bool !io
+  (print (cat "ALIEN_SERVE_PLAN " (md/md-summary info)))
+  (print (cat "  model:       " (get pm "model")))
+  (print (cat "  arch/quant:  " (get pm "arch") " / " (get pm "quant") " (model_type " (get pm "model_type") ")"))
+  (print (cat "  weights:     " (s/fmt-f64-2 (get pm "weight_gib")) " GiB in " (str (get pm "shards")) " shard(s)"))
+  (print (cat "  parallelism: mem_tp=" (str (get pm "mem_tp")) " tp=" (str (get pm "tp")) " engine_gpus="
+              (str (get pm "engine_gpus")) " (vram " (str (get pm "vram_gb")) " GiB)"))
+  (print (cat "  engine:      " (get pm "engine") (if (sj/json-true-p (get pm "live_launch")) " (live launch)" " (plan only)")))
+  (print (cat "  serving:     port=" (str (get pm "port")) " max_seqs=" (str (get pm "max_seqs")) " max_ctx="
+              (str (get pm "max_ctx")) " nblocks=" (str (get pm "nblocks")) " tmax=" (str (get pm "tmax"))
+              " pf_mode=" (get pm "pf_mode") " mix_budget=" (str (get pm "mix_budget"))))
+  (print (cat "  launch:      " (if (fx> (len (get pm "launch")) 0) (get pm "launch") "(none: no launcher wired for this engine)")))
+  t)
+
+;; Runs the native OpenAI HTTP/SSE server for a TP4 engine in this (ACR-compiled) process until its stop file appears.
+(def- run-server! ((m any) (engine str)) -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let ((pol (policy-of engine)) (tmax (opt-int m "--tmax" 1 2048)))
+    (srv/tp4-oai-run-main!
+      (map 'ckpt-dir (opt-str m "--model") 'rt-bin (opt-str m "--rt-bin") 'model-name (opt-str m "--model")
+           'port (opt-int m "--port" 1 65535) 'max-seqs (opt-int m "--max-seqs" 1 256)
+           'max-ctx (opt-int m "--max-ctx" 2 131072) 'nblocks (opt-int m "--nblocks" 1 1048576)
+           'tmax tmax 'chunk tmax 'mix-budget (cdr pol) 'pf-mode (srv/tp4-parse-pf-mode (car pol)) 'pf-win 12
+           'backend (if (equal engine "tp4-qwen3") 'qwen3-moe 'awq)
+           'ready-file (opt-str m "--ready-file") 'stop-file (opt-str m "--stop-file")))))
+
+;; Forwards the child's stdout lines until EOF.
+(def- forward-lines! ((ph i64)) -> bool (!io !exec)
+  (let ((ln (proc-read-line ph)))
+    (if (null ln) t (progn (print ln) (forward-lines! ph)))))
+
+;; Error message when the CLI is not run from the repo root (lib/, the alien compiler and this script are needed for
+;; the ACR relaunch), else nil.
+(def- repo-root-err ((m any)) -> any !fs-ro
+  (cond
+    ((not (sh/dir-p "lib")) "live launch must run from the repo root (lib/ not found)")
+    ((not (sh/file-p (opt-str m "--alien-bin"))) (cat "live launch needs the alien compiler at " (opt-str m "--alien-bin")))
+    ((not (sh/file-p "tools/scripts/alien-ml-serve.aln")) "live launch must run from the repo root (tools/scripts/alien-ml-serve.aln not found)")
+    (t nil)))
+
+;; Builds the ACR binary into dir and runs it with this CLI's arguments plus ALIEN_SERVE_ACR_CHILD=1,
+;; ALIEN_ML_SHM=0 and CUDA_VISIBLE_DEVICES (0,1,2,3 unless set), streaming its output; returns its exit status.
+(def- acr-build-run! ((m any) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((elf (cat dir "/alien-ml-serve-acr"))
+         (b (sh/exec-cmd (list (opt-str m "--alien-bin") "--acr" "-O2" "--lib-dir" "lib"
+                               "--file" "tools/scripts/alien-ml-serve.aln" "--out-elf" elf) "")))
+    (if (not (fx= (at b 0) 0))
+      (progn (print-err (cat "alien-ml-serve: error: ACR build failed: " (at b 2) (at b 1))) 1)
+      (let ((ph (proc-spawn (append (list "/usr/bin/env" "ALIEN_SERVE_ACR_CHILD=1" "ALIEN_ML_SHM=0"
+                                          (cat "CUDA_VISIBLE_DEVICES=" (sh/getenv-or "CUDA_VISIBLE_DEVICES" "0,1,2,3")) elf)
+                                    (cdr (sys-argv))))))
+        (forward-lines! ph)
+        (proc-wait ph)))))
+
+;; The HTTP server needs the ACR runtime, which alien-run scripts do not use: compiles this CLI with `alien --acr -O2`
+;; into a fresh temp dir and re-runs it (acr-build-run!), always removing the temp dir; any failure exits 1.
+(def- acr-relaunch! ((m any)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((re (repo-root-err m)))
+    (if (not (null re))
+      (progn (print-err (cat "alien-ml-serve: error: " re)) 1)
+      (let ((dir (sh/mktemp-dir "alien-ml-serve-acr")))
+        (if (null dir)
+          (progn (print-err "alien-ml-serve: error: cannot create a temp dir for the ACR build") 1)
+          (let ((r (xa-try (lambda () (acr-build-run! m (cat "" dir))))))
+            (sh/rm-rf (cat "" dir))
+            (if (eq (at r 0) 'ok) (at r 1)
+              (progn (print-err (cat "alien-ml-serve: error: live launch failed: " (str (at r 1)))) 1))))))))
+
+;; Live launch of a TP4 engine: serves inside the ACR child (which the relaunch starts with ALIEN_ML_SHM=0), else
+;; relaunches through an ACR build.
+(def- launch! ((m any) (engine str)) -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (cond
+    ((not (equal (sh/getenv-or "ALIEN_SERVE_ACR_CHILD" "") "1")) (acr-relaunch! m))
+    ((not (equal (sh/getenv-or "ALIEN_ML_SHM" "") "0"))
+     (progn (print-err "alien-ml-serve: error: TP4 engines need ALIEN_ML_SHM=0") 1))
+    (t (run-server! m engine))))
+
+;; Runs detection and prints the plan, then launches unless --plan-only.
+(def- run-plan ((m any)) -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let ((r (md/md-detect-dir (opt-str m "--model") (opt-int m "--vram-gb" 1 1048576))))
+    (if (res/err-p r)
+      (progn (print-err (cat "alien-ml-serve: error: " (res/err-err r))) 1)
+      (let* ((info (res/ok-val r)) (pm (plan-map m info)) (engine (get info 'engine)))
+        (if (has m "--json") (print (sj/encode pm)) (print-plan pm info))
+        (cond
+          ((has m "--plan-only") 0)
+          ((not (tp4-engine-p engine))
+           (progn (print-err (cat "alien-ml-serve: error: no live launcher for engine " engine "; rerun with --plan-only")) 1))
+          (t (launch! m engine)))))))
+
+;; Entry point: parses arguments, validates them, and runs the plan (exit 1 on any error).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let ((pr (parse-args (cdr (sys-argv)) (map))))
+    (cond
+      ((eq (car pr) 'err) (progn (print-err (cat "alien-ml-serve: error: " (cdr pr) "\n" (usage))) 1))
+      ((has (cdr pr) "--help") (progn (print (usage)) 0))
+      ((fx= (len (opt-str (cdr pr) "--model")) 0) (progn (print-err (cat "alien-ml-serve: error: --model is required\n" (usage))) 1))
+      (t (let ((e (int-opts-err (cdr pr))))
+           (if (null e)
+             (run-plan (cdr pr))
+             (progn (print-err (cat "alien-ml-serve: error: " e)) 1)))))))

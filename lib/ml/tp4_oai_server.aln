@@ -18,6 +18,7 @@
   (export tp4-validate-comp-req tp4-validate-chat-req tp4-build-comp-sse tp4-build-comp-json
           tp4-parse-pf-mode tp4-sched-new tp4-sched-set-policy tp4-sched-submit tp4-sched-abort tp4-sched-plan
           tp4-sched-apply-outs tp4-sched-leak-check tp4-sched-idle-p tp4-sched-stats
+          tp4-stop-feed tp4-dispatch-emits
           tp4-oai-run-main!)
 
   ;; ---------------------------------------------------------------------------
@@ -132,8 +133,8 @@
           (t nil)))
 
   ;; Returns the error message for a malformed OpenAI 'stop' (absent/null, a 1..1024-byte string, or an array of
-  ;; at most 64 such strings, so vLLM / lm-eval clients sending 5+ stop strings stay compatible) or 'n' (absent/null or exactly 1, since one choice is generated), or nil when valid.
-  ;; Valid stop strings are shape-checked only: generation still ends on EOS ids or max_tokens.
+  ;; at most 64 such strings, so vLLM / lm-eval clients sending 5+ stop strings stay compatible) or 'n'
+  ;; (absent/null or exactly 1, since one choice is generated), or nil when valid.
   (def- extra-params-err ((obj any)) -> any
     (let ((sv (map-get-or obj "stop" nil)) (nv (map-get-or obj "n" nil)))
       (cond
@@ -145,7 +146,53 @@
          "field 'n' must be 1")
         (t nil))))
 
-  ;; Validates POST /v1/completions JSON body: (ok . spec) | (err . msg).
+  ;; Validated stop strings of a request object as a list (empty when 'stop' is absent or null).
+  (def- stop-list ((obj any)) -> (list str)
+    (let ((sv (map-get-or obj "stop" nil)))
+      (cond ((stringp sv) (list sv))
+            ((vecp sv) (vec-strs sv 0 (len sv) nil))
+            (t nil))))
+
+  ;; Strings of vector v in [i, n) as a list.
+  (def- vec-strs ((v any) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc) (vec-strs v (fx+ i 1) n (cons (at v i) acc))))
+
+  ;; True when obj carries a non-null max_completion_tokens.
+  (def- mct-present-p ((obj any)) -> bool
+    (and (has obj "max_completion_tokens") (not (j/json-null-p (get obj "max_completion_tokens")))))
+
+  ;; Requested completion budget: max_completion_tokens when present (OpenAI preference), else max_tokens (default
+  ;; min(128, max-ctx - 1)).
+  (def- pick-max-tokens ((obj any) (max-ctx i64)) -> any
+    (if (mct-present-p obj)
+      (get obj "max_completion_tokens")
+      (map-get-or obj "max_tokens" (imin 128 (imax 1 (fx- max-ctx 1))))))
+
+  ;; Error message when max_completion_tokens is out of [1, max-ctx - 1], or when it is present together with a
+  ;; non-null out-of-range max_tokens (both are validated; max_completion_tokens wins and a null max_tokens beside it
+  ;; counts as absent); nil when valid.
+  (def- max-tok-err ((obj any) (max-ctx i64)) -> any
+    (let ((hi (fx- max-ctx 1)))
+      (cond
+        ((not (mct-present-p obj)) nil)
+        ((not (int-in-range-p (get obj "max_completion_tokens") 1 hi))
+         (cat "field 'max_completion_tokens' must be in [1, " (str (imax 1 hi)) "]"))
+        ((and (has obj "max_tokens") (not (j/json-null-p (get obj "max_tokens")))
+              (not (int-in-range-p (get obj "max_tokens") 1 hi)))
+         (cat "field 'max_tokens' must be in [1, " (str (imax 1 hi)) "]"))
+        (t nil))))
+
+  ;; First validation error over max-token, shared and extra fields, or nil.
+  (def- req-params-err ((obj any) (model any) (mt any) (max-ctx i64) (temp f64)) -> any
+    (let* ((stream-v (if (has obj "stream") (get obj "stream") (j/json-false)))
+           (igeos-v (if (has obj "ignore_eos") (get obj "ignore_eos") (j/json-false)))
+           (e1 (max-tok-err obj max-ctx)))
+      (if (not (null e1)) e1
+        (let ((e0 (common-params-err model mt max-ctx temp (json-num->f64 (map-get-or obj "top_p" 1.0))
+                                     (if (has obj "top_k") (get obj "top_k") nil) stream-v igeos-v)))
+          (if (null e0) (extra-params-err obj) e0)))))
+
+  ;; Validates POST /v1/completions JSON body: (ok . spec) | (err . msg). spec 'stop holds the stop strings.
   (def tp4-validate-comp-req ((body str) (max-ctx i64) (default-model str)) -> (pair sym any)
     (let ((dr (j/decode body)))
       (if (or (eq (car dr) 'err) (not (mapp (cdr dr))))
@@ -153,26 +200,25 @@
         (let* ((obj (cdr dr))
                (pr (map-get-or obj "prompt" nil))
                (model (map-get-or obj "model" default-model))
-               (mt (map-get-or obj "max_tokens" (imin 128 (imax 1 (fx- max-ctx 1)))))
+               (mt (pick-max-tokens obj max-ctx))
                (temp (json-num->f64 (map-get-or obj "temperature" 0.0)))
                (stream-v (if (has obj "stream") (get obj "stream") (j/json-false)))
                (igeos-v (if (has obj "ignore_eos") (get obj "ignore_eos") (j/json-false)))
-               (e0 (common-params-err model mt max-ctx temp (json-num->f64 (map-get-or obj "top_p" 1.0))
-                                      (if (has obj "top_k") (get obj "top_k") nil) stream-v igeos-v))
-               (e (if (null e0) (extra-params-err obj) e0)))
+               (e (req-params-err obj model mt max-ctx temp)))
           (cond
             ((not (null e)) (cons 'err e))
             ((and (vecp pr) (fx> (len pr) (fx- max-ctx 1)))
              (cons 'err (cat "field 'prompt' array must hold at most " (str (fx- max-ctx 1)) " entries")))
             ((stringp pr)
              (cons 'ok (map 'kind 'comp 'model model 'prompt-str pr 'prompt-ids nil 'max-tokens mt 'temp temp
-                            'stream (j/json-true-p stream-v) 'ignore-eos (j/json-true-p igeos-v))))
+                            'stream (j/json-true-p stream-v) 'ignore-eos (j/json-true-p igeos-v) 'stop (stop-list obj))))
             ((vecp pr)
              (let ((ids (vec->int-list pr 0 (len pr) nil)))
                (if (null ids)
                  (cons 'err "field 'prompt' token array must be non-empty non-negative 32-bit integers")
                  (cons 'ok (map 'kind 'comp 'model model 'prompt-str "" 'prompt-ids ids 'max-tokens mt 'temp temp
-                                'stream (j/json-true-p stream-v) 'ignore-eos (j/json-true-p igeos-v))))))
+                                'stream (j/json-true-p stream-v) 'ignore-eos (j/json-true-p igeos-v)
+                                'stop (stop-list obj))))))
             (t (cons 'err "field 'prompt' must be a string or token id array")))))))
 
   ;; Builds one OpenAI SSE frame for /v1/completions (object: text_completion).
@@ -212,6 +258,27 @@
   (def- valid-chat-role-p ((r str)) -> bool
     (or (equal r "system") (equal r "user") (equal r "assistant") (equal r "tool")))
 
+  ;; Joined text of OpenAI content parts [i, n) ("type":"text" parts only, joined with newlines like vLLM):
+  ;; (ok . text) or (err . msg) for a non-object part, a non-text part type, or a non-string "text".
+  (def- parts-text ((v any) (i i64) (n i64) (acc (list str))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (string-join (reverse acc) "\n"))
+      (let* ((pt (at v i)) (ty (if (mapp pt) (map-get-or pt "type" nil) nil)))
+        (cond
+          ((not (mapp pt)) (cons 'err "message.content parts must be JSON objects"))
+          ((not (equal ty "text"))
+           (cons 'err (cat "message.content part type '" (if (stringp ty) ty "?") "' is not supported (text parts only)")))
+          ((not (stringp (map-get-or pt "text" nil))) (cons 'err "message.content text part needs a string 'text'"))
+          (t (parts-text v (fx+ i 1) n (cons (get pt "text") acc)))))))
+
+  ;; Normalizes message.content (a string, or a 1..256-part OpenAI content-part array) to its text: (ok . text)
+  ;; or (err . msg).
+  (def- content-text ((c any)) -> (pair sym any)
+    (cond ((stringp c) (cons 'ok c))
+          ((and (vecp c) (fx>= (len c) 1) (fx<= (len c) 256)) (parts-text c 0 (len c) nil))
+          ((vecp c) (cons 'err "message.content part array must hold 1..256 parts"))
+          (t (cons 'err "message.content must be a string or an array of text parts"))))
+
   ;; Validates JSON chat messages array against schema and total-byte bounds.
   (def- validate-chat-msgs ((v any) (i i64) (n i64) (tbytes i64) (acc (list any))) -> (pair sym any)
     (cond
@@ -221,12 +288,13 @@
        (let ((m (at v i)))
          (if (not (mapp m))
            (cons 'err "each message must be a JSON object")
-           (let ((role (map-get-or m "role" nil))
-                 (content (map-get-or m "content" nil)))
+           (let* ((role (map-get-or m "role" nil))
+                  (ct (content-text (map-get-or m "content" nil)))
+                  (content (if (eq (car ct) 'ok) (cdr ct) "")))
              (cond
                ((or (not (stringp role)) (not (valid-chat-role-p role)))
                 (cons 'err "message.role must be one of system, user, assistant, tool"))
-               ((not (stringp content)) (cons 'err "message.content must be a string"))
+               ((not (eq (car ct) 'ok)) ct)
                ((fx> (fx+ tbytes (len content)) 262144)
                 (cons 'err "messages exceed 256 KiB total text limit"))
                (t (validate-chat-msgs v (fx+ i 1) n (fx+ tbytes (len content))
@@ -245,17 +313,16 @@
               (if (eq (car mr) 'err)
                 mr
                 (let* ((model (map-get-or obj "model" default-model))
-                       (mt (map-get-or obj "max_tokens" (imin 128 (imax 1 (fx- max-ctx 1)))))
+                       (mt (pick-max-tokens obj max-ctx))
                        (temp (json-num->f64 (map-get-or obj "temperature" 0.0)))
                        (stream-v (if (has obj "stream") (get obj "stream") (j/json-false)))
                        (igeos-v (if (has obj "ignore_eos") (get obj "ignore_eos") (j/json-false)))
-                       (e0 (common-params-err model mt max-ctx temp (json-num->f64 (map-get-or obj "top_p" 1.0))
-                                              (if (has obj "top_k") (get obj "top_k") nil) stream-v igeos-v))
-                       (e (if (null e0) (extra-params-err obj) e0)))
+                       (e (req-params-err obj model mt max-ctx temp)))
                   (if (not (null e))
                     (cons 'err e)
                     (cons 'ok (map 'kind 'chat 'model model 'messages (cdr mr) 'max-tokens mt 'temp temp
-                                   'stream (j/json-true-p stream-v) 'ignore-eos (j/json-true-p igeos-v))))))))))))
+                                   'stream (j/json-true-p stream-v) 'ignore-eos (j/json-true-p igeos-v)
+                                   'stop (stop-list obj))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure Continuous-Batching Scheduler with Refcounted Radix KV Prefix Cache
@@ -269,7 +336,8 @@
       (map 'cache (sv/rx-new nblocks) 'max-seqs max-seqs 'nblocks nblocks 'budget budget 'chunk chunk
            'mix-budget (imin budget 128) 'pf-mode 'aged-srpf 'pf-win 12
            'cache-on prefix-on 'stop stop-ids 'seqs (map) 'waiting nil 'running nil
-           'rows (range 0 max-seqs) 'steps 0 'prefill-toks 0 'decode-toks 0 'hit-toks 0 'prompt-toks 0)))
+           'rows (range 0 max-seqs) 'steps 0 'prefill-toks 0 'decode-toks 0 'hit-toks 0 'prompt-toks 0
+           'forced nil 'preempts 0)))
 
   ;; Parses CLI --pf-mode string into supported scheduler mode symbol, rejecting unknown values.
   (def tp4-parse-pf-mode ((mode-s str)) -> sym
@@ -297,7 +365,8 @@
       ((not (null (map-get-or (get sc 'seqs) rid nil)))
        (error (cat "tp4-sched-submit: request id " (str rid) " is already live")))
       (t
-       (let ((sq (map 'id rid 'toks (pv-of prompt) 'plen (length prompt) 'ncomp 0 'gen 0 'out nil
+       (let ((sq (map 'id rid 'toks (pv-of prompt) 'plen (length prompt) 'plen0 (length prompt) 'gbase 0 'hit0 -1
+                      'ncomp 0 'gen 0 'out nil
                       'max-new max-new 'row -1 'blocks (pvec-empty) 'nodes nil 'pend-nodes nil
                       'hit 0 'dirty nil 'ignore-eos ignore-eos 'done nil 'reason ""
                       'submit-step (get sc 'steps))))
@@ -405,7 +474,8 @@
                        (priv-bs (drop-n new-bs pend-cnt))
                        (all-bs (append hit-bs (append ins-bs priv-bs)))
                        (r (car rows))
-                       (sq1 (put (put (put (put (put (put (put sq 'row r) 'blocks (pv-of all-bs))
+                       (sq0 (if (fx< (map-get-or sq 'hit0 0) 0) (put sq 'hit0 hit-toks) sq))
+                       (sq1 (put (put (put (put (put (put (put sq0 'row r) 'blocks (pv-of all-bs))
                                                      'nodes (append mids dup-nodes)) 'pend-nodes pnodes)
                                            'ncomp hit-toks) 'hit hit-toks) 'dirty t))
                        (sc1 (put (put (put (put (put sc 'cache c3) 'rows (cdr rows))
@@ -414,14 +484,55 @@
                                  'hit-toks (fx+ (get sc 'hit-toks) hit-toks))))
                   (cons t sc1)))))))))
 
-  ;; Admits waiting sequences in FIFO order when free rows and blocks permit (skipping 'wait prefix dedup).
+  ;; Admits waiting sequences in FIFO order when free rows and blocks permit (skipping 'wait prefix dedup); a
+  ;; (requeued) sequence whose prompt needs more blocks than the whole KV pool finishes with "length".
   (def- admit-waiting ((sc any) (ws (list i64)) (keep (list i64))) -> any
     (if (null ws)
       (put sc 'waiting (reverse keep))
-      (let* ((rid (car ws)) (r (try-admit-one sc rid)))
-        (if (car r)
-          (admit-waiting (cdr r) (cdr ws) keep)
-          (admit-waiting (cdr r) (cdr ws) (cons rid keep))))))
+      (let ((rid (car ws)))
+        (if (fx> (cdiv (get (get (get sc 'seqs) rid) 'plen) 16) (get sc 'nblocks))
+          (admit-waiting (force-finish (put sc 'waiting (remove-item (get sc 'waiting) rid nil)) rid) (cdr ws) keep)
+          (let ((r (try-admit-one sc rid)))
+            (if (car r)
+              (admit-waiting (cdr r) (cdr ws) keep)
+              (admit-waiting (cdr r) (cdr ws) (cons rid keep))))))))
+
+  ;; Retires rid with finish reason "length" (KV pool exhausted by a single sequence), releasing every block and
+  ;; queueing the emission (rid -1 t "length" plen hit gen) onto 'forced for the engine to deliver.
+  (def- force-finish ((sc any) (rid i64)) -> any
+    (let* ((sq (get (get sc 'seqs) rid)) (sr (release-seq sc sq))
+           (em (list rid -1 t "length" (get sq 'plen0) (imax 0 (get sq 'hit0)) (get sq 'gen))))
+      (put (put (put (put (put sr 'seqs (map-del (get sr 'seqs) rid))
+                          'running (remove-item (get sr 'running) rid nil))
+                     'waiting (remove-item (get sr 'waiting) rid nil))
+                'prompt-toks (fx+ (get sr 'prompt-toks) (get sq 'plen0)))
+           'forced (cons em (get sr 'forced)))))
+
+  ;; Preempts rid (recompute-on-requeue): frees its KV blocks, radix references and row, folds every generated
+  ;; token not yet in its prompt into the prompt (so prefill recomputes the KV and its last logit yields the next
+  ;; token: no generated token is lost), and puts it at the front of the waiting queue.
+  (def- preempt-seq ((sc any) (rid i64)) -> any
+    (let* ((sq (get (get sc 'seqs) rid)) (sr (release-seq sc sq))
+           (gen (get sq 'gen)) (gb (get sq 'gbase))
+           (fresh (reverse (take-n (get sq 'out) (fx- gen gb) nil)))
+           (sq1 (put (put (put (put (put (put (put (put (put (put sq 'toks (pv-append (get sq 'toks) fresh))
+                                                             'plen (fx+ (get sq 'plen) (length fresh)))
+                                                        'gbase gen) 'ncomp 0) 'row -1)
+                                         'blocks (pvec-empty)) 'nodes nil) 'pend-nodes nil) 'hit 0) 'dirty nil)))
+      (put (put (put (put sr 'seqs (put (get sr 'seqs) rid sq1))
+                     'running (remove-item (get sr 'running) rid nil))
+                'waiting (cons rid (remove-item (get sr 'waiting) rid nil)))
+           'preempts (fx+ (get sr 'preempts) 1))))
+
+  ;; KV-pressure guard when rid cannot get a decode block even after LRU eviction: preempts the newest running
+  ;; sequence (LIFO). Returns ('retry . sc) after preempting another sequence, ('self . sc) when rid itself was the
+  ;; newest and was requeued, or ('fail . sc) when rid is the sole running sequence (pool too small: "length").
+  (def- relieve-kv ((sc any) (rid i64)) -> (pair sym any)
+    (let* ((run (get sc 'running)) (victim (car (reverse run))))
+      (cond
+        ((and (fx= victim rid) (null (cdr run))) (cons 'fail (force-finish sc rid)))
+        ((fx= victim rid) (cons 'self (preempt-seq sc rid)))
+        (t (cons 'retry (preempt-seq sc victim))))))
 
   ;; Ensures sequence sq has a physical KV block for position pos; returns (ok-p . sc1).
   (def- ensure-decode-block ((sc any) (rid i64) (pos i64)) -> (pair bool any)
@@ -445,10 +556,13 @@
       (let* ((rid (car rids)) (sq (get (get sc 'seqs) rid)))
         (if (fx< (get sq 'ncomp) (get sq 'plen))
           (plan-decodes sc (cdr rids) rem segs lrids)
-          (let* ((pos (fx+ (get sq 'plen) (fx- (get sq 'gen) 1)))
+          (let* ((pos (fx+ (get sq 'plen) (fx- (fx- (get sq 'gen) (get sq 'gbase)) 1)))
                  (eb (ensure-decode-block sc rid pos)))
             (if (not (car eb))
-              (plan-decodes (cdr eb) (cdr rids) rem segs lrids)
+              (let ((rk (relieve-kv (cdr eb) rid)))
+                (if (eq (car rk) 'retry)
+                  (plan-decodes (cdr rk) rids rem segs lrids)
+                  (plan-decodes (cdr rk) (cdr rids) rem segs lrids)))
               (let* ((sc1 (cdr eb)) (sq1 (get (get sc1 'seqs) rid))
                      (tok (car (get sq1 'out)))
                      (sg (list (get sq1 'row) pos (list tok) t)))
@@ -529,7 +643,8 @@
   ;; Plans one unified mixed step: decode-first with unconditional chunked-prefill mix-budget
   ;; whenever active decodes exist, zero prefill holdback (requests graduate as soon as their
   ;; prompt completes), sequential budget fill (zero equal-slice waste), and starvation-free
-  ;; aged-SRPF (or pure FCFS / RR) prefill ordering.
+  ;; aged-SRPF (or pure FCFS / RR) prefill ordering. Returns (sc segs logit-rids pinfo dirty-rows forced) where
+  ;; forced lists emissions of sequences retired by the KV-pressure guard (usually nil).
   (def tp4-sched-plan ((sc any)) -> (list any)
     (let* ((sc1 (admit-waiting sc (get sc 'waiting) nil))
            (rids (get sc1 'running))
@@ -537,7 +652,7 @@
            (sc-d (nth 0 dr))
            (rem-d (nth 1 dr))
            (n-dec (length (nth 2 dr)))
-           (raw-pfs (collect-pf-rids sc-d rids nil))
+           (raw-pfs (collect-pf-rids sc-d (get sc-d 'running) nil))
            (mode (get sc-d 'pf-mode))
            (mb (get sc-d 'mix-budget))
            (ch (get sc-d 'chunk))
@@ -555,7 +670,8 @@
            (pr (plan-prefills sc-d pf-rids pf-rem ch (nth 2 dr) (nth 3 dr) nil))
            (sc2 (nth 0 pr))
            (db (collect-dirty-bt sc2 (get sc2 'running) nil)))
-      (list (car db) (reverse (nth 2 pr)) (reverse (nth 3 pr)) (reverse (nth 4 pr)) (cdr db))))
+      (list (put (car db) 'forced nil) (reverse (nth 2 pr)) (reverse (nth 3 pr)) (reverse (nth 4 pr)) (cdr db)
+            (reverse (get (car db) 'forced)))))
 
   ;; Marks ready any pending radix blocks of sq whose positions < new-ncomp are now computed.
   (def- mark-ready-blocks ((c any) (pns (list i64)) (b-idx i64) (ready-b i64) (done-acc (list i64)))
@@ -618,9 +734,9 @@
                         (let ((sr (release-seq sc1 sq1)))
                           (put (put (put sr 'seqs (map-del (get sr 'seqs) rid))
                                     'running (remove-item (get sr 'running) rid nil))
-                               'prompt-toks (fx+ (get sr 'prompt-toks) (get sq1 'plen))))
+                               'prompt-toks (fx+ (get sr 'prompt-toks) (get sq1 'plen0))))
                         sc1))
-                 (em (list rid tk fin reason (get sq1 'plen) (get sq1 'hit) gen1)))
+                 (em (list rid tk fin reason (get sq1 'plen0) (imax 0 (get sq1 'hit0)) gen1)))
             (apply-outs-go sc2 (cdr lrids) (cdr outs) (cons em emits)))))))
 
   ;; Returns (free-blocks cached-nodes referenced-nodes total-blocks).
@@ -667,32 +783,95 @@
           ((or (fx< (car xs) 0) (fx>= (car xs) v)) nil)
           (t (toks-in-vocab-p (cdr xs) v))))
 
+  ;; Earliest byte index in text where any stop string starts (best so far in best), or -1.
+  (def- earliest-stop ((text str) (stops (list str)) (best i64)) -> i64
+    (if (null stops) best
+      (let ((k (string-find text (car stops) 0)))
+        (earliest-stop text (cdr stops) (if (and (fx>= k 0) (or (fx< best 0) (fx< k best))) k best)))))
+
+  ;; Longest stop string length in bytes.
+  (def- max-stop-len ((stops (list str)) (acc i64)) -> i64
+    (if (null stops) acc (max-stop-len (cdr stops) (imax acc (len (car stops))))))
+
+  ;; Moves byte index i left until it no longer points at a UTF-8 continuation byte (never splits a character).
+  (def- utf8-floor ((st str) (i i64)) -> i64
+    (if (and (fx> i 0) (fx< i (len st)) (fx= (fxand (byte st i) 192) 128)) (utf8-floor st (fx- i 1)) i))
+
+  ;; Host-side OpenAI stop-string scan over held (text kept back from earlier chunks) + text: returns
+  ;; (emit held1 hit-p). On a hit, emit is the text before the earliest stop match (the stop string and everything
+  ;; after it are dropped); otherwise the last (longest stop - 1) bytes stay held back, cut on a UTF-8 boundary, so a
+  ;; stop split across token chunks is still caught, and final-p flushes everything.
+  (def tp4-stop-feed ((held str) (text str) (stops (list str)) (final-p bool)) -> (list any)
+    (let* ((comb (cat held text)) (idx (earliest-stop comb stops -1)))
+      (cond
+        ((fx>= idx 0) (list (sub comb 0 idx) "" t))
+        (final-p (list comb "" nil))
+        (t (let* ((n (len comb)) (cut (utf8-floor comb (imax 0 (fx- n (fx- (max-stop-len stops 1) 1))))))
+             (list (sub comb 0 cut) (sub comb cut n) nil))))))
+
+  ;; Removes client rid (owned by cpid) from the engine state's client and pid maps.
+  (def- drop-client ((st any) (rid i64) (cpid pid)) -> any
+    (put (put st 'clients (map-del (get st 'clients) rid)) 'pid-to-req (del-pid-req (get st 'pid-to-req) cpid rid)))
+
+  ;; Pushes a (cpid . (chunk rid txt)) message onto outbox box when txt is non-empty.
+  (def- box-chunk ((box (list any)) (cpid pid) (rid i64) (txt str)) -> (list any)
+    (if (fx> (len txt) 0) (cons (cons cpid (list 'chunk rid txt)) box) box))
+
+  ;; Applies one emission to a client with stop strings: held-back scan, early "stop" finish (aborting the
+  ;; sequence so its KV blocks return to the pool) or normal finish; returns (st1 . box1).
+  (def- client-stop-emit ((st any) (cl any) (em (list any)) (s0 str) (pend1 any) (box (list any))) -> (pair any (list any))
+    (let* ((rid (nth 0 em)) (fin (nth 2 em)) (cpid (get cl 'pid))
+           (txt (if fin (cat s0 (l3t/l3tok-utf8-flush pend1)) s0))
+           (fr (tp4-stop-feed (get cl 'held) txt (get cl 'stops) fin))
+           (b1 (box-chunk box cpid rid (nth 0 fr))))
+      (cond
+        ((or (nth 2 fr) fin)
+         (let ((st1 (if (and (nth 2 fr) (not fin)) (put st 'sched (tp4-sched-abort (get st 'sched) rid)) st)))
+           (cons (drop-client st1 rid cpid)
+                 (cons (cons cpid (list 'done rid (if (nth 2 fr) "stop" (nth 3 em)) (nth 4 em) (nth 5 em) (nth 6 em))) b1))))
+        (t (cons (put st 'clients (put (get st 'clients) rid (put (put cl 'utf8 pend1) 'held (nth 1 fr)))) b1)))))
+
+  ;; Applies one emission to its client: decodes the token with the state's tokenizer (tok < 0 means no text), assembles UTF-8, and either
+  ;; streams it directly (no stop strings: zero extra work) or through the stop scan; returns (st1 . box1).
+  (def- client-emit ((st any) (cl any) (em (list any)) (box (list any))) -> (pair any (list any))
+    (let* ((rid (nth 0 em)) (tk (nth 1 em)) (fin (nth 2 em)) (reason (nth 3 em)) (cpid (get cl 'pid))
+           (eos-p (and fin (equal reason "stop")))
+           (raw (if (or eos-p (fx< tk 0)) ""
+                  (let ((r0 (l3t/l3tok-decode-id (get st 'tok) tk))) (if (and (get cl 'ignore-eos) (fx= (len r0) 0)) " " r0))))
+           (up (l3t/l3tok-utf8-push (get cl 'utf8) raw)))
+      (cond
+        ((not (null (map-get-or cl 'stops nil))) (client-stop-emit st cl em (car up) (cdr up) box))
+        (fin (let ((b1 (box-chunk (box-chunk box cpid rid (car up)) cpid rid (l3t/l3tok-utf8-flush (cdr up)))))
+               (cons (drop-client st rid cpid)
+                     (cons (cons cpid (list 'done rid reason (nth 4 em) (nth 5 em) (nth 6 em))) b1))))
+        (t (cons (put st 'clients (put (get st 'clients) rid (put cl 'utf8 (cdr up))))
+                 (box-chunk box cpid rid (car up)))))))
+
+  ;; Pure emission dispatcher (host-testable): applies emissions (rid tok fin reason plen hit gen) to the engine
+  ;; state's clients, decoding token ids with the state's 'tok tokenizer, and returns (st1 . outbox) with outbox a
+  ;; list of (client-pid . message) in send order.
+  (def tp4-dispatch-emits ((st any) (emits (list any))) -> (pair any (list any))
+    (dispatch-go st emits nil))
+
+  ;; Tail helper of tp4-dispatch-emits.
+  (def- dispatch-go ((st any) (emits (list any)) (box (list any))) -> (pair any (list any))
+    (if (null emits) (cons st (reverse box))
+      (let ((cl (map-get-or (get st 'clients) (nth 0 (car emits)) nil)))
+        (if (null cl)
+          (dispatch-go st (cdr emits) box)
+          (let ((r (client-emit st cl (car emits) box)))
+            (dispatch-go (car r) (cdr emits) (cdr r)))))))
+
+  ;; Sends every outbox message to its client green actor.
+  (def- send-box! ((box (list any))) -> bool (!io !actors)
+    (if (null box) t (progn (send (car (car box)) (cdr (car box))) (send-box! (cdr box)))))
+
   ;; Dispatches step emissions to waiting HTTP client green actors via lock-free mailboxes.
   (def- dispatch-emits! ((st any) (emits (list any))) -> any (!io !actors)
     (if (null emits) st
-      (let* ((em (car emits)) (rid (nth 0 em)) (tk (nth 1 em)) (fin (nth 2 em))
-             (reason (nth 3 em)) (plen (nth 4 em)) (hit (nth 5 em)) (gen (nth 6 em))
-             (cl (map-get-or (get st 'clients) rid nil)))
-        (if (null cl)
-          (dispatch-emits! st (cdr emits))
-          (let* ((cpid (get cl 'pid)) (tok (get st 'tok))
-                 (eos-p (and fin (equal reason "stop")))
-                 (raw (if eos-p "" (let ((r0 (l3t/l3tok-decode-id tok tk)))
-                                     (if (and (get cl 'ignore-eos) (fx= (len r0) 0)) " " r0))))
-                 (up (l3t/l3tok-utf8-push (get cl 'utf8) raw))
-                 (emit-s (car up)) (pend1 (cdr up)))
-            (if (fx> (len emit-s) 0) (send cpid (list 'chunk rid emit-s)) nil)
-            (if fin
-              (let ((tail (l3t/l3tok-utf8-flush pend1)))
-                (if (fx> (len tail) 0) (send cpid (list 'chunk rid tail)) nil)
-                (send cpid (list 'done rid reason plen hit gen))
-                (dispatch-emits!
-                  (put (put st 'clients (map-del (get st 'clients) rid))
-                       'pid-to-req (del-pid-req (get st 'pid-to-req) cpid rid))
-                  (cdr emits)))
-              (dispatch-emits!
-                (put st 'clients (put (get st 'clients) rid (put cl 'utf8 pend1)))
-                (cdr emits))))))))
+      (let ((r (tp4-dispatch-emits st emits)))
+        (send-box! (cdr r))
+        (car r))))
 
   ;; Handles one 'submit message from an HTTP green actor.
   (def- handle-submit! ((st any) (cpid pid) (spec any) (tag i64)) -> any (!io !actors)
@@ -723,7 +902,8 @@
          (let* ((rid (get st 'next-id))
                 (max-new (imin (get spec 'max-tokens) (fx- max-ctx plen)))
                 (sc1 (tp4-sched-submit (get st 'sched) rid prompt max-new (get spec 'ignore-eos)))
-                (cl (map 'pid cpid 'tag tag 'ignore-eos (get spec 'ignore-eos) 'utf8 (l3t/l3tok-utf8-new))))
+                (cl (map 'pid cpid 'tag tag 'ignore-eos (get spec 'ignore-eos) 'utf8 (l3t/l3tok-utf8-new)
+                         'stops (map-get-or spec 'stop nil) 'held "")))
            (monitor cpid)
            (send cpid (list 'submit-ok tag rid))
            (put (put (put (put st 'sched sc1) 'next-id (fx+ rid 1))
@@ -800,21 +980,22 @@
           (if (tp4-sched-idle-p (get st1 'sched))
             (engine-loop! st1)
             (let* ((pl (tp4-sched-plan (get st1 'sched)))
-                   (sc1 (nth 0 pl)) (segs (nth 1 pl)) (lrids (nth 2 pl))
-                   (pinfo (nth 3 pl)) (dirty (nth 4 pl)))
+                   (segs (nth 1 pl)) (lrids (nth 2 pl))
+                   (pinfo (nth 3 pl)) (dirty (nth 4 pl))
+                   (stf (dispatch-emits! (put st1 'sched (nth 0 pl)) (nth 5 pl))))
               (if (null segs)
                 (let ((w (recv-timeout 10)))
                   (if (null w)
-                    (engine-loop! (put st1 'sched sc1))
-                    (let ((r (handle-msg! (put st1 'sched sc1) (cdr w))))
+                    (engine-loop! stf)
+                    (let ((r (handle-msg! stf (cdr w))))
                       (if (car r) (shutdown-engine! (cdr r)) (engine-loop! (cdr r))))))
                 (progn
-                  (sync-dirty-bt! (get st1 'ss) (get st1 'eng) dirty)
-                  (let* ((outs (if (eq (get st1 'backend) 'qwen3-moe)
-                                 (q3tp4/q3tp4-step! (get st1 'ss) (get st1 'eng) segs)
-                                 (tp4/tp4-step! (get st1 'ss) (get st1 'eng) segs)))
-                         (ar (tp4-sched-apply-outs sc1 lrids outs pinfo))
-                         (st2 (dispatch-emits! (put st1 'sched (car ar)) (cdr ar))))
+                  (sync-dirty-bt! (get stf 'ss) (get stf 'eng) dirty)
+                  (let* ((outs (if (eq (get stf 'backend) 'qwen3-moe)
+                                 (q3tp4/q3tp4-step! (get stf 'ss) (get stf 'eng) segs)
+                                 (tp4/tp4-step! (get stf 'ss) (get stf 'eng) segs)))
+                         (ar (tp4-sched-apply-outs (get stf 'sched) lrids outs pinfo))
+                         (st2 (dispatch-emits! (put stf 'sched (car ar)) (cdr ar))))
                     (engine-loop! st2))))))))))
 
   ;; Cleanly shuts down HTTP server, verifies 0 KV/handle leaks across all 4 GPUs, and stops daemons.
