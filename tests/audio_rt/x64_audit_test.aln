@@ -17,6 +17,7 @@
 (import audio_rt.x64_obj_dec :as od)
 (import audio_rt.emit_x64 :as ex64)
 (import audio_rt.emit_x64_rt :as rt)
+(import audio_rt.emit_x64_vec :as vec)
 (import audio_rt.x64_audit :as au)
 
 ;; Replace byte range `[off, off + len(patch))` in `bs` with `patch`.
@@ -1167,11 +1168,96 @@
                      (m-oob32 (patch-span-nop bs obj ins-p 18 20
                                               (list (byte oob-bs 0) (byte oob-bs 1) (byte oob-bs 2) (byte oob-bs 3)
                                                     (byte oob-bs 4) (byte oob-bs 5) (byte oob-bs 6) (byte oob-bs 7)
-                                                    (byte oob-bs 8)))))
+                                                    (byte oob-bs 8))))
+                     ;; YMM5: inject aligned 32-byte `vmovaps [rsp + 64], ymm0` (in-bounds, `#GP` on 16B ABI stack!)
+                     (alg-bs (car (enc/buf-finish (enc/x-vmov256-mr (enc/buf-new) 17 (enc/RSP) 64 0) 0)))
+                     (m-alg32 (patch-span-nop bs obj ins-p 18 20
+                                              (list (byte alg-bs 0) (byte alg-bs 1) (byte alg-bs 2)
+                                                    (byte alg-bs 3) (byte alg-bs 4) (byte alg-bs 5)))))
                 (and (must-reject p m-ro-abs)
                      (must-reject p m-ro-lit)
                      (must-reject p m-nonfp)
-                     (must-reject p m-oob32)))))))))))
+                     (must-reject p m-oob32)
+                     (must-reject p m-alg32)))))))))))
+
+;; 12. YMM widening soundness regressions: reject loop-invariant `TF32x4` load, loop-carried RAW dependence,
+;;     duplicate accumulator `SSet`, shadowed accumulator, and 16B pinned `xmm14/15` read by 32B YMM op!
+(def- t-ymm-widen-soundness () -> bool
+  (let* ((v4 (ir/TF32x4))
+         (z4 (ir/XSplat v4 (ir/XF32 0)))
+         (o4 (ir/XSplat v4 (ir/XF32 1065353216)))
+         ;; Reject loop-invariant vector load (`XLoad TF32x4 p4 (IConst 0)`) inside widened loop
+         (st-inv (ir/make-step "n0" (ir/SKFrame) 0 1
+                   (list (ir/SLet "acc" v4 z4)
+                         (ir/SFor "i" 2
+                           (list (ir/SLet "a" v4 (ir/XLoad v4 "p4" (ir/IConst 0)))
+                                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") (ir/XVar "a")))))
+                         (ir/SOut 0 (ir/XHadd v4 (ir/XVar "acc"))))))
+         ;; Reject loop-carried RAW dependence (`SStore st[4*i+4]` + `XLoad st[4*i]`)
+         (st-raw (ir/make-step "n0" (ir/SKFrame) 0 1
+                   (list (ir/SLet "acc" v4 z4)
+                         (ir/SFor "i" 2
+                           (list (ir/SLet "v" v4 (ir/XLoad v4 "st" (ir/IMulc 4 (ir/IVar "i"))))
+                                 (ir/SStore v4 "st" (ir/IAdd (ir/IMulc 4 (ir/IVar "i")) (ir/IConst 4)) (ir/XVar "v"))
+                                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") (ir/XVar "v")))))
+                         (ir/SOut 0 (ir/XHadd v4 (ir/XVar "acc"))))))
+         ;; Reject duplicate `SSet` to same accumulator (breaks 0-ULP addition order!)
+         (st-dup (ir/make-step "n0" (ir/SKFrame) 0 1
+                   (list (ir/SLet "acc" v4 z4)
+                         (ir/SFor "i" 2
+                           (list (ir/SLet "v" v4 (ir/XLoad v4 "p8" (ir/IMulc 4 (ir/IVar "i"))))
+                                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") (ir/XVar "v")))
+                                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") o4))))
+                         (ir/SOut 0 (ir/XHadd v4 (ir/XVar "acc"))))))
+         ;; Reject inner `SLet` shadowing outer accumulator name
+         (st-shd (ir/make-step "n0" (ir/SKFrame) 0 1
+                   (list (ir/SLet "acc" v4 z4)
+                         (ir/SFor "i" 2
+                           (list (ir/SLet "acc" v4 (ir/XLoad v4 "p8" (ir/IMulc 4 (ir/IVar "i"))))
+                                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") o4))))
+                         (ir/SOut 0 (ir/XHadd v4 (ir/XVar "acc"))))))
+         ;; Pinned-YMM (`pin-p=t`, `ymm-p=t`) kernel using `FAbs` emits 32B `vmovdqa ymm14/15` and passes audit;
+         ;; mutating `vmovdqa ymm14` (`VEX.L=1`) down to 16B `vmovdqa xmm14` (`VEX.L=0`) MUST be rejected!
+         (p-pin (let* ((regs (list (ir/make-region "p8" (ir/EF32) 8 16 (ir/KConst) "")))
+                       (vals (list (ev/VF 1.0) (ev/VF 2.0) (ev/VF 3.0) (ev/VF 4.0)
+                                   (ev/VF -5.0) (ev/VF -6.0) (ev/VF -7.0) (ev/VF -8.0)))
+                       (st (ir/make-step "n0" (ir/SKFrame) 0 1
+                             (list (ir/SLet "acc" v4 z4)
+                                   (ir/SFor "i" 2
+                                     (list (ir/SLet "v" v4 (ir/XLoad v4 "p8" (ir/IMulc 4 (ir/IVar "i"))))
+                                           (ir/SLet "a" v4 (ir/XFUn (ir/FAbs) v4 (ir/XVar "v")))
+                                           (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") (ir/XVar "a")))))
+                                   (ir/SOut 0 (ir/XHadd v4 (ir/XVar "acc"))))))
+                       (k (ir/make-kernel "adsp_ymm_pin" 16 0 1 (list 48000) 4 8 4 t 16384 regs (list st))))
+                  (sc/program-build k 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil
+                                    (list (sc/make-constinit "p8" vals)) nil)))
+         (pin-ok
+           (match (ex64/emit-x64-elf p-pin)
+             ((res/Err _) nil)
+             ((res/Ok bs)
+              (match (od/decode-x64-elf64 bs)
+                ((res/Err _) nil)
+                ((res/Ok obj)
+                 (let* ((s-proc (find-sym (od/decobj-syms obj) "adsp_ymm_pin_process"))
+                        (ins-p (if (null s-proc) nil
+                                 (match (dec/decode-span (od/decobj-text obj) (od/decsym-val s-proc)
+                                                         (fx+ (od/decsym-val s-proc) (od/decsym-size s-proc))
+                                                         (dec/MODE-DIRECT))
+                                   ((res/Ok xs) xs) (_ nil))))
+                        ;; Locate the 32B `vmovdqa ymm14, [rip+Lx64_abs_f32]` and flip VEX.L bit (byte +1 bit 2) 1 -> 0!
+                        (p14-off (find-insn-off ins-p
+                                   (lambda ((i dec/DecInsn)) -> bool
+                                     (and (fx= (dec/decinsn-op i) (dec/OP-VMOV)) (fx= (dec/decinsn-width i) 32)
+                                          (fx= (dec/decinsn-dst i) 14) (fx= (dec/decinsn-mem-base i) -2)))))
+                        (b1 (if (fx< p14-off 0) 0 (byte (od/decobj-text obj) (fx+ p14-off 1))))
+                        (m-pin16 (if (fx< p14-off 0) ""
+                                   (patch-text bs obj (fx+ p14-off 1) (mk-bs (list (fxxor b1 4)) (strbuf-new 1))))))
+                   (and (fx>= p14-off 0) (must-reject p-pin m-pin16)))))))))
+    (and (null (vec/step-try-widen-vec8 st-inv))
+         (null (vec/step-try-widen-vec8 st-raw))
+         (null (vec/step-try-widen-vec8 st-dup))
+         (null (vec/step-try-widen-vec8 st-shd))
+         pin-ok)))
 
 ;; Entry point: returns 0 on full pass, or bitmask of failed suites.
 (def main () -> i64
@@ -1186,5 +1272,6 @@
         (r8 (if (t-mutants-byte-reg-seals) 0 256))
         (r9 (if (t-mutants-low2-and-preexist) 0 512))
         (r10 (if (t-mutants-opus-h3-h5) 0 1024))
-        (r11 (if (t-mutants-ymm256) 0 2048)))
-    (fxor r0 (fxor r1 (fxor r2 (fxor r3 (fxor r4 (fxor r5 (fxor r6 (fxor r7 (fxor r8 (fxor r9 (fxor r10 r11)))))))))))))
+        (r11 (if (t-mutants-ymm256) 0 2048))
+        (r12 (if (t-ymm-widen-soundness) 0 4096)))
+    (fxor r0 (fxor r1 (fxor r2 (fxor r3 (fxor r4 (fxor r5 (fxor r6 (fxor r7 (fxor r8 (fxor r9 (fxor r10 (fxor r11 r12))))))))))))))

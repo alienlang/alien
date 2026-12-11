@@ -13,6 +13,7 @@
 (import audio_rt.obj_elf :as oe)
 (import audio_rt.obj_macho :as om)
 (import audio_rt.emit_a64 :as ea)
+(import audio_rt.emit_a64_expr :as eaex)
 
 ;; Unwrap lowered graph.
 (def- must-lower ((g gr/Graph)) -> sc/Program
@@ -178,10 +179,41 @@
          (match (ea/emit-a64-elf p-na) ((res/Ok _) t) (_ nil))
          (match (ea/emit-a64-elf p-nc) ((res/Ok _) t) (_ nil)))))
 
+;; 4. AArch64 NEON soundness regressions: `fold-mul2-body` must invalidate mutated `2.0` locals across
+;;    `SIf`/`SFor` (never folding post-mutation `two * x -> x + x`), and `eval-xfma` / `fin-vars` emit cleanly.
+(def- t-a64-soundness () -> bool
+  (let* ((f32 (ir/TF32))
+         (two (ir/XF32 1073741824))
+         (three (ir/XF32 1077936128))
+         (hs (list (ir/SLet "two" f32 two)))
+         (bd-if (list (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XF32 0) (ir/XIn 0)) (list (ir/SSet "two" three)) nil)
+                      (ir/SLet "x" f32 (ir/XIn 0))
+                      (ir/SOut 0 (ir/XFBin (ir/FMul) f32 (ir/XVar "two") (ir/XVar "x")))))
+         (bd-for (list (ir/SLet "x" f32 (ir/XIn 0))
+                       (ir/SFor "i" 2
+                         (list (ir/SOut 0 (ir/XFBin (ir/FMul) f32 (ir/XVar "two") (ir/XVar "x")))
+                               (ir/SSet "two" three)))))
+         ;; Neither mutated case may fold `FMul` into `FAdd`!
+         (if-ok (equal (eaex/fold-mul2-body hs bd-if) bd-if))
+         (for-ok (equal (eaex/fold-mul2-body hs bd-for) bd-for))
+         ;; `fin-vars` across `SIf` mutation of `b` before `pmax(denan(in1, b), b)` emits and audits cleanly
+         (p-fv (let* ((body (list (ir/SLet "b" f32 (ir/XF32 0))
+                                  (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XF32 0) (ir/XIn 1))
+                                    (list (ir/SSet "b" (ir/XIn 0))) nil)
+                                  (ir/SOut 0 (ir/XFBin (ir/FPmax) f32
+                                                       (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 (ir/XIn 1) (ir/XIn 1))
+                                                                   (ir/XIn 1) (ir/XVar "b"))
+                                                       (ir/XVar "b")))))
+                      (st (ir/make-step "n0" (ir/SKFrame) 2 1 body))
+                      (k (ir/make-kernel "adsp_a64_fv" 16 2 1 (list 48000) 4 8 4 t 16384 nil (list st))))
+                 (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
+                                   (list (sc/WireOut 0 0)) nil nil nil))))
+    (and if-ok for-ok (check-prog-emit p-fv))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64
   (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Main entry point.
 (def main () -> i64
-  (first-fail (list (t-emit-certified) (t-reject-unfused) (t-regalloc-regressions)) 1))
+  (first-fail (list (t-emit-certified) (t-reject-unfused) (t-regalloc-regressions) (t-a64-soundness)) 1))
