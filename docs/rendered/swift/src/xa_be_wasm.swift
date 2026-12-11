@@ -942,7 +942,10 @@ func xaBeWasmValP(_ name: Any?, _ valtbl: Any?) -> Any? {
 
 /// Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
 func xaBeWasmRtNogcP(_ nm: Any?) -> Any? {
-    return ((Int64(nm.count) >= 8 && sub(nm, 0, 8) == "rt_wasm_" && !(nm == "rt_wasm_retguard")) ||
+    return ((Int64(nm.count) >= 8 &&
+            sub(nm, 0, 8) == "rt_wasm_" &&
+            !(nm == "rt_wasm_retguard") &&
+            !(nm == "rt_wasm_f64_from_num")) ||
         nm == "rt_rem_slot" ||
         xaBeA64RtNogcP(nm) != nil)
 }

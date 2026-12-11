@@ -1183,7 +1183,8 @@ pub fn xa_be_wasm_val_p(name: Val, valtbl: Val) -> Val {
 pub fn xa_be_wasm_rt_nogc_p(nm: Val) -> Val {
     if ((nm.len() >= 8) &&
             ((&nm[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_wasm_") &&
-            (!(nm == "rt_wasm_retguard"))) {
+            (!(nm == "rt_wasm_retguard")) &&
+            (!(nm == "rt_wasm_f64_from_num"))) {
         true
     } else {
         (if (nm == "rt_rem_slot") { true } else { xa_be_a64_rt_nogc_p(nm) })
