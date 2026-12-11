@@ -672,12 +672,14 @@ build/alien-mvc: $(MVC_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
 
 # Native compiled AlienOS boot/package release tool (promoted from tools/scripts/alien-pkg.aln).
-PKG_CLI_SRCS := tools/scripts/alien-pkg.aln lib/str.aln lib/sh.aln lib/result.aln \
-	lib/crypto.aln lib/crypto_hash.aln lib/crypto_field25519.aln lib/crypto_scalar25519.aln \
-	lib/crypto_sha3.aln lib/crypto_ecc_vm.aln lib/crypto_mldsa.aln lib/crypto_mldsa_ntt.aln \
+PKG_CLI_SRCS := tools/scripts/alien-pkg.aln tools/scripts/alien_pkg_m5.aln lib/str.aln lib/sh.aln lib/result.aln \
+	lib/argon2.aln lib/crypto.aln lib/crypto_safe.aln lib/crypto_aes_ct.aln lib/crypto_hash.aln \
+	lib/crypto_field25519.aln lib/crypto_scalar25519.aln lib/crypto_sha3.aln lib/crypto_ecc_vm.aln \
+	lib/crypto_hpke.aln lib/crypto_mldsa.aln lib/crypto_mldsa_ntt.aln lib/crypto_mlkem.aln lib/crypto_mlkem_ntt.aln \
 	lib/os_sys.aln lib/os_access.aln lib/os_access_profiles.aln lib/os_access_cert.aln \
-	lib/os_boot_access.aln lib/os_boot_codec.aln lib/os_boot_blob.aln lib/os_boot_sig.aln \
-	lib/os_boot_policy.aln lib/os_boot_policy_wire.aln
+	lib/os_boot_access.aln lib/os_boot_sm.aln lib/os_boot_m5_sm.aln lib/os_boot_codec.aln lib/os_boot_blob.aln \
+	lib/os_boot_sig.aln lib/os_boot_kdf.aln lib/os_boot_ctl.aln lib/os_boot_policy.aln lib/os_boot_policy_wire.aln \
+	lib/os_keystore_be.aln lib/os_keystore.aln lib/os_keystore_user.aln lib/os_pkg_install.aln lib/os_boot_ops_v2.aln
 build/alien-pkg: $(PKG_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 	@$(call cached-tool,alien-pkg,$(PKG_CLI_SRCS) build/alien Makefile,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --shake --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
@@ -1525,7 +1527,7 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	build/alien-run --lib-dir lib tests/run_os_bpk_modularity_test.aln $(BPK_MODULARITY_BASE_ARGS)
 
 # Run AlienOS Boot, Packages & Keystore native x86-64 -O2, Wasm32 & KVM Stage 1 benchmarks and regenerate bpk_results.json + SVGs.
-bench-alienboot: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
+bench-alienboot: build/alien-compiler build/alien build/alien-run build/alien-ir-verify build/alien-pkg
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib bench/alien_os/run_bpk_bench.aln
 
