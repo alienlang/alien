@@ -112,11 +112,11 @@
        (res/Err "ERR_QUOTA: concurrent SSE connection cap (4) exceeded"))
       (t (u/sec-url-parse raw-url (u/url-default-policy)))))
 
-  (def- extract-path ((can str)) -> str
-    (let ((s1 (string-find can "://" 0)))
-      (if (fx< s1 0) "/"
-        (let ((sl (bytes-find-byte can (fx+ s1 3) 47)))
-          (if (fx< sl 0) "/" (sub can sl (len can)))))))
+  (def- extract-path ((su u/SafeUrl)) -> str
+    (let* ((p0 (u/safeurl-path su))
+           (p (if (fx= (len p0) 0) "/" p0))
+           (q (u/safeurl-query su)))
+      (if (fx= (len q) 0) p (cat p "?" q))))
 
   (def v18-ws-build-upgrade-req ((su u/SafeUrl) (origin str) (ws-key-b64 str)) -> (res/Result str str)
     (match (canonical-origin origin)
@@ -126,7 +126,7 @@
               (host (u/origin-host orig))
               (port (u/origin-port orig))
               (host-hdr (if (fx= port 443) host (cat host ":" (str port))))
-              (path (extract-path (u/safeurl-canonical su))))
+              (path (extract-path su)))
          (if (or (fx= (len ws-key-b64) 0) (fx> (len ws-key-b64) 64) (has-ctl? ws-key-b64 0 (len ws-key-b64)))
            (res/Err "ERR_INVAL: invalid WebSocket handshake key")
            (res/Ok (cat "GET " path " HTTP/1.1\r\n"
@@ -137,9 +137,21 @@
                         "Sec-WebSocket-Key: " ws-key-b64 "\r\n"
                         "Sec-WebSocket-Version: 13\r\n\r\n")))))))
 
-  ;; Parse HTTP/1.1 headers rejecting > 64 headers fail-closed and marking duplicate singleton headers with `"__DUP__"`.
+  ;; Parse HTTP/1.1 headers rejecting > 64 headers, obs-fold/missing-colon lines, and non-tchar field names (RFC 9112 §5.1).
   (def- singleton-hdr? ((k str)) -> bool
     (or (equal k "access-control-allow-origin") (equal k "sec-websocket-accept") (equal k "content-type")))
+
+  (def- hdr-tchar? ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
+        (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42)
+        (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+
+  (def- valid-hdr-name? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx= n 0) nil)
+      ((fx>= i n) t)
+      ((hdr-tchar? (byte s i)) (valid-hdr-name? s (fx+ i 1) n))
+      (t nil)))
 
   (def- parse-http-hdrs-go ((s str) (i i64) (n i64) (cnt i64) (acc (map str str))) -> (res/Result (map str str) str)
     (cond
@@ -152,12 +164,18 @@
               (ni (if (fx< cr 0) n (fx+ cr 2)))
               (col (bytes-find-byte ln 0 58)))
          (if (fx<= col 0)
-           (parse-http-hdrs-go s ni n (fx+ cnt 1) acc)
-           (let* ((k (bytes-ascii-downcase (trim-ws (sub ln 0 col))))
-                  (v (trim-ws (sub ln (fx+ col 1) (len ln))))
-                  (nv (if (and (has acc k) (singleton-hdr? k)) "__DUP__"
-                        (if (has acc k) (cat (get acc k) ", " v) v))))
-             (parse-http-hdrs-go s ni n (fx+ cnt 1) (put acc k nv))))))))
+           (res/Err "ERR_PROTO: malformed HTTP header line (missing colon or obs-fold)")
+           (let ((raw-k (sub ln 0 col)))
+             (if (not (valid-hdr-name? raw-k 0 (len raw-k)))
+               (res/Err "ERR_PROTO: invalid HTTP header field-name (whitespace or non-tchar before colon)")
+               (let* ((k (bytes-ascii-downcase raw-k))
+                      (v (trim-ws (sub ln (fx+ col 1) (len ln))))
+                      (nv
+                        (cond
+                          ((and (has acc k) (singleton-hdr? k)) "__DUP__")
+                          ((has acc k) (cat (get acc k) ", " v))
+                          (t v))))
+                 (parse-http-hdrs-go s ni n (fx+ cnt 1) (put acc k nv))))))))))
 
   ;; Exact delimited status-line match: `prefix` (len 12, e.g. "HTTP/1.1 101") followed by EOL or ASCII space.
   (def- status-line-is? ((st str) (prefix str)) -> bool
@@ -235,7 +253,8 @@
     (let ((n (len wire)))
       (if (fx< n 2)
         (res/Err "ERR_INVAL: truncated WS frame")
-        (let* ((b0 (byte wire 0)) (b1 (byte wire 1))
+        (let* ((b0 (byte wire 0))
+               (b1 (byte wire 1))
                (fin (not (fx= (fxand b0 128) 0)))
                (rsv (fxand b0 112))
                (op (fxand b0 15))
@@ -265,20 +284,21 @@
                    (t (res/Ok (cons (make-wsframev18 fin op (sub wire 4 (fx+ 4 plen)))
                                     (sub wire (fx+ 4 plen) n))))))))
             (t
-             (if (fx< n 10)
-               (res/Err "ERR_INVAL: truncated WS 64-bit length")
-               (if (or (not (fx= (byte wire 2) 0)) (not (fx= (byte wire 3) 0))
-                       (not (fx= (byte wire 4) 0)) (not (fx= (byte wire 5) 0)))
-                 (res/Err "ERR_QUOTA: WS 64-bit length exceeds 64 KiB cap")
-                 (let ((plen (fxor (fxshl (byte wire 6) 24)
-                                   (fxor (fxshl (byte wire 7) 16)
-                                         (fxor (fxshl (byte wire 8) 8) (byte wire 9))))))
-                   (cond
-                     ((not (ws-gate-ok? t t t t t t plen 0 0))
-                      (res/Err "ERR_QUOTA: WS frame exceeds 64 KiB cap"))
-                     ((fx< n (fx+ 10 plen)) (res/Err "ERR_INVAL: truncated WS payload"))
-                     (t (res/Ok (cons (make-wsframev18 fin op (sub wire 10 (fx+ 10 plen)))
-                                      (sub wire (fx+ 10 plen) n))))))))))))))
+             (cond
+               ((fx< n 10) (res/Err "ERR_INVAL: truncated WS 64-bit length"))
+               ((or (not (fx= (byte wire 2) 0)) (not (fx= (byte wire 3) 0))
+                    (not (fx= (byte wire 4) 0)) (not (fx= (byte wire 5) 0)))
+                (res/Err "ERR_QUOTA: WS 64-bit length exceeds 64 KiB cap"))
+               (t
+                (let ((plen (fxor (fxshl (byte wire 6) 24)
+                                  (fxor (fxshl (byte wire 7) 16)
+                                        (fxor (fxshl (byte wire 8) 8) (byte wire 9))))))
+                  (cond
+                    ((not (ws-gate-ok? t t t t t t plen 0 0))
+                     (res/Err "ERR_QUOTA: WS frame exceeds 64 KiB cap"))
+                    ((fx< n (fx+ 10 plen)) (res/Err "ERR_INVAL: truncated WS payload"))
+                    (t (res/Ok (cons (make-wsframev18 fin op (sub wire 10 (fx+ 10 plen)))
+                                     (sub wire (fx+ 10 plen) n))))))))))))))
 
   (def v18-ws-decode-server-frame ((wire str)) -> (res/Result WsFrameV18 str)
     (match (v18-ws-decode-server-frame-ex wire)
@@ -293,12 +313,21 @@
           ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
           (t -1)))
 
+  ;; Verify trailing bytes after chunk-size hex digits contain only optional OWS followed by EOL or `;chunk-ext` (RFC 9112 §7.1.1).
+  (def- chunk-ext-tail-ok? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 32) (fx= b 9)) (chunk-ext-tail-ok? s (fx+ i 1) end))
+          ((fx= b 59) t)
+          (t nil)))))
+
   (def- parse-hex-chunk ((s str) (i i64) (end i64) (acc i64) (cnt i64)) -> i64
     (if (fx>= i end)
       (if (fx= cnt 0) -1 acc)
       (let ((b (byte s i)))
         (if (or (fx= b 59) (fx= b 32) (fx= b 9))
-          (if (fx= cnt 0) -1 acc)
+          (if (and (fx> cnt 0) (chunk-ext-tail-ok? s i end)) acc -1)
           (let ((h (hex-val b)))
             (if (or (fx< h 0) (fx>= cnt 6)) -1
               (parse-hex-chunk s (fx+ i 1) end (fx+ (fxshl acc 4) h) (fx+ cnt 1))))))))
@@ -349,33 +378,40 @@
            (equal (sub ct 0 17) "text/event-stream")
            (or (fx= n 17) (fx= (byte ct 17) 59) (fx= (byte ct 17) 32) (fx= (byte ct 17) 9)))))
 
-  ;; Exact SSE HTTP 200 + `Content-Type: text/event-stream` + duplicate-ACAO rejection + CORS + chunked decoding.
+  ;; Exact SSE HTTP 200 + `Content-Type: text/event-stream` + canonical-origin CORS (rejecting opaque `"null"`) + chunked decoding.
   (def v18-sse-validate-http-resp ((raw str) (target-origin str) (page-origin str)) -> (res/Result str str)
     (let ((sep (string-find raw "\r\n\r\n" 0)))
       (if (fx< sep 12)
         (res/Err "ERR_PROTO: malformed SSE HTTP response")
-        (let* ((eol (string-find raw "\r\n" 0))
-               (st-line (if (fx< eol 0) "" (sub raw 0 eol)))
-               (hdr-blk (if (fx< eol 0) "" (sub raw (fx+ eol 2) sep))))
-          (match (parse-http-hdrs-go hdr-blk 0 (len hdr-blk) 0 (map))
-            ((res/Err e) (res/Err e))
-            ((res/Ok hdrs)
-             (let* ((ct (bytes-ascii-downcase (get-or hdrs "content-type" "")))
-                    (acao (get-or hdrs "access-control-allow-origin" ""))
-                    (te (get-or hdrs "transfer-encoding" ""))
-                    (st-ok (or (status-line-is? st-line "HTTP/1.1 200")
-                               (status-line-is? st-line "HTTP/1.0 200")))
-                    (ct-ok (and (not (equal ct "__DUP__")) (ct-is-sse? ct)))
-                    (cors-ok (or (equal target-origin page-origin)
-                                 (and (not (equal acao "__DUP__"))
-                                      (or (equal acao "*") (equal acao page-origin)))))
-                    (raw-body (sub raw (fx+ sep 4) (len raw))))
-               (cond
-                 ((not st-ok) (res/Err "ERR_PROTO: SSE response status is not delimited HTTP 200"))
-                 ((not ct-ok) (res/Err "ERR_PROTO: SSE Content-Type is not text/event-stream"))
-                 ((not cors-ok) (res/Err "ERR_CORS: cross-origin SSE denied without unique matching Access-Control-Allow-Origin"))
-                 ((wsw/header-has-token-ci te "chunked") (v18-http-dechunk raw-body))
-                 (t (res/Ok raw-body))))))))))
+        (match (canonical-origin target-origin)
+          ((res/Err e) (res/Err e))
+          ((res/Ok ctgt)
+           (match (canonical-origin page-origin)
+             ((res/Err e) (res/Err e))
+             ((res/Ok cpage)
+              (let* ((eol (string-find raw "\r\n" 0))
+                     (st-line (if (fx< eol 0) "" (sub raw 0 eol)))
+                     (hdr-blk (if (fx< eol 0) "" (sub raw (fx+ eol 2) sep))))
+                (match (parse-http-hdrs-go hdr-blk 0 (len hdr-blk) 0 (map))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok hdrs)
+                   (let* ((ct (bytes-ascii-downcase (get-or hdrs "content-type" "")))
+                          (acao (get-or hdrs "access-control-allow-origin" ""))
+                          (te (bytes-ascii-downcase (trim-ws (get-or hdrs "transfer-encoding" ""))))
+                          (st-ok (or (status-line-is? st-line "HTTP/1.1 200")
+                                     (status-line-is? st-line "HTTP/1.0 200")))
+                          (ct-ok (and (not (equal ct "__DUP__")) (ct-is-sse? ct)))
+                          (cors-ok (or (equal ctgt cpage)
+                                       (and (not (equal acao "__DUP__"))
+                                            (or (equal acao "*") (equal acao cpage)))))
+                          (raw-body (sub raw (fx+ sep 4) (len raw))))
+                     (cond
+                       ((not st-ok) (res/Err "ERR_PROTO: SSE response status is not delimited HTTP 200"))
+                       ((not ct-ok) (res/Err "ERR_PROTO: SSE Content-Type is not text/event-stream"))
+                       ((not cors-ok) (res/Err "ERR_CORS: cross-origin SSE denied without unique matching Access-Control-Allow-Origin"))
+                       ((fx= (len te) 0) (res/Ok raw-body))
+                       ((equal te "chunked") (v18-http-dechunk raw-body))
+                       (t (res/Err "ERR_PROTO: unsupported or compound Transfer-Encoding rejected"))))))))))))))
 
   (def- strip-cr ((s str)) -> str
     (let ((n (len s)))
@@ -581,7 +617,7 @@
                  (port (u/origin-port orig))
                  (tmo (if (fx< timeout-ms 100) 5000 timeout-ms))
                  (host-hdr (if (fx= port 443) host (cat host ":" (str port))))
-                 (path (extract-path (u/safeurl-canonical su)))
+                 (path (extract-path su))
                  (req (cat "GET " path " HTTP/1.1\r\nHost: " host-hdr "\r\nOrigin: " corig
                            "\r\nAccept: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")))
             (match (resolve-and-pin host port tmo)
