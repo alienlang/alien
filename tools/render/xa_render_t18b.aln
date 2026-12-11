@@ -150,12 +150,14 @@
                       (lambda (x) (and (pairp x) (symbolp (car x)) (equal (str (car x)) ":alien-eff-params")))))))
       (if (null hit) nil (cdr hit)))))
 
-;; Format a single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
+;; Format a sanitized single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
 (def xar-t18b-trait-eff-comment (f (pfx str)) -> str
   (let ((es (xar-t18b-trait-effs f)))
     (if (null es)
       ""
-      (cat pfx "Effects: " (string-join (xar-map-list es (lambda (e) (str e))) " ") "\n"))))
+      (let ((raw (string-join (xar-map-list es (lambda (e) (str e))) " "))
+            (is-blk (equal pfx " * ")))
+        (cat pfx "Effects: " (xar-cpp-sanitize-comment raw is-blk) "\n")))))
 
 ;; Return true when a trait form was marked `(:alien-t18b-dyn)` by the T18B pre-pass.
 (def xar-t18b-trait-is-dyn-p (f) -> bool
