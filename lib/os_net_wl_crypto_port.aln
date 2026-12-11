@@ -15,6 +15,8 @@
     wl-crypto-slot-wipe-free! wl-crypto-slot-wipe-session!
     wl-crypto-exec-op wl-crypto-exec-op-commit wl-crypto-exec-batch!
     wl-crypto-derive-local-mac wl-crypto-format-local-mac-bytes
+    wl-crypto-vault-load-ltk wl-crypto-ble-resolve-rpa
+    wl-crypto-sae-ext-group20 wl-crypto-aes256-kw-unwrap
     wl-crypto-slot-count wl-crypto-ct-eq)
 
   (import os_sys :as os)
@@ -292,4 +294,52 @@
       ((fx> (len ssid) 32) (res/Err (os/os-err "ERR_ARG" "ssid exceeds 32 bytes")))
       ((not (wl-crypto-slot-live-p port boot-mac-slot))
        (res/Err (os/os-err "ERR_STALE" "boot-mac-slot not live")))
-      (t (res/Err "ERR_NOSYS: C-WL5 boot_mac_secret pending")))))
+      (t (res/Err "ERR_NOSYS: C-WL5 boot_mac_secret pending"))))
+
+  ;; Blindly load a bonded BLE LTK from AlienKey Vault into a locked KeySlotId (PREREQ-BLE-BOND fail-closed).
+  (def wl-crypto-vault-load-ltk ((port WlCryptoPort) (bond-slot-id i64) (expected-epoch i64)
+                                 (vault-lock-state i64) (vault-lock-ep i64) (expected-vault-ep i64)
+                                 (dst-slot abi/KeySlotId)) -> (res/Result bool str) !ffi
+    (cond
+      ((or (fx< bond-slot-id 1) (fx< expected-epoch 1))
+       (res/Err (os/os-err "ERR_ARG" "invalid bond_slot_id or expected_epoch")))
+      ((or (not (fx= vault-lock-state 0)) (not (fx= vault-lock-ep expected-vault-ep)))
+       (res/Err (os/os-err "ERR_PERM" "WlVaultGateLock rejected bonded LTK load")))
+      ((not (wl-crypto-slot-live-p port dst-slot))
+       (res/Err (os/os-err "ERR_STALE" "dst-slot not live")))
+      (t (res/Err "ERR_NOSYS: PREREQ-BLE-BOND VLT-KIND-OS-BLE-BOND pending"))))
+
+  ;; Host-side BLE RPA resolution via locked peer IRK slot using AES-128 ah() (C-WL2 fail-closed).
+  (def wl-crypto-ble-resolve-rpa ((port WlCryptoPort) (peer-irk-slot abi/KeySlotId)
+                                  (rpa6 str)) -> (res/Result bool str) !ffi
+    (cond
+      ((not (fx= (len rpa6) 6))
+       (res/Err (os/os-err "ERR_SIZE" "rpa6 must be exactly 6 bytes")))
+      ((not (fx= (fxand (byte rpa6 5) 192) 64))
+       (res/Err (os/os-err "ERR_ARG" "rpa6 lacks RPA top bits 01")))
+      ((not (wl-crypto-slot-live-p port peer-irk-slot))
+       (res/Err (os/os-err "ERR_STALE" "peer-irk-slot not live")))
+      (t (res/Err "ERR_NOSYS: C-WL2 AES-128 ah() RPA resolution pending"))))
+
+  ;; Derive SAE-EXT-KEY Group 20 P-384 KDF-SHA-384-768/704 slots via locked custody (C-WL6 fail-closed).
+  (def wl-crypto-sae-ext-group20 ((port WlCryptoPort) (ss-slot abi/KeySlotId)
+                                  (dst-kck abi/KeySlotId) (dst-pmk abi/KeySlotId))
+      -> (res/Result bool str) !ffi
+    (cond
+      ((or (not (wl-crypto-slot-live-p port ss-slot))
+           (not (wl-crypto-slot-live-p port dst-kck))
+           (not (wl-crypto-slot-live-p port dst-pmk)))
+       (res/Err (os/os-err "ERR_STALE" "SAE-EXT-KEY Group 20 slot not live")))
+      (t (res/Err "ERR_NOSYS: C-WL6 P-384 / KDF-SHA-384 pending"))))
+
+  ;; Unwrap 32-byte GCMP-256/BIP-GMAC-256 KDE key material with 32-byte KEK (C-WL6 fail-closed).
+  (def wl-crypto-aes256-kw-unwrap ((port WlCryptoPort) (kek-slot abi/KeySlotId)
+                                   (wrapped str) (dst-slot abi/KeySlotId))
+      -> (res/Result bool str) !ffi
+    (cond
+      ((or (fx< (len wrapped) 24) (not (fx= (fxand (len wrapped) 7) 0)))
+       (res/Err (os/os-err "ERR_SIZE" "AES-256-KW ciphertext must be >= 24 bytes and multiple of 8")))
+      ((or (not (wl-crypto-slot-live-p port kek-slot))
+           (not (wl-crypto-slot-live-p port dst-slot)))
+       (res/Err (os/os-err "ERR_STALE" "AES-256-KW slot not live")))
+      (t (res/Err "ERR_NOSYS: C-WL6 AES-256-KW pending")))))

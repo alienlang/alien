@@ -30,10 +30,12 @@
     ble-lesc-on-pairing-rsp ble-lesc-on-public-key ble-lesc-on-confirm ble-lesc-on-random
     ble-lesc-bind-crypto-f4-g2 ble-lesc-consent-target-digest
     ble-lesc-verify-confirm-and-consent ble-lesc-bind-crypto-f6
-    ble-lesc-on-dhkey-check)
+    ble-lesc-on-dhkey-check ble-lesc-start-pairing-v4 ble-lesc-on-pairing-rsp-v4
+    ble-lesc-on-dhkey-check-v4 blelescsession-peer-bonding-flag)
 
   (import os_net_wl_abi :as abi)
   (import os_net_wl_access :as wla)
+  (import os_net_wl_v4_access :as wla4)
   (import crypto :as cr)
   (import result :as res)
 
@@ -806,4 +808,122 @@
                         (blelescsession-peer-auth-req sess)
                         (blelescsession-entropy-ok sess)
                         (blelescsession-numeric-code sess)
-                        t t t (blelescsession-slots sess)))))))))))
+                        t t t (blelescsession-slots sess))))))))))
+
+  ;; --- 6. Additive v4 Bonded LESC Dispatcher (AuthReq=0x0D, Init/RespKeyDist=0x02, WL4-R11) ---
+
+  ;; Advance phase 0 -> 1 for v4 bonded pairing (allow-bond=1 emits AuthReq=0x0D, IdKey=0x02; 0 delegates to v3).
+  (def ble-lesc-start-pairing-v4 ((sess BleLescSession) (allow-bond i64) (entropy-ok i64))
+      -> (res/Result (pair BleLescSession str) str)
+    (if (fx= allow-bond 0)
+      (ble-lesc-start-pairing sess entropy-ok)
+      (let ((params (make-blepairingparams (SMP-IO-DISPLAY-YESNO) 0 13 16 2 2)))
+        (cond
+          ((not (fx= allow-bond 1)) (res/Err "ERR_ARG: allow-bond must be 0 or 1"))
+          ((not (fx= (blelescsession-phase sess) (BLE-LESC-PHASE-INIT)))
+           (res/Err "ERR_STATE: ble-lesc-start-pairing-v4 requires phase 0"))
+          ((not (ble-lesc-slots-distinct-p (blelescsession-slots sess)))
+           (res/Err "ERR_ARG: BLE LESC key slots are not distinct"))
+          ((not (wla4/os-wl-v4-ble-bond-pair-ok 1 1 1 16 16 1 1 1 1 1 0 0 entropy-ok 1))
+           (res/Err "ERR_RIGHTS: WL4-R11 rejected bonded start parameters"))
+          (t
+           (match (ble-lesc-encode-pairing-req params)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pdu)
+              (res/Ok (cons (make-blelescsession
+                              (BLE-LESC-PHASE-REQ-SENT)
+                              (blelescsession-boot-id sess) (blelescsession-radio-id sess)
+                              (blelescsession-conn-gen sess) (blelescsession-own-addr-type sess)
+                              (blelescsession-own-addr sess) (blelescsession-peer-addr-type sess)
+                              (blelescsession-peer-addr sess)
+                              "" "" "" "" "" "" "" "" "" -1 "" 0 0 1 16 0 0 13 entropy-ok -1 nil nil nil
+                              (blelescsession-slots sess))
+                            pdu)))))))))
+
+  ;; Validate an inbound 7-byte SMP Pairing Response for v4 bonded (0x0D/0x02/0x02) or v3 non-bonded flow.
+  (def ble-lesc-on-pairing-rsp-v4 ((sess BleLescSession) (pdu str) (allow-bond i64)
+                                   (entropy-ok i64)) -> (res/Result BleLescSession str)
+    (cond
+      ((fx= allow-bond 0) (ble-lesc-on-pairing-rsp sess pdu entropy-ok))
+      ((not (fx= (blelescsession-phase sess) (BLE-LESC-PHASE-REQ-SENT)))
+       (res/Err "ERR_STATE: ble-lesc-on-pairing-rsp-v4 requires phase 1"))
+      ((not (fx= (len pdu) 7)) (res/Err "ERR_SIZE: SMP Pairing Response must be 7 bytes"))
+      ((not (fx= (byte pdu 0) 2)) (res/Err "ERR_NET_PROTO: expected SMP Pairing Response opcode 0x02"))
+      (t
+       (let* ((io (byte pdu 1)) (oob (byte pdu 2)) (ar (byte pdu 3))
+              (ks (byte pdu 4)) (id (byte pdu 5)) (rd (byte pdu 6))
+              (sc (if (not (fx= (fxand ar 8) 0)) 1 0))
+              (mitm (if (not (fx= (fxand ar 4) 0)) 1 0))
+              (bf (if (not (fx= (fxand ar 1) 0)) 1 0)))
+         (cond
+           ((not (or (fx= io 1) (fx= io 4))) (res/Err "ERR_RIGHTS: bonded LESC requires NC IOcap"))
+           ((not (fx= oob 0)) (res/Err "ERR_RIGHTS: OOB forbidden"))
+           ((not (and (fx= id 2) (fx= rd 2)))
+            (res/Err "ERR_RIGHTS: bonded LESC requires exact InitKeyDist=0x02 and RespKeyDist=0x02"))
+           ((not (wla4/os-wl-v4-ble-bond-pair-ok sc mitm bf ks 16 1 1 1 1 1 0 0 entropy-ok allow-bond))
+            (res/Err "ERR_RIGHTS: WL4-R11 rejected bonded Pairing Response"))
+           (t
+            (res/Ok (make-blelescsession
+                      (BLE-LESC-PHASE-RSP-RX)
+                      (blelescsession-boot-id sess) (blelescsession-radio-id sess)
+                      (blelescsession-conn-gen sess) (blelescsession-own-addr-type sess)
+                      (blelescsession-own-addr sess) (blelescsession-peer-addr-type sess)
+                      (blelescsession-peer-addr sess)
+                      "" "" "" "" "" "" "" "" "" -1 ""
+                      sc mitm bf ks io oob ar entropy-ok -1 nil nil nil
+                      (blelescsession-slots sess)))))))))
+
+  ;; Verify 17-byte SMP DHKey Check (Eb) dispatching bonding=1 to WL4-R11 and bonding=0 to frozen Root 15.
+  (def ble-lesc-on-dhkey-check-v4 ((sess BleLescSession) (pdu str) (allow-bond i64))
+      -> (res/Result BleLescSession str)
+    (if (fx= (blelescsession-peer-bonding-flag sess) 0)
+      (ble-lesc-on-dhkey-check sess pdu)
+      (let ((exp-eb (blelescsession-port-expected-eb sess)))
+        (cond
+          ((not (fx= (blelescsession-phase sess) (BLE-LESC-PHASE-CONSENT-EA-SENT)))
+           (res/Err "ERR_STATE: ble-lesc-on-dhkey-check-v4 requires phase 6"))
+          ((or (not (blelescsession-consent-confirmed sess))
+               (not (fx= (len (blelescsession-consent-digest sess)) 32)))
+           (res/Err "ERR_PERM: Numeric Comparison consent not confirmed"))
+          ((not (fx= (len pdu) 17)) (res/Err "ERR_SIZE: SMP DHKey Check PDU must be 17 bytes"))
+          ((not (fx= (byte pdu 0) (SMP-DHKEY-CHECK)))
+           (res/Err "ERR_NET_PROTO: expected SMP DHKey Check opcode 0x0D"))
+          ((not (fx= (len exp-eb) 16)) (res/Err "ERR_STATE: port expected Eb not bound"))
+          (t
+           (let* ((peer-eb (sub pdu 1 17))
+                  (eb-ok (if (cr/ct-eq peer-eb exp-eb) 1 0)))
+             (cond
+               ((not (fx= eb-ok 1))
+                (res/Err "ERR_NET_PROTO: BLE LESC DHKey Check Eb constant-time check failed"))
+               ((not (wla4/os-wl-v4-ble-bond-pair-ok
+                       (blelescsession-peer-sc-flag sess)
+                       (blelescsession-peer-mitm-flag sess)
+                       (blelescsession-peer-bonding-flag sess)
+                       (blelescsession-peer-key-size sess)
+                       (blelescsession-peer-key-size sess)
+                       1 1 1 1 eb-ok 0 0 (blelescsession-entropy-ok sess) allow-bond))
+                (res/Err "ERR_RIGHTS: WL4-R11 bonded pairing completion check failed"))
+               (t
+                (res/Ok (make-blelescsession
+                          (BLE-LESC-PHASE-LTK-READY)
+                          (blelescsession-boot-id sess) (blelescsession-radio-id sess)
+                          (blelescsession-conn-gen sess) (blelescsession-own-addr-type sess)
+                          (blelescsession-own-addr sess) (blelescsession-peer-addr-type sess)
+                          (blelescsession-peer-addr sess)
+                          (blelescsession-own-pub-x sess) (blelescsession-own-pub-y sess)
+                          (blelescsession-peer-pub-x sess) (blelescsession-peer-pub-y sess)
+                          (blelescsession-own-rand sess) (blelescsession-peer-rand sess)
+                          (blelescsession-peer-confirm sess)
+                          (blelescsession-port-expected-cb sess) exp-eb
+                          (blelescsession-port-g2-code sess)
+                          (blelescsession-consent-digest sess)
+                          (blelescsession-peer-sc-flag sess)
+                          (blelescsession-peer-mitm-flag sess)
+                          (blelescsession-peer-bonding-flag sess)
+                          (blelescsession-peer-key-size sess)
+                          (blelescsession-peer-io-cap sess)
+                          (blelescsession-peer-oob sess)
+                          (blelescsession-peer-auth-req sess)
+                          (blelescsession-entropy-ok sess)
+                          (blelescsession-numeric-code sess)
+                          t t t (blelescsession-slots sess))))))))))))
