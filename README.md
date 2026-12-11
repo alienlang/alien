@@ -61,7 +61,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#4-games-aliengames">4. Games (AlienGames)</a></strong> (<a href="docs/ALIEN-GAMES-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/games/">Live Arcade</a> · <a href="docs/assets/alien-games-showcase.gif">Live GIF</a>)<br>
       • A pure, deterministic 2D &amp; 3D Wasm32 &amp; mobile game SDK with sub-frame live coding.<br>
-      • <strong>1.29x</strong> JS &amp; <strong>2.68x</strong> Go Wasm on 6.5k entities, <strong>25.7x</strong> smaller Wasm than Go, <strong>2.59 ms</strong> live edits, <strong>60</strong> public Lean proofs.
+      • <strong>1.29x</strong> JS &amp; <strong>2.68x</strong> Go Wasm on 6.5k entities, <strong>25.7x</strong> smaller Wasm than Go, <strong>2.34 ms</strong> live edits, <strong>60</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -1147,7 +1147,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
 - **[Alien Mobile Media Guide](docs/MEDIA-GUIDE.md):** Pure zero-dependency PNG, WebP (VP8/VP8L/ANIM), Baseline JPEG, GIF, BMP, EXIF D4 auto-orient, 3D LUT camera grading, C11 / SwiftPM / Android 15 JNI / zero-import Wasm32 SDK (`ext/media_mobile/`), `59` public Lean 4 proofs, [Media Studio](examples/media/studio/README.md), and [Showcase GIF](docs/assets/alien-media-showcase.gif).
 - **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`), freestanding C11, direct AArch64 NEON, Wasm32 SIMD128, WebRTC-parity voice stack (**7.05x** faster than WebRTC 1.3 AEC3), `217` Lean proofs, [DSP Studio source](examples/audio_rt/studio/), and [Showcase GIF](docs/assets/alien-audio-dsp-showcase.gif).
-- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `42.9 KiB` gz9 live compiler (`2.82 ms` p50 hot-reload), `22.4x` smaller Wasm than Go, `50` public Lean proofs, and [Live 7-Game Showcase](https://alienlang.github.io/alien/games/).
+- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `42.9 KiB` gz9 live compiler (`2.34 ms` p50 hot-reload), `25.7x` smaller Wasm than Go, `60` public Lean proofs, and [Live 7-Game Showcase](https://alienlang.github.io/alien/games/).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 83 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), CSS `calc/min/max/clamp`, `object-fit`, `aspect-ratio`, 2D Grid/scroll/transforms/filters, Async JS-DOM + `CAP_CANVAS` 2D, OPFS persistence, ADMC v2 3-table Merkle sync, Pike VM RegExp, `472 KiB` cold Wasm32, and 751 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.
