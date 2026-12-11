@@ -279,7 +279,21 @@
       (and (fx> c 0) (fx< (fx+ c 2) (len s))
            (fx= (byte s (fx+ c 1)) 47) (fx= (byte s (fx+ c 2)) 47))))
 
+  ;; True when `s[i, n)` contains any ASCII C0 control byte (< 32) or DEL (127).
+  (def- has-url-ctl? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((b (byte s i))) (if (or (fx< b 32) (fx= b 127)) t (has-url-ctl? s (fx+ i 1) n)))))
+
+  ;; Earliest delimiter (`/` or `?`) in `s[a0, end)`, or `end` if absent.
+  (def- find-auth-delim ((s str) (a0 i64) (end i64)) -> i64
+    (let* ((sl (bytes-find-byte s a0 47))
+           (qp (bytes-find-byte s a0 63))
+           (s1 (if (and (fx>= sl 0) (fx< sl end)) sl end))
+           (q1 (if (and (fx>= qp 0) (fx< qp end)) qp end)))
+      (if (fx< s1 q1) s1 q1)))
+
   ;; Resolve relative URL against authenticated final document base URL (handles //net-path, /abs, ?query, #hash, rel!).
+  ;; Leaves any explicit RFC 3986 scheme (`javascript:`, `data:`, `file:`, `https://`, ...) untouched for downstream policy checks.
   (def- resolve-rel-url ((base-url str) (raw-url str)) -> str
     (let ((ru (trim-s raw-url)))
       (cond
@@ -287,14 +301,12 @@
         ((and (fx>= (len ru) 2) (fx= (byte ru 0) 47) (fx= (byte ru 1) 47))
          (let ((sc (scheme-colon-pos base-url 0 (len base-url))))
            (if (fx> sc 0) (cat (sub base-url 0 (fx+ sc 1)) ru) ru)))
-        ((has-abs-scheme? ru) ru)
+        ((fx> (scheme-colon-pos ru 0 (len ru)) 0) ru)
         (t
          (let* ((sc (scheme-colon-pos base-url 0 (len base-url)))
                 (hpos0 (bytes-find-byte base-url 0 35))
                 (base-nh (if (fx< hpos0 0) base-url (sub base-url 0 hpos0)))
-                (auth-end (if (fx< sc 0) (len base-nh)
-                            (let ((sl (bytes-find-byte base-nh (fx+ sc 3) 47)))
-                              (if (fx< sl 0) (len base-nh) sl))))
+                (auth-end (if (fx< sc 0) (len base-nh) (find-auth-delim base-nh (fx+ sc 3) (len base-nh))))
                 (origin (sub base-nh 0 auth-end))
                 (b0 (byte ru 0)))
            (cond
@@ -409,10 +421,14 @@
 
   (def v15-url-parse ((input str) (base str)) -> (res/Result ParsedUrl str)
     (let* ((s0 (trim-s input))
-           (full (if (has-abs-scheme? s0) s0
-                   (if (fx> (len (trim-s base)) 0) (resolve-rel-url (trim-s base) s0) s0)))
+           (full
+             (cond
+               ((has-abs-scheme? s0) s0)
+               ((fx> (len (trim-s base)) 0)
+                (resolve-rel-url (trim-s base) s0))
+               (t s0)))
            (sc (if (has-abs-scheme? full) (scheme-colon-pos full 0 (len full)) -1)))
-      (if (or (fx<= sc 0) (fx> (len full) 4096))
+      (if (or (fx<= sc 0) (fx> (len full) 4096) (has-url-ctl? full 0 (len full)))
         (res/Err "TypeError: Invalid URL")
         (let* ((scheme (lower-s (sub full 0 sc)))
                (proto (cat scheme ":"))
@@ -434,16 +450,20 @@
                ;; Strip userinfo before host:port so https://trusted.com:x@evil.com/ resolves to evil.com!
                (auth (if (fx>= atp 0) (sub raw-auth (fx+ atp 1) (len raw-auth)) raw-auth))
                (path (if (fx< auth-end end-nq) (sub full auth-end end-nq) "/"))
-               (col (if (and (fx> (len auth) 0) (fx= (byte auth 0) 91))
-                      (let ((rb (bytes-find-byte auth 0 93)))
-                        (if (and (fx>= rb 0) (fx< (fx+ rb 1) (len auth)) (fx= (byte auth (fx+ rb 1)) 58)) (fx+ rb 1) -1))
+               (is-v6 (and (fx> (len auth) 0) (fx= (byte auth 0) 91)))
+               (rb (if is-v6 (bytes-find-byte auth 0 93) -1))
+               (v6-bad (and is-v6 (or (fx< rb 2)
+                                      (and (fx< (fx+ rb 1) (len auth))
+                                           (not (fx= (byte auth (fx+ rb 1)) 58))))))
+               (col (if is-v6
+                      (if (and (fx>= rb 2) (fx< (fx+ rb 1) (len auth)) (fx= (byte auth (fx+ rb 1)) 58)) (fx+ rb 1) -1)
                       (bytes-find-byte auth 0 58)))
                (host (lower-s (if (fx< col 0) auth (sub auth 0 col))))
                (port (if (fx< col 0) "" (sub auth (fx+ col 1) (len auth))))
                (orig (cat proto "//" host (if (fx> (len port) 0) (cat ":" port) "")))
                (href (cat orig path search hash)))
           (cond
-            ((or (fx= (len host) 0) (fx>= (bytes-find-byte host 0 64) 0)) (res/Err "TypeError: Invalid URL host"))
+            ((or v6-bad (fx= (len host) 0) (fx>= (bytes-find-byte host 0 64) 0)) (res/Err "TypeError: Invalid URL host"))
             ((and (fx> (len port) 0) (not (valid-port-go port 0 (len port) 0))) (res/Err "TypeError: Invalid URL port"))
             (t (res/Ok (make-parsedurl proto host port path search hash orig href))))))))
 
@@ -537,7 +557,12 @@
       (reverse (cons (cons k v) (reverse ps)))))
 
   (def- usp-set-go ((ps (list (pair str str))) (k str) (v str) (done bool) (acc (list (pair str str)))) -> (list (pair str str))
-    (if (null ps) (reverse (if done acc (if (fx< (len acc) (V15-MAX-USP-PARAMS)) (cons (cons k v) acc) acc)))
+    (if (null ps)
+      (reverse
+        (cond
+          (done acc)
+          ((fx< (len acc) (V15-MAX-USP-PARAMS)) (cons (cons k v) acc))
+          (t acc)))
       (let ((p (car ps)))
         (if (equal (car p) k)
           (if done (usp-set-go (cdr ps) k v t acc) (usp-set-go (cdr ps) k v t (cons (cons k v) acc)))
@@ -673,12 +698,16 @@
                                   (attrs (map str (map str str))) (parents (map str str))
                                   (children (map str (list str))) (probes i64)) -> (pair bool i64)
     (let ((pr (parse-comb-go sel 0 (len sel) 0 nil 0)))
-      (if (or (not (car pr)) (null (cdr pr))) (cons nil probes)
-        (let* ((segs (cdr pr)) (head (car segs))
+      (if (or (not (car pr)) (null (cdr pr)))
+        (cons nil probes)
+        (let* ((segs (cdr pr))
+               (head (car segs))
                (mr (match-node-tok (cdr head) nid tags clss attrs parents children probes (V15-MAX-QSA-PROBES))))
-          (if (not (car mr)) mr
-            (if (null (cdr segs)) mr
-              (match-chain-go (car head) (cdr segs) nid tags clss attrs parents children (cdr mr) (V15-MAX-QSA-PROBES))))))))
+          (cond
+            ((not (car mr)) mr)
+            ((null (cdr segs)) mr)
+            (t
+             (match-chain-go (car head) (cdr segs) nid tags clss attrs parents children (cdr mr) (V15-MAX-QSA-PROBES))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Bounded String Builtins (repeat <= 64 KiB, padStart / padEnd <= 64 KiB)
