@@ -326,24 +326,60 @@ static int a64_all_crit_services_ready_locked(void) {
   return (blk_ok && files_ok) ? 1 : 0;
 }
 
-/* Explicit generation-bound capability check under PermitLock: verifies caller is live,
- * handle is in bounds (< A64_CAP_SLOTS), entry is valid for caller->dom_gen, matches req_obj,
+/* Generation-pinned capability check under PermitLock: verifies caller is live, matches expected_gen,
+ * handle is in bounds (< A64_CAP_SLOTS), entry is valid for expected_gen, matches req_obj,
  * and carries all bits of req_perm. */
-int a64_cap_permit(const a64_dom_t *caller, uint64_t cap_handle,
-                   uint32_t req_obj, uint32_t req_perm) {
-  if (caller == NULL || cap_handle >= (uint64_t)A64_CAP_SLOTS || req_obj == A64_OBJ_NONE) {
+static int a64_cap_permit_for_gen(const a64_dom_t *caller, uint64_t expected_gen, uint64_t cap_handle,
+                                  uint32_t req_obj, uint32_t req_perm) {
+  if (caller == NULL || expected_gen == 0ULL || cap_handle >= (uint64_t)A64_CAP_SLOTS ||
+      req_obj == A64_OBJ_NONE) {
     return 0;
   }
   a64_spin_lock(&g_permit_lock);
   int ok = 0;
-  if (caller->used && a64_dom_state_is_live(caller->d_state) && caller->dom_gen != 0ULL) {
+  if (caller->used && a64_dom_state_is_live(caller->d_state) && caller->dom_gen == expected_gen) {
     const a64_cap_entry_t *e = &caller->caps[(uint32_t)cap_handle];
-    if (e->valid != 0U && e->owner_gen == caller->dom_gen &&
+    if (e->valid != 0U && e->owner_gen == expected_gen &&
         e->obj_type == req_obj && (e->perms & req_perm) == req_perm) {
       ok = 1;
     }
   }
   a64_spin_unlock(&g_permit_lock);
+  return ok;
+}
+
+/* Explicit generation-bound capability check under PermitLock (uses caller->dom_gen). */
+int a64_cap_permit(const a64_dom_t *caller, uint64_t cap_handle,
+                   uint32_t req_obj, uint32_t req_perm) {
+  if (caller == NULL || caller->dom_gen == 0ULL) {
+    return 0;
+  }
+  return a64_cap_permit_for_gen(caller, caller->dom_gen, cap_handle, req_obj, req_perm);
+}
+
+/* Validates per-CPU caller slot liveness and exact loaded_gen match under SchedLock,
+ * preventing generation-ABA capability confusion when a slot is reaped and reused. */
+static int a64_caller_auth_valid(uint32_t cpu, uint32_t caller_slot,
+                                 uint64_t *out_gen, uint32_t *out_dom_id) {
+  if (caller_slot >= ST_ND) {
+    return 0;
+  }
+  uint64_t lgen = g_percpu[cpu].loaded_gen;
+  if (lgen == 0ULL) {
+    return 0;
+  }
+  a64_spin_lock(&g_sched_lock);
+  const a64_dom_t *d = &g_doms[caller_slot];
+  int ok = (d->used && a64_dom_state_is_live(d->d_state) && d->dom_gen == lgen) ? 1 : 0;
+  if (ok) {
+    if (out_gen != NULL) {
+      *out_gen = d->dom_gen;
+    }
+    if (out_dom_id != NULL) {
+      *out_dom_id = d->dom_id;
+    }
+  }
+  a64_spin_unlock(&g_sched_lock);
   return ok;
 }
 
@@ -1370,7 +1406,8 @@ void a64_el1_fatal_fault(uint64_t esr, uint64_t far, uint64_t elr) {
 }
 
 /* M2 + L-8c: Lock-protected EL0 IPC page move restricted strictly to mapped, writable, non-exec
- * Normal pages in [A64_U_HEAP_LO, A64_U_HEAP_HI), tracking/transferring or scrubbing the moved PA. */
+ * Normal pages in [A64_U_HEAP_LO, A64_U_HEAP_HI), tracking/transferring or scrubbing the moved PA.
+ * Acquires g_frame_lock -> g_sched_lock (matching Cut-2 lock order) to serialize with cut1_end_locked. */
 static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
                                       uint64_t dst_dom_id, uint64_t page_va) {
   if (caller_slot >= ST_ND) {
@@ -1384,12 +1421,15 @@ static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
   }
 
   a64_spin_lock(&g_frame_lock);
+  a64_spin_lock(&g_sched_lock);
   a64_dom_t *caller = &g_doms[caller_slot];
   if (!caller->used || !a64_dom_state_is_live(caller->d_state) ||
       caller->ipc_closed != 0U || caller->l3_pt == NULL ||
-      g_percpu[cpu].loaded_gen != caller->dom_gen) {
+      g_percpu[cpu].loaded_gen == 0ULL || g_percpu[cpu].loaded_gen != caller->dom_gen) {
     int64_t err = (caller->ipc_closed != 0U || !a64_dom_state_is_live(caller->d_state) ||
-                   g_percpu[cpu].loaded_gen != caller->dom_gen) ? AOS_ESTALE : AOS_EFAULT;
+                   g_percpu[cpu].loaded_gen == 0ULL || g_percpu[cpu].loaded_gen != caller->dom_gen)
+                  ? AOS_ESTALE : AOS_EFAULT;
+    a64_spin_unlock(&g_sched_lock);
     a64_spin_unlock(&g_frame_lock);
     return err;
   }
@@ -1398,12 +1438,14 @@ static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
   uint64_t cur_pte = __atomic_load_n(&caller->l3_pt[l3_idx], __ATOMIC_ACQUIRE);
   int64_t cur_cls = a64_pte_classify((int64_t)cur_pte);
   if (cur_cls == -2LL) {
+    a64_spin_unlock(&g_sched_lock);
     a64_spin_unlock(&g_frame_lock);
     return AOS_ESTALE;
   }
   /* Require valid L3 page with AP=EL0-RW (bits[7:6]==1), Normal memory (AttrIndx==0), and UXN=1. */
   if (cur_cls != 1LL || ((cur_pte >> 6) & 3ULL) != 1ULL ||
       ((cur_pte >> 2) & 7ULL) != 0ULL || (cur_pte & (1ULL << 54)) == 0ULL) {
+    a64_spin_unlock(&g_sched_lock);
     a64_spin_unlock(&g_frame_lock);
     return AOS_EFAULT;
   }
@@ -1419,6 +1461,7 @@ static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
       }
     }
     if (dst_slot >= ST_ND) {
+      a64_spin_unlock(&g_sched_lock);
       a64_spin_unlock(&g_frame_lock);
       return AOS_ESTALE;
     }
@@ -1429,6 +1472,7 @@ static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
       }
     }
     if (dst_ms >= 8U) {
+      a64_spin_unlock(&g_sched_lock);
       a64_spin_unlock(&g_frame_lock);
       return AOS_EBUSY;
     }
@@ -1442,6 +1486,7 @@ static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
     }
   }
   if (src_ms >= 8U) {
+    a64_spin_unlock(&g_sched_lock);
     a64_spin_unlock(&g_frame_lock);
     return AOS_EBUSY;
   }
@@ -1460,6 +1505,7 @@ static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
     caller->move_slot_pa[src_ms] = 0ULL;
     caller->move_slot_va[src_ms] = 0ULL;
     caller->move_inflight_cnt--;
+    a64_spin_unlock(&g_sched_lock);
     a64_spin_unlock(&g_frame_lock);
     return rc;
   }
@@ -1482,6 +1528,7 @@ static int64_t a64_ipc_send_move_page(uint32_t cpu, uint32_t caller_slot,
   caller->move_inflight_cnt--;
 
   uint64_t others = caller->loaded_cpu_mask & ~(1ULL << cpu);
+  a64_spin_unlock(&g_sched_lock);
   a64_spin_unlock(&g_frame_lock);
   if (others != 0ULL) {
     a64_gicv3_send_sgi0(others);
@@ -1507,6 +1554,8 @@ void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr) {
     uint32_t cpu = a64_cpu_id();
     uint32_t caller_slot = g_percpu[cpu].loaded_slot;
     a64_dom_t *caller = (caller_slot < ST_ND) ? &g_doms[caller_slot] : NULL;
+    uint64_t caller_gen = 0ULL;
+    uint32_t caller_dom_id = 0U;
     switch (nr) {
       case SYS_IPC_SEND_MOVE:
         if ((a3 & ~(A64_IPC_F_MOVE_PAGE | A64_IPC_F_REPLY)) != 0ULL) {
@@ -1526,15 +1575,16 @@ void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr) {
         ret = AOS_ENOSYS;
         break;
       case SYS_BLK_IO:
-        if (caller == NULL || !caller->used || !a64_dom_state_is_live(caller->d_state)) {
+        if (!a64_caller_auth_valid(cpu, caller_slot, &caller_gen, &caller_dom_id)) {
           ret = AOS_EPERM;
         } else {
-          ret = a64_virtio_sys_blk_io(caller_slot, caller->dom_id, caller->dom_gen, a1, a2, a3);
+          ret = a64_virtio_sys_blk_io(caller_slot, caller_dom_id, caller_gen, a1, a2, a3);
         }
         break;
       case SYS_CAP32_OP:
-        /* Only SpaceEpoch subops (0..2) for files(3); desktop consent subops return AOS_ENOSYS. */
-        if (a1 <= 2ULL && caller != NULL && caller->dom_id == A64_DOM_FILES) {
+        /* Only SpaceEpoch subops (0..2) for live generation-matched files(3); others return AOS_ENOSYS. */
+        if (a1 <= 2ULL && a64_caller_auth_valid(cpu, caller_slot, &caller_gen, &caller_dom_id) &&
+            caller_dom_id == A64_DOM_FILES) {
           ret = AOS_OK;
         } else {
           ret = AOS_ENOSYS;
@@ -1545,18 +1595,24 @@ void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr) {
         ret = AOS_ENOSYS;
         break;
       case SYS_FLOOR_OP:
-        /* H1: Require caller->dom_id == A64_DOM_INIT AND explicit capability authorization. */
+        /* H1: Require live generation-matched init(2) AND explicit capability authorization. */
         if (a1 == A64_FLOOR_OP_READ) {
-          if (caller == NULL || caller->dom_id != A64_DOM_INIT ||
-              !a64_cap_permit(caller, a0, A64_OBJ_FLOOR, A64_PERM_READ)) {
+          if (!a64_caller_auth_valid(cpu, caller_slot, &caller_gen, &caller_dom_id) ||
+              caller_dom_id != A64_DOM_INIT ||
+              !a64_cap_permit_for_gen(caller, caller_gen, a0, A64_OBJ_FLOOR, A64_PERM_READ)) {
             ret = AOS_EPERM;
           } else {
+            a64_spin_lock(&g_permit_lock);
+            a64_spin_lock(&g_sched_lock);
             ret = g_floor_state.valid ? (int64_t)g_floor_state.floor_ver : AOS_EPERM;
+            a64_spin_unlock(&g_sched_lock);
+            a64_spin_unlock(&g_permit_lock);
             out_x1 = A64_OUTCOME_CLEAN_NONE;
           }
         } else if (a1 == A64_FLOOR_OP_ADVANCE) {
-          if (caller == NULL || caller->dom_id != A64_DOM_INIT ||
-              !a64_cap_permit(caller, a0, A64_OBJ_FLOOR, A64_PERM_ADVANCE)) {
+          if (!a64_caller_auth_valid(cpu, caller_slot, &caller_gen, &caller_dom_id) ||
+              caller_dom_id != A64_DOM_INIT ||
+              !a64_cap_permit_for_gen(caller, caller_gen, a0, A64_OBJ_FLOOR, A64_PERM_ADVANCE)) {
             ret = AOS_EPERM;
           } else {
             ret = a64_floor_advance_commit(&out_x1);
@@ -1566,21 +1622,26 @@ void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr) {
         }
         break;
       case SYS_DOMAIN_SPAWN_CERT:
-        /* H1: Require caller->dom_id == A64_DOM_INIT AND explicit SPAWN capability authorization. */
-        if (caller == NULL || caller->dom_id != A64_DOM_INIT ||
-            !a64_cap_permit(caller, a0, A64_OBJ_SPAWN, A64_PERM_SPAWN)) {
+        /* H1: Require live generation-matched init(2), SPAWN capability, and un-truncated 64-bit dom_id. */
+        if (!a64_caller_auth_valid(cpu, caller_slot, &caller_gen, &caller_dom_id) ||
+            caller_dom_id != A64_DOM_INIT ||
+            !a64_cap_permit_for_gen(caller, caller_gen, a0, A64_OBJ_SPAWN, A64_PERM_SPAWN) ||
+            a1 > 0xffffffffULL || !a64_dom_id_allowed(a1)) {
           ret = AOS_EPERM;
         } else {
           ret = a64_spawn_certified_domain((uint32_t)a1);
         }
         break;
       case SYS_DOM_IDENT:
-        ret = (caller != NULL && caller->used) ? (int64_t)caller->dom_id : AOS_EPERM;
+        ret = a64_caller_auth_valid(cpu, caller_slot, &caller_gen, &caller_dom_id)
+              ? (int64_t)caller_dom_id : AOS_EPERM;
         break;
       case SYS_SVC_READY:
         if (caller_slot < ST_ND) {
+          uint64_t lgen = g_percpu[cpu].loaded_gen;
           a64_spin_lock(&g_sched_lock);
-          if (a64_dom_is_live_locked(caller_slot)) {
+          if (a64_dom_is_live_locked(caller_slot) && lgen != 0ULL &&
+              g_doms[caller_slot].dom_gen == lgen) {
             g_doms[caller_slot].ready_ver++;
             ret = (int64_t)g_doms[caller_slot].ready_ver;
           } else {
