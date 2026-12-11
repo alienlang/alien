@@ -1805,22 +1805,23 @@
     (let ((pr (xa-air-ptw-prop-kinds-step (map-keys cands) cands nil)))
       (if (cdr pr) (xa-air-ptw-prop-kinds (car pr) (fx- rounds 1)) (car pr)))))
 
-;; Direct `call` callees must be in `cands` or `ro-fns`; `tailcall` callees may exit to any function.
-(def- xa-air-ptw-callees-in-p (cs cands ro-fns)
+;; Direct `call` callees must be in `cands` without external tailcall exits, or in `ro-fns`; `tailcall` may exit anywhere.
+(def- xa-air-ptw-callees-in-p (cs cands ro-fns ext-tc)
   (if (null cs) t
     (let* ((c (car cs)) (tag (car c)) (cn (car (cdr c))))
       (cond
-        ((eq tag 'tc) (xa-air-ptw-callees-in-p (cdr cs) cands ro-fns))
-        ((or (has cands cn) (has ro-fns cn)) (xa-air-ptw-callees-in-p (cdr cs) cands ro-fns))
+        ((eq tag 'tc) (xa-air-ptw-callees-in-p (cdr cs) cands ro-fns ext-tc))
+        ((or (and (has cands cn) (not (has ext-tc cn))) (has ro-fns cn))
+         (xa-air-ptw-callees-in-p (cdr cs) cands ro-fns ext-tc))
         (t nil)))))
 
-(def- xa-air-ptw-prune-callees (ks cands ro-fns chg)
+(def- xa-air-ptw-prune-callees (ks cands ro-fns ext-tc chg)
   (if (null ks) (cons cands chg)
     (let* ((nm (car ks))
            (r (get cands nm)))
-      (if (and (not (null (vec-ref r 3))) (xa-air-ptw-callees-in-p (vec-ref r 5) cands ro-fns))
-        (xa-air-ptw-prune-callees (cdr ks) cands ro-fns chg)
-        (xa-air-ptw-prune-callees (cdr ks) (del cands nm) ro-fns t)))))
+      (if (and (not (null (vec-ref r 3))) (xa-air-ptw-callees-in-p (vec-ref r 5) cands ro-fns ext-tc))
+        (xa-air-ptw-prune-callees (cdr ks) cands ro-fns ext-tc chg)
+        (xa-air-ptw-prune-callees (cdr ks) (del cands nm) ro-fns ext-tc t)))))
 
 ;; True when every required writable param `(idx . _)` in `plist` has its call-site arg proven of kind `sk` in `st`.
 (def- xa-air-ptw-call-args-ok-p (plist cargs st sk)
@@ -2019,7 +2020,8 @@
     ((fx= (map-len cands) 0) (cons cands retp))
     ((fx<= rounds 0) (cons (map) (map)))
     (t
-     (let* ((p0 (xa-air-ptw-prune-callees (map-keys cands) cands ro-fns nil))
+     (let* ((ext-tc (xa-air-ptw-ext-tc-set cands ro-fns (map) 16))
+            (p0 (xa-air-ptw-prune-callees (map-keys cands) cands ro-fns ext-tc nil))
             (c1 (car p0))
             (st (xa-air-ptw-gfp-step (map-keys c1) c1 ro-fns retp c1 retp (cdr p0))))
        (if (nth 2 st) (xa-air-ptw-gfp-pair (nth 0 st) ro-fns (nth 1 st) (fx- rounds 1)) (cons (nth 0 st) (nth 1 st)))))))
