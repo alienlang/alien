@@ -1079,7 +1079,137 @@
          (chk "full-empty-admh-reopen-0-shards" empty-reopen-ok)
          (chk "full-big-sid-falls-back-to-admv" big-sid-ok))))
 
-;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..12.
+;; Build OP-CREATE body for a 3-col non-null (int, int, str) table 1 with configurable max text bytes.
+(def- create-iit-body ((max-text i64) (salt str)) -> pr/Mv
+  (pr/MvList
+    (vec (pr/MvList
+           (vec (pr/MvList
+                  (vec (pr/MvInt 1) (pr/MvStr "iit") (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvInt 0)
+                       (pr/MvList
+                         (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvBool nil) (pr/MvBool nil)
+                                              (pr/MvInt 0) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0)))
+                              (pr/MvList (vec (pr/MvInt 2) (pr/MvStr "val") (pr/MvInt 0) (pr/MvBool nil) (pr/MvBool nil)
+                                              (pr/MvInt 0) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0)))
+                              (pr/MvList (vec (pr/MvInt 3) (pr/MvStr "body") (pr/MvInt 3) (pr/MvBool nil) (pr/MvBool t)
+                                              (pr/MvInt max-text) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0)))))))))
+         (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-POWER))
+         (pr/MvInt 33554432) (pr/MvInt 0) (pr/MvInt 1) (pr/MvBytes salt) (pr/MvInt 1))))
+
+;; Build one OP-WRITE upsert op for (int, int, str) table 1.
+(def- iit-op-mv ((pk i64) (v i64) (body str)) -> pr/Mv
+  (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1)
+                  (pr/MvList (vec (pr/MvInt pk)
+                                  (pr/MvList (vec (pr/MvInt pk) (pr/MvInt v) (pr/MvStr body))))))))
+
+;; Commit one list of Mv write ops onto LocalState and advance persisted + flushed.
+(def- l-commit-ops ((st loc/LocalState) (ops (vec pr/Mv)) (lsn i64)) -> loc/LocalState
+  (let* ((r1 (l-call st (pr/OP-WRITE) (pr/MvList (vec (pr/MvList ops) (pr/MvInt 67108864)))))
+         (r2 (l-call (car r1) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt lsn)))))
+         (r3 (l-call (car r2) (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt lsn))))))
+    (car r3)))
+
+;; Build vector of n consecutive iit upsert ops starting at pk0 with value function v0+i*step.
+(def- mk-iit-ops-vec ((pk0 i64) (i i64) (n i64) (txt str) (out (!vec pr/Mv))) -> (vec pr/Mv)
+  (if (fx>= i n)
+    out
+    (let ((pk (fx+ pk0 i)))
+      (mk-iit-ops-vec pk0 (fx+ i 1) n txt (vec-set out i (iit-op-mv pk (fx* pk 7) txt))))))
+
+;; Build list of DbRows in [lo..hi] from published TableSnap up to lim (reference oracle for fast-range-body).
+(def- ref-range-rows ((ts en/TableSnap) (cur i64) (hi i64) (lim i64) (cnt i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (or (fx> cur hi) (and (fx> lim 0) (fx>= cnt lim)))
+    (reverse acc)
+    (match (en/tablesnap-get-row ts cur)
+      ((res/Ok r)
+       (if (null r)
+         (ref-range-rows ts (fx+ cur 1) hi lim cnt acc)
+         (ref-range-rows ts (fx+ cur 1) hi lim (fx+ cnt 1) (cons r acc))))
+      (_ (reverse acc)))))
+
+;; Group 13: Wave 4A packed-chunk point/range reads, negative/large >= 2^48 iit encoder parity, >64 KiB fallback,
+;; mid-chunk limit truncation, and ADMR-MAX-BYTES (4 MiB) fail-closed bound on positive & negative PK ranges.
+(def- test-chunk-range-and-iit-parity () -> bool
+  (let* ((s0 (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+         (st1 (car (l-call s0 (pr/OP-CREATE) (create-iit-body 1000000 "saltCH01"))))
+         ;; Batch 1: 80 dense rows [0..79] -> chunks 0 (64 rows) & 1 (16 rows) both packed!
+         (st2 (l-commit-ops st1 (mk-iit-ops-vec 0 0 80 "packed-body" (vec-make 80 (pr/MvNull))) 1))
+         ;; Batch 2: 1-row update to pk=5 with negative & >= 2^48 int values -> evicts chunk 0 from packed-chunks
+         ;; while keeping chunk 0 in delta-chunks & chunk 1 packed, exercising BOTH push-row-iit! & PackedChunk!
+         (big-neg -576460752303423480)
+         (big-pos 1125899906842625)
+         (st3 (l-commit-ops st2 (vec (iit-op-mv 5 big-neg "neg-hi") (iit-op-mv 6 big-pos "pos-hi")) 2))
+         ;; Batch 3: sparse rows in chunk 3 (pk=192, 195) — not in delta-chunks or packed-chunks!
+         (st4 (l-commit-ops st3 (vec (iit-op-mv 192 -1 "sp1") (iit-op-mv 195 281474976710656 "sp2")) 3))
+         (eng4 (ss/corestate-eng st4))
+         (ts4 (if (null eng4) nil (get (en/dbsnap-tables (en/engine-pub-snap eng4)) 1)))
+         ;; Check fast-get-body on packed chunk 1 (pk=70), unpacked chunk 0 (pk=5), sparse chunk 3 (pk=192), absent (pk=99).
+         (g70 (and (not (null ts4))
+                   (match (loc/fast-get-body st4 1 70)
+                     ((res/Ok b) (equal b (sc/encode-get-body (match (en/tablesnap-get-row ts4 70) ((res/Ok r) r) (_ nil)))))
+                     (_ nil))))
+         (g5 (and (not (null ts4))
+                  (match (loc/fast-get-body st4 1 5)
+                    ((res/Ok b) (equal b (sc/encode-get-body (match (en/tablesnap-get-row ts4 5) ((res/Ok r) r) (_ nil)))))
+                    (_ nil))))
+         (g192 (and (not (null ts4))
+                    (match (loc/fast-get-body st4 1 192)
+                      ((res/Ok b) (equal b (sc/encode-get-body (match (en/tablesnap-get-row ts4 192) ((res/Ok r) r) (_ nil)))))
+                      (_ nil))))
+         (g99 (match (loc/fast-get-body st4 1 99)
+                ((res/Ok b) (equal b (sc/encode-get-body nil)))
+                (_ nil)))
+         ;; Check fast-range-body spanning unpacked chunk 0 + packed chunk 1 + empty chunk 2 + sparse chunk 3,
+         ;; plus mid-chunk limit truncation on packed chunk 1 (lo=64, hi=79, lim=7)!
+         (r-mix (and (not (null ts4))
+                     (match (loc/fast-range-body st4 1 0 200 100)
+                       ((res/Ok b) (equal b (sc/encode-range-body (ref-range-rows ts4 0 200 100 0 nil))))
+                       (_ nil))))
+         (r-mid (and (not (null ts4))
+                     (match (loc/fast-range-body st4 1 64 79 7)
+                       ((res/Ok b) (equal b (sc/encode-range-body (ref-range-rows ts4 64 79 7 0 nil))))
+                       (_ nil))))
+         ;; Check > 64 KiB chunk fallback & > 4 MiB ADMR-MAX-BYTES fail-closed rejection (both positive & negative PKs):
+         (s10k (let* ((a "01234567890123456789012345678901234567890123456789")
+                      (b (cat a a))
+                      (c (cat b (cat b (cat b (cat b (cat b (cat b (cat b (cat b (cat b b)))))))))))
+                 (cat c (cat c (cat c (cat c (cat c (cat c (cat c (cat c (cat c c)))))))))))
+         (s900k (let ((s100k (cat s10k (cat s10k (cat s10k (cat s10k (cat s10k (cat s10k (cat s10k (cat s10k (cat s10k s10k)))))))))))
+                  (cat s100k (cat s100k (cat s100k (cat s100k (cat s100k (cat s100k (cat s100k (cat s100k s100k))))))))))
+         ;; 8 rows x 10 KiB in chunk 4 [256..263] (> 64 KiB -> unpacked dense chunk):
+         (st5 (l-commit-ops st4 (mk-iit-ops-vec 256 0 8 s10k (vec-make 8 (pr/MvNull))) 4))
+         (eng5 (ss/corestate-eng st5))
+         (ts5 (if (null eng5) nil (get (en/dbsnap-tables (en/engine-pub-snap eng5)) 1)))
+         (r-64k (and (not (null ts5))
+                     (has (en/tablesnap-delta-chunks ts5) 4)
+                     (not (has (en/tablesnap-packed-chunks ts5) 4))
+                     (match (loc/fast-range-body st5 1 256 263 8)
+                       ((res/Ok b) (equal b (sc/encode-range-body (ref-range-rows ts5 256 263 8 0 nil))))
+                       (_ nil))))
+         ;; 5 rows x 900 KiB = 4.5 MiB > ADMR-MAX-BYTES (4 MiB) on positive PKs [300..304] & negative PKs [-5..-1]:
+         (st6 (l-commit-ops st5 (vec (iit-op-mv 300 1 s900k)) 5))
+         (st7 (l-commit-ops st6 (vec (iit-op-mv 301 2 s900k)) 6))
+         (st8 (l-commit-ops st7 (vec (iit-op-mv 302 3 s900k)) 7))
+         (st9 (l-commit-ops st8 (vec (iit-op-mv 303 4 s900k)) 8))
+         (st10 (l-commit-ops st9 (vec (iit-op-mv 304 5 s900k)) 9))
+         (st11 (l-commit-ops st10 (vec (iit-op-mv -5 1 s900k)) 10))
+         (st12 (l-commit-ops st11 (vec (iit-op-mv -4 2 s900k)) 11))
+         (st13 (l-commit-ops st12 (vec (iit-op-mv -3 3 s900k)) 12))
+         (st14 (l-commit-ops st13 (vec (iit-op-mv -2 4 s900k)) 13))
+         (st15 (l-commit-ops st14 (vec (iit-op-mv -1 5 s900k)) 14))
+         (too-big-pos (match (loc/fast-range-body st15 1 300 304 5)
+                        ((res/Err c) (fx= c (sl/ADM-ABI-ERR-TOO-LARGE)))
+                        (_ nil)))
+         (too-big-neg (match (loc/fast-range-body st15 1 -5 -1 5)
+                        ((res/Err c) (fx= c (sl/ADM-ABI-ERR-TOO-LARGE)))
+                        (_ nil))))
+    (and (chk "packed/unpacked/sparse fast-get-body parity" (and g70 g5 g192 g99))
+         (chk "mixed packed+unpacked+sparse fast-range-body & negative/>=2^48 iit parity" r-mix)
+         (chk "packed-chunk mid-chunk limit truncation parity" r-mid)
+         (chk ">64 KiB chunk fallback range parity" r-64k)
+         (chk "4 MiB ADMR-MAX-BYTES fail-closed on positive & negative PK range scans"
+              (and too-big-pos too-big-neg)))))
+
+;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..13.
 (def main () -> i64
   (cond
     ((not (test-ffi-slot)) 1)
@@ -1094,4 +1224,5 @@
     ((not (test-sync-merge-quarantine-replay)) 10)
     ((not (test-wave-a-fast-path-parity)) 11)
     ((not (test-wave-a-audit-regressions)) 12)
+    ((not (test-chunk-range-and-iit-parity)) 13)
     (t 0)))
