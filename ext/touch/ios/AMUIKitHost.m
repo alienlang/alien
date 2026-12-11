@@ -198,12 +198,37 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
   AMUIKitViewController *vc = self.controller;
   NSURL *u = request.URL;
   NSSet<NSString *> *hosts = [vc allowedImageHostSet];
+  NSString *raw = u.absoluteString;
+  NSData *ud = raw ? [raw dataUsingEncoding:NSUTF8StringEncoding] : nil;
   BOOL allowed = (vc != nil && u != nil && u.host != nil &&
-                  ([u.scheme.lowercaseString isEqualToString:@"https"]) &&
+                  u.port == nil && u.user == nil && u.password == nil &&
+                  u.query == nil && u.fragment == nil &&
+                  [u.scheme isEqualToString:@"https"] &&
+                  ud != nil && am_ios_valid_image_uri(ud.bytes, ud.length) &&
                   hosts != nil && [hosts containsObject:u.host]);
   completionHandler(allowed ? request : nil);
 }
 @end
+
+/* Static PNG (non-APNG) or JPEG magic check matching Wave 3 sec. A.5.1. */
+static BOOL amIsStaticPngOrJpeg(NSData *data) {
+  if (!data || data.length < 16) return NO;
+  const uint8_t *b = (const uint8_t *)data.bytes;
+  NSUInteger n = data.length;
+  if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return YES;
+  static const uint8_t pngSig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+  if (memcmp(b, pngSig, 8) != 0) return NO;
+  NSUInteger off = 8;
+  while (off + 12 <= n) {
+    uint32_t clen = ((uint32_t)b[off] << 24) | ((uint32_t)b[off + 1] << 16) |
+                    ((uint32_t)b[off + 2] << 8) | (uint32_t)b[off + 3];
+    if (memcmp(b + off + 4, "acTL", 4) == 0) return NO;
+    if (memcmp(b + off + 4, "IDAT", 4) == 0 || memcmp(b + off + 4, "IEND", 4) == 0) return YES;
+    if ((uint64_t)clen + 12ULL > (uint64_t)(n - off)) return NO;
+    off += (NSUInteger)clen + 12U;
+  }
+  return NO;
+}
 
 /* Clamp UTF-8 byte buffer length to <= maxBytes without splitting a multi-byte sequence. */
 static uint16_t amUtf8ClampedLen(const uint8_t *bytes, NSUInteger len, uint16_t maxBytes) {
@@ -1153,11 +1178,17 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
     __weak AMUIKitNode *wn = n;
     NSURLSessionDataTask *task = [vc.imageSession dataTaskWithURL:url
         completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-          (void)resp;
-          if (err || !data || data.length == 0 || data.length > (4U * 1024U * 1024U)) return;
+          if (err || ![resp isKindOfClass:[NSHTTPURLResponse class]] ||
+              ((NSHTTPURLResponse *)resp).statusCode != 200) return;
+          if (!data || data.length == 0 || data.length > (4U * 1024U * 1024U)) return;
+          if (!amIsStaticPngOrJpeg(data)) return;
           UIImage *decoded = [UIImage imageWithData:data];
-          if (!decoded) return;
-          [photoAssetCache() setObject:decoded forKey:x cost:(NSUInteger)(decoded.size.width * decoded.size.height * 4)];
+          if (!decoded || !decoded.CGImage) return;
+          size_t pw = CGImageGetWidth(decoded.CGImage);
+          size_t ph = CGImageGetHeight(decoded.CGImage);
+          if (pw == 0 || ph == 0 || pw > 4096U || ph > 4096U ||
+              (uint64_t)pw * (uint64_t)ph > 16777216ULL) return;
+          [photoAssetCache() setObject:decoded forKey:x cost:(NSUInteger)(pw * ph * 4U)];
           dispatch_async(dispatch_get_main_queue(), ^{
             AMUIKitViewController *svc = wvc;
             AMUIKitNode *sn = wn;
@@ -1413,9 +1444,21 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
 - (BOOL)handleDeepLinkURL:(NSURL *)url {
   if (!_alienHost || !url || ![url.scheme isEqualToString:@"https"]) return NO;
   if (!_allowedDeepLinkHostSet || !url.host || ![_allowedDeepLinkHostSet containsObject:url.host]) return NO;
-  if (url.query.length > 0 || url.fragment.length > 0 || url.port != nil || url.user != nil) return NO;
-  NSString *path = url.path.length > 0 ? url.path : @"/";
-  NSData *d = [path dataUsingEncoding:NSUTF8StringEncoding];
+  if (url.query != nil || url.fragment != nil || url.port != nil ||
+      url.user != nil || url.password != nil) return NO;
+  /* Validate raw absoluteString directly so NSURL.path cannot percent-decode or canonicalize (sec. A.5.4). */
+  NSString *raw = url.absoluteString;
+  if (!raw || ![raw hasPrefix:@"https://"]) return NO;
+  NSString *afterScheme = [raw substringFromIndex:8];
+  if ([afterScheme rangeOfCharacterFromSet:
+          [NSCharacterSet characterSetWithCharactersInString:@"?#%@:\\"]].location != NSNotFound) {
+    return NO;
+  }
+  NSRange slash = [afterScheme rangeOfString:@"/"];
+  NSString *rawHost = (slash.location == NSNotFound) ? afterScheme : [afterScheme substringToIndex:slash.location];
+  if (![rawHost isEqualToString:url.host] || ![_allowedDeepLinkHostSet containsObject:rawHost]) return NO;
+  NSString *rawPath = (slash.location == NSNotFound) ? @"/" : [afterScheme substringFromIndex:slash.location];
+  NSData *d = [rawPath dataUsingEncoding:NSUTF8StringEncoding];
   if (!d || d.length > UINT16_MAX || !am_ios_valid_deep_link_route(d.bytes, d.length)) return NO;
   int rc = am_ios_host_enqueue_deep_link(_alienHost, d.bytes, (uint16_t)d.length);
   if (rc != AM_OK) return NO;
