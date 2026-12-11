@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 127 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -486,6 +486,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 [[nodiscard]] AlVal xa_be_x64_rtc_ins3_p(auto ins, auto op, auto a, auto b);
 [[nodiscard]] AlVal xa_be_x64_steady_prescan(auto xs, auto prev, auto stubs, auto jccs, auto flags);
 [[nodiscard]] AlVal xa_be_x64_sh_rbp_escape_p(auto ins);
+[[nodiscard]] AlVal xa_be_x64_tco_rt_ok_p(auto lbl);
 [[nodiscard]] AlVal xa_be_x64_rt_tailcall_any_p(auto xs);
 [[nodiscard]] AlVal xa_be_x64_rt_tailcall(auto xs, auto acc);
 [[nodiscard]] AlVal xa_be_x64_gs_reach_walk(auto iv, auto n, auto lbl_pos, auto i, auto wl, AlMap seen, auto budget);
@@ -1997,7 +1998,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       const auto f1 = al_if(((!al_is_str(tgt)) || (!(al_string_find(tgt, "arena", int64_t{0}) < int64_t{0}))), [&]() { return (flags | int64_t{4}); }, [&]() { return flags; });
       const auto f2 = [&]() -> AlVal {
         if (((f1 & int64_t{2}) == int64_t{0}) &&
-          al_truthy(xa_be_x64_peep_rt_sv_p(tgt)) &&
+          al_truthy(xa_be_x64_tco_rt_ok_p(tgt)) &&
           (!(al_is_null(xa_be_x64_rtc_epi(
             al_if((al_is_pair(al_tail(xs)) && al_truthy(xa_be_x64_rtc_mv_clear_p(al_nth(int64_t{1}, xs)))), [&]() { return al_tail(al_tail(xs)); }, [&]() { return al_tail(xs); }),
             int64_t{0},
@@ -2091,6 +2092,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
+/// Runtime helpers `xa-be-x64-rt-tailcall` may tail-jump to: single-value allocators whose only failure, out of
+/// memory, is a fatal exit (mirroring `xa-be-a64-tco-rt-ok-p`). Raising helpers (`rt_b_vec_ref`, `rt_add2`, ...)
+/// stay calls so runtime backtraces preserve the calling frame.
+[[nodiscard]] AlVal xa_be_x64_tco_rt_ok_p(auto lbl) {
+  return (al_is_str(lbl) &&
+    (al_equal(lbl, "rt_alloc") || al_equal(lbl, "rt_alloc_slow") || al_equal(lbl, "rt_b_cons")));
+}
+
 /// True when `xa-be-x64-rt-tailcall` would rewrite some call of `xs` (its first rewrite site is the first position
 /// passing the same test), so a list without one is kept as is.
 [[nodiscard]] AlVal xa_be_x64_rt_tailcall_any_p(auto xs) {
@@ -2102,7 +2111,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
       (al_head(ins) == int64_t{9}),
       [&]() -> AlVal {
         return al_and(
-          xa_be_x64_peep_rt_sv_p(al_nth(int64_t{1}, ins)),
+          xa_be_x64_tco_rt_ok_p(al_nth(int64_t{1}, ins)),
           [&]() -> AlVal {
             return [&]() -> AlVal {
               const auto r1 = al_if((al_is_pair(al_tail(xs)) && al_truthy(xa_be_x64_rtc_mv_clear_p(al_nth(int64_t{1}, xs)))), [&]() { return al_tail(al_tail(xs)); }, [&]() { return al_tail(xs); });
@@ -2125,7 +2134,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     return al_reverse(acc);
   } else {
     const auto ins = al_head(xs);
-    if ((al_head(ins) == int64_t{9}) && al_truthy(xa_be_x64_peep_rt_sv_p(al_nth(int64_t{1}, ins)))) {
+    if ((al_head(ins) == int64_t{9}) && al_truthy(xa_be_x64_tco_rt_ok_p(al_nth(int64_t{1}, ins)))) {
       const auto r1 = al_if((al_is_pair(al_tail(xs)) && al_truthy(xa_be_x64_rtc_mv_clear_p(al_nth(int64_t{1}, xs)))), [&]() { return al_tail(al_tail(xs)); }, [&]() { return al_tail(xs); });
       const auto ep = xa_be_x64_rtc_epi(r1, int64_t{0}, nullptr);
       if (al_is_null(ep)) {

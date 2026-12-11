@@ -2153,7 +2153,7 @@ private fun xaBeWasmGdMatchStruct(b_len: Any?, v: Any?, err: Any?, bmap: Any?, u
 }
 
 // Match ADT guard tail `(b_len -> b_t0 -> b_lo -> b_hi -> ok)` for `v` and `err` (supporting `-O1` `l.ge lfx 8`
-// and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`); return `(list lfx-or-nil lo_w hi_w ok)` or nil.
+// and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`/`lv`); return `(list lfx-or-nil lo_w hi_w ok lv-or-nil)` or nil.
 private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: Any?): Any? {
     val ni = run {
         if (b_len == null ||
@@ -2186,6 +2186,7 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
             (nth(2L, nth(1L, ta))) == null &&
             nth(1L, nth(2L, ta)) == err &&
             (nth(2L, nth(2L, ta))) == null)
+        val lvU = if (lv != null) uc[lv] else 0L
         val lfxRes = run {
             when {
                 !(lenOk != null) -> {
@@ -2211,10 +2212,18 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
                         xaListLen(a2) == 2L &&
                         xaAirVOpTag(nth(0L, a2)) == "var" &&
                         xaAirVOpTag(nth(1L, a2)) == "imm-i" &&
-                        xaAirVOpArg1(nth(0L, ta)) == cl &&
-                        ((uc[lv] == 1L && xaAirVOpArg1(nth(0L, a2)) == lfx && xaAirVOpArg1(nth(1L, a2)) == 8L) ||
-                            (uc[lv] == 2L && xaAirVOpArg1(nth(0L, a2)) == lv && xaAirVOpArg1(nth(1L, a2)) == 1L))) {
-                        Pair(true, lfx)
+                        xaAirVOpArg1(nth(0L, ta)) == cl) {
+                        when {
+                            (xaAirVOpArg1(nth(0L, a2)) == lfx && xaAirVOpArg1(nth(1L, a2)) == 8L && lvU >= 1L) -> {
+                                Pair(lfx, if (lvU > 1L) lv else null)
+                            }
+                            (xaAirVOpArg1(nth(0L, a2)) == lv && xaAirVOpArg1(nth(1L, a2)) == 1L && lvU >= 2L) -> {
+                                Pair(lfx, if (lvU > 2L) lv else null)
+                            }
+                            else -> {
+                                null
+                            }
+                        }
                     } else {
                         null
                     }
@@ -2224,7 +2233,7 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
                     val cl = xaBeWasmGdDst(i1)
                     val a1 = xaAirInstArgs(i1)
                     if (cl != null &&
-                        uc[lv] == 1L &&
+                        lvU >= 1L &&
                         uc[cl] == 1L &&
                         xaAirInstOp(i1).toString() == "l.ge" &&
                         xaListLen(a1) == 2L &&
@@ -2233,7 +2242,7 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
                         xaAirVOpTag(nth(1L, a1)) == "imm-i" &&
                         xaAirVOpArg1(nth(1L, a1)) == 1L &&
                         xaAirVOpArg1(nth(0L, ta)) == cl) {
-                        Pair(true, null)
+                        Pair(null, if (lvU > 1L) lv else null)
                     } else {
                         null
                     }
@@ -2241,7 +2250,8 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
             }
         }
         if (lfxRes != null) {
-            val lfx = lfxRes.second
+            val lfx = lfxRes.first
+            val liveLv = lfxRes.second
             val bt0 = bmap[nth(1L, nth(1L, ta))]
             if (bt0 != null &&
                 xaAirBlkParams(bt0) == null &&
@@ -2364,7 +2374,7 @@ private fun xaBeWasmGdMatchAdt(b_len: Any?, v: Any?, err: Any?, bmap: Any?, uc: 
                                 bmap,
                                 uc
                             ) != null) {
-                            return listOf(lfx, lo_w, hi_w, ok)
+                            return listOf(lfx, lo_w, hi_w, ok, liveLv)
                         } else {
                             return null
                         }
@@ -2711,6 +2721,7 @@ private fun xaBeWasmGdOutlineBlks(blks: Any?, bi: Any?, nb: Any?, bmap: Any?, uc
                     }
                     adtM != null -> {
                         val lfx0 = nth(0L, adtM)
+                        val liveLv = nth(4L, adtM)
                         val fr = if (lfx0 == null) xaBeWasmGdFresh("__wgd_", vt, uc, nid) else Pair(lfx0, nid)
                         val dvar = fr.first
                         val vt1 = if (lfx0 == null) (vt + (dvar to listOf(dvar, "i64", null))) else vt
@@ -2729,6 +2740,20 @@ private fun xaBeWasmGdOutlineBlks(blks: Any?, bi: Any?, nb: Any?, bmap: Any?, uc
                             tsrc,
                             null
                         ), p0)
+                        val p2 = run {
+                            if (liveLv == null) {
+                                p1
+                            } else {
+                                Pair(xaAirMkInst(
+                                    listOf(listOf(liveLv, "i64")),
+                                    "l.load",
+                                    listOf(listOf("imm-type", "i64"), listOf("var", v), listOf("imm-i", 3L)),
+                                    null,
+                                    tsrc,
+                                    null
+                                ), p1)
+                            }
+                        }
                         return xaBeWasmGdOutlineBlks(
                             blks,
                             bi + 1L,
@@ -2742,7 +2767,7 @@ private fun xaBeWasmGdOutlineBlks(blks: Any?, bi: Any?, nb: Any?, bmap: Any?, uc
                                 xaAirBlkId(b),
                                 bn,
                                 xaAirBlkParams(b),
-                                xaAirListToVec(reverse(p1)),
+                                xaAirListToVec(reverse(p2)),
                                 xaAirMkTerm("jump", listOf(listOf("blk-ref", nth(3L, adtM), null)), tsrc, null),
                                 xaAirBlkAttrs(b)
                             ), acc)

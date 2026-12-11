@@ -2407,7 +2407,7 @@ func xaBeWasmGdMatchStruct(b_len any, v any, err any, bmap any, uc any) any {
 }
 
 // Match ADT guard tail `(b_len -> b_t0 -> b_lo -> b_hi -> ok)` for `v` and `err` (supporting `-O1` `l.ge lfx 8`
-// and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`); return `(list lfx-or-nil lo_w hi_w ok)` or nil.
+// and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`/`lv`); return `(list lfx-or-nil lo_w hi_w ok lv-or-nil)` or nil.
 // local
 func xaBeWasmGdMatchAdt(b_len any, v any, err any, bmap any, uc any) any {
 	ni := func() any {
@@ -2445,6 +2445,7 @@ func xaBeWasmGdMatchAdt(b_len any, v any, err any, bmap any, uc any) any {
 					(nth(2, nth(2, ta)) == nil))
 			},
 		)
+		lvU := func() any { if alTruthy(lv) { return alGet(uc, lv) }; return 0 }()
 		lfxRes := func() any {
 			if (!alTruthy(lenOk)) {
 				return nil
@@ -2468,14 +2469,14 @@ func xaBeWasmGdMatchAdt(b_len any, v any, err any, bmap any, uc any) any {
 					(xaListLen(a2) == 2) &&
 					alEq(xaAirVOpTag(nth(0, a2)), alSym("var")) &&
 					alEq(xaAirVOpTag(nth(1, a2)), alSym("imm-i")) &&
-					alEqual(xaAirVOpArg1(nth(0, ta)), cl) &&
-					((alEqual(alGet(uc, lv), 1) &&
-							alEqual(xaAirVOpArg1(nth(0, a2)), lfx) &&
-							alEqual(xaAirVOpArg1(nth(1, a2)), 8)) ||
-						(alEqual(alGet(uc, lv), 2) &&
-							alEqual(xaAirVOpArg1(nth(0, a2)), lv) &&
-							alEqual(xaAirVOpArg1(nth(1, a2)), 1)))) {
-					return alCons(true, lfx)
+					alEqual(xaAirVOpArg1(nth(0, ta)), cl)) {
+					if (alEqual(xaAirVOpArg1(nth(0, a2)), lfx) && alEqual(xaAirVOpArg1(nth(1, a2)), 8) && (lvU >= 1)) {
+						return alCons(lfx, func() any { if (lvU > 1) { return lv }; return nil }())
+					} else if (alEqual(xaAirVOpArg1(nth(0, a2)), lv) && alEqual(xaAirVOpArg1(nth(1, a2)), 1) && (lvU >= 2)) {
+						return alCons(lfx, func() any { if (lvU > 2) { return lv }; return nil }())
+					} else {
+						return nil
+					}
 				} else {
 					return nil
 				}
@@ -2484,7 +2485,7 @@ func xaBeWasmGdMatchAdt(b_len any, v any, err any, bmap any, uc any) any {
 				cl := xaBeWasmGdDst(i1)
 				a1 := xaAirInstArgs(i1)
 				if (alTruthy(cl) &&
-					alEqual(alGet(uc, lv), 1) &&
+					(lvU >= 1) &&
 					alEqual(alGet(uc, cl), 1) &&
 					alEqual(alStr(xaAirInstOp(i1)), "l.ge") &&
 					(xaListLen(a1) == 2) &&
@@ -2493,14 +2494,15 @@ func xaBeWasmGdMatchAdt(b_len any, v any, err any, bmap any, uc any) any {
 					alEq(xaAirVOpTag(nth(1, a1)), alSym("imm-i")) &&
 					alEqual(xaAirVOpArg1(nth(1, a1)), 1) &&
 					alEqual(xaAirVOpArg1(nth(0, ta)), cl)) {
-					return alCons(true, nil)
+					return alCons(nil, func() any { if (lvU > 1) { return lv }; return nil }())
 				} else {
 					return nil
 				}
 			}
 		}()
 		if (!(lfxRes == nil)) {
-			lfx := alTail(lfxRes)
+			lfx := alHead(lfxRes)
+			liveLv := alTail(lfxRes)
 			bt0 := alGet(bmap, nth(1, nth(1, ta)))
 			if ((!(bt0 == nil)) &&
 				(xaAirBlkParams(bt0) == nil) &&
@@ -2640,7 +2642,7 @@ func xaBeWasmGdMatchAdt(b_len any, v any, err any, bmap any, uc any) any {
 								bmap,
 								uc,
 							))) {
-							return []any{lfx, lo_w, hi_w, ok}
+							return []any{lfx, lo_w, hi_w, ok, liveLv}
 						} else {
 							return nil
 						}
@@ -2999,6 +3001,7 @@ func xaBeWasmGdOutlineBlks(blks any, bi any, nb any, bmap any, uc any, dm any, v
 				)
 			} else if (!(adtM == nil)) {
 				lfx0 := nth(0, adtM)
+				liveLv := nth(4, adtM)
 				fr := func() any { if (lfx0 == nil) { return xaBeWasmGdFresh("__wgd_", vt, uc, nid) }; return alCons(lfx0, nid) }()
 				dvar := alHead(fr)
 				vt1 := func() any { if (lfx0 == nil) { return alPut(vt, dvar, []any{dvar, "i64", nil}) }; return vt }()
@@ -3025,6 +3028,20 @@ func xaBeWasmGdOutlineBlks(blks any, bi any, nb any, bmap any, uc any, dm any, v
 					tsrc,
 					nil,
 				), p0)
+				p2 := func() any {
+					if (liveLv == nil) {
+						return p1
+					} else {
+						return alCons(xaAirMkInst(
+							[]any{[]any{liveLv, "i64"}},
+							"l.load",
+							[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), v}, []any{alSym("imm-i"), 3}},
+							nil,
+							tsrc,
+							nil,
+						), p1)
+					}
+				}()
 				return xaBeWasmGdOutlineBlks(
 					blks,
 					alWrap((bi + 1)),
@@ -3038,7 +3055,7 @@ func xaBeWasmGdOutlineBlks(blks any, bi any, nb any, bmap any, uc any, dm any, v
 						xaAirBlkId(b),
 						bn,
 						xaAirBlkParams(b),
-						xaAirListToVec(reverse(p1)),
+						xaAirListToVec(reverse(p2)),
 						xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), nth(3, adtM), nil}}, tsrc, nil),
 						xaAirBlkAttrs(b),
 					), acc),

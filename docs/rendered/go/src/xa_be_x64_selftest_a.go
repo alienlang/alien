@@ -1238,15 +1238,16 @@ func xaBeX64SteadySelftest(cmod0 any) any {
 		[]any{1, 5, 4},
 		[]any{20, 0},
 		[]any{18, 3},
-		[]any{9, "rt_str_range_to_sym"},
+		[]any{9, "rt_b_cons"},
 		[]any{2, 3, 5, -16},
 		[]any{1, 4, 5},
 		[]any{19, 5},
 		[]any{21},
 	}
 	rtcOut := xaBeX64RtTailcall(rtcIn, nil)
-	rtcOk := (alEqual(alHead(reverse(rtcOut)), []any{7, "rt_str_range_to_sym"}) &&
+	rtcOk := (alEqual(alHead(reverse(rtcOut)), []any{7, "rt_b_cons"}) &&
 		(!(alTruthy(xaBeX64IrHasOpP(rtcOut, 9)))) &&
+		alEqual(xaBeX64RtTailcall([]any{[]any{9, "rt_b_vec_ref"}, []any{1, 4, 5}, []any{19, 5}, []any{21}}, nil), []any{[]any{9, "rt_b_vec_ref"}, []any{1, 4, 5}, []any{19, 5}, []any{21}}) &&
 		alEqual(xaBeX64RtTailcall(
 			[]any{[]any{9, "rt_b_custom_unknown"}, []any{1, 4, 5}, []any{19, 5}, []any{21}},
 			nil,

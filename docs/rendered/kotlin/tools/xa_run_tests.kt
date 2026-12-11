@@ -4114,6 +4114,18 @@ private fun xrtWave1CoreTailJobs(repo: Any?, needCd: Any?, envS: Any?): Any? {
                 xrtAlnScript(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", null),
                 envS
             )
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "ra-coalesce-loop-spills",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "racoal",
+                xrtAlnScript(repo, "tests/multi_target/ra_coalesce_loop_spills_test.aln", null),
+                envS
+            )
         )
     )
 }
