@@ -61,7 +61,7 @@
       (safe-f
         (ir/XFBin (ir/FPmin) f32
                   (ir/XFBin (ir/FPmax) f32
-                            (ir/XFBin (ir/FMul) f32 (ir/XGuard f32 u (kf32 0.0)) (kf32 32768.0))
+                            (safe-f (ir/XFBin (ir/FMul) f32 (ir/XGuard f32 u (kf32 0.0)) (kf32 32768.0)))
                             (kf32 -32768.0))
                   (kf32 32767.0)))))
 
