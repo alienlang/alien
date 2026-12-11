@@ -1,11 +1,11 @@
-;;; Derivative-free Nelder-Mead with dimension-adaptive coefficients.
+;;; Derivative-free Nelder-Mead with flat affine simplex storage and dimension-adaptive coefficients.
 (module optim_nm
   (import result :as res)
   (import stats_num :as n)
   (import optim_diff :as o)
   (export nelder-mead)
 
-  ;; Caches a simplex vertex's value; the simplex is sorted by that value.
+  ;; Caches a simplex vertex's value; the flat simplex vector stays sorted ascending by value.
   (struct Vertex (x f64-vec) (value f64))
 
   (type Objective (fn (f64-vec) f64))
@@ -14,93 +14,113 @@
   (def- probe ((f Objective) (x f64-vec)) -> Vertex
     (make-vertex x (if (n/finite-vector? x) (f x) (f64/ 0.0 0.0))))
 
-  ;; Inserts a checked vertex into the sorted simplex, preserving old tie order.
-  (def- insert ((v Vertex) (xs (list Vertex))) -> (list Vertex)
-    (if (or (null xs) (f64< (vertex-value v) (vertex-value (car xs)))) (cons v xs)
-      (cons (car xs) (insert v (cdr xs)))))
+  ;; Shifts sorted simplex entries right into slot idx while inserting v in place, preserving old tie order.
+  (def- insert-shift! ((xs (!vec Vertex)) (v Vertex) (val f64) (idx i64)) -> (!vec Vertex)
+    (if (fx<= idx 0)
+      (put xs 0 v)
+      (let* ((p (fx- idx 1)) (prev (at xs p)))
+        (if (f64< val (vertex-value prev))
+          (insert-shift! (put xs idx prev) v val p)
+          (put xs idx v)))))
 
-  ;; Exposes the worst vertex and a rest list in original order, without a recursive unwind.
-  (def- trim ((xs (list Vertex)) (rev (list Vertex))) -> (pair Vertex (list Vertex))
-    (if (null (cdr xs)) (cons (car xs) (reverse rev)) (trim (cdr xs) (cons (car xs) rev))))
+  ;; Computes a fresh sum of all vertices in place into v so accumulated updates do not drift.
+  (def- total! ((xs (&vec Vertex)) (i i64) (end i64) (v !f64-vec)) -> !f64-vec
+    (if (fx>= i end) v
+      (total! xs (fx+ i 1) end (f64-vec-axpy 1.0 (vertex-x (at xs i)) v))))
 
-  ;; Computes a fresh sum of vertices so accumulated updates do not drift indefinitely.
-  (def- total ((xs (list Vertex)) (v !f64-vec)) -> f64-vec
-    (if (null xs) v (total (cdr xs) (f64-vec-axpy 1.0 (vertex-x (car xs)) v))))
+  ;; Writes x[i] + k * (x[i] - y[i]) into a fresh buffer in a single allocation.
+  (def- move-lanes ((x &f64-vec) (y &f64-vec) (k f64) (i i64) (size i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i size) out
+      (let ((xi (f64-vec-ref x i)))
+        (move-lanes x y k (fx+ i 1) size (f64-vec-set out i (f64+ xi (f64* k (f64- xi (f64-vec-ref y i)))))))))
+
+  ;; Builds x + k * (x - y) and evaluates f; k = -0.5 is a midpoint.
+  (def- move ((f Objective) (x &f64-vec) (y &f64-vec) (k f64) (size i64)) -> Vertex
+    (probe f (move-lanes x y k 0 size (f64-vec-make size 0.0))))
 
   ;; Checks simplex coordinate convergence relative to the best coordinate scale.
-  (def- near-vector? ((x f64-vec) (y f64-vec) (tol f64) (i i64) (size i64)) -> bool
+  (def- near-vector? ((x &f64-vec) (y &f64-vec) (tol f64) (i i64) (size i64)) -> bool
     (or (fx= i size)
       (let* ((a (f64-vec-ref x i)) (b (f64-vec-ref y i)) (d (n/abs (f64- a b))))
         (and (not (f64> d (f64* tol (n/max-f 1.0 (n/abs a))))) (near-vector? x y tol (fx+ i 1) size)))))
 
-  ;; Ensures the whole simplex, not just the two endpoints in objective order, is small.
-  (def- near-simplex? ((xs (list Vertex)) (x f64-vec) (tol f64) (size i64)) -> bool
-    (or (null xs)
-      (and (near-vector? x (vertex-x (car xs)) tol 0 size) (near-simplex? (cdr xs) x tol size))))
+  ;; Ensures every non-best vertex in the flat simplex is within coordinate tolerance of best.
+  (def- near-simplex? ((xs (&vec Vertex)) (x &f64-vec) (tol f64) (i i64) (count i64) (size i64)) -> bool
+    (or (fx>= i count)
+      (and (near-vector? x (vertex-x (at xs i)) tol 0 size) (near-simplex? xs x tol (fx+ i 1) count size))))
 
-  ;; Builds x + k * (x-y); k=-0.5 is a midpoint.
-  (def- move ((f Objective) (x f64-vec) (y f64-vec) (k f64)) -> Vertex
-    (probe f (f64-vec-axpy k (f64-vec-axpy -1.0 y x) x)))
+  ;; Rebuilds a shrunken simplex in place around vertex 0, inserting worst then v_1..v_{n-1} to preserve exact tie order.
+  (def- shrink-go ((f Objective) (anchor f64-vec) (xs (!vec Vertex)) (neg-sigma f64) (pending Vertex)
+                   (idx i64) (size i64) (tol f64) (iter i64) (limit i64)) -> (res/Result o/Solution str)
+    (let ((v (move f anchor (vertex-x pending) neg-sigma size)))
+      (cond
+        ((not (n/finite? (vertex-value v)))
+         (res/Err "Nelder-Mead: non-finite shrink"))
+        ((fx>= idx size)
+         (let* (((xs1 (!vec Vertex)) (insert-shift! xs v (vertex-value v) idx))
+                ((s1 !f64-vec) (total! xs1 0 (fx+ size 1) (n/fresh-f64 size))))
+           (iterate f xs1 s1 size tol (fx+ iter 1) limit)))
+        (t
+         (let ((nxt (at xs idx)))
+           (shrink-go f anchor (insert-shift! xs v (vertex-value v) idx) neg-sigma nxt
+             (fx+ idx 1) size tol iter limit))))))
 
-  ;; Rebuilds a shrunken simplex around the best vertex after failed contraction.
-  (def- shrink ((f Objective) (anchor f64-vec) (xs (list Vertex)) (sigma f64) (out (list Vertex))) -> (res/Option (list Vertex))
-    (if (null xs) (res/Some out)
-      (let ((v (move f anchor (vertex-x (car xs)) (f64- 0.0 sigma))))
-        (if (n/finite? (vertex-value v)) (shrink f anchor (cdr xs) sigma (insert v out)) (res/None)))))
+  ;; Replaces the worst slot in place and adds v into s0 (= old sum - worst) via one in-place FBIP axpy.
+  (def- next ((f Objective) (xs (!vec Vertex)) (s0 !f64-vec) (v Vertex)
+              (size i64) (tol f64) (i i64) (limit i64)) -> (res/Result o/Solution str)
+    (let* (((xs1 (!vec Vertex)) (insert-shift! xs v (vertex-value v) size))
+           (j (fx+ i 1))
+           ((s1 !f64-vec)
+            (if (fx= (fxmod j 32) 0)
+              (total! xs1 0 (fx+ size 1) (n/fresh-f64 size))
+              (f64-vec-axpy 1.0 (vertex-x v) s0))))
+      (iterate f xs1 s1 size tol j limit)))
 
-  ;; Updates the stored sum after replacement, with regular full recomputation.
-  (def- next ((f Objective) (sum f64-vec) (rest (list Vertex)) (worst Vertex) (v Vertex)
-               (size i64) (tol f64) (i i64) (limit i64)) -> (res/Result o/Solution str)
-    (let* ((xs (insert v rest)) (j (fx+ i 1))
-           (s (if (fx= (fxmod j 32) 0)
-                (let (((z !f64-vec) (n/fresh-f64 size))) (total xs z))
-                (f64-vec-axpy 1.0 (vertex-x v) (f64-vec-axpy -1.0 (vertex-x worst) sum)))))
-      (iterate f xs s size tol j limit)))
-
-  ;; Selects expansion, reflection, contraction, or shrink based on simplex ordering.
-  (def- update ((f Objective) (sum f64-vec) (rest (list Vertex)) (worst Vertex) (prev-worst Vertex)
-                 (size i64) (tol f64) (i i64) (limit i64)) -> (res/Result o/Solution str)
-    (let* ((best (car rest)) (dn (f64 size)) (base (f64-vec-scale (f64-vec-axpy -1.0 (vertex-x worst) sum) (f64/ 1.0 dn)))
-           (r (move f base (vertex-x worst) 1.0)) (fv (vertex-value r)))
+  ;; Selects expansion, reflection, contraction, or shrink based on flat simplex ordering.
+  (def- update ((f Objective) (xs (!vec Vertex)) (sum !f64-vec) (best Vertex)
+                (prev-worst Vertex) (worst Vertex) (size i64) (tol f64) (i i64) (limit i64))
+                -> (res/Result o/Solution str)
+    (let* ((dn (f64 size)) (wx (vertex-x worst))
+           ((s0 !f64-vec) (f64-vec-axpy -1.0 wx sum))
+           (base (f64-vec-scale s0 (f64/ 1.0 dn)))
+           (r (move f base wx 1.0 size)) (fv (vertex-value r)))
       (cond
         ((not (n/finite? fv)) (res/Err "Nelder-Mead: non-finite reflection"))
         ((f64< fv (vertex-value best))
-         (let* ((c (f64/ 2.0 dn)) (e (move f (vertex-x r) base c)) (fe (vertex-value e)))
-           (next f sum rest worst (if (and (n/finite? fe) (f64< fe fv)) e r) size tol i limit)))
-        ((f64< fv (vertex-value prev-worst)) (next f sum rest worst r size tol i limit))
+         (let* ((c (f64/ 2.0 dn)) (e (move f (vertex-x r) base c size)) (fe (vertex-value e)))
+           (next f xs s0 (if (and (n/finite? fe) (f64< fe fv)) e r) size tol i limit)))
+        ((f64< fv (vertex-value prev-worst)) (next f xs s0 r size tol i limit))
         (t (let* ((outside (f64< fv (vertex-value worst)))
                   (edge (if outside r worst)) (rho (f64- 0.75 (f64/ 0.5 dn)))
-                  (c (move f base (vertex-x edge) (f64- 0.0 rho))) (fc (vertex-value c)))
+                  (c (move f base (vertex-x edge) (f64- 0.0 rho) size)) (fc (vertex-value c)))
              (if (and (n/finite? fc) (if outside (not (f64> fc (vertex-value edge))) (f64< fc (vertex-value edge))))
-               (next f sum rest worst c size tol i limit)
-               (match (shrink f (vertex-x best) (cons worst (cdr rest))
-                        (if (fx= size 1) 0.5 (f64- 1.0 (f64/ 1.0 dn))) (list best))
-                 ((res/None) (res/Err "Nelder-Mead: non-finite shrink"))
-                 ((res/Some xs)
-                  (let (((z !f64-vec) (n/fresh-f64 size)))
-                    (iterate f xs (total xs z) size tol (fx+ i 1) limit))))))))))
-
-  ;; Tracks the penultimate vertex for reflection acceptance, retaining the whole ordered prefix.
-  (def- penultimate ((xs (list Vertex))) -> Vertex
-    (if (null (cdr xs)) (car xs) (penultimate (cdr xs))))
+               (next f xs s0 c size tol i limit)
+               (let ((sigma (if (fx= size 1) 0.5 (f64- 1.0 (f64/ 1.0 dn)))))
+                 (shrink-go f (vertex-x best) xs (f64- 0.0 sigma) worst 1 size tol i limit))))))))
 
   ;; Stops only when objective spread and coordinate diameter both meet tolerance.
-  (def- iterate ((f Objective) (xs (list Vertex)) (sum f64-vec) (size i64) (tol f64)
+  (def- iterate ((f Objective) (xs (!vec Vertex)) (sum !f64-vec) (size i64) (tol f64)
                   (i i64) (limit i64)) -> (res/Result o/Solution str)
-    (let* ((cut (trim xs nil)) (worst (car cut)) (rest (cdr cut)) (best (car rest)) (fb (vertex-value best)))
+    (let* ((best (at xs 0)) (worst (at xs size)) (fb (vertex-value best)))
       (cond
         ((and (not (f64> (f64- (vertex-value worst) fb) (f64* tol (n/max-f 1.0 (n/abs fb)))))
-              (near-simplex? (cdr xs) (vertex-x best) tol size)) (res/Ok (o/make-solution (vertex-x best) fb i)))
+              (near-simplex? xs (vertex-x best) tol 1 (fx+ size 1) size))
+         (res/Ok (o/make-solution (vertex-x best) fb i)))
         ((fx>= i limit) (res/Err "Nelder-Mead: iteration limit"))
-        (t (update f sum rest worst (penultimate rest) size tol i limit)))))
+        (t (let ((pw (at xs (fx- size 1))))
+             (update f xs sum best pw worst size tol i limit))))))
 
-  ;; Constructs one axis-offset vertex per dimension, detecting a rounded-away offset.
-  (def- build ((f Objective) (x f64-vec) (i i64) (size i64) (step f64) (xs (list Vertex))) -> (res/Option (list Vertex))
-    (if (fx= i size) (res/Some xs)
+  ;; Constructs one axis-offset vertex per dimension into the flat sorted simplex vector and enters iterate.
+  (def- build-go ((f Objective) (x f64-vec) (i i64) (size i64) (step f64) (tol f64) (limit i64)
+                  (xs (!vec Vertex))) -> (res/Result o/Solution str)
+    (if (fx= i size)
+      (let (((s !f64-vec) (total! xs 0 (fx+ size 1) (n/fresh-f64 size))))
+        (iterate f xs s size tol 0 limit))
       (let* ((a (f64-vec-ref x i)) (b (f64+ a (f64* step (n/max-f 1.0 (n/abs a)))))
              (v (probe f (f64-vec-set x i b))))
-        (if (or (f64= a b) (not (n/finite? (vertex-value v)))) (res/None)
-          (build f x (fx+ i 1) size step (insert v xs))))))
+        (if (or (f64= a b) (not (n/finite? (vertex-value v))))
+          (res/Err "Nelder-Mead: degenerate or non-finite initial simplex")
+          (build-go f x (fx+ i 1) size step tol limit (insert-shift! xs v (vertex-value v) (fx+ i 1)))))))
 
   ;; Minimizes without derivatives from an axis-aligned simplex around x.
   (def nelder-mead ((f Objective) (x f64-vec) (step f64) (tol f64) (limit i64)) -> (res/Result o/Solution str)
@@ -110,7 +130,4 @@
         (res/Err "Nelder-Mead: invalid initial point, step, tolerance or budget")
         (let ((base (probe f x)))
           (if (not (n/finite? (vertex-value base))) (res/Err "Nelder-Mead: non-finite initial objective")
-            (match (build f x 0 size step (list base))
-              ((res/None) (res/Err "Nelder-Mead: degenerate or non-finite initial simplex"))
-              ((res/Some xs)
-               (let (((v !f64-vec) (n/fresh-f64 size))) (iterate f xs (total xs v) size tol 0 limit))))))))))
+            (build-go f x 0 size step tol limit (vec-make (fx+ size 1) base))))))))
