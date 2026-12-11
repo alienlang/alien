@@ -3531,7 +3531,8 @@ func xarStRunOne(idx any, td any) any {
 	case 26:
 		a := xarStRevParity(td)
 		b := xarStAuditLenNan(td)
-		return alAnd(a, func() any { return b })
+		c := xarStRenderEscInject(td)
+		return alAnd(a, func() any { return alAnd(b, func() any { return c }) })
 	case 27:
 		return xarStSol5Compact()
 	case 28:

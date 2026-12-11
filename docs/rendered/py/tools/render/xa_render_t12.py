@@ -102,7 +102,7 @@ def xar_t12_sym_tick_join(names, acc):
 
 # `/* 'get | 'post */` provenance comment appended by Rust, Go and C++20, sanitized against block-comment breakout.
 def xar_t12_sym_cmt(names) -> str:
-    return (" /* " + xar_sanitize_comment(xar_t12_sym_tick_join(names, None), True) + " */")
+    return (" /* " + xar_cpp_sanitize_comment(xar_t12_sym_tick_join(names, None), True) + " */")
 
 # Join member names as double-quoted string literals, the shape Python `Literal[...]` and the
 # TypeScript/JavaScript literal unions both need.
@@ -189,7 +189,7 @@ def xar_t12_prim_vec_len_sym(args, stbl, tpset) -> str:
 
 # `/* len=N */` provenance comment for a symbolic length, sanitized against block-comment breakout.
 def xar_t12_len_cmt_s(s: str) -> str:
-    return (" /* len=" + xar_sanitize_comment(s, True) + " */")
+    return (" /* len=" + xar_cpp_sanitize_comment(s, True) + " */")
 
 # Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact.
 def xar_t12_len_ident(s: str, kw) -> str:
@@ -466,7 +466,7 @@ def xar_t12_refine_decorate(base: str, note: str, lang: str) -> str:
     elif (al_equal(lang, "js") or al_equal(lang, "erl")):
         return base
     else:
-        return (base + " /* " + xar_sanitize_comment(note, True) + " */")
+        return (base + " /* " + xar_cpp_sanitize_comment(note, True) + " */")
 
 # Render a closed union for Python, JavaScript, TypeScript or Rust: an all-singleton union becomes
 # the target's own literal union, anything else keeps the existing member-by-member spelling.

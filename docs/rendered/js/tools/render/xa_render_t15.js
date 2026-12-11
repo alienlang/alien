@@ -3168,14 +3168,17 @@ function xarT15ErlWhereComment(hdr, env, stbl) {
   if ((cs === null)) {
     return "";
   } else {
-    return ("% where " + stringJoin(
-      xarMapList(
-        cs,
-        ((c) => {
-          return xarT15ErlFmtConstraint(c, env, stbl, null);
-        })
+    return ("% where " + xarSanitizeComment(
+      stringJoin(
+        xarMapList(
+          cs,
+          ((c) => {
+            return xarT15ErlFmtConstraint(c, env, stbl, null);
+          })
+        ),
+        ", "
       ),
-      ", "
+      null
     ) + "\n");
   }
 }
@@ -3317,21 +3320,24 @@ function xarT15ErlRenderImpl(f, env, stbl, doc, annotate) {
   const reqCmt = (
     (icons === null)
       ? ""
-      : ("% requires: " + stringJoin(
-        xarMapList(
-          icons,
-          ((c) => {
-            return xarT15ErlFmtConstraint(c, env, stbl, tpset);
-          })
+      : ("% requires: " + xarSanitizeComment(
+        stringJoin(
+          xarMapList(
+            icons,
+            ((c) => {
+              return xarT15ErlFmtConstraint(c, env, stbl, tpset);
+            })
+          ),
+          ", "
         ),
-        ", "
+        null
       ) + "\n")
   );
   const acmt = bytesConcat(
     xarMapList(
       xarT15Assocs(f),
       ((a) => {
-        return ("% type " + xarErlTvarName(stringDowncase(al_str(head(tail(a))))) + " = " + xarErlRenderType(nth(2n, a), env, stbl, tpset) + "\n");
+        return ("% type " + xarErlTvarName(stringDowncase(al_str(head(tail(a))))) + " = " + xarSanitizeComment(xarErlRenderType(nth(2n, a), env, stbl, tpset), null) + "\n");
       })
     )
   );
@@ -5360,7 +5366,7 @@ function xarT15PjtrTrait(f, env, stbl, lang) {
         ((s) => {
           const sn = xarTraitPascalIn(al_str(head(s)), env, stblTp, kw, "js");
           const sa = xarT15PjtrRenderSuperApp(s, env, stblTp, kw, "js");
-          return (" * @see " + sn + " supertrait: every " + tname + " impl also implements " + sa + "\n");
+          return (" * @see " + sn + " supertrait: every " + tname + " impl also implements " + xarSanitizeComment(sa, true) + "\n");
         })
       )
     );
@@ -5508,9 +5514,9 @@ function xarT15PjtrImpl(f, env, stbl, lang) {
     const bodies = xarRenderImplBodies(renamed, env, stbl, "js", null);
     const obj = ("Object.freeze({" + ((tbl === null) ? "" : (" " + xarImplObjEntries(tbl, null) + " ")) + "})");
     if ((tvars === null)) {
-      return (bodies + "/** " + note + " @type {" + tname + "<" + targsS + ">} */\n" + "const " + label + " = " + obj + ";\n\n");
+      return (bodies + "/** " + note + " @type {" + tname + "<" + xarSanitizeComment(targsS, true) + ">} */\n" + "const " + label + " = " + obj + ";\n\n");
     } else {
-      return (bodies + "/** " + note + cnote + " @template " + stringJoin(tvars, ", ") + " @returns {" + tname + "<" + targsS + ">} */\n" + "const " + label + " = () => " + obj + ";\n\n");
+      return (bodies + "/** " + note + xarSanitizeComment(cnote, true) + " @template " + stringJoin(tvars, ", ") + " @returns {" + tname + "<" + xarSanitizeComment(targsS, true) + ">} */\n" + "const " + label + " = () => " + obj + ";\n\n");
     }
   } else if (al_equal(lang, "ts")) {
     const bodies = xarRenderImplBodies(renamed, env, stbl, "ts", null);
@@ -5519,7 +5525,7 @@ function xarT15PjtrImpl(f, env, stbl, lang) {
     if ((tvars === null)) {
       return (bodies + "/** " + note + " */\nexport const " + label + tann + " = {" + ents + "};\n\n");
     } else {
-      return (bodies + "/** " + note + cnote + " */\nexport const " + label + " = <" + stringJoin(tvars, ", ") + ">()" + tann + " => ({" + ents + "});\n\n");
+      return (bodies + "/** " + note + xarSanitizeComment(cnote, true) + " */\nexport const " + label + " = <" + stringJoin(tvars, ", ") + ">()" + tann + " => ({" + ents + "});\n\n");
     }
   } else if (al_truthy(hasTrait)) {
     const stD = xarStblRustDyn(stblIp, "rust");

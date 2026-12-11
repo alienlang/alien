@@ -123,7 +123,7 @@ function xarT12SymTickJoin(names: unknown, acc: unknown): unknown {
 
 /** `/ * 'get | 'post * /` provenance comment appended by Rust, Go and C++20, sanitized against block-comment breakout. */
 export function xarT12SymCmt(names: unknown): string {
-  return (" /* " + xarSanitizeComment(xarT12SymTickJoin(names, null), true) + " */");
+  return (" /* " + xarCppSanitizeComment(xarT12SymTickJoin(names, null), true) + " */");
 }
 
 /**
@@ -236,7 +236,7 @@ export function xarT12PrimVecLenSym(args: unknown, stbl: unknown, tpset: unknown
 
 /** `/ * len=N * /` provenance comment for a symbolic length, sanitized against block-comment breakout. */
 export function xarT12LenCmtS(s: string): string {
-  return (" /* len=" + xarSanitizeComment(s, true) + " */");
+  return (" /* len=" + xarCppSanitizeComment(s, true) + " */");
 }
 
 /** Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact. */
@@ -573,7 +573,7 @@ export function xarT12RefineDecorate(base: string, note: string, lang: string): 
   } else if ((al_equal(lang, "js") || al_equal(lang, "erl"))) {
     return base;
   } else {
-    return (base + " /* " + xarSanitizeComment(note, true) + " */");
+    return (base + " /* " + xarCppSanitizeComment(note, true) + " */");
   }
 }
 

@@ -3969,12 +3969,15 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   if (al_is_null(cs)) {
     return "";
   } else {
-    return al_cat("% where ", al_string_join(xar_map_list(
-      cs,
-      [=](auto c) -> AlVal {
-        return xar_t15_erl_fmt_constraint(c, env, stbl, nullptr);
-      }
-    ), ", "), "\n");
+    return al_cat("% where ", xar_sanitize_comment(
+      al_string_join(xar_map_list(
+        cs,
+        [=](auto c) -> AlVal {
+          return xar_t15_erl_fmt_constraint(c, env, stbl, nullptr);
+        }
+      ), ", "),
+      nullptr
+    ), "\n");
   }
 }
 
@@ -4120,18 +4123,24 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     if (al_is_null(icons)) {
       return "";
     } else {
-      return al_cat("% requires: ", al_string_join(xar_map_list(
-        icons,
-        [=](auto c) -> AlVal {
-          return xar_t15_erl_fmt_constraint(c, env, stbl, tpset);
-        }
-      ), ", "), "\n");
+      return al_cat("% requires: ", xar_sanitize_comment(
+        al_string_join(xar_map_list(
+          icons,
+          [=](auto c) -> AlVal {
+            return xar_t15_erl_fmt_constraint(c, env, stbl, tpset);
+          }
+        ), ", "),
+        nullptr
+      ), "\n");
     }
   }();
   const auto acmt = al_bytes_concat(xar_map_list(
     xar_t15_assocs(f),
     [=](auto a) -> AlVal {
-      return al_cat("% type ", xar_erl_tvar_name(al_string_downcase(al_str(al_head(al_tail(a))))), " = ", xar_erl_render_type(al_nth(int64_t{2}, a), env, stbl, tpset), "\n");
+      return al_cat("% type ", xar_erl_tvar_name(al_string_downcase(al_str(al_head(al_tail(a))))), " = ", xar_sanitize_comment(
+        xar_erl_render_type(al_nth(int64_t{2}, a), env, stbl, tpset),
+        nullptr
+      ), "\n");
     }
   ));
   return al_cat(doc, ann, "% Alien impl (", tname, " ", xar_sanitize_comment(
@@ -6511,7 +6520,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       [=](auto s) -> AlVal {
         const auto sn = xar_trait_pascal_in(al_str(al_head(s)), env, stbl_tp, kw, "js");
         const auto sa = xar_t15_pjtr_render_super_app(s, env, stbl_tp, kw, "js");
-        return al_cat(" * @see ", sn, " supertrait: every ", tname, " impl also implements ", sa, "\n");
+        return al_cat(" * @see ", sn, " supertrait: every ", tname, " impl also implements ", xar_sanitize_comment(sa, true), "\n");
       }
     ));
     return al_cat("/**\n * ", note, "\n", al_if(al_is_null(all_tvs), [&]() { return ""; }, [&]() { return al_cat(" * @template ", al_string_join(all_tvs, ", "), "\n"); }), " * @typedef {Object} ", tname, "\n", sup_lines, body, " */\n\n");
@@ -6652,9 +6661,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     const auto bodies = xar_render_impl_bodies(renamed, env, stbl, "js", nullptr);
     const auto obj = al_cat("Object.freeze({", al_if(al_is_null(tbl), [&]() { return ""; }, [&]() { return al_cat(" ", xar_impl_obj_entries(tbl, nullptr), " "); }), "})");
     if (al_is_null(tvars)) {
-      return al_cat(bodies, "/** ", note, " @type {", tname, "<", targs_s, ">} */\n", "const ", label, " = ", obj, ";\n\n");
+      return al_cat(bodies, "/** ", note, " @type {", tname, "<", xar_sanitize_comment(targs_s, true), ">} */\n", "const ", label, " = ", obj, ";\n\n");
     } else {
-      return al_cat(bodies, "/** ", note, cnote, " @template ", al_string_join(tvars, ", "), " @returns {", tname, "<", targs_s, ">} */\n", "const ", label, " = () => ", obj, ";\n\n");
+      return al_cat(bodies, "/** ", note, xar_sanitize_comment(cnote, true), " @template ", al_string_join(tvars, ", "), " @returns {", tname, "<", xar_sanitize_comment(targs_s, true), ">} */\n", "const ", label, " = () => ", obj, ";\n\n");
     }
   } else if (al_equal(lang, "ts")) {
     const auto bodies = xar_render_impl_bodies(renamed, env, stbl, "ts", nullptr);
@@ -6663,7 +6672,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     if (al_is_null(tvars)) {
       return al_cat(bodies, "/** ", note, " */\nexport const ", label, tann, " = {", ents, "};\n\n");
     } else {
-      return al_cat(bodies, "/** ", note, cnote, " */\nexport const ", label, " = <", al_string_join(tvars, ", "), ">()", tann, " => ({", ents, "});\n\n");
+      return al_cat(bodies, "/** ", note, xar_sanitize_comment(cnote, true), " */\nexport const ", label, " = <", al_string_join(tvars, ", "), ">()", tann, " => ({", ents, "});\n\n");
     }
   } else if (al_truthy(has_trait)) {
     const auto st_d = xar_stbl_rust_dyn(stbl_ip, "rust");

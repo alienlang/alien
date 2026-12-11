@@ -304,13 +304,16 @@ xar_t18b_trait_effs(F) ->
             end
     end.
 
-%% Format a single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
+%% Format a sanitized single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
 % -spec xar_t18b_trait_eff_comment(any(), string()) -> string().
 xar_t18b_trait_eff_comment(F, Pfx) ->
     Es = xar_t18b_trait_effs(F),
     case (Es =:= nil orelse Es =:= []) of
         true -> "";
-        false -> (Pfx ++ "Effects: " ++ string_join(xar_map_list(Es, fun(E) -> al_str(E) end), " ") ++ "\n")
+        false ->
+            Raw = string_join(xar_map_list(Es, fun(E) -> al_str(E) end), " "),
+            IsBlk = (Pfx =:= " * "),
+            (Pfx ++ "Effects: " ++ xar_cpp_sanitize_comment(Raw, IsBlk) ++ "\n")
     end.
 
 %% Return true when a trait form was marked `(:alien-t18b-dyn)` by the T18B pre-pass.
