@@ -122,18 +122,17 @@
   (def- ident-run-end ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (name-char? (byte s i))) (ident-run-end s (fx+ i 1) n) i))
 
-  ;; Finds where an identifier starting at i ends (escapes included), without decoding.
-  (def- ident-end ((s str) (i i64) (n i64)) -> i64
-    (cond ((and (fx< i n) (name-char? (byte s i))) (ident-end s (fx+ i 1) n))
-          ((escape-at? s i n) (bind (_cp e) (escape-cp s (fx+ i 1) n) (ident-end s e n)))
-          (t i)))
+  ;; Finds where an identifier starting at i ends (escapes included), returning (values end has-escape?).
+  (def- ident-end ((s str) (i i64) (n i64) (esc? bool)) -> (values i64 bool)
+    (cond ((and (fx< i n) (name-char? (byte s i))) (ident-end s (fx+ i 1) n esc?))
+          ((escape-at? s i n) (bind (_cp e) (escape-cp s (fx+ i 1) n) (ident-end s e n t)))
+          (t (values i esc?))))
 
-  ;; Reads an identifier at i, returning (values text end) or end -1 when none starts there.
+  ;; Reads an identifier at i, returning (values text end) or end -1 when none starts there (zero extra scan/copy).
   (def- ident ((s str) (i i64) (n i64)) -> (values str i64)
     (if (not (ident-start? s i n)) (values "" -1)
-      (let ((e (ident-end s i n)))
-        (if (fx< (string-find (sub s i e) "\\" 0) 0) (values (sub s i e) e)
-          (values (strbuf-to-str (ident-loop s i n (strbuf-new 16))) e)))))
+      (bind (e esc?) (ident-end s i n nil)
+        (if esc? (values (strbuf-to-str (ident-loop s i n (strbuf-new 16))) e) (values (sub s i e) e)))))
 
   ;; Reads a quoted string opened at i, returning (values text end) or end -1 when unterminated by a newline.
   (def- css-string ((s str) (i i64) (n i64)) -> (values str i64)
@@ -225,13 +224,22 @@
           (bind (v e) (digits s k n 0)
             (if (fx= e k) (values 0 i nil) (values (clamp32 (if neg (fx- 0 v) v)) e t)))))))
 
+  ;; True when byte b matches lowercase ASCII letter lc (a..z) case-insensitively.
+  (def- ci-letter? ((b i64) (lc i64)) -> bool
+    (fx= (fxor b 32) lc))
+
   ;; Parses An+B (odd, even, [+-]?[digits]n[+-digits], or an integer), returning (values a b end err).
   (def- parse-anb ((s str) (i i64) (n i64)) -> (values i64 i64 i64 str)
     (let ((j (skip-ws s i n)))
       (cond
-        ((and (fx<= (fx+ j 3) n) (equal (bytes-ascii-downcase (sub s j (fx+ j 3))) "odd") (not (ident-more? s (fx+ j 3) n)))
+        ((and (fx<= (fx+ j 3) n)
+              (ci-letter? (byte s j) 111) (ci-letter? (byte s (fx+ j 1)) 100) (ci-letter? (byte s (fx+ j 2)) 100)
+              (not (ident-more? s (fx+ j 3) n)))
          (values 2 1 (fx+ j 3) ""))
-        ((and (fx<= (fx+ j 4) n) (equal (bytes-ascii-downcase (sub s j (fx+ j 4))) "even") (not (ident-more? s (fx+ j 4) n)))
+        ((and (fx<= (fx+ j 4) n)
+              (ci-letter? (byte s j) 101) (ci-letter? (byte s (fx+ j 1)) 118)
+              (ci-letter? (byte s (fx+ j 2)) 101) (ci-letter? (byte s (fx+ j 3)) 110)
+              (not (ident-more? s (fx+ j 4) n)))
          (values 2 0 (fx+ j 4) ""))
         (t (let* ((neg (and (fx< j n) (fx= (byte s j) 45)))
                   (k (if (and (fx< j n) (or (fx= (byte s j) 43) (fx= (byte s j) 45))) (fx+ j 1) j)))
@@ -256,8 +264,9 @@
         (let ((j (skip-ws s e n)))
           (cond
             ((and (fx< j n) (fx= (byte s j) 41)) (values (SNth kind a b nil) (fx+ j 1) ""))
-            ((and (fx< kind 2) (fx> j e) (fx<= (fx+ j 2) n) (equal (bytes-ascii-downcase (sub s j (fx+ j 2))) "of")
-                  (fx< (fx+ j 2) n) (ws? (byte s (fx+ j 2))))
+            ((and (fx< kind 2) (fx> j e) (fx< (fx+ j 2) n)
+                  (ci-letter? (byte s j) 111) (ci-letter? (byte s (fx+ j 1)) 102)
+                  (ws? (byte s (fx+ j 2))))
              (bind (sels k err2) (parse-list s (fx+ j 2) n (fx+ depth 1) nil)
                (cond
                  ((fx> (len err2) 0) (values (SUniversal) 0 err2))
@@ -433,44 +442,49 @@
   (def (css-parse-selector a) ((src a)) -> (res/Result CssSelector str)
     (if (stringp src) (css-parse-limited (str src) 65536) (res/Err "css: selector must be a string")))
 
-  ;; Adds specificity triples component-wise.
-  (def- spec+ ((x (list i64)) (y (list i64))) -> (list i64)
-    (list (fx+ (car x) (car y)) (fx+ (car (cdr x)) (car (cdr y))) (fx+ (car (cdr (cdr x))) (car (cdr (cdr y))))))
+  ;; True when triple (a1, b1, c1) is greater than (a2, b2, c2).
+  (def- spec-gt? ((a1 i64) (b1 i64) (c1 i64) (a2 i64) (b2 i64) (c2 i64)) -> bool
+    (cond ((not (fx= a1 a2)) (fx> a1 a2))
+          ((not (fx= b1 b2)) (fx> b1 b2))
+          (t (fx> c1 c2))))
 
-  ;; True when triple x is greater than y.
-  (def- spec> ((x (list i64)) (y (list i64))) -> bool
-    (cond ((not (fx= (car x) (car y))) (fx> (car x) (car y)))
-          ((not (fx= (car (cdr x)) (car (cdr y)))) (fx> (car (cdr x)) (car (cdr y))))
-          (t (fx> (car (cdr (cdr x))) (car (cdr (cdr y)))))))
+  ;; Returns the maximum unboxed specificity (values a b c) over a selector list.
+  (def- spec-max-v ((cs (list CssComplex)) (ba i64) (bb i64) (bc i64)) -> (values i64 i64 i64)
+    (if (null cs) (values ba bb bc)
+      (bind (a b c) (parts-spec-v (csscomplex-parts (car cs)) 0 0 0)
+        (if (spec-gt? a b c ba bb bc) (spec-max-v (cdr cs) a b c) (spec-max-v (cdr cs) ba bb bc)))))
 
-  ;; Returns the maximum specificity over a selector list (0,0,0 for an empty list).
-  (def- spec-max ((cs (list CssComplex)) (best (list i64))) -> (list i64)
-    (if (null cs) best
-      (let ((v (css-complex-specificity (car cs)))) (spec-max (cdr cs) (if (spec> v best) v best)))))
+  ;; Accumulates specificity of one compound onto (a, b, c) without intermediate list allocations.
+  (def- compound-spec-v ((xs (list CssSimple)) (a i64) (b i64) (c i64)) -> (values i64 i64 i64)
+    (if (null xs) (values a b c)
+      (match (car xs)
+        ((SType _ _) (compound-spec-v (cdr xs) a b (fx+ c 1)))
+        ((SUniversal) (compound-spec-v (cdr xs) a b c))
+        ((SId _) (compound-spec-v (cdr xs) (fx+ a 1) b c))
+        ((SNth _ _ _ of)
+         (bind (ma mb mc) (spec-max-v of 0 0 0)
+           (compound-spec-v (cdr xs) (fx+ a ma) (fx+ (fx+ b 1) mb) (fx+ c mc))))
+        ((SNot sels)
+         (bind (ma mb mc) (spec-max-v sels 0 0 0)
+           (compound-spec-v (cdr xs) (fx+ a ma) (fx+ b mb) (fx+ c mc))))
+        ((SIs sels zero)
+         (if zero (compound-spec-v (cdr xs) a b c)
+           (bind (ma mb mc) (spec-max-v sels 0 0 0)
+             (compound-spec-v (cdr xs) (fx+ a ma) (fx+ b mb) (fx+ c mc)))))
+        ((SHas rels)
+         (bind (ma mb mc) (spec-max-v rels 0 0 0)
+           (compound-spec-v (cdr xs) (fx+ a ma) (fx+ b mb) (fx+ c mc))))
+        (_ (compound-spec-v (cdr xs) a (fx+ b 1) c)))))
 
-  ;; Returns the specificity contribution of one simple selector (Selectors 4 section 17).
-  (def- simple-spec ((x CssSimple)) -> (list i64)
-    (match x
-      ((SType _ _) (list 0 0 1))
-      ((SUniversal) (list 0 0 0))
-      ((SId _) (list 1 0 0))
-      ((SNth _ _ _ of) (spec+ (list 0 1 0) (spec-max of (list 0 0 0))))
-      ((SNot sels) (spec-max sels (list 0 0 0)))
-      ((SIs sels zero) (if zero (list 0 0 0) (spec-max sels (list 0 0 0))))
-      ((SHas rels) (spec-max rels (list 0 0 0)))
-      (_ (list 0 1 0))))
-
-  ;; Sums the specificities of the simple selectors of one compound.
-  (def- compound-spec ((xs (list CssSimple)) (acc (list i64))) -> (list i64)
-    (if (null xs) acc (compound-spec (cdr xs) (spec+ acc (simple-spec (car xs))))))
+  ;; Sums compound specificities unboxed across all compounds of a complex selector.
+  (def- parts-spec-v ((ps (list (list CssSimple))) (a i64) (b i64) (c i64)) -> (values i64 i64 i64)
+    (if (null ps) (values a b c)
+      (bind (a2 b2 c2) (compound-spec-v (car ps) a b c)
+        (parts-spec-v (cdr ps) a2 b2 c2))))
 
   ;; Returns the (a b c) specificity of a complex selector.
   (def css-complex-specificity ((c CssComplex)) -> (list i64)
-    (parts-spec (csscomplex-parts c) (list 0 0 0)))
-
-  ;; Sums compound specificities.
-  (def- parts-spec ((ps (list (list CssSimple))) (acc (list i64))) -> (list i64)
-    (if (null ps) acc (parts-spec (cdr ps) (compound-spec (car ps) acc))))
+    (bind (a b sc) (parts-spec-v (csscomplex-parts c) 0 0 0) (list a b sc)))
 
   ;; Returns the specificity of each complex selector of a parsed list, in order.
   (def css-selector-specificity ((sel CssSelector)) -> (list (list i64))
