@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must preserve unannotated lambda parameter taint across branch joins (`if`).
+(def- bad ((x i64)) -> str (let ((f (lambda (a) (if nil a 1)))) (if nil (f 2) "ok")))
+
+;; Macro invoking `bad`.
+(defmacro m () (bad 1))
+
+;; Entry point.
+(def main () (m))
