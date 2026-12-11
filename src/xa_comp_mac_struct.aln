@@ -105,13 +105,13 @@
     ((pairp xs) (xa-rev-prepend-safe (cdr xs) (cons (car xs) acc)))
     (t (cons xs acc))))
 
-;; Desugars alternating key/value pairs from `(map ...)` into nested `(map-put ...)` calls.
+;; Desugars alternating key/value pairs from `(map ...)` into shadow-proof nested `(__xa_b_map-put ...)` calls.
 (def xa-mac-build-map-put (kvs acc)
   (if (or (null kvs) (null (cdr kvs)))
     acc
     (xa-mac-build-map-put
       (cdr (cdr kvs))
-      (list 'map-put acc (car kvs) (car (cdr kvs))))))
+      (list '__xa_b_map-put acc (car kvs) (car (cdr kvs))))))
 
 ;; Case-normalized fallback for `xa-mac-has-match-loop` that detects macro-expandable forms on mixed-case
 ;; or `_`-prefixed heads and resumes the worklist scan.

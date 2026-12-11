@@ -1,0 +1,253 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/r434_frontend_soundness_hygiene_test.aln -- R434 compiler front-end soundness & hygiene regressions:
+;;;   1. Position-aware (dyn Trait) rewriting (xa_comp_trdyn.aln): local (let ((dyn show)) ...), local (dyn show)
+;;;      call, and (case 'dyn ((dyn show) ...)) stay intact while real (dyn Show) types and (pack-dyn Show ...) still
+;;;      lower, and (defmacro dyn ...) is rejected as reserved (xa_comp_mod_macro.aln).
+;;;   2. Quasiquote hygiene (xa_comp_mac_expand.aln): shadowing list/cons/append/apply/vec/error/cat/format-sexp
+;;;      never hijacks `(a ,x), `(a . ,x), `(,@ys b), or `#(a ,x).
+;;;   3. (map ...) literal hygiene & shadowing (xa_comp_mac_expand.aln, xa_comp_mac_struct.aln, xa_comp_traits_mp.aln):
+;;;      shadowing make-map/map-put never hijacks (map ...), shadowing map in def/let/let*/lambda/bind/par-let/match
+;;;      calls the local variable instead of building a hash map, and expected-type propagation works through
+;;;      __xa_b_map-put / __xa_b_list.
+;;;   4. Typed-match exhaustiveness (xa_comp_mty.aln): rigid type parameters a, (or a str), and --strict-types any
+;;;      require catch-all coverage instead of silently compiling to runtime Match failure.
+;;;   5. apply/spawn newtype soundness (xa_comp_types_strict.aln, xa_comp_types_bipoly.aln, xa_comp_types_chk.aln):
+;;;      forging OrderId from UserId or raw i64 (or any under --strict-types) via apply is rejected in all modes.
+;;;
+;;; Verified across x86-64 -O1, -O2 --verify-ir, -O2 --strict-types --verify-ir, -O2 GC64K, alien-eval, AArch64
+;;; -O1/-O2 --verify-ir (qemu-aarch64), and wasm32-wasi -O1/-O2 (node).
+
+(import str :as s)
+(import sh :as sh)
+
+;; Print one test line and return 0 on pass, 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Join directory `a` and filename `b` with `/`.
+(def- jpath ((a str) (b str)) -> str
+  (cat a (cat "/" b)))
+
+;; True when `hay` contains `needle`.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Minimal WASI preview1 runner for wasm32-wasi modules under node (`node harness.mjs <file.wasm>`).
+(def- harness-js () -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "const bytes = fs.readFileSync(process.argv[2]);\n"
+    "const mod = new WebAssembly.Module(bytes);\n"
+    "let instance;\n"
+    "const view = () => new Uint8Array(instance.exports.memory.buffer);\n"
+    "const dview = () => new DataView(instance.exports.memory.buffer);\n"
+    "const imports = {wasi_snapshot_preview1: {\n"
+    "  fd_write(fd, iov, n, nw) { let t = 0; for (let i = 0; i < n; i++, iov += 8) {\n"
+    "    const s = dview().getUint32(iov, true), l = dview().getUint32(iov + 4, true);\n"
+    "    fs.writeSync(fd === 2 ? 2 : 1, view().subarray(s, s + l)); t += l; }\n"
+    "    dview().setUint32(nw, t, true); return 0; },\n"
+    "  fd_read(fd, iov, n, nr) { dview().setUint32(nr, 0, true); return 0; },\n"
+    "  clock_time_get(id, prec, out) { dview().setBigUint64(out, process.hrtime.bigint(), true); return 0; },\n"
+    "  proc_exit(c) { throw Object.assign(new Error('proc_exit'), {wasiCode: c}); }}};\n"
+    "instance = new WebAssembly.Instance(mod, imports);\n"
+    "let rc = 0;\n"
+    "try { instance.exports._start(); } catch (err) { if (err.wasiCode === undefined) throw err; rc = err.wasiCode; }\n"
+    "process.exit(rc);\n"))
+
+;; Shared positive parity corpus exercising all 5 fixes (strict-types clean, alien-eval & wasm32-safe).
+(def- corpus-src () -> str
+  (cat
+    "(trait (Show a) (show ((x a)) -> str))\n"
+    "(impl (Show i64) (def show ((x i64)) -> str (number-to-string x)))\n"
+    "(newtype UserId i64)\n"
+    "(newtype OrderId i64)\n"
+    "(def take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+    "(def use-dyn ((d (dyn Show))) -> str (show d))\n"
+    "(def dyn-positions () -> str\n"
+    "  (let* ((d (pack-dyn Show 7))\n"
+    "         (r1 (use-dyn d))\n"
+    "         (r2 (let ((show 42)) (let ((dyn show)) dyn)))\n"
+    "         (r3 (let ((dyn (lambda ((x i64)) -> i64 (+ x 1))) (show 41)) (dyn show)))\n"
+    "         (r4 (case 'dyn ((dyn show) \"hit\") (t \"miss\")))\n"
+    "         (r5 (let* ((show 10) (dyn show)) dyn)))\n"
+    "    (cat r1 (cat \" \" (cat (number-to-string r2) (cat \" \" (cat (number-to-string r3)\n"
+    "      (cat \" \" (cat r4 (cat \" \" (number-to-string r5)))))))))))\n"
+    "(def qq-hygiene () -> str\n"
+    "  (let ((list (lambda ((a i64) (b i64)) -> str \"BAD-LIST\"))\n"
+    "        (cons (lambda ((a i64) (b i64)) -> str \"BAD-CONS\"))\n"
+    "        (append (lambda ((a i64) (b i64)) -> str \"BAD-APPEND\"))\n"
+    "        (apply (lambda ((a i64) (b i64)) -> str \"BAD-APPLY\"))\n"
+    "        (vec (lambda ((a i64) (b i64)) -> str \"BAD-VEC\"))\n"
+    "        (x 99)\n"
+    "        (ys '(1 2)))\n"
+    "    (cat (format-sexp `(a ,x))\n"
+    "      (cat \" \" (cat (format-sexp `(a . ,x))\n"
+    "        (cat \" \" (cat (format-sexp `(,@ys b))\n"
+    "          (cat \" \" (format-sexp `#(a ,x))))))))))\n"
+    "(def map-param-call ((map (fn (i64 i64) i64))) -> i64 (map 10 20))\n"
+    "(def map-hygiene-and-shadow () -> str\n"
+    "  (let* ((m1 (let ((make-map (lambda () -> str \"BAD-MK\"))\n"
+    "                   (map-put (lambda ((m i64) (k i64) (v i64)) -> str \"BAD-PUT\")))\n"
+    "               (let ((mm (map ':a 1 ':b 2))\n"
+    "                     (em (map)))\n"
+    "                 (cat (number-to-string (get mm ':a))\n"
+    "                   (cat \",\" (cat (number-to-string (get mm ':b))\n"
+    "                     (cat \",\" (number-to-string (len em)))))))))\n"
+    "         (s-let (let ((map (lambda ((a i64) (b i64)) -> i64 (+ a b)))) (map 3 4)))\n"
+    "         (s-param (map-param-call (lambda ((a i64) (b i64)) -> i64 (* a b))))\n"
+    "         (s-lstar (let* ((m0 (map ':k 5))\n"
+    "                         (map (lambda ((a i64) (b i64)) -> i64 (+ a b)))\n"
+    "                         (r (map (get m0 ':k) 6)))\n"
+    "                    r))\n"
+    "         (s-lam (funcall (lambda ((map (fn (i64 i64) i64))) -> i64 (map 12 18))\n"
+    "                  (lambda ((a i64) (b i64)) -> i64 (+ a b))))\n"
+    "         (s-bind (bind ((map (fn (i64 i64) i64)) (k i64))\n"
+    "                   (values (lambda ((a i64) (b i64)) -> i64 (+ a b)) (get (map ':z 50) ':z))\n"
+    "                   (map k 5)))\n"
+    "         (s-match (match (cons (lambda ((a i64) (b i64)) -> i64 (+ a b)) 4)\n"
+    "                    ((cons map n) (map n 5))\n"
+    "                    (_ 0))))\n"
+    "    (cat m1 (cat \" \" (cat (number-to-string s-let)\n"
+    "      (cat \" \" (cat (number-to-string s-param)\n"
+    "        (cat \" \" (cat (number-to-string s-lstar)\n"
+    "          (cat \" \" (cat (number-to-string s-lam)\n"
+    "            (cat \" \" (cat (number-to-string s-bind)\n"
+    "              (cat \" \" (number-to-string s-match)))))))))))))))\n"
+    "(def (m-tp a) ((x a)) -> i64 (match x ((: n i64) (+ n 1)) (_ 0)))\n"
+    "(def (m-or-tp a) ((x (or a str))) -> i64 (match x ((: s str) (len s)) (_ 99)))\n"
+    "(def match-and-apply () -> str\n"
+    "  (cat (number-to-string (m-tp 41))\n"
+    "    (cat \" \" (cat (number-to-string (m-tp \"hi\"))\n"
+    "      (cat \" \" (cat (number-to-string (m-or-tp \"abc\"))\n"
+    "        (cat \" \" (cat (number-to-string (m-or-tp 5))\n"
+    "          (cat \" \" (number-to-string (apply take-order (list (make-orderid 77)))))))))))))\n"
+    "(def run-all () -> str\n"
+    "  (cat (dyn-positions) (cat \" | \" (cat (qq-hygiene) (cat \" | \" (cat (map-hygiene-and-shadow) (cat \" | \" (match-and-apply))))))))\n"
+    "(def main () -> i64 !io (print (run-all)) 0)\n"
+    "(print (run-all))\n"))
+
+;; Expected printed line of the positive parity corpus.
+(def- want-line () -> str
+  "7 42 42 hit 10 | (a 99) (a . 99) (1 2 b) #(a 99) | 1,2,0 7 200 11 30 55 9 | 42 0 3 99 77")
+
+;; Compiled-only expected-type propagation check through shadow-proof __xa_b_map-put / __xa_b_list.
+(def- want-ctor-src () -> str
+  (cat
+    "(trait (Conv a b) (conv ((x a)) -> b))\n"
+    "(impl (Conv i64 str) (def conv ((x i64)) -> str (number-to-string x)))\n"
+    "(def mp () -> (map sym str) (map ':k (conv 9)))\n"
+    "(def qs () -> (list str) `(,(conv 1) ,(conv 2)))\n"
+    "(def main () -> i64 !io (print (cat (get (mp) ':k) (cat \" \" (format-sexp (qs))))) 0)\n"
+    "(print (cat (get (mp) ':k) (cat \" \" (format-sexp (qs)))))\n"))
+
+;; First non-empty line of stdout.
+(def- first-line ((txt str)) -> str
+  (let ((ls (s/split-lines (s/rstrip-nl txt))))
+    (if (pairp ls) (car ls) "")))
+
+;; Build and execute one positive parity mode, returning its first output line or a failure tag.
+(def- run-mode ((alien str) (flags (list str)) (src str) (out str) (pfx (list str)) (post (list str))) -> str (!fs !exec)
+  (let ((c (sh/exec-cmd (append (cons alien (list "--file" src)) (append flags (list out))) "")))
+    (if (not (fx= (at c 0) 0))
+      (cat "compile failed: " (s/trunc (cat (at c 1) (at c 2)) 300 "..."))
+      (let ((rr (sh/exec-cmd (append pfx (cons out post)) "")))
+        (if (fx= (at rr 0) 0) (first-line (at rr 1)) (cat "run failed: " (s/trunc (at rr 2) 300 "...")))))))
+
+;; Compare one mode's output line against `want-line`.
+(def- check-line ((label str) (got str)) -> i64 !io
+  (let ((w (want-line)))
+    (report (equal got w) label (cat "got " (cat got (cat ", want " w))))))
+
+;; Run positive parity corpus across eval, x86-64 (-O1/-O2/--strict-types/--verify-ir/GC64K), AArch64, and Wasm32.
+(def- check-positive-matrix ((alien str) (eval-bin str) (qemu (? str)) (node (? str)) (src str) (js str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((ev (sh/exec-cmd (list eval-bin "--eval-file" src "--call" "main") ""))
+         (f-ev (check-line "alien-eval parity" (if (fx= (at ev 0) 0) (first-line (at ev 1)) (cat "eval failed: " (at ev 2)))))
+         (f-x1 (check-line "x86-64 -O1" (run-mode alien (list "-O1" "--bin") src (jpath work "x1") nil nil)))
+         (f-x2 (check-line "x86-64 -O2 --verify-ir"
+                 (run-mode alien (list "-O2" "--verify-ir" "--bin") src (jpath work "x2") nil nil)))
+         (f-xs (check-line "x86-64 -O2 --strict-types --verify-ir"
+                 (run-mode alien (list "-O2" "--strict-types" "--verify-ir" "--bin") src (jpath work "xs") nil nil)))
+         (f-gc (check-line "x86-64 -O2 GC64K"
+                 (run-mode alien (list "-O2" "--bin") src (jpath work "xgc") nil (list "--gc-size" "65536"))))
+         (f-a64 (if (null qemu)
+                  (progn (print "[SKIP] aarch64 -O1/-O2: qemu-aarch64 not found") 0)
+                  (fx+ (check-line "aarch64 -O1 (qemu-aarch64)"
+                         (run-mode alien (list "--target" "aarch64-linux" "-O1" "--bin") src (jpath work "a1") (list qemu) nil))
+                       (check-line "aarch64 -O2 --verify-ir (qemu-aarch64)"
+                         (run-mode alien (list "--target" "aarch64-linux" "-O2" "--verify-ir" "--bin") src (jpath work "a2") (list qemu) nil)))))
+         (f-wasm (if (null node)
+                   (progn (print "[SKIP] wasm32-wasi -O1/-O2: node not found") 0)
+                   (fx+ (check-line "wasm32-wasi -O1 (node)"
+                          (run-mode alien (list "--target" "wasm32-wasi" "-O1" "--out-obj") src (jpath work "w1.wasm") (list node js) nil))
+                        (check-line "wasm32-wasi -O2 (node)"
+                          (run-mode alien (list "--target" "wasm32-wasi" "-O2" "--out-obj") src (jpath work "w2.wasm") (list node js) nil))))))
+    (fx+ f-ev (fx+ f-x1 (fx+ f-x2 (fx+ f-xs (fx+ f-gc (fx+ f-a64 f-wasm))))))))
+
+;; Assert that compiling `src` with `flags` fails with a diagnostic containing `needle`.
+(def- check-reject ((alien str) (work str) (idx i64) (label str) (flags (list str)) (src str) (needle str)) -> i64 (!io !fs !exec)
+  (let* ((fp (jpath work (cat "rej_" (cat (str idx) ".aln"))))
+         (bp (jpath work (cat "rej_" (str idx))))
+         (_w (write-file fp src))
+         (r (sh/exec-cmd (append (cons alien (list "--file" fp "--bin" bp)) flags) ""))
+         (msg (cat (at r 1) (at r 2)))
+         (ok (and (not (fx= (at r 0) 0)) (has-sub msg needle))))
+    (report ok label (cat "rc=" (cat (str (at r 0)) (cat " msg=" (s/trunc msg 240 "...")))))))
+
+;; Negative compile-rejection suite across default -O2 and --strict-types -O2.
+(def- check-negative-matrix ((alien str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((s-dyn-mac "(defmacro dyn (x) x)\n(def main () -> i64 (dyn 1))\n")
+         (s-dyn-pat (cat "(trait (Show a) (show ((x a)) -> str))\n"
+                         "(impl (Show i64) (def show ((x i64)) -> str (number-to-string x)))\n"
+                         "(def f ((x any)) -> i64 (match x ((: d (dyn Show)) 1) (_ 0)))\n"
+                         "(def main () -> i64 (f 1))\n"))
+         (s-mty-tp "(def (f a) ((x a)) -> i64 (match x ((: n i64) n)))\n(def main () -> i64 (f \"x\"))\n")
+         (s-mty-or "(def (f a) ((x (or a str))) -> i64 (match x ((: s str) (len s))))\n(def main () -> i64 (f 1))\n")
+         (s-mty-unk "(def f ((k i64)) -> i64 (let ((x (if (= k 0) 1 (if (= k 1) \"hi\" 'sym)))) (match x ((: n i64) n))))\n(def main () -> i64 (f 2))\n")
+         (s-nt-uid (cat "(newtype UserId i64)\n(newtype OrderId i64)\n"
+                        "(def take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+                        "(def main () -> i64 (apply take-order (list (make-userid 42))))\n"))
+         (s-nt-raw (cat "(newtype OrderId i64)\n"
+                        "(def take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+                        "(def main () -> i64 (apply take-order (list 42)))\n"))
+         (s-nt-box (cat "(struct (Box a) (v a))\n(newtype UserId i64)\n(newtype OrderId i64)\n"
+                        "(def take-box ((b (Box OrderId))) -> i64 (orderid-val (box-v b)))\n"
+                        "(def main () -> i64 (apply take-box (list (make-box (make-userid 42)))))\n"))
+         (s-nt-any (cat "(newtype OrderId i64)\n"
+                        "(def take-order ((o OrderId)) -> i64 (orderid-val o))\n"
+                        "(def main () -> i64 (apply take-order (list (car (parse-lisp \"42\")))))\n")))
+    (fx+ (check-reject alien work 1 "rej: defmacro dyn reserved" '("-O2") s-dyn-mac "reserved name: dyn")
+      (fx+ (check-reject alien work 2 "rej: (: d (dyn Show)) type pattern still untestable" '("-O2") s-dyn-pat "cannot test (dyn show)")
+        (fx+ (check-reject alien work 3 "rej: non-exhaustive typed match on rigid a (-O2)" '("-O2") s-mty-tp "non-exhaustive match on a: missing a")
+          (fx+ (check-reject alien work 4 "rej: non-exhaustive typed match on rigid a (--strict-types)" '("-O2" "--strict-types") s-mty-tp "non-exhaustive match on a: missing a")
+            (fx+ (check-reject alien work 5 "rej: non-exhaustive typed match on (or a str) (--strict-types)" '("-O2" "--strict-types") s-mty-or "non-exhaustive match on (or a str): missing a")
+              (fx+ (check-reject alien work 6 "rej: non-exhaustive typed match on lossy join (--strict-types)" '("-O2" "--strict-types") s-mty-unk "non-exhaustive match")
+                (fx+ (check-reject alien work 7 "rej: apply OrderId <- UserId (-O2)" '("-O2") s-nt-uid "expected orderid, got userid")
+                  (fx+ (check-reject alien work 8 "rej: apply OrderId <- UserId (--strict-types)" '("-O2" "--strict-types") s-nt-uid "expected orderid, got userid")
+                    (fx+ (check-reject alien work 9 "rej: apply OrderId <- raw i64 (-O2)" '("-O2") s-nt-raw "expected orderid, got i64")
+                      (fx+ (check-reject alien work 10 "rej: apply (Box OrderId) <- (Box UserId) (-O2)" '("-O2") s-nt-box "expected (box orderid), got (box userid)")
+                        (check-reject alien work 11 "rej: apply OrderId <- any (--strict-types)" '("-O2" "--strict-types") s-nt-any "expected orderid, got any")))))))))))))
+
+;; Entry point: run positive multi-target parity matrix and negative rejection matrix in an isolated temp dir.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "r434_fe_"
+    (lambda ((work str)) -> i64
+      (let* ((src (jpath work "corpus.aln"))
+             (wsrc (jpath work "want_ctor.aln"))
+             (js (jpath work "wasi.mjs"))
+             (_w1 (write-file src (corpus-src)))
+             (_w1b (write-file wsrc (want-ctor-src)))
+             (_w2 (write-file js (harness-js)))
+             (alien "build/alien")
+             (eval-bin "build/alien-eval")
+             (qemu (sh/find-qemu-aarch64))
+             (node (sh/which "node"))
+             (f1 (check-positive-matrix alien eval-bin qemu node src js work))
+             (wc-got (run-mode alien (list "-O2" "--verify-ir" "--bin") wsrc (jpath work "wc") nil nil))
+             (f1b (report (equal wc-got "9 (\"1\" \"2\")") "x86-64 -O2 --verify-ir want-ctor via __xa_b_map-put/__xa_b_list" wc-got))
+             (f2 (check-negative-matrix alien work))
+             (tot (fx+ f1 (fx+ f1b f2))))
+        (if (fx= tot 0)
+          (progn (print "ALL R434 FRONT-END SOUNDNESS & HYGIENE CHECKS PASSED") 0)
+          (progn (print (cat "R434 FRONT-END CHECKS FAILED: " (str tot))) 1))))))
