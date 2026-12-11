@@ -18,8 +18,8 @@
           "fused_rmsnorm_swiglu_block": {
             "bf16_median_ms": 3.237655,
             "bf16_min_ms": 2.807595,
-            "fp32_median_ms": 5.846211,
-            "fp32_min_ms": 5.612897
+            "fp32_median_ms": 5.544618,
+            "fp32_min_ms": 4.982762
           },
           "gemm_128x2048x2048": {
             "bf16": {
@@ -29,9 +29,9 @@
               "packed": true
             },
             "fp32": {
-              "gflops": 2321.7545440785348,
-              "median_ms": 0.46247,
-              "min_ms": 0.445213,
+              "gflops": 2766.705551,
+              "median_ms": 0.388094,
+              "min_ms": 0.368747,
               "packed": true
             },
             "q4_g32": {
@@ -64,8 +64,8 @@
           "xform_block_prefill_s128": {
             "bf16_median_ms": 4.76865,
             "bf16_min_ms": 4.609901,
-            "fp32_median_ms": 7.704701,
-            "fp32_min_ms": 7.42003
+            "fp32_median_ms": 7.628852,
+            "fp32_min_ms": 6.969187
           }
         }
       },
@@ -200,8 +200,8 @@
           "fused_rmsnorm_swiglu_block": {
             "bf16_median_ms": 6.157743,
             "bf16_min_ms": 5.116427,
-            "fp32_median_ms": 9.920432,
-            "fp32_min_ms": 9.658335
+            "fp32_median_ms": 9.964073,
+            "fp32_min_ms": 9.627464
           },
           "gemm_128x2048x2048": {
             "bf16": {
@@ -211,9 +211,9 @@
               "packed": true
             },
             "fp32": {
-              "gflops": 1219.466898958661,
-              "median_ms": 0.880501,
-              "min_ms": 0.75992,
+              "gflops": 1418.527764,
+              "median_ms": 0.756941,
+              "min_ms": 0.732891,
               "packed": true
             },
             "q4_g32": {
@@ -246,8 +246,8 @@
           "xform_block_prefill_s128": {
             "bf16_median_ms": 7.305999,
             "bf16_min_ms": 7.049401,
-            "fp32_median_ms": 14.120805,
-            "fp32_min_ms": 12.805035
+            "fp32_median_ms": 13.007151,
+            "fp32_min_ms": 12.669642
           }
         }
       },
@@ -427,6 +427,11 @@
         "affected_cells": "Llama-3.2-1B Q4_0 16T decode and GGUF Q8_0 / Q4_0 / BF16 decode on hosts whose THP mode is madvise",
         "fix": "Weight packs of at least 4 MiB (bf16 / f32 CPU_WPACK, ggml QD_PACK) are advised MADV_HUGEPAGE before they are written, and the M = 1 Q8_0 matvec prefetches two blocks ahead into L1 and eight blocks ahead into L2 (ext/ml/rt_qdecode.h).",
         "root_cause": "Decode GEMVs stream every weight pack once per token; on 4 KiB pages the hardware streamer stops at each page boundary and every page costs a walk, leaving the M = 1 Q8_0 kernel near 75 GB/s against 103 GB/s on huge pages."
+      },
+      {
+        "affected_cells": "gemm_128x2048x2048 FP32 (8T and 16T) and xform_block_prefill_s128 FP32 (8T) vs ONNX Runtime",
+        "fix": "Paired adjacent 32-column FP32 CPU_WPACK panels into a zero-spill 6x64 AVX-512 microkernel (rt_wp_f32_ukr64_1..6, 2x K-unroll, capped 32-col tail MR <= 8) in ext/ml/rt_gemm.h while keeping the [panel32][K][32] pack layout and bit-exact ascending-K FMA chains.",
+        "root_cause": "rt_wp_f32_ukr_12 streamed 12 activation rows at power-of-2 K=2048 stride (8 KiB = 2x 4 KiB pages), exceeding 8-way L1d associativity (12-way L1d set thrashing) and spending 14 loads + 2 branch-guarded prefetches per 24 FMAs."
       }
     ],
     "root_causes": [],
@@ -480,20 +485,20 @@
         "workload": "gemm_f32_256_batch8"
       },
       {
-        "alien_speedup_x": 0.989,
-        "alien_val": 0.8805,
+        "alien_speedup_x": 1.151,
+        "alien_val": 0.7569,
         "metric": "median_ms",
         "opponent": "onnxruntime",
         "opponent_val": 0.8711,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
-        "verdict": "TIE",
+        "verdict": "WIN",
         "workload": "gemm_128x2048x2048"
       },
       {
-        "alien_speedup_x": 1.134,
-        "alien_val": 0.8805,
+        "alien_speedup_x": 1.319,
+        "alien_val": 0.7569,
         "metric": "median_ms",
         "opponent": "jax",
         "opponent_val": 0.9983,
@@ -576,8 +581,8 @@
         "workload": "fused_rmsnorm_gelu_13op"
       },
       {
-        "alien_speedup_x": 1.08,
-        "alien_val": 9.9204,
+        "alien_speedup_x": 1.075,
+        "alien_val": 9.9641,
         "metric": "median_ms",
         "opponent": "onnxruntime",
         "opponent_val": 10.7128,
@@ -588,8 +593,8 @@
         "workload": "fused_rmsnorm_swiglu"
       },
       {
-        "alien_speedup_x": 1.312,
-        "alien_val": 9.9204,
+        "alien_speedup_x": 1.306,
+        "alien_val": 9.9641,
         "metric": "median_ms",
         "opponent": "jax",
         "opponent_val": 13.0161,
@@ -612,20 +617,20 @@
         "workload": "fused_rmsnorm_swiglu"
       },
       {
-        "alien_speedup_x": 1.01,
-        "alien_val": 14.1208,
+        "alien_speedup_x": 1.096,
+        "alien_val": 13.0072,
         "metric": "median_ms",
         "opponent": "onnxruntime",
         "opponent_val": 14.26,
         "precision": "fp32",
         "suite": "core_ml",
         "threads": 8,
-        "verdict": "TIE",
+        "verdict": "WIN",
         "workload": "xform_block_prefill_s128"
       },
       {
-        "alien_speedup_x": 1.166,
-        "alien_val": 14.1208,
+        "alien_speedup_x": 1.266,
+        "alien_val": 13.0072,
         "metric": "median_ms",
         "opponent": "jax",
         "opponent_val": 16.4703,
@@ -756,8 +761,8 @@
         "workload": "gemm_f32_256_batch8"
       },
       {
-        "alien_speedup_x": 1.225,
-        "alien_val": 0.4625,
+        "alien_speedup_x": 1.46,
+        "alien_val": 0.3881,
         "metric": "median_ms",
         "opponent": "onnxruntime",
         "opponent_val": 0.5666,
@@ -768,8 +773,8 @@
         "workload": "gemm_128x2048x2048"
       },
       {
-        "alien_speedup_x": 1.506,
-        "alien_val": 0.4625,
+        "alien_speedup_x": 1.795,
+        "alien_val": 0.3881,
         "metric": "median_ms",
         "opponent": "jax",
         "opponent_val": 0.6965,
@@ -852,8 +857,8 @@
         "workload": "fused_rmsnorm_gelu_13op"
       },
       {
-        "alien_speedup_x": 1.14,
-        "alien_val": 5.8462,
+        "alien_speedup_x": 1.201,
+        "alien_val": 5.5446,
         "metric": "median_ms",
         "opponent": "onnxruntime",
         "opponent_val": 6.6618,
@@ -864,8 +869,8 @@
         "workload": "fused_rmsnorm_swiglu"
       },
       {
-        "alien_speedup_x": 1.456,
-        "alien_val": 5.8462,
+        "alien_speedup_x": 1.535,
+        "alien_val": 5.5446,
         "metric": "median_ms",
         "opponent": "jax",
         "opponent_val": 8.5117,
@@ -888,8 +893,8 @@
         "workload": "fused_rmsnorm_swiglu"
       },
       {
-        "alien_speedup_x": 1.179,
-        "alien_val": 7.7047,
+        "alien_speedup_x": 1.191,
+        "alien_val": 7.6289,
         "metric": "median_ms",
         "opponent": "onnxruntime",
         "opponent_val": 9.0838,
@@ -900,8 +905,8 @@
         "workload": "xform_block_prefill_s128"
       },
       {
-        "alien_speedup_x": 1.423,
-        "alien_val": 7.7047,
+        "alien_speedup_x": 1.438,
+        "alien_val": 7.6289,
         "metric": "median_ms",
         "opponent": "jax",
         "opponent_val": 10.9671,
@@ -1610,9 +1615,9 @@
     ],
     "summary": {
       "losses": 0,
-      "ties": 2,
+      "ties": 0,
       "total_comparisons": 98,
-      "wins": 96
+      "wins": 98
     },
     "threshold_pct": 3.0
   },
