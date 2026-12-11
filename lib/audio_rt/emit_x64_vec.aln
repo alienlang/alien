@@ -13,7 +13,12 @@
     sfi-widen-ymm
     step-try-widen-vec8
     x64-try-cascade
-    emit-x64-cas-seg)
+    emit-x64-cas-seg
+    ReadoutChan RCRing RCConst
+    BulkReadoutPlan
+    try-bulk-readout
+    bulk-readout-extra-be
+    emit-x64-bulk-readout)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.layout :as lay)
@@ -912,4 +917,281 @@
            (rc (emit-cas-chans b3 p (opt/cas-hoist plan) chans ctx-s henv loc-base stride tmp-off lp1))
            ;; 4. Fast 8-wide NaN canonicalize `io_out`
            (b4 (emit-cas-canon-chans (car rc) p chans tmp-off)))
-      (cons b4 (ex/lp-reset-to lp (cdr rc))))))
+      (cons b4 (ex/lp-reset-to lp (cdr rc)))))
+
+  ;; ---- Bulk YMM Ring-Readout & Constant-Broadcast Fast Path (`SKBlock + SKFrame`) ----
+
+  (data ReadoutChan
+    (RCRing (out-ch i64) (src-rn str))
+    (RCConst (out-ch i64) (src-rn str) (src-idx i64)))
+
+  (struct BulkReadoutPlan
+    (idx-rn str)
+    (idx-off i64)
+    (blk-sz i64)
+    (mask-p bool)
+    (chans (list ReadoutChan)))
+
+  ;; True when every wire in `ws` is `(sc/WireIn _)`.
+  (def- ro-wires-in-p ((ws (list sc/Wire))) -> bool
+    (cond
+      ((null ws) t)
+      ((match (car ws) ((sc/WireIn _) t) (_ nil)) (ro-wires-in-p (cdr ws)))
+      (t nil)))
+
+  ;; True when all `SKBlock` steps in `sts`/`sws` read only `WireIn` (no `WireOut` feedback).
+  (def- ro-all-blk-wire-in-p ((sts (list ir/Step)) (sws (list (list sc/Wire)))) -> bool
+    (if (null sts) t
+      (let ((ok (match (ir/step-kind (car sts))
+                  ((ir/SKBlock _) (ro-wires-in-p (car sws)))
+                  (_ t))))
+        (and ok (ro-all-blk-wire-in-p (cdr sts) (cdr sws))))))
+
+  ;; Find the index of the sole `SKFrame` step in `sts`, or `-1`.
+  (def- ro-find-sole-frame ((sts (list ir/Step)) (si i64) (found i64)) -> i64
+    (cond
+      ((null sts) found)
+      ((equal (ir/step-kind (car sts)) (ir/SKFrame))
+       (if (fx>= found 0) -1 (ro-find-sole-frame (cdr sts) (fx+ si 1) si)))
+      (t (ro-find-sole-frame (cdr sts) (fx+ si 1) found))))
+
+  ;; True when `ows` maps `0..co-1` 1-to-1 to `(WireOut fsi 0..co-1)`.
+  (def- ro-direct-outs-p ((ows (list sc/Wire)) (fsi i64) (c i64) (co i64)) -> bool
+    (cond
+      ((fx>= c co) (null ows))
+      ((null ows) nil)
+      (t (match (car ows)
+           ((sc/WireOut si pt)
+            (and (fx= si fsi) (fx= pt c) (ro-direct-outs-p (cdr ows) fsi (fx+ c 1) co)))
+           (_ nil)))))
+
+  ;; Match one `SOut` expression for bulk readout (`RCRing` or `RCConst`), verifying slab region bounds.
+  (def- ro-match-out-expr ((k ir/Kernel) (ri-v str) (blk-sz i64) (mask-p bool) (e ir/Expr) (ch i64)) -> (? ReadoutChan)
+    (match e
+      ((ir/XLoad (ir/TF32) rn (ir/IConst off))
+       (if-some (r (ir/kernel-find-region k rn))
+         (if (and (equal (ir/region-elem r) (ir/EF32))
+                  (not (equal (ir/region-kind r) (ir/KConst)))
+                  (fx>= off 0) (fx< off (ir/region-count r)))
+           (RCConst ch rn off) nil)
+         nil))
+      ((ir/XLoad (ir/TF32) rn (ir/IClamp lo hi (ir/IVar v)))
+       (if (and (not mask-p) (fx= lo 0) (fx= hi (fx- blk-sz 1)) (equal v ri-v))
+         (if-some (r (ir/kernel-find-region k rn))
+           (if (and (equal (ir/region-elem r) (ir/EF32))
+                    (not (equal (ir/region-kind r) (ir/KConst)))
+                    (fx>= (ir/region-count r) blk-sz))
+             (RCRing ch rn) nil)
+           nil)
+         nil))
+      ((ir/XLoad (ir/TF32) rn (ir/IMask bits (ir/IVar v)))
+       (if (and mask-p (equal v ri-v) (fx= (fxshl 1 bits) blk-sz))
+         (if-some (r (ir/kernel-find-region k rn))
+           (if (and (equal (ir/region-elem r) (ir/EF32))
+                    (not (equal (ir/region-kind r) (ir/KConst)))
+                    (fx>= (ir/region-count r) blk-sz))
+             (RCRing ch rn) nil)
+           nil)
+         nil))
+      (_ nil)))
+
+  ;; Split leading `SOut` statements from trailing cursor-update statements.
+  (def- ro-split-souts ((ss (list ir/Stmt)) (acc (list ir/Stmt))) -> (pair (list ir/Stmt) (list ir/Stmt))
+    (if (null ss) (cons (reverse acc) nil)
+      (match (car ss)
+        ((ir/SOut _ _) (ro-split-souts (cdr ss) (cons (car ss) acc)))
+        (_ (cons (reverse acc) ss)))))
+
+  ;; Match list of `SOut` statements against `ro-match-out-expr`, verifying ports `0..co-1` in order.
+  (def- ro-match-souts ((k ir/Kernel) (ri-v str) (blk-sz i64) (mask-p bool)
+                        (ss (list ir/Stmt)) (c i64) (co i64) (acc (list ReadoutChan))) -> (? (list ReadoutChan))
+    (cond
+      ((fx>= c co) (if (null ss) (reverse acc) nil))
+      ((null ss) nil)
+      (t (match (car ss)
+           ((ir/SOut pt e)
+            (if (not (fx= pt c)) nil
+              (if-some (rc (ro-match-out-expr k ri-v blk-sz mask-p e c))
+                (ro-match-souts k ri-v blk-sz mask-p (cdr ss) (fx+ c 1) co (cons rc acc))
+                nil)))
+           (_ nil)))))
+
+  ;; Match ring cursor update tail (`clamp+select` or `bitmask`), returning `(blk-sz . mask-p)` or `nil`.
+  (def- ro-match-tail ((ri-v str) (idx-rn str) (idx-off i64) (tail (list ir/Stmt))) -> (? (pair i64 bool))
+    (cond
+      ((fx= (len tail) 2)
+       (match (car tail)
+         ((ir/SLet rn-v (ir/TI32) (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar v0) (ir/XInt (ir/TI32) 1)))
+          (if (not (equal v0 ri-v)) nil
+            (match (car (cdr tail))
+              ((ir/SStore (ir/TI32) srn (ir/IConst soff)
+                 (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar v1) (ir/XInt (ir/TI32) bsz))
+                             (ir/XVar v2) (ir/XInt (ir/TI32) 0)))
+               (if (and (equal srn idx-rn) (fx= soff idx-off) (equal v1 rn-v) (equal v2 rn-v)
+                        (fixnump bsz) (fx>= bsz 1))
+                 (cons bsz nil) nil))
+              (_ nil))))
+         (_ nil)))
+      ((fx= (len tail) 1)
+       (match (car tail)
+         ((ir/SStore (ir/TI32) srn (ir/IConst soff)
+            (ir/XIBin (ir/IAnd) (ir/TI32)
+                      (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar v0) (ir/XInt (ir/TI32) 1))
+                      (ir/XInt (ir/TI32) msk)))
+          (if (fixnump msk)
+            (let ((bsz (fx+ msk 1)))
+              (if (and (equal srn idx-rn) (fx= soff idx-off) (equal v0 ri-v)
+                       (fx>= bsz 2) (fx= (fxand bsz msk) 0))
+                (cons bsz t) nil))
+            nil))
+         (_ nil)))
+      (t nil)))
+
+  ;; Analyze `p` for the bulk YMM ring-readout / constant-broadcast fast path (`nil` if ineligible).
+  (def try-bulk-readout ((p sc/Program)) -> (? BulkReadoutPlan)
+    (let* ((k (sc/program-kernel p))
+           (sts (ir/kernel-steps k))
+           (co (ir/kernel-chans-out k))
+           (fsi (ro-find-sole-frame sts 0 -1)))
+      (if (or (fx< fsi 0) (fx<= co 0)
+              (not (null (sc/program-delays p)))
+              (not (null (sc/program-banks p)))
+              (not (ro-all-blk-wire-in-p sts (sc/program-step-wires p)))
+              (not (ro-direct-outs-p (sc/program-out-wires p) fsi 0 co)))
+        nil
+        (let ((body (ir/step-body (nth fsi sts))))
+          (if (null body) nil
+            (match (car body)
+              ((ir/SOut _ _)
+               (if-some (cs (ro-match-souts k "" 0 nil body 0 co nil))
+                 (make-BulkReadoutPlan "" 0 0 nil cs) nil))
+              ((ir/SLet ri-v (ir/TI32) (ir/XLoad (ir/TI32) idx-rn (ir/IConst idx-off)))
+               (if-some (irg (ir/kernel-find-region k idx-rn))
+                 (if (or (not (equal (ir/region-elem irg) (ir/EI32)))
+                         (equal (ir/region-kind irg) (ir/KConst))
+                         (fx< idx-off 0) (fx>= idx-off (ir/region-count irg)))
+                   nil
+                   (let ((sp (ro-split-souts (cdr body) nil)))
+                     (if-some (tm (ro-match-tail ri-v idx-rn idx-off (cdr sp)))
+                       (if-some (cs (ro-match-souts k ri-v (car tm) (cdr tm) (car sp) 0 co nil))
+                         (make-BulkReadoutPlan idx-rn idx-off (car tm) (cdr tm) cs) nil)
+                       nil)))
+                 nil))
+              (_ nil)))))))
+
+  ;; Sum back-edges across `ReadoutChan` list `xs`.
+  (def- ro-count-be ((xs (list ReadoutChan)) (maxf i64) (bsz i64) (acc i64)) -> i64
+    (if (null xs) acc
+      (let ((add (match (car xs)
+                   ((RCConst _ _ _) (if (fx>= maxf 8) 2 1))
+                   ((RCRing _ _) (if (and (fx>= maxf 8) (fx>= bsz 8)) 2 1)))))
+        (ro-count-be (cdr xs) maxf bsz (fx+ acc add)))))
+
+  ;; Exact extra CFG back-edges over the replaced scalar `frame(1)` loop for `try-bulk-readout`.
+  (def bulk-readout-extra-be ((p sc/Program)) -> i64
+    (if-some (pl (try-bulk-readout p))
+      (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
+             (cs (BulkReadoutPlan-chans pl))
+             (has-ring (not (equal (BulkReadoutPlan-idx-rn pl) "")))
+             (bsz (BulkReadoutPlan-blk-sz pl)))
+        (fx+ (if has-ring 0 -1) (ro-count-be cs maxf bsz 0)))
+      0))
+
+  ;; Emit 8-wide YMM + scalar tail broadcast for all `RCConst` channels in `cs`.
+  (def- emit-ro-const-chans ((b enc/X64Buf) (p sc/Program) (cs (list ReadoutChan)) (tmp-off i64)) -> enc/X64Buf
+    (if (null cs) b
+      (match (car cs)
+        ((RCConst ch rn off)
+         (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
+                (src (fx+ (slab-off p rn) (fx* off 4)))
+                (dst (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* ch maxf) 4)))
+                ;; Load scalar, canonicalize NaN once, broadcast to ymm0
+                (b0 (enc/x-vmov-rm b 4 0 (enc/RBX) src))
+                (b1 (enc/x-vcmp-rr b0 2 2 0 0 (enc/CMP-EQ-OQ)))
+                (b2 (enc/x-vmov-rip b1 17 3 "Lx64_qnan_f32"))
+                (b3 (enc/x-vblendv-rr b2 nil 0 3 0 2))
+                (b4 (if (fx>= maxf 8) (enc/x-vbroadcastss256 b3 0 0) b3))
+                (b5 (enc/x-mov-rm b4 0 (enc/R15) (enc/RSP) (fx+ tmp-off 44)))
+                (b6 (enc/x-mov-rm b5 0 (enc/RCX) (enc/RSP) (fx+ tmp-off 52)))
+                (b7 (if (fx< maxf 8) b6
+                      (let* ((lv-p (enc/buf-new-lbl b6)) (l-v (car lv-p)) (ba (cdr lv-p))
+                             (ls-p (enc/buf-new-lbl ba)) (l-s (car ls-p)) (bb (cdr ls-p))
+                             (bc (enc/x-alu-ri (enc/x-mov-rr (enc/buf-def-lbl bb l-v) 0 (enc/RAX) (enc/R15)) 0 0 (enc/RAX) 8))
+                             (bd (enc/x-jcc (enc/x-alu-rr bc 7 0 (enc/RAX) (enc/RCX)) (enc/CC-A) l-s))
+                             (be (enc/x-vmov256-sibr bd 16 (enc/RBX) (enc/R15) 4 dst 0)))
+                        (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri be 0 0 (enc/R15) 8) l-v) l-s))))
+                (lt-p (enc/buf-new-lbl b7)) (l-t (car lt-p)) (b8 (cdr lt-p))
+                (ld-p (enc/buf-new-lbl b8)) (l-d (car ld-p)) (b9 (cdr ld-p))
+                (b10 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b9 l-t) 7 0 (enc/R15) (enc/RCX)) (enc/CC-AE) l-d))
+                (b11 (enc/x-vmov-sibr b10 4 (enc/RBX) (enc/R15) 4 dst 0))
+                (b12 (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri b11 0 0 (enc/R15) 1) l-t) l-d)))
+           (emit-ro-const-chans b12 p (cdr cs) tmp-off)))
+        (_ (emit-ro-const-chans b p (cdr cs) tmp-off)))))
+
+  ;; Emit 8-wide YMM + scalar tail copy with qNaN canonicalization for one chunk (`r8d=ri`, `r10d=dst`, `r11d=chunk`).
+  (def- emit-ro-ring-chans ((b enc/X64Buf) (p sc/Program) (cs (list ReadoutChan)) (bsz i64)) -> enc/X64Buf
+    (if (null cs) b
+      (match (car cs)
+        ((RCRing ch rn)
+         (let* ((maxf (ir/kernel-max-frames (sc/program-kernel p)))
+                (src (slab-off p rn))
+                (dst (fx+ (slab-off p (sc/program-io-out p)) (fx* (fx* ch maxf) 4)))
+                (b0 (enc/x-alu-rr b 6 0 (enc/RCX) (enc/RCX)))
+                (b1 (if (or (fx< maxf 8) (fx< bsz 8)) b0
+                      (let* ((lv-p (enc/buf-new-lbl b0)) (l-v (car lv-p)) (ba (cdr lv-p))
+                             (ls-p (enc/buf-new-lbl ba)) (l-s (car ls-p)) (bb (cdr ls-p))
+                             (bc (enc/x-alu-ri (enc/x-mov-rr (enc/buf-def-lbl bb l-v) 0 (enc/RAX) (enc/RCX)) 0 0 (enc/RAX) 8))
+                             (bd (enc/x-jcc (enc/x-alu-rr bc 7 0 (enc/RAX) (enc/R11)) (enc/CC-A) l-s))
+                             (be (enc/x-alu-rr (enc/x-mov-rr bd 0 (enc/RAX) (enc/R8)) 0 0 (enc/RAX) (enc/RCX)))
+                             (bf (enc/x-alu-rr (enc/x-mov-rr be 0 (enc/RDX) (enc/R10)) 0 0 (enc/RDX) (enc/RCX)))
+                             (bg (enc/x-vmov256-rsib bf 16 0 (enc/RBX) (enc/RAX) 4 src))
+                             (bh (enc/x-vcmp256-rr bg 0 2 0 0 (enc/CMP-EQ-OQ)))
+                             (bi (enc/x-vmov256-rip bh 17 3 "Lx64_qnan_f32"))
+                             (bj (enc/x-vblendv256-rr bi nil 0 3 0 2))
+                             (bk (enc/x-vmov256-sibr bj 16 (enc/RBX) (enc/RDX) 4 dst 0)))
+                        (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri bk 0 0 (enc/RCX) 8) l-v) l-s))))
+                (lt-p (enc/buf-new-lbl b1)) (l-t (car lt-p)) (b2 (cdr lt-p))
+                (ld-p (enc/buf-new-lbl b2)) (l-d (car ld-p)) (b3 (cdr ld-p))
+                (b4 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b3 l-t) 7 0 (enc/RCX) (enc/R11)) (enc/CC-AE) l-d))
+                (b5 (enc/x-alu-rr (enc/x-mov-rr b4 0 (enc/RAX) (enc/R8)) 0 0 (enc/RAX) (enc/RCX)))
+                (b6 (enc/x-alu-rr (enc/x-mov-rr b5 0 (enc/RDX) (enc/R10)) 0 0 (enc/RDX) (enc/RCX)))
+                (b7 (enc/x-vmov-rsib b6 4 0 (enc/RBX) (enc/RAX) 4 src))
+                (b8 (enc/x-vcmp-rr b7 2 2 0 0 (enc/CMP-EQ-OQ)))
+                (b9 (enc/x-vmov-rip b8 17 3 "Lx64_qnan_f32"))
+                (b10 (enc/x-vblendv-rr b9 nil 0 3 0 2))
+                (b11 (enc/x-vmov-sibr b10 4 (enc/RBX) (enc/RDX) 4 dst 0))
+                (b12 (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri b11 0 0 (enc/RCX) 1) l-t) l-d)))
+           (emit-ro-ring-chans b12 p (cdr cs) bsz)))
+        (_ (emit-ro-ring-chans b p (cdr cs) bsz)))))
+
+  ;; Emit bulk YMM ring-readout and constant-broadcast segment body (replaces scalar `SKFrame` loop).
+  (def emit-x64-bulk-readout ((b enc/X64Buf) (p sc/Program) (pl BulkReadoutPlan) (tmp-off i64)) -> enc/X64Buf
+    (let* ((cs (BulkReadoutPlan-chans pl))
+           (b1 (emit-ro-const-chans b p cs tmp-off))
+           (irn (BulkReadoutPlan-idx-rn pl)))
+      (if (equal irn "") b1
+        (let* ((ioff (fx+ (slab-off p irn) (fx* (BulkReadoutPlan-idx-off pl) 4)))
+               (bsz (BulkReadoutPlan-blk-sz pl))
+               (b2 (enc/x-mov-rm b1 0 (enc/R8) (enc/RBX) ioff))
+               (b3 (if (BulkReadoutPlan-mask-p pl)
+                     (enc/x-alu-ri b2 4 0 (enc/R8) (fx- bsz 1))
+                     (let* ((ba (enc/x-cmovcc (enc/x-test-rr (enc/x-alu-rr b2 6 0 (enc/RDX) (enc/RDX)) 0 (enc/R8) (enc/R8))
+                                              (enc/CC-L) 0 (enc/R8) (enc/RDX)))
+                            (bb (enc/x-mov-ri32 ba 0 (enc/RDX) (fx- bsz 1))))
+                       (enc/x-cmovcc (enc/x-alu-rr bb 7 0 (enc/R8) (enc/RDX)) (enc/CC-G) 0 (enc/R8) (enc/RDX)))))
+               (b4 (enc/x-mov-rm b3 0 (enc/R10) (enc/RSP) (fx+ tmp-off 44)))
+               (b5 (enc/x-mov-rm b4 0 (enc/R9) (enc/RSP) (fx+ tmp-off 48)))
+               (lc-p (enc/buf-new-lbl b5)) (l-c (car lc-p)) (b6 (cdr lc-p))
+               (ld-p (enc/buf-new-lbl b6)) (l-d (car ld-p)) (b7 (cdr ld-p))
+               (b8 (enc/x-jcc (enc/x-test-rr (enc/buf-def-lbl b7 l-c) 0 (enc/R9) (enc/R9)) (enc/CC-LE) l-d))
+               ;; r11d = min(rem, bsz - ri)
+               (b9 (enc/x-alu-rr (enc/x-mov-ri32 b8 0 (enc/R11) bsz) 5 0 (enc/R11) (enc/R8)))
+               (b10 (enc/x-cmovcc (enc/x-alu-rr b9 7 0 (enc/R9) (enc/R11)) (enc/CC-L) 0 (enc/R11) (enc/R9)))
+               (b11 (emit-ro-ring-chans b10 p cs bsz))
+               ;; Advance dst, rem, ri (wrapping ri -> 0 at bsz)
+               (b12 (enc/x-alu-rr (enc/x-alu-rr b11 0 0 (enc/R10) (enc/R11)) 5 0 (enc/R9) (enc/R11)))
+               (b13 (enc/x-alu-rr b12 0 0 (enc/R8) (enc/R11)))
+               (b14 (enc/x-cmovcc (enc/x-alu-ri (enc/x-alu-rr b13 6 0 (enc/RAX) (enc/RAX)) 7 0 (enc/R8) bsz)
+                                  (enc/CC-GE) 0 (enc/R8) (enc/RAX)))
+               (b15 (enc/buf-def-lbl (enc/x-jmp b14 l-c) l-d)))
+          (enc/x-mov-mr b15 0 (enc/RBX) ioff (enc/R8)))))))
