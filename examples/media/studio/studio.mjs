@@ -332,11 +332,12 @@ export function rgbaToRgb8(rgba, w, h) {
  * @returns {Uint8Array}
  */
 export function encodeRgbaFrame(media, rgba, width, height, dstFormat, quality) {
+  const limits = studioDecodeLimits(false);
   if (dstFormat === AMM_FMT_JPEG || dstFormat === AMM_FMT_WEBP_VP8) {
     const rgb = rgbaToRgb8(rgba, width, height);
-    return media.encode(rgb, width, height, AMM_PIX_RGB8, dstFormat, quality);
+    return media.encode(rgb, width, height, AMM_PIX_RGB8, dstFormat, quality, limits);
   }
-  return media.encode(rgba, width, height, AMM_PIX_RGBA8, dstFormat, quality);
+  return media.encode(rgba, width, height, AMM_PIX_RGBA8, dstFormat, quality, limits);
 }
 
 /**
@@ -387,6 +388,34 @@ function fmtBytes(n) {
   return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
+export const STUDIO_WASM_OPTS = {
+  expectedProfile: 1,
+  inCap: 16 * 1024 * 1024,
+  outCap: 64 * 1024 * 1024,
+};
+
+export function studioDecodeLimits(autoOrient) {
+  return {
+    maxWidth: 4096,
+    maxHeight: 4096,
+    maxPixels: 16_777_216,
+    maxBytes: 64 * 1024 * 1024,
+    maxInputBytes: 16 * 1024 * 1024,
+    maxOutputBytes: 64 * 1024 * 1024,
+    autoOrient: Boolean(autoOrient),
+  };
+}
+
+function fmtErr(err) {
+  if (err && typeof err.message === 'string' && err.message.trim().length > 0) {
+    return err.message;
+  }
+  if (err && typeof err.code === 'number') {
+    return `AMM error ${err.code}`;
+  }
+  return String(err || 'Unknown Wasm32 media error');
+}
+
 function initStudioDom() {
   const statusEl = document.getElementById('wasm-status');
   const latencyEl = document.getElementById('latency-badge');
@@ -413,6 +442,8 @@ function initStudioDom() {
   const sampleBtns = Array.from(document.querySelectorAll('.sample-btn'));
   const presetBtns = Array.from(document.querySelectorAll('.preset-btn'));
 
+  let wasmModule = null;
+  let wasmByteLength = 0;
   let media = null;
   let samples = null;
   let currentSource = null;
@@ -421,6 +452,32 @@ function initStudioDom() {
   let currentPreset = 0;
   let lastEncoded = null;
   let lastDownloadUrl = null;
+
+  function ensureMedia() {
+    if (media && !media.disposed && !media.trapped) return media;
+    if (!wasmModule) return null;
+    if (media) {
+      try { media.dispose(); } catch (_) { /* ignore */ }
+    }
+    media = new AlienMediaWasm(wasmModule, STUDIO_WASM_OPTS);
+    statusEl.textContent = `Wasm32 Ready (${fmtBytes(wasmByteLength)}, 0 imports)`;
+    statusEl.className = 'pill pill-ready';
+    return media;
+  }
+
+  function resetPreviewState() {
+    currentDecoded = null;
+    currentGradedRgba = null;
+    lastEncoded = null;
+    downloadBtn.disabled = true;
+    revokeDownloadUrl();
+    canvas.width = 1;
+    canvas.height = 1;
+    ctx.clearRect(0, 0, 1, 1);
+    encBytesEl.textContent = '--';
+    encRatioEl.textContent = '--';
+    encTimeEl.textContent = '--';
+  }
 
   function showError(msg) {
     errorBannerEl.textContent = msg;
@@ -440,17 +497,19 @@ function initStudioDom() {
   }
 
   function renderActiveFrame() {
-    if (!media || !currentSource) return;
+    if (!currentSource) return;
+    const m = ensureMedia();
+    if (!m) return;
     clearError();
     try {
       const autoOrient = Boolean(autoOrientEl.checked);
       const t0 = performance.now();
-      const decoded = media.decode(currentSource.bytes, { autoOrient });
+      const decoded = m.decode(currentSource.bytes, studioDecodeLimits(autoOrient));
       const decodeMs = performance.now() - t0;
       const rgba = toRgba8(decoded);
 
       const t1 = performance.now();
-      const graded = applyCameraPreset(media, rgba, decoded.width, decoded.height, currentPreset);
+      const graded = applyCameraPreset(m, rgba, decoded.width, decoded.height, currentPreset);
       const gradeMs = performance.now() - t1;
 
       currentDecoded = decoded;
@@ -472,12 +531,23 @@ function initStudioDom() {
 
       runEncode();
     } catch (err) {
-      showError(err?.message ?? String(err));
+      resetPreviewState();
+      if (media && (media.trapped || media.disposed)) {
+        try {
+          ensureMedia();
+        } catch (_) {
+          statusEl.textContent = 'Wasm32 Trapped';
+          statusEl.className = 'pill pill-error';
+        }
+      }
+      showError(fmtErr(err));
     }
   }
 
   function runEncode() {
-    if (!media || !currentDecoded || !currentGradedRgba) return;
+    if (!currentDecoded || !currentGradedRgba) return;
+    const m = ensureMedia();
+    if (!m) return;
     clearError();
     try {
       const dstFmt = Number(formatEl.value);
@@ -488,7 +558,7 @@ function initStudioDom() {
 
       const t0 = performance.now();
       const encoded = encodeRgbaFrame(
-        media,
+        m,
         currentGradedRgba,
         currentDecoded.width,
         currentDecoded.height,
@@ -505,8 +575,17 @@ function initStudioDom() {
       encTimeEl.textContent = `${encMs.toFixed(1)} ms`;
       downloadBtn.disabled = false;
     } catch (err) {
+      lastEncoded = null;
       downloadBtn.disabled = true;
-      showError(err?.message ?? String(err));
+      if (media && (media.trapped || media.disposed)) {
+        try {
+          ensureMedia();
+        } catch (_) {
+          statusEl.textContent = 'Wasm32 Trapped';
+          statusEl.className = 'pill pill-error';
+        }
+      }
+      showError(fmtErr(err));
     }
   }
 
@@ -588,9 +667,10 @@ function initStudioDom() {
     if (file) loadUserFile(file);
   });
 
-  window.addEventListener('beforeunload', () => {
-    revokeDownloadUrl();
-    if (media) media.dispose();
+  window.addEventListener('pageshow', (ev) => {
+    if (ev.persisted && wasmModule) {
+      ensureMedia();
+    }
   });
 
   (async () => {
@@ -600,16 +680,16 @@ function initStudioDom() {
         throw new Error(`HTTP ${resp.status} loading ./dist/alien_media_full.wasm (run build_studio.aln first)`);
       }
       const wasmBytes = new Uint8Array(await resp.arrayBuffer());
-      media = new AlienMediaWasm(wasmBytes, { expectedProfile: 1 });
-      statusEl.textContent = `Wasm32 Ready (${fmtBytes(wasmBytes.byteLength)}, 0 imports)`;
-      statusEl.className = 'pill pill-ready';
+      wasmByteLength = wasmBytes.byteLength;
+      wasmModule = new WebAssembly.Module(wasmBytes);
+      const m = ensureMedia();
 
-      samples = generateBuiltinSamples(media);
+      samples = generateBuiltinSamples(m);
       selectSample('exif6');
     } catch (err) {
       statusEl.textContent = 'Wasm32 Load Failed';
       statusEl.className = 'pill pill-error';
-      showError(err?.message ?? String(err));
+      showError(fmtErr(err));
     }
   })();
 }
