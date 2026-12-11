@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 80 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2165,5 +2165,389 @@ pub fn xa_air_opt_l_sr(fn_: Val) -> Val {
     } else {
         xa_air_opt_rebuild_fn(fn_, head(sr))
     }
+}
+
+/// True when some entry block parameter of `ps` has type `"val"`.
+// local
+fn xa_air_pwf_ptw_val_param_p(ps: Val) -> Val {
+    if ps.is_none() {
+        None
+    } else if (xa_air_v_param_type(head(ps)).to_string() == "val") {
+        true
+    } else {
+        xa_air_pwf_ptw_val_param_p(tail(ps))
+    }
+}
+
+/// Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L).
+// local
+fn xa_air_pwf_ptw_elig_p(fn_: Val) -> Val {
+    let nm = xa_air_fn_name(fn_);
+    let nl = nm.len();
+    let at = xa_air_fn_attrs(fn_);
+    let bs = xa_air_fn_blocks(fn_);
+    if vecp(bs) {
+        if (bs.len() >= 1) {
+            if al_truthy(&(xa_air_v_has_attr_p(at, "loop-opt"))) {
+                if (!(al_truthy(&(xa_air_v_has_attr_p(at, "entry"))))) {
+                    if (!(al_truthy(&(xa_air_v_has_attr_p(at, "acr-preempt"))))) {
+                        if (!(al_truthy(&(xa_air_v_has_attr_p(at, "wproof-calls"))))) {
+                            if (!(al_truthy(&(xa_air_v_has_attr_p(at, "ffi-export"))))) {
+                                if (!((nl >= 5) && al_truthy(&(string_eq_at(nm, al_wrap((nl - 5)), "__pwf"))))) {
+                                    xa_air_pwf_ptw_val_param_p(xa_air_blk_params(bs[0]))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets.
+// local
+fn xa_air_pwf_ptw_scan_insts(insts: Val, i: Val, n: Val, fb: Val, cs: Val) -> Val {
+    if (i >= n) {
+        cons(fb, cs)
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_pwf_op(ins);
+        let args = xa_air_inst_args(ins);
+        if (op == "call.rt") {
+            let k = xa_air_pwf_rt_kind(xa_air_v_callee_name(args));
+            xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, (if al_truthy(&(fb)) { fb } else { ((!k.is_none()) && (!(al_eq(k, sym("strbuf"))))) }), cs)
+        } else if (al_truthy(&(xa_air_v_call_op_p(op))) || (op == "h.clo.new")) {
+            let cn = xa_air_v_callee_name(args);
+            xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb, (if stringp(cn) { cons(cn, cs) } else { cs }))
+        } else {
+            xa_air_pwf_ptw_scan_insts(insts, al_wrap((i + 1)), n, fb, cs)
+        }
+    }
+}
+
+/// Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets.
+// local
+fn xa_air_pwf_ptw_scan_blks(blks: Val, b: Val, nb: Val, fb: Val, cs: Val) -> Val {
+    if (b >= nb) {
+        cons(fb, cs)
+    } else {
+        let blk = al_vec_ref(blks, b);
+        let ins = xa_air_blk_insts(blk);
+        let ir = xa_air_pwf_ptw_scan_insts(ins, 0, xa_air_v_ninsts(ins), fb, cs);
+        let term = xa_air_blk_term(blk);
+        let cn = if ((!term.is_none()) && al_truthy(&(xa_air_v_call_op_p(xa_air_term_op(term).to_string())))) {
+            xa_air_v_callee_name(xa_air_term_args(term))
+        } else {
+            None
+        };
+        xa_air_pwf_ptw_scan_blks(blks, al_wrap((b + 1)), nb, head(ir), (if stringp(cn) { cons(cn, tail(ir)) } else { tail(ir) }))
+    }
+}
+
+/// Record `caller` in the reverse-call adjacency map `rev` for each callee in `cs`.
+// local
+fn xa_air_pwf_ptw_add_rev(cs: Val, caller: Val, rev: Val) -> Val {
+    if cs.is_none() {
+        rev
+    } else {
+        let c = head(cs);
+        let old = rev.get(c);
+        xa_air_pwf_ptw_add_rev(tail(cs), caller, map_put(rev, c, cons(caller, (if old.is_none() { None } else { old }))))
+    }
+}
+
+/// Single-pass AIR-H module scan: builds `(all-names rev-calls fbip-seeds)` in O(insts).
+// local
+fn xa_air_pwf_ptw_scan_all(fns: Val, all_m: Val, rev: Val, seeds: Val) -> Val {
+    if fns.is_none() {
+        vec![all_m, rev, seeds]
+    } else {
+        let fn_ = head(fns);
+        let nm = xa_air_fn_name(fn_);
+        let am = map_put(all_m, nm, true);
+        if (!al_truthy(&(xa_air_pwf_ptw_elig_p(fn_)))) {
+            xa_air_pwf_ptw_scan_all(tail(fns), am, rev, seeds)
+        } else {
+            let bs = xa_air_fn_blocks(fn_);
+            let sr = xa_air_pwf_ptw_scan_blks(bs, 0, bs.len(), None, None);
+            xa_air_pwf_ptw_scan_all(tail(fns), am, xa_air_pwf_ptw_add_rev(tail(sr), nm, rev), (if al_truthy(&(head(sr))) { cons(nm, seeds) } else { seeds }))
+        }
+    }
+}
+
+/// Reverse-call BFS from packed-vector FBIP seeds, excluding names whose `<name>__pwf` collides with `all-m` or `flm0`.
+// local
+fn xa_air_pwf_ptw_bfs(wl: Val, rev: Val, all_m: Val, flm0: Val, sel: Val) -> Val {
+    if wl.is_none() {
+        sel
+    } else {
+        let x = head(wl);
+        let tw = concat(x, "__pwf");
+        if (sel.contains_key(x) || all_m.contains_key(tw) || (!(xa_sb_get(tw, flm0)).is_none())) {
+            xa_air_pwf_ptw_bfs(tail(wl), rev, all_m, flm0, sel)
+        } else {
+            xa_air_pwf_ptw_bfs(xa_rev_prepend(rev.get(x), tail(wl)), rev, all_m, flm0, map_put(sel, x, true))
+        }
+    }
+}
+
+/// Partition `fns` into `(ptw-fns . rest-fns)` by membership in `sel`, preserving module order.
+// local
+fn xa_air_pwf_ptw_part(fns: Val, sel: Val, pacc: Val, racc: Val) -> Val {
+    if fns.is_none() {
+        cons(reverse(pacc), reverse(racc))
+    } else {
+        let fn_ = head(fns);
+        if sel.contains_key(xa_air_fn_name(fn_)) {
+            xa_air_pwf_ptw_part(tail(fns), sel, cons(fn_, pacc), racc)
+        } else {
+            xa_air_pwf_ptw_part(tail(fns), sel, pacc, cons(fn_, racc))
+        }
+    }
+}
+
+/// True when unique-param list `pu` names a packed-vector base type (or external `!any`).
+// local
+fn xa_air_pwf_pu_pvec_p(pu: Val) -> Val {
+    if (!pairp(pu)) {
+        None
+    } else {
+        let x = head(pu);
+        if (stringp(x) &&
+            ((x == "i64-vec") ||
+                (x == "f64-vec") ||
+                (x == "i32-vec") ||
+                (x == "f32-vec") ||
+                (x == "u8-vec") ||
+                (x == "!any"))) {
+            true
+        } else {
+            xa_air_pwf_pu_pvec_p(tail(pu))
+        }
+    }
+}
+
+/// True when any function in `ks` declares a packed-vector `!`-parameter in `utbl`.
+// local
+fn xa_air_pwf_utbl_ks_p(ks: Val, utbl: Val) -> Val {
+    if ks.is_none() {
+        None
+    } else {
+        let ent = xa_sb_get_val(head(ks), utbl);
+        if (pairp(ent) && al_truthy(&(xa_air_pwf_pu_pvec_p(head(ent))))) {
+            true
+        } else {
+            xa_air_pwf_utbl_ks_p(tail(ks), utbl)
+        }
+    }
+}
+
+/// True when `utbl` declares at least one packed-vector `!`-parameter (fast-skips `!strbuf`/`!vec`/`!map`-only modules).
+pub fn xa_air_pwf_utbl_pvec_p(utbl: Val) -> Val {
+    if (!al_truthy(&(xa_uq_utbl_nonempty_p(utbl)))) {
+        None
+    } else {
+        xa_air_pwf_utbl_ks_p(if al_truthy(&(xa_sb_has_p(" ?saw_fnmeta", utbl))) {
+            xa_sb_get_val(" ?uq_pfns", utbl)
+        } else {
+            map_keys(utbl)
+        }, utbl)
+    }
+}
+
+/// Map of newly emitted twin names in `fns` (names absent from `all-m`), plus `nm -> fn` lookup from `pre`.
+// local
+fn xa_air_pwf_ptw_fn_map(fns: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        xa_air_pwf_ptw_fn_map(tail(fns), map_put(acc, xa_air_fn_name(head(fns)), head(fns)))
+    }
+}
+
+/// Mark twin `nm` and every callee in `cs` that is also in `twm` as chained twins in `acc`.
+// local
+fn xa_air_pwf_ptw_mark_cs(cs: Val, nm: Val, twm: Val, acc: Val) -> Val {
+    if cs.is_none() {
+        acc
+    } else {
+        let c = head(cs);
+        xa_air_pwf_ptw_mark_cs(tail(cs), nm, twm, (if twm.contains_key(c) { map_put(map_put(acc, nm, true), c, true) } else { acc }))
+    }
+}
+
+/// Keep only twins participating in a multi-callee/recursive twin call edge (drops standalone single-fn self-loops).
+// local
+fn xa_air_pwf_ptw_chained(fns: Val, twm: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let fn_ = head(fns);
+        let nm = xa_air_fn_name(fn_);
+        if (!twm.contains_key(nm)) {
+            xa_air_pwf_ptw_chained(tail(fns), twm, acc)
+        } else {
+            let bs = xa_air_fn_blocks(fn_);
+            let sr = xa_air_pwf_ptw_scan_blks(bs, 0, bs.len(), None, None);
+            xa_air_pwf_ptw_chained(tail(fns), twm, xa_air_pwf_ptw_mark_cs(tail(sr), nm, twm, acc))
+        }
+    }
+}
+
+/// Keep wrapped originals for twins in `keep` (restoring unwrapped `prem` fns for dropped standalone twins) and tag
+/// kept twins with `("ipa-owner" orig)` for exact backtraces and `-g` symbols. Returns `(marked-fns . new-twins)`.
+// local
+fn xa_air_pwf_ptw_filter_mark(fns: Val, all_m: Val, keep: Val, prem: Val, macc: Val, tacc: Val) -> Val {
+    if fns.is_none() {
+        cons(reverse(macc), reverse(tacc))
+    } else {
+        let fn_ = head(fns);
+        let nm = xa_air_fn_name(fn_);
+        if all_m.contains_key(nm) {
+            xa_air_pwf_ptw_filter_mark(tail(fns), all_m, keep, prem, cons((if keep.contains_key(concat(nm, "__pwf")) { fn_ } else { prem.get(nm) }), macc), tacc)
+        } else if (!keep.contains_key(nm)) {
+            xa_air_pwf_ptw_filter_mark(tail(fns), all_m, keep, prem, macc, tacc)
+        } else {
+            let at = xa_air_fn_attrs(fn_);
+            let nl = nm.len();
+            let fn1 = if ((xa_air_v_get_attr(at, "ipa-owner")).is_none() &&
+                    (nl > 5) &&
+                    al_truthy(&(string_eq_at(nm, al_wrap((nl - 5)), "__pwf")))) {
+                xa_air_mk_fn(
+                    nm,
+                    xa_air_fn_params(fn_),
+                    xa_air_fn_rets(fn_),
+                    xa_air_fn_effects(fn_),
+                    xa_air_fn_caps(fn_),
+                    xa_air_fn_blocks(fn_),
+                    xa_air_fn_valtbl(fn_),
+                    xa_air_fn_valord(fn_),
+                    xa_air_fn_blkidx(fn_),
+                    cons(
+                        vec![
+                            "ipa-owner",
+                            (&nm[0..al_wrap((nl - 5))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                        ],
+                        at
+                    )
+                )
+            } else {
+                fn_
+            };
+            xa_air_pwf_ptw_filter_mark(tail(fns), all_m, keep, prem, cons(fn1, macc), cons(fn1, tacc))
+        }
+    }
+}
+
+/// Set of newly emitted twin names in `fns` (names absent from `all-m`).
+// local
+fn xa_air_pwf_ptw_twin_set(fns: Val, all_m: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let nm = xa_air_fn_name(head(fns));
+        xa_air_pwf_ptw_twin_set(tail(fns), all_m, (if all_m.contains_key(nm) { acc } else { map_put(acc, nm, true) }))
+    }
+}
+
+/// Wrap pre-lowered AIR-L functions `lfns` with `'ptw-l` tags so fused M4b workers run only `xa-air-opt-l-fn-post`.
+pub fn xa_air_pwf_ptw_tag(lfns: Val, acc: Val) -> Val {
+    if lfns.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_pwf_ptw_tag(tail(lfns), cons(cons(sym("ptw-l"), head(lfns)), acc))
+    }
+}
+
+/// Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
+/// only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+/// retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
+pub fn xa_air_pwf_ptw_par_prep(hfuncs: Val, data_kinds: Val, mod_data: Val, flm0: Val) -> Val {
+    let sc = xa_air_pwf_ptw_scan_all(hfuncs, HashMap::new(), HashMap::new(), None);
+    let seeds = nth(2, sc);
+    if seeds.is_none() {
+        vec![hfuncs, None, None]
+    } else {
+        let all_m = nth(0, sc);
+        let sel = xa_air_pwf_ptw_bfs(seeds, nth(1, sc), all_m, flm0, HashMap::new());
+        if (sel.len() == 0) {
+            vec![hfuncs, None, None]
+        } else {
+            let pt = xa_air_pwf_ptw_part(hfuncs, sel, None, None);
+            let pfns = head(pt);
+            let tg = xa_air_opt_par_tag_all(pfns, 0, None, 0);
+            let pre = if ((nth(1, tg) < 16) || (nth(2, tg) < 200)) {
+                xa_air_opt_hl_fns_loop(pfns, data_kinds, None, None)
+            } else {
+                {
+                    let bks = xa_air_opt_par_lpt_buckets(nth(0, tg), xa_air_choose_nchunks(nth(1, tg), None));
+                    let ts = xa_air_opt_par_mk_tasks(bks, cons(data_kinds, None), None);
+                    let m = xa_air_opt_par_merge_res(pmap_vec(xa_air_opt_hl_par_chunk, ts));
+                    xa_air_opt_par_strip_idx(tail(m), None)
+                }
+            };
+            let mid = xa_air_ptw_mod_pass(pre, mod_data);
+            if al_eq(mid, pre) {
+                vec![hfuncs, None, None]
+            } else {
+                let keep = xa_air_pwf_ptw_chained(mid, xa_air_pwf_ptw_twin_set(mid, all_m, HashMap::new()), HashMap::new());
+                if (keep.len() == 0) {
+                    vec![hfuncs, None, None]
+                } else {
+                    let mk = xa_air_pwf_ptw_filter_mark(mid, all_m, keep, xa_air_pwf_ptw_fn_map(pre, HashMap::new()), None, None);
+                    vec![tail(pt), head(mk), tail(mk)]
+                }
+            }
+        }
+    }
+}
+
+/// True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
+pub fn xa_qs_marker_p(hd: Val) -> Val {
+    if symbolp(hd) {
+        if (!hd.is_none()) {
+            {
+                let s = hd.to_string();
+                ((s == "__xa_vec_lit") || (s == "__xa_map_lit"))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Route a module with pending W-proof proposals or `-O2` packed-vector `!` signatures through AIR-H lowering and
+/// `xa-air-m4b-finish-hmod-par` so `xa-air-wproof-certify-fns-opt` and `xa-air-pwf-ptw-par-prep` both run.
+pub fn xa_air_m4b_wproof_route(cmod: Val, top_fn: Val, prof: Val, chk: Val) -> Val {
+    let sr = xa_air_l_scan_cmod(cmod, top_fn, None);
+    let sigs = (if al_truthy(&(xa_air_err_p(sr))) { panic!("{}", tail(sr)) } else { nth(0, tail(sr)) });
+    let hd = xa_air_m4b_lower_defs_par(nth(1, tail(sr)), sigs, top_fn, xa_air_l_cmod_pure_clo_p(cmod, true));
+    let hf = if (al_truthy(&(xa_cmod_o2_p(cmod))) &&
+            (!(al_truthy(&(xa_air_m4b_no_inline_p(cmod, prof))))) &&
+            (!al_truthy(&(xa_air_wproof_module_proposals_p(cmod))))) {
+        xa_air_opt_h_known_clo_local(head(hd))
+    } else {
+        head(hd)
+    };
+    xa_air_m4b_finish_hmod_par(cmod, top_fn, prof, hf, tail(hd), chk)
 }
 

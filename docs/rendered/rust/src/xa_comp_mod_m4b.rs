@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 216 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 214 fns, 0 structs | 21 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -29,22 +29,6 @@ pub fn xa_qs_min_cells() -> Val {
 /// Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
 pub fn xa_qs_prefault_p(ncells: Val) -> Val {
     (ncells >= 65536)
-}
-
-/// True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
-pub fn xa_qs_marker_p(hd: Val) -> Val {
-    if symbolp(hd) {
-        if (!hd.is_none()) {
-            {
-                let s = hd.to_string();
-                ((s == "__xa_vec_lit") || (s == "__xa_map_lit"))
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
 }
 
 /// Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
@@ -1138,9 +1122,17 @@ fn xa_air_m4b_par_fused_lower_loop(hfuncs: Val, data_kinds: Val, bclo_tbl: Val, 
     if hfuncs.is_none() {
         vec![reverse(acc), jit_p, bclo_seen, bclo_acc, rt_acc]
     } else {
-        let afn1 = xa_air_opt_h_fn_dk(head(hfuncs), data_kinds);
-        let afn2 = xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(afn1, data_kinds), kd_ctx);
-        let afn3 = xa_air_opt_l_fn(afn2);
+        let it = head(hfuncs);
+        let afn3 = if al_eq(head(it), sym("ptw-l")) {
+            xa_air_opt_l_fn_post(xa_air_opt_kd_apply_one(tail(it), kd_ctx))
+        } else {
+            xa_air_opt_l_fn(
+                xa_air_opt_kd_apply_one(
+                    xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds),
+                    kd_ctx
+                )
+            )
+        };
         let afn4 = (if pctx.is_none() { afn3 } else { xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)) });
         let blks = xa_air_fn_blocks(afn3);
         let nb = xa_air_v_nblks(blks);
@@ -1214,9 +1206,17 @@ fn xa_air_m4b_par_fused_stream_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Va
     if hfuncs.is_none() {
         vec![mod_, sst, sdefs, jit_p, bclo_seen, bclo_acc, rt_acc]
     } else {
-        let afn1 = xa_air_opt_h_fn_dk(head(hfuncs), data_kinds);
-        let afn2 = xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(afn1, data_kinds), kd_ctx);
-        let afn3 = xa_air_opt_l_fn(afn2);
+        let it = head(hfuncs);
+        let afn3 = if al_eq(head(it), sym("ptw-l")) {
+            xa_air_opt_l_fn_post(xa_air_opt_kd_apply_one(tail(it), kd_ctx))
+        } else {
+            xa_air_opt_l_fn(
+                xa_air_opt_kd_apply_one(
+                    xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds),
+                    kd_ctx
+                )
+            )
+        };
         let afn4 = (if pctx.is_none() { afn3 } else { xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)) });
         let blks = xa_air_fn_blocks(afn3);
         let nb = xa_air_v_nblks(blks);
@@ -2207,9 +2207,9 @@ pub fn xa_air_hfn_blks_weight(blks: Val, i: Val, n: Val, acc: Val) -> Val {
     }
 }
 
-/// Compute total AIR instruction weight for an already-lowered AIR-H function.
+/// Compute total AIR instruction weight for an already-lowered AIR-H function (or `'ptw-l` pre-lowered entry).
 pub fn xa_air_hfn_weight(afn: Val) -> Val {
-    let blks = xa_air_fn_blocks(afn);
+    let blks = xa_air_fn_blocks((if al_eq(head(afn), sym("ptw-l")) { tail(afn) } else { afn }));
     xa_air_hfn_blks_weight(blks, 0, blks.len(), 1)
 }
 
@@ -2312,8 +2312,9 @@ fn xa_air_weight_hfns_orig_loop(hfns: Val, wmap: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let f = head(hfns);
-        let w0 = wmap.get(xa_air_fn_name(f));
-        xa_air_weight_hfns_orig_loop(tail(hfns), wmap, cons(cons((if w0.is_none() { xa_air_hfn_weight(f) } else { w0 }), f), acc))
+        let af = (if al_eq(head(f), sym("ptw-l")) { tail(f) } else { f });
+        let w0 = wmap.get(xa_air_fn_name(af));
+        xa_air_weight_hfns_orig_loop(tail(hfns), wmap, cons(cons((if w0.is_none() { xa_air_hfn_weight(af) } else { w0 }), f), acc))
     }
 }
 
@@ -4016,17 +4017,36 @@ pub fn xa_air_m4b_finish_unified_jit(cmodp: Val, top_fn: Val, user_tasks: Val, t
 /// running a pending deferred type check `chk` inside the codegen wave.
 pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Val, mod_data: Val, chk: Val) -> Val {
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
-    let fn_lbl_map1 = xa_air_reg_lifted_lams_loop(hfuncs, fn_lbl_map0, 0);
-    let cmod0b = xa_air_emit_lam_clos(hfuncs, fn_lbl_map1, top_fn, cmod0);
-    let fn_lbl_map = xa_be_x64_fpx_label_map(fn_lbl_map1);
-    let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
     let wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, HashMap::new()));
     let data_kinds = tail(wcr);
     let kd_ctx = xa_air_opt_kd_collect_seeds(head(wcr), mod_data);
+    let ptw = if prof.is_none() {
+        xa_air_pwf_ptw_par_prep(head(wcr), data_kinds, mod_data, fn_lbl_map0)
+    } else {
+        vec![head(wcr), None, None]
+    };
+    let reg_fns = (if (nth(2, ptw)).is_none() { hfuncs } else { xa_append_fast(hfuncs, nth(2, ptw)) });
+    let fn_lbl_map1 = xa_air_reg_lifted_lams_loop(reg_fns, fn_lbl_map0, 0);
+    let cmod0b = xa_air_emit_lam_clos(reg_fns, fn_lbl_map1, top_fn, cmod0);
+    let fn_lbl_map = xa_be_x64_fpx_label_map(fn_lbl_map1);
+    let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
     let cmodp = xa_air_preintern_data_loop(mod_data, cmod0b);
-    let f_sp = xa_air_split_top_fn(head(wcr), top_fn, xa_cmod_xcmfuns(cmodp), None, None);
-    let u_hfns = head(f_sp);
-    let top_hfns = tail(f_sp);
+    let f_sp = xa_air_split_top_fn(nth(0, ptw), top_fn, xa_cmod_xcmfuns(cmodp), None, None);
+    let l_sp = if (nth(1, ptw)).is_none() {
+        cons(None, None)
+    } else {
+        xa_air_split_top_fn(nth(1, ptw), top_fn, xa_cmod_xcmfuns(cmodp), None, None)
+    };
+    let u_hfns = if head(l_sp).is_none() {
+        head(f_sp)
+    } else {
+        xa_append_fast(head(f_sp), xa_air_pwf_ptw_tag(head(l_sp), None))
+    };
+    let top_hfns = if tail(l_sp).is_none() {
+        tail(f_sp)
+    } else {
+        xa_append_fast(tail(f_sp), xa_air_pwf_ptw_tag(tail(l_sp), None))
+    };
     let hjit = xa_air_m4b_hfuncs_jit_p(hfuncs);
     let bclo_tbl = (if al_truthy(&(hjit)) { None } else { xa_air_rt_bclo_table() });
     let cmod_bclos0 = (if al_truthy(&(hjit)) { None } else { xa_air_m4b_cmod_bclos_tbl(cmodp, bclo_tbl) });
@@ -4395,7 +4415,22 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
     let no_inl = xa_air_m4b_no_inline_p(cmod0, prof);
     let inline_p = (if al_truthy(&(xa_cmod_o2_p(cmod0))) { (no_inl.is_none() && sb.is_none()) } else { None });
     let wp_p = if sb.is_none() {
-        (if (n_f0 >= 64) { xa_air_wproof_module_proposals_p(cmod0) } else { None })
+        if (n_f0 >= 64) {
+            al_or(
+                xa_air_wproof_module_proposals_p(cmod0),
+                || if al_truthy(&(xa_cmod_o2_p(cmod0))) {
+                    if prof.is_none() {
+                        (if (n_f0 <= 2048) { xa_air_pwf_utbl_pvec_p(xa_cmod_utbl(cmod0)) } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            )
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -4559,15 +4594,6 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
         let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
         xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod)
     }
-}
-
-/// Module-wide route for a module with W13-C proof proposals: lower every def with `xa-air-m4b-lower-defs-par` (no
-/// chunk-local H2L) and finish through `xa-air-m4b-finish-hmod-par`, whose certifier hook sees the whole list.
-pub fn xa_air_m4b_wproof_route(cmod: Val, top_fn: Val, prof: Val, chk: Val) -> Val {
-    let sr = xa_air_l_scan_cmod(cmod, top_fn, None);
-    let sigs = (if al_truthy(&(xa_air_err_p(sr))) { panic!("{}", tail(sr)) } else { nth(0, tail(sr)) });
-    let hd = xa_air_m4b_lower_defs_par(nth(1, tail(sr)), sigs, top_fn, xa_air_l_cmod_pure_clo_p(cmod, true));
-    xa_air_m4b_finish_hmod_par(cmod, top_fn, prof, head(hd), tail(hd), chk)
 }
 
 /// Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.

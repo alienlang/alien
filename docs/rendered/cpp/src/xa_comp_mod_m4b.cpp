@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 216 fns, 0 structs | 21 effectful]
+// [Alien pure view (cpp) | 214 fns, 0 structs | 21 effectful]
 
 #include <any>
 #include <cstddef>
@@ -581,7 +581,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf(auto cmod, auto prof);
 [[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf_chk(auto cmod, auto prof, auto chk);
 [[nodiscard]] AlVal xa_compile_air_m4b_cmod_elf_plan(auto cmod0, auto prof, auto chk);
-[[nodiscard]] AlVal xa_air_m4b_wproof_route(auto cmod, auto top_fn, auto prof, auto chk);
 [[nodiscard]] AlVal xa_air_m4b_finish_hmod(auto cmod0, auto top_fn, auto prof, auto inline_p, auto no_inl, auto hmod);
 [[nodiscard]] AlVal xa_air_m4b_finish_hmod_ir(auto cmod0, auto top_fn, auto prof, auto inline_p, auto no_inl, auto hmod, auto verify_ir);
 [[nodiscard]] AlVal xa_air_m4b_stage3_verified(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto top_fn, auto sst);
@@ -594,24 +593,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
 [[nodiscard]] AlVal xa_qs_prefault_p(auto ncells) {
   return (ncells >= int64_t{65536});
-}
-
-/// True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
-[[nodiscard]] AlVal xa_qs_marker_p(auto hd) {
-  return al_and(
-    al_is_sym(hd),
-    [&]() -> AlVal {
-      return al_and(
-        (!al_is_null(hd)),
-        [&]() -> AlVal {
-          return [&]() -> AlVal {
-            const auto s = al_str(hd);
-            return (al_equal(s, "__xa_vec_lit") || al_equal(s, "__xa_map_lit"));
-          }();
-        }
-      );
-    }
-  );
 }
 
 /// Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
@@ -1963,9 +1944,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   if (al_is_null(hfuncs)) {
     return al_list(al_reverse(acc), jit_p, bclo_seen, bclo_acc, rt_acc);
   } else {
-    const auto afn1 = xa_air_opt_h_fn_dk(al_head(hfuncs), data_kinds);
-    const auto afn2 = xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(afn1, data_kinds), kd_ctx);
-    const auto afn3 = xa_air_opt_l_fn(afn2);
+    const auto it = al_head(hfuncs);
+    const auto afn3 = [&]() -> AlVal {
+      if (al_eq(al_head(it), al_sym("ptw-l"))) {
+        return xa_air_opt_l_fn_post(xa_air_opt_kd_apply_one(al_tail(it), kd_ctx));
+      } else {
+        return xa_air_opt_l_fn(
+          xa_air_opt_kd_apply_one(
+            xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds),
+            kd_ctx
+          )
+        );
+      }
+    }();
     const auto afn4 = al_if(al_is_null(pctx), [&]() { return afn3; }, [&]() { return xa_air_attach_prof_fid_one(afn3, al_head(pctx), al_tail(pctx)); });
     const auto blks = xa_air_fn_blocks(afn3);
     const auto nb = xa_air_v_nblks(blks);
@@ -2058,9 +2049,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   if (al_is_null(hfuncs)) {
     return al_list(mod, sst, sdefs, jit_p, bclo_seen, bclo_acc, rt_acc);
   } else {
-    const auto afn1 = xa_air_opt_h_fn_dk(al_head(hfuncs), data_kinds);
-    const auto afn2 = xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(afn1, data_kinds), kd_ctx);
-    const auto afn3 = xa_air_opt_l_fn(afn2);
+    const auto it = al_head(hfuncs);
+    const auto afn3 = [&]() -> AlVal {
+      if (al_eq(al_head(it), al_sym("ptw-l"))) {
+        return xa_air_opt_l_fn_post(xa_air_opt_kd_apply_one(al_tail(it), kd_ctx));
+      } else {
+        return xa_air_opt_l_fn(
+          xa_air_opt_kd_apply_one(
+            xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(it, data_kinds), data_kinds),
+            kd_ctx
+          )
+        );
+      }
+    }();
     const auto afn4 = al_if(al_is_null(pctx), [&]() { return afn3; }, [&]() { return xa_air_attach_prof_fid_one(afn3, al_head(pctx), al_tail(pctx)); });
     const auto blks = xa_air_fn_blocks(afn3);
     const auto nb = xa_air_v_nblks(blks);
@@ -3443,9 +3444,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Compute total AIR instruction weight for an already-lowered AIR-H function.
+/// Compute total AIR instruction weight for an already-lowered AIR-H function (or `'ptw-l` pre-lowered entry).
 [[nodiscard]] AlVal xa_air_hfn_weight(auto afn) {
-  const auto blks = xa_air_fn_blocks(afn);
+  const auto blks = xa_air_fn_blocks(al_if(al_eq(al_head(afn), al_sym("ptw-l")), [&]() { return al_tail(afn); }, [&]() { return afn; }));
   return xa_air_hfn_blks_weight(blks, int64_t{0}, al_len(blks), int64_t{1});
 }
 
@@ -3557,11 +3558,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return al_reverse(acc);
   } else {
     const auto f = al_head(hfns);
-    const auto w0 = al_get(wmap, xa_air_fn_name(f));
+    const auto af = al_if(al_eq(al_head(f), al_sym("ptw-l")), [&]() { return al_tail(f); }, [&]() { return f; });
+    const auto w0 = al_get(wmap, xa_air_fn_name(af));
     return xa_air_weight_hfns_orig_loop(
       al_tail(hfns),
       wmap,
-      al_cons(al_cons(al_if(al_is_null(w0), [&]() { return xa_air_hfn_weight(f); }, [&]() { return w0; }), f), acc)
+      al_cons(al_cons(al_if(al_is_null(w0), [&]() { return xa_air_hfn_weight(af); }, [&]() { return w0; }), f), acc)
     );
   }
 }
@@ -5571,17 +5573,38 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// running a pending deferred type check `chk` inside the codegen wave.
 [[nodiscard]] AlVal xa_air_m4b_finish_hmod_par(auto cmod0, auto top_fn, auto prof, auto hfuncs, auto mod_data, auto chk) {
   const auto fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
-  const auto fn_lbl_map1 = xa_air_reg_lifted_lams_loop(hfuncs, fn_lbl_map0, int64_t{0});
-  const auto cmod0b = xa_air_emit_lam_clos(hfuncs, fn_lbl_map1, top_fn, cmod0);
-  const auto fn_lbl_map = xa_be_x64_fpx_label_map(fn_lbl_map1);
-  const auto data_map = xa_air_build_data_map_loop(mod_data, AlMap{});
   const auto wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, AlMap{}));
   const auto data_kinds = al_tail(wcr);
   const auto kd_ctx = xa_air_opt_kd_collect_seeds(al_head(wcr), mod_data);
+  const auto ptw = al_if(al_is_null(prof), [&]() { return xa_air_pwf_ptw_par_prep(al_head(wcr), data_kinds, mod_data, fn_lbl_map0); }, [&]() { return al_list(al_head(wcr), nullptr, nullptr); });
+  const auto reg_fns = al_if(al_is_null(al_nth(int64_t{2}, ptw)), [&]() { return hfuncs; }, [&]() { return xa_append_fast(hfuncs, al_nth(int64_t{2}, ptw)); });
+  const auto fn_lbl_map1 = xa_air_reg_lifted_lams_loop(reg_fns, fn_lbl_map0, int64_t{0});
+  const auto cmod0b = xa_air_emit_lam_clos(reg_fns, fn_lbl_map1, top_fn, cmod0);
+  const auto fn_lbl_map = xa_be_x64_fpx_label_map(fn_lbl_map1);
+  const auto data_map = xa_air_build_data_map_loop(mod_data, AlMap{});
   const auto cmodp = xa_air_preintern_data_loop(mod_data, cmod0b);
-  const auto f_sp = xa_air_split_top_fn(al_head(wcr), top_fn, xa_cmod_xcmfuns(cmodp), nullptr, nullptr);
-  const auto u_hfns = al_head(f_sp);
-  const auto top_hfns = al_tail(f_sp);
+  const auto f_sp = xa_air_split_top_fn(
+    al_nth(int64_t{0}, ptw),
+    top_fn,
+    xa_cmod_xcmfuns(cmodp),
+    nullptr,
+    nullptr
+  );
+  const auto l_sp = [&]() -> AlVal {
+    if (al_is_null(al_nth(int64_t{1}, ptw))) {
+      return al_cons(nullptr, nullptr);
+    } else {
+      return xa_air_split_top_fn(
+        al_nth(int64_t{1}, ptw),
+        top_fn,
+        xa_cmod_xcmfuns(cmodp),
+        nullptr,
+        nullptr
+      );
+    }
+  }();
+  const auto u_hfns = al_if(al_is_null(al_head(l_sp)), [&]() { return al_head(f_sp); }, [&]() { return xa_append_fast(al_head(f_sp), xa_air_pwf_ptw_tag(al_head(l_sp), nullptr)); });
+  const auto top_hfns = al_if(al_is_null(al_tail(l_sp)), [&]() { return al_tail(f_sp); }, [&]() { return xa_append_fast(al_tail(f_sp), xa_air_pwf_ptw_tag(al_tail(l_sp), nullptr)); });
   const auto hjit = xa_air_m4b_hfuncs_jit_p(hfuncs);
   const auto bclo_tbl = al_if(al_truthy(hjit), [&]() { return nullptr; }, [&]() { return xa_air_rt_bclo_table(); });
   const auto cmod_bclos0 = al_if(al_truthy(hjit), [&]() { return nullptr; }, [&]() { return xa_air_m4b_cmod_bclos_tbl(cmodp, bclo_tbl); });
@@ -6048,7 +6071,27 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return al_and(
         (n_f0 >= int64_t{64}),
         [&]() -> AlVal {
-          return xa_air_wproof_module_proposals_p(cmod0);
+          return al_or(
+            xa_air_wproof_module_proposals_p(cmod0),
+            [&]() -> AlVal {
+              return al_and(
+                xa_cmod_o2_p(cmod0),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_is_null(prof),
+                    [&]() -> AlVal {
+                      return al_and(
+                        (n_f0 <= int64_t{2048}),
+                        [&]() -> AlVal {
+                          return xa_air_pwf_utbl_pvec_p(xa_cmod_utbl(cmod0));
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
         }
       );
     }
@@ -6280,26 +6323,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     }();
     return xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod);
   }
-}
-
-/// Module-wide route for a module with W13-C proof proposals: lower every def with `xa-air-m4b-lower-defs-par` (no
-/// chunk-local H2L) and finish through `xa-air-m4b-finish-hmod-par`, whose certifier hook sees the whole list.
-[[nodiscard]] AlVal xa_air_m4b_wproof_route(auto cmod, auto top_fn, auto prof, auto chk) {
-  const auto sr = xa_air_l_scan_cmod(cmod, top_fn, nullptr);
-  const auto sigs = [&]() -> AlVal {
-    if (al_truthy(xa_air_err_p(sr))) {
-      throw std::runtime_error(al_str(al_tail(sr)));
-    } else {
-      return al_nth(int64_t{0}, al_tail(sr));
-    }
-  }();
-  const auto hd = xa_air_m4b_lower_defs_par(
-    al_nth(int64_t{1}, al_tail(sr)),
-    sigs,
-    top_fn,
-    xa_air_l_cmod_pure_clo_p(cmod, true)
-  );
-  return xa_air_m4b_finish_hmod_par(cmod, top_fn, prof, al_head(hd), al_tail(hd), chk);
 }
 
 /// Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.

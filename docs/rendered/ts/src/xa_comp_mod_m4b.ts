@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 216 fns, 0 structs | 21 effectful]
+// [Alien pure view (ts) | 214 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -72,22 +72,6 @@ export function xaQsMinCells(): unknown {
 /** Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves. */
 export function xaQsPrefaultP(ncells: unknown): unknown {
   return al_bool((ncells >= 65536n));
-}
-
-/** True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal. */
-export function xaQsMarkerP(hd: unknown): unknown {
-  return (
-    symbolp(hd)
-      ? (
-        (!(hd === null))
-          ? (() => {
-            const s = al_str(hd);
-            return (al_equal(s, "__xa_vec_lit") || al_equal(s, "__xa_map_lit"));
-          })()
-          : null
-      )
-      : null
-  );
 }
 
 /**
@@ -1140,9 +1124,12 @@ function xaAirM4bParFusedLowerLoop(hfuncs: unknown, dataKinds: unknown, bcloTbl:
   if ((hfuncs === null)) {
     return [reverse(acc), jitP, bcloSeen, bcloAcc, rtAcc];
   } else {
-    const afn1 = xaAirOptHFnDk(head(hfuncs), dataKinds);
-    const afn2 = xaAirOptKdApplyOne(xaAirH2lFnWithData(afn1, dataKinds), kdCtx);
-    const afn3 = xaAirOptLFn(afn2);
+    const it = head(hfuncs);
+    const afn3 = (
+      al_eq(head(it), sym("ptw-l"))
+        ? xaAirOptLFnPost(xaAirOptKdApplyOne(tail(it), kdCtx))
+        : xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx))
+    );
     const afn4 = ((pctx === null) ? afn3 : xaAirAttachProfFidOne(afn3, head(pctx), tail(pctx)));
     const blks = xaAirFnBlocks(afn3);
     const nb = xaAirVNblks(blks);
@@ -1211,9 +1198,12 @@ function xaAirM4bParFusedStreamLoop(hfuncs: unknown, dataKinds: unknown, fnLblMa
   if ((hfuncs === null)) {
     return [mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc];
   } else {
-    const afn1 = xaAirOptHFnDk(head(hfuncs), dataKinds);
-    const afn2 = xaAirOptKdApplyOne(xaAirH2lFnWithData(afn1, dataKinds), kdCtx);
-    const afn3 = xaAirOptLFn(afn2);
+    const it = head(hfuncs);
+    const afn3 = (
+      al_eq(head(it), sym("ptw-l"))
+        ? xaAirOptLFnPost(xaAirOptKdApplyOne(tail(it), kdCtx))
+        : xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx))
+    );
     const afn4 = ((pctx === null) ? afn3 : xaAirAttachProfFidOne(afn3, head(pctx), tail(pctx)));
     const blks = xaAirFnBlocks(afn3);
     const nb = xaAirVNblks(blks);
@@ -2200,9 +2190,9 @@ export function xaAirHfnBlksWeight(blks: unknown, i: unknown, n: unknown, acc: u
   }
 }
 
-/** Compute total AIR instruction weight for an already-lowered AIR-H function. */
+/** Compute total AIR instruction weight for an already-lowered AIR-H function (or `'ptw-l` pre-lowered entry). */
 export function xaAirHfnWeight(afn: unknown): unknown {
-  const blks = xaAirFnBlocks(afn);
+  const blks = xaAirFnBlocks((al_eq(head(afn), sym("ptw-l")) ? tail(afn) : afn));
   return xaAirHfnBlksWeight(blks, 0n, al_len(blks), 1n);
 }
 
@@ -2305,8 +2295,9 @@ function xaAirWeightHfnsOrigLoop(hfns: unknown, wmap: unknown, acc: unknown): un
     return reverse(acc);
   } else {
     const f = head(hfns);
-    const w0 = (wmap.get(xaAirFnName(f)) ?? null);
-    return xaAirWeightHfnsOrigLoop(tail(hfns), wmap, cons(cons(((w0 === null) ? xaAirHfnWeight(f) : w0), f), acc));
+    const af = (al_eq(head(f), sym("ptw-l")) ? tail(f) : f);
+    const w0 = (wmap.get(xaAirFnName(af)) ?? null);
+    return xaAirWeightHfnsOrigLoop(tail(hfns), wmap, cons(cons(((w0 === null) ? xaAirHfnWeight(af) : w0), f), acc));
   }
 }
 
@@ -3961,17 +3952,28 @@ export function xaAirM4bFinishUnifiedJit(cmodp: unknown, topFn: unknown, userTas
  */
 export function xaAirM4bFinishHmodPar(cmod0: unknown, topFn: unknown, prof: unknown, hfuncs: unknown, modData: unknown, chk: unknown): unknown {
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
-  const fnLblMap1 = xaAirRegLiftedLamsLoop(hfuncs, fnLblMap0, 0n);
-  const cmod0b = xaAirEmitLamClos(hfuncs, fnLblMap1, topFn, cmod0);
-  const fnLblMap = xaBeX64FpxLabelMap(fnLblMap1);
-  const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const wcr = xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, new Map()));
   const dataKinds = tail(wcr);
   const kdCtx = xaAirOptKdCollectSeeds(head(wcr), modData);
+  const ptw = (
+    (prof === null)
+      ? xaAirPwfPtwParPrep(head(wcr), dataKinds, modData, fnLblMap0)
+      : [head(wcr), null, null]
+  );
+  const regFns = ((nth(2n, ptw) === null) ? hfuncs : xaAppendFast(hfuncs, nth(2n, ptw)));
+  const fnLblMap1 = xaAirRegLiftedLamsLoop(regFns, fnLblMap0, 0n);
+  const cmod0b = xaAirEmitLamClos(regFns, fnLblMap1, topFn, cmod0);
+  const fnLblMap = xaBeX64FpxLabelMap(fnLblMap1);
+  const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const cmodp = xaAirPreinternDataLoop(modData, cmod0b);
-  const fSp = xaAirSplitTopFn(head(wcr), topFn, xaCmodXcmfuns(cmodp), null, null);
-  const uHfns = head(fSp);
-  const topHfns = tail(fSp);
+  const fSp = xaAirSplitTopFn(nth(0n, ptw), topFn, xaCmodXcmfuns(cmodp), null, null);
+  const lSp = (
+    (nth(1n, ptw) === null)
+      ? cons(null, null)
+      : xaAirSplitTopFn(nth(1n, ptw), topFn, xaCmodXcmfuns(cmodp), null, null)
+  );
+  const uHfns = ((head(lSp) === null) ? head(fSp) : xaAppendFast(head(fSp), xaAirPwfPtwTag(head(lSp), null)));
+  const topHfns = ((tail(lSp) === null) ? tail(fSp) : xaAppendFast(tail(fSp), xaAirPwfPtwTag(tail(lSp), null)));
   const hjit = xaAirM4bHfuncsJitP(hfuncs);
   const bcloTbl = (al_truthy(hjit) ? null : xaAirRtBcloTable());
   const cmodBclos0 = (al_truthy(hjit) ? null : xaAirM4bCmodBclosTbl(cmodp, bcloTbl));
@@ -4321,7 +4323,22 @@ export function xaCompileAirM4bCmodElfPlan(cmod0: unknown, prof: unknown, chk: u
   const sb = xaCmodSandboxP(cmod0);
   const noInl = xaAirM4bNoInlineP(cmod0, prof);
   const inlineP = (al_truthy(xaCmodO2P(cmod0)) ? (al_bool((noInl === null)) && al_bool((sb === null))) : null);
-  const wpP = ((sb === null) ? ((nF0 >= 64n) ? xaAirWproofModuleProposalsP(cmod0) : null) : null);
+  const wpP = (
+    (sb === null)
+      ? (
+        (nF0 >= 64n)
+          ? al_or(
+            xaAirWproofModuleProposalsP(cmod0),
+            () => (
+              al_truthy(xaCmodO2P(cmod0))
+                ? ((prof === null) ? ((nF0 <= 2048n) ? xaAirPwfUtblPvecP(xaCmodUtbl(cmod0)) : null) : null)
+                : null
+            )
+          )
+          : null
+      )
+      : null
+  );
   const parFusedP = (al_bool((sb === null)) && (al_bool((nF0 >= 64n)) && al_bool((wpP === null))));
   if (al_truthy(parFusedP)) {
     const sr = xaAirLScanCmod(cmod0, topFn, null);
@@ -4469,17 +4486,6 @@ export function xaCompileAirM4bCmodElfPlan(cmod0: unknown, prof: unknown, chk: u
     const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
     return xaAirM4bFinishHmod(cmod0, topFn, prof, inlineP, noInl, hmod);
   }
-}
-
-/**
- * Module-wide route for a module with W13-C proof proposals: lower every def with `xa-air-m4b-lower-defs-par` (no
- * chunk-local H2L) and finish through `xa-air-m4b-finish-hmod-par`, whose certifier hook sees the whole list.
- */
-export function xaAirM4bWproofRoute(cmod: unknown, topFn: unknown, prof: unknown, chk: unknown): unknown {
-  const sr = xaAirLScanCmod(cmod, topFn, null);
-  const sigs = (al_truthy(xaAirErrP(sr)) ? (() => { throw new Error(tail(sr)); })() : nth(0n, tail(sr)));
-  const hd = xaAirM4bLowerDefsPar(nth(1n, tail(sr)), sigs, topFn, xaAirLCmodPureCloP(cmod, true));
-  return xaAirM4bFinishHmodPar(cmod, topFn, prof, head(hd), tail(hd), chk);
 }
 
 /** Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data. */
