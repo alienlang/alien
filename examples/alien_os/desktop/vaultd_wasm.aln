@@ -266,7 +266,8 @@
 ;; 1. Genesis + seed 6 synthetic showcase entries & install live unlocked session in Wasm state!
 (def vlt-wasm-init-demo ((pass-p any) (pass-n i64) (seed-p any) (seed-n i64) (prod-kdf i64)
                          (out-b any) (out-cap i64)) -> i64 !ffi
-  (if (or (ffi-ptr-null? pass-p) (ffi-ptr-null? seed-p) (fx<= pass-n 0) (fx> pass-n 128) (fx< seed-n 16))
+  (if (or (ffi-ptr-null? pass-p) (ffi-ptr-null? seed-p) (fx<= pass-n 0) (fx> pass-n 128)
+          (fx< seed-n 16) (fx> seed-n 1024))
     -1
     (let* ((pass (ffi-read-str pass-p pass-n))
            (seed (ffi-read-str seed-p seed-n))
@@ -296,7 +297,8 @@
                            (pass-p any) (pass-n i64) (seed-p any) (seed-n i64)
                            (prod-kdf i64) (out-b any) (out-cap i64)) -> i64 !ffi
   (if (or (ffi-ptr-null? hex-p) (ffi-ptr-null? pass-p) (ffi-ptr-null? seed-p)
-          (fx<= hex-n 0) (fx<= pass-n 0) (fx> pass-n 128) (fx< seed-n 16))
+          (fx<= hex-n 0) (fx> hex-n 8388608) (fx> anc-n 128)
+          (fx<= pass-n 0) (fx> pass-n 128) (fx< seed-n 16) (fx> seed-n 1024))
     -1
     (let* ((anc-s (if (or (ffi-ptr-null? anc-p) (fx<= anc-n 0)) "" (ffi-read-str anc-p anc-n)))
            (seed (ffi-read-str seed-p seed-n)))
@@ -323,6 +325,9 @@
     (cond
       ((null st) (err-out "ERR_STATE: vault locked" out-b out-cap))
       ((not (check-monotonic-now st now-ms)) (err-out "ERR_TIME: non-monotonic timestamp" out-b out-cap))
+      ((or (fx>= (wasmvaultstate-next-rcpt-id st) (ui/VLT-MAX-ID))
+           (fx> now-ms (fx- (ui/VLT-MAX-ID) 15000)))
+       (err-out "ERR_LIMIT: receipt_id or clock exhausted" out-b out-cap))
       (t
        (let* ((rid (wasmvaultstate-next-rcpt-id st)) (exp (fx+ now-ms 15000))
               (_u (state-update! st (wasmvaultstate-be st) (wasmvaultstate-sess st) now-ms
@@ -377,15 +382,19 @@
     (cond
       ((null st) (err-out "ERR_STATE: vault locked" out-b out-cap))
       ((not (check-monotonic-now st now-ms)) (err-out "ERR_TIME: non-monotonic timestamp" out-b out-cap))
+      ((not (or (fx= scope-tier 1) (fx= scope-tier 2)))
+       (err-out "ERR_ARG: scope_tier must be 1 (Once) or 2 (15m)" out-b out-cap))
+      ((fx>= (wasmvaultstate-next-lease-id st) (ui/VLT-MAX-ID))
+       (err-out "ERR_LIMIT: lease_id exhausted" out-b out-cap))
       (t
        (match (vs/vlt-store-open-entry (wasmvaultstate-sess st) eid)
          ((res/Err e) (err-out e out-b out-cap))
          ((res/Ok re)
           (let* ((rec (car re)) (ent (cdr re))
-                 (tier (if (or (fx= auth-mode 2) (fx= scope-tier 1)) 1 2))
+                 (tier (if (fx= auth-mode 2) 1 scope-tier))
                  (max-u (if (fx= tier 1) 1 3))
                  (ttl (if (fx= tier 1) 120000 900000))
-                 (exp (fx+ now-ms ttl))
+                 (exp (if (fx> now-ms (fx- (ui/VLT-MAX-ID) ttl)) 0 (fx+ now-ms ttl)))
                  (tot-l (count-wasm-leases (wasmvaultstate-leases st) 0 now-ms 0))
                  (ag-l (count-wasm-leases (wasmvaultstate-leases st) agent-dom now-ms 0))
                  (ag-ok (if (fx= agent-dom 13) 1 0))
@@ -444,7 +453,9 @@
   (let ((st (state-get)))
     (cond
       ((null st) (err-out "ERR_STATE: vault locked" out-b out-cap))
-      ((or (ffi-ptr-null? seed-p) (fx< seed-n 16)) (err-out "ERR_RNG: missing CSPRNG seed" out-b out-cap))
+      ((or (ffi-ptr-null? seed-p) (fx< seed-n 16) (fx> seed-n 1024))
+       (err-out "ERR_RNG: missing or oversize CSPRNG seed" out-b out-cap))
+      ((fx> chal-n 512) (err-out "ERR_ARG: Passkey challenge exceeds cap" out-b out-cap))
       ((not (check-monotonic-now st now-ms)) (err-out "ERR_TIME: non-monotonic timestamp" out-b out-cap))
       ((fx= auth-mode 4) (err-out "ERR_NOSYS: Path-2 blind HTTP fails closed on T3-Wasm" out-b out-cap))
       (t
@@ -455,7 +466,8 @@
                ((res/Err e) (err-out e out-b out-cap))
                ((res/Ok re)
                 (let* ((rec (car re)) (ent (cdr re)))
-                  (if (not (blind-roots-ok l agent-dom eid (abi/vaultwirerecord-policy-ver rec) auth-mode top-frame now-ms))
+                  (if (or (not (fx= (abi/vaultplainentry-delegable ent) 1))
+                          (not (blind-roots-ok l agent-dom eid (abi/vaultwirerecord-policy-ver rec) auth-mode top-frame now-ms)))
                     (err-out "ERR_PERM: blocked by Lean Roots 11/12/14/17" out-b out-cap)
                     (let* ((ls1 (map-leases (wasmvaultstate-leases st) lease-id nil nil))
                            (rem (fx- (wasmlease-max-uses l) (fx+ (wasmlease-used l) 1)))
@@ -468,13 +480,17 @@
                       (if (fx= auth-mode 2)
                         (let ((ch (if (or (ffi-ptr-null? chal-p) (fx<= chal-n 0)) "" (ffi-read-str chal-p chal-n))))
                           (match (hex-decode ch)
-                            ((res/Err e) (err-out e out-b out-cap))
+                            ((res/Err e)
+                             (write-out (cat "{\"ok\":false,\"burned\":true,\"remaining_uses\":" (i64-str rem)
+                                             ",\"error\":" (qstr e) "}") out-b out-cap))
                             ((res/Ok chal-bytes)
                              (match (vs/vlt-passkey-assert-ed25519 be sess eid (abi/vaultplainentry-rp-id ent)
                                       (abi/vaultplainentry-target ent) chal-bytes
                                       (abi/vaultplainentry-webauthn-cred-id ent) nil
                                       (host-seed-rng (ffi-read-str seed-p seed-n)))
-                               ((res/Err e) (err-out e out-b out-cap))
+                               ((res/Err e)
+                                (write-out (cat "{\"ok\":false,\"burned\":true,\"remaining_uses\":" (i64-str rem)
+                                                ",\"error\":" (qstr e) "}") out-b out-cap))
                                ((res/Ok pk-r)
                                 (let* ((ar (car (car pk-r))) (be1 (cdr (car pk-r))) (s1 (cdr pk-r))
                                        (nraw (backend-active-raw be1))

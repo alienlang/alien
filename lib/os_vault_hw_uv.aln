@@ -102,6 +102,171 @@
        (match (p256/p256-verify-key pub) ((res/Err _e) nil) ((res/Ok vk) (p256/verify-p256-der vk sig-base sig))))
       (t nil)))
 
+  ;; Validate hardware COSE public key bytes for the declared algorithm.
+  (def- hw-pub-key-valid-p ((alg i64) (pub str)) -> bool
+    (cond
+      ((fx= alg (HW-ALG-ED25519)) (res/ok-p (cs/ed25519-verify-key pub)))
+      ((fx= alg (HW-ALG-ES256)) (res/ok-p (p256/p256-verify-key pub)))
+      (t nil)))
+
+  ;; Skip JSON ASCII whitespace starting at i.
+  (def- cdj-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((c (byte s i)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)) (cdj-skip-ws s (fx+ i 1) n) i))))
+
+  ;; Decode a JSON string starting right after the opening double quote.
+  (def- cdj-read-str-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result (pair str i64) str)
+    (if (fx>= i n) (res/Err "ERR_FORMAT: unterminated JSON string")
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 34) (res/Ok (cons (strbuf-to-str sb) (fx+ i 1))))
+          ((fx< c 32) (res/Err "ERR_FORMAT: raw control char in JSON string"))
+          ((fx= c 92)
+           (if (fx>= (fx+ i 1) n) (res/Err "ERR_FORMAT: trailing backslash")
+             (let ((e (byte s (fx+ i 1))))
+               (cond
+                 ((fx= e 34) (cdj-read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 34)))
+                 ((fx= e 92) (cdj-read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 92)))
+                 ((fx= e 47) (cdj-read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 47)))
+                 ((fx= e 98) (cdj-read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 8)))
+                 ((fx= e 102) (cdj-read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 12)))
+                 ((fx= e 110) (cdj-read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 10)))
+                 ((fx= e 114) (cdj-read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 13)))
+                 ((fx= e 116) (cdj-read-str-loop s (fx+ i 2) n (strbuf-push-byte! sb 9)))
+                 (t (res/Err "ERR_FORMAT: unsupported JSON escape in clientDataJSON"))))))
+          (t (cdj-read-str-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))))
+
+  ;; Skip a JSON number token starting at i.
+  (def- cdj-skip-num ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (fx= c 45) (fx= c 43) (fx= c 46) (fx= c 101) (fx= c 69))
+          (cdj-skip-num s (fx+ i 1) n) i))))
+
+  ;; Skip any nested JSON value for non-core extension keys (bounded depth <= 8).
+  (def- cdj-skip-val ((s str) (i i64) (n i64) (depth i64)) -> (res/Result i64 str)
+    (let ((p (cdj-skip-ws s i n)))
+      (cond
+        ((or (fx> depth 8) (fx>= p n)) (res/Err "ERR_FORMAT: bad JSON value"))
+        ((fx= (byte s p) 34)
+         (match (cdj-read-str-loop s (fx+ p 1) n (strbuf-new 32))
+           ((res/Err e) (res/Err e)) ((res/Ok pr) (res/Ok (cdr pr)))))
+        ((and (fx<= (fx+ p 4) n) (equal (sub s p (fx+ p 4)) "true")) (res/Ok (fx+ p 4)))
+        ((and (fx<= (fx+ p 5) n) (equal (sub s p (fx+ p 5)) "false")) (res/Ok (fx+ p 5)))
+        ((and (fx<= (fx+ p 4) n) (equal (sub s p (fx+ p 4)) "null")) (res/Ok (fx+ p 4)))
+        ((fx= (byte s p) 91) (cdj-skip-arr s (cdj-skip-ws s (fx+ p 1) n) n (fx+ depth 1) t))
+        ((fx= (byte s p) 123) (cdj-skip-obj s (cdj-skip-ws s (fx+ p 1) n) n (fx+ depth 1) t))
+        ((or (fx= (byte s p) 45) (and (fx>= (byte s p) 48) (fx<= (byte s p) 57)))
+         (let ((e (cdj-skip-num s p n))) (if (fx> e p) (res/Ok e) (res/Err "ERR_FORMAT: bad number"))))
+        (t (res/Err "ERR_FORMAT: unexpected JSON token")))))
+
+  ;; Skip JSON array elements until closing ']'.
+  (def- cdj-skip-arr ((s str) (i i64) (n i64) (depth i64) (first bool)) -> (res/Result i64 str)
+    (let ((p (cdj-skip-ws s i n)))
+      (cond
+        ((fx>= p n) (res/Err "ERR_FORMAT: unclosed array"))
+        ((and first (fx= (byte s p) 93)) (res/Ok (fx+ p 1)))
+        (t
+         (match (cdj-skip-val s p n depth)
+           ((res/Err e) (res/Err e))
+           ((res/Ok p1)
+            (let ((q (cdj-skip-ws s p1 n)))
+              (cond
+                ((fx>= q n) (res/Err "ERR_FORMAT: unclosed array"))
+                ((fx= (byte s q) 93) (res/Ok (fx+ q 1)))
+                ((fx= (byte s q) 44) (cdj-skip-arr s (fx+ q 1) n depth nil))
+                (t (res/Err "ERR_FORMAT: expected comma or ]"))))))))))
+
+  ;; Skip JSON object fields until closing '}'.
+  (def- cdj-skip-obj ((s str) (i i64) (n i64) (depth i64) (first bool)) -> (res/Result i64 str)
+    (let ((p (cdj-skip-ws s i n)))
+      (cond
+        ((fx>= p n) (res/Err "ERR_FORMAT: unclosed object"))
+        ((and first (fx= (byte s p) 125)) (res/Ok (fx+ p 1)))
+        ((not (fx= (byte s p) 34)) (res/Err "ERR_FORMAT: expected object key"))
+        (t
+         (match (cdj-read-str-loop s (fx+ p 1) n (strbuf-new 16))
+           ((res/Err e) (res/Err e))
+           ((res/Ok kp)
+            (let ((c0 (cdj-skip-ws s (cdr kp) n)))
+              (if (or (fx>= c0 n) (not (fx= (byte s c0) 58))) (res/Err "ERR_FORMAT: expected colon")
+                (match (cdj-skip-val s (fx+ c0 1) n depth)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok p1)
+                   (let ((q (cdj-skip-ws s p1 n)))
+                     (cond
+                       ((fx>= q n) (res/Err "ERR_FORMAT: unclosed object"))
+                       ((fx= (byte s q) 125) (res/Ok (fx+ q 1)))
+                       ((fx= (byte s q) 44) (cdj-skip-obj s (fx+ q 1) n depth nil))
+                       (t (res/Err "ERR_FORMAT: expected comma or }"))))))))))))))
+
+  ;; Parse top-level WebAuthn clientDataJSON object strictly (rejects duplicates, wrong type/origin, crossOrigin:true).
+  (def- cdj-top-loop ((s str) (i i64) (n i64) (first bool) (seen (map str bool))
+                      (typ (? str)) (chal (? str)) (orig (? str)) (xorig bool)
+                      (exp-orig str) (exp-chal str)) -> bool
+    (let ((p (cdj-skip-ws s i n)))
+      (cond
+        ((fx>= p n) nil)
+        ((and first (fx= (byte s p) 125)) nil)
+        ((not (fx= (byte s p) 34)) nil)
+        (t
+         (match (cdj-read-str-loop s (fx+ p 1) n (strbuf-new 32))
+           ((res/Err _e) nil)
+           ((res/Ok kp)
+            (let* ((k (car kp)) (c0 (cdj-skip-ws s (cdr kp) n)))
+              (if (or (has seen k) (fx>= c0 n) (not (fx= (byte s c0) 58))) nil
+                (let ((v0 (cdj-skip-ws s (fx+ c0 1) n))
+                      (seen1 (put seen k t)))
+                  (cond
+                    ((or (equal k "type") (equal k "challenge") (equal k "origin"))
+                     (if (or (fx>= v0 n) (not (fx= (byte s v0) 34))) nil
+                       (match (cdj-read-str-loop s (fx+ v0 1) n (strbuf-new 64))
+                         ((res/Err _e) nil)
+                         ((res/Ok vp)
+                          (cdj-top-next s (cdr vp) n seen1
+                            (if (equal k "type") (car vp) typ)
+                            (if (equal k "challenge") (car vp) chal)
+                            (if (equal k "origin") (car vp) orig) xorig exp-orig exp-chal)))))
+                    ((equal k "crossOrigin")
+                     (cond
+                       ((and (fx<= (fx+ v0 5) n) (equal (sub s v0 (fx+ v0 5)) "false"))
+                        (cdj-top-next s (fx+ v0 5) n seen1 typ chal orig xorig exp-orig exp-chal))
+                       ((and (fx<= (fx+ v0 4) n) (equal (sub s v0 (fx+ v0 4)) "true"))
+                        (cdj-top-next s (fx+ v0 4) n seen1 typ chal orig t exp-orig exp-chal))
+                       (t nil)))
+                    (t
+                     (match (cdj-skip-val s v0 n 0)
+                       ((res/Err _e) nil)
+                       ((res/Ok p1) (cdj-top-next s p1 n seen1 typ chal orig xorig exp-orig exp-chal))))))))))))))
+
+  ;; Advance top-level clientDataJSON object after a parsed value and validate fields at '}'.
+  (def- cdj-top-next ((s str) (i i64) (n i64) (seen (map str bool))
+                      (typ (? str)) (chal (? str)) (orig (? str)) (xorig bool)
+                      (exp-orig str) (exp-chal str)) -> bool
+    (let ((q (cdj-skip-ws s i n)))
+      (cond
+        ((fx>= q n) nil)
+        ((fx= (byte s q) 44) (cdj-top-loop s (fx+ q 1) n nil seen typ chal orig xorig exp-orig exp-chal))
+        ((fx= (byte s q) 125)
+         (and (fx= (cdj-skip-ws s (fx+ q 1) n) n)
+              (not xorig)
+              (not (null typ)) (equal typ "webauthn.get")
+              (not (null orig)) (equal orig exp-orig)
+              (not (null chal)) (cr/ct-eq chal exp-chal)))
+        (t nil))))
+
+  ;; Strictly verify WebAuthn clientDataJSON (type==webauthn.get, origin==https://<rp_id>, !crossOrigin, ct-eq challenge).
+  (def- verify-hw-client-data-json ((cdj str) (rp-id str) (chal32 str)) -> bool
+    (let ((n (len cdj)))
+      (if (or (fx< n 2) (fx> n 4096) (not (fx= (len chal32) 32))
+              (fx< (len rp-id) 1) (not (abi/vlt-text-ascii-p rp-id 253)))
+        nil
+        (let ((p (cdj-skip-ws cdj 0 n)))
+          (if (or (fx>= p n) (not (fx= (byte cdj p) 123))) nil
+            (cdj-top-loop cdj (fx+ p 1) n t (map) nil nil nil nil
+                          (cat "https://" rp-id) (vs/vlt-b64url-encode chal32)))))))
+
   ;; Enroll hardware authenticator wrapping 32-B VMK with static AAD (wipes temporary KEK_hw immediately!).
   (def vlt-hw-enroll-factor ((factor-id i64) (uuid str) (rp-id str) (cred-id str)
                              (hw-alg i64) (hw-pub-key str) (counter-policy i64)
@@ -109,10 +274,20 @@
                              (km i64) (kp i64) (kl i64) (allow-test-kdf bool)
                              (rng (fn (i64 str) (res/Result str str)))) -> (res/Result VaultHwFactor str)
     (cond
+      ((or (fx< factor-id 1) (fx> factor-id 4294967295))
+       (res/Err "ERR_ARG: factor_id must fit u32 [1..4294967295]"))
       ((or (not (fx= (len uuid) 16)) (not (fx= (len vmk32) 32)) (not (fx= (len prf32) 32)))
        (res/Err "ERR_ARG: invalid uuid/vmk/prf length"))
+      ((or (fx< (len rp-id) 1) (not (abi/vlt-text-ascii-p rp-id 253))
+           (fx< (len cred-id) 1) (fx> (len cred-id) 128))
+       (res/Err "ERR_ARG: invalid rp_id or cred_id"))
+      ((not (or (fx= counter-policy (COUNTER-POLICY-ALLOW-ZERO))
+                (fx= counter-policy (COUNTER-POLICY-STRICT-MONO))))
+       (res/Err "ERR_ARG: invalid counter_policy"))
       ((not (or (fx= hw-alg (HW-ALG-ED25519)) (fx= hw-alg (HW-ALG-ES256))))
        (res/Err "ERR_ARG: unsupported hw_alg"))
+      ((not (hw-pub-key-valid-p hw-alg hw-pub-key))
+       (res/Err "ERR_ARG: invalid hardware public key"))
       ((or (fx< km (if allow-test-kdf 64 19456)) (fx> km 32768)
            (fx< kp (if allow-test-kdf 1 2)) (fx> kp 8) (fx< kl 1) (fx> kl 4))
        (res/Err "ERR_POLICY: hardware KDF outside CS-V1 ceilings"))
@@ -154,25 +329,28 @@
           ((and (fx>= c 50) (fx<= c 55)) (fx+ 26 (fx- c 50)))
           (t -1)))
   (def- b32-dec-52 ((s str) (i i64) (buf i64) (bits i64) (sb !strbuf)) -> (res/Result str str)
-    (if (fx< i 52)
-      (let ((v (b32-val (byte s i))))
-        (if (fx< v 0) (res/Err "ERR_FORMAT: bad RK1 char")
-          (let ((b1 (fxor (fxshl buf 5) v)) (bi1 (fx+ bits 5)))
-            (if (fx>= bi1 8)
-              (let ((bi2 (fx- bi1 8)))
-                (b32-dec-52 s (fx+ i 1) (fxand b1 (fx- (fxshl 1 bi2) 1)) bi2
-                            (strbuf-push-byte! sb (fxand (fxshr b1 bi2) 255))))
-              (b32-dec-52 s (fx+ i 1) b1 bi1 sb)))))
-      (if (not (fx= (fxand buf 15) 0)) (res/Err "ERR_FORMAT: bad RK1 pad") (res/Ok (strbuf-to-str sb)))))
+    (cond
+      ((fx< i 52)
+       (let ((v (b32-val (byte s i))))
+         (if (fx< v 0) (res/Err "ERR_FORMAT: bad RK1 char")
+           (let ((b1 (fxor (fxshl buf 5) v)) (bi1 (fx+ bits 5)))
+             (if (fx>= bi1 8)
+               (let ((bi2 (fx- bi1 8)))
+                 (b32-dec-52 s (fx+ i 1) (fxand b1 (fx- (fxshl 1 bi2) 1)) bi2
+                             (strbuf-push-byte! sb (fxand (fxshr b1 bi2) 255))))
+               (b32-dec-52 s (fx+ i 1) b1 bi1 sb))))))
+      ((not (fx= (fxand buf 15) 0)) (res/Err "ERR_FORMAT: bad RK1 pad"))
+      (t (res/Ok (strbuf-to-str sb)))))
   (def- rk1-strip ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
     (if (fx>= i n) (res/Ok (strbuf-to-str sb))
-      (let ((c (byte s i)))
-        (cond ((fx= c 45) (rk1-strip s (fx+ i 1) n sb))
-              ((fx>= (b32-val c) 0) (rk1-strip s (fx+ i 1) n (strbuf-push-byte! sb c)))
+      (let* ((c (byte s i))
+             (u (if (and (fx>= c 97) (fx<= c 122)) (fx- c 32) c)))
+        (cond ((or (fx= c 45) (fx= c 32) (fx= c 9)) (rk1-strip s (fx+ i 1) n sb))
+              ((fx>= (b32-val u) 0) (rk1-strip s (fx+ i 1) n (strbuf-push-byte! sb u)))
               (t (res/Err "ERR_FORMAT: bad RK1 char"))))))
   (def- rk1-decode-32 ((kit str)) -> (res/Result str str)
-    (if (or (fx< (len kit) 67) (not (equal (sub kit 0 11) "AOSVLT-RK1-")))
-      (res/Err "ERR_FORMAT: missing AOSVLT-RK1- prefix")
+    (if (or (fx< (len kit) 67) (fx> (len kit) 128) (not (equal (sub kit 0 11) "AOSVLT-RK1-")))
+      (res/Err "ERR_FORMAT: invalid AOSVLT-RK1 length or prefix")
       (match (rk1-strip kit 11 (len kit) (strbuf-new 56))
         ((res/Err e) (res/Err e))
         ((res/Ok s56)
@@ -192,8 +370,9 @@
 
   (def vlt-hw-rk1-wrap-vmk ((uuid str) (rk1-gen i64) (rk1-kit str) (vmk32 str)
                             (rng (fn (i64 str) (res/Result str str)))) -> (res/Result VaultRk1Wrap str)
-    (if (or (not (fx= (len uuid) 16)) (not (fx= (len vmk32) 32)))
-      (res/Err "ERR_ARG: invalid uuid or vmk length")
+    (if (or (not (fx= (len uuid) 16)) (not (fx= (len vmk32) 32))
+            (fx< rk1-gen 1) (fx> rk1-gen 4294967295))
+      (res/Err "ERR_ARG: invalid uuid, vmk length or rk1_gen")
       (match (rk1-decode-32 rk1-kit)
         ((res/Err e) (res/Err e))
         ((res/Ok rk1-32)
@@ -215,23 +394,27 @@
                         ((res/Ok wvmk) (res/Ok (make-vaultrk1wrap rk1-gen wn wvmk))))))))))))))))
 
   (def vlt-hw-rk1-unwrap-vmk ((uuid str) (rw VaultRk1Wrap) (rk1-kit str)) -> (res/Result cs/GcmSiv256SlotKey str)
-    (match (rk1-decode-32 rk1-kit)
-      ((res/Err e) (res/Err e))
-      ((res/Ok rk1-32)
-       (let* ((rg (vaultrk1wrap-rk1-gen rw))
-              (info (cat "AOSVLT2-RK1-VMK" (bytes-byte 0) uuid (u32-le rg)))
-              (aad (cat "AOSVLT2-RK1-WRAP" (bytes-byte 0) uuid (u32-le rg))))
-         (match (cr/hkdf-sha256 "alien.vault.v2.vmk.rk1" rk1-32 info 32)
-           ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
-           ((res/Ok kb)
-            (match (cs/gcm-siv256-slot-key kb)
-              ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
-              ((res/Ok ks)
-               (let* ((op (cs/gcm-siv256-slot-open ks (vaultrk1wrap-wrap-nonce rw) aad (vaultrk1wrap-wrapped-vmk rw)))
-                      (_w (cs/gcm-siv256-slot-key-wipe! ks)))
-                 (match op
-                   ((res/Err _e) (res/Err "ERR_AUTH: RK1 unwrap failed"))
-                   ((res/Ok vmk32) (cs/gcm-siv256-slot-key vmk32))))))))))))
+    (let ((rg (vaultrk1wrap-rk1-gen rw)))
+      (if (or (not (fx= (len uuid) 16)) (fx< rg 1) (fx> rg 4294967295)
+              (not (fx= (len (vaultrk1wrap-wrap-nonce rw)) 12))
+              (not (fx= (len (vaultrk1wrap-wrapped-vmk rw)) 48)))
+        (res/Err "ERR_ARG: invalid RK1 wrap metadata")
+        (match (rk1-decode-32 rk1-kit)
+          ((res/Err e) (res/Err e))
+          ((res/Ok rk1-32)
+           (let* ((info (cat "AOSVLT2-RK1-VMK" (bytes-byte 0) uuid (u32-le rg)))
+                  (aad (cat "AOSVLT2-RK1-WRAP" (bytes-byte 0) uuid (u32-le rg))))
+             (match (cr/hkdf-sha256 "alien.vault.v2.vmk.rk1" rk1-32 info 32)
+               ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+               ((res/Ok kb)
+                (match (cs/gcm-siv256-slot-key kb)
+                  ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                  ((res/Ok ks)
+                   (let* ((op (cs/gcm-siv256-slot-open ks (vaultrk1wrap-wrap-nonce rw) aad (vaultrk1wrap-wrapped-vmk rw)))
+                          (_w (cs/gcm-siv256-slot-key-wipe! ks)))
+                     (match op
+                       ((res/Err _e) (res/Err "ERR_AUTH: RK1 unwrap failed"))
+                       ((res/Ok vmk32) (cs/gcm-siv256-slot-key vmk32))))))))))))))
 
   (def vlt-hw-begin-unlock ((attempt-id i64) (boot-id i64) (lock-ep i64) (input-ev-gen i64)
                             (rng (fn (i64 str) (res/Result str str)))) -> (res/Result VaultHwUnlockChallenge str)
@@ -248,54 +431,63 @@
       -> (res/Result (pair cs/GcmSiv256SlotKey VaultHwFactor) str)
     (let ((ad (vaulthwassertion-auth-data asrt))
           (cdj (vaulthwassertion-client-data-json asrt)))
-      (if (fx< (len ad) 37) (res/Err "ERR_FORMAT: authData < 37 B")
-        (let* ((rph-ok (if (cr/ct-eq (sub ad 0 32) (cr/sha256 (vaulthwfactor-rp-id f))) 1 0))
-               (fl (byte ad 32))
-               (up-ok (if (not (fx= (fxand fl 1) 0)) 1 0))
-               (uv-ok (if (not (fx= (fxand fl 4) 0)) 1 0))
-               (sc-new (u32-be-at ad 33))
-               (ch-b64 (vs/vlt-b64url-encode (vaulthwunlockchallenge-challenge32 chal)))
-               (ch-ok (if (fx>= (string-find cdj (cat "\"challenge\":\"" ch-b64 "\"") 0) 0) 1 0))
-               (sig-ok (if (verify-hw-cose-sig (vaulthwfactor-hw-alg f) (vaulthwfactor-hw-pub-key f)
-                                               (cat ad (cr/sha256 cdj)) (vaulthwassertion-signature asrt)) 1 0))
-               (ok4 (v2a/os-vlt-v2-hw-unlock-ok
-                      now-ms backoff-ms fail-streak (len pass) 1
-                      (vaulthwunlockchallenge-attempt-id chal) live-attempt-id 1 1
-                      (if (fx= (vaulthwunlockchallenge-boot-id chal) live-boot) 1 0)
-                      (if (fx= (vaulthwunlockchallenge-lock-ep chal) live-lock-ep) 1 0)
-                      1 (if (fx= (vaulthwunlockchallenge-input-ev-gen chal) live-iev) 1 0)
-                      1 1 1 desktop-state vault-state qstate framed-ro
-                      (if (vaulthwfactor-active f) 1 0) sig-ok up-ok uv-ok ch-ok rph-ok
-                      (len (vaulthwassertion-prf-out32 asrt))
-                      (vaulthwfactor-counter-policy f) (vaulthwfactor-last-hw-sc f) sc-new)))
-          (if (not ok4)
-            (res/Err "ERR_AUTH: hardware unlock rejected by COSE sig / Root V2-4")
-            (match (derive-hw-kek-slot pass (vaulthwassertion-prf-out32 asrt) uuid
-                                       (vaulthwfactor-factor-id f) (vaulthwfactor-kdf-mem f)
-                                       (vaulthwfactor-kdf-passes f) (vaulthwfactor-kdf-lanes f)
-                                       (vaulthwfactor-kdf-salt f) (vaulthwfactor-prf-salt f))
-              ((res/Err e) (res/Err e))
-              ((res/Ok kslot)
-               (let* ((aad (hw-wrap-aad uuid (vaulthwfactor-factor-id f) (vaulthwfactor-cred-id f)
-                                        (vaulthwfactor-hw-pub-key f) (vaulthwfactor-kdf-mem f)
-                                        (vaulthwfactor-kdf-passes f) (vaulthwfactor-kdf-lanes f)
-                                        (vaulthwfactor-kdf-salt f) (vaulthwfactor-prf-salt f)))
-                      (op (cs/gcm-siv256-slot-open kslot (vaulthwfactor-wrap-nonce f) aad (vaulthwfactor-wrapped-vmk f)))
-                      (_w (cs/gcm-siv256-slot-key-wipe! kslot)))
-                 (match op
-                   ((res/Err _e) (res/Err "ERR_AUTH: hardware VMK unwrap failed"))
-                   ((res/Ok vmk32)
-                    (match (cs/gcm-siv256-slot-key vmk32)
-                      ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
-                      ((res/Ok vslot)
-                       (let ((f1 (make-vaulthwfactor
-                                   (vaulthwfactor-factor-id f) (vaulthwfactor-rp-id f) (vaulthwfactor-cred-id f)
-                                   (vaulthwfactor-hw-alg f) (vaulthwfactor-hw-pub-key f)
-                                   (vaulthwfactor-counter-policy f) sc-new
-                                   (vaulthwfactor-kdf-mem f) (vaulthwfactor-kdf-passes f) (vaulthwfactor-kdf-lanes f)
-                                   (vaulthwfactor-kdf-salt f) (vaulthwfactor-prf-salt f)
-                                   (vaulthwfactor-wrap-nonce f) (vaulthwfactor-wrapped-vmk f) t)))
-                         (res/Ok (cons vslot f1)))))))))))))))
+      (cond
+        ((fx< (len ad) 37) (res/Err "ERR_FORMAT: authData < 37 B"))
+        ((or (not (fx= (len uuid) 16))
+             (not (fx= (len (vaulthwunlockchallenge-challenge32 chal)) 32))
+             (fx< (vaulthwfactor-factor-id f) 1) (fx> (vaulthwfactor-factor-id f) 4294967295))
+         (res/Err "ERR_ARG: invalid uuid, challenge or factor_id"))
+        (t
+         (let* ((km (vaulthwfactor-kdf-mem f)) (kp (vaulthwfactor-kdf-passes f)) (kl (vaulthwfactor-kdf-lanes f))
+                (kdf-ok (if (and (fx>= km 64) (fx<= km 32768) (fx>= kp 1) (fx<= kp 8) (fx>= kl 1) (fx<= kl 4)
+                                 (fx= (len (vaulthwfactor-kdf-salt f)) 16)
+                                 (fx= (len (vaulthwfactor-prf-salt f)) 32)
+                                 (fx= (len (vaulthwfactor-wrap-nonce f)) 12)
+                                 (fx= (len (vaulthwfactor-wrapped-vmk f)) 48)) 1 0))
+                (rph-ok (if (cr/ct-eq (sub ad 0 32) (cr/sha256 (vaulthwfactor-rp-id f))) 1 0))
+                (fl (byte ad 32))
+                (up-ok (if (not (fx= (fxand fl 1) 0)) 1 0))
+                (uv-ok (if (not (fx= (fxand fl 4) 0)) 1 0))
+                (sc-new (u32-be-at ad 33))
+                (ch-ok (if (verify-hw-client-data-json cdj (vaulthwfactor-rp-id f)
+                                                       (vaulthwunlockchallenge-challenge32 chal)) 1 0))
+                (sig-ok (if (verify-hw-cose-sig (vaulthwfactor-hw-alg f) (vaulthwfactor-hw-pub-key f)
+                                                (cat ad (cr/sha256 cdj)) (vaulthwassertion-signature asrt)) 1 0))
+                (ok4 (v2a/os-vlt-v2-hw-unlock-ok
+                       now-ms backoff-ms fail-streak (len pass) kdf-ok
+                       (vaulthwunlockchallenge-attempt-id chal) live-attempt-id 1 1
+                       (if (fx= (vaulthwunlockchallenge-boot-id chal) live-boot) 1 0)
+                       (if (fx= (vaulthwunlockchallenge-lock-ep chal) live-lock-ep) 1 0)
+                       1 (if (fx= (vaulthwunlockchallenge-input-ev-gen chal) live-iev) 1 0)
+                       1 1 1 desktop-state vault-state qstate framed-ro
+                       (if (vaulthwfactor-active f) 1 0) sig-ok up-ok uv-ok ch-ok rph-ok
+                       (len (vaulthwassertion-prf-out32 asrt))
+                       (vaulthwfactor-counter-policy f) (vaulthwfactor-last-hw-sc f) sc-new)))
+           (if (not ok4)
+             (res/Err "ERR_AUTH: hardware unlock rejected by COSE sig / Root V2-4")
+             (match (derive-hw-kek-slot pass (vaulthwassertion-prf-out32 asrt) uuid
+                                        (vaulthwfactor-factor-id f) km kp kl
+                                        (vaulthwfactor-kdf-salt f) (vaulthwfactor-prf-salt f))
+               ((res/Err e) (res/Err e))
+               ((res/Ok kslot)
+                (let* ((aad (hw-wrap-aad uuid (vaulthwfactor-factor-id f) (vaulthwfactor-cred-id f)
+                                         (vaulthwfactor-hw-pub-key f) km kp kl
+                                         (vaulthwfactor-kdf-salt f) (vaulthwfactor-prf-salt f)))
+                       (op (cs/gcm-siv256-slot-open kslot (vaulthwfactor-wrap-nonce f) aad (vaulthwfactor-wrapped-vmk f)))
+                       (_w (cs/gcm-siv256-slot-key-wipe! kslot)))
+                  (match op
+                    ((res/Err _e) (res/Err "ERR_AUTH: hardware VMK unwrap failed"))
+                    ((res/Ok vmk32)
+                     (match (cs/gcm-siv256-slot-key vmk32)
+                       ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                       ((res/Ok vslot)
+                        (let ((f1 (make-vaulthwfactor
+                                    (vaulthwfactor-factor-id f) (vaulthwfactor-rp-id f) (vaulthwfactor-cred-id f)
+                                    (vaulthwfactor-hw-alg f) (vaulthwfactor-hw-pub-key f)
+                                    (vaulthwfactor-counter-policy f) sc-new
+                                    km kp kl (vaulthwfactor-kdf-salt f) (vaulthwfactor-prf-salt f)
+                                    (vaulthwfactor-wrap-nonce f) (vaulthwfactor-wrapped-vmk f) t)))
+                          (res/Ok (cons vslot f1))))))))))))))))
 
   ;; Post-unlock per-RP hardware UV verification minting single-use VaultUvEvidence (<= 300s)!
   (def vlt-hw-verify-rp-uv ((f VaultHwFactor) (target-rp-id str) (chal32 str) (asrt VaultHwAssertion)
@@ -306,16 +498,27 @@
       (cond
         ((not (vaulthwfactor-active f)) (res/Err "ERR_PERM: hardware factor revoked"))
         ((not (fx= caller-dom (ui/VLT-DOM-ALIEN-KEY))) (res/Err "ERR_PERM: UV ceremony restricted to dom=19"))
+        ((or (not (fx= (len chal32) 32))
+             (fx< (len target-rp-id) 1) (not (abi/vlt-text-ascii-p target-rp-id 253))
+             (fx< boot-id 1) (fx> boot-id (ui/VLT-MAX-ID))
+             (fx< lock-ep 1) (fx> lock-ep (ui/VLT-MAX-ID))
+             (fx< now-mono-ms 1) (fx> now-mono-ms (ui/VLT-MAX-ID)))
+         (res/Err "ERR_ARG: invalid UV ceremony challenge, target rp_id or epochs"))
         ((fx< (len ad) 37) (res/Err "ERR_FORMAT: authData truncated"))
         (t
          (let* ((fl (byte ad 32))
                 (up (not (fx= (fxand fl 1) 0)))
                 (uv (not (fx= (fxand fl 4) 0)))
+                (sc-new (u32-be-at ad 33))
+                (cpol (vaulthwfactor-counter-policy f))
+                (sc-prev (vaulthwfactor-last-hw-sc f))
+                (sc-ok (or (and (fx= cpol (COUNTER-POLICY-ALLOW-ZERO)) (fx>= sc-new sc-prev))
+                           (and (fx= cpol (COUNTER-POLICY-STRICT-MONO)) (fx> sc-new sc-prev))))
                 (rph-ok (cr/ct-eq (sub ad 0 32) (cr/sha256 (vaulthwfactor-rp-id f))))
-                (ch-ok (fx>= (string-find cdj (cat "\"challenge\":\"" (vs/vlt-b64url-encode chal32) "\"") 0) 0))
+                (ch-ok (verify-hw-client-data-json cdj (vaulthwfactor-rp-id f) chal32))
                 (sig-ok (verify-hw-cose-sig (vaulthwfactor-hw-alg f) (vaulthwfactor-hw-pub-key f)
                                             (cat ad (cr/sha256 cdj)) (vaulthwassertion-signature asrt))))
-           (if (not (and up uv rph-ok ch-ok sig-ok))
+           (if (not (and up uv sc-ok rph-ok ch-ok sig-ok))
              (res/Err "ERR_UV_REQUIRED: hardware UV assertion verification failed")
              (res/Ok (make-vaultuvevidence boot-id lock-ep caller-dom (cr/sha256 target-rp-id) now-mono-ms t))))))))
 
@@ -375,5 +578,4 @@
                         ((res/Err e) (res/Err e))
                         ((res/Ok sig)
                          (let ((ar-uv1 (vs/make-vaultwebauthnassertresult eid new-sc ad cdj cdh sig)))
-                           (res/Ok (cons (cons ar-uv1 uv-burned) (cons be1 s1)))))))))))))))))
-)
+                           (res/Ok (cons (cons ar-uv1 uv-burned) (cons be1 s1))))))))))))))))))

@@ -116,11 +116,15 @@ function createInProcVaultExec(wasmModule) {
     const now = nextNow();
     try {
       if (msg.op === 'INIT_DEMO') {
-        return withA([msg.pass, msg.seedHex], ([ap, as]) =>
+        const seedHex = typeof msg.seedHex === 'string' && msg.seedHex.length >= 32 ? msg.seedHex : '';
+        if (!seedHex) return { ok: false, error: 'ERR_RNG: missing CSPRNG seed' };
+        return withA([String(msg.pass || ''), seedHex], ([ap, as]) =>
           callJson((op, oc) => e.vlt_wasm_init_demo(ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod, op, BigInt(oc))));
       }
       if (msg.op === 'UNLOCK_LIST') {
-        return withA([msg.vaultHex, msg.expectedAnchorSha256 || '', msg.pass, msg.seedHex], ([ah, aa, ap, as]) =>
+        const seedHex = typeof msg.seedHex === 'string' && msg.seedHex.length >= 32 ? msg.seedHex : '';
+        if (!seedHex) return { ok: false, error: 'ERR_RNG: missing CSPRNG seed' };
+        return withA([String(msg.vaultHex || ''), String(msg.expectedAnchorSha256 || ''), String(msg.pass || ''), seedHex], ([ah, aa, ap, as]) =>
           callJson((op, oc) => e.vlt_wasm_unlock_list(
             ah.p, BigInt(ah.len), aa.p, BigInt(aa.len), ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod, op, BigInt(oc))));
       }
@@ -134,16 +138,19 @@ function createInProcVaultExec(wasmModule) {
       }
       if (msg.op === 'MINT_LEASE') {
         const adom = Number.isInteger(msg.agentDom) ? msg.agentDom : 0;
+        const stier = Number.isInteger(msg.scopeTier) ? msg.scopeTier : 0;
         return callJson((op, oc) => e.vlt_wasm_mint_lease(
-          BigInt(adom), BigInt(msg.entryId || 0), BigInt(msg.authMode || 0), BigInt(msg.scopeTier || 1), now, op, BigInt(oc)), 4096);
+          BigInt(adom), BigInt(msg.entryId || 0), BigInt(msg.authMode || 0), BigInt(stier), now, op, BigInt(oc)), 4096);
       }
       if (msg.op === 'REVOKE_LEASE') {
         return callJson((op, oc) => e.vlt_wasm_revoke_lease(BigInt(msg.leaseId || 0), op, BigInt(oc)), 4096);
       }
       if (msg.op === 'BLIND_EXEC') {
+        const seedHex = typeof msg.seedHex === 'string' && msg.seedHex.length >= 32 ? msg.seedHex : '';
+        if (!seedHex) return { ok: false, error: 'ERR_RNG: missing CSPRNG seed' };
         const adom = Number.isInteger(msg.agentDom) ? msg.agentDom : 0;
         const tf = msg.topFrame === 1 ? 1 : 0;
-        return withA([msg.chalHex || '', msg.seedHex], ([ac, as]) =>
+        return withA([String(msg.chalHex || ''), seedHex], ([ac, as]) =>
           callJson((op, oc) => e.vlt_wasm_blind_exec(
             BigInt(msg.leaseId || 0), BigInt(adom), BigInt(msg.entryId || 0), BigInt(msg.authMode || 0),
             BigInt(tf), ac.p, BigInt(ac.len), as.p, BigInt(as.len), now, op, BigInt(oc))));
@@ -212,7 +219,9 @@ export class AlienVaultBridge {
     const n = Number(ep);
     if (Number.isFinite(n) && n > 0 && n !== this.authEpoch) {
       this.authEpoch = n;
-      if (!this.locked) this.onLockFence();
+      if (!this.locked || this.loaded || this._loadingPromise || this.inProc || this.worker) {
+        this.onLockFence();
+      }
     }
   }
 
@@ -546,7 +555,13 @@ export class AlienVaultBridge {
         res = await this._callWorker('INIT_DEMO', { pass, prodKdf: this.prodKdf }, ep, aep);
         if (res.ok && this.lockEpoch === ep && this.authEpoch === aep && this.unlockAttemptGen === ugen) {
           const per = this._persistAB(res.vault_hex, res.anchor_sha256, Number(res.vault_gen || 1));
-          if (!per.ok) return per;
+          if (!per.ok) {
+            await this.onLockFence();
+            this.lastStatus = per.error;
+            this._pushAudit('DENIED', per.error);
+            this._emitChange();
+            return per;
+          }
         }
       } else {
         res = await this._callWorker('UNLOCK_LIST', {
@@ -554,6 +569,7 @@ export class AlienVaultBridge {
         }, ep, aep);
       }
       if (this.lockEpoch !== ep || this.authEpoch !== aep || this.unlockAttemptGen !== ugen) {
+        if (this.loaded || this.inProc || this.worker) await this.onLockFence();
         this._pushAudit('DENIED', 'Late unlock discarded by Root 18 lock fence');
         this._emitChange();
         return { ok: false, error: 'ERR_REVOKED: late unlock rejected after lock fence' };
@@ -680,6 +696,12 @@ export class AlienVaultBridge {
     this.leases.unshift(lease);
     this._pushAudit('MINTED', `Wasm Lease #${lease.id}: ${lease.agentName} -> ${lease.target} (${lease.maxUses}x, BLIND ONLY)`);
     const execRes = await this.executeBlindLease(lease.id, { topFrame: 1 });
+    if (!execRes.ok) {
+      lease.active = false;
+      if (!this.locked && this.loaded && this.lockEpoch === ep && this.authEpoch === aep) {
+        await this._enqueue(() => this._callWorker('REVOKE_LEASE', { leaseId: lease.id }, ep, aep));
+      }
+    }
     this._emitChange();
     return { ok: execRes.ok, lease, exec: execRes };
   }
@@ -687,7 +709,9 @@ export class AlienVaultBridge {
   async executeBlindLease(leaseId, opts = {}) {
     return this._enqueue(async () => {
       const l = this.leases.find((x) => x.id === leaseId);
-      if (this.locked || this.storeUncertain || !l || !l.active || l.used >= l.maxUses) {
+      if (this.locked || this.storeUncertain || !l || !l.active || l.used >= l.maxUses ||
+          (l.expiresAt > 0 && Date.now() >= l.expiresAt)) {
+        if (l && l.expiresAt > 0 && Date.now() >= l.expiresAt) l.active = false;
         this._pushAudit('DENIED', `Lease #${leaseId} inactive, revoked or exhausted`);
         this._emitChange();
         return { ok: false, error: 'ERR_REVOKED: lease inactive or expired' };
@@ -717,6 +741,7 @@ export class AlienVaultBridge {
         if (r.vault_hex && r.anchor_sha256) {
           const per = this._persistAB(r.vault_hex, r.anchor_sha256, this.vaultGen + 1);
           if (!per.ok) {
+            await this.onLockFence();
             this.lastStatus = per.error;
             this._pushAudit('DENIED', per.error);
             this._emitChange();
@@ -726,6 +751,10 @@ export class AlienVaultBridge {
         this.lastStatus = `INJECTED_BLIND (${r.mode}) rcpt=${String(r.receipt_hmac || '').slice(0, 12)}.. (0 secret bytes to agent)`;
         this._pushAudit('PUBLISHED BLIND', `Lease #${l.id} ${r.mode} -> ${l.target} (0 secrets leaked)`);
       } else {
+        if (r.burned) {
+          l.used++;
+          if (l.used >= l.maxUses || r.remaining_uses === 0) l.active = false;
+        }
         this.lastStatus = r.error;
         this._pushAudit('DENIED', `Lease #${l.id} blocked: ${r.error}`);
       }
@@ -890,7 +919,7 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
         const passVal = inp.value;
         inp.value = '';
         try {
-          await vault.unlockVault(passVal, { freshDemo: !vault.vaultHex });
+          await vault.unlockVault(passVal);
         } catch (err) {
           vault.lastStatus = String(err?.message || err);
         } finally {

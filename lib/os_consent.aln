@@ -637,8 +637,9 @@
   ;; Inspector revocation target {kind, id, epoch}.
   (def SYSTGT-GRANT-OR-SESSION () -> i64 (st/SYSTGT-GRANT-OR-SESSION))
 
+  ;; AlienKey blind agent lease delegation target (PREREQ-SHELL).
   (def SYSTGT-VAULT-LEASE () -> i64 (st/SYSTGT-VAULT-LEASE))
-
+  ;; AlienKey sensitive UI/OS mutation, reveal, sign or rotate target (PREREQ-SHELL).
   (def SYSTGT-VAULT-ACTION () -> i64 (st/SYSTGT-VAULT-ACTION))
   ;; Capability-scoped cross-domain clipboard paste target (Desktop Shell V2 Section 2.2.2).
   (def SYSTGT-CLIPBOARD () -> i64 (st/SYSTGT-CLIPBOARD))
@@ -835,6 +836,7 @@
   ;; Public outcome-pool reaper.
   (def os-consent-reap-outcomes ((lg UiConsentLedger) (dead-dom i64) (dead-gen i64) (now-ms i64)) -> UiConsentLedger
     (op/os-consent-reap-outcomes lg dead-dom dead-gen now-ms))
+  ;; Admit a vault SYSTEM-ACTION confirmation with 3/min vault sub-budget and 10s..60s deny cooldown.
   (def os-consent-admit-vault ((lg st/UiConsentLedger) (req-dom i64) (req-gen i64) (sys-req-id i64)
                                (action-digest str) (tgt-kind i64) (tgt-a i64) (tgt-b i64) (tgt-c i64)
                                (tgt-digest str) (consumer-epoch i64) (receipt-slot i64)
@@ -843,5 +845,4 @@
       -> (res/Result st/UiAdmitOut str)
     (ad/os-consent-admit-vault lg req-dom req-gen sys-req-id action-digest tgt-kind tgt-a tgt-b tgt-c
                                tgt-digest consumer-epoch receipt-slot page-visible now-ms timeout-ms
-                               vault-recent-count global-max))
-)
+                               vault-recent-count global-max)))
