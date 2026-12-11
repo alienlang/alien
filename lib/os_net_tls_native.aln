@@ -1,13 +1,15 @@
-;;; lib/os_net_tls_native.aln -- Pure sans-I/O native TLS 1.3 adapter over TlsSansIoPort & os_net_tcp.
+;;; lib/os_net_tls_native.aln -- Pure sans-I/O native TLS 1.3 adapter over TlsSansIoPortV2 & os_net_tcp.
 ;;;
-;;; Pure (--caps none --strict-types), ZERO os_sys, ZERO crypto*, ZERO test-stub code, exact
-;;; imports: os_net_abi, os_net_access, os_net_tcp, os_dev_access, result. Adapts os_net_tcp
-;;; ciphertext I/O to the crypto-owned TlsSansIoPort caller-owned backing-buffer and destination-
-;;; span contract, enforces K10/K15/os-time-cert-ok with explicit grant cap_tls and profile checks,
-;;; class-homogeneous TlsSansIoTakeCiphertext draining, whole-record pre-drain Ready cut, lifetime
-;;; peer_eof truncation detection, zero-wire TlsSansIoScrub on invalidation, and fail-closed
-;;; ERR_NOSYS on production dials until live TlsSansIoPort lands.
-;;; Specification: docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Sections 1.1, 7.1, 7.2, 9.2.
+;;; Pure (--caps none --strict-types), ZERO os_sys, ZERO crypto*, exact imports:
+;;; os_net_abi, os_net_access, os_net_tls_access, os_net_tcp, os_dev_access, result.
+;;; Adapts os_net_tcp ciphertext I/O to the crypto-owned affine/single-owner TlsSansIoPortV2
+;;; (with legacy v1 TlsSansIoPort test-contract compatibility), delegates every scalar guard
+;;; (TL1..TL8) directly to os_net_tls_access, enforces K10/K15/os-time-cert-ok + whole-interval
+;;; per-cert chain validation, per-suite AEAD sequence limits, single-record seal-to-commit
+;;; KeyUpdate backpressure ordering, class-homogeneous TlsSansIoTakeCiphertext draining,
+;;; OrderlyCloseAuth alert post cut, and fail-closed ERR_NOSYS on os-net-tls-native-open
+;;; until a live TlsSansIoPortV2 provider is injected.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 4.1, 4.4, 7.1.
 
 (module os_net_tls_native
   (export
@@ -17,6 +19,8 @@
     TLS-RECORD-HDR-BYTES TLS-MAX-WIRE-RECORD-BYTES
     TLS-MAX-CERT-CHAIN-BYTES TLS-MAX-CLASSICAL-CERTS TLS-MAX-PQC-CERTS TLS-MIN-TIME-QUALITY
     TLS-TX-RECORD-LIMIT-DEFAULT TLS-SESSION-CTL-MAX-BYTES
+    ;; Cipher suite IDs & per-suite AEAD limit helpers
+    TLS-SUITE-GCM TLS-SUITE-CHACHA tls-suite-aead-limit tls-v2-effective-limit
     ;; Record birth classes, feed/take/write statuses & phases
     TLS-CLS-HS TLS-CLS-APP TLS-CLS-SESSION-CTL
     TLS-FEED-OK TLS-FEED-NEED-TX-DRAIN TLS-FEED-NEED-RX-DRAIN TLS-FEED-HANDSHAKE-DONE TLS-FEED-AUTH-EOF
@@ -40,7 +44,7 @@
     tlspeerfacts-pin-ok tlspeerfacts-kex-hybrid tlspeerfacts-alpn tlspeerfacts-resumed
     tlspeerfacts-not-before-ms tlspeerfacts-not-after-ms tlspeerfacts-cert-count
     tlspeerfacts-cert-chain-bytes tlspeerfacts-update-owed tlspeerfacts-tx-records-used
-    tlspeerfacts-tx-record-limit
+    tlspeerfacts-tx-record-limit tlspeerfacts-cert-bounds
     TlsSansIoPort make-tlssansioport tlssansioport-p
     tlssansioport-init-ch tlssansioport-on-hs-record tlssansioport-seal-app
     tlssansioport-seal-key-update tlssansioport-seal-close-notify
@@ -58,6 +62,7 @@
     tlssansiostate-update-owed tlssansiostate-key-updates-sent tlssansiostate-close-notify-sent
     tlssansiostate-scrubbed tlssansiostate-invalidated tlssansiostate-hs-bytes-claimed
     tlssansiostate-app-bytes-written tlssansiostate-last-err
+    tlssansiostate-port-v2 tlssansiostate-ctx-v2 tlssansiostate-rx-records-used
     ;; Outcome structs
     TlsFeedOutcome tlsfeedoutcome-p
     tlsfeedoutcome-state tlsfeedoutcome-consumed-bytes tlsfeedoutcome-status
@@ -79,18 +84,42 @@
     tls-sans-io-port-live-p tls-span-new tls-span-write tls-span-scrub
     tls-backing-bufs-new tls-backing-bufs-ok-p tls-backing-bufs-scrub
     ;; TlsSansIoPort core entry points
-    os-net-tls-native-open os-net-tls-native-open-with-port
+    os-net-tls-native-open os-net-tls-native-open-with-port os-net-tls-native-open-with-port-v2
     tls-sans-io-feed-ciphertext tls-sans-io-take-ciphertext
     tls-sans-io-write-plaintext tls-sans-io-read-plaintext
     tls-sans-io-close-notify tls-sans-io-scrub
     ;; Verification & TCP composition entry points
-    os-net-tls-native-verify-facts os-net-tls-native-entropy-ok-p
+    os-net-tls-native-verify-facts os-net-tls-native-verify-chain-time
+    os-net-tls-native-entropy-ok-p
     os-net-tls-native-has-hs-pending-p os-net-tls-native-pump-tx-to-tcp
     os-net-tls-native-close-orderly os-net-tls-native-invalidate
-    os-net-tls-native-on-tcp-fin)
+    os-net-tls-native-on-tcp-fin tls-native-emit-alert-cut
+    ;; Wave 2 Affine / Single-Owner TlsSansIoPortV2 contract (Section 4.1)
+    TlsCryptoCtx make-tlscryptoctx tlscryptoctx-p
+    tlscryptoctx-ctx-id tlscryptoctx-epoch tlscryptoctx-tx-seq tlscryptoctx-rx-seq
+    tlscryptoctx-aead-limit tlscryptoctx-cipher-suite-id tlscryptoctx-wiped tlscryptoctx-slot-handle
+    TlsWipedProof make-tlswipedproof tlswipedproof-p
+    tlswipedproof-ctx-id tlswipedproof-wiped-confirmed
+    TlsAppEvent TlsAppNone TlsAppPlaintext TlsAppAuthCloseNotify TlsAppPeerKeyUpdate TlsAppFatalAlert
+    TlsProgressRes make-tlsprogressres tlsprogressres-p
+    tlsprogressres-ctx tlsprogressres-status tlsprogressres-consumed tlsprogressres-written
+    tlsprogressres-out-span tlsprogressres-peer-facts tlsprogressres-app-event
+    TlsPortOutcome TlsProgress TlsRetryable TlsFatal
+    TlsInitRes make-tlsinitres tlsinitres-p
+    tlsinitres-ctx tlsinitres-out-span tlsinitres-written
+    TlsSansIoPortV2 make-tlssansioportv2 tlssansioportv2-p
+    tlssansioportv2-init-ctx tlssansioportv2-on-hs-record tlssansioportv2-open-app
+    tlssansioportv2-seal-app tlssansioportv2-seal-key-update
+    tlssansioportv2-seal-close-notify tlssansioportv2-scrub-keys
+    tlssansioportv2-provider-name tlssansioportv2-self-test-hs-rec
+    tls-sans-io-port-v2-live-p tls-sans-io-port-self-test-p
+    tls-sans-io-port-self-test-with-transcript-p tls-v2-fatal-valid-p
+    tls-v2-seal-tx-checked tls-v2-open-app-checked tls-v2-scrub-ctx!
+    os-net-tls-native-open-with-port-ca)
 
   (import os_net_abi :as abi)
   (import os_net_access :as acc)
+  (import os_net_tls_access :as tacc)
   (import os_net_tcp :as tcp)
   (import os_dev_access :as dacc)
   (import result :as res)
@@ -167,11 +196,16 @@
   (def TLS-PHASE-CLOSED () -> i64 5)
   (def TLS-PHASE-ABORTED () -> i64 6)
 
-  ;; RFC 8446 record content types + KeyUpdate signal type.
+  ;; Cipher suite IDs for per-suite AEAD sequence limits (RFC 8446 Section 5.5).
+  (def TLS-SUITE-GCM () -> i64 1)
+  ;; ChaCha20-Poly1305 cipher suite ID (limit 2^48 - 1).
+  (def TLS-SUITE-CHACHA () -> i64 2)
+
+  ;; RFC 8446 record content types (incl. middlebox CCS = 20).
+  (def- REC-CCS () -> i64 20)
   (def- REC-ALERT () -> i64 21)
   (def- REC-HANDSHAKE () -> i64 22)
   (def- REC-APP () -> i64 23)
-  (def- REC-KEY-UPDATE () -> i64 24)
   ;; Profile constant for PROFILE-T1-TLS (PIN-only, Section 7.2).
   (def- PROFILE-T1-TLS-ID () -> i64 2)
 
@@ -201,15 +235,63 @@
     (san-ok bool) (chain-ok bool) (pin-ok bool) (kex-hybrid bool)
     (alpn str) (resumed bool) (not-before-ms i64) (not-after-ms i64)
     (cert-count i64) (cert-chain-bytes i64)
-    (update-owed bool) (tx-records-used i64) (tx-record-limit i64))
+    (update-owed bool) (tx-records-used i64) (tx-record-limit i64)
+    (cert-bounds (list (pair i64 i64))))
 
-  ;; Pure sans-I/O cryptographic port callbacks (supplied by live crypto port or test-only stub).
+  ;; Legacy v1 sans-I/O cryptographic port callbacks (used by offline contract stub tests).
   (struct TlsSansIoPort
     (init-ch (fn (TlsSansIoConfig str) str))
     (on-hs-record (fn (TlsSansIoConfig str) (res/Result (pair TlsPeerFacts str) str)))
     (seal-app (fn (str) str))
     (seal-key-update (fn () str))
     (seal-close-notify (fn () str)))
+
+  ;; Opaque session-owned TLS 1.3 crypto context (secret key bytes live in provider-owned storage
+  ;; referenced by slot-handle; zero secret key bytes ever reside in GC strings).
+  (struct TlsCryptoCtx
+    (ctx-id i64) (epoch i64) (tx-seq i64) (rx-seq i64)
+    (aead-limit i64) (cipher-suite-id i64) (wiped bool) (slot-handle i64))
+
+  ;; Provider-confirmed key erasure witness returned on TlsFatal and scrub-keys!.
+  (struct TlsWipedProof (ctx-id i64) (wiped-confirmed bool))
+
+  ;; Authenticated application-layer event emitted by TlsSansIoPortV2/open-app ONLY post-AEAD.
+  (data TlsAppEvent
+    (TlsAppNone)
+    (TlsAppPlaintext (written i64))
+    (TlsAppAuthCloseNotify)
+    (TlsAppPeerKeyUpdate (update-req bool))
+    (TlsAppFatalAlert (desc i64)))
+
+  ;; Linear progress payload returned inside TlsProgress.
+  (struct TlsProgressRes
+    (ctx TlsCryptoCtx) (status i64) (consumed i64) (written i64)
+    (out-span TlsByteSpan) (peer-facts (res/Option TlsPeerFacts)) (app-event TlsAppEvent))
+
+  ;; Three disjoint affine outcomes for every ctx-consuming TlsSansIoPortV2 call (Section 4.1):
+  ;;   TlsProgress  -> sole linear successor ctx' + valid out-span[0..written)
+  ;;   TlsRetryable -> unchanged linear ctx + 0 bytes out (e.g. ERR_SIZE / ERR_NEED_MORE)
+  ;;   TlsFatal     -> provider-confirmed wipe + zeroed out-span (zero live secret handle escapes)
+  (data TlsPortOutcome
+    (TlsProgress (res TlsProgressRes))
+    (TlsRetryable (ctx TlsCryptoCtx) (code str))
+    (TlsFatal (wiped TlsWipedProof) (out-span TlsByteSpan) (code str)))
+
+  ;; Initial ClientHello output from TlsSansIoPortV2/init-ctx.
+  (struct TlsInitRes (ctx TlsCryptoCtx) (out-span TlsByteSpan) (written i64))
+
+  ;; Qualified affine / single-owner TlsSansIoPortV2 vtable (injected strictly at live roots).
+  (struct TlsSansIoPortV2
+    (init-ctx (fn (TlsSansIoConfig str TlsByteSpan i64) (res/Result TlsInitRes str)))
+    (on-hs-record (fn (TlsCryptoCtx TlsSansIoConfig str abi/NetTimeInterval TlsByteSpan i64)
+                    TlsPortOutcome))
+    (open-app (fn (TlsCryptoCtx str TlsByteSpan i64) TlsPortOutcome))
+    (seal-app (fn (TlsCryptoCtx str TlsByteSpan i64) TlsPortOutcome))
+    (seal-key-update (fn (TlsCryptoCtx bool TlsByteSpan i64) TlsPortOutcome))
+    (seal-close-notify (fn (TlsCryptoCtx TlsByteSpan i64) TlsPortOutcome))
+    (scrub-keys (fn (TlsCryptoCtx) (pair TlsCryptoCtx TlsWipedProof)))
+    (provider-name str)
+    (self-test-hs-rec str))
 
   ;; One class-homogeneous sealed outbound TLS wire record with partial-drain cursor.
   (struct TlsTxChunk (record-class i64) (record-id i64) (bytes str) (offset i64))
@@ -228,7 +310,9 @@
     (tx-records-used i64) (tx-record-limit i64)
     (update-owed bool) (key-updates-sent i64)
     (close-notify-sent bool) (scrubbed bool) (invalidated bool)
-    (hs-bytes-claimed i64) (app-bytes-written i64) (last-err str))
+    (hs-bytes-claimed i64) (app-bytes-written i64) (last-err str)
+    (port-v2 (res/Option TlsSansIoPortV2)) (ctx-v2 (res/Option TlsCryptoCtx))
+    (rx-records-used i64))
 
   ;; Result of TlsSansIoFeedCiphertext (always returns updated/scrubbed state even when err-code != "").
   (struct TlsFeedOutcome
@@ -265,6 +349,65 @@
 
   ;; Minimum of two fixnums.
   (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Tail-recursive check that every byte in s is 0.
+  (def- all-zero-bytes-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (byte s i) 0)) nil)
+      (t (all-zero-bytes-loop s (fx+ i 1) n))))
+
+  ;; True iff every byte in s is zero (empty string is trivially all-zero).
+  (def- all-zero-bytes-p ((s str)) -> bool
+    (all-zero-bytes-loop s 0 (len s)))
+
+  ;; Verify a TlsFatal witness at runtime: confirmed wipe, matching ctx-id, used == 0,
+  ;; scrubbed == t, and every byte in out-span data is zero.
+  (def tls-v2-fatal-valid-p ((wp TlsWipedProof) (sp TlsByteSpan) (expected-ctx-id i64)) -> bool
+    (and (tlswipedproof-wiped-confirmed wp)
+         (fx= (tlswipedproof-ctx-id wp) expected-ctx-id)
+         (fx= (tlsbytespan-used sp) 0)
+         (tlsbytespan-scrubbed sp)
+         (all-zero-bytes-p (tlsbytespan-data sp))))
+
+  ;; Map TLS 1.3 cipher-suite-id to its RFC 8446 Section 5.5 per-key AEAD sequence ceiling
+  ;; (1 = AES-GCM -> 2^23, 2 = ChaCha20-Poly1305 -> 2^48 - 1, unknown -> 0 fail-closed).
+  (def tls-suite-aead-limit ((suite-id i64)) -> i64
+    (cond
+      ((fx= suite-id (TLS-SUITE-GCM)) (tacc/TLS-AEAD-LIMIT-GCM))
+      ((fx= suite-id (TLS-SUITE-CHACHA)) (tacc/TLS-AEAD-LIMIT-CHACHA))
+      (t 0)))
+
+  ;; Compute effective directional AEAD record limit as min(provider-limit, suite-limit);
+  ;; returns 0 (refused fail-closed) on any unknown cipher-suite-id or non-positive limit.
+  (def tls-v2-effective-limit ((ctx TlsCryptoCtx)) -> i64
+    (let ((suite-lim (tls-suite-aead-limit (tlscryptoctx-cipher-suite-id ctx)))
+          (prov-lim (tlscryptoctx-aead-limit ctx)))
+      (if (or (fx<= suite-lim 0) (fx<= prov-lim 0))
+        0
+        (min2 prov-lim suite-lim))))
+
+  ;; Sum remaining uncommitted ciphertext bytes across tx-queue (for TL5 ku-order-ok).
+  (def- tx-queue-uncommitted-loop ((qs (list TlsTxChunk)) (acc i64)) -> i64
+    (if (null qs)
+      acc
+      (let* ((c (car qs))
+             (rem (fx- (len (tlstxchunk-bytes c)) (tlstxchunk-offset c))))
+        (tx-queue-uncommitted-loop (cdr qs) (fx+ acc (if (fx> rem 0) rem 0))))))
+
+  ;; Return total uncommitted ciphertext bytes currently staged in tx-queue.
+  (def- tx-queue-uncommitted-bytes ((qs (list TlsTxChunk))) -> i64
+    (tx-queue-uncommitted-loop qs 0))
+
+  ;; Inert placeholder v1 port stored inside v2-mode TlsSansIoState (never invoked in v2 mode).
+  (def- inert-v1-port () -> TlsSansIoPort
+    (make-tlssansioport
+      (lambda ((_cfg TlsSansIoConfig) (_s str)) -> str "")
+      (lambda ((_cfg TlsSansIoConfig) (_p str)) -> (res/Result (pair TlsPeerFacts str) str)
+        (res/Err "ERR_STATE"))
+      (lambda ((_pt str)) -> str "")
+      (lambda () -> str "")
+      (lambda () -> str "")))
 
   ;; Production live-port gate: returns nil until crypto delivers the live TlsSansIoPort (CRYPTO_HITS = 0).
   (def tls-sans-io-port-live-p () -> bool nil)
@@ -322,7 +465,7 @@
   ;; 4. State Update Helpers & Fact Verification (K10, K15, os-time-cert-ok)
   ;; ---------------------------------------------------------------------------
 
-  ;; Build updated TlsSansIoState copying immutable port/config/grant/profile/entropy fields.
+  ;; Build updated TlsSansIoState copying immutable port/config/grant/profile/entropy/v2 fields.
   (def- state-update ((st TlsSansIoState) (bufs TlsBackingBufs) (hs-dep-bound bool)
                        (phase i64) (conn-open bool)
                        (k10-ok bool) (k15-ok bool) (time-ok bool)
@@ -339,16 +482,41 @@
       (tlssansiostate-reseed-epoch st) hs-dep-bound
       phase conn-open k10-ok k15-ok time-ok facts rx-ct rx-pt auth-eof peer-eof
       tx-q next-rid tx-used (tlssansiostate-tx-record-limit st) upd-owed ku-sent
-      cn-sent scrubbed inv hs-claimed app-written err))
+      cn-sent scrubbed inv hs-claimed app-written err
+      (tlssansiostate-port-v2 st) (tlssansiostate-ctx-v2 st)
+      (tlssansiostate-rx-records-used st)))
+
+  ;; Update v2 crypto context, tx-record-limit, and rx-records-used on an existing TlsSansIoState.
+  (def- state-with-v2 ((st TlsSansIoState) (ctx-opt (res/Option TlsCryptoCtx))
+                       (tx-lim i64) (rx-used i64)) -> TlsSansIoState
+    (make-tlssansiostate
+      (tlssansiostate-port st) (tlssansiostate-cfg st)
+      (tlssansiostate-grant-cap-tls st) (tlssansiostate-profile st)
+      (tlssansiostate-bufs st)
+      (tlssansiostate-restore-id-lo st) (tlssansiostate-restore-id-hi st)
+      (tlssansiostate-reseed-epoch st) (tlssansiostate-hs-dep-bound st)
+      (tlssansiostate-phase st) (tlssansiostate-conn-open st)
+      (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
+      (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
+      (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
+      (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
+      (tlssansiostate-tx-queue st) (tlssansiostate-next-record-id st)
+      (tlssansiostate-tx-records-used st) tx-lim
+      (tlssansiostate-update-owed st) (tlssansiostate-key-updates-sent st)
+      (tlssansiostate-close-notify-sent st) (tlssansiostate-scrubbed st)
+      (tlssansiostate-invalidated st) (tlssansiostate-hs-bytes-claimed st)
+      (tlssansiostate-app-bytes-written st) (tlssansiostate-last-err st)
+      (tlssansiostate-port-v2 st) ctx-opt rx-used))
 
   ;; Validate TlsSansIoConfig invariants and profile/grant-cap-tls match before opening a session.
-  (def- config-ok-p ((cfg TlsSansIoConfig) (grant-cap-tls i64) (profile i64)) -> bool
+  (def- config-ok-p ((cfg TlsSansIoConfig) (grant-cap-tls i64) (profile i64)
+                     (allow-t1-ca bool)) -> bool
     (let ((mode (tlssansioconfig-tls-mode cfg))
           (kex (tlssansioconfig-kex-policy cfg)))
       (and (fx>= mode 1) (fx<= mode 3)
            (fx= mode grant-cap-tls)
-           ;; PROFILE-T1-TLS (2) is strictly PIN-only (tls-mode = 3); reject CA modes 1 and 2 at open.
-           (if (fx= profile (PROFILE-T1-TLS-ID)) (fx= mode 3) t)
+           ;; PROFILE-T1-TLS (2) is strictly PIN-only (tls-mode = 3) unless allow-t1-ca is enabled.
+           (if (and (fx= profile (PROFILE-T1-TLS-ID)) (not allow-t1-ca)) (fx= mode 3) t)
            (or (fx= kex 0) (fx= kex 1))
            (not (tlssansioconfig-allow-resumption cfg))
            (not (tlssansioconfig-allow-0rtt cfg))
@@ -356,8 +524,29 @@
            (if (or (fx= mode 1) (fx= mode 2)) (not (null (tlssansioconfig-ca-ders cfg))) t)
            (if (or (fx= mode 2) (fx= mode 3)) (not (null (tlssansioconfig-pins cfg))) t))))
 
+  ;; Validate whole-interval [lo-ms, hi-ms] with TQ-AUTH == 3 against every (not-before, not-after)
+  ;; certificate validity pair in a verified chain via os_net_tls_access/os-net-tls-chain-time-ok.
+  (def os-net-tls-native-verify-chain-time ((chain-bounds (list (pair i64 i64)))
+                                            (fresh-time abi/NetTimeInterval)) -> bool
+    (if (null chain-bounds)
+      nil
+      (chain-time-loop chain-bounds fresh-time)))
+
+  ;; Tail-recursive per-certificate interval check via os_net_tls_access (TL4).
+  (def- chain-time-loop ((xs (list (pair i64 i64))) (fresh-time abi/NetTimeInterval)) -> bool
+    (if (null xs)
+      t
+      (let ((pr (car xs)))
+        (if (tacc/os-net-tls-chain-time-ok
+              (car pr) (cdr pr)
+              (abi/nettimeinterval-lo-ms fresh-time)
+              (abi/nettimeinterval-hi-ms fresh-time)
+              (abi/nettimeinterval-quality fresh-time))
+          (chain-time-loop (cdr xs) fresh-time)
+          nil))))
+
   ;; Verify K10 (os-net-session-ok using explicit grant cap_tls), K15 (leaf_pubkey == cert_verify_pubkey),
-  ;; chain size, and os-time-cert-ok(min_q = 3) on CA modes 1 and 2 (mode 3 PIN requires no wall clock).
+  ;; chain size, and os-net-tls-chain-time-ok + os-time-cert-ok(min_q = 3) on CA modes 1 and 2.
   (def os-net-tls-native-verify-facts ((cfg TlsSansIoConfig) (grant-cap-tls i64)
                                        (facts TlsPeerFacts)
                                        (fresh-time abi/NetTimeInterval)) -> (res/Result bool str)
@@ -380,14 +569,24 @@
                           (b01 (tlspeerfacts-kex-hybrid facts))
                           (b01 alpn-ok)
                           (b01 (tlspeerfacts-resumed facts)))))
+           (cbounds (tlspeerfacts-cert-bounds facts))
            (time-ok (if (or (fx= grant-cap-tls 1) (fx= grant-cap-tls 2))
-                      (dacc/os-time-cert-ok
-                        (abi/nettimeinterval-quality fresh-time)
-                        (abi/nettimeinterval-lo-ms fresh-time)
-                        (abi/nettimeinterval-hi-ms fresh-time)
-                        (tlspeerfacts-not-before-ms facts)
-                        (tlspeerfacts-not-after-ms facts)
-                        (TLS-MIN-TIME-QUALITY))
+                      (and (not (null cbounds))
+                           (fx= (len cbounds) (tlspeerfacts-cert-count facts))
+                           (os-net-tls-native-verify-chain-time cbounds fresh-time)
+                           (tacc/os-net-tls-chain-time-ok
+                             (tlspeerfacts-not-before-ms facts)
+                             (tlspeerfacts-not-after-ms facts)
+                             (abi/nettimeinterval-lo-ms fresh-time)
+                             (abi/nettimeinterval-hi-ms fresh-time)
+                             (abi/nettimeinterval-quality fresh-time))
+                           (dacc/os-time-cert-ok
+                             (abi/nettimeinterval-quality fresh-time)
+                             (abi/nettimeinterval-lo-ms fresh-time)
+                             (abi/nettimeinterval-hi-ms fresh-time)
+                             (tlspeerfacts-not-before-ms facts)
+                             (tlspeerfacts-not-after-ms facts)
+                             (TLS-MIN-TIME-QUALITY)))
                       t)))
       (cond
         ((not mode-ok) (res/Err "ERR_ARG"))
@@ -428,31 +627,32 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Production native TLS 1.3 sans-I/O open: validates config/grant/profile/buffers/seed and
-  ;; ALWAYS fails closed ERR_NOSYS until crypto delivers the live TlsSansIoPort.
+  ;; ALWAYS fails closed ERR_NOSYS until crypto delivers the live TlsSansIoPortV2.
   (def os-net-tls-native-open ((cfg TlsSansIoConfig) (grant-cap-tls i64) (profile i64)
                                (bufs TlsBackingBufs) (seed32 str)
                                (restore-id-lo i64) (restore-id-hi i64) (reseed-epoch i64))
     -> (res/Result TlsSansIoState str)
     (cond
-      ((not (config-ok-p cfg grant-cap-tls profile)) (res/Err "ERR_ARG"))
+      ((not (config-ok-p cfg grant-cap-tls profile nil)) (res/Err "ERR_ARG"))
       ((not (tls-backing-bufs-ok-p bufs)) (res/Err "ERR_SIZE"))
       ((not (fx= (len seed32) 32)) (res/Err "ERR_STATE"))
       (t (res/Err "ERR_NOSYS"))))
 
-  ;; Open a native TLS 1.3 sans-I/O session against an explicit TlsSansIoPort implementation.
-  ;; Always starts in TLS-PHASE-CH-SENT with conn-open/k10/k15/time = nil; cannot forge Ready.
-  (def os-net-tls-native-open-with-port ((port TlsSansIoPort) (cfg TlsSansIoConfig)
-                                         (grant-cap-tls i64) (profile i64)
-                                         (bufs TlsBackingBufs) (seed32 str)
-                                         (restore-id-lo i64) (restore-id-hi i64)
-                                         (reseed-epoch i64)) -> (res/Result TlsSansIoState str)
+  ;; Internal open helper shared by PIN-only and opt-in T1-TLS-CA paths.
+  (def- open-with-port-impl ((port TlsSansIoPort) (cfg TlsSansIoConfig)
+                             (grant-cap-tls i64) (profile i64) (allow-t1-ca bool)
+                             (bufs TlsBackingBufs) (seed32 str)
+                             (restore-id-lo i64) (restore-id-hi i64)
+                             (reseed-epoch i64)) -> (res/Result TlsSansIoState str)
     (cond
-      ((not (config-ok-p cfg grant-cap-tls profile)) (res/Err "ERR_ARG"))
+      ((not (config-ok-p cfg grant-cap-tls profile allow-t1-ca)) (res/Err "ERR_ARG"))
       ((not (tls-backing-bufs-ok-p bufs)) (res/Err "ERR_SIZE"))
       ((not (fx= (len seed32) 32)) (res/Err "ERR_STATE"))
       (t
        (let* ((ch-rec ((tlssansioport-init-ch port) cfg seed32))
-              (tx-lim (if (fx> (tlssansioconfig-tx-record-limit cfg) 0)
+              (tx-lim (if (and (fx> (tlssansioconfig-tx-record-limit cfg) 0)
+                               (fx<= (tlssansioconfig-tx-record-limit cfg)
+                                     (tacc/TLS-AEAD-LIMIT-GCM)))
                         (tlssansioconfig-tx-record-limit cfg)
                         (TLS-TX-RECORD-LIMIT-DEFAULT)))
               (tx-sp (tls-span-write (tlsbackingbufs-tx-record bufs) ch-rec (len ch-rec)))
@@ -465,24 +665,95 @@
                    restore-id-lo restore-id-hi reseed-epoch t
                    (TLS-PHASE-CH-SENT) nil nil nil nil (res/None)
                    "" "" nil nil (list ch-chunk) 2
-                   0 tx-lim nil 0 nil nil nil 0 0 ""))))))
+                   0 tx-lim nil 0 nil nil nil 0 0 ""
+                   (res/None) (res/None) 0))))))
+
+  ;; Open a live native TLS 1.3 sans-I/O session backed by an affine TlsSansIoPortV2 provider.
+  ;; Enforces config-ok-p (including allow-t1-ca), backing buffers, 32 B seed, and per-suite AEAD
+  ;; limit on ctx0; always starts in TLS-PHASE-CH-SENT with conn-open = nil.
+  (def os-net-tls-native-open-with-port-v2
+      ((port-v2 TlsSansIoPortV2) (cfg TlsSansIoConfig)
+       (grant-cap-tls i64) (profile i64) (allow-t1-ca bool)
+       (bufs TlsBackingBufs) (seed32 str)
+       (restore-id-lo i64) (restore-id-hi i64) (reseed-epoch i64))
+    -> (res/Result TlsSansIoState str)
+    (cond
+      ((not (config-ok-p cfg grant-cap-tls profile allow-t1-ca)) (res/Err "ERR_ARG"))
+      ((not (tls-backing-bufs-ok-p bufs)) (res/Err "ERR_SIZE"))
+      ((not (fx= (len seed32) 32)) (res/Err "ERR_STATE"))
+      (t
+       (match ((tlssansioportv2-init-ctx port-v2)
+               cfg seed32 (tlsbackingbufs-tx-record bufs) (TLS-TX-RECORD-BUF-SIZE))
+         ((res/Err e) (res/Err e))
+         ((res/Ok ir)
+          (let* ((ctx0 (tlsinitres-ctx ir))
+                 (eff-lim (tls-v2-effective-limit ctx0))
+                 (wlen (tlsinitres-written ir)))
+            (cond
+              ((or (tlscryptoctx-wiped ctx0) (fx<= eff-lim 0) (fx<= wlen 0))
+               (progn (tls-v2-scrub-ctx! port-v2 ctx0) (res/Err "ERR_STATE")))
+              (t
+               (let* ((cfg-lim (tlssansioconfig-tx-record-limit cfg))
+                      (tx-lim (if (and (fx> cfg-lim 0) (fx<= cfg-lim eff-lim)) cfg-lim eff-lim))
+                      (tx-sp (tlsinitres-out-span ir))
+                      (ch-rec (sub (tlsbytespan-data tx-sp) 0 (min2 wlen (len (tlsbytespan-data tx-sp)))))
+                      (bufs1 (make-tlsbackingbufs
+                               (tlsbackingbufs-rx-record bufs) tx-sp
+                               (tlsbackingbufs-handshake bufs) (tlsbackingbufs-scratch bufs)))
+                      (ch-chunk (make-tlstxchunk (TLS-CLS-HS) 1 ch-rec 0)))
+                 (res/Ok (make-tlssansiostate
+                           (inert-v1-port) cfg grant-cap-tls profile bufs1
+                           restore-id-lo restore-id-hi reseed-epoch t
+                           (TLS-PHASE-CH-SENT) nil nil nil nil (res/None)
+                           "" "" nil nil (list ch-chunk) 2
+                           0 tx-lim nil 0 nil nil nil 0 0 ""
+                           (res/Some port-v2) (res/Some ctx0) 0)))))))))))
+
+  ;; Legacy v2-test compatibility ONLY: open a session against v1 TlsSansIoPort.
+  ;; All production/live v3 entrypoints strictly require TlsSansIoPortV2 (open-with-port-v2).
+  (def os-net-tls-native-open-with-port ((port TlsSansIoPort) (cfg TlsSansIoConfig)
+                                         (grant-cap-tls i64) (profile i64)
+                                         (bufs TlsBackingBufs) (seed32 str)
+                                         (restore-id-lo i64) (restore-id-hi i64)
+                                         (reseed-epoch i64)) -> (res/Result TlsSansIoState str)
+    (open-with-port-impl port cfg grant-cap-tls profile nil bufs seed32
+                         restore-id-lo restore-id-hi reseed-epoch))
+
+  ;; Legacy v2-test compatibility ONLY: v1 T1-TLS-CA test helper (permits tls_mode in {1, 2}).
+  ;; All production/live v3 CA entrypoints strictly require TlsSansIoPortV2 (open-with-port-v2).
+  (def os-net-tls-native-open-with-port-ca ((port TlsSansIoPort) (cfg TlsSansIoConfig)
+                                            (grant-cap-tls i64) (profile i64)
+                                            (bufs TlsBackingBufs) (seed32 str)
+                                            (restore-id-lo i64) (restore-id-hi i64)
+                                            (reseed-epoch i64)) -> (res/Result TlsSansIoState str)
+    (open-with-port-impl port cfg grant-cap-tls profile t bufs seed32
+                         restore-id-lo restore-id-hi reseed-epoch))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. TlsSansIoScrub, FeedCiphertext, TakeCiphertext, WritePlaintext, ReadPlaintext, CloseNotify
   ;; ---------------------------------------------------------------------------
 
-  ;; Zero and drop all keys, handshake secrets, queued records, and caller-provided backing buffers.
+  ;; Zero and drop all keys (calling v2 provider scrub-keys! when present), handshake secrets,
+  ;; queued records, and caller-provided backing buffers.
   (def tls-sans-io-scrub ((st TlsSansIoState)) -> TlsSansIoState
-    (state-update
-      st (tls-backing-bufs-scrub (tlssansiostate-bufs st))
-      (tlssansiostate-hs-dep-bound st)
-      (if (fx= (tlssansiostate-phase st) (TLS-PHASE-CLOSED)) (TLS-PHASE-CLOSED) (TLS-PHASE-ABORTED))
-      nil nil nil nil (res/None) "" "" nil (tlssansiostate-peer-eof-seen st)
-      nil (tlssansiostate-next-record-id st)
-      0 nil (tlssansiostate-key-updates-sent st)
-      (tlssansiostate-close-notify-sent st) t (tlssansiostate-invalidated st)
-      (tlssansiostate-hs-bytes-claimed st) (tlssansiostate-app-bytes-written st)
-      (tlssansiostate-last-err st)))
+    (let* ((_sc (match (tlssansiostate-port-v2 st)
+                  ((res/None) nil)
+                  ((res/Some pv2)
+                   (match (tlssansiostate-ctx-v2 st)
+                     ((res/None) nil)
+                     ((res/Some ctx) (progn (tls-v2-scrub-ctx! pv2 ctx) nil))))))
+           (st1 (state-update
+                  st (tls-backing-bufs-scrub (tlssansiostate-bufs st))
+                  (tlssansiostate-hs-dep-bound st)
+                  (if (fx= (tlssansiostate-phase st) (TLS-PHASE-CLOSED))
+                    (TLS-PHASE-CLOSED) (TLS-PHASE-ABORTED))
+                  nil nil nil nil (res/None) "" "" nil (tlssansiostate-peer-eof-seen st)
+                  nil (tlssansiostate-next-record-id st)
+                  0 nil (tlssansiostate-key-updates-sent st)
+                  (tlssansiostate-close-notify-sent st) t (tlssansiostate-invalidated st)
+                  (tlssansiostate-hs-bytes-claimed st) (tlssansiostate-app-bytes-written st)
+                  (tlssansiostate-last-err st))))
+      (state-with-v2 st1 (res/None) (tlssansiostate-tx-record-limit st1) 0)))
 
   ;; Scrub state and return a TlsFeedOutcome carrying both the scrubbed state and err-code.
   (def- feed-abort ((st TlsSansIoState) (consumed i64) (code str)) -> TlsFeedOutcome
@@ -501,96 +772,290 @@
   (def- merge-feed-status ((prev i64) (cur i64)) -> i64
     (if (fx> cur prev) cur prev))
 
-  ;; Process one complete decoded wire record (rec-type, payload) through TlsSansIoPort.
-  (def- process-record ((st TlsSansIoState) (rec-type i64) (payload str)
-                        (fresh-time abi/NetTimeInterval)) -> (res/Result (pair TlsSansIoState i64) str)
+  ;; Process one handshake-phase wire record through TlsSansIoPortV2/on-hs-record.
+  ;; Accepts RFC 8446 outer types 22 (Handshake) and 23 (encrypted handshake ApplicationData).
+  (def- process-record-v2-hs ((st TlsSansIoState) (pv2 TlsSansIoPortV2) (ctx TlsCryptoCtx)
+                              (rec-type i64) (rec-bytes str)
+                              (fresh-time abi/NetTimeInterval))
+    -> (res/Result (pair TlsSansIoState i64) str)
+    (if (not (or (fx= rec-type (REC-HANDSHAKE)) (fx= rec-type (REC-APP))))
+      (res/Err "ERR_NET_PROTO")
+      (let ((bufs (tlssansiostate-bufs st)))
+        (match ((tlssansioportv2-on-hs-record pv2)
+                ctx (tlssansiostate-cfg st) rec-bytes fresh-time
+                (tlsbackingbufs-tx-record bufs) (TLS-TX-RECORD-BUF-SIZE))
+          ((TlsFatal wp sp e)
+           (if (tls-v2-fatal-valid-p wp sp (tlscryptoctx-ctx-id ctx))
+             (res/Err e)
+             (res/Err "ERR_STATE")))
+          ((TlsRetryable ctx-r e)
+           (if (equal e "ERR_NEED_MORE")
+             (res/Ok (cons (state-with-v2 st (res/Some ctx-r)
+                                          (tlssansiostate-tx-record-limit st)
+                                          (tlssansiostate-rx-records-used st))
+                           (TLS-FEED-OK)))
+             (progn (tls-v2-scrub-ctx! pv2 ctx-r) (res/Err e))))
+          ((TlsProgress pr)
+           (let* ((ctx1 (tlsprogressres-ctx pr))
+                  (eff-lim (tls-v2-effective-limit ctx1))
+                  (st-lim (min2 (tlssansiostate-tx-record-limit st) eff-lim)))
+             (cond
+               ((fx<= eff-lim 0)
+                (progn (tls-v2-scrub-ctx! pv2 ctx1) (res/Err "ERR_LIMIT")))
+               ((fx= (tlsprogressres-status pr) (TLS-FEED-HANDSHAKE-DONE))
+                (match (tlsprogressres-peer-facts pr)
+                  ((res/None) (progn (tls-v2-scrub-ctx! pv2 ctx1) (res/Err "ERR_NET_PROTO")))
+                  ((res/Some facts)
+                   (match (os-net-tls-native-verify-facts
+                            (tlssansiostate-cfg st) (tlssansiostate-grant-cap-tls st)
+                            facts fresh-time)
+                     ((res/Err e) (progn (tls-v2-scrub-ctx! pv2 ctx1) (res/Err e)))
+                     ((res/Ok _)
+                      (let* ((rid (tlssansiostate-next-record-id st))
+                             (sp-out (tlsprogressres-out-span pr))
+                             (wlen (min2 (tlsprogressres-written pr) (len (tlsbytespan-data sp-out))))
+                             (fin-rec (sub (tlsbytespan-data sp-out) 0 wlen))
+                             (q1 (if (fx> wlen 0)
+                                   (append (tlssansiostate-tx-queue st)
+                                           (list (make-tlstxchunk (TLS-CLS-HS) rid fin-rec 0)))
+                                   (tlssansiostate-tx-queue st)))
+                             (next-rid (if (fx> wlen 0) (fx+ rid 1) rid))
+                             (hs-sp (tls-span-write (tlsbackingbufs-handshake bufs)
+                                                    rec-bytes (len rec-bytes)))
+                             (bufs1 (make-tlsbackingbufs
+                                      (tlsbackingbufs-rx-record bufs) sp-out
+                                      hs-sp (tlsbackingbufs-scratch bufs)))
+                             (st1 (state-update
+                                    st bufs1 (tlssansiostate-hs-dep-bound st)
+                                    (TLS-PHASE-FINISHED-QUEUED) nil t t t (res/Some facts)
+                                    (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
+                                    nil (tlssansiostate-peer-eof-seen st) q1 next-rid
+                                    (tlscryptoctx-tx-seq ctx1) (tlspeerfacts-update-owed facts)
+                                    (tlssansiostate-key-updates-sent st) nil nil nil
+                                    (tlssansiostate-hs-bytes-claimed st)
+                                    (tlssansiostate-app-bytes-written st) ""))
+                             (st2 (state-with-v2 st1 (res/Some ctx1) st-lim
+                                                 (tlscryptoctx-rx-seq ctx1))))
+                        (res/Ok (cons st2 (TLS-FEED-HANDSHAKE-DONE)))))))))
+               (t
+                (let* ((rid (tlssansiostate-next-record-id st))
+                       (sp-out (tlsprogressres-out-span pr))
+                       (wlen (min2 (tlsprogressres-written pr) (len (tlsbytespan-data sp-out))))
+                       (q1 (if (fx> wlen 0)
+                             (append (tlssansiostate-tx-queue st)
+                                     (list (make-tlstxchunk (TLS-CLS-HS) rid
+                                                            (sub (tlsbytespan-data sp-out) 0 wlen) 0)))
+                             (tlssansiostate-tx-queue st)))
+                       (next-rid (if (fx> wlen 0) (fx+ rid 1) rid))
+                       (st1 (state-update
+                              st bufs (tlssansiostate-hs-dep-bound st)
+                              (tlssansiostate-phase st) nil nil nil nil (res/None)
+                              (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
+                              nil (tlssansiostate-peer-eof-seen st) q1 next-rid
+                              (tlssansiostate-tx-records-used st) (tlssansiostate-update-owed st)
+                              (tlssansiostate-key-updates-sent st) nil nil nil
+                              (tlssansiostate-hs-bytes-claimed st)
+                              (tlssansiostate-app-bytes-written st) ""))
+                       (st2 (state-with-v2 st1 (res/Some ctx1) st-lim
+                                           (tlscryptoctx-rx-seq ctx1))))
+                  (res/Ok (cons st2 (TLS-FEED-OK))))))))))))
+
+  ;; Process one post-handshake wire record through TlsSansIoPortV2/open-app (AEAD-authenticated ONLY).
+  ;; Rejects unauthenticated outer types 21/22/24 fail-closed; derives plaintext, auth-eof,
+  ;; peer KeyUpdate, and FatalAlert strictly from the AEAD-authenticated TlsAppEvent.
+  (def- process-record-v2-app ((st TlsSansIoState) (pv2 TlsSansIoPortV2) (ctx TlsCryptoCtx)
+                               (rec-type i64) (rec-bytes str))
+    -> (res/Result (pair TlsSansIoState i64) str)
+    (if (not (fx= rec-type (REC-APP)))
+      (res/Err "ERR_NET_PROTO")
+      (let ((pt-sp (tls-span-new 88 (TLS-MAX-PLAINTEXT-PAYLOAD))))
+        (match (tls-v2-open-app-checked pv2 ctx rec-bytes pt-sp (TLS-MAX-PLAINTEXT-PAYLOAD))
+          ((TlsFatal wp sp e)
+           (if (tls-v2-fatal-valid-p wp sp (tlscryptoctx-ctx-id ctx))
+             (res/Err e)
+             (res/Err "ERR_STATE")))
+          ((TlsRetryable ctx-r e)
+           (progn (tls-v2-scrub-ctx! pv2 ctx-r) (res/Err e)))
+          ((TlsProgress pr)
+           (let ((ctx1 (tlsprogressres-ctx pr)))
+             (match (tlsprogressres-app-event pr)
+               ((TlsAppPlaintext w)
+                (if (not (tlssansiostate-conn-open st))
+                  (progn (tls-v2-scrub-ctx! pv2 ctx1) (res/Err "ERR_NET_RESET"))
+                  (let* ((raw-pt (tlsbytespan-data (tlsprogressres-out-span pr)))
+                         (n (min2 (if (fx> w 0) w 0) (len raw-pt)))
+                         (pt-chunk (sub raw-pt 0 n))
+                         (st1 (state-update
+                                st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
+                                (tlssansiostate-phase st) (tlssansiostate-conn-open st)
+                                (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
+                                (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
+                                (tlssansiostate-rx-pending-ct st)
+                                (cat (tlssansiostate-rx-plaintext st) pt-chunk)
+                                (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
+                                (tlssansiostate-tx-queue st) (tlssansiostate-next-record-id st)
+                                (tlssansiostate-tx-records-used st) (tlssansiostate-update-owed st)
+                                (tlssansiostate-key-updates-sent st)
+                                (tlssansiostate-close-notify-sent st)
+                                nil nil (tlssansiostate-hs-bytes-claimed st)
+                                (tlssansiostate-app-bytes-written st) ""))
+                         (st2 (state-with-v2 st1 (res/Some ctx1)
+                                             (tlssansiostate-tx-record-limit st1)
+                                             (tlscryptoctx-rx-seq ctx1))))
+                    (res/Ok (cons st2 (TLS-FEED-NEED-RX-DRAIN))))))
+               ((TlsAppAuthCloseNotify)
+                (let* ((st1 (state-update
+                              st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
+                              (tlssansiostate-phase st) (tlssansiostate-conn-open st)
+                              (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
+                              (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
+                              (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
+                              t (tlssansiostate-peer-eof-seen st)
+                              (tlssansiostate-tx-queue st) (tlssansiostate-next-record-id st)
+                              (tlssansiostate-tx-records-used st) (tlssansiostate-update-owed st)
+                              (tlssansiostate-key-updates-sent st)
+                              (tlssansiostate-close-notify-sent st)
+                              nil nil (tlssansiostate-hs-bytes-claimed st)
+                              (tlssansiostate-app-bytes-written st) ""))
+                       (st2 (state-with-v2 st1 (res/Some ctx1)
+                                           (tlssansiostate-tx-record-limit st1)
+                                           (tlscryptoctx-rx-seq ctx1))))
+                  (res/Ok (cons st2 (TLS-FEED-AUTH-EOF)))))
+               ((TlsAppPeerKeyUpdate req)
+                (let* ((st1 (state-update
+                              st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
+                              (tlssansiostate-phase st) (tlssansiostate-conn-open st)
+                              (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
+                              (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
+                              (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
+                              (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
+                              (tlssansiostate-tx-queue st) (tlssansiostate-next-record-id st)
+                              (tlssansiostate-tx-records-used st)
+                              (or (tlssansiostate-update-owed st) req)
+                              (tlssansiostate-key-updates-sent st)
+                              (tlssansiostate-close-notify-sent st)
+                              nil nil (tlssansiostate-hs-bytes-claimed st)
+                              (tlssansiostate-app-bytes-written st) ""))
+                       (st2 (state-with-v2 st1 (res/Some ctx1)
+                                           (tlssansiostate-tx-record-limit st1)
+                                           (tlscryptoctx-rx-seq ctx1))))
+                  (res/Ok (cons st2 (TLS-FEED-OK)))))
+               ((TlsAppFatalAlert _desc)
+                (progn (tls-v2-scrub-ctx! pv2 ctx1) (res/Err "ERR_NET_RESET")))
+               ((TlsAppNone)
+                (res/Ok (cons (state-with-v2 st (res/Some ctx1)
+                                             (tlssansiostate-tx-record-limit st)
+                                             (tlscryptoctx-rx-seq ctx1))
+                              (TLS-FEED-OK)))))))))))
+
+  ;; Dispatch one complete wire record in affine TlsSansIoPortV2 mode.
+  ;; Ignores RFC 8446 middlebox ChangeCipherSpec (type 20) and routes strictly by phase.
+  (def- process-record-v2 ((st TlsSansIoState) (pv2 TlsSansIoPortV2) (rec-type i64)
+                           (rec-bytes str) (fresh-time abi/NetTimeInterval))
+    -> (res/Result (pair TlsSansIoState i64) str)
     (cond
-      ;; RFC 8446 Section 6.1: ignore any data/records arriving after authenticated close_notify.
-      ((tlssansiostate-auth-eof st)
-       (res/Ok (cons st (TLS-FEED-AUTH-EOF))))
-      ((fx= rec-type (REC-HANDSHAKE))
-       (if (not (fx= (tlssansiostate-phase st) (TLS-PHASE-CH-SENT)))
-         (res/Err "ERR_NET_PROTO")
-         (match ((tlssansioport-on-hs-record (tlssansiostate-port st))
-                 (tlssansiostate-cfg st) payload)
-           ((res/Err e) (res/Err e))
-           ((res/Ok pr)
-            (let ((facts (car pr)) (fin-rec (cdr pr)))
-              (match (os-net-tls-native-verify-facts
-                       (tlssansiostate-cfg st) (tlssansiostate-grant-cap-tls st) facts fresh-time)
-                ((res/Err e) (res/Err e))
-                ((res/Ok _)
-                 (let* ((rid (tlssansiostate-next-record-id st))
-                        (fin-chunk (make-tlstxchunk (TLS-CLS-HS) rid fin-rec 0))
-                        (q1 (append (tlssansiostate-tx-queue st) (list fin-chunk)))
-                        (bufs (tlssansiostate-bufs st))
-                        (hs-sp (tls-span-write (tlsbackingbufs-handshake bufs) payload (len payload)))
-                        (bufs1 (make-tlsbackingbufs
-                                 (tlsbackingbufs-rx-record bufs) (tlsbackingbufs-tx-record bufs)
-                                 hs-sp (tlsbackingbufs-scratch bufs)))
-                        (st1 (state-update
-                               st bufs1 (tlssansiostate-hs-dep-bound st)
-                               (TLS-PHASE-FINISHED-QUEUED) nil t t t (res/Some facts)
-                               (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
-                               nil (tlssansiostate-peer-eof-seen st) q1 (fx+ rid 1)
-                               (tlssansiostate-tx-records-used st) (tlspeerfacts-update-owed facts)
-                               (tlssansiostate-key-updates-sent st) nil nil nil
-                               (tlssansiostate-hs-bytes-claimed st)
-                               (tlssansiostate-app-bytes-written st) "")))
-                   (res/Ok (cons st1 (TLS-FEED-HANDSHAKE-DONE)))))))))))
-      ((fx= rec-type (REC-APP))
-       (if (not (tlssansiostate-conn-open st))
-         (res/Err "ERR_NET_PROTO")
-         (let ((st1 (state-update
-                      st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
-                      (tlssansiostate-phase st) t
-                      (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
-                      (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
-                      (tlssansiostate-rx-pending-ct st)
-                      (cat (tlssansiostate-rx-plaintext st) payload)
-                      nil (tlssansiostate-peer-eof-seen st)
-                      (tlssansiostate-tx-queue st) (tlssansiostate-next-record-id st)
-                      (tlssansiostate-tx-records-used st) (tlssansiostate-update-owed st)
-                      (tlssansiostate-key-updates-sent st) (tlssansiostate-close-notify-sent st)
-                      nil nil (tlssansiostate-hs-bytes-claimed st)
-                      (tlssansiostate-app-bytes-written st) "")))
-           (res/Ok (cons st1 (TLS-FEED-NEED-RX-DRAIN))))))
-      ((fx= rec-type (REC-ALERT))
-       ;; Any alert (including close_notify) before Ready aborts fail-closed ERR_NET_RESET.
+      ((tlssansiostate-auth-eof st) (res/Ok (cons st (TLS-FEED-AUTH-EOF))))
+      ((fx= rec-type (REC-CCS)) (res/Ok (cons st (TLS-FEED-OK))))
+      (t
+       (match (tlssansiostate-ctx-v2 st)
+         ((res/None) (res/Err "ERR_STATE"))
+         ((res/Some ctx)
+          (cond
+            ((fx= (tlssansiostate-phase st) (TLS-PHASE-CH-SENT))
+             (process-record-v2-hs st pv2 ctx rec-type rec-bytes fresh-time))
+            ((or (tlssansiostate-conn-open st)
+                 (fx= (tlssansiostate-phase st) (TLS-PHASE-CLOSING)))
+             (process-record-v2-app st pv2 ctx rec-type rec-bytes))
+            (t (res/Err "ERR_NET_RESET"))))))))
+
+  ;; Process one complete decoded wire record (rec-type, rec-bytes, payload).
+  ;; Live v2 sessions ALWAYS route through process-record-v2 (AEAD-authenticated TlsAppEvent);
+  ;; legacy v1 stub sessions use TlsSansIoPort with RX sequence limit + CLOSING close_notify.
+  (def- process-record ((st TlsSansIoState) (rec-type i64) (rec-bytes str) (payload str)
+                        (fresh-time abi/NetTimeInterval)) -> (res/Result (pair TlsSansIoState i64) str)
+    (match (tlssansiostate-port-v2 st)
+      ((res/Some pv2) (process-record-v2 st pv2 rec-type rec-bytes fresh-time))
+      ((res/None)
        (cond
-         ((not (tlssansiostate-conn-open st)) (res/Err "ERR_NET_RESET"))
-         ((and (fx= (len payload) 2) (fx= (byte payload 0) 1) (fx= (byte payload 1) 0))
-          (let ((st1 (state-update
-                       st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
-                       (tlssansiostate-phase st) t
-                       (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
-                       (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
-                       (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
-                       t (tlssansiostate-peer-eof-seen st)
-                       (tlssansiostate-tx-queue st) (tlssansiostate-next-record-id st)
-                       (tlssansiostate-tx-records-used st) (tlssansiostate-update-owed st)
-                       (tlssansiostate-key-updates-sent st) (tlssansiostate-close-notify-sent st)
-                       nil nil (tlssansiostate-hs-bytes-claimed st)
-                       (tlssansiostate-app-bytes-written st) "")))
-            (res/Ok (cons st1 (TLS-FEED-AUTH-EOF)))))
-         (t (res/Err "ERR_NET_RESET"))))
-      ((fx= rec-type (REC-KEY-UPDATE))
-       (if (not (tlssansiostate-conn-open st))
-         (res/Err "ERR_NET_PROTO")
-         (let ((st1 (state-update
-                      st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
-                      (tlssansiostate-phase st) t
-                      (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
-                      (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
-                      (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
-                      nil (tlssansiostate-peer-eof-seen st)
-                      (tlssansiostate-tx-queue st) (tlssansiostate-next-record-id st)
-                      (tlssansiostate-tx-records-used st) t
-                      (tlssansiostate-key-updates-sent st) (tlssansiostate-close-notify-sent st)
-                      nil nil (tlssansiostate-hs-bytes-claimed st)
-                      (tlssansiostate-app-bytes-written st) "")))
-           (res/Ok (cons st1 (TLS-FEED-OK))))))
-      (t (res/Err "ERR_NET_PROTO"))))
+         ;; RFC 8446 Section 6.1: ignore any data/records arriving after authenticated close_notify.
+         ((tlssansiostate-auth-eof st)
+          (res/Ok (cons st (TLS-FEED-AUTH-EOF))))
+         ((fx= rec-type (REC-CCS))
+          (res/Ok (cons st (TLS-FEED-OK))))
+         ((fx= rec-type (REC-HANDSHAKE))
+          (if (not (fx= (tlssansiostate-phase st) (TLS-PHASE-CH-SENT)))
+            (res/Err "ERR_NET_PROTO")
+            (match ((tlssansioport-on-hs-record (tlssansiostate-port st))
+                    (tlssansiostate-cfg st) payload)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pr)
+               (let ((facts (car pr)) (fin-rec (cdr pr)))
+                 (match (os-net-tls-native-verify-facts
+                          (tlssansiostate-cfg st) (tlssansiostate-grant-cap-tls st) facts fresh-time)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok _)
+                    (let* ((rid (tlssansiostate-next-record-id st))
+                           (fin-chunk (make-tlstxchunk (TLS-CLS-HS) rid fin-rec 0))
+                           (q1 (append (tlssansiostate-tx-queue st) (list fin-chunk)))
+                           (bufs (tlssansiostate-bufs st))
+                           (hs-sp (tls-span-write (tlsbackingbufs-handshake bufs) payload (len payload)))
+                           (bufs1 (make-tlsbackingbufs
+                                    (tlsbackingbufs-rx-record bufs) (tlsbackingbufs-tx-record bufs)
+                                    hs-sp (tlsbackingbufs-scratch bufs)))
+                           (st1 (state-update
+                                  st bufs1 (tlssansiostate-hs-dep-bound st)
+                                  (TLS-PHASE-FINISHED-QUEUED) nil t t t (res/Some facts)
+                                  (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
+                                  nil (tlssansiostate-peer-eof-seen st) q1 (fx+ rid 1)
+                                  (tlssansiostate-tx-records-used st) (tlspeerfacts-update-owed facts)
+                                  (tlssansiostate-key-updates-sent st) nil nil nil
+                                  (tlssansiostate-hs-bytes-claimed st)
+                                  (tlssansiostate-app-bytes-written st) "")))
+                      (res/Ok (cons st1 (TLS-FEED-HANDSHAKE-DONE)))))))))))
+         ((fx= rec-type (REC-APP))
+          (let ((rx-u (tlssansiostate-rx-records-used st)))
+            (cond
+              ((not (tlssansiostate-conn-open st)) (res/Err "ERR_NET_PROTO"))
+              ((not (tacc/os-net-tls-seq-ok rx-u (tacc/TLS-AEAD-LIMIT-GCM))) (res/Err "ERR_LIMIT"))
+              (t
+               (let* ((st1 (state-update
+                             st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
+                             (tlssansiostate-phase st) t
+                             (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
+                             (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
+                             (tlssansiostate-rx-pending-ct st)
+                             (cat (tlssansiostate-rx-plaintext st) payload)
+                             nil (tlssansiostate-peer-eof-seen st)
+                             (tlssansiostate-tx-queue st) (tlssansiostate-next-record-id st)
+                             (tlssansiostate-tx-records-used st) (tlssansiostate-update-owed st)
+                             (tlssansiostate-key-updates-sent st) (tlssansiostate-close-notify-sent st)
+                             nil nil (tlssansiostate-hs-bytes-claimed st)
+                             (tlssansiostate-app-bytes-written st) ""))
+                      (st2 (state-with-v2 st1 (res/None) (tlssansiostate-tx-record-limit st1)
+                                          (fx+ rx-u 1))))
+                 (res/Ok (cons st2 (TLS-FEED-NEED-RX-DRAIN))))))))
+         ((fx= rec-type (REC-ALERT))
+          ;; Allow peer close_notify in APP-READY (conn-open) OR TLS-PHASE-CLOSING (4).
+          (cond
+            ((not (or (tlssansiostate-conn-open st)
+                      (fx= (tlssansiostate-phase st) (TLS-PHASE-CLOSING))))
+             (res/Err "ERR_NET_RESET"))
+            ((and (fx= (len payload) 2) (fx= (byte payload 0) 1) (fx= (byte payload 1) 0))
+             (let ((st1 (state-update
+                          st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
+                          (tlssansiostate-phase st) (tlssansiostate-conn-open st)
+                          (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
+                          (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
+                          (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
+                          t (tlssansiostate-peer-eof-seen st)
+                          (tlssansiostate-tx-queue st) (tlssansiostate-next-record-id st)
+                          (tlssansiostate-tx-records-used st) (tlssansiostate-update-owed st)
+                          (tlssansiostate-key-updates-sent st) (tlssansiostate-close-notify-sent st)
+                          nil nil (tlssansiostate-hs-bytes-claimed st)
+                          (tlssansiostate-app-bytes-written st) "")))
+               (res/Ok (cons st1 (TLS-FEED-AUTH-EOF)))))
+            (t (res/Err "ERR_NET_RESET"))))
+         (t (res/Err "ERR_NET_PROTO"))))))
 
   ;; Drain all complete 5-byte-framed TLS records currently buffered in rx-pending-ct.
   (def- drain-rx-records ((st TlsSansIoState) (buf str) (fresh-time abi/NetTimeInterval)
@@ -660,7 +1125,7 @@
                            (tlssansiostate-key-updates-sent st) (tlssansiostate-close-notify-sent st)
                            nil nil (tlssansiostate-hs-bytes-claimed st)
                            (tlssansiostate-app-bytes-written st) "")))
-               (match (process-record st0 rtype payload fresh-time)
+               (match (process-record st0 rtype rec-bytes payload fresh-time)
                  ((res/Err e) (res/Err e))
                  ((res/Ok pr)
                   (drain-rx-records (car pr) rest fresh-time
@@ -710,13 +1175,20 @@
                    (make-tlsfeedoutcome
                      st-p take (TLS-FEED-NEED-RX-DRAIN) (tlssansiostate-peer-facts st-p) "")))
                 (eof-seen
-                 (cond
-                   ((fx> (len rem-ct) 0) (feed-abort st1 take "ERR_NET_RESET"))
-                   ((not (tlssansiostate-conn-open st1)) (feed-abort st1 take "ERR_NET_RESET"))
-                   ((not (tlssansiostate-auth-eof st1)) (feed-abort st1 take "ERR_NET_RESET"))
-                   (t (make-tlsfeedoutcome
-                        st1 take (TLS-FEED-AUTH-EOF)
-                        (tlssansiostate-peer-facts st1) ""))))
+                 (let ((cls (tacc/os-net-tls-close-classify
+                              (tlssansiostate-phase st1)
+                              (b01 (tlssansiostate-auth-eof st1))
+                              1 (len rem-ct))))
+                   (if (and (fx= cls (tacc/TLS-CLOSE-AUTH-EOF))
+                            (tacc/os-net-tls-close-ok
+                              (tlssansiostate-phase st1)
+                              (b01 (tlssansiostate-auth-eof st1)) 1)
+                            (or (tlssansiostate-conn-open st1)
+                                (fx= (tlssansiostate-phase st1) (TLS-PHASE-CLOSING))))
+                     (make-tlsfeedoutcome
+                       st1 take (TLS-FEED-AUTH-EOF)
+                       (tlssansiostate-peer-facts st1) "")
+                     (feed-abort st1 take "ERR_NET_RESET"))))
                 (t
                  (let ((final-st (cond
                                    ((not (fx= status1 (TLS-FEED-OK))) status1)
@@ -736,114 +1208,206 @@
               (null q) (fx<= out-cap 0) (fx<= (tlsbytespan-cap out-span) 0))
         (make-tlstakeoutcome st (tls-span-write out-span "" 0) (TLS-TAKE-OK) 0 0 0)
         (let* ((hd (car q))
-               (rec-bytes (tlstxchunk-bytes hd))
-               (off (tlstxchunk-offset hd))
-               (rem (fx- (len rec-bytes) off))
-               (n (min2 rem (min2 out-cap (tlsbytespan-cap out-span))))
-               (chunk-str (sub rec-bytes off (fx+ off n)))
-               (out1 (tls-span-write out-span chunk-str n))
-               (new-off (fx+ off n))
-               (q1 (if (fx>= new-off (len rec-bytes))
-                     (cdr q)
-                     (cons (make-tlstxchunk (tlstxchunk-record-class hd)
-                                            (tlstxchunk-record-id hd)
-                                            rec-bytes new-off)
-                           (cdr q))))
-               (more (if (null q1) (TLS-TAKE-OK) (TLS-TAKE-MORE-PENDING)))
-               (bufs (tlssansiostate-bufs st))
-               (tx-sp (tls-span-write (tlsbackingbufs-tx-record bufs) rec-bytes (len rec-bytes)))
-               (bufs1 (make-tlsbackingbufs
-                        (tlsbackingbufs-rx-record bufs) tx-sp
-                        (tlsbackingbufs-handshake bufs) (tlsbackingbufs-scratch bufs)))
-               (st1 (state-update
-                      st bufs1 (tlssansiostate-hs-dep-bound st)
-                      (tlssansiostate-phase st) (tlssansiostate-conn-open st)
-                      (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
-                      (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
-                      (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
-                      (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
-                      q1 (tlssansiostate-next-record-id st)
-                      (tlssansiostate-tx-records-used st) (tlssansiostate-update-owed st)
-                      (tlssansiostate-key-updates-sent st) (tlssansiostate-close-notify-sent st)
-                      nil nil (tlssansiostate-hs-bytes-claimed st)
-                      (tlssansiostate-app-bytes-written st) "")))
-          (make-tlstakeoutcome
-            st1 out1 more (tlstxchunk-record-class hd) (tlstxchunk-record-id hd) n)))))
+               (rcls (tlstxchunk-record-class hd))
+               (drain-ok (tacc/os-net-tls-tx-drain-ok rcls (b01 (tlssansiostate-conn-open st)))))
+          (if (not drain-ok)
+            (make-tlstakeoutcome st (tls-span-write out-span "" 0) (TLS-TAKE-OK) 0 0 0)
+            (let* ((rec-bytes (tlstxchunk-bytes hd))
+                   (off (tlstxchunk-offset hd))
+                   (rem (fx- (len rec-bytes) off))
+                   (n (min2 rem (min2 out-cap (tlsbytespan-cap out-span))))
+                   (chunk-str (sub rec-bytes off (fx+ off n)))
+                   (out1 (tls-span-write out-span chunk-str n))
+                   (new-off (fx+ off n))
+                   (q1 (if (fx>= new-off (len rec-bytes))
+                         (cdr q)
+                         (cons (make-tlstxchunk rcls (tlstxchunk-record-id hd)
+                                                rec-bytes new-off)
+                               (cdr q))))
+                   (more (if (null q1) (TLS-TAKE-OK) (TLS-TAKE-MORE-PENDING)))
+                   (bufs (tlssansiostate-bufs st))
+                   (tx-sp (tls-span-write (tlsbackingbufs-tx-record bufs) rec-bytes (len rec-bytes)))
+                   (bufs1 (make-tlsbackingbufs
+                            (tlsbackingbufs-rx-record bufs) tx-sp
+                            (tlsbackingbufs-handshake bufs) (tlsbackingbufs-scratch bufs)))
+                   (st1 (state-update
+                          st bufs1 (tlssansiostate-hs-dep-bound st)
+                          (tlssansiostate-phase st) (tlssansiostate-conn-open st)
+                          (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
+                          (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
+                          (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
+                          (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
+                          q1 (tlssansiostate-next-record-id st)
+                          (tlssansiostate-tx-records-used st) (tlssansiostate-update-owed st)
+                          (tlssansiostate-key-updates-sent st) (tlssansiostate-close-notify-sent st)
+                          nil nil (tlssansiostate-hs-bytes-claimed st)
+                          (tlssansiostate-app-bytes-written st) "")))
+              (make-tlstakeoutcome
+                st1 out1 more rcls (tlstxchunk-record-id hd) n)))))))
+
+  ;; Seal plaintext (and proactive KeyUpdate when update-owed or tx-seq >= eff-lim - 1) in v2 mode.
+  (def- write-plaintext-v2 ((st TlsSansIoState) (pv2 TlsSansIoPortV2) (pt str) (take i64)
+                            (tx-uncommitted i64)) -> (res/Result TlsWriteOutcome str)
+    (match (tlssansiostate-ctx-v2 st)
+      ((res/None) (res/Err "ERR_STATE"))
+      ((res/Some ctx)
+       (let* ((eff-lim (min2 (tlssansiostate-tx-record-limit st) (tls-v2-effective-limit ctx)))
+              (seq0 (tlscryptoctx-tx-seq ctx)))
+         (if (or (fx<= eff-lim 0) (not (tacc/os-net-tls-seq-ok seq0 eff-lim)))
+           (progn (tls-v2-scrub-ctx! pv2 ctx) (res/Err "ERR_LIMIT"))
+           (let* ((upd-owed (tlssansiostate-update-owed st))
+                  (need-ku (or upd-owed (fx>= seq0 (fx- eff-lim 1))))
+                  (rid0 (tlssansiostate-next-record-id st))
+                  (ku-r (if need-ku
+                          (match (tls-v2-seal-tx-checked
+                                   pv2 ctx "" upd-owed tx-uncommitted t
+                                   (tls-span-new 85 (TLS-SESSION-CTL-MAX-BYTES))
+                                   (TLS-SESSION-CTL-MAX-BYTES))
+                            ((TlsFatal _ _ e) (res/Err e))
+                            ((TlsRetryable ctx-r e)
+                             (progn (tls-v2-scrub-ctx! pv2 ctx-r) (res/Err e)))
+                            ((TlsProgress ku-pr)
+                             (let* ((sp-ku (tlsprogressres-out-span ku-pr))
+                                    (w-ku (min2 (tlsprogressres-written ku-pr)
+                                                (len (tlsbytespan-data sp-ku)))))
+                               (res/Ok (cons (tlsprogressres-ctx ku-pr)
+                                             (sub (tlsbytespan-data sp-ku) 0 w-ku))))))
+                          (res/Ok (cons ctx "")))))
+             (match ku-r
+               ((res/Err e) (res/Err e))
+               ((res/Ok ku-pr)
+                (let* ((ctx1 (car ku-pr))
+                       (ku-rec (cdr ku-pr))
+                       (rid1 (if need-ku (fx+ rid0 1) rid0)))
+                  (match (tls-v2-seal-tx-checked
+                           pv2 ctx1 pt nil 0 nil
+                           (tls-span-new 86 (TLS-TX-RECORD-BUF-SIZE))
+                           (TLS-TX-RECORD-BUF-SIZE))
+                    ((TlsFatal _ _ e) (res/Err e))
+                    ((TlsRetryable ctx-r e)
+                     (progn (tls-v2-scrub-ctx! pv2 ctx-r) (res/Err e)))
+                    ((TlsProgress app-pr)
+                     (let* ((ctx2 (tlsprogressres-ctx app-pr))
+                            (sp-app (tlsprogressres-out-span app-pr))
+                            (w-app (min2 (tlsprogressres-written app-pr)
+                                         (len (tlsbytespan-data sp-app))))
+                            (app-rec (sub (tlsbytespan-data sp-app) 0 w-app))
+                            (app-chunk (make-tlstxchunk (TLS-CLS-APP) rid1 app-rec 0))
+                            (q1 (if need-ku
+                                  (list (make-tlstxchunk (TLS-CLS-SESSION-CTL) rid0 ku-rec 0)
+                                        app-chunk)
+                                  (list app-chunk)))
+                            (ku-cnt1 (if need-ku (fx+ (tlssansiostate-key-updates-sent st) 1)
+                                                 (tlssansiostate-key-updates-sent st)))
+                            (st1 (state-update
+                                   st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
+                                   (tlssansiostate-phase st) t
+                                   (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
+                                   (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
+                                   (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
+                                   (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
+                                   q1 (fx+ rid1 1) (tlscryptoctx-tx-seq ctx2) nil ku-cnt1
+                                   (tlssansiostate-close-notify-sent st) nil nil
+                                   (tlssansiostate-hs-bytes-claimed st)
+                                   (fx+ (tlssansiostate-app-bytes-written st) take) ""))
+                            (st2 (state-with-v2 st1 (res/Some ctx2)
+                                                (tlssansiostate-tx-record-limit st1)
+                                                (tlscryptoctx-rx-seq ctx2))))
+                       (res/Ok (make-tlswriteoutcome st2 take (TLS-WRITE-OK)))))))))))))))
 
   ;; Seal application plaintext (capped at RFC 8446 2^14 = 16,384 B) into a CLS-APP record;
-  ;; automatically emits a separate CLS-SESSION-CTL KeyUpdate record before sealing when
-  ;; update_owed or tx_record_limit is hit.
+  ;; proactively emits a separate CLS-SESSION-CTL KeyUpdate record when update_owed or
+  ;; tx-records-used >= eff-limit - 1 (failing closed ERR_LIMIT if >= eff-limit).
   (def tls-sans-io-write-plaintext ((st TlsSansIoState) (in-buf str) (in-len i64))
     -> (res/Result TlsWriteOutcome str)
-    (cond
-      ((or (tlssansiostate-scrubbed st) (tlssansiostate-invalidated st)
-           (not (tlssansiostate-conn-open st))
-           (not (tlssansiostate-k10-verified st))
-           (not (tlssansiostate-k15-verified st)))
-       (res/Err "ERR_STATE"))
-      ((or (fx< in-len 0) (fx> in-len (len in-buf)))
-       (res/Err "ERR_ARG"))
-      ((fx= in-len 0)
-       (res/Ok (make-tlswriteoutcome st 0 (TLS-WRITE-OK))))
-      ((not (null (tlssansiostate-tx-queue st)))
-       (res/Ok (make-tlswriteoutcome st 0 (TLS-WRITE-BACKPRESSURED))))
-      (t
-       (let* ((take (min2 in-len (TLS-MAX-PLAINTEXT-PAYLOAD)))
-              (pt (sub in-buf 0 take))
-              (port (tlssansiostate-port st))
-              (need-ku (or (tlssansiostate-update-owed st)
-                           (fx>= (tlssansiostate-tx-records-used st)
-                                 (tlssansiostate-tx-record-limit st))))
-              (rid0 (tlssansiostate-next-record-id st))
-              (ku-rec (if need-ku ((tlssansioport-seal-key-update port)) ""))
-              (rid1 (if need-ku (fx+ rid0 1) rid0))
-              (app-rec ((tlssansioport-seal-app port) pt))
-              (app-chunk (make-tlstxchunk (TLS-CLS-APP) rid1 app-rec 0))
-              (q1 (if need-ku
-                    (list (make-tlstxchunk (TLS-CLS-SESSION-CTL) rid0 ku-rec 0) app-chunk)
-                    (list app-chunk)))
-              (used1 (if need-ku 1 (fx+ (tlssansiostate-tx-records-used st) 1)))
-              (ku-cnt1 (if need-ku (fx+ (tlssansiostate-key-updates-sent st) 1)
-                                   (tlssansiostate-key-updates-sent st)))
-              (st1 (state-update
-                     st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
-                     (tlssansiostate-phase st) t
-                     (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
-                     (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
-                     (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
-                     (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
-                     q1 (fx+ rid1 1) used1 nil ku-cnt1
-                     (tlssansiostate-close-notify-sent st) nil nil
-                     (tlssansiostate-hs-bytes-claimed st)
-                     (fx+ (tlssansiostate-app-bytes-written st) take) "")))
-         (res/Ok (make-tlswriteoutcome st1 take (TLS-WRITE-OK)))))))
+    (let* ((sess-ok (b01 (and (tlssansiostate-conn-open st)
+                              (tlssansiostate-k10-verified st)
+                              (tlssansiostate-k15-verified st))))
+           (live-ok (b01 (not (tlssansiostate-invalidated st))))
+           (tx-allowed (tacc/os-net-tls-app-tx-ok
+                         (tlssansiostate-phase st) sess-ok 1 live-ok
+                         (b01 (tlssansiostate-scrubbed st))))
+           (tx-uncom (tx-queue-uncommitted-bytes (tlssansiostate-tx-queue st))))
+      (cond
+        ((not tx-allowed) (res/Err "ERR_STATE"))
+        ((or (fx< in-len 0) (fx> in-len (len in-buf))) (res/Err "ERR_ARG"))
+        ((fx= in-len 0) (res/Ok (make-tlswriteoutcome st 0 (TLS-WRITE-OK))))
+        ((or (not (null (tlssansiostate-tx-queue st))) (fx> tx-uncom 0))
+         (res/Ok (make-tlswriteoutcome st 0 (TLS-WRITE-BACKPRESSURED))))
+        (t
+         (let* ((take (min2 in-len (TLS-MAX-PLAINTEXT-PAYLOAD)))
+                (pt (sub in-buf 0 take)))
+           (match (tlssansiostate-port-v2 st)
+             ((res/Some pv2) (write-plaintext-v2 st pv2 pt take tx-uncom))
+             ((res/None)
+              (let* ((port (tlssansiostate-port st))
+                     (eff-lim (min2 (tlssansiostate-tx-record-limit st)
+                                    (tacc/TLS-AEAD-LIMIT-GCM)))
+                     (used0 (tlssansiostate-tx-records-used st)))
+                (if (not (tacc/os-net-tls-seq-ok used0 eff-lim))
+                  (res/Err "ERR_LIMIT")
+                  (let* ((need-ku (or (tlssansiostate-update-owed st)
+                                      (fx>= used0 (fx- eff-lim 1))))
+                         (ku-ord-ok (tacc/os-net-tls-ku-order-ok
+                                      (b01 (tlssansiostate-update-owed st))
+                                      tx-uncom (b01 need-ku))))
+                    (if (not ku-ord-ok)
+                      (res/Err "ERR_STATE")
+                      (let* ((rid0 (tlssansiostate-next-record-id st))
+                             (ku-rec (if need-ku ((tlssansioport-seal-key-update port)) ""))
+                             (rid1 (if need-ku (fx+ rid0 1) rid0))
+                             (app-rec ((tlssansioport-seal-app port) pt))
+                             (app-chunk (make-tlstxchunk (TLS-CLS-APP) rid1 app-rec 0))
+                             (q1 (if need-ku
+                                   (list (make-tlstxchunk (TLS-CLS-SESSION-CTL) rid0 ku-rec 0)
+                                         app-chunk)
+                                   (list app-chunk)))
+                             (used1 (if need-ku 1 (fx+ used0 1)))
+                             (ku-cnt1 (if need-ku (fx+ (tlssansiostate-key-updates-sent st) 1)
+                                                  (tlssansiostate-key-updates-sent st)))
+                             (st1 (state-update
+                                    st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
+                                    (tlssansiostate-phase st) t
+                                    (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
+                                    (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
+                                    (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
+                                    (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
+                                    q1 (fx+ rid1 1) used1 nil ku-cnt1
+                                    (tlssansiostate-close-notify-sent st) nil nil
+                                    (tlssansiostate-hs-bytes-claimed st)
+                                    (fx+ (tlssansiostate-app-bytes-written st) take) "")))
+                        (res/Ok (make-tlswriteoutcome st1 take (TLS-WRITE-OK)))))))))))))))
 
   ;; Drain authenticated decrypted plaintext into caller-owned broker-private out-span.
   ;; Clean auth-eof is signaled ONLY when conn_open == true, auth_eof == true, and rx-plaintext is empty.
   (def tls-sans-io-read-plaintext ((st TlsSansIoState) (out-span TlsByteSpan) (out-cap i64))
     -> TlsReadOutcome
-    (if (or (tlssansiostate-scrubbed st) (tlssansiostate-invalidated st)
-            (not (tlssansiostate-conn-open st)))
-      (make-tlsreadoutcome st (tls-span-write out-span "" 0) 0 nil)
-      (let* ((pt (tlssansiostate-rx-plaintext st))
-             (plen (len pt))
-             (n (min2 plen (min2 (if (fx> out-cap 0) out-cap 0) (tlsbytespan-cap out-span))))
-             (out1 (tls-span-write out-span (sub pt 0 n) n))
-             (rem (sub pt n plen))
-             (eof-now (and (tlssansiostate-auth-eof st) (fx= (len rem) 0)))
-             (st1 (state-update
-                    st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
-                    (tlssansiostate-phase st) t
-                    (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
-                    (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
-                    (tlssansiostate-rx-pending-ct st) rem
-                    (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
-                    (tlssansiostate-tx-queue st) (tlssansiostate-next-record-id st)
-                    (tlssansiostate-tx-records-used st) (tlssansiostate-update-owed st)
-                    (tlssansiostate-key-updates-sent st) (tlssansiostate-close-notify-sent st)
-                    nil nil (tlssansiostate-hs-bytes-claimed st)
-                    (tlssansiostate-app-bytes-written st) "")))
-        (make-tlsreadoutcome st1 out1 n eof-now))))
+    (let ((rx-allowed (tacc/os-net-tls-app-rx-ok
+                        (tlssansiostate-phase st)
+                        (b01 (tlssansiostate-conn-open st)) 1
+                        (b01 (not (tlssansiostate-invalidated st)))
+                        (b01 (tlssansiostate-scrubbed st)))))
+      (if (not rx-allowed)
+        (make-tlsreadoutcome st (tls-span-write out-span "" 0) 0 nil)
+        (let* ((pt (tlssansiostate-rx-plaintext st))
+               (plen (len pt))
+               (n (min2 plen (min2 (if (fx> out-cap 0) out-cap 0) (tlsbytespan-cap out-span))))
+               (out1 (tls-span-write out-span (sub pt 0 n) n))
+               (rem (sub pt n plen))
+               (eof-now (and (tlssansiostate-auth-eof st) (fx= (len rem) 0)))
+               (st1 (state-update
+                      st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
+                      (tlssansiostate-phase st) t
+                      (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
+                      (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
+                      (tlssansiostate-rx-pending-ct st) rem
+                      (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
+                      (tlssansiostate-tx-queue st) (tlssansiostate-next-record-id st)
+                      (tlssansiostate-tx-records-used st) (tlssansiostate-update-owed st)
+                      (tlssansiostate-key-updates-sent st) (tlssansiostate-close-notify-sent st)
+                      nil nil (tlssansiostate-hs-bytes-claimed st)
+                      (tlssansiostate-app-bytes-written st) "")))
+          (make-tlsreadoutcome st1 out1 n eof-now)))))
 
   ;; Seal a terminal close_notify alert into caller-owned out-span (authorized local net-close ONLY).
   ;; Never drops a non-empty tx-queue (returns ERR_AGAIN); refuses pre-Ready (returns ERR_STATE).
@@ -856,25 +1420,59 @@
       ((not (null (tlssansiostate-tx-queue st)))
        (make-tlsclosenotifyoutcome st (tls-span-write out-span "" 0) 0 "ERR_AGAIN"))
       (t
-       (let* ((rec ((tlssansioport-seal-close-notify (tlssansiostate-port st))))
-              (rlen (len rec))
-              (cap (min2 out-cap (tlsbytespan-cap out-span))))
-         (if (fx< cap rlen)
-           (make-tlsclosenotifyoutcome st (tls-span-write out-span "" 0) 0 "ERR_SIZE")
-           (let* ((out1 (tls-span-write out-span rec rlen))
-                  (st1 (state-update
-                         st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
-                         (TLS-PHASE-CLOSING) nil
-                         (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
-                         (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
-                         (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
-                         (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
-                         nil (tlssansiostate-next-record-id st)
-                         (tlssansiostate-tx-records-used st) nil
-                         (tlssansiostate-key-updates-sent st) t nil nil
-                         (tlssansiostate-hs-bytes-claimed st)
-                         (tlssansiostate-app-bytes-written st) "")))
-             (make-tlsclosenotifyoutcome st1 out1 rlen "")))))))
+       (match (tlssansiostate-port-v2 st)
+         ((res/Some pv2)
+          (match (tlssansiostate-ctx-v2 st)
+            ((res/None)
+             (make-tlsclosenotifyoutcome st (tls-span-write out-span "" 0) 0 "ERR_STATE"))
+            ((res/Some ctx)
+             (let ((cap (min2 out-cap (tlsbytespan-cap out-span))))
+               (match ((tlssansioportv2-seal-close-notify pv2) ctx out-span cap)
+                 ((TlsFatal _ sp-f e)
+                  (make-tlsclosenotifyoutcome (tls-sans-io-scrub st) sp-f 0 e))
+                 ((TlsRetryable ctx-r e)
+                  (make-tlsclosenotifyoutcome
+                    (state-with-v2 st (res/Some ctx-r) (tlssansiostate-tx-record-limit st)
+                                   (tlssansiostate-rx-records-used st))
+                    (tls-span-write out-span "" 0) 0 e))
+                 ((TlsProgress cn-pr)
+                  (let* ((st1 (state-update
+                                st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
+                                (TLS-PHASE-CLOSING) nil
+                                (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
+                                (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
+                                (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
+                                (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
+                                nil (tlssansiostate-next-record-id st)
+                                (tlssansiostate-tx-records-used st) nil
+                                (tlssansiostate-key-updates-sent st) t nil nil
+                                (tlssansiostate-hs-bytes-claimed st)
+                                (tlssansiostate-app-bytes-written st) ""))
+                         (st2 (state-with-v2 st1 (res/Some (tlsprogressres-ctx cn-pr))
+                                             (tlssansiostate-tx-record-limit st1)
+                                             (tlssansiostate-rx-records-used st1))))
+                    (make-tlsclosenotifyoutcome
+                      st2 (tlsprogressres-out-span cn-pr) (tlsprogressres-written cn-pr) ""))))))))
+         ((res/None)
+          (let* ((rec ((tlssansioport-seal-close-notify (tlssansiostate-port st))))
+                 (rlen (len rec))
+                 (cap (min2 out-cap (tlsbytespan-cap out-span))))
+            (if (fx< cap rlen)
+              (make-tlsclosenotifyoutcome st (tls-span-write out-span "" 0) 0 "ERR_SIZE")
+              (let* ((out1 (tls-span-write out-span rec rlen))
+                     (st1 (state-update
+                            st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
+                            (TLS-PHASE-CLOSING) nil
+                            (tlssansiostate-k10-verified st) (tlssansiostate-k15-verified st)
+                            (tlssansiostate-time-verified st) (tlssansiostate-peer-facts st)
+                            (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
+                            (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
+                            nil (tlssansiostate-next-record-id st)
+                            (tlssansiostate-tx-records-used st) nil
+                            (tlssansiostate-key-updates-sent st) t nil nil
+                            (tlssansiostate-hs-bytes-claimed st)
+                            (tlssansiostate-app-bytes-written st) "")))
+                (make-tlsclosenotifyoutcome st1 out1 rlen "")))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. TCP Composition: Pre-Drain Ready Cut, Orderly Close, Invalidation & FIN
@@ -889,28 +1487,33 @@
   ;; are claimed into tx-buf and auth_eof is not set (Whole-Record Pre-Drain Ready Cut, Section 7.1).
   (def- maybe-mark-ready ((st TlsSansIoState) (c tcp/TcpConn) (tbl tcp/TcpTwTable)
                           (cmds (list tcp/TcpOutCmd))) -> TlsTcpStepOutcome
-    (if (and (fx= (tlssansiostate-phase st) (TLS-PHASE-FINISHED-QUEUED))
-             (not (tlssansiostate-conn-open st))
-             (not (tlssansiostate-auth-eof st))
-             (not (os-net-tls-native-has-hs-pending-p st))
-             (tlssansiostate-k10-verified st)
-             (tlssansiostate-k15-verified st)
-             (tlssansiostate-time-verified st))
-      (match (tcp/os-net-tcp-mark-tls-ready c)
-        ((res/Err e) (make-tlstcpstepoutcome st c tbl cmds e))
-        ((res/Ok c1)
-         (let ((st1 (state-update
-                      st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
-                      (TLS-PHASE-READY) t t t t (tlssansiostate-peer-facts st)
-                      (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
-                      (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
-                      (tlssansiostate-tx-queue st) (tlssansiostate-next-record-id st)
-                      (tlssansiostate-tx-records-used st) (tlssansiostate-update-owed st)
-                      (tlssansiostate-key-updates-sent st) (tlssansiostate-close-notify-sent st)
-                      nil nil (tlssansiostate-hs-bytes-claimed st)
-                      (tlssansiostate-app-bytes-written st) "")))
-           (make-tlstcpstepoutcome st1 c1 tbl cmds ""))))
-      (make-tlstcpstepoutcome st c tbl cmds "")))
+    (let* ((hs-ok (b01 (tlssansiostate-k15-verified st)))
+           (id-ok (b01 (tlssansiostate-k10-verified st)))
+           (tm-ok (b01 (tlssansiostate-time-verified st)))
+           (cut-ok (and (not (tlssansiostate-conn-open st))
+                        (tacc/os-net-tls-ready-cut-ok
+                          (tlssansiostate-phase st)
+                          (b01 (os-net-tls-native-has-hs-pending-p st))
+                          hs-ok id-ok tm-ok (b01 (tlssansiostate-auth-eof st)))
+                        (tacc/os-net-tls-state-step
+                          (tlssansiostate-phase st) (tacc/TLS-APP-READY) 0)
+                        (tacc/os-net-tls-ready-ok (tacc/TLS-APP-READY) hs-ok id-ok tm-ok))))
+      (if cut-ok
+        (match (tcp/os-net-tcp-mark-tls-ready c)
+          ((res/Err e) (make-tlstcpstepoutcome st c tbl cmds e))
+          ((res/Ok c1)
+           (let ((st1 (state-update
+                        st (tlssansiostate-bufs st) (tlssansiostate-hs-dep-bound st)
+                        (TLS-PHASE-READY) t t t t (tlssansiostate-peer-facts st)
+                        (tlssansiostate-rx-pending-ct st) (tlssansiostate-rx-plaintext st)
+                        (tlssansiostate-auth-eof st) (tlssansiostate-peer-eof-seen st)
+                        (tlssansiostate-tx-queue st) (tlssansiostate-next-record-id st)
+                        (tlssansiostate-tx-records-used st) (tlssansiostate-update-owed st)
+                        (tlssansiostate-key-updates-sent st) (tlssansiostate-close-notify-sent st)
+                        nil nil (tlssansiostate-hs-bytes-claimed st)
+                        (tlssansiostate-app-bytes-written st) "")))
+             (make-tlstcpstepoutcome st1 c1 tbl cmds ""))))
+        (make-tlstcpstepoutcome st c tbl cmds ""))))
 
   ;; Tail-recursive pump draining class-homogeneous TLS ciphertext chunks into os_net_tcp.
   ;; Checks full handshake entropy (restore_id + reseed_epoch + health) before CLS-TLS-HS chunks
@@ -1061,11 +1664,253 @@
                (tlsfeedoutcome-state fo) (tcp/tcpstepout-conn step) (tcp/tcpstepout-tw-table step)
                (tcp/tcpstepout-cmds step)
                (if (equal (tcp/tcpstepout-err-code step) "") fe (tcp/tcpstepout-err-code step))))
-           (let* ((auth-eof (and (tlssansiostate-conn-open (tlsfeedoutcome-state fo))
+           (let* ((st-fo (tlsfeedoutcome-state fo))
+                  (auth-eof (and (or (tlssansiostate-conn-open st-fo)
+                                     (fx= (tlssansiostate-phase st-fo) (TLS-PHASE-CLOSING)))
                                  (fx= (tlsfeedoutcome-status fo) (TLS-FEED-AUTH-EOF))))
                   (step (tcp/os-net-tcp-tls-fin-verdict c tbl auth-eof now-ms))
-                  (st1 (if auth-eof (tlsfeedoutcome-state fo)
-                                    (tls-sans-io-scrub (tlsfeedoutcome-state fo)))))
+                  (st1 (if auth-eof st-fo (tls-sans-io-scrub st-fo))))
              (make-tlstcpstepoutcome
                st1 (tcp/tcpstepout-conn step) (tcp/tcpstepout-tw-table step)
-               (tcp/tcpstepout-cmds step) (tcp/tcpstepout-err-code step)))))))))
+               (tcp/tcpstepout-cmds step) (tcp/tcpstepout-err-code step))))))))
+
+  ;; Final IfcQueueLock TX post cut for staged TLS alerts (close_notify / FatalAlert).
+  ;; Enforces TL8 via os-net-tls-alert-post-ok: returns alert-bytes ONLY when OrderlyCloseAuth,
+  ;; live cap, lease, non-quarantined, matching ifc_epoch, and queued alert all hold; else "" (0 B).
+  (def tls-native-emit-alert-cut ((alert-bytes str) (orderly-close-auth bool)
+                                  (cap-live bool) (lease-ok bool) (quarantined bool)
+                                  (ifc-epoch-match bool)) -> str
+    (let ((queued (b01 (fx> (len alert-bytes) 0))))
+      (if (tacc/os-net-tls-alert-post-ok
+            (b01 orderly-close-auth) (b01 cap-live) (b01 lease-ok)
+            (b01 quarantined) (b01 ifc-epoch-match) queued)
+        alert-bytes
+        "")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Wave 2 Affine / Single-Owner TlsSansIoPortV2 Helpers & Self-Test (Section 4.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unconditionally scrub a TlsCryptoCtx via provider scrub-keys! and confirm wipe via TL7
+  ;; using the provider's actual wipe status and ctx-id match (never constant flags).
+  (def tls-v2-scrub-ctx! ((port TlsSansIoPortV2) (ctx TlsCryptoCtx)) -> TlsWipedProof
+    (let* ((pr ((tlssansioportv2-scrub-keys port) ctx))
+           (ctx-w (car pr))
+           (wp (cdr pr))
+           (id-ok (fx= (tlswipedproof-ctx-id wp) (tlscryptoctx-ctx-id ctx)))
+           (sc-flag (b01 (and id-ok (tlswipedproof-wiped-confirmed wp) (tlscryptoctx-wiped ctx-w))))
+           (ok (and id-ok
+                    (tacc/os-net-tls-scrub-ok (tacc/TLS-SCRUBBED-ABORT) sc-flag)
+                    (tacc/os-net-tls-abort-scrub-ok 1 0 (tacc/TLS-SCRUBBED-ABORT) sc-flag 0))))
+      (make-tlswipedproof (tlswipedproof-ctx-id wp) ok)))
+
+  ;; Validate a provider TlsPortOutcome: on TlsFatal, verify wiped-confirmed, ctx-id, and all-zero out-span.
+  (def- check-v2-outcome ((port TlsSansIoPortV2) (ctx TlsCryptoCtx)
+                          (out-span TlsByteSpan) (res TlsPortOutcome)) -> TlsPortOutcome
+    (match res
+      ((TlsFatal wp sp e)
+       (if (tls-v2-fatal-valid-p wp sp (tlscryptoctx-ctx-id ctx))
+         res
+         (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) "ERR_STATE")))
+      (_ res)))
+
+  ;; Checked affine seal path enforcing per-suite TL3 (os-net-tls-seq-ok) and TL5
+  ;; (os-net-tls-ku-order-ok) before invoking provider seal-key-update or seal-app;
+  ;; never fabricates wiped-confirmed without calling the provider.
+  (def tls-v2-seal-tx-checked ((port TlsSansIoPortV2) (ctx TlsCryptoCtx)
+                               (plaintext str) (peer-ku-pending bool)
+                               (tx-uncommitted-cipher-len i64) (sealing-ku bool)
+                               (out-span TlsByteSpan) (out-cap i64)) -> TlsPortOutcome
+    (let ((eff-lim (tls-v2-effective-limit ctx)))
+      (cond
+        ((tlscryptoctx-wiped ctx)
+         (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) "ERR_STATE"))
+        ((not (tacc/os-net-tls-ku-order-ok
+                (b01 peer-ku-pending) tx-uncommitted-cipher-len (b01 sealing-ku)))
+         (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) "ERR_STATE"))
+        ((or (fx<= eff-lim 0)
+             (not (tacc/os-net-tls-seq-ok (tlscryptoctx-tx-seq ctx) eff-lim)))
+         (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) "ERR_LIMIT"))
+        (sealing-ku
+         (check-v2-outcome
+           port ctx out-span
+           ((tlssansioportv2-seal-key-update port) ctx nil out-span out-cap)))
+        (t
+         (check-v2-outcome
+           port ctx out-span
+           ((tlssansioportv2-seal-app port) ctx plaintext out-span out-cap))))))
+
+  ;; Checked affine open-app path enforcing per-suite TL3 (os-net-tls-seq-ok) before invoking open-app.
+  (def tls-v2-open-app-checked ((port TlsSansIoPortV2) (ctx TlsCryptoCtx) (rec-bytes str)
+                                (out-span TlsByteSpan) (out-cap i64)) -> TlsPortOutcome
+    (let ((eff-lim (tls-v2-effective-limit ctx)))
+      (cond
+        ((tlscryptoctx-wiped ctx)
+         (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) "ERR_STATE"))
+        ((or (fx<= eff-lim 0)
+             (not (tacc/os-net-tls-seq-ok (tlscryptoctx-rx-seq ctx) eff-lim)))
+         (TlsFatal (tls-v2-scrub-ctx! port ctx) (tls-span-scrub out-span) "ERR_LIMIT"))
+        (t
+         (check-v2-outcome
+           port ctx out-span
+           ((tlssansioportv2-open-app port) ctx rec-bytes out-span out-cap))))))
+
+  ;; True iff two TlsCryptoCtx snapshots are identical on ALL observable affine state fields
+  ;; including slot-handle and cipher-suite-id (prevents silent key-slot aliasing on TlsRetryable).
+  (def- ctx-unchanged-p ((a TlsCryptoCtx) (b TlsCryptoCtx)) -> bool
+    (and (fx= (tlscryptoctx-ctx-id a) (tlscryptoctx-ctx-id b))
+         (fx= (tlscryptoctx-epoch a) (tlscryptoctx-epoch b))
+         (fx= (tlscryptoctx-tx-seq a) (tlscryptoctx-tx-seq b))
+         (fx= (tlscryptoctx-rx-seq a) (tlscryptoctx-rx-seq b))
+         (fx= (tlscryptoctx-aead-limit a) (tlscryptoctx-aead-limit b))
+         (fx= (tlscryptoctx-cipher-suite-id a) (tlscryptoctx-cipher-suite-id b))
+         (equal (tlscryptoctx-wiped a) (tlscryptoctx-wiped b))
+         (fx= (tlscryptoctx-slot-handle a) (tlscryptoctx-slot-handle b))))
+
+  ;; Verify calling seal-app on a pre-Ready ctx0 (before handshake completion) is REFUSED (TL1).
+  (def- self-test-pre-ready-refused-p ((port TlsSansIoPortV2) (cfg TlsSansIoConfig)
+                                       (seed32 str)) -> bool
+    (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 89 512) 512)
+      ((res/Err _) nil)
+      ((res/Ok ir)
+       (let ((ctx-pre (tlsinitres-ctx ir)))
+         (match ((tlssansioportv2-seal-app port) ctx-pre "PRE-READY" (tls-span-new 89 256) 256)
+           ((TlsProgress _)
+            (progn (tls-v2-scrub-ctx! port ctx-pre) nil))
+           ((TlsRetryable ctx-r _)
+            (let ((ok (ctx-unchanged-p ctx-pre ctx-r)))
+              (progn (tls-v2-scrub-ctx! port ctx-r) ok)))
+           ((TlsFatal wp sp _)
+            (tls-v2-fatal-valid-p wp sp (tlscryptoctx-ctx-id ctx-pre))))))))
+
+  ;; Verify TlsFatal wipes ctx + zeroes out-span + refuses direct ctx reuse after TlsFatal,
+  ;; and scrub-keys! directly causes the provider to refuse the returned wiped ctx with TlsFatal.
+  (def- self-test-fatal-and-scrub-p ((port TlsSansIoPortV2) (ctx TlsCryptoCtx)
+                                     (cfg TlsSansIoConfig) (seed32 str)
+                                     (hs-rec str) (iv abi/NetTimeInterval)) -> bool
+    (let* ((sp-fat (tls-span-write (tls-span-new 93 256) "STALE-DATA" 10))
+           (cid (tlscryptoctx-ctx-id ctx))
+           (fat-ok (match ((tlssansioportv2-open-app port) ctx "BAD-TAMPERED-RECORD" sp-fat 256)
+                     ((TlsFatal wp sp1 err)
+                      (and (tls-v2-fatal-valid-p wp sp1 cid) (not (equal err ""))))
+                     (_ nil)))
+           ;; Direct provider reuse of ctx AFTER TlsFatal (via wiped handle) MUST be refused TlsFatal.
+           (fat-sc (if fat-ok ((tlssansioportv2-scrub-keys port) ctx)
+                     (cons ctx (make-tlswipedproof 0 nil))))
+           (ctx-fat (car fat-sc))
+           (wp-fat (cdr fat-sc))
+           (fatal-reuse-refused
+            (and fat-ok
+                 (tlswipedproof-wiped-confirmed wp-fat)
+                 (fx= (tlswipedproof-ctx-id wp-fat) cid)
+                 (tlscryptoctx-wiped ctx-fat)
+                 (match ((tlssansioportv2-seal-app port) ctx-fat "after-fatal" (tls-span-new 93 256) 256)
+                   ((TlsFatal wp-r sp-r _) (tls-v2-fatal-valid-p wp-r sp-r cid))
+                   (_ nil))
+                 (match ((tlssansioportv2-open-app port) ctx-fat "after-fatal" (tls-span-new 93 256) 256)
+                   ((TlsFatal wp-o sp-o _) (tls-v2-fatal-valid-p wp-o sp-o cid))
+                   (_ nil)))))
+      (if (not fatal-reuse-refused)
+        nil
+        (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 94 512) 512)
+          ((res/Err _) nil)
+          ((res/Ok ir2)
+           (match ((tlssansioportv2-on-hs-record port)
+                   (tlsinitres-ctx ir2) cfg hs-rec iv (tls-span-new 94 512) 512)
+             ((TlsProgress hs2)
+              (let* ((ctx2 (tlsprogressres-ctx hs2))
+                     (cid2 (tlscryptoctx-ctx-id ctx2))
+                     (sc-pr ((tlssansioportv2-scrub-keys port) ctx2))
+                     (ctx2-w (car sc-pr))
+                     (wp2 (cdr sc-pr))
+                     (sc-flag (b01 (and (tlswipedproof-wiped-confirmed wp2)
+                                        (fx= (tlswipedproof-ctx-id wp2) cid2)
+                                        (tlscryptoctx-wiped ctx2-w))))
+                     ;; Invoke provider DIRECTLY with provider-returned ctx2-w after scrub-keys!
+                     (post-refused (match ((tlssansioportv2-seal-app port)
+                                           ctx2-w "after-scrub" (tls-span-new 95 256) 256)
+                                     ((TlsFatal wp3 sp3 _) (tls-v2-fatal-valid-p wp3 sp3 cid2))
+                                     (_ nil))))
+                (and (tacc/os-net-tls-scrub-ok (tacc/TLS-SCRUBBED-ABORT) sc-flag)
+                     (tacc/os-net-tls-abort-scrub-ok 1 0 (tacc/TLS-SCRUBBED-ABORT) sc-flag 0)
+                     post-refused)))
+             (_ nil)))))))
+
+  ;; Mandatory boot-time qualification gate for a live TlsSansIoPortV2 provider against a
+  ;; caller/provider-supplied handshake transcript hs-rec (zero hardcoded stub magic strings).
+  ;; Verifies: (1) non-empty transcript + pre-Ready seal-app refusal, (2) on-hs-record ->
+  ;; HANDSHAKE_DONE + PeerFacts, (3) TlsRetryable ERR_SIZE leaving ctx + slot-handle unchanged,
+  ;; (4) TlsProgress on seal-app / seal-key-update / seal-close-notify, (5) TlsFatal wipe +
+  ;; zeroed out-span + direct ctx reuse refusal, and (6) direct provider post-scrub refusal.
+  (def tls-sans-io-port-self-test-with-transcript-p ((port TlsSansIoPortV2) (hs-rec str)) -> bool
+    (let* ((pin (cat "0123456789abcdef" "0123456789abcdef"))
+           (seed32 (cat "0123456789abcdef" "fedcba9876543210"))
+           (cfg (make-tlssansioconfig 3 1 "selftest.lan" "http/1.1" nil (list pin) nil nil 100))
+           (iv (abi/make-nettimeinterval 3 1700000100000 1700000200000)))
+      (if (or (fx<= (len hs-rec) 0) (not (self-test-pre-ready-refused-p port cfg seed32)))
+        nil
+        (match ((tlssansioportv2-init-ctx port) cfg seed32 (tls-span-new 90 512) 512)
+          ((res/Err _) nil)
+          ((res/Ok ir)
+           (let* ((ctx0 (tlsinitres-ctx ir))
+                  (eff0 (tls-v2-effective-limit ctx0)))
+             (if (or (tlscryptoctx-wiped ctx0) (fx<= (tlsinitres-written ir) 0)
+                     (fx<= eff0 0) (not (tacc/os-net-tls-seq-ok (tlscryptoctx-tx-seq ctx0) eff0)))
+               nil
+               ;; Drive on-hs-record with caller/provider-supplied transcript to HANDSHAKE_DONE
+               (match ((tlssansioportv2-on-hs-record port)
+                       ctx0 cfg hs-rec iv (tls-span-new 90 512) 512)
+                 ((TlsProgress hs-pr)
+                  (let ((ctx-rdy (tlsprogressres-ctx hs-pr)))
+                    (if (or (not (fx= (tlsprogressres-status hs-pr) (TLS-FEED-HANDSHAKE-DONE)))
+                            (match (tlsprogressres-peer-facts hs-pr)
+                              ((res/None) t)
+                              ((res/Some _) nil)))
+                      (progn (tls-v2-scrub-ctx! port ctx-rdy) nil)
+                      ;; TlsRetryable ERR_SIZE must leave ctx + slot-handle 100% unchanged
+                      (match ((tlssansioportv2-seal-app port) ctx-rdy "PING" (tls-span-new 91 2) 2)
+                        ((TlsRetryable ctx-ret err-r)
+                         (if (or (not (equal err-r "ERR_SIZE"))
+                                 (not (ctx-unchanged-p ctx-rdy ctx-ret)))
+                           (progn (tls-v2-scrub-ctx! port ctx-ret) nil)
+                           ;; TlsProgress on seal-app advances tx-seq
+                           (match ((tlssansioportv2-seal-app port)
+                                   ctx-ret "PING" (tls-span-new 92 256) 256)
+                             ((TlsProgress pr1)
+                              (let ((ctx1 (tlsprogressres-ctx pr1)))
+                                (if (or (fx<= (tlsprogressres-written pr1) 0)
+                                        (not (fx= (tlscryptoctx-tx-seq ctx1)
+                                                  (fx+ (tlscryptoctx-tx-seq ctx-rdy) 1))))
+                                  (progn (tls-v2-scrub-ctx! port ctx1) nil)
+                                  ;; TlsProgress on seal-key-update advances epoch
+                                  (match ((tlssansioportv2-seal-key-update port)
+                                          ctx1 nil (tls-span-new 92 256) 256)
+                                    ((TlsProgress pr2)
+                                     (let ((ctx2 (tlsprogressres-ctx pr2)))
+                                       (if (or (fx<= (tlsprogressres-written pr2) 0)
+                                               (fx<= (tlscryptoctx-epoch ctx2)
+                                                     (tlscryptoctx-epoch ctx1)))
+                                         (progn (tls-v2-scrub-ctx! port ctx2) nil)
+                                         ;; TlsProgress on seal-close-notify + TlsFatal + scrub-keys!
+                                         (match ((tlssansioportv2-seal-close-notify port)
+                                                 ctx2 (tls-span-new 92 256) 256)
+                                           ((TlsProgress pr3)
+                                            (if (fx<= (tlsprogressres-written pr3) 0)
+                                              (progn (tls-v2-scrub-ctx! port (tlsprogressres-ctx pr3)) nil)
+                                              (self-test-fatal-and-scrub-p
+                                                port (tlsprogressres-ctx pr3) cfg seed32 hs-rec iv)))
+                                           (_ nil)))))
+                                    (_ nil)))))
+                             (_ nil))))
+                        (_ nil)))))
+                 (_ nil)))))))))
+
+  ;; Run the mandatory boot-time qualification gate using the provider's own self-test transcript.
+  (def tls-sans-io-port-self-test-p ((port TlsSansIoPortV2)) -> bool
+    (tls-sans-io-port-self-test-with-transcript-p port (tlssansioportv2-self-test-hs-rec port)))
+
+  ;; True iff an optional injected TlsSansIoPortV2 is present AND passes tls-sans-io-port-self-test-p.
+  (def tls-sans-io-port-v2-live-p ((port-opt (res/Option TlsSansIoPortV2))) -> bool
+    (match port-opt
+      ((res/None) nil)
+      ((res/Some p) (tls-sans-io-port-self-test-p p)))))

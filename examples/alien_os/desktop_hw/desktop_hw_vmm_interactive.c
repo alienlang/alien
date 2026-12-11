@@ -71,6 +71,9 @@ static void close_client(InteractiveState *is) {
     is->client_rx_discard = 0;
     is->pending_head = 0;
     is->pending_len = 0;
+    is->wait_kind = 0;
+    is->wait_target = 0u;
+    is->wait_flushes_base = 0u;
 }
 
 static int send_all_sock(int fd, const uint8_t *buf, size_t n) {
@@ -197,10 +200,14 @@ static void *snap_writer_main(void *arg) {
         if (fd >= 0 && hlen > 0) {
             int wrc = write_all_fd(fd, (const uint8_t *)hdr, (size_t)hlen);
             if (wrc == 0) wrc = write_all_fd(fd, is->snap_rgb, rgb_bytes);
-            if (wrc == 0 && fsync(fd) != 0) wrc = -1;
+            int stopped = atomic_load_explicit(&is->snap_stop, memory_order_acquire);
+            if (wrc == 0 && !stopped && fsync(fd) != 0) wrc = -1;
             if (close(fd) != 0) wrc = -1;
 
-            if (wrc != 0) {
+            if (stopped) {
+                (void)unlinkat(is->snap_dir_fd, tmp, 0);
+                res = DHW_SNAP_ST_ABORTED;
+            } else if (wrc != 0) {
                 (void)unlinkat(is->snap_dir_fd, tmp, 0);
                 res = DHW_SNAP_ST_IOERR;
             } else {
@@ -233,6 +240,9 @@ static void *snap_writer_main(void *arg) {
                             } else if (fsync(is->snap_dir_fd) != 0) {
                                 (void)unlinkat(is->snap_dir_fd, target, 0);
                                 res = DHW_SNAP_ST_IOERR;
+                            } else if (atomic_load_explicit(&is->active_sak_gen, memory_order_acquire) != job_gen) {
+                                (void)unlinkat(is->snap_dir_fd, target, 0);
+                                res = DHW_SNAP_ST_ABORTED;
                             } else {
                                 res = DHW_SNAP_ST_OK;
                             }
@@ -464,6 +474,7 @@ void interactive_cleanup(InteractiveState *is) {
         free(is->script_lines);
         is->script_lines = NULL;
     }
+    is->enabled = 0;
 }
 
 /* Lock-free priority SAK cut: NEVER acquires snap_mu or blocks on filesystem I/O. */
@@ -656,7 +667,11 @@ static void handle_command_line(InteractiveState *is, GpuState *gpu, const char 
         }
     } else if (strcmp(line, "WAIT_SNAP_POST_LOAD") == 0) {
         is->wait_kind = 5;
-        is->wait_target = atomic_load_explicit(&is->snap_post_load_hits, memory_order_acquire) + 1u;
+        if (is->snap_job_post_load_target > 0u) {
+            is->wait_target = is->snap_job_post_load_target;
+        } else {
+            is->wait_target = atomic_load_explicit(&is->snap_post_load_hits, memory_order_acquire) + 1u;
+        }
     } else if (strcmp(line, "STATUS") == 0) {
         uint32_t gen = atomic_load_explicit(&is->active_sak_gen, memory_order_acquire);
         uint32_t plh = atomic_load_explicit(&is->snap_post_load_hits, memory_order_acquire);
@@ -692,6 +707,9 @@ static void handle_command_line(InteractiveState *is, GpuState *gpu, const char 
         memcpy(is->snap_rgb, gpu->scanout_rgb, rgb_bytes);
         snprintf(is->snap_name, sizeof is->snap_name, "%s", name);
         is->snap_job_sak_gen = gpu->scanout_sak_gen;
+        is->snap_job_post_load_target = (is->snap_stall_post_load_ms > 0)
+                                            ? (atomic_load_explicit(&is->snap_post_load_hits, memory_order_acquire) + 1u)
+                                            : 0u;
         is->snap_done = 0;
         is->snap_result = DHW_SNAP_ST_NONE;
         is->snap_busy = 1;
@@ -747,6 +765,7 @@ static void check_snap_completion(InteractiveState *is) {
         /* Release slot custody only now that VMM has consumed snap_done (Sol M7). */
         is->snap_done = 0;
         is->snap_busy = 0;
+        is->snap_job_post_load_target = 0u;
         pthread_cond_signal(&is->snap_cv);
     }
     pthread_mutex_unlock(&is->snap_mu);
@@ -759,6 +778,10 @@ static void check_snap_completion(InteractiveState *is) {
     } else if (res == DHW_SNAP_ST_EXISTS) {
         snprintf(reply, sizeof reply, "(err snap_exists)\n");
     } else if (res == DHW_SNAP_ST_ABORTED || (res == DHW_SNAP_ST_OK && job_gen != cur_gen)) {
+        /* If SAK advanced after writer linked the file, unlink it before reporting aborted. */
+        if (res == DHW_SNAP_ST_OK && is->snap_dir_fd >= 0) {
+            (void)unlinkat(is->snap_dir_fd, name, 0);
+        }
         snprintf(reply, sizeof reply, "(err snap_aborted_by_sak)\n");
     } else {
         snprintf(reply, sizeof reply, "(err snap_io)\n");
@@ -876,9 +899,12 @@ void interactive_poll(InteractiveState *is, GpuState *gpu) {
             char *nl = memchr(is->client_rx, '\n', is->client_rx_len);
             if (!nl) {
                 if (is->client_rx_len >= sizeof(is->client_rx) - 1u) {
+                    int was_discard = is->client_rx_discard;
                     is->client_rx_len = 0;
                     is->client_rx_discard = 1;
-                    send_reply(is, "(err line_too_long)\n");
+                    if (!was_discard) {
+                        send_reply(is, "(err line_too_long)\n");
+                    }
                 }
                 break;
             }

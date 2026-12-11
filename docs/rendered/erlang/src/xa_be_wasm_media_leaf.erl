@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 30 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 39 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_be_wasm_media_leaf_rec/2]).
+-export([xa_be_wasm_media_leaf_rec/2, xa_be_wasm_diet_neg_selftest_cli/0]).
 
 %% Emit a 0xFD-prefixed SIMD128 memory instruction with `(align, offset)` memarg.
 % local
@@ -1237,6 +1237,603 @@ xa_be_wasm_media_leaf_rec(Nm, Ns) ->
         end
     end.
 
+%% AIR fixture (part A) with negative diamond/bounds/strbuf/veclen counterexamples that MUST NOT outline.
+% local
+xa_be_wasm_diet_neg_fixture_a() ->
+    [
+        'air-module',
+        wasmdietnega,
+        [
+            func,
+            neg_stricter_bounds,
+            [[v, val]],
+            '->',
+            [val],
+            [attrs, [effects, read, write, alloc, move, hp, trap, 'div', noreturn], [caps]],
+            [
+                block,
+                entry,
+                [[v, val]],
+                ['=', [c1, val], ['h.const', [i, 1]]],
+                ['=', [w, i64], ['l.val.bits', v]],
+                ['=', [tg, i64], ['l.and', w, [i, 7]]],
+                ['=', [is5, b1], ['l.eq', tg, [i, 5]]],
+                [br, is5, bsub, bc]
+            ],
+            [
+                block,
+                bsub,
+                nil,
+                ['=', [h, i64], ['l.load', [type, i64], v, [i, -5]]],
+                ['=', [s, i64], ['l.and', h, [i, 248]]],
+                ['=', [i104, b1], ['l.eq', s, [i, 104]]],
+                [br, i104, bt, bc]
+            ],
+            [
+                block,
+                bt,
+                nil,
+                ['=', [ln, i64], ['l.load', [type, i64], v, [i, 3]]],
+                ['=', [ok, b1], ['l.ult', [i, 2], ln]],
+                [br, ok, bld, btr]
+            ],
+            [block, bld, nil, ['=', [r, val], ['l.load', [type, val], v, [i, 19]]], [jump, bj, r]],
+            [block, btr, nil, [trap, [sym, bounds]]],
+            [block, bc, nil, ['=', [r2, val], ['call.rt', [sym, rt_b_vec_ref], v, c1]], [jump, bj, r2]],
+            [block, bj, [[res, val]], [ret, res]]
+        ],
+        [
+            func,
+            neg_k1_unrel,
+            [[v, val], [p, b1]],
+            '->',
+            [val],
+            [attrs, [effects, read, write, alloc, move, hp, trap, 'div', noreturn], [caps]],
+            [block, entry, [[v, val], [p, b1]], ['=', [c1, val], ['h.const', [i, 1]]], [br, p, bld, bc]],
+            [block, bld, nil, ['=', [r, val], ['l.load', [type, val], v, [i, 19]]], [jump, bj, r]],
+            [block, bc, nil, ['=', [r2, val], ['call.rt', [sym, rt_b_vec_ref], v, c1]], [jump, bj, r2]],
+            [block, bj, [[res, val]], [ret, res]]
+        ],
+        [
+            func,
+            neg_veclen_2arg,
+            [[v, val], [ex, i64]],
+            '->',
+            [val],
+            [attrs, [effects, read], [caps]],
+            [
+                block,
+                entry,
+                [[v, val], [ex, i64]],
+                ['=', [h, i64], ['l.load', [type, i64], v, [i, -5]]],
+                ['=', [s, i64], ['l.and', h, [i, 248]]],
+                ['=', [i104, b1], ['l.eq', s, [i, 104]]],
+                [br, i104, b104, braw]
+            ],
+            [
+                block,
+                b104,
+                nil,
+                ['=', [d0, i64], ['l.load', [type, i64], v, [i, 3]]],
+                ['=', [d1, i64], ['l.shl', d0, [i, 3]]],
+                ['=', [d2, val], ['l.fix.word', d1]],
+                [jump, bj, d2, ex]
+            ],
+            [
+                block,
+                braw,
+                nil,
+                ['=', [e0, i64], ['l.shr', h, [i, 8]]],
+                ['=', [e1, i64], ['l.sub', e0, [i, 8]]],
+                ['=', [e2, val], ['l.fix.word', e1]],
+                [jump, bj, e2, ex]
+            ],
+            [block, bj, [[res, val], [y, i64]], [ret, res]]
+        ],
+        [
+            func,
+            neg_sb_extra,
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, [effects, read, write, alloc, move, hp, trap, 'div', noreturn], [caps]],
+            [
+                block,
+                entry,
+                [[sb, val], [x, val]],
+                ['=', [s0, i64], ['l.tc.load', [type, i64], [sym, sandbox]]],
+                ['=', [c0, b1], ['l.ne', s0, [i, 2]]],
+                [br, c0, bw, bc]
+            ],
+            [
+                block,
+                bw,
+                nil,
+                ['=', [vw, i64], ['l.val.bits', sb]],
+                ['=', [ob, i64], ['l.sub', vw, [i, 5]]],
+                ['=', [ow, i64], ['call.rt', [sym, rt_w1d_vec_writable], ob]],
+                ['=', [cw, b1], ['l.ne', ow, [i, 0]]],
+                [br, cw, bcap, bc]
+            ],
+            [
+                block,
+                bcap,
+                nil,
+                ['=', [nr, i64], ['l.load', [type, i64], sb, [i, 3]]],
+                ['=', [cp, i64], ['l.load', [type, i64], sb, [i, 11]]],
+                ['=', [cc, b1], ['l.ult', nr, cp]],
+                [br, cc, bst, bc]
+            ],
+            [
+                block,
+                bst,
+                nil,
+                ['=', [b8, i8], ['l.trunc', [type, i8], [i, 99]]],
+                ['l.storex', [type, i8], sb, nr, [i, 1], [i, 19], b8],
+                ['=', [n1, i64], ['l.add', nr, [i, 1]]],
+                ['l.store', [type, i64], sb, [i, 3], n1],
+                [jump, bj, sb]
+            ],
+            [
+                block,
+                bc,
+                nil,
+                ['=', [r, val], ['call.rt', [sym, rt_fbip_strbuf_push_byte], sb, x]],
+                [jump, bj, r]
+            ],
+            [block, bj, [[res, val]], [ret, res]]
+        ],
+        [
+            func,
+            neg_sb_nonpwf,
+            [[sb, val], [x, val]],
+            '->',
+            [val],
+            [attrs, [effects, read, write, alloc, move, hp, trap, 'div', noreturn], [caps]],
+            [
+                block,
+                entry,
+                [[sb, val], [x, val]],
+                ['=', [s0, i64], ['l.tc.load', [type, i64], [sym, sandbox]]],
+                ['=', [c0, b1], ['l.ne', s0, [i, 2]]],
+                [br, c0, bw, bc]
+            ],
+            [
+                block,
+                bw,
+                nil,
+                ['=', [vw, i64], ['l.val.bits', sb]],
+                ['=', [ob, i64], ['l.sub', vw, [i, 5]]],
+                ['=', [ow, i64], ['call.rt', [sym, rt_w1d_vec_writable], ob]],
+                ['=', [cw, b1], ['l.ne', ow, [i, 0]]],
+                [br, cw, bcap, bc]
+            ],
+            [
+                block,
+                bcap,
+                nil,
+                ['=', [nr, i64], ['l.load', [type, i64], sb, [i, 3]]],
+                ['=', [cp, i64], ['l.load', [type, i64], sb, [i, 11]]],
+                ['=', [cc, b1], ['l.ult', nr, cp]],
+                [br, cc, bst, bc]
+            ],
+            [
+                block,
+                bst,
+                nil,
+                ['=', [xw, i64], ['l.val.bits', x]],
+                ['=', [rv, i64], ['l.sar', xw, [i, 3]]],
+                ['=', [b8, i8], ['l.trunc', [type, i8], rv]],
+                ['l.storex', [type, i8], sb, nr, [i, 1], [i, 19], b8],
+                ['=', [n1, i64], ['l.add', nr, [i, 1]]],
+                ['l.store', [type, i64], sb, [i, 3], n1],
+                [jump, bj, sb, [i, 42]]
+            ],
+            [
+                block,
+                bc,
+                nil,
+                ['=', [r, val], ['call.rt', [sym, rt_fbip_strbuf_push_byte], sb, x]],
+                [jump, bj, r, [i, 0]]
+            ],
+            [block, bj, [[res, val], [liveflag, i64]], [ret, res]]
+        ]
+    ].
+
+%% AIR fixture (part B) with negative match2/ADT/const-ret counterexamples and valid positive patterns.
+% local
+xa_be_wasm_diet_neg_fixture_b() ->
+    [
+        'air-module',
+        wasmdietnegb,
+        [data, str_rt, string, "Runtime type error"],
+        [data, str_ma, string, "corrupted ADT arity"],
+        [data, str_mf, string, "Match failure"],
+        [
+            func,
+            neg_match2_esc,
+            [[v, val], [vl, val]],
+            '->',
+            [val],
+            [attrs, [effects, read, write, alloc, move, hp, trap, 'div', noreturn], [caps]],
+            [
+                block,
+                entry,
+                [[v, val], [vl, val]],
+                ['=', [lb, i64], ['l.val.bits', vl]],
+                ['=', [c0, b1], ['l.ge', lb, [i, 8]]],
+                [br, c0, brt, bmf]
+            ],
+            [block, brt, nil, ['=', [r, val], ['call.rt', [sym, rt_wasm_vref0], v]], [jump, bt, r]],
+            [
+                block,
+                bt,
+                [[tp, val]],
+                ['=', [eb, i64], ['l.val.bits', tp]],
+                ['=', [ce0, b1], ['l.eq', eb, [i, 80]]],
+                [br, ce0, ch0, cx1]
+            ],
+            [block, ch0, nil, ['=', [ci0, b1], ['l.eq', lb, [i, 16]]], [br, ci0, a0, bma]],
+            [block, cx1, nil, ['=', [xi1, b1], ['l.eq', eb, [i, 88]]], [br, xi1, ch1, bmf]],
+            [block, ch1, nil, ['=', [ci1, b1], ['l.eq', lb, [i, 16]]], [br, ci1, a1, bma]],
+            [block, a0, nil, [ret, tp]],
+            [block, a1, nil, [ret, v]],
+            [block, bma, nil, ['=', [em, val], ['h.const', [data, str_ma]]], [trap, [sym, user], em]],
+            [block, bmf, nil, ['=', [ef, val], ['h.const', [data, str_mf]]], [trap, [sym, user], ef]]
+        ],
+        [
+            func,
+            neg_adt_inv,
+            [[a, val]],
+            '->',
+            [val],
+            [attrs, [effects, read, write, alloc, move, hp, trap, 'div', noreturn], [caps]],
+            [
+                block,
+                entry,
+                [[a, val]],
+                ['=', [l0, i64], ['l.val.bits', a]],
+                ['=', [l1, i64], ['l.and', l0, [i, 7]]],
+                ['=', [l2, b1], ['l.eq', l1, [i, 5]]],
+                [br, l2, lb0, els1]
+            ],
+            [
+                block,
+                lb0,
+                nil,
+                ['=', [l3, i64], ['l.load', [type, i64], a, [i, -5]]],
+                ['=', [l4, i64], ['l.and', l3, [i, 248]]],
+                ['=', [l5, b1], ['l.eq', l4, [i, 104]]],
+                [br, l5, and2, els1]
+            ],
+            [
+                block,
+                and2,
+                nil,
+                ['=', [l8, i64], ['l.load', [type, i64], a, [i, 3]]],
+                ['=', [c8, b1], ['l.ge', l8, [i, 1]]],
+                [br, c8, and4, els1]
+            ],
+            [
+                block,
+                and4,
+                nil,
+                ['=', [v10, val], ['l.load', [type, val], a, [i, 11]]],
+                ['=', [l11, i64], ['l.val.bits', v10]],
+                ['=', [l12, i64], ['l.and', l11, [i, 7]]],
+                ['=', [c11, b1], ['l.eq', l12, [i, 0]]],
+                [br, c11, and6, lb3]
+            ],
+            [block, and6, nil, ['=', [c14, b1], ['l.ge', l11, [i, 80]]], [br, c14, and7, [lb4, c11]]],
+            [block, and7, nil, ['=', [c16, b1], ['l.lt', l11, [i, 96]]], [br, c16, ok, [lb4, c11]]],
+            [block, lb3, nil, ['=', [l18, b1], ['l.eq', l12, [i, 6]]], [br, l18, and8, els1]],
+            [block, lb4, [[l19, b1]], [br, l19, and8, els1]],
+            [block, and8, nil, ['=', [v19, val], ['h.const', [i, 10]]], [br, c11, lb5, lb6]],
+            [block, lb5, nil, ['=', [l26, b1], ['l.ge', l11, [i, 80]]], [br, l26, and9, els1]],
+            [
+                block,
+                lb6,
+                nil,
+                ['=', [l27, val], ['call.rt', [sym, rt_b_ge], v10, v19]],
+                ['=', [l28, i64], ['l.val.bits', l27]],
+                ['=', [l29, b1], ['l.ne', l28, [i, 7]]],
+                [br, l29, and9, els1]
+            ],
+            [
+                block,
+                and9,
+                nil,
+                ['=', [v21, val], ['h.const', [i, 12]]],
+                ['=', [l30, i64], ['l.val.bits', v10]],
+                ['=', [l31, i64], ['l.and', l30, [i, 7]]],
+                ['=', [l32, b1], ['l.eq', l31, [i, 0]]],
+                [br, l32, lb8, lb9]
+            ],
+            [block, lb8, nil, ['=', [l33, b1], ['l.lt', l30, [i, 96]]], [br, l33, ok, els1]],
+            [
+                block,
+                lb9,
+                nil,
+                ['=', [l34, val], ['call.rt', [sym, rt_b_lt], v10, v21]],
+                ['=', [l35, i64], ['l.val.bits', l34]],
+                ['=', [l36, b1], ['l.eq', l35, [i, 7]]],
+                [br, l36, ok, els1]
+            ],
+            [block, ok, nil, [ret, a]],
+            [block, els1, nil, ['=', [er, val], ['h.const', [data, str_rt]]], [trap, [sym, user], er]]
+        ],
+        [
+            func,
+            neg_constret_coll,
+            [[p, b1]],
+            '->',
+            [val],
+            [attrs, [effects, read, write, alloc, move, hp, trap, 'div', noreturn], [caps]],
+            [block, entry, [[p, b1]], [br, p, b0, b1]],
+            [
+                block,
+                b0,
+                nil,
+                ['=', [x0, val], ['h.const', [sym, 'a,s:b']]],
+                ['=', [x1, val], ['h.const', [sym, c]]],
+                ['=', [r0, val], ['call.rt', [sym, rt_alloc_vec2_wasm], x0, x1]],
+                [ret, r0]
+            ],
+            [
+                block,
+                b1,
+                nil,
+                ['=', [y0, val], ['h.const', [sym, a]]],
+                ['=', [y1, val], ['h.const', [sym, 'b,s:c']]],
+                ['=', [r1, val], ['call.rt', [sym, rt_alloc_vec2_wasm], y0, y1]],
+                [ret, r1]
+            ]
+        ],
+        [
+            func,
+            pos_constret_same,
+            [[p, b1]],
+            '->',
+            [val],
+            [attrs, [effects], [caps]],
+            [block, entry, [[p, b1]], [br, p, b0, b1]],
+            [block, b0, nil, ['=', [x0, val], ['h.const', [i, 7]]], [ret, x0]],
+            [block, b1, nil, ['=', [x1, val], ['h.const', [i, 7]]], [ret, x1]]
+        ],
+        [
+            func,
+            pos_match2_ok,
+            [[v, val], [vl, val]],
+            '->',
+            [val],
+            [attrs, [effects, read, write, alloc, move, hp, trap, 'div', noreturn], [caps]],
+            [
+                block,
+                entry,
+                [[v, val], [vl, val]],
+                ['=', [lb, i64], ['l.val.bits', vl]],
+                ['=', [c0, b1], ['l.ge', lb, [i, 8]]],
+                [br, c0, brt, bmf]
+            ],
+            [block, brt, nil, ['=', [r, val], ['call.rt', [sym, rt_wasm_vref0], v]], [jump, bt, r]],
+            [
+                block,
+                bt,
+                [[tp, val]],
+                ['=', [eb, i64], ['l.val.bits', tp]],
+                ['=', [ce0, b1], ['l.eq', eb, [i, 80]]],
+                [br, ce0, ch0, cx1]
+            ],
+            [block, ch0, nil, ['=', [ci0, b1], ['l.eq', lb, [i, 16]]], [br, ci0, a0, bma]],
+            [block, cx1, nil, ['=', [xi1, b1], ['l.eq', eb, [i, 88]]], [br, xi1, ch1, bmf]],
+            [block, ch1, nil, ['=', [ci1, b1], ['l.eq', lb, [i, 16]]], [br, ci1, a1, bma]],
+            [block, a0, nil, [ret, v]],
+            [block, a1, nil, [ret, vl]],
+            [block, bma, nil, ['=', [em, val], ['h.const', [data, str_ma]]], [trap, [sym, user], em]],
+            [block, bmf, nil, ['=', [ef, val], ['h.const', [data, str_mf]]], [trap, [sym, user], ef]]
+        ]
+    ].
+
+%% Return true iff AIR function `fn` contains a `call.rt` to `callee`.
+% local
+xa_be_wasm_diet_fn_calls_p(Fn, Callee) ->
+    Blks = xa_air_fn_blocks(Fn),
+    Nb = xa_air_v_nblks(Blks),
+    xa_be_wasm_diet_blks_call_p(Blks, 0, Nb, Callee).
+
+%% Scan `blks[bi..nb-1]` for a `call.rt` to `callee`.
+% local
+xa_be_wasm_diet_blks_call_p(Blks, Bi, Nb, Callee) ->
+    case (Bi >= Nb) of
+        true -> nil;
+        false ->
+            Is = xa_air_blk_insts(xa_air_v_blk_at(Blks, Bi)),
+            Ni = xa_air_v_ninsts(Is),
+            case al_truthy(xa_be_wasm_diet_insts_call_p(Is, 0, Ni, Callee)) of
+                true -> true;
+                false -> xa_be_wasm_diet_blks_call_p(Blks, al_wrap((Bi + 1)), Nb, Callee)
+            end
+    end.
+
+%% Scan `insts[i..ni-1]` for a `call.rt` to `callee`.
+% local
+xa_be_wasm_diet_insts_call_p(Insts, I, Ni, Callee) ->
+    case (I >= Ni) of
+        true -> nil;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            A = xa_air_inst_args(Ins),
+            case ((al_str(xa_air_inst_op(Ins)) =:= "call.rt") andalso
+                (is_list(A) andalso A =/= []) andalso
+                (xa_air_v_op_tag(al_car(A)) =:= 'imm-sym') andalso
+                (al_str(xa_air_v_op_arg1(al_car(A))) =:= Callee)) of
+                true -> true;
+                false -> xa_be_wasm_diet_insts_call_p(Insts, al_wrap((I + 1)), Ni, Callee)
+            end
+    end.
+
+%% Normalize internal `"user_str"` traps back to `"user"` across `blks[bi..nb-1]` for post-diet AIR verification.
+% local
+xa_be_wasm_diet_norm_ustr_blks(Blks, Bi, Nb, Acc) ->
+    case (Bi >= Nb) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            B = xa_air_v_blk_at(Blks, Bi),
+            Tm = xa_air_blk_term(B),
+            Ta = case ((not (Tm =:= nil orelse Tm =:= [])) andalso (al_str(xa_air_term_op(Tm)) =:= "trap")) of
+                true -> xa_air_term_args(Tm);
+                false -> nil
+            end,
+            Ntm = case ((xa_list_len(Ta) =:= 2) andalso (al_str(xa_air_v_op_arg1(al_car(Ta))) =:= "user_str")) of
+                true ->
+                    xa_air_mk_term(
+                        "trap",
+                        [['imm-sym', "user"], al_nth(1, Ta)],
+                        xa_air_term_src(Tm),
+                        xa_air_term_attrs(Tm)
+                    );
+                false -> Tm
+            end,
+            xa_be_wasm_diet_norm_ustr_blks(
+                Blks,
+                al_wrap((Bi + 1)),
+                Nb,
+                al_cons(xa_air_mk_blk(
+                    xa_air_blk_id(B),
+                    xa_air_blk_name(B),
+                    xa_air_blk_params(B),
+                    xa_air_blk_insts(B),
+                    Ntm,
+                    xa_air_blk_attrs(B)
+                ), Acc)
+            )
+    end.
+
+%% Normalize `"user_str"` traps across all functions in `fns` for post-diet AIR verification.
+% local
+xa_be_wasm_diet_norm_ustr_fns(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Fn = al_car(Fns),
+            Bs = xa_air_fn_blocks(Fn),
+            xa_be_wasm_diet_norm_ustr_fns(
+                al_cdr(Fns),
+                al_cons(xa_air_mk_fn(
+                    xa_air_fn_name(Fn),
+                    xa_air_fn_params(Fn),
+                    xa_air_fn_rets(Fn),
+                    xa_air_fn_effects(Fn),
+                    xa_air_fn_caps(Fn),
+                    xa_be_wasm_diet_norm_ustr_blks(Bs, 0, xa_air_v_nblks(Bs), nil),
+                    xa_air_fn_valtbl(Fn),
+                    xa_air_fn_valord(Fn),
+                    xa_air_fn_blkidx(Fn),
+                    xa_air_fn_attrs(Fn)
+                ), Acc)
+            )
+    end.
+
+%% Verify post-diet AIR module `m` with `xa-air-verify-mod-opts` after normalizing internal `user_str` traps.
+% local
+xa_be_wasm_diet_verify_post(M) ->
+    M1 = xa_air_mk_mod(
+        xa_air_mod_name(M),
+        xa_air_mod_data(M),
+        xa_be_wasm_diet_norm_ustr_fns(xa_air_mod_funcs(M), nil),
+        xa_air_mod_attrs(M)
+    ),
+    Chk = xa_air_verify_mod_opts(M1, true),
+    case al_truthy(al_car(Chk)) of
+        true -> true;
+        false -> error(("post-diet AIR verify failed: " ++ xa_air_drv_join_errs(al_nth(1, Chk), "")))
+    end.
+
+%% CLI self-test (`alien-compiler --call xa-be-wasm-diet-neg-selftest-cli`) verifying all negative diamond/guard/dedup
+%% counterexamples stay un-rewritten and positive rewrites pass `xa-air-verify-mod-opts` post-diet.
+% !caps: (!io !try)
+xa_be_wasm_diet_neg_selftest_cli() ->
+    Pa = xa_air_parse_mod(xa_be_wasm_diet_neg_fixture_a()),
+    Ma = case al_truthy(xa_air_err_p(Pa)) of
+        true -> error(al_cdr(Pa));
+        false -> al_cdr(Pa)
+    end,
+    Ca = xa_air_verify_mod_opts(Ma, true),
+    _A0 = case al_truthy(al_car(Ca)) of
+        true -> true;
+        false -> error(xa_air_drv_join_errs(al_nth(1, Ca), ""))
+    end,
+    Pb = xa_air_parse_mod(xa_be_wasm_diet_neg_fixture_b()),
+    Mb0 = case al_truthy(xa_air_err_p(Pb)) of
+        true -> error(al_cdr(Pb));
+        false -> al_cdr(Pb)
+    end,
+    Cb = xa_air_verify_mod_opts(Mb0, true),
+    _B0 = case al_truthy(al_car(Cb)) of
+        true -> true;
+        false -> error(xa_air_drv_join_errs(al_nth(1, Cb), ""))
+    end,
+    Dmb = xa_air_build_data_map_loop(xa_air_mod_data(Mb0), #{}),
+    Mb = xa_be_wasm_spec_print_mod(Mb0, Dmb),
+    TdCmp = [nil, nil, nil, nil, nil, nil, nil, nil, al_put(#{}, "compact", true)],
+    TdDbg = [nil, nil, nil, nil, nil, nil, nil, nil, al_put(al_put(#{}, "compact", true), "dbg", true)],
+    Oa = xa_be_wasm_spec_f64_mod(Ma, nil, TdCmp),
+    Ob = xa_be_wasm_spec_f64_mod(Mb, nil, TdCmp),
+    Obd = xa_be_wasm_spec_f64_mod(Mb, nil, TdDbg),
+    _V1 = xa_be_wasm_diet_verify_post(Oa),
+    _V2 = xa_be_wasm_diet_verify_post(Ob),
+    _V3 = xa_be_wasm_diet_verify_post(Obd),
+    Fa = xa_air_mod_funcs(Oa),
+    Fb = xa_air_mod_funcs(Ob),
+    Fbd = xa_air_mod_funcs(Obd),
+    Ok = case (not al_truthy(xa_be_wasm_diet_fn_calls_p(al_nth(0, Fa), "rt_wasm_vref1"))) of
+        true ->
+            case (not al_truthy(xa_be_wasm_diet_fn_calls_p(al_nth(1, Fa), "rt_wasm_vref1"))) of
+                true ->
+                    case (not al_truthy(xa_be_wasm_diet_fn_calls_p(al_nth(2, Fa), "rt_b_vec_len"))) of
+                        true ->
+                            case (xa_air_v_nblks(xa_air_fn_blocks(al_nth(3, Fa))) =:= 6) of
+                                true ->
+                                    case (xa_air_v_nblks(xa_air_fn_blocks(al_nth(4, Fa))) =:= 6) of
+                                        true ->
+                                            case (not al_truthy(xa_be_wasm_diet_fn_calls_p(al_nth(0, Fb), "rt_wasm_match_adt2"))) of
+                                                true ->
+                                                    case (not al_truthy(xa_be_wasm_diet_fn_calls_p(al_nth(1, Fb), "rt_wasm_chk_adt"))) of
+                                                        true ->
+                                                            case (xa_air_v_nblks(xa_air_fn_blocks(al_nth(2, Fb))) =:= 3) of
+                                                                true ->
+                                                                    case (xa_air_v_nblks(xa_air_fn_blocks(al_nth(3, Fb))) =:= 2) of
+                                                                        true ->
+                                                                            case (xa_air_v_nblks(xa_air_fn_blocks(al_nth(3, Fbd))) =:= 3) of
+                                                                                true ->
+                                                                                    xa_be_wasm_diet_fn_calls_p(al_nth(4, Fb), "rt_wasm_match_adt2");
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    case al_truthy(Ok) of
+        true ->
+            print("[PASS] wasm compact diet negative/positive + post-diet AIR verify self-test"),
+            0;
+        false -> error("wasm compact diet negative/positive assertion failed")
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -1246,6 +1843,32 @@ al_truthy(_) -> true.
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
+
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 

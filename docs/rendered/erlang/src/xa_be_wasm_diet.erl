@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 118 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 122 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_build_rt/9, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
 
@@ -923,6 +923,94 @@ xa_be_wasm_diet_error_routines() ->
             [attrs, noguard],
             ['if', ['!=', ['and', ['val->i64', v], 7], 2], ['call-void', "rt_err_type"]],
             [ret]
+        ],
+        [
+            routine,
+            "rt_wasm_chk_pair",
+            [[v, val]],
+            '->',
+            nil,
+            [attrs, noguard],
+            ['if', ['!=', ['and', ['val->i64', v], 7], 1], ['call-void', "rt_err_pair"]],
+            [ret]
+        ],
+        [
+            routine,
+            "rt_wasm_chk_sub",
+            [[v, val], [sub, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[w, i64, ['val->i64', v]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['!=', ['and', w, 7], 5],
+                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], sub]
+                    ],
+                    ['call-void', "rt_err_type"]
+                ]
+            ],
+            [ret]
+        ],
+        [
+            routine,
+            "rt_wasm_vref0",
+            [[v, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[p, ptr, ['i64->ptr', ['-', ['val->i64', v], 5]]]],
+                [
+                    'if',
+                    ['==', ['and', [load, i64, p, 0], 248], 104],
+                    [ret, [load, val, p, 16]],
+                    [ret, [load, val, p, 8]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_wasm_vref1",
+            [[v, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_b_vec_ref", v, ['i64->val', 8]]
+        ],
+        [
+            routine,
+            "rt_wasm_match_adt2",
+            [[v, val], [vlen, val], [t0, i64], [t1, i64], [ma, val], [mf, val]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[lf, i64, ['val->i64', vlen]]],
+                ['if', ['<', lf, 8], ['call-void', "rt_wasm_error_str", mf]],
+                [
+                    'let',
+                    [[tg, i64, ['val->i64', [call, "rt_wasm_vref0", v]]]],
+                    [
+                        'if',
+                        ['==', tg, t0],
+                        [progn, ['if', ['!=', lf, 16], ['call-void', "rt_wasm_error_str", ma]], [ret, 1]]
+                    ],
+                    [
+                        'if',
+                        ['==', tg, t1],
+                        [progn, ['if', ['!=', lf, 16], ['call-void', "rt_wasm_error_str", ma]], [ret, 0]]
+                    ],
+                    ['call-void', "rt_wasm_error_str", mf],
+                    [ret, 0]
+                ]
+            ]
         ],
         [
             routine,
@@ -2918,115 +3006,51 @@ xa_be_wasm_diet_compact_heap_routines() ->
         ]
     ].
 
-%% Compact Wasm32 fixed-size vec allocators and deduplicated `rt_b_*` / `rt_fbip_*` typed-vector setters under `--wasm-compact`.
+%% Build one `rt_alloc_vecK_wasm` routine form for `k` slots (`params` = `(a b ...)`).
 % local
-xa_be_wasm_diet_compact_vec_routines() ->
+xa_be_wasm_diet_mk_alloc_vec_rt(K, Params) ->
+    Sz = al_wrap((16 + al_wrap((8 * K)))),
+    Hdr = (al_wrap((Sz bsl 8)) bor 104),
+    Pds = xa_be_wasm_diet_val_params(Params, nil),
+    Sts = xa_be_wasm_diet_vec_stores(Params, 16, nil),
+    [
+        routine,
+        ("rt_alloc_vec" ++ (al_str(K) ++ "_wasm")),
+        Pds,
+        '->',
+        [val],
+        ['let*' | [[[p, i64, [call, "rt_alloc", Sz]], [pp, ptr, ['i64->ptr', p]]] | [[store, i64, pp, 0, Hdr] | al_cons([store, i64, pp, 8, K], xa_append_fast(Sts, [[ret, ['i64->val', ['or', p, 5]]]]))]]]
+    ].
+
+%% Wrap parameter symbol list `ps` into `((p val) ...)` declarations.
+% local
+xa_be_wasm_diet_val_params(Ps, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_be_wasm_diet_val_params(al_cdr(Ps), al_cons([al_car(Ps), val], Acc))
+    end.
+
+%% Emit `(store val pp off p)` forms for each symbol in `ps`.
+% local
+xa_be_wasm_diet_vec_stores(Ps, Off, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_be_wasm_diet_vec_stores(
+                al_cdr(Ps),
+                al_wrap((Off + 8)),
+                al_cons([store, val, pp, Off, al_car(Ps)], Acc)
+            )
+    end.
+
+%% Build deduplicated `rt_tvec_set_<tag>_wasm` + `rt_b_<tag>_vec_set` + `rt_fbip_<tag>_vec_set` routines.
+% local
+xa_be_wasm_diet_mk_tvec_set(Tag, Sub, ErrFn, ConvTy, ConvFn, StTy, Stride, StExpr) ->
+    Wnm = ("rt_tvec_set_" ++ (Tag ++ "_wasm")),
     [
         [
             routine,
-            "rt_alloc_vec1_wasm",
-            [[a, val]],
-            '->',
-            [val],
-            [
-                'let*',
-                [[p, i64, [call, "rt_alloc", 24]], [pp, ptr, ['i64->ptr', p]]],
-                [store, i64, pp, 0, 6248],
-                [store, i64, pp, 8, 1],
-                [store, val, pp, 16, a],
-                [ret, ['i64->val', ['or', p, 5]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_alloc_vec2_wasm",
-            [[a, val], [b, val]],
-            '->',
-            [val],
-            [
-                'let*',
-                [[p, i64, [call, "rt_alloc", 32]], [pp, ptr, ['i64->ptr', p]]],
-                [store, i64, pp, 0, 8296],
-                [store, i64, pp, 8, 2],
-                [store, val, pp, 16, a],
-                [store, val, pp, 24, b],
-                [ret, ['i64->val', ['or', p, 5]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_alloc_vec3_wasm",
-            [[a, val], [b, val], [c, val]],
-            '->',
-            [val],
-            [
-                'let*',
-                [[p, i64, [call, "rt_alloc", 40]], [pp, ptr, ['i64->ptr', p]]],
-                [store, i64, pp, 0, 10344],
-                [store, i64, pp, 8, 3],
-                [store, val, pp, 16, a],
-                [store, val, pp, 24, b],
-                [store, val, pp, 32, c],
-                [ret, ['i64->val', ['or', p, 5]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_alloc_vec4_wasm",
-            [[a, val], [b, val], [c, val], [d, val]],
-            '->',
-            [val],
-            [
-                'let*',
-                [[p, i64, [call, "rt_alloc", 48]], [pp, ptr, ['i64->ptr', p]]],
-                [store, i64, pp, 0, 12392],
-                [store, i64, pp, 8, 4],
-                [store, val, pp, 16, a],
-                [store, val, pp, 24, b],
-                [store, val, pp, 32, c],
-                [store, val, pp, 40, d],
-                [ret, ['i64->val', ['or', p, 5]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_alloc_vec5_wasm",
-            [[a, val], [b, val], [c, val], [d, val], [e, val]],
-            '->',
-            [val],
-            [
-                'let*',
-                [[p, i64, [call, "rt_alloc", 56]], [pp, ptr, ['i64->ptr', p]]],
-                [store, i64, pp, 0, 14440],
-                [store, i64, pp, 8, 5],
-                [store, val, pp, 16, a],
-                [store, val, pp, 24, b],
-                [store, val, pp, 32, c],
-                [store, val, pp, 40, d],
-                [store, val, pp, 48, e],
-                [ret, ['i64->val', ['or', p, 5]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_tvec_copy_wasm",
-            [[v, val]],
-            '->',
-            [val],
-            [
-                'let*',
-                [
-                    [totb, i64, [shr, [load, i64, ['i64->ptr', ['-', ['val->i64', v], 5]], 0], 8]],
-                    [p, i64, [call, "rt_alloc", totb]]
-                ],
-                [memcpy, ['i64->ptr', p], ['i64->ptr', ['-', ['val->i64', v], 5]], totb],
-                [store, i64, ['i64->ptr', p], 0, ['and', [load, i64, ['i64->ptr', p], 0], -5]],
-                [ret, ['i64->val', ['or', p, 5]]]
-            ]
-        ],
-        [
-            routine,
-            "rt_tvec_set_f32_wasm",
+            Wnm,
             [[v, val], [idx, val], [val_v, val], [uniq, i64]],
             '->',
             [val],
@@ -3038,9 +3062,9 @@ xa_be_wasm_diet_compact_vec_routines() ->
                     [
                         'or',
                         ['!=', ['and', w, 7], 5],
-                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 88]
+                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], Sub]
                     ],
-                    [tailcall, "rt_w1d_err_not_f32v_val", w]
+                    [tailcall, ErrFn, w]
                 ],
                 ['if', ['!=', ['and', wi, 7], 0], [tailcall, "rt_prim_oob_val"]],
                 [
@@ -3051,7 +3075,7 @@ xa_be_wasm_diet_compact_vec_routines() ->
                     [
                         'let*',
                         [
-                            [fb, i32, [call, "rt_w1d_val_to_f32_bits", val_v]],
+                            [cv, ConvTy, [call, ConvFn, val_v]],
                             [
                                 c,
                                 val,
@@ -3068,7 +3092,7 @@ xa_be_wasm_diet_compact_vec_routines() ->
                                 ]
                             ]
                         ],
-                        [storex, i32, ['i64->ptr', ['-', ['val->i64', c], 5]], i, 4, 16, fb],
+                        [storex, StTy, ['i64->ptr', ['-', ['val->i64', c], 5]], i, Stride, 16, StExpr],
                         [ret, c]
                     ]
                 ]
@@ -3076,159 +3100,90 @@ xa_be_wasm_diet_compact_vec_routines() ->
         ],
         [
             routine,
-            "rt_b_f32_vec_set",
+            ("rt_b_" ++ (Tag ++ "_vec_set")),
             [[v, val], [idx, val], [val_v, val]],
             '->',
             [val],
             [attrs, noguard],
-            [tailcall, "rt_tvec_set_f32_wasm", v, idx, val_v, 0]
+            [tailcall, Wnm, v, idx, val_v, 0]
         ],
         [
             routine,
-            "rt_fbip_f32_vec_set",
+            ("rt_fbip_" ++ (Tag ++ "_vec_set")),
             [[v, val], [idx, val], [val_v, val]],
             '->',
             [val],
             [attrs, noguard],
-            [tailcall, "rt_tvec_set_f32_wasm", v, idx, val_v, 1]
-        ],
-        [
-            routine,
-            "rt_tvec_set_i32_wasm",
-            [[v, val], [idx, val], [val_v, val], [uniq, i64]],
-            '->',
-            [val],
-            [
-                'let',
-                [[w, i64, ['val->i64', v]], [wi, i64, ['val->i64', idx]]],
-                [
-                    'if',
-                    [
-                        'or',
-                        ['!=', ['and', w, 7], 5],
-                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 184]
-                    ],
-                    [tailcall, "rt_w1d_err_not_i32v_val", w]
-                ],
-                ['if', ['!=', ['and', wi, 7], 0], [tailcall, "rt_prim_oob_val"]],
-                [
-                    'let',
-                    [[i, i64, [sar, wi, 3]], [n, i64, [load, i64, ['i64->ptr', ['-', w, 5]], 8]]],
-                    ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                    ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]],
-                    [
-                        'let*',
-                        [
-                            [iv, i64, [call, "rt_w1d_val_to_i32", val_v]],
-                            [
-                                c,
-                                val,
-                                [
-                                    'if',
-                                    [
-                                        'and',
-                                        ['!=', uniq, 0],
-                                        ['!=', ['tc-load', sandbox], 2],
-                                        ['!=', [call, "rt_w1d_vec_writable", ['-', ['val->i64', v], 5]], 0]
-                                    ],
-                                    v,
-                                    [call, "rt_tvec_copy_wasm", v]
-                                ]
-                            ]
-                        ],
-                        [storex, i32, ['i64->ptr', ['-', ['val->i64', c], 5]], i, 4, 16, [trunc, i32, iv]],
-                        [ret, c]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_i32_vec_set",
-            [[v, val], [idx, val], [val_v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_tvec_set_i32_wasm", v, idx, val_v, 0]
-        ],
-        [
-            routine,
-            "rt_fbip_i32_vec_set",
-            [[v, val], [idx, val], [val_v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_tvec_set_i32_wasm", v, idx, val_v, 1]
-        ],
-        [
-            routine,
-            "rt_tvec_set_u8_wasm",
-            [[v, val], [idx, val], [val_v, val], [uniq, i64]],
-            '->',
-            [val],
-            [
-                'let',
-                [[w, i64, ['val->i64', v]], [wi, i64, ['val->i64', idx]]],
-                [
-                    'if',
-                    [
-                        'or',
-                        ['!=', ['and', w, 7], 5],
-                        ['!=', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 248]
-                    ],
-                    [tailcall, "rt_w1d_err_not_u8v_val", w]
-                ],
-                ['if', ['!=', ['and', wi, 7], 0], [tailcall, "rt_prim_oob_val"]],
-                [
-                    'let',
-                    [[i, i64, [sar, wi, 3]], [n, i64, [load, i64, ['i64->ptr', ['-', w, 5]], 8]]],
-                    ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                    ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]],
-                    [
-                        'let*',
-                        [
-                            [uv, i64, [call, "rt_w1d_val_to_u8", val_v]],
-                            [
-                                c,
-                                val,
-                                [
-                                    'if',
-                                    [
-                                        'and',
-                                        ['!=', uniq, 0],
-                                        ['!=', ['tc-load', sandbox], 2],
-                                        ['!=', [call, "rt_w1d_vec_writable", ['-', ['val->i64', v], 5]], 0]
-                                    ],
-                                    v,
-                                    [call, "rt_tvec_copy_wasm", v]
-                                ]
-                            ]
-                        ],
-                        [storex, i8, ['i64->ptr', ['-', ['val->i64', c], 5]], i, 1, 16, [trunc, i8, uv]],
-                        [ret, c]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_u8_vec_set",
-            [[v, val], [idx, val], [val_v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_tvec_set_u8_wasm", v, idx, val_v, 0]
-        ],
-        [
-            routine,
-            "rt_fbip_u8_vec_set",
-            [[v, val], [idx, val], [val_v, val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [tailcall, "rt_tvec_set_u8_wasm", v, idx, val_v, 1]
+            [tailcall, Wnm, v, idx, val_v, 1]
         ]
     ].
+
+%% Compact Wasm32 fixed-size vec allocators and deduplicated `rt_b_*` / `rt_fbip_*` typed-vector setters under `--wasm-compact`.
+% local
+xa_be_wasm_diet_compact_vec_routines() ->
+    xa_append_fast(
+        [
+            xa_be_wasm_diet_mk_alloc_vec_rt(1, [a]),
+            xa_be_wasm_diet_mk_alloc_vec_rt(2, [a, b]),
+            xa_be_wasm_diet_mk_alloc_vec_rt(3, [a, b, c]),
+            xa_be_wasm_diet_mk_alloc_vec_rt(4, [a, b, c, d]),
+            xa_be_wasm_diet_mk_alloc_vec_rt(5, [a, b, c, d, e]),
+            xa_be_wasm_diet_mk_alloc_vec_rt(6, [a, b, c, d, e, f]),
+            xa_be_wasm_diet_mk_alloc_vec_rt(7, [a, b, c, d, e, f, g]),
+            xa_be_wasm_diet_mk_alloc_vec_rt(8, [a, b, c, d, e, f, g, h]),
+            [
+                routine,
+                "rt_tvec_copy_wasm",
+                [[v, val]],
+                '->',
+                [val],
+                [
+                    'let*',
+                    [
+                        [totb, i64, [shr, [load, i64, ['i64->ptr', ['-', ['val->i64', v], 5]], 0], 8]],
+                        [p, i64, [call, "rt_alloc", totb]]
+                    ],
+                    [memcpy, ['i64->ptr', p], ['i64->ptr', ['-', ['val->i64', v], 5]], totb],
+                    [store, i64, ['i64->ptr', p], 0, ['and', [load, i64, ['i64->ptr', p], 0], -5]],
+                    [ret, ['i64->val', ['or', p, 5]]]
+                ]
+            ]
+        ],
+        xa_append_fast(
+            xa_be_wasm_diet_mk_tvec_set(
+                "f32",
+                88,
+                "rt_w1d_err_not_f32v_val",
+                i32,
+                "rt_w1d_val_to_f32_bits",
+                i32,
+                4,
+                cv
+            ),
+            xa_append_fast(
+                xa_be_wasm_diet_mk_tvec_set(
+                    "i32",
+                    184,
+                    "rt_w1d_err_not_i32v_val",
+                    i64,
+                    "rt_w1d_val_to_i32",
+                    i32,
+                    4,
+                    [trunc, i32, cv]
+                ),
+                xa_be_wasm_diet_mk_tvec_set(
+                    "u8",
+                    248,
+                    "rt_w1d_err_not_u8v_val",
+                    i64,
+                    "rt_w1d_val_to_u8",
+                    i8,
+                    1,
+                    [trunc, i8, cv]
+                )
+            )
+        )
+    ).
 
 %% Compact deduplicated FBIP beam and vector-batch entrypoints (in-place when unique, copy otherwise without pulling `rt_b_*`).
 % local
@@ -6574,7 +6529,7 @@ xa_be_wasm_spec_f64_fns(Fns, Cmod, St0, Acc) ->
             )
     end.
 
-%% Apply flow-sensitive numeric `(f64 x)` specialization (and `--wasm-compact` guard/alloc outlining) across `lmod`.
+%% Apply flow-sensitive numeric `(f64 x)` specialization (and `--wasm-compact` diamond/guard/alloc outlining) across `lmod`.
 xa_be_wasm_spec_f64_mod(Lmod, Cmod, Td) ->
     Tt = case (Cmod =:= nil orelse Cmod =:= []) of
         true -> nil;
@@ -6594,8 +6549,16 @@ xa_be_wasm_spec_f64_mod(Lmod, Cmod, Td) ->
         true -> nil;
         false -> al_nth(8, Td)
     end,
+    DbgP = ((not (Wo =:= nil orelse Wo =:= [])) andalso (not al_null(maps:get("dbg", Wo, nil)))),
     case ((not (Wo =:= nil orelse Wo =:= [])) andalso (not al_null(maps:get("compact", Wo, nil)))) of
-        true -> xa_be_wasm_diet_guards_mod(M1, xa_air_build_data_map_loop(xa_air_mod_data(M1), #{}));
+        true ->
+            M2 = xa_air_mk_mod(
+                xa_air_mod_name(M1),
+                xa_air_mod_data(M1),
+                xa_be_wasm_diet_diamonds_fns(xa_air_mod_funcs(M1), nil),
+                xa_air_mod_attrs(M1)
+            ),
+            xa_be_wasm_diet_guards_mod(M2, xa_air_build_data_map_loop(xa_air_mod_data(M2), #{}), DbgP);
         false -> M1
     end.
 

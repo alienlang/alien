@@ -101,7 +101,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-DESKTOP-GUIDE.md">Desktop Guide</a> · <a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a>)<br>
       • An early-stage capability OS spanning microkernels, mobile, and desktop, aiming to be the fastest, most secure OS.<br>
-      • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.15x</strong> C11 NVMe HAL leaf, <strong>2,990</strong> public Lean proofs.
+      • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.15x</strong> C11 NVMe HAL leaf, <strong>3,002</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -295,7 +295,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - **1.52x** faster 4xA100 70B Long-CoT Reasoning RL at **2.79x** less VRAM ([results](bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json))
 - **End-to-end RecSys, tabular/GBDT & multimodal (A100/H100/B300 · [full 88-chart scorecard](docs/benchmarks.md#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)):**
   - **145.4 us** 6-kernel (`605k req/s`, **1.73x-1.98x** serve / **2.72x-4.23x** train) and **218.0 us** 9-module HSTU+SwiGLU+AdamW (**1.82x-2.13x** serve / **1.35x-1.43x** train) RecSys pipelines ([6-kernel](bench/ml/results_a100_recsys_fullstack.json) · [9-module](bench/ml/results_a100_recsys_fullstack_v2.json))
-  - **1.15x-2.75x** faster fused `B=4096` DLRM, **1.08x-1.23x** Jagged HSTU, **1.22x-1.33x** Sparse MoE, **1.18x-1.19x** `ln_dwdb`, and **9.50x-14.32x** faster sparse-Adagrad DLRM training vs best-of-6 PyTorch `torch.compile+CUDAGraph` (**0** PyTorch wins on interleaved `PLAN_RUN`, `43/43` parity PASS; [results](bench/ml/results_a100_recsys.json))
+  - **1.15x-2.78x** faster fused `B=4096` DLRM, **1.10x-1.22x** Jagged HSTU, **1.22x-1.33x** Sparse MoE, **1.17x** `ln_dwdb`, **1.13x-1.42x** interleaved DLRM/HSTU infer & HSTU train, and **8.69x-12.59x** faster sparse-Adagrad DLRM training vs best-of-6 PyTorch `torch.compile+CUDAGraph` (**0** PyTorch wins across all `43` cells, `43/43` faster in raw latency, `43/43` parity PASS; [results](bench/ml/results_a100_recsys.json))
   - **3.05x-218.22x** faster GPU GBDT training (oblivious, leaf-wise `48.2 ms/tree` at 5M rows, and `T=4/8` multi-task) and **11.60x-73.60x** faster 100-tree inference ([oblivious](bench/ml/results_a100_gbdt_oblivious.json) · [leaf-wise](bench/ml/results_a100_gbdt_hist_leafwise.json) · [multi-task](bench/ml/results_a100_gbdt_multitask.json))
   - **11.8x-22.2x** faster Whisper Large v3, **1.13x-1.82x** Qwen3-VL ViT, and **1.07x-1.29x** Flux.1-Schnell ([results](bench/ml/results_a100_multimodal_oss.json))
   - Fused RecSys (`HSTU`, `EmbeddingBag`, `MMoE`, `DCN-V2`), tabular (`PLE`/`Flash-NODE`), `QKV+RoPE`, `SwiGLU`, `AdamW`, FP8 quant, and norm kernels beat PyTorch 2.8 Manual CUDAGraph by **1.2x-15.7x** ([all kernel benchmarks](docs/benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards))
@@ -954,7 +954,7 @@ ORDER BY region ASC;
 
 ## 8. Operating System (AlienOS)
 
-**AlienOS (`lib/os*.aln`, 233 modules)** is an early-stage, three-layer capability operating system and SDK spanning microkernels, mobile, and desktop, aiming to become the world's fastest, most secure OS.
+**AlienOS (`lib/os*.aln`, 235 modules)** is an early-stage, three-layer capability operating system and SDK spanning microkernels, mobile, and desktop, aiming to become the world's fastest, most secure OS.
 It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU domains and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
 
 - **End-to-end KVM density, IPC & Ring-0 kernel speed ([Ring-0 KVM](bench/alien_os/kvm/README.md) · [density](bench/alien_os/density/README.md)):**
@@ -970,9 +970,9 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   - **Interactive Desktop Shell ([Live Desktop Demo](https://alienlang.github.io/alien/desktop/), [Desktop Guide](docs/ALIEN-OS-DESKTOP-GUIDE.md), `examples/alien_os/desktop/`, `examples/alien_os/desktop_hw/`):** zero-import Wasm32 desktop kernel hosting live compiled TC1 app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser` with commit-only `SUB` and lazy V16 HTML5 engine, `Inspector` with live Attack Lab), TCB Launcher/Consent/SAK overlays, and a live `1280x800` bare-metal `/dev/kvm` target running freestanding compiled Alien Ring-0 decision kernels with Ring-3 CR3 isolation, LAPIC preemption, VirtIO-Blk persistence, TPM 2.0 CRB NV anti-rollback, and VirtIO-Input pointer confinement
   - **AlienKey Credential Vault & Blind Agent Auth ([v1 Design](docs/ALIEN-OS-VAULT-DESIGN.md) · [v2 Design](docs/ALIEN-OS-VAULT-V2-DESIGN.md) · [results](bench/alien_os/alienvault_results.json)):** stateful `vaultd` (`134.7 KiB` gz9 zero-import Wasm32, `13.2 KiB` `alien_key.wasm`, iOS 26.0 Safari verified) with TCB-consented blind auth, `UV=1` Passkeys, and `AOSVLTSYNC1` E2E sync (**3.18x** faster 19 MiB `Argon2id` and **2.12x** faster RFC 8452 `AES-256-GCM-SIV` than OpenSSL `3.5.9`; **139** public / **162** total Lean 4.36.0 proofs, `0` secret bytes exposed to agents)
 - **Formally verified & hardened:**
-  - **2,990 public (3,582 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`, plus **64 public / 108 total** V2 `AOSW2` composed Whole-OS proofs in `bench/verify/whole_v2/`)
+  - **3,002 public (3,609 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`, plus **64 public / 108 total** V2 `AOSW2` composed Whole-OS proofs in `bench/verify/whole_v2/`)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **227** public (**258** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
-  - **2,548** public decision-kernel, stateful Boot/Keystore/Init (**569** public / **577** total), wrapper, protocol, media, compositor, session, V2 shell, and end-to-end desktop (**573** public / **750** total), Capstone bridge (**92** public / **112** total), and composed whole-OS proofs across AlienFS, Boot, HW-HAL, Desktop, AlienNet & Wireless, and the Whole-OS layer
+  - **2,560** public decision-kernel, stateful Boot/Keystore/Init (**569** public / **577** total), wrapper, protocol, media, compositor, session, V2 shell, and end-to-end desktop (**573** public / **750** total), Capstone bridge (**92** public / **112** total), and composed whole-OS proofs across AlienFS, Boot, HW-HAL, Desktop, AlienNet & Wireless, and the Whole-OS layer
   - **106** extracted Layer-0 declarations (**0 `sorry`**)
   - **1,687** negative MIR exploit tests (`1,055` x86-64 + `632` AArch64)
   - **200k-step** differential fuzzer

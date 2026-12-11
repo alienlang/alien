@@ -904,6 +904,34 @@
 (def- golden-codec () -> i64 3625221585)
 (def- golden-model () -> i64 429734930)
 
+;; Builds n single-sample distinct-timestamp SeriesData items sharing one group label (regression for O(M x N) group-by).
+(def- mk-misaligned-group ((i i64) (n i64) (lbl (list ix/Label)) (acc (list db/SeriesData))) -> (list db/SeriesData)
+  (if (fx> i n) acc
+    (let ((ts (i64-vec-make 1 (fx* (fx- (fx+ n 1) i) 10)))
+          (vs (f64-vec-make 1 (f64 (fx- (fx+ n 1) i)))))
+      (mk-misaligned-group (fx+ i 1) n lbl (cons (db/make-seriesdata lbl (g/make-samples ts vs)) acc)))))
+
+;; Checks ts[i] == (i+1)*10 and vs[i] == f64(i+1) across 0..n-1.
+(def- misaligned-vals-ok? ((ts i64-vec) (vs f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((and (= (i64-vec-ref ts i) (fx* (fx+ i 1) 10)) (f64= (f64-vec-ref vs i) (f64 (fx+ i 1))))
+     (misaligned-vals-ok? ts vs (fx+ i 1) n))
+    (t nil)))
+
+;; Verifies large misaligned (>8 series, distinct timestamps) group-by stays linear-log and exact.
+(def- misaligned-group-ok? () -> bool
+  (let* ((lbl (list (ix/make-label "env" "prod")))
+         (ds (mk-misaligned-group 1 2000 lbl nil)))
+    (match (db/tsdb-group-by ds (list "env") 'sum)
+      ((r/Ok gs)
+       (if (and (pairp gs) (null (cdr gs)))
+         (let* ((sm (db/seriesdata-samples (car gs)))
+                (ts (g/samples-ts sm)) (vs (g/samples-vals sm)))
+           (and (fx= (i64-vec-len ts) 2000) (misaligned-vals-ok? ts vs 0 2000)))
+         nil))
+      (_ nil))))
+
 ;; Entry point: "ALL_TESTS_PASSED <codec digest> <model digest>" or the first failure.
 (def main () -> str
   (cond
@@ -914,6 +942,7 @@
     ((not (int-codec?)) "FAIL: integer codec")
     ((not (matchers?)) "FAIL: matchers and selectors")
     ((not (payload-ok?)) "FAIL: NaN payload through the engine")
+    ((not (misaligned-group-ok?)) "FAIL: misaligned group-by")
     (t (match (series-loop 0 100008 (g/default-limits) 2166136261)
          ((r/Err e) (cat "FAIL: series " e))
          ((r/Ok hc)

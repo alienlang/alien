@@ -35,8 +35,16 @@
     t1tlsreqout-tx-bytes-sent t1tlsreqout-rx-bytes-read t1tlsreqout-tx-wire
     ;; Qualification gates, envelope verification & boot
     t1-tls-hard-heap-cap-present-p t1-tls-production-ready-p
+    t1-tls-production-qualified-p
     t1-tls-static-bufs-new t1-tls-envelope-valid-p t1-tls-touch-backing-pages
-    t1-tls-boot-production t1-tls-boot-test-stub
+    t1-tls-boot-production t1-tls-boot-production-v2 t1-tls-boot-test-stub
+    ;; Wave 2 live production TlsSansIoPortV2 state & real peer exchange (Section 4.1)
+    T1TlsLiveState make-t1tlslivestate t1tlslivestate-p
+    t1tlslivestate-loop t1tlslivestate-port-v2 t1tlslivestate-host-linux-qual
+    t1tlslivestate-hard-heap-cap-ok t1tlslivestate-allow-ca t1tlslivestate-hal-snap-reader
+    t1-tls-live-with-hal-snap-reader
+    t1-tls-live-submit-request t1-tls-live-emit-alert-cut
+    t1-tls-live-run-peer-exchange t1-tls-live-run-peer-exchange-with-hook
     ;; Request admission (strictly via os_net_core_v2/net-request-v2) & full S1..S9 exchange
     t1-tls-loop-submit-request t1-tls-loop-run-exchange
     t1-tls-loop-close-orderly t1-tls-loop-invalidate
@@ -150,6 +158,44 @@
   (def t1-tls-production-ready-p () -> bool
     (and (tls/tls-sans-io-port-live-p) (t1-tls-hard-heap-cap-present-p)))
 
+  ;; Wave 2 qualification gate: lifts ERR_NOSYS ONLY when BOTH a verified live TlsSansIoPortV2
+  ;; passing tls-sans-io-port-self-test-p is injected AND either host-Linux qualification mode
+  ;; (--gc-size 64K /proc/self/smaps) or a verified bare-metal hard heap cap is active.
+  ;; Bare-metal without hard-heap-cap-ok == t ALWAYS returns nil (fail-closed ERR_NOSYS).
+  (def t1-tls-production-qualified-p ((port-opt (res/Option tls/TlsSansIoPortV2))
+                                      (host-linux-qual bool) (hard-heap-cap-ok bool)) -> bool
+    (and (tls/tls-sans-io-port-v2-live-p port-opt)
+         (or host-linux-qual hard-heap-cap-ok)))
+
+  ;; Wave 2 live production executor state wrapping T1TlsLoopState with verified TlsSansIoPortV2
+  ;; and a live HAL entropy seqlock snapshot reader callback.
+  (struct T1TlsLiveState
+    (loop T1TlsLoopState)
+    (port-v2 tls/TlsSansIoPortV2)
+    (host-linux-qual bool)
+    (hard-heap-cap-ok bool)
+    (allow-ca bool)
+    (hal-snap-reader (fn (i64) ent/HalEntropySnap)))
+
+  ;; Build a default HAL entropy seqlock snapshot reader inspecting live HalEntropyStateV2.
+  (def- default-hal-snap-reader ((e ent/HalEntropyStateV2)) -> (fn (i64) ent/HalEntropySnap)
+    (lambda ((_i i64)) -> ent/HalEntropySnap
+      (ent/make-halentropysnap
+        2 2
+        (ent/halentropystatev2-restore-id-lo e)
+        (ent/halentropystatev2-restore-id-hi e)
+        (ent/halentropystatev2-reseed-epoch e)
+        (ent/halentropystatev2-health-ok e)
+        (ent/halentropystatev2-post-restore-reseeded e))))
+
+  ;; Attach a caller/hardware HAL seqlock snapshot reader to T1TlsLiveState.
+  (def t1-tls-live-with-hal-snap-reader ((live T1TlsLiveState)
+                                         (reader (fn (i64) ent/HalEntropySnap))) -> T1TlsLiveState
+    (make-t1tlslivestate
+      (t1tlslivestate-loop live) (t1tlslivestate-port-v2 live)
+      (t1tlslivestate-host-linux-qual live) (t1tlslivestate-hard-heap-cap-ok live)
+      (t1tlslivestate-allow-ca live) reader))
+
   ;; Allocate the itemized T1-TLS static buffer set matching Section 7.2 capacities.
   (def t1-tls-static-bufs-new () -> T1TlsStaticBufs
     (make-t1tlsstaticbufs
@@ -222,6 +268,32 @@
     (cond
       ((not (cs/net-broker-is-t1-tls-p broker)) (res/Err "ERR_ARG"))
       (t (res/Err "ERR_NOSYS"))))
+
+  ;; Wave 2 migrated production T1-TLS boot: lifts ERR_NOSYS ONLY when BOTH a verified live
+  ;; TlsSansIoPortV2 passing tls-sans-io-port-self-test-p is injected AND either host-linux-qual
+  ;; (--gc-size 64K /proc/self/smaps) OR bare-metal hard-heap-cap-ok is active.
+  (def t1-tls-boot-production-v2 ((broker cs/NetBrokerState) (entropy ent/HalEntropyStateV2)
+                                  (link (res/Option hlink/HalLinkState))
+                                  (port-opt (res/Option tls/TlsSansIoPortV2))
+                                  (host-linux-qual bool) (hard-heap-cap-ok bool)
+                                  (allow-ca bool) (now-ms i64))
+    -> (res/Result T1TlsLiveState str)
+    (cond
+      ((not (cs/net-broker-is-t1-tls-p broker)) (res/Err "ERR_ARG"))
+      ((not (t1-tls-production-qualified-p port-opt host-linux-qual hard-heap-cap-ok))
+       (res/Err "ERR_NOSYS"))
+      (t
+       (match port-opt
+         ((res/None) (res/Err "ERR_NOSYS"))
+         ((res/Some pv2)
+          (let* ((bufs (t1-tls-static-bufs-new))
+                 (pp (pipe/net-pipe-with-now (pipe/net-pipe-new broker t) now-ms))
+                 (tc (tcp/os-net-tcp-conn-empty 1 (T1-TLS-TCP-RX-RING-BYTES) (T1-TLS-TCP-TX-RING-BYTES)))
+                 (tw (tcp/os-net-tcp-tw-table-new (T1-TLS-MAX-TW-TOMBSTONES)))
+                 (lp (make-t1tlsloopstate pp tc tw (res/None) bufs entropy link 1 now-ms t)))
+            (res/Ok (make-t1tlslivestate
+                      lp pv2 host-linux-qual hard-heap-cap-ok allow-ca
+                      (default-hal-snap-reader entropy)))))))))
 
   ;; Boot an offline deterministic T1-TLS test-stub executor over shared NetPipeState (1 conn / 8 TW).
   (def t1-tls-boot-test-stub ((broker cs/NetBrokerState) (entropy ent/HalEntropyStateV2)
@@ -348,15 +420,56 @@
                      (res/Err (pipe/piperesult-code s5))
                      (res/Ok (cons (pipe/piperesult-pipe s5) (cons cid rt)))))))))))))
 
-  ;; Open TCP + native TLS inside the loop (never accepting caller-forged TLS state), complete
-  ;; handshake over os_net_tcp, and commit S6 session-ready on NetPipeState.
+  ;; Internal bundle returned by open-tcp-tls-and-s6 / live-open-tcp-tls-s6 threading post-draw
+  ;; entropy state and allocated ephemeral local port forward into the exchange & returned state.
+  (struct LiveOpenRes
+    (pp pipe/NetPipeState)
+    (tls tls/TlsSansIoState)
+    (tcp tcp/TcpConn)
+    (tw tcp/TcpTwTable)
+    (entropy ent/HalEntropyStateV2)
+    (local-port i64))
+
+  ;; Derive IP address family (4 or 6) directly from RouteChoice src-addr.
+  (def- route-family ((rt route/RouteChoice)) -> i64
+    (let ((src (route/routechoice-src-addr rt)))
+      (if (or (fx= (len src) 16) (fx>= (string-find src ":" 0) 0)) 6 4)))
+
+  ;; True iff RouteChoice routes via an off-link gateway (next-hop != "" and != peer-addr).
+  (def- route-offlink-p ((rt route/RouteChoice)) -> bool
+    (let ((nh (route/routechoice-next-hop rt)))
+      (and (not (equal nh "")) (not (equal nh (route/routechoice-peer-addr rt))))))
+
+  ;; Read live interface MTU from NetBrokerState (default 1500 when absent).
+  (def- live-ifc-mtu ((br cs/NetBrokerState) (ifc-id i64)) -> i64
+    (let ((ifc (get-or (cs/netbrokerstate-ifcs br) ifc-id nil)))
+      (if (and (not (null ifc)) (fx> (cs/netinterfacestate-mtu ifc) 0))
+        (cs/netinterfacestate-mtu ifc)
+        1500)))
+
+  ;; True iff NetBrokerState is currently quarantined or FS-quarantine-latched.
+  (def- broker-quarantined-p ((br cs/NetBrokerState)) -> bool
+    (or (not (fx= (cs/netbrokerstate-quar-state br) 0))
+        (cs/netbrokerstate-fs-quar-latched br)))
+
+  ;; Pick first broker-generated ephemeral port not busy in TcpTwTable (0 if all exhausted).
+  (def- pick-free-ephemeral-port ((cands (list i64)) (tw tcp/TcpTwTable) (ifc-id i64)
+                                  (family i64) (src-addr str) (peer-addr str)
+                                  (peer-port i64) (now-ms i64)) -> i64
+    (cond
+      ((null cands) 0)
+      ((not (tcp/os-net-tcp-tw-busy-p tw ifc-id family src-addr (car cands) peer-addr peer-port now-ms))
+       (car cands))
+      (t (pick-free-ephemeral-port (cdr cands) tw ifc-id family src-addr peer-addr peer-port now-ms))))
+
+  ;; Legacy v2-test-only TCP + TLS open helper: draws seed32 + ISN from HalEntropyStateV2,
+  ;; sources ConnRecord/RouteChoice/ephemeral-port fields live, and commits S6 session-ready.
   (def- open-tcp-tls-and-s6 ((pp pipe/NetPipeState) (tw0 tcp/TcpTwTable) (bufs T1TlsStaticBufs)
                              (e0 ent/HalEntropyStateV2) (port tls/TlsSansIoPort)
                              (cid i64) (hid i64) (hgen i64) (rt route/RouteChoice)
                              (pu url/ParsedUrl) (server-hs-rec str)
                              (fresh-time abi/NetTimeInterval) (now-ms i64))
-    -> (res/Result (pair pipe/NetPipeState
-                         (pair tls/TlsSansIoState (pair tcp/TcpConn tcp/TcpTwTable))) str)
+    -> (res/Result LiveOpenRes str)
     (let* ((br (pipe/netpipestate-broker pp))
            (conn (get (cs/netbrokerstate-conns br) cid))
            (slot (get (cs/netbrokerstate-slots br) (cs/connrecord-slot-id conn)))
@@ -366,68 +479,121 @@
            (pins (find-pinset-loop (prof/netpolicy-pinsets pol) (cs/netcaprecord-pin-set-id slot)))
            (sni (if (url/parsedurl-host-ip pu) "" (url/parsedurl-host pu)))
            (cfg (tls/make-tlssansioconfig cap-tls kex sni "http/1.1" nil pins nil nil 100))
-           (lo (ent/halentropystatev2-restore-id-lo e0))
-           (hi (ent/halentropystatev2-restore-id-hi e0))
-           (rep (ent/halentropystatev2-reseed-epoch e0))
-           (hok (ent/halentropystatev2-health-ok e0))
-           (reader (lambda ((_i i64)) -> ent/HalEntropySnap
-                     (ent/make-halentropysnap 2 2 lo hi rep hok t)))
-           (seed-r (ent/hal-entropy-draw-bytes-v2 e0 32 reader)))
-      (match seed-r
+           (reader (default-hal-snap-reader e0)))
+      (match (ent/hal-entropy-draw-bytes-v2 e0 32 reader)
         ((res/Err e) (res/Err e))
         ((res/Ok seed-pr)
-         (let* ((seed32 (ent/entropydrawticket-bytes (cdr seed-pr)))
-                (c0 (tcp/os-net-tcp-conn-empty 1 (T1-TLS-TCP-RX-RING-BYTES) (T1-TLS-TCP-TX-RING-BYTES)))
-                (op (tcp/os-net-tcp-open c0 tw0 t t 10000 1 nil 1 1 1 1 lo hi rep 1 1 4
-                                         (route/routechoice-src-addr rt) 49152
-                                         (route/routechoice-peer-addr rt) (url/parsedurl-port pu)
-                                         1500 nil t now-ms))
-                (synack (tcp/make-tcpsegment (url/parsedurl-port pu) 49152 50000 10001 5 18 16384 0 0 1460 ""))
-                (est (tcp/os-net-tcp-on-segment (tcp/tcpstepout-conn op) (tcp/tcpstepout-tw-table op)
-                                                synack (fx+ now-ms 5) 0 10)))
-           (match (tls/os-net-tls-native-open-with-port
-                    port cfg cap-tls (prof/PROFILE-T1-TLS) (t1tlsstaticbufs-tls-bufs bufs)
-                    seed32 lo hi rep)
+         (let ((e1 (car seed-pr))
+               (seed32 (ent/entropydrawticket-bytes (cdr seed-pr))))
+           (match (ent/hal-entropy-draw-u32-v2 e1 reader)
              ((res/Err e) (res/Err e))
-             ((res/Ok tls0)
-              (let* ((p1 (tls/os-net-tls-native-pump-tx-to-tcp
-                           tls0 (tcp/tcpstepout-conn est) (tcp/tcpstepout-tw-table est)
-                           (T1-TLS-TCP-TX-RING-BYTES) (fx+ now-ms 10) lo hi rep hok)))
-                (if (not (equal (tls/tlstcpstepoutcome-err-code p1) ""))
-                  (res/Err (tls/tlstcpstepoutcome-err-code p1))
-                  (let* ((fo (tls/tls-sans-io-feed-ciphertext
-                               (tls/tlstcpstepoutcome-tls p1) server-hs-rec (len server-hs-rec)
-                               nil fresh-time)))
-                    (if (not (equal (tls/tlsfeedoutcome-err-code fo) ""))
-                      (res/Err (tls/tlsfeedoutcome-err-code fo))
-                      (let* ((p2 (tls/os-net-tls-native-pump-tx-to-tcp
-                                   (tls/tlsfeedoutcome-state fo)
-                                   (tls/tlstcpstepoutcome-tcp p1) (tls/tlstcpstepoutcome-tw p1)
-                                   (T1-TLS-TCP-TX-RING-BYTES) (fx+ now-ms 15) lo hi rep hok)))
-                        (if (or (not (equal (tls/tlstcpstepoutcome-err-code p2) ""))
-                                (not (tls/tlssansiostate-conn-open (tls/tlstcpstepoutcome-tls p2))))
-                          (res/Err (if (equal (tls/tlstcpstepoutcome-err-code p2) "")
-                                     "ERR_STATE" (tls/tlstcpstepoutcome-err-code p2)))
-                          (match (tls/tlssansiostate-peer-facts (tls/tlstcpstepoutcome-tls p2))
-                            ((res/None) (res/Err "ERR_NET_PROTO"))
-                            ((res/Some pf)
-                             (let ((s6 (pipe/net-s6-session-ready
-                                         pp cid hid hgen
-                                         (tls/tlspeerfacts-tls-ver pf)
-                                         (b01 (tls/tlspeerfacts-chain-ok pf))
-                                         (b01 (tls/tlspeerfacts-san-ok pf))
-                                         (b01 (tls/tlspeerfacts-pin-ok pf))
-                                         (b01 (tls/tlspeerfacts-kex-hybrid pf))
-                                         (b01 (equal (tls/tlspeerfacts-alpn pf) "http/1.1"))
-                                         (b01 (tls/tlspeerfacts-resumed pf))
-                                         (b01 (tls/tlssansiostate-k15-verified
-                                                (tls/tlstcpstepoutcome-tls p2))))))
-                               (if (not (pipe/piperesult-ok s6))
-                                 (res/Err (pipe/piperesult-code s6))
-                                 (res/Ok (cons (pipe/piperesult-pipe s6)
-                                               (cons (tls/tlstcpstepoutcome-tls p2)
-                                                     (cons (tls/tlstcpstepoutcome-tcp p2)
-                                                           (tls/tlstcpstepoutcome-tw p2))))))))))))))))))))))
+             ((res/Ok isn-pr)
+              (let* ((e2 (car isn-pr))
+                     (isn (car (cdr isn-pr)))
+                     (lo (ent/halentropystatev2-restore-id-lo e2))
+                     (hi (ent/halentropystatev2-restore-id-hi e2))
+                     (rep (ent/halentropystatev2-reseed-epoch e2))
+                     (hok (ent/halentropystatev2-health-ok e2))
+                     (fam (route-family rt))
+                     (offlink (route-offlink-p rt))
+                     (iid (cs/connrecord-ifc-id conn))
+                     (iep (cs/connrecord-ifc-epoch conn))
+                     (pport (url/parsedurl-port pu))
+                     (cands (route/route-s4-candidate-ports
+                              0 (fx+ (fx* (cs/connrecord-op-id conn) 131) isn) nil))
+                     (lport (pick-free-ephemeral-port
+                              cands tw0 iid fam (route/routechoice-src-addr rt)
+                              (route/routechoice-peer-addr rt) pport now-ms)))
+                (if (fx<= lport 0)
+                  (res/Err "ERR_LIMIT")
+                  (let* ((c0 (tcp/os-net-tcp-conn-empty
+                               1 (T1-TLS-TCP-RX-RING-BYTES) (T1-TLS-TCP-TX-RING-BYTES)))
+                         (op (tcp/os-net-tcp-open
+                               c0 tw0 (ent/hal-entropy-v2-available-p e2) t isn 1
+                               (broker-quarantined-p br)
+                               (cs/connrecord-conn-id conn) (cs/connrecord-conn-gen conn)
+                               (cs/connrecord-slot-id conn) (cs/connrecord-slot-epoch conn)
+                               lo hi rep iid iep fam (route/routechoice-src-addr rt) lport
+                               (route/routechoice-peer-addr rt) pport
+                               (live-ifc-mtu br iid) offlink t now-ms))
+                         (ack-n (fxand (fx+ isn 1) 4294967295))
+                         (synack (tcp/make-tcpsegment pport lport 50000 ack-n 5 18 16384 0 0 1460 ""))
+                         (est (tcp/os-net-tcp-on-segment
+                                (tcp/tcpstepout-conn op) (tcp/tcpstepout-tw-table op)
+                                synack (fx+ now-ms 5) 0 10)))
+                    (match (tls/os-net-tls-native-open-with-port
+                             port cfg cap-tls (prof/PROFILE-T1-TLS) (t1tlsstaticbufs-tls-bufs bufs)
+                             seed32 lo hi rep)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok tls0)
+                       (let* ((p1 (tls/os-net-tls-native-pump-tx-to-tcp
+                                    tls0 (tcp/tcpstepout-conn est) (tcp/tcpstepout-tw-table est)
+                                    (T1-TLS-TCP-TX-RING-BYTES) (fx+ now-ms 10) lo hi rep hok)))
+                         (if (not (equal (tls/tlstcpstepoutcome-err-code p1) ""))
+                           (progn
+                             (tls/os-net-tls-native-invalidate
+                               (tls/tlstcpstepoutcome-tls p1) (tls/tlstcpstepoutcome-tcp p1)
+                               (tls/tlstcpstepoutcome-tw p1) (tls/tlstcpstepoutcome-err-code p1))
+                             (res/Err (tls/tlstcpstepoutcome-err-code p1)))
+                           (let* ((fo (tls/tls-sans-io-feed-ciphertext
+                                        (tls/tlstcpstepoutcome-tls p1) server-hs-rec
+                                        (len server-hs-rec) nil fresh-time)))
+                             (if (not (equal (tls/tlsfeedoutcome-err-code fo) ""))
+                               (progn
+                                 (tls/os-net-tls-native-invalidate
+                                   (tls/tlsfeedoutcome-state fo) (tls/tlstcpstepoutcome-tcp p1)
+                                   (tls/tlstcpstepoutcome-tw p1) (tls/tlsfeedoutcome-err-code fo))
+                                 (res/Err (tls/tlsfeedoutcome-err-code fo)))
+                               (let* ((p2 (tls/os-net-tls-native-pump-tx-to-tcp
+                                            (tls/tlsfeedoutcome-state fo)
+                                            (tls/tlstcpstepoutcome-tcp p1) (tls/tlstcpstepoutcome-tw p1)
+                                            (T1-TLS-TCP-TX-RING-BYTES) (fx+ now-ms 15) lo hi rep hok)))
+                                 (if (or (not (equal (tls/tlstcpstepoutcome-err-code p2) ""))
+                                         (not (tls/tlssansiostate-conn-open
+                                                (tls/tlstcpstepoutcome-tls p2))))
+                                   (let ((ec (if (equal (tls/tlstcpstepoutcome-err-code p2) "")
+                                               "ERR_STATE" (tls/tlstcpstepoutcome-err-code p2))))
+                                     (progn
+                                       (tls/os-net-tls-native-invalidate
+                                         (tls/tlstcpstepoutcome-tls p2)
+                                         (tls/tlstcpstepoutcome-tcp p2)
+                                         (tls/tlstcpstepoutcome-tw p2) ec)
+                                       (res/Err ec)))
+                                   (match (tls/tlssansiostate-peer-facts
+                                            (tls/tlstcpstepoutcome-tls p2))
+                                     ((res/None)
+                                      (progn
+                                        (tls/os-net-tls-native-invalidate
+                                          (tls/tlstcpstepoutcome-tls p2)
+                                          (tls/tlstcpstepoutcome-tcp p2)
+                                          (tls/tlstcpstepoutcome-tw p2) "ERR_NET_PROTO")
+                                        (res/Err "ERR_NET_PROTO")))
+                                     ((res/Some pf)
+                                      (let ((s6 (pipe/net-s6-session-ready
+                                                  pp cid hid hgen
+                                                  (tls/tlspeerfacts-tls-ver pf)
+                                                  (b01 (tls/tlspeerfacts-chain-ok pf))
+                                                  (b01 (tls/tlspeerfacts-san-ok pf))
+                                                  (b01 (tls/tlspeerfacts-pin-ok pf))
+                                                  (b01 (tls/tlspeerfacts-kex-hybrid pf))
+                                                  (b01 (equal (tls/tlspeerfacts-alpn pf) "http/1.1"))
+                                                  (b01 (tls/tlspeerfacts-resumed pf))
+                                                  (b01 (tls/tlssansiostate-k15-verified
+                                                         (tls/tlstcpstepoutcome-tls p2))))))
+                                        (if (not (pipe/piperesult-ok s6))
+                                          (progn
+                                            (tls/os-net-tls-native-invalidate
+                                              (tls/tlstcpstepoutcome-tls p2)
+                                              (tls/tlstcpstepoutcome-tcp p2)
+                                              (tls/tlstcpstepoutcome-tw p2)
+                                              (pipe/piperesult-code s6))
+                                            (res/Err (pipe/piperesult-code s6)))
+                                          (res/Ok (make-liveopenres
+                                                    (pipe/piperesult-pipe s6)
+                                                    (tls/tlstcpstepoutcome-tls p2)
+                                                    (tls/tlstcpstepoutcome-tcp p2)
+                                                    (tls/tlstcpstepoutcome-tw p2)
+                                                    e2 lport))))))))))))))))))))))))
 
   ;; Simulate peer TCP ACK clearing tx-buf so bounded 8 KiB TX ring can drain multi-chunk requests.
   (def- ack-tcp-tx-ring ((c tcp/TcpConn) (tw tcp/TcpTwTable) (now-ms i64)) -> (pair tcp/TcpConn tcp/TcpTwTable)
@@ -559,133 +725,134 @@
               (pipe/net-pipe-with-broker pp (cs/netcallresult-state pub))
               hid hgen body (fx+ off n)))))))
 
-  ;; Execute an end-to-end T1-TLS exchange wired through the full shared os_net_core_pipe S1..S9
-  ;; pipeline: net-request-v2 admission -> S1 -> S3 -> S4 -> S5 -> TCP & TLS open inside loop ->
-  ;; S6 -> S8 TX (real staged head + body with Content-Length) -> S9 RX (pinned 4,096 B T1-TLS
-  ;; parser + os-net-rx-chunk-ok + K17 merge + M3) -> orderly close + conn/handle retirement.
+  ;; Legacy v2-test-stub-only T1-TLS exchange (production-mode == t fails closed ERR_NOSYS;
+  ;; all production/live v3 entrypoints MUST use t1-tls-live-run-peer-exchange with TlsSansIoPortV2).
   (def t1-tls-loop-run-exchange ((st T1TlsLoopState) (caller cs/NetCaller) (slot-id i64)
                                  (expected-slot-epoch i64) (raw-url str) (method str)
                                  (headers (list (pair str str))) (body str)
                                  (port tls/TlsSansIoPort) (server-hs-rec str)
                                  (server-resp-records str) (fresh-time abi/NetTimeInterval))
     -> T1TlsReqOut
-    (let ((sub-r (t1-tls-loop-submit-request st caller slot-id expected-slot-epoch
-                                             raw-url method headers body 0)))
-      (if (not (t1tlsreqout-ok sub-r))
-        sub-r
-        (let* ((st1 (t1tlsreqout-state sub-r))
-               (cr-opt (t1tlsreqout-call-res sub-r))
-               (pp0 (t1tlsloopstate-pipe st1))
-               (br0 (pipe/netpipestate-broker pp0))
-               (out0 (match cr-opt ((res/Some cr) (cs/netcallresult-outcome cr))
-                       ((res/None) (abi/make-netoutcome (abi/NetErrClean) "ERR_STATE" 0 0 0 0 "" 0 0 nil))))
-               (hid (abi/netoutcome-handle out0))
-               (hgen (abi/netoutcome-handle-gen out0))
-               (h-ent (get (cs/netbrokerstate-handles br0) hid))
-               (op-id (cs/nethandleentry-op-id h-ent))
-               (staged (get (cs/netbrokerstate-staged br0) op-id))
-               (pu (cs/netstagedreq-url staged))
-               (req-head (cs/netstagedreq-serialized staged))
-               (req-body (cs/netstagedreq-body staged))
-               (req-wire (cat req-head req-body))
-               (e0 (t1tlsloopstate-entropy st1))
-               (lo (ent/halentropystatev2-restore-id-lo e0))
-               (hi (ent/halentropystatev2-restore-id-hi e0))
-               (rep (ent/halentropystatev2-reseed-epoch e0))
-               (hok (ent/halentropystatev2-health-ok e0))
-               (now-ms (t1tlsloopstate-now-ms st1)))
-          (match (run-s1-to-s5 pp0 op-id hid hgen raw-url pu)
-            ((res/Err e)
-             (abort-exchange st1 pp0 (res/None) (t1tlsloopstate-tcp st1) (t1tlsloopstate-tw st1)
-                             (t1tlsloopstate-bufs st1) caller hid hgen 0 cr-opt e 0 ""))
-            ((res/Ok s5-ok)
-             (let* ((pp5 (car s5-ok))
-                    (cid (car (cdr s5-ok)))
-                    (rt (cdr (cdr s5-ok))))
-               (match (open-tcp-tls-and-s6 pp5 (t1tlsloopstate-tw st1) (t1tlsloopstate-bufs st1)
-                                           e0 port cid hid hgen rt pu server-hs-rec fresh-time now-ms)
-                 ((res/Err e)
-                  (abort-exchange st1 pp5 (res/None) (t1tlsloopstate-tcp st1) (t1tlsloopstate-tw st1)
-                                  (t1tlsloopstate-bufs st1) caller hid hgen cid cr-opt e 0 ""))
-                 ((res/Ok s6-ok)
-                  (let* ((pp6 (car s6-ok))
-                         (tls1 (car (cdr s6-ok)))
-                         (c1 (car (cdr (cdr s6-ok))))
-                         (tw1 (cdr (cdr (cdr s6-ok)))))
-                    (match (send-s8-unit pp6 cid t req-head tls1 c1 tw1 (fx+ now-ms 20) lo hi rep hok)
-                      ((res/Err e)
-                       (abort-exchange st1 pp6 (res/Some tls1) c1 tw1 (t1tlsloopstate-bufs st1)
-                                       caller hid hgen cid cr-opt e 0 ""))
-                      ((res/Ok hd-ok)
-                       (let* ((pp7 (car (car hd-ok)))
-                              (tls2 (cdr (car hd-ok)))
-                              (c2 (car (cdr hd-ok)))
-                              (tw2 (cdr (cdr hd-ok))))
-                         (match (send-s8-unit pp7 cid nil req-body tls2 c2 tw2 (fx+ now-ms 25) lo hi rep hok)
-                           ((res/Err e)
-                            (abort-exchange st1 pp7 (res/Some tls2) c2 tw2 (t1tlsloopstate-bufs st1)
-                                            caller hid hgen cid cr-opt e (len req-head) req-head))
-                           ((res/Ok bd-ok)
-                            (let* ((pp8 (car (car bd-ok)))
-                                   (tls3 (cdr (car bd-ok)))
-                                   (c3 (car (cdr bd-ok)))
-                                   (tw3 (cdr (cdr bd-ok)))
-                                   (tx-n (len req-wire))
-                                   (conn8 (get (cs/netbrokerstate-conns (pipe/netpipestate-broker pp8)) cid))
-                                   (max-resp (cs/connrecord-max-resp-bytes conn8))
-                                   (parser0 (h1c/os-net-http1-codec-resp-new
-                                              (equal method "HEAD") nil t max-resp)))
-                              (match (feed-and-parse-resp tls3 (t1tlsloopstate-bufs st1)
-                                                          server-resp-records 0 parser0 fresh-time 0)
-                                ((res/Err e)
-                                 (abort-exchange st1 pp8 (res/Some tls3) c3 tw3 (t1tlsloopstate-bufs st1)
-                                                 caller hid hgen cid cr-opt e tx-n req-wire))
-                                ((res/Ok dr)
-                                 (let* ((tls4 (car (car dr)))
-                                        (bufs4 (cdr (car dr)))
-                                        (step (car (cdr dr)))
-                                        (rx-n (cdr (cdr dr))))
-                                   (match step
-                                     ((h1c/CodecComplete hd bdy rxf _ _ _)
-                                      (let ((rxf-r (pipe/net-s9-rx-framing-charge pp8 cid rxf)))
-                                        (if (not (pipe/piperesult-ok rxf-r))
-                                          (abort-exchange st1 pp8 (res/Some tls4) c3 tw3 bufs4
-                                                          caller hid hgen cid cr-opt
-                                                          (pipe/piperesult-code rxf-r) tx-n req-wire)
-                                          (match (publish-rx-body-loop (pipe/piperesult-pipe rxf-r)
-                                                                       hid hgen bdy 0)
-                                            ((res/Err e)
-                                             (abort-exchange st1 (pipe/piperesult-pipe rxf-r)
-                                                             (res/Some tls4) c3 tw3 bufs4
-                                                             caller hid hgen cid cr-opt e tx-n req-wire))
-                                            ((res/Ok pp9)
-                                             (let ((m3 (pipe/net-s9-complete-m3 pp9 hid hgen cid hd)))
-                                               (if (not (pipe/piperesult-ok m3))
-                                                 (abort-exchange st1 (pipe/piperesult-pipe m3)
-                                                                 (res/Some tls4) c3 tw3 bufs4
-                                                                 caller hid hgen cid cr-opt
-                                                                 (pipe/piperesult-code m3) tx-n req-wire)
-                                                 (let* ((cl (tls/os-net-tls-native-close-orderly
-                                                              tls4 c3 tw3 (fx+ now-ms 30)))
-                                                        (pp-done (retire-and-close
-                                                                   (pipe/piperesult-pipe m3)
-                                                                   caller hid hgen cid))
-                                                        (st-done (make-t1tlsloopstate
-                                                                   pp-done
-                                                                   (tls/tlstcpstepoutcome-tcp cl)
-                                                                   (tls/tlstcpstepoutcome-tw cl)
-                                                                   (res/Some (tls/tlstcpstepoutcome-tls cl))
-                                                                   bufs4 e0 (t1tlsloopstate-link st1)
-                                                                   (t1tlsloopstate-next-dispatch-id st1)
-                                                                   (fx+ now-ms 30) nil)))
-                                                   (make-t1tlsreqout t "" st-done cr-opt (res/Some hd)
-                                                                     bdy tx-n rx-n req-wire)))))))))
-                                     ((h1c/CodecError code _)
-                                      (abort-exchange st1 pp8 (res/Some tls4) c3 tw3 bufs4
-                                                      caller hid hgen cid cr-opt code tx-n req-wire))
-                                     (_ (abort-exchange st1 pp8 (res/Some tls4) c3 tw3 bufs4
-                                                        caller hid hgen cid cr-opt "ERR_NET_PROTO"
-                                                        tx-n req-wire))))))))))))))))))))))
+    (if (t1tlsloopstate-production-mode st)
+      (make-t1tlsreqout nil "ERR_NOSYS" st (res/None) (res/None) "" 0 0 "")
+      (let ((sub-r (t1-tls-loop-submit-request st caller slot-id expected-slot-epoch
+                                               raw-url method headers body 0)))
+        (if (not (t1tlsreqout-ok sub-r))
+          sub-r
+          (let* ((st1 (t1tlsreqout-state sub-r))
+                 (cr-opt (t1tlsreqout-call-res sub-r))
+                 (pp0 (t1tlsloopstate-pipe st1))
+                 (br0 (pipe/netpipestate-broker pp0))
+                 (out0 (match cr-opt ((res/Some cr) (cs/netcallresult-outcome cr))
+                         ((res/None) (abi/make-netoutcome (abi/NetErrClean) "ERR_STATE" 0 0 0 0 "" 0 0 nil))))
+                 (hid (abi/netoutcome-handle out0))
+                 (hgen (abi/netoutcome-handle-gen out0))
+                 (h-ent (get (cs/netbrokerstate-handles br0) hid))
+                 (op-id (cs/nethandleentry-op-id h-ent))
+                 (staged (get (cs/netbrokerstate-staged br0) op-id))
+                 (pu (cs/netstagedreq-url staged))
+                 (req-head (cs/netstagedreq-serialized staged))
+                 (req-body (cs/netstagedreq-body staged))
+                 (req-wire (cat req-head req-body))
+                 (e0 (t1tlsloopstate-entropy st1))
+                 (lo (ent/halentropystatev2-restore-id-lo e0))
+                 (hi (ent/halentropystatev2-restore-id-hi e0))
+                 (rep (ent/halentropystatev2-reseed-epoch e0))
+                 (hok (ent/halentropystatev2-health-ok e0))
+                 (now-ms (t1tlsloopstate-now-ms st1)))
+            (match (run-s1-to-s5 pp0 op-id hid hgen raw-url pu)
+              ((res/Err e)
+               (abort-exchange st1 pp0 (res/None) (t1tlsloopstate-tcp st1) (t1tlsloopstate-tw st1)
+                               (t1tlsloopstate-bufs st1) caller hid hgen 0 cr-opt e 0 ""))
+              ((res/Ok s5-ok)
+               (let* ((pp5 (car s5-ok))
+                      (cid (car (cdr s5-ok)))
+                      (rt (cdr (cdr s5-ok))))
+                 (match (open-tcp-tls-and-s6 pp5 (t1tlsloopstate-tw st1) (t1tlsloopstate-bufs st1)
+                                             e0 port cid hid hgen rt pu server-hs-rec fresh-time now-ms)
+                   ((res/Err e)
+                    (abort-exchange st1 pp5 (res/None) (t1tlsloopstate-tcp st1) (t1tlsloopstate-tw st1)
+                                    (t1tlsloopstate-bufs st1) caller hid hgen cid cr-opt e 0 ""))
+                   ((res/Ok s6-ok)
+                    (let* ((pp6 (liveopenres-pp s6-ok))
+                           (tls1 (liveopenres-tls s6-ok))
+                           (c1 (liveopenres-tcp s6-ok))
+                           (tw1 (liveopenres-tw s6-ok))
+                           (e2 (liveopenres-entropy s6-ok)))
+                      (match (send-s8-unit pp6 cid t req-head tls1 c1 tw1 (fx+ now-ms 20) lo hi rep hok)
+                        ((res/Err e)
+                         (abort-exchange st1 pp6 (res/Some tls1) c1 tw1 (t1tlsloopstate-bufs st1)
+                                         caller hid hgen cid cr-opt e 0 ""))
+                        ((res/Ok hd-ok)
+                         (let* ((pp7 (car (car hd-ok)))
+                                (tls2 (cdr (car hd-ok)))
+                                (c2 (car (cdr hd-ok)))
+                                (tw2 (cdr (cdr hd-ok))))
+                           (match (send-s8-unit pp7 cid nil req-body tls2 c2 tw2 (fx+ now-ms 25) lo hi rep hok)
+                             ((res/Err e)
+                              (abort-exchange st1 pp7 (res/Some tls2) c2 tw2 (t1tlsloopstate-bufs st1)
+                                              caller hid hgen cid cr-opt e (len req-head) req-head))
+                             ((res/Ok bd-ok)
+                              (let* ((pp8 (car (car bd-ok)))
+                                     (tls3 (cdr (car bd-ok)))
+                                     (c3 (car (cdr bd-ok)))
+                                     (tw3 (cdr (cdr bd-ok)))
+                                     (tx-n (len req-wire))
+                                     (conn8 (get (cs/netbrokerstate-conns (pipe/netpipestate-broker pp8)) cid))
+                                     (max-resp (cs/connrecord-max-resp-bytes conn8))
+                                     (parser0 (h1c/os-net-http1-codec-resp-new
+                                                (equal method "HEAD") nil t max-resp)))
+                                (match (feed-and-parse-resp tls3 (t1tlsloopstate-bufs st1)
+                                                            server-resp-records 0 parser0 fresh-time 0)
+                                  ((res/Err e)
+                                   (abort-exchange st1 pp8 (res/Some tls3) c3 tw3 (t1tlsloopstate-bufs st1)
+                                                   caller hid hgen cid cr-opt e tx-n req-wire))
+                                  ((res/Ok dr)
+                                   (let* ((tls4 (car (car dr)))
+                                          (bufs4 (cdr (car dr)))
+                                          (step (car (cdr dr)))
+                                          (rx-n (cdr (cdr dr))))
+                                     (match step
+                                       ((h1c/CodecComplete hd bdy rxf _ _ _)
+                                        (let ((rxf-r (pipe/net-s9-rx-framing-charge pp8 cid rxf)))
+                                          (if (not (pipe/piperesult-ok rxf-r))
+                                            (abort-exchange st1 pp8 (res/Some tls4) c3 tw3 bufs4
+                                                            caller hid hgen cid cr-opt
+                                                            (pipe/piperesult-code rxf-r) tx-n req-wire)
+                                            (match (publish-rx-body-loop (pipe/piperesult-pipe rxf-r)
+                                                                         hid hgen bdy 0)
+                                              ((res/Err e)
+                                               (abort-exchange st1 (pipe/piperesult-pipe rxf-r)
+                                                               (res/Some tls4) c3 tw3 bufs4
+                                                               caller hid hgen cid cr-opt e tx-n req-wire))
+                                              ((res/Ok pp9)
+                                               (let ((m3 (pipe/net-s9-complete-m3 pp9 hid hgen cid hd)))
+                                                 (if (not (pipe/piperesult-ok m3))
+                                                   (abort-exchange st1 (pipe/piperesult-pipe m3)
+                                                                   (res/Some tls4) c3 tw3 bufs4
+                                                                   caller hid hgen cid cr-opt
+                                                                   (pipe/piperesult-code m3) tx-n req-wire)
+                                                   (let* ((cl (tls/os-net-tls-native-close-orderly
+                                                                tls4 c3 tw3 (fx+ now-ms 30)))
+                                                          (pp-done (retire-and-close
+                                                                     (pipe/piperesult-pipe m3)
+                                                                     caller hid hgen cid))
+                                                          (st-done (make-t1tlsloopstate
+                                                                     pp-done
+                                                                     (tls/tlstcpstepoutcome-tcp cl)
+                                                                     (tls/tlstcpstepoutcome-tw cl)
+                                                                     (res/Some (tls/tlstcpstepoutcome-tls cl))
+                                                                     bufs4 e2 (t1tlsloopstate-link st1)
+                                                                     (t1tlsloopstate-next-dispatch-id st1)
+                                                                     (fx+ now-ms 30) nil)))
+                                                     (make-t1tlsreqout t "" st-done cr-opt (res/Some hd)
+                                                                       bdy tx-n rx-n req-wire)))))))))
+                                       ((h1c/CodecError code _)
+                                        (abort-exchange st1 pp8 (res/Some tls4) c3 tw3 bufs4
+                                                        caller hid hgen cid cr-opt code tx-n req-wire))
+                                       (_ (abort-exchange st1 pp8 (res/Some tls4) c3 tw3 bufs4
+                                                          caller hid hgen cid cr-opt "ERR_NET_PROTO"
+                                                          tx-n req-wire)))))))))))))))))))))))
 
   ;; Orderly close of an active T1-TLS session (emits close_notify + FIN, then scrubs keys).
   (def t1-tls-loop-close-orderly ((st T1TlsLoopState)) -> T1TlsLoopState
@@ -772,6 +939,422 @@
   ;; Pure helper: sum anonymous rw-p GC mmap resident bytes from a /proc/self/smaps text snippet.
   (def t1-tls-parse-smaps-anon-gc-bytes ((txt str)) -> i64
     (smaps-sum-loop txt 0 nil 0))
+
+  ;; Submit a live production T1-TLS request strictly through os_net_core_v2/net-request-v2.
+  ;; Fails closed ERR_NOSYS unless both verified TlsSansIoPortV2 and qualification gate hold.
+  (def t1-tls-live-submit-request ((live T1TlsLiveState) (caller cs/NetCaller) (slot-id i64)
+                                   (expected-slot-epoch i64) (raw-url str) (method str)
+                                   (headers (list (pair str str))) (body str)
+                                   (redirect-limit i64)) -> (pair T1TlsLiveState T1TlsReqOut)
+    (let ((st (t1tlslivestate-loop live)))
+      (if (not (t1-tls-production-qualified-p
+                 (res/Some (t1tlslivestate-port-v2 live))
+                 (t1tlslivestate-host-linux-qual live)
+                 (t1tlslivestate-hard-heap-cap-ok live)))
+        (cons live (make-t1tlsreqout nil "ERR_NOSYS" st (res/None) (res/None) "" 0 0 ""))
+        (let* ((did (t1tlsloopstate-next-dispatch-id st))
+               (pp0 (t1tlsloopstate-pipe st))
+               (br0 (pipe/netpipestate-broker pp0))
+               (cr (corev2/net-request-v2 br0 caller slot-id expected-slot-epoch did
+                                          raw-url method headers body redirect-limit nil))
+               (br1 (cs/netcallresult-state cr))
+               (pp1 (pipe/net-pipe-with-broker pp0 br1))
+               (out (cs/netcallresult-outcome cr))
+               (st1 (make-t1tlsloopstate
+                      pp1 (t1tlsloopstate-tcp st) (t1tlsloopstate-tw st) (t1tlsloopstate-tls st)
+                      (t1tlsloopstate-bufs st) (t1tlsloopstate-entropy st) (t1tlsloopstate-link st)
+                      (fx+ did 1) (t1tlsloopstate-now-ms st) t))
+               (live1 (make-t1tlslivestate
+                        st1 (t1tlslivestate-port-v2 live) (t1tlslivestate-host-linux-qual live)
+                        (t1tlslivestate-hard-heap-cap-ok live) (t1tlslivestate-allow-ca live)
+                        (t1tlslivestate-hal-snap-reader live)))
+               (hid (abi/netoutcome-handle out))
+               (okp (and (fx> hid 0) (equal (abi/netoutcome-code out) ""))))
+          (cons live1
+                (make-t1tlsreqout okp (if okp "" (abi/netoutcome-code out)) st1
+                                  (res/Some cr) (res/None) "" 0 0 ""))))))
+
+  ;; Feed a list of peer TCP segments into os_net_tcp in order (real TCP peer exchange, no synthetic SYN-ACK).
+  (def- feed-peer-tcp-segs ((c tcp/TcpConn) (tw tcp/TcpTwTable) (segs (list tcp/TcpSegment))
+                            (now-ms i64)) -> (pair tcp/TcpConn tcp/TcpTwTable)
+    (if (null segs)
+      (cons c tw)
+      (let ((st (tcp/os-net-tcp-on-segment c tw (car segs) now-ms 0 10)))
+        (feed-peer-tcp-segs (tcp/tcpstepout-conn st) (tcp/tcpstepout-tw-table st)
+                            (cdr segs) (fx+ now-ms 1)))))
+
+  ;; Extract the first emitted outbound TCP segment from a TcpOutCmd list (if any).
+  (def- first-out-tcp-seg ((cmds (list tcp/TcpOutCmd)) (local-port i64) (peer-port i64))
+    -> (res/Option tcp/TcpSegment)
+    (cond
+      ((null cmds) (res/None))
+      (t
+       (match (car cmds)
+         ((tcp/TcpEmitSeg _ _ _ seq ack flags wnd mss payload _)
+          (res/Some (tcp/make-tcpsegment local-port peer-port seq ack 5 flags wnd 0 0 mss payload)))
+         (_ (first-out-tcp-seg (cdr cmds) local-port peer-port))))))
+
+  ;; Derive live cap-live, lease-ok, quarantined, and ifc-epoch-match from NetBrokerState + cid
+  ;; and enforce TL8 via tls-native-emit-alert-cut (ZERO hard-coded constants).
+  (def t1-tls-live-emit-alert-cut ((br cs/NetBrokerState) (cid i64)
+                                   (alert-bytes str) (orderly-close-auth bool)) -> str
+    (let ((conn (get-or (cs/netbrokerstate-conns br) cid nil)))
+      (if (null conn)
+        ""
+        (let* ((slot (get-or (cs/netbrokerstate-slots br) (cs/connrecord-slot-id conn) nil))
+               (ifc (get-or (cs/netbrokerstate-ifcs br) (cs/connrecord-ifc-id conn) nil))
+               (cap-live (and (not (null slot))
+                              (cs/netcaprecord-active slot)
+                              (fx= (cs/netcaprecord-slot-epoch slot)
+                                   (cs/connrecord-slot-epoch conn))))
+               (lease-ok (and (not (null slot))
+                              (let ((exp (cs/netcaprecord-lease-exp slot)))
+                                (or (fx= exp 0) (fx<= (cs/netbrokerstate-now-ms br) exp)))))
+               (quarantined (or (not (fx= (cs/netbrokerstate-quar-state br) 0))
+                                (cs/netbrokerstate-fs-quar-latched br)))
+               (ifc-epoch-match (and (not (null ifc))
+                                     (cs/netinterfacestate-ifc-up ifc)
+                                     (fx= (cs/netinterfacestate-ifc-epoch ifc)
+                                          (cs/connrecord-ifc-epoch conn)))))
+          (tls/tls-native-emit-alert-cut
+            alert-bytes orderly-close-auth cap-live lease-ok quarantined ifc-epoch-match)))))
+
+  ;; Forward every TcpEmitSeg in cmds to peer-tcp-step and feed returned peer segments into TCP.
+  (def- forward-tcp-cmds-to-peer ((c tcp/TcpConn) (tw tcp/TcpTwTable) (cmds (list tcp/TcpOutCmd))
+                                  (local-port i64) (peer-port i64)
+                                  (peer-tcp-step (fn (tcp/TcpSegment) (list tcp/TcpSegment)))
+                                  (now-ms i64)) -> (pair tcp/TcpConn tcp/TcpTwTable)
+    (if (null cmds)
+      (cons c tw)
+      (match (car cmds)
+        ((tcp/TcpEmitSeg _ _ _ seq ack flags wnd mss payload _)
+         (let* ((seg (tcp/make-tcpsegment local-port peer-port seq ack 5 flags wnd 0 0 mss payload))
+                (pr (feed-peer-tcp-segs c tw (peer-tcp-step seg) now-ms)))
+           (forward-tcp-cmds-to-peer (car pr) (cdr pr) (cdr cmds) local-port peer-port
+                                     peer-tcp-step (fx+ now-ms 1))))
+        (_ (forward-tcp-cmds-to-peer c tw (cdr cmds) local-port peer-port
+                                     peer-tcp-step now-ms)))))
+
+  ;; Scrub static buffers, invalidate TLS/TCP (if open), and retire conn/handle on every live error path.
+  (def- live-abort-err ((pp pipe/NetPipeState) (tls-opt (res/Option tls/TlsSansIoState))
+                        (c tcp/TcpConn) (tw tcp/TcpTwTable) (bufs T1TlsStaticBufs)
+                        (caller cs/NetCaller) (hid i64) (hgen i64) (cid i64)
+                        (err str)) -> (res/Result (pair T1TlsLiveState (pair str str)) str)
+    (let* ((_inv (match tls-opt
+                   ((res/None) (progn (tcp/os-net-tcp-invalidate c tw err) nil))
+                   ((res/Some ts) (progn (tls/os-net-tls-native-invalidate ts c tw err) nil))))
+           (_bufs-sc (scrub-static-bufs bufs))
+           (_pp-ret (retire-and-close pp caller hid hgen cid)))
+      (res/Err err)))
+
+  ;; Open live TCP + affine TlsSansIoPortV2 session derived strictly from broker slot/policy/route,
+  ;; drawing fresh seed32 + ISN via hal-snap-reader (threading updated entropy forward), driving
+  ;; ClientHello + peer HS + Client Finished through os_net_tcp, and committing S6 session-ready.
+  (def- live-open-tcp-tls-s6 ((live T1TlsLiveState) (pp pipe/NetPipeState)
+                              (cid i64) (hid i64) (hgen i64) (rt route/RouteChoice)
+                              (pu url/ParsedUrl) (ca-ders (list str))
+                              (peer-tcp-step (fn (tcp/TcpSegment) (list tcp/TcpSegment)))
+                              (fresh-time abi/NetTimeInterval))
+    -> (res/Result LiveOpenRes str)
+    (let* ((st (t1tlslivestate-loop live))
+           (pv2 (t1tlslivestate-port-v2 live))
+           (br (pipe/netpipestate-broker pp))
+           (conn (get (cs/netbrokerstate-conns br) cid))
+           (slot (get (cs/netbrokerstate-slots br) (cs/connrecord-slot-id conn)))
+           (pol (cs/netbrokerstate-policy br))
+           (cap-tls (cs/netcaprecord-tls-mode slot))
+           (kex (cs/netcaprecord-kex-policy slot))
+           (pins (find-pinset-loop (prof/netpolicy-pinsets pol) (cs/netcaprecord-pin-set-id slot)))
+           (sni (if (url/parsedurl-host-ip pu) "" (url/parsedurl-host pu)))
+           (cfg (tls/make-tlssansioconfig cap-tls kex sni "http/1.1" ca-ders pins nil nil 100))
+           (e0 (t1tlsloopstate-entropy st))
+           (now-ms (t1tlsloopstate-now-ms st))
+           (pport (url/parsedurl-port pu))
+           (reader (t1tlslivestate-hal-snap-reader live)))
+      (match (ent/hal-entropy-draw-bytes-v2 e0 32 reader)
+        ((res/Err e) (res/Err e))
+        ((res/Ok seed-pr)
+         (let ((e1 (car seed-pr))
+               (seed32 (ent/entropydrawticket-bytes (cdr seed-pr))))
+           (match (ent/hal-entropy-draw-u32-v2 e1 reader)
+             ((res/Err e) (res/Err e))
+             ((res/Ok isn-pr)
+              (let* ((e2 (car isn-pr))
+                     (isn (car (cdr isn-pr)))
+                     (lo (ent/halentropystatev2-restore-id-lo e2))
+                     (hi (ent/halentropystatev2-restore-id-hi e2))
+                     (rep (ent/halentropystatev2-reseed-epoch e2))
+                     (hok (ent/halentropystatev2-health-ok e2))
+                     (fam (route-family rt))
+                     (offlink (route-offlink-p rt))
+                     (iid (cs/connrecord-ifc-id conn))
+                     (iep (cs/connrecord-ifc-epoch conn))
+                     (tw0 (t1tlsloopstate-tw st))
+                     (cands (route/route-s4-candidate-ports
+                              0 (fx+ (fx* (cs/connrecord-op-id conn) 131) isn) nil))
+                     (lport (pick-free-ephemeral-port
+                              cands tw0 iid fam (route/routechoice-src-addr rt)
+                              (route/routechoice-peer-addr rt) pport now-ms)))
+                (if (fx<= lport 0)
+                  (res/Err "ERR_LIMIT")
+                  (let* ((c0 (tcp/os-net-tcp-conn-empty
+                               1 (T1-TLS-TCP-RX-RING-BYTES) (T1-TLS-TCP-TX-RING-BYTES)))
+                         (op (tcp/os-net-tcp-open
+                               c0 tw0 (ent/hal-entropy-v2-available-p e2) t isn 1
+                               (broker-quarantined-p br)
+                               (cs/connrecord-conn-id conn) (cs/connrecord-conn-gen conn)
+                               (cs/connrecord-slot-id conn) (cs/connrecord-slot-epoch conn)
+                               lo hi rep iid iep fam (route/routechoice-src-addr rt) lport
+                               (route/routechoice-peer-addr rt) pport
+                               (live-ifc-mtu br iid) offlink t now-ms))
+                         (est-pr (forward-tcp-cmds-to-peer
+                                   (tcp/tcpstepout-conn op) (tcp/tcpstepout-tw-table op)
+                                   (tcp/tcpstepout-cmds op) lport pport peer-tcp-step (fx+ now-ms 5))))
+                    (if (not (fx= (tcp/tcpconn-state (car est-pr)) 2))
+                      (res/Err "ERR_NET_RESET")
+                      (match (tls/os-net-tls-native-open-with-port-v2
+                               pv2 cfg cap-tls (prof/PROFILE-T1-TLS) (t1tlslivestate-allow-ca live)
+                               (t1tlsstaticbufs-tls-bufs (t1tlsloopstate-bufs st)) seed32 lo hi rep)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok tls0)
+                         (let* ((p1 (tls/os-net-tls-native-pump-tx-to-tcp
+                                      tls0 (car est-pr) (cdr est-pr)
+                                      (T1-TLS-TCP-TX-RING-BYTES) (fx+ now-ms 10) lo hi rep hok)))
+                           (if (not (equal (tls/tlstcpstepoutcome-err-code p1) ""))
+                             (progn
+                               (tls/os-net-tls-native-invalidate
+                                 (tls/tlstcpstepoutcome-tls p1) (tls/tlstcpstepoutcome-tcp p1)
+                                 (tls/tlstcpstepoutcome-tw p1) (tls/tlstcpstepoutcome-err-code p1))
+                               (res/Err (tls/tlstcpstepoutcome-err-code p1)))
+                             (let* ((hs-pr (forward-tcp-cmds-to-peer
+                                             (tls/tlstcpstepoutcome-tcp p1) (tls/tlstcpstepoutcome-tw p1)
+                                             (tls/tlstcpstepoutcome-cmds p1) lport pport
+                                             peer-tcp-step (fx+ now-ms 12)))
+                                    (rx-dr (tcp/os-net-tcp-drain-rx (car hs-pr) (T1-TLS-TCP-RX-RING-BYTES)
+                                                                    (fx+ now-ms 13)))
+                                    (c-hs (car rx-dr))
+                                    (hs-ct (cdr rx-dr))
+                                    (fo (tls/tls-sans-io-feed-ciphertext
+                                          (tls/tlstcpstepoutcome-tls p1) hs-ct (len hs-ct) nil fresh-time)))
+                               (if (or (not (equal (tls/tlsfeedoutcome-err-code fo) ""))
+                                       (not (fx= (tls/tlsfeedoutcome-status fo)
+                                                 (tls/TLS-FEED-HANDSHAKE-DONE))))
+                                 (let ((ec (if (equal (tls/tlsfeedoutcome-err-code fo) "")
+                                             "ERR_NET_PROTO" (tls/tlsfeedoutcome-err-code fo))))
+                                   (progn
+                                     (tls/os-net-tls-native-invalidate
+                                       (tls/tlsfeedoutcome-state fo) c-hs (cdr hs-pr) ec)
+                                     (res/Err ec)))
+                                 (let* ((p2 (tls/os-net-tls-native-pump-tx-to-tcp
+                                              (tls/tlsfeedoutcome-state fo) c-hs (cdr hs-pr)
+                                              (T1-TLS-TCP-TX-RING-BYTES) (fx+ now-ms 15) lo hi rep hok)))
+                                   (if (or (not (equal (tls/tlstcpstepoutcome-err-code p2) ""))
+                                           (not (tls/tlssansiostate-conn-open
+                                                  (tls/tlstcpstepoutcome-tls p2))))
+                                     (let ((ec (if (equal (tls/tlstcpstepoutcome-err-code p2) "")
+                                                 "ERR_STATE" (tls/tlstcpstepoutcome-err-code p2))))
+                                       (progn
+                                         (tls/os-net-tls-native-invalidate
+                                           (tls/tlstcpstepoutcome-tls p2) (tls/tlstcpstepoutcome-tcp p2)
+                                           (tls/tlstcpstepoutcome-tw p2) ec)
+                                         (res/Err ec)))
+                                     (let ((fin-pr (forward-tcp-cmds-to-peer
+                                                     (tls/tlstcpstepoutcome-tcp p2)
+                                                     (tls/tlstcpstepoutcome-tw p2)
+                                                     (tls/tlstcpstepoutcome-cmds p2) lport pport
+                                                     peer-tcp-step (fx+ now-ms 16))))
+                                       (match (tls/tlssansiostate-peer-facts
+                                                (tls/tlstcpstepoutcome-tls p2))
+                                         ((res/None)
+                                          (progn
+                                            (tls/os-net-tls-native-invalidate
+                                              (tls/tlstcpstepoutcome-tls p2) (car fin-pr) (cdr fin-pr)
+                                              "ERR_NET_PROTO")
+                                            (res/Err "ERR_NET_PROTO")))
+                                         ((res/Some pf)
+                                          (let ((s6 (pipe/net-s6-session-ready
+                                                      pp cid hid hgen
+                                                      (tls/tlspeerfacts-tls-ver pf)
+                                                      (b01 (tls/tlspeerfacts-chain-ok pf))
+                                                      (b01 (tls/tlspeerfacts-san-ok pf))
+                                                      (b01 (tls/tlspeerfacts-pin-ok pf))
+                                                      (b01 (tls/tlspeerfacts-kex-hybrid pf))
+                                                      (b01 (equal (tls/tlspeerfacts-alpn pf) "http/1.1"))
+                                                      (b01 (tls/tlspeerfacts-resumed pf))
+                                                      (b01 (tls/tlssansiostate-k15-verified
+                                                             (tls/tlstcpstepoutcome-tls p2))))))
+                                            (if (not (pipe/piperesult-ok s6))
+                                              (progn
+                                                (tls/os-net-tls-native-invalidate
+                                                  (tls/tlstcpstepoutcome-tls p2) (car fin-pr) (cdr fin-pr)
+                                                  (pipe/piperesult-code s6))
+                                                (res/Err (pipe/piperesult-code s6)))
+                                              (res/Ok (make-liveopenres
+                                                        (pipe/piperesult-pipe s6)
+                                                        (tls/tlstcpstepoutcome-tls p2)
+                                                        (car fin-pr) (cdr fin-pr)
+                                                        e2 lport))))))))))))))))))))))))))
+
+  ;; Send S8 request over TLS+TCP, receive & decrypt peer response from TCP RX buffer, apply
+  ;; live OrderlyCloseAuth alert post cut from read-only br-cut (never persisted into NetPipeState),
+  ;; close TCP, scrub TLS & static buffers (on both success and every error path), and retire.
+  (def- live-exchange-app-and-close
+      ((live T1TlsLiveState) (open-res LiveOpenRes) (caller cs/NetCaller)
+       (cid i64) (hid i64) (hgen i64) (pport i64) (req-wire str)
+       (peer-tcp-step (fn (tcp/TcpSegment) (list tcp/TcpSegment)))
+       (fresh-time abi/NetTimeInterval) (orderly-close-auth bool)
+       (pre-close-br (fn (cs/NetBrokerState) cs/NetBrokerState)))
+    -> (res/Result (pair T1TlsLiveState (pair str str)) str)
+    (let* ((st (t1tlslivestate-loop live))
+           (bufs (t1tlsloopstate-bufs st))
+           (pp6 (liveopenres-pp open-res))
+           (tls1 (liveopenres-tls open-res))
+           (c1 (liveopenres-tcp open-res))
+           (tw1 (liveopenres-tw open-res))
+           (e2 (liveopenres-entropy open-res))
+           (lport (liveopenres-local-port open-res))
+           (lo (ent/halentropystatev2-restore-id-lo e2))
+           (hi (ent/halentropystatev2-restore-id-hi e2))
+           (rep (ent/halentropystatev2-reseed-epoch e2))
+           (hok (ent/halentropystatev2-health-ok e2))
+           (now-ms (t1tlsloopstate-now-ms st))
+           (res-r (pipe/net-s8-tx-reserve pp6 cid t req-wire)))
+      (if (not (pipe/piperesult-ok res-r))
+        (live-abort-err pp6 (res/Some tls1) c1 tw1 bufs caller hid hgen cid (pipe/piperesult-code res-r))
+        (let* ((tid (pipe/piperesult-ticket-id res-r))
+               (htx (pipe/net-s8-htx-claim (pipe/piperesult-pipe res-r) cid tid)))
+          (if (not (pipe/piperesult-ok htx))
+            (live-abort-err (pipe/piperesult-pipe res-r) (res/Some tls1) c1 tw1 bufs
+                            caller hid hgen cid (pipe/piperesult-code htx))
+            (match (tls/tls-sans-io-write-plaintext tls1 req-wire (len req-wire))
+              ((res/Err e)
+               (live-abort-err (pipe/piperesult-pipe htx) (res/Some tls1) c1 tw1 bufs
+                               caller hid hgen cid e))
+              ((res/Ok wo)
+               (let* ((p-app (tls/os-net-tls-native-pump-tx-to-tcp
+                               (tls/tlswriteoutcome-state wo) c1 tw1
+                               (T1-TLS-TCP-TX-RING-BYTES) (fx+ now-ms 20) lo hi rep hok)))
+                 (if (not (equal (tls/tlstcpstepoutcome-err-code p-app) ""))
+                   (live-abort-err (pipe/piperesult-pipe htx)
+                                   (res/Some (tls/tlstcpstepoutcome-tls p-app))
+                                   (tls/tlstcpstepoutcome-tcp p-app) (tls/tlstcpstepoutcome-tw p-app)
+                                   bufs caller hid hgen cid (tls/tlstcpstepoutcome-err-code p-app))
+                   (let* ((pp7 (pipe/net-s8-tx-retire (pipe/piperesult-pipe htx) cid tid))
+                          (rx-pr (forward-tcp-cmds-to-peer
+                                   (tls/tlstcpstepoutcome-tcp p-app) (tls/tlstcpstepoutcome-tw p-app)
+                                   (tls/tlstcpstepoutcome-cmds p-app) lport pport
+                                   peer-tcp-step (fx+ now-ms 22)))
+                          (dr-rx (tcp/os-net-tcp-drain-rx (car rx-pr) (T1-TLS-TCP-RX-RING-BYTES)
+                                                          (fx+ now-ms 23)))
+                          (c-rx (car dr-rx))
+                          (app-ct (cdr dr-rx))
+                          (fo (tls/tls-sans-io-feed-ciphertext
+                                (tls/tlstcpstepoutcome-tls p-app) app-ct (len app-ct)
+                                nil fresh-time)))
+                     (if (not (equal (tls/tlsfeedoutcome-err-code fo) ""))
+                       (live-abort-err pp7 (res/Some (tls/tlsfeedoutcome-state fo))
+                                       c-rx (cdr rx-pr) bufs caller hid hgen cid
+                                       (tls/tlsfeedoutcome-err-code fo))
+                       (let* ((rd (tls/tls-sans-io-read-plaintext
+                                    (tls/tlsfeedoutcome-state fo)
+                                    (t1tlsstaticbufs-plaintext-out bufs)
+                                    (T1-TLS-PLAINTEXT-OUT-BYTES)))
+                              (pt (tls/tlsbytespan-data (tls/tlsreadoutcome-span rd)))
+                              (tls-rd (tls/tlsreadoutcome-state rd))
+                              (cn (tls/tls-sans-io-close-notify
+                                    tls-rd (tls/tls-span-new 84 (tls/TLS-SESSION-CTL-MAX-BYTES))
+                                    (tls/TLS-SESSION-CTL-MAX-BYTES)))
+                              ;; br-cut is read-only input to alert cut ONLY; NEVER persisted into pp-done.
+                              (br-cut (pre-close-br (pipe/netpipestate-broker pp7)))
+                              (cn-raw (if (equal (tls/tlsclosenotifyoutcome-err-code cn) "")
+                                        (tls/tlsbytespan-data (tls/tlsclosenotifyoutcome-span cn))
+                                        ""))
+                              (cn-wire (t1-tls-live-emit-alert-cut
+                                         br-cut cid cn-raw orderly-close-auth))
+                              (rid (tls/tlssansiostate-next-record-id tls-rd))
+                              (cl-step (if (fx> (len cn-wire) 0)
+                                         (tcp/os-net-tcp-local-close-with-ctl
+                                           c-rx (cdr rx-pr) cn-wire rid (fx+ now-ms 30))
+                                         (tcp/os-net-tcp-local-close
+                                           c-rx (cdr rx-pr) (fx+ now-ms 30))))
+                              (tls-sc (tls/tls-sans-io-scrub (tls/tlsclosenotifyoutcome-state cn)))
+                              (pp-done (retire-and-close pp7 caller hid hgen cid))
+                              (st-done (make-t1tlsloopstate
+                                         pp-done (tcp/tcpstepout-conn cl-step)
+                                         (tcp/tcpstepout-tw-table cl-step)
+                                         (res/Some tls-sc) (scrub-static-bufs bufs) e2
+                                         (t1tlsloopstate-link st) (t1tlsloopstate-next-dispatch-id st)
+                                         (fx+ now-ms 30) t))
+                              (live-done (make-t1tlslivestate
+                                           st-done (t1tlslivestate-port-v2 live)
+                                           (t1tlslivestate-host-linux-qual live)
+                                           (t1tlslivestate-hard-heap-cap-ok live)
+                                           (t1tlslivestate-allow-ca live)
+                                           (t1tlslivestate-hal-snap-reader live))))
+                         (res/Ok (cons live-done (cons pt cn-wire)))))))))))))))
+
+  ;; Execute a live production T1-TLS exchange with an optional read-only pre-close broker probe
+  ;; (for testing live cap/lease/quarantine/ifc-epoch revocation between seal and alert post cut;
+  ;; the probe's broker snapshot is NEVER saved into the returned NetPipeState).
+  (def t1-tls-live-run-peer-exchange-with-hook
+      ((live T1TlsLiveState) (caller cs/NetCaller) (slot-id i64)
+       (expected-slot-epoch i64) (raw-url str) (method str)
+       (headers (list (pair str str))) (body str) (ca-ders (list str))
+       (peer-tcp-step (fn (tcp/TcpSegment) (list tcp/TcpSegment)))
+       (fresh-time abi/NetTimeInterval) (orderly-close-auth bool)
+       (pre-close-br (fn (cs/NetBrokerState) cs/NetBrokerState)))
+    -> (res/Result (pair T1TlsLiveState (pair str str)) str)
+    (let ((sub-pr (t1-tls-live-submit-request
+                    live caller slot-id expected-slot-epoch raw-url method headers body 0)))
+      (if (not (t1tlsreqout-ok (cdr sub-pr)))
+        (res/Err (t1tlsreqout-code (cdr sub-pr)))
+        (let* ((live1 (car sub-pr))
+               (st1 (t1tlslivestate-loop live1))
+               (bufs1 (t1tlsloopstate-bufs st1))
+               (cr-opt (t1tlsreqout-call-res (cdr sub-pr)))
+               (pp0 (t1tlsloopstate-pipe st1))
+               (br0 (pipe/netpipestate-broker pp0))
+               (out0 (match cr-opt ((res/Some cr) (cs/netcallresult-outcome cr))
+                       ((res/None) (abi/make-netoutcome (abi/NetErrClean) "ERR_STATE" 0 0 0 0 "" 0 0 nil))))
+               (hid (abi/netoutcome-handle out0))
+               (hgen (abi/netoutcome-handle-gen out0))
+               (h-ent (get (cs/netbrokerstate-handles br0) hid))
+               (op-id (cs/nethandleentry-op-id h-ent))
+               (staged (get (cs/netbrokerstate-staged br0) op-id))
+               (pu (cs/netstagedreq-url staged))
+               (req-wire (cat (cs/netstagedreq-serialized staged) (cs/netstagedreq-body staged))))
+          (match (run-s1-to-s5 pp0 op-id hid hgen raw-url pu)
+            ((res/Err e)
+             (live-abort-err pp0 (res/None) (t1tlsloopstate-tcp st1) (t1tlsloopstate-tw st1)
+                             bufs1 caller hid hgen 0 e))
+            ((res/Ok s5-ok)
+             (let* ((pp5 (car s5-ok))
+                    (cid (car (cdr s5-ok)))
+                    (rt (cdr (cdr s5-ok))))
+               (match (live-open-tcp-tls-s6 live1 pp5 cid hid hgen rt pu ca-ders
+                                            peer-tcp-step fresh-time)
+                 ((res/Err e)
+                  (live-abort-err pp5 (res/None) (t1tlsloopstate-tcp st1) (t1tlsloopstate-tw st1)
+                                  bufs1 caller hid hgen cid e))
+                 ((res/Ok s6-ok)
+                  (live-exchange-app-and-close
+                    live1 s6-ok caller cid hid hgen (url/parsedurl-port pu) req-wire
+                    peer-tcp-step fresh-time orderly-close-auth pre-close-br))))))))))
+
+  ;; Execute a live production T1-TLS exchange through S1..S9, broker-derived policy/slot/route,
+  ;; real os_net_tcp ciphertext pumping, verified affine TlsSansIoPortV2 (with K10/K15/pin/CA/time
+  ;; verification & Ready cut), and live OrderlyCloseAuth alert post cut.
+  (def t1-tls-live-run-peer-exchange
+      ((live T1TlsLiveState) (caller cs/NetCaller) (slot-id i64)
+       (expected-slot-epoch i64) (raw-url str) (method str)
+       (headers (list (pair str str))) (body str) (ca-ders (list str))
+       (peer-tcp-step (fn (tcp/TcpSegment) (list tcp/TcpSegment)))
+       (fresh-time abi/NetTimeInterval) (orderly-close-auth bool))
+    -> (res/Result (pair T1TlsLiveState (pair str str)) str)
+    (t1-tls-live-run-peer-exchange-with-hook
+      live caller slot-id expected-slot-epoch raw-url method headers body ca-ders
+      peer-tcp-step fresh-time orderly-close-auth
+      (lambda ((b cs/NetBrokerState)) -> cs/NetBrokerState b)))
 
   ;; Measure attributed anonymous rw-p GC mmap resident bytes directly from /proc/self/smaps.
   ;; Uses with-arena so reading /proc/self/smaps itself does not inflate the managed GC heap.
