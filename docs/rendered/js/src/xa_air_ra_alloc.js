@@ -1027,11 +1027,7 @@ function xaAirRaLxCopyFitsP(occ, iv, rs, s) {
     (!(r === null))
       ? (
         (al_vec_ref(iv, 4n) === null)
-          ? (
-            (al_vec_ref(iv, 5n) === null)
-              ? ((!(al_eq(xaAirRaIvXp(iv), sym("csp")))) ? xaAirRaLxFitsClassP(occ, rs, s, r) : null)
-              : null
-          )
+          ? ((!(al_eq(xaAirRaIvXp(iv), sym("csp")))) ? xaAirRaLxFitsClassP(occ, rs, s, r) : null)
           : null
       )
       : null
@@ -1165,16 +1161,14 @@ function xaAirRaAllocSlot(actHeap, freeHeap, nextIdx, s, e) {
 
 /**
  * Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
- * (crossing no call, safepoint, or cold safepoint; traced and raw banks kept separate), or nil.
+ * (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
  */
 // local
 function xaAirRaSpillCcKey(iv, allowGcP) {
   const rk = xaAirRaRepKind(al_vec_ref(iv, 1n));
   if ((al_eq(rk, sym("simd")) || (al_len(iv) < 6n))) {
     return null;
-  } else if ((al_truthy(al_vec_ref(iv, 4n)) ||
-    al_truthy(al_vec_ref(iv, 5n)) ||
-    al_eq(xaAirRaIvXp(iv), sym("csp")))) {
+  } else if ((al_truthy(al_vec_ref(iv, 4n)) || al_eq(xaAirRaIvXp(iv), sym("csp")))) {
     return null;
   } else {
     return cons(xaAirRaIvClass(iv), ((al_truthy(allowGcP) && al_eq(rk, sym("val"))) ? sym("gc") : sym("raw")));
@@ -2229,7 +2223,10 @@ function xaAirRaLxStepHintsU(iv, s, rs, cm, cands, cmask, restIvs, cx, locMap, a
           (!(t2i === ti))
             ? (
               ((cm & al_wrap((1n << (t2i & 63n)))) === 0n)
-                ? xaAirRaLxFitsP(al_vec_ref(active, t2i), rs, s)
+                ? (() => {
+                  const t2occ = al_vec_ref(active, t2i);
+                  return al_or(xaAirRaLxFitsP(t2occ, rs, s), () => xaAirRaLxCopyFitsP(t2occ, iv, rs, s));
+                })()
                 : null
             )
             : null

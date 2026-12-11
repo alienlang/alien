@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 181 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3186,7 +3186,7 @@ func xaAirOptLDpRpo(rpo any, cfg any, inM any, exitM any, gsubst any, edits any,
 }
 
 // AIR-L dominating predicated value propagation, signed/unsigned interval folding, and pure CSE (`-O2`/`no-tc`/`noguard`).
-func xaAirOptLDomPropFn(fn any) any {
+func xaAirOptLDomPropCore(fn any) any {
 	attrs := xaAirFnAttrs(fn)
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
@@ -3222,6 +3222,11 @@ func xaAirOptLDomPropFn(fn any) any {
 			}
 		}
 	}
+}
+
+// (Wrapped entry point: runs normalized-index domination right after `xa-air-opt-l-dom-prop-core`.)
+func xaAirOptLDomPropFn(fn any) any {
+	return xaAirOptLNormIdxFn(xaAirOptLDomPropCore(fn))
 }
 
 // True when integer operand `y` has proven 3 trailing zero bits (multiple of 8: `l.val.bits` of a proven `(fix)` val,
@@ -5151,7 +5156,7 @@ func xaAirOptLicmWantP(c any, skipP any, cx any) any {
 									return alOr(
 										((!(alTruthy(alVecRef(cx, 5)))) && (!(alTruthy(alVecRef(cx, 10))))),
 										func() any {
-											return alAnd((!(alTruthy(alVecRef(cx, 11)))), func() any { return xaAirOptLicmLutStrP(c) })
+											return xaAirOptLicmLutStrP(c)
 										},
 									)
 								},
@@ -5169,10 +5174,10 @@ func xaAirOptLicmSmallHotP(bids any, bm any, blocks any, nb int64, ni int64) any
 	return xaAirOptLicmSmallHotLoop(bids, bm, blocks, nb, ni, 0)
 }
 
-// Tail-recursive bound check: hot_blks <= 32, hot_insts <= 200, total_blks <= 100 (prevents slow liveness on unrolled loops).
+// Tail-recursive bound check: hot_blks <= 64, hot_insts <= 700, total_blks <= 220 (covers unrolled LUT loops like base64).
 // local
 func xaAirOptLicmSmallHotLoop(bids any, bm any, blocks any, nb int64, ni int64, tot int64) any {
-	if ((nb > 32) || (ni > 200) || (tot > 100)) {
+	if ((nb > 64) || (ni > 700) || (tot > 220)) {
 		return nil
 	} else if (bids == nil) {
 		return true

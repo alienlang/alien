@@ -981,7 +981,6 @@ func xaAirRaLxCopyFitsP(_ occ: Any?, _ iv: Any?, _ rs: Any?, _ s: Any?) -> Any? 
     let r = xaAirRaIvCroot(iv)
     return (r != nil &&
         iv[4] == nil &&
-        iv[5] == nil &&
         !(xaAirRaIvXp(iv) == "csp") &&
         xaAirRaLxFitsClassP(occ, rs, s, r) != nil)
 }
@@ -1107,12 +1106,12 @@ func xaAirRaAllocSlot(_ actHeap: Any?, _ freeHeap: Any?, _ nextIdx: Any?, _ s: A
 }
 
 /// Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-/// (crossing no call, safepoint, or cold safepoint; traced and raw banks kept separate), or nil.
+/// (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
 private func xaAirRaSpillCcKey(_ iv: Any?, _ allowGcP: Any?) -> Any? {
     let rk = xaAirRaRepKind(iv[1])
     if (rk == "simd" || Int64(iv.count) < 6) {
         return nil
-    } else if (iv[4] != nil || iv[5] != nil || xaAirRaIvXp(iv) == "csp") {
+    } else if (iv[4] != nil || xaAirRaIvXp(iv) == "csp") {
         return nil
     } else {
         return (xaAirRaIvClass(iv), ((allowGcP != nil && rk == "val") ? "gc" : "raw"))
@@ -2211,7 +2210,10 @@ private func xaAirRaLxStepHintsU(_ iv: Any?, _ s: Int64, _ rs: Any?, _ cm: Any?,
         let t2Ok = (t2i >= 0 &&
             !(t2i == ti) &&
             (cm & (1 << t2i)) == 0 &&
-            xaAirRaLxFitsP(active[t2i], rs, s) != nil)
+            ({
+                let t2occ = active[t2i]
+                return (xaAirRaLxFitsP(t2occ, rs, s) != nil || xaAirRaLxCopyFitsP(t2occ, iv, rs, s) != nil)
+            }()) != nil)
         if (tiOk != nil && t2Ok != nil) {
             let hasLink = (xaAirRaIvEin(iv) != nil ||
                 xaAirRaIvEout(iv) != nil ||

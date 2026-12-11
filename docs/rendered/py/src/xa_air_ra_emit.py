@@ -1239,11 +1239,7 @@ def xa_air_ra_chk_precise_insts(minsts, i, blk_start, live, occ, loc_map, vrep_m
         coloc_p = (
             sp_p
             if al_truthy(sp_p)
-            else (
-                call_p
-                if al_truthy(call_p)
-                else (csp_p if al_truthy(csp_p) else al_bool((not al_num_eq((fl & 32), 0))))
-            )
+            else (csp_p if al_truthy(csp_p) else al_bool((not al_num_eq((fl & 32), 0))))
         )
         errs1a = (
             errs

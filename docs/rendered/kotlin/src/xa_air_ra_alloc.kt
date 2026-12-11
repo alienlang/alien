@@ -1134,7 +1134,6 @@ fun xaAirRaLxCopyFitsP(occ: Any?, iv: Any?, rs: Any?, s: Any?): Any? {
     val r = xaAirRaIvCroot(iv)
     return (r != null &&
         iv[4] == null &&
-        iv[5] == null &&
         !(xaAirRaIvXp(iv) == "csp") &&
         xaAirRaLxFitsClassP(occ, rs, s, r) != null)
 }
@@ -1279,14 +1278,14 @@ fun xaAirRaAllocSlot(actHeap: Any?, freeHeap: Any?, nextIdx: Any?, s: Any?, e: A
 }
 
 // Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-// (crossing no call, safepoint, or cold safepoint; traced and raw banks kept separate), or nil.
+// (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
 private fun xaAirRaSpillCcKey(iv: Any?, allowGcP: Any?): Any? {
     val rk = xaAirRaRepKind(iv[1])
     when {
         (rk == "simd" || iv.size < 6L) -> {
             return null
         }
-        (iv[4] != null || iv[5] != null || xaAirRaIvXp(iv) == "csp") -> {
+        (iv[4] != null || xaAirRaIvXp(iv) == "csp") -> {
             return null
         }
         else -> {
@@ -2478,7 +2477,10 @@ private fun xaAirRaLxStepHintsU(iv: Any?, s: Long, rs: Any?, cm: Any?, cands: An
         val t2Ok = (t2i >= 0L &&
             !(t2i == ti) &&
             (cm and (1L shl t2i)) == 0L &&
-            xaAirRaLxFitsP(active[t2i.toInt()], rs, s) != null)
+            run {
+                val t2occ = active[t2i.toInt()]
+                (xaAirRaLxFitsP(t2occ, rs, s) != null || xaAirRaLxCopyFitsP(t2occ, iv, rs, s) != null)
+            } != null)
         when {
             (tiOk != null && t2Ok != null) -> {
                 val hasLink = (xaAirRaIvEin(iv) != null ||

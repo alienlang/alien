@@ -2623,12 +2623,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto coloc_p = al_or(
       sp_p,
       [&]() -> AlVal {
-        return al_or(
-          call_p,
-          [&]() -> AlVal {
-            return al_or(csp_p, [&]() -> AlVal { return (!((fl & int64_t{32}) == int64_t{0})); });
-          }
-        );
+        return al_or(csp_p, [&]() -> AlVal { return (!((fl & int64_t{32}) == int64_t{0})); });
       }
     );
     const auto errs1a = [&]() -> AlVal {
