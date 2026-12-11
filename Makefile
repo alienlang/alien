@@ -1602,6 +1602,7 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 test-aliennet: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln; \
+	build/alien-run --lib-dir lib tests/run_crypto_wl_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wpa3_test.aln; \
