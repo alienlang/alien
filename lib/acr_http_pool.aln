@@ -222,6 +222,14 @@
         (strip-host-headers hdrs (cdr ks)
           (if (equal (hp/http-ascii-lower (hp/http-trim-ows k)) "host") acc (put acc k (get hdrs k)))))))
 
+  ;; Reject caller-controlled HTTP/1.1 framing and connection headers (case-insensitive, OWS-trimmed) so a
+  ;; caller cannot smuggle pipelined requests or desynchronize keep-alive state on a pooled connection.
+  (def- pool-h1-headers-safe-p ((headers (map str str)) (keys (list str))) -> bool
+    (if (null keys) t
+      (let ((name (hp/http-ascii-lower (hp/http-trim-ows (car keys)))))
+        (and (not (or (equal name "transfer-encoding") (equal name "content-length") (equal name "connection")))
+             (pool-h1-headers-safe-p headers (cdr keys))))))
+
   ;; Pool key binding partition-key, scheme, dial-ip, port, authority, body cap (an H2 connection's max-body) and,
   ;; for TLS, the full TLS scope digest; the "dial:" prefix keeps it disjoint from every legacy origin key.
   (def- dial-origin-key ((scheme str) (ip str) (port i64) (auth str) (part str) (topts (map sym str)) (cap i64))
@@ -629,9 +637,10 @@
                   (st1 (poolst-with-origins st0 (put (poolst-origins st0) origin o1)))
                   (g (grant-h1 st1 origin reply-to tok nil (originst-ticket o))))
              (if (cdr g) (car g) (abandon-h1 (car g) origin reply-to tok nil))))
-          (t
+          ((__acr_rt_pid_alive reply-to)
            (let ((o1 (originst-with-waiters o (append (originst-waiters o) (list (cons reply-to tok))))))
-             (poolst-with-origins st0 (put (poolst-origins st0) origin o1))))))))
+             (poolst-with-origins st0 (put (poolst-origins st0) origin o1))))
+          (t st0)))))
 
   ;; Handle an H2 (h2c or h2 over TLS) checkout request for origin, sharing non-draining slots up to max-streams.
   (def- coord-checkout-h2 ((st PoolSt) (origin str) (reply-to (pid PoolReply)) (tok i64) (now i64))
@@ -646,26 +655,26 @@
              (acq (h2-acquire-slot (originst-h2-slots o) max-s now nil))
              (slot (car acq)))
         (cond
+          ((not (__acr_rt_pid_alive reply-to)) st0)
           ((not (null slot))
-           (let ((st1 (track-lease
-                        (poolst-with-h2-streams-muxed
-                          (poolst-with-reuses
-                            (poolst-with-origins st0 (put (poolst-origins st0) origin (originst-with-h2-slots o (cdr acq))))
-                            (fx+ (poolst-reuses st0) 1))
-                          (fx+ (poolst-h2-streams-muxed st0) 1))
-                        reply-to tok (LeaseH2Stream origin (h2slot-id slot)))))
-             (safe-send reply-to (CheckoutH2Use tok (h2slot-id slot) (h2slot-client slot) t))
-             st1))
+           (if (safe-send reply-to (CheckoutH2Use tok (h2slot-id slot) (h2slot-client slot) t))
+             (track-lease
+               (poolst-with-h2-streams-muxed
+                 (poolst-with-reuses
+                   (poolst-with-origins st0 (put (poolst-origins st0) origin (originst-with-h2-slots o (cdr acq))))
+                   (fx+ (poolst-reuses st0) 1))
+                 (fx+ (poolst-h2-streams-muxed st0) 1))
+               reply-to tok (LeaseH2Stream origin (h2slot-id slot)))
+             st0))
           ((and (fx= live-cnt 0) (fx> (originst-h2-connecting o) 0))
            (let ((o1 (originst-with-h2-waiters o (append (originst-h2-waiters o) (list (cons reply-to tok))))))
              (poolst-with-origins st0 (put (poolst-origins st0) origin o1))))
           ((fx< (fx+ live-cnt (originst-h2-connecting o)) max-c)
-           (let* ((o1 (originst-with-h2-connecting o (fx+ (originst-h2-connecting o) 1)))
-                  (st1 (track-lease
-                         (poolst-with-origins st0 (put (poolst-origins st0) origin o1))
-                         reply-to tok (LeaseH2Conn origin))))
-             (safe-send reply-to (CheckoutH2Connect tok (originst-ticket o)))
-             st1))
+           (if (safe-send reply-to (CheckoutH2Connect tok (originst-ticket o)))
+             (let ((o1 (originst-with-h2-connecting o (fx+ (originst-h2-connecting o) 1))))
+               (track-lease (poolst-with-origins st0 (put (poolst-origins st0) origin o1))
+                 reply-to tok (LeaseH2Conn origin)))
+             st0))
           (t
            (let ((o1 (originst-with-h2-waiters o (append (originst-h2-waiters o) (list (cons reply-to tok))))))
              (poolst-with-origins st0 (put (poolst-origins st0) origin o1))))))))
@@ -682,21 +691,24 @@
                (acq (h2-acquire-slot (originst-h2-slots o) max-s now nil))
                (slot (car acq)))
           (cond
+            ((not (__acr_rt_pid_alive (car w)))
+             (h2-wake-waiters st origin (originst-with-h2-waiters o (cdr ws)) now))
             ((not (null slot))
-             (let* ((o1 (originst-with-h2-waiters (originst-with-h2-slots o (cdr acq)) (cdr ws)))
-                    (st1 (track-lease
-                           (poolst-with-h2-streams-muxed
-                             (poolst-with-reuses st (fx+ (poolst-reuses st) 1))
-                             (fx+ (poolst-h2-streams-muxed st) 1))
-                           (car w) (cdr w) (LeaseH2Stream origin (h2slot-id slot)))))
-               (safe-send (car w) (CheckoutH2Use (cdr w) (h2slot-id slot) (h2slot-client slot) t))
-               (h2-wake-waiters st1 origin o1 now)))
+             (if (safe-send (car w) (CheckoutH2Use (cdr w) (h2slot-id slot) (h2slot-client slot) t))
+               (let* ((o1 (originst-with-h2-waiters (originst-with-h2-slots o (cdr acq)) (cdr ws)))
+                      (st1 (track-lease
+                             (poolst-with-h2-streams-muxed
+                               (poolst-with-reuses st (fx+ (poolst-reuses st) 1))
+                               (fx+ (poolst-h2-streams-muxed st) 1))
+                             (car w) (cdr w) (LeaseH2Stream origin (h2slot-id slot)))))
+                 (h2-wake-waiters st1 origin o1 now))
+               (h2-wake-waiters st origin (originst-with-h2-waiters o (cdr ws)) now)))
             ((and (fx= (originst-h2-connecting o) 0) (fx< live-cnt max-c))
-             (let* ((o1 (originst-with-h2-connecting (originst-with-h2-waiters o (cdr ws)) 1))
-                    (st1 (track-lease (poolst-with-origins st (put (poolst-origins st) origin o1))
-                           (car w) (cdr w) (LeaseH2Conn origin))))
-               (safe-send (car w) (CheckoutH2Connect (cdr w) (originst-ticket o)))
-               st1))
+             (if (safe-send (car w) (CheckoutH2Connect (cdr w) (originst-ticket o)))
+               (let ((o1 (originst-with-h2-connecting (originst-with-h2-waiters o (cdr ws)) 1)))
+                 (track-lease (poolst-with-origins st (put (poolst-origins st) origin o1))
+                   (car w) (cdr w) (LeaseH2Conn origin)))
+               (h2-wake-waiters st origin (originst-with-h2-waiters o (cdr ws)) now)))
             (t (poolst-with-origins st (put (poolst-origins st) origin o))))))))
 
   ;; Release one H1 slot on origin (handing conn directly to next waiter, pooling, or closing if pool closing).
@@ -779,20 +791,21 @@
               (safe-send reply-to (CheckoutDenied reg-tok "h2 connect failed"))
               (h2-wake-waiters st0 origin o1 now))
             (let* ((sid (poolst-next-h2-id st0))
-                   (slot (make-h2slot sid client 1 now nil))
+                   (delivered (and (__acr_rt_pid_alive reply-to)
+                                   (safe-send reply-to (CheckoutH2Use reg-tok sid client nil))))
+                   (slot (make-h2slot sid client (if delivered 1 0) now nil))
                    (o2 (originst-with-h2-slots o1 (cons slot (originst-h2-slots o1))))
-                   (st1 (track-lease
-                          (poolst-with-h2-streams-muxed
-                            (poolst-with-h2-conns-opened
+                   (st-base (poolst-with-h2-conns-opened
                               (poolst-with-psk-resumptions
                                 (poolst-with-connects
                                   (poolst-with-next-h2-id st0 (fx+ sid 1))
                                   (fx+ (poolst-connects st0) 1))
                                 (if resumed (fx+ (poolst-psk-resumptions st0) 1) (poolst-psk-resumptions st0)))
-                              (fx+ (poolst-h2-conns-opened st0) 1))
-                            (fx+ (poolst-h2-streams-muxed st0) 1))
-                          reply-to reg-tok (LeaseH2Stream origin sid))))
-              (safe-send reply-to (CheckoutH2Use reg-tok sid client nil))
+                              (fx+ (poolst-h2-conns-opened st0) 1)))
+                   (st1 (if delivered
+                          (track-lease (poolst-with-h2-streams-muxed st-base (fx+ (poolst-h2-streams-muxed st-base) 1))
+                            reply-to reg-tok (LeaseH2Stream origin sid))
+                          st-base)))
               (h2-wake-waiters st1 origin o2 now)))))))
 
   ;; Update, drain, or evict an H2Slot when one multiplexed stream finishes.
@@ -1263,14 +1276,21 @@
                     (tok2 (next-tok pool))
                     (r-ms (ms-left deadline-ns)))
                (cond
-                 ((or (fx< tok2 0) (not (safe-send coord (PoolH2Register origin cli resumed tkt1 me tok tok2))))
+                 ((fx< tok2 0)
+                  (if (not (null cli)) (close-h2-async cli) nil)
+                  (safe-send coord (PoolH2Register origin nil nil "" me tok 0))
+                  nil)
+                 ((not (safe-send coord (PoolH2Register origin cli resumed tkt1 me tok tok2)))
                   (if (not (null cli)) (close-h2-async cli) nil)
                   nil)
                  (t
                   (let ((reg (recv-match
                                ((CheckoutH2Use t0 sid c0 reused) :when (fx= t0 tok2) (CheckoutH2Use t0 sid c0 reused))
                                ((CheckoutDenied t0 r) :when (fx= t0 tok2) (CheckoutDenied t0 r))
-                               ((:after (if (fx> r-ms 0) r-ms 500)) (CheckoutDenied tok2 "register timeout")))))
+                               ((:after (if (fx> r-ms 0) r-ms 500))
+                                (safe-send coord (PoolWaitCancel origin t me tok2))
+                                (drain-cancel-h2 coord origin me tok2)
+                                (CheckoutDenied tok2 "register timeout")))))
                     (match reg
                       ((CheckoutH2Use _ sid c0 reused)
                        (run-h2-on-slot pool origin tls-p host auth port method path headers body deadline-ns cap topts
@@ -1371,9 +1391,13 @@
                    (fx> port 0)))
          nil)
         ((equal scheme "http")
-         (exec-h1 pool origin nil host port method req-path headers body deadline-ns cap topts))
+         (if (pool-h1-headers-safe-p headers (map-keys headers))
+           (exec-h1 pool origin nil host port method req-path headers body deadline-ns cap topts)
+           nil))
         ((equal scheme "https")
-         (exec-h1 pool origin t host port method req-path headers body deadline-ns cap topts))
+         (if (pool-h1-headers-safe-p headers (map-keys headers))
+           (exec-h1 pool origin t host port method req-path headers body deadline-ns cap topts)
+           nil))
         ((equal scheme "h2c")
          (exec-h2 pool origin nil host auth port method req-path headers body deadline-ns cap topts t))
         ((equal scheme "h2")
@@ -1631,7 +1655,8 @@
         ((or (equal code "ERR_POOL_SNI") (equal code "ERR_POOL_TLS_INSECURE") (equal code "ERR_POOL_TLS_TRUST")) (res/Err (PoolErrTrust)))
         ((not (equal code "")) (res/Err (PoolErrInvalid code)))
         ((not (or (equal scheme "http") (equal scheme "https"))) (res/Err (PoolErrInvalid "ERR_POOL_SCHEME")))
-        ((not (and (hp/http-token-range-p method 0 (len method)) (not (equal method "CONNECT")) (hp/wire-atom-p req-path)))
+        ((not (and (hp/http-token-range-p method 0 (len method)) (not (equal method "CONNECT")) (hp/wire-atom-p req-path)
+                   (pool-h1-headers-safe-p headers (map-keys headers))))
          (res/Err (PoolErrInvalid "ERR_POOL_REQUEST")))
         ((or (fx< mh 64) (fx> mh 1048576) (fx< mb0 0) (fx> mb0 1073741824) (fx> mb 1073741824)) (res/Err (PoolErrInvalid "ERR_POOL_LIMIT")))
         ((fx<= (ms-left (httppoolreqopts-deadline-ns o)) 0) (res/Err (PoolErrTimeout)))

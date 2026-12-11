@@ -616,6 +616,66 @@
     (send cnt (CntStop)))
   t)
 
+;; Part F: HTTP/1.1 framing-header smuggling rejection on pooled connections & H2 dead-waiter reclamation.
+(def- test-pool-smuggle-and-h2-dead-waiter () -> bool (!io !fs-ro !actors !try)
+  ;; 1. Caller-supplied Transfer-Encoding / Content-Length / Connection headers MUST be rejected pre-I/O
+  ;;    so a caller cannot smuggle a pipelined request onto a shared keep-alive socket.
+  (let* ((lp (net/acr-tcp-listen-opt 0))
+         (lfd (if (null lp) (error "r439 h1 listen failed") (car lp)))
+         (port (if (null lp) 0 (cdr lp)))
+         (cnt (spawn cnt-loop (list (map))))
+         (pool (hpool/http-pool-new (hpool/http-pool-default-opts))))
+    (spawn (lambda () (h1-accept-loop lfd cnt 0)) nil)
+    (let ((r0 (hpool/http-pool-request pool "http" "127.0.0.1" port "GET" "/clean1" (map) "")))
+      (check "r439 seed h1 ok" (and (not (null r0)) (fx= (hpool/httppoolresp-status r0) 200))))
+    (let ((smug "0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"))
+      (check "r439 reject Transfer-Encoding on pool"
+        (null (hpool/http-pool-request pool "http" "127.0.0.1" port "POST" "/a" (map "Transfer-Encoding" "chunked") smug)))
+      (check "r439 reject OWS Transfer-Encoding on pool"
+        (null (hpool/http-pool-request pool "http" "127.0.0.1" port "POST" "/a" (map " \ttransfer-encoding\t " "chunked") smug)))
+      (check "r439 reject Content-Length on pool"
+        (null (hpool/http-pool-request pool "http" "127.0.0.1" port "POST" "/a" (map "Content-Length" "0") smug)))
+      (check "r439 reject Connection on pool"
+        (null (hpool/http-pool-request pool "http" "127.0.0.1" port "GET" "/a" (map "Connection" "close") ""))))
+    (let ((r1 (hpool/http-pool-request pool "http" "127.0.0.1" port "GET" "/clean2" (map) "")))
+      (check "r439 follow-up request unpoisoned and reused"
+        (and (not (null r1)) (fx= (hpool/httppoolresp-status r1) 200) (hpool/httppoolresp-reused r1))))
+    (check "r439 h1 pool close" (hpool/http-pool-close pool))
+    (net/acr-tcp-close lfd)
+    (send cnt (CntStop)))
+
+  ;; 2. Dead H2 waiter in h2-waiters MUST be skipped cleanly without leaking in-flight slots or stalling pool close.
+  (let* ((srv (h2/acr-h2-start 0 (lambda ((req h2/H2ReqMap)) -> h2/H2RespMap
+                                   (if (equal (h2/acr-h2-req-path req) "/hold") (sleep-ms 250) nil)
+                                   (h2/acr-h2-response 200 (map) (h2/acr-h2-req-path req)))))
+         (port (if (null srv) 0 (h2/acr-h2-port srv)))
+         (pool (hpool/http-pool-new (hpool/make-httppoolopts 1 30000 5000 1 (map))))
+         ((me (pid (pair sym str))) (self)))
+    (check "r439 h2 srv started" (not (null srv)))
+    ;; Hold the sole H2 stream slot for 250ms.
+    (spawn (lambda ()
+             (let ((r (hpool/http-pool-request pool "h2c" "127.0.0.1" port "GET" "/hold" (map) "")))
+               (send me (cons 'hold (if (null r) "nil" (hpool/httppoolresp-body r)))))) nil)
+    (sleep-ms 40)
+    ;; Queue a waiter, kill it while waiting, then queue a live waiter behind it.
+    (let ((dead-w (spawn (lambda ()
+                           (hpool/http-pool-request pool "h2c" "127.0.0.1" port "GET" "/dead" (map) "")
+                           'done) nil)))
+      (sleep-ms 30)
+      (sup/exit-actor dead-w 'kill)
+      (sleep-ms 20)
+      (spawn (lambda ()
+               (let ((r (hpool/http-pool-request pool "h2c" "127.0.0.1" port "GET" "/live" (map) "")))
+                 (send me (cons 'live (if (null r) "nil" (hpool/httppoolresp-body r)))))) nil))
+    (let* ((a (recv-match (p p) ((:after 5000) (cons 'tmo ""))))
+           (b (recv-match (p p) ((:after 5000) (cons 'tmo "")))))
+      (check "r439 live h2 waiter succeeded after dead waiter skipped"
+        (or (and (eq (car a) 'hold) (equal (cdr a) "/hold") (eq (car b) 'live) (equal (cdr b) "/live"))
+            (and (eq (car b) 'hold) (equal (cdr b) "/hold") (eq (car a) 'live) (equal (cdr a) "/live")))))
+    (check "r439 h2 pool close clean" (hpool/http-pool-close pool))
+    (if (not (null srv)) (h2/acr-h2-stop srv) nil))
+  t)
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
   (test-http1-pool)
@@ -623,5 +683,6 @@
   (test-h2-mux-pool)
   (test-security-and-isolation)
   (test-goaway-drain-and-monitor-bound)
+  (test-pool-smuggle-and-h2-dead-waiter)
   (print "PASS t_w11e_http_pool_psk: h1-keepalive+stale-retry+idle-ttl+https-psk-resume+h2c-mux1+h2-tls-mux1+h4-tls-scope+h5-h2-iso+m1-no-tmo-retry+m2-zero-leak+n1-goaway-drain+n3-mon-once")
   0)
