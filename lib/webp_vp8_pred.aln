@@ -258,41 +258,31 @@
         (pred-dc-loop! pl off top-off (fx+ left-off stride) stride sz has-top has-left
                        (fx+ i 1) (fx+ acc (fx+ tv lv))))))
 
-  ;; Dispatches 16x16 luma intra prediction (modes: 0=DC, 1=TM, 2=V, 3=H in libwebp enum order).
-  (def vp8-pred-16x16! ((pl !u8-vec) (off i64) (stride i64) (mode i64) (mb-x i64) (mb-y i64)) -> !u8-vec
+  ;; Shared sz x sz (16x16 or 8x8) intra prediction dispatcher (modes: 0=DC, 1=TM, 2=V, 3=H).
+  (def- pred-sq! ((pl !u8-vec) (off i64) (stride i64) (sz i64) (mode i64) (mb-x i64) (mb-y i64)) -> !u8-vec
     (let ((has-top (fx> mb-y 0))
           (has-left (fx> mb-x 0)))
       (cond
         ((fx= mode 0)
          (if (or has-top has-left)
-           (pred-dc-loop! pl off (fx- off stride) (fx- off 1) stride 16 has-top has-left 0 0)
-           (fill-rect! pl off stride 16 128 0)))
+           (pred-dc-loop! pl off (fx- off stride) (fx- off 1) stride sz has-top has-left 0 0)
+           (fill-rect! pl off stride sz 128 0)))
         ((fx= mode 2)
-         (if has-top (pred-v-rows! pl (fx- off stride) off stride 16 0) (fill-rect! pl off stride 16 127 0)))
-        ((fx= mode 3) (pred-h! pl off stride 16 has-left 0))
+         (if has-top (pred-v-rows! pl (fx- off stride) off stride sz 0) (fill-rect! pl off stride sz 127 0)))
+        ((fx= mode 3) (pred-h! pl off stride sz has-left 0))
         (t (let ((tl (cond
                        ((and has-top has-left) (u8-vec-ref pl (fx- (fx- off stride) 1)))
                        (has-top 129)
                        (t 127))))
-             (pred-tm! pl (fx- off stride) off stride 16 has-top has-left tl 0))))))
+             (pred-tm! pl (fx- off stride) off stride sz has-top has-left tl 0))))))
+
+  ;; Dispatches 16x16 luma intra prediction (modes: 0=DC, 1=TM, 2=V, 3=H in libwebp enum order).
+  (def vp8-pred-16x16! ((pl !u8-vec) (off i64) (stride i64) (mode i64) (mb-x i64) (mb-y i64)) -> !u8-vec
+    (pred-sq! pl off stride 16 mode mb-x mb-y))
 
   ;; Dispatches 8x8 chroma intra prediction (modes: 0=DC, 1=TM, 2=V, 3=H in libwebp enum order).
   (def vp8-pred-8x8! ((pl !u8-vec) (off i64) (stride i64) (mode i64) (mb-x i64) (mb-y i64)) -> !u8-vec
-    (let ((has-top (fx> mb-y 0))
-          (has-left (fx> mb-x 0)))
-      (cond
-        ((fx= mode 0)
-         (if (or has-top has-left)
-           (pred-dc-loop! pl off (fx- off stride) (fx- off 1) stride 8 has-top has-left 0 0)
-           (fill-rect! pl off stride 8 128 0)))
-        ((fx= mode 2)
-         (if has-top (pred-v-rows! pl (fx- off stride) off stride 8 0) (fill-rect! pl off stride 8 127 0)))
-        ((fx= mode 3) (pred-h! pl off stride 8 has-left 0))
-        (t (let ((tl (cond
-                       ((and has-top has-left) (u8-vec-ref pl (fx- (fx- off stride) 1)))
-                       (has-top 129)
-                       (t 127))))
-             (pred-tm! pl (fx- off stride) off stride 8 has-top has-left tl 0))))))
+    (pred-sq! pl off stride 8 mode mb-x mb-y))
 
   ;; ---------------------------------------------------------------------------
   ;; 4x4 subblock intra prediction (all 10 modes in libwebp enum order 0..9)

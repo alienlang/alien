@@ -32,13 +32,13 @@
   (def- copy-i32-u8! ((src i32-vec) (wi i64) (we i64) (out !u8-vec) (doff i64)) -> !u8-vec
     (cond
       ((fx<= (fx+ wi 4) we)
-       (let* (((o1 !u8-vec) (u8-vec-set-u32 out doff (fxand (i32-vec-ref src wi) 4294967295)))
-              ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ doff 4) (fxand (i32-vec-ref src (fx+ wi 1)) 4294967295)))
-              ((o3 !u8-vec) (u8-vec-set-u32 o2 (fx+ doff 8) (fxand (i32-vec-ref src (fx+ wi 2)) 4294967295)))
-              ((o4 !u8-vec) (u8-vec-set-u32 o3 (fx+ doff 12) (fxand (i32-vec-ref src (fx+ wi 3)) 4294967295))))
+       (let* (((o1 !u8-vec) (u8-vec-set-u32 out doff (i32-vec-ref src wi)))
+              ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ doff 4) (i32-vec-ref src (fx+ wi 1))))
+              ((o3 !u8-vec) (u8-vec-set-u32 o2 (fx+ doff 8) (i32-vec-ref src (fx+ wi 2))))
+              ((o4 !u8-vec) (u8-vec-set-u32 o3 (fx+ doff 12) (i32-vec-ref src (fx+ wi 3)))))
          (copy-i32-u8! src (fx+ wi 4) we o4 (fx+ doff 16))))
       ((fx< wi we)
-       (copy-i32-u8! src (fx+ wi 1) we (u8-vec-set-u32 out doff (fxand (i32-vec-ref src wi) 4294967295)) (fx+ doff 4)))
+       (copy-i32-u8! src (fx+ wi 1) we (u8-vec-set-u32 out doff (i32-vec-ref src wi)) (fx+ doff 4)))
       (t out)))
 
   ;; Packs straight RGBA bytes directly into affine !u8-vec via L1-chunked zero-alloc copy + R4 u8-vec-swizzle4.

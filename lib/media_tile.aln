@@ -34,6 +34,7 @@
   (import webp_huffman :as wh)
   (import webp_transform :as wtr)
   (import webp_vp8_decode :as vp8d)
+  (import webp_vp8_tile :as vp8t)
   (import webp_vp8_yuv :as vp8y)
 
   ;; Header-only container probe descriptor (pure container facts; orientation 1..8, default 1).
@@ -1568,7 +1569,7 @@
                     (mb-end (mtg/tile-vp8-mb-end h (fx+ ry rh))))
                (if (not (mtg/tile-vp8-work-ok? mb-w mb-end (tilelimits-max-working-bytes lim)))
                  (res/Err "tile: working memory budget exceeded")
-                 (match (vp8d/vp8-decode-yuv-prefix data s0 e0 mb-end (tilelimits-validate-tail lim)
+                 (match (vp8t/vp8-decode-yuv-prefix data s0 e0 mb-end (tilelimits-validate-tail lim)
                                                     (tilelimits-max-work lim))
                    ((res/Err e) (res/Err e))
                    ((res/Ok pr)
