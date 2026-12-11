@@ -102,9 +102,9 @@
   (def fcer-flags ((c FusedCeRetrievalCfg)) -> i64
     (fx+ (if (fusedceretrievalcfg-has-bias c) 1 0)
          (fx+ (if (fusedceretrievalcfg-has-logq c) 2 0)
-              (fx+ (if (f64> (fusedceretrievalcfg-softcap c) 0.0) 4 0)
-                   (fx+ (if (f64> (fusedceretrievalcfg-label-smoothing c) 0.0) 8 0)
-                        (fx+ (if (f64> (fusedceretrievalcfg-z-loss c) 0.0) 16 0)
+              (fx+ (if (f64> (fusedceretrievalcfg-softcap c) 7.006492321624085e-46) 4 0)
+                   (fx+ (if (f64> (fusedceretrievalcfg-label-smoothing c) 7.006492321624085e-46) 8 0)
+                        (fx+ (if (f64> (fusedceretrievalcfg-z-loss c) 7.006492321624085e-46) 16 0)
                              (if (eq (fusedceretrievalcfg-reduction c) 'mean) 32 0)))))))
 
   ;; Return "" if c is valid, else a diagnostic error string.
@@ -128,7 +128,7 @@
         ((or (fx< v 2) (fx> v 262144)) "vocab must be in [2, 262144]")
         ((or (fx< bc 0) (fx> bc n)) "chunk-tok must be in [0, n-tok]")
         ((or (fx< ig -2147483648) (fx> ig 2147483647)) "ignore-index must fit i32")
-        ((not (and (f64> it 0.0) (f64< it 1e6))) "inv-temp must be in (0, 1e6)")
+        ((not (and (f64> it 7.006492321624085e-46) (f64< it 1e6))) "inv-temp must be in (2^-150, 1e6)")
         ((or (f64< sc 0.0) (not (f64< sc 1e6))) "softcap must be in [0, 1e6)")
         ((or (f64< ls 0.0) (not (f64< ls 1.0))) "label-smoothing must be in [0, 1)")
         ((or (f64< zl 0.0) (not (f64< zl 1e4))) "z-loss must be in [0, 1e4)")
@@ -401,10 +401,10 @@
             "  mov.u32 %r10, %nctaid.x; mul.wide.u32 %rd8, %r10, 256;"
             "  setp.eq.u32 %p1, %r5, 0;"
             ;; 128-bit v4.u32 fast path when both pointers and total byte count are 16-byte aligned!
-            (cat "  shl.b64 %rd12, %rd5, " (str sh) ";")
-            "  or.b64 %rd13, %rd0, %rd2; or.b64 %rd13, %rd13, %rd12; and.b64 %rd13, %rd13, 15;"
+            "  or.b64 %rd13, %rd0, %rd2; and.b64 %rd13, %rd13, 15;"
+            (cat "  and.b64 %rd12, %rd5, " (if (eq dt 'f32) "3" "7") "; or.b64 %rd13, %rd13, %rd12;")
             "  setp.ne.u64 %p2, %rd13, 0; @%p2 bra L_SC_LOOP;"
-            "  shr.u64 %rd12, %rd12, 4;"
+            (cat "  shr.u64 %rd12, %rd5, " (if (eq dt 'f32) "2" "3") ";")
             "L_SC_V4:"
             "  setp.ge.u64 %p0, %rd7, %rd12; @%p0 bra L_SC_DONE;"
             "  shl.b64 %rd9, %rd7, 4;"
@@ -842,7 +842,9 @@
   (def- wr ((dt sym) (ref str)) -> str (cat "w:" (dt-tag dt) ":" ref))
   (def- u32a ((v i64)) -> str (cat "s:u32:" (str v)))
   (def- i32a ((v i64)) -> str (cat "s:i32:" (str v)))
-  (def- f32a ((v f64)) -> str (cat "s:f32:" (str v)))
+  (def- f32a ((v f64)) -> str
+    (let ((av (if (f64< v 0.0) (f64- 0.0 v) v)))
+      (if (not (f64> av 7.006492321624085e-46)) "s:f32:0.0" (cat "s:f32:" (str v)))))
 
   ;; Fail closed on invalid config.
   (def- check-cfg! ((c FusedCeRetrievalCfg)) -> bool
