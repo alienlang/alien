@@ -3076,6 +3076,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             env,
             wd,
             180L
+        ),
+        xrtCmdJob(
+            "lib-cold-attach-syscall",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/lib_cold_attach_syscall_test.aln", null),
+            env,
+            wd,
+            180L
         )
     )
 }

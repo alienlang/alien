@@ -3165,16 +3165,42 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
   );
 }
 
-/// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace.
+/// Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace,
+/// and reindenting a continuation line with 120000 leading spaces stays O(1) stack.
 // local
 // effects: (!io !fs-ro !try)
 [[nodiscard]] AlVal xaf_st_io_errors() {
   const auto [ok_dir, msg_dir] = xaf_read_source_safe("/tmp");
   const auto [ok_miss, msg_miss] = xaf_read_source_safe("/tmp/xaf_nonexistent_r440_probe.aln");
-  const auto ok = (al_is_null(ok_dir) &&
-    (al_string_find(msg_dir, "directory", int64_t{0}) >= int64_t{0}) &&
-    al_is_null(ok_miss) &&
-    (al_string_find(msg_miss, "not found", int64_t{0}) >= int64_t{0}));
+  const auto sp120k = xaf_st_repeat(int64_t{12000}, "          ", nullptr);
+  const auto src_sp = al_cat("(def f (x)\n  (let ((a 1))\n    (let ((b 2))\n      (+ a\n", sp120k, "b))))\n");
+  const auto [ok_f, _chg, fmt_sp] = xaf_format_source(src_sp, std::vector<AlVal>{true, true, true, true, nullptr, nullptr});
+  const auto ok = al_and(
+    al_is_null(ok_dir),
+    [&]() -> AlVal {
+      return al_and(
+        (al_string_find(msg_dir, "directory", int64_t{0}) >= int64_t{0}),
+        [&]() -> AlVal {
+          return al_and(
+            al_is_null(ok_miss),
+            [&]() -> AlVal {
+              return al_and(
+                (al_string_find(msg_miss, "not found", int64_t{0}) >= int64_t{0}),
+                [&]() -> AlVal {
+                  return al_and(
+                    ok_f,
+                    [&]() -> AlVal {
+                      return (al_string_find(fmt_sp, "(let* ((a 1)", int64_t{0}) >= int64_t{0});
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
   (void)(al_print(al_cat((al_truthy(ok) ? "  [PASS] " : "[FAIL] "), "io-errors-clean-no-backtrace")));
   return ok;
 }
