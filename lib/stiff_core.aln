@@ -114,12 +114,14 @@
   (def (checked-options a) ((x a)) -> (r/Result Controls str)
     (if (and (vecp x) (fx= (len x) 6) (eq (at x 0) '__struct_stiff_core/stiffopts)
           (f64p (at x 1)) (f64p (at x 2)) (f64p (at x 3)) (f64p (at x 4)) (f64p (at x 5)))
-      (match (stiff-options (f64 (at x 1)) (f64 (at x 2)) (f64 (at x 3)) (f64 (at x 4)) (f64 (at x 5)))
-        ((r/Err e) (r/Err e))
-        ((r/Ok o)
-         (let (((v Controls) (vec (stiffopts-rtol o) (stiffopts-atol o) (stiffopts-first o)
-                               (stiffopts-minimum o) (stiffopts-maximum o))))
-           (r/Ok v))))
+      (let* (((v1 f64) (narrow (at x 1))) ((v2 f64) (narrow (at x 2))) ((v3 f64) (narrow (at x 3)))
+             ((v4 f64) (narrow (at x 4))) ((v5 f64) (narrow (at x 5))))
+        (match (stiff-options v1 v2 v3 v4 v5)
+          ((r/Err e) (r/Err e))
+          ((r/Ok o)
+           (let (((v Controls) (vec (stiffopts-rtol o) (stiffopts-atol o) (stiffopts-first o)
+                                 (stiffopts-minimum o) (stiffopts-maximum o))))
+             (r/Ok v)))))
       (r/Err "stiff: malformed options")))
 
   ;; Publishes a finite endpoint and bounded counters, not unchecked raw constructor fields.
@@ -219,16 +221,27 @@
   (def- jac-index ((i i64) (j i64) (w i64) (lo i64)) -> i64
     (fx+ (fx* i w) (if (fx< lo 0) j (fx+ lo (fx- j i)))))
 
-  ;; Scatters one color; its columns do not overlap in any active row.
+  ;; Scatters one dense column j over rows [0, i] with hoisted denominator d = yp[j] - y[j] (count-down avoids versioning bloat).
+  (def- scatter-col-dense ((v !f64-vec) (fp f64-vec) (f0 f64-vec) (j i64) (i i64) (n i64) (d f64)) -> !f64-vec
+    (if (fx< i 0) v
+      (scatter-col-dense (f64-vec-set v (fx+ (fx* i n) j) (f64/ (f64- (f64-vec-ref fp i) (f64-vec-ref f0 i)) d))
+        fp f0 j (fx- i 1) n d)))
+
+  ;; Scatters one banded column over rows [first, i] with linear index i*(w-1) + (lo+j) and hoisted denominator d.
+  (def- scatter-col-band ((v !f64-vec) (fp f64-vec) (f0 f64-vec) (first i64) (i i64) (st i64) (base i64) (d f64)) -> !f64-vec
+    (if (fx< i first) v
+      (scatter-col-band (f64-vec-set v (fx+ (fx* i st) base) (f64/ (f64- (f64-vec-ref fp i) (f64-vec-ref f0 i)) d))
+        fp f0 first (fx- i 1) st base d)))
+
+  ;; Scatters all disjoint columns j, j+w, ... of one color into dense or banded Jacobian storage.
   (def- scatter ((v !f64-vec) (yp f64-vec) (y f64-vec) (fp f64-vec) (f0 f64-vec)
-                 (j i64) (i i64) (w i64) (lo i64) (hi i64) (n i64)) -> !f64-vec
-    (cond
-      ((fx>= j n) v)
-      ((fx> i (if (fx< lo 0) (fx- n 1) (imin (fx- n 1) (fx+ j lo))))
-       (let ((j1 (fx+ j w))) (scatter v yp y fp f0 j1 (if (fx< lo 0) 0 (imax 0 (fx- j1 hi))) w lo hi n)))
-      (t (let ((d (f64- (f64-vec-ref yp j) (f64-vec-ref y j))))
-           (scatter (f64-vec-set v (jac-index i j w lo) (f64/ (f64- (f64-vec-ref fp i) (f64-vec-ref f0 i)) d))
-             yp y fp f0 j (fx+ i 1) w lo hi n)))))
+                 (j i64) (w i64) (lo i64) (hi i64) (n i64)) -> !f64-vec
+    (if (fx>= j n) v
+      (let ((d (f64- (f64-vec-ref yp j) (f64-vec-ref y j))))
+        (scatter
+          (if (fx< lo 0) (scatter-col-dense v fp f0 j (fx- n 1) n d)
+            (scatter-col-band v fp f0 (imax 0 (fx- j hi)) (imin (fx- n 1) (fx+ j lo)) (fx- w 1) (fx+ lo j) d))
+          yp y fp f0 (fx+ j w) w lo hi n))))
 
   ;; Checks an affine buffer after ownership has been surrendered by its caller.
   (def- finish-jacobian ((v f64-vec)) -> (r/Result f64-vec str)
@@ -253,9 +266,11 @@
       (let ((j (car cols)))
         (lost-columns fp f0 (cdr cols) lo hi n (if (lost-rows? fp f0 (first-row j lo hi) (last-row j lo n)) (cons j acc) acc)))))
 
-  ;; Lists the columns j, j+w, ... of one color.
-  (def- color-columns ((j i64) (w i64) (n i64) (acc (list i64))) -> (list i64)
-    (if (fx>= j n) acc (color-columns (fx+ j w) w n (cons j acc))))
+  ;; Scans columns j, j+w, ... directly without allocating a column list unless a probe was actually lost.
+  (def- lost-columns-from ((fp f64-vec) (f0 f64-vec) (j i64) (w i64) (lo i64) (hi i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= j n) (if (null acc) nil (reverse acc))
+      (lost-columns-from fp f0 (fx+ j w) w lo hi n
+        (if (lost-rows? fp f0 (first-row j lo hi) (last-row j lo n)) (cons j acc) acc))))
 
   ;; The ordinary increment of a column at state x (perturb's step).
   (def- base-step ((x f64) (atol f64)) -> f64
@@ -296,21 +311,15 @@
         (finite-columns yp y fp f0 (cdr cols) lo hi n
           (if (quotients-finite? yp y fp f0 j (first-row j lo hi) (last-row j lo n)) (cons j acc) acc)))))
 
-  ;; Rewrites one column's stored rows from a probe, with scatter's quotient.
-  (def- scatter-column ((v !f64-vec) (yp f64-vec) (y f64-vec) (fp f64-vec) (f0 f64-vec) (j i64) (i i64) (last i64)
-                        (w i64) (lo i64)) -> !f64-vec
-    (if (fx> i last) v
-      (let ((d (f64- (f64-vec-ref yp j) (f64-vec-ref y j))))
-        (scatter-column (f64-vec-set v (jac-index i j w lo) (f64/ (f64- (f64-vec-ref fp i) (f64-vec-ref f0 i)) d))
-          yp y fp f0 j (fx+ i 1) last w lo))))
-
   ;; Rewrites every listed column; columns of one color never share a stored row.
   (def- scatter-columns ((v !f64-vec) (yp f64-vec) (y f64-vec) (fp f64-vec) (f0 f64-vec) (cols (list i64))
                          (w i64) (lo i64) (hi i64) (n i64)) -> !f64-vec
     (if (null cols) v
-      (let ((j (car cols)))
-        (scatter-columns (scatter-column v yp y fp f0 j (first-row j lo hi) (last-row j lo n) w lo) yp y fp f0 (cdr cols)
-          w lo hi n))))
+      (let* ((j (car cols)) (d (f64- (f64-vec-ref yp j) (f64-vec-ref y j))))
+        (scatter-columns
+          (if (fx< lo 0) (scatter-col-dense v fp f0 j (fx- n 1) n d)
+            (scatter-col-band v fp f0 (imax 0 (fx- j hi)) (imin (fx- n 1) (fx+ j lo)) (fx- w 1) (fx+ lo j) d))
+          yp y fp f0 (cdr cols) w lo hi n))))
 
   ;; A probe scaled by a small state or by atol can vanish next to larger terms of the same RHS row (an algebraic
   ;; sum y1 + y2 + y3 - 1 at y2 = 0, say), which silently zeroes a real derivative. A lost column whose increment is
@@ -346,8 +355,8 @@
         (match (finite-rhs f time yp)
           ((r/Err e) (r/Err e))
           ((r/Ok fp)
-           (let (((v1 !f64-vec) (scatter v yp y fp f0 j (first-row j lo hi) w lo hi n))
-                 (lost (lost-columns fp f0 (color-columns j w n nil) lo hi n nil)))
+           (let (((v1 !f64-vec) (scatter v yp y fp f0 j w lo hi n))
+                 (lost (lost-columns-from fp f0 j w lo hi n nil)))
              (color f time y f0 (if (null lost) v1 (widen f time y f0 v1 lost 65536.0 (widen-cap y 0 0.0) w lo hi n atol))
                (fx+ j 1) w lo hi n atol)))))))
 
@@ -376,19 +385,18 @@
   (def- fact-index ((i i64) (j i64) (w i64) (lo i64) (lanes i64)) -> i64
     (fx* lanes (jac-index i j w lo)))
 
-  ;; Copies a cell with exactly one affine owner across the real/complex branch.
-  (def- copy-cell ((src f64-vec) (dst !f64-vec) (p i64) (q i64) (lanes i64)) -> !f64-vec
-    (if (fx= lanes 1) (f64-vec-set dst q (f64-vec-ref src p))
-      (f64-vec-set (f64-vec-set dst q (f64-vec-ref src p)) (fx+ q 1) (f64-vec-ref src (fx+ p 1)))))
+  ;; Copies cnt contiguous lanes from src[ps..ps+cnt) into dst[pd..pd+cnt).
+  (def- copy-run ((src f64-vec) (dst !f64-vec) (ps i64) (pd i64) (t i64)) -> !f64-vec
+    (if (fx< t 0) dst
+      (copy-run src (f64-vec-set dst (fx+ pd t) (f64-vec-ref src (fx+ ps t))) ps pd (fx- t 1))))
 
-  ;; Copies active entries only, ignoring user-provided band padding.
-  (def- expand ((src f64-vec) (dst !f64-vec) (i i64) (j i64) (n i64) (w i64) (wf i64)
-                (lo i64) (hi i64) (lanes i64)) -> !f64-vec
-    (cond ((fx= i n) dst)
-      ((fx> j (if (fx< lo 0) (fx- n 1) (imin (fx- n 1) (fx+ i hi))))
-       (let ((i1 (fx+ i 1))) (expand src dst i1 (if (fx< lo 0) 0 (imax 0 (fx- i1 lo))) n w wf lo hi lanes)))
-      (t (expand src (copy-cell src dst (fact-index i j w lo lanes) (fact-index i j wf lo lanes) lanes)
-           i (fx+ j 1) n w wf lo hi lanes))))
+  ;; Copies active band entries row by row, ignoring user-provided band padding.
+  (def- expand ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (w i64) (wf i64) (lo i64) (hi i64) (lanes i64)) -> !f64-vec
+    (if (fx= i n) dst
+      (let* ((j0 (imax 0 (fx- i lo))) (j1 (imin (fx- n 1) (fx+ i hi)))
+             (cnt (fx* lanes (fx+ 1 (fx- j1 j0)))))
+        (expand src (copy-run src dst (fact-index i j0 w lo lanes) (fact-index i j0 wf lo lanes) (fx- cnt 1))
+          (fx+ i 1) n w wf lo hi lanes))))
 
   ;; Last row that column k of the lower factor reaches; a band keeps at most lo subdiagonals.
   (def- low-last ((k i64) (n i64) (lo i64)) -> i64
@@ -416,18 +424,11 @@
         (if (f64> x mag) (pivot-co a (fx+ i 1) last (fx+ q stride) stride i x)
           (pivot-co a (fx+ i 1) last (fx+ q stride) stride best mag)))))
 
-  ;; Swaps the active trailing real segments of two rows, cell by cell from lanes u and v.
-  (def- swap-row-re ((a !f64-vec) (u i64) (v i64) (j i64) (end i64)) -> !f64-vec
-    (if (fx> j end) a
-      (let ((x (f64-vec-ref a u)) (y (f64-vec-ref a v)))
-        (swap-row-re (f64-vec-set (f64-vec-set a u y) v x) (fx+ u 1) (fx+ v 1) (fx+ j 1) end))))
-
-  ;; Swaps the active trailing complex segments of two rows; prior L multipliers stay in place.
-  (def- swap-row-co ((a !f64-vec) (u i64) (v i64) (j i64) (end i64)) -> !f64-vec
-    (if (fx> j end) a
-      (let ((x (f64-vec-ref a u)) (y (f64-vec-ref a v)) (p (f64-vec-ref a (fx+ u 1))) (q (f64-vec-ref a (fx+ v 1))))
-        (swap-row-co (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a u y) v x) (fx+ u 1) q) (fx+ v 1) p)
-          (fx+ u 2) (fx+ v 2) (fx+ j 1) end))))
+  ;; Swaps contiguous lanes 0..t of two rows in place from lanes u and v (count-down avoids versioning bloat on short swaps).
+  (def- swap-lanes ((a !f64-vec) (u i64) (v i64) (t i64)) -> !f64-vec
+    (if (fx< t 0) a
+      (let* ((pu (fx+ u t)) (pv (fx+ v t)) (x (f64-vec-ref a pu)) (y (f64-vec-ref a pv)))
+        (swap-lanes (f64-vec-set (f64-vec-set a pu y) pv x) u v (fx- t 1)))))
 
   ;; Stores (ar + i ai) / (br + i bi) at lanes u and u+1 through a scaled denominator instead of |b|^2.
   (def- cdiv-store ((x !f64-vec) (u i64) (ar f64) (ai f64) (br f64) (bi f64)) -> !f64-vec
@@ -435,31 +436,33 @@
            (d (f64+ (f64* p p) (f64* q q))))
       (f64-vec-set (f64-vec-set x u (f64/ (f64+ (f64* r p) (f64* t0 q)) d)) (fx+ u 1) (f64/ (f64- (f64* t0 p) (f64* r q)) d))))
 
-  ;; Subtracts multiplier m times the pivot row (from lane v) from the row at lane u over real columns (k, end].
-  (def- elim-row-re ((a !f64-vec) (u i64) (v i64) (j i64) (end i64) (m f64)) -> !f64-vec
-    (if (fx> j end) a
-      (elim-row-re (f64-vec-set a u (f64- (f64-vec-ref a u) (f64* m (f64-vec-ref a v)))) (fx+ u 1) (fx+ v 1) (fx+ j 1) end m)))
+  ;; Subtracts multiplier m times the pivot row (from lane v) from cnt real lanes of the row at lane u.
+  (def- elim-row-re ((a !f64-vec) (u i64) (v i64) (t i64) (cnt i64) (m f64)) -> !f64-vec
+    (if (fx>= t cnt) a
+      (let ((pu (fx+ u t)))
+        (elim-row-re (f64-vec-set a pu (f64- (f64-vec-ref a pu) (f64* m (f64-vec-ref a (fx+ v t))))) u v (fx+ t 1) cnt m))))
 
-  ;; Complex row update with explicit scalar arithmetic, keeping the exact operation order on every target.
-  (def- elim-row-co ((a !f64-vec) (u i64) (v i64) (j i64) (end i64) (mr f64) (mi f64)) -> !f64-vec
-    (if (fx> j end) a
-      (let* ((yr (f64-vec-ref a v)) (yi (f64-vec-ref a (fx+ v 1)))
-             (re (f64- (f64-vec-ref a u) (f64- (f64* mr yr) (f64* mi yi))))
-             (im (f64- (f64-vec-ref a (fx+ u 1)) (f64+ (f64* mr yi) (f64* mi yr)))))
-        (elim-row-co (f64-vec-set (f64-vec-set a u re) (fx+ u 1) im) (fx+ u 2) (fx+ v 2) (fx+ j 1) end mr mi))))
+  ;; Complex row update over end2 = 2*cnt lanes with explicit scalar arithmetic (count-up enables -O2 BCE/writable versioning).
+  (def- elim-row-co ((a !f64-vec) (u i64) (v i64) (d i64) (end2 i64) (mr f64) (mi f64)) -> !f64-vec
+    (if (fx>= d end2) a
+      (let* ((pu (fx+ u d)) (pv (fx+ v d))
+             (yr (f64-vec-ref a pv)) (yi (f64-vec-ref a (fx+ pv 1)))
+             (re (f64- (f64-vec-ref a pu) (f64- (f64* mr yr) (f64* mi yi))))
+             (im (f64- (f64-vec-ref a (fx+ pu 1)) (f64+ (f64* mr yi) (f64* mi yr)))))
+        (elim-row-co (f64-vec-set (f64-vec-set a pu re) (fx+ pu 1) im) u v (fx+ d 2) end2 mr mi))))
 
-  ;; Doolittle elimination of the real rows below pivot k, storing each multiplier in place of its L entry.
-  (def- elim-re ((a !f64-vec) (i i64) (last i64) (k i64) (end i64) (wf i64) (lo i64) (br f64)) -> !f64-vec
+  ;; Doolittle elimination of the real rows below pivot k, stepping p by column stride st.
+  (def- elim-re ((a !f64-vec) (i i64) (last i64) (p i64) (pv i64) (cnt i64) (st i64) (br f64)) -> !f64-vec
     (if (fx> i last) a
-      (let* ((p (fact-index i k wf lo 1)) (m (f64/ (f64-vec-ref a p) br)) ((a1 !f64-vec) (f64-vec-set a p m)))
-        (elim-re (elim-row-re a1 (fx+ p 1) (fact-index k (fx+ k 1) wf lo 1) (fx+ k 1) end m) (fx+ i 1) last k end wf lo br))))
+      (let* ((m (f64/ (f64-vec-ref a p) br)) ((a1 !f64-vec) (f64-vec-set a p m)))
+        (elim-re (elim-row-re a1 (fx+ p 1) pv 0 cnt m) (fx+ i 1) last (fx+ p st) pv cnt st br))))
 
   ;; Complex elimination below pivot k, including pivot fill above the original U band.
-  (def- elim-co ((a !f64-vec) (i i64) (last i64) (k i64) (end i64) (wf i64) (lo i64) (br f64) (bi f64)) -> !f64-vec
+  (def- elim-co ((a !f64-vec) (i i64) (last i64) (p i64) (pv i64) (end2 i64) (st2 i64) (br f64) (bi f64)) -> !f64-vec
     (if (fx> i last) a
-      (let* ((p (fact-index i k wf lo 2)) (ar (f64-vec-ref a p)) (ai (f64-vec-ref a (fx+ p 1)))
+      (let* ((ar (f64-vec-ref a p)) (ai (f64-vec-ref a (fx+ p 1)))
              ((a1 !f64-vec) (cdiv-store a p ar ai br bi)) (mr (f64-vec-ref a1 p)) (mi (f64-vec-ref a1 (fx+ p 1))))
-        (elim-co (elim-row-co a1 (fx+ p 2) (fact-index k (fx+ k 1) wf lo 2) (fx+ k 1) end mr mi) (fx+ i 1) last k end wf lo br bi))))
+        (elim-co (elim-row-co a1 (fx+ p 2) pv 0 end2 mr mi) (fx+ i 1) last (fx+ p st2) pv end2 st2 br bi))))
 
   ;; Publishes only finite factor buffers after the affine workspace is complete.
   (def- finish-factor ((a f64-vec) (p i64-vec)) -> (r/Result Lu str)
@@ -468,24 +471,26 @@
   ;; One partial pivot per real column; singular or nonrepresentable pivots fail closed.
   (def- factor-re ((a !f64-vec) (piv !i64-vec) (k i64) (n i64) (wf i64) (lo i64) (hi i64)) -> (r/Result Lu str)
     (if (fx= k n) (finish-factor a piv)
-      (let* ((last (low-last k n lo)) (q (fact-index k k wf lo 1))
-             (p (pivot-re a k last q (col-stride wf lo) k -1.0)) (end (up-last k n lo hi))
+      (let* ((last (low-last k n lo)) (q (fact-index k k wf lo 1)) (st (col-stride wf lo))
+             (p (pivot-re a k last q st k -1.0)) (end (up-last k n lo hi))
              (pq (fact-index p k wf lo 1)) (br (f64-vec-ref a pq)))
         (if (or (f64= br 0.0) (not (fin? br)))
           (r/Err "stiff: singular or nonfinite Newton matrix")
-          (let (((a1 !f64-vec) (if (fx= k p) a (swap-row-re a q pq k end))))
-            (factor-re (elim-re a1 (fx+ k 1) last k end wf lo br) (i64-vec-set piv k p) (fx+ k 1) n wf lo hi))))))
+          (let (((a1 !f64-vec) (if (fx= k p) a (swap-lanes a q pq (fx- end k)))))
+            (factor-re (elim-re a1 (fx+ k 1) last (fx+ q st) (fx+ q 1) (fx- end k) st br)
+              (i64-vec-set piv k p) (fx+ k 1) n wf lo hi))))))
 
   ;; One partial pivot per complex column, interleaved real and imaginary lanes.
   (def- factor-co ((a !f64-vec) (piv !i64-vec) (k i64) (n i64) (wf i64) (lo i64) (hi i64)) -> (r/Result Lu str)
     (if (fx= k n) (finish-factor a piv)
-      (let* ((last (low-last k n lo)) (q (fact-index k k wf lo 2))
-             (p (pivot-co a k last q (fx* 2 (col-stride wf lo)) k -1.0)) (end (up-last k n lo hi))
+      (let* ((last (low-last k n lo)) (q (fact-index k k wf lo 2)) (st2 (fx* 2 (col-stride wf lo)))
+             (p (pivot-co a k last q st2 k -1.0)) (end (up-last k n lo hi))
              (pq (fact-index p k wf lo 2)) (br (f64-vec-ref a pq)) (bi (f64-vec-ref a (fx+ pq 1))))
         (if (or (and (f64= br 0.0) (f64= bi 0.0)) (not (and (fin? br) (fin? bi))))
           (r/Err "stiff: singular or nonfinite Newton matrix")
-          (let (((a1 !f64-vec) (if (fx= k p) a (swap-row-co a q pq k end))))
-            (factor-co (elim-co a1 (fx+ k 1) last k end wf lo br bi) (i64-vec-set piv k p) (fx+ k 1) n wf lo hi))))))
+          (let (((a1 !f64-vec) (if (fx= k p) a (swap-lanes a q pq (fx- (fx* 2 (fx+ 1 (fx- end k))) 1)))))
+            (factor-co (elim-co a1 (fx+ k 1) last (fx+ q st2) (fx+ q 2) (fx* 2 (fx- end k)) st2 br bi)
+              (i64-vec-set piv k p) (fx+ k 1) n wf lo hi))))))
 
   ;; Calculates the factor width without conflating compact and padded bands.
   (def- factor-width ((width i64) (lo i64)) -> i64
@@ -511,7 +516,7 @@
           ((not (and (fx> w 0) (fx<= size cap) (rhs-ok? a (fx* width (fx* nn w)))))
            (r/Err "stiff: invalid LU matrix or workspace limit"))
           ((fx= w wf) (factor (f64-vec-scale a 1.0) nn wf l u width))
-          (t (factor (expand a (f64-vec-make size 0.0) 0 0 nn w wf l u width) nn wf l u width))))))
+          (t (factor (expand a (f64-vec-make size 0.0) 0 nn w wf l u width) nn wf l u width))))))
 
   ;; Rejects bad packed indices before any fast integer op or vector access uses them.
   (def- valid-pivots? ((p i64-vec) (i i64) (n i64) (lo i64)) -> bool
@@ -520,81 +525,74 @@
         (and (fixnump x) (fx>= x i) (fx< x n) (or (fx< lo 0) (fx<= x (fx+ i lo)))
           (valid-pivots? p (fx+ i 1) n lo)))))
 
-  ;; Swaps a real lane or the two components of a complex cell.
-  (def- swap-cell ((a !f64-vec) (p i64) (q i64) (lanes i64)) -> !f64-vec
-    (cond
-      ((fx= p q) a)
-      ((fx= lanes 1)
-       (let ((x (f64-vec-ref a p)) (y (f64-vec-ref a q))) (f64-vec-set (f64-vec-set a p y) q x)))
-      (t
-       (let ((x (f64-vec-ref a p)) (y (f64-vec-ref a q)) (u (f64-vec-ref a (fx+ p 1))) (v (f64-vec-ref a (fx+ q 1))))
-         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a p y) q x) (fx+ p 1) v) (fx+ q 1) u)))))
-
-  ;; Applies one pivot interchange to the RHS; the factor validator has already certified every pivot.
-  (def- swap-pivot ((v !f64-vec) (from i64) (p int) (lanes i64)) -> !f64-vec
-    (if (fixnump p) (swap-cell v from (fx* p lanes) lanes) v))
-
-  ;; Real forward substitution as one loop over (column k, row i in (k, last]); p steps down column k of L.
-  ;; Each column's pivot swap applies to the RHS only when that column is reached.
-  (def- fwd-re ((a f64-vec) (piv i64-vec) (x !f64-vec) (k i64) (i i64) (last i64) (p i64) (xk f64)
-                (n i64) (wf i64) (lo i64)) -> !f64-vec
-    (if (fx<= i last)
+  ;; Real forward substitution over columns k = 0..n-1 with deferred LINPACK pivot swaps (count-down keeps Wasm32 compact).
+  (def- fwd-re ((a f64-vec) (piv i64-vec) (x !f64-vec) (k i64) (i i64) (p i64) (xk f64)
+                (n i64) (wf i64) (lo i64) (st i64)) -> !f64-vec
+    (if (fx> i k)
       (let ((v (f64- (f64-vec-ref x i) (f64* (f64-vec-ref a p) xk))))
-        (fwd-re a piv (f64-vec-set x i v) k (fx+ i 1) last (fx+ p (col-stride wf lo)) xk n wf lo))
+        (fwd-re a piv (f64-vec-set x i v) k (fx- i 1) (fx- p st) xk n wf lo st))
       (let ((k1 (fx+ k 1)))
         (if (fx= k1 n) x
-          (let* (((x1 !f64-vec) (swap-pivot x k1 (i64-vec-ref piv k1) 1)) (v (f64-vec-ref x1 k1)))
-            (fwd-re a piv x1 k1 (fx+ k1 1) (low-last k1 n lo) (fact-index (fx+ k1 1) k1 wf lo 1) v n wf lo))))))
+          (let* ((pv (i64-vec-ref piv k1))
+                 ((x1 !f64-vec) (if (and (fixnump pv) (not (fx= pv k1))) (swap-lanes x k1 pv 0) x))
+                 (v (f64-vec-ref x1 k1)) (last (low-last k1 n lo)))
+            (fwd-re a piv x1 k1 last (fact-index last k1 wf lo 1) v n wf lo st))))))
 
-  ;; Complex forward substitution over interleaved lanes; u is the lane of row i.
-  (def- fwd-co ((a f64-vec) (piv i64-vec) (x !f64-vec) (k i64) (i i64) (last i64) (u i64) (p i64)
-                (xr f64) (xi f64) (n i64) (wf i64) (lo i64)) -> !f64-vec
-    (if (fx<= i last)
+  ;; Complex forward substitution over interleaved lanes; count-down over independent rows keeps Wasm32 compact.
+  (def- fwd-co ((a f64-vec) (piv i64-vec) (x !f64-vec) (k i64) (i i64) (u i64) (p i64)
+                (xr f64) (xi f64) (n i64) (wf i64) (lo i64) (st2 i64)) -> !f64-vec
+    (if (fx> i k)
       (let* ((lr (f64-vec-ref a p)) (li (f64-vec-ref a (fx+ p 1)))
              (re (f64- (f64-vec-ref x u) (f64- (f64* lr xr) (f64* li xi))))
              (im (f64- (f64-vec-ref x (fx+ u 1)) (f64+ (f64* lr xi) (f64* li xr)))))
-        (fwd-co a piv (f64-vec-set (f64-vec-set x u re) (fx+ u 1) im) k (fx+ i 1) last (fx+ u 2)
-          (fx+ p (fx* 2 (col-stride wf lo))) xr xi n wf lo))
+        (fwd-co a piv (f64-vec-set (f64-vec-set x u re) (fx+ u 1) im) k (fx- i 1) (fx- u 2) (fx- p st2)
+          xr xi n wf lo st2))
       (let ((k1 (fx+ k 1)))
         (if (fx= k1 n) x
-          (let* ((q (fx* 2 k1)) ((x1 !f64-vec) (swap-pivot x q (i64-vec-ref piv k1) 2))
-                 (vr (f64-vec-ref x1 q)) (vi (f64-vec-ref x1 (fx+ q 1))))
-            (fwd-co a piv x1 k1 (fx+ k1 1) (low-last k1 n lo) (fx+ q 2) (fact-index (fx+ k1 1) k1 wf lo 2) vr vi n wf lo))))))
+          (let* ((q (fx+ k1 k1)) (pv (i64-vec-ref piv k1))
+                 ((x1 !f64-vec) (if (and (fixnump pv) (not (fx= pv k1))) (swap-lanes x q (fx+ pv pv) 1) x))
+                 (vr (f64-vec-ref x1 q)) (vi (f64-vec-ref x1 (fx+ q 1)))
+                 (last (low-last k1 n lo)))
+            (fwd-co a piv x1 k1 last (fx+ last last) (fact-index last k1 wf lo 2)
+              vr vi n wf lo st2))))))
 
-  ;; Real back substitution as one loop over (row i, column j in (i, end]): a row accumulates in a register
-  ;; and ends with the division by its stored pivot.
-  (def- back-re ((a f64-vec) (x !f64-vec) (i i64) (j i64) (end i64) (p i64) (acc f64)
-                 (n i64) (wf i64) (lo i64) (hi i64)) -> !f64-vec
-    (if (fx<= j end)
-      (let ((acc1 (f64- acc (f64* (f64-vec-ref a p) (f64-vec-ref x j)))))
-        (back-re a x i (fx+ j 1) end (fx+ p 1) acc1 n wf lo hi))
-      (let* (((x1 !f64-vec) (f64-vec-set x i (f64/ acc (f64-vec-ref a (fact-index i i wf lo 1))))) (i1 (fx- i 1)))
-        (if (fx< i1 0) x1
-          (let ((v (f64-vec-ref x1 i1)))
-            (back-re a x1 i1 (fx+ i1 1) (up-last i1 n lo hi) (fact-index i1 (fx+ i1 1) wf lo 1) v n wf lo hi))))))
+  ;; Inner real back-substitution row dot product over j in [j, end]; U(i,j) is at off + j for dense and band alike.
+  (def- back-re-row ((a f64-vec) (x &f64-vec) (j i64) (end i64) (off i64) (acc f64)) -> f64
+    (if (fx> j end) acc
+      (back-re-row a x (fx+ j 1) end off (f64- acc (f64* (f64-vec-ref a (fx+ off j)) (f64-vec-ref x j))))))
+
+  ;; Outer real back substitution over rows i = n-1..0.
+  (def- back-re ((a f64-vec) (x !f64-vec) (i i64) (n i64) (wf i64) (lo i64) (hi i64)) -> !f64-vec
+    (if (fx< i 0) x
+      (let* ((off (if (fx< lo 0) (fx* i wf) (fx+ (fx* i wf) (fx- lo i))))
+             (acc (back-re-row a x (fx+ i 1) (up-last i n lo hi) off (f64-vec-ref x i)))
+             (v (f64/ acc (f64-vec-ref a (fx+ off i)))))
+        (back-re a (f64-vec-set x i v) (fx- i 1) n wf lo hi))))
 
   ;; Complex back substitution; a row accumulates in two registers, then stores the scaled complex quotient.
-  (def- back-co ((a f64-vec) (x !f64-vec) (i i64) (j i64) (end i64) (p i64) (re f64) (im f64)
+  (def- back-co ((a f64-vec) (x !f64-vec) (i i64) (j i64) (end i64) (off2 i64) (re f64) (im f64)
                  (n i64) (wf i64) (lo i64) (hi i64)) -> !f64-vec
     (if (fx<= j end)
-      (let* ((q (fx* 2 j)) (yr (f64-vec-ref x q)) (yi (f64-vec-ref x (fx+ q 1)))
-             (ar (f64-vec-ref a p)) (ai (f64-vec-ref a (fx+ p 1)))
-             (re1 (f64- re (f64- (f64* ar yr) (f64* ai yi)))) (im1 (f64- im (f64+ (f64* ar yi) (f64* ai yr)))))
-        (back-co a x i (fx+ j 1) end (fx+ p 2) re1 im1 n wf lo hi))
-      (let* ((d (fact-index i i wf lo 2))
-             ((x1 !f64-vec) (cdiv-store x (fx* 2 i) re im (f64-vec-ref a d) (f64-vec-ref a (fx+ d 1)))) (i1 (fx- i 1)))
+      (let* ((q (fx* 2 j)) (p (fx+ off2 q)) (yr (f64-vec-ref x q)) (yi (f64-vec-ref x (fx+ q 1)))
+             (ar (f64-vec-ref a p)) (ai (f64-vec-ref a (fx+ p 1))))
+        (back-co a x i (fx+ j 1) end off2
+          (f64- re (f64- (f64* ar yr) (f64* ai yi))) (f64- im (f64+ (f64* ar yi) (f64* ai yr))) n wf lo hi))
+      (let* ((u (fx* 2 i)) (d (fx+ off2 u))
+             ((x1 !f64-vec) (cdiv-store x u re im (f64-vec-ref a d) (f64-vec-ref a (fx+ d 1)))) (i1 (fx- i 1)))
         (if (fx< i1 0) x1
-          (let* ((u (fx* 2 i1)) (vr (f64-vec-ref x1 u)) (vi (f64-vec-ref x1 (fx+ u 1))))
-            (back-co a x1 i1 (fx+ i1 1) (up-last i1 n lo hi) (fact-index i1 (fx+ i1 1) wf lo 2) vr vi n wf lo hi))))))
+          (let* ((u1 (fx* 2 i1)) (o1 (fx* 2 (if (fx< lo 0) (fx* i1 wf) (fx+ (fx* i1 wf) (fx- lo i1)))))
+                 (vr (f64-vec-ref x1 u1)) (vi (f64-vec-ref x1 (fx+ u1 1))))
+            (back-co a x1 i1 (fx+ i1 1) (up-last i1 n lo hi) o1 vr vi n wf lo hi))))))
 
   ;; Solves a validated system in place: forward from a virtual column -1, back from the last row.
   (def- solve-into ((a f64-vec) (p i64-vec) (x !f64-vec) (n i64) (wf i64) (lo i64) (hi i64) (lanes i64)) -> f64-vec
-    (if (fx= lanes 1)
-      (let* (((y !f64-vec) (fwd-re a p x -1 0 -1 0 0.0 n wf lo)) (v (f64-vec-ref y (fx- n 1))))
-        (back-re a y (fx- n 1) n (fx- n 1) 0 v n wf lo hi))
-      (let* (((y !f64-vec) (fwd-co a p x -1 0 -1 0 0 0.0 0.0 n wf lo))
-             (vr (f64-vec-ref y (fx* 2 (fx- n 1)))) (vi (f64-vec-ref y (fx+ (fx* 2 (fx- n 1)) 1))))
-        (back-co a y (fx- n 1) n (fx- n 1) 0 vr vi n wf lo hi))))
+    (let ((st (col-stride wf lo)))
+      (if (fx= lanes 1)
+        (back-re a (fwd-re a p x -1 -1 0 0.0 n wf lo st) (fx- n 1) n wf lo hi)
+        (let* (((y !f64-vec) (fwd-co a p x -1 -1 0 0 0.0 0.0 n wf lo (fx+ st st)))
+               (m (fx- n 1)) (u (fx* 2 m)) (o (fx* 2 (if (fx< lo 0) (fx* m wf) (fx+ (fx* m wf) (fx- lo m)))))
+               (vr (f64-vec-ref y u)) (vi (f64-vec-ref y (fx+ u 1))))
+          (back-co a y m n m o vr vi n wf lo hi)))))
 
   ;; Rejects even a dynamically supplied non-pair before projecting the factor buffers.
   (def (lu-solve a) ((factors a) (rhs f64-vec) (lo int) (hi int) (lanes int)) -> (r/Result f64-vec str)

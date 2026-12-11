@@ -99,13 +99,62 @@
               (g2 (tr/tomo-geometry 'parallel 2 1 2 1.0 10.0 0.0 0.0 a1 lim)) (p2 (tr/tomo-plan g2 lim))
               (v2 (it/tomo-fista-tv p2 (f64-vec-make 2 0.0) (f64-vec-from-list (list 0.0 1.0e-20)) 1.0e305 1 20 t lim)))
       (and (tr/tomo-data-finite? v1) (f64> (f64-vec-ref v2 0) 4.0e-21) (f64< (f64-vec-ref v2 1) 6.0e-21)))))
+;; Hex-encode raw SHA-256 digest bytes for exact bit-level transcript pins.
+(def- hex-str ((s str) (i i64) (out str)) -> str
+  (if (fx= i (len s)) out
+    (let* ((k (byte s i)) (digits "0123456789abcdef") (a (fxshr k 4)) (b (fxand k 15)))
+      (hex-str s (fx+ i 1) (cat out (sub digits a (fx+ a 1)) (sub digits b (fx+ b 1)))))))
+;; Exact raw IEEE-754 lane digest of an f64-vec.
+(def- vec-sha ((x f64-vec)) -> str (hex-str (sha256 (bytes-from-tvec x 0 (f64-vec-len x))) 0 ""))
+;; Deterministic nonconstant sinogram pattern for bit-exact boundary backprojection pins.
+(def- fill-pat ((v !f64-vec) (i i64)) -> f64-vec
+  (if (fx= i (f64-vec-len v)) v
+    (fill-pat (f64-vec-set v i (f64+ 0.25 (f64/ (f64 (fxmod (fx+ (fx* 37 i) 5) 29)) 29.0))) (fx+ i 1))))
+;; Build a two-view sinogram whose first view is zero and second view overflows only after ramp multiplication.
+(def- fill-row1 ((v !f64-vec) (i i64)) -> f64-vec
+  (if (fx= i 16) v (fill-row1 (f64-vec-set v i (if (fx< i 8) 0.0 1.0e300)) (fx+ i 1))))
+;; Check that a Result fails with the exact expected diagnostic string.
+(def- err-eq? ((res (r/Result f64-vec str)) (want str)) -> bool
+  (match res ((r/Ok _) nil) ((r/Err e) (equal e want))))
+;; Spectrum-times-filter overflow must report non-finite filtered input, while pre-filter FFT overflow reports overflow.
+(def- filter-overflow ((lim tr/TomoLimits)) -> bool
+  (and (err-eq? (fb/tomo-filter-sinogram (f64-vec-make 16 1.0e300) 8 1.0e-12 'ram-lak lim)
+                "fft: input contains non-finite values")
+       (err-eq? (fb/tomo-filter-sinogram (f64-vec-make 16 1.0e308) 8 1.0 'ram-lak lim)
+                "fft: numerical overflow")
+       (err-eq? (fb/tomo-filter-sinogram (fill-row1 (f64-vec-make 16 0.0) 0) 8 1.0e-12 'ram-lak lim)
+                "fft: input contains non-finite values")))
+;; Inscribed-circle, tight nd=nx (pow2 and non-pow2), and exact q in {-1, 0, fnd} boundary FBP must be finite and bit-exact.
+(def- inscribed-fbp ((lim tr/TomoLimits)) -> bool
+  (let ((aa (lin-angles (f64-vec-make 36 0.0) 0 36 0.0 (f64/ 3.141592653589793 36.0)))
+        (ab (lin-angles (f64-vec-make 17 0.0) 0 17 0.0 (f64/ 3.141592653589793 17.0)))
+        (ac (f64-vec-from-list (list 0.0 0.7853981633974483 1.5707963267948966 2.356194490192345)))
+        (yb (fill-pat (f64-vec-make 323 0.0) 0))
+        (yc (fill-pat (f64-vec-make 12 0.0) 0)))
+    (with-ok ((ga (tr/tomo-geometry 'parallel 31 31 39 1.0 1.0 0.0 0.0 aa lim))
+              (ya (tr/tomo-ellipse-sinogram ga (f64-vec-from-list (list 1.0 10.0 10.0 0.0 0.0 0.0)) lim))
+              (ra (fb/tomo-fbp-parallel ga ya 'shepp-logan lim))
+              (gb1 (tr/tomo-geometry 'parallel 19 19 19 1.0 1.0 0.0 0.0 ab lim))
+              (gb2 (tr/tomo-geometry 'parallel 19 19 19 1.0 0.7 0.0 0.0 ab lim))
+              (rb1 (fb/tomo-fbp-parallel gb1 yb 'ram-lak lim))
+              (rb2 (fb/tomo-fbp-parallel gb2 yb 'ram-lak lim))
+              (gc (tr/tomo-geometry 'parallel 5 5 3 1.0 1.0 0.0 0.0 ac lim))
+              (rc (fb/tomo-fbp-parallel gc yc 'hann lim)))
+      (and (tr/tomo-data-finite? ra) (tr/tomo-data-finite? rb1) (tr/tomo-data-finite? rb2) (tr/tomo-data-finite? rc)
+           (f64> (f64-vec-ref ra 480) 0.95) (f64< (f64-vec-ref ra 480) 1.05)
+           (equal (vec-sha ra) "5a10780113961c147c060d44d31739aa9e534eaf51e2e063d66b4d458cb5477d")
+           (equal (vec-sha rb1) "f32cbcf15c8578164a4f9f4fabd38a61631855b3cf8ab258388952be08962038")
+           (equal (vec-sha rb2) "8b24e77fa33614dda6522c73b005ec21aeff2dd4808abcab36f1243f83e00836")
+           (equal (vec-sha rc) "2b2c33daf64da9ef20979d7d7a697024f39a6d863c17bb1440dd472b2acf5889")))))
 ;; Report independent outcomes so the old-library run proves the expected failures without short-circuiting.
 (def main () -> str
   (let* ((lim (tr/tomo-default-limits)) (w (fan-wrap lim)) (e (fan-endpoint lim))
          (lo (scale-check 1.0e-165 lim)) (hi (scale-check 1.0e160 lim))
          (norm (tiny-tv 1.0e-200 lim)) (sub (tiny-tv 1.0e-310 lim))
-         (se (siddon-entry lim)) (ps (parker-seam lim)) (ht (huge-tv lim)))
+         (se (siddon-entry lim)) (ps (parker-seam lim)) (ht (huge-tv lim))
+         (fo (filter-overflow lim)) (ic (inscribed-fbp lim)))
     (cat "TOMO_REVIEW wrap=" (str w) " edge=" (str e) " low=" (str lo) " high=" (str hi)
          " tiny_tv=" (str norm) " subnormal_tv=" (str sub)
          " entry=" (str se) " seam=" (str ps) " huge_tv=" (str ht)
-         (if (and w e lo hi norm sub se ps ht) " ALL_TESTS_PASSED" ""))))
+         " filter_ovf=" (str fo) " inscribed=" (str ic)
+         (if (and w e lo hi norm sub se ps ht fo ic) " ALL_TESTS_PASSED" ""))))
