@@ -1,21 +1,21 @@
 /**
  * Alien Mobile Media Studio -- Zero-dependency browser app powered by alien_media_full.wasm.
- * Exports pure helpers so e2e_test.mjs exercises the exact same sample and pixel-conversion paths.
+ * Exports pure helpers so e2e_test.mjs exercises the exact same sample, decode-fallback, and
+ * pixel-conversion paths without requiring ./dist/index.mjs at module import time.
  */
-import {
-  AMM_ERR_UNSUPPORTED_FORMAT,
-  AMM_PIX_GRAY8,
-  AMM_PIX_RGB8,
-  AMM_PIX_RGBA8,
-  AMM_FMT_PNG,
-  AMM_FMT_WEBP_LL,
-  AMM_FMT_WEBP_VP8,
-  AMM_FMT_JPEG,
-  AMM_FMT_GIF,
-  AMM_FMT_BMP,
-  AMM_FMT_WEBP_ANIM,
-  AlienMediaWasm,
-} from './dist/index.mjs';
+
+// Frozen C11 / Wasm32 ABI constants (matching ext/media_mobile/web/index.mjs).
+const AMM_ERR_UNSUPPORTED_FORMAT = 2;
+const AMM_PIX_GRAY8 = 1;
+const AMM_PIX_RGB8 = 2;
+const AMM_PIX_RGBA8 = 3;
+const AMM_FMT_PNG = 1;
+const AMM_FMT_WEBP_LL = 2;
+const AMM_FMT_WEBP_VP8 = 3;
+const AMM_FMT_JPEG = 4;
+const AMM_FMT_GIF = 5;
+const AMM_FMT_BMP = 6;
+const AMM_FMT_WEBP_ANIM = 7;
 
 export const PROBE_FORMAT_NAMES = Object.freeze({
   [AMM_FMT_PNG]: 'PNG',
@@ -591,6 +591,134 @@ export function studioDecodeLimits(autoOrient) {
   };
 }
 
+/**
+ * Formats EXIF orientation readouts, preserving probed EXIF orientation in stored-orientation
+ * region-crop mode so the EXIF readout never contradicts the probe pill.
+ * @param {{ orientation: number }} probe
+ * @param {{ orientation: number, orientationApplied: boolean }} decoded
+ * @param {boolean} isRegionCrop
+ * @returns {{ displayOrientation: number, metaExif: string, exifDetail: string }}
+ */
+export function formatExifReadout(probe, decoded, isRegionCrop) {
+  const useStoredProbe = Boolean(isRegionCrop) && Boolean(probe) && probe.orientation > 1;
+  const displayOrientation = useStoredProbe ? probe.orientation : decoded.orientation;
+  const oriLabel = EXIF_LABELS[displayOrientation] || String(displayOrientation);
+  if (useStoredProbe) {
+    return {
+      displayOrientation,
+      metaExif: `${oriLabel} (Stored orientation)`,
+      exifDetail: `Detected orientation: ${oriLabel} | Applied: No (Stored orientation)`,
+    };
+  }
+  const applied = Boolean(decoded.orientationApplied);
+  return {
+    displayOrientation,
+    metaExif: `${oriLabel}${applied ? ' [Applied]' : ' [Raw]'}`,
+    exifDetail: `Detected orientation: ${oriLabel} | Applied: ${applied ? 'Yes' : 'No'}`,
+  };
+}
+
+/**
+ * Runs the Studio probe -> extractMeta -> decode/thumbnail/region pipeline with graceful
+ * fallbacks for formats whose metadata, thumbnail, or ROI paths are unsupported (e.g. GIF/BMP).
+ * @param {object} media AlienMediaWasm instance
+ * @param {Uint8Array} bytes
+ * @param {{ autoOrient?: boolean, thumbScale?: number, crop?: string }} [opts]
+ */
+export function decodeStudioSource(media, bytes, opts = {}) {
+  const autoOrient = Boolean(opts.autoOrient);
+  const thumbScale = Number.isInteger(opts.thumbScale) ? opts.thumbScale : 1;
+  const crop = typeof opts.crop === 'string' ? opts.crop : 'full';
+
+  const probe = media.probe(bytes);
+  const probeSummary = formatProbeSummary(probe);
+
+  let meta = null;
+  try {
+    meta = media.extractMeta(bytes);
+  } catch (_) {
+    meta = null;
+  }
+
+  let decoded;
+  let decodeMs;
+  let modeLabel = 'Full';
+  let statusPrefix = 'Decode';
+  let thumbDetail = 'Scale: Full (1:1 native decode)';
+  let cropDetail = 'Crop: Full Frame';
+  let isRegionCrop = false;
+  let thumbFallback = false;
+  let cropFallback = false;
+
+  if (thumbScale > 1) {
+    const bounds = computeThumbnailBounds(probe, thumbScale, autoOrient);
+    const t0 = performance.now();
+    try {
+      decoded = media.decodeThumbnail(bytes, bounds.maxW, bounds.maxH, { autoOrient });
+      decodeMs = performance.now() - t0;
+      modeLabel = `Thumb 1/${thumbScale}`;
+      statusPrefix = `Thumb 1/${thumbScale} (${decoded.width}x${decoded.height})`;
+      thumbDetail = `Scale 1/${thumbScale}: ${decoded.width}x${decoded.height} in ${decodeMs.toFixed(1)} ms`;
+    } catch (thumbErr) {
+      if (thumbErr && thumbErr.code === AMM_ERR_UNSUPPORTED_FORMAT) {
+        const tFallback = performance.now();
+        decoded = media.decode(bytes, studioDecodeLimits(autoOrient));
+        decodeMs = performance.now() - tFallback;
+        thumbFallback = true;
+        modeLabel = 'Full (Thumb N/A)';
+        statusPrefix = 'Decode (Thumb N/A)';
+        thumbDetail = 'Thumbnail decode unsupported for this format; showing full frame';
+      } else {
+        throw thumbErr;
+      }
+    }
+  } else if (crop !== 'full') {
+    const rect = computeCropRect(probe.width, probe.height, crop);
+    const t0 = performance.now();
+    try {
+      decoded = media.decodeRegion(bytes, rect.x, rect.y, rect.w, rect.h);
+      decodeMs = performance.now() - t0;
+      isRegionCrop = true;
+      const cropName = CROP_PRESETS.find((c) => c.id === crop)?.name ?? crop;
+      modeLabel = `${cropName} (Stored orientation)`;
+      statusPrefix = `Crop (${rect.x},${rect.y} ${decoded.width}x${decoded.height})`;
+      cropDetail = `ROI (${rect.x}, ${rect.y}) ${decoded.width}x${decoded.height} (Stored orientation) in ${decodeMs.toFixed(1)} ms`;
+    } catch (cropErr) {
+      if (cropErr && cropErr.code === AMM_ERR_UNSUPPORTED_FORMAT) {
+        const tFallback = performance.now();
+        decoded = media.decode(bytes, studioDecodeLimits(autoOrient));
+        decodeMs = performance.now() - tFallback;
+        cropFallback = true;
+        modeLabel = 'Full (ROI N/A)';
+        cropDetail = 'Region decode supports JPEG/PNG; showing full frame';
+      } else {
+        throw cropErr;
+      }
+    }
+  } else {
+    const t0 = performance.now();
+    decoded = media.decode(bytes, studioDecodeLimits(autoOrient));
+    decodeMs = performance.now() - t0;
+  }
+
+  const exifReadout = formatExifReadout(probe, decoded, isRegionCrop);
+  return {
+    probe,
+    probeSummary,
+    meta,
+    decoded,
+    decodeMs,
+    modeLabel,
+    statusPrefix,
+    thumbDetail,
+    cropDetail,
+    isRegionCrop,
+    thumbFallback,
+    cropFallback,
+    exifReadout,
+  };
+}
+
 function fmtErr(err) {
   if (err && typeof err.message === 'string' && err.message.trim().length > 0) {
     return err.message;
@@ -639,6 +767,7 @@ function initStudioDom() {
   const thumbBtns = Array.from(document.querySelectorAll('.thumb-btn'));
   const cropBtns = Array.from(document.querySelectorAll('.crop-btn'));
 
+  let AlienMediaWasmCtor = null;
   let wasmModule = null;
   let wasmByteLength = 0;
   let media = null;
@@ -655,11 +784,11 @@ function initStudioDom() {
 
   function ensureMedia() {
     if (media && !media.disposed && !media.trapped) return media;
-    if (!wasmModule) return null;
+    if (!wasmModule || !AlienMediaWasmCtor) return null;
     if (media) {
       try { media.dispose(); } catch (_) { /* ignore */ }
     }
-    media = new AlienMediaWasm(wasmModule, STUDIO_WASM_OPTS);
+    media = new AlienMediaWasmCtor(wasmModule, STUDIO_WASM_OPTS);
     statusEl.textContent = `Wasm32 Ready (${fmtBytes(wasmByteLength)}, 0 imports)`;
     statusEl.className = 'pill pill-ready';
     return media;
@@ -755,58 +884,19 @@ function initStudioDom() {
       const m = ensureMedia();
       if (!m) return;
       const autoOrient = Boolean(autoOrientEl.checked);
-      const probe = m.probe(currentSource.bytes);
-      const probeSummary = formatProbeSummary(probe);
-      probeBadgeEl.textContent = probeSummary.pill;
-      metaProbeEl.textContent = probeSummary.detail;
+      const res = decodeStudioSource(m, currentSource.bytes, {
+        autoOrient,
+        thumbScale: currentThumbScale,
+        crop: currentCrop,
+      });
 
-      const extractedMeta = m.extractMeta(currentSource.bytes);
-      updateMetadataInspector(extractedMeta);
+      probeBadgeEl.textContent = res.probeSummary.pill;
+      metaProbeEl.textContent = res.probeSummary.detail;
+      updateMetadataInspector(res.meta);
+      thumbDetailEl.textContent = res.thumbDetail;
+      cropDetailEl.textContent = res.cropDetail;
 
-      let decoded;
-      let decodeMs;
-      let modeLabel = 'Full';
-      let statusPrefix = 'Decode';
-
-      if (currentThumbScale > 1) {
-        const bounds = computeThumbnailBounds(probe, currentThumbScale, autoOrient);
-        const t0 = performance.now();
-        decoded = m.decodeThumbnail(currentSource.bytes, bounds.maxW, bounds.maxH, { autoOrient });
-        decodeMs = performance.now() - t0;
-        modeLabel = `Thumb 1/${currentThumbScale}`;
-        statusPrefix = `Thumb 1/${currentThumbScale} (${decoded.width}x${decoded.height})`;
-        thumbDetailEl.textContent = `Scale 1/${currentThumbScale}: ${decoded.width}x${decoded.height} in ${decodeMs.toFixed(1)} ms`;
-        cropDetailEl.textContent = 'Crop: Full Frame';
-      } else if (currentCrop !== 'full') {
-        const rect = computeCropRect(probe.width, probe.height, currentCrop);
-        const t0 = performance.now();
-        try {
-          decoded = m.decodeRegion(currentSource.bytes, rect.x, rect.y, rect.w, rect.h);
-          decodeMs = performance.now() - t0;
-          const cropName = CROP_PRESETS.find((c) => c.id === currentCrop)?.name ?? currentCrop;
-          modeLabel = cropName;
-          statusPrefix = `Crop (${rect.x},${rect.y} ${decoded.width}x${decoded.height})`;
-          cropDetailEl.textContent = `ROI (${rect.x}, ${rect.y}) ${decoded.width}x${decoded.height} in ${decodeMs.toFixed(1)} ms`;
-        } catch (cropErr) {
-          if (cropErr && cropErr.code === AMM_ERR_UNSUPPORTED_FORMAT) {
-            const tFallback = performance.now();
-            decoded = m.decode(currentSource.bytes, studioDecodeLimits(autoOrient));
-            decodeMs = performance.now() - tFallback;
-            modeLabel = 'Full (ROI N/A)';
-            cropDetailEl.textContent = 'Region decode supports JPEG/PNG; showing full frame';
-          } else {
-            throw cropErr;
-          }
-        }
-        thumbDetailEl.textContent = 'Scale: Full (1:1 native decode)';
-      } else {
-        const t0 = performance.now();
-        decoded = m.decode(currentSource.bytes, studioDecodeLimits(autoOrient));
-        decodeMs = performance.now() - t0;
-        thumbDetailEl.textContent = 'Scale: Full (1:1 native decode)';
-        cropDetailEl.textContent = 'Crop: Full Frame';
-      }
-
+      const { decoded, decodeMs, modeLabel, statusPrefix, exifReadout } = res;
       const rgba = toRgba8(decoded);
 
       const t1 = performance.now();
@@ -821,14 +911,13 @@ function initStudioDom() {
       const imgData = new ImageData(new Uint8ClampedArray(graded), decoded.width, decoded.height);
       ctx.putImageData(imgData, 0, 0);
 
-      const oriLabel = EXIF_LABELS[decoded.orientation] || String(decoded.orientation);
       const presetName = PRESETS[currentPreset]?.name ?? 'Original';
       metaSourceEl.textContent = `${currentSource.name} (${fmtBytes(currentSource.bytes.byteLength)})`;
       metaDimsEl.textContent = `${decoded.width} x ${decoded.height}`;
-      metaExifEl.textContent = `${oriLabel}${decoded.orientationApplied ? ' [Applied]' : ' [Raw]'}`;
+      metaExifEl.textContent = exifReadout.metaExif;
       metaModeEl.textContent = modeLabel;
       metaGradeEl.textContent = `${presetName} (${gradeMs.toFixed(1)} ms)`;
-      exifDetailEl.textContent = `Detected orientation: ${oriLabel} | Applied: ${decoded.orientationApplied ? 'Yes' : 'No'}`;
+      exifDetailEl.textContent = exifReadout.exifDetail;
       latencyEl.textContent = `${statusPrefix}: ${decodeMs.toFixed(1)} ms | Grade: ${gradeMs.toFixed(1)} ms`;
 
       runEncode();
@@ -1016,6 +1105,8 @@ function initStudioDom() {
 
   (async () => {
     try {
+      const sdkMod = await import('./dist/index.mjs');
+      AlienMediaWasmCtor = sdkMod.AlienMediaWasm;
       const resp = await fetch('./dist/alien_media_full.wasm');
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status} loading ./dist/alien_media_full.wasm (run build_studio.aln first)`);
