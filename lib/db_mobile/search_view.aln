@@ -367,37 +367,9 @@
           (dedup-rows-rev (cdr rev) seen acc cnt)
           (dedup-rows-rev (cdr rev) (put seen pk t) (cons p acc) (fx+ cnt 1))))))
 
-  ;; Prepend rev in reverse onto tail for row pairs (100% tail-recursive).
-  (def- rev-app-rows ((rev (list (pair i64 (vec dbt/DbVal)))) (tail (list (pair i64 (vec dbt/DbVal)))))
-      -> (list (pair i64 (vec dbt/DbVal)))
-    (if (null rev) tail (rev-app-rows (cdr rev) (cons (car rev) tail))))
-
-  ;; Merge two ascending-PK row pair lists (100% tail-recursive).
-  (def- merge-rows ((a (list (pair i64 (vec dbt/DbVal)))) (b (list (pair i64 (vec dbt/DbVal))))
-                    (acc (list (pair i64 (vec dbt/DbVal))))) -> (list (pair i64 (vec dbt/DbVal)))
-    (cond
-      ((null a) (rev-app-rows acc b))
-      ((null b) (rev-app-rows acc a))
-      ((fx<= (car (car a)) (car (car b))) (merge-rows (cdr a) b (cons (car a) acc)))
-      (t (merge-rows a (cdr b) (cons (car b) acc)))))
-
-  ;; Convert row pair list to singleton runs (100% tail-recursive).
-  (def- rows-to-runs ((xs (list (pair i64 (vec dbt/DbVal)))) (acc (list (list (pair i64 (vec dbt/DbVal))))))
-      -> (list (list (pair i64 (vec dbt/DbVal))))
-    (if (null xs) (reverse acc) (rows-to-runs (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Merge adjacent row runs pairwise (100% tail-recursive).
-  (def- rows-merge-pairs ((runs (list (list (pair i64 (vec dbt/DbVal)))))
-                          (acc (list (list (pair i64 (vec dbt/DbVal))))))
-      -> (list (list (pair i64 (vec dbt/DbVal))))
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (rows-merge-pairs (cdr (cdr runs)) (cons (merge-rows (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Sort row pairs ascending by PK (O(N log N), 100% tail-recursive).
-  (def- sort-rows-runs ((runs (list (list (pair i64 (vec dbt/DbVal)))))) -> (list (pair i64 (vec dbt/DbVal)))
-    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-rows-runs (rows-merge-pairs runs nil)))))
+  ;; Compare two row pairs ascending by PK (-1, 0, +1).
+  (def- cmp-row-pair ((a (pair i64 (vec dbt/DbVal))) (b (pair i64 (vec dbt/DbVal)))) -> i64
+    (let ((pa (car a)) (pb (car b))) (cond ((fx< pa pb) -1) ((fx> pa pb) 1) (t 0))))
 
   ;; Grow an `!i32-vec` by doubling when `idx >= len` (100% tail-recursive copy).
   (def- copy-i32-prefix ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
@@ -652,34 +624,8 @@
   (def- pair-terms-rev ((trev (list str)) (idx i64) (acc (list (pair str i64)))) -> (list (pair str i64))
     (if (null trev) acc (pair-terms-rev (cdr trev) (fx- idx 1) (cons (cons (car trev) idx) acc))))
 
-  ;; Reverse-append `(pair str i64)` list (100% tail-recursive).
-  (def- rev-app-tp ((rev (list (pair str i64))) (tail (list (pair str i64)))) -> (list (pair str i64))
-    (if (null rev) tail (rev-app-tp (cdr rev) (cons (car rev) tail))))
-
-  ;; Merge two sorted `(term . old-tid)` lists by `str-cmp` (100% tail-recursive).
-  (def- merge-tp ((a (list (pair str i64))) (b (list (pair str i64))) (acc (list (pair str i64))))
-      -> (list (pair str i64))
-    (cond
-      ((null a) (rev-app-tp acc b))
-      ((null b) (rev-app-tp acc a))
-      ((fx<= (su/str-cmp (car (car a)) (car (car b))) 0) (merge-tp (cdr a) b (cons (car a) acc)))
-      (t (merge-tp a (cdr b) (cons (car b) acc)))))
-
-  ;; Singleton runs for `(term . old-tid)` merge sort (100% tail-recursive).
-  (def- tp-to-runs ((xs (list (pair str i64))) (acc (list (list (pair str i64))))) -> (list (list (pair str i64)))
-    (if (null xs) (reverse acc) (tp-to-runs (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Pairwise merge `(term . old-tid)` runs (100% tail-recursive).
-  (def- tp-merge-pairs ((runs (list (list (pair str i64)))) (acc (list (list (pair str i64)))))
-      -> (list (list (pair str i64)))
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (tp-merge-pairs (cdr (cdr runs)) (cons (merge-tp (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Sort `(term . old-tid)` list lexicographically (O(nt log nt), 100% tail-recursive).
-  (def- sort-tp-runs ((runs (list (list (pair str i64))))) -> (list (pair str i64))
-    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-tp-runs (tp-merge-pairs runs nil)))))
+  ;; Compare two `(term . old-tid)` pairs lexicographically by term string.
+  (def- cmp-tp ((a (pair str i64)) (b (pair str i64))) -> i64 (su/str-cmp (car a) (car b)))
 
   ;; Fill `sorted-terms`, `old-to-new`, and `post-off` with 100% static `!` FBIP (100% tail-recursive).
   (def- fill-sorted-terms ((tps (list (pair str i64))) (i i64) (off i64) (tdf i32-vec)
@@ -976,7 +922,7 @@
             (if asc?
               (values rows n-asc)
               (bind (uniq nu) (dedup-rows-rev (reverse rows) (map) nil 0)
-                (values (sort-rows-runs (rows-to-runs uniq nil)) nu)))
+                (values (su/merge-sort-by uniq cmp-row-pair) nu)))
         (let ((est-p (let ((e (fx* nd 46))) (if (fx< e 1024) 1024 e))))
           (bind (err db p1r)
                 (build-pass1-loop sorted-rows nil (map) (map) (fx<= nf 2) 0 col-idxs nf rk-has rk-col
@@ -995,7 +941,7 @@
            (tot (pass1res-total-p p1r))
            (fast2 (pass1res-fast2 p1r))
            (mdl (finalize-mdl (docbufs-mdl db) 0 nf (i32-vec-make nf 1)))
-           (sorted-tps (sort-tp-runs (tp-to-runs (pair-terms-rev (pass1res-terms-rev p1r) (fx- nt 1) nil) nil))))
+           (sorted-tps (su/merge-sort-by (pair-terms-rev (pass1res-terms-rev p1r) (fx- nt 1) nil) cmp-tp)))
       (bind (sterms o2n poff)
             (fill-sorted-terms sorted-tps 0 0 (pass1res-tdf p1r)
                                (vec-make nt "") (i32-vec-make nt 0) (i32-vec-make (fx+ nt 1) 0))
@@ -1020,7 +966,7 @@
   (def- cseg-build-p12 ((sterms (vec str)) (poff i32-vec) (pords i32-vec) (nt i64) (nd i64)) -> P12Flat
     (let* ((nw (fx/ (fx+ nd 31) 32))
            (cnts-raw (count-p12-loop sterms poff pords 0 nt nw nil (i64-vec-make nw 0) nil (i64-vec-make nw 0) nil))
-           (cnts-sorted (sort-tp-runs (tp-to-runs cnts-raw nil)))
+           (cnts-sorted (su/merge-sort-by cnts-raw cmp-tp))
            (np12 (len cnts-sorted)))
       (bind (p12-ks p12-poff omap p12-tot)
             (build-p12-meta cnts-sorted 0 0 (vec-make np12 "") (i32-vec-make (fx+ np12 1) 0) (map))
@@ -1456,37 +1402,12 @@
                  (ub (cseg-term-ub cs ti idf fws avgs)))
             (collect-term-cands cs live-n (fx+ ti 1) hi fws avgs (cons (make-termcand ti idf ub) acc)))))))
 
-  ;; Reverse-append `TermCand` list (100% tail-recursive).
-  (def- rev-app-tc ((rev (list TermCand)) (tail (list TermCand))) -> (list TermCand)
-    (if (null rev) tail (rev-app-tc (cdr rev) (cons (car rev) tail))))
+  ;; Compare two `TermCand` values descending by `ub` (stable: ties compare <= 0).
+  (def- cmp-tc-desc ((a TermCand) (b TermCand)) -> i64
+    (if (f64< (termcand-ub a) (termcand-ub b)) 1 -1))
 
-  ;; Merge two `TermCand` lists descending by `ub` (100% tail-recursive).
-  (def- merge-tc ((a (list TermCand)) (b (list TermCand)) (acc (list TermCand))) -> (list TermCand)
-    (cond
-      ((null a) (rev-app-tc acc b))
-      ((null b) (rev-app-tc acc a))
-      ((not (f64< (termcand-ub (car a)) (termcand-ub (car b)))) (merge-tc (cdr a) b (cons (car a) acc)))
-      (t (merge-tc a (cdr b) (cons (car b) acc)))))
-
-  ;; Singleton runs for `TermCand` merge sort (100% tail-recursive).
-  (def- tc-to-runs ((xs (list TermCand)) (acc (list (list TermCand)))) -> (list (list TermCand))
-    (if (null xs) (reverse acc) (tc-to-runs (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Pairwise merge `TermCand` runs (100% tail-recursive).
-  (def- tc-merge-pairs ((runs (list (list TermCand))) (acc (list (list TermCand)))) -> (list (list TermCand))
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (tc-merge-pairs (cdr (cdr runs)) (cons (merge-tc (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Sort `TermCand` list descending by `ub` (100% tail-recursive).
-  (def- sort-tc-desc ((xs (list TermCand))) -> (list TermCand)
-    (let ((runs (tc-to-runs xs nil)))
-      (if (null runs) nil (sort-tc-runs runs))))
-
-  ;; Bottom-up merge sort loop for `TermCand` runs (100% tail-recursive).
-  (def- sort-tc-runs ((runs (list (list TermCand)))) -> (list TermCand)
-    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-tc-runs (tc-merge-pairs runs nil)))))
+  ;; Sort `TermCand` list descending by `ub` using shared merge sort.
+  (def- sort-tc-desc ((xs (list TermCand))) -> (list TermCand) (su/merge-sort-by xs cmp-tc-desc))
 
   ;; Process UB-descending `TermCand`s with exact MaxScore early stop (`ub < worst_sc` -> STOP!; tail-rec).
   (def- score-tcs-pruned ((cs CompactSeg) (tcs (list TermCand)) (fws f64-vec) (avgs f64-vec)
