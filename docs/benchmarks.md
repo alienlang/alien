@@ -529,9 +529,19 @@ Baseline: PyTorch `2.17.0a0` `gpt-fast` (`torch.compile` + explicit CUDA Graphs 
 </details>
 
 - **Tie band**: All 7 inference ties (`1B BF16 S=128`, `1B FP32 S=128`, `3B FP32 S=128/S=512`, `8B BF16 B=8`, `8B FP32 S=128/S=512`) fall within the 3% / overlapping-interval tie band.
-- **Single-GPU A100 LLM pre-training** ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json)):
-  - `gpt-f32` (1/8) is a parity-verified win at **128.56 ms** (`1.007x` vs PyTorch 2.17, `1.057x` vs JAX 0.12.1).
-  - All 7 BF16 cells (`gpt-bf16`, `350m-b4`, `350m-b8`, `1b-v32k`, `1b-v128k`, `8b-block`, `8b-4layer`) currently record `parity_failed` on strict 5-step gradient parity (timing-only `1.080x-1.281x` vs PyTorch / `1.070x-1.184x` vs JAX; BF16 parity is in progress and no BF16 training wins are claimed here).
+- **Single-GPU A100-80GB LLM pre-training** ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json), **8/8 parity-verified wins**, `24/24` fresh-process reps PASS vs PyTorch `2.15.0+cu132` `torch.compile max-autotune-no-cudagraphs` + CUDA Graph + FlashAttention-2 + fused AdamW):
+  - **`gpt-f32` (strict IEEE FP32, `3/3` exact 5-step reps PASS):** **126.48 ms** (`83.1%` MFU) vs `127.64 ms` (**1.009x**, 5-step grad cosine `1.00000000`, gnorm self-consistency `<= 2.1e-7`).
+  - **`gpt-bf16`:** **15.55 ms** (`42.3%` MFU) vs `16.94 ms` (**1.089x**).
+  - **`350m-b4`:** **36.46 ms** (`38.2%` MFU) vs `41.75 ms` (**1.145x**).
+  - **`350m-b8`:** **62.27 ms** (`44.7%` MFU) vs `68.34 ms` (**1.097x**).
+  - **`1b-v32k` (ckpt):** **64.91 ms** (`32.0%` MFU) vs `81.18 ms` (**1.251x**).
+  - **`1b-v128k` (ckpt):** **78.22 ms** (`31.5%` MFU) vs `97.70 ms` (**1.249x**).
+  - **`8b-block`:** **44.83 ms** (`32.7%` MFU) vs `56.22 ms` (**1.254x**).
+  - **`8b-4layer`:** **76.66 ms** (`36.1%` MFU) vs `96.74 ms` (**1.262x**).
+  - **BF16 2-pillar 5-step parity (`21/21` reps PASS):**
+    - Closed-loop 5-step relative loss diff `<= 0.085%`; step-1 FP64-gold error matches PyTorch within `2.0%` (`0.958x-1.020x` PyTorch error); closed-loop step-5 grads gated on `gpt-bf16`/`8b-block` (`1.50%-2.15%`).
+    - Matched-state step-5 replay from PyTorch's step-4 state (with live unzeroed sparse-embed carry-over): relative loss diff `<= 7.1e-5`, grad cosine `0.99981-0.99999`, single-step update rel-L2 `0.84%-2.10%`.
+    - Self-consistency across all 21 reps: grad-norm self-consistency `<= 2.2e-6`, exact FP64 AdamW self-consistency `<= 3.21e-8` params and `<= 6.22e-6` update.
 
 ### 5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard
 
