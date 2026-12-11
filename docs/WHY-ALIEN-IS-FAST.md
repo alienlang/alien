@@ -323,6 +323,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - AlienFS: hot 4 KiB reads (**80.6 ns**, **7.78x** SQLite3 `:memory:`), opaque O(1) `ReadView` pins (**147.7 ns**, **7.56x** SQLite3 WAL), authorized tag queries (**1.74 us**, **1.06x** SQLite3), and durable O(1) CoW snapshots (**3.87 us**, **12.12x** SQLite3 100-row copy).
   - AlienKey: **2.35x** faster Argon2id, **2.83x** faster GCM-SIV (beating OpenSSL GCM), **1.66x** faster v2 sync, and **1.03x** faster Passkeys vs OpenSSL 3.5.9; **125.4 KiB** gz9 zero-import `vaultd.wasm`.
   - Verified Boot & Packages: **4.06x** faster `HKDF-SHA256` subkey (`0.59` vs `2.41 us`) and **1.68x** faster hybrid Ed25519+ML-DSA-65 verify (`207.7` vs `349.9 us`) than C11+OpenSSL `3.5.9`; **123.0 KiB** gz9 zero-import `T3-Wasm` boot kernel (`7.74 ms/MiB` streamed blob verify, 12/12 targets green).
+  - AlienNet v3: **1.87M seg/s** (**2,180.9 MiB/s**) userspace dual-stack TCP/IPv6 ring, **168.0k ops/s** HTTP/1.1 12-header codec (**2.31x** faster than Go `net/http`), **3,604.8 MiB/s** pure HTTP/2, and **198.0-209.4 KiB** gz `T3-Wasm` + JS bundles.
   - Desktop: 10% damage blit **14.0 us** native p50 / **14.5 us** Wasm32 p50 (**14.75 us** Wasm32 p99 = **8.66x** tighter than V8 JS).
   - Desktop commit & decode: bitwise-fold `Root6` **23 ns** native / **19.9 ns** Wasm32; zero-alloc `Compact48` **11.6 us**.
 
@@ -434,7 +435,7 @@ A rigorous performance survey distinguishes deliberate safety/determinism or ven
 - **Raw unsandboxed OS threads, tiny dynamic libc binaries, and subsystem gaps:**
   - **WIP (optimization in progress):** Unsandboxed Rust `std` threads lead raw keep-alive HTTP (`758k` vs Alien ACR `680k req/s`).
   - **WIP (optimization in progress):** Lazy-paging SQLite3 opens faster (`0.77-1.57 ms` warm / `3.6 MiB` VmHWM) than AlienDB Mobile's `ADMS v2` block-CRC lazy reopen (`2.70 ms` warm / `5.9 MiB` VmHWM) and full-CRC32C `mmap` reopen (`6.79 ms` warm / `15.0 MiB` VmHWM).
-  - **WIP (optimization in progress):** Pure-Alien wireless codecs trail stack-buffer C11/Rust by `2x-6x`, and HW-HAL `fdt_64k` trails C11 (`13.05` vs `10.80 us`).
+  - **WIP (optimization in progress):** Pure-Alien wireless codecs trail stack-buffer C11/Rust by `2x-6x`, HW-HAL `fdt_64k` trails C11 (`13.05` vs `10.80 us`), and AlienNet v3 16 KiB TLS 1.3 record seal-only (`1,457 MiB/s`) trails OpenSSL 3.5 BIO (`4,870.5 MiB/s`).
   - **Static zero-libc floor (architectural ceiling):** Dynamically linked C (`64.9 KB`) remains smaller than static zero-libc `mini_alien` (`362.9 KB`).
 - **Closed-source GPU libraries and separate-compilation boundaries:**
   - **WIP (optimization in progress):** Standalone Blackwell `sm_103` native `tcgen05` FlashAttention-4 (`0.68x-0.78x` vs closed-source cuDNN `9.12`) is actively under optimization.
