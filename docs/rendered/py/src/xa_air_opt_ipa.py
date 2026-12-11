@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 224 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 225 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -111,7 +111,7 @@ def xa_air_ipa_origin_name(fn):
     else:
         return xa_air_fn_name(fn)
 
-# Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+# Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, `closed-world`, and `sv-nomv` attributes from `attrs`
 # for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
 def xa_air_ipa_strip_clone_attrs(attrs, acc):
     if (attrs is None):
@@ -126,38 +126,58 @@ def xa_air_ipa_strip_clone_attrs(attrs, acc):
                     if al_equal(a, "ffi-export")
                     else (
                         True
-                        if al_equal(a, "raw-mv")
+                        if al_equal(a, "sv-nomv")
                         else (
                             True
-                            if al_equal(a, "raw-f64-v2")
+                            if al_equal(a, "sv-nomv-a64")
                             else (
                                 True
-                                if al_equal(a, "closed-world")
-                                else al_or(
-                                    (
-                                        (
-                                            lambda s:
-                                                (al_equal(s, "raw-mv") or (al_equal(s, "raw-f64-v2") or al_equal(s, "closed-world")))
-                                        )(symbol_to_string(a))
-                                        if symbolp(a)
-                                        else None
-                                    ),
-                                    lambda: (
-                                        (
-                                            lambda k:
+                                if al_equal(a, "raw-mv")
+                                else (
+                                    True
+                                    if al_equal(a, "raw-f64-v2")
+                                    else (
+                                        True
+                                        if al_equal(a, "closed-world")
+                                        else al_or(
+                                            (
                                                 (
-                                                    al_equal(k, "entry") or
-                                                    (
-                                                        al_equal(k, "ffi-export") or
+                                                    lambda s:
                                                         (
-                                                            al_equal(k, "ipa-owner") or
-                                                            (al_equal(k, "raw-mv") or (al_equal(k, "raw-f64-v2") or al_equal(k, "closed-world")))
+                                                            al_equal(s, "raw-mv") or
+                                                            (
+                                                                al_equal(s, "raw-f64-v2") or
+                                                                (al_equal(s, "closed-world") or (al_equal(s, "sv-nomv") or al_equal(s, "sv-nomv-a64")))
+                                                            )
                                                         )
-                                                    )
-                                                )
-                                        )(str(head(a)))
-                                        if pairp(a)
-                                        else None
+                                                )(symbol_to_string(a))
+                                                if symbolp(a)
+                                                else None
+                                            ),
+                                            lambda: (
+                                                (
+                                                    lambda k:
+                                                        (
+                                                            al_equal(k, "entry") or
+                                                            (
+                                                                al_equal(k, "ffi-export") or
+                                                                (
+                                                                    al_equal(k, "ipa-owner") or
+                                                                    (
+                                                                        al_equal(k, "sv-nomv") or
+                                                                        (
+                                                                            al_equal(k, "sv-nomv-a64") or
+                                                                            (al_equal(k, "raw-mv") or (al_equal(k, "raw-f64-v2") or al_equal(k, "closed-world")))
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                )(str(head(a)))
+                                                if pairp(a)
+                                                else None
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -1091,12 +1111,18 @@ def xa_air_ipa_spec_hof(funcs, data_kinds):
         p1 = xa_air_ipa_spec_hof_loop(funcs, funcs, st, None, None)
         r1 = head(p1)
         st1 = tail(p1)
-        if al_eq(r1, funcs):
-            return funcs
-        else:
-            fm2 = xa_air_sroa_fn_map(r1, {})
-            st2 = [fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None]
-            return head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
+        out = (
+            funcs
+            if al_eq(r1, funcs)
+            else (
+                lambda fm2:
+                    (
+                        lambda st2:
+                            head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
+                    )([fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None])
+            )(xa_air_sroa_fn_map(r1, {}))
+        )
+        return xa_air_ipa_mark_sv_nomv(out)
 
 # The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
 # same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
@@ -4197,6 +4223,15 @@ def xa_air_ipa_fix_add_pfacts(params, idx: int, fix_idx_m, acc):
         )
         return xa_air_ipa_fix_add_pfacts(tail(params), al_wrap((idx + 1)), fix_idx_m, cons(np, acc))
 
+# Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`).
+# local
+def xa_air_ipa_fix_fresh_name(base, id: int, fm):
+    cand = ((base + "__fx") if al_num_eq(id, 0) else (base + ("__fx_" + str(id))))
+    if (cand in fm):
+        return xa_air_ipa_fix_fresh_name(base, al_wrap((id + 1)), fm)
+    else:
+        return cand
+
 # Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
 # local
 def xa_air_ipa_fix_make_clone(fn, fix_idx_m, new_name):
@@ -4213,7 +4248,10 @@ def xa_air_ipa_fix_make_clone(fn, fix_idx_m, new_name):
         xa_air_blk_attrs(blk0)
     )
     nblks = xa_air_opt_h_merge_blks(blks, 0, nb, map_put({}, 0, nblk0), None)
-    nattrs = xa_air_ipa_strip_clone_attrs(xa_air_fn_attrs(fn), None)
+    nattrs = cons(
+        [sym("ipa-owner"), xa_air_ipa_origin_name(fn)],
+        xa_air_ipa_strip_clone_attrs(xa_air_fn_attrs(fn), None)
+    )
     cfn = xa_air_mk_fn(
         new_name,
         nparams,
@@ -4272,7 +4310,7 @@ def xa_air_ipa_fix_rw_insts(insts, i: int, n: int, caller_nm, blks, vt, inc_m, c
             elif (cnt >= 64):
                 return xa_air_ipa_fix_rw_insts(insts, al_wrap((i + 1)), n, caller_nm, blks, vt, inc_m, cands, st, cons(ins, acc), chg)
             else:
-                new_nm = head(xa_air_ipa_fresh_name((cn + "__fx"), 0, fm))
+                new_nm = xa_air_ipa_fix_fresh_name(cn, 0, fm)
                 cfn = xa_air_ipa_fix_make_clone(head(ent), tail(ent), new_nm)
                 nst = [map_put(cl_m, cn, new_nm), map_put(fm, new_nm, cfn), cons(cfn, clones), al_wrap((cnt + 1))]
                 nins = xa_air_mk_inst(
@@ -4352,16 +4390,14 @@ def xa_air_opt_h_inline_const_args(cargs, vt, acc: int):
         return xa_air_opt_h_inline_const_args(tail(cargs), vt, (al_wrap((acc + 1)) if al_truthy(is_c) else acc))
 
 # Whole-program `-O2` IPA specialization: clones pure functions with `>= 2` entry `h.check fix` param guards into
-# private `*_fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
+# private `<orig>__fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
 def xa_air_ipa_spec_fixnum(funcs):
     cands = xa_air_ipa_fix_cands(funcs, {})
     if al_num_eq(al_len(cands), 0):
-        return funcs
+        return xa_air_ipa_mark_sv_nomv(funcs)
     else:
         fm = xa_air_sroa_fn_map(funcs, {})
         r = xa_air_ipa_fix_fns_loop(funcs, cands, [{}, fm, None, 0], None, None)
-        if (not al_truthy(nth(2, r))):
-            return funcs
-        else:
-            return xa_append_fast(nth(0, r), reverse(nth(2, nth(1, r))))
+        out = (funcs if (not al_truthy(nth(2, r))) else xa_append_fast(nth(0, r), reverse(nth(2, nth(1, r)))))
+        return xa_air_ipa_mark_sv_nomv(out)
 

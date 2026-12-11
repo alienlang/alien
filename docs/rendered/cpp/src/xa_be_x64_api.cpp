@@ -4435,7 +4435,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto fn = al_head(funcs);
     const auto blks = xa_air_fn_blocks(fn);
     const auto flbl = xa_be_x64_fn_lbl(xa_air_fn_name(fn), fn_lbl_map);
-    const auto sr = al_if(al_truthy(xa_air_int_fn_raw_mv_p(fn)), [&]() { return al_cons(nullptr, nullptr); }, [&]() { return xa_be_x64_sv_scan_blks(blks, int64_t{0}, xa_air_v_nblks(blks), fn_lbl_map, nullptr); });
+    const auto sr = al_if(al_truthy(xa_air_fn_no_sv_clear_p(fn)), [&]() { return al_cons(nullptr, nullptr); }, [&]() { return xa_be_x64_sv_scan_blks(blks, int64_t{0}, xa_air_v_nblks(blks), fn_lbl_map, nullptr); });
     if (al_truthy(al_head(sr))) {
       return xa_be_x64_sv_init_loop(
         al_tail(funcs),

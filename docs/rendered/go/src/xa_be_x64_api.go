@@ -3312,7 +3312,7 @@ func xaBeX64SvInitLoop(funcs any, fnLblMap any, svM any, deps any) any {
 		fn := alHead(funcs)
 		blks := xaAirFnBlocks(fn)
 		flbl := xaBeX64FnLbl(xaAirFnName(fn), fnLblMap)
-		sr := func() any { if alTruthy(xaAirIntFnRawMvP(fn)) { return alCons(nil, nil) }; return xaBeX64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil) }()
+		sr := func() any { if alTruthy(xaAirFnNoSvClearP(fn)) { return alCons(nil, nil) }; return xaBeX64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil) }()
 		if alTruthy(alHead(sr)) {
 			return xaBeX64SvInitLoop(
 				alTail(funcs),

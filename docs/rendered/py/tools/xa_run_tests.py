@@ -2490,6 +2490,13 @@ def xrt_wave1_dwarf_jobs(repo, need_cd, env_s):
             xrt_aln_script(repo, "tests/compiler/p5_high_arity_leaf_inline_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "p6-a64-x64-ovf-mv", "", [
+            repo,
+            need_cd,
+            "p6ovfmv",
+            xrt_aln_script(repo, "tests/compiler/p6_a64_x64_ovf_mv_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "p5-dwarf-10target-structs (-g)", "", [
             repo,
             need_cd,

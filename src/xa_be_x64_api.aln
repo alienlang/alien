@@ -1659,7 +1659,7 @@
     (let* ((fn (car funcs))
            (blks (xa-air-fn-blocks fn))
            (flbl (xa-be-x64-fn-lbl (xa-air-fn-name fn) fn-lbl-map))
-           (sr (if (xa-air-int-fn-raw-mv-p fn) (cons nil nil) (xa-be-x64-sv-scan-blks blks 0 (xa-air-v-nblks blks) fn-lbl-map nil))))
+           (sr (if (xa-air-fn-no-sv-clear-p fn) (cons nil nil) (xa-be-x64-sv-scan-blks blks 0 (xa-air-v-nblks blks) fn-lbl-map nil))))
       (if (car sr)
         (xa-be-x64-sv-init-loop (cdr funcs) fn-lbl-map (put sv-m flbl t)
           (if (null (cdr sr)) deps (cons (cons flbl (cdr sr)) deps)))

@@ -3830,6 +3830,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "p6-a64-x64-ovf-mv",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p6ovfmv",
+        xrt_aln_script(repo, "tests/compiler/p6_a64_x64_ovf_mv_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "p5-dwarf-10target-structs (-g)",
       "",
       std::vector<AlVal>{

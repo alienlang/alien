@@ -1970,7 +1970,7 @@ export function xaBeA64SvInitLoop(funcs: unknown, fnLblMap: unknown, svM: unknow
     const blks = xaAirFnBlocks(fn);
     const flbl = xaBeA64FnLbl(xaAirFnName(fn), fnLblMap);
     const sr = (
-      al_truthy(xaAirIntFnRawMvP(fn))
+      al_truthy(xaAirFnNoSvClearP(fn))
         ? cons(null, null)
         : xaBeA64SvScanBlks(blks, 0n, xaAirVNblks(blks), fnLblMap, null)
     );
@@ -4467,7 +4467,11 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
         )
         : null
     );
-    const irPp = (al_truthy(isrP) ? irRelo : xaBeA64PostPeep(irRelo, callUseM, singleRetP, rawMvP));
+    const irPp = (
+      al_truthy(isrP)
+        ? irRelo
+        : xaBeA64StripSvNomv(xaBeA64PostPeep(irRelo, callUseM, singleRetP, rawMvP), airLFn)
+    );
     const newCmod = tail(swRes);
     const nGcSlots = xaBeA64FrNTot(fr);
     const totBytes = xaBeA64FrTotBelow(fr);
