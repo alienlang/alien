@@ -49,7 +49,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#3-mobile-alientouch"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-touch-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-touch-icon.svg"><img src="docs/assets/alien-touch-icon.svg" alt="3. Mobile (AlienTouch)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#3-mobile-alientouch">3. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Live GIF</a>)<br>
+      <strong><a href="#3-mobile-alientouch">3. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="docs/MEDIA-GUIDE.md">Media</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Touch GIF</a> · <a href="docs/assets/alien-media-showcase.gif">Media GIF</a>)<br>
       • A cross-platform native UI engine for 120 Hz iOS, Android, and Web apps.<br>
       • <strong>0.034 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (245x/30x under 120 Hz), <strong>287x-4,613x</strong> faster live edits, <strong>425</strong> public Lean proofs.
     </td>
@@ -407,12 +407,12 @@ def loss_and_grads(params, x, target):
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
+**Start here:** **[AlienTouch Guide & Architecture](docs/TOUCH.md)** · **[Mobile Media Guide](docs/MEDIA-GUIDE.md)** · **[AlienPic Live Demo](https://alienlang.github.io/alien/alienpic/)** · **[Wasm Showcase](https://alienlang.github.io/alien/touch/)** · **[Examples & CLI](examples/touch/README.md)**
+
 <p align="center">
   <img src="docs/assets/alien-media-showcase.gif" alt="Alien Mobile Media Studio: live EXIF-6 decode, D4 auto-orient, 3D LUT grading, and multi-format re-encode" width="640"><br>
   <em><strong>Alien Mobile Media:</strong> pure zero-dependency PNG, WebP (VP8/VP8L), JPEG, GIF, BMP, EXIF D4 auto-orient, and 3D LUT camera pipeline across C11, SwiftPM, Android 15 JNI, and zero-import Wasm32 (<a href="docs/MEDIA-GUIDE.md">Media Guide</a> · <a href="examples/media/studio/README.md">Wasm32 Media Studio</a>).</em>
 </p>
-
-**Start here:** **[AlienTouch Guide & Architecture](docs/TOUCH.md)** · **[Mobile Media Guide](docs/MEDIA-GUIDE.md)** · **[AlienPic Live Demo](https://alienlang.github.io/alien/alienpic/)** · **[Wasm Showcase](https://alienlang.github.io/alien/touch/)** · **[Examples & CLI](examples/touch/README.md)**
 
 **Alien** ([`examples/touch/counter.aln`](examples/touch/counter.aln), verbatim):
 
