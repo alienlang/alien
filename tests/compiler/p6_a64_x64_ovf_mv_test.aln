@@ -339,8 +339,14 @@
                       (equal (cdr rda) "5\n"))
                  (cat "a1=" (cat (cdr ra1) (cat " a2=" (cat (cdr ra2) (cat " dis=" (cdr rda))))))))))
          (f4 (run-multitarget-checks td alien lsrc objdump))
-         (f5 (run-disasm-checks td alien dsrc b-dx b-da objdump nm dwarfdump)))
-    (fx+ f0 (fx+ f1 (fx+ f1fx (fx+ f2 (fx+ f3 (fx+ f4 f5))))))))
+         (f5 (run-disasm-checks td alien dsrc b-dx b-da objdump nm dwarfdump))
+         (re1 (run-cmd '("./build/alien-compiler" "--call" "xa-be-a64-rcs-uses-fp-sp-lr-p" "--args" "((add-ext 0 1 29 0))")))
+         (re2 (run-cmd '("./build/alien-compiler" "--call" "xa-be-a64-rcs-uses-fp-sp-lr-p" "--args" "((sub-ext 0 1 30 0))")))
+         (f6 (chk "AArch64 rcs-uses-fp-sp-lr-p detects x29/x30 in add-ext/sub-ext rm operand"
+               (and (fx= (car re1) 0) (equal (cdr re1) "t\n")
+                    (fx= (car re2) 0) (equal (cdr re2) "t\n"))
+               (cat (cdr re1) " / " (cdr re2)))))
+    (fx+ f0 (fx+ f1 (fx+ f1fx (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6)))))))))
 
 ;; Entry point: locate build/alien and optional LLVM/QEMU tools, run suite in temp dir, and exit 0 on pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
