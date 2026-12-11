@@ -248,14 +248,27 @@
                     (if (nth 0 r) (append xargs (nth 2 r)) xargs)
                     (if (or err (nth 0 r)) err (nth 3 r))))))
 
+;; Return t when p is a non-empty, NUL-free path without '..' traversal segments.
+(def- path-safe-p ((p any)) -> bool
+  (and (stringp p) (fx> (len p) 0) (fx< (bytes-find-byte p 0 0) 0)
+       (not (equal p "..")) (not (s/starts-with p "../"))
+       (not (s/ends-with p "/..")) (not (s/contains p "/../"))))
+
+;; Atomically write body to p after refusing symlinks at p; raises on symlink or write failure.
+(def- safe-write-file ((p str) (body str)) -> bool (!fs !fs-ro !try)
+  (cond
+    ((sh/symlink-p p) (error (cat "refusing to overwrite symlink: " p)))
+    ((not (sh/write-atomic p body 420)) (error (cat "failed to write output file: " p)))
+    (t t)))
+
 ;; Write the deterministic plan/manifest JSON (relative paths, artifact hashes, exact xcodebuild argv).
-(def write-plan (out name xcf entries xc-argv) (!fs !try)
+(def write-plan (out name xcf entries xc-argv) (!fs !fs-ro !try)
   (let* ((p (sh/path-join out "xcframework-plan.json"))
          (body (cat "{\"schema\":\"alien-xcframework-plan/1\",\"name\":" (js name)
                     ",\"output\":" (js (rel-to out xcf))
                     ",\"slices\":[" (string-join entries ",") "]"
                     ",\"xcodebuild\":" (js-arr (map-rel out xc-argv nil)) "}\n")))
-    (write-file p body)
+    (safe-write-file p body)
     p))
 
 ;; Find whether any selected slice uses the platform's deployment option (shared by iOS and Simulator).
@@ -324,7 +337,7 @@
        "    }\n}\n"))
 
 ;; Write a complete package source tree; the real build installs its binary directly beside Package.swift.
-(def- write-swift-package ((pkg str) (name str) (opts (map str any)) (slices (list (list str)))) -> str (!io !fs)
+(def- write-swift-package ((pkg str) (name str) (opts (map str any)) (slices (list (list str)))) -> str (!io !fs !fs-ro !try)
   (let* ((module-name (get-or opts "swift-module" name))
          (wrapper (cat module-name "Swift"))
          (tests (cat wrapper "Tests"))
@@ -334,11 +347,11 @@
          (manifest (swift-manifest name wrapper tests slices (get-or opts "minos-macos" "14.0") (get-or opts "minos-ios" "17.0")))
          (runtime-file (sh/path-join src-dir (cat runtime ".swift")))
          (test-file (sh/path-join test-dir (cat tests ".swift"))))
-    (if (and (sh/mkdir-p src-dir) (sh/mkdir-p test-dir))
+    (if (and (not (sh/symlink-p pkg)) (sh/mkdir-p src-dir) (sh/mkdir-p test-dir))
       (progn
-        (write-file (sh/path-join pkg "Package.swift") manifest)
-        (write-file runtime-file (swift-runtime name runtime (get-or opts "lib-prefix" "")))
-        (write-file test-file (swift-tests wrapper tests runtime))
+        (safe-write-file (sh/path-join pkg "Package.swift") manifest)
+        (safe-write-file runtime-file (swift-runtime name runtime (get-or opts "lib-prefix" "")))
+        (safe-write-file test-file (swift-tests wrapper tests runtime))
         (print (cat "[OK] SwiftPM: " pkg "/Package.swift, " runtime-file ", " test-file))
         manifest)
       (error (cat "could not create SwiftPM source directories in " pkg)))))
@@ -363,12 +376,12 @@
            (preview-slices name (cdr slices))))))
 
 ;; Preview the planned slice metadata without creating a placeholder binary target.
-(def- write-preview ((out str) (name str) (slices (list (list str)))) -> str (!fs)
+(def- write-preview ((out str) (name str) (slices (list (list str)))) -> str (!fs !fs-ro !try)
   (let* ((dir (sh/path-join out "xcframework-preview"))
          (path (sh/path-join dir "Info.plist")))
-    (if (sh/mkdir-p dir)
+    (if (and (not (sh/symlink-p dir)) (sh/mkdir-p dir))
       (progn
-        (write-file path
+        (safe-write-file path
           (cat "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
                "<plist version=\"1.0\">\n<dict>\n"
@@ -393,6 +406,7 @@
          (pkg (get opts "emit-swift-package")))
     (cond
       ((null alien) (progn (print-err "error: alien CLI not found (pass --alien <path> or set ALIEN)") 1))
+      ((not _mk) (progn (print-err (cat "error: could not create output directory " out0)) 1))
       ((and (null arch) (not dry) (not plan-only)) (progn (print-err "error: no deterministic static archiver found (need Darwin libtool or llvm-ar)") 1))
       (t
        (let* ((_i (print (cat "[INFO] alien: " alien)))
@@ -415,13 +429,17 @@
                   0))
            (t
             (let ((xb (sh/which "xcodebuild")))
-              (if (null xb)
-                (progn (print "[SKIP] xcodebuild not found (wrote deterministic build plan; run its xcodebuild argv on macOS)") 0)
-                (let* ((_rm (if (sh/exists-p xcf) (sh/rm-rf xcf) nil))
-                       (r (sh/exec-cmd (cons xb (cdr xc-argv)) "")))
-                  (if (fx= (at r 0) 0)
-                    (progn (print (cat "[OK] " xcf)) 0)
-                    (progn (print-err (cat "error: xcodebuild failed: " (s/trim (cat (at r 1) (at r 2))))) 1))))))))))))
+              (cond
+                ((null xb)
+                 (progn (print "[SKIP] xcodebuild not found (wrote deterministic build plan; run its xcodebuild argv on macOS)") 0))
+                ((sh/symlink-p xcf)
+                 (progn (print-err (cat "error: refusing symlinked XCFramework output path: " xcf)) 1))
+                (t
+                 (let* ((_rm (if (sh/exists-p xcf) (sh/rm-rf xcf) nil))
+                        (r (sh/exec-cmd (cons xb (cdr xc-argv)) "")))
+                   (if (fx= (at r 0) 0)
+                     (progn (print (cat "[OK] " xcf)) 0)
+                     (progn (print-err (cat "error: xcodebuild failed: " (s/trim (cat (at r 1) (at r 2))))) 1)))))))))))))
 
 ;; Swift, XCTest and the common Apple SDK modules a generated target or the binary target may not shadow, compared
 ;; case-insensitively as on a default (case-insensitive) APFS volume.
@@ -433,14 +451,15 @@
 
 ;; Explain invalid package options, including binary names reserved by Swift or Apple SDKs and names that collide
 ;; case-insensitively with the generated wrapper and test targets.
-(def- swift-option-error ((opts (map str any))) -> (? str)
+(def- swift-option-error ((opts (map str any))) -> (? str) !fs-ro
   (let* ((pkg (get opts "emit-swift-package"))
          (name (get opts "name"))
          (module-name (get-or opts "swift-module" name))
          (low (string-downcase name)))
     (cond
       ((null pkg) (if (has opts "swift-module") "--swift-module requires --emit-swift-package <dir>" nil))
-      ((fx= (len pkg) 0) "--emit-swift-package requires a nonempty directory path")
+      ((not (path-safe-p pkg)) "--emit-swift-package must be a safe non-empty path without '..' traversal")
+      ((sh/symlink-p pkg) "--emit-swift-package must not be a symlink")
       ((not (ident-p module-name)) "--swift-module must be a Swift module identifier")
       ((or (swift-reserved-p low)
            (equal low (string-downcase (cat module-name "Swift"))) (equal low (string-downcase (cat module-name "SwiftTests"))))
@@ -449,10 +468,14 @@
 
 ;; Validate source, target selection and compile flags before touching build output.
 (def- xcf-option-error ((opts (map str any)) (slices-ok bool) (gc (? str))) -> (? str) !fs-ro
-  (let ((pfx (get-or opts "lib-prefix" "")))
+  (let ((pfx (get-or opts "lib-prefix" ""))
+        (out (get opts "out")))
     (cond
-      ((or (null (get opts "file")) (not (sh/file-p (get opts "file")))) "--file <src.aln> is required and must exist")
+      ((or (null (get opts "file")) (not (path-safe-p (get opts "file"))) (not (sh/file-p (get opts "file"))))
+       "--file <src.aln> is required, must be a safe path, and must exist")
       ((not (ident-p (get opts "name"))) "--name must be a C/Swift module identifier")
+      ((and (not (null out)) (not (path-safe-p out))) "--out must be a safe non-empty path without '..' traversal")
+      ((and (not (null out)) (sh/symlink-p out)) "--out must not be a symlink")
       ((and (fx> (len pfx) 0) (not (ident-p pfx))) "--lib-prefix must be a valid ASCII C identifier")
       ((and (has opts "gc-size") (null gc)) "--gc-size must be a positive byte count or K/M/G size (at most 4 GiB)")
       ((not slices-ok) "--slices must list unique slice IDs: macos-arm64,ios-arm64,ios-arm64-simulator")
