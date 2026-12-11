@@ -1921,11 +1921,7 @@ def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, 
             else (xa_air_opt_l_dp_nogc_call_p(op, attrs) if al_truthy(no_tc_p) else None)
         )
         ptr_m0 = (ptr_m if ((not al_truthy(has_ptr)) or al_truthy(keep_ptr)) else {})
-        add_m0 = (
-            add_m
-            if ((not al_truthy(has_add)) or al_truthy(keep_add))
-            else xa_air_opt_dp_keep_vbits(map_keys(add_m), add_m, {})
-        )
+        add_m0 = (add_m if ((not al_truthy(has_add)) or al_truthy(keep_add)) else {})
         srng1 = (
             xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng)
             if (al_truthy(one) and al_equal(dty, "i64"))

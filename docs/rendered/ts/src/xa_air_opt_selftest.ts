@@ -2014,17 +2014,25 @@ function xaAirOptStHcaseKeptP(): unknown {
   const lv = (al_truthy(xaAirErrP(lo)) ? [null, null] : xaAirVerifyMod(tail(lo)));
   const lfn = (al_truthy(xaAirErrP(lo)) ? null : xaAirOptStFindFn(tail(lo), "f"));
   return (
-    al_bool((!(head(hv) === null))) &&
-    (
-      al_bool((!(hfn === null))) &&
-      (
-        al_bool((al_len(xaAirFnBlocks(hfn)) === 3n)) &&
-        (
-          al_bool((!(head(lv) === null))) &&
-          (al_bool((!(lfn === null))) && al_bool((al_len(xaAirFnBlocks(lfn)) === 3n)))
-        )
+    (!(head(hv) === null))
+      ? (
+        (!(hfn === null))
+          ? (
+            (al_len(xaAirFnBlocks(hfn)) === 3n)
+              ? (
+                (!(head(lv) === null))
+                  ? (
+                    (!(lfn === null))
+                      ? ((al_len(xaAirFnBlocks(lfn)) === 3n) ? xaAirIpa2SoundnessStP() : null)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
       )
-    )
+      : null
   );
 }
 

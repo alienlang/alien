@@ -804,8 +804,8 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// Normalized abstract value: a non-negative mask bounds the range to [0, m], a bounded non-negative range narrows
-/// the mask, a one-point range or zero mask becomes a constant, a trivial value becomes nil (unknown), and an empty
-/// range, which only code no execution reaches can produce, gives up to nil.
+/// the mask, low-zero mask bits align non-negative bounds to multiples of `2^k`, a one-point range or zero mask becomes
+/// a constant, a trivial value becomes nil (unknown), and an empty range gives up to nil.
 [[nodiscard]] AlVal xa_air_opt_kb_mk(auto src, int64_t s, auto m, auto lo, auto hi) {
   if (al_eq(src, al_sym("k"))) {
     return xa_air_opt_kb_k(m);
@@ -813,10 +813,15 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     return xa_air_opt_kb_k(int64_t{0});
   } else {
     const auto pos = (m >= int64_t{0});
-    const auto lo1 = al_if((al_truthy(pos) && (al_is_null(lo) || (lo < int64_t{0}))), [&]() { return int64_t{0}; }, [&]() { return lo; });
-    const auto hi1 = al_if((al_truthy(pos) && (al_is_null(hi) || (hi > m))), [&]() { return m; }, [&]() { return hi; });
+    const auto step = al_if((al_mod(m, int64_t{2}) == int64_t{0}), [&]() { return xa_air_opt_kb_low_step(m, int64_t{1}); }, [&]() { return int64_t{1}; });
+    const auto lo0 = al_if((al_truthy(pos) && (al_is_null(lo) || (lo < int64_t{0}))), [&]() { return int64_t{0}; }, [&]() { return lo; });
+    const auto hi0 = al_if((al_truthy(pos) && (al_is_null(hi) || (hi > m))), [&]() { return m; }, [&]() { return hi; });
+    const auto lo1 = al_if((step > int64_t{1}), [&]() { return xa_air_opt_kb_align_lo(lo0, step); }, [&]() { return lo0; });
+    const auto hi1 = al_if((step > int64_t{1}), [&]() { return xa_air_opt_kb_align_hi(hi0, step); }, [&]() { return hi0; });
     const auto both = ((!al_is_null(lo1)) && (!al_is_null(hi1)));
-    if (al_truthy(both) && (lo1 > hi1)) {
+    if ((!al_is_null(lo1)) && (lo1 > int64_t{9223372036854775807LL})) {
+      return nullptr;
+    } else if (al_truthy(both) && (lo1 > hi1)) {
       return nullptr;
     } else if (al_truthy(both) && (lo1 == hi1)) {
       return xa_air_opt_kb_k(lo1);
