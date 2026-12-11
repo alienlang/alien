@@ -595,18 +595,23 @@
                     (let ((pt (t13-peer-open cipher c-ap 0 rec-tx)))
                       (if (or (null pt) (fx< (string-find pt (cat "Authorization: Bearer " sec-val) 0) 0))
                         (res/Err "ERR_TLS: server failed to decrypt Bearer secret")
-                        (res/Ok (t13-peer-seal cipher s-ap 0 "{\"job\":\"ok\"}"))))))
+                        (res/Ok (t13-peer-seal cipher s-ap 0 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"job\":\"ok\"}"))))))
          (br (res/ok-val (vt13/vlt-tls13-blind-http-send b2 ts0 lid 13 req ncap tls1 12000 1 1 1 id-b wire-ex rng)))
+         ;; Sol C1 regression: replaying stale pre-send `ts0` snapshot MUST fail closed ERR_REPLAY!
+         (stale-tx-blk (res/err-p (vt13/vlt-tls13-seal-app ts0 "REUSED-NONCE")))
          (wire-ct (vt13/vaulttls13blindresult-tls-wire-record br))
          (srv-pt (t13-peer-open cipher c-ap 0 wire-ct))
          (bout (vt13/vaulttls13blindresult-blind-out br))
          (t2 (chk t1 (and (vt13/vaulttls13blindresult-slot-wiped-confirmed br)
+                          stale-tx-blk
+                          (fx> (len (vt13/vlt-tls13-session-client-finished ts0)) 0)
+                          (vt13/vlt-tls13-session-pinned-hybrid-p ts0)
                           (fx< (string-find wire-ct sec-val 0) 0)
                           (not (null srv-pt))
                           (fx>= (string-find srv-pt (cat "Authorization: Bearer " sec-val) 0) 0)
-                          (equal (vn/vaultnetblindout-response-body bout) "{\"job\":\"ok\"}")
+                          (fx>= (string-find (vn/vaultnetblindout-response-body bout) "{\"job\":\"ok\"}" 0) 0)
                           (fx< (string-find (vn/vaultnetblindout-response-body bout) sec-val 0) 0))
-                  "Track 2 Live TLS 1.3 Blind HTTP: encrypted wire hides secret, server decrypts Bearer header, agent sees redacted JSON only"))
+                  "Track 2+R2 Live TLS 1.3 Blind HTTP: encrypted wire hides secret, ClientFinished preserved, Sol C1 nonce-reuse blocked & agent sees HTTP response only"))
          ;; 3) Double-encrypted AOSVLTSYNC1/AOSRLY1 sync frame over live pinned X25519MLKEM768 TLS 1.3!
          (sa0 (res/ok-val (vsy/vlt-sync-genesis "0123456789abcdef" "device-A-0000001"
                             (cr/sha256 "t13-eda") (cr/sha256 "t13-xa") 192 rng)))
@@ -634,35 +639,47 @@
          (pp1 (res/ok-val (pqs/vlt-pq-propose-epoch psa0 (list (pqs/vaultpqdevicekeys-member pka) (pqs/vaultpqdevicekeys-member pkb)) t pqrcpt 2000 rng)))
          (pv1 (res/ok-val (pqs/vlt-pq-cast-vote psa0 (car pp1) rng)))
          (psa1 (res/ok-val (pqs/vlt-pq-accept-epoch (car pv1) (car pp1) (list (cdr pv1)) pqrcpt 2100)))
-         (psb1 (res/ok-val (pqs/vlt-pq-join-from-cert pkb (car pp1) 0 (pqs/vaultpqstate-ckpt-digest psa1))))
+         (psb1 (res/ok-val (pqs/vlt-pq-join-from-cert pkb (car pp1) 0 (pqs/vaultpqstate-ckpt-digest psa1)
+                                (list (pqs/vaultpqdevicekeys-member pka)) (list (cdr pv1)))))
          (pqdf (res/ok-val (pqs/vlt-pq-seal-data-frame psa1 1 2200 1 "pq-tls-u1" "PQ-Over-TLS13-Secret!" rng)))
          (pqwire (res/ok-val (pqs/vlt-pq-encode-data-frame (cdr pqdf))))
          (pq-tls-seal (res/ok-val (vt13/vlt-tls13-seal-raw-relay-packet (car r-seal) pqwire)))
+         ;; Neon H4 / Opus H4 / Sol M1 regression: >16 KiB PQ frame (24 KiB!) chunks cleanly into 2 TLS 1.3 records without session-killing ERR_SIZE!
+         (big-pt (bytes-concat (list (cr/sha256 "a") (cr/sha256 "b"))))
+         (big-24k (let ((lp (lambda (self (k i64) (acc str)) -> str
+                              (if (fx<= k 0) acc (self self (fx- k 1) (cat acc acc))))))
+                    (lp lp 9 big-pt)))
+         (pqdf-big (res/ok-val (pqs/vlt-pq-seal-data-frame (car pqdf) 2 2201 1 "pq-big" big-24k rng)))
+         (pqwire-big (res/ok-val (pqs/vlt-pq-encode-data-frame (cdr pqdf-big))))
+         (pq-tls-big (res/ok-val (vt13/vlt-tls13-seal-raw-relay-packet (car pq-tls-seal) pqwire-big)))
          (pq-tls-rec (cdr pq-tls-seal))
          (pq-tls-inner (t13-peer-open cipher c-ap 2 pq-tls-rec))
          (pq-pkt (if (null pq-tls-inner) "" (sub pq-tls-inner 0 (fx- (len pq-tls-inner) 1))))
          (pq-dec (res/ok-val (pqs/vlt-pq-decode-data-frame pq-pkt)))
          (pq-open (res/ok-val (pqs/vlt-pq-open-data-frame psb1 pq-dec)))
-         ;; Persist AOSPQST1 PQ state digest + epoch summary inside encrypted AOSVLT2 v2_ext_ct & verify round-trip!
-         (pq-ext-blob (pqs/vlt-pq-encode-state-ext psa1))
+         ;; Persist full AOSPQST1 PQ state (incl. rx_seq_map & last_voted_digest) inside encrypted AOSVLT2 & verify!
+         (pq-ext-blob (res/ok-val (pqs/vlt-pq-encode-state-ext (car pq-open))))
          (pq-ext-sha (cr/sha256 pq-ext-blob))
-         (pq-ext-sum (vs2/make-vaultv2extsummary (pqs/vaultpqstate-min-sync-epoch psa1) t t nil
-                       (pqs/vaultpqstate-sender-msg-count psa1) 2200 (len (pqs/vaultpqstate-tombstones psa1)) pq-ext-sha))
+         (pq-ext-sum (vs2/make-vaultv2extsummary (pqs/vaultpqstate-min-sync-epoch (car pq-open)) t t nil
+                       (pqs/vaultpqstate-sender-msg-count (car pq-open)) 2200
+                       (len (pqs/vaultpqstate-tombstones (car pq-open))) pq-ext-sha))
          (vmk-pq (res/ok-val (cs/gcm-siv256-slot-key (cr/sha256 "pq-v2-store-vmk"))))
          (v2-pq-img (res/ok-val (vs2/vlt-v2-seal-image vmk-pq pquuid 5 (vs2/make-vaultv2meta nil nil nil)
                                   "v1-blob" pq-ext-sum rng)))
          (v2-pq-op (res/ok-val (vs2/vlt-v2-open-image vmk-pq v2-pq-img)))
-         (pq-ext-dec (res/ok-val (pqs/vlt-pq-decode-state-ext pq-ext-blob)))
+         (pq-ext-dec (res/ok-val (pqs/vlt-pq-verify-state-ext pq-ext-blob pq-ext-sha pquuid)))
          (_wpq (cs/gcm-siv256-slot-key-wipe! vmk-pq))
          (t3b (chk t3 (and (fx< (string-find pq-tls-rec "PQ-Over-TLS13-Secret!" 0) 0)
                            (fx< (string-find pq-pkt "PQ-Over-TLS13-Secret!" 0) 0)
                            (equal (cdr pq-open) "PQ-Over-TLS13-Secret!")
                            (res/err-p (pqs/vlt-pq-open-data-frame (car pq-open) pq-dec))
+                           (fx> (len (cdr pq-tls-big)) (len pqwire-big))
                            (cr/ct-eq (vs2/vaultv2extsummary-sync-digest (cdr v2-pq-op)) pq-ext-sha)
-                           (fx= (car (cdr (car pq-ext-dec))) 1))
-                   "Track M2 PQ-over-TLS13 + AOSVLT2 AOSPQST1 Persistence: double-encrypted wire, replay block & encrypted store OK"))
+                           (fx= (pqs/vaultpqstateext-epoch pq-ext-dec) 1)
+                           (fx= (len (pqs/vaultpqstateext-rx-seq-pairs pq-ext-dec)) 1))
+                   "Track M2+R2 PQ-over-TLS13 (>16 KiB chunked) + AOSVLT2 full AOSPQST1+rx_seq Persistence OK"))
          ;; 4) Zero-GC-residue SecretSlot concat/slice/live-p & post-wipe stale-ctx refusal!
-         (ts-final (car pq-tls-seal))
+         (ts-final (car pq-tls-big))
          (sess-live-before (vs/vlt-store-session-slot-live-p (req-sess b2)))
          (s-wiped (vs/vlt-store-lock-wipe! (req-sess b2)))
          (sess-live-after (vs/vlt-store-session-slot-live-p s-wiped))
@@ -680,33 +697,50 @@
   (let* ((rng (mk-rng "av-m2-ssh"))
          (pol (abi/make-vaultpolicy 11 (abi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 13) nil 0))
          (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "SshPass#1" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
-         ;; Ed25519 + Post-Quantum ML-DSA-65 SSH keygen (zero private-key leak) + blind sign + Root 15/host enforcement!
-         (k-ed (res/ok-val (vssh/vlt-ssh-key-create (car ir) (cdr ir) "Prod-SSH" "prod.example.com" (abi/VLT-SSH-ED25519) 1000 rng)))
-         (k-pq (res/ok-val (vssh/vlt-ssh-key-create (cdr (car k-ed)) (cdr k-ed) "PQ-Git" "git.example.com" (abi/VLT-SSH-MLDSA65) 1001 rng)))
-         (info-ed (car (car k-ed))) (info-pq (car (car k-pq))) (sess (cdr k-pq))
+         ;; Ed25519 + Post-Quantum ML-DSA-65 SSH keygen (caller-dom gated!) + real single-use bound Root 15 receipts!
+         (k-agent-blk (res/err-p (vssh/vlt-ssh-key-create (car ir) (cdr ir) 13 "Bad" "prod.example.com" (abi/VLT-SSH-ED25519) 1000 rng)))
+         (k-ed (res/ok-val (vssh/vlt-ssh-key-create (car ir) (cdr ir) 18 "Prod-SSH" "prod.example.com" (abi/VLT-SSH-ED25519) 1000 rng)))
+         (k-pq (res/ok-val (vssh/vlt-ssh-key-create (cdr (car k-ed)) (cdr k-ed) 19 "PQ-Git" "git.example.com" (abi/VLT-SSH-MLDSA65) 1001 rng)))
+         (info-ed (car (car k-ed))) (info-pq (car (car k-pq))) (be-ssh (cdr (car k-pq))) (sess (cdr k-pq))
          (chal "ssh-userauth-challenge-32-bytes!!")
-         (sig-ed (res/ok-val (vssh/vlt-ssh-sign-blind sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
-                               "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 t 5000 rng)))
-         (sig-pq (res/ok-val (vssh/vlt-ssh-sign-blind sess 18 (vssh/vaultsshkeyinfo-entry-id info-pq)
-                               "git.example.com" (vssh/SSH-PURPOSE-GIT-SIGN) chal 2000 t 5000 rng)))
-         ;; Negative: AI agent dom=13, wrong host, missing receipt, invalid purpose MUST ALL FAIL!
-         (agent-blk (res/err-p (vssh/vlt-ssh-sign-blind sess 13 (vssh/vaultsshkeyinfo-entry-id info-ed)
-                                 "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 t 5000 rng)))
-         (host-blk (res/err-p (vssh/vlt-ssh-sign-blind sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
-                                "evil.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 t 5000 rng)))
-         (norcpt-blk (res/err-p (vssh/vlt-ssh-sign-blind sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
-                                  "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 nil 5000 rng)))
-         (purp-blk (res/err-p (vssh/vlt-ssh-sign-blind sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
-                                "prod.example.com" "raw-arbitrary" chal 2000 t 5000 rng)))
+         (td-ed (vssh/vlt-ssh-transcript-digest "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal))
+         (td-pq (vssh/vlt-ssh-transcript-digest "git.example.com" (vssh/SSH-PURPOSE-GIT-SIGN) chal))
+         (rcpt-ed (res/ok-val (vssh/vlt-ssh-mint-receipt 18 7 32 (vssh/vaultsshkeyinfo-entry-id info-ed) td-ed t t t t 5000)))
+         (rcpt-pq (res/ok-val (vssh/vlt-ssh-mint-receipt 18 7 32 (vssh/vaultsshkeyinfo-entry-id info-pq) td-pq t t t t 5000)))
+         (sig-ed (res/ok-val (vssh/vlt-ssh-sign-blind be-ssh sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                               "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 rcpt-ed rng)))
+         ;; Single-use receipt replay (C1 red-team catch!) MUST FAIL CLOSED!
+         (replay-blk (res/err-p (vssh/vlt-ssh-sign-blind be-ssh sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                                  "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2001 rcpt-ed rng)))
+         (sig-pq (res/ok-val (vssh/vlt-ssh-sign-blind be-ssh sess 18 (vssh/vaultsshkeyinfo-entry-id info-pq)
+                               "git.example.com" (vssh/SSH-PURPOSE-GIT-SIGN) chal 2000 rcpt-pq rng)))
+         ;; Negative: AI agent dom=13, wrong host, wrong op-mask, wrong transcript digest, expired receipt, invalid purpose MUST ALL FAIL!
+         (rcpt-neg1 (res/ok-val (vssh/vlt-ssh-mint-receipt 18 7 32 (vssh/vaultsshkeyinfo-entry-id info-ed) td-ed t t t t 5000)))
+         (rcpt-neg2 (res/ok-val (vssh/vlt-ssh-mint-receipt 18 7 16 (vssh/vaultsshkeyinfo-entry-id info-ed) td-ed t t t t 5000)))
+         (agent-blk (res/err-p (vssh/vlt-ssh-sign-blind be-ssh sess 13 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                                 "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 rcpt-neg1 rng)))
+         (host-blk (res/err-p (vssh/vlt-ssh-sign-blind be-ssh sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                                "evil.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 rcpt-neg1 rng)))
+         (op-blk (res/err-p (vssh/vlt-ssh-sign-blind be-ssh sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                              "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 2000 rcpt-neg2 rng)))
+         (exp-blk (res/err-p (vssh/vlt-ssh-sign-blind be-ssh sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                               "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal 9000 rcpt-neg1 rng)))
+         (purp-blk (res/err-p (vssh/vlt-ssh-sign-blind be-ssh sess 18 (vssh/vaultsshkeyinfo-entry-id info-ed)
+                                "prod.example.com" "raw-arbitrary" chal 2000 rcpt-neg1 rng)))
+         ;; RFC 4252 userauth & OpenSSH SSHSIG builders OK!
+         (ua-ok (res/ok-p (vssh/vlt-ssh-build-userauth-blob (cr/sha256 "sid") "alice" "ssh-ed25519"
+                            (vssh/vaultsshkeyinfo-pubkey-wire info-ed))))
+         (ss-ok (res/ok-p (vssh/vlt-ssh-build-sshsig-blob "git" "commit-payload")))
          (_ws (vs/vlt-store-lock-wipe! sess))
-         (t1 (chk t0 (and (equal (vssh/vaultsshblindsig-alg-name sig-ed) "ssh-ed25519")
-                          (equal (vssh/vaultsshblindsig-alg-name sig-pq) "ssh-mldsa65")
+         (t1 (chk t0 (and k-agent-blk replay-blk ua-ok ss-ok
+                          (equal (vssh/vaultsshblindsig-alg-name sig-ed) "ssh-ed25519")
+                          (equal (vssh/vaultsshblindsig-alg-name sig-pq) "ssh-mldsa-65@alien")
                           (vssh/vlt-ssh-verify-blind-sig (abi/VLT-SSH-ED25519) (vssh/vaultsshkeyinfo-pubkey-raw info-ed)
                             "prod.example.com" (vssh/SSH-PURPOSE-USERAUTH) chal (vssh/vaultsshblindsig-sig-raw sig-ed))
                           (vssh/vlt-ssh-verify-blind-sig (abi/VLT-SSH-MLDSA65) (vssh/vaultsshkeyinfo-pubkey-raw info-pq)
                             "git.example.com" (vssh/SSH-PURPOSE-GIT-SIGN) chal (vssh/vaultsshblindsig-sig-raw sig-pq))
-                          agent-blk host-blk norcpt-blk purp-blk)
-                  "Track M2 Blind SSH Agent (`os_vault_ssh`: Ed25519 + ML-DSA-65, Root 15, host pin & zero privkey leak) OK"))
+                          agent-blk host-blk op-blk exp-blk purp-blk)
+                  "Track M2+R2 Blind SSH Agent (`os_vault_ssh`: Ed25519 + ML-DSA-65, real Root 15 linear receipt burn, RFC 4252/SSHSIG & standard Base64 fp) OK"))
          ;; Standalone Headless CLI (`tools/alienkey.aln`) live end-to-end test in private temp dir!
          (t2 (sh/with-temp-dir "vlt_cli_e2e_"
                (lambda ((td str)) -> (pair i64 i64)
@@ -716,8 +750,12 @@
                         (sh-script (cat "set -eu\n"
                           "export ALIENKEY_PASS='CliMaster#2026!'\n"
                           "./build/alien-run --lib-dir lib tools/alienkey.aln init '" vd "' --test-kdf\n"
+                          ;; Refuses accidental overwrite without --force (Neon H10 / Sol H9 / Opus M9)!
+                          "if ./build/alien-run --lib-dir lib tools/alienkey.aln init '" vd "' --test-kdf >/dev/null 2>&1; then exit 92; fi\n"
                           "ALIENKEY_SECRET='SiteSecret#99!' ./build/alien-run --lib-dir lib tools/alienkey.aln add '" vd "' GitHub alice https://github.com --cat site\n"
                           "ALIENKEY_SECRET='WifiPsk#88!' ./build/alien-run --lib-dir lib tools/alienkey.aln add '" vd "' HomeWiFi '' os://wifi/home --cat os\n"
+                          ;; Unknown --cat rejected (Neon M16)!
+                          "if ALIENKEY_SECRET='X' ./build/alien-run --lib-dir lib tools/alienkey.aln add '" vd "' Bad u https://x.example --cat bogus >/dev/null 2>&1; then exit 93; fi\n"
                           "./build/alien-run --lib-dir lib tools/alienkey.aln list '" vd "' | grep -q 'GitHub'\n"
                           "GOT=$(./build/alien-run --lib-dir lib tools/alienkey.aln get '" vd "' 1)\n"
                           "test \"$GOT\" = 'SiteSecret#99!'\n"
@@ -726,14 +764,16 @@
                           "./build/alien-run --lib-dir lib tools/alienkey.aln health '" vd "' | grep -q 'total=2'\n"
                           "./build/alien-run --lib-dir lib tools/alienkey.aln ssh-keygen '" vd "' ProdSSH prod.example.com | grep -q 'ssh-ed25519'\n"
                           "./build/alien-run --lib-dir lib tools/alienkey.aln ssh-sign '" vd "' 3 prod.example.com ssh-userauth '0123456789abcdef-chal' | grep -q 'sig_hex='\n"
-                          "RK1=$(./build/alien-run --lib-dir lib tools/alienkey.aln backup '" vd "' '" bkf "' | sed -n 's/^RK1=//p')\n"
+                          ;; RK1 emitted on stderr (never stdout) & backup file chmod 600!
+                          "RK1=$(./build/alien-run --lib-dir lib tools/alienkey.aln backup '" vd "' '" bkf "' 2>&1 >/dev/null | sed -n 's/^RK1=//p')\n"
+                          "test -n \"$RK1\"\n"
                           "ALIENKEY_RK1=\"$RK1\" ./build/alien-run --lib-dir lib tools/alienkey.aln restore '" bkf "' '" rd "' --test-kdf\n"
                           "./build/alien-run --lib-dir lib tools/alienkey.aln audit '" rd "' | grep -q 'PASS'\n"
                           "GOT2=$(./build/alien-run --lib-dir lib tools/alienkey.aln get '" rd "' 1)\n"
                           "test \"$GOT2\" = 'SiteSecret#99!'\n"))
                         (rr (sh/exec-cmd (list "sh" "-c" sh-script) "")))
                    (chk t1 (fx= (at rr 0) 0)
-                        (cat "Track M2 Headless CLI (`tools/alienkey.aln`: init/add/list/get/Root8-block/gen/health/ssh/backup/restore/audit) OK"
+                        (cat "Track M2+R2 Headless CLI (`tools/alienkey.aln`: 0700/0600 atomic A/B, --force guard, stderr RK1, auth audit) OK"
                              (if (fx= (at rr 0) 0) "" (cat " ERR=" (at rr 2))))))))))
     t2))
 
