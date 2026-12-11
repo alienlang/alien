@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 30 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 42 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -985,5 +985,274 @@ pub fn xa_x64_r4_media_leaf_ir(fname: Val) -> Val {
     } else {
         None
     }
+}
+
+/// Emit legacy `pclmulqdq dst, src, imm8` (`66 [REX] 0F 3A 44 ModRM imm8`).
+// local
+fn xa_crcx_pclmul(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
+    let rex = xa_r4x_rex(dst, src);
+    let m = xa_r4x_mrm(dst, src);
+    xa_r4x_raw(acc, (if (rex == 0) { vec![102, 15, 58, 68, m, imm] } else { vec![102, rex, 15, 58, 68, m, imm] }))
+}
+
+/// Emit 3-byte VEX `vpclmulqdq dst, src1, src2, imm8` (`l = 0` for XMM, `l = 1` for YMM).
+// local
+fn xa_crcx_vpclmul(acc: Val, l: Val, dst: Val, src1: Val, src2: Val, imm: Val) -> Val {
+    xa_r4x_vex(acc, 3, 0, l, src1, 68, dst, src2, imm)
+}
+
+/// Emit 3-byte VEX `vpxor ymm_dst, ymm_src, [base + disp]` (`base` != rsp/rbp/r12/r13, `0 <= disp <= 127`).
+// local
+fn xa_crcx_vpxor_ym(acc: Val, dst: Val, src: Val, base: Val, disp: Val) -> Val {
+    let r_inv = (if (dst >= 8) { 0 } else { 128 });
+    let b_inv = (if (base >= 8) { 0 } else { 32 });
+    let b1 = (r_inv + 64 + b_inv + 1);
+    let b2 = (((15 - src) * 8) + 5);
+    if (disp == 0) {
+        xa_r4x_raw(acc, vec![196, b1, b2, 239, ((al_mod(dst, 8) * 8) + al_mod(base, 8))])
+    } else {
+        xa_r4x_raw(acc, vec![196, b1, b2, 239, (64 + (al_mod(dst, 8) * 8) + al_mod(base, 8)), disp])
+    }
+}
+
+/// Load 128-bit `{lo64, hi64}` into legacy `xmm` via pure GPR moves + `punpcklqdq` (zero STLF; clobbers r9, tmp).
+// local
+fn xa_crcx_load_xmm_q(acc: Val, xmm: Val, tmp: Val, lo64: Val, hi64: Val) -> Val {
+    xa_asm(
+        acc,
+        mov_ri(9, lo64),
+        movq_xr(xmm, 9),
+        mov_ri(9, hi64),
+        movq_xr(tmp, 9),
+        punpcklqdq_xx(xmm, tmp)
+    )
+}
+
+/// Broadcast 128-bit `{lo64, hi64}` into both lanes of `ymm` via VEX `vmovq` + `vpunpcklqdq` + `vinserti128` (clobbers r9, tmp).
+// local
+fn xa_crcx_load_ymm_bcast(acc: Val, ymm: Val, tmp: Val, lo64: Val, hi64: Val) -> Val {
+    let a0 = xa_r4x_vmovq_xr(xa_asm(acc, mov_ri(9, lo64)), ymm, 9);
+    let a1 = xa_r4x_vmovq_xr(xa_asm(a0, mov_ri(9, hi64)), tmp, 9);
+    let a2 = xa_r4x_vex(a1, 1, 0, 0, ymm, 108, ymm, tmp, -1);
+    xa_r4x_vex(a2, 3, 0, 1, ymm, 56, ymm, ymm, 1)
+}
+
+/// Fold legacy XMM `reg` by `key` (`[k_lo, k_hi]`) and XOR with `[rsi + off]` (clobbers xmm4, xmm7).
+// local
+fn xa_crcx_sse_fold_mem(acc: Val, reg: Val, key: Val, off: Val) -> Val {
+    let a0 = xa_asm(acc, movdqa_xx(4, reg));
+    let a1 = xa_crcx_pclmul(xa_crcx_pclmul(a0, reg, key, 0), 4, key, 17);
+    xa_asm(a1, movdqu_xm(7, 6, off), pxor_xx(reg, 4), pxor_xx(reg, 7))
+}
+
+/// Fold two independent 256-bit YMM accumulators (`r0`, `r1`) by `key` (`ymm5`) and XOR with `[rsi + o0/o1]`.
+// local
+fn xa_crcx_vfold2_mem(acc: Val, r0: Val, r1: Val, o0: Val, o1: Val) -> Val {
+    let a0 = xa_crcx_vpclmul(xa_crcx_vpclmul(acc, 1, 4, r0, 5, 0), 1, r0, r0, 5, 17);
+    let a1 = xa_crcx_vpclmul(xa_crcx_vpclmul(a0, 1, 6, r1, 5, 0), 1, r1, r1, 5, 17);
+    let a2 = xa_asm(a1, vpxor_yyy(r0, r0, 4), vpxor_yyy(r1, r1, 6));
+    xa_crcx_vpxor_ym(xa_crcx_vpxor_ym(a2, r0, r0, 6, o0), r1, r1, 6, o1)
+}
+
+/// Emit the 256-bit AVX2 + VPCLMULQDQ path (`label 1` entry when `len >= 128`, gated on bit 4 of `rcx`).
+/// Runs 128 B/iter 4-YMM fold, 64B->32B->16B tree-fold, 32 B/iter tail, `vzeroupper`, then jumps to `label 3`.
+// local
+fn xa_crcx_vpclmul_onto(acc: Val) -> Val {
+    let a0 = xa_asm(
+        acc,
+        label(1),
+        test_ri(1, 16),
+        jcc("e", 6),
+        vmovdqu_ym(0, 6, 0),
+        vmovdqu_ym(1, 6, 32),
+        vmovdqu_ym(2, 6, 64),
+        vmovdqu_ym(3, 6, 96)
+    );
+    let a1 = xa_asm(
+        xa_r4x_vmovq_xr(a0, 4, 0),
+        vpxor_yyy(0, 0, 4),
+        add_ri(6, 128),
+        sub_ri(2, 128),
+        cmp_ri(2, 128),
+        jcc("b", 2)
+    );
+    let a2 = xa_asm(xa_crcx_load_ymm_bcast(a1, 5, 6, 8196649842, 5544863872), label(11));
+    let a3 = xa_asm(
+        xa_crcx_vfold2_mem(xa_crcx_vfold2_mem(a2, 0, 1, 0, 32), 2, 3, 64, 96),
+        add_ri(6, 128),
+        sub_ri(2, 128),
+        cmp_ri(2, 128),
+        jcc("ae", 11),
+        label(2)
+    );
+    let a4 = xa_crcx_load_ymm_bcast(a3, 5, 6, 5708721108, 7631803798);
+    let a5 = xa_crcx_vpclmul(xa_crcx_vpclmul(xa_crcx_vpclmul(xa_crcx_vpclmul(a4, 1, 4, 0, 5, 0), 1, 0, 0, 5, 17), 1, 6, 1, 5, 0), 1, 1, 1, 5, 17);
+    let a6 = xa_asm(a5, vpxor_yyy(2, 2, 4), vpxor_yyy(2, 2, 0), vpxor_yyy(3, 3, 6), vpxor_yyy(3, 3, 1));
+    let a7 = xa_crcx_load_ymm_bcast(a6, 5, 6, 4057597354, 5810447206);
+    let a8 = xa_asm(
+        xa_crcx_vpclmul(xa_crcx_vpclmul(a7, 1, 4, 2, 5, 0), 1, 2, 2, 5, 17),
+        vpxor_yyy(3, 3, 4),
+        vpxor_yyy(3, 3, 2),
+        label(12),
+        cmp_ri(2, 32),
+        jcc("b", 13)
+    );
+    let a9 = xa_asm(
+        xa_crcx_vpxor_ym(xa_asm(xa_crcx_vpclmul(xa_crcx_vpclmul(a8, 1, 4, 3, 5, 0), 1, 3, 3, 5, 17), vpxor_yyy(3, 3, 4)), 3, 3, 6, 0),
+        add_ri(6, 32),
+        sub_ri(2, 32),
+        jmp(12),
+        label(13)
+    );
+    let a10 = xa_r4x_vex(a9, 3, 0, 1, 0, 57, 3, 0, 1);
+    let a11 = xa_r4x_vex(xa_r4x_vmovq_xr(xa_asm(xa_r4x_vmovq_xr(xa_asm(a10, mov_ri(9, 6259578832)), 6, 9), mov_ri(9, 3433693342)), 7, 9), 1, 0, 0, 6, 108, 6, 7, -1);
+    let a12 = xa_crcx_vpclmul(xa_crcx_vpclmul(a11, 0, 4, 3, 6, 0), 0, 3, 3, 6, 17);
+    xa_asm(
+        xa_r4x_vex(xa_r4x_vex(a12, 1, 0, 0, 3, 239, 3, 4, -1), 1, 0, 0, 3, 239, 3, 0, -1),
+        vzeroupper(),
+        jmp(3)
+    )
+}
+
+/// Emit the 4-way 64B SSE PCLMULQDQ path (`label 6` entry for 64..127 B or non-VPCLMULQDQ CPUs >= 128 B).
+/// Uses a 2-step parallel tree-fold (xmm0->xmm2, xmm1->xmm3 by k256; xmm2->xmm3 by k128), then jumps to `label 3`.
+// local
+fn xa_crcx_sse64_onto(acc: Val) -> Val {
+    let a0 = xa_asm(
+        acc,
+        label(6),
+        movdqu_xm(0, 6, 0),
+        movdqu_xm(1, 6, 16),
+        movdqu_xm(2, 6, 32),
+        movdqu_xm(3, 6, 48),
+        movq_xr(4, 0),
+        pxor_xx(0, 4),
+        add_ri(6, 64),
+        sub_ri(2, 64),
+        cmp_ri(2, 64),
+        jcc("b", 8)
+    );
+    let a1 = xa_asm(xa_crcx_load_xmm_q(a0, 5, 6, 5708721108, 7631803798), label(7));
+    let a2 = xa_crcx_sse_fold_mem(xa_crcx_sse_fold_mem(xa_crcx_sse_fold_mem(xa_crcx_sse_fold_mem(a1, 0, 5, 0), 1, 5, 16), 2, 5, 32), 3, 5, 48);
+    let a3 = xa_crcx_load_xmm_q(xa_asm(a2, add_ri(6, 64), sub_ri(2, 64), cmp_ri(2, 64), jcc("ae", 7), label(8)), 5, 7, 4057597354, 5810447206);
+    let a4 = xa_crcx_pclmul(xa_crcx_pclmul(xa_asm(a3, movdqa_xx(4, 0)), 0, 5, 0), 4, 5, 17);
+    let a5 = xa_crcx_pclmul(xa_crcx_pclmul(xa_asm(a4, movdqa_xx(7, 1)), 1, 5, 0), 7, 5, 17);
+    let a6 = xa_crcx_load_xmm_q(xa_asm(a5, pxor_xx(2, 0), pxor_xx(2, 4), pxor_xx(3, 1), pxor_xx(3, 7)), 6, 7, 6259578832, 3433693342);
+    let a7 = xa_crcx_pclmul(xa_crcx_pclmul(xa_asm(a6, movdqa_xx(4, 2)), 2, 6, 0), 4, 6, 17);
+    xa_asm(a7, pxor_xx(3, 2), pxor_xx(3, 4), jmp(3))
+}
+
+/// Emit shared 16B fold loop (`label 3`), zero-memory overlapping pshufb tail (`label 4`), and Barrett (`label 5`).
+/// Expects `xmm3` = 128-bit folded state, `xmm6` = k128, `rsi` = remaining ptr, `rdx` = remaining len (`0..63`).
+// local
+fn xa_crcx_tail_barrett_onto(acc: Val) -> Val {
+    let a0 = xa_asm(
+        xa_crcx_sse_fold_mem(xa_asm(acc, label(3), cmp_ri(2, 16), jcc("b", 4)), 3, 6, 0),
+        add_ri(6, 16),
+        sub_ri(2, 16),
+        jmp(3),
+        label(4),
+        cmp_ri(2, 0),
+        jcc("e", 5),
+        mov_rr(9, 6),
+        add_rr(9, 2),
+        sub_ri(9, 16),
+        movdqu_xm(7, 9, 0)
+    );
+    let a1 = xa_crcx_load_xmm_q(a0, 5, 4, 506097522914230528, 1084818905618843912);
+    let a2 = xa_asm(
+        a1,
+        mov_rr(9, 2),
+        add_ri(9, 112),
+        movq_xr(4, 9),
+        pxor_xx(0, 0),
+        pshufb_xx(4, 0),
+        paddb_xx(5, 4),
+        mov_ri(9, 2155905152),
+        movq_xr(1, 9),
+        pshufd_xxi(1, 1, 0),
+        pxor_xx(1, 5),
+        movdqa_xx(2, 3),
+        pshufb_xx(2, 1),
+        pshufb_xx(3, 5),
+        pcmpgtb_xx(0, 1),
+        pandn_xx(0, 7),
+        pxor_xx(3, 0),
+        movdqa_xx(4, 2)
+    );
+    let a3 = xa_asm(
+        xa_crcx_pclmul(xa_crcx_pclmul(a2, 2, 6, 0), 4, 6, 17),
+        pxor_xx(3, 2),
+        pxor_xx(3, 4),
+        label(5),
+        movdqa_xx(4, 3)
+    );
+    let a4 = xa_asm(
+        xa_crcx_pclmul(xa_r4x_sse_imm(a3, 115, 3, 4, 8), 3, 6, 16),
+        pxor_xx(3, 4),
+        movq_xr(7, 8),
+        mov_ri(9, 5969371428),
+        movq_xr(5, 9),
+        movdqa_xx(4, 3)
+    );
+    let a5 = xa_asm(
+        xa_crcx_pclmul(xa_r4x_sse2(xa_r4x_sse_imm(a4, 115, 3, 4, 4), 219, 3, 7), 3, 5, 0),
+        pxor_xx(3, 4)
+    );
+    let a6 = xa_crcx_load_xmm_q(a5, 5, 4, 8439010881, 7976584769);
+    let a7 = xa_crcx_pclmul(xa_r4x_sse2(xa_crcx_pclmul(xa_r4x_sse2(xa_asm(a6, movdqa_xx(4, 3)), 219, 3, 7), 3, 5, 0), 219, 3, 7), 3, 5, 16);
+    xa_asm(a7, pxor_xx(3, 4), movq_rx(0, 3), shr_ri(0, 32), xor_rr(0, 8), ret())
+}
+
+/// Emit the parallel 48..63 B 2-way SSE PCLMULQDQ path (`label 9`): folds block0 by k256 and block1 by k128
+/// into block2 in one latency step, then jumps straight to `label 4` (`0 <= rem <= 15`).
+// local
+fn xa_crcx_sse48_onto(acc: Val) -> Val {
+    let a0 = xa_asm(
+        acc,
+        label(9),
+        movdqu_xm(0, 6, 0),
+        movdqu_xm(1, 6, 16),
+        movdqu_xm(3, 6, 32),
+        movq_xr(4, 0),
+        pxor_xx(0, 4),
+        add_ri(6, 48),
+        sub_ri(2, 48)
+    );
+    let a1 = xa_crcx_load_xmm_q(a0, 5, 7, 4057597354, 5810447206);
+    let a2 = xa_crcx_load_xmm_q(a1, 6, 7, 6259578832, 3433693342);
+    let a3 = xa_crcx_pclmul(xa_crcx_pclmul(xa_asm(a2, movdqa_xx(4, 0)), 0, 5, 0), 4, 5, 17);
+    let a4 = xa_crcx_pclmul(xa_crcx_pclmul(xa_asm(a3, movdqa_xx(7, 1)), 1, 6, 0), 7, 6, 17);
+    xa_asm(a4, pxor_xx(3, 0), pxor_xx(3, 4), pxor_xx(3, 1), pxor_xx(3, 7), jmp(4))
+}
+
+/// Emit frameless `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len, rcx=flags) -> rax=crc_u32` (`len >= 16`).
+/// 16..47 B uses 16B PCLMULQDQ + pshufb tail; 48..63 B uses parallel 2-way fold; >= 64 B uses 4-way SSE64;
+/// >= 128 B uses 256-bit AVX2 VPCLMULQDQ (128 B/iter + tree-fold + vzeroupper) when bit 4 of `flags` is set.
+pub fn xa_x64_crc32_ieee_ir() -> Val {
+    let a0 = xa_asm(
+        None,
+        label("rt_crc32_ieee_hw"),
+        mov_rr32(0, 7),
+        mov_ri(8, 4294967295),
+        xor_rr(0, 8),
+        cmp_ri(2, 128),
+        jcc("ae", 1),
+        cmp_ri(2, 64),
+        jcc("ae", 6),
+        cmp_ri(2, 48),
+        jcc("ae", 9),
+        movdqu_xm(3, 6, 0),
+        movq_xr(4, 0),
+        pxor_xx(3, 4),
+        add_ri(6, 16),
+        sub_ri(2, 16)
+    );
+    let __th_1 = xa_crcx_load_xmm_q(a0, 6, 7, 6259578832, 3433693342);
+    let __th_2 = xa_crcx_tail_barrett_onto(__th_1);
+    let __th_3 = xa_crcx_sse48_onto(__th_2);
+    let __th_4 = xa_crcx_sse64_onto(__th_3);
+    let __th_5 = xa_crcx_vpclmul_onto(__th_4);
+    reverse(__th_5)
 }
 

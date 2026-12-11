@@ -942,6 +942,8 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
     al_list(al_sym("u64"), int64_t{0}),
     al_list(al_sym("lbl"), "rt_rl_stdin_poison"),
     al_list(al_sym("u64"), int64_t{0}),
+    al_list(al_sym("lbl"), "rt_media_hw_flags"),
+    al_list(al_sym("u64"), int64_t{0}),
     al_list(al_sym("lbl"), "rt_proc_tab"),
     al_list(al_sym("zeros"), int64_t{2048}),
     al_list(al_sym("lbl"), "rt_mmap_tab"),

@@ -4887,7 +4887,7 @@ func xaBeA64PeepAligned8LblP(_ lbl: Any?) -> Any? {
                         case 16:
                             return (lbl == "rt_msg_slab_head" || lbl == "rt_msg_slab_lock")
                         case 17:
-                            return lbl == "rt_main_stk_limit"
+                            return (lbl == "rt_main_stk_limit" || lbl == "rt_media_hw_flags")
                         case 19:
                             return lbl == "rt_multicore_active"
                         default:

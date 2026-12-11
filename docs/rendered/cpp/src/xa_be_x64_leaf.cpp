@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 210 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5497,8 +5497,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3.
-/// `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2 (bit 2) to exercise the SSSE3 leaf.
+/// Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3,
+/// bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ). `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only);
+/// `=2` clears AVX2 + VPCLMULQDQ (bits 2, 4) for SSE-only paths; `=3` clears VPCLMULQDQ (bit 4) only.
 // local
 [[nodiscard]] AlVal xa_rt_media_probe_x64_ir() {
   return al_reverse(xa_asm(
@@ -5547,8 +5548,13 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     cmp_ri(int64_t{0}, int64_t{49}),
     jcc("e", int64_t{9}),
     cmp_ri(int64_t{0}, int64_t{50}),
+    jcc("e", int64_t{10}),
+    cmp_ri(int64_t{0}, int64_t{51}),
     jcc("ne", int64_t{1}),
-    mov_ri(int64_t{6}, int64_t{-5}),
+    mov_ri(int64_t{6}, int64_t{-17}),
+    jmp(int64_t{4}),
+    label(int64_t{10}),
+    mov_ri(int64_t{6}, int64_t{-21}),
     jmp(int64_t{4}),
     label(int64_t{9}),
     add_ri(int64_t{4}, int64_t{24}),
@@ -5593,203 +5599,15 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     test_ri(int64_t{3}, int64_t{32}),
     jcc("e", int64_t{8}),
     or_ri(int64_t{8}, int64_t{4}),
+    test_ri(int64_t{1}, int64_t{1024}),
+    jcc("e", int64_t{8}),
+    test_ri(int64_t{8}, int64_t{2}),
+    jcc("e", int64_t{8}),
+    or_ri(int64_t{8}, int64_t{16}),
     label(int64_t{8}),
     and_rr(int64_t{8}, int64_t{6}),
     pop(int64_t{3}),
     mov_rr(int64_t{0}, int64_t{8}),
-    ret()
-  ));
-}
-
-/// Fold one 128-bit XMM accumulator `reg` by key `keyreg` (`[k_lo, k_hi]`) and XOR with `[rsi + off]`.
-// local
-[[nodiscard]] AlVal xa_md_crc_fold_mem(auto acc, auto reg, auto keyreg, auto off) {
-  const auto a0 = xa_asm(acc, movdqa_xx(int64_t{4}, reg));
-  const auto a1 = xa_md_pclmul(xa_md_pclmul(a0, reg, keyreg, int64_t{0}), int64_t{4}, keyreg, int64_t{17});
-  return xa_asm(
-    a1,
-    movdqu_xm(int64_t{7}, int64_t{6}, off),
-    pxor_xx(reg, int64_t{4}),
-    pxor_xx(reg, int64_t{7})
-  );
-}
-
-/// Fold 128-bit XMM `src` into `dst` using key `keyreg` (`[rk3, rk4]`).
-// local
-[[nodiscard]] AlVal xa_md_crc_fold_reg(auto acc, auto src, auto dst, auto keyreg) {
-  const auto a0 = xa_asm(acc, movdqa_xx(int64_t{4}, src));
-  const auto a1 = xa_md_pclmul(xa_md_pclmul(a0, src, keyreg, int64_t{0}), int64_t{4}, keyreg, int64_t{17});
-  return xa_asm(a1, pxor_xx(dst, src), pxor_xx(dst, int64_t{4}));
-}
-
-/// Emit `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len16) -> rax=crc_u32` (len16 >= 64, multiple of 16).
-/// 4-way 64-byte PCLMULQDQ folding + 16-byte fold + 128->64->32 Barrett reduction for IEEE 0xEDB88320.
-// local
-[[nodiscard]] AlVal xa_rt_crc32_ieee_x64_ir() {
-  const auto a0 = xa_asm(
-    nullptr,
-    label("rt_crc32_ieee_hw"),
-    sub_ri(int64_t{4}, int64_t{24}),
-    movdqu_xm(int64_t{0}, int64_t{6}, int64_t{0}),
-    movdqu_xm(int64_t{1}, int64_t{6}, int64_t{16}),
-    movdqu_xm(int64_t{2}, int64_t{6}, int64_t{32}),
-    movdqu_xm(int64_t{3}, int64_t{6}, int64_t{48}),
-    mov_rr32(int64_t{0}, int64_t{7}),
-    mov_ri(int64_t{1}, int64_t{4294967295LL}),
-    xor_rr(int64_t{0}, int64_t{1}),
-    movq_xr(int64_t{4}, int64_t{0}),
-    pxor_xx(int64_t{0}, int64_t{4}),
-    add_ri(int64_t{6}, int64_t{64}),
-    sub_ri(int64_t{2}, int64_t{64}),
-    cmp_ri(int64_t{2}, int64_t{64}),
-    jcc("b", int64_t{2})
-  );
-  const auto a1 = xa_asm(
-    xa_md_load_xmm128(
-      a0,
-      int64_t{5},
-      int64_t{0},
-      int64_t{0},
-      sexp(int64_t{1413753812}, int64_t{1}, int64_t{3336836502LL}, int64_t{1})
-    ),
-    label(int64_t{1})
-  );
-  const auto a2 = xa_md_crc_fold_mem(
-    xa_md_crc_fold_mem(
-      xa_md_crc_fold_mem(
-        xa_md_crc_fold_mem(a1, int64_t{0}, int64_t{5}, int64_t{0}),
-        int64_t{1},
-        int64_t{5},
-        int64_t{16}
-      ),
-      int64_t{2},
-      int64_t{5},
-      int64_t{32}
-    ),
-    int64_t{3},
-    int64_t{5},
-    int64_t{48}
-  );
-  const auto a3 = xa_md_load_xmm128(
-    xa_asm(
-      a2,
-      add_ri(int64_t{6}, int64_t{64}),
-      sub_ri(int64_t{2}, int64_t{64}),
-      cmp_ri(int64_t{2}, int64_t{64}),
-      jcc("ae", int64_t{1}),
-      label(int64_t{2})
-    ),
-    int64_t{6},
-    int64_t{0},
-    int64_t{0},
-    sexp(int64_t{1964611536}, int64_t{1}, int64_t{3433693342LL}, int64_t{0})
-  );
-  const auto a4 = xa_md_crc_fold_reg(
-    xa_md_crc_fold_reg(
-      xa_md_crc_fold_reg(a3, int64_t{0}, int64_t{1}, int64_t{6}),
-      int64_t{1},
-      int64_t{2},
-      int64_t{6}
-    ),
-    int64_t{2},
-    int64_t{3},
-    int64_t{6}
-  );
-  const auto a5 = xa_asm(
-    xa_md_crc_fold_mem(
-      xa_asm(a4, label(int64_t{3}), cmp_ri(int64_t{2}, int64_t{16}), jcc("b", int64_t{4})),
-      int64_t{3},
-      int64_t{6},
-      int64_t{0}
-    ),
-    add_ri(int64_t{6}, int64_t{16}),
-    sub_ri(int64_t{2}, int64_t{16}),
-    jmp(int64_t{3}),
-    label(int64_t{4})
-  );
-  const auto a6 = xa_asm(
-    xa_md_pclmul(
-      xa_md_sse_shift(
-        xa_asm(a5, movdqa_xx(int64_t{4}, int64_t{3})),
-        int64_t{115},
-        int64_t{3},
-        int64_t{4},
-        int64_t{8}
-      ),
-      int64_t{3},
-      int64_t{6},
-      int64_t{16}
-    ),
-    pxor_xx(int64_t{3}, int64_t{4})
-  );
-  const auto a7 = xa_md_load_xmm128(
-    a6,
-    int64_t{5},
-    int64_t{0},
-    int64_t{0},
-    sexp(int64_t{1674404132}, int64_t{1}, int64_t{0}, int64_t{0})
-  );
-  const auto a8 = xa_asm(
-    xa_md_pclmul(
-      xa_md_sse2(
-        xa_md_sse_shift(
-          xa_asm(
-            a7,
-            mov_ri(int64_t{0}, int64_t{4294967295LL}),
-            movq_xr(int64_t{7}, int64_t{0}),
-            movdqa_xx(int64_t{4}, int64_t{3})
-          ),
-          int64_t{115},
-          int64_t{3},
-          int64_t{4},
-          int64_t{4}
-        ),
-        int64_t{219},
-        int64_t{3},
-        int64_t{7}
-      ),
-      int64_t{3},
-      int64_t{5},
-      int64_t{0}
-    ),
-    pxor_xx(int64_t{3}, int64_t{4})
-  );
-  const auto a9 = xa_md_load_xmm128(
-    a8,
-    int64_t{5},
-    int64_t{0},
-    int64_t{0},
-    sexp(int64_t{4144043585LL}, int64_t{1}, int64_t{3681617473LL}, int64_t{1})
-  );
-  const auto a10 = xa_md_pclmul(
-    xa_md_sse2(
-      xa_md_pclmul(
-        xa_md_sse2(
-          xa_asm(a9, movdqa_xx(int64_t{4}, int64_t{3})),
-          int64_t{219},
-          int64_t{3},
-          int64_t{7}
-        ),
-        int64_t{3},
-        int64_t{5},
-        int64_t{0}
-      ),
-      int64_t{219},
-      int64_t{3},
-      int64_t{7}
-    ),
-    int64_t{3},
-    int64_t{5},
-    int64_t{16}
-  );
-  return al_reverse(xa_asm(
-    a10,
-    pxor_xx(int64_t{3}, int64_t{4}),
-    movq_rx(int64_t{0}, int64_t{3}),
-    shr_ri(int64_t{0}, int64_t{32}),
-    mov_ri(int64_t{1}, int64_t{4294967295LL}),
-    xor_rr(int64_t{0}, int64_t{1}),
-    add_ri(int64_t{4}, int64_t{24}),
     ret()
   ));
 }
@@ -6169,7 +5987,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   } else if (al_equal(fname, "rt_media_hw_probe")) {
     return xa_rt_media_probe_x64_ir();
   } else if (al_equal(fname, "rt_crc32_ieee_hw")) {
-    return xa_rt_crc32_ieee_x64_ir();
+    return xa_x64_crc32_ieee_ir();
   } else if (al_equal(fname, "rt_adler32_hw")) {
     return xa_rt_adler32_x64_ir();
   } else {

@@ -505,6 +505,8 @@ fn xa_be_a64_rt_data_globals_base_core() -> Val {
         vec![sym("u64"), 0],
         vec![sym("lbl"), "rt_rl_stdin_poison"],
         vec![sym("u64"), 0],
+        vec![sym("lbl"), "rt_media_hw_flags"],
+        vec![sym("u64"), 0],
         vec![sym("lbl"), "rt_proc_tab"],
         vec![sym("zeros"), 2048],
         vec![sym("lbl"), "rt_mmap_tab"],

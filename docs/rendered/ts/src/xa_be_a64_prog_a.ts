@@ -525,6 +525,8 @@ function xaBeA64RtDataGlobalsBaseCore(): unknown {
     [sym("u64"), 0n],
     [sym("lbl"), "rt_rl_stdin_poison"],
     [sym("u64"), 0n],
+    [sym("lbl"), "rt_media_hw_flags"],
+    [sym("u64"), 0n],
     [sym("lbl"), "rt_proc_tab"],
     [sym("zeros"), 2048n],
     [sym("lbl"), "rt_mmap_tab"],

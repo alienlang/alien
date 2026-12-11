@@ -2531,7 +2531,7 @@
 
 ;; Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
 ;; Lowering marks modules with validated extern-c imports privileged for FFI.
-(def xa-be-wasm-compile-mod-opts (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes shake-p) (!fs-ro !try)
+(def xa-be-wasm-compile-mod-opts (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes shake-p) (!fs-ro !exec !try)
   (let* ((ffi-priv-p (and (pairp exts) (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged")))
          (check (xa-air-verify-mod-opts lmod ffi-priv-p))
          (_ (if (car check) t (error (xa-air-drv-join-errs (nth 1 check) ""))))
@@ -2671,7 +2671,7 @@
     (xa-obj-wasm-emit spec)))
 
 ;; Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
-(def xa-be-wasm-compile-mod (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes) (!fs-ro !try)
+(def xa-be-wasm-compile-mod (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes) (!fs-ro !exec !try)
   (xa-be-wasm-compile-mod-opts cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes t))
 
 ;; Encoder import entries with interned type indices.

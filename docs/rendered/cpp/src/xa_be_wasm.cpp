@@ -7082,7 +7082,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
 /// Lowering marks modules with validated extern-c imports privileged for FFI.
-// effects: (!fs-ro !try)
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] AlVal xa_be_wasm_compile_mod_opts(auto cmod, auto lmod, auto top_fn, auto fn_lbl_map, auto data_map, auto lib_p, auto lib_pfx, auto exps, auto exts, auto tgt_desc, auto nursery_bytes, auto shake_p) {
   const auto ffi_priv_p = al_and(
     al_is_pair(exts),
@@ -7339,7 +7339,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
-// effects: (!fs-ro !try)
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] AlVal xa_be_wasm_compile_mod(auto cmod, auto lmod, auto top_fn, auto fn_lbl_map, auto data_map, auto lib_p, auto lib_pfx, auto exps, auto exts, auto tgt_desc, auto nursery_bytes) {
   return xa_be_wasm_compile_mod_opts(
     cmod,

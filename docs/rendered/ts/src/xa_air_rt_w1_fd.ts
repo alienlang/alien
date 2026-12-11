@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 84 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -27,7 +27,7 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 
 /**
  * Returns static data forms: fd/adler error messages, 4 KiB CRC32C table, 1 KiB wasm32 IEEE CRC-32 table,
- * 8 KiB native slicing-by-8 IEEE CRC-32 table, and the lazy media HW capability flag word.
+ * and 8 KiB native slicing-by-8 IEEE CRC-32 table.
  */
 export function xaAirRtW1fData(): unknown {
   return [
@@ -39,7 +39,6 @@ export function xaAirRtW1fData(): unknown {
       "adler32-*: non-canonical state (expected a, b in 0..65520)"
     ],
     [sym("data"), "rt_d_w1f_bad_adler_len", "string", "adler32-combine: len2 must be non-negative"],
-    [sym("data"), "rt_d_w1f_media_hw_flags", "raw", [0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n]],
     [sym("data"), "rt_d_w1f_crc32c_tab", "raw", xaAirRtW1fCrcTableBytes()],
     [sym("data"), "rt_d_w1f_crc32_ieee_t0", "raw", xaAirRtW1fCrcIeeeT0Bytes()],
     [sym("data"), "rt_d_w1f_crc32_ieee_s8", "raw", xaAirRtW1fCrcIeeeS8Bytes()]
@@ -1371,12 +1370,17 @@ export function xaAirRtW1fMediaHwProbeRoutine(): unknown {
   ];
 }
 
-/** Hardware IEEE CRC-32 leaf stub (len >= 64, len % 16 == 0): PCLMULQDQ on x86-64 SysV, PMULL on AArch64. */
+/** Hardware IEEE CRC-32 leaf stub (len >= 16): PCLMULQDQ / VPCLMULQDQ on x86-64 SysV, PMULL on AArch64. */
 export function xaAirRtW1fCrc32IeeeHwRoutine(): unknown {
   return [
     sym("routine"),
     "rt_crc32_ieee_hw",
-    [[sym("seed"), sym("i64")], [sym("base"), sym("i64")], [sym("len"), sym("i64")]],
+    [
+      [sym("seed"), sym("i64")],
+      [sym("base"), sym("i64")],
+      [sym("len"), sym("i64")],
+      [sym("mode"), sym("i64")]
+    ],
     sym("->"),
     [sym("i64")],
     [sym("attrs"), sym("noguard"), sym("noinline"), sym("x64-hw-leaf"), sym("a64-media-hw")],
@@ -1404,7 +1408,8 @@ export function xaAirRtW1fAdler32HwRoutine(): unknown {
 
 /**
  * Lazy cached media hardware feature flags: on native targets bit 0 = probed, bit 1 = PCLMULQDQ/PMULL CRC-32,
- * bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4 (honors ALIEN_NO_HW_MEDIA=1). On wasm32 returns
+ * bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4/CRC-32 tail, bit 4 = VPCLMULQDQ+AVX2 CRC-32
+ * (honors ALIEN_NO_HW_MEDIA=1/2/3; uses acquire/release for thread-safe --lib init). On wasm32 returns
  * rt_media_hw_probe(0): 1 when SIMD128 R4 leaves are enabled (default), 0 under --wasm-no-simd.
  */
 export function xaAirRtW1fMediaHwFlagsRoutine(): unknown {
@@ -1419,18 +1424,30 @@ export function xaAirRtW1fMediaHwFlagsRoutine(): unknown {
       sym("impl"),
       [sym("wasm32"), [sym("ret"), [sym("call"), "rt_media_hw_probe", 0n]]],
       [sym("windows"), [sym("ret"), 1n]],
-      [sym("apple"), [sym("ret"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], 7n, 1n]]],
+      [
+        sym("apple"),
+        [
+          sym("let*"),
+          [
+            [sym("p"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_media_hw_flags"]]],
+            [sym("f"), sym("i64"), [sym("load-acq"), sym("i64"), sym("p"), 0n]]
+          ],
+          [sym("if"), [sym("!="), sym("f"), 0n], [sym("ret"), sym("f")]],
+          [
+            sym("let"),
+            [[sym("v"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], 7n, 1n]]],
+            [sym("store-rel"), sym("i64"), sym("p"), 0n, sym("v")],
+            [sym("ret"), sym("v")]
+          ]
+        ]
+      ],
       [
         sym("portable"),
         [
           sym("let*"),
           [
-            [
-              sym("p"),
-              sym("ptr"),
-              [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_w1f_media_hw_flags"]]]
-            ],
-            [sym("f"), sym("i64"), [sym("load"), sym("i64"), sym("p"), 0n]]
+            [sym("p"), sym("ptr"), [sym("i64->ptr"), [sym("sym-addr"), "rt_media_hw_flags"]]],
+            [sym("f"), sym("i64"), [sym("load-acq"), sym("i64"), sym("p"), 0n]]
           ],
           [sym("if"), [sym("!="), sym("f"), 0n], [sym("ret"), sym("f")]],
           [
@@ -1446,7 +1463,7 @@ export function xaAirRtW1fMediaHwFlagsRoutine(): unknown {
                 ]
               ]
             ],
-            [sym("store"), sym("i64"), sym("p"), 0n, sym("v")],
+            [sym("store-rel"), sym("i64"), sym("p"), 0n, sym("v")],
             [sym("ret"), sym("v")]
           ]
         ]
@@ -1809,8 +1826,72 @@ export function xaAirRtW1fCrc32IeeeSwRoutine(): unknown {
 }
 
 /**
- * IEEE CRC-32 dispatcher over raw bytes: hardware PCLMULQDQ / PMULL leaf for >= 64 B spans (processing a
- * multiple of 16 bytes) plus portable tail, or portable slicing-by-8 / wasm32 table directly.
+ * Cold slow-path dispatcher for IEEE CRC-32: initializes shared `rt_media_hw_flags` on first call,
+ * handles AArch64 PMULL / PCLMULQDQ-without-SSSE3 (`n16` + SW remainder), or falls back to SW.
+ */
+export function xaAirRtW1fCrc32IeeeRawSlowRoutine(): unknown {
+  return [
+    sym("routine"),
+    "rt_crc32_ieee_raw_slow",
+    [
+      [sym("seed"), sym("i64")],
+      [sym("base"), sym("i64")],
+      [sym("len"), sym("i64")],
+      [sym("f"), sym("i64")]
+    ],
+    sym("->"),
+    [sym("i64")],
+    [sym("attrs"), sym("noguard"), sym("noinline")],
+    [
+      sym("if"),
+      [sym("=="), sym("f"), 0n],
+      [sym("set!"), sym("f"), [sym("call"), "rt_w1f_media_hw_flags"]]
+    ],
+    [
+      sym("if"),
+      [sym("=="), [sym("and"), sym("f"), 10n], 10n],
+      [
+        sym("tailcall"),
+        "rt_crc32_ieee_hw",
+        [sym("and"), sym("seed"), 4294967295n],
+        sym("base"),
+        sym("len"),
+        sym("f")
+      ]
+    ],
+    [
+      sym("if"),
+      [sym("!="), [sym("and"), sym("f"), 2n], 0n],
+      [
+        sym("let*"),
+        [
+          [sym("n16"), sym("i64"), [sym("and"), sym("len"), -16n]],
+          [
+            sym("crc"),
+            sym("i64"),
+            [
+              sym("call"),
+              "rt_crc32_ieee_hw",
+              [sym("and"), sym("seed"), 4294967295n],
+              sym("base"),
+              sym("n16"),
+              sym("f")
+            ]
+          ],
+          [sym("rem"), sym("i64"), [sym("-"), sym("len"), sym("n16")]]
+        ],
+        [sym("if"), [sym("=="), sym("rem"), 0n], [sym("ret"), sym("crc")]],
+        [sym("tailcall"), "rt_crc32_ieee_sw", sym("crc"), [sym("+"), sym("base"), sym("n16")], sym("rem")]
+      ]
+    ],
+    [sym("tailcall"), "rt_crc32_ieee_sw", sym("seed"), sym("base"), sym("len")]
+  ];
+}
+
+/**
+ * IEEE CRC-32 dispatcher over raw bytes: hardware PCLMULQDQ/VPCLMULQDQ or PMULL leaf for >= 16 B spans.
+ * Pure tailcall-only hot path reads shared `rt_media_hw_flags` directly with zero frame or spills when
+ * PCLMULQDQ+SSSE3 are cached; cold init, AArch64 PMULL, and SW fallback tailcall `rt_crc32_ieee_raw_slow`.
  */
 export function xaAirRtW1fCrc32IeeeRawRoutine(): unknown {
   return [
@@ -1828,32 +1909,52 @@ export function xaAirRtW1fCrc32IeeeRawRoutine(): unknown {
         sym("portable"),
         [
           sym("if"),
-          [sym("<"), sym("len"), 64n],
+          [sym("<"), sym("len"), 16n],
           [sym("tailcall"), "rt_crc32_ieee_sw", sym("seed"), sym("base"), sym("len")]
         ],
         [
           sym("let"),
-          [[sym("f"), sym("i64"), [sym("call"), "rt_w1f_media_hw_flags"]]],
           [
-            sym("if"),
-            [sym("!="), [sym("and"), sym("f"), 2n], 0n],
             [
-              sym("let*"),
-              [
-                [sym("n16"), sym("i64"), [sym("and"), sym("len"), -16n]],
-                [
-                  sym("crc"),
-                  sym("i64"),
-                  [sym("call"), "rt_crc32_ieee_hw", [sym("and"), sym("seed"), 4294967295n], sym("base"), sym("n16")]
-                ],
-                [sym("rem"), sym("i64"), [sym("-"), sym("len"), sym("n16")]]
-              ],
-              [sym("if"), [sym("=="), sym("rem"), 0n], [sym("ret"), sym("crc")]],
-              [sym("tailcall"), "rt_crc32_ieee_sw", sym("crc"), [sym("+"), sym("base"), sym("n16")], sym("rem")]
+              sym("f"),
+              sym("i64"),
+              [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_media_hw_flags"]], 0n]
             ]
           ],
-          [sym("tailcall"), "rt_crc32_ieee_sw", sym("seed"), sym("base"), sym("len")]
+          [
+            sym("if"),
+            [sym("=="), [sym("and"), sym("f"), 10n], 10n],
+            [
+              sym("tailcall"),
+              "rt_crc32_ieee_hw",
+              [sym("and"), sym("seed"), 4294967295n],
+              sym("base"),
+              sym("len"),
+              sym("f")
+            ]
+          ],
+          [sym("tailcall"), "rt_crc32_ieee_raw_slow", sym("seed"), sym("base"), sym("len"), sym("f")]
         ]
+      ]
+    ]
+  ];
+}
+
+/** Cold sandbox-budget helper for IEEE CRC-32 builtins (keeps the normal hot path frameless / zero-spill). */
+export function xaAirRtW1fCrc32IeeeSbRoutine(): unknown {
+  return [
+    sym("routine"),
+    "rt_w1f_crc32_ieee_sb",
+    [[sym("seed"), sym("i64")], [sym("base"), sym("i64")], [sym("blen"), sym("i64")]],
+    sym("->"),
+    [sym("val")],
+    [sym("attrs"), sym("noguard"), sym("noinline")],
+    [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), 1n, [sym("shr"), sym("blen"), 6n]]],
+    [
+      sym("ret"),
+      [
+        sym("fix-word"),
+        [sym("shl"), [sym("call"), "rt_crc32_ieee_raw", sym("seed"), sym("base"), sym("blen")], 3n]
       ]
     ]
   ];
@@ -1900,10 +2001,17 @@ export function xaAirRtW1fCrc32IeeeU8VecRoutine(): unknown {
         [
           sym("if"),
           [
-            sym("or"),
-            [sym("!="), [sym("and"), [sym("val->i64"), sym("seed_v")], 7n], 0n],
-            [sym("!="), [sym("and"), [sym("val->i64"), sym("off_v")], 7n], 0n],
-            [sym("!="), [sym("and"), [sym("val->i64"), sym("len_v")], 7n], 0n]
+            sym("!="),
+            [
+              sym("and"),
+              [
+                sym("or"),
+                [sym("or"), [sym("val->i64"), sym("seed_v")], [sym("val->i64"), sym("off_v")]],
+                [sym("val->i64"), sym("len_v")]
+              ],
+              7n
+            ],
+            0n
           ],
           [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]
         ],
@@ -1919,8 +2027,7 @@ export function xaAirRtW1fCrc32IeeeU8VecRoutine(): unknown {
             sym("if"),
             [
               sym("or"),
-              [sym("<"), sym("off"), 0n],
-              [sym("<"), sym("blen"), 0n],
+              [sym("<"), [sym("or"), sym("off"), sym("blen")], 0n],
               [sym("u>"), [sym("+"), sym("off"), sym("blen")], sym("vlen")]
             ],
             [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]
@@ -1931,21 +2038,20 @@ export function xaAirRtW1fCrc32IeeeU8VecRoutine(): unknown {
             [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("and"), sym("seed"), 4294967295n], 3n]]]
           ],
           [
-            sym("if"),
-            [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
-            [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), 1n, [sym("shr"), sym("blen"), 6n]]]
-          ],
-          [
-            sym("let*"),
+            sym("let"),
+            [[sym("base"), sym("i64"), [sym("+"), [sym("-"), sym("bw"), 5n], 16n, sym("off")]]],
             [
-              [
-                sym("base"),
-                sym("i64"),
-                [sym("+"), [sym("-"), [sym("val->i64"), sym("buf_v")], 5n], 16n, sym("off")]
-              ],
-              [sym("crc"), sym("i64"), [sym("call"), "rt_crc32_ieee_raw", sym("seed"), sym("base"), sym("blen")]]
+              sym("if"),
+              [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+              [sym("tailcall"), "rt_w1f_crc32_ieee_sb", sym("seed"), sym("base"), sym("blen")]
             ],
-            [sym("ret"), [sym("fix-word"), [sym("shl"), sym("crc"), 3n]]]
+            [
+              sym("ret"),
+              [
+                sym("fix-word"),
+                [sym("shl"), [sym("call"), "rt_crc32_ieee_raw", sym("seed"), sym("base"), sym("blen")], 3n]
+              ]
+            ]
           ]
         ]
       ]
@@ -1978,10 +2084,17 @@ export function xaAirRtW1fCrc32IeeeStrRoutine(): unknown {
       [
         sym("if"),
         [
-          sym("or"),
-          [sym("!="), [sym("and"), [sym("val->i64"), sym("seed_v")], 7n], 0n],
-          [sym("!="), [sym("and"), [sym("val->i64"), sym("off_v")], 7n], 0n],
-          [sym("!="), [sym("and"), [sym("val->i64"), sym("len_v")], 7n], 0n]
+          sym("!="),
+          [
+            sym("and"),
+            [
+              sym("or"),
+              [sym("or"), [sym("val->i64"), sym("seed_v")], [sym("val->i64"), sym("off_v")]],
+              [sym("val->i64"), sym("len_v")]
+            ],
+            7n
+          ],
+          0n
         ],
         [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]
       ],
@@ -1998,8 +2111,7 @@ export function xaAirRtW1fCrc32IeeeStrRoutine(): unknown {
           sym("if"),
           [
             sym("or"),
-            [sym("<"), sym("off"), 0n],
-            [sym("<"), sym("blen"), 0n],
+            [sym("<"), [sym("or"), sym("off"), sym("blen")], 0n],
             [sym("u>"), [sym("+"), sym("off"), sym("blen")], sym("slen")]
           ],
           [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]
@@ -2010,21 +2122,20 @@ export function xaAirRtW1fCrc32IeeeStrRoutine(): unknown {
           [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("and"), sym("seed"), 4294967295n], 3n]]]
         ],
         [
-          sym("if"),
-          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
-          [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), 1n, [sym("shr"), sym("blen"), 6n]]]
-        ],
-        [
-          sym("let*"),
+          sym("let"),
+          [[sym("base"), sym("i64"), [sym("+"), [sym("-"), sym("sw"), 2n], 16n, sym("off")]]],
           [
-            [
-              sym("base"),
-              sym("i64"),
-              [sym("+"), [sym("-"), [sym("val->i64"), sym("s_v")], 2n], 16n, sym("off")]
-            ],
-            [sym("crc"), sym("i64"), [sym("call"), "rt_crc32_ieee_raw", sym("seed"), sym("base"), sym("blen")]]
+            sym("if"),
+            [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+            [sym("tailcall"), "rt_w1f_crc32_ieee_sb", sym("seed"), sym("base"), sym("blen")]
           ],
-          [sym("ret"), [sym("fix-word"), [sym("shl"), sym("crc"), 3n]]]
+          [
+            sym("ret"),
+            [
+              sym("fix-word"),
+              [sym("shl"), [sym("call"), "rt_crc32_ieee_raw", sym("seed"), sym("base"), sym("blen")], 3n]
+            ]
+          ]
         ]
       ]
     ]
@@ -7665,7 +7776,9 @@ export function xaAirRtW1fRoutines(): unknown {
       xaAirRtW1fAdler32HwRoutine(),
       xaAirRtW1fMediaHwFlagsRoutine(),
       xaAirRtW1fCrc32IeeeSwRoutine(),
+      xaAirRtW1fCrc32IeeeRawSlowRoutine(),
       xaAirRtW1fCrc32IeeeRawRoutine(),
+      xaAirRtW1fCrc32IeeeSbRoutine(),
       xaAirRtW1fCrc32IeeeU8VecRoutine(),
       xaAirRtW1fCrc32IeeeStrRoutine(),
       xaAirRtW1fAdler32SwRoutine(),

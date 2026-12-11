@@ -3048,6 +3048,14 @@ func xrtMtMlJobs(cfg any) any {
 			120,
 		),
 		xrtCmdJob(
+			"p6-wasm-exact-liveness-size",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/p6_wasm_exact_liveness_size_test.aln", nil),
+			env,
+			wd,
+			120,
+		),
+		xrtCmdJob(
 			"wasm32-rt-diet",
 			"",
 			xrtAlnScript(repo, "tests/multi_target/wasm32_rt_diet_test.aln", nil),

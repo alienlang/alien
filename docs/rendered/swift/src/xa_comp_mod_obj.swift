@@ -2480,7 +2480,7 @@ func xaObjModmapName(_ libPfx: Any?, _ hdrPath: Any?) -> Any? {
 }
 
 /// End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 func xaCompileAirObjOpts(_ forms: Any?, _ tgtDesc: Any?, _ outObjPath: Any?, _ libP: Any?, _ libPfx: Any?, _ hdrPath: Any?, _ modmapPath: Any?, _ minos: Any?, _ sdk: Any?, _ capsStr: Any?, _ shk: Any?, _ o2: Any?, _ contracts: Any?, _ tcMode: Any?, _ nurseryBytes: Any?) -> Any? {
     return xaCompileAirObjOptsStash(
         forms,
@@ -2793,7 +2793,7 @@ func xaObjWasmNosimdCheckCli() -> Any? {
 }
 
 /// Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-// !caps: (!fs-ro !try)
+// !caps: (!fs-ro !exec !try)
 func xaObjFinishIsa(_ prep: Any?, _ td: Any?, _ libP: Any?, _ pfx: Any?, _ minos: Any?, _ sdk: Any?, _ nurseryBytes: Any?, _ checkP: Any?, _ shk: Any?) -> Any? {
     let isa = xaTgtIsa(td)
     if isa == "x86-64" {
@@ -2850,7 +2850,7 @@ func xaObjFinishIsa(_ prep: Any?, _ td: Any?, _ libP: Any?, _ pfx: Any?, _ minos
 
 /// `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
 /// evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 func xaCompileAirObjOptsStash(_ forms: Any?, _ tgtDesc: Any?, _ outObjPath: Any?, _ libP: Any?, _ libPfx: Any?, _ hdrPath: Any?, _ modmapPath: Any?, _ minos: Any?, _ sdk: Any?, _ capsStr: Any?, _ shk: Any?, _ o2: Any?, _ contracts: Any?, _ tcMode: Any?, _ nurseryBytes: Any?, _ allowStash: Any?) -> Any? {
     return xaCompileAirObjOptsIr(
         forms,
@@ -2874,7 +2874,7 @@ func xaCompileAirObjOptsStash(_ forms: Any?, _ tgtDesc: Any?, _ outObjPath: Any?
 }
 
 /// Materialize and verify user AIR before dispatching to the checked native object backend.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 func xaCompileAirObjOptsIr(_ forms: Any?, _ tgtDesc: Any?, _ outObjPath: Any?, _ libP: Any?, _ libPfx: Any?, _ hdrPath: Any?, _ modmapPath: Any?, _ minos: Any?, _ sdk: Any?, _ capsStr: Any?, _ shk: Any?, _ o2: Any?, _ contracts: Any?, _ tcMode: Any?, _ nurseryBytes: Any?, _ allowStash: Any?, _ checkP: Any?) -> Any? {
     return xaCompileAirObjOptsIrFpc(
         forms,
@@ -2899,7 +2899,7 @@ func xaCompileAirObjOptsIr(_ forms: Any?, _ tgtDesc: Any?, _ outObjPath: Any?, _
 }
 
 /// `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`).
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 func xaCompileAirObjOptsIrFpc(_ forms: Any?, _ tgtDesc: Any?, _ outObjPath: Any?, _ libP: Any?, _ libPfx: Any?, _ hdrPath: Any?, _ modmapPath: Any?, _ minos: Any?, _ sdk: Any?, _ capsStr: Any?, _ shk: Any?, _ o2: Any?, _ contracts: Any?, _ tcMode: Any?, _ nurseryBytes: Any?, _ allowStash: Any?, _ checkP: Any?, _ fpContract: Any?) -> Any? {
     let td = (stringp(tgtDesc) ? xaTgtLookup(tgtDesc) : tgtDesc)
     let _tchk = (td == nil ? fatalError("Target error: unknown target: " + String(tgtDesc)) : true)
@@ -2944,7 +2944,7 @@ func xaCompileAirObjOptsIrFpc(_ forms: Any?, _ tgtDesc: Any?, _ outObjPath: Any?
 }
 
 /// End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 func xaCompileAirObj(_ forms: Any?, _ tgtDesc: Any?, _ outObjPath: Any?, _ libP: Any?, _ libPfx: Any?, _ hdrPath: Any?, _ minos: Any?, _ sdk: Any?, _ capsStr: Any?, _ shk: Any?, _ o2: Any?, _ contracts: Any?, _ tcMode: Any?) -> Any? {
     return xaCompileAirObjOpts(
         forms,

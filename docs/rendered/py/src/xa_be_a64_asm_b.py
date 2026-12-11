@@ -2776,7 +2776,7 @@ def xa_be_a64_peep_aligned8_lbl_p(lbl):
                         elif al_equal(__xar_case_k_3, 16):
                             return (al_equal(lbl, "rt_msg_slab_head") or al_equal(lbl, "rt_msg_slab_lock"))
                         elif al_equal(__xar_case_k_3, 17):
-                            return al_equal(lbl, "rt_main_stk_limit")
+                            return (al_equal(lbl, "rt_main_stk_limit") or al_equal(lbl, "rt_media_hw_flags"))
                         elif al_equal(__xar_case_k_3, 19):
                             return al_equal(lbl, "rt_multicore_active")
                         else:

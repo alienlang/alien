@@ -3583,7 +3583,7 @@ function xaBeA64PeepAligned8LblP(lbl) {
                   }
                   case 17n:
                   {
-                    return al_equal(lbl, "rt_main_stk_limit");
+                    return (al_equal(lbl, "rt_main_stk_limit") || al_equal(lbl, "rt_media_hw_flags"));
                   }
                   case 19n:
                   {

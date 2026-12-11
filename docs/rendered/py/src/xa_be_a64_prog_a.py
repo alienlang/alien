@@ -467,6 +467,8 @@ def xa_be_a64_rt_data_globals_base_core():
         [sym("u64"), 0],
         [sym("lbl"), "rt_rl_stdin_poison"],
         [sym("u64"), 0],
+        [sym("lbl"), "rt_media_hw_flags"],
+        [sym("u64"), 0],
         [sym("lbl"), "rt_proc_tab"],
         [sym("zeros"), 2048],
         [sym("lbl"), "rt_mmap_tab"],

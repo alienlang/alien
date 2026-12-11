@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 84 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -287,7 +287,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_air_rt_w1f_crc_ieee_s8_bytes();
 
 /// Returns static data forms: fd/adler error messages, 4 KiB CRC32C table, 1 KiB wasm32 IEEE CRC-32 table,
-/// 8 KiB native slicing-by-8 IEEE CRC-32 table, and the lazy media HW capability flag word.
+/// and 8 KiB native slicing-by-8 IEEE CRC-32 table.
 [[nodiscard]] AlVal xa_air_rt_w1f_data() {
   return al_list(
     sexp(al_sym("data"), "rt_d_w1f_bad_u8v", "string", "fd-*: expected u8-vec"),
@@ -302,21 +302,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
       "rt_d_w1f_bad_adler_len",
       "string",
       "adler32-combine: len2 must be non-negative"
-    ),
-    sexp(
-      al_sym("data"),
-      "rt_d_w1f_media_hw_flags",
-      "raw",
-      sexp(
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0},
-        int64_t{0}
-      )
     ),
     al_list(al_sym("data"), "rt_d_w1f_crc32c_tab", "raw", xa_air_rt_w1f_crc_table_bytes()),
     al_list(
@@ -2567,7 +2552,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Hardware IEEE CRC-32 leaf stub (len >= 64, len % 16 == 0): PCLMULQDQ on x86-64 SysV, PMULL on AArch64.
+/// Hardware IEEE CRC-32 leaf stub (len >= 16): PCLMULQDQ / VPCLMULQDQ on x86-64 SysV, PMULL on AArch64.
 [[nodiscard]] AlVal xa_air_rt_w1f_crc32_ieee_hw_routine() {
   return sexp(
     al_sym("routine"),
@@ -2575,7 +2560,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(
       sexp(al_sym("seed"), al_sym("i64")),
       sexp(al_sym("base"), al_sym("i64")),
-      sexp(al_sym("len"), al_sym("i64"))
+      sexp(al_sym("len"), al_sym("i64")),
+      sexp(al_sym("mode"), al_sym("i64"))
     ),
     al_sym("->"),
     sexp(al_sym("i64")),
@@ -2615,7 +2601,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Lazy cached media hardware feature flags: on native targets bit 0 = probed, bit 1 = PCLMULQDQ/PMULL CRC-32,
-/// bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4 (honors ALIEN_NO_HW_MEDIA=1). On wasm32 returns
+/// bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4/CRC-32 tail, bit 4 = VPCLMULQDQ+AVX2 CRC-32
+/// (honors ALIEN_NO_HW_MEDIA=1/2/3; uses acquire/release for thread-safe --lib init). On wasm32 returns
 /// rt_media_hw_probe(0): 1 when SIMD128 R4 leaves are enabled (default), 0 under --wasm-no-simd.
 [[nodiscard]] AlVal xa_air_rt_w1f_media_hw_flags_routine() {
   return sexp(
@@ -2635,12 +2622,40 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(
         al_sym("apple"),
         sexp(
-          al_sym("ret"),
+          al_sym("let*"),
+          sexp(
+            sexp(
+              al_sym("p"),
+              al_sym("ptr"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_media_hw_flags"))
+            ),
+            sexp(
+              al_sym("f"),
+              al_sym("i64"),
+              sexp(al_sym("load-acq"), al_sym("i64"), al_sym("p"), int64_t{0})
+            )
+          ),
           sexp(
             al_sym("if"),
-            sexp(al_sym("=="), sexp(al_sym("arch-id")), int64_t{1}),
-            int64_t{7},
-            int64_t{1}
+            sexp(al_sym("!="), al_sym("f"), int64_t{0}),
+            sexp(al_sym("ret"), al_sym("f"))
+          ),
+          sexp(
+            al_sym("let"),
+            sexp(
+              sexp(
+                al_sym("v"),
+                al_sym("i64"),
+                sexp(
+                  al_sym("if"),
+                  sexp(al_sym("=="), sexp(al_sym("arch-id")), int64_t{1}),
+                  int64_t{7},
+                  int64_t{1}
+                )
+              )
+            ),
+            sexp(al_sym("store-rel"), al_sym("i64"), al_sym("p"), int64_t{0}, al_sym("v")),
+            sexp(al_sym("ret"), al_sym("v"))
           )
         )
       ),
@@ -2652,15 +2667,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(
               al_sym("p"),
               al_sym("ptr"),
-              sexp(
-                al_sym("i64->ptr"),
-                sexp(al_sym("val->i64"), sexp(al_sym("data"), "rt_d_w1f_media_hw_flags"))
-              )
+              sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_media_hw_flags"))
             ),
             sexp(
               al_sym("f"),
               al_sym("i64"),
-              sexp(al_sym("load"), al_sym("i64"), al_sym("p"), int64_t{0})
+              sexp(al_sym("load-acq"), al_sym("i64"), al_sym("p"), int64_t{0})
             )
           ),
           sexp(
@@ -2686,7 +2698,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                 )
               )
             ),
-            sexp(al_sym("store"), al_sym("i64"), al_sym("p"), int64_t{0}, al_sym("v")),
+            sexp(al_sym("store-rel"), al_sym("i64"), al_sym("p"), int64_t{0}, al_sym("v")),
             sexp(al_sym("ret"), al_sym("v"))
           )
         )
@@ -3194,8 +3206,86 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// IEEE CRC-32 dispatcher over raw bytes: hardware PCLMULQDQ / PMULL leaf for >= 64 B spans (processing a
-/// multiple of 16 bytes) plus portable tail, or portable slicing-by-8 / wasm32 table directly.
+/// Cold slow-path dispatcher for IEEE CRC-32: initializes shared `rt_media_hw_flags` on first call,
+/// handles AArch64 PMULL / PCLMULQDQ-without-SSSE3 (`n16` + SW remainder), or falls back to SW.
+[[nodiscard]] AlVal xa_air_rt_w1f_crc32_ieee_raw_slow_routine() {
+  return sexp(
+    al_sym("routine"),
+    "rt_crc32_ieee_raw_slow",
+    sexp(
+      sexp(al_sym("seed"), al_sym("i64")),
+      sexp(al_sym("base"), al_sym("i64")),
+      sexp(al_sym("len"), al_sym("i64")),
+      sexp(al_sym("f"), al_sym("i64"))
+    ),
+    al_sym("->"),
+    sexp(al_sym("i64")),
+    sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noinline")),
+    sexp(
+      al_sym("if"),
+      sexp(al_sym("=="), al_sym("f"), int64_t{0}),
+      sexp(al_sym("set!"), al_sym("f"), sexp(al_sym("call"), "rt_w1f_media_hw_flags"))
+    ),
+    sexp(
+      al_sym("if"),
+      sexp(al_sym("=="), sexp(al_sym("and"), al_sym("f"), int64_t{10}), int64_t{10}),
+      sexp(
+        al_sym("tailcall"),
+        "rt_crc32_ieee_hw",
+        sexp(al_sym("and"), al_sym("seed"), int64_t{4294967295LL}),
+        al_sym("base"),
+        al_sym("len"),
+        al_sym("f")
+      )
+    ),
+    sexp(
+      al_sym("if"),
+      sexp(al_sym("!="), sexp(al_sym("and"), al_sym("f"), int64_t{2}), int64_t{0}),
+      sexp(
+        al_sym("let*"),
+        sexp(
+          sexp(al_sym("n16"), al_sym("i64"), sexp(al_sym("and"), al_sym("len"), int64_t{-16})),
+          sexp(
+            al_sym("crc"),
+            al_sym("i64"),
+            sexp(
+              al_sym("call"),
+              "rt_crc32_ieee_hw",
+              sexp(al_sym("and"), al_sym("seed"), int64_t{4294967295LL}),
+              al_sym("base"),
+              al_sym("n16"),
+              al_sym("f")
+            )
+          ),
+          sexp(al_sym("rem"), al_sym("i64"), sexp(al_sym("-"), al_sym("len"), al_sym("n16")))
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("=="), al_sym("rem"), int64_t{0}),
+          sexp(al_sym("ret"), al_sym("crc"))
+        ),
+        sexp(
+          al_sym("tailcall"),
+          "rt_crc32_ieee_sw",
+          al_sym("crc"),
+          sexp(al_sym("+"), al_sym("base"), al_sym("n16")),
+          al_sym("rem")
+        )
+      )
+    ),
+    sexp(
+      al_sym("tailcall"),
+      "rt_crc32_ieee_sw",
+      al_sym("seed"),
+      al_sym("base"),
+      al_sym("len")
+    )
+  );
+}
+
+/// IEEE CRC-32 dispatcher over raw bytes: hardware PCLMULQDQ/VPCLMULQDQ or PMULL leaf for >= 16 B spans.
+/// Pure tailcall-only hot path reads shared `rt_media_hw_flags` directly with zero frame or spills when
+/// PCLMULQDQ+SSSE3 are cached; cold init, AArch64 PMULL, and SW fallback tailcall `rt_crc32_ieee_raw_slow`.
 [[nodiscard]] AlVal xa_air_rt_w1f_crc32_ieee_raw_routine() {
   return sexp(
     al_sym("routine"),
@@ -3234,7 +3324,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_sym("portable"),
         sexp(
           al_sym("if"),
-          sexp(al_sym("<"), al_sym("len"), int64_t{64}),
+          sexp(al_sym("<"), al_sym("len"), int64_t{16}),
           sexp(
             al_sym("tailcall"),
             "rt_crc32_ieee_sw",
@@ -3245,48 +3335,76 @@ template <typename C> inline auto al_reverse(const C& xs) {
         ),
         sexp(
           al_sym("let"),
-          sexp(sexp(al_sym("f"), al_sym("i64"), sexp(al_sym("call"), "rt_w1f_media_hw_flags"))),
           sexp(
-            al_sym("if"),
-            sexp(al_sym("!="), sexp(al_sym("and"), al_sym("f"), int64_t{2}), int64_t{0}),
             sexp(
-              al_sym("let*"),
+              al_sym("f"),
+              al_sym("i64"),
               sexp(
-                sexp(al_sym("n16"), al_sym("i64"), sexp(al_sym("and"), al_sym("len"), int64_t{-16})),
-                sexp(
-                  al_sym("crc"),
-                  al_sym("i64"),
-                  sexp(
-                    al_sym("call"),
-                    "rt_crc32_ieee_hw",
-                    sexp(al_sym("and"), al_sym("seed"), int64_t{4294967295LL}),
-                    al_sym("base"),
-                    al_sym("n16")
-                  )
-                ),
-                sexp(al_sym("rem"), al_sym("i64"), sexp(al_sym("-"), al_sym("len"), al_sym("n16")))
-              ),
-              sexp(
-                al_sym("if"),
-                sexp(al_sym("=="), al_sym("rem"), int64_t{0}),
-                sexp(al_sym("ret"), al_sym("crc"))
-              ),
-              sexp(
-                al_sym("tailcall"),
-                "rt_crc32_ieee_sw",
-                al_sym("crc"),
-                sexp(al_sym("+"), al_sym("base"), al_sym("n16")),
-                al_sym("rem")
+                al_sym("load-acq"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_media_hw_flags")),
+                int64_t{0}
               )
             )
           ),
           sexp(
+            al_sym("if"),
+            sexp(al_sym("=="), sexp(al_sym("and"), al_sym("f"), int64_t{10}), int64_t{10}),
+            sexp(
+              al_sym("tailcall"),
+              "rt_crc32_ieee_hw",
+              sexp(al_sym("and"), al_sym("seed"), int64_t{4294967295LL}),
+              al_sym("base"),
+              al_sym("len"),
+              al_sym("f")
+            )
+          ),
+          sexp(
             al_sym("tailcall"),
-            "rt_crc32_ieee_sw",
+            "rt_crc32_ieee_raw_slow",
             al_sym("seed"),
             al_sym("base"),
-            al_sym("len")
+            al_sym("len"),
+            al_sym("f")
           )
+        )
+      )
+    )
+  );
+}
+
+/// Cold sandbox-budget helper for IEEE CRC-32 builtins (keeps the normal hot path frameless / zero-spill).
+[[nodiscard]] AlVal xa_air_rt_w1f_crc32_ieee_sb_routine() {
+  return sexp(
+    al_sym("routine"),
+    "rt_w1f_crc32_ieee_sb",
+    sexp(
+      sexp(al_sym("seed"), al_sym("i64")),
+      sexp(al_sym("base"), al_sym("i64")),
+      sexp(al_sym("blen"), al_sym("i64"))
+    ),
+    al_sym("->"),
+    sexp(al_sym("val")),
+    sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noinline")),
+    sexp(
+      al_sym("call-void"),
+      "rt_w1d_sb_charge",
+      sexp(al_sym("+"), int64_t{1}, sexp(al_sym("shr"), al_sym("blen"), int64_t{6}))
+    ),
+    sexp(
+      al_sym("ret"),
+      sexp(
+        al_sym("fix-word"),
+        sexp(
+          al_sym("shl"),
+          sexp(
+            al_sym("call"),
+            "rt_crc32_ieee_raw",
+            al_sym("seed"),
+            al_sym("base"),
+            al_sym("blen")
+          ),
+          int64_t{3}
         )
       )
     )
@@ -3348,22 +3466,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
         sexp(
           al_sym("if"),
           sexp(
-            al_sym("or"),
+            al_sym("!="),
             sexp(
-              al_sym("!="),
-              sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("seed_v")), int64_t{7}),
-              int64_t{0}
+              al_sym("and"),
+              sexp(
+                al_sym("or"),
+                sexp(
+                  al_sym("or"),
+                  sexp(al_sym("val->i64"), al_sym("seed_v")),
+                  sexp(al_sym("val->i64"), al_sym("off_v"))
+                ),
+                sexp(al_sym("val->i64"), al_sym("len_v"))
+              ),
+              int64_t{7}
             ),
-            sexp(
-              al_sym("!="),
-              sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("off_v")), int64_t{7}),
-              int64_t{0}
-            ),
-            sexp(
-              al_sym("!="),
-              sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("len_v")), int64_t{7}),
-              int64_t{0}
-            )
+            int64_t{0}
           ),
           sexp(
             al_sym("progn"),
@@ -3399,8 +3516,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             al_sym("if"),
             sexp(
               al_sym("or"),
-              sexp(al_sym("<"), al_sym("off"), int64_t{0}),
-              sexp(al_sym("<"), al_sym("blen"), int64_t{0}),
+              sexp(al_sym("<"), sexp(al_sym("or"), al_sym("off"), al_sym("blen")), int64_t{0}),
               sexp(al_sym("u>"), sexp(al_sym("+"), al_sym("off"), al_sym("blen")), al_sym("vlen"))
             ),
             sexp(
@@ -3425,42 +3541,46 @@ template <typename C> inline auto al_reverse(const C& xs) {
             )
           ),
           sexp(
-            al_sym("if"),
-            sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2}),
-            sexp(
-              al_sym("call-void"),
-              "rt_w1d_sb_charge",
-              sexp(al_sym("+"), int64_t{1}, sexp(al_sym("shr"), al_sym("blen"), int64_t{6}))
-            )
-          ),
-          sexp(
-            al_sym("let*"),
+            al_sym("let"),
             sexp(
               sexp(
                 al_sym("base"),
                 al_sym("i64"),
                 sexp(
                   al_sym("+"),
-                  sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("buf_v")), int64_t{5}),
+                  sexp(al_sym("-"), al_sym("bw"), int64_t{5}),
                   int64_t{16},
                   al_sym("off")
-                )
-              ),
-              sexp(
-                al_sym("crc"),
-                al_sym("i64"),
-                sexp(
-                  al_sym("call"),
-                  "rt_crc32_ieee_raw",
-                  al_sym("seed"),
-                  al_sym("base"),
-                  al_sym("blen")
                 )
               )
             ),
             sexp(
+              al_sym("if"),
+              sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2}),
+              sexp(
+                al_sym("tailcall"),
+                "rt_w1f_crc32_ieee_sb",
+                al_sym("seed"),
+                al_sym("base"),
+                al_sym("blen")
+              )
+            ),
+            sexp(
               al_sym("ret"),
-              sexp(al_sym("fix-word"), sexp(al_sym("shl"), al_sym("crc"), int64_t{3}))
+              sexp(
+                al_sym("fix-word"),
+                sexp(
+                  al_sym("shl"),
+                  sexp(
+                    al_sym("call"),
+                    "rt_crc32_ieee_raw",
+                    al_sym("seed"),
+                    al_sym("base"),
+                    al_sym("blen")
+                  ),
+                  int64_t{3}
+                )
+              )
             )
           )
         )
@@ -3498,22 +3618,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(
         al_sym("if"),
         sexp(
-          al_sym("or"),
+          al_sym("!="),
           sexp(
-            al_sym("!="),
-            sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("seed_v")), int64_t{7}),
-            int64_t{0}
+            al_sym("and"),
+            sexp(
+              al_sym("or"),
+              sexp(
+                al_sym("or"),
+                sexp(al_sym("val->i64"), al_sym("seed_v")),
+                sexp(al_sym("val->i64"), al_sym("off_v"))
+              ),
+              sexp(al_sym("val->i64"), al_sym("len_v"))
+            ),
+            int64_t{7}
           ),
-          sexp(
-            al_sym("!="),
-            sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("off_v")), int64_t{7}),
-            int64_t{0}
-          ),
-          sexp(
-            al_sym("!="),
-            sexp(al_sym("and"), sexp(al_sym("val->i64"), al_sym("len_v")), int64_t{7}),
-            int64_t{0}
-          )
+          int64_t{0}
         ),
         sexp(
           al_sym("progn"),
@@ -3554,8 +3673,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_sym("if"),
           sexp(
             al_sym("or"),
-            sexp(al_sym("<"), al_sym("off"), int64_t{0}),
-            sexp(al_sym("<"), al_sym("blen"), int64_t{0}),
+            sexp(al_sym("<"), sexp(al_sym("or"), al_sym("off"), al_sym("blen")), int64_t{0}),
             sexp(al_sym("u>"), sexp(al_sym("+"), al_sym("off"), al_sym("blen")), al_sym("slen"))
           ),
           sexp(
@@ -3580,42 +3698,46 @@ template <typename C> inline auto al_reverse(const C& xs) {
           )
         ),
         sexp(
-          al_sym("if"),
-          sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2}),
-          sexp(
-            al_sym("call-void"),
-            "rt_w1d_sb_charge",
-            sexp(al_sym("+"), int64_t{1}, sexp(al_sym("shr"), al_sym("blen"), int64_t{6}))
-          )
-        ),
-        sexp(
-          al_sym("let*"),
+          al_sym("let"),
           sexp(
             sexp(
               al_sym("base"),
               al_sym("i64"),
               sexp(
                 al_sym("+"),
-                sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("s_v")), int64_t{2}),
+                sexp(al_sym("-"), al_sym("sw"), int64_t{2}),
                 int64_t{16},
                 al_sym("off")
-              )
-            ),
-            sexp(
-              al_sym("crc"),
-              al_sym("i64"),
-              sexp(
-                al_sym("call"),
-                "rt_crc32_ieee_raw",
-                al_sym("seed"),
-                al_sym("base"),
-                al_sym("blen")
               )
             )
           ),
           sexp(
+            al_sym("if"),
+            sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2}),
+            sexp(
+              al_sym("tailcall"),
+              "rt_w1f_crc32_ieee_sb",
+              al_sym("seed"),
+              al_sym("base"),
+              al_sym("blen")
+            )
+          ),
+          sexp(
             al_sym("ret"),
-            sexp(al_sym("fix-word"), sexp(al_sym("shl"), al_sym("crc"), int64_t{3}))
+            sexp(
+              al_sym("fix-word"),
+              sexp(
+                al_sym("shl"),
+                sexp(
+                  al_sym("call"),
+                  "rt_crc32_ieee_raw",
+                  al_sym("seed"),
+                  al_sym("base"),
+                  al_sym("blen")
+                ),
+                int64_t{3}
+              )
+            )
           )
         )
       )
@@ -12245,7 +12367,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
     xa_air_rt_w1f_adler32_hw_routine(),
     xa_air_rt_w1f_media_hw_flags_routine(),
     xa_air_rt_w1f_crc32_ieee_sw_routine(),
+    xa_air_rt_w1f_crc32_ieee_raw_slow_routine(),
     xa_air_rt_w1f_crc32_ieee_raw_routine(),
+    xa_air_rt_w1f_crc32_ieee_sb_routine(),
     xa_air_rt_w1f_crc32_ieee_u8_vec_routine(),
     xa_air_rt_w1f_crc32_ieee_str_routine(),
     xa_air_rt_w1f_adler32_sw_routine(),

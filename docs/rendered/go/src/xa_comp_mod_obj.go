@@ -2987,7 +2987,7 @@ func xaObjModmapName(libPfx any, hdrPath any) any {
 }
 
 // End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any) any {
 	return xaCompileAirObjOptsStash(
 		forms,
@@ -3337,7 +3337,7 @@ func xaObjWasmNosimdCheckCli() any {
 }
 
 // Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-// !caps: (!fs-ro !try)
+// !caps: (!fs-ro !exec !try)
 func xaObjFinishIsa(prep any, td any, libP any, pfx any, minos any, sdk any, nurseryBytes any, checkP any, shk any) any {
 	isa := xaTgtIsa(td)
 	if alEqual(isa, "x86-64") {
@@ -3394,7 +3394,7 @@ func xaObjFinishIsa(prep any, td any, libP any, pfx any, minos any, sdk any, nur
 
 // `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
 // evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any, allowStash any) any {
 	return xaCompileAirObjOptsIr(
 		forms,
@@ -3418,7 +3418,7 @@ func xaCompileAirObjOptsStash(forms any, tgtDesc any, outObjPath any, libP any, 
 }
 
 // Materialize and verify user AIR before dispatching to the checked native object backend.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 func xaCompileAirObjOptsIr(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any, allowStash any, checkP any) any {
 	return xaCompileAirObjOptsIrFpc(
 		forms,
@@ -3443,7 +3443,7 @@ func xaCompileAirObjOptsIr(forms any, tgtDesc any, outObjPath any, libP any, lib
 }
 
 // `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`).
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 func xaCompileAirObjOptsIrFpc(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, modmapPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, nurseryBytes any, allowStash any, checkP any, fpContract any) any {
 	td := func() any { if stringp(tgtDesc) { return xaTgtLookup(tgtDesc) }; return tgtDesc }()
 	_tchk := func() any { if (td == nil) { return func() any { panic(alCat("Target error: unknown target: ", alStr(tgtDesc))) }() }; return true }()
@@ -3488,7 +3488,7 @@ func xaCompileAirObjOptsIrFpc(forms any, tgtDesc any, outObjPath any, libP any, 
 }
 
 // End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 func xaCompileAirObj(forms any, tgtDesc any, outObjPath any, libP any, libPfx any, hdrPath any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any) any {
 	return xaCompileAirObjOpts(
 		forms,

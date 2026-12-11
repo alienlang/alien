@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 30 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 42 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1005,5 +1005,287 @@ export function xaX64R4MediaLeafIr(fname: unknown): unknown {
   } else {
     return null;
   }
+}
+
+/** Emit legacy `pclmulqdq dst, src, imm8` (`66 [REX] 0F 3A 44 ModRM imm8`). */
+// local
+function xaCrcxPclmul(acc: unknown, dst: unknown, src: unknown, imm: unknown): unknown {
+  const rex = xaR4xRex(dst, src);
+  const m = xaR4xMrm(dst, src);
+  return xaR4xRaw(acc, ((rex === 0n) ? [102n, 15n, 58n, 68n, m, imm] : [102n, rex, 15n, 58n, 68n, m, imm]));
+}
+
+/** Emit 3-byte VEX `vpclmulqdq dst, src1, src2, imm8` (`l = 0` for XMM, `l = 1` for YMM). */
+// local
+function xaCrcxVpclmul(acc: unknown, l: unknown, dst: unknown, src1: unknown, src2: unknown, imm: unknown): unknown {
+  return xaR4xVex(acc, 3n, 0n, l, src1, 68n, dst, src2, imm);
+}
+
+/** Emit 3-byte VEX `vpxor ymm_dst, ymm_src, [base + disp]` (`base` != rsp/rbp/r12/r13, `0 <= disp <= 127`). */
+// local
+function xaCrcxVpxorYm(acc: unknown, dst: unknown, src: unknown, base: unknown, disp: unknown): unknown {
+  const rInv = ((dst >= 8n) ? 0n : 128n);
+  const bInv = ((base >= 8n) ? 0n : 32n);
+  const b1 = (rInv + 64n + bInv + 1n);
+  const b2 = (((15n - src) * 8n) + 5n);
+  if ((disp === 0n)) {
+    return xaR4xRaw(acc, [196n, b1, b2, 239n, ((al_mod(dst, 8n) * 8n) + al_mod(base, 8n))]);
+  } else {
+    return xaR4xRaw(acc, [196n, b1, b2, 239n, (64n + (al_mod(dst, 8n) * 8n) + al_mod(base, 8n)), disp]);
+  }
+}
+
+/** Load 128-bit `{lo64, hi64}` into legacy `xmm` via pure GPR moves + `punpcklqdq` (zero STLF; clobbers r9, tmp). */
+// local
+function xaCrcxLoadXmmQ(acc: unknown, xmm: unknown, tmp: unknown, lo64: unknown, hi64: unknown): unknown {
+  return xaAsm(
+    acc,
+    movRi(9n, lo64),
+    movqXr(xmm, 9n),
+    movRi(9n, hi64),
+    movqXr(tmp, 9n),
+    punpcklqdqXx(xmm, tmp)
+  );
+}
+
+/** Broadcast 128-bit `{lo64, hi64}` into both lanes of `ymm` via VEX `vmovq` + `vpunpcklqdq` + `vinserti128` (clobbers r9, tmp). */
+// local
+function xaCrcxLoadYmmBcast(acc: unknown, ymm: unknown, tmp: unknown, lo64: unknown, hi64: unknown): unknown {
+  const a0 = xaR4xVmovqXr(xaAsm(acc, movRi(9n, lo64)), ymm, 9n);
+  const a1 = xaR4xVmovqXr(xaAsm(a0, movRi(9n, hi64)), tmp, 9n);
+  const a2 = xaR4xVex(a1, 1n, 0n, 0n, ymm, 108n, ymm, tmp, -1n);
+  return xaR4xVex(a2, 3n, 0n, 1n, ymm, 56n, ymm, ymm, 1n);
+}
+
+/** Fold legacy XMM `reg` by `key` (`[k_lo, k_hi]`) and XOR with `[rsi + off]` (clobbers xmm4, xmm7). */
+// local
+function xaCrcxSseFoldMem(acc: unknown, reg: unknown, key: unknown, off: unknown): unknown {
+  const a0 = xaAsm(acc, movdqaXx(4n, reg));
+  const a1 = xaCrcxPclmul(xaCrcxPclmul(a0, reg, key, 0n), 4n, key, 17n);
+  return xaAsm(a1, movdquXm(7n, 6n, off), pxorXx(reg, 4n), pxorXx(reg, 7n));
+}
+
+/** Fold two independent 256-bit YMM accumulators (`r0`, `r1`) by `key` (`ymm5`) and XOR with `[rsi + o0/o1]`. */
+// local
+function xaCrcxVfold2Mem(acc: unknown, r0: unknown, r1: unknown, o0: unknown, o1: unknown): unknown {
+  const a0 = xaCrcxVpclmul(xaCrcxVpclmul(acc, 1n, 4n, r0, 5n, 0n), 1n, r0, r0, 5n, 17n);
+  const a1 = xaCrcxVpclmul(xaCrcxVpclmul(a0, 1n, 6n, r1, 5n, 0n), 1n, r1, r1, 5n, 17n);
+  const a2 = xaAsm(a1, vpxorYyy(r0, r0, 4n), vpxorYyy(r1, r1, 6n));
+  return xaCrcxVpxorYm(xaCrcxVpxorYm(a2, r0, r0, 6n, o0), r1, r1, 6n, o1);
+}
+
+/**
+ * Emit the 256-bit AVX2 + VPCLMULQDQ path (`label 1` entry when `len >= 128`, gated on bit 4 of `rcx`).
+ * Runs 128 B/iter 4-YMM fold, 64B->32B->16B tree-fold, 32 B/iter tail, `vzeroupper`, then jumps to `label 3`.
+ */
+// local
+function xaCrcxVpclmulOnto(acc: unknown): unknown {
+  const a0 = xaAsm(
+    acc,
+    label(1n),
+    testRi(1n, 16n),
+    jcc("e", 6n),
+    vmovdquYm(0n, 6n, 0n),
+    vmovdquYm(1n, 6n, 32n),
+    vmovdquYm(2n, 6n, 64n),
+    vmovdquYm(3n, 6n, 96n)
+  );
+  const a1 = xaAsm(
+    xaR4xVmovqXr(a0, 4n, 0n),
+    vpxorYyy(0n, 0n, 4n),
+    addRi(6n, 128n),
+    subRi(2n, 128n),
+    cmpRi(2n, 128n),
+    jcc("b", 2n)
+  );
+  const a2 = xaAsm(xaCrcxLoadYmmBcast(a1, 5n, 6n, 8196649842n, 5544863872n), label(11n));
+  const a3 = xaAsm(
+    xaCrcxVfold2Mem(xaCrcxVfold2Mem(a2, 0n, 1n, 0n, 32n), 2n, 3n, 64n, 96n),
+    addRi(6n, 128n),
+    subRi(2n, 128n),
+    cmpRi(2n, 128n),
+    jcc("ae", 11n),
+    label(2n)
+  );
+  const a4 = xaCrcxLoadYmmBcast(a3, 5n, 6n, 5708721108n, 7631803798n);
+  const a5 = xaCrcxVpclmul(xaCrcxVpclmul(xaCrcxVpclmul(xaCrcxVpclmul(a4, 1n, 4n, 0n, 5n, 0n), 1n, 0n, 0n, 5n, 17n), 1n, 6n, 1n, 5n, 0n), 1n, 1n, 1n, 5n, 17n);
+  const a6 = xaAsm(a5, vpxorYyy(2n, 2n, 4n), vpxorYyy(2n, 2n, 0n), vpxorYyy(3n, 3n, 6n), vpxorYyy(3n, 3n, 1n));
+  const a7 = xaCrcxLoadYmmBcast(a6, 5n, 6n, 4057597354n, 5810447206n);
+  const a8 = xaAsm(
+    xaCrcxVpclmul(xaCrcxVpclmul(a7, 1n, 4n, 2n, 5n, 0n), 1n, 2n, 2n, 5n, 17n),
+    vpxorYyy(3n, 3n, 4n),
+    vpxorYyy(3n, 3n, 2n),
+    label(12n),
+    cmpRi(2n, 32n),
+    jcc("b", 13n)
+  );
+  const a9 = xaAsm(
+    xaCrcxVpxorYm(xaAsm(
+      xaCrcxVpclmul(xaCrcxVpclmul(a8, 1n, 4n, 3n, 5n, 0n), 1n, 3n, 3n, 5n, 17n),
+      vpxorYyy(3n, 3n, 4n)
+    ), 3n, 3n, 6n, 0n),
+    addRi(6n, 32n),
+    subRi(2n, 32n),
+    jmp(12n),
+    label(13n)
+  );
+  const a10 = xaR4xVex(a9, 3n, 0n, 1n, 0n, 57n, 3n, 0n, 1n);
+  const a11 = xaR4xVex(xaR4xVmovqXr(xaAsm(xaR4xVmovqXr(xaAsm(a10, movRi(9n, 6259578832n)), 6n, 9n), movRi(9n, 3433693342n)), 7n, 9n), 1n, 0n, 0n, 6n, 108n, 6n, 7n, -1n);
+  const a12 = xaCrcxVpclmul(xaCrcxVpclmul(a11, 0n, 4n, 3n, 6n, 0n), 0n, 3n, 3n, 6n, 17n);
+  return xaAsm(
+    xaR4xVex(xaR4xVex(a12, 1n, 0n, 0n, 3n, 239n, 3n, 4n, -1n), 1n, 0n, 0n, 3n, 239n, 3n, 0n, -1n),
+    vzeroupper(),
+    jmp(3n)
+  );
+}
+
+/**
+ * Emit the 4-way 64B SSE PCLMULQDQ path (`label 6` entry for 64..127 B or non-VPCLMULQDQ CPUs >= 128 B).
+ * Uses a 2-step parallel tree-fold (xmm0->xmm2, xmm1->xmm3 by k256; xmm2->xmm3 by k128), then jumps to `label 3`.
+ */
+// local
+function xaCrcxSse64Onto(acc: unknown): unknown {
+  const a0 = xaAsm(
+    acc,
+    label(6n),
+    movdquXm(0n, 6n, 0n),
+    movdquXm(1n, 6n, 16n),
+    movdquXm(2n, 6n, 32n),
+    movdquXm(3n, 6n, 48n),
+    movqXr(4n, 0n),
+    pxorXx(0n, 4n),
+    addRi(6n, 64n),
+    subRi(2n, 64n),
+    cmpRi(2n, 64n),
+    jcc("b", 8n)
+  );
+  const a1 = xaAsm(xaCrcxLoadXmmQ(a0, 5n, 6n, 5708721108n, 7631803798n), label(7n));
+  const a2 = xaCrcxSseFoldMem(xaCrcxSseFoldMem(xaCrcxSseFoldMem(xaCrcxSseFoldMem(a1, 0n, 5n, 0n), 1n, 5n, 16n), 2n, 5n, 32n), 3n, 5n, 48n);
+  const a3 = xaCrcxLoadXmmQ(xaAsm(a2, addRi(6n, 64n), subRi(2n, 64n), cmpRi(2n, 64n), jcc("ae", 7n), label(8n)), 5n, 7n, 4057597354n, 5810447206n);
+  const a4 = xaCrcxPclmul(xaCrcxPclmul(xaAsm(a3, movdqaXx(4n, 0n)), 0n, 5n, 0n), 4n, 5n, 17n);
+  const a5 = xaCrcxPclmul(xaCrcxPclmul(xaAsm(a4, movdqaXx(7n, 1n)), 1n, 5n, 0n), 7n, 5n, 17n);
+  const a6 = xaCrcxLoadXmmQ(xaAsm(a5, pxorXx(2n, 0n), pxorXx(2n, 4n), pxorXx(3n, 1n), pxorXx(3n, 7n)), 6n, 7n, 6259578832n, 3433693342n);
+  const a7 = xaCrcxPclmul(xaCrcxPclmul(xaAsm(a6, movdqaXx(4n, 2n)), 2n, 6n, 0n), 4n, 6n, 17n);
+  return xaAsm(a7, pxorXx(3n, 2n), pxorXx(3n, 4n), jmp(3n));
+}
+
+/**
+ * Emit shared 16B fold loop (`label 3`), zero-memory overlapping pshufb tail (`label 4`), and Barrett (`label 5`).
+ * Expects `xmm3` = 128-bit folded state, `xmm6` = k128, `rsi` = remaining ptr, `rdx` = remaining len (`0..63`).
+ */
+// local
+function xaCrcxTailBarrettOnto(acc: unknown): unknown {
+  const a0 = xaAsm(
+    xaCrcxSseFoldMem(xaAsm(acc, label(3n), cmpRi(2n, 16n), jcc("b", 4n)), 3n, 6n, 0n),
+    addRi(6n, 16n),
+    subRi(2n, 16n),
+    jmp(3n),
+    label(4n),
+    cmpRi(2n, 0n),
+    jcc("e", 5n),
+    movRr(9n, 6n),
+    addRr(9n, 2n),
+    subRi(9n, 16n),
+    movdquXm(7n, 9n, 0n)
+  );
+  const a1 = xaCrcxLoadXmmQ(a0, 5n, 4n, 506097522914230528n, 1084818905618843912n);
+  const a2 = xaAsm(
+    a1,
+    movRr(9n, 2n),
+    addRi(9n, 112n),
+    movqXr(4n, 9n),
+    pxorXx(0n, 0n),
+    pshufbXx(4n, 0n),
+    paddbXx(5n, 4n),
+    movRi(9n, 2155905152n),
+    movqXr(1n, 9n),
+    pshufdXxi(1n, 1n, 0n),
+    pxorXx(1n, 5n),
+    movdqaXx(2n, 3n),
+    pshufbXx(2n, 1n),
+    pshufbXx(3n, 5n),
+    pcmpgtbXx(0n, 1n),
+    pandnXx(0n, 7n),
+    pxorXx(3n, 0n),
+    movdqaXx(4n, 2n)
+  );
+  const a3 = xaAsm(
+    xaCrcxPclmul(xaCrcxPclmul(a2, 2n, 6n, 0n), 4n, 6n, 17n),
+    pxorXx(3n, 2n),
+    pxorXx(3n, 4n),
+    label(5n),
+    movdqaXx(4n, 3n)
+  );
+  const a4 = xaAsm(
+    xaCrcxPclmul(xaR4xSseImm(a3, 115n, 3n, 4n, 8n), 3n, 6n, 16n),
+    pxorXx(3n, 4n),
+    movqXr(7n, 8n),
+    movRi(9n, 5969371428n),
+    movqXr(5n, 9n),
+    movdqaXx(4n, 3n)
+  );
+  const a5 = xaAsm(
+    xaCrcxPclmul(xaR4xSse2(xaR4xSseImm(a4, 115n, 3n, 4n, 4n), 219n, 3n, 7n), 3n, 5n, 0n),
+    pxorXx(3n, 4n)
+  );
+  const a6 = xaCrcxLoadXmmQ(a5, 5n, 4n, 8439010881n, 7976584769n);
+  const a7 = xaCrcxPclmul(xaR4xSse2(xaCrcxPclmul(xaR4xSse2(xaAsm(a6, movdqaXx(4n, 3n)), 219n, 3n, 7n), 3n, 5n, 0n), 219n, 3n, 7n), 3n, 5n, 16n);
+  return xaAsm(a7, pxorXx(3n, 4n), movqRx(0n, 3n), shrRi(0n, 32n), xorRr(0n, 8n), ret());
+}
+
+/**
+ * Emit the parallel 48..63 B 2-way SSE PCLMULQDQ path (`label 9`): folds block0 by k256 and block1 by k128
+ * into block2 in one latency step, then jumps straight to `label 4` (`0 <= rem <= 15`).
+ */
+// local
+function xaCrcxSse48Onto(acc: unknown): unknown {
+  const a0 = xaAsm(
+    acc,
+    label(9n),
+    movdquXm(0n, 6n, 0n),
+    movdquXm(1n, 6n, 16n),
+    movdquXm(3n, 6n, 32n),
+    movqXr(4n, 0n),
+    pxorXx(0n, 4n),
+    addRi(6n, 48n),
+    subRi(2n, 48n)
+  );
+  const a1 = xaCrcxLoadXmmQ(a0, 5n, 7n, 4057597354n, 5810447206n);
+  const a2 = xaCrcxLoadXmmQ(a1, 6n, 7n, 6259578832n, 3433693342n);
+  const a3 = xaCrcxPclmul(xaCrcxPclmul(xaAsm(a2, movdqaXx(4n, 0n)), 0n, 5n, 0n), 4n, 5n, 17n);
+  const a4 = xaCrcxPclmul(xaCrcxPclmul(xaAsm(a3, movdqaXx(7n, 1n)), 1n, 6n, 0n), 7n, 6n, 17n);
+  return xaAsm(a4, pxorXx(3n, 0n), pxorXx(3n, 4n), pxorXx(3n, 1n), pxorXx(3n, 7n), jmp(4n));
+}
+
+/**
+ * Emit frameless `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len, rcx=flags) -> rax=crc_u32` (`len >= 16`).
+ * 16..47 B uses 16B PCLMULQDQ + pshufb tail; 48..63 B uses parallel 2-way fold; >= 64 B uses 4-way SSE64;
+ * >= 128 B uses 256-bit AVX2 VPCLMULQDQ (128 B/iter + tree-fold + vzeroupper) when bit 4 of `flags` is set.
+ */
+export function xaX64Crc32IeeeIr(): unknown {
+  const a0 = xaAsm(
+    null,
+    label("rt_crc32_ieee_hw"),
+    movRr32(0n, 7n),
+    movRi(8n, 4294967295n),
+    xorRr(0n, 8n),
+    cmpRi(2n, 128n),
+    jcc("ae", 1n),
+    cmpRi(2n, 64n),
+    jcc("ae", 6n),
+    cmpRi(2n, 48n),
+    jcc("ae", 9n),
+    movdquXm(3n, 6n, 0n),
+    movqXr(4n, 0n),
+    pxorXx(3n, 4n),
+    addRi(6n, 16n),
+    subRi(2n, 16n)
+  );
+  const __th_1 = xaCrcxLoadXmmQ(a0, 6n, 7n, 6259578832n, 3433693342n);
+  const __th_2 = xaCrcxTailBarrettOnto(__th_1);
+  const __th_3 = xaCrcxSse48Onto(__th_2);
+  const __th_4 = xaCrcxSse64Onto(__th_3);
+  const __th_5 = xaCrcxVpclmulOnto(__th_4);
+  return reverse(__th_5);
 }
 

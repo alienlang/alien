@@ -480,7 +480,8 @@ private func xavAmirRtDataGlobalP(_ lbl: String, _ c3: Int64) -> Bool {
             lbl == "rt_msg_slab_lock" ||
             lbl == "rt_msg_slab_head" ||
             lbl == "rt_msg_slab_cnt" ||
-            lbl == "rt_mmap_tab")
+            lbl == "rt_mmap_tab" ||
+            lbl == "rt_media_hw_flags")
     case 110:
         return (lbl == "rt_node_id" ||
             lbl == "rt_next_local_id" ||

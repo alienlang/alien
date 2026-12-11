@@ -3814,7 +3814,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
-// effects: (!io !fs !try !jit)
+// effects: (!io !fs !exec !try !jit)
 [[nodiscard]] AlVal xa_compile_air_obj_opts(auto forms, auto tgt_desc, auto out_obj_path, auto lib_p, auto lib_pfx, auto hdr_path, auto modmap_path, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto nursery_bytes) {
   return xa_compile_air_obj_opts_stash(
     forms,
@@ -4208,7 +4208,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-// effects: (!fs-ro !try)
+// effects: (!fs-ro !exec !try)
 [[nodiscard]] AlVal xa_obj_finish_isa(auto prep, auto td, auto lib_p, auto pfx, auto minos, auto sdk, auto nursery_bytes, auto check_p, auto shk) {
   const auto isa = xa_tgt_isa(td);
   if (al_equal(isa, "x86-64")) {
@@ -4265,7 +4265,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
 /// evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
-// effects: (!io !fs !try !jit)
+// effects: (!io !fs !exec !try !jit)
 [[nodiscard]] AlVal xa_compile_air_obj_opts_stash(auto forms, auto tgt_desc, auto out_obj_path, auto lib_p, auto lib_pfx, auto hdr_path, auto modmap_path, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto nursery_bytes, auto allow_stash) {
   return xa_compile_air_obj_opts_ir(
     forms,
@@ -4289,7 +4289,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Materialize and verify user AIR before dispatching to the checked native object backend.
-// effects: (!io !fs !try !jit)
+// effects: (!io !fs !exec !try !jit)
 [[nodiscard]] AlVal xa_compile_air_obj_opts_ir(auto forms, auto tgt_desc, auto out_obj_path, auto lib_p, auto lib_pfx, auto hdr_path, auto modmap_path, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto nursery_bytes, auto allow_stash, auto check_p) {
   return xa_compile_air_obj_opts_ir_fpc(
     forms,
@@ -4314,7 +4314,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`).
-// effects: (!io !fs !try !jit)
+// effects: (!io !fs !exec !try !jit)
 [[nodiscard]] AlVal xa_compile_air_obj_opts_ir_fpc(auto forms, auto tgt_desc, auto out_obj_path, auto lib_p, auto lib_pfx, auto hdr_path, auto modmap_path, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto nursery_bytes, auto allow_stash, auto check_p, auto fp_contract) {
   const auto td = al_if(al_is_str(tgt_desc), [&]() { return xa_tgt_lookup(tgt_desc); }, [&]() { return tgt_desc; });
   [[maybe_unused]] const auto _tchk = [&]() -> AlVal {
@@ -4380,7 +4380,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
-// effects: (!io !fs !try !jit)
+// effects: (!io !fs !exec !try !jit)
 [[nodiscard]] AlVal xa_compile_air_obj(auto forms, auto tgt_desc, auto out_obj_path, auto lib_p, auto lib_pfx, auto hdr_path, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode) {
   return xa_compile_air_obj_opts(
     forms,

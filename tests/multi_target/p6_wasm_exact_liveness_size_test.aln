@@ -1,0 +1,431 @@
+#!/usr/bin/env alien-run
+;;; Phase 6 Track 2: Exact structured-CFG definite-assignment local coloring, eqz/if polarity folding,
+;;; immutable static data deduplication, non-zero lower-bound loop hoisting + OOB trap soundness,
+;;; 0-byte `-g` Code-section drift + 0 mid-instruction `.debug_line` rows, and ALIEN_PAR_WORKERS=1/2/4/8 bit-identity.
+;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/p6_wasm_exact_liveness_size_test.aln
+
+;; Trim trailing CR/LF characters from stdout.
+(def- p6w-trim ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (> n 0) (or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)))
+      (p6w-trim (sub s 0 (- n 1)))
+      s)))
+
+;; Run a command via sys-exec and return stdout or raise an error with stderr.
+(def- p6w-exec-ok ((label str) (argv (list str))) -> str !exec
+  (let* ((res (sys-exec argv ""))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (if (= rc 0)
+      out
+      (error (cat "p6_wasm_exact_liveness_size_test: " label " failed (rc=" (str rc) "): " err "\n" out)))))
+
+;; Discover a host binary via PATH, /opt/llvm/bin, or $HOME/bin without hardcoded user paths.
+(def- p6w-find-bin ((name str)) -> str !exec
+  (let* ((cmd (cat "command -v " name " 2>/dev/null || "
+                   "([ -x \"/opt/llvm/bin/" name "\" ] && printf '%s' \"/opt/llvm/bin/" name "\") || "
+                   "([ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\") || true"))
+         (p (sys-exec (list "sh" "-c" cmd) "")))
+    (p6w-trim (at p 1))))
+
+;; Compute SHA-256 hex digest of a file using sha256sum.
+(def- p6w-sha256 ((path str)) -> str !exec
+  (let* ((out (p6w-trim (p6w-exec-ok (cat "sha256 " path) (list "sha256sum" path))))
+         (sp (string-find out " " 0)))
+    (if (> sp 0) (sub out 0 sp) out)))
+
+;; Assert that two files have identical SHA-256 digests.
+(def- p6w-assert-same-sha ((label str) (a str) (b str)) -> i64 !exec
+  (let ((ha (p6w-sha256 a))
+        (hb (p6w-sha256 b)))
+    (if (equal ha hb)
+      0
+      (error (cat "p6_wasm_exact_liveness_size_test: " label " SHA-256 mismatch: " ha " vs " hb)))))
+
+;; Generate 24 helper functions with branching temporaries and repeated immutable literals to trigger parallel waves and dedup.
+(def- p6w-gen-helpers ((i i64) (n i64) (acc (list str))) -> str
+  (if (>= i n)
+    (apply cat (reverse acc))
+    (let* ((nm (cat "p6h_" (str i)))
+           (fn-src
+             (cat "(def " nm " ((x i64)) -> i64\n"
+                  "  (let* ((tag \"p6-dedup-marker-0123456789abcdef-immutable-blob\")\n"
+                  "         (d (if (not (fx= (fxmod x 2) 0))\n"
+                  "              (let* ((t1 (fx+ x " (str (+ i 3)) ")) (t2 (fx* t1 5)) (t3 (fx- t2 1))) (fx+ t3 (len tag)))\n"
+                  "              (let* ((u1 (fx+ x " (str (+ i 7)) ")) (u2 (fx* u1 3)) (u3 (fx+ u2 2))) (fx+ u3 (len tag))))))\n"
+                  "    (fxmod d 1000003)))\n")))
+      (p6w-gen-helpers (+ i 1) n (cons fn-src acc)))))
+
+;; Generate adversarial liveness, eqz-folding, dedup, try/catch, and non-zero lower-bound loop source.
+(def- p6w-main-src () -> str
+  (cat (p6w-gen-helpers 0 24 nil)
+       "(def- call-helpers ((i i64) (acc i64)) -> i64\n"
+       "  (let* ((a (fx+ acc (p6h_0 i))) (a (fx+ a (p6h_1 a))) (a (fx+ a (p6h_2 a)))\n"
+       "         (a (fx+ a (p6h_3 a))) (a (fx+ a (p6h_4 a))) (a (fx+ a (p6h_5 a)))\n"
+       "         (a (fx+ a (p6h_6 a))) (a (fx+ a (p6h_7 a))) (a (fx+ a (p6h_8 a)))\n"
+       "         (a (fx+ a (p6h_9 a))) (a (fx+ a (p6h_10 a))) (a (fx+ a (p6h_11 a)))\n"
+       "         (a (fx+ a (p6h_12 a))) (a (fx+ a (p6h_13 a))) (a (fx+ a (p6h_14 a)))\n"
+       "         (a (fx+ a (p6h_15 a))) (a (fx+ a (p6h_16 a))) (a (fx+ a (p6h_17 a)))\n"
+       "         (a (fx+ a (p6h_18 a))) (a (fx+ a (p6h_19 a))) (a (fx+ a (p6h_20 a)))\n"
+       "         (a (fx+ a (p6h_21 a))) (a (fx+ a (p6h_22 a))) (a (fx+ a (p6h_23 a))))\n"
+       "    (fxmod a 1000003)))\n"
+       "(def- diamond-color ((k i64)) -> i64\n"
+       "  (let* ((outer (fx+ k 100))\n"
+       "         (res (cond\n"
+       "                ((fx= (fxmod k 4) 0)\n"
+       "                 (let* ((a1 (fx+ k 1)) (a2 (fx* a1 3)) (a3 (fx+ a2 5)) (a4 (fx- a3 a1))) (fx+ a4 outer)))\n"
+       "                ((fx= (fxmod k 4) 1)\n"
+       "                 (let* ((b1 (fx+ k 2)) (b2 (fx* b1 7)) (b3 (fx- b2 4)) (b4 (fx+ b3 b1))) (fx+ b4 outer)))\n"
+       "                ((fx= (fxmod k 4) 2)\n"
+       "                 (let* ((c1 (fx+ k 3)) (c2 (fx* c1 11)) (c3 (fx+ c2 6)) (c4 (fx- c3 c1))) (fx+ c4 outer)))\n"
+       "                (t\n"
+       "                 (let* ((d1 (fx+ k 4)) (d2 (fx* d1 13)) (d3 (fx- d2 9)) (d4 (fx+ d3 d1))) (fx+ d4 outer))))))\n"
+       "    (fx+ res outer)))\n"
+       "(def- loop-partial-assign ((i i64) (n i64) (carry i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n)\n"
+       "    (fx+ acc carry)\n"
+       "    (let* ((next-c (if (fx= (fxmod i 3) 0) (fx+ carry (fx* i 5)) carry))\n"
+       "           (scratch (if (not (fx= (fxmod i 2) 0)) (fx+ i 17) (fx- i 3))))\n"
+       "      (loop-partial-assign (fx+ i 1) n next-c (fx+ acc (fx+ next-c scratch))))))\n"
+       "(def- nested-branch-gc ((i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n)\n"
+       "    acc\n"
+       "    (let* ((before (fx+ i 50))\n"
+       "           (xs (list before (fx+ before 1) (fx+ before 2)))\n"
+       "           (v (if (fx= (fxmod i 2) 0)\n"
+       "                (let* ((p1 (fx+ before (car xs))) (p2 (fx* p1 2))) (fx- p2 3))\n"
+       "                (let* ((q1 (fx- before (car xs))) (q2 (fx+ q1 9))) (fx+ q2 before)))))\n"
+       "      (nested-branch-gc (fx+ i 1) n (fx+ acc (fx+ before v))))))\n"
+       "(def- eqz-fold-test ((x i64) (y i64)) -> i64\n"
+       "  (let* ((a (if (not (fx= x y)) (fx+ x 11) (fx+ y 22)))\n"
+       "         (b (if (not (not (fx< x y))) (fx+ a 33) (fx+ a 44))))\n"
+       "    b))\n"
+       "(def- fill-f64 ((v !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+       "  (if (fx>= i n) v (fill-f64 (f64-vec-set v i (f64 (fx+ i 1))) (fx+ i 1) n)))\n"
+       "(def- nz-f64-sum ((v f64-vec) (i i64) (lim i64) (acc f64)) -> f64\n"
+       "  (if (fx>= i lim)\n"
+       "    acc\n"
+       "    (nz-f64-sum v (fx+ i 1) lim (f64+ acc (f64+ (f64-vec-ref v i) (f64-vec-ref v (fx- i 1)))))))\n"
+       "(def- fill-i32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+       "  (if (fx>= i n) v (fill-i32 (i32-vec-set v i (fx* (fx+ i 1) 3)) (fx+ i 1) n)))\n"
+       "(def- nz-i32-sum ((v i32-vec) (i i64) (lim i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i lim)\n"
+       "    acc\n"
+       "    (nz-i32-sum v (fx+ i 1) lim (fx+ acc (fx+ (i32-vec-ref v i) (i32-vec-ref v (fx+ i 1)))))))\n"
+       "(def- dedup-check () -> i64\n"
+       "  (let ((s1 \"p6-dedup-marker-0123456789abcdef-immutable-blob\")\n"
+       "        (s2 \"p6-dedup-marker-0123456789abcdef-immutable-blob\"))\n"
+       "    (if (equal s1 s2) (len s1) -1)))\n"
+       "(def main () !io\n"
+       "  (let* ((r0 (call-helpers 9 13))\n"
+       "         (r1 (fx+ (diamond-color 4) (fx+ (diamond-color 5) (fx+ (diamond-color 6) (diamond-color 7)))))\n"
+       "         (r2 (loop-partial-assign 0 30 7 0))\n"
+       "         (r3 (nested-branch-gc 0 400 0))\n"
+       "         (r4 (fx+ (eqz-fold-test 3 7) (eqz-fold-test 7 7)))\n"
+       "         (fv (fill-f64 (f64-vec-make 16 0.0) 0 16))\n"
+       "         (r5 (int (f64+ (nz-f64-sum fv 3 15 0.0) (nz-f64-sum fv 20 15 0.0))))\n"
+       "         (iv (fill-i32 (i32-vec-make 16 0) 0 16))\n"
+       "         (r6 (fx+ (nz-i32-sum iv 2 12 0) (nz-i32-sum iv 12 12 0)))\n"
+       "         (r7 (dedup-check)))\n"
+       "    (print (list r0 r1 r2 r3 r4 r5 r6 r7))))\n"))
+
+;; Generate an OOB test program for a given `(i, lim, len)` tuple to verify hoisted + runtime OOB traps.
+(def- p6w-oob-case-src ((vlen i64) (i0 i64) (lim i64)) -> str
+  (cat "(def- oob-sum ((v f64-vec) (i i64) (lim i64) (acc f64)) -> f64\n"
+       "  (if (fx>= i lim) acc (oob-sum v (fx+ i 1) lim (f64+ acc (f64-vec-ref v i)))))\n"
+       "(def main () !io\n"
+       "  (let ((v (f64-vec-make " (str vlen) " 1.0)))\n"
+       "    (print (int (oob-sum v " (str i0) " " (str lim) " 0.0)))))\n"))
+
+;; WASI runner script for Node v24 and Bun 1.3.
+(def- p6w-wasi-js () -> str
+  (cat "const fs = require('fs');\n"
+       "const buf = fs.readFileSync(process.argv[2]);\n"
+       "if (!WebAssembly.validate(buf)) { console.error('invalid wasm'); process.exit(1); }\n"
+       "let mem = null, out = '';\n"
+       "const imports = {\n"
+       "  wasi_snapshot_preview1: {\n"
+       "    fd_write(fd, iovs, n, nwritten) {\n"
+       "      const dv = new DataView(mem.buffer);\n"
+       "      let total = 0;\n"
+       "      for (let i = 0; i < n; i++) {\n"
+       "        const p = dv.getUint32(iovs + i * 8, true);\n"
+       "        const l = dv.getUint32(iovs + i * 8 + 4, true);\n"
+       "        out += Buffer.from(mem.buffer, p, l).toString('utf8');\n"
+       "        total += l;\n"
+       "      }\n"
+       "      dv.setUint32(nwritten, total, true);\n"
+       "      return 0;\n"
+       "    },\n"
+       "    fd_read() { return 0; },\n"
+       "    clock_time_get(id, prec, outp) { new DataView(mem.buffer).setBigUint64(outp, 0n, true); return 0; },\n"
+       "    proc_exit(code) { process.exit(code); }\n"
+       "  }\n"
+       "};\n"
+       "(async () => {\n"
+       "  const { instance } = await WebAssembly.instantiate(buf, imports);\n"
+       "  mem = instance.exports.memory;\n"
+       "  instance.exports._start();\n"
+       "  process.stdout.write(out);\n"
+       "})().catch(e => { console.error(e); process.exit(1); });\n"))
+
+;; Node inspection script checking 0 B `-g` Code drift, dedup count, local coloring, loop hoisting on user loops, and 0 mid-instruction DWARF rows.
+(def- p6w-inspect-js () -> str
+  (cat "const fs = require('fs');\n"
+       "function parseWasm(path) {\n"
+       "  const b = fs.readFileSync(path);\n"
+       "  let p = 8;\n"
+       "  function uleb() { let v=0, s=0; while(true){ const x=b[p++]; v|=(x&127)<<s; if(!(x&128)) return v>>>0; s+=7; } }\n"
+       "  function sleb64() { let v=0n, s=0n; while(true){ const x=BigInt(b[p++]); v|=(x&127n)<<s; s+=7n; if(!(x&128n)) return (x&64n)?(v|(-1n<<s)):v; } }\n"
+       "  let nimp = 0, codeBuf = null, dataBuf = null, maxLocals = 0, totalLocals = 0;\n"
+       "  const instStarts = new Set(), hoistByIdx = new Map(), fnNames = new Map();\n"
+       "  while (p < b.length) {\n"
+       "    const id = b[p++], sz = uleb(), end = p + sz;\n"
+       "    if (id === 2) {\n"
+       "      const cnt = uleb();\n"
+       "      for (let i = 0; i < cnt; i++) {\n"
+       "        const ml = uleb(); p += ml; const nl = uleb(); p += nl; const k = b[p++];\n"
+       "        if (k === 0) { uleb(); nimp++; }\n"
+       "        else if (k === 1) { p++; const f = b[p++]; uleb(); if (f) uleb(); }\n"
+       "        else if (k === 2) { const f = b[p++]; uleb(); if (f) uleb(); }\n"
+       "        else if (k === 3) p += 2;\n"
+       "      }\n"
+       "    } else if (id === 10) {\n"
+       "      const codeStart = p;\n"
+       "      codeBuf = b.subarray(p, end);\n"
+       "      const cnt = uleb();\n"
+       "      for (let i = 0; i < cnt; i++) {\n"
+       "        const fsz = uleb(), fend = p + fsz;\n"
+       "        const nruns = uleb();\n"
+       "        let fl = 0, hh = 0;\n"
+       "        for (let r = 0; r < nruns; r++) { fl += uleb(); p++; }\n"
+       "        totalLocals += fl;\n"
+       "        if (fl > maxLocals) maxLocals = fl;\n"
+       "        while (p < fend) {\n"
+       "          instStarts.add(p - codeStart);\n"
+       "          const op = b[p++];\n"
+       "          if (op===66) { if (sleb64() === -34359738368n) hh++; }\n"
+       "          else if (op===2||op===3||op===4||op===6) sleb64();\n"
+       "          else if (op===7||op===8||op===9||op===12||op===13||op===16||op===18||op===24||op===210) uleb();\n"
+       "          else if (op===14) { const n=uleb(); for(let k=0;k<=n;k++) uleb(); }\n"
+       "          else if (op===17||op===19) { uleb(); uleb(); }\n"
+       "          else if (op>=32&&op<=38) uleb();\n"
+       "          else if (op>=40&&op<=62) { uleb(); uleb(); }\n"
+       "          else if (op===63||op===64) p++;\n"
+       "          else if (op===65) sleb64();\n"
+       "          else if (op===67) p+=4;\n"
+       "          else if (op===68) p+=8;\n"
+       "          else if (op===208) p++;\n"
+       "          else if (op===252) { const sub=uleb(); if(sub===8||sub===10){uleb();uleb();} else if(sub===9||sub===11) uleb(); }\n"
+       "          else if (op===253) { const sub=uleb(); if(sub<=11||sub===92||sub===93){uleb();uleb();} else if(sub===12||sub===13) p+=16; else if(sub>=21&&sub<=34) p++; else if(sub>=84&&sub<=91){uleb();uleb();p++;} }\n"
+       "        }\n"
+       "        hoistByIdx.set(nimp + i, hh);\n"
+       "      }\n"
+       "    } else if (id === 11) { dataBuf = b.subarray(p, end); }\n"
+       "    else if (id === 0) {\n"
+       "      const nl = uleb(), sname = b.subarray(p, p + nl).toString('utf8'); p += nl;\n"
+       "      if (sname === 'name') {\n"
+       "        while (p < end) {\n"
+       "          const sid = b[p++], ssz = uleb(), send = p + ssz;\n"
+       "          if (sid === 1) {\n"
+       "            const cnt = uleb();\n"
+       "            for (let i = 0; i < cnt; i++) {\n"
+       "              const fi = uleb(), l = uleb();\n"
+       "              fnNames.set(b.subarray(p, p + l).toString('utf8'), fi); p += l;\n"
+       "            }\n"
+       "          }\n"
+       "          p = send;\n"
+       "        }\n"
+       "      }\n"
+       "    }\n"
+       "    p = end;\n"
+       "  }\n"
+       "  return { codeBuf, dataBuf, maxLocals, totalLocals, instStarts, hoistByIdx, fnNames };\n"
+       "}\n"
+       "const plain = parseWasm(process.argv[2]);\n"
+       "const dbg = parseWasm(process.argv[3]);\n"
+       "const requireHoist = process.argv[4] === 'hoist';\n"
+       "if (Buffer.compare(plain.codeBuf, dbg.codeBuf) !== 0) {\n"
+       "  console.error('code section drift:', plain.codeBuf.length, 'vs', dbg.codeBuf.length);\n"
+       "  process.exit(1);\n"
+       "}\n"
+       "const marker = Buffer.from('p6-dedup-marker-0123456789abcdef-immutable-blob');\n"
+       "let hits = 0, pos = 0;\n"
+       "while ((pos = plain.dataBuf.indexOf(marker, pos)) !== -1) { hits++; pos += marker.length; }\n"
+       "if (hits !== 1) {\n"
+       "  console.error('expected dedup marker once in Data section, found', hits);\n"
+       "  process.exit(1);\n"
+       "}\n"
+       "if (plain.maxLocals >= 128) {\n"
+       "  console.error('expected maxLocals < 128, got', plain.maxLocals);\n"
+       "  process.exit(1);\n"
+       "}\n"
+       "if (requireHoist) {\n"
+       "  for (const fn of ['nz-f64-sum', 'nz-i32-sum']) {\n"
+       "    const fi = plain.fnNames.get(fn);\n"
+       "    const hh = fi === undefined ? 0 : (plain.hoistByIdx.get(fi) || 0);\n"
+       "    if (hh < 1) { console.error('expected hoisted bounds check in ' + fn + ', got', hh); process.exit(1); }\n"
+       "  }\n"
+       "}\n"
+       "const dlFile = process.argv[5];\n"
+       "let lineRows = 0, midRows = 0;\n"
+       "if (dlFile && fs.existsSync(dlFile)) {\n"
+       "  const txt = fs.readFileSync(dlFile, 'utf8');\n"
+       "  for (const ln of txt.split(/\\r?\\n/)) {\n"
+       "    const m = /^0x([0-9a-fA-F]+)\\s+\\d+\\s+\\d+\\s+\\d+/.exec(ln.trim());\n"
+       "    if (m) {\n"
+       "      if (/end_sequence/.test(ln)) continue;\n"
+       "      const off = parseInt(m[1], 16);\n"
+       "      lineRows++;\n"
+       "      if (!dbg.instStarts.has(off)) midRows++;\n"
+       "    }\n"
+       "  }\n"
+       "  if (lineRows === 0 || midRows !== 0) {\n"
+       "    console.error('debug_line check failed: rows=' + lineRows + ' midRows=' + midRows);\n"
+       "    process.exit(1);\n"
+       "  }\n"
+       "}\n"
+       "console.log('P6 INSPECT OK maxLocals=' + plain.maxLocals + ' dedupHits=' + hits + ' lineRows=' + lineRows + ' midRows=' + midRows);\n"))
+
+;; Compile `src` to `out` with `ALIEN_PAR_WORKERS=<w>` and extra CLI flags `flags`.
+(def- p6w-compile ((alien str) (src str) (out str) (workers str) (flags (list str))) -> i64 !exec
+  (let* ((base (list "env" (cat "ALIEN_PAR_WORKERS=" workers) alien "--file" src "--target" "wasm32-wasi"
+                 "--no-macro-cache" "--out-obj" out))
+         (argv (append base flags)))
+    (progn (p6w-exec-ok (cat "compile " out " w=" workers) argv) 0)))
+
+;; Run compiled WASI module under `rt-bin` and verify stdout matches `expected`.
+(def- p6w-run-check ((label str) (rt-bin str) (runner str) (wasm str) (expected str)) -> i64 !exec
+  (let ((got (p6w-trim (p6w-exec-ok label (list rt-bin runner wasm)))))
+    (if (equal got expected)
+      0
+      (error (cat "p6_wasm_exact_liveness_size_test: " label " mismatch: expected '" expected "', got '" got "'")))))
+
+;; Run compiled OOB WASI module under `rt-bin` and assert it traps (non-zero exit).
+(def- p6w-assert-traps ((label str) (rt-bin str) (runner str) (wasm str)) -> i64 !exec
+  (let* ((res (sys-exec (list rt-bin runner wasm) ""))
+         (rc (at res 0)))
+    (if (= rc 0)
+      (error (cat "p6_wasm_exact_liveness_size_test: " label " unexpectedly succeeded without trapping!"))
+      0)))
+
+;; Verify `-g` DWARF with `llvm-dwarfdump --verify` and dump `--debug-line` to `dl-path` for mid-instruction check.
+(def- p6w-check-dwarf ((dwdump str) (wasm-g str) (dl-path str)) -> i64 (!io !fs !exec)
+  (let* ((v (p6w-exec-ok (cat "llvm-dwarfdump --verify " wasm-g) (list dwdump "--verify" wasm-g)))
+         (dl (p6w-exec-ok (cat "llvm-dwarfdump --debug-line " wasm-g) (list dwdump "--debug-line" wasm-g))))
+    (if (< (string-find v "No errors." 0) 0)
+      (error (cat "p6_wasm_exact_liveness_size_test: llvm-dwarfdump --verify failed on " wasm-g))
+      (progn (write-file dl-path dl) 0))))
+
+;; Verify OOB edge cases (`n > len`, `j < 0`, `1.15e18`, empty vec trap, and zero-trip `n < 0`) on Node & Bun.
+(def- p6w-run-oob-matrix ((tmp str) (alien str) (node str) (bun str) (runner str)) -> i64 (!io !fs !exec)
+  (let ((s1 (cat tmp "/oob_hi.aln")) (w1 (cat tmp "/oob_hi.wasm"))
+        (s2 (cat tmp "/oob_neg.aln")) (w2 (cat tmp "/oob_neg.wasm"))
+        (s3 (cat tmp "/oob_emp.aln")) (w3 (cat tmp "/oob_emp.wasm"))
+        (s4 (cat tmp "/oob_ovf.aln")) (w4 (cat tmp "/oob_ovf.wasm"))
+        (s5 (cat tmp "/oob_zt.aln")) (w5 (cat tmp "/oob_zt.wasm")))
+    (write-file s1 (p6w-oob-case-src 8 2 12))
+    (write-file s2 (p6w-oob-case-src 8 -10 4))
+    (write-file s3 (p6w-oob-case-src 0 0 1))
+    (write-file s4 (p6w-oob-case-src 8 1152921504606846970 1152921504606846975))
+    (write-file s5 (p6w-oob-case-src 0 0 -5))
+    (p6w-compile alien s1 w1 "4" (list "-O2"))
+    (p6w-compile alien s2 w2 "4" (list "-O2"))
+    (p6w-compile alien s3 w3 "4" (list "-O2"))
+    (p6w-compile alien s4 w4 "4" (list "-O2"))
+    (p6w-compile alien s5 w5 "4" (list "-O2"))
+    (p6w-assert-traps "node OOB n>len" node runner w1)
+    (p6w-assert-traps "node OOB j<0" node runner w2)
+    (p6w-assert-traps "node OOB empty" node runner w3)
+    (p6w-assert-traps "node OOB 1.15e18" node runner w4)
+    (p6w-run-check "node zero-trip n<0" node runner w5 "0")
+    (if (> (len bun) 0)
+      (progn
+        (p6w-assert-traps "bun OOB n>len" bun runner w1)
+        (p6w-assert-traps "bun OOB j<0" bun runner w2)
+        (p6w-assert-traps "bun OOB empty" bun runner w3)
+        (p6w-assert-traps "bun OOB 1.15e18" bun runner w4)
+        (p6w-run-check "bun zero-trip n<0" bun runner w5 "0"))
+      0)))
+
+;; Run all Phase 6 Track 2 exact liveness, dedup, eqz-fold, hoisting/OOB, DWARF, and worker determinism checks.
+(def- p6w-run-all ((tmp str) (alien str) (node str) (bun str) (dwdump str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat tmp "/p6_main.aln"))
+         (runner (cat tmp "/run_wasi.js"))
+         (inspect (cat tmp "/inspect.js"))
+         (o1-w1 (cat tmp "/o1_w1.wasm"))
+         (o1-w2 (cat tmp "/o1_w2.wasm"))
+         (o1-w4 (cat tmp "/o1_w4.wasm"))
+         (o1-w8 (cat tmp "/o1_w8.wasm"))
+         (o1-wovf (cat tmp "/o1_wovf.wasm"))
+         (o1-g (cat tmp "/o1_g.wasm"))
+         (o2-w4 (cat tmp "/o2_w4.wasm"))
+         (o2-g (cat tmp "/o2_g.wasm"))
+         (cmp-w4 (cat tmp "/cmp_w4.wasm"))
+         (gc-w4 (cat tmp "/gc_w4.wasm"))
+         (dl-o1 (cat tmp "/dl_o1.txt"))
+         (dl-o2 (cat tmp "/dl_o2.txt")))
+    (write-file src (p6w-main-src))
+    (write-file runner (p6w-wasi-js))
+    (write-file inspect (p6w-inspect-js))
+    ;; 0. Compiler-internal M1 prev-bool peephole + M2 strict immutable dedup unit self-test
+    (let ((st (p6w-exec-ok "p4+p6 selftest" (list "./build/alien-compiler" "--call" "xa-be-wasm-p4-selftest-cli"))))
+      (if (< (string-find st "[PASS]" 0) 0)
+        (error (cat "p6_wasm_exact_liveness_size_test: compiler selftest missing [PASS]: " st))
+        0))
+    ;; 1. ALIEN_PAR_WORKERS=1/2/4/8 + overflow clamping SHA-256 bit-identity
+    (p6w-compile alien src o1-w1 "1" (list "-O1"))
+    (p6w-compile alien src o1-w2 "2" (list "-O1"))
+    (p6w-compile alien src o1-w4 "4" (list "-O1"))
+    (p6w-compile alien src o1-w8 "8" (list "-O1"))
+    (p6w-compile alien src o1-wovf "9999999999999999999999999999" (list "-O1"))
+    (p6w-assert-same-sha "w1 vs w2" o1-w1 o1-w2)
+    (p6w-assert-same-sha "w1 vs w4" o1-w1 o1-w4)
+    (p6w-assert-same-sha "w1 vs w8" o1-w1 o1-w8)
+    (p6w-assert-same-sha "w1 vs overflow" o1-w1 o1-wovf)
+    (p6w-compile alien src o1-g "4" (list "-O1" "-g"))
+    (p6w-compile alien src o2-w4 "4" (list "-O2"))
+    (p6w-compile alien src o2-g "4" (list "-O2" "-g"))
+    (p6w-compile alien src cmp-w4 "4" (list "-O2" "--wasm-compact"))
+    (p6w-compile alien src gc-w4 "4" (list "-O2" "--gc-size" "65536"))
+    ;; 2. Live execution soundness on Node v24 & Bun 1.3 + OOB edge-case matrix
+    (let ((expected (p6w-trim (p6w-exec-ok "node -O1" (list node runner o1-w4)))))
+      (p6w-run-check "node -O1 -g" node runner o1-g expected)
+      (p6w-run-check "node -O2" node runner o2-w4 expected)
+      (p6w-run-check "node -O2 -g" node runner o2-g expected)
+      (p6w-run-check "node --wasm-compact" node runner cmp-w4 expected)
+      (p6w-run-check "node --gc-size 65536" node runner gc-w4 expected)
+      (if (> (len bun) 0)
+        (progn
+          (p6w-run-check "bun -O1" bun runner o1-w4 expected)
+          (p6w-run-check "bun -O2" bun runner o2-w4 expected)
+          (p6w-run-check "bun --wasm-compact" bun runner cmp-w4 expected)
+          (p6w-run-check "bun --gc-size 65536" bun runner gc-w4 expected))
+        (print "[SKIP] p6_wasm_exact_liveness_size_test: bun not found"))
+      (p6w-run-oob-matrix tmp alien node bun runner)
+      ;; 3. DWARF --verify + 0 B Code drift + Data dedup + hoisted check verification + 0 mid-instruction .debug_line rows
+      (if (> (len dwdump) 0)
+        (progn
+          (p6w-check-dwarf dwdump o1-g dl-o1)
+          (p6w-check-dwarf dwdump o2-g dl-o2)
+          (p6w-exec-ok "inspect -O1" (list node inspect o1-w4 o1-g "plain" dl-o1))
+          (p6w-exec-ok "inspect -O2" (list node inspect o2-w4 o2-g "hoist" dl-o2)))
+        (progn
+          (print "[SKIP] p6_wasm_exact_liveness_size_test: llvm-dwarfdump not found")
+          (p6w-exec-ok "inspect -O1" (list node inspect o1-w4 o1-g "plain"))
+          (p6w-exec-ok "inspect -O2" (list node inspect o2-w4 o2-g "hoist"))))
+      0)))
+
+;; Entrypoint creating an isolated temp dir, running all checks, and cleaning up.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let ((node (p6w-find-bin "node"))
+        (bun (p6w-find-bin "bun"))
+        (dwdump (p6w-find-bin "llvm-dwarfdump")))
+    (if (= (len node) 0)
+      (progn (print "[SKIP] p6_wasm_exact_liveness_size_test: node not found") 0)
+      (let* ((tmp (p6w-trim (p6w-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/p6-wasm-liveness.XXXXXX"))))
+             (rc (p6w-run-all tmp "./build/alien" node bun dwdump)))
+        (sys-exec (list "rm" "-rf" tmp) "")
+        (print "p6_wasm_exact_liveness_size_test: ALL PASS")
+        rc))))

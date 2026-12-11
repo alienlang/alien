@@ -3599,7 +3599,7 @@ def xa_be_wasm_wasi_imports(wasi):
 
 # Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
 # Lowering marks modules with validated extern-c imports privileged for FFI.
-# !caps: (!fs-ro !try)
+# !caps: (!fs-ro !exec !try)
 def xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, shake_p):
     ffi_priv_p = (xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged") if pairp(exts) else None)
     check = xa_air_verify_mod_opts(lmod, ffi_priv_p)
@@ -3861,7 +3861,7 @@ def xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p,
     return xa_obj_wasm_emit(spec)
 
 # Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
-# !caps: (!fs-ro !try)
+# !caps: (!fs-ro !exec !try)
 def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes):
     return xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, True)
 

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 178 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 179 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_layout_data_shaken/5, xa_be_wasm_finish_funcs_live/8, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_peep_setget/2, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/5, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_dst/1, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_diet_guards_mod/3]).
+-export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/5, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_dst/1, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_diet_guards_mod/3]).
 
 %% Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
 xa_be_wasm_vec_ready_p() ->
@@ -241,7 +241,7 @@ xa_be_wasm_sdot_fixture_bytes(Src) ->
 
 %% Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks.
 % local
-% !caps: (!io !fs-ro !try !jit)
+% !caps: (!io !fs-ro !exec !try !jit)
 xa_be_wasm_fpx_fixture_bytes(Src) ->
     Parsed = xa_air_parse_str(Src),
     Raw = case al_truthy(xa_air_err_p(Parsed)) of
@@ -286,7 +286,7 @@ xa_be_wasm_fpx_fixture_bytes(Src) ->
     ).
 
 %% Write the signed-dot encoding fixture or a full-runtime FP regression fixture.
-% !caps: (!io !fs !try !jit)
+% !caps: (!io !fs !exec !try !jit)
 xa_be_wasm_sdot_fixture_cli() ->
     Args = xa_obj_cli_after_dd(sys_argv()),
     Src = read_file(al_car(Args)),
@@ -843,8 +843,116 @@ xa_be_wasm_build_tail_rev(Mod, RefFinal) ->
         false -> xa_emit_data_prof_table(Mod, T0)
     end.
 
+%% True when data label `nm` belongs to a strictly immutable, read-only static constant family safe to deduplicate.
+% local
+xa_be_wasm_imm_lbl_p(Nm) ->
+    case is_list(Nm) of
+        true ->
+            case string_eq_at(Nm, 0, "xstr_") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case string_eq_at(Nm, 0, "xsymn_") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case string_eq_at(Nm, 0, "xbign_") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case string_eq_at(Nm, 0, "xen_") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case string_eq_at(Nm, 0, "xbw_df64_") of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    case string_eq_at(Nm, 0, "xbw_qsf64_") of
+                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                        _ ->
+                                                            string_eq_at(Nm, 0, "xbw_dtv_")
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end;
+        false -> nil
+    end.
+
+%% Collect pure payload ops (`46`/`48`/`49`) immediately following an immutable label, returning `(list ok? payload rest)`.
+% local
+xa_be_wasm_dedup_take(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> [(not (Acc =:= nil orelse Acc =:= [])), lists:reverse(Acc), nil];
+        false ->
+            Op = al_car(al_car(Xs)),
+            case ((Op =:= 0) orelse (Op =:= 50) orelse (Op =:= 51)) of
+                true -> [(not (Acc =:= nil orelse Acc =:= [])), lists:reverse(Acc), Xs];
+                false -> case ((Op =:= 46) orelse (Op =:= 48) orelse (Op =:= 49)) of
+                    true -> xa_be_wasm_dedup_take(al_cdr(Xs), al_cons(al_car(Xs), Acc));
+                    false -> [nil, nil, Xs]
+                end
+            end
+    end.
+
+%% Deduplicate identical immutable static data blobs in normalized forward data IR `xs`, returning `(cons new-xs aliases)`.
+xa_be_wasm_dedup_loop(Xs, PendAl, Seen, Aliases, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(lists:reverse(Acc), Aliases);
+        false ->
+            X = al_car(Xs),
+            Op = al_car(X),
+            case ((Op =:= 50) orelse (Op =:= 51)) of
+                true -> xa_be_wasm_dedup_loop(al_cdr(Xs), Op, Seen, Aliases, al_cons(X, Acc));
+                false -> case ((Op =:= 0) andalso al_truthy(xa_be_wasm_imm_lbl_p(al_nth(1, X)))) of
+                    true -> Lbl = al_nth(1, X),
+                    Tk = xa_be_wasm_dedup_take(al_cdr(Xs), nil),
+                    case (not al_truthy(al_nth(0, Tk))) of
+                        true -> xa_be_wasm_dedup_loop(al_cdr(Xs), 0, Seen, Aliases, al_cons(X, Acc));
+                        false ->
+                            Al = case (PendAl > 0) of
+                                true -> PendAl;
+                                false -> case al_truthy(string_eq_at(Lbl, 0, "xstr_")) of
+                                    true -> 50;
+                                    false -> 0
+                                end
+                            end,
+                            Key = format_sexp(al_cons(Al, al_nth(1, Tk))),
+                            Canon = maps:get(Key, Seen, nil),
+                            case (Canon =:= nil orelse Canon =:= []) of
+                                true ->
+                                    xa_be_wasm_dedup_loop(
+                                        al_nth(2, Tk),
+                                        0,
+                                        al_put(Seen, Key, Lbl),
+                                        Aliases,
+                                        xa_rev_prepend(al_nth(1, Tk), al_cons(X, Acc))
+                                    );
+                                false -> xa_be_wasm_dedup_loop(al_nth(2, Tk), 0, Seen, al_put(Aliases, Lbl, Canon), Acc)
+                            end
+                    end;
+                    false -> xa_be_wasm_dedup_loop(al_cdr(Xs), 0, Seen, Aliases, al_cons(X, Acc))
+                end
+            end
+    end.
+
+%% Bind deduplicated alias labels in `aliases` to their canonical label addresses in `amap`.
+% local
+xa_be_wasm_apply_aliases(Ks, Aliases, Amap) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Amap;
+        false ->
+            Lbl = al_car(Ks),
+            A = maps:get(maps:get(Lbl, Aliases, nil), Amap, nil),
+            xa_be_wasm_apply_aliases(
+                al_cdr(Ks),
+                Aliases,
+                case (A =:= nil orelse A =:= []) of
+                    true -> Amap;
+                    false -> al_put(Amap, Lbl, A)
+                end
+            )
+    end.
+
 %% Jointly shake wasm32 functions, runtime `.data`, pooled raw data, static closures, and interned strings.
-%% Returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
+%% Deduplicates identical immutable static data blobs and returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
 xa_be_wasm_layout_data_shaken(PreRecs, Nimp, ExportFidxs, BcloRefs, Mc3) ->
     Mod = maps:get("cmod", Mc3, nil),
     OobFidx = xa_be_wasm_fidx("rt_wasm_oob_trap", Mc3),
@@ -904,14 +1012,18 @@ xa_be_wasm_layout_data_shaken(PreRecs, Nimp, ExportFidxs, BcloRefs, Mc3) ->
         _Th6 = lists:reverse(_Th5),
         xa_norm_insts(_Th6)
     end,
-    DataAll = xa_append_fast(Rtdata, xa_append_fast(Udata, Owndata)),
+    DataRaw = xa_append_fast(Rtdata, xa_append_fast(Udata, Owndata)),
+    Dd = xa_be_wasm_dedup_loop(DataRaw, 0, #{}, #{}, nil),
+    DataAll = al_car(Dd),
+    Daliases = al_cdr(Dd),
     Base = xa_be_wasm_data_base(Mc3b),
     P1 = xa_be_wasm_data_pass1(DataAll, Base, #{}),
     FfiBase = xa_be_wasm_align(al_car(P1), 65536),
     FfiLimit = (FfiBase + xa_be_wasm_ffi_size(Mc3b)),
     MmapBase = FfiLimit,
+    Amap0 = xa_be_wasm_apply_aliases(maps:keys(Daliases), Daliases, al_cdr(P1)),
     Amap = begin
-        _Th1_2 = al_cdr(P1),
+        _Th1_2 = Amap0,
         _Th2_2 = xa_be_wasm_mput("rt_wasm_scratch_cells", xa_be_wasm_scratch(Mc3b), _Th1_2),
         _Th3_1 = xa_be_wasm_mput("rt_wasm_mmap_base", MmapBase, _Th2_2),
         _Th4_1 = xa_be_wasm_mput("rt_wasm_ffi_base", FfiBase, _Th3_1),
@@ -920,43 +1032,6 @@ xa_be_wasm_layout_data_shaken(PreRecs, Nimp, ExportFidxs, BcloRefs, Mc3) ->
     P2 = xa_be_wasm_data_pass2(DataAll, Base, Amap, Mc3b, nil),
     Segs = xa_be_wasm_segments(lists:reverse(al_car(P2)), Base),
     [Segs, Amap, FfiBase, FfiLimit, MmapBase, al_cdr(P2), LiveSeen].
-
-%% Finish live records and thunks into post-processed funcs; provably unreachable pre-recs become empty stubs.
-xa_be_wasm_finish_funcs_live(Recs, Idx, ThunkBase, LiveSeen, Amap, Mc, Acc, Names) ->
-    case (Recs =:= nil orelse Recs =:= []) of
-        true -> [lists:reverse(Acc), Mc, lists:reverse(Names)];
-        false ->
-            R = al_car(Recs),
-            case ((Idx < ThunkBase) andalso al_null(maps:get(Idx, LiveSeen, nil))) of
-                true ->
-                    xa_be_wasm_finish_funcs_live(
-                        al_cdr(Recs),
-                        al_wrap((Idx + 1)),
-                        ThunkBase,
-                        LiveSeen,
-                        Amap,
-                        Mc,
-                        al_cons([0, nil, nil, nil, nil], Acc),
-                        al_cons(al_nth(0, R), Names)
-                    );
-                false ->
-                    Tr = xa_be_wasm_type_idx(al_nth(1, R), al_nth(2, R), Mc),
-                    Np = xa_obj_wasm_len(al_nth(1, R)),
-                    Res0 = xa_be_wasm_resolve_body(al_nth(4, R), Amap, maps:get("thunks", Mc, nil), nil),
-                    Res1 = xa_be_wasm_peep_setget(Res0, Np),
-                    Pp = xa_obj_wasm_pp_body(Res1, Np, al_nth(3, R), al_nth(2, R), xa_be_wasm_fidx("rt_wasm_oob_trap", Mc)),
-                    xa_be_wasm_finish_funcs_live(
-                        al_cdr(Recs),
-                        al_wrap((Idx + 1)),
-                        ThunkBase,
-                        LiveSeen,
-                        Amap,
-                        al_cdr(Tr),
-                        al_cons([al_car(Tr), al_nth(2, Pp), al_nth(0, Pp), al_nth(1, Pp), al_nth(3, Pp)], Acc),
-                        al_cons(al_nth(0, R), Names)
-                    )
-            end
-    end.
 
 %% Map every user function label (flbl and clbl) in `fn-lbl-map` back to its AIR function name.
 % local
@@ -3083,49 +3158,6 @@ xa_be_wasm_peep_count(Xs, Gc, Sc, Tc) ->
             end
         end
     end.
-
-%% Remove adjacent `local.set L; local.get L` pairs whenever `L >= np` has exactly 1 set, 1 get, and 0 tees.
-% local
-xa_be_wasm_peep_rw(Xs, Np, Gc, Sc, Tc, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> lists:reverse(Acc);
-        false -> case al_pairp(al_car(Xs)) of
-            true -> xa_be_wasm_peep_rw(al_cdr(Xs), Np, Gc, Sc, Tc, al_cons(al_car(Xs), Acc));
-            false -> case (al_car(Xs) =:= 33) of
-                true -> R1 = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
-                Idx = al_car(R1),
-                Rest = al_cdr(R1),
-                Sk = xa_obj_wasm_pp_skip_dbg(Rest, Acc),
-                Rest2 = al_car(Sk),
-                case ((Idx >= Np) andalso
-                    (maps:get(Idx, Sc, nil) =:= 1) andalso
-                    (maps:get(Idx, Gc, nil) =:= 1) andalso
-                    al_null(maps:get(Idx, Tc, nil)) andalso
-                    (is_list(Rest2) andalso Rest2 =/= []) andalso
-                    (not al_pairp(al_car(Rest2))) andalso
-                    (al_car(Rest2) =:= 32)) of
-                    true ->
-                        R2 = xa_obj_wasm_pp_uleb(al_cdr(Rest2), 0, 1),
-                        case (al_car(R2) =:= Idx) of
-                            true -> xa_be_wasm_peep_rw(al_cdr(R2), Np, Gc, Sc, Tc, al_cdr(Sk));
-                            false ->
-                                Cp = xa_obj_wasm_pp_copy_imm(33, al_cdr(Xs), al_cons(33, Acc)),
-                                xa_be_wasm_peep_rw(al_car(Cp), Np, Gc, Sc, Tc, al_cdr(Cp))
-                        end;
-                    false ->
-                        Cp_1 = xa_obj_wasm_pp_copy_imm(33, al_cdr(Xs), al_cons(33, Acc)),
-                        xa_be_wasm_peep_rw(al_car(Cp_1), Np, Gc, Sc, Tc, al_cdr(Cp_1))
-                end;
-                false -> Cp_2 = xa_obj_wasm_pp_copy_imm(al_car(Xs), al_cdr(Xs), al_cons(al_car(Xs), Acc)),
-                xa_be_wasm_peep_rw(al_car(Cp_2), Np, Gc, Sc, Tc, al_cdr(Cp_2))
-            end
-        end
-    end.
-
-%% Run the single-use adjacent `local.set L; local.get L` elimination peephole on a resolved forward Wasm body.
-xa_be_wasm_peep_setget(Body, Np) ->
-    Cnt = xa_be_wasm_peep_count(Body, #{}, #{}, #{}),
-    xa_be_wasm_peep_rw(Body, Np, al_nth(0, Cnt), al_nth(1, Cnt), al_nth(2, Cnt), nil).
 
 %% Wave 2 outlined compact helper stub specs (registered at low indices < 128 for 2-byte calls).
 xa_be_wasm_diet_stub_specs() ->

@@ -4158,25 +4158,27 @@ function xaA64mdCrcFoldReg(acc: unknown, src: unknown, dst: unknown, kv: unknown
 }
 
 /**
- * Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
- * 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+ * Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16, x3=mode) -> x0=crc_u32` (len16 >= 16, multiple of 16).
+ * 4-way 64-byte PMULL/PMULL2 folding (>= 64B) or short 16-byte fold (16..48B) + Barrett reduction for IEEE 0xEDB88320.
  */
 // local
 function xaA64mdCrc32IeeeIr(lbl: unknown): unknown {
   const a0 = (() => {
     const __th_1 = [[sym("lbl"), lbl]];
-    const __th_2 = cons([sym("ldr-q"), 0n, 1n, 0n], __th_1);
-    const __th_3 = cons([sym("ldr-q"), 1n, 1n, 16n], __th_2);
-    const __th_4 = cons([sym("ldr-q"), 2n, 1n, 32n], __th_3);
-    const __th_5 = cons([sym("ldr-q"), 3n, 1n, 48n], __th_4);
-    const __th_6 = cons([sym("mvn-r"), 0n, 0n], __th_5);
-    const __th_7 = cons([sym("ubfm"), 0n, 0n, 0n, 31n], __th_6);
-    const __th_8 = cons([sym("fmov-dx"), 4n, 0n], __th_7);
-    const __th_9 = cons([sym("v-eor"), 0n, 0n, 4n], __th_8);
-    const __th_10 = cons([sym("add-i"), 1n, 1n, 64n], __th_9);
-    const __th_11 = cons([sym("sub-i"), 2n, 2n, 64n], __th_10);
-    const __th_12 = cons([sym("cmp-i"), 2n, 64n], __th_11);
-    return cons([sym("bcond"), "lo", ".La_crc_f4"], __th_12);
+    const __th_2 = cons([sym("cmp-i"), 2n, 64n], __th_1);
+    const __th_3 = cons([sym("bcond"), "lo", ".La_crc_short"], __th_2);
+    const __th_4 = cons([sym("ldr-q"), 0n, 1n, 0n], __th_3);
+    const __th_5 = cons([sym("ldr-q"), 1n, 1n, 16n], __th_4);
+    const __th_6 = cons([sym("ldr-q"), 2n, 1n, 32n], __th_5);
+    const __th_7 = cons([sym("ldr-q"), 3n, 1n, 48n], __th_6);
+    const __th_8 = cons([sym("mvn-r"), 0n, 0n], __th_7);
+    const __th_9 = cons([sym("ubfm"), 0n, 0n, 0n, 31n], __th_8);
+    const __th_10 = cons([sym("fmov-dx"), 4n, 0n], __th_9);
+    const __th_11 = cons([sym("v-eor"), 0n, 0n, 4n], __th_10);
+    const __th_12 = cons([sym("add-i"), 1n, 1n, 64n], __th_11);
+    const __th_13 = cons([sym("sub-i"), 2n, 2n, 64n], __th_12);
+    const __th_14 = cons([sym("cmp-i"), 2n, 64n], __th_13);
+    return cons([sym("bcond"), "lo", ".La_crc_f4"], __th_14);
   })();
   const a1 = cons([sym("lbl"), ".La_crc_lp64"], xaA64mdLoadQ(a0, 5n, 5708721108n, 7631803798n));
   const a2 = xaA64mdCrcFoldMem(xaA64mdCrcFoldMem(xaA64mdCrcFoldMem(xaA64mdCrcFoldMem(a1, 0n, 5n, 0n), 1n, 5n, 16n), 2n, 5n, 32n), 3n, 5n, 48n);
@@ -4189,8 +4191,20 @@ function xaA64mdCrc32IeeeIr(lbl: unknown): unknown {
     return cons([sym("lbl"), ".La_crc_f4"], __th_5);
   })(), 6n, 6259578832n, 3433693342n);
   const a4 = xaA64mdCrcFoldReg(xaA64mdCrcFoldReg(xaA64mdCrcFoldReg(a3, 0n, 1n, 6n), 1n, 2n, 6n), 2n, 3n, 6n);
+  const a4s = xaA64mdLoadQ((() => {
+    const __th_1 = a4;
+    const __th_2 = cons([sym("b"), ".La_crc_lp16"], __th_1);
+    const __th_3 = cons([sym("lbl"), ".La_crc_short"], __th_2);
+    const __th_4 = cons([sym("ldr-q"), 3n, 1n, 0n], __th_3);
+    const __th_5 = cons([sym("mvn-r"), 0n, 0n], __th_4);
+    const __th_6 = cons([sym("ubfm"), 0n, 0n, 0n, 31n], __th_5);
+    const __th_7 = cons([sym("fmov-dx"), 4n, 0n], __th_6);
+    const __th_8 = cons([sym("v-eor"), 3n, 3n, 4n], __th_7);
+    const __th_9 = cons([sym("add-i"), 1n, 1n, 16n], __th_8);
+    return cons([sym("sub-i"), 2n, 2n, 16n], __th_9);
+  })(), 6n, 6259578832n, 3433693342n);
   const a5 = (() => {
-    const __th_1 = cons([sym("lbl"), ".La_crc_lp16"], a4);
+    const __th_1 = cons([sym("lbl"), ".La_crc_lp16"], a4s);
     const __th_2 = cons([sym("cmp-i"), 2n, 16n], __th_1);
     const __th_3 = cons([sym("bcond"), "lo", ".La_crc_red"], __th_2);
     const __th_4 = cons([sym("v-pmull"), 4n, 3n, 6n], __th_3);
