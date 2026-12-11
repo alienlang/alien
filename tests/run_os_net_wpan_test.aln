@@ -994,6 +994,72 @@
                   "R307: SEQ_MAX-1 step3 saturation and wpand-saturate-pub-word finalize cleanly" ok)))
     ok))
 
+;; Pin every R307 WPAN guard with one hostile input each, plus no-false-reject boundary controls (R581).
+(def- test-r581-wpan-single-guard-pins () -> bool !io
+  (let* ((ext-a (mk-ext8 1 2 3 4 5 6 7 8))
+         (dst-e (mk-ext8 170 187 204 221 238 255 0 1))
+         (ip-a (mk-v6-addr 253 18 2))
+         (ip-dst (mk-v6-addr 253 18 1))
+         (peer-a (mk-peer 1 ext-a ip-a 7))
+         (amax (wlabi/WL-ACC-MAX-ID))
+         (txmax (wpan/WPAN-TX-FC-MAX))
+         (rxmax (wpan/WPAN-RX-FC-MAX))
+         ;; 1. wpan_drv grant: each epoch bound, the post-revoke flush count, and equal-epoch regrants
+         (d0 (res/ok-val (wdrv/wpan-drv-new 1 3 1 (wdrv/WPAN-BUS-SPI))))
+         (g-ifc0 (wdrv/wpan-drv-grant-rx-slice d0 1 0))
+         (g-rf-over (wdrv/wpan-drv-grant-rx-slice d0 (fx+ amax 1) 1))
+         (g-ifc-over (wdrv/wpan-drv-grant-rx-slice d0 1 (fx+ amax 1)))
+         (g-max (wdrv/wpan-drv-grant-rx-slice d0 amax amax))
+         (d1-rev (wdrv/wpan-drv-revoke-rx-slice (res/ok-val (wdrv/wpan-drv-grant-rx-slice d0 5 9))))
+         (g-empty-noflush (wdrv/wpan-drv-grant-rx-slice d1-rev 6 9))
+         (d1-fl (car (wdrv/wpan-drv-hw-fifo-flush d1-rev 2)))
+         (g-eq-rf (wdrv/wpan-drv-grant-rx-slice d1-fl 5 10))
+         (g-eq-both (wdrv/wpan-drv-grant-rx-slice d1-fl 5 9))
+         ;; 2. FRAG1 alignment: 4-mod-8 non-final rejected, unaligned single fragment and aligned FRAG1 accepted
+         (t0 (wpan/wpan-6lo-reasm-new 1 1))
+         (f1-mod4 (wpan/wpan-6lo-ingest-frag t0 peer-a 1 1 1 dst-e
+                    (mk-frag1 64 779 (mk-iphc-inline-nh 58 ip-a ip-dst "1234")) 100 0 0))
+         (f1-single (wpan/wpan-6lo-ingest-frag t0 peer-a 1 1 1 dst-e
+                      (mk-frag1 45 780 (mk-iphc-inline-nh 58 ip-a ip-dst "12345")) 100 0 0))
+         (f1-aligned (wpan/wpan-6lo-ingest-frag t0 peer-a 1 1 1 dst-e
+                       (mk-frag1 64 781 (mk-iphc-inline-nh 58 ip-a ip-dst "12345678")) 100 0 0))
+         ;; 3. counter restore and reserve bounds, one corrupt field at a time, plus valid boundaries
+         (c-tx-over (wpan/wpan-peer-ctr-restore 1 (fx+ txmax 5) nil 0))
+         (c-rx-over (wpan/wpan-peer-ctr-restore 1 0 t (fx+ rxmax 5)))
+         (c-valid (wpan/wpan-peer-ctr-restore 1 1000 t 77))
+         (c-edge (wpan/wpan-peer-ctr-restore 1 txmax t (fx- rxmax 1)))
+         (rs-cur-neg (wpan/wpan-tx-reserve-block (wpan/make-wpanpeerctrstate 1 0 -5 t nil 0 nil) t))
+         (rs-next-neg (wpan/wpan-tx-reserve-block (wpan/make-wpanpeerctrstate 1 -1 0 t nil 0 nil) t))
+         (rs-cur-max (wpan/wpan-tx-reserve-block (wpan/make-wpanpeerctrstate 1 0 txmax t nil 0 nil) t))
+         (ok t)
+         (ok (chk (err-has-p g-ifc0 "ERR_ARG") "R581: wpan_drv grant rejects ifc-ep 0" ok))
+         (ok (chk (err-has-p g-rf-over "ERR_ARG") "R581: wpan_drv grant rejects rf-ep above the 52-bit max" ok))
+         (ok (chk (err-has-p g-ifc-over "ERR_ARG") "R581: wpan_drv grant rejects ifc-ep above the 52-bit max" ok))
+         (ok (chk (res/ok-p g-max) "R581: wpan_drv grant accepts the exact 52-bit max epochs" ok))
+         (ok (chk (err-has-p g-empty-noflush "ERR_STATE: wpan_fifo_not_flushed")
+                  "R581: post-revoke grant with an empty FIFO still requires RX_FIFO_FLUSH" ok))
+         (ok (chk (res/ok-p g-eq-rf) "R581: post-flush regrant accepts an equal rf-ep" ok))
+         (ok (chk (res/ok-p g-eq-both) "R581: post-flush regrant accepts equal (rf-ep, ifc-ep)" ok))
+         (ok (chk (err-has-p f1-mod4 "8-byte aligned") "R581: non-final 44 B FRAG1 (4 mod 8) rejected" ok))
+         (ok (chk (match f1-single ((res/Ok pr) (not (null (cdr pr)))) ((res/Err _) nil))
+                  "R581: single-fragment 45 B FRAG1 completes (alignment binds non-final FRAG1 only)" ok))
+         (ok (chk (match f1-aligned ((res/Ok pr) (null (cdr pr))) ((res/Err _) nil))
+                  "R581: aligned non-final 48 B FRAG1 opens a slot" ok))
+         (ok (chk (and (fx= (wpan/wpanpeerctrstate-tx-fc-next c-tx-over) txmax)
+                       (fx= (wpan/wpanpeerctrstate-tx-fc-reserved-end c-tx-over) txmax))
+                  "R581: restore maps an over-max TX reservation end to WPAN-TX-FC-MAX" ok))
+         (ok (chk (fx= (wpan/wpanpeerctrstate-last-rx-fc c-rx-over) rxmax)
+                  "R581: restore maps an over-max RX floor to WPAN-RX-FC-MAX" ok))
+         (ok (chk (and (fx= (wpan/wpanpeerctrstate-tx-fc-next c-valid) 1000)
+                       (fx= (wpan/wpanpeerctrstate-last-rx-fc c-valid) 77)
+                       (fx= (wpan/wpanpeerctrstate-tx-fc-next c-edge) txmax)
+                       (fx= (wpan/wpanpeerctrstate-last-rx-fc c-edge) (fx- rxmax 1)))
+                  "R581: restore keeps valid and boundary counters unchanged" ok))
+         (ok (chk (err-has-p rs-cur-neg "ERR_ARG") "R581: reserve rejects a negative reservation end" ok))
+         (ok (chk (err-has-p rs-next-neg "ERR_ARG") "R581: reserve rejects a negative tx_fc_next" ok))
+         (ok (chk (res/ok-p rs-cur-max) "R581: reserve accepts a reservation end of exactly WPAN-TX-FC-MAX" ok)))
+    ok))
+
 ;; ---------------------------------------------------------------------------
 ;; 8. Entrypoint
 ;; ---------------------------------------------------------------------------
@@ -1008,7 +1074,8 @@
                   (test-ipv6-static-peer-and-ssrf)))
          (s5 (and (test-gate-pause-and-dual-winner) (test-seq-boundary-rfkill-and-broker)))
          (s6 (and (test-h1-rx-process-completion) (test-h3-h4-cas-and-oneshot-tokens)
-                  (test-m1-m6-terminal-and-l3-purge) (test-r307-wpan-hardening))))
+                  (test-m1-m6-terminal-and-l3-purge) (test-r307-wpan-hardening)
+                  (test-r581-wpan-single-guard-pins))))
     (if (and s1 s2 s3 s4 s5 s6)
       (progn
         (print "[PASS] run_os_net_wpan_test: all 6 WPAN suites passed")
