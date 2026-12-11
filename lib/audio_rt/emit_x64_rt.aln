@@ -77,10 +77,11 @@
           (pack-bk-defs (cdr bs) (enc/ro-add rp (cat "Lbk_def_" (str (sc/bankspec-id bk))) 16
                                              (enc/ro-pack-f32s (sc/bankspec-defaults bk))))))))
 
-  ;; Pack all `.rodata` tables (standard x64 constants + `KConst` + `Lparam_meta` + `Lbank_l2p_*` + resets + defaults).
+  ;; Pack all `.rodata` tables (standard x64 constants + IR float literals + `KConst` + `Lparam_meta` + `Lbank_l2p_*` + resets + defaults).
   (def ro-pack-runtime-tables ((p sc/Program)) -> enc/RoPool
     (let* ((rp0 (enc/ro-pack-x64-consts (enc/ro-new)))
-           (rp1 (enc/ro-pack-const-inits p (sc/program-consts p) rp0))
+           (rp0b (enc/ro-pack-ir-lit-consts p rp0))
+           (rp1 (enc/ro-pack-const-inits p (sc/program-consts p) rp0b))
            (rp2 (enc/ro-pack-param-meta p rp1))
            (rp3 (enc/ro-pack-bank-l2p (sc/program-banks p) rp2))
            (rp4 (pack-resets p (sc/program-resets p) rp3))

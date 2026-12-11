@@ -29,6 +29,8 @@
 (import audio_rt.nodes_vad :as nvad)
 (import audio_rt.nodes_ns :as nns)
 (import audio_rt.nodes_rnn_vad :as nrnn)
+(import audio_rt.nodes_spatial :as nsp)
+(import audio_rt.nodes_studio :as nst)
 (import audio_rt.x64_enc :as enc)
 (import audio_rt.emit_x64 :as ex64)
 (import audio_rt.emit_a64 :as ea64)
@@ -354,6 +356,13 @@
       "ADSP_DECLARE_KERNEL(adsp_w7_vad_16k);\n"
       "ADSP_DECLARE_KERNEL(adsp_w8_ns_16k);\n"
       "ADSP_DECLARE_KERNEL(adsp_w9_aec_16k);\n"
+      "ADSP_DECLARE_KERNEL(adsp_w7_rnn_vad_16k);\n"
+      "ADSP_DECLARE_KERNEL(adsp_w10b_full_16k);\n"
+      "ADSP_DECLARE_KERNEL(adsp_binaural_hrtf_48k);\n"
+      "ADSP_DECLARE_KERNEL(adsp_pitch_shift_s_48k);\n"
+      "ADSP_DECLARE_KERNEL(adsp_multiband_comp3_48k);\n"
+      "ADSP_DECLARE_KERNEL(adsp_chorus_48k);\n"
+      "ADSP_DECLARE_KERNEL(adsp_flanger_48k);\n"
       "ADSP_DECLARE_KERNEL(adsp_x64_ops);\n"
       "ADSP_DECLARE_KERNEL(adsp_x64_bif);\n"
       "ADSP_DECLARE_KERNEL(adsp_w1_gain_mix);\n"
@@ -483,6 +492,39 @@
       "  const float *pa9[3]={a0,a1,a2}; float *qa9[2]={ao0,ao1};\n"
       "  if(adsp_w9_aec_16k_process(sv9, pa9, qa9, 128u) != 0) return 28;\n"
       "  dump_f32(\"W9_S\", ao1, 16);\n"
+      "  /* Phase 2 kernels: RNN-VAD, W10b full, Binaural HRTF, Pitch-Shift, Multiband-Comp3, Chorus, Flanger */\n"
+      "  { void *sr7 = mk_slab(adsp_w7_rnn_vad_16k_slab_align(), adsp_w7_rnn_vad_16k_slab_bytes());\n"
+      "    adsp_w7_rnn_vad_16k_init(sr7, 16000u); float r7o[160]; float *qr7[1]={r7o};\n"
+      "    if(adsp_w7_rnn_vad_16k_process(sr7, pv7, qr7, 160u) != 0) return 40;\n"
+      "    dump_f32(\"P2_RNNVAD\", r7o, 16); free(sr7); }\n"
+      "  { void *s10 = mk_slab(adsp_w10b_full_16k_slab_align(), adsp_w10b_full_16k_slab_bytes());\n"
+      "    adsp_w10b_full_16k_init(s10, 16000u); float f0[160], f1[160]; float *qf[2]={f0,f1};\n"
+      "    if(adsp_w10b_full_16k_process(s10, pv7, qf, 160u) != 0) return 41;\n"
+      "    dump_f32(\"P2_W10B_0\", f0, 16); dump_f32(\"P2_W10B_1\", f1, 16); free(s10); }\n"
+      "  { float b0[128], b1[128], bo0[128], bo1[128]; fill_sig(b0,128,2); fill_sig(b1,128,9);\n"
+      "    const float *pb1[1]={b0}; const float *pb2[2]={b0,b1}; float *qb2[2]={bo0,bo1};\n"
+      "    void *sh = mk_slab(adsp_binaural_hrtf_48k_slab_align(), adsp_binaural_hrtf_48k_slab_bytes());\n"
+      "    adsp_binaural_hrtf_48k_init(sh, 48000u);\n"
+      "    if(adsp_binaural_hrtf_48k_process(sh, pb1, qb2, 128u) != 0) return 42;\n"
+      "    dump_f32(\"P2_HRTF_L\", bo0, 16); dump_f32(\"P2_HRTF_R\", bo1, 16); free(sh);\n"
+      "    void *smb = mk_slab(adsp_multiband_comp3_48k_slab_align(), adsp_multiband_comp3_48k_slab_bytes());\n"
+      "    adsp_multiband_comp3_48k_init(smb, 48000u);\n"
+      "    if(adsp_multiband_comp3_48k_process(smb, pb2, qb2, 128u) != 0) return 43;\n"
+      "    dump_f32(\"P2_MB3_L\", bo0, 16); dump_f32(\"P2_MB3_R\", bo1, 16); free(smb);\n"
+      "    void *sch = mk_slab(adsp_chorus_48k_slab_align(), adsp_chorus_48k_slab_bytes());\n"
+      "    adsp_chorus_48k_init(sch, 48000u);\n"
+      "    if(adsp_chorus_48k_process(sch, pb2, qb2, 128u) != 0) return 44;\n"
+      "    dump_f32(\"P2_CH_L\", bo0, 16); dump_f32(\"P2_CH_R\", bo1, 16); free(sch);\n"
+      "    void *sfl = mk_slab(adsp_flanger_48k_slab_align(), adsp_flanger_48k_slab_bytes());\n"
+      "    adsp_flanger_48k_init(sfl, 48000u);\n"
+      "    if(adsp_flanger_48k_process(sfl, pb2, qb2, 128u) != 0) return 45;\n"
+      "    dump_f32(\"P2_FL_L\", bo0, 16); dump_f32(\"P2_FL_R\", bo1, 16); free(sfl); }\n"
+      "  { float pi0[256], pi1[256], po0[256], po1[256]; fill_sig(pi0,256,2); fill_sig(pi1,256,9);\n"
+      "    const float *pp2[2]={pi0,pi1}; float *qp2[2]={po0,po1};\n"
+      "    void *spv = mk_slab(adsp_pitch_shift_s_48k_slab_align(), adsp_pitch_shift_s_48k_slab_bytes());\n"
+      "    adsp_pitch_shift_s_48k_init(spv, 48000u);\n"
+      "    if(adsp_pitch_shift_s_48k_process(spv, pp2, qp2, 256u) != 0) return 46;\n"
+      "    dump_f32(\"P2_PV_L\", po0, 16); dump_f32(\"P2_PV_R\", po1, 16); free(spv); }\n"
       "  /* adsp_x64_ops under TRAP-ENABLED hostile MXCSR (0x8040: ALL 6 FP exceptions UNMASKED + FTZ|DAZ!) */\n"
       "  void *sops = mk_slab(adsp_x64_ops_slab_align(), adsp_x64_ops_slab_bytes());\n"
       "  adsp_x64_ops_init(sops, 48000u);\n"
@@ -545,9 +587,39 @@
                      (sc/program-io-in p) (sc/program-io-out p) (sc/program-ring p) (sc/program-event-stage p)
                      (sc/program-stats p) (sc/program-sched p) (sc/program-block-bufs p))))
 
+;; Build expected Phase 2 kernel reference lines from `audio_rt.sched` (`fused` profile).
+(def- build-phase2-expected ((p-r7 sc/Program) (p-10 sc/Program) (p-hr sc/Program) (p-pv sc/Program)
+                             (p-mb sc/Program) (p-ch sc/Program) (p-fl sc/Program)) -> (list str)
+  (let* ((v7i (gen-sig 160 3 0 nil))
+         (b0 (gen-sig 128 2 0 nil))
+         (b1 (gen-sig 128 9 0 nil))
+         (pi0 (gen-sig 256 2 0 nil))
+         (pi1 (gen-sig 256 9 0 nil))
+         (r-r7 (run-ref p-r7 16000 (list v7i) 160))
+         (r-10 (run-ref p-10 16000 (list v7i) 160))
+         (r-hr (run-ref p-hr 48000 (list b0) 128))
+         (r-mb (run-ref p-mb 48000 (list b0 b1) 128))
+         (r-ch (run-ref p-ch 48000 (list b0 b1) 128))
+         (r-fl (run-ref p-fl 48000 (list b0 b1) 128))
+         (r-pv (run-ref p-pv 48000 (list pi0 pi1) 256)))
+    (list (fmt-line "P2_RNNVAD" (take-n (nth 0 (cdr r-r7)) 16 nil))
+          (fmt-line "P2_W10B_0" (take-n (nth 0 (cdr r-10)) 16 nil))
+          (fmt-line "P2_W10B_1" (take-n (nth 1 (cdr r-10)) 16 nil))
+          (fmt-line "P2_HRTF_L" (take-n (nth 0 (cdr r-hr)) 16 nil))
+          (fmt-line "P2_HRTF_R" (take-n (nth 1 (cdr r-hr)) 16 nil))
+          (fmt-line "P2_MB3_L" (take-n (nth 0 (cdr r-mb)) 16 nil))
+          (fmt-line "P2_MB3_R" (take-n (nth 1 (cdr r-mb)) 16 nil))
+          (fmt-line "P2_CH_L" (take-n (nth 0 (cdr r-ch)) 16 nil))
+          (fmt-line "P2_CH_R" (take-n (nth 1 (cdr r-ch)) 16 nil))
+          (fmt-line "P2_FL_L" (take-n (nth 0 (cdr r-fl)) 16 nil))
+          (fmt-line "P2_FL_R" (take-n (nth 1 (cdr r-fl)) 16 nil))
+          (fmt-line "P2_PV_L" (take-n (nth 0 (cdr r-pv)) 16 nil))
+          (fmt-line "P2_PV_R" (take-n (nth 1 (cdr r-pv)) 16 nil)))))
+
 ;; Build all expected output lines from `audio_rt.sched` (`fused` profile).
 (def- build-expected-lines ((p-bq sc/Program) (p-sv sc/Program) (p-sy sc/Program) (p-fv sc/Program)
                             (p-cl sc/Program) (p-v7 sc/Program) (p-v8 sc/Program) (p-v9 sc/Program)
+                            (p2-lines (list str))
                             (p-ops sc/Program) (p-bif sc/Program) (p-gm sc/Program)) -> (list str)
   (let* ((i0 (gen-sig 64 0 0 nil))
          (i1 (gen-sig 64 7 0 nil))
@@ -575,32 +647,35 @@
          (r-ops (run-ref p-ops 48000 (list (take-n i0 1 nil)) 1))
          (r-bif (run-ref p-bif 48000 nil 1))
          (r-gm (run-ref p-gm 48000 (list i0 i1 i0 i1) 64)))
-    (list (fmt-line "W1_L" (nth 0 (cdr r-bq)))
-          (fmt-line "W1_R" (nth 1 (cdr r-bq)))
-          (fmt-line "W1_XF" (take-n (nth 0 (sc/schedout-outs r-bq-xf)) 16 nil))
-          (fmt-line "W2_0" (nth 0 (sc/schedout-outs r-sv-out)))
-          (fmt-line "W3_L" (nth 0 (cdr r-sy)))
-          (fmt-line "W3_R" (nth 1 (cdr r-sy)))
-          (fmt-line "W5_L" (nth 0 (cdr r-fv)))
-          (fmt-line "W6_L" (nth 0 (cdr r-cl)))
-          (fmt-line "W7_0" (take-n (nth 0 (cdr r-v7)) 16 nil))
-          (fmt-line "W8_0" (take-n (nth 0 (cdr r-v8)) 16 nil))
-          (fmt-line "W9_S" (take-n (nth 1 (cdr r-v9)) 16 nil))
-          (fmt-line "OPS_OUT" (list (car (nth 0 (cdr r-ops))) (car (nth 1 (cdr r-ops))) (car (nth 2 (cdr r-ops)))
-                                    (car (nth 3 (cdr r-ops))) (car (nth 4 (cdr r-ops))) (car (nth 5 (cdr r-ops)))
-                                    (car (nth 6 (cdr r-ops))) (car (nth 7 (cdr r-ops)))))
-          (fmt-line "OPS_BIF" (nth 0 (cdr r-bif)))
-          (fmt-line "OPS_BIF64" (nth 1 (cdr r-bif)))
-          (fmt-region-hex p-ops (car r-ops) "o32" 22)
-          (fmt-region-hex p-ops (car r-ops) "o64" 4)
-          (cat "REG_d "
-               (sub (fmt-region-hex p-ops (car r-ops) "d0" 1) 7 23) " "
-               (sub (fmt-region-hex p-ops (car r-ops) "d1" 1) 7 23) " "
-               (sub (fmt-region-hex p-ops (car r-ops) "d2" 1) 7 23) " "
-               (sub (fmt-region-hex p-ops (car r-ops) "d3" 1) 7 23) " "
-               (sub (fmt-region-hex p-ops (car r-ops) "b_snan" 1) 11 19) " "
-               (sub (fmt-region-hex p-ops (car r-ops) "b_nanop" 1) 12 20))
-          (fmt-line "GM_WRAP" (take-n (nth 0 (cdr r-gm)) 16 nil)))))
+    (append
+      (list (fmt-line "W1_L" (nth 0 (cdr r-bq)))
+            (fmt-line "W1_R" (nth 1 (cdr r-bq)))
+            (fmt-line "W1_XF" (take-n (nth 0 (sc/schedout-outs r-bq-xf)) 16 nil))
+            (fmt-line "W2_0" (nth 0 (sc/schedout-outs r-sv-out)))
+            (fmt-line "W3_L" (nth 0 (cdr r-sy)))
+            (fmt-line "W3_R" (nth 1 (cdr r-sy)))
+            (fmt-line "W5_L" (nth 0 (cdr r-fv)))
+            (fmt-line "W6_L" (nth 0 (cdr r-cl)))
+            (fmt-line "W7_0" (take-n (nth 0 (cdr r-v7)) 16 nil))
+            (fmt-line "W8_0" (take-n (nth 0 (cdr r-v8)) 16 nil))
+            (fmt-line "W9_S" (take-n (nth 1 (cdr r-v9)) 16 nil)))
+      (append
+        p2-lines
+        (list (fmt-line "OPS_OUT" (list (car (nth 0 (cdr r-ops))) (car (nth 1 (cdr r-ops))) (car (nth 2 (cdr r-ops)))
+                                        (car (nth 3 (cdr r-ops))) (car (nth 4 (cdr r-ops))) (car (nth 5 (cdr r-ops)))
+                                        (car (nth 6 (cdr r-ops))) (car (nth 7 (cdr r-ops)))))
+              (fmt-line "OPS_BIF" (nth 0 (cdr r-bif)))
+              (fmt-line "OPS_BIF64" (nth 1 (cdr r-bif)))
+              (fmt-region-hex p-ops (car r-ops) "o32" 22)
+              (fmt-region-hex p-ops (car r-ops) "o64" 4)
+              (cat "REG_d "
+                   (sub (fmt-region-hex p-ops (car r-ops) "d0" 1) 7 23) " "
+                   (sub (fmt-region-hex p-ops (car r-ops) "d1" 1) 7 23) " "
+                   (sub (fmt-region-hex p-ops (car r-ops) "d2" 1) 7 23) " "
+                   (sub (fmt-region-hex p-ops (car r-ops) "d3" 1) 7 23) " "
+                   (sub (fmt-region-hex p-ops (car r-ops) "b_snan" 1) 11 19) " "
+                   (sub (fmt-region-hex p-ops (car r-ops) "b_nanop" 1) 12 20))
+              (fmt-line "GM_WRAP" (take-n (nth 0 (cdr r-gm)) 16 nil)))))))
 
 ;; Build a list of `n` `1.0` floats.
 (def- make-ones ((n i64) (acc (list f64))) -> (list f64)
@@ -735,19 +810,15 @@
                                (cat "-I" root "/ext/audio_rt") cp "-o" op) "")))
     (if (fx= (at r 0) 0) op (progn (print (cat "RNN_C11_FAIL " tag ": " (at r 2))) nil))))
 
-;; Emit direct x86-64 `.o` + C11 fused reference `.o` pairs for W7 RNN-VAD 16k, W10b full-voice 16k, and features-trace.
-(def- build-rnn-c11-objs ((dir str) (cc str) (root str)) -> (? (list str)) (!io !fs !exec)
-  (let* ((p-rv7 (nrnn/w7-rnn-vad-program 16000 t))
-         (p-w10 (nrnn/w10b-full-program 16000 t))
-         (p-tr (nrnn/features-trace-program t))
-         (o-rv7 (write-x64-obj p-rv7 dir))
-         (o-w10 (write-x64-obj p-w10 dir))
+;; Emit direct x86-64 `.o` for `features-trace` + C11 fused reference `.o`s for W7 RNN-VAD 16k, W10b full-voice 16k, and features-trace.
+(def- build-rnn-c11-objs ((p-rv7 sc/Program) (p-w10 sc/Program) (dir str) (cc str) (root str)) -> (? (list str)) (!io !fs !exec)
+  (let* ((p-tr (nrnn/features-trace-program t))
          (o-tr (write-x64-obj p-tr dir))
          (c-rv7 (emit-rnn-c11-obj p-rv7 "adsp_c11_w7_rnn_vad_16k" "c_rv7" dir cc root))
          (c-w10 (emit-rnn-c11-obj p-w10 "adsp_c11_w10b_full_16k" "c_w10" dir cc root))
          (c-tr (emit-rnn-c11-obj p-tr "adsp_c11_rv_trace_f" "c_tr" dir cc root)))
     (if (or (null c-rv7) (null c-w10) (null c-tr)) nil
-      (list o-rv7 o-w10 o-tr c-rv7 c-w10 c-tr))))
+      (list o-tr c-rv7 c-w10 c-tr))))
 
 ;; Run full live x86-64 oracle suite inside an isolated temp directory.
 (def- run-oracle ((dir str)) -> i64 (!io !fs !exec)
@@ -765,6 +836,13 @@
               (p-v7 (nvad/w7-vad-program 16000 1 t))
               (p-v8 (nns/w8-ns-program 16000 1 t))
               (p-v9 (kw5/w9-aec 16000 t))
+              (p-r7 (nrnn/w7-rnn-vad-program 16000 t))
+              (p-10 (nrnn/w10b-full-program 16000 t))
+              (p-hr (nsp/binaural-hrtf-program 48000 24 1 t))
+              (p-pv (nsp/pitch-shift-program 48000 2 t))
+              (p-mb (nst/multiband-comp3-program 48000 t))
+              (p-ch (nst/chorus-program 48000 t))
+              (p-fl (nst/flanger-program 48000 t))
               (p-ops (x64-ops-program))
               (p-bif (x64-bif-program))
               (p-gm (kw1/w1-gain-mix t))
@@ -776,11 +854,15 @@
               (o-v7 (write-x64-obj p-v7 dir))
               (o-v8 (write-x64-obj p-v8 dir))
               (o-v9 (write-x64-obj p-v9 dir))
+              (o-p2 (list (write-x64-obj p-r7 dir) (write-x64-obj p-10 dir)
+                          (write-x64-obj p-hr dir) (write-x64-obj p-pv dir)
+                          (write-x64-obj p-mb dir) (write-x64-obj p-ch dir)
+                          (write-x64-obj p-fl dir)))
               (o-ops (write-x64-obj p-ops dir))
               (o-bif (write-x64-obj p-bif dir))
               (o-wrap (build-and-audit-fallback p-gm dir cc root))
               (o-race (build-disp-race-objs p-gm dir cc root))
-              (o-rnn (build-rnn-c11-objs dir cc root)))
+              (o-rnn (build-rnn-c11-objs p-r7 p-10 dir cc root)))
          (cond
            ((or (null o-wrap) (null o-race) (null o-rnn)) 2)
            ((not (check-emit-a64-parity (list p-bq p-sv p-sy p-cl p-ops p-bif))) 8)
@@ -799,14 +881,15 @@
                                                      (cat "-I" root "/ext/audio_rt")
                                                      drv-c o-bq o-sv o-sy o-fv o-cl o-v7 o-v8 o-v9 o-ops o-bif
                                                      o-wrap (cat dir "/gm_c11.o") cbq-o)
-                                               (append o-race (append o-rnn (list "-lpthread" "-lm" "-o" drv-bin)))) "")))
+                                               (append o-p2 (append o-race (append o-rnn (list "-lpthread" "-lm" "-o" drv-bin))))) "")))
               (cond
                 ((not (fx= (at r-cbq 0) 0)) (progn (print (at r-cbq 2)) 3))
                 ((not (fx= (at r-lnk 0) 0)) (progn (print (cat "LINK_FAIL: " (at r-lnk 2))) 4))
                 ((not (check-readelf drv-bin)) (progn (print "READELF_FAIL") 5))
                 (t
                  (let* ((run (sh/exec-cmd (list drv-bin) ""))
-                        (want (build-expected-lines p-bq p-sv p-sy p-fv p-cl p-v7 p-v8 p-v9 p-ops p-bif p-gm))
+                        (p2-lines (build-phase2-expected p-r7 p-10 p-hr p-pv p-mb p-ch p-fl))
+                        (want (build-expected-lines p-bq p-sv p-sy p-fv p-cl p-v7 p-v8 p-v9 p2-lines p-ops p-bif p-gm))
                         (got (s/split-lines (s/trim (at run 1)))))
                    (if (not (equal (at run 2) "")) (print (at run 2)) nil)
                    (cond

@@ -55,7 +55,7 @@
   (def- emit-start-xf ((b enc/X64Buf) (p sc/Program) (bk sc/BankSpec) (src-off i64)
                        (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
                        (out-slot-map (map i64 i64)) (delay-idx-map (map str i64))
-                       (lp ex/LocPool)) -> (pair enc/X64Buf ex/LocPool)
+                       (lp ex/LocPool) (pin-p bool)) -> (pair enc/X64Buf ex/LocPool)
     (let* ((k (sc/program-kernel p))
            (sz (sc/bankspec-size bk))
            (toff (slab-off p (sc/bankspec-target bk)))
@@ -81,8 +81,9 @@
                         ;; `r15d = (hp + h) & mask` (zero-extended in 64-bit `r15`!)
                         (bi (enc/x-mov-rm bh 0 (enc/R15) (enc/RSP) (fx+ tmp-off 60)))
                         (bj (enc/x-alu-ri (enc/x-alu-rr bi 0 0 (enc/R15) (enc/RAX)) 4 0 (enc/R15) mask))
-                        (ctx (ex/make-stepctx p eval-base loc-base out-base nil hoff hw (enc/R15) -1
-                                              (xf-remap bk) out-slot-map nil delay-idx-map))
+                        (ctx (ex/stepctx-with-pin
+                               (ex/make-stepctx p eval-base loc-base out-base nil hoff hw (enc/R15) -1
+                                                (xf-remap bk) out-slot-map nil delay-idx-map) pin-p))
                         (rb (ex/emit-step-body bj ctx lp (map) (ir/step-body st)))
                         (bk1 (enc/x-alu-ri (enc/x-mov-rm (car rb) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 64)) 0 0 (enc/RAX) 1))
                         (bk2 (enc/x-jmp (enc/x-mov-mr bk1 0 (enc/RSP) (fx+ tmp-off 64) (enc/RAX)) lt))
@@ -97,7 +98,7 @@
   (def- emit-bank-grp-cases ((b enc/X64Buf) (p sc/Program) (bs (list sc/BankSpec))
                              (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
                              (out-slot-map (map i64 i64)) (delay-idx-map (map str i64))
-                             (lp ex/LocPool) (l-done i64)) -> (pair enc/X64Buf ex/LocPool)
+                             (lp ex/LocPool) (l-done i64) (pin-p bool)) -> (pair enc/X64Buf ex/LocPool)
     (if (null bs) (cons b lp)
       (let* ((bk (car bs))
              (id (sc/bankspec-id bk))
@@ -157,7 +158,7 @@
                           (bb (enc/x-jcc (enc/x-test-rr (enc/x-mov-rm ba 0 (enc/RAX) (enc/RBX) (fx+ boff 4)) 0 (enc/RAX) (enc/RAX))
                                          (enc/CC-NE) l-pnd))
                           (sr (emit-start-xf bb p bk soff eval-base loc-base out-base tmp-off
-                                             out-slot-map delay-idx-map lp))
+                                             out-slot-map delay-idx-map lp pin-p))
                           (bc (enc/buf-def-lbl (enc/x-jmp (car sr) l-done) l-pnd))
                           (bd (copy-slab-const bc soff poff (fx* sz 4)))
                           (be (enc/x-mov-mr (enc/x-mov-ri32 bd 0 (enc/RAX) 1) 0 (enc/RBX) (fx+ boff 12) (enc/RAX))))
@@ -167,16 +168,16 @@
              (b34 (enc/x-jmp (rt/emit-bump-stat b33 p (enc/RBX) 3 (enc/RCX)) l-done))
              (b35 (enc/buf-def-lbl b34 l-next)))
         (emit-bank-grp-cases b35 p (cdr bs) eval-base loc-base out-base tmp-off
-                             out-slot-map delay-idx-map (cdr cp) l-done))))
+                             out-slot-map delay-idx-map (cdr cp) l-done pin-p))))
 
   ;; Emit inline bank-group application (`eax=bid, ecx=head_idx, edx=n_mem, rbx=slab`).
   (def emit-apply-bank-group-inline ((b enc/X64Buf) (p sc/Program)
                                      (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
                                      (out-slot-map (map i64 i64)) (delay-idx-map (map str i64))
-                                     (lp ex/LocPool)) -> (pair enc/X64Buf ex/LocPool)
+                                     (lp ex/LocPool) (pin-p bool)) -> (pair enc/X64Buf ex/LocPool)
     (let* ((ld-p (enc/buf-new-lbl b)) (l-done (car ld-p)) (b1 (cdr ld-p))
            (r (emit-bank-grp-cases b1 p (sc/program-banks p) eval-base loc-base out-base tmp-off
-                                   out-slot-map delay-idx-map lp l-done)))
+                                   out-slot-map delay-idx-map lp l-done pin-p)))
       (cons (enc/buf-def-lbl (car r) l-done) (cdr r))))
 
   ;; Clamp `seg_len` (`eax`) against every active crossfade's remaining frames (`fade_len - prog`).
@@ -226,12 +227,13 @@
   (def emit-xf-frame-tail ((b enc/X64Buf) (p sc/Program) (bk sc/BankSpec) (st ir/Step) (ws (list sc/Wire))
                            (a-slot i64) (b-slot i64) (eval-base i64) (loc-base i64) (out-base i64)
                            (out-slot-map (map i64 i64)) (delay-idx-map (map str i64))
-                           (lp ex/LocPool)) -> (pair enc/X64Buf ex/LocPool)
+                           (lp ex/LocPool) (pin-p bool)) -> (pair enc/X64Buf ex/LocPool)
     (let* ((boff (bank-rt-off p bk))
            (fl (sc/bankspec-fade-len bk))
            (hw (sc/bankspec-warm-hist bk))
            (nout (ir/step-outs st))
-           (ctx-in (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 a-slot (map) out-slot-map nil delay-idx-map))
+           (ctx-in (ex/stepctx-with-pin
+                     (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 a-slot (map) out-slot-map nil delay-idx-map) pin-p))
            ;; 1. Record inputs into `hist_state` if `hw > 0`
            (b1 (if (fx<= hw 0) b
                  (let* ((hoff (slab-off p (sc/bank-xf-hist-region bk)))
@@ -244,7 +246,8 @@
            (lsk-p (enc/buf-new-lbl b1)) (l-sk (car lsk-p)) (b2 (cdr lsk-p))
            (b3 (enc/x-jcc (enc/x-test-rr (enc/x-mov-rm b2 0 (enc/RAX) (enc/RBX) (fx+ boff 4)) 0 (enc/RAX) (enc/RAX))
                           (enc/CC-E) l-sk))
-           (ctx-b (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 b-slot (xf-remap bk) out-slot-map nil delay-idx-map))
+           (ctx-b (ex/stepctx-with-pin
+                    (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 b-slot (xf-remap bk) out-slot-map nil delay-idx-map) pin-p))
            (rb (ex/emit-step-body b3 ctx-b lp (map) (ir/step-body st)))
            ;; `ecx = prog + 1`, check `prog + 1 >= fl`
            (b4 (enc/x-alu-ri (enc/x-mov-rm (car rb) 0 (enc/RCX) (enc/RBX) (fx+ boff 8)) 0 0 (enc/RCX) 1))
@@ -266,13 +269,13 @@
   (def emit-phase2-xf ((b enc/X64Buf) (p sc/Program) (bs (list sc/BankSpec))
                        (eval-base i64) (loc-base i64) (out-base i64) (tmp-off i64)
                        (out-slot-map (map i64 i64)) (delay-idx-map (map str i64))
-                       (lp ex/LocPool)) -> (pair enc/X64Buf ex/LocPool)
+                       (lp ex/LocPool) (pin-p bool)) -> (pair enc/X64Buf ex/LocPool)
     (if (null bs)
       (cons b lp)
       (let* ((bk (car bs))
              (fl (sc/bankspec-fade-len bk)))
         (if (fx<= fl 0)
-          (emit-phase2-xf b p (cdr bs) eval-base loc-base out-base tmp-off out-slot-map delay-idx-map lp)
+          (emit-phase2-xf b p (cdr bs) eval-base loc-base out-base tmp-off out-slot-map delay-idx-map lp pin-p)
           (let* ((sz (sc/bankspec-size bk))
                  (aoff (slab-off p (sc/bankspec-active bk)))
                  (toff (slab-off p (sc/bankspec-target bk)))
@@ -307,6 +310,6 @@
                  (b10 (enc/x-jcc (enc/x-test-rr (enc/x-mov-rm b9 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 68)) 0 (enc/RAX) (enc/RAX))
                                  (enc/CC-E) l-sk))
                  (sr (emit-start-xf b10 p bk poff eval-base loc-base out-base tmp-off
-                                    out-slot-map delay-idx-map lp)))
+                                    out-slot-map delay-idx-map lp pin-p)))
             (emit-phase2-xf (enc/buf-def-lbl (car sr) l-sk) p (cdr bs) eval-base loc-base out-base tmp-off
-                            out-slot-map delay-idx-map (cdr sr))))))))
+                            out-slot-map delay-idx-map (cdr sr) pin-p)))))))

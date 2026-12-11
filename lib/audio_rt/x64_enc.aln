@@ -26,18 +26,21 @@
     x-vmov-rr x-vmov-rm x-vmov-mr x-vmov-rsib x-vmov-sibr x-vmov-rip
     x-vmovss-rr x-vmovsd-rr
     x-vmovd-xr x-vmovd-rx x-vmovq-xr x-vmovq-rx
-    x-vfp-rr x-vfp-rip x-vsqrt-rr x-vfma-rr x-vcmp-rr x-vcmp-rip x-vucomi-rr x-vucomi-rip
-    x-vblendv-rr x-vblendv-rip x-vpblendvb-rr
-    x-vint-rr x-vint-rip x-vpsrad-ri x-vpmaddwd-rip
+    x-vfp-rr x-vfp-rm x-vfp-rip x-vsqrt-rr x-vfma-rr x-vfma-rm x-vfma-rip
+    x-vcmp-rr x-vcmp-rm x-vcmp-rip x-vucomi-rr x-vucomi-rm x-vucomi-rip
+    x-vblendv-rr x-vblendv-rm x-vblendv-rip x-vpblendvb-rr
+    x-vint-rr x-vint-rm x-vint-rip x-vpsrad-ri x-vpmaddwd-rip
     x-vcvtss2sd x-vcvtsd2ss x-vcvttss2si x-vcvttsd2si x-vcvtsi2ss x-vcvtsi2sd
-    x-vbroadcastss x-vmovddup x-vpbroadcastd x-vpbroadcastq x-vpbroadcastw
-    x-vpermilps x-vshufps x-vshufpd x-vpshufd x-vunpcklpd x-vunpckhpd
+    x-vbroadcastss x-vbroadcastss-rm x-vbroadcastss-rip
+    x-vmovddup x-vpbroadcastd x-vpbroadcastq x-vpbroadcastw
+    x-vpermilps x-vpermilps-rm x-vshufps x-vshufpd x-vpshufd x-vunpcklpd x-vunpckhpd
     x-vinsertps x-vpextrd x-vpextrq x-vpextrw x-vpinsrd x-vpinsrq x-vpinsrw
     ;; Baseline SSE2-only encoders (for section 2.1 fallback dispatcher/wrapper ONLY)
     x-sse-stmxcsr-m x-sse-ldmxcsr-m x-sse-ldmxcsr-rip
     x-cpuid x-xgetbv x-mov-r32-rip x-mov-rip-r32 x-call-sym x-jmp-sym
     ;; Constant pool (`.rodata`) builder
     RoPool ro-new ro-add ro-bytes ro-align ro-syms
+    f32-const-sym f64-const-sym ro-pack-ir-lit-consts
     ro-pack-x64-consts ro-pack-const-inits ro-pack-param-meta ro-pack-bank-l2p
     ro-pack-u32s ro-pack-f32s ro-pack-vals u64-halves)
 
@@ -493,7 +496,11 @@
   (def x-vfp-rr ((b X64Buf) (pp i64) (opc i64) (dst i64) (s1 i64) (s2 i64)) -> X64Buf
     (modrm-rr (b1 (emit-vex b 1 0 pp dst s1 0 s2) opc) dst s2))
 
-  ;; Emit 3-operand VEX FP binary op with `[rip + sym]` (`R_X86_64_PC32`, addend `-4`; `0x54=vandp*, 0x57=vxorp*`).
+  ;; Emit 3-operand VEX FP binary op with `[base + disp]` memory operand (`rm`).
+  (def x-vfp-rm ((b X64Buf) (pp i64) (opc i64) (dst i64) (s1 i64) (base i64) (disp i64)) -> X64Buf
+    (modrm-disp (b1 (emit-vex b 1 0 pp dst s1 0 base) opc) dst base disp))
+
+  ;; Emit 3-operand VEX FP binary op with `[rip + sym]` (`R_X86_64_PC32`, addend `-4`).
   (def x-vfp-rip ((b X64Buf) (pp i64) (opc i64) (dst i64) (s1 i64) (sym str)) -> X64Buf
     (let* ((pr (modrm-rip (b1 (emit-vex b 1 0 pp dst s1 0 0) opc) dst))
            (doff (car pr))
@@ -509,9 +516,24 @@
   (def x-vfma-rr ((b X64Buf) (opc i64) (dst i64) (s1 i64) (s2 i64)) -> X64Buf
     (modrm-rr (b1 (emit-vex b 2 0 1 dst s1 0 s2) opc) dst s2))
 
+  ;; Emit FMA3 `vfmadd{132,213,231}{ps,ss} dst, s1, [base + disp]`.
+  (def x-vfma-rm ((b X64Buf) (opc i64) (dst i64) (s1 i64) (base i64) (disp i64)) -> X64Buf
+    (modrm-disp (b1 (emit-vex b 2 0 1 dst s1 0 base) opc) dst base disp))
+
+  ;; Emit FMA3 `vfmadd{132,213,231}{ps,ss} dst, s1, [rip + sym]` (`R_X86_64_PC32`, addend `-4`).
+  (def x-vfma-rip ((b X64Buf) (opc i64) (dst i64) (s1 i64) (sym str)) -> X64Buf
+    (let* ((pr (modrm-rip (b1 (emit-vex b 2 0 1 dst s1 0 0) opc) dst))
+           (doff (car pr))
+           (b1a (cdr pr)))
+      (add-rel b1a doff sym (oe/R-X86-64-PC32) (fx- doff (X64Buf-off b1a)))))
+
   ;; Emit `vcmp{ps,pd,ss,sd} dst, s1, s2, pred` (`pp`: `0=ps, 1=pd, 2=ss, 3=sd`).
   (def x-vcmp-rr ((b X64Buf) (pp i64) (dst i64) (s1 i64) (s2 i64) (pred i64)) -> X64Buf
     (b1 (modrm-rr (b1 (emit-vex b 1 0 pp dst s1 0 s2) 194) dst s2) (fxand pred 31)))
+
+  ;; Emit `vcmp{ps,pd,ss,sd} dst, s1, [base + disp], pred`.
+  (def x-vcmp-rm ((b X64Buf) (pp i64) (dst i64) (s1 i64) (base i64) (disp i64) (pred i64)) -> X64Buf
+    (b1 (modrm-disp (b1 (emit-vex b 1 0 pp dst s1 0 base) 194) dst base disp) (fxand pred 31)))
 
   ;; Emit `vcmp{ps,pd,ss,sd} dst, s1, [rip + sym], pred` (`R_X86_64_PC32`, exact addend `-5`!).
   (def x-vcmp-rip ((b X64Buf) (pp i64) (dst i64) (s1 i64) (sym str) (pred i64)) -> X64Buf
@@ -524,6 +546,10 @@
   (def x-vucomi-rr ((b X64Buf) (pp i64) (a i64) (r i64)) -> X64Buf
     (modrm-rr (b1 (emit-vex b 1 0 pp a 0 0 r) 46) a r))
 
+  ;; Emit `vucomiss`/`vucomisd a, [base + disp]`.
+  (def x-vucomi-rm ((b X64Buf) (pp i64) (a i64) (base i64) (disp i64)) -> X64Buf
+    (modrm-disp (b1 (emit-vex b 1 0 pp a 0 0 base) 46) a base disp))
+
   ;; Emit `vucomiss`/`vucomisd a, [rip + sym]` (`R_X86_64_PC32`, addend `-4`).
   (def x-vucomi-rip ((b X64Buf) (pp i64) (a i64) (sym str)) -> X64Buf
     (let* ((pr (modrm-rip (b1 (emit-vex b 1 0 pp a 0 0 0) 46) a))
@@ -534,6 +560,10 @@
   ;; Emit `vblendvps` (`is-pd=nil`, `0x4A`) or `vblendvpd` (`is-pd=t`, `0x4B`): `dst = mask.msb ? s2 : s1`.
   (def x-vblendv-rr ((b X64Buf) (is-pd bool) (dst i64) (s1 i64) (s2 i64) (msk i64)) -> X64Buf
     (b1 (modrm-rr (b1 (emit-vex b 3 0 1 dst s1 0 s2) (if is-pd 75 74)) dst s2) (fxshl (fxand msk 15) 4)))
+
+  ;; Emit `vblendvps`/`vblendvpd dst, s1, [base + disp], msk`.
+  (def x-vblendv-rm ((b X64Buf) (is-pd bool) (dst i64) (s1 i64) (base i64) (disp i64) (msk i64)) -> X64Buf
+    (b1 (modrm-disp (b1 (emit-vex b 3 0 1 dst s1 0 base) (if is-pd 75 74)) dst base disp) (fxshl (fxand msk 15) 4)))
 
   ;; Emit `vblendvps`/`vblendvpd dst, s1, [rip + sym], msk` (`R_X86_64_PC32`, exact addend `-5`!).
   (def x-vblendv-rip ((b X64Buf) (is-pd bool) (dst i64) (s1 i64) (sym str) (msk i64)) -> X64Buf
@@ -551,6 +581,10 @@
   ;; 0xFE=vpaddd, 0xFA=vpsubd, 0x76=vpcmpeqd, 0x66=vpcmpgtd`; `mp=2`: `0x40=vpmulld, 0x29=vpcmpeqq`).
   (def x-vint-rr ((b X64Buf) (mp i64) (opc i64) (dst i64) (s1 i64) (s2 i64)) -> X64Buf
     (modrm-rr (b1 (emit-vex b mp 0 1 dst s1 0 s2) opc) dst s2))
+
+  ;; Emit VEX 128-bit packed integer op with `[base + disp]` memory operand.
+  (def x-vint-rm ((b X64Buf) (mp i64) (opc i64) (dst i64) (s1 i64) (base i64) (disp i64)) -> X64Buf
+    (modrm-disp (b1 (emit-vex b mp 0 1 dst s1 0 base) opc) dst base disp))
 
   ;; Emit VEX 128-bit packed integer op with `[rip + sym]` (`R_X86_64_PC32`, addend `-4`).
   (def x-vint-rip ((b X64Buf) (mp i64) (opc i64) (dst i64) (s1 i64) (sym str)) -> X64Buf
@@ -595,6 +629,17 @@
   (def x-vbroadcastss ((b X64Buf) (dst i64) (src i64)) -> X64Buf
     (modrm-rr (b1 (emit-vex b 2 0 1 dst 0 0 src) 24) dst src))
 
+  ;; Emit `vbroadcastss dst, dword [base + disp]` (`VEX.128.66.0F38.W0 18`).
+  (def x-vbroadcastss-rm ((b X64Buf) (dst i64) (base i64) (disp i64)) -> X64Buf
+    (modrm-disp (b1 (emit-vex b 2 0 1 dst 0 0 base) 24) dst base disp))
+
+  ;; Emit `vbroadcastss dst, dword [rip + sym]` (`R_X86_64_PC32`, addend `-4`).
+  (def x-vbroadcastss-rip ((b X64Buf) (dst i64) (sym str)) -> X64Buf
+    (let* ((pr (modrm-rip (b1 (emit-vex b 2 0 1 dst 0 0 0) 24) dst))
+           (doff (car pr))
+           (b1a (cdr pr)))
+      (add-rel b1a doff sym (oe/R-X86-64-PC32) (fx- doff (X64Buf-off b1a)))))
+
   ;; Emit `vmovddup dst, src` (`VEX.128.F2.0F.WIG 12`).
   (def x-vmovddup ((b X64Buf) (dst i64) (src i64)) -> X64Buf
     (modrm-rr (b1 (emit-vex b 1 0 3 dst 0 0 src) 18) dst src))
@@ -614,6 +659,10 @@
   ;; Emit `vpermilps dst, src, imm8` (`VEX.128.66.0F3A.W0 04`).
   (def x-vpermilps ((b X64Buf) (dst i64) (src i64) (imm i64)) -> X64Buf
     (b1 (modrm-rr (b1 (emit-vex b 3 0 1 dst 0 0 src) 4) dst src) (fxand imm 255)))
+
+  ;; Emit `vpermilps dst, xmmword [base + disp], imm8` (`VEX.128.66.0F3A.W0 04`).
+  (def x-vpermilps-rm ((b X64Buf) (dst i64) (base i64) (disp i64) (imm i64)) -> X64Buf
+    (b1 (modrm-disp (b1 (emit-vex b 3 0 1 dst 0 0 base) 4) dst base disp) (fxand imm 255)))
 
   ;; Emit `vshufps dst, s1, s2, imm8` (`VEX.128.0F.WIG C6`).
   (def x-vshufps ((b X64Buf) (dst i64) (s1 i64) (s2 i64) (imm i64)) -> X64Buf
@@ -786,6 +835,22 @@
   (def- pack-u64x2 ((lo i64) (hi i64)) -> str
     (strbuf-to-str (push-u32! (push-u32! (push-u32! (push-u32! (strbuf-new 16) lo) hi) lo) hi)))
 
+  ;; Format unsigned 32-bit int `u` as 8-char lowercase hex.
+  (def- hex32-lc ((u i64)) -> str
+    (let* ((hx "0123456789abcdef")
+           (dig (lambda ((sh i64)) -> str
+                  (let ((d (fxand (fxshr u sh) 15)))
+                    (sub hx d (fx+ d 1))))))
+      (cat (dig 28) (dig 24) (dig 20) (dig 16) (dig 12) (dig 8) (dig 4) (dig 0))))
+
+  ;; Canonical certified `.rodata` symbol name for non-zero 32-bit float constant `bits`.
+  (def f32-const-sym ((bits i64)) -> str (cat "Lx64_c32_" (hex32-lc (fxand bits 4294967295))))
+
+  ;; Canonical certified `.rodata` symbol name for non-zero 64-bit float constant `v`.
+  (def f64-const-sym ((v f64)) -> str
+    (let ((pr (u64-halves (fe/f64-bits-u v))))
+      (cat "Lx64_c64_" (cat (hex32-lc (cdr pr)) (hex32-lc (car pr))))))
+
   ;; Pack standard certified x86-64 `.rodata` scalar/vector constants used by direct AVX2/FMA codegen & auditor.
   (def ro-pack-x64-consts ((rp RoPool)) -> RoPool
     (let* ((r0 (ro-add rp "Lx64_mxcsr_1f80" 16 (strbuf-to-str (push-u32! (strbuf-new 4) 8064))))
@@ -794,7 +859,8 @@
            (r3 (ro-add r2 "Lx64_qnan_f32" 16 (pack-u32x4 2143289344)))     ;; 0x7FC00000 x4
            (r4 (ro-add r3 "Lx64_sub_bias" 16 (pack-u32x4 2373976064)))     ;; 0x8D800000 x4
            (r5 (ro-add r4 "Lx64_span_f32" 16 (pack-u32x4 4060086272)))     ;; 0xF2000000 x4
-           (r6 (ro-add r5 "Lx64_flush_f32" 16 (pack-u32x4 226492416)))     ;; 0x0D800000 x4
+           (r5b (ro-add r5 "Lx64_span_m1_f32" 16 (pack-u32x4 4060086271))) ;; 0xF1FFFFFF x4
+           (r6 (ro-add r5b "Lx64_flush_f32" 16 (pack-u32x4 226492416)))    ;; 0x0D800000 x4
            (r7 (ro-add r6 "Lx64_exp_f32" 16 (pack-u32x4 2139095040)))      ;; 0x7F800000 x4
            (r8 (ro-add r7 "Lx64_abs_f64" 16 (pack-u64x2 4294967295 2147483647))) ;; 0x7FFFFFFFFFFFFFFF x2
            (r9 (ro-add r8 "Lx64_neg_f64" 16 (pack-u64x2 0 2147483648)))    ;; 0x8000000000000000 x2
@@ -807,6 +873,107 @@
            (r16 (ro-add r15 "Lx64_f64_2p31" 16 (pack-u64x2 0 1105199104))) ;; 0x41E0000000000000
            (r17 (ro-add r16 "Lx64_f64_m2p31" 16 (pack-u64x2 0 3252682752)))) ;; 0xC1E0000000000000
       r17))
+
+  ;; Collect unique non-zero `XF32` and `XF64` literals from `Expr` into `(seen32 . (list32 . (seen64 . list64)))`.
+  (def- collect-lit-expr ((e ir/Expr) (s32 (map i64 i64)) (l32 (list i64))
+                           (s64 (map str i64)) (l64 (list (pair str (pair i64 i64)))))
+      -> (pair (map i64 i64) (pair (list i64) (pair (map str i64) (list (pair str (pair i64 i64))))))
+    (match e
+      ((ir/XF32 bits)
+       (let ((u (fxand bits 4294967295)))
+         (if (or (fx= u 0) (not (null (map-get s32 u))))
+           (cons s32 (cons l32 (cons s64 l64)))
+           (cons (map-put s32 u 1) (cons (cons u l32) (cons s64 l64))))))
+      ((ir/XF64 v)
+       (let* ((pr (u64-halves (fe/f64-bits-u v)))
+              (lo (car pr)) (hi (cdr pr)))
+         (if (and (fx= lo 0) (fx= hi 0))
+           (cons s32 (cons l32 (cons s64 l64)))
+           (let ((sym (cat "Lx64_c64_" (cat (hex32-lc hi) (hex32-lc lo)))))
+             (if (not (null (map-get s64 sym)))
+               (cons s32 (cons l32 (cons s64 l64)))
+               (cons s32 (cons l32 (cons (map-put s64 sym 1) (cons (cons sym pr) l64)))))))))
+      ((ir/XFBin _ _ a b)
+       (let ((r1 (collect-lit-expr a s32 l32 s64 l64)))
+         (collect-lit-expr b (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
+      ((ir/XFUn _ _ a) (collect-lit-expr a s32 l32 s64 l64))
+      ((ir/XFma _ a b c)
+       (let* ((r1 (collect-lit-expr a s32 l32 s64 l64))
+              (r2 (collect-lit-expr b (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
+         (collect-lit-expr c (car r2) (car (cdr r2)) (car (cdr (cdr r2))) (cdr (cdr (cdr r2))))))
+      ((ir/XFCmp _ _ a b)
+       (let ((r1 (collect-lit-expr a s32 l32 s64 l64)))
+         (collect-lit-expr b (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
+      ((ir/XIBin _ _ a b)
+       (let ((r1 (collect-lit-expr a s32 l32 s64 l64)))
+         (collect-lit-expr b (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
+      ((ir/XIUn _ _ a) (collect-lit-expr a s32 l32 s64 l64))
+      ((ir/XICmp _ _ a b)
+       (let ((r1 (collect-lit-expr a s32 l32 s64 l64)))
+         (collect-lit-expr b (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
+      ((ir/XSelect _ m a b)
+       (let* ((r1 (collect-lit-expr m s32 l32 s64 l64))
+              (r2 (collect-lit-expr a (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
+         (collect-lit-expr b (car r2) (car (cdr r2)) (car (cdr (cdr r2))) (cdr (cdr (cdr r2))))))
+      ((ir/XGuard _ a r)
+       (let ((r1 (collect-lit-expr a s32 l32 s64 l64)))
+         (collect-lit-expr r (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
+      ((ir/XCvt _ _ _ a) (collect-lit-expr a s32 l32 s64 l64))
+      ((ir/XSplat _ a) (collect-lit-expr a s32 l32 s64 l64))
+      ((ir/XExtract _ _ a) (collect-lit-expr a s32 l32 s64 l64))
+      ((ir/XInsert _ _ a v)
+       (let ((r1 (collect-lit-expr a s32 l32 s64 l64)))
+         (collect-lit-expr v (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1))))))
+      ((ir/XHadd _ a) (collect-lit-expr a s32 l32 s64 l64))
+      ((ir/XDelayRead _ d) (collect-lit-expr d s32 l32 s64 l64))
+      (_ (cons s32 (cons l32 (cons s64 l64))))))
+
+  ;; Collect unique non-zero float literals across statement list `ss`.
+  (def- collect-lit-stmts ((ss (list ir/Stmt)) (s32 (map i64 i64)) (l32 (list i64))
+                            (s64 (map str i64)) (l64 (list (pair str (pair i64 i64)))))
+      -> (pair (map i64 i64) (pair (list i64) (pair (map str i64) (list (pair str (pair i64 i64))))))
+    (if (null ss) (cons s32 (cons l32 (cons s64 l64)))
+      (let ((r1 (match (car ss)
+                  ((ir/SLet _ _ e) (collect-lit-expr e s32 l32 s64 l64))
+                  ((ir/SSet _ e) (collect-lit-expr e s32 l32 s64 l64))
+                  ((ir/SStore _ _ _ v) (collect-lit-expr v s32 l32 s64 l64))
+                  ((ir/SIf c th el)
+                   (let* ((rc (collect-lit-expr c s32 l32 s64 l64))
+                          (rt (collect-lit-stmts th (car rc) (car (cdr rc)) (car (cdr (cdr rc))) (cdr (cdr (cdr rc))))))
+                     (collect-lit-stmts el (car rt) (car (cdr rt)) (car (cdr (cdr rt))) (cdr (cdr (cdr rt))))))
+                  ((ir/SFor _ _ body) (collect-lit-stmts body s32 l32 s64 l64))
+                  ((ir/SLoopExit _ _ test body)
+                   (let ((rt (collect-lit-expr test s32 l32 s64 l64)))
+                     (collect-lit-stmts body (car rt) (car (cdr rt)) (car (cdr (cdr rt))) (cdr (cdr (cdr rt))))))
+                  ((ir/SOut _ e) (collect-lit-expr e s32 l32 s64 l64))
+                  ((ir/SDelayWrite _ v) (collect-lit-expr v s32 l32 s64 l64)))))
+        (collect-lit-stmts (cdr ss) (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1)))))))
+
+  ;; Collect unique non-zero float literals across all steps of `sts`.
+  (def- collect-lit-steps ((sts (list ir/Step)) (s32 (map i64 i64)) (l32 (list i64))
+                            (s64 (map str i64)) (l64 (list (pair str (pair i64 i64)))))
+      -> (pair (map i64 i64) (pair (list i64) (pair (map str i64) (list (pair str (pair i64 i64))))))
+    (if (null sts) (cons s32 (cons l32 (cons s64 l64)))
+      (let ((r1 (collect-lit-stmts (ir/step-body (car sts)) s32 l32 s64 l64)))
+        (collect-lit-steps (cdr sts) (car r1) (car (cdr r1)) (car (cdr (cdr r1))) (cdr (cdr (cdr r1)))))))
+
+  ;; Pack deduplicated 16-byte splatted `f32` literals into `rp`.
+  (def- pack-lit-f32s ((us (list i64)) (rp RoPool)) -> RoPool
+    (if (null us) rp
+      (let ((u (car us)))
+        (pack-lit-f32s (cdr us) (ro-add rp (f32-const-sym u) 16 (pack-u32x4 u))))))
+
+  ;; Pack deduplicated 16-byte splatted `f64` literals into `rp`.
+  (def- pack-lit-f64s ((ps (list (pair str (pair i64 i64)))) (rp RoPool)) -> RoPool
+    (if (null ps) rp
+      (let* ((it (car ps)) (sym (car it)) (lo (car (cdr it))) (hi (cdr (cdr it))))
+        (pack-lit-f64s (cdr ps) (ro-add rp sym 16 (pack-u64x2 lo hi))))))
+
+  ;; Pack all unique non-zero `XF32`/`XF64` literals referenced by `p`'s steps into `.rodata` (16B aligned).
+  (def ro-pack-ir-lit-consts ((p sc/Program) (rp RoPool)) -> RoPool
+    (let* ((r (collect-lit-steps (ir/kernel-steps (sc/program-kernel p)) (map) nil (map) nil))
+           (rp1 (pack-lit-f32s (reverse (car (cdr r))) rp)))
+      (pack-lit-f64s (reverse (cdr (cdr (cdr r)))) rp1)))
 
   ;; Push `ev/Val` values with element type `el` into `!strbuf`.
   (def- push-vals! ((sb !strbuf) (el ir/Elem) (vs (list ev/Val))) -> !strbuf

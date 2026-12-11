@@ -8,10 +8,12 @@
 (module audio_rt.x64_regalloc
   (export
     LocSlot make-locslot locslot-is-reg locslot-idx locslot-ty
-    LocPool lp-new lp-alloc lp-alloc-cap lp-free lp-free-list lp-reset-to lp-max-spills lp-used-vregs
-    lp-free-vregs lp-free-gregs
+    LocPool lp-new lp-alloc lp-alloc-cap lp-alloc-tmp-vreg lp-free-vreg
+    lp-free lp-free-list lp-reset-to lp-max-spills lp-used-vregs
+    lp-free-vregs lp-free-vregs-cap lp-free-gregs
     compute-last-use compute-last-use-ext
-    stmts-peak-regs collect-v4-consts)
+    stmts-peak-regs stmts-peak-gregs-no-xmasks stmts-live-out-vregs collect-v4-consts
+    find-xmm-mask-vars stmts-mutates-var-p stmts-mutated-in-range-p stmts-mutated-before-lu-p expr-uses-var-p)
 
   (import audio_rt.ir :as ir)
 
@@ -55,6 +57,11 @@
     (if (fx>= i limit) acc
       (count-free-bits mask (fx+ i 1) limit (if (fx= (fxand mask (fxshl 1 i)) 0) (fx+ acc 1) acc))))
 
+  ;; Number of currently free XMM registers in `lp` within cap `cap` (`0..12`: `xmm4..xmm15`).
+  (def lp-free-vregs-cap ((lp LocPool) (cap i64)) -> i64
+    (let ((c (cond ((fx> cap 12) 12) ((fx< cap 0) 0) (t cap))))
+      (count-free-bits (LocPool-used-v lp) 0 c 0)))
+
   ;; Number of currently free XMM registers in `lp` (out of 10: `xmm4..xmm13`).
   (def lp-free-vregs ((lp LocPool)) -> i64 (count-free-bits (LocPool-used-v lp) 0 10 0))
 
@@ -79,10 +86,27 @@
       ((fx= (car xs) v) (remove-int (cdr xs) v acc))
       (t (remove-int (cdr xs) v (cons (car xs) acc)))))
 
-  ;; Allocate a register up to XMM cap `max-v` (clamped to `0..10`), else allocate a 16-byte stack spill slot.
+  ;; Borrow a free XMM register from `lp` within `cap` (`0..12`) for expression eval, or `-1` if none free.
+  (def lp-alloc-tmp-vreg ((lp LocPool) (cap i64)) -> (pair i64 LocPool)
+    (let* ((c (cond ((fx> cap 12) 12) ((fx< cap 0) 0) (t cap)))
+           (uv (LocPool-used-v lp))
+           (bit (first-free-bit uv 0 c)))
+      (if (fx< bit 0) (cons -1 lp)
+        (let* ((uv1 (fxor uv (fxshl 1 bit)))
+               (mv (LocPool-max-v lp))
+               (mv1 (if (fx> (fx+ bit 1) mv) (fx+ bit 1) mv)))
+          (cons (fx+ 4 bit) (make-LocPool (LocPool-used-g lp) uv1 (LocPool-used-s lp) (LocPool-max-s lp) mv1))))))
+
+  ;; Release a single borrowed XMM register `r` (`4..15`) back to `lp`.
+  (def lp-free-vreg ((lp LocPool) (r i64)) -> LocPool
+    (if (or (fx< r 4) (fx> r 15)) lp
+      (make-LocPool (LocPool-used-g lp) (fxand (LocPool-used-v lp) (fxxor -1 (fxshl 1 (fx- r 4))))
+                    (LocPool-used-s lp) (LocPool-max-s lp) (LocPool-max-v lp))))
+
+  ;; Allocate a register up to XMM cap `max-v` (clamped to `0..12`), else allocate a 16-byte stack spill slot.
   (def lp-alloc-cap ((lp LocPool) (ty ir/Ty) (max-v i64)) -> (pair LocSlot LocPool)
     (let ((is-fp (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
-          (cap-v (cond ((fx> max-v 10) 10) ((fx< max-v 0) 0) (t max-v)))
+          (cap-v (cond ((fx> max-v 12) 12) ((fx< max-v 0) 0) (t max-v)))
           (ug (LocPool-used-g lp))
           (uv (LocPool-used-v lp))
           (us (LocPool-used-s lp))
@@ -310,6 +334,52 @@
   (def stmts-peak-regs ((ss (list ir/Stmt))) -> (pair i64 i64)
     (peak-loop ss 0 (compute-last-use ss) 0 0 0 0 (map) (map)))
 
+  ;; Simulate live GPR count over `ss` treating `xmasks` vars as XMM (not GPR), returning exact peak GPRs.
+  (def- peak-g-no-xm ((ss (list ir/Stmt)) (idx i64) (lu (map i64 i64)) (xm (map str i64))
+                      (cur-g i64) (pg i64) (fg (map i64 i64))) -> i64
+    (if (null ss) pg
+      (let* ((st (car ss))
+             (r (match st
+                  ((ir/SLet nm ty _)
+                   (let ((is-g (and (not (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
+                                    (null (map-get xm nm)))))
+                     (if is-g
+                       (let* ((end-i (or (map-get lu idx) idx))
+                              (cg1 (fx+ cur-g 1)))
+                         (cons cg1 (cons (rmax pg cg1) (map-inc fg end-i 1))))
+                       (cons cur-g (cons pg fg)))))
+                  ((ir/SIf _ th el)
+                   (let ((sub-g (rmax (cdr (stmts-peak-regs th)) (cdr (stmts-peak-regs el)))))
+                     (cons cur-g (cons (rmax pg (fx+ cur-g sub-g)) fg))))
+                  ((ir/SFor _ _ body)
+                   (cons cur-g (cons (rmax pg (fx+ cur-g (fx+ 1 (cdr (stmts-peak-regs body))))) fg)))
+                  ((ir/SLoopExit _ _ _ body)
+                   (cons cur-g (cons (rmax pg (fx+ cur-g (fx+ 1 (cdr (stmts-peak-regs body))))) fg)))
+                  (_ (cons cur-g (cons pg fg)))))
+             (fg1 (cdr (cdr r)))
+             (cg2 (fx- (car r) (or (map-get fg1 idx) 0))))
+        (peak-g-no-xm (cdr ss) (fx+ idx 1) lu xm cg2 (car (cdr r)) fg1))))
+
+  ;; Return exact peak GPR locals needed by `ss` after promoting `xmasks` to XMM.
+  (def stmts-peak-gregs-no-xmasks ((ss (list ir/Stmt)) (xm (map str i64))) -> i64
+    (peak-g-no-xm ss 0 (compute-last-use ss) xm 0 0 (map)))
+
+  ;; Count XMM `SLet`s in `hs` whose last use extends into `body` (`lu >= len(hs)`).
+  (def- count-live-out-v ((ss (list ir/Stmt)) (idx i64) (n i64) (lu (map i64 i64)) (acc i64)) -> i64
+    (if (null ss) acc
+      (let ((inc (match (car ss)
+                   ((ir/SLet _ ty _)
+                    (if (and (or (ir/ty-float-p ty) (ir/ty-vector-p ty))
+                             (fx>= (or (map-get lu idx) idx) n))
+                      1 0))
+                   (_ 0))))
+        (count-live-out-v (cdr ss) (fx+ idx 1) n lu (fx+ acc inc)))))
+
+  ;; Number of XMM variables defined in `hs` that remain live into `body`.
+  (def stmts-live-out-vregs ((hs (list ir/Stmt)) (body (list ir/Stmt))) -> i64
+    (let ((n (len hs)))
+      (count-live-out-v hs 0 n (compute-last-use-ext hs body) 0)))
+
   ;; Accumulate weighted `TF32x4` splat constant frequencies from `e` (`bits -> score`).
   (def- scan-v4-expr ((e ir/Expr) (acc (map i64 i64))) -> (map i64 i64)
     (match e
@@ -370,4 +440,151 @@
   (def collect-v4-consts ((ss (list ir/Stmt)) (skip-m (map i64 i64)) (cap i64) (min-s i64)) -> (list i64)
     (if (fx<= cap 0) nil
       (let ((m (scan-v4-stmts ss (map))))
-        (top-k-i64 (map-keys m) m cap min-s (map-keys skip-m) nil)))))
+        (top-k-i64 (map-keys m) m cap min-s (map-keys skip-m) nil))))
+
+  ;; ---- Variable Mutation, Use & Float-Mask XMM-Residency Helpers ----
+
+  ;; True when `IExpr` references variable `nm`.
+  (def- iexpr-uses-var-p ((ix ir/IExpr) (nm str)) -> bool
+    (match ix
+      ((ir/IVar v) (equal v nm))
+      ((ir/IAdd a b) (or (iexpr-uses-var-p a nm) (iexpr-uses-var-p b nm)))
+      ((ir/IMulc _ a) (iexpr-uses-var-p a nm))
+      ((ir/IMask _ a) (iexpr-uses-var-p a nm))
+      ((ir/IClamp _ _ a) (iexpr-uses-var-p a nm))
+      (_ nil)))
+
+  ;; True when `Expr` references variable `nm`.
+  (def expr-uses-var-p ((e ir/Expr) (nm str)) -> bool
+    (match e
+      ((ir/XVar v) (equal v nm))
+      ((ir/XIdx ix) (iexpr-uses-var-p ix nm))
+      ((ir/XLoad _ _ ix) (iexpr-uses-var-p ix nm))
+      ((ir/XBlockIn _ ix) (iexpr-uses-var-p ix nm))
+      ((ir/XDelayRead _ d) (expr-uses-var-p d nm))
+      ((ir/XFBin _ _ a b) (or (expr-uses-var-p a nm) (expr-uses-var-p b nm)))
+      ((ir/XFUn _ _ a) (expr-uses-var-p a nm))
+      ((ir/XFma _ a b c)
+        (or (expr-uses-var-p a nm)
+          (expr-uses-var-p b nm)
+          (expr-uses-var-p c nm)))
+      ((ir/XFCmp _ _ a b) (or (expr-uses-var-p a nm) (expr-uses-var-p b nm)))
+      ((ir/XIBin _ _ a b) (or (expr-uses-var-p a nm) (expr-uses-var-p b nm)))
+      ((ir/XIUn _ _ a) (expr-uses-var-p a nm))
+      ((ir/XICmp _ _ a b) (or (expr-uses-var-p a nm) (expr-uses-var-p b nm)))
+      ((ir/XSelect _ m a b)
+        (or (expr-uses-var-p m nm)
+          (expr-uses-var-p a nm)
+          (expr-uses-var-p b nm)))
+      ((ir/XGuard _ a r) (or (expr-uses-var-p a nm) (expr-uses-var-p r nm)))
+      ((ir/XCvt _ _ _ a) (expr-uses-var-p a nm))
+      ((ir/XSplat _ a) (expr-uses-var-p a nm))
+      ((ir/XExtract _ _ a) (expr-uses-var-p a nm))
+      ((ir/XInsert _ _ a v) (or (expr-uses-var-p a nm) (expr-uses-var-p v nm)))
+      ((ir/XHadd _ a) (expr-uses-var-p a nm))
+      (_ nil)))
+
+  ;; True when any statement in `ss` mutates `nm` via `SSet` (stopping if shadowed by `SLet nm`).
+  (def stmts-mutates-var-p ((ss (list ir/Stmt)) (nm str)) -> bool
+    (if (null ss) nil
+      (match (car ss)
+        ((ir/SLet v _ _) (if (equal v nm) nil (stmts-mutates-var-p (cdr ss) nm)))
+        ((ir/SSet v _) (if (equal v nm) t (stmts-mutates-var-p (cdr ss) nm)))
+        ((ir/SIf _ th el) (or (stmts-mutates-var-p th nm) (stmts-mutates-var-p el nm) (stmts-mutates-var-p (cdr ss) nm)))
+        ((ir/SFor vn _ body)
+         (or (and (not (equal vn nm)) (stmts-mutates-var-p body nm)) (stmts-mutates-var-p (cdr ss) nm)))
+        ((ir/SLoopExit vn _ _ body)
+         (or (and (not (equal vn nm)) (stmts-mutates-var-p body nm)) (stmts-mutates-var-p (cdr ss) nm)))
+        (_ (stmts-mutates-var-p (cdr ss) nm)))))
+
+  ;; True when `nm` is mutated by `SSet` in the first `rem` statements of `ss`.
+  (def stmts-mutated-in-range-p ((ss (list ir/Stmt)) (rem i64) (nm str)) -> bool
+    (if (or (null ss) (fx<= rem 0)) nil
+      (let ((hit (match (car ss)
+                   ((ir/SSet v _) (equal v nm))
+                   ((ir/SIf _ th el) (or (stmts-mutates-var-p th nm) (stmts-mutates-var-p el nm)))
+                   ((ir/SFor vn _ body) (and (not (equal vn nm)) (stmts-mutates-var-p body nm)))
+                   ((ir/SLoopExit vn _ _ body) (and (not (equal vn nm)) (stmts-mutates-var-p body nm)))
+                   (_ nil))))
+        (if hit t (stmts-mutated-in-range-p (cdr ss) (fx- rem 1) nm)))))
+
+  ;; True when `nm` is mutated before its last use at `span` (`rest[0..span-2]`, or via compound stmt at `rest[span-1]`).
+  ;; Allows `SSet nm (expr-using-alias)` at `rest[span-1]` because the RHS is evaluated strictly before `nm` is written!
+  (def stmts-mutated-before-lu-p ((rest (list ir/Stmt)) (span i64) (nm str)) -> bool
+    (cond
+      ((or (null rest) (fx<= span 0)) nil)
+      ((fx= span 1)
+       (match (car rest)
+         ((ir/SIf _ th el) (or (stmts-mutates-var-p th nm) (stmts-mutates-var-p el nm)))
+         ((ir/SFor vn _ body) (and (not (equal vn nm)) (stmts-mutates-var-p body nm)))
+         ((ir/SLoopExit vn _ _ body) (and (not (equal vn nm)) (stmts-mutates-var-p body nm)))
+         (_ nil)))
+      (t
+       (let ((hit (match (car rest)
+                    ((ir/SSet v _) (equal v nm))
+                    ((ir/SIf _ th el) (or (stmts-mutates-var-p th nm) (stmts-mutates-var-p el nm)))
+                    ((ir/SFor vn _ body) (and (not (equal vn nm)) (stmts-mutates-var-p body nm)))
+                    ((ir/SLoopExit vn _ _ body) (and (not (equal vn nm)) (stmts-mutates-var-p body nm)))
+                    (_ nil))))
+         (if hit t (stmts-mutated-before-lu-p (cdr rest) (fx- span 1) nm))))))
+
+  ;; Remove `nm` from `cands` if `nm` is used outside a width-matched scalar-float `XSelect` mask position.
+  (def- disqualify-expr ((e ir/Expr) (cands (map str i64))) -> (map str i64)
+    (match e
+      ((ir/XVar nm) (if (not (null (map-get cands nm))) (map-del cands nm) cands))
+      ((ir/XFBin _ _ a b) (disqualify-expr b (disqualify-expr a cands)))
+      ((ir/XFUn _ _ a) (disqualify-expr a cands))
+      ((ir/XFma _ a b c) (disqualify-expr c (disqualify-expr b (disqualify-expr a cands))))
+      ((ir/XFCmp _ _ a b) (disqualify-expr b (disqualify-expr a cands)))
+      ((ir/XIBin _ _ a b) (disqualify-expr b (disqualify-expr a cands)))
+      ((ir/XIUn _ _ a) (disqualify-expr a cands))
+      ((ir/XICmp _ _ a b) (disqualify-expr b (disqualify-expr a cands)))
+      ((ir/XSelect ty m a b)
+       (let* ((want-w (cond ((equal ty (ir/TF32)) 32) ((equal ty (ir/TF64)) 64) (t 0)))
+              (ok-m (and (fx> want-w 0)
+                         (match m
+                           ((ir/XVar nm) (fx= (or (map-get cands nm) 0) want-w))
+                           (_ nil))))
+              (c1 (if ok-m cands (disqualify-expr m cands))))
+         (disqualify-expr b (disqualify-expr a c1))))
+      ((ir/XGuard _ a r) (disqualify-expr r (disqualify-expr a cands)))
+      ((ir/XCvt _ _ _ a) (disqualify-expr a cands))
+      ((ir/XSplat _ a) (disqualify-expr a cands))
+      ((ir/XExtract _ _ a) (disqualify-expr a cands))
+      ((ir/XInsert _ _ a v) (disqualify-expr v (disqualify-expr a cands)))
+      ((ir/XHadd _ a) (disqualify-expr a cands))
+      ((ir/XDelayRead _ d) (disqualify-expr d cands))
+      (_ cands)))
+
+  ;; Disqualify candidates mutated by `SSet`, shadowed in nested scopes, or used outside matching `XSelect` masks.
+  (def- disqualify-stmts ((ss (list ir/Stmt)) (nested bool) (cands (map str i64))) -> (map str i64)
+    (if (null ss) cands
+      (let ((c1 (match (car ss)
+                  ((ir/SLet nm _ e) (disqualify-expr e (if nested (map-del cands nm) cands)))
+                  ((ir/SSet nm e) (disqualify-expr e (map-del cands nm)))
+                  ((ir/SStore _ _ _ v) (disqualify-expr v cands))
+                  ((ir/SIf c th el) (disqualify-stmts el t (disqualify-stmts th t (disqualify-expr c cands))))
+                  ((ir/SFor vn _ body) (disqualify-stmts body t (map-del cands vn)))
+                  ((ir/SLoopExit vn _ test body)
+                   (disqualify-stmts body t (disqualify-expr test (map-del cands vn))))
+                  ((ir/SOut _ e) (disqualify-expr e cands))
+                  ((ir/SDelayWrite _ v) (disqualify-expr v cands)))))
+        (disqualify-stmts (cdr ss) nested c1))))
+
+  ;; Collect top-level `SLet nm TMask (XFCmp _ (TF32|TF64) _ _)` candidates (`nm -> 32|64`, disqualifying duplicates).
+  (def- collect-xmm-mask-cands ((ss (list ir/Stmt)) (seen (map str bool)) (cands (map str i64))) -> (map str i64)
+    (if (null ss) cands
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (let* ((dup (or (map-get seen nm) nil))
+                (w (if (equal ty (ir/TMask))
+                     (match e ((ir/XFCmp _ mty _ _) (cond ((equal mty (ir/TF32)) 32) ((equal mty (ir/TF64)) 64) (t 0))) (_ 0))
+                     0))
+                (c1 (cond (dup (map-del cands nm)) ((fx> w 0) (map-put cands nm w)) (t cands))))
+           (collect-xmm-mask-cands (cdr ss) (map-put seen nm t) c1)))
+        (_ (collect-xmm-mask-cands (cdr ss) seen cands)))))
+
+  ;; Return map of top-level `SLet nm TMask` in `ss` (`nm -> 32|64`) that can stay purely in XMM (zero GPR round-trip).
+  (def find-xmm-mask-vars ((ss (list ir/Stmt))) -> (map str i64)
+    (let ((c0 (collect-xmm-mask-cands ss (map) (map))))
+      (if (null (map-keys c0)) c0 (disqualify-stmts ss nil c0)))))
