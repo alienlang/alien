@@ -1,9 +1,9 @@
 ;;; tests/ml/m41_cuda_fused_flash_decode_test.aln -- Certification test for ml.cuda_fused_flash_decode (m41).
 ;;;
 ;;; CPU Gates:
-;;;   Gate 1a: Purity & PTX hygiene (--caps none, 0 !dyn, 0 bra.uni, 1 .entry/mod across 12 PTX).
+;;;   Gate 1a: Purity & PTX hygiene (--caps none, 0 !dyn, 0 bra.uni, 1 .entry/mod across 14 PTX).
 ;;;   Gate 1b: Fail-closed config/bounds invariants.
-;;;   Gate 1c: ptxas -v (24 compiles across sm_80/86/90/100, 0-warn/0-stack/0-spill).
+;;;   Gate 1c: ptxas -v (28 compiles across sm_80/86/90/100, 0-warn/0-stack/0-spill).
 ;;; Live GPU Gates (ALIEN_ML_CUDA_LIVE=1):
 ;;;   Gate 2a: Exact FP64 oracle parity across bf16/f16/f32, GQA (Hq=8, Hkv=2), D=64..128,
 ;;;            S=1..16 splits, softcap=0 & 30.0, contiguous & paged KV-cache, cgraph=0 & 1, 0 leaks.
@@ -160,18 +160,36 @@
            (w (f64* (mp/exp (f64- s mx)) inv)))
       (ref-out-d q qb k v k0 d di (fx+ t0 1) tkv sc cap mx inv (f64+ acc (f64* w (f32-vec-ref v (fx+ (fx+ k0 (fx* t0 d)) di))))))))
 
+(def- chk-d-list! ((lbl str) (q f32-vec) (k f32-vec) (v f32-vec) (go f32-vec)
+                   (qb i64) (k0 i64) (d i64) (tkv i64) (sc f64) (cap f64) (mx f64) (inv f64) (tol f64) (ds (list i64))) -> bool
+  (if (null ds) t
+    (let* ((di (car ds))
+           (oref (ref-out-d q qb k v k0 d di 0 tkv sc cap mx inv 0.0))
+           (ogot (f32-vec-ref go (fx+ qb di))))
+      (assert-true (cat lbl " d=" (str di) " " (str ogot) " vs " (str oref)) (and (finite-p ogot) (not (f64> (f64-abs (f64- ogot oref)) tol))))
+      (chk-d-list! lbl q k v go qb k0 d tkv sc cap mx inv tol (cdr ds)))))
+
+(def- chk-heads-lp! ((lbl str) (q f32-vec) (k f32-vec) (v f32-vec) (go f32-vec) (gl f32-vec)
+                     (b i64) (hq i64) (hkv i64) (d i64) (tkv i64) (sc f64) (cap f64) (tol f64) (qi i64) (qn i64)) -> bool
+  (if (fx>= qi qn) t
+    (let* ((bhq (fx+ (fx* b hq) qi))
+           (grp (fx/ hq hkv))
+           (kvi (fx/ qi grp))
+           (qb (fx* bhq d))
+           (k0 (fx* (fx+ (fx* b hkv) kvi) (fx* tkv d)))
+           (mx (ref-max-lp q qb k k0 d 0 tkv sc cap -1.0e30))
+           (sm (ref-sum-lp q qb k k0 d 0 tkv sc cap mx 0.0))
+           (lse-ref (f64+ mx (mp/log sm)))
+           (lse-got (f32-vec-ref gl bhq))
+           (ds (if (fx>= d 128) (list 0 63 64 127) (list 0 (fx- d 1)))))
+      (assert-true (cat lbl " q=" (str qi) " lse " (str lse-got) " vs " (str lse-ref))
+                   (and (finite-p lse-got) (not (f64> (f64-abs (f64- lse-got lse-ref)) tol))))
+      (chk-d-list! (cat lbl " q=" (str qi)) q k v go qb k0 d tkv sc cap mx (f64/ 1.0 sm) tol ds)
+      (chk-heads-lp! lbl q k v go gl b hq hkv d tkv sc cap tol (fx+ qi 1) qn))))
+
 (def- chk-head-parity! ((lbl str) (q f32-vec) (k f32-vec) (v f32-vec) (go f32-vec) (gl f32-vec)
                         (b i64) (hq i64) (hkv i64) (d i64) (tkv i64) (sc f64) (cap f64) (tol f64)) -> bool
-  (let* ((qb (fx* (fx+ (fx* b hq) 0) d))
-         (k0 (fx* (fx* b hkv) (fx* tkv d)))
-         (mx (ref-max-lp q qb k k0 d 0 tkv sc cap -1.0e30))
-         (sm (ref-sum-lp q qb k k0 d 0 tkv sc cap mx 0.0))
-         (lse-ref (f64+ mx (mp/log sm)))
-         (lse-got (f32-vec-ref gl (fx* b hq)))
-         (o0-ref (ref-out-d q qb k v k0 d 0 0 tkv sc cap mx (f64/ 1.0 sm) 0.0))
-         (o0-got (f32-vec-ref go qb)))
-    (assert-true (cat lbl " lse " (str lse-got) " vs " (str lse-ref)) (not (f64> (f64-abs (f64- lse-got lse-ref)) tol)))
-    (assert-true (cat lbl " o0 " (str o0-got) " vs " (str o0-ref)) (not (f64> (f64-abs (f64- o0-got o0-ref)) tol)))))
+  (chk-heads-lp! lbl q k v go gl b hq hkv d tkv sc cap tol 0 (if (fx< hq 4) hq 4)))
 
 (def- check-live-case! ((sess rt/RtSession) (lbl str) (c ffd/FlashDecodeCfg)) -> bool (!io !fs !net !try)
   (let* ((dt (ffd/flashdecodecfg-dt c)) (b (ffd/flashdecodecfg-batch c))
@@ -240,6 +258,10 @@
          (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t)))
          (_c1 (check-live-case! sess "bf16_gqa_s16_cap" (ffd/make-flashdecodecfg 'bf16 2 8 2 128 256 16 0.0883883476 30.0 nil 16)))
          (_c1b (check-live-case! sess "bf16_gqa4_d128_fast" (ffd/make-flashdecodecfg 'bf16 2 8 2 128 256 16 0.0883883476 0.0 nil 16)))
+         (_c1c (check-live-case! sess "bf16_gqa4_d128_tail" (ffd/make-flashdecodecfg 'bf16 2 8 2 128 277 16 0.0883883476 0.0 nil 16)))
+         (_c1d (check-live-case! sess "bf16_gqa4_d128_empty_splits" (ffd/make-flashdecodecfg 'bf16 2 8 2 128 5 16 0.0883883476 0.0 nil 16)))
+         (_c1e (check-live-case! sess "bf16_gqa4_d128_ring_refill" (ffd/make-flashdecodecfg 'bf16 2 8 2 128 135 3 0.0883883476 0.0 nil 16)))
+         (_c1f (check-live-case! sess "f32_empty_split" (ffd/make-flashdecodecfg 'f32 1 4 1 64 1 2 0.125 0.0 nil 16)))
          (_c2 (check-live-case! sess "f16_mqa_s8" (ffd/make-flashdecodecfg 'f16 2 8 1 64 192 8 0.125 0.0 nil 16)))
          (_p2a (print "[PASS] Gate 2a: live GPU FP64 oracle parity (bf16/f16/f32, GQA/MQA, D=64..128, S=1..16, softcap, cgraph=0 & 1, 0 leaks)\n"))
          (_2b (run-gate-2b! sess)))
