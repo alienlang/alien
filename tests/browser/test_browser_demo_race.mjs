@@ -1066,6 +1066,14 @@ async function v18ShellGuardsAndFourTierWasmE2e() {
     assert.ok(Number(we.browser_web_stage_form_restore_json(curGen, ...fr)) >= 1, "matching parse_gen form restore succeeds");
     // Memory ceiling validator rejects 256 MiB web.wasm for imgdec slot
     assert.equal(validateWasmMemoryCeiling(wb, 1024, true), false, "256 MiB web.wasm must fail 64 MiB ceiling check");
+    // Hostile Wasm binary bypass checks: bad magic, imported unbounded memory, memory64 flags, min>max, 6-byte LEB128 wrap, dup sec 5
+    assert.equal(validateWasmMemoryCeiling(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0, 5, 4, 1, 1, 1, 1])), false, "bad magic rejected");
+    assert.equal(validateWasmMemoryCeiling(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 2, 8, 1, 1, 101, 1, 109, 2, 0, 1, 5, 4, 1, 1, 1, 1])), false, "imported memory rejected");
+    assert.equal(validateWasmMemoryCeiling(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 5, 4, 1, 5, 1, 1])), false, "memory64 flag rejected");
+    assert.equal(validateWasmMemoryCeiling(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 5, 5, 1, 1, 0xd0, 0x0f, 1])), false, "min>max rejected");
+    assert.equal(validateWasmMemoryCeiling(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 5, 9, 1, 1, 1, 0x81, 0x80, 0x80, 0x80, 0x80, 0x00])), false, "6-byte LEB128 wrap rejected");
+    assert.equal(validateWasmMemoryCeiling(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 5, 4, 1, 1, 1, 1, 5, 1, 0])), false, "duplicate memory section rejected");
+    assert.equal(validateWasmMemoryCeiling(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 5, 4, 1, 1, 1, 16])), true, "valid bounded 32-bit Wasm accepted");
     const hSvg = alloc("<!doctype html><html><body><svg width='24' height='24'><rect width='24' height='24' fill='#0ea5e9'/></svg></body></html>");
     assert.equal(Number(we.browser_render_web_rgba(...u, ...hSvg, 320n, 180n, 16n, 0n, 0n, fb, BigInt(320 * 180 * 4))), 320 * 180 * 4);
     assert.equal(Number(we.browser_web_has_inline_media()), 1, "SVG page triggers lazy imgdec load");
