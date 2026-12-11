@@ -53,6 +53,8 @@
 (import browser.omnibox_search :as omni)
 (import browser.storage_sync :as bsync)
 (import browser.subresource :as subr)
+(import browser.csp :as csp)
+(import browser.cors :as cors)
 (import raster :as r)
 (import unicode :as uc)
 
@@ -2203,6 +2205,70 @@
                    "v17-rebuild-uid-and-live-overflow-guards" p)))
     p))
 
+;; Security hardening regressions: IPv6 SSRF ranges & RFC 4291 LHS IPv4, ip6-localhost, opaque-base & oversized
+;; fragment resolution, SVG form-feed/DTD/SMIL/CSS-escape bypasses, case-insensitive CSP/CORS/cookie prefixes.
+(def test-sec-hardening-seals ((p0 i64)) -> i64 !io
+  (let* ((pol (u/url-default-policy))
+         (orig-a (u/make-origin (vs/SCHEME-HTTPS) "https" "app.alien.dev" 443 nil))
+         (orig-b (u/make-origin (vs/SCHEME-HTTPS) "https" "api.alien.dev" 443 nil))
+         (su-a (match (u/sec-url-parse "https://app.alien.dev/page" pol) ((res/Ok x) x) ((res/Err e) (error e))))
+         (su-data (match (u/sec-url-parse "data:image/png;base64,iVBORw0KGgo=" pol) ((res/Ok x) x) ((res/Err e) (error e))))
+         (huge-frag (cat "#" (rep-str "a" 8200 (strbuf-new 8200))))
+         ;; 1. sec_url: ip6-localhost, IPv6 site-local/discard/Teredo/doc/bench, LHS IPv4-in-IPv6, opaque base & huge frag.
+         (p (check (and (res/err-p (u/sec-url-parse "https://ip6-localhost/" pol))
+                        (res/err-p (u/sec-url-parse "https://ip6-loopback/" pol))
+                        (res/err-p (u/sec-url-parse "https://[fec0::1]/" pol))
+                        (res/err-p (u/sec-url-parse "https://[100::1]/" pol))
+                        (res/err-p (u/sec-url-parse "https://[2001::1]/" pol))
+                        (res/err-p (u/sec-url-parse "https://[2001:db8::1]/" pol))
+                        (res/err-p (u/sec-url-parse "https://[2001:2::1]/" pol))
+                        (res/err-p (u/sec-url-parse "https://[1.2.3.4::1]/" pol))
+                        (res/err-p (u/sec-url-resolve su-a huge-frag pol))
+                        (res/err-p (u/sec-url-resolve su-data "/rel" pol))
+                        (res/err-p (u/sec-url-resolve su-data "#frag" pol)))
+                   "sec-url-ipv6-ssrf-opaque-and-frag-cap" p0))
+         ;; 2. sec_validate: SVG form-feed delimiter, XML DTD/ENTITY/CDATA, namespaced script, SMIL & CSS escape.
+         (ff (bytes-byte 12))
+         (p (check (and (sv/svg-has-external-ref? (cat "<svg><image" ff "href='//evil.com/x.png'/></svg>"))
+                        (sv/svg-has-external-ref? (cat "<svg><rect" ff "onload='alert(1)'/></svg>"))
+                        (sv/svg-has-external-ref? "<svg><!DOCTYPE svg [<!ENTITY x SYSTEM '//evil.com'>]></svg>")
+                        (sv/svg-has-external-ref? "<svg><![CDATA[<script>alert(1)</script>]]></svg>")
+                        (sv/svg-has-external-ref? "<svg><s:script>alert(1)</s:script></svg>")
+                        (sv/svg-has-external-ref? "<svg><set attributeName='href' to='//evil.com'/></svg>")
+                        (sv/svg-has-external-ref? "<svg><rect style='fill:\\75rl(//evil.com/x)'/></svg>")
+                        (not (sv/svg-has-external-ref? "<svg><use href='#icon1'/><rect width='10' height='10'/></svg>")))
+                   "sec-validate-svg-ff-dtd-smil-escape" p))
+         ;; 3. CSP: mixed-case headers, default-src scheme strip on frame/style/connect, fragment origin, >64 tokens.
+         (p-ci (csp/csp-from-headers (map "Content-Security-Policy" "default-src 'none'"
+                                          "X-Frame-Options" "DENY")))
+         (p-def (csp/csp-parse-header "default-src 'self' https: data:"))
+         (p-frag (csp/csp-parse-header "img-src https://cdn.alien.dev/#frag"))
+         (many-toks (cat "img-src " (rep-str "https://cdn.alien.dev " 65 (strbuf-new 1500)) "'none'"))
+         (p-many (csp/csp-parse-header many-toks))
+         (p (check (and (not (csp/csp-allows-resource? p-ci (csp/RES-IMG) orig-a "https://app.alien.dev/a.png" "" ""))
+                        (not (csp/csp-allows-framing? p-ci orig-a orig-a))
+                        (csp/csp-allows-resource? p-def (csp/RES-IMG) orig-a "https://other.alien.dev/a.png" "" "")
+                        (not (csp/csp-allows-resource? p-def (csp/RES-FRAME) orig-a "https://other.alien.dev/f" "" ""))
+                        (not (csp/csp-allows-resource? p-def (csp/RES-STYLE) orig-a "https://other.alien.dev/s.css" "" ""))
+                        (not (csp/csp-allows-resource? p-def (csp/RES-CONNECT) orig-a "https://other.alien.dev/api" "" ""))
+                        (not (csp/csp-allows-resource? p-frag (csp/RES-IMG) orig-a "https://cdn.alien.dev/a.png" "" ""))
+                        (not (csp/csp-allows-resource? p-many (csp/RES-IMG) orig-a "https://cdn.alien.dev/a.png" "" "")))
+                   "csp-ci-headers-scheme-strip-frag-and-token-cap" p))
+         ;; 4. CORS: duplicate case-variant ACAO fails closed.
+         (creq (cors/make-corsreq orig-a orig-b "GET" nil (cors/CORS-CORS) (cors/CRED-OMIT)))
+         (dup-hdrs (map "access-control-allow-origin" "https://app.alien.dev"
+                        "Access-Control-Allow-Origin" "https://evil.dev"))
+         (p (check (res/err-p (cors/cors-check-response creq dup-hdrs))
+                   "cors-duplicate-case-variant-acao-rejected" p))
+         ;; 5. CookieJar: case-insensitive __Host- / __Secure- prefix checks & strict token name validation.
+         (p (check (and (res/err-p (nc/cookie-jar-set-header-at (nc/cookie-jar-new) orig-a su-a "__host-sid=1; Path=/admin" 1000))
+                        (res/err-p (nc/cookie-jar-set-header-at (nc/cookie-jar-new) orig-a su-a "__SECURE-sid=1; Path=/" 1000))
+                        (res/err-p (nc/cookie-jar-set-header-at (nc/cookie-jar-new) orig-a su-a "bad name=1; Secure; Path=/" 1000))
+                        (res/err-p (nc/cookie-jar-set-header-at (nc/cookie-jar-new) orig-a su-a "bad,name=1; Secure; Path=/" 1000))
+                        (res/ok-p (nc/cookie-jar-set-header-at (nc/cookie-jar-new) orig-a su-a "__host-sid=1; Secure; Path=/" 1000)))
+                   "cookie-ci-prefixes-and-token-name" p)))
+    p))
+
 ;; main.
 (def main () -> i64 (!io !try)
   (let* ((p1 (test-css 0))
@@ -2225,7 +2291,7 @@
          (p20 (test-blit2d-overflow-and-bounds p19))
          (p21 (test-v9-media-forms-find-hardening p20))
          (p22 (test-v13-r218d-seals (test-v12-r218b-seals (test-v12-audit-regressions p21))))
-         (p23 (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22)))))
+         (p23 (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22))))))
     (if (< p23 0)
       (error "FAIL: test_browser_regress failed")
       (progn (print (cat "[PASS] test_browser_regress: " (str p23) "/" (str p23) " regression checks PASSED\n")) 0))))

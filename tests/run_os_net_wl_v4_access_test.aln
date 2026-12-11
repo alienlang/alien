@@ -310,7 +310,51 @@
                            (v6/make-netinterfacespecv5 2 1 wf-owe6 1500 "" 0 ""
                              (rep-bytes 16 0 (strbuf-new 16)) 0 (rep-bytes 16 0 (strbuf-new 16)) (rep-bytes 16 0 (strbuf-new 16)))
                            0 (mac6 0 0 0 0 0 0)))))
-         (ok (chk (res/err-p (v7/os-net-policy-v7-validate bad-v6)) "v7 bad IPv6 OWE fields rej" ok)))
+         (ok (chk (res/err-p (v7/os-net-policy-v7-validate bad-v6)) "v7 bad IPv6 OWE fields rej" ok))
+         ;; Stackless OWE interface (lk=1, owe=1, has_v4=0, has_v6=0) rejected!
+         (wf-owe0 (fxor (v6/V5-IFC-FLAG-IS-WIRELESS) (v6/V5-IFC-FLAG-OWE-UNAUTH-AP)))
+         (bad-owe0 (v7/make-netpolicyv7
+                     (mk-v6-base-envelope (v6/GFLAG-ALLOW-WIRELESS) (v6/V6FLAG-ALLOW-IPV4-GATEWAY))
+                     (list (v7/make-netinterfacespecv7
+                             (v6/make-netinterfacespecv5 1 1 wf1 1500 (ip4 10 0 1 2) 24 (ip4 10 0 1 1) "" 0 "" "")
+                             0 (mac6 0 0 0 0 0 0))
+                           (v7/make-netinterfacespecv7
+                             (v6/make-netinterfacespecv5 2 1 wf-owe0 1500 "" 0 "" "" 0 "" "")
+                             0 (mac6 0 0 0 0 0 0)))))
+         (ok (chk-err (v7/os-net-policy-v7-validate bad-owe0) "requires has_v4 or has_v6" "v7 stackless OWE rej" ok))
+         ;; Non-zero IPv4 gateway without V6FLAG-ALLOW-IPV4-GATEWAY rejected (both non-OWE and IPv4 OWE)!
+         (bad-gw-noflag (v7/make-netpolicyv7
+                          (mk-v6-base-envelope (v6/GFLAG-ALLOW-WIRELESS) 0)
+                          (list (v7/make-netinterfacespecv7
+                                  (v6/make-netinterfacespecv5 1 1 wf1 1500 (ip4 10 0 1 2) 24 (ip4 169 254 169 254) "" 0 "" "")
+                                  0 (mac6 0 0 0 0 0 0))
+                                (v7/make-netinterfacespecv7
+                                  (v6/make-netinterfacespecv5 2 2 (fxor (v6/V5-IFC-FLAG-IS-WIRELESS) (v6/V5-IFC-FLAG-DYNAMIC-WWAN-IP))
+                                                              1400 "" 0 "" "" 0 "" "")
+                                  0 (mac6 0 0 0 0 0 0)))))
+         (ok (chk-err (v7/os-net-policy-v7-validate bad-gw-noflag) "allow_ipv4_gateway" "v7 unchecked non-zero IPv4 gw rej" ok))
+         (bad-owe-noflag (v7/make-netpolicyv7
+                           (mk-v6-base-envelope (v6/GFLAG-ALLOW-WIRELESS) 0)
+                           (v7/netpolicyv7-ifcs powe)))
+         (ok (chk-err (v7/os-net-policy-v7-validate bad-owe-noflag) "allow_ipv4_gateway" "v7 IPv4 OWE without gw flag rej" ok))
+         ;; Loopback bind & allow_loopback without listeners rejected under V9-v7/V19-v7!
+         (lb-ext (v6/make-netpolicyv6ext (v6/V6FLAG-ALLOW-IPV4-GATEWAY) nil
+                   (list (v6/make-loopbackbindspec 5 5 8080 8080 1 4 0)) nil))
+         (bad-lb-base (nprof/make-netpolicy-v6 (nprof/PROFILE-T3-HW) (nprof/BACKEND-NATIVE)
+                        (fxor (v6/GFLAG-ALLOW-WIRELESS) 1)
+                        (rep-bytes 32 17 (strbuf-new 32)) (rep-bytes 32 34 (strbuf-new 32))
+                        (list (nprof/make-netdomainspec 5 nil t)) nil nil nil nil nil lb-ext))
+         (ok (chk-err (v7/os-net-policy-v7-validate (v7/make-netpolicyv7 bad-lb-base (v7/netpolicyv7-ifcs powe)))
+                      "V19-v7" "v7 loopback bind without listener rej" ok))
+         ;; Forged base NetGrantSpec (invalid zone_mask=255 / undeclared domain) rejected via base-table V1..V24 gate!
+         (bad-grant (nprof/make-netgrantspec 99 1 0 1 16 255 1 1 0 0 0 0 0 443 443 4 0 4096 65536 0 16 0 "" "example.com"))
+         (bad-grant-base (nprof/make-netpolicy-v6 (nprof/PROFILE-T3-HW) (nprof/BACKEND-NATIVE)
+                           (v6/GFLAG-ALLOW-WIRELESS)
+                           (rep-bytes 32 17 (strbuf-new 32)) (rep-bytes 32 34 (strbuf-new 32))
+                           (list (nprof/make-netdomainspec 5 nil t)) nil nil nil nil (list bad-grant)
+                           (v6/make-netpolicyv6ext (v6/V6FLAG-ALLOW-IPV4-GATEWAY) nil nil nil)))
+         (ok (chk-err (v7/os-net-policy-v7-validate (v7/make-netpolicyv7 bad-grant-base (v7/netpolicyv7-ifcs powe)))
+                      "V5" "v7 forged base grant rejected" ok)))
     ok))
 
 ;; Test spec-exact AOSWL1 v2 wire, width checks, WV13..WV16, and bound joint boot gate.

@@ -155,6 +155,9 @@ static void amm_cancel_restore(int old_state) {
 
 #ifdef AMM_TESTING
 static AmmTestHooks g_hooks;
+#if AMM_PROFILE >= 1
+static int g_amm_fail_meta_slot = -1;
+#endif
 
 void amm_test_set_hooks(const AmmTestHooks *hooks) {
     pthread_mutex_lock(&g_cmd_mu);
@@ -178,6 +181,9 @@ void amm_test_reset_after_shutdown(void) {
         g_init_ok = 0;
         g_active_req = NULL;
         memset(&g_hooks, 0, sizeof(g_hooks));
+#if AMM_PROFILE >= 1
+        g_amm_fail_meta_slot = -1;
+#endif
     }
     pthread_mutex_unlock(&g_cmd_mu);
 }
@@ -292,25 +298,28 @@ void *amm_host_alloc(void *vctx, int64_t nbytes) {
 
 #if AMM_PROFILE >= 1
 #ifdef AMM_TESTING
-static int g_amm_fail_meta_slot = -1;
 void amm_test_set_fail_meta_slot(int slot) {
+    pthread_mutex_lock(&g_cmd_mu);
     g_amm_fail_meta_slot = slot;
+    pthread_mutex_unlock(&g_cmd_mu);
 }
 #endif
 
 void *amm_host_alloc_meta(void *vctx, int64_t slot, int64_t nbytes) {
     AmmMetaAllocCtx *ctx = (AmmMetaAllocCtx *)vctx;
-    if (ctx == NULL || slot < 0 || slot >= 3 || nbytes < 0 ||
+    if (ctx == NULL || slot < 0 || slot >= 3 || nbytes <= 0 ||
         (uint64_t)nbytes > AMM_MAX_SPAN_BYTES || ctx->buf[slot] != NULL) {
         return NULL;
     }
 #ifdef AMM_TESTING
-    if (g_amm_fail_meta_slot >= 0 && slot == (int64_t)g_amm_fail_meta_slot) {
+    pthread_mutex_lock(&g_cmd_mu);
+    int fail_slot = g_amm_fail_meta_slot;
+    pthread_mutex_unlock(&g_cmd_mu);
+    if (fail_slot >= 0 && slot == (int64_t)fail_slot) {
         return NULL;
     }
 #endif
-    size_t sz = (nbytes > 0) ? (size_t)nbytes : 1u;
-    uint8_t *p = (uint8_t *)malloc(sz);
+    uint8_t *p = (uint8_t *)malloc((size_t)nbytes);
     if (p == NULL) {
         return NULL;
     }
@@ -339,6 +348,23 @@ static bool amm_out_contract_ok(const AmmRequest *req) {
     return req->alloc_ctx.buf != NULL &&
            (size_t)amm_load_u32_le(req->meta_wire + 20) == req->alloc_ctx.len;
 }
+
+#if AMM_PROFILE >= 1
+static bool amm_meta_contract_ok(const AmmRequest *req) {
+    for (int i = 0; i < 3; ++i) {
+        uint32_t expected = amm_load_u32_le(req->meta_lens_wire + (size_t)i * 4u);
+        if (expected > 0u) {
+            if (req->meta_alloc_ctx.buf[i] == NULL ||
+                req->meta_alloc_ctx.len[i] != (size_t)expected) {
+                return false;
+            }
+        } else if (req->meta_alloc_ctx.buf[i] != NULL) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
 
 static void amm_worker_exec_req(AmmRequest *req, bool *out_trapped) {
     *out_trapped = false;
@@ -434,18 +460,24 @@ static void amm_worker_exec_req(AmmRequest *req, bool *out_trapped) {
                                           (int64_t)req->w, (int64_t)req->h,
                                           req->limits_wire, &req->alloc_ctx, req->meta_wire,
                                           req->err_msg, (int64_t)sizeof(req->err_msg));
-        if (raw_rc == 1) {
+        if (raw_rc == 1 && amm_out_contract_ok(req)) {
             req->rc = AMM_OK;
             return;
+        }
+        if (raw_rc == 1) {
+            raw_rc = 0; /* output contract violated: trap under g_cmd_mu at completion */
         }
         break;
     case AMM_CMD_EXTRACT_META:
         raw_rc = amm_native_extract_meta(req->in_ptr, (int64_t)req->in_len,
                                          &req->meta_alloc_ctx, req->meta_lens_wire,
                                          req->err_msg, (int64_t)sizeof(req->err_msg));
-        if (raw_rc == 1) {
+        if (raw_rc == 1 && amm_meta_contract_ok(req)) {
             req->rc = AMM_OK;
             return;
+        }
+        if (raw_rc == 1) {
+            raw_rc = 0; /* output contract violated: trap under g_cmd_mu at completion */
         }
         break;
 #endif
