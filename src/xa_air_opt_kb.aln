@@ -180,6 +180,7 @@
             (hi1 (if (fx> step 1) (xa-air-opt-kb-align-hi hi0 step) hi0))
             (both (and (not (null lo1)) (not (null hi1)))))
        (cond
+         ((and (not (null lo1)) (> lo1 9223372036854775807)) nil)
          ((and both (> lo1 hi1)) nil)
          ((and both (= lo1 hi1)) (xa-air-opt-kb-k lo1))
          ((and both (>= lo1 0)) (list src s (xa-air-opt-kb-and m (xa-air-opt-kb-cover hi1)) lo1 hi1))
