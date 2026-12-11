@@ -43,16 +43,19 @@
       ((r/Ok sig) sig)
       ((r/Err _) "")))
 
-  ;; Verify game_id, client-minted session_id, strict monotonic seq > last-seq, source cap <= 16384 B,
-  ;; and Ed25519 signature BEFORE compiling any live .aln code. Returns updated Agmp1State on accept.
+  ;; Verify game_id, positive client-minted session_id, strict positive monotonic seq > last-seq,
+  ;; 32-byte Ed25519 pubkey, source cap <= 16384 B, and signature BEFORE compiling any live .aln code.
   (def agmp1-verify-frame ((st Agmp1State) (game-id str) (session-id i64) (seq i64) (src str) (sig64 str))
       -> (r/Result Agmp1State i64)
     (cond
       ((or (fx= (len src) 0) (fx> (len src) 16384)) (r/Err (gcore/ag-err-limit)))
       ((not (fx= (len sig64) 64)) (r/Err (gcore/ag-err-bad-input)))
+      ((not (fx= (len (agmp1state-pubkey st)) 32)) (r/Err (gcore/ag-err-bad-input)))
       ((not (gcore/ag-bytes-eq? game-id (agmp1state-game-id st))) (r/Err (gcore/ag-err-schema)))
-      ((not (fx= session-id (agmp1state-session-id st))) (r/Err (gcore/ag-err-bad-input)))
-      ((fx<= seq (agmp1state-last-seq st)) (r/Err (gcore/ag-err-bad-input)))
+      ((or (fx<= (agmp1state-session-id st) 0) (not (fx= session-id (agmp1state-session-id st))))
+       (r/Err (gcore/ag-err-bad-input)))
+      ((or (fx<= seq 0) (fx< (agmp1state-last-seq st) 0) (fx<= seq (agmp1state-last-seq st)))
+       (r/Err (gcore/ag-err-bad-input)))
       (t
        (let ((msg (agmp1-canonical-msg game-id session-id seq src)))
          (if (cr/ed25519-verify (agmp1state-pubkey st) msg sig64)
