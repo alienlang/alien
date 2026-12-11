@@ -1,0 +1,791 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_bpk_m5_tpm_sim_test.aln -- Wave M7 live TCG libtpms + AlienFS bridge + Wave M5 super-root certification
+;;;
+;;; Certifies Wave M5a (lib/os_keystore_user.aln), Wave M5b (lib/os_pkg_install.aln), Wave M5c (lib/os_boot_ops_v2.aln)
+;;; and Wave M3 AlienFS bridge (lib/os_keystore_fs_bridge.aln) against the live TCG TPM 2.0 reference simulator
+;;; (libtpms via alien-libtpms-sim over localhost TCP) through unmodified lib/os_keystore_tpm.aln, sharing ONE real
+;;; TPM-H-FRESH (0x01A1B013) NV index via AOSHF-AGG1:
+;;;   LM1: Live libtpms 10-step Stage-1 PROVISION -> MODE-VENDOR -> AOSHF-AGG1 Root 23 reconcile -> live AlienFS
+;;;        AOSK commitment anchored via uf-agg-aosk-update, audited by BOTH direct Stage-1 AUTHREAD AND live
+;;;        os_keystore_fs_bridge/ks-fs-snapshot (FlashAnchorSnapshot).
+;;;   LM2: Live libtpms M5a enroll, wrong-pw fail-before-verify (direct AUTHREAD proves fails=1 committed at gen=4
+;;;        before unlock), correct 2-phase unlock + Display Lock Fence (wrong boot/epoch ack rejected, 4->1),
+;;;        dom=18 vaultd Root 21 AEAD (KC-AFU & positive KC-UNLOCKED session round-trip), lock (3->2), ERR_LOCKED,
+;;;        re-unlock (gen 6->7->8) & cross-epoch session refusal.
+;;;   LM3: Live libtpms M5b dynamic .aosa install (T-RESERVE + publish, gen 8->9->10), tri-signed AOSPR1 rotation (10->11),
+;;;        P2 auth-before-parse Root 14 launch (positive + stale-agg & tampered-wire negatives), 2-phase KS-OP-ADMIN-PKG
+;;;        uninstall (11->12->13), post-uninstall launch denial, REG-RETIRED row check & direct AUTHREAD exact gen+digest!
+;;;   LM4: Live hostile forged-timeout AFTER real libtpms TPM_RC_SUCCESS on NV_Write fresh-commit (gen=14) -> sticky
+;;;        HwLockState freeze blocking ALL 3 subsystems (M5a, M5b, AOSK) with ERR_STATE + zero TPM dispatches + zero
+;;;        media calls -> REAL TPM power cycle (SU_CLEAR) -> Boot 2 Root 23 reconcile + uf-ks-adopt-committed-wire +
+;;;        resuming ALL 3 subsystems (AOSK, M5a unlock/seal, M5b re-install).
+;;;   LM5: Live TPM hw.pend write under simulated PERSIST-INDET media outcome -> sticky freeze -> REAL TPM reset ->
+;;;        Boot 3 Root 23 reconcile reading real (hw.cur, hw.pend) from libtpms & committing roll-forward (verdict=1).
+;;;   LM6: Live CTR-BOOT & unsealed root_r binding with pure AOSPV2 ceremony state-machine crash-resume (v1->ERR_NOSYS,
+;;;        steps 0..8 -> idempotent 8 -> resume 9..18 -> converged) + direct live TPM-H-FRESH readback of LM5's roll-forward.
+;;;
+;;; Requires --acr for acr_net localhost TCP transport; emits [SKIP] ONLY if neither alien-libtpms-sim nor libtpms exists.
+
+(import str :as s)
+(import sh :as sh)
+(import result :as res)
+(import acr_net :as net)
+(import crypto :as c)
+(import crypto_mldsa :as md)
+(import os_sys :as sys)
+(import os_boot_codec :as bc)
+(import os_boot_blob :as bb)
+(import os_boot_ctl :as ctl)
+(import os_keystore_be :as be)
+(import os_keystore_tpm_wire :as tw)
+(import os_keystore_tpm_s1 :as ts1)
+(import os_keystore_tpm :as kt)
+(import os_keystore :as ks)
+(import os_keystore_fs_bridge :as ksfs)
+(import os_fs_flash_hal :as fraw)
+(import os_keystore_user :as ku)
+(import os_pkg_install :as pi)
+(import os_boot_ops_v2 :as ops2)
+
+;; ---------------------------------------------------------------------------
+;; 1. Simulator lifecycle, bounded framed TCP RPC & command-checked Stage 1 replay
+;; ---------------------------------------------------------------------------
+
+(def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
+  (if ok prev (progn (print-err (cat "[FAIL] m5_tpm_sim: " msg)) nil)))
+
+(def- be32-s ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+(def- rd-be32 ((b str) (o i64)) -> i64
+  (fxor (fxshl (byte b o) 24)
+        (fxor (fxshl (byte b (fx+ o 1)) 16) (fxor (fxshl (byte b (fx+ o 2)) 8) (byte b (fx+ o 3))))))
+
+(def- vec-from-entries ((xs (list (vec any)))) -> (vec (vec any)) (apply vec xs))
+
+;; Read exactly need bytes from TCP socket fd within a bounded chunk budget.
+(def- read-exact ((fd i64) (need i64) (acc str) (left i64)) -> str !io
+  (cond
+    ((fx>= (len acc) need) (sub acc 0 need))
+    ((fx<= left 0) "")
+    (t (let ((chunk (net/acr-tcp-read-opt fd (fx- need (len acc)) 10000)))
+         (if (or (null chunk) (fx= (len chunk) 0)) ""
+           (read-exact fd need (cat acc chunk) (fx- left 1)))))))
+
+;; Exchange one raw TPM 2.0 command with live alien-libtpms-sim (op 0x01), capping reply size at 8192 B.
+(def- sim-xchg-raw ((fd i64) (cmd str)) -> str !io
+  (let* ((req (cat (bytes-byte 1) (be32-s (len cmd)) cmd))
+         (wr (net/acr-tcp-write-opt fd req 10000)))
+    (if (null wr) ""
+      (let ((lb (read-exact fd 4 "" 16)))
+        (if (not (fx= (len lb) 4)) ""
+          (let ((rlen (rd-be32 lb 0)))
+            (if (and (fx> rlen 0) (fx<= rlen 8192)) (read-exact fd rlen "" 64) "")))))))
+
+(def- sim-ctrl ((fd i64) (op i64)) -> bool !io
+  (let ((wr (net/acr-tcp-write-opt fd (bytes-byte op) 10000)))
+    (if (null wr) nil
+      (let ((rb (read-exact fd 4 "" 16)))
+        (and (fx= (len rb) 4) (fx= (rd-be32 rb 0) 0))))))
+
+;; Verify a candidate $HOME/.local/bin executable & its parent dir are owned by current user & not group/other-writable.
+(def- safe-user-bin-p ((bin-path str)) -> bool (!fs-ro !exec)
+  (let* ((sh-body "u=$(id -u); d=$(dirname \"$1\"); [ -x \"$1\" ] && [ -f \"$1\" ] && [ \"$(stat -c '%u' \"$1\")\" = \"$u\" ] && [ \"$(stat -c '%u' \"$d\")\" = \"$u\" ] && [ $((0$(stat -c '%a' \"$1\") & 022)) -eq 0 ] && [ $((0$(stat -c '%a' \"$d\") & 022)) -eq 0 ]")
+         (r (sh/exec-cmd (list "/bin/sh" "-c" sh-body "sh" bin-path) "")))
+    (fx= (at r 0) 0)))
+
+(def- find-or-build-sim ((root str) (td str)) -> (vec any) (!fs !fs-ro !exec)
+  (let* ((in-path (sh/which "alien-libtpms-sim"))
+         (home (sh/getenv "HOME"))
+         (home-bin (if (null home) "" (sh/path-join home ".local/bin/alien-libtpms-sim"))))
+    (cond
+      ((and (not (null in-path)) (safe-user-bin-p in-path)) (vec 'ok in-path))
+      ((and (fx> (len home-bin) 0) (safe-user-bin-p home-bin)) (vec 'ok home-bin))
+      (t (let* ((gcc-p (sh/which "gcc"))
+                (src (sh/path-join root "tests/os_bpk_tpm_sim.c"))
+                (h-loc (if (null home) "" (sh/path-join home ".local/include/libtpms/tpm_library.h")))
+                (a-loc (if (null home) "" (sh/path-join home ".local/lib/libtpms.a")))
+                (has-loc (and (fx> (len h-loc) 0) (sh/file-p h-loc) (sh/file-p a-loc)))
+                (has-sys (and (sh/file-p "/usr/include/libtpms/tpm_library.h")
+                              (or (sh/file-p "/usr/lib64/libtpms.so") (sh/file-p "/usr/lib/x86_64-linux-gnu/libtpms.so")
+                                  (sh/file-p "/usr/lib/libtpms.so") (sh/file-p "/usr/lib64/libtpms.a")
+                                  (sh/file-p "/usr/lib/x86_64-linux-gnu/libtpms.a") (sh/file-p "/usr/lib/libtpms.a"))))
+                (out (sh/path-join td "alien-libtpms-sim")))
+           (cond
+             ((not (sh/file-p src)) (vec 'err "missing tests/os_bpk_tpm_sim.c"))
+             ((null gcc-p) (vec 'skip "gcc not found"))
+             (has-loc
+              (let ((r (sh/exec-cmd (list gcc-p "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                          (cat "-I" (sh/path-join home ".local/include"))
+                                          src a-loc "-lcrypto" "-o" out) "")))
+                (if (and (fx= (at r 0) 0) (sh/exec-p out)) (vec 'ok out)
+                  (vec 'err (cat "failed to compile tests/os_bpk_tpm_sim.c: " (at r 2))))))
+             (has-sys
+              (let ((r (sh/exec-cmd (list gcc-p "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                          src "-ltpms" "-lcrypto" "-o" out) "")))
+                (if (and (fx= (at r 0) 0) (sh/exec-p out)) (vec 'ok out)
+                  (vec 'err (cat "failed to compile tests/os_bpk_tpm_sim.c: " (at r 2))))))
+             (t (vec 'skip "libtpms headers/library not found"))))))))
+
+(def- parse-port-loop ((s str) (i i64) (acc i64) (any bool)) -> i64
+  (if (fx>= i (len s)) (if (and any (fx> acc 0) (fx<= acc 65535)) acc 0)
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57) (fx< acc 100000))
+          (parse-port-loop s (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48)) t)
+        0))))
+
+(def- wait-port-file ((pf str) (tries i64)) -> i64 (!fs-ro !exec !try)
+  (cond
+    ((fx<= tries 0) 0)
+    ((sh/file-p pf)
+     (let ((txt (s/trim (read-file pf))))
+       (if (fx> (len txt) 0) (parse-port-loop txt 0 0 nil)
+         (progn (sh/exec-cmd (list "sleep" "0.02") "") (wait-port-file pf (fx- tries 1))))))
+    (t (progn (sh/exec-cmd (list "sleep" "0.02") "") (wait-port-file pf (fx- tries 1))))))
+
+(def- start-sim ((sim-bin str) (pf str) (td str) (pidf str)) -> i64 (!fs-ro !exec !try)
+  (let* ((sh-body "\"$1\" --port-file \"$2\" --state-dir \"$3\" --timeout-sec 120 >/dev/null 2>&1 & printf '%s\\n' \"$!\" > \"$4\"")
+         (r (sh/exec-cmd (list "/bin/sh" "-c" sh-body "sh" sim-bin pf td pidf) "")))
+    (if (not (fx= (at r 0) 0)) 0 (wait-port-file pf 150))))
+
+(def- wait-and-reap-sim ((pidf str) (force-kill bool)) -> bool (!fs-ro !exec !try)
+  (if (not (sh/file-p pidf)) t
+    (let ((p (s/trim (read-file pidf))))
+      (if (fx= (len p) 0) t
+        (let* ((sh-body (if force-kill
+                            "kill -TERM \"$1\" 2>/dev/null || true; i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 50 ]; do sleep 0.02; i=$((i+1)); done; if kill -0 \"$1\" 2>/dev/null; then kill -KILL \"$1\" 2>/dev/null || true; i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 25 ]; do sleep 0.02; i=$((i+1)); done; fi; ! kill -0 \"$1\" 2>/dev/null"
+                          "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 50 ]; do sleep 0.02; i=$((i+1)); done; if kill -0 \"$1\" 2>/dev/null; then kill -TERM \"$1\" 2>/dev/null || true; i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 50 ]; do sleep 0.02; i=$((i+1)); done; fi; if kill -0 \"$1\" 2>/dev/null; then kill -KILL \"$1\" 2>/dev/null || true; i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 25 ]; do sleep 0.02; i=$((i+1)); done; fi; ! kill -0 \"$1\" 2>/dev/null"))
+               (r (sh/exec-cmd (list "/bin/sh" "-c" sh-body "sh" p) "")))
+          (fx= (at r 0) 0))))))
+
+;; Command-checked Stage 1 replay transport: each entry is (vec expected-cmd status rsp).
+(struct RecS1 (entries (vec (vec any))) (idx i64) (need bool) (cap str) (bad bool))
+
+(def- rec-s1-send ((st0 any) (cmd str)) -> ts1/TpmTxRes
+  (let* ((st st0) (es (recs1-entries st)) (i (recs1-idx st)))
+    (cond
+      ((or (recs1-need st) (recs1-bad st)) (ts1/make-tpmtxres st 3 "" "__NEED__"))
+      ((fx< i (len es))
+       (let ((e (at es i)))
+         (if (not (equal (at e 0) cmd))
+             (ts1/make-tpmtxres (make-recs1 es i nil "" t) 2 "" "replay cmd mismatch")
+           (ts1/make-tpmtxres (make-recs1 es (fx+ i 1) nil "" nil) (at e 1) (at e 2)
+                              (if (fx= (at e 1) 0) "" "injected")))))
+      (t (ts1/make-tpmtxres (make-recs1 es i t cmd nil) 3 "" "__NEED__")))))
+
+(def- rec-s1-cancel ((st0 any)) -> (pair any bool) (cons st0 (not (recs1-need st0))))
+(def- mk-s1-tx () -> ts1/TpmTransport (ts1/make-tpmtransport rec-s1-send rec-s1-cancel))
+
+(def- drive-s1 ((fd i64) (op (fn (ts1/TpmS1State) ts1/TpmS1Res))
+                (rev-es (list (vec any))) (steps i64)) -> (pair ts1/TpmS1Res i64) !io
+  (if (fx> steps 700)
+      (cons (ts1/make-tpms1res (ts1/tpm-s1-init nil) 2 "" -1 "step limit") steps)
+    (let* ((es (vec-from-entries (reverse rev-es)))
+           (st0 (ts1/tpm-s1-init (make-recs1 es 0 nil "" nil)))
+           (r (funcall op st0))
+           (rst (ts1/tpms1state-tx-state (ts1/tpms1res-state r))))
+      (cond
+        ((recs1-bad rst) (cons (ts1/make-tpms1res (ts1/tpm-s1-init nil) 2 "" -3 "replay cmd mismatch") steps))
+        ((not (recs1-need rst))
+         (if (not (fx= (recs1-idx rst) (len es)))
+             (cons (ts1/make-tpms1res (ts1/tpm-s1-init nil) 2 "" -4 "unconsumed s1 replay entries") steps)
+           (cons r steps)))
+        (t (let* ((cmd (recs1-cap rst)) (rsp (sim-xchg-raw fd cmd)))
+             (if (fx< (len rsp) 10)
+                 (cons (ts1/make-tpms1res (ts1/tpm-s1-init nil) 2 "" -2 "sim io fail") steps)
+               (drive-s1 fd op (cons (vec cmd 0 rsp) rev-es) (fx+ steps 1)))))))))
+
+(def- direct-s1-read-rec ((fd i64) (tx ts1/TpmTransport) (sec ts1/TpmSecrets) (nv-h i64) (sz i64)) -> str !io
+  (let* ((nm (tw/tpm-inv-pinned-name nv-h 195))
+         (d (drive-s1 fd (lambda ((s ts1/TpmS1State)) -> ts1/TpmS1Res (ts1/tpm-s1-authread-nv tx s sec nv-h nm sz)) nil 0)))
+    (if (fx= (ts1/tpms1res-status (car d)) (be/BE-ST-OK)) (ts1/tpms1res-bytes (car d)) "")))
+
+(def- direct-s1-read-ctr ((fd i64) (tx ts1/TpmTransport) (sec ts1/TpmSecrets) (nv-h i64)) -> i64 !io
+  (let ((raw (direct-s1-read-rec fd tx sec nv-h 8)))
+    (if (fx= (len raw) 8) (fx+ (fxshl (rd-be32 raw 0) 32) (rd-be32 raw 4)) -1)))
+
+;; Parse u64_le generation from a raw 72-byte TPM-H-FRESH AUTHREAD record (-1 on wrong length).
+(def- parse-raw-fresh-gen ((raw str)) -> i64
+  (if (fx= (len raw) 72) (bc/bpk-rd-u64 raw 0) -1))
+
+;; ---------------------------------------------------------------------------
+;; 2. Command-checked pure replay KeystoreBackend wrapping unmodified os_keystore_tpm.aln
+;; ---------------------------------------------------------------------------
+
+(struct RecRt (entries (vec (vec any))) (idx i64) (need bool) (cap str) (bad bool))
+
+(def- rec-rt-send ((st0 any) (cmd str) (_dur-ms i64)) -> kt/TpmRtTxRes
+  (let* ((st st0) (es (recrt-entries st)) (i (recrt-idx st)))
+    (cond
+      ((or (recrt-need st) (recrt-bad st)) (kt/make-tpmrttxres st 1 "" "__NEED__"))
+      ((fx< i (len es))
+       (let ((e (at es i)))
+         (if (not (equal (at e 0) cmd))
+             (kt/make-tpmrttxres (make-recrt es i nil "" t) 2 "" "replay cmd mismatch")
+           (kt/make-tpmrttxres (make-recrt es (fx+ i 1) nil "" nil) (at e 1) (at e 2)
+                               (if (fx= (at e 1) 0) "" "hostile")))))
+      (t (kt/make-tpmrttxres (make-recrt es i t cmd nil) 1 "" "__NEED__")))))
+
+(def- det-rng ((st0 any) (n i64)) -> kt/TpmRtRngRes
+  (let* ((ctr st0) (h (sha256 (cat "M7-LIVE-RNG-" (str ctr)))))
+    (kt/make-tpmrtrngres (fx+ ctr 1) t (sub h 0 n))))
+
+(def- det-now ((st0 any)) -> i64 (fx+ 200000 (fx* (recrt-idx st0) 1000)))
+(def- det-persist ((st0 any) (_hist (list i64))) -> (pair any bool) (cons st0 t))
+(def- mk-rt-tx () -> kt/TpmRtTransport (kt/make-tpmrttransport rec-rt-send det-rng det-now det-persist))
+
+(struct LiveM5St (rt kt/TpmRtState))
+
+(def- live-m5-init ((cfg kt/TpmRtConfig) (sec kt/TpmRtSecrets) (es (vec (vec any))) (seed i64)) -> LiveM5St
+  (make-livem5st (res/ok-val (kt/tpm-rt-init cfg sec (make-recrt es 0 nil "" nil) seed 200000))))
+
+(def- live-m5-need-p ((st0 any)) -> bool (recrt-need (kt/tpmrtstate-tx-state (livem5st-rt st0))))
+(def- live-m5-bad-p ((st0 any)) -> bool (recrt-bad (kt/tpmrtstate-tx-state (livem5st-rt st0))))
+(def- live-m5-idx ((st0 any)) -> i64 (recrt-idx (kt/tpmrtstate-tx-state (livem5st-rt st0))))
+(def- live-m5-cap ((st0 any)) -> str (recrt-cap (kt/tpmrtstate-tx-state (livem5st-rt st0))))
+
+(def- mk-live-m5-be ((rt-be be/KeystoreBackend)) -> be/KeystoreBackend
+  (let ((w-br (lambda ((r be/BeRes)) -> be/BeRes
+                (be/make-beres (make-livem5st (be/beres-state r)) (be/beres-status r) (be/beres-bytes r) (be/beres-num r) (be/beres-err r))))
+        (w-fr (lambda ((r be/BeFreshRes)) -> be/BeFreshRes
+                (be/make-befreshres (make-livem5st (be/befreshres-state r)) (be/befreshres-status r) (be/befreshres-fresh r) (be/befreshres-err r)))))
+    (be/make-keystorebackend
+      (be/keystorebackend-caps rt-be)
+      (lambda (st) (funcall w-br ((be/keystorebackend-root-secret rt-be) (livem5st-rt st))))
+      (lambda (st) (funcall w-br ((be/keystorebackend-close-root rt-be) (livem5st-rt st))))
+      (lambda (st) (funcall w-br ((be/keystorebackend-anchor-read rt-be) (livem5st-rt st))))
+      (lambda (st wr d) (funcall w-br ((be/keystorebackend-anchor-write rt-be) (livem5st-rt st) wr d)))
+      (lambda (st cid) (funcall w-br ((be/keystorebackend-counter-read rt-be) (livem5st-rt st) cid)))
+      (lambda (st wr cid) (funcall w-br ((be/keystorebackend-counter-step rt-be) (livem5st-rt st) wr cid)))
+      (lambda (st cid) (funcall w-br ((be/keystorebackend-counter-bound rt-be) (livem5st-rt st) cid)))
+      (lambda (st sid) (funcall w-fr ((be/keystorebackend-fresh-read rt-be) (livem5st-rt st) sid)))
+      (lambda (st wr sid dig) (funcall w-br ((be/keystorebackend-fresh-prepare rt-be) (livem5st-rt st) wr sid dig)))
+      (lambda (st wr sid gen dig) (funcall w-br ((be/keystorebackend-fresh-commit rt-be) (livem5st-rt st) wr sid gen dig)))
+      (lambda (st sid) (funcall w-br ((be/keystorebackend-salt-read rt-be) (livem5st-rt st) sid)))
+      (lambda (st wr d) (funcall w-br ((be/keystorebackend-salt-write rt-be) (livem5st-rt st) wr d)))
+      (lambda (st rid) (funcall w-br ((be/keystorebackend-record-read rt-be) (livem5st-rt st) rid)))
+      (lambda (st wr rid d) (funcall w-br ((be/keystorebackend-record-write rt-be) (livem5st-rt st) wr rid d)))
+      (lambda (st n) (funcall w-br ((be/keystorebackend-random rt-be) (livem5st-rt st) n))))))
+
+(def- tpm-cmd-cc ((cmd str)) -> i64 (if (fx>= (len cmd) 10) (rd-be32 cmd 6) -1))
+(def- tpm-rsp-rc ((rsp str)) -> i64 (if (fx>= (len rsp) 10) (rd-be32 rsp 6) -1))
+
+;; Live TPM command exchange supporting clean pass-through OR forged timeout ONLY after real libtpms returned TPM_RC_SUCCESS
+;; on the k-th TPM2_NV_Write targeting TPM-H-FRESH (verifies real commit happened before substituting status=3!).
+(def- m7-xchg ((fd i64) (cmd str) (fault-nw-idx i64) (nw-seen i64)) -> (vec any) !io
+  (let* ((cc (tpm-cmd-cc cmd))
+         (is-nw (and (fx= cc (tw/TPM-CC-NV-WRITE)) (fx>= (len cmd) 18) (fx= (rd-be32 cmd 14) (tw/TPM-H-FRESH))))
+         (nw1 (if is-nw (fx+ nw-seen 1) nw-seen))
+         (rsp (sim-xchg-raw fd cmd)))
+    (if (and is-nw (fx> fault-nw-idx 0) (fx= nw1 fault-nw-idx))
+        (if (fx= (tpm-rsp-rc rsp) 0)
+            (vec (vec cmd 3 "") nw1 t)
+          (vec (vec cmd 2 "") nw1 nil))
+      (vec (vec cmd 0 rsp) nw1 (fx>= (len rsp) 10)))))
+
+;; Command-exact pure-replay driver: fails closed via error on step-limit exhaustion, command mismatch, or unconsumed entries!
+(def- drive-m5 ((fd i64) (cfg kt/TpmRtConfig) (sec kt/TpmRtSecrets) (seed i64) (fault-nw i64)
+                (hws-tmpl ks/HwLockState) (op (fn (ks/HwLockState) any)) (get-hws (fn (any) ks/HwLockState))
+                (rev-es (list (vec any))) (nw-seen i64) (steps i64)) -> any !io
+  (if (fx> steps 200) (error "m5_tpm_sim: drive-m5 exceeded 200-step budget")
+    (let* ((es (vec-from-entries (reverse rev-es)))
+           (lm0 (live-m5-init cfg sec es seed))
+           (hws0 (ks/ks-hw-with-be hws-tmpl lm0 (ks/hwlockstate-frozen hws-tmpl)))
+           (out (funcall op hws0))
+           (hws-out (funcall get-hws out))
+           (be-out (ks/hwlockstate-be-state hws-out)))
+      (cond
+        ((live-m5-bad-p be-out) (error "m5_tpm_sim: drive-m5 replay command mismatch"))
+        ((not (live-m5-need-p be-out))
+         (if (not (fx= (live-m5-idx be-out) (len es)))
+             (error "m5_tpm_sim: drive-m5 left unconsumed replay entries")
+           out))
+        (t (let* ((cmd (live-m5-cap be-out))
+                  (xr (m7-xchg fd cmd fault-nw nw-seen)))
+             (if (not (at xr 2)) (error "m5_tpm_sim: libtpms exchange failed or fault-target NV_Write did not return TPM_RC_SUCCESS")
+               (drive-m5 fd cfg sec seed fault-nw hws-tmpl op get-hws
+                         (cons (at xr 0) rev-es) (at xr 1) (fx+ steps 1)))))))))
+
+(def- no-retry () -> bool nil)
+
+(def- roll-range ((st ops2/CredRolloverState) (seed str) (lin str) (i i64) (to i64)) -> ops2/CredRolloverState
+  (if (fx>= i to) st
+    (roll-range (res/ok-val (ops2/ops-cred-rollover-step st i seed lin
+                                                         (lambda (idx cr) (fx= (len cr) 32))
+                                                         (lambda (idx cr) (fx= (len cr) 32))
+                                                         (lambda (s) t)))
+                seed lin (fx+ i 1) to)))
+
+;; ---------------------------------------------------------------------------
+;; 3. Shared fixtures (keys, AOSA1, BootHandoff, M5 context)
+;; ---------------------------------------------------------------------------
+
+(struct DemoKey (tk bc/TrustKey) (id str) (ed-sk str) (ml-sk str))
+
+(def- mk-demo-key ((seed-id i64) (role i64)) -> DemoKey
+  (let* ((ed-sd (c/sha256 (cat "M7-ED-" (str seed-id))))
+         (ed-pk (res/ok-val (c/ed25519-public-key ed-sd)))
+         (ml-sd (c/sha256 (cat "M7-ML-" (str seed-id))))
+         (ml-kp (res/ok-val (md/mldsa-keygen 65 ml-sd)))
+         (ml-pk (md/keypair-pk ml-kp))
+         (kid (bc/bpk-key-id ed-pk ml-pk)))
+    (make-demokey (bc/make-trustkey kid role ed-pk ml-pk) kid ed-sd ml-sd)))
+
+(def- sign-stmt ((dk DemoKey) (stmt str)) -> str
+  (let* ((es (res/ok-val (c/ed25519-sign (demokey-ed-sk dk) stmt)))
+         (ms (res/ok-val (md/mldsa-sign-deterministic 65 (demokey-ml-sk dk) stmt "AOSTS1"))))
+    (bc/bpk-sigblock-encode (list (bc/make-sigentry (demokey-id dk) es ms)))))
+
+(def- mk-aosa1 ((aid str) (svn i64) (pub-pin str) (entry-bytes str) (res-bytes str)) -> str
+  (let* ((ecid (bb/bpk-blob-cid entry-bytes 4096))
+         (rcid (bb/bpk-blob-cid res-bytes 4096))
+         (am (bc/make-appmanifest aid 1 0 0 svn 1 4096 4 3 pub-pin 2 2 1 0 1
+                                  (list (bc/make-appentry 2 ecid (len entry-bytes) "main"))
+                                  (list (bc/make-appresource "icon.svg" 1 0 rcid (len res-bytes)))
+                                  (list (bc/make-fsrequest 1 "private" 1 3 1 1 0 0 0))
+                                  (list (bc/make-netrequest 1 1 16 4 1 1 1 443 443 2 1 4096 4096 0 "" "api.example.com" 0))
+                                  nil nil nil "Live M7 App")))
+    (bc/bpk-aosa1-encode am)))
+
+(def- mk-broker ((dev-id str) (lin str) (aost str) (root-r str) (sec ts1/TpmSecrets) (b be/KeystoreBackend) (boot-id i64))
+  -> ks/KsBroker
+  (let* ((au (bc/bpk-aosu1-encode
+               (bc/make-releasemanifest 1 2 1 1 1 1 1 1 4096 3 60000 0 (c/sha256 "K") 4096
+                                        (c/sha256 "I") 4096 (c/sha256 "P") (c/sha256 "BS") (bc/bpk-zero32)
+                                        (c/sha256 "IN") (bc/bpk-zero32) (c/sha256 "H") (bc/bpk-zero32)
+                                        (bc/bpk-zero32) nil "v1")))
+         (r0 (ctl/make-bootcontrol 0 1 1 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (c/sha256 au) (bc/bpk-zero32) 1 0 1 0))
+         (ho (bc/make-boothandoff
+               au 0 (be/BE-MODE-VENDOR) 1 1 100 100 10 boot-id 1 (s/repeat "N" 16) 0 3 60000
+               0 0 0 0 0 0 1 dev-id lin 1 1 0 0 aost "AOST1" "" 1 0
+               2 (ctl/bpk-aosc-encode r0) (ctl/BPK-ST-GOOD) 0 0 ""
+               5000 30000 nil (c/sha256 "AM") (c/sha256 "BM") 1048576 (list (bc/make-ramspan 1048576 4096)) 2097152 4096 3145728 12288 4096
+               (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 3) (bc/bpk-empty-rv 1) 1 2
+               (cat (bytes-byte 0) (bytes-byte 11) (c/sha256 "SRK")) 0 1 1 2 3 4 5 6))
+         (sp (res/ok-val (bc/bpk-secret-page-encode
+                           (list (bc/make-secretentry (bc/BPK-SEC-CDI) (c/sha256 (cat "M7-CDI" root-r)))
+                                 (bc/make-secretentry (bc/BPK-SEC-SVENDOR) (ts1/tpmsecrets-s-vendor sec))
+                                 (bc/make-secretentry (bc/BPK-SEC-SREC) (ts1/tpmsecrets-s-rec sec))
+                                 (bc/make-secretentry (bc/BPK-SEC-BIND) (ts1/tpmsecrets-bind-auth sec))
+                                 (bc/make-secretentry (bc/BPK-SEC-DSK) (c/sha256 (cat "M7-DSK" root-r)))
+                                 (bc/make-secretentry (bc/BPK-SEC-STAGE1-SEED) (c/sha256 (cat "M7-SD" root-r))))))))
+    (res/ok-val (ks/ks-broker-init ho sp (be/keystorebackend-caps b) 0))))
+
+(struct LiveCtx
+  (fd i64) (tx ts1/TpmTransport) (ev i64) (lin str) (aost str) (dev-id str) (uuid str)
+  (root-r str) (sec ts1/TpmSecrets) (rt-sec kt/TpmRtSecrets) (rt-cfg kt/TpmRtConfig)
+  (b be/KeystoreBackend) (br ks/KsBroker) (hws ks/HwLockState) (agg ku/AggFreshCoord)
+  (ca-cm2 str) (uk ku/UserKeystore) (w-last str) (reg pi/PkgRegistry)
+  (adm-cap ks/KeystoreCapRecord) (k-store DemoKey) (k-pub1 DemoKey) (k-pub2 DemoKey)
+  (store-keys (list pi/PkgSigKey)) (ceils pi/InstallCeilings) (con-ok pi/InstallConsentPort))
+
+;; ---------------------------------------------------------------------------
+;; 4. Per-group certification steps (LM1..LM6, each <= 120 LOC)
+;; ---------------------------------------------------------------------------
+
+;; LM1: Real libtpms 10-step Stage-1 PROVISION -> MODE-VENDOR -> AOSHF-AGG1 Root 23 reconcile -> live AlienFS AOSK
+;;      commit via uf-agg-aosk-update, verified by BOTH direct Stage-1 AUTHREAD AND live os_keystore_fs_bridge/ks-fs-snapshot!
+(def- run-lm1 ((fd i64)) -> (pair bool LiveCtx) !io
+  (let* ((tx (mk-s1-tx)) (ev 195)
+         (lin (sha256 "M7-LIVE-LINEAGE")) (aost (sha256 "M7-LIVE-AOST1"))
+         (close-dig (sha256 (cat "AOSPC1" (bytes-byte 0) "seed-closed")))
+         (dev-id (sha256 "M7-LIVE-DEV-ID")) (uuid (sub (sha256 "M7-LIVE-STORE-UUID") 0 16))
+         (dp2 (drive-s1 fd (lambda ((s ts1/TpmS1State)) -> ts1/TpmS1Res (ts1/tpm-s1-pcr-read-one tx s 2)) nil 0))
+         (dp4 (drive-s1 fd (lambda ((s ts1/TpmS1State)) -> ts1/TpmS1Res (ts1/tpm-s1-pcr-read-one tx s 4)) nil 0))
+         (dp7 (drive-s1 fd (lambda ((s ts1/TpmS1State)) -> ts1/TpmS1Res (ts1/tpm-s1-pcr-read-one tx s 7)) nil 0))
+         (p2 (ts1/tpms1res-bytes (car dp2))) (p4 (ts1/tpms1res-bytes (car dp4))) (p7 (ts1/tpms1res-bytes (car dp7)))
+         (dph0 (drive-s1 fd (lambda ((s ts1/TpmS1State)) -> ts1/TpmS1Res (ts1/tpm-s1-disable-ph tx s)) nil 0))
+         (dpr (drive-s1 fd (lambda ((s ts1/TpmS1State)) -> ts1/TpmS1Res (ts1/tpm-s1-provision tx s lin aost p2 p4 p7 close-dig ev)) nil 0))
+         (rst1 (sim-ctrl fd 2))
+         (dph1 (drive-s1 fd (lambda ((s ts1/TpmS1State)) -> ts1/TpmS1Res (ts1/tpm-s1-disable-ph tx s)) nil 0))
+         (dun (drive-s1 fd (lambda ((s ts1/TpmS1State)) -> ts1/TpmS1Res (ts1/tpm-s1-unseal-seed tx s p2 p4 p7 close-dig)) nil 0))
+         (root-r (ts1/tpms1res-bytes (car dun)))
+         (sec (res/ok-val (ts1/tpm-s1-derive-secrets root-r lin)))
+         (rt-sec (kt/make-tpmrtsecrets (ts1/tpmsecrets-s-vendor sec) (ts1/tpmsecrets-s-rec sec) (ts1/tpmsecrets-bind-auth sec)))
+         (rt-cfg (kt/make-tpmrtconfig 1 1 ev 3 0 64 64 3600000 1000000))
+         (b (mk-live-m5-be (kt/tpm-rt-backend (mk-rt-tx))))
+         (br0 (mk-broker dev-id lin aost root-r sec b 1))
+         (hws0 (res/ok-val (ks/ks-hw-init (live-m5-init rt-cfg rt-sec (vec) 10) 1 1 uuid)))
+         (c-aosk0 (sha256 "M7-AOSK-GEN0")) (c-pkg0 (sha256 "M7-PKG-GEN0")) (c-un0 (sha256 "M7-UNLOCK-GEN0"))
+         (agg0 (res/ok-val (ku/uf-agg-init uuid 0 1 c-aosk0 0 c-pkg0 0 c-un0 t)))
+         (cm0 (ku/uf-agg-commit-digest uuid 0 1 c-aosk0 0 c-pkg0 0 c-un0))
+         (fp0 (drive-m5 fd rt-cfg rt-sec 50 0 hws0
+                        (lambda ((h ks/HwLockState)) -> any
+                          (let ((r ((be/keystorebackend-fresh-prepare b) (ks/hwlockstate-be-state h) (be/BE-WRITER-VENDOR) 1 cm0)))
+                            (cons (ks/ks-hw-with-be h (be/beres-state r) nil) r)))
+                        (lambda ((r any)) -> ks/HwLockState (car r)) nil 0 0))
+         (fc0 (drive-m5 fd rt-cfg rt-sec 60 0 hws0
+                        (lambda ((h ks/HwLockState)) -> any
+                          (let ((r ((be/keystorebackend-fresh-commit b) (ks/hwlockstate-be-state h) (be/BE-WRITER-VENDOR) 1 1 cm0)))
+                            (cons (ks/ks-hw-with-be h (be/beres-state r) nil) r)))
+                        (lambda ((r any)) -> ks/HwLockState (car r)) nil 0 0))
+         (rec0 (drive-m5 fd rt-cfg rt-sec 100 0 hws0
+                         (lambda ((h ks/HwLockState)) -> any (ku/uf-agg-reconcile b h agg0))
+                         (lambda ((r any)) -> ks/HwLockState (car r)) nil 0 0))
+         (hws1 (car rec0)) (agg1 (car (res/ok-val (cdr rec0))))
+         (c-aosk1 (sha256 "M7-AOSK-CAT-GEN2"))
+         (aosk-r1 (drive-m5 fd rt-cfg rt-sec 200 0 hws1
+                            (lambda ((h ks/HwLockState)) -> any (ku/uf-agg-aosk-update b h agg1 c-aosk1 (lambda () (ku/PERSIST-OK))))
+                            (lambda ((r any)) -> ks/HwLockState (at r 0)) nil 0 0))
+         (hws2 (at aosk-r1 0)) (agg2 (at aosk-r1 1))
+         ;; Audit live TPM-H-FRESH via BOTH Stage-1 AUTHREAD AND live AlienFS os_keystore_fs_bridge/ks-fs-snapshot!
+         (snap-r (drive-m5 fd rt-cfg rt-sec 250 0 hws2
+                           (lambda ((h ks/HwLockState)) -> any (ksfs/ks-fs-snapshot b h))
+                           (lambda ((r any)) -> ks/HwLockState (car r)) nil 0 0))
+         (fs-snap (cdr snap-r))
+         (raw-f2 (direct-s1-read-rec fd tx sec (tw/TPM-H-FRESH) 72))
+         (ca-cm2 (ksfs/ks-fs-commit-fn uuid 2 c-aosk1))
+         (exp-c2 (ku/uf-agg-commit-digest uuid 0 2 ca-cm2 0 c-pkg0 0 c-un0))
+         (ok (chk (and (fx= (ts1/tpms1res-status (car dp2)) (be/BE-ST-OK))
+                       (fx= (ts1/tpms1res-status (car dp4)) (be/BE-ST-OK))
+                       (fx= (ts1/tpms1res-status (car dp7)) (be/BE-ST-OK))
+                       (fx= (ts1/tpms1res-status (car dph0)) (be/BE-ST-OK))
+                       (fx= (ts1/tpms1res-status (car dpr)) (be/BE-ST-OK)) rst1
+                       (fx= (ts1/tpms1res-status (car dph1)) (be/BE-ST-OK))
+                       (fx= (ts1/tpms1res-status (car dun)) (be/BE-ST-OK))
+                       (fx= (be/beres-status (cdr fp0)) (be/BE-ST-OK))
+                       (fx= (be/beres-status (cdr fc0)) (be/BE-ST-OK))
+                       (res/ok-p (cdr rec0)) (fx= (cdr (res/ok-val (cdr rec0))) 0)
+                       (res/ok-p (at aosk-r1 2)) (fx= (ku/aggfreshcoord-agg-gen agg2) 2)
+                       (equal (ku/aggfreshcoord-c-aosk agg2) ca-cm2)
+                       (equal fs-snap (fraw/make-flashanchorsnapshot t 2 exp-c2 (bc/bpk-zero32) nil))
+                       (fx= (parse-raw-fresh-gen raw-f2) 2) (equal (sub raw-f2 8 40) exp-c2))
+                  "LM1: Real libtpms PROVISION -> MODE-VENDOR -> AOSHF-AGG1 Root 23 -> AOSK commit + ks-fs-snapshot & AUTHREAD (gen=2)" t))
+         (salt (sha256 "M7-USER-SALT"))
+         (gen-meta (ku/make-unlockmeta uuid 0 1 0 3 0 500 5000 0 0 64 1 1 salt (s/repeat "0" 16)))
+         (uk0 (res/ok-val (ku/uf-ks-init br0 "" gen-meta agg2 (car snap-r) nil t)))
+         (k-store (mk-demo-key 1 (pi/PKG-ROLE-STORE)))
+         (k-pub1 (mk-demo-key 2 (pi/PKG-ROLE-PUBLISHER)))
+         (k-pub2 (mk-demo-key 3 (pi/PKG-ROLE-PUBLISHER)))
+         (m-adm (ks/ks-cap-mint-admin-pkg br0 1 0))
+         (ceils (pi/make-installceilings t 3 15 4095 15 7 3 3 1 t 1 16 4 1 1 1 443 443 8 4 65536 65536 0 1 1 "api.example.com" ""))
+         (con-ok (pi/make-installconsentport t (lambda (op dom aid ad gd cls) (res/Ok (vec 9101 3 1 1))))))
+    (cons ok (make-livectx fd tx ev lin aost dev-id uuid root-r sec rt-sec rt-cfg b (car m-adm) (car snap-r) agg2 ca-cm2
+                           uk0 "" (pi/pkg-reg-new uuid) (res/ok-val (cdr m-adm)) k-store k-pub1 k-pub2
+                           (res/ok-val (pi/pkg-sig-prepare-list (list (demokey-tk k-store)))) ceils con-ok))))
+
+;; LM2: Live libtpms M5a enroll (2->3), wrong-pw fail-before-verify (3->4, direct AUTHREAD proves fails=1 BEFORE unlock!),
+;;      correct unlock (4->5->6), Display Lock Fence (bad boot/epoch rejected, 4->1), dom=18 vaultd Root 21 AEAD
+;;      (KC-AFU & positive session round-trip), lock (3->2), ERR_LOCKED, re-unlock (6->7->8) & stale-epoch session refusal!
+(def- run-lm2 ((ctx LiveCtx) (prev bool)) -> (pair bool LiveCtx) !io
+  (let* ((fd (livectx-fd ctx)) (tx (livectx-tx ctx)) (sec (livectx-sec ctx))
+         (cfg (livectx-rt-cfg ctx)) (rsec (livectx-rt-sec ctx)) (b (livectx-b ctx))
+         (br0 (livectx-br ctx)) (uk0 (livectx-uk ctx))
+         (ep-port (ku/make-enrollreceiptport t (lambda (di we en) (res/Ok 7771))))
+         (enr-r (drive-m5 fd cfg rsec 300 0 (ku/userkeystore-hws uk0)
+                          (lambda ((h ks/HwLockState)) -> any
+                            (ku/uf-ks-enroll br0 b (res/ok-val (ku/uf-ks-sync-fresh uk0 (ku/userkeystore-agg uk0) h))
+                                             "live-tpm-secret" ep-port "n00000000001" (lambda (w) (ku/PERSIST-OK)) no-retry))
+                          (lambda ((r any)) -> ks/HwLockState (ku/userkeystore-hws (car r))) nil 0 0))
+         (uk1 (car enr-r)) (w-enr (res/ok-val (cdr enr-r)))
+         ;; Wrong passphrase -> fail-before-verify commits fails=1 at gen=4 BEFORE correct unlock; verify via direct AUTHREAD!
+         (ul-bad (drive-m5 fd cfg rsec 400 0 (ku/userkeystore-hws uk1)
+                           (lambda ((h ks/HwLockState)) -> any
+                             (ku/uf-ks-unlock br0 b (res/ok-val (ku/uf-ks-sync-fresh uk1 (ku/userkeystore-agg uk1) h))
+                                              "wrong-pass" 1000 10 "nc0000000001" "nr0000000001" (lambda (w) (ku/PERSIST-OK)) no-retry))
+                           (lambda ((r any)) -> ks/HwLockState (ku/userkeystore-hws (car r))) nil 0 0))
+         (uk-f1 (car ul-bad))
+         (raw-f4 (direct-s1-read-rec fd tx sec (tw/TPM-H-FRESH) 72))
+         (exp-c4 (ku/uf-agg-commit-digest (livectx-uuid ctx) 0 2 (livectx-ca-cm2 ctx) 0 (ku/aggfreshcoord-c-pkg (ku/userkeystore-agg uk-f1))
+                                          2 (ku/aggfreshcoord-c-unlock (ku/userkeystore-agg uk-f1))))
+         ;; Correct unlock (charge 4->5, reset 5->6) + bound Display Lock Fence (wrong boot & wrong epoch ack MUST fail!)
+         (ul-ok (drive-m5 fd cfg rsec 500 0 (ku/userkeystore-hws uk-f1)
+                          (lambda ((h ks/HwLockState)) -> any
+                            (ku/uf-ks-unlock br0 b (res/ok-val (ku/uf-ks-sync-fresh uk-f1 (ku/userkeystore-agg uk-f1) h))
+                                             "live-tpm-secret" 2000 10 "nc0000000002" "nr0000000002" (lambda (w) (ku/PERSIST-OK)) no-retry))
+                          (lambda ((r any)) -> ks/HwLockState (ku/userkeystore-hws (car r))) nil 0 0))
+         (uk-disp (car ul-ok)) (ep-d (ku/userkeystore-lock-epoch uk-disp))
+         (bad-ack-b (ku/uf-ks-complete-unlock-display uk-disp 99 ep-d t))
+         (bad-ack-e (ku/uf-ks-complete-unlock-display uk-disp 1 (fx+ ep-d 1) t))
+         (uk-un (res/ok-val (ku/uf-ks-complete-unlock-display uk-disp 1 ep-d t)))
+         (ep1 (ku/userkeystore-lock-epoch uk-un))
+         ;; Mint dom=18 vaultd cap: seal & positively unseal BOTH KC-AFU and KC-UNLOCKED session while unlocked!
+         (m-v (ks/ks-cap-mint-user br0 18 1 (fxor (ks/KS-CLASS-AFU) (ks/KS-CLASS-UNLOCKED)) (fxor (ks/KS-OP-SEAL) (ks/KS-OP-UNSEAL)) 0))
+         (br1 (car m-v)) (cap-v (res/ok-val (cdr m-v)))
+         (s-afu (ku/uf-ks-seal br1 uk-un cap-v 18 1 (ks/KS-CLASS-AFU) ep1 0 "v-afu" "n00000000002" "aad" "vault-live-afu"))
+         (s-ses (ku/uf-ks-seal-session (car s-afu) uk-un cap-v 18 1 ep1 0 "v-ses" "n00000000003" "aad" "vault-live-ses"))
+         (ct-ses (ku/userkeyres-data (res/ok-val (cdr s-ses))))
+         (ses-pos (ku/uf-ks-unseal-session (car s-ses) uk-un cap-v 18 1 ep1 0 "v-ses" "n00000000003" "aad" ct-ses))
+         ;; Lock (1->3->2): KC-UNLOCKED fails ERR_LOCKED while KC-AFU stays accessible; re-unlock (6->7->8) rejects stale ep1!
+         (uk-lkg (res/ok-val (ku/uf-ks-begin-lock uk-un)))
+         (uk-lkd (res/ok-val (ku/uf-ks-finish-lock uk-lkg 1 (ku/userkeystore-lock-epoch uk-lkg) t)))
+         (ul-lkd-deny (ku/uf-ks-unseal-session (car ses-pos) uk-lkd cap-v 18 1 (ku/userkeystore-lock-epoch uk-lkd) 0 "v-ses" "n00000000003" "aad" ct-ses))
+         (afu-lkd-ok (ku/uf-ks-unseal (car ul-lkd-deny) uk-lkd cap-v 18 1 (ks/KS-CLASS-AFU) 0 0 "v-afu" "n00000000002" "aad" (ku/userkeyres-data (res/ok-val (cdr s-afu)))))
+         (reul (drive-m5 fd cfg rsec 550 0 (ku/userkeystore-hws uk-lkd)
+                         (lambda ((h ks/HwLockState)) -> any
+                           (ku/uf-ks-unlock (car afu-lkd-ok) b (res/ok-val (ku/uf-ks-sync-fresh uk-lkd (ku/userkeystore-agg uk-lkd) h))
+                                            "live-tpm-secret" 4000 10 "nc0000000003" "nr0000000003" (lambda (w) (ku/PERSIST-OK)) no-retry))
+                         (lambda ((r any)) -> ks/HwLockState (ku/userkeystore-hws (car r))) nil 0 0))
+         (uk-un2 (res/ok-val (ku/uf-ks-complete-unlock-display (car reul) 1 (ku/userkeystore-lock-epoch (car reul)) t)))
+         (w-reul (res/ok-val (cdr reul)))
+         (ep2 (ku/userkeystore-lock-epoch uk-un2))
+         (ses-stale-ep (ku/uf-ks-unseal-session (car afu-lkd-ok) uk-un2 cap-v 18 1 ep1 0 "v-ses" "n00000000003" "aad" ct-ses))
+         (ses-cross-ep (ku/uf-ks-unseal-session (car ses-stale-ep) uk-un2 cap-v 18 1 ep2 0 "v-ses" "n00000000003" "aad" ct-ses))
+         (uk-lkd2 (res/ok-val (ku/uf-ks-finish-lock (res/ok-val (ku/uf-ks-begin-lock uk-un2)) 1 (fx+ ep2 1) t)))
+         (raw-f8 (direct-s1-read-rec fd tx sec (tw/TPM-H-FRESH) 72))
+         (ok (chk (and (res/ok-p (cdr enr-r)) (fx= (len w-enr) 160)
+                       (res/err-p (cdr ul-bad)) (equal (sys/os-err-code (res/err-err (cdr ul-bad))) "ERR_AUTH")
+                       (fx= (ku/unlockmeta-fails (ku/userkeystore-meta uk-f1)) 1)
+                       (fx= (parse-raw-fresh-gen raw-f4) 4) (equal (sub raw-f4 8 40) exp-c4)
+                       (res/ok-p (cdr ul-ok)) (res/err-p bad-ack-b) (res/err-p bad-ack-e)
+                       (res/ok-p (cdr ses-pos)) (equal (ku/userkeyres-data (res/ok-val (cdr ses-pos))) "vault-live-ses")
+                       (res/err-p (cdr ul-lkd-deny)) (equal (sys/os-err-code (res/err-err (cdr ul-lkd-deny))) "ERR_LOCKED")
+                       (res/ok-p (cdr afu-lkd-ok)) (equal (ku/userkeyres-data (res/ok-val (cdr afu-lkd-ok))) "vault-live-afu")
+                       (res/ok-p (cdr reul)) (res/err-p (cdr ses-stale-ep)) (res/err-p (cdr ses-cross-ep))
+                       (fx= (parse-raw-fresh-gen raw-f8) 8))
+                  "LM2: Live libtpms M5a enroll, fails=1 AUTHREAD(gen=4), Display Lock Fence, positive/cross-epoch vaultd AEAD (gen=8)" prev)))
+    (cons ok (make-livectx fd tx (livectx-ev ctx) (livectx-lin ctx) (livectx-aost ctx) (livectx-dev-id ctx)
+                           (livectx-uuid ctx) (livectx-root-r ctx) sec rsec cfg b (car ses-cross-ep)
+                           (ku/userkeystore-hws uk-lkd2) (ku/userkeystore-agg uk-lkd2) (livectx-ca-cm2 ctx)
+                           uk-lkd2 w-reul (livectx-reg ctx) (livectx-adm-cap ctx) (livectx-k-store ctx)
+                           (livectx-k-pub1 ctx) (livectx-k-pub2 ctx) (livectx-store-keys ctx)
+                           (livectx-ceils ctx) (livectx-con-ok ctx)))))
+
+;; LM3: Live libtpms M5b install (8->9->10), AOSPR1 rotation (10->11), Root 14 launch (+ stale/tampered negatives),
+;;      2-phase uninstall (11->12->13), post-uninstall launch denial, REG-RETIRED check & exact AUTHREAD commit digest!
+(def- run-lm3 ((ctx LiveCtx) (prev bool)) -> (pair bool LiveCtx) !io
+  (let* ((fd (livectx-fd ctx)) (tx (livectx-tx ctx)) (sec (livectx-sec ctx))
+         (cfg (livectx-rt-cfg ctx)) (rsec (livectx-rt-sec ctx)) (b (livectx-b ctx))
+         (lin (livectx-lin ctx)) (k-store (livectx-k-store ctx)) (k-pub1 (livectx-k-pub1 ctx)) (k-pub2 (livectx-k-pub2 ctx))
+         (pin1 (res/ok-val (pi/pkg-pub-set-digest 1 (list (demokey-tk k-pub1)))))
+         (pin2 (res/ok-val (pi/pkg-pub-set-digest 1 (list (demokey-tk k-pub2)))))
+         (e1 "LIVE-WASM-V1") (r1 "<svg>live1</svg>") (a1-w (mk-aosa1 "com.alien.live" 1 pin1 e1 r1)) (a1-d (sha256 a1-w))
+         (pkg1 (pi/make-aosainstallpkg a1-w (sign-stmt k-store (bc/bpk-stmt (pi/PKG-KIND-APP-STORE) a1-d))
+                                       (sign-stmt k-pub1 (bc/bpk-stmt (pi/PKG-KIND-APP-PUB) a1-d))
+                                       (list (demokey-tk k-pub1)) 1 "" "" "" "" nil 0 (list e1) (list r1)))
+         (inst1 (drive-m5 fd cfg rsec 600 0 (livectx-hws ctx)
+                          (lambda ((h ks/HwLockState)) -> any
+                            (pi/pkg-install-admit-and-commit (livectx-br ctx) (livectx-adm-cap ctx) 1 b h (livectx-agg ctx)
+                                                             (livectx-reg ctx) (livectx-store-keys ctx) 1 1 lin 1 2 2 10 1
+                                                             (livectx-ceils ctx) (livectx-con-ok ctx) (lambda (r) (ku/PERSIST-OK)) pkg1))
+                          (lambda ((r any)) -> ks/HwLockState (at r 1)) nil 0 0))
+         (e2 "LIVE-WASM-V2") (r2 "<svg>live2</svg>") (a2-w (mk-aosa1 "com.alien.live" 2 pin2 e2 r2)) (a2-d (sha256 a2-w))
+         (rot-w (res/ok-val (pi/pkg-aospr1-encode (pi/make-pubrotationcert "com.alien.live" 1 1 lin pin1 pin2))))
+         (st10 (bc/bpk-stmt (pi/PKG-KIND-PUB-ROT) (sha256 rot-w)))
+         (pkg2 (pi/make-aosainstallpkg a2-w (sign-stmt k-store (bc/bpk-stmt (pi/PKG-KIND-APP-STORE) a2-d))
+                                       (sign-stmt k-pub2 (bc/bpk-stmt (pi/PKG-KIND-APP-PUB) a2-d))
+                                       (list (demokey-tk k-pub2)) 1 rot-w (sign-stmt k-pub1 st10) (sign-stmt k-pub2 st10)
+                                       (sign-stmt k-store st10) (list (demokey-tk k-pub1)) 1 (list e2) (list r2)))
+         (inst2 (drive-m5 fd cfg rsec 700 0 (at inst1 1)
+                          (lambda ((h ks/HwLockState)) -> any
+                            (pi/pkg-install-admit-and-commit (at inst1 0) (livectx-adm-cap ctx) 1 b h (at inst1 2) (at inst1 3)
+                                                             (livectx-store-keys ctx) 1 1 lin 1 2 2 10 1
+                                                             (livectx-ceils ctx) (livectx-con-ok ctx) (lambda (r) (ku/PERSIST-OK)) pkg2))
+                          (lambda ((r any)) -> ks/HwLockState (at r 1)) nil 0 0))
+         (agg-p2 (at inst2 2)) (reg2 (at inst2 3))
+         (lc-ok (pi/pkg-launch-check reg2 agg-p2 "com.alien.live" a2-w 1 1 1 0 1 2 1 2 10))
+         (lc-stale (pi/pkg-launch-check reg2 (at inst1 2) "com.alien.live" a2-w 1 1 1 0 1 2 1 2 10))
+         (lc-tamp (pi/pkg-launch-check reg2 agg-p2 "com.alien.live" a1-w 1 1 1 0 1 2 1 2 10))
+         (un1 (drive-m5 fd cfg rsec 800 0 (at inst2 1)
+                        (lambda ((h ks/HwLockState)) -> any
+                          (pi/pkg-uninstall-begin (at inst2 0) (livectx-adm-cap ctx) 1 b h agg-p2 reg2 "com.alien.live" (lambda (r) (ku/PERSIST-OK))))
+                        (lambda ((r any)) -> ks/HwLockState (at r 1)) nil 0 0))
+         (un2 (drive-m5 fd cfg rsec 900 0 (at un1 1)
+                        (lambda ((h ks/HwLockState)) -> any
+                          (pi/pkg-uninstall-finish (at un1 0) (livectx-adm-cap ctx) 1 b h (at un1 2) (at un1 3) "com.alien.live"
+                                                   (lambda (d) t) (lambda (r) (ku/PERSIST-OK))))
+                        (lambda ((r any)) -> ks/HwLockState (at r 1)) nil 0 0))
+         (agg-p3 (at un2 2)) (reg3 (at un2 3))
+         (lc-post-un (pi/pkg-launch-check reg3 agg-p3 "com.alien.live" a2-w 1 1 1 0 1 2 1 2 10))
+         (row-ret (pi/pkg-reg-lookup reg3 "com.alien.live"))
+         (raw-f13 (direct-s1-read-rec fd tx sec (tw/TPM-H-FRESH) 72))
+         (exp-c13 (ku/uf-agg-commit-digest (livectx-uuid ctx) 0 (ku/aggfreshcoord-gen-aosk agg-p3) (ku/aggfreshcoord-c-aosk agg-p3)
+                                           (ku/aggfreshcoord-gen-pkg agg-p3) (ku/aggfreshcoord-c-pkg agg-p3)
+                                           (ku/aggfreshcoord-gen-unlock agg-p3) (ku/aggfreshcoord-c-unlock agg-p3)))
+         (ok (chk (and (res/ok-p (at inst1 4)) (res/ok-p (at inst2 4)) lc-ok (not lc-stale) (not lc-tamp)
+                       (res/ok-p (at un1 4)) (res/ok-p (at un2 4)) (not lc-post-un)
+                       (not (null row-ret)) (fx= (pi/pkgregrow-state row-ret) (pi/REG-RETIRED))
+                       (fx= (ku/aggfreshcoord-agg-gen agg-p3) 13)
+                       (fx= (parse-raw-fresh-gen raw-f13) 13) (equal (sub raw-f13 8 40) exp-c13)
+                       (equal (ku/aggfreshcoord-c-aosk agg-p3) (livectx-ca-cm2 ctx))
+                       (equal (ku/aggfreshcoord-c-unlock agg-p3) (ku/aggfreshcoord-c-unlock (livectx-agg ctx))))
+                  "LM3: Live libtpms M5b install/AOSPR1/Root14(+negatives)/uninstall/REG-RETIRED & exact AUTHREAD commit (gen=13)" prev)))
+    (cons ok (make-livectx fd tx (livectx-ev ctx) lin (livectx-aost ctx) (livectx-dev-id ctx) (livectx-uuid ctx)
+                           (livectx-root-r ctx) sec rsec cfg b (at un2 0) (at un2 1) agg-p3 (livectx-ca-cm2 ctx)
+                           (livectx-uk ctx) (livectx-w-last ctx) reg3 (livectx-adm-cap ctx) k-store k-pub1 k-pub2
+                           (livectx-store-keys ctx) (livectx-ceils ctx) (livectx-con-ok ctx)))))
+
+;; LM4: Live hostile forged-timeout AFTER real TPM_RC_SUCCESS on fresh-commit NV_Write (gen=14) -> sticky freeze
+;;      blocks ALL 3 subsystems (M5a, M5b, AOSK) with ERR_STATE + ZERO TPM dispatches + ZERO persist calls ->
+;;      REAL TPM power cycle -> Boot 2 Root 23 reconcile + uf-ks-adopt-committed-wire + ALL 3 subsystems resume!
+(def- run-lm4 ((ctx LiveCtx) (prev bool)) -> (pair bool LiveCtx) !io
+  (let* ((fd (livectx-fd ctx)) (tx (livectx-tx ctx)) (sec (livectx-sec ctx)) (uuid (livectx-uuid ctx))
+         (cfg1 (livectx-rt-cfg ctx)) (rsec (livectx-rt-sec ctx)) (b (livectx-b ctx)) (agg-p3 (livectx-agg ctx))
+         (c-aosk2 (sha256 "M7-AOSK-CAT-GEN3-HOSTILE"))
+         (ca-cm3 (res/ok-val (ks/ks-fresh-commitment (ks/KS-FRESH-KIND-AOSK) uuid 3 c-aosk2)))
+         (aosk-h (drive-m5 fd cfg1 rsec 1000 2 (livectx-hws ctx)
+                           (lambda ((h ks/HwLockState)) -> any (ku/uf-agg-aosk-update b h agg-p3 c-aosk2 (lambda () (ku/PERSIST-OK))))
+                           (lambda ((r any)) -> ks/HwLockState (at r 0)) nil 0 0))
+         (hws-frz (ks/ks-hw-with-be (at aosk-h 0) (live-m5-init cfg1 rsec (vec) 1050) t))
+         ;; While frozen, ALL 3 subsystems MUST return ERR_STATE with ZERO TPM dispatch (not live-m5-need-p) & ZERO persist!
+         (trap-p (lambda (_x) (error "LM4: frozen path must never invoke media persistence")))
+         (trap-p0 (lambda () (error "LM4: frozen AOSK path must never invoke media persistence")))
+         (uk-frz (res/ok-val (ku/uf-ks-sync-fresh (livectx-uk ctx) agg-p3 hws-frz)))
+         (m5a-frz (ku/uf-ks-unlock (livectx-br ctx) b uk-frz "live-tpm-secret" 9000 10 "nc0000000009" "nr0000000009" trap-p no-retry))
+         (aosk-frz (ku/uf-agg-aosk-update b hws-frz agg-p3 (sha256 "BLOCKED") trap-p0))
+         (pin1 (res/ok-val (pi/pkg-pub-set-digest 1 (list (demokey-tk (livectx-k-pub1 ctx))))))
+         (a3-w (mk-aosa1 "com.alien.resumed" 1 pin1 "LIVE-WASM-B2" "<svg>b2</svg>")) (a3-d (sha256 a3-w))
+         (pkg3 (pi/make-aosainstallpkg a3-w (sign-stmt (livectx-k-store ctx) (bc/bpk-stmt (pi/PKG-KIND-APP-STORE) a3-d))
+                                       (sign-stmt (livectx-k-pub1 ctx) (bc/bpk-stmt (pi/PKG-KIND-APP-PUB) a3-d))
+                                       (list (demokey-tk (livectx-k-pub1 ctx))) 1 "" "" "" "" nil 0 (list "LIVE-WASM-B2") (list "<svg>b2</svg>")))
+         (m5b-frz (pi/pkg-install-admit-and-commit (livectx-br ctx) (livectx-adm-cap ctx) 1 b hws-frz agg-p3 (livectx-reg ctx)
+                                                   (livectx-store-keys ctx) 1 1 (livectx-lin ctx) 1 2 2 10 1
+                                                   (livectx-ceils ctx) (livectx-con-ok ctx) trap-p pkg3))
+         (raw-f14 (direct-s1-read-rec fd tx sec (tw/TPM-H-FRESH) 72))
+         ;; REAL TPM power cycle (Startup SU_CLEAR) -> Boot 2 -> Root 23 reconcile -> uf-ks-adopt-committed-wire -> ALL 3 resume!
+         (rst2 (sim-ctrl fd 2))
+         (dph2 (drive-s1 fd (lambda ((s ts1/TpmS1State)) -> ts1/TpmS1Res (ts1/tpm-s1-disable-ph tx s)) nil 0))
+         (cfg2 (kt/make-tpmrtconfig 2 1 (livectx-ev ctx) 3 0 64 64 3600000 1000000))
+         (br-b2-0 (mk-broker (livectx-dev-id ctx) (livectx-lin ctx) (livectx-aost ctx) (livectx-root-r ctx) sec b 2))
+         (m-adm2 (ks/ks-cap-mint-admin-pkg br-b2-0 1 0)) (br-b2 (car m-adm2)) (adm2 (res/ok-val (cdr m-adm2)))
+         (hws-b2-0 (res/ok-val (ks/ks-hw-init (live-m5-init cfg2 rsec (vec) 1100) 2 1 uuid)))
+         (agg-b2-c (res/ok-val (ku/uf-agg-init uuid 0 3 ca-cm3 (ku/aggfreshcoord-gen-pkg agg-p3) (ku/aggfreshcoord-c-pkg agg-p3)
+                                               (ku/aggfreshcoord-gen-unlock agg-p3) (ku/aggfreshcoord-c-unlock agg-p3) t)))
+         (rec-b2 (drive-m5 fd cfg2 rsec 1100 0 hws-b2-0
+                           (lambda ((h ks/HwLockState)) -> any (ku/uf-agg-reconcile b h agg-b2-c))
+                           (lambda ((r any)) -> ks/HwLockState (car r)) nil 0 0))
+         (hws-b2 (car rec-b2)) (agg-b2 (car (res/ok-val (cdr rec-b2))))
+         ;; Resume #1 (AlienFS AOSK gen 14->15), #2 (M5a unlock gen 15->16->17 -> prove stale handle refuses before adopt,
+         ;; then uf-ks-adopt-committed-wire adopts the NEW wire w-b2 + Boot-2 vaultd seal/unseal!), #3 (M5b install gen 17->18->19)!
+         (aosk-b2 (drive-m5 fd cfg2 rsec 1200 0 hws-b2
+                            (lambda ((h ks/HwLockState)) -> any (ku/uf-agg-aosk-update b h agg-b2 (sha256 "M7-AOSK-B2") (lambda () (ku/PERSIST-OK))))
+                            (lambda ((r any)) -> ks/HwLockState (at r 0)) nil 0 0))
+         (uk-b2-0 (res/ok-val (ku/uf-ks-init br-b2 (livectx-w-last ctx) (ku/userkeystore-meta (livectx-uk ctx)) (at aosk-b2 1) (at aosk-b2 0) nil t)))
+         (ul-b2 (drive-m5 fd cfg2 rsec 1250 0 (ku/userkeystore-hws uk-b2-0)
+                          (lambda ((h ks/HwLockState)) -> any
+                            (ku/uf-ks-unlock br-b2 b (res/ok-val (ku/uf-ks-sync-fresh uk-b2-0 (ku/userkeystore-agg uk-b2-0) h))
+                                             "live-tpm-secret" 6000 10 "nc0000000010" "nr0000000010" (lambda (w) (ku/PERSIST-OK)) no-retry))
+                          (lambda ((r any)) -> ks/HwLockState (ku/userkeystore-hws (car r))) nil 0 0))
+         (uk-b2-ul (res/ok-val (ku/uf-ks-complete-unlock-display (car ul-b2) 2 (ku/userkeystore-lock-epoch (car ul-b2)) t)))
+         (w-b2 (res/ok-val (cdr ul-b2)))
+         ;; Prove stale uk-b2-0 (at old gen_unlock) refuses old wire under new agg, whereas uf-ks-adopt-committed-wire
+         ;; cleanly transitions uk-b2-0 to the newly committed w-b2 & Boot-2 vaultd seal/unseal succeeds!
+         (ad-bad-old (ku/uf-ks-adopt-committed-wire br-b2 uk-b2-0 (livectx-w-last ctx) (ku/userkeystore-agg uk-b2-ul) (ku/userkeystore-hws uk-b2-ul)))
+         (uk-b2-ad (res/ok-val (ku/uf-ks-adopt-committed-wire br-b2 uk-b2-0 w-b2 (ku/userkeystore-agg uk-b2-ul) (ku/userkeystore-hws uk-b2-ul))))
+         (m-v2 (ks/ks-cap-mint-user br-b2 18 1 (ks/KS-CLASS-UNLOCKED) (fxor (ks/KS-OP-SEAL) (ks/KS-OP-UNSEAL)) 0))
+         (b2-s (ku/uf-ks-seal (car m-v2) uk-b2-ul (res/ok-val (cdr m-v2)) 18 1 (ks/KS-CLASS-UNLOCKED)
+                              (ku/userkeystore-lock-epoch uk-b2-ul) 0 "b2-v" "n00000000022" "aad" "boot2-vault"))
+         (b2-u (ku/uf-ks-unseal (car b2-s) uk-b2-ul (res/ok-val (cdr m-v2)) 18 1 (ks/KS-CLASS-UNLOCKED)
+                                (ku/userkeystore-lock-epoch uk-b2-ul) 0 "b2-v" "n00000000022" "aad" (ku/userkeyres-data (res/ok-val (cdr b2-s)))))
+         (inst-b2 (drive-m5 fd cfg2 rsec 1300 0 (ku/userkeystore-hws uk-b2-ad)
+                            (lambda ((h ks/HwLockState)) -> any
+                              (pi/pkg-install-admit-and-commit (car b2-u) adm2 1 b h (ku/userkeystore-agg uk-b2-ad) (livectx-reg ctx)
+                                                               (livectx-store-keys ctx) 1 1 (livectx-lin ctx) 1 2 2 10 1
+                                                               (livectx-ceils ctx) (livectx-con-ok ctx) (lambda (r) (ku/PERSIST-OK)) pkg3))
+                            (lambda ((r any)) -> ks/HwLockState (at r 1)) nil 0 0))
+         (ok (chk (and (res/err-p (at aosk-h 2)) (ks/hwlockstate-frozen (at aosk-h 0))
+                       (res/err-p (cdr m5a-frz)) (equal (sys/os-err-code (res/err-err (cdr m5a-frz))) "ERR_STATE")
+                       (not (live-m5-need-p (ks/hwlockstate-be-state (ku/userkeystore-hws (car m5a-frz)))))
+                       (res/err-p (at aosk-frz 2)) (equal (sys/os-err-code (res/err-err (at aosk-frz 2))) "ERR_STATE")
+                       (not (live-m5-need-p (ks/hwlockstate-be-state (at aosk-frz 0))))
+                       (res/err-p (at m5b-frz 4)) (equal (sys/os-err-code (res/err-err (at m5b-frz 4))) "ERR_STATE")
+                       (not (live-m5-need-p (ks/hwlockstate-be-state (at m5b-frz 1))))
+                       (fx= (parse-raw-fresh-gen raw-f14) 14) rst2 (fx= (ts1/tpms1res-status (car dph2)) (be/BE-ST-OK))
+                       (res/ok-p (cdr rec-b2)) (fx= (cdr (res/ok-val (cdr rec-b2))) 0)
+                       (res/ok-p (at aosk-b2 2)) (res/ok-p (cdr ul-b2)) (res/err-p ad-bad-old)
+                       (fx= (ku/unlockmeta-gen (ku/userkeystore-meta uk-b2-ad)) (ku/unlockmeta-gen (ku/userkeystore-meta uk-b2-ul)))
+                       (res/ok-p (cdr b2-u)) (equal (ku/userkeyres-data (res/ok-val (cdr b2-u))) "boot2-vault")
+                       (res/ok-p (at inst-b2 4)) (fx= (ku/aggfreshcoord-agg-gen (at inst-b2 2)) 19))
+                  "LM4: Hostile timeout freezes ALL 3 subsystems; REAL reset + adopt(w-b2) + Boot-2 seal/unseal resumes all 3 (gen=19)" prev)))
+    (cons ok (make-livectx fd tx (livectx-ev ctx) (livectx-lin ctx) (livectx-aost ctx) (livectx-dev-id ctx) uuid
+                           (livectx-root-r ctx) sec rsec cfg2 b (at inst-b2 0) (at inst-b2 1) (at inst-b2 2)
+                           (livectx-ca-cm2 ctx) uk-b2-ad w-b2 (at inst-b2 3) adm2
+                           (livectx-k-store ctx) (livectx-k-pub1 ctx) (livectx-k-pub2 ctx)
+                           (livectx-store-keys ctx) (livectx-ceils ctx) (livectx-con-ok ctx)))))
+
+;; LM5 + LM6: Live TPM hw.pend write under simulated PERSIST-INDET -> freeze -> REAL TPM reset -> Boot 3 Root 23
+;;            roll-forward (verdict=1, commits gen=20 to real TPM-H-FRESH) + AOSPV2 ceremony state-machine crash-resume!
+(def- run-lm5-lm6 ((ctx LiveCtx) (prev bool)) -> bool !io
+  (let* ((fd (livectx-fd ctx)) (tx (livectx-tx ctx)) (sec (livectx-sec ctx)) (uuid (livectx-uuid ctx))
+         (cfg2 (livectx-rt-cfg ctx)) (rsec (livectx-rt-sec ctx)) (b (livectx-b ctx)) (agg19 (livectx-agg ctx))
+         (c-aosk5 (sha256 "M7-AOSK-CAT-GEN5-PENDING"))
+         (ca-cm5 (res/ok-val (ks/ks-fresh-commitment (ks/KS-FRESH-KIND-AOSK) uuid 5 c-aosk5)))
+         (aosk-pi (drive-m5 fd cfg2 rsec 1400 0 (livectx-hws ctx)
+                            (lambda ((h ks/HwLockState)) -> any (ku/uf-agg-aosk-update b h agg19 c-aosk5 (lambda () (ku/PERSIST-INDET))))
+                            (lambda ((r any)) -> ks/HwLockState (at r 0)) nil 0 0))
+         (raw-f19-p (direct-s1-read-rec fd tx sec (tw/TPM-H-FRESH) 72))
+         (exp-p5 (ku/uf-agg-commit-digest uuid 0 5 ca-cm5 (ku/aggfreshcoord-gen-pkg agg19) (ku/aggfreshcoord-c-pkg agg19)
+                                          (ku/aggfreshcoord-gen-unlock agg19) (ku/aggfreshcoord-c-unlock agg19)))
+         (rst3 (sim-ctrl fd 2))
+         (dph3 (drive-s1 fd (lambda ((s ts1/TpmS1State)) -> ts1/TpmS1Res (ts1/tpm-s1-disable-ph tx s)) nil 0))
+         (cfg3 (kt/make-tpmrtconfig 3 1 (livectx-ev ctx) 3 0 64 64 3600000 1000000))
+         (hws-b3-0 (res/ok-val (ks/ks-hw-init (live-m5-init cfg3 rsec (vec) 1500) 3 1 uuid)))
+         (agg-b3-rf (res/ok-val (ku/uf-agg-init uuid 0 5 ca-cm5 (ku/aggfreshcoord-gen-pkg agg19) (ku/aggfreshcoord-c-pkg agg19)
+                                                (ku/aggfreshcoord-gen-unlock agg19) (ku/aggfreshcoord-c-unlock agg19) t)))
+         (rec-b3 (drive-m5 fd cfg3 rsec 1500 0 hws-b3-0
+                           (lambda ((h ks/HwLockState)) -> any (ku/uf-agg-reconcile b h agg-b3-rf))
+                           (lambda ((r any)) -> ks/HwLockState (car r)) nil 0 0))
+         (ok (chk (and (res/err-p (at aosk-pi 2)) (ks/hwlockstate-frozen (at aosk-pi 0))
+                       (fx= (parse-raw-fresh-gen raw-f19-p) 19) (equal (sub raw-f19-p 40 72) exp-p5)
+                       rst3 (fx= (ts1/tpms1res-status (car dph3)) (be/BE-ST-OK))
+                       (res/ok-p (cdr rec-b3)) (fx= (cdr (res/ok-val (cdr rec-b3))) 1))
+                  "LM5: Live hw.pend write under PERSIST-INDET freezes; REAL TPM reset + Root 23 commits roll-forward (verdict=1)" prev))
+         ;; LM6: Live CTR-BOOT + unsealed root_r binding with pure AOSPV2 ceremony crash-resume (steps 0..8 -> 9..18)
+         ;;      + direct live TPM-H-FRESH readback verifying LM5's rolled-forward gen=20 & exp-p5 committed as hw.cur!
+         (cb-live (direct-s1-read-ctr fd tx sec (tw/TPM-H-CTR-BOOT)))
+         (v1-ref (ops2/ops-cred-rollover-begin (ops2/make-credrolloverstate (ops2/CRED-POLICY-AOSPV1) t 1 0 0) (lambda (s) t)))
+         (st-b (res/ok-val (ops2/ops-cred-rollover-begin (ops2/make-credrolloverstate (ops2/CRED-POLICY-AOSPV2) t 1 0 0) (lambda (s) t))))
+         (st-cut (roll-range st-b (livectx-root-r ctx) (livectx-lin ctx) 0 9))
+         (st-dup (res/ok-val (ops2/ops-cred-rollover-step st-cut 8 (livectx-root-r ctx) (livectx-lin ctx)
+                                                          (lambda (idx cr) (fx= (len cr) 32))
+                                                          (lambda (idx cr) (fx= (len cr) 32)) (lambda (s) t))))
+         (st-res (res/ok-val (ops2/ops-cred-rollover-begin st-dup (lambda (s) t))))
+         (st-done (res/ok-val (ops2/ops-cred-rollover-complete (roll-range st-res (livectx-root-r ctx) (livectx-lin ctx) 9 19) (lambda (s) t))))
+         (raw-end (direct-s1-read-rec fd tx sec (tw/TPM-H-FRESH) 72)))
+    (chk (and (fx>= cb-live 0) (res/err-p v1-ref) (equal (sys/os-err-code (res/err-err v1-ref)) "ERR_NOSYS")
+              (fx= (ops2/credrolloverstate-done-mask st-dup) (ops2/credrolloverstate-done-mask st-cut))
+              (fx= (ops2/credrolloverstate-active-gen st-done) 2) (fx= (ops2/credrolloverstate-pending-gen st-done) 0)
+              (ops2/credrolloverstate-converged st-done)
+              (fx= (parse-raw-fresh-gen raw-end) 20) (equal (sub raw-end 8 40) exp-p5))
+         "LM6: Live CTR-BOOT + pure AOSPV2 ceremony state-machine (v1 ERR_NOSYS, 0..8->9..18) & LM5 roll-forward gen=20 AUTHREAD" ok)))
+
+(def- run-live-m5-suite ((fd i64)) -> bool !io
+  (let* ((r1 (run-lm1 fd))
+         (r2 (run-lm2 (cdr r1) (car r1)))
+         (r3 (run-lm3 (cdr r2) (car r2)))
+         (r4 (run-lm4 (cdr r3) (car r3))))
+    (run-lm5-lm6 (cdr r4) (car r4))))
+
+(def- has-flag-p ((xs (list str)) (f str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) f) t)
+    (t (has-flag-p (cdr xs) f))))
+
+;; Entry point: launch ephemeral alien-libtpms-sim, run LM1..LM6 inside xa-try so shutdown, reap & rm-rf ALWAYS execute!
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((root (sh/cwd)) (req-sim (has-flag-p (sys-argv) "--require-sim")))
+    (if (null root) (progn (print-err "[FAIL] m5_tpm_sim: cwd failed") 1)
+      (let ((td (sh/mktemp-dir "alien_m5_tpmsim_")))
+        (if (null td) (progn (print-err "[FAIL] m5_tpm_sim: mktemp-dir failed") 1)
+          (let ((sim (find-or-build-sim root td)))
+            (cond
+              ((eq (at sim 0) 'err)
+               (progn (sh/rm-rf td) (print-err (cat "[FAIL] run_os_bpk_m5_tpm_sim_test: " (at sim 1))) 1))
+              ((eq (at sim 0) 'skip)
+               (progn (sh/rm-rf td)
+                      (if req-sim
+                          (progn (print-err (cat "[FAIL] run_os_bpk_m5_tpm_sim_test: --require-sim set but " (at sim 1))) 1)
+                        (progn (print (cat "[SKIP] run_os_bpk_m5_tpm_sim_test: " (at sim 1))) 0))))
+              (t (let* ((pf (sh/path-join td "sim.port"))
+                        (pidf (sh/path-join td "sim.pid"))
+                        (port (start-sim (at sim 1) pf td pidf))
+                        (fd (if (fx> port 0) (net/acr-tcp-connect-opt "127.0.0.1" port 5000) nil)))
+                   (if (null fd)
+                       (progn (wait-and-reap-sim pidf t) (sh/rm-rf td)
+                              (print-err "[FAIL] run_os_bpk_m5_tpm_sim_test: failed to connect to alien-libtpms-sim") 1)
+                     (let* ((tr (xa-try (lambda () (run-live-m5-suite fd))))
+                            (stop-ok (sim-ctrl fd 6))
+                            (_cls (net/acr-tcp-close fd))
+                            (exited (wait-and-reap-sim pidf (not stop-ok)))
+                            (rm-ok (if exited (sh/rm-rf td) nil)))
+                       (cond
+                         ((not (and stop-ok exited rm-ok))
+                          (progn (print-err (cat "[FAIL] run_os_bpk_m5_tpm_sim_test: simulator cleanup/exit failed (retained dir: " td ")")) 1))
+                         ((and (eq (at tr 0) 'ok) (at tr 1))
+                          (progn (print "[PASS] run_os_bpk_m5_tpm_sim_test: live TCG libtpms M5a/M5b/M5c + AlienFS bridge AOSHF-AGG1 certification OK (LM1..LM6)") 0))
+                         ((eq (at tr 0) 'ok)
+                          (progn (print-err "[FAIL] run_os_bpk_m5_tpm_sim_test: one or more live libtpms M5 checks failed") 1))
+                         (t
+                          (progn (print-err (cat "[FAIL] run_os_bpk_m5_tpm_sim_test: trapped error: " (str (at tr 1)))) 1))))))))))))))
