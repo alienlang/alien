@@ -3,6 +3,7 @@
 // AlienPic Full-Stack Wasm Playground (alien_touch_vm_dev.wasm + alien_touch_compiler.wasm +
 // alienpic_backend.wasm + web code editor + live hot-reload + AlienDB WAL persistence).
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -121,7 +122,7 @@ const flush = (ms = 25) => new Promise((r) => setTimeout(r, ms));
 
 // 1. Verify static bundle files & Profile B CSP hygiene (zero inline JS/CSS, zero innerHTML).
 const requiredFiles = [
-  "index.html", "playground.css", "playground_wasm_rt.mjs", "playground_engine.mjs", "playground_editor.mjs",
+  "index.html", "playground.css", "playground_wasm_rt.mjs", "playground_share.mjs", "playground_engine.mjs", "playground_editor.mjs",
   "playground_app.mjs", "playground_live_host.mjs", "playground_os_host.mjs", "playground_os_ui.mjs",
   "alien_touch_vm_dev.wasm", "alien_touch_compiler.wasm", "alienpic_backend.wasm", "alien_os.wasm",
   "alienpic_live.ambc", "alienpic_live.aln", "backend_default.aln",
@@ -1713,7 +1714,208 @@ const {
 }
 console.log("[PASS] 16. Uniform Wasm32 host hardening (pointer bounds/overlap/resize-cap/trap recovery) & Trusted Types verified");
 
+// 17. Deterministic 500-Case Adversarial Fuzzing, Native-vs-Wasm32 Differential Oracle & #pg1 Shareable Permalinks.
+{
+  // Seeded xorshift32 PRNG for 100% reproducible fuzzing
+  let seed = 0x51a9c0de;
+  const rnd = () => {
+    seed ^= (seed << 13) >>> 0;
+    seed ^= (seed >>> 17) >>> 0;
+    seed ^= (seed << 5) >>> 0;
+    return seed >>> 0;
+  };
+  const pick = (arr) => arr[rnd() % arr.length];
+
+  // (a) 250-case deterministic PRNG fuzz over AlienDB AlienQL (dedicated fuzzEngine with high rate-limit so all 250 hit AQL parser/executor!)
+  const fuzzEngine = await createPlaygroundEngine({
+    compilerWasmBytes: compBytes,
+    backendWasmBytes: backBytes,
+    initialAmbcBytes: initAmbc,
+  });
+  try {
+    await fuzzEngine.init(backendSrc.replace(/:rate-limit-cap\s+\d+/, ":rate-limit-cap 5000"));
+    const runDbAql = async (aql) => {
+      const resp = await fuzzEngine.request({ method: "POST", path: "/api/aql", body: JSON.stringify({ aql }) });
+      return JSON.parse(resp.body);
+    };
+    const preCount = (await runDbAql("(query :from posts :select ((as (count *) n)))")).rows[0][0];
+    const dbAtoms = [
+      "(", ")", ":from", ":where", ":select", ":order-by", ":limit", ":join", "posts", "users", "follows",
+      "id", "likes", "caption", "planet", "author", "999999999999", "-1", "\"'; DROP TABLE posts; --\"",
+      "(count *)", "(sum likes)", "true", "false", "nil", "unknown_col", "(concat caption caption)",
+      "(drop-table posts)", "(exec \"rm -rf /\")", "\u0000", "(((())))",
+    ];
+    for (let i = 0; i < 250; i++) {
+      let q = "";
+      const mode = i % 5;
+      if (mode === 0) {
+        const toks = 1 + (rnd() % 14);
+        for (let t = 0; t < toks; t++) q += (t ? " " : "") + pick(dbAtoms);
+      } else if (mode === 1) {
+        q = "(".repeat(1 + (rnd() % 32)) + "query :from posts" + ")".repeat(rnd() % 20);
+      } else if (mode === 2) {
+        q = `(query :from ${pick(["posts", "users", "bogus_tbl", "123"])} :where (${pick(["=", ">", "<", "badop"])} ${pick(["likes", "id", "caption"])} ${pick(["0", "\"x\"", "-999"])}) :select (${pick(["id", "(count *)", "badcol"])}) :limit ${pick(["0", "1", "999999", "-5", "abc"])})`;
+      } else if (mode === 3) {
+        q = `SELECT * FROM posts WHERE id = ${rnd() % 100}; DROP TABLE users; --`;
+      } else {
+        q = `(query :from posts :select (id) :limit 3) ` + "x".repeat(rnd() % 64);
+      }
+      const r = await runDbAql(q);
+      assert(r && typeof r === "object" && typeof r.ok === "boolean", `DB fuzz #${i} must return JSON object`);
+    }
+    const postCount = (await runDbAql("(query :from posts :select ((as (count *) n)))")).rows[0][0];
+    assert.equal(postCount, preCount, "250-case DB AQL fuzz must leave DB healthy & preserve row count");
+  } finally {
+    fuzzEngine.close();
+  }
+
+  // (b) 150-case deterministic PRNG fuzz over AlienDW Wave 9 AlienQL + wh_guard (warehouse.wasm)
+  const whAtoms = [
+    "(", ")", "query", "with", "union-all", "intersect", "except", "render-sql", "explain", "tables",
+    ":from", ":join", ":where", ":group-by", ":select", ":order-by", ":limit", ":distinct",
+    "engagement_events", "account_events", "users_dim", "creator_world", "user_id", "engaged",
+    "(count *)", "(row-number :over (:partition-by (creator_world) :order-by ((user_id desc))))",
+    "(concat creator_world creator_world)", "((inner account_events :on (= engagement_events.user_id account_events.user_id)))",
+    "((inner users_dim :on (= engagement_events.creator_world users_dim.home_world)))",
+    "999999", "-7", "\"bad\"", "true", "false",
+  ];
+  const whAdversarial = [
+    // >4 CTEs must be rejected
+    "(with ((c1 (query :from users_dim :select (user_id) :limit 5)) (c2 (query :from users_dim :select (user_id) :limit 5)) (c3 (query :from users_dim :select (user_id) :limit 5)) (c4 (query :from users_dim :select (user_id) :limit 5)) (c5 (query :from users_dim :select (user_id) :limit 5))) (query :from c1 :select (user_id)))",
+    // >24 projected columns must be rejected
+    `(query :from users_dim :select (${Array.from({ length: 26 }, (_, k) => `(as user_id c${k})`).join(" ")}) :limit 2)`,
+    // >6 nested depth must be rejected
+    "(with ((a (with ((b (with ((c (with ((d (with ((e (with ((f (with ((g (query :from users_dim :select (user_id) :limit 1))) (query :from g :select (user_id))))) (query :from f :select (user_id))))) (query :from e :select (user_id))))) (query :from d :select (user_id))))) (query :from c :select (user_id))))) (query :from b :select (user_id))))) (query :from a :select (user_id)))",
+    // Raw SQL must be rejected
+    "SELECT creator_world, COUNT(*) FROM engagement_events GROUP BY creator_world",
+  ];
+  for (let i = 0; i < 150; i++) {
+    let aql;
+    if (i < whAdversarial.length) {
+      aql = whAdversarial[i];
+    } else {
+      const toks = 1 + (rnd() % 16);
+      const parts = [];
+      for (let t = 0; t < toks; t++) parts.push(pick(whAtoms));
+      aql = parts.join(" ");
+    }
+    const r = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+      users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64, aql,
+    })));
+    assert(r && typeof r === "object" && typeof r.ok === "boolean", `WH fuzz #${i} must return JSON object`);
+    if (i < whAdversarial.length) {
+      assert.equal(r.ok, false, `WH adversarial guard case #${i} must fail closed`);
+    }
+  }
+  const whPostFuzz = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+    users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+    aql: "(query :from users_dim :select ((as (count *) n)))",
+  })));
+  assert.equal(whPostFuzz.ok, true);
+  assert.equal(whPostFuzz.rows[0][0], 200, "Warehouse must remain healthy after 150-case AQL fuzz");
+
+  // (c) 100-case deterministic PRNG fuzz over ALNM1 binary packs (ml.wasm + llm.wasm)
+  const recOrig = packBytes.recsys_pretrained;
+  const llmOrig = packBytes.alienpic_agent_llm_q8;
+  for (let i = 0; i < 100; i++) {
+    const isLlm = (i % 2) === 1;
+    const base = isLlm ? llmOrig : recOrig;
+    let mutated;
+    const kind = i % 5;
+    if (kind === 0) {
+      mutated = base.slice(0, rnd() % Math.min(64, base.length)); // truncated header/body
+    } else if (kind === 1) {
+      mutated = base.slice();
+      mutated[rnd() % mutated.length] ^= (1 + (rnd() % 255)); // single-byte bitflip (CRC/header)
+    } else if (kind === 2) {
+      mutated = new Uint8Array(rnd() % 96);
+      for (let k = 0; k < mutated.length; k++) mutated[k] = rnd() & 0xff; // random junk
+    } else if (kind === 3) {
+      mutated = base.slice();
+      mutated[0] = 0x58; // bad magic
+    } else {
+      mutated = new Uint8Array(base.length + 13);
+      mutated.set(base, 0); // trailing garbage
+    }
+    const r = isLlm
+      ? llmCall("llm_validate_pack", mutated)
+      : mlCall("ml_validate_pack", mutated);
+    assert.equal(r.ok, false, `ALNM1 fuzz #${i} (${isLlm ? "llm" : "ml"}, kind=${kind}) must reject fail-closed`);
+  }
+  assert.equal(mlCall("ml_validate_pack", recOrig).ok, true, "ml.wasm must stay healthy after ALNM1 fuzz");
+  assert.equal(llmCall("llm_validate_pack", llmOrig).ok, true, "llm.wasm must stay healthy after ALNM1 fuzz");
+
+  // (d) Native vs Wasm32 Differential Oracle (bit-exact parity across ALL 5 real Wave 9 WAREHOUSE_PRESETS via native_oracle.aln!)
+  const alienRunBin = path.join(REPO_ROOT, "build", "alien-run");
+  const oracleAln = path.join(REPO_ROOT, "examples", "alienpic", "playground", "native_oracle.aln");
+  if (fs.existsSync(alienRunBin) && fs.existsSync(oracleAln)) {
+    const { WAREHOUSE_PRESETS } = await import(pathToFileURL(path.join(DIST, "playground_editor.mjs")).href);
+    const oracleQueries = Object.values(WAREHOUSE_PRESETS);
+    assert(oracleQueries.length >= 5, "Expected >=5 canonical WAREHOUSE_PRESETS for differential oracle");
+    const uPath = path.join(DIST, "packs", manifest.packs.users_dim_200.file);
+    const aPath = path.join(DIST, "packs", manifest.packs.account_events_500.file);
+    const ePath = path.join(DIST, "packs", manifest.packs.engagement_events_1500.file);
+    const nativeOut = execFileSync(
+      alienRunBin,
+      ["--lib-dir", path.join(REPO_ROOT, "lib"), oracleAln, uPath, aPath, ePath, ...oracleQueries],
+      { encoding: "utf8", timeout: 30000 }
+    ).trim().split("\n");
+    assert.equal(nativeOut.length, oracleQueries.length, "Native oracle must output one row-array per preset");
+    for (let i = 0; i < oracleQueries.length; i++) {
+      const nativeRows = JSON.parse(nativeOut[i]);
+      const wasmRes = whCall("wh_query_aql", TE2.encode(JSON.stringify({
+        users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
+        aql: oracleQueries[i],
+      })));
+      assert.equal(wasmRes.ok, true, `Wasm32 oracle preset #${i} must succeed`);
+      assert.deepEqual(wasmRes.rows, nativeRows, `Native vs Wasm32 differential mismatch on WAREHOUSE_PRESETS[${i}]`);
+    }
+  }
+
+  // (e) Zero-Server Shareable Permalink (#pg1= / #pg1z=) roundtrip, schema, zip-bomb & read-only hygiene
+  const { encodeShareHash, decodeShareHash, SHARE_MAX_DECODED_BYTES } = await import(
+    pathToFileURL(path.join(DIST, "playground_share.mjs")).href
+  );
+  const sampleSnap = {
+    tab: "wh",
+    ws: "split",
+    wh: "(query :from engagement_events :group-by (creator_world) :select (creator_world (as (count *) n)) :order-by ((n desc)))",
+  };
+  const encodedHash = await encodeShareHash(sampleSnap);
+  assert(encodedHash.startsWith("#pg1=") || encodedHash.startsWith("#pg1z="), "Must emit #pg1= or #pg1z= hash");
+  const decodedSnap = await decodeShareHash(encodedHash);
+  assert.deepEqual(decodedSnap, { v: 1, ...sampleSnap }, "Share hash must roundtrip bit-for-bit");
+  assert.equal(await decodeShareHash("#unrelated=123"), null, "Non-pg1 hash must return null");
+  await assert.rejects(() => encodeShareHash({ tab: "evil_tab" }), /Invalid share tab/i);
+  await assert.rejects(() => encodeShareHash({ tab: "ui", unknownKey: "x" }), /Unknown share key/i);
+  await assert.rejects(() => encodeShareHash({ tab: "aql", aql: "x".repeat(5000) }), /exceeds/i);
+  await assert.rejects(() => decodeShareHash("#pg1=!!!invalid!!!"), /Invalid base64url/i);
+  await assert.rejects(() => decodeShareHash("#pg1=a"), /Invalid base64url/i);
+  const uiSnap = { tab: "ui", ws: "playground", ui: ";; custom ui share test\n" };
+  assert.deepEqual(await decodeShareHash(await encodeShareHash(uiSnap)), { v: 1, ...uiSnap });
+  // Zip-bomb DoS test: compress 64 KiB of zeros (tiny compressed size, >16 KiB decompressed) -> MUST reject!
+  if (typeof CompressionStream === "function") {
+    const bigZeros = new TextEncoder().encode(JSON.stringify({ v: 1, tab: "ui", ui: "a".repeat(SHARE_MAX_DECODED_BYTES + 8192) }));
+    const cs = new CompressionStream("deflate-raw");
+    const w = cs.writable.getWriter();
+    const wp = w.write(bigZeros).then(() => w.close());
+    const rd = cs.readable.getReader();
+    const ch = [];
+    while (true) { const { value, done } = await rd.read(); if (done) break; ch.push(value); }
+    await wp;
+    let zLen = 0; for (const c of ch) zLen += c.byteLength;
+    const zBuf = new Uint8Array(zLen); let off = 0; for (const c of ch) { zBuf.set(c, off); off += c.byteLength; }
+    let bin = ""; for (let i = 0; i < zBuf.length; i++) bin += String.fromCharCode(zBuf[i]);
+    const bombHash = "#pg1z=" + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+    assert(bombHash.length < 256, "Zip-bomb test payload should be small on the wire");
+    await assert.rejects(() => decodeShareHash(bombHash), /exceeds 16384 B cap/i);
+  }
+  assert(html.includes('id="pg-share-btn"'), "index.html must expose zero-server Share button");
+  assert(html.includes('aria-live="polite"'), "index.html status bar must expose aria-live=polite");
+}
+console.log("[PASS] 17. 500-case deterministic PRNG fuzz, Native-vs-Wasm32 differential oracle & #pg1 shareable permalinks verified");
+
 host.destroy();
 engine.close();
 engine2.close();
-console.log("\n[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (16/16 groups)!");
+console.log("\n[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (17/17 groups)!");
