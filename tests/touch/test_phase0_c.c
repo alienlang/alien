@@ -168,10 +168,19 @@ static void test_profiles_and_ui_v1(void) {
 
     assert(am_profile_prop_i32_admitted(0, 17) && !am_profile_prop_i32_admitted(0, 18));
     assert(am_profile_prop_i32_admitted(1, 22) && !am_profile_prop_i32_admitted(1, 23));
-    assert(am_profile_prop_i32_admitted(2, 32) && !am_profile_prop_i32_admitted(2, 33));
-    assert(am_prop_i32_valid(AM_PROP_INPUT_TYPE, 0) && am_prop_i32_valid(AM_PROP_INPUT_TYPE, 4) && !am_prop_i32_valid(AM_PROP_INPUT_TYPE, 5));
-    assert(am_prop_i32_valid(AM_PROP_RETURN_KEY, 0) && am_prop_i32_valid(AM_PROP_RETURN_KEY, 4) && !am_prop_i32_valid(AM_PROP_RETURN_KEY, 5));
-    assert(am_prop_i32_valid(AM_PROP_FOCUSED, 0) && am_prop_i32_valid(AM_PROP_FOCUSED, 1) && !am_prop_i32_valid(AM_PROP_FOCUSED, 2));
+    assert(am_profile_prop_i32_admitted(2, 30) && am_profile_prop_i32_admitted(2, 31) &&
+           am_profile_prop_i32_admitted(2, 32) && !am_profile_prop_i32_admitted(2, 33));
+    assert(!am_profile_prop_i32_admitted(0, AM_PROP_INPUT_TYPE) && !am_profile_prop_i32_admitted(1, AM_PROP_INPUT_TYPE));
+    assert(!am_profile_prop_i32_admitted(0, AM_PROP_FOCUSED) && !am_profile_prop_i32_admitted(1, AM_PROP_FOCUSED));
+    assert(am_prop_i32_default(AM_PROP_INPUT_TYPE) == 0 && am_prop_i32_default(AM_PROP_RETURN_KEY) == 0 &&
+           am_prop_i32_default(AM_PROP_FOCUSED) == 0);
+    assert(!am_prop_i32_valid(AM_PROP_INPUT_TYPE, -1) && am_prop_i32_valid(AM_PROP_INPUT_TYPE, 0) &&
+           am_prop_i32_valid(AM_PROP_INPUT_TYPE, 4) && !am_prop_i32_valid(AM_PROP_INPUT_TYPE, 5));
+    assert(!am_prop_i32_valid(AM_PROP_RETURN_KEY, -1) && am_prop_i32_valid(AM_PROP_RETURN_KEY, 0) &&
+           am_prop_i32_valid(AM_PROP_RETURN_KEY, 4) && !am_prop_i32_valid(AM_PROP_RETURN_KEY, 5));
+    assert(!am_prop_i32_valid(AM_PROP_FOCUSED, -1) && am_prop_i32_valid(AM_PROP_FOCUSED, 0) &&
+           am_prop_i32_valid(AM_PROP_FOCUSED, 1) && !am_prop_i32_valid(AM_PROP_FOCUSED, 2));
+    assert(!am_prop_i32_valid(33, 0));
     assert(am_profile_prop_str_admitted(0, 105) && !am_profile_prop_str_admitted(0, 106));
     assert(am_profile_prop_str_admitted(1, 107) && !am_profile_prop_str_admitted(1, 108));
     assert(am_profile_prop_str_admitted(2, 109) && !am_profile_prop_str_admitted(2, 110));
@@ -184,6 +193,9 @@ static void test_profiles_and_ui_v1(void) {
     assert(am_profile_event_admitted(0, 9) && !am_profile_event_admitted(0, 11));
     assert(am_profile_event_admitted(1, 14) && !am_profile_event_admitted(1, 15));
     assert(am_profile_event_admitted(2, 19) && !am_profile_event_admitted(2, 20));
+    assert(!am_profile_event_admitted(0, AM_EV_LIFECYCLE) && !am_profile_event_admitted(1, AM_EV_LIFECYCLE));
+    assert(!am_profile_event_bindable(2, AM_VIEW_BOX, AM_EV_LIFECYCLE));
+    assert(!am_profile_event_bindable(2, AM_VIEW_NATIVE, AM_EV_LIFECYCLE));
 
     /* AM_EV_NATIVE_EVENT bindable ONLY on AM_VIEW_NATIVE under UI_V1 */
     assert(!am_profile_event_bindable(2, AM_VIEW_BOX, AM_EV_NATIVE_EVENT));
