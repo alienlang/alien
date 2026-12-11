@@ -11,14 +11,20 @@
     os-fs-sim-blank-p os-fs-sim-pages-hash os-fs-sim-with
     os-fs-sim-make-media os-fs-sim-do-set-fault os-fs-sim-do-clear-fault
     os-fs-sim-do-corrupt-slice os-fs-sim-do-add-ecc-range os-fs-sim-do-mark-maybe-torn
-    os-fs-sim-do-mark-programmed-ff)
+    os-fs-sim-do-mark-programmed-ff os-fs-sim-walk-commit-inlines
+    os-fs-sim-active-occ-blks os-fs-sim-tombstone-sync-peers os-fs-sim-apply-policy-floor
+    os-fs-sim-collect-cid-set-ents os-fs-sim-collect-cid-set-snps)
 
   (import str :as s)
   (import os_fs_wire)
 
-  ;; Return true iff every byte in s[i..end) equals 0xFF using 4-byte word loads and canonical byte tail reads.
+  ;; Return true iff every byte in s[i..end) equals 0xFF using unrolled 8-byte word loads and byte tail reads.
   (def- all-ff-range-p ((s str) (i i64) (end i64)) -> bool
     (cond
+      ((fx<= (fx+ i 8) end)
+       (if (and (fx= (bytes-u32-at s i) 4294967295) (fx= (bytes-u32-at s (fx+ i 4)) 4294967295))
+         (all-ff-range-p s (fx+ i 8) end)
+         nil))
       ((fx<= (fx+ i 4) end)
        (if (fx= (bytes-u32-at s i) 4294967295)
          (all-ff-range-p s (fx+ i 4) end)
@@ -35,12 +41,12 @@
         ((fx> rem 4096) 4096)
         (t rem))))
 
-  ;; Return the exact bytes of page index pi, expanding absent entries from b4k.
+  ;; Return the exact bytes of page index pi, expanding absent entries from b4k (single lookup).
   (def- page-bytes-at ((ps (map i64 str)) (usable i64) (pi i64) (b4k str)) -> str
-    (if (has ps pi)
-      (get ps pi)
-      (let ((pl (page-len-at usable pi)))
-        (if (fx= pl 4096) b4k (sub b4k 0 pl)))))
+    (let ((pg (get-or ps pi "")))
+      (if (fx> (len pg) 0) pg
+        (let ((pl (page-len-at usable pi)))
+          (if (fx= pl 4096) b4k (sub b4k 0 pl))))))
 
   ;; Read multi-page range [off..off+rem) into a single pre-sized !strbuf without intermediate substrings.
   (def- read-multi-loop ((ps (map i64 str)) (usable i64) (pi i64) (off i64) (rem i64) (b4k str) (sb !strbuf)) -> str
@@ -50,13 +56,14 @@
              (pl (page-len-at usable pi))
              (take0 (fx- pl lo))
              (take (if (fx< rem take0) rem take0))
-             (hp (has ps pi))
+             (pg (get-or ps pi ""))
+             (hp (fx> (len pg) 0))
              (s0 (if hp lo 0)))
         (if (fx<= take 0)
           (strbuf-to-str sb)
           (read-multi-loop
             ps usable (fx+ pi 1) (fx+ off take) (fx- rem take) b4k
-            (strbuf-push-slice! sb (if hp (get ps pi) b4k) s0 (fx+ s0 take)))))))
+            (strbuf-push-slice! sb (if hp pg b4k) s0 (fx+ s0 take)))))))
 
   ;; Read range [off..off+nbytes) clamped to usable bytes, zero-copy on aligned 4 KiB single-page reads.
   (def os-fs-sim-read-range ((ps (map i64 str)) (usable i64) (off i64) (nbytes i64) (b4k str)) -> str
@@ -67,11 +74,11 @@
              (p0 (fx/ off 4096))
              (p1 (fx/ (fx- (fx+ off n) 1) 4096)))
         (if (fx= p0 p1)
-          (let ((lo (fxand off 4095)) (pl (page-len-at usable p0)))
-            (if (not (has ps p0))
+          (let* ((lo (fxand off 4095)) (pl (page-len-at usable p0))
+                 (pg (get-or ps p0 "")))
+            (if (fx= (len pg) 0)
               (if (fx= n 4096) b4k (sub b4k 0 n))
-              (let ((pg (get ps p0)))
-                (if (and (fx= lo 0) (fx= n pl)) pg (sub pg lo (fx+ lo n))))))
+              (if (and (fx= lo 0) (fx= n pl)) pg (sub pg lo (fx+ lo n)))))
           (read-multi-loop ps usable p0 off n b4k (strbuf-new n))))))
 
   ;; Splice data[doff..doff+rem) into sparse pages starting at off, deleting pages that become all-0xFF.
@@ -96,7 +103,9 @@
                              (strbuf-push-slice! (strbuf-new pl) cur 0 lo)
                              data doff (fx+ doff take))
                            cur (fx+ lo take) pl)))))
-                 (ps1 (if (all-ff-range-p new-pg 0 pl) (del ps pi) (put ps pi new-pg))))
+                 ;; Check written slice first: any non-0xFF byte exits in O(1) without scanning all 4 KiB.
+                 (ps1 (if (and (all-ff-range-p data doff (fx+ doff take)) (all-ff-range-p new-pg 0 pl))
+                        (del ps pi) (put ps pi new-pg))))
             (splice-pages-loop ps1 usable (fx+ off take) data (fx+ doff take) (fx- rem take) b4k))))))
 
   ;; Splice data into sparse SimMedia pages at off, safely clamped within [0..usable].
@@ -136,9 +145,10 @@
                (p-end (fx+ (fx* pi 4096) pl))
                (hi-abs (if (fx< end p-end) end p-end))
                (hi (fx- hi-abs (fx* pi 4096))))
-          (if (or (not (has ps pi)) (all-ff-range-p (get ps pi) lo hi))
-            (os-fs-sim-blank-p ps usable hi-abs end)
-            nil)))))
+          (let ((pg (get-or ps pi "")))
+            (if (or (fx= (len pg) 0) (all-ff-range-p pg lo hi))
+              (os-fs-sim-blank-p ps usable hi-abs end)
+              nil))))))
 
   ;; Split list xs into two halves (tail-recursive) for O(K log K) merge sort.
   (def- split-pis ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
@@ -252,4 +262,117 @@
                           (simmedia-ecc-ranges sm) (simmedia-fault-op sm) (simmedia-fault-after sm)
                           (simmedia-op-count sm) (simmedia-erase-count sm) (simmedia-prog-bytes sm)
                           (simmedia-ro-token sm) (simmedia-rw-promoted sm) (simmedia-epoch sm) (simmedia-ro-digest sm))))))
+
+  ;; Zero-alloc wire skip over cnt u16-length-prefixed strings; returns next offset or -1 on truncation.
+  (def- skip-wire-strs ((pl str) (off i64) (end i64) (cnt i64)) -> i64
+    (cond
+      ((fx<= cnt 0) off)
+      ((fx> (fx+ off 2) end) -1)
+      (t
+       (let ((nxt (fx+ (fx+ off 2) (fxor (at pl off) (fxshl (at pl (fx+ off 1)) 8)))))
+         (if (fx> nxt end) -1 (skip-wire-strs pl nxt end (fx- cnt 1)))))))
+
+  ;; Zero-alloc wire skip past one encoded ObjectMeta starting at off (94B header + label + tags + attrs).
+  (def- skip-obj-meta-wire ((pl str) (off i64) (end i64)) -> i64
+    (let ((o1 (if (fx> (fx+ off 94) end) -1 (skip-wire-strs pl (fx+ off 94) end 1))))
+      (if (or (fx< o1 0) (fx> (fx+ o1 2) end)) -1
+        (let* ((nt (fxor (at pl o1) (fxshl (at pl (fx+ o1 1)) 8)))
+               (o2 (skip-wire-strs pl (fx+ o1 2) end nt)))
+          (if (or (fx< o2 0) (fx> (fx+ o2 2) end)) -1
+            (let ((na (fxor (at pl o2) (fxshl (at pl (fx+ o2 1)) 8))))
+              (skip-wire-strs pl (fx+ o2 2) end (fxshl na 1))))))))
+
+  ;; Shared zero-alloc 2:COMMIT inline-blob scanner for os_fs_log:
+  ;; when `rec-off >= 0`, indexes `(cid -> [abs_off, ilen, 0])` into `locs`; when `rec-off < 0`, records `cid` in `ecm`.
+  ;; Returns `(vec ok map count)` (`ok == nil` on unknown op tag or truncation so callers can fall back to full decode).
+  (def os-fs-sim-walk-commit-inlines ((pl str) (off i64) (end i64) (cnt i64) (rec-off i64)
+                                      (dst any) (n i64)) -> (vec any)
+    (if (or (fx<= cnt 0) (fx>= off end))
+      (vec t dst n)
+      (let ((tag (at pl off)))
+        (cond
+          ((fx= tag 1)
+           (let ((o1 (skip-obj-meta-wire pl (fx+ off 1) end)))
+             (if (or (fx< o1 0) (fx>= o1 end))
+               (vec nil dst n)
+               (let ((hi (at pl o1)))
+                 (cond
+                   ((fx= hi 0) (os-fs-sim-walk-commit-inlines pl (fx+ o1 1) end (fx- cnt 1) rec-off dst n))
+                   ((or (not (fx= hi 1)) (fx> (fx+ o1 3) end)) (vec nil dst n))
+                   (t
+                    (let* ((ilen (fxor (at pl (fx+ o1 1)) (fxshl (at pl (fx+ o1 2)) 8)))
+                           (i0 (fx+ o1 3))
+                           (nxt (fx+ i0 ilen)))
+                      (if (fx> nxt end)
+                        (vec nil dst n)
+                        (let ((c (sub pl (fx+ off 9) (fx+ off 41))))
+                          (if (fx>= rec-off 0)
+                            (os-fs-sim-walk-commit-inlines pl nxt end (fx- cnt 1) rec-off
+                              (put dst c (vec (fx+ rec-off (fx+ 28 i0)) ilen 0))
+                              (if (has dst c) n (fx+ n 1)))
+                            (if (has dst c)
+                              (os-fs-sim-walk-commit-inlines pl nxt end (fx- cnt 1) rec-off dst n)
+                              (os-fs-sim-walk-commit-inlines pl nxt end (fx- cnt 1) rec-off
+                                (put dst c t) (fx+ n 1)))))))))))))
+          ((and (fx= tag 2) (fx<= (fx+ off 9) end))
+           (os-fs-sim-walk-commit-inlines pl (fx+ off 9) end (fx- cnt 1) rec-off dst n))
+          (t (vec nil dst n))))))
+
+  ;; Return the count of erase blocks currently occupied by the active log ring in `sb`.
+  (def os-fs-sim-active-occ-blks ((sb Superblock) (eb i64)) -> i64
+    (let* ((ls (superblock-log-start sb)) (rc (superblock-ring-cap sb)) (le (fx+ ls rc))
+           (rh (superblock-ring-head sb)) (rt (superblock-ring-tail sb)) (tot (fx/ rc eb))
+           (b-h (fx/ rh eb)) (b-t (fx/ (fx+ rt (fx- eb 1)) eb)))
+      (cond
+        ((fx= (superblock-durable-seq sb) 0) 0)
+        ((fx< rh rt) (fx- b-t b-h))
+        ((fx< b-t b-h) (fx+ (fx- (fx/ le eb) b-h) (fx- b-t (fx/ ls eb))))
+        (t tot))))
+
+  ;; Remove erased local object ID `lid` from a peer's remote-ID map and record its tombstone sequence.
+  (def- erase-peer-map ((rids (list i64)) (idm (map i64 i64)) (erm (map i64 i64)) (lid i64) (lseq i64))
+      -> (pair (map i64 i64) (map i64 i64))
+    (if (null rids)
+      (cons idm erm)
+      (let ((rid (car rids)))
+        (if (fx= (get idm rid) lid)
+          (erase-peer-map (cdr rids) (del idm rid) (put erm rid lseq) lid lseq)
+          (erase-peer-map (cdr rids) idm erm lid lseq)))))
+
+  ;; Tombstone erased object ID `oid` across all SyncPeerState entries of a Space.
+  (def os-fs-sim-tombstone-sync-peers ((oid i64) (peers (map str SyncPeerState))) -> (map str SyncPeerState)
+    (map-fold (lambda ((acc (map str SyncPeerState)) (k str) (sp SyncPeerState)) -> (map str SyncPeerState)
+                (let ((pr (erase-peer-map (map-keys (syncpeerstate-id-map sp)) (syncpeerstate-id-map sp)
+                                          (syncpeerstate-erased-remote-ids sp) oid (syncpeerstate-last-remote-seq sp))))
+                  (put acc k (make-syncpeerstate (syncpeerstate-peer-id sp) (syncpeerstate-remote-space-id sp)
+                                                 (syncpeerstate-last-remote-seq sp) (car pr) (cdr pr)))))
+              peers peers))
+
+  ;; Apply persisted PolicyFloor tightening onto ObjectMeta `om` when present in `flrs`.
+  (def os-fs-sim-apply-policy-floor ((om ObjectMeta) (flrs (map i64 PolicyFloor))) -> ObjectMeta
+    (let ((pf (get-or flrs (objectmeta-obj-id om) nil)))
+      (if (null pf)
+        om
+        (let* ((c0 (objectmeta-conf-cls om)) (s0 (objectmeta-allowed-sinks om))
+               (f0 (objectmeta-origin-foreign om)) (se0 (objectmeta-sealed om)) (p0 (objectmeta-policy-epoch om))
+               (c1 (if (fx> (policyfloor-min-conf-cls pf) c0) (policyfloor-min-conf-cls pf) c0))
+               (s1 (fxand s0 (policyfloor-max-allowed-sinks pf)))
+               (f1 (if (fx> (policyfloor-origin-foreign pf) f0) (policyfloor-origin-foreign pf) f0))
+               (se1 (if (fx> (policyfloor-ever-sealed pf) se0) (policyfloor-ever-sealed pf) se0))
+               (pe1 (if (fx> (policyfloor-max-policy-epoch pf) p0) (policyfloor-max-policy-epoch pf) p0)))
+          (if (and (fx= c1 c0) (fx= s1 s0) (fx= f1 f0) (fx= se1 se0) (fx= pe1 p0))
+            om
+            (make-objectmeta (objectmeta-obj-id om) (objectmeta-cid om) (objectmeta-type-bit om) c1 se1 s1 f1 pe1
+                             (objectmeta-owner-dom om) (objectmeta-size om) (objectmeta-created-ms om)
+                             (objectmeta-updated-ms om) (objectmeta-rev om) (objectmeta-label om)
+                             (objectmeta-tags om) (objectmeta-attrs om)))))))
+
+  ;; Collect all object root CIDs referenced by live entries map `ents`.
+  (def os-fs-sim-collect-cid-set-ents ((ents (map i64 ObjectMeta)) (acc (map str bool))) -> (map str bool)
+    (map-fold (lambda ((m (map str bool)) (k i64) (om ObjectMeta)) -> (map str bool) (put m (objectmeta-cid om) t)) acc ents))
+
+  ;; Collect all object root CIDs referenced across retained snapshots `snps`.
+  (def os-fs-sim-collect-cid-set-snps ((snps (map i64 SnapshotRecord)) (acc (map str bool))) -> (map str bool)
+    (map-fold (lambda ((m (map str bool)) (k i64) (sr SnapshotRecord)) -> (map str bool)
+                (os-fs-sim-collect-cid-set-ents (snapshotrecord-entries sr) m)) acc snps))
 )

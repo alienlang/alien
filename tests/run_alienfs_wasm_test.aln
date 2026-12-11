@@ -57,7 +57,7 @@
          (wasm-out (sh/path-join tdir "fs_wasm.wasm"))
          (obj-out (sh/path-join tdir "fs_wasm.o"))
          (r-w (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
-                                 "--wasm-strip" "--caps" "ffi" "--lib-dir" lib-dir
+                                 "--wasm-strip" "--wasm-no-eh" "--caps" "ffi" "--lib-dir" lib-dir
                                  "--file" src "--out-obj" wasm-out) ""))
          (r-o (sh/exec-cmd (list alien-bin "--lib" "--caps" "ffi" "--lib-dir" lib-dir
                                  "--file" src "--out-obj" obj-out) ""))
