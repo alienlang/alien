@@ -369,8 +369,8 @@
            (mh (mf/framelimits-max-height flim))
            (mdim (if (fx> mw mh) mw mh))
            (jlim (if swap?
-                   (img/image-limits mdim mdim (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim))
-                   (img/image-limits mw mh (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim)))))
+                   (img/image-limits-i64 mdim mdim (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim))
+                   (img/image-limits-i64 mw mh (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim)))))
       (match (jpeg/jpeg-decode-opts data (jpeg/jpeg-opts jlim nil))
         ((res/Err e) (res/Err e))
         ((res/Ok jd)

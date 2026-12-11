@@ -1366,7 +1366,7 @@
         ((fx< max-work 2) (res/Err "jpeg: work budget exceeded"))
         ((or (fx< n 4) (not (fx= (byte data 0) 255)) (not (fx= (byte data 1) 216)))
          (res/Err "jpeg: missing SOI signature"))
-        (t (match (marker-loop data n 2 0 (init-st) (img/image-limits max-w max-h 268435456 mwb) t (fx- max-work 2)
+        (t (match (marker-loop data n 2 0 (init-st) (img/image-limits-i64 max-w max-h 268435456 mwb) t (fx- max-work 2)
                                (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0))
              ((res/Err e) (res/Err e))
              ((res/Ok tup)
