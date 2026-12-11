@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -4670,10 +4684,41 @@ func xaAirOptLDpSrngShift(old any, delta any) any {
 // Updates `srng` for one `i64`-producing instruction (`l.add`/`l.sub`/`l.and`/`l.zext`/`l.shl`/`l.shr`/`l.ctz`/`l.clz`/`l.popcnt`).
 func xaAirOptLDpSrngInst(d0 any, op any, args any, valtbl any, srng any) any {
 	c2 := func() any { if ((alLen(op) >= 5) && (alAt(op, 0) == 108) && (alAt(op, 1) == 46)) { return alAt(op, 2) }; return 0 }()
-	if (!((c2 == 97) || (c2 == 115) || (c2 == 122) || (c2 == 99) || (c2 == 112))) {
+	if (!((c2 == 97) ||
+		(c2 == 115) ||
+		(c2 == 122) ||
+		(c2 == 99) ||
+		(c2 == 112) ||
+		(c2 == 110) ||
+		(c2 == 118))) {
 		return srng
+	} else if alEqual(op, "l.val.bits") {
+		if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
+			vn := xaAirVOpArg1(alHead(args))
+			fs := xaAirVValFacts(vn, valtbl)
+			rg := func() any { if alTruthy(xaAirVHasFactP(fs, "fix")) { return xaAirOptKbParamRng(fs) }; return nil }()
+			if ((!(rg == nil)) &&
+				((alHead(rg) * 8) >= -9223372036854775808) &&
+				((alTail(rg) * 8) <= 9223372036854775807)) {
+				return alPut(srng, d0, alCons((alHead(rg) * 8), (alTail(rg) * 8)))
+			} else {
+				return srng
+			}
+		} else {
+			return srng
+		}
 	} else if (alEqual(op, "l.ctz") || alEqual(op, "l.clz") || alEqual(op, "l.popcnt")) {
 		return alPut(srng, d0, alCons(0, 64))
+	} else if (alEqual(op, "l.neg") && pairp(args)) {
+		old := xaAirOptLDpOpSrng(alHead(args), srng)
+		if ((!(old == nil)) &&
+			(!(alHead(old) == nil)) &&
+			(!(alTail(old) == nil)) &&
+			(alHead(old) > -9223372036854775808)) {
+			return alPut(srng, d0, alCons((0 - alTail(old)), (0 - alHead(old))))
+		} else {
+			return srng
+		}
 	} else if (!(pairp(args) && pairp(alTail(args)))) {
 		return srng
 	} else if (alEqual(op, "l.add") || alEqual(op, "l.sub")) {
@@ -4755,27 +4800,40 @@ func xaAirOptLDpSrngInst(d0 any, op any, args any, valtbl any, srng any) any {
 		} else {
 			return srng
 		}
+	} else if alEqual(op, "l.sext") {
+		w := xaAirOptKbWidth(xaAirVOpType(nth(1, args), valtbl))
+		if (w > 0) {
+			h := xaAirOptKbPow2(alWrap((w - 1)))
+			return alPut(srng, d0, alCons((0 - h), (h - 1)))
+		} else {
+			return srng
+		}
 	} else if (alEqual(op, "l.shl") &&
 		alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
 		alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i")) &&
 		alTruthy(xaAirOptKbWordP(xaAirVOpArg1(nth(1, args))))) {
 		k := xaAirOptKbShcount(xaAirVOpArg1(nth(1, args)))
 		old := alGet(srng, xaAirVOpArg1(alHead(args)))
-		if ((!(old == nil)) &&
-			(!(alHead(old) == nil)) &&
-			(alHead(old) >= 0) &&
-			(!(alTail(old) == nil)) &&
-			(k <= 62)) {
+		if ((!(old == nil)) && (!(alHead(old) == nil)) && (!(alTail(old) == nil)) && (k <= 62)) {
 			p2 := xaAirOptKbPow2(k)
+			lo := (alHead(old) * p2)
 			hi := (alTail(old) * p2)
-			if (hi <= 9223372036854775807) {
-				return alPut(srng, d0, alCons((alHead(old) * p2), hi))
+			if ((lo >= -9223372036854775808) && (hi <= 9223372036854775807)) {
+				return alPut(srng, d0, alCons(lo, hi))
 			} else {
 				return srng
 			}
 		} else {
 			return srng
 		}
+	} else if (alEqual(op, "l.sar") &&
+		alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i")) &&
+		alTruthy(xaAirOptKbWordP(xaAirVOpArg1(nth(1, args))))) {
+		k := xaAirOptKbShcount(xaAirVOpArg1(nth(1, args)))
+		old := xaAirOptLDpOpSrng(alHead(args), srng)
+		lo0 := func() any { if ((!(old == nil)) && (!(alHead(old) == nil))) { return alHead(old) }; return -9223372036854775808 }()
+		hi0 := func() any { if ((!(old == nil)) && (!(alTail(old) == nil))) { return alTail(old) }; return 9223372036854775807 }()
+		return alPut(srng, d0, alCons(xaAirDpSarExact(lo0, k), xaAirDpSarExact(hi0, k)))
 	} else if (alEqual(op, "l.shr") &&
 		alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i")) &&
 		alTruthy(xaAirOptKbWordP(xaAirVOpArg1(nth(1, args))))) {
@@ -5321,13 +5379,24 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 					)
 				},
 			)
-			sev := func() any {
+			sev0 := func() any {
 				if (alTruthy(i64Cmp) &&
 					((alLen(srng) > 0) ||
 						(alEq(xaAirVOpTag(a0), alSym("imm-i")) && alEq(xaAirVOpTag(a1), alSym("imm-i"))))) {
 					return xaAirOptLDpEvalSrngCmp(op, a0, a1, srng)
 				} else {
 					return nil
+				}
+			}()
+			sev := func() any {
+				if ((sev0 == nil) &&
+					alTruthy(i64Cmp) &&
+					alEqual(op, "l.ult") &&
+					(alLen(srng) > 0) &&
+					alTruthy(xaAirDpUltNonnegAddP(a0, a1, srng, blocks, valtbl))) {
+					return alSym("false")
+				} else {
+					return sev0
 				}
 			}()
 			shl3Rw := func() any { if (alTruthy(ubHit) || (!(sev == nil))) { return nil }; return xaAirOptDpCmpShl3(op, a0, a1, attrs, ptrM1, blocks) }()

@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
@@ -4120,10 +4119,41 @@ function xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) {
       ? al_at(op, 2n)
       : 0n
   );
-  if ((!((c2 === 97n) || (c2 === 115n) || (c2 === 122n) || (c2 === 99n) || (c2 === 112n)))) {
+  if ((!((c2 === 97n) ||
+    (c2 === 115n) ||
+    (c2 === 122n) ||
+    (c2 === 99n) ||
+    (c2 === 112n) ||
+    (c2 === 110n) ||
+    (c2 === 118n)))) {
     return srng;
+  } else if (al_equal(op, "l.val.bits")) {
+    if ((pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("var")))) {
+      const vn = xaAirVOpArg1(head(args));
+      const fs = xaAirVValFacts(vn, valtbl);
+      const rg = (al_truthy(xaAirVHasFactP(fs, "fix")) ? xaAirOptKbParamRng(fs) : null);
+      if (((!(rg === null)) &&
+        ((head(rg) * 8n) >= -9223372036854775808n) &&
+        ((tail(rg) * 8n) <= 9223372036854775807n))) {
+        return mapPut(srng, d0, cons((head(rg) * 8n), (tail(rg) * 8n)));
+      } else {
+        return srng;
+      }
+    } else {
+      return srng;
+    }
   } else if ((al_equal(op, "l.ctz") || al_equal(op, "l.clz") || al_equal(op, "l.popcnt"))) {
     return mapPut(srng, d0, cons(0n, 64n));
+  } else if ((al_equal(op, "l.neg") && pairp(args))) {
+    const old = xaAirOptLDpOpSrng(head(args), srng);
+    if (((!(old === null)) &&
+      (!(head(old) === null)) &&
+      (!(tail(old) === null)) &&
+      (head(old) > -9223372036854775808n))) {
+      return mapPut(srng, d0, cons((0n - tail(old)), (0n - head(old))));
+    } else {
+      return srng;
+    }
   } else if ((!(pairp(args) && pairp(tail(args))))) {
     return srng;
   } else if ((al_equal(op, "l.add") || al_equal(op, "l.sub"))) {
@@ -4192,27 +4222,40 @@ function xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) {
     } else {
       return srng;
     }
+  } else if (al_equal(op, "l.sext")) {
+    const w = xaAirOptKbWidth(xaAirVOpType(nth(1n, args), valtbl));
+    if ((w > 0n)) {
+      const h = xaAirOptKbPow2(al_wrap((w - 1n)));
+      return mapPut(srng, d0, cons((0n - h), (h - 1n)));
+    } else {
+      return srng;
+    }
   } else if ((al_equal(op, "l.shl") &&
     al_eq(xaAirVOpTag(head(args)), sym("var")) &&
     al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
     al_truthy(xaAirOptKbWordP(xaAirVOpArg1(nth(1n, args)))))) {
     const k = xaAirOptKbShcount(xaAirVOpArg1(nth(1n, args)));
     const old = (srng.get(xaAirVOpArg1(head(args))) ?? null);
-    if (((!(old === null)) &&
-      (!(head(old) === null)) &&
-      (head(old) >= 0n) &&
-      (!(tail(old) === null)) &&
-      (k <= 62n))) {
+    if (((!(old === null)) && (!(head(old) === null)) && (!(tail(old) === null)) && (k <= 62n))) {
       const p2 = xaAirOptKbPow2(k);
+      const lo = (head(old) * p2);
       const hi = (tail(old) * p2);
-      if ((hi <= 9223372036854775807n)) {
-        return mapPut(srng, d0, cons((head(old) * p2), hi));
+      if (((lo >= -9223372036854775808n) && (hi <= 9223372036854775807n))) {
+        return mapPut(srng, d0, cons(lo, hi));
       } else {
         return srng;
       }
     } else {
       return srng;
     }
+  } else if ((al_equal(op, "l.sar") &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+    al_truthy(xaAirOptKbWordP(xaAirVOpArg1(nth(1n, args)))))) {
+    const k = xaAirOptKbShcount(xaAirVOpArg1(nth(1n, args)));
+    const old = xaAirOptLDpOpSrng(head(args), srng);
+    const lo0 = (((!(old === null)) && (!(head(old) === null))) ? head(old) : -9223372036854775808n);
+    const hi0 = (((!(old === null)) && (!(tail(old) === null))) ? tail(old) : 9223372036854775807n);
+    return mapPut(srng, d0, cons(xaAirDpSarExact(lo0, k), xaAirDpSarExact(hi0, k)));
   } else if ((al_equal(op, "l.shr") &&
     al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
     al_truthy(xaAirOptKbWordP(xaAirVOpArg1(nth(1n, args)))))) {
@@ -4655,12 +4698,21 @@ function xaAirOptLDpInsts(insts, i, n, st, gsubst, valtbl, noTcP, blocks, acc, c
           )
           : null
       );
-      const sev = (
+      const sev0 = (
         (al_truthy(i64Cmp) &&
           ((al_len(srng) > 0n) ||
             (al_eq(xaAirVOpTag(a0), sym("imm-i")) && al_eq(xaAirVOpTag(a1), sym("imm-i")))))
           ? xaAirOptLDpEvalSrngCmp(op, a0, a1, srng)
           : null
+      );
+      const sev = (
+        ((sev0 === null) &&
+          al_truthy(i64Cmp) &&
+          al_equal(op, "l.ult") &&
+          (al_len(srng) > 0n) &&
+          al_truthy(xaAirDpUltNonnegAddP(a0, a1, srng, blocks, valtbl)))
+          ? sym("false")
+          : sev0
       );
       const shl3Rw = (
         (al_truthy(ubHit) || (!(sev === null)))

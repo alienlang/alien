@@ -2273,6 +2273,30 @@ private fun xaAirOptLSrBinopBits(insts: List<Any?>, i: Long, n: Long, valtbl: An
                 true
             )
         }
+        (opstr == "l.sar" &&
+            cb != null &&
+            cb.second == 3L &&
+            (xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks)) != null) -> {
+            val mr = xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks)
+            val nins = xaAirMkInst(dsts, "l.add", listOf(mr.first, listOf("imm-i", mr.second)), facts, isrc, attrs)
+            return xaAirOptLSrInsts(
+                insts,
+                i + 1L,
+                n,
+                valtbl,
+                blocks,
+                tag0M,
+                ci64M,
+                cb1M,
+                notB1M,
+                (defM + (d0 to listOf("add-imm", mr.first, mr.second))),
+                subst,
+                listOf((fit61M + (d0 to true)), allocM, fstore1),
+                tmpId,
+                xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
+                true
+            )
+        }
         (opstr == "l.mul" &&
             ((cb != null && xaAirOptPow2Exp(cb.second) >= 1L) ||
                 (ca != null && xaAirOptPow2Exp(ca.second) >= 1L))) -> {
