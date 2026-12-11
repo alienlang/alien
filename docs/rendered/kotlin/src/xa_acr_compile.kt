@@ -1819,10 +1819,32 @@ fun xaAcrClParkIoHandoffForm(): Any? {
                                 ),
                                 listOf(
                                     "let",
-                                    listOf(listOf("nxt", "i64", listOf("load", "i64", listOf("i64->ptr", "next"), 56L))),
+                                    listOf(
+                                        listOf("nxt", "i64", listOf("load", "i64", listOf("i64->ptr", "next"), 56L)),
+                                        listOf("ql_d", "i64", listOf("-", listOf("load", "i64", listOf("i64->ptr", "w"), 152L), 1L))
+                                    ),
                                     listOf("store", "i64", listOf("i64->ptr", "next"), 56L, 0L),
                                     listOf("store", "i64", listOf("i64->ptr", "w"), 8L, "nxt"),
-                                    listOf("call-void", "rt_acr_runq_dec_locked", "w", 1L),
+                                    listOf("store", "i64", listOf("i64->ptr", "w"), 152L, "ql_d"),
+                                    listOf(
+                                        "if",
+                                        listOf("==", "ql_d", 0L),
+                                        listOf(
+                                            "if",
+                                            listOf(
+                                                "<=",
+                                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 128064L)), 0L),
+                                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("+", "stc", 127936L)), 0L)
+                                            ),
+                                            listOf(
+                                                "store-rel",
+                                                "i64",
+                                                listOf("i64->ptr", "w"),
+                                                160L,
+                                                listOf("+", listOf("load", "i64", listOf("i64->ptr", "w"), 160L), 1L)
+                                            )
+                                        )
+                                    ),
                                     listOf("if", listOf("==", "nxt", 0L), listOf("store", "i64", listOf("i64->ptr", "w"), 16L, 0L)),
                                     xaAcrClParkIoSwitchForm()
                                 ),
@@ -2126,7 +2148,9 @@ private fun xaAcrCompileUserForms(forms: Any?, o2P: Any?, preemptP: Any?, capsSt
             val dataNorm0 = nth(5L, vv)
             val userLfuncs = xaAirModFuncs(lmod1)
             val uRefs0 = xaAirRtShakeScanModFns(userLfuncs, null)
-            val optUserRefs0 = if (bcloRefs1 == null) uRefs0 else xaRevPrepend(bcloRefs1, uRefs0)
+            val hasStPut = xaAcrRefsHasP("rt_b_recv_stash_put", uRefs0)
+            val hasStTake = xaAcrRefsHasP("rt_b_recv_stash_take", uRefs0)
+            val optUserRefs0 = xaAcrAddStashOptRefs(uRefs0, if (bcloRefs1 == null) uRefs0 else xaRevPrepend(bcloRefs1, uRefs0))
             val optUserRefs1 = Pair("rt_acr_gc_run", optUserRefs0)
             val optUserRefs = if (preemptP != null) Pair("rt_acr_poll_slow", optUserRefs1) else optUserRefs1
             val asmOptRefs = xaAcrScanX64AsmRefs(asmNorm, null)
@@ -2143,7 +2167,7 @@ private fun xaAcrCompileUserForms(forms: Any?, o2P: Any?, preemptP: Any?, capsSt
             if ((nth(0L, ver)) == null) {
                 error("acr-compile: optional AIR verification failed: " + xaBeX64JoinErrs(nth(1L, ver)))
             } else {
-                val uRefs1 = xaAirRtShakeScanModFns(optFns, uRefs0)
+                val uRefs1 = xaAcrDropStashRefs(xaAirRtShakeScanModFns(optFns, uRefs0), null)
                 val asmRefs = xaAcrRtStockAsmRefs()
                 val uRefs = if (asmRefs == null) uRefs1 else xaAppendFast(asmRefs, uRefs1)
                 val s2 = xaAcrCStage2Rt(uRefs, cmod0b, bcloRefs1)
@@ -2154,7 +2178,18 @@ private fun xaAcrCompileUserForms(forms: Any?, o2P: Any?, preemptP: Any?, capsSt
                 val opr = xaAcrCCompileOptFns(optFns, optData, mergedLbls, optDm, cmod0d, sst2)
                 val cmodOpt = xaCmodUpd(opr.first, _code, null)
                 val sstOpt0 = opr.second
-                val asmLive = xaAcrShakeAsm(asmNorm, 0L, shaken)
+                val stIr0 = if (hasStPut != null) xaNormInsts(listOf(listOf("label", "rt_b_recv_stash_put"), listOf("jmp", "rt_acr_recv_stash_put"))) else null
+                val stIr = run {
+                    if (hasStTake != null) {
+                        xaAppendFast(
+                            stIr0,
+                            xaNormInsts(listOf(listOf("label", "rt_b_recv_stash_take"), listOf("jmp", "rt_acr_recv_stash_take")))
+                        )
+                    } else {
+                        stIr0
+                    }
+                }
+                val asmLive = xaAppendFast(stIr, xaAcrShakeAsm(asmNorm, 0L, shaken))
                 val sstOpt = if (asmLive == null) sstOpt0 else xaStreamAddIr(asmLive, 4194304L, sstOpt0)
                 val fSp = xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmodOpt), null, null)
                 val fpr = xaAcrCCompileUserFns(
