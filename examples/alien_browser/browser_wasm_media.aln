@@ -26,7 +26,6 @@
 (import browser.legacy_html :as lh)
 (import browser.omnibox_search :as omni)
 (import browser.web_engine_core :as we)
-(import browser.web_media :as wm)
 (import browser.web_media_core :as wmc)
 (import browser.web_style :as ws)
 (import browser.web_v10 :as w10)
@@ -171,44 +170,15 @@
          ((res/Err _) -1)
          ((res/Ok out) (write-out out out-buf out-cap)))))))
 
-;; Pack a BitmapAsset into `[w:u32-le][h:u32-le][rgba...]` binary bytes for zero-JSON Wasm32 transfer.
-(def- pack-bitmap-rgba ((bm pt/BitmapAsset)) -> str
-  (let* ((bw (pt/bitmapasset-w bm))
-         (bh (pt/bitmapasset-h bm))
-         (rgba (pt/bitmapasset-rgba bm))
-         (need (fxshl (fx* bw bh) 2))
-         ((s0 !strbuf) (strbuf-new 8))
-         ((s1 !strbuf) (strbuf-push-byte! s0 (fxand bw 255)))
-         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr bw 8) 255)))
-         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr bw 16) 255)))
-         ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr bw 24) 255)))
-         ((s5 !strbuf) (strbuf-push-byte! s4 (fxand bh 255)))
-         ((s6 !strbuf) (strbuf-push-byte! s5 (fxand (fxshr bh 8) 255)))
-         ((s7 !strbuf) (strbuf-push-byte! s6 (fxand (fxshr bh 16) 255)))
-         ((s8 !strbuf) (strbuf-push-byte! s7 (fxand (fxshr bh 24) 255))))
-    (cat (strbuf-to-str s8) (bytes-from-tvec rgba 0 need))))
-
-;; Decode untrusted PNG/JPEG/GIF/WebP/BMP/SVG bytes into `[w:u32][h:u32][rgba...]` written into out-ptr;
-;; returns total written byte length `8 + w*h*4`, (-1 - need) if out-cap is too small, or -1 on decode error.
+;; Untrusted image & data:image/* decoding is strictly sandboxed inside dedicated 64 MiB `alien_browser_imgdec.wasm`
+;; (Diet Wave 9: removes ~450 KiB duplicate PNG/JPEG/GIF/WebP/SVG decoders from `alien_browser_media.wasm`).
 (def browser-media-decode-image-rgba ((in-ptr any) (in-len i64) (max-dim i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx< in-len 1) (fx> in-len (max-media-bytes)) (fx< max-dim 1) (fx< out-cap 0) (ffi-ptr-null? in-ptr)) -1)
-    (t
-     (with-arena
-       (match (wm/web-decode-image-packed (ffi-read-str in-ptr in-len) max-dim (lim/browser-default-limits))
-         ((res/Err _) -1)
-         ((res/Ok packed) (write-out packed out-ptr out-cap)))))))
+  (let ((_ (and (not (ffi-ptr-null? in-ptr)) (not (ffi-ptr-null? out-ptr)) (fx>= in-len 0) (fx>= max-dim 0) (fx>= out-cap 0))))
+    -1))
 
-;; Decode an untrusted `data:image/*` URI via `wm/web-decode-data-uri-image` into `[w:u32][h:u32][rgba...]`;
-;; returns total written byte length `8 + w*h*4`, (-1 - need) if out-cap is too small, or -1 on decode error.
 (def browser-media-decode-data-uri-rgba ((uri-ptr any) (uri-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx< uri-len 10) (fx> uri-len 524288) (fx< out-cap 0) (ffi-ptr-null? uri-ptr)) -1)
-    (t
-     (with-arena
-       (match (wm/web-decode-data-uri-image (ffi-read-str uri-ptr uri-len) (lim/browser-default-limits))
-         ((res/Err _) -1)
-         ((res/Ok bm) (write-out (pack-bitmap-rgba bm) out-ptr out-cap)))))))
+  (let ((_ (and (not (ffi-ptr-null? uri-ptr)) (not (ffi-ptr-null? out-ptr)) (fx>= uri-len 0) (fx>= out-cap 0))))
+    -1))
 
 ;; Extract inline `data:image/*` and serialized `<svg>` items from raw HTML (shared with 64 MiB imgdec sandbox).
 (def browser-media-inline-media-json ((html-ptr any) (html-len i64) (max-items i64)
