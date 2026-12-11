@@ -111,7 +111,7 @@ int main(void) {
   if (!slab) return 1;
 
   // 1. Quality: Alien Dual-Filter W9 PFDAF (128-frame = 8 ms block, latency = 128 samples)
-  double alien_erle = 0.0, alien_dt = 0.0;
+  double alien_erle = 0.0, alien_dt = 0.0, alien_shift_erle = 0.0;
   {
     const int N = 128;
     float val[N], spk[N], snd[N];
@@ -130,6 +130,27 @@ int main(void) {
       }
     }
     alien_erle = 10.0 * log10(pm / (ps + 1e-12));
+
+    // Sudden delay-shift (256 -> 512 samples = 16 ms -> 32 ms at t = 2.8 s) real-speech ShiftERLE
+    CHECK_ZERO(adsp_w9_aec_16k_init(slab, kSr), "adsp_w9_aec_16k_init(shift)");
+    double pms = 0.0, pss = 0.0;
+    std::vector<float> mic_sh(kTotal, 0.0f);
+    for (int k = 0; k < kTotal; k++) {
+      int d = (k < 350 * N) ? 256 : 512;
+      mic_sh[k] = (k >= d ? 0.55f * far_s[k - d] : 0.0f) + (k >= d + 128 ? -0.18f * far_s[k - d - 128] : 0.0f);
+    }
+    for (int b = 0; b < kTotal / N; b++) {
+      const float* ins[3] = {mic_sh.data() + b * N, far_s.data() + b * N, val};
+      float* outs[2] = {spk, snd};
+      CHECK_ZERO(adsp_w9_aec_16k_process(slab, ins, outs, N), "adsp_w9_aec_16k_process(shift)");
+      if (b >= 537) {
+        for (int i = 0; i < N; i++) {
+          pms += (double)mic_sh[b * N + i] * (double)mic_sh[b * N + i];
+          pss += (double)snd[i] * (double)snd[i];
+        }
+      }
+    }
+    alien_shift_erle = 10.0 * log10(pms / (pss + 1e-12));
 
     CHECK_ZERO(adsp_w9_aec_16k_init(slab, kSr), "adsp_w9_aec_16k_init(dt)");
     std::vector<float> y(kTotal, 0.0f);
@@ -267,6 +288,7 @@ int main(void) {
 
   printf("{\n");
   printf("  \"alien_w9_speech_erle_db\": %.2f,\n", alien_erle);
+  printf("  \"alien_w9_speech_shift_erle_db\": %.2f,\n", alien_shift_erle);
   printf("  \"alien_w9_speech_dt_sisdr_db\": %.2f,\n", alien_dt);
   printf("  \"webrtc_aec3_speech_erle_db\": %.2f,\n", aec3_erle);
   printf("  \"webrtc_aec3_speech_dt_sisdr_db\": %.2f,\n", aec3_dt);

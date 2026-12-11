@@ -376,7 +376,8 @@
                        (enc/x-vfp-rr (enc/x-vfp-rr b1 0 89 1 0 1) 0 88 r r 1))))
             (emit-xcorr-muls b2 p (cdr gs) coff fused))))))
 
-  ;; Try emitting multi-region `TF32x4` cross-correlation loop `SFor vn n` with shared hoisted index `rdx`.
+  ;; Try emitting multi-region `TF32x4` cross-correlation loop `SFor vn n` with shared hoisted index `rdx`
+  ;; (supports BOTH slab and `KConst` `src-rn`, e.g. `rv_sinc_k` shared 48 kHz SincResampler!).
   (def- try-emit-xcorr4-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
                              (vn str) (n i64) (body (list ir/Stmt))
                              (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
@@ -384,8 +385,10 @@
       nil
       (match (car body)
         ((ir/SLet xnm (ir/TF32x4) (ir/XLoad (ir/TF32x4) src-rn src-ix))
-         (let ((src-off (slab-f32-off p src-rn)) (sp (split-lin-ix src-ix vn)))
-           (if (or (fx< src-off 0) (null sp))
+         (let ((src-off (slab-f32-off p src-rn))
+               (src-k (and (fx< (slab-f32-off p src-rn) 0) (const-f32-p p src-rn)))
+               (sp (split-lin-ix src-ix vn)))
+           (if (or (and (fx< src-off 0) (not src-k)) (null sp))
              nil
              (let ((s-inv (car sp)) (s-st (car (cdr sp))) (s-c (cdr (cdr sp))))
                (if (or (not (equal s-inv (ir/IConst 0))) (not (fx= s-st 4)) (fx< s-c 0))
@@ -399,7 +402,10 @@
                               (b0 (match inv
                                     ((ir/IConst c) (enc/x-mov-ri32 b 0 rdx c))
                                     (_ (enc/x-movsxd (eval-ix-fn b inv rdi) rdx rdi))))
-                              (b1 (enc/x-alu-rr (enc/x-lea-rm b0 rax (enc/RBX) (fx+ src-off (fx* s-c 4))) 6 0 rdi rdi))
+                              (b0s (if src-k
+                                     (emit-const-ptr b0 rax src-rn (fx* s-c 4))
+                                     (enc/x-lea-rm b0 rax (enc/RBX) (fx+ src-off (fx* s-c 4)))))
+                              (b1 (enc/x-alu-rr b0s 6 0 rdi rdi))
                               (lt-p (enc/buf-new-lbl b1)) (l-top (car lt-p)) (b2 (cdr lt-p))
                               (b3 (enc/x-vmov-rm (enc/buf-def-lbl b2 l-top) 16 0 rax 0)))
                          (if-some (b4 (emit-xcorr-muls b3 p steps coff fused))
@@ -750,20 +756,227 @@
               (if (car chk) (cons (cdr chk) body1) nil))))
         nil)))
 
+  ;; Parse leading `k` (`2..4`) contiguous scalar-broadcast `SLet`s: `s_i = splat(src[4*vn + i])`.
+  (def- parse-splat-head ((vn str) (ss (list ir/Stmt)) (src-rn str) (k i64) (acc (list str))) -> (? (pair str (pair (list str) (list ir/Stmt))))
+    (if (or (null ss) (fx>= k 4))
+      (if (fx>= k 2) (cons src-rn (cons (reverse acc) ss)) nil)
+      (match (car ss)
+        ((ir/SLet nm (ir/TF32x4) (ir/XSplat (ir/TF32x4) (ir/XLoad (ir/TF32) rn ix)))
+          (if-some (sp (split-lin-ix ix vn))
+            (cond
+              ((and (equal (car sp) (ir/IConst 0)) (fx= (car (cdr sp)) 4) (fx= (cdr (cdr sp)) k)
+                    (or (equal src-rn "") (equal rn src-rn)))
+               (parse-splat-head vn (cdr ss) rn (fx+ k 1) (cons nm acc)))
+              ((fx>= k 2) (cons src-rn (cons (reverse acc) ss)))
+              (t nil))
+            (if (fx>= k 2) (cons src-rn (cons (reverse acc) ss)) nil)))
+        (_ (if (fx>= k 2) (cons src-rn (cons (reverse acc) ss)) nil)))))
+
+  ;; Match one `m`-way group of `SSet` updates on one accumulator `anm` across `splats[0..m-1]`.
+  (def- parse-xcorr-grp ((env (map str ra/LocSlot)) (vn str) (splats (list str)) (ss (list ir/Stmt))
+                         (anm str) (reg i64) (inv (? ir/IExpr)) (coff i64) (fused-opt i64) (wrns (list str))) -> (? (pair (pair i64 (pair ir/IExpr (pair i64 (pair (list str) bool)))) (list ir/Stmt)))
+    (cond
+      ((null splats)
+       (if (and (fx>= reg 0) (not (null inv)) (fx>= coff 0) (fx>= fused-opt 0))
+         (cons (cons reg (cons inv (cons coff (cons (reverse wrns) (fx= fused-opt 1))))) ss)
+         nil))
+      ((null ss) nil)
+      (t
+       (let ((st (car ss)) (snm (car splats)))
+         (match st
+           ((ir/SSet a1 _)
+            (if (and (not (equal anm "")) (not (equal a1 anm)))
+              nil
+              (if-some (gs (match-gemv-stmt env vn snm st))
+                (if (or (not (fx= (GemvStep-stride gs) 4))
+                        (and (not (null inv)) (not (equal (GemvStep-inv gs) inv)))
+                        (and (fx>= coff 0) (not (fx= (GemvStep-coff gs) coff)))
+                        (and (fx>= fused-opt 0) (not (fx= (if (GemvStep-fused gs) 1 0) fused-opt))))
+                  nil
+                  (parse-xcorr-grp env vn (cdr splats) (cdr ss) a1 (GemvStep-reg gs)
+                                   (GemvStep-inv gs) (GemvStep-coff gs) (if (GemvStep-fused gs) 1 0)
+                                   (cons (GemvStep-wrn gs) wrns)))
+                nil)))
+           (_ nil))))))
+
+  ;; Parse all consecutive `m`-way accumulator groups in a multi-splat xcorr loop (must share `inv`, `wrns`, `fused`).
+  (def- parse-xcorr-grps ((env (map str ra/LocSlot)) (vn str) (splats (list str)) (ss (list ir/Stmt))
+                          (inv (? ir/IExpr)) (wrns (list str)) (fused-opt i64) (seen (list i64))
+                          (acc (list (pair i64 i64)))) -> (? (pair ir/IExpr (pair (list str) (pair bool (list (pair i64 i64))))))
+    (if (null ss)
+      (if (and (not (null inv)) (fx>= (len acc) 2))
+        (cons inv (cons wrns (cons (fx= fused-opt 1) (reverse acc))))
+        nil)
+      (if-some (gr (parse-xcorr-grp env vn splats ss "" -1 nil -1 -1 nil))
+        (let* ((info (car gr)) (rest (cdr gr))
+               (r (car info)) (iv (car (cdr info))) (co (car (cdr (cdr info))))
+               (ws (car (cdr (cdr (cdr info))))) (fu (if (cdr (cdr (cdr (cdr info)))) 1 0)))
+          (if (or (not (null (member r seen)))
+                  (and (not (null inv)) (not (equal iv inv)))
+                  (and (not (null wrns)) (not (equal ws wrns)))
+                  (and (fx>= fused-opt 0) (not (fx= fu fused-opt))))
+            nil
+            (parse-xcorr-grps env vn splats rest iv ws fu (cons r seen) (cons (cons r co) acc))))
+        nil)))
+
+  ;; Pair contiguous `(reg, coff)` and `(reg2, coff + 4)` accumulators into `GemvItem`s.
+  (def- pair-reg-coffs ((xs (list (pair i64 i64))) (acc (list GemvItem))) -> (list GemvItem)
+    (cond
+      ((null xs) (reverse acc))
+      ((null (cdr xs)) (reverse (cons (make-GemvItem (car (car xs)) -1 (cdr (car xs))) acc)))
+      (t (let ((p0 (car xs)) (p1 (car (cdr xs))))
+           (if (fx= (cdr p1) (fx+ (cdr p0) 4))
+             (pair-reg-coffs (cdr (cdr xs)) (cons (make-GemvItem (car p0) (car p1) (cdr p0)) acc))
+             (pair-reg-coffs (cdr xs) (cons (make-GemvItem (car p0) -1 (cdr p0)) acc)))))))
+
+  ;; Resolve slab byte offsets for all `wrns`, or `nil` if any region is invalid/const.
+  (def- resolve-wrn-offs ((p sc/Program) (wrns (list str)) (acc (list i64))) -> (? (list i64))
+    (if (null wrns) (reverse acc)
+      (let ((o (slab-f32-off p (car wrns))))
+        (if (fx< o 0) nil (resolve-wrn-offs p (cdr wrns) (cons o acc))))))
+
+  ;; Emit `m` `vbroadcastss ymm_k, [rax + k*4]` loads (`k = 0..m-1`, into `ymm0..ymm3`).
+  (def- emit-bcast-k ((b enc/X64Buf) (k i64) (m i64) (ymm-p bool)) -> enc/X64Buf
+    (if (fx>= k m) b
+      (let ((b1 (if ymm-p
+                  (enc/x-vbroadcastss256-rm b k (ops/SCR-G0) (fx* k 4))
+                  (enc/x-vbroadcastss-rm b k (ops/SCR-G0) (fx* k 4)))))
+        (emit-bcast-k b1 (fx+ k 1) m ymm-p))))
+
+  ;; Emit `m` SIB FMAs for one `GemvItem` against `woffs` using `ymm0..ymm{m-1}` and `[rbx + rdx*4 + woff + coff*4]`.
+  (def- emit-xcorr-item-fmas ((b enc/X64Buf) (it GemvItem) (woffs (list i64)) (k i64) (fused bool)) -> enc/X64Buf
+    (if (null woffs) b
+      (let* ((rl (GemvItem-lo-reg it)) (ym (fx>= (GemvItem-hi-reg it) 0))
+             (disp (fx+ (car woffs) (fx* (GemvItem-coff it) 4)))
+             (b1 (cond
+                   ((and ym fused) (enc/x-vfma256-rsib b 184 rl k (enc/RBX) (ops/SCR-G2) 4 disp))
+                   (ym (enc/x-vfp256-rr (enc/x-vfp256-rsib b 0 89 15 k (enc/RBX) (ops/SCR-G2) 4 disp) 0 88 rl rl 15))
+                   (fused (enc/x-vfma-rsib b 184 rl k (enc/RBX) (ops/SCR-G2) 4 disp))
+                   (t (enc/x-vfp-rr (enc/x-vfp-rsib b 0 89 15 k (enc/RBX) (ops/SCR-G2) 4 disp) 0 88 rl rl 15)))))
+        (emit-xcorr-item-fmas b1 it (cdr woffs) (fx+ k 1) fused))))
+
+  ;; Emit all `GemvItem` SIB FMAs for multi-splat YMM xcorr.
+  (def- emit-xcorr-ymm-items ((b enc/X64Buf) (its (list GemvItem)) (woffs (list i64)) (fused bool)) -> enc/X64Buf
+    (if (null its) b (emit-xcorr-ymm-items (emit-xcorr-item-fmas b (car its) woffs 0 fused) (cdr its) woffs fused)))
+
+  ;; Try emitting multi-splat paired 256-bit YMM cross-correlation loop (e.g. `opus_pitch_xcorr`, 0-ULP exact).
+  (def- try-emit-xcorr-multi-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
+                                  (vn str) (n i64) (body (list ir/Stmt))
+                                  (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
+    (if (or (fx< n 2) (fx> n 2147483647))
+      nil
+      (if-some (hd (parse-splat-head vn body "" 0 nil))
+        (let* ((src-rn (car hd)) (splats (car (cdr hd))) (rest (cdr (cdr hd)))
+               (src-off (slab-f32-off p src-rn)) (m (len splats)))
+          (if (or (fx< src-off 0) (null rest))
+            nil
+            (if-some (gp (parse-xcorr-grps env vn splats rest nil nil -1 nil nil))
+              (let* ((inv (car gp)) (wrns (car (cdr gp))) (fused (car (cdr (cdr gp))))
+                     (rcps (cdr (cdr (cdr gp)))))
+                (if (not fused) nil
+                  (if-some (woffs (resolve-wrn-offs p wrns nil))
+                    (let* ((its (pair-reg-coffs rcps nil))
+                           (use-ymm (has-ymm-pair-p its))
+                           (rax (ops/SCR-G0)) (rdx (ops/SCR-G2)) (rdi (enc/RDI))
+                           (b0 (match inv
+                                 ((ir/IConst c) (enc/x-mov-ri32 b 0 rdx c))
+                                 (_ (enc/x-movsxd (eval-ix-fn b inv rdi) rdx rdi))))
+                           (b1 (enc/x-alu-rr (enc/x-lea-rm b0 rax (enc/RBX) src-off) 6 0 rdi rdi))
+                           (b2 (emit-pack-pairs b1 its))
+                           (lt-p (enc/buf-new-lbl b2)) (l-top (car lt-p)) (b3 (cdr lt-p))
+                           (b4 (emit-bcast-k (enc/buf-def-lbl b3 l-top) 0 m use-ymm))
+                           (b5 (emit-xcorr-ymm-items b4 its woffs fused))
+                           (b6 (enc/x-alu-ri b5 0 1 rax 16))
+                           (b7 (enc/x-alu-ri b6 0 1 rdx 4))
+                           (b8 (enc/x-alu-ri b7 0 0 rdi 1))
+                           (b9 (enc/x-jcc (enc/x-alu-ri b8 7 0 rdi n) (enc/CC-L) l-top)))
+                      (emit-unpack-pairs b9 its))
+                    nil)))
+              nil)))
+        nil)))
+
+  ;; Emit straight-line scalar tail copies (`k = 0 .. rem-1`, `0 <= rem < 8`) at `[rbx + d-off + (base+k)*4]`.
+  (def- emit-copy-tail ((b enc/X64Buf) (s-off i64) (d-off i64) (kind i64) (base i64) (rem i64)) -> enc/X64Buf
+    (if (fx<= rem 0) b
+      (let* ((so (fx+ s-off (fx* base 4))) (do (fx+ d-off (fx* base 4)))
+             (b1 (enc/x-vmov-rm b 4 0 (enc/RBX) so))
+             (b2 (cond ((fx= kind 1) (ops/emit-guard-zero b1 (ir/TF32) 0 0))
+                       ((fx= kind 2) (ops/emit-safe-f32 b1 (ir/TF32) 0 0 nil))
+                       (t b1)))
+             (b3 (enc/x-vmov-mr b2 4 (enc/RBX) do 0)))
+        (emit-copy-tail b3 s-off d-off kind (fx+ base 1) (fx- rem 1)))))
+
+  ;; Match scalar `EF32` source `(src-rn . (s0 . kind))` (`kind: 0=plain, 1=guard0, 2=safe32`), else `nil`.
+  (def- match-copy-src ((blk-rns (list str)) (vn str) (e ir/Expr)) -> (? (pair str (pair i64 i64)))
+    (let* ((g-in (ops/zero-guard-f32-p e))
+           (s-in (match e ((ir/XFUn (ir/FFlush) (ir/TF32) x) (ops/zero-guard-f32-p x)) (_ nil)))
+           (kind (cond ((not (null s-in)) 2) ((not (null g-in)) 1) (t 0)))
+           (core (cond ((not (null s-in)) s-in) ((not (null g-in)) g-in) (t e))))
+      (match core
+        ((ir/XLoad (ir/TF32) srn six)
+         (if-some (sp (split-lin-ix six vn))
+           (if (and (equal (car sp) (ir/IConst 0)) (fx= (car (cdr sp)) 1) (fx>= (cdr (cdr sp)) 0))
+             (cons srn (cons (cdr (cdr sp)) kind)) nil) nil))
+        ((ir/XBlockIn pt six)
+         (if (fx< pt (len blk-rns))
+           (if-some (sp (split-lin-ix six vn))
+             (if (and (equal (car sp) (ir/IConst 0)) (fx= (car (cdr sp)) 1) (fx>= (cdr (cdr sp)) 0))
+               (cons (nth pt blk-rns) (cons (cdr (cdr sp)) kind)) nil) nil)
+           nil))
+        (_ nil))))
+
+  ;; Try emitting `SFor vn n` contiguous scalar `EF32` copy / left-shift / guard0 / safe32 loop in 256-bit YMM.
+  (def- try-emit-bulk-copy-for ((b enc/X64Buf) (p sc/Program) (blk-rns (list str))
+                                (vn str) (n i64) (body (list ir/Stmt))) -> (? enc/X64Buf)
+    (if (or (fx< n 16) (fx> n 2147483647) (null body) (not (null (cdr body))))
+      nil
+      (match (car body)
+        ((ir/SStore (ir/TF32) drn dix rhs)
+         (let ((doff0 (slab-f32-off p drn)) (dp (split-lin-ix dix vn)))
+           (if (or (fx< doff0 0) (null dp)
+                   (not (equal (car dp) (ir/IConst 0))) (not (fx= (car (cdr dp)) 1)) (fx< (cdr (cdr dp)) 0))
+             nil
+             (if-some (sp (match-copy-src blk-rns vn rhs))
+               (let* ((srn (car sp)) (s0 (car (cdr sp))) (kind (cdr (cdr sp)))
+                      (d0 (cdr (cdr dp))) (soff0 (slab-f32-off p srn)))
+                 (if (or (fx< soff0 0)
+                         (and (equal srn drn) (not (fx= s0 d0)) (fx< (fx- s0 d0) 8)))
+                   nil
+                   (let* ((s-off (fx+ soff0 (fx* s0 4))) (d-off (fx+ doff0 (fx* d0 4)))
+                          (n8 (fxand n -8)) (rem (fx- n n8))
+                          (rax (ops/SCR-G0))
+                          (b0 (enc/x-alu-rr b 6 0 rax rax))
+                          (lt-p (enc/buf-new-lbl b0)) (l-top (car lt-p)) (b1 (cdr lt-p))
+                          (b2 (enc/x-vmov256-rsib (enc/buf-def-lbl b1 l-top) 16 0 (enc/RBX) rax 4 s-off))
+                          (b3 (cond ((fx= kind 1) (ops/emit-guard-zero-w b2 (ir/TF32x4) 0 0 t))
+                                    ((fx= kind 2) (ops/emit-safe-f32-w b2 (ir/TF32x4) 0 0 nil t))
+                                    (t b2)))
+                          (b4 (enc/x-vmov256-sibr b3 16 (enc/RBX) rax 4 d-off 0))
+                          (b5 (enc/x-alu-ri b4 0 0 rax 8))
+                          (b6 (enc/x-jcc (enc/x-alu-ri b5 7 0 rax n8) (enc/CC-L) l-top)))
+                     (emit-copy-tail b6 s-off d-off kind n8 rem))))
+               nil))))
+        (_ nil))))
+
+  ;; Try emitting `SFor vn n body` as a 256-bit YMM paired-accumulator GEMV/xcorr, bulk copy, or hoisted-pointer dot loop;
   ;; returns `nil` if not matched. `eval-ix-fn` evaluates a loop-invariant `IExpr` into GPR `EV-G1` (`RDI`).
-  (def try-emit-gemv-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
+  (def try-emit-gemv-for ((b enc/X64Buf) (p sc/Program) (blk-rns (list str)) (env (map str ra/LocSlot))
                           (vn str) (n i64) (body (list ir/Stmt))
                           (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
     (if-some (bc (try-emit-copy-zero-for b p vn n body eval-ix-fn))
       bc
-      (if-some (bd (try-emit-dot4-for b p env vn n body eval-ix-fn))
-        bd
-      (if-some (bx (try-emit-xcorr4-for b p env vn n body eval-ix-fn))
-        bx
-        (if-some (b4 (try-emit-xcorr4x4-for b p env vn n body eval-ix-fn))
-          b4
-          (if (or (fx< n 2) (fx> n 2147483647) (null body) (null (cdr body)))
-            nil
+      (if-some (bk (try-emit-bulk-copy-for b p blk-rns vn n body))
+        bk
+        (if-some (bd (try-emit-dot4-for b p env vn n body eval-ix-fn))
+          bd
+          (if-some (bx (try-emit-xcorr4-for b p env vn n body eval-ix-fn))
+            bx
+            (if-some (b4 (try-emit-xcorr4x4-for b p env vn n body eval-ix-fn))
+              b4
+              (if-some (bm (try-emit-xcorr-multi-for b p env vn n body eval-ix-fn))
+                bm
+                (if (or (fx< n 2) (fx> n 2147483647) (null body) (null (cdr body)))
+                  nil
       (match (car body)
         ((ir/SLet xnm (ir/TF32x4) (ir/XSplat (ir/TF32x4) (ir/XLoad (ir/TF32) src-rn (ir/IVar vn2))))
          (if (not (equal vn2 vn))
@@ -813,4 +1026,4 @@
                             (b10 (enc/x-jcc (enc/x-alu-ri b9 7 0 rdi n) (enc/CC-L) l-top)))
                        (emit-unpack-pairs b10 its))))
                  nil)))))
-        (_ nil)))))))))
+        (_ nil)))))))))))
