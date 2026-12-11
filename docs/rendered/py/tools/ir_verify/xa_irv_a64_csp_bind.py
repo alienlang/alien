@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,7 +28,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
     if type(x) is int: return x
     if type(x) is float:
@@ -45,8 +45,8 @@ def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings pa
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -1111,6 +1111,8 @@ def xav_a64_csp_rt_val_ret_p(sym_2) -> bool:
                 "rt_add2",
                 "rt_alloc_clo",
                 "rt_b_add",
+                "rt_b_adler32_combine",
+                "rt_b_adler32_update",
                 "rt_b_append",
                 "rt_b_append_file",
                 "rt_b_apply",
@@ -1134,6 +1136,7 @@ def xav_a64_csp_rt_val_ret_p(sym_2) -> bool:
                 "rt_b_bytes_f64be_at",
                 "rt_b_bytes_find_byte",
                 "rt_b_bytes_find_byte_in",
+                "rt_b_bytes_find_html_special",
                 "rt_b_bytes_find_json_special",
                 "rt_b_bytes_find_non_ascii",
                 "rt_b_bytes_from_tvec",
@@ -1145,6 +1148,8 @@ def xav_a64_csp_rt_val_ret_p(sym_2) -> bool:
                 "rt_b_bytes_keccak_xof4x",
                 "rt_b_bytes_patch_u32",
                 "rt_b_bytes_scan_atom",
+                "rt_b_bytes_sha256_from_midstate",
+                "rt_b_bytes_sha256_midstate",
                 "rt_b_bytes_sha384",
                 "rt_b_bytes_sha512",
                 "rt_b_bytes_skip_json_ws",
@@ -1175,6 +1180,8 @@ def xav_a64_csp_rt_val_ret_p(sym_2) -> bool:
                 "rt_b_char_code_at",
                 "rt_b_cli_args",
                 "rt_b_cons",
+                "rt_b_crc32_ieee_str",
+                "rt_b_crc32_ieee_u8_vec",
                 "rt_b_crc32c_str",
                 "rt_b_crc32c_u8_vec",
                 "rt_b_elt",
@@ -1327,7 +1334,9 @@ def xav_a64_csp_rt_val_ret_p(sym_2) -> bool:
                 "rt_b_map_fold",
                 "rt_b_map_from_pairs",
                 "rt_b_map_get",
+                "rt_b_map_get_id_sub",
                 "rt_b_map_get_raw",
+                "rt_b_map_get_str_sub",
                 "rt_b_map_get_sym_raw",
                 "rt_b_map_has",
                 "rt_b_map_has_raw",
@@ -1439,6 +1448,33 @@ def xav_a64_csp_rt_val_ret_p(sym_2) -> bool:
                 "rt_b_sys_time_ns",
                 "rt_b_sys_unlink",
                 "rt_b_sys_wall_seconds",
+                "rt_b_u64",
+                "rt_b_u64_to_i64",
+                "rt_b_u64_not",
+                "rt_b_u64_bswap",
+                "rt_b_u64_add",
+                "rt_b_u64_sub",
+                "rt_b_u64_mul",
+                "rt_b_u64_mulhi",
+                "rt_b_u64_div",
+                "rt_b_u64_rem",
+                "rt_b_u64_add_carry",
+                "rt_b_u64_sub_borrow",
+                "rt_b_u64_and",
+                "rt_b_u64_or",
+                "rt_b_u64_xor",
+                "rt_b_u64_shl",
+                "rt_b_u64_shr",
+                "rt_b_u64_sar",
+                "rt_b_u64_rotl",
+                "rt_b_u64_rotr",
+                "rt_b_u64_eq",
+                "rt_b_u64_lt",
+                "rt_b_u64_le",
+                "rt_b_u64_gt",
+                "rt_b_u64_ge",
+                "rt_w1d_u64_to_val",
+                "rt_w1d_i64_to_val",
                 "rt_b_u8_vec_adc_rows",
                 "rt_b_u8_vec_copy_str",
                 "rt_b_u8_vec_find",
@@ -1449,6 +1485,9 @@ def xav_a64_csp_rt_val_ret_p(sym_2) -> bool:
                 "rt_b_u8_vec_ref",
                 "rt_b_u8_vec_set",
                 "rt_b_u8_vec_sum",
+                "rt_b_u8_vec_u16_at",
+                "rt_b_u8_vec_u32_at",
+                "rt_b_u8_vec_u56_at",
                 "rt_b_u8_vecp",
                 "rt_b_unix_accept",
                 "rt_b_unix_close",
@@ -1487,6 +1526,14 @@ def xav_a64_csp_rt_val_ret_p(sym_2) -> bool:
                 "rt_b_xa_try",
                 "rt_call_clo",
                 "rt_div2",
+                "rt_ext_bytes_cmp_str_range",
+                "rt_ext_bytes_crc32c",
+                "rt_ext_bytes_eq",
+                "rt_ext_bytes_eq_str_at",
+                "rt_ext_bytes_len",
+                "rt_ext_bytes_u16_at",
+                "rt_ext_bytes_u32_at",
+                "rt_ext_bytes_u8_at",
                 "rt_i64_to_val",
                 "rt_mod2",
                 "rt_mul2",

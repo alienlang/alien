@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 46 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 47 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -254,8 +254,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -363,7 +362,12 @@ template <typename X, typename C> inline bool al_member(const X& x, const C& xs)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -415,7 +419,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
 [[nodiscard]] int64_t xav_a64_csp_find(std::vector<AlVal> v, int64_t i, int64_t step, std::function<bool(std::vector<AlVal>)> p);
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_lmap(std::function<AlVal(AlVal)> f, AlVal xs);
 [[nodiscard]] int64_t xav_a64_csp_rnum(std::string s);
-[[nodiscard]] AlVal xav_a64_csp_real_dump(std::string comp, std::string td, std::string nm, std::string src);
+[[nodiscard]] AlVal xav_a64_csp_real_dump(std::string comp, std::string td, std::string nm, std::string src, bool o2);
 
 /// Build a `-v2` AArch64 MIR dump of one entry `(fname ngc 80 t insts nil ev)` without AIR-L.
 // local
@@ -3045,16 +3049,24 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   };
 }
 
-/// Real-dump csp fixtures: `(pos negs strict-negs)` built from a compiled `-v2` dump of xav-a64-csp-real-src, or a
-/// diagnostic string when the dump cannot be produced.
+/// Kernel exercising -O2 PTW cold range traps (`rt_err_i32_rng`, `rt_err_u8_rng`) and nogc `u8-vec-u16-at` under [A-CSP].
+// local
+[[nodiscard]] std::string xav_a64_csp_ptw_rng_src() {
+  return al_cat("(def noinl-id ((x i64)) -> i64 (if (fx= x 999999999) (fx+ x 1) x))\n", "(def i32-fill ((v !i32-vec) (i i64) (n i64) (b i64)) -> !i32-vec\n", "  (if (fx>= i n) v (i32-fill (i32-vec-set v i (fx- b (fx* i 17))) (fx+ i 1) n b)))\n", "(def u8-fill ((v !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec\n", "  (if (fx>= i n) v (u8-fill (u8-vec-set v i (fx+ b i)) (fx+ i 1) n b)))\n", "(def main () -> i64\n", "  (let ((a (i32-fill (i32-vec-make 8 0) 0 8 (noinl-id 77)))\n", "        (u (u8-fill (u8-vec-make 8 0) 0 8 (noinl-id 7))))\n", "    (fx+ (i32-vec-ref a 0) (u8-vec-u16-at u 0))))\n", "(main)\n");
+}
+
+/// Real-dump csp fixtures: `(pos negs strict-negs)` built from compiled `-v2` dumps, or a diagnostic string.
 // effects: (!fs !exec !try)
 [[nodiscard]] AlVal xav_a64_csp_real_cases(std::string comp, std::string td) {
-  const auto fa = xav_a64_csp_real_dump(comp, td, "a64_csp_real", xav_a64_csp_real_src());
-  const auto fb = xav_a64_csp_real_dump(comp, td, "a64_csp_far", xav_a64_csp_far_src());
+  const auto fa = xav_a64_csp_real_dump(comp, td, "a64_csp_real", xav_a64_csp_real_src(), false);
+  const auto fb = xav_a64_csp_real_dump(comp, td, "a64_csp_far", xav_a64_csp_far_src(), false);
+  const auto fc = xav_a64_csp_real_dump(comp, td, "a64_csp_ptw_rng", xav_a64_csp_ptw_rng_src(), true);
   if (al_is_str(fa)) {
     return fa;
   } else if (al_is_str(fb)) {
     return fb;
+  } else if (al_is_str(fc)) {
+    return fc;
   } else {
     const auto pick = xav_a64_csp_pick_site(al_nth(int64_t{4}, fa), int64_t{0});
     const auto pfar = xav_a64_csp_pick_far(al_nth(int64_t{4}, fb), int64_t{0});
@@ -3065,7 +3077,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     } else {
       const auto far = xav_a64_csp_far_muts(fb, pfar);
       return al_list(
-        al_cons(al_list("a64-csp-real-pos", nullptr, fa), al_nth(int64_t{0}, far)),
+        al_cons(al_list("a64-csp-real-pos", nullptr, fa), al_cons(al_list("a64-csp-real-ptw-rng-o2", nullptr, fc), al_nth(int64_t{0}, far))),
         al_append(xav_a64_csp_site_muts(fa, pick), al_append(xav_a64_csp_capture_mut(fa, pick), al_append(xav_a64_csp_bind_muts(fa, al_nth(int64_t{0}, pick)), al_nth(int64_t{1}, far)))),
         al_list(
           al_list(
@@ -3079,15 +3091,16 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   }
 }
 
-/// Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td`, or a diagnostic string.
+/// Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td` (`o2` selects `-O2`), or a diagnostic.
 // local
 // effects: (!fs !exec !try)
-[[nodiscard]] AlVal xav_a64_csp_real_dump(std::string comp, std::string td, std::string nm, std::string src) {
+[[nodiscard]] AlVal xav_a64_csp_real_dump(std::string comp, std::string td, std::string nm, std::string src, bool o2) {
   const auto sp = xav_path_join(td, al_cat(nm, ".aln"));
   const auto dp = xav_path_join(td, al_cat(nm, ".a64dump"));
   [[maybe_unused]] const auto _w = al_write_file(sp, src);
+  const auto fn = (o2 ? "xa-dump-air-a64-mir-o2-to" : "xa-dump-air-a64-mir-to");
   const auto [ok, msg] = xav_run_cmd(
-    al_list(comp, "--call", "xa-dump-air-a64-mir-to", "--aln-file-arg", sp, "--arg", dp),
+    al_list(comp, "--call", fn, "--aln-file-arg", sp, "--arg", dp),
     al_cat("dump-a64 ", nm)
   );
   if (!al_truthy(ok)) {
