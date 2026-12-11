@@ -1350,7 +1350,10 @@
 ;; True for the length index of a length-indexed `(vec E N)`: an integer literal or a symbol (a header length
 ;; variable), as the compiler's `xa-ref-len-idx-p` reads it.
 (def xae-t12-len-idx-p (x) -> bool
-  (or (integerp x) (and (symbolp x) (not (null x)))))
+  (or (integerp x)
+    (and (symbolp x) (not (null x)))
+    (and (pairp x) (xae-proper-list-p x) (symbolp (car x)) (not (null (car x)))
+      (or (equal (str (car x)) "+") (equal (str (car x)) "-") (equal (str (car x)) "*")))))
 
 ;; `xae-t12-fv-push-spec` over the field types of a record (`xae-t12-rec-leaves`), none of them a record.
 (def xae-t12-fv-push-leaves (ts sc smap stk)
