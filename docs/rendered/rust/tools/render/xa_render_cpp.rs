@@ -605,7 +605,7 @@ pub fn xar_cpp_no_dunder_loop(s: Val, i: Val, n: Val, seg: Val, acc: Val) -> Val
             bytes_concat(reverse(xar_cge_flush(s, seg, i, acc)))
         }
     } else if ((al_at(s, i) == 95) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 95)) {
-        xar_cpp_no_dunder_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), cons("_x_", xar_cge_flush(s, seg, i, acc)))
+        xar_cpp_no_dunder_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons("_x", xar_cge_flush(s, seg, i, acc)))
     } else {
         xar_cpp_no_dunder_loop(s, al_wrap((i + 1)), n, seg, acc)
     }
