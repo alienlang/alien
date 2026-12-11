@@ -1045,7 +1045,7 @@ static void mtl_encode_logits(const ampk_model *m, const ampk_metal_ctx *ctx,
     [enc setComputePipelineState:ctx->pipes[AMPK_MTL_PIPE_MATMUL_DECODE]];
     [enc setBuffer:ctx->span_bufs[w_sp] offset:0 atIndex:AMPK_MTL_BUF_WSPAN];
     [enc setBytes:&a length:sizeof(a) atIndex:AMPK_MTL_BUF_ARGS];
-    [enc dispatchThreadgroups:MTLSizeMake((a.dim1 + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake((a.dim1 + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 /* Encode one validated STEP op onto the single active compute encoder. */
@@ -1108,7 +1108,7 @@ static void mtl_encode_op(const ampk_model *m, const ampk_metal_ctx *ctx, id<MTL
             mtl_buf_view(m, views, v[2], &a.out_off, &a.out_stride);
             if (fl & AMPK_OPF_BIAS) mtl_ten_view(m, views, v[3], &aux_sp, &a.aux_off, NULL, NULL, NULL, NULL, NULL);
             tx = 128u;
-            if (n == 1u) { pipe = AMPK_MTL_PIPE_MATMUL_DECODE; gx = (a.dim1 + 3u) / 4u; }
+            if (n == 1u) { pipe = AMPK_MTL_PIPE_MATMUL_DECODE; gx = (a.dim1 + 15u) / 16u; }
             else { pipe = AMPK_MTL_PIPE_MATMUL_PREFILL; gx = (a.dim1 + 31u) / 32u; gy = (n + 31u) / 32u; }
             break;
         case AMPK_OP_ADD:
@@ -1165,7 +1165,7 @@ static void mtl_encode_op(const ampk_model *m, const ampk_metal_ctx *ctx, id<MTL
             a.kv_row_bytes = (uint32_t)m->lay.kv_row_bytes;
             a.dim0 = heads; a.dim1 = kvh; a.dim2 = hd;
             a.dt = ampk_meta32(&m->pi, AMPK_M_KV_FORMAT); a.f0 = f0;
-            pipe = AMPK_MTL_PIPE_ATTN; gx = n * heads;
+            pipe = AMPK_MTL_PIPE_ATTN; gx = n * heads; tx = 128u;
             break;
         default: return;
     }

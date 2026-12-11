@@ -43,6 +43,7 @@ struct TgState {
     uint32_t simd_arr[8] = {}, simd_gen[8] = {}, simd_exited[8] = {};
     float simd_vals[256] = {};
     float simd_res[8] = {};
+    int simd_ivals[256] = {};
 };
 
 static thread_local TgState *tl_tg = nullptr;
@@ -83,6 +84,26 @@ static void lane_exit(TgState *st, uint32_t sg) {
     st->exited++; st->simd_exited[sg]++;
     if (st->arrived > 0u || st->simd_arr[sg] > 0u) { st->diverged = true; g_divergences++; }
     st->cv.notify_all();
+}
+
+static float do_simd_shuffle_xor(float v, uint16_t mask) {
+    TgState *st = tl_tg;
+    uint32_t sg = tl_tid >> 5, lane = tl_tid & 31u;
+    st->simd_vals[sg * 32u + lane] = v;
+    simd_barrier_wait(st, sg);
+    float r = st->simd_vals[sg * 32u + (lane ^ (mask & 31u))];
+    simd_barrier_wait(st, sg);
+    return r;
+}
+
+static int do_simd_shuffle_xor_i(int v, uint16_t mask) {
+    TgState *st = tl_tg;
+    uint32_t sg = tl_tid >> 5, lane = tl_tid & 31u;
+    st->simd_ivals[sg * 32u + lane] = v;
+    simd_barrier_wait(st, sg);
+    int r = st->simd_ivals[sg * 32u + (lane ^ (mask & 31u))];
+    simd_barrier_wait(st, sg);
+    return r;
 }
 
 static float do_simd_sum(float v) {
@@ -168,6 +189,8 @@ static inline bool atomic_compare_exchange_weak_explicit(atomic_uint *p, uint *e
 static inline void threadgroup_barrier(mem_flags) { mx_rt::barrier_wait(mx_rt::tl_tg); }
 static inline void simdgroup_barrier(mem_flags) { mx_rt::simd_barrier_wait(mx_rt::tl_tg, mx_rt::tl_tid >> 5); }
 static inline float simd_sum(float v) { return mx_rt::do_simd_sum(v); }
+static inline float simd_shuffle_xor(float v, ushort mask) { return mx_rt::do_simd_shuffle_xor(v, mask); }
+static inline int simd_shuffle_xor(int v, ushort mask) { return mx_rt::do_simd_shuffle_xor_i(v, mask); }
 struct simdgroup_float8x8 { float v[64]; };
 template <typename T, int R, int C>
 static inline simdgroup_float8x8 make_filled_simdgroup_matrix(T val) {

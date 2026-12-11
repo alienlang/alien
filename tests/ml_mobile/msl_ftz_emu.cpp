@@ -186,6 +186,7 @@ struct TgState {
     uint32_t simd_arr[8] = {}, simd_gen[8] = {}, simd_exited[8] = {};
     FtzF32 simd_vals[256];
     FtzF32 simd_res[8];
+    int simd_ivals[256] = {};
 };
 
 static thread_local TgState *tl_tg = nullptr;
@@ -221,6 +222,26 @@ static void lane_exit(TgState *st, uint32_t sg) {
     st->exited++; st->simd_exited[sg]++;
     if (st->arrived > 0u || st->simd_arr[sg] > 0u) { st->diverged = true; g_divergences++; }
     st->cv.notify_all();
+}
+
+static FtzF32 do_simd_shuffle_xor(FtzF32 v, uint16_t mask) {
+    TgState *st = tl_tg;
+    uint32_t sg = tl_tid >> 5, lane = tl_tid & 31u;
+    st->simd_vals[sg * 32u + lane] = v;
+    simd_barrier_wait(st, sg);
+    FtzF32 r = st->simd_vals[sg * 32u + (lane ^ (mask & 31u))];
+    simd_barrier_wait(st, sg);
+    return r;
+}
+
+static int do_simd_shuffle_xor_i(int v, uint16_t mask) {
+    TgState *st = tl_tg;
+    uint32_t sg = tl_tid >> 5, lane = tl_tid & 31u;
+    st->simd_ivals[sg * 32u + lane] = v;
+    simd_barrier_wait(st, sg);
+    int r = st->simd_ivals[sg * 32u + (lane ^ (mask & 31u))];
+    simd_barrier_wait(st, sg);
+    return r;
 }
 
 static FtzF32 do_simd_sum(FtzF32 v) {
@@ -323,6 +344,8 @@ static inline bool atomic_compare_exchange_weak_explicit(atomic_uint *p, uint *e
 static inline void threadgroup_barrier(mem_flags) { ftz_rt::barrier_wait(ftz_rt::tl_tg); }
 static inline void simdgroup_barrier(mem_flags) { ftz_rt::simd_barrier_wait(ftz_rt::tl_tg, ftz_rt::tl_tid >> 5); }
 static inline FtzF32 simd_sum(FtzF32 v) { return ftz_rt::do_simd_sum(v); }
+static inline FtzF32 simd_shuffle_xor(FtzF32 v, ushort mask) { return ftz_rt::do_simd_shuffle_xor(v, mask); }
+static inline int simd_shuffle_xor(int v, ushort mask) { return ftz_rt::do_simd_shuffle_xor_i(v, mask); }
 
 struct simdgroup_float8x8 { FtzF32 v[64]; };
 template <typename T, int R, int C>
@@ -1097,7 +1120,7 @@ static int test_class3_matmul_ftz(const std::vector<ftz_rt::FtzCfg> &cfgs) {
             a.op = AMPK_OP_MATMUL; a.flags = AMPK_OPF_BIAS | AMPK_MTL_F_CHECK_FINITE;
             a.n_rows = pref ? M : 1u; a.dim0 = K; a.dim1 = N; a.dt = AMPK_DT_Q4_0; a.layout = AMPK_LAYOUT_GGUF;
             if (!pref) {
-                ftz_rt::dispatch_2d(c, (N + 3u) / 4u, 1u, 128u, [&](uint32_t gx, uint32_t gy, uint32_t t, uint32_t s, uint32_t l, uint32_t p) {
+                ftz_rt::dispatch_2d(c, (N + 15u) / 16u, 1u, 128u, [&](uint32_t gx, uint32_t gy, uint32_t t, uint32_t s, uint32_t l, uint32_t p) {
                     msl_ftz_ns::ampk_k_matmul_decode(slab.data(), w.data(), (const uint8_t *)bias.data(), a, msl_ftz_ns::uint2{gx, gy}, t, s, l, msl_ftz_ns::uint2{p, 1u});
                 });
             } else {

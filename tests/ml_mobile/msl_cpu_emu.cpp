@@ -144,6 +144,7 @@ struct TgState {
     uint32_t simd_exited[8] = {};
     float simd_vals[256] = {};
     float simd_res[8] = {};
+    int simd_ivals[256] = {};
 };
 
 static thread_local TgState *tl_tg = nullptr;
@@ -213,6 +214,26 @@ static void lane_exit(TgState *st, uint32_t sg) {
         g_divergences.fetch_add(1u);
     }
     st->cv.notify_all();
+}
+
+static float do_simd_shuffle_xor(float v, uint16_t mask) {
+    TgState *st = tl_tg;
+    uint32_t sg = tl_tid >> 5, lane = tl_tid & 31u;
+    st->simd_vals[sg * 32u + lane] = v;
+    simd_barrier_wait(st, sg);
+    float r = st->simd_vals[sg * 32u + (lane ^ (mask & 31u))];
+    simd_barrier_wait(st, sg);
+    return r;
+}
+
+static int do_simd_shuffle_xor_i(int v, uint16_t mask) {
+    TgState *st = tl_tg;
+    uint32_t sg = tl_tid >> 5, lane = tl_tid & 31u;
+    st->simd_ivals[sg * 32u + lane] = v;
+    simd_barrier_wait(st, sg);
+    int r = st->simd_ivals[sg * 32u + (lane ^ (mask & 31u))];
+    simd_barrier_wait(st, sg);
+    return r;
 }
 
 static float do_simd_sum(float v) {
@@ -318,6 +339,8 @@ static inline bool atomic_compare_exchange_weak_explicit(atomic_uint *p, uint *e
 static inline void threadgroup_barrier(mem_flags) { emu::barrier_wait(emu::tl_tg); }
 static inline void simdgroup_barrier(mem_flags) { emu::simd_barrier_wait(emu::tl_tg, emu::tl_tid >> 5); }
 static inline float simd_sum(float v) { return emu::do_simd_sum(v); }
+static inline float simd_shuffle_xor(float v, ushort mask) { return emu::do_simd_shuffle_xor(v, mask); }
+static inline int simd_shuffle_xor(int v, ushort mask) { return emu::do_simd_shuffle_xor_i(v, mask); }
 
 struct simdgroup_float8x8 { float v[64]; };
 
@@ -1072,7 +1095,7 @@ static int test_bounded_matmul() {
         a.op = AMPK_OP_MATMUL; a.flags = AMPK_OPF_BIAS | AMPK_MTL_F_CHECK_FINITE;
         a.n_rows = c.M; a.dim0 = c.K; a.dim1 = c.N; a.dt = c.dt; a.layout = c.ly;
         if (c.M == 1u) {
-            emu::dispatch_2d((c.N + 3u) / 4u, 1u, 128u, [&](uint32_t gx, uint32_t gy, uint32_t t, uint32_t s, uint32_t l, uint32_t p) {
+            emu::dispatch_2d((c.N + 15u) / 16u, 1u, 128u, [&](uint32_t gx, uint32_t gy, uint32_t t, uint32_t s, uint32_t l, uint32_t p) {
                 msl_ns::ampk_k_matmul_decode(slab.data(), wspan.data(), (const uint8_t *)bias.data(), a, msl_ns::uint2{gx, gy}, t, s, l, msl_ns::uint2{p, 1u});
             });
         } else {
@@ -1295,7 +1318,7 @@ static int test_synthetic_step_e2e() {
         emu::dispatch_1d(n, 64u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ns::ampk_k_norm(slab.data(), wspan.data(), aux.data(), a, g, t, p); });
         a = {}; a.in0_off = 2048u; a.out_off = 4096u; a.in0_stride = (K / 32u) * 36u; a.out_stride = 3u * K * 4u;
         a.wq_off = o_qkv_q; a.ws_off = o_qkv_s; a.op = AMPK_OP_MATMUL; a.n_rows = n; a.dim0 = K; a.dim1 = 3u * K; a.dt = AMPK_DT_Q4_0; a.layout = AMPK_LAYOUT_I4;
-        if (n == 1u) emu::dispatch_2d((3u * K + 3u) / 4u, 1u, 128u, [&](uint32_t gx, uint32_t gy, uint32_t t, uint32_t s, uint32_t l, uint32_t p) { msl_ns::ampk_k_matmul_decode(slab.data(), wspan.data(), aux.data(), a, msl_ns::uint2{gx, gy}, t, s, l, msl_ns::uint2{p, 1u}); });
+        if (n == 1u) emu::dispatch_2d((3u * K + 15u) / 16u, 1u, 128u, [&](uint32_t gx, uint32_t gy, uint32_t t, uint32_t s, uint32_t l, uint32_t p) { msl_ns::ampk_k_matmul_decode(slab.data(), wspan.data(), aux.data(), a, msl_ns::uint2{gx, gy}, t, s, l, msl_ns::uint2{p, 1u}); });
         else emu::dispatch_2d((3u * K + 31u) / 32u, 1u, 128u, [&](uint32_t gx, uint32_t gy, uint32_t t, uint32_t s, uint32_t l, uint32_t) { msl_ns::ampk_k_matmul_prefill(slab.data(), wspan.data(), aux.data(), a, msl_ns::uint2{gx, gy}, t, s, l); });
         a = {}; a.in0_off = 4096u; a.out_off = 4096u; a.in0_stride = 3u * K * 4u; a.out_stride = 3u * K * 4u;
         a.wq_off = o_cos; a.aux_off = 0u; a.op = AMPK_OP_ROPE; a.n_rows = n; a.pos = pos; a.dim0 = heads; a.dim1 = heads; a.dim2 = hd; a.layout = AMPK_ROPE_NORMAL;
@@ -1308,13 +1331,13 @@ static int test_synthetic_step_e2e() {
         a = {}; a.in0_off = 4096u; a.out_off = 8192u; a.in0_stride = 3u * K * 4u; a.out_stride = K * 4u;
         a.kv_base_off = 32768u; a.kv_side_stride = side_str; a.kv_head_stride = kh_str; a.kv_row_bytes = (uint32_t)kv_rb;
         a.op = AMPK_OP_ATTN; a.n_rows = n; a.pos = pos; a.dim0 = heads; a.dim1 = kvh; a.dim2 = hd; a.dt = AMPK_DT_F16; a.f0 = 0.176776695f;
-        emu::dispatch_1d(n * heads, 64u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ns::ampk_k_attn(slab.data(), wspan.data(), aux.data(), a, g, t, p); });
+        emu::dispatch_1d(n * heads, 128u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ns::ampk_k_attn(slab.data(), wspan.data(), aux.data(), a, g, t, p); });
         a = {}; a.in0_off = 8192u; a.out_off = 12288u; a.in0_stride = K * 4u; a.out_stride = (K / 32u) * 36u;
         a.op = AMPK_OP_QUANT_A8; a.flags = AMPK_OPF_QUANT_A8_32; a.n_rows = n; a.dim0 = K;
         emu::dispatch_1d(n, 64u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ns::ampk_k_quant_a8(slab.data(), wspan.data(), aux.data(), a, g, t, p); });
         a = {}; a.in0_off = 12288u; a.out_off = 10240u; a.in0_stride = (K / 32u) * 36u; a.out_stride = K * 4u;
         a.wq_off = o_o_q; a.ws_off = o_o_s; a.op = AMPK_OP_MATMUL; a.n_rows = n; a.dim0 = K; a.dim1 = K; a.dt = AMPK_DT_Q4_0; a.layout = AMPK_LAYOUT_I4;
-        if (n == 1u) emu::dispatch_2d((K + 3u) / 4u, 1u, 128u, [&](uint32_t gx, uint32_t gy, uint32_t t, uint32_t s, uint32_t l, uint32_t p) { msl_ns::ampk_k_matmul_decode(slab.data(), wspan.data(), aux.data(), a, msl_ns::uint2{gx, gy}, t, s, l, msl_ns::uint2{p, 1u}); });
+        if (n == 1u) emu::dispatch_2d((K + 15u) / 16u, 1u, 128u, [&](uint32_t gx, uint32_t gy, uint32_t t, uint32_t s, uint32_t l, uint32_t p) { msl_ns::ampk_k_matmul_decode(slab.data(), wspan.data(), aux.data(), a, msl_ns::uint2{gx, gy}, t, s, l, msl_ns::uint2{p, 1u}); });
         else emu::dispatch_2d((K + 31u) / 32u, 1u, 128u, [&](uint32_t gx, uint32_t gy, uint32_t t, uint32_t s, uint32_t l, uint32_t) { msl_ns::ampk_k_matmul_prefill(slab.data(), wspan.data(), aux.data(), a, msl_ns::uint2{gx, gy}, t, s, l); });
         a = {}; a.in0_off = 512u; a.in1_off = 10240u; a.out_off = 512u; a.in0_stride = K * 4u; a.in1_stride = K * 4u; a.out_stride = K * 4u;
         a.op = AMPK_OP_ADD; a.n_rows = n; a.dim0 = K;
@@ -1325,7 +1348,7 @@ static int test_synthetic_step_e2e() {
         emu::dispatch_1d(1u, 64u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ns::ampk_k_quant_a8(slab.data(), wspan.data(), aux.data(), a, g, t, p); });
         a = {}; a.in0_off = 12288u; a.out_off = 14336u; a.in0_stride = (K / 32u) * 36u; a.out_stride = vocab * 4u;
         a.wq_off = o_emb; a.op = AMPK_OP_LOGITS; a.flags = AMPK_MTL_F_CHECK_FINITE; a.n_rows = 1u; a.dim0 = K; a.dim1 = vocab; a.dt = AMPK_DT_Q8_0;
-        emu::dispatch_2d((vocab + 3u) / 4u, 1u, 128u, [&](uint32_t gx, uint32_t gy, uint32_t t, uint32_t s, uint32_t l, uint32_t p) { msl_ns::ampk_k_matmul_decode(slab.data(), wspan.data(), aux.data(), a, msl_ns::uint2{gx, gy}, t, s, l, msl_ns::uint2{p, 1u}); });
+        emu::dispatch_2d((vocab + 15u) / 16u, 1u, 128u, [&](uint32_t gx, uint32_t gy, uint32_t t, uint32_t s, uint32_t l, uint32_t p) { msl_ns::ampk_k_matmul_decode(slab.data(), wspan.data(), aux.data(), a, msl_ns::uint2{gx, gy}, t, s, l, msl_ns::uint2{p, 1u}); });
         a = {}; a.in0_off = 14336u; a.dim0 = vocab;
         emu::dispatch_1d(1u, 256u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ns::ampk_k_argmax(slab.data(), wspan.data(), aux.data(), a, g, t, p); });
         ampk_mtl_gpu_ctrl *ctrl = (ampk_mtl_gpu_ctrl *)(void *)slab.data();
