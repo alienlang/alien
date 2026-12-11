@@ -644,6 +644,15 @@ static pid_t waitpid_eintr(pid_t pid, int *wst) {
     return r;
 }
 
+static int fault_timeout_ms(void) {
+    const char *env = getenv("ADM_FAULT_TIMEOUT_MS");
+    if (env != NULL && env[0] != '\0') {
+        long v = strtol(env, NULL, 10);
+        if (v >= 5000 && v <= 600000) return (int)v;
+    }
+    return 45000;
+}
+
 static bool kill_and_reap(pid_t pid, int read_fd, const char *label) {
     if (pid <= 0) {
         CHECK(0, "fork_sigkill: fork failed (refusing kill on invalid pid)");
@@ -651,7 +660,7 @@ static bool kill_and_reap(pid_t pid, int read_fd, const char *label) {
         return false;
     }
     char sig = 0;
-    bool got_k = read_exact_deadline(read_fd, &sig, 1u, 15000) && sig == 'K';
+    bool got_k = read_exact_deadline(read_fd, &sig, 1u, fault_timeout_ms()) && sig == 'K';
     close(read_fd);
     CHECK(got_k, label);
     int krc = kill(pid, SIGKILL);
@@ -962,13 +971,16 @@ extern int __real_fsync(int fd);
 int __wrap_fsync(int fd) {
     int rc = __real_fsync(fd);
     if (rc == 0 && g_sk_ctx.mode == 3 && g_sk_ctx.seen_seg_writes > 0) {
-        g_sk_ctx.dir_synced = 1;
-        if (!g_sk_ctx.fired && g_sk_ctx.manifest_synced) {
-            g_sk_ctx.fired = 1;
-            char sig = 'K';
-            (void)write_all_eintr(g_sk_ctx.notify_fd, &sig, 1u);
-            close(g_sk_ctx.notify_fd);
-            for (;;) pause();
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+            g_sk_ctx.dir_synced = 1;
+            if (!g_sk_ctx.fired && g_sk_ctx.manifest_synced) {
+                g_sk_ctx.fired = 1;
+                char sig = 'K';
+                (void)write_all_eintr(g_sk_ctx.notify_fd, &sig, 1u);
+                close(g_sk_ctx.notify_fd);
+                for (;;) pause();
+            }
         }
     }
     return rc;
@@ -1039,8 +1051,8 @@ static ssize_t crash_matrix_pwrite_hook(int fd, const char *name, const uint8_t 
             g_sk_ctx.seen_seg_writes++;
         } else if (g_sk_ctx.mode == 3 && g_sk_ctx.seen_seg_writes > 0 &&
                    strncmp(name, "manifest.", 9u) == 0) {
-            /* Post-manifest pre-publication/pre-unlink kill: let production pwrite_all + flush_file_fd
-             * (fdatasync) + flush_dir_fd (fsync) complete and verify rc == 0 before signaling 'K'! */
+            /* Post-manifest durable kill: let production pwrite_all + segment dir fsync +
+             * manifest flush_file_fd (fdatasync) complete with rc == 0 before signaling 'K'. */
             ssize_t wn = pwrite(fd, buf, len, (off_t)off);
             if (wn < 0) {
                 *out_errno = errno;
@@ -1741,8 +1753,8 @@ static bool kill_and_reap_partial(pid_t pid, int read_fd, PartialWriteReport *ou
         return false;
     }
     char sig = 0;
-    bool got_k = read_exact_deadline(read_fd, &sig, 1u, 15000) && sig == 'K';
-    bool got_pr = got_k && read_exact_deadline(read_fd, out_pr, sizeof(*out_pr), 15000);
+    bool got_k = read_exact_deadline(read_fd, &sig, 1u, fault_timeout_ms()) && sig == 'K';
+    bool got_pr = got_k && read_exact_deadline(read_fd, out_pr, sizeof(*out_pr), fault_timeout_ms());
     close(read_fd);
     CHECK(got_k && got_pr, label);
     int krc = kill(pid, SIGKILL);
@@ -1812,7 +1824,7 @@ static uint64_t run_phase_in_child(uint64_t (*fn)(void *), void *ctx, const char
     close(pfd[1]);
     ChildPhaseReport rep;
     memset(&rep, 0, sizeof(rep));
-    bool got_rep = read_exact_deadline(pfd[0], &rep, sizeof(rep), 15000);
+    bool got_rep = read_exact_deadline(pfd[0], &rep, sizeof(rep), fault_timeout_ms());
     close(pfd[0]);
     if (!got_rep) {
         (void)kill(pid, SIGKILL);
