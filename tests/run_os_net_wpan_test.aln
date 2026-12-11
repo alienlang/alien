@@ -920,6 +920,80 @@
                   "M6: hal-l3-dequeue-checked drops stale packets and purges when radio inactive" ok)))
     ok))
 
+;; Verify R307 audit hardening: drv epoch/FIFO gates, fail-closed restore, dst-ext binding,
+;; FRAG1 early src_ipv6 & 8B alignment, and SEQ_MAX-1 step3/saturate terminal finalization.
+(def- test-r307-wpan-hardening () -> bool !io
+  (let* ((ext-a (mk-ext8 1 2 3 4 5 6 7 8))
+         (ext-b (mk-ext8 9 10 11 12 13 14 15 16))
+         (dst-e (mk-ext8 170 187 204 221 238 255 0 1))
+         (ip-a (mk-v6-addr 253 18 2))
+         (ip-b (mk-v6-addr 253 18 3))
+         (ip-dst (mk-v6-addr 253 18 1))
+         (peer-a (mk-peer 1 ext-a ip-a 7))
+         ;; 1. wpan_drv: non-positive epoch, epoch regression, and pre-grant FIFO rejected
+         (d0 (res/ok-val (wdrv/wpan-drv-new 1 3 1 (wdrv/WPAN-BUS-SPI))))
+         (bad-zero-ep (wdrv/wpan-drv-grant-rx-slice d0 0 1))
+         (d-pre-inj (wdrv/wpan-drv-hw-fifo-inject d0 "PRE-GRANT-STALE"))
+         (pre-grant-no-flush (wdrv/wpan-drv-grant-rx-slice d-pre-inj 1 1))
+         (d-gr (res/ok-val (wdrv/wpan-drv-grant-rx-slice d0 5 9)))
+         (d-rev (car (wdrv/wpan-drv-hw-fifo-flush (wdrv/wpan-drv-revoke-rx-slice d-gr) 2)))
+         (reg-rf-ep (wdrv/wpan-drv-grant-rx-slice d-rev 4 9))
+         (reg-ifc-ep (wdrv/wpan-drv-grant-rx-slice d-rev 5 8))
+         ;; 2. wpan-peer-ctr-restore fail-closed on negative/corrupt persisted values & reserve bounds
+         (c-neg (wpan/wpan-peer-ctr-restore 1 -1 t -5))
+         (c-neg-res (wpan/wpan-tx-reserve-block c-neg t))
+         (c-bad-end (wpan/make-wpanpeerctrstate 1 0 (fx+ (wpan/WPAN-TX-FC-MAX) 10) t nil 0 nil))
+         (res-bad-end (wpan/wpan-tx-reserve-block c-bad-end t))
+         ;; 3. frame.dst-ext length and mismatch rejection
+         (f-short-dst (wpan/make-wpanmacframe 4660 "BAD" ext-a 7 0 1 "AAD" "P" (mk-bytes 16 1 (strbuf-new 16))))
+         (open-short-dst (wpan/wpan-rx-validate-and-open-op peer-a (wpan/wpan-peer-ctr-new 1) f-short-dst 0 0))
+         (r0 (res/ok-val (wpand/wpand-register-peer (mk-active-radio (wlp/WL-QUAL-WPAN-RX-FLUSH)) peer-a nil)))
+         (comp (wlabi/make-wlrxcompletion 1 3 1 1 0 0 0 0 0 0 0 0 0 0 0 0 1 "RAW"))
+         (f-wrong-dst (wpan/make-wpanmacframe 4660 ext-b ext-a 7 0 1 "AAD" "P" (mk-bytes 16 1 (strbuf-new 16))))
+         (rx-wrong-dst (wpand/wpand-rx-process-completion r0 comp 1 f-wrong-dst
+                         (mk-iphc-inline-nh 58 ip-a ip-dst "HELLO") dst-e t t 500))
+         ;; 4. FRAG1 early src_ipv6 spoof & unaligned non-final length rejected before slot creation
+         (t0 (wpan/wpan-6lo-reasm-new 1 1))
+         (spoof-mf (wpan/wpan-6lo-ingest-frag t0 peer-a 1 1 1 dst-e
+                     (mk-frag1 64 777 (mk-iphc-inline-nh 58 ip-b ip-dst "12345678")) 100 0 0))
+         (unaligned-mf (wpan/wpan-6lo-ingest-frag t0 peer-a 1 1 1 dst-e
+                         (mk-frag1 64 778 (mk-iphc-inline-nh 58 ip-a ip-dst "12345")) 100 0 0))
+         ;; 5. Split-brain SEQ_MAX-1 step3 & saturate finalize cleanly without ERR_STATE
+         (r-near (res/ok-val (wpand/wpand-advance-pub-seq-near-max (mk-active-radio (wlp/WL-QUAL-WPAN-RX-FLUSH)))))
+         (s1 (wpand/wpand-fault-step1-preclose r-near))
+         (r-s3-sat (res/ok-val (wpand/wpand-fault-step3-publish (car s1) (cdr s1) nil)))
+         (fin-s3-sat (wpand/wpand-finalize-terminal r-s3-sat t nil))
+         (r-sat (wpand/wpand-saturate-pub-word r-near))
+         (fin-sat (wpand/wpand-finalize-terminal r-sat t nil))
+         (ok t)
+         (ok (chk (and (err-has-p bad-zero-ep "ERR_ARG")
+                       (err-has-p pre-grant-no-flush "ERR_STATE: wpan_fifo_not_flushed")
+                       (err-has-p reg-rf-ep "ERR_STALE")
+                       (err-has-p reg-ifc-ep "ERR_STALE"))
+                  "R307: wpan_drv rejects 0/regressed epochs and unflushed pre-grant FIFO" ok))
+         (ok (chk (and (fx= (wpan/wpanpeerctrstate-tx-fc-next c-neg) (wpan/WPAN-TX-FC-MAX))
+                       (fx= (wpan/wpanpeerctrstate-last-rx-fc c-neg) (wpan/WPAN-RX-FC-MAX))
+                       (err-has-p c-neg-res "ERR_LIMIT")
+                       (err-has-p res-bad-end "ERR_ARG"))
+                  "R307: corrupt restored counters fail closed and reserve bounds reject overflow" ok))
+         (ok (chk (and (err-has-p open-short-dst "ERR_ARG")
+                       (err-has-p rx-wrong-dst "ERR_RIGHTS"))
+                  "R307: frame.dst-ext length and dst-ext binding enforced" ok))
+         (ok (chk (and (err-has-p spoof-mf "peer_src_ipv6_mismatch")
+                       (err-has-p unaligned-mf "8-byte aligned"))
+                  "R307: multi-fragment FRAG1 rejects spoofed src_ipv6 and non-8B-aligned length" ok))
+         (ok (chk (and (wlabi/radiogateword-gate-dead (wpand/wpandradiostate-gate r-s3-sat))
+                       (wlabi/scanpubcommit-term-latch (wpand/wpandradiostate-pub-word r-s3-sat))
+                       (wpand/wpandradiostate-term-teardown-sched r-s3-sat)
+                       (res/ok-p fin-s3-sat)
+                       (fx= (wpand/wpandradiostate-term-commit-word (res/ok-val fin-s3-sat))
+                            (wpand/WPAND-TERM-CONFIRMED-RETIRED))
+                       (res/ok-p fin-sat)
+                       (fx= (wpand/wpandradiostate-term-commit-word (res/ok-val fin-sat))
+                            (wpand/WPAND-TERM-CONFIRMED-RETIRED)))
+                  "R307: SEQ_MAX-1 step3 saturation and wpand-saturate-pub-word finalize cleanly" ok)))
+    ok))
+
 ;; ---------------------------------------------------------------------------
 ;; 8. Entrypoint
 ;; ---------------------------------------------------------------------------
@@ -934,7 +1008,7 @@
                   (test-ipv6-static-peer-and-ssrf)))
          (s5 (and (test-gate-pause-and-dual-winner) (test-seq-boundary-rfkill-and-broker)))
          (s6 (and (test-h1-rx-process-completion) (test-h3-h4-cas-and-oneshot-tokens)
-                  (test-m1-m6-terminal-and-l3-purge))))
+                  (test-m1-m6-terminal-and-l3-purge) (test-r307-wpan-hardening))))
     (if (and s1 s2 s3 s4 s5 s6)
       (progn
         (print "[PASS] run_os_net_wpan_test: all 6 WPAN suites passed")
