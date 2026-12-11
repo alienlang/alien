@@ -191,7 +191,11 @@ export class AlienVaultBridge {
         this.storageBackend = 'memory';
         return { ok: true, empty: true };
       }
-      if (!rawAnc) return { ok: true, empty: true };
+      if (!rawAnc) {
+        if (this.vaultGen > 0) return { ok: false, error: 'ERR_ROLLBACK: persisted A/B anchor missing after prior unlock' };
+        return { ok: true, empty: true };
+      }
+      if (rawAnc.length > 4096) return { ok: false, error: 'ERR_CORRUPT: persisted A/B anchor exceeds 4 KiB cap' };
       const anc = JSON.parse(rawAnc);
       if (!anc || !HEX64_RE.test(anc.anchorSha256 || '') || !(anc.slot === 0 || anc.slot === 1) ||
           !Number.isSafeInteger(anc.vaultGen) || anc.vaultGen < 1) {
@@ -227,9 +231,11 @@ export class AlienVaultBridge {
         const opfs = await this._getOpfsRoot();
         if (opfs) {
           const sf = await opfs.getFileHandle(nextSlot === 0 ? 'alienkey_slot0_v2.hex' : 'alienkey_slot1_v2.hex', { create: true });
-          const sw = await sf.createWritable(); await sw.write(newHex); await sw.close();
+          const sw = await sf.createWritable();
+          try { await sw.write(newHex); await sw.close(); } catch (werr) { try { await sw.abort(); } catch (_) {} throw werr; }
           const af = await opfs.getFileHandle('alienkey_anchor_v2.json', { create: true });
-          const aw = await af.createWritable(); await aw.write(ancJson); await aw.close();
+          const aw = await af.createWritable();
+          try { await aw.write(ancJson); await aw.close(); } catch (werr) { try { await aw.abort(); } catch (_) {} throw werr; }
           this.storageBackend = 'OPFS';
         } else if (globalThis.localStorage) {
           const slotKey = nextSlot === 0 ? STORAGE_KEY_SLOT0 : STORAGE_KEY_SLOT1;
@@ -239,7 +245,10 @@ export class AlienVaultBridge {
         } else {
           this.storageBackend = 'memory';
         }
-        this.activeSlot = nextSlot; this.vaultHex = newHex; this.anchorSha256 = newAnchorSha; this.vaultGen = newGen;
+        this.activeSlot = nextSlot; this.vaultGen = newGen;
+        if (!this.locked || this.storageBackend === 'memory') {
+          this.vaultHex = newHex; this.anchorSha256 = newAnchorSha;
+        }
         return { ok: true };
       } catch (err) {
         this.storeUncertain = true;
@@ -499,7 +508,7 @@ export class AlienVaultBridge {
       if (this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_REVOKED: add cancelled' };
       if (!r.ok) { this.lastStatus = r.error; this._pushAudit('DENIED', `Add failed: ${r.error}`); this._emitChange(); return r; }
       const per = await this._persistAB(r.vault_hex, r.anchor_sha256, Number(r.vault_gen));
-      if (!per.ok) { this.lastStatus = per.error; this._pushAudit('DENIED', per.error); this._emitChange(); return per; }
+      if (!per.ok) { this.lastStatus = per.error; this._pushAudit('DENIED', per.error); await this.onLockFence(); return per; }
       this.entries = Array.isArray(r.entries) ? r.entries : this.entries;
       this.healthReport = null;
       this.lastStatus = `Added entry #${r.entry_id} (persisted gen=${this.vaultGen} -> ${this.storageBackend})`;
@@ -519,9 +528,12 @@ export class AlienVaultBridge {
       if (this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_REVOKED: delete cancelled' };
       if (!r.ok) { this.lastStatus = r.error; this._pushAudit('DENIED', `Delete #${entryId} failed: ${r.error}`); this._emitChange(); return r; }
       const per = await this._persistAB(r.vault_hex, r.anchor_sha256, Number(r.vault_gen));
-      if (!per.ok) { this.lastStatus = per.error; this._pushAudit('DENIED', per.error); this._emitChange(); return per; }
+      if (!per.ok) { this.lastStatus = per.error; this._pushAudit('DENIED', per.error); await this.onLockFence(); return per; }
       this.entries = Array.isArray(r.entries) ? r.entries : this.entries;
+      if (this._revealTimers.has(entryId)) { clearTimeout(this._revealTimers.get(entryId)); this._revealTimers.delete(entryId); }
       this.revealedMap.delete(entryId);
+      for (const l of this.leases) { if (l.entryId === entryId) l.active = false; }
+      if (this.consentModal?.entry?.id === entryId) this.consentModal = null;
       this.healthReport = null;
       this.lastStatus = `Deleted entry #${entryId} (persisted gen=${this.vaultGen} -> ${this.storageBackend})`;
       this._pushAudit('DELETED', `Entry #${entryId} deleted (gen=${this.vaultGen})`);
@@ -533,7 +545,7 @@ export class AlienVaultBridge {
   async generatePassword(length = 24) {
     const ep = this.lockEpoch, aep = this.authEpoch;
     return this._enqueue(async () => {
-      if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_STATE: vault locked' };
+      if (this.locked || this.storeUncertain || this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_STATE: vault locked or uncertain' };
       return this._callWorker('GEN_PASSWORD', { length }, ep, aep, false);
     });
   }
@@ -541,7 +553,7 @@ export class AlienVaultBridge {
   async runHealthAudit() {
     const ep = this.lockEpoch, aep = this.authEpoch;
     return this._enqueue(async () => {
-      if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_STATE: vault locked' };
+      if (this.locked || this.storeUncertain || this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_STATE: vault locked or uncertain' };
       const r = await this._callWorker('HEALTH_AUDIT', {}, ep, aep, false);
       if (this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_REVOKED: health audit cancelled' };
       if (r.ok) {
@@ -564,7 +576,7 @@ export class AlienVaultBridge {
       if (this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_REVOKED: rotation cancelled' };
       if (!r.ok) { this.lastStatus = r.error; this._pushAudit('DENIED', `Passphrase rotation failed: ${r.error}`); this._emitChange(); return r; }
       const per = await this._persistAB(r.vault_hex, r.anchor_sha256, Number(r.vault_gen));
-      if (!per.ok) { this.lastStatus = per.error; this._pushAudit('DENIED', per.error); this._emitChange(); return per; }
+      if (!per.ok) { this.lastStatus = per.error; this._pushAudit('DENIED', per.error); await this.onLockFence(); return per; }
       this.lastStatus = `Master passphrase rotated (gen=${this.vaultGen} -> ${this.storageBackend})`;
       this._pushAudit('ROTATED', `Master VMK re-wrapped (gen=${this.vaultGen})`);
       this._emitChange();
@@ -575,7 +587,7 @@ export class AlienVaultBridge {
   async revealOrTotp(entryId, callerDom = 19, opts = {}) {
     const ep = this.lockEpoch, aep = this.authEpoch;
     return this._enqueue(async () => {
-      if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_STATE: vault locked' };
+      if (this.locked || this.storeUncertain || this.lockEpoch !== ep || this.authEpoch !== aep) return { ok: false, error: 'ERR_STATE: vault locked or uncertain' };
       let receiptId = Number.isInteger(opts.receiptId) ? opts.receiptId : 0;
       if (receiptId === 0 && !opts.skipReceipt) {
         const rc = await this._callWorker('ISSUE_REVEAL_RECEIPT', { entryId }, ep, aep, false);
@@ -605,7 +617,7 @@ export class AlienVaultBridge {
   }
 
   openBlindConsent(entryId) {
-    if (this.locked) return { ok: false, error: 'ERR_STATE: vault locked' };
+    if (this.locked || this.storeUncertain) return { ok: false, error: 'ERR_STATE: vault locked or uncertain' };
     const e = this.entries.find((x) => x.id === entryId);
     if (!e) return { ok: false, error: 'ERR_NOENT: entry not found' };
     if (e.cat === 1 || !e.delegable) {
@@ -628,6 +640,10 @@ export class AlienVaultBridge {
   }
 
   async decideBlindConsent(decision, scopeTier = 1, opts = {}) {
+    if (this.locked || this.storeUncertain) {
+      this.consentModal = null;
+      return { ok: false, error: 'ERR_STATE: vault locked or uncertain' };
+    }
     const m = this.consentModal;
     if (!m) return { ok: false, error: 'ERR_STATE: no pending consent modal' };
     if (decision === 1 && ((scopeTier !== 1 && scopeTier !== 2) || (m.passkeyOnlyOnce && scopeTier !== 1))) {
@@ -694,7 +710,7 @@ export class AlienVaultBridge {
         if (r.vault_hex && r.anchor_sha256) {
           const nextGen = Number.isSafeInteger(r.vault_gen) && r.vault_gen > this.vaultGen ? r.vault_gen : (this.vaultGen + 1);
           const per = await this._persistAB(r.vault_hex, r.anchor_sha256, nextGen);
-          if (!per.ok) { this.lastStatus = per.error; this._pushAudit('DENIED', per.error); this._emitChange(); return per; }
+          if (!per.ok) { this.lastStatus = per.error; this._pushAudit('DENIED', per.error); await this.onLockFence(); return per; }
         }
         this.lastStatus = `INJECTED_BLIND (${r.mode}) rcpt=${String(r.receipt_hmac || '').slice(0, 12)}.. (0 secret bytes to agent)`;
         this._pushAudit('PUBLISHED BLIND', `Lease #${l.id} ${r.mode} -> ${l.target} (0 secrets leaked)`);
@@ -732,62 +748,82 @@ export class AlienVaultBridge {
 
   async ensureV2Loaded() {
     const spec = this.manifest?.vaultd_v2;
-    if (this.v2WasmBytes && this.v2WasmModule && spec && this.v2VerifiedCid === spec.cid) {
-      return { ok: true, cid: this.v2VerifiedCid, bytes: this.v2WasmBytes.byteLength };
+    if (!spec || spec.file !== 'vaultd_v2.wasm' || !HEX64_RE.test(spec.cid || '')) {
+      throw new Error('ERR_CORRUPT: desktop_manifest.json missing valid vaultd_v2 SHA-256 pin');
+    }
+    const wantCid = spec.cid;
+    if (this.v2WasmBytes && this.v2WasmModule && this.v2VerifiedCid === wantCid) {
+      return { ok: true, cid: this.v2VerifiedCid, bytes: this.v2WasmBytes.byteLength, wasmBytes: this.v2WasmBytes, wasmModule: this.v2WasmModule };
     }
     if (this._v2LoadingPromise) {
       await this._v2LoadingPromise;
-      return { ok: true, cid: this.v2VerifiedCid, bytes: this.v2WasmBytes.byteLength };
+      if (!this.v2WasmBytes || !this.v2WasmModule || this.v2VerifiedCid !== wantCid || this.manifest?.vaultd_v2?.cid !== wantCid) {
+        throw new Error('ERR_REVOKED: vaultd_v2 manifest changed during load');
+      }
+      return { ok: true, cid: this.v2VerifiedCid, bytes: this.v2WasmBytes.byteLength, wasmBytes: this.v2WasmBytes, wasmModule: this.v2WasmModule };
     }
     this._v2LoadingPromise = (async () => {
-      if (!spec || spec.file !== 'vaultd_v2.wasm' || !HEX64_RE.test(spec.cid || '')) {
-        throw new Error('ERR_CORRUPT: desktop_manifest.json missing valid vaultd_v2 SHA-256 pin');
-      }
       this.v2FetchCount++;
       const resp = await this.fetchFn('./vaultd_v2.wasm');
       if (!resp || !resp.ok) throw new Error(`ERR_IO: vaultd_v2.wasm fetch failed (${resp?.status || 0})`);
       const buf = new Uint8Array(await resp.arrayBuffer());
       const gotCid = await sha256HexBrowser(buf);
-      if (gotCid !== spec.cid) throw new Error(`ERR_CORRUPT: vaultd_v2.wasm SHA-256 mismatch (${gotCid.slice(0, 12)} != ${spec.cid.slice(0, 12)})`);
+      if (gotCid !== wantCid) throw new Error(`ERR_CORRUPT: vaultd_v2.wasm SHA-256 mismatch (${gotCid.slice(0, 12)} != ${wantCid.slice(0, 12)})`);
       const mod = await WebAssembly.compile(buf);
       if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('ERR_POLICY: vaultd_v2.wasm must have 0 imports');
+      if (this.manifest?.vaultd_v2?.cid !== wantCid) throw new Error('ERR_REVOKED: vaultd_v2 manifest changed during compile');
       this.v2WasmBytes = buf; this.v2WasmModule = mod; this.v2VerifiedCid = gotCid;
     })();
-    try { await this._v2LoadingPromise; return { ok: true, cid: this.v2VerifiedCid, bytes: this.v2WasmBytes.byteLength }; }
-    finally { this._v2LoadingPromise = null; }
+    try {
+      await this._v2LoadingPromise;
+      if (!this.v2WasmBytes || !this.v2WasmModule || this.v2VerifiedCid !== wantCid) {
+        throw new Error('ERR_REVOKED: vaultd_v2 invalidated after load');
+      }
+      return { ok: true, cid: this.v2VerifiedCid, bytes: this.v2WasmBytes.byteLength, wasmBytes: this.v2WasmBytes, wasmModule: this.v2WasmModule };
+    } finally { this._v2LoadingPromise = null; }
   }
 
   async ensurePqLoaded() {
     const spec = this.manifest?.vaultd_pq;
-    if (this.pqWasmBytes && this.pqWasmModule && spec && this.pqVerifiedCid === spec.cid) {
-      return { ok: true, cid: this.pqVerifiedCid, bytes: this.pqWasmBytes.byteLength };
+    if (!spec || spec.file !== 'vaultd_pq.wasm' || !HEX64_RE.test(spec.cid || '')) {
+      throw new Error('ERR_CORRUPT: desktop_manifest.json missing valid vaultd_pq SHA-256 pin');
+    }
+    const wantCid = spec.cid;
+    if (this.pqWasmBytes && this.pqWasmModule && this.pqVerifiedCid === wantCid) {
+      return { ok: true, cid: this.pqVerifiedCid, bytes: this.pqWasmBytes.byteLength, wasmBytes: this.pqWasmBytes, wasmModule: this.pqWasmModule };
     }
     if (this._pqLoadingPromise) {
       await this._pqLoadingPromise;
-      return { ok: true, cid: this.pqVerifiedCid, bytes: this.pqWasmBytes.byteLength };
+      if (!this.pqWasmBytes || !this.pqWasmModule || this.pqVerifiedCid !== wantCid || this.manifest?.vaultd_pq?.cid !== wantCid) {
+        throw new Error('ERR_REVOKED: vaultd_pq manifest changed during load');
+      }
+      return { ok: true, cid: this.pqVerifiedCid, bytes: this.pqWasmBytes.byteLength, wasmBytes: this.pqWasmBytes, wasmModule: this.pqWasmModule };
     }
     this._pqLoadingPromise = (async () => {
-      if (!spec || spec.file !== 'vaultd_pq.wasm' || !HEX64_RE.test(spec.cid || '')) {
-        throw new Error('ERR_CORRUPT: desktop_manifest.json missing valid vaultd_pq SHA-256 pin');
-      }
       this.pqFetchCount++;
       const resp = await this.fetchFn('./vaultd_pq.wasm');
       if (!resp || !resp.ok) throw new Error(`ERR_IO: vaultd_pq.wasm fetch failed (${resp?.status || 0})`);
       const buf = new Uint8Array(await resp.arrayBuffer());
       const gotCid = await sha256HexBrowser(buf);
-      if (gotCid !== spec.cid) throw new Error(`ERR_CORRUPT: vaultd_pq.wasm SHA-256 mismatch (${gotCid.slice(0, 12)} != ${spec.cid.slice(0, 12)})`);
+      if (gotCid !== wantCid) throw new Error(`ERR_CORRUPT: vaultd_pq.wasm SHA-256 mismatch (${gotCid.slice(0, 12)} != ${wantCid.slice(0, 12)})`);
       const mod = await WebAssembly.compile(buf);
       if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('ERR_POLICY: vaultd_pq.wasm must have 0 imports');
+      if (this.manifest?.vaultd_pq?.cid !== wantCid) throw new Error('ERR_REVOKED: vaultd_pq manifest changed during compile');
       this.pqWasmBytes = buf; this.pqWasmModule = mod; this.pqVerifiedCid = gotCid;
     })();
-    try { await this._pqLoadingPromise; return { ok: true, cid: this.pqVerifiedCid, bytes: this.pqWasmBytes.byteLength }; }
-    finally { this._pqLoadingPromise = null; }
+    try {
+      await this._pqLoadingPromise;
+      if (!this.pqWasmBytes || !this.pqWasmModule || this.pqVerifiedCid !== wantCid) {
+        throw new Error('ERR_REVOKED: vaultd_pq invalidated after load');
+      }
+      return { ok: true, cid: this.pqVerifiedCid, bytes: this.pqWasmBytes.byteLength, wasmBytes: this.pqWasmBytes, wasmModule: this.pqWasmModule };
+    } finally { this._pqLoadingPromise = null; }
   }
 
   async runV2Lab(demoKind, extra = {}) {
     const ep = this.lockEpoch, aep = this.authEpoch;
     return this._enqueue(async () => {
-      if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) {
+      if (this.locked || this.storeUncertain || this.lockEpoch !== ep || this.authEpoch !== aep) {
         return { ok: false, error: 'ERR_STATE: unlock AlienKey first' };
       }
       const validKinds = ['rk1', 'hw_uv1', 'sync_relay', 'pq_hybrid', 'import_user', 'backup_export'];
@@ -797,8 +833,9 @@ export class AlienVaultBridge {
         return { ok: false, error: errMsg };
       }
       const isPq = demoKind === 'pq_hybrid';
+      let loadedMod;
       try {
-        if (isPq) await this.ensurePqLoaded(); else await this.ensureV2Loaded();
+        loadedMod = isPq ? await this.ensurePqLoaded() : await this.ensureV2Loaded();
       } catch (err) {
         if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) {
           return { ok: false, error: 'ERR_REVOKED: lab cancelled by lock fence' };
@@ -806,12 +843,12 @@ export class AlienVaultBridge {
         this.lastStatus = String(err?.message || err); this._emitChange();
         return { ok: false, error: this.lastStatus };
       }
-      if (this.locked || this.lockEpoch !== ep || this.authEpoch !== aep) {
+      if (this.locked || this.storeUncertain || this.lockEpoch !== ep || this.authEpoch !== aep) {
         return { ok: false, error: 'ERR_REVOKED: lab cancelled by lock fence' };
       }
       let r;
       if (this.port) {
-        const copyBytes = (isPq ? this.pqWasmBytes : this.v2WasmBytes).slice();
+        const copyBytes = loadedMod.wasmBytes.slice();
         const reqId = this.reqSeq++;
         r = await new Promise((resolve) => {
           const timer = setTimeout(() => { this.pending.delete(reqId); this.onLockFence(); resolve({ ok: false, error: 'ERR_TIMEOUT: lab timed out' }); }, 20000);
@@ -832,7 +869,7 @@ export class AlienVaultBridge {
       } else if (this.inProc) {
         let seedHex = '';
         try { seedHex = randomHex(32); } catch (err) { return { ok: false, error: String(err?.message || err) }; }
-        r = runInProcV2Lab(isPq ? this.pqWasmModule : this.v2WasmModule, demoKind, seedHex, extra);
+        r = runInProcV2Lab(loadedMod.wasmModule, demoKind, seedHex, extra);
       } else {
         return { ok: false, error: 'ERR_REVOKED: vault_broker worker unavailable' };
       }
