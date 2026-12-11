@@ -102,6 +102,7 @@
     `(let* ((d# (fx- ,a ,b)) (m# (fxshr d# 60))) (fx- (fxxor d# m#) m#)))
 
   ;; Sum of absolute channel differences between two packed ARGB words (for VP8L mode 11 Select).
+  ;; Sum of absolute channel differences between two packed ARGB pixels.
   (defmacro sad-argb (a b)
     `(let ((a# ,a) (b# ,b))
        (fx+ (fx+ (adiff (fxand (fxshr a# 16) 255) (fxand (fxshr b# 16) 255))
@@ -1076,35 +1077,37 @@
               (e1 (i32-vec-ref head hv))
               ((h1 !i32-vec) (i32-vec-set head hv (fxor (fxshl tag 25) (fx+ i 1))))
               (rle? (and (fx= prev px0) (fx= px0 px1)))
-              (hit? (or rle? (and (not (fx= e1 0)) (fx= (fxshr e1 25) tag)))))
-         (if (not hit?)
-           (lz-p0-branch-b-nc! cfg src n2 hmask (fx+ i 1) (fx+ ntok 1) px0 px1 px2
-                               h1 (i32-vec-set tok-a ntok px0) tok-b (fx- rem 2))
-           (let* ((cand (if rle? (fx- i 1) (fx- (fxand e1 33554431) 1)))
-                  (d (fx- i cand)))
-             (if (and (fx> d 0) (fx<= d (lzcfg-max-d cfg))
-                      (or rle? (and (fx= (i32-vec-ref src cand) px0)
-                                    (fx= (i32-vec-ref src (fx+ cand 1)) px1)
-                                    (fx= (i32-vec-ref src (fx+ cand 2)) px2))))
-               (let* ((left (fx- (lzcfg-n cfg) i))
-                      (mlim (if (fx> left 4096) 4096 left))
-                      (bl (extend-match-bounded src i cand (if rle? 2 3) mlim rem)))
-                 (if (fx< bl 0)
-                   (make-lzres tok-a tok-b -1 0)
-                   (let ((dcode (encode-dist d (lzcfg-w cfg) (lzcfg-dlut cfg) (lzcfg-dmap cfg))))
-                     (if (match-worth? bl d dcode nil)
-                       (let* ((ni (fx+ i bl))
-                              ((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
-                              ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl)))
-                         (if (fx>= ni n2)
-                           (lz-p0-nc-tail! src ni (lzcfg-n cfg) (fx+ ntok 1) ta1 tb1 (fx- rem bl))
-                           (lz-p0-branch-b-nc! cfg src n2 hmask ni (fx+ ntok 1)
-                                               (i32-vec-ref src (fx- ni 1)) (i32-vec-ref src ni) (i32-vec-ref src (fx+ ni 1))
-                                               h1 ta1 tb1 (fx- rem bl))))
-                       (lz-p0-branch-b-nc! cfg src n2 hmask (fx+ i 1) (fx+ ntok 1) px0 px1 px2
-                                           h1 (i32-vec-set tok-a ntok px0) tok-b (fx- rem bl))))))
-               (lz-p0-branch-b-nc! cfg src n2 hmask (fx+ i 1) (fx+ ntok 1) px0 px1 px2
-                                   h1 (i32-vec-set tok-a ntok px0) tok-b (fx- rem 2)))))))))
+              (cand (cond (rle? (fx- i 1))
+                          ((and (not (fx= e1 0)) (fx= (fxshr e1 25) tag)) (fx- (fxand e1 33554431) 1))
+                          (t -1)))
+              (d (fx- i cand))
+              (ok? (and (fx>= cand 0) (fx> d 0) (fx<= d (lzcfg-max-d cfg))
+                        (or rle? (and (fx= (i32-vec-ref src cand) px0)
+                                      (fx= (i32-vec-ref src (fx+ cand 1)) px1)
+                                      (fx= (i32-vec-ref src (fx+ cand 2)) px2)))))
+              (bl (if ok?
+                    (let* ((left (fx- (lzcfg-n cfg) i))
+                           (mlim (if (fx> left 4096) 4096 left)))
+                      (extend-match-bounded src i cand (if rle? 2 3) mlim rem))
+                    0)))
+         (cond
+           ((fx< bl 0) (make-lzres tok-a tok-b -1 0))
+           ((fx> bl 0)
+            (let ((dcode (encode-dist d (lzcfg-w cfg) (lzcfg-dlut cfg) (lzcfg-dmap cfg))))
+              (if (match-worth? bl d dcode nil)
+                (let* ((ni (fx+ i bl))
+                       ((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
+                       ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl)))
+                  (if (fx>= ni n2)
+                    (lz-p0-nc-tail! src ni (lzcfg-n cfg) (fx+ ntok 1) ta1 tb1 (fx- rem bl))
+                    (lz-p0-branch-b-nc! cfg src n2 hmask ni (fx+ ntok 1)
+                                        (i32-vec-ref src (fx- ni 1)) (i32-vec-ref src ni) (i32-vec-ref src (fx+ ni 1))
+                                        h1 ta1 tb1 (fx- rem bl))))
+                (lz-p0-branch-b-nc! cfg src n2 hmask (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                                    h1 (i32-vec-set tok-a ntok px0) tok-b (fx- rem bl)))))
+           (t
+            (lz-p0-branch-b-nc! cfg src n2 hmask (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                                h1 (i32-vec-set tok-a ntok px0) tok-b (fx- rem 2))))))))
 
   ;; Tail helper for final 0..2 pixels of lz-p0-branch-b! (cb > 0).
   (def- lz-p0-cc-tail! ((src i32-vec) (i i64) (n i64) (ntok i64) (cb i64)
@@ -1118,6 +1121,17 @@
                              (i32-vec-set tok-a ntok px) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem 1))
              (lz-p0-cc-tail! src (fx+ i 1) n (fx+ ntok 1) cb (i32-vec-set cache cidx px)
                              (i32-vec-set tok-a ntok px) tok-b (fx- rem 1)))))))
+
+  ;; Emits one literal/cache-hit token for lz-p0-branch-b! and tail-calls back into lz-p0-branch-b!.
+  (def- lz-p0-cc-lit! ((cfg LzCfg) (src i32-vec) (n2 i64) (hmask i64) (cb i64)
+                       (i i64) (ntok i64) (px0 i64) (px1 i64) (px2 i64)
+                       (head !i32-vec) (cache !i32-vec) (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> LzRes
+    (let ((cidx (cc-hash px0 cb)))
+      (if (fx= (i32-vec-ref cache cidx) px0)
+        (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                         head cache (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) rem)
+        (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
+                         head (i32-vec-set cache cidx px0) (i32-vec-set tok-a ntok px0) tok-b rem))))
 
   ;; Specialized Preset-0 Branch-B LZ77 + inline color cache (cb > 0, sliding window -> 1 src load/pixel).
   (def- lz-p0-branch-b! ((cfg LzCfg) (src i32-vec) (n2 i64) (hmask i64) (cb i64)
@@ -1133,48 +1147,36 @@
               (e1 (i32-vec-ref head hv))
               ((h1 !i32-vec) (i32-vec-set head hv (fxor (fxshl tag 25) (fx+ i 1))))
               (rle? (and (fx= prev px0) (fx= px0 px1)))
-              (hit? (or rle? (and (not (fx= e1 0)) (fx= (fxshr e1 25) tag)))))
-         (if (not hit?)
-           (let ((cidx (cc-hash px0 cb)))
-             (if (fx= (i32-vec-ref cache cidx) px0)
-               (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
-                                h1 cache (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem 2))
-               (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
-                                h1 (i32-vec-set cache cidx px0) (i32-vec-set tok-a ntok px0) tok-b (fx- rem 2))))
-           (let* ((cand (if rle? (fx- i 1) (fx- (fxand e1 33554431) 1)))
-                  (d (fx- i cand)))
-             (if (and (fx> d 0) (fx<= d (lzcfg-max-d cfg))
-                      (or rle? (and (fx= (i32-vec-ref src cand) px0)
-                                    (fx= (i32-vec-ref src (fx+ cand 1)) px1)
-                                    (fx= (i32-vec-ref src (fx+ cand 2)) px2))))
-               (let* ((left (fx- (lzcfg-n cfg) i))
-                      (mlim (if (fx> left 4096) 4096 left))
-                      (bl (extend-match-bounded src i cand (if rle? 2 3) mlim rem)))
-                 (if (fx< bl 0)
-                   (make-lzres tok-a tok-b -1 0)
-                   (let ((dcode (encode-dist d (lzcfg-w cfg) (lzcfg-dlut cfg) (lzcfg-dmap cfg))))
-                     (if (match-worth? bl d dcode nil)
-                       (let* ((ni (fx+ i bl))
-                              ((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
-                              ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl))
-                              ((c1 !i32-vec) (cc-update-span! src i ni cb cache)))
-                         (if (fx>= ni n2)
-                           (lz-p0-cc-tail! src ni (lzcfg-n cfg) (fx+ ntok 1) cb c1 ta1 tb1 (fx- rem bl))
-                           (lz-p0-branch-b! cfg src n2 hmask cb ni (fx+ ntok 1)
-                                            (i32-vec-ref src (fx- ni 1)) (i32-vec-ref src ni) (i32-vec-ref src (fx+ ni 1))
-                                            h1 c1 ta1 tb1 (fx- rem bl))))
-                       (let ((cidx (cc-hash px0 cb)))
-                         (if (fx= (i32-vec-ref cache cidx) px0)
-                           (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
-                                            h1 cache (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem bl))
-                           (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
-                                            h1 (i32-vec-set cache cidx px0) (i32-vec-set tok-a ntok px0) tok-b (fx- rem bl))))))))
-               (let ((cidx (cc-hash px0 cb)))
-                 (if (fx= (i32-vec-ref cache cidx) px0)
-                   (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
-                                    h1 cache (i32-vec-set tok-a ntok px0) (i32-vec-set tok-b ntok (fx- -1 cidx)) (fx- rem 2))
-                   (lz-p0-branch-b! cfg src n2 hmask cb (fx+ i 1) (fx+ ntok 1) px0 px1 px2
-                                    h1 (i32-vec-set cache cidx px0) (i32-vec-set tok-a ntok px0) tok-b (fx- rem 2)))))))))))
+              (cand (cond (rle? (fx- i 1))
+                          ((and (not (fx= e1 0)) (fx= (fxshr e1 25) tag)) (fx- (fxand e1 33554431) 1))
+                          (t -1)))
+              (d (fx- i cand))
+              (ok? (and (fx>= cand 0) (fx> d 0) (fx<= d (lzcfg-max-d cfg))
+                        (or rle? (and (fx= (i32-vec-ref src cand) px0)
+                                      (fx= (i32-vec-ref src (fx+ cand 1)) px1)
+                                      (fx= (i32-vec-ref src (fx+ cand 2)) px2)))))
+              (bl (if ok?
+                    (let* ((left (fx- (lzcfg-n cfg) i))
+                           (mlim (if (fx> left 4096) 4096 left)))
+                      (extend-match-bounded src i cand (if rle? 2 3) mlim rem))
+                    0)))
+         (cond
+           ((fx< bl 0) (make-lzres tok-a tok-b -1 0))
+           ((fx> bl 0)
+            (let ((dcode (encode-dist d (lzcfg-w cfg) (lzcfg-dlut cfg) (lzcfg-dmap cfg))))
+              (if (match-worth? bl d dcode nil)
+                (let* ((ni (fx+ i bl))
+                       ((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
+                       ((tb1 !i32-vec) (i32-vec-set tok-b ntok bl))
+                       ((c1 !i32-vec) (cc-update-span! src i ni cb cache)))
+                  (if (fx>= ni n2)
+                    (lz-p0-cc-tail! src ni (lzcfg-n cfg) (fx+ ntok 1) cb c1 ta1 tb1 (fx- rem bl))
+                    (lz-p0-branch-b! cfg src n2 hmask cb ni (fx+ ntok 1)
+                                     (i32-vec-ref src (fx- ni 1)) (i32-vec-ref src ni) (i32-vec-ref src (fx+ ni 1))
+                                     h1 c1 ta1 tb1 (fx- rem bl))))
+                (lz-p0-cc-lit! cfg src n2 hmask cb i ntok px0 px1 px2 h1 cache tok-a tok-b (fx- rem bl)))))
+           (t
+            (lz-p0-cc-lit! cfg src n2 hmask cb i ntok px0 px1 px2 h1 cache tok-a tok-b (fx- rem 2))))))))
 
   ;; Specialized Preset-0 Palette (Branch A) direct-mapped LZ77 (2-pixel hash + direct d=1/d=w, zero color-cache overhead).
   (def- lz-p0-pal! ((cfg LzCfg) (i i64) (ntok i64) (head !i32-vec)
