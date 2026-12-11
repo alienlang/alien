@@ -676,14 +676,23 @@ async function runHeadlessContractSelfCheck(spec) {
         if (Math.abs(yFlat[i] - xn[i]) > 1e-6) throw new Error(`studio EQ boot is not the UI's flat EQ (${forceVariant}): |y-x|=${Math.abs(yFlat[i] - xn[i])} at ${i}`);
       }
       const eqBank = Array.from(studio.buildEqBank(48000, new Float32Array([6, -6, 3, -3, 6, -6, 3, -3])));
-      // Independent RBJ peaking oracle (q = 1.2): every band >= 350 Hz carries its own section, and only the 60 Hz and
-      // 170 Hz bands (Schur-Cohn margin 1 + a2 - |a1| < 0.0011 at 48 kHz) fall back to the exact pass-through. The
-      // cascade check below uses eqBank itself, so without this an over-strict admission rule passes silently.
+      // Independent EQ oracle: bands < 500 Hz use a Jury-stable 1st-order shelf (margin >= 0.015), bands >= 500 Hz
+      // use RBJ peaking (q = 1.2); every band must also pass biquadSectionAdmissible so no slider silently fails.
+      const eqGains = [6, -6, 3, -3, 6, -6, 3, -3];
       [60, 170, 350, 1000, 2500, 5000, 10000, 14000].forEach((f, sct) => {
-        const A = Math.pow(10, [6, -6, 3, -3, 6, -6, 3, -3][sct] / 40), w0 = (2 * Math.PI * f) / 48000, al = Math.sin(w0) / 2.4, a0 = 1 + al / A;
-        const want = sct < 2 ? [1, 0, 0, 0, 0] : [(1 + al * A) / a0, (-2 * Math.cos(w0)) / a0, (1 - al * A) / a0, (-2 * Math.cos(w0)) / a0, (1 - al / A) / a0];
+        const gDb = eqGains[sct];
+        let want;
+        if (f < 500) {
+          const g = Math.pow(10, gDb / 20), p = Math.min(0.985, Math.max(0.5, Math.exp((-2 * Math.PI * f) / 48000)));
+          want = [1 + (g - 1) * (1 - p), -p, 0, -p, 0];
+        } else {
+          const A = Math.pow(10, gDb / 40), w0 = (2 * Math.PI * f) / 48000, al = Math.sin(w0) / 2.4, a0 = 1 + al / A;
+          want = [(1 + al * A) / a0, (-2 * Math.cos(w0)) / a0, (1 - al * A) / a0, (-2 * Math.cos(w0)) / a0, (1 - al / A) / a0];
+        }
+        const got = eqBank.slice(sct * 5, sct * 5 + 5);
+        if (!studio.biquadSectionAdmissible(got)) throw new Error(`studio EQ ${f} Hz failed biquadSectionAdmissible (${forceVariant})`);
         for (let j = 0; j < 5; j++) {
-          if (Math.abs(eqBank[sct * 5 + j] - want[j]) > 1e-6) throw new Error(`studio EQ ${f} Hz coeff ${j}: ${eqBank[sct * 5 + j]} != ${want[j]} (${forceVariant})`);
+          if (Math.abs(got[j] - want[j]) > 1e-6) throw new Error(`studio EQ ${f} Hz coeff ${j}: ${got[j]} != ${want[j]} (${forceVariant})`);
         }
       });
       if (studio.sendBankUpdate(eqH, 0, Float32Array.from(eqBank)) !== ADSP_OK) throw new Error("studio EQ sendBankUpdate rc");
