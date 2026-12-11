@@ -52,19 +52,21 @@
     "alien_tcp_push_ms": 0.32
   },
   "wasm32_web_pwa": {
-    "vm_wasm_gzip_bytes": 43105,
-    "core_consolidated_mjs_gzip9_bytes": 17289,
+    "vm_wasm_gzip_bytes": 43106,
+    "core_consolidated_mjs_gzip9_bytes": 17482,
     "alienpic_ambc_gzip_bytes": 9910,
-    "app_glue_css_gzip_bytes": 5883,
-    "cold_shell_total_gzip_bytes": 66501,
+    "app_glue_css_gzip_bytes": 5819,
+    "cold_shell_total_gzip_bytes": 65700,
     "wasm_static_stack_audit_bytes": 13536,
     "direct_wasm32_aot": {
       "compiler": "lib/touch/aot_wasm32{,_enc,_opt,_eq,_link,_stubs}.aln (zero clang, --caps none --strict-types)",
-      "aot_core_wasm_raw_bytes": 68044,
-      "aot_core_wasm_gzip9_bytes": 31668,
-      "alienpic_aot_wasm_raw_bytes": 31876,
-      "alienpic_aot_wasm_gzip9_bytes": 11661,
-      "combined_core_plus_alienpic_gzip9_bytes": 43329,
+      "aot_core_wasm_raw_bytes": 66632,
+      "aot_core_wasm_gzip9_bytes": 30734,
+      "alienpic_aot_wasm_raw_bytes": 31768,
+      "alienpic_aot_wasm_gzip9_bytes": 11665,
+      "combined_core_plus_alienpic_gzip9_bytes": 42399,
+      "lazy_alienpic_db_wasm_raw_bytes": 172512,
+      "lazy_alienpic_db_wasm_gzip9_bytes": 72891,
       "counter_aot_wasm_gzip9_bytes": 1222,
       "node_v24_ambp_parity": "5/5 exact + 6/6 WebAssembly.validate",
       "bun_1_3_ambp_parity": "5/5 exact + 6/6 WebAssembly.validate",
@@ -677,9 +679,9 @@
   "formal_verification_lean4": {
     "lean_version": "4.36.0",
     "sorry_count": 0,
-    "theorems_verified": 425,
+    "theorems_verified": 450,
     "file": "lib/touch/verify_touch_theorems.lean",
-    "axiom_audit": "425/425 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
+    "axiom_audit": "450/450 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
   },
   "memory_slab_tiers_aot_only_release_bytes": {
     "AM_SLAB_WIDGET": 629056,
