@@ -167,21 +167,126 @@
                    (progn (print-err (cat "[FAIL] interlock tamper gate: rc=" (str (at tr 0)))) 1))))
         (fx+ (fx+ f1 f1b) f2)))))
 
+;; Verify one zero-drift `alien-lean --import-prelude` extraction matches `checked-in` byte-for-byte.
+(def- check-extract-drift ((src str) (mod-name str) (roots str) (checked-in str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((tmp (cat work "/" mod-name ".lean"))
+         (r (sh/exec-cmd (list "build/alien-lean" "--import-prelude" "--file" src
+                               "--module" mod-name "--roots" roots "--out" tmp) "")))
+    (if (not (fx= (at r 0) 0))
+      (progn (print-err (cat "[FAIL] alien-lean extract " mod-name ":\n" (at r 1) (at r 2))) 1)
+      (if (equal (read-file tmp) (read-file checked-in))
+        (progn (print (cat "[PASS] zero-drift alien-lean extract: " checked-in " == " src)) 0)
+        (progn (print-err (cat "[FAIL] drift detected between " src " and " checked-in)) 1)))))
+
+;; Return the 16 required public theorems in EmbeddedKitProofs.lean audited by --verify-acr-file.
+(def- required-kit-theorems () -> (list str)
+  (list "EmbeddedKitProofs.extracted_interlock_matches_spec"
+        "EmbeddedKitProofs.extracted_interlock_preserves_safe_inv"
+        "EmbeddedKitProofs.extracted_interlock_fault_disarms"
+        "EmbeddedKitProofs.extracted_interlock_thermal_trip_disarms"
+        "EmbeddedKitProofs.extracted_interlock_consent_oneshot"
+        "EmbeddedKitProofs.extracted_crc8_detects_any_byte_corruption"
+        "EmbeddedKitProofs.extracted_frame_hdr_universal_roundtrip"
+        "EmbeddedKitProofs.extracted_replay_rejects_stale_and_negative"
+        "EmbeddedKitProofs.extracted_replay_accepts_strictly_fresh"
+        "EmbeddedKitProofs.extracted_power_duty_universal_safety_and_monotone"
+        "EmbeddedKitProofs.extracted_power_budget_admit_iff"
+        "EmbeddedKitProofs.extracted_power_ewma_preserves_bounds"
+        "EmbeddedKitProofs.extracted_dsp_clamp_bounds_and_idempotent"
+        "EmbeddedKitProofs.extracted_dsp_ema_preserves_bounds_and_monotone"
+        "EmbeddedKitProofs.extracted_replay_in_window_iff"
+        "EmbeddedKitProofs.extracted_frame_hdr_detects_any_single_bit_flip"))
+
+;; Compile one Lean file into `ol/<name>.olean` with `-DwarningAsError=true` using `sh/exec-env` (no shell interpolation).
+(def- compile-olean-wae ((lean-path str) (ol str) (src str) (out-olean str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-env (list (cons "LEAN_PATH" ol))
+                        (list lean-path "-DwarningAsError=true" "-o" out-olean src) "")))
+    (if (fx= (at r 0) 0)
+      0
+      (progn (print-err (cat "[FAIL] lean -DwarningAsError=true " src ":\n" (at r 1) (at r 2))) 1))))
+
+;; Compile AlienPrelude + InterlockFsm + all 4 extracted modules with `-DwarningAsError=true`,
+;; then audit both InterlockFsm.lean and EmbeddedKitProofs.lean via `run_verify.aln --verify-acr-file`
+;; and verify all 16 theorem axiom lines.
+(def- check-kit-lean ((proof-file str) (work str) (req-lean bool)) -> i64 (!io !fs-ro !fs !exec)
+  (let ((lean-path (sh/which "lean")))
+    (cond
+      ((null lean-path)
+       (if req-lean
+         (progn (print-err "[FAIL] embedded kit lean: lean not found in PATH") 1)
+         (progn (print "[SKIP] embedded kit lean: lean not found in PATH") 0)))
+      (t
+       (let* ((ol (cat work "/olean"))
+              (_m (sh/exec-cmd (list "mkdir" "-p" ol) ""))
+              (c0 (compile-olean-wae lean-path ol "bench/verify/AlienPrelude.lean" (cat ol "/AlienPrelude.olean")))
+              (c1 (if (fx= c0 0) (compile-olean-wae lean-path ol "bench/verify/interlock/InterlockFsm.lean" (cat ol "/InterlockFsm.olean")) 1))
+              (c2 (if (fx= c1 0) (compile-olean-wae lean-path ol "bench/verify/interlock/DspSignalExtracted.lean" (cat ol "/DspSignalExtracted.olean")) 1))
+              (c3 (if (fx= c2 0) (compile-olean-wae lean-path ol "bench/verify/interlock/InterlockExtracted.lean" (cat ol "/InterlockExtracted.olean")) 1))
+              (c4 (if (fx= c3 0) (compile-olean-wae lean-path ol "bench/verify/interlock/Crc8FrameExtracted.lean" (cat ol "/Crc8FrameExtracted.olean")) 1))
+              (c5 (if (fx= c4 0) (compile-olean-wae lean-path ol "bench/verify/interlock/PowerBudgetExtracted.lean" (cat ol "/PowerBudgetExtracted.olean")) 1)))
+         (if (not (fx= c5 0))
+           1
+           (let* ((vr (sh/exec-env (list (cons "LEAN_PATH" ol))
+                                   (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln"
+                                         "--verify-acr-file" proof-file) ""))
+                  (vr0 (sh/exec-env (list (cons "LEAN_PATH" ol))
+                                    (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln"
+                                          "--verify-acr-file" "bench/verify/interlock/InterlockFsm.lean") ""))
+                  (lr (sh/exec-env (list (cons "LEAN_PATH" ol))
+                                   (list lean-path "-DwarningAsError=true" proof-file) ""))
+                  (lout0 (cat (at lr 1) "\n" (at lr 2)))
+                  (lout (s/replace-all lout0 ",\n " ", "))
+                  (miss (check-required-theorems (s/split-lines lout) (required-kit-theorems))))
+             (if (and (fx= (at vr 0) 0) (fx= (at vr0 0) 0) (fx= (at lr 0) 0) (equal miss ""))
+               (progn (print "[PASS] embedded kit zero-drift lean 4: 16/16 theorems proved (-DwarningAsError=true all 7 modules + run_verify --verify-acr-file)") 0)
+               (progn
+                 (print-err (cat "[FAIL] embedded kit lean 4: vr=" (str (at vr 0)) " vr0=" (str (at vr0 0))
+                                 " lr=" (str (at lr 0)) " missing/bad=" miss "\n"
+                                 (at vr 1) (at vr 2) "\n" (at vr0 1) (at vr0 2) "\n" lout0))
+                 1)))))))))
+
+;; Concatenate line-comment-stripped contents of every Lean file in `paths` for forbidden-token auditing.
+(def- read-clean-lean ((paths (list str)) (acc str)) -> str (!fs-ro)
+  (if (null paths)
+    acc
+    (read-clean-lean (cdr paths)
+      (cat acc "\n" (strip-line-comments (s/split-lines (read-file (car paths))) "")))))
+
+;; Entry point: runs static audit, Lean 4 kernel + --verify-acr-file gates, 288-row equivalence & tamper gate, and 4/4 zero-drift extraction checks.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((args (cdr (sys-argv)))
          (req-lean (not (null (member "--require-lean" args))))
          (lean-file "bench/verify/interlock/InterlockFsm.lean")
+         (kit-proof "bench/verify/interlock/EmbeddedKitProofs.lean")
          (aln-file "bench/verify/interlock/interlock_fsm.aln")
          (lines (s/split-lines (read-file lean-file)))
-         (clean (strip-line-comments lines ""))
+         (all-lean (list lean-file kit-proof
+                         "bench/verify/interlock/DspSignalExtracted.lean"
+                         "bench/verify/interlock/InterlockExtracted.lean"
+                         "bench/verify/interlock/Crc8FrameExtracted.lean"
+                         "bench/verify/interlock/PowerBudgetExtracted.lean"))
+         (clean (read-clean-lean all-lean ""))
          (lean-table (parse-table-chunks lines nil ""))
          (bad-toks (list "sorry" "sorryAx" "admit" "axiom" "native_decide" "bv_decide"
                          "ofReduceBool" "trustCompiler" "unsafe" "partial" "implemented_by" "extern"))
          (f0 (if (has-bad-token clean bad-toks)
                (progn (print-err "[FAIL] interlock static audit: forbidden token found") 1)
-               (progn (print "[PASS] interlock static audit: 0 sorry/admit/axiom/escape-hatches") 0)))
+               (progn (print "[PASS] interlock static audit: 0 sorry/admit/axiom/escape-hatches across 6 Lean files") 0)))
          (f1 (check-lean lean-file req-lean))
          (work (sh/mktemp-dir "alien-interlock-"))
          (f2 (check-binary aln-file lean-table work))
+         (f3a (check-extract-drift "examples/wasm_embedded/dsp_signal.aln" "DspSignalExtracted"
+                "dsp-ema-step,dsp-clamp"
+                "bench/verify/interlock/DspSignalExtracted.lean" work))
+         (f3b (check-extract-drift "examples/wasm_embedded/interlock_fsm.aln" "InterlockExtracted"
+                "interlock-pack,interlock-step,interlock-is-safe"
+                "bench/verify/interlock/InterlockExtracted.lean" work))
+         (f3c (check-extract-drift "examples/wasm_embedded/crc8_frame.aln" "Crc8FrameExtracted"
+                "crc8-byte,crc8-hdr24,frame-pack-hdr,frame-verify-hdr,replay-window-accept"
+                "bench/verify/interlock/Crc8FrameExtracted.lean" work))
+         (f3d (check-extract-drift "examples/wasm_embedded/power_budget.aln" "PowerBudgetExtracted"
+                "power-clamp,power-ewma-step,power-duty-limit,power-budget-admit"
+                "bench/verify/interlock/PowerBudgetExtracted.lean" work))
+         (f4 (check-kit-lean kit-proof work req-lean))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ f0 f1) f2) 0) 0 1)))
+    (if (fx= (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f4)) (fx+ (fx+ f3a f3b) (fx+ f3c f3d))) 0) 0 1)))
