@@ -85,7 +85,8 @@
     vlt-passkey-assert
     vlt-passkey-assert-ex
     vlt-passkey-assert-ed25519
-    vlt-ssh-sign)
+    vlt-ssh-sign
+    vlt-ssh-sign-ed25519)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Constants & Core Types
@@ -1706,4 +1707,23 @@
                     ((res/Err e) (res/Err e))
                     ((res/Ok sig)
                      (res/Ok (cons (cs/mldsa65-verify-key-bytes (cs/mldsa65-verify-key-of sk)) sig)))))))))
-           (t (res/Err "ERR_FORMAT: unsupported ssh_alg"))))))))
+           (t (res/Err "ERR_FORMAT: unsupported ssh_alg")))))))
+
+  ;; Slim Ed25519-only SSH signing (zero ML-DSA-65 codegen for T3-Wasm vaultd_v2.wasm!).
+  (def vlt-ssh-sign-ed25519 ((sess VaultUnlockedSession) (eid i64) (msg str))
+      -> (res/Result (pair str str) str)
+    (match (vlt-store-open-entry sess eid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok re)
+       (let ((ent (cdr re)))
+         (cond
+           ((not (fx= (abi/vaultplainentry-cred-kind ent) (ui/VLT-KIND-OS-SSH)))
+            (res/Err "ERR_ARG: entry is not CRED-OS-SSH-KEY"))
+           ((not (fx= (abi/vaultplainentry-ssh-alg ent) (abi/VLT-SSH-ED25519)))
+            (res/Err "ERR_ARG: entry is not Ed25519 SSH key"))
+           (t
+            (match (cs/ed25519-sign-key (abi/vaultplainentry-secret ent))
+              ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
+              ((res/Ok sk)
+               (res/Ok (cons (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of sk))
+                             (cs/sign-ed25519 sk msg))))))))))))

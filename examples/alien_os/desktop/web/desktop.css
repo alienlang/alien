@@ -457,7 +457,7 @@ input, textarea, select {
 .ak-kind { font-size: 11px; color: #a78bfa; margin-left: auto; }
 .ak-muted { font-size: 11px; color: #8ab8b2; word-break: break-all; }
 .ak-secret { font-family: monospace; font-size: 13px; background: #132b36; color: #e8faf6; padding: 6px 8px; border-radius: 6px; }
-.ak-input { min-height: 44px; padding: 8px 10px; border-radius: 6px; border: 1px solid #8b5cf6; background: #132b36; color: #f5f3ff; font-size: 14px; }
+.ak-input { width: 100%; box-sizing: border-box; min-height: 44px; padding: 8px 10px; border-radius: 6px; border: 1px solid #8b5cf6; background: #132b36; color: #f5f3ff; font-size: 14px; }
 .ak-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
 .ak-tab { min-height: 44px; flex: 1 1 auto; padding: 6px 8px; border-radius: 6px; border: 1px solid #1c3e4d; background: #132b36; color: #e8faf6; font-size: 12px; font-weight: 600; cursor: pointer; }
 .ak-tab-active { background: #3b1f6e; border-color: #a78bfa; color: #f5f3ff; }
