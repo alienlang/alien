@@ -1476,7 +1476,8 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                                 (Nm =:= "rt_b_sys_fd_write_ptr") orelse
                                 (Nm =:= "rt_b_strbuf_push_backref") orelse
                                 (Nm =:= "rt_b_secret_slot_hmac_into") orelse
-                                (Nm =:= "rt_b_secret_slot_hkdf_iv12")) of
+                                (Nm =:= "rt_b_secret_slot_hkdf_iv12") orelse
+                                (Nm =:= "rt_b_secret_slot_slice")) of
                                 true -> 3;
                                 false -> case ((Nm =:= "rt_b_string_ref") orelse
                                     (Nm =:= "rt_b_string_join") orelse
@@ -1489,6 +1490,7 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                                     (Nm =:= "rt_b_slice_eq") orelse
                                     (Nm =:= "rt_b_secret_slot_aes128_ecb") orelse
                                     (Nm =:= "rt_b_secret_slot_ct_eq") orelse
+                                    (Nm =:= "rt_b_secret_slot_concat") orelse
                                     al_truthy(xav_str_starts_with_p(Nm, "rt_b_strbuf_push_"))) of
                                     true -> 2;
                                     false -> case ((Nm =:= "rt_b_symbolp") orelse
@@ -1519,6 +1521,7 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                                         (Nm =:= "rt_b_secret_slot_from_bytes") orelse
                                         (Nm =:= "rt_b_secret_slot_random") orelse
                                         (Nm =:= "rt_b_secret_slot_len") orelse
+                                        (Nm =:= "rt_b_secret_slot_live_p") orelse
                                         (Nm =:= "rt_b_secret_slot_wipe") orelse
                                         (Nm =:= "rt_b_strbuf_len") orelse
                                         (Nm =:= "rt_b_strbuf_to_str") orelse

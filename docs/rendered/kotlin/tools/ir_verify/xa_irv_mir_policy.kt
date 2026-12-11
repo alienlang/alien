@@ -1617,7 +1617,8 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
                     nm == "rt_b_sys_fd_write_ptr" ||
                     nm == "rt_b_strbuf_push_backref" ||
                     nm == "rt_b_secret_slot_hmac_into" ||
-                    nm == "rt_b_secret_slot_hkdf_iv12") -> {
+                    nm == "rt_b_secret_slot_hkdf_iv12" ||
+                    nm == "rt_b_secret_slot_slice") -> {
                     return 3L
                 }
                 (nm == "rt_b_string_ref" ||
@@ -1631,6 +1632,7 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
                     nm == "rt_b_slice_eq" ||
                     nm == "rt_b_secret_slot_aes128_ecb" ||
                     nm == "rt_b_secret_slot_ct_eq" ||
+                    nm == "rt_b_secret_slot_concat" ||
                     xavStrStartsWithP(nm, "rt_b_strbuf_push_") != null) -> {
                     return 2L
                 }
@@ -1662,6 +1664,7 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
                     nm == "rt_b_secret_slot_from_bytes" ||
                     nm == "rt_b_secret_slot_random" ||
                     nm == "rt_b_secret_slot_len" ||
+                    nm == "rt_b_secret_slot_live_p" ||
                     nm == "rt_b_secret_slot_wipe" ||
                     nm == "rt_b_strbuf_len" ||
                     nm == "rt_b_strbuf_to_str" ||

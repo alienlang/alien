@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 172 fns, 0 structs | 7 effectful]
+// [Alien pure view (ts) | 190 fns, 0 structs | 7 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2819,6 +2819,308 @@ export function xaDwCfiFuncs(fs: unknown, lo: unknown, acc: unknown): unknown {
   }
 }
 
+/** True when `[off + p, off + p + 10)` of `s` is `push rbx; push rbp; push r12; push r13; push r14; push r15`. */
+export function xaDwX64FfiProP(s: unknown, off: unknown, fnlen: unknown, p: unknown): unknown {
+  return (
+    al_bool((al_wrap((p + 10n)) <= fnlen)) &&
+    (
+      al_bool((al_at(s, al_wrap((off + p))) === 83n)) &&
+      (
+        al_bool((al_at(s, al_wrap((off + al_wrap((p + 1n))))) === 85n)) &&
+        (
+          al_bool((al_at(s, al_wrap((off + al_wrap((p + 2n))))) === 65n)) &&
+          (
+            al_bool((al_at(s, al_wrap((off + al_wrap((p + 3n))))) === 84n)) &&
+            (
+              al_bool((al_at(s, al_wrap((off + al_wrap((p + 4n))))) === 65n)) &&
+              (
+                al_bool((al_at(s, al_wrap((off + al_wrap((p + 5n))))) === 85n)) &&
+                (
+                  al_bool((al_at(s, al_wrap((off + al_wrap((p + 6n))))) === 65n)) &&
+                  (
+                    al_bool((al_at(s, al_wrap((off + al_wrap((p + 7n))))) === 86n)) &&
+                    (
+                      al_bool((al_at(s, al_wrap((off + al_wrap((p + 8n))))) === 65n)) &&
+                      al_bool((al_at(s, al_wrap((off + al_wrap((p + 9n))))) === 87n))
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Find the offset of the x86-64 6-push C-ABI trampoline prologue in `evs`, or -1. */
+export function xaDwX64FfiFindPro(s: unknown, off: unknown, fnlen: unknown, evs: unknown): unknown {
+  if ((evs === null)) {
+    return -1n;
+  } else if (al_truthy((() => {
+    const p = head(head(evs));
+    return ((xaDwcPkKind(tail(head(evs))) === 1n) ? xaDwX64FfiProP(s, off, fnlen, p) : null);
+  })())) {
+    return head(head(evs));
+  } else {
+    return xaDwX64FfiFindPro(s, off, fnlen, tail(evs));
+  }
+}
+
+/** Bit (0..4) in the 5-bit C callee-saved mask for x86-64 hardware reg `r` (`rbx/r12..r15`), or -1. */
+export function xaDwX64FfiBit(r: unknown): unknown {
+  if ((r === 3n)) {
+    return 1n;
+  } else if ((r === 12n)) {
+    return 2n;
+  } else if ((r === 13n)) {
+    return 4n;
+  } else if ((r === 14n)) {
+    return 8n;
+  } else if ((r === 15n)) {
+    return 16n;
+  } else {
+    return 0n;
+  }
+}
+
+/** Merge two `(cfa-st . cmask)` states with the same strong/weak priority as `xa-dwc-merge`. */
+export function xaDwX64FfiMerge(old: unknown, new_: unknown): unknown {
+  if ((old === null)) {
+    return new_;
+  } else if ((new_ === null)) {
+    return old;
+  } else {
+    const ow = xaDwcStWeakP(head(old));
+    const nw = xaDwcStWeakP(head(new_));
+    if ((al_truthy(nw) && (!al_truthy(ow)))) {
+      return old;
+    } else if ((al_truthy(ow) && (!al_truthy(nw)))) {
+      return new_;
+    } else {
+      return cons(xaDwcMerge(head(old), head(new_)), (tail(old) & tail(new_)));
+    }
+  }
+}
+
+/** Update fallback `body` state `(cfa-st . cmask)` for unreached catch-handler blocks. */
+export function xaDwX64FfiBody(in_: unknown, body: unknown): unknown {
+  const c = head(in_);
+  if ((xaDwcStFp(c) < 0n)) {
+    return body;
+  } else if (((!(tail(body) === 0n)) && (tail(in_) === 0n))) {
+    return body;
+  } else if ((!al_truthy(xaDwcStWeakP(c)))) {
+    return cons(xaDwcStStrip(c), tail(in_));
+  } else if ((xaDwcStFp(head(body)) < 0n)) {
+    return cons(xaDwcStStrip(c), tail(in_));
+  } else {
+    return body;
+  }
+}
+
+/** Emit `DW_CFA_offset` / `DW_CFA_restore` diffs between `prev-cm` and `cur-cm` for `rbx/r12..r15`. */
+export function xaDwX64FfiEmitCm(prevCm: unknown, curCm: unknown, specs: unknown, ops: unknown): unknown {
+  if ((specs === null)) {
+    return ops;
+  } else {
+    const sp = head(specs);
+    const b = nth(0n, sp);
+    const was = al_bool((!((prevCm & b) === 0n)));
+    const now = al_bool((!((curCm & b) === 0n)));
+    const ops1 = (al_eq(was, now) ? ops : (al_truthy(now) ? xaDwcUleb(nth(2n, sp), cons((128n | nth(1n, sp)), ops)) : cons((192n | nth(1n, sp)), ops)));
+    return xaDwX64FfiEmitCm(prevCm, curCm, tail(specs), ops1);
+  }
+}
+
+/** Emit CFI rule + C callee-saved register changes from `(prev-r . prev-cm)` to `(cur-r . cur-cm)`. */
+export function xaDwX64FfiEmitRule(prevR: unknown, prevCm: unknown, curR: unknown, curCm: unknown, ops: unknown): unknown {
+  const specs = [[1n, 3n, 2n], [2n, 12n, 4n], [4n, 13n, 5n], [8n, 14n, 6n], [16n, 15n, 7n]];
+  const cm2 = ((curR === 0n) ? 0n : curCm);
+  const o1 = ((prevR === curR) ? ops : xaDwcEmitRule(prevR, curR, ops, null, null));
+  return xaDwX64FfiEmitCm(prevCm, cm2, specs, o1);
+}
+
+/** Record a branch edge `(cfa . cmask)` into `pending` map: `(pending1 . changed-p)`. */
+export function xaDwX64FfiEdge(pending: unknown, ev: unknown, fnlen: unknown, p: unknown, out: unknown): unknown {
+  const tg = xaDwcEvTarget(ev, fnlen, null);
+  if ((tg < 0n)) {
+    return cons(pending, null);
+  } else {
+    const ov = (pending.get(tg) ?? null);
+    const nv = xaDwX64FfiMerge(ov, out);
+    if (al_equal(ov, nv)) {
+      return cons(pending, null);
+    } else {
+      return cons(mapPut(pending, tg, nv), al_bool((tg <= p)));
+    }
+  }
+}
+
+/** One forward CFI sweep over an x86-64 C-ABI FFI wrapper: `#(ops pending changed)`. */
+export function xaDwX64FfiSweep(pts: unknown, evs: unknown, all: unknown, pending: unknown, fnlen: unknown, pro: unknown, cur: unknown, prevR: unknown, prevCm: unknown, loc: unknown, body: unknown, changed: unknown, ops: unknown): unknown {
+  if ((pts === null)) {
+    return [ops, pending, changed];
+  } else {
+    const p = head(pts);
+    const in0 = xaDwX64FfiMerge(cur, (pending.get(p) ?? null));
+    const in_ = ((in0 === null) ? cons(xaDwcStWeak(head(body)), tail(body)) : in0);
+    const rule = xaDwcRule(head(in_));
+    const cm = ((rule === 0n) ? 0n : tail(in_));
+    const moved = (al_bool((!(rule === prevR))) || al_bool((!(cm === prevCm))));
+    const ops2 = (
+      al_truthy(moved)
+        ? xaDwX64FfiEmitRule(prevR, prevCm, rule, cm, xaDwcEmitAdvance(al_wrap((p - loc)), ops))
+        : ops
+    );
+    const body2 = xaDwX64FfiBody(in_, body);
+    if ((!(pairp(evs) && (head(head(evs)) === p)))) {
+      return xaDwX64FfiSweep(tail(pts), evs, all, pending, fnlen, pro, in_, rule, cm, (al_truthy(moved) ? p : loc), body2, changed, ops2);
+    } else {
+      const pk = tail(head(evs));
+      const kind = xaDwcPkKind(pk);
+      const arg = xaDwcPkArg(pk);
+      const cfa1 = xaDwcStepEv(head(in_), pk, kind, tail(evs), all, fnlen, null);
+      const bit = xaDwX64FfiBit(arg);
+      const cm1 = (((kind === 1n) && (p >= pro) && (p < al_wrap((pro + 10n))) && (!(bit === 0n))) ? (tail(in_) | bit) : (((kind === 2n) && (!(bit === 0n))) ? (tail(in_) & (bit ^ 31n)) : tail(in_)));
+      const out = cons(cfa1, cm1);
+      const rec = xaDwX64FfiEdge(pending, head(evs), fnlen, p, out);
+      const cur2 = (al_truthy(xaDwcPathEndP(kind)) ? null : ((kind === 18n) ? cons(xaDwcStWeak(cfa1), cm1) : out));
+      return xaDwX64FfiSweep(tail(pts), tail(evs), all, head(rec), fnlen, pro, cur2, rule, cm, (al_truthy(moved) ? p : loc), body2, (al_truthy(changed) ? changed : tail(rec)), ops2);
+    }
+  }
+}
+
+/** Fixed-point wrapper for `xa-dw-x64-ffi-sweep` (at most `left` iterations). */
+export function xaDwX64FfiFix(pts: unknown, evs: unknown, pending: unknown, fnlen: unknown, pro: unknown, seed: unknown, left: unknown): unknown {
+  const r = xaDwX64FfiSweep(pts, evs, evs, pending, fnlen, pro, seed, xaDwcRuleEntry(null), 0n, 0n, seed, null, null);
+  if ((!(al_truthy(al_at(r, 2n))))) {
+    if ((al_at(r, 0n) === null)) {
+      return [0n];
+    } else {
+      return al_at(r, 0n);
+    }
+  } else if ((left <= 0n)) {
+    return null;
+  } else {
+    return xaDwX64FfiFix(pts, evs, al_at(r, 1n), fnlen, pro, seed, al_wrap((left - 1n)));
+  }
+}
+
+/** Reversed CFI instructions for an x86-64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one. */
+export function xaDwX64FfiFnOps(s: unknown, off: unknown, fnlen: unknown): unknown {
+  const dec = xaDwcFnDecode(s, off, al_wrap((off + fnlen)), off, null, null);
+  const evs = (al_truthy(head(dec)) ? reverse(tail(dec)) : null);
+  const pro = ((evs === null) ? -1n : xaDwX64FfiFindPro(s, off, fnlen, evs));
+  if ((pro < 0n)) {
+    return null;
+  } else {
+    const tgts = xaDwcDedup(xaDwcIsort(xaDwcFnTargets(evs, fnlen, null, null)), -1n, null);
+    if ((!(al_truthy(xaDwcFnCheckTargets(s, off, al_wrap((off + fnlen)), off, tgts, null))))) {
+      return null;
+    } else {
+      const pts = xaDwcDedup(xaDwcMergeAsc(cons(0n, xaDwcEvPoints(evs, fnlen, null)), tgts, null), -1n, null);
+      return xaDwX64FfiFix(pts, evs, new Map(), fnlen, pro, cons(xaDwcStEntry(), 0n), 8n);
+    }
+  }
+}
+
+/** Reversed CFI instructions for one function, using FFI C callee-saved CFI for `export-c` / `ffi-callback` wrappers. */
+export function xaDwFnOps(s: unknown, off: unknown, fnlen: unknown, seedKind: unknown, a64: unknown): unknown {
+  if (((seedKind === 0n) && (fnlen > 0n))) {
+    const ffi = (al_truthy(a64) ? xaDwaFfiFnOps(s, off, fnlen) : xaDwX64FfiFnOps(s, off, fnlen));
+    if ((!(ffi === null))) {
+      return ffi;
+    } else {
+      return xaDwcFnOps(s, off, fnlen, seedKind, a64);
+    }
+  } else {
+    return xaDwcFnOps(s, off, fnlen, seedKind, a64);
+  }
+}
+
+/** Build `.debug_frame` FDEs using `xa-dw-fn-ops`: `#(fde-bytes count failed relocs)`. */
+export function xaDwFramesLoop(s: unknown, base: unknown, funcs: unknown, pos: unknown, acc: unknown, rel: unknown, nf: unknown, nbad: unknown, a64: unknown): unknown {
+  if ((funcs === null)) {
+    return [((acc === null) ? "" : bytesConcat(reverse(acc))), nf, nbad, reverse(rel)];
+  } else {
+    const f = head(funcs);
+    const off = nth(0n, f);
+    const flen = nth(1n, f);
+    const ops = ((flen <= 0n) ? null : xaDwFnOps(s, off, flen, nth(2n, f), a64));
+    if ((ops === null)) {
+      return xaDwFramesLoop(s, base, tail(funcs), pos, acc, rel, nf, ((flen <= 0n) ? nbad : al_wrap((nbad + 1n))), a64);
+    } else {
+      const fde = xaDwcFde(al_wrap((base + off)), flen, ops);
+      return xaDwFramesLoop(s, base, tail(funcs), al_wrap((pos + al_len(fde))), cons(fde, acc), cons(cons(al_wrap((pos + 8n)), off), rel), al_wrap((nf + 1n)), nbad, a64);
+    }
+  }
+}
+
+/** Assemble `.debug_frame` (including C callee-saved CFI for FFI wrappers): `#(section fde-count failed-count loc-relocs)`. */
+export function xaDwDebugFrame(s: unknown, base: unknown, funcs: unknown, a64: unknown): unknown {
+  const cie = xaDwcCie(a64);
+  const r = xaDwFramesLoop(s, base, funcs, al_len(cie), null, null, 0n, 0n, a64);
+  return [bytesConcat([cie, al_at(r, 0n)]), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
+}
+
+/** Assemble `.eh_frame` CIE (version 1, augmentation `"zR"`, FDE encoding `DW_EH_PE_pcrel | DW_EH_PE_sdata4` = 0x1b). */
+export function xaDwEhCie(a64: unknown): unknown {
+  const body = reverse(
+    (
+      al_truthy(a64)
+        ? [0n, 0n, 0n, 0n, 1n, 122n, 82n, 0n, 4n, 120n, 30n, 1n, 27n, 12n, 31n, 0n, 8n, 30n]
+        : [0n, 0n, 0n, 0n, 1n, 122n, 82n, 0n, 1n, 120n, 16n, 1n, 27n, 12n, 7n, 8n, 144n, 1n]
+    )
+  );
+  const n = al_wrap((4n + al_len(body)));
+  const padded = xaDwcPad8(n, body);
+  const total = al_wrap((n + al_wrap((al_len(padded) - al_len(body)))));
+  return xaDwcBytes(append(padded, xaDwcUint(al_wrap((total - 4n)), 4n, null)));
+}
+
+/** One `.eh_frame` FDE (self-relative `cie-ptr`, 4-byte PC-relative `pc_begin` zeroed for RELA, 4-byte `flen`, aug len 0). */
+export function xaDwEhFde(ciePtr: unknown, flen: unknown, ops: unknown): unknown {
+  const n = al_wrap((17n + al_len(ops)));
+  const pad = (al_wrap((8n - (n & 7n))) & 7n);
+  const hdr = xaDwcUint(
+    0n,
+    1n,
+    xaDwcUint(
+      flen,
+      4n,
+      xaDwcUint(0n, 4n, xaDwcUint(ciePtr, 4n, xaDwcUint(al_wrap((al_wrap((n + pad)) - 4n)), 4n, null)))
+    )
+  );
+  return xaDwcBytes(xaDwcPad8(n, append(ops, hdr)));
+}
+
+/** Build `.eh_frame` FDEs using `xa-dw-fn-ops`: `#(fde-bytes count failed pc32-relocs)`. */
+export function xaDwEhFramesLoop(s: unknown, funcs: unknown, pos: unknown, acc: unknown, rel: unknown, nf: unknown, nbad: unknown, a64: unknown): unknown {
+  if ((funcs === null)) {
+    return [((acc === null) ? "" : bytesConcat(reverse(acc))), nf, nbad, reverse(rel)];
+  } else {
+    const f = head(funcs);
+    const off = nth(0n, f);
+    const flen = nth(1n, f);
+    const ops = ((flen <= 0n) ? null : xaDwFnOps(s, off, flen, nth(2n, f), a64));
+    if ((ops === null)) {
+      return xaDwEhFramesLoop(s, tail(funcs), pos, acc, rel, nf, ((flen <= 0n) ? nbad : al_wrap((nbad + 1n))), a64);
+    } else {
+      const fde = xaDwEhFde(al_wrap((pos + 4n)), flen, ops);
+      return xaDwEhFramesLoop(s, tail(funcs), al_wrap((pos + al_len(fde))), cons(fde, acc), cons([al_wrap((pos + 8n)), 2n, sym("text"), off], rel), al_wrap((nf + 1n)), nbad, a64);
+    }
+  }
+}
+
+/** Assemble `.eh_frame` for ELF64 relocatable objects (Linux and Android): `#(section fde-count failed-count pc32-relocs)`. */
+export function xaDwEhFrame(s: unknown, funcs: unknown, a64: unknown): unknown {
+  const cie = xaDwEhCie(a64);
+  const r = xaDwEhFramesLoop(s, funcs, al_len(cie), null, null, 0n, 0n, a64);
+  return [bytesConcat([cie, al_at(r, 0n)]), al_at(r, 1n), al_at(r, 2n), al_at(r, 3n)];
+}
+
 /**
  * Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
  * (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
@@ -2879,7 +3181,7 @@ export function xaDwarfElfFromCapture(cap: unknown, dbg: unknown, a64: unknown):
     al_wrap((al_len(rsrcs) + 1n))
   ];
   const fs = xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), hi, ctx, null), al_at(sc, 2n));
-  const frames = xaDwcDebugFrame(al_sub(img, codeoff, al_at(parts, 2n)), lo, xaDwCfiFuncs(fs, lo, null), a64);
+  const frames = xaDwDebugFrame(al_sub(img, codeoff, al_at(parts, 2n)), lo, xaDwCfiFuncs(fs, lo, null), a64);
   const disp = xaDwDisplay(dbg);
   const ufs = xaDwFilterUser(fs, true, null);
   const dctx = ((al_len(cap) > 4n) ? al_at(cap, 4n) : null);

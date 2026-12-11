@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 77 fns, 0 structs | 6 effectful]
 -module(alien_mod).
--export([xa_dwo_rd/3, xa_dwo_rd_loop/4, xa_dwo_cstr_at/2, xa_dwo_shdr/3, xa_dwo_shdrs/5, xa_dwo_sec_data/2, xa_dwo_sec_names/4, xa_dwo_layout_ok_p/2, xa_dwo_syms/4, xa_dwo_code_labels/2, xa_dwo_fid_names/3, xa_dwo_sym_names/2, xa_dwo_split_xdbg_locals/3, xa_dwo_split_xdbg_bundle/1, xa_dwo_param_dies/7, xa_dwo_var_dies/8, xa_dwo_inl_dies_kids/5, xa_dwo_inl_dies/6, xa_dwo_dies/11, xa_dwo_cu_info/8, xa_dwo_cu_info_pm/7, xa_dwo_line_rows/6, xa_dwo_line/4, xa_dwo_aranges/3, xa_dwo_aranges_rel/3, xa_dwo_frame_rel/2, xa_dwo_bytes/1, xa_dwo_debug_sections/8, xa_dwo_zero/2, xa_dwo_field_map/2, xa_dwo_zero_loop/5, xa_dwo_rel_runs/1, xa_dwo_sym_index/1, xa_dwo_target_sym/1, xa_dwo_rela/3, xa_dwo_shift_rela/3, xa_dwo_new_name/2, xa_dwo_symtab/5, xa_dwo_symtab_rest/7, xa_dwo_rec_map/2, xa_dwo_keep/3, xa_dwo_sections/8, xa_dwo_assemble/2, xa_dwo_set_nth/5, xa_dw_patch_ehdr_n/4, xa_dwo_build_extra/7, xa_dwarf_obj_add_ext/3, xa_dwarf_obj_add/2, xa_dwo_add_checked/5, xa_dwo_m_layout_ok_p/1, xa_dwo_m_nlists/6, xa_dwo_m_rel1/1, xa_dwo_m_bundle_syms/5, xa_dwo_m_symtab_lmap/2, xa_dwo_m_cu_info/9, xa_dwo_m_line_rows/7, xa_dwo_m_line/5, xa_dwo_m_ranges/5, xa_dwo_m_aranges/4, xa_dwo_m_aranges_tuples/5, xa_dwo_m_frame_rels/3, xa_dwo_m_debug_sections/9, xa_dwo_m_sym_name_set/2, xa_dwo_m_rename_map/7, xa_dwo_m_shift_bss_syms/3, xa_dwo_m_drop/2, xa_dwo_m_syms_to_list/4, xa_dwo_m_enc_rel/1, xa_dwo_m_header/10, xa_dwo_m_push_sects/2, xa_dwo_m_assemble/3, xa_dwarf_obj_macho_add_ext/4, xa_dwarf_obj_cli_dbg/1, xa_dwo_apple_target_p/1, xa_dwarf_obj_cli_opt/3, xa_dwarf_obj_add_file/2, xa_dwarf_obj_cli_post/2]).
+-export([xa_dwo_rd/3, xa_dwo_rd_loop/4, xa_dwo_cstr_at/2, xa_dwo_shdr/3, xa_dwo_shdrs/5, xa_dwo_sec_data/2, xa_dwo_sec_names/4, xa_dwo_layout_ok_p/2, xa_dwo_syms/4, xa_dwo_code_labels/2, xa_dwo_fid_names/3, xa_dwo_sym_names/2, xa_dwo_split_xdbg_locals/3, xa_dwo_split_xdbg_bundle/1, xa_dwo_param_dies/7, xa_dwo_var_dies/8, xa_dwo_inl_dies_kids/5, xa_dwo_inl_dies/6, xa_dwo_dies/11, xa_dwo_cu_info/8, xa_dwo_cu_info_pm/7, xa_dwo_line_rows/6, xa_dwo_line/4, xa_dwo_aranges/3, xa_dwo_aranges_rel/3, xa_dwo_frame_rel/2, xa_dwo_bytes/1, xa_dwo_debug_sections/8, xa_dwo_zero/2, xa_dwo_field_map/2, xa_dwo_zero_loop/5, xa_dwo_rel_runs/1, xa_dwo_sym_index/1, xa_dwo_target_sym/1, xa_dwo_rela/3, xa_dwo_shift_rela/3, xa_dwo_new_name/2, xa_dwo_symtab/5, xa_dwo_symtab_rest/7, xa_dwo_rec_map/2, xa_dwo_keep/3, xa_dwo_sections/10, xa_dwo_assemble/2, xa_dwo_set_nth/5, xa_dw_patch_ehdr_n/4, xa_dwo_build_extra/7, xa_dwarf_obj_add_ext/3, xa_dwarf_obj_add/2, xa_dwo_add_checked/5, xa_dwo_m_layout_ok_p/1, xa_dwo_m_nlists/6, xa_dwo_m_rel1/1, xa_dwo_m_bundle_syms/5, xa_dwo_m_symtab_lmap/2, xa_dwo_m_cu_info/9, xa_dwo_m_line_rows/7, xa_dwo_m_line/5, xa_dwo_m_ranges/5, xa_dwo_m_aranges/4, xa_dwo_m_aranges_tuples/5, xa_dwo_m_frame_rels/3, xa_dwo_m_debug_sections/9, xa_dwo_m_sym_name_set/2, xa_dwo_m_rename_map/7, xa_dwo_m_shift_bss_syms/3, xa_dwo_m_drop/2, xa_dwo_m_syms_to_list/4, xa_dwo_m_enc_rel/1, xa_dwo_m_header/10, xa_dwo_m_push_sects/2, xa_dwo_m_assemble/3, xa_dwarf_obj_macho_add_ext/4, xa_dwarf_obj_cli_dbg/1, xa_dwo_apple_target_p/1, xa_dwarf_obj_cli_opt/3, xa_dwarf_obj_add_file/2, xa_dwarf_obj_cli_post/2]).
 
 %% Unsigned little-endian integer of `n` bytes at `off`.
 xa_dwo_rd(B, Off, N) ->
@@ -811,20 +811,24 @@ xa_dwo_target_sym(K) ->
         end
     end.
 
-%% `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute) or 10 (32-bit absolute)
-%% written as R_X86_64_64 / R_X86_64_32, or R_AARCH64_ABS64 (257) / R_AARCH64_ABS32 (258) when `a64`.
+%% `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute), 2 (32-bit PC-relative),
+%% or 10 (32-bit absolute), written as R_X86_64_64/PC32/32, or R_AARCH64_ABS64/PREL32/ABS32 (257/261/258) when `a64`.
 xa_dwo_rela(Rels, Acc, A64) ->
     case (Rels =:= nil orelse Rels =:= []) of
         true -> xa_dw_join(lists:reverse(Acc));
         false ->
             R = al_car(Rels),
+            Rt = al_nth(1, R),
             Ty = case al_truthy(A64) of
                 true ->
-                    case (al_nth(1, R) =:= 1) of
+                    case (Rt =:= 1) of
                         true -> 257;
-                        false -> 258
+                        false -> case (Rt =:= 2) of
+                            true -> 261;
+                            false -> 258
+                        end
                     end;
-                false -> al_nth(1, R)
+                false -> Rt
             end,
             xa_dwo_rela(
                 al_cdr(Rels),
@@ -944,7 +948,7 @@ xa_dwo_keep(H, Nm, D) ->
     ).
 
 %% Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`).
-xa_dwo_sections(B, Hs, Names, Dw, Frames, Frel, Symtab, A64) ->
+xa_dwo_sections(B, Hs, Names, Dw, Frames, Frel, Eh, Ehrel, Symtab, A64) ->
     H = fun(I) -> al_nth(I, Hs) end,
     D = fun(I_1) -> xa_dwo_sec_data(B, al_nth(I_1, Hs)) end,
     [
@@ -969,7 +973,24 @@ xa_dwo_sections(B, Hs, Names, Dw, Frames, Frel, Symtab, A64) ->
         xa_dw_sec(".debug_frame", 1, 0, 0, 0, 0, 0, 0, 8, 0, Frames),
         xa_dw_sec(".rela.debug_frame", 4, 64, 0, 0, 0, 6, 18, 8, 24, xa_dwo_rela(Frel, nil, A64)),
         xa_dw_sec(".debug_loc", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(Dw, 7)),
-        xa_dw_sec(".debug_str", 1, 48, 0, 0, 0, 0, 0, 1, 1, al_at(Dw, 8))
+        xa_dw_sec(".debug_str", 1, 48, 0, 0, 0, 0, 0, 1, 1, al_at(Dw, 8)),
+        xa_dw_sec(
+            ".eh_frame",
+            case al_truthy(A64) of
+                true -> 1;
+                false -> 1879048193
+            end,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            8,
+            0,
+            Eh
+        ),
+        xa_dw_sec(".rela.eh_frame", 4, 64, 0, 0, 0, 6, 22, 8, 24, xa_dwo_rela(Ehrel, nil, A64))
     ].
 
 %% Lay the sections out after the original ELF header `ehdr`, put `.bss` right after `.data`, append the section
@@ -1124,8 +1145,10 @@ xa_dwo_add_checked(B, Hs, Dbg, A64, Extra) ->
         xa_dw_fn_records(xa_dwc_isort(maps:keys(Lmap)), al_len(Text), Ctx, nil),
         al_at(Sc, 2)
     ),
-    Fr = xa_dwc_debug_frame(Text, 0, xa_dw_cfi_funcs(Fs, 0, nil), A64),
+    Cf = xa_dw_cfi_funcs(Fs, 0, nil),
+    Fr = xa_dw_debug_frame(Text, 0, Cf, A64),
     Frel = xa_dwo_frame_rel(al_at(Fr, 3), nil),
+    Eh = xa_dw_eh_frame(Text, Cf, A64),
     Disp = xa_dw_display(Dbg),
     Ufs = xa_dw_filter_user(Fs, true, nil),
     Ex = xa_dwo_build_extra(Ufs, Text, Sc, Extra, A64, nil, xa_dw_scan_structs(Usrcs)),
@@ -1148,6 +1171,8 @@ xa_dwo_add_checked(B, Hs, Dbg, A64, Extra) ->
             Dw,
             xa_dwo_zero(al_at(Fr, 0), Frel),
             Frel,
+            al_at(Eh, 0),
+            al_at(Eh, 3),
             xa_dwo_symtab(
                 St,
                 Strs,
@@ -1880,7 +1905,7 @@ xa_dwarf_obj_macho_add_ext(B, Dbg, SymInfo, Extra) ->
                 al_wrap((al_len(Rsrcs) + 1))
             ]),
             Fs = xa_dw_fill_lines(xa_dw_fn_records(xa_dwc_isort(maps:keys(Lmap)), TextSz, Ctx, nil), al_at(Sc, 2)),
-            Fr0 = xa_dwc_debug_frame(Text, 0, xa_dw_cfi_funcs(Fs, 0, nil), true),
+            Fr0 = xa_dw_debug_frame(Text, 0, xa_dw_cfi_funcs(Fs, 0, nil), true),
             Frels = xa_dwo_m_frame_rels(al_at(Fr0, 3), Rel1, nil),
             Disp = xa_dw_display(Dbg),
             Ufs = xa_dw_filter_user(Fs, true, nil),

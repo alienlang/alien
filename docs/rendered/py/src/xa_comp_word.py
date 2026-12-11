@@ -107,6 +107,12 @@ def xa_word_builtin_info(name):
         return [1, "rt_b_secret_slot_random", "rt_clo_secret_slot_random"]
     elif al_equal(name, "secret-slot-len"):
         return [1, "rt_b_secret_slot_len", "rt_clo_secret_slot_len"]
+    elif al_equal(name, "secret-slot-live-p"):
+        return [1, "rt_b_secret_slot_live_p", "rt_clo_secret_slot_live_p"]
+    elif al_equal(name, "secret-slot-slice"):
+        return [3, "rt_b_secret_slot_slice", "rt_clo_secret_slot_slice"]
+    elif al_equal(name, "secret-slot-concat"):
+        return [2, "rt_b_secret_slot_concat", "rt_clo_secret_slot_concat"]
     elif al_equal(name, "secret-slot-wipe!"):
         return [1, "rt_b_secret_slot_wipe", "rt_clo_secret_slot_wipe"]
     elif al_equal(name, "secret-slot-aead-seal"):
@@ -321,6 +327,10 @@ def xa_word_ret_type(hn, argc):
     elif (al_equal(argc, 1) and
         al_truthy(xa_str_in(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len"))):
         return 1
+    elif (al_equal(argc, 2) and al_equal(hn, "secret-slot-concat")):
+        return 1
+    elif (al_equal(argc, 3) and al_equal(hn, "secret-slot-slice")):
+        return 1
     elif (al_equal(argc, 5) and al_equal(hn, "secret-slot-aead-seal")):
         return "str"
     elif (al_equal(argc, 7) and al_equal(hn, "secret-slot-aead-seal-into")):
@@ -397,7 +407,11 @@ def xa_word_arg_type(hn, argc, idx):
     elif (al_equal(argc, 1) and al_equal(hn, "secret-slot-from-bytes")):
         return "str"
     elif (al_equal(argc, 1) and
-        al_truthy(xa_str_in(hn, "secret-slot-random", "secret-slot-len", "secret-slot-wipe!"))):
+        al_truthy(xa_str_in(hn, "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!"))):
+        return 1
+    elif (al_equal(argc, 2) and al_equal(hn, "secret-slot-concat")):
+        return 1
+    elif (al_equal(argc, 3) and al_equal(hn, "secret-slot-slice")):
         return 1
     elif (al_equal(argc, 5) and
         al_truthy(xa_str_in(hn, "secret-slot-aead-seal", "secret-slot-aead-open"))):
@@ -572,6 +586,8 @@ def xa_word_rt_kind(rtn):
             "rt_b_secret_slot_from_bytes",
             "rt_b_secret_slot_random",
             "rt_b_secret_slot_len",
+            "rt_b_secret_slot_slice",
+            "rt_b_secret_slot_concat",
             "rt_b_secret_slot_hmac_into",
             "rt_b_secret_slot_hkdf_expand"
         ))):
@@ -735,6 +751,7 @@ def xa_word_rt_arity2_p(rtn):
                             "rt_b_bytes_hmac_sha256_mac",
                             "rt_b_secret_slot_aes128_ecb",
                             "rt_b_secret_slot_ct_eq",
+                            "rt_b_secret_slot_concat",
                             "rt_ext_bytes_u8_at",
                             "rt_ext_bytes_u16_at",
                             "rt_ext_bytes_u32_at",
@@ -793,6 +810,7 @@ def xa_word_rt_arity1_p(rtn):
                     "rt_b_secret_slot_from_bytes",
                     "rt_b_secret_slot_random",
                     "rt_b_secret_slot_len",
+                    "rt_b_secret_slot_live_p",
                     "rt_b_secret_slot_wipe"
                 )
             )
@@ -824,6 +842,7 @@ def xa_word_rt_arity3_p(rtn):
         "rt_crc32_ieee_hw",
         "rt_b_secret_slot_hmac_into",
         "rt_b_secret_slot_hkdf_iv12",
+        "rt_b_secret_slot_slice",
         "rt_b_u8_vec_set_u16",
         "rt_fbip_u8_vec_set_u16",
         "rt_b_u8_vec_set_u32",

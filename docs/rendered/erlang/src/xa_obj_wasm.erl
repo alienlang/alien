@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 195 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 203 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_obj_wasm_i32/0, xa_obj_wasm_i64/0, xa_obj_wasm_f32/0, xa_obj_wasm_f64/0, xa_obj_wasm_bt_void/0, xa_obj_wasm_b/2, xa_obj_wasm_bs/2, xa_obj_wasm_uleb/2, xa_obj_wasm_uleb_loop/2, xa_obj_wasm_sleb/2, xa_obj_wasm_norm_i64/1, xa_obj_wasm_norm_i32/1, xa_obj_wasm_le/3, xa_obj_wasm_name/2, xa_obj_wasm_str_bytes/4, xa_obj_wasm_fwd/2, xa_obj_wasm_len/1, xa_obj_wasm_len_loop/2, xa_obj_wasm_rev/1, xa_obj_wasm_op/2, xa_obj_wasm_op_u/3, xa_obj_wasm_op_uu/4, xa_obj_wasm_i32_const/2, xa_obj_wasm_i64_const/2, xa_obj_wasm_f64_const_bits/2, xa_obj_wasm_f32_const_bits/2, xa_obj_wasm_local_get/2, xa_obj_wasm_local_set/2, xa_obj_wasm_local_tee/2, xa_obj_wasm_global_get/2, xa_obj_wasm_global_set/2, xa_obj_wasm_call/2, xa_obj_wasm_return_call/2, xa_obj_wasm_call_indirect/2, xa_obj_wasm_return_call_indirect/2, xa_obj_wasm_br/2, xa_obj_wasm_br_if/2, xa_obj_wasm_br_table/3, xa_obj_wasm_br_table_loop/2, xa_obj_wasm_block/2, xa_obj_wasm_loop/2, xa_obj_wasm_if/2, xa_obj_wasm_else/1, xa_obj_wasm_end/1, xa_obj_wasm_return/1, xa_obj_wasm_unreachable/1, xa_obj_wasm_drop/1, xa_obj_wasm_select/1, xa_obj_wasm_mem/4, xa_obj_wasm_memory_size/1, xa_obj_wasm_memory_grow/1, xa_obj_wasm_fc/2, xa_obj_wasm_simd/2, xa_obj_wasm_simd_lane/3, xa_obj_wasm_simd_bytes/3, xa_obj_wasm_memory_copy/1, xa_obj_wasm_memory_fill/1, xa_obj_wasm_try/2, xa_obj_wasm_catch/2, xa_obj_wasm_catch_all/1, xa_obj_wasm_throw/2, xa_obj_wasm_rethrow/2, xa_obj_wasm_spec_get/2, xa_obj_wasm_valtypes/2, xa_obj_wasm_enc_types/2, xa_obj_wasm_enc_imports/2, xa_obj_wasm_check_mem_limits/2, xa_obj_wasm_enc_mem_import/2, xa_obj_wasm_enc_funcsec/2, xa_obj_wasm_limits/3, xa_obj_wasm_enc_globals/2, xa_obj_wasm_check_exports/2, xa_obj_wasm_enc_exports/2, xa_obj_wasm_idx_vec/2, xa_obj_wasm_idx_loop/2, xa_obj_wasm_enc_elems/2, xa_obj_wasm_enc_datas/2, xa_obj_wasm_local_runs/4, xa_obj_wasm_enc_local_runs/2, xa_obj_wasm_enc_body/2, xa_obj_wasm_enc_code/2, xa_obj_wasm_code_spans_loop/3, xa_obj_wasm_code_spans/1, xa_obj_wasm_enc_fnames/3, xa_obj_wasm_named_count/2, xa_obj_wasm_section/4, xa_obj_wasm_emit/1, xa_obj_wasm_enc_customs/2, xa_obj_wasm_enc_tags/2, xa_obj_wasm_pp_shape/1, xa_obj_wasm_pp_uleb/3, xa_obj_wasm_pp_copy_leb/2, xa_obj_wasm_pp_copy_n/3, xa_obj_wasm_pp_copy_lebs/3, xa_obj_wasm_pp_copy_simd/3, xa_obj_wasm_pp_copy_prefixed/3, xa_obj_wasm_pp_copy_imm/3, xa_obj_wasm_pp_inc/2, xa_obj_wasm_pp_dbg_p/1, xa_obj_wasm_pp_skip_dbg/2, xa_obj_wasm_pp_inv_top/1, xa_obj_wasm_pp_inv_top_loop/2, xa_obj_wasm_pp_drop_top/1, xa_obj_wasm_pp_drop_top_loop/2, xa_obj_wasm_pp_scan/5, xa_obj_wasm_pp_copy_barrier_p/1, xa_obj_wasm_pp_copy_dst/1, xa_obj_wasm_pp_copies/7, xa_obj_wasm_pp_flush/2, xa_obj_wasm_pp_lop/3, xa_obj_wasm_pp_lbl/3, xa_obj_wasm_pp_brt/5, xa_obj_wasm_pp_inv_cmp/1, xa_obj_wasm_pp_inv_cmp_lo/1, xa_obj_wasm_pp_inv_cmp_hi/1, xa_obj_wasm_pp_swap_binop/1, xa_obj_wasm_pp_aliased_srcs/3, xa_obj_wasm_pp_simple_push/3, xa_obj_wasm_pp_match_spg/3, xa_obj_wasm_pp_rw/8, xa_obj_wasm_pp_rw_set/9, xa_obj_wasm_pp_rw_get/9, xa_obj_wasm_pp_rw_op/7, xa_obj_wasm_pp_noreturn_p/1, xa_obj_wasm_pp_body/5, xa_obj_wasm_pp_body_rw/5, xa_obj_wasm_pp_lcount/2, xa_obj_wasm_pp_lents/4, xa_obj_wasm_pp_bytype/2, xa_obj_wasm_pp_split/3, xa_obj_wasm_pp_lassign/4, xa_obj_wasm_pp_relocal/3, xa_obj_wasm_pp_fix/4, xa_obj_wasm_pp_dbg_offs/3, xa_obj_wasm_pp_fix_dbg/6, xa_obj_wasm_pp_revcat/2, xa_obj_wasm_pp_callmap/3, xa_obj_wasm_pp_reach/3, xa_obj_wasm_pp_imp_map/3, xa_obj_wasm_pp_renum/5, xa_obj_wasm_pp_keep/5, xa_obj_wasm_pp_add_calls/2, xa_obj_wasm_pp_call_counts/4, xa_obj_wasm_pp_hot_ents/5, xa_obj_wasm_pp_hot_renum/3, xa_obj_wasm_pp_hot_keep/3, xa_obj_wasm_pp_hot_lt/2, xa_obj_wasm_pp_hot_merge/3, xa_obj_wasm_pp_hot_runs/2, xa_obj_wasm_pp_hot_pass/2, xa_obj_wasm_pp_hot_fold/1, xa_obj_wasm_pp_sort_hot/1, xa_obj_wasm_pp_shake/3, xa_obj_wasm_pp_keep_dbg/7, xa_obj_wasm_pp_hot_keep_dbg/5, xa_obj_wasm_pp_shake_dbg/3, xa_obj_wasm_rec_dbg_vmap/6, xa_obj_wasm_dwarf_customs/11, xa_obj_wasm_pp_type_uses/3, xa_obj_wasm_pp_type_plan/6, xa_obj_wasm_pp_type_recs/4, xa_obj_wasm_pp_types/3, xa_obj_wasm_pp_run/2, xa_obj_wasm_pp_rec/1, xa_obj_wasm_pp_check/2, xa_obj_wasm_pp_selftest/0, xa_obj_wasm_pp_copy_test/1, xa_obj_wasm_pp_copy_selftest/0, xa_obj_wasm_mem_import_selftest/0, xa_obj_wasm_pp_selftest_cli/0, xa_obj_wasm_selftest_spec/0, xa_obj_wasm_selftest_bytes/0, xa_obj_wasm_selftest_cli/0]).
+-export([xa_obj_wasm_i32/0, xa_obj_wasm_i64/0, xa_obj_wasm_f32/0, xa_obj_wasm_f64/0, xa_obj_wasm_bt_void/0, xa_obj_wasm_b/2, xa_obj_wasm_bs/2, xa_obj_wasm_uleb/2, xa_obj_wasm_uleb_loop/2, xa_obj_wasm_sleb/2, xa_obj_wasm_norm_i64/1, xa_obj_wasm_norm_i32/1, xa_obj_wasm_le/3, xa_obj_wasm_name/2, xa_obj_wasm_str_bytes/4, xa_obj_wasm_fwd/2, xa_obj_wasm_len/1, xa_obj_wasm_len_loop/2, xa_obj_wasm_rev/1, xa_obj_wasm_op/2, xa_obj_wasm_op_u/3, xa_obj_wasm_op_uu/4, xa_obj_wasm_i32_const/2, xa_obj_wasm_i64_const/2, xa_obj_wasm_f64_const_bits/2, xa_obj_wasm_f32_const_bits/2, xa_obj_wasm_local_get/2, xa_obj_wasm_local_set/2, xa_obj_wasm_local_tee/2, xa_obj_wasm_global_get/2, xa_obj_wasm_global_set/2, xa_obj_wasm_call/2, xa_obj_wasm_return_call/2, xa_obj_wasm_call_indirect/2, xa_obj_wasm_return_call_indirect/2, xa_obj_wasm_br/2, xa_obj_wasm_br_if/2, xa_obj_wasm_br_table/3, xa_obj_wasm_br_table_loop/2, xa_obj_wasm_block/2, xa_obj_wasm_loop/2, xa_obj_wasm_if/2, xa_obj_wasm_else/1, xa_obj_wasm_end/1, xa_obj_wasm_return/1, xa_obj_wasm_unreachable/1, xa_obj_wasm_drop/1, xa_obj_wasm_select/1, xa_obj_wasm_mem/4, xa_obj_wasm_memory_size/1, xa_obj_wasm_memory_grow/1, xa_obj_wasm_fc/2, xa_obj_wasm_simd/2, xa_obj_wasm_simd_lane/3, xa_obj_wasm_simd_bytes/3, xa_obj_wasm_memory_copy/1, xa_obj_wasm_memory_fill/1, xa_obj_wasm_try/2, xa_obj_wasm_catch/2, xa_obj_wasm_catch_all/1, xa_obj_wasm_throw/2, xa_obj_wasm_rethrow/2, xa_obj_wasm_spec_get/2, xa_obj_wasm_valtypes/2, xa_obj_wasm_enc_types/2, xa_obj_wasm_enc_imports/2, xa_obj_wasm_check_mem_limits/2, xa_obj_wasm_enc_mem_import/2, xa_obj_wasm_enc_funcsec/2, xa_obj_wasm_limits/3, xa_obj_wasm_enc_globals/2, xa_obj_wasm_check_exports/2, xa_obj_wasm_enc_exports/2, xa_obj_wasm_idx_vec/2, xa_obj_wasm_idx_loop/2, xa_obj_wasm_enc_elems/2, xa_obj_wasm_enc_datas/2, xa_obj_wasm_local_runs/4, xa_obj_wasm_enc_local_runs/2, xa_obj_wasm_enc_body/2, xa_obj_wasm_enc_code/2, xa_obj_wasm_code_spans_loop/3, xa_obj_wasm_code_spans/1, xa_obj_wasm_enc_fnames/3, xa_obj_wasm_named_count/2, xa_obj_wasm_section/4, xa_obj_wasm_emit/1, xa_obj_wasm_enc_customs/2, xa_obj_wasm_enc_tags/2, xa_obj_wasm_pp_shape/1, xa_obj_wasm_pp_uleb/3, xa_obj_wasm_pp_copy_leb/2, xa_obj_wasm_pp_copy_n/3, xa_obj_wasm_pp_copy_lebs/3, xa_obj_wasm_pp_copy_simd/3, xa_obj_wasm_pp_copy_prefixed/3, xa_obj_wasm_pp_copy_imm/3, xa_obj_wasm_pp_inc/2, xa_obj_wasm_pp_dbg_p/1, xa_obj_wasm_pp_skip_dbg/2, xa_obj_wasm_pp_inv_top/1, xa_obj_wasm_pp_inv_top_loop/2, xa_obj_wasm_pp_drop_top/1, xa_obj_wasm_pp_drop_top_loop/2, xa_obj_wasm_pp_scan/5, xa_obj_wasm_pp_copy_barrier_p/1, xa_obj_wasm_pp_copy_dst/1, xa_obj_wasm_pp_copies/7, xa_obj_wasm_pp_flush/2, xa_obj_wasm_pp_lop/3, xa_obj_wasm_pp_lbl/3, xa_obj_wasm_pp_brt/5, xa_obj_wasm_pp_inv_cmp/1, xa_obj_wasm_pp_inv_cmp_lo/1, xa_obj_wasm_pp_inv_cmp_hi/1, xa_obj_wasm_pp_swap_binop/1, xa_obj_wasm_pp_aliased_srcs/3, xa_obj_wasm_pp_simple_push/3, xa_obj_wasm_pp_match_spg/3, xa_obj_wasm_pp_rw/8, xa_obj_wasm_pp_rw_set/9, xa_obj_wasm_pp_rw_get/9, xa_obj_wasm_pp_rw_op/7, xa_obj_wasm_pp_noreturn_p/1, xa_obj_wasm_pp_body/5, xa_obj_wasm_pp_body_rw/5, xa_obj_wasm_pp_lcount/2, xa_obj_wasm_pp_lents/4, xa_obj_wasm_pp_bytype/2, xa_obj_wasm_pp_split/3, xa_obj_wasm_pp_lassign/4, xa_obj_wasm_pp_relocal/3, xa_obj_wasm_pp_fix/4, xa_obj_wasm_pp_dbg_offs/3, xa_obj_wasm_pp_fix_dbg/7, xa_obj_wasm_pp_revcat/2, xa_obj_wasm_pp_callmap/3, xa_obj_wasm_pp_reach/3, xa_obj_wasm_pp_imp_map/3, xa_obj_wasm_pp_renum/5, xa_obj_wasm_pp_keep/5, xa_obj_wasm_pp_add_calls/2, xa_obj_wasm_pp_call_counts/4, xa_obj_wasm_pp_hot_ents/5, xa_obj_wasm_pp_hot_renum/3, xa_obj_wasm_pp_hot_keep/3, xa_obj_wasm_pp_hot_lt/2, xa_obj_wasm_pp_hot_merge/3, xa_obj_wasm_pp_hot_runs/2, xa_obj_wasm_pp_hot_pass/2, xa_obj_wasm_pp_hot_fold/1, xa_obj_wasm_pp_sort_hot/1, xa_obj_wasm_pp_shake/3, xa_obj_wasm_pp_keep_dbg/7, xa_obj_wasm_pp_hot_keep_dbg/5, xa_obj_wasm_pp_shake_dbg/3, xa_obj_wasm_rec_dbg_vmap/6, xa_obj_wasm_dwarf_customs/11, xa_obj_wasm_pp_type_uses/3, xa_obj_wasm_pp_type_plan/6, xa_obj_wasm_pp_type_recs/4, xa_obj_wasm_pp_types/3, xa_obj_wasm_pp_run/2, xa_obj_wasm_pp_rec/1, xa_obj_wasm_pp_check/2, xa_obj_wasm_pp_selftest/0, xa_obj_wasm_pp_copy_test/1, xa_obj_wasm_pp_copy_selftest/0, xa_obj_wasm_mem_import_selftest/0, xa_obj_wasm_pp_selftest_cli/0, xa_obj_wasm_selftest_spec/0, xa_obj_wasm_selftest_bytes/0, xa_obj_wasm_selftest_cli/0]).
 
 %% Valtype byte for i32 values.
 xa_obj_wasm_i32() ->
@@ -1604,10 +1604,11 @@ xa_obj_wasm_pp_dbg_offs(Ds, Total, Acc) ->
             )
     end.
 
-%% Like `xa-obj-wasm-pp-fix`, returning `(cons forward-bytes exact-dbg-rows)` with zero `(dbg src)` markers left in bytes.
-xa_obj_wasm_pp_fix_dbg(Rev, Remap, Lmap, Out, Tlen, Ds) ->
+%% Like `xa-obj-wasm-pp-fix`, returning `(list forward-bytes exact-dbg-rows (cons total-bytes local-uses-map))`
+%% with zero `(dbg src)` markers left in bytes and exact `(op tlen-start tlen-end)` access spans per final local.
+xa_obj_wasm_pp_fix_dbg(Rev, Remap, Lmap, Out, Tlen, Ds, Luse) ->
     case (Rev =:= nil orelse Rev =:= []) of
-        true -> al_cons(Out, xa_obj_wasm_pp_dbg_offs(Ds, Tlen, nil));
+        true -> [Out, xa_obj_wasm_pp_dbg_offs(Ds, Tlen, nil), al_cons(Tlen, Luse)];
         false -> case al_pairp(al_car(Rev)) of
             true -> X = al_car(Rev),
             case (al_car(X) =:= dbg) of
@@ -1618,11 +1619,13 @@ xa_obj_wasm_pp_fix_dbg(Rev, Remap, Lmap, Out, Tlen, Ds) ->
                         Lmap,
                         Out,
                         Tlen,
-                        al_cons(al_cons(Tlen, al_nth(1, X)), Ds)
+                        al_cons(al_cons(Tlen, al_nth(1, X)), Ds),
+                        Luse
                     );
                 false ->
+                    IsLoc = (al_car(X) =:= loc),
                     V = al_nth(2, X),
-                    N = case (al_car(X) =:= loc) of
+                    N = case al_truthy(IsLoc) of
                         true ->
                             L = maps:get(V, Lmap, nil),
                             case (L =:= nil orelse L =:= []) of
@@ -1632,16 +1635,30 @@ xa_obj_wasm_pp_fix_dbg(Rev, Remap, Lmap, Out, Tlen, Ds) ->
                         false -> maps:get(V, Remap, nil)
                     end,
                     Ub = xa_obj_wasm_uleb(N, nil),
+                    Tlen1 = al_wrap((Tlen + al_wrap((1 + xa_obj_wasm_len(Ub))))),
+                    Luse1 = case al_truthy(IsLoc) of
+                        true -> al_put(Luse, N, al_cons([al_nth(1, X), Tlen1, Tlen], maps:get(N, Luse, nil)));
+                        false -> Luse
+                    end,
                     xa_obj_wasm_pp_fix_dbg(
                         al_cdr(Rev),
                         Remap,
                         Lmap,
                         al_cons(al_nth(1, X), xa_obj_wasm_pp_revcat(Ub, Out)),
-                        al_wrap((Tlen + al_wrap((1 + xa_obj_wasm_len(Ub))))),
-                        Ds
+                        Tlen1,
+                        Ds,
+                        Luse1
                     )
             end;
-            false -> xa_obj_wasm_pp_fix_dbg(al_cdr(Rev), Remap, Lmap, al_cons(al_car(Rev), Out), al_wrap((Tlen + 1)), Ds)
+            false -> xa_obj_wasm_pp_fix_dbg(
+                al_cdr(Rev),
+                Remap,
+                Lmap,
+                al_cons(al_car(Rev), Out),
+                al_wrap((Tlen + 1)),
+                Ds,
+                Luse
+            )
         end
     end.
 
@@ -1854,15 +1871,15 @@ xa_obj_wasm_pp_keep_dbg(Fs, I, Seen, Remap, Acc, Dacc, Lacc) ->
         false -> case al_null(maps:get(I, Seen, nil)) of
             true -> xa_obj_wasm_pp_keep_dbg(al_cdr(Fs), al_wrap((I + 1)), Seen, Remap, Acc, Dacc, Lacc);
             false -> F = al_car(Fs),
-            Fxr = xa_obj_wasm_pp_fix_dbg(al_nth(2, F), Remap, al_nth(4, F), nil, 0, nil),
+            Fxr = xa_obj_wasm_pp_fix_dbg(al_nth(2, F), Remap, al_nth(4, F), nil, 0, nil, #{}),
             xa_obj_wasm_pp_keep_dbg(
                 al_cdr(Fs),
                 al_wrap((I + 1)),
                 Seen,
                 Remap,
-                al_cons([al_nth(0, F), al_nth(1, F), al_car(Fxr)], Acc),
-                al_cons(al_cdr(Fxr), Dacc),
-                al_cons(al_nth(4, F), Lacc)
+                al_cons([al_nth(0, F), al_nth(1, F), al_nth(0, Fxr)], Acc),
+                al_cons(al_nth(1, Fxr), Dacc),
+                al_cons(al_cons(al_nth(4, F), al_nth(2, Fxr)), Lacc)
             )
         end
     end.
@@ -1873,13 +1890,13 @@ xa_obj_wasm_pp_hot_keep_dbg(Es, Remap, Acc, Dacc, Lacc) ->
         true -> [lists:reverse(Acc), lists:reverse(Dacc), lists:reverse(Lacc)];
         false ->
             F = al_cdr(al_cdr(al_car(Es))),
-            Fxr = xa_obj_wasm_pp_fix_dbg(al_nth(2, F), Remap, al_nth(4, F), nil, 0, nil),
+            Fxr = xa_obj_wasm_pp_fix_dbg(al_nth(2, F), Remap, al_nth(4, F), nil, 0, nil, #{}),
             xa_obj_wasm_pp_hot_keep_dbg(
                 al_cdr(Es),
                 Remap,
-                al_cons([al_nth(0, F), al_nth(1, F), al_car(Fxr)], Acc),
-                al_cons(al_cdr(Fxr), Dacc),
-                al_cons(al_nth(4, F), Lacc)
+                al_cons([al_nth(0, F), al_nth(1, F), al_nth(0, Fxr)], Acc),
+                al_cons(al_nth(1, Fxr), Dacc),
+                al_cons(al_cons(al_nth(4, F), al_nth(2, Fxr)), Lacc)
             )
     end.
 
@@ -1950,7 +1967,7 @@ xa_obj_wasm_dw_fl(Nm, Lmap) ->
         false -> H
     end.
 
-%% Build DWARF subprogram records `(list name file line low sz stmts lmap)` for resolved user functions.
+%% Build DWARF subprogram records `(list name file line low sz stmts lmap luse)` for resolved user functions.
 % local
 xa_obj_wasm_dw_subs(Spans, Names, Drows, Lmaps, UserSet, Lmap, Idx, Acc) ->
     case (Spans =:= nil orelse Spans =:= []) of
@@ -1967,8 +1984,16 @@ xa_obj_wasm_dw_subs(Spans, Names, Drows, Lmaps, UserSet, Lmap, Idx, Acc) ->
                 true -> al_car(Drows);
                 false -> nil
             end,
-            Lm = case (is_list(Lmaps) andalso Lmaps =/= []) of
+            LmRec = case (is_list(Lmaps) andalso Lmaps =/= []) of
                 true -> al_car(Lmaps);
+                false -> nil
+            end,
+            Lm = case (is_list(LmRec) andalso LmRec =/= []) of
+                true -> al_car(LmRec);
+                false -> nil
+            end,
+            Luse = case (is_list(LmRec) andalso LmRec =/= []) of
+                true -> al_cdr(LmRec);
                 false -> nil
             end,
             Fl = case ((not al_null(maps:get(Idx, UserSet, nil))) andalso is_list(Nm) andalso (Sz > 0)) of
@@ -1994,7 +2019,7 @@ xa_obj_wasm_dw_subs(Spans, Names, Drows, Lmaps, UserSet, Lmap, Idx, Acc) ->
                 al_wrap((Idx + 1)),
                 case (Fl =:= nil orelse Fl =:= []) of
                     true -> Acc;
-                    false -> al_cons([Nm, al_car(Fl), al_cdr(Fl), Low, Sz, Stmts, Lm], Acc)
+                    false -> al_cons([Nm, al_car(Fl), al_cdr(Fl), Low, Sz, Stmts, Lm, Luse], Acc)
                 end
             )
     end.
@@ -2182,6 +2207,15 @@ xa_obj_wasm_dw_abbrev() ->
             11,
             73,
             19,
+            0,
+            0,
+            13,
+            11,
+            1,
+            17,
+            1,
+            18,
+            6,
             0,
             0,
             0
@@ -2435,9 +2469,198 @@ xa_obj_wasm_dw_vty(Vty, Lvt) ->
         end
     end.
 
-%% Emit Wasm `DW_TAG_variable` DIEs (abbrev 6) for live `dbg-locals` entries `dlocs`: `(bytes . st1)`.
+%% Earliest statement relative offset `ro` in `stmts` matching `(f . l)` within `[0, sz)`, or nil.
 % local
-xa_obj_wasm_dw_var_dies(Dlocs, Vmap, Lvt, Lmap, Np, TyMap, Seen, St, Acc) ->
+xa_obj_wasm_dw_decl_rel(Stmts, F, L, Sz) ->
+    case (Stmts =:= nil orelse Stmts =:= []) of
+        true -> nil;
+        false ->
+            R = al_car(Stmts),
+            Ro = al_car(R),
+            Src = al_cdr(R),
+            case ((Ro >= 0) andalso
+                (Ro < Sz) andalso
+                (xa_dws_src_file(Src) =:= F) andalso
+                (xa_dws_src_line(Src) =:= L)) of
+                true -> Ro;
+                false -> xa_obj_wasm_dw_decl_rel(al_cdr(Stmts), F, L, Sz)
+            end
+    end.
+
+%% Count defining `local.set` (33) / `local.tee` (34) records in `recs`.
+% local
+xa_obj_wasm_dw_def_count(Recs, Cnt) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> Cnt;
+        false ->
+            Op = al_nth(0, al_car(Recs)),
+            xa_obj_wasm_dw_def_count(
+                al_cdr(Recs),
+                case ((Op =:= 33) orelse (Op =:= 34)) of
+                    true -> al_wrap((Cnt + 1));
+                    false -> Cnt
+                end
+            )
+    end.
+
+%% Extract `(list def-end last-end next-redef-start-or-nil)` for the first definition of a Wasm local at/after
+%% `min-rel` in ascending `(op tlen1 tlen)` records `recs`, stopping before any subsequent redefinition (slot reuse).
+% local
+xa_obj_wasm_dw_lspan_from(Recs, Total, MinRel, DefEnd, LastEnd) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true ->
+            case is_number(DefEnd) of
+                true -> [DefEnd, LastEnd, nil];
+                false -> nil
+            end;
+        false ->
+            R = al_car(Recs),
+            Op = al_nth(0, R),
+            Ost = al_wrap((Total - al_nth(1, R))),
+            Oend = al_wrap((Total - al_nth(2, R))),
+            IsDef = ((Op =:= 33) orelse (Op =:= 34)),
+            case (DefEnd =:= nil orelse DefEnd =:= []) of
+                true -> case (al_truthy(IsDef) andalso (Ost >= MinRel)) of
+                    true -> xa_obj_wasm_dw_lspan_from(al_cdr(Recs), Total, MinRel, Oend, Oend);
+                    false -> xa_obj_wasm_dw_lspan_from(al_cdr(Recs), Total, MinRel, nil, nil)
+                end;
+                false -> case al_truthy(IsDef) of
+                    true -> [DefEnd, LastEnd, Ost];
+                    false -> xa_obj_wasm_dw_lspan_from(al_cdr(Recs), Total, MinRel, DefEnd, Oend)
+                end
+            end
+    end.
+
+%% Earliest statement offset `ro` in `stmts` at/after `bound` (strictly after when `strict`) within `sz`, else `sz`.
+% local
+xa_obj_wasm_dw_next_stmt(Stmts, Bound, Strict, Sz) ->
+    case (Stmts =:= nil orelse Stmts =:= []) of
+        true -> Sz;
+        false ->
+            Ro = al_car(al_car(Stmts)),
+            case ((Ro =< Sz) andalso
+                al_truthy(case al_truthy(Strict) of
+                    true -> (Ro > Bound);
+                    false -> (Ro >= Bound)
+                end)) of
+                true -> Ro;
+                false -> xa_obj_wasm_dw_next_stmt(al_cdr(Stmts), Bound, Strict, Sz)
+            end
+    end.
+
+%% Clamp upper relative bound `hi` before any instruction in `recs` starting at/after `bound`.
+% local
+xa_obj_wasm_dw_clamp_recs(Recs, Total, Bound, Strict, Hi) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> Hi;
+        false ->
+            Ost = al_wrap((Total - al_nth(1, al_car(Recs)))),
+            case ((Ost < Hi) andalso
+                al_truthy(case al_truthy(Strict) of
+                    true -> (Ost > Bound);
+                    false -> (Ost >= Bound)
+                end)) of
+                true -> xa_obj_wasm_dw_clamp_recs(al_cdr(Recs), Total, Bound, Strict, Ost);
+                false -> xa_obj_wasm_dw_clamp_recs(al_cdr(Recs), Total, Bound, Strict, Hi)
+            end
+    end.
+
+%% Clamp `hi` before any post-inner access to another local (outer or sibling) sharing the same source name.
+% local
+xa_obj_wasm_dw_clamp_others(Fins, Fin, LuseM, Total, Bound, Strict, Hi) ->
+    case (Fins =:= nil orelse Fins =:= []) of
+        true -> Hi;
+        false ->
+            Ofin = al_car(Fins),
+            Hi1 = case (Ofin =:= Fin) of
+                true -> Hi;
+                false -> xa_obj_wasm_dw_clamp_recs(maps:get(Ofin, LuseM, nil), Total, Bound, Strict, Hi)
+            end,
+            xa_obj_wasm_dw_clamp_others(al_cdr(Fins), Fin, LuseM, Total, Bound, Strict, Hi1)
+    end.
+
+%% Compute exact non-overlapping `[lo-rel, hi-rel)` lexical-block span for shadowed local `fin` declared at `(f . l)`,
+%% handling Wasm local-slot reuse across siblings and failing closed (nil) when unanchorable.
+% local
+xa_obj_wasm_dw_shadow_span(Fin, F, L, SameFins, Luse, Stmts, Sz) ->
+    case ((not (is_list(Luse) andalso Luse =/= [])) orelse (not is_map(al_cdr(Luse)))) of
+        true -> nil;
+        false ->
+            Total = al_car(Luse),
+            LuseM = al_cdr(Luse),
+            Recs = maps:get(Fin, LuseM, nil),
+            Drel = xa_obj_wasm_dw_decl_rel(Stmts, F, L, Sz),
+            MinRel = case is_number(Drel) of
+                true -> Drel;
+                false -> case (xa_obj_wasm_dw_def_count(Recs, 0) =:= 1) of
+                    true -> 0;
+                    false -> -1
+                end
+            end,
+            case (MinRel < 0) of
+                true -> nil;
+                false ->
+                    Sp = xa_obj_wasm_dw_lspan_from(Recs, Total, MinRel, nil, nil),
+                    case (Sp =:= nil orelse Sp =:= []) of
+                        true -> nil;
+                        false ->
+                            DefEnd = al_nth(0, Sp),
+                            LastEnd = al_nth(1, Sp),
+                            Redef = al_nth(2, Sp),
+                            Strict = (LastEnd =:= DefEnd),
+                            Hi0 = xa_obj_wasm_dw_next_stmt(Stmts, LastEnd, Strict, Sz),
+                            Hi1 = case (is_number(Redef) andalso (Redef < Hi0)) of
+                                true -> Redef;
+                                false -> Hi0
+                            end,
+                            Hi = xa_obj_wasm_dw_clamp_others(SameFins, Fin, LuseM, Total, LastEnd, Strict, Hi1),
+                            case ((DefEnd >= 0) andalso (Hi > DefEnd) andalso (Hi =< Sz)) of
+                                true -> al_cons(DefEnd, Hi);
+                                false -> nil
+                            end
+                    end
+            end
+    end.
+
+%% Collect `var-name -> list-of-final-local-indices` across all live entries of `dlocs`.
+% local
+xa_obj_wasm_dw_name_fins(Dlocs, Vmap, Lmap, Np, M) ->
+    case (Dlocs =:= nil orelse Dlocs =:= []) of
+        true -> M;
+        false ->
+            D = al_car(Dlocs),
+            Vnm = al_at(D, 0),
+            Ssa = al_at(D, 2),
+            Pre = case is_map(Vmap) of
+                true -> maps:get(Ssa, Vmap, nil);
+                false -> nil
+            end,
+            Fin = case (not is_number(Pre)) of
+                true -> nil;
+                false -> case (Pre < Np) of
+                    true -> Pre;
+                    false -> case is_map(Lmap) of
+                        true -> maps:get(Pre, Lmap, nil);
+                        false -> nil
+                    end
+                end
+            end,
+            xa_obj_wasm_dw_name_fins(
+                al_cdr(Dlocs),
+                Vmap,
+                Lmap,
+                Np,
+                case (Fin =:= nil orelse Fin =:= []) of
+                    true -> M;
+                    false -> al_put(M, Vnm, al_cons(Fin, maps:get(Vnm, M, nil)))
+                end
+            )
+    end.
+
+%% Emit Wasm `DW_TAG_variable` DIEs (abbrev 6) for live `dbg-locals` entries `dlocs`, wrapping shadowed inner
+%% bindings in exact PC-scoped `DW_TAG_lexical_block` DIEs (abbrev 13): `(bytes . st1)`.
+% local
+xa_obj_wasm_dw_var_dies(Dlocs, Vmap, Lvt, Lmap, Luse, Np, TyMap, Stmts, Low, Sz, NameFins, Seen, St, Acc) ->
     case (Dlocs =:= nil orelse Dlocs =:= []) of
         true -> al_cons(xa_dw_join(lists:reverse(Acc)), St);
         false ->
@@ -2460,61 +2683,118 @@ xa_obj_wasm_dw_var_dies(Dlocs, Vmap, Lvt, Lmap, Np, TyMap, Seen, St, Acc) ->
                     end
                 end
             end,
-            case ((Fin =:= nil orelse Fin =:= []) orelse maps:is_key(Vnm, Seen)) of
-                true -> xa_obj_wasm_dw_var_dies(al_cdr(Dlocs), Vmap, Lvt, Lmap, Np, TyMap, Seen, St, Acc);
-                false ->
-                    Sr = xa_dw_strtab_add(Vnm, St),
-                    F = case is_number(Dsrc) of
-                        true -> xa_dws_src_file(Dsrc);
-                        false -> 1
-                    end,
-                    L = case is_number(Dsrc) of
-                        true -> xa_dws_src_line(Dsrc);
-                        false -> 1
-                    end,
-                    Tk = xa_obj_wasm_dw_vty(
-                        Vty,
-                        case is_map(Lvt) of
-                            true -> maps:get(Ssa, Lvt, nil);
-                            false -> nil
-                        end
-                    ),
-                    T0 = maps:get(Tk, TyMap, nil),
-                    Ty = case is_number(T0) of
-                        true -> T0;
-                        false -> maps:get("val", TyMap, nil)
-                    end,
-                    Die = xa_dw_join(
-                        [
-                            xa_dw_u8(6),
-                            xa_dw_u32(al_car(Sr)),
-                            xa_dw_uleb(
-                                case (F > 0) of
-                                    true -> F;
-                                    false -> 1
-                                end
-                            ),
-                            xa_dw_uleb(
-                                case (L > 0) of
-                                    true -> L;
-                                    false -> 1
-                                end
-                            ),
-                            xa_dw_u32(Ty),
-                            xa_obj_wasm_dw_loc_expr(Fin)
-                        ]
-                    ),
+            case (Fin =:= nil orelse Fin =:= []) of
+                true ->
                     xa_obj_wasm_dw_var_dies(
                         al_cdr(Dlocs),
                         Vmap,
                         Lvt,
                         Lmap,
+                        Luse,
                         Np,
                         TyMap,
-                        al_put(Seen, Vnm, true),
-                        al_cdr(Sr),
-                        al_cons(Die, Acc)
-                    )
+                        Stmts,
+                        Low,
+                        Sz,
+                        NameFins,
+                        Seen,
+                        St,
+                        Acc
+                    );
+                false ->
+                    F0 = case is_number(Dsrc) of
+                        true -> xa_dws_src_file(Dsrc);
+                        false -> 1
+                    end,
+                    L0 = case is_number(Dsrc) of
+                        true -> xa_dws_src_line(Dsrc);
+                        false -> 1
+                    end,
+                    F = case (F0 > 0) of
+                        true -> F0;
+                        false -> 1
+                    end,
+                    L = case (L0 > 0) of
+                        true -> L0;
+                        false -> 1
+                    end,
+                    ShadP = maps:is_key(Vnm, Seen),
+                    Sp = case (al_truthy(ShadP) andalso (Sz > 0)) of
+                        true -> xa_obj_wasm_dw_shadow_span(Fin, F, L, maps:get(Vnm, NameFins, nil), Luse, Stmts, Sz);
+                        false -> nil
+                    end,
+                    case (al_truthy(ShadP) andalso (Sp =:= nil orelse Sp =:= [])) of
+                        true ->
+                            xa_obj_wasm_dw_var_dies(
+                                al_cdr(Dlocs),
+                                Vmap,
+                                Lvt,
+                                Lmap,
+                                Luse,
+                                Np,
+                                TyMap,
+                                Stmts,
+                                Low,
+                                Sz,
+                                NameFins,
+                                Seen,
+                                St,
+                                Acc
+                            );
+                        false ->
+                            Sr = xa_dw_strtab_add(Vnm, St),
+                            Tk = xa_obj_wasm_dw_vty(
+                                Vty,
+                                case is_map(Lvt) of
+                                    true -> maps:get(Ssa, Lvt, nil);
+                                    false -> nil
+                                end
+                            ),
+                            T0 = maps:get(Tk, TyMap, nil),
+                            Ty = case is_number(T0) of
+                                true -> T0;
+                                false -> maps:get("val", TyMap, nil)
+                            end,
+                            Vdie = xa_dw_join(
+                                [
+                                    xa_dw_u8(6),
+                                    xa_dw_u32(al_car(Sr)),
+                                    xa_dw_uleb(F),
+                                    xa_dw_uleb(L),
+                                    xa_dw_u32(Ty),
+                                    xa_obj_wasm_dw_loc_expr(Fin)
+                                ]
+                            ),
+                            Die = case al_truthy(ShadP) of
+                                true ->
+                                    xa_dw_join(
+                                        [
+                                            xa_dw_u8(13),
+                                            xa_dw_u32(al_wrap((Low + al_car(Sp)))),
+                                            xa_dw_u32(al_wrap((al_cdr(Sp) - al_car(Sp)))),
+                                            Vdie,
+                                            xa_dw_u8(0)
+                                        ]
+                                    );
+                                false -> Vdie
+                            end,
+                            xa_obj_wasm_dw_var_dies(
+                                al_cdr(Dlocs),
+                                Vmap,
+                                Lvt,
+                                Lmap,
+                                Luse,
+                                Np,
+                                TyMap,
+                                Stmts,
+                                Low,
+                                Sz,
+                                NameFins,
+                                al_put(Seen, Vnm, true),
+                                al_cdr(Sr),
+                                al_cons(Die, Acc)
+                            )
+                    end
             end
     end.
 
@@ -2528,7 +2808,9 @@ xa_obj_wasm_dw_sub_dies(Subs, Funs, Ftypes, DbgVmaps, Inlm, TyMap, AbsMap, St, A
             Nm = al_nth(0, S),
             Low = al_nth(3, S),
             Sz = al_nth(4, S),
+            Stmts = al_nth(5, S),
             Lmap = al_nth(6, S),
+            Luse = al_nth(7, S),
             Sr = xa_dw_strtab_add(Nm, St),
             Vmr = case is_map(DbgVmaps) of
                 true -> maps:get(Nm, DbgVmaps, nil);
@@ -2551,9 +2833,29 @@ xa_obj_wasm_dw_sub_dies(Subs, Funs, Ftypes, DbgVmaps, Inlm, TyMap, AbsMap, St, A
                 true -> al_at(Vmr, 3);
                 false -> nil
             end,
+            Nfins = case (Dlocs =:= nil orelse Dlocs =:= []) of
+                true -> nil;
+                false -> xa_obj_wasm_dw_name_fins(Dlocs, al_at(Vmr, 0), Lmap, Np, #{})
+            end,
             Vr = case (Dlocs =:= nil orelse Dlocs =:= []) of
                 true -> al_cons("", al_cdr(Pr));
-                false -> xa_obj_wasm_dw_var_dies(Dlocs, al_at(Vmr, 0), al_at(Vmr, 1), Lmap, Np, TyMap, #{}, al_cdr(Pr), nil)
+                false ->
+                    xa_obj_wasm_dw_var_dies(
+                        Dlocs,
+                        al_at(Vmr, 0),
+                        al_at(Vmr, 1),
+                        Lmap,
+                        Luse,
+                        Np,
+                        TyMap,
+                        Stmts,
+                        Low,
+                        Sz,
+                        Nfins,
+                        #{},
+                        al_cdr(Pr),
+                        nil
+                    )
             end,
             Inls = case is_map(Inlm) of
                 true -> maps:get(Low, Inlm, nil);
