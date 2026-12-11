@@ -43,6 +43,7 @@
   (import acr_supervisor :as sup)
   (import acr_tls :as tls)
   (import acr_ws_wire :as wire)
+  (import http1_lex :as h1x)
 
   ;; ---------------------------------------------------------------------------
   ;; Public Data Structures
@@ -625,12 +626,12 @@
                 target
                 nil)))))))
 
-  ;; Return t if Host header value is non-empty, trimmed, and free of whitespace, CR, LF, or control bytes.
+  ;; Return t if Host header value is a non-empty, OWS-trimmed, valid RFC 9110 host[:port].
   (def- ws-valid-host-p ((host str)) -> bool
     (let ((trimmed (wire/trim-ows host)))
       (and (fx> (len trimmed) 0)
            (equal trimmed host)
-           (wire/wire-atom-p trimmed))))
+           (h1x/valid-host-value? trimmed))))
 
   ;; Bind path and hdrs from a parsed HTTP/1.1 Upgrade request head (hdrs is nil unless the request line and
   ;; framing are valid), then evaluate body. Shared by the plain-TCP and TLS server upgrades.
@@ -733,7 +734,7 @@
   (def acr-ws-upgrade ((fd i64) (opts WsOpts)) -> (? WsConn) (!io !fs-ro !actors)
     (ws-upgrade-impl fd opts nil))
 
-  ;; Validate HTTP/1.1 101 Switching Protocols response status line.
+  ;; Validate HTTP/1.1 101 Switching Protocols response status line, rejecting CTL/DEL bytes in the reason phrase.
   (def- ws-status-101-p ((line str)) -> bool
     (let ((sp1 (bytes-find-byte line 0 32)))
       (if (fx<= sp1 0)
@@ -743,7 +744,9 @@
                (code (if (fx>= sp2 0)
                        (sub line (fx+ sp1 1) sp2)
                        (sub line (fx+ sp1 1) (len line)))))
-          (and (equal ver "HTTP/1.1") (equal code "101"))))))
+          (and (equal ver "HTTP/1.1")
+               (equal code "101")
+               (or (fx< sp2 0) (h1x/all-field-bytes-loop line (fx+ sp2 1) (len line))))))))
 
   ;; Connect as a WebSocket client to host:port at path with custom WsOpts.
   ;; Generates a cryptographic 16-byte Sec-WebSocket-Key and verifies 101 + Sec-WebSocket-Accept exact match.

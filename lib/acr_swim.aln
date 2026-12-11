@@ -155,9 +155,11 @@
   (def swim-relay-cap () -> i64
     64)
 
-  ;; DEAD records are retired once dead for 20x the configured suspicion timeout.
+  ;; DEAD records are retired once dead for 20x the configured suspicion timeout, clamped against 61-bit overflow.
   (def swim-dead-retention-ns ((cfg SwimConfig)) -> i64
-    (fx* (fx* 20 (swimconfig-suspect-timeout-ms cfg)) 1000000))
+    (let* ((ms0 (swimconfig-suspect-timeout-ms cfg))
+           (ms (cond ((fx<= ms0 0) 0) ((fx> ms0 2882303761) 2882303761) (t ms0))))
+      (fx* (fx* 20 ms) 1000000)))
 
   ;; Return default SWIM protocol timings suitable for local and emulated clusters.
   (def swim-default-config () -> SwimConfig
@@ -252,9 +254,9 @@
       ((suspect) 1)
       ((dead) 2)))
 
-  ;; Convert milliseconds to nanoseconds.
+  ;; Convert non-negative milliseconds to nanoseconds, clamped against 61-bit fixnum overflow.
   (def- ms-to-ns ((ms i64)) -> i64
-    (fx* ms 1000000))
+    (cond ((fx<= ms 0) 0) ((fx> ms 57646075230) 57646075230000000) (t (fx* ms 1000000))))
 
   ;; Return the minimum of two fixnums.
   (def- fx-min ((a i64) (b i64)) -> i64
