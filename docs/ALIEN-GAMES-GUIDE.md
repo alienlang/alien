@@ -106,7 +106,7 @@ Run the full AlienGames pure unit test suite, site builder, and headless Wasm32 
 make test-game
 ```
 
-Run the Lean 4 formal verification gate (re-extracts `GameExtracted.lean` from the 17 pure leaf modules in `lib/game/` and verifies all 120 theorems with `-DwarningAsError=true`, zero `sorry`, and standard axioms only):
+Run the Lean 4 formal verification gate (re-extracts `GameExtracted.lean` from the 19 pure leaf modules in `lib/game/` and verifies all 130 theorems with `-DwarningAsError=true`, zero `sorry`, and standard axioms only):
 
 ```bash
 make verify-game
@@ -127,7 +127,7 @@ node bench/games/run_all_benchmarks.mjs
 
 ## Formal Verification (`make verify-game`)
 
-Seventeen pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `lib/game/agin_frame.aln`, `lib/game/agdl_frame.aln`, `lib/game/agst_frame.aln`, `lib/game/agmp_guard.aln`, `lib/game/rollback.aln`, `lib/game/math3d_guard.aln`, `lib/game/net_frame_guard.aln`, `lib/game/audio_guard.aln`, `lib/game/cam3d_guard.aln`, `lib/game/lockstep_guard.aln`, `lib/game/agmp_v2_guard.aln`, `lib/game/depth3d_guard.aln`, `lib/game/metal_depth_guard.aln`, `lib/game/remote_agmp_guard.aln`, `lib/game/studio_replay_guard.aln`, `lib/game/wasm_iv32_guard.aln`) are mechanically extracted into `bench/verify/game/GameExtracted.lean` and proved in Init-only Lean 4 (`bench/verify/game/GameProofs.lean`, checked by `bench/verify/game/check-game-extraction.aln`):
+Nineteen pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `lib/game/agin_frame.aln`, `lib/game/agdl_frame.aln`, `lib/game/agst_frame.aln`, `lib/game/agmp_guard.aln`, `lib/game/rollback.aln`, `lib/game/math3d_guard.aln`, `lib/game/net_frame_guard.aln`, `lib/game/audio_guard.aln`, `lib/game/cam3d_guard.aln`, `lib/game/lockstep_guard.aln`, `lib/game/agmp_v2_guard.aln`, `lib/game/depth3d_guard.aln`, `lib/game/metal_depth_guard.aln`, `lib/game/remote_agmp_guard.aln`, `lib/game/studio_replay_guard.aln`, `lib/game/wasm_iv32_guard.aln`, `lib/game/wasm_frame_elision_guard.aln`, `lib/game/android_jni_guard.aln`) are mechanically extracted into `bench/verify/game/GameExtracted.lean` and proved in Init-only Lean 4 (`bench/verify/game/GameProofs.lean`, checked by `bench/verify/game/check-game-extraction.aln`):
 
 - **Fixed-Timestep Accumulator (`G-P1`):** Proves sub-step clamping (`0 <= steps <= max_sub`), accumulator remainder bounds (`0 <= next_accum < fixed_dt`), `alpha_q16` bounds (`[0, 65535]`), and zero 61-bit fixnum overflow.
 - **Wire-Protocol Frame Safety (`G-P2`):** Proves `AGIN v1`, `AGDL v1`, and `AGST v1` header/alignment/record-length bounds and padding invariants.
@@ -145,6 +145,8 @@ Seventeen pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, 
 - **Multi-Game Signed `AGMP1` Remote & PWA Guards (`G-P14`):** Proves 7-game remote dispatch index `[0, 6]`, strict monotonic anti-replay sequence acceptance (`prev < next <= prev + 1024`), exact 64-byte Ed25519 signature length, bounded source payload `[1, 4096]`, positive session-ID matching, valid PNG PWA icon sizes `{180, 192, 512}`, and reduced-motion bloom percentage `[45, 100]`.
 - **Studio Timeline Scrubber, Telemetry & GIF Guards (`G-P15`):** Proves 30-snapshot ring bounds `[1, 30]`, scrubber cursor clamping `[0, n - 1]`, 300-frame `?replay=` log bounds, named telemetry slot bounds `[0, 7]`, snapshot stride `[5, 60]`, showcase GIF byte ceiling `<= 1.5 MiB`, `AGDL v1` `alpha_q16` bounds `[0, 65535]`, and monotonic `bootEpoch` increment.
 - **Wasm32 `b32`/`tiv32` Hoist & Differential Oracle Guards (`G-P16`):** Proves preheader `i32` base-ptr hoist slot cap `[0, 2]`, stride-8 byte-offset `i32` non-overflow (`idx <= 268435455 -> idx * 8 <= 2147483640`), power-of-two strides `{1, 2, 4, 8}`, memarg inline offset `[0, 4096]`, null-guard page bias `[4096, 1 GiB]`, differential oracle suite size `[1000, 20000]`, and zero-mismatch acceptance.
+- **Wasm32 `nogc` Frame-Elision & Compact BFS Grid Guards (`G-P17`):** Proves `nogc` shadow-frame elision soundness preconditions (`k = s = r = nat = eh = 0` and `nogc_callees = 1`), compact `grid_path.aln` BFS dimensions `w * h <= 4096`, flat tile-index in-bounds `0 <= y * w + x < w * h`, unit cardinal step Manhattan distance `|dx| + |dy| = 1`, and per-game gzip-9 ceiling `[1 KiB, 64 KiB]`.
+- **Android JNI Bridge & AudioTrack PCM Guards (`G-P18`):** Proves `AGIN` `[64, 128]` and `AGOV` `{0} U [16, 2320]` JNI input bounds, `AGDL` heap-resize retry ceiling `[40, 512 KiB]`, `AudioTrack` PCM burst length `[64, 16384]`, deterministic SFX ID clamp `[0, 32]`, and sample-rate clamp `[8000, 96000]` Hz.
 
 ## Writing a New Game
 

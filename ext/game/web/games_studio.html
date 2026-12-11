@@ -37,7 +37,7 @@
         <img class="brand-icon" src="../assets/alien-games-icon-dark.svg" alt="AlienGames" />
         <div>
           <div class="ag-title">AlienGames Live .aln Studio</div>
-          <div class="ag-sub">Zero-Server AGMP v1 Compiler + Chaos Director</div>
+          <div class="ag-sub">Zero-Server AGMP v2 Reactive Compiler + Chaos Director</div>
         </div>
       </div>
       <div class="ag-actions">
@@ -75,7 +75,7 @@
 
       <div class="st-card">
         <div class="st-row" style="justify-content:space-between;margin-bottom:6px;">
-          <strong style="font:700 12px ui-monospace,monospace;color:#e2e8f0;">AGMP v1 Live Mutator (.aln)</strong>
+          <strong style="font:700 12px ui-monospace,monospace;color:#e2e8f0;">AGMP v2 Reactive Mutator (.aln)</strong>
           <div class="st-row" id="preset-bar"></div>
         </div>
         <textarea id="code-editor" class="st-editor" spellcheck="false" aria-label="AGMP .aln Source"></textarea>
@@ -94,6 +94,8 @@
           <span class="ag-pill" id="t-score">score: 0</span>
           <span class="ag-pill" id="t-combo">combo: 0</span>
           <span class="ag-pill" id="t-wave">wave: 1</span>
+          <span class="ag-pill" id="t-step" style="color:#6ee7b7;">step: 0 us</span>
+          <span class="ag-pill" id="t-mem" style="color:#c4b5fd;">heap: 0 KiB</span>
         </div>
         <div class="st-row" id="scrub-bar" style="margin-top:8px;align-items:center;">
           <button id="btn-pause" class="ag-pill">Pause</button>
@@ -287,14 +289,30 @@
       sparkCtx.clearRect(0, 0, w, h);
       sparkCtx.strokeStyle = 'rgba(52, 211, 153, 0.25)';
       sparkCtx.beginPath(); sparkCtx.moveTo(0, h - 10); sparkCtx.lineTo(w, h - 10); sparkCtx.stroke();
+      sparkCtx.fillStyle = '#6ee7b7';
+      sparkCtx.font = '10px ui-monospace,monospace';
+      const p95 = stepUsHistory.length ? Math.round([...stepUsHistory].sort((a, b) => a - b)[Math.floor(stepUsHistory.length * 0.95)]) : 0;
+      sparkCtx.fillText(`60Hz step p95: ${p95} us  |  reloads: ${latencyHistory.length}`, 6, 12);
+      if (stepUsHistory.length > 1) {
+        const maxUs = Math.max(1200, ...stepUsHistory);
+        sparkCtx.strokeStyle = '#38bdf8';
+        sparkCtx.lineWidth = 1.5;
+        sparkCtx.beginPath();
+        for (let i = 0; i < stepUsHistory.length; i++) {
+          const x = (i / Math.max(1, stepUsHistory.length - 1)) * (w - 8) + 4;
+          const y = h - 4 - (Math.min(stepUsHistory[i], maxUs) / maxUs) * (h - 18);
+          if (i === 0) sparkCtx.moveTo(x, y); else sparkCtx.lineTo(x, y);
+        }
+        sparkCtx.stroke();
+      }
       if (latencyHistory.length === 0) return;
       const maxV = Math.max(16.67, ...latencyHistory);
-      sparkCtx.strokeStyle = '#38bdf8';
+      sparkCtx.strokeStyle = '#34d399';
       sparkCtx.lineWidth = 2;
       sparkCtx.beginPath();
       for (let i = 0; i < latencyHistory.length; i++) {
         const x = (i / Math.max(1, latencyHistory.length - 1)) * (w - 8) + 4;
-        const y = h - 4 - (Math.min(latencyHistory[i], maxV) / maxV) * (h - 10);
+        const y = h - 4 - (Math.min(latencyHistory[i], maxV) / maxV) * (h - 18);
         if (i === 0) sparkCtx.moveTo(x, y); else sparkCtx.lineTo(x, y);
       }
       sparkCtx.stroke();
@@ -400,6 +418,7 @@
       pendingAgov = null;
       snapRing.length = 0;
       replayLog.length = 0;
+      stepUsHistory.length = 0;
       studioPaused = false;
       if (btnPause) btnPause.textContent = 'Pause';
       if (scrubRange) { scrubRange.max = '0'; scrubRange.value = '0'; }
@@ -446,6 +465,8 @@
     const tScoreEl = document.getElementById('t-score');
     const tComboEl = document.getElementById('t-combo');
     const tWaveEl = document.getElementById('t-wave');
+    const tStepEl = document.getElementById('t-step');
+    const tMemEl = document.getElementById('t-mem');
     const btnPause = document.getElementById('btn-pause');
     const scrubRange = document.getElementById('scrub-range');
     const scrubLabel = document.getElementById('scrub-label');
@@ -453,6 +474,7 @@
     let studioPaused = false;
     const snapRing = []; // Bounded 30 deterministic AGST v1 snapshots (every 10 ticks)
     const replayLog = []; // Bounded 300 compact inputs for 1-tap ?replay= export
+    const stepUsHistory = [];
 
     btnPause.addEventListener('click', () => {
       studioPaused = !studioPaused;
@@ -517,12 +539,16 @@
           }
           const ovr = pendingAgov;
           pendingAgov = null;
+          const tStep0 = performance.now();
           const res = await host.stepAndRender(aginObj, 16667, ovr);
+          const stepUs = Math.max(1, Math.round((performance.now() - tStep0) * 1000));
           if (res) {
             host.render(res);
             if (!audio.muted) audio.dispatchAgdl(res);
             const g = res.mutatorGen || 0;
             mGen.textContent = String(g);
+            stepUsHistory.push(stepUs);
+            if (stepUsHistory.length > 90) stepUsHistory.shift();
             if ((tickNum % 6) === 0) {
               const tel = host.readTelemetry();
               if (tel && tel.length >= 4) {
@@ -531,6 +557,11 @@
                 tComboEl.textContent = `combo: ${Math.round(tel[2] || 0)}`;
                 tWaveEl.textContent = `wave: ${Math.max(1, Math.round(tel[3] || 1))}`;
               }
+              tStepEl.textContent = `step: ${stepUs} us`;
+              if (host.ex && host.ex.memory) {
+                tMemEl.textContent = `heap: ${Math.round(host.ex.memory.buffer.byteLength / 1024)} KiB`;
+              }
+              drawSpark();
             }
             if ((tickNum % 10) === 0 && typeof host.snapshot === 'function') {
               const snap = host.snapshot();
