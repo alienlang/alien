@@ -789,6 +789,11 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         return;
       }
 
+      if (!(msg.wasmModule instanceof WebAssembly.Module)) {
+        this._rejectSwap(swapId, "WASM_MODULE", "swap requires pre-compiled WebAssembly.Module (sync compile on audio thread forbidden)");
+        return;
+      }
+
       let res;
       try {
         res = this._instantiateSlot(msg, this._sampleRate, this._viewFrames || 128);
@@ -849,34 +854,47 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         swapId,
         latencyFrames: sb.latencyFrames,
         rackLatency: ADSP_RACK_LATENCY,
+        memoryBuffer: sb.variant === "shared" ? sb.memBuf : null,
       });
     }
 
     _replicateEventsToSlotB(snap) {
       const sb = this._slotB;
-      if (!sb || sb.variant !== "unshared") return;
+      if (!sb) return;
+      const mA = this._manifest;
       const mB = sb.manifest;
       const pMap = this._paramMapAtoB;
       const mapped = [];
-      for (let i = 0; i < snap.length; i++) {
-        const e = snap[i];
-        if (e.kind === EV_PARAM) {
-          if (!pMap || e.target < 0 || e.target >= pMap.length) continue;
-          const bId = pMap[e.target];
-          if (bId < 0) continue;
-          mapped.push({
-            kind: e.kind,
-            flags: e.flags,
-            target: bId,
-            offset: e.offset,
-            group: e.group,
-            value: e.value,
-          });
+      let si = 0;
+      while (si < snap.length) {
+        const sz = classifyEventUnit(mA, snap, si, true);
+        if (sz <= 0) break;
+        const head = snap[si];
+        if (head.kind === EV_PARAM_GROUP) {
+          const members = [];
+          for (let j = 1; j < sz; j++) {
+            const m = snap[si + j];
+            if (pMap && m.target >= 0 && m.target < pMap.length && pMap[m.target] >= 0) {
+              members.push({ kind: EV_PARAM, flags: EV_FLAG_MEMBER, target: pMap[m.target], offset: m.offset, group: 0, value: m.value });
+            }
+          }
+          if (members.length === 1) {
+            mapped.push({ kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: members[0].target, offset: members[0].offset, group: 0, value: members[0].value });
+          } else if (members.length > 1) {
+            mapped.push({ kind: EV_PARAM_GROUP, flags: EV_FLAG_HEAD, target: head.target, offset: head.offset, group: members.length, value: head.value });
+            for (const mm of members) mapped.push(mm);
+          }
+        } else if (head.kind === EV_PARAM) {
+          if (pMap && head.target >= 0 && head.target < pMap.length && pMap[head.target] >= 0) {
+            mapped.push({ kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: pMap[head.target], offset: head.offset, group: 0, value: head.value });
+          }
         } else {
-          mapped.push(e);
+          for (let j = 0; j < sz; j++) mapped.push(snap[si + j]);
         }
+        si += sz;
       }
       if (mapped.length === 0) return;
+      if (sb.variant !== "unshared") return;
       if (validateEventBatch(mB, mapped, true) !== ADSP_OK) return;
       const pos = sb.ex.position() >>> 0;
       let lead = sb.lead;

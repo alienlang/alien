@@ -329,7 +329,7 @@ static bool adsp_clap_activate(const clap_plugin_t *plugin, double sample_rate,
   (void)max_frames_count;
   if (!plugin || !plugin->plugin_data) return false;
   struct adsp_clap_adapter *ad = (struct adsp_clap_adapter *)plugin->plugin_data;
-  if (sample_rate <= 0.0 || sample_rate > 384000.0) return false;
+  if (!(sample_rate > 0.0 && sample_rate <= 384000.0)) return false;
   uint32_t sr = (uint32_t)(sample_rate + 0.5);
 
   /* Cleanly retire any previous active context before allocating a fresh one. */
@@ -432,8 +432,17 @@ static void adsp_clap_reset(const clap_plugin_t *plugin) {
   int gap = 0;
   if (adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED) return;
   (void)ad->vt.init(ctx->slab, ctx->sample_rate);
-  ctx->active_voice_mask = 0ull;
-  ctx->pending_note_off_mask = 0ull;
+  __atomic_store_n(&ctx->active_voice_mask, 0ull, __ATOMIC_RELAXED);
+  __atomic_store_n(&ctx->pending_note_off_mask, 0ull, __ATOMIC_RELAXED);
+  (void)atomic_exchange_explicit(&ad->param_dirty_mask, 0ull, memory_order_acquire);
+  if (ad->desc->note_map) {
+    const struct adsp_note_map *nm = ad->desc->note_map;
+    uint32_t vc = nm->voice_count;
+    if (vc > ADSP_MAX_VOICES) vc = ADSP_MAX_VOICES;
+    for (uint32_t v = 0u; v < vc; ++v) {
+      (void)ad->vt.param_set(ctx->slab, nm->base_param_id + v * nm->param_stride + nm->gate_off, 0.0);
+    }
+  }
   uint32_t np = ad->desc->param_count;
   if (np > ADSP_MAX_PARAMS) np = ADSP_MAX_PARAMS;
   for (uint32_t s = 0u; s < np; ++s) {
@@ -890,14 +899,14 @@ uint64_t adsp_clap_get_pending_note_off_mask(const clap_plugin_t *plugin) {
   if (!plugin || !plugin->plugin_data) return 0ull;
   struct adsp_clap_adapter *ad = (struct adsp_clap_adapter *)plugin->plugin_data;
   struct adsp_active_ctx *ctx = atomic_load_explicit(&ad->active_ctx, memory_order_acquire);
-  return ctx ? ctx->pending_note_off_mask : 0ull;
+  return ctx ? __atomic_load_n(&ctx->pending_note_off_mask, __ATOMIC_RELAXED) : 0ull;
 }
 
 uint64_t adsp_clap_get_active_voice_mask(const clap_plugin_t *plugin) {
   if (!plugin || !plugin->plugin_data) return 0ull;
   struct adsp_clap_adapter *ad = (struct adsp_clap_adapter *)plugin->plugin_data;
   struct adsp_active_ctx *ctx = atomic_load_explicit(&ad->active_ctx, memory_order_acquire);
-  return ctx ? ctx->active_voice_mask : 0ull;
+  return ctx ? __atomic_load_n(&ctx->active_voice_mask, __ATOMIC_RELAXED) : 0ull;
 }
 
 void adsp_clap_set_load_hook(const clap_plugin_t *plugin, adsp_clap_load_hook_fn hook, void *user) {
