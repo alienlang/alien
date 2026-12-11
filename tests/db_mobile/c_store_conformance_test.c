@@ -753,6 +753,9 @@ typedef struct MockSlot {
     uint64_t budget;
 } MockSlot;
 
+static AdmDbHandle *g_cancel_on_manifest_pub_db = NULL;
+static uint64_t g_mock_ckpt_mgen = 3u;
+
 static int64_t mock_serve_loop(void *ctx) {
     uint8_t cmd[24];
     MockSlot slots[16];
@@ -847,9 +850,36 @@ static int64_t mock_serve_loop(void *ctx) {
                 mb_bytes(&body, m1, ADM_ADMN_SLOT_BYTES); mb_str(&body, "log-2.adml"); mb_bytes(&body, l2, sizeof(l2));
                 mb_list(&body, 0u); mb_int(&body, 0);
                 free(m1);
-            } else if (req_op == 68u) {
-                /* OP-MANIFEST-PUBLISHED */
+            } else if (req_op == 67u) {
+                /* OP-WRITTEN */
                 mb_bool(&body, true);
+            } else if (req_op == 68u) {
+                /* OP-MANIFEST-PUBLISHED: optionally trigger concurrent cancel during post-manifest tail! */
+                if (g_cancel_on_manifest_pub_db != NULL) {
+                    AdmDbHandle *cdb = g_cancel_on_manifest_pub_db;
+                    g_cancel_on_manifest_pub_db = NULL;
+                    adm_db_request_ckpt_cancel(cdb);
+                }
+                mb_list(&body, 1u);
+                mb_list(&body, 0u);
+            } else if (req_op == 70u) {
+                /* OP-MAINTAIN action 1 (ckpt-start): return valid 7-element response */
+                uint8_t *mslot = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+                uint64_t mg = g_mock_ckpt_mgen++;
+                make_valid_slot(mslot, mg, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, UINT64_C(6) * 1024u * 1024u);
+                uint8_t sbuf[128];
+                memset(sbuf, 0x33, sizeof(sbuf));
+                char sname[32];
+                snprintf(sname, sizeof(sname), "seg-%llu-0.adms", (unsigned long long)mg);
+                mb_list(&body, 7u);
+                mb_str(&body, sname);
+                mb_bytes(&body, sbuf, sizeof(sbuf));
+                mb_int(&body, (int64_t)(mg & 1u));
+                mb_int(&body, (int64_t)mg);
+                mb_bytes(&body, mslot, ADM_ADMN_SLOT_BYTES);
+                mb_str(&body, "");
+                mb_bytes(&body, sbuf, 0u);
+                free(mslot);
             } else {
                 /* Echo request tag byte into a 48-byte payload so multi-thread test verifies exact reply routing! */
                 uint8_t payload[48];
@@ -1036,6 +1066,20 @@ static void test_admission_trap_and_bridge(const char *base) {
     size_t got = 0u;
     CHECK(adm_db_read_response(db1, resp_big, 256u, &got) == ADM_OK && got == need && resp_big[21] == 0x5Au,
           "adm_db_read_response drains pending response without wedging slot (H1)");
+
+    /* R319 regression: cancel arriving during post-manifest OP-MANIFEST-PUBLISHED MUST NOT poison next checkpoint! */
+    g_cancel_on_manifest_pub_db = db1;
+    CHECK(adm_db_maintain_checkpoint(db1, resp_big, 131072u, &rlen) == ADM_OK,
+          "R319: checkpoint #1 completes ADM_OK even when cancel fires during OP-MANIFEST-PUBLISHED");
+    CHECK(g_cancel_on_manifest_pub_db == NULL,
+          "R319: OP-MANIFEST-PUBLISHED hook actually invoked adm_db_request_ckpt_cancel");
+    CHECK(adm_db_maintain_checkpoint(db1, resp_big, 131072u, &rlen) == ADM_OK,
+          "R319: checkpoint #2 succeeds ADM_OK (post-manifest cancel did not leak into next checkpoint)");
+    adm_db_request_ckpt_cancel(db1);
+    CHECK(adm_db_maintain_checkpoint(db1, resp_big, 131072u, &rlen) == ADM_ERR_BUSY,
+          "R319: idle pre-cancel still causes next checkpoint to return ADM_ERR_BUSY");
+    CHECK(adm_db_maintain_checkpoint(db1, resp_big, 131072u, &rlen) == ADM_OK,
+          "R319: checkpoint after consumed pre-cancel succeeds ADM_OK");
 
     /* Opus C1 / Sol H7: 4 concurrent threads hammering shell_call_cmd simultaneously (sanitized!). */
     AdmDbHandle *mt_dbs[4] = {db1, NULL, NULL, NULL};
