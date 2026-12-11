@@ -1950,7 +1950,7 @@
                (decode-jpeg-prog-region data rx ry rw rh lim)
                (decode-jpeg-region data rx ry rw rh lim)))))
          ((webp-sig? data) (decode-webp-region data n rx ry rw rh lim))
-         (t (res/Err "tile: region decode supports PNG, JPEG (SOF0/SOF1/SOF2), and WebP (VP8/VP8L)"))))))
+         (t (res/Err "tile: unsupported image format for region decode (supports PNG, JPEG, and WebP)"))))))
 
   ;; Decodes an aspect-preserving, no-upscale thumbnail returning ThumbResult (Frame + orientation + orient-applied).
   (def media-decode-thumbnail-meta ((data str) (max-w i64) (max-h i64) (auto-orient bool)
