@@ -2734,7 +2734,7 @@
        (put next 'f64-zeros (put (if (null old) (map) old) name t))))
     (t next)))
 
-;; Indexes static data kinds for cloning and retains boxed literal payloads and exact `+0.0` labels.
+;; Indexes static data kinds for cloning, boxed literal payloads, `+0.0` labels, and symbol escapes (`'data-esc`).
 (def xa-air-opt-h-inline-build-data-kinds (data-list acc)
   (if (null data-list)
     acc
@@ -2742,9 +2742,10 @@
            (name (str (nth 0 d)))
            (kind (str (nth 1 d)))
            (payload (nth 2 d))
-           (next (put acc name kind)))
+           (acc0 (if (null (get acc 'data-esc)) (put acc 'data-esc (xa-air-ipa2-scan-data data-list (map))) acc))
+           (next (put acc0 name kind)))
       (xa-air-opt-h-inline-build-data-kinds (cdr data-list)
-        (xa-air-opt-h-dk-extra next acc name kind payload)))))
+        (xa-air-opt-h-dk-extra next acc0 name kind payload)))))
 
 ;; Stamps `(attr f64-zero t)` onto `(h.const (data lbl))` instructions whose label is in `f0m`.
 (def- xa-air-opt-h-stamp-f0-insts ((insts vec) (i i64) (n i64) f0m acc chg)
