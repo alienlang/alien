@@ -1336,6 +1336,7 @@
     (xa-rt-data-q "rt_proc_lock" 0)
     (xa-rt-data-q "rt_proc_generation" 0)
     (xa-rt-data-q "rt_rl_stdin_poison" 0)
+    (xa-rt-data-q "rt_media_hw_flags" 0)
     (xa-rt-data-q "rt_opt_sbworker" 0)
     (xa-rt-data-q "m4b_opt_call_cstr" 0)
     (xa-rt-data-q "m4b_opt_out_cstr" 0)

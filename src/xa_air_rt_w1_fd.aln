@@ -7,13 +7,12 @@
 ;;;   (xa-air-rt-w1f-routines) -> list of Alien-S v2 (routine ...) forms
 
 ;; Returns static data forms: fd/adler error messages, 4 KiB CRC32C table, 1 KiB wasm32 IEEE CRC-32 table,
-;; 8 KiB native slicing-by-8 IEEE CRC-32 table, and the lazy media HW capability flag word.
+;; and 8 KiB native slicing-by-8 IEEE CRC-32 table.
 (def xa-air-rt-w1f-data ()
   (list
     '(data "rt_d_w1f_bad_u8v" "string" "fd-*: expected u8-vec")
     '(data "rt_d_w1f_bad_adler_state" "string" "adler32-*: non-canonical state (expected a, b in 0..65520)")
     '(data "rt_d_w1f_bad_adler_len" "string" "adler32-combine: len2 must be non-negative")
-    '(data "rt_d_w1f_media_hw_flags" "raw" (0 0 0 0 0 0 0 0))
     (list 'data "rt_d_w1f_crc32c_tab" "raw" (xa-air-rt-w1f-crc-table-bytes))
     (list 'data "rt_d_w1f_crc32_ieee_t0" "raw" (xa-air-rt-w1f-crc-ieee-t0-bytes))
     (list 'data "rt_d_w1f_crc32_ieee_s8" "raw" (xa-air-rt-w1f-crc-ieee-s8-bytes))))
@@ -477,9 +476,9 @@
      (attrs noguard noinline x64-hw-leaf a64-media-hw)
      (ret 1)))
 
-;; Hardware IEEE CRC-32 leaf stub (len >= 64, len % 16 == 0): PCLMULQDQ on x86-64 SysV, PMULL on AArch64.
+;; Hardware IEEE CRC-32 leaf stub (len >= 16): PCLMULQDQ / VPCLMULQDQ on x86-64 SysV, PMULL on AArch64.
 (def xa-air-rt-w1f-crc32-ieee-hw-routine ()
-  '(routine "rt_crc32_ieee_hw" ((seed i64) (base i64) (len i64)) -> (i64)
+  '(routine "rt_crc32_ieee_hw" ((seed i64) (base i64) (len i64) (mode i64)) -> (i64)
      (attrs noguard noinline x64-hw-leaf a64-media-hw)
      (ret 0)))
 
@@ -490,7 +489,8 @@
      (ret 0)))
 
 ;; Lazy cached media hardware feature flags: on native targets bit 0 = probed, bit 1 = PCLMULQDQ/PMULL CRC-32,
-;; bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4 (honors ALIEN_NO_HW_MEDIA=1). On wasm32 returns
+;; bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4/CRC-32 tail, bit 4 = VPCLMULQDQ+AVX2 CRC-32
+;; (honors ALIEN_NO_HW_MEDIA=1/2/3; uses acquire/release for thread-safe --lib init). On wasm32 returns
 ;; rt_media_hw_probe(0): 1 when SIMD128 R4 leaves are enabled (default), 0 under --wasm-no-simd.
 (def xa-air-rt-w1f-media-hw-flags-routine ()
   '(routine "rt_w1f_media_hw_flags" () -> (i64)
@@ -498,13 +498,19 @@
      (impl
        (wasm32 (ret (call "rt_media_hw_probe" 0)))
        (windows (ret 1))
-       (apple (ret (if (== (arch-id) 1) 7 1)))
+       (apple
+         (let* ((p ptr (i64->ptr (sym-addr "rt_media_hw_flags")))
+                (f i64 (load-acq i64 p 0)))
+           (if (!= f 0) (ret f))
+           (let ((v i64 (if (== (arch-id) 1) 7 1)))
+             (store-rel i64 p 0 v)
+             (ret v))))
        (portable
-         (let* ((p ptr (i64->ptr (val->i64 (data "rt_d_w1f_media_hw_flags"))))
-                (f i64 (load i64 p 0)))
+         (let* ((p ptr (i64->ptr (sym-addr "rt_media_hw_flags")))
+                (f i64 (load-acq i64 p 0)))
            (if (!= f 0) (ret f))
            (let ((v i64 (call "rt_media_hw_probe" (load i64 (i64->ptr (sym-addr "rt_cli_envp")) 0))))
-             (store i64 p 0 v)
+             (store-rel i64 p 0 v)
              (ret v)))))))
 
 ;; Portable IEEE 802.3 CRC-32 over raw bytes: compact 1 KiB T0 table on wasm32 (4-byte unrolled Sarwate loop),
@@ -557,8 +563,26 @@
                (set! p (+ p 1))))
            (ret (xor (and crc 4294967295) 4294967295)))))))
 
-;; IEEE CRC-32 dispatcher over raw bytes: hardware PCLMULQDQ / PMULL leaf for >= 64 B spans (processing a
-;; multiple of 16 bytes) plus portable tail, or portable slicing-by-8 / wasm32 table directly.
+;; Cold slow-path dispatcher for IEEE CRC-32: initializes shared `rt_media_hw_flags` on first call,
+;; handles AArch64 PMULL / PCLMULQDQ-without-SSSE3 (`n16` + SW remainder), or falls back to SW.
+(def xa-air-rt-w1f-crc32-ieee-raw-slow-routine ()
+  '(routine "rt_crc32_ieee_raw_slow" ((seed i64) (base i64) (len i64) (f i64)) -> (i64)
+     (attrs noguard noinline)
+     (if (== f 0)
+       (set! f (call "rt_w1f_media_hw_flags")))
+     (if (== (and f 10) 10)
+       (tailcall "rt_crc32_ieee_hw" (and seed 4294967295) base len f))
+     (if (!= (and f 2) 0)
+       (let* ((n16 i64 (and len -16))
+              (crc i64 (call "rt_crc32_ieee_hw" (and seed 4294967295) base n16 f))
+              (rem i64 (- len n16)))
+         (if (== rem 0) (ret crc))
+         (tailcall "rt_crc32_ieee_sw" crc (+ base n16) rem)))
+     (tailcall "rt_crc32_ieee_sw" seed base len)))
+
+;; IEEE CRC-32 dispatcher over raw bytes: hardware PCLMULQDQ/VPCLMULQDQ or PMULL leaf for >= 16 B spans.
+;; Pure tailcall-only hot path reads shared `rt_media_hw_flags` directly with zero frame or spills when
+;; PCLMULQDQ+SSSE3 are cached; cold init, AArch64 PMULL, and SW fallback tailcall `rt_crc32_ieee_raw_slow`.
 (def xa-air-rt-w1f-crc32-ieee-raw-routine ()
   '(routine "rt_crc32_ieee_raw" ((seed i64) (base i64) (len i64)) -> (i64)
      (attrs noguard)
@@ -566,16 +590,19 @@
        (wasm32 (tailcall "rt_crc32_ieee_sw" seed base len))
        (windows (tailcall "rt_crc32_ieee_sw" seed base len))
        (portable
-         (if (< len 64)
+         (if (< len 16)
            (tailcall "rt_crc32_ieee_sw" seed base len))
-         (let ((f i64 (call "rt_w1f_media_hw_flags")))
-           (if (!= (and f 2) 0)
-             (let* ((n16 i64 (and len -16))
-                    (crc i64 (call "rt_crc32_ieee_hw" (and seed 4294967295) base n16))
-                    (rem i64 (- len n16)))
-               (if (== rem 0) (ret crc))
-               (tailcall "rt_crc32_ieee_sw" crc (+ base n16) rem)))
-           (tailcall "rt_crc32_ieee_sw" seed base len))))))
+         (let ((f i64 (load-acq i64 (i64->ptr (sym-addr "rt_media_hw_flags")) 0)))
+           (if (== (and f 10) 10)
+             (tailcall "rt_crc32_ieee_hw" (and seed 4294967295) base len f))
+           (tailcall "rt_crc32_ieee_raw_slow" seed base len f))))))
+
+;; Cold sandbox-budget helper for IEEE CRC-32 builtins (keeps the normal hot path frameless / zero-spill).
+(def xa-air-rt-w1f-crc32-ieee-sb-routine ()
+  '(routine "rt_w1f_crc32_ieee_sb" ((seed i64) (base i64) (blen i64)) -> (val)
+     (attrs noguard noinline)
+     (call-void "rt_w1d_sb_charge" (+ 1 (shr blen 6)))
+     (ret (fix-word (shl (call "rt_crc32_ieee_raw" seed base blen) 3)))))
 
 ;; Pure IEEE 802.3 CRC-32 builtin for u8-vec: (crc32-ieee-u8-vec seed buf off len) -> i64.
 (def xa-air-rt-w1f-crc32-ieee-u8-vec-routine ()
@@ -587,22 +614,20 @@
        (let ((vp ptr (i64->ptr (- bw 5))))
          (if (!= (and (load i64 vp 0) 248) 248)
            (progn (call-void "rt_fatal_str" (data "rt_d_w1f_bad_u8v")) (ret (nil))))
-         (if (or (!= (and (val->i64 seed_v) 7) 0) (!= (and (val->i64 off_v) 7) 0)
-                 (!= (and (val->i64 len_v) 7) 0))
+         (if (!= (and (or (or (val->i64 seed_v) (val->i64 off_v)) (val->i64 len_v)) 7) 0)
            (progn (call-void "rt_err_not_num") (ret (nil))))
          (let* ((vlen i64 (load i64 vp 8))
                 (seed i64 (sar (val->i64 seed_v) 3))
                 (off i64 (sar (val->i64 off_v) 3))
                 (blen i64 (sar (val->i64 len_v) 3)))
-           (if (or (< off 0) (< blen 0) (u> (+ off blen) vlen))
+           (if (or (< (or off blen) 0) (u> (+ off blen) vlen))
              (progn (call-void "rt_prim_oob") (ret (nil))))
            (if (== blen 0)
              (ret (fix-word (shl (and seed 4294967295) 3))))
-           (if (== (tc-load sandbox) 2)
-             (call-void "rt_w1d_sb_charge" (+ 1 (shr blen 6))))
-           (let* ((base i64 (+ (- (val->i64 buf_v) 5) 16 off))
-                  (crc i64 (call "rt_crc32_ieee_raw" seed base blen)))
-             (ret (fix-word (shl crc 3)))))))))
+           (let ((base i64 (+ (- bw 5) 16 off)))
+             (if (== (tc-load sandbox) 2)
+               (tailcall "rt_w1f_crc32_ieee_sb" seed base blen))
+             (ret (fix-word (shl (call "rt_crc32_ieee_raw" seed base blen) 3)))))))))
 
 ;; Pure IEEE 802.3 CRC-32 builtin for str: (crc32-ieee-str seed s off len) -> i64.
 (def xa-air-rt-w1f-crc32-ieee-str-routine ()
@@ -611,23 +636,21 @@
      (let ((sw i64 (val->i64 s_v)))
        (if (!= (and sw 7) 2)
          (progn (call-void "rt_err_not_str") (ret (nil))))
-       (if (or (!= (and (val->i64 seed_v) 7) 0) (!= (and (val->i64 off_v) 7) 0)
-               (!= (and (val->i64 len_v) 7) 0))
+       (if (!= (and (or (or (val->i64 seed_v) (val->i64 off_v)) (val->i64 len_v)) 7) 0)
          (progn (call-void "rt_err_not_num") (ret (nil))))
        (let* ((sp ptr (i64->ptr (- sw 2)))
               (slen i64 (load i64 sp 8))
               (seed i64 (sar (val->i64 seed_v) 3))
               (off i64 (sar (val->i64 off_v) 3))
               (blen i64 (sar (val->i64 len_v) 3)))
-         (if (or (< off 0) (< blen 0) (u> (+ off blen) slen))
+         (if (or (< (or off blen) 0) (u> (+ off blen) slen))
            (progn (call-void "rt_prim_oob") (ret (nil))))
          (if (== blen 0)
            (ret (fix-word (shl (and seed 4294967295) 3))))
-         (if (== (tc-load sandbox) 2)
-           (call-void "rt_w1d_sb_charge" (+ 1 (shr blen 6))))
-         (let* ((base i64 (+ (- (val->i64 s_v) 2) 16 off))
-                (crc i64 (call "rt_crc32_ieee_raw" seed base blen)))
-           (ret (fix-word (shl crc 3))))))))
+         (let ((base i64 (+ (- sw 2) 16 off)))
+           (if (== (tc-load sandbox) 2)
+             (tailcall "rt_w1f_crc32_ieee_sb" seed base blen))
+           (ret (fix-word (shl (call "rt_crc32_ieee_raw" seed base blen) 3))))))))
 
 ;; Portable RFC 1950 Adler-32 over raw bytes with NMAX=5552 deferred modulo and 16-byte unrolled inner loop.
 (def xa-air-rt-w1f-adler32-sw-routine ()
@@ -1815,7 +1838,9 @@
           (xa-air-rt-w1f-adler32-hw-routine)
           (xa-air-rt-w1f-media-hw-flags-routine)
           (xa-air-rt-w1f-crc32-ieee-sw-routine)
+          (xa-air-rt-w1f-crc32-ieee-raw-slow-routine)
           (xa-air-rt-w1f-crc32-ieee-raw-routine)
+          (xa-air-rt-w1f-crc32-ieee-sb-routine)
           (xa-air-rt-w1f-crc32-ieee-u8-vec-routine)
           (xa-air-rt-w1f-crc32-ieee-str-routine)
           (xa-air-rt-w1f-adler32-sw-routine)
