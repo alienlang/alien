@@ -362,8 +362,10 @@
            (xa-air-opt-loop-hoisted-len-p (nth 1 n) nop nargs lp fx)
            (not (null (xa-air-opt-loop-stable-len-hp nop nargs lp fx (xa-air-opt-loop-identity-am lp fx)))))
        t)
-      (t (and (fx= d 0) (equal nop "l.shl") (fx= (xa-list-len nargs) 2) (xa-air-opt-licm-var-p (nth 0 nargs))
-              (equal (xa-air-opt-loop-imm (nth 1 nargs)) 3) (xa-air-opt-loop-len-opnd-p (nth 0 nargs) lp fx 1))))))
+      (t (and (fx= d 0) (fx= (xa-list-len nargs) 2) (xa-air-opt-licm-var-p (nth 0 nargs))
+              (or (and (equal nop "l.shl") (equal (xa-air-opt-loop-imm (nth 1 nargs)) 3))
+                  (and (equal nop "l.sub") (let ((k (xa-air-opt-loop-imm (nth 1 nargs)))) (and (numberp k) (fx>= k 1) (fx<= k 15)))))
+              (xa-air-opt-loop-len-opnd-p (nth 0 nargs) lp fx 1))))))
 
 ;; Materializes operand `a` at the loop entry: (operand . state), or nil when `a` varies in the loop.
 (def xa-air-opt-loop-mat (a lp fx am ms (d i64))
@@ -1156,20 +1158,17 @@
   (let* ((term (xa-air-blk-term (vec-ref (vec-ref fx 0) b)))
          (args (if (null term) nil (xa-air-term-args term)))
          (c (if (and (not (null term)) (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br")
-                     (fx= (xa-list-len args) 3) (xa-air-opt-licm-var-p (nth 0 args)))
-              (nth 0 args)
-              nil))
-         (ca (if (and (not (null c)) (equal (xa-air-opt-loop-dblk (nth 1 c) fx) b)
-                      (equal (xa-air-opt-loop-def-op c fx) "l.ult"))
-               (xa-air-opt-loop-def-args c fx)
-               nil))
+                     (fx= (xa-list-len args) 3) (xa-air-opt-licm-var-p (nth 0 args))) (nth 0 args) nil))
+         (cop (if (and (not (null c)) (equal (xa-air-opt-loop-dblk (nth 1 c) fx) b)) (xa-air-opt-loop-def-op c fx) ""))
+         (ca (if (or (equal cop "l.ult") (equal cop "l.ule")) (xa-air-opt-loop-def-args c fx) nil))
          (n (if (pairp ca) (nth 1 ca) nil))
-         (sp (if (pairp ca) (xa-air-opt-loop-idx (nth 0 ca) lp iv fx) nil)))
-    (if (and (not (null sp)) (xa-air-opt-licm-var-p n) (xa-air-opt-loop-len-opnd-p n lp fx 0)
+         (k0 (if (and (equal cop "l.ule") (pairp ca)) (xa-air-opt-loop-imm (nth 0 ca)) nil))
+         (sp (cond ((not (pairp ca)) nil) ((equal cop "l.ult") (xa-air-opt-loop-idx (nth 0 ca) lp iv fx))
+                   ((and (numberp k0) (fx>= k0 1) (fx<= k0 15)) (list (list 0 nil nil (fx- k0 1)) 'u nil)) (t nil))))
+    (if (and (not (null sp)) (xa-air-opt-licm-var-p n) (xa-air-opt-loop-len-opnd-p n lp fx (if (equal cop "l.ule") 1 0))
              (or (not (fx= (nth 0 (car sp)) 0)) (pairp (nth 2 (car sp))) (fx>= (nth 3 (car sp)) 0))
              (xa-air-opt-loop-inv-p n lp fx))
-      (list b (nth 1 c) n sp)
-      nil)))
+      (list b (nth 1 c) n sp) nil)))
 
 ;; Bounds checks of the non-cold body blocks `bids` past the guard (dominated by its continuing arm, so the IV stays
 ;; below its limit there), at most 64. Cold negative-index wraparound blocks (e.g. `i + len <u len`) are skipped so
@@ -1333,12 +1332,13 @@
          (c (vec-ref iv 5))
          (b0 (xa-air-opt-loop-b0 iv dk (xa-air-opt-loop-ms (vec-ref dk 3)) fx))
          (ml (xa-air-opt-loop-mat (vec-ref iv 4) lp fx am (cdr b0) 0))
+         (mt (if (fx>= (xa-list-len cks) 4) 3 8))
          (le (if (null ml) nil (xa-air-opt-loop-leff iv (car ml) (vec nil nil (cdr ml)) fx nil))))
-    (if (or (null le) (xa-air-opt-loop-short-trip-p (car le) iv fx c))
+    (if (or (null le) (xa-air-opt-loop-short-trip-p (car le) iv fx c mt))
       nil
       (let* ((lim (car le))
              (tc (xa-air-opt-loop-semit (cdr le) "lv_tc" "i64" "l.sub" (list lim (car b0)) fx))
-             (sm (xa-air-opt-loop-semit (cdr tc) "lv_sm" "b1" "l.lt" (list (car tc) (list 'imm-i (fx* 8 c))) fx))
+             (sm (xa-air-opt-loop-semit (cdr tc) "lv_sm" "b1" "l.lt" (list (car tc) (list 'imm-i (fx* mt c))) fx))
              (k (xa-list-len (vec-ref (vec-ref (cdr sm) 2) 0)))
              (lc (xa-air-opt-loop-semit
                    (xa-air-opt-loop-good "l.lt" (car b0) lim (cdr (xa-air-opt-loop-leff iv (car ml) (cdr sm) fx t)) fx) "lv_lc"

@@ -396,10 +396,9 @@ func xaAirOptBwCount(_ n: Any?, _ b: Int64, _ cx: Any?) -> Any? {
 /// `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r/'rs for the raw length of a vector/string, 't/'ts for
 /// that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
 func xaAirOptBwBound(_ n: Any?, _ b: Int64, _ cx: Any?) -> Any? {
+    let op = xaAirOptLoopDefOp(n, cx)
     let `as` = xaAirOptLoopDefArgs(n, cx)
-    if (xaAirOptLoopDefOp(n, cx) == "l.shl" &&
-        xaListLen(`as`) == 2 &&
-        xaAirOptLoopImm(nth(1, `as`)) == 3) {
+    if (op == "l.shl" && xaListLen(`as`) == 2 && xaAirOptLoopImm(nth(1, `as`)) == 3) {
         let v = xaAirOptBwCount(nth(0, `as`), b, cx)
         if v != nil {
             return (v, true)
@@ -410,6 +409,14 @@ func xaAirOptBwBound(_ n: Any?, _ b: Int64, _ cx: Any?) -> Any? {
             } else {
                 return (sv, "ts")
             }
+        }
+    } else if (op == "l.sub" && xaListLen(`as`) == 2 && xaAirOptLicmVarP(nth(0, `as`)) != nil) {
+        let k = xaAirOptLoopImm(nth(1, `as`))
+        let v = xaAirOptBwCount(nth(0, `as`), b, cx)
+        if (numberp(k) && k >= 1 && k <= 15 && v != nil && xaAirOptBwUleDomP(v, k, b, cx, 16) != nil) {
+            return (v, k)
+        } else {
+            return nil
         }
     } else {
         let v = xaAirOptBwCount(n, b, cx)
@@ -676,6 +683,7 @@ func xaAirOptBwRootAvailP(_ r: Any?, _ h: Int64, _ cx: Any?) -> Any? {
 /// has none), and so is its bound, or else its vector/string, proven there too, whose count the guard then reads.
 func xaAirOptBwEligP(_ s: Any?, _ h: Int64, _ cx: Any?) -> Any? {
     return (((nth(7, s)) == nil || xaAirOptBwRootAvailP(nth(7, s), h, cx) != nil) &&
+        (!(numberp(nth(5, s))) || xaAirOptBwUleDomP(nth(4, s), nth(5, s), h, cx, 16) != nil) &&
         (xaAirOptBwAvailP(nth(9, s), h, cx) != nil ||
             (xaAirOptBwAvailP(nth(4, s), h, cx) != nil &&
                 ((nth(5, s) == "rs" || nth(5, s) == "ts") ? xaAirOptBwStrP(nth(4, s), cx) : xaAirOptBwVecP(nth(4, s), h, cx)) != nil)))
@@ -1766,10 +1774,18 @@ func xaAirOptBwGBound(_ s: Any?, _ h: Int64, _ cx: Any?, _ gname: Any?, _ acc: A
             nil,
             nil
         )
-        if (lk == true || lk == "ts") {
-            return ((xaAirMkInst([[gname + "s", "i64"]], "l.shl", [["var", gname], ["imm-i", 3]], nil, nil, nil), (ld, acc)), ["var", gname + "s"])
-        } else {
+        let op2 = ((lk == true || lk == "ts") ? "l.shl" : (numberp(lk) ? "l.sub" : nil))
+        if op2 == nil {
             return ((ld, acc), ["var", gname])
+        } else {
+            return ((xaAirMkInst(
+                [[gname + "s", "i64"]],
+                op2,
+                [["var", gname], ["imm-i", (numberp(lk) ? lk : 3)]],
+                nil,
+                nil,
+                nil
+            ), (ld, acc)), ["var", gname + "s"])
         }
     }
 }
