@@ -2221,6 +2221,14 @@
                     (xa-be-x64-ir-has-exact-op-p mp (list 141 8))
                     (xa-be-x64-ir-has-exact-op-p mp (list 6 "ge" 10))
                     (not (xa-be-x64-ir-has-op-p mp 10))))
+             (let ((p2-setcc-mp
+                     (xa-be-x64-liveness-opt
+                       (list (list 0 "xfn_setcc_mp2") (list 10 9 0) (list 5 "e" 10) (list 22 7 6)
+                             (list 140 "l" 8) (list 141 8) (list 10 8 0) (list 6 "e" 10) (list 1 0 8)
+                             (list 21) (list 0 10) (list 14 0 8 5) (list 21)))))
+               (and (xa-be-x64-ir-has-exact-op-p p2-setcc-mp (list 140 "l" 8))
+                    (xa-be-x64-ir-has-exact-op-p p2-setcc-mp (list 141 8))
+                    (xa-be-x64-ir-has-exact-op-p p2-setcc-mp (list 6 "ge" 10))))
              (xa-be-x64-ir-has-exact-op-p p2-sib-st (list 2 0 5 -16))
              (xa-be-x64-ir-has-exact-op-p p2-ovl-st (list 2 0 5 -16))
              (xa-be-x64-ir-has-exact-op-p p2-sib-esc (list 2 0 5 -16))
@@ -2383,6 +2391,8 @@
                                     (xa-be-x64-ir-has-op-p r3-bsw-ir 18)))))
           'r4e (if (xa-air-err-p r4e-res) (cdr r4e-res) r4e-ok)
           'r5 (if (xa-air-err-p r5-res) (cdr r5-res) r5-ok)
+          'adv adv-ok
+          'self-counted self-counted-ok
           'peep2 (if (xa-air-err-p p2-res) (cdr p2-res) peep2-ok)
           'r2 r2-st
           'cg3 cg3-st
