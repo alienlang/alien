@@ -5543,6 +5543,20 @@ fn xa_acr_links_nur_pool_core() -> Val {
                                             8,
                                             vec![sym("+"), sym("cnt"), 1]
                                         ],
+                                        vec![
+                                            sym("if"),
+                                            vec![sym("=="), sym("cnt"), vec![sym("if"), vec![sym("=="), sym("b"), 0], 1, 0]],
+                                            vec![
+                                                sym("xadd"),
+                                                sym("i64"),
+                                                vec![
+                                                    sym("i64->ptr"),
+                                                    vec![sym("+"), vec![sym("sym-addr"), "acr_nur_bkt_act"], vec![sym("shl"), sym("b"), 3]]
+                                                ],
+                                                0,
+                                                1
+                                            ]
+                                        ],
                                         vec![sym("ret")]
                                     ]
                                 ]
@@ -6502,11 +6516,29 @@ fn xa_acr_links_slab_hyst() -> Val {
                             vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_cap_trim_ns"]],
                             0
                         ]
-                    ]
+                    ],
+                    vec![sym("ms"), sym("i64"), vec![sym("call"), "rt_acr_mag_slot", 127520]]
                 ],
                 vec![
                     sym("if"),
                     vec![sym("or"), vec![sym("=="), sym("ts"), 0], vec![sym("<="), sym("pcap"), 16]],
+                    vec![sym("ret"), 0]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("and"),
+                        vec![
+                            sym("<="),
+                            vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_cap_cnt"]], 0],
+                            4
+                        ],
+                        vec![
+                            sym("or"),
+                            vec![sym("=="), sym("ms"), 0],
+                            vec![sym("<="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ms")], 8], 4]
+                        ]
+                    ],
                     vec![sym("ret"), 0]
                 ],
                 vec![

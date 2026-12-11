@@ -5124,6 +5124,17 @@ private fun xaAcrLinksNurPoolCore(): Any? {
                                         ),
                                         listOf("store", "i64", listOf("i64->ptr", "mslot"), 0L, "p"),
                                         listOf("store", "i64", listOf("i64->ptr", "mslot"), 8L, listOf("+", "cnt", 1L)),
+                                        listOf(
+                                            "if",
+                                            listOf("==", "cnt", listOf("if", listOf("==", "b", 0L), 1L, 0L)),
+                                            listOf(
+                                                "xadd",
+                                                "i64",
+                                                listOf("i64->ptr", listOf("+", listOf("sym-addr", "acr_nur_bkt_act"), listOf("shl", "b", 3L))),
+                                                0L,
+                                                1L
+                                            )
+                                        ),
                                         listOf("ret")
                                     )
                                 )
@@ -5889,9 +5900,27 @@ private fun xaAcrLinksSlabHyst(): Any? {
                         "ts",
                         "i64",
                         listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cap_trim_ns")), 0L)
-                    )
+                    ),
+                    listOf("ms", "i64", listOf("call", "rt_acr_mag_slot", 127520L))
                 ),
                 listOf("if", listOf("or", listOf("==", "ts", 0L), listOf("<=", "pcap", 16L)), listOf("ret", 0L)),
+                listOf(
+                    "if",
+                    listOf(
+                        "and",
+                        listOf(
+                            "<=",
+                            listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_cap_cnt")), 0L),
+                            4L
+                        ),
+                        listOf(
+                            "or",
+                            listOf("==", "ms", 0L),
+                            listOf("<=", listOf("load", "i64", listOf("i64->ptr", "ms"), 8L), 4L)
+                        )
+                    ),
+                    listOf("ret", 0L)
+                ),
                 listOf(
                     "let",
                     listOf(
