@@ -654,13 +654,14 @@
             (t (CodecNeedMore (parser-with-close p b2 (cons chunk (http1codecparser-body-parts p))))))))))
 
   ;; Apply one complete chunk-size line with exact Section 6.4 3-step precedence.
-  (def- apply-chunk-size-line ((p Http1CodecParser) (line str) (chunk str)
-                               (next-pos i64) (n i64)) -> Http1CodecStep
+  ;; Returns (values tag p2 next-pos step) where tag 0 continues step-chunk-loop and tag 1 returns step.
+  (def- apply-chunk-size-line ((p Http1CodecParser) (line str)
+                               (next-pos i64)) -> (values i64 Http1CodecParser i64 (? Http1CodecStep))
     (let ((le (len line)) (dec (http1codecparser-chunk-dec p)) (hd (http1codecparser-head p)))
       (if (or (null dec) (null hd))
-        (CodecError "ERR_NET_PROTO" (abi/NetErrReset))
+        (values 1 p next-pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
         (match (scan-chunk-size-hex line 0 le 0 0)
-          ((res/Err _) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+          ((res/Err _) (values 1 p next-pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
           ((res/Ok sz-pos)
            (let* ((sz-sat (car sz-pos)) (ext-start (cdr sz-pos)) (ext-len (fx- le ext-start))
                   (ext-tot2 (fx+ (http1codecparser-ext-total p) ext-len))
@@ -669,29 +670,30 @@
                            (fx+ (http1codecparser-chunk-count p) 1))))
              (cond
                ((not (validate-chunk-ext-loop line ext-start le))
-                (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+                (values 1 p next-pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
                ((or (fx> (fx+ ext-start 2) (HTTP1-SIZE-LINE-MAX-BYTES))
                     (fx> ext-len (HTTP1-EXT-MAX-LINE-BYTES))
                     (fx> ext-tot2 (HTTP1-EXT-MAX-TOTAL-BYTES))
                     (fx> ext-len (http1codecparser-http-ext-rem p))
                     (fx> ccnt2 (HTTP1-MAX-CHUNKS))
                     (fx> rxf2 (HTTP1-RX-FRAMING-MAX-BYTES)))
-                (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+                (values 1 p next-pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
                ((and (http1codecparser-is-candidate p)
                      (fx> (fx+ (http1codecparser-body-bytes p) sz-sat) (HTTP1-CANDIDATE-DRAIN-LIMIT)))
-                (CodecHeadOnlyRedirect hd rxf2 (HTTP1-HEAD-ONLY-REDIRECT-CODE)))
+                (values 1 p next-pos (CodecHeadOnlyRedirect hd rxf2 (HTTP1-HEAD-ONLY-REDIRECT-CODE))))
                ((and (not (http1codecparser-is-candidate p))
                      (fx> (fx+ (http1codecparser-body-bytes p) sz-sat) (HTTP1-MAX-BODY-BYTES)))
-                (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+                (values 1 p next-pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
                ((and (not (http1codecparser-is-candidate p)) (not (http1codecparser-is-flow p))
                      (fx> (fx+ (http1codecparser-body-bytes p) sz-sat) (http1codecparser-max-resp-bytes p)))
-                (CodecError "ERR_QUOTA" (abi/NetErrReset)))
+                (values 1 p next-pos (CodecError "ERR_QUOTA" (abi/NetErrReset))))
                (t
                 (match (http/http-chunk-decoder-feed dec (cat line "\r\n"))
-                  ((res/Err _) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+                  ((res/Err _) (values 1 p next-pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
                   ((res/Ok step)
                    (match step
-                     ((http/ChunkDone _d _tr _c _tb _cc) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+                     ((http/ChunkDone _d _tr _c _tb _cc)
+                      (values 1 p next-pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
                      ((http/ChunkMore dec2 _d _c)
                       (let* ((hex-rem2 (fx- (http1codecparser-http-ext-rem p) ext-len))
                              (p2 (parser-with-chunk
@@ -699,37 +701,42 @@
                                    rxf2 (http1codecparser-body-bytes p) (http1codecparser-body-parts p)
                                    dec2 "" sz-sat (if (fx= sz-sat 0) 0 2) ext-tot2 hex-rem2 ccnt2
                                    (http1codecparser-trailer-bytes p) (http1codecparser-trailer-count p))))
-                        (step-chunk-loop p2 chunk next-pos n))))))))))))))
+                        (values 0 p2 next-pos nil))))))))))))))
 
   ;; Apply one complete chunked trailer line (8 KiB / 64 fields / 262,144 B RX framing; discarded).
-  (def- apply-chunk-trailer-line ((p Http1CodecParser) (line str) (chunk str)
-                                  (next-pos i64) (n i64)) -> Http1CodecStep
+  ;; Returns (values tag p2 next-pos step) so step-chunk-loop stays strictly self-tail-recursive.
+  (def- apply-chunk-trailer-line ((p Http1CodecParser) (line str)
+                                  (next-pos i64) (n i64)) -> (values i64 Http1CodecParser i64 (? Http1CodecStep))
     (let ((dec (http1codecparser-chunk-dec p)) (hd (http1codecparser-head p)) (lw (fx+ (len line) 2)))
       (if (or (null dec) (null hd))
-        (CodecError "ERR_NET_PROTO" (abi/NetErrReset))
+        (values 1 p next-pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
         (let ((rxf2 (fx+ (http1codecparser-rx-framing p) lw)))
           (cond
-            ((fx> rxf2 (HTTP1-RX-FRAMING-MAX-BYTES)) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+            ((fx> rxf2 (HTTP1-RX-FRAMING-MAX-BYTES))
+             (values 1 p next-pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
             ((fx= (len line) 0)
              (match (http/http-chunk-decoder-feed dec "\r\n")
-               ((res/Err _) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+               ((res/Err _) (values 1 p next-pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
                ((res/Ok step)
                 (match step
-                  ((http/ChunkMore _d2 _dt _c) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+                  ((http/ChunkMore _d2 _dt _c)
+                   (values 1 p next-pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
                   ((http/ChunkDone _dt _trs _c _tb _cc)
                    (let ((cand (http1codecparser-is-candidate p)) (bb (http1codecparser-body-bytes p)))
-                     (CodecComplete hd (if cand "" (join-body-parts (http1codecparser-body-parts p)))
-                                    rxf2 cand (if cand bb 0) (fx< next-pos n))))))))
+                     (values 1 p next-pos
+                             (CodecComplete hd (if cand "" (join-body-parts (http1codecparser-body-parts p)))
+                                            rxf2 cand (if cand bb 0) (fx< next-pos n)))))))))
             (t
              (let ((tb2 (fx+ (http1codecparser-trailer-bytes p) lw))
                    (tc2 (fx+ (http1codecparser-trailer-count p) 1)))
                (if (or (fx> tb2 (HTTP1-TRAILER-MAX-BYTES)) (fx> tc2 (HTTP1-TRAILER-MAX-FIELDS)))
-                 (CodecError "ERR_NET_PROTO" (abi/NetErrReset))
+                 (values 1 p next-pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
                  (match (http/http-chunk-decoder-feed dec (cat line "\r\n"))
-                   ((res/Err _) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+                   ((res/Err _) (values 1 p next-pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
                    ((res/Ok step)
                     (match step
-                      ((http/ChunkDone _dt _trs _c _tb _cc) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+                      ((http/ChunkDone _dt _trs _c _tb _cc)
+                       (values 1 p next-pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
                       ((http/ChunkMore dec2 _dt _c)
                        (let ((p2 (parser-with-chunk
                                    p (PHASE-CHUNK-TRAILERS) rxf2 (http1codecparser-body-bytes p)
@@ -737,20 +744,23 @@
                                    (http1codecparser-ext-total p)
                                    (fx- (http1codecparser-http-ext-rem p) lw)
                                    (http1codecparser-chunk-count p) tb2 tc2)))
-                         (step-chunk-loop p2 chunk next-pos n))))))))))))))
+                         (values 0 p2 next-pos nil))))))))))))))
 
   ;; Advance PHASE-CHUNK-DATA: feed declared chunk payload bytes and trailing CRLF to http1 decoder.
-  (def- step-chunk-data ((p Http1CodecParser) (chunk str) (pos i64) (n i64)) -> Http1CodecStep
+  ;; Returns (values tag p2 next-pos step) so step-chunk-loop stays strictly self-tail-recursive.
+  (def- step-chunk-data ((p Http1CodecParser) (chunk str) (pos i64) (n i64))
+    -> (values i64 Http1CodecParser i64 (? Http1CodecStep))
     (let ((dec (http1codecparser-chunk-dec p)) (crem (http1codecparser-chunk-rem p)))
       (cond
-        ((null dec) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+        ((null dec) (values 1 p pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
         ((fx> crem 0)
          (let* ((take (min-i64 crem (fx- n pos))) (slice (sub chunk pos (fx+ pos take))))
            (match (http/http-chunk-decoder-feed dec slice)
-             ((res/Err _) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+             ((res/Err _) (values 1 p pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
              ((res/Ok step)
               (match step
-                ((http/ChunkDone _d _tr _c _tb _cc) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+                ((http/ChunkDone _d _tr _c _tb _cc)
+                 (values 1 p pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
                 ((http/ChunkMore dec2 data _c)
                  (let* ((cand (http1codecparser-is-candidate p))
                         (parts2 (if (or cand (fx= (len data) 0))
@@ -763,18 +773,19 @@
                               (http1codecparser-ext-total p) (http1codecparser-http-ext-rem p)
                               (http1codecparser-chunk-count p) (http1codecparser-trailer-bytes p)
                               (http1codecparser-trailer-count p))))
-                   (step-chunk-loop p2 chunk (fx+ pos take) n))))))))
+                   (values 0 p2 (fx+ pos take) nil))))))))
         (t
          (let* ((crlf-rem (http1codecparser-chunk-crlf-rem p))
                 (take (min-i64 crlf-rem (fx- n pos)))
                 (rxf2 (fx+ (http1codecparser-rx-framing p) take)))
            (if (fx> rxf2 (HTTP1-RX-FRAMING-MAX-BYTES))
-             (CodecError "ERR_NET_PROTO" (abi/NetErrReset))
+             (values 1 p pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
              (match (http/http-chunk-decoder-feed dec (sub chunk pos (fx+ pos take)))
-               ((res/Err _) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+               ((res/Err _) (values 1 p pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
                ((res/Ok step)
                 (match step
-                  ((http/ChunkDone _d _tr _c _tb _cc) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+                  ((http/ChunkDone _d _tr _c _tb _cc)
+                   (values 1 p pos (CodecError "ERR_NET_PROTO" (abi/NetErrReset))))
                   ((http/ChunkMore dec2 _data _c)
                    (let* ((crlf2 (fx- crlf-rem take))
                           (next-ph (if (fx= crlf2 0) (PHASE-CHUNK-SIZE) (PHASE-CHUNK-DATA)))
@@ -784,9 +795,9 @@
                                 (http1codecparser-ext-total p) (http1codecparser-http-ext-rem p)
                                 (http1codecparser-chunk-count p) (http1codecparser-trailer-bytes p)
                                 (http1codecparser-trailer-count p))))
-                     (step-chunk-loop p2 chunk (fx+ pos take) n))))))))))))
+                     (values 0 p2 (fx+ pos take) nil))))))))))))
 
-  ;; Main tail-recursive dispatcher across chunked phases.
+  ;; Main strictly self-tail-recursive dispatcher across chunked phases.
   (def- step-chunk-loop ((p Http1CodecParser) (chunk str) (pos i64) (n i64)) -> Http1CodecStep
     (if (fx>= pos n)
       (CodecNeedMore p)
@@ -806,8 +817,20 @@
                                          dec nb 0 0 (http1codecparser-ext-total p)
                                          (http1codecparser-http-ext-rem p) (http1codecparser-chunk-count p)
                                          (http1codecparser-trailer-bytes p) (http1codecparser-trailer-count p))))))
-               ((BufLineOk line nxt) (apply-chunk-size-line p line chunk nxt n)))))
-          ((fx= ph (PHASE-CHUNK-DATA)) (step-chunk-data p chunk pos n))
+               ((BufLineOk line nxt)
+                (bind ((tag i64) (p2 Http1CodecParser) (npos i64) (st (? Http1CodecStep)))
+                      (apply-chunk-size-line p line nxt)
+                  (cond
+                    ((fx= tag 0) (step-chunk-loop p2 chunk npos n))
+                    ((null st) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+                    (t st)))))))
+          ((fx= ph (PHASE-CHUNK-DATA))
+           (bind ((tag i64) (p2 Http1CodecParser) (npos i64) (st (? Http1CodecStep)))
+                 (step-chunk-data p chunk pos n)
+             (cond
+               ((fx= tag 0) (step-chunk-loop p2 chunk npos n))
+               ((null st) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+               (t st))))
           ((fx= ph (PHASE-CHUNK-TRAILERS))
            (let ((max-pend (fx+ (fx- (HTTP1-TRAILER-MAX-BYTES) (http1codecparser-trailer-bytes p)) 1)))
              (match (consume-crlf-line (http1codecparser-line-buf p) chunk pos n max-pend)
@@ -822,7 +845,13 @@
                                          dec nb 0 0 (http1codecparser-ext-total p)
                                          (http1codecparser-http-ext-rem p) (http1codecparser-chunk-count p)
                                          (http1codecparser-trailer-bytes p) (http1codecparser-trailer-count p))))))
-               ((BufLineOk line nxt) (apply-chunk-trailer-line p line chunk nxt n)))))
+               ((BufLineOk line nxt)
+                (bind ((tag i64) (p2 Http1CodecParser) (npos i64) (st (? Http1CodecStep)))
+                      (apply-chunk-trailer-line p line nxt n)
+                  (cond
+                    ((fx= tag 0) (step-chunk-loop p2 chunk npos n))
+                    ((null st) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+                    (t st)))))))
           (t (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))))))
 
   ;; Transition from completed final response head into body framing phase.
