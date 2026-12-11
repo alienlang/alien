@@ -2192,6 +2192,7 @@
          (m11 (xal-vt-get-map-k vt 11))
          (l12 (xal-vt-get-list-k vt 12))
          (m13 (xal-vt-get-map-k vt 13))
+         (m16 (xal-vt-get-map-k vt 16))
          (vt1 (if (has m0 sym) (put vt 0 (del m0 sym)) vt))
          (vt2 (if (has m1 sym) (put vt1 1 (del m1 sym)) vt1))
          (vt3 (if (has m2 sym) (put vt2 2 (del m2 sym)) vt2))
@@ -2207,7 +2208,8 @@
          (vt13 (if (null (map-keys m13))
                  vt12
                  (put vt12 13 (xal-map-drop-vlen-sym-val (map-keys m13) m13 sym (map)))))
-         (vt14 (xal-t18-vt-clear vt13 sym)))
+         (vt13b (if (has m16 sym) (put vt13 16 (del m16 sym)) vt13))
+         (vt14 (xal-t18-vt-clear vt13b sym)))
     (if (has vt14 sym) (del vt14 sym) vt14)))
 
 ;; Clears refinement facts for a list of newly bound symbols to keep lexical shadowing sound.
