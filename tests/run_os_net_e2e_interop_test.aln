@@ -1,0 +1,176 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_e2e_interop_test.aln -- AlienNet Track M3 real-world E2E interop suite.
+;;;
+;;; Verifies end-to-end compilation and native execution of the feature-matched
+;;; T2-native-tls-http and T2-native-dualstack profiles, plus live Node.js execution
+;;; driving examples/alien_os/web_net_bridge.mjs V2 TabFetchTicket security invariants
+;;; (locked fetch defaults, forbidden/CRLF header rejection, BYOB max_resp_bytes cutoff,
+;;; and origin/method/host/generation + single-use replay enforcement).
+
+(import sh :as sh)
+
+;; Assert condition ok; print diagnostic and return nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] os_net_e2e_interop: " msg)) nil)))
+
+;; Compile src-path natively with build/alien -O2 into bin-path and execute it.
+(def- compile-and-run-native ((label str) (src-path str) (bin-path str) (ok bool)) -> bool (!io !fs-ro !exec)
+  (let* ((rc-b (sh/exec-timeout 120 nil (list "build/alien" "-O2" "--lib-dir" "lib"
+                                              "--file" src-path "--bin" bin-path) ""))
+         (ok (chk (fx= (at rc-b 0) 0)
+                  (cat label " native -O2 compile failed (rc=" (str (at rc-b 0)) "): " (at rc-b 2)) ok)))
+    (if (not (fx= (at rc-b 0) 0))
+      ok
+      (let ((rc-r (sh/exec-timeout 60 nil (list bin-path) "")))
+        (chk (fx= (at rc-r 0) 0)
+             (cat label " native ELF run failed (rc=" (str (at rc-r 0)) "): " (at rc-r 2) (at rc-r 1))
+             ok)))))
+
+;; Compile and execute net_t2_native_tls_http.aln and net_t2_native_dualstack.aln in an isolated temp dir.
+(def- test-native-profiles-e2e () -> bool (!io !fs-ro !exec !try)
+  (sh/with-temp-dir "os_net_e2e_"
+    (lambda ((tmp str)) -> bool
+      (let* ((ok (compile-and-run-native
+                   "net_t2_native_tls_http"
+                   "examples/alien_os/net/net_t2_native_tls_http.aln"
+                   (cat tmp "/net_t2_native_tls_http")
+                   t))
+             (ok (compile-and-run-native
+                   "net_t2_native_dualstack"
+                   "examples/alien_os/net/net_t2_native_dualstack.aln"
+                   (cat tmp "/net_t2_native_dualstack")
+                   ok)))
+        ok))))
+
+;; Build Part 1 of the Node ESM test: locked fetch defaults and forbidden/CRLF header rejection.
+(def- node-js-part1 () -> str
+  (cat
+    "import { checkV2RestrictedHeaders, createNetBridge, createV2TabFetchBridge } from './examples/alien_os/web_net_bridge.mjs';\n"
+    "const assert = (c, m) => { if (!c) { console.error('FAIL:', m); process.exit(1); } };\n"
+    "let fetchCalls = 0; let lastReq = null; let delivered = 0; const usedIds = new Set();\n"
+    "const mkByob = (parts, onCancel) => {\n"
+    "  let idx = 0;\n"
+    "  return new ReadableStream({\n"
+    "    type: 'bytes',\n"
+    "    pull(c) {\n"
+    "      if (idx < parts.length) { c.enqueue(new Uint8Array(parts[idx++])); }\n"
+    "      else { c.close(); if (c.byobRequest) c.byobRequest.respond(0); }\n"
+    "    },\n"
+    "    cancel() { if (onCancel) onCancel(); },\n"
+    "  });\n"
+    "};\n"
+    "const mkResp = (parts, onCancel, acao = 'https://tab.example') => ({\n"
+    "  status: 200, type: 'cors',\n"
+    "  headers: new Map([['access-control-allow-origin', acao]]),\n"
+    "  body: mkByob(parts, onCancel),\n"
+    "});\n"
+    "const admitOnce = (ev) => {\n"
+    "  const k = `${ev.authSlot}#${ev.authGen}#${ev.tabSlot}#${ev.tabGen}#${ev.dispatchId}`;\n"
+    "  if (usedIds.has(k)) return { ok: false, code: 'ERR_EXIST' };\n"
+    "  usedIds.add(k); return { ok: true };\n"
+    "};\n"
+    "const br = createV2TabFetchBridge(\n"
+    "  { authSlot: 'a0', authGen: 1, tabSlot: 't0', tabGen: 3, navTokenStr: '99',\n"
+    "    hostOrigin: 'https://host.example', tabOrigin: 'https://tab.example', allowHostOrigin: false },\n"
+    "  (ev) => { delivered++; return { ok: true, ev }; },\n"
+    "  { wasmAdmitFn: admitOnce }\n"
+    ");\n"
+    "// 1. Locked fetch defaults even when caller tries to override redirect/credentials/mode.\n"
+    "const rLock = await br.executeV2Ticket({\n"
+    "  dispatchId: 1, url: 'https://api.example/v1', method: 'GET',\n"
+    "  headers: [['Accept', 'text/plain']], redirect: 'follow', credentials: 'include', mode: 'no-cors',\n"
+    "}, async (req) => { fetchCalls++; lastReq = req; return mkResp([[65, 66]]); });\n"
+    "assert(rLock.ok && fetchCalls === 1 && delivered === 1, 'locked defaults request ok');\n"
+    "assert(lastReq.redirect === 'error' && lastReq.credentials === 'omit' && lastReq.mode === 'cors'\n"
+    "  && lastReq.referrerPolicy === 'no-referrer' && lastReq.cache === 'no-store' && lastReq.keepalive === false,\n"
+    "  'redirect:error, credentials:omit, mode:cors locked');\n"
+    "// 2. Forbidden headers (before & after Request construction) + CRLF injection rejected.\n"
+    "for (const badHdr of [['Cookie', 'a=1'], ['Authorization', 'Bearer x'], ['Origin', 'https://evil.example'],\n"
+    "                      ['Proxy-Authorization', 'Basic x'], ['Sec-Fetch-Mode', 'navigate']]) {\n"
+    "  const r = await br.executeV2Ticket({ dispatchId: 2, url: 'https://api.example/h', method: 'GET', headers: [badHdr] },\n"
+    "    async () => { fetchCalls++; return mkResp([[1]]); });\n"
+    "  assert(!r.ok && r.code === 'ERR_RIGHTS' && fetchCalls === 1, 'forbidden header rejected: ' + badHdr[0]);\n"
+    "}\n"
+    "assert(!checkV2RestrictedHeaders('GET', [['Accept', 'ok\\r\\nX-Inject: 1']]).ok, 'CRLF value rejected pre-Request');\n"
+    "assert(!checkV2RestrictedHeaders('GET', [['X-Bad\\r\\nName', '1']]).ok, 'CRLF name rejected pre-Request');\n"
+    "const rCrlf = await br.executeV2Ticket({\n"
+    "  dispatchId: 3, url: 'https://api.example/crlf', method: 'GET', headers: [['Accept', 'ok\\r\\nX-Inject: 1']],\n"
+    "}, async () => { fetchCalls++; return mkResp([[1]]); });\n"
+    "assert(!rCrlf.ok && rCrlf.code === 'ERR_ARG' && fetchCalls === 1, 'CRLF header blocked before fetch');\n"
+    "const rNormDup = await br.executeV2Ticket({\n"
+    "  dispatchId: 4, url: 'https://api.example/dup', method: 'GET',\n"
+    "  headers: [['Accept', 'a'.repeat(80)], ['Accept', 'b'.repeat(80)]],\n"
+    "}, async () => { fetchCalls++; return mkResp([[1]]); });\n"
+    "assert(!rNormDup.ok && rNormDup.code === 'ERR_ARG' && fetchCalls === 1, 'post-Request combined Accept > 128B rejected');\n"))
+
+;; Build Part 2 of the Node ESM test: BYOB max_resp_bytes cutoff and ticket origin/method/gen/replay checks.
+(def- node-js-part2 () -> str
+  (cat
+    "// 3. BYOB streaming reader strict max_resp_bytes cutoff (multi-chunk overflow cancelled fail-closed).\n"
+    "let streamCancelled = false;\n"
+    "const rOver = await br.executeV2Ticket({\n"
+    "  dispatchId: 5, url: 'https://api.example/stream', method: 'GET', headers: [], maxRespBytes: 5,\n"
+    "}, async () => { fetchCalls++; return mkResp([[1, 2, 3], [4, 5, 6]], () => { streamCancelled = true; }); });\n"
+    "assert(!rOver.ok && rOver.code === 'ERR_LIMIT' && delivered === 1 && streamCancelled, 'BYOB overflow fails closed ERR_LIMIT + cancels');\n"
+    "const rExact = await br.executeV2Ticket({\n"
+    "  dispatchId: 6, url: 'https://api.example/exact', method: 'GET', headers: [], maxRespBytes: 5,\n"
+    "}, async () => { fetchCalls++; return mkResp([[1, 2], [3, 4, 5]]); });\n"
+    "assert(rExact.ok && rExact.bodyBytes.length === 5 && delivered === 2, 'BYOB exact maxRespBytes succeeds');\n"
+    "// 4. V2 TabFetchTicket origin/method/host/generation enforcement and single-use replay rejection.\n"
+    "const rHostDeny = await br.executeV2Ticket({\n"
+    "  dispatchId: 7, url: 'https://host.example/private', method: 'GET', headers: [],\n"
+    "}, async () => { fetchCalls++; return mkResp([[1]]); });\n"
+    "assert(!rHostDeny.ok && rHostDeny.code === 'ERR_PERM', 'hostOrigin default-deny enforced');\n"
+    "const rMethodDeny = await br.executeV2Ticket({\n"
+    "  dispatchId: 8, url: 'https://api.example/m', method: 'DELETE', headers: [],\n"
+    "}, async () => { fetchCalls++; return mkResp([[1]]); });\n"
+    "assert(!rMethodDeny.ok && rMethodDeny.code === 'ERR_ARG', 'non-safelisted DELETE rejected');\n"
+    "const rReplay = await br.executeV2Ticket({\n"
+    "  dispatchId: 1, url: 'https://api.example/replay', method: 'GET', headers: [],\n"
+    "}, async () => { fetchCalls++; return mkResp([[1]]); });\n"
+    "assert(!rReplay.ok && rReplay.code === 'ERR_EXIST', 'single-use dispatchId replay rejected ERR_EXIST');\n"
+    "// Generation teardown aborts in-flight fetch before delivery.\n"
+    "let abortObserved = false;\n"
+    "const pInflight = br.executeV2Ticket({\n"
+    "  dispatchId: 9, url: 'https://api.example/slow', method: 'GET', headers: [],\n"
+    "}, (req) => new Promise((_res, rej) => {\n"
+    "  req.signal.addEventListener('abort', () => { abortObserved = true; rej(new Error('aborted')); });\n"
+    "  setTimeout(() => br.teardownTabGen(), 5);\n"
+    "}));\n"
+    "const rTd = await pInflight;\n"
+    "assert(!rTd.ok && rTd.code === 'cancelled' && abortObserved && br.activeCount() === 0, 'teardownTabGen aborts inflight cleanly');\n"
+    "// Lifecycle ordering: createNetBridge onError must fire strictly before onSettle.\n"
+    "const evOrder = [];\n"
+    "const brOrder = createNetBridge({\n"
+    "  onError: (_id, code) => evOrder.push('err:' + code),\n"
+    "  onSettle: () => evOrder.push('settle'),\n"
+    "}, { byobEnabled: true });\n"
+    "const rOrd = await brOrder.executeFetchCmd({\n"
+    "  bridgeId: 77, url: 'https://api.example/hdr', method: 'GET', hasBody: false, maxRespBytes: 64,\n"
+    "}, 64, async () => new Response(new Uint8Array(1), { status: 200 }));\n"
+    "assert(!rOrd.ok && evOrder.length === 2 && evOrder[0] === 'err:read_failed' && evOrder[1] === 'settle', 'onError fires strictly before onSettle');\n"
+    "console.log('NODE_E2E_INTEROP_OK');\n"))
+
+;; Drive examples/alien_os/web_net_bridge.mjs via node (or print [SKIP] when node is absent).
+(def- test-node-web-bridge-e2e () -> bool (!io !fs-ro !exec)
+  (let ((node-path (sh/which "node")))
+    (if (null node-path)
+      (progn
+        (print "[SKIP] os_net_e2e_interop node bridge check: node not found")
+        t)
+      (let* ((js (cat (node-js-part1) (node-js-part2)))
+             (r (sh/exec-timeout 30 nil (list node-path "--input-type=module" "-e" js) ""))
+             (out (at r 1)))
+        (chk (and (fx= (at r 0) 0) (fx>= (string-find out "NODE_E2E_INTEROP_OK" 0) 0))
+             (cat "node web_net_bridge.mjs E2E failed: " (at r 2) out)
+             t)))))
+
+;; Entry point for Track M3 real-world E2E interop test suite.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((ok (test-native-profiles-e2e))
+         (ok (and (test-node-web-bridge-e2e) ok)))
+    (if ok
+      (progn (print "[PASS] run_os_net_e2e_interop_test: native T2 profiles + Node web_net_bridge.mjs V2 E2E verified") 0)
+      1)))
