@@ -2,6 +2,8 @@ acr_net
 acr_quic
 acr_quic_cc
 acr_quic_crypto
+acr_quic_sansio
+acr_quic_sansio_core
 acr_quic_tx
 acr_quic_wire
 acr_supervisor
