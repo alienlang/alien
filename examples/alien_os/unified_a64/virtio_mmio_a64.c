@@ -89,6 +89,8 @@ static a64_blk_cand_t g_blk_cands[4];
 static uint32_t g_blk_cand_cnt = 0U;
 static uint32_t g_virtio_topology_ok = 0U;
 uint32_t g_stage1_dma_quarantined = 0U;
+static a64_spinlock_t g_vio_blk_lock = {0U};
+static uint8_t g_sys_blk_bounce[A64_PG_SZ] __attribute__((aligned(4096)));
 
 static a64_virtio_slot_t g_vslots[A64_VIRTIO_SLOTS] = {
   { 0ULL, 0U, 2U, A64_OWNER_NONE,   0U, 0ULL, A64_DMA_BLK_PA,   1ULL },
@@ -126,14 +128,22 @@ static uint64_t a64_vio_rd_u64_le(const uint8_t *p) {
 
 #ifdef A64_HOST_TEST
 static a64_host_blk_fn_t g_host_blk_fn = NULL;
+static a64_host_hook_fn_t g_host_sys_blk_hook = NULL;
 static uint8_t g_host_mmio_slots[A64_VIRTIO_SCAN_MAX][A64_VIRTIO_STRIDE];
 static uint32_t g_host_mmio_count = 0U;
 static uint32_t g_host_release_resets = 0U;
 static int g_host_inject_reset_fail = 0;
 
+void a64_host_virtio_set_sys_blk_hook(a64_host_hook_fn_t hook) {
+  g_host_sys_blk_hook = hook;
+}
+
 void a64_host_virtio_install_mock(a64_host_blk_fn_t fn,
                                   const uint8_t *mmio_slots, uint32_t num_slots) {
   g_host_blk_fn = fn;
+  g_host_sys_blk_hook = NULL;
+  g_vio_blk_lock.locked = 0U;
+  a64_vio_zero(g_sys_blk_bounce, (uint32_t)A64_PG_SZ);
   g_host_mmio_count = (num_slots > A64_VIRTIO_SCAN_MAX) ? A64_VIRTIO_SCAN_MAX : num_slots;
   a64_vio_zero((uint8_t *)g_host_mmio_slots, (uint32_t)sizeof(g_host_mmio_slots));
   if (mmio_slots != NULL && g_host_mmio_count > 0U) {
@@ -625,7 +635,7 @@ int64_t a64_virtio_sys_blk_io(uint32_t caller_slot, uint32_t caller_dom_id, uint
   if (caller_slot >= ST_ND || caller_gen == 0ULL || caller_dom_id != want_dom_id) {
     return AOS_EPERM;
   }
-  const a64_dom_t *d = &g_doms[caller_slot];
+  a64_dom_t *d = &g_doms[caller_slot];
   if (!d->used || (d->d_state != DS_RUNNABLE && d->d_state != DS_RUNNING && d->d_state != DS_BLOCKED) ||
       d->dom_id != want_dom_id || d->dom_gen != caller_gen) {
     return AOS_EPERM;
@@ -644,23 +654,39 @@ int64_t a64_virtio_sys_blk_io(uint32_t caller_slot, uint32_t caller_dom_id, uint
   if (admit_rc != AOS_OK) {
     return admit_rc;
   }
-  /* Live 4 KiB sector read into caller-owned mapped RW non-exec EL0 heap page when a2 != 0. */
-  if (op == 2ULL && a2 != 0ULL) {
+  /* Enforce EL1 Region-3 4 KiB-aligned sector bounds on READ (op=2) and WRITE (op=3), preventing
+   * a compromised EL0 blk_drv from reading boot slots (AOSC/Stage-1) or overflowing sector * 512. */
+  if (op == 2ULL || op == 3ULL) {
+    const uint64_t r3_min_sec = (uint64_t)A64_REGION3_MIN_LBA * 8ULL;
+    const uint64_t r3_max_sec = (uint64_t)A64_REGION3_MAX_LBA * 8ULL;
+    if ((a1 & 7ULL) != 0ULL) {
+      return AOS_EINVAL;
+    }
+    if (a1 < r3_min_sec || a1 >= r3_max_sec) {
+      return AOS_EPERM;
+    }
+  }
+  /* Live 4 KiB sector read (and buffer validation on write) into caller-owned mapped RW non-exec
+   * EL0 heap page when a2 != 0. Uses kernel bounce buffer + move_inflight_cnt pin + post-I/O
+   * lock-protected PTE/PA re-verification to close SMP TOCTOU / cross-domain UAF and ring races. */
+  if ((op == 2ULL || op == 3ULL) && a2 != 0ULL) {
     if ((a2 & (A64_PG_SZ - 1ULL)) != 0ULL) {
       return AOS_EINVAL;
     }
     if (a2 < A64_U_HEAP_LO || a2 >= A64_U_HEAP_HI) {
       return AOS_EFAULT;
     }
+    uint32_t l3_idx = (uint32_t)((a2 - A64_U_LO) >> 12);
     a64_spin_lock(&g_frame_lock);
     a64_spin_lock(&g_sched_lock);
     if (!d->used || (d->d_state != DS_RUNNABLE && d->d_state != DS_RUNNING && d->d_state != DS_BLOCKED) ||
-        d->dom_id != want_dom_id || d->dom_gen != caller_gen || d->l3_pt == NULL) {
+        d->dom_id != want_dom_id || d->dom_gen != caller_gen || d->l3_pt == NULL ||
+        __atomic_load_n(&s->owner_slot, __ATOMIC_ACQUIRE) != (int32_t)caller_slot ||
+        __atomic_load_n(&s->owner_gen, __ATOMIC_ACQUIRE) != caller_gen) {
       a64_spin_unlock(&g_sched_lock);
       a64_spin_unlock(&g_frame_lock);
       return AOS_ESTALE;
     }
-    uint32_t l3_idx = (uint32_t)((a2 - A64_U_LO) >> 12);
     uint64_t cur_pte = __atomic_load_n(&d->l3_pt[l3_idx], __ATOMIC_ACQUIRE);
     int64_t cur_cls = a64_pte_classify((int64_t)cur_pte);
     if (cur_cls != 1LL || ((cur_pte >> 6) & 3ULL) != 1ULL ||
@@ -670,27 +696,85 @@ int64_t a64_virtio_sys_blk_io(uint32_t caller_slot, uint32_t caller_dom_id, uint
       return (cur_cls == -2LL) ? AOS_ESTALE : AOS_EFAULT;
     }
     uint64_t dst_pa = cur_pte & 0x0000fffffffff000ULL;
+    if (dst_pa == 0ULL) {
+      a64_spin_unlock(&g_sched_lock);
+      a64_spin_unlock(&g_frame_lock);
+      return AOS_EFAULT;
+    }
+    if (op == 3ULL) {
+      a64_spin_unlock(&g_sched_lock);
+      a64_spin_unlock(&g_frame_lock);
+      return AOS_OK;
+    }
+    if (d->move_inflight_cnt == 0xffffffffU) {
+      a64_spin_unlock(&g_sched_lock);
+      a64_spin_unlock(&g_frame_lock);
+      return AOS_EBUSY;
+    }
+    d->move_inflight_cnt++;
     a64_spin_unlock(&g_sched_lock);
     a64_spin_unlock(&g_frame_lock);
 
-    uint8_t *dst_kva = (uint8_t *)(uintptr_t)A64_PA_TO_KVA(dst_pa);
+    a64_spin_lock(&g_vio_blk_lock);
+    a64_vio_zero(g_sys_blk_bounce, (uint32_t)A64_PG_SZ);
+    int aborted_stale = 0;
+    int rc = -2;
+    if (__atomic_load_n(&s->dma_quarantined, __ATOMIC_ACQUIRE) != 0U ||
+        __atomic_load_n(&s->owner_slot, __ATOMIC_ACQUIRE) != (int32_t)caller_slot ||
+        __atomic_load_n(&s->owner_gen, __ATOMIC_ACQUIRE) != caller_gen) {
+      aborted_stale = 1;
+    } else {
 #ifdef A64_HOST_TEST
-    int rc = (g_host_blk_fn != NULL)
-               ? g_host_blk_fn(A64_VSLOT_RELEASE, A64_VIO_BLK_T_IN, a1, dst_kva, (uint32_t)A64_PG_SZ)
-               : -2;
-#else
-    int rc = a64_virtio_v2_xfer_raw(s->mmio_base, s->dma_pa, &g_kblk_rings[A64_VSLOT_RELEASE],
-                                    A64_VIO_BLK_T_IN, a1, dst_kva, (uint32_t)A64_PG_SZ);
-#endif
-    if (rc == -3) {
-      a64_virtio_reset_and_quarantine(A64_VSLOT_RELEASE);
-    }
-    if (rc != 0) {
-      for (uint64_t zi = 0ULL; zi < A64_PG_SZ; zi++) {
-        dst_kva[zi] = 0U;
+      rc = (g_host_blk_fn != NULL)
+             ? g_host_blk_fn(A64_VSLOT_RELEASE, A64_VIO_BLK_T_IN, a1, g_sys_blk_bounce, (uint32_t)A64_PG_SZ)
+             : -2;
+      if (g_host_sys_blk_hook != NULL) {
+        g_host_sys_blk_hook();
       }
-      return AOS_EIO;
+#else
+      rc = a64_virtio_v2_xfer_raw(s->mmio_base, s->dma_pa, &g_kblk_rings[A64_VSLOT_RELEASE],
+                                  A64_VIO_BLK_T_IN, a1, g_sys_blk_bounce, (uint32_t)A64_PG_SZ);
+#endif
+      if (rc == -3) {
+        a64_virtio_reset_and_quarantine(A64_VSLOT_RELEASE);
+      }
     }
+
+    int64_t final_rc = AOS_OK;
+    a64_spin_lock(&g_frame_lock);
+    a64_spin_lock(&g_sched_lock);
+    if (d->move_inflight_cnt > 0U) {
+      d->move_inflight_cnt--;
+    }
+    if (aborted_stale || !d->used ||
+        (d->d_state != DS_RUNNABLE && d->d_state != DS_RUNNING && d->d_state != DS_BLOCKED) ||
+        d->dom_id != want_dom_id || d->dom_gen != caller_gen || d->l3_pt == NULL ||
+        __atomic_load_n(&s->owner_slot, __ATOMIC_ACQUIRE) != (int32_t)caller_slot ||
+        __atomic_load_n(&s->owner_gen, __ATOMIC_ACQUIRE) != caller_gen) {
+      final_rc = AOS_ESTALE;
+    } else {
+      uint64_t cur_pte2 = __atomic_load_n(&d->l3_pt[l3_idx], __ATOMIC_ACQUIRE);
+      int64_t cur_cls2 = a64_pte_classify((int64_t)cur_pte2);
+      if (cur_cls2 != 1LL || ((cur_pte2 >> 6) & 3ULL) != 1ULL ||
+          ((cur_pte2 >> 2) & 7ULL) != 0ULL || (cur_pte2 & (1ULL << 54)) == 0ULL ||
+          (cur_pte2 & 0x0000fffffffff000ULL) != dst_pa) {
+        final_rc = AOS_ESTALE;
+      } else {
+        uint8_t *dst_kva = (uint8_t *)(uintptr_t)A64_PA_TO_KVA(dst_pa);
+        if (rc != 0) {
+          a64_vio_zero(dst_kva, (uint32_t)A64_PG_SZ);
+          final_rc = AOS_EIO;
+        } else {
+          a64_vio_copy(dst_kva, g_sys_blk_bounce, (uint32_t)A64_PG_SZ);
+          final_rc = AOS_OK;
+        }
+      }
+    }
+    a64_spin_unlock(&g_sched_lock);
+    a64_spin_unlock(&g_frame_lock);
+    a64_vio_zero(g_sys_blk_bounce, (uint32_t)A64_PG_SZ);
+    a64_spin_unlock(&g_vio_blk_lock);
+    return final_rc;
   }
   return AOS_OK;
 }
