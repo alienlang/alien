@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 161 fns, 0 structs | 20 effectful]
+// [Alien pure view (cpp) | 164 fns, 0 structs | 22 effectful]
 // effects: sys-exec=3
 
 #include <any>
@@ -3399,7 +3399,79 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return xat_irvp_defs(xa_std_parse_lisp(al_read_file(xat_path_join(root, rel))), names, nullptr);
 }
 
-/// Self-check for the Phase 0 compiler<->verifier helper-table parity helpers (both directions & empty-def refusal).
+/// True when string `s` is an `l.*` AIR-L opcode literal.
+// local
+[[nodiscard]] AlVal xat_irvp_lop_p(auto s) {
+  return ((al_len(s) > int64_t{2}) && al_equal(al_sub(s, int64_t{0}, int64_t{2}), "l."));
+}
+
+/// Return the first relative path in `rels` missing under `root`, or nil.
+// local
+// effects: !fs-ro
+[[nodiscard]] AlVal xat_irvp_missing_file(auto root, auto rels) {
+  if (al_is_null(rels)) {
+    return nullptr;
+  } else if (!(al_truthy(xat_stat_exists(xat_path_join(root, al_head(rels)))))) {
+    return al_head(rels);
+  } else {
+    return xat_irvp_missing_file(root, al_tail(rels));
+  }
+}
+
+/// Check bidirectional AArch64 NHR runtime-exclusion and forbidden `l.*` opcode parity between compiler and verifier.
+// local
+// effects: !fs-ro
+[[nodiscard]] AlVal xat_irvp_check_nhr(auto root) {
+  const auto nhr_src = xat_irvp_strs(
+    al_append(xat_irvp_read_defs(root, "src/xa_be_a64_peep.aln", al_list("xa-be-a64-rt-nhr-p")), xat_irvp_read_defs(root, "src/xa_be_a64_abi.aln", al_list("xa-be-a64-rt-variadic-p"))),
+    xat_irvp_rt_p,
+    AlMap{}
+  );
+  const auto nhr_irv = xat_irvp_strs(
+    xat_irvp_read_defs(
+      root,
+      "tools/ir_verify/xa_irv_a64_csp.aln",
+      al_list("xav-a64-csp-rt-nhr-excl-p")
+    ),
+    xat_irvp_rt_p,
+    AlMap{}
+  );
+  const auto m_nhr = xat_irvp_first_missing(al_map_keys(nhr_src), nhr_irv);
+  const auto x_nhr = xat_irvp_first_missing(al_map_keys(nhr_irv), nhr_src);
+  const auto lop_src = xat_irvp_strs(
+    xat_irvp_read_defs(root, "src/xa_be_a64_peep.aln", al_list("xa-be-a64-nhr-l-op-ok-p")),
+    xat_irvp_lop_p,
+    AlMap{}
+  );
+  const auto lop_irv = xat_irvp_strs(
+    xat_irvp_read_defs(
+      root,
+      "tools/ir_verify/xa_irv_a64_csp.aln",
+      al_list("xav-a64-csp-nhr-l-bad-p")
+    ),
+    xat_irvp_lop_p,
+    AlMap{}
+  );
+  const auto m_lop = xat_irvp_first_missing(al_map_keys(lop_src), lop_irv);
+  const auto x_lop = xat_irvp_first_missing(al_map_keys(lop_irv), lop_src);
+  if (al_len(nhr_src) < int64_t{20}) {
+    return "failed to extract AArch64 NHR exclusions from src/";
+  } else if (al_len(lop_src) < int64_t{10}) {
+    return "failed to extract AArch64 NHR forbidden l.* ops from src/xa_be_a64_peep.aln";
+  } else if (!al_is_null(m_nhr)) {
+    return al_cat("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nhr-excl-p) missing compiler NHR exclusion: ", m_nhr);
+  } else if (!al_is_null(x_nhr)) {
+    return al_cat("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nhr-excl-p) has stale NHR exclusion absent from src/: ", x_nhr);
+  } else if (!al_is_null(m_lop)) {
+    return al_cat("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-nhr-l-bad-p) missing forbidden NHR l.* op: ", m_lop);
+  } else if (!al_is_null(x_lop)) {
+    return al_cat("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-nhr-l-bad-p) has stale NHR l.* op absent from src/: ", x_lop);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Self-check for the Phase 0 compiler<->verifier helper-table parity helpers (both directions & fail-closed guards).
 // local
 [[nodiscard]] AlVal xat_irvp_selfcheck() {
   const auto src_m = xat_irvp_strs(
@@ -3411,6 +3483,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     xat_irvp_rt_p,
     AlMap{}
   );
+  const auto lop_m = xat_irvp_strs(
+    xat_irvp_defs(
+      xa_std_parse_lisp("(def g () (or (equal op \"l.alloc\") (equal op \"l.sys\")))"),
+      al_list("g"),
+      nullptr
+    ),
+    xat_irvp_lop_p,
+    AlMap{}
+  );
   const auto irv_ok = al_put(al_put(AlMap{}, "rt_a", true), "rt_b", true);
   const auto irv_miss = al_put(AlMap{}, "rt_a", true);
   const auto irv_extra = al_put(al_put(al_put(AlMap{}, "rt_a", true), "rt_b", true), "rt_stale", true);
@@ -3419,6 +3500,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_if(al_is_null(xat_irvp_first_missing(al_map_keys(src_m), irv_ok)), [&]() { return nullptr; }, [&]() { return "irv-parity false positive"; }),
       al_if(al_equal(xat_irvp_first_missing(al_map_keys(src_m), irv_miss), "rt_b"), [&]() { return nullptr; }, [&]() { return "irv-parity missed dropped rt_b"; }),
       al_if(al_equal(xat_irvp_first_missing(al_map_keys(irv_extra), src_m), "rt_stale"), [&]() { return nullptr; }, [&]() { return "irv-parity missed stale verifier helper"; }),
+      al_if(al_equal(xat_irvp_first_missing(al_map_keys(lop_m), al_put(AlMap{}, "l.alloc", true)), "l.sys"), [&]() { return nullptr; }, [&]() { return "irv-parity missed dropped l.sys"; }),
       [&]() -> AlVal {
         if (al_equal(xat_irvp_bclo_missing(
           al_list(al_cons("foo", "rt_clo_foo")),
@@ -3434,91 +3516,111 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Phase 0 compiler<->verifier helper-table parity gate: verifies bidirectional AArch64 nogc equality,
-/// x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing/empty defs.
+/// Phase 0 compiler<->verifier helper-table parity gate: verifies bidirectional AArch64 nogc & NHR equality,
+/// x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing verifier files or empty defs.
 // effects: !fs-ro
 [[nodiscard]] AlVal xat_phase0_irv_parity(auto root) {
-  if ((!(al_truthy(xat_stat_exists(xat_path_join(root, "tools/ir_verify/xa_irv_a64_csp.aln"))))) ||
-    (!(al_truthy(xat_stat_exists(xat_path_join(root, "src/xa_be_a64_abi.aln")))))) {
+  if (!(al_truthy(xat_stat_exists(xat_path_join(root, "src/xa_be_a64_abi.aln"))))) {
     return nullptr;
   } else {
-    const auto a64_src = xat_irvp_strs(
-      al_append(xat_irvp_read_defs(root, "src/xa_be_a64_abi.aln", al_list("xa-be-a64-rt-nogc-p")), al_append(xat_irvp_read_defs(root, "src/xa_air.aln", al_list("xa-air-ffi-nogc-p")), xat_irvp_read_defs(
-        root,
+    const auto miss_f = xat_irvp_missing_file(
+      root,
+      al_list(
+        "src/xa_be_a64_peep.aln",
+        "src/xa_air.aln",
         "src/xa_comp_word.aln",
-        al_list("xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p")
-      ))),
-      xat_irvp_rt_p,
-      AlMap{}
-    );
-    const auto a64_irv = xat_irvp_strs(
-      xat_irvp_read_defs(
-        root,
-        "tools/ir_verify/xa_irv_a64_csp.aln",
-        al_list("xav-a64-csp-rt-nogc-names")
-      ),
-      xat_irvp_rt_p,
-      AlMap{}
-    );
-    const auto m_a64 = xat_irvp_first_missing(al_map_keys(a64_src), a64_irv);
-    const auto x_a64 = xat_irvp_first_missing(al_map_keys(a64_irv), a64_src);
-    const auto fpx_src = xat_irvp_strs(
-      xat_irvp_read_defs(root, "src/xa_be_x64.aln", al_list("xa-be-x64-fpx-soft-nogc-p")),
-      xat_irvp_rt_p,
-      AlMap{}
-    );
-    const auto fpx_irv = xat_irvp_strs(
-      xat_irvp_read_defs(
-        root,
-        "tools/ir_verify/xa_irv_core.aln",
-        al_list("xav-rt-strict-noalloc-set")
-      ),
-      xat_irvp_rt_p,
-      AlMap{}
-    );
-    const auto m_fpx = xat_irvp_first_missing(al_map_keys(fpx_src), fpx_irv);
-    const auto bi_pairs = xat_irvp_bi_pairs(
-      xa_std_parse_lisp(al_read_file(xat_path_join(root, "src/xa_comp_mac.aln"))),
-      nullptr
-    );
-    const auto bclo_descs = xat_irvp_bclo_descs(
-      xat_irvp_read_defs(
-        root,
+        "src/xa_be_x64.aln",
+        "src/xa_comp_mac.aln",
         "src/xa_air_rt_link.aln",
-        al_list("xa-air-rt-bclo-table-a", "xa-air-rt-bclo-table-b")
-      ),
-      AlMap{}
+        "tools/ir_verify/xa_irv_a64_csp.aln",
+        "tools/ir_verify/xa_irv_core.aln",
+        "tools/ir_verify/xa_irv_air.aln"
+      )
     );
-    const auto bclo_irv = xat_irvp_strs(
-      xat_irvp_read_defs(
-        root,
-        "tools/ir_verify/xa_irv_air.aln",
-        al_list("xav-air-builtin-clo-names")
-      ),
-      [=](auto s) -> AlVal {
-        return al_is_str(s);
-      },
-      AlMap{}
-    );
-    const auto m_bclo = xat_irvp_bclo_missing(bi_pairs, bclo_descs, bclo_irv);
-    if (al_len(a64_src) < int64_t{150}) {
-      return "failed to extract AArch64 nogc helpers from src/ (check predicate names)";
-    } else if (al_len(fpx_src) < int64_t{8}) {
-      return "failed to extract x86-64 fpx-soft nogc helpers from src/xa_be_x64.aln";
-    } else if (xat_list_len(bi_pairs) < int64_t{100}) {
-      return "failed to extract xa-builtin-info clauses from src/xa_comp_mac.aln";
-    } else if (al_len(bclo_descs) < int64_t{100}) {
-      return "failed to extract xa-air-rt-bclo-table descriptors from src/xa_air_rt_link.aln";
-    } else if (!al_is_null(m_a64)) {
-      return al_cat("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) missing compiler nogc helper: ", m_a64);
-    } else if (!al_is_null(x_a64)) {
-      return al_cat("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) has stale/unsound nogc helper absent from src/: ", x_a64);
-    } else if (!al_is_null(m_fpx)) {
-      return al_cat("tools/ir_verify/xa_irv_core.aln (xav-rt-strict-noalloc-set) missing fpx-soft nogc helper: ", m_fpx);
-    } else if (!al_is_null(m_bclo)) {
-      return al_cat("tools/ir_verify/xa_irv_air.aln (xav-air-builtin-clo-names) missing bclo builtin: ", m_bclo);
+    if (!al_is_null(miss_f)) {
+      return al_cat("missing required compiler/verifier parity source file: ", miss_f);
     } else {
-      return nullptr;
+      const auto a64_src = xat_irvp_strs(
+        al_append(xat_irvp_read_defs(root, "src/xa_be_a64_abi.aln", al_list("xa-be-a64-rt-nogc-p")), al_append(xat_irvp_read_defs(root, "src/xa_air.aln", al_list("xa-air-ffi-nogc-p")), xat_irvp_read_defs(
+          root,
+          "src/xa_comp_word.aln",
+          al_list("xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p")
+        ))),
+        xat_irvp_rt_p,
+        AlMap{}
+      );
+      const auto a64_irv = xat_irvp_strs(
+        xat_irvp_read_defs(
+          root,
+          "tools/ir_verify/xa_irv_a64_csp.aln",
+          al_list("xav-a64-csp-rt-nogc-names")
+        ),
+        xat_irvp_rt_p,
+        AlMap{}
+      );
+      const auto m_a64 = xat_irvp_first_missing(al_map_keys(a64_src), a64_irv);
+      const auto x_a64 = xat_irvp_first_missing(al_map_keys(a64_irv), a64_src);
+      const auto nhr_err = xat_irvp_check_nhr(root);
+      const auto fpx_src = xat_irvp_strs(
+        xat_irvp_read_defs(root, "src/xa_be_x64.aln", al_list("xa-be-x64-fpx-soft-nogc-p")),
+        xat_irvp_rt_p,
+        AlMap{}
+      );
+      const auto fpx_irv = xat_irvp_strs(
+        xat_irvp_read_defs(
+          root,
+          "tools/ir_verify/xa_irv_core.aln",
+          al_list("xav-rt-strict-noalloc-set")
+        ),
+        xat_irvp_rt_p,
+        AlMap{}
+      );
+      const auto m_fpx = xat_irvp_first_missing(al_map_keys(fpx_src), fpx_irv);
+      const auto bi_pairs = xat_irvp_bi_pairs(
+        xa_std_parse_lisp(al_read_file(xat_path_join(root, "src/xa_comp_mac.aln"))),
+        nullptr
+      );
+      const auto bclo_descs = xat_irvp_bclo_descs(
+        al_append(xat_irvp_read_defs(
+          root,
+          "src/xa_air_rt_link.aln",
+          al_list("xa-air-rt-bclo-table-a", "xa-air-rt-bclo-table-b")
+        ), xat_irvp_read_defs(root, "src/xa_comp_word.aln", al_list("xa-word-u64-bclo-specs"))),
+        AlMap{}
+      );
+      const auto bclo_irv = xat_irvp_strs(
+        xat_irvp_read_defs(
+          root,
+          "tools/ir_verify/xa_irv_air.aln",
+          al_list("xav-air-builtin-clo-names")
+        ),
+        [=](auto s) -> AlVal {
+          return al_is_str(s);
+        },
+        AlMap{}
+      );
+      const auto m_bclo = xat_irvp_bclo_missing(bi_pairs, bclo_descs, bclo_irv);
+      if (al_len(a64_src) < int64_t{150}) {
+        return "failed to extract AArch64 nogc helpers from src/ (check predicate names)";
+      } else if (al_len(fpx_src) < int64_t{8}) {
+        return "failed to extract x86-64 fpx-soft nogc helpers from src/xa_be_x64.aln";
+      } else if (xat_list_len(bi_pairs) < int64_t{100}) {
+        return "failed to extract xa-builtin-info clauses from src/xa_comp_mac.aln";
+      } else if (al_len(bclo_descs) < int64_t{100}) {
+        return "failed to extract xa-air-rt-bclo-table descriptors from src/xa_air_rt_link.aln";
+      } else if (!al_is_null(m_a64)) {
+        return al_cat("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) missing compiler nogc helper: ", m_a64);
+      } else if (!al_is_null(x_a64)) {
+        return al_cat("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) has stale/unsound nogc helper absent from src/: ", x_a64);
+      } else if (!al_is_null(nhr_err)) {
+        return nhr_err;
+      } else if (!al_is_null(m_fpx)) {
+        return al_cat("tools/ir_verify/xa_irv_core.aln (xav-rt-strict-noalloc-set) missing fpx-soft nogc helper: ", m_fpx);
+      } else if (!al_is_null(m_bclo)) {
+        return al_cat("tools/ir_verify/xa_irv_air.aln (xav-air-builtin-clo-names) missing bclo builtin: ", m_bclo);
+      } else {
+        return nullptr;
+      }
     }
   }
 }
