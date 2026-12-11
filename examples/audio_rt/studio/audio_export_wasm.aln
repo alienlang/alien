@@ -19,12 +19,12 @@
 ;; Maximum interleaved 16-bit samples admitted in one Worker export (30s stereo @ 48 kHz = 2,880,000 samples).
 (def- max-export-samples () -> i64 2880000)
 
-;; Unpack little-endian signed 16-bit PCM bytes into an i64-vec of length n.
-(def- unpack-i16-le-loop ((raw u8-vec) (i i64) (n i64) (out i64-vec)) -> i64-vec
+;; Unpack little-endian signed 16-bit PCM bytes into an affine !i64-vec in place (O(n), zero per-sample copies).
+(def- unpack-i16-le-loop ((raw u8-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
   (if (fx>= i n)
     out
-    (let* ((lo (at raw (fx* i 2)))
-           (hi (at raw (fx+ (fx* i 2) 1)))
+    (let* ((lo (u8-vec-ref raw (fxshl i 1)))
+           (hi (u8-vec-ref raw (fx+ (fxshl i 1) 1)))
            (u (fxor lo (fxshl hi 8)))
            (s (if (fx>= u 32768) (fx- u 65536) u)))
       (unpack-i16-le-loop raw (fx+ i 1) n (i64-vec-set out i s)))))
@@ -36,38 +36,50 @@
     ((or (fx<= n-samples 0) (fx> n-samples (max-export-samples))) (res/Err "invalid sample count"))
     ((or (fx< sr 8000) (fx> sr 192000)) (res/Err "invalid sample rate"))
     ((or (fx< chans 1) (fx> chans 2)) (res/Err "invalid channel count"))
-    ((not (fx= (mod n-samples chans) 0)) (res/Err "sample count not divisible by channels"))
+    ((not (fx= (fxmod n-samples chans) 0)) (res/Err "sample count not divisible by channels"))
     (t
-     (let* ((nbytes (fx* n-samples 2))
+     (let* ((nbytes (fxshl n-samples 1))
             (raw (ffi-read-bytes pcm-ptr nbytes))
             (sv (unpack-i16-le-loop raw 0 n-samples (i64-vec-make n-samples 0))))
        (pcm/pcm-int sr chans 16 sv)))))
 
-;; Encode interleaved 16-bit PCM into RIFF/WAVE bytes; stores result in ffi state and returns byte length.
-(def audio-export-encode-wav ((pcm-ptr any) (n-samples i64) (sr i64) (chans i64)) -> i64 !ffi
-  (match (build-pcm-from-mem pcm-ptr n-samples sr chans)
-    ((res/Err _) -1)
-    ((res/Ok p)
-     (match (wav/wav-encode p)
-       ((res/Err _) -2)
-       ((res/Ok out)
-        (progn
-          (ffi-state-set out)
-          (len out)))))))
+;; Select a Wasm32 stack-safe RFC 9639 block size keeping total frame count <= 100 through max-export-samples.
+(def- safe-flac-opts ((level i64) (n-frames i64)) -> flac/FlacEncOpts
+  (let* ((clamped (cond ((fx< level 0) 0) ((fx> level 8) 8) (t level)))
+         (base (flac/enc-level clamped))
+         (lim (if (fx<= clamped 2) 115200 409600)))
+    (if (fx<= n-frames lim)
+      base
+      (flac/with-blocksize base (if (fx<= n-frames 1638400) 16384 32768)))))
 
-;; Encode interleaved 16-bit PCM into RFC 9639 FLAC bytes (level 0..8); stores result and returns byte length.
-(def audio-export-encode-flac ((pcm-ptr any) (n-samples i64) (sr i64) (chans i64) (level i64)) -> i64 !ffi
-  (match (build-pcm-from-mem pcm-ptr n-samples sr chans)
-    ((res/Err _) -1)
-    ((res/Ok p)
-     (let* ((clamped (cond ((fx< level 0) 0) ((fx> level 8) 8) (t level)))
-            (opts (flac/enc-level clamped)))
-       (match (flac/flac-encode-opts p opts)
+;; Encode interleaved 16-bit PCM into RIFF/WAVE bytes; clears prior state, stores result, and returns byte length.
+(def audio-export-encode-wav ((pcm-ptr any) (n-samples i64) (sr i64) (chans i64)) -> i64 !ffi
+  (progn
+    (ffi-state-set nil)
+    (match (build-pcm-from-mem pcm-ptr n-samples sr chans)
+      ((res/Err _) -1)
+      ((res/Ok p)
+       (match (wav/wav-encode p)
          ((res/Err _) -2)
          ((res/Ok out)
           (progn
             (ffi-state-set out)
             (len out))))))))
+
+;; Encode interleaved 16-bit PCM into RFC 9639 FLAC bytes (level 0..8); clears prior state and returns byte length.
+(def audio-export-encode-flac ((pcm-ptr any) (n-samples i64) (sr i64) (chans i64) (level i64)) -> i64 !ffi
+  (progn
+    (ffi-state-set nil)
+    (match (build-pcm-from-mem pcm-ptr n-samples sr chans)
+      ((res/Err _) -1)
+      ((res/Ok p)
+       (let ((opts (safe-flac-opts level (fx/ n-samples chans))))
+         (match (flac/flac-encode-opts p opts)
+           ((res/Err _) -2)
+           ((res/Ok out)
+            (progn
+              (ffi-state-set out)
+              (len out)))))))))
 
 ;; Copy latest encoded WAV or FLAC bytes into caller's linear memory buffer at out-ptr (up to out-cap bytes).
 (def audio-export-copy-out ((out-ptr any) (out-cap i64)) -> i64 !ffi
@@ -78,7 +90,7 @@
              (take (if (fx< n out-cap) n out-cap))
              (sl (if (fx= take n) st (sub st 0 take))))
         (progn
-          (ffi-write-bytes out-ptr out-cap sl)
+          (ffi-write-bytes out-ptr take sl)
           take)))))
 
 (export-c "audio_export_encode_wav" audio-export-encode-wav
