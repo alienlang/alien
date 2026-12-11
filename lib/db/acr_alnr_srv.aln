@@ -97,11 +97,29 @@
             (if (fx> n (alnr-frame-limit)) nil
               (let ((b (read-exact fd n end))) (if (null b) nil (cat h b)))))))))
 
+  ;; Write all remaining bytes of data[off..] to TCP socket fd before monotonic deadline end.
+  (def- write-all-loop ((fd i64) (data str) (off i64) (end i64)) -> bool !io
+    (let ((rem (fx- (len data) off)))
+      (if (fx<= rem 0)
+        t
+        (let ((ns (fx- end (net/acr-monotonic-ns))))
+          (if (fx<= ns 0)
+            nil
+            (let* ((seg (if (fx= off 0) data (sub data off (len data))))
+                   (n (net/acr-tcp-write-opt fd seg (fx+ 1 (fx/ ns 1000000)))))
+              (cond
+                ((or (null n) (fx<= n 0)) nil)
+                ((fx>= n rem) t)
+                (t (write-all-loop fd data (fx+ off n) end)))))))))
+
+  ;; Write the entire frame s to TCP socket fd within ms milliseconds across partial kernel writes.
+  (def- write-all ((fd i64) (s str) (ms i64)) -> bool !io
+    (if (fx= (len s) 0) t (write-all-loop fd s 0 (fx+ (net/acr-monotonic-ns) (fx* ms 1000000)))))
+
   ;; Send exactly one frame and verify the matching reply on a caller-owned TCP session.
   (def alnr-client-call ((fd i64) (op i64) (id i64) (body str)) -> (? str) !io
-    (let* ((frame (alnr-frame op id body))
-           (sent (if (fx= (len frame) 0) nil (net/acr-tcp-write-opt fd frame 5000))))
-      (if (or (null sent) (not (fx= sent (len frame)))) nil
+    (let ((frame (alnr-frame op id body)))
+      (if (or (fx= (len frame) 0) (not (write-all fd frame 5000))) nil
         (let ((r (read-reply-frame fd)))
           (if (or (null r) (fx< (len r) 14) (not (fx= (byte r 8) op)) (not (fx= (bytes-u32-at r 9) id)))
             nil (sub r 13 (len r)))))))
@@ -664,9 +682,8 @@
     (if (recv-match ((Halt) t) ((:after 0) nil)) 0
       (let ((r (read-buffered fd buf)))
         (if (null r) 0
-          (let* ((f (car r)) (reply (dispatch-frame owner f))
-                 (n (net/acr-tcp-write-opt fd reply 5000)))
-            (if (or (null n) (not (fx= n (len reply)))) 0 (connection fd owner (cdr r))))))))
+          (let ((reply (dispatch-frame owner (car r))))
+            (if (not (write-all fd reply 5000)) 0 (connection fd owner (cdr r))))))))
 
   ;; Close on every request-loop outcome and release the listener's connection credit.
   (def- worker ((fd i64) (owner (pid Cmd)) (listener (pid Cmd)) (id i64)) -> i64 (!actors !io !try)
