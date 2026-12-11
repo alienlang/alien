@@ -1010,6 +1010,147 @@
                   "F10(2): os-net-quic-close selects seal-initial/seal-hs/seal-1rtt by state" ok)))
     ok))
 
+;; Rotate peer CIDs n times (seq = cur, rpt = cur) to verify O(1) bounded CID storage.
+(def- rotate-cids-loop ((c qv1/QuicConn) (port qv1/QuicCryptoPort) (cur i64) (end i64)) -> qv1/QuicConn
+  (if (fx>= cur end)
+    c
+    (let* ((tok (cat "TOK" (rep-byte (fx+ 65 (fxmod cur 26)) 0 13 (strbuf-new 13))))
+           (cid (cat "CID" (rep-byte (fx+ 97 (fxmod cur 26)) 0 5 (strbuf-new 5))))
+           (r (qv1/os-net-quic-apply-frame c port (qa/QUIC-SPACE-1RTT)
+                                           (qv1/QFrmNewConnId cur cur cid tok) (fx+ 100 cur))))
+      (rotate-cids-loop (res/ok-val r) port (fx+ cur 1) end))))
+
+;; Verify Wave anet-v3-3 adversarial audit regressions: ACK underflow, NEW_CONNECTION_ID
+;; RFC 9000 Section 19.15 & O(1) bound, CRYPTO offset/retransmit, RESET_STREAM flow & type,
+;; CC updated PTO/negative clamps, 60-bit replay check, and truncated/reset/bad-header H3.
+(def- test-reg-adversarial-hardening ((ok bool)) -> bool (!io !fs-ro !try)
+  (let* ((port (make-mock-quic-port "ALN3DCID" "" "" "h3" t))
+         (c-est (make-est-conn port))
+         ;; 1. ACK range underflow rejected (first_ack_range > largest & multi-range gap underflow)
+         (ack-bad1 (res/ok-val (qv1/os-net-quic-encode-frame (qv1/QFrmAck 5 0 10 nil))))
+         ;; Manual multi-range ACK: type=2, largest=5, delay=0, count=1, first=2 (smallest=3), gap=2, range=0 -> 3 < 4!
+         (ack-bad2 (cat (bytes-byte 2) (bytes-byte 5) (bytes-byte 0) (bytes-byte 1)
+                        (bytes-byte 2) (bytes-byte 2) (bytes-byte 0)))
+         ;; Valid multi-range ACK: largest=5, delay=0, count=1, first=1 (smallest=4), gap=1 (4-3=1), range=1 (1-1=0)
+         (ack-ok2 (cat (bytes-byte 2) (bytes-byte 5) (bytes-byte 0) (bytes-byte 1)
+                       (bytes-byte 1) (bytes-byte 1) (bytes-byte 1)))
+         (ok (chk (and (res/err-p (qv1/os-net-quic-decode-frame ack-bad1 0))
+                       (res/err-p (qv1/os-net-quic-decode-frame ack-bad2 0))
+                       (res/ok-p (qv1/os-net-quic-decode-frame ack-ok2 0)))
+                  "ACK decoder rejects first_ack_range and multi-range PN underflow" ok))
+         ;; 2. NEW_CONNECTION_ID: rpt > seq rejected, conflicting dup rejected, identical dup ok,
+         ;; retired seq NOT resurrected, and 100 rotations keep CID list bounded O(1).
+         (e-rpt (qv1/os-net-quic-apply-frame c-est port (qa/QUIC-SPACE-1RTT)
+                                             (qv1/QFrmNewConnId 1 5 "NEWCID01" "0123456789abcdef") 50))
+         (c-cid1 (res/ok-val (qv1/os-net-quic-apply-frame c-est port (qa/QUIC-SPACE-1RTT)
+                                                          (qv1/QFrmNewConnId 1 0 "CIDAAAA1" "aaaaaaaaaaaaaaaa") 51)))
+         (r-same (qv1/os-net-quic-apply-frame c-cid1 port (qa/QUIC-SPACE-1RTT)
+                                              (qv1/QFrmNewConnId 1 0 "CIDAAAA1" "aaaaaaaaaaaaaaaa") 52))
+         (e-conf (qv1/os-net-quic-apply-frame c-cid1 port (qa/QUIC-SPACE-1RTT)
+                                              (qv1/QFrmNewConnId 1 0 "CIDBBBB1" "bbbbbbbbbbbbbbbb") 53))
+         (c-cid2 (res/ok-val (qv1/os-net-quic-apply-frame c-cid1 port (qa/QUIC-SPACE-1RTT)
+                                                          (qv1/QFrmNewConnId 2 2 "CIDCCCC2" "cccccccccccccccc") 54)))
+         (c-repl (res/ok-val (qv1/os-net-quic-apply-frame c-cid2 port (qa/QUIC-SPACE-1RTT)
+                                                          (qv1/QFrmNewConnId 1 0 "CIDAAAA1" "aaaaaaaaaaaaaaaa") 55)))
+         (sr-old (qv1/os-net-quic-check-stateless-reset
+                   c-repl port 1 (cat (rep-byte 64 0 5 (strbuf-new 5)) "aaaaaaaaaaaaaaaa") 0))
+         (c-rot (rotate-cids-loop c-est port 1 101))
+         (ok (chk (and (res/err-p e-rpt) (res/ok-p r-same) (res/err-p e-conf)
+                       (not (cdr sr-old))
+                       (fx<= (len (qv1/quicconn-cids c-rot)) 2))
+                  "NEW_CONNECTION_ID enforces rpt<=seq, no conflict/resurrection, and O(1) list bound" ok))
+         ;; 3. CRYPTO frame offset & cap enforcement (off+len > 16384 rejected; retransmit ignored)
+         (e-coff (qv1/os-net-quic-apply-frame c-est port (qa/QUIC-SPACE-HANDSHAKE)
+                                              (qv1/QFrmCrypto 20000 "X") 60))
+         (rx-hs0 (qv1/quicspacestate-crypto-rx-bytes (qv1/quicconn-hs-sp c-est)))
+         (c-cret (res/ok-val (qv1/os-net-quic-apply-frame c-est port (qa/QUIC-SPACE-HANDSHAKE)
+                                                          (qv1/QFrmCrypto 0 "DUP") 61)))
+         (ok (chk (and (res/err-p e-coff)
+                       (fx= (qv1/quicspacestate-crypto-rx-bytes (qv1/quicconn-hs-sp c-cret)) rx-hs0))
+                  "CRYPTO frame rejects off+len > cap and ignores retransmitted offsets" ok))
+         ;; 4. RESET_STREAM rejects send-only/invalid stream types & charges connection flow control
+         (e-rs-cu (qv1/os-net-quic-apply-frame c-est port (qa/QUIC-SPACE-1RTT)
+                                               (qv1/QFrmResetStream 2 0 100) 62))
+         (e-rs-sb (qv1/os-net-quic-apply-frame c-est port (qa/QUIC-SPACE-1RTT)
+                                               (qv1/QFrmResetStream 1 0 100) 63))
+         (e-rs-un (qv1/os-net-quic-apply-frame c-est port (qa/QUIC-SPACE-1RTT)
+                                               (qv1/QFrmResetStream 4 0 100) 64))
+         (c-op (car (res/ok-val (qv1/os-net-quic-open-bidi-stream c-est))))
+         (c-rs (res/ok-val (qv1/os-net-quic-apply-frame c-op port (qa/QUIC-SPACE-1RTT)
+                                                        (qv1/QFrmResetStream 0 0 1024) 65)))
+         (ok (chk (and (res/err-p e-rs-cu) (res/err-p e-rs-sb) (res/err-p e-rs-un)
+                       (fx= (qv1/quicflowstate-conn-rx-recvd (qv1/quicconn-flow c-rs)) 1024))
+                  "RESET_STREAM rejects bad stream types and charges connection MAX_DATA delta" ok))
+         ;; 5. CC updates PTO from new srtt1/rvar1, clamps negative ack/loss & huge RTT, 60-bit replay check
+         (c-ack (qv1/os-net-quic-cc-on-ack c-est 1200 50))
+         (c-neg (qv1/os-net-quic-cc-on-ack c-est -500 50))
+         (c-huge (qv1/os-net-quic-cc-on-ack c-est 100 999999999))
+         (sp60 (qv1/make-quicspacestate 100 1 256 0 0 "" nil -1))
+         (ok (chk (and (fx= (qv1/quicccstate-pto-ms (qv1/quicconn-cc c-ack)) 1066)
+                       (fx= (qv1/quicccstate-cwnd (qv1/quicconn-cc c-neg))
+                            (qv1/quicccstate-cwnd (qv1/quicconn-cc c-est)))
+                       (fx= (qv1/quicccstate-pto-ms (qv1/quicconn-cc c-huge)) (qa/QUIC-PTO-MAX-MS))
+                       (res/err-p (qv1/os-net-quic-space-replay-check sp60 60 16)))
+                  "CC uses updated RTT for PTO, clamps negative/huge inputs, and 60-bit replay checks hi limb" ok))
+         ;; 6. Host H3 exchange rejects truncated H3 DATA, RESET_STREAM mid-response, missing FIN, and CRLF headers
+         (qblk (res/ok-val (h3/os-net-h3-qpack-encode-static (list (cons ":status" "200")))))
+         (hfrm (res/ok-val (h3/os-net-h3-encode-frame (h3/H3-FRAME-HEADERS) qblk)))
+         (trunc-resp (cat hfrm (bytes-byte 0) (bytes-byte 100) "abc"))
+         (ok-resp (build-h3-resp-bytes "200" nil "ok"))
+         (auth-tx (qv1/make-quicauthctx 1 1 1 0 1 0))
+         (auth-cl (qv1/make-quicauthctx 1 1 1 0 1 1))
+         (pins (list (rep-byte 42 0 32 (strbuf-new 32))))
+         (qport-ok (make-mock-quic-port "" "" "" "h3" t))
+         (r-trunc (qh/os-net-quic-host-execute-h3-with-io
+                    "93.184.216.34" 443 "h3.example" "GET" "/" nil "" 3 t 4 2000
+                    auth-tx auth-cl pins 1 "0123456789abcdef" (res/Some qport-ok)
+                    (res/Some (make-loopback-udp-fn trunc-resp))))
+         ;; Missing FIN (fin=nil on STREAM 0)
+         (init-pl (encode-frames-list (list (qv1/QFrmCrypto 0 "SH")) (strbuf-new 32)))
+         (p-init (res/ok-val (qh/os-net-quic-host-pack-rx-pkt (qa/QUIC-SPACE-INITIAL) 0 0 "H" init-pl)))
+         (nofin-pl (encode-frames-list (list (qv1/QFrmStream 0 0 nil ok-resp)) (strbuf-new 64)))
+         (p-nofin (res/ok-val (qh/os-net-quic-host-pack-rx-pkt (qa/QUIC-SPACE-1RTT) 0 0 "H" nofin-pl)))
+         (udp-nofin (lambda ((ip str) (p i64) (tx str) (to i64))
+                      (if (fx>= (len tx) (qa/QUIC-INITIAL-MIN-DGRAM))
+                        (let* ((od (sub tx 1 9))
+                               (hs-pl (encode-frames-list (list (qv1/QFrmCrypto 0 (cat "OD:" od))) (strbuf-new 32)))
+                               (p-hs (res/ok-val (qh/os-net-quic-host-pack-rx-pkt (qa/QUIC-SPACE-HANDSHAKE) 0 0 "H" hs-pl))))
+                          (res/Ok (list p-init p-hs)))
+                        (res/Ok (list p-nofin)))))
+         (r-nofin (qh/os-net-quic-host-execute-h3-with-io
+                    "93.184.216.34" 443 "h3.example" "GET" "/" nil "" 3 t 4 2000
+                    auth-tx auth-cl pins 1 "0123456789abcdef" (res/Some qport-ok) (res/Some udp-nofin)))
+         ;; RESET_STREAM mid-response
+         (rst-pl (encode-frames-list (list (qv1/QFrmStream 0 0 nil ok-resp)
+                                           (qv1/QFrmResetStream 0 0 (len ok-resp))) (strbuf-new 64)))
+         (p-rst (res/ok-val (qh/os-net-quic-host-pack-rx-pkt (qa/QUIC-SPACE-1RTT) 0 0 "H" rst-pl)))
+         (udp-rst (lambda ((ip str) (p i64) (tx str) (to i64))
+                    (if (fx>= (len tx) (qa/QUIC-INITIAL-MIN-DGRAM))
+                      (let* ((od (sub tx 1 9))
+                             (hs-pl (encode-frames-list (list (qv1/QFrmCrypto 0 (cat "OD:" od))) (strbuf-new 32)))
+                             (p-hs (res/ok-val (qh/os-net-quic-host-pack-rx-pkt (qa/QUIC-SPACE-HANDSHAKE) 0 0 "H" hs-pl))))
+                        (res/Ok (list p-init p-hs)))
+                      (res/Ok (list p-rst)))))
+         (r-rst (qh/os-net-quic-host-execute-h3-with-io
+                  "93.184.216.34" 443 "h3.example" "GET" "/" nil "" 3 t 4 2000
+                  auth-tx auth-cl pins 1 "0123456789abcdef" (res/Some qport-ok) (res/Some udp-rst)))
+         ;; CRLF in request header value rejected fail-closed ERR_ARG
+         (r-crlf (qh/os-net-quic-host-execute-h3-with-io
+                   "93.184.216.34" 443 "h3.example" "GET" "/" (list (cons "x-test" "ok\r\nevil: 1")) ""
+                   3 t 4 2000 auth-tx auth-cl pins 1 "0123456789abcdef"
+                   (res/Some qport-ok) (res/Some (make-loopback-udp-fn ok-resp))))
+         ;; Forbidden proxy-connection & te: chunked dropped cleanly while valid request succeeds
+         (r-clean (qh/os-net-quic-host-execute-h3-with-io
+                    "93.184.216.34" 443 "h3.example" "GET" "/"
+                    (list (cons "proxy-connection" "keep-alive") (cons "te" "chunked") (cons "x-ok" "yes"))
+                    "" 3 t 4 2000 auth-tx auth-cl pins 1 "0123456789abcdef"
+                    (res/Some qport-ok) (res/Some (make-loopback-udp-fn ok-resp))))
+         (ok (chk (and (res/err-p r-trunc) (res/err-p r-nofin) (res/err-p r-rst)
+                       (res/err-p r-crlf) (equal (res/err-err r-crlf) "ERR_ARG")
+                       (res/ok-p r-clean))
+                  "H3 host rejects truncated DATA, missing FIN, RESET_STREAM, CRLF headers, and strips forbidden headers" ok)))
+    ok))
+
 ;; Main entry point executing all Wave anet-v3-3 QUIC v1 / HTTP/3 test suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !try)
   (let* ((ok t)
@@ -1025,7 +1166,8 @@
          (ok (test-reg-auth-pins-alpn-cids ok))
          (ok (test-reg-space-retry-stream ok))
          (ok (test-reg-1rtt-reset-host-limits ok))
-         (ok (test-reg-ku-retry-close-l2 ok)))
+         (ok (test-reg-ku-retry-close-l2 ok))
+         (ok (test-reg-adversarial-hardening ok)))
     (if ok
       (progn (print "[PASS] run_os_net_quic_v1_test: all Wave anet-v3-3 QUIC v1 & HTTP/3 gates passed") 0)
       1)))
