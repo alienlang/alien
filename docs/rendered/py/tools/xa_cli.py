@@ -1181,7 +1181,7 @@ def xac_active_non_compile_flag(opts: XacOpts) -> Any:
     else:
         return None
 
-# Reject modes that do not compile user code through a verified native backend.
+# Reject modes that do not compile user code through a verified backend.
 # local
 def xac_verify_ir_conflict_err(opts: XacOpts) -> Any:
     if al_truthy(opts.get("verify-ir")):
@@ -1191,10 +1191,7 @@ def xac_verify_ir_conflict_err(opts: XacOpts) -> Any:
                 ("--check-only" if al_truthy(opts.get("check-only")) else None),
                 lambda: al_or(
                     ("--assemble" if al_truthy(opts.get("assemble")) else None),
-                    lambda: al_or(
-                        ("--acr" if al_truthy(opts.get("acr")) else None),
-                        lambda: ("--target wasm32" if al_truthy(xac_wasm_target_p(opts)) else None)
-                    )
+                    lambda: ("--acr" if al_truthy(opts.get("acr")) else None)
                 )
             )
         )

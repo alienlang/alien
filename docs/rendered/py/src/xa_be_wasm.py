@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 260 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 261 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -3600,10 +3600,10 @@ def xa_be_wasm_wasi_imports(wasi):
     else:
         return None
 
-# Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
+# Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`) and `check-p` (`--verify-ir`).
 # Lowering marks modules with validated extern-c imports privileged for FFI.
 # !caps: (!fs-ro !exec !try)
-def xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, shake_p):
+def xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, shake_p, check_p):
     ffi_priv_p = (xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged") if pairp(exts) else None)
     check = xa_air_verify_mod_opts(lmod, ffi_priv_p)
     _ = (True if al_truthy(head(check)) else raise_err(xa_air_drv_join_errs(nth(1, check), "")))
@@ -3861,7 +3861,15 @@ def xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p,
             )
         )
     ]
-    return xa_obj_wasm_emit(spec)
+    out_bytes = xa_obj_wasm_emit(spec)
+    if al_truthy(check_p):
+        xa_be_wasm_verify_ir_mod(ufns, out_bytes, mc6)
+    return out_bytes
+
+# Compatibility wrapper over `xa-be-wasm-compile-mod-opts-v` with `check-p = nil`.
+# !caps: (!fs-ro !exec !try)
+def xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, shake_p):
+    return xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, shake_p, None)
 
 # Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
 # !caps: (!fs-ro !exec !try)

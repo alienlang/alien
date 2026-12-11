@@ -1480,6 +1480,56 @@
         (xav-a64-dump "xfn_r181b15" '((lbl "xfn_r181b15") (udiv32 18 0 1) (ret)))
         "xfn_r181b15@1: forbidden write to platform register x18"))))
 
+;; Negative AArch64 fixtures: inter-procedural live-in argument-mask leaks across `bl` and tail `b`,
+;; call-clobbered dead argument leaks into user callees, and `raw-mv` `ret` returning a call-clobbered dead `x1`.
+(def- xav-a64-neg-m8-interproc-cases () -> list
+  (let ((callee-x1 (list "xfn_m8_c1" 0 0 nil '((lbl "xfn_m8_c1") (mov-rr 0 1) (ret))))
+        (callee-x2 (list "xfn_m8_c2" 0 0 nil '((lbl "xfn_m8_c2") (mov-rr 0 2) (ret))))
+        (clob (list "xfn_m8_w" 0 0 nil '((lbl "xfn_m8_w") (movz 0 8 0) (ret)))))
+    (list
+      (list "a64-neg-m8-interproc-bl-ptr" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_m8_01" 0 16 nil
+                  '((lbl "xfn_m8_01") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (mov-rr 1 29)
+                    (bl "xfn_m8_c1") (ldp-post 29 30 31 2) (ret)))
+                callee-x1))
+        "frame/stack/TC pointer passed in x1 to xfn_m8_c1")
+      (list "a64-neg-m8-interproc-tail-b-ptr" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_m8_02" 0 0 nil
+                  '((lbl "xfn_m8_02") (movz 0 8 0) (mov-rr 2 28) (b "xfn_m8_c2")))
+                callee-x2))
+        "frame/stack/TC pointer passed in x2 to xfn_m8_c2")
+      (list "a64-neg-m8-interproc-bl-cd" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_m8_03" 0 16 nil
+                  '((lbl "xfn_m8_03") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (bl "xfn_m8_w")
+                    (mov-rr 1 3) (bl "xfn_m8_c1") (ldp-post 29 30 31 2) (ret)))
+                clob callee-x1))
+        "call-clobbered dead register passed in x1 to xfn_m8_c1")
+      (list "a64-neg-m8-raw-mv-ret-cd" t
+        (list 'xa-air-a64-mir-dump "a64-o2" nil
+          '(air-module module (attrs target-independent)
+             (func rmv_leak () -> (val val)
+               (attrs raw-mv closed-world)
+               (block entry ()
+                 (= (v0 val) (h.const (i 1)))
+                 (= (v1 val) (h.const (i 2)))
+                 (ret v0 v1)))
+             (func helper () -> (val)
+               (attrs loop-opt)
+               (block entry ()
+                 (= (v0 val) (h.const (i 1)))
+                 (ret v0))))
+          (list
+            (list "xfn_m8_04" 0 16 nil
+              '((lbl "xfn_m8_04") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_m8_w")
+                (movz 0 8 0) (ldp-post 29 30 31 2) (ret)) nil
+              '(ev 1 (air-fn "rmv_leak") (tier2-v1 (sig (params) (rets val val) (raw-mv))
+                (layout) 0 0 (entry-copy 0 0) (calls))))
+            clob))
+        "ret returns a call-clobbered dead register in x1"))))
+
 ;; Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 (def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
@@ -1509,7 +1559,7 @@
                                                           (append (xav-a64-isr-x9-neg-cases)
                                                             (append (xav-a64-neg-frame-link-cases)
                                                               (append (xav-a64-neg-tc-link-cases)
-                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (append (xav-a64-neg-r191i-cases) (xav-a64-neg-csp-cases)))))))))))))))))))))))))))))))))))))))))))))))))))))))
+                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (append (xav-a64-neg-r191i-cases) (append (xav-a64-neg-m8-interproc-cases) (xav-a64-neg-csp-cases))))))))))))))))))))))))))))))))))))))))))))))))))))))))
         (poss (xav-a64-acr-pos (xav-pol-acr-public)
                 (append (xav-a64-pos-cases)
                   (append (xav-a64-b4-pos-cases)
