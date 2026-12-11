@@ -1,0 +1,232 @@
+;;; tests/audio_rt/plugin_shim_test.aln -- effectful runner compiling and verifying Phase 3 Track A3
+;;; industry plugin adapters & Windows WASAPI shim (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md §§4.2–4.4):
+;;;   1. Builds a real loadable `.so` CLAP v1.2 plugin wrapping W1 (`biquad8`), W3 (`synth64`), W5 (`freeverb`);
+;;;   2. Symbol-audits `adsp_auv3_render_c.o` (`nm -u`: zero ObjC/ARC/Swift/heap/locks/`__atomic_*` libcalls);
+;;;   3. Runs CLAP + AUv3 pure-C render helper + WASAPI mock COM harness under:
+;;;      - `LD_PRELOAD=libadsp_rt_interpose.so` (zero malloc/lock/sleep/I/O inside every RT callback),
+;;;      - UBSan trap (`-g -fsanitize=undefined -fsanitize-trap=undefined`),
+;;;      - Valgrind (`--fair-sched=yes --error-exitcode=42 --leak-check=full`);
+;;;   4. Optional Apple SDK syntax check on `adsp_auv3.m` (`[SKIP]` when `xcrun` is absent).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.kernels_w2 :as kw2)
+(import audio_rt.kernels_w4 :as kw4)
+(import audio_rt.emit_c11 :as c11)
+
+;; Locate Alien checkout root from `ALIEN_AUDIO_RT_ROOT` or cwd.
+(def- find-root ((dir (? str))) -> str (!fs-ro !exec)
+  (let ((env-r (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+    (if (and (not (null env-r)) (not (equal env-r ""))) env-r (find-root-up dir))))
+
+;; Walk upward looking for `ext/audio_rt/clap/adsp_clap_adapter.h`.
+(def- find-root-up ((dir (? str))) -> str (!fs-ro)
+  (cond
+    ((or (null dir) (equal dir "")) ".")
+    ((sh/file-p (sh/path-join dir "ext/audio_rt/clap/adsp_clap_adapter.h")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+
+;; Probe a host binary on PATH.
+(def- find-tool ((name str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+    (if (fx= (at r 0) 0)
+      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+      nil)))
+
+;; Generate the real loadable CLAP v1.2 `.so` plugin C source wrapping W1, W3, and W5.
+(def- clap-so-source () -> str
+  (cat
+    "#include <string.h>\n"
+    "#include \"adsp_abi.h\"\n"
+    "#include \"native/adsp_gate.h\"\n"
+    "#include \"clap/adsp_clap_adapter.h\"\n\n"
+    "ADSP_DECLARE_KERNEL(adsp_w1_biquad8);\n"
+    "ADSP_DECLARE_KERNEL(adsp_w3_synth64);\n"
+    "ADSP_DECLARE_KERNEL(adsp_w5_freeverb);\n\n"
+    "static const char *const k_fx_feats[] = {\"audio-effect\", NULL};\n"
+    "static const char *const k_syn_feats[] = {\"instrument\", \"synthesizer\", NULL};\n\n"
+    "static const struct adsp_param_desc k_w3_params[6] = {\n"
+    "  {128u, \"svf_g\", 0.01, 1.5, 0.25}, {129u, \"svf_k\", 0.1, 2.0, 0.8},\n"
+    "  {130u, \"atk\", 0.0001, 1.0, 0.01}, {131u, \"dec\", 0.0001, 1.0, 0.002},\n"
+    "  {132u, \"sus\", 0.0, 1.0, 0.7},     {133u, \"rel\", 0.0001, 1.0, 0.005}\n"
+    "};\n"
+    "static const struct adsp_note_map k_w3_notes = {64u, 0u, 1u, 64u, 0u, ADSP_PARAM_NONE, ADSP_PITCH_DT_NORM};\n"
+    "static const struct adsp_param_desc k_w5_params[6] = {\n"
+    "  {0u, \"room_size\", 0.0, 1.0, 0.5}, {1u, \"damping\", 0.0, 1.0, 0.5},\n"
+    "  {2u, \"wet_level\", 0.0, 1.0, 0.33}, {3u, \"dry_level\", 0.0, 1.0, 0.4},\n"
+    "  {4u, \"width\", 0.0, 1.0, 1.0}, {5u, \"freeze\", 0.0, 1.0, 0.0}\n"
+    "};\n"
+    "static const struct adsp_plugin_desc k_descs[3] = {\n"
+    "  {ADSP_ABI_VERSION_V1, \"org.alien.audio_rt.w1_biquad8\", \"W1 Biquad8\", 0u, NULL, NULL, 1u},\n"
+    "  {ADSP_ABI_VERSION_V1, \"org.alien.audio_rt.w3_synth64\", \"W3 Synth64\", 6u, k_w3_params, &k_w3_notes, 1u},\n"
+    "  {ADSP_ABI_VERSION_V1, \"org.alien.audio_rt.w5_freeverb\", \"W5 Freeverb\", 6u, k_w5_params, NULL, 1u}\n"
+    "};\n"
+    "static const clap_plugin_descriptor_t k_cdescs[3] = {\n"
+    "  {{1u, 2u, 0u}, \"org.alien.audio_rt.w1_biquad8\", \"W1 Biquad8\", \"Alien\", \"\", \"\", \"\", \"1.0\", \"EQ8\", k_fx_feats},\n"
+    "  {{1u, 2u, 0u}, \"org.alien.audio_rt.w3_synth64\", \"W3 Synth64\", \"Alien\", \"\", \"\", \"\", \"1.0\", \"Synth64\", k_syn_feats},\n"
+    "  {{1u, 2u, 0u}, \"org.alien.audio_rt.w5_freeverb\", \"W5 Freeverb\", \"Alien\", \"\", \"\", \"\", \"1.0\", \"Freeverb\", k_fx_feats}\n"
+    "};\n"
+    "static uint32_t fac_count(const clap_plugin_factory_t *f) { (void)f; return 3u; }\n"
+    "static const clap_plugin_descriptor_t *fac_desc(const clap_plugin_factory_t *f, uint32_t i) {\n"
+    "  (void)f; return (i < 3u) ? &k_cdescs[i] : NULL;\n"
+    "}\n"
+    "static const clap_plugin_t *fac_create(const clap_plugin_factory_t *f, const clap_host_t *h, const char *id) {\n"
+    "  (void)f; if (!id) return NULL;\n"
+    "  if (strcmp(id, k_cdescs[0].id) == 0) {\n"
+    "    struct adsp_kernel_vtable vt = ADSP_KERNEL_VTABLE(adsp_w1_biquad8);\n"
+    "    return adsp_clap_plugin_create(&vt, &k_descs[0], &k_cdescs[0], h, 500000000ull);\n"
+    "  }\n"
+    "  if (strcmp(id, k_cdescs[1].id) == 0) {\n"
+    "    struct adsp_kernel_vtable vt = ADSP_KERNEL_VTABLE(adsp_w3_synth64);\n"
+    "    return adsp_clap_plugin_create(&vt, &k_descs[1], &k_cdescs[1], h, 500000000ull);\n"
+    "  }\n"
+    "  if (strcmp(id, k_cdescs[2].id) == 0) {\n"
+    "    struct adsp_kernel_vtable vt = ADSP_KERNEL_VTABLE(adsp_w5_freeverb);\n"
+    "    return adsp_clap_plugin_create(&vt, &k_descs[2], &k_cdescs[2], h, 500000000ull);\n"
+    "  }\n"
+    "  return NULL;\n"
+    "}\n"
+    "static const clap_plugin_factory_t k_factory = {fac_count, fac_desc, fac_create};\n"
+    "static bool entry_init(const char *p) { (void)p; return true; }\n"
+    "static void entry_deinit(void) {}\n"
+    "static const void *entry_get_factory(const char *id) {\n"
+    "  return (id && strcmp(id, CLAP_PLUGIN_FACTORY_ID) == 0) ? &k_factory : NULL;\n"
+    "}\n"
+    "__attribute__((visibility(\"default\"))) const clap_plugin_entry_t clap_entry = {\n"
+    "  {1u, 2u, 0u}, entry_init, entry_deinit, entry_get_factory\n"
+    "};\n"))
+
+;; Check whether `nm -u` output contains any forbidden RT/ObjC/heap/lock/atomic-libcall symbol.
+(def- has-forbidden-sym-p ((nm-out str) (forb (list str))) -> (? str)
+  (cond
+    ((null forb) nil)
+    ((s/contains nm-out (car forb)) (car forb))
+    (t (has-forbidden-sym-p nm-out (cdr forb)))))
+
+;; Compile `adsp_auv3_render_c.c` to `.o` and audit its undefined symbols (`nm -u`).
+(def- audit-auv3-render-symbols ((clang str) (root str) (tmp str)) -> i64 (!io !fs-ro !exec)
+  (let* ((inc (sh/path-join root "ext/audio_rt"))
+         (obj (sh/path-join tmp "adsp_auv3_render_c.o"))
+         (cr (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+                                "-c" (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_c.c")
+                                "-o" obj) "")))
+    (if (not (fx= (at cr 0) 0))
+      (progn (print-err (cat "[FAIL] compile adsp_auv3_render_c.c:\n" (at cr 2))) 1)
+      (if-some (nm (find-tool "nm"))
+        (let* ((nr (sh/exec-cmd (list nm "-u" obj) ""))
+               (forb (list "objc_msgSend" "objc_" "swift_" "malloc" "calloc" "realloc" "free"
+                           "pthread_" "__atomic_"))
+               (hit (has-forbidden-sym-p (at nr 1) forb)))
+          (cond
+            ((not (fx= (at nr 0) 0)) (progn (print-err (cat "[FAIL] nm -u:\n" (at nr 2))) 1))
+            ((not (null hit))
+             (progn (print-err (cat "[FAIL] adsp_auv3_render_c.o contains forbidden symbol: " hit "\n" (at nr 1))) 1))
+            (t (progn (print "[OK] plugin_shim_test (adsp_auv3_render_c.o symbol audit: zero ObjC/ARC/Swift/heap/lock/__atomic_*)") 0))))
+        (progn (print "[SKIP] plugin_shim_test (auv3 symbol audit): nm not found") 0)))))
+
+;; Build both the loadable CLAP `.so` plugin and the test driver binary, then run under optional `LD_PRELOAD`.
+(def- build-and-run-mode ((clang str) (root str) (tmp str) (k1 str) (k3 str) (k5 str) (bsrc str)
+                          (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs-ro !exec)
+  (let* ((inc (sh/path-join root "ext/audio_rt"))
+         (clap-so (sh/path-join tmp (cat "libadsp_clap_" tag ".so")))
+         (bin (sh/path-join tmp (cat "plugin_shim_" tag)))
+         (so-srcs (list (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                        (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
+                        bsrc k1 k3 k5))
+         (so-cmd (append (list clang "-shared" "-fPIC" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                               "-Wno-unused-parameter" (cat "-I" inc))
+                         (append extra-cc (append so-srcs (list "-pthread" "-lm" "-o" clap-so)))))
+         (r-so (sh/exec-cmd so-cmd "")))
+    (if (not (fx= (at r-so 0) 0))
+      (progn (print-err (cat "[FAIL] compile CLAP .so (" tag "):\n" (at r-so 2))) 1)
+      (let* ((bin-srcs (list (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                             (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
+                             (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
+                             (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_c.c")
+                             (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c")
+                             (sh/path-join root "tests/audio_rt/plugin_shim_test.c")
+                             k1 k3 k5))
+             (bin-cmd (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                    "-Wno-unused-parameter" (cat "-I" inc))
+                              (append extra-cc (append bin-srcs (list "-ldl" "-pthread" "-lm" "-o" bin)))))
+             (r-bin (sh/exec-cmd bin-cmd "")))
+        (if (not (fx= (at r-bin 0) 0))
+          (progn (print-err (cat "[FAIL] compile plugin_shim (" tag "):\n" (at r-bin 2))) 1)
+          (let* ((run-cmd (if (equal preload "")
+                            (list bin clap-so)
+                            (list "sh" "-c" (cat "LD_PRELOAD=" preload " " bin " " clap-so))))
+                 (rr (sh/exec-cmd run-cmd "")))
+            (if (fx= (at rr 0) 0)
+              (progn (print (cat "[OK] plugin_shim_test (" tag ")")) 0)
+              (progn (print-err (cat "[FAIL] run " tag " (rc=" (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) 1))))))))
+
+;; Run `bin clap-so` under Valgrind `--fair-sched=yes --leak-check=full` when available.
+(def- run-valgrind ((bin str) (clap-so str)) -> i64 (!io !exec)
+  (if-some (vg (find-tool "valgrind"))
+    (let ((r (sh/exec-cmd (list vg "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
+                                "--errors-for-leak-kinds=definite,indirect,possible" bin clap-so) "")))
+      (if (fx= (at r 0) 0)
+        (progn (print "[OK] plugin_shim_test (valgrind --fair-sched=yes memcheck + leak-free)") 0)
+        (progn (print-err (cat "[FAIL] valgrind:\n" (at r 1) (at r 2))) 1)))
+    (progn (print "[SKIP] plugin_shim_test (valgrind): valgrind not found") 0)))
+
+;; Optional Apple SDK compile check for `ext/audio_rt/apple/adsp_auv3.m`.
+(def- probe-apple-auv3 ((root str)) -> i64 (!io !exec)
+  (if-some (xc (find-tool "xcrun"))
+    (let ((r (sh/exec-cmd (list xc "clang" "-fobjc-arc" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                                (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                (sh/path-join root "ext/audio_rt/apple/adsp_auv3.m")) "")))
+      (if (fx= (at r 0) 0)
+        (progn (print "[OK] plugin_shim_test (Apple SDK adsp_auv3.m)") 0)
+        (progn (print-err (cat "[FAIL] Apple SDK adsp_auv3.m:\n" (at r 2))) 1)))
+    (progn (print "[SKIP] plugin_shim_test (Apple SDK adsp_auv3.m): xcrun not found") 0)))
+
+;; Entry point: emit W1/W3/W5 C11, build RT interposer, audit AUv3 render symbols, run interposer/UBSan/Valgrind.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((root (find-root (sh/cwd))))
+    (if-some (clang (find-tool "clang"))
+      (sh/with-temp-dir "adsp-plugin-shim"
+        (lambda ((tmp str)) -> i64
+          (let ((e1 (c11/emit-c11 (kw1/w1-biquad8 t)))
+                (e3 (c11/emit-c11 (kw2/w3-synth64 t)))
+                (e5 (c11/emit-c11 (kw4/w5-freeverb t))))
+            (match e1
+              ((res/Err m) (progn (print-err (cat "[FAIL] emit-c11 W1: " m)) 1))
+              ((res/Ok c1)
+               (match e3
+                 ((res/Err m) (progn (print-err (cat "[FAIL] emit-c11 W3: " m)) 1))
+                 ((res/Ok c3)
+                  (match e5
+                    ((res/Err m) (progn (print-err (cat "[FAIL] emit-c11 W5: " m)) 1))
+                    ((res/Ok c5)
+                     (let* ((abs-tmp (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
+                            (k1 (sh/path-join abs-tmp "adsp_w1_biquad8.c"))
+                            (k3 (sh/path-join abs-tmp "adsp_w3_synth64.c"))
+                            (k5 (sh/path-join abs-tmp "adsp_w5_freeverb.c"))
+                            (bsrc (sh/path-join abs-tmp "adsp_clap_bundle.c"))
+                            (iso-so (sh/path-join abs-tmp "libadsp_rt_interpose.so"))
+                            (_ (write-file k1 c1))
+                            (_ (write-file k3 c3))
+                            (_ (write-file k5 c5))
+                            (_ (write-file bsrc (clap-so-source)))
+                            (iso (sh/exec-cmd (list clang "-shared" "-fPIC" "-O2" "-Wall" "-Wextra"
+                                                    (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
+                                                    "-ldl" "-pthread" "-o" iso-so) "")))
+                       (if (not (fx= (at iso 0) 0))
+                         (progn (print-err (cat "[FAIL] interposer compile:\n" (at iso 2))) 1)
+                         (let* ((r-sym (audit-auv3-render-symbols clang root abs-tmp))
+                                (r-int (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc "rt_interpose"
+                                                           (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" iso-so
+                                                                 (cat "-Wl,-rpath," abs-tmp))
+                                                           iso-so))
+                                (r-ub (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc "ubsan_trap"
+                                                          (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") ""))
+                                (r-vg (if (fx= r-ub 0)
+                                        (run-valgrind (sh/path-join abs-tmp "plugin_shim_ubsan_trap")
+                                                      (sh/path-join abs-tmp "libadsp_clap_ubsan_trap.so"))
+                                        1))
+                                (r-apl (probe-apple-auv3 root)))
+                           (fx+ r-sym (fx+ r-int (fx+ r-ub (fx+ r-vg r-apl))))))))))))))))
+      (progn (print "[SKIP] plugin_shim_test: clang not found") 0))))
