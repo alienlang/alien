@@ -3,19 +3,22 @@
 ;;; Pure (`--caps none --strict-types`). Validates decoded header lists of requests, responses and trailers:
 ;;; pseudo-header fields (only the defined ones, each at most once, all before regular fields, :protocol only with
 ;;; SETTINGS_ENABLE_CONNECT_PROTOCOL and as a non-empty token, no SP/HTAB in :scheme, :authority, :path,
-;;; :protocol or Host), CONNECT and extended CONNECT shapes (non-empty :authority), an RFC 3986 :scheme compared
-;;; case-insensitively, :path and authority rules for http/https (an :authority or Host, neither empty nor with
-;;; userinfo), a 3-digit :status other than 101, lowercase token field names, RFC 9110 field values (no NUL, CR, LF or
-;;; other controls, no leading or trailing SP/HTAB), forbidden connection-specific fields (connection, proxy-connection,
-;;; keep-alive, transfer-encoding, upgrade; te other than "trailers"), a single Host that agrees with :authority, and
-;;; Content-Length (digits only, duplicates must agree). Every check returns an error message ("" when valid) and
-;;; never raises.
+;;; :protocol or Host), CONNECT (RFC 9113 Section 8.5 valid host:port :authority) and extended CONNECT shapes
+;;; (valid non-empty :authority), an RFC 3986 :scheme compared case-insensitively, :path and RFC 3986/9110
+;;; authority/Host syntax for http/https (an :authority or Host, neither empty nor with userinfo, path, query,
+;;; fragment or invalid port), a 3-digit :status other than 101 (forbidding Content-Length on 1xx and 204),
+;;; lowercase token field names, RFC 9110 field values (no NUL, CR, LF or other controls, no leading or trailing
+;;; SP/HTAB), forbidden connection-specific fields (connection, proxy-connection, keep-alive, transfer-encoding,
+;;; upgrade; te other than "trailers"), forbidden trailer fields (content-length, host, te), a single Host that
+;;; agrees with :authority, and Content-Length (digits only, duplicates must agree). Every check returns an error
+;;; message ("" when valid) and never raises.
 
 (module http2_fields
   (export h2-field-name-valid h2-field-value-valid h2-validate-request h2-validate-response h2-validate-trailers
           h2-validate-fields)
 
   (import hpack :as hp)
+  (import http1_lex :as h1x)
 
   ;; True for an RFC 9110 tchar that is not an uppercase letter.
   (def- name-byte-ok ((b i64)) -> bool
@@ -117,13 +120,18 @@
                        ((32) (scan-with-status s2 v))
                        (else s2))))))))
 
-  ;; Records a regular field.
-  (def- scan-regular-field ((sc Scan) (nm str) (v str)) -> (values str Scan)
+  ;; True for a framing or routing field that RFC 9110 Section 6.5.1 forbids in trailers.
+  (def- forbidden-trailer ((nm str)) -> bool
+    (or (equal nm "content-length") (equal nm "host") (equal nm "te")))
+
+  ;; Records a regular field; trailers forbids framing/routing fields (content-length, host, te).
+  (def- scan-regular-field ((sc Scan) (nm str) (v str) (trailers bool)) -> (values str Scan)
     (let ((s2 (if (scan-regular sc) sc (scan-with-regular sc t))))
       (cond
         ((not (h2-field-name-valid nm)) (values (cat "invalid field name " nm) sc))
         ((not (h2-field-value-valid v)) (values (cat "invalid value for field " nm) sc))
         ((connection-specific nm) (values (cat "connection-specific field " nm) sc))
+        ((and trailers (forbidden-trailer nm)) (values (cat "forbidden trailer field " nm) sc))
         ((and (equal nm "te") (not (equal v "trailers"))) (values "te field other than \"trailers\"" sc))
         ((equal nm "content-length")
          (let ((n (digits-value v 0 0)))
@@ -135,11 +143,13 @@
          (cond
            ((scan-has-host s2) (values "duplicate host field" sc))
            ((not (no-blank v)) (values "whitespace in host" sc))
+           ((not (fx< (string-find v "@" 0) 0)) (values "host with userinfo" sc))
+           ((not (h1x/valid-host-value? v)) (values "invalid host field" sc))
            (t (values "" (scan-with-has-host (scan-with-host s2 v) t)))))
         (t (values "" s2)))))
 
-  ;; Scans every field in order; allowed is the legal pseudo-header mask.
-  (def- scan-loop ((fs (list hp/HpackField)) (sc Scan) (allowed i64)) -> (values str Scan)
+  ;; Scans every field in order; allowed is the legal pseudo-header mask, trailers enables trailer field bans.
+  (def- scan-loop ((fs (list hp/HpackField)) (sc Scan) (allowed i64) (trailers bool)) -> (values str Scan)
     (if (null fs)
       (values "" sc)
       (let* ((f (car fs))
@@ -147,8 +157,8 @@
         (bind ((err str) (s2 Scan))
               (if (and (fx> (len nm) 0) (fx= (byte nm 0) 58))
                 (scan-pseudo sc nm (hp/hpackfield-value f) allowed)
-                (scan-regular-field sc nm (hp/hpackfield-value f)))
-          (if (equal err "") (scan-loop (cdr fs) s2 allowed) (values err s2))))))
+                (scan-regular-field sc nm (hp/hpackfield-value f) trailers))
+          (if (equal err "") (scan-loop (cdr fs) s2 allowed trailers) (values err s2))))))
 
   ;; Fresh scan state.
   (def- scan0 () -> Scan
@@ -182,34 +192,49 @@
       "host field differs from :authority"
       ""))
 
-  ;; A plain CONNECT (RFC 9113 Section 8.5): no :scheme or :path and a non-empty :authority.
+  ;; True when a validated host[:port] value carries an explicit :port (required for plain CONNECT, RFC 9110 Section 9.3.6).
+  (def- has-port? ((s str)) -> bool
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) nil)
+        ((fx= (byte s 0) 91)
+         (let ((rb (bytes-find-byte s 1 93)))
+           (and (fx> rb 1) (fx< (fx+ rb 2) n) (fx= (byte s (fx+ rb 1)) 58))))
+        (t (fx>= (bytes-find-byte s 0 58) 0)))))
+
+  ;; A plain CONNECT (RFC 9113 Section 8.5): no :scheme or :path and a valid host:port :authority.
   (def- connect-shape ((sc Scan)) -> str
-    (cond
-      ((not (fx= (fxand (scan-mask sc) 10) 0)) "CONNECT request with :scheme or :path")
-      ((or (fx= (fxand (scan-mask sc) 4) 0) (equal (scan-authority sc) "")) "CONNECT request without a non-empty :authority")
-      (t (host-shape sc))))
+    (let ((auth (scan-authority sc)))
+      (cond
+        ((not (fx= (fxand (scan-mask sc) 10) 0)) "CONNECT request with :scheme or :path")
+        ((or (fx= (fxand (scan-mask sc) 4) 0) (equal auth "")) "CONNECT request without a non-empty :authority")
+        ((not (fx< (string-find auth "@" 0) 0)) ":authority with userinfo")
+        ((or (not (h1x/valid-host-value? auth)) (not (has-port? auth))) "invalid CONNECT :authority")
+        ((and (scan-has-host sc) (equal (scan-host sc) "")) "empty host field")
+        (t (host-shape sc)))))
 
   ;; Requests with a target (extended CONNECT included): a valid :scheme compared case-insensitively with http and
-  ;; https, a non-empty :path, an authority that is present and non-empty for http(s) and extended CONNECT, no userinfo.
+  ;; https, a non-empty :path, a valid host[:port] authority for http(s) and extended CONNECT, no userinfo.
   (def- target-shape ((sc Scan) (method str)) -> str
     (let* ((m (scan-mask sc))
            (path (scan-path sc))
            (scheme (string-downcase (scan-scheme sc)))
            (web (or (equal scheme "http") (equal scheme "https")))
-           (auth (not (fx= (fxand m 4) 0))))
+           (ext (not (fx= (fxand m 16) 0)))
+           (auth (not (fx= (fxand m 4) 0)))
+           (av (scan-authority sc)))
       (cond
         ((not (fx= (fxand m 10) 10)) "missing :scheme or :path")
         ((not (scheme-valid scheme)) "invalid :scheme")
         ((equal path "") "empty :path")
         ((and web (not (fx= (byte path 0) 47)) (not (and (equal path "*") (equal method "OPTIONS"))))
          ":path must start with / (or be * for OPTIONS)")
-        ((and (not (fx= (fxand m 16) 0)) (or (not auth) (equal (scan-authority sc) "")))
-         "extended CONNECT without a non-empty :authority")
+        ((and ext (or (not auth) (equal av ""))) "extended CONNECT without a non-empty :authority")
         ((and web (not auth) (not (scan-has-host sc))) "missing :authority and host")
-        ((and web auth (equal (scan-authority sc) "")) "empty :authority")
+        ((and web auth (equal av "")) "empty :authority")
         ((and web (scan-has-host sc) (equal (scan-host sc) "")) "empty host field")
-        ((and web (not (fx< (string-find (scan-authority sc) "@" 0) 0))) ":authority with userinfo")
-        ((and web (scan-has-host sc) (not (fx< (string-find (scan-host sc) "@" 0) 0))) "host with userinfo")
+        ((and (or web ext) auth (not (fx< (string-find av "@" 0) 0))) ":authority with userinfo")
+        ((and (or web ext) auth (not (h1x/valid-host-value? av))) "invalid :authority")
         (t (host-shape sc)))))
 
   ;; Checks the request-specific rules on a completed scan.
@@ -229,14 +254,14 @@
   ;; Validates a request header list; returns (values error method content-length) with error "" when valid and
   ;; content-length -1 when absent. protocol enables RFC 8441 :protocol.
   (def h2-validate-request ((fs (list hp/HpackField)) (protocol bool)) -> (values str str i64)
-    (bind ((err str) (sc Scan)) (scan-loop fs (scan0) 31)
+    (bind ((err str) (sc Scan)) (scan-loop fs (scan0) 31 nil)
       (if (equal err "")
         (values (request-shape sc protocol) (scan-method sc) (scan-clen sc))
         (values err "" -1))))
 
   ;; Validates a response header list; returns (values error status content-length).
   (def h2-validate-response ((fs (list hp/HpackField))) -> (values str i64 i64)
-    (bind ((err str) (sc Scan)) (scan-loop fs (scan0) 32)
+    (bind ((err str) (sc Scan)) (scan-loop fs (scan0) 32 nil)
       (let ((st (scan-status sc)))
         (cond
           ((not (equal err "")) (values err 0 -1))
@@ -245,13 +270,16 @@
                (cond
                  ((or (fx< code 100) (fx> code 599)) (values "invalid :status" 0 -1))
                  ((fx= code 101) (values ":status 101 is not allowed in HTTP/2" 0 -1))
+                 ((and (fx>= (scan-clen sc) 0) (or (fx< code 200) (fx= code 204)))
+                  (values "content-length is not allowed in 1xx or 204 responses" 0 -1))
                  (t (values "" code (scan-clen sc))))))))))
 
-  ;; Validates a trailer section: regular fields only.
+  ;; Validates a trailer section: regular fields only, forbidding framing and routing fields.
   (def h2-validate-trailers ((fs (list hp/HpackField))) -> str
-    (bind ((err str) (_sc Scan)) (scan-loop fs (scan0) 0)
+    (bind ((err str) (_sc Scan)) (scan-loop fs (scan0) 0 t)
       err))
 
-  ;; Validates regular fields only (for hand-built lists); same as h2-validate-trailers.
+  ;; Validates regular fields only (for hand-built header lists; allows host, content-length and te: trailers).
   (def h2-validate-fields ((fs (list hp/HpackField))) -> str
-    (h2-validate-trailers fs)))
+    (bind ((err str) (_sc Scan)) (scan-loop fs (scan0) 0 nil)
+      err)))
