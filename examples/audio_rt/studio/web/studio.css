@@ -282,6 +282,44 @@ input {
   color: var(--ok);
 }
 
+.seq-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 10px;
+}
+
+.seq-grid {
+  display: grid;
+  grid-template-columns: repeat(16, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.seq-step {
+  min-height: 36px;
+  min-width: 0;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: #131c33;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+
+.seq-step.on {
+  background: linear-gradient(180deg, rgba(56, 189, 248, 0.35), rgba(129, 140, 248, 0.35));
+  border-color: var(--accent);
+  color: var(--fg);
+}
+
+.seq-step.now {
+  box-shadow: 0 0 0 2px var(--ok);
+}
+
 .footer {
   display: flex;
   flex-wrap: wrap;
@@ -305,6 +343,7 @@ input {
   .keyboard { grid-template-columns: repeat(7, minmax(0, 1fr)); }
   .key { min-height: 58px; }
   .eq-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .seq-grid { grid-template-columns: repeat(8, minmax(0, 1fr)); }
 }
 
 @media (max-width: 480px) {

@@ -7457,4 +7457,728 @@ theorem touch_w25e_optin_studio_zero_core_byte_growth
 #print axioms touch_w25d_media_lut_alpha_preserved
 #print axioms touch_w25e_optin_studio_zero_core_byte_growth
 
+/-!
+## Wave 26 Maturation Proofs (#451–#475): Wasm32 AOT/Desktop/SwiftUI/Compose Hardening,
+## iOS 120 Hz Prefetch/HUD, Turnkey Init/Pack/Diagnostics, Form/IME/Lifecycle & Symbolication
+-/
+
+-- 451. Wave 26A Wasm32 `__w_trap` sticky `*cur_err` consistency:
+-- Moving `*cur_err = code` inside `if ctx.trap == 0` preserves `ctx.trap = cur_err` across any
+-- arbitrary sequence of trap codes, and locks both to the first non-zero trap.
+structure W26TrapState where
+  ctxTrap : Int
+  curErr  : Int
+  deriving DecidableEq
+
+def w26ApplyTrap (st : W26TrapState) (code : Int) : W26TrapState :=
+  if st.ctxTrap = 0 then { ctxTrap := code, curErr := code } else st
+
+def w26RunTraps (st : W26TrapState) : List Int → W26TrapState
+  | [] => st
+  | c :: cs => w26RunTraps (w26ApplyTrap st c) cs
+
+theorem touch_w26a_wasm_trap_sticky_cur_err_consistent
+    (st : W26TrapState) (codes : List Int) (h : st.ctxTrap = st.curErr) :
+    (w26RunTraps st codes).ctxTrap = (w26RunTraps st codes).curErr := by
+  induction codes generalizing st with
+  | nil => exact h
+  | cons c cs ih =>
+    simp only [w26RunTraps, w26ApplyTrap]
+    split
+    · exact ih { ctxTrap := c, curErr := c } rfl
+    · exact ih st h
+
+-- 452. Wave 26A Wasm32 `__w_leave` UInt32 saturating decrement vs wrapping underflow:
+-- Modeling `ctx->depth` over real 32-bit unsigned `UInt32`: unguarded `(0 : UInt32) - 1` wraps
+-- to `4294967295` (`> 256`, disabling stack protection), whereas `w26U32SatLeave` saturates at `0`
+-- and preserves `d ≤ 256` across all inputs.
+def w26U32SatLeave (d : UInt32) : UInt32 :=
+  if d = 0 then 0 else d - 1
+
+theorem touch_w26a_wasm_leave_saturating_no_underflow (d : UInt32) (h : d.toNat ≤ 256) :
+    ((0 : UInt32) - 1).toNat = 4294967295 ∧
+    (w26U32SatLeave 0).toNat = 0 ∧
+    (w26U32SatLeave d).toNat ≤ d.toNat ∧
+    (w26U32SatLeave d).toNat ≤ 256 := by
+  have hsub : ∀ x : UInt32, x ≠ 0 → (x - 1).toNat = x.toNat - 1 := fun x hx => by
+    have hnz : x.toNat ≠ 0 := fun hz => hx (UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hz))
+    have h1 : (1 : UInt32).toNat = 1 := rfl
+    rw [UInt32.toNat_sub_of_le x 1 (by show (1 : UInt32).toNat ≤ x.toNat; rw [h1]; omega), h1]
+  refine ⟨by decide, by decide, ?_, ?_⟩
+  · unfold w26U32SatLeave
+    split
+    · show (0 : UInt32).toNat ≤ d.toNat; exact Nat.zero_le _
+    · rename_i hne; rw [hsub d hne]; omega
+  · unfold w26U32SatLeave
+    split
+    · show (0 : UInt32).toNat ≤ 256; decide
+    · rename_i hne; rw [hsub d hne]; omega
+
+-- 453. Wave 26A Wasm32 `__w_obj_ptr` `nspaces` clamp to `AM_MAX_SPACES = 8`:
+-- Every loop index `i < min nspaces 8` stays strictly inside `spaces[0..7]`, keeping load
+-- offset `ctx + 8 + 4*i <= ctx + 36` strictly below `ctx.nspaces` at offset `+40`.
+theorem touch_w26a_wasm_obj_ptr_nspaces_clamped_8 (nspaces i : Nat) (hi : i < min nspaces 8) :
+    i < 8 ∧ 8 + 4 * i ≤ 36 := by
+  omega
+
+-- 454. Wave 26A Wasm32 `sb-u32!` 32-bit mask termination & 5-byte Wasm bound:
+-- Masking any value to `v % 2^32` ensures unsigned LEB128 encoding always terminates in <= 5 bytes.
+def w26U32LebLen : Nat → Nat
+  | n =>
+    if n < 128 then 1
+    else 1 + w26U32LebLen (n / 128)
+termination_by n => n
+
+theorem touch_w26a_u32_leb_masked_terminates_le5 (v : Nat) :
+    let u := v % 4294967296
+    1 ≤ w26U32LebLen u ∧ w26U32LebLen u ≤ 5 := by
+  intro u
+  have hu : u < 4294967296 := Nat.mod_lt v (by decide)
+  have hbound : ∀ k, k < 128 → w26U32LebLen k = 1 := fun k hk => by
+    unfold w26U32LebLen; simp [hk]
+  have hstep : ∀ k, 128 ≤ k → w26U32LebLen k = 1 + w26U32LebLen (k / 128) := fun k hk => by
+    conv => lhs; unfold w26U32LebLen
+    have hlt : ¬(k < 128) := by omega
+    simp [hlt]
+  constructor
+  · by_cases h1 : u < 128
+    · rw [hbound u h1]; omega
+    · rw [hstep u (by omega)]; omega
+  · by_cases h1 : u < 128
+    · rw [hbound u h1]; omega
+    · rw [hstep u (by omega)]
+      by_cases h2 : u / 128 < 128
+      · rw [hbound _ h2]; omega
+      · rw [hstep _ (by omega)]
+        by_cases h3 : u / 128 / 128 < 128
+        · rw [hbound _ h3]; omega
+        · rw [hstep _ (by omega)]
+          by_cases h4 : u / 128 / 128 / 128 < 128
+          · rw [hbound _ h4]; omega
+          · rw [hstep _ (by omega)]
+            have h5 : u / 128 / 128 / 128 / 128 < 128 := by omega
+            rw [hbound _ h5]; omega
+
+-- 455. Wave 26A Wasm32 `sb-s32!` signed normalization:
+-- Normalizing `u = v mod 2^32` into `[-2^31, 2^31-1]` maps `0x80000000` to `-2147483648`,
+-- guarantees output lies in `[-2^31, 2^31-1]` for all Int, and is exact identity on signed i32.
+def w26NormS32 (v : Int) : Int :=
+  let u := v % 4294967296
+  if u ≥ 2147483648 then u - 4294967296 else u
+
+theorem touch_w26a_s32_normalize_exact_range (v : Int) :
+    -2147483648 ≤ w26NormS32 v ∧ w26NormS32 v ≤ 2147483647 ∧
+    w26NormS32 2147483648 = -2147483648 ∧
+    ((-2147483648 ≤ v ∧ v ≤ 2147483647) → w26NormS32 v = v) := by
+  refine ⟨?_, ?_, by decide, ?_⟩
+  · dsimp only [w26NormS32]; split <;> omega
+  · dsimp only [w26NormS32]; split <;> omega
+  · intro hv
+    dsimp only [w26NormS32]
+    split <;> omega
+
+-- 456. Wave 26A Desktop RGBA framebuffer unconditional clear over arbitrary prior memory:
+-- Unlike alpha-skipping `fill_rect_rgba`, `w26ClearFb` unconditionally overwrites every byte
+-- `idx < 4 * (w * h)` independently of `prior`, even when `a = 0` (eliminating stale/UB leaks).
+def w26ClearPixelByte (r g b a : UInt8) (idx : Nat) : UInt8 :=
+  match idx % 4 with
+  | 0 => r
+  | 1 => g
+  | 2 => b
+  | _ => a
+
+def w26ClearFb (prior : Nat → UInt8) (npix : Nat) (r g b a : UInt8) (idx : Nat) : UInt8 :=
+  if idx < 4 * npix then w26ClearPixelByte r g b a idx else prior idx
+
+theorem touch_w26a_desktop_clear_rgba_total_coverage
+    (prior1 prior2 : Nat → UInt8) (w h idx : Nat) (r g b a : UInt8)
+    (hidx : idx < 4 * (w * h)) :
+    w26ClearFb prior1 (w * h) r g b a idx = w26ClearFb prior2 (w * h) r g b a idx ∧
+    (idx % 4 = 0 → w26ClearFb prior1 (w * h) r g b 0 idx = r) ∧
+    (idx % 4 = 1 → w26ClearFb prior1 (w * h) r g b 0 idx = g) ∧
+    (idx % 4 = 2 → w26ClearFb prior1 (w * h) r g b 0 idx = b) ∧
+    (idx % 4 = 3 → w26ClearFb prior1 (w * h) r g b 0 idx = 0) := by
+  refine ⟨by simp [w26ClearFb, hidx], ?_, ?_, ?_, ?_⟩
+  · intro hm; simp [w26ClearFb, hidx, w26ClearPixelByte, hm]
+  · intro hm; simp [w26ClearFb, hidx, w26ClearPixelByte, hm]
+  · intro hm; simp [w26ClearFb, hidx, w26ClearPixelByte, hm]
+  · intro hm; simp [w26ClearFb, hidx, w26ClearPixelByte, hm]
+
+-- 457. Wave 26A Desktop `phase4_dispatch_effects` post-destroy halt:
+-- Checking `health == OK` at the start of every effect iteration guarantees zero further
+-- callbacks execute once any callback transitions `health` to faulted/destroyed.
+def w26DispatchEffects (healthy : Bool) : List Bool → Nat
+  | [] => 0
+  | destroysHost :: rest =>
+    if !healthy then 0
+    else 1 + w26DispatchEffects (!destroysHost) rest
+
+theorem touch_w26a_desktop_phase4_health_stops_dispatch (prefixOk rest : List Bool)
+    (hpre : ∀ b ∈ prefixOk, b = false) :
+    w26DispatchEffects true (prefixOk ++ (true :: rest)) = prefixOk.length + 1 := by
+  induction prefixOk with
+  | nil =>
+    cases rest <;> simp [w26DispatchEffects]
+  | cons hd tl ih =>
+    have hhd : hd = false := hpre hd (by simp)
+    have htl : ∀ b ∈ tl, b = false := fun b hb => hpre b (by simp [hb])
+    simp only [List.cons_append, w26DispatchEffects, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      hhd, Bool.not_false, List.length_cons]
+    rw [ih htl]
+    omega
+
+-- 458. Wave 26A SwiftUI `AMSwiftUISeqBox` cross-thread ordering & destroy safety:
+-- Any earlier background update `seq1` superseded by a newer update or `markDestroyed` fails
+-- `isCurrentAndAlive`, preventing stale overwrites or post-destroy mutations.
+structure W26SeqBox where
+  latest    : Nat
+  destroyed : Bool
+  deriving DecidableEq
+
+def w26SeqNext (b : W26SeqBox) : Option (Nat × W26SeqBox) :=
+  if b.destroyed then none else some (b.latest + 1, { latest := b.latest + 1, destroyed := false })
+
+def w26SeqMarkDestroyed (b : W26SeqBox) : W26SeqBox :=
+  { latest := b.latest + 1, destroyed := true }
+
+def w26SeqCurrentAlive (b : W26SeqBox) (seq : Nat) : Bool :=
+  !b.destroyed && seq == b.latest
+
+theorem touch_w26a_swiftui_seqbox_stale_update_dropped (b0 : W26SeqBox) (halive : b0.destroyed = false) :
+    match w26SeqNext b0 with
+    | none => False
+    | some (s1, b1) =>
+      (match w26SeqNext b1 with
+       | none => False
+       | some (s2, b2) => w26SeqCurrentAlive b2 s1 = false ∧ w26SeqCurrentAlive b2 s2 = true) ∧
+      w26SeqCurrentAlive (w26SeqMarkDestroyed b1) s1 = false ∧
+      w26SeqNext (w26SeqMarkDestroyed b1) = none := by
+  simp only [w26SeqNext, halive, Bool.false_eq_true, ↓reduceIte, w26SeqCurrentAlive,
+    w26SeqMarkDestroyed, Bool.not_false, Bool.not_true, Bool.false_and, Bool.true_and,
+    beq_eq_false_iff_ne, beq_self_eq_true, and_self, and_true]
+  omega
+
+-- 459. Wave 26A Android Compose `DisarmableEmitter` destroy ordering:
+-- Disarming before `disposeComposition()` suppresses every `onDispose` emission across any
+-- arbitrary callback list, whereas disposing before disarming leaks every queued callback.
+def w26RunOnDispose (armed : Bool) : List Nat → Nat
+  | [] => 0
+  | _ :: rest => (if armed then 1 else 0) + w26RunOnDispose armed rest
+
+theorem touch_w26a_compose_disarm_blocks_post_destroy_emit (callbacks : List Nat) :
+    w26RunOnDispose false callbacks = 0 ∧
+    w26RunOnDispose true callbacks = callbacks.length := by
+  induction callbacks with
+  | nil => simp [w26RunOnDispose]
+  | cons _ tl ih =>
+    simp [w26RunOnDispose, ih.1, ih.2]
+    omega
+
+-- 460. Wave 26B iOS `parseStrictDecimalDigits` soundness & 9-digit bound:
+-- Any non-empty list of <= 9 ASCII decimal bytes `48..57` parses to a natural `< 10^9`.
+def w26ParseDigitsAcc (acc : Nat) : List Nat → Option Nat
+  | [] => some acc
+  | b :: bs =>
+    if 48 ≤ b ∧ b ≤ 57 then w26ParseDigitsAcc (acc * 10 + (b - 48)) bs else none
+
+private theorem w26ParseDigitsBound (bs : List Nat) (acc val : Nat)
+    (h : w26ParseDigitsAcc acc bs = some val) :
+    val < (acc + 1) * (10 ^ bs.length) := by
+  induction bs generalizing acc with
+  | nil =>
+    simp only [w26ParseDigitsAcc, Option.some.injEq] at h
+    simp [← h]
+  | cons b tl ih =>
+    simp only [w26ParseDigitsAcc] at h
+    split at h
+    · rename_i hb
+      have hsub := ih (acc * 10 + (b - 48)) h
+      have h10 : acc * 10 + (b - 48) + 1 ≤ (acc + 1) * 10 := by omega
+      have hpow : 10 ^ (b :: tl).length = 10 * 10 ^ tl.length := by
+        simp [List.length_cons, Nat.pow_succ, Nat.mul_comm]
+      rw [hpow]
+      have hmul : (acc * 10 + (b - 48) + 1) * 10 ^ tl.length ≤ (acc + 1) * 10 * 10 ^ tl.length :=
+        Nat.mul_le_mul_right _ h10
+      have hassoc : (acc + 1) * (10 * 10 ^ tl.length) = (acc + 1) * 10 * 10 ^ tl.length :=
+        (Nat.mul_assoc (acc + 1) 10 (10 ^ tl.length)).symm
+      rw [hassoc]
+      exact Nat.lt_of_lt_of_le hsub hmul
+    · cases h
+
+theorem touch_w26b_strict_decimal_digit_parser_sound (bs : List Nat) (val : Nat)
+    (hlen : 1 ≤ bs.length ∧ bs.length ≤ 9)
+    (hp : w26ParseDigitsAcc 0 bs = some val) :
+    val < 1000000000 := by
+  have hb := w26ParseDigitsBound bs 0 val hp
+  have h1 : 10 ^ bs.length ≤ 10 ^ 9 := Nat.pow_le_pow_right (by omega) hlen.2
+  have h2 : (0 + 1) * 10 ^ bs.length = 10 ^ bs.length := by omega
+  omega
+
+-- 461. Wave 26B iOS photo prefetch missing-only cache eviction safety:
+-- Recording only missing bundle keys (`inBundle = false`) ensures evicted valid bundled keys
+-- are never permanently blocked in `missingKeys`.
+def w26UpdateMissing (missing : List Nat) (key : Nat) (inBundle : Bool) : List Nat :=
+  if inBundle then missing else key :: missing
+
+theorem touch_w26b_prefetch_missing_only_allows_evicted_reload
+    (missing : List Nat) (key : Nat) (hnot : key ∉ missing) :
+    key ∉ w26UpdateMissing missing key true ∧ key ∈ w26UpdateMissing missing key false := by
+  simp [w26UpdateMissing, hnot]
+
+-- 462. Wave 26B iOS `showDevErrorHud` reattach across arbitrary view-hierarchy event traces:
+-- Over any trace of `Teardown`, `Show`, and `Clear` operations, a final `Show` guarantees the
+-- HUD label is attached to `rootId`, and a final `Clear` guarantees it is detached.
+inductive W26HudOp where
+  | teardown
+  | showHud
+  | clearHud
+  deriving DecidableEq
+
+def w26StepHud (rootId : Nat) (cur : Option Nat) : W26HudOp → Option Nat
+  | .teardown => none
+  | .showHud  => if cur = some rootId then cur else some rootId
+  | .clearHud => none
+
+def w26RunHud (rootId : Nat) (cur : Option Nat) : List W26HudOp → Option Nat
+  | [] => cur
+  | op :: ops => w26RunHud rootId (w26StepHud rootId cur op) ops
+
+private theorem w26RunHudAppend (rootId : Nat) (cur : Option Nat) (xs ys : List W26HudOp) :
+    w26RunHud rootId cur (xs ++ ys) = w26RunHud rootId (w26RunHud rootId cur xs) ys := by
+  induction xs generalizing cur with
+  | nil => rfl
+  | cons op tl ih => exact ih (w26StepHud rootId cur op)
+
+theorem touch_w26b_dev_hud_reattach_invariant (rootId : Nat) (cur : Option Nat) (trace : List W26HudOp) :
+    w26RunHud rootId cur (trace ++ [.teardown, .showHud]) = some rootId ∧
+    w26RunHud rootId cur (trace ++ [.showHud, .clearHud]) = none := by
+  rw [w26RunHudAppend, w26RunHudAppend]
+  simp [w26RunHud, w26StepHud]
+
+-- 463. Wave 26C RFC 4648 base64 SRI length invariant:
+-- Base64 output length `4 * ((n + 2) / 3)` is always a multiple of 4 and equals 44 for 32-byte SHA-256.
+def w26B64Len (n : Nat) : Nat := 4 * ((n + 2) / 3)
+
+theorem touch_w26c_b64_output_len_exact (n : Nat) :
+    w26B64Len 32 = 44 ∧ w26B64Len n % 4 = 0 ∧ (n > 0 → w26B64Len n ≥ 4) := by
+  unfold w26B64Len
+  refine ⟨by decide, by omega, by omega⟩
+
+-- 464. Wave 26C `out-overlaps-repo?` segment-boundary prefix safety:
+-- Matching `cand == base ∨ (base ++ [47])` prefix of `cand` prevents sibling confusion
+-- (e.g. `ext_out` is NOT under `ext`) while catching `base` and `base/sub`.
+def w26PathUnder (cand base : List Nat) : Bool :=
+  cand == base || List.isPrefixOf (base ++ [47]) cand
+
+theorem touch_w26c_path_under_segment_boundary_no_prefix_confusion
+    (base sub : List Nat) (ch : Nat) (hch : ch ≠ 47) :
+    w26PathUnder base base = true ∧
+    w26PathUnder (base ++ [47] ++ sub) base = true ∧
+    w26PathUnder (base ++ [ch] ++ sub) base = false := by
+  have h1 : w26PathUnder base base = true := by simp [w26PathUnder]
+  have h2 : w26PathUnder (base ++ [47] ++ sub) base = true := by
+    simp only [w26PathUnder, Bool.or_eq_true, beq_iff_eq]
+    right
+    rw [List.isPrefixOf_iff_prefix]
+    exact ⟨sub, by simp [List.append_assoc]⟩
+  have h3 : w26PathUnder (base ++ [ch] ++ sub) base = false := by
+    simp only [w26PathUnder, Bool.or_eq_false_iff, beq_eq_false_iff_ne]
+    constructor
+    · intro heq
+      have hlen := congrArg List.length heq
+      simp at hlen
+    · rw [Bool.eq_false_iff]
+      intro hpre
+      rw [List.isPrefixOf_iff_prefix] at hpre
+      rcases hpre with ⟨rest, hrest⟩
+      have hrest' : base ++ (47 :: rest) = base ++ (ch :: sub) := by
+        simpa [List.append_assoc] using hrest
+      have htail := List.append_cancel_left hrest'
+      injection htail with hEq _
+      exact hch hEq.symm
+  exact ⟨h1, h2, h3⟩
+
+-- 465. Wave 26C `fe-format-diag` 1-based line/column scanner positivity:
+-- Scanning source bytes always produces `line >= 1` and `col >= 1` for every offset.
+def w26LineCol (ln col : Nat) : List Nat → Nat × Nat
+  | [] => (ln, col)
+  | b :: bs =>
+    if b = 10 then w26LineCol (ln + 1) 1 bs
+    else w26LineCol ln (col + 1) bs
+
+theorem touch_w26c_fe_diag_line_col_positive_bounds (bs : List Nat) (ln col : Nat)
+    (hln : 1 ≤ ln) (hcol : 1 ≤ col) :
+    1 ≤ (w26LineCol ln col bs).1 ∧ 1 ≤ (w26LineCol ln col bs).2 ∧
+    ln ≤ (w26LineCol ln col bs).1 := by
+  induction bs generalizing ln col with
+  | nil => exact ⟨hln, hcol, Nat.le_refl _⟩
+  | cons b tl ih =>
+    simp only [w26LineCol]
+    split
+    · have h := ih (ln + 1) 1 (by omega) (by omega)
+      exact ⟨h.1, h.2.1, by omega⟩
+    · exact ih ln (col + 1) hln (by omega)
+
+-- 466. Wave 26C `valid-pack-name?` length & non-keyword safety:
+-- Any accepted package identifier has length in `[1, 48]` and cannot match a reserved JLS keyword.
+def w26ValidPackName (s : String) (kwds : List String) : Bool :=
+  1 ≤ s.length && s.length ≤ 48 && !(kwds.contains s)
+
+theorem touch_w26c_valid_pack_name_len_and_non_keyword (s : String) (kwds : List String)
+    (h : w26ValidPackName s kwds = true) :
+    1 ≤ s.length ∧ s.length ≤ 48 ∧ s ∉ kwds := by
+  unfold w26ValidPackName at h
+  simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
+  rcases h with ⟨⟨h1, h2⟩, h3⟩
+  refine ⟨h1, h2, ?_⟩
+  intro hmem
+  have hc : kwds.contains s = true := List.contains_iff_mem.mpr hmem
+  rw [hc] at h3
+  cases h3
+
+-- 467. Wave 26D extended 33-entry scalar prop LUT bounds & strict profile monotonicity:
+-- Every admitted UI v1 scalar prop satisfies `1 <= pid <= 32` (`pid < 33`),
+-- `LEGACY (1..17) ⊂ WAVE3 (1..22) ⊂ UI_V1 (1..32)`, and `pid = 33` is rejected everywhere.
+def w26PropI32Admitted (prof pid : Nat) : Bool :=
+  match prof with
+  | 0 => decide (1 ≤ pid ∧ pid ≤ 17)
+  | 1 => decide (1 ≤ pid ∧ pid ≤ 22)
+  | 2 => decide (1 ≤ pid ∧ pid ≤ 32)
+  | _ => false
+
+theorem touch_w26d_ui_v1_prop_lut_33_bounds_exact (pid : Nat) :
+    (w26PropI32Admitted 0 pid = true → w26PropI32Admitted 1 pid = true) ∧
+    (w26PropI32Admitted 1 pid = true → w26PropI32Admitted 2 pid = true) ∧
+    (w26PropI32Admitted 2 pid = true → 1 ≤ pid ∧ pid < 33) ∧
+    w26PropI32Admitted 2 33 = false := by
+  refine ⟨?_, ?_, ?_, by decide⟩
+  · intro h; simp [w26PropI32Admitted] at h ⊢; omega
+  · intro h; simp [w26PropI32Admitted] at h ⊢; omega
+  · intro h; simp [w26PropI32Admitted] at h; omega
+
+-- 468. Wave 26D form prop value domains (`AM_PROP_INPUT_TYPE=30`, `RETURN_KEY=31`, `FOCUSED=32`):
+-- Every new form prop defaults to `0`, all defaults are valid, and out-of-range values fail closed.
+def w26FormPropValid (pid val : Int) : Bool :=
+  if pid = 30 ∨ pid = 31 then decide (0 ≤ val ∧ val ≤ 4)
+  else if pid = 32 then decide (0 ≤ val ∧ val ≤ 1)
+  else false
+
+theorem touch_w26d_form_prop_ranges_and_defaults_sound :
+    w26FormPropValid 30 0 = true ∧ w26FormPropValid 30 4 = true ∧ w26FormPropValid 30 5 = false ∧
+    w26FormPropValid 31 0 = true ∧ w26FormPropValid 31 4 = true ∧ w26FormPropValid 31 5 = false ∧
+    w26FormPropValid 32 0 = true ∧ w26FormPropValid 32 1 = true ∧ w26FormPropValid 32 2 = false := by
+  decide
+
+-- 469. Wave 26D `AM_EV_LIFECYCLE (19)` profile admission, non-bindability & permanent hole 10:
+-- Event 19 is admitted ONLY in UI_V1, NEVER bindable on any view kind, hole 10 stays forbidden,
+-- and event 20 is rejected across all profiles.
+def w26EvAdmitted (prof ev : Nat) : Bool :=
+  let legacy := decide (1 ≤ ev ∧ ev ≤ 9)
+  match prof with
+  | 0 => legacy
+  | 1 => legacy || decide (11 ≤ ev ∧ ev ≤ 14)
+  | 2 => legacy || decide (11 ≤ ev ∧ ev ≤ 19)
+  | _ => false
+
+def w26EvBindable (prof vk ev : Nat) : Bool :=
+  if prof > 2 ∨ vk ≥ (if prof = 2 then 13 else 12) then false
+  else
+    let base := decide (2 ≤ ev ∧ ev ≤ 6)
+    let w3 := decide (ev = 11 ∨ ev = 12)
+    let uig := decide (15 ≤ ev ∧ ev ≤ 17)
+    match prof with
+    | 0 => base
+    | 1 => base || w3
+    | 2 => base || w3 || uig || decide (ev = 18 ∧ vk = 12)
+    | _ => false
+
+theorem touch_w26d_ev_lifecycle_profile_gating_and_hole10 (prof vk : Nat) :
+    w26EvAdmitted 2 19 = true ∧
+    w26EvAdmitted 1 19 = false ∧
+    w26EvAdmitted 0 19 = false ∧
+    w26EvAdmitted prof 10 = false ∧
+    w26EvAdmitted prof 20 = false ∧
+    w26EvBindable prof vk 19 = false := by
+  refine ⟨by decide, by decide, by decide, ?_, ?_, ?_⟩
+  · cases prof with
+    | zero => decide
+    | succ p => cases p with
+      | zero => decide
+      | succ q => cases q with
+        | zero => decide
+        | succ _ => simp [w26EvAdmitted]
+  · cases prof with
+    | zero => decide
+    | succ p => cases p with
+      | zero => decide
+      | succ q => cases q with
+        | zero => decide
+        | succ _ => simp [w26EvAdmitted]
+  · cases prof with
+    | zero => simp [w26EvBindable]
+    | succ p => cases p with
+      | zero => simp [w26EvBindable]
+      | succ q => cases q <;> simp [w26EvBindable]
+
+-- 470. Wave 26D iOS `_handlers[AM_EV_KIND_MAX_UI + 1]` OOB-freedom under `AM_EV_LIFECYCLE=19`:
+-- Any bindable event (or any event passing `ev <= 18`) satisfies `ev < 19`, so `_handlers[ev]`
+-- can never write out of bounds even if `AM_EV_LIFECYCLE=19` is passed to `ui_bind`.
+theorem touch_w26d_ios_bind_table_no_oob_on_lifecycle (prof vk ev : Nat)
+    (h : w26EvBindable prof vk ev = true) :
+    ev ≤ 18 ∧ ev < 19 := by
+  cases prof with
+  | zero => simp [w26EvBindable] at h; omega
+  | succ p => cases p with
+    | zero => simp [w26EvBindable] at h; omega
+    | succ q => cases q with
+      | zero => simp [w26EvBindable] at h; omega
+      | succ _ => simp [w26EvBindable] at h
+
+-- 471. Wave 26D `AM_EV_LIFECYCLE` wire record signed-Int lower/upper bound & zero-field model:
+-- Models signed `a0 : Int` (rejecting both `a0 < 0` and `a0 > 4`), `flags = 0`, `arg3 = committed_code_epoch`,
+-- and zeroed `target`, `handler`, `arg1`, `arg2`, `arg4`, `aux`, `strLen`.
+def w26LifecycleRecValid (flags tid hid : Nat) (a0 a2 : Int) (a1 a3 cep a4 aux strLen : Nat) : Bool :=
+  decide (flags = 0 ∧ tid = 0 ∧ hid = 0 ∧ 0 ≤ a0 ∧ a0 ≤ 4 ∧ a1 = 0 ∧ a2 = 0 ∧
+          a3 = cep ∧ a4 = 0 ∧ aux = 0 ∧ strLen = 0)
+
+theorem touch_w26d_lifecycle_record_strict_zero_fields
+    (flags tid hid : Nat) (a0 a2 : Int) (a1 a3 cep a4 aux strLen : Nat) :
+    (w26LifecycleRecValid flags tid hid a0 a2 a1 a3 cep a4 aux strLen = true →
+      0 ≤ a0 ∧ a0 ≤ 4 ∧ a3 = cep ∧ flags = 0 ∧ strLen = 0) ∧
+    (a0 < 0 → w26LifecycleRecValid flags tid hid a0 a2 a1 a3 cep a4 aux strLen = false) ∧
+    (a0 > 4 → w26LifecycleRecValid flags tid hid a0 a2 a1 a3 cep a4 aux strLen = false) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp [w26LifecycleRecValid] at h; omega
+  · intro h; simp [w26LifecycleRecValid]; omega
+  · intro h; simp [w26LifecycleRecValid]; omega
+
+-- 472. Wave 26D Web `drain()` `AM_EV_LIFECYCLE` singleton batch isolation:
+-- Splitting the queue before the first `kind = 19` and taking `1` when `head = 19` guarantees
+-- every batch emitted by `w26DrainStep` either contains zero `19`s or is exact singleton `[19]`.
+def w26TakeNon19 (cap : Nat) : List Nat → List Nat × List Nat
+  | [] => ([], [])
+  | x :: xs =>
+    if cap = 0 ∨ x = 19 then ([], x :: xs)
+    else
+      let (t, r) := w26TakeNon19 (cap - 1) xs
+      (x :: t, r)
+
+def w26DrainStep : List Nat → List Nat × List Nat
+  | [] => ([], [])
+  | x :: xs => if x = 19 then ([19], xs) else w26TakeNon19 64 (x :: xs)
+
+private theorem w26TakeNon19_no19 (cap : Nat) (q : List Nat) :
+    19 ∉ (w26TakeNon19 cap q).1 := by
+  induction q generalizing cap with
+  | nil => simp [w26TakeNon19]
+  | cons x xs ih =>
+    simp only [w26TakeNon19]
+    split
+    · simp
+    · rename_i hne
+      have hx : x ≠ 19 := fun h => hne (Or.inr h)
+      have htl := ih (cap - 1)
+      simp only [List.mem_cons, not_or]
+      exact ⟨fun h => hx h.symm, htl⟩
+
+theorem touch_w26d_web_drain_lifecycle_always_singleton (q : List Nat) :
+    let batch := (w26DrainStep q).1
+    (19 ∈ batch → batch = [19]) ∧ (q ≠ [] → batch ≠ []) := by
+  cases q with
+  | nil => simp [w26DrainStep]
+  | cons x xs =>
+    simp only [w26DrainStep]
+    split
+    · simp
+    · rename_i hx
+      have hno := w26TakeNon19_no19 64 (x :: xs)
+      refine ⟨fun h => absurd h hno, ?_⟩
+      simp [w26TakeNon19, hx]
+
+-- 473. Wave 26D Web IME composition shield & mid-composition `el.type` reset:
+-- While `amIme = true`, `input` emits 0 events and patch text writes keep DOM value unchanged;
+-- `compositionend` clears `amIme` and emits 1 event; changing `el.type` clears `amIme = false`.
+structure W26ImeEl where
+  amIme : Bool
+  val   : String
+  etype : Nat
+  emits : Nat
+  deriving DecidableEq
+
+def w26ImeInput (el : W26ImeEl) : W26ImeEl :=
+  if el.amIme then el else { el with emits := el.emits + 1 }
+
+def w26ImePatchText (el : W26ImeEl) (nextVal : String) : W26ImeEl :=
+  if el.amIme then el else { el with val := nextVal }
+
+def w26ImeEnd (el : W26ImeEl) (committed : String) : W26ImeEl :=
+  w26ImeInput { el with amIme := false, val := committed }
+
+def w26ImeSetType (el : W26ImeEl) (tp : Nat) : W26ImeEl :=
+  if el.etype ≠ tp then { el with amIme := false, etype := tp } else el
+
+theorem touch_w26d_web_ime_composition_shield_and_reset
+    (el : W26ImeEl) (patchVal committed : String) (tp : Nat)
+    (hime : el.amIme = true) (htp : el.etype ≠ tp) :
+    (w26ImeInput el).emits = el.emits ∧
+    (w26ImePatchText el patchVal).val = el.val ∧
+    (w26ImeEnd el committed).amIme = false ∧
+    (w26ImeEnd el committed).emits = el.emits + 1 ∧
+    (w26ImeSetType el tp).amIme = false := by
+  simp [w26ImeInput, w26ImePatchText, w26ImeEnd, w26ImeSetType, hime, htp]
+
+-- 474. Wave 26D Web `amPropI32Default` integer-domain guard against JS prototype keys:
+-- Models JS keys as `Sum Int String` (integers vs string prototype keys like `"constructor"`).
+-- Any non-integer string key yields 0, unlisted integer keys yield 0, and SCALE_Q8 (23) yields 256.
+def w26JsPropDefault (key : Sum Int String) : Nat :=
+  match key with
+  | .inr _ => 0
+  | .inl k =>
+    if k = 2 then 255
+    else if k = 3 then 224
+    else if k = 4 then 400
+    else if k = 8 then 255
+    else if k = 11 then 1
+    else if k = 23 then 256
+    else 0
+
+theorem touch_w26d_web_proto_default_rejects_non_int (s : String) (k : Int)
+    (hother : k ≠ 2 ∧ k ≠ 3 ∧ k ≠ 4 ∧ k ≠ 8 ∧ k ≠ 11 ∧ k ≠ 23) :
+    w26JsPropDefault (.inr s) = 0 ∧
+    w26JsPropDefault (.inl k) = 0 ∧
+    w26JsPropDefault (.inl 23) = 256 := by
+  refine ⟨rfl, ?_, by decide⟩
+  simp [w26JsPropDefault, hother.1, hother.2.1, hother.2.2.1, hother.2.2.2.1, hother.2.2.2.2.1, hother.2.2.2.2.2]
+
+-- 475. Wave 26D AOT crash symbolication lookup soundness, membership, maximality & none-completeness:
+-- Over ANY list of `(fnId, pc, line)` linemap entries:
+-- (1) if `w26LookupLine` returns `some res`, then `res ∈ es`, `res.fnId = qfn`, `res.pc ≤ qpc`,
+--     AND `res.pc` is maximal (`∀ e ∈ es, e.fnId = qfn → e.pc ≤ qpc → e.pc ≤ res.pc`);
+-- (2) if no entry in `es` satisfies `e.fnId = qfn ∧ e.pc ≤ qpc`, then `w26LookupLine` returns `none`.
+structure W26LineEnt where
+  fnId : Nat
+  pc   : Nat
+  line : Nat
+  deriving DecidableEq
+
+def w26LookupStep (qfn qpc : Nat) (best : Option W26LineEnt) (e : W26LineEnt) : Option W26LineEnt :=
+  if e.fnId = qfn ∧ e.pc ≤ qpc then
+    match best with
+    | none => some e
+    | some b => if b.pc ≤ e.pc then some e else some b
+  else best
+
+def w26LookupLine (qfn qpc : Nat) (best : Option W26LineEnt) : List W26LineEnt → Option W26LineEnt
+  | [] => best
+  | e :: es => w26LookupLine qfn qpc (w26LookupStep qfn qpc best e) es
+
+private theorem w26LookupLineMono (qfn qpc : Nat) (l : List W26LineEnt) (b0 r : W26LineEnt)
+    (hr : w26LookupLine qfn qpc (some b0) l = some r) : b0.pc ≤ r.pc := by
+  induction l generalizing b0 with
+  | nil =>
+    simp only [w26LookupLine, Option.some.injEq] at hr
+    subst hr; exact Nat.le_refl _
+  | cons x xs ihx =>
+    simp only [w26LookupLine, w26LookupStep] at hr
+    split at hr
+    · split at hr
+      · rename_i hle
+        exact Nat.le_trans hle (ihx x hr)
+      · exact ihx b0 hr
+    · exact ihx b0 hr
+
+private theorem w26LookupLineInv (qfn qpc : Nat) (all es : List W26LineEnt)
+    (best : Option W26LineEnt)
+    (hsub : ∀ e ∈ es, e ∈ all)
+    (hb : ∀ b, best = some b → b ∈ all ∧ b.fnId = qfn ∧ b.pc ≤ qpc) :
+    ∀ res, w26LookupLine qfn qpc best es = some res →
+      res ∈ all ∧ res.fnId = qfn ∧ res.pc ≤ qpc ∧
+      ∀ e ∈ es, e.fnId = qfn → e.pc ≤ qpc → e.pc ≤ res.pc := by
+  induction es generalizing best with
+  | nil =>
+    intro res hres
+    have h1 := hb res hres
+    exact ⟨h1.1, h1.2.1, h1.2.2, fun _ hm => by cases hm⟩
+  | cons e tl ih =>
+    intro res hres
+    have heAll : e ∈ all := hsub e (by simp)
+    have htlAll : ∀ x ∈ tl, x ∈ all := fun x hx => hsub x (by simp [hx])
+    simp only [w26LookupLine] at hres
+    have hnbSound : ∀ b, w26LookupStep qfn qpc best e = some b → b ∈ all ∧ b.fnId = qfn ∧ b.pc ≤ qpc := by
+      intro b hnb
+      unfold w26LookupStep at hnb
+      split at hnb
+      · rename_i he
+        cases best with
+        | none => simp at hnb; subst hnb; exact ⟨heAll, he.1, he.2⟩
+        | some b0 =>
+          simp only at hnb
+          split at hnb
+          · simp at hnb; subst hnb; exact ⟨heAll, he.1, he.2⟩
+          · simp at hnb; subst hnb; exact hb b0 rfl
+      · exact hb b hnb
+    have hres' := ih (w26LookupStep qfn qpc best e) htlAll hnbSound res hres
+    refine ⟨hres'.1, hres'.2.1, hres'.2.2.1, ?_⟩
+    intro x hx hxf hxpc
+    simp only [List.mem_cons] at hx
+    rcases hx with rfl | hxtl
+    · have hnbEq : ∃ b, w26LookupStep qfn qpc best x = some b ∧ x.pc ≤ b.pc := by
+        unfold w26LookupStep
+        simp only [hxf, hxpc, and_self, ↓reduceIte]
+        cases best with
+        | none => exact ⟨x, rfl, Nat.le_refl _⟩
+        | some b0 =>
+          by_cases hle : b0.pc ≤ x.pc
+          · exact ⟨x, by simp [hle], Nat.le_refl _⟩
+          · exact ⟨b0, by simp [hle], by omega⟩
+      rcases hnbEq with ⟨b, hnbB, heb⟩
+      rw [hnbB] at hres
+      exact Nat.le_trans heb (w26LookupLineMono qfn qpc tl b res hres)
+    · exact hres'.2.2.2 x hxtl hxf hxpc
+
+private theorem w26LookupLineNone (qfn qpc : Nat) (es : List W26LineEnt)
+    (hnone : ∀ e ∈ es, ¬(e.fnId = qfn ∧ e.pc ≤ qpc)) :
+    w26LookupLine qfn qpc none es = none := by
+  induction es with
+  | nil => rfl
+  | cons e tl ih =>
+    have he : ¬(e.fnId = qfn ∧ e.pc ≤ qpc) := hnone e (by simp)
+    have htl : ∀ x ∈ tl, ¬(x.fnId = qfn ∧ x.pc ≤ qpc) := fun x hx => hnone x (by simp [hx])
+    simp [w26LookupLine, w26LookupStep, he, ih htl]
+
+theorem touch_w26d_aot_symbolicate_sorted_lookup_sound
+    (qfn qpc : Nat) (es : List W26LineEnt) :
+    (∀ res, w26LookupLine qfn qpc none es = some res →
+      res ∈ es ∧ res.fnId = qfn ∧ res.pc ≤ qpc ∧
+      ∀ e ∈ es, e.fnId = qfn → e.pc ≤ qpc → e.pc ≤ res.pc) ∧
+    ((∀ e ∈ es, ¬(e.fnId = qfn ∧ e.pc ≤ qpc)) → w26LookupLine qfn qpc none es = none) :=
+  ⟨w26LookupLineInv qfn qpc es es none (fun _ h => h) (fun _ h0 => by cases h0),
+   w26LookupLineNone qfn qpc es⟩
+
+#print axioms touch_w26a_wasm_trap_sticky_cur_err_consistent
+#print axioms touch_w26a_wasm_leave_saturating_no_underflow
+#print axioms touch_w26a_wasm_obj_ptr_nspaces_clamped_8
+#print axioms touch_w26a_u32_leb_masked_terminates_le5
+#print axioms touch_w26a_s32_normalize_exact_range
+#print axioms touch_w26a_desktop_clear_rgba_total_coverage
+#print axioms touch_w26a_desktop_phase4_health_stops_dispatch
+#print axioms touch_w26a_swiftui_seqbox_stale_update_dropped
+#print axioms touch_w26a_compose_disarm_blocks_post_destroy_emit
+#print axioms touch_w26b_strict_decimal_digit_parser_sound
+#print axioms touch_w26b_prefetch_missing_only_allows_evicted_reload
+#print axioms touch_w26b_dev_hud_reattach_invariant
+#print axioms touch_w26c_b64_output_len_exact
+#print axioms touch_w26c_path_under_segment_boundary_no_prefix_confusion
+#print axioms touch_w26c_fe_diag_line_col_positive_bounds
+#print axioms touch_w26c_valid_pack_name_len_and_non_keyword
+#print axioms touch_w26d_ui_v1_prop_lut_33_bounds_exact
+#print axioms touch_w26d_form_prop_ranges_and_defaults_sound
+#print axioms touch_w26d_ev_lifecycle_profile_gating_and_hole10
+#print axioms touch_w26d_ios_bind_table_no_oob_on_lifecycle
+#print axioms touch_w26d_lifecycle_record_strict_zero_fields
+#print axioms touch_w26d_web_drain_lifecycle_always_singleton
+#print axioms touch_w26d_web_ime_composition_shield_and_reset
+#print axioms touch_w26d_web_proto_default_rejects_non_int
+#print axioms touch_w26d_aot_symbolicate_sorted_lookup_sound
+
 end AlienTouch

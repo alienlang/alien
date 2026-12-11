@@ -3970,45 +3970,21 @@ func xaAirOptLScParamsLoop(bparams any, j any, edges any, bpSet any, bRpo any, r
 		pty := xaAirVParamType(p)
 		pfacts := xaAirVParamFacts(p)
 		vfacts := xaAirVValFacts(pname, valtbl)
-		rep := func() any { if (alTruthy(xaAirOptLScProtectedFactP(pfacts)) || alTruthy(xaAirOptLScProtectedFactP(vfacts))) { return nil }; return xaAirOptLScCheckParam(edges, j, pname, nil) }()
-		rootOp := func() any { if ((!(rep == nil)) && (!(alHas(bpSet, rep)))) { return xaAirOptSubstResolve([]any{alSym("var"), rep}, subst, 0) }; return nil }()
-		rootNm := func() any { if (pairp(rootOp) && alEq(alHead(rootOp), alSym("var"))) { return alHead(alTail(rootOp)) }; return nil }()
-		ve := func() any { if ((!(rootNm == nil)) && (!(alHas(bpSet, rootNm)))) { return alGet(valtbl, rootNm) }; return nil }()
-		defRpo := func() any { if (ve == nil) { return nil }; return xaAirOptRnGet(rpoNum, nth(3, ve)) }()
-		ok := alAnd(
-			(!(ve == nil)),
-			func() any {
-				return alAnd(
-					(!(defRpo == nil)),
-					func() any {
-						return alAnd(
-							(defRpo < bRpo),
-							func() any {
-								return alAnd(
-									xaAirTypeEqP(pty, nth(1, ve)),
-									func() any {
-										return alAnd(
-											xaAirOptLScFactsCompatP(pfacts, nth(2, ve)),
-											func() any {
-												return alAnd(
-													xaAirOptLScFactsCompatP(vfacts, nth(2, ve)),
-													func() any {
-														return ((!(alTruthy(xaAirOptTagsHasP(nth(2, ve), "unique")))) &&
-															(!(alTruthy(xaAirOptTagsHasP(nth(2, ve), "young")))) &&
-															(!(alTruthy(xaAirVValImmutableP(rootNm, valtbl, origBlocks)))))
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
-			},
+		rootOp := xaWordLScResolveParam(
+			pname,
+			pty,
+			pfacts,
+			vfacts,
+			edges,
+			j,
+			bpSet,
+			bRpo,
+			rpoNum,
+			valtbl,
+			origBlocks,
+			subst,
 		)
-		if alTruthy(ok) {
+		if (!(rootOp == nil)) {
 			return xaAirOptLScParamsLoop(
 				alTail(bparams),
 				alWrap((j + 1)),
@@ -5610,7 +5586,7 @@ func xaAirOptLFn(fn0 any) any {
 // strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 // reduction folds the branches they decide.
 func xaAirOptLFnCore(fn0 any) any {
-	fn := xaAirOptLDomPropFn(xaAirOptKdFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0)))))
+	fn := xaWordLCseAddcFn(xaAirOptLDomPropFn(xaAirOptKdFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0))))))
 	blocks0 := xaAirFnBlocks(fn)
 	valtbl0 := xaAirFnValtbl(fn)
 	blkidx0 := xaAirFnBlkidx(fn)

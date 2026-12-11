@@ -1134,12 +1134,12 @@ function xaAirM4bAnyFullRtUntilP(cur, stop) {
  * collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
  */
 // local
-function xaAirM4bParFusedLowerLoop(hfuncs, dataKinds, bcloTbl, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, acc) {
+function xaAirM4bParFusedLowerLoop(hfuncs, dataKinds, bcloTbl, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, kdCtx, acc) {
   if ((hfuncs === null)) {
     return [reverse(acc), jitP, bcloSeen, bcloAcc, rtAcc];
   } else {
     const afn1 = xaAirOptHFnDk(head(hfuncs), dataKinds);
-    const afn2 = xaAirH2lFnWithData(afn1, dataKinds);
+    const afn2 = xaAirOptKdApplyOne(xaAirH2lFnWithData(afn1, dataKinds), kdCtx);
     const afn3 = xaAirOptLFn(afn2);
     const afn4 = ((pctx === null) ? afn3 : xaAirAttachProfFidOne(afn3, head(pctx), tail(pctx)));
     const blks = xaAirFnBlocks(afn3);
@@ -1161,7 +1161,7 @@ function xaAirM4bParFusedLowerLoop(hfuncs, dataKinds, bcloTbl, jitP, bcloSeen, b
         )
     );
     const rr = (al_truthy(jit1) ? cons(rtSeen, rtAcc) : xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc));
-    return xaAirM4bParFusedLowerLoop(tail(hfuncs), dataKinds, bcloTbl, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx, cons(afn4, acc));
+    return xaAirM4bParFusedLowerLoop(tail(hfuncs), dataKinds, bcloTbl, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx, kdCtx, cons(afn4, acc));
   }
 }
 
@@ -1205,12 +1205,12 @@ function xaAirM4bParFusedBeLoop(lfuncs, fnLblMap, dataMap, mod, sst, sdefs, targ
  * codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
  */
 // local
-function xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, nhrCtx, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx) {
+function xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, nhrCtx, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, kdCtx) {
   if ((hfuncs === null)) {
     return [mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc];
   } else {
     const afn1 = xaAirOptHFnDk(head(hfuncs), dataKinds);
-    const afn2 = xaAirH2lFnWithData(afn1, dataKinds);
+    const afn2 = xaAirOptKdApplyOne(xaAirH2lFnWithData(afn1, dataKinds), kdCtx);
     const afn3 = xaAirOptLFn(afn2);
     const afn4 = ((pctx === null) ? afn3 : xaAirAttachProfFidOne(afn3, head(pctx), tail(pctx)));
     const blks = xaAirFnBlocks(afn3);
@@ -1245,7 +1245,7 @@ function xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTb
       const streamed = xaParStreamFn(opt, sst, sdefs);
       const nsst = head(streamed);
       const nsdefs = tail(streamed);
-      return xaAirM4bParFusedStreamLoop(tail(hfuncs), dataKinds, fnLblMap, dataMap, bcloTbl, xaParResetCode(newMod), nsst, nsdefs, target, nhrCtx, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx);
+      return xaAirM4bParFusedStreamLoop(tail(hfuncs), dataKinds, fnLblMap, dataMap, bcloTbl, xaParResetCode(newMod), nsst, nsdefs, target, nhrCtx, jit1, nbSeen, nbAcc, head(rr), tail(rr), pctx, kdCtx);
     }
   }
 }
@@ -1254,11 +1254,11 @@ function xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTb
  * Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
  * 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
  */
-function xaAirM4bParFusedChunkLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx) {
+function xaAirM4bParFusedChunkLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, kdCtx) {
   if ((xaListLen(hfuncs) > 32n)) {
-    return xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, cons(sym("local"), xaAirRaTargetX64ForNhr(target)), jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx);
+    return xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, mod, sst, sdefs, target, cons(sym("local"), xaAirRaTargetX64ForNhr(target)), jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, kdCtx);
   } else {
-    const lr = xaAirM4bParFusedLowerLoop(hfuncs, dataKinds, bcloTbl, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, null);
+    const lr = xaAirM4bParFusedLowerLoop(hfuncs, dataKinds, bcloTbl, jitP, bcloSeen, bcloAcc, rtSeen, rtAcc, pctx, kdCtx, null);
     const lfuncs = nth(0n, lr);
     const nogcFns = xaBeX64ComputeNogcFns(lfuncs);
     const nhrCtx = xaBeX64MkNhrCtx(lfuncs, target);
@@ -2592,7 +2592,7 @@ function xaAirM4bParFusedChunk(task) {
     const bcloTbl = (al_truthy(initJitP) ? new Map() : ((!(hoistBclo === null)) ? hoistBclo : xaAirRtBcloTable()));
     const target = ((hoistTgt === null) ? xaAirRaTargetX64() : hoistTgt);
     const pctx = ((prof === null) ? null : cons(xaCmodXcmfuns(m0), topFn));
-    const res = xaAirM4bParFusedChunkLoop(hfuncs1, dataKinds, fnLblMap, dataMap, bcloTbl, m0, xaStreamNew(0n, null), null, target, initJitP, new Map(), null, new Map(), null, pctx);
+    const res = xaAirM4bParFusedChunkLoop(hfuncs1, dataKinds, fnLblMap, dataMap, bcloTbl, m0, xaStreamNew(0n, null), null, target, initJitP, new Map(), null, new Map(), null, pctx, null);
     const mf = nth(0n, res);
     const csst = nth(1n, res);
     const sdefs = nth(2n, res);
@@ -3524,6 +3524,7 @@ function xaAirM4bParFusedHfuncChunk(task) {
   const wt2 = tail(tail(wopts));
   const hoistBclo = (pairp(wt2) ? head(wt2) : null);
   const hoistTgt = ((pairp(wt2) && pairp(tail(wt2))) ? head(tail(wt2)) : null);
+  const kdCtx = ((pairp(wt2) && pairp(tail(wt2)) && pairp(tail(tail(wt2)))) ? head(tail(tail(wt2))) : null);
   const m0 = xaCmodUpd(
     cmodw,
     _code,
@@ -3550,7 +3551,7 @@ function xaAirM4bParFusedHfuncChunk(task) {
   const bcloTbl = (al_truthy(initJitP) ? new Map() : ((!(hoistBclo === null)) ? hoistBclo : xaAirRtBcloTable()));
   const target = ((hoistTgt === null) ? xaAirRaTargetX64() : hoistTgt);
   const pctx = ((prof === null) ? null : cons(xaCmodXcmfuns(m0), topFn));
-  const res = xaAirM4bParFusedChunkLoop(chunkHfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, m0, xaStreamNew(0n, null), null, target, initJitP, new Map(), null, new Map(), null, pctx);
+  const res = xaAirM4bParFusedChunkLoop(chunkHfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, m0, xaStreamNew(0n, null), null, target, initJitP, new Map(), null, new Map(), null, pctx, kdCtx);
   const mf = nth(0n, res);
   const csst = nth(1n, res);
   const sdefs = nth(2n, res);
@@ -3965,6 +3966,7 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const wcr = xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, new Map()));
   const dataKinds = tail(wcr);
+  const kdCtx = xaAirOptKdCollectSeeds(head(wcr), modData);
   const cmodp = xaAirPreinternDataLoop(modData, cmod0b);
   const fSp = xaAirSplitTopFn(head(wcr), topFn, xaCmodXcmfuns(cmodp), null, null);
   const uHfns = head(fSp);
@@ -3985,7 +3987,7 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
   const uChunks = xaAirLptPartition(uWeighted, nchunks);
   const kUser = xaListLen(uChunks);
   const target = xaAirRaTargetX64();
-  const wopts = [preJitP, prof, bcloTbl, target];
+  const wopts = [preJitP, prof, bcloTbl, target, kdCtx];
   if (al_truthy(preJitP)) {
     const uTasks = xaAirM4bMkHfnTasks(uChunks, 0n, id0, cmodw, dataKinds, fnLblMap, dataMap, topFn, wopts, sym("hfn"), null);
     const topTask = (
@@ -4260,7 +4262,7 @@ function xaAirM4bO2InlinePick(cmod, plan0, topFn) {
   const defs = nth(1n, tail(sr));
   const pureClo = xaAirLCmodPureCloP(cmod, true);
   const hd = xaAirM4bLowerDefsPar(defs, sigs, topFn, pureClo);
-  const fns = head(hd);
+  const fns = xaAirLTagModLocals(head(hd), cmod, topFn, null);
   const data = tail(hd);
   const kinds = xaAirOptHInlineBuildDataKinds(data, new Map());
   const ct = xaAirM4bInlineFinalCands(xaAirM4bInlineAirCandidates(fns, plan, sigs, kinds, xaAirLBuildFnMap(fns, new Map()), new Map()), plan);

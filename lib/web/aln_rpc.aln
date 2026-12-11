@@ -407,7 +407,7 @@
               ((sb6 !strbuf) (strbuf-push-str! sb5 body)))
          (res/Ok (strbuf-to-str sb6))))))
 
-  ;; Decode a RESP_OK payload.
+  ;; Decode a RESP_OK payload, enforcing credit window bounds and exact body_len boundary.
   (def alnr-decode-resp-ok ((pl str)) -> (res/Result AlnrRespOk str)
     (let ((n (len pl)))
       (if (fx< n 14)
@@ -415,27 +415,30 @@
         (let ((ic (read-u32 pl 0))
               (bc (read-u32 pl 4))
               (mc (read-u16 pl 8)))
-          (if (fx> mc (max-meta-count))
-            (res/Err "alnr: RESP_OK meta_count > 32")
-            (match (dec-meta-loop pl 10 n mc 0 nil)
-              ((res/Err e) (res/Err e))
-              ((res/Ok mp)
-               (let ((boff (cdr mp)))
-                 (if (fx< (fx- n boff) 4)
-                   (res/Err "alnr: missing body_len in RESP_OK")
-                   (let ((blen (read-u32 pl boff)))
-                     (if (not (fx= (fx+ (fx+ boff 4) blen) n))
-                       (res/Err "alnr: RESP_OK body_len boundary mismatch")
-                       (res/Ok (make-alnrrespok ic bc (car mp) (sub pl (fx+ boff 4) n))))))))))))))
+          (cond
+            ((or (fx< ic 0) (fx> ic (max-item-credits))) (res/Err "alnr: RESP_OK init_c2s_items out of bounds"))
+            ((or (fx< bc 0) (fx> bc (max-byte-window))) (res/Err "alnr: RESP_OK init_c2s_bytes out of bounds"))
+            ((fx> mc (max-meta-count)) (res/Err "alnr: RESP_OK meta_count > 32"))
+            (t
+             (match (dec-meta-loop pl 10 n mc 0 nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok mp)
+                (let ((boff (cdr mp)))
+                  (if (fx< (fx- n boff) 4)
+                    (res/Err "alnr: missing body_len in RESP_OK")
+                    (let ((blen (read-u32 pl boff)))
+                      (if (not (fx= (fx+ (fx+ boff 4) blen) n))
+                        (res/Err "alnr: RESP_OK body_len boundary mismatch")
+                        (res/Ok (make-alnrrespok ic bc (car mp) (sub pl (fx+ boff 4) n)))))))))))))))
 
-  ;; Encode a terminal RESP_ERR payload (code 1..17, msg <= 1024 B, detail <= 4096 B).
+  ;; Encode a terminal RESP_ERR payload (code 1..17, valid UTF-8 msg <= 1024 B, detail <= 4096 B).
   (def alnr-encode-resp-err ((re AlnrRespErr)) -> (res/Result str str)
     (let ((c (alnrresperr-code re))
           (m (alnrresperr-msg re))
           (d (alnrresperr-detail re)))
       (cond
         ((or (fx< c 1) (fx> c 17)) (res/Err "alnr: RESP_ERR code must be in 1..17"))
-        ((fx> (len m) 1024) (res/Err "alnr: RESP_ERR msg > 1024 B"))
+        ((or (fx> (len m) 1024) (not (jscan/valid-utf8-p m))) (res/Err "alnr: RESP_ERR msg invalid or > 1024 B"))
         ((fx> (len d) 4096) (res/Err "alnr: RESP_ERR detail > 4096 B"))
         (t
          (let* (((sb0 !strbuf) (strbuf-new (fx+ 6 (fx+ (len m) (len d)))))
@@ -446,7 +449,7 @@
                 ((sb5 !strbuf) (strbuf-push-str! sb4 d)))
            (res/Ok (strbuf-to-str sb5)))))))
 
-  ;; Decode a terminal RESP_ERR payload.
+  ;; Decode a terminal RESP_ERR payload, enforcing code range, valid UTF-8 msg, and exact boundaries.
   (def alnr-decode-resp-err ((pl str)) -> (res/Result AlnrRespErr str)
     (let ((n (len pl)))
       (if (fx< n 6)
@@ -458,10 +461,14 @@
             ((or (fx> ml 1024) (fx> ml (fx- n 6))) (res/Err "alnr: RESP_ERR msg length invalid"))
             (t
              (let* ((doff (fx+ 4 ml))
-                    (dl (read-u16 pl doff)))
-               (if (or (fx> dl 4096) (not (fx= (fx+ (fx+ doff 2) dl) n)))
-                 (res/Err "alnr: RESP_ERR detail boundary mismatch")
-                 (res/Ok (make-alnrresperr c (sub pl 4 doff) (sub pl (fx+ doff 2) n)))))))))))
+                    (dl (read-u16 pl doff))
+                    (msg (sub pl 4 doff)))
+               (cond
+                 ((or (fx> dl 4096) (not (fx= (fx+ (fx+ doff 2) dl) n)))
+                  (res/Err "alnr: RESP_ERR detail boundary mismatch"))
+                 ((not (jscan/valid-utf8-p msg))
+                  (res/Err "alnr: RESP_ERR msg is not valid UTF-8"))
+                 (t (res/Ok (make-alnrresperr c msg (sub pl (fx+ doff 2) n))))))))))))
 
   ;; Encode STREAM_DATA payload (u32 body_len + body_bytes).
   (def alnr-encode-stream-data ((body str)) -> str
@@ -493,10 +500,10 @@
       (res/Err "alnr: CREDIT payload must be 8 bytes")
       (res/Ok (cons (read-u32 pl 0) (read-u32 pl 4)))))
 
-  ;; Encode GOAWAY payload (last_stream_id:u32, code:u16, msg_len:u16 <= 256, msg_utf8).
+  ;; Encode GOAWAY payload (last_stream_id:u32, code:u16, msg_len:u16 <= 256, valid UTF-8 msg).
   (def alnr-encode-goaway ((last-sid i64) (code i64) (msg str)) -> (res/Result str str)
-    (if (fx> (len msg) 256)
-      (res/Err "alnr: GOAWAY msg > 256 B")
+    (if (or (fx> (len msg) 256) (not (jscan/valid-utf8-p msg)))
+      (res/Err "alnr: GOAWAY msg invalid UTF-8 or > 256 B")
       (let* (((sb0 !strbuf) (strbuf-new (fx+ 8 (len msg))))
              ((sb1 !strbuf) (abv-enc-u32! sb0 last-sid))
              ((sb2 !strbuf) (abv-enc-u16! sb1 code))
@@ -504,7 +511,7 @@
              ((sb4 !strbuf) (strbuf-push-str! sb3 msg)))
         (res/Ok (strbuf-to-str sb4)))))
 
-  ;; Decode GOAWAY payload as (last_stream_id . (code . msg)).
+  ;; Decode GOAWAY payload as (last_stream_id . (code . msg)), validating UTF-8 msg.
   (def alnr-decode-goaway ((pl str)) -> (res/Result (pair i64 (pair i64 str)) str)
     (let ((n (len pl)))
       (if (fx< n 8)
@@ -514,7 +521,10 @@
               (ml (read-u16 pl 6)))
           (if (or (fx> ml 256) (not (fx= (fx+ 8 ml) n)))
             (res/Err "alnr: GOAWAY msg length mismatch")
-            (res/Ok (cons lsid (cons code (sub pl 8 n)))))))))
+            (let ((msg (sub pl 8 n)))
+              (if (not (jscan/valid-utf8-p msg))
+                (res/Err "alnr: GOAWAY msg is not valid UTF-8")
+                (res/Ok (cons lsid (cons code msg))))))))))
 
   ;; Encode one HTTP-encapsulated server-stream record: [kind:u8][len:u32 LE][payload].
   (def alnr-encode-http-stream-rec ((kind i64) (payload str)) -> str
@@ -524,10 +534,10 @@
            ((sb3 !strbuf) (strbuf-push-str! sb2 payload)))
       (strbuf-to-str sb3)))
 
-  ;; Decode one HTTP-encapsulated server-stream record from buf[off..n).
+  ;; Decode one HTTP-encapsulated server-stream record from buf[off..n), rejecting negative/OOB off.
   (def alnr-decode-http-stream-rec ((buf str) (off i64) (max-len i64)) -> (res/Result (pair (pair i64 str) i64) str)
     (let ((n (len buf)))
-      (if (fx< (fx- n off) 5)
+      (if (or (fx< off 0) (fx> off n) (fx< (fx- n off) 5))
         (res/Err "alnr-http: truncated stream record header")
         (let ((k (byte buf off))
               (pl (read-u32 buf (fx+ off 1))))
@@ -545,7 +555,7 @@
     -> StreamTrack
     (make-streamtrack sid (if req-fin (StHalfClosedRemote) (StOpen)) c2s-items c2s-bytes s2c-items s2c-bytes))
 
-  ;; Step stream state on an inbound client frame, enforcing C->S credits and DRAINING_EARLY bounds.
+  ;; Step stream state on an inbound client frame, enforcing non-negative body-len, flags, C->S credits, and DRAINING_EARLY.
   (def alnr-stream-on-client-frame ((st StreamTrack) (kind i64) (flags i64) (body-len i64))
     -> (res/Result StreamTrack str)
     (let ((fin (not (fx= (fxand flags 1) 0)))
@@ -553,8 +563,14 @@
           (ci (streamtrack-c2s-items st))
           (cb (streamtrack-c2s-bytes st)))
       (cond
+        ((fx< body-len 0) (res/Err "alnr: negative client body length"))
         ((fx= kind 6)
-         (res/Ok (make-streamtrack (streamtrack-id st) (StClosed) ci cb (streamtrack-s2c-items st) (streamtrack-s2c-bytes st))))
+         (if (not (fx= flags 0))
+           (res/Err "alnr: client CANCEL must carry flags=0")
+           (match cur
+             ((StClosed) (res/Err "alnr: client CANCEL illegal on CLOSED stream"))
+             ((StIdle) (res/Err "alnr: client CANCEL illegal on IDLE stream"))
+             (_ (res/Ok (make-streamtrack (streamtrack-id st) (StClosed) ci cb (streamtrack-s2c-items st) (streamtrack-s2c-bytes st)))))))
         ((fx= kind 4)
          (match cur
            ((StOpen)
@@ -569,10 +585,12 @@
                         (fx- ci 1) (fx- cb body-len) (streamtrack-s2c-items st) (streamtrack-s2c-bytes st)))))
            (_ (res/Err "alnr: client STREAM_DATA illegal in current state"))))
         ((fx= kind 5)
-         (match cur
-           ((StOpen) (res/Ok (make-streamtrack (streamtrack-id st) (StHalfClosedRemote) ci cb (streamtrack-s2c-items st) (streamtrack-s2c-bytes st))))
-           ((StDrainingEarly) (res/Ok (make-streamtrack (streamtrack-id st) (StClosed) ci cb (streamtrack-s2c-items st) (streamtrack-s2c-bytes st))))
-           (_ (res/Err "alnr: client STREAM_END illegal in current state"))))
+         (if (not (fx= flags 1))
+           (res/Err "alnr: client STREAM_END must carry FIN")
+           (match cur
+             ((StOpen) (res/Ok (make-streamtrack (streamtrack-id st) (StHalfClosedRemote) ci cb (streamtrack-s2c-items st) (streamtrack-s2c-bytes st))))
+             ((StDrainingEarly) (res/Ok (make-streamtrack (streamtrack-id st) (StClosed) ci cb (streamtrack-s2c-items st) (streamtrack-s2c-bytes st))))
+             (_ (res/Err "alnr: client STREAM_END illegal in current state")))))
         (t (res/Err "alnr: unexpected client frame kind")))))
 
   ;; Step stream state on an outbound server frame (validates server-only kinds 2/3/4/5/6, non-negative body-len, FIN).

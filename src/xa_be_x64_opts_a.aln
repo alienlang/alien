@@ -747,13 +747,13 @@
                   (nins (list 148 dst (if swp s r) (if swp r s) 0 0))
                   (nlive (xa-be-x64-lv-step nins l0 lbl-to-bid live-in-m call-arity-m ret-mask)))
              (list rem nlive (cons nins (cdr out)) (cons l0 (cdr out-lives)))))
+          ((or (fx= op 4) (fx= op 15) (fx= op 16))
+           (xa-be-x64-lv-fold-const-swap ins op rem o0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask))
           ((pairp rem)
            (let ((alu-rw (xa-be-x64-lv-retarget-rmw ins r dst)))
-             (if (null alu-rw)
-               nil
+             (if (null alu-rw) nil
                (let ((prod-rw (xa-be-x64-lv-retarget-prod (car rem) r dst nil)))
-                 (if (null prod-rw)
-                   nil
+                 (if (null prod-rw) nil
                    (let ((l-mid (xa-be-x64-lv-step alu-rw l0 lbl-to-bid live-in-m call-arity-m ret-mask)))
                      (if (eq prod-rw 'drop)
                        (list (cdr rem) l-mid (cons alu-rw (cdr out)) (cons l0 (cdr out-lives)))

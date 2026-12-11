@@ -5,8 +5,7 @@
 
   ;; The four-byte code after a checked zero byte is big-endian.
   (def- initial-code ((s str) (k i64)) -> i64
-    (fxor (fxor (fxshl (byte s k) 24) (fxshl (byte s (fx+ k 1)) 16))
-          (fxor (fxshl (byte s (fx+ k 2)) 8) (byte s (fx+ k 3)))))
+    (bytes-u32be-at s k))
 
   ;; An empty stream can only contain a new match with the all-ones end distance.
   ;; Stages: match/rep (0..1), length (2..11), slot (12..17), direct (18..43), align (44..47).

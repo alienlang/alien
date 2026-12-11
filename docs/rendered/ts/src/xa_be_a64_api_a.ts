@@ -2923,6 +2923,10 @@ function xaBeA64SvNomvSafeP(xs: unknown): unknown {
       al_equal(nth(2n, ins), 28n) &&
       al_equal(nth(3n, ins), 224n))) {
       return null;
+    } else if (((al_eq(op, sym("ldp-off")) || al_eq(op, sym("stp-off"))) &&
+      al_equal(nth(3n, ins), 28n) &&
+      (al_equal(nth(4n, ins), 27n) || al_equal(nth(4n, ins), 28n)))) {
+      return null;
     } else if (((al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x"))) &&
       al_equal(nth(2n, ins), 28n) &&
       al_equal(nth(3n, ins), 224n) &&

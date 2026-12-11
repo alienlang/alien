@@ -236,7 +236,7 @@
   (or (null fs)
       (and (or (not (and (pairp (car fs)) (symbolp (car (car fs))) (equal (str (car (car fs))) "import")))
                (not (null (member (str (car (cdr (car fs))))
-                                  (list "result" "str" "os_access" "os_net_access" "os_ui_access" "os_dev_access" "os_boot_access" "os_whole_access" "os_whole_audit_v2"
+                                  (list "result" "str" "os_access" "os_net_access" "os_ui_access" "os_dev_access" "os_boot_access" "os_whole_access" "os_whole_audit_v2" "os_whole_audit_v3"
                                         "os_whole_ceilings" "os_access_profiles" "os_access_cert" "os_net_profiles" "os_net_url" "os_ui_profiles"
                                         "os_dev_profiles" "os_dev_cert")))))
            (imports-ok (cdr fs)))))
@@ -407,10 +407,12 @@
   (let* ((f1 (read-file (sh/path-join root "tools/os_whole_audit.aln")))
          (f2 (read-file (sh/path-join root "lib/os_whole_audit_v2.aln")))
          (f3 (read-file (sh/path-join root "lib/os_vault_profiles.aln")))
+         (f4 (read-file (sh/path-join root "lib/os_whole_audit_v3.aln")))
          (bad (or (s/contains f1 "(import crypto") (s/contains f1 "(import os_net_wl_profiles")
                   (s/contains f2 "(import crypto") (s/contains f2 "(import os_net_wl_profiles")
-                  (s/contains f3 "(import crypto"))))
-    (chk (not bad) "tools/os_whole_audit.aln & lib/os_whole_audit_v2.aln have zero crypto/os_net_wl_profiles imports" ok)))
+                  (s/contains f3 "(import crypto")
+                  (s/contains f4 "(import crypto") (s/contains f4 "(import os_net_wl_profiles"))))
+    (chk (not bad) "tools/os_whole_audit.aln & lib/os_whole_audit_v{2,3}.aln have zero crypto/os_net_wl_profiles imports" ok)))
 
 ;; Comprehensive AOSW2 positive & negative manifest probes + AOSWL1 digest parity + zero-crypto check.
 (def- test-aosw2-probes ((root str)) -> bool (!io !fs !exec !try)
@@ -530,6 +532,195 @@
              (_ (sh/rm-rf tdir)))
         ok))))
 
+;; Extract aosw3_digest=<hex> from tools/os_whole_audit.aln stdout.
+(def- extract-aosw3-dig ((out str)) -> str
+  (let ((ls (s/split-lines out))) (extract-aosw3-loop ls)))
+
+(def- extract-aosw3-loop ((ls (list str))) -> str
+  (cond
+    ((null ls) "")
+    ((s/starts-with (car ls) "[INFO] aosw3_digest=") (sub (car ls) 20 (len (car ls))))
+    (t (extract-aosw3-loop (cdr ls)))))
+
+;; Build a complete AOSW3 manifest text with customizable V2/V3 directives & app blocks.
+(def- mk-aosw3 ((tier i64) (extra-binds str) (v2-body str) (v3-body str) (apps-body str)) -> str
+  (cat "(aosw3\n  (version 3)\n  (mode consistency)\n  (tier-code " (str tier) ")\n"
+       "  (live (boot 1) (os-svn 1) (arch-bit 1))\n"
+       "  (bind (aosp1 \"1b14b8d9433c23dfe6ed08f77e7dbc4fac727626f48e7267eea9e0cddc71dfb9\") " extra-binds ")\n"
+       v2-body "\n" v3-body "\n" apps-body ")\n"))
+
+;; App 3 (files) + App 5 (browser, with optional LISTEN netcap) + App 64 (TC-STORE app) helpers for AOSW3 probes.
+(def- aosw3-app-files () -> str
+  (cat "  (app (name \"files\") (dom 3) (trust-class 1) (untrusted 0) (holder 3)\n"
+       "    (ui-row (consent-mask 0) (owner-mask 1) (media-mask 0) (cam-sinks 0) (mic-sinks 0) (sub-mode 0))\n"
+       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+       "    (caps (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0)))\n"
+       "    (ceil (ui (kinds 7) (surf-rights 5) (in-mask 31) (cam-rights 3))))\n"))
+
+(def- aosw3-app-browser ((extra-net str)) -> str
+  (cat "  (app (name \"alien-browser\") (dom 5) (trust-class 1) (untrusted 0) (holder 3)\n"
+       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+       "    (caps (net (id 1) (kind 0) (ops 1) (sinks 16) (zones 4) (schemes 1) (tls 1) (meta 0) (flags 0) (pmin 443) (pmax 443) (conns 4) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\")) " extra-net ")\n"
+       "    (ceil (net (ops 1) (sinks 16) (zones 4) (schemes 1) (tls 1) (meta 0) (pmin 443) (pmax 443) (conns 4) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))))\n"))
+
+(def- aosw3-app-store ((dom i64) (extra-caps str)) -> str
+  (cat "  (app (name \"calc-store\") (dom " (str dom) ") (trust-class 2) (untrusted 0) (holder 3)\n"
+       "    (ui-row (consent-mask 0) (owner-mask 0) (media-mask 0) (cam-sinks 0) (mic-sinks 0) (sub-mode 0))\n"
+       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+       "    (caps (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0)) " extra-caps ")\n"
+       "    (ceil (ui (kinds 7) (surf-rights 5) (in-mask 31) (cam-rights 3))))\n"))
+
+;; Run one AOSW3 manifest text through tools/os_whole_audit.aln and verify exit code & exact singleton ERR_WOS_* list.
+(def- run-v3-probe ((root str) (tdir str) (name str) (txt str) (extra-args (list str))
+                    (want-rc i64) (want-code str) (ok bool)) -> bool (!io !fs !exec !try)
+  (let* ((p (sh/path-join tdir (cat name ".aosw3")))
+         (_ (write-file p txt))
+         (r (audit root (append (list "--manifest" p) extra-args)))
+         (out (at r 1))
+         (got (codes out))
+         (pass (and (fx= (at r 0) want-rc) (if (equal want-code "") (null got) (equal got (list want-code))))))
+    (chk pass (cat "AOSW3 probe " name " (rc=" (str (at r 0)) " want=" (str want-rc) " want-code=" want-code
+                   " got=" (string-join got ",") "): " out) ok)))
+
+;; AOSW3 probes: T-V3-DIGEST-CANON (multi-row permutation invariance + field sensitivity + per-app digest scope),
+;; T-V3-ERR-CODES (exact singleton codes, Pass-2 precedence, LISTEN grant zone check, grant-only transit, AOSWS1 binding).
+(def- test-aosw3-probes ((root str)) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "os_whole_aosw3_probes")))
+    (if (null tdir)
+      (chk nil "temporary directory for AOSW3 probes" t)
+      (let* ((dig-wl (ceil/os-whole-aoswl1-t3hw-digest))
+             (dig-vp "2d42e3bcb85d49431f1eb2508cee6a1341c152d9549864db33fc105b4ed573d7")
+             (dig-anc "1111111111111111111111111111111111111111111111111111111111111111")
+             (dig-anc2 "2222222222222222222222222222222222222222222222222222222222222222")
+             (v2-en (cat "  (wl-profile (wl-flags 1))\n"
+                         "  (wlcap (dom 42) (bit 262144))\n  (wl-driver (dom 42) (net-recv-ok 0) (single-iso-grp 1))\n"
+                         "  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n"
+                         "  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n"
+                         "  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1))\n"
+                         "  (vault-ui (dom 19))"))
+             (v2-dis "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))")
+             (binds-en (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")"))
+             (lcap "(net (id 2) (kind 1) (ops 12) (sinks 8) (zones 3) (schemes 16) (tls 0) (meta 0) (flags 0) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+             (lcap-lo "(net (id 2) (kind 1) (ops 12) (sinks 8) (zones 1) (schemes 16) (tls 0) (meta 0) (flags 0) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+             (app6-srv (aosw2-app6 lcap-lo ""))
+             (apps-base (cat (aosw3-app-files) (aosw3-app-browser lcap) app6-srv (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") (aosw3-app-store 65 "")))
+             (apps-no-srv6 (cat (aosw3-app-files) (aosw3-app-browser lcap) (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") (aosw3-app-store 65 "")))
+             ;; Multi-row tcp-srv-cap permutation (dom 5 + dom 6 in both orders) + single-field sensitivity
+             (v3-a (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (tcp-srv-cap (dom 6) (family-mask 1) (bind-zone 1) (max-listeners 2) (max-backlog 8))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                        "  (ui-v2 (clipboard-doms (3)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" dig-anc "\"))"))
+             (v3-b (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 6) (family-mask 1) (bind-zone 1) (max-listeners 2) (max-backlog 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                        "  (ui-v2 (clipboard-doms (3)) (store-doms (65 64)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" dig-anc "\"))"))
+             (v3-c (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (tcp-srv-cap (dom 6) (family-mask 1) (bind-zone 1) (max-listeners 2) (max-backlog 8))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                        "  (ui-v2 (clipboard-doms (3)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" dig-anc2 "\"))"))
+             (pa (sh/path-join tdir "canon_a.aosw3")) (pb (sh/path-join tdir "canon_b.aosw3")) (pc (sh/path-join tdir "canon_c.aosw3"))
+             (cert-p (sh/path-join tdir "WosV3TestCert.lean")) (cert-app (sh/path-join tdir "AlienOsWholeSystemCert_files.lean"))
+             (_ (write-file pa (mk-aosw3 6 binds-en v2-en v3-a apps-base)))
+             (_ (write-file pb (mk-aosw3 6 binds-en v2-en v3-b apps-base)))
+             (_ (write-file pc (mk-aosw3 6 binds-en v2-en v3-c apps-base)))
+             (ra (audit root (list "--manifest" pa "--require-v3" "--emit-lean" cert-p)))
+             (ra-app (audit root (list "--manifest" pa "--require-v3" "--app" "files" "--emit-lean" cert-app)))
+             (rb (audit root (list "--manifest" pb "--require-v3")))
+             (rc (audit root (list "--manifest" pc "--require-v3")))
+             (da (extract-aosw3-dig (at ra 1))) (db (extract-aosw3-dig (at rb 1))) (dc (extract-aosw3-dig (at rc 1)))
+             (ok (chk (and (fx= (at ra 0) 0) (fx= (at ra-app 0) 0) (fx= (at rb 0) 0) (fx= (at rc 0) 0)
+                           (fx= (len da) 64) (equal da db) (not (equal da dc))
+                           (s/contains (read-file cert-p) "wos_v3_digest_and_anchor_pinned")
+                           (s/contains (read-file cert-p) "wos_v3_tcp_srv_policy_sound")
+                           (s/contains (read-file cert-app) (cat "aosw3Digest : String := \"" da "\"")))
+                      (cat "T-V3-DIGEST-CANON: multi-row permutation invariant, field sensitive & per-app cert pins whole-manifest digest (" da ")") t))
+             ;; AOSWS1 policy-digest binding for V3: matching digest passes; missing or mismatched digest -> ERR_WOS_BIND
+             (snap-base (read-file (sh/path-join root "tests/fixtures/os_whole/reboot_reset_step.aosws1")))
+             (snap-bound (s/replace-all snap-base "(version 1)" (cat "(version 1)\n  (policy-digest \"" da "\")")))
+             (sp-ok (sh/path-join tdir "v3_bound.aosws1")) (sp-unb (sh/path-join tdir "v3_unbound.aosws1"))
+             (_ (write-file sp-ok snap-bound)) (_ (write-file sp-unb snap-base))
+             (rs-ok (audit root (list "--manifest" pa "--require-v3" "--snapshot" sp-ok)))
+             (rs-mis (audit root (list "--manifest" pc "--require-v3" "--snapshot" sp-ok)))
+             (rs-unb (audit root (list "--manifest" pa "--require-v3" "--snapshot" sp-unb)))
+             (ok (chk (and (fx= (at rs-ok 0) 0)
+                           (fx= (at rs-mis 0) 1) (equal (codes (at rs-mis 1)) (list "ERR_WOS_BIND"))
+                           (fx= (at rs-unb 0) 1) (equal (codes (at rs-unb 1)) (list "ERR_WOS_BIND")))
+                      "AOSWS1 policy-digest binding: matching passes; changed V3 policy or missing digest -> ERR_WOS_BIND" ok))
+             ;; T-V3-ERR-CODES: --require-v3 rejects AOSW1 with ERR_WOS_VERSION, while malformed (aosw2 (version 1)) -> ERR_WOS_ARG
+             (r-v1 (audit root (list "--manifest" (sh/path-join root "tests/fixtures/os_whole/base.aosw1") "--require-v3")))
+             (ok (chk (and (fx= (at r-v1 0) 1) (equal (codes (at r-v1 1)) (list "ERR_WOS_VERSION")))
+                      "T-V3-ERR-CODES: --require-v3 rejects AOSW1 with singleton ERR_WOS_VERSION" ok))
+             (ok (run-v3-probe root tdir "bad_tag_ver"
+                   (cat "(aosw2\n  (version 1)\n  (mode consistency)\n  (tier-code 1)\n  (live (boot 1) (os-svn 1) (arch-bit 1))\n"
+                        "  (bind (aosp1 \"1b14b8d9433c23dfe6ed08f77e7dbc4fac727626f48e7267eea9e0cddc71dfb9\"))\n"
+                        v2-dis "\n" (aosw3-app-files) ")\n")
+                   (list "--require-v3") 1 "ERR_WOS_ARG" ok))
+             ;; HIGH-3 regression: LAN tcp-srv-cap (bind-zone 2) backed only by loopback LISTEN grant (zones 1) -> ERR_WOS_V3_TCP_SRV
+             (ok (run-v3-probe root tdir "srv_lo_only_for_lan" (mk-aosw3 6 binds-en v2-en
+                   (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 0) (sync-enabled 0) (transit-dom 0))\n"
+                        "  (ui-v2 (clipboard-doms (3)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 0) (aoshf-agg1-digest \"\"))")
+                   (cat (aosw3-app-files) (aosw3-app-browser lcap-lo) (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") (aosw3-app-store 65 "")))
+                   (list "--require-v3") 1 "ERR_WOS_V3_TCP_SRV" ok))
+             ;; MEDIUM-1 regression: transit-dom with net CEILING only (no NET-ENDPOINT cap row) -> ERR_WOS_V3_VAULT_SYNC
+             (ok (run-v3-probe root tdir "sync_ceil_only_transit" (mk-aosw3 6 binds-en v2-en
+                   (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 0) (sync-enabled 1) (transit-dom 6))\n"
+                        "  (ui-v2 (clipboard-doms (3)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 0) (aoshf-agg1-digest \"\"))")
+                   (cat (aosw3-app-files) (aosw2-app6 "" "(net (ops 1) (sinks 16) (zones 4) (schemes 1) (tls 1) (meta 0) (pmin 443) (pmax 443) (conns 4) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+                        (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") (aosw3-app-store 65 "")))
+                   (list "--require-v3") 1 "ERR_WOS_V3_VAULT_SYNC" ok))
+             ;; Structural missing boot-anchor -> ERR_WOS_ARG
+             (ok (run-v3-probe root tdir "missing_anc" (mk-aosw3 6 binds-en v2-en
+                   "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n  (vault-v2 (enabled 1) (hw-required 0) (sync-enabled 0) (transit-dom 0))\n  (ui-v2 (clipboard-doms (3)) (store-doms (64 65)) (media-slots 1))" apps-no-srv6)
+                   (list "--require-v3") 1 "ERR_WOS_ARG" ok))
+             ;; Pass-2 precedence: dom 19 in clipboard-doms with vault-v2.enabled=1 -> singleton ERR_WOS_V3_VAULT_SYNC
+             (ok (run-v3-probe root tdir "prec_d19_en" (mk-aosw3 6 binds-en v2-en
+                   (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 0) (sync-enabled 0) (transit-dom 0))\n"
+                        "  (ui-v2 (clipboard-doms (19)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 0) (aoshf-agg1-digest \"\"))") apps-no-srv6)
+                   (list "--require-v3") 1 "ERR_WOS_V3_VAULT_SYNC" ok))
+             ;; Pass-2 precedence: dom 19 in clipboard-doms with vault-v2.enabled=0 -> singleton ERR_WOS_V3_CLIPBOARD
+             (ok (run-v3-probe root tdir "prec_d19_dis" (mk-aosw3 6 binds-en v2-en
+                   (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (vault-v2 (enabled 0) (hw-required 0) (sync-enabled 0) (transit-dom 0))\n"
+                        "  (ui-v2 (clipboard-doms (19)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 0) (aoshf-agg1-digest \"\"))") apps-no-srv6)
+                   (list "--require-v3") 1 "ERR_WOS_V3_CLIPBOARD" ok))
+             ;; Cross-section overlap: dom 5 in BOTH tcp-srv-cap AND clipboard-doms -> singleton ERR_WOS_V3_TCP_SRV
+             (ok (run-v3-probe root tdir "overlap_srv_clip" (mk-aosw3 6 binds-en v2-en
+                   (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 0) (sync-enabled 0) (transit-dom 0))\n"
+                        "  (ui-v2 (clipboard-doms (5)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 0) (aoshf-agg1-digest \"\"))") apps-no-srv6)
+                   (list "--require-v3") 1 "ERR_WOS_V3_TCP_SRV" ok))
+             ;; Omitted TC-STORE app (dom 65 omitted from store-doms) -> singleton ERR_WOS_V3_STORE
+             (ok (run-v3-probe root tdir "store_omit" (mk-aosw3 6 binds-en v2-en
+                   (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 0) (sync-enabled 0) (transit-dom 0))\n"
+                        "  (ui-v2 (clipboard-doms (3)) (store-doms (64)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 0) (aoshf-agg1-digest \"\"))") apps-no-srv6)
+                   (list "--require-v3") 1 "ERR_WOS_V3_STORE" ok))
+             (_ (sh/rm-rf tdir)))
+        ok))))
+
 ;; CLI entry point.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((cwd0 (sh/cwd))
@@ -539,10 +730,11 @@
          (ok3 (test-ui-formula root))
          (ok4 (test-digest-and-cert root))
          (ok5 (test-regressions root))
-         (ok6 (test-aosw2-probes root)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6)
+         (ok6 (test-aosw2-probes root))
+         (ok7 (test-aosw3-probes root)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7)
       (progn (print (cat "[PASS] run_os_whole_audit_test: 5 canonical tiers, " (str (len (fixtures))) " single-code fixtures, "
-                         (str (len (bad-snapshots))) " snapshot fixtures, AOSW2 7-subsystem probes, bind join, trust maps, UI formula, digest, certificate, "
+                         (str (len (bad-snapshots))) " snapshot fixtures, AOSW2+AOSW3 probes, T-V3-DIGEST-CANON, T-V3-ERR-CODES, bind join, trust maps, UI formula, digest, certificate, "
                          "strict CLI and per-app emission OK"))
              0)
       1)))

@@ -982,9 +982,10 @@
   ;; ---------------------------------------------------------------------------
 
   ;; AOSN1-only v7 2-ifc effective IPv4 zone classifier (zero os_net_wl* imports):
-  ;; keeps ALL configured local IPs (UP or DOWN) own-address denied, skips a non-UP interface's
-  ;; on-link subnet prefix strictly when (policy_version == 7 && interface_count == 2), and
-  ;; delegates identically to os-net-effective-zone-v4 for wired v3..v6 profiles.
+  ;; keeps ALL configured local IPs (UP or DOWN) own-address denied, denies UP subnet net/bcast,
+  ;; denies off-link RFC-1918 (including DOWN RFC-1918 subnets), skips a non-UP interface's on-link
+  ;; subnet prefix strictly when (policy_version == 7 && interface_count == 2), and delegates
+  ;; identically to os-net-effective-zone-addr for wired v3..v6 profiles.
   (def os-net-effective-zone-v4-v7 ((ifcs (map i64 cs/NetInterfaceState)) (policy-ver i64)
                                     (addr str)) -> i64
     (let ((ks (map-keys ifcs)))
@@ -993,28 +994,42 @@
          (os-net-effective-zone-addr addr t ks ifcs))
         ((not (fx= (len addr) 4)) 0)
         (t
-         (let ((raw-z (acc/os-net-zone-v4 (byte addr 0) (byte addr 1) (byte addr 2) (byte addr 3))))
-           (if (or (fx= raw-z 0) (fx= raw-z 1))
-             raw-z
-             (v7-eff-zone-loop ks ifcs addr raw-z)))))))
+         (let* ((raw-z (acc/os-net-zone-v4 (byte addr 0) (byte addr 1) (byte addr 2) (byte addr 3)))
+                (scan (v7-eff-scan-loop ks ifcs addr nil)))
+           (cond
+             ((car scan) 0)
+             ((or (fx= raw-z 0) (fx= raw-z 1)) raw-z)
+             ((cdr scan) 2)
+             ((fx= raw-z 2) 0)
+             (t raw-z)))))))
 
-  ;; Scan 2-ifc map for v7: own IP denies regardless of state; only UP non-WWAN prefixes classify LAN.
-  (def- v7-eff-zone-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
-                          (addr str) (z i64)) -> i64
+  ;; Scan 2-ifc map for v7: own IP denies regardless of UP/DOWN; malformed rows fail closed;
+  ;; only UP non-WWAN prefixes evaluate on-link membership (denying subnet network/broadcast).
+  (def- v7-eff-scan-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                          (addr str) (on-link bool)) -> (pair bool bool)
     (if (null ks)
-      z
+      (cons nil on-link)
       (let ((ifc-st (get-or imap (car ks) nil)))
         (if (null ifc-st)
-          (v7-eff-zone-loop (cdr ks) imap addr z)
+          (cons t on-link)
           (let* ((own (cs/netinterfacestate-addr ifc-st))
                  (pl (cs/netinterfacestate-prefix-len ifc-st))
                  (up (cs/netinterfacestate-ifc-up ifc-st)))
             (cond
-              ((and (fx= (len own) 4) (equal addr own)) 0)
-              ((and up (fx= (len own) 4) (fx>= pl 8) (fx<= pl 30)
-                    (ifc/net-ipv4-on-link-p addr own pl))
-               (v7-eff-zone-loop (cdr ks) imap addr 2))
-              (t (v7-eff-zone-loop (cdr ks) imap addr z))))))))
+              ((ifc-is-p2p-wwan-p ifc-st)
+               (cond
+                 ((equal own "") (v7-eff-scan-loop (cdr ks) imap addr on-link))
+                 ((fx= (len own) 4)
+                  (if (equal addr own) (cons t on-link) (v7-eff-scan-loop (cdr ks) imap addr on-link)))
+                 (t (cons t on-link))))
+              ((or (not (fx= (len own) 4)) (fx< pl 1) (fx> pl 32))
+               (cons t on-link))
+              ((equal addr own) (cons t on-link))
+              ((and up (fx>= pl 8) (fx<= pl 30) (ifc/net-ipv4-on-link-p addr own pl))
+               (if (ifc/net-ipv4-network-or-bcast-p addr own pl)
+                 (cons t on-link)
+                 (v7-eff-scan-loop (cdr ks) imap addr t)))
+              (t (v7-eff-scan-loop (cdr ks) imap addr on-link))))))))
 
   ;; Route native IPv4 strictly against active-ifc-id for AOSN1 v7 2-ifc failover (zero os_net_wl* import).
   (def os-net-select-native-route-v4-active ((imap (map i64 cs/NetInterfaceState)) (addr str)

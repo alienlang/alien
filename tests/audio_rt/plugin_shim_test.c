@@ -186,6 +186,10 @@ static int test_clap_so_plugins(const char *so_path) {
   const clap_plugin_t *p_w1 = fac->create_plugin(fac, &host, d_w1->id);
   CHECK(p_w1 && p_w1->init(p_w1), "W1 create/init failed");
 
+  /* Reject NaN / sub-1Hz sample rates cleanly without float-to-int UB. */
+  CHECK(!p_w1->activate(p_w1, (double)NAN, 1u, 512u), "W1 must reject NaN sample rate");
+  CHECK(!p_w1->activate(p_w1, 0.1, 1u, 512u), "W1 must reject <1 Hz sample rate");
+
   for (int cyc = 0; cyc < 16; ++cyc) {
     CHECK(p_w1->activate(p_w1, 48000.0, 1u, 512u), "W1 activate failed");
     float buf_l[256], buf_r[256];
@@ -199,6 +203,7 @@ static int test_clap_so_plugins(const char *so_path) {
     memset(&ab, 0, sizeof(ab));
     ab.data32 = ptrs;
     ab.channel_count = 2u;
+    ab.constant_mask = 3ull; /* Must be cleared by plugin on non-constant render. */
     clap_process_t pr;
     memset(&pr, 0, sizeof(pr));
     pr.frames_count = 256u;
@@ -207,6 +212,7 @@ static int test_clap_so_plugins(const char *so_path) {
     pr.audio_outputs = &ab;
     pr.audio_outputs_count = 1u;
     CHECK(p_w1->process(p_w1, &pr) == CLAP_PROCESS_CONTINUE, "W1 in-place process failed");
+    CHECK(ab.constant_mask == 0ull, "W1 must clear output constant_mask");
     CHECK(fabsf(buf_l[0]) > 0.0f && fabsf(buf_r[0]) > 0.0f, "W1 produced silent impulse response");
 
     /* Reject `data64`-only buffers cleanly. */
@@ -252,6 +258,15 @@ static int test_clap_so_plugins(const char *so_path) {
   clap_istream_t is = {&ms, ms_read};
   CHECK(st5->save(p_w5, &os), "W5 state save failed");
   CHECK(adsp_clap_set_param_offthread(p_w5, 0u, 0.1), "W5 offthread set failed");
+  /* Truncated state load must fail atomically without corrupting parameter 0 (stays 0.1). */
+  struct mem_stream ms_trunc = ms;
+  ms_trunc.pos = 0u;
+  ms_trunc.len = 12u + 12u; /* Header (12B) + only 1 of 6 params -> truncated! */
+  clap_istream_t is_trunc = {&ms_trunc, ms_read};
+  CHECK(!st5->load(p_w5, &is_trunc), "W5 truncated state load must fail");
+  CHECK(pm5->get_value(p_w5, 0u, &got_v) && fabs(got_v - 0.1) < 1e-9, "W5 failed load must not partially mutate state");
+  CHECK(!pm5->text_to_value(p_w5, 0u, "NaN", &got_v), "W5 text_to_value must reject NaN");
+  CHECK(!pm5->text_to_value(p_w5, 0u, "inf", &got_v), "W5 text_to_value must reject inf");
   CHECK(st5->load(p_w5, &is), "W5 state load failed");
   CHECK(pm5->get_value(p_w5, 0u, &got_v) && fabs(got_v - 0.85) < 1e-9, "W5 state restore mismatch");
 
@@ -382,6 +397,20 @@ static int test_clap_so_plugins(const char *so_path) {
   }
   CHECK(adsp_clap_get_pending_note_off_mask(p_w3) == 0ull, "All 64 pending note-offs must reach 0 in 4 chunks");
   CHECK(adsp_clap_get_active_voice_mask(p_w3) == 0ull, "All 64 voices must be cleared after 10,000-event burst");
+
+  /* NaN Note On velocity must never poison DSP output; reset() must cleanly silence voices. */
+  clap_event_note_t n_nan = mk_note(CLAP_EVENT_NOTE_ON, 0u, 200, 0, 62, (double)NAN);
+  const clap_event_header_t *ev_nan_a[1] = {&n_nan.header};
+  struct test_ev_list tl_nan = {ev_nan_a, 1u};
+  clap_input_events_t in_nan = {&tl_nan, ev_list_size, ev_list_get};
+  pr3.in_events = &in_nan;
+  CHECK(p_w3->process(p_w3, &pr3) == CLAP_PROCESS_CONTINUE, "W3 NaN-velocity Note On failed");
+  for (int i = 0; i < 128; ++i) {
+    CHECK(isfinite(o3_l[i]) && isfinite(o3_r[i]), "W3 NaN velocity poisoned output");
+  }
+  p_w3->reset(p_w3);
+  CHECK(adsp_clap_get_active_voice_mask(p_w3) == 0ull, "W3 reset must clear active voices");
+  CHECK(adsp_clap_get_pending_note_off_mask(p_w3) == 0ull, "W3 reset must clear pending note-offs");
 
   /* Paused load-before-enter race test! */
   struct pause_race_ctx prc;
@@ -567,6 +596,44 @@ static int test_auv3_render_c(void) {
   CHECK(ad.active_ctx->pending_note_off_mask == 0ull, "AUv3 pending_note_off_mask must drain to 0");
   CHECK(ad.active_ctx->active_voice_mask == 0ull, "AUv3 voice 0 must clear after drain");
 
+  /* Regression: partial validation failure on channel 1 must NOT mutate channel 0's NULL output buffer! */
+  float small_buf[4] = {0.0f};
+  struct adsp_au_buffer bad_obufs[2];
+  memset(bad_obufs, 0, sizeof(bad_obufs));
+  bad_obufs[0].num_channels = 1u;
+  bad_obufs[0].data = NULL;
+  bad_obufs[0].data_byte_size = 0u;
+  bad_obufs[1].num_channels = 1u;
+  bad_obufs[1].data = small_buf;
+  bad_obufs[1].data_byte_size = sizeof(small_buf); /* < 128 * sizeof(float) */
+  struct adsp_au_buffer_list bad_olist = {2u, bad_obufs};
+  CHECK(adsp_auv3_render_c(&ad, 0, 128u, NULL, NULL, &bad_olist) == ADSP_AU_ERR_PARAM,
+        "AUv3 short channel 1 must fail with PARAM");
+  CHECK(bad_obufs[0].data == NULL && bad_obufs[0].data_byte_size == 0u,
+        "AUv3 param_err must not leave channel 0 mutated with internal scratch pointer");
+
+  /* Regression: single held gate span via adsp_auv3_render_c_locked succeeds cleanly. */
+  {
+    struct adsp_auv3_active_ctx *lctx = ad.active_ctx;
+    int lgap = 0;
+    CHECK(adsp_gate_try_enter(&lctx->gate, &lgap) == ADSP_GATE_ADMITTED, "AUv3 gate enter failed");
+    CHECK(adsp_auv3_render_c_locked(&ad, lctx, 0, 128u, NULL, NULL, &olist) == ADSP_AU_OK,
+          "AUv3 render_c_locked failed under held gate");
+    adsp_gate_exit(&lctx->gate);
+  }
+
+  /* Direct held-gate helper `adsp_auv3_render_ctx_c` with `suffix_overflow=1` arms active voices cleanly. */
+  CHECK(adsp_auv3_render_c(&ad, 0, 128u, &ev_on, NULL, &olist) == ADSP_AU_OK, "AUv3 re-trigger voice 0 failed");
+  CHECK(ad.active_ctx->active_voice_mask == 1ull, "AUv3 voice 0 active before ctx render");
+  {
+    int ggap = 0;
+    CHECK(adsp_gate_try_enter(&ad.active_ctx->gate, &ggap) == ADSP_GATE_ADMITTED, "AUv3 gate enter failed");
+    CHECK(adsp_auv3_render_ctx_c(&ad, ad.active_ctx, 0, 128u, NULL, 1, NULL, &olist) == ADSP_AU_OK,
+          "AUv3 render_ctx_c with suffix_overflow failed");
+    adsp_gate_exit(&ad.active_ctx->gate);
+    CHECK(ad.active_ctx->pending_note_off_mask == 1ull, "AUv3 suffix_overflow must arm active voice 0");
+  }
+
   /* Repeated allocate/deallocate cycles + retired-list cleanup. */
   for (int i = 0; i < 4; ++i) {
     adsp_auv3_adapter_deallocate(&ad);
@@ -582,12 +649,14 @@ struct mock_wasapi_client {
   uint32_t buf_frames;
   uint32_t padding;
   int started;
+  int fail_start;
 };
 
 struct mock_wasapi_render {
   struct adsp_wasapi_render_client base;
   float buf[1024 * 2];
   uint32_t last_written;
+  int fail_release;
 };
 
 struct mock_wasapi_capture {
@@ -596,6 +665,7 @@ struct mock_wasapi_capture {
   uint32_t pkt_frames;
   uint32_t pkt_flags;
   int has_pkt;
+  int null_raw;
 };
 
 static int32_t m_get_buf_sz(struct adsp_wasapi_audio_client *s, uint32_t *out) {
@@ -607,7 +677,9 @@ static int32_t m_get_pad(struct adsp_wasapi_audio_client *s, uint32_t *out) {
   return ADSP_WASAPI_S_OK;
 }
 static int32_t m_start(struct adsp_wasapi_audio_client *s) {
-  ((struct mock_wasapi_client *)s)->started = 1;
+  struct mock_wasapi_client *c = (struct mock_wasapi_client *)s;
+  if (c->fail_start) return ADSP_WASAPI_E_FAIL;
+  c->started = 1;
   return ADSP_WASAPI_S_OK;
 }
 static int32_t m_stop(struct adsp_wasapi_audio_client *s) {
@@ -625,7 +697,9 @@ static int32_t m_ren_get(struct adsp_wasapi_render_client *s, uint32_t n, uint8_
 }
 static int32_t m_ren_rel(struct adsp_wasapi_render_client *s, uint32_t n, uint32_t fl) {
   (void)fl;
-  ((struct mock_wasapi_render *)s)->last_written = n;
+  struct mock_wasapi_render *r = (struct mock_wasapi_render *)s;
+  if (r->fail_release) return ADSP_WASAPI_E_FAIL;
+  r->last_written = n;
   return ADSP_WASAPI_S_OK;
 }
 static int32_t m_cap_next(struct adsp_wasapi_capture_client *s, uint32_t *out) {
@@ -637,7 +711,7 @@ static int32_t m_cap_get(struct adsp_wasapi_capture_client *s, uint8_t **out, ui
                          uint32_t *fl, uint64_t *dp, uint64_t *qp) {
   struct mock_wasapi_capture *c = (struct mock_wasapi_capture *)s;
   if (!c->has_pkt) return ADSP_WASAPI_E_FAIL;
-  *out = (uint8_t *)c->pkt_buf;
+  *out = c->null_raw ? NULL : (uint8_t *)c->pkt_buf;
   *nf = c->pkt_frames;
   *fl = c->pkt_flags;
   if (dp) *dp = 0u;
@@ -646,17 +720,19 @@ static int32_t m_cap_get(struct adsp_wasapi_capture_client *s, uint8_t **out, ui
 }
 static int32_t m_cap_rel(struct adsp_wasapi_capture_client *s, uint32_t nf) {
   (void)nf;
-  ((struct mock_wasapi_capture *)s)->has_pkt = 0;
+  struct mock_wasapi_capture *c = (struct mock_wasapi_capture *)s;
+  if (c->has_pkt > 0) c->has_pkt--;
   return ADSP_WASAPI_S_OK;
 }
 
 static int test_wasapi_mock_com(void) {
   static const struct adsp_wasapi_audio_client_vtbl ctl_v = {m_get_buf_sz, m_get_pad, m_start, m_stop, m_reset};
+  static const struct adsp_wasapi_audio_client_vtbl bad_ctl_v = {m_get_buf_sz, NULL, m_start, m_stop, m_reset};
   static const struct adsp_wasapi_render_client_vtbl ren_v = {m_ren_get, m_ren_rel};
   static const struct adsp_wasapi_capture_client_vtbl cap_v = {m_cap_next, m_cap_get, m_cap_rel};
 
-  struct mock_wasapi_client rctl = {{&ctl_v}, 300u, 44u, 0}; /* shared avail = 300 - 44 = 256 (> max_frames=128) */
-  struct mock_wasapi_client cctl = {{&ctl_v}, 300u, 0u, 0};
+  struct mock_wasapi_client rctl = {{&ctl_v}, 300u, 44u, 0, 0}; /* shared avail = 300 - 44 = 256 (> max_frames=128) */
+  struct mock_wasapi_client cctl = {{&ctl_v}, 300u, 0u, 0, 0};
   struct mock_wasapi_render ren;
   memset(&ren, 0, sizeof(ren));
   ren.base.lpVtbl = &ren_v;
@@ -666,6 +742,22 @@ static int test_wasapi_mock_com(void) {
 
   struct adsp_kernel_vtable vt = ADSP_KERNEL_VTABLE(adsp_w1_biquad8);
   struct adsp_wasapi_shim sh;
+
+  /* Reject incomplete COM vtable (missing get_current_padding in SHARED mode). */
+  struct mock_wasapi_client bad_rctl = {{&bad_ctl_v}, 300u, 0u, 0, 0};
+  CHECK(!adsp_wasapi_init(&sh, &vt, &bad_rctl.base, &ren.base, NULL, NULL,
+                          ADSP_WASAPI_SHARE_SHARED, 0u, 500000000ull),
+        "WASAPI shared init must reject NULL get_current_padding");
+
+  /* Roll back capture_client_ctl & free context cleanly when render_client_ctl->start() fails! */
+  rctl.fail_start = 1;
+  CHECK(adsp_wasapi_init(&sh, &vt, &rctl.base, &ren.base, &cctl.base, &cap.base,
+                         ADSP_WASAPI_SHARE_SHARED, 0u, 500000000ull), "WASAPI rollback init failed");
+  CHECK(!adsp_wasapi_start(&sh, 48000u), "WASAPI start must fail when render start fails");
+  CHECK(cctl.started == 0 && sh.active_ctx == NULL, "WASAPI failed start must stop capture & clear active_ctx");
+  adsp_wasapi_destroy(&sh);
+  rctl.fail_start = 0;
+
   CHECK(adsp_wasapi_init(&sh, &vt, &rctl.base, &ren.base, &cctl.base, &cap.base,
                          ADSP_WASAPI_SHARE_SHARED, 0u, 500000000ull), "WASAPI shared init failed");
   CHECK(adsp_wasapi_start(&sh, 48000u), "WASAPI shared start failed");
@@ -690,12 +782,39 @@ static int test_wasapi_mock_com(void) {
         "WASAPI discontinuity telemetry missing");
   CHECK(sh.active_ctx->last_discontinuity_frames == 128u, "WASAPI discontinuity frame count mismatch");
 
-  /* 3. Silent capture packet (`AUDCLNT_BUFFERFLAGS_SILENT`) + Exclusive mode restart! */
+  /* 3. Silent capture packet (`AUDCLNT_BUFFERFLAGS_SILENT`)! */
   cap.pkt_frames = 256u;
   cap.pkt_flags = ADSP_WASAPI_FLAG_SILENT;
   cap.has_pkt = 1;
   CHECK(adsp_wasapi_pump_once(&sh) == ADSP_WASAPI_S_OK, "WASAPI silent pump failed");
   CHECK(sh.stats.ts_discontinuities == 2u, "WASAPI SILENT must also flag discontinuity");
+
+  /* 4. NULL raw buffer with flags==0 must STILL flag discontinuity (never valid=1.0f)! */
+  cap.pkt_frames = 64u;
+  cap.pkt_flags = 0u;
+  cap.null_raw = 1;
+  cap.has_pkt = 1;
+  CHECK(adsp_wasapi_pump_once(&sh) == ADSP_WASAPI_S_OK, "WASAPI NULL-raw pump failed");
+  CHECK(sh.active_ctx->last_discontinuity_frames == 64u && sh.active_ctx->last_clean_frames == 0u,
+        "WASAPI NULL raw buffer must mark discontinuity");
+  cap.null_raw = 0;
+
+  /* 5. Capture FIFO overrun (10 packets * 512 = 5120 > fifo_cap=2048) must record discontinuity & gap! */
+  uint64_t disc_before = sh.stats.ts_discontinuities;
+  uint64_t gap_before = sh.stats.gap_frames_marked;
+  cap.pkt_frames = 512u;
+  cap.pkt_flags = 0u;
+  cap.has_pkt = 10;
+  CHECK(adsp_wasapi_pump_once(&sh) == ADSP_WASAPI_S_OK, "WASAPI FIFO overrun pump failed");
+  CHECK(sh.stats.ts_discontinuities > disc_before && sh.stats.gap_frames_marked > gap_before,
+        "WASAPI FIFO overrun must record discontinuity and dropped gap frames");
+
+  /* 6. Render release_buffer COM error must fail pump without inflating frames_rendered! */
+  uint64_t rendered_before = sh.stats.frames_rendered;
+  ren.fail_release = 1;
+  CHECK(adsp_wasapi_pump_once(&sh) == ADSP_WASAPI_E_FAIL, "WASAPI release_buffer error must fail pump");
+  CHECK(sh.stats.frames_rendered == rendered_before, "WASAPI failed release_buffer must not inflate frames_rendered");
+  ren.fail_release = 0;
 
   CHECK(adsp_wasapi_stop(&sh) == 1, "WASAPI stop failed");
   adsp_wasapi_destroy(&sh);

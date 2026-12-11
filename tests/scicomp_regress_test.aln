@@ -2,13 +2,14 @@
 ;;;
 ;;; Pure (`--strict-types --caps none`). One check per review finding (C1-C3, H1-H7, M1-M6); each reproduces the
 ;;; reported input and asserts the corrected outcome, and each one fails (or raises) on the reviewed revision.
-;;; `main` returns "SCICOMP_REGRESS_OK checks=22 ALL_TESTS_PASSED" or the names of the failing checks; every check
+;;; `main` returns "SCICOMP_REGRESS_OK checks=23 ALL_TESTS_PASSED" or the names of the failing checks; every check
 ;;; is also callable on its own with `--call`.
 
 (import result :as res)
 (import sparse :as sp)
 (import ode :as ode)
 (import interp :as ip)
+(import interp_spline :as is)
 
 ;; Positive infinity.
 (def- inf () -> f64 (f64/ 1.0 0.0))
@@ -299,6 +300,39 @@
     ((res/Err _e) nil)
     ((res/Ok o) (and (fx= (ode/oderesult-status o) 3) (fx< (ode/oderesult-nlu o) 2)))))
 
+;; M7: interp-axis-solve! matches interp-cubic-slopes on exact buffers and rejects oversized rhs consistently
+;; across both fast and fallback paths (no false failure or stale trailing NaN leak when len(rhs) > n).
+(def reg-m7-axis-solve () -> bool
+  (let* ((x5 (f64-vec-from-list (list -2.0 -0.5 0.0 1.25 4.0)))
+         (y5 (f64-vec-from-list (list 0.0 -1.5 -0.0 2.5 -3.0)))
+         (xb (f64-vec-from-list (list 1.0e200 2.0e200 4.0e200 8.0e200)))
+         (yb (f64-vec-from-list (list 1.0e-200 -2.0e-200 3.0e-200 -4.0e-200)))
+         (nan (f64/ 0.0 0.0))
+         (ax5 (is/interp-axis-factor x5 'not-a-knot))
+         (axb (is/interp-axis-factor xb 'not-a-knot))
+         (ok5 (is/interp-axis-solve! ax5 y5 (f64-vec-make 5 0.0)))
+         (okb (is/interp-axis-solve! axb yb (f64-vec-make 4 0.0)))
+         ((ov5 !f64-vec) (f64-vec-set (f64-vec-make 6 0.0) 5 nan))
+         ((ovb !f64-vec) (f64-vec-set (f64-vec-make 5 0.0) 4 nan))
+         (r-ov5 (is/interp-axis-solve! ax5 y5 ov5))
+         (r-ovb (is/interp-axis-solve! axb yb ovb))
+         (r-sh5 (is/interp-axis-solve! ax5 y5 (f64-vec-make 4 0.0)))
+         (ref5 (is/interp-cubic-slopes x5 y5 'not-a-knot (is/interp-default-limits))))
+    (and (fx= (f64-vec-len ok5) 5)
+         (all-finite ok5 0)
+         (fx= (f64-vec-len okb) 4)
+         (all-finite okb 0)
+         (fx= (f64-vec-len r-ov5) 0)
+         (fx= (f64-vec-len r-ovb) 0)
+         (fx= (f64-vec-len r-sh5) 0)
+         (match ref5
+           ((res/Err _e) nil)
+           ((res/Ok d5)
+            (and (fx= (f64-vec-len d5) 5)
+                 (near (f64-vec-ref ok5 0) (f64-vec-ref d5 0) 0.0)
+                 (near (f64-vec-ref ok5 2) (f64-vec-ref d5 2) 0.0)
+                 (near (f64-vec-ref ok5 4) (f64-vec-ref d5 4) 0.0)))))))
+
 ;; Prepends name when the check failed.
 (def- tally ((name str) (ok bool) (acc (list str))) -> (list str)
   (if ok acc (cons name acc)))
@@ -327,5 +361,6 @@
                     (tally "m4" (reg-m4))
                     (tally "m5" (reg-m5))
                     (tally "m6-rk45" (reg-m6-rk45))
-                    (tally "m6-rodas" (reg-m6-rodas)))))
-    (if (null fails) "SCICOMP_REGRESS_OK checks=22 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
+                    (tally "m6-rodas" (reg-m6-rodas))
+                    (tally "m7-axis-solve" (reg-m7-axis-solve)))))
+    (if (null fails) "SCICOMP_REGRESS_OK checks=23 ALL_TESTS_PASSED" (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))

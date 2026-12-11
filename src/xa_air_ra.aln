@@ -999,7 +999,8 @@
   (or (equal opstr "l.add") (equal opstr "l.sub") (equal opstr "l.and")
       (equal opstr "l.or") (equal opstr "l.xor") (equal opstr "l.shl")
       (equal opstr "l.shr") (equal opstr "l.sar") (equal opstr "l.add.ovf")
-      (equal opstr "l.sub.ovf") (equal opstr "h.fx.add") (equal opstr "h.fx.sub")
+      (equal opstr "l.sub.ovf") (equal opstr "l.add.c") (equal opstr "l.sub.c")
+      (equal opstr "h.fx.add") (equal opstr "h.fx.sub")
       (equal opstr "h.fx.and") (equal opstr "h.fx.or") (equal opstr "h.fx.xor")
       (equal opstr "l.fadd") (equal opstr "l.fsub") (equal opstr "l.fmul")
       (equal opstr "l.fdiv") (equal opstr "l.fmin") (equal opstr "l.fmax")))
@@ -1781,8 +1782,8 @@
 ;;; entry reaches through a loop, and that reads a raw value from outside the exit region after its first call, gains:
 ;;; a block a path reaches around the loop also runs on that path, a value computed after the loop would just trade a
 ;;; callee-saved register for the save traffic, and a `val` already has callee-saved root registers. That traffic grows
-;;; with every further call a value crosses, so only such blocks are marked, and only when they hold at most two calls
-;;; in all. Blocks that can reach a loop are left
+;;; with every further call a value crosses, so only such blocks are marked, and only when they hold at most 24 calls
+;;; in all (enough for multi-accumulator u64/f64 loops that box and merge lanes once on exit). Blocks that can reach a loop are left
 ;;; alone, as are functions with handlers or catch or arena regions (which never form cold safepoints).
 
 ;; Block indices named by the `blk-ref` and `sw-arm` operands of `args` (`bm`: block name -> index), consed onto `acc`.
@@ -2008,7 +2009,7 @@
     (or (and (equal nm "x86-64") (xa-air-ra-tgt-is-pinned-p target "r12")) (equal nm "aarch64"))))
 
 ;; `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-;; (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+;; (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
 ;; handler, catch or arena region.
 (def xa-air-ra-xc-mark-exit-calls (air-fn target)
   (let* ((blocks (xa-air-fn-blocks air-fn))
@@ -2679,3 +2680,155 @@
     acc
     (let ((s (car ss)))
       (xa-air-ra-rpo-sort-hot (cdr ss) al (xa-air-ra-rpo-ins-depth s (xa-air-ra-rpo-edge-depth s al) al acc nil)))))
+
+;; Builds full per-register occupancy lists `(end . (ranges . iv))` from all register-assigned intervals in `ivs`.
+(def- xa-air-ra-lx-refill-occ (ivs loc-map idx-m occ)
+  (if (null ivs)
+    occ
+    (let* ((iv (car ivs))
+           (s (vec-ref iv 2))
+           (loc (if (fx< s 0) nil (get loc-map (vec-ref iv 0))))
+           (i (if (stringp loc) (get idx-m loc) nil)))
+      (xa-air-ra-lx-refill-occ (cdr ivs) loc-map idx-m
+        (if (null i) occ (vec-set occ i (cons (cons (vec-ref iv 3) (cons (xa-air-ra-iv-ranges iv) iv)) (vec-ref occ i))))))))
+
+;; Tags each spilled interval with negated spill weight so `xa-air-ra-sort-car` orders heaviest spills first.
+(def- xa-air-ra-lx-refill-tag (spills wm acc)
+  (if (null spills)
+    (xa-air-ra-sort-car acc)
+    (let ((iv (car spills)))
+      (xa-air-ra-lx-refill-tag (cdr spills) wm (cons (cons (fx- 0 (xa-air-ra-iv-weight (vec-ref iv 0) wm)) iv) acc)))))
+
+;; Picks the first register in `cands` present in `elig` whose full occupancy list in `occ` does not meet `rs`, or -1.
+(def- xa-air-ra-lx-refill-pick (cands (elig i64) occ rs) -> i64
+  (if (null cands)
+    -1
+    (let ((r (car cands)))
+      (if (and (not (fx= (fxand elig (fxshl 1 r)) 0)) (xa-air-ra-lx-fits-all-p (vec-ref occ r) rs))
+        r
+        (xa-air-ra-lx-refill-pick (cdr cands) elig occ rs)))))
+
+;; Retries spilled intervals against full occupancy after eviction freed earlier holes (preferring zero-new-save regs).
+(def- xa-air-ra-lx-refill-loop (pairs cx loc-map occ (used i64) rem)
+  (if (null pairs)
+    (list loc-map rem used)
+    (let* ((p (car pairs))
+           (w (fx- 0 (car p)))
+           (iv (cdr p))
+           (s (vec-ref iv 2))
+           (code0 (if (fx< s 0) nil (xa-air-ra-lx-cand-code iv (vec-ref cx 3)))))
+      (if (null code0)
+        (xa-air-ra-lx-refill-loop (cdr pairs) cx loc-map occ used (cons iv rem))
+        (let* ((rs (xa-air-ra-iv-ranges iv))
+               (rp (vec-ref cx 12))
+               (val-p (fx= code0 1))
+               (hot (and val-p (not (null rp)) (xa-air-ra-raw-hot-p rp rs)))
+               (code (if hot 9 code0))
+               (cands (vec-ref (vec-ref cx 6) code))
+               (pmask (vec-ref cx 7))
+               (cmask (cond
+                        (hot (vec-ref pmask 0))
+                        ((and val-p (has (vec-ref cx 13) (xa-air-ra-iv-class iv)))
+                         (xa-air-ra-bm-andnot (vec-ref pmask 1) (vec-ref pmask 0)))
+                        (t (vec-ref pmask code))))
+               (elig (xa-air-ra-bm-andnot cmask (xa-air-ra-lx-clob-mask iv cx)))
+               (elig1 (fxand elig (fxor (vec-ref cx 10) used)))
+               (fi (xa-air-ra-lx-cand-idx (vec-ref iv 6) (vec-ref cx 5) elig1))
+               (r0 (cond
+                     ((and (fx>= fi 0) (xa-air-ra-lx-fits-all-p (vec-ref occ fi) rs)) fi)
+                     ((not (fx= elig1 0)) (xa-air-ra-lx-refill-pick cands elig1 occ rs))
+                     (t -1)))
+               (r (if (and (fx< r0 0) (fx>= w 40) (not (fx= elig elig1)))
+                    (xa-air-ra-lx-refill-pick cands elig occ rs)
+                    r0)))
+          (if (fx< r 0)
+            (xa-air-ra-lx-refill-loop (cdr pairs) cx loc-map occ used (cons iv rem))
+            (xa-air-ra-lx-refill-loop (cdr pairs) cx
+              (put loc-map (vec-ref iv 0) (vec-ref (vec-ref cx 4) r))
+              (vec-set occ r (cons (cons (vec-ref iv 3) (cons rs iv)) (vec-ref occ r)))
+              (fxor used (fxshl 1 r)) rem)))))))
+
+;; Post-eviction spill refill: when the linear scan ran eviction and left spills, earlier-spilled intervals may now
+;; fit in registers whose blocking occupant was later evicted by a non-overlapping denser interval. Zero cost otherwise.
+(def xa-air-ra-lx-refill-spills (sorted-ivs cx st)
+  (let ((spills (vec-ref st 2))
+        (wm (vec-ref st 3)))
+    (if (or (null spills) (vecp wm))
+      st
+      (let* ((n (vec-len (vec-ref cx 4)))
+             (occ (xa-air-ra-lx-refill-occ sorted-ivs (vec-ref st 0) (vec-ref cx 5) (xa-air-list-to-vec (xa-air-ra-lx-nils n nil))))
+             (res (xa-air-ra-lx-refill-loop (xa-air-ra-lx-refill-tag spills wm nil) cx (vec-ref st 0) occ (vec-ref st 4) nil)))
+        (vec (nth 0 res) (vec-ref st 1) (nth 1 res) wm (nth 2 res) (vec-ref st 5))))))
+
+;; True when AIR-L instruction `ins` is an x86-64 RIP-relative global constant (`imm-t`, `imm-sym`, or empty `imm-str`).
+(def- xa-air-ra-remat-rip-p (ins)
+  (and (not (null ins)) (equal (str (xa-air-inst-op ins)) "h.const")
+       (let ((args (xa-air-inst-args ins)))
+         (and (pairp args) (pairp (car args))
+              (let ((tag (car (car args))))
+                (or (eq tag 'imm-t) (eq tag 'imm-sym) (eq tag 'imm-str)))))))
+
+;; True when any name in `ks` maps in `defs` to a RIP-relative global constant.
+(def- xa-air-ra-remat-any-rip-p (ks defs)
+  (cond
+    ((null ks) nil)
+    ((xa-air-ra-remat-rip-p (get defs (car ks))) t)
+    (t (xa-air-ra-remat-any-rip-p (cdr ks) defs))))
+
+;; Drops all RIP-relative global constants from `split` (preserving immediates and f64 zero).
+(def- xa-air-ra-remat-drop-rips (ks defs split)
+  (cond
+    ((null ks) split)
+    ((xa-air-ra-remat-rip-p (get defs (car ks))) (xa-air-ra-remat-drop-rips (cdr ks) defs (del split (car ks))))
+    (t (xa-air-ra-remat-drop-rips (cdr ks) defs split))))
+
+;; Increments use counts in `cnts` for every variable in `vns` present in `rips`.
+(def- xa-air-ra-remat-bump-uses (vns rips cnts)
+  (if (null vns)
+    cnts
+    (let ((vn (car vns)))
+      (xa-air-ra-remat-bump-uses (cdr vns) rips
+        (if (has rips vn) (let ((c (get cnts vn))) (put cnts vn (if (null c) 1 (fx+ c 1)))) cnts)))))
+
+;; Counts uses of RIP-relative candidates across instructions `i..n` of one block.
+(def- xa-air-ra-remat-cnt-insts (insts (i i64) (n i64) rips cnts)
+  (if (fx>= i n)
+    cnts
+    (xa-air-ra-remat-cnt-insts insts (fx+ i 1) n rips
+      (xa-air-ra-remat-bump-uses (xa-air-ra-remat-all-vars (xa-air-inst-args (vec-ref insts i)) nil) rips cnts))))
+
+;; Counts uses of RIP-relative candidates across blocks `b..nb`.
+(def- xa-air-ra-remat-cnt-blks (blocks (b i64) (nb i64) rips cnts)
+  (if (fx>= b nb)
+    cnts
+    (let* ((blk (vec-ref blocks b))
+           (is (xa-air-blk-insts blk))
+           (c1 (xa-air-ra-remat-cnt-insts is 0 (vec-len is) rips cnts))
+           (tm (xa-air-blk-term blk)))
+      (xa-air-ra-remat-cnt-blks blocks (fx+ b 1) nb rips
+        (if (null tm) c1 (xa-air-ra-remat-bump-uses (xa-air-ra-remat-all-vars (xa-air-term-args tm) nil) rips c1))))))
+
+;; Drops RIP-relative candidates from `split` whose use count in `cnts` exceeds `max-uses`.
+(def- xa-air-ra-remat-prune-rip-uses (ks defs cnts (max-uses i64) split)
+  (cond
+    ((null ks) split)
+    ((and (xa-air-ra-remat-rip-p (get defs (car ks)))
+          (let ((c (get cnts (car ks)))) (and (not (null c)) (fx> c max-uses))))
+     (xa-air-ra-remat-prune-rip-uses (cdr ks) defs cnts max-uses (del split (car ks))))
+    (t (xa-air-ra-remat-prune-rip-uses (cdr ks) defs cnts max-uses split))))
+
+;; Filters `split` for x86-64 pre-allocation splitting: keeps RIP-relative symbol/t constants only in loop-free
+;; functions and with at most 3 uses (preventing loop-sinking and code bloat while freeing callee-saved roots across calls).
+(def xa-air-ra-remat-presplit-keep-blks (split defs target air-fn)
+  (if (not (equal (xa-air-ra-tgt-name target) "x86-64"))
+    (xa-air-ra-remat-keep-val (map-keys split) defs split)
+    (let ((ks (map-keys split)))
+      (if (not (xa-air-ra-remat-any-rip-p ks defs))
+        split
+        (let* ((blocks (xa-air-fn-blocks air-fn))
+               (nb (vec-len blocks))
+               (bi0 (xa-air-fn-blkidx air-fn))
+               (bmap (if (and (mapp bi0) (fx= (map-len bi0) nb)) bi0 (xa-air-ra-bridge-blk-map-loop blocks 0 nb (map)))))
+          (if (xa-air-opt-licm-has-retreat-p blocks 0 nb bmap)
+            (xa-air-ra-remat-drop-rips ks defs split)
+            (xa-air-ra-remat-prune-rip-uses ks defs (xa-air-ra-remat-cnt-blks blocks 0 nb split (map)) 3 split)))))))

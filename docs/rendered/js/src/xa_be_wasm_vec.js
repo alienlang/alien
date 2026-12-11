@@ -3797,22 +3797,16 @@ function xaBeWasmVmemAddr32(base, off, fx, mc, acc) {
   }
 }
 
-/** True when a 32-byte `vpair` access `(base, off)` in the current block is proven in-bounds by a hoisted loop preheader. */
+/** True when the 32-byte `vpair` access at instruction key `k0` is proven in-bounds by a hoisted loop preheader. */
 // local
-function xaBeWasmVpairSkipP(bop, oop, fx) {
-  const bi = (fx.get("cur-bi") ?? null);
-  if (((!(bi === null)) && al_eq(xaAirVOpTag(bop), sym("var")) && al_eq(xaAirVOpTag(oop), sym("var")))) {
-    const vk = (al_str(bi) + ":" + al_str(xaAirVOpArg1(bop)) + ":" + al_str(xaAirVOpArg1(oop)));
-    const vp1 = (fx.get("vp-skip") ?? null);
-    const sp = (fx.get("mchk-span") ?? null);
-    const vp2 = ((sp === null) ? null : (sp.get("vp-skip") ?? null));
-    return (
-      (al_bool((!(vp1 === null))) && al_bool((!((vp1.get(vk) ?? null) === null)))) ||
-      (al_bool((!(vp2 === null))) && al_bool((!((vp2.get(vk) ?? null) === null))))
-    );
-  } else {
-    return null;
-  }
+function xaBeWasmVpairSkipP(k0, fx) {
+  const vp1 = (fx.get("vp-skip") ?? null);
+  const sp = (fx.get("mchk-span") ?? null);
+  const vp2 = ((sp === null) ? null : (sp.get("vp-skip") ?? null));
+  return (
+    (al_bool((!(vp1 === null))) && al_bool((!((vp1.get(k0) ?? null) === null)))) ||
+    (al_bool((!(vp2 === null))) && al_bool((!((vp2.get(k0) ?? null) === null))))
+  );
 }
 
 /** Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer. */
@@ -3832,7 +3826,7 @@ function xaBeWasmEmitVpair(ins0, ins1, bi, ii, fx, mc, acc) {
       al_bool((!((skip.get(al_wrap((k0 + 1n))) ?? null) === null)))
     )
   );
-  const r0 = (al_truthy(xaBeWasmVpairSkipP(bop, oop, fx)) ? (() => {
+  const r0 = (al_truthy(xaBeWasmVpairSkipP(k0, fx)) ? (() => {
     const rb = xaBeWasmOp(bop, 126n, null, fx, mc, acc);
     const ro = xaBeWasmOp(oop, 126n, null, fx, tail(rb), xaObjWasmOp(167n, head(rb)));
     return [xaObjWasmOp(106n, xaObjWasmOp(167n, head(ro))), tail(ro), 0n];

@@ -5156,6 +5156,8 @@ func xaAirOptKdCallerConsts(insts []any, i int64, n int64, cm any) any {
 				alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
 				alHas(cm, xaAirVOpArg1(alHead(args)))) {
 				return alPut(cm, dn, alGet(cm, xaAirVOpArg1(alHead(args))))
+			} else if alEqual(op, "call.rt") {
+				return xaWordKdCallerU64Const(dn, args, cm)
 			} else {
 				return cm
 			}

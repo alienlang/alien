@@ -1095,7 +1095,12 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val, caps
         let data_norm0 = nth(5, vv);
         let user_lfuncs = xa_air_mod_funcs(lmod1);
         let u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, None);
-        let opt_user_refs0 = (if bclo_refs1.is_none() { u_refs0 } else { xa_rev_prepend(bclo_refs1, u_refs0) });
+        let has_st_put = xa_acr_refs_has_p("rt_b_recv_stash_put", u_refs0);
+        let has_st_take = xa_acr_refs_has_p("rt_b_recv_stash_take", u_refs0);
+        let opt_user_refs0 = xa_acr_add_stash_opt_refs(
+            u_refs0,
+            (if bclo_refs1.is_none() { u_refs0 } else { xa_rev_prepend(bclo_refs1, u_refs0) })
+        );
         let opt_user_refs1 = cons("rt_acr_gc_run", opt_user_refs0);
         let opt_user_refs = if al_truthy(&(preempt_p)) {
             cons("rt_acr_poll_slow", opt_user_refs1)
@@ -1136,7 +1141,7 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val, caps
             let bclo_tbl = xa_air_rt_bclo_table();
             let bclo_refs2 = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(opt_lmod, cmod0c));
             let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs2, bclo_tbl, None);
-            let u_refs1 = xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0);
+            let u_refs1 = xa_acr_drop_stash_refs(xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0), None);
             let asm_refs = xa_acr_rt_stock_asm_refs();
             let u_refs = (if asm_refs.is_none() { u_refs1 } else { xa_append_fast(asm_refs, u_refs1) });
             let extra_roots = xa_append_fast(u_refs, xa_be_a64_extra_roots(cmod0c, bclo_flbls, None));
@@ -1157,9 +1162,22 @@ pub fn xa_acr_compile_user_forms_a64(forms: Val, o2_p: Val, preempt_p: Val, caps
             let opt_pl = (if al_truthy(&(xa_air_err_p(opt_res))) { panic!("{}", tail(opt_res)) } else { tail(opt_res) });
             let opt_chunks = nth(0, opt_pl);
             let cmod2 = xa_be_a64_cmod_reset_code(nth(1, opt_pl));
+            let st_a64_0 = if al_truthy(&(has_st_put)) {
+                vec![vec![sym("lbl"), "rt_b_recv_stash_put"], vec![sym("b"), "rt_acr_recv_stash_put"]]
+            } else {
+                None
+            };
+            let st_a64 = if al_truthy(&(has_st_take)) {
+                xa_append_fast(
+                    st_a64_0,
+                    vec![vec![sym("lbl"), "rt_b_recv_stash_take"], vec![sym("b"), "rt_acr_recv_stash_take"]]
+                )
+            } else {
+                st_a64_0
+            };
             let asm_chunk = xa_be_a64_stream_finish_chunk(
                 xa_be_a64_stream_add_fn_ir(
-                    xa_acr_shake_asm(a64_asm_ir, sym("lbl"), shaken),
+                    xa_append_fast(st_a64, xa_acr_shake_asm(a64_asm_ir, sym("lbl"), shaken)),
                     0,
                     xa_be_a64_stream_new(0, None)
                 )

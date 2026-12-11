@@ -207,6 +207,8 @@ int am_ios_host_send_refresh(AmIosHost *host, uint32_t node_id, uint32_t handler
                              uint32_t timestamp_ms);
 int am_ios_host_send_deep_link(AmIosHost *host, const uint8_t *route_utf8,
                                uint16_t route_len, uint32_t timestamp_ms);
+int am_ios_host_send_lifecycle(AmIosHost *host, uint32_t lifecycle_kind,
+                               uint32_t timestamp_ms);
 /* Bounded 16-entry drop-newest deep-link FIFO (§A.5.4). */
 int am_ios_host_enqueue_deep_link(AmIosHost *host, const uint8_t *route_utf8,
                                   uint16_t route_len);

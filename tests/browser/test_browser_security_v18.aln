@@ -34,11 +34,11 @@
 (import browser.os_browser_v18 :as desk18)
 
 (def- check ((ok bool) (name str) (p i64)) -> i64 !io
-  (if (fx< p 0)
-    p
-    (if ok
-      (fx+ p 1)
-      (progn (print (cat "[FAIL] test_browser_security_v18: " name "\n")) -1))))
+  (cond
+    ((fx< p 0) p)
+    (ok (fx+ p 1))
+    (t
+     (progn (print (cat "[FAIL] test_browser_security_v18: " name "\n")) -1))))
 
 (def- u2 ((b0 i64) (b1 i64)) -> str
   (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) b0) b1)))
@@ -467,6 +467,29 @@
          (p (check (res/err-p (ws18/v18-ws-decode-server-frame (cat (u2 129 133) "1234world"))) "ws-decode-masked-deny" p))
          (p (check (res/err-p (ws18/v18-ws-decode-server-frame (cat (u2 193 5) "world"))) "ws-decode-rsv-deny" p))
          (p (check (res/err-p (ws18/v18-ws-decode-server-frame (cat (u2 9 2) "no"))) "ws-decode-frag-ctrl-deny" p))
+         ;; RFC 6455 hardening: non-minimal 16/64-bit len, 64-bit MSB, 1B Close, bad Close code, bad UTF-8 Text/Close
+         (p (check (res/err-p (ws18/v18-ws-decode-server-frame (cat (u2 129 126) (u2 0 5) "hello"))) "ws-decode-nonmin16-deny" p))
+         (p (check (res/err-p (ws18/v18-ws-decode-server-frame (cat (u2 129 127) (u2 0 0) (u2 0 0) (u2 0 0) (u2 0 5) "hello"))) "ws-decode-nonmin64-deny" p))
+         (p (check (res/err-p (ws18/v18-ws-decode-server-frame (cat (u2 129 127) (u2 128 0) (u2 0 0) (u2 0 0) (u2 0 5) "hello"))) "ws-decode-msb64-deny" p))
+         (p (check (res/err-p (ws18/v18-ws-decode-server-frame (cat (u2 136 1) "x"))) "ws-decode-close-1b-deny" p))
+         (p (check (res/err-p (ws18/v18-ws-decode-server-frame (cat (u2 136 2) (u2 3 237)))) "ws-decode-close-1005-deny" p))
+         (p (check (res/err-p (ws18/v18-ws-decode-server-frame (cat (u2 129 2) (u2 255 254)))) "ws-decode-bad-utf8-text-deny" p))
+         (p (check (res/err-p (ws18/v18-ws-encode-client-frame 8 "x" 1 2 3 4)) "ws-encode-close-1b-deny" p))
+         ;; HTTP/1.1 upgrade & SSE header smuggling, chunk-ext garbage, smuggled trailer, TE+CL, SSE bare-CR & NUL id
+         (bad-101-cl "HTTP/1.1 101 Switching Protocols\r\nContent-Length: 0\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+         (bad-101-sp "HTTP/1.1 101 Switching Protocols\r\nUpgrade : websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+         (bad-101-fold "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n bad-fold-line\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+         (p (check (res/err-p (ws18/v18-ws-validate-upgrade-resp bad-101-cl "dGhlIHNhbXBsZSBub25jZQ==")) "ws-101-cl-deny" p))
+         (p (check (res/err-p (ws18/v18-ws-validate-upgrade-resp bad-101-sp "dGhlIHNhbXBsZSBub25jZQ==")) "ws-101-name-ws-deny" p))
+         (p (check (res/err-p (ws18/v18-ws-validate-upgrade-resp bad-101-fold "dGhlIHNhbXBsZSBub25jZQ==")) "ws-101-obs-fold-deny" p))
+         (p (check (res/err-p (ws18/v18-http-dechunk "5 evil\r\nhello\r\n0\r\n\r\n")) "http-dechunk-garb-ext-deny" p))
+         (p (check (res/err-p (ws18/v18-http-dechunk "5\r\nhello\r\n0\r\n\r\nsmuggled")) "http-dechunk-trailing-smuggle-deny" p))
+         (p (check (res/ok-p (ws18/v18-http-dechunk "5;ext=1\r\nhello\r\n0\r\n\r\n")) "http-dechunk-valid-ext-ok" p))
+         (sse-te-cl "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n")
+         (p (check (res/err-p (ws18/v18-sse-validate-http-resp sse-te-cl "https://api.example" "https://api.example")) "sse-te-cl-smuggle-deny" p))
+         (sse-cr (ws18/v18-sse-parse-chunk (cat "id: bad" (bytes-byte 0) "id\rdata: cr-ok\r\r")))
+         (p (check (and (fx= (len sse-cr) 1) (equal (ws18/sseeventv18-id (car sse-cr)) "")
+                        (equal (ws18/sseeventv18-data (car sse-cr)) "cr-ok")) "sse-bare-cr-and-nul-id-ignore" p))
          (sse-200 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nAccess-Control-Allow-Origin: https://app.example\r\n\r\ndata: ok\n\n")
          (sse-chk "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: hel\r\n4\r\nlo\n\n\r\n0\r\n\r\n")
          (sse-chk-stream "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: hel\r\n4\r\nlo\n\n\r\n")
@@ -532,9 +555,10 @@
          ;; 1) Missing user presence (UP=0) -> rejected
          (req-noup (wa18/make-webauthngetreqv18 "https://login.bank.example" "login.bank.example" t t nil nil 1 1 ch cid))
          (p (check (res/err-p (wa18/v18-webauthn-get be0 s0 cst0 req-noup 5 nil nil nil nil 1 1 15000 1 15100 rng)) "wa-live-missing-up-deny" p))
-         ;; 2) Untrusted caller or rogue caller-dom on Path A -> rejected
+         ;; 2) Untrusted caller, agent caller, or rogue caller-dom on Path A -> rejected
          (req-a (wa18/make-webauthngetreqv18 "https://login.bank.example" "login.bank.example" t t t nil 1 1 ch cid))
          (p (check (res/err-p (wa18/v18-webauthn-get be0 s0 cst0 req-a 5 t nil nil nil 1 1 15000 1 15100 rng)) "wa-live-untrusted-caller-deny" p))
+         (p (check (res/err-p (wa18/v18-webauthn-get be0 s0 cst0 req-a 5 nil t nil nil 1 1 15000 1 15100 rng)) "wa-live-agent-path-a-deny" p))
          (p (check (res/err-p (wa18/v18-webauthn-get be0 s0 cst0 req-a 99 nil nil nil nil 1 1 15000 1 15100 rng)) "wa-live-rogue-dom-deny" p))
          ;; 3) uv_required=t WITHOUT COSE evidence -> fail-closed ERR_NOSYS
          (req-nouv (wa18/make-webauthngetreqv18 "https://login.bank.example" "login.bank.example" t t t t 1 1 ch cid))
@@ -596,14 +620,85 @@
          (p (check (res/err-p (desk18/v18-desktop-clipboard-read (cdr cr1) 5 3 nil "rogue")) "desk-clip-read-wrong-dom" p)))
     p))
 
+;; Helper: register and immediately clear `n` timers to verify clear-timer does not leak quota slots.
+(def- cycle-clear-timers ((ev sch18/EventLoopV18) (n i64)) -> (res/Result sch18/EventLoopV18 str)
+  (if (fx<= n 0) (res/Ok ev)
+    (match (sch18/v18-sched-set-timeout ev "var _x=1;" 1000 0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (cycle-clear-timers (sch18/v18-sched-clear-timer (cdr pr) (car pr)) (fx- n 1))))))
+
+;; Group 6: Adversarial security & correctness regressions (URL fragments, ES6 precedence/nesting,
+;; EventLoop 128-cap & timer GC, HTTP/1.1 header/chunk smuggling & opaque CORS, Desktop post-revoke).
+(def- test-g6-adversarial-regressions ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         ;; URL fragment isolation (no leak into path/query, no double-# in href)
+         (u-frag (res/ok-val (d18/v18-url-parse "https://app.example.com/p?k=1&m=2#sec" "")))
+         (u-path (res/ok-val (d18/v18-url-parse "https://app.example.com/page#top" "")))
+         (p (check (and (equal (d18/urlv18-path u-frag) "/p")
+                        (equal (d18/v18-url-search-get u-frag "m") "2")
+                        (equal (d18/v18-url-href u-frag) "https://app.example.com/p?k=1&m=2#sec")) "adv-url-query-frag-clean" p0))
+         (p (check (and (equal (d18/urlv18-path u-path) "/page")
+                        (equal (d18/v18-url-href u-path) "https://app.example.com/page#top")) "adv-url-path-frag-no-dup" p))
+         ;; ES6 desugar: unary/mul precedence, arrow returning template with comma, nested template, multiline for-of
+         (ev0 (sch18/v18-sched-new "https://example.com" "https://example.com" nil nil))
+         (d-mul (res/ok-val (es6/v18-es6-desugar "3 * `${2}`")))
+         (ev-p (res/ok-val (sch18/v18-sched-eval ev0
+                             "console.log(typeof `${1}`); console.log(!`${0}`); var f = x => `hi, ${x}`; console.log(f('ok'));"
+                             (jsvm/js-realm-new (map)) lims t)))
+         (lgs (jsvm/jsrealm-logs (cdr ev-p)))
+         (p (check (and (equal d-mul "3 * (\"\"+2)")
+                        (fx= (len lgs) 3)
+                        (equal (car lgs) "string")
+                        (equal (car (cdr lgs)) "false")
+                        (equal (car (cdr (cdr lgs))) "hi, ok")) "adv-es6-tpl-precedence-and-arrow-comma" p))
+         (p (check (res/ok-p (es6/v18-es6-desugar "var x = `${`a}`}`;")) "adv-es6-nested-tpl-brace" p))
+         (p (check (res/ok-p (es6/v18-es6-desugar "var x = `${1 /* } */}`;")) "adv-es6-comment-in-tpl-expr" p))
+         (d-ml (res/ok-val (es6/v18-es6-desugar "var s=0; for (const x of\n [1,2]) { s = s + x; }")))
+         (p (check (fx>= (string-find d-ml "for(var __v18i0=0" 0) 0) "adv-es6-multiline-for-of" p))
+         ;; EventLoopV18: exact 128 microtasks drain cleanly (no false StepFatal); 128 + 1 timer halts; clearTimeout recycles slots
+         (ev128 (res/ok-val (enq-n-micros ev0 128)))
+         (dr128 (sch18/v18-sched-drain ev128 (jsvm/js-realm-new (map)) lims nil))
+         (p (check (and (res/ok-p dr128) (not (sch18/eventloopv18-terminated (car (res/ok-val dr128))))) "adv-evloop-128-micro-clean-ok" p))
+         (ev129t (cdr (res/ok-val (sch18/v18-sched-set-timeout ev128 "var _t=1;" 0 0))))
+         (dr129 (sch18/v18-sched-drain ev129t (jsvm/js-realm-new (map)) lims nil))
+         (p (check (and (res/err-p dr129) (sch18/eventloopv18-terminated (car (res/err-err dr129)))) "adv-evloop-129th-timer-halts" p))
+         (p (check (res/ok-p (cycle-clear-timers ev0 80)) "adv-evloop-clear-timer-no-quota-leak" p))
+         ;; WSS/SSE: fragment stripped from request-target, header-name whitespace & malformed line rejected,
+         ;; chunk-size garbage rejected, opaque "null" CORS rejected, compound TE rejected
+         (wsu-f (res/ok-val (ws18/v18-ws-validate-url "wss://example.com/ws?a=1#frag" "https://example.com" 0)))
+         (wreq-f (res/ok-val (ws18/v18-ws-build-upgrade-req wsu-f "https://example.com" "dGhlIHNhbXBsZSBub25jZQ==")))
+         (p (check (and (fx>= (string-find wreq-f "GET /ws?a=1 HTTP/1.1\r\n" 0) 0)
+                        (fx< (string-find wreq-f "#frag" 0) 0)) "adv-ws-req-strips-fragment" p))
+         (bad-hdr-ws "HTTP/1.1 101 Switching Protocols\r\nUpgrade : websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+         (bad-obs "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n obs-fold\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+         (p (check (res/err-p (ws18/v18-ws-validate-upgrade-resp bad-hdr-ws "dGhlIHNhbXBsZSBub25jZQ==")) "adv-http-hdr-ws-smuggle-deny" p))
+         (p (check (res/err-p (ws18/v18-ws-validate-upgrade-resp bad-obs "dGhlIHNhbXBsZSBub25jZQ==")) "adv-http-obs-fold-deny" p))
+         (p (check (res/err-p (ws18/v18-http-dechunk "5 garbage\r\nhello\r\n0\r\n\r\n")) "adv-http-chunk-garbage-deny" p))
+         (sse-null "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nAccess-Control-Allow-Origin: null\r\n\r\ndata: x\n\n")
+         (sse-te-bad "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n")
+         (p (check (res/err-p (ws18/v18-sse-validate-http-resp sse-null "null" "null")) "adv-sse-opaque-null-cors-deny" p))
+         (p (check (res/err-p (ws18/v18-sse-validate-http-resp sse-null "https://api.example" "null")) "adv-sse-null-page-origin-deny" p))
+         (p (check (res/err-p (ws18/v18-sse-validate-http-resp sse-te-bad "https://api.example" "https://api.example")) "adv-sse-compound-te-deny" p))
+         ;; WebAuthn consecutive dots + Desktop V2 post-revoke & gesture-id cap + Paint negative DPR
+         (p (check (not (wa18/v18-webauthn-rp-id-ok? "a..b" "https://a..b" t)) "adv-wa-empty-label-deny" p))
+         (w0 (res/ok-val (desk18/v18-desktop-init 1280 720 "App" t)))
+         (w-rev (desk18/v18-desktop-revoke-shm w0))
+         (p (check (res/err-p (desk18/v18-desktop-route-input w-rev 101 (desk18/make-desktopinputv18 1 10 10 0 ""))) "adv-desk-revoked-input-deny" p))
+         (p (check (res/err-p (desk18/v18-desktop-clipboard-write w-rev 5 1 nil nil "x")) "adv-desk-revoked-clip-w-deny" p))
+         (p (check (res/err-p (desk18/v18-desktop-clipboard-read w-rev 103 1 nil "x")) "adv-desk-revoked-clip-r-deny" p))
+         (p (check (res/err-p (desk18/v18-desktop-clipboard-write w0 5 2147483648 nil nil "x")) "adv-desk-gesture-oob-deny" p))
+         (p (check (not (p18/scrollplanv18-reuse (p18/v18-scroll-shift-plan t nil nil 0 0 10 -16 800))) "adv-paint-neg-dpr-fail-closed" p)))
+    p))
+
 (def main () -> i64 (!io !fs-ro !try)
   (let* ((p1 (test-g1-contracts 0))
          (p2 (test-g2-diet-and-paint p1))
          (p3 (test-g3-css-and-bidi p2))
          (p4 (test-g4-js-and-ws p3))
-         (p5 (test-g5-webauthn-and-desktop p4)))
-    (if (fx< p5 0)
+         (p5 (test-g5-webauthn-and-desktop p4))
+         (p6 (test-g6-adversarial-regressions p5)))
+    (if (fx< p6 0)
       (error "FAIL: test_browser_security_v18 failed")
       (progn
-        (print (cat "[PASS] test_browser_security_v18: " (str p5) "/" (str p5) " V18 security assertions PASSED\n"))
+        (print (cat "[PASS] test_browser_security_v18: " (str p6) "/" (str p6) " V18 security assertions PASSED\n"))
         0))))

@@ -1,7 +1,8 @@
 #!/usr/bin/env -S ./build/alien-run --lib-dir lib
 ;;; examples/audio_rt/studio/build_studio.aln -- Builds the AlienAudio DSP Studio static web bundle.
-;;; Validates all source files as non-symlink regular files, emits 12 audited direct wasm32 SIMD128
-;;; modules (shared + unshared + manifest) and 6 offline web assets into a fresh staging directory,
+;;; Validates all source files as non-symlink regular files, emits 19 audited direct wasm32 SIMD128
+;;; modules (shared + unshared + manifest), 2 pure-Alien Web Worker utility wasm32 modules
+;;; (`opus_audition.wasm`, `audio_export.wasm`), and 7 offline web assets into a fresh staging directory,
 ;;; verifies every written file, and atomically publishes into --out-dir (refusing symlinked targets).
 
 (import sh :as sh)
@@ -18,8 +19,11 @@
 (import audio_rt.nodes_ns :as nns)
 (import audio_rt.nodes_vad :as nvad)
 (import audio_rt.nodes_rnn_vad :as nrv)
+(import audio_rt.nodes_rnnoise :as nrnn)
 (import audio_rt.nodes_spatial :as nsp)
 (import audio_rt.nodes_studio :as nst)
+(import audio_rt.nodes_synth_p3 :as nsp3)
+(import audio_rt.nodes_fx_p3 :as nfp3)
 
 ;; Unwrap lowered graph.
 (def- must-lower ((g gr/Graph)) -> sc/Program
@@ -132,8 +136,29 @@
     ((equal acc "") (join-str (cdr xs) sep (car xs)))
     (t (join-str (cdr xs) sep (cat acc sep (car xs))))))
 
-;; Emit all 12 audited 48 kHz Studio modules, 6 web assets, and `studio_manifest.json` into `stage-dir`.
-(def- populate-stage ((stage-dir str)) -> i64 (!io !fs !fs-ro !try)
+;; Compile one pure-Alien Web Worker utility module (`--target wasm32-web --wasm-compact --wasm-strip --wasm-no-eh`)
+;; into `stage-dir/name`, verify regular non-symlink read-back & Wasm magic, and return its JSON manifest entry.
+(def- emit-worker-wasm ((stage-dir str) (src-aln str) (name str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((_chk (read-regular-source src-aln))
+         (dst (sh/path-join stage-dir name))
+         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2"
+                               "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                               "--lib-dir" "lib" "--file" src-aln "--out-obj" dst) "")))
+    (if (not (fx= (at r 0) 0))
+      (error (cat "build_studio: wasm32-web build failed for " name ":\n" (at r 1) (at r 2)))
+      (let* ((raw (read-regular-source dst))
+             (sha (mf/sha256-hex raw)))
+        (if (or (fx< (len raw) 8)
+                (not (and (fx= (byte raw 0) 0) (fx= (byte raw 1) 97)
+                          (fx= (byte raw 2) 115) (fx= (byte raw 3) 109))))
+          (error (cat "build_studio: invalid wasm magic for worker module " name))
+          (progn
+            (print (cat "  [WORKER-WASM] " name ": " (str (len raw)) " B"))
+            (cat "\"" (mf/json-escape name) "\":{\"bytes\":" (str (len raw))
+                 ",\"sha256\":\"" sha "\",\"evidence_class\":\"pure_alien_wasm32_worker\"}")))))))
+
+;; Emit all 19 audited 48 kHz Studio modules, 2 pure-Alien Worker Wasm modules, 7 web assets, and manifest.
+(def- populate-stage ((stage-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((model (read-regular-source "bench/verify/audio_rt/AdspModel.lean.in"))
          (m1 (emit-studio-module stage-dir model "synth64" (kw2/w3-synth64 nil)))
          (m2 (emit-studio-module stage-dir model "biquad8" (must-lower (kw1/w1-biquad8-graph nil))))
@@ -147,16 +172,27 @@
          (m10 (emit-studio-module stage-dir model "pitch_shift" (nsp/pitch-shift-program 48000 2 nil)))
          (m11 (emit-studio-module stage-dir model "multiband_comp3" (nst/multiband-comp3-program 48000 nil)))
          (m12 (emit-studio-module stage-dir model "chorus" (nst/chorus-program 48000 nil)))
+         (m13 (emit-studio-module stage-dir model "w8b_neural_ns" (nrnn/w8b-neural-ns-program nil)))
+         (m14 (emit-studio-module stage-dir model "fm4_synth" (nsp3/fm4-synth-program nil)))
+         (m15 (emit-studio-module stage-dir model "wt_synth" (nsp3/wt-synth-program nil)))
+         (m16 (emit-studio-module stage-dir model "granular" (nsp3/granular-program nil)))
+         (m17 (emit-studio-module stage-dir model "zdf_ladder" (nfp3/zdf-ladder-program nil)))
+         (m18 (emit-studio-module stage-dir model "tape_sat" (nfp3/tape-sat-program nil)))
+         (m19 (emit-studio-module stage-dir model "shimmer_delay" (nfp3/shimmer-delay-program nil)))
+         (w1 (emit-worker-wasm stage-dir "examples/audio_rt/studio/opus_audition_wasm.aln" "opus_audition.wasm"))
+         (w2 (emit-worker-wasm stage-dir "examples/audio_rt/studio/audio_export_wasm.aln" "audio_export.wasm"))
          (a1 (copy-asset "examples/audio_rt/studio/web/index.html" stage-dir "index.html"))
          (a2 (copy-asset "examples/audio_rt/studio/web/studio.css" stage-dir "studio.css"))
          (a3 (copy-asset "examples/audio_rt/studio/web/studio_app.mjs" stage-dir "studio_app.mjs"))
-         (a4 (copy-asset "ext/audio_rt/web/adsp_main.mjs" stage-dir "adsp_main.mjs"))
-         (a5 (copy-asset "ext/audio_rt/web/adsp_processor.mjs" stage-dir "adsp_processor.mjs"))
-         (a6 (copy-asset "ext/audio_rt/web/adsp_ring.mjs" stage-dir "adsp_ring.mjs"))
+         (a4 (copy-asset "examples/audio_rt/studio/web/studio_worker.mjs" stage-dir "studio_worker.mjs"))
+         (a5 (copy-asset "ext/audio_rt/web/adsp_main.mjs" stage-dir "adsp_main.mjs"))
+         (a6 (copy-asset "ext/audio_rt/web/adsp_processor.mjs" stage-dir "adsp_processor.mjs"))
+         (a7 (copy-asset "ext/audio_rt/web/adsp_ring.mjs" stage-dir "adsp_ring.mjs"))
+         (mods-json (join-str (list m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12 m13 m14 m15 m16 m17 m18 m19) ",\n    " ""))
          (manifest (cat "{\n  \"schema\": \"alien.audio_rt.studio.v1\",\n"
-                        "  \"modules\": {\n    "
-                        (join-str (list m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12) ",\n    " "") "\n  },\n"
-                        "  \"assets\": {\n    " (join-str (list a1 a2 a3 a4 a5 a6) ",\n    " "") "\n  }\n}\n"))
+                        "  \"modules\": {\n    " mods-json "\n  },\n"
+                        "  \"worker_modules\": {\n    " (join-str (list w1 w2) ",\n    " "") "\n  },\n"
+                        "  \"assets\": {\n    " (join-str (list a1 a2 a3 a4 a5 a6 a7) ",\n    " "") "\n  }\n}\n"))
          (_wm (write-and-verify stage-dir "studio_manifest.json" manifest)))
     0))
 
@@ -211,7 +247,7 @@
                 1))
              ((publish-stage-dir stage-dir out-dir par-dir nonce)
               (progn
-                (print (cat "[PASS] AlienAudio DSP Studio built into " out-dir " (12 audited wasm32 SIMD128 modules)"))
+                (print (cat "[PASS] AlienAudio DSP Studio built into " out-dir " (19 audited wasm32 SIMD128 + 2 Worker Wasm modules)"))
                 0))
              (t
               (progn
