@@ -19,7 +19,8 @@ def bench_pt_e2e(row, warmup=25, iters=120):
     is_train = row["mode"] == "train"
     dt = torch.bfloat16
 
-    x_raw = torch.full((n, d_raw), 0.5, device="cuda", dtype=dt)
+    idx_x = torch.arange(n * d_raw, device="cuda", dtype=torch.int64)
+    x_raw = (((idx_x * 37 + 13) % 101).to(torch.float32) / 100.0).view(n, d_raw).to(dt)
     col_idx = torch.arange(d_ple, device="cuda", dtype=torch.long) % d_raw
     lo = torch.zeros((1, d_ple), device="cuda", dtype=torch.float32)
     iw = torch.ones((1, d_ple), device="cuda", dtype=torch.float32)
@@ -40,15 +41,19 @@ def bench_pt_e2e(row, warmup=25, iters=120):
     valid_k = (l_seq // 4) + ((bi * 17) % ((l_seq * 3) // 4 + 1))
     m_raw = (ki < valid_k).to(torch.float32)
 
-    y = torch.zeros((n, nt), device="cuda", dtype=dt) if is_train else None
+    if is_train:
+        idx_y = torch.arange(n * nt, device="cuda", dtype=torch.int64)
+        y = (((idx_y * 13 + 5) % 2).to(torch.float32)).view(n, nt).to(dt)
+    else:
+        y = None
     rw = torch.ones((n, 1), device="cuda", dtype=torch.float32) if is_train else None
     tw = torch.ones((1, nt), device="cuda", dtype=torch.float32) if is_train else None
     params = (wh, wq, wk, wv, u0, v0, b0, u1, v1, b1)
 
     def fwd_step():
-        # Stage 1: Piecewise-Linear Encoding
+        # Stage 1: Centered Piecewise-Linear Encoding (clamp((x - lo) * iw, 0, 1) - 0.5)
         gathered = x_raw.index_select(1, col_idx).float()
-        x0 = ((gathered - lo) * iw).clamp_(0.0, 1.0).to(dt)
+        x0 = (((gathered - lo) * iw).clamp_(0.0, 1.0) - 0.5).to(dt)
         # Stage 2: 2-Layer Low-Rank SiLU-Gated DCN-V2 Cross
         h0 = (x0 @ u0) @ v0 + b0
         x1 = x0 * h0 + x0
@@ -94,6 +99,32 @@ def bench_pt_e2e(row, warmup=25, iters=120):
             lats.sort()
             return mean_us, lats[50], lats[99]
         return mean_us, None, None
+
+    # Sampled numerical parity check against Alien output
+    ref_out = fwd_step()
+    torch.cuda.synchronize()
+    if not is_train:
+        flat = ref_out.float().reshape(-1)
+        pt_s0 = float(flat[0].item())
+        pt_ss = float(flat[:64].sum().item())
+        if "alien_sample_sum" in row:
+            aln_ss = float(row["alien_sample_sum"])
+            rel = abs(pt_ss - aln_ss) / max(abs(pt_ss), 1e-6)
+            assert rel < 0.05, f"serve parity mismatch on {row['cell']}: pt={pt_ss} aln={aln_ss} rel={rel}"
+            assert abs(pt_s0 - float(row["alien_sample_0"])) <= max(0.05 * abs(pt_s0), 1e-3), (
+                f"serve sample_0 mismatch on {row['cell']}: pt={pt_s0} aln={row['alien_sample_0']}"
+            )
+    else:
+        pt_loss = float(ref_out[0].float().item()) / float(n)
+        pt_dwh = float(ref_out[1].float().reshape(-1)[:64].sum().item())
+        if "alien_loss" in row:
+            aln_loss = float(row["alien_loss"])
+            rel_l = abs(pt_loss - aln_loss) / max(abs(pt_loss), 1e-6)
+            assert rel_l < 0.02, f"train loss parity mismatch on {row['cell']}: pt={pt_loss} aln={aln_loss} rel={rel_l}"
+            aln_dwh = float(row["alien_dwh_sum"])
+            rel_g = abs(pt_dwh - aln_dwh) / max(abs(pt_dwh), 1e-3)
+            assert rel_g < 0.05, f"train dwh parity mismatch on {row['cell']}: pt={pt_dwh} aln={aln_dwh} rel={rel_g}"
+    del ref_out
 
     pe, pe50, pe99 = run_and_time(fwd_step, False)
 
@@ -152,7 +183,7 @@ def main():
             "reproduce_merge": "python3 bench/ml/bench_a100_recsys_e2e_pt.py --alien /tmp/aln_recsys_e2e.json --out bench/ml/results_a100_recsys_e2e.json",
         },
         "hardware": {"gpu": props.name, "vram_gib": int(props.total_memory // (1024**3))},
-        "software": {"pytorch_version": torch.__version__, "cuda_version": torch.version.cuda},
+        "software": {"pytorch_version": torch.__version__.split("+")[0], "cuda_version": torch.version.cuda},
         "rows": rows,
     }
     with open(args.out, "w") as f:
