@@ -1,0 +1,26 @@
+;;; tests/browser/test_png_tall_wasm.aln -- Wasm32 `--wasm-no-tail-call` tall-image PNG encoder regression probe.
+;;; Compiled and executed by Gate 6 of `tests/browser/run_browser_tests.aln` to guarantee O(1) Wasm stack depth
+;;; in `lib/png_enc.aln` across adaptive, sub, avg, and paeth row filters for images up to 32,000 rows tall.
+
+(import result :as res)
+(import png_enc :as pn)
+
+;; Fills v[i..n) with a deterministic byte pattern.
+(def- fill-pat ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (fill-pat (u8-vec-set v i (fxand (fx* i 37) 255)) (fx+ i 1) n)))
+
+;; Allocates and fills an RGBA pixel buffer of length n.
+(def- make-pat ((n i64)) -> u8-vec
+  (fill-pat (u8-vec-make n 0) 0 n))
+
+;; Maps filter selector k (0=adaptive, 1=paeth, 2=sub, 3=avg) to a png_enc filter mode symbol.
+(def- mode-sym ((k i64)) -> sym
+  (cond ((fx= k 0) 'adaptive) ((fx= k 1) 'paeth) ((fx= k 2) 'sub) (t 'avg)))
+
+;; Encodes a W x H RGBA image using filter k at deflate level 1 and returns PNG byte length, or -1 on error.
+(def png-tall-encode ((w i64) (h i64) (k i64)) -> i64
+  (let* ((n (fx* (fx* w h) 4))
+         (r (pn/png-encode-raw w h 4 8 'rgba (make-pat n) (vec) 0 1 (mode-sym k))))
+    (match r ((res/Ok s) (len s)) ((res/Err _) -1))))
+
+(export-c "png_tall_encode" png-tall-encode ((w i64) (h i64) (k i64)) -> i64)
