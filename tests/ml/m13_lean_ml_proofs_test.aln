@@ -517,8 +517,10 @@
          (require-lean (not (null (member "--require-lean" args))))
          (self "tests/ml/m13_lean_ml_proofs_test.aln")
          (extra-leans (if (sh/dir-p "bench/verify/ml") (unlisted-ml-leans (sys-readdir "bench/verify/ml") (proof-files) nil) (list "missing-dir:bench/verify/ml")))
+         (n-proofs (len (proof-files)))
          (t0 (check "bench/verify/ml/*.lean directory completeness (no unlisted .lean files)"
-                    (null extra-leans) (if (null extra-leans) "3/3" (string-join extra-leans ", "))
+                    (null extra-leans)
+                    (if (null extra-leans) (cat (str n-proofs) "/" (str n-proofs)) (string-join extra-leans ", "))
                     (scanner-selftest (cons 0 0))))
          (st (static-all (proof-files) t0 0))
          (total (cdr st))
