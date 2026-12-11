@@ -2987,7 +2987,10 @@ fun xarT15ErlWhereComment(hdr: Any?, env: Any?, stbl: Any?): String {
     if (cs == null) {
         return ""
     } else {
-        return "% where " + stringJoin(xarMapList(cs, { c -> xarT15ErlFmtConstraint(c, env, stbl, null) }), ", ") + "\n"
+        return "% where " + xarSanitizeComment(
+            stringJoin(xarMapList(cs, { c -> xarT15ErlFmtConstraint(c, env, stbl, null) }), ", "),
+            null
+        ) + "\n"
     }
 }
 
@@ -3082,12 +3085,21 @@ fun xarT15ErlRenderImpl(f: Any?, env: Any?, stbl: Any?, doc: Any?, annotate: Any
     val ivars = xarT15NatImplConsVars(f)
     val tpset = if (ivars == null) null else xarTparamStrsToSet(ivars, emptyMap())
     val icons = xarT15NatImplConsWhere(f)
-    val reqCmt = if (icons == null) "" else "% requires: " + stringJoin(xarMapList(icons, { c -> xarT15ErlFmtConstraint(c, env, stbl, tpset) }), ", ") + "\n"
+    val reqCmt = run {
+        if (icons == null) {
+            ""
+        } else {
+            "% requires: " + xarSanitizeComment(
+                stringJoin(xarMapList(icons, { c -> xarT15ErlFmtConstraint(c, env, stbl, tpset) }), ", "),
+                null
+            ) + "\n"
+        }
+    }
     val acmt = bytesConcat(
         xarMapList(
             xarT15Assocs(f),
             { a ->
-                "% type " + xarErlTvarName(stringDowncase(cadr(a).toString())) + " = " + xarErlRenderType(nth(2L, a), env, stbl, tpset) + "\n"
+                "% type " + xarErlTvarName(stringDowncase(cadr(a).toString())) + " = " + xarSanitizeComment(xarErlRenderType(nth(2L, a), env, stbl, tpset), null) + "\n"
             }
         )
     )
@@ -4993,7 +5005,7 @@ fun xarT15PjtrTrait(f: Any?, env: Any?, stbl: Any?, lang: String): String {
                     { s ->
                         val sn = xarTraitPascalIn(s.first.toString(), env, stblTp, kw, "js")
                         val sa = xarT15PjtrRenderSuperApp(s, env, stblTp, kw, "js")
-                        " * @see " + sn + " supertrait: every " + tname + " impl also implements " + sa + "\n"
+                        " * @see " + sn + " supertrait: every " + tname + " impl also implements " + xarSanitizeComment(sa, true) + "\n"
                     }
                 )
             )
@@ -5111,9 +5123,9 @@ fun xarT15PjtrImpl(f: Any?, env: Any?, stbl: Any?, lang: String): String {
             val bodies = xarRenderImplBodies(renamed, env, stbl, "js", null)
             val obj = "Object.freeze({" + (if (tbl == null) "" else " " + xarImplObjEntries(tbl, null) + " ") + "})"
             if (tvars == null) {
-                return bodies + "/** " + note + " @type {" + tname + "<" + targsS + ">} */\n" + "const " + label + " = " + obj + ";\n\n"
+                return bodies + "/** " + note + " @type {" + tname + "<" + xarSanitizeComment(targsS, true) + ">} */\n" + "const " + label + " = " + obj + ";\n\n"
             } else {
-                return bodies + "/** " + note + cnote + " @template " + stringJoin(tvars, ", ") + " @returns {" + tname + "<" + targsS + ">} */\n" + "const " + label + " = () => " + obj + ";\n\n"
+                return bodies + "/** " + note + xarSanitizeComment(cnote, true) + " @template " + stringJoin(tvars, ", ") + " @returns {" + tname + "<" + xarSanitizeComment(targsS, true) + ">} */\n" + "const " + label + " = () => " + obj + ";\n\n"
             }
         }
         lang == "ts" -> {
@@ -5123,7 +5135,7 @@ fun xarT15PjtrImpl(f: Any?, env: Any?, stbl: Any?, lang: String): String {
             if (tvars == null) {
                 return bodies + "/** " + note + " */\nexport const " + label + tann + " = {" + ents + "};\n\n"
             } else {
-                return bodies + "/** " + note + cnote + " */\nexport const " + label + " = <" + stringJoin(tvars, ", ") + ">()" + tann + " => ({" + ents + "});\n\n"
+                return bodies + "/** " + note + xarSanitizeComment(cnote, true) + " */\nexport const " + label + " = <" + stringJoin(tvars, ", ") + ">()" + tann + " => ({" + ents + "});\n\n"
             }
         }
         hasTrait != null -> {

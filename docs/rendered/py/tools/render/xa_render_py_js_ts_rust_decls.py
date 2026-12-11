@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 144 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 145 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1300,7 +1300,7 @@ def xar_render_impl_env(f, env, stbl, lang):
             return (bodies + "# " + note + cnote + "\nclass " + label + xar_py_tgen(tvars, bounds, env, stbl, kw, None) + ":\n" + ("    pass\n" if (tbl is None) else xar_impl_py_binds(tbl, None)) + "\n" + fwd)
         elif al_equal(lang, "js"):
             bodies = xar_render_impl_bodies(renamed, env, stbl, lang, None)
-            return (bodies + "/** " + note + cnote + ("" if (tvars is None) else (" @template " + string_join(tvars, ", "))) + " @type {" + tname + "<" + tystr + ">} */\n" + "const " + label + " = Object.freeze({" + ("" if (tbl is None) else (" " + xar_impl_obj_entries(tbl, None) + " ")) + "});\n\n" + fwd)
+            return (bodies + "/** " + note + xar_sanitize_comment(cnote, True) + ("" if (tvars is None) else (" @template " + string_join(tvars, ", "))) + " @type {" + tname + "<" + xar_sanitize_comment(tystr, True) + ">} */\n" + "const " + label + " = Object.freeze({" + ("" if (tbl is None) else (" " + xar_impl_obj_entries(tbl, None) + " ")) + "});\n\n" + fwd)
         elif (al_equal(lang, "ts") and (not (tvars is None))):
             bodies = xar_render_impl_bodies(renamed, env, stbl, lang, None)
             ents = xar_ts_impl_entries(f, ty, tbl, xar_impl_tpset_of(tvars, f), env, stbl, kw)
@@ -2147,8 +2147,8 @@ def xar_render_module(form, stbl, lang, annotate):
     else:
         return body
 
-# Map an Alien FFI boundary type name to its Rust C-ABI type string.
-def xar_ffi_rust_ty(tname: str) -> str:
+# Map an Alien FFI boundary type name to its sanitized Rust C-ABI type string.
+def xar_ffi_rust_ty(tname: str, kw) -> str:
     if (al_equal(tname, "i64") or al_equal(tname, "int")):
         return "i64"
     elif al_equal(tname, "u64"):
@@ -2157,6 +2157,18 @@ def xar_ffi_rust_ty(tname: str) -> str:
         return "i32"
     elif al_equal(tname, "u32"):
         return "u32"
+    elif al_equal(tname, "i16"):
+        return "i16"
+    elif al_equal(tname, "u16"):
+        return "u16"
+    elif al_equal(tname, "i8"):
+        return "i8"
+    elif al_equal(tname, "u8"):
+        return "u8"
+    elif al_equal(tname, "isize"):
+        return "isize"
+    elif al_equal(tname, "usize"):
+        return "usize"
     elif al_equal(tname, "f64"):
         return "f64"
     elif al_equal(tname, "f32"):
@@ -2170,7 +2182,7 @@ def xar_ffi_rust_ty(tname: str) -> str:
     elif al_equal(tname, "void"):
         return "()"
     else:
-        return tname
+        return xar_pascal_ident(tname, kw)
 
 # Format typed FFI parameter list `((p1 t1) ...)` for Rust signatures or comment declarations.
 def xar_ffi_fmt_params_loop(ps, lang, kw, acc):
@@ -2184,7 +2196,7 @@ def xar_ffi_fmt_params_loop(ps, lang, kw, acc):
             else xar_sanitize_ident(str(p), lang, kw)
         )
         pty = (head(tail(p)) if (pairp(p) and pairp(tail(p))) else None)
-        ts = (xar_ffi_cfn_text(pty, lang) if al_truthy(xar_ffi_cfn_ty_p(pty)) else ("i64" if (pty is None) else (xar_ffi_rust_ty(string_downcase(str(pty))) if al_equal(lang, "rust") else string_downcase(str(pty)))))
+        ts = (xar_ffi_cfn_text(pty, lang, kw) if al_truthy(xar_ffi_cfn_ty_p(pty)) else ("i64" if (pty is None) else (xar_ffi_rust_ty(string_downcase(str(pty)), kw) if al_equal(lang, "rust") else string_downcase(str(pty)))))
         return xar_ffi_fmt_params_loop(tail(ps), lang, kw, cons((pn + ": " + ts), acc))
 
 # Recognize a structured FFI v2 callback type `(c-fn ((p t) ...) -> ret)` in an extern-c parameter position.
@@ -2201,27 +2213,27 @@ def xar_ffi_cfn_ty_p(ty) -> bool:
     )
 
 # Collect the member type spellings of a `c-fn` parameter list (Rust C-ABI types for `rust`, Alien names otherwise).
-def xar_ffi_cfn_member_tys(ps, lang, acc):
+def xar_ffi_cfn_member_tys(ps, lang, kw, acc):
     if (not pairp(ps)):
         return reverse(acc)
     else:
         p = head(ps)
         t0 = (string_downcase(str(head(tail(p)))) if (pairp(p) and pairp(tail(p))) else "i64")
-        return xar_ffi_cfn_member_tys(tail(ps), lang, cons((xar_ffi_rust_ty(t0) if al_equal(lang, "rust") else t0), acc))
+        return xar_ffi_cfn_member_tys(tail(ps), lang, kw, cons((xar_ffi_rust_ty(t0, kw) if al_equal(lang, "rust") else t0), acc))
 
 # Render a `c-fn` callback type: a Rust `extern "C" fn(..) -> R` pointer type, or `c-fn(..) -> R` text in comments.
-def xar_ffi_cfn_text(ty, lang: str) -> str:
+def xar_ffi_cfn_text(ty, lang: str, kw) -> str:
     ps = head(tail(ty))
     rty = string_downcase(str(nth(3, ty)))
-    mts = string_join(xar_ffi_cfn_member_tys(ps, lang, None), ", ")
+    mts = string_join(xar_ffi_cfn_member_tys(ps, lang, kw, None), ", ")
     if al_equal(lang, "rust"):
-        return ("extern \"C\" fn(" + mts + ")" + ("" if al_equal(rty, "void") else (" -> " + xar_ffi_rust_ty(rty))))
+        return ("extern \"C\" fn(" + mts + ")" + ("" if al_equal(rty, "void") else (" -> " + xar_ffi_rust_ty(rty, kw))))
     else:
         return ("c-fn(" + mts + ") -> " + rty)
 
 # Render-side canonical callback signature text `t1,t2->ret` for an `ffi-callback` parameter list and return type.
 def xar_ffi_cb_sig_text(ps, rty) -> str:
-    return (string_join(xar_ffi_cfn_member_tys(ps, "alien", None), ",") + "->" + string_downcase(str(rty)))
+    return (string_join(xar_ffi_cfn_member_tys(ps, "alien", {}, None), ",") + "->" + string_downcase(str(rty)))
 
 # Rewrite executable callbacks for target-language emitters, keeping syntax and data positions intact.
 def xar_ffi_cb_norm_expr(e):
@@ -2367,7 +2379,15 @@ def xar_ffi_ret_name(tail_2) -> str:
     else:
         return "void"
 
-# Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+# Sanitize one single-line FFI comment payload using C++20 rules (trailing `\` splice + trigraphs + bidi) when `lang` is `"cpp"`.
+# local
+def xar_ffi_san_line(s: str, lang: str) -> str:
+    if al_equal(lang, "cpp"):
+        return xar_cpp_sanitize_comment(s, None)
+    else:
+        return xar_sanitize_comment(s, None)
+
+# Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, C++20, Swift, Kotlin, and Erlang.
 def xar_render_extern_c(f, env, lang) -> str:
     kw = xar_env_kw(env)
     aname = (str(head(tail(f))) if pairp(tail(f)) else "extern_fn")
@@ -2377,19 +2397,20 @@ def xar_render_extern_c(f, env, lang) -> str:
     rname = xar_ffi_ret_name(rtail)
     san = xar_sanitize_ident(aname, lang, kw)
     pstr = xar_ffi_fmt_params_loop(ps, lang, kw, None)
-    csan = xar_sanitize_comment(csym, None)
     if al_equal(lang, "rust"):
-        ret_s = ("" if al_equal(rname, "void") else (" -> " + xar_ffi_rust_ty(rname)))
+        ret_s = ("" if al_equal(rname, "void") else (" -> " + xar_ffi_rust_ty(rname, kw)))
         lnk = ("" if al_equal(san, csym) else ("    #[link_name = " + xar_escape_str(csym) + "]\n"))
         return ("// !caps: !ffi\nextern \"C\" {\n" + lnk + "    pub fn " + san + "(" + pstr + ")" + ret_s + ";\n}\n\n")
-    elif al_equal(lang, "py"):
-        return ("# !caps: !ffi\n# extern-c: " + xar_sanitize_comment(aname, None) + " -> \"" + csan + "\"(" + pstr + ") -> " + rname + "\n\n")
-    elif al_equal(lang, "erl"):
-        return ("% !caps: !ffi\n% extern-c: " + xar_sanitize_comment(aname, None) + " -> \"" + csan + "\"(" + pstr + ") -> " + rname + "\n\n")
     else:
-        return ("// !caps: !ffi\n// extern-c: " + xar_sanitize_comment(aname, None) + " -> \"" + csan + "\"(" + pstr + ") -> " + rname + "\n\n")
+        body = xar_ffi_san_line((aname + " -> \"" + csym + "\"(" + pstr + ") -> " + rname), lang)
+        if al_equal(lang, "py"):
+            return ("# !caps: !ffi\n# extern-c: " + body + "\n\n")
+        elif al_equal(lang, "erl"):
+            return ("% !caps: !ffi\n% extern-c: " + body + "\n\n")
+        else:
+            return ("// !caps: !ffi\n// extern-c: " + body + "\n\n")
 
-# Render `(export-c "c_sym" alien-fn ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+# Render `(export-c "c_sym" alien-fn ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, C++20, Swift, Kotlin, and Erlang.
 def xar_render_export_c(f, env, lang) -> str:
     kw = xar_env_kw(env)
     csym = (str(head(tail(f))) if pairp(tail(f)) else "export_fn")
@@ -2398,21 +2419,27 @@ def xar_render_export_c(f, env, lang) -> str:
     rtail = (tail(tail(tail(tail(f)))) if (xar_proper_list_len(f) >= 5) else None)
     rname = xar_ffi_ret_name(rtail)
     pstr = xar_ffi_fmt_params_loop(ps, lang, kw, None)
-    csan = xar_sanitize_comment(csym, None)
-    asan = xar_sanitize_comment(afn, None)
     if al_equal(lang, "rust"):
+        c_san = xar_sanitize_ident(csym, "rust", kw)
+        attr = (
+            "#[no_mangle]\n"
+            if al_equal(c_san, csym)
+            else ("#[export_name = " + xar_escape_str(csym) + "]\n")
+        )
         fn_san = xar_sanitize_ident(afn, "rust", kw)
         args_s = xar_ffi_arg_names_loop(ps, "rust", kw, None)
         is_void = al_equal(rname, "void")
-        ret_s = ("" if al_truthy(is_void) else (" -> " + xar_ffi_rust_ty(rname)))
+        ret_s = ("" if al_truthy(is_void) else (" -> " + xar_ffi_rust_ty(rname, kw)))
         call_s = (fn_san + "(" + args_s + ")" + (";" if al_truthy(is_void) else ""))
-        return ("#[no_mangle]\npub extern \"C\" fn " + csym + "(" + pstr + ")" + ret_s + " {\n    " + call_s + "\n}\n\n")
-    elif al_equal(lang, "py"):
-        return ("# export-c: \"" + csan + "\" -> " + asan + "(" + pstr + ") -> " + rname + "\n\n")
-    elif al_equal(lang, "erl"):
-        return ("% export-c: \"" + csan + "\" -> " + asan + "(" + pstr + ") -> " + rname + "\n\n")
+        return (attr + "pub extern \"C\" fn " + c_san + "(" + pstr + ")" + ret_s + " {\n    " + call_s + "\n}\n\n")
     else:
-        return ("// export-c: \"" + csan + "\" -> " + asan + "(" + pstr + ") -> " + rname + "\n\n")
+        body = xar_ffi_san_line(("\"" + csym + "\" -> " + afn + "(" + pstr + ") -> " + rname), lang)
+        if al_equal(lang, "py"):
+            return ("# export-c: " + body + "\n\n")
+        elif al_equal(lang, "erl"):
+            return ("% export-c: " + body + "\n\n")
+        else:
+            return ("// export-c: " + body + "\n\n")
 
 # Return true when a top-level or module form renders as a declaration item rather than a bare statement.
 def xar_top_decl_form_p(f):

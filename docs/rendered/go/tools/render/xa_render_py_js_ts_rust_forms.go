@@ -318,7 +318,7 @@ func xarPjtrMTraitMethods(ms any, tyvar string, env any, stblTp any, lang string
 			} else if alEqual(lang, "py") {
 				return alCat("    def ", nm, "(self", func() any { if (alLen(ps) == 0) { return "" }; return alCat(", ", ps) }(), ")", func() any { if (rt == nil) { return "" }; return alCat(" -> ", rt) }(), ": ...\n")
 			} else if alEqual(lang, "js") {
-				return alCat(" * @property {(", ps, ") => ", func() any { if (rt == nil) { return "any" }; return rt }(), "} ", nm, "\n")
+				return alCat(" * @property {(", xarSanitizeComment(ps, true), ") => ", xarSanitizeComment(func() any { if (rt == nil) { return "any" }; return rt }(), true), "} ", nm, "\n")
 			} else if alEqual(lang, "ts") {
 				return alCat("  ", nm, "(", ps, "): ", func() any { if (rt == nil) { return "unknown" }; return rt }(), ";\n")
 			} else {

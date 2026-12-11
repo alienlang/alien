@@ -462,7 +462,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// `/* 'get | 'post */` provenance comment appended by Rust, Go and C++20, sanitized against block-comment breakout.
 [[nodiscard]] std::string xar_t12_sym_cmt(auto names) {
-  return al_cat(" /* ", xar_sanitize_comment(xar_t12_sym_tick_join(names, nullptr), true), " */");
+  return al_cat(" /* ", xar_cpp_sanitize_comment(xar_t12_sym_tick_join(names, nullptr), true), " */");
 }
 
 /// Join member names as double-quoted string literals, the shape Python `Literal[...]` and the
@@ -569,7 +569,7 @@ inline std::string al_string_downcase(std::string s) {
 
 /// `/* len=N */` provenance comment for a symbolic length, sanitized against block-comment breakout.
 [[nodiscard]] std::string xar_t12_len_cmt_s(std::string s) {
-  return al_cat(" /* len=", xar_sanitize_comment(s, true), " */");
+  return al_cat(" /* len=", xar_cpp_sanitize_comment(s, true), " */");
 }
 
 /// Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact.
@@ -854,7 +854,7 @@ inline std::string al_string_downcase(std::string s) {
   } else if (al_equal(lang, "js") || al_equal(lang, "erl")) {
     return base;
   } else {
-    return al_cat(base, " /* ", xar_sanitize_comment(note, true), " */");
+    return al_cat(base, " /* ", xar_cpp_sanitize_comment(note, true), " */");
   }
 }
 

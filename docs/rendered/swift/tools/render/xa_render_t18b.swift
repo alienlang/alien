@@ -203,13 +203,15 @@ func xarT18bTraitEffs(_ f: Any?) -> Any? {
     }
 }
 
-/// Format a single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
+/// Format a sanitized single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
 func xarT18bTraitEffComment(_ f: Any?, _ pfx: String) -> String {
     let es = xarT18bTraitEffs(f)
     if es == nil {
         return ""
     } else {
-        return pfx + "Effects: " + stringJoin(xarMapList(es, { (e) in String(e) }), " ") + "\n"
+        let raw = stringJoin(xarMapList(es, { (e) in String(e) }), " ")
+        let isBlk = pfx == " * "
+        return pfx + "Effects: " + xarCppSanitizeComment(raw, isBlk) + "\n"
     }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 144 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 145 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1837,7 +1837,7 @@ func xarRenderImplEnv(f any, env any, stbl any, lang any) any {
 			return alCat(bodies, "# ", note, cnote, "\nclass ", label, xarPyTgen(tvars, bounds, env, stbl, kw, nil), ":\n", func() any { if (tbl == nil) { return "    pass\n" }; return xarImplPyBinds(tbl, nil) }(), "\n", fwd)
 		} else if alEqual(lang, "js") {
 			bodies := xarRenderImplBodies(renamed, env, stbl, lang, nil)
-			return alCat(bodies, "/** ", note, cnote, func() any { if (tvars == nil) { return "" }; return alCat(" @template ", stringJoin(tvars, ", ")) }(), " @type {", tname, "<", tystr, ">} */\n", "const ", label, " = Object.freeze({", func() any { if (tbl == nil) { return "" }; return alCat(" ", xarImplObjEntries(tbl, nil), " ") }(), "});\n\n", fwd)
+			return alCat(bodies, "/** ", note, xarSanitizeComment(cnote, true), func() any { if (tvars == nil) { return "" }; return alCat(" @template ", stringJoin(tvars, ", ")) }(), " @type {", tname, "<", xarSanitizeComment(tystr, true), ">} */\n", "const ", label, " = Object.freeze({", func() any { if (tbl == nil) { return "" }; return alCat(" ", xarImplObjEntries(tbl, nil), " ") }(), "});\n\n", fwd)
 		} else if (alEqual(lang, "ts") && (!(tvars == nil))) {
 			bodies := xarRenderImplBodies(renamed, env, stbl, lang, nil)
 			ents := xarTsImplEntries(f, ty, tbl, xarImplTpsetOf(tvars, f), env, stbl, kw)
@@ -2795,8 +2795,8 @@ func xarRenderModule(form any, stbl any, lang any, annotate any) any {
 	}
 }
 
-// Map an Alien FFI boundary type name to its Rust C-ABI type string.
-func xarFfiRustTy(tname string) string {
+// Map an Alien FFI boundary type name to its sanitized Rust C-ABI type string.
+func xarFfiRustTy(tname string, kw any) string {
 	if (alEqual(tname, "i64") || alEqual(tname, "int")) {
 		return "i64"
 	} else if alEqual(tname, "u64") {
@@ -2805,6 +2805,18 @@ func xarFfiRustTy(tname string) string {
 		return "i32"
 	} else if alEqual(tname, "u32") {
 		return "u32"
+	} else if alEqual(tname, "i16") {
+		return "i16"
+	} else if alEqual(tname, "u16") {
+		return "u16"
+	} else if alEqual(tname, "i8") {
+		return "i8"
+	} else if alEqual(tname, "u8") {
+		return "u8"
+	} else if alEqual(tname, "isize") {
+		return "isize"
+	} else if alEqual(tname, "usize") {
+		return "usize"
 	} else if alEqual(tname, "f64") {
 		return "f64"
 	} else if alEqual(tname, "f32") {
@@ -2818,7 +2830,7 @@ func xarFfiRustTy(tname string) string {
 	} else if alEqual(tname, "void") {
 		return "()"
 	} else {
-		return tname
+		return xarPascalIdent(tname, kw)
 	}
 }
 
@@ -2832,11 +2844,11 @@ func xarFfiFmtParamsLoop(ps any, lang any, kw any, acc any) any {
 		pty := func() any { if (pairp(p) && pairp(alTail(p))) { return alHead(alTail(p)) }; return nil }()
 		ts := func() any {
 			if alTruthy(xarFfiCfnTyP(pty)) {
-				return xarFfiCfnText(pty, lang)
+				return xarFfiCfnText(pty, lang, kw)
 			} else if (pty == nil) {
 				return "i64"
 			} else if alEqual(lang, "rust") {
-				return xarFfiRustTy(stringDowncase(alStr(pty)))
+				return xarFfiRustTy(stringDowncase(alStr(pty)), kw)
 			} else {
 				return stringDowncase(alStr(pty))
 			}
@@ -2856,7 +2868,7 @@ func xarFfiCfnTyP(ty any) bool {
 }
 
 // Collect the member type spellings of a `c-fn` parameter list (Rust C-ABI types for `rust`, Alien names otherwise).
-func xarFfiCfnMemberTys(ps any, lang any, acc any) any {
+func xarFfiCfnMemberTys(ps any, lang any, kw any, acc any) any {
 	if (!pairp(ps)) {
 		return reverse(acc)
 	} else {
@@ -2865,18 +2877,19 @@ func xarFfiCfnMemberTys(ps any, lang any, acc any) any {
 		return xarFfiCfnMemberTys(
 			alTail(ps),
 			lang,
-			alCons(func() any { if alEqual(lang, "rust") { return xarFfiRustTy(t0) }; return t0 }(), acc),
+			kw,
+			alCons(func() any { if alEqual(lang, "rust") { return xarFfiRustTy(t0, kw) }; return t0 }(), acc),
 		)
 	}
 }
 
 // Render a `c-fn` callback type: a Rust `extern "C" fn(..) -> R` pointer type, or `c-fn(..) -> R` text in comments.
-func xarFfiCfnText(ty any, lang string) string {
+func xarFfiCfnText(ty any, lang string, kw any) string {
 	ps := alHead(alTail(ty))
 	rty := stringDowncase(alStr(nth(3, ty)))
-	mts := stringJoin(xarFfiCfnMemberTys(ps, lang, nil), ", ")
+	mts := stringJoin(xarFfiCfnMemberTys(ps, lang, kw, nil), ", ")
 	if alEqual(lang, "rust") {
-		return alCat("extern \"C\" fn(", mts, ")", func() any { if alEqual(rty, "void") { return "" }; return alCat(" -> ", xarFfiRustTy(rty)) }())
+		return alCat("extern \"C\" fn(", mts, ")", func() any { if alEqual(rty, "void") { return "" }; return alCat(" -> ", xarFfiRustTy(rty, kw)) }())
 	} else {
 		return alCat("c-fn(", mts, ") -> ", rty)
 	}
@@ -2884,7 +2897,7 @@ func xarFfiCfnText(ty any, lang string) string {
 
 // Render-side canonical callback signature text `t1,t2->ret` for an `ffi-callback` parameter list and return type.
 func xarFfiCbSigText(ps any, rty any) string {
-	return alCat(stringJoin(xarFfiCfnMemberTys(ps, "alien", nil), ","), "->", stringDowncase(alStr(rty)))
+	return alCat(stringJoin(xarFfiCfnMemberTys(ps, "alien", map[any]any{}, nil), ","), "->", stringDowncase(alStr(rty)))
 }
 
 // Rewrite executable callbacks for target-language emitters, keeping syntax and data positions intact.
@@ -3046,7 +3059,17 @@ func xarFfiRetName(tail any) string {
 	}
 }
 
-// Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+// Sanitize one single-line FFI comment payload using C++20 rules (trailing `\` splice + trigraphs + bidi) when `lang` is `"cpp"`.
+// local
+func xarFfiSanLine(s string, lang string) string {
+	if alEqual(lang, "cpp") {
+		return xarCppSanitizeComment(s, nil)
+	} else {
+		return xarSanitizeComment(s, nil)
+	}
+}
+
+// Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, C++20, Swift, Kotlin, and Erlang.
 func xarRenderExternC(f any, env any, lang any) string {
 	kw := xarEnvKw(env)
 	aname := func() any { if pairp(alTail(f)) { return alStr(alHead(alTail(f))) }; return "extern_fn" }()
@@ -3056,21 +3079,23 @@ func xarRenderExternC(f any, env any, lang any) string {
 	rname := xarFfiRetName(rtail)
 	san := xarSanitizeIdent(aname, lang, kw)
 	pstr := xarFfiFmtParamsLoop(ps, lang, kw, nil)
-	csan := xarSanitizeComment(csym, nil)
 	if alEqual(lang, "rust") {
-		retS := func() any { if alEqual(rname, "void") { return "" }; return alCat(" -> ", xarFfiRustTy(rname)) }()
+		retS := func() any { if alEqual(rname, "void") { return "" }; return alCat(" -> ", xarFfiRustTy(rname, kw)) }()
 		lnk := func() any { if alEqual(san, csym) { return "" }; return alCat("    #[link_name = ", xarEscapeStr(csym), "]\n") }()
 		return alCat("// !caps: !ffi\nextern \"C\" {\n", lnk, "    pub fn ", san, "(", pstr, ")", retS, ";\n}\n\n")
-	} else if alEqual(lang, "py") {
-		return alCat("# !caps: !ffi\n# extern-c: ", xarSanitizeComment(aname, nil), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n")
-	} else if alEqual(lang, "erl") {
-		return alCat("% !caps: !ffi\n% extern-c: ", xarSanitizeComment(aname, nil), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n")
 	} else {
-		return alCat("// !caps: !ffi\n// extern-c: ", xarSanitizeComment(aname, nil), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n")
+		body := xarFfiSanLine(alCat(aname, " -> \"", csym, "\"(", pstr, ") -> ", rname), lang)
+		if alEqual(lang, "py") {
+			return alCat("# !caps: !ffi\n# extern-c: ", body, "\n\n")
+		} else if alEqual(lang, "erl") {
+			return alCat("% !caps: !ffi\n% extern-c: ", body, "\n\n")
+		} else {
+			return alCat("// !caps: !ffi\n// extern-c: ", body, "\n\n")
+		}
 	}
 }
 
-// Render `(export-c "c_sym" alien-fn ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+// Render `(export-c "c_sym" alien-fn ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, C++20, Swift, Kotlin, and Erlang.
 func xarRenderExportC(f any, env any, lang any) string {
 	kw := xarEnvKw(env)
 	csym := func() any { if pairp(alTail(f)) { return alStr(alHead(alTail(f))) }; return "export_fn" }()
@@ -3079,21 +3104,24 @@ func xarRenderExportC(f any, env any, lang any) string {
 	rtail := func() any { if (xarProperListLen(f) >= 5) { return alTail(alTail(alTail(alTail(f)))) }; return nil }()
 	rname := xarFfiRetName(rtail)
 	pstr := xarFfiFmtParamsLoop(ps, lang, kw, nil)
-	csan := xarSanitizeComment(csym, nil)
-	asan := xarSanitizeComment(afn, nil)
 	if alEqual(lang, "rust") {
+		cSan := xarSanitizeIdent(csym, "rust", kw)
+		attr := func() any { if alEqual(cSan, csym) { return "#[no_mangle]\n" }; return alCat("#[export_name = ", xarEscapeStr(csym), "]\n") }()
 		fnSan := xarSanitizeIdent(afn, "rust", kw)
 		argsS := xarFfiArgNamesLoop(ps, "rust", kw, nil)
 		isVoid := alEqual(rname, "void")
-		retS := func() any { if alTruthy(isVoid) { return "" }; return alCat(" -> ", xarFfiRustTy(rname)) }()
+		retS := func() any { if alTruthy(isVoid) { return "" }; return alCat(" -> ", xarFfiRustTy(rname, kw)) }()
 		callS := alCat(fnSan, "(", argsS, ")", func() any { if alTruthy(isVoid) { return ";" }; return "" }())
-		return alCat("#[no_mangle]\npub extern \"C\" fn ", csym, "(", pstr, ")", retS, " {\n    ", callS, "\n}\n\n")
-	} else if alEqual(lang, "py") {
-		return alCat("# export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n")
-	} else if alEqual(lang, "erl") {
-		return alCat("% export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n")
+		return alCat(attr, "pub extern \"C\" fn ", cSan, "(", pstr, ")", retS, " {\n    ", callS, "\n}\n\n")
 	} else {
-		return alCat("// export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n")
+		body := xarFfiSanLine(alCat("\"", csym, "\" -> ", afn, "(", pstr, ") -> ", rname), lang)
+		if alEqual(lang, "py") {
+			return alCat("# export-c: ", body, "\n\n")
+		} else if alEqual(lang, "erl") {
+			return alCat("% export-c: ", body, "\n\n")
+		} else {
+			return alCat("// export-c: ", body, "\n\n")
+		}
 	}
 }
 
