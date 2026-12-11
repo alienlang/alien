@@ -266,25 +266,37 @@
          (rcpt-ok (vhw/make-vaultactionrcptv2 t t 18 7 2048 t t t t t t 50000))
          (rcpt-exp (vhw/make-vaultactionrcptv2 t t 18 7 2048 t t t t t t 11000))
          (rp-chal "0123456789abcdef0123456789abcdef")
-         ;; Expired receipt blocked, post-CAS lock-ep bump (1->2) blocked by Root V2-7, valid succeeds with flags=0x05!
+         ;; Expired receipt blocked BEFORE burn; post-CAS lock-ep bump (1->2) burns ev1 & fails Root V2-7 (blocks old-snapshot replay!); fresh ev2 succeeds with flags=0x05!
          (u-rexp (vhw/vlt-hw-passkey-assert-uv1 be1 s1 reg2 1 19 nil nil "bank.example" "https://bank.example" rp-chal
                    (vs/vaultwebauthncreateresult-cred-id cr0) t ev1 rcpt-exp 1 1 15000 1 15100 rng))
          (u-postlock (vhw/vlt-hw-passkey-assert-uv1 be1 s1 reg2 1 19 nil nil "bank.example" "https://bank.example" rp-chal
                        (vs/vaultwebauthncreateresult-cred-id cr0) t ev1 rcpt-ok 1 1 15000 2 15100 rng))
-         (u-uv1 (res/ok-val (vhw/vlt-hw-passkey-assert-uv1 be1 s1 reg2 1 19 nil nil "bank.example" "https://bank.example" rp-chal
-                              (vs/vaultwebauthncreateresult-cred-id cr0) t ev1 rcpt-ok 1 1 15000 1 15100 rng)))
+         ;; Sol H3 regression: retrying OLD snapshot (reg2, ev1) after post-burn failure MUST FAIL CLOSED!
+         (u-snap-rep (vhw/vlt-hw-passkey-assert-uv1 be1 s1 reg2 1 19 nil nil "bank.example" "https://bank.example" rp-chal
+                       (vs/vaultwebauthncreateresult-cred-id cr0) t ev1 rcpt-ok 1 1 15000 1 15100 rng))
+         (beg2 (res/ok-val (vhw/vlt-hw-begin-rp-uv reg2 "bank.example" 1 1 19 15050 rng)))
+         (uv-v2 (res/ok-val (vhw/vlt-hw-verify-rp-uv (cdr beg2) f2 (vhw/vaultuvpending-chal32 (car beg2))
+                              (mk-hw-assertion hw-sk "vault.alien.local" 5 3 (vhw/vaultuvpending-chal32 (car beg2)) prf32)
+                              1 1 19 15060 rng)))
+         (ev2 (vhw/vaultuvverifyout-evidence uv-v2))
+         (reg2b (vhw/vaultuvverifyout-registry uv-v2))
+         (u-uv1 (res/ok-val (vhw/vlt-hw-passkey-assert-uv1 be1 s1 reg2b 1 19 nil nil "bank.example" "https://bank.example" rp-chal
+                              (vs/vaultwebauthncreateresult-cred-id cr0) t ev2 rcpt-ok 1 1 15100 1 15200 rng)))
          (ar-uv (vhw/vaultuv1assertout-assertion u-uv1))
          (reg3 (vhw/vaultuv1assertout-registry u-uv1))
          (be2 (vhw/vaultuv1assertout-backend u-uv1)) (s2 (vhw/vaultuv1assertout-session u-uv1))
-         ;; V2O-01/03: Replaying ORIGINAL unburned `ev1` struct copy against `reg3` MUST FAIL!
+         ;; V2O-01/03 + Sol H3: Replaying ORIGINAL unburned `ev2` struct copy against BOTH `reg3` AND `reg2b` MUST FAIL!
          (u-copy-rep (vhw/vlt-hw-passkey-assert-uv1 be2 s2 reg3 1 19 nil nil "bank.example" "https://bank.example" rp-chal
-                       (vs/vaultwebauthncreateresult-cred-id cr0) t ev1 rcpt-ok 1 1 15200 1 15300 rng))
+                       (vs/vaultwebauthncreateresult-cred-id cr0) t ev2 rcpt-ok 1 1 15250 1 15300 rng))
+         (u-oldreg-rep (vhw/vlt-hw-passkey-assert-uv1 be2 s2 reg2b 1 19 nil nil "bank.example" "https://bank.example" rp-chal
+                         (vs/vaultwebauthncreateresult-cred-id cr0) t ev2 rcpt-ok 1 1 15250 1 15300 rng))
          (_ws2 (vs/vlt-store-lock-wipe! s2))
          (t2 (chk t1 (and (res/err-p uv-v-rb) (fx= (vhw/vaulthwfactor-last-hw-sc f2) 2) (res/err-p uv-v-rep)
-                          (res/err-p u-rexp) (res/err-p u-postlock) (res/err-p u-copy-rep)
+                          (res/err-p u-rexp) (res/err-p u-postlock) (res/err-p u-snap-rep)
+                          (res/err-p u-copy-rep) (res/err-p u-oldreg-rep)
                           (fx= (byte (vs/vaultwebauthnassertresult-authenticator-data ar-uv) 32) 5)
                           (fx= (vs/vaultwebauthnassertresult-sign-count ar-uv) 1))
-                  "Track B V2C-07/08 + V2O-01/02/03: VaultUvRegistry blocks replay of challenge AND old ev1 struct copy + Root V2-7"))
+                  "Track B+R2 V2C-07/08 + Sol H2/H3: VaultUvRegistry + linear SecretSlot burn blocks replay across old reg/ev snapshots + Root V2-7"))
          ;; Independent Python + OpenSSL 3.5.9 cryptographic interop verification of RK1, AOSVLTBK1 & UV=1 flags=0x05 Ed25519!
          (py-ok
            (let* ((bk-ent (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 2000
@@ -557,9 +569,12 @@
          (c1 (car p1))
          (v1a (res/ok-val (pqs/vlt-pq-cast-vote sa0 c1 rng)))
          (sa1 (res/ok-val (pqs/vlt-pq-accept-epoch (car v1a) c1 (list (cdr v1a)) rcpt 2100)))
-         ;; Bootstrap B and C via vlt-pq-join-from-cert (validates widths/digest/PoPs & unwraps own hybrid ML-KEM+X25519 wrap!).
-         (sb1 (res/ok-val (pqs/vlt-pq-join-from-cert kb c1 0 (pqs/vaultpqstate-ckpt-digest sa1))))
-         (sc1 (res/ok-val (pqs/vlt-pq-join-from-cert kc c1 0 (pqs/vaultpqstate-ckpt-digest sa1))))
+         ;; Bootstrap B and C via certified vlt-pq-join-from-cert (verifies parent quorum + checkpoint pin + hybrid unwrap!).
+         (sb1 (res/ok-val (pqs/vlt-pq-join-from-cert kb c1 0 (pqs/vaultpqstate-ckpt-digest sa1) (list ma) (list (cdr v1a)))))
+         (sc1 (res/ok-val (pqs/vlt-pq-join-from-cert kc c1 0 (pqs/vaultpqstate-ckpt-digest sa1) (list ma) (list (cdr v1a)))))
+         ;; Sol H6 negative: uncertified bootstrap (missing votes or wrong checkpoint digest) MUST fail closed ERR_AUTH!
+         (join-nocert-rej (res/err-p (pqs/vlt-pq-join-from-cert kb c1 0 (pqs/vaultpqstate-ckpt-digest sa1) (list ma) nil)))
+         (join-badckpt-rej (res/err-p (pqs/vlt-pq-join-from-cert kb c1 0 (cr/sha256 "wrong-ckpt") (list ma) (list (cdr v1a)))))
          ;; Verify canonical 142 B header prefix & envelope size <= 256 KiB!
          (hdr-ok (and (equal (sub (pqs/vaultpqepochctrl-body-bytes c1) 0 17) (pqs/AOSVLTSYNC2-CTRL-MAGIC))
                       (fx<= (pqs/vlt-pq-envelope-bytes-estimate c1 3) (pqs/AOSVLTSYNC2-MAX-ENVELOPE))))
@@ -696,12 +711,26 @@
                           (pqs/vaultpqstate-ctrl-digest sb2) (pqs/vaultpqstate-key-commit sb2)
                           (cr/sha256 "dummy-ek") (pqs/vaultpqstate-members sb2)
                           (pqs/vaultpqstate-tombstones sb2) (pqs/vaultpqstate-overflow-chain sb2)
-                          0 t 3 (cr/sha256 "other-sibling-digest") (map)))
+                          0 0 t 3 (cr/sha256 "other-sibling-digest") (map)))
          (sib-r (pqs/vlt-pq-accept-epoch sb2-voted-alt c3 (list (cdr v3a) (cdr v3b)) rcpt 4100))
          (sib-is-fork (match sib-r ((res/Err e) (fx>= (string-find e "ERR_FORK" 0) 0)) (_ nil)))
+         ;; (g) Round R2 Red-Team Regressions: monotonic last-dev-seq (Sol M10), full AOSPQST1 encode/decode/verify w/ rx-seq-map & last-voted-digest (Neon C2/Sol H5/Opus H5), encode-decode parity (Sol M8)!
+         (df-hi (res/ok-val (pqs/vlt-pq-seal-data-frame sa3 100 4210 1 "uid-hi" "hi-seq" rng)))
+         (df-nxt (res/ok-val (pqs/vlt-pq-seal-data-frame (car df-hi) 1 4211 1 "uid-hi2" "nxt-seq" rng)))
+         (mono-seq-ok (and (fx= (pqs/vaultpqdataframe-dev-seq (cdr df-hi)) 100)
+                           (fx= (pqs/vaultpqdataframe-dev-seq (cdr df-nxt)) 101)))
+         (sb3-op1 (res/ok-val (pqs/vlt-pq-open-data-frame sb3 (cdr df-hi))))
+         (ext-b (res/ok-val (pqs/vlt-pq-encode-state-ext (car sb3-op1))))
+         (ext-v (res/ok-val (pqs/vlt-pq-verify-state-ext ext-b (cr/sha256 ext-b) uuid)))
+         (ext-bad-sha (res/err-p (pqs/vlt-pq-verify-state-ext ext-b (cr/sha256 "wrong") uuid)))
+         (ext-ok (and (fx= (pqs/vaultpqstateext-epoch ext-v) 3)
+                      (fx= (len (pqs/vaultpqstateext-rx-seq-pairs ext-v)) 1)
+                      (fx= (cdr (car (pqs/vaultpqstateext-rx-seq-pairs ext-v))) 100)
+                      ext-bad-sha))
          (t4 (chk t3 (and poison-rej no-votes-not-auth tomb-drop-rej badpep-rej
-                          self-rm-rej bigq-rej op257-rej badkc-rej sib-is-fork)
-                  "Track M1 3-Provider PQ Red-Team Regressions (cast-vote poison, pre-quorum !ERR_AUTH, tomb-drop, parent_ep, self-rm, quota wrap, op=257, key_commit, ERR_FORK) ALL SEALED")))
+                          self-rm-rej bigq-rej op257-rej badkc-rej sib-is-fork
+                          join-nocert-rej join-badckpt-rej mono-seq-ok ext-ok)
+                  "Track M1+R2 3-Provider PQ Red-Team Regressions (poison, pre-quorum, tomb-drop, parent_ep, self-rm, quota, op=257, kc, ERR_FORK, certified-join, mono-seq, full AOSPQST1+rx_seq) ALL SEALED")))
     t4))
 
 (def- has-flag-p ((args (list str)) (f str)) -> bool
