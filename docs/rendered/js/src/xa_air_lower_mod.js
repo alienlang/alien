@@ -3863,7 +3863,13 @@ function xaAirLRccKnownF64P(e, fpar, fnSigs) {
                                 al_equal(hn, "ffi-read-f32") ||
                                 (
                                   al_equal(hn, "ffi-f64-dot-ptr") ||
-                                  (al_equal(hn, "f32-vec-dot") || al_equal(hn, "f32-vec-dot-at"))
+                                  (
+                                    al_equal(hn, "f32-vec-dot") ||
+                                    (
+                                      al_equal(hn, "f32-vec-dot-at") ||
+                                      (al_equal(hn, "ext-bytes-f32-dot-at") || al_equal(hn, "ext-bytes-f32-l2-at"))
+                                    )
+                                  )
                                 )
                               )
                             )

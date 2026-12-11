@@ -2092,9 +2092,30 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         return m3;
       }
     }();
-    const auto m5 = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "f32_vec")), [&]() { return al_put(m4, "has-f32v", true); }, [&]() { return m4; });
-    const auto m6 = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "f64_vec")), [&]() { return al_put(m5, "has-f64v", true); }, [&]() { return m5; });
-    const auto m7 = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "i32_vec")), [&]() { return al_put(m6, "has-i32v", true); }, [&]() { return m6; });
+    const auto m5 = [&]() -> AlVal {
+      if (al_truthy(xa_be_wasm_str_has_p(nm, "f32_vec")) ||
+        al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32"))) {
+        return al_put(m4, "has-f32v", true);
+      } else {
+        return m4;
+      }
+    }();
+    const auto m6 = [&]() -> AlVal {
+      if (al_truthy(xa_be_wasm_str_has_p(nm, "f64_vec")) ||
+        al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_dot_batch"))) {
+        return al_put(m5, "has-f64v", true);
+      } else {
+        return m5;
+      }
+    }();
+    const auto m7 = [&]() -> AlVal {
+      if (al_truthy(xa_be_wasm_str_has_p(nm, "i32_vec")) ||
+        al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes_f32_dot_batch"))) {
+        return al_put(m6, "has-i32v", true);
+      } else {
+        return m6;
+      }
+    }();
     const auto m8 = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "i64_vec")), [&]() { return al_put(m7, "has-i64v", true); }, [&]() { return m7; });
     const auto m9 = al_if((al_truthy(xa_be_wasm_str_has_p(nm, "u8_vec")) || al_equal(nm, "rt_b_bytes_from_tvec")), [&]() { return al_put(m8, "has-u8v", true); }, [&]() { return m8; });
     const auto m10 = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "slice")), [&]() { return al_put(m9, "has-slice", true); }, [&]() { return m9; });

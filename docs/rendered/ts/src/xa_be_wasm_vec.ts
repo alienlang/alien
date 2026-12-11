@@ -1214,9 +1214,23 @@ function xaBeWasmCapsRtName(nm: unknown, m: unknown): unknown {
         ? mapPut(m3, "has-f64", true)
         : m3
     );
-    const m5 = (al_truthy(xaBeWasmStrHasP(nm, "f32_vec")) ? mapPut(m4, "has-f32v", true) : m4);
-    const m6 = (al_truthy(xaBeWasmStrHasP(nm, "f64_vec")) ? mapPut(m5, "has-f64v", true) : m5);
-    const m7 = (al_truthy(xaBeWasmStrHasP(nm, "i32_vec")) ? mapPut(m6, "has-i32v", true) : m6);
+    const m5 = (
+      (al_truthy(xaBeWasmStrHasP(nm, "f32_vec")) || al_truthy(xaBeWasmStrHasP(nm, "ext_bytes_f32")))
+        ? mapPut(m4, "has-f32v", true)
+        : m4
+    );
+    const m6 = (
+      (al_truthy(xaBeWasmStrHasP(nm, "f64_vec")) ||
+        al_truthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch")))
+        ? mapPut(m5, "has-f64v", true)
+        : m5
+    );
+    const m7 = (
+      (al_truthy(xaBeWasmStrHasP(nm, "i32_vec")) ||
+        al_truthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch")))
+        ? mapPut(m6, "has-i32v", true)
+        : m6
+    );
     const m8 = (al_truthy(xaBeWasmStrHasP(nm, "i64_vec")) ? mapPut(m7, "has-i64v", true) : m7);
     const m9 = (
       (al_truthy(xaBeWasmStrHasP(nm, "u8_vec")) || al_equal(nm, "rt_b_bytes_from_tvec"))

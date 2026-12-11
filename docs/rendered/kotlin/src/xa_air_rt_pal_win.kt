@@ -16,7 +16,130 @@ private fun xaAirRtPalWinCore(): Any? {
             "->",
             null,
             listOf("attrs", "noguard", "no-tc"),
-            listOf("ret")
+            listOf(
+                "let*",
+                listOf(
+                    listOf("buf", "ptr", listOf("alloca", 8L)),
+                    listOf(
+                        "n_avx",
+                        "i64",
+                        listOf(
+                            "zext",
+                            "i64",
+                            listOf(
+                                "trunc",
+                                "i32",
+                                listOf(
+                                    "call-ext-raw",
+                                    "GetEnvironmentVariableA",
+                                    0L,
+                                    listOf("+", listOf("val->i64", listOf("data", "rt_d_pal_no_avx2")), 14L),
+                                    listOf("ptr->i64", "buf"),
+                                    4L
+                                )
+                            )
+                        )
+                    ),
+                    listOf(
+                        "no_avx",
+                        "i64",
+                        listOf(
+                            "if",
+                            listOf(
+                                "and",
+                                listOf("==", "n_avx", 1L),
+                                listOf("==", listOf("zext", "i64", listOf("load", "i8", "buf", 0L)), 49L)
+                            ),
+                            1L,
+                            0L
+                        )
+                    ),
+                    listOf(
+                        "n_fma",
+                        "i64",
+                        listOf(
+                            "zext",
+                            "i64",
+                            listOf(
+                                "trunc",
+                                "i32",
+                                listOf(
+                                    "call-ext-raw",
+                                    "GetEnvironmentVariableA",
+                                    0L,
+                                    listOf("+", listOf("val->i64", listOf("data", "rt_d_pal_no_fma3")), 14L),
+                                    listOf("ptr->i64", "buf"),
+                                    4L
+                                )
+                            )
+                        )
+                    ),
+                    listOf(
+                        "no_fma",
+                        "i64",
+                        listOf(
+                            "if",
+                            listOf(
+                                "and",
+                                listOf("==", "n_fma", 1L),
+                                listOf("==", listOf("zext", "i64", listOf("load", "i8", "buf", 0L)), 49L)
+                            ),
+                            1L,
+                            0L
+                        )
+                    ),
+                    listOf(
+                        "n_sse",
+                        "i64",
+                        listOf(
+                            "zext",
+                            "i64",
+                            listOf(
+                                "trunc",
+                                "i32",
+                                listOf(
+                                    "call-ext-raw",
+                                    "GetEnvironmentVariableA",
+                                    0L,
+                                    listOf("+", listOf("val->i64", listOf("data", "rt_d_pal_no_sse42")), 14L),
+                                    listOf("ptr->i64", "buf"),
+                                    4L
+                                )
+                            )
+                        )
+                    ),
+                    listOf(
+                        "no_sse",
+                        "i64",
+                        listOf(
+                            "if",
+                            listOf(
+                                "and",
+                                listOf("==", "n_sse", 1L),
+                                listOf("==", listOf("zext", "i64", listOf("load", "i8", "buf", 0L)), 49L)
+                            ),
+                            1L,
+                            0L
+                        )
+                    )
+                ),
+                listOf(
+                    "if",
+                    listOf("!=", "no_sse", 0L),
+                    listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sse42")), 0L, 2L),
+                    listOf(
+                        "if",
+                        listOf("!=", "no_avx", 0L),
+                        listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_has_sse42")), 0L, 4L)
+                    )
+                ),
+                listOf(
+                    "if",
+                    listOf("and", listOf("==", "no_avx", 0L), listOf("==", "no_fma", 0L)),
+                    listOf("call-void", "rt_x64_detect_avx2_fma")
+                ),
+                listOf("ret")
+            )
         ),
         listOf(
             "routine",

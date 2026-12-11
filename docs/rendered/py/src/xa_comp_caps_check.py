@@ -834,6 +834,8 @@ def xa_uq_fresh_ro_p(hn, argc):
 def xa_uq_ro_upd_idx(hn, argc):
     if (al_equal(argc, 8) and al_equal(hn, "f32-vec-dot-batch")):
         return 7
+    elif (al_equal(argc, 9) and al_equal(hn, "ext-bytes-f32-dot-batch")):
+        return 8
     elif (al_equal(argc, 9) and al_equal(hn, "u8-vec-png-unfilter-row")):
         return 2
     elif ((al_equal(argc, 8) and al_equal(hn, "u8-vec-byte-op")) or
@@ -1462,7 +1464,14 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                         (al_equal(argc, 3) and
                             al_truthy(xa_str_in(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) or
                         (al_equal(argc, 4) and
-                            al_truthy(xa_str_in(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) or
+                            al_truthy(xa_str_in(
+                                bhn,
+                                "crc32c-u8-vec",
+                                "crc32-ieee-u8-vec",
+                                "adler32-update",
+                                "ext-bytes-f32-dot-at",
+                                "ext-bytes-f32-l2-at"
+                            ))) or
                         (al_equal(argc, 5) and
                             al_truthy(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range")))):
                         return xa_uq_eval_ro_args(args, env, dead, uid, kstk, state)

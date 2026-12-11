@@ -4426,26 +4426,26 @@ def xa_air_h2l_lower_rt_number(ins, dsts, orig_args, args, facts, src, attrs, va
 # raw-f64 entry (`xa-air-h2l-emit-f64v-red`), and the box-elision scan treats its result as an f64 box candidate.
 def xa_air_h2l_f64v_red_p(cname, args, dst, valtbl):
     return (
-        al_bool((not (dst is None))) and
         (
-            (
-                al_equal(cname, "rt_b_f64_vec_sum") and
-                (
-                    al_bool(al_num_eq(xa_list_len(args), 2)) and
-                    al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")
-                )
-            ) or
-            (
-                al_equal(cname, "rt_b_f64_vec_dot") and
-                (
-                    al_bool(al_num_eq(xa_list_len(args), 3)) and
-                    (
-                        al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
-                        al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val")
-                    )
+            True
+            if (al_equal(cname, "rt_b_f64_vec_sum") and
+                al_num_eq(xa_list_len(args), 2) and
+                al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val"))
+            else (
+                True
+                if (al_equal(cname, "rt_b_f64_vec_dot") and
+                    al_num_eq(xa_list_len(args), 3) and
+                    al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
+                    al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val"))
+                else (
+                    (xa_air_h2l_all_val_ops_p(tail(args), valtbl) if al_num_eq(xa_list_len(args), 5) else None)
+                    if (al_equal(cname, "rt_ext_bytes_f32_dot_at") or al_equal(cname, "rt_ext_bytes_f32_l2_at"))
+                    else None
                 )
             )
         )
+        if (not (dst is None))
+        else None
     )
 
 # Lower `f64-vec-sum` / `f64-vec-dot` through its raw-f64 runtime entry (`rt_b_f64_vec_sum_u` / `_dot_u`, the same

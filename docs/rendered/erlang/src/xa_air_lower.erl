@@ -3639,7 +3639,16 @@ xa_air_l_rt_builtin_eb(Hn) ->
                                                         true -> [3, 3, "rt_ext_bytes_eq_str_at", nil];
                                                         false -> case (Hn =:= "ext-bytes-cmp-str-range") of
                                                             true -> [4, 4, "rt_ext_bytes_cmp_str_range", nil];
-                                                            false -> nil
+                                                            false -> case (Hn =:= "ext-bytes-f32-dot-at") of
+                                                                true -> [4, 4, "rt_ext_bytes_f32_dot_at", nil];
+                                                                false -> case (Hn =:= "ext-bytes-f32-l2-at") of
+                                                                    true -> [4, 4, "rt_ext_bytes_f32_l2_at", nil];
+                                                                    false -> case (Hn =:= "ext-bytes-f32-dot-batch") of
+                                                                        true -> [9, 9, "rt_b_ext_bytes_f32_dot_batch", nil];
+                                                                        false -> nil
+                                                                    end
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 end

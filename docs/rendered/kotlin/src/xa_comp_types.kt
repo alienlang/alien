@@ -2083,6 +2083,38 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                             }
                         }
                     }
+                    (argc == 4L && xaStrIn(hn, "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at") != null) -> {
+                        when {
+                            idx == 0L -> {
+                                return "ext-bytes"
+                            }
+                            idx == 2L -> {
+                                return "f32-vec"
+                            }
+                            else -> {
+                                return 1L
+                            }
+                        }
+                    }
+                    (argc == 9L && hn == "ext-bytes-f32-dot-batch") -> {
+                        when {
+                            idx == 0L -> {
+                                return "f32-vec"
+                            }
+                            idx == 1L -> {
+                                return "ext-bytes"
+                            }
+                            idx == 5L -> {
+                                return "i32-vec"
+                            }
+                            idx == 8L -> {
+                                return "f64-vec"
+                            }
+                            else -> {
+                                return 1L
+                            }
+                        }
+                    }
                     else -> {
                         return 0L
                     }

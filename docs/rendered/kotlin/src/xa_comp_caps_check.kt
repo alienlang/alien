@@ -1027,6 +1027,9 @@ fun xaUqRoUpdIdx(hn: Any?, argc: Any?): Any? {
         (argc == 8L && hn == "f32-vec-dot-batch") -> {
             return 7L
         }
+        (argc == 9L && hn == "ext-bytes-f32-dot-batch") -> {
+            return 8L
+        }
         (argc == 9L && hn == "u8-vec-png-unfilter-row") -> {
             return 2L
         }
@@ -1990,7 +1993,11 @@ fun xaUqEvalCall(hn: Any?, args: Any?, borrowP: Any?, env: Any?, dead: Any?, uid
                                 (argc == 2L && xaUqRo2argP(bhn) != null) ||
                                 (argc == 3L &&
                                     xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p") != null) ||
-                                (argc == 4L && xaStrIn(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update") != null) ||
+                                (argc == 4L &&
+                                    xaStrIn(
+                                        bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update",
+                                        "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at"
+                                    ) != null) ||
                                 (argc == 5L &&
                                     xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range") != null)) -> {
                                 return xaUqEvalRoArgs(args, env, dead, uid, kstk, state)

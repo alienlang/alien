@@ -5094,7 +5094,10 @@ fun xaAirH2lF64vRedP(cname: Any?, args: Any?, dst: Any?, valtbl: Any?): Any? {
             (cname == "rt_b_f64_vec_dot" &&
                 xaListLen(args) == 3L &&
                 xaAirVOpType(nth(1L, args), valtbl) == "val" &&
-                xaAirVOpType(nth(2L, args), valtbl) == "val")))
+                xaAirVOpType(nth(2L, args), valtbl) == "val") ||
+            ((cname == "rt_ext_bytes_f32_dot_at" || cname == "rt_ext_bytes_f32_l2_at") &&
+                xaListLen(args) == 5L &&
+                xaAirH2lAllValOpsP(args.second, valtbl) != null)))
 }
 
 // Lower `f64-vec-sum` / `f64-vec-dot` through its raw-f64 runtime entry (`rt_b_f64_vec_sum_u` / `_dot_u`, the same

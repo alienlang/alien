@@ -5753,6 +5753,81 @@ fn xa_be_wasm_diet_compact_fbip_beam_routines() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_fbip_ext_bytes_f32_dot_batch",
+            vec![
+                vec![sym("q"), sym("val")],
+                vec![sym("eb"), sym("val")],
+                vec![sym("bo_v"), sym("val")],
+                vec![sym("dim_v"), sym("val")],
+                vec![sym("rs_v"), sym("val")],
+                vec![sym("ids"), sym("val")],
+                vec![sym("off_v"), sym("val")],
+                vec![sym("cnt_v"), sym("val")],
+                vec![sym("out"), sym("val")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("=="),
+                    vec![
+                        sym("call"),
+                        "rt_w1d_eb_f32_dots_chk",
+                        sym("q"),
+                        sym("eb"),
+                        sym("bo_v"),
+                        sym("dim_v"),
+                        sym("rs_v"),
+                        sym("ids"),
+                        sym("off_v"),
+                        sym("cnt_v"),
+                        sym("out")
+                    ],
+                    0
+                ],
+                vec![sym("ret"), vec![None]]
+            ],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("c"),
+                        sym("val"),
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), vec![sym("call"), "rt_w1d_f64v_inplace", sym("out")], 0],
+                            sym("out"),
+                            vec![sym("call"), "rt_w1d_f64v_copy", sym("out")]
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("let-mv"),
+                    vec![vec![sym("base"), sym("i64")], vec![sym("_blen"), sym("i64")]],
+                    vec![sym("call"), "rt_ext_bytes_resolve", sym("eb")],
+                    vec![
+                        sym("call-void"),
+                        "rt_w1d_f32_dots",
+                        vec![sym("+"), vec![sym("val->i64"), sym("q")], 11],
+                        vec![sym("+"), sym("base"), vec![sym("sar"), vec![sym("val->i64"), sym("bo_v")], 3]],
+                        vec![sym("sar"), vec![sym("val->i64"), sym("dim_v")], 3],
+                        vec![sym("sar"), vec![sym("val->i64"), sym("rs_v")], 3],
+                        vec![
+                            sym("+"),
+                            vec![sym("+"), vec![sym("val->i64"), sym("ids")], 11],
+                            vec![sym("shl"), vec![sym("sar"), vec![sym("val->i64"), sym("off_v")], 3], 2]
+                        ],
+                        0,
+                        vec![sym("sar"), vec![sym("val->i64"), sym("cnt_v")], 3],
+                        vec![sym("+"), vec![sym("val->i64"), sym("c")], 11]
+                    ]
+                ],
+                vec![sym("ret"), sym("c")]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_fbip_f32_vec_rng_select",
             vec![
                 vec![sym("g"), sym("val")],

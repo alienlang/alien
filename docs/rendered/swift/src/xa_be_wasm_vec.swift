@@ -1199,9 +1199,9 @@ private func xaBeWasmCapsRtName(_ nm: Any?, _ m: Any?) -> Any? {
                 return m3
             }
         }())
-        let m5 = (xaBeWasmStrHasP(nm, "f32_vec") != nil ? m4.merging(["has-f32v": true]) { _, new in new } : m4)
-        let m6 = (xaBeWasmStrHasP(nm, "f64_vec") != nil ? m5.merging(["has-f64v": true]) { _, new in new } : m5)
-        let m7 = (xaBeWasmStrHasP(nm, "i32_vec") != nil ? m6.merging(["has-i32v": true]) { _, new in new } : m6)
+        let m5 = ((xaBeWasmStrHasP(nm, "f32_vec") != nil || xaBeWasmStrHasP(nm, "ext_bytes_f32") != nil) ? m4.merging(["has-f32v": true]) { _, new in new } : m4)
+        let m6 = ((xaBeWasmStrHasP(nm, "f64_vec") != nil || xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch") != nil) ? m5.merging(["has-f64v": true]) { _, new in new } : m5)
+        let m7 = ((xaBeWasmStrHasP(nm, "i32_vec") != nil || xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch") != nil) ? m6.merging(["has-i32v": true]) { _, new in new } : m6)
         let m8 = (xaBeWasmStrHasP(nm, "i64_vec") != nil ? m7.merging(["has-i64v": true]) { _, new in new } : m7)
         let m9 = ((xaBeWasmStrHasP(nm, "u8_vec") != nil || nm == "rt_b_bytes_from_tvec") ? m8.merging(["has-u8v": true]) { _, new in new } : m8)
         let m10 = (xaBeWasmStrHasP(nm, "slice") != nil ? m9.merging(["has-slice": true]) { _, new in new } : m9)

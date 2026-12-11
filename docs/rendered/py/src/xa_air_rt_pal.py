@@ -119,6 +119,9 @@ def xa_air_rt_pal_data():
         [sym("data"), "rt_lib_init_errbuf", "bytes", xa_air_rt_pal_zeros(256, None)],
         [sym("data"), "rt_pal_futex_table", "bytes", xa_air_rt_pal_zeros(8192, None)],
         [sym("data"), "rt_d_sym_t", "string", "t"],
+        [sym("data"), "rt_d_pal_no_avx2", "string", "ALIEN_NO_AVX2"],
+        [sym("data"), "rt_d_pal_no_fma3", "string", "ALIEN_FORCE_NO_FMA3"],
+        [sym("data"), "rt_d_pal_no_sse42", "string", "ALIEN_NO_SSE42"],
         [sym("data"), "rt_d_ffi_generic_err", "string", "Alien runtime error"],
         [sym("data"), "rt_d_ffi_null_ptr", "string", "FFI: null pointer\n"],
         [sym("data"), "rt_d_ffi_int_ovf", "string", "FFI: integer out of range\n"],
@@ -220,14 +223,130 @@ def xa_air_rt_pal_core_open_flags():
                 [
                     sym("x86-64-linux"),
                     [
-                        sym("let"),
-                        [[sym("hw2"), sym("i64"), [sym("call-ext-raw"), "getauxval", 0, 26]]],
+                        sym("let*"),
+                        [
+                            [sym("hw2"), sym("i64"), [sym("call-ext-raw"), "getauxval", 0, 26]],
+                            [
+                                sym("p_no_avx"),
+                                sym("i64"),
+                                [
+                                    sym("call-ext-raw"),
+                                    "getenv",
+                                    0,
+                                    [sym("+"), [sym("val->i64"), [sym("data"), "rt_d_pal_no_avx2"]], 14]
+                                ]
+                            ],
+                            [
+                                sym("p_no_fma"),
+                                sym("i64"),
+                                [
+                                    sym("call-ext-raw"),
+                                    "getenv",
+                                    0,
+                                    [sym("+"), [sym("val->i64"), [sym("data"), "rt_d_pal_no_fma3"]], 14]
+                                ]
+                            ],
+                            [
+                                sym("p_no_sse"),
+                                sym("i64"),
+                                [
+                                    sym("call-ext-raw"),
+                                    "getenv",
+                                    0,
+                                    [sym("+"), [sym("val->i64"), [sym("data"), "rt_d_pal_no_sse42"]], 14]
+                                ]
+                            ],
+                            [
+                                sym("no_avx"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("and"),
+                                        [sym("!="), sym("p_no_avx"), 0],
+                                        [
+                                            sym("=="),
+                                            [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("p_no_avx")], 0]],
+                                            49
+                                        ],
+                                        [
+                                            sym("=="),
+                                            [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("p_no_avx")], 1]],
+                                            0
+                                        ]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ],
+                            [
+                                sym("no_fma"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("and"),
+                                        [sym("!="), sym("p_no_fma"), 0],
+                                        [
+                                            sym("=="),
+                                            [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("p_no_fma")], 0]],
+                                            49
+                                        ],
+                                        [
+                                            sym("=="),
+                                            [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("p_no_fma")], 1]],
+                                            0
+                                        ]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ],
+                            [
+                                sym("no_sse"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("and"),
+                                        [sym("!="), sym("p_no_sse"), 0],
+                                        [
+                                            sym("=="),
+                                            [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("p_no_sse")], 0]],
+                                            49
+                                        ],
+                                        [
+                                            sym("=="),
+                                            [sym("zext"), sym("i64"), [sym("load"), sym("i8"), [sym("i64->ptr"), sym("p_no_sse")], 1]],
+                                            0
+                                        ]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ]
+                        ],
                         [
                             sym("store-rel"),
                             sym("i64"),
                             [sym("i64->ptr"), [sym("sym-addr"), "rt_has_fsgsbase"]],
                             0,
                             [sym("if"), [sym("!="), [sym("and"), sym("hw2"), 2], 0], 1, 0]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("!="), sym("no_sse"), 0],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sse42"]], 0, 2],
+                            [
+                                sym("if"),
+                                [sym("!="), sym("no_avx"), 0],
+                                [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sse42"]], 0, 4]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("and"), [sym("=="), sym("no_avx"), 0], [sym("=="), sym("no_fma"), 0]],
+                            [sym("call-void"), "rt_x64_detect_avx2_fma"]
                         ],
                         [sym("ret")]
                     ]

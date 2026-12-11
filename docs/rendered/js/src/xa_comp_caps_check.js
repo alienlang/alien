@@ -1012,6 +1012,8 @@ function xaUqFreshRoP(hn, argc) {
 function xaUqRoUpdIdx(hn, argc) {
   if ((al_equal(argc, 8n) && al_equal(hn, "f32-vec-dot-batch"))) {
     return 7n;
+  } else if ((al_equal(argc, 9n) && al_equal(hn, "ext-bytes-f32-dot-batch"))) {
+    return 8n;
   } else if ((al_equal(argc, 9n) && al_equal(hn, "u8-vec-png-unfilter-row"))) {
     return 2n;
   } else if (((al_equal(argc, 8n) && al_equal(hn, "u8-vec-byte-op")) ||
@@ -1749,7 +1751,14 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
             (al_equal(argc, 3n) &&
               al_truthy(xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) ||
             (al_equal(argc, 4n) &&
-              al_truthy(xaStrIn(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) ||
+              al_truthy(xaStrIn(
+                bhn,
+                "crc32c-u8-vec",
+                "crc32-ieee-u8-vec",
+                "adler32-update",
+                "ext-bytes-f32-dot-at",
+                "ext-bytes-f32-l2-at"
+              ))) ||
             (al_equal(argc, 5n) &&
               al_truthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at", "u8-vec-eq-range"))))) {
             return xaUqEvalRoArgs(args, env, dead, uid, kstk, state);

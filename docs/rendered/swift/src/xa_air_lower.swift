@@ -3246,6 +3246,12 @@ private func xaAirLRtBuiltinEb(_ hn: Any?) -> Any? {
         return [3, 3, "rt_ext_bytes_eq_str_at", nil]
     } else if hn == "ext-bytes-cmp-str-range" {
         return [4, 4, "rt_ext_bytes_cmp_str_range", nil]
+    } else if hn == "ext-bytes-f32-dot-at" {
+        return [4, 4, "rt_ext_bytes_f32_dot_at", nil]
+    } else if hn == "ext-bytes-f32-l2-at" {
+        return [4, 4, "rt_ext_bytes_f32_l2_at", nil]
+    } else if hn == "ext-bytes-f32-dot-batch" {
+        return [9, 9, "rt_b_ext_bytes_f32_dot_batch", nil]
     } else {
         return nil
     }

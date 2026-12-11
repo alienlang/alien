@@ -1574,6 +1574,24 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
                     return "str"
                 else:
                     return 1
+            elif (al_equal(argc, 4) and al_truthy(xa_str_in(hn, "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at"))):
+                if al_equal(idx, 0):
+                    return "ext-bytes"
+                elif al_equal(idx, 2):
+                    return "f32-vec"
+                else:
+                    return 1
+            elif (al_equal(argc, 9) and al_equal(hn, "ext-bytes-f32-dot-batch")):
+                if al_equal(idx, 0):
+                    return "f32-vec"
+                elif al_equal(idx, 1):
+                    return "ext-bytes"
+                elif al_equal(idx, 5):
+                    return "i32-vec"
+                elif al_equal(idx, 8):
+                    return "f64-vec"
+                else:
+                    return 1
             else:
                 return 0
         elif al_equal(__xar_case_k, 102):

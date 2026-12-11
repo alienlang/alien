@@ -236,13 +236,29 @@
   (def- push-u16! ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
 
-  ;; Push n zero bytes into sb.
+  ;; Push n zero bytes into sb (28 B/iter unrolled via strbuf-push-u56!).
   (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
+    (cond
+      ((fx>= n 28)
+       (push-zeros! (strbuf-push-u56! (strbuf-push-u56! (strbuf-push-u56! (strbuf-push-u56! sb 0) 0) 0) 0)
+                    (fx- n 28)))
+      ((fx>= n 7) (push-zeros! (strbuf-push-u56! sb 0) (fx- n 7)))
+      ((fx<= n 0) sb)
+      (t (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1)))))
 
-  ;; True iff every byte of raw[i..end) is 0x00.
+  ;; True iff every byte of raw[i..end) is 0x00 (28 B/iter unrolled via bytes-u56-at).
   (def- all-zero-p ((raw str) (i i64) (end i64)) -> bool
-    (or (fx>= i end) (and (fx= (at raw i) 0) (all-zero-p raw (fx+ i 1) end))))
+    (cond
+      ((fx<= (fx+ i 28) end)
+       (if (fx= (fxor (fxor (bytes-u56-at raw i) (bytes-u56-at raw (fx+ i 7)))
+                      (fxor (bytes-u56-at raw (fx+ i 14)) (bytes-u56-at raw (fx+ i 21)))) 0)
+         (all-zero-p raw (fx+ i 28) end)
+         nil))
+      ((fx<= (fx+ i 7) end)
+       (if (fx= (bytes-u56-at raw i) 0) (all-zero-p raw (fx+ i 7) end) nil))
+      ((fx>= i end) t)
+      ((fx= (at raw i) 0) (all-zero-p raw (fx+ i 1) end))
+      (t nil)))
 
   ;; Lexicographic comparison of equal-length ASCII decimal strings raw[i..i+19) <= "1152921504606846975" (DB-U60-MAX).
   (def- dec19-le-u60-p ((s str) (i i64) (off i64)) -> bool

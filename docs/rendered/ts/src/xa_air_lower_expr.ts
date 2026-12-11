@@ -842,6 +842,8 @@ export function xaAirLUniqFreshBase(bn: unknown, argc: unknown): unknown {
 export function xaAirLRoUpdIdx(bn: unknown, argc: unknown): unknown {
   if (((argc === 8n) && al_equal(bn, "f32-vec-dot-batch"))) {
     return 7n;
+  } else if (((argc === 9n) && al_equal(bn, "ext-bytes-f32-dot-batch"))) {
+    return 8n;
   } else if (((argc === 9n) && al_equal(bn, "u8-vec-png-unfilter-row"))) {
     return 2n;
   } else if ((((argc === 8n) && al_equal(bn, "u8-vec-byte-op")) ||
