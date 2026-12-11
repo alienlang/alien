@@ -76,6 +76,7 @@
     ((equal name "bytes-hmac-sha256-mac") (list 2 "rt_b_bytes_hmac_sha256_mac" "rt_clo_bytes_hmac_sha256_mac"))
     ((equal name "bytes-sha256-midstate") (list 1 "rt_b_bytes_sha256_midstate" "rt_clo_bytes_sha256_midstate"))
     ((equal name "bytes-sha256-from-midstate") (list 5 "rt_b_bytes_sha256_from_midstate" "rt_clo_bytes_sha256_from_midstate"))
+    ((equal name "bytes-sha256-slice") (list 4 "rt_b_bytes_sha256_slice" "rt_clo_bytes_sha256_slice"))
     ((equal name "bytes-blake2b") (list 3 "rt_b_bytes_blake2b" "rt_clo_bytes_blake2b"))
     ((equal name "bytes-blake2b-param") (list 5 "rt_b_bytes_blake2b_param" "rt_clo_bytes_blake2b_param"))
     ((equal name "bytes-modexp-ct") (list 3 "rt_b_bytes_modexp_ct" "rt_clo_bytes_modexp_ct"))
@@ -185,14 +186,15 @@
     ((equal hn "bytes-hmac-sha1") (equal argc 2))
     (t nil)))
 
-;; The keyed HMAC-SHA256 and SHA-256 midstate builtins `(bytes-hmac-sha256-init key)`, `(bytes-hmac-sha256-mac state64 msg)`,
-;; `(bytes-sha256-midstate blk)`, and `(bytes-sha256-from-midstate st32 hdr msg prefix-bytes out-len)`.
+;; The keyed HMAC-SHA256 and SHA-256 midstate/slice builtins `(bytes-hmac-sha256-init key)`, `(bytes-hmac-sha256-mac state64 msg)`,
+;; `(bytes-sha256-midstate blk)`, `(bytes-sha256-from-midstate st32 hdr msg prefix-bytes out-len)`, and `(bytes-sha256-slice hdr data off len)`.
 (def xa-word-hmac-keyed-p (hn argc)
   (cond
     ((equal hn "bytes-hmac-sha256-init") (equal argc 1))
     ((equal hn "bytes-hmac-sha256-mac") (equal argc 2))
     ((equal hn "bytes-sha256-midstate") (equal argc 1))
     ((equal hn "bytes-sha256-from-midstate") (equal argc 5))
+    ((equal hn "bytes-sha256-slice") (equal argc 4))
     (t nil)))
 
 ;; The constant-time Montgomery modular exponentiation builtin `(bytes-modexp-ct base exp mod)`.
@@ -288,7 +290,9 @@
     ((and (equal argc 1) (xa-word-sha512-p hn)) "str")
     ((xa-word-blake2b-p hn argc) (if (equal idx 1) 1 "str"))
     ((xa-word-sha1-p hn argc) "str")
-    ((xa-word-hmac-keyed-p hn argc) (if (and (equal hn "bytes-sha256-from-midstate") (fx>= idx 3)) 1 "str"))
+    ((xa-word-hmac-keyed-p hn argc)
+     (if (or (and (equal hn "bytes-sha256-from-midstate") (fx>= idx 3))
+             (and (equal hn "bytes-sha256-slice") (fx>= idx 2))) 1 "str"))
     ((xa-word-modexp-p hn argc) "str")
     ((and (equal argc 4) (equal hn "i64-vec-ntt")) (if (equal idx 0) "i64-vec" 1))
     ((and (equal argc 4) (equal hn "i64-vec-pqmul")) (if (fx< idx 3) "i64-vec" 1))
@@ -341,7 +345,7 @@
                     "rt_b_bytes_keccak_f1600" "rt_b_bytes_keccak_absorb" "rt_b_bytes_keccak_sponge"
                     "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_b_bytes_sha1" "rt_b_bytes_hmac_sha1"
                     "rt_b_bytes_hmac_sha256_init" "rt_b_bytes_hmac_sha256_mac"
-                    "rt_b_bytes_sha256_midstate" "rt_b_bytes_sha256_from_midstate"
+                    "rt_b_bytes_sha256_midstate" "rt_b_bytes_sha256_from_midstate" "rt_b_bytes_sha256_slice"
                     "rt_b_bytes_blake2b" "rt_b_bytes_blake2b_param" "rt_b_bytes_modexp_ct"
                     "rt_b_bytes_keccak_f1600_4x" "rt_b_bytes_keccak_xof4x")
      "string")
@@ -512,7 +516,7 @@
              "rt_b_secret_slot_hkdf_expand" "rt_b_secret_slot_tls13_open" "rt_b_bytes_keccak_sponge"
              "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512"
              "rt_argon2_fill_block_avx512" "rt_argon2_fill_block_avx2"
-             "rt_b_bytes_keccak_xof4x" "rt_ntt_avx2"
+             "rt_b_bytes_keccak_xof4x" "rt_b_bytes_sha256_slice" "rt_ntt_avx2"
              "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul" "rt_b_i64_vec_ecc" "rt_fbip_i64_vec_ecc"
              "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec" "rt_crc32_ieee_hw" "rt_b_adler32_update" "rt_adler32_hw"
              "rt_b_u8_vec_fill" "rt_fbip_u8_vec_fill"
@@ -541,6 +545,7 @@
            (xa-word-abi-arity-ok-p "rt_b_bytes_hmac_sha256_mac" 2)
            (xa-word-abi-arity-ok-p "rt_b_bytes_sha256_midstate" 1)
            (xa-word-abi-arity-ok-p "rt_b_bytes_sha256_from_midstate" 5)
+           (xa-word-abi-arity-ok-p "rt_b_bytes_sha256_slice" 4)
            (xa-word-abi-arity-ok-p "rt_b_bytes_modexp_ct" 3)
            (xa-word-abi-arity-ok-p "rt_b_crc32_ieee_str" 4)
            (xa-word-abi-arity-ok-p "rt_b_crc32_ieee_u8_vec" 4)
