@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 193 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3736,16 +3736,16 @@ function xaAirM4bDropCwAttr(attrs, acc) {
   }
 }
 
-/** Strip `"closed-world"` from any function in `fns` named in `excl` (e.g. called from `top-defs` in another chunk). */
+/** Strip `"closed-world"` from any function in `fns` not in `allow` so cross-chunk callers keep their legacy ABI. */
 // local
-function xaAirM4bRmvStripExcl(fns, excl, acc) {
+function xaAirM4bRmvKeepCw(fns, allow, acc) {
   if ((fns === null)) {
     return reverse(acc);
   } else {
     const fn = head(fns);
-    return xaAirM4bRmvStripExcl(tail(fns), excl, cons(
+    return xaAirM4bRmvKeepCw(tail(fns), allow, cons(
       (
-        excl.has(xaAirFnName(fn))
+        (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "closed-world")) && (!allow.has(xaAirFnName(fn))))
           ? xaAirMkFn(
             xaAirFnName(fn),
             xaAirFnParams(fn),
@@ -3765,11 +3765,19 @@ function xaAirM4bRmvStripExcl(fns, excl, acc) {
   }
 }
 
-/** Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`, excluding `excl`. */
-function xaAirM4bO1UnboxRmvFnsExcl(fns, dataKinds, excl) {
-  const fns0 = (((excl === null) || (al_len(excl) === 0n)) ? fns : xaAirM4bRmvStripExcl(fns, excl, null));
+/**
+ * Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`.
+ * When `allow` is non-nil (chunk-0 parallel `-O1`), only workers in `allow` keep `"closed-world"` so non-co-located
+ * workers (such as `raw-f64-v2` helpers called from other chunks) keep their legacy ABI.
+ */
+function xaAirM4bO1UnboxRmvFnsAllow(fns, dataKinds, allow) {
+  const fns0 = ((allow === null) ? fns : xaAirM4bRmvKeepCw(fns, allow, null));
   if ((!al_truthy(xaAirM4bRmvAnyP(fns0)))) {
-    return xaAirW13bPromoteMod(fns0, dataKinds);
+    if ((allow === null)) {
+      return xaAirW13bPromoteMod(fns0, dataKinds);
+    } else {
+      return fns0;
+    }
   } else {
     const cands = xaAirM4bRmvCollectCands(fns0, new Map());
     const fns1 = (
@@ -3795,7 +3803,7 @@ function xaAirM4bO1UnboxRmvFnsExcl(fns, dataKinds, excl) {
 
 /** Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod` (`raw-mv` + `(attr abi ...)`). */
 function xaAirM4bO1UnboxRmvFns(fns, dataKinds) {
-  return xaAirM4bO1UnboxRmvFnsExcl(fns, dataKinds, null);
+  return xaAirM4bO1UnboxRmvFnsAllow(fns, dataKinds, null);
 }
 
 /**
@@ -4174,10 +4182,21 @@ function xaAirM4bTopRmvExcl(topDefs, omap, acc) {
   }
 }
 
+/** Collect `_rmv` / `_rmv6` worker names present in `omap` and not excluded by `rmv-excl` (safe to promote in chunk 0). */
+// local
+function xaAirM4bRmvAllowSet(keys, omap, rmvExcl, acc) {
+  if ((keys === null)) {
+    return acc;
+  } else {
+    const w = (omap.get(head(keys)) ?? null);
+    return xaAirM4bRmvAllowSet(tail(keys), omap, rmvExcl, ((stringp(w) && (!rmvExcl.has(w))) ? mapPut(acc, w, true) : acc));
+  }
+}
+
 /**
  * Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny trap-free leaf defs (with `base-did = 0`)
  * and co-locate any `_rmv` workers with all of their referencing defs in chunk 0.
- * Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-excl)`.
+ * Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-allow)`.
  */
 function xaAirM4bO1ParPrep(cmod0, fnSigs, defs, topDefs, topFn, pureClo, nchunks) {
   const plan0 = xaAirM4bO1InlinePlan(cmod0);
@@ -4215,7 +4234,12 @@ function xaAirM4bO1ParPrep(cmod0, fnSigs, defs, topDefs, topFn, pureClo, nchunks
       : xaAirM4bRmvOwnerMap(mapKeys(fnSigs), fnSigs, rmvW, new Map())
   );
   const rmvExcl = ((al_len(omap) === 0n) ? new Map() : xaAirM4bTopRmvExcl(topDefs, omap, new Map()));
-  const sp = ((al_len(omap) === 0n) ? null : xaAirM4bSplitRmvDefs(defs, omap, null, null));
+  const rmvAllow = (
+    (al_len(omap) === 0n)
+      ? new Map()
+      : xaAirM4bRmvAllowSet(mapKeys(omap), omap, rmvExcl, new Map())
+  );
+  const sp = ((al_len(rmvAllow) === 0n) ? null : xaAirM4bSplitRmvDefs(defs, omap, null, null));
   const useRc = (
     al_bool((!(sp === null))) &&
     (al_bool((!(head(sp) === null))) && al_bool((xaListLen(head(sp)) <= 128n)))
@@ -4232,7 +4256,7 @@ function xaAirM4bO1ParPrep(cmod0, fnSigs, defs, topDefs, topFn, pureClo, nchunks
       })()
       : xaAirLptPartition(xaAirWeightDefsLoop(defs, null), nchunks)
   );
-  return [chunks, useRc, nth(0n, lres), nth(1n, lres), nth(2n, lres), rmvExcl];
+  return [chunks, useRc, nth(0n, lres), nth(1n, lres), nth(2n, lres), rmvAllow];
 }
 
 /** Run per-chunk `-O1` bounded trap-free tiny leaf inlining and (on chunk 0) closed-world `_rmv` unboxing in parallel. */
@@ -4240,7 +4264,7 @@ function xaAirM4bO1ChunkOpt(hfuncs, o1Ctx, dataKinds) {
   const leaves = nth(0n, o1Ctx);
   const micro = nth(1n, o1Ctx);
   const rmvP = nth(3n, o1Ctx);
-  const rmvExcl = nth(4n, o1Ctx);
+  const rmvAllow = nth(4n, o1Ctx);
   const h1 = (
     (al_len(leaves) === 0n)
       ? hfuncs
@@ -4276,7 +4300,7 @@ function xaAirM4bO1ChunkOpt(hfuncs, o1Ctx, dataKinds) {
       })()
   );
   if (al_truthy(rmvP)) {
-    return xaAirM4bO1UnboxRmvFnsExcl(h1, dataKinds, rmvExcl);
+    return xaAirM4bO1UnboxRmvFnsAllow(h1, dataKinds, rmvAllow);
   } else {
     return h1;
   }
