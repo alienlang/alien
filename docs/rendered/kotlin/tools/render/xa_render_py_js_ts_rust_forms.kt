@@ -1424,7 +1424,7 @@ private fun xarRenderStmtCatchReturn(args: Any?, mode: Any?, lvl: Long, env: Any
 
 // Render statement sequences, flattening tail bindings and sequencing in constant stack space.
 fun xarRenderStmts(stmts: Any?, mode: Any?, lvl: Any?, env: Any?, stbl: Any?, lang: Any?, acc: Any?): Any? {
-    if (stmts == null) {
+    if (!pairp(stmts)) {
         return bytesConcat(reverse(Pair(xarEmitPass(mode, lvl, lang), acc)))
     } else {
         val cur = stmts.first
@@ -2264,7 +2264,7 @@ fun xarRenderDefunEnv(form: Any?, isLocal: Any?, env0: Any?, stbl: Any?, lang: A
 // Sanitize struct/variant field names and render their optional gradual types within the active
 // scope.
 fun xarPrepStructFieldsIn(fields: Any?, env: Any?, stbl: Any?, lang: Any?, kw: Any?, accN: Any?, accT: Any?): Any? {
-    if (fields == null) {
+    if (!pairp(fields)) {
         return Pair(reverse(accN), reverse(accT))
     } else {
         val (fsym, hasTy, ty) = xarSplitTypedItem(fields.first)

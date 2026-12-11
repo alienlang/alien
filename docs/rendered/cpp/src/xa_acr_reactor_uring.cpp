@@ -4013,7 +4013,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                                 sexp(al_sym("i64->ptr"), al_sym("sp")),
                                 int64_t{16}
                               ),
-                              int64_t{255}
+                              int64_t{65535}
                             ),
                             al_sym("owner")
                           ),
@@ -4429,7 +4429,8 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
           sexp(
             al_sym("or"),
             sexp(al_sym("=="), al_sym("r"), int64_t{0}),
-            sexp(al_sym("=="), al_sym("sp"), int64_t{0})
+            sexp(al_sym("=="), al_sym("sp"), int64_t{0}),
+            sexp(al_sym("u>="), al_sym("fd"), int64_t{65536})
           ),
           sexp(al_sym("ret"), int64_t{0})
         ),
@@ -4619,6 +4620,11 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
       al_sym("->"),
       sexp(al_sym("i64")),
       sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("u>="), al_sym("fd"), int64_t{65536}),
+        sexp(al_sym("ret"), int64_t{0})
+      ),
       sexp(
         al_sym("let"),
         sexp(
@@ -5569,7 +5575,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                         sexp(al_sym("i64->ptr"), al_sym("sp")),
                         int64_t{16}
                       ),
-                      int64_t{255}
+                      int64_t{65535}
                     ),
                     al_sym("owner")
                   ),

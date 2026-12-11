@@ -3532,7 +3532,13 @@ func xarStRunOne(idx any, td any) any {
 		a := xarStRevParity(td)
 		b := xarStAuditLenNan(td)
 		c := xarStRenderEscInject(td)
-		return alAnd(a, func() any { return alAnd(b, func() any { return c }) })
+		d := xarStRenderMalformed()
+		return alAnd(
+			a,
+			func() any {
+				return alAnd(b, func() any { return alAnd(c, func() any { return d }) })
+			},
+		)
 	case 27:
 		return xarStSol5Compact()
 	case 28:

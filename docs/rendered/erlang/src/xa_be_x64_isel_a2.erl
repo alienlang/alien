@@ -136,7 +136,7 @@ end),
         end;
         false -> case (((Mty =:= "f64") orelse (Mty =:= "f32")) andalso
             al_truthy(VVarP) andalso
-            (xa_be_x64_op_xmm_id(VXloc) >= 0) andalso
+            (Vg < 0) andalso
             al_truthy(SibBoth) andalso
             (not (DispVal =:= nil orelse DispVal =:= [])) andalso
             al_truthy(xa_be_x64_lea_scale_p(ScVal))) of
@@ -152,9 +152,7 @@ end),
                 DataMap,
                 xa_be_x64_emit_lea_scaled(Bg, Ig, ScVal, St)
             );
-            false -> case (((Mty =:= "f64") orelse (Mty =:= "f32")) andalso
-                al_truthy(VVarP) andalso
-                (xa_be_x64_op_xmm_id(VXloc) >= 0)) of
+            false -> case (((Mty =:= "f64") orelse (Mty =:= "f32")) andalso al_truthy(VVarP) andalso (Vg < 0)) of
                 true -> _Th1_3 = St,
                 _Th2_3 = xa_be_x64_emit_idx_addr_clean(11, OpBase, OpIdx, OpSc, OpDisp, LocMap, Vmap, Fr, DataMap, _Th1_3),
                 xa_be_x64_store_to_mem(Mty, 11, 0, OpVal, nil, LocMap, Vmap, Fr, DataMap, _Th2_3);

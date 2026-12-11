@@ -5942,7 +5942,7 @@ xa_air_opt_l_fn_core(Fn0) ->
         true -> nil;
         false -> Rr0
     end,
-    Sc = case (Sp2Nb =< 1) of
+    Sc0 = case (Sp2Nb =< 1) of
         true ->
             [
                 al_car(Tr0),
@@ -5964,12 +5964,35 @@ xa_air_opt_l_fn_core(Fn0) ->
                 HasHcase
             )
     end,
+    O2P = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "loop-opt"),
+    Sc = case (al_truthy(O2P) andalso al_truthy(al_nth(2, Sc0)) andalso (al_len(al_nth(0, Sc0)) > 1)) of
+        true ->
+            xa_air_opt_l_sc_sr_cascade(
+                al_nth(0, Sc0),
+                al_nth(1, Sc0),
+                Valtbl2,
+                al_nth(3, Sc0),
+                HasHnd,
+                HasHcase,
+                true,
+                6
+            );
+        false -> Sc0
+    end,
     ScBlks = al_nth(0, Sc),
     ScBlkidx = al_nth(1, Sc),
     ScChg = al_nth(2, Sc),
     ScRr = al_nth(3, Sc),
-    O2P = xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "loop-opt"),
-    Gv = xa_air_opt_gvn_jt_v(ScBlks, ScBlkidx, ScRr, nil, Valtbl2, HasHnd, HasHcase, O2P),
+    Valtbl3 = case (Sc =:= Sc0) of
+        true -> Valtbl2;
+        false ->
+            Vr3 = xa_air_opt_rebuild_vt_loop(ScBlks, 0, al_len(ScBlks), #{}, nil, 0),
+            case (Vr3 =:= nil orelse Vr3 =:= []) of
+                true -> Valtbl2;
+                false -> al_nth(0, Vr3)
+            end
+    end,
+    Gv = xa_air_opt_gvn_jt_v(ScBlks, ScBlkidx, ScRr, nil, Valtbl3, HasHnd, HasHcase, O2P),
     Tr1 = case al_truthy(al_nth(2, Gv)) of
         true -> xa_air_opt_l_jump_thread_core_opt(al_car(Gv), HasHcase);
         false -> [al_car(Gv)]
@@ -6046,9 +6069,9 @@ xa_air_opt_l_mod(Lmod) ->
         true -> xa_air_err("xa-air-opt-l-mod: expected air-mod record");
         false ->
             Fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(Lmod), xa_air_mod_data(Lmod)),
-            Fns1 = xa_air_ptw_post_fns(
+            Fns1 = xa_air_ptw_post_fns_data(
                 xa_air_ptw_mod_pass_safe(xa_air_opt_l_fns_pre_loop(Fns0, nil), xa_air_mod_data(Lmod)),
-                nil
+                xa_air_mod_data(Lmod)
             ),
             PrivP = xa_air_v_has_attr_p(xa_air_mod_attrs(Lmod), "privileged"),
             Fns = xa_air_l_fix_effects_opts(Fns1, PrivP),
@@ -6178,9 +6201,13 @@ end, "__hcase__", true);
         true -> Ext;
         false -> [Fit61M, Nalloc, Nfstore]
     end,
-    Sxf = case (Opstr =:= "l.storex") of
+    Sxf0 = case (Opstr =:= "l.storex") of
         true -> xa_air_opt_l_fold_storex_inst(Iargs, Ifacts, Isrc, Iattrs, Ci64M);
         false -> nil
+    end,
+    Sxf = case ((Sxf0 =:= nil orelse Sxf0 =:= []) andalso (Opstr =:= "l.storex")) of
+        true -> xa_word_l_fold_storex_add(Iargs, Ifacts, Isrc, Iattrs, DefM);
+        false -> Sxf0
     end,
     Ins1 = case (Sxf =:= nil orelse Sxf =:= []) of
         true -> Ins;

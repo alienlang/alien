@@ -177,7 +177,7 @@ def acr_raft_store__voters_rem(vs: list[int], id: int) -> list[int]:
     else:
         return cons(head(vs), acr_raft_store__voters_rem(tail(vs), id))
 
-# Parse a non-negative decimal node ID string, or -1 if malformed.
+# Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed.
 # local
 def acr_raft_store__parse_node_id_loop(s: str, i: int, n: int, acc: int) -> int:
     if (i >= n):
@@ -185,7 +185,11 @@ def acr_raft_store__parse_node_id_loop(s: str, i: int, n: int, acc: int) -> int:
     else:
         c = al_at(s, i)
         if ((c >= 48) and (c <= 57)):
-            return acr_raft_store__parse_node_id_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+            d = al_wrap((c - 48))
+            if ((acc > 115292150460684697) or (al_num_eq(acc, 115292150460684697) and (d > 5))):
+                return -1
+            else:
+                return acr_raft_store__parse_node_id_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
         else:
             return -1
 
@@ -650,13 +654,29 @@ def acr_raft_store__apply_wal_body(acc: AcrRaftStore__ReplayAcc, body: str) -> A
             if ((mr is None) or (not al_num_eq(al_at(mr, 3), n))):
                 return None
             else:
-                return acr_raft_store__make_replayacc(
-                    al_at(mr, 0),
-                    al_at(mr, 1),
-                    al_at(mr, 2),
-                    acr_raft_store__replayacc_log(acc),
-                    acr_raft_store__replayacc_last_idx(acc)
-                )
+                nt = al_at(mr, 0)
+                nv = al_at(mr, 1)
+                nvs = al_at(mr, 2)
+                ct = acr_raft_store__replayacc_term(acc)
+                cv = acr_raft_store__replayacc_voted_for(acc)
+                if (nt < ct):
+                    return acc
+                elif (nt > ct):
+                    return acr_raft_store__make_replayacc(
+                        nt,
+                        nv,
+                        nvs,
+                        acr_raft_store__replayacc_log(acc),
+                        acr_raft_store__replayacc_last_idx(acc)
+                    )
+                else:
+                    return acr_raft_store__make_replayacc(
+                        ct,
+                        (nv if (cv is None) else cv),
+                        nvs,
+                        acr_raft_store__replayacc_log(acc),
+                        acr_raft_store__replayacc_last_idx(acc)
+                    )
         elif al_num_eq(typ, 2):
             if (n < 5):
                 return None

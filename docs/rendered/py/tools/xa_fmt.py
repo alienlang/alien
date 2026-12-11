@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 17 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 18 fns, 0 structs | 9 effectful]
 # effects: sys-exec=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -73,8 +73,24 @@ def xaf_write_atomic(path: str, out: str) -> bool:
     else:
         raise RuntimeError(("alien-fmt write error for " + path + ": " + xaf_trim_right(nth(2, ex))))
 
+# Safely read a non-directory file under `xa-try`, returning `(values t text)` or `(values nil err-msg)`.
+# !caps: (!fs-ro !try)
+def xaf_read_source_safe(path: str):
+    st_r = xa_try((lambda : sys_stat(path)))
+    st = (al_at(st_r, 1) if (vecp(st_r) and al_eq(al_at(st_r, 0), sym("ok"))) else None)
+    if (st is None):
+        return (None, ("cannot read " + path + ": file not found"))
+    elif al_truthy(nth(3, st)):
+        return (None, ("cannot read " + path + ": is a directory"))
+    else:
+        rd = xa_try((lambda : read_file(path)))
+        if (vecp(rd) and al_eq(al_at(rd, 0), sym("ok"))):
+            return (True, al_at(rd, 1))
+        else:
+            return (None, ("cannot read " + path + ": " + str((al_at(rd, 1) if vecp(rd) else rd))))
+
 # Format, check, or atomically rewrite each CLI input file while enforcing comment preservation.
-# !caps: (!io !fs !exec)
+# !caps: (!io !fs !exec !try)
 def xaf_process_files(files: XafStrlist, in_place, check_only, flags: list[Any], changed_cnt: int) -> int:
     if (files is None):
         if (al_truthy(check_only) and (changed_cnt > 0)):
@@ -86,32 +102,36 @@ def xaf_process_files(files: XafStrlist, in_place, check_only, flags: list[Any],
         if (al_truthy(in_place) and al_truthy(xaf_not_regular_p(path))):
             raise RuntimeError(("alien-fmt: refusing to format symlink or non-regular file in place: " + path))
         else:
-            src = read_file(path)
-            ok, chg, out = xaf_format_source(src, flags)
-            if (ok is None):
-                raise RuntimeError(("alien-fmt parse error in " + path + ": " + chg))
-            elif ((not al_eq(src, out)) and (not al_truthy(xaf_check_comments_preserved(src, out)))):
-                raise RuntimeError(("alien-fmt internal error: comment drift in " + path))
-            elif al_truthy(check_only):
-                if al_truthy(chg):
-                    print(("[DIFF] " + path))
-                    return xaf_process_files(tail(files), in_place, check_only, flags, al_wrap((changed_cnt + 1)))
-                else:
-                    return xaf_process_files(tail(files), in_place, check_only, flags, changed_cnt)
-            elif al_truthy(in_place):
-                if al_truthy(chg):
-                    xaf_write_atomic(path, out)
-                    print(("[FMT] " + path + " (" + str(al_len(src)) + " -> " + str(al_len(out)) + " B)"))
-                    return xaf_process_files(tail(files), in_place, check_only, flags, al_wrap((changed_cnt + 1)))
-                else:
-                    return xaf_process_files(tail(files), in_place, check_only, flags, changed_cnt)
+            rok, src = xaf_read_source_safe(path)
+            if (rok is None):
+                print_err(("alien-fmt: " + src))
+                return 1
             else:
-                has_more = al_bool((not (tail(files) is None)))
-                if (al_truthy(has_more) and (al_len(out) > 0) and (not al_num_eq(al_at(out, -1), 10))):
-                    xaf_write_stdout((out + "\n"))
+                ok, chg, out = xaf_format_source(src, flags)
+                if (ok is None):
+                    raise RuntimeError(("alien-fmt parse error in " + path + ": " + chg))
+                elif ((not al_eq(src, out)) and (not al_truthy(xaf_check_comments_preserved(src, out)))):
+                    raise RuntimeError(("alien-fmt internal error: comment drift in " + path))
+                elif al_truthy(check_only):
+                    if al_truthy(chg):
+                        print(("[DIFF] " + path))
+                        return xaf_process_files(tail(files), in_place, check_only, flags, al_wrap((changed_cnt + 1)))
+                    else:
+                        return xaf_process_files(tail(files), in_place, check_only, flags, changed_cnt)
+                elif al_truthy(in_place):
+                    if al_truthy(chg):
+                        xaf_write_atomic(path, out)
+                        print(("[FMT] " + path + " (" + str(al_len(src)) + " -> " + str(al_len(out)) + " B)"))
+                        return xaf_process_files(tail(files), in_place, check_only, flags, al_wrap((changed_cnt + 1)))
+                    else:
+                        return xaf_process_files(tail(files), in_place, check_only, flags, changed_cnt)
                 else:
-                    xaf_write_stdout(out)
-                return xaf_process_files(tail(files), in_place, check_only, flags, changed_cnt)
+                    has_more = al_bool((not (tail(files) is None)))
+                    if (al_truthy(has_more) and (al_len(out) > 0) and (not al_num_eq(al_at(out, -1), 10))):
+                        xaf_write_stdout((out + "\n"))
+                    else:
+                        xaf_write_stdout(out)
+                    return xaf_process_files(tail(files), in_place, check_only, flags, changed_cnt)
 
 # Collect all remaining arguments after `--` as literal file paths.
 def xaf_parse_cli_files(args: XafStrlist, files: XafStrlist) -> XafStrlist:

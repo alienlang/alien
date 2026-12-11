@@ -4442,7 +4442,7 @@ pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
     } else {
         rr0
     };
-    let sc = if (sp2_nb <= 1) {
+    let sc0 = if (sp2_nb <= 1) {
         vec![
             head(tr0),
             blkidx2,
@@ -4452,12 +4452,38 @@ pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
     } else {
         xa_air_opt_l_simp_cfg_core(head(tr0), blocks0, blkidx2, valtbl2, rr1, (if al_truthy(&(has_hnd)) { has_hnd } else { has_hcase }), has_hcase)
     };
+    let o2_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "loop-opt");
+    let sc = if (al_truthy(&(o2_p)) && al_truthy(&(nth(2, sc0))) && ((nth(0, sc0)).len() > 1)) {
+        xa_air_opt_l_sc_sr_cascade(
+            nth(0, sc0),
+            nth(1, sc0),
+            valtbl2,
+            nth(3, sc0),
+            has_hnd,
+            has_hcase,
+            true,
+            6
+        )
+    } else {
+        sc0
+    };
     let sc_blks = nth(0, sc);
     let sc_blkidx = nth(1, sc);
     let sc_chg = nth(2, sc);
     let sc_rr = nth(3, sc);
-    let o2_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn_), "loop-opt");
-    let gv = xa_air_opt_gvn_jt_v(sc_blks, sc_blkidx, sc_rr, None, valtbl2, has_hnd, has_hcase, o2_p);
+    let valtbl3 = if al_eq(sc, sc0) {
+        valtbl2
+    } else {
+        {
+            let vr3 = xa_air_opt_rebuild_vt_loop(sc_blks, 0, sc_blks.len(), HashMap::new(), None, 0);
+            if vr3.is_none() {
+                valtbl2
+            } else {
+                nth(0, vr3)
+            }
+        }
+    };
+    let gv = xa_air_opt_gvn_jt_v(sc_blks, sc_blkidx, sc_rr, None, valtbl3, has_hnd, has_hcase, o2_p);
     let tr1 = if al_truthy(&(nth(2, gv))) {
         xa_air_opt_l_jump_thread_core_opt(head(gv), has_hcase)
     } else {
@@ -4534,9 +4560,9 @@ pub fn xa_air_opt_l_mod(lmod: Val) -> Val {
         xa_air_err("xa-air-opt-l-mod: expected air-mod record")
     } else {
         let fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(lmod), xa_air_mod_data(lmod));
-        let fns1 = xa_air_ptw_post_fns(
+        let fns1 = xa_air_ptw_post_fns_data(
             xa_air_ptw_mod_pass_safe(xa_air_opt_l_fns_pre_loop(fns0, None), xa_air_mod_data(lmod)),
-            None
+            xa_air_mod_data(lmod)
         );
         let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged");
         let fns = xa_air_l_fix_effects_opts(fns1, priv_p);
@@ -4634,10 +4660,15 @@ pub fn xa_air_opt_l_sr_void_inst(insts: Val, i: Val, n: Val, valtbl: Val, blocks
     } else {
         vec![fit61_m, nalloc, nfstore]
     };
-    let sxf = if (opstr == "l.storex") {
+    let sxf0 = if (opstr == "l.storex") {
         xa_air_opt_l_fold_storex_inst(iargs, ifacts, isrc, iattrs, ci64_m)
     } else {
         None
+    };
+    let sxf = if (sxf0.is_none() && (opstr == "l.storex")) {
+        xa_word_l_fold_storex_add(iargs, ifacts, isrc, iattrs, def_m)
+    } else {
+        sxf0
     };
     let ins1 = (if sxf.is_none() { ins } else { sxf });
     let schg1 = (if al_truthy(&(sub_chg)) { sub_chg } else { (!sxf.is_none()) });

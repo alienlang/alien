@@ -1193,7 +1193,7 @@ def xar_split_typed_param(item):
     if (pairp(item) and symbolp(head(item)) and pairp(tail(item))):
         if (tail(tail(item)) is None):
             return (head(item), True, head(tail(item)), None, None)
-        elif (tail(tail(tail(item))) is None):
+        elif (pairp(tail(tail(item))) and (tail(tail(tail(item))) is None)):
             return (head(item), True, head(tail(item)), True, head(tail(tail(item))))
         else:
             return (sym("_"), None, None, None, None)
@@ -1397,7 +1397,7 @@ def xar_strip_blk_cmts_list(xs, acc):
 
 # Render a list of Alien type expressions into target-language type strings in order.
 def xar_render_type_list_in(tys, lang, kw, env, stbl, acc):
-    if (tys is None):
+    if (not pairp(tys)):
         return reverse(acc)
     else:
         return xar_render_type_list_in(tail(tys), lang, kw, env, stbl, cons(xar_render_type_in(head(tys), lang, kw, env, stbl), acc))
@@ -1796,7 +1796,7 @@ def xar_struct_fields(form, stbl):
 
 # Strip optional type annotations from struct/variant field specs, returning bare field name symbols.
 def xar_field_names_loop(fields, acc):
-    if (fields is None):
+    if (not pairp(fields)):
         return reverse(acc)
     else:
         fnm, _has, _ty = xar_split_typed_item(head(fields))
@@ -1804,7 +1804,7 @@ def xar_field_names_loop(fields, acc):
 
 # Extract raw field type expressions (`nil` for untyped or type-parameterized fields) from struct/variant specs.
 def xar_field_tys_loop(fields, tpset, acc):
-    if (fields is None):
+    if (not pairp(fields)):
         return reverse(acc)
     else:
         _fnm, has_ty, ty = xar_split_typed_item(head(fields))
@@ -2127,7 +2127,7 @@ def xar_prescan_expr_loop(stk, sx, jt, sp, pm, io):
 # Check whether any field of a `data` variant sanitizes to a candidate JS/TS discriminant property
 # name.
 def xar_data_fields_have_name_p(fields, target, kw):
-    if (fields is None):
+    if (not pairp(fields)):
         return None
     else:
         fsym, _has, _ty = xar_split_typed_item(head(fields))
@@ -2139,7 +2139,7 @@ def xar_data_fields_have_name_p(fields, target, kw):
 
 # Check whether any variant of an ADT already uses a candidate discriminant property name.
 def xar_data_variants_have_field_p(variants, target, kw):
-    if (variants is None):
+    if (not pairp(variants)):
         return None
     else:
         v = head(variants)
@@ -2163,7 +2163,7 @@ def xar_data_pick_dtag(variants):
 # Mark which variant fields recursively reference the enclosing ADT so Rust rendering wraps them in
 # `Box<T>`.
 def xar_data_self_flags(fields, tlow, acc):
-    if (fields is None):
+    if (not pairp(fields)):
         return reverse(acc)
     else:
         _fsym, has_ty, ty = xar_split_typed_item(head(fields))
@@ -2502,7 +2502,7 @@ def xar_mod_add_struct_def_names(mdefs, slow, fnames):
 # Register ADT variant constructors, `-p` predicates, and `<variant>-<field>` accessors in an inline
 # module's definition set.
 def xar_mod_add_data_var_defs(mdefs, variants):
-    if (variants is None):
+    if (not pairp(variants)):
         return mdefs
     else:
         v = head(variants)
@@ -2566,7 +2566,7 @@ def xar_data_var_raws(vs, acc):
 # Register every variant of a `data` ADT in the symbol table with its fields, owning ADT, recursion
 # flags, and PascalCase base.
 def xar_prescan_data_variants(tlow, variants, stbl, cases, mod_pfx):
-    if (variants is None):
+    if (not pairp(variants)):
         return stbl
     else:
         v = head(variants)
@@ -2942,7 +2942,7 @@ def xar_trait_pascal(traw, stbl, kw) -> str:
 # First pre-scan pass registering inline modules, exports, defs, `struct`/`data` headers, type
 # parameters, and ADT variants.
 def xar_prescan_type_hdrs_loop(forms, stbl, cases, mod_pfx):
-    if (forms is None):
+    if (not pairp(forms)):
         return stbl
     else:
         f = head(forms)
@@ -3085,7 +3085,7 @@ def xar_mod_ctx_apply_import(ctx, f, stbl):
 # Second pre-scan pass resolving `struct` field lists (now that all type headers are known) and
 # registering struct accessors.
 def xar_prescan_type_fields_loop(forms, stbl, mod_ctx, mod_pfx):
-    if (forms is None):
+    if (not pairp(forms)):
         return stbl
     else:
         f = head(forms)
@@ -3141,7 +3141,7 @@ def xar_prescan_param_preds(ps, acc):
 # Third pre-scan pass counting functions, types, effectful definitions, and effectful primitives
 # across top-level and module bodies.
 def xar_prescan_top_loop_mod(forms, df, st, ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx):
-    if (forms is None):
+    if (not pairp(forms)):
         return [df, st, ef, sx, jt, sp, pm, stbl, io]
     else:
         f = head(forms)

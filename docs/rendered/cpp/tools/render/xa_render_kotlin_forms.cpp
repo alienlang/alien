@@ -1801,7 +1801,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 
 /// Render a sequence of Alien body forms into Kotlin statements in return, expression, or void mode.
 [[nodiscard]] std::string xar_kt_render_stmts(auto stmts, std::string mode, int64_t lvl, auto env, auto stbl, auto acc) {
-  if (al_is_null(stmts)) {
+  if (!al_is_pair(stmts)) {
     return al_bytes_concat(al_reverse(al_cons(xar_kt_emit_pass(mode, lvl), acc)));
   } else {
     const auto cur = al_head(stmts);

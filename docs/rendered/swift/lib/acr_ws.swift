@@ -13,6 +13,8 @@ enum AcrWs {
 
     // import acr_ws_wire as wire
 
+    // import http1_lex as h1x
+
     /// Configuration options for WebSocket servers, upgrades, and clients.
     /// max-frame-bytes caps both single frames and reassembled fragmented messages (default 4 MiB).
     struct WsOpts {
@@ -754,10 +756,10 @@ enum AcrWs {
         }
     }
 
-    /// Return t if Host header value is non-empty, trimmed, and free of whitespace, CR, LF, or control bytes.
+    /// Return t if Host header value is a non-empty, OWS-trimmed, valid RFC 9110 host[:port].
     private static func wsValidHostP(_ host: String) -> Bool {
         let trimmed = Wire.trimOws(host)
-        return (Int64(trimmed.count) > 0 && trimmed == host && Wire.wireAtomP(trimmed) != nil)
+        return (Int64(trimmed.count) > 0 && trimmed == host && H1x.validHostValueP(trimmed) != nil)
     }
 
     /// Bind path and hdrs from a parsed HTTP/1.1 Upgrade request head (hdrs is nil unless the request line and
@@ -943,7 +945,7 @@ enum AcrWs {
         return wsUpgradeImpl(fd, opts, nil)
     }
 
-    /// Validate HTTP/1.1 101 Switching Protocols response status line.
+    /// Validate HTTP/1.1 101 Switching Protocols response status line, rejecting CTL/DEL bytes in the reason phrase.
     private static func wsStatus101P(_ line: String) -> Bool {
         let sp1 = bytesFindByte(line, 0, 32)
         if sp1 <= 0 {
@@ -952,7 +954,9 @@ enum AcrWs {
             let ver = sub(line, 0, sp1)
             let sp2 = bytesFindByte(line, sp1 + 1, 32)
             let code = (sp2 >= 0 ? sub(line, sp1 + 1, sp2) : sub(line, sp1 + 1, Int64(line.count)))
-            return (ver == "HTTP/1.1" && code == "101")
+            return (ver == "HTTP/1.1" &&
+                code == "101" &&
+                (sp2 < 0 || H1x.allFieldBytesLoop(line, sp2 + 1, Int64(line.count)) != nil))
         }
     }
 

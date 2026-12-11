@@ -165,7 +165,7 @@ function acr_raft_store__votersRem(vs, id) {
   }
 }
 
-/** Parse a non-negative decimal node ID string, or -1 if malformed. */
+/** Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed. */
 // local
 /** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} acc @returns {bigint} */
 function acr_raft_store__parseNodeIdLoop(s, i, n, acc) {
@@ -174,7 +174,12 @@ function acr_raft_store__parseNodeIdLoop(s, i, n, acc) {
   } else {
     const c = al_at(s, i);
     if (((c >= 48n) && (c <= 57n))) {
-      return acr_raft_store__parseNodeIdLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))));
+      const d = al_wrap((c - 48n));
+      if (((acc > 115292150460684697n) || ((acc === 115292150460684697n) && (d > 5n)))) {
+        return -1n;
+      } else {
+        return acr_raft_store__parseNodeIdLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + d)));
+      }
     } else {
       return -1n;
     }
@@ -783,13 +788,30 @@ function acr_raft_store__applyWalBody(acc, body) {
       if (((mr === null) || (!(al_at(mr, 3n) === n)))) {
         return null;
       } else {
-        return acr_raft_store__makeReplayacc(
-          al_at(mr, 0n),
-          al_at(mr, 1n),
-          al_at(mr, 2n),
-          acr_raft_store__replayaccLog(acc),
-          acr_raft_store__replayaccLastIdx(acc)
-        );
+        const nt = al_at(mr, 0n);
+        const nv = al_at(mr, 1n);
+        const nvs = al_at(mr, 2n);
+        const ct = acr_raft_store__replayaccTerm(acc);
+        const cv = acr_raft_store__replayaccVotedFor(acc);
+        if ((nt < ct)) {
+          return acc;
+        } else if ((nt > ct)) {
+          return acr_raft_store__makeReplayacc(
+            nt,
+            nv,
+            nvs,
+            acr_raft_store__replayaccLog(acc),
+            acr_raft_store__replayaccLastIdx(acc)
+          );
+        } else {
+          return acr_raft_store__makeReplayacc(
+            ct,
+            ((cv === null) ? nv : cv),
+            nvs,
+            acr_raft_store__replayaccLog(acc),
+            acr_raft_store__replayaccLastIdx(acc)
+          );
+        }
       }
     } else if ((typ === 2n)) {
       if ((n < 5n)) {

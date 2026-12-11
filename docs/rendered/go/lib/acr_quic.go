@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 216 fns, 16 structs | 72 effectful]
+// [Alien pure view (go) | 217 fns, 16 structs | 72 effectful]
 // effects: spawn=6
 package acr_quic
 
@@ -1454,15 +1454,24 @@ type QConn struct {
 	Path qcc.Qpath
 	Cids qcc.Qcids
 	Rd *AlPid[QMsg]
-	Ku qtx.Qkeyup
+	Ku qtx.Qslotku
 	KuPrevExp int64
-	KuNextRx QKeys
 	Gso qtx.Qgso
 	AppGoaway int64
 }
 
-func makeQconn(client bool, fd int64, ip string, port int64, dcid string, scid string, odcid string, cfg QuicConfig, state int64, sp0 QSpace, sp1 QSpace, sp2 QSpace, streams map[int64]Qstream, sendq []int64, newStreams []int64, flow Qflow, cc Qcong, cnt Qcnt, hs Qhs, reads []QPend, accepts []QPend, readys []QPend, endpoint *AlPid[QMsg], early []string, lastRx int64, errCode int64, errReason string, peerCode int64, localCode int64, closeReq *QPend, closeCode int64, closeReason string, closeDgram string, closeResends int64, closeDue bool, linger int64, discard int64, announced bool, born int64, rxBytes int64, txBytes int64, validated bool, pathResps int64, path qcc.Qpath, cids qcc.Qcids, rd *AlPid[QMsg], ku qtx.Qkeyup, kuPrevExp int64, kuNextRx QKeys, gso qtx.Qgso, appGoaway int64) QConn {
-	return QConn{Client: client, Fd: fd, Ip: ip, Port: port, Dcid: dcid, Scid: scid, Odcid: odcid, Cfg: cfg, State: state, Sp0: sp0, Sp1: sp1, Sp2: sp2, Streams: streams, Sendq: sendq, NewStreams: newStreams, Flow: flow, Cc: cc, Cnt: cnt, Hs: hs, Reads: reads, Accepts: accepts, Readys: readys, Endpoint: endpoint, Early: early, LastRx: lastRx, ErrCode: errCode, ErrReason: errReason, PeerCode: peerCode, LocalCode: localCode, CloseReq: closeReq, CloseCode: closeCode, CloseReason: closeReason, CloseDgram: closeDgram, CloseResends: closeResends, CloseDue: closeDue, Linger: linger, Discard: discard, Announced: announced, Born: born, RxBytes: rxBytes, TxBytes: txBytes, Validated: validated, PathResps: pathResps, Path: path, Cids: cids, Rd: rd, Ku: ku, KuPrevExp: kuPrevExp, KuNextRx: kuNextRx, Gso: gso, AppGoaway: appGoaway}
+func makeQconn(client bool, fd int64, ip string, port int64, dcid string, scid string, odcid string, cfg QuicConfig, state int64, sp0 QSpace, sp1 QSpace, sp2 QSpace, streams map[int64]Qstream, sendq []int64, newStreams []int64, flow Qflow, cc Qcong, cnt Qcnt, hs Qhs, reads []QPend, accepts []QPend, readys []QPend, endpoint *AlPid[QMsg], early []string, lastRx int64, errCode int64, errReason string, peerCode int64, localCode int64, closeReq *QPend, closeCode int64, closeReason string, closeDgram string, closeResends int64, closeDue bool, linger int64, discard int64, announced bool, born int64, rxBytes int64, txBytes int64, validated bool, pathResps int64, path qcc.Qpath, cids qcc.Qcids, rd *AlPid[QMsg], ku qtx.Qslotku, kuPrevExp int64, gso qtx.Qgso, appGoaway int64) QConn {
+	return QConn{Client: client, Fd: fd, Ip: ip, Port: port, Dcid: dcid, Scid: scid, Odcid: odcid, Cfg: cfg, State: state, Sp0: sp0, Sp1: sp1, Sp2: sp2, Streams: streams, Sendq: sendq, NewStreams: newStreams, Flow: flow, Cc: cc, Cnt: cnt, Hs: hs, Reads: reads, Accepts: accepts, Readys: readys, Endpoint: endpoint, Early: early, LastRx: lastRx, ErrCode: errCode, ErrReason: errReason, PeerCode: peerCode, LocalCode: localCode, CloseReq: closeReq, CloseCode: closeCode, CloseReason: closeReason, CloseDgram: closeDgram, CloseResends: closeResends, CloseDue: closeDue, Linger: linger, Discard: discard, Announced: announced, Born: born, RxBytes: rxBytes, TxBytes: txBytes, Validated: validated, PathResps: pathResps, Path: path, Cids: cids, Rd: rd, Ku: ku, KuPrevExp: kuPrevExp, Gso: gso, AppGoaway: appGoaway}
+}
+
+// True when space i has active send keys (1-RTT reads live SecretSlots from qconn-ku).
+// local
+func spaceTxOk(c QConn, i int64) bool {
+	if (i == 2) {
+		return qtx.skuLiveP(qconnKu(c))
+	} else {
+		return keysOk(qspaceTx(cspace(c, i)))
+	}
 }
 
 // Fresh packet number space with the given keys.
@@ -1563,9 +1572,8 @@ func newConn(client bool, fd int64, ip string, port int64, dcid string, scid str
 		qcc.emptyPath(seedBytes(seed, "path-secret")),
 		qcc.cidsInit(scid),
 		rd,
-		qtx.kuEmpty(),
+		qtx.skuEmpty(),
 		-1,
-		noKeys(),
 		qtx.makeQgso(true, nil, 0, 0),
 		-1,
 	)
@@ -1811,19 +1819,8 @@ func hsMsg(c QConn, i int64, mt int64, body string, raw string) QConn {
 		c4 := func() any { if (alLen(qtx.hsstepresC1(r)) > 0) { return queueCrypto(c3, 1, qtx.hsstepresC1(r)) }; return c3 }()
 		c5 := func() any {
 			if (alLen(qtx.hsstepresApTx(r)) > 0) {
-				nxt := qtx.kuPrecomputeNextRx(cipher, qtx.hsstepresApRx(r))
-				return qconnWithKuNextRx(
-					qconnWithKu(
-						installKeys(
-							c4,
-							2,
-							quicDeriveKeysFor(cipher, qtx.hsstepresApTx(r)),
-							quicDeriveKeysFor(cipher, qtx.hsstepresApRx(r)),
-						),
-						qtx.kuInit(cipher, qtx.hsstepresApTx(r), qtx.hsstepresApRx(r)),
-					),
-					makeQkeys(alHead(alTail(nxt)), alTail(alTail(nxt)), alHead(nxt)),
-				)
+				_old := qtx.skuWipeBang(qconnKu(c4))
+				return qconnWithKu(c4, qtx.skuInit(cipher, qtx.hsstepresApTx(r), qtx.hsstepresApRx(r)))
 			} else {
 				return c4
 			}
@@ -2577,102 +2574,84 @@ func acceptPacket(c QConn, i int64, h QHdr, up QPacket, now int64) QConn {
 	}
 }
 
-// Rotate local 1-RTT write keys to the next key phase, preserving the header protection key.
+// Rotate local 1-RTT write SecretSlots to the next key phase, preserving the header protection key.
 // local
 func rotateTxKeys(c QConn) QConn {
-	sp := qconnSp2(c)
-	tx := qspaceTx(sp)
-	r := qtx.kuRotateTx(qconnKu(c), qhsCipher(qconnHs(c)), qspaceNextPn(sp))
-	ntx := makeQkeys(alHead(alTail(r)), alTail(alTail(r)), qkeysHp(tx))
-	return qconnWithKu(cset(c, 2, qspaceWithTx(sp, ntx)), alHead(r))
+	return qconnWithKu(c, qtx.skuRotateTxBang(qconnKu(c), qspaceNextPn(qconnSp2(c))))
 }
 
-// Clear expired previous-phase 1-RTT receive keys once the 3-PTO window elapses (RFC 9001 Section 6.5).
+// Clear and wipe expired previous-phase 1-RTT receive SecretSlot once the 3-PTO window elapses (RFC 9001 Section 6.5).
 // local
 func expirePrevKu(c QConn, now int64) QConn {
 	exp := qconnKuPrevExp(c)
 	if ((exp >= 0) && (now >= exp)) {
-		return qconnWithKuPrevExp(qconnWithKu(c, qtx.kuClearPrev(qconnKu(c))), -1)
+		return qconnWithKuPrevExp(qconnWithKu(c, qtx.skuClearPrevBang(qconnKu(c))), -1)
 	} else {
 		return c
 	}
 }
 
-// Commit a verified 1-RTT Key Update result (status 1 or 2) after state, reserved-bit and dup-PN checks.
+// Commit a verified 1-RTT SecretSlot Key Update result (status 1 or 2) after state, reserved-bit and dup-PN checks.
 // local
-func commit1rttKu(c QConn, sp QSpace, rx QKeys, res qtx.Kuopenres, st int64, ku2 qtx.Qkeyup, now int64) QConn {
+func commit1rttKu(c QConn, res qtx.Skuopenres, st int64, ku2 qtx.Qslotku, now int64) QConn {
 	if (st == 1) {
-		if (qtx.qkeyupFirstRxPn(ku2) == qtx.qkeyupFirstRxPn(qconnKu(c))) {
+		if (qtx.qslotkuFirstRxPn(ku2) == qtx.qslotkuFirstRxPn(qconnKu(c))) {
 			return c
 		} else {
 			return qconnWithKu(c, ku2)
 		}
 	} else {
-		nrx := makeQkeys(qtx.kuopenresRxKey(res), qtx.kuopenresRxIv(res), qkeysHp(rx))
 		exp := alWrap((now + alWrap((3 * qtx.ptoDeadlineVal(0, true, qconnCc(c), 2)))))
-		nxt := qtx.kuPrecomputeNextRx(qhsCipher(qconnHs(c)), qtx.qkeyupRxSec(ku2))
-		c1 := qconnWithKuNextRx(
-			qconnWithKuPrevExp(qconnWithKu(cset(c, 2, qspaceWithRx(sp, nrx)), ku2), exp),
-			makeQkeys(alHead(alTail(nxt)), alTail(alTail(nxt)), alHead(nxt)),
+		return qconnWithKuPrevExp(
+			qconnWithKu(
+				c,
+				qtx.skuCommitRxBang(
+					ku2,
+					qtx.skuopenresPn(res),
+					qtx.skuopenresRotateTx(res),
+					qspaceNextPn(qconnSp2(c)),
+				),
+			),
+			exp,
 		)
-		if alTruthy(qtx.kuopenresRotateTx(res)) {
-			return rotateTxKeys(c1)
-		} else {
-			return c1
-		}
 	}
 }
 
 // Count a 1-RTT authentication failure; reaching the integrity limit is AEAD_LIMIT_REACHED (RFC 9001 Section 6.6).
 // local
-func openFailed(c QConn, ku2 qtx.Qkeyup) QConn {
+func openFailed(c QConn, ku2 qtx.Qslotku) QConn {
 	c1 := qconnWithKu(c, ku2)
-	if (qtx.qkeyupRxFails(ku2) >= qtx.qkeyupIntegLimit(ku2)) {
+	if (qtx.qslotkuRxFails(ku2) >= qtx.qslotkuIntegLimit(ku2)) {
 		return fail(c1, 15, "AEAD_LIMIT_REACHED")
 	} else {
 		return c1
 	}
 }
 
-// Unprotect a 1-RTT packet with RFC 9001 Section 6 Key Update, Section 6.4/6.5 bounded prev-phase keys,
+// Unprotect a 1-RTT packet with SecretSlot RFC 9001 Section 6 Key Update, Section 6.4/6.5 bounded prev-phase keys,
 // and Section 6.6 AEAD integrity limit enforcement (AEAD_LIMIT_REACHED = 0x0f).
 // local
 func on1rttPacket(c0 QConn, pkt string, h QHdr, now int64) QConn {
 	c := expirePrevKu(c0, now)
 	sp := qconnSp2(c)
-	rx := qspaceRx(sp)
-	nrxC := qconnKuNextRx(c)
-	res := qtx.kuUnprotect1rttCached(
-		qconnKu(c),
-		qhsCipher(qconnHs(c)),
-		pkt,
-		qhdrPnoff(h),
-		qhdrEnd(h),
-		qkeysKey(rx),
-		qkeysIv(rx),
-		qkeysHp(rx),
-		qspaceLargestRx(sp),
-		qkeysHp(nrxC),
-		qkeysKey(nrxC),
-		qkeysIv(nrxC),
-	)
-	st := qtx.kuopenresStatus(res)
-	ku2 := qtx.kuopenresKu(res)
+	res := qtx.skuUnprotect1rtt(qconnKu(c), pkt, qhdrPnoff(h), qhdrEnd(h), qspaceLargestRx(sp))
+	st := qtx.skuopenresStatus(res)
+	ku2 := qtx.skuopenresKu(res)
 	if (st == 0) {
 		return openFailed(c, ku2)
 	} else if ((st == 2) && (!(qconnState(c) == 1))) {
 		return fail(c, 14, "KEY_UPDATE_ERROR")
-	} else if ((st == 2) && alTruthy(reservedSet(nil, qtx.kuopenresB0(res)))) {
+	} else if ((st == 2) && alTruthy(reservedSet(nil, qtx.skuopenresB0(res)))) {
 		return fail(c, 10, "reserved header bits set")
 	} else if ((st == 2) &&
-		alTruthy(quicPnWindowDup(qspaceRxRanges(sp), qspaceRxFloor(sp), qtx.kuopenresPn(res)))) {
+		alTruthy(quicPnWindowDup(qspaceRxRanges(sp), qspaceRxFloor(sp), qtx.skuopenresPn(res)))) {
 		return c
 	} else {
 		return acceptPacket(
-			commit1rttKu(c, sp, rx, res, st, ku2, now),
+			commit1rttKu(c, res, st, ku2, now),
 			2,
 			h,
-			makeQpacket(qtx.kuopenresPn(res), qtx.kuopenresPayload(res), qtx.kuopenresB0(res)),
+			makeQpacket(qtx.skuopenresPn(res), qtx.skuopenresPayload(res), qtx.skuopenresB0(res)),
 			now,
 		)
 	}
@@ -2724,7 +2703,7 @@ func onPacket(c QConn, pkt string, h QHdr, now int64) QConn {
 			} else {
 				return c
 			}
-		} else if ((i == 2) && alTruthy(keysOk(qspaceRx(sp)))) {
+		} else if ((i == 2) && alTruthy(qtx.skuLiveP(qconnKu(c)))) {
 			return on1rttPacket(c, pkt, h, now)
 		} else if alTruthy(keysOk(qspaceRx(sp))) {
 			up := unprotectAny(qhsCipher(qconnHs(c)), pkt, h, qspaceRx(sp), qspaceLargestRx(sp))
@@ -2820,42 +2799,27 @@ func onMigDgram(c QConn, d string, ip string, port int64, now int64) QConn {
 		if ((h == nil) ||
 			alTruthy(qhdrLong(h)) ||
 			(!(alTruthy(qcc.cidsHasLocal(qconnCids(c), qhdrDcid(h))))) ||
-			(!alTruthy(keysOk(qspaceRx(qconnSp2(c)))))) {
+			(!alTruthy(qtx.skuLiveP(qconnKu(c))))) {
 			return c
 		} else {
 			cEx := expirePrevKu(c, now)
 			sp2 := qconnSp2(cEx)
-			rx := qspaceRx(sp2)
-			nrxC := qconnKuNextRx(cEx)
-			res := qtx.kuUnprotect1rttCached(
-				qconnKu(cEx),
-				qhsCipher(qconnHs(cEx)),
-				d,
-				qhdrPnoff(h),
-				qhdrEnd(h),
-				qkeysKey(rx),
-				qkeysIv(rx),
-				qkeysHp(rx),
-				qspaceLargestRx(sp2),
-				qkeysHp(nrxC),
-				qkeysKey(nrxC),
-				qkeysIv(nrxC),
-			)
-			st := qtx.kuopenresStatus(res)
-			ku2 := qtx.kuopenresKu(res)
+			res := qtx.skuUnprotect1rtt(qconnKu(cEx), d, qhdrPnoff(h), qhdrEnd(h), qspaceLargestRx(sp2))
+			st := qtx.skuopenresStatus(res)
+			ku2 := qtx.skuopenresKu(res)
 			if (st == 0) {
 				return openFailed(cEx, ku2)
-			} else if alTruthy(reservedSet(nil, qtx.kuopenresB0(res))) {
+			} else if alTruthy(reservedSet(nil, qtx.skuopenresB0(res))) {
 				return fail(cEx, 10, "reserved header bits set")
-			} else if alTruthy(quicPnWindowDup(qspaceRxRanges(sp2), qspaceRxFloor(sp2), qtx.kuopenresPn(res))) {
+			} else if alTruthy(quicPnWindowDup(qspaceRxRanges(sp2), qspaceRxFloor(sp2), qtx.skuopenresPn(res))) {
 				return cEx
 			} else {
-				up := makeQpacket(qtx.kuopenresPn(res), qtx.kuopenresPayload(res), qtx.kuopenresB0(res))
+				up := makeQpacket(qtx.skuopenresPn(res), qtx.skuopenresPayload(res), qtx.skuopenresB0(res))
 				fs := quicDecodeFrames(qpacketPayload(up))
 				if (fs == nil) {
 					return fail(cEx, 7, "frame encoding error")
 				} else {
-					c0 := commit1rttKu(cEx, sp2, rx, res, st, ku2, now)
+					c0 := commit1rttKu(cEx, res, st, ku2, now)
 					sp2b := qconnSp2(c0)
 					p0 := qconnPath(c0)
 					if (alEqual(ip, qcc.qpathIp(p0)) &&
@@ -2875,28 +2839,23 @@ func onMigDgram(c QConn, d string, ip string, port int64, now int64) QConn {
 						rchal := firstPathChal(fs)
 						pfs := func() any { if (alLen(rchal) > 0) { return []any{FPathResponse{Data: rchal}, FPathChallenge{Data: qcc.qpathChallenge(p1)}} }; return []any{FPathChallenge{Data: qcc.qpathChallenge(p1)}} }()
 						kuM := qconnKu(c0)
-						canSeal := (qtx.qkeyupTxPkts(kuM) < alWrap((qtx.qkeyupConfLimit(kuM) - 1)))
+						canSeal := (qtx.qslotkuTxPkts(kuM) < alWrap((qtx.qslotkuConfLimit(kuM) - 1)))
 						pn := qspaceNextPn(sp2b)
-						tx := qspaceTx(sp2b)
 						pr := func() any {
 							if alTruthy(canSeal) {
-								return qtx.migFinishProbe(
+								return qtx.skuMigFinishProbe(
 									p1,
-									qhsCipher(qconnHs(c0)),
-									qtx.qkeyupTxPhase(kuM),
+									kuM,
 									qconnDcid(c0),
 									pn,
 									qspaceLargestAcked(sp2b),
 									quicEncodeFrames(pfs),
-									qkeysKey(tx),
-									qkeysIv(tx),
-									qkeysHp(tx),
 								)
 							} else {
 								return alCons(p1, nil)
 							}
 						}()
-						c1 := func() any { if alTruthy(alTail(pr)) { return qconnWithKu(cset(c0, 2, qspaceWithNextPn(sp2b, alWrap((pn + 1)))), qtx.kuIncTxPkts(kuM)) }; return c0 }()
+						c1 := func() any { if alTruthy(alTail(pr)) { return qconnWithKu(cset(c0, 2, qspaceWithNextPn(sp2b, alWrap((pn + 1)))), qtx.skuIncTxPkts(kuM)) }; return c0 }()
 						return acceptPacket(qconnWithPath(c1, alHead(pr)), 2, h, up, now)
 					}
 				}
@@ -3098,8 +3057,11 @@ func debugPtos(c QConn, k int64) QConn {
 
 // Test hook: feed an ACK into an established connection with n/step packets in flight, then run PTOs.
 func quicDebugAcks(cfg QuicConfig, n int64, step int64, fs []QFrame, now int64, ptos int64) []int64 {
-	k := quicDeriveKeys(sha256("acr_quic debug acks"))
-	c0 := installKeys(qconnWithState(debugConn(nil, "", 0, cfg, sha256("acr_quic debug")), 1), 2, k, k)
+	sec := sha256("acr_quic debug acks")
+	c0 := qconnWithKu(
+		qconnWithState(debugConn(nil, "", 0, cfg, sha256("acr_quic debug")), 1),
+		qtx.skuInit(qc.cipherChacha20Poly1305(), sec, sec),
+	)
 	sp := cspace(c0, 2)
 	sent := debugSent(0, n, imax(step, 1), sntip())
 	c1 := qconnWithCc(
@@ -3109,6 +3071,7 @@ func quicDebugAcks(cfg QuicConfig, n int64, step int64, fs []QFrame, now int64, 
 	c := debugPtos(framesLoop(c1, 2, fs, now), ptos)
 	sp2 := cspace(c, 2)
 	left := snAll(qspaceSent(sp2), nil)
+	_w := qtx.skuWipeBang(qconnKu(c))
 	return []any{
 		qconnErrCode(c),
 		alLen(left),
@@ -3141,14 +3104,18 @@ func debugMigLoop(c QConn, ds []struct{ Head string; Tail struct{ Head string; T
 
 // Test hook: run 1-RTT migration on a seeded path; return (ip port cwnd srtt challenge probe-len).
 func quicDebugMig(cfg QuicConfig, seed string, ds []struct{ Head string; Tail struct{ Head string; Tail int64 } }) []string {
-	k := quicDeriveKeys(sha256("acr_quic debug mig"))
+	sec := sha256("acr_quic debug mig")
 	cc0 := qcongWithSrtt(qcongWithCwnd(qcc.cubicNewCong(), 60000), 20000000)
 	c00 := debugConn(nil, "10.0.0.1", 4433, cfg, seed)
 	c0 := qconnWithHs(
-		qconnWithCc(installKeys(qconnWithState(c00, 1), 2, k, k), cc0),
+		qconnWithCc(
+			qconnWithKu(qconnWithState(c00, 1), qtx.skuInit(qc.cipherChacha20Poly1305(), sec, sec)),
+			cc0,
+		),
 		qhsWithCipher(qconnHs(c00), qc.cipherChacha20Poly1305()),
 	)
 	c := debugMigLoop(c0, ds, 1000)
+	_w := qtx.skuWipeBang(qconnKu(c))
 	return []any{
 		qconnIp(c),
 		alStr(qconnPort(c)),
@@ -3161,28 +3128,20 @@ func quicDebugMig(cfg QuicConfig, seed string, ds []struct{ Head string; Tail st
 
 // Test hook: exercise 1-RTT Key Update, migration AEAD limits, build-packet short-circuit, and MTU cap.
 func quicDebugKu(cfg QuicConfig, cipher int64, txSec string, rxSec string, st0 int64, integLim int64, confLim int64, mode int64, ds []struct{ Head string; Tail struct{ Head string; Tail int64 } }) []int64 {
-	tk := quicDeriveKeysFor(cipher, txSec)
-	rk := quicDeriveKeysFor(cipher, rxSec)
-	ku0 := qtx.qkeyupWithConfLimit(
-		qtx.qkeyupWithIntegLimit(qtx.kuInit(cipher, txSec, rxSec), integLim),
+	ku0 := qtx.qslotkuWithConfLimit(
+		qtx.qslotkuWithIntegLimit(qtx.skuInit(cipher, txSec, rxSec), integLim),
 		confLim,
 	)
 	c00 := debugConn((st0 == 0), "10.0.0.1", 4433, cfg, sha256("debug-ku"))
 	c0 := qconnWithFlow(
-		qconnWithKu(
-			qconnWithHs(
-				installKeys(qconnWithState(c00, st0), 2, tk, rk),
-				qhsWithCipher(qconnHs(c00), cipher),
-			),
-			ku0,
-		),
+		qconnWithKu(qconnWithHs(qconnWithState(c00, st0), qhsWithCipher(qconnHs(c00), cipher)), ku0),
 		qflowWithPeerMaxUdp(qflowWithPeerMaxData(qconnFlow(c00), 65536), 65527),
 	)
 	res := func() any {
 		if (mode == 0) {
 			return alCons(debugMigLoop(c0, ds, 1000), "")
 		} else if (mode == 1) {
-			return buildPacket(qconnWithKu(c0, qtx.qkeyupWithTxPkts(ku0, confLim)), 2, []any{FPing{}}, 1000)
+			return buildPacket(qconnWithKu(c0, qtx.qslotkuWithTxPkts(ku0, confLim)), 2, []any{FPing{}}, 1000)
 		} else {
 			c1 := qconnWithSendq(
 				putStream(c0, qtx.streamAppendTx(newStream(1, 65536, 65536), zeros(2000), nil)),
@@ -3193,16 +3152,18 @@ func quicDebugKu(cfg QuicConfig, cipher int64, txSec string, rxSec string, st0 i
 		}
 	}()
 	ku := qconnKu(alHead(res))
-	return []any{
+	out := []any{
 		qconnErrCode(alHead(res)),
-		qtx.qkeyupRxPhase(ku),
-		qtx.qkeyupTxPhase(ku),
-		qtx.qkeyupUpdates(ku),
-		qtx.qkeyupRxFails(ku),
-		qtx.qkeyupTxPkts(ku),
+		qtx.qslotkuRxPhase(ku),
+		qtx.qslotkuTxPhase(ku),
+		qtx.qslotkuUpdates(ku),
+		qtx.qslotkuRxFails(ku),
+		qtx.qslotkuTxPkts(ku),
 		qspaceNextPn(qconnSp2(alHead(res))),
 		alLen(alTail(res)),
 	}
+	_w := qtx.skuWipeBang(ku)
+	return out
 }
 
 // ACK frame for the received ranges of a space.
@@ -3308,7 +3269,7 @@ func hasPathFrame(fs []QFrame) bool {
 // local
 func buildPacket(c0 QConn, i int64, fs []QFrame, now int64) struct{ Head QConn; Tail string } {
 	ku0 := qconnKu(c0)
-	c := func() any { if ((i == 2) && (qtx.qkeyupTxPkts(ku0) >= alWrap((qtx.qkeyupConfLimit(ku0) - 1)))) { return func() any { if alTruthy(qtx.kuCanInitiate(ku0, qspaceLargestAcked(qconnSp2(c0)))) { return rotateTxKeys(c0) }; return fail(c0, 15, "AEAD_LIMIT_REACHED") }() }; return c0 }()
+	c := func() any { if ((i == 2) && (qtx.qslotkuTxPkts(ku0) >= alWrap((qtx.qslotkuConfLimit(ku0) - 1)))) { return func() any { if alTruthy(qtx.skuCanInitiate(ku0, qspaceLargestAcked(qconnSp2(c0)))) { return rotateTxKeys(c0) }; return fail(c0, 15, "AEAD_LIMIT_REACHED") }() }; return c0 }()
 	if alTruthy(connDone(c)) {
 		return struct{ Head QConn; Tail string }{Head: c, Tail: ""}
 	} else {
@@ -3316,20 +3277,34 @@ func buildPacket(c0 QConn, i int64, fs []QFrame, now int64) struct{ Head QConn; 
 		pn := qspaceNextPn(sp)
 		elic := framesEliciting(fs)
 		tx := qspaceTx(sp)
-		pkt := qtx.protectSpacePkt(
-			i,
-			qhsCipher(qconnHs(c)),
-			qtx.qkeyupTxPhase(qconnKu(c)),
-			qconnDcid(c),
-			qconnScid(c),
-			pn,
-			qspaceLargestAcked(sp),
-			quicEncodeFrames(fs),
-			qkeysKey(tx),
-			qkeysIv(tx),
-			qkeysHp(tx),
-			alAnd(hasPathFrame(fs), func() any { return ampOk(c, 1200) }),
-		)
+		rawFs := quicEncodeFrames(fs)
+		pkt := func() any {
+			if (i == 2) {
+				return qtx.skuProtect1rtt(
+					qconnKu(c),
+					qconnDcid(c),
+					pn,
+					qspaceLargestAcked(sp),
+					rawFs,
+					alAnd(hasPathFrame(fs), func() any { return ampOk(c, 1200) }),
+				)
+			} else {
+				return qtx.protectSpacePkt(
+					i,
+					qhsCipher(qconnHs(c)),
+					0,
+					qconnDcid(c),
+					qconnScid(c),
+					pn,
+					qspaceLargestAcked(sp),
+					rawFs,
+					qkeysKey(tx),
+					qkeysIv(tx),
+					qkeysHp(tx),
+					nil,
+				)
+			}
+		}()
 		cnt := qconnCnt(c)
 		app := alAnd((i == 2), func() any { return elic })
 		every := quicconfigDropEvery(qconnCfg(c))
@@ -3361,7 +3336,7 @@ func buildPacket(c0 QConn, i int64, fs []QFrame, now int64) struct{ Head QConn; 
 			),
 			alWrap((qcntDropped(cnt) + func() any { if alTruthy(drop) { return 1 }; return 0 }())),
 		)
-		c1 := func() any { if (i == 2) { return qconnWithKu(c, qtx.kuIncTxPkts(qconnKu(c))) }; return c }()
+		c1 := func() any { if (i == 2) { return qconnWithKu(c, qtx.skuIncTxPkts(qconnKu(c))) }; return c }()
 		c2 := func() any { if (alTruthy(qconnClient(c1)) && (i == 1) && alTruthy(keysOk(qspaceTx(qconnSp0(c1))))) { return qconnWithDiscard(c1, (qconnDiscard(c1) | 1)) }; return c1 }()
 		return struct{ Head QConn; Tail string }{Head: addTx(qconnWithCnt(qconnWithCc(cset(c2, i, sp2), cc2), cnt2), alLen(pkt)), Tail: func() any { if alTruthy(drop) { return "" }; return pkt }()}
 	}
@@ -3390,7 +3365,7 @@ func flushGso(c QConn, acc []string) QConn {
 func flushBatch(c QConn, i int64, now int64, n int64, lim int64, acc []string) QConn {
 	if ((n >= lim) ||
 		alTruthy(connDone(c)) ||
-		(!(alTruthy(keysOk(qspaceTx(cspace(c, i)))))) ||
+		(!(alTruthy(spaceTxOk(c, i)))) ||
 		(!(alTruthy(ampOk(c, maxPkt()))))) {
 		return flushGso(c, acc)
 	} else {
@@ -3416,7 +3391,7 @@ func flushBatch(c QConn, i int64, now int64, n int64, lim int64, acc []string) Q
 // local
 // !caps: !io
 func flushSpace(c QConn, i int64, now int64, n int64) QConn {
-	if (!(alTruthy(keysOk(qspaceTx(cspace(c, i)))))) {
+	if (!(alTruthy(spaceTxOk(c, i)))) {
 		return c
 	} else {
 		return flushBatch(
@@ -3486,7 +3461,7 @@ func closeSpace(c QConn) int64 {
 	return qtx.closeSpaceIdx(
 		keysOk(qspaceTx(qconnSp0(c))),
 		keysOk(qspaceTx(qconnSp1(c))),
-		keysOk(qspaceTx(qconnSp2(c))),
+		qtx.skuLiveP(qconnKu(c)),
 		qconnState(c),
 	)
 }
@@ -3500,30 +3475,41 @@ func localClose(c QConn, app bool, code int64, reason string, now int64) QConn {
 	sp := func() any { if (i < 0) { return cspace(c, 0) }; return cspace(c, i) }()
 	tx := qspaceTx(sp)
 	ku := qconnKu(c)
-	inBudget := ((!(i == 2)) || (qtx.qkeyupTxPkts(ku) < qtx.qkeyupConfLimit(ku)))
+	inBudget := ((!(i == 2)) || (qtx.qslotkuTxPkts(ku) < qtx.qslotkuConfLimit(ku)))
 	pkt := func() any {
 		if alTruthy(inBudget) {
-			return qtx.protectSpacePkt(
-				i,
-				qhsCipher(qconnHs(c)),
-				qtx.qkeyupTxPhase(ku),
-				qconnDcid(c),
-				qconnScid(c),
-				qspaceNextPn(sp),
-				qspaceLargestAcked(sp),
-				quicEncodeFrame(f),
-				qkeysKey(tx),
-				qkeysIv(tx),
-				qkeysHp(tx),
-				nil,
-			)
+			if (i == 2) {
+				return qtx.skuProtect1rtt(
+					ku,
+					qconnDcid(c),
+					qspaceNextPn(sp),
+					qspaceLargestAcked(sp),
+					quicEncodeFrame(f),
+					nil,
+				)
+			} else {
+				return qtx.protectSpacePkt(
+					i,
+					qhsCipher(qconnHs(c)),
+					0,
+					qconnDcid(c),
+					qconnScid(c),
+					qspaceNextPn(sp),
+					qspaceLargestAcked(sp),
+					quicEncodeFrame(f),
+					qkeysKey(tx),
+					qkeysIv(tx),
+					qkeysHp(tx),
+					nil,
+				)
+			}
 		} else {
 			return ""
 		}
 	}()
 	sendable := alAnd((alLen(pkt) > 0), func() any { return ampOk(c, alLen(pkt)) })
 	_s := func() any { if alTruthy(sendable) { return acr_net.acrUdpSendToOpt(qconnFd(c), qconnIp(c), qconnPort(c), pkt, 0) }; return nil }()
-	c1 := func() any { if ((i == 2) && (alLen(pkt) > 0)) { return qconnWithKu(c, qtx.kuIncTxPkts(ku)) }; return c }()
+	c1 := func() any { if ((i == 2) && (alLen(pkt) > 0)) { return qconnWithKu(c, qtx.skuIncTxPkts(ku)) }; return c }()
 	return addTx(
 		qconnWithLocalCode(qconnWithCloseDgram(qconnWithState(c1, 2), pkt), code),
 		func() any { if alTruthy(sendable) { return alLen(pkt) }; return 0 }(),
@@ -3993,10 +3979,12 @@ func syncEpCids(c QConn) QConn {
 	}
 }
 
-// Answer every pending call before the connection actor exits and close client reader/socket if owned.
+// Answer every pending call before the connection actor exits, deterministically wipe all 1-RTT SecretSlots,
+// and close client reader/socket if owned.
 // local
 // !caps: (!io !actors)
 func connExit(c QConn) AlSym {
+	qtx.skuWipeBang(qconnKu(c))
 	service(c, alWrap((sysTimeNs() + 1000000000000000)))
 	{
 		rd := qconnRd(c)
@@ -4035,7 +4023,7 @@ func connStep(c QConn) AlSym {
 // local
 func apiKeyUpdate(c QConn) struct{ Head QConn; Tail bool } {
 	if ((qconnState(c) == 1) &&
-		alTruthy(qtx.kuCanInitiate(qconnKu(c), qspaceLargestAcked(qconnSp2(c))))) {
+		alTruthy(qtx.skuCanInitiate(qconnKu(c), qspaceLargestAcked(qconnSp2(c))))) {
 		return struct{ Head QConn; Tail bool }{Head: queueFrame(rotateTxKeys(c), 2, FPing{}), Tail: true}
 	} else {
 		return struct{ Head QConn; Tail bool }{Head: c, Tail: nil}
@@ -4466,7 +4454,7 @@ func connOnMsg(c QConn, msg QMsg) AlSym {
 		tag := __xar_v.Tag
 		_ = tag
 		ku := qconnKu(c)
-		send(reply, QRPair{Tag: tag, A: qtx.qkeyupTxPhase(ku), B: qtx.qkeyupUpdates(ku)})
+		send(reply, QRPair{Tag: tag, A: qtx.qslotkuTxPhase(ku), B: qtx.qslotkuUpdates(ku)})
 		return connLoop(c)
 	}
 	if __xar_v, ok := __xar_m.(QGsoInfo); ok {

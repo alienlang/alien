@@ -927,7 +927,9 @@ def xa_air_opt_h_enrich_consumer(opstr, args, attrs, fm):
                 a0 = head(args)
                 f0 = xa_air_opt_h_op_facts(a0, fm)
                 v = (xa_air_v_op_arg1(a0) if al_eq(xa_air_v_op_tag(a0), sym("var")) else None)
-                if al_truthy(xa_air_opt_h_facts_satisfy_p(f0, "pair")):
+                if (al_truthy(xa_air_opt_h_facts_satisfy_p(f0, "pair")) or
+                    (al_truthy(xa_air_opt_h_facts_satisfy_p(f0, "list")) and
+                        al_truthy(xa_air_opt_h_facts_non_nil_p(f0)))):
                     return cons(xa_air_opt_attrs_set(attrs, "k0", "pair"), None)
                 elif al_truthy(xa_air_opt_h_facts_non_nil_p(f0)):
                     return cons(xa_air_opt_attrs_set(attrs, "non-nil", True), (None if (v is None) else cons(v, "pair")))
@@ -2571,7 +2573,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
         valtbl = xa_air_fn_valtbl(fn)
         nrets = xa_list_len(xa_air_fn_rets(fn))
         pure_p = al_equal(xa_air_fn_caps(fn), 0)
-        max_insts = ((64 if (nrets > 1) else 360) if al_truthy(pure_p) else (160 if (nrets > 1) else 180))
+        max_insts = ((64 if (nrets > 1) else 720) if al_truthy(pure_p) else (160 if (nrets > 1) else 180))
         if al_num_eq(nb, 1):
             blk0 = blocks[0]
             insts = xa_air_blk_insts(blk0)
@@ -2601,7 +2603,7 @@ def xa_air_opt_h_inline_callee_ok_p(fn, data_kinds):
         elif ((nb >= 2) and
             (nrets <= 4) and
             al_truthy((
-                al_bool((nb <= (12 if (nrets > 1) else 180)))
+                al_bool((nb <= (12 if (nrets > 1) else 360)))
                 if al_truthy(pure_p)
                 else al_bool((nb <= (28 if (nrets > 1) else 36)))
             ))):
@@ -3919,16 +3921,20 @@ def xa_air_opt_h_known_clo_local(funcs):
 
 # Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 # This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
+# Pass `data-kinds` into `xa-air-ipa-plist-mod` so module-data symbol escapes are respected.
 def xa_air_opt_h_inline_m4b_fns(funcs, data_kinds):
-    return xa_air_opt_h_mv_stamp_fns_dk(
-        xa_air_w13b_promote_mod(
-            xa_air_ipa_ret_sroa(
-                xa_air_opt_h_inline_leaf_loops_fns(
-                    xa_air_ipa_spec_fixnum(
-                        xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
-                            xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
-                            data_kinds
-                        ), data_kinds)
+    return xa_air_ipa_plist_mod(
+        xa_air_opt_h_mv_stamp_fns_dk(
+            xa_air_w13b_promote_mod(
+                xa_air_ipa_ret_sroa(
+                    xa_air_opt_h_inline_leaf_loops_fns(
+                        xa_air_ipa_spec_fixnum(
+                            xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
+                                xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+                                data_kinds
+                            ), data_kinds)
+                        ),
+                        data_kinds
                     ),
                     data_kinds
                 ),
@@ -3948,11 +3954,14 @@ def xa_air_opt_h_inline_mod(hmod):
     else:
         funcs = xa_air_mod_funcs(hmod)
         data_kinds = map_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), {}), sym("keep-frames"), True)
-        nfuns = xa_air_opt_h_mv_stamp_fns_dk(
-            xa_air_w13b_promote_mod(
-                xa_air_ipa_ret_sroa(
-                    xa_air_opt_h_inline_leaf_loops_fns(
-                        xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+        nfuns = xa_air_ipa_plist_mod(
+            xa_air_opt_h_mv_stamp_fns_dk(
+                xa_air_w13b_promote_mod(
+                    xa_air_ipa_ret_sroa(
+                        xa_air_opt_h_inline_leaf_loops_fns(
+                            xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+                            data_kinds
+                        ),
                         data_kinds
                     ),
                     data_kinds

@@ -5699,7 +5699,7 @@ end, Name, true));
         end
     end.
 
-%% Indexes static data kinds for cloning and retains boxed literal payloads and exact `+0.0` labels.
+%% Indexes static data kinds for cloning, boxed literal payloads, `+0.0` labels, and symbol escapes (`'data-esc`).
 xa_air_opt_h_inline_build_data_kinds(DataList, Acc) ->
     case (DataList =:= nil orelse DataList =:= []) of
         true -> Acc;
@@ -5708,10 +5708,14 @@ xa_air_opt_h_inline_build_data_kinds(DataList, Acc) ->
             Name = al_str(al_nth(0, D)),
             Kind = al_str(al_nth(1, D)),
             Payload = al_nth(2, D),
-            Next = al_put(Acc, Name, Kind),
+            Acc0 = case al_null(maps:get('data-esc', Acc, nil)) of
+                true -> al_put(Acc, 'data-esc', xa_air_ipa2_scan_data(DataList, #{}));
+                false -> Acc
+            end,
+            Next = al_put(Acc0, Name, Kind),
             xa_air_opt_h_inline_build_data_kinds(
                 al_cdr(DataList),
-                xa_air_opt_h_dk_extra(Next, Acc, Name, Kind, Payload)
+                xa_air_opt_h_dk_extra(Next, Acc0, Name, Kind, Payload)
             )
     end.
 

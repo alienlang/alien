@@ -51,6 +51,8 @@ import acr_net as net
 
 import acr_h2 as h2
 
+import acr_h2_conn as h2c
+
 import acr_tls as tls
 
 import acr_proto as pb
@@ -1469,20 +1471,13 @@ def acr_grpc_stream__gc_on_finish(st: AcrGrpcStream__GcConn, sid: int, reply_to:
         else:
             return acr_grpc_stream__gc_put(st, sid, acr_grpc_stream__gcstream_with_finish_waiter(s, w))
 
-# Parse HTTP response status and regular headers from decoded HPACK pairs.
+# True when stream id sid is invalid or still idle on this client connection (even or >= next-sid).
 # local
-def acr_grpc_stream__gc_parse_resp_hdrs(pairs: list[tuple[str, str]], status: int, hdrs: dict[str, str]) -> tuple[int, dict[str, str]]:
-    if (pairs is None):
-        return cons(status, hdrs)
-    else:
-        k = head(head(pairs))
-        v = tail(head(pairs))
-        if al_equal(k, ":status"):
-            return acr_grpc_stream__gc_parse_resp_hdrs(tail(pairs), gc.parse_digits(v, 0, al_len(v), 0), hdrs)
-        elif ((al_len(k) > 0) and al_num_eq(al_at(k, 0), 58)):
-            return acr_grpc_stream__gc_parse_resp_hdrs(tail(pairs), status, hdrs)
-        else:
-            return acr_grpc_stream__gc_parse_resp_hdrs(tail(pairs), status, map_put(hdrs, k, v))
+def acr_grpc_stream__gc_idle_or_bad_sid_p(st: AcrGrpcStream__GcConn, sid: int) -> bool:
+    return (
+        al_bool((sid <= 0)) or
+        (al_bool(al_num_eq((sid & 1), 0)) or al_bool((sid >= acr_grpc_stream__gcconn_next_sid(st))))
+    )
 
 # Interpret terminal gRPC status from response headers or trailers.
 # local
@@ -1535,10 +1530,13 @@ def acr_grpc_stream__gc_finish_headers(st: AcrGrpcStream__GcConn, sid: int, bloc
         else:
             s = ss.get(sid)
             if (not al_truthy(acr_grpc_stream__gcstream_headers_done(s))):
-                pr = acr_grpc_stream__gc_parse_resp_hdrs(pairs, 0, {})
-                hst = head(pr)
-                hdrs = gc.md_decode(tail(pr))
-                if ((hst >= 100) and (hst < 200)):
+                ph = h2c.parse_header_block(pairs, 1)
+                perr = h2c.h2parsedheaders_err(ph)
+                hst = h2c.h2parsedheaders_status(ph)
+                hdrs = gc.md_decode(h2c.h2parsedheaders_headers(ph))
+                if (not al_equal(perr, "")):
+                    return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, ("malformed response headers: " + perr), {})
+                elif ((hst >= 100) and (hst < 200)):
                     if (al_truthy(es) or al_num_eq(hst, 101)):
                         return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, "invalid informational response", {})
                     elif (acr_grpc_stream__gcstream_interim(s) >= 8):
@@ -1566,19 +1564,23 @@ def acr_grpc_stream__gc_finish_headers(st: AcrGrpcStream__GcConn, sid: int, bloc
             elif (not al_truthy(es)):
                 return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, "trailers without END_STREAM", {})
             else:
-                pr = acr_grpc_stream__gc_parse_resp_hdrs(pairs, 0, {})
-                trl = gc.md_decode(tail(pr))
-                fr = (
-                    cons(13, "truncated grpc response frame")
-                    if al_truthy(acr_grpc_stream__grpc_input_pending_p(acr_grpc_stream__gcstream_in_buf(s)))
-                    else None
-                )
-                st_msg = (
-                    fr
-                    if (not (fr is None))
-                    else acr_grpc_stream__gc_resolve_status(acr_grpc_stream__gcstream_http_status(s), acr_grpc_stream__gcstream_headers(s), trl, None)
-                )
-                return acr_grpc_stream__gc_complete_stream(st1, sid, head(st_msg), tail(st_msg), trl)
+                ph = h2c.parse_header_block(pairs, 2)
+                perr = h2c.h2parsedheaders_err(ph)
+                if (not al_equal(perr, "")):
+                    return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, ("malformed trailers: " + perr), {})
+                else:
+                    trl = gc.md_decode(h2c.h2parsedheaders_headers(ph))
+                    fr = (
+                        cons(13, "truncated grpc response frame")
+                        if al_truthy(acr_grpc_stream__grpc_input_pending_p(acr_grpc_stream__gcstream_in_buf(s)))
+                        else None
+                    )
+                    st_msg = (
+                        fr
+                        if (not (fr is None))
+                        else acr_grpc_stream__gc_resolve_status(acr_grpc_stream__gcstream_http_status(s), acr_grpc_stream__gcstream_headers(s), trl, None)
+                    )
+                    return acr_grpc_stream__gc_complete_stream(st1, sid, head(st_msg), tail(st_msg), trl)
     else:
         return None
 
@@ -1607,7 +1609,9 @@ def acr_grpc_stream__gc_on_data(st: AcrGrpcStream__GcConn, frame: h2.H2frame) ->
     n = al_len(payload)
     es = al_bool((not al_num_eq((flags & 1), 0)))
     cwin = al_wrap((acr_grpc_stream__gcconn_conn_recv_win(st) - n))
-    if (cwin < 0):
+    if al_truthy(acr_grpc_stream__gc_idle_or_bad_sid_p(st, sid)):
+        return acr_grpc_stream__gc_fatal(st, 1, "DATA on idle or invalid stream")
+    elif (cwin < 0):
         return acr_grpc_stream__gc_fatal(st, 3, "connection receive window exceeded")
     else:
         st0 = acr_grpc_stream__gc_credit_conn(acr_grpc_stream__gcconn_with_conn_recv_win(st, cwin), n)
@@ -1732,6 +1736,8 @@ def acr_grpc_stream__gc_on_window_update(st: AcrGrpcStream__GcConn, sid: int, in
             return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st, h2.acr_h2_frame_rst_stream(sid, 3)), sid, 13, "stream send window overflow", {})
         else:
             return acr_grpc_stream__gc_drain(acr_grpc_stream__gc_put(st, sid, acr_grpc_stream__gcstream_with_send_win(s, nw)))
+    elif al_truthy(acr_grpc_stream__gc_idle_or_bad_sid_p(st, sid)):
+        return acr_grpc_stream__gc_fatal(st, 1, "WINDOW_UPDATE on idle or invalid stream")
     else:
         return st
 
@@ -1773,19 +1779,25 @@ def acr_grpc_stream__gc_on_frame(st: AcrGrpcStream__GcConn, frame: h2.H2frame) -
     elif al_num_eq(ftype, 0):
         return acr_grpc_stream__gc_on_data(st, frame)
     elif al_num_eq(ftype, 1):
-        es = al_bool((not al_num_eq((flags & 1), 0)))
-        eh = al_bool((not al_num_eq((flags & 4), 0)))
-        block = gc.strip_headers(flags, payload)
-        if al_truthy(eh):
-            return acr_grpc_stream__gc_finish_headers(st, sid, block, es)
+        if al_truthy(acr_grpc_stream__gc_idle_or_bad_sid_p(st, sid)):
+            return acr_grpc_stream__gc_fatal(st, 1, "HEADERS on idle or invalid stream")
         else:
-            return acr_grpc_stream__gcconn_with_cont_es(
-                acr_grpc_stream__gcconn_with_cont_chunks(acr_grpc_stream__gcconn_with_cont_sid(st, sid), [block]),
-                es
-            )
+            es = al_bool((not al_num_eq((flags & 1), 0)))
+            eh = al_bool((not al_num_eq((flags & 4), 0)))
+            block = gc.strip_headers(flags, payload)
+            if al_truthy(eh):
+                return acr_grpc_stream__gc_finish_headers(st, sid, block, es)
+            else:
+                return acr_grpc_stream__gcconn_with_cont_es(
+                    acr_grpc_stream__gcconn_with_cont_chunks(acr_grpc_stream__gcconn_with_cont_sid(st, sid), [block]),
+                    es
+                )
     elif al_num_eq(ftype, 3):
-        ecode = gc.rd_u32(payload, 0)
-        return acr_grpc_stream__gc_complete_stream(st, sid, (1 if al_num_eq(ecode, 8) else (14 if al_num_eq(ecode, 7) else (8 if al_num_eq(ecode, 11) else 13))), ("stream reset (HTTP/2 error " + str(ecode) + ")"), {})
+        if al_truthy(acr_grpc_stream__gc_idle_or_bad_sid_p(st, sid)):
+            return acr_grpc_stream__gc_fatal(st, 1, "RST_STREAM on idle or invalid stream")
+        else:
+            ecode = gc.rd_u32(payload, 0)
+            return acr_grpc_stream__gc_complete_stream(st, sid, (1 if al_num_eq(ecode, 8) else (14 if al_num_eq(ecode, 7) else (8 if al_num_eq(ecode, 11) else 13))), ("stream reset (HTTP/2 error " + str(ecode) + ")"), {})
     elif al_num_eq(ftype, 4):
         if (not al_num_eq((flags & 1), 0)):
             return st

@@ -1767,7 +1767,7 @@ func xarCppRenderRecvMatchStmt(clauses any, mode any, lvl any, env any, stbl any
 
 // Render a sequence of Alien body forms into C++20 statements in `ret`, `ret-typed`, or `void` mode.
 func xarCppRenderStmts(stmts any, mode any, lvl any, env any, stbl any, multiRet any, acc any) any {
-	if (stmts == nil) {
+	if (!pairp(stmts)) {
 		return bytesConcat(reverse(alCons(xarCppEmitNilFallback(mode, lvl, env, stbl, multiRet), acc)))
 	} else {
 		cur := alHead(stmts)
@@ -2553,7 +2553,7 @@ func xarCppRenderDefunEnv(form any, kindTag any, env0 any, stbl any) any {
 
 // Prepare deduplicated C++20 struct field names, constructor param names, and field types (boxing recursive/incomplete types in `AlBox<T>`).
 func xarCppPrepStructFields(fields any, env any, stbl any, kw any, tpset any, boxSet any, accFn any, accPn any, accT any, seenF any) (any, any, any) {
-	if (fields == nil) {
+	if (!pairp(fields)) {
 		return reverse(accFn), reverse(accPn), reverse(accT)
 	} else {
 		fsym, hasTy, ty := xarSplitTypedItem(alHead(fields))

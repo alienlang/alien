@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 251 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 252 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2451,24 +2451,20 @@ function xaCwhApplyDefs(defs, sqs, eh, acc) {
   }
 }
 
-/** Parameter specs with `(kind map)` added to each parameter holding a verified record hypothesis. */
+/** Parameter specs with `(kind map)` / `(kind list)` added for verified record / proper-list hypotheses. */
 function xaCwhMapFacts(ps, hs, acc) {
   if ((!pairp(ps))) {
     return reverse(acc);
   } else {
     const p = head(ps);
     const f0 = ((pairp(p) && pairp(tail(p)) && pairp(tail(tail(p)))) ? nth(2n, p) : null);
-    const mf = ["kind", "map"];
-    const recP = (
-      pairp(hs)
-        ? (
-          al_truthy(xaRecCwKP(head(hs)))
-            ? (pairp(p) && (pairp(tail(p)) && al_bool((!(al_truthy(xaAirH2lBceMemFactP(mf, f0)))))))
-            : null
-        )
-        : null
+    const h = (pairp(hs) ? head(hs) : null);
+    const nf = (al_truthy(xaRecCwKP(h)) ? ["kind", "map"] : (al_equal(h, "plist") ? ["kind", "list"] : null));
+    const addP = (
+      al_bool((!(nf === null))) &&
+      (pairp(p) && (pairp(tail(p)) && al_bool((!(al_truthy(xaAirH2lBceMemFactP(nf, f0)))))))
     );
-    return xaCwhMapFacts(tail(ps), (pairp(hs) ? tail(hs) : null), cons((al_truthy(recP) ? [nth(0n, p), nth(1n, p), cons(mf, f0)] : p), acc));
+    return xaCwhMapFacts(tail(ps), (pairp(hs) ? tail(hs) : null), cons((al_truthy(addP) ? [nth(0n, p), nth(1n, p), cons(nf, f0)] : p), acc));
   }
 }
 
@@ -4741,6 +4737,13 @@ function xaAirOptLFnsPreLoop(fns, acc) {
   }
 }
 
+/** Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes. */
+function xaAirPtwPostFnsData(fns, modData) {
+  const fns1 = xaAirIpaLenRangeLMod(fns, modData);
+  const fns2 = xaAirIpaSvnmPromoteX64(fns1);
+  return xaAirPtwPostFns(fns2, null);
+}
+
 function xaAirPtwPostFns(fns, acc) {
   if ((fns === null)) {
     return reverse(acc);
@@ -5075,7 +5078,7 @@ function xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks) {
         al_eq(xaAirVOpTag(nth(1n, ds)), sym("var")))) {
         const xnm = xaAirVOpArg1(nth(1n, ds));
         const ent = (valtbl.get(xnm) ?? null);
-        const dty = ((pairp(ent) && (!(nth(0n, ent) === null))) ? al_str(nth(0n, ent)) : "");
+        const dty = ((pairp(ent) && (!(nth(1n, ent) === null))) ? al_str(nth(1n, ent)) : "");
         const dop = ((pairp(ent) && (!(nth(5n, ent) === null))) ? al_str(nth(5n, ent)) : "");
         const site = (
           (al_equal(dty, "i64") && (al_equal(dop, "l.sext") || al_equal(dop, "l.zext")))

@@ -2454,14 +2454,6 @@ xa_air_ipa_mark_sv_nomv(Funcs) ->
     case al_null(al_nth(2, Sd)) of
         true -> Funcs;
         false ->
-            OkM = xa_air_ipa_svnm_fixpoint(
-                al_nth(2, Sd),
-                al_nth(0, Sd),
-                al_nth(1, Sd),
-                al_nth(1, Sc),
-                al_nth(2, Sc),
-                true
-            ),
             A64M = xa_air_ipa_svnm_fixpoint(
                 al_nth(2, Sd),
                 al_nth(0, Sd),
@@ -2470,6 +2462,15 @@ xa_air_ipa_mark_sv_nomv(Funcs) ->
                 al_nth(2, Sc),
                 nil
             ),
+            Ok0 = xa_air_ipa_svnm_fixpoint(
+                al_nth(2, Sd),
+                al_nth(0, Sd),
+                al_nth(1, Sd),
+                al_nth(1, Sc),
+                al_nth(2, Sc),
+                true
+            ),
+            OkM = xa_air_ipa_svnm_x64_clean(Funcs, A64M, Ok0),
             case ((al_len(OkM) =:= 0) andalso (al_len(A64M) =:= 0)) of
                 true -> Funcs;
                 false -> xa_air_ipa_svnm_apply(Funcs, OkM, A64M, nil)

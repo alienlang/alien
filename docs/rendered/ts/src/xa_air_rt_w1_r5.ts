@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 29 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -22,18 +22,55 @@ function xaAirRtW1r5PushU32(w: unknown, acc: unknown): unknown {
   );
 }
 
-/** Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0). */
+/** Map natural 8x8 index (0..63) to JPEG zigzag index (0..63) for the read-only FDCT table. */
+// local
+function xaAirRtW1r5N2zOne(nat: unknown): unknown {
+  const r = (nat >> 3n);
+  const c = (nat & 7n);
+  const s = al_wrap((r + c));
+  if ((s <= 7n)) {
+    const tri = (al_wrap((s * al_wrap((s + 1n)))) >> 1n);
+    if (((s & 1n) === 0n)) {
+      return al_wrap((tri + c));
+    } else {
+      return al_wrap((tri + r));
+    }
+  } else {
+    const s2 = al_wrap((14n - s));
+    const tri = al_wrap((64n - (al_wrap((al_wrap((s2 + 1n)) * al_wrap((s2 + 2n)))) >> 1n)));
+    if (((s & 1n) === 0n)) {
+      return al_wrap((tri + al_wrap((c - al_wrap((s - 7n))))));
+    } else {
+      return al_wrap((tri + al_wrap((r - al_wrap((s - 7n))))));
+    }
+  }
+}
+
+/** Append 64-byte nat->zz table onto reversed accumulator acc (occupies bytes 1024..1087 of rt_d_w1r5_qrecip). */
+// local
+function xaAirRtW1r5N2zLoop(i: unknown, acc: unknown): unknown {
+  if ((i >= 64n)) {
+    return reverse(acc);
+  } else {
+    return xaAirRtW1r5N2zLoop(al_wrap((i + 1n)), cons(xaAirRtW1r5N2zOne(i), acc));
+  }
+}
+
+/**
+ * Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0),
+ * followed by 64-byte nat->zz lookup table at byte offset 1024.
+ */
 // local
 function xaAirRtW1r5QrecipLoop(q: unknown, acc: unknown): unknown {
   if ((q >= 256n)) {
-    return reverse(acc);
+    return xaAirRtW1r5N2zLoop(0n, acc);
   } else {
     const r = ((q === 0n) ? 0n : al_div(al_wrap((16777215n + q)), q));
     return xaAirRtW1r5QrecipLoop(al_wrap((q + 1n)), xaAirRtW1r5PushU32(r, acc));
   }
 }
 
-/** Returns the 1 KiB exact 24-bit reciprocal table bytes for JPEG FDCT quantization (q in 1..255). */
+/** Returns the 1088-byte read-only FDCT table (1024B 24-bit reciprocals + 64B nat->zz at offset 1024). */
 export function xaAirRtW1r5QrecipBytes(): unknown {
   return xaAirRtW1r5QrecipLoop(0n, null);
 }
@@ -2827,28 +2864,49 @@ function xaAirRtW1r5FdctRoutine(): unknown {
           sym("let"),
           [
             [sym("qp0"), sym("i64"), [sym("+"), [sym("+"), sym("qw"), 11n], [sym("shl"), sym("qoff"), 3n]]],
-            [sym("k"), sym("i64"), 0n]
+            [sym("k"), sym("i64"), 0n],
+            [sym("qacc"), sym("i64"), 0n]
           ],
           [
             sym("while"),
-            [sym("<"), sym("k"), 64n],
+            [sym("<"), sym("k"), 512n],
             [
-              sym("let"),
+              sym("let*"),
               [
+                [sym("q0"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("qp0")], sym("k")]],
                 [
-                  sym("qv"),
+                  sym("q1"),
                   sym("i64"),
-                  [sym("load"), sym("i64"), [sym("i64->ptr"), sym("qp0")], [sym("shl"), sym("k"), 3n]]
-                ]
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), sym("qp0")], [sym("+"), sym("k"), 8n]]
+                ],
+                [
+                  sym("q2"),
+                  sym("i64"),
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), sym("qp0")], [sym("+"), sym("k"), 16n]]
+                ],
+                [
+                  sym("q3"),
+                  sym("i64"),
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), sym("qp0")], [sym("+"), sym("k"), 24n]]
+                ],
+                [sym("m0"), sym("i64"), [sym("or"), [sym("-"), sym("q0"), 1n], [sym("-"), 255n, sym("q0")]]],
+                [sym("m1"), sym("i64"), [sym("or"), [sym("-"), sym("q1"), 1n], [sym("-"), 255n, sym("q1")]]],
+                [sym("m2"), sym("i64"), [sym("or"), [sym("-"), sym("q2"), 1n], [sym("-"), 255n, sym("q2")]]],
+                [sym("m3"), sym("i64"), [sym("or"), [sym("-"), sym("q3"), 1n], [sym("-"), 255n, sym("q3")]]]
               ],
               [
-                sym("if"),
-                [sym("or"), [sym("<"), sym("qv"), 1n], [sym(">"), sym("qv"), 255n]],
-                [sym("tailcall"), "rt_prim_oob_val"]
+                sym("set!"),
+                sym("qacc"),
+                [
+                  sym("or"),
+                  sym("qacc"),
+                  [sym("or"), [sym("or"), sym("m0"), sym("m1")], [sym("or"), sym("m2"), sym("m3")]]
+                ]
               ]
             ],
-            [sym("set!"), sym("k"), [sym("+"), sym("k"), 1n]]
-          ]
+            [sym("set!"), sym("k"), [sym("+"), sym("k"), 32n]]
+          ],
+          [sym("if"), [sym("<"), sym("qacc"), 0n], [sym("tailcall"), "rt_prim_oob_val"]]
         ],
         [
           sym("let*"),

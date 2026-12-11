@@ -1201,7 +1201,18 @@ def xar_render_compound_expr(expr, env, stbl, lang):
     hn = str(hd)
     if (al_truthy(xar_pjtr_m_str_in(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match")) or
         al_truthy(xar_monadic_form_p(expr))):
-        if al_truthy(xar_str_eq2(lang, "js", "ts")):
+        bad_arity = (
+            (
+                al_bool((not (pairp(args) and pairp(tail(args)))))
+                if al_truthy(xar_str_eq2(hn, "mv-let", "bind"))
+                else al_bool((not pairp(args)))
+            )
+            if (not al_truthy(xar_monadic_form_p(expr)))
+            else None
+        )
+        if al_truthy(bad_arity):
+            return xar_lit_nil(lang)
+        elif al_truthy(xar_str_eq2(lang, "js", "ts")):
             bstr = xar_render_stmts([expr], "ret", 1, env, stbl, lang, None)
             return ("(() => {\n" + bstr + "})()")
         elif al_equal(lang, "rust"):
@@ -1216,22 +1227,16 @@ def xar_render_compound_expr(expr, env, stbl, lang):
         elif al_truthy(xar_str_eq2(hn, "mv-let", "bind")):
             return xar_py_mvlet_expr(head(args), head(tail(args)), tail(tail(args)), env, stbl)
         elif al_equal(hn, "case"):
-            if (args is None):
-                return "None"
-            else:
-                kv, env2 = xar_env_alloc(sym("__xar_k"), env, "py", True)
-                kstr = xar_render_expr(head(args), env, stbl, "py")
-                body_s = xar_py_case_expr_loop(kv, tail(args), env2, stbl)
-                return ("(lambda " + kv + ": " + body_s + ")(" + kstr + ")")
+            kv, env2 = xar_env_alloc(sym("__xar_k"), env, "py", True)
+            kstr = xar_render_expr(head(args), env, stbl, "py")
+            body_s = xar_py_case_expr_loop(kv, tail(args), env2, stbl)
+            return ("(lambda " + kv + ": " + body_s + ")(" + kstr + ")")
         elif al_equal(hn, "match"):
-            if (args is None):
-                return "None"
-            else:
-                is_adt = xar_match_adt_in_p(tail(args), env, stbl)
-                mv, env2 = xar_env_alloc(sym("__xar_m"), env, "py", True)
-                mstr = xar_render_expr(head(args), env, stbl, "py")
-                body_s = xar_py_match_expr_loop(mv, tail(args), env2, stbl, is_adt)
-                return ("(lambda " + mv + ": " + body_s + ")(" + mstr + ")")
+            is_adt = xar_match_adt_in_p(tail(args), env, stbl)
+            mv, env2 = xar_env_alloc(sym("__xar_m"), env, "py", True)
+            mstr = xar_render_expr(head(args), env, stbl, "py")
+            body_s = xar_py_match_expr_loop(mv, tail(args), env2, stbl, is_adt)
+            return ("(lambda " + mv + ": " + body_s + ")(" + mstr + ")")
         else:
             return xar_py_recv_match_expr(args, env, stbl)
     elif al_truthy(xar_str_eq2(hn, "progn", "with-arena")):

@@ -599,7 +599,7 @@ private func xaAirRtW1sRtGcRunInitOldStmt(_ acrPoolP: Any?) -> Any? {
                 "let*",
                 [
                     [
-                        "init_osz",
+                        "init0",
                         "i64",
                         [
                             "if",
@@ -608,6 +608,8 @@ private func xaAirRtW1sRtGcRunInitOldStmt(_ acrPoolP: Any?) -> Any? {
                             ["if", ["u<", "nsz", 65536], 65536, "nsz"]
                         ]
                     ],
+                    ["mcap", "i64", ["call", "rt_w1s_max_heap_cap"]],
+                    ["init_osz", "i64", ["if", ["and", [">", "mcap", 0], ["u>", "init0", "mcap"]], "mcap", "init0"]],
                     ["m", "i64", ["call", "rt_acr_old_alloc", "init_osz"]]
                 ],
                 [
@@ -633,7 +635,7 @@ private func xaAirRtW1sRtGcRunInitOldStmt(_ acrPoolP: Any?) -> Any? {
                 "let*",
                 [
                     [
-                        "init_osz",
+                        "init0",
                         "i64",
                         [
                             "if",
@@ -642,6 +644,8 @@ private func xaAirRtW1sRtGcRunInitOldStmt(_ acrPoolP: Any?) -> Any? {
                             ["if", ["u<", "nsz", 65536], 65536, "nsz"]
                         ]
                     ],
+                    ["mcap", "i64", ["call", "rt_w1s_max_heap_cap"]],
+                    ["init_osz", "i64", ["if", ["and", [">", "mcap", 0], ["u>", "init0", "mcap"]], "mcap", "init0"]],
                     ["m", "i64", ["sys", "mmap", 0, "init_osz", 3, 34, -1, 0]]
                 ],
                 [
@@ -1803,6 +1807,19 @@ private func xaAirRtW1sRtGcRunPathCInner(_ acrPoolP: Any?) -> Any? {
                                     ]
                                 ]
                             ]
+                        ]
+                    ]
+                ],
+                [
+                    "let",
+                    [["mcap", "i64", ["call", "rt_w1s_max_heap_cap"]]],
+                    [
+                        "if",
+                        ["and", [">", "mcap", 0], ["u>", ["+", ["-", "final_to", "new_old"], "extra_need"], "mcap"]],
+                        [
+                            "progn",
+                            ["if", ["u>", ["-", "final_to", "new_old"], "mcap"], ["tc-store", "old-end", "final_to"]],
+                            ["call-void", "rt_gc_oom"]
                         ]
                     ]
                 ]
@@ -4339,7 +4356,9 @@ private func xaAirRtW1sGcArenaRoutinesBPart09() -> Any? {
                         "i64",
                         ["if", ["==", ["arch-id"], 1], ["and", "cap_raw", -16384], ["and", "cap_raw", -4096]]
                     ],
-                    ["cap", "i64", ["if", ["u>", "min_k", "cap0"], "min_k", "cap0"]],
+                    ["mcap", "i64", ["call", "rt_w1s_max_heap_cap"]],
+                    ["cap1", "i64", ["if", ["and", [">", "mcap", 0], ["u<", "mcap", "cap0"]], "mcap", "cap0"]],
+                    ["cap", "i64", ["if", ["u>", "min_k", "cap1"], "min_k", "cap1"]],
                     ["keep1", "i64", ["if", ["u<", "keep0", "cap"], "keep0", "cap"]],
                     ["keep", "i64", ["if", ["u<", "keep1", "min_k"], "min_k", "keep1"]]
                 ],
@@ -4453,7 +4472,13 @@ private func xaAirRtW1sGcArenaRoutinesBPart09() -> Any? {
                         "i64",
                         ["if", ["and", ["!=", "cur_s", 0], ["u>", "cur_e", "cur_s"]], ["-", "cur_e", "cur_s"], 65536]
                     ],
+                    ["mcap", "i64", ["call", "rt_w1s_max_heap_cap"]],
                     ["new_sz", "i64", ["if", ["u<", "cur_sz", 65536], 65536, "cur_sz"]]
+                ],
+                [
+                    "if",
+                    ["and", [">", "mcap", 0], ["u>", "need", "mcap"]],
+                    ["progn", ["call-void", "rt_gc_oom"], ["ret"]]
                 ],
                 [
                     "while",
@@ -4461,6 +4486,7 @@ private func xaAirRtW1sGcArenaRoutinesBPart09() -> Any? {
                     ["if", ["u>=", "new_sz", 2147483648], ["progn", ["call-void", "rt_gc_oom"], ["ret"]]],
                     ["set!", "new_sz", ["shl", "new_sz", 1]]
                 ],
+                ["if", ["and", [">", "mcap", 0], ["u>", "new_sz", "mcap"]], ["set!", "new_sz", "mcap"]],
                 [
                     "if",
                     ["!=", ["and", ["tc-load", "old-alt-start"], 1], 0],
@@ -6167,6 +6193,7 @@ private func xaAirRtW1sGcArenaRoutinesBPart17() -> Any? {
             "->",
             ["i64"],
             ["attrs", "noguard"],
+            ["if", [">", ["call", "rt_w1s_max_heap_cap"], 0], ["ret", 0]],
             [
                 "let",
                 [["ev", "i64", ["call", "rt_w1s_env_old_va_cap"]]],

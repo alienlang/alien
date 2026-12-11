@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 91 fns, 16 structs | 28 effectful]
+// [Alien pure view (cpp) | 92 fns, 16 structs | 28 effectful]
 
 #include <any>
 #include <cstddef>
@@ -513,6 +513,11 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     std::string out; for (const auto& s : xs) out += al_str(s); return out;
   } else { (void)xs; return {}; }
 }
+inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b) {
+  if (start < 0 || static_cast<std::size_t>(start) >= s.size()) return -1;
+  const auto pos = s.find(static_cast<char>(b & 255), static_cast<std::size_t>(start));
+  return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
+}
 inline int64_t al_sys_time_ns() { return 0; }
 inline AlPid<> al_self() { return 0; }
 inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
@@ -560,6 +565,7 @@ using H2SrvMgrReply = std::variant<H2MgrStopped>;
 
 // namespace net = acr_net  (import acr_net)
 // using namespace acr_h2_hpack  (import acr_h2_hpack)
+// namespace h1x = http1_lex  (import http1_lex)
 
 /// Cached HPACK response header block when a response's headers are already indexed without mutating HpackCtx.
 struct H2RespHpCache {
@@ -1031,30 +1037,32 @@ struct ReadFrameRes;
   }
 }
 
-/// Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters.
+/// Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value (non-empty host[:port]).
 // local
-[[nodiscard]] bool authority_loop(std::string s, int64_t i, int64_t n) {
-  if (i >= n) {
-    return true;
+[[nodiscard]] bool authority_ok(std::string s) {
+  return ((al_len(s) > int64_t{0}) && al_truthy(h1x::valid_host_value_p(s)));
+}
+
+/// Return t when validated authority a carries an explicit ":port" suffix (RFC 9113 Section 8.5 CONNECT).
+// local
+[[nodiscard]] bool has_port_p(std::string a) {
+  const auto n = al_len(a);
+  if (n == int64_t{0}) {
+    return false;
+  } else if (al_at_c<0>(a) == int64_t{91}) {
+    const auto rb = al_bytes_find_byte(a, int64_t{1}, int64_t{93});
+    return ((rb > int64_t{1}) &&
+      (al_fx_add(rb, int64_t{2}) < n) &&
+      (al_at(a, al_fx_add(rb, int64_t{1})) == int64_t{58}));
   } else {
-    const auto c = al_at(s, i);
-    if ((c == int64_t{32}) ||
-      (c == int64_t{9}) ||
-      (c == int64_t{64}) ||
-      (c == int64_t{47}) ||
-      (c == int64_t{63}) ||
-      (c == int64_t{35})) {
-      return false;
-    } else {
-      return authority_loop(s, al_fx_add(i, int64_t{1}), n);
-    }
+    return (al_bytes_find_byte(a, int64_t{0}, int64_t{58}) > int64_t{0});
   }
 }
 
-/// Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value.
+/// Return t for message-framing/routing fields forbidden in trailers (RFC 9110 Section 6.5.1).
 // local
-[[nodiscard]] bool authority_ok(std::string s) {
-  return ((al_len(s) > int64_t{0}) && authority_loop(s, int64_t{0}, al_len(s)));
+[[nodiscard]] bool forbidden_trailer_p(std::string k) {
+  return (al_equal(k, "content-length") || al_equal(k, "host") || al_equal(k, "te"));
 }
 
 /// Case-insensitive ASCII byte equality over equal-length strings a and b from index i.
@@ -1273,6 +1281,8 @@ struct ReadFrameRes;
       }
     } else if (conn_specific_hdr_p(k)) {
       return ph_fail(ph, al_cat("connection-specific header ", k));
+    } else if ((mode == int64_t{2}) && forbidden_trailer_p(k)) {
+      return ph_fail(ph, al_cat("forbidden trailer header ", k));
     } else if (al_equal(k, "te")) {
       if ((!(al_equal(v, "trailers"))) || al_has(frags, "te")) {
         return ph_fail(ph, "TE other than single trailers");
@@ -1303,8 +1313,11 @@ struct ReadFrameRes;
   const auto hdrs = ph.headers;
   const auto host_v = al_if(al_has(hdrs, "host"), [&]() { return al_get(hdrs, "host"); }, [&]() { return ""; });
   if (mode == int64_t{1}) {
-    if (ph.status < int64_t{100}) {
+    const auto st = ph.status;
+    if (st < int64_t{100}) {
       return ph_fail(ph, "missing or invalid :status");
+    } else if ((ph.clen >= int64_t{0}) && ((st < int64_t{200}) || (st == int64_t{204}))) {
+      return ph_fail(ph, "content-length forbidden on 1xx/204 response");
     } else {
       return ph;
     }
@@ -1315,7 +1328,7 @@ struct ReadFrameRes;
   } else if (al_has(seen, ":authority") && al_has(hdrs, "host") && (!(ascii_ci_eq(auth, host_v)))) {
     return ph_fail(ph, "conflicting :authority and host");
   } else if (al_equal(method, "CONNECT")) {
-    if (al_has(seen, ":scheme") || al_has(seen, ":path") || (al_len(auth) == int64_t{0})) {
+    if (al_has(seen, ":scheme") || al_has(seen, ":path") || (!has_port_p(auth))) {
       return ph_fail(ph, "malformed CONNECT request");
     } else {
       return ph;
@@ -2203,11 +2216,11 @@ struct ReadFrameRes;
 // effects: !actors
 [[nodiscard]] bool srv_send_resp(AlPid<H2WriterCmd> writer, int64_t sid, int64_t status, std::unordered_map<std::string, std::string> headers, std::string body) {
   {
-    [[maybe_unused]] const auto _x_xar_t18_tmp486 = resp_early_hints_info(status, headers);
-    if (al_is_null(_x_xar_t18_tmp486)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp492 = resp_early_hints_info(status, headers);
+    if (al_is_null(_x_xar_t18_tmp492)) {
       (void)(nullptr);
     } else {
-      const auto info = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp486);
+      const auto info = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp492);
       (void)(al_send(writer, H2WSendInfo{sid, info}));
     }
   }

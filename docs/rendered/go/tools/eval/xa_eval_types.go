@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 172 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 189 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4056,6 +4056,376 @@ func xaeT15InferSeqRawTy(es any, env any, ctx any) any {
 	}
 }
 
+// Extracts raw field types from an ADT variant's `(field Type)` specs for pattern type binding.
+// local
+func xaeT15DataVftys(fs any, acc any) any {
+	if (!pairp(fs)) {
+		return reverse(acc)
+	} else {
+		fld := alHead(fs)
+		return xaeT15DataVftys(
+			alTail(fs),
+			alCons(func() any { if (pairp(fld) && pairp(alTail(fld))) { return alHead(alTail(fld)) }; return nil }(), acc),
+		)
+	}
+}
+
+// Registers ADT variant constructors and field types from plain or generic `(data ...)` forms into `smap`.
+func xaeT15RegDataForm(f any, smap any) any {
+	if (!pairp(alTail(f))) {
+		return smap
+	} else {
+		hdr := alHead(alTail(f))
+		if (symbolp(hdr) && (!(hdr == nil))) {
+			return xaeT15RegDataVs(alTail(alTail(f)), stringDowncase(alStr(hdr)), nil, smap)
+		} else if (pairp(hdr) && symbolp(alHead(hdr)) && (!(alHead(hdr) == nil))) {
+			hi := xaeParseTypeHdr(hdr, "Data error")
+			return xaeT15RegDataVs(alTail(alTail(f)), alAt(hi, 0), alAt(hi, 2), smap)
+		} else {
+			return smap
+		}
+	}
+}
+
+// Registers each variant of an ADT (plain or generic with type params `tps`) into `smap`.
+// local
+func xaeT15RegDataVs(vs any, dn string, tps any, smap any) any {
+	if (!pairp(vs)) {
+		return smap
+	} else {
+		v := alHead(vs)
+		vsym := func() any {
+			if (pairp(v) && symbolp(alHead(v)) && (!(alHead(v) == nil))) {
+				return alHead(v)
+			} else if (symbolp(v) && (!(v == nil))) {
+				return v
+			} else {
+				return nil
+			}
+		}()
+		sm2 := func() any {
+			if (vsym == nil) {
+				return smap
+			} else {
+				vn := stringDowncase(alStr(vsym))
+				ftys := func() any { if pairp(v) { return xaeT15DataVftys(alTail(v), nil) }; return nil }()
+				if (tps == nil) {
+					return alPut(alPut(smap, alSym(alCat("__t15_ctor:", vn)), alSym(dn)), alSym(alCat("__t15_vftys:", vn)), ftys)
+				} else {
+					return alPut(smap, alSym(alCat("__t15_gvftys:", vn)), []any{dn, tps, ftys})
+				}
+			}
+		}()
+		return xaeT15RegDataVs(alTail(vs), dn, tps, sm2)
+	}
+}
+
+// Unwraps an option surface type `(? T)` (expanding non-generic aliases up to 8 hops) to `T`, else nil.
+func xaeT15UnwrapOptTy(ty any, smap any, d int64) any {
+	if ((ty == nil) || (d > 8)) {
+		return nil
+	} else if (symbolp(ty) && (!(ty == nil))) {
+		a := xaeLookupAlias(stringDowncase(alStr(ty)), smap)
+		if (vecp(a) && (!(pairp(alAt(a, 0))))) {
+			return xaeT15UnwrapOptTy(alAt(a, 1), smap, alWrap((d + 1)))
+		} else {
+			return nil
+		}
+	} else if (pairp(ty) &&
+		alTruthy(xaeProperListP(ty)) &&
+		symbolp(alHead(ty)) &&
+		alEqual(stringDowncase(alStr(alHead(ty))), "?") &&
+		pairp(alTail(ty)) &&
+		(alTail(alTail(ty)) == nil)) {
+		return alHead(alTail(ty))
+	} else {
+		return nil
+	}
+}
+
+// Sequentially binds `if-some`/`when-some` variables in `env` to their declared type or unwrapped `(? T)` element type.
+func xaeT15BindSomeEnv(spec any, env any, ctx any) any {
+	if (!pairp(spec)) {
+		return env
+	} else {
+		single := ((symbolp(alHead(spec)) && (!(alHead(spec) == nil))) ||
+			(pairp(alHead(spec)) &&
+				symbolp(alHead(alHead(spec))) &&
+				pairp(alTail(alHead(spec))) &&
+				(alTail(alTail(alHead(spec))) == nil) &&
+				pairp(alTail(spec)) &&
+				(alTail(alTail(spec)) == nil)))
+		bs := func() any { if alTruthy(single) { return []any{spec} }; return spec }()
+		return xaeT15BindSomeLoop(bs, env, ctx)
+	}
+}
+
+// Binds each `(lhs rhs)` entry of an `if-some`/`when-some` binding list into `env`.
+// local
+func xaeT15BindSomeLoop(bs any, env any, ctx any) any {
+	if (!pairp(bs)) {
+		return env
+	} else {
+		b := alHead(bs)
+		if (!(pairp(b) && pairp(alTail(b)))) {
+			return xaeT15BindSomeLoop(alTail(bs), env, ctx)
+		} else {
+			lhs := alHead(b)
+			rhs := alHead(alTail(b))
+			if (pairp(lhs) && symbolp(alHead(lhs)) && (!(alHead(lhs) == nil)) && pairp(alTail(lhs))) {
+				return xaeT15BindSomeLoop(
+					alTail(bs),
+					alPut(env, stringDowncase(alStr(alHead(lhs))), alHead(alTail(lhs))),
+					ctx,
+				)
+			} else if (symbolp(lhs) && (!(lhs == nil))) {
+				rty := xaeT15InferRawTy(rhs, env, ctx)
+				uty := xaeT15UnwrapOptTy(rty, alAt(ctx, 0), 0)
+				return xaeT15BindSomeLoop(alTail(bs), alPut(env, stringDowncase(alStr(lhs)), uty), ctx)
+			} else {
+				return xaeT15BindSomeLoop(alTail(bs), env, ctx)
+			}
+		}
+	}
+}
+
+// Instantiates the field types of ADT constructor `hn` against scrutinee type `scr-ty`, or nil when unknown.
+// local
+func xaeT15MatchVariantFtys(hn string, scrTy any, smap any) any {
+	plain := alGet(smap, alSym(alCat("__t15_vftys:", hn)))
+	if (!(plain == nil)) {
+		return plain
+	} else {
+		gv := alGet(smap, alSym(alCat("__t15_gvftys:", hn)))
+		if ((gv == nil) || (!(pairp(scrTy) && alTruthy(xaeProperListP(scrTy)) && symbolp(alHead(scrTy))))) {
+			return nil
+		} else {
+			tps := alAt(gv, 1)
+			if (alEqual(stringDowncase(alStr(alHead(scrTy))), alAt(gv, 0)) &&
+				(xaeProperListLenLoop(tps, 0) == xaeProperListLenLoop(alTail(scrTy), 0))) {
+				return xaeT15SubstList(alAt(gv, 2), xaeT21nZip(tps, alTail(scrTy), map[any]any{}), nil)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Maps `xae-t15-subst-many` over a list of raw field type expressions.
+// local
+func xaeT15SubstList(ts any, bm any, acc any) any {
+	if (!pairp(ts)) {
+		return reverse(acc)
+	} else {
+		return xaeT15SubstList(
+			alTail(ts),
+			bm,
+			alCons(func() any { if (alHead(ts) == nil) { return nil }; return xaeT15SubstMany(alHead(ts), bm) }(), acc),
+		)
+	}
+}
+
+// Zips sub-patterns `pats` with field types `ftys`, extending `env` with typed pattern bindings.
+// local
+func xaeT15BindPatZip(pats any, ftys any, env any, smap any) any {
+	if ((!pairp(pats)) || (!pairp(ftys))) {
+		return env
+	} else {
+		return xaeT15BindPatZip(
+			alTail(pats),
+			alTail(ftys),
+			xaeT15BindPatTy(alHead(pats), alHead(ftys), env, smap),
+			smap,
+		)
+	}
+}
+
+// Binds every sub-pattern in `pats` against one uniform element type `ety`.
+// local
+func xaeT15BindPatAll(pats any, ety any, env any, smap any) any {
+	if (!pairp(pats)) {
+		return env
+	} else {
+		return xaeT15BindPatAll(alTail(pats), ety, xaeT15BindPatTy(alHead(pats), ety, env, smap), smap)
+	}
+}
+
+// Binds pattern variables in `pat` against raw scrutinee type `scr-ty` after shadowing outer names.
+func xaeT15BindPatEnv(pat any, scrTy any, env any, ctx any) any {
+	env0 := xaeT15ShadowPatVars(pat, env)
+	return xaeT15BindPatTy(pat, scrTy, env0, alAt(ctx, 0))
+}
+
+// Walks pattern `pat` against `scr-ty`, populating typed variable entries in `env`.
+// local
+func xaeT15BindPatTy(pat any, scrTy any, env any, smap any) any {
+	if (symbolp(pat) && (!(pat == nil))) {
+		s := stringDowncase(alStr(pat))
+		if (alEqual(s, "_") ||
+			alEqual(s, "t") ||
+			alEqual(s, "nil") ||
+			((alLen(s) > 0) && (alAt(s, 0) == 58)) ||
+			(!(alGet(smap, alSym(alCat("__t15_ctor:", s))) == nil)) ||
+			(!(alGet(smap, alSym(alCat("__dvar:", s))) == nil))) {
+			return env
+		} else {
+			return alPut(env, s, scrTy)
+		}
+	} else if (!(pairp(pat) && alTruthy(xaeProperListP(pat)) && symbolp(alHead(pat)) && (!(alHead(pat) == nil)))) {
+		return env
+	} else {
+		hn := stringDowncase(alStr(alHead(pat)))
+		ps := alTail(pat)
+		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit") || alEqual(hn, "or")) {
+			return env
+		} else if (alEqual(hn, ":") && pairp(ps) && pairp(alTail(ps))) {
+			return xaeT15BindPatTy(alHead(ps), alHead(alTail(ps)), env, smap)
+		} else if (alEqual(hn, "cons") &&
+			pairp(ps) &&
+			pairp(alTail(ps)) &&
+			(alTail(alTail(ps)) == nil) &&
+			pairp(scrTy) &&
+			alTruthy(xaeProperListP(scrTy)) &&
+			symbolp(alHead(scrTy))) {
+			sh := stringDowncase(alStr(alHead(scrTy)))
+			if (alEqual(sh, "pair") && pairp(alTail(scrTy)) && pairp(alTail(alTail(scrTy)))) {
+				return xaeT15BindPatTy(
+					alHead(alTail(ps)),
+					nth(2, scrTy),
+					xaeT15BindPatTy(alHead(ps), alHead(alTail(scrTy)), env, smap),
+					smap,
+				)
+			} else if (alEqual(sh, "list") && pairp(alTail(scrTy))) {
+				return xaeT15BindPatTy(
+					alHead(alTail(ps)),
+					scrTy,
+					xaeT15BindPatTy(alHead(ps), alHead(alTail(scrTy)), env, smap),
+					smap,
+				)
+			} else {
+				return env
+			}
+		} else if ((alEqual(hn, "list") || alEqual(hn, "vec")) &&
+			pairp(scrTy) &&
+			alTruthy(xaeProperListP(scrTy)) &&
+			symbolp(alHead(scrTy)) &&
+			pairp(alTail(scrTy))) {
+			sh := stringDowncase(alStr(alHead(scrTy)))
+			if (alEqual(sh, hn) || (alEqual(hn, "vec") && alEqual(sh, "pvec"))) {
+				return xaeT15BindPatAll(ps, alHead(alTail(scrTy)), env, smap)
+			} else {
+				return env
+			}
+		} else {
+			ftys := xaeT15MatchVariantFtys(hn, scrTy, smap)
+			if (!(ftys == nil)) {
+				return xaeT15BindPatZip(ps, ftys, env, smap)
+			} else {
+				return env
+			}
+		}
+	}
+}
+
+// True when `test` is an unshadowed `t` or `else` default `cond` clause test.
+// local
+func xaeT15CondDefaultP(test any, env any) bool {
+	return (symbolp(test) &&
+		(!(test == nil)) &&
+		alTruthy(func() any {
+			s := stringDowncase(alStr(test))
+			return ((alEqual(s, "t") || alEqual(s, "else")) && (!(alHas(env, s))))
+		}()))
+}
+
+// Infers the shared raw surface type of an exhaustive `cond` whose clauses all agree on one non-nil type.
+// local
+func xaeT15InferCondRawTy(cls any, env any, ctx any, first any) any {
+	if (!pairp(cls)) {
+		return nil
+	} else {
+		cl := alHead(cls)
+		rem := alTail(cls)
+		if (!(pairp(cl) && alTruthy(xaeProperListP(cl)) && pairp(alTail(cl)))) {
+			return nil
+		} else {
+			ty := xaeT15InferSeqRawTy(alTail(cl), env, ctx)
+			if (ty == nil) {
+				return nil
+			} else if ((!(first == nil)) && (!(alEqual(xaeT15TyNormStr(ty), xaeT15TyNormStr(first))))) {
+				return nil
+			} else if (rem == nil) {
+				if alTruthy(xaeT15CondDefaultP(alHead(cl), env)) {
+					return ty
+				} else {
+					return nil
+				}
+			} else {
+				return xaeT15InferCondRawTy(
+					rem,
+					env,
+					ctx,
+					func() any { if (first == nil) { return ty }; return first }(),
+				)
+			}
+		}
+	}
+}
+
+// Extracts the body expression list of a `match` clause `(pat [:when guard] body...)`.
+// local
+func xaeT15MatchClBody(cl any) any {
+	rest := alTail(cl)
+	if (pairp(rest) &&
+		symbolp(alHead(rest)) &&
+		(!(alHead(rest) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(rest))), ":when") &&
+		pairp(alTail(rest))) {
+		return alTail(alTail(rest))
+	} else {
+		return rest
+	}
+}
+
+// Infers the shared raw surface type of a `match` whose clauses all agree on one non-nil type.
+// local
+func xaeT15InferMatchRawTy(scrTy any, cls any, env any, ctx any, first any) any {
+	if (!pairp(cls)) {
+		return first
+	} else {
+		cl := alHead(cls)
+		if (!(pairp(cl) && alTruthy(xaeProperListP(cl)) && pairp(alTail(cl)))) {
+			return nil
+		} else {
+			env2 := xaeT15BindPatEnv(alHead(cl), scrTy, env, ctx)
+			ty := xaeT15InferSeqRawTy(xaeT15MatchClBody(cl), env2, ctx)
+			if (ty == nil) {
+				return nil
+			} else if ((!(first == nil)) && (!(alEqual(xaeT15TyNormStr(ty), xaeT15TyNormStr(first))))) {
+				return nil
+			} else {
+				return xaeT15InferMatchRawTy(
+					scrTy,
+					alTail(cls),
+					env,
+					ctx,
+					func() any { if (first == nil) { return ty }; return first }(),
+				)
+			}
+		}
+	}
+}
+
+// Joins two branch raw surface types when both are non-nil and canonically equal.
+// local
+func xaeT15JoinRawTy(t1 any, t2 any) any {
+	if ((!(t1 == nil)) && (!(t2 == nil)) && alEqual(xaeT15TyNormStr(t1), xaeT15TyNormStr(t2))) {
+		return t1
+	} else {
+		return nil
+	}
+}
+
 // Infers a conservative raw surface type for a call form, matching the native monomorphizer (no untyped `cons`/`map`/empty `list`).
 // local
 func xaeT15InferCallRawTy(h string, args any, env any, ctx any) any {
@@ -4079,15 +4449,48 @@ func xaeT15InferCallRawTy(h string, args any, env any, ctx any) any {
 		return xaeT15InferSeqRawTy(args, env, ctx)
 	} else if alEqual(h, "if") {
 		if (xaeProperListLenLoop(args, 0) == 3) {
-			t1 := xaeT15InferRawTy(alHead(alTail(args)), env, ctx)
-			t2 := xaeT15InferRawTy(nth(2, args), env, ctx)
-			if ((!(t1 == nil)) && (!(t2 == nil)) && alEqual(xaeT15TyNormStr(t1), xaeT15TyNormStr(t2))) {
-				return t1
-			} else {
-				return nil
-			}
+			return xaeT15JoinRawTy(
+				xaeT15InferRawTy(alHead(alTail(args)), env, ctx),
+				xaeT15InferRawTy(nth(2, args), env, ctx),
+			)
 		} else {
 			return nil
+		}
+	} else if alEqual(h, "cond") {
+		return xaeT15InferCondRawTy(args, env, ctx, nil)
+	} else if (alEqual(h, "match") && pairp(args) && pairp(alTail(args))) {
+		return xaeT15InferMatchRawTy(xaeT15InferRawTy(alHead(args), env, ctx), alTail(args), env, ctx, nil)
+	} else if (alEqual(h, "if-some") && (xaeProperListLenLoop(args, 0) == 3)) {
+		env2 := xaeT15BindSomeEnv(alHead(args), env, ctx)
+		return xaeT15JoinRawTy(
+			xaeT15InferRawTy(alHead(alTail(args)), env2, ctx),
+			xaeT15InferRawTy(nth(2, args), env, ctx),
+		)
+	} else if (alEqual(h, "when-some") && pairp(args) && pairp(alTail(args))) {
+		tb := xaeT15InferSeqRawTy(alTail(args), xaeT15BindSomeEnv(alHead(args), env, ctx), ctx)
+		if (tb == nil) {
+			return nil
+		} else if (!(xaeT15UnwrapOptTy(tb, alAt(ctx, 0), 0) == nil)) {
+			return tb
+		} else {
+			return []any{alSym("?"), tb}
+		}
+	} else if (alEqual(h, "if-match") && (xaeProperListLenLoop(args, 0) == 4)) {
+		scrTy := xaeT15InferRawTy(alHead(alTail(args)), env, ctx)
+		env2 := xaeT15BindPatEnv(alHead(args), scrTy, env, ctx)
+		return xaeT15JoinRawTy(
+			xaeT15InferRawTy(nth(2, args), env2, ctx),
+			xaeT15InferRawTy(nth(3, args), env, ctx),
+		)
+	} else if (alEqual(h, "when-match") && pairp(args) && pairp(alTail(args)) && pairp(alTail(alTail(args)))) {
+		scrTy := xaeT15InferRawTy(alHead(alTail(args)), env, ctx)
+		tb := xaeT15InferSeqRawTy(alTail(alTail(args)), xaeT15BindPatEnv(alHead(args), scrTy, env, ctx), ctx)
+		if (tb == nil) {
+			return nil
+		} else if (!(xaeT15UnwrapOptTy(tb, alAt(ctx, 0), 0) == nil)) {
+			return tb
+		} else {
+			return []any{alSym("?"), tb}
 		}
 	} else if (alEqual(h, "funcall") &&
 		pairp(args) &&

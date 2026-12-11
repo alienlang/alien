@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 76 fns, 2 structs | 0 effectful]
+// [Alien pure view (ts) | 78 fns, 2 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -64,6 +64,8 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 import * as h2 from "./acr_h2";
+
+import * as h1x from "./http1_lex";
 
 export namespace acr_grpc_codec {
   // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
@@ -290,14 +292,19 @@ export namespace acr_grpc_codec {
     }
   }
 
-  /** Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit. */
+  /** Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on any non-digit or overflow. */
   export function parseDigits(s: string, i: bigint, n: bigint, acc: bigint): bigint {
     if ((i >= n)) {
       return acc;
     } else {
       const c = al_at(s, i);
       if (((c >= 48n) && (c <= 57n))) {
-        return parseDigits(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))));
+        const d = al_wrap((c - 48n));
+        if (((acc > 115292150460684697n) || ((acc === 115292150460684697n) && (d > 5n)))) {
+          return -1n;
+        } else {
+          return parseDigits(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + d)));
+        }
       } else {
         return -1n;
       }
@@ -781,25 +788,26 @@ export namespace acr_grpc_codec {
     );
   }
 
-  /** True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path). */
+  /** True for a valid RFC 9113 Section 8.3.1 :authority or host value (non-empty host[:port]). */
   // local
   function pseudoAuthorityOk(a: string): boolean {
-    const n = al_len(a);
-    return (
-      (n > 0n)
-        ? (
-          al_truthy(pathOkLoop(a, 0n, n))
-            ? (
-              al_bool((bytesFindByte(a, 0n, 64n) < 0n)) &&
-              (
-                al_bool((bytesFindByte(a, 0n, 47n) < 0n)) &&
-                (al_bool((bytesFindByte(a, 0n, 63n) < 0n)) && al_bool((bytesFindByte(a, 0n, 35n) < 0n)))
-              )
-            )
-            : null
-        )
-        : null
-    );
+    return ((al_len(a) > 0n) ? h1x.validHostValueP(a) : null);
+  }
+
+  /** True for message-framing/routing headers forbidden in trailers (RFC 9110 Section 6.5.1). */
+  // local
+  function gsForbiddenTrailerP(k: string): boolean {
+    return (al_equal(k, "content-length") || (al_equal(k, "host") || al_equal(k, "te")));
+  }
+
+  /** Parse a non-empty decimal content-length value, or -1 if malformed or overflowing. */
+  // local
+  function gsParseClen(v: string): bigint {
+    if ((al_len(v) === 0n)) {
+      return -1n;
+    } else {
+      return parseDigits(v, 0n, al_len(v), 0n);
+    }
   }
 
   /** True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS). */
@@ -873,8 +881,30 @@ export namespace acr_grpc_codec {
         return makeGsreqhdrsErr(ps, hs, "invalid header name");
       } else if (al_truthy(connSpecificP(k))) {
         return makeGsreqhdrsErr(ps, hs, ("connection-specific header " + k));
-      } else if ((al_equal(k, "te") && (!(al_equal(v, "trailers"))))) {
-        return makeGsreqhdrsErr(ps, hs, "te other than trailers");
+      } else if ((al_truthy(trailersP) && al_truthy(gsForbiddenTrailerP(k)))) {
+        return makeGsreqhdrsErr(ps, hs, ("forbidden trailer header " + k));
+      } else if (al_equal(k, "te")) {
+        if (((!(al_equal(v, "trailers"))) || frags.has("te"))) {
+          return makeGsreqhdrsErr(ps, hs, "te other than single trailers");
+        } else {
+          return gsParseHdrs(tail(pairs), trailersP, true, r, mapPut(frags, k, [v]));
+        }
+      } else if (((!al_truthy(trailersP)) && al_equal(k, "host"))) {
+        if ((frags.has("host") || (!al_truthy(pseudoAuthorityOk(v))))) {
+          return makeGsreqhdrsErr(ps, hs, "duplicate or invalid host header");
+        } else {
+          return gsParseHdrs(tail(pairs), trailersP, true, r, mapPut(frags, k, [v]));
+        }
+      } else if (((!al_truthy(trailersP)) && al_equal(k, "content-length"))) {
+        const n = gsParseClen(v);
+        const prev = al_map_get_or(frags, "content-length", null);
+        if ((n < 0n)) {
+          return makeGsreqhdrsErr(ps, hs, "invalid content-length");
+        } else if (((!(prev === null)) && (!(gsParseClen(head(prev)) === n)))) {
+          return makeGsreqhdrsErr(ps, hs, "conflicting content-length");
+        } else {
+          return gsParseHdrs(tail(pairs), trailersP, true, r, ((prev === null) ? mapPut(frags, k, [v]) : frags));
+        }
       } else {
         const prev = al_map_get_or(frags, k, null);
         const parts = ((prev === null) ? [v] : cons(v, cons((al_equal(k, "cookie") ? "; " : ", "), prev)));
@@ -887,6 +917,7 @@ export namespace acr_grpc_codec {
   export function gsReqHdrs(pairs: readonly [string, string][]): GsReqHdrs {
     const r = gsParseHdrs(pairs, null, null, makeGsreqhdrs("", new Map(), new Map()), new Map());
     const ps = gsreqhdrsPseudo(r);
+    const hs = gsreqhdrsHeaders(r);
     if ((!(al_equal(gsreqhdrsErr(r), "")))) {
       return r;
     } else if ((!(ps.has(":method") && ps.has(":scheme") && ps.has(":path")))) {
@@ -903,6 +934,10 @@ export namespace acr_grpc_codec {
         return gsreqhdrsWithErr(r, "invalid :path pseudo-header");
       } else if ((ps.has(":authority") && (!(al_truthy(pseudoAuthorityOk((ps.get(":authority") ?? null))))))) {
         return gsreqhdrsWithErr(r, "invalid :authority pseudo-header");
+      } else if ((ps.has(":authority") &&
+        hs.has("host") &&
+        (!(al_equal(stringDowncase((ps.get(":authority") ?? null)), stringDowncase((hs.get("host") ?? null))))))) {
+        return gsreqhdrsWithErr(r, "conflicting :authority and host");
       } else {
         return r;
       }

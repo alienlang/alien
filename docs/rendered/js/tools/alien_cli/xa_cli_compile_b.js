@@ -158,6 +158,7 @@ function xacMcHashedOptKeys() {
     "a64-lse",
     "a64-dotprod",
     "gc-size",
+    "gc-max-heap",
     "fp-contract",
     "acr",
     "runtime-set",
@@ -1023,6 +1024,23 @@ function xacDoCompileSt(opts, selfDir, t0, cachedFileSt) {
     return xacErrOpts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1n, t0);
   } else if ((!(xacDebugInfoErr(opts) === null))) {
     return xacErrOpts(opts, "cli", xacDebugInfoErr(opts), 1n, t0);
+  } else if (((!((opts.get("gc-max-heap") ?? null) === null)) && al_truthy(xacWasmTargetP(opts)))) {
+    return xacErrOpts(
+      opts,
+      "cli",
+      "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
+      1n,
+      t0
+    );
+  } else if (((!((opts.get("gc-max-heap") ?? null) === null)) &&
+    (al_truthy(xacObjModeP(opts)) || (!al_truthy(xacElfExeTargetP(opts)))))) {
+    return xacErrOpts(
+      opts,
+      "cli",
+      "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
+      1n,
+      t0
+    );
   } else if (((fileP === null) && (manP === null))) {
     return xacErrOpts(
       opts,

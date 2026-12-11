@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 60 fns, 8 structs | 9 effectful]
+// [Alien pure view (cpp) | 77 fns, 10 structs | 9 effectful]
 
 #include <any>
 #include <cstddef>
@@ -446,6 +446,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     std::string out; for (const auto& s : xs) out += al_str(s); return out;
   } else { (void)xs; return {}; }
 }
+inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }
 inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b) {
   if (start < 0 || static_cast<std::size_t>(start) >= s.size()) return -1;
   const auto pos = s.find(static_cast<char>(b & 255), static_cast<std::size_t>(start));
@@ -455,7 +456,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
 
 namespace acr_quic_tx {
 
-// export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-precompute-next-rx, ku-unprotect-1rtt, ku-unprotect-1rtt-cached, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
+// export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-precompute-next-rx, ku-unprotect-1rtt, ku-unprotect-1rtt-cached, qslotku, qslotku-tx-phase, qslotku-rx-phase, qslotku-updates, qslotku-first-tx-pn, qslotku-first-rx-pn, qslotku-tx-pkts, qslotku-rx-fails, qslotku-integ-limit, qslotku-conf-limit, qslotku-with-tx-pkts, qslotku-with-integ-limit, qslotku-with-conf-limit, skuopenres, skuopenres-status, skuopenres-pn, skuopenres-payload, skuopenres-b0, skuopenres-ku, skuopenres-rotate-tx, sku-empty, sku-init, sku-live-p, sku-can-initiate, sku-clear-prev!, sku-rotate-tx!, sku-inc-tx-pkts, sku-unprotect-1rtt, sku-commit-rx!, sku-protect-1rtt, sku-mig-finish-probe, sku-wipe!, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
 // namespace net = acr_net  (import acr_net)
 // namespace tls = acr_tls  (import acr_tls)
@@ -512,6 +513,53 @@ struct KuOpenRes {
 
 [[nodiscard]] inline KuOpenRes make_kuopenres(int64_t status, int64_t pn, std::string payload, int64_t b0, QKeyUp ku, std::string rx_key, std::string rx_iv, bool rotate_tx) {
   return KuOpenRes{std::move(status), std::move(pn), std::move(payload), std::move(b0), std::move(ku), std::move(rx_key), std::move(rx_iv), std::move(rotate_tx)};
+}
+
+/// Live 1-RTT connection key state backed by non-moving wipeable SecretSlots (zero GC traffic secrets/keys).
+struct QSlotKu {
+  int64_t cipher;
+  int64_t tx_sec_sl;
+  int64_t rx_sec_sl;
+  int64_t tx_phase;
+  int64_t rx_phase;
+  int64_t updates;
+  int64_t first_tx_pn;
+  int64_t first_rx_pn;
+  int64_t tx_key_sl;
+  std::string tx_iv;
+  int64_t tx_hp_sl;
+  std::string tx_hp;
+  int64_t rx_key_sl;
+  std::string rx_iv;
+  int64_t rx_hp_sl;
+  std::string rx_hp;
+  int64_t prev_rx_key_sl;
+  std::string prev_rx_iv;
+  int64_t next_rx_sec_sl;
+  int64_t next_rx_key_sl;
+  std::string next_rx_iv;
+  int64_t tx_pkts;
+  int64_t rx_fails;
+  int64_t integ_limit;
+  int64_t conf_limit;
+};
+
+[[nodiscard]] inline QSlotKu make_qslotku(int64_t cipher, int64_t tx_sec_sl, int64_t rx_sec_sl, int64_t tx_phase, int64_t rx_phase, int64_t updates, int64_t first_tx_pn, int64_t first_rx_pn, int64_t tx_key_sl, std::string tx_iv, int64_t tx_hp_sl, std::string tx_hp, int64_t rx_key_sl, std::string rx_iv, int64_t rx_hp_sl, std::string rx_hp, int64_t prev_rx_key_sl, std::string prev_rx_iv, int64_t next_rx_sec_sl, int64_t next_rx_key_sl, std::string next_rx_iv, int64_t tx_pkts, int64_t rx_fails, int64_t integ_limit, int64_t conf_limit) {
+  return QSlotKu{std::move(cipher), std::move(tx_sec_sl), std::move(rx_sec_sl), std::move(tx_phase), std::move(rx_phase), std::move(updates), std::move(first_tx_pn), std::move(first_rx_pn), std::move(tx_key_sl), std::move(tx_iv), std::move(tx_hp_sl), std::move(tx_hp), std::move(rx_key_sl), std::move(rx_iv), std::move(rx_hp_sl), std::move(rx_hp), std::move(prev_rx_key_sl), std::move(prev_rx_iv), std::move(next_rx_sec_sl), std::move(next_rx_key_sl), std::move(next_rx_iv), std::move(tx_pkts), std::move(rx_fails), std::move(integ_limit), std::move(conf_limit)};
+}
+
+/// Outcome of 1-RTT SecretSlot unprotect: status 0 auth fail, 1 cur/prev ok, 2 candidate KU authenticated.
+struct SkuOpenRes {
+  int64_t status;
+  int64_t pn;
+  std::string payload;
+  int64_t b0;
+  QSlotKu ku;
+  bool rotate_tx;
+};
+
+[[nodiscard]] inline SkuOpenRes make_skuopenres(int64_t status, int64_t pn, std::string payload, int64_t b0, QSlotKu ku, bool rotate_tx) {
+  return SkuOpenRes{std::move(status), std::move(pn), std::move(payload), std::move(b0), std::move(ku), std::move(rotate_tx)};
 }
 
 /// Outcome of processing one TLS 1.3 handshake message inside QUIC CRYPTO frames.
@@ -894,6 +942,357 @@ struct FillStep {
     "",
     ""
   );
+}
+
+/// RFC 8446 / 9001 HkdfLabel wire encoding for secret-slot-hkdf-expand / -iv12.
+// local
+[[nodiscard]] std::string sku_hkdf_info(int64_t out_len, std::string label) {
+  const auto full = al_cat("tls13 ", label);
+  return al_cat(al_bytes_byte((al_shr(out_len, int64_t{8}) & int64_t{255})), al_bytes_byte((out_len & int64_t{255})), al_bytes_byte(al_len(full)), full, al_bytes_byte(int64_t{0}));
+}
+
+/// Hash algorithm ID (1=SHA-256, 2=SHA-384) and secret length (32/48) for cipher.
+// local
+[[nodiscard]] int64_t sku_halg(int64_t cipher) {
+  if (cipher == qc::cipher_aes_256_gcm()) {
+    return int64_t{2};
+  } else {
+    return int64_t{1};
+  }
+}
+
+/// Secret length in bytes (48 for AES-256-GCM-SHA384, 32 otherwise).
+// local
+[[nodiscard]] int64_t sku_seclen(int64_t cipher) {
+  if (cipher == qc::cipher_aes_256_gcm()) {
+    return int64_t{48};
+  } else {
+    return int64_t{32};
+  }
+}
+
+/// Wipe a SecretSlot handle if positive and live.
+// local
+[[nodiscard]] bool wipe_if(int64_t h) {
+  if ((h > int64_t{0}) && al_truthy(secret_slot_live_p(h))) {
+    return al_truthy(secret_slot_wipe_bang(h));
+  } else {
+    return false;
+  }
+}
+
+/// Empty SecretSlot 1-RTT key state prior to handshake completion.
+[[nodiscard]] QSlotKu sku_empty() {
+  return make_qslotku(
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{-1},
+    int64_t{0},
+    int64_t{0},
+    "",
+    int64_t{0},
+    "",
+    int64_t{0},
+    "",
+    int64_t{0},
+    "",
+    int64_t{0},
+    "",
+    int64_t{0},
+    int64_t{0},
+    "",
+    int64_t{0},
+    int64_t{0},
+    int64_t{4503599627370496LL},
+    int64_t{8388608}
+  );
+}
+
+/// True iff live 1-RTT TX and RX AEAD SecretSlots are installed.
+[[nodiscard]] bool sku_live_p(QSlotKu sk) {
+  return ((sk.tx_key_sl > int64_t{0}) &&
+    al_truthy(secret_slot_live_p(sk.tx_key_sl)) &&
+    (sk.rx_key_sl > int64_t{0}) &&
+    al_truthy(secret_slot_live_p(sk.rx_key_sl)));
+}
+
+/// Initialize QSlotKu from initial 1-RTT application traffic secrets, moving all keys/secrets into SecretSlots
+/// and precomputing the next RX key phase directly SecretSlot -> SecretSlot.
+[[nodiscard]] QSlotKu sku_init(int64_t cipher, std::string tx_sec, std::string rx_sec) {
+  const auto halg = ((al_len(rx_sec) == int64_t{48}) ? int64_t{2} : int64_t{1});
+  const auto hl = al_len(rx_sec);
+  const auto kl = qc::quic_key_len(cipher);
+  const auto t_ss = secret_slot_from_bytes(tx_sec);
+  const auto r_ss = secret_slot_from_bytes(rx_sec);
+  const auto t_ks = secret_slot_hkdf_expand(halg, t_ss, sku_hkdf_info(kl, "quic key"), kl);
+  const auto t_iv = secret_slot_hkdf_iv12(halg, t_ss, sku_hkdf_info(int64_t{12}, "quic iv"));
+  const auto r_ks = secret_slot_hkdf_expand(halg, r_ss, sku_hkdf_info(kl, "quic key"), kl);
+  const auto r_iv = secret_slot_hkdf_iv12(halg, r_ss, sku_hkdf_info(int64_t{12}, "quic iv"));
+  const auto aes128 = (cipher == qc::cipher_aes_128_gcm());
+  const auto t_hps = al_if(al_truthy(aes128), [&]() { return secret_slot_hkdf_expand(halg, t_ss, sku_hkdf_info(int64_t{16}, "quic hp"), int64_t{16}); }, [&]() { return int64_t{0}; });
+  const auto t_hp = al_if(al_truthy(aes128), [&]() { return ""; }, [&]() { return qc::quic_hkdf_label(tx_sec, "quic hp", kl); });
+  const auto r_hps = al_if(al_truthy(aes128), [&]() { return secret_slot_hkdf_expand(halg, r_ss, sku_hkdf_info(int64_t{16}, "quic hp"), int64_t{16}); }, [&]() { return int64_t{0}; });
+  const auto r_hp = al_if(al_truthy(aes128), [&]() { return ""; }, [&]() { return qc::quic_hkdf_label(rx_sec, "quic hp", kl); });
+  const auto nr_ss = secret_slot_hkdf_expand(halg, r_ss, sku_hkdf_info(hl, "quic ku"), hl);
+  const auto nr_ks = secret_slot_hkdf_expand(halg, nr_ss, sku_hkdf_info(kl, "quic key"), kl);
+  const auto nr_iv = secret_slot_hkdf_iv12(halg, nr_ss, sku_hkdf_info(int64_t{12}, "quic iv"));
+  return make_qslotku(
+    cipher,
+    t_ss,
+    r_ss,
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    t_ks,
+    t_iv,
+    t_hps,
+    t_hp,
+    r_ks,
+    r_iv,
+    r_hps,
+    r_hp,
+    int64_t{0},
+    "",
+    nr_ss,
+    nr_ks,
+    nr_iv,
+    int64_t{0},
+    int64_t{0},
+    qc::quic_aead_integ_limit(cipher),
+    qc::quic_aead_conf_limit(cipher)
+  );
+}
+
+/// True when local 1-RTT Key Update initiation is permitted per RFC 9001 Section 6.2.
+[[nodiscard]] bool sku_can_initiate(QSlotKu sk, int64_t largest_acked) {
+  return (sku_live_p(sk) &&
+    (sk.tx_sec_sl > int64_t{0}) &&
+    al_truthy(secret_slot_live_p(sk.tx_sec_sl)) &&
+    (sk.tx_phase == sk.rx_phase) &&
+    (sk.first_tx_pn >= int64_t{0}) &&
+    (largest_acked >= sk.first_tx_pn));
+}
+
+/// Deterministically wipe and clear previous-phase 1-RTT RX SecretSlot once 3-PTO window expires.
+[[nodiscard]] QSlotKu sku_clear_prev_bang(QSlotKu sk) {
+  const auto psl = sk.prev_rx_key_sl;
+  if (psl <= int64_t{0}) {
+    return sk;
+  } else {
+    [[maybe_unused]] const auto _w = wipe_if(psl);
+    return qslotku_with_prev_rx_iv(qslotku_with_prev_rx_key_sl(sk, int64_t{0}), "");
+  }
+}
+
+/// Advance local 1-RTT TX SecretSlots to the next key phase directly SecretSlot -> SecretSlot, wiping old TX slots.
+[[nodiscard]] QSlotKu sku_rotate_tx_bang(QSlotKu sk, int64_t next_pn) {
+  const auto cipher = sk.cipher;
+  const auto old_ss = sk.tx_sec_sl;
+  const auto old_ks = sk.tx_key_sl;
+  const auto hl = sku_seclen(cipher);
+  const auto halg = sku_halg(cipher);
+  const auto kl = qc::quic_key_len(cipher);
+  const auto nss = secret_slot_hkdf_expand(halg, old_ss, sku_hkdf_info(hl, "quic ku"), hl);
+  const auto nks = secret_slot_hkdf_expand(halg, nss, sku_hkdf_info(kl, "quic key"), kl);
+  const auto niv = secret_slot_hkdf_iv12(halg, nss, sku_hkdf_info(int64_t{12}, "quic iv"));
+  [[maybe_unused]] const auto _w1 = wipe_if(old_ks);
+  [[maybe_unused]] const auto _w2 = wipe_if(old_ss);
+  return make_qslotku(
+    cipher,
+    nss,
+    sk.rx_sec_sl,
+    (sk.tx_phase ^ int64_t{1}),
+    sk.rx_phase,
+    sk.updates,
+    next_pn,
+    sk.first_rx_pn,
+    nks,
+    niv,
+    sk.tx_hp_sl,
+    sk.tx_hp,
+    sk.rx_key_sl,
+    sk.rx_iv,
+    sk.rx_hp_sl,
+    sk.rx_hp,
+    sk.prev_rx_key_sl,
+    sk.prev_rx_iv,
+    sk.next_rx_sec_sl,
+    sk.next_rx_key_sl,
+    sk.next_rx_iv,
+    int64_t{0},
+    sk.rx_fails,
+    sk.integ_limit,
+    sk.conf_limit
+  );
+}
+
+/// Increment the count of packets encrypted under the current 1-RTT TX SecretSlot.
+[[nodiscard]] QSlotKu sku_inc_tx_pkts(QSlotKu sk) {
+  return qslotku_with_tx_pkts(sk, al_fx_add(sk.tx_pkts, int64_t{1}));
+}
+
+/// Record one 1-RTT AEAD authentication failure without mutating any SecretSlot.
+// local
+[[nodiscard]] SkuOpenRes sku_fail(QSlotKu sk) {
+  return make_skuopenres(
+    int64_t{0},
+    int64_t{-1},
+    "",
+    int64_t{0},
+    qslotku_with_rx_fails(sk, al_fx_add(sk.rx_fails, int64_t{1})),
+    nullptr
+  );
+}
+
+/// Unprotect a 1-RTT packet using SecretSlot current/prev/next keys WITHOUT committing a candidate Key Update
+/// until caller passes state/reserved-bit/dup-PN checks (zero SecretSlot mutation on rejected candidate).
+[[nodiscard]] SkuOpenRes sku_unprotect_1rtt(QSlotKu sk, std::string pkt, int64_t pnoff, int64_t end, int64_t largest) {
+  if (!sku_live_p(sk)) {
+    return sku_fail(sk);
+  } else {
+    const auto cipher = sk.cipher;
+    const auto u = qc::unmask_short_slot_cipher(cipher, pkt, pnoff, end, sk.rx_hp_sl, sk.rx_hp, largest);
+    if (al_is_null(u)) {
+      return sku_fail(sk);
+    } else {
+      const auto pn = qc::unmaskedshort_pn(u);
+      const auto b0 = qc::unmaskedshort_b0(u);
+      const auto kp = (al_shr(b0, int64_t{2}) & int64_t{1});
+      const auto rxp = sk.rx_phase;
+      if (kp == rxp) {
+        const auto pt = qc::open_short_slot_unmasked(cipher, pkt, u, end, sk.rx_key_sl, sk.rx_iv);
+        if (al_is_null(pt)) {
+          return sku_fail(sk);
+        } else {
+          const auto sk2 = al_if((pn < sk.first_rx_pn), [&]() { return qslotku_with_first_rx_pn(sk, pn); }, [&]() { return sk; });
+          return make_skuopenres(int64_t{1}, pn, pt, b0, sk2, nullptr);
+        }
+      } else if (pn < sk.first_rx_pn) {
+        if (sk.prev_rx_key_sl > int64_t{0}) {
+          const auto pt = qc::open_short_slot_unmasked(cipher, pkt, u, end, sk.prev_rx_key_sl, sk.prev_rx_iv);
+          if (al_is_null(pt)) {
+            return sku_fail(sk);
+          } else {
+            return make_skuopenres(int64_t{1}, pn, pt, b0, sk, nullptr);
+          }
+        } else {
+          return sku_fail(sk);
+        }
+      } else if ((sk.next_rx_key_sl <= int64_t{0}) || (!al_truthy(secret_slot_live_p(sk.next_rx_key_sl)))) {
+        return sku_fail(sk);
+      } else {
+        const auto pt = qc::open_short_slot_unmasked(cipher, pkt, u, end, sk.next_rx_key_sl, sk.next_rx_iv);
+        if (al_is_null(pt)) {
+          return sku_fail(sk);
+        } else {
+          return make_skuopenres(int64_t{2}, pn, pt, b0, sk, (!(sk.tx_phase == kp)));
+        }
+      }
+    }
+  }
+}
+
+/// Commit an authenticated candidate 1-RTT Key Update: wipes old rx-sec & old prev-rx-key SecretSlots,
+/// moves current rx-key into prev-rx-key, promotes next-rx -> current, precomputes fresh next-rx directly
+/// SecretSlot -> SecretSlot, and rotates TX if rotate-tx is true.
+[[nodiscard]] QSlotKu sku_commit_rx_bang(QSlotKu sk, int64_t pn, bool rot_tx, int64_t next_tx_pn) {
+  const auto cipher = sk.cipher;
+  const auto hl = sku_seclen(cipher);
+  const auto halg = sku_halg(cipher);
+  const auto kl = qc::quic_key_len(cipher);
+  const auto new_rx_ss = sk.next_rx_sec_sl;
+  const auto new_rx_ks = sk.next_rx_key_sl;
+  const auto new_rx_iv = sk.next_rx_iv;
+  [[maybe_unused]] const auto _w1 = wipe_if(sk.rx_sec_sl);
+  [[maybe_unused]] const auto _w2 = wipe_if(sk.prev_rx_key_sl);
+  const auto nn_ss = secret_slot_hkdf_expand(halg, new_rx_ss, sku_hkdf_info(hl, "quic ku"), hl);
+  const auto nn_ks = secret_slot_hkdf_expand(halg, nn_ss, sku_hkdf_info(kl, "quic key"), kl);
+  const auto nn_iv = secret_slot_hkdf_iv12(halg, nn_ss, sku_hkdf_info(int64_t{12}, "quic iv"));
+  const auto sk1 = make_qslotku(
+    cipher,
+    sk.tx_sec_sl,
+    new_rx_ss,
+    sk.tx_phase,
+    (sk.rx_phase ^ int64_t{1}),
+    al_fx_add(sk.updates, int64_t{1}),
+    sk.first_tx_pn,
+    pn,
+    sk.tx_key_sl,
+    sk.tx_iv,
+    sk.tx_hp_sl,
+    sk.tx_hp,
+    new_rx_ks,
+    new_rx_iv,
+    sk.rx_hp_sl,
+    sk.rx_hp,
+    sk.rx_key_sl,
+    sk.rx_iv,
+    nn_ss,
+    nn_ks,
+    nn_iv,
+    sk.tx_pkts,
+    sk.rx_fails,
+    sk.integ_limit,
+    sk.conf_limit
+  );
+  if (rot_tx) {
+    return sku_rotate_tx_bang(sk1, next_tx_pn);
+  } else {
+    return sk1;
+  }
+}
+
+/// Protect a 1-RTT short header packet directly from QSlotKu TX SecretSlots (optional 1200 B path padding).
+[[nodiscard]] std::string sku_protect_1rtt(QSlotKu sk, std::string dcid, int64_t pn, int64_t la, std::string raw, bool pad_path) {
+  if (!sku_live_p(sk)) {
+    return "";
+  } else {
+    const auto payload = al_if(pad_path, [&]() { return w::pad_short_1200(raw, al_len(dcid), pn, la); }, [&]() { return raw; });
+    return qc::protect_short_slot_cipher(
+      sk.cipher,
+      sk.tx_phase,
+      dcid,
+      pn,
+      la,
+      payload,
+      sk.tx_key_sl,
+      sk.tx_iv,
+      sk.tx_hp_sl,
+      sk.tx_hp
+    );
+  }
+}
+
+/// Build a padded migration probe packet directly from QSlotKu TX SecretSlots if anti-amplification permits.
+[[nodiscard]] std::pair<qcc::Qpath, bool> sku_mig_finish_probe(qcc::Qpath p1, QSlotKu sk, std::string dcid, int64_t pn, int64_t la, std::string raw) {
+  const auto ppkt = sku_protect_1rtt(sk, dcid, pn, la, raw, al_truthy(qcc::path_amp_ok(p1, int64_t{1200})));
+  const auto ok = al_and(
+    (al_len(ppkt) > int64_t{0}),
+    [&]() -> AlVal {
+      return qcc::path_amp_ok(p1, al_len(ppkt));
+    }
+  );
+  return std::pair<qcc::Qpath, bool>{al_if(al_truthy(ok), [&]() { return qcc::qpath_with_probe(qcc::path_add_tx(p1, al_len(ppkt)), ppkt); }, [&]() { return p1; }), ok};
+}
+
+/// Deterministically wipe (store-rel + fence) every live SecretSlot owned by QSlotKu.
+[[nodiscard]] QSlotKu sku_wipe_bang(QSlotKu sk) {
+  [[maybe_unused]] const auto _1 = wipe_if(sk.tx_sec_sl);
+  [[maybe_unused]] const auto _2 = wipe_if(sk.rx_sec_sl);
+  [[maybe_unused]] const auto _3 = wipe_if(sk.tx_key_sl);
+  [[maybe_unused]] const auto _4 = wipe_if(sk.rx_key_sl);
+  [[maybe_unused]] const auto _5 = wipe_if(sk.prev_rx_key_sl);
+  [[maybe_unused]] const auto _6 = wipe_if(sk.next_rx_sec_sl);
+  [[maybe_unused]] const auto _7 = wipe_if(sk.next_rx_key_sl);
+  [[maybe_unused]] const auto _8 = wipe_if(sk.tx_hp_sl);
+  [[maybe_unused]] const auto _9 = wipe_if(sk.rx_hp_sl);
+  return sku_empty();
 }
 
 /// Construct an error handshake step result.

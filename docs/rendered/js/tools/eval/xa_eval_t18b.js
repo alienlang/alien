@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 227 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 229 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3174,6 +3174,75 @@ function xaeT18bInferTy(e, env, tpset, ctx) {
   }
 }
 
+/** Infers the shared raw surface type of an exhaustive `cond` under `xae-t18b-infer-ty`. */
+// local
+function xaeT18bInferCond(cls, env, tpset, ctx, first) {
+  if ((!pairp(cls))) {
+    return null;
+  } else {
+    const cl = head(cls);
+    const rem = tail(cls);
+    if ((!(pairp(cl) && al_truthy(xaeProperListP(cl)) && pairp(tail(cl))))) {
+      return null;
+    } else {
+      const ty = xaeT18bInferSeq(tail(cl), env, tpset, ctx);
+      if ((ty === null)) {
+        return null;
+      } else if (((!(first === null)) &&
+        (!(al_equal(stringDowncase(xaeFormatSexp(ty)), stringDowncase(xaeFormatSexp(first))))))) {
+        return null;
+      } else if ((rem === null)) {
+        if ((symbolp(head(cl)) &&
+          (!(head(cl) === null)) &&
+          al_truthy((() => {
+            const s = stringDowncase(al_str(head(cl)));
+            return ((al_equal(s, "t") || al_equal(s, "else")) && al_bool((!env.has(s))));
+          })()))) {
+          return ty;
+        } else {
+          return null;
+        }
+      } else {
+        return xaeT18bInferCond(rem, env, tpset, ctx, ((first === null) ? ty : first));
+      }
+    }
+  }
+}
+
+/** Infers the shared raw surface type of a `match` under `xae-t18b-infer-ty`. */
+// local
+function xaeT18bInferMatch(cls, env, tpset, ctx, first) {
+  if ((!pairp(cls))) {
+    return first;
+  } else {
+    const cl = head(cls);
+    if ((!(pairp(cl) && al_truthy(xaeProperListP(cl)) && pairp(tail(cl))))) {
+      return null;
+    } else {
+      const env2 = xaeT18bShadowPat(head(cl), env);
+      const rest = tail(cl);
+      const body = (
+        (pairp(rest) &&
+          symbolp(head(rest)) &&
+          (!(head(rest) === null)) &&
+          al_equal(stringDowncase(al_str(head(rest))), ":when") &&
+          pairp(tail(rest)))
+          ? tail(tail(rest))
+          : rest
+      );
+      const ty = xaeT18bInferSeq(body, env2, tpset, ctx);
+      if ((ty === null)) {
+        return null;
+      } else if (((!(first === null)) &&
+        (!(al_equal(stringDowncase(xaeFormatSexp(ty)), stringDowncase(xaeFormatSexp(first))))))) {
+        return null;
+      } else {
+        return xaeT18bInferMatch(tail(cls), env, tpset, ctx, ((first === null) ? ty : first));
+      }
+    }
+  }
+}
+
 /** Infers the raw surface type of a call or special form for `pack-dyn` and `:where` auditing. */
 // local
 /** @param {string} h */
@@ -3219,6 +3288,10 @@ function xaeT18bInferCall(h, args, env, tpset, ctx) {
     } else {
       return null;
     }
+  } else if (al_equal(h, "cond")) {
+    return xaeT18bInferCond(args, env, tpset, ctx, null);
+  } else if ((al_equal(h, "match") && pairp(args) && pairp(tail(args)))) {
+    return xaeT18bInferMatch(tail(args), env, tpset, ctx, null);
   } else if ((al_equal(h, "car") ||
     al_equal(h, "first") ||
     al_equal(h, "list-head-or") ||

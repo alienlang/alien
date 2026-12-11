@@ -924,6 +924,38 @@
            (if (== (and tk 63) 0)
              (call-void "rt_acr_reactor_steal_poll_peers" w 0 0 0))))))))
 
+;; Build the epoll/futex blocking sleep tail for xa-acr-rt-sched-worker-idle (keeps each helper under 150 LOC).
+(def- xa-acr-rt-sched-worker-sleep ()
+  '(if (== smode 2)
+    (impl (acr-no-reactor (progn)) (portable
+      (store i64 (i64->ptr oa_i) 0 0)
+      (call-void "rt_acr_reactor_poll_shard" w 1 min_dl 1 oa_i)
+      (if (!= cand 0)
+        (progn
+          (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1)
+          (store i64 (i64->ptr lg_p) 0 4)))
+      (store-rel i64 (i64->ptr w) 176 0)
+      (call-void "rt_acr_sleep_bit" (load i64 (i64->ptr w) 72) 0)
+      (set! act (load i64 (i64->ptr oa_i) 0))
+      (if (== act 0) (continue))))
+    (progn
+      (if (> min_dl 0)
+        (let* ((sec i64 (udiv min_dl 1000000000))
+               (nsec i64 (- min_dl (* sec 1000000000)))
+               (tsp ptr (i64->ptr ts_i)))
+          ;; WAIT_BITSET_PRIVATE takes an absolute monotonic deadline.
+          (store i64 tsp 0 sec)
+          (store i64 tsp 8 nsec)
+          (sys-void futex (+ w 32) 137 wseq_s ts_i 0 -1))
+        (sys-void futex (+ w 32) 128 wseq_s 0 0 0))
+      (if (!= cand 0)
+        (progn
+          (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1)
+          (store i64 (i64->ptr lg_p) 0 4)))
+      (store-rel i64 (i64->ptr w) 176 0)
+      (call-void "rt_acr_sleep_bit" (load i64 (i64->ptr w) 72) 0)
+      (continue))))
+
 ;; Build the idle recheck and sleep path.
 (def- xa-acr-rt-sched-worker-idle ()
   ;; Unified Dekker sleep (smode=2 integrated epoll_pwait, smode=1 futex_wait):
@@ -945,6 +977,7 @@
           (progn
             (store i64 tdp 0 0)
             (xadd i64 (i64->ptr (sym-addr "acr_tc_attached")) 0 td))))
+      (call-void "rt_acr_sleep_bit" (load i64 (i64->ptr w) 72) 1)
       (let-mv ((_sf_old i64) (_sf_ok b1)) (cas i64 (i64->ptr w) 176 0 smode)
         (call-void "rt_spin_lock" w)
         ,(xa-acr-cl-flush-load-locked-form 'w 'tc)
@@ -964,6 +997,7 @@
                        (!= (load-acq i64 (i64->ptr (sym-addr "acr_sim_started")) 0) 0)))
             (progn
               (store-rel i64 (i64->ptr w) 176 0)
+              (call-void "rt_acr_sleep_bit" (load i64 (i64->ptr w) 72) 0)
               (continue))))
         ;; Dekker recheck for futex mode: if an epoll waiter arrived on our shard before cas(w+176, 0, 1),
         ;; abort futex sleep and loop to enter smode=2 (epoll_pwait).
@@ -971,6 +1005,7 @@
           (if (and (== smode 1) (== sim 0) (!= (call "rt_acr_reactor_shard_has_waiters" w) 0))
             (progn
               (store-rel i64 (i64->ptr w) 176 0)
+              (call-void "rt_acr_sleep_bit" (load i64 (i64->ptr w) 72) 0)
               (continue)))))
         (let* ((lg_p i64 (+ (load i64 (i64->ptr w) 48) 124080))
                (lg i64 (load i64 (i64->ptr lg_p) 0))
@@ -981,7 +1016,7 @@
             (progn
               (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 1)
               (fence)))
-          (set! act (call "rt_acr_try_steal" w))
+          (set! act (call "rt_acr_try_steal" w 1))
           (impl (acr-no-reactor (progn)) (portable
             (if (and (== act 0) (== sim 0))
               (progn
@@ -991,7 +1026,8 @@
           (if (!= act 0)
             (progn
               (if (!= cand 0) (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1))
-              (store-rel i64 (i64->ptr w) 176 0))
+              (store-rel i64 (i64->ptr w) 176 0)
+              (call-void "rt_acr_sleep_bit" (load i64 (i64->ptr w) 72) 0))
             (let* ((seen i64 (load i64 (i64->ptr w) 168))
                    ;; A thief tracking a peer backlog or a stalled runnext actor (w+168 bit 1, set by
                    ;; rt_acr_try_steal) or still lingering after an idle wake naps at most 250 us, so it can rob
@@ -1045,33 +1081,7 @@
                   (let ((tdo i64 (call "rt_acr_old_trim_due")))
                     (if (and (> tdo 0) (or (== min_dl 0) (< tdo min_dl))) (set! min_dl tdo)))))
               (set! ran 0)
-              (if (== smode 2)
-                (impl (acr-no-reactor (progn)) (portable
-                  (store i64 (i64->ptr oa_i) 0 0)
-                  (call-void "rt_acr_reactor_poll_shard" w 1 min_dl 1 oa_i)
-                  (if (!= cand 0)
-                    (progn
-                      (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1)
-                      (store i64 (i64->ptr lg_p) 0 4)))
-                  (store-rel i64 (i64->ptr w) 176 0)
-                  (set! act (load i64 (i64->ptr oa_i) 0))
-                  (if (== act 0) (continue))))
-                (progn
-                  (if (> min_dl 0)
-                    (let* ((sec i64 (udiv min_dl 1000000000))
-                           (nsec i64 (- min_dl (* sec 1000000000)))
-                           (tsp ptr (i64->ptr ts_i)))
-                      ;; WAIT_BITSET_PRIVATE takes an absolute monotonic deadline.
-                      (store i64 tsp 0 sec)
-                      (store i64 tsp 8 nsec)
-                      (sys-void futex (+ w 32) 137 wseq_s ts_i 0 -1))
-                    (sys-void futex (+ w 32) 128 wseq_s 0 0 0))
-                  (if (!= cand 0)
-                    (progn
-                      (xadd i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0 -1)
-                      (store i64 (i64->ptr lg_p) 0 4)))
-                  (store-rel i64 (i64->ptr w) 176 0)
-                  (continue))))))))))
+              ,(xa-acr-rt-sched-worker-sleep))))))))
 
 ;; Build the YIELD_PARK / YIELD_PARK_RECV commit, TC/stack detachment, and Dekker lane recheck.
 (def- xa-acr-rt-sched-worker-park ()
@@ -1288,7 +1298,7 @@
             (spin-hint)
             (if (== (and sp 255) 255)
               (progn
-                (set! act (call "rt_acr_try_steal" w))
+                (set! act (call "rt_acr_try_steal" w 0))
                 (if (!= act 0) (break))))
             (set! sp (+ sp 1)))
           (let-mv ((_sp_old i64) (_sp_ok b1)) (cas i64 (i64->ptr spa) 0 w 0)
@@ -1322,6 +1332,9 @@
         (store i64 (i64->ptr w) 48 tc)
         (store i64 (i64->ptr (+ tc 122888)) 0 0)
         (store i64 (i64->ptr (+ tc 122896)) 0 w)
+        ;; Pre-touch both 4 KiB snapshot pages (steal +114688, peer-stall +118784) to avoid CoW zero-page faults.
+        (store i64 (i64->ptr (+ tc 114688)) 0 0)
+        (store i64 (i64->ptr (+ tc 118784)) 0 0)
         (store-rel i64 (i64->ptr w) 64 1)
         (sys-void futex (+ w 64) 129 2147483647 0 0 0)
         (while (== 1 1)
@@ -1332,9 +1345,9 @@
                 (sim i64 (load i64 (i64->ptr w) 184)))
             ,(xa-acr-rt-sched-worker-select)
             ,(xa-acr-rt-sched-worker-poll)
-            ;; Work-stealing: when local runq is empty, probe victims (rt_acr_try_steal gates on depth and progress).
+            ;; Work-stealing: bounded rotating probe when active (full scan runs on final Dekker pre-sleep pass).
             (if (== act 0)
-              (set! act (call "rt_acr_try_steal" w)))
+              (set! act (call "rt_acr_try_steal" w 0)))
             ,(xa-acr-rt-sched-worker-spin)
             ,(xa-acr-rt-sched-worker-idle)
             (set! ran 1)
@@ -1733,10 +1746,10 @@
         (let* ((ncpu i64 (call "rt_w2p_count_online_cpus"))
                (def_w i64 (if (<= ncpu 0) 1 (if (> ncpu 4) 4 ncpu)))
                (sim_seed i64 (call "rt_acr_parse_sim_seed"))
-               (nw_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_workers")) 18 def_w 1 64))
+               (nw_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_workers")) 18 def_w 1 256))
                (nw i64 (if (!= sim_seed 0) 1 nw_env))
                ;; Budget of GC-grown nurseries under the automatic policy (rt_acr_nursery_auto): 4 MiB per worker,
-               ;; at least 32 MiB (at most 256 MiB at the 64-worker maximum).
+               ;; at least 32 MiB (up to 1 GiB at the 256-worker maximum).
                (nur_budget i64 (if (< nw 8) 33554432 (* nw 4194304)))
                (budget i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_budget")) 17 2000 1 100000000))
                (stk_kb i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_stack_kb")) 19 256 64 2048))
@@ -1754,7 +1767,8 @@
                                  guard_bytes))
                (max_live i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_max_live")) 19 100000 1 1000000))
                (max_mbox i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_max_mbox")) 19 1000000 1 100000000))
-               (pool_cap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_pool_cap")) 19 256 0 256))
+               (pool_cap_def i64 (if (> nw 32) (if (> (shl nw 3) 1024) 1024 (shl nw 3)) 256))
+               (pool_cap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_pool_cap")) 19 pool_cap_def 0 1024))
                (steal_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_work_steal")) 21 1 0 1))
                (steal_en i64 (if (!= sim_seed 0) 0 steal_env))
                ;; Slab slots rely on the software stack limit (TC+504) and its guard margin; ALIEN_ACR_GUARD_PAGES=1
@@ -1766,14 +1780,17 @@
                (nur_bytes i64 (if (== (arch-id) 1)
                                 (and (+ (* nur_kb 1024) 16383) -16384)
                                 (and (+ (* nur_kb 1024) 4095) -4096)))
-               ;; Attached-TC cache: up to this many slab actors keep a pooled TC while parked in recv; beyond it a
-               ;; recv park detaches the TC into the actor's compact in-slot block (0 = always detach).
-               (tc_cache i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_tc_cache")) 19 1024 0 1000000))
-               ;; Page-size-aware ACR message-node pool cap: default 16 MiB (4,096 x 4 KiB x64, 1,024 x 16 KiB AArch64).
-               (msg_cap_def i64 (if (== (arch-id) 1) 1024 4096))
+               ;; Attached-TC cache: 1024 up to 128 workers, scaling at 8 * nw beyond 128 workers (up to 2048 at 256w).
+               (tc_cache_def i64 (if (> nw 128) (shl nw 3) 1024))
+               (tc_cache i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_tc_cache")) 19 tc_cache_def 0 1000000))
+               ;; Page-size-aware ACR message-node pool cap: 16 MiB up to 8 workers, scaling gently with nw up to 65536 nodes.
+               (msg_cap_base i64 (if (== (arch-id) 1) 1024 4096))
+               (msg_cap_s i64 (if (> nw 8) (* msg_cap_base (shr (+ nw 7) 3)) msg_cap_base))
+               (msg_cap_def i64 (if (> msg_cap_s 65536) 65536 msg_cap_s))
                (msg_cap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_msg_pool_cap")) 23 msg_cap_def 0 65536))
-               ;; Byte-capped ACR old-gen slab pool cap: default 64 MiB (0 disables pooling).
-               (old_cap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_old_pool_cap")) 23 67108864 0 1073741824))
+               ;; Byte-capped ACR old-gen slab pool cap: 64 MiB up to 8 workers, 8 MiB/worker up to 512 MiB at 64..256w.
+               (old_cap_def i64 (if (> nw 8) (if (> (shl nw 23) 536870912) 536870912 (shl nw 23)) 67108864))
+               (old_cap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_old_pool_cap")) 23 old_cap_def 0 1073741824))
                (fsgs_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_fsgsbase")) 19 1 0 1))
                (use_fsgs i64 (if (!= fsgs_env 0) (call "rt_acr_probe_fsgsbase") 0)))
           (store-rel i64 (i64->ptr (sym-addr "acr_use_fsgsbase")) 0 use_fsgs)
@@ -2586,35 +2603,8 @@
 ;; Emit the template-delta codec of stack-detached parked images: actors parked at one code point share almost every
 ;; TC and stack word, so a block keeps only the words that differ from a per-worker template of the same shape.
 (def- xa-acr-rt-sched-dimg ()
-  '(
-    ;; Bump-carve sz bytes of zeroed, never-freed template memory from 64 KiB arena chunks under acr_stpl_lock. The
-    ;; arena stops growing at 4 MiB in total (templates are immutable once published and blocks name them), so a long
-    ;; run that keeps meeting new image shapes falls back to the sparse block format instead of growing. Returns 0 then.
-    (routine "rt_acr_stpl_alloc" ((sz i64)) -> (i64)
-      (attrs noguard)
-      (let ((lk i64 (sym-addr "acr_stpl_lock"))
-            (r i64 0))
-        (call-void "rt_spin_lock" lk)
-        (let ((p i64 (load i64 (i64->ptr (sym-addr "acr_stpl_ptr")) 0))
-              (e i64 (load i64 (i64->ptr (sym-addr "acr_stpl_end")) 0)))
-          (if (or (== p 0) (u> (+ p sz) e))
-            (if (< (load i64 (i64->ptr (sym-addr "acr_stpl_bytes")) 0) 4194304)
-              (let ((m i64 (sys mmap 0 65536 3 34 -1 0)))
-                (if (and (> m 0) (u<= m -4096))
-                  (progn
-                    (impl (acr-lib (call-void "rt_acr_lib_track" m 65536)))
-                    (store i64 (i64->ptr (sym-addr "acr_stpl_bytes")) 0
-                      (+ (load i64 (i64->ptr (sym-addr "acr_stpl_bytes")) 0) 65536))
-                    (set! p m)
-                    (store i64 (i64->ptr (sym-addr "acr_stpl_end")) 0 (+ m 65536)))
-                  (set! p 0)))
-              (set! p 0)))
-          (if (!= p 0)
-            (progn
-              (store i64 (i64->ptr (sym-addr "acr_stpl_ptr")) 0 (+ p sz))
-              (set! r p))))
-        (call-void "rt_spin_unlock" lk)
-        (ret r)))
+  `(
+    ,@(xa-acr-links-stpl-alloc)
 
     ;; Record the n image words at p (indices bit0..) in template t: a word within 1 MiB of otop becomes top-relative
     ;; (bitmap t+32), a word inside the 256-byte descriptor act actor-relative (bitmap t+80), any other word absolute
@@ -2882,10 +2872,74 @@
               (call-void "rt_acr_reactor_steal_poll_peers" w 1 oa_i pdl_i)
               (set! act (load i64 (i64->ptr oa_i) 0))))))))))
 
+;; Emit the 4x64-bit cache-line-separated sleeping-worker bitset (256 workers max) into static .data.
+(def xa-acr-rt-data-sleep-ir (acc)
+  (xa-asm acc
+    ;; Four cache-line-separated 64-bit words (workers 0..63, 64..127, 128..191, 192..255).
+    (label "acr_sleep_bits")
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)))
+
+;; Emit the 4x64-bit sleeping-worker bitset update and O(1)/O(4) ctz peer-wake scanner.
+(def- xa-acr-rt-sched-sleep-bits ()
+  '(
+    ;; Set (on != 0) or clear (on == 0) worker wid's own bit in the 4x64-bit acr_sleep_bits bitset.
+    ;; Only worker wid itself mutates its bit (set before cas w+176, cleared after store-rel w+176 0),
+    ;; guaranteeing zero ABA races and exact visibility whenever w+176 != 0.
+    (routine "rt_acr_sleep_bit" ((wid i64) (on i64)) -> ()
+      (attrs noguard)
+      (if (u>= wid 256) (ret))
+      (let ((p ptr (i64->ptr (+ (sym-addr "acr_sleep_bits") (shl (shr wid 6) 6))))
+            (bit i64 (shl 1 (and wid 63))))
+        (while (== 1 1)
+          (let* ((old i64 (load-acq i64 p 0))
+                 (nxt i64 (if (!= on 0) (or old bit) (and old (xor bit -1)))))
+            (if (== nxt old) (ret))
+            (let-mv ((_s i64) (ok b1)) (cas i64 p 0 old nxt)
+              (if ok (ret)))))))
+
+    ;; Claim and wake one sleeping peer worker other than skip_w via futex or epoll eventfd using the
+    ;; 4x64-bit acr_sleep_bits bitset and hardware ctz (1 word for <=64 workers, at most 4 words up to 256).
+    ;; Caller MUST NOT hold any spinlock.
+    (routine "rt_acr_signal_sleeping_peer" ((skip_w i64)) -> ()
+      (attrs noguard)
+      (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0)))
+        (if (<= nw 1) (ret))
+        (let ((warr i64 (load-acq i64 (i64->ptr (sym-addr "acr_workers_ptr")) 0)))
+          (if (== warr 0) (ret))
+          ;; Full StoreLoad barrier ordering the caller's publication before scanning acr_sleep_bits.
+          (fence)
+          (let* ((base_id i64 (load i64 (i64->ptr skip_w) 72))
+                 (nwords i64 (+ (shr (- nw 1) 6) 1))
+                 (bits_base i64 (sym-addr "acr_sleep_bits"))
+                 (start_w i64 (shr base_id 6))
+                 (rot0 i64 (and (+ base_id 1) 63))
+                 (wi i64 0))
+            (while (< wi nwords)
+              (let* ((widx i64 (+ start_w wi))
+                     (widx2 i64 (if (>= widx nwords) (- widx nwords) widx))
+                     (m0 i64 (load-acq i64 (i64->ptr (+ bits_base (shl widx2 6))) 0))
+                     (m i64 (if (== widx2 start_w) (and m0 (xor (shl 1 (and base_id 63)) -1)) m0))
+                     (rot i64 (if (== widx2 start_w) rot0 0))
+                     (rm i64 (if (== rot 0) m (or (shr m rot) (shl m (- 64 rot))))))
+                (while (!= rm 0)
+                  (let* ((b i64 (and (+ (ctz rm) rot) 63))
+                         (pid i64 (+ (shl widx2 6) b)))
+                    (set! rm (and rm (- rm 1)))
+                    (if (< pid nw)
+                      (let* ((peer i64 (+ warr (* pid 192)))
+                             (wk i64 (call "rt_acr_claim_worker_wake_ex" peer)))
+                        (if (!= wk 0)
+                          (progn (call-void "rt_acr_signal_worker" peer wk) (ret))))))))
+              (set! wi (+ wi 1)))))))))
+
 ;; Return Alien-S v2 routines for message delivery, off-stack reaping, worker scheduling loop,
 ;; lazy scheduler startup, green-actor entry/catch, and preemption slow path.
 (def xa-acr-rt-sched-routines ()
   `(
+    ,@(xa-acr-rt-sched-sleep-bits)
     ,@(xa-acr-rt-sched-init-tc)
     ,@(xa-acr-rt-sched-delivery)
     ,@(xa-acr-rt-sched-handoff)

@@ -81,7 +81,7 @@ enum AcrHttpClient {
                 if headers0 == nil {
                     return (nil, nil)
                 } else if isInterim != nil {
-                    if rem1xx <= 0 {
+                    if (hasTe != nil || hasCl != nil || rem1xx <= 0) {
                         return (nil, nil)
                     } else {
                         return readHttpResponseCap(fd, rest0, method, timeoutMs, rem1xx - 1, maxBody)
@@ -443,7 +443,9 @@ enum AcrHttpClient {
             } else if st == 101 {
                 return HttpReadEx(tag: "protocol", why: "switching-protocols", resp: nil, rest: "", src: s1)
             } else if (st >= 100 && st < 200) {
-                if n >= 8 {
+                if ((hm.index(forKey: "transfer-encoding") != nil) || (hm.index(forKey: "content-length") != nil)) {
+                    return HttpReadEx(tag: "protocol", why: "framing header in interim response", resp: nil, rest: "", src: s1)
+                } else if n >= 8 {
                     return HttpReadEx(tag: "head-too-large", why: "too many interim heads", resp: nil, rest: "", src: s1)
                 } else {
                     return respExLoop(

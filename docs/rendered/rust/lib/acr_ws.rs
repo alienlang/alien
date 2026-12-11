@@ -28,6 +28,8 @@ pub mod acr_ws {
 
     use acr_ws_wire as wire;
 
+    use http1_lex as h1x;
+
     /// Configuration options for WebSocket servers, upgrades, and clients.
     /// max-frame-bytes caps both single frames and reassembled fragmented messages (default 4 MiB).
     pub struct WsOpts {
@@ -907,12 +909,12 @@ pub mod acr_ws {
         }
     }
 
-    /// Return t if Host header value is non-empty, trimmed, and free of whitespace, CR, LF, or control bytes.
+    /// Return t if Host header value is a non-empty, OWS-trimmed, valid RFC 9110 host[:port].
     // local
     fn ws_valid_host_p(host: String) -> bool {
         let trimmed = wire::trim_ows(host);
         if (trimmed.len() > 0) {
-            (if (trimmed == host) { wire::wire_atom_p(trimmed) } else { None })
+            (if (trimmed == host) { h1x::valid_host_value_p(trimmed) } else { None })
         } else {
             None
         }
@@ -1000,7 +1002,7 @@ pub mod acr_ws {
         ws_upgrade_impl(fd, opts, None)
     }
 
-    /// Validate HTTP/1.1 101 Switching Protocols response status line.
+    /// Validate HTTP/1.1 101 Switching Protocols response status line, rejecting CTL/DEL bytes in the reason phrase.
     // local
     fn ws_status_101_p(line: String) -> bool {
         let sp1 = bytes_find_byte(line, 0, 32);
@@ -1014,7 +1016,15 @@ pub mod acr_ws {
             } else {
                 (&line[al_wrap((sp1 + 1))..line.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
             };
-            ((ver == "HTTP/1.1") && (code == "101"))
+            if (ver == "HTTP/1.1") {
+                if (code == "101") {
+                    (if (sp2 < 0) { true } else { h1x::all_field_bytes_loop(line, al_wrap((sp2 + 1)), line.len()) })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         }
     }
 

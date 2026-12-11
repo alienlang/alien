@@ -2713,17 +2713,23 @@ func xaBeWasmMchkPlan(_ blks: Any?, _ infos: Any?, _ nb: Any?, _ scfg: Any?, _ n
     let sp2 = (Int64((nth(2, lhR)).count) > 0 ? sp1.merging(["lhoist": nth(2, lhR)]) { _, new in new } : sp1)
     let sp3 = (Int64((nth(3, lhR)).count) > 0 ? sp2.merging(["ghoist": nth(3, lhR)]) { _, new in new } : sp2)
     let sp4 = (Int64(vlh.count) > 0 ? sp3.merging(["vlh": vlh]) { _, new in new } : sp3)
-    return (res.0, sp4)
+    let sp5 = (Int64(aff.count) > 0 ? sp4.merging(["aff": aff]) { _, new in new } : sp4)
+    return (res.0, sp5)
 }
 
 /// True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 func xaBeWasmInlineMemP(_ bi: Any?, _ fx_2: Any?, _ mc: Any?) -> Any? {
     return (!(xaBeWasmO(mc, "compact") != nil) &&
         !(fx_2["rt-p"] != nil) &&
-        ({
-            let ilb = fx_2["in-loop-blks"]
-            return (ilb != nil && ilb[bi] != nil)
-        }()))
+        (({
+                let ilb = fx_2["in-loop-blks"]
+                return (ilb != nil && ilb[bi] != nil)
+            }()) ||
+            (fx_2["use-tlim8"] != nil &&
+                ({
+                    let scfg = fx_2["scfg"]
+                    return (scfg != nil && !(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0, scfg), bi)), "cold") != nil))
+                }()))))
 }
 
 /// Compare `addr - 4096` on the stack against the `nb`-byte limit, reading hoisted `$tlim8` when active.
@@ -2844,11 +2850,28 @@ private func xaBeWasmUncheckedMoff(_ k: Any?) -> Any? {
 }
 
 /// Push an already-proven-safe i32 indexed address `(wrap(base) + wrap(idx)*scale)` (+ k when outside 0..4096).
+/// Reuses preheader-hoisted `i32` base/IV locals from `b32-map` when available to avoid redundant `i32.wrap_i64` ops.
 private func xaBeWasmUncheckedAddrx(_ base: Any?, _ idx: Any?, _ scale: Any?, _ k: Any?, _ fx_2: Any?, _ mc: Any?, _ acc: Any?) -> Any? {
-    let r0 = xaBeWasmOp(base, 126, nil, fx_2, mc, acc)
-    let a0 = xaObjWasmOp(167, r0.0)
-    let r1 = xaBeWasmOp(idx, 126, nil, fx_2, r0.1, a0)
-    let a1 = xaObjWasmOp(167, r1.0)
+    let bm = fx_2["b32-map"]
+    let bl = ((bm != nil && xaAirVOpTag(base) == "var") ? bm[String(xaAirVOpArg1(base))] : nil)
+    let r0 = ({
+        if bl != nil {
+            return (xaObjWasmLocalGet(bl, acc), mc)
+        } else {
+            let rb = xaBeWasmOp(base, 126, nil, fx_2, mc, acc)
+            return (xaObjWasmOp(167, rb.0), rb.1)
+        }
+    }())
+    let il = ((bm != nil && xaAirVOpTag(idx) == "var") ? bm[String(xaAirVOpArg1(idx))] : nil)
+    let r1 = ({
+        if il != nil {
+            return (xaObjWasmLocalGet(il, r0.0), r0.1)
+        } else {
+            let ri = xaBeWasmOp(idx, 126, nil, fx_2, r0.1, r0.0)
+            return (xaObjWasmOp(167, ri.0), ri.1)
+        }
+    }())
+    let a1 = r1.0
     let sk = (xaAirVOpTag(scale) == "imm-i" ? xaAirVOpArg1(scale) : 0)
     let a2 = ({
         if sk == 1 {

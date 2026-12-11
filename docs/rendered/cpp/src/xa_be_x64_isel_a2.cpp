@@ -552,7 +552,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     }
   } else if ((al_equal(mty, "f64") || al_equal(mty, "f32")) &&
     al_truthy(v_var_p) &&
-    (xa_be_x64_op_xmm_id(v_xloc) >= int64_t{0}) &&
+    (vg < int64_t{0}) &&
     al_truthy(sib_both) &&
     (!al_is_null(disp_val)) &&
     al_truthy(xa_be_x64_lea_scale_p(sc_val))) {
@@ -568,9 +568,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       data_map,
       xa_be_x64_emit_lea_scaled(bg, ig, sc_val, st)
     );
-  } else if ((al_equal(mty, "f64") || al_equal(mty, "f32")) &&
-    al_truthy(v_var_p) &&
-    (xa_be_x64_op_xmm_id(v_xloc) >= int64_t{0})) {
+  } else if ((al_equal(mty, "f64") || al_equal(mty, "f32")) && al_truthy(v_var_p) && (vg < int64_t{0})) {
     [[maybe_unused]] const auto _x_th_1 = st;
     [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit_idx_addr_clean(
       int64_t{11},

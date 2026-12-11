@@ -9,6 +9,8 @@ object AcrGrpcStream {
 
     // import acr_h2 as h2
 
+    // import acr_h2_conn as h2c
+
     // import acr_tls as tls
 
     // import acr_proto as pb
@@ -1272,25 +1274,9 @@ object AcrGrpcStream {
         }
     }
 
-    // Parse HTTP response status and regular headers from decoded HPACK pairs.
-    private fun gcParseRespHdrs(pairs: List<Pair<String, String>>, status: Long, hdrs: Map<String, String>): Pair<Long, Map<String, String>> {
-        if (pairs == null) {
-            return Pair(status, hdrs)
-        } else {
-            val k = pairs.first.first
-            val v = pairs.first.second
-            when {
-                k == ":status" -> {
-                    return gcParseRespHdrs(pairs.second, Gc.parseDigits(v, 0L, v.size, 0L), hdrs)
-                }
-                (k.size > 0L && byte(k, 0L) == 58L) -> {
-                    return gcParseRespHdrs(pairs.second, status, hdrs)
-                }
-                else -> {
-                    return gcParseRespHdrs(pairs.second, status, (hdrs + (k to v)))
-                }
-            }
-        }
+    // True when stream id sid is invalid or still idle on this client connection (even or >= next-sid).
+    private fun gcIdleOrBadSidP(st: GcConn, sid: Long): Boolean {
+        return (sid <= 0L || (sid and 1L) == 0L || sid >= st.nextSid)
     }
 
     // Interpret terminal gRPC status from response headers or trailers.
@@ -1369,66 +1355,72 @@ object AcrGrpcStream {
         val n = payload.size
         val es = !((flags and 1L) == 0L)
         val cwin = st.connRecvWin - n
-        if (cwin < 0L) {
-            return gcFatal(st, 3L, "connection receive window exceeded")
-        } else {
-            val st0 = gcCreditConn(st.copy(connRecvWin = cwin), n)
-            val ss = st0.streams
-            if (!ss.containsKey(sid) || ss[sid].done != null) {
-                return st0
-            } else {
-                val s = ss[sid]
-                val swin = s.recvWin - n
-                when {
-                    !(s.headersDone != null) -> {
-                        return gcCompleteStream(
-                            gcPush(st0, H2.acrH2FrameRstStream(sid, 1L)),
-                            sid,
-                            13L,
-                            "DATA before response HEADERS",
-                            emptyMap()
-                        )
-                    }
-                    swin < 0L -> {
-                        return gcCompleteStream(
-                            gcPush(st0, H2.acrH2FrameRstStream(sid, 3L)),
-                            sid,
-                            13L,
-                            "stream flow control error",
-                            emptyMap()
-                        )
-                    }
-                    else -> {
-                        val data = Gc.stripData(flags, payload)
-                        val fr = grpcFeedFrames(s.inBuf, data, st0.maxRecv, es)
-                        val ferr = fr.err
-                        val mq1 = mqPushList(s.inMsgs, fr.msgs)
-                        val rw = s.recvWaiter
-                        val deliver = (rw != null && !mqEmptyP(mq1))
-                        val popRes = if (deliver != null) mqPop(mq1) else Pair(null, mq1)
-                        val popM = popRes.first
-                        val remMq = popRes.second
-                        val s1 = (s.copy(recvWin = swin)).copy(unacked = s.unacked + n).copy(inBuf = fr.buf).copy(inMsgs = remMq).copy(recvWaiter = if (deliver != null) null else rw)
-                        val st1 = gcCreditStream(gcPut(st0, sid, s1), sid)
-                        if (deliver != null && popM != null) {
-                            gcAckRecv(rw, GrpcRecvItem.Grpcrecvmsg(popM))
+        when {
+            gcIdleOrBadSidP(st, sid) -> {
+                return gcFatal(st, 1L, "DATA on idle or invalid stream")
+            }
+            cwin < 0L -> {
+                return gcFatal(st, 3L, "connection receive window exceeded")
+            }
+            else -> {
+                val st0 = gcCreditConn(st.copy(connRecvWin = cwin), n)
+                val ss = st0.streams
+                if (!ss.containsKey(sid) || ss[sid].done != null) {
+                    return st0
+                } else {
+                    val s = ss[sid]
+                    val swin = s.recvWin - n
+                    when {
+                        !(s.headersDone != null) -> {
+                            return gcCompleteStream(
+                                gcPush(st0, H2.acrH2FrameRstStream(sid, 1L)),
+                                sid,
+                                13L,
+                                "DATA before response HEADERS",
+                                emptyMap()
+                            )
                         }
-                        when {
-                            ferr != null -> {
-                                return gcCompleteStream(
-                                    gcPush(st1, H2.acrH2FrameRstStream(sid, 8L)),
-                                    sid,
-                                    ferr.first,
-                                    ferr.second,
-                                    emptyMap()
-                                )
+                        swin < 0L -> {
+                            return gcCompleteStream(
+                                gcPush(st0, H2.acrH2FrameRstStream(sid, 3L)),
+                                sid,
+                                13L,
+                                "stream flow control error",
+                                emptyMap()
+                            )
+                        }
+                        else -> {
+                            val data = Gc.stripData(flags, payload)
+                            val fr = grpcFeedFrames(s.inBuf, data, st0.maxRecv, es)
+                            val ferr = fr.err
+                            val mq1 = mqPushList(s.inMsgs, fr.msgs)
+                            val rw = s.recvWaiter
+                            val deliver = (rw != null && !mqEmptyP(mq1))
+                            val popRes = if (deliver != null) mqPop(mq1) else Pair(null, mq1)
+                            val popM = popRes.first
+                            val remMq = popRes.second
+                            val s1 = (s.copy(recvWin = swin)).copy(unacked = s.unacked + n).copy(inBuf = fr.buf).copy(inMsgs = remMq).copy(recvWaiter = if (deliver != null) null else rw)
+                            val st1 = gcCreditStream(gcPut(st0, sid, s1), sid)
+                            if (deliver != null && popM != null) {
+                                gcAckRecv(rw, GrpcRecvItem.Grpcrecvmsg(popM))
                             }
-                            es != null -> {
-                                val stMsg = gcResolveStatus(s1.httpStatus, s1.headers, emptyMap(), true)
-                                return gcCompleteStream(st1, sid, stMsg.first, stMsg.second, emptyMap())
-                            }
-                            else -> {
-                                return st1
+                            when {
+                                ferr != null -> {
+                                    return gcCompleteStream(
+                                        gcPush(st1, H2.acrH2FrameRstStream(sid, 8L)),
+                                        sid,
+                                        ferr.first,
+                                        ferr.second,
+                                        emptyMap()
+                                    )
+                                }
+                                es != null -> {
+                                    val stMsg = gcResolveStatus(s1.httpStatus, s1.headers, emptyMap(), true)
+                                    return gcCompleteStream(st1, sid, stMsg.first, stMsg.second, emptyMap())
+                                }
+                                else -> {
+                                    return st1
+                                }
                             }
                         }
                     }
@@ -1548,6 +1540,9 @@ object AcrGrpcStream {
                     return gcDrain(gcPut(st, sid, s.copy(sendWin = nw)))
                 }
             }
+            gcIdleOrBadSidP(st, sid) -> {
+                return gcFatal(st, 1L, "WINDOW_UPDATE on idle or invalid stream")
+            }
             else -> {
                 return st
             }
@@ -1609,39 +1604,47 @@ object AcrGrpcStream {
                 return gcOnData(st, frame)
             }
             ftype == 1L -> {
-                val es = !((flags and 1L) == 0L)
-                val eh = !((flags and 4L) == 0L)
-                val block = Gc.stripHeaders(flags, payload)
-                if (eh != null) {
-                    return gcFinishHeaders(st, sid, block, es)
+                if (gcIdleOrBadSidP(st, sid)) {
+                    return gcFatal(st, 1L, "HEADERS on idle or invalid stream")
                 } else {
-                    return (st.copy(contSid = sid)).copy(contChunks = listOf(block)).copy(contEs = es)
+                    val es = !((flags and 1L) == 0L)
+                    val eh = !((flags and 4L) == 0L)
+                    val block = Gc.stripHeaders(flags, payload)
+                    if (eh != null) {
+                        return gcFinishHeaders(st, sid, block, es)
+                    } else {
+                        return (st.copy(contSid = sid)).copy(contChunks = listOf(block)).copy(contEs = es)
+                    }
                 }
             }
             ftype == 3L -> {
-                val ecode = Gc.rdU32(payload, 0L)
-                return gcCompleteStream(
-                    st,
-                    sid,
-                    run {
-                        when {
-                            ecode == 8L -> {
-                                1L
+                if (gcIdleOrBadSidP(st, sid)) {
+                    return gcFatal(st, 1L, "RST_STREAM on idle or invalid stream")
+                } else {
+                    val ecode = Gc.rdU32(payload, 0L)
+                    return gcCompleteStream(
+                        st,
+                        sid,
+                        run {
+                            when {
+                                ecode == 8L -> {
+                                    1L
+                                }
+                                ecode == 7L -> {
+                                    14L
+                                }
+                                ecode == 11L -> {
+                                    8L
+                                }
+                                else -> {
+                                    13L
+                                }
                             }
-                            ecode == 7L -> {
-                                14L
-                            }
-                            ecode == 11L -> {
-                                8L
-                            }
-                            else -> {
-                                13L
-                            }
-                        }
-                    },
-                    "stream reset (HTTP/2 error " + ecode.toString() + ")",
-                    emptyMap()
-                )
+                        },
+                        "stream reset (HTTP/2 error " + ecode.toString() + ")",
+                        emptyMap()
+                    )
+                }
             }
             ftype == 4L -> {
                 if (!((flags and 1L) == 0L)) {

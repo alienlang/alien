@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 49 fns, 0 structs | 45 effectful]
+% [Alien pure view (erlang) | 50 fns, 0 structs | 46 effectful]
 % effects: sys-exec=21
 -module(alien_mod).
 -export([xaf_check_comments_preserved/2, xaf_st_case/4, xaf_st_cmt_ok/3, xaf_st_parse_err/3, xaf_run_fold_self_tests/0, xaf_st_count_substr/4, xaf_st_disc_roundtrip/6, xaf_run_discover_self_tests/0, xaf_run_audit_regression_tests/0, xaf_st_atomic_guards/0, xaf_st_shebang_eof_stdout/0, xaf_run_wave2_typing_self_tests/0, xaf_run_n08_n09_self_tests/0, xaf_run_wave_t7_self_tests/0, xaf_run_wave_t9a_self_tests/0, xaf_run_wave_t9b_self_tests/0, xaf_run_wave_t9c_self_tests/0, xaf_run_wave_t11_self_tests/0, xaf_st_t11_types/0, xaf_st_t11_supertraits/0, xaf_st_t11_param_impls/0, xaf_st_t11_headers/0, xaf_st_t11_idempotence/0, xaf_st_t11_impl_members/0, xaf_run_wave_t12_self_tests/0, xaf_run_self_test/0]).
@@ -2712,6 +2712,24 @@ xaf_st_splice_literals() ->
         end
     ).
 
+%% Regression: directory/missing file reads fail cleanly without throwing an unhandled LispError backtrace.
+% local
+% !caps: (!io !fs-ro !try)
+xaf_st_io_errors() ->
+    {values, OkDir, MsgDir} = xaf_read_source_safe("/tmp"),
+    {values, OkMiss, MsgMiss} = xaf_read_source_safe("/tmp/xaf_nonexistent_r440_probe.aln"),
+    Ok = ((OkDir =:= nil orelse OkDir =:= []) andalso
+        (string_find(MsgDir, "directory", 0) >= 0) andalso
+        (OkMiss =:= nil orelse OkMiss =:= []) andalso
+        (string_find(MsgMiss, "not found", 0) >= 0)),
+    print(
+        (case al_truthy(Ok) of
+            true -> "  [PASS] ";
+            false -> "[FAIL] "
+        end ++ "io-errors-clean-no-backtrace")
+    ),
+    Ok.
+
 %% Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 % !caps: (!io !fs !exec !try)
 xaf_run_self_test() ->
@@ -2721,6 +2739,7 @@ xaf_run_self_test() ->
         xaf_st_core_reader(),
         xaf_st_indent_canon(),
         xaf_st_splice_literals(),
+        xaf_st_io_errors(),
         xaf_st_atomic_guards(),
         xaf_st_shebang_eof_stdout(),
         xaf_st_cli_discovery_modes(),

@@ -1906,7 +1906,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
   if (al_is_pair(item) && al_is_sym(al_head(item)) && al_is_pair(al_tail(item))) {
     if (al_is_null(al_tail(al_tail(item)))) {
       return std::make_tuple(al_head(item), true, al_head(al_tail(item)), nullptr, nullptr);
-    } else if (al_is_null(al_tail(al_tail(al_tail(item))))) {
+    } else if (al_is_pair(al_tail(al_tail(item))) && al_is_null(al_tail(al_tail(al_tail(item))))) {
       return std::make_tuple(al_head(item), true, al_head(al_tail(item)), true, al_head(al_tail(al_tail(item))));
     } else {
       return std::make_tuple(al_sym("_"), nullptr, nullptr, nullptr, nullptr);
@@ -2162,7 +2162,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 
 /// Render a list of Alien type expressions into target-language type strings in order.
 [[nodiscard]] AlVal xar_render_type_list_in(auto tys, auto lang, auto kw, auto env, auto stbl, auto acc) {
-  if (al_is_null(tys)) {
+  if (!al_is_pair(tys)) {
     return al_reverse(acc);
   } else {
     return xar_render_type_list_in(
@@ -2586,7 +2586,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 
 /// Strip optional type annotations from struct/variant field specs, returning bare field name symbols.
 [[nodiscard]] AlVal xar_field_names_loop(auto fields, auto acc) {
-  if (al_is_null(fields)) {
+  if (!al_is_pair(fields)) {
     return al_reverse(acc);
   } else {
     const auto [fnm, _has, _ty] = xar_split_typed_item(al_head(fields));
@@ -2596,7 +2596,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 
 /// Extract raw field type expressions (`nil` for untyped or type-parameterized fields) from struct/variant specs.
 [[nodiscard]] AlVal xar_field_tys_loop(auto fields, auto tpset, auto acc) {
-  if (al_is_null(fields)) {
+  if (!al_is_pair(fields)) {
     return al_reverse(acc);
   } else {
     const auto [_fnm, has_ty, ty] = xar_split_typed_item(al_head(fields));
@@ -2984,7 +2984,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 /// Check whether any field of a `data` variant sanitizes to a candidate JS/TS discriminant property
 /// name.
 [[nodiscard]] AlVal xar_data_fields_have_name_p(auto fields, auto target, auto kw) {
-  if (al_is_null(fields)) {
+  if (!al_is_pair(fields)) {
     return nullptr;
   } else {
     const auto [fsym, _has, _ty] = xar_split_typed_item(al_head(fields));
@@ -2999,7 +2999,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 
 /// Check whether any variant of an ADT already uses a candidate discriminant property name.
 [[nodiscard]] AlVal xar_data_variants_have_field_p(auto variants, auto target, auto kw) {
-  if (al_is_null(variants)) {
+  if (!al_is_pair(variants)) {
     return nullptr;
   } else {
     const auto v = al_head(variants);
@@ -3029,7 +3029,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 /// Mark which variant fields recursively reference the enclosing ADT so Rust rendering wraps them in
 /// `Box<T>`.
 [[nodiscard]] AlVal xar_data_self_flags(auto fields, auto tlow, auto acc) {
-  if (al_is_null(fields)) {
+  if (!al_is_pair(fields)) {
     return al_reverse(acc);
   } else {
     const auto [_fsym, has_ty, ty] = xar_split_typed_item(al_head(fields));
@@ -3854,7 +3854,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 /// Register ADT variant constructors, `-p` predicates, and `<variant>-<field>` accessors in an inline
 /// module's definition set.
 [[nodiscard]] AlVal xar_mod_add_data_var_defs(auto mdefs, auto variants) {
-  if (al_is_null(variants)) {
+  if (!al_is_pair(variants)) {
     return mdefs;
   } else {
     const auto v = al_head(variants);
@@ -3953,7 +3953,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 /// Register every variant of a `data` ADT in the symbol table with its fields, owning ADT, recursion
 /// flags, and PascalCase base.
 [[nodiscard]] AlVal xar_prescan_data_variants(auto tlow, auto variants, auto stbl, auto cases, auto mod_pfx) {
-  if (al_is_null(variants)) {
+  if (!al_is_pair(variants)) {
     return stbl;
   } else {
     const auto v = al_head(variants);
@@ -4438,7 +4438,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 /// First pre-scan pass registering inline modules, exports, defs, `struct`/`data` headers, type
 /// parameters, and ADT variants.
 [[nodiscard]] AlVal xar_prescan_type_hdrs_loop(auto forms, auto stbl, auto cases, auto mod_pfx) {
-  if (al_is_null(forms)) {
+  if (!al_is_pair(forms)) {
     return stbl;
   } else {
     const auto f = al_head(forms);
@@ -4627,7 +4627,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 /// Second pre-scan pass resolving `struct` field lists (now that all type headers are known) and
 /// registering struct accessors.
 [[nodiscard]] AlVal xar_prescan_type_fields_loop(auto forms, auto stbl, auto mod_ctx, auto mod_pfx) {
-  if (al_is_null(forms)) {
+  if (!al_is_pair(forms)) {
     return stbl;
   } else {
     const auto f = al_head(forms);
@@ -4700,7 +4700,7 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
 /// Third pre-scan pass counting functions, types, effectful definitions, and effectful primitives
 /// across top-level and module bodies.
 [[nodiscard]] AlVal xar_prescan_top_loop_mod(auto forms, auto df, auto st, auto ef, auto sx, auto jt, auto sp, auto pm, auto io, auto stbl, auto cases, auto mod_ctx, auto mod_pfx) {
-  if (al_is_null(forms)) {
+  if (!al_is_pair(forms)) {
     return std::vector<AlVal>{df, st, ef, sx, jt, sp, pm, stbl, io};
   } else {
     const auto f = al_head(forms);

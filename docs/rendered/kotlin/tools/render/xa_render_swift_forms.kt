@@ -1248,7 +1248,7 @@ private fun xarSwRenderOneStmt(cur: Any?, mode: String, lvl: Long, env: Any?, st
 
 // Render a sequence of Alien body forms into Swift statements in return or void mode.
 fun xarSwRenderStmts(stmts: Any?, mode: String, lvl: Long, env: Any?, stbl: Any?, acc: Any?): String {
-    if (stmts == null) {
+    if (!pairp(stmts)) {
         return bytesConcat(reverse(Pair(xarSwEmitPass(mode, lvl), acc)))
     } else {
         val cur = stmts.first
@@ -1451,7 +1451,7 @@ private fun xarSwRenderDefunEnv(form: Any?, kindTag: String, lvl: Long, inMod: B
 
 // Format Swift `struct` field declarations (`let field: Type`) indented at `lvl`.
 private fun xarSwStructFieldLines(fields: Any?, lvl: Long, env: Any?, stbl: Any?, kw: Any?, tpset: Any?, acc: Any?): String {
-    if (fields == null) {
+    if (!pairp(fields)) {
         return bytesConcat(reverse(acc))
     } else {
         val (fsym, hasTy, ty) = xarSplitTypedItem(fields.first)
@@ -1518,7 +1518,7 @@ private fun xarSwDataRecursiveP(variants: Any?, tlow: String): Boolean {
 
 // Format the associated-value types of a Swift `enum` `case` declaration.
 private fun xarSwEnumCaseTypes(fields: Any?, env: Any?, stbl: Any?, kw: Any?, tpset: Any?, acc: Any?): String {
-    if (fields == null) {
+    if (!pairp(fields)) {
         return stringJoin(reverse(acc), ", ")
     } else {
         val (_fs, hasTy, ty) = xarSplitTypedItem(fields.first)

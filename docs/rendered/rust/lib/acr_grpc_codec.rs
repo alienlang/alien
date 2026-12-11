@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 76 fns, 2 structs | 0 effectful]
+// [Alien pure view (rust) | 78 fns, 2 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -22,6 +22,8 @@ pub mod acr_grpc_codec {
     // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
     use acr_h2 as h2;
+
+    use http1_lex as h1x;
 
     /// Smaller of two integers.
     pub fn imin(a: i64, b: i64) -> i64 {
@@ -246,14 +248,19 @@ pub mod acr_grpc_codec {
         }
     }
 
-    /// Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit.
+    /// Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on any non-digit or overflow.
     pub fn parse_digits(s: String, i: i64, n: i64, acc: i64) -> i64 {
         if (i >= n) {
             acc
         } else {
             let c = al_at(s, i);
             if ((c >= 48) && (c <= 57)) {
-                parse_digits(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+                let d = al_wrap((c - 48));
+                if ((acc > 115292150460684697) || ((acc == 115292150460684697) && (d > 5))) {
+                    -1
+                } else {
+                    parse_digits(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
+                }
             } else {
                 -1
             }
@@ -726,24 +733,25 @@ pub mod acr_grpc_codec {
         }
     }
 
-    /// True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path).
+    /// True for a valid RFC 9113 Section 8.3.1 :authority or host value (non-empty host[:port]).
     // local
     fn pseudo_authority_ok(a: String) -> bool {
-        let n = a.len();
-        if (n > 0) {
-            if al_truthy(&(path_ok_loop(a, 0, n))) {
-                (
-                    (bytes_find_byte(a, 0, 64) < 0) &&
-                    (
-                        (bytes_find_byte(a, 0, 47) < 0) &&
-                        ((bytes_find_byte(a, 0, 63) < 0) && (bytes_find_byte(a, 0, 35) < 0))
-                    )
-                )
-            } else {
-                None
-            }
+        (if (a.len() > 0) { h1x::valid_host_value_p(a) } else { None })
+    }
+
+    /// True for message-framing/routing headers forbidden in trailers (RFC 9110 Section 6.5.1).
+    // local
+    fn gs_forbidden_trailer_p(k: String) -> bool {
+        ((k == "content-length") || ((k == "host") || (k == "te")))
+    }
+
+    /// Parse a non-empty decimal content-length value, or -1 if malformed or overflowing.
+    // local
+    fn gs_parse_clen(v: String) -> i64 {
+        if (v.len() == 0) {
+            -1
         } else {
-            None
+            parse_digits(v, 0, v.len(), 0)
         }
     }
 
@@ -819,8 +827,30 @@ pub mod acr_grpc_codec {
                 make_gsreqhdrs_err(ps, hs, "invalid header name")
             } else if al_truthy(&(conn_specific_p(k))) {
                 make_gsreqhdrs_err(ps, hs, concat("connection-specific header ", k))
-            } else if ((k == "te") && (!(v == "trailers"))) {
-                make_gsreqhdrs_err(ps, hs, "te other than trailers")
+            } else if (al_truthy(&(trailers_p)) && al_truthy(&(gs_forbidden_trailer_p(k)))) {
+                make_gsreqhdrs_err(ps, hs, concat("forbidden trailer header ", k))
+            } else if (k == "te") {
+                if ((!(v == "trailers")) || frags.contains_key("te")) {
+                    make_gsreqhdrs_err(ps, hs, "te other than single trailers")
+                } else {
+                    gs_parse_hdrs(tail(pairs), trailers_p, true, r, map_put(frags, k, vec![v]))
+                }
+            } else if ((!al_truthy(&(trailers_p))) && (k == "host")) {
+                if (frags.contains_key("host") || (!al_truthy(&(pseudo_authority_ok(v))))) {
+                    make_gsreqhdrs_err(ps, hs, "duplicate or invalid host header")
+                } else {
+                    gs_parse_hdrs(tail(pairs), trailers_p, true, r, map_put(frags, k, vec![v]))
+                }
+            } else if ((!al_truthy(&(trailers_p))) && (k == "content-length")) {
+                let n = gs_parse_clen(v);
+                let prev = al_map_get_or(frags, "content-length", None);
+                if (n < 0) {
+                    make_gsreqhdrs_err(ps, hs, "invalid content-length")
+                } else if ((!prev.is_none()) && (!(gs_parse_clen(head(prev)) == n))) {
+                    make_gsreqhdrs_err(ps, hs, "conflicting content-length")
+                } else {
+                    gs_parse_hdrs(tail(pairs), trailers_p, true, r, (if prev.is_none() { map_put(frags, k, vec![v]) } else { frags }))
+                }
             } else {
                 let prev = al_map_get_or(frags, k, None);
                 let parts = if prev.is_none() {
@@ -837,6 +867,7 @@ pub mod acr_grpc_codec {
     pub fn gs_req_hdrs(pairs: Vec<(String, String)>) -> GsReqHdrs {
         let r = gs_parse_hdrs(pairs, None, None, make_gsreqhdrs("", HashMap::new(), HashMap::new()), HashMap::new());
         let ps = gsreqhdrs_pseudo(r);
+        let hs = gsreqhdrs_headers(r);
         if (!(gsreqhdrs_err(r) == "")) {
             r
         } else if (!(ps.contains_key(":method") && ps.contains_key(":scheme") && ps.contains_key(":path"))) {
@@ -853,6 +884,10 @@ pub mod acr_grpc_codec {
                 gsreqhdrs_with_err(r, "invalid :path pseudo-header")
             } else if (ps.contains_key(":authority") && (!al_truthy(&(pseudo_authority_ok(ps.get(":authority")))))) {
                 gsreqhdrs_with_err(r, "invalid :authority pseudo-header")
+            } else if (ps.contains_key(":authority") &&
+                hs.contains_key("host") &&
+                (!(string_downcase(ps.get(":authority")) == string_downcase(hs.get("host"))))) {
+                gsreqhdrs_with_err(r, "conflicting :authority and host")
             } else {
                 r
             }

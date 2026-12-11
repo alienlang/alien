@@ -3292,7 +3292,8 @@ func xaBeWasmMchkPlan(blks any, infos any, nb any, scfg any, ng any, valtbl any,
 	sp2 := func() any { if (alLen(nth(2, lhR)) > 0) { return alPut(sp1, "lhoist", nth(2, lhR)) }; return sp1 }()
 	sp3 := func() any { if (alLen(nth(3, lhR)) > 0) { return alPut(sp2, "ghoist", nth(3, lhR)) }; return sp2 }()
 	sp4 := func() any { if (alLen(vlh) > 0) { return alPut(sp3, "vlh", vlh) }; return sp3 }()
-	return alCons(alHead(res), sp4)
+	sp5 := func() any { if (alLen(aff) > 0) { return alPut(sp4, "aff", aff) }; return sp4 }()
+	return alCons(alHead(res), sp5)
 }
 
 // True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
@@ -3303,10 +3304,24 @@ func xaBeWasmInlineMemP(bi any, fx_2 any, mc any) any {
 			return alAnd(
 				(!(alTruthy(alGet(fx_2, "rt-p")))),
 				func() any {
-					return func() any {
-						ilb := alGet(fx_2, "in-loop-blks")
-						return ((!(ilb == nil)) && (!(alGet(ilb, bi) == nil)))
-					}()
+					return alOr(
+						func() any {
+							ilb := alGet(fx_2, "in-loop-blks")
+							return ((!(ilb == nil)) && (!(alGet(ilb, bi) == nil)))
+						}(),
+						func() any {
+							return alAnd(
+								alGet(fx_2, "use-tlim8"),
+								func() any {
+									return func() any {
+										scfg := alGet(fx_2, "scfg")
+										return ((!(scfg == nil)) &&
+											(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(nth(0, scfg), bi)), "cold")))))
+									}()
+								},
+							)
+						},
+					)
 				},
 			)
 		},
@@ -3433,12 +3448,29 @@ func xaBeWasmUncheckedMoff(k any) any {
 }
 
 // Push an already-proven-safe i32 indexed address `(wrap(base) + wrap(idx)*scale)` (+ k when outside 0..4096).
+// Reuses preheader-hoisted `i32` base/IV locals from `b32-map` when available to avoid redundant `i32.wrap_i64` ops.
 // local
 func xaBeWasmUncheckedAddrx(base any, idx any, scale any, k any, fx_2 any, mc any, acc any) any {
-	r0 := xaBeWasmOp(base, 126, nil, fx_2, mc, acc)
-	a0 := xaObjWasmOp(167, alHead(r0))
-	r1 := xaBeWasmOp(idx, 126, nil, fx_2, alTail(r0), a0)
-	a1 := xaObjWasmOp(167, alHead(r1))
+	bm := alGet(fx_2, "b32-map")
+	bl := func() any { if ((!(bm == nil)) && alEq(xaAirVOpTag(base), alSym("var"))) { return alGet(bm, alStr(xaAirVOpArg1(base))) }; return nil }()
+	r0 := func() any {
+		if (!(bl == nil)) {
+			return alCons(xaObjWasmLocalGet(bl, acc), mc)
+		} else {
+			rb := xaBeWasmOp(base, 126, nil, fx_2, mc, acc)
+			return alCons(xaObjWasmOp(167, alHead(rb)), alTail(rb))
+		}
+	}()
+	il := func() any { if ((!(bm == nil)) && alEq(xaAirVOpTag(idx), alSym("var"))) { return alGet(bm, alStr(xaAirVOpArg1(idx))) }; return nil }()
+	r1 := func() any {
+		if (!(il == nil)) {
+			return alCons(xaObjWasmLocalGet(il, alHead(r0)), alTail(r0))
+		} else {
+			ri := xaBeWasmOp(idx, 126, nil, fx_2, alTail(r0), alHead(r0))
+			return alCons(xaObjWasmOp(167, alHead(ri)), alTail(ri))
+		}
+	}()
+	a1 := alHead(r1)
 	sk := func() any { if alEq(xaAirVOpTag(scale), alSym("imm-i")) { return xaAirVOpArg1(scale) }; return 0 }()
 	a2 := func() any {
 		if (sk == 1) {

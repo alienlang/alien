@@ -253,7 +253,7 @@ func xaBeX64EmitStorex(args any, valtbl any, locMap any, vmap any, fr any, dataM
 		}
 	} else if ((alEqual(mty, "f64") || alEqual(mty, "f32")) &&
 		alTruthy(vVarP) &&
-		(xaBeX64OpXmmId(vXloc) >= 0) &&
+		(vg < 0) &&
 		alTruthy(sibBoth) &&
 		(!(dispVal == nil)) &&
 		alTruthy(xaBeX64LeaScaleP(scVal))) {
@@ -269,9 +269,7 @@ func xaBeX64EmitStorex(args any, valtbl any, locMap any, vmap any, fr any, dataM
 			dataMap,
 			xaBeX64EmitLeaScaled(bg, ig, scVal, st),
 		)
-	} else if ((alEqual(mty, "f64") || alEqual(mty, "f32")) &&
-		alTruthy(vVarP) &&
-		(xaBeX64OpXmmId(vXloc) >= 0)) {
+	} else if ((alEqual(mty, "f64") || alEqual(mty, "f32")) && alTruthy(vVarP) && (vg < 0)) {
 		__th_1 := st
 		__th_2 := xaBeX64EmitIdxAddrClean(11, opBase, opIdx, opSc, opDisp, locMap, vmap, fr, dataMap, __th_1)
 		return xaBeX64StoreToMem(mty, 11, 0, opVal, nil, locMap, vmap, fr, dataMap, __th_2)

@@ -427,7 +427,7 @@ function xarGoRenderRecvMatchStmt(clauses, mode, lvl, env, stbl, multiRet) {
  * non-tail binding blocks in `{ ... }` so sequential `let`/`let*` bindings never redeclare Go locals.
  */
 function xarGoRenderStmts(stmts, mode, lvl, env, stbl, multiRet, acc) {
-  if ((stmts === null)) {
+  if ((!pairp(stmts))) {
     return bytesConcat(reverse(cons(xarGoEmitPass(mode, lvl, multiRet), acc)));
   } else {
     const cur = head(stmts);
@@ -1395,7 +1395,7 @@ function xarGoFmtTparamsUse(tvars) {
 
 /** Prepare deduplicated exported Go field names, constructor param names, and field types, adding `*` on direct self-recursive fields. */
 function xarGoPrepStructFields(fields, env, stbl, kw, slow, tpset, accFn, accPn, accT, seenF) {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return [reverse(accFn), reverse(accPn), reverse(accT)];
   } else {
     const [fsym, hasTy, ty] = xarSplitTypedItem(head(fields));

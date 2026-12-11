@@ -636,7 +636,7 @@ private fun xarSwPrimVecElem(hn: String): String {
 
 // Translate a list of Alien type expressions into Swift type strings.
 fun xarSwRenderTypeList(tys: Any?, kw: Any?, env: Any?, stbl: Any?, tpset: Any?, acc: Any?): Any? {
-    if (tys == null) {
+    if (!pairp(tys)) {
         return reverse(acc)
     } else {
         return xarSwRenderTypeList(
@@ -1192,7 +1192,7 @@ private fun xarSwRenderInfixArg(arg: Any?, env: Any?, stbl: Any?): String {
 
 // Render a list of infix operands in Swift with precedence-safe parenthesization.
 private fun xarSwRenderInfixArgs(xs: Any?, env: Any?, stbl: Any?, acc: Any?): Any? {
-    if (xs == null) {
+    if (!pairp(xs)) {
         return reverse(acc)
     } else {
         return xarSwRenderInfixArgs(xs.second, env, stbl, Pair(xarSwRenderInfixArg(xs.first, env, stbl), acc))

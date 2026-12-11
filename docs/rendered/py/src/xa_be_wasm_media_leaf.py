@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 148 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5335,12 +5335,49 @@ def xa_be_wasm_scfg_emit_range(blks, cur, hdr_bi, end_bi, nlbl, inlif, iskip, ls
         return xa_be_wasm_scfg_emit_range(blks, al_wrap((cur + 1)), hdr_bi, end_bi, nlbl, inlif, iskip, ls1, fx, tail(r), head(r))
 
 # Emit one innermost `(loop 64 ... end)` for `bi..le` with label stack `ls-base` and function context `fx`.
+# Map `iv-nm` and all zero-offset affine copy aliases of `iv-nm` in `aff` to `tiv32` in `bm`.
 # local
-def xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_base, fx, mc, acc):
+def xa_be_wasm_hoist_iv_aliases(ks, aff, iv_nm, tiv32, bm):
+    if (ks is None):
+        return bm
+    else:
+        k = head(ks)
+        ap = aff.get(k)
+        return xa_be_wasm_hoist_iv_aliases(tail(ks), aff, iv_nm, tiv32, (
+            map_put(bm, k, tiv32)
+            if ((not (ap is None)) and al_equal(head(ap), iv_nm) and al_num_eq(tail(ap), 0))
+            else bm
+        ))
+
+# Hoist up to 2 unique loop-invariant base pointers from `hlst` into `tb32a`/`tb32b` before entering a fast loop.
+# local
+def xa_be_wasm_hoist_b32_bases(hlst, slots, bm, fx, mc, acc):
+    if ((hlst is None) or (slots is None)):
+        return [bm, acc, mc]
+    else:
+        bsym = nth(0, head(hlst))
+        bnm = str(bsym)
+        if (not (bm.get(bnm) is None)):
+            return xa_be_wasm_hoist_b32_bases(tail(hlst), slots, bm, fx, mc, acc)
+        else:
+            r = xa_be_wasm_op([sym("var"), bsym], 126, None, fx, mc, acc)
+            a1 = xa_obj_wasm_local_set(head(slots), xa_obj_wasm_op(167, head(r)))
+            return xa_be_wasm_hoist_b32_bases(tail(hlst), tail(slots), map_put(bm, bnm, head(slots)), fx, tail(r), a1)
+
+# local
+def xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_base, fx, mc, acc, iv_sym):
     ls2 = cons(cons(sym("loop"), bi), ls_base)
     a2 = xa_obj_wasm_loop(64, acc)
-    opn = xa_be_wasm_scfg_open_blks(stgts.get(bi), ls2, a2)
-    rr = xa_be_wasm_scfg_emit_range(blks, bi, bi, le, nlbl, inlif, iskip, head(opn), fx, mc, tail(opn))
+    iv_r = (
+        (
+            lambda r:
+                cons(xa_obj_wasm_local_set(fx.get("tiv32"), xa_obj_wasm_op(167, head(r))), tail(r))
+        )(xa_be_wasm_op([sym("var"), iv_sym], 126, None, fx, mc, a2))
+        if ((not (iv_sym is None)) and (not (fx.get("tiv32") is None)))
+        else cons(a2, mc)
+    )
+    opn = xa_be_wasm_scfg_open_blks(stgts.get(bi), ls2, head(iv_r))
+    rr = xa_be_wasm_scfg_emit_range(blks, bi, bi, le, nlbl, inlif, iskip, head(opn), fx, tail(iv_r), tail(opn))
     ls_end = nth(0, rr)
     if (pairp(ls_end) and al_eq(head(head(ls_end)), sym("loop")) and al_num_eq(tail(head(ls_end)), bi)):
         return cons(xa_obj_wasm_end(nth(1, rr)), nth(2, rr))
@@ -5362,9 +5399,33 @@ def xa_be_wasm_scfg_emit_guarded_loop(blks, bi, le, lend, nlbl, stgts, inlif, is
             (lambda v: ({} if (v is None) else v))((None if (sp is None) else sp.get("vp-skip")))
     )(fx.get("mchk-span"))
     vp_fast = xa_be_wasm_lh_merge_map(map_keys(fvp), fvp, vp0)
-    fx_fast = map_put(map_put(fx, "mchk-skip", sk_fast), "vp-skip", vp_fast)
-    rf = xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_if, fx_fast, tail(gr), a_if)
-    rs = xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_if, fx, tail(rf), xa_obj_wasm_else(head(rf)))
+    can_b32 = (
+        al_bool((fx.get("b32-map") is None)) and
+        (al_bool((not (fx.get("tb32a") is None))) and pairp(hlst))
+    )
+    hb = (
+        xa_be_wasm_hoist_b32_bases(hlst, [fx.get("tb32a"), fx.get("tb32b")], {}, fx, tail(gr), a_if)
+        if al_truthy(can_b32)
+        else [None, a_if, tail(gr)]
+    )
+    iv_sym = (nth(1, head(hlst)) if al_truthy(can_b32) else None)
+    aff0 = (lambda sp: (None if (sp is None) else sp.get("aff")))(fx.get("mchk-span"))
+    bm1 = (
+        (
+            lambda bm0:
+                (
+                    bm0
+                    if (aff0 is None)
+                    else xa_be_wasm_hoist_iv_aliases(map_keys(aff0), aff0, str(iv_sym), fx.get("tiv32"), bm0)
+                )
+        )(map_put(nth(0, hb), str(iv_sym), fx.get("tiv32")))
+        if (al_truthy(can_b32) and (not (iv_sym is None)) and (not (fx.get("tiv32") is None)))
+        else nth(0, hb)
+    )
+    fx_fast0 = map_put(map_put(fx, "mchk-skip", sk_fast), "vp-skip", vp_fast)
+    fx_fast = (map_put(fx_fast0, "b32-map", bm1) if (not (bm1 is None)) else fx_fast0)
+    rf = xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_if, fx_fast, nth(2, hb), nth(1, hb), iv_sym)
+    rs = xa_be_wasm_scfg_emit_inner_loop(blks, bi, le, nlbl, stgts, inlif, iskip, ls_if, fx, tail(rf), xa_obj_wasm_else(head(rf)), None)
     a_end = xa_obj_wasm_end(head(rs))
     cl = xa_be_wasm_scfg_close_loops(le, lend, ls1, a_end)
     return [head(cl), tail(cl), tail(rs)]

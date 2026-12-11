@@ -522,14 +522,15 @@ object AcrRaft {
     }
 
     // Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
-    // or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
-    private fun mergeContiguous(st: RaftNodeState, entries: List<RaftLogEntry>, expectedIndex: Long): Pair<RaftNodeState, Long>? {
+    // or nil if entries are non-contiguous, carry invalid terms, open a gap, or conflict with committed/snapshot state.
+    private fun mergeContiguous(st: RaftNodeState, entries: List<RaftLogEntry>, expectedIndex: Long, rpcTerm: Long): Pair<RaftNodeState, Long>? {
         if (entries == null) {
             return Pair(st, expectedIndex - 1L)
         } else {
             val e = entries.first
             val i = e.index
-            if (!(i == expectedIndex)) {
+            val et = e.term
+            if (!(i == expectedIndex) || et < 0L) {
                 return null
             } else {
                 val snap = st.snapshotIndex
@@ -537,11 +538,14 @@ object AcrRaft {
                 val nextExp = expectedIndex + 1L
                 when {
                     i < snap -> {
-                        return mergeContiguous(st, entries.second, nextExp)
+                        return mergeContiguous(st, entries.second, nextExp, rpcTerm)
+                    }
+                    et > rpcTerm -> {
+                        return null
                     }
                     i == snap -> {
-                        if (e.term == st.snapshotTerm) {
-                            return mergeContiguous(st, entries.second, nextExp)
+                        if (et == st.snapshotTerm) {
+                            return mergeContiguous(st, entries.second, nextExp, rpcTerm)
                         } else {
                             return null
                         }
@@ -550,16 +554,16 @@ object AcrRaft {
                         return null
                     }
                     i == (last + 1L) -> {
-                        return mergeContiguous(stAppend(st, e), entries.second, nextExp)
+                        return mergeContiguous(stAppend(st, e), entries.second, nextExp, rpcTerm)
                     }
-                    raftTermAt(st, i) == e.term -> {
-                        return mergeContiguous(st, entries.second, nextExp)
+                    raftTermAt(st, i) == et -> {
+                        return mergeContiguous(st, entries.second, nextExp, rpcTerm)
                     }
                     i <= st.commitIndex -> {
                         return null
                     }
                     else -> {
-                        return mergeContiguous(stAppend(stTruncateAfter(st, i - 1L), e), entries.second, nextExp)
+                        return mergeContiguous(stAppend(stTruncateAfter(st, i - 1L), e), entries.second, nextExp, rpcTerm)
                     }
                 }
             }
@@ -574,14 +578,14 @@ object AcrRaft {
         } else {
             val st1 = becomeFollower(stepDownIfHigher(st, term))
             when {
-                prevIndex < 0L -> {
+                (prevIndex < 0L || prevTerm < 0L || prevIndex > st1.lastIndex) -> {
                     return Pair(st1, null)
                 }
                 (prevIndex >= st1.snapshotIndex && !(raftTermAt(st1, prevIndex) == prevTerm)) -> {
                     return Pair(st1, null)
                 }
                 else -> {
-                    val res = mergeContiguous(st1, entries, prevIndex + 1L)
+                    val res = mergeContiguous(st1, entries, prevIndex + 1L, term)
                     if (res == null) {
                         return Pair(st1, null)
                     } else {
@@ -1395,19 +1399,20 @@ object AcrRaft {
             }
             else -> {
                 val rt2 = mpr.first
+                val failRt = if (metaChg != null) rt.copy(st = becomeFollower(stepDownIfHigher(old, st1.term))) else rt
                 val oldLast = old.lastIndex
                 val newLast = st1.lastIndex
                 val conflict = if (prevIndex < oldLast) firstConflict(old, entries) else 0L
                 val tpr = if (conflict > 0L) persistTruncate(rt2, conflict - 1L) else Pair(rt2, true)
                 if (!(tpr.second != null)) {
-                    return Pair(rt.copy(storeSeq = tpr.first.storeSeq), null)
+                    return Pair(failRt.copy(storeSeq = tpr.first.storeSeq), null)
                 } else {
                     val rt3 = tpr.first
                     val appendFrom = if (conflict > 0L) conflict else oldLast + 1L
                     val toWrite = if (appendFrom <= newLast) logRange(st1.log, appendFrom, newLast, null) else null
                     val apr = persistAppend(rt3, toWrite)
                     if (!(apr.second != null)) {
-                        return Pair(rt.copy(storeSeq = apr.first.storeSeq), null)
+                        return Pair(failRt.copy(storeSeq = apr.first.storeSeq), null)
                     } else {
                         return apr
                     }

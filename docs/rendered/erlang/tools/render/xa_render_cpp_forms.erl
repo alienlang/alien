@@ -1876,7 +1876,7 @@ end ++ Mstr ++ Pad ++ "}\n")
 
 %% Render a sequence of Alien body forms into C++20 statements in `ret`, `ret-typed`, or `void` mode.
 xar_cpp_render_stmts(Stmts, Mode, Lvl, Env, Stbl, MultiRet, Acc) ->
-    case (Stmts =:= nil orelse Stmts =:= []) of
+    case (not (is_list(Stmts) andalso Stmts =/= [])) of
         true -> bytes_concat(lists:reverse(al_cons(xar_cpp_emit_nil_fallback(Mode, Lvl, Env, Stbl, MultiRet), Acc)));
         false ->
             Cur = al_car(Stmts),
@@ -2850,7 +2850,7 @@ xar_cpp_render_defun_env(Form, KindTag, Env0, Stbl) ->
 
 %% Prepare deduplicated C++20 struct field names, constructor param names, and field types (boxing recursive/incomplete types in `AlBox<T>`).
 xar_cpp_prep_struct_fields(Fields, Env, Stbl, Kw, Tpset, BoxSet, AccFn, AccPn, AccT, SeenF) ->
-    case (Fields =:= nil orelse Fields =:= []) of
+    case (not (is_list(Fields) andalso Fields =/= [])) of
         true -> {values, lists:reverse(AccFn), lists:reverse(AccPn), lists:reverse(AccT)};
         false ->
             {values, Fsym, HasTy, Ty} = xar_split_typed_item(al_car(Fields)),

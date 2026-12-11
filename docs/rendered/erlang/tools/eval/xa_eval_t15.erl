@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 229 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 228 fns, 0 structs | 1 effectful]
 -module(alien_mod).
 -export([xae_t15_kw_sym_p/1, xae_t15_record_head_p/1, xae_t15_record_form_p/1, xae_t15_assoc_form_p/1, xae_t15_chk_no_lead_space/1, xae_t15_chk_decl_type_name/2, xae_t15_impl_par_form_p/1, xae_t15_parse_where_tail/3, xae_t15_merge_unary_wcons/3, xae_t15_parse_record/1, xae_t15_validate_record/7, xae_t15_record_type_expr_p/3, xae_t15_alias_refs_record/4, xae_t15_expand_record_in/6, xae_t15_norm_record/3, xae_t15_rec_ok_p/3, xae_t15_rec_refine_preds/4, xae_t15_mod_add_trait_assocs/2, xae_t15_mod_rw_record/4, xae_t15_mod_rw_assoc_decl/4, xae_t15_mod_rw_assoc_bind/2, xae_t15_mod_rw_where_list/3, xae_t15_mp_trait_p/1, xae_t15_trec_tps/1, xae_t15_trec_assocs/1, xae_t15_trait_needs_mp_p/1, xae_t15_impl_needs_mp_p/2, xae_t15_prescan_assocs/2, xae_t15_lookup_assoc/2, xae_t15_assoc_proj_valid_p/5, xae_t15_assoc_proj_shape_p/4, xae_t15_eval_trait/2, xae_t15_tuple_key/1, xae_t15_eval_impl/2, xae_t15_disp_mp/7, xae_t15_validate_where_cons/4, xae_t15_chk_def_hdr_and_body/9, xae_t15_static_and_rewrite/2, xae_t15_ty_norm_str/1, xae_t15_infer_arg_tys/4, xae_t15_eval_assoc_proj/3, xae_t15_all_tps_bound_p/2]).
 
@@ -2642,13 +2642,8 @@ xae_t15_collect_loop(Forms, Smap, Traits, Impls, Methods, Fsigs) ->
                             Methods,
                             Fsigs
                         );
-                        false -> case ((H =:= "data") andalso
-                            al_pairp(al_cdr(F)) andalso
-                            is_atom(al_car(al_cdr(F))) andalso
-                            (not al_null(al_car(al_cdr(F))))) of
-                            true -> Dn = string:lowercase(al_str(al_car(al_cdr(F)))),
-                            Smap2 = xae_t15_reg_data_ctors(al_cdr(al_cdr(F)), Dn, Smap),
-                            xae_t15_collect_loop(al_cdr(Forms), Smap2, Traits, Impls, Methods, Fsigs);
+                        false -> case ((H =:= "data") andalso al_pairp(al_cdr(F))) of
+                            true -> xae_t15_collect_loop(al_cdr(Forms), xae_t15_reg_data_form(F, Smap), Traits, Impls, Methods, Fsigs);
                             false -> case (al_truthy(xae_impl_def_head_p(
                                     case (is_list(F) andalso F =/= []) of
                                         true -> al_car(F);
@@ -2679,28 +2674,6 @@ xae_t15_collect_loop(Forms, Smap, Traits, Impls, Methods, Fsigs) ->
                     end
                 end
             end
-    end.
-
-%% Registers non-generic ADT variant constructors into `smap` under `__t15_ctor:<vname>` for raw type inference.
-% local
-% -spec xae_t15_reg_data_ctors(any(), string(), any()) -> any().
-xae_t15_reg_data_ctors(Vs, Dn, Smap) ->
-    case (not (is_list(Vs) andalso Vs =/= [])) of
-        true -> Smap;
-        false ->
-            V = al_car(Vs),
-            Vsym = case ((is_list(V) andalso V =/= []) andalso is_atom(al_car(V)) andalso (not al_null(al_car(V)))) of
-                true -> al_car(V);
-                false -> case (is_atom(V) andalso (not (V =:= nil orelse V =:= []))) of
-                    true -> V;
-                    false -> nil
-                end
-            end,
-            Sm2 = case (Vsym =:= nil orelse Vsym =:= []) of
-                true -> Smap;
-                false -> al_put(Smap, al_sym(("__t15_ctor:" ++ string:lowercase(al_str(Vsym)))), al_sym(Dn))
-            end,
-            xae_t15_reg_data_ctors(al_cdr(Vs), Dn, Sm2)
     end.
 
 %% Collects lowercase associated-type names declared by `(:type Name ...)` in a raw trait body.
@@ -4645,14 +4618,15 @@ xae_t15_stamp_case_cls(Cls, Env, Want, Scope, Ctx, Acc) ->
             )
     end.
 
-%% Stamps `match`/`recv-match` arms, shadowing pattern variables and threading `want` into each arm body.
+%% Stamps `match`/`recv-match` arms, binding pattern variables against `scr-ty` and threading `want` into each arm body.
 % local
-xae_t15_stamp_match_cls(Cls, Env, Want, Scope, Ctx, Acc) ->
+xae_t15_stamp_match_cls(ScrTy, Cls, Env, Want, Scope, Ctx, Acc) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> lists:reverse(Acc);
         false ->
             Cl = al_car(Cls),
             xae_t15_stamp_match_cls(
+                ScrTy,
                 al_cdr(Cls),
                 Env,
                 Want,
@@ -4660,7 +4634,7 @@ xae_t15_stamp_match_cls(Cls, Env, Want, Scope, Ctx, Acc) ->
                 Ctx,
                 al_cons(case ((is_list(Cl) andalso Cl =/= []) andalso al_pairp(al_cdr(Cl))) of
                     true ->
-                        Env2 = xae_t15_shadow_pat_vars(al_car(Cl), Env),
+                        Env2 = xae_t15_bind_pat_env(al_car(Cl), ScrTy, Env, Ctx),
                         al_cons(al_car(Cl), xae_t15_stamp_seq(al_cdr(Cl), Env2, Want, Scope, Ctx, nil));
                     false -> Cl
                 end, Acc)
@@ -5200,87 +5174,115 @@ xae_t15_stamp_expr(E, Env, Want, Scope, Ctx) ->
                                         end;
                                         false -> case (H =:= "match") of
                                             true -> case (is_list(Args) andalso Args =/= []) of
-                                                true -> [al_car(E) | al_cons(xae_t15_stamp_expr(al_car(Args), Env, nil, Scope, Ctx), xae_t15_stamp_match_cls(al_cdr(Args), Env, Want, Scope, Ctx, nil))];
+                                                true ->
+                                                    Sscr = xae_t15_stamp_expr(al_car(Args), Env, nil, Scope, Ctx),
+                                                    ScrTy = xae_t15_infer_raw_ty(Sscr, Env, Ctx),
+                                                    [al_car(E) | al_cons(Sscr, xae_t15_stamp_match_cls(ScrTy, al_cdr(Args), Env, Want, Scope, Ctx, nil))];
                                                 false -> E
                                             end;
                                             false -> case (H =:= "recv-match") of
-                                                true -> al_cons(al_car(E), xae_t15_stamp_match_cls(Args, Env, Want, Scope, Ctx, nil));
-                                                false -> case ((H =:= "when") orelse (H =:= "unless")) of
-                                                    true -> case (is_list(Args) andalso Args =/= []) of
-                                                        true -> [al_car(E) | al_cons(xae_t15_stamp_expr(al_car(Args), Env, nil, Scope, Ctx), xae_t15_stamp_seq(al_cdr(Args), Env, Want, Scope, Ctx, nil))];
+                                                true -> al_cons(al_car(E), xae_t15_stamp_match_cls(nil, Args, Env, Want, Scope, Ctx, nil));
+                                                false -> case ((H =:= "if-some") orelse (H =:= "when-some")) of
+                                                    true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_car(Args))) of
+                                                        true ->
+                                                            Spec = al_car(Args),
+                                                            Env2_2 = xae_t15_bind_some_env(Spec, Env, Ctx),
+                                                            case ((H =:= "if-some") andalso al_pairp(al_cdr(Args))) of
+                                                                true -> [al_car(E) | [Spec | al_cons(xae_t15_stamp_expr(al_car(al_cdr(Args)), Env2_2, Want, Scope, Ctx), xae_t15_stamp_seq(al_cdr(al_cdr(Args)), Env, Want, Scope, Ctx, nil))]];
+                                                                false -> [al_car(E) | al_cons(Spec, xae_t15_stamp_seq(al_cdr(Args), Env2_2, W, Scope, Ctx, nil))]
+                                                            end;
                                                         false -> E
                                                     end;
-                                                    false -> case (H =:= "progn") of
-                                                        true -> al_cons(al_car(E), xae_t15_stamp_seq(Args, Env, Want, Scope, Ctx, nil));
-                                                        false -> case ((H =:= "cons") andalso
-                                                            (xae_proper_list_len_loop(Args, 0) =:= 2) andalso
-                                                            (is_list(W) andalso W =/= []) andalso
-                                                            is_atom(al_car(W))) of
-                                                            true -> Wh = string:lowercase(al_str(al_car(W))),
-                                                            case ((Wh =:= "pair") andalso (xae_proper_list_len_loop(al_cdr(W), 0) =:= 2)) of
-                                                                true -> [
-                                                                    al_car(E),
-                                                                    xae_t15_stamp_expr(al_car(Args), Env, al_car(al_cdr(W)), Scope, Ctx),
-                                                                    xae_t15_stamp_expr(al_car(al_cdr(Args)), Env, al_nth(2, W), Scope, Ctx)
-                                                                ];
-                                                                false -> case ((Wh =:= "list") andalso al_pairp(al_cdr(W))) of
-                                                                    true -> [
-                                                                        al_car(E),
-                                                                        xae_t15_stamp_expr(al_car(Args), Env, al_car(al_cdr(W)), Scope, Ctx),
-                                                                        xae_t15_stamp_expr(al_car(al_cdr(Args)), Env, W, Scope, Ctx)
-                                                                    ];
-                                                                    false -> al_cons(al_car(E), xae_t15_stamp_call_args(Args, nil, Env, Scope, Ctx, nil))
-                                                                end
+                                                    false -> case ((H =:= "if-match") orelse (H =:= "when-match")) of
+                                                        true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                            true ->
+                                                                Sscr_1 = xae_t15_stamp_expr(al_car(al_cdr(Args)), Env, nil, Scope, Ctx),
+                                                                ScrTy_1 = xae_t15_infer_raw_ty(Sscr_1, Env, Ctx),
+                                                                Env2_3 = xae_t15_bind_pat_env(al_car(Args), ScrTy_1, Env, Ctx),
+                                                                case ((H =:= "if-match") andalso al_pairp(al_cdr(al_cdr(Args)))) of
+                                                                    true -> [al_car(E) | [al_car(Args) | [Sscr_1 | al_cons(xae_t15_stamp_expr(al_nth(2, Args), Env2_3, Want, Scope, Ctx), xae_t15_stamp_seq(al_cdr(al_cdr(al_cdr(Args))), Env, Want, Scope, Ctx, nil))]]];
+                                                                    false -> [al_car(E) | [al_car(Args) | al_cons(Sscr_1, xae_t15_stamp_seq(al_cdr(al_cdr(Args)), Env2_3, W, Scope, Ctx, nil))]]
+                                                                end;
+                                                            false -> E
+                                                        end;
+                                                        false -> case ((H =:= "when") orelse (H =:= "unless")) of
+                                                            true -> case (is_list(Args) andalso Args =/= []) of
+                                                                true -> [al_car(E) | al_cons(xae_t15_stamp_expr(al_car(Args), Env, nil, Scope, Ctx), xae_t15_stamp_seq(al_cdr(Args), Env, Want, Scope, Ctx, nil))];
+                                                                false -> E
                                                             end;
-                                                            false -> case (((H =:= "list") orelse (H =:= "vec")) andalso
-                                                                (is_list(W) andalso W =/= []) andalso
-                                                                is_atom(al_car(W)) andalso
-                                                                ((string:lowercase(al_str(al_car(W))) =:= "list") orelse
-                                                                    (string:lowercase(al_str(al_car(W))) =:= "vec")) andalso
-                                                                al_pairp(al_cdr(W))) of
-                                                                true -> al_cons(al_car(E), xae_t15_stamp_all_want(Args, al_car(al_cdr(W)), Env, Scope, Ctx, nil));
-                                                                false -> case ((H =:= "values") andalso
+                                                            false -> case (H =:= "progn") of
+                                                                true -> al_cons(al_car(E), xae_t15_stamp_seq(Args, Env, Want, Scope, Ctx, nil));
+                                                                false -> case ((H =:= "cons") andalso
+                                                                    (xae_proper_list_len_loop(Args, 0) =:= 2) andalso
                                                                     (is_list(W) andalso W =/= []) andalso
-                                                                    is_atom(al_car(W)) andalso
-                                                                    (string:lowercase(al_str(al_car(W))) =:= "values")) of
-                                                                    true -> al_cons(al_car(E), xae_t15_stamp_call_args(Args, al_cdr(W), Env, Scope, Ctx, nil));
-                                                                    false -> case ((H =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
-                                                                        true -> Ps = al_car(Args),
-                                                                        After = al_cdr(Args),
-                                                                        HasRet = xae_return_arrow_p(After),
-                                                                        Lwant = case al_truthy(HasRet) of
-                                                                            true -> al_car(al_cdr(After));
-                                                                            false -> nil
-                                                                        end,
-                                                                        Body = case al_truthy(HasRet) of
-                                                                            true -> al_cdr(al_cdr(After));
-                                                                            false -> After
-                                                                        end,
-                                                                        Env2_2 = xae_t15_stamp_bind_params(Ps, Env),
-                                                                        Nbody = xae_t15_stamp_seq(Body, Env2_2, Lwant, Scope, Ctx, nil),
-                                                                        [al_car(E) | al_cons(Ps, case al_truthy(HasRet) of
+                                                                    is_atom(al_car(W))) of
+                                                                    true -> Wh = string:lowercase(al_str(al_car(W))),
+                                                                    case ((Wh =:= "pair") andalso (xae_proper_list_len_loop(al_cdr(W), 0) =:= 2)) of
+                                                                        true -> [
+                                                                            al_car(E),
+                                                                            xae_t15_stamp_expr(al_car(Args), Env, al_car(al_cdr(W)), Scope, Ctx),
+                                                                            xae_t15_stamp_expr(al_car(al_cdr(Args)), Env, al_nth(2, W), Scope, Ctx)
+                                                                        ];
+                                                                        false -> case ((Wh =:= "list") andalso al_pairp(al_cdr(W))) of
+                                                                            true -> [
+                                                                                al_car(E),
+                                                                                xae_t15_stamp_expr(al_car(Args), Env, al_car(al_cdr(W)), Scope, Ctx),
+                                                                                xae_t15_stamp_expr(al_car(al_cdr(Args)), Env, W, Scope, Ctx)
+                                                                            ];
+                                                                            false -> al_cons(al_car(E), xae_t15_stamp_call_args(Args, nil, Env, Scope, Ctx, nil))
+                                                                        end
+                                                                    end;
+                                                                    false -> case (((H =:= "list") orelse (H =:= "vec")) andalso
+                                                                        (is_list(W) andalso W =/= []) andalso
+                                                                        is_atom(al_car(W)) andalso
+                                                                        ((string:lowercase(al_str(al_car(W))) =:= "list") orelse
+                                                                            (string:lowercase(al_str(al_car(W))) =:= "vec")) andalso
+                                                                        al_pairp(al_cdr(W))) of
+                                                                        true -> al_cons(al_car(E), xae_t15_stamp_all_want(Args, al_car(al_cdr(W)), Env, Scope, Ctx, nil));
+                                                                        false -> case ((H =:= "values") andalso
+                                                                            (is_list(W) andalso W =/= []) andalso
+                                                                            is_atom(al_car(W)) andalso
+                                                                            (string:lowercase(al_str(al_car(W))) =:= "values")) of
+                                                                            true -> al_cons(al_car(E), xae_t15_stamp_call_args(Args, al_cdr(W), Env, Scope, Ctx, nil));
+                                                                            false -> case ((H =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
+                                                                                true -> Ps = al_car(Args),
+                                                                                After = al_cdr(Args),
+                                                                                HasRet = xae_return_arrow_p(After),
+                                                                                Lwant = case al_truthy(HasRet) of
+                                                                                    true -> al_car(al_cdr(After));
+                                                                                    false -> nil
+                                                                                end,
+                                                                                Body = case al_truthy(HasRet) of
+                                                                                    true -> al_cdr(al_cdr(After));
+                                                                                    false -> After
+                                                                                end,
+                                                                                Env2_4 = xae_t15_stamp_bind_params(Ps, Env),
+                                                                                Nbody = xae_t15_stamp_seq(Body, Env2_4, Lwant, Scope, Ctx, nil),
+                                                                                [al_car(E) | al_cons(Ps, case al_truthy(HasRet) of
     true -> [al_car(After) | al_cons(Lwant, Nbody)];
     false -> Nbody
 end)];
-                                                                        false -> case ((not maps:is_key(H, Env)) andalso
-                                                                            maps:is_key(H, al_at(Ctx, 3)) andalso
-                                                                            al_truthy(begin
-                                                                                Tr = maps:get(al_at(maps:get(H, al_at(Ctx, 3), nil), 0), al_at(Ctx, 1), nil),
-                                                                                ((not (Tr =:= nil orelse Tr =:= [])) andalso al_pairp(al_cdr(al_at(Tr, 1))))
-                                                                            end)) of
-                                                                            true -> xae_t15_stamp_trait_call(H, Args, Env, W, Scope, Ctx);
-                                                                            false -> Sig = case maps:is_key(H, Env) of
-                                                                                true -> nil;
-                                                                                false -> maps:get(H, al_at(Ctx, 4), nil)
-                                                                            end,
-                                                                            case ((not (Sig =:= nil orelse Sig =:= [])) andalso
-                                                                                (al_pairp(al_at(Sig, 4)) orelse al_pairp(al_at(Sig, 6)))) of
-                                                                                true -> xae_t15_stamp_where_call(H, Sig, Args, Env, W, Scope, Ctx);
-                                                                                false -> Ptys = case ((not (Sig =:= nil orelse Sig =:= [])) andalso al_null(al_at(Sig, 1))) of
-                                                                                    true -> al_at(Sig, 2);
-                                                                                    false -> nil
-                                                                                end,
-                                                                                al_cons(al_car(E), xae_t15_stamp_call_args(Args, Ptys, Env, Scope, Ctx, nil))
+                                                                                false -> case ((not maps:is_key(H, Env)) andalso
+                                                                                    maps:is_key(H, al_at(Ctx, 3)) andalso
+                                                                                    al_truthy(begin
+                                                                                        Tr = maps:get(al_at(maps:get(H, al_at(Ctx, 3), nil), 0), al_at(Ctx, 1), nil),
+                                                                                        ((not (Tr =:= nil orelse Tr =:= [])) andalso al_pairp(al_cdr(al_at(Tr, 1))))
+                                                                                    end)) of
+                                                                                    true -> xae_t15_stamp_trait_call(H, Args, Env, W, Scope, Ctx);
+                                                                                    false -> Sig = case maps:is_key(H, Env) of
+                                                                                        true -> nil;
+                                                                                        false -> maps:get(H, al_at(Ctx, 4), nil)
+                                                                                    end,
+                                                                                    case ((not (Sig =:= nil orelse Sig =:= [])) andalso
+                                                                                        (al_pairp(al_at(Sig, 4)) orelse al_pairp(al_at(Sig, 6)))) of
+                                                                                        true -> xae_t15_stamp_where_call(H, Sig, Args, Env, W, Scope, Ctx);
+                                                                                        false -> Ptys = case ((not (Sig =:= nil orelse Sig =:= [])) andalso al_null(al_at(Sig, 1))) of
+                                                                                            true -> al_at(Sig, 2);
+                                                                                            false -> nil
+                                                                                        end,
+                                                                                        al_cons(al_car(E), xae_t15_stamp_call_args(Args, Ptys, Env, Scope, Ctx, nil))
+                                                                                    end
+                                                                                end
                                                                             end
                                                                         end
                                                                     end

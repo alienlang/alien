@@ -1434,7 +1434,18 @@ function xarRenderCompoundExpr(expr, env, stbl, lang) {
   const hn = al_str(hd);
   if ((al_truthy(xarPjtrMStrIn(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match")) ||
     al_truthy(xarMonadicFormP(expr)))) {
-    if (al_truthy(xarStrEq2(lang, "js", "ts"))) {
+    const badArity = (
+      (!al_truthy(xarMonadicFormP(expr)))
+        ? (
+          al_truthy(xarStrEq2(hn, "mv-let", "bind"))
+            ? al_bool((!(pairp(args) && pairp(tail(args)))))
+            : al_bool((!pairp(args)))
+        )
+        : null
+    );
+    if (al_truthy(badArity)) {
+      return xarLitNil(lang);
+    } else if (al_truthy(xarStrEq2(lang, "js", "ts"))) {
       const bstr = xarRenderStmts([expr], "ret", 1n, env, stbl, lang, null);
       return ("(() => {\n" + bstr + "})()");
     } else if (al_equal(lang, "rust")) {
@@ -1449,24 +1460,16 @@ function xarRenderCompoundExpr(expr, env, stbl, lang) {
     } else if (al_truthy(xarStrEq2(hn, "mv-let", "bind"))) {
       return xarPyMvletExpr(head(args), head(tail(args)), tail(tail(args)), env, stbl);
     } else if (al_equal(hn, "case")) {
-      if ((args === null)) {
-        return "None";
-      } else {
-        const [kv, env2] = xarEnvAlloc(sym("__xar_k"), env, "py", true);
-        const kstr = xarRenderExpr(head(args), env, stbl, "py");
-        const bodyS = xarPyCaseExprLoop(kv, tail(args), env2, stbl);
-        return ("(lambda " + kv + ": " + bodyS + ")(" + kstr + ")");
-      }
+      const [kv, env2] = xarEnvAlloc(sym("__xar_k"), env, "py", true);
+      const kstr = xarRenderExpr(head(args), env, stbl, "py");
+      const bodyS = xarPyCaseExprLoop(kv, tail(args), env2, stbl);
+      return ("(lambda " + kv + ": " + bodyS + ")(" + kstr + ")");
     } else if (al_equal(hn, "match")) {
-      if ((args === null)) {
-        return "None";
-      } else {
-        const isAdt = xarMatchAdtInP(tail(args), env, stbl);
-        const [mv, env2] = xarEnvAlloc(sym("__xar_m"), env, "py", true);
-        const mstr = xarRenderExpr(head(args), env, stbl, "py");
-        const bodyS = xarPyMatchExprLoop(mv, tail(args), env2, stbl, isAdt);
-        return ("(lambda " + mv + ": " + bodyS + ")(" + mstr + ")");
-      }
+      const isAdt = xarMatchAdtInP(tail(args), env, stbl);
+      const [mv, env2] = xarEnvAlloc(sym("__xar_m"), env, "py", true);
+      const mstr = xarRenderExpr(head(args), env, stbl, "py");
+      const bodyS = xarPyMatchExprLoop(mv, tail(args), env2, stbl, isAdt);
+      return ("(lambda " + mv + ": " + bodyS + ")(" + mstr + ")");
     } else {
       return xarPyRecvMatchExpr(args, env, stbl);
     }

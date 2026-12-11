@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 76 fns, 2 structs | 0 effectful]
+# [Alien pure view (python) | 78 fns, 2 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -38,6 +38,8 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 # export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
 import acr_h2 as h2
+
+import http1_lex as h1x
 
 # Smaller of two integers.
 def acr_grpc_codec__imin(a: int, b: int) -> int:
@@ -223,14 +225,18 @@ def acr_grpc_codec__grpc_base64_decode(s: str) -> str | None:
     else:
         return acr_grpc_codec__b64_dec_loop(s, 0, n, 0, 0, None)
 
-# Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit.
+# Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on any non-digit or overflow.
 def acr_grpc_codec__parse_digits(s: str, i: int, n: int, acc: int) -> int:
     if (i >= n):
         return acc
     else:
         c = al_at(s, i)
         if ((c >= 48) and (c <= 57)):
-            return acr_grpc_codec__parse_digits(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+            d = al_wrap((c - 48))
+            if ((acc > 115292150460684697) or (al_num_eq(acc, 115292150460684697) and (d > 5))):
+                return -1
+            else:
+                return acr_grpc_codec__parse_digits(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + d)))
         else:
             return -1
 
@@ -663,25 +669,23 @@ def acr_grpc_codec__pseudo_scheme_ok(s: str) -> bool:
         else None
     )
 
-# True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path).
+# True for a valid RFC 9113 Section 8.3.1 :authority or host value (non-empty host[:port]).
 # local
 def acr_grpc_codec__pseudo_authority_ok(a: str) -> bool:
-    n = al_len(a)
-    return (
-        (
-            (
-                al_bool((bytes_find_byte(a, 0, 64) < 0)) and
-                (
-                    al_bool((bytes_find_byte(a, 0, 47) < 0)) and
-                    (al_bool((bytes_find_byte(a, 0, 63) < 0)) and al_bool((bytes_find_byte(a, 0, 35) < 0)))
-                )
-            )
-            if al_truthy(acr_grpc_codec__path_ok_loop(a, 0, n))
-            else None
-        )
-        if (n > 0)
-        else None
-    )
+    return (h1x.valid_host_value_p(a) if (al_len(a) > 0) else None)
+
+# True for message-framing/routing headers forbidden in trailers (RFC 9110 Section 6.5.1).
+# local
+def acr_grpc_codec__gs_forbidden_trailer_p(k: str) -> bool:
+    return (al_equal(k, "content-length") or (al_equal(k, "host") or al_equal(k, "te")))
+
+# Parse a non-empty decimal content-length value, or -1 if malformed or overflowing.
+# local
+def acr_grpc_codec__gs_parse_clen(v: str) -> int:
+    if al_num_eq(al_len(v), 0):
+        return -1
+    else:
+        return acr_grpc_codec__parse_digits(v, 0, al_len(v), 0)
 
 # True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).
 # local
@@ -752,8 +756,27 @@ def acr_grpc_codec__gs_parse_hdrs(pairs: list[tuple[str, str]], trailers_p: bool
             return acr_grpc_codec__make_gsreqhdrs_err(ps, hs, "invalid header name")
         elif al_truthy(acr_grpc_codec__conn_specific_p(k)):
             return acr_grpc_codec__make_gsreqhdrs_err(ps, hs, ("connection-specific header " + k))
-        elif (al_equal(k, "te") and (not al_equal(v, "trailers"))):
-            return acr_grpc_codec__make_gsreqhdrs_err(ps, hs, "te other than trailers")
+        elif (al_truthy(trailers_p) and al_truthy(acr_grpc_codec__gs_forbidden_trailer_p(k))):
+            return acr_grpc_codec__make_gsreqhdrs_err(ps, hs, ("forbidden trailer header " + k))
+        elif al_equal(k, "te"):
+            if ((not al_equal(v, "trailers")) or ("te" in frags)):
+                return acr_grpc_codec__make_gsreqhdrs_err(ps, hs, "te other than single trailers")
+            else:
+                return acr_grpc_codec__gs_parse_hdrs(tail(pairs), trailers_p, True, r, map_put(frags, k, [v]))
+        elif ((not al_truthy(trailers_p)) and al_equal(k, "host")):
+            if (("host" in frags) or (not al_truthy(acr_grpc_codec__pseudo_authority_ok(v)))):
+                return acr_grpc_codec__make_gsreqhdrs_err(ps, hs, "duplicate or invalid host header")
+            else:
+                return acr_grpc_codec__gs_parse_hdrs(tail(pairs), trailers_p, True, r, map_put(frags, k, [v]))
+        elif ((not al_truthy(trailers_p)) and al_equal(k, "content-length")):
+            n = acr_grpc_codec__gs_parse_clen(v)
+            prev = al_map_get_or(frags, "content-length", None)
+            if (n < 0):
+                return acr_grpc_codec__make_gsreqhdrs_err(ps, hs, "invalid content-length")
+            elif ((not (prev is None)) and (not al_num_eq(acr_grpc_codec__gs_parse_clen(head(prev)), n))):
+                return acr_grpc_codec__make_gsreqhdrs_err(ps, hs, "conflicting content-length")
+            else:
+                return acr_grpc_codec__gs_parse_hdrs(tail(pairs), trailers_p, True, r, (map_put(frags, k, [v]) if (prev is None) else frags))
         else:
             prev = al_map_get_or(frags, k, None)
             parts = ([v] if (prev is None) else cons(v, cons(("; " if al_equal(k, "cookie") else ", "), prev)))
@@ -763,6 +786,7 @@ def acr_grpc_codec__gs_parse_hdrs(pairs: list[tuple[str, str]], trailers_p: bool
 def acr_grpc_codec__gs_req_hdrs(pairs: list[tuple[str, str]]) -> AcrGrpcCodec__GsReqHdrs:
     r = acr_grpc_codec__gs_parse_hdrs(pairs, None, None, acr_grpc_codec__make_gsreqhdrs("", {}, {}), {})
     ps = acr_grpc_codec__gsreqhdrs_pseudo(r)
+    hs = acr_grpc_codec__gsreqhdrs_headers(r)
     if (not al_equal(acr_grpc_codec__gsreqhdrs_err(r), "")):
         return r
     elif (not ((":method" in ps) and (":scheme" in ps) and (":path" in ps))):
@@ -780,6 +804,10 @@ def acr_grpc_codec__gs_req_hdrs(pairs: list[tuple[str, str]]) -> AcrGrpcCodec__G
         elif ((":authority" in ps) and
             (not al_truthy(acr_grpc_codec__pseudo_authority_ok(ps.get(":authority"))))):
             return acr_grpc_codec__gsreqhdrs_with_err(r, "invalid :authority pseudo-header")
+        elif ((":authority" in ps) and
+            ("host" in hs) and
+            (not al_equal(string_downcase(ps.get(":authority")), string_downcase(hs.get("host"))))):
+            return acr_grpc_codec__gsreqhdrs_with_err(r, "conflicting :authority and host")
         else:
             return r
 

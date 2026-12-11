@@ -495,37 +495,40 @@ enum AcrRaft {
     }
 
     /// Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
-    /// or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
-    private static func mergeContiguous(_ st: RaftNodeState, _ entries: [RaftLogEntry], _ expectedIndex: Int64) -> (RaftNodeState, Int64)? {
+    /// or nil if entries are non-contiguous, carry invalid terms, open a gap, or conflict with committed/snapshot state.
+    private static func mergeContiguous(_ st: RaftNodeState, _ entries: [RaftLogEntry], _ expectedIndex: Int64, _ rpcTerm: Int64) -> (RaftNodeState, Int64)? {
         if entries == nil {
             return (st, expectedIndex - 1)
         } else {
             let e = entries.0
             let i = e.index
-            if !(i == expectedIndex) {
+            let et = e.term
+            if (!(i == expectedIndex) || et < 0) {
                 return nil
             } else {
                 let snap = st.snapshotIndex
                 let last = st.lastIndex
                 let nextExp = expectedIndex + 1
                 if i < snap {
-                    return mergeContiguous(st, entries.1, nextExp)
+                    return mergeContiguous(st, entries.1, nextExp, rpcTerm)
+                } else if et > rpcTerm {
+                    return nil
                 } else if i == snap {
-                    if e.term == st.snapshotTerm {
-                        return mergeContiguous(st, entries.1, nextExp)
+                    if et == st.snapshotTerm {
+                        return mergeContiguous(st, entries.1, nextExp, rpcTerm)
                     } else {
                         return nil
                     }
                 } else if i > (last + 1) {
                     return nil
                 } else if i == (last + 1) {
-                    return mergeContiguous(stAppend(st, e), entries.1, nextExp)
-                } else if raftTermAt(st, i) == e.term {
-                    return mergeContiguous(st, entries.1, nextExp)
+                    return mergeContiguous(stAppend(st, e), entries.1, nextExp, rpcTerm)
+                } else if raftTermAt(st, i) == et {
+                    return mergeContiguous(st, entries.1, nextExp, rpcTerm)
                 } else if i <= st.commitIndex {
                     return nil
                 } else {
-                    return mergeContiguous(stAppend(stTruncateAfter(st, i - 1), e), entries.1, nextExp)
+                    return mergeContiguous(stAppend(stTruncateAfter(st, i - 1), e), entries.1, nextExp, rpcTerm)
                 }
             }
         }
@@ -538,12 +541,12 @@ enum AcrRaft {
             return (st, nil)
         } else {
             let st1 = becomeFollower(stepDownIfHigher(st, term))
-            if prevIndex < 0 {
+            if (prevIndex < 0 || prevTerm < 0 || prevIndex > st1.lastIndex) {
                 return (st1, nil)
             } else if (prevIndex >= st1.snapshotIndex && !(raftTermAt(st1, prevIndex) == prevTerm)) {
                 return (st1, nil)
             } else {
-                let res = mergeContiguous(st1, entries, prevIndex + 1)
+                let res = mergeContiguous(st1, entries, prevIndex + 1, term)
                 if res == nil {
                     return (st1, nil)
                 } else {
@@ -1294,19 +1297,20 @@ enum AcrRaft {
             return mpr
         } else {
             let rt2 = mpr.0
+            let failRt = (metaChg != nil ? raftnodertWithSt(rt, becomeFollower(stepDownIfHigher(old, st1.term))) : rt)
             let oldLast = old.lastIndex
             let newLast = st1.lastIndex
             let conflict = (prevIndex < oldLast ? firstConflict(old, entries) : 0)
             let tpr = (conflict > 0 ? persistTruncate(rt2, conflict - 1) : (rt2, true))
             if !(tpr.1 != nil) {
-                return (raftnodertWithStoreSeq(rt, tpr.0.storeSeq), nil)
+                return (raftnodertWithStoreSeq(failRt, tpr.0.storeSeq), nil)
             } else {
                 let rt3 = tpr.0
                 let appendFrom = (conflict > 0 ? conflict : oldLast + 1)
                 let toWrite = (appendFrom <= newLast ? logRange(st1.log, appendFrom, newLast, nil) : nil)
                 let apr = persistAppend(rt3, toWrite)
                 if !(apr.1 != nil) {
-                    return (raftnodertWithStoreSeq(rt, apr.0.storeSeq), nil)
+                    return (raftnodertWithStoreSeq(failRt, apr.0.storeSeq), nil)
                 } else {
                     return apr
                 }

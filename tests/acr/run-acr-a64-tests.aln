@@ -949,7 +949,8 @@
               (t159 (run-a64-t70 t158 acr-comp alien-cli qemu verbose))
               (t160 (run-a64-t71 t159 acr-comp alien-cli qemu verbose))
               (t161 (run-a64-t72 t160 acr-comp alien-cli qemu verbose))
-              (final (run-a64-w14b t161 acr-comp alien-cli qemu verbose)))
+              (t162 (run-a64-t73 t161 acr-comp alien-cli qemu work-dir verbose))
+              (final (run-a64-w14b t162 acr-comp alien-cli qemu verbose)))
          (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at final 0))
                      " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
          (if (fx= (at final 1) 0) 0 1))))))
@@ -1083,6 +1084,30 @@
            (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil env " W=4")))
       (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") env " W=8"))
     (record-skip tly "t72_acr_chaselev_steal_stress [aarch64]: build/alien CLI not found")))
+
+;; Verify 1M-slot TCP handle table (> 4,096 open sockets, close/ABA) and 256-worker ceiling (W=96) on AArch64.
+(def- run-a64-t73 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (work-dir str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t73_acr_scale_500k_256w")
+           (src "tests/acr/t73_acr_scale_500k_256w.aln")
+           (bin (sh/path-join work-dir "t73_acr_scale_500k_256w_o2_a64"))
+           (env (list (cons "T73_SOCKET_PAIRS" "2500")))
+           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil env " W=4"))
+           (cc (sh/exec-timeout 180 nil
+                 (list alien-cli "--acr" "-O2" "--target" "aarch64-linux" "--compiler" acr-comp
+                       "--lib-dir" "lib" "--file" src "--bin" bin) "")))
+      (if (not (fx= (at cc 0) 0))
+        (record-fail o1 "t73_acr_scale_500k_256w [aarch64 O2 W=96 compile]"
+          (cat "rc=" (str (at cc 0)) " " (short-diag (at cc 1) (at cc 2))))
+        (let* ((t0 (sys-time-ns))
+               (rr (sh/exec-timeout 240 (cons (cons "ALIEN_ACR_WORKERS" "96") env) (list qemu bin) ""))
+               (ms (/ (- (sys-time-ns) t0) 1000000)))
+          (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "PASS t73_acr_scale_500k_256w"))
+            (record-pass o1 (cat "t73_acr_scale_500k_256w [aarch64 O2 W=96] (" (str ms) " ms) -> "
+                              (s/rstrip-nl (at rr 1))))
+            (record-fail o1 "t73_acr_scale_500k_256w [aarch64 O2 W=96]"
+              (cat "rc=" (str (at rr 0)) " " (short-diag (at rr 1) (at rr 2))))))))
+    (record-skip tly "t73_acr_scale_500k_256w [aarch64]: build/alien CLI not found")))
 
 ;; Exercise mapped peer formatting and signal delivery on AArch64 with a single worker.
 (def- run-a64-w65 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)

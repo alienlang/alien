@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 210 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 211 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2208,29 +2208,32 @@ pub fn xae_t21n_form(h: String, e: Val, args: Val, env: Val, cx: Val) -> Val {
         if pairp(args) {
             cons(
                 head(e),
-                cons(xae_t21n_ex(head(args), env, cx), xae_t21n_cls(tail(args), env, cx, sym("pat"), None))
+                cons(
+                    xae_t21n_ex(head(args), env, cx),
+                    xae_t21n_cls(tail(args), env, cx, sym("pat"), xae_t21n_ty(head(args), env, cx), None)
+                )
             )
         } else {
             e
         }
     } else if (h == "recv-match") {
-        cons(head(e), xae_t21n_cls(args, env, cx, sym("pat"), None))
+        cons(head(e), xae_t21n_cls(args, env, cx, sym("pat"), None, None))
     } else if (h == "case") {
         if pairp(args) {
             cons(
                 head(e),
-                cons(xae_t21n_ex(head(args), env, cx), xae_t21n_cls(tail(args), env, cx, sym("key"), None))
+                cons(xae_t21n_ex(head(args), env, cx), xae_t21n_cls(tail(args), env, cx, sym("key"), None, None))
             )
         } else {
             e
         }
     } else if (h == "cond") {
-        cons(head(e), xae_t21n_cls(args, env, cx, sym("cond"), None))
+        cons(head(e), xae_t21n_cls(args, env, cx, sym("cond"), None, None))
     } else if ((h == "if-some") || (h == "when-some")) {
         xae_t21n_some(e, args, env, cx)
     } else if ((h == "if-match") || (h == "when-match")) {
         if (pairp(args) && pairp(tail(args))) {
-            let env2 = xae_t15_shadow_pat_vars(head(args), env);
+            let env2 = xae_t21n_pat_env(head(args), xae_t21n_ty(head(tail(args)), env, cx), env, cx);
             cons(
                 head(e),
                 cons(
@@ -2299,30 +2302,64 @@ pub fn xae_t21n_let_bnds(bnds: Val, outer: Val, cur: Val, is_star: bool, cx: Val
     }
 }
 
-/// Rewrites `match`/`recv-match` (`'pat`: pattern variables shadow), `case` (`'key`: datum keys kept) or `cond`
+/// Normalizes newly bound raw surface types in `env1` (differing from `env0`) under `cx`.
+// local
+fn xae_t21n_norm_env(ks: Val, env0: Val, env1: Val, cx: Val, acc: Val) -> Val {
+    if (!pairp(ks)) {
+        acc
+    } else {
+        let k = head(ks);
+        let v = env1.get(k);
+        xae_t21n_norm_env(tail(ks), env0, env1, cx, if ((!v.is_none()) && (!(env0.contains_key(k) && (env0.get(k) == v)))) {
+            map_put(acc, k, xae_t21n_decl_ty(v, cx))
+        } else {
+            acc
+        })
+    }
+}
+
+/// Binds pattern variables of `pat` against normalized scrutinee type `scr-ty` under `cx`.
+// local
+fn xae_t21n_pat_env(pat: Val, scr_ty: Val, env: Val, cx: Val) -> Val {
+    let env1 = xae_t15_bind_pat_env(pat, scr_ty, env, al_at(cx, 0));
+    xae_t21n_norm_env(map_keys(env1), env, env1, cx, env1)
+}
+
+/// Rewrites `match`/`recv-match` (`'pat`: pattern variables bind from `scr-ty`), `case` (`'key`: datum keys kept) or `cond`
 /// (`'cond`: every element rewritten) clauses.
-pub fn xae_t21n_cls(cls: Val, env: Val, cx: Val, mode: Symbol, acc: Val) -> Val {
+pub fn xae_t21n_cls(cls: Val, env: Val, cx: Val, mode: Symbol, scr_ty: Val, acc: Val) -> Val {
     if (!pairp(cls)) {
         reverse(acc)
     } else {
         let cl = head(cls);
-        xae_t21n_cls(tail(cls), env, cx, mode, cons(
-            (if (!pairp(cl)) { cl } else { (if al_eq(mode, sym("cond")) { xae_t21n_exs(cl, env, cx, None) } else { (if al_eq(mode, sym("key")) { cons(head(cl), xae_t21n_exs(tail(cl), env, cx, None)) } else { cons(head(cl), xae_t21n_exs(tail(cl), xae_t15_shadow_pat_vars(head(cl), env), cx, None)) }) }) }),
+        xae_t21n_cls(tail(cls), env, cx, mode, scr_ty, cons(
+            (if (!pairp(cl)) { cl } else { (if al_eq(mode, sym("cond")) { xae_t21n_exs(cl, env, cx, None) } else { (if al_eq(mode, sym("key")) { cons(head(cl), xae_t21n_exs(tail(cl), env, cx, None)) } else { cons(head(cl), xae_t21n_exs(tail(cl), xae_t21n_pat_env(head(cl), scr_ty, env, cx), cx, None)) }) }) }),
             acc
         ))
     }
 }
 
-/// Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders shadow in the success branch.
+/// Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders unwrap `(? T) -> T` sequentially.
 pub fn xae_t21n_some(e: Val, args: Val, env: Val, cx: Val) -> Val {
     if (!(pairp(args) && pairp(head(args)))) {
         cons(head(e), xae_t21n_exs(args, env, cx, None))
     } else {
         let spec = head(args);
-        let single = (symbolp(head(spec)) && (!head(spec).is_none()));
+        let single = (
+            (symbolp(head(spec)) && (!head(spec).is_none())) ||
+            (
+                pairp(head(spec)) &&
+                (
+                    symbolp(head(head(spec))) &&
+                    (
+                        pairp(tail(head(spec))) &&
+                        (tail(tail(head(spec))).is_none() && (pairp(tail(spec)) && tail(tail(spec)).is_none()))
+                    )
+                )
+            )
+        );
         let bs = (if al_truthy(&(single)) { vec![spec] } else { spec });
-        let nbs = xae_t21n_some_bnds(bs, env, cx, None);
-        let env2 = xae_t21n_some_env(bs, env);
+        let (nbs, env2) = xae_t21n_some_bnds(bs, env, cx, None);
         let nspec = (if al_truthy(&(single)) { head(nbs) } else { nbs });
         if ((string_downcase(head(e).to_string()) == "if-some") && pairp(tail(args))) {
             cons(
@@ -2338,33 +2375,25 @@ pub fn xae_t21n_some(e: Val, args: Val, env: Val, cx: Val) -> Val {
     }
 }
 
-/// Rewrites the initializers of `if-some`/`when-some` binders.
+/// Rewrites `if-some`/`when-some` bindings sequentially while extending `env` with declared or unwrapped `(? T)` types.
 pub fn xae_t21n_some_bnds(bs: Val, env: Val, cx: Val, acc: Val) -> Val {
     if (!pairp(bs)) {
-        reverse(acc)
+        (reverse(acc), env)
     } else {
         let b = head(bs);
-        xae_t21n_some_bnds(tail(bs), env, cx, cons(
-            if (pairp(b) && pairp(tail(b))) {
-                cons(head(b), xae_t21n_exs(tail(b), env, cx, None))
-            } else {
-                b
-            },
-            acc
-        ))
-    }
-}
-
-/// Shadows the names `if-some`/`when-some` binders introduce.
-pub fn xae_t21n_some_env(bs: Val, env: Val) -> Val {
-    if (!pairp(bs)) {
-        env
-    } else {
-        xae_t21n_some_env(tail(bs), if (pairp(head(bs)) && symbolp(head(head(bs))) && (!head(head(bs)).is_none())) {
-            map_put(env, string_downcase(head(head(bs)).to_string()), None)
+        if (!(pairp(b) && pairp(tail(b)))) {
+            xae_t21n_some_bnds(tail(bs), env, cx, cons(b, acc))
         } else {
-            env
-        })
+            let lhs = head(b);
+            let rhs = head(tail(b));
+            let nrhs = xae_t21n_exs(tail(b), env, cx, None);
+            let env2 = (if (pairp(lhs) && symbolp(head(lhs)) && (!head(lhs).is_none()) && pairp(tail(lhs))) { map_put(env, string_downcase(head(lhs).to_string()), xae_t21n_decl_ty(head(tail(lhs)), cx)) } else { (if (symbolp(lhs) && (!lhs.is_none())) { {
+                let rty = xae_t21n_ty(rhs, env, cx);
+                let uty = xae_t15_unwrap_opt_ty(rty, al_at(al_at(cx, 0), 0), 0);
+                map_put(env, string_downcase(lhs.to_string()), (if uty.is_none() { None } else { xae_t21n_decl_ty(uty, cx) }))
+            } } else { env }) });
+            xae_t21n_some_bnds(tail(bs), env2, cx, cons(cons(lhs, nrhs), acc))
+        }
     }
 }
 

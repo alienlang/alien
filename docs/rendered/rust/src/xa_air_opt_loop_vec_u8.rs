@@ -4822,7 +4822,7 @@ fn xa_air_opt_h_dk_extra(next: Val, acc: Val, name: Val, kind: Val, payload: Val
     }
 }
 
-/// Indexes static data kinds for cloning and retains boxed literal payloads and exact `+0.0` labels.
+/// Indexes static data kinds for cloning, boxed literal payloads, `+0.0` labels, and symbol escapes (`'data-esc`).
 pub fn xa_air_opt_h_inline_build_data_kinds(data_list: Val, acc: Val) -> Val {
     if data_list.is_none() {
         acc
@@ -4831,8 +4831,13 @@ pub fn xa_air_opt_h_inline_build_data_kinds(data_list: Val, acc: Val) -> Val {
         let name = (nth(0, d)).to_string();
         let kind = (nth(1, d)).to_string();
         let payload = nth(2, d);
-        let next = map_put(acc, name, kind);
-        xa_air_opt_h_inline_build_data_kinds(tail(data_list), xa_air_opt_h_dk_extra(next, acc, name, kind, payload))
+        let acc0 = if acc.get(sym("data-esc")).is_none() {
+            map_put(acc, sym("data-esc"), xa_air_ipa2_scan_data(data_list, HashMap::new()))
+        } else {
+            acc
+        };
+        let next = map_put(acc0, name, kind);
+        xa_air_opt_h_inline_build_data_kinds(tail(data_list), xa_air_opt_h_dk_extra(next, acc0, name, kind, payload))
     }
 }
 

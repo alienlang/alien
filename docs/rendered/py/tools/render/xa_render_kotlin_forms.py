@@ -984,7 +984,7 @@ def xar_kt_render_one_stmt(cur, mode: str, lvl: int, env, stbl, acc) -> str:
 
 # Render a sequence of Alien body forms into Kotlin statements in return, expression, or void mode.
 def xar_kt_render_stmts(stmts, mode: str, lvl: int, env, stbl, acc) -> str:
-    if (stmts is None):
+    if (not pairp(stmts)):
         return bytes_concat(reverse(cons(xar_kt_emit_pass(mode, lvl), acc)))
     else:
         cur = head(stmts)
