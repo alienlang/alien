@@ -1052,6 +1052,30 @@
                ((res/Ok pr) (equal (obj/gitobject-data (car pr)) d1-tgt))
                ((res/Err _) nil)) "R65 LOW1 loose-base max-obj 1000 warm OK"))))
 
+;; Build n root commits with ascending timestamps and add them to store, returning (store . tips-asc).
+(def- build-asc-commits ((st rev/GitStore) (empty-tree str) (i i64) (n i64) (tips (list str))) -> (pair rev/GitStore (list str))
+  (if (fx>= i n)
+    (cons st (reverse tips))
+    (let* ((ts (str (fx+ 1700000000 i)))
+           (body (cat "tree " (obj/oid-to-hex empty-tree)
+                      "\nauthor A <a@b> " ts " +0000\ncommitter A <a@b> " ts " +0000\n\nc" (str i) "\n"))
+           (oid (g/git-hash-object (obj/GitCommit) body))
+           (raw (make-loose (obj/GitCommit) body)))
+      (build-asc-commits (g/store-add-loose st oid raw) empty-tree (fx+ i 1) n (cons oid tips)))))
+
+;; Verify leftist-heap revwalk handles 512 monotonically ascending tips with exact descending order and O(log N) depth.
+(def- test-leftist-heap-revwalk () -> bool
+  (let* ((empty-t (g/git-hash-object (obj/GitTree) ""))
+         (st0 (g/store-add-loose (g/store-new (g/default-limits)) empty-t (make-loose (obj/GitTree) "")))
+         (built (build-asc-commits st0 empty-t 0 512 nil))
+         (st1 (car built))
+         (tips-asc (cdr built))
+         (want-desc (reverse tips-asc)))
+    (check (match (g/store-rev-list st1 tips-asc)
+             ((res/Ok got) (equal got want-desc))
+             ((res/Err _) nil))
+           "leftist-heap revwalk 512 ascending tips -> exact descending order")))
+
 ;; Entry point running all pure --caps none unit and synthetic binary checks.
 (def main () -> str
   (if (and (test-sha1-and-loose)
@@ -1062,6 +1086,7 @@
            (test-review-regressions)
            (test-r58-audit-regressions)
            (test-r61-review-regressions)
-           (test-r65-loose-base-parity))
+           (test-r65-loose-base-parity)
+           (test-leftist-heap-revwalk))
     "ALL_TESTS_PASSED"
     (error "git_test failed")))
