@@ -145,8 +145,8 @@
     (match j ((JDecode r) (ODec (decode-one s ch r))) ((JMd5 parts m) (OMd5 (md5-parts parts 0 m nb)))))
 
   ;; Decode jobs for the runs of one wave.
-  (def- decode-jobs ((runs (list (list ff/FrameRec)))) -> (list Job)
-    (if (null runs) nil (cons (JDecode (car runs)) (decode-jobs (cdr runs)))))
+  (def- decode-jobs ((runs (list (list ff/FrameRec))) (acc (list Job))) -> (list Job)
+    (if (null runs) (reverse acc) (decode-jobs (cdr runs) (cons (JDecode (car runs)) acc))))
 
   ;; The decoded parts among the job results [i ..).
   (def- dec-results ((rs (vec JobOut)) (i i64) (acc (list ff/Dres))) -> (vec ff/Dres)
@@ -178,7 +178,7 @@
       (cond
         ((not (equal e "")) (cons (ff/DErr e) m))
         ((null groups) (let ((m2 (md5-parts prev 0 m nb))) (cons (ff/DOk (copy-parts prev 0 out off)) m2)))
-        (t (let* ((jobs (apply vec (cons (JMd5 prev m) (decode-jobs (car groups)))))
+        (t (let* ((jobs (apply vec (cons (JMd5 prev m) (decode-jobs (car groups) nil))))
                   (rs (pmap-vec (lambda ((j Job)) -> JobOut (run-job s ch nb j)) jobs))
                   (m2 (match (at rs 0) ((OMd5 x) x) ((ODec _) m)))
                   (noff (fx+ off (parts-lanes prev 0 0))))
