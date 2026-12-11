@@ -2081,14 +2081,10 @@
                   (xa-be-wasm-chk-addr 32 fx (cdr r1) (car r1)))))
         (list a (cdr r1) 0)))))
 
-;; True when a 32-byte `vpair` access `(base, off)` in the current block is proven in-bounds by a hoisted loop preheader.
-(def- xa-be-wasm-vpair-skip-p (bop oop fx)
-  (let ((bi (get fx "cur-bi")))
-    (if (and (not (null bi)) (eq (xa-air-v-op-tag bop) 'var) (eq (xa-air-v-op-tag oop) 'var))
-      (let* ((vk (cat (str bi) ":" (str (xa-air-v-op-arg1 bop)) ":" (str (xa-air-v-op-arg1 oop))))
-             (vp1 (get fx "vp-skip")) (sp (get fx "mchk-span")) (vp2 (if (null sp) nil (get sp "vp-skip"))))
-        (or (and (not (null vp1)) (not (null (get vp1 vk)))) (and (not (null vp2)) (not (null (get vp2 vk))))))
-      nil)))
+;; True when the 32-byte `vpair` access at instruction key `k0` is proven in-bounds by a hoisted loop preheader.
+(def- xa-be-wasm-vpair-skip-p (k0 fx)
+  (let* ((vp1 (get fx "vp-skip")) (sp (get fx "mchk-span")) (vp2 (if (null sp) nil (get sp "vp-skip"))))
+    (or (and (not (null vp1)) (not (null (get vp1 k0)))) (and (not (null vp2)) (not (null (get vp2 k0)))))))
 
 ;; Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
 (def xa-be-wasm-emit-vpair (ins0 ins1 bi ii fx mc acc)
@@ -2097,7 +2093,7 @@
          (skip (get fx "mchk-skip")) (k0 (fx+ (fx* bi 4294967296) ii))
          (unck (and (not (null skip)) (not (null (get skip k0))) (not (null (get skip (fx+ k0 1))))))
          (r0 (cond
-               ((xa-be-wasm-vpair-skip-p bop oop fx)
+               ((xa-be-wasm-vpair-skip-p k0 fx)
                 (let* ((rb (xa-be-wasm-op bop 126 nil fx mc acc))
                        (ro (xa-be-wasm-op oop 126 nil fx (cdr rb) (xa-obj-wasm-op 167 (car rb)))))
                   (list (xa-obj-wasm-op 106 (xa-obj-wasm-op 167 (car ro))) (cdr ro) 0)))
