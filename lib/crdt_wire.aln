@@ -22,9 +22,6 @@
   (export crdt-encode-ops crdt-encode-ops-with crdt-decode-ops crdt-encode-rga crdt-encode-rga-with crdt-decode-rga
           crdt-frame-kind)
 
-  ;; A decoded value with the offset after it.
-  (struct Rd (v i64) (at i64))
-
   ;; Largest string the runtime allocates (64 MiB).
   (def- str-cap () -> i64
     67108864)
@@ -50,15 +47,26 @@
       (t (let ((pair (fxor 32896 (fxor (fxand x 127) (fxshl (fxand (fxshr x 7) 127) 8)))))
            (push-uv (strbuf-push-u16! sb pair) (fxshr x 14))))))
 
-  ;; Encoded size of one op.
-  (def- op-size ((op rga/RgaOp)) -> i64
+  ;; Encoded size of one op, or -1 if any numeric field is negative.
+  (def- op-size-checked ((op rga/RgaOp)) -> i64
     (match op
-      ((rga/RgaIns r s l o t0) (fx+ (fx+ 1 (fx+ (uv-size r) (uv-size s))) (fx+ (fx+ (uv-size l) (uv-size o)) (fx+ (uv-size (len t0)) (len t0)))))
-      ((rga/RgaDel r s l x) (fx+ 1 (fx+ (fx+ (uv-size r) (uv-size s)) (fx+ (uv-size l) (uv-size x)))))))
+      ((rga/RgaIns r s l o t0)
+       (if (or (fx< r 0) (fx< s 0) (fx< l 0) (fx< o 0)) -1
+         (fx+ (fx+ 1 (fx+ (uv-size r) (uv-size s))) (fx+ (fx+ (uv-size l) (uv-size o)) (fx+ (uv-size (len t0)) (len t0))))))
+      ((rga/RgaDel r s l x)
+       (if (or (fx< r 0) (fx< s 0) (fx< l 0) (fx< x 0)) -1
+         (fx+ 1 (fx+ (fx+ (uv-size r) (uv-size s)) (fx+ (uv-size l) (uv-size x))))))))
 
-  ;; Encoded size of ops plus acc, stopping once past cap.
-  (def- ops-size ((ops (list rga/RgaOp)) (acc i64) (cap i64)) -> i64
-    (if (or (null ops) (fx> acc cap)) acc (ops-size (cdr ops) (fx+ acc (op-size (car ops))) cap)))
+  ;; Measures ops count and total encoded bytes in one pass, returning (values count total): total < 0 if negative field.
+  (def- measure-ops ((ops (list rga/RgaOp)) (cnt i64) (acc i64) (cap i64) (max-ops i64)) -> (values i64 i64)
+    (if (null ops)
+      (values cnt acc)
+      (let ((sz (op-size-checked (car ops))))
+        (cond
+          ((fx< sz 0) (values cnt -1))
+          ((fx>= cnt max-ops) (values (fx+ cnt 1) acc))
+          ((fx> acc cap) (measure-ops (cdr ops) (fx+ cnt 1) acc cap max-ops))
+          (t (measure-ops (cdr ops) (fx+ cnt 1) (fx+ acc sz) cap max-ops))))))
 
   ;; Appends one op.
   (def- push-op ((sb !strbuf) (op rga/RgaOp)) -> !strbuf
@@ -71,29 +79,20 @@
   (def- push-ops ((sb !strbuf) (ops (list rga/RgaOp))) -> !strbuf
     (if (null ops) sb (push-ops (push-op sb (car ops)) (cdr ops))))
 
-  ;; True when every field of every op is a non-negative fixnum below 2^60 (always so for checked ops).
-  (def- ops-encodable ((ops (list rga/RgaOp))) -> bool
-    (cond
-      ((null ops) t)
-      ((match (car ops)
-         ((rga/RgaIns r s l o _t) (and (fx>= r 0) (fx>= s 0) (fx>= l 0) (fx>= o 0)))
-         ((rga/RgaDel r s l x) (and (fx>= r 0) (fx>= s 0) (fx>= l 0) (fx>= x 0))))
-       (ops-encodable (cdr ops)))
-      (t nil)))
-
-  ;; Frame of kind with header integer hdr (state frames) or none (hdr < 0) and ops, sized before it is built.
+  ;; Frame of kind with header integer hdr (state frames) or none (hdr < 0) and ops, sized in one pass before build.
   (def- frame ((lim rga/CrdtLimits) (kind i64) (hdr i64) (ops (list rga/RgaOp))) -> (res/Result str str)
-    (let* ((cap (frame-cap lim))
-           (n (fx+ 10 (fx+ (if (fx< hdr 0) 0 (uv-size hdr)) (uv-size (length ops)))))
-           (total (ops-size ops n cap)))
-      (cond
-        ((not (ops-encodable ops)) (res/Err "crdt: op field is negative"))
-        ((fx> (length ops) (rga/crdtlimits-max-ops lim)) (res/Err "crdt: op count exceeds max-ops"))
-        ((fx> total cap) (res/Err "crdt: frame exceeds max-frame-bytes"))
-        (t (let* (((sb0 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ total 1)) "ACRD") 1) kind))
-                  ((sb1 !strbuf) (if (fx< hdr 0) sb0 (push-uv sb0 hdr)))
-                  (body (strbuf-to-str (push-ops (push-uv sb1 (length ops)) ops))))
-             (res/Ok (cat body (bytes-u32 (crc/crc32 body)))))))))
+    (let* ((cap (frame-cap lim)) (max-ops (rga/crdtlimits-max-ops lim))
+           (base (fx+ 10 (if (fx< hdr 0) 0 (uv-size hdr)))))
+      (bind ((nops i64) (body-bytes i64)) (measure-ops ops 0 base cap max-ops)
+        (let ((total (if (fx< body-bytes 0) -1 (fx+ body-bytes (uv-size nops)))))
+          (cond
+            ((fx< total 0) (res/Err "crdt: op field is negative"))
+            ((fx> nops max-ops) (res/Err "crdt: op count exceeds max-ops"))
+            ((fx> total cap) (res/Err "crdt: frame exceeds max-frame-bytes"))
+            (t (let* (((sb0 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ total 1)) "ACRD") 1) kind))
+                      ((sb1 !strbuf) (if (fx< hdr 0) sb0 (push-uv sb0 hdr)))
+                      (body (strbuf-to-str (push-ops (push-uv sb1 nops) ops))))
+                 (res/Ok (cat body (bytes-u32 (crc/crc32 body)))))))))))
 
   ;; Ops frame under lim.
   (def crdt-encode-ops-with ((lim rga/CrdtLimits) (ops (list rga/RgaOp))) -> (res/Result str str)
@@ -113,64 +112,78 @@
     (crdt-encode-rga-with (rga/crdt-default-limits) d))
 
   ;; ---------------------------------------------------------------------------
-  ;; Decoding
+  ;; Decoding (zero-alloc LEB128 varint scanner returning unboxed (values val next))
   ;; ---------------------------------------------------------------------------
 
-  ;; LEB128 at i (end e): value below 2^60 and offset after it, or nil when truncated, overlong (a final zero byte
-  ;; after the first, so each value has exactly one encoding) or too large.
-  (def- read-uv ((s str) (i i64) (e i64) (sh i64) (acc i64)) -> (? Rd)
+  ;; Multi-byte LEB128 continuation from shift sh >= 7; returns (values val next) with next -1 on error.
+  (def- read-uv-more ((s str) (i i64) (e i64) (sh i64) (acc i64)) -> (values i64 i64)
     (if (fx>= i e)
-      nil
+      (values 0 -1)
       (let ((b (byte s i)))
         (cond
-          ((and (fx= sh 56) (fx> b 15)) nil)
-          ((and (fx> sh 0) (fx= b 0)) nil)
-          ((fx< b 128) (make-rd (fxor acc (fxshl b sh)) (fx+ i 1)))
-          ((fx>= sh 56) nil)
-          (t (read-uv s (fx+ i 1) e (fx+ sh 7) (fxor acc (fxshl (fxand b 127) sh))))))))
+          ((and (fx= sh 56) (fx> b 15)) (values 0 -1))
+          ((fx= b 0) (values 0 -1))
+          ((fx< b 128) (values (fxor acc (fxshl b sh)) (fx+ i 1)))
+          ((fx>= sh 56) (values 0 -1))
+          (t (read-uv-more s (fx+ i 1) e (fx+ sh 7) (fxor acc (fxshl (fxand b 127) sh))))))))
 
-  ;; Decode one insert after its fixed fields; validate length before slicing the text.
-  (def- read-insert ((lim rga/CrdtLimits) (s str) (i i64) (e i64) (r i64) (seq i64) (l i64) (o i64))
-    -> (or str (pair rga/RgaOp i64))
-    (let ((ln (read-uv s i e 0 0)))
-      (cond
-        ((null ln) "crdt: malformed text length")
-        ((fx> (rd-v ln) (fx- e (rd-at ln))) "crdt: text length past the frame")
-        ((fx> (rd-v ln) (rga/crdtlimits-max-op-bytes lim)) "crdt: insert op text exceeds max-op-bytes")
-        (t (let ((end (fx+ (rd-at ln) (rd-v ln))))
-             (cons (rga/RgaIns r seq l o (sub s (rd-at ln) end)) end))))))
-
-  ;; Construct an op without allocating a temporary field list.
-  (def- read-op-fields ((lim rga/CrdtLimits) (s str) (i i64) (e i64) (tag i64)) -> (or str (pair rga/RgaOp i64))
-    (let* ((a (read-uv s i e 0 0))
-           (b (if (null a) nil (read-uv s (rd-at a) e 0 0)))
-           (c (if (null b) nil (read-uv s (rd-at b) e 0 0)))
-           (d (if (null c) nil (read-uv s (rd-at c) e 0 0))))
-      (cond
-        ((or (null a) (null b) (null c) (null d)) "crdt: malformed op field")
-        ((fx= tag 2)
-         (cons (rga/RgaDel (rd-v a) (rd-v b) (rd-v c) (rd-v d)) (rd-at d)))
-        (t
-         (read-insert lim s (rd-at d) e (rd-v a) (rd-v b) (rd-v c) (rd-v d))))))
-
-  ;; One op at i (end e) and the offset after it, or an Err text.
-  (def- read-op ((lim rga/CrdtLimits) (s str) (i i64) (e i64)) -> (or str (pair rga/RgaOp i64))
+  ;; LEB128 at i (end e): fast-paths 1-byte and 2-byte values with zero heap allocation; next = -1 on error.
+  (def- read-uv ((s str) (i i64) (e i64)) -> (values i64 i64)
     (if (fx>= i e)
-      "crdt: frame truncated"
-      (let ((tag (byte s i)))
-        (if (or (fx= tag 1) (fx= tag 2))
-          (read-op-fields lim s (fx+ i 1) e tag)
-          "crdt: unknown op tag"))))
+      (values 0 -1)
+      (let ((b0 (byte s i)))
+        (if (fx< b0 128)
+          (values b0 (fx+ i 1))
+          (let ((i1 (fx+ i 1)))
+            (if (fx>= i1 e)
+              (values 0 -1)
+              (let ((b1 (byte s i1)))
+                (cond
+                  ((fx= b1 0) (values 0 -1))
+                  ((fx< b1 128) (values (fxor (fxand b0 127) (fxshl b1 7)) (fx+ i 2)))
+                  (t (read-uv-more s (fx+ i 2) e 14 (fxor (fxand b0 127) (fxshl (fxand b1 127) 7))))))))))))
 
-  ;; Reads n ops from i (end e) onto acc, checking each, then requires the body to end exactly at e.
+  ;; Reads n ops from i (end e) onto acc, checking each with zero intermediate pair/struct allocations.
   (def- read-ops ((lim rga/CrdtLimits) (s str) (i i64) (e i64) (n i64) (acc (list rga/RgaOp))) -> (res/Result (list rga/RgaOp) str)
-    (if (fx<= n 0)
-      (if (fx= i e) (res/Ok (reverse acc)) (res/Err "crdt: trailing bytes after the last op"))
-      (let ((x (read-op lim s i e)))
-        (if (stringp x)
-          (res/Err x)
-          (let ((bad (rga/rga-op-check lim (car x))))
-            (if (null bad) (read-ops lim s (cdr x) e (fx- n 1) (cons (car x) acc)) (res/Err bad)))))))
+    (cond
+      ((fx<= n 0) (if (fx= i e) (res/Ok (reverse acc)) (res/Err "crdt: trailing bytes after the last op")))
+      ((fx>= i e) (res/Err "crdt: frame truncated"))
+      (t
+       (let ((tag (byte s i)))
+         (if (not (or (fx= tag 1) (fx= tag 2)))
+           (res/Err "crdt: unknown op tag")
+           (bind ((r i64) (i1 i64)) (read-uv s (fx+ i 1) e)
+             (if (fx< i1 0)
+               (res/Err "crdt: malformed op field")
+               (bind ((sq i64) (i2 i64)) (read-uv s i1 e)
+                 (if (fx< i2 0)
+                   (res/Err "crdt: malformed op field")
+                   (bind ((lm i64) (i3 i64)) (read-uv s i2 e)
+                     (if (fx< i3 0)
+                       (res/Err "crdt: malformed op field")
+                       (bind ((x i64) (i4 i64)) (read-uv s i3 e)
+                         (cond
+                           ((fx< i4 0) (res/Err "crdt: malformed op field"))
+                           ((fx= tag 2)
+                            (read-ops-step lim s i4 e n acc (rga/RgaDel r sq lm x)))
+                           (t (read-ops-ins lim s i4 e n acc r sq lm x)))))))))))))))
+
+  ;; Validates and appends one decoded op, continuing the read-ops loop.
+  (def- read-ops-step ((lim rga/CrdtLimits) (s str) (nx i64) (e i64) (n i64) (acc (list rga/RgaOp)) (op rga/RgaOp))
+    -> (res/Result (list rga/RgaOp) str)
+    (let ((bad (rga/rga-op-check lim op)))
+      (if (null bad) (read-ops lim s nx e (fx- n 1) (cons op acc)) (res/Err bad))))
+
+  ;; Decodes the length-prefixed text of an insert op, then validates and continues read-ops.
+  (def- read-ops-ins ((lim rga/CrdtLimits) (s str) (i i64) (e i64) (n i64) (acc (list rga/RgaOp))
+                      (r i64) (sq i64) (lm i64) (o i64)) -> (res/Result (list rga/RgaOp) str)
+    (bind ((ln i64) (j i64)) (read-uv s i e)
+      (cond
+        ((fx< j 0) (res/Err "crdt: malformed text length"))
+        ((fx> ln (fx- e j)) (res/Err "crdt: text length past the frame"))
+        ((fx> ln (rga/crdtlimits-max-op-bytes lim)) (res/Err "crdt: insert op text exceeds max-op-bytes"))
+        (t (let ((end (fx+ j ln)))
+             (read-ops-step lim s end e n acc (rga/RgaIns r sq lm o (sub s j end))))))))
 
   ;; Kind byte of a frame whose size, CRC and header check out, or an Err text.
   (def- check-frame ((lim rga/CrdtLimits) (s str)) -> (or str i64)
@@ -192,12 +205,13 @@
   ;; Ops of the body starting at i (count first); every op takes at least 5 bytes, so a count the remaining bytes
   ;; cannot hold is rejected before any op is read.
   (def- body-ops ((lim rga/CrdtLimits) (s str) (i i64)) -> (res/Result (list rga/RgaOp) str)
-    (let* ((e (fx- (len s) 4)) (cnt (read-uv s i e 0 0)))
-      (cond
-        ((null cnt) (res/Err "crdt: malformed op count"))
-        ((fx> (rd-v cnt) (rga/crdtlimits-max-ops lim)) (res/Err "crdt: op count exceeds max-ops"))
-        ((fx> (rd-v cnt) (fx/ (fx- e (rd-at cnt)) 5)) (res/Err "crdt: op count exceeds the frame"))
-        (t (read-ops lim s (rd-at cnt) e (rd-v cnt) nil)))))
+    (let ((e (fx- (len s) 4)))
+      (bind ((cnt i64) (j i64)) (read-uv s i e)
+        (cond
+          ((fx< j 0) (res/Err "crdt: malformed op count"))
+          ((fx> cnt (rga/crdtlimits-max-ops lim)) (res/Err "crdt: op count exceeds max-ops"))
+          ((fx> cnt (fx/ (fx- e j) 5)) (res/Err "crdt: op count exceeds the frame"))
+          (t (read-ops lim s j e cnt nil))))))
 
   ;; Ops of an ops frame under lim.
   (def crdt-decode-ops ((s str) (lim rga/CrdtLimits)) -> (res/Result (list rga/RgaOp) str)
@@ -214,13 +228,13 @@
       (cond
         ((stringp k) (res/Err k))
         ((not (fx= k 2)) (res/Err "crdt: not an RGA state frame"))
-        (t (let ((r (read-uv s 6 (fx- (len s) 4) 0 0)))
-             (if (null r)
+        (t (bind ((r i64) (at1 i64)) (read-uv s 6 (fx- (len s) 4))
+             (if (fx< at1 0)
                (res/Err "crdt: malformed replica id")
-               (match (rga/rga-new-with lim (rd-v r))
+               (match (rga/rga-new-with lim r)
                  ((res/Err e) (res/Err e))
                  ((res/Ok d0)
-                  (match (body-ops lim s (rd-at r))
+                  (match (body-ops lim s at1)
                     ((res/Err e) (res/Err e))
                     ((res/Ok ops)
                      (match (rga/rga-apply-ops d0 ops)
