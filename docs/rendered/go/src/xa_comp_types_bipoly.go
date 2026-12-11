@@ -4492,6 +4492,7 @@ func xaGtypChkApplyEachClaim(hn any, ets any, tk any, state any, dyn any) any {
 	_bs := xaGtypChkApplySinks(hn, ets, tk, state, dyn)
 	sp := alVecRef(state, 10)
 	if (alTruthy(xaGtypEffClaimP([]any{tk}, alHead(dyn), 0)) ||
+		alTruthy(xaGtypTypeHasNtP(tk, alVecRef(state, 3), alHead(dyn))) ||
 		(alTruthy(sp) &&
 			(alTruthy(xaGtypTypeHasTypedPidP(tk, alHead(dyn))) ||
 				alTruthy(xaGtypTypeHasFnP(tk, alHead(dyn)))))) {
@@ -4529,7 +4530,7 @@ func xaGtypChkApplySinks(hn any, ets any, tk any, state any, dyn any) any {
 	}
 }
 
-// Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, strict typed-pid, or strict function parameter type `tk`.
+// Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, newtype, strict typed-pid, or strict function parameter `tk`.
 func xaGtypChkApplyHardLoop(hn any, ets any, tk any, state any, dyn any) any {
 	if (ets == nil) {
 		return dyn
@@ -4538,7 +4539,8 @@ func xaGtypChkApplyHardLoop(hn any, ets any, tk any, state any, dyn any) any {
 		if ((ta == nil) &&
 			alTruthy(alVecRef(state, 10)) &&
 			(alTruthy(xaGtypTypeHasTypedPidP(tk, alHead(dyn))) ||
-				alTruthy(xaGtypTypeHasFnP(tk, alHead(dyn))))) {
+				alTruthy(xaGtypTypeHasFnP(tk, alHead(dyn))) ||
+				alTruthy(xaGtypTypeHasNtP(tk, alVecRef(state, 3), alHead(dyn))))) {
 			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to ", alCat(hn, alCat(" expected ", alCat(xaGtypFmtEval(tk, alHead(dyn), nil), ", got any")))))))
 		} else {
 			return xaGtypChkApplyHardLoop(

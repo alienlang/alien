@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 88 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 94 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_qq_const_p/1, xa_qq_const_val/1, xa_qq_mk_cons/2, xa_qq_one_arg_p/1, xa_qq_vec_to_list/3, xa_qq_vec_eval/3, xa_qq_eval/3, xa_qq_cont/2, xa_qq_splice_chk/1, xa_qq_expand_args/1, xa_mac_rw_qq/4, xa_mac_rw_eval/4, xa_mac_rw_cont/4, xa_mac_rw_param_preds/4, xa_mac_rw_gen_preds/5, xa_mac_rw_gen_defun/3, xa_mac_rw_ret_pred/4, xa_mac_param_names_avl/2, xa_mac_bnd_names_avl/2, xa_mac_pat_syms_avl/2, xa_mac_cls_pat_syms_avl/2, xa_mac_body_binders/2, xa_mac_typed_params/3, xa_mac_def_scope_stbl/3, xa_mac_top_count_new/4, xa_mac_mod_top_stbl/2, xa_mac_top_next/7, xa_mac_expand_top_counted/6, xa_mac_expand_top_loop/4, xa_internal_op_name_p/1, xa_chk_licm_pfx_p/1, xa_chk_bad_bind_p/2, xa_chk_bad_val_sym_p/1, xa_mtp_shielded_bi_p/1, xa_chk_bad_op_head_opts/2, xa_chk_push_list/2, xa_chk_push_exprs/3, xa_chk_push_proper_list/2, xa_chk_push_proper_exprs/3, xa_chk_decl_loop/1, xa_chk_let_bnds/2, xa_chk_cond_cls/2, xa_chk_case_cls/2, xa_chk_pat_loop/1, xa_chk_match_cls/2, xa_chk_recv_cls/2, xa_chk_syms_or_exprs/3, xa_chk_param_list_p/1, xa_rest_marker_p/1, xa_rest_marker_idx/2, xa_rest_list_type_p/1, xa_chk_rest_type/1, xa_chk_rest_tail_type/1, xa_chk_rest_tail/1, xa_chk_typed_params/1, xa_chk_binder_name/1, xa_chk_dup_binders/4, xa_chk_dup_let_bnds/3, xa_chk_case_key_tag/1, xa_chk_case_keys/2, xa_chk_case_dups/2, xa_chk_dup_form/2, xa_chk_plen/2, xa_chk_shape_special_p/1, xa_chk_shape_let_bnds/2, xa_chk_shape_params/1, xa_chk_shape_lam_bind_params/1, xa_chk_shape_case_cls/2, xa_chk_shape_cond_cls/1, xa_chk_shape_match_cls/1, xa_chk_shape_form_b/3, xa_lam_ret_has_uniq_list_p/1, xa_lam_ret_has_uniq_p/1, xa_chk_shape_form_a/3, xa_chk_shape_form/2, xa_chk_internal_form/6, xa_chk_push_qq_list/3, xa_chk_push_qq_unq/2, xa_chk_push_qq_unq_raw/2, xa_chk_defmacro_params_bad/1, xa_chk_internal_form_b/6, xa_check_internal_loop/2, xa_check_no_internal_ops_opts/2, xa_check_no_internal_ops/1, xa_chk_int_syms_loop/2, xa_check_no_internal_syms_only_opts/2, xa_check_no_internal_syms_only/1]).
+-export([xa_qq_const_p/1, xa_qq_const_val/1, xa_qq_mk_cons/2, xa_qq_one_arg_p/1, xa_qq_vec_to_list/3, xa_qq_vec_eval/3, xa_qq_eval/3, xa_qq_cont/2, xa_qq_splice_chk/1, xa_qq_expand_args/1, xa_mac_rw_qq/4, xa_mac_sym_is_map_p/1, xa_mac_params_bind_map_p/1, xa_mac_bnds_bind_map_p/1, xa_mac_pat_binds_map_p/1, xa_mac_forms_def_map_p/1, xa_mac_with_map_shad/3, xa_mac_rw_eval/4, xa_mac_rw_cont/4, xa_mac_rw_param_preds/4, xa_mac_rw_gen_preds/5, xa_mac_rw_gen_defun/3, xa_mac_rw_ret_pred/4, xa_mac_param_names_avl/2, xa_mac_bnd_names_avl/2, xa_mac_pat_syms_avl/2, xa_mac_cls_pat_syms_avl/2, xa_mac_body_binders/2, xa_mac_typed_params/3, xa_mac_def_scope_stbl/3, xa_mac_top_count_new/4, xa_mac_mod_top_stbl/2, xa_mac_top_next/7, xa_mac_expand_top_counted/6, xa_mac_expand_top_loop/4, xa_internal_op_name_p/1, xa_chk_licm_pfx_p/1, xa_chk_bad_bind_p/2, xa_chk_bad_val_sym_p/1, xa_mtp_shielded_bi_p/1, xa_chk_bad_op_head_opts/2, xa_chk_push_list/2, xa_chk_push_exprs/3, xa_chk_push_proper_list/2, xa_chk_push_proper_exprs/3, xa_chk_decl_loop/1, xa_chk_let_bnds/2, xa_chk_cond_cls/2, xa_chk_case_cls/2, xa_chk_pat_loop/1, xa_chk_match_cls/2, xa_chk_recv_cls/2, xa_chk_syms_or_exprs/3, xa_chk_param_list_p/1, xa_rest_marker_p/1, xa_rest_marker_idx/2, xa_rest_list_type_p/1, xa_chk_rest_type/1, xa_chk_rest_tail_type/1, xa_chk_rest_tail/1, xa_chk_typed_params/1, xa_chk_binder_name/1, xa_chk_dup_binders/4, xa_chk_dup_let_bnds/3, xa_chk_case_key_tag/1, xa_chk_case_keys/2, xa_chk_case_dups/2, xa_chk_dup_form/2, xa_chk_plen/2, xa_chk_shape_special_p/1, xa_chk_shape_let_bnds/2, xa_chk_shape_params/1, xa_chk_shape_lam_bind_params/1, xa_chk_shape_case_cls/2, xa_chk_shape_cond_cls/1, xa_chk_shape_match_cls/1, xa_chk_shape_form_b/3, xa_lam_ret_has_uniq_list_p/1, xa_lam_ret_has_uniq_p/1, xa_chk_shape_form_a/3, xa_chk_shape_form/2, xa_chk_internal_form/6, xa_chk_push_qq_list/3, xa_chk_push_qq_unq/2, xa_chk_push_qq_unq_raw/2, xa_chk_defmacro_params_bad/1, xa_chk_internal_form_b/6, xa_check_internal_loop/2, xa_check_no_internal_ops_opts/2, xa_check_no_internal_ops/1, xa_chk_int_syms_loop/2, xa_check_no_internal_syms_only_opts/2, xa_check_no_internal_syms_only/1]).
 
 %% Tests whether a quasiquote-lowered expression is a compile-time constant eligible for `quote` folding.
 xa_qq_const_p(E) ->
@@ -20,39 +20,39 @@ xa_qq_const_val(E) ->
         false -> E
     end.
 
-%% Smart quasiquote list constructor folding constant pairs into `quote` and coalescing into `list` (<=64
-%% args) or `append`.
+%% Smart quasiquote list constructor folding constant pairs into `quote` and coalescing into shadow-proof
+%% `__xa_b_list` (<=64 args) or `__xa_b_append`.
 xa_qq_mk_cons(A, B) ->
     case (al_truthy(xa_qq_const_p(A)) andalso al_truthy(xa_qq_const_p(B))) of
         true -> [quote, al_cons(xa_qq_const_val(A), xa_qq_const_val(B))];
         false -> case (B =:= nil orelse B =:= []) of
-            true -> [list, A];
+            true -> ['__xa_b_list', A];
             false -> case ((is_list(B) andalso B =/= []) andalso
-                (al_car(B) =:= list) andalso
+                (al_car(B) =:= '__xa_b_list') andalso
                 (xa_list_len(al_cdr(B)) < 64)) of
-                true -> [list | al_cons(A, al_cdr(B))];
-                false -> case ((is_list(B) andalso B =/= []) andalso (al_car(B) =:= list)) of
-                    true -> [append, [list, A], B];
+                true -> ['__xa_b_list' | al_cons(A, al_cdr(B))];
+                false -> case ((is_list(B) andalso B =/= []) andalso (al_car(B) =:= '__xa_b_list')) of
+                    true -> ['__xa_b_append', ['__xa_b_list', A], B];
                     false -> case ((is_list(B) andalso B =/= []) andalso
-                        (al_car(B) =:= append) andalso
+                        (al_car(B) =:= '__xa_b_append') andalso
                         al_pairp(al_cdr(B)) andalso
                         al_pairp(al_cdr(al_cdr(B))) andalso
                         al_null(al_cdr(al_cdr(al_cdr(B)))) andalso
                         al_pairp(al_nth(1, B)) andalso
-                        (al_car(al_nth(1, B)) =:= list)) of
+                        (al_car(al_nth(1, B)) =:= '__xa_b_list')) of
                         true -> case (xa_list_len(al_cdr(al_nth(1, B))) < 64) of
-                            true -> [append, [list | al_cons(A, al_cdr(al_nth(1, B)))], al_nth(2, B)];
-                            false -> [append, [list, A], B]
+                            true -> ['__xa_b_append', ['__xa_b_list' | al_cons(A, al_cdr(al_nth(1, B)))], al_nth(2, B)];
+                            false -> ['__xa_b_append', ['__xa_b_list', A], B]
                         end;
-                        false -> case ((is_list(B) andalso B =/= []) andalso (al_car(B) =:= append)) of
-                            true -> [append, [list, A], B];
+                        false -> case ((is_list(B) andalso B =/= []) andalso (al_car(B) =:= '__xa_b_append')) of
+                            true -> ['__xa_b_append', ['__xa_b_list', A], B];
                             false -> case ((is_list(B) andalso B =/= []) andalso
                                 (al_car(B) =:= quote) andalso
                                 al_pairp(al_cdr(B)) andalso
                                 al_null(al_cdr(al_cdr(B))) andalso
                                 al_truthy(xa_proper_list_p(al_nth(1, B)))) of
-                                true -> [append, [list, A], B];
-                                false -> [cons, A, B]
+                                true -> ['__xa_b_append', ['__xa_b_list', A], B];
+                                false -> ['__xa_b_cons', A, B]
                             end
                         end
                     end
@@ -168,14 +168,14 @@ xa_qq_cont(Val, Kstk) ->
                         xa_qq_cont(
                             case (Val =:= nil orelse Val =:= []) of
                                 true -> Spl;
-                                false -> [append, Spl, Val]
+                                false -> ['__xa_b_append', Spl, Val]
                             end,
                             Rem
                         );
                         false -> case (Kind =:= 4) of
                             true -> Vres = case al_truthy(xa_qq_const_p(Val)) of
                                 true -> al_cons('__xa_vec_lit', xa_qq_const_val(Val));
-                                false -> [apply, vec, Val]
+                                false -> ['__xa_b_apply', '__xa_b_vec', Val]
                             end,
                             xa_qq_cont(Vres, Rem);
                             false -> case (Kind =:= 5) of
@@ -197,7 +197,10 @@ xa_qq_splice_chk(X) ->
             'if',
             ['xa-std-proper-list-p', '__xa_qs'],
             '__xa_qs',
-            [error, [cat, "unquote-splicing: expected proper list, got ", ['format-sexp', '__xa_qs']]]
+            [
+                '__xa_b_error',
+                ['__xa_b_cat', "unquote-splicing: expected proper list, got ", ['__xa_b_format-sexp', '__xa_qs']]
+            ]
         ]
     ].
 
@@ -213,6 +216,80 @@ xa_mac_rw_qq(Args, Kstk, Stbl, Gid) ->
     Form = xa_qq_expand_args(Args),
     _Sbx = xa_mac_sbx_chk(Form, Stbl),
     xa_mac_rw_eval(Form, Kstk, Stbl, Gid).
+
+%% True when `x` is the symbol `map` (case-insensitive).
+xa_mac_sym_is_map_p(X) ->
+    (is_atom(X) andalso
+        (not (X =:= nil orelse X =:= [])) andalso
+        (string:lowercase(al_str(X)) =:= "map")).
+
+%% True when a parameter list (`x`, `(x T ...)`, or dotted rest) binds the name `map`.
+xa_mac_params_bind_map_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> nil;
+        false -> case is_atom(Ps) of
+            true -> xa_mac_sym_is_map_p(Ps);
+            false -> case al_null((is_list(Ps) andalso Ps =/= [])) of
+                true -> nil;
+                false -> case al_truthy(begin
+                    P = al_car(Ps),
+                    case xa_mac_sym_is_map_p(P) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case (is_list(P) andalso P =/= []) of true -> xa_mac_sym_is_map_p(al_car(P)); false -> nil end
+                    end
+                end) of
+                    true -> true;
+                    false -> xa_mac_params_bind_map_p(al_cdr(Ps))
+                end
+            end
+        end
+    end.
+
+%% True when any binding in a `let`/`let*`/`par-let` binding list binds `map`.
+xa_mac_bnds_bind_map_p(Bs) ->
+    case al_null((is_list(Bs) andalso Bs =/= [])) of
+        true -> nil;
+        false -> case al_truthy(begin
+            B = al_car(Bs),
+            case (is_list(B) andalso B =/= []) of
+                true ->
+                    xa_mac_sym_is_map_p(xa_mac_bnd_var(B));
+                false -> nil
+            end
+        end) of
+            true -> true;
+            false -> xa_mac_bnds_bind_map_p(al_cdr(Bs))
+        end
+    end.
+
+%% True when a `match`/`recv-match` pattern may bind `map` (plain binder or `:map` pun).
+xa_mac_pat_binds_map_p(Pat) ->
+    (not al_null(xa_sb_has_p("map", xa_mac_pat_syms_avl([Pat], nil)))).
+
+%% True when any top-level definition in `forms` defines a bare function or global named `map`.
+xa_mac_forms_def_map_p(Forms) ->
+    case al_null((is_list(Forms) andalso Forms =/= [])) of
+        true -> nil;
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                al_pairp(al_cdr(F)) andalso
+                al_truthy(xa_str_in(string:lowercase(al_str(al_car(F))), "def", "def-", "defun", "defun-local", "defvar")) andalso
+                al_truthy(xa_mac_sym_is_map_p(xa_def_hdr_name(al_nth(1, F))))) of
+                true -> true;
+                false -> xa_mac_forms_def_map_p(al_cdr(Forms))
+            end
+    end.
+
+%% Returns `(stbl' . kstk')`: when `cond-p` holds and `map` is not already shadowed in `stbl`, marks
+%% `" ?map_shad"` and pushes a restore frame (`kind 13`) onto `kstk`.
+xa_mac_with_map_shad(CondP, Stbl, Kstk) ->
+    case (al_truthy(CondP) andalso al_null(xa_sb_get_val(" ?map_shad", Stbl))) of
+        true -> [xa_avl_put(" ?map_shad", true, Stbl) | al_cons([13, Stbl], Kstk)];
+        false -> al_cons(Stbl, Kstk)
+    end.
 
 %% Main explicit-stack macro-expansion evaluator dispatching special forms, `match`, `recv-match`,
 %% `par-let`, `->>`, and `map`.
@@ -250,13 +327,25 @@ xa_mac_rw_eval(Expr, Kstk, Stbl, Gid) ->
                                                                 true -> [Hd, al_nth(0, Lh), '->', al_nth(3, Lh)];
                                                                 false -> [Hd, al_nth(0, Lh)]
                                                             end,
-                                                            xa_mac_rw_list(al_nth(4, Lh), al_cons([1, Pfx], Kstk), Stbl, Gid);
+                                                            Sc = xa_mac_with_map_shad(xa_mac_params_bind_map_p(al_nth(0, Lh)), Stbl, al_cons([1, Pfx], Kstk)),
+                                                            xa_mac_rw_list(al_nth(4, Lh), al_cdr(Sc), al_car(Sc), Gid);
                                                             false -> case ((Hn =:= "mv-let") orelse (Hn =:= "bind")) of
                                                                 true -> Nhd = case (Hn =:= "bind") of
                                                                     true -> 'mv-let';
                                                                     false -> Hd
                                                                 end,
-                                                                xa_mac_rw_list(al_cdr(Args), al_cons([1, [Nhd, al_car(Args)]], Kstk), Stbl, Gid);
+                                                                case ((is_list(Args) andalso Args =/= []) andalso
+                                                                    al_pairp(al_cdr(Args)) andalso
+                                                                    al_truthy(xa_mac_params_bind_map_p(al_car(Args)))) of
+                                                                    true ->
+                                                                        xa_mac_rw_eval(
+                                                                            al_nth(1, Args),
+                                                                            al_cons([14, Nhd, al_car(Args), al_cdr(al_cdr(Args))], Kstk),
+                                                                            Stbl,
+                                                                            Gid
+                                                                        );
+                                                                    false -> xa_mac_rw_list(al_cdr(Args), al_cons([1, [Nhd, al_car(Args)]], Kstk), Stbl, Gid)
+                                                                end;
                                                                 false -> case (Hn =:= "__xa_setq") of
                                                                     true -> xa_mac_rw_list(al_cdr(Args), al_cons([1, [Hd, al_car(Args)]], Kstk), Stbl, Gid);
                                                                     false -> case (Hn =:= "case") of
@@ -268,10 +357,12 @@ xa_mac_rw_eval(Expr, Kstk, Stbl, Gid) ->
                                                                                 xa_mac_rw_eval(al_car(Bf), Kstk, Stbl, al_cdr(Bf));
                                                                                 false -> case (Hn =:= "recv-match") of
                                                                                     true -> Parsed = xa_mac_parse_recv_raw(Args, nil, nil, nil),
-                                                                                    xa_mac_rw_clauses(xa_mac_recv_to_clauses(Parsed), al_cons([9], Kstk), Stbl, Gid);
-                                                                                    false -> case ((Hn =:= "map") andalso al_truthy(xa_mac_even_len_p(Args))) of
+                                                                                    xa_mac_rw_clauses_mode(xa_mac_recv_to_clauses(Parsed), true, al_cons([9], Kstk), Stbl, Gid);
+                                                                                    false -> case ((Hn =:= "map") andalso
+                                                                                        al_truthy(xa_mac_even_len_p(Args)) andalso
+                                                                                        al_null(xa_sb_get_val(" ?map_shad", Stbl))) of
                                                                                         true -> case (Args =:= nil orelse Args =:= []) of
-                                                                                            true -> xa_mac_rw_cont(['make-map'], Kstk, Stbl, Gid);
+                                                                                            true -> xa_mac_rw_cont(['__xa_b_make-map'], Kstk, Stbl, Gid);
                                                                                             false -> xa_mac_rw_list(Args, al_cons([8], Kstk), Stbl, Gid)
                                                                                         end;
                                                                                         false -> xa_mac_rw_list(Args, al_cons([1, [Hd]], Kstk), Stbl, Gid)
@@ -323,14 +414,29 @@ xa_mac_rw_cont(Val, Kstk, Stbl, Gid) ->
                         Ndone_1 = al_cons([al_nth(5, Fr), Bval], al_nth(2, Fr)),
                         Btodo = al_nth(3, Fr),
                         Body = al_nth(4, Fr),
+                        IsStar = (string:lowercase(al_str(Hd)) =:= "let*"),
                         case (Btodo =:= nil orelse Btodo =:= []) of
-                            true -> xa_mac_rw_list(Body, al_cons([1, [Hd, lists:reverse(Ndone_1)]], Rem), Stbl, Gid);
+                            true ->
+                                Sc = xa_mac_with_map_shad(
+                                    case al_truthy(IsStar) of
+                                        true -> xa_mac_sym_is_map_p(al_nth(5, Fr));
+                                        false -> xa_mac_bnds_bind_map_p(Ndone_1)
+                                    end,
+                                    Stbl,
+                                    al_cons([1, [Hd, lists:reverse(Ndone_1)]], Rem)
+                                ),
+                                xa_mac_rw_list(Body, al_cdr(Sc), al_car(Sc), Gid);
                             false ->
                                 Bn = al_car(Btodo),
+                                Sc_1 = xa_mac_with_map_shad(
+                                    case al_truthy(IsStar) of true -> xa_mac_sym_is_map_p(al_nth(5, Fr)); false -> nil end,
+                                    Stbl,
+                                    Rem
+                                ),
                                 xa_mac_rw_eval(
                                     al_nth(1, Bn),
-                                    al_cons([2, Hd, Ndone_1, al_cdr(Btodo), Body, xa_mac_bnd_var(Bn), xa_mac_rw_bnd_type_in(Bn, Stbl)], Rem),
-                                    Stbl,
+                                    al_cons([2, Hd, Ndone_1, al_cdr(Btodo), Body, xa_mac_bnd_var(Bn), xa_mac_rw_bnd_type_in(Bn, al_car(Sc_1))], al_cdr(Sc_1)),
+                                    al_car(Sc_1),
                                     Gid
                                 )
                         end;
@@ -345,21 +451,28 @@ xa_mac_rw_cont(Val, Kstk, Stbl, Gid) ->
                                 true -> Ncl = al_cons(al_nth(3, Fr), Val),
                                 Ndone_3 = al_cons(Ncl, al_nth(1, Fr)),
                                 Todo_2 = al_nth(2, Fr),
+                                PatP = xa_nth_safe(4, Fr),
                                 case (Todo_2 =:= nil orelse Todo_2 =:= []) of
                                     true -> xa_mac_rw_cont(lists:reverse(Ndone_3), Rem, Stbl, Gid);
                                     false ->
                                         Nxt = al_car(Todo_2),
-                                        xa_mac_rw_list(al_cdr(Nxt), al_cons([4, Ndone_3, al_cdr(Todo_2), al_car(Nxt)], Rem), Stbl, Gid)
+                                        K1 = al_cons([4, Ndone_3, al_cdr(Todo_2), al_car(Nxt), PatP], Rem),
+                                        Sc_2 = xa_mac_with_map_shad(
+                                            case al_truthy(PatP) of true -> xa_mac_pat_binds_map_p(al_car(Nxt)); false -> nil end,
+                                            Stbl,
+                                            K1
+                                        ),
+                                        xa_mac_rw_list(al_cdr(Nxt), al_cdr(Sc_2), al_car(Sc_2), Gid)
                                 end;
                                 false -> case (Kind =:= 5) of
                                     true -> xa_mac_rw_clauses(al_nth(2, Fr), al_cons([1, [al_nth(1, Fr), Val]], Rem), Stbl, Gid);
                                     false -> case (Kind =:= 6) of
-                                        true -> xa_mac_rw_clauses(al_nth(1, Fr), al_cons([7, Val], Rem), Stbl, Gid);
+                                        true -> xa_mac_rw_clauses_mode(al_nth(1, Fr), true, al_cons([7, Val], Rem), Stbl, Gid);
                                         false -> case (Kind =:= 7) of
                                             true -> Mr = xa_mac_expand_match(al_nth(1, Fr), Val, Stbl, Gid),
                                             xa_mac_rw_cont(al_car(Mr), Rem, Stbl, al_cdr(Mr));
                                             false -> case (Kind =:= 8) of
-                                                true -> xa_mac_rw_cont(xa_mac_build_map_put(Val, ['make-map']), Rem, Stbl, Gid);
+                                                true -> xa_mac_rw_cont(xa_mac_build_map_put(Val, ['__xa_b_make-map']), Rem, Stbl, Gid);
                                                 false -> case (Kind =:= 9) of
                                                     true -> Mr_1 = xa_mac_expand_recv_match(Val, Stbl, Gid),
                                                     xa_mac_rw_cont(al_car(Mr_1), Rem, Stbl, al_cdr(Mr_1));
@@ -373,7 +486,13 @@ xa_mac_rw_cont(Val, Kstk, Stbl, Gid) ->
                                                             Lhss = al_nth(3, Fr),
                                                             Body_1 = al_nth(4, Fr),
                                                             case (Btodo_1 =:= nil orelse Btodo_1 =:= []) of
-                                                                true -> xa_mac_rw_list(Body_1, al_cons([12, lists:reverse(Lhss), lists:reverse(Ndone_4)], Rem), Stbl, Gid);
+                                                                true ->
+                                                                    Sc_3 = xa_mac_with_map_shad(
+                                                                        xa_mac_params_bind_map_p(Lhss),
+                                                                        Stbl,
+                                                                        al_cons([12, lists:reverse(Lhss), lists:reverse(Ndone_4)], Rem)
+                                                                    ),
+                                                                    xa_mac_rw_list(Body_1, al_cdr(Sc_3), al_car(Sc_3), Gid);
                                                                 false ->
                                                                     Bn_1 = al_car(Btodo_1),
                                                                     xa_mac_rw_eval(
@@ -383,23 +502,30 @@ xa_mac_rw_cont(Val, Kstk, Stbl, Gid) ->
                                                                         Gid
                                                                     )
                                                             end;
-                                                            false -> Lhss_1 = al_nth(1, Fr),
-                                                            Vals = al_nth(2, Fr),
-                                                            case (Lhss_1 =:= nil orelse Lhss_1 =:= []) of
-                                                                true ->
-                                                                    Form_1 = ['let' | al_cons(nil, Val)],
-                                                                    _Chk_1 = xa_mac_sbx_chk(Form_1, Stbl),
-                                                                    xa_mac_rw_cont(Form_1, Rem, Stbl, Gid);
-                                                                false ->
-                                                                    Gs = xa_mac_gensym_pfx("__pl_", Gid),
-                                                                    Gsym = al_car(Gs),
-                                                                    Gid1 = al_cdr(Gs),
-                                                                    Thunks = xa_mac_par_build_thunks(Lhss_1, Vals, Stbl, nil),
-                                                                    Extbnds = xa_mac_par_build_extracts(Lhss_1, Gsym, 0, Stbl, nil),
-                                                                    Inner = ['let' | al_cons(Extbnds, Val)],
-                                                                    Form_2 = ['let', [[Gsym, ['__xa_par_run', al_cons('__xa_par_vec', Thunks)]]], Inner],
-                                                                    _Chk_2 = xa_mac_sbx_chk(Form_2, Stbl),
-                                                                    xa_mac_rw_cont(Form_2, Rem, Stbl, Gid1)
+                                                            false -> case (Kind =:= 13) of
+                                                                true -> xa_mac_rw_cont(Val, Rem, al_nth(1, Fr), Gid);
+                                                                false -> case (Kind =:= 14) of
+                                                                    true -> Sc_4 = xa_mac_with_map_shad(true, Stbl, al_cons([1, [al_nth(1, Fr), al_nth(2, Fr), Val]], Rem)),
+                                                                    xa_mac_rw_list(al_nth(3, Fr), al_cdr(Sc_4), al_car(Sc_4), Gid);
+                                                                    false -> Lhss_1 = al_nth(1, Fr),
+                                                                    Vals = al_nth(2, Fr),
+                                                                    case (Lhss_1 =:= nil orelse Lhss_1 =:= []) of
+                                                                        true ->
+                                                                            Form_1 = ['let' | al_cons(nil, Val)],
+                                                                            _Chk_1 = xa_mac_sbx_chk(Form_1, Stbl),
+                                                                            xa_mac_rw_cont(Form_1, Rem, Stbl, Gid);
+                                                                        false ->
+                                                                            Gs = xa_mac_gensym_pfx("__pl_", Gid),
+                                                                            Gsym = al_car(Gs),
+                                                                            Gid1 = al_cdr(Gs),
+                                                                            Thunks = xa_mac_par_build_thunks(Lhss_1, Vals, Stbl, nil),
+                                                                            Extbnds = xa_mac_par_build_extracts(Lhss_1, Gsym, 0, Stbl, nil),
+                                                                            Inner = ['let' | al_cons(Extbnds, Val)],
+                                                                            Form_2 = ['let', [[Gsym, ['__xa_par_run', al_cons('__xa_par_vec', Thunks)]]], Inner],
+                                                                            _Chk_2 = xa_mac_sbx_chk(Form_2, Stbl),
+                                                                            xa_mac_rw_cont(Form_2, Rem, Stbl, Gid1)
+                                                                    end
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -799,8 +925,16 @@ xa_mac_expand_top_counted(Forms, Stbl, Gid, Acc, Lim, Cnt) ->
                                             false ->
                                                 Rwp = xa_mac_rw_param_preds(al_nth(2, F), Fnstbl, Gid, nil),
                                                 Rwr = xa_mac_rw_ret_pred(Hasret, Rawret, Fnstbl, al_cdr(Rwp)),
+                                                BodyStbl = begin
+                                                    S0 = xa_mac_def_scope_stbl(al_nth(2, F), Body, Fnstbl),
+                                                    case (al_truthy(xa_mac_params_bind_map_p(al_nth(2, F))) andalso
+                                                        al_null(xa_sb_get_val(" ?map_shad", S0))) of
+                                                        true -> xa_avl_put(" ?map_shad", true, S0);
+                                                        false -> S0
+                                                    end
+                                                end,
                                                 Rw_1 = case al_truthy(BodyNeeds) of
-                                                    true -> xa_mac_rw_list(Body, nil, xa_mac_def_scope_stbl(al_nth(2, F), Body, Fnstbl), al_cdr(Rwr));
+                                                    true -> xa_mac_rw_list(Body, nil, BodyStbl, al_cdr(Rwr));
                                                     false -> al_cons(Body, al_cdr(Rwr))
                                                 end,
                                                 Withcap = case al_truthy(Hascap) of
@@ -835,7 +969,11 @@ xa_mac_expand_top_counted(Forms, Stbl, Gid, Acc, Lim, Cnt) ->
 
 %% Lower top-level sugar and enforce the same size bound after each step, without rescanning prior output.
 xa_mac_expand_top_loop(Forms, Stbl, Gid, Acc) ->
-    Hit = xa_avl_get("__sbx_nodelim", Stbl),
+    Stbl1 = case (al_truthy(xa_mac_forms_def_map_p(Forms)) andalso al_null(xa_sb_get_val(" ?map_shad", Stbl))) of
+        true -> xa_avl_put(" ?map_shad", true, Stbl);
+        false -> Stbl
+    end,
+    Hit = xa_avl_get("__sbx_nodelim", Stbl1),
     Lim = al_cdr(Hit),
     Cnt = case (Hit =:= nil orelse Hit =:= []) of
         true -> 0;
@@ -843,7 +981,7 @@ xa_mac_expand_top_loop(Forms, Stbl, Gid, Acc) ->
     end,
     case (al_truthy(Hit) andalso (Cnt > Lim)) of
         true -> error("Sandbox error: expanded expression too large");
-        false -> xa_mac_expand_top_counted(Forms, Stbl, Gid, Acc, Lim, Cnt)
+        false -> xa_mac_expand_top_counted(Forms, Stbl1, Gid, Acc, Lim, Cnt)
     end.
 
 %% Whitelist of compiler-synthesized `__xa_*` internal ops forbidden in raw user source code.

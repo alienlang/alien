@@ -4079,7 +4079,8 @@ xa_infer_types_mod_core(Mod, DoChk, DoF64abi, Defer) ->
                                             case (al_truthy(StrictP) orelse
                                                 al_truthy(xa_sb_has_p(" ?has_gen", St0)) orelse
                                                 al_truthy(xa_sb_has_p(" ?has_ho", St0)) orelse
-                                                al_truthy(xa_sb_has_p(" ?has_ho_strong", St0))) of
+                                                al_truthy(xa_sb_has_p(" ?has_ho_strong", St0)) orelse
+                                                (al_truthy(xa_nte_needed_p(St0)) andalso al_null(xa_sb_has_p(" ?nt_erased", St0)))) of
                                                 true ->
                                                     ((St0 =:= nil orelse St0 =:= []) orelse al_null(xa_sb_has_p(" ?o2_transformed", St0)));
                                                 false -> nil

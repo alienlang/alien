@@ -212,12 +212,12 @@ export function xaRevPrependSafe(xs: unknown, acc: unknown): unknown {
   }
 }
 
-/** Desugars alternating key/value pairs from `(map ...)` into nested `(map-put ...)` calls. */
+/** Desugars alternating key/value pairs from `(map ...)` into shadow-proof nested `(__xa_b_map-put ...)` calls. */
 export function xaMacBuildMapPut(kvs: unknown, acc: unknown): unknown {
   if (((kvs === null) || (tail(kvs) === null))) {
     return acc;
   } else {
-    return xaMacBuildMapPut(tail(tail(kvs)), [sym("map-put"), acc, head(kvs), head(tail(kvs))]);
+    return xaMacBuildMapPut(tail(tail(kvs)), [sym("__xa_b_map-put"), acc, head(kvs), head(tail(kvs))]);
   }
 }
 

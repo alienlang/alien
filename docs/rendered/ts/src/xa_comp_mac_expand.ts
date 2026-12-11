@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 94 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -80,40 +81,40 @@ export function xaQqConstVal(e: unknown): unknown {
 }
 
 /**
- * Smart quasiquote list constructor folding constant pairs into `quote` and coalescing into `list` (<=64
- * args) or `append`.
+ * Smart quasiquote list constructor folding constant pairs into `quote` and coalescing into shadow-proof
+ * `__xa_b_list` (<=64 args) or `__xa_b_append`.
  */
 export function xaQqMkCons(a: unknown, b: unknown): unknown {
   if ((al_truthy(xaQqConstP(a)) && al_truthy(xaQqConstP(b)))) {
     return [sym("quote"), cons(xaQqConstVal(a), xaQqConstVal(b))];
   } else if ((b === null)) {
-    return [sym("list"), a];
-  } else if ((pairp(b) && al_eq(head(b), sym("list")) && (xaListLen(tail(b)) < 64n))) {
-    return cons(sym("list"), cons(a, tail(b)));
-  } else if ((pairp(b) && al_eq(head(b), sym("list")))) {
-    return [sym("append"), [sym("list"), a], b];
+    return [sym("__xa_b_list"), a];
+  } else if ((pairp(b) && al_eq(head(b), sym("__xa_b_list")) && (xaListLen(tail(b)) < 64n))) {
+    return cons(sym("__xa_b_list"), cons(a, tail(b)));
+  } else if ((pairp(b) && al_eq(head(b), sym("__xa_b_list")))) {
+    return [sym("__xa_b_append"), [sym("__xa_b_list"), a], b];
   } else if ((pairp(b) &&
-    al_eq(head(b), sym("append")) &&
+    al_eq(head(b), sym("__xa_b_append")) &&
     pairp(tail(b)) &&
     pairp(tail(tail(b))) &&
     (tail(tail(tail(b))) === null) &&
     pairp(nth(1n, b)) &&
-    al_eq(head(nth(1n, b)), sym("list")))) {
+    al_eq(head(nth(1n, b)), sym("__xa_b_list")))) {
     if ((xaListLen(tail(nth(1n, b))) < 64n)) {
-      return [sym("append"), cons(sym("list"), cons(a, tail(nth(1n, b)))), nth(2n, b)];
+      return [sym("__xa_b_append"), cons(sym("__xa_b_list"), cons(a, tail(nth(1n, b)))), nth(2n, b)];
     } else {
-      return [sym("append"), [sym("list"), a], b];
+      return [sym("__xa_b_append"), [sym("__xa_b_list"), a], b];
     }
-  } else if ((pairp(b) && al_eq(head(b), sym("append")))) {
-    return [sym("append"), [sym("list"), a], b];
+  } else if ((pairp(b) && al_eq(head(b), sym("__xa_b_append")))) {
+    return [sym("__xa_b_append"), [sym("__xa_b_list"), a], b];
   } else if ((pairp(b) &&
     al_eq(head(b), sym("quote")) &&
     pairp(tail(b)) &&
     (tail(tail(b)) === null) &&
     al_truthy(xaProperListP(nth(1n, b))))) {
-    return [sym("append"), [sym("list"), a], b];
+    return [sym("__xa_b_append"), [sym("__xa_b_list"), a], b];
   } else {
-    return [sym("cons"), a, b];
+    return [sym("__xa_b_cons"), a, b];
   }
 }
 
@@ -227,12 +228,12 @@ export function xaQqCont(val: unknown, kstk: unknown): unknown {
       return xaQqCont(xaQqMkCons(nth(1n, fr), val), rem);
     } else if (al_equal(kind, 2n)) {
       const spl = xaQqSpliceChk(nth(1n, fr));
-      return xaQqCont(((val === null) ? spl : [sym("append"), spl, val]), rem);
+      return xaQqCont(((val === null) ? spl : [sym("__xa_b_append"), spl, val]), rem);
     } else if (al_equal(kind, 4n)) {
       const vres = (
         al_truthy(xaQqConstP(val))
           ? cons(sym("__xa_vec_lit"), xaQqConstVal(val))
-          : [sym("apply"), sym("vec"), val]
+          : [sym("__xa_b_apply"), sym("__xa_b_vec"), val]
       );
       return xaQqCont(vres, rem);
     } else if (al_equal(kind, 5n)) {
@@ -253,8 +254,12 @@ export function xaQqSpliceChk(x: unknown): unknown {
       [sym("xa-std-proper-list-p"), sym("__xa_qs")],
       sym("__xa_qs"),
       [
-        sym("error"),
-        [sym("cat"), "unquote-splicing: expected proper list, got ", [sym("format-sexp"), sym("__xa_qs")]]
+        sym("__xa_b_error"),
+        [
+          sym("__xa_b_cat"),
+          "unquote-splicing: expected proper list, got ",
+          [sym("__xa_b_format-sexp"), sym("__xa_qs")]
+        ]
       ]
     ]
   ];
@@ -274,6 +279,78 @@ export function xaMacRwQq(args: unknown, kstk: unknown, stbl: unknown, gid: unkn
   const form = xaQqExpandArgs(args);
   const _sbx = xaMacSbxChk(form, stbl);
   return xaMacRwEval(form, kstk, stbl, gid);
+}
+
+/** True when `x` is the symbol `map` (case-insensitive). */
+export function xaMacSymIsMapP(x: unknown): unknown {
+  return (symbolp(x) && (al_bool((!(x === null))) && al_equal(stringDowncase(al_str(x)), "map")));
+}
+
+/** True when a parameter list (`x`, `(x T ...)`, or dotted rest) binds the name `map`. */
+export function xaMacParamsBindMapP(ps: unknown): unknown {
+  if ((ps === null)) {
+    return null;
+  } else if (symbolp(ps)) {
+    return xaMacSymIsMapP(ps);
+  } else if ((pairp(ps) === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const p = head(ps);
+    return al_or(xaMacSymIsMapP(p), () => (pairp(p) ? xaMacSymIsMapP(head(p)) : null));
+  })())) {
+    return true;
+  } else {
+    return xaMacParamsBindMapP(tail(ps));
+  }
+}
+
+/** True when any binding in a `let`/`let*`/`par-let` binding list binds `map`. */
+export function xaMacBndsBindMapP(bs: unknown): unknown {
+  if ((pairp(bs) === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const b = head(bs);
+    return (pairp(b) ? xaMacSymIsMapP(xaMacBndVar(b)) : null);
+  })())) {
+    return true;
+  } else {
+    return xaMacBndsBindMapP(tail(bs));
+  }
+}
+
+/** True when a `match`/`recv-match` pattern may bind `map` (plain binder or `:map` pun). */
+export function xaMacPatBindsMapP(pat: unknown): unknown {
+  return al_bool((!(xaSbHasP("map", xaMacPatSymsAvl([pat], null)) === null)));
+}
+
+/** True when any top-level definition in `forms` defines a bare function or global named `map`. */
+export function xaMacFormsDefMapP(forms: unknown): unknown {
+  if ((pairp(forms) === null)) {
+    return null;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) &&
+      symbolp(head(f)) &&
+      pairp(tail(f)) &&
+      al_truthy(xaStrIn(stringDowncase(al_str(head(f))), "def", "def-", "defun", "defun-local", "defvar")) &&
+      al_truthy(xaMacSymIsMapP(xaDefHdrName(nth(1n, f)))))) {
+      return true;
+    } else {
+      return xaMacFormsDefMapP(tail(forms));
+    }
+  }
+}
+
+/**
+ * Returns `(stbl' . kstk')`: when `cond-p` holds and `map` is not already shadowed in `stbl`, marks
+ * `" ?map_shad"` and pushes a restore frame (`kind 13`) onto `kstk`.
+ */
+export function xaMacWithMapShad(condP: unknown, stbl: unknown, kstk: unknown): unknown {
+  if ((al_truthy(condP) && (xaSbGetVal(" ?map_shad", stbl) === null))) {
+    return cons(xaAvlPut(" ?map_shad", true, stbl), cons([13n, stbl], kstk));
+  } else {
+    return cons(stbl, kstk);
+  }
 }
 
 /**
@@ -311,10 +388,15 @@ export function xaMacRwEval(expr: unknown, kstk: unknown, stbl: unknown, gid: un
       } else if (al_equal(hn, "lambda")) {
         const lh = xaParseLambdaHdr(args);
         const pfx = (al_truthy(nth(2n, lh)) ? [hd, nth(0n, lh), sym("->"), nth(3n, lh)] : [hd, nth(0n, lh)]);
-        return xaMacRwList(nth(4n, lh), cons([1n, pfx], kstk), stbl, gid);
+        const sc = xaMacWithMapShad(xaMacParamsBindMapP(nth(0n, lh)), stbl, cons([1n, pfx], kstk));
+        return xaMacRwList(nth(4n, lh), tail(sc), head(sc), gid);
       } else if ((al_equal(hn, "mv-let") || al_equal(hn, "bind"))) {
         const nhd = (al_equal(hn, "bind") ? sym("mv-let") : hd);
-        return xaMacRwList(tail(args), cons([1n, [nhd, head(args)]], kstk), stbl, gid);
+        if ((pairp(args) && pairp(tail(args)) && al_truthy(xaMacParamsBindMapP(head(args))))) {
+          return xaMacRwEval(nth(1n, args), cons([14n, nhd, head(args), tail(tail(args))], kstk), stbl, gid);
+        } else {
+          return xaMacRwList(tail(args), cons([1n, [nhd, head(args)]], kstk), stbl, gid);
+        }
       } else if (al_equal(hn, "__xa_setq")) {
         return xaMacRwList(tail(args), cons([1n, [hd, head(args)]], kstk), stbl, gid);
       } else if (al_equal(hn, "case")) {
@@ -326,10 +408,12 @@ export function xaMacRwEval(expr: unknown, kstk: unknown, stbl: unknown, gid: un
         return xaMacRwEval(head(bf), kstk, stbl, tail(bf));
       } else if (al_equal(hn, "recv-match")) {
         const parsed = xaMacParseRecvRaw(args, null, null, null);
-        return xaMacRwClauses(xaMacRecvToClauses(parsed), cons([9n], kstk), stbl, gid);
-      } else if ((al_equal(hn, "map") && al_truthy(xaMacEvenLenP(args)))) {
+        return xaMacRwClausesMode(xaMacRecvToClauses(parsed), true, cons([9n], kstk), stbl, gid);
+      } else if ((al_equal(hn, "map") &&
+        al_truthy(xaMacEvenLenP(args)) &&
+        (xaSbGetVal(" ?map_shad", stbl) === null))) {
         if ((args === null)) {
-          return xaMacRwCont([sym("make-map")], kstk, stbl, gid);
+          return xaMacRwCont([sym("__xa_b_make-map")], kstk, stbl, gid);
         } else {
           return xaMacRwList(args, cons([8n], kstk), stbl, gid);
         }
@@ -368,11 +452,14 @@ export function xaMacRwCont(val: unknown, kstk: unknown, stbl: unknown, gid: unk
       const ndone = cons([nth(5n, fr), bval], nth(2n, fr));
       const btodo = nth(3n, fr);
       const body = nth(4n, fr);
+      const isStar = al_equal(stringDowncase(al_str(hd)), "let*");
       if ((btodo === null)) {
-        return xaMacRwList(body, cons([1n, [hd, reverse(ndone)]], rem), stbl, gid);
+        const sc = xaMacWithMapShad((al_truthy(isStar) ? xaMacSymIsMapP(nth(5n, fr)) : xaMacBndsBindMapP(ndone)), stbl, cons([1n, [hd, reverse(ndone)]], rem));
+        return xaMacRwList(body, tail(sc), head(sc), gid);
       } else {
         const bn = head(btodo);
-        return xaMacRwEval(nth(1n, bn), cons([2n, hd, ndone, tail(btodo), body, xaMacBndVar(bn), xaMacRwBndTypeIn(bn, stbl)], rem), stbl, gid);
+        const sc = xaMacWithMapShad((al_truthy(isStar) ? xaMacSymIsMapP(nth(5n, fr)) : null), stbl, rem);
+        return xaMacRwEval(nth(1n, bn), cons([2n, hd, ndone, tail(btodo), body, xaMacBndVar(bn), xaMacRwBndTypeIn(bn, head(sc))], tail(sc)), head(sc), gid);
       }
     } else if (al_equal(kind, 3n)) {
       const ndone = cons(val, nth(1n, fr));
@@ -386,21 +473,24 @@ export function xaMacRwCont(val: unknown, kstk: unknown, stbl: unknown, gid: unk
       const ncl = cons(nth(3n, fr), val);
       const ndone = cons(ncl, nth(1n, fr));
       const todo = nth(2n, fr);
+      const patP = xaNthSafe(4n, fr);
       if ((todo === null)) {
         return xaMacRwCont(reverse(ndone), rem, stbl, gid);
       } else {
         const nxt = head(todo);
-        return xaMacRwList(tail(nxt), cons([4n, ndone, tail(todo), head(nxt)], rem), stbl, gid);
+        const k1 = cons([4n, ndone, tail(todo), head(nxt), patP], rem);
+        const sc = xaMacWithMapShad((al_truthy(patP) ? xaMacPatBindsMapP(head(nxt)) : null), stbl, k1);
+        return xaMacRwList(tail(nxt), tail(sc), head(sc), gid);
       }
     } else if (al_equal(kind, 5n)) {
       return xaMacRwClauses(nth(2n, fr), cons([1n, [nth(1n, fr), val]], rem), stbl, gid);
     } else if (al_equal(kind, 6n)) {
-      return xaMacRwClauses(nth(1n, fr), cons([7n, val], rem), stbl, gid);
+      return xaMacRwClausesMode(nth(1n, fr), true, cons([7n, val], rem), stbl, gid);
     } else if (al_equal(kind, 7n)) {
       const mr = xaMacExpandMatch(nth(1n, fr), val, stbl, gid);
       return xaMacRwCont(head(mr), rem, stbl, tail(mr));
     } else if (al_equal(kind, 8n)) {
-      return xaMacRwCont(xaMacBuildMapPut(val, [sym("make-map")]), rem, stbl, gid);
+      return xaMacRwCont(xaMacBuildMapPut(val, [sym("__xa_b_make-map")]), rem, stbl, gid);
     } else if (al_equal(kind, 9n)) {
       const mr = xaMacExpandRecvMatch(val, stbl, gid);
       return xaMacRwCont(head(mr), rem, stbl, tail(mr));
@@ -414,11 +504,17 @@ export function xaMacRwCont(val: unknown, kstk: unknown, stbl: unknown, gid: unk
       const lhss = nth(3n, fr);
       const body = nth(4n, fr);
       if ((btodo === null)) {
-        return xaMacRwList(body, cons([12n, reverse(lhss), reverse(ndone)], rem), stbl, gid);
+        const sc = xaMacWithMapShad(xaMacParamsBindMapP(lhss), stbl, cons([12n, reverse(lhss), reverse(ndone)], rem));
+        return xaMacRwList(body, tail(sc), head(sc), gid);
       } else {
         const bn = head(btodo);
         return xaMacRwEval(nth(1n, bn), cons([11n, ndone, tail(btodo), cons(head(bn), lhss), body], rem), stbl, gid);
       }
+    } else if (al_equal(kind, 13n)) {
+      return xaMacRwCont(val, rem, nth(1n, fr), gid);
+    } else if (al_equal(kind, 14n)) {
+      const sc = xaMacWithMapShad(true, stbl, cons([1n, [nth(1n, fr), nth(2n, fr), val]], rem));
+      return xaMacRwList(nth(3n, fr), tail(sc), head(sc), gid);
     } else {
       const lhss = nth(1n, fr);
       const vals = nth(2n, fr);
@@ -769,11 +865,15 @@ export function xaMacExpandTopCounted(forms: unknown, stbl: unknown, gid: unknow
         } else {
           const rwp = xaMacRwParamPreds(nth(2n, f), fnstbl, gid, null);
           const rwr = xaMacRwRetPred(hasret, rawret, fnstbl, tail(rwp));
-          const rw = (
-            al_truthy(bodyNeeds)
-              ? xaMacRwList(body, null, xaMacDefScopeStbl(nth(2n, f), body, fnstbl), tail(rwr))
-              : cons(body, tail(rwr))
-          );
+          const bodyStbl = (() => {
+            const s0 = xaMacDefScopeStbl(nth(2n, f), body, fnstbl);
+            if ((al_truthy(xaMacParamsBindMapP(nth(2n, f))) && (xaSbGetVal(" ?map_shad", s0) === null))) {
+              return xaAvlPut(" ?map_shad", true, s0);
+            } else {
+              return s0;
+            }
+          })();
+          const rw = (al_truthy(bodyNeeds) ? xaMacRwList(body, null, bodyStbl, tail(rwr)) : cons(body, tail(rwr)));
           const withcap = (al_truthy(hascap) ? cons(rawcap, head(rw)) : head(rw));
           const nrest = (al_truthy(hasret) ? cons(sym("->"), cons(head(rwr), withcap)) : withcap);
           const nf = cons(normhd, cons(hdr, cons(head(rwp), nrest)));
@@ -796,13 +896,18 @@ export function xaMacExpandTopCounted(forms: unknown, stbl: unknown, gid: unknow
 
 /** Lower top-level sugar and enforce the same size bound after each step, without rescanning prior output. */
 export function xaMacExpandTopLoop(forms: unknown, stbl: unknown, gid: unknown, acc: unknown): unknown {
-  const hit = xaAvlGet("__sbx_nodelim", stbl);
+  const stbl1 = (
+    (al_truthy(xaMacFormsDefMapP(forms)) && (xaSbGetVal(" ?map_shad", stbl) === null))
+      ? xaAvlPut(" ?map_shad", true, stbl)
+      : stbl
+  );
+  const hit = xaAvlGet("__sbx_nodelim", stbl1);
   const lim = tail(hit);
   const cnt = ((hit === null) ? 0n : xaMacCountNodesSpine(acc, null, 0n, lim));
   if ((al_truthy(hit) && (cnt > lim))) {
     throw new Error("Sandbox error: expanded expression too large");
   } else {
-    return xaMacExpandTopCounted(forms, stbl, gid, acc, lim, cnt);
+    return xaMacExpandTopCounted(forms, stbl1, gid, acc, lim, cnt);
   }
 }
 
