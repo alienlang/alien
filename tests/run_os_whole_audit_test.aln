@@ -718,8 +718,83 @@
                         "  (ui-v2 (clipboard-doms (3)) (store-doms (64)) (media-slots 1))\n"
                         "  (boot-anchor (mode 0) (aoshf-agg1-digest \"\"))") apps-no-srv6)
                    (list "--require-v3") 1 "ERR_WOS_V3_STORE" ok))
+             (ok (test-aosw3-hardening root tdir binds-en v2-en apps-no-srv6 pa dig-anc ok))
              (_ (sh/rm-rf tdir)))
         ok))))
+
+;; Hardening regressions: ceiling confinement in V3 FORBID/store/media checks, LISTEN grant TCP-only/zero-meta/flags,
+;; symlink & traversal refusal in --emit-lean, --app slash namespace-prefix stripping refusal, V3 IPv6 cert conjuncts &
+;; anchor value pinning, and visible V3 failure diagnostics under --app.
+(def- test-aosw3-hardening ((root str) (tdir str) (binds-en str) (v2-en str) (apps-no-srv6 str)
+                            (pa str) (dig-anc str) (ok bool)) -> bool (!io !fs !exec !try)
+  (let* ((v3-std (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                      "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                      "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                      "  (ui-v2 (clipboard-doms (3)) (store-doms (64 65)) (media-slots 1))\n"
+                      "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" dig-anc "\"))"))
+         ;; 1. TC-STORE app (dom 64) smuggling FS/NET/KS/media CEILINGS (zero non-UI caps) -> ERR_WOS_V3_STORE
+         (store64-ceil
+           (cat "  (app (name \"calc-store\") (dom 64) (trust-class 2) (untrusted 0) (holder 3)\n"
+                "    (ui-row (consent-mask 0) (owner-mask 0) (media-mask 0) (cam-sinks 0) (mic-sinks 0) (sub-mode 0))\n"
+                "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+                "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+                "    (caps (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0)))\n"
+                "    (ceil (fs (space 2) (kinds 1) (ops 1) (types 1) (sinks 1) (meta 0) (max-cls 0) (req-flags 0))\n"
+                "          (ui (kinds 7) (surf-rights 5) (in-mask 31) (cam-rights 3))))\n"))
+         (apps-sc (cat (aosw3-app-files)
+                       (aosw3-app-browser "(net (id 2) (kind 1) (ops 12) (sinks 8) (zones 3) (schemes 16) (tls 0) (meta 0) (flags 0) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+                       (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") store64-ceil (aosw3-app-store 65 "")))
+         (ok (run-v3-probe root tdir "store_ceil_smuggle" (mk-aosw3 6 binds-en v2-en v3-std apps-sc) (list "--require-v3") 1 "ERR_WOS_V3_STORE" ok))
+         ;; 2. media-slots=0 with app declaring Camera UI CEILING (no boot cap) -> ERR_WOS_V3_MEDIA
+         (v3-m0 (s/replace-all v3-std "(media-slots 1)" "(media-slots 0)"))
+         (app6-cam-ceil
+           (cat "  (app (name \"alien-pic\") (dom 6) (trust-class 1) (untrusted 0) (holder 3)\n"
+                "    (ui-row (consent-mask 0) (owner-mask 0) (media-mask 1) (cam-sinks 27) (mic-sinks 0) (sub-mode 0))\n"
+                "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+                "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+                "    (caps (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0)))\n"
+                "    (ceil (ui (kinds 15) (surf-rights 5) (in-mask 31) (cam-rights 3))))\n"))
+         (apps-m0 (cat (aosw3-app-files)
+                       (aosw3-app-browser "(net (id 2) (kind 1) (ops 12) (sinks 8) (zones 3) (schemes 16) (tls 0) (meta 0) (flags 0) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+                       app6-cam-ceil (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") (aosw3-app-store 65 "")))
+         (ok (run-v3-probe root tdir "media0_ceil_smuggle" (mk-aosw3 6 binds-en v2-en v3-m0 apps-m0) (list "--require-v3") 1 "ERR_WOS_V3_MEDIA" ok))
+         ;; 3. tcp-srv-cap LISTEN grant with UDP scheme (32) or non-zero meta/flags -> ERR_WOS_V3_TCP_SRV
+         (lcap-udp "(net (id 2) (kind 1) (ops 12) (sinks 8) (zones 3) (schemes 32) (tls 0) (meta 0) (flags 0) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+         (lcap-meta "(net (id 2) (kind 1) (ops 12) (sinks 8) (zones 3) (schemes 16) (tls 0) (meta 3) (flags 1) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+         (apps-udp (cat (aosw3-app-files) (aosw3-app-browser lcap-udp) (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") (aosw3-app-store 65 "")))
+         (apps-meta (cat (aosw3-app-files) (aosw3-app-browser lcap-meta) (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") (aosw3-app-store 65 "")))
+         (ok (run-v3-probe root tdir "listen_udp_smuggle" (mk-aosw3 6 binds-en v2-en v3-std apps-udp) (list "--require-v3") 1 "ERR_WOS_V3_TCP_SRV" ok))
+         (ok (run-v3-probe root tdir "listen_meta_flags" (mk-aosw3 6 binds-en v2-en v3-std apps-meta) (list "--require-v3") 1 "ERR_WOS_V3_TCP_SRV" ok))
+         ;; 4. Symlink target & .. traversal in --emit-lean refused with exit 2 without touching victim
+         (vic (sh/path-join tdir "victim.txt")) (lnk (sh/path-join tdir "LinkCert.lean"))
+         (_ (write-file vic "UNTOUCHED"))
+         (_ (sh/exec-cmd (list "ln" "-s" vic lnk) ""))
+         (r-lnk (audit root (list "--manifest" pa "--require-v3" "--emit-lean" lnk)))
+         (r-dot (audit root (list "--manifest" pa "--require-v3" "--emit-lean" (cat tdir "/../EscapeCert.lean"))))
+         (ok (chk (and (fx= (at r-lnk 0) 2) (equal (read-file vic) "UNTOUCHED") (fx= (at r-dot 0) 2))
+                  "--emit-lean refuses symlink target (victim untouched) and .. traversal with exit 2" ok))
+         ;; 5. --app with '/' (e.g. "a/end") cannot strip AlienOsWholeSystemCert_ prefix to emit a Lean keyword
+         (p-slash (sh/path-join tdir "app_slash.aosw3"))
+         (app-slash (s/replace-all (aosw3-app-store 65 "") "\"calc-store\"" "\"a/end\""))
+         (_ (write-file p-slash (mk-aosw3 6 binds-en v2-en v3-std
+                                  (cat (aosw3-app-files)
+                                       (aosw3-app-browser "(net (id 2) (kind 1) (ops 12) (sinks 8) (zones 3) (schemes 16) (tls 0) (meta 0) (flags 0) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+                                       (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") app-slash))))
+         (r-sl (audit root (list "--manifest" p-slash "--require-v3" "--app" "a/end" "--emit-lean" (sh/path-join tdir "SlashOut.lean"))))
+         (ok (chk (fx= (at r-sl 0) 2) "--app with slash (a/end) refuses Lean namespace prefix stripping with exit 2" ok))
+         ;; 6. V3 cert pins aosw3AnchorDigest value AND both IPv4/IPv6 Root 35 conjuncts for family-mask=3; --app prints V3 FAIL
+         (c-v6 (sh/path-join tdir "V3BothFam.lean"))
+         (r-c6 (audit root (list "--manifest" pa "--require-v3" "--emit-lean" c-v6)))
+         (ct6 (if (fx= (at r-c6 0) 0) (read-file c-v6) ""))
+         (ok (chk (and (fx= (at r-c6 0) 0)
+                       (s/contains ct6 (cat "aosw3AnchorDigest = \"" dig-anc "\""))
+                       (s/contains ct6 "os_whole_access_os_wc_tcp_srv_op_ok_typed 1 1 5 16777232 1 3 1 2")
+                       (s/contains ct6 "os_whole_access_os_wc_tcp_srv_op_ok_typed 1 1 5 16777232 1 3 2 2"))
+                  "V3 Lean cert pins exact aosw3AnchorDigest value and both IPv4/IPv6 Root 35 conjuncts" ok))
+         (r-appf (audit root (list "--manifest" (sh/path-join tdir "store_ceil_smuggle.aosw3") "--require-v3" "--app" "files")))
+         (ok (chk (and (fx= (at r-appf 0) 1) (equal (codes (at r-appf 1)) (list "ERR_WOS_V3_STORE")))
+                  "--app still prints AOSW3 V3 [FAIL] diagnostics instead of silent exit 1" ok)))
+    ok))
 
 ;; CLI entry point.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

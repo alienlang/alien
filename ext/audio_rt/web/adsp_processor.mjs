@@ -5,6 +5,7 @@ import {
   ADSP_ABI,
   ADSP_EV_STRIDE,
   ADSP_OK,
+  EV_BANK,
   EV_FLAG_HEAD,
   EV_FLAG_MEMBER,
   EV_FLAG_SINGLE,
@@ -250,6 +251,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._fadeTable = null;
       this._slotB = null;
       this._paramMapAtoB = null;
+      this._bankMapAtoB = null;
       this._swapId = 0;
       this._swapPrerollLeft = 0;
       this._swapFadePos = 0;
@@ -582,6 +584,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._lead = s.lead;
       this._paramVals = s.paramVals;
       this._paramHas = s.paramHas;
+      this._shadowCursorA = undefined;
       this._grantMsg = { type: "grant", slots: s.groupCap };
     }
 
@@ -735,6 +738,9 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         this._ex = null;
         this._slotB = null;
         this._paramMapAtoB = null;
+        this._bankMapAtoB = null;
+        this._mirrorCursorA = 0;
+        this._shadowCursorA = undefined;
         this._swapPrerollLeft = 0;
         this._swapFadePos = 0;
         this._delayB = 0;
@@ -827,8 +833,8 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         return;
       }
 
-      // Build O(1) A-param-id -> B-param-id map by parameter name (or identity when manifests omit `params`)
-      // and replicate current parameter snapshot to slot B.
+      // Build O(1) A-param-id -> B-param-id map (by parameter name when manifests carry `params`,
+      // or identity map strictly when swapping identical `layout_hash` bundles) & replicate snapshot to slot B.
       const nParamsA = this._paramHas ? this._paramHas.length : 0;
       const paramMapAtoB = new Int32Array(nParamsA);
       paramMapAtoB.fill(-1);
@@ -840,32 +846,53 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
             const pB = mB.params[j];
             if (pB && pB.name === pA.name && Number.isInteger(pB.id) && pB.id >= 0 && pB.id < sb.paramHas.length) {
               paramMapAtoB[pA.id] = pB.id;
-              if (msg.replicateParams !== false && this._paramHas[pA.id] && sb.paramHas[pB.id] === 0) {
-                const v = this._paramVals[pA.id];
-                if (Number.isFinite(v)) {
-                  const rc = sb.ex.param_set(pB.id, v) | 0;
-                  if (rc === ADSP_OK) {
-                    sb.paramVals[pB.id] = v;
-                    sb.paramHas[pB.id] = 1;
-                  }
-                }
-              }
               break;
             }
           }
         }
-      } else {
-        const nCommon = nParamsA < sb.paramHas.length ? nParamsA : sb.paramHas.length;
-        for (let id = 0; id < nCommon; id++) {
-          paramMapAtoB[id] = id;
-          if (msg.replicateParams !== false && this._paramHas[id] && sb.paramHas[id] === 0) {
-            const v = this._paramVals[id];
+      } else if (mA.layout_hash === mB.layout_hash && mA.param_count === mB.param_count) {
+        const nShared = nParamsA < sb.paramHas.length ? nParamsA : sb.paramHas.length;
+        for (let id = 0; id < nShared; id++) paramMapAtoB[id] = id;
+      }
+      if (msg.replicateParams !== false) {
+        for (let aId = 0; aId < nParamsA; aId++) {
+          const bId = paramMapAtoB[aId];
+          if (bId >= 0 && this._paramHas[aId] && sb.paramHas[bId] === 0) {
+            const v = this._paramVals[aId];
             if (Number.isFinite(v)) {
-              const rc = sb.ex.param_set(id, v) | 0;
+              const rc = sb.ex.param_set(bId, v) | 0;
               if (rc === ADSP_OK) {
-                sb.paramVals[id] = v;
-                sb.paramHas[id] = 1;
+                sb.paramVals[bId] = v;
+                sb.paramHas[bId] = 1;
               }
+            }
+          }
+        }
+      }
+
+      // Build O(1) A-bank-id -> B-bank-id map strictly matching (name, size, unit_size, partial).
+      const nBanksA = Number.isInteger(mA.bank_count) && mA.bank_count > 0 ? mA.bank_count : 0;
+      const bankMapAtoB = new Int32Array(nBanksA);
+      bankMapAtoB.fill(-1);
+      if (Array.isArray(mA.banks) && Array.isArray(mB.banks)) {
+        for (let i = 0; i < mA.banks.length; i++) {
+          const bA = mA.banks[i];
+          if (!bA || !Number.isInteger(bA.id) || bA.id < 0 || bA.id >= nBanksA) continue;
+          for (let j = 0; j < mB.banks.length; j++) {
+            const bB = mB.banks[j];
+            if (
+              bB &&
+              typeof bA.name === "string" &&
+              bB.name === bA.name &&
+              bB.size === bA.size &&
+              bB.unit_size === bA.unit_size &&
+              Boolean(bB.partial) === Boolean(bA.partial) &&
+              Number.isInteger(bB.id) &&
+              bB.id >= 0 &&
+              bB.id < mB.bank_count
+            ) {
+              bankMapAtoB[bA.id] = bB.id;
+              break;
             }
           }
         }
@@ -877,6 +904,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._delayB = ADSP_RACK_LATENCY - sb.latencyFrames;
       this._slotB = sb;
       this._paramMapAtoB = paramMapAtoB;
+      this._bankMapAtoB = bankMapAtoB;
       this._swapId = swapId;
       this._swapPrerollLeft = ADSP_RACK_LATENCY;
       this._swapFadePos = 0;
@@ -907,10 +935,11 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
 
     _replicateEventsToSlotB(snap) {
       const sb = this._slotB;
-      if (!sb) return;
+      if (!sb || sb.variant !== "unshared") return;
       const mA = this._manifest;
       const mB = sb.manifest;
       const pMap = this._paramMapAtoB;
+      const bMap = this._bankMapAtoB;
       const mapped = [];
       let si = 0;
       while (si < snap.length) {
@@ -935,13 +964,15 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           if (pMap && head.target >= 0 && head.target < pMap.length && pMap[head.target] >= 0) {
             mapped.push({ kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: pMap[head.target], offset: head.offset, group: 0, value: head.value });
           }
-        } else {
-          for (let j = 0; j < sz; j++) mapped.push(snap[si + j]);
+        } else if (head.kind === EV_BANK) {
+          if (bMap && head.target >= 0 && head.target < bMap.length && bMap[head.target] >= 0) {
+            mapped.push({ kind: head.kind, flags: head.flags, target: bMap[head.target], offset: head.offset, group: head.group, value: head.value });
+            for (let j = 1; j < sz; j++) mapped.push(snap[si + j]);
+          }
         }
         si += sz;
       }
       if (mapped.length === 0) return;
-      if (sb.variant !== "unshared") return;
       if (validateEventBatch(mB, mapped, true) !== ADSP_OK) return;
       const pos = sb.ex.position() >>> 0;
       let lead = sb.lead;
@@ -1038,6 +1069,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       const mA = this._manifest;
       const mB = sb.manifest;
       const pMap = this._paramMapAtoB;
+      const bMap = this._bankMapAtoB;
       const posA = this._ex.position() >>> 0;
       const posB = sb.ex.position() >>> 0;
       const gbB = mB.group_cap | 0;
@@ -1115,20 +1147,29 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
             dst.group = 0;
             dst.value = head.value;
           }
-        } else if (outCnt + sz <= poolB.length) {
-          const baseOut = outCnt;
-          for (let j = 0; j < sz; j++) {
-            const src = poolA[si + j];
-            const dst = poolB[outCnt++];
-            dst.kind = src.kind;
-            dst.flags = src.flags;
-            dst.target = src.target;
-            dst.when = whenB;
-            dst.group = src.group;
-            dst.value = src.value;
-          }
-          if (classifyEventUnit(mB, poolB, baseOut, false, outCnt) !== sz) {
-            outCnt = baseOut;
+        } else if (head.kind === EV_BANK) {
+          if (bMap && head.target >= 0 && head.target < bMap.length && bMap[head.target] >= 0 && outCnt + sz <= poolB.length) {
+            const baseOut = outCnt;
+            const dstH = poolB[outCnt++];
+            dstH.kind = head.kind;
+            dstH.flags = head.flags;
+            dstH.target = bMap[head.target];
+            dstH.when = whenB;
+            dstH.group = head.group;
+            dstH.value = head.value;
+            for (let j = 1; j < sz; j++) {
+              const src = poolA[si + j];
+              const dst = poolB[outCnt++];
+              dst.kind = src.kind;
+              dst.flags = src.flags;
+              dst.target = src.target;
+              dst.when = whenB;
+              dst.group = src.group;
+              dst.value = src.value;
+            }
+            if (classifyEventUnit(mB, poolB, baseOut, false, outCnt) !== sz) {
+              outCnt = baseOut;
+            }
           }
         }
         si += sz;
@@ -1195,10 +1236,6 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           for (let j = 0; j < sz; j++) {
             const e = snap[i + j];
             writeEventRecord(dv, mb + (i + j) * ADSP_EV_STRIDE, e.kind, e.flags, e.target, when, e.group, e.value);
-            if (e.kind === EV_PARAM && this._paramVals && e.target >= 0 && e.target < this._paramVals.length) {
-              this._paramVals[e.target] = e.value;
-              this._paramHas[e.target] = 1;
-            }
           }
           lead = eff;
           i += sz;
@@ -1207,7 +1244,20 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         if (rc === ADSP_OK) {
           this._lead = lead;
           this.raisedStamps += raised;
-          if (this._slotB !== null) this._replicateEventsToSlotB(snap);
+          if (this._paramVals) {
+            for (let k = 0; k < n; k++) {
+              const e = snap[k];
+              if (e.kind === EV_PARAM && e.target >= 0 && e.target < this._paramVals.length) {
+                this._paramVals[e.target] = e.value;
+                this._paramHas[e.target] = 1;
+              }
+            }
+          }
+          if (this._slotB !== null) {
+            try {
+              this._replicateEventsToSlotB(snap);
+            } catch (_) {}
+          }
         } else {
           this.rejectedAnswers++;
         }
@@ -1391,6 +1441,8 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
             this.kernelErrors++;
             this._slotB = null;
             this._paramMapAtoB = null;
+            this._bankMapAtoB = null;
+            this._mirrorCursorA = 0;
             this._swapPrerollLeft = 0;
             this._swapFadePos = 0;
             this._delayB = 0;
@@ -1460,6 +1512,8 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
               this._applyActiveSlot(sb);
               this._slotB = null;
               this._paramMapAtoB = null;
+              this._bankMapAtoB = null;
+              this._mirrorCursorA = 0;
               this._swapPrerollLeft = 0;
               this._swapFadePos = 0;
               swappedThisQuantum = true;

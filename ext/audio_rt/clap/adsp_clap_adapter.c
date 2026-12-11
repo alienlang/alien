@@ -81,9 +81,10 @@ struct adsp_active_ctx {
   float *in_ptrs[32];
   float *out_ptrs[32];
 
-  /* Audio-thread-owned voice allocator & priority pending Note-Off mask (zero kernel ABI changes). */
-  uint64_t active_voice_mask;
-  uint64_t pending_note_off_mask;
+  /* Audio-thread-owned voice allocator & priority pending Note-Off mask (zero kernel ABI changes).
+   * Atomic relaxed storage prevents C11 data races with concurrent diagnostic getter reads. */
+  _Atomic uint64_t active_voice_mask;
+  _Atomic uint64_t pending_note_off_mask;
   int16_t voice_key[ADSP_MAX_VOICES];
   int16_t voice_ch[ADSP_MAX_VOICES];
   int32_t voice_note_id[ADSP_MAX_VOICES];
@@ -167,19 +168,21 @@ struct adsp_clap_event_note_expr {
  * Clears bit `v` ONLY on `ADSP_OK`; preserves mask unchanged on any `ADSP_ERR_*` so zero releases are lost! */
 static void adsp_drain_pending_note_offs(struct adsp_active_ctx *ctx, const struct adsp_kernel_vtable *vt,
                                          const struct adsp_note_map *nm, uint32_t pos) {
-  if (!nm || ctx->pending_note_off_mask == 0ull) return;
+  uint64_t pending = atomic_load_explicit(&ctx->pending_note_off_mask, memory_order_relaxed);
+  if (!nm || pending == 0ull) return;
   uint32_t budget = ctx->ring_cap;
   if (budget > ADSP_SHIM_NOTE_OFF_DRAIN_CAP) budget = ADSP_SHIM_NOTE_OFF_DRAIN_CAP;
   uint32_t max_v = nm->voice_count;
   if (max_v > ADSP_MAX_VOICES) max_v = ADSP_MAX_VOICES;
 
+  uint64_t active = atomic_load_explicit(&ctx->active_voice_mask, memory_order_relaxed);
   uint32_t drained = 0u;
-  uint64_t scan = ctx->pending_note_off_mask;
+  uint64_t scan = pending;
   while (scan != 0ull && drained < budget) {
     uint32_t v = adsp_ctz64(scan);
     scan &= ~(1ull << v);
     if (v >= max_v) {
-      ctx->pending_note_off_mask &= ~(1ull << v);
+      pending &= ~(1ull << v);
       continue;
     }
     uint32_t gate_id = adsp_voice_param_id(nm, v, nm->gate_off);
@@ -188,18 +191,21 @@ static void adsp_drain_pending_note_offs(struct adsp_active_ctx *ctx, const stru
       /* Preserve bit `v` and all remaining bits for the next chunk! */
       break;
     }
-    ctx->pending_note_off_mask &= ~(1ull << v);
-    ctx->active_voice_mask &= ~(1ull << v);
+    pending &= ~(1ull << v);
+    active &= ~(1ull << v);
     drained++;
   }
+  atomic_store_explicit(&ctx->pending_note_off_mask, pending, memory_order_relaxed);
+  atomic_store_explicit(&ctx->active_voice_mask, active, memory_order_relaxed);
 }
 
 /* Allocate a voice index in `[0, voice_count)` (preferring inactive voice, else stealing oldest). */
 static uint32_t adsp_alloc_voice(struct adsp_active_ctx *ctx, const struct adsp_note_map *nm) {
   uint32_t vc = nm->voice_count;
   if (vc > ADSP_MAX_VOICES) vc = ADSP_MAX_VOICES;
+  uint64_t active = atomic_load_explicit(&ctx->active_voice_mask, memory_order_relaxed);
   for (uint32_t v = 0u; v < vc; ++v) {
-    if ((ctx->active_voice_mask & (1ull << v)) == 0ull) return v;
+    if ((active & (1ull << v)) == 0ull) return v;
   }
   uint32_t best = 0u;
   uint64_t best_age = ctx->voice_age[0];
@@ -218,7 +224,7 @@ static uint64_t adsp_match_note_off(const struct adsp_active_ctx *ctx, const str
   uint32_t vc = nm->voice_count;
   if (vc > ADSP_MAX_VOICES) vc = ADSP_MAX_VOICES;
   uint64_t mask = 0ull;
-  uint64_t active = ctx->active_voice_mask;
+  uint64_t active = atomic_load_explicit(&ctx->active_voice_mask, memory_order_relaxed);
   while (active != 0ull) {
     uint32_t v = adsp_ctz64(active);
     active &= ~(1ull << v);
@@ -244,10 +250,11 @@ static void adsp_apply_clap_event(struct adsp_clap_adapter *ad, struct adsp_acti
   const struct adsp_note_map *nm = desc->note_map;
 
   if (hdr->type == CLAP_EVENT_PARAM_VALUE && hdr->size >= sizeof(clap_event_param_value_t)) {
-    const clap_event_param_value_t *pe = (const clap_event_param_value_t *)hdr;
-    uint32_t slot = adsp_find_param_slot(desc, pe->param_id);
+    clap_event_param_value_t pe;
+    memcpy(&pe, hdr, sizeof(pe));
+    uint32_t slot = adsp_find_param_slot(desc, pe.param_id);
     if (slot < desc->param_count) {
-      double clamped = adsp_clamp_param(&desc->params[slot], pe->value);
+      double clamped = adsp_clamp_param(&desc->params[slot], pe.value);
       atomic_store_explicit(&ad->param_bits[slot], adsp_f64_to_bits(clamped), memory_order_relaxed);
       (void)adsp_push_one_param(&ad->vt, ctx->slab, desc->params[slot].id, clamped, when);
     }
@@ -257,10 +264,11 @@ static void adsp_apply_clap_event(struct adsp_clap_adapter *ad, struct adsp_acti
   if (!nm || nm->voice_count == 0u) return;
 
   if (hdr->type == CLAP_EVENT_NOTE_ON && hdr->size >= sizeof(clap_event_note_t)) {
-    const clap_event_note_t *ne = (const clap_event_note_t *)hdr;
+    clap_event_note_t ne;
+    memcpy(&ne, hdr, sizeof(ne));
     uint32_t v = adsp_alloc_voice(ctx, nm);
 
-    int k = (ne->key < 0) ? 0 : (ne->key > 127 ? 127 : ne->key);
+    int k = (ne.key < 0) ? 0 : (ne.key > 127 ? 127 : ne.key);
     double hz = adsp_midi_hz[k];
     double pitch = (nm->pitch_unit == ADSP_PITCH_DT_NORM && ctx->sample_rate > 0u)
                        ? (hz / (double)ctx->sample_rate)
@@ -270,8 +278,8 @@ static void adsp_apply_clap_event(struct adsp_clap_adapter *ad, struct adsp_acti
     uint32_t cnt = 0u;
     adsp_fill_param_ev(&batch[cnt++], adsp_voice_param_id(nm, v, nm->freq_off), pitch, when);
     if (nm->vel_off != ADSP_PARAM_NONE) {
-      double vel = !(ne->velocity == ne->velocity) ? 0.0
-                   : ((ne->velocity < 0.0) ? 0.0 : (ne->velocity > 1.0 ? 1.0 : ne->velocity));
+      double vel = !(ne.velocity == ne.velocity) ? 0.0
+                   : ((ne.velocity < 0.0) ? 0.0 : (ne.velocity > 1.0 ? 1.0 : ne.velocity));
       adsp_fill_param_ev(&batch[cnt++], adsp_voice_param_id(nm, v, nm->vel_off), vel, when);
     }
     adsp_fill_param_ev(&batch[cnt++], adsp_voice_param_id(nm, v, nm->gate_off), 1.0, when);
@@ -279,54 +287,76 @@ static void adsp_apply_clap_event(struct adsp_clap_adapter *ad, struct adsp_acti
     /* Atomic all-or-nothing submission: never mutate voice state or leave half-applied freq without gate! */
     int32_t rc = ad->vt.ring_push_n(ctx->slab, batch, cnt);
     if (rc == ADSP_OK) {
-      ctx->voice_key[v] = ne->key;
-      ctx->voice_ch[v] = ne->channel;
-      ctx->voice_note_id[v] = ne->note_id;
+      ctx->voice_key[v] = ne.key;
+      ctx->voice_ch[v] = ne.channel;
+      ctx->voice_note_id[v] = ne.note_id;
       ctx->voice_age[v] = ++ctx->age_counter;
-      ctx->active_voice_mask |= (1ull << v);
-      ctx->pending_note_off_mask &= ~(1ull << v);
+      uint64_t active = atomic_load_explicit(&ctx->active_voice_mask, memory_order_relaxed);
+      uint64_t pending = atomic_load_explicit(&ctx->pending_note_off_mask, memory_order_relaxed);
+      atomic_store_explicit(&ctx->active_voice_mask, active | (1ull << v), memory_order_relaxed);
+      atomic_store_explicit(&ctx->pending_note_off_mask, pending & ~(1ull << v), memory_order_relaxed);
     }
     return;
   }
 
   if ((hdr->type == CLAP_EVENT_NOTE_OFF || hdr->type == CLAP_EVENT_NOTE_CHOKE) &&
       hdr->size >= sizeof(clap_event_note_t)) {
-    const clap_event_note_t *ne = (const clap_event_note_t *)hdr;
-    uint64_t matched = adsp_match_note_off(ctx, nm, ne);
+    clap_event_note_t ne;
+    memcpy(&ne, hdr, sizeof(ne));
+    uint64_t matched = adsp_match_note_off(ctx, nm, &ne);
+    uint64_t active = atomic_load_explicit(&ctx->active_voice_mask, memory_order_relaxed);
+    uint64_t pending = atomic_load_explicit(&ctx->pending_note_off_mask, memory_order_relaxed);
     while (matched != 0ull) {
       struct adsp_event batch[4];
+      uint32_t batch_v[4];
       uint32_t cnt = 0u;
       uint64_t batch_mask = 0ull;
       while (matched != 0ull && cnt < 4u) {
         uint32_t v = adsp_ctz64(matched);
         matched &= ~(1ull << v);
         batch_mask |= (1ull << v);
+        batch_v[cnt] = v;
         adsp_fill_param_ev(&batch[cnt++], adsp_voice_param_id(nm, v, nm->gate_off), 0.0, when);
       }
       int32_t rc = ad->vt.ring_push_n(ctx->slab, batch, cnt);
       if (rc == ADSP_OK) {
-        ctx->active_voice_mask &= ~batch_mask;
+        active &= ~batch_mask;
+        pending &= ~batch_mask;
+      } else if (rc == ADSP_ERR_ARG && cnt > 1u) {
+        /* Kernel group_cap < cnt: degrade gracefully to per-voice single pushes without losing releases. */
+        for (uint32_t j = 0u; j < cnt; ++j) {
+          uint64_t bit = 1ull << batch_v[j];
+          if (ad->vt.ring_push_n(ctx->slab, &batch[j], 1u) == ADSP_OK) {
+            active &= ~bit;
+            pending &= ~bit;
+          } else {
+            pending |= bit;
+          }
+        }
       } else {
         /* Atomic batch failed -> record all voices in pending_note_off_mask so zero releases are lost! */
-        ctx->pending_note_off_mask |= batch_mask;
+        pending |= batch_mask;
       }
     }
+    atomic_store_explicit(&ctx->active_voice_mask, active, memory_order_relaxed);
+    atomic_store_explicit(&ctx->pending_note_off_mask, pending, memory_order_relaxed);
     return;
   }
 
   if (hdr->type == CLAP_EVENT_NOTE_EXPRESSION &&
       hdr->size >= sizeof(struct adsp_clap_event_note_expr) &&
       nm->vel_off != ADSP_PARAM_NONE) {
-    const struct adsp_clap_event_note_expr *ex = (const struct adsp_clap_event_note_expr *)hdr;
-    if (ex->expression_id == 0) { /* CLAP_NOTE_EXPRESSION_VOLUME */
+    struct adsp_clap_event_note_expr ex;
+    memcpy(&ex, hdr, sizeof(ex));
+    if (ex.expression_id == 0) { /* CLAP_NOTE_EXPRESSION_VOLUME */
       clap_event_note_t match_ne;
       memset(&match_ne, 0, sizeof(match_ne));
-      match_ne.note_id = ex->note_id;
-      match_ne.port_index = ex->port_index;
-      match_ne.channel = ex->channel;
-      match_ne.key = ex->key;
-      double vel = !(ex->value == ex->value) ? 0.0
-                   : ((ex->value < 0.0) ? 0.0 : (ex->value > 1.0 ? 1.0 : ex->value));
+      match_ne.note_id = ex.note_id;
+      match_ne.port_index = ex.port_index;
+      match_ne.channel = ex.channel;
+      match_ne.key = ex.key;
+      double vel = !(ex.value == ex.value) ? 0.0
+                   : ((ex.value < 0.0) ? 0.0 : (ex.value > 1.0 ? 1.0 : ex.value));
       uint64_t matched = adsp_match_note_off(ctx, nm, &match_ne);
       while (matched != 0ull) {
         struct adsp_event batch[4];
@@ -336,7 +366,12 @@ static void adsp_apply_clap_event(struct adsp_clap_adapter *ad, struct adsp_acti
           matched &= ~(1ull << v);
           adsp_fill_param_ev(&batch[cnt++], adsp_voice_param_id(nm, v, nm->vel_off), vel, when);
         }
-        (void)ad->vt.ring_push_n(ctx->slab, batch, cnt);
+        int32_t rc = ad->vt.ring_push_n(ctx->slab, batch, cnt);
+        if (rc == ADSP_ERR_ARG && cnt > 1u) {
+          for (uint32_t j = 0u; j < cnt; ++j) {
+            (void)ad->vt.ring_push_n(ctx->slab, &batch[j], 1u);
+          }
+        }
       }
     }
   }
@@ -397,6 +432,8 @@ static bool adsp_clap_activate(const clap_plugin_t *plugin, double sample_rate,
   struct adsp_active_ctx *ctx = (struct adsp_active_ctx *)calloc(1u, sizeof(*ctx));
   if (!ctx) return false;
   adsp_gate_init(&ctx->gate);
+  atomic_store_explicit(&ctx->active_voice_mask, 0ull, memory_order_relaxed);
+  atomic_store_explicit(&ctx->pending_note_off_mask, 0ull, memory_order_relaxed);
 
   ctx->slab_bytes = ad->vt.slab_bytes();
   uint32_t slab_align = ad->vt.slab_align();
@@ -491,8 +528,8 @@ static void adsp_clap_reset(const clap_plugin_t *plugin) {
   int gap = 0;
   if (adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED) return;
   (void)ad->vt.init(ctx->slab, ctx->sample_rate);
-  __atomic_store_n(&ctx->active_voice_mask, 0ull, __ATOMIC_RELAXED);
-  __atomic_store_n(&ctx->pending_note_off_mask, 0ull, __ATOMIC_RELAXED);
+  atomic_store_explicit(&ctx->active_voice_mask, 0ull, memory_order_relaxed);
+  atomic_store_explicit(&ctx->pending_note_off_mask, 0ull, memory_order_relaxed);
   ctx->age_counter = 0ull;
   memset(ctx->voice_age, 0, sizeof(ctx->voice_age));
   (void)atomic_exchange_explicit(&ad->param_dirty_mask, 0ull, memory_order_acq_rel);
@@ -640,25 +677,29 @@ static clap_process_status adsp_clap_process(const clap_plugin_t *plugin, const 
 
   /* 5. Bounded type-only suffix scan [256 .. min(in_count, 2048)) against post-prefix allocator state! */
   if (in_count > ADSP_SHIM_MAX_EVENTS_PER_CALL && desc->note_map && desc->note_map->voice_count > 0u) {
+    uint64_t pending = atomic_load_explicit(&ctx->pending_note_off_mask, memory_order_relaxed);
+    uint64_t active = atomic_load_explicit(&ctx->active_voice_mask, memory_order_relaxed);
     uint32_t scan_lim = (in_count < ADSP_SHIM_MAX_SUFFIX_SCAN) ? in_count : ADSP_SHIM_MAX_SUFFIX_SCAN;
     for (uint32_t ei = ADSP_SHIM_MAX_EVENTS_PER_CALL; ei < scan_lim; ++ei) {
       const clap_event_header_t *hdr = in_evs->get(in_evs, ei);
       if (!hdr || hdr->space_id != CLAP_CORE_EVENT_SPACE_ID) continue;
       if ((hdr->type == CLAP_EVENT_NOTE_OFF || hdr->type == CLAP_EVENT_NOTE_CHOKE) &&
           hdr->size >= sizeof(clap_event_note_t)) {
-        const clap_event_note_t *ne = (const clap_event_note_t *)hdr;
-        uint64_t matched = adsp_match_note_off(ctx, desc->note_map, ne);
+        clap_event_note_t ne;
+        memcpy(&ne, hdr, sizeof(ne));
+        uint64_t matched = adsp_match_note_off(ctx, desc->note_map, &ne);
         if (matched != 0ull) {
-          ctx->pending_note_off_mask |= matched;
+          pending |= matched;
         } else {
-          ctx->pending_note_off_mask |= ctx->active_voice_mask;
+          pending |= active;
         }
       }
     }
     /* ONLY if adversarial host sent > 2048 events (uninspected tail!), arm all active voices for monotonic release. */
     if (in_count > ADSP_SHIM_MAX_SUFFIX_SCAN) {
-      ctx->pending_note_off_mask |= ctx->active_voice_mask;
+      pending |= active;
     }
+    atomic_store_explicit(&ctx->pending_note_off_mask, pending, memory_order_relaxed);
   }
 
   adsp_gate_exit(&ctx->gate);
@@ -796,10 +837,11 @@ static void adsp_pm_flush(const clap_plugin_t *plugin, const clap_input_events_t
       const clap_event_header_t *hdr = in->get(in, i);
       if (!hdr || hdr->space_id != CLAP_CORE_EVENT_SPACE_ID) continue;
       if (hdr->type == CLAP_EVENT_PARAM_VALUE && hdr->size >= sizeof(clap_event_param_value_t)) {
-        const clap_event_param_value_t *pe = (const clap_event_param_value_t *)hdr;
-        uint32_t slot = adsp_find_param_slot(desc, pe->param_id);
+        clap_event_param_value_t pe;
+        memcpy(&pe, hdr, sizeof(pe));
+        uint32_t slot = adsp_find_param_slot(desc, pe.param_id);
         if (slot < np) {
-          double val = adsp_clamp_param(&desc->params[slot], pe->value);
+          double val = adsp_clamp_param(&desc->params[slot], pe.value);
           atomic_store_explicit(&ad->param_bits[slot], adsp_f64_to_bits(val), memory_order_relaxed);
           (void)atomic_fetch_or_explicit(&ad->param_dirty_mask, 1ull << slot, memory_order_release);
         }
@@ -969,14 +1011,14 @@ uint64_t adsp_clap_get_pending_note_off_mask(const clap_plugin_t *plugin) {
   if (!plugin || !plugin->plugin_data) return 0ull;
   struct adsp_clap_adapter *ad = (struct adsp_clap_adapter *)plugin->plugin_data;
   struct adsp_active_ctx *ctx = atomic_load_explicit(&ad->active_ctx, memory_order_acquire);
-  return ctx ? __atomic_load_n(&ctx->pending_note_off_mask, __ATOMIC_RELAXED) : 0ull;
+  return ctx ? atomic_load_explicit(&ctx->pending_note_off_mask, memory_order_relaxed) : 0ull;
 }
 
 uint64_t adsp_clap_get_active_voice_mask(const clap_plugin_t *plugin) {
   if (!plugin || !plugin->plugin_data) return 0ull;
   struct adsp_clap_adapter *ad = (struct adsp_clap_adapter *)plugin->plugin_data;
   struct adsp_active_ctx *ctx = atomic_load_explicit(&ad->active_ctx, memory_order_acquire);
-  return ctx ? __atomic_load_n(&ctx->active_voice_mask, __ATOMIC_RELAXED) : 0ull;
+  return ctx ? atomic_load_explicit(&ctx->active_voice_mask, memory_order_relaxed) : 0ull;
 }
 
 void adsp_clap_set_load_hook(const clap_plugin_t *plugin, adsp_clap_load_hook_fn hook, void *user) {
