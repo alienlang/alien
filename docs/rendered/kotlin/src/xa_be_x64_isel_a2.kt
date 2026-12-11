@@ -106,7 +106,7 @@ fun xaBeX64EmitStorex(args: Any?, valtbl: Any?, locMap: Any?, vmap: Any?, fr: An
         }
         ((mty == "f64" || mty == "f32") &&
             vVarP != null &&
-            xaBeX64OpXmmId(vXloc) >= 0L &&
+            vg < 0L &&
             sibBoth != null &&
             dispVal != null &&
             xaBeX64LeaScaleP(scVal) != null) -> {
@@ -123,7 +123,7 @@ fun xaBeX64EmitStorex(args: Any?, valtbl: Any?, locMap: Any?, vmap: Any?, fr: An
                 xaBeX64EmitLeaScaled(bg, ig, scVal, st)
             )
         }
-        ((mty == "f64" || mty == "f32") && vVarP != null && xaBeX64OpXmmId(vXloc) >= 0L) -> {
+        ((mty == "f64" || mty == "f32") && vVarP != null && vg < 0L) -> {
             val __th_1 = st
             val __th_2 = xaBeX64EmitIdxAddrClean(11L, opBase, opIdx, opSc, opDisp, locMap, vmap, fr, dataMap, __th_1)
             return xaBeX64StoreToMem(mty, 11L, 0L, opVal, null, locMap, vmap, fr, dataMap, __th_2)

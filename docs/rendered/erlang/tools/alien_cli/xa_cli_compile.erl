@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 139 fns, 0 structs | 58 effectful]
+% [Alien pure view (erlang) | 144 fns, 0 structs | 60 effectful]
 % effects: sys-exec=13
 -module(alien_mod).
--export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/3, xac_debug_rt_sources/3, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_acr_opts_entry_p/1, xac_acr_opts_args/1, xac_run_elf_compile/3, xac_patch_elf_gc_size/2, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_link_soname/1, xac_soname_err/1, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2]).
+-export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/3, xac_debug_rt_sources/3, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_acr_opts_entry_p/1, xac_acr_opts_args/1, xac_run_elf_compile/3, xac_patch_elf_gc_size/2, xac_patch_elf_max_heap/2, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_link_soname/1, xac_soname_err/1, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2]).
 
 %% Build the compiler CLI input flags for either --aln-manifest or --aln-file-arg.
 % -spec xac_input_flags(xac_opts()) -> xac_strlist().
@@ -1042,9 +1042,16 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                                         xac_err(("xao linker produced no output: " ++ BinPath))
                                                 end;
                                                 false -> GcszS = maps:get("gc-size", Opts, nil),
-                                                Pr = case (al_truthy(xac_elf_exe_target_p(Opts)) andalso al_truthy(xac_pos_uint_str(GcszS))) of
+                                                GcmhS = maps:get("gc-max-heap", Opts, nil),
+                                                Pr0 = case (al_truthy(xac_elf_exe_target_p(Opts)) andalso al_truthy(xac_pos_uint_str(GcszS))) of
                                                     true -> xac_patch_elf_gc_size(BinPath, GcszS);
                                                     false -> al_cons(true, "")
+                                                end,
+                                                Pr = case (al_truthy(al_car(Pr0)) andalso
+                                                    al_truthy(xac_elf_exe_target_p(Opts)) andalso
+                                                    al_truthy(xac_pos_uint_str(GcmhS))) of
+                                                    true -> xac_patch_elf_max_heap(BinPath, GcmhS);
+                                                    false -> Pr0
                                                 end,
                                                 case al_null(al_car(Pr)) of
                                                     true -> xac_err_opts(Opts, "compile", al_cdr(Pr), 1, T0);
@@ -1967,6 +1974,179 @@ xac_patch_elf_gc_size(BinPath, GcszS) ->
             end
     end.
 
+%% Clamp and align compile-time `--gc-max-heap` into `[65536, 4294967296]` and return 4 KiB units `16..1048576`.
+% local
+% -spec xac_clamp_elf_max_heap_4k(string(), boolean()) -> integer().
+xac_clamp_elf_max_heap_4k(Raw, IsA64) ->
+    V0 = xac_parse_uint(Raw),
+    V1 = case (V0 =:= nil orelse V0 =:= []) of
+        true -> 65536;
+        false -> case (V0 < 65536) of
+            true -> 65536;
+            false -> case (V0 > 4294967296) of
+                true -> 4294967296;
+                false -> V0
+            end
+        end
+    end,
+    V2 = case al_truthy(IsA64) of
+        true -> (al_wrap((V1 + 16383)) band -16384);
+        false -> (al_wrap((V1 + 4095)) band -4096)
+    end,
+    V3 = case (V2 > 4294967296) of
+        true -> 4294967296;
+        false -> V2
+    end,
+    (V3 bsr 12).
+
+%% Scan ELF64 program headers for the first executable PT_LOAD segment `(p_offset . p_filesz)`, or nil.
+% local
+% -spec xac_elf_find_rx_span(string(), integer(), integer(), integer()) -> any().
+xac_elf_find_rx_span(Ph, Idx, Phnum, Phent) ->
+    case (Idx >= Phnum) of
+        true -> nil;
+        false ->
+            Off = al_wrap((Idx * Phent)),
+            Ptype = xac_elf_u32(Ph, Off),
+            Pflags = xac_elf_u32(Ph, al_wrap((Off + 4))),
+            case ((Ptype =:= 1) andalso (not ((Pflags band 1) =:= 0))) of
+                true -> al_cons(xac_elf_u64_lo(Ph, al_wrap((Off + 8))), xac_elf_u64_lo(Ph, al_wrap((Off + 32))));
+                false -> xac_elf_find_rx_span(Ph, al_wrap((Idx + 1)), Phnum, Phent)
+            end
+    end.
+
+%% Find a unique paired `rt_w1s_baked_max_heap` constant pair (`n1` followed by `n2` within `[min-gap, max-gap]`) in `seg`.
+%% Returns offset (>= 0), -1 if dead-stripped (zero matches), or -2 if ambiguous (multiple matches).
+% local
+% -spec xac_elf_find_mh_loop(string(), string(), string(), integer(), integer(), boolean(), integer(), integer()) -> integer().
+xac_elf_find_mh_loop(Seg, N1, N2, MinGap, MaxGap, Align4, Pos, Found) ->
+    P = string_find(Seg, N1, Pos),
+    case (P < 0) of
+        true -> Found;
+        false ->
+            Hi = al_wrap((P + MaxGap)),
+            HiC = case (Hi > al_len(Seg)) of
+                true -> al_len(Seg);
+                false -> Hi
+            end,
+            Lo = al_wrap((P + MinGap)),
+            Ok = (((not al_truthy(Align4)) orelse ((P band 3) =:= 0)) andalso
+                (Lo < HiC) andalso
+                (string_find(Seg, N2, Lo) >= Lo) andalso
+                (string_find(Seg, N2, Lo) =< al_wrap((HiC - al_len(N2))))),
+            case (al_truthy(Ok) andalso (Found >= 0)) of
+                true -> -2;
+                false -> case al_truthy(Ok) of
+                    true -> xac_elf_find_mh_loop(Seg, N1, N2, MinGap, MaxGap, Align4, al_wrap((P + 1)), P);
+                    false -> xac_elf_find_mh_loop(Seg, N1, N2, MinGap, MaxGap, Align4, al_wrap((P + 1)), Found)
+                end
+            end
+    end.
+
+%% Patch an open ELF64 executable fd in place with compile-time `--gc-max-heap` in `rt_w1s_baked_max_heap`.
+% local
+% !caps: !fs
+% -spec xac_patch_elf_max_heap_fd(integer(), string()) -> xac_result(string()).
+xac_patch_elf_max_heap_fd(Fd, GcmhS) ->
+    Hdr = fd_pread(Fd, 64, 0),
+    case ((al_len(Hdr) < 64) orelse
+        (not (al_at(Hdr, 0) =:= 127)) orelse
+        (not (al_at(Hdr, 1) =:= 69)) orelse
+        (not (al_at(Hdr, 2) =:= 76)) orelse
+        (not (al_at(Hdr, 3) =:= 70)) orelse
+        (not (al_at(Hdr, 4) =:= 2))) of
+        true -> al_cons(nil, "cannot apply --gc-max-heap: output is not an ELF64 executable");
+        false ->
+            Mach = xac_elf_u16(Hdr, 18),
+            IsA64 = (Mach =:= 183),
+            Phoff = xac_elf_u64_lo(Hdr, 32),
+            Phent = xac_elf_u16(Hdr, 54),
+            Phnum = xac_elf_u16(Hdr, 56),
+            case (((not (Mach =:= 62)) andalso (not al_truthy(IsA64))) orelse
+                (Phent < 56) orelse
+                (Phnum =< 0) orelse
+                (Phnum > 64)) of
+                true -> al_cons(nil, "cannot apply --gc-max-heap: unsupported ELF64 header layout");
+                false ->
+                    Ph = fd_pread(Fd, al_wrap((Phent * Phnum)), Phoff),
+                    Rx = case (al_len(Ph) < al_wrap((Phent * Phnum))) of
+                        true -> nil;
+                        false -> xac_elf_find_rx_span(Ph, 0, Phnum, Phent)
+                    end,
+                    case (Rx =:= nil orelse Rx =:= []) of
+                        true -> al_cons(nil, "cannot apply --gc-max-heap: missing executable PT_LOAD segment");
+                        false ->
+                            RxOff = al_car(Rx),
+                            RxSz = case (al_cdr(Rx) > 134217728) of
+                                true -> 134217728;
+                                false -> al_cdr(Rx)
+                            end,
+                            Seg = fd_pread(Fd, RxSz, RxOff),
+                            Raw4k = xac_clamp_elf_max_heap_4k(GcmhS, IsA64),
+                            N1 = case al_truthy(IsA64) of
+                                true -> bytes_concat([bytes_u32(3531604000), bytes_u32(4071271072), bytes_u32(4073302272), bytes_u32(4074850912)]);
+                                false -> bytes_concat([bytes_byte(72), bytes_byte(184), bytes_u32(1431633921), bytes_u32(173231432)])
+                            end,
+                            N2 = case al_truthy(IsA64) of
+                                true -> bytes_concat([bytes_u32(3531604032), bytes_u32(4071271072), bytes_u32(4073302272), bytes_u32(4074850912)]);
+                                false -> bytes_concat([bytes_byte(72), bytes_byte(184), bytes_u32(1431633922), bytes_u32(173231432)])
+                            end,
+                            Pos = xac_elf_find_mh_loop(
+                                Seg,
+                                N1,
+                                N2,
+                                case al_truthy(IsA64) of
+                                    true -> 16;
+                                    false -> 10
+                                end,
+                                case al_truthy(IsA64) of
+                                    true -> 44;
+                                    false -> 36
+                                end,
+                                IsA64,
+                                0,
+                                -1
+                            ),
+                            case (Pos =:= -1) of
+                                true -> al_cons(true, "");
+                                false -> case (Pos < 0) of
+                                    true -> al_cons(nil, "cannot apply --gc-max-heap: ambiguous rt_w1s_baked_max_heap site");
+                                    false -> case al_truthy(IsA64) of
+                                        true -> I0 = (3531603968 bor al_wrap(((Raw4k band 65535) bsl 5))),
+                                        I1 = (4070572032 bor al_wrap((((Raw4k bsr 16) band 65535) bsl 5))),
+                                        W = fd_pwrite(Fd, bytes_concat([bytes_u32(I0), bytes_u32(I1)]), al_wrap((RxOff + Pos))),
+                                        case (W =:= 8) of
+                                            true -> al_cons(true, "");
+                                            false -> al_cons(nil, "cannot apply --gc-max-heap: failed patching AArch64 cap")
+                                        end;
+                                        false -> W_1 = fd_pwrite(Fd, bytes_u32(Raw4k), al_wrap((RxOff + al_wrap((Pos + 2))))),
+                                        case (W_1 =:= 4) of
+                                            true -> al_cons(true, "");
+                                            false -> al_cons(nil, "cannot apply --gc-max-heap: failed patching x86-64 cap")
+                                        end
+                                    end
+                                end
+                            end
+                    end
+            end
+    end.
+
+%% Propagate compile-time `--gc-max-heap` into a staged ELF64 executable without altering file permissions.
+% !caps: (!fs !try)
+% -spec xac_patch_elf_max_heap(string(), string()) -> xac_result(string()).
+xac_patch_elf_max_heap(BinPath, GcmhS) ->
+    Fd = fd_open(BinPath, 66, 0),
+    case (Fd < 0) of
+        true -> al_cons(nil, ("cannot open staged ELF for --gc-max-heap propagation: " ++ BinPath));
+        false ->
+            Tr = al_try(fun() -> xac_patch_elf_max_heap_fd(Fd, GcmhS) end),
+            _Cl = fd_close(Fd),
+            case (al_at(Tr, 0) =:= ok) of
+                true -> al_at(Tr, 1);
+                false -> al_cons(nil, ("failed applying --gc-max-heap to ELF64 output: " ++ al_str(al_at(Tr, 1))))
+            end
+    end.
+
 %% Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 % !caps: (!io !fs !exec !try)
 % -spec xac_build_elf_as(xac_opts(), string(), string(), string(), integer(), boolean()) -> integer().
@@ -1999,9 +2179,14 @@ xac_build_elf_as(Opts, Compiler, BinPath, Bname, T0, EmitOk) ->
                     end;
                 false ->
                     GcszS = maps:get("gc-size", Opts, nil),
-                    Pr = case al_truthy(xac_pos_uint_str(GcszS)) of
+                    GcmhS = maps:get("gc-max-heap", Opts, nil),
+                    Pr0 = case al_truthy(xac_pos_uint_str(GcszS)) of
                         true -> xac_patch_elf_gc_size(BinPath, GcszS);
                         false -> al_cons(true, "")
+                    end,
+                    Pr = case (al_truthy(al_car(Pr0)) andalso al_truthy(xac_pos_uint_str(GcmhS))) of
+                        true -> xac_patch_elf_max_heap(BinPath, GcmhS);
+                        false -> Pr0
                     end,
                     case al_null(al_car(Pr)) of
                         true -> xac_err_opts(Opts, "compile", al_cdr(Pr), 1, T0);
@@ -2017,7 +2202,7 @@ xac_build_elf(Opts, Compiler, BinPath, T0, EmitOk) ->
     xac_build_elf_as(Opts, Compiler, BinPath, "x86-64", T0, EmitOk).
 
 %% Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
-%% (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size` or profiling).
+%% (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size`, `--gc-max-heap`, or profiling).
 % -spec xac_fast_eligible_p(xac_opts()) -> boolean().
 xac_fast_eligible_p(Opts) ->
     ((not al_null(maps:get("fast", Opts, nil))) andalso
@@ -2027,6 +2212,7 @@ xac_fast_eligible_p(Opts) ->
         al_null(maps:get("emit-air-l", Opts, nil)) andalso
         al_null(maps:get("xao-cache", Opts, nil)) andalso
         al_null(maps:get("gc-size", Opts, nil)) andalso
+        al_null(maps:get("gc-max-heap", Opts, nil)) andalso
         al_null(maps:get("verify-ir", Opts, nil)) andalso
         (not (maps:get("fp-contract", Opts, nil) =:= "fast")) andalso
         al_null(maps:get("profile", Opts, nil)) andalso

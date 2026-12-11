@@ -3424,7 +3424,31 @@ private fun xarCppRenderCompoundCall(expr: Any?, hn: String, args: Any?, n: Long
             hn == "match" ||
             hn == "recv-match" ||
             hn == "setq" ||
-            hn == "while")(xarCppRenderIife(expr, env, stbl)),
+            hn == "while")(
+            run {
+                when {
+                    (hn == "setq" && !(xarProperListLen(args) == 2L && symbolp(args.first))) -> {
+                        "nullptr"
+                    }
+                    (xarStrEq2(hn, "mv-let", "bind") != null && !(pairp(args) && pairp(args.second))) -> {
+                        "nullptr"
+                    }
+                    ((hn == "let" ||
+                            hn == "par-let" ||
+                            hn == "let*" ||
+                            hn == "case" ||
+                            hn == "match" ||
+                            hn == "recv-match" ||
+                            hn == "while") &&
+                        !pairp(args)) -> {
+                        "nullptr"
+                    }
+                    else -> {
+                        xarCppRenderIife(expr, env, stbl)
+                    }
+                }
+            }
+        ),
         (xarT21aCallP(hn, env, stbl))(xarT21aCppCall(hn, args, env, stbl)),
         (xarAdtCtorHeadP(hn, env, stbl))(xarCppRenderAdtLit(hn, args, env, stbl)),
         t(

@@ -3591,7 +3591,16 @@ fn xar_cpp_render_compound_call(expr: Val, hn: String, args: Val, n: i64, env: V
                     )
                 )
             )
-        )(xar_cpp_render_iife(expr, env, stbl)),
+        )(
+            (if ((hn == "setq") && (!((xar_proper_list_len(args) == 2) && symbolp(head(args))))) { "nullptr" } else { (if (al_truthy(&(xar_str_eq2(hn, "mv-let", "bind"))) && (!(pairp(args) && pairp(tail(args))))) { "nullptr" } else { (if (((hn == "let") ||
+                    (hn == "par-let") ||
+                    (hn == "let*") ||
+                    (hn == "case") ||
+                    (hn == "match") ||
+                    (hn == "recv-match") ||
+                    (hn == "while")) &&
+                (!pairp(args))) { "nullptr" } else { xar_cpp_render_iife(expr, env, stbl) }) }) })
+        ),
         (xar_t21a_call_p(hn, env, stbl))(xar_t21a_cpp_call(hn, args, env, stbl)),
         (xar_adt_ctor_head_p(hn, env, stbl))(xar_cpp_render_adt_lit(hn, args, env, stbl)),
         t(

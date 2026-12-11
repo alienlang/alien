@@ -1144,38 +1144,46 @@ func raftBecomeLeader(st RaftNodeState, n int64) RaftNodeState {
 }
 
 // Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
-// or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
+// or nil if entries are non-contiguous, carry invalid terms, open a gap, or conflict with committed/snapshot state.
 // local
-func mergeContiguous(st RaftNodeState, entries []RaftLogEntry, expectedIndex int64) *struct{ Head RaftNodeState; Tail int64 } {
+func mergeContiguous(st RaftNodeState, entries []RaftLogEntry, expectedIndex int64, rpcTerm int64) *struct{ Head RaftNodeState; Tail int64 } {
 	if (entries == nil) {
 		return alCons(st, alWrap((expectedIndex - 1)))
 	} else {
 		e := alHead(entries)
 		i := raftlogentryIndex(e)
-		if (!(i == expectedIndex)) {
+		et := raftlogentryTerm(e)
+		if ((!(i == expectedIndex)) || (et < 0)) {
 			return nil
 		} else {
 			snap := raftnodestateSnapshotIndex(st)
 			last := raftnodestateLastIndex(st)
 			nextExp := alWrap((expectedIndex + 1))
 			if (i < snap) {
-				return mergeContiguous(st, alTail(entries), nextExp)
+				return mergeContiguous(st, alTail(entries), nextExp, rpcTerm)
+			} else if (et > rpcTerm) {
+				return nil
 			} else if (i == snap) {
-				if (raftlogentryTerm(e) == raftnodestateSnapshotTerm(st)) {
-					return mergeContiguous(st, alTail(entries), nextExp)
+				if (et == raftnodestateSnapshotTerm(st)) {
+					return mergeContiguous(st, alTail(entries), nextExp, rpcTerm)
 				} else {
 					panic("non-exhaustive")
 				}
 			} else if (i > alWrap((last + 1))) {
 				return nil
 			} else if (i == alWrap((last + 1))) {
-				return mergeContiguous(stAppend(st, e), alTail(entries), nextExp)
-			} else if (raftTermAt(st, i) == raftlogentryTerm(e)) {
-				return mergeContiguous(st, alTail(entries), nextExp)
+				return mergeContiguous(stAppend(st, e), alTail(entries), nextExp, rpcTerm)
+			} else if (raftTermAt(st, i) == et) {
+				return mergeContiguous(st, alTail(entries), nextExp, rpcTerm)
 			} else if (i <= raftnodestateCommitIndex(st)) {
 				return nil
 			} else {
-				return mergeContiguous(stAppend(stTruncateAfter(st, alWrap((i - 1))), e), alTail(entries), nextExp)
+				return mergeContiguous(
+					stAppend(stTruncateAfter(st, alWrap((i - 1))), e),
+					alTail(entries),
+					nextExp,
+					rpcTerm,
+				)
 			}
 		}
 	}
@@ -1188,12 +1196,12 @@ func raftAppendEntries(st RaftNodeState, term int64, prevIndex int64, prevTerm i
 		return struct{ Head RaftNodeState; Tail bool }{Head: st, Tail: nil}
 	} else {
 		st1 := becomeFollower(stepDownIfHigher(st, term))
-		if (prevIndex < 0) {
+		if ((prevIndex < 0) || (prevTerm < 0) || (prevIndex > raftnodestateLastIndex(st1))) {
 			return struct{ Head RaftNodeState; Tail bool }{Head: st1, Tail: nil}
 		} else if ((prevIndex >= raftnodestateSnapshotIndex(st1)) && (!(raftTermAt(st1, prevIndex) == prevTerm))) {
 			return struct{ Head RaftNodeState; Tail bool }{Head: st1, Tail: nil}
 		} else {
-			res := mergeContiguous(st1, entries, alWrap((prevIndex + 1)))
+			res := mergeContiguous(st1, entries, alWrap((prevIndex + 1)), term)
 			if (res == nil) {
 				return struct{ Head RaftNodeState; Tail bool }{Head: st1, Tail: nil}
 			} else {
@@ -2154,19 +2162,20 @@ func persistAfterAppend(rt RaftNodeRt, old RaftNodeState, st1 RaftNodeState, pre
 		return mpr
 	} else {
 		rt2 := alHead(mpr)
+		failRt := func() any { if alTruthy(metaChg) { return raftnodertWithSt(rt, becomeFollower(stepDownIfHigher(old, raftnodestateTerm(st1)))) }; return rt }()
 		oldLast := raftnodestateLastIndex(old)
 		newLast := raftnodestateLastIndex(st1)
 		conflict := func() any { if (prevIndex < oldLast) { return firstConflict(old, entries) }; return 0 }()
 		tpr := func() any { if (conflict > 0) { return persistTruncate(rt2, alWrap((conflict - 1))) }; return alCons(rt2, true) }()
 		if (!alTruthy(alTail(tpr))) {
-			return struct{ Head RaftNodeRt; Tail bool }{Head: raftnodertWithStoreSeq(rt, raftnodertStoreSeq(alHead(tpr))), Tail: nil}
+			return struct{ Head RaftNodeRt; Tail bool }{Head: raftnodertWithStoreSeq(failRt, raftnodertStoreSeq(alHead(tpr))), Tail: nil}
 		} else {
 			rt3 := alHead(tpr)
 			appendFrom := func() any { if (conflict > 0) { return conflict }; return alWrap((oldLast + 1)) }()
 			toWrite := func() any { if (appendFrom <= newLast) { return logRange(raftnodestateLog(st1), appendFrom, newLast, nil) }; return nil }()
 			apr := persistAppend(rt3, toWrite)
 			if (!alTruthy(alTail(apr))) {
-				return struct{ Head RaftNodeRt; Tail bool }{Head: raftnodertWithStoreSeq(rt, raftnodertStoreSeq(alHead(apr))), Tail: nil}
+				return struct{ Head RaftNodeRt; Tail bool }{Head: raftnodertWithStoreSeq(failRt, raftnodertStoreSeq(alHead(apr))), Tail: nil}
 			} else {
 				return apr
 			}

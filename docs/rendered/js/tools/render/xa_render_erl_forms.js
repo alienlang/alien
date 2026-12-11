@@ -125,7 +125,11 @@ function xarErlRenderDefun(form, isLocal, isMacro, env0, stbl, doc, annotate) {
   const [tparamsAll, evars] = xarPartitionTparams(tparams0);
   const lenvs = xarT12LenTparams(form, tparamsAll);
   const tparams = xarT12StripLenTps(tparamsAll, lenvs, null);
-  const params = xarAppendFast(xarT15ErlWhereParams(head(tail(form))), head(tail(tail(form))));
+  const rawPs = head(tail(tail(form)));
+  const params = xarAppendFast(
+    xarT15ErlWhereParams(head(tail(form))),
+    (al_truthy(xarProperListP(rawPs)) ? rawPs : null)
+  );
   const rest = tail(tail(tail(form)));
   const kw = xarErlEnvKw(env0);
   const cm = xarErlEnvCurmod(env0);
@@ -215,7 +219,7 @@ function xarErlRenderDefun(form, isLocal, isMacro, env0, stbl, doc, annotate) {
  * Alien field spellings while record patterns match the mangled Erlang field atoms.
  */
 function xarErlStructFieldPairs(fields, kw, acc) {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return reverse(acc);
   } else {
     const [fsym, _ht, _ty] = xarSplitTypedItem(head(fields));
@@ -317,6 +321,8 @@ function xarErlDataVarType(v, env, stbl, tpset) {
   const kw = xarErlEnvKw(env);
   if (symbolp(v)) {
     return ("{" + xarErlAdtTag(al_str(v), kw) + "}");
+  } else if ((!pairp(v))) {
+    return "any()";
   } else {
     const vraw = al_str(head(v));
     const tag = xarErlAdtTag(vraw, kw);
@@ -331,7 +337,7 @@ function xarErlDataVarType(v, env, stbl, tpset) {
 
 /** Render the field types of an ADT variant into Erlang Dialyzer type strings, defaulting untyped fields to `any()`. */
 function xarErlDataFieldTypes(fields, env, stbl, tpset, acc) {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return reverse(acc);
   } else {
     const [_fsym, hasTy, ty] = xarSplitTypedItem(head(fields));
@@ -341,7 +347,7 @@ function xarErlDataFieldTypes(fields, env, stbl, tpset, acc) {
 
 /** Render all variants of a `(data ...)` sum type into `{tag, ...}` Erlang tagged-tuple type expressions. */
 function xarErlDataVariantsTypes(vs, env, stbl, tpset, acc) {
-  if ((vs === null)) {
+  if ((!pairp(vs))) {
     return reverse(acc);
   } else {
     return xarErlDataVariantsTypes(tail(vs), env, stbl, tpset, cons(xarErlDataVarType(head(vs), env, stbl, tpset), acc));

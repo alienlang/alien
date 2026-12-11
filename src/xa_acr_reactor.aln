@@ -48,9 +48,64 @@
 (def xa-acr-reactor-concat (groups)
   (reverse (xa-acr-reactor-concat-rev groups nil)))
 
+;; Append n cache lines (n * 8 zero quads) onto reversed static .data accumulator acc.
+(def- xa-acr-reactor-zero-lines (n acc)
+  (if (<= n 0)
+    acc
+    (xa-acr-reactor-zero-lines (- n 1)
+      (xa-asm acc
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)))))
+
 ;;; ============================================================================
 ;;; 2. Static .data Globals & Builtin Closures
 ;;; ============================================================================
+
+;; Append the trailing reactor data globals (handle table, control queue, pins, UDP cache, shutdown state) onto acc.
+(def- xa-acr-reactor-data-tail-ir (acc)
+  (xa-asm acc
+    (label "acr_tcp_fd_tbl")
+    (quad-data 0)
+    ;; Monotonic high-water slot index + 1 ever published in acr_tcp_fd_tbl, bounding spill/teardown scans.
+    (label "acr_tcp_fd_hi")
+    (quad-data 0)
+    (label "acr_node_listen_claimed")
+    (quad-data 0)
+    (label "acr_ctrl_inited")
+    (quad-data 0)
+    (label "acr_ctrl_init_lock")
+    (quad-data 0)
+    (label "acr_ctrl_q_lock")
+    (quad-data 0)
+    (label "acr_ctrl_q_head")
+    (quad-data 0)
+    (label "acr_ctrl_q_tail")
+    (quad-data 0)
+    (label "acr_ctrl_q_futex")
+    (quad-data 0)
+    (label "acr_ctrl_q_len")
+    (quad-data 0)
+    (label "acr_ctrl_fl_lock")
+    (quad-data 0)
+    (label "acr_ctrl_fl_head")
+    (quad-data 0)
+    ;; Lazily reserved 64 KiB TCP receive scratch regions, one per worker (src/xa_acr_reactor_tcp.aln).
+    (label "acr_tcp_rbufs")
+    (quad-data 0)
+    ;; Per-worker 64B-stride TCP handle hazard-pin array (16384 B, 256 workers) when Linux PRIVATE_EXPEDITED membarrier is active.
+    ;; acr_tcp_fd_pins gates new fast-path entries (cleared on fail-closed membarrier error); acr_tcp_fd_pins_raw stays
+    ;; immutable until library teardown so in-flight workers always unpin and munmap cleanly.
+    (label "acr_tcp_fd_pins")
+    (quad-data 0)
+    (label "acr_tcp_fd_pins_raw")
+    (quad-data 0)
+    ;; Lock-free 4-slot cache of 64 KiB recvmmsg slabs (src/xa_acr_reactor_net.aln).
+    (label "acr_udp_batch_cache")
+    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
+    ;; Process-wide shutdown state, touched only after explicit opt-in.
+    (label "acr_shutdown_pending") (quad-data 0)
+    (label "acr_shutdown_armed") (quad-data 0)
+    (label "acr_shutdown_lock") (quad-data 0)))
 
 ;; Emit forward normalized static .data IR for reactor state, 8 unix-* closures, and 2 node closures.
 (def xa-acr-reactor-data-ir ()
@@ -82,64 +137,10 @@
         (quad-data 0)
         (label "acr_tcp_fd_lock")
         (quad-data 0)
-        ;; Eight cache-line-separated stripes replace the former global hot-path lock.
-        ;; Sequential connection slots therefore spread across independent lines during concurrent I/O.
-        (label "acr_tcp_fd_locks")
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        (label "acr_tcp_fd_tbl")
-        (quad-data 0)
-        (label "acr_node_listen_claimed")
-        (quad-data 0)
-        (label "acr_ctrl_inited")
-        (quad-data 0)
-        (label "acr_ctrl_init_lock")
-        (quad-data 0)
-        (label "acr_ctrl_q_lock")
-        (quad-data 0)
-        (label "acr_ctrl_q_head")
-        (quad-data 0)
-        (label "acr_ctrl_q_tail")
-        (quad-data 0)
-        (label "acr_ctrl_q_futex")
-        (quad-data 0)
-        (label "acr_ctrl_q_len")
-        (quad-data 0)
-        (label "acr_ctrl_fl_lock")
-        (quad-data 0)
-        (label "acr_ctrl_fl_head")
-        (quad-data 0)
-        ;; Lazily reserved 64 KiB TCP receive scratch regions, one per worker (src/xa_acr_reactor_tcp.aln).
-        (label "acr_tcp_rbufs")
-        (quad-data 0)
-        ;; Per-worker 64B-stride TCP handle hazard-pin array (4096 B) when Linux PRIVATE_EXPEDITED membarrier is active.
-        ;; acr_tcp_fd_pins gates new fast-path entries (cleared on fail-closed membarrier error); acr_tcp_fd_pins_raw stays
-        ;; immutable until library teardown so in-flight workers always unpin and munmap cleanly.
-        (label "acr_tcp_fd_pins")
-        (quad-data 0)
-        (label "acr_tcp_fd_pins_raw")
-        (quad-data 0)
-        ;; Lock-free 4-slot cache of 64 KiB recvmmsg slabs (src/xa_acr_reactor_net.aln).
-        (label "acr_udp_batch_cache")
-        (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-        ;; Process-wide shutdown state, touched only after explicit opt-in.
-        (label "acr_shutdown_pending") (quad-data 0)
-        (label "acr_shutdown_armed") (quad-data 0)
-        (label "acr_shutdown_lock") (quad-data 0))
+        ;; Sixty-four cache-line-separated stripes spread concurrent publish/close across 192+ workers.
+        (label "acr_tcp_fd_locks"))
+      (xa-acr-reactor-zero-lines 64)
+      xa-acr-reactor-data-tail-ir
       (xa-rt-data-bclo "rt_acr_clo_unix_listen" "rt_acr_unix_listen" 1)
       (xa-rt-data-bclo "rt_acr_clo_unix_connect" "rt_acr_unix_connect" 1)
       (xa-rt-data-bclo "rt_acr_clo_unix_accept" "rt_acr_unix_accept" 1)
@@ -157,7 +158,7 @@
     "acr_reactor_nshards" "acr_reactor_shard_base"
     "acr_reactor_fdst" "acr_reactor_rspin" "acr_reactor_k2n" "acr_reactor_no_pwait2"
     "acr_reactor_home_rr"
-    "acr_tcp_fd_lock" "acr_tcp_fd_locks" "acr_tcp_fd_tbl" "acr_node_listen_claimed"
+    "acr_tcp_fd_lock" "acr_tcp_fd_locks" "acr_tcp_fd_tbl" "acr_tcp_fd_hi" "acr_node_listen_claimed"
     "acr_ctrl_inited" "acr_ctrl_init_lock" "acr_ctrl_q_lock"
     "acr_ctrl_q_head" "acr_ctrl_q_tail" "acr_ctrl_q_futex" "acr_ctrl_q_len"
     "acr_ctrl_fl_lock" "acr_ctrl_fl_head" "acr_tcp_rbufs" "acr_tcp_fd_pins" "acr_tcp_fd_pins_raw" "acr_udp_batch_cache"
@@ -477,7 +478,7 @@
 ;;;   +144: rel_timeout (i64) relative timeout (ns) awaiting its deadline from the shard's next clock sample
 ;;;                       (0 = none); only epoll waiters on the caller's own worker shard use it
 ;;;
-;;; Owned-handle fds (fd < 65536) are registered once, EPOLLIN | EPOLLOUT | EPOLLET, on their first
+;;; Owned-handle fds (fd < 1048576) are registered once, EPOLLIN | EPOLLOUT | EPOLLET, on their first
 ;;; wait and stay registered until the handle's final close (rt_acr_reactor_del_fd); a re-home moves the
 ;;; registration to another shard's epfd under a new generation (rt_acr_reactor_rehome). Their 32-bit state
 ;;; word (+0 of the fd's 64-byte acr_reactor_fdst record) holds bit 7 = registered, readiness edges that arrived

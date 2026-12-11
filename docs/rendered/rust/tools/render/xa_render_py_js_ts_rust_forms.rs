@@ -1453,7 +1453,7 @@ fn xar_render_stmt_catch_return(args: Val, mode: Val, lvl: i64, env: Val, stbl: 
 
 /// Render statement sequences, flattening tail bindings and sequencing in constant stack space.
 pub fn xar_render_stmts(stmts: Val, mode: Val, lvl: Val, env: Val, stbl: Val, lang: Val, acc: Val) -> Val {
-    if stmts.is_none() {
+    if (!pairp(stmts)) {
         bytes_concat(reverse(cons(xar_emit_pass(mode, lvl, lang), acc)))
     } else {
         let cur = head(stmts);
@@ -2204,7 +2204,7 @@ pub fn xar_render_defun_env(form: Val, is_local: Val, env0: Val, stbl: Val, lang
 /// Sanitize struct/variant field names and render their optional gradual types within the active
 /// scope.
 pub fn xar_prep_struct_fields_in(fields: Val, env: Val, stbl: Val, lang: Val, kw: Val, acc_n: Val, acc_t: Val) -> Val {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         (reverse(acc_n), reverse(acc_t))
     } else {
         let (fsym, has_ty, ty) = xar_split_typed_item(head(fields));

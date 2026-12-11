@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2017,14 +2017,50 @@ def xav_amir_nhr_allowed_mask(insts: list[Any]) -> int:
     else:
         return xav_amir_nhr_compact_mask(insts, 0, 0)
 
+# True when `insts` opens with the canonical pre-prologue entry stack guard
+# `@0: (0 nm) @1: (70 11 504) @2: (22 4 11) @3: (5 "be" "rt_sb_stack_err")` before any `r12`/`r13` save or write.
+# local
+def xav_amir_nhr_entry_sguard_p(insts: list[Any], nm: str) -> bool:
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                xav_amir_ins3_p(nth(3, insts), 5, "be", "rt_sb_stack_err")
+                                if al_truthy(xav_amir_ins3_p(nth(2, insts), 22, 4, 11))
+                                else None
+                            )
+                            if al_truthy(xav_amir_ins3_p(nth(1, insts), 70, 11, 504))
+                            else None
+                        )
+                        if al_truthy(xav_amir_ins2_p(nth(0, insts), 0, nm))
+                        else None
+                    )
+                    if pairp(tail(tail(tail(insts))))
+                    else None
+                )
+                if pairp(tail(tail(insts)))
+                else None
+            )
+            if pairp(tail(insts))
+            else None
+        )
+        if pairp(insts)
+        else None
+    )
+
 # Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility; returns
 # `(values deps trap-kind)` where `deps` is `t` (no user-call deps), a callee-label list, or `nil` if disqualified,
 # and `trap-kind` is `0` (trap-free), `1` (pure IPRA-noreturn fatal traps only), or `2` (framed-NHR fatal traps).
 # Rejects out-of-range/reserved opcodes, syscall/`rep`/indirect-call/FSGSBASE ops, cross-block `op 60` jump tables
 # (`icache` `imap` uses 0-based `insts` indexing and `xav-amir-jtbl-find-mov` aborts on `op 9` or any dst write),
-# and `tk=2` header-dependent traps in functions lacking a framed `0x5A5A5A__` header (`has-framed-hdr`).
+# and `tk=2` header-dependent traps in functions lacking a framed `0x5A5A5A__` header (`has-framed-hdr`), except
+# the canonical pre-prologue entry stack guard at `@3` (`has-entry-sg`, whose caller-visible `tk=2` is still
+# enforced via `entry-sg-set` and whose post-push reachability is still rejected path-sensitively by `nhr-call-err`).
 # local
-def xav_amir_nhr_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l2b: XaiStrSet, strict_noalloc: XaiStrSet, allow_r1213: int, has_framed_hdr: bool, jtbls, deps, tk: int):
+def xav_amir_nhr_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l2b: XaiStrSet, strict_noalloc: XaiStrSet, allow_r1213: int, has_framed_hdr: bool, has_entry_sg: bool, jtbls, deps, tk: int):
     if ((deps is None) or (insts is None)):
         return (deps, tk)
     elif (not pairp(head(insts))):
@@ -2076,7 +2112,7 @@ def xav_amir_nhr_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l2
     numberp(nth(1, ins)) and
     (al_num_eq(nth(1, ins), 208) or al_num_eq(nth(1, ins), 70016) or al_num_eq(nth(1, ins), 70024))) else ((
     lambda tgt:
-        ((deps, tk) if ((not al_num_eq(op, 9)) and (xav_lbl_key(tgt) in l2b)) else ((None, 0) if (not stringp(tgt)) else ((deps, (tk if (tk > 1) else 1)) if al_truthy(xav_amir_ipra_noreturn_p(tgt)) else (((deps, 2) if (al_truthy(has_framed_hdr) or al_num_eq(allow_r1213, 0)) else (None, 0)) if al_truthy(xav_amir_nhr_fatal_trap_p(tgt)) else ((
+        ((deps, tk) if ((not al_num_eq(op, 9)) and (xav_lbl_key(tgt) in l2b)) else ((None, 0) if (not stringp(tgt)) else ((deps, (tk if (tk > 1) else 1)) if al_truthy(xav_amir_ipra_noreturn_p(tgt)) else (((deps, 2) if (al_truthy(has_framed_hdr) or al_num_eq(allow_r1213, 0)) else ((deps, tk) if (al_truthy(has_entry_sg) and al_num_eq(idx, 3) and al_equal(tgt, "rt_sb_stack_err")) else (None, 0))) if al_truthy(xav_amir_nhr_fatal_trap_p(tgt)) else ((
             (deps, 2)
             if ((al_truthy(has_framed_hdr) or al_num_eq(allow_r1213, 0)) and
                 al_truthy(xav_amir_rt_nhr_safe_p(tgt, strict_noalloc)))
@@ -2087,14 +2123,15 @@ def xav_amir_nhr_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l2
     al_num_eq(op, 8) or
     al_num_eq(op, 5) or
     al_num_eq(op, 6)) else (deps, tk)))))))
-            return xav_amir_nhr_scan_insts(tail(insts), al_wrap((idx + 1)), next_bs, imap, l2b, strict_noalloc, allow_r1213, has_framed_hdr, jtbls, d1, tk1)
+            return xav_amir_nhr_scan_insts(tail(insts), al_wrap((idx + 1)), next_bs, imap, l2b, strict_noalloc, allow_r1213, has_framed_hdr, has_entry_sg, jtbls, d1, tk1)
 
-# Collect optimistic MIR no-heap-regs candidates (`cands`: fn -> trap-kind `0`/`1`/`2`), user-callee edges,
-# and `compact-set` (compact unframed candidates that borrow `r12`/`r13` without a framed `0x5A5A5A__` header).
+# Collect optimistic MIR no-heap-regs candidates (`cands`: fn -> body trap-kind `0`/`1`/`2`), user-callee edges,
+# `compact-set` (compact unframed candidates that borrow `r12`/`r13` without a framed `0x5A5A5A__` header), and
+# `entry-sg-set` (compact candidates with a canonical pre-prologue `rt_sb_stack_err` guard, caller-visible `tk=2`).
 # local
-def xav_amir_nhr_init(fents: list[Any], strict_noalloc: XaiStrSet, icache: dict[Any, Any], cands: XaiStrIntMap, edges: list[Any], compact_set: XaiStrSet) -> tuple[XaiStrIntMap, list[Any], XaiStrSet]:
+def xav_amir_nhr_init(fents: list[Any], strict_noalloc: XaiStrSet, icache: dict[Any, Any], cands: XaiStrIntMap, edges: list[Any], compact_set: XaiStrSet, entry_sg_set: XaiStrSet) -> tuple[XaiStrIntMap, list[Any], XaiStrSet, XaiStrSet]:
     if (fents is None):
-        return (cands, edges, compact_set)
+        return (cands, edges, compact_set, entry_sg_set)
     else:
         fe = head(fents)
         flen = (xav_list_len(fe) if pairp(fe) else -1)
@@ -2108,15 +2145,17 @@ def xav_amir_nhr_init(fents: list[Any], strict_noalloc: XaiStrSet, icache: dict[
             else None
         )
         if ((nm is None) or (not al_num_eq(ngc, 0))):
-            return xav_amir_nhr_init(tail(fents), strict_noalloc, icache, cands, edges, compact_set)
+            return xav_amir_nhr_init(tail(fents), strict_noalloc, icache, cands, edges, compact_set, entry_sg_set)
         else:
             has_framed_hdr = al_bool((xav_amir_nhr_pro_hdr(insts) > 0))
             allow_r1213 = xav_amir_nhr_allowed_mask(insts)
-            deps, tk = xav_amir_nhr_scan_insts(insts, 0, 0, imap, xav_amir_nhr_local_lbls(insts, {}), strict_noalloc, allow_r1213, has_framed_hdr, jtbls, True, 0)
-            return xav_amir_nhr_init(tail(fents), strict_noalloc, icache, (map_put(cands, nm, tk) if al_truthy(deps) else cands), (cons(cons(nm, deps), edges) if pairp(deps) else edges), (
-                map_put(compact_set, nm, True)
-                if (al_truthy(deps) and (not al_truthy(has_framed_hdr)) and (not al_num_eq(allow_r1213, 0)))
-                else compact_set
+            is_compact = (al_bool((not al_truthy(has_framed_hdr))) and al_bool((not al_num_eq(allow_r1213, 0))))
+            has_entry_sg = (xav_amir_nhr_entry_sguard_p(insts, nm) if al_truthy(is_compact) else None)
+            deps, tk = xav_amir_nhr_scan_insts(insts, 0, 0, imap, xav_amir_nhr_local_lbls(insts, {}), strict_noalloc, allow_r1213, has_framed_hdr, has_entry_sg, jtbls, True, 0)
+            return xav_amir_nhr_init(tail(fents), strict_noalloc, icache, (map_put(cands, nm, tk) if al_truthy(deps) else cands), (cons(cons(nm, deps), edges) if pairp(deps) else edges), (map_put(compact_set, nm, True) if (al_truthy(deps) and al_truthy(is_compact)) else compact_set), (
+                map_put(entry_sg_set, nm, True)
+                if (al_truthy(deps) and al_truthy(has_entry_sg))
+                else entry_sg_set
             ))
 
 # True when every callee label in `ds` remains in `cands`.
@@ -2153,43 +2192,44 @@ def xav_amir_nhr_fix(edges: list[Any], cands: XaiStrIntMap) -> tuple[XaiStrIntMa
     else:
         return (nth(0, pr), nth(1, pr))
 
-# Maximum transitive trap kind (`0` < `1` < `2`) across callee labels `ds` in `cands`.
+# Maximum caller-visible transitive trap kind (`0` < `1` < `2`) across callee labels `ds` in `cands`; callees
+# carrying a pre-prologue entry stack guard (`entry-sg-set`) expose caller-visible `tk=2`.
 # local
-def xav_amir_nhr_max_tk(ds: list[Any], cands: XaiStrIntMap, acc: int) -> int:
+def xav_amir_nhr_max_tk(ds: list[Any], cands: XaiStrIntMap, entry_sg_set: XaiStrSet, acc: int) -> int:
     if (ds is None):
         return acc
     else:
-        v = al_map_get_or(cands, head(ds), 2)
-        return xav_amir_nhr_max_tk(tail(ds), cands, (v if (v > acc) else acc))
+        v = (2 if (head(ds) in entry_sg_set) else al_map_get_or(cands, head(ds), 2))
+        return xav_amir_nhr_max_tk(tail(ds), cands, entry_sg_set, (v if (v > acc) else acc))
 
-# One LFP pass propagating transitive trap kinds (`0`=trap-free, `1`=IPRA-noreturn fatal, `2`=framed-NHR fatal).
+# One LFP pass propagating caller-visible transitive trap kinds (`0`=trap-free, `1`=IPRA-noreturn fatal, `2`=framed-NHR fatal).
 # local
-def xav_amir_nhr_tk_pass(edges: list[Any], cands: XaiStrIntMap, chg: bool) -> tuple[XaiStrIntMap, bool]:
+def xav_amir_nhr_tk_pass(edges: list[Any], cands: XaiStrIntMap, entry_sg_set: XaiStrSet, chg: bool) -> tuple[XaiStrIntMap, bool]:
     if (edges is None):
         return (cands, chg)
     else:
         e = head(edges)
         nm = head(e)
         ov = al_map_get_or(cands, nm, 2)
-        nv = xav_amir_nhr_max_tk(tail(e), cands, ov)
+        nv = xav_amir_nhr_max_tk(tail(e), cands, entry_sg_set, ov)
         if al_num_eq(nv, ov):
-            return xav_amir_nhr_tk_pass(tail(edges), cands, chg)
+            return xav_amir_nhr_tk_pass(tail(edges), cands, entry_sg_set, chg)
         else:
-            return xav_amir_nhr_tk_pass(tail(edges), map_put(cands, nm, nv), True)
+            return xav_amir_nhr_tk_pass(tail(edges), map_put(cands, nm, nv), entry_sg_set, True)
 
 # Iterate NHR trap-kind LFP to convergence, failing closed to empty map if step cap expires.
 # local
-def xav_amir_nhr_tk_fix(edges: list[Any], cands: XaiStrIntMap, steps: int) -> XaiStrIntMap:
+def xav_amir_nhr_tk_fix(edges: list[Any], cands: XaiStrIntMap, entry_sg_set: XaiStrSet, steps: int) -> XaiStrIntMap:
     if (steps <= 0):
         return {}
     else:
-        c2, chg = xav_amir_nhr_tk_pass(edges, cands, None)
+        c2, chg = xav_amir_nhr_tk_pass(edges, cands, entry_sg_set, None)
         if al_truthy(chg):
-            return xav_amir_nhr_tk_fix(edges, c2, al_wrap((steps - 1)))
+            return xav_amir_nhr_tk_fix(edges, c2, entry_sg_set, al_wrap((steps - 1)))
         else:
             return c2
 
-# Prune any compact `r12`/`r13`-borrowing candidate in `ks` whose converged transitive trap kind reached `2`
+# Prune any compact `r12`/`r13`-borrowing candidate in `ks` whose converged body trap kind reached `2`
 # (header-dependent traps / `rt-nhr-safe`), returning `(values pruned-cands changed-p)`.
 # local
 def xav_amir_nhr_drop_compact_tk2(ks: list[Any], cands: XaiStrIntMap, chg: bool) -> tuple[XaiStrIntMap, bool]:
@@ -2200,38 +2240,58 @@ def xav_amir_nhr_drop_compact_tk2(ks: list[Any], cands: XaiStrIntMap, chg: bool)
     else:
         return xav_amir_nhr_drop_compact_tk2(tail(ks), cands, chg)
 
-# Joint GFP+LFP fixpoint: prune unreachable/disqualified callees, propagate transitive trap kinds, then drop any
-# compact `r12`/`r13` candidate with `tk == 2` and re-prune cascading callers until convergence (fail closed on cap).
+# Promote every surviving entry-stack-guard function in `ks` to caller-visible `tk=2` in the final `mir-nhr` map
+# so `xav-amir-nhr-call-err` allows framed NHR callers while rejecting compact unframed `push r12/r13` callers.
 # local
-def xav_amir_nhr_joint_fix(edges: list[Any], cands: XaiStrIntMap, compact_set: XaiStrSet, steps: int) -> XaiStrIntMap:
+def xav_amir_nhr_mark_entry_sg_tk2(ks: list[Any], cands: XaiStrIntMap) -> XaiStrIntMap:
+    if (ks is None):
+        return cands
+    elif (head(ks) in cands):
+        return xav_amir_nhr_mark_entry_sg_tk2(tail(ks), map_put(cands, head(ks), 2))
+    else:
+        return xav_amir_nhr_mark_entry_sg_tk2(tail(ks), cands)
+
+# Joint GFP+LFP fixpoint: prune unreachable/disqualified callees, propagate transitive trap kinds, then drop any
+# compact `r12`/`r13` candidate with body `tk == 2` and re-prune cascading callers until convergence (fail closed on cap).
+# local
+def xav_amir_nhr_joint_fix(edges: list[Any], cands: XaiStrIntMap, compact_set: XaiStrSet, entry_sg_set: XaiStrSet, steps: int) -> XaiStrIntMap:
     if (steps <= 0):
         return {}
     else:
         c1, e1 = xav_amir_nhr_fix(edges, cands)
-        c2 = (c1 if (e1 is None) else xav_amir_nhr_tk_fix(e1, c1, al_wrap((2 + al_wrap((4 * al_len(c1)))))))
+        c2 = (
+            c1
+            if (e1 is None)
+            else xav_amir_nhr_tk_fix(e1, c1, entry_sg_set, al_wrap((2 + al_wrap((4 * al_len(c1))))))
+        )
         if al_num_eq(al_len(compact_set), 0):
             return c2
         else:
             c3, chg = xav_amir_nhr_drop_compact_tk2(map_keys(compact_set), c2, None)
             if al_truthy(chg):
-                return xav_amir_nhr_joint_fix(e1, c3, compact_set, al_wrap((steps - 1)))
+                return xav_amir_nhr_joint_fix(e1, c3, compact_set, entry_sg_set, al_wrap((steps - 1)))
             else:
                 return c3
 
 # Independently compute the map of MIR functions in `fents` proven free of allocation, unwinding traps, and unsaved
-# `r12`/`r13` use, mapping each qualifying function name to its transitive trap kind (`0`=trap-free,
-# `1`=IPRA-noreturn fatal traps only, `2`=framed-NHR fatal traps). Compact unframed `r12`/`r13` candidates whose
-# transitive trap kind reaches `2` (and their cascading callers) are pruned to a joint fixpoint.
+# `r12`/`r13` use, mapping each qualifying function name to its caller-visible transitive trap kind (`0`=trap-free,
+# `1`=IPRA-noreturn fatal traps only, `2`=framed-NHR fatal traps or pre-prologue entry stack guard). Compact unframed
+# `r12`/`r13` candidates whose body transitive trap kind reaches `2` (and their cascading callers) are pruned.
 def xav_amir_compute_nhr_set(fents: list[Any], strict_noalloc: XaiStrSet, icache: dict[Any, Any]) -> XaiStrIntMap:
-    c0, e0, cmp0 = xav_amir_nhr_init(fents, strict_noalloc, icache, {}, None, {})
-    if (e0 is None):
-        if al_num_eq(al_len(cmp0), 0):
-            return c0
-        else:
-            c1, _chg = xav_amir_nhr_drop_compact_tk2(map_keys(cmp0), c0, None)
-            return c1
+    c0, e0, cmp0, esg0 = xav_amir_nhr_init(fents, strict_noalloc, icache, {}, None, {}, {})
+    res = (
+        (
+            c0
+            if al_num_eq(al_len(cmp0), 0)
+            else (lambda c1, _chg: c1)(*(xav_amir_nhr_drop_compact_tk2(map_keys(cmp0), c0, None)))
+        )
+        if (e0 is None)
+        else xav_amir_nhr_joint_fix(e0, c0, cmp0, esg0, al_wrap((2 + al_len(c0))))
+    )
+    if al_num_eq(al_len(esg0), 0):
+        return res
     else:
-        return xav_amir_nhr_joint_fix(e0, c0, cmp0, al_wrap((2 + al_len(c0))))
+        return xav_amir_nhr_mark_entry_sg_tk2(map_keys(esg0), res)
 
 # True when no instruction in `insts` writes `gs:` (TC/catch/sandbox state) or calls any sandbox/unwind routine.
 # local

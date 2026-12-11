@@ -948,7 +948,7 @@ function xarErlBindParamsEx(ps, isMacro, env, stbl, accN, accT, accP, accU) {
 
 /** Render a list of Alien type expressions into Erlang `-type`/`-spec` syntax strings. */
 function xarErlRenderTypeList(tys, env, stbl, tpset, acc) {
-  if ((tys === null)) {
+  if ((!pairp(tys))) {
     return reverse(acc);
   } else {
     return xarErlRenderTypeList(tail(tys), env, stbl, tpset, cons(xarErlRenderType(head(tys), env, stbl, tpset), acc));
@@ -2190,10 +2190,10 @@ function xarErlCmpOp(hn) {
 
 /** Render sequence of expressions (progn / body). If in-seq is nil and >1 expr, wrap in begin..end. */
 function xarErlRenderSeqItems(exprs, env, stbl, lvl, acc) {
-  if ((exprs === null)) {
+  if ((!pairp(exprs))) {
     return [reverse(acc), xarErlEnvUsed(env)];
   } else {
-    const isLast = al_bool((tail(exprs) === null));
+    const isLast = al_bool((!pairp(tail(exprs))));
     const [s, u1] = xarErlExpr(head(exprs), env, stbl, isLast, lvl);
     return xarErlRenderSeqItems(tail(exprs), xarErlEnvWithUsed(env, u1), stbl, lvl, cons(s, acc));
   }
@@ -2202,9 +2202,9 @@ function xarErlRenderSeqItems(exprs, env, stbl, lvl, acc) {
 /** Render a sequence of expressions as comma-separated Erlang statements, wrapping multi-expression bodies in `begin ... end` when needed. */
 function xarErlRenderBody(exprs, env, stbl, inSeq, lvl) {
   const pad = xarIndent(lvl);
-  if ((exprs === null)) {
+  if ((!pairp(exprs))) {
     return ["nil", xarErlEnvUsed(env)];
-  } else if ((tail(exprs) === null)) {
+  } else if ((!pairp(tail(exprs)))) {
     return xarErlExpr(head(exprs), env, stbl, inSeq, lvl);
   } else {
     const [items, u1] = xarErlRenderSeqItems(exprs, env, stbl, (al_truthy(inSeq) ? lvl : al_wrap((lvl + 1n))), null);

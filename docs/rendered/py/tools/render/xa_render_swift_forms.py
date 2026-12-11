@@ -1041,7 +1041,7 @@ def xar_sw_render_one_stmt(cur, mode: str, lvl: int, env, stbl, acc) -> str:
 
 # Render a sequence of Alien body forms into Swift statements in return or void mode.
 def xar_sw_render_stmts(stmts, mode: str, lvl: int, env, stbl, acc) -> str:
-    if (stmts is None):
+    if (not pairp(stmts)):
         return bytes_concat(reverse(cons(xar_sw_emit_pass(mode, lvl), acc)))
     else:
         cur = head(stmts)
@@ -1218,7 +1218,7 @@ def xar_sw_render_defun_env(form, kind_tag: str, lvl: int, in_mod: bool, env0, s
 # Format Swift `struct` field declarations (`let field: Type`) indented at `lvl`.
 # local
 def xar_sw_struct_field_lines(fields, lvl: int, env, stbl, kw, tpset, acc) -> str:
-    if (fields is None):
+    if (not pairp(fields)):
         return bytes_concat(reverse(acc))
     else:
         fsym, has_ty, ty = xar_split_typed_item(head(fields))
@@ -1268,7 +1268,7 @@ def xar_sw_data_recursive_p(variants, tlow: str) -> bool:
 # Format the associated-value types of a Swift `enum` `case` declaration.
 # local
 def xar_sw_enum_case_types(fields, env, stbl, kw, tpset, acc) -> str:
-    if (fields is None):
+    if (not pairp(fields)):
         return string_join(reverse(acc), ", ")
     else:
         _fs, has_ty, ty = xar_split_typed_item(head(fields))

@@ -1318,7 +1318,7 @@ func xaAcrLibThreadRoutines() any {
 								[]any{alSym("=="), alSym("tab"), 0},
 								[]any{
 									alSym("progn"),
-									[]any{alSym("set!"), alSym("tab"), []any{alSym("call"), "rt_pal_mmap_anon_raw", 4096}},
+									[]any{alSym("set!"), alSym("tab"), []any{alSym("call"), "rt_pal_mmap_anon_raw", 8192}},
 									[]any{
 										alSym("if"),
 										[]any{alSym("or"), []any{alSym("<="), alSym("tab"), 0}, []any{alSym("u>"), alSym("tab"), -4096}},
@@ -1333,7 +1333,7 @@ func xaAcrLibThreadRoutines() any {
 							},
 							[]any{
 								alSym("if"),
-								[]any{alSym(">="), alSym("n"), 256},
+								[]any{alSym(">="), alSym("n"), 512},
 								[]any{
 									alSym("progn"),
 									[]any{alSym("call-void"), "rt_spin_unlock", alSym("lk")},
@@ -2264,17 +2264,17 @@ func xaAcrLibFreeReactorRoutines() any {
 				[]any{
 					alSym("if"),
 					[]any{alSym("!="), alSym("fst"), 0},
-					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("fst"), 4194304},
+					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("fst"), 67108864},
 				},
 				[]any{
 					alSym("if"),
 					[]any{alSym("!="), alSym("rbufs"), 0},
-					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("rbufs"), 12451840},
+					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("rbufs"), 50200576},
 				},
 				[]any{
 					alSym("if"),
 					[]any{alSym("!="), alSym("pins"), 0},
-					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("pins"), 4096},
+					[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("pins"), 16384},
 				},
 				[]any{
 					alSym("let"),
@@ -2313,10 +2313,27 @@ func xaAcrLibFreeReactorRoutines() any {
 					alSym("if"),
 					[]any{alSym("!="), alSym("tbl"), 0},
 					[]any{
-						alSym("progn"),
+						alSym("let*"),
+						[]any{
+							[]any{
+								alSym("hi0"),
+								alSym("i64"),
+								[]any{
+									alSym("load-acq"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_hi"}},
+									0,
+								},
+							},
+							[]any{
+								alSym("hi"),
+								alSym("i64"),
+								[]any{alSym("if"), []any{alSym("u>"), alSym("hi0"), 1048576}, 1048576, alSym("hi0")},
+							},
+						},
 						[]any{
 							alSym("while"),
-							[]any{alSym("<"), alSym("i"), 4096},
+							[]any{alSym("<"), alSym("i"), alSym("hi")},
 							[]any{
 								alSym("let*"),
 								[]any{
@@ -2331,7 +2348,7 @@ func xaAcrLibFreeReactorRoutines() any {
 										[]any{
 											alSym("and"),
 											[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("slot")}, 8},
-											131071,
+											2097151,
 										},
 									},
 								},
@@ -2344,7 +2361,7 @@ func xaAcrLibFreeReactorRoutines() any {
 							},
 							[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
 						},
-						[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("tbl"), 262144},
+						[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("tbl"), 67108864},
 					},
 				},
 				[]any{alSym("call-void"), "rt_acr_upb_stg_drain"},
@@ -2401,6 +2418,13 @@ func xaAcrLibFreeReactorRoutines() any {
 					alSym("store-rel"),
 					alSym("i64"),
 					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_tbl"}},
+					0,
+					0,
+				},
+				[]any{
+					alSym("store-rel"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_tcp_fd_hi"}},
 					0,
 					0,
 				},
@@ -2821,7 +2845,7 @@ func xaAcrLibFreeSchedRoutines() any {
 					[]any{
 						alSym("if"),
 						[]any{alSym("!="), alSym("tab"), 0},
-						[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("tab"), 4096},
+						[]any{alSym("call-void"), "rt_pal_munmap_raw", alSym("tab"), 8192},
 					},
 				},
 				[]any{alSym("call-void"), "rt_acr_msg_pool_drain"},
@@ -2860,6 +2884,12 @@ func xaAcrLibGateRoutines() any {
 				"rt_acr_lib_zero_words",
 				[]any{alSym("sym-addr"), "acr_dimg_hints"},
 				64,
+			},
+			[]any{
+				alSym("call-void"),
+				"rt_acr_lib_zero_words",
+				[]any{alSym("sym-addr"), "acr_sleep_bits"},
+				32,
 			},
 			[]any{
 				alSym("store-rel"),

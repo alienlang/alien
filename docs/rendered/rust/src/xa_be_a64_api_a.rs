@@ -2068,8 +2068,9 @@ pub fn xa_air_ipa_mark_sv_nomv(funcs: Val) -> Val {
     if (nth(2, sd)).is_none() {
         funcs
     } else {
-        let ok_m = xa_air_ipa_svnm_fixpoint(nth(2, sd), nth(0, sd), nth(1, sd), nth(1, sc), nth(2, sc), true);
         let a64_m = xa_air_ipa_svnm_fixpoint(nth(2, sd), nth(0, sd), nth(1, sd), nth(1, sc), nth(2, sc), None);
+        let ok0 = xa_air_ipa_svnm_fixpoint(nth(2, sd), nth(0, sd), nth(1, sd), nth(1, sc), nth(2, sc), true);
+        let ok_m = xa_air_ipa_svnm_x64_clean(funcs, a64_m, ok0);
         if ((ok_m.len() == 0) && (a64_m.len() == 0)) {
             funcs
         } else {

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 60 fns, 8 structs | 9 effectful]
+% [Alien pure view (erlang) | 77 fns, 10 structs | 9 effectful]
 -module(acr_quic_tx).
--export([tx_gso_send/5, gro_drain/3, ku_empty/0, ku_init/3, ku_can_initiate/2, ku_clear_prev/1, ku_derive_key_iv/2, ku_rotate_tx/3, ku_inc_tx_pkts/1, ku_precompute_next_rx/2, ku_unprotect_1rtt_cached/12, ku_unprotect_1rtt/9, hs_step_msg/13, stream_part_check/8, mig_build_probe/10, ack_fold/5, stream_gc_ready/3, pull_rx_chunks/4, stream_append_tx/3, stream_reset_tx/1, fill_one_stream/4, split_send_chunks/2, pto_deadline_val/4, chunk_dgrams/1, recv_dgram_batch/2, stop_reader_generic/2, close_after_reader_generic/2, kill_all_generic/1, close_all_generic/3, app_frame_room/2, ku_next_deadline/13, close_space_idx/4, mig_finish_probe/10, protect_space_pkt/12, bind_any_udp/1, initial_secrets_raw/1, conn_idle_expired/7]).
+-export([tx_gso_send/5, gro_drain/3, ku_empty/0, ku_init/3, ku_can_initiate/2, ku_clear_prev/1, ku_derive_key_iv/2, ku_rotate_tx/3, ku_inc_tx_pkts/1, ku_precompute_next_rx/2, ku_unprotect_1rtt_cached/12, ku_unprotect_1rtt/9, sku_empty/0, sku_live_p/1, sku_init/3, sku_can_initiate/2, sku_clear_prev_bang/1, sku_rotate_tx_bang/2, sku_inc_tx_pkts/1, sku_unprotect_1rtt/5, sku_commit_rx_bang/4, sku_protect_1rtt/6, sku_mig_finish_probe/6, sku_wipe_bang/1, hs_step_msg/13, stream_part_check/8, mig_build_probe/10, ack_fold/5, stream_gc_ready/3, pull_rx_chunks/4, stream_append_tx/3, stream_reset_tx/1, fill_one_stream/4, split_send_chunks/2, pto_deadline_val/4, chunk_dgrams/1, recv_dgram_batch/2, stop_reader_generic/2, close_after_reader_generic/2, kill_all_generic/1, close_all_generic/3, app_frame_room/2, ku_next_deadline/13, close_space_idx/4, mig_finish_probe/10, protect_space_pkt/12, bind_any_udp/1, initial_secrets_raw/1, conn_idle_expired/7]).
 
 %% Per-connection UDP GSO/GRO runtime state and transmit telemetry.
 -record(qgso, {ok, gro, bursts, pkts}).
@@ -10,6 +10,12 @@
 
 %% Outcome of 1-RTT short-header unprotect: status 0 auth failure, 1 current/prev phase ok, 2 key update committed.
 -record(kuopenres, {status, pn, payload, b0, ku, rx_key, rx_iv, rotate_tx}).
+
+%% Live 1-RTT connection key state backed by non-moving wipeable SecretSlots (zero GC traffic secrets/keys).
+-record(qslotku, {cipher, tx_sec_sl, rx_sec_sl, tx_phase, rx_phase, updates, first_tx_pn, first_rx_pn, tx_key_sl, tx_iv, tx_hp_sl, tx_hp, rx_key_sl, rx_iv, rx_hp_sl, rx_hp, prev_rx_key_sl, prev_rx_iv, next_rx_sec_sl, next_rx_key_sl, next_rx_iv, tx_pkts, rx_fails, integ_limit, conf_limit}).
+
+%% Outcome of 1-RTT SecretSlot unprotect: status 0 auth fail, 1 cur/prev ok, 2 candidate KU authenticated.
+-record(skuopenres, {status, pn, payload, b0, ku, rotate_tx}).
 
 %% Outcome of processing one TLS 1.3 handshake message inside QUIC CRYPTO frames.
 -record(hsstepres, {err, reason, hs, flow, c0, c1, hs_tx, hs_rx, ap_tx, ap_rx, est, discard}).
@@ -381,6 +387,480 @@ ku_unprotect_1rtt_cached(Ku, Cipher, Pkt, Pnoff, End, CurKey, CurIv, Hp, Largest
 % -spec ku_unprotect_1rtt(qkeyup(), integer(), string(), integer(), integer(), string(), string(), string(), integer()) -> kuopenres().
 ku_unprotect_1rtt(Ku, Cipher, Pkt, Pnoff, End, CurKey, CurIv, Hp, Largest) ->
     ku_unprotect_1rtt_cached(Ku, Cipher, Pkt, Pnoff, End, CurKey, CurIv, Hp, Largest, "", "", "").
+
+make_qslotku(Cipher, TxSecSl, RxSecSl, TxPhase, RxPhase, Updates, FirstTxPn, FirstRxPn, TxKeySl, TxIv, TxHpSl, TxHp, RxKeySl, RxIv, RxHpSl, RxHp, PrevRxKeySl, PrevRxIv, NextRxSecSl, NextRxKeySl, NextRxIv, TxPkts, RxFails, IntegLimit, ConfLimit) -> #qslotku{cipher = Cipher, tx_sec_sl = TxSecSl, rx_sec_sl = RxSecSl, tx_phase = TxPhase, rx_phase = RxPhase, updates = Updates, first_tx_pn = FirstTxPn, first_rx_pn = FirstRxPn, tx_key_sl = TxKeySl, tx_iv = TxIv, tx_hp_sl = TxHpSl, tx_hp = TxHp, rx_key_sl = RxKeySl, rx_iv = RxIv, rx_hp_sl = RxHpSl, rx_hp = RxHp, prev_rx_key_sl = PrevRxKeySl, prev_rx_iv = PrevRxIv, next_rx_sec_sl = NextRxSecSl, next_rx_key_sl = NextRxKeySl, next_rx_iv = NextRxIv, tx_pkts = TxPkts, rx_fails = RxFails, integ_limit = IntegLimit, conf_limit = ConfLimit}.
+qslotku_p(X) -> is_record(X, qslotku).
+qslotku_cipher(#qslotku{cipher = Val}) -> Val.
+qslotku_with_cipher(Rec, Val) -> Rec#qslotku{cipher = Val}.
+qslotku_tx_sec_sl(#qslotku{tx_sec_sl = Val}) -> Val.
+qslotku_with_tx_sec_sl(Rec, Val) -> Rec#qslotku{tx_sec_sl = Val}.
+qslotku_rx_sec_sl(#qslotku{rx_sec_sl = Val}) -> Val.
+qslotku_with_rx_sec_sl(Rec, Val) -> Rec#qslotku{rx_sec_sl = Val}.
+qslotku_tx_phase(#qslotku{tx_phase = Val}) -> Val.
+qslotku_with_tx_phase(Rec, Val) -> Rec#qslotku{tx_phase = Val}.
+qslotku_rx_phase(#qslotku{rx_phase = Val}) -> Val.
+qslotku_with_rx_phase(Rec, Val) -> Rec#qslotku{rx_phase = Val}.
+qslotku_updates(#qslotku{updates = Val}) -> Val.
+qslotku_with_updates(Rec, Val) -> Rec#qslotku{updates = Val}.
+qslotku_first_tx_pn(#qslotku{first_tx_pn = Val}) -> Val.
+qslotku_with_first_tx_pn(Rec, Val) -> Rec#qslotku{first_tx_pn = Val}.
+qslotku_first_rx_pn(#qslotku{first_rx_pn = Val}) -> Val.
+qslotku_with_first_rx_pn(Rec, Val) -> Rec#qslotku{first_rx_pn = Val}.
+qslotku_tx_key_sl(#qslotku{tx_key_sl = Val}) -> Val.
+qslotku_with_tx_key_sl(Rec, Val) -> Rec#qslotku{tx_key_sl = Val}.
+qslotku_tx_iv(#qslotku{tx_iv = Val}) -> Val.
+qslotku_with_tx_iv(Rec, Val) -> Rec#qslotku{tx_iv = Val}.
+qslotku_tx_hp_sl(#qslotku{tx_hp_sl = Val}) -> Val.
+qslotku_with_tx_hp_sl(Rec, Val) -> Rec#qslotku{tx_hp_sl = Val}.
+qslotku_tx_hp(#qslotku{tx_hp = Val}) -> Val.
+qslotku_with_tx_hp(Rec, Val) -> Rec#qslotku{tx_hp = Val}.
+qslotku_rx_key_sl(#qslotku{rx_key_sl = Val}) -> Val.
+qslotku_with_rx_key_sl(Rec, Val) -> Rec#qslotku{rx_key_sl = Val}.
+qslotku_rx_iv(#qslotku{rx_iv = Val}) -> Val.
+qslotku_with_rx_iv(Rec, Val) -> Rec#qslotku{rx_iv = Val}.
+qslotku_rx_hp_sl(#qslotku{rx_hp_sl = Val}) -> Val.
+qslotku_with_rx_hp_sl(Rec, Val) -> Rec#qslotku{rx_hp_sl = Val}.
+qslotku_rx_hp(#qslotku{rx_hp = Val}) -> Val.
+qslotku_with_rx_hp(Rec, Val) -> Rec#qslotku{rx_hp = Val}.
+qslotku_prev_rx_key_sl(#qslotku{prev_rx_key_sl = Val}) -> Val.
+qslotku_with_prev_rx_key_sl(Rec, Val) -> Rec#qslotku{prev_rx_key_sl = Val}.
+qslotku_prev_rx_iv(#qslotku{prev_rx_iv = Val}) -> Val.
+qslotku_with_prev_rx_iv(Rec, Val) -> Rec#qslotku{prev_rx_iv = Val}.
+qslotku_next_rx_sec_sl(#qslotku{next_rx_sec_sl = Val}) -> Val.
+qslotku_with_next_rx_sec_sl(Rec, Val) -> Rec#qslotku{next_rx_sec_sl = Val}.
+qslotku_next_rx_key_sl(#qslotku{next_rx_key_sl = Val}) -> Val.
+qslotku_with_next_rx_key_sl(Rec, Val) -> Rec#qslotku{next_rx_key_sl = Val}.
+qslotku_next_rx_iv(#qslotku{next_rx_iv = Val}) -> Val.
+qslotku_with_next_rx_iv(Rec, Val) -> Rec#qslotku{next_rx_iv = Val}.
+qslotku_tx_pkts(#qslotku{tx_pkts = Val}) -> Val.
+qslotku_with_tx_pkts(Rec, Val) -> Rec#qslotku{tx_pkts = Val}.
+qslotku_rx_fails(#qslotku{rx_fails = Val}) -> Val.
+qslotku_with_rx_fails(Rec, Val) -> Rec#qslotku{rx_fails = Val}.
+qslotku_integ_limit(#qslotku{integ_limit = Val}) -> Val.
+qslotku_with_integ_limit(Rec, Val) -> Rec#qslotku{integ_limit = Val}.
+qslotku_conf_limit(#qslotku{conf_limit = Val}) -> Val.
+qslotku_with_conf_limit(Rec, Val) -> Rec#qslotku{conf_limit = Val}.
+
+make_skuopenres(Status, Pn, Payload, B0, Ku, RotateTx) -> #skuopenres{status = Status, pn = Pn, payload = Payload, b0 = B0, ku = Ku, rotate_tx = RotateTx}.
+skuopenres_p(X) -> is_record(X, skuopenres).
+skuopenres_status(#skuopenres{status = Val}) -> Val.
+skuopenres_with_status(Rec, Val) -> Rec#skuopenres{status = Val}.
+skuopenres_pn(#skuopenres{pn = Val}) -> Val.
+skuopenres_with_pn(Rec, Val) -> Rec#skuopenres{pn = Val}.
+skuopenres_payload(#skuopenres{payload = Val}) -> Val.
+skuopenres_with_payload(Rec, Val) -> Rec#skuopenres{payload = Val}.
+skuopenres_b0(#skuopenres{b0 = Val}) -> Val.
+skuopenres_with_b0(Rec, Val) -> Rec#skuopenres{b0 = Val}.
+skuopenres_ku(#skuopenres{ku = Val}) -> Val.
+skuopenres_with_ku(Rec, Val) -> Rec#skuopenres{ku = Val}.
+skuopenres_rotate_tx(#skuopenres{rotate_tx = Val}) -> Val.
+skuopenres_with_rotate_tx(Rec, Val) -> Rec#skuopenres{rotate_tx = Val}.
+
+%% RFC 8446 / 9001 HkdfLabel wire encoding for secret-slot-hkdf-expand / -iv12.
+% local
+% -spec sku_hkdf_info(integer(), string()) -> string().
+sku_hkdf_info(OutLen, Label) ->
+    Full = ("tls13 " ++ Label),
+    (bytes_byte(((OutLen bsr 8) band 255)) ++ bytes_byte((OutLen band 255)) ++ bytes_byte(al_len(Full)) ++ Full ++ bytes_byte(0)).
+
+%% Hash algorithm ID (1=SHA-256, 2=SHA-384) and secret length (32/48) for cipher.
+% local
+% -spec sku_halg(integer()) -> integer().
+sku_halg(Cipher) ->
+    case (Cipher =:= acr_quic_crypto:cipher_aes_256_gcm()) of
+        true -> 2;
+        false -> 1
+    end.
+
+%% Secret length in bytes (48 for AES-256-GCM-SHA384, 32 otherwise).
+% local
+% -spec sku_seclen(integer()) -> integer().
+sku_seclen(Cipher) ->
+    case (Cipher =:= acr_quic_crypto:cipher_aes_256_gcm()) of
+        true -> 48;
+        false -> 32
+    end.
+
+%% Wipe a SecretSlot handle if positive and live.
+% local
+% -spec wipe_if(integer()) -> boolean().
+wipe_if(H) ->
+    case ((H > 0) andalso al_truthy(secret_slot_live_p(H))) of
+        true -> secret_slot_wipe_bang(H);
+        false -> nil
+    end.
+
+%% Empty SecretSlot 1-RTT key state prior to handshake completion.
+% -spec sku_empty() -> qslotku().
+sku_empty() ->
+    make_qslotku(
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        -1,
+        0,
+        0,
+        "",
+        0,
+        "",
+        0,
+        "",
+        0,
+        "",
+        0,
+        "",
+        0,
+        0,
+        "",
+        0,
+        0,
+        4503599627370496,
+        8388608
+    ).
+
+%% True iff live 1-RTT TX and RX AEAD SecretSlots are installed.
+% -spec sku_live_p(qslotku()) -> boolean().
+sku_live_p(Sk) ->
+    case (qslotku_tx_key_sl(Sk) > 0) of
+        true ->
+            case al_truthy(secret_slot_live_p(qslotku_tx_key_sl(Sk))) of
+                true ->
+                    case (qslotku_rx_key_sl(Sk) > 0) of
+                        true ->
+                            secret_slot_live_p(qslotku_rx_key_sl(Sk));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Initialize QSlotKu from initial 1-RTT application traffic secrets, moving all keys/secrets into SecretSlots
+%% and precomputing the next RX key phase directly SecretSlot -> SecretSlot.
+% -spec sku_init(integer(), string(), string()) -> qslotku().
+sku_init(Cipher, TxSec, RxSec) ->
+    Halg = case (al_len(RxSec) =:= 48) of
+        true -> 2;
+        false -> 1
+    end,
+    Hl = al_len(RxSec),
+    Kl = acr_quic_crypto:quic_key_len(Cipher),
+    TSs = secret_slot_from_bytes(TxSec),
+    RSs = secret_slot_from_bytes(RxSec),
+    TKs = secret_slot_hkdf_expand(Halg, TSs, sku_hkdf_info(Kl, "quic key"), Kl),
+    TIv = secret_slot_hkdf_iv12(Halg, TSs, sku_hkdf_info(12, "quic iv")),
+    RKs = secret_slot_hkdf_expand(Halg, RSs, sku_hkdf_info(Kl, "quic key"), Kl),
+    RIv = secret_slot_hkdf_iv12(Halg, RSs, sku_hkdf_info(12, "quic iv")),
+    Aes128 = (Cipher =:= acr_quic_crypto:cipher_aes_128_gcm()),
+    THps = case al_truthy(Aes128) of
+        true -> secret_slot_hkdf_expand(Halg, TSs, sku_hkdf_info(16, "quic hp"), 16);
+        false -> 0
+    end,
+    THp = case al_truthy(Aes128) of
+        true -> "";
+        false -> acr_quic_crypto:quic_hkdf_label(TxSec, "quic hp", Kl)
+    end,
+    RHps = case al_truthy(Aes128) of
+        true -> secret_slot_hkdf_expand(Halg, RSs, sku_hkdf_info(16, "quic hp"), 16);
+        false -> 0
+    end,
+    RHp = case al_truthy(Aes128) of
+        true -> "";
+        false -> acr_quic_crypto:quic_hkdf_label(RxSec, "quic hp", Kl)
+    end,
+    NrSs = secret_slot_hkdf_expand(Halg, RSs, sku_hkdf_info(Hl, "quic ku"), Hl),
+    NrKs = secret_slot_hkdf_expand(Halg, NrSs, sku_hkdf_info(Kl, "quic key"), Kl),
+    NrIv = secret_slot_hkdf_iv12(Halg, NrSs, sku_hkdf_info(12, "quic iv")),
+    make_qslotku(
+        Cipher,
+        TSs,
+        RSs,
+        0,
+        0,
+        0,
+        0,
+        0,
+        TKs,
+        TIv,
+        THps,
+        THp,
+        RKs,
+        RIv,
+        RHps,
+        RHp,
+        0,
+        "",
+        NrSs,
+        NrKs,
+        NrIv,
+        0,
+        0,
+        acr_quic_crypto:quic_aead_integ_limit(Cipher),
+        acr_quic_crypto:quic_aead_conf_limit(Cipher)
+    ).
+
+%% True when local 1-RTT Key Update initiation is permitted per RFC 9001 Section 6.2.
+% -spec sku_can_initiate(qslotku(), integer()) -> boolean().
+sku_can_initiate(Sk, LargestAcked) ->
+    case al_truthy(sku_live_p(Sk)) of
+        true ->
+            case (qslotku_tx_sec_sl(Sk) > 0) of
+                true ->
+                    case al_truthy(secret_slot_live_p(qslotku_tx_sec_sl(Sk))) of
+                        true ->
+                            ((qslotku_tx_phase(Sk) =:= qslotku_rx_phase(Sk)) andalso
+                                (qslotku_first_tx_pn(Sk) >= 0) andalso
+                                (LargestAcked >= qslotku_first_tx_pn(Sk)));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Deterministically wipe and clear previous-phase 1-RTT RX SecretSlot once 3-PTO window expires.
+% -spec sku_clear_prev_bang(qslotku()) -> qslotku().
+sku_clear_prev_bang(Sk) ->
+    Psl = qslotku_prev_rx_key_sl(Sk),
+    case (Psl =< 0) of
+        true -> Sk;
+        false ->
+            _W = wipe_if(Psl),
+            qslotku_with_prev_rx_iv(qslotku_with_prev_rx_key_sl(Sk, 0), "")
+    end.
+
+%% Advance local 1-RTT TX SecretSlots to the next key phase directly SecretSlot -> SecretSlot, wiping old TX slots.
+% -spec sku_rotate_tx_bang(qslotku(), integer()) -> qslotku().
+sku_rotate_tx_bang(Sk, NextPn) ->
+    Cipher = qslotku_cipher(Sk),
+    OldSs = qslotku_tx_sec_sl(Sk),
+    OldKs = qslotku_tx_key_sl(Sk),
+    Hl = sku_seclen(Cipher),
+    Halg = sku_halg(Cipher),
+    Kl = acr_quic_crypto:quic_key_len(Cipher),
+    Nss = secret_slot_hkdf_expand(Halg, OldSs, sku_hkdf_info(Hl, "quic ku"), Hl),
+    Nks = secret_slot_hkdf_expand(Halg, Nss, sku_hkdf_info(Kl, "quic key"), Kl),
+    Niv = secret_slot_hkdf_iv12(Halg, Nss, sku_hkdf_info(12, "quic iv")),
+    _W1 = wipe_if(OldKs),
+    _W2 = wipe_if(OldSs),
+    make_qslotku(
+        Cipher,
+        Nss,
+        qslotku_rx_sec_sl(Sk),
+        (qslotku_tx_phase(Sk) bxor 1),
+        qslotku_rx_phase(Sk),
+        qslotku_updates(Sk),
+        NextPn,
+        qslotku_first_rx_pn(Sk),
+        Nks,
+        Niv,
+        qslotku_tx_hp_sl(Sk),
+        qslotku_tx_hp(Sk),
+        qslotku_rx_key_sl(Sk),
+        qslotku_rx_iv(Sk),
+        qslotku_rx_hp_sl(Sk),
+        qslotku_rx_hp(Sk),
+        qslotku_prev_rx_key_sl(Sk),
+        qslotku_prev_rx_iv(Sk),
+        qslotku_next_rx_sec_sl(Sk),
+        qslotku_next_rx_key_sl(Sk),
+        qslotku_next_rx_iv(Sk),
+        0,
+        qslotku_rx_fails(Sk),
+        qslotku_integ_limit(Sk),
+        qslotku_conf_limit(Sk)
+    ).
+
+%% Increment the count of packets encrypted under the current 1-RTT TX SecretSlot.
+% -spec sku_inc_tx_pkts(qslotku()) -> qslotku().
+sku_inc_tx_pkts(Sk) ->
+    qslotku_with_tx_pkts(Sk, al_wrap((qslotku_tx_pkts(Sk) + 1))).
+
+%% Record one 1-RTT AEAD authentication failure without mutating any SecretSlot.
+% local
+% -spec sku_fail(qslotku()) -> skuopenres().
+sku_fail(Sk) ->
+    make_skuopenres(0, -1, "", 0, qslotku_with_rx_fails(Sk, al_wrap((qslotku_rx_fails(Sk) + 1))), nil).
+
+%% Unprotect a 1-RTT packet using SecretSlot current/prev/next keys WITHOUT committing a candidate Key Update
+%% until caller passes state/reserved-bit/dup-PN checks (zero SecretSlot mutation on rejected candidate).
+% -spec sku_unprotect_1rtt(qslotku(), string(), integer(), integer(), integer()) -> skuopenres().
+sku_unprotect_1rtt(Sk, Pkt, Pnoff, End, Largest) ->
+    case (not al_truthy(sku_live_p(Sk))) of
+        true -> sku_fail(Sk);
+        false ->
+            Cipher = qslotku_cipher(Sk),
+            U = acr_quic_crypto:unmask_short_slot_cipher(
+                Cipher,
+                Pkt,
+                Pnoff,
+                End,
+                qslotku_rx_hp_sl(Sk),
+                qslotku_rx_hp(Sk),
+                Largest
+            ),
+            case (U =:= nil orelse U =:= []) of
+                true -> sku_fail(Sk);
+                false ->
+                    Pn = acr_quic_crypto:unmaskedshort_pn(U),
+                    B0 = acr_quic_crypto:unmaskedshort_b0(U),
+                    Kp = ((B0 bsr 2) band 1),
+                    Rxp = qslotku_rx_phase(Sk),
+                    case (Kp =:= Rxp) of
+                        true -> Pt = acr_quic_crypto:open_short_slot_unmasked(
+                            Cipher,
+                            Pkt,
+                            U,
+                            End,
+                            qslotku_rx_key_sl(Sk),
+                            qslotku_rx_iv(Sk)
+                        ),
+                        case (Pt =:= nil orelse Pt =:= []) of
+                            true -> sku_fail(Sk);
+                            false ->
+                                Sk2 = case (Pn < qslotku_first_rx_pn(Sk)) of
+                                    true -> qslotku_with_first_rx_pn(Sk, Pn);
+                                    false -> Sk
+                                end,
+                                make_skuopenres(1, Pn, Pt, B0, Sk2, nil)
+                        end;
+                        false -> case (Pn < qslotku_first_rx_pn(Sk)) of
+                            true -> case (qslotku_prev_rx_key_sl(Sk) > 0) of
+                                true ->
+                                    Pt_1 = acr_quic_crypto:open_short_slot_unmasked(
+                                        Cipher,
+                                        Pkt,
+                                        U,
+                                        End,
+                                        qslotku_prev_rx_key_sl(Sk),
+                                        qslotku_prev_rx_iv(Sk)
+                                    ),
+                                    case (Pt_1 =:= nil orelse Pt_1 =:= []) of
+                                        true -> sku_fail(Sk);
+                                        false -> make_skuopenres(1, Pn, Pt_1, B0, Sk, nil)
+                                    end;
+                                false -> sku_fail(Sk)
+                            end;
+                            false -> case ((qslotku_next_rx_key_sl(Sk) =< 0) orelse
+                                (not al_truthy(secret_slot_live_p(qslotku_next_rx_key_sl(Sk))))) of
+                                true -> sku_fail(Sk);
+                                false -> Pt_2 = acr_quic_crypto:open_short_slot_unmasked(
+                                    Cipher,
+                                    Pkt,
+                                    U,
+                                    End,
+                                    qslotku_next_rx_key_sl(Sk),
+                                    qslotku_next_rx_iv(Sk)
+                                ),
+                                case (Pt_2 =:= nil orelse Pt_2 =:= []) of
+                                    true -> sku_fail(Sk);
+                                    false -> make_skuopenres(2, Pn, Pt_2, B0, Sk, (not (qslotku_tx_phase(Sk) =:= Kp)))
+                                end
+                            end
+                        end
+                    end
+            end
+    end.
+
+%% Commit an authenticated candidate 1-RTT Key Update: wipes old rx-sec & old prev-rx-key SecretSlots,
+%% moves current rx-key into prev-rx-key, promotes next-rx -> current, precomputes fresh next-rx directly
+%% SecretSlot -> SecretSlot, and rotates TX if rotate-tx is true.
+% -spec sku_commit_rx_bang(qslotku(), integer(), boolean(), integer()) -> qslotku().
+sku_commit_rx_bang(Sk, Pn, RotTx, NextTxPn) ->
+    Cipher = qslotku_cipher(Sk),
+    Hl = sku_seclen(Cipher),
+    Halg = sku_halg(Cipher),
+    Kl = acr_quic_crypto:quic_key_len(Cipher),
+    NewRxSs = qslotku_next_rx_sec_sl(Sk),
+    NewRxKs = qslotku_next_rx_key_sl(Sk),
+    NewRxIv = qslotku_next_rx_iv(Sk),
+    _W1 = wipe_if(qslotku_rx_sec_sl(Sk)),
+    _W2 = wipe_if(qslotku_prev_rx_key_sl(Sk)),
+    NnSs = secret_slot_hkdf_expand(Halg, NewRxSs, sku_hkdf_info(Hl, "quic ku"), Hl),
+    NnKs = secret_slot_hkdf_expand(Halg, NnSs, sku_hkdf_info(Kl, "quic key"), Kl),
+    NnIv = secret_slot_hkdf_iv12(Halg, NnSs, sku_hkdf_info(12, "quic iv")),
+    Sk1 = make_qslotku(
+        Cipher,
+        qslotku_tx_sec_sl(Sk),
+        NewRxSs,
+        qslotku_tx_phase(Sk),
+        (qslotku_rx_phase(Sk) bxor 1),
+        al_wrap((qslotku_updates(Sk) + 1)),
+        qslotku_first_tx_pn(Sk),
+        Pn,
+        qslotku_tx_key_sl(Sk),
+        qslotku_tx_iv(Sk),
+        qslotku_tx_hp_sl(Sk),
+        qslotku_tx_hp(Sk),
+        NewRxKs,
+        NewRxIv,
+        qslotku_rx_hp_sl(Sk),
+        qslotku_rx_hp(Sk),
+        qslotku_rx_key_sl(Sk),
+        qslotku_rx_iv(Sk),
+        NnSs,
+        NnKs,
+        NnIv,
+        qslotku_tx_pkts(Sk),
+        qslotku_rx_fails(Sk),
+        qslotku_integ_limit(Sk),
+        qslotku_conf_limit(Sk)
+    ),
+    case al_truthy(RotTx) of
+        true -> sku_rotate_tx_bang(Sk1, NextTxPn);
+        false -> Sk1
+    end.
+
+%% Protect a 1-RTT short header packet directly from QSlotKu TX SecretSlots (optional 1200 B path padding).
+% -spec sku_protect_1rtt(qslotku(), string(), integer(), integer(), string(), boolean()) -> string().
+sku_protect_1rtt(Sk, Dcid, Pn, La, Raw, PadPath) ->
+    case (not al_truthy(sku_live_p(Sk))) of
+        true -> "";
+        false ->
+            Payload = case al_truthy(PadPath) of
+                true -> acr_quic_wire:pad_short_1200(Raw, al_len(Dcid), Pn, La);
+                false -> Raw
+            end,
+            acr_quic_crypto:protect_short_slot_cipher(
+                qslotku_cipher(Sk),
+                qslotku_tx_phase(Sk),
+                Dcid,
+                Pn,
+                La,
+                Payload,
+                qslotku_tx_key_sl(Sk),
+                qslotku_tx_iv(Sk),
+                qslotku_tx_hp_sl(Sk),
+                qslotku_tx_hp(Sk)
+            )
+    end.
+
+%% Build a padded migration probe packet directly from QSlotKu TX SecretSlots if anti-amplification permits.
+% -spec sku_mig_finish_probe(acr_quic_cc:qpath(), qslotku(), string(), integer(), integer(), string()) -> {acr_quic_cc:qpath(), boolean()}.
+sku_mig_finish_probe(P1, Sk, Dcid, Pn, La, Raw) ->
+    Ppkt = sku_protect_1rtt(Sk, Dcid, Pn, La, Raw, acr_quic_cc:path_amp_ok(P1, 1200)),
+    Ok = case (al_len(Ppkt) > 0) of true -> acr_quic_cc:path_amp_ok(P1, al_len(Ppkt)); false -> nil end,
+    al_cons(case al_truthy(Ok) of
+    true -> acr_quic_cc:qpath_with_probe(acr_quic_cc:path_add_tx(P1, al_len(Ppkt)), Ppkt);
+    false -> P1
+end, Ok).
+
+%% Deterministically wipe (store-rel + fence) every live SecretSlot owned by QSlotKu.
+% -spec sku_wipe_bang(qslotku()) -> qslotku().
+sku_wipe_bang(Sk) ->
+    _1 = wipe_if(qslotku_tx_sec_sl(Sk)),
+    _2 = wipe_if(qslotku_rx_sec_sl(Sk)),
+    _3 = wipe_if(qslotku_tx_key_sl(Sk)),
+    _4 = wipe_if(qslotku_rx_key_sl(Sk)),
+    _5 = wipe_if(qslotku_prev_rx_key_sl(Sk)),
+    _6 = wipe_if(qslotku_next_rx_sec_sl(Sk)),
+    _7 = wipe_if(qslotku_next_rx_key_sl(Sk)),
+    _8 = wipe_if(qslotku_tx_hp_sl(Sk)),
+    _9 = wipe_if(qslotku_rx_hp_sl(Sk)),
+    sku_empty().
 
 make_hsstepres(Err, Reason, Hs, Flow, C0, C1, HsTx, HsRx, ApTx, ApRx, Est, Discard) -> #hsstepres{err = Err, reason = Reason, hs = Hs, flow = Flow, c0 = C0, c1 = C1, hs_tx = HsTx, hs_rx = HsRx, ap_tx = ApTx, ap_rx = ApRx, est = Est, discard = Discard}.
 hsstepres_p(X) -> is_record(X, hsstepres).

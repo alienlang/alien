@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 210 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 211 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -551,10 +551,10 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 [[nodiscard]] AlVal xae_t21n_exs(auto es, auto env, auto cx, auto acc);
 [[nodiscard]] AlVal xae_t21n_form(std::string h, auto e, auto args, auto env, auto cx);
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_t21n_let_bnds(auto bnds, auto outer, auto cur, bool is_star, auto cx, auto acc);
-[[nodiscard]] AlVal xae_t21n_cls(auto cls, auto env, auto cx, AlSym mode, auto acc);
+[[nodiscard]] AlVal xae_t21n_pat_env(auto pat, auto scr_ty, auto env, auto cx);
+[[nodiscard]] AlVal xae_t21n_cls(auto cls, auto env, auto cx, AlSym mode, auto scr_ty, auto acc);
 [[nodiscard]] AlVal xae_t21n_some(auto e, auto args, auto env, auto cx);
-[[nodiscard]] AlVal xae_t21n_some_bnds(auto bs, auto env, auto cx, auto acc);
-[[nodiscard]] AlVal xae_t21n_some_env(auto bs, auto env);
+[[nodiscard]] std::tuple<AlVal, AlVal> xae_t21n_some_bnds(auto bs, auto env, auto cx, auto acc);
 [[nodiscard]] bool xae_t21n_sp_method_p(std::string h, auto cx);
 [[nodiscard]] AlVal xae_t21n_tcall(auto e, auto args, auto env, auto cx);
 [[nodiscard]] AlVal xae_t21n_disp(std::string tnm, std::string m, auto d, auto cx);
@@ -2877,25 +2877,32 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
     }
   } else if (al_equal(h, "match")) {
     if (al_is_pair(args)) {
-      return al_cons(al_head(e), al_cons(xae_t21n_ex(al_head(args), env, cx), xae_t21n_cls(al_tail(args), env, cx, al_sym("pat"), nullptr)));
+      return al_cons(al_head(e), al_cons(xae_t21n_ex(al_head(args), env, cx), xae_t21n_cls(
+        al_tail(args),
+        env,
+        cx,
+        al_sym("pat"),
+        xae_t21n_ty(al_head(args), env, cx),
+        nullptr
+      )));
     } else {
       return e;
     }
   } else if (al_equal(h, "recv-match")) {
-    return al_cons(al_head(e), xae_t21n_cls(args, env, cx, al_sym("pat"), nullptr));
+    return al_cons(al_head(e), xae_t21n_cls(args, env, cx, al_sym("pat"), nullptr, nullptr));
   } else if (al_equal(h, "case")) {
     if (al_is_pair(args)) {
-      return al_cons(al_head(e), al_cons(xae_t21n_ex(al_head(args), env, cx), xae_t21n_cls(al_tail(args), env, cx, al_sym("key"), nullptr)));
+      return al_cons(al_head(e), al_cons(xae_t21n_ex(al_head(args), env, cx), xae_t21n_cls(al_tail(args), env, cx, al_sym("key"), nullptr, nullptr)));
     } else {
       return e;
     }
   } else if (al_equal(h, "cond")) {
-    return al_cons(al_head(e), xae_t21n_cls(args, env, cx, al_sym("cond"), nullptr));
+    return al_cons(al_head(e), xae_t21n_cls(args, env, cx, al_sym("cond"), nullptr, nullptr));
   } else if (al_equal(h, "if-some") || al_equal(h, "when-some")) {
     return xae_t21n_some(e, args, env, cx);
   } else if (al_equal(h, "if-match") || al_equal(h, "when-match")) {
     if (al_is_pair(args) && al_is_pair(al_tail(args))) {
-      const auto env2 = xae_t15_shadow_pat_vars(al_head(args), env);
+      const auto env2 = xae_t21n_pat_env(al_head(args), xae_t21n_ty(al_head(al_tail(args)), env, cx), env, cx);
       return al_cons(al_head(e), al_cons(al_head(args), al_cons(xae_t21n_ex(al_head(al_tail(args)), env, cx), al_if((al_equal(h, "if-match") && al_is_pair(al_tail(al_tail(args)))), [&]() { return al_cons(xae_t21n_ex(al_nth(int64_t{2}, args), env2, cx), xae_t21n_exs(al_tail(al_tail(al_tail(args))), env, cx, nullptr)); }, [&]() { return xae_t21n_exs(al_tail(al_tail(args)), env2, cx, nullptr); }))));
     } else {
       return e;
@@ -2976,9 +2983,34 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
-/// Rewrites `match`/`recv-match` (`'pat`: pattern variables shadow), `case` (`'key`: datum keys kept) or `cond`
+/// Normalizes newly bound raw surface types in `env1` (differing from `env0`) under `cx`.
+// local
+[[nodiscard]] AlVal xae_t21n_norm_env(auto ks, auto env0, auto env1, auto cx, auto acc) {
+  if (!al_is_pair(ks)) {
+    return acc;
+  } else {
+    const auto k = al_head(ks);
+    const auto v = al_get(env1, k);
+    return xae_t21n_norm_env(
+      al_tail(ks),
+      env0,
+      env1,
+      cx,
+      al_if(((!al_is_null(v)) && (!(al_has(env0, k) && al_equal(al_get(env0, k), v)))), [&]() { return al_put(acc, k, xae_t21n_decl_ty(v, cx)); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Binds pattern variables of `pat` against normalized scrutinee type `scr-ty` under `cx`.
+// local
+[[nodiscard]] AlVal xae_t21n_pat_env(auto pat, auto scr_ty, auto env, auto cx) {
+  const auto env1 = xae_t15_bind_pat_env(pat, scr_ty, env, al_at_c<0>(cx));
+  return xae_t21n_norm_env(al_map_keys(env1), env, env1, cx, env1);
+}
+
+/// Rewrites `match`/`recv-match` (`'pat`: pattern variables bind from `scr-ty`), `case` (`'key`: datum keys kept) or `cond`
 /// (`'cond`: every element rewritten) clauses.
-[[nodiscard]] AlVal xae_t21n_cls(auto cls, auto env, auto cx, AlSym mode, auto acc) {
+[[nodiscard]] AlVal xae_t21n_cls(auto cls, auto env, auto cx, AlSym mode, auto scr_ty, auto acc) {
   if (!al_is_pair(cls)) {
     return al_reverse(acc);
   } else {
@@ -2988,6 +3020,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       env,
       cx,
       mode,
+      scr_ty,
       al_cons([&]() -> AlVal {
         if (!al_is_pair(cl)) {
           return cl;
@@ -2996,23 +3029,28 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
         } else if (al_eq(mode, al_sym("key"))) {
           return al_cons(al_head(cl), xae_t21n_exs(al_tail(cl), env, cx, nullptr));
         } else {
-          return al_cons(al_head(cl), xae_t21n_exs(al_tail(cl), xae_t15_shadow_pat_vars(al_head(cl), env), cx, nullptr));
+          return al_cons(al_head(cl), xae_t21n_exs(al_tail(cl), xae_t21n_pat_env(al_head(cl), scr_ty, env, cx), cx, nullptr));
         }
       }(), acc)
     );
   }
 }
 
-/// Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders shadow in the success branch.
+/// Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders unwrap `(? T) -> T` sequentially.
 [[nodiscard]] AlVal xae_t21n_some(auto e, auto args, auto env, auto cx) {
   if (!(al_is_pair(args) && al_is_pair(al_head(args)))) {
     return al_cons(al_head(e), xae_t21n_exs(args, env, cx, nullptr));
   } else {
     const auto spec = al_head(args);
-    const auto single = (al_is_sym(al_head(spec)) && (!al_is_null(al_head(spec))));
+    const auto single = ((al_is_sym(al_head(spec)) && (!al_is_null(al_head(spec)))) ||
+      (al_is_pair(al_head(spec)) &&
+        al_is_sym(al_head(al_head(spec))) &&
+        al_is_pair(al_tail(al_head(spec))) &&
+        al_is_null(al_tail(al_tail(al_head(spec)))) &&
+        al_is_pair(al_tail(spec)) &&
+        al_is_null(al_tail(al_tail(spec)))));
     const auto bs = al_if(al_truthy(single), [&]() { return al_list(spec); }, [&]() { return spec; });
-    const auto nbs = xae_t21n_some_bnds(bs, env, cx, nullptr);
-    const auto env2 = xae_t21n_some_env(bs, env);
+    const auto [nbs, env2] = xae_t21n_some_bnds(bs, env, cx, nullptr);
     const auto nspec = al_if(al_truthy(single), [&]() { return al_head(nbs); }, [&]() { return nbs; });
     if (al_equal(al_string_downcase(al_str(al_head(e))), "if-some") && al_is_pair(al_tail(args))) {
       return al_cons(al_head(e), al_cons(nspec, al_cons(xae_t21n_ex(al_head(al_tail(args)), env2, cx), xae_t21n_exs(al_tail(al_tail(args)), env, cx, nullptr))));
@@ -3022,38 +3060,34 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
-/// Rewrites the initializers of `if-some`/`when-some` binders.
-[[nodiscard]] AlVal xae_t21n_some_bnds(auto bs, auto env, auto cx, auto acc) {
+/// Rewrites `if-some`/`when-some` bindings sequentially while extending `env` with declared or unwrapped `(? T)` types.
+[[nodiscard]] std::tuple<AlVal, AlVal> xae_t21n_some_bnds(auto bs, auto env, auto cx, auto acc) {
   if (!al_is_pair(bs)) {
-    return al_reverse(acc);
+    return std::make_tuple(al_reverse(acc), env);
   } else {
     const auto b = al_head(bs);
-    return xae_t21n_some_bnds(
-      al_tail(bs),
-      env,
-      cx,
-      al_cons(al_if((al_is_pair(b) && al_is_pair(al_tail(b))), [&]() { return al_cons(al_head(b), xae_t21n_exs(al_tail(b), env, cx, nullptr)); }, [&]() { return b; }), acc)
-    );
-  }
-}
-
-/// Shadows the names `if-some`/`when-some` binders introduce.
-[[nodiscard]] AlVal xae_t21n_some_env(auto bs, auto env) {
-  if (!al_is_pair(bs)) {
-    return env;
-  } else {
-    return xae_t21n_some_env(
-      al_tail(bs),
-      [&]() -> AlVal {
-        if (al_is_pair(al_head(bs)) &&
-          al_is_sym(al_head(al_head(bs))) &&
-          (!al_is_null(al_head(al_head(bs))))) {
-          return al_put(env, al_string_downcase(al_str(al_head(al_head(bs)))), nullptr);
+    if (!(al_is_pair(b) && al_is_pair(al_tail(b)))) {
+      return xae_t21n_some_bnds(al_tail(bs), env, cx, al_cons(b, acc));
+    } else {
+      const auto lhs = al_head(b);
+      const auto rhs = al_head(al_tail(b));
+      const auto nrhs = xae_t21n_exs(al_tail(b), env, cx, nullptr);
+      const auto env2 = [&]() -> AlVal {
+        if (al_is_pair(lhs) &&
+          al_is_sym(al_head(lhs)) &&
+          (!al_is_null(al_head(lhs))) &&
+          al_is_pair(al_tail(lhs))) {
+          return al_put(env, al_string_downcase(al_str(al_head(lhs))), xae_t21n_decl_ty(al_head(al_tail(lhs)), cx));
+        } else if (al_is_sym(lhs) && (!al_is_null(lhs))) {
+          const auto rty = xae_t21n_ty(rhs, env, cx);
+          const auto uty = xae_t15_unwrap_opt_ty(rty, al_at_c<0>(al_at_c<0>(cx)), int64_t{0});
+          return al_put(env, al_string_downcase(al_str(lhs)), al_if(al_is_null(uty), [&]() { return nullptr; }, [&]() { return xae_t21n_decl_ty(uty, cx); }));
         } else {
           return env;
         }
-      }()
-    );
+      }();
+      return xae_t21n_some_bnds(al_tail(bs), env2, cx, al_cons(al_cons(lhs, nrhs), acc));
+    }
   }
 }
 

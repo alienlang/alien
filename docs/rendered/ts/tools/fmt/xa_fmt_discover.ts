@@ -2755,28 +2755,37 @@ export function xafDiscoverSources(srcPairs: readonly [string, string][], dcfg: 
   }
 }
 
-/** Read all input file paths into `(path . content)` pairs for multi-file macro discovery. */
-/** @caps !fs */
-export function xafDiscReadFiles(files: XafStrlist, acc: readonly [string, string][]): readonly [string, string][] {
+/** Read all input file paths into `(path . content)` pairs for multi-file macro discovery, failing cleanly on I/O errors. */
+/** @caps (!fs-ro !try) */
+export function xafDiscReadFiles(files: XafStrlist, acc: readonly [string, string][]): unknown {
   if ((files === null)) {
-    return reverse(acc);
+    return [true, reverse(acc)];
   } else {
     const path = head(files);
-    const src = readFile(path);
-    return xafDiscReadFiles(tail(files), cons(cons(path, src), acc));
+    const [rok, src] = xafReadSourceSafe(path);
+    if ((rok === null)) {
+      return [null, src];
+    } else {
+      return xafDiscReadFiles(tail(files), cons(cons(path, src), acc));
+    }
   }
 }
 
 /** CLI runner for `--discover-macros` / `--discover-higher-order` that reads files and prints candidates. */
-/** @caps (!io !fs) */
+/** @caps (!io !fs-ro !try) */
 export function xafDiscoverFiles(files: XafStrlist, dcfg: readonly unknown[]): bigint {
-  const srcPairs = xafDiscReadFiles(files, null);
-  const [ok, out, top] = xafDiscoverSources(srcPairs, dcfg);
-  if ((ok === null)) {
-    throw new Error(out);
+  const [rok, srcPairs] = xafDiscReadFiles(files, null);
+  if ((rok === null)) {
+    printErr(("alien-fmt: " + srcPairs));
+    return 1n;
   } else {
-    print(out);
-    return 0n;
+    const [ok, out, top] = xafDiscoverSources(srcPairs, dcfg);
+    if ((ok === null)) {
+      throw new Error(out);
+    } else {
+      print(out);
+      return 0n;
+    }
   }
 }
 

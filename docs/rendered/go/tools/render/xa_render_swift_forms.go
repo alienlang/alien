@@ -1441,7 +1441,7 @@ func xarSwRenderOneStmt(cur any, mode string, lvl int64, env any, stbl any, acc 
 
 // Render a sequence of Alien body forms into Swift statements in return or void mode.
 func xarSwRenderStmts(stmts any, mode string, lvl int64, env any, stbl any, acc any) string {
-	if (stmts == nil) {
+	if (!pairp(stmts)) {
 		return bytesConcat(reverse(alCons(xarSwEmitPass(mode, lvl), acc)))
 	} else {
 		cur := alHead(stmts)
@@ -1635,7 +1635,7 @@ func xarSwRenderDefunEnv(form any, kindTag string, lvl int64, inMod bool, env0 a
 // Format Swift `struct` field declarations (`let field: Type`) indented at `lvl`.
 // local
 func xarSwStructFieldLines(fields any, lvl int64, env any, stbl any, kw any, tpset any, acc any) string {
-	if (fields == nil) {
+	if (!pairp(fields)) {
 		return bytesConcat(reverse(acc))
 	} else {
 		fsym, hasTy, ty := xarSplitTypedItem(alHead(fields))
@@ -1707,7 +1707,7 @@ func xarSwDataRecursiveP(variants any, tlow string) bool {
 // Format the associated-value types of a Swift `enum` `case` declaration.
 // local
 func xarSwEnumCaseTypes(fields any, env any, stbl any, kw any, tpset any, acc any) string {
-	if (fields == nil) {
+	if (!pairp(fields)) {
 		return stringJoin(reverse(acc), ", ")
 	} else {
 		_, hasTy, ty := xarSplitTypedItem(alHead(fields))

@@ -173,9 +173,11 @@ pub mod acr_swim {
         64
     }
 
-    /// DEAD records are retired once dead for 20x the configured suspicion timeout.
+    /// DEAD records are retired once dead for 20x the configured suspicion timeout, clamped against 61-bit overflow.
     pub fn swim_dead_retention_ns(cfg: SwimConfig) -> i64 {
-        al_wrap((al_wrap((20 * swimconfig_suspect_timeout_ms(cfg))) * 1000000))
+        let ms0 = swimconfig_suspect_timeout_ms(cfg);
+        let ms = (if (ms0 <= 0) { 0 } else { (if (ms0 > 2882303761) { 2882303761 } else { ms0 }) });
+        al_wrap((al_wrap((20 * ms)) * 1000000))
     }
 
     /// Return default SWIM protocol timings suitable for local and emulated clusters.
@@ -316,10 +318,16 @@ pub mod acr_swim {
         }
     }
 
-    /// Convert milliseconds to nanoseconds.
+    /// Convert non-negative milliseconds to nanoseconds, clamped against 61-bit fixnum overflow.
     // local
     fn ms_to_ns(ms: i64) -> i64 {
-        al_wrap((ms * 1000000))
+        if (ms <= 0) {
+            0
+        } else if (ms > 57646075230) {
+            57646075230000000
+        } else {
+            al_wrap((ms * 1000000))
+        }
     }
 
     /// Return the minimum of two fixnums.

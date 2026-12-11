@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 123 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 126 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2562,5 +2562,53 @@ func xaBeX64CompileJitSandbox(forms0 any, symalist any, jitvbase any, caps any) 
 	mod1f := xaInferFixparams(mod1c)
 	mod1ty := xaInferTypesMod(mod1f)
 	return xaBeX64CompileJitFromCmod(mod1ty, symalist, jitvbase)
+}
+
+// Strictly audited x86-64 pure XMM-to-memory store opcodes (`movsd`/`movupd`/`movss [base+disp], xmm`)
+// proven against `xa-enc-pfx-xmem-raw` to never write any GPR (`r11`, `b`, `i`) or alter control flow.
+// local
+func xaBeX64Lea11SafeOpP(op any) any {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 96, 98, 115:
+		return true
+	default:
+		return nil
+	}
+}
+
+// Eliminate back-to-back identical `(148 11 b i sc d)` (`lea r11, [b + i*2^sc + d]`) across non-GPR stores/FP ops.
+// local
+func xaBeX64DedupLea11Loop(xs any, cur any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 148) &&
+			(xaListLen(ins) >= 4) &&
+			(nth(1, ins) == 11) &&
+			(!(nth(2, ins) == 11)) &&
+			(!(nth(3, ins) == 11))) {
+			if alEqual(ins, cur) {
+				return xaBeX64DedupLea11Loop(alTail(xs), cur, acc)
+			} else {
+				return xaBeX64DedupLea11Loop(alTail(xs), ins, alCons(ins, acc))
+			}
+		} else if ((!(cur == nil)) && alTruthy(xaBeX64Lea11SafeOpP(op))) {
+			return xaBeX64DedupLea11Loop(alTail(xs), cur, alCons(ins, acc))
+		} else {
+			return xaBeX64DedupLea11Loop(alTail(xs), nil, alCons(ins, acc))
+		}
+	}
+}
+
+// Drop redundant duplicate `lea r11, [base + idx*sc + disp]` instructions emitted across consecutive scalar FP stores.
+func xaBeX64DedupLeaR11(ir any) any {
+	if pairp(ir) {
+		return xaBeX64DedupLea11Loop(ir, nil, nil)
+	} else {
+		return ir
+	}
 }
 

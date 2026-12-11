@@ -1009,7 +1009,7 @@ def xar_cs_add_data_fields(vn, fnames, acc):
 
 # Record generated data constructor, predicate (`V-p`), and field accessor names in the top-level shadow map.
 def xar_cs_add_data_variants(vs, acc):
-    if (vs is None):
+    if (not pairp(vs)):
         return acc
     else:
         v = head(vs)
@@ -1050,7 +1050,7 @@ def xar_cs_add_impl_members(ds, acc):
 
 # Collect all top-level and module-nested definition, macro, struct, data, and `:only`-imported names that shadow builtin aliases.
 def xar_cs_collect_topfns_loop(forms, acc):
-    if (forms is None):
+    if (not pairp(forms)):
         return acc
     else:
         f = head(forms)

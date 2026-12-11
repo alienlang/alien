@@ -22,7 +22,7 @@
       (attrs noguard)
       (let ((hp i64 (call "rt_acr_reactor_fdsh_ptr" fd)))
         (if (!= hp 0)
-          (let ((h i64 (and (load-acq i64 (i64->ptr hp) 0) 255)))
+          (let ((h i64 (and (load-acq i64 (i64->ptr hp) 0) 65535)))
             (if (> h 0)
               (ret (+ (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0)
                       (shl (- h 1) 7)))))))
@@ -40,11 +40,11 @@
           (ret (+ base (shl idx 7))))))
 
     ;; Return the address of fd's i64 home-shard cell (+16 of its acr_reactor_fdst record), or 0 when fd is out
-    ;; of the indexed range or the table is absent. Bits 0..7 hold the worker index + 1 (0 = fallback hash);
-    ;; Bits 8..15 count foreign waits; bit 16 claims a tag-zero fd for its fallback shard.
+    ;; of the indexed range or the table is absent. Bits 0..15 hold the worker index + 1 (0 = fallback hash,
+    ;; 1..256 = worker 0..255); bits 16..23 count foreign waits; bit 24 claims a tag-zero fd for its fallback shard.
     (routine "rt_acr_reactor_fdsh_ptr" ((fd i64)) -> (i64)
       (attrs noguard)
-      (if (or (< fd 0) (>= fd 65536)) (ret 0))
+      (if (or (< fd 0) (>= fd 1048576)) (ret 0))
       (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0)))
         (if (== tbl 0) (ret 0))
         (ret (+ (+ tbl 16) (shl fd 6)))))
@@ -69,8 +69,8 @@
       (attrs noguard)
       (if (== hp 0) (ret 1))
       (let ((cell i64 (load-acq i64 (i64->ptr hp) 0)))
-        (if (!= cell 0) (ret (if (== (and cell 255) 0) 1 0))))
-      (let-mv ((_seen i64) (ok b1)) (cas i64 (i64->ptr hp) 0 0 65536)
+        (if (!= cell 0) (ret (if (== (and cell 65535) 0) 1 0))))
+      (let-mv ((_seen i64) (ok b1)) (cas i64 (i64->ptr hp) 0 0 16777216)
         (ret (if ok 1 0))))
 
     ;; Home an unregistered owned fd immediately or move an existing fd after two foreign waits,
@@ -95,8 +95,8 @@
                           (+ base (shl (- want 1) 7)))))
           ;; A new multishot on the destination samples readiness again. Preserve the
           ;; two-wait hysteresis used by epoll, except for native main leaving a sole worker.
-          (if (and (!= wt 0) (!= want 0) (== (and cell 65280) 0))
-            (progn (store-rel i64 (i64->ptr hp) 0 (+ cell 256)) (ret 0)))
+          (if (and (!= wt 0) (!= want 0) (== (and cell 16711680) 0))
+            (progn (store-rel i64 (i64->ptr hp) 0 (+ cell 65536)) (ret 0)))
           (if (and (!= wt 0) (!= (call "rt_acr_uring_forget_locked" sp fd) 0)) (ret 3))
           ;; Sticky bit 5 makes the final close drain every ring while this one may still pin the file, also once a
           ;; kill or a terminal CQE forgot the watch. Change the epoch: a drain token must not skip sampling readiness.
@@ -105,19 +105,19 @@
               (store i32 (i64->ptr stp) 0
                 (trunc i32 (or (and st -224) (if (and (!= r 0) (!= (load i64 (i64->ptr r) 296) (load i64 (i64->ptr r) 288))) 32 0))))
               (store-rel i32 (i64->ptr stp) 4 (trunc i32 (+ (zext i64 (load i32 (i64->ptr stp) 4)) 1)))))
-          (if (!= wt 0) (progn (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 65536 want)) (ret 1)))
+          (if (!= wt 0) (progn (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 16777216 want)) (ret 1)))
           (if (== (and st 128) 0)
             (let ((nws i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_nwshards")) 0)))
               (if (or (== want 0) (<= nws 1) (!= local_p 0))
-                (progn (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 65536 want)) (ret 1)))
+                (progn (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 16777216 want)) (ret 1)))
               (store-rel i64 (i64->ptr hp) 0
                 (+ (urem (xadd i64 (i64->ptr (sym-addr "acr_reactor_home_rr")) 0 1) nws) 1))
               (ret 2)))
           ;; Keep round-robin shard balance on ET epoll: require 4 foreign waits and never pull onto a busier shard.
           (if (!= want 0)
             (progn
-              (if (< (and cell 65280) 768)
-                (progn (store-rel i64 (i64->ptr hp) 0 (+ cell 256)) (ret 0)))
+              (if (< (and cell 16711680) 196608)
+                (progn (store-rel i64 (i64->ptr hp) 0 (+ cell 65536)) (ret 0)))
               (if (and (!= (load i64 (i64->ptr sp) 64) 0)
                        (> (load-acq i64 (i64->ptr nsb) 32) (+ (load i64 (i64->ptr sp) 32) 1)))
                 (ret 0))))
@@ -140,7 +140,7 @@
                 (if (< rc 0) (progn (call-void "rt_spin_unlock" nsb) (ret 0))))
               (call "rt_acr_sys_epoll_ctl" (load i64 (i64->ptr sp) 8) 2 fd 0)
               (store i32 (i64->ptr stp) 0 (trunc i32 (or (shl gen 8) (and st 255)))))
-            (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 65536 want))
+            (store-rel i64 (i64->ptr hp) 0 (if (== want 0) 16777216 want))
             (call-void "rt_spin_unlock" nsb)
             (ret 1)))))
     ))
@@ -157,7 +157,7 @@
     ;; write paths so unrouted sockets run on the caller's ring while already-routed sockets keep their home.
     (routine "rt_acr_reactor_lock_route" ((fd i64) (persist i64)) -> (i64)
       (attrs noguard)
-      (let* ((fdst i64 (if (u< fd 65536) (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0) 0))
+      (let* ((fdst i64 (if (u< fd 1048576) (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0) 0))
              (hp i64 (if (!= fdst 0) (+ (+ fdst 16) (shl fd 6)) 0))
              (cw i64 (if (!= persist 0) (load i64 (i64->ptr (+ (tc-load base) 122896)) 0) 0))
              (moves i64 0))
@@ -186,7 +186,7 @@
                       (if ok (ret sp)))
                     (store-rel i64 (i64->ptr sp) 0 0)))))))
         (while (== 1 1)
-          (let* ((tag i64 (if (== hp 0) 0 (and (load-acq i64 (i64->ptr hp) 0) 255)))
+          (let* ((tag i64 (if (== hp 0) 0 (and (load-acq i64 (i64->ptr hp) 0) 65535)))
                  (shs i64 (if (== tag 0) 0 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0)))
                  (sp i64 (if (== tag 0) (call "rt_acr_reactor_default_shard" fd) (+ shs (shl (- tag 1) 7)))))
             (if (!= (xchg i64 (i64->ptr sp) 0 1) 0)
@@ -194,7 +194,7 @@
             (if (and (== tag 0) (== (call "rt_acr_reactor_claim_fallback" hp) 0))
               (progn (call-void "rt_spin_unlock" sp) (continue)))
             (let ((cell i64 (if (== hp 0) 0 (load-acq i64 (i64->ptr hp) 0))))
-              (if (and (== (and cell 255) tag) (== (load i64 (i64->ptr sp) 64) tag))
+              (if (and (== (and cell 65535) tag) (== (load i64 (i64->ptr sp) 64) tag))
                 (progn
                   (if (or (== hp 0) (>= moves 2) (== persist 0)) (ret sp))
                   (if (== cw 0)
@@ -245,7 +245,7 @@
     ;; The cell holds the first waiter parked on fd (0 = none); the rest chain through waiter +120/+128.
     (routine "rt_acr_reactor_fdwt_ptr" ((fd i64)) -> (i64)
       (attrs noguard)
-      (if (or (< fd 0) (>= fd 65536)) (ret 0))
+      (if (or (< fd 0) (>= fd 1048576)) (ret 0))
       (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0)))
         (if (== tbl 0) (ret 0))
         (ret (+ (+ tbl 8) (shl fd 6)))))
@@ -349,7 +349,7 @@
         (store i64 (i64->ptr w) 120 0)
         (store i64 (i64->ptr w) 128 0)
         (let* ((wfd i64 (load i64 (i64->ptr w) 16))
-               (fdst i64 (if (u< wfd 65536) (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0) 0))
+               (fdst i64 (if (u< wfd 1048576) (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0) 0))
                (wp i64 (if (!= fdst 0) (+ (+ fdst 8) (shl wfd 6)) 0)))
           (if (!= wp 0)
             (let ((fh i64 (load i64 (i64->ptr wp) 0)))
@@ -376,7 +376,7 @@
       (let* ((nxt i64 (load i64 (i64->ptr w) 0))
              (prv i64 (load i64 (i64->ptr w) 8))
              (wfd i64 (load i64 (i64->ptr w) 16))
-             (fdst i64 (if (u< wfd 65536) (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0) 0))
+             (fdst i64 (if (u< wfd 1048576) (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0) 0))
              (wp i64 (if (!= fdst 0) (+ (+ fdst 8) (shl wfd 6)) 0)))
         (if (!= prv 0)
           (store i64 (i64->ptr prv) 0 nxt)
@@ -453,7 +453,7 @@
     ;; fd is out of the owned-handle range or the table is not yet allocated.
     (routine "rt_acr_reactor_fdst_ptr" ((fd i64)) -> (i64)
       (attrs noguard)
-      (if (or (< fd 0) (>= fd 65536)) (ret 0))
+      (if (or (< fd 0) (>= fd 1048576)) (ret 0))
       (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0)))
         (if (== tbl 0) (ret 0))
         (ret (+ tbl (shl fd 6)))))
@@ -463,7 +463,7 @@
     ;; Read uses the epoch to skip recvfrom after a drain; accept uses it to detect an edge raced by a peer.
     (routine "rt_acr_reactor_fdep_ptr" ((fd i64)) -> (i64)
       (attrs noguard)
-      (if (or (< fd 0) (>= fd 65536)) (ret 0))
+      (if (or (< fd 0) (>= fd 1048576)) (ret 0))
       (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0)))
         (if (== tbl 0) (ret 0))
         (ret (+ (+ tbl 4) (shl fd 6)))))
@@ -699,10 +699,10 @@
   '(
     ;; Return 1 iff worker own (shard sid) has made no scheduling progress (its w+144 tick and w+120 streak are
     ;; unchanged) for at least 200 us of thief w's probes, i.e. it is stuck in one long slice or native call.
-    ;; [tick, first-seen ns] lives at thief sched TC+125440+16*sid (disjoint from worker magazines at +124128..+124655).
+    ;; [tick, first-seen ns] lives at thief sched TC+118784+16*sid (4 KiB for 256 workers, disjoint from symbol caches and magazines).
     (routine "rt_acr_reactor_peer_stalled" ((w i64) (sid i64) (own i64)) -> (i64)
       (attrs noguard)
-      (let* ((snap i64 (+ (+ (load i64 (i64->ptr w) 48) 125440) (shl (and sid 63) 4)))
+      (let* ((snap i64 (+ (+ (load i64 (i64->ptr w) 48) 118784) (shl (and sid 255) 4)))
              ;; Combine scheduler tick (own+144) and direct handoff streak (own+120), matching rt_acr_rn_tag,
              ;; so a healthy worker running a direct I/O handoff burst is never misclassified as stalled.
              (tk i64 (+ (shl (load-acq i64 (i64->ptr own) 144) 7) (load-acq i64 (i64->ptr own) 120))))
@@ -1021,8 +1021,8 @@
               (if (== dat 0)
                 (set! drain 1)
                 (let* ((wfd i64 (- (and dat 4294967295) 1))
-                       (slot i64 (if (u< wfd 65536) (+ tbl (shl wfd 6)) 0))
-                       (tag i64 (if (== slot 0) 0 (and (load-acq i64 (i64->ptr slot) 16) 255))))
+                       (slot i64 (if (u< wfd 1048576) (+ tbl (shl wfd 6)) 0))
+                       (tag i64 (if (== slot 0) 0 (and (load-acq i64 (i64->ptr slot) 16) 65535))))
                   ;; Untagged fds use an immutable fallback hash. Discard buffered events from
                   ;; a former home before touching fd state or waiter links.
                   (if (and (> dat 0) (>= wfd 0) (== tag owner))
@@ -1121,7 +1121,7 @@
                  (def_wr i64 (if (<= ncpu_r 0) 1 (if (> ncpu_r 4) 4 ncpu_r)))
                  (nw_sh i64 (if (> nw0 0) nw0
                               (call "rt_acr_parse_env_u64"
-                                (val->i64 (data "acr_d_r_env_workers")) 18 def_wr 1 64)))
+                                (val->i64 (data "acr_d_r_env_workers")) 18 def_wr 1 256)))
                  (wbytes i64 (and (+ (shl nw_sh 7) 4095) -4096))
                  (wshs i64 (sys mmap 0 wbytes 3 34 -1 0)))
             (if (and (> wshs 0) (u<= wshs -4096))
@@ -1322,14 +1322,15 @@
             (if (or (<= shards 0) (u> shards -4096))
               (progn (call-void "rt_spin_unlock" lk)
                      (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
-            ;; Per-fd storage: one cache line per fd (4 MiB, demand-paged) holding its edge state (+0), readiness
-            ;; epoch (+4), waiter list head (+8) and home shard (+16). Neighbouring fd numbers are usually homed
-            ;; on different workers, so packed per-field arrays made every worker write the same lines.
-            (let ((fst i64 (sys mmap 0 4194304 3 34 -1 0)))
+            ;; Per-fd storage: one cache line per fd (64 MiB MAP_NORESERVE, demand-paged, MADV_NOHUGEPAGE, 1,048,576 fds)
+            ;; holding its edge state (+0), readiness epoch (+4), waiter list head (+8) and home shard (+16).
+            ;; Neighbouring fd numbers are usually homed on different workers, so packed per-field arrays made every worker write the same lines.
+            (let ((fst i64 (sys mmap 0 67108864 3 16418 -1 0)))
               (if (or (<= fst 0) (u> fst -4096))
                 (progn (sys-void munmap shards 4096)
                        (call-void "rt_spin_unlock" lk)
                        (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
+              (call "rt_acr_madvise" fst 67108864 15)
               (store-rel i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0 fst)
               ;; Reactor busy-poll rounds after a productive batch (ALIEN_ACR_REACTOR_SPIN, default 0 = off).
               (let ((rspin_n i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_rspin")) 23 0 0 4096)))
@@ -1486,7 +1487,7 @@
              (ev i64 (ptr->i64 (alloca 16))))
         ;; Raw-fd waiters join an existing edge-triggered registration rather than disarm it.
         (if (or (!= persist 0) (!= (call "rt_acr_reactor_fd_et_locked" fd) 0))
-          (let* ((fdst i64 (if (u< fd 65536) (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0) 0))
+          (let* ((fdst i64 (if (u< fd 1048576) (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0) 0))
                  (sp i64 (if (!= fdst 0) (+ fdst (shl fd 6)) 0))
                  (st i64 (if (== sp 0) 0 (zext i64 (load i32 (i64->ptr sp) 0)))))
             (if (== sp 0) (ret -9))
@@ -1671,7 +1672,7 @@
         (if (!= close_key 0)
           (let ((ux_bit i64 (shl 1 62)))
             (if (== (and close_key ux_bit) 0)
-              (if (or (< close_key 4097) (u> close_key 1152921504606846976)
+              (if (or (< close_key 1048577) (u> close_key 1152921504606846976)
                       (== (call "rt_acr_tcp_fd_live_p" (- close_key 1)) 0))
                 (progn (call-void "rt_spin_unlock" sb) (call-void "rt_acr_tcp_fd_unpin_cur") (ret -9)))
               (let ((uh i64 (- (and close_key (- ux_bit 1)) 1)))
@@ -1679,13 +1680,13 @@
                         (!= (load-acq i64 (i64->ptr (+ (sym-addr "rt_unix_fd_tab") (shl (and uh 4095) 3))) 0) uh))
                   (progn (call-void "rt_spin_unlock" sb) (call-void "rt_acr_tcp_fd_unpin_cur") (ret -9)))))))
         (if (and (!= key2 0)
-                 (or (< key2 4097) (u> key2 1152921504606846976)
+                 (or (< key2 1048577) (u> key2 1152921504606846976)
                      (== (call "rt_acr_tcp_fd_live_p" (- key2 1)) 0)))
           (progn (call-void "rt_spin_unlock" sb) (call-void "rt_acr_tcp_fd_unpin_cur") (ret -9)))
         ;; Dispatch bumps the epoch under this same lock, so an edge it handled after the drain is seen here;
         ;; any later edge finds this waiter linked.
         (if (!= dtok 0)
-          (let* ((fdst_d i64 (if (u< fd 65536) (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0) 0))
+          (let* ((fdst_d i64 (if (u< fd 1048576) (load-acq i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0) 0))
                  (epp i64 (if (!= fdst_d 0) (+ (+ fdst_d 4) (shl fd 6)) 0)))
             (if (or (== epp 0) (!= (zext i64 (load i32 (i64->ptr epp) 0)) (- dtok 1)))
               (progn (call-void "rt_spin_unlock" sb) (call-void "rt_acr_tcp_fd_unpin_cur") (ret 1)))))
@@ -1723,7 +1724,7 @@
           (if (and (!= dl 0) (== defer_rel 0) (< (call "rt_acr_reactor_heap_push" sb w) 0))
             (progn (call-void "rt_spin_unlock" sb) (call-void "rt_acr_tcp_fd_unpin_cur") (ret -12)))
           (let* ((ring i64 (if (and (!= owner 0) (!= persist 0)) (load i64 (i64->ptr sb) 48) 0))
-                 (sp i64 (if (!= ring 0) (call "rt_acr_reactor_fdst_ptr" fd) 0))
+                 (sp i64 (if (and (!= ring 0) (u< fd 65536)) (call "rt_acr_reactor_fdst_ptr" fd) 0))
                  (on_ring i64 (if (and (== owner 0) (!= persist 0) (!= (load i64 (i64->ptr sb) 40) 0)) 1 0)))
             (if (!= sp 0)
               (let* ((st i64 (zext i64 (load i32 (i64->ptr sp) 0)))
@@ -1784,7 +1785,7 @@
 ;; Return the dedicated worker-local ET deferred EPOLLIN fast path for rt_acr_tcp_read_pinned.
 (def- xa-acr-reactor-wait-park-fast-routines ()
   '(
-    ;; Single-call local worker ET deferred EPOLLIN wait path (tmo_ms >= 50, fd < 65536, caller holds pins[wid] = th).
+    ;; Single-call local worker ET deferred EPOLLIN wait path (tmo_ms >= 50, fd < 1048576, caller holds pins[wid] = th).
     ;; Eliminates lock_route, tcp_fd_live_p, epoll_link_locked, and publish_wait call overhead when fd is already
     ;; ET-registered on cw's own epoll shard; falls back via tailcall to rt_acr_reactor_wait_park otherwise.
     (routine "rt_acr_reactor_wait_park_fast" ((fd i64) (th i64) (tslot i64) (relp i64) (cw i64) (dtok i64)) -> (i64)
@@ -1836,7 +1837,7 @@
                   (ret -4)))
               (let ((sth i64 (load-acq i64 (i64->ptr tslot) 8))
                     (genh i64 (load-acq i64 (i64->ptr tslot) 0)))
-                (if (or (== (and sth 131071) 0) (!= (and sth 131072) 0) (!= genh (shr th 12)))
+                (if (or (== (and sth 2097151) 0) (!= (and sth 2097152) 0) (!= genh (shr th 20)))
                   (progn
                     (store-rel i64 (i64->ptr sb) 0 0)
                     (if (!= ps_u 0) (store-rel i64 (i64->ptr ps_u) 0 0))

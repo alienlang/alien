@@ -131,9 +131,23 @@ object AcrSwim {
         return 64L
     }
 
-    // DEAD records are retired once dead for 20x the configured suspicion timeout.
+    // DEAD records are retired once dead for 20x the configured suspicion timeout, clamped against 61-bit overflow.
     fun swimDeadRetentionNs(cfg: SwimConfig): Long {
-        return (20L * cfg.suspectTimeoutMs) * 1000000L
+        val ms0 = cfg.suspectTimeoutMs
+        val ms = run {
+            when {
+                ms0 <= 0L -> {
+                    0L
+                }
+                ms0 > 2882303761L -> {
+                    2882303761L
+                }
+                else -> {
+                    ms0
+                }
+            }
+        }
+        return (20L * ms) * 1000000L
     }
 
     // Return default SWIM protocol timings suitable for local and emulated clusters.
@@ -293,9 +307,19 @@ object AcrSwim {
         }
     }
 
-    // Convert milliseconds to nanoseconds.
+    // Convert non-negative milliseconds to nanoseconds, clamped against 61-bit fixnum overflow.
     private fun msToNs(ms: Long): Long {
-        return ms * 1000000L
+        when {
+            ms <= 0L -> {
+                return 0L
+            }
+            ms > 57646075230L -> {
+                return 57646075230000000L
+            }
+            else -> {
+                return ms * 1000000L
+            }
+        }
     }
 
     // Return the minimum of two fixnums.

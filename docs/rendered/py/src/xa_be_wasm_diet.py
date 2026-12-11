@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 151 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -36,11 +36,10 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Compact Wasm32 no-op Linux/multicore GC hook overrides plus 2-gen weak-symbol sweeper (`rt_w1s_gc_sweep_syms_2gen`).
-# Preserves the portable 2-generation GC (`rt_gc_run`, `rt_alloc_slow`, `rt_gc_grow_for`, `rt_old_alloc`, `rt_rem_slot`)
-# so peak linear memory, large-live-heap churn, and `alien_wasm_gc_stress` match native 2-gen GC.
+# Compact Wasm32 no-op Linux/multicore GC hook overrides, tight MCU old-gen sizing, and 2-gen weak-symbol sweeper.
+# Preserves the portable 2-generation GC so peak linear memory, large-live-heap churn, and `alien_wasm_gc_stress` match.
 # local
-def xa_be_wasm_diet_gc_hooks(uses_syms, rt_set):
+def xa_be_wasm_diet_gc_hooks(uses_syms, rt_set, compact_p):
     h0 = [
         (
             [
@@ -229,6 +228,24 @@ def xa_be_wasm_diet_gc_hooks(uses_syms, rt_set):
         ],
         [
             sym("routine"),
+            "rt_w1s_sbin_mark",
+            [[sym("m"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [sym("ret")]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_sbin_mark_in",
+            [[sym("tab"), sym("i64")], [sym("m"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [sym("ret")]
+        ],
+        [
+            sym("routine"),
             "rt_w1s_ring_ok",
             [[sym("ns"), sym("i64")]],
             sym("->"),
@@ -280,6 +297,211 @@ def xa_be_wasm_diet_gc_hooks(uses_syms, rt_set):
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [sym("ret"), -1]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_max_heap_cap",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), 0]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_nursery_soft0",
+            [[sym("nsz"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), sym("nsz")]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_nursery_soft_end",
+            [[sym("ns"), sym("i64")], [sym("ne"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), sym("ne")]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_nursery_next_end",
+            [[sym("ns"), sym("i64")], [sym("ne"), sym("i64")], [sym("surv"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), sym("ne")]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_nursery_lift",
+            [[sym("need"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), 0]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_nursery_unsoft",
+            None,
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), [sym("hl-get")]]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_nursery_grow_pf",
+            [[sym("lo"), sym("i64")], [sym("hi"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [sym("ret")]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_nursery_unmap",
+            [[sym("ns"), sym("i64")], [sym("ne"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("and"), [sym("!="), sym("ns"), 0], [sym("u>"), sym("ne"), sym("ns")]],
+                [sym("sys-void"), sym("munmap"), sym("ns"), [sym("-"), sym("ne"), sym("ns")]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_old_soft_oe",
+            [
+                [sym("tc"), sym("i64")],
+                [sym("os"), sym("i64")],
+                [sym("oe"), sym("i64")],
+                [sym("ob"), sym("i64")],
+                [sym("sz"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), sym("oe")]
+        ],
+        (
+            [
+                sym("routine"),
+                "rt_w1s_old_init_sz",
+                [[sym("sz"), sym("i64")], [sym("nsz"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [
+                    sym("let*"),
+                    [
+                        [sym("need_sz"), sym("i64"), [sym("and"), [sym("+"), sym("sz"), 4095], -4096]],
+                        [sym("b0"), sym("i64"), [sym("shl"), sym("nsz"), 1]],
+                        [sym("base_sz"), sym("i64"), [sym("if"), [sym("u>"), sym("b0"), 131072], sym("b0"), 131072]]
+                    ],
+                    [
+                        sym("ret"),
+                        [sym("if"), [sym("u<"), sym("base_sz"), sym("need_sz")], sym("need_sz"), sym("base_sz")]
+                    ]
+                ]
+            ]
+            if al_truthy(compact_p)
+            else [
+                sym("routine"),
+                "rt_w1s_old_init_sz",
+                [[sym("sz"), sym("i64")], [sym("nsz"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [
+                    sym("let*"),
+                    [
+                        [sym("need_sz"), sym("i64"), [sym("and"), [sym("+"), sym("sz"), 4095], -4096]],
+                        [sym("base_sz"), sym("i64"), [sym("if"), [sym("u>"), sym("nsz"), 1048576], sym("nsz"), 1048576]]
+                    ],
+                    [
+                        sym("ret"),
+                        [sym("if"), [sym("u<"), sym("base_sz"), sym("need_sz")], sym("need_sz"), sym("base_sz")]
+                    ]
+                ]
+            ]
+        ),
+        (
+            [
+                sym("routine"),
+                "rt_w1s_req_room",
+                [[sym("req"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), sym("req")]
+            ]
+            if al_truthy(compact_p)
+            else [
+                sym("routine"),
+                "rt_w1s_req_room",
+                [[sym("req"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [sym("ret"), [sym("shl"), sym("req"), 2]]
+            ]
+        ),
+        [
+            sym("routine"),
+            "rt_w1s_old_keep",
+            [
+                [sym("new_sz"), sym("i64")],
+                [sym("live_o"), sym("i64")],
+                [sym("req"), sym("i64")],
+                [sym("young"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("nsz"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+                    [
+                        sym("yz"),
+                        sym("i64"),
+                        [sym("if"), [sym("u>"), sym("young"), sym("nsz")], sym("young"), sym("nsz")]
+                    ],
+                    [
+                        sym("k0"),
+                        sym("i64"),
+                        [
+                            sym("+"),
+                            [sym("+"), [sym("shl"), sym("live_o"), 1], [sym("call"), "rt_w1s_req_room", sym("req")]],
+                            4096
+                        ]
+                    ],
+                    [sym("semi"), sym("i64"), [sym("tc-load"), sym("semi-size")]],
+                    [
+                        sym("k1"),
+                        sym("i64"),
+                        [sym("+"), [sym("if"), [sym("u>"), sym("semi"), sym("k0")], sym("semi"), sym("k0")], sym("yz")]
+                    ],
+                    [sym("keep0"), sym("i64"), [sym("and"), [sym("+"), sym("k1"), 4095], -4096]],
+                    [
+                        sym("min_k"),
+                        sym("i64"),
+                        [sym("and"), [sym("+"), [sym("+"), sym("live_o"), sym("req")], 4095], -4096]
+                    ],
+                    [
+                        sym("keep"),
+                        sym("i64"),
+                        [sym("if"), [sym("u<"), sym("keep0"), sym("min_k")], sym("min_k"), sym("keep0")]
+                    ]
+                ],
+                [sym("ret"), [sym("if"), [sym("u<"), sym("keep"), sym("new_sz")], sym("keep"), sym("new_sz")]]
+            ]
         ]
     ]
     if (not (rt_set.get("rt_w1s_gc_scan_major_loop") is None)):
@@ -1513,7 +1735,7 @@ def xa_be_wasm_diet_crc32c_routines():
     ]
 
 # Compact Wasm32 `rt_b_error` formatting multi-argument user errors without native actor/JIT sandbox hooks,
-# plus `rt_wasm_error_str` for specialized single-string `(error msg)` sites without pulling `rt_b_format_sexp`.
+# plus `rt_wasm_error_str` and compact outlined guard helpers.
 # local
 def xa_be_wasm_diet_error_routines():
     return [
@@ -1949,79 +2171,45 @@ def xa_be_wasm_diet_error_routines():
         ]
     ]
 
+# Build one subtype branch for `rt_err_i64_msg` when `caps` has `k`, else a no-op.
+# local
+def xa_be_wasm_i64_sub_arms(spec, caps, acc):
+    if (spec is None):
+        return reverse(cons([sym("ret"), [sym("data"), "rt_d_msg_i64ty_obj"]], acc))
+    else:
+        e = head(spec)
+        return xa_be_wasm_i64_sub_arms(tail(spec), caps, (
+            cons([sym("if"), [sym("=="), sym("sub"), nth(1, e)], [sym("ret"), [sym("data"), nth(2, e)]]], acc)
+            if al_truthy(caps.get(nth(0, e)))
+            else acc
+        ))
+
 # Subtype-pruned `rt_err_i64_msg` omitting unconstructible subtype error strings from closed-world `.data`.
 # local
 def xa_be_wasm_diet_err_i64_routine(caps):
-    nop = [sym("set!"), sym("sub"), sym("sub")]
-    a_big = (
-        [sym("if"), [sym("=="), sym("tg"), 6], [sym("ret"), [sym("data"), "rt_d_msg_i64ovf"]]]
-        if al_truthy(caps.get("has-big"))
-        else [sym("set!"), sym("tg"), sym("tg")]
-    )
-    a_sym = (
-        [sym("if"), [sym("=="), sym("tg"), 3], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_sym"]]]
-        if al_truthy(caps.get("uses-syms"))
-        else [sym("set!"), sym("tg"), sym("tg")]
-    )
-    a_vec = (
-        [sym("if"), [sym("=="), sym("sub"), 104], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_vec"]]]
-        if al_truthy(caps.get("has-vec"))
-        else nop
-    )
-    a_f32v = (
-        [sym("if"), [sym("=="), sym("sub"), 88], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_f32v"]]]
-        if al_truthy(caps.get("has-f32v"))
-        else nop
-    )
-    a_i64v = (
-        [sym("if"), [sym("=="), sym("sub"), 136], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_i64v"]]]
-        if al_truthy(caps.get("has-i64v"))
-        else nop
-    )
-    a_map = (
-        [sym("if"), [sym("=="), sym("sub"), 168], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_map"]]]
-        if al_truthy(caps.get("has-map"))
-        else nop
-    )
-    a_i32v = (
-        [sym("if"), [sym("=="), sym("sub"), 184], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_i32v"]]]
-        if al_truthy(caps.get("has-i32v"))
-        else nop
-    )
-    a_slc = (
-        [sym("if"), [sym("=="), sym("sub"), 200], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_slice"]]]
-        if al_truthy(caps.get("has-slice"))
-        else nop
-    )
-    a_f64 = (
-        [sym("if"), [sym("=="), sym("sub"), 216], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_f64"]]]
-        if al_truthy(caps.get("has-f64"))
-        else nop
-    )
-    a_u8v = (
-        [sym("if"), [sym("=="), sym("sub"), 248], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_u8v"]]]
-        if al_truthy(caps.get("has-u8v"))
-        else nop
-    )
-    a_f64v = (
-        [sym("if"), [sym("=="), sym("sub"), 56], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_f64v"]]]
-        if al_truthy(caps.get("has-f64v"))
-        else nop
-    )
-    a_pid = (
-        [sym("if"), [sym("=="), sym("sub"), 72], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_pid"]]]
-        if al_truthy(caps.get("has-pid"))
-        else nop
-    )
-    a_st = (
+    st_arm = (
         [
-            sym("if"),
-            [sym("or"), [sym("=="), sym("sub"), 120], [sym("=="), sym("sub"), 152]],
-            [sym("ret"), [sym("data"), "rt_d_msg_i64ty_struct"]]
+            [
+                sym("if"),
+                [sym("or"), [sym("=="), sym("sub"), 120], [sym("=="), sym("sub"), 152]],
+                [sym("ret"), [sym("data"), "rt_d_msg_i64ty_struct"]]
+            ]
         ]
         if (al_truthy(caps.get("has-f64s")) or al_truthy(caps.get("has-i64s")))
-        else nop
+        else None
     )
+    subs = xa_be_wasm_i64_sub_arms([
+        ["has-vec", 104, "rt_d_msg_i64ty_vec"],
+        ["has-f32v", 88, "rt_d_msg_i64ty_f32v"],
+        ["has-i64v", 136, "rt_d_msg_i64ty_i64v"],
+        ["has-map", 168, "rt_d_msg_i64ty_map"],
+        ["has-i32v", 184, "rt_d_msg_i64ty_i32v"],
+        ["has-slice", 200, "rt_d_msg_i64ty_slice"],
+        ["has-f64", 216, "rt_d_msg_i64ty_f64"],
+        ["has-u8v", 248, "rt_d_msg_i64ty_u8v"],
+        ["has-f64v", 56, "rt_d_msg_i64ty_f64v"],
+        ["has-pid", 72, "rt_d_msg_i64ty_pid"]
+    ], caps, st_arm)
     return [
         sym("routine"),
         "rt_err_i64_msg",
@@ -2032,11 +2220,19 @@ def xa_be_wasm_diet_err_i64_routine(caps):
         [
             sym("let"),
             [[sym("tg"), sym("i64"), [sym("and"), sym("w"), 7]]],
-            a_big,
+            (
+                [sym("if"), [sym("=="), sym("tg"), 6], [sym("ret"), [sym("data"), "rt_d_msg_i64ovf"]]]
+                if al_truthy(caps.get("has-big"))
+                else [sym("set!"), sym("tg"), sym("tg")]
+            ),
             [sym("if"), [sym("=="), sym("tg"), 0], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_int"]]],
             [sym("if"), [sym("=="), sym("tg"), 1], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_pair"]]],
             [sym("if"), [sym("=="), sym("tg"), 2], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_str"]]],
-            a_sym,
+            (
+                [sym("if"), [sym("=="), sym("tg"), 3], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_sym"]]]
+                if al_truthy(caps.get("uses-syms"))
+                else [sym("set!"), sym("tg"), sym("tg")]
+            ),
             [sym("if"), [sym("=="), sym("tg"), 4], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_fn"]]],
             [
                 sym("if"),
@@ -2045,28 +2241,19 @@ def xa_be_wasm_diet_err_i64_routine(caps):
                     sym("if"),
                     [sym("u<"), sym("w"), 4096],
                     [sym("ret"), [sym("data"), "rt_d_msg_i64ty_obj"]],
-                    [
+                    cons(
                         sym("let"),
-                        [
+                        cons(
                             [
-                                sym("sub"),
-                                sym("i64"),
-                                [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 0], 248]
-                            ]
-                        ],
-                        a_vec,
-                        a_f32v,
-                        a_i64v,
-                        a_map,
-                        a_i32v,
-                        a_slc,
-                        a_f64,
-                        a_u8v,
-                        a_f64v,
-                        a_pid,
-                        a_st,
-                        [sym("ret"), [sym("data"), "rt_d_msg_i64ty_obj"]]
-                    ]
+                                [
+                                    sym("sub"),
+                                    sym("i64"),
+                                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 0], 248]
+                                ]
+                            ],
+                            subs
+                        )
+                    )
                 ]
             ],
             [sym("ret"), [sym("data"), "rt_d_msg_i64ty_nil"]]
@@ -2536,100 +2723,74 @@ def xa_be_wasm_diet_has_nan_routines(has_flt):
             ]
         ]
 
+# Prepend `form` to `acc` when `cond-p` holds and runtime routine `rnm` exists in `rt-set`.
+# local
+def xa_be_wasm_diet_arm(cond_p, rt_set, rnm, form, acc):
+    if (al_truthy(cond_p) and (not (rt_set.get(rnm) is None))):
+        return cons(form, acc)
+    else:
+        return acc
+
+# Build a subtype-guarded `rt_w1d_fmt_tag_len` arm when `cap-k` is set in `caps`, else a no-op.
+# local
+def xa_be_wasm_diet_fmt_tag_arm(caps, cap_k, sub_id, pfx_lbl, off):
+    if al_truthy(caps.get(cap_k)):
+        return [
+            sym("if"),
+            [sym("=="), sym("sub"), sub_id],
+            [
+                sym("tailcall"),
+                "rt_w1d_fmt_tag_len",
+                [sym("data"), pfx_lbl],
+                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("op_i")], off]
+            ]
+        ]
+    else:
+        return [sym("set!"), sym("sub"), sym("sub")]
+
 # Subtype-pruned `rt_b_put` omitting unreachable typed-vector / map arms proven unconstructible in `caps`.
 # local
 def xa_be_wasm_diet_put_routine(caps, rt_set):
-    a0 = (
+    a0 = xa_be_wasm_diet_arm(caps.get("has-u8v"), rt_set, "rt_b_u8_vec_set", [
+        sym("if"),
+        [sym("=="), sym("sub"), 248],
+        [sym("tailcall"), "rt_b_u8_vec_set", sym("col"), sym("k"), sym("v")]
+    ], None)
+    a1 = xa_be_wasm_diet_arm(caps.get("has-i32v"), rt_set, "rt_b_i32_vec_set", [
+        sym("if"),
+        [sym("=="), sym("sub"), 184],
+        [sym("tailcall"), "rt_b_i32_vec_set", sym("col"), sym("k"), sym("v")]
+    ], a0)
+    a2 = xa_be_wasm_diet_arm(caps.get("has-f32v"), rt_set, "rt_b_f32_vec_set", [
+        sym("if"),
+        [sym("=="), sym("sub"), 88],
+        [sym("tailcall"), "rt_b_f32_vec_set", sym("col"), sym("k"), sym("v")]
+    ], a1)
+    a3 = xa_be_wasm_diet_arm(caps.get("has-f64v"), rt_set, "rt_b_f64_vec_set", [
+        sym("if"),
+        [sym("=="), sym("sub"), 56],
+        [sym("tailcall"), "rt_b_f64_vec_set", sym("col"), sym("k"), sym("v")]
+    ], a2)
+    a4 = xa_be_wasm_diet_arm(caps.get("has-i64v"), rt_set, "rt_b_i64_vec_set", [
+        sym("if"),
+        [sym("=="), sym("sub"), 136],
+        [sym("tailcall"), "rt_b_i64_vec_set", sym("col"), sym("k"), sym("v")]
+    ], a3)
+    a5 = xa_be_wasm_diet_arm(al_or(caps.get("has-vec"), lambda: al_or(caps.get("has-f64s"), lambda: caps.get("has-i64s"))), rt_set, "rt_b_vec_set", [
+        sym("if"),
         [
-            [
-                sym("if"),
-                [sym("=="), sym("sub"), 248],
-                [sym("tailcall"), "rt_b_u8_vec_set", sym("col"), sym("k"), sym("v")]
-            ]
-        ]
-        if (al_truthy(caps.get("has-u8v")) and (not (rt_set.get("rt_b_u8_vec_set") is None)))
-        else None
-    )
-    a1 = (
-        cons(
-            [
-                sym("if"),
-                [sym("=="), sym("sub"), 184],
-                [sym("tailcall"), "rt_b_i32_vec_set", sym("col"), sym("k"), sym("v")]
-            ],
-            a0
-        )
-        if (al_truthy(caps.get("has-i32v")) and (not (rt_set.get("rt_b_i32_vec_set") is None)))
-        else a0
-    )
-    a2 = (
-        cons(
-            [
-                sym("if"),
-                [sym("=="), sym("sub"), 88],
-                [sym("tailcall"), "rt_b_f32_vec_set", sym("col"), sym("k"), sym("v")]
-            ],
-            a1
-        )
-        if (al_truthy(caps.get("has-f32v")) and (not (rt_set.get("rt_b_f32_vec_set") is None)))
-        else a1
-    )
-    a3 = (
-        cons(
-            [
-                sym("if"),
-                [sym("=="), sym("sub"), 56],
-                [sym("tailcall"), "rt_b_f64_vec_set", sym("col"), sym("k"), sym("v")]
-            ],
-            a2
-        )
-        if (al_truthy(caps.get("has-f64v")) and (not (rt_set.get("rt_b_f64_vec_set") is None)))
-        else a2
-    )
-    a4 = (
-        cons(
-            [
-                sym("if"),
-                [sym("=="), sym("sub"), 136],
-                [sym("tailcall"), "rt_b_i64_vec_set", sym("col"), sym("k"), sym("v")]
-            ],
-            a3
-        )
-        if (al_truthy(caps.get("has-i64v")) and (not (rt_set.get("rt_b_i64_vec_set") is None)))
-        else a3
-    )
-    a5 = (
-        cons(
-            [
-                sym("if"),
-                [
-                    sym("or"),
-                    [sym("=="), sym("sub"), 104],
-                    [sym("=="), sym("sub"), 120],
-                    [sym("=="), sym("sub"), 152]
-                ],
-                [sym("tailcall"), "rt_b_vec_set", sym("col"), sym("k"), sym("v")]
-            ],
-            a4
-        )
-        if ((al_truthy(caps.get("has-vec")) or
-                al_truthy(caps.get("has-f64s")) or
-                al_truthy(caps.get("has-i64s"))) and
-            (not (rt_set.get("rt_b_vec_set") is None)))
-        else a4
-    )
-    a6 = (
-        cons(
-            [
-                sym("if"),
-                [sym("=="), sym("sub"), 168],
-                [sym("tailcall"), "rt_w1d_map_put_unchecked", sym("col"), sym("k"), sym("v")]
-            ],
-            a5
-        )
-        if (al_truthy(caps.get("has-map")) and (not (rt_set.get("rt_w1d_map_put_unchecked") is None)))
-        else a5
-    )
+            sym("or"),
+            [sym("=="), sym("sub"), 104],
+            [sym("=="), sym("sub"), 120],
+            [sym("=="), sym("sub"), 152]
+        ],
+        [sym("tailcall"), "rt_b_vec_set", sym("col"), sym("k"), sym("v")]
+    ], a4)
+    a6 = xa_be_wasm_diet_arm(caps.get("has-map"), rt_set, "rt_w1d_map_put_unchecked", [
+        sym("if"),
+        [sym("=="), sym("sub"), 168],
+        [sym("tailcall"), "rt_w1d_map_put_unchecked", sym("col"), sym("k"), sym("v")]
+    ], a5)
     return [
         sym("routine"),
         "rt_b_put",
@@ -2671,109 +2832,47 @@ def xa_be_wasm_diet_put_routine(caps, rt_set):
 # Subtype-pruned `rt_b_at` omitting unreachable typed-vector / slice / raw-struct arms proven unconstructible in `caps`.
 # local
 def xa_be_wasm_diet_at_routine(caps, rt_set):
-    a0 = (
-        [
-            [
-                sym("if"),
-                [sym("=="), sym("sub"), 248],
-                [sym("tailcall"), "rt_b_u8_vec_ref", sym("col"), sym("idx")]
-            ]
-        ]
-        if (al_truthy(caps.get("has-u8v")) and (not (rt_set.get("rt_b_u8_vec_ref") is None)))
-        else None
-    )
-    a1 = (
-        cons(
-            [
-                sym("if"),
-                [sym("=="), sym("sub"), 184],
-                [sym("tailcall"), "rt_b_i32_vec_ref", sym("col"), sym("idx")]
-            ],
-            a0
-        )
-        if (al_truthy(caps.get("has-i32v")) and (not (rt_set.get("rt_b_i32_vec_ref") is None)))
-        else a0
-    )
-    a2 = (
-        cons(
-            [
-                sym("if"),
-                [sym("=="), sym("sub"), 88],
-                [sym("tailcall"), "rt_b_f32_vec_ref", sym("col"), sym("idx")]
-            ],
-            a1
-        )
-        if (al_truthy(caps.get("has-f32v")) and (not (rt_set.get("rt_b_f32_vec_ref") is None)))
-        else a1
-    )
-    a3 = (
-        cons(
-            [
-                sym("if"),
-                [sym("=="), sym("sub"), 56],
-                [sym("tailcall"), "rt_b_f64_vec_ref", sym("col"), sym("idx")]
-            ],
-            a2
-        )
-        if (al_truthy(caps.get("has-f64v")) and (not (rt_set.get("rt_b_f64_vec_ref") is None)))
-        else a2
-    )
-    a4 = (
-        cons(
-            [
-                sym("if"),
-                [sym("=="), sym("sub"), 136],
-                [sym("tailcall"), "rt_b_i64_vec_ref", sym("col"), sym("idx")]
-            ],
-            a3
-        )
-        if (al_truthy(caps.get("has-i64v")) and (not (rt_set.get("rt_b_i64_vec_ref") is None)))
-        else a3
-    )
-    a5 = (
-        cons(
-            [
-                sym("if"),
-                [sym("=="), sym("sub"), 200],
-                [sym("tailcall"), "rt_b_slice_ref", sym("col"), sym("idx")]
-            ],
-            a4
-        )
-        if (al_truthy(caps.get("has-slice")) and (not (rt_set.get("rt_b_slice_ref") is None)))
-        else a4
-    )
-    a6 = (
-        cons(
-            [
-                sym("if"),
-                [sym("=="), sym("sub"), 152],
-                [sym("tailcall"), "rt_w1d_raws_at", sym("col"), sym("idx"), 1]
-            ],
-            a5
-        )
-        if (al_truthy(caps.get("has-i64s")) and (not (rt_set.get("rt_w1d_raws_at") is None)))
-        else a5
-    )
-    a7 = (
-        cons(
-            [
-                sym("if"),
-                [sym("=="), sym("sub"), 120],
-                [sym("tailcall"), "rt_w1d_raws_at", sym("col"), sym("idx"), 0]
-            ],
-            a6
-        )
-        if (al_truthy(caps.get("has-f64s")) and (not (rt_set.get("rt_w1d_raws_at") is None)))
-        else a6
-    )
-    a8 = (
-        cons(
-            [sym("if"), [sym("=="), sym("sub"), 104], [sym("tailcall"), "rt_b_vec_ref", sym("col"), sym("idx")]],
-            a7
-        )
-        if (al_truthy(caps.get("has-vec")) and (not (rt_set.get("rt_b_vec_ref") is None)))
-        else a7
-    )
+    a0 = xa_be_wasm_diet_arm(caps.get("has-u8v"), rt_set, "rt_b_u8_vec_ref", [
+        sym("if"),
+        [sym("=="), sym("sub"), 248],
+        [sym("tailcall"), "rt_b_u8_vec_ref", sym("col"), sym("idx")]
+    ], None)
+    a1 = xa_be_wasm_diet_arm(caps.get("has-i32v"), rt_set, "rt_b_i32_vec_ref", [
+        sym("if"),
+        [sym("=="), sym("sub"), 184],
+        [sym("tailcall"), "rt_b_i32_vec_ref", sym("col"), sym("idx")]
+    ], a0)
+    a2 = xa_be_wasm_diet_arm(caps.get("has-f32v"), rt_set, "rt_b_f32_vec_ref", [
+        sym("if"),
+        [sym("=="), sym("sub"), 88],
+        [sym("tailcall"), "rt_b_f32_vec_ref", sym("col"), sym("idx")]
+    ], a1)
+    a3 = xa_be_wasm_diet_arm(caps.get("has-f64v"), rt_set, "rt_b_f64_vec_ref", [
+        sym("if"),
+        [sym("=="), sym("sub"), 56],
+        [sym("tailcall"), "rt_b_f64_vec_ref", sym("col"), sym("idx")]
+    ], a2)
+    a4 = xa_be_wasm_diet_arm(caps.get("has-i64v"), rt_set, "rt_b_i64_vec_ref", [
+        sym("if"),
+        [sym("=="), sym("sub"), 136],
+        [sym("tailcall"), "rt_b_i64_vec_ref", sym("col"), sym("idx")]
+    ], a3)
+    a5 = xa_be_wasm_diet_arm(caps.get("has-slice"), rt_set, "rt_b_slice_ref", [
+        sym("if"),
+        [sym("=="), sym("sub"), 200],
+        [sym("tailcall"), "rt_b_slice_ref", sym("col"), sym("idx")]
+    ], a4)
+    a6 = xa_be_wasm_diet_arm(caps.get("has-i64s"), rt_set, "rt_w1d_raws_at", [
+        sym("if"),
+        [sym("=="), sym("sub"), 152],
+        [sym("tailcall"), "rt_w1d_raws_at", sym("col"), sym("idx"), 1]
+    ], a5)
+    a7 = xa_be_wasm_diet_arm(caps.get("has-f64s"), rt_set, "rt_w1d_raws_at", [
+        sym("if"),
+        [sym("=="), sym("sub"), 120],
+        [sym("tailcall"), "rt_w1d_raws_at", sym("col"), sym("idx"), 0]
+    ], a6)
+    a8 = xa_be_wasm_diet_arm(caps.get("has-vec"), rt_set, "rt_b_vec_ref", [sym("if"), [sym("=="), sym("sub"), 104], [sym("tailcall"), "rt_b_vec_ref", sym("col"), sym("idx")]], a7)
     return [
         sym("routine"),
         "rt_b_at",
@@ -2825,19 +2924,8 @@ def xa_be_wasm_diet_at_routine(caps, rt_set):
 # Subtype-pruned `rt_b_str` omitting `rt_b_f64_to_str` and `rt_b_slice_to_string` when unconstructible.
 # local
 def xa_be_wasm_diet_str_routine(caps, rt_set):
-    a0 = (
-        [[sym("if"), [sym("=="), sym("sub"), 216], [sym("tailcall"), "rt_b_f64_to_str", sym("x")]]]
-        if (al_truthy(caps.get("has-f64")) and (not (rt_set.get("rt_b_f64_to_str") is None)))
-        else None
-    )
-    a1 = (
-        cons(
-            [sym("if"), [sym("=="), sym("sub"), 200], [sym("tailcall"), "rt_b_slice_to_string", sym("x")]],
-            a0
-        )
-        if (al_truthy(caps.get("has-slice")) and (not (rt_set.get("rt_b_slice_to_string") is None)))
-        else a0
-    )
+    a0 = xa_be_wasm_diet_arm(caps.get("has-f64"), rt_set, "rt_b_f64_to_str", [sym("if"), [sym("=="), sym("sub"), 216], [sym("tailcall"), "rt_b_f64_to_str", sym("x")]], None)
+    a1 = xa_be_wasm_diet_arm(caps.get("has-slice"), rt_set, "rt_b_slice_to_string", [sym("if"), [sym("=="), sym("sub"), 200], [sym("tailcall"), "rt_b_slice_to_string", sym("x")]], a0)
     return [
         sym("routine"),
         "rt_b_str",
@@ -2910,90 +2998,12 @@ def xa_be_wasm_diet_fmt_inner_routine(caps, rt_set):
         if al_truthy(caps.get("has-slice"))
         else noop
     )
-    map_arm = (
-        [
-            sym("if"),
-            [sym("=="), sym("sub"), 168],
-            [
-                sym("tailcall"),
-                "rt_w1d_fmt_tag_len",
-                [sym("data"), "rt_d_fmt_map_pfx"],
-                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 8]
-            ]
-        ]
-        if al_truthy(caps.get("has-map"))
-        else noop
-    )
-    i64v_arm = (
-        [
-            sym("if"),
-            [sym("=="), sym("sub"), 136],
-            [
-                sym("tailcall"),
-                "rt_w1d_fmt_tag_len",
-                [sym("data"), "rt_d_fmt_i64v_pfx"],
-                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 8]
-            ]
-        ]
-        if al_truthy(caps.get("has-i64v"))
-        else noop
-    )
-    f64v_arm = (
-        [
-            sym("if"),
-            [sym("=="), sym("sub"), 56],
-            [
-                sym("tailcall"),
-                "rt_w1d_fmt_tag_len",
-                [sym("data"), "rt_d_fmt_f64v_pfx"],
-                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 8]
-            ]
-        ]
-        if al_truthy(caps.get("has-f64v"))
-        else noop
-    )
-    f32v_arm = (
-        [
-            sym("if"),
-            [sym("=="), sym("sub"), 88],
-            [
-                sym("tailcall"),
-                "rt_w1d_fmt_tag_len",
-                [sym("data"), "rt_d_fmt_f32v_pfx"],
-                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 8]
-            ]
-        ]
-        if al_truthy(caps.get("has-f32v"))
-        else noop
-    )
-    i32v_arm = (
-        [
-            sym("if"),
-            [sym("=="), sym("sub"), 184],
-            [
-                sym("tailcall"),
-                "rt_w1d_fmt_tag_len",
-                [sym("data"), "rt_d_fmt_i32v_pfx"],
-                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 8]
-            ]
-        ]
-        if al_truthy(caps.get("has-i32v"))
-        else noop
-    )
-    u8v_arm = (
-        [
-            sym("if"),
-            [sym("=="), sym("sub"), 248],
-            [
-                sym("tailcall"),
-                "rt_w1d_fmt_tag_len",
-                [sym("data"), "rt_d_fmt_u8v_pfx"],
-                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 8]
-            ]
-        ]
-        if al_truthy(caps.get("has-u8v"))
-        else noop
-    )
+    map_arm = xa_be_wasm_diet_fmt_tag_arm(caps, "has-map", 168, "rt_d_fmt_map_pfx", 8)
+    i64v_arm = xa_be_wasm_diet_fmt_tag_arm(caps, "has-i64v", 136, "rt_d_fmt_i64v_pfx", 8)
+    f64v_arm = xa_be_wasm_diet_fmt_tag_arm(caps, "has-f64v", 56, "rt_d_fmt_f64v_pfx", 8)
+    f32v_arm = xa_be_wasm_diet_fmt_tag_arm(caps, "has-f32v", 88, "rt_d_fmt_f32v_pfx", 8)
+    i32v_arm = xa_be_wasm_diet_fmt_tag_arm(caps, "has-i32v", 184, "rt_d_fmt_i32v_pfx", 8)
+    u8v_arm = xa_be_wasm_diet_fmt_tag_arm(caps, "has-u8v", 248, "rt_d_fmt_u8v_pfx", 8)
     pid_arm = (
         [
             sym("if"),
@@ -3018,20 +3028,7 @@ def xa_be_wasm_diet_fmt_inner_routine(caps, rt_set):
         if al_truthy(caps.get("has-pid"))
         else noop
     )
-    eb_arm = (
-        [
-            sym("if"),
-            [sym("=="), sym("sub"), 64],
-            [
-                sym("tailcall"),
-                "rt_w1d_fmt_tag_len",
-                [sym("data"), "rt_d_fmt_eb_pfx"],
-                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 24]
-            ]
-        ]
-        if al_truthy(caps.get("has-ext-bytes"))
-        else noop
-    )
+    eb_arm = xa_be_wasm_diet_fmt_tag_arm(caps, "has-ext-bytes", 64, "rt_d_fmt_eb_pfx", 24)
     vec_arm = (
         [
             sym("if"),
@@ -3423,361 +3420,266 @@ def xa_be_wasm_diet_hamt_routines(rt_set):
     )
     return xa_append_fast(p0, g0)
 
+# Build one typed-vector comparison arm for `rt_w1d_key_cmp_atom` (gated on `cap-k` in `caps`).
+# local
+def xa_be_wasm_diet_cmp_vec_arm(caps, cap_k, rank, step):
+    if (not al_truthy(caps.get(cap_k))):
+        return [sym("set!"), sym("ra"), sym("ra")]
+    else:
+        return [
+            sym("if"),
+            [sym("=="), sym("ra"), rank],
+            [
+                sym("let*"),
+                [
+                    [sym("oa"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]]],
+                    [sym("ob"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]]],
+                    [sym("la"), sym("i64"), [sym("load"), sym("i64"), sym("oa"), 8]],
+                    [sym("lb"), sym("i64"), [sym("load"), sym("i64"), sym("ob"), 8]]
+                ],
+                [sym("if"), [sym("<"), sym("la"), sym("lb")], [sym("ret"), -1]],
+                [sym("if"), [sym(">"), sym("la"), sym("lb")], [sym("ret"), 1]],
+                [
+                    sym("let"),
+                    [[sym("i"), sym("i64"), 0]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("i"), sym("la")],
+                        step,
+                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                    ]
+                ],
+                [sym("ret"), 0]
+            ]
+        ]
+
 # Subtype-pruned `rt_w1d_key_cmp_atom` omitting unconstructible vector/slice/float/symbol arms and avoiding `rt_b_str`
 # on rank-10 atoms when `has-pid` is false (`#<fn>` < `#<future>` < `#<obj>` matches `rt_b_str` order exactly).
-# All arm templates live in one quoted list (>= 128 cells) so they pack into the lazy static quote DAG (zero init-prefix cost).
 # local
 def xa_be_wasm_diet_key_cmp_atom_routine(caps):
-    tpl = [
-        [sym("set!"), sym("ra"), sym("ra")],
-        [
-            sym("if"),
-            [sym("=="), sym("ra"), 1],
-            [
-                sym("tailcall"),
-                "rt_w1d_cmp_f64",
-                [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]], 8],
-                [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]], 8]
-            ]
-        ],
-        [
-            sym("if"),
-            [sym("=="), sym("ra"), 3],
-            [
-                sym("let"),
-                [
-                    [sym("sa"), sym("val"), [sym("call"), "rt_b_symbol_to_string", sym("a")]],
-                    [sym("sb"), sym("val"), [sym("call"), "rt_b_symbol_to_string", sym("b")]]
-                ],
-                [sym("tailcall"), "rt_w1d_cmp_str", sym("sa"), sym("sb")]
-            ]
-        ],
-        [
-            sym("if"),
-            [sym("=="), sym("ra"), 8],
-            [
-                sym("let*"),
-                [
-                    [sym("oa"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]]],
-                    [sym("ob"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]]],
-                    [sym("sa"), sym("val"), [sym("load"), sym("val"), sym("oa"), 8]],
-                    [sym("sb"), sym("val"), [sym("load"), sym("val"), sym("ob"), 8]]
-                ],
-                [
-                    sym("tailcall"),
-                    "rt_w1d_cmp_bytes",
-                    [
-                        sym("+"),
-                        [sym("-"), [sym("val->i64"), sym("sa")], 2],
-                        [sym("+"), 16, [sym("load"), sym("i64"), sym("oa"), 16]]
-                    ],
-                    [sym("load"), sym("i64"), sym("oa"), 24],
-                    [
-                        sym("+"),
-                        [sym("-"), [sym("val->i64"), sym("sb")], 2],
-                        [sym("+"), 16, [sym("load"), sym("i64"), sym("ob"), 16]]
-                    ],
-                    [sym("load"), sym("i64"), sym("ob"), 24]
-                ]
-            ]
-        ],
-        [
-            sym("if"),
-            [sym("=="), sym("ra"), 9],
-            [
-                sym("let*"),
-                [
-                    [sym("oa"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]]],
-                    [sym("ob"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]]],
-                    [sym("la"), sym("i64"), [sym("load"), sym("i64"), sym("oa"), 8]],
-                    [sym("lb"), sym("i64"), [sym("load"), sym("i64"), sym("ob"), 8]]
-                ],
-                [sym("if"), [sym("<"), sym("la"), sym("lb")], [sym("ret"), -1]],
-                [sym("if"), [sym(">"), sym("la"), sym("lb")], [sym("ret"), 1]],
-                [
-                    sym("let"),
-                    [[sym("i"), sym("i64"), 0]],
-                    [
-                        sym("while"),
-                        [sym("<"), sym("i"), sym("la")],
-                        [
-                            sym("let"),
-                            [
-                                [sym("va"), sym("i64"), [sym("loadx"), sym("i64"), sym("oa"), sym("i"), 8, 16]],
-                                [sym("vb"), sym("i64"), [sym("loadx"), sym("i64"), sym("ob"), sym("i"), 8, 16]]
-                            ],
-                            [sym("if"), [sym("<"), sym("va"), sym("vb")], [sym("ret"), -1]],
-                            [sym("if"), [sym(">"), sym("va"), sym("vb")], [sym("ret"), 1]]
-                        ],
-                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
-                    ]
-                ],
-                [sym("ret"), 0]
-            ]
-        ],
-        [
-            sym("if"),
-            [sym("=="), sym("ra"), 11],
-            [
-                sym("let*"),
-                [
-                    [sym("oa"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]]],
-                    [sym("ob"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]]],
-                    [sym("la"), sym("i64"), [sym("load"), sym("i64"), sym("oa"), 8]],
-                    [sym("lb"), sym("i64"), [sym("load"), sym("i64"), sym("ob"), 8]]
-                ],
-                [sym("if"), [sym("<"), sym("la"), sym("lb")], [sym("ret"), -1]],
-                [sym("if"), [sym(">"), sym("la"), sym("lb")], [sym("ret"), 1]],
-                [
-                    sym("let"),
-                    [[sym("i"), sym("i64"), 0]],
-                    [
-                        sym("while"),
-                        [sym("<"), sym("i"), sym("la")],
-                        [
-                            sym("let"),
-                            [
-                                [
-                                    sym("cf"),
-                                    sym("i64"),
-                                    [
-                                        sym("call"),
-                                        "rt_w1d_cmp_f64",
-                                        [sym("loadx"), sym("f64"), sym("oa"), sym("i"), 8, 16],
-                                        [sym("loadx"), sym("f64"), sym("ob"), sym("i"), 8, 16]
-                                    ]
-                                ]
-                            ],
-                            [sym("if"), [sym("!="), sym("cf"), 0], [sym("ret"), sym("cf")]]
-                        ],
-                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
-                    ]
-                ],
-                [sym("ret"), 0]
-            ]
-        ],
-        [
-            sym("if"),
-            [sym("=="), sym("ra"), 12],
-            [
-                sym("let*"),
-                [
-                    [sym("oa"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]]],
-                    [sym("ob"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]]],
-                    [sym("la"), sym("i64"), [sym("load"), sym("i64"), sym("oa"), 8]],
-                    [sym("lb"), sym("i64"), [sym("load"), sym("i64"), sym("ob"), 8]]
-                ],
-                [sym("if"), [sym("<"), sym("la"), sym("lb")], [sym("ret"), -1]],
-                [sym("if"), [sym(">"), sym("la"), sym("lb")], [sym("ret"), 1]],
-                [
-                    sym("let"),
-                    [[sym("i"), sym("i64"), 0]],
-                    [
-                        sym("while"),
-                        [sym("<"), sym("i"), sym("la")],
-                        [
-                            sym("let"),
-                            [
-                                [
-                                    sym("cf"),
-                                    sym("i64"),
-                                    [
-                                        sym("call"),
-                                        "rt_w1d_cmp_f64",
-                                        [sym("f32->f64"), [sym("loadx"), sym("f32"), sym("oa"), sym("i"), 4, 16]],
-                                        [sym("f32->f64"), [sym("loadx"), sym("f32"), sym("ob"), sym("i"), 4, 16]]
-                                    ]
-                                ]
-                            ],
-                            [sym("if"), [sym("!="), sym("cf"), 0], [sym("ret"), sym("cf")]]
-                        ],
-                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
-                    ]
-                ],
-                [sym("ret"), 0]
-            ]
-        ],
-        [
-            sym("if"),
-            [sym("=="), sym("ra"), 13],
-            [
-                sym("let*"),
-                [
-                    [sym("oa"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]]],
-                    [sym("ob"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]]],
-                    [sym("la"), sym("i64"), [sym("load"), sym("i64"), sym("oa"), 8]],
-                    [sym("lb"), sym("i64"), [sym("load"), sym("i64"), sym("ob"), 8]]
-                ],
-                [sym("if"), [sym("<"), sym("la"), sym("lb")], [sym("ret"), -1]],
-                [sym("if"), [sym(">"), sym("la"), sym("lb")], [sym("ret"), 1]],
-                [
-                    sym("let"),
-                    [[sym("i"), sym("i64"), 0]],
-                    [
-                        sym("while"),
-                        [sym("<"), sym("i"), sym("la")],
-                        [
-                            sym("let"),
-                            [
-                                [
-                                    sym("va"),
-                                    sym("i64"),
-                                    [sym("sext"), sym("i64"), [sym("loadx"), sym("i32"), sym("oa"), sym("i"), 4, 16]]
-                                ],
-                                [
-                                    sym("vb"),
-                                    sym("i64"),
-                                    [sym("sext"), sym("i64"), [sym("loadx"), sym("i32"), sym("ob"), sym("i"), 4, 16]]
-                                ]
-                            ],
-                            [sym("if"), [sym("<"), sym("va"), sym("vb")], [sym("ret"), -1]],
-                            [sym("if"), [sym(">"), sym("va"), sym("vb")], [sym("ret"), 1]]
-                        ],
-                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
-                    ]
-                ],
-                [sym("ret"), 0]
-            ]
-        ],
-        [
-            sym("if"),
-            [sym("=="), sym("ra"), 14],
-            [
-                sym("let*"),
-                [
-                    [sym("oa"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]]],
-                    [sym("ob"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]]],
-                    [sym("la"), sym("i64"), [sym("load"), sym("i64"), sym("oa"), 8]],
-                    [sym("lb"), sym("i64"), [sym("load"), sym("i64"), sym("ob"), 8]]
-                ],
-                [sym("if"), [sym("<"), sym("la"), sym("lb")], [sym("ret"), -1]],
-                [sym("if"), [sym(">"), sym("la"), sym("lb")], [sym("ret"), 1]],
-                [
-                    sym("let"),
-                    [[sym("i"), sym("i64"), 0]],
-                    [
-                        sym("while"),
-                        [sym("<"), sym("i"), sym("la")],
-                        [
-                            sym("let"),
-                            [
-                                [
-                                    sym("va"),
-                                    sym("i64"),
-                                    [sym("zext"), sym("i64"), [sym("loadx"), sym("i8"), sym("oa"), sym("i"), 1, 16]]
-                                ],
-                                [
-                                    sym("vb"),
-                                    sym("i64"),
-                                    [sym("zext"), sym("i64"), [sym("loadx"), sym("i8"), sym("ob"), sym("i"), 1, 16]]
-                                ]
-                            ],
-                            [sym("if"), [sym("<"), sym("va"), sym("vb")], [sym("ret"), -1]],
-                            [sym("if"), [sym(">"), sym("va"), sym("vb")], [sym("ret"), 1]]
-                        ],
-                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
-                    ]
-                ],
-                [sym("ret"), 0]
-            ]
-        ],
-        [
-            sym("let*"),
-            [
-                [sym("sa"), sym("val"), [sym("call"), "rt_b_str", sym("a")]],
-                [sym("sb"), sym("val"), [sym("call"), "rt_b_str", sym("b")]]
-            ],
-            [sym("tailcall"), "rt_w1d_cmp_str", sym("sa"), sym("sb")]
-        ],
-        [
-            sym("let*"),
-            [
-                [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
-                [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]],
-                [sym("ta"), sym("i64"), [sym("and"), sym("wa"), 7]],
-                [sym("tb"), sym("i64"), [sym("and"), sym("wb"), 7]],
-                [
-                    sym("ka"),
-                    sym("i64"),
-                    [
-                        sym("if"),
-                        [sym("=="), sym("ta"), 4],
-                        0,
-                        [
-                            sym("if"),
-                            [
-                                sym("and"),
-                                [sym("=="), sym("ta"), 5],
-                                [
-                                    sym("=="),
-                                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5]], 0], 248],
-                                    176
-                                ]
-                            ],
-                            1,
-                            2
-                        ]
-                    ]
-                ],
-                [
-                    sym("kb"),
-                    sym("i64"),
-                    [
-                        sym("if"),
-                        [sym("=="), sym("tb"), 4],
-                        0,
-                        [
-                            sym("if"),
-                            [
-                                sym("and"),
-                                [sym("=="), sym("tb"), 5],
-                                [
-                                    sym("=="),
-                                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wb"), 5]], 0], 248],
-                                    176
-                                ]
-                            ],
-                            1,
-                            2
-                        ]
-                    ]
-                ]
-            ],
-            [
-                sym("ret"),
-                [
-                    sym("if"),
-                    [sym("<"), sym("ka"), sym("kb")],
-                    -1,
-                    [sym("if"), [sym(">"), sym("ka"), sym("kb")], 1, 0]
-                ]
-            ]
-        ],
-        [[sym("a"), sym("val")], [sym("b"), sym("val")], [sym("ra"), sym("i64")]],
-        [sym("i64")],
-        [sym("if"), [sym("=="), sym("ra"), 0], [sym("tailcall"), "rt_w1d_cmp_num", sym("a"), sym("b")]],
-        [sym("if"), [sym("=="), sym("ra"), 2], [sym("tailcall"), "rt_w1d_cmp_str", sym("a"), sym("b")]],
-        [sym("if"), [sym("=="), sym("ra"), 4], [sym("ret"), 0]]
-    ]
-    noop = nth(0, tpl)
+    noop = [sym("set!"), sym("ra"), sym("ra")]
     return [
         sym("routine"),
         "rt_w1d_key_cmp_atom",
-        nth(11, tpl),
+        [[sym("a"), sym("val")], [sym("b"), sym("val")], [sym("ra"), sym("i64")]],
         sym("->"),
-        nth(12, tpl),
-        nth(13, tpl),
-        (nth(1, tpl) if al_truthy(caps.get("has-f64")) else noop),
-        nth(14, tpl),
-        (nth(2, tpl) if al_truthy(caps.get("uses-syms")) else noop),
-        nth(15, tpl),
-        (nth(3, tpl) if al_truthy(caps.get("has-slice")) else noop),
-        (nth(4, tpl) if al_truthy(caps.get("has-i64v")) else noop),
-        (nth(5, tpl) if al_truthy(caps.get("has-f64v")) else noop),
-        (nth(6, tpl) if al_truthy(caps.get("has-f32v")) else noop),
-        (nth(7, tpl) if al_truthy(caps.get("has-i32v")) else noop),
-        (nth(8, tpl) if al_truthy(caps.get("has-u8v")) else noop),
-        (nth(9, tpl) if al_truthy(caps.get("has-pid")) else nth(10, tpl))
+        [sym("i64")],
+        [sym("if"), [sym("=="), sym("ra"), 0], [sym("tailcall"), "rt_w1d_cmp_num", sym("a"), sym("b")]],
+        (
+            [
+                sym("if"),
+                [sym("=="), sym("ra"), 1],
+                [
+                    sym("tailcall"),
+                    "rt_w1d_cmp_f64",
+                    [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]], 8],
+                    [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]], 8]
+                ]
+            ]
+            if al_truthy(caps.get("has-f64"))
+            else noop
+        ),
+        [sym("if"), [sym("=="), sym("ra"), 2], [sym("tailcall"), "rt_w1d_cmp_str", sym("a"), sym("b")]],
+        (
+            [
+                sym("if"),
+                [sym("=="), sym("ra"), 3],
+                [
+                    sym("let"),
+                    [
+                        [sym("sa"), sym("val"), [sym("call"), "rt_b_symbol_to_string", sym("a")]],
+                        [sym("sb"), sym("val"), [sym("call"), "rt_b_symbol_to_string", sym("b")]]
+                    ],
+                    [sym("tailcall"), "rt_w1d_cmp_str", sym("sa"), sym("sb")]
+                ]
+            ]
+            if al_truthy(caps.get("uses-syms"))
+            else noop
+        ),
+        [sym("if"), [sym("=="), sym("ra"), 4], [sym("ret"), 0]],
+        (
+            [
+                sym("if"),
+                [sym("=="), sym("ra"), 8],
+                [
+                    sym("let*"),
+                    [
+                        [sym("oa"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]]],
+                        [sym("ob"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]]],
+                        [sym("sa"), sym("val"), [sym("load"), sym("val"), sym("oa"), 8]],
+                        [sym("sb"), sym("val"), [sym("load"), sym("val"), sym("ob"), 8]]
+                    ],
+                    [
+                        sym("tailcall"),
+                        "rt_w1d_cmp_bytes",
+                        [
+                            sym("+"),
+                            [sym("-"), [sym("val->i64"), sym("sa")], 2],
+                            [sym("+"), 16, [sym("load"), sym("i64"), sym("oa"), 16]]
+                        ],
+                        [sym("load"), sym("i64"), sym("oa"), 24],
+                        [
+                            sym("+"),
+                            [sym("-"), [sym("val->i64"), sym("sb")], 2],
+                            [sym("+"), 16, [sym("load"), sym("i64"), sym("ob"), 16]]
+                        ],
+                        [sym("load"), sym("i64"), sym("ob"), 24]
+                    ]
+                ]
+            ]
+            if al_truthy(caps.get("has-slice"))
+            else noop
+        ),
+        xa_be_wasm_diet_cmp_vec_arm(caps, "has-i64v", 9, [
+            sym("let"),
+            [
+                [sym("va"), sym("i64"), [sym("loadx"), sym("i64"), sym("oa"), sym("i"), 8, 16]],
+                [sym("vb"), sym("i64"), [sym("loadx"), sym("i64"), sym("ob"), sym("i"), 8, 16]]
+            ],
+            [sym("if"), [sym("<"), sym("va"), sym("vb")], [sym("ret"), -1]],
+            [sym("if"), [sym(">"), sym("va"), sym("vb")], [sym("ret"), 1]]
+        ]),
+        xa_be_wasm_diet_cmp_vec_arm(caps, "has-f64v", 11, [
+            sym("let"),
+            [
+                [
+                    sym("cf"),
+                    sym("i64"),
+                    [
+                        sym("call"),
+                        "rt_w1d_cmp_f64",
+                        [sym("loadx"), sym("f64"), sym("oa"), sym("i"), 8, 16],
+                        [sym("loadx"), sym("f64"), sym("ob"), sym("i"), 8, 16]
+                    ]
+                ]
+            ],
+            [sym("if"), [sym("!="), sym("cf"), 0], [sym("ret"), sym("cf")]]
+        ]),
+        xa_be_wasm_diet_cmp_vec_arm(caps, "has-f32v", 12, [
+            sym("let"),
+            [
+                [
+                    sym("cf"),
+                    sym("i64"),
+                    [
+                        sym("call"),
+                        "rt_w1d_cmp_f64",
+                        [sym("f32->f64"), [sym("loadx"), sym("f32"), sym("oa"), sym("i"), 4, 16]],
+                        [sym("f32->f64"), [sym("loadx"), sym("f32"), sym("ob"), sym("i"), 4, 16]]
+                    ]
+                ]
+            ],
+            [sym("if"), [sym("!="), sym("cf"), 0], [sym("ret"), sym("cf")]]
+        ]),
+        xa_be_wasm_diet_cmp_vec_arm(caps, "has-i32v", 13, [
+            sym("let"),
+            [
+                [
+                    sym("va"),
+                    sym("i64"),
+                    [sym("sext"), sym("i64"), [sym("loadx"), sym("i32"), sym("oa"), sym("i"), 4, 16]]
+                ],
+                [
+                    sym("vb"),
+                    sym("i64"),
+                    [sym("sext"), sym("i64"), [sym("loadx"), sym("i32"), sym("ob"), sym("i"), 4, 16]]
+                ]
+            ],
+            [sym("if"), [sym("<"), sym("va"), sym("vb")], [sym("ret"), -1]],
+            [sym("if"), [sym(">"), sym("va"), sym("vb")], [sym("ret"), 1]]
+        ]),
+        xa_be_wasm_diet_cmp_vec_arm(caps, "has-u8v", 14, [
+            sym("let"),
+            [
+                [
+                    sym("va"),
+                    sym("i64"),
+                    [sym("zext"), sym("i64"), [sym("loadx"), sym("i8"), sym("oa"), sym("i"), 1, 16]]
+                ],
+                [
+                    sym("vb"),
+                    sym("i64"),
+                    [sym("zext"), sym("i64"), [sym("loadx"), sym("i8"), sym("ob"), sym("i"), 1, 16]]
+                ]
+            ],
+            [sym("if"), [sym("<"), sym("va"), sym("vb")], [sym("ret"), -1]],
+            [sym("if"), [sym(">"), sym("va"), sym("vb")], [sym("ret"), 1]]
+        ]),
+        (
+            [
+                sym("let*"),
+                [
+                    [sym("sa"), sym("val"), [sym("call"), "rt_b_str", sym("a")]],
+                    [sym("sb"), sym("val"), [sym("call"), "rt_b_str", sym("b")]]
+                ],
+                [sym("tailcall"), "rt_w1d_cmp_str", sym("sa"), sym("sb")]
+            ]
+            if al_truthy(caps.get("has-pid"))
+            else [
+                sym("let*"),
+                [
+                    [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
+                    [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]],
+                    [sym("ta"), sym("i64"), [sym("and"), sym("wa"), 7]],
+                    [sym("tb"), sym("i64"), [sym("and"), sym("wb"), 7]],
+                    [
+                        sym("ka"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [sym("=="), sym("ta"), 4],
+                            0,
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym("=="), sym("ta"), 5],
+                                    [
+                                        sym("=="),
+                                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5]], 0], 248],
+                                        176
+                                    ]
+                                ],
+                                1,
+                                2
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("kb"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [sym("=="), sym("tb"), 4],
+                            0,
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym("=="), sym("tb"), 5],
+                                    [
+                                        sym("=="),
+                                        [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wb"), 5]], 0], 248],
+                                        176
+                                    ]
+                                ],
+                                1,
+                                2
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    sym("ret"),
+                    [
+                        sym("if"),
+                        [sym("<"), sym("ka"), sym("kb")],
+                        -1,
+                        [sym("if"), [sym(">"), sym("ka"), sym("kb")], 1, 0]
+                    ]
+                ]
+            ]
+        )
     ]
 
 # Compact Wasm32 f32 dot/sum kernels without software FMA or dead AVX2 tiled branches.
@@ -5278,11 +5180,526 @@ def xa_be_wasm_diet_compact_fbip_beam_routines():
         ]
     ]
 
-# Compact Wasm32 Cheney GC scanners under `--wasm-compact`: delegates to `rt_w1s_gc_scan_obj_{minor,2gen}`,
-# replacing ~5.5 KiB of unrolled SIMD copy trees with two compact 10-line loops (exact 2-gen GC semantics).
+# Compact deduplicated 2-gen Wasm32 GC scanners under `--wasm-compact`: replaces 6 unrolled SIMD copy ladders,
+# duplicate minor/major root/frame/remset walkers, and dead Linux JIT root chains while keeping exact 2-gen GC semantics.
 # local
 def xa_be_wasm_diet_compact_gc_loops():
     return [
+        [
+            sym("routine"),
+            "rt_w1s_gc_copy_2gen",
+            [
+                [sym("v"), sym("i64")],
+                [sym("ns"), sym("i64")],
+                [sym("ne"), sym("i64")],
+                [sym("os"), sym("i64")],
+                [sym("oe"), sym("i64")],
+                [sym("to_slot"), sym("i64")],
+                [sym("is_maj"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("tg"), sym("i64"), [sym("and"), sym("v"), 7]]],
+                [sym("if"), [sym("u>="), [sym("-"), sym("tg"), 1], 6], [sym("ret"), sym("v")]],
+                [
+                    sym("let*"),
+                    [
+                        [sym("obj"), sym("i64"), [sym("-"), sym("v"), sym("tg")]],
+                        [
+                            sym("nsz"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [sym("and"), [sym("!="), sym("ns"), 0], [sym("u>"), sym("ne"), sym("ns")]],
+                                [sym("-"), sym("ne"), sym("ns")],
+                                0
+                            ]
+                        ],
+                        [
+                            sym("osz"),
+                            sym("i64"),
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym("!="), sym("is_maj"), 0],
+                                    [sym("!="), sym("os"), 0],
+                                    [sym("u>"), sym("oe"), sym("os")]
+                                ],
+                                [sym("-"), sym("oe"), sym("os")],
+                                0
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [
+                            sym("not"),
+                            [
+                                sym("or"),
+                                [sym("u<"), [sym("-"), sym("obj"), sym("os")], sym("osz")],
+                                [sym("u<"), [sym("-"), sym("obj"), sym("ns")], sym("nsz")]
+                            ]
+                        ],
+                        [sym("ret"), sym("v")]
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("hdr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 0]]],
+                        [
+                            sym("if"),
+                            [sym("!="), [sym("and"), sym("hdr"), 1], 0],
+                            [sym("ret"), [sym("or"), [sym("-"), sym("hdr"), 1], sym("tg")]]
+                        ],
+                        [
+                            sym("let"),
+                            [
+                                [sym("totb"), sym("i64"), [sym("shr"), sym("hdr"), 8]],
+                                [sym("dst"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("to_slot")], 0]]
+                            ],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("to_slot")],
+                                0,
+                                [sym("+"), sym("dst"), sym("totb")]
+                            ],
+                            [sym("memcpy"), [sym("i64->ptr"), sym("dst")], [sym("i64->ptr"), sym("obj")], sym("totb")],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("obj")], 0, [sym("or"), sym("dst"), 1]],
+                            [sym("ret"), [sym("or"), sym("dst"), sym("tg")]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_gc_scan_range_2gen",
+            [
+                [sym("s_i"), sym("i64")],
+                [sym("e_i"), sym("i64")],
+                [sym("ns"), sym("i64")],
+                [sym("ne"), sym("i64")],
+                [sym("os"), sym("i64")],
+                [sym("oe"), sym("i64")],
+                [sym("to_slot"), sym("i64")],
+                [sym("is_maj"), sym("i64")]
+            ],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("cur"), sym("i64"), sym("s_i")]],
+                [
+                    sym("while"),
+                    [sym("u<"), sym("cur"), sym("e_i")],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("ov"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0]],
+                            [sym("tg"), sym("i64"), [sym("and"), sym("ov"), 7]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("u<"), [sym("-"), sym("tg"), 1], 6],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("nv"),
+                                        sym("i64"),
+                                        [
+                                            sym("call"),
+                                            "rt_w1s_gc_copy_2gen",
+                                            sym("ov"),
+                                            sym("ns"),
+                                            sym("ne"),
+                                            sym("os"),
+                                            sym("oe"),
+                                            sym("to_slot"),
+                                            sym("is_maj")
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("!="), sym("nv"), sym("ov")],
+                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0, sym("nv")]
+                                ]
+                            ]
+                        ]
+                    ],
+                    [sym("set!"), sym("cur"), [sym("+"), sym("cur"), 8]]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_wasm_gc_scan_fp",
+            [
+                [sym("fp_in"), sym("i64")],
+                [sym("ns"), sym("i64")],
+                [sym("ne"), sym("i64")],
+                [sym("os"), sym("i64")],
+                [sym("oe"), sym("i64")],
+                [sym("to_slot"), sym("i64")],
+                [sym("is_maj"), sym("i64")]
+            ],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("fp"), sym("i64"), sym("fp_in")]],
+                [
+                    sym("while"),
+                    [sym("and"), [sym("!="), sym("fp"), 0], [sym("=="), [sym("and"), sym("fp"), 7], 0]],
+                    [
+                        sym("let"),
+                        [[sym("nsl"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("fp"), 8]], 0]]],
+                        [
+                            sym("if"),
+                            [sym("and"), [sym(">"), sym("nsl"), 0], [sym("<"), sym("nsl"), 65536]],
+                            [
+                                sym("call-void"),
+                                "rt_w1s_gc_scan_range_2gen",
+                                [sym("-"), sym("fp"), [sym("shl"), [sym("+"), sym("nsl"), 1], 3]],
+                                [sym("-"), sym("fp"), 8],
+                                sym("ns"),
+                                sym("ne"),
+                                sym("os"),
+                                sym("oe"),
+                                sym("to_slot"),
+                                sym("is_maj")
+                            ]
+                        ]
+                    ],
+                    [sym("set!"), sym("fp"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("fp")], 0]]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_gc_scan_all_roots",
+            [
+                [sym("tc"), sym("i64")],
+                [sym("ns"), sym("i64")],
+                [sym("ne"), sym("i64")],
+                [sym("os"), sym("i64")],
+                [sym("oe"), sym("i64")],
+                [sym("to_slot"), sym("i64")],
+                [sym("is_maj"), sym("i64")],
+                [sym("scan_rem"), sym("i64")]
+            ],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("call-void"),
+                "rt_wasm_gc_scan_fp",
+                [sym("fp-get")],
+                sym("ns"),
+                sym("ne"),
+                sym("os"),
+                sym("oe"),
+                sym("to_slot"),
+                sym("is_maj")
+            ],
+            [
+                sym("let"),
+                [[sym("seg"), sym("i64"), [sym("tc-load"), sym("ffi-saved-fp")]]],
+                [
+                    sym("while"),
+                    [sym("and"), [sym("!="), sym("seg"), 0], [sym("=="), [sym("and"), sym("seg"), 7], 0]],
+                    [
+                        sym("call-void"),
+                        "rt_wasm_gc_scan_fp",
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("seg")], 8],
+                        sym("ns"),
+                        sym("ne"),
+                        sym("os"),
+                        sym("oe"),
+                        sym("to_slot"),
+                        sym("is_maj")
+                    ],
+                    [sym("set!"), sym("seg"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("seg")], 0]]
+                ]
+            ],
+            [
+                sym("call-void"),
+                "rt_w1s_gc_scan_range_2gen",
+                [sym("+"), sym("tc"), 232],
+                [sym("+"), sym("tc"), 264],
+                sym("ns"),
+                sym("ne"),
+                sym("os"),
+                sym("oe"),
+                sym("to_slot"),
+                sym("is_maj")
+            ],
+            [
+                sym("call-void"),
+                "rt_w1s_gc_scan_range_2gen",
+                [sym("+"), sym("tc"), 65480],
+                [sym("+"), sym("tc"), 65488],
+                sym("ns"),
+                sym("ne"),
+                sym("os"),
+                sym("oe"),
+                sym("to_slot"),
+                sym("is_maj")
+            ],
+            [
+                sym("call-void"),
+                "rt_w1s_gc_scan_range_2gen",
+                [sym("+"), sym("tc"), 69744],
+                [sym("+"), sym("tc"), 69800],
+                sym("ns"),
+                sym("ne"),
+                sym("os"),
+                sym("oe"),
+                sym("to_slot"),
+                sym("is_maj")
+            ],
+            [
+                sym("let"),
+                [[sym("eargc"), sym("i64"), [sym("tc-load"), sym("extra-argc")]]],
+                [
+                    sym("if"),
+                    [sym(">"), sym("eargc"), 0],
+                    [
+                        sym("call-void"),
+                        "rt_w1s_gc_scan_range_2gen",
+                        [sym("+"), sym("tc"), 512],
+                        [sym("+"), sym("tc"), [sym("+"), 512, [sym("shl"), sym("eargc"), 3]]],
+                        sym("ns"),
+                        sym("ne"),
+                        sym("os"),
+                        sym("oe"),
+                        sym("to_slot"),
+                        sym("is_maj")
+                    ]
+                ]
+            ],
+            [
+                sym("let"),
+                [
+                    [sym("sr_s"), sym("i64"), [sym("sym-addr"), "rt_static_roots_start"]],
+                    [sym("sr_e"), sym("i64"), [sym("sym-addr"), "rt_static_roots_end"]],
+                    [sym("mg_s"), sym("i64"), [sym("sym-addr"), "xa_mut_globals_start"]],
+                    [sym("mg_e"), sym("i64"), [sym("sym-addr"), "xa_mut_globals_end"]]
+                ],
+                [
+                    sym("if"),
+                    [sym("u<"), sym("sr_s"), sym("sr_e")],
+                    [
+                        sym("call-void"),
+                        "rt_w1s_gc_scan_range_2gen",
+                        sym("sr_s"),
+                        sym("sr_e"),
+                        sym("ns"),
+                        sym("ne"),
+                        sym("os"),
+                        sym("oe"),
+                        sym("to_slot"),
+                        sym("is_maj")
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("u<"), sym("mg_s"), sym("mg_e")],
+                    [
+                        sym("call-void"),
+                        "rt_w1s_gc_scan_range_2gen",
+                        sym("mg_s"),
+                        sym("mg_e"),
+                        sym("ns"),
+                        sym("ne"),
+                        sym("os"),
+                        sym("oe"),
+                        sym("to_slot"),
+                        sym("is_maj")
+                    ]
+                ]
+            ],
+            [
+                sym("if"),
+                [
+                    sym("=="),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_const_frozen"]], 0],
+                    0
+                ],
+                [
+                    sym("let"),
+                    [
+                        [sym("cg_s"), sym("i64"), [sym("sym-addr"), "xa_const_globals_start"]],
+                        [sym("cg_e"), sym("i64"), [sym("sym-addr"), "xa_const_globals_end"]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("u<"), sym("cg_s"), sym("cg_e")],
+                        [
+                            sym("call-void"),
+                            "rt_w1s_gc_scan_range_2gen",
+                            sym("cg_s"),
+                            sym("cg_e"),
+                            sym("ns"),
+                            sym("ne"),
+                            sym("os"),
+                            sym("oe"),
+                            sym("to_slot"),
+                            sym("is_maj")
+                        ]
+                    ]
+                ]
+            ],
+            [
+                sym("if"),
+                [sym("!="), sym("scan_rem"), 0],
+                [
+                    sym("let"),
+                    [
+                        [sym("rcnt"), sym("i64"), [sym("tc-load"), sym("remset-count")]],
+                        [sym("rbuf"), sym("i64"), [sym("tc-load"), sym("remset-buf")]],
+                        [sym("ri"), sym("i64"), 0]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("and"), [sym("!="), sym("rbuf"), 0], [sym(">"), sym("rcnt"), 0]],
+                        [
+                            sym("while"),
+                            [sym("<"), sym("ri"), sym("rcnt")],
+                            [
+                                sym("let"),
+                                [[sym("sa"), sym("i64"), [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("rbuf")], sym("ri"), 8, 0]]],
+                                [
+                                    sym("if"),
+                                    [sym("!="), [sym("and"), sym("sa"), 1], 0],
+                                    [
+                                        sym("let"),
+                                        [[sym("wob"), sym("i64"), [sym("-"), sym("sa"), 1]]],
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("and"),
+                                                [sym("=="), sym("is_maj"), 0],
+                                                [sym("=="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wob")], 0], 1], 0]
+                                            ],
+                                            [
+                                                sym("let"),
+                                                [
+                                                    [
+                                                        sym("_nx"),
+                                                        sym("i64"),
+                                                        [
+                                                            sym("call"),
+                                                            "rt_w1s_gc_scan_obj_2gen",
+                                                            sym("wob"),
+                                                            sym("ns"),
+                                                            sym("ne"),
+                                                            sym("os"),
+                                                            sym("oe"),
+                                                            sym("to_slot"),
+                                                            sym("is_maj")
+                                                        ]
+                                                    ]
+                                                ],
+                                                [sym("set!"), sym("_nx"), 0]
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        sym("call-void"),
+                                        "rt_w1s_gc_scan_range_2gen",
+                                        sym("sa"),
+                                        [sym("+"), sym("sa"), 8],
+                                        sym("ns"),
+                                        sym("ne"),
+                                        sym("os"),
+                                        sym("oe"),
+                                        sym("to_slot"),
+                                        sym("is_maj")
+                                    ]
+                                ]
+                            ],
+                            [sym("set!"), sym("ri"), [sym("+"), sym("ri"), 1]]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("hmask"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73696]], 0]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("!="), sym("hmask"), 0],
+                    [
+                        sym("let"),
+                        [[sym("hi"), sym("i64"), 0]],
+                        [
+                            sym("while"),
+                            [sym("<"), sym("hi"), 62],
+                            [
+                                sym("if"),
+                                [sym("!="), [sym("and"), [sym("shr"), sym("hmask"), sym("hi")], 1], 0],
+                                [
+                                    sym("let"),
+                                    [[sym("hs"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 72704], [sym("shl"), sym("hi"), 4]]]],
+                                    [
+                                        sym("call-void"),
+                                        "rt_w1s_gc_scan_range_2gen",
+                                        sym("hs"),
+                                        [sym("+"), sym("hs"), 8],
+                                        sym("ns"),
+                                        sym("ne"),
+                                        sym("os"),
+                                        sym("oe"),
+                                        sym("to_slot"),
+                                        sym("is_maj")
+                                    ]
+                                ]
+                            ],
+                            [sym("set!"), sym("hi"), [sym("+"), sym("hi"), 1]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_gc_scan_all_roots_minor",
+            [
+                [sym("tc"), sym("i64")],
+                [sym("ns"), sym("i64")],
+                [sym("nsz"), sym("i64")],
+                [sym("to_slot"), sym("i64")]
+            ],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("tailcall"),
+                "rt_w1s_gc_scan_all_roots",
+                sym("tc"),
+                sym("ns"),
+                [sym("+"), sym("ns"), sym("nsz")],
+                0,
+                0,
+                sym("to_slot"),
+                0,
+                1
+            ]
+        ],
         [
             sym("routine"),
             "rt_w1s_gc_scan_minor_loop",
@@ -5296,31 +5713,14 @@ def xa_be_wasm_diet_compact_gc_loops():
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [
-                sym("let"),
-                [
-                    [sym("scan"), sym("i64"), sym("scan_s")],
-                    [sym("to_p"), sym("i64"), sym("to_p_in")],
-                    [sym("tmp"), sym("ptr"), [sym("alloca"), 8]]
-                ],
-                [
-                    sym("while"),
-                    [sym("u<"), sym("scan"), sym("to_p")],
-                    [sym("store"), sym("i64"), sym("tmp"), 0, sym("to_p")],
-                    [
-                        sym("set!"),
-                        sym("scan"),
-                        [
-                            sym("call"),
-                            "rt_w1s_gc_scan_obj_minor",
-                            sym("scan"),
-                            sym("ns"),
-                            sym("nsz"),
-                            [sym("ptr->i64"), sym("tmp")]
-                        ]
-                    ],
-                    [sym("set!"), sym("to_p"), [sym("load"), sym("i64"), sym("tmp"), 0]]
-                ],
-                [sym("ret"), sym("to_p")]
+                sym("tailcall"),
+                "rt_w1s_gc_scan_major_loop",
+                sym("scan_s"),
+                sym("to_p_in"),
+                sym("ns"),
+                sym("nsz"),
+                0,
+                0
             ]
         ],
         [
@@ -5366,6 +5766,1230 @@ def xa_be_wasm_diet_compact_gc_loops():
                     [sym("set!"), sym("to_p"), [sym("load"), sym("i64"), sym("tmp"), 0]]
                 ],
                 [sym("ret"), sym("to_p")]
+            ]
+        ]
+    ]
+
+# Build self-equality action for `wa == wb` (`rt_w1d_eq_self_fast` only when `has-flt`, else instant 1).
+# local
+def xa_be_wasm_diet_eq_self(has_flt, w, t):
+    if al_truthy(has_flt):
+        return [
+            sym("progn"),
+            [sym("if"), [sym("and"), [sym("!="), t, 1], [sym("!="), t, 5]], [sym("ret"), 1]],
+            [sym("tailcall"), "rt_w1d_eq_self_fast", w]
+        ]
+    else:
+        return [sym("ret"), 1]
+
+# Build one nested element equality step for pair/vec elements in `rt_w1d_eq_rec`.
+# local
+def xa_be_wasm_diet_eq_elem(has_flt, ea, eb, eaw, ebw, et):
+    return [
+        sym("if"),
+        [sym("=="), eaw, ebw],
+        (
+            [
+                sym("if"),
+                [sym("or"), [sym("=="), et, 1], [sym("=="), et, 5]],
+                [
+                    sym("let"),
+                    [[sym("r"), sym("i64"), [sym("call"), "rt_w1d_eq_self_fast", eaw]]],
+                    [sym("if"), [sym("!="), sym("r"), 1], [sym("ret"), sym("r")]]
+                ]
+            ]
+            if al_truthy(has_flt)
+            else [sym("set!"), sym("wa"), sym("wa")]
+        ),
+        [
+            sym("progn"),
+            [
+                sym("if"),
+                [
+                    sym("or"),
+                    [sym("!="), et, [sym("and"), ebw, 7]],
+                    [sym("=="), et, 0],
+                    [sym("=="), et, 3],
+                    [sym("=="), et, 4],
+                    [sym("=="), et, 7]
+                ],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("let"),
+                [[sym("r"), sym("i64"), [sym("call"), "rt_w1d_eq_rec", ea, eb, sym("nrem"), sym("slim")]]],
+                [sym("if"), [sym("!="), sym("r"), 1], [sym("ret"), sym("r")]]
+            ]
+        ]
+    ]
+
+# Build a raw-byte typed-vector equality arm `(sub, shift)` for `rt_w1d_eq_rec` when `cap-k` is set in `caps`.
+# local
+def xa_be_wasm_diet_eq_bvec_arm(caps, cap_k, sub, sh):
+    if (not al_truthy(caps.get(cap_k))):
+        return [sym("set!"), sym("suba"), sym("suba")]
+    else:
+        return [
+            sym("if"),
+            [sym("=="), sym("suba"), sub],
+            [
+                sym("let"),
+                [[sym("la"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pa_i")], 8]]],
+                [
+                    sym("if"),
+                    [sym("!="), sym("la"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pb_i")], 8]],
+                    [sym("ret"), 0]
+                ],
+                [
+                    sym("tailcall"),
+                    "rt_w1d_eq_bytes",
+                    [sym("+"), sym("pa_i"), 16],
+                    [sym("+"), sym("pb_i"), 16],
+                    (sym("la") if al_num_eq(sh, 0) else [sym("shl"), sym("la"), sh])
+                ]
+            ]
+        ]
+
+# Closed-world subtype-pruned Wasm32 `rt_w1d_eq_rec`, `rt_w1d_eq_rec_top`, `rt_w1d_equal_slow`, `rt_equal_bool`, and `rt_w1d_eq_bytes*`.
+# local
+def xa_be_wasm_diet_eq_routines(caps, has_flt, compact_p):
+    noop = [sym("set!"), sym("suba"), sym("suba")]
+    dchk = [
+        sym("if"),
+        [
+            sym("or"),
+            [sym("<"), sym("rem"), 2],
+            [sym("and"), [sym("!="), sym("slim"), 0], [sym("u<="), [sym("fp-get")], sym("slim")]]
+        ],
+        [
+            sym("if"),
+            [sym("!="), [sym("and"), sym("rem"), 1], 0],
+            [sym("ret"), 2],
+            [sym("progn"), [sym("call-void"), "rt_err_depth"], [sym("ret"), 0]]
+        ]
+    ]
+    has_raws = (al_bool((not (caps.get("has-f64s") is None))) or al_bool((not (caps.get("has-i64s") is None))))
+    neq_sub = (
+        [
+            sym("if"),
+            [sym("!="), sym("suba"), sym("subb")],
+            [
+                sym("progn"),
+                [
+                    sym("if"),
+                    [sym("and"), [sym("=="), sym("suba"), 152], [sym("=="), sym("subb"), 104]],
+                    [sym("tailcall"), "rt_w1d_eq_cross_struct", sym("ca"), sym("cb"), 1, sym("nrem"), sym("slim")]
+                ],
+                [
+                    sym("if"),
+                    [sym("and"), [sym("=="), sym("suba"), 104], [sym("=="), sym("subb"), 152]],
+                    [sym("tailcall"), "rt_w1d_eq_cross_struct", sym("cb"), sym("ca"), 1, sym("nrem"), sym("slim")]
+                ],
+                [
+                    sym("if"),
+                    [sym("and"), [sym("=="), sym("suba"), 120], [sym("=="), sym("subb"), 104]],
+                    [sym("tailcall"), "rt_w1d_eq_cross_struct", sym("ca"), sym("cb"), 0, sym("nrem"), sym("slim")]
+                ],
+                [
+                    sym("if"),
+                    [sym("and"), [sym("=="), sym("suba"), 104], [sym("=="), sym("subb"), 120]],
+                    [sym("tailcall"), "rt_w1d_eq_cross_struct", sym("cb"), sym("ca"), 0, sym("nrem"), sym("slim")]
+                ],
+                [sym("ret"), 0]
+            ]
+        ]
+        if al_truthy(has_raws)
+        else [sym("if"), [sym("!="), sym("suba"), sym("subb")], [sym("ret"), 0]]
+    )
+    eq_rec = [
+        sym("routine"),
+        "rt_w1d_eq_rec",
+        [
+            [sym("a"), sym("val")],
+            [sym("b"), sym("val")],
+            [sym("rem"), sym("i64")],
+            [sym("slim"), sym("i64")]
+        ],
+        sym("->"),
+        [sym("i64")],
+        [sym("attrs"), sym("noguard")],
+        [
+            sym("let*"),
+            [
+                [sym("wa0"), sym("i64"), [sym("val->i64"), sym("a")]],
+                [sym("wb0"), sym("i64"), [sym("val->i64"), sym("b")]],
+                [sym("ta0"), sym("i64"), [sym("and"), sym("wa0"), 7]]
+            ],
+            [
+                sym("if"),
+                [sym("=="), sym("wa0"), sym("wb0")],
+                xa_be_wasm_diet_eq_self(has_flt, sym("wa0"), sym("ta0"))
+            ],
+            [
+                sym("if"),
+                [sym("or"), [sym("!="), sym("ta0"), [sym("and"), sym("wb0"), 7]], [sym("=="), sym("ta0"), 0]],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("let"),
+                [
+                    [sym("ca"), sym("val"), sym("a")],
+                    [sym("cb"), sym("val"), sym("b")],
+                    [sym("wa"), sym("i64"), sym("wa0")],
+                    [sym("wb"), sym("i64"), sym("wb0")],
+                    [sym("ta"), sym("i64"), sym("ta0")],
+                    [sym("nrem"), sym("i64"), [sym("-"), sym("rem"), 2]]
+                ],
+                [
+                    sym("while"),
+                    [sym("=="), 1, 1],
+                    [
+                        sym("if"),
+                        [sym("=="), sym("ta"), 1],
+                        [
+                            sym("progn"),
+                            dchk,
+                            [
+                                sym("let*"),
+                                [
+                                    [sym("ha"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("wa"), 1]], 8]],
+                                    [sym("hb"), sym("val"), [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), sym("wb"), 1]], 8]],
+                                    [sym("haw"), sym("i64"), [sym("val->i64"), sym("ha")]],
+                                    [sym("hbw"), sym("i64"), [sym("val->i64"), sym("hb")]],
+                                    [sym("ht"), sym("i64"), [sym("and"), sym("haw"), 7]]
+                                ],
+                                xa_be_wasm_diet_eq_elem(has_flt, sym("ha"), sym("hb"), sym("haw"), sym("hbw"), sym("ht"))
+                            ],
+                            [
+                                sym("set!"),
+                                sym("ca"),
+                                [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("ca")], 1]], 16]
+                            ],
+                            [
+                                sym("set!"),
+                                sym("cb"),
+                                [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cb")], 1]], 16]
+                            ],
+                            [sym("set!"), sym("wa"), [sym("val->i64"), sym("ca")]],
+                            [sym("set!"), sym("wb"), [sym("val->i64"), sym("cb")]],
+                            [sym("set!"), sym("ta"), [sym("and"), sym("wa"), 7]],
+                            [
+                                sym("if"),
+                                [sym("=="), sym("wa"), sym("wb")],
+                                xa_be_wasm_diet_eq_self(has_flt, sym("wa"), sym("ta"))
+                            ],
+                            [
+                                sym("if"),
+                                [sym("or"), [sym("!="), sym("ta"), [sym("and"), sym("wb"), 7]], [sym("=="), sym("ta"), 0]],
+                                [sym("ret"), 0]
+                            ],
+                            [sym("continue")]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("=="), sym("ta"), 5],
+                        [
+                            sym("let*"),
+                            [
+                                [sym("pa_i"), sym("i64"), [sym("-"), sym("wa"), 5]],
+                                [sym("pb_i"), sym("i64"), [sym("-"), sym("wb"), 5]],
+                                [sym("hdra"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pa_i")], 0]],
+                                [sym("hdrb"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pb_i")], 0]],
+                                [sym("suba"), sym("i64"), [sym("and"), sym("hdra"), 248]],
+                                [sym("subb"), sym("i64"), [sym("and"), sym("hdrb"), 248]]
+                            ],
+                            neq_sub,
+                            (
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("suba"), 72],
+                                    [
+                                        sym("ret"),
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("=="),
+                                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pa_i")], 8],
+                                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pb_i")], 8]
+                                            ],
+                                            1,
+                                            0
+                                        ]
+                                    ]
+                                ]
+                                if al_truthy(caps.get("has-pid"))
+                                else noop
+                            ),
+                            (
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("suba"), 216],
+                                    [
+                                        sym("ret"),
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("f=="),
+                                                [sym("load"), sym("f64"), [sym("i64->ptr"), sym("pa_i")], 8],
+                                                [sym("load"), sym("f64"), [sym("i64->ptr"), sym("pb_i")], 8]
+                                            ],
+                                            1,
+                                            0
+                                        ]
+                                    ]
+                                ]
+                                if al_truthy(caps.get("has-f64"))
+                                else noop
+                            ),
+                            (
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("suba"), 200],
+                                    [
+                                        sym("let"),
+                                        [[sym("la"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pa_i")], 24]]],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("la"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pb_i")], 24]],
+                                            [sym("ret"), 0]
+                                        ],
+                                        [
+                                            sym("tailcall"),
+                                            "rt_w1d_eq_bytes",
+                                            [
+                                                sym("+"),
+                                                [
+                                                    sym("+"),
+                                                    [sym("-"), [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("pa_i")], 8]], 2],
+                                                    16
+                                                ],
+                                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pa_i")], 16]
+                                            ],
+                                            [
+                                                sym("+"),
+                                                [
+                                                    sym("+"),
+                                                    [sym("-"), [sym("val->i64"), [sym("load"), sym("val"), [sym("i64->ptr"), sym("pb_i")], 8]], 2],
+                                                    16
+                                                ],
+                                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pb_i")], 16]
+                                            ],
+                                            sym("la")
+                                        ]
+                                    ]
+                                ]
+                                if al_truthy(caps.get("has-slice"))
+                                else noop
+                            ),
+                            (
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("suba"), 168],
+                                    [
+                                        sym("let"),
+                                        [[sym("cnt"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pa_i")], 8]]],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("cnt"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pb_i")], 8]],
+                                            [sym("ret"), 0]
+                                        ],
+                                        [sym("if"), [sym("=="), sym("cnt"), 0], [sym("ret"), 1]],
+                                        dchk,
+                                        [
+                                            sym("tailcall"),
+                                            "rt_w1d_hnode_eq",
+                                            [sym("load"), sym("val"), [sym("i64->ptr"), sym("pa_i")], 16],
+                                            [sym("load"), sym("val"), [sym("i64->ptr"), sym("pb_i")], 16],
+                                            sym("nrem"),
+                                            sym("slim")
+                                        ]
+                                    ]
+                                ]
+                                if al_truthy(caps.get("has-map"))
+                                else noop
+                            ),
+                            [
+                                sym("if"),
+                                [sym("=="), sym("suba"), 104],
+                                [
+                                    sym("let"),
+                                    [[sym("la"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pa_i")], 8]]],
+                                    [
+                                        sym("if"),
+                                        [sym("!="), sym("la"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pb_i")], 8]],
+                                        [sym("ret"), 0]
+                                    ],
+                                    [sym("if"), [sym("=="), sym("la"), 0], [sym("ret"), 1]],
+                                    dchk,
+                                    [
+                                        sym("let"),
+                                        [[sym("k"), sym("i64"), 0]],
+                                        [
+                                            sym("while"),
+                                            [sym("<"), sym("k"), sym("la")],
+                                            [
+                                                sym("let*"),
+                                                [
+                                                    [
+                                                        sym("ea"),
+                                                        sym("val"),
+                                                        [
+                                                            sym("loadx"),
+                                                            sym("val"),
+                                                            [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("ca")], 5]],
+                                                            sym("k"),
+                                                            8,
+                                                            16
+                                                        ]
+                                                    ],
+                                                    [
+                                                        sym("eb"),
+                                                        sym("val"),
+                                                        [
+                                                            sym("loadx"),
+                                                            sym("val"),
+                                                            [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cb")], 5]],
+                                                            sym("k"),
+                                                            8,
+                                                            16
+                                                        ]
+                                                    ],
+                                                    [sym("eaw"), sym("i64"), [sym("val->i64"), sym("ea")]],
+                                                    [sym("ebw"), sym("i64"), [sym("val->i64"), sym("eb")]],
+                                                    [sym("et"), sym("i64"), [sym("and"), sym("eaw"), 7]]
+                                                ],
+                                                xa_be_wasm_diet_eq_elem(has_flt, sym("ea"), sym("eb"), sym("eaw"), sym("ebw"), sym("et"))
+                                            ],
+                                            [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
+                                        ],
+                                        [sym("ret"), 1]
+                                    ]
+                                ]
+                            ],
+                            xa_be_wasm_diet_eq_bvec_arm(caps, "has-i64v", 136, 3),
+                            (
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("suba"), 56],
+                                    [
+                                        sym("let"),
+                                        [
+                                            [sym("la"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pa_i")], 8]],
+                                            [sym("k"), sym("i64"), 0]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("la"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pb_i")], 8]],
+                                            [sym("ret"), 0]
+                                        ],
+                                        [
+                                            sym("while"),
+                                            [sym("<"), sym("k"), sym("la")],
+                                            [
+                                                sym("if"),
+                                                [
+                                                    sym("not"),
+                                                    [
+                                                        sym("f=="),
+                                                        [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("pa_i")], sym("k"), 8, 16],
+                                                        [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("pb_i")], sym("k"), 8, 16]
+                                                    ]
+                                                ],
+                                                [sym("ret"), 0]
+                                            ],
+                                            [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
+                                        ],
+                                        [sym("ret"), 1]
+                                    ]
+                                ]
+                                if al_truthy(caps.get("has-f64v"))
+                                else noop
+                            ),
+                            (
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("suba"), 88],
+                                    [
+                                        sym("let"),
+                                        [
+                                            [sym("la"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pa_i")], 8]],
+                                            [sym("k"), sym("i64"), 0]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("la"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pb_i")], 8]],
+                                            [sym("ret"), 0]
+                                        ],
+                                        [
+                                            sym("while"),
+                                            [sym("<"), sym("k"), sym("la")],
+                                            [
+                                                sym("if"),
+                                                [
+                                                    sym("not"),
+                                                    [
+                                                        sym("f=="),
+                                                        [sym("f32->f64"), [sym("loadx"), sym("f32"), [sym("i64->ptr"), sym("pa_i")], sym("k"), 4, 16]],
+                                                        [sym("f32->f64"), [sym("loadx"), sym("f32"), [sym("i64->ptr"), sym("pb_i")], sym("k"), 4, 16]]
+                                                    ]
+                                                ],
+                                                [sym("ret"), 0]
+                                            ],
+                                            [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
+                                        ],
+                                        [sym("ret"), 1]
+                                    ]
+                                ]
+                                if al_truthy(caps.get("has-f32v"))
+                                else noop
+                            ),
+                            xa_be_wasm_diet_eq_bvec_arm(caps, "has-i32v", 184, 2),
+                            xa_be_wasm_diet_eq_bvec_arm(caps, "has-u8v", 248, 0),
+                            (
+                                [
+                                    sym("if"),
+                                    [sym("or"), [sym("=="), sym("suba"), 120], [sym("=="), sym("suba"), 152]],
+                                    [
+                                        sym("progn"),
+                                        [sym("if"), [sym("!="), sym("hdra"), sym("hdrb")], [sym("ret"), 0]],
+                                        dchk,
+                                        [
+                                            sym("let"),
+                                            [
+                                                [sym("n"), sym("i64"), [sym("shr"), [sym("-"), [sym("shr"), sym("hdra"), 8], 16], 3]],
+                                                [
+                                                    sym("s0a"),
+                                                    sym("val"),
+                                                    [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("ca")], 5]], 8]
+                                                ],
+                                                [
+                                                    sym("s0b"),
+                                                    sym("val"),
+                                                    [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("cb")], 5]], 8]
+                                                ],
+                                                [sym("k"), sym("i64"), 0]
+                                            ],
+                                            [
+                                                sym("if"),
+                                                [sym("!="), [sym("val->i64"), sym("s0a")], [sym("val->i64"), sym("s0b")]],
+                                                [
+                                                    sym("let"),
+                                                    [
+                                                        [
+                                                            sym("r"),
+                                                            sym("i64"),
+                                                            [sym("call"), "rt_w1d_eq_rec", sym("s0a"), sym("s0b"), sym("nrem"), sym("slim")]
+                                                        ]
+                                                    ],
+                                                    [sym("if"), [sym("!="), sym("r"), 1], [sym("ret"), sym("r")]]
+                                                ]
+                                            ],
+                                            [
+                                                sym("while"),
+                                                [sym("<"), sym("k"), sym("n")],
+                                                [
+                                                    sym("let"),
+                                                    [
+                                                        [sym("pa_c"), sym("i64"), [sym("-"), [sym("val->i64"), sym("ca")], 5]],
+                                                        [sym("pb_c"), sym("i64"), [sym("-"), [sym("val->i64"), sym("cb")], 5]]
+                                                    ],
+                                                    [
+                                                        sym("if"),
+                                                        [sym("=="), sym("suba"), 120],
+                                                        [
+                                                            sym("if"),
+                                                            [
+                                                                sym("not"),
+                                                                [
+                                                                    sym("f=="),
+                                                                    [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("pa_c")], sym("k"), 8, 16],
+                                                                    [sym("loadx"), sym("f64"), [sym("i64->ptr"), sym("pb_c")], sym("k"), 8, 16]
+                                                                ]
+                                                            ],
+                                                            [sym("ret"), 0]
+                                                        ],
+                                                        [
+                                                            sym("if"),
+                                                            [
+                                                                sym("!="),
+                                                                [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("pa_c")], sym("k"), 8, 16],
+                                                                [sym("loadx"), sym("i64"), [sym("i64->ptr"), sym("pb_c")], sym("k"), 8, 16]
+                                                            ],
+                                                            [sym("ret"), 0]
+                                                        ]
+                                                    ]
+                                                ],
+                                                [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
+                                            ],
+                                            [sym("ret"), 1]
+                                        ]
+                                    ]
+                                ]
+                                if al_truthy(has_raws)
+                                else noop
+                            )
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("=="), sym("ta"), 2],
+                        [
+                            sym("let"),
+                            [[sym("la"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 2]], 8]]],
+                            [
+                                sym("if"),
+                                [sym("!="), sym("la"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wb"), 2]], 8]],
+                                [sym("ret"), 0]
+                            ],
+                            [
+                                sym("tailcall"),
+                                "rt_w1d_eq_bytes",
+                                [sym("+"), [sym("-"), sym("wa"), 2], 16],
+                                [sym("+"), [sym("-"), sym("wb"), 2], 16],
+                                sym("la")
+                            ]
+                        ]
+                    ],
+                    (
+                        [
+                            sym("if"),
+                            [sym("=="), sym("ta"), 6],
+                            [
+                                sym("let"),
+                                [
+                                    [sym("pa_i"), sym("i64"), [sym("-"), sym("wa"), 6]],
+                                    [sym("pb_i"), sym("i64"), [sym("-"), sym("wb"), 6]]
+                                ],
+                                [
+                                    sym("let"),
+                                    [
+                                        [sym("na"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pa_i")], 16]],
+                                        [sym("k"), sym("i64"), 0]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("or"),
+                                            [
+                                                sym("!="),
+                                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pa_i")], 8],
+                                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pb_i")], 8]
+                                            ],
+                                            [sym("!="), sym("na"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("pb_i")], 16]]
+                                        ],
+                                        [sym("ret"), 0]
+                                    ],
+                                    [
+                                        sym("while"),
+                                        [sym("<"), sym("k"), sym("na")],
+                                        [
+                                            sym("if"),
+                                            [
+                                                sym("!="),
+                                                [
+                                                    sym("zext"),
+                                                    sym("i64"),
+                                                    [sym("loadx"), sym("i32"), [sym("i64->ptr"), sym("pa_i")], sym("k"), 4, 24]
+                                                ],
+                                                [
+                                                    sym("zext"),
+                                                    sym("i64"),
+                                                    [sym("loadx"), sym("i32"), [sym("i64->ptr"), sym("pb_i")], sym("k"), 4, 24]
+                                                ]
+                                            ],
+                                            [sym("ret"), 0]
+                                        ],
+                                        [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
+                                    ],
+                                    [sym("ret"), 1]
+                                ]
+                            ]
+                        ]
+                        if al_truthy(caps.get("has-big"))
+                        else [sym("set!"), sym("ta"), sym("ta")]
+                    ),
+                    [sym("ret"), 0]
+                ],
+                [sym("ret"), 0]
+            ]
+        ]
+    ]
+    eq_bool = [
+        sym("routine"),
+        "rt_equal_bool",
+        [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+        sym("->"),
+        [sym("i64")],
+        [sym("attrs"), sym("noguard")],
+        [
+            sym("let*"),
+            [
+                [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
+                [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]],
+                [sym("ta"), sym("i64"), [sym("and"), sym("wa"), 7]]
+            ],
+            [
+                sym("if"),
+                [sym("=="), sym("wa"), sym("wb")],
+                xa_be_wasm_diet_eq_self(has_flt, sym("wa"), sym("ta"))
+            ],
+            [
+                sym("if"),
+                [
+                    sym("or"),
+                    [sym("!="), sym("ta"), [sym("and"), sym("wb"), 7]],
+                    [sym("=="), sym("ta"), 0],
+                    [sym("=="), sym("ta"), 3],
+                    [sym("=="), sym("ta"), 4],
+                    [sym("=="), sym("ta"), 7]
+                ],
+                [sym("ret"), 0]
+            ],
+            [
+                sym("if"),
+                [sym("=="), sym("ta"), 2],
+                [
+                    sym("let"),
+                    [[sym("la"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wa")], 6]]],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("la"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("wb")], 6]],
+                        [sym("ret"), 0]
+                    ],
+                    [
+                        sym("tailcall"),
+                        "rt_w1d_eq_bytes",
+                        [sym("+"), sym("wa"), 14],
+                        [sym("+"), sym("wb"), 14],
+                        sym("la")
+                    ]
+                ]
+            ],
+            [sym("tailcall"), "rt_w1d_equal_slow", sym("a"), sym("b")]
+        ]
+    ]
+    eq_bytes = [
+        sym("routine"),
+        "rt_w1d_eq_bytes",
+        [[sym("b1"), sym("i64")], [sym("b2"), sym("i64")], [sym("n"), sym("i64")]],
+        sym("->"),
+        [sym("i64")],
+        [sym("attrs"), sym("noguard")],
+        [sym("if"), [sym("=="), sym("b1"), sym("b2")], [sym("ret"), 1]],
+        [
+            sym("let"),
+            [
+                [sym("p1"), sym("ptr"), [sym("i64->ptr"), sym("b1")]],
+                [sym("p2"), sym("ptr"), [sym("i64->ptr"), sym("b2")]],
+                [sym("i"), sym("i64"), 0]
+            ],
+            [
+                sym("while"),
+                [sym("<="), [sym("+"), sym("i"), 8], sym("n")],
+                [
+                    sym("if"),
+                    [
+                        sym("!="),
+                        [sym("load"), sym("i64"), sym("p1"), sym("i")],
+                        [sym("load"), sym("i64"), sym("p2"), sym("i")]
+                    ],
+                    [sym("ret"), 0]
+                ],
+                [sym("set!"), sym("i"), [sym("+"), sym("i"), 8]]
+            ],
+            [
+                sym("while"),
+                [sym("<"), sym("i"), sym("n")],
+                [
+                    sym("if"),
+                    [
+                        sym("!="),
+                        [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p1"), sym("i")]],
+                        [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("p2"), sym("i")]]
+                    ],
+                    [sym("ret"), 0]
+                ],
+                [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+            ],
+            [sym("ret"), 1]
+        ]
+    ]
+    base = [
+        eq_rec,
+        eq_bytes,
+        [
+            sym("routine"),
+            "rt_w1d_eq_rec_top",
+            [[sym("a"), sym("val")], [sym("b"), sym("val")], [sym("rem"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("tailcall"),
+                "rt_w1d_eq_rec",
+                sym("a"),
+                sym("b"),
+                sym("rem"),
+                [sym("tc-load"), sym("stack-limit")]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1d_equal_slow",
+            [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("tailcall"), "rt_w1d_eq_rec", sym("a"), sym("b"), 1024, [sym("tc-load"), sym("stack-limit")]]
+        ]
+    ]
+    if al_truthy(compact_p):
+        return cons(
+            eq_bool,
+            cons(
+                [
+                    sym("routine"),
+                    "rt_w1d_key_eq",
+                    [[sym("a"), sym("val")], [sym("b"), sym("val")]],
+                    sym("->"),
+                    [sym("i64")],
+                    [sym("attrs"), sym("noguard")],
+                    [sym("tailcall"), "rt_equal_bool", sym("a"), sym("b")]
+                ],
+                cons(
+                    [
+                        sym("routine"),
+                        "rt_w1d_eq_bytes_raw",
+                        [[sym("a"), sym("i64")], [sym("la"), sym("i64")], [sym("b"), sym("i64")], [sym("lb"), sym("i64")]],
+                        sym("->"),
+                        [sym("i64")],
+                        [sym("attrs"), sym("noguard")],
+                        [sym("if"), [sym("!="), sym("la"), sym("lb")], [sym("ret"), 0]],
+                        [sym("tailcall"), "rt_w1d_eq_bytes", sym("a"), sym("b"), sym("la")]
+                    ],
+                    base
+                )
+            )
+        )
+    else:
+        return base
+
+# Compact Wasm32 2-gen `rt_gc_run` under `--wasm-compact`: drops dead Linux sandbox/ring/THP/sbin/AArch64 branches while
+# preserving exact 2-gen minor promotion, major compaction, staged nursery swap, weak-sym sweep, and tight MCU sizing.
+# local
+def xa_be_wasm_diet_compact_gc_run():
+    return [
+        [
+            sym("routine"),
+            "rt_gc_run",
+            None,
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
+                    [sym("ns"), sym("i64"), [sym("tc-load"), sym("nursery-start")]],
+                    [sym("ne"), sym("i64"), [sym("tc-load"), sym("nursery-end")]],
+                    [sym("sz0"), sym("i64"), [sym("tc-load"), sym("nursery-size")]],
+                    [
+                        sym("nsz"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [sym("=="), sym("sz0"), 0],
+                            [sym("if"), [sym("u>"), sym("ne"), sym("ns")], [sym("-"), sym("ne"), sym("ns")], 65536],
+                            sym("sz0")
+                        ]
+                    ],
+                    [sym("cur_hp"), sym("i64"), [sym("hp-get")]],
+                    [
+                        sym("used_n"),
+                        sym("i64"),
+                        [
+                            sym("if"),
+                            [sym("and"), [sym("!="), sym("ns"), 0], [sym("u>="), sym("cur_hp"), sym("ns")]],
+                            [sym("-"), sym("cur_hp"), sym("ns")],
+                            0
+                        ]
+                    ],
+                    [sym("os"), sym("i64"), [sym("tc-load"), sym("old-start")]],
+                    [sym("oe"), sym("i64"), [sym("tc-load"), sym("old-end")]],
+                    [sym("ob"), sym("i64"), [sym("tc-load"), sym("old-bump")]],
+                    [sym("alt_s"), sym("i64"), [sym("tc-load"), sym("old-alt-start")]],
+                    [sym("alt_e"), sym("i64"), [sym("tc-load"), sym("old-alt-end")]],
+                    [sym("maj_req"), sym("i64"), [sym("tc-load"), sym("is-major")]]
+                ],
+                [sym("tc-store"), sym("is-major"), 0],
+                [
+                    sym("tc-store"),
+                    sym("gc-bytes-alloc"),
+                    [sym("+"), [sym("tc-load"), sym("gc-bytes-alloc")], sym("used_n")]
+                ],
+                [
+                    sym("if"),
+                    [sym("and"), [sym("=="), sym("os"), 0], [sym("!="), sym("ns"), 0], [sym("=="), sym("maj_req"), 0]],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("isz"), sym("i64"), [sym("if"), [sym("u<"), sym("nsz"), 65536], 65536, sym("nsz")]],
+                            [sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("isz"), 3, 34, -1, 0]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]],
+                            [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
+                        ],
+                        [sym("tc-store"), sym("old-start"), sym("m")],
+                        [sym("tc-store"), sym("old-bump"), sym("m")],
+                        [sym("tc-store"), sym("old-end"), [sym("+"), sym("m"), sym("isz")]],
+                        [
+                            sym("if"),
+                            [sym("=="), [sym("tc-load"), sym("semi-size")], 0],
+                            [sym("tc-store"), sym("semi-size"), sym("isz")]
+                        ],
+                        [sym("set!"), sym("os"), sym("m")],
+                        [sym("set!"), sym("ob"), sym("m")],
+                        [sym("set!"), sym("oe"), [sym("+"), sym("m"), sym("isz")]]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("and"), [sym("=="), sym("os"), 0], [sym("=="), sym("ns"), 0]],
+                    [
+                        sym("let"),
+                        [[sym("to_s"), sym("i64"), sym("alt_s")], [sym("to_e"), sym("i64"), sym("alt_e")]],
+                        [
+                            sym("if"),
+                            [
+                                sym("or"),
+                                [sym("=="), sym("to_s"), 0],
+                                [sym("u<"), [sym("-"), sym("to_e"), sym("to_s")], sym("nsz")]
+                            ],
+                            [
+                                sym("progn"),
+                                [sym("tc-store"), sym("old-alt-start"), 0],
+                                [sym("tc-store"), sym("old-alt-end"), 0],
+                                [
+                                    sym("if"),
+                                    [sym("and"), [sym("!="), sym("to_s"), 0], [sym("u>"), sym("to_e"), sym("to_s")]],
+                                    [sym("sys-void"), sym("munmap"), sym("to_s"), [sym("-"), sym("to_e"), sym("to_s")]]
+                                ],
+                                [
+                                    sym("let"),
+                                    [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("nsz"), 3, 34, -1, 0]]],
+                                    [
+                                        sym("if"),
+                                        [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]],
+                                        [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
+                                    ],
+                                    [sym("set!"), sym("to_s"), sym("m")],
+                                    [sym("set!"), sym("to_e"), [sym("+"), sym("m"), sym("nsz")]]
+                                ]
+                            ]
+                        ],
+                        [sym("tc-store"), sym("nursery-start"), sym("to_s")],
+                        [sym("tc-store"), sym("nursery-end"), sym("to_e")],
+                        [sym("tc-store"), sym("nursery-size"), [sym("-"), sym("to_e"), sym("to_s")]],
+                        [sym("tc-store"), sym("old-alt-start"), 0],
+                        [sym("tc-store"), sym("old-alt-end"), 0],
+                        [sym("tc-store"), sym("old-bump"), 0],
+                        [sym("tc-store"), sym("remset-count"), 0],
+                        [sym("tc-store"), sym("gc-minor-cnt"), [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], 1]],
+                        [sym("tc-store"), sym("gc-bytes-live"), 0],
+                        [sym("hp-set"), sym("to_s")],
+                        [sym("hl-set"), sym("to_e")],
+                        [sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("to_s")],
+                        [sym("ret")]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("and"),
+                        [sym("=="), sym("maj_req"), 0],
+                        [sym("!="), sym("ns"), 0],
+                        [sym("!="), sym("os"), 0],
+                        [sym("u<="), [sym("+"), sym("ob"), sym("used_n")], sym("oe")]
+                    ],
+                    [
+                        sym("let"),
+                        [
+                            [sym("to_slot"), sym("i64"), [sym("+"), sym("tc"), 56]],
+                            [sym("scan_s"), sym("i64"), sym("ob")],
+                            [
+                                sym("nsz_cur"),
+                                sym("i64"),
+                                [sym("if"), [sym("u>"), sym("ne"), sym("ns")], [sym("-"), sym("ne"), sym("ns")], 0]
+                            ]
+                        ],
+                        [
+                            sym("call-void"),
+                            "rt_w1s_gc_scan_all_roots",
+                            sym("tc"),
+                            sym("ns"),
+                            sym("ne"),
+                            0,
+                            0,
+                            sym("to_slot"),
+                            0,
+                            1
+                        ],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("new_ob"),
+                                    sym("i64"),
+                                    [
+                                        sym("call"),
+                                        "rt_w1s_gc_scan_major_loop",
+                                        sym("scan_s"),
+                                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("to_slot")], 0],
+                                        sym("ns"),
+                                        sym("nsz_cur"),
+                                        0,
+                                        0
+                                    ]
+                                ]
+                            ],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("to_slot")], 0, sym("new_ob")],
+                            [sym("call-void"), "rt_w1s_gc_sweep_syms_2gen", sym("tc"), sym("ns"), sym("ne"), 0, 0, 0],
+                            [sym("tc-store"), sym("remset-count"), 0],
+                            [sym("tc-store"), sym("gc-minor-cnt"), [sym("+"), [sym("tc-load"), sym("gc-minor-cnt")], 1]],
+                            [sym("tc-store"), sym("gc-bytes-live"), [sym("-"), sym("new_ob"), sym("os")]],
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym("!="), sym("alt_s"), 0],
+                                    [sym("!="), sym("alt_s"), sym("os")],
+                                    [sym("u>"), sym("alt_e"), sym("alt_s")]
+                                ],
+                                [
+                                    sym("progn"),
+                                    [
+                                        sym("if"),
+                                        [sym("u>"), [sym("-"), sym("alt_e"), sym("alt_s")], sym("nsz")],
+                                        [
+                                            sym("progn"),
+                                            [sym("sys-void"), sym("munmap"), sym("ns"), [sym("-"), sym("ne"), sym("ns")]],
+                                            [sym("set!"), sym("ns"), sym("alt_s")],
+                                            [sym("set!"), sym("ne"), sym("alt_e")],
+                                            [sym("tc-store"), sym("nursery-start"), sym("alt_s")],
+                                            [sym("tc-store"), sym("nursery-end"), sym("alt_e")],
+                                            [sym("tc-store"), sym("nursery-size"), [sym("-"), sym("alt_e"), sym("alt_s")]]
+                                        ],
+                                        [sym("sys-void"), sym("munmap"), sym("alt_s"), [sym("-"), sym("alt_e"), sym("alt_s")]]
+                                    ],
+                                    [sym("tc-store"), sym("old-alt-start"), 0],
+                                    [sym("tc-store"), sym("old-alt-end"), 0]
+                                ]
+                            ],
+                            [sym("hp-set"), sym("ns")],
+                            [sym("hl-set"), sym("ne")],
+                            [sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("ns")],
+                            [sym("ret")]
+                        ]
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [
+                            sym("old_used"),
+                            sym("i64"),
+                            [sym("if"), [sym("u>="), sym("ob"), sym("os")], [sym("-"), sym("ob"), sym("os")], 0]
+                        ],
+                        [sym("extra_need"), sym("i64"), [sym("if"), [sym(">"), sym("maj_req"), 1], sym("maj_req"), 0]],
+                        [
+                            sym("need"),
+                            sym("i64"),
+                            [sym("+"), [sym("+"), [sym("+"), sym("old_used"), sym("used_n")], sym("extra_need")], 4096]
+                        ],
+                        [sym("min_sz"), sym("i64"), [sym("and"), [sym("+"), sym("need"), 4095], -4096]],
+                        [sym("s0"), sym("i64"), [sym("+"), [sym("tc-load"), sym("semi-size")], sym("nsz")]],
+                        [sym("new_sz"), sym("i64"), [sym("if"), [sym("u<"), sym("s0"), 65536], 65536, sym("s0")]],
+                        [sym("new_old"), sym("i64"), 0]
+                    ],
+                    [
+                        sym("while"),
+                        [sym("and"), [sym("u<"), sym("new_sz"), sym("min_sz")], [sym("u<"), sym("new_sz"), 1073741824]],
+                        [sym("set!"), sym("new_sz"), [sym("shl"), sym("new_sz"), 1]]
+                    ],
+                    [sym("if"), [sym("u<"), sym("new_sz"), sym("min_sz")], [sym("set!"), sym("new_sz"), sym("min_sz")]],
+                    [
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym(">"), sym("extra_need"), 0],
+                            [sym("u>"), sym("new_sz"), [sym("+"), sym("min_sz"), sym("nsz")]]
+                        ],
+                        [
+                            sym("set!"),
+                            sym("new_sz"),
+                            [sym("and"), [sym("+"), [sym("+"), sym("min_sz"), sym("nsz")], 4095], -4096]
+                        ]
+                    ],
+                    [sym("set!"), sym("new_old"), [sym("sys"), sym("mmap"), 0, sym("new_sz"), 3, 34, -1, 0]],
+                    [
+                        sym("if"),
+                        [
+                            sym("and"),
+                            [sym("or"), [sym("<="), sym("new_old"), 0], [sym("u>"), sym("new_old"), -4096]],
+                            [sym("u<"), sym("min_sz"), sym("new_sz")]
+                        ],
+                        [
+                            sym("progn"),
+                            [sym("set!"), sym("new_sz"), sym("min_sz")],
+                            [sym("set!"), sym("new_old"), [sym("sys"), sym("mmap"), 0, sym("new_sz"), 3, 34, -1, 0]]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("or"), [sym("<="), sym("new_old"), 0], [sym("u>"), sym("new_old"), -4096]],
+                        [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret")]]
+                    ],
+                    [
+                        sym("let*"),
+                        [
+                            [sym("tmp"), sym("ptr"), [sym("alloca"), 8]],
+                            [sym("to_slot"), sym("i64"), [sym("ptr->i64"), sym("tmp")]],
+                            [
+                                sym("nsz_cur"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [sym("and"), [sym("!="), sym("ns"), 0], [sym("u>"), sym("ne"), sym("ns")]],
+                                    [sym("-"), sym("ne"), sym("ns")],
+                                    0
+                                ]
+                            ],
+                            [
+                                sym("osz_cur"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [sym("and"), [sym("!="), sym("os"), 0], [sym("u>"), sym("oe"), sym("os")]],
+                                    [sym("-"), sym("oe"), sym("os")],
+                                    0
+                                ]
+                            ]
+                        ],
+                        [sym("store"), sym("i64"), sym("tmp"), 0, sym("new_old")],
+                        [
+                            sym("call-void"),
+                            "rt_w1s_gc_scan_all_roots",
+                            sym("tc"),
+                            sym("ns"),
+                            sym("ne"),
+                            sym("os"),
+                            sym("oe"),
+                            sym("to_slot"),
+                            1,
+                            0
+                        ],
+                        [
+                            sym("let*"),
+                            [
+                                [
+                                    sym("final_to"),
+                                    sym("i64"),
+                                    [
+                                        sym("call"),
+                                        "rt_w1s_gc_scan_major_loop",
+                                        sym("new_old"),
+                                        [sym("load"), sym("i64"), sym("tmp"), 0],
+                                        sym("ns"),
+                                        sym("nsz_cur"),
+                                        sym("os"),
+                                        sym("osz_cur")
+                                    ]
+                                ],
+                                [sym("live_o"), sym("i64"), [sym("-"), sym("final_to"), sym("new_old")]],
+                                [sym("s_need"), sym("i64"), [sym("shl"), sym("live_o"), 1]],
+                                [sym("s_cur"), sym("i64"), [sym("if"), [sym("u<"), sym("nsz"), 65536], 65536, sym("nsz")]]
+                            ],
+                            [
+                                sym("call-void"),
+                                "rt_w1s_gc_sweep_syms_2gen",
+                                sym("tc"),
+                                sym("ns"),
+                                sym("ne"),
+                                sym("os"),
+                                sym("oe"),
+                                1
+                            ],
+                            [
+                                sym("if"),
+                                [sym("and"), [sym("!="), sym("os"), 0], [sym("u>"), sym("oe"), sym("os")]],
+                                [sym("sys-void"), sym("munmap"), sym("os"), [sym("-"), sym("oe"), sym("os")]]
+                            ],
+                            [sym("tc-store"), sym("old-start"), sym("new_old")],
+                            [sym("tc-store"), sym("old-end"), [sym("+"), sym("new_old"), sym("new_sz")]],
+                            [sym("tc-store"), sym("old-bump"), sym("final_to")],
+                            [
+                                sym("while"),
+                                [sym("and"), [sym("u<="), sym("s_cur"), sym("s_need")], [sym("u<"), sym("s_cur"), 1073741824]],
+                                [sym("set!"), sym("s_cur"), [sym("shl"), sym("s_cur"), 1]]
+                            ],
+                            [sym("tc-store"), sym("semi-size"), sym("s_cur")],
+                            [sym("tc-store"), sym("gc-bytes-live"), sym("live_o")],
+                            [sym("tc-store"), sym("remset-count"), 0],
+                            [sym("tc-store"), sym("gc-major-cnt"), [sym("+"), [sym("tc-load"), sym("gc-major-cnt")], 1]],
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym("!="), sym("alt_s"), 0],
+                                    [sym("!="), sym("alt_s"), sym("os")],
+                                    [sym("u>"), sym("alt_e"), sym("alt_s")]
+                                ],
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("and"),
+                                        [sym("!="), sym("ns"), 0],
+                                        [sym("u>"), [sym("-"), sym("alt_e"), sym("alt_s")], sym("nsz")]
+                                    ],
+                                    [
+                                        sym("progn"),
+                                        [sym("sys-void"), sym("munmap"), sym("ns"), [sym("-"), sym("ne"), sym("ns")]],
+                                        [sym("set!"), sym("ns"), sym("alt_s")],
+                                        [sym("set!"), sym("ne"), sym("alt_e")],
+                                        [sym("tc-store"), sym("nursery-start"), sym("alt_s")],
+                                        [sym("tc-store"), sym("nursery-end"), sym("alt_e")],
+                                        [sym("tc-store"), sym("nursery-size"), [sym("-"), sym("alt_e"), sym("alt_s")]]
+                                    ],
+                                    [sym("sys-void"), sym("munmap"), sym("alt_s"), [sym("-"), sym("alt_e"), sym("alt_s")]]
+                                ]
+                            ],
+                            [sym("tc-store"), sym("old-alt-start"), 0],
+                            [sym("tc-store"), sym("old-alt-end"), 0],
+                            [
+                                sym("if"),
+                                [sym("!="), sym("ns"), 0],
+                                [
+                                    sym("progn"),
+                                    [sym("hp-set"), sym("ns")],
+                                    [sym("hl-set"), sym("ne")],
+                                    [sym("call-void"), "rt_w1s_sync_arenas", sym("tc"), sym("ns")]
+                                ]
+                            ],
+                            [
+                                sym("call-void"),
+                                "rt_w1s_old_trim",
+                                sym("new_old"),
+                                sym("new_sz"),
+                                sym("live_o"),
+                                sym("extra_need"),
+                                [sym("if"), [sym("!="), sym("ns"), 0], [sym("-"), sym("ne"), sym("ns")], 0]
+                            ]
+                        ]
+                    ]
+                ]
             ]
         ]
     ]
@@ -5419,21 +7043,21 @@ def xa_be_wasm_diet_nobig_flt_routines():
                             ],
                             [
                                 sym("if"),
-                                [sym("!="), sym("rnd"), 0],
                                 [
-                                    sym("if"),
-                                    [sym("or"), [sym("!="), sym("stk"), 0], [sym("!="), [sym("and"), sym("mant"), 1], 0]],
+                                    sym("and"),
+                                    [sym("!="), sym("rnd"), 0],
+                                    [sym("or"), [sym("!="), sym("stk"), 0], [sym("!="), [sym("and"), sym("mant"), 1], 0]]
+                                ],
+                                [
+                                    sym("progn"),
+                                    [sym("set!"), sym("mant"), [sym("+"), sym("mant"), 1]],
                                     [
-                                        sym("progn"),
-                                        [sym("set!"), sym("mant"), [sym("+"), sym("mant"), 1]],
+                                        sym("if"),
+                                        [sym("!="), [sym("shr"), sym("mant"), 24], 0],
                                         [
-                                            sym("if"),
-                                            [sym("!="), [sym("shr"), sym("mant"), 24], 0],
-                                            [
-                                                sym("progn"),
-                                                [sym("set!"), sym("mant"), [sym("shr"), sym("mant"), 1]],
-                                                [sym("set!"), sym("exp"), [sym("+"), sym("exp"), 1]]
-                                            ]
+                                            sym("progn"),
+                                            [sym("set!"), sym("mant"), [sym("shr"), sym("mant"), 1]],
+                                            [sym("set!"), sym("exp"), [sym("+"), sym("exp"), 1]]
                                         ]
                                     ]
                                 ]
@@ -5448,31 +7072,33 @@ def xa_be_wasm_diet_nobig_flt_routines():
                                     ]
                                 ],
                                 [
-                                    sym("if"),
-                                    [sym("!="), sym("neg"), 0],
-                                    [sym("set!"), sym("fbits"), [sym("or"), sym("fbits"), 2147483648]]
-                                ],
-                                [sym("ret"), [sym("trunc"), sym("i32"), sym("fbits")]]
+                                    sym("ret"),
+                                    [
+                                        sym("trunc"),
+                                        sym("i32"),
+                                        [sym("if"), [sym("!="), sym("neg"), 0], [sym("or"), sym("fbits"), 2147483648], sym("fbits")]
+                                    ]
+                                ]
                             ]
                         ]
                     ]
                 ],
                 [
                     sym("if"),
-                    [sym("=="), sym("tg"), 5],
                     [
-                        sym("if"),
+                        sym("and"),
+                        [sym("=="), sym("tg"), 5],
                         [
                             sym("=="),
                             [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 0], 248],
                             216
-                        ],
+                        ]
+                    ],
+                    [
+                        sym("ret"),
                         [
-                            sym("ret"),
-                            [
-                                sym("f32->bits"),
-                                [sym("f64->f32"), [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 8]]
-                            ]
+                            sym("f32->bits"),
+                            [sym("f64->f32"), [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 8]]
                         ]
                     ]
                 ],
@@ -5482,9 +7108,102 @@ def xa_be_wasm_diet_nobig_flt_routines():
         ]
     ]
 
+# Zero-heap fixnum-only FFI scalar marshalers when `has-big` is nil and every `i64`/`u64`/`int` export param is guarded.
+# local
+def xa_be_wasm_diet_ffi_fix_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_ffi_i64_to_val",
+            [[sym("x"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("s"), sym("i64"), [sym("shl"), sym("x"), 3]]],
+                [
+                    sym("if"),
+                    [sym("!="), [sym("sar"), sym("s"), 3], sym("x")],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_msg_i64ovf"]],
+                        [sym("ret"), [None]]
+                    ]
+                ],
+                [sym("ret"), [sym("i64->val"), sym("s")]]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_ffi_u64_to_val",
+            [[sym("x"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("u>"), sym("x"), 1152921504606846975],
+                [
+                    sym("progn"),
+                    [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_msg_i64ovf"]],
+                    [sym("ret"), [None]]
+                ]
+            ],
+            [sym("ret"), [sym("i64->val"), [sym("shl"), sym("x"), 3]]]
+        ],
+        [
+            sym("routine"),
+            "rt_ffi_val_to_i64",
+            [[sym("v"), sym("val")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]]],
+                [sym("if"), [sym("=="), [sym("and"), sym("w"), 7], 0], [sym("ret"), [sym("sar"), sym("w"), 3]]],
+                [sym("call-void"), "rt_err_not_num"],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_ffi_val_to_u64",
+            [[sym("v"), sym("val")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("w"), sym("i64"), [sym("val->i64"), sym("v")]]],
+                [
+                    sym("if"),
+                    [sym("=="), [sym("and"), sym("w"), 7], 0],
+                    [
+                        sym("let"),
+                        [[sym("n"), sym("i64"), [sym("sar"), sym("w"), 3]]],
+                        [
+                            sym("if"),
+                            [sym("<"), sym("n"), 0],
+                            [
+                                sym("progn"),
+                                [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_int_ovf"]],
+                                [sym("ret"), 0]
+                            ]
+                        ],
+                        [sym("ret"), sym("n")]
+                    ]
+                ],
+                [sym("call-void"), "rt_err_not_num"],
+                [sym("ret"), 0]
+            ]
+        ]
+    ]
+
 # Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 # local
-def xa_be_wasm_rt_diet_overrides_for(caps, rt_set, compact_p):
+def xa_be_wasm_rt_diet_overrides_for(caps, rt_set, compact_p, ffi_fix_p):
     uses_syms = al_bool((not (caps.get("uses-syms") is None)))
     uses_heap = al_bool((not (caps.get("uses-heap") is None)))
     has_big = al_bool((not (caps.get("has-big") is None)))
@@ -5508,32 +7227,152 @@ def xa_be_wasm_rt_diet_overrides_for(caps, rt_set, compact_p):
         cons(
             xa_be_wasm_diet_init_tc_routine(uses_syms, uses_heap),
             xa_append_fast(
-                xa_be_wasm_diet_gc_hooks(uses_syms, rt_set),
+                xa_be_wasm_diet_gc_hooks(uses_syms, rt_set, compact_p),
                 xa_append_fast(
-                    xa_be_wasm_diet_hamt_routines(rt_set),
-                    xa_append_fast(xa_be_wasm_diet_f32_dot_routines(), xa_be_wasm_diet_sym_routines(True))
+                    xa_be_wasm_diet_eq_routines(caps, has_flt, compact_p),
+                    xa_append_fast(
+                        xa_be_wasm_diet_hamt_routines(rt_set),
+                        xa_append_fast(xa_be_wasm_diet_f32_dot_routines(), xa_be_wasm_diet_sym_routines(True))
+                    )
                 )
             )
+        )
+    )
+    r0a = (
+        r0
+        if (not (caps.get("uses-arena") is None))
+        else xa_append_fast(
+            [
+                [
+                    sym("routine"),
+                    "rt_w1s_arena_grow",
+                    [[sym("need"), sym("i64")]],
+                    sym("->"),
+                    [sym("i64")],
+                    [sym("attrs"), sym("noguard")],
+                    [sym("ret"), 0]
+                ],
+                [
+                    sym("routine"),
+                    "rt_w1s_sync_arenas",
+                    [[sym("tc"), sym("i64")], [sym("base_hp"), sym("i64")]],
+                    sym("->"),
+                    None,
+                    [sym("attrs"), sym("noguard")],
+                    [sym("ret")]
+                ]
+            ],
+            r0
         )
     )
     r0b = (
         xa_append_fast(
             xa_be_wasm_diet_compact_gc_loops(),
             xa_append_fast(
-                xa_be_wasm_diet_compact_sha256_routine(),
+                xa_be_wasm_diet_compact_gc_run(),
                 xa_append_fast(
-                    xa_be_wasm_diet_compact_heap_routines(),
+                    xa_be_wasm_diet_compact_sha256_routine(),
                     xa_append_fast(
-                        xa_be_wasm_diet_compact_vec_routines(),
-                        xa_append_fast(xa_be_wasm_diet_compact_fbip_beam_routines(), r0)
+                        xa_be_wasm_diet_compact_heap_routines(),
+                        xa_append_fast(
+                            xa_be_wasm_diet_compact_vec_routines(),
+                            xa_append_fast(xa_be_wasm_diet_compact_fbip_beam_routines(), r0a)
+                        )
                     )
                 )
             )
         )
         if al_truthy(compact_p)
-        else r0
+        else r0a
     )
-    r1a = (r0b if al_truthy(has_big) else xa_append_fast(xa_be_wasm_diet_nobig_flt_routines(), r0b))
+    r0c = (
+        r0b
+        if (not (caps.get("has-map") is None))
+        else xa_append_fast(
+            [
+                [
+                    sym("routine"),
+                    "rt_w1d_hnode_eq",
+                    [
+                        [sym("hn1"), sym("val")],
+                        [sym("hn2"), sym("val")],
+                        [sym("rem"), sym("i64")],
+                        [sym("slim"), sym("i64")]
+                    ],
+                    sym("->"),
+                    [sym("i64")],
+                    [sym("attrs"), sym("noguard")],
+                    [sym("ret"), 0]
+                ],
+                [
+                    sym("routine"),
+                    "rt_w1d_hnode_eq_sb",
+                    [
+                        [sym("hn1"), sym("val")],
+                        [sym("hn2"), sym("val")],
+                        [sym("rem"), sym("i64")],
+                        [sym("slim"), sym("i64")]
+                    ],
+                    sym("->"),
+                    [sym("i64")],
+                    [sym("attrs"), sym("noguard")],
+                    [sym("ret"), 0]
+                ],
+                [
+                    sym("routine"),
+                    "rt_w1d_hnode_no_nan",
+                    [[sym("hn"), sym("val")]],
+                    sym("->"),
+                    [sym("i64")],
+                    [sym("attrs"), sym("noguard")],
+                    [sym("ret"), 1]
+                ]
+            ],
+            r0b
+        )
+    )
+    r0d = (
+        r0c
+        if ((not (caps.get("has-f64s") is None)) or (not (caps.get("has-i64s") is None)))
+        else xa_append_fast(
+            [
+                [
+                    sym("routine"),
+                    "rt_vec_ref_raw",
+                    [[sym("col"), sym("val")], [sym("idx"), sym("val")], [sym("is_i64"), sym("i64")]],
+                    sym("->"),
+                    [sym("val")],
+                    [sym("attrs"), sym("noguard")],
+                    [sym("call-void"), "rt_err_type"],
+                    [sym("ret"), [None]]
+                ],
+                [
+                    sym("routine"),
+                    "rt_w1d_eq_cross_struct",
+                    [
+                        [sym("rs"), sym("val")],
+                        [sym("bv"), sym("val")],
+                        [sym("is_i64"), sym("i64")],
+                        [sym("nrem"), sym("i64")],
+                        [sym("slim"), sym("i64")]
+                    ],
+                    sym("->"),
+                    [sym("i64")],
+                    [sym("attrs"), sym("noguard")],
+                    [sym("ret"), 0]
+                ]
+            ],
+            r0c
+        )
+    )
+    r1a = (
+        r0d
+        if al_truthy(has_big)
+        else xa_append_fast(
+            xa_be_wasm_diet_nobig_flt_routines(),
+            (xa_append_fast(xa_be_wasm_diet_ffi_fix_routines(), r0d) if al_truthy(ffi_fix_p) else r0d)
+        )
+    )
     r1 = (r1a if al_truthy(has_flt) else xa_append_fast(xa_be_wasm_diet_no_f64_arith(rt_set), r1a))
     r2 = cons(
         [
@@ -6132,7 +7971,24 @@ def xa_be_wasm_strip_eb_cont(v, k):
         fr = head(k)
         return xa_be_wasm_strip_eb_list(nth(1, fr), cons(v, nth(0, fr)), nth(2, fr), tail(k))
 
-# Collect routine forms matching `nms` from `forms` into a name -> form map for zero-bloat Wasm32 pruning.
+# Shared routine names stripped of ext-bytes arms when `has-ext-bytes` is nil.
+# local
+def xa_be_wasm_eb_names():
+    return [
+        "rt_type_name",
+        "rt_w1d_hash_d",
+        "rt_wasm_retguard",
+        "rt_gc_scan_obj",
+        "rt_w1s_gc_scan_major_loop",
+        "rt_w1s_gc_scan_minor_loop",
+        "rt_w1s_arena_evac_val",
+        "rt_w1s_evac_slots",
+        "rt_w1s_remset_ptr_obj_p",
+        "rt_w1s_gc_scan_obj_2gen",
+        "rt_w1s_gc_scan_obj_minor"
+    ]
+
+# Collect routine forms matching `xa-be-wasm-eb-names` into a name -> form map for zero-bloat Wasm32 pruning.
 # local
 def xa_be_wasm_eb_collect_forms(forms, acc):
     if (forms is None):
@@ -6145,19 +8001,7 @@ def xa_be_wasm_eb_collect_forms(forms, acc):
                 al_equal(xa_air_rt_kw_str(head(f)), "routine") and
                 pairp(tail(f)) and
                 stringp(nth(1, f)) and
-                al_truthy(xa_be_wasm_has_str_p([
-                    "rt_type_name",
-                    "rt_w1d_hash_d",
-                    "rt_wasm_retguard",
-                    "rt_gc_scan_obj",
-                    "rt_w1s_gc_scan_major_loop",
-                    "rt_w1s_gc_scan_minor_loop",
-                    "rt_w1s_arena_evac_val",
-                    "rt_w1s_evac_slots",
-                    "rt_w1s_remset_ptr_obj_p",
-                    "rt_w1s_gc_scan_obj_2gen",
-                    "rt_w1s_gc_scan_obj_minor"
-                ], nth(1, f))))
+                al_truthy(xa_be_wasm_has_str_p(xa_be_wasm_eb_names(), nth(1, f))))
             else acc
         ))
 
@@ -6167,19 +8011,7 @@ def xa_be_wasm_eb_zero_bloat_overrides(caps, eb_fmap, st_base):
     if al_truthy(caps.get("has-ext-bytes")):
         return None
     else:
-        return xa_be_wasm_eb_zb_loop([
-            "rt_type_name",
-            "rt_w1d_hash_d",
-            "rt_wasm_retguard",
-            "rt_gc_scan_obj",
-            "rt_w1s_gc_scan_major_loop",
-            "rt_w1s_gc_scan_minor_loop",
-            "rt_w1s_arena_evac_val",
-            "rt_w1s_evac_slots",
-            "rt_w1s_remset_ptr_obj_p",
-            "rt_w1s_gc_scan_obj_2gen",
-            "rt_w1s_gc_scan_obj_minor"
-        ], eb_fmap, nth(4, st_base), None)
+        return xa_be_wasm_eb_zb_loop(xa_be_wasm_eb_names(), eb_fmap, nth(4, st_base), None)
 
 # Lookup and strip each named routine in `nms` from `ovrmap` (preferred) or `base-fmap`, prepending to `acc`.
 # local
@@ -6194,12 +8026,12 @@ def xa_be_wasm_eb_zb_loop(nms, base_fmap, ovrmap, acc):
 
 # Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
 # local
-def xa_be_wasm_rt_fixpoint(rem, caps, vis, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap):
+def xa_be_wasm_rt_fixpoint(rem, caps, vis, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap, ffi_fix_p):
     ovrs0 = xa_append_fast(
         own_base,
         xa_append_fast(
             xa_be_wasm_rt_override_routines(),
-            xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p)
+            xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p, ffi_fix_p)
         )
     )
     st_pre = xa_be_wasm_overlay_forms(ovrs0, st0, True)
@@ -6215,7 +8047,7 @@ def xa_be_wasm_rt_fixpoint(rem, caps, vis, st0, rt_full_set, own_base, base_root
     elif (rem <= 1):
         raise RuntimeError("xa-be-wasm: runtime capability/shaking fixpoint did not converge")
     else:
-        return xa_be_wasm_rt_fixpoint(al_wrap((rem - 1)), caps_next, vis_next, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap)
+        return xa_be_wasm_rt_fixpoint(al_wrap((rem - 1)), caps_next, vis_next, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap, ffi_fix_p)
 
 # True when string `s` appears in string list `xs` (Stage-0 tail-recursive).
 # local
@@ -6227,37 +8059,179 @@ def xa_be_wasm_has_str_p(xs, s):
     else:
         return xa_be_wasm_has_str_p(tail(xs), s)
 
+# Collect exact `rt_ffi_*` param marshalers for export-c parameter list `ps`.
+# local
+def xa_be_wasm_exp_proots(ps, acc):
+    if (ps is None):
+        return acc
+    else:
+        return xa_be_wasm_exp_proots(tail(ps), xa_be_wasm_str_case(
+            str(tail(head(ps))),
+            ("i64"("int", "i32"))(cons("rt_ffi_i64_to_val", acc)),
+            ("u64"("u32", "c-ptr"))(cons("rt_ffi_u64_to_val", acc)),
+            "bool"(cons("rt_ffi_bool_to_val", acc)),
+            "f64"("f32")(cons("rt_ffi_box_f64", acc)),
+            "c-str"(cons("rt_ffi_cstr_to_val", acc)),
+            else_(acc)
+        ))
+
+# Collect exact `rt_ffi_*` param and return marshalers required across all export-c descriptors `exps`.
+# local
+def xa_be_wasm_exp_roots(exps, acc):
+    if (exps is None):
+        return acc
+    else:
+        d = head(exps)
+        a0 = xa_be_wasm_exp_proots(xa_ffi_exp_params(d), acc)
+        return xa_be_wasm_exp_roots(tail(exps), xa_be_wasm_str_case(
+            str(xa_ffi_exp_ret(d)),
+            "i64"("int")(cons("rt_ffi_val_to_i64", a0)),
+            "u64"(cons("rt_ffi_val_to_u64", a0)),
+            "i32"(cons("rt_ffi_val_to_i32", a0)),
+            "u32"("c-ptr")(cons("rt_ffi_val_to_u32", a0)),
+            "bool"(cons("rt_ffi_val_to_bool", a0)),
+            "f64"(cons("rt_ffi_val_to_f64", a0)),
+            "f32"(cons("rt_ffi_val_to_f32", a0)),
+            else_(a0)
+        ))
+
+# Scan instructions `i..n-1` of an entry guard block, recording `rt_wasm_chk_i64` vars until the first non-guard op.
+# local
+def xa_be_wasm_fn_fix_insts(insts, i, n, ok):
+    if (i >= n):
+        return cons(True, ok)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        if (al_equal(op, "call.rt") and
+            al_equal(xa_air_v_callee_name(args), "rt_wasm_chk_i64") and
+            pairp(tail(args)) and
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))):
+            return xa_be_wasm_fn_fix_insts(insts, al_wrap((i + 1)), n, map_put(ok, xa_air_v_op_arg1(nth(1, args)), True))
+        elif (al_equal(op, "l.val.bits") or
+            al_equal(op, "l.and") or
+            al_equal(op, "l.eq") or
+            al_equal(op, "l.ne") or
+            al_equal(op, "h.const") or
+            al_equal(op, "h.refine")):
+            return xa_be_wasm_fn_fix_insts(insts, al_wrap((i + 1)), n, ok)
+        else:
+            return cons(None, ok)
+
+# Walk entry fixnum-guard blocks of `fn` (supporting both outlined `rt_wasm_chk_i64` and raw `br` -> `trap i64` diamonds).
+# local
+def xa_be_wasm_fn_fix_walk(blks, bidx, bi, rem, ok):
+    if ((bi is None) or (rem <= 0)):
+        return ok
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        insts = xa_air_blk_insts(b)
+        ni = xa_air_v_ninsts(insts)
+        sr = xa_be_wasm_fn_fix_insts(insts, 0, ni, ok)
+        ok1 = tail(sr)
+        tm = xa_air_blk_term(b)
+        if ((head(sr) is None) or (tm is None)):
+            return ok1
+        else:
+            top = str(xa_air_term_op(tm))
+            ta = xa_air_term_args(tm)
+            if (al_equal(top, "jump") and
+                pairp(ta) and
+                al_eq(head(head(ta)), sym("blk-ref")) and
+                (nth(2, head(ta)) is None)):
+                return xa_be_wasm_fn_fix_walk(blks, bidx, bidx.get(nth(1, head(ta))), al_wrap((rem - 1)), ok1)
+            elif (al_equal(top, "br") and
+                (xa_list_len(ta) >= 3) and
+                al_eq(xa_air_v_op_tag(head(ta)), sym("var")) and
+                al_eq(head(nth(1, ta)), sym("blk-ref")) and
+                (nth(2, nth(1, ta)) is None) and
+                al_eq(head(nth(2, ta)), sym("blk-ref")) and
+                (nth(2, nth(2, ta)) is None)):
+                gv = xa_be_wasm_blk_tag0_var(insts, 0, ni, xa_air_v_op_arg1(head(ta)), {}, {}, {})
+                if (gv is None):
+                    return ok1
+                else:
+                    ok_bn = nth(1, (nth(1, ta) if al_truthy(tail(gv)) else nth(2, ta)))
+                    tr_bi = bidx.get(nth(1, (nth(2, ta) if al_truthy(tail(gv)) else nth(1, ta))))
+                    tb = (None if (tr_bi is None) else xa_air_v_blk_at(blks, tr_bi))
+                    ttm = (None if (tb is None) else xa_air_blk_term(tb))
+                    tta = (None if (ttm is None) else xa_air_term_args(ttm))
+                    if ((not (tb is None)) and
+                        al_num_eq(xa_air_v_ninsts(xa_air_blk_insts(tb)), 0) and
+                        (not (ttm is None)) and
+                        al_equal(str(xa_air_term_op(ttm)), "trap") and
+                        al_num_eq(xa_list_len(tta), 2) and
+                        al_equal(str(xa_air_v_op_arg1(head(tta))), "i64") and
+                        al_eq(xa_air_v_op_tag(nth(1, tta)), sym("var")) and
+                        al_equal(xa_air_v_op_arg1(nth(1, tta)), head(gv))):
+                        return xa_be_wasm_fn_fix_walk(blks, bidx, bidx.get(ok_bn), al_wrap((rem - 1)), map_put(ok1, head(gv), True))
+                    else:
+                        return ok1
+            else:
+                return ok1
+
+# Verify every export-c parameter in `eps` fits in fixnum/imm or is entry-guarded as `i64` in `ok`.
+# local
+def xa_be_wasm_exp_pfix_p(eps, fps, ok):
+    if (eps is None):
+        return True
+    elif (fps is None):
+        return None
+    else:
+        ty = str(tail(head(eps)))
+        pn = xa_air_v_param_name(head(fps))
+        if (al_equal(ty, "i32") or al_equal(ty, "u32") or al_equal(ty, "c-ptr") or al_equal(ty, "bool")):
+            return xa_be_wasm_exp_pfix_p(tail(eps), tail(fps), ok)
+        elif ((al_equal(ty, "i64") or al_equal(ty, "int") or al_equal(ty, "u64")) and
+            (not (ok.get(pn) is None))):
+            return xa_be_wasm_exp_pfix_p(tail(eps), tail(fps), ok)
+        else:
+            return None
+
+# True when every export in `exps` has zero heap-allocating params and entry-guards all 64-bit integer params as `i64`.
+# local
+def xa_be_wasm_exps_fix_p(exps, fns):
+    if (exps is None):
+        return True
+    else:
+        d = head(exps)
+        fn = xa_be_wasm_find_fn(str(xa_ffi_exp_alien_fn(d)), fns)
+        if ((fn is None) or (xa_air_v_nblks(xa_air_fn_blocks(fn)) <= 0)):
+            return None
+        else:
+            blks = xa_air_fn_blocks(fn)
+            ep = xa_air_blk_params(xa_air_v_blk_at(blks, 0))
+            fps = (xa_air_fn_params(fn) if (ep is None) else ep)
+            ok = xa_be_wasm_fn_fix_walk(blks, xa_air_fn_blkidx(fn), 0, 32, {})
+            if al_truthy(xa_be_wasm_exp_pfix_p(xa_ffi_exp_params(d), fps, ok)):
+                return xa_be_wasm_exps_fix_p(tail(exps), fns)
+            else:
+                return None
+
+# Find AIR-L function named `nm` in list `fns`, or nil.
+# local
+def xa_be_wasm_find_fn(nm, fns):
+    if (fns is None):
+        return None
+    elif al_equal(str(xa_air_fn_name(head(fns))), nm):
+        return head(fns)
+    else:
+        return xa_be_wasm_find_fn(nm, tail(fns))
+
 # Build Wasm32 runtime functions and data in a single pre-lowering pass with a zero-portable fast path.
 # Returns `(list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1)`.
 def xa_be_wasm_build_rt(td, lmod, cmod, dm, bclo_flbls, bclo_refs0, exps, exts, caps0):
     bclo_tbl = xa_air_rt_bclo_table()
-    r0 = xa_be_wasm_root_fns(xa_air_mod_funcs(lmod), dm, xa_append_fast(bclo_flbls, ["rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"]))
+    ufns = xa_air_mod_funcs(lmod)
+    ffi_fix_p = (xa_be_wasm_exps_fix_p(exps, ufns) if pairp(exps) else None)
+    caps_in = (xa_be_wasm_analyze_caps(lmod, dm, None, exts, bclo_flbls) if al_truthy(ffi_fix_p) else caps0)
+    r0 = xa_be_wasm_root_fns(ufns, dm, xa_append_fast(bclo_flbls, ["rt_init_main_tc", "rt_wasm_ffi_alloc", "rt_wasm_ffi_free"]))
     r1 = (cons("rt_err_arity_clo", r0) if pairp(bclo_flbls) else r0)
-    r2 = (
-        xa_append_fast(
-            [
-                "rt_ffi_i64_to_val",
-                "rt_ffi_u64_to_val",
-                "rt_ffi_bool_to_val",
-                "rt_ffi_box_f64",
-                "rt_ffi_cstr_to_val",
-                "rt_ffi_val_to_i64",
-                "rt_ffi_val_to_u64",
-                "rt_ffi_val_to_i32",
-                "rt_ffi_val_to_u32",
-                "rt_ffi_val_to_bool",
-                "rt_ffi_val_to_f64",
-                "rt_ffi_val_to_f32",
-                "rt_ffi_cleanup_unwind"
-            ],
-            r1
-        )
-        if pairp(exps)
-        else r1
-    )
+    r2 = (xa_be_wasm_exp_roots(exps, r1) if pairp(exps) else r1)
     r3a = (
         cons("rt_ffi_cleanup_unwind", r2)
-        if (pairp(exts) or al_truthy(caps0.get("uses-ffi-cleanup")))
+        if (pairp(exts) or al_truthy(caps_in.get("uses-ffi-cleanup")))
         else r2
     )
     r3 = (
@@ -6277,17 +8251,17 @@ def xa_be_wasm_build_rt(td, lmod, cmod, dm, bclo_flbls, bclo_refs0, exps, exts, 
             ],
             r3
         )
-        if al_truthy(caps0.get("uses-arena"))
+        if al_truthy(caps_in.get("uses-arena"))
         else r3
     )
     r5 = (
         cons("rt_init_syms_wasm", cons("rt_intern_buf_ptr", r4))
-        if al_truthy(caps0.get("uses-syms"))
+        if al_truthy(caps_in.get("uses-syms"))
         else r4
     )
     r6 = (
         cons("rt_init_bigs_wasm", cons("rt_cstr_to_num", r5))
-        if al_truthy(caps0.get("has-big"))
+        if al_truthy(caps_in.get("has-big"))
         else r5
     )
     own_base = xa_append_fast(
@@ -6295,13 +8269,13 @@ def xa_be_wasm_build_rt(td, lmod, cmod, dm, bclo_flbls, bclo_refs0, exps, exts, 
         xa_append_fast(xa_be_wasm_rt_helper_routines(), xa_be_wasm_rt_ffi_routines())
     )
     fast_try = (
-        al_bool((caps0.get("uses-heap") is None)) and
+        al_bool((caps_in.get("uses-heap") is None)) and
         (
-            al_bool((caps0.get("uses-syms") is None)) and
+            al_bool((caps_in.get("uses-syms") is None)) and
             (
-                al_bool((caps0.get("uses-arena") is None)) and
+                al_bool((caps_in.get("uses-arena") is None)) and
                 (
-                    al_bool((caps0.get("uses-ffi-cleanup") is None)) and
+                    al_bool((caps_in.get("uses-ffi-cleanup") is None)) and
                     (al_bool((exps is None)) and (al_bool((exts is None)) and al_bool((bclo_flbls is None))))
                 )
             )
@@ -6351,13 +8325,13 @@ def xa_be_wasm_build_rt(td, lmod, cmod, dm, bclo_flbls, bclo_refs0, exps, exts, 
     if (al_truthy(fast_try) and al_truthy(xa_be_wasm_all_fast_ok_p(map_keys(fvis), nth(1, fst)))):
         ofrms = xa_be_wasm_pick_own(map_keys(nth(5, fst)), fvis, nth(4, fst), {}, None)
         ofns = xa_air_rt_lower_routines(ofrms, td, nth(2, fst))
-        return [None, ofns, {}, {}, None, caps0, bclo_refs0]
+        return [None, ofns, {}, {}, None, caps_in, bclo_refs0]
     else:
-        return xa_be_wasm_build_rt_general(td, cmod, r6, own_base, bclo_refs0, bclo_tbl, caps0)
+        return xa_be_wasm_build_rt_general(td, cmod, r6, own_base, bclo_refs0, bclo_tbl, caps_in, ffi_fix_p)
 
 # General single-pass Wasm32 runtime builder when at least one portable runtime routine is reachable.
 # local
-def xa_be_wasm_build_rt_general(td, cmod, roots, own_base, bclo_refs0, bclo_tbl, caps0):
+def xa_be_wasm_build_rt_general(td, cmod, roots, own_base, bclo_refs0, bclo_tbl, caps0, ffi_fix_p):
     wo = nth(8, td)
     compact_p = (al_bool((not (wo is None))) and al_bool((not (wo.get("compact") is None))))
     forms = xa_air_rt_full_merged_forms_for(td)
@@ -6386,7 +8360,7 @@ def xa_be_wasm_build_rt_general(td, cmod, roots, own_base, bclo_refs0, bclo_tbl,
     ]
     base_roots = xa_append_fast(sys_roots, roots)
     eb_fmap = xa_be_wasm_eb_collect_forms(forms, {})
-    fp = xa_be_wasm_rt_fixpoint(16, caps0, None, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap)
+    fp = xa_be_wasm_rt_fixpoint(16, caps0, None, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap, ffi_fix_p)
     caps = nth(0, fp)
     vis = nth(1, fp)
     st = nth(2, fp)

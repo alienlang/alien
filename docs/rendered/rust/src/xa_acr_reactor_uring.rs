@@ -2412,7 +2412,7 @@ fn xa_acr_reactor_uring_submit_routines() -> Val {
                                                     sym("and"),
                                                     vec![
                                                         sym("=="),
-                                                        vec![sym("and"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 16], 255],
+                                                        vec![sym("and"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 16], 65535],
                                                         sym("owner")
                                                     ],
                                                     vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 24], sym("id")]
@@ -2662,7 +2662,12 @@ fn xa_acr_reactor_uring_submit_routines() -> Val {
                 ],
                 vec![
                     sym("if"),
-                    vec![sym("or"), vec![sym("=="), sym("r"), 0], vec![sym("=="), sym("sp"), 0]],
+                    vec![
+                        sym("or"),
+                        vec![sym("=="), sym("r"), 0],
+                        vec![sym("=="), sym("sp"), 0],
+                        vec![sym("u>="), sym("fd"), 65536]
+                    ],
                     vec![sym("ret"), 0]
                 ],
                 vec![
@@ -2776,6 +2781,7 @@ fn xa_acr_reactor_uring_watch_routines() -> Val {
             sym("->"),
             vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
+            vec![sym("if"), vec![sym("u>="), sym("fd"), 65536], vec![sym("ret"), 0]],
             vec![
                 sym("let"),
                 vec![vec![sym("old_id"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 24]]],
@@ -3318,7 +3324,7 @@ fn xa_acr_reactor_uring_harvest_routines() -> Val {
                                     vec![sym("=="), sym("sp"), 0],
                                     vec![
                                         sym("!="),
-                                        vec![sym("and"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 16], 255],
+                                        vec![sym("and"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 16], 65535],
                                         sym("owner")
                                     ],
                                     vec![sym("!="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sp")], 24], sym("id")]

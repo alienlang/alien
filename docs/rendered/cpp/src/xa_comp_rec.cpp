@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 251 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 252 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -567,6 +567,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_ptw_join_pargs(auto params, auto eargs, auto pst, auto pacc, auto first_p, auto idx);
 [[nodiscard]] AlVal xa_air_ptw_add_cs(auto cs, auto acc);
 [[nodiscard]] AlVal xa_air_ptw_replace_b0(auto blocks, auto i, auto nb, auto nb0, auto acc);
+[[nodiscard]] AlVal xa_air_ptw_post_fns(auto fns, auto acc);
 
 /// Lowercased head name of a record type form (`"record"`, `"!record"` or the Wave-T18 borrow `"&record"`), else nil, so callers can test a raw
 /// annotation without parsing it.
@@ -3252,31 +3253,31 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Parameter specs with `(kind map)` added to each parameter holding a verified record hypothesis.
+/// Parameter specs with `(kind map)` / `(kind list)` added for verified record / proper-list hypotheses.
 [[nodiscard]] AlVal xa_cwh_map_facts(auto ps, auto hs, auto acc) {
   if (!al_is_pair(ps)) {
     return al_reverse(acc);
   } else {
     const auto p = al_head(ps);
     const auto f0 = al_if((al_is_pair(p) && al_is_pair(al_tail(p)) && al_is_pair(al_tail(al_tail(p)))), [&]() { return al_nth(int64_t{2}, p); }, [&]() { return nullptr; });
-    const auto mf = al_list("kind", "map");
-    const auto rec_p = al_and(
-      al_is_pair(hs),
-      [&]() -> AlVal {
-        return al_and(
-          xa_rec_cw_k_p(al_head(hs)),
-          [&]() -> AlVal {
-            return (al_is_pair(p) &&
-              al_is_pair(al_tail(p)) &&
-              (!(al_truthy(xa_air_h2l_bce_mem_fact_p(mf, f0)))));
-          }
-        );
+    const auto h = al_if(al_is_pair(hs), [&]() { return al_head(hs); }, [&]() { return nullptr; });
+    const auto nf = [&]() -> AlVal {
+      if (al_truthy(xa_rec_cw_k_p(h))) {
+        return al_list("kind", "map");
+      } else if (al_equal(h, "plist")) {
+        return al_list("kind", "list");
+      } else {
+        return nullptr;
       }
-    );
+    }();
+    const auto add_p = ((!al_is_null(nf)) &&
+      al_is_pair(p) &&
+      al_is_pair(al_tail(p)) &&
+      (!(al_truthy(xa_air_h2l_bce_mem_fact_p(nf, f0)))));
     return xa_cwh_map_facts(
       al_tail(ps),
       al_if(al_is_pair(hs), [&]() { return al_tail(hs); }, [&]() { return nullptr; }),
-      al_cons(al_if(al_truthy(rec_p), [&]() { return al_list(al_nth(int64_t{0}, p), al_nth(int64_t{1}, p), al_cons(mf, f0)); }, [&]() { return p; }), acc)
+      al_cons(al_if(al_truthy(add_p), [&]() { return al_list(al_nth(int64_t{0}, p), al_nth(int64_t{1}, p), al_cons(nf, f0)); }, [&]() { return p; }), acc)
     );
   }
 }
@@ -6305,6 +6306,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes.
+[[nodiscard]] AlVal xa_air_ptw_post_fns_data(auto fns, auto mod_data) {
+  const auto fns1 = xa_air_ipa_len_range_l_mod(fns, mod_data);
+  const auto fns2 = xa_air_ipa_svnm_promote_x64(fns1);
+  return xa_air_ptw_post_fns(fns2, nullptr);
+}
+
 [[nodiscard]] AlVal xa_air_ptw_post_fns(auto fns, auto acc) {
   if (al_is_null(fns)) {
     return al_reverse(acc);
@@ -6699,7 +6707,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, ds)), al_sym("var"))) {
         const auto xnm = xa_air_v_op_arg1(al_nth(int64_t{1}, ds));
         const auto ent = al_get(valtbl, xnm);
-        const auto dty = al_if((al_is_pair(ent) && (!(al_is_null(al_nth(int64_t{0}, ent))))), [&]() { return al_str(al_nth(int64_t{0}, ent)); }, [&]() { return ""; });
+        const auto dty = al_if((al_is_pair(ent) && (!(al_is_null(al_nth(int64_t{1}, ent))))), [&]() { return al_str(al_nth(int64_t{1}, ent)); }, [&]() { return ""; });
         const auto dop = al_if((al_is_pair(ent) && (!(al_is_null(al_nth(int64_t{5}, ent))))), [&]() { return al_str(al_nth(int64_t{5}, ent)); }, [&]() { return ""; });
         const auto site = al_if((al_equal(dty, "i64") && (al_equal(dop, "l.sext") || al_equal(dop, "l.zext"))), [&]() { return xa_air_opt_licm_site(xnm, valtbl, blocks); }, [&]() { return nullptr; });
         const auto sargs = al_if(((!al_is_null(site)) && (!(al_is_null(al_nth(int64_t{1}, site))))), [&]() { return xa_air_inst_args(al_nth(int64_t{1}, site)); }, [&]() { return nullptr; });

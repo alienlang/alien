@@ -1366,7 +1366,7 @@ xar_kt_render_one_stmt(Cur, Mode, Lvl, Env, Stbl, Acc) ->
 %% Render a sequence of Alien body forms into Kotlin statements in return, expression, or void mode.
 % -spec xar_kt_render_stmts(any(), string(), integer(), any(), any(), any()) -> string().
 xar_kt_render_stmts(Stmts, Mode, Lvl, Env, Stbl, Acc) ->
-    case (Stmts =:= nil orelse Stmts =:= []) of
+    case (not (is_list(Stmts) andalso Stmts =/= [])) of
         true -> bytes_concat(lists:reverse(al_cons(xar_kt_emit_pass(Mode, Lvl), Acc)));
         false ->
             Cur = al_car(Stmts),

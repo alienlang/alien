@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 91 fns, 16 structs | 28 effectful]
+// [Alien pure view (js) | 92 fns, 16 structs | 28 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -66,6 +66,8 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 // import acr_net as net
 
 // import acr_h2_hpack
+
+// import http1_lex as h1x
 
 /** Cached HPACK response header block when a response's headers are already indexed without mutating HpackCtx. */
 class AcrH2Conn__H2RespHpCache {
@@ -492,27 +494,36 @@ function acr_h2_conn__noWsLoop(s, i, n) {
   }
 }
 
-/** Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters. */
-// local
-/** @param {string} s @param {bigint} i @param {bigint} n @returns {boolean} */
-function acr_h2_conn__authorityLoop(s, i, n) {
-  if ((i >= n)) {
-    return true;
-  } else {
-    const c = al_at(s, i);
-    if (((c === 32n) || (c === 9n) || (c === 64n) || (c === 47n) || (c === 63n) || (c === 35n))) {
-      return null;
-    } else {
-      return acr_h2_conn__authorityLoop(s, al_wrap((i + 1n)), n);
-    }
-  }
-}
-
-/** Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value. */
+/** Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value (non-empty host[:port]). */
 // local
 /** @param {string} s @returns {boolean} */
 function acr_h2_conn__authorityOk(s) {
-  return ((al_len(s) > 0n) ? acr_h2_conn__authorityLoop(s, 0n, al_len(s)) : null);
+  return ((al_len(s) > 0n) ? h1x.validHostValueP(s) : null);
+}
+
+/** Return t when validated authority a carries an explicit ":port" suffix (RFC 9113 Section 8.5 CONNECT). */
+// local
+/** @param {string} a @returns {boolean} */
+function acr_h2_conn__hasPortP(a) {
+  const n = al_len(a);
+  if ((n === 0n)) {
+    return null;
+  } else if ((al_at(a, 0n) === 91n)) {
+    const rb = bytesFindByte(a, 1n, 93n);
+    return (
+      al_bool((rb > 1n)) &&
+      (al_bool((al_wrap((rb + 2n)) < n)) && al_bool((al_at(a, al_wrap((rb + 1n))) === 58n)))
+    );
+  } else {
+    return al_bool((bytesFindByte(a, 0n, 58n) > 0n));
+  }
+}
+
+/** Return t for message-framing/routing fields forbidden in trailers (RFC 9110 Section 6.5.1). */
+// local
+/** @param {string} k @returns {boolean} */
+function acr_h2_conn__forbiddenTrailerP(k) {
+  return (al_equal(k, "content-length") || (al_equal(k, "host") || al_equal(k, "te")));
 }
 
 /** Case-insensitive ASCII byte equality over equal-length strings a and b from index i. */
@@ -736,6 +747,8 @@ function acr_h2_conn__parseHdrLoop(pairs, mode, seenReg, seen, ph, frags) {
       }
     } else if (al_truthy(acr_h2_conn__connSpecificHdrP(k))) {
       return acr_h2_conn__phFail(ph, ("connection-specific header " + k));
+    } else if (((mode === 2n) && al_truthy(acr_h2_conn__forbiddenTrailerP(k)))) {
+      return acr_h2_conn__phFail(ph, ("forbidden trailer header " + k));
     } else if (al_equal(k, "te")) {
       if (((!(al_equal(v, "trailers"))) || frags.has("te"))) {
         return acr_h2_conn__phFail(ph, "TE other than single trailers");
@@ -767,8 +780,11 @@ function acr_h2_conn__finishParsedHeaders(ph, mode, seen) {
   const hdrs = acr_h2_conn__h2parsedheadersHeaders(ph);
   const hostV = (hdrs.has("host") ? (hdrs.get("host") ?? null) : "");
   if ((mode === 1n)) {
-    if ((acr_h2_conn__h2parsedheadersStatus(ph) < 100n)) {
+    const st = acr_h2_conn__h2parsedheadersStatus(ph);
+    if ((st < 100n)) {
       return acr_h2_conn__phFail(ph, "missing or invalid :status");
+    } else if (((acr_h2_conn__h2parsedheadersClen(ph) >= 0n) && ((st < 200n) || (st === 204n)))) {
+      return acr_h2_conn__phFail(ph, "content-length forbidden on 1xx/204 response");
     } else {
       return ph;
     }
@@ -781,7 +797,7 @@ function acr_h2_conn__finishParsedHeaders(ph, mode, seen) {
     (!(al_truthy(acr_h2_conn__asciiCiEq(auth, hostV)))))) {
     return acr_h2_conn__phFail(ph, "conflicting :authority and host");
   } else if (al_equal(method, "CONNECT")) {
-    if ((seen.has(":scheme") || seen.has(":path") || (al_len(auth) === 0n))) {
+    if ((seen.has(":scheme") || seen.has(":path") || (!al_truthy(acr_h2_conn__hasPortP(auth))))) {
       return acr_h2_conn__phFail(ph, "malformed CONNECT request");
     } else {
       return ph;
@@ -1744,11 +1760,11 @@ function acr_h2_conn__respStripEarlyHints(headers) {
 /** @param {Pid<AcrH2Conn__H2WriterCmd>} writer @param {bigint} sid @param {bigint} status @param {ReadonlyMap<string, string>} headers @param {string} body @caps !actors @returns {boolean} */
 function acr_h2_conn__srvSendResp(writer, sid, status, headers, body) {
   {
-    const __xar_t18_tmp486 = acr_h2_conn__respEarlyHintsInfo(status, headers);
-    if ((__xar_t18_tmp486 === null)) {
+    const __xar_t18_tmp492 = acr_h2_conn__respEarlyHintsInfo(status, headers);
+    if ((__xar_t18_tmp492 === null)) {
       null;
     } else {
-      const info = __xar_t18_tmp486;
+      const info = __xar_t18_tmp492;
       send(writer, AcrH2Conn__H2WSendInfo(sid, info));
     }
   }

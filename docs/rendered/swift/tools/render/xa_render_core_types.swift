@@ -1032,7 +1032,7 @@ func xarSplitTypedParam(_ item: Any?) -> Any? {
     if (pairp(item) && symbolp(item.0) && pairp(item.1)) {
         if cddr(item) == nil {
             return (item.0, true, cadr(item), nil, nil)
-        } else if cddr(item).1 == nil {
+        } else if (pairp(cddr(item)) && cddr(item).1 == nil) {
             return (item.0, true, cadr(item), true, cddr(item).0)
         } else {
             return ("_", nil, nil, nil, nil)
@@ -1269,7 +1269,7 @@ func xarStripBlkCmtsList(_ xs: Any?, _ acc: Any?) -> Any? {
 
 /// Render a list of Alien type expressions into target-language type strings in order.
 func xarRenderTypeListIn(_ tys: Any?, _ lang: Any?, _ kw: Any?, _ env: Any?, _ stbl: Any?, _ acc: Any?) -> Any? {
-    if tys == nil {
+    if !pairp(tys) {
         return reverse(acc)
     } else {
         return xarRenderTypeListIn(
@@ -1652,7 +1652,7 @@ func xarStructFields(_ form: Any?, _ stbl: Any?) -> Any? {
 
 /// Strip optional type annotations from struct/variant field specs, returning bare field name symbols.
 func xarFieldNamesLoop(_ fields: Any?, _ acc: Any?) -> Any? {
-    if fields == nil {
+    if !pairp(fields) {
         return reverse(acc)
     } else {
         let (fnm, _has, _ty) = xarSplitTypedItem(fields.0)
@@ -1662,7 +1662,7 @@ func xarFieldNamesLoop(_ fields: Any?, _ acc: Any?) -> Any? {
 
 /// Extract raw field type expressions (`nil` for untyped or type-parameterized fields) from struct/variant specs.
 func xarFieldTysLoop(_ fields: Any?, _ tpset: Any?, _ acc: Any?) -> Any? {
-    if fields == nil {
+    if !pairp(fields) {
         return reverse(acc)
     } else {
         let (_fnm, hasTy, ty) = xarSplitTypedItem(fields.0)
@@ -1946,7 +1946,7 @@ func xarPrescanExprLoop(_ stk: Any?, _ sx: Any?, _ jt: Any?, _ sp: Any?, _ pm: A
 /// Check whether any field of a `data` variant sanitizes to a candidate JS/TS discriminant property
 /// name.
 func xarDataFieldsHaveNameP(_ fields: Any?, _ target: Any?, _ kw: Any?) -> Any? {
-    if fields == nil {
+    if !pairp(fields) {
         return nil
     } else {
         let (fsym, _has, _ty) = xarSplitTypedItem(fields.0)
@@ -1961,7 +1961,7 @@ func xarDataFieldsHaveNameP(_ fields: Any?, _ target: Any?, _ kw: Any?) -> Any? 
 
 /// Check whether any variant of an ADT already uses a candidate discriminant property name.
 func xarDataVariantsHaveFieldP(_ variants: Any?, _ target: Any?, _ kw: Any?) -> Any? {
-    if variants == nil {
+    if !pairp(variants) {
         return nil
     } else {
         let v = variants.0
@@ -1991,7 +1991,7 @@ func xarDataPickDtag(_ variants: Any?) -> Any? {
 /// Mark which variant fields recursively reference the enclosing ADT so Rust rendering wraps them in
 /// `Box<T>`.
 func xarDataSelfFlags(_ fields: Any?, _ tlow: Any?, _ acc: Any?) -> Any? {
-    if fields == nil {
+    if !pairp(fields) {
         return reverse(acc)
     } else {
         let (_fsym, hasTy, ty) = xarSplitTypedItem(fields.0)
@@ -2478,7 +2478,7 @@ func xarModAddStructDefNames(_ mdefs: Any?, _ slow: Any?, _ fnames: Any?) -> Any
 /// Register ADT variant constructors, `-p` predicates, and `<variant>-<field>` accessors in an inline
 /// module's definition set.
 func xarModAddDataVarDefs(_ mdefs: Any?, _ variants: Any?) -> Any? {
-    if variants == nil {
+    if !pairp(variants) {
         return mdefs
     } else {
         let v = variants.0
@@ -2573,7 +2573,7 @@ func xarDataVarRaws(_ vs: Any?, _ acc: Any?) -> Any? {
 /// Register every variant of a `data` ADT in the symbol table with its fields, owning ADT, recursion
 /// flags, and PascalCase base.
 func xarPrescanDataVariants(_ tlow: Any?, _ variants: Any?, _ stbl: Any?, _ cases: Any?, _ modPfx: Any?) -> Any? {
-    if variants == nil {
+    if !pairp(variants) {
         return stbl
     } else {
         let v = variants.0
@@ -3001,7 +3001,7 @@ func xarTraitPascal(_ traw: Any?, _ stbl: Any?, _ kw: Any?) -> String {
 /// First pre-scan pass registering inline modules, exports, defs, `struct`/`data` headers, type
 /// parameters, and ADT variants.
 func xarPrescanTypeHdrsLoop(_ forms: Any?, _ stbl: Any?, _ cases: Any?, _ modPfx: Any?) -> Any? {
-    if forms == nil {
+    if !pairp(forms) {
         return stbl
     } else {
         let f = forms.0
@@ -3162,7 +3162,7 @@ func xarModCtxApplyImport(_ ctx: Any?, _ f: Any?, _ stbl: Any?) -> Any? {
 /// Second pre-scan pass resolving `struct` field lists (now that all type headers are known) and
 /// registering struct accessors.
 func xarPrescanTypeFieldsLoop(_ forms: Any?, _ stbl: Any?, _ modCtx: Any?, _ modPfx: Any?) -> Any? {
-    if forms == nil {
+    if !pairp(forms) {
         return stbl
     } else {
         let f = forms.0
@@ -3220,7 +3220,7 @@ func xarPrescanParamPreds(_ ps: Any?, _ acc: Any?) -> Any? {
 /// Third pre-scan pass counting functions, types, effectful definitions, and effectful primitives
 /// across top-level and module bodies.
 func xarPrescanTopLoopMod(_ forms: Any?, _ df: Any?, _ st: Any?, _ ef: Any?, _ sx: Any?, _ jt: Any?, _ sp: Any?, _ pm: Any?, _ io: Any?, _ stbl: Any?, _ cases: Any?, _ modCtx: Any?, _ modPfx: Any?) -> Any? {
-    if forms == nil {
+    if !pairp(forms) {
         return [df, st, ef, sx, jt, sp, pm, stbl, io]
     } else {
         let f = forms.0

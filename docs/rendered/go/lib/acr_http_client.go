@@ -286,7 +286,7 @@ func readHttpResponseCap(fd int64, buf string, method string, timeoutMs int64, r
 			if (headers0 == nil) {
 				return struct{ Head *HttpClientResp; Tail bool }{Head: nil, Tail: nil}
 			} else if alTruthy(isInterim) {
-				if (rem1xx <= 0) {
+				if (alTruthy(hasTe) || alTruthy(hasCl) || (rem1xx <= 0)) {
 					return struct{ Head *HttpClientResp; Tail bool }{Head: nil, Tail: nil}
 				} else {
 					return readHttpResponseCap(fd, rest0, method, timeoutMs, alWrap((rem1xx - 1)), maxBody)
@@ -440,7 +440,7 @@ func tlsReadHttpResponseCap(conn tls.Tlsconnection, buf string, method string, t
 			if (headers0 == nil) {
 				return []any{alSym("err"), nil, "", c1}
 			} else if alTruthy(isInterim) {
-				if (rem1xx <= 0) {
+				if (alTruthy(hasTe) || alTruthy(hasCl) || (rem1xx <= 0)) {
 					return []any{alSym("err"), nil, "", c1}
 				} else {
 					return tlsReadHttpResponseCap(c1, rest0, method, timeoutMs, alWrap((rem1xx - 1)), maxBody)
@@ -839,7 +839,9 @@ func respExLoop(s Dlsrc, buf string, method string, dl int64, maxHead int64, max
 		} else if (st == 101) {
 			return makeHttpreadex(alSym("protocol"), "switching-protocols", nil, "", s1)
 		} else if ((st >= 100) && (st < 200)) {
-			if (n >= 8) {
+			if (alHas(hm, "transfer-encoding") || alHas(hm, "content-length")) {
+				return makeHttpreadex(alSym("protocol"), "framing header in interim response", nil, "", s1)
+			} else if (n >= 8) {
 				return makeHttpreadex(alSym("head-too-large"), "too many interim heads", nil, "", s1)
 			} else {
 				return respExLoop(

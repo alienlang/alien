@@ -2955,28 +2955,37 @@ fun xafDiscoverSources(srcPairs: List<Pair<String, String>>, dcfg: List<Any?>): 
     }
 }
 
-// Read all input file paths into `(path . content)` pairs for multi-file macro discovery.
-// !caps: !fs
-fun xafDiscReadFiles(files: XafStrlist, acc: List<Pair<String, String>>): List<Pair<String, String>> {
+// Read all input file paths into `(path . content)` pairs for multi-file macro discovery, failing cleanly on I/O errors.
+// !caps: (!fs-ro !try)
+fun xafDiscReadFiles(files: XafStrlist, acc: List<Pair<String, String>>): Any? {
     if (files == null) {
-        return reverse(acc)
+        return Pair(true, reverse(acc))
     } else {
         val path = files.first
-        val src = readFile(path)
-        return xafDiscReadFiles(files.second, Pair(Pair(path, src), acc))
+        val (rok, src) = xafReadSourceSafe(path)
+        if (rok == null) {
+            return Pair(null, src)
+        } else {
+            return xafDiscReadFiles(files.second, Pair(Pair(path, src), acc))
+        }
     }
 }
 
 // CLI runner for `--discover-macros` / `--discover-higher-order` that reads files and prints candidates.
-// !caps: (!io !fs)
+// !caps: (!io !fs-ro !try)
 fun xafDiscoverFiles(files: XafStrlist, dcfg: List<Any?>): Long {
-    val srcPairs = xafDiscReadFiles(files, null)
-    val (ok, out, top) = xafDiscoverSources(srcPairs, dcfg)
-    if (ok == null) {
-        error(out)
+    val (rok, srcPairs) = xafDiscReadFiles(files, null)
+    if (rok == null) {
+        printErr("alien-fmt: " + srcPairs)
+        return 1L
     } else {
-        println(out)
-        return 0L
+        val (ok, out, top) = xafDiscoverSources(srcPairs, dcfg)
+        if (ok == null) {
+            error(out)
+        } else {
+            println(out)
+            return 0L
+        }
     }
 }
 

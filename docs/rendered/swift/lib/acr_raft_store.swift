@@ -96,14 +96,19 @@ enum AcrRaftStore {
         }
     }
 
-    /// Parse a non-negative decimal node ID string, or -1 if malformed.
+    /// Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed.
     private static func parseNodeIdLoop(_ s: String, _ i: Int64, _ n: Int64, _ acc: Int64) -> Int64 {
         if i >= n {
             return acc
         } else {
             let c = byte(s, i)
             if (c >= 48 && c <= 57) {
-                return parseNodeIdLoop(s, i + 1, n, (acc * 10) + (c - 48))
+                let d = c - 48
+                if (acc > 115292150460684697 || (acc == 115292150460684697 && d > 5)) {
+                    return -1
+                } else {
+                    return parseNodeIdLoop(s, i + 1, n, (acc * 10) + d)
+                }
             } else {
                 return -1
             }
@@ -592,7 +597,18 @@ enum AcrRaftStore {
                 if (mr == nil || !(mr[3] == n)) {
                     return nil
                 } else {
-                    return ReplayAcc(term: mr[0], votedFor: mr[1], voters: mr[2], log: acc.log, lastIdx: acc.lastIdx)
+                    let nt = mr[0]
+                    let nv = mr[1]
+                    let nvs = mr[2]
+                    let ct = acc.term
+                    let cv = acc.votedFor
+                    if nt < ct {
+                        return acc
+                    } else if nt > ct {
+                        return ReplayAcc(term: nt, votedFor: nv, voters: nvs, log: acc.log, lastIdx: acc.lastIdx)
+                    } else {
+                        return ReplayAcc(term: ct, votedFor: (cv == nil ? nv : cv), voters: nvs, log: acc.log, lastIdx: acc.lastIdx)
+                    }
                 }
             } else if typ == 2 {
                 if n < 5 {

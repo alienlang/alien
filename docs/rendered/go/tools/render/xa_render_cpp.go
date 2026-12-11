@@ -3887,7 +3887,26 @@ func xarCppRenderCompoundCall(expr any, hn string, args any, n int64, env any, s
 			alEqual(hn, "match") ||
 			alEqual(hn, "recv-match") ||
 			alEqual(hn, "setq") ||
-			alEqual(hn, "while"))(xarCppRenderIife(expr, env, stbl)),
+			alEqual(hn, "while"))(
+			func() any {
+				if (alEqual(hn, "setq") && (!((xarProperListLen(args) == 2) && symbolp(alHead(args))))) {
+					return "nullptr"
+				} else if (alTruthy(xarStrEq2(hn, "mv-let", "bind")) && (!(pairp(args) && pairp(alTail(args))))) {
+					return "nullptr"
+				} else if ((alEqual(hn, "let") ||
+						alEqual(hn, "par-let") ||
+						alEqual(hn, "let*") ||
+						alEqual(hn, "case") ||
+						alEqual(hn, "match") ||
+						alEqual(hn, "recv-match") ||
+						alEqual(hn, "while")) &&
+					(!pairp(args))) {
+					return "nullptr"
+				} else {
+					return xarCppRenderIife(expr, env, stbl)
+				}
+			}(),
+		),
 		(xarT21aCallP(hn, env, stbl))(xarT21aCppCall(hn, args, env, stbl)),
 		(xarAdtCtorHeadP(hn, env, stbl))(xarCppRenderAdtLit(hn, args, env, stbl)),
 		t(

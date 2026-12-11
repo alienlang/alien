@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 245 fns, 0 structs | 53 effectful]
+# [Alien pure view (python) | 246 fns, 0 structs | 53 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1483,7 +1483,7 @@ def xac_print_help() -> int:
     print("  --runtime <stock|acr>     Actor runtime: stock (default) or acr (alias for --acr)")
     print("  --acr-coop                Cooperative ACR mode without preemption checkpoints (with --acr)")
     print("  --acr-rt-qos              Opt-in soft-real-time QoS build: stamps lib/acr_qos.aln enabled (with --acr)")
-    print("  --acr-workers <N>         ACR worker thread count 1..64 (sets ALIEN_ACR_WORKERS=<N>)")
+    print("  --acr-workers <N>         ACR worker thread count 1..256 (sets ALIEN_ACR_WORKERS=<N>)")
     print("  --no-actor-fastpath       Disable automatic stock delegation for actor-free programs under --acr")
     print("  --target <triple>         Target OS/arch (default: x86-64-linux; aarch64-apple-darwin on a macOS arm64 host)")
     print("                            Supported: x86-64-linux (x86_64-linux, x86-64), aarch64-linux (arm64-linux, aarch64),")
@@ -1608,6 +1608,7 @@ def xac_print_help_run() -> int:
     print("  --bench <N>               Run benchmark loop N iterations")
     print("  --gc-stats                Print GC statistics")
     print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)")
+    print("  --gc-max-heap <bytes>     Hard old-gen heap cap for native ELFs (1..4294967296 bytes; env ALIEN_MAX_HEAP)")
     return 0
 
 # Construct the initial (empty) CLI options map.
@@ -1649,10 +1650,8 @@ def xac_take_uint(flag: str, rest: XacStrList, opts: XacOpts, key: str) -> XacRe
         else:
             return xac_parse_args_loop(tail(rest), map_put(opts, key, raw))
 
-# Consume --gc-size: a positive byte count up to 4294967296, forwarded unchanged to every build and run mode, each
-# of which clamps it to the runtime's 64 KiB..1 GiB nursery range. 0 is rejected (it used to mean the default heap for
-# --file / --jit-aln runs but a 64 KiB nursery for --out-obj objects).
-def xac_take_gc_size(flag: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+# Consume a positive byte count up to 4294967296 into option `key` (shared by `--gc-size` and `--gc-max-heap`).
+def xac_take_gc_bytes(flag: str, rest: XacStrList, opts: XacOpts, key: str) -> XacResult[Any]:
     if (rest is None):
         return cons(None, ("missing integer value for " + flag))
     else:
@@ -1661,7 +1660,13 @@ def xac_take_gc_size(flag: str, rest: XacStrList, opts: XacOpts) -> XacResult[An
         if ((val is None) or (val < 1) or (val > 4294967296)):
             return cons(None, ("invalid " + flag + " (expected a byte count from 1 to 4294967296): " + raw))
         else:
-            return xac_parse_args_loop(tail(rest), map_put(opts, "gc-size", raw))
+            return xac_parse_args_loop(tail(rest), map_put(opts, key, raw))
+
+# Consume --gc-size: a positive byte count up to 4294967296, forwarded unchanged to every build and run mode, each
+# of which clamps it to the runtime's 64 KiB..1 GiB nursery range. 0 is rejected (it used to mean the default heap for
+# --file / --jit-aln runs but a 64 KiB nursery for --out-obj objects).
+def xac_take_gc_size(flag: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    return xac_take_gc_bytes(flag, rest, opts, "gc-size")
 
 # Record the hidden `--fp-contract=fast|off` float-contraction mode (forwarded to the compiler, inert until W13-D).
 def xac_set_fp_contract(val: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
@@ -1700,18 +1705,18 @@ def xac_take_runtime(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
     else:
         return xac_set_runtime(head(rest), tail(rest), opts)
 
-# Validate and store an --acr-workers integer in 1..64 into opts.
+# Validate and store an --acr-workers integer in 1..256 into opts.
 def xac_set_acr_workers(raw: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
     val = xac_parse_uint(raw)
-    if ((val is None) or (val < 1) or (val > 64)):
-        return cons(None, ("invalid --acr-workers value: " + raw + " (expected integer 1..64)"))
+    if ((val is None) or (val < 1) or (val > 256)):
+        return cons(None, ("invalid --acr-workers value: " + raw + " (expected integer 1..256)"))
     else:
         return xac_parse_args_loop(rest, map_put(opts, "acr-workers", str(val)))
 
-# Consume and validate the --acr-workers <1..64> flag.
+# Consume and validate the --acr-workers <1..256> flag.
 def xac_take_acr_workers(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
     if (rest is None):
-        return cons(None, "missing integer value for --acr-workers (expected 1..64)")
+        return cons(None, "missing integer value for --acr-workers (expected 1..256)")
     else:
         return xac_set_acr_workers(head(rest), tail(rest), opts)
 
@@ -2557,6 +2562,8 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_take_link_arg(a, rest, opts, "debug-prefix-map-rev")
         elif al_equal(a, "--gc-size"):
             return xac_take_gc_size(a, rest, opts)
+        elif al_equal(a, "--gc-max-heap"):
+            return xac_take_gc_bytes(a, rest, opts, "gc-max-heap")
         elif (al_equal(a, "--lean-out") or al_equal(a, "--out") or al_equal(a, "--render-out")):
             return xac_take_str(a, rest, map_put(opts, "lean-out-flag", a), "lean-out")
         elif al_equal(a, "--render"):

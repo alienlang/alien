@@ -42,7 +42,8 @@ func xarErlRenderDefun(_ form: Any?, _ isLocal: Any?, _ isMacro: Any?, _ env0: A
     let (tparamsAll, evars) = xarPartitionTparams(tparams0)
     let lenvs = xarT12LenTparams(form, tparamsAll)
     let tparams = xarT12StripLenTps(tparamsAll, lenvs, nil)
-    let params = xarAppendFast(xarT15ErlWhereParams(cadr(form)), cddr(form).0)
+    let rawPs = cddr(form).0
+    let params = xarAppendFast(xarT15ErlWhereParams(cadr(form)), (xarProperListP(rawPs) != nil ? rawPs : nil))
     let rest = cddr(form).1
     let kw = xarErlEnvKw(env0)
     let cm = xarErlEnvCurmod(env0)
@@ -132,7 +133,7 @@ func xarErlRenderDefun(_ form: Any?, _ isLocal: Any?, _ isMacro: Any?, _ env0: A
 /// Collect `(raw-field-str . mangled-field-atom)` pairs so getters/updaters derive names from raw
 /// Alien field spellings while record patterns match the mangled Erlang field atoms.
 func xarErlStructFieldPairs(_ fields: Any?, _ kw: Any?, _ acc: Any?) -> Any? {
-    if fields == nil {
+    if !pairp(fields) {
         return reverse(acc)
     } else {
         let (fsym, _ht, _ty) = xarSplitTypedItem(fields.0)
@@ -229,6 +230,8 @@ func xarErlDataVarType(_ v: Any?, _ env: Any?, _ stbl: Any?, _ tpset: Any?) -> A
     let kw = xarErlEnvKw(env)
     if symbolp(v) {
         return "{" + xarErlAdtTag(String(v), kw) + "}"
+    } else if !pairp(v) {
+        return "any()"
     } else {
         let vraw = String(v.0)
         let tag = xarErlAdtTag(vraw, kw)
@@ -243,7 +246,7 @@ func xarErlDataVarType(_ v: Any?, _ env: Any?, _ stbl: Any?, _ tpset: Any?) -> A
 
 /// Render the field types of an ADT variant into Erlang Dialyzer type strings, defaulting untyped fields to `any()`.
 func xarErlDataFieldTypes(_ fields: Any?, _ env: Any?, _ stbl: Any?, _ tpset: Any?, _ acc: Any?) -> Any? {
-    if fields == nil {
+    if !pairp(fields) {
         return reverse(acc)
     } else {
         let (_fsym, hasTy, ty) = xarSplitTypedItem(fields.0)
@@ -259,7 +262,7 @@ func xarErlDataFieldTypes(_ fields: Any?, _ env: Any?, _ stbl: Any?, _ tpset: An
 
 /// Render all variants of a `(data ...)` sum type into `{tag, ...}` Erlang tagged-tuple type expressions.
 func xarErlDataVariantsTypes(_ vs: Any?, _ env: Any?, _ stbl: Any?, _ tpset: Any?, _ acc: Any?) -> Any? {
-    if vs == nil {
+    if !pairp(vs) {
         return reverse(acc)
     } else {
         return xarErlDataVariantsTypes(

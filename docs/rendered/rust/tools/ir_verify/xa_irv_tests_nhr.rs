@@ -2670,6 +2670,109 @@ fn xav_pol_neg_s1_nhr_fphdr_cases() -> Vec<Val> {
             concat("xfn_s1n129@8:", v, "rt_err_type", bh)
         ],
         vec![
+            "s1-neg-r387-compact-post-push-sguard",
+            None,
+            xav_pol_dump(
+                "xfn_r387n1",
+                0,
+                vec![
+                    vec![0, "xfn_r387n1"],
+                    vec![18, 12],
+                    vec![70, 11, 504],
+                    vec![22, 4, 11],
+                    vec![5, "be", "rt_sb_stack_err"],
+                    vec![4, 12, 9],
+                    vec![1, 0, 12],
+                    vec![19, 12],
+                    vec![21]
+                ]
+            ),
+            "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+        ],
+        vec![
+            "s1-neg-r387-compact-backedge-entry-sguard",
+            None,
+            xav_pol_dump(
+                "xfn_r387n2",
+                0,
+                vec![
+                    vec![0, "xfn_r387n2"],
+                    vec![70, 11, 504],
+                    vec![22, 4, 11],
+                    vec![5, "be", "rt_sb_stack_err"],
+                    vec![18, 12],
+                    vec![4, 12, 9],
+                    vec![10, 7, 0],
+                    vec![5, "ne", "xfn_r387n2"],
+                    vec![1, 0, 12],
+                    vec![19, 12],
+                    vec![21]
+                ]
+            ),
+            "MIR stack depth mismatch at merge"
+        ],
+        vec![
+            "s1-neg-r387-compact-calls-entry-sguard-callee",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec![
+                        "xfn_r387n3",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_r387n3"],
+                            vec![18, 12],
+                            vec![4, 12, 9],
+                            vec![9, "xfn_r387n3_c"],
+                            vec![19, 12],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_r387n3_c",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_r387n3_c"],
+                            vec![70, 11, 504],
+                            vec![22, 4, 11],
+                            vec![5, "be", "rt_sb_stack_err"],
+                            vec![18, 12],
+                            vec![4, 12, 9],
+                            vec![1, 0, 12],
+                            vec![19, 12],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ),
+            "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+        ],
+        vec![
+            "s1-neg-r387-compact-selfrec-entry-sguard",
+            None,
+            xav_pol_dump(
+                "xfn_r387n4",
+                0,
+                vec![
+                    vec![0, "xfn_r387n4"],
+                    vec![70, 11, 504],
+                    vec![22, 4, 11],
+                    vec![5, "be", "rt_sb_stack_err"],
+                    vec![18, 12],
+                    vec![4, 12, 9],
+                    vec![9, "xfn_r387n4"],
+                    vec![1, 0, 12],
+                    vec![19, 12],
+                    vec![21]
+                ]
+            ),
+            "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
+        ],
+        vec![
             "s1-neg-fphdr-way-b-jcc-trap-gc",
             None,
             xav_pol_dump(
@@ -3984,6 +4087,79 @@ fn xav_pol_pos_s1_nhr_fphdr_cases() -> Vec<Val> {
                     vec![9, "rt_alloc"],
                     vec![14, 12, 0, 16],
                     vec![7, 9531]
+                ]
+            )
+        ],
+        vec![
+            "s1-pos-r387-compact-entry-sguard",
+            None,
+            xav_pol_dump(
+                "xfn_r387p1",
+                0,
+                vec![
+                    vec![0, "xfn_r387p1"],
+                    vec![70, 11, 504],
+                    vec![22, 4, 11],
+                    vec![5, "be", "rt_sb_stack_err"],
+                    vec![18, 14],
+                    vec![18, 15],
+                    vec![18, 12],
+                    vec![18, 13],
+                    vec![4, 12, 16],
+                    vec![4, 13, 8],
+                    vec![1, 0, 12],
+                    vec![19, 13],
+                    vec![19, 12],
+                    vec![19, 15],
+                    vec![19, 14],
+                    vec![21]
+                ]
+            )
+        ],
+        vec![
+            "s1-pos-r387-framed-calls-compact-entry-sguard",
+            None,
+            xav_pol_fns_dump(
+                vec![
+                    vec![
+                        "xfn_r387p2_top",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_r387p2_top"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1515870755],
+                            vec![12, 4, 24],
+                            vec![3, 5, -16, 12],
+                            vec![3, 5, -24, 13],
+                            vec![4, 12, 16],
+                            vec![9, "xfn_r387p2_leaf"],
+                            vec![2, 12, 5, -16],
+                            vec![2, 13, 5, -24],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_r387p2_leaf",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_r387p2_leaf"],
+                            vec![70, 11, 504],
+                            vec![22, 4, 11],
+                            vec![5, "be", "rt_sb_stack_err"],
+                            vec![18, 12],
+                            vec![4, 12, 16],
+                            vec![1, 0, 12],
+                            vec![19, 12],
+                            vec![21]
+                        ]
+                    ]
                 ]
             )
         ]

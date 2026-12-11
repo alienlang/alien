@@ -1065,7 +1065,7 @@ xa_acr_lib_thread_routines() ->
                                 ['==', tab, 0],
                                 [
                                     progn,
-                                    ['set!', tab, [call, "rt_pal_mmap_anon_raw", 4096]],
+                                    ['set!', tab, [call, "rt_pal_mmap_anon_raw", 8192]],
                                     [
                                         'if',
                                         ['or', ['<=', tab, 0], ['u>', tab, -4096]],
@@ -1074,7 +1074,7 @@ xa_acr_lib_thread_routines() ->
                                     ['store-rel', i64, ['i64->ptr', tp], 0, tab]
                                 ]
                             ],
-                            ['if', ['>=', n, 256], [progn, ['call-void', "rt_spin_unlock", lk], [ret, -11]]],
+                            ['if', ['>=', n, 512], [progn, ['call-void', "rt_spin_unlock", lk], [ret, -11]]],
                             [
                                 'let',
                                 [[rc, i64, [call, "rt_pal_thread_spawn_tc_opts", entry, arg, tc, out_tid, 1, 0]]],
@@ -1482,9 +1482,9 @@ xa_acr_lib_free_reactor_routines() ->
                     ['!=', shs, 0],
                     ['call-void', "rt_pal_munmap_raw", shs, ['and', ['+', [shl, nsh, 7], 4095], -4096]]
                 ],
-                ['if', ['!=', fst, 0], ['call-void', "rt_pal_munmap_raw", fst, 4194304]],
-                ['if', ['!=', rbufs, 0], ['call-void', "rt_pal_munmap_raw", rbufs, 12451840]],
-                ['if', ['!=', pins, 0], ['call-void', "rt_pal_munmap_raw", pins, 4096]],
+                ['if', ['!=', fst, 0], ['call-void', "rt_pal_munmap_raw", fst, 67108864]],
+                ['if', ['!=', rbufs, 0], ['call-void', "rt_pal_munmap_raw", rbufs, 50200576]],
+                ['if', ['!=', pins, 0], ['call-void', "rt_pal_munmap_raw", pins, 16384]],
                 [
                     'let',
                     [[ub, i64, ['sym-addr', "acr_udp_batch_cache"]], [us, i64, 0]],
@@ -1503,22 +1503,26 @@ xa_acr_lib_free_reactor_routines() ->
                     'if',
                     ['!=', tbl, 0],
                     [
-                        progn,
+                        'let*',
+                        [
+                            [hi0, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_hi"]], 0]],
+                            [hi, i64, ['if', ['u>', hi0, 1048576], 1048576, hi0]]
+                        ],
                         [
                             while,
-                            ['<', i, 4096],
+                            ['<', i, hi],
                             [
                                 'let*',
                                 [
                                     [slot, i64, ['+', tbl, [shl, i, 6]]],
-                                    [fd1, i64, ['and', [load, i64, ['i64->ptr', slot], 8], 131071]]
+                                    [fd1, i64, ['and', [load, i64, ['i64->ptr', slot], 8], 2097151]]
                                 ],
                                 ['call-void', "rt_acr_upb_spill_drop", slot],
                                 ['if', ['>', fd1, 0], ['sys-void', close, ['-', fd1, 1]]]
                             ],
                             ['set!', i, ['+', i, 1]]
                         ],
-                        ['call-void', "rt_pal_munmap_raw", tbl, 262144]
+                        ['call-void', "rt_pal_munmap_raw", tbl, 67108864]
                     ]
                 ],
                 ['call-void', "rt_acr_upb_stg_drain"],
@@ -1530,6 +1534,7 @@ xa_acr_lib_free_reactor_routines() ->
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_nwshards"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_reactor_fdst"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0, 0],
+                ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_hi"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_rbufs"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_pins"]], 0, 0],
                 ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_pins_raw"]], 0, 0],
@@ -1717,7 +1722,7 @@ xa_acr_lib_free_sched_routines() ->
                 [
                     'let',
                     [[tab, i64, [load, i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_tab"]], 0]]],
-                    ['if', ['!=', tab, 0], ['call-void', "rt_pal_munmap_raw", tab, 4096]]
+                    ['if', ['!=', tab, 0], ['call-void', "rt_pal_munmap_raw", tab, 8192]]
                 ],
                 ['call-void', "rt_acr_msg_pool_drain"],
                 ['call-void', "rt_acr_old_pool_drain"],
@@ -1740,6 +1745,7 @@ xa_acr_lib_gate_routines() ->
             ['call-void', "rt_acr_lib_zero_words", ['sym-addr', "acr_cblk_free"], 32],
             ['call-void', "rt_acr_lib_zero_words", ['sym-addr', "acr_cblk_batches"], 32],
             ['call-void', "rt_acr_lib_zero_words", ['sym-addr', "acr_dimg_hints"], 64],
+            ['call-void', "rt_acr_lib_zero_words", ['sym-addr', "acr_sleep_bits"], 32],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_tab"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_thr_n"]], 0, 0],
             ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_lib_map_tab"]], 0, 0],

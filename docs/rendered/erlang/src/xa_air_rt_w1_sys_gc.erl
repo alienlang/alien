@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 25 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1s_gc_major_sbin_pair/0, xa_air_rt_w1s_gc_major_sbin_generic/0, xa_air_rt_w1s_gc_wrap_major_fast/3, xa_air_rt_w1s_gc_arena_routines/0, xa_air_rt_w1s_nursery_routines/0]).
 
@@ -1371,10 +1371,20 @@ xa_air_rt_w1s_gc_arena_routines_part_03() ->
             [i64],
             [attrs, noguard],
             [
-                'let',
-                [[rb, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]]],
-                ['if', ['or', ['==', rb, 0], ['!=', ns, rb], ['==', ['tc-load', sandbox], 2]], [ret, ne]],
-                ['let', [[se, i64, ['+', ns, ['tc-load', 'nursery-size']]]], [ret, ['if', ['u<', se, ne], se, ne]]]
+                'let*',
+                [
+                    [mcap, i64, [call, "rt_w1s_max_heap_cap"]],
+                    [rb, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]],
+                    [nsz, i64, ['tc-load', 'nursery-size']],
+                    [eff, i64, ['if', ['and', ['>', mcap, 0], ['u<', mcap, nsz]], mcap, nsz]]
+                ],
+                ['if', ['==', ['tc-load', sandbox], 2], [ret, ne]],
+                [
+                    'if',
+                    ['or', ['==', rb, 0], ['!=', ns, rb]],
+                    [ret, ['if', ['and', ['>', mcap, 0], ['u>', ['-', ne, ns], mcap]], ['+', ns, mcap], ne]]
+                ],
+                ['let', [[se, i64, ['+', ns, eff]]], [ret, ['if', ['u<', se, ne], se, ne]]]
             ]
         ],
         [
@@ -1492,6 +1502,11 @@ xa_air_rt_w1s_gc_arena_routines_part_03() ->
             [attrs, noguard],
             [
                 'let',
+                [[mcap, i64, [call, "rt_w1s_max_heap_cap"]]],
+                ['if', ['and', ['>', mcap, 0], ['u>', isz, mcap]], [ret, 0]]
+            ],
+            [
+                'let',
                 [[m, i64, [sys, mmap, 0, isz, 3, 34, -1, 0]]],
                 ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, 0]],
                 ['call-void', "rt_w1s_thp_hint", m, isz, 2097152],
@@ -1521,8 +1536,10 @@ xa_air_rt_w1s_gc_arena_routines_part_04() ->
                 'let*',
                 [
                     [sz, i64, ['if', ['<=', nbytes, 0], 8, ['and', ['+', nbytes, 7], -8]]],
+                    [mcap, i64, [call, "rt_w1s_max_heap_cap"]],
                     [os, i64, ['tc-load', 'old-start']]
                 ],
+                ['if', ['and', ['>', mcap, 0], ['u>', sz, mcap]], [progn, ['call-void', "rt_gc_oom"], [ret, 0]]],
                 [
                     'if',
                     ['==', os, 0],
@@ -2993,22 +3010,38 @@ xa_air_rt_w1s_old_sizing_routines() ->
                 [
                     [pgmask, i64, ['if', ['==', ['arch-id'], 1], 16383, 4095]],
                     [need_sz, i64, ['and', ['+', sz, pgmask], ['xor', pgmask, -1]]],
+                    [mcap, i64, [call, "rt_w1s_max_heap_cap"]],
                     [tc, i64, ['tc-load', base]]
                 ],
                 [
                     'if',
                     ['==', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0],
                     [
-                        'let',
-                        [[base_sz, i64, ['if', ['u>', nsz, 1048576], nsz, 1048576]]],
+                        'let*',
+                        [
+                            [base0, i64, ['if', ['u>', nsz, 1048576], nsz, 1048576]],
+                            [base_sz, i64, ['if', ['and', ['>', mcap, 0], ['u>', base0, mcap]], mcap, base0]]
+                        ],
                         [ret, ['if', ['u<', base_sz, need_sz], need_sz, base_sz]]
                     ]
                 ],
                 ['if', ['==', ['tc-load', sandbox], 2], [ret, ['if', ['u<', need_sz, 65536], 65536, need_sz]]],
                 ['if', ['u>', need_sz, 2097152], [ret, need_sz]],
                 [
-                    'let',
-                    [[want, i64, ['+', ['+', [shl, sz, 2], nsz], 4096]]],
+                    'let*',
+                    [
+                        [want0, i64, ['+', ['+', [shl, sz, 2], nsz], 4096]],
+                        [
+                            want,
+                            i64,
+                            [
+                                'if',
+                                ['and', ['>', mcap, 0], ['u>', want0, mcap]],
+                                ['if', ['u>', need_sz, mcap], need_sz, mcap],
+                                want0
+                            ]
+                        ]
+                    ],
                     ['if', ['u<=', want, 65536], [ret, 65536]],
                     ['if', ['u<=', want, 131072], [ret, 131072]],
                     ['if', ['u<=', want, 262144], [ret, 262144]],
@@ -3025,6 +3058,11 @@ xa_air_rt_w1s_old_sizing_routines() ->
             '->',
             [i64],
             [attrs, noguard],
+            [
+                'let',
+                [[mcap, i64, [call, "rt_w1s_max_heap_cap"]]],
+                ['if', ['and', ['>', mcap, 0], ['u>', ['-', oe, os], mcap]], ['set!', oe, ['+', os, mcap]]]
+            ],
             [
                 'if',
                 [
@@ -3809,7 +3847,7 @@ xa_air_rt_w1s_gc_arena_routines() ->
         xa_air_rt_w1s_sbin_routines(),
         xa_air_rt_w1s_los_routines(),
         xa_air_rt_w1s_old_sizing_routines(),
-        xa_air_rt_w1s_gc_future_release(),
+        (xa_air_rt_w1s_gc_future_release() ++ xa_air_rt_w1s_max_heap_routines()),
         xa_air_rt_w1s_gc_arena_routines_part_09(),
         xa_air_rt_w1s_gc_arena_routines_part_10(),
         xa_air_rt_w1s_gc_arena_routines_part_11(),
@@ -3829,6 +3867,11 @@ xa_air_rt_w1s_nursery_routines() ->
             '->',
             [i64],
             [attrs, noguard],
+            [
+                'let',
+                [[mcap, i64, [call, "rt_w1s_max_heap_cap"]]],
+                ['if', ['and', ['>', mcap, 0], ['u<', mcap, nsz]], [ret, mcap]]
+            ],
             ['if', ['or', ['u<', nsz, 1048576], ['!=', [call, "rt_w1s_compile_run_p"], 0]], [ret, nsz]],
             [ret, 1048576]
         ],
@@ -3843,7 +3886,9 @@ xa_air_rt_w1s_nursery_routines() ->
                 'let*',
                 [
                     [rb, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]],
-                    [nsz, i64, ['tc-load', 'nursery-size']],
+                    [mcap, i64, [call, "rt_w1s_max_heap_cap"]],
+                    [nsz0, i64, ['tc-load', 'nursery-size']],
+                    [nsz, i64, ['if', ['and', ['>', mcap, 0], ['u<', mcap, nsz0]], mcap, nsz0]],
                     [cur, i64, ['-', ne, ns]]
                 ],
                 [
@@ -3907,7 +3952,9 @@ xa_air_rt_w1s_nursery_routines() ->
                 [
                     [ns, i64, ['tc-load', 'nursery-start']],
                     [ne, i64, ['tc-load', 'nursery-end']],
-                    [nsz, i64, ['tc-load', 'nursery-size']],
+                    [mcap, i64, [call, "rt_w1s_max_heap_cap"]],
+                    [nsz0, i64, ['tc-load', 'nursery-size']],
+                    [nsz, i64, ['if', ['and', ['>', mcap, 0], ['u<', mcap, nsz0]], mcap, nsz0]],
                     [full, i64, ['+', ns, nsz]],
                     [rb, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]],
                     [tgt, i64, ['-', ne, ns]]
@@ -3996,6 +4043,152 @@ xa_air_rt_w1s_nursery_routines() ->
                     ['_pid', i64, [call, "rt_w1s_helper_spawn", 1, lo, 'end']]
                 ],
                 [ret]
+            ]
+        ]
+    ].
+
+%% Opt-in hard old-gen heap cap helpers (compile-time `--gc-max-heap` baked constant + `ALIEN_MAX_HEAP=<bytes>` env).
+% local
+xa_air_rt_w1s_max_heap_routines() ->
+    [
+        [
+            routine,
+            "rt_w1s_baked_max_heap",
+            [[probe, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [m, i64, ['if', ['==', probe, 1], 744023336510881794, 744023336510881793]],
+                    [raw, i64, ['and', m, 4294967295]]
+                ],
+                ['if', ['u>', raw, 1048576], [ret, 0]],
+                [ret, [shl, raw, 12]]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_env_max_heap",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[envp, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_envp"]], 0]], [idx, i64, 0]],
+                ['if', ['==', envp, 0], [ret, -1]],
+                [
+                    while,
+                    ['==', 1, 1],
+                    [
+                        'let',
+                        [[ent, i64, [loadx, i64, ['i64->ptr', envp], idx, 8, 0]]],
+                        ['if', ['==', ent, 0], [ret, -1]],
+                        [
+                            'let',
+                            [[ep, ptr, ['i64->ptr', ent]]],
+                            [
+                                'if',
+                                [
+                                    'and',
+                                    ['==', [zext, i64, [load, i8, ep, 0]], 65],
+                                    ['==', [zext, i64, [load, i8, ep, 1]], 76],
+                                    ['==', [zext, i64, [load, i8, ep, 2]], 73],
+                                    ['==', [zext, i64, [load, i8, ep, 3]], 69],
+                                    ['==', [zext, i64, [load, i8, ep, 4]], 78],
+                                    ['==', [zext, i64, [load, i8, ep, 5]], 95],
+                                    ['==', [zext, i64, [load, i8, ep, 6]], 77],
+                                    ['==', [zext, i64, [load, i8, ep, 7]], 65],
+                                    ['==', [zext, i64, [load, i8, ep, 8]], 88],
+                                    ['==', [zext, i64, [load, i8, ep, 9]], 95],
+                                    ['==', [zext, i64, [load, i8, ep, 10]], 72],
+                                    ['==', [zext, i64, [load, i8, ep, 11]], 69],
+                                    ['==', [zext, i64, [load, i8, ep, 12]], 65],
+                                    ['==', [zext, i64, [load, i8, ep, 13]], 80],
+                                    ['==', [zext, i64, [load, i8, ep, 14]], 61]
+                                ],
+                                [
+                                    'let',
+                                    [[k, i64, 15], [v, i64, 0], [ndig, i64, 0]],
+                                    [
+                                        while,
+                                        ['==', 1, 1],
+                                        [
+                                            'let',
+                                            [[ch, i64, [zext, i64, [load, i8, ep, k]]]],
+                                            ['if', ['==', ch, 0], [break]],
+                                            ['if', ['or', ['<', ch, 48], ['>', ch, 57]], [progn, ['set!', ndig, 0], [break]]],
+                                            ['set!', ndig, ['+', ndig, 1]],
+                                            [
+                                                'if',
+                                                ['u<', v, 4294967296],
+                                                [
+                                                    'let',
+                                                    [[nv, i64, ['+', ['+', [shl, v, 3], [shl, v, 1]], ['-', ch, 48]]]],
+                                                    ['set!', v, ['if', ['u>', nv, 4294967296], 4294967296, nv]]
+                                                ]
+                                            ],
+                                            ['set!', k, ['+', k, 1]]
+                                        ]
+                                    ],
+                                    [
+                                        'if',
+                                        ['>', ndig, 0],
+                                        [
+                                            'if',
+                                            ['==', v, 0],
+                                            [ret, 0],
+                                            [
+                                                'let*',
+                                                [
+                                                    [v0, i64, ['if', ['u<', v, 65536], 65536, v]],
+                                                    [
+                                                        v1,
+                                                        i64,
+                                                        ['if', ['==', ['arch-id'], 1], ['and', ['+', v0, 16383], -16384], ['and', ['+', v0, 4095], -4096]]
+                                                    ]
+                                                ],
+                                                [ret, ['if', ['u>', v1, 4294967296], 4294967296, v1]]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        ['set!', idx, ['+', idx, 1]]
+                    ]
+                ],
+                [ret, -1]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_max_heap_cap",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[tc, i64, ['tc-load', base]]],
+                ['if', ['==', tc, 0], [ret, 0]],
+                [
+                    'let',
+                    [[cached, i64, [load, i64, ['i64->ptr', ['+', tc, 70128]], 0]]],
+                    ['if', ['<', cached, 0], [ret, 0]],
+                    ['if', ['>', cached, 0], [ret, cached]],
+                    [
+                        'let*',
+                        [
+                            [ev, i64, [call, "rt_w1s_env_max_heap"]],
+                            [cap, i64, ['if', ['>=', ev, 0], ev, [call, "rt_w1s_baked_max_heap", tc]]]
+                        ],
+                        [store, i64, ['i64->ptr', ['+', tc, 70128]], 0, ['if', ['>', cap, 0], cap, -1]],
+                        [ret, cap]
+                    ]
+                ]
             ]
         ]
     ].

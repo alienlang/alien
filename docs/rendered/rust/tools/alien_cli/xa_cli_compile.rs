@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 139 fns, 0 structs | 58 effectful]
+// [Alien pure view (rust) | 144 fns, 0 structs | 60 effectful]
 // effects: sys-exec=13
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -916,10 +916,18 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                                 }
                             } else {
                                 let gcsz_s = opts.get("gc-size");
-                                let pr = if (al_truthy(&(xac_elf_exe_target_p(opts))) && al_truthy(&(xac_pos_uint_str(gcsz_s)))) {
+                                let gcmh_s = opts.get("gc-max-heap");
+                                let pr0 = if (al_truthy(&(xac_elf_exe_target_p(opts))) && al_truthy(&(xac_pos_uint_str(gcsz_s)))) {
                                     xac_patch_elf_gc_size(bin_path, gcsz_s)
                                 } else {
                                     cons(true, "")
+                                };
+                                let pr = if (al_truthy(&(head(pr0))) &&
+                                        al_truthy(&(xac_elf_exe_target_p(opts))) &&
+                                        al_truthy(&(xac_pos_uint_str(gcmh_s)))) {
+                                    xac_patch_elf_max_heap(bin_path, gcmh_s)
+                                } else {
+                                    pr0
                                 };
                                 if head(pr).is_none() {
                                     xac_err_opts(opts, "compile", tail(pr), 1, t0)
@@ -1658,6 +1666,157 @@ pub fn xac_patch_elf_gc_size(bin_path: String, gcsz_s: String) -> XacResult<Stri
     }
 }
 
+/// Clamp and align compile-time `--gc-max-heap` into `[65536, 4294967296]` and return 4 KiB units `16..1048576`.
+// local
+fn xac_clamp_elf_max_heap_4k(raw: String, is_a64: bool) -> i64 {
+    let v0 = xac_parse_uint(raw);
+    let v1 = (if v0.is_none() { 65536 } else { (if (v0 < 65536) { 65536 } else { (if (v0 > 4294967296) { 4294967296 } else { v0 }) }) });
+    let v2 = if al_truthy(&(is_a64)) {
+        (al_wrap((v1 + 16383)) & -16384)
+    } else {
+        (al_wrap((v1 + 4095)) & -4096)
+    };
+    let v3 = (if (v2 > 4294967296) { 4294967296 } else { v2 });
+    (v3 >> 12)
+}
+
+/// Scan ELF64 program headers for the first executable PT_LOAD segment `(p_offset . p_filesz)`, or nil.
+// local
+fn xac_elf_find_rx_span(ph: String, idx: i64, phnum: i64, phent: i64) -> Val {
+    if (idx >= phnum) {
+        None
+    } else {
+        let off = al_wrap((idx * phent));
+        let ptype = xac_elf_u32(ph, off);
+        let pflags = xac_elf_u32(ph, al_wrap((off + 4)));
+        if ((ptype == 1) && (!((pflags & 1) == 0))) {
+            cons(xac_elf_u64_lo(ph, al_wrap((off + 8))), xac_elf_u64_lo(ph, al_wrap((off + 32))))
+        } else {
+            xac_elf_find_rx_span(ph, al_wrap((idx + 1)), phnum, phent)
+        }
+    }
+}
+
+/// Find a unique paired `rt_w1s_baked_max_heap` constant pair (`n1` followed by `n2` within `[min-gap, max-gap]`) in `seg`.
+/// Returns offset (>= 0), -1 if dead-stripped (zero matches), or -2 if ambiguous (multiple matches).
+// local
+fn xac_elf_find_mh_loop(seg: String, n1: String, n2: String, min_gap: i64, max_gap: i64, align4: bool, pos: i64, found: i64) -> i64 {
+    let p = string_find(seg, n1, pos);
+    if (p < 0) {
+        found
+    } else {
+        let hi = al_wrap((p + max_gap));
+        let hi_c = (if (hi > seg.len()) { seg.len() } else { hi });
+        let lo = al_wrap((p + min_gap));
+        let ok = (
+            ((!al_truthy(&(align4))) || ((p & 3) == 0)) &&
+            (
+                (lo < hi_c) &&
+                ((string_find(seg, n2, lo) >= lo) && (string_find(seg, n2, lo) <= al_wrap((hi_c - n2.len()))))
+            )
+        );
+        if (al_truthy(&(ok)) && (found >= 0)) {
+            -2
+        } else if al_truthy(&(ok)) {
+            xac_elf_find_mh_loop(seg, n1, n2, min_gap, max_gap, align4, al_wrap((p + 1)), p)
+        } else {
+            xac_elf_find_mh_loop(seg, n1, n2, min_gap, max_gap, align4, al_wrap((p + 1)), found)
+        }
+    }
+}
+
+/// Patch an open ELF64 executable fd in place with compile-time `--gc-max-heap` in `rt_w1s_baked_max_heap`.
+// local
+// !caps: !fs
+fn xac_patch_elf_max_heap_fd(fd: i64, gcmh_s: String) -> XacResult<String> {
+    let hdr = fd_pread(fd, 64, 0);
+    if ((hdr.len() < 64) ||
+        (!(al_at(hdr, 0) == 127)) ||
+        (!(al_at(hdr, 1) == 69)) ||
+        (!(al_at(hdr, 2) == 76)) ||
+        (!(al_at(hdr, 3) == 70)) ||
+        (!(al_at(hdr, 4) == 2))) {
+        cons(None, "cannot apply --gc-max-heap: output is not an ELF64 executable")
+    } else {
+        let mach = xac_elf_u16(hdr, 18);
+        let is_a64 = (mach == 183);
+        let phoff = xac_elf_u64_lo(hdr, 32);
+        let phent = xac_elf_u16(hdr, 54);
+        let phnum = xac_elf_u16(hdr, 56);
+        if (((!(mach == 62)) && (!al_truthy(&(is_a64)))) || (phent < 56) || (phnum <= 0) || (phnum > 64)) {
+            cons(None, "cannot apply --gc-max-heap: unsupported ELF64 header layout")
+        } else {
+            let ph = fd_pread(fd, al_wrap((phent * phnum)), phoff);
+            let rx = if (ph.len() < al_wrap((phent * phnum))) {
+                None
+            } else {
+                xac_elf_find_rx_span(ph, 0, phnum, phent)
+            };
+            if rx.is_none() {
+                cons(None, "cannot apply --gc-max-heap: missing executable PT_LOAD segment")
+            } else {
+                let rx_off = head(rx);
+                let rx_sz = (if (tail(rx) > 134217728) { 134217728 } else { tail(rx) });
+                let seg = fd_pread(fd, rx_sz, rx_off);
+                let raw4k = xac_clamp_elf_max_heap_4k(gcmh_s, is_a64);
+                let n1 = if al_truthy(&(is_a64)) {
+                    bytes_concat(vec![bytes_u32(3531604000), bytes_u32(4071271072), bytes_u32(4073302272), bytes_u32(4074850912)])
+                } else {
+                    bytes_concat(vec![bytes_byte(72), bytes_byte(184), bytes_u32(1431633921), bytes_u32(173231432)])
+                };
+                let n2 = if al_truthy(&(is_a64)) {
+                    bytes_concat(vec![bytes_u32(3531604032), bytes_u32(4071271072), bytes_u32(4073302272), bytes_u32(4074850912)])
+                } else {
+                    bytes_concat(vec![bytes_byte(72), bytes_byte(184), bytes_u32(1431633922), bytes_u32(173231432)])
+                };
+                let pos = xac_elf_find_mh_loop(seg, n1, n2, (if al_truthy(&(is_a64)) { 16 } else { 10 }), (if al_truthy(&(is_a64)) { 44 } else { 36 }), is_a64, 0, -1);
+                if (pos == -1) {
+                    cons(true, "")
+                } else if (pos < 0) {
+                    cons(None, "cannot apply --gc-max-heap: ambiguous rt_w1s_baked_max_heap site")
+                } else if al_truthy(&(is_a64)) {
+                    let i0 = (3531603968 | al_wrap(((raw4k & 65535) << 5)));
+                    let i1 = (4070572032 | al_wrap((((raw4k >> 16) & 65535) << 5)));
+                    let w = fd_pwrite(fd, bytes_concat(vec![bytes_u32(i0), bytes_u32(i1)]), al_wrap((rx_off + pos)));
+                    if (w == 8) {
+                        cons(true, "")
+                    } else {
+                        cons(None, "cannot apply --gc-max-heap: failed patching AArch64 cap")
+                    }
+                } else {
+                    let w = fd_pwrite(fd, bytes_u32(raw4k), al_wrap((rx_off + al_wrap((pos + 2)))));
+                    if (w == 4) {
+                        cons(true, "")
+                    } else {
+                        cons(None, "cannot apply --gc-max-heap: failed patching x86-64 cap")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Propagate compile-time `--gc-max-heap` into a staged ELF64 executable without altering file permissions.
+// !caps: (!fs !try)
+pub fn xac_patch_elf_max_heap(bin_path: String, gcmh_s: String) -> XacResult<String> {
+    let fd = fd_open(bin_path, 66, 0);
+    if (fd < 0) {
+        cons(None, concat("cannot open staged ELF for --gc-max-heap propagation: ", bin_path))
+    } else {
+        let tr = xa_try(
+            (|| -> XacResult<String> {
+                xac_patch_elf_max_heap_fd(fd, gcmh_s)
+            })
+        );
+        let _cl = fd_close(fd);
+        if al_eq(al_at(tr, 0), sym("ok")) {
+            al_at(tr, 1)
+        } else {
+            cons(None, concat("failed applying --gc-max-heap to ELF64 output: ", (al_at(tr, 1)).to_string()))
+        }
+    }
+}
+
 /// Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 // !caps: (!io !fs !exec !try)
 pub fn xac_build_elf_as(opts: XacOpts, compiler: String, bin_path: String, bname: String, t0: i64, emit_ok: bool) -> i64 {
@@ -1685,10 +1844,16 @@ pub fn xac_build_elf_as(opts: XacOpts, compiler: String, bin_path: String, bname
             }
         } else {
             let gcsz_s = opts.get("gc-size");
-            let pr = if al_truthy(&(xac_pos_uint_str(gcsz_s))) {
+            let gcmh_s = opts.get("gc-max-heap");
+            let pr0 = if al_truthy(&(xac_pos_uint_str(gcsz_s))) {
                 xac_patch_elf_gc_size(bin_path, gcsz_s)
             } else {
                 cons(true, "")
+            };
+            let pr = if (al_truthy(&(head(pr0))) && al_truthy(&(xac_pos_uint_str(gcmh_s)))) {
+                xac_patch_elf_max_heap(bin_path, gcmh_s)
+            } else {
+                pr0
             };
             if head(pr).is_none() {
                 xac_err_opts(opts, "compile", tail(pr), 1, t0)
@@ -1706,7 +1871,7 @@ pub fn xac_build_elf(opts: XacOpts, compiler: String, bin_path: String, t0: i64,
 }
 
 /// Check whether the requested build options are eligible for the warm AF_UNIX background compile daemon
-/// (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size` or profiling).
+/// (x86-64-linux ELF, without --out-obj/--link-*, XAO, `--gc-size`, `--gc-max-heap`, or profiling).
 pub fn xac_fast_eligible_p(opts: XacOpts) -> bool {
     (
         (!opts.get("fast").is_none()) &&
@@ -1723,10 +1888,13 @@ pub fn xac_fast_eligible_p(opts: XacOpts) -> bool {
                             (
                                 opts.get("gc-size").is_none() &&
                                 (
-                                    opts.get("verify-ir").is_none() &&
+                                    opts.get("gc-max-heap").is_none() &&
                                     (
-                                        (!(opts.get("fp-contract") == "fast")) &&
-                                        (opts.get("profile").is_none() && opts.get("debug-info").is_none())
+                                        opts.get("verify-ir").is_none() &&
+                                        (
+                                            (!(opts.get("fp-contract") == "fast")) &&
+                                            (opts.get("profile").is_none() && opts.get("debug-info").is_none())
+                                        )
                                     )
                                 )
                             )

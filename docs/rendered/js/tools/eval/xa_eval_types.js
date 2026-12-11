@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 172 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 189 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3854,6 +3854,350 @@ function xaeT15InferSeqRawTy(es, env, ctx) {
   }
 }
 
+/** Extracts raw field types from an ADT variant's `(field Type)` specs for pattern type binding. */
+// local
+function xaeT15DataVftys(fs, acc) {
+  if ((!pairp(fs))) {
+    return reverse(acc);
+  } else {
+    const fld = head(fs);
+    return xaeT15DataVftys(tail(fs), cons(((pairp(fld) && pairp(tail(fld))) ? head(tail(fld)) : null), acc));
+  }
+}
+
+/** Registers ADT variant constructors and field types from plain or generic `(data ...)` forms into `smap`. */
+function xaeT15RegDataForm(f, smap) {
+  if ((!pairp(tail(f)))) {
+    return smap;
+  } else {
+    const hdr = head(tail(f));
+    if ((symbolp(hdr) && (!(hdr === null)))) {
+      return xaeT15RegDataVs(tail(tail(f)), stringDowncase(al_str(hdr)), null, smap);
+    } else if ((pairp(hdr) && symbolp(head(hdr)) && (!(head(hdr) === null)))) {
+      const hi = xaeParseTypeHdr(hdr, "Data error");
+      return xaeT15RegDataVs(tail(tail(f)), al_at(hi, 0n), al_at(hi, 2n), smap);
+    } else {
+      return smap;
+    }
+  }
+}
+
+/** Registers each variant of an ADT (plain or generic with type params `tps`) into `smap`. */
+// local
+/** @param {string} dn */
+function xaeT15RegDataVs(vs, dn, tps, smap) {
+  if ((!pairp(vs))) {
+    return smap;
+  } else {
+    const v = head(vs);
+    const vsym = ((pairp(v) && symbolp(head(v)) && (!(head(v) === null))) ? head(v) : ((symbolp(v) && (!(v === null))) ? v : null));
+    const sm2 = (
+      (vsym === null)
+        ? smap
+        : (() => {
+          const vn = stringDowncase(al_str(vsym));
+          const ftys = (pairp(v) ? xaeT15DataVftys(tail(v), null) : null);
+          if ((tps === null)) {
+            return mapPut(mapPut(smap, stringToSymbol(("__t15_ctor:" + vn)), stringToSymbol(dn)), stringToSymbol(("__t15_vftys:" + vn)), ftys);
+          } else {
+            return mapPut(smap, stringToSymbol(("__t15_gvftys:" + vn)), [dn, tps, ftys]);
+          }
+        })()
+    );
+    return xaeT15RegDataVs(tail(vs), dn, tps, sm2);
+  }
+}
+
+/** Unwraps an option surface type `(? T)` (expanding non-generic aliases up to 8 hops) to `T`, else nil. */
+/** @param {bigint} d */
+function xaeT15UnwrapOptTy(ty, smap, d) {
+  if (((ty === null) || (d > 8n))) {
+    return null;
+  } else if ((symbolp(ty) && (!(ty === null)))) {
+    const a = xaeLookupAlias(stringDowncase(al_str(ty)), smap);
+    if ((vecp(a) && (!(pairp(al_at(a, 0n)))))) {
+      return xaeT15UnwrapOptTy(al_at(a, 1n), smap, al_wrap((d + 1n)));
+    } else {
+      return null;
+    }
+  } else if ((pairp(ty) &&
+    al_truthy(xaeProperListP(ty)) &&
+    symbolp(head(ty)) &&
+    al_equal(stringDowncase(al_str(head(ty))), "?") &&
+    pairp(tail(ty)) &&
+    (tail(tail(ty)) === null))) {
+    return head(tail(ty));
+  } else {
+    return null;
+  }
+}
+
+/** Sequentially binds `if-some`/`when-some` variables in `env` to their declared type or unwrapped `(? T)` element type. */
+function xaeT15BindSomeEnv(spec, env, ctx) {
+  if ((!pairp(spec))) {
+    return env;
+  } else {
+    const single = (
+      (symbolp(head(spec)) && al_bool((!(head(spec) === null)))) ||
+      (
+        pairp(head(spec)) &&
+        (
+          symbolp(head(head(spec))) &&
+          (
+            pairp(tail(head(spec))) &&
+            (
+              al_bool((tail(tail(head(spec))) === null)) &&
+              (pairp(tail(spec)) && al_bool((tail(tail(spec)) === null)))
+            )
+          )
+        )
+      )
+    );
+    const bs = (al_truthy(single) ? [spec] : spec);
+    return xaeT15BindSomeLoop(bs, env, ctx);
+  }
+}
+
+/** Binds each `(lhs rhs)` entry of an `if-some`/`when-some` binding list into `env`. */
+// local
+function xaeT15BindSomeLoop(bs, env, ctx) {
+  if ((!pairp(bs))) {
+    return env;
+  } else {
+    const b = head(bs);
+    if ((!(pairp(b) && pairp(tail(b))))) {
+      return xaeT15BindSomeLoop(tail(bs), env, ctx);
+    } else {
+      const lhs = head(b);
+      const rhs = head(tail(b));
+      if ((pairp(lhs) && symbolp(head(lhs)) && (!(head(lhs) === null)) && pairp(tail(lhs)))) {
+        return xaeT15BindSomeLoop(tail(bs), mapPut(env, stringDowncase(al_str(head(lhs))), head(tail(lhs))), ctx);
+      } else if ((symbolp(lhs) && (!(lhs === null)))) {
+        const rty = xaeT15InferRawTy(rhs, env, ctx);
+        const uty = xaeT15UnwrapOptTy(rty, al_at(ctx, 0n), 0n);
+        return xaeT15BindSomeLoop(tail(bs), mapPut(env, stringDowncase(al_str(lhs)), uty), ctx);
+      } else {
+        return xaeT15BindSomeLoop(tail(bs), env, ctx);
+      }
+    }
+  }
+}
+
+/** Instantiates the field types of ADT constructor `hn` against scrutinee type `scr-ty`, or nil when unknown. */
+// local
+/** @param {string} hn */
+function xaeT15MatchVariantFtys(hn, scrTy, smap) {
+  const plain = (smap.get(stringToSymbol(("__t15_vftys:" + hn))) ?? null);
+  if ((!(plain === null))) {
+    return plain;
+  } else {
+    const gv = (smap.get(stringToSymbol(("__t15_gvftys:" + hn))) ?? null);
+    if (((gv === null) || (!(pairp(scrTy) && al_truthy(xaeProperListP(scrTy)) && symbolp(head(scrTy)))))) {
+      return null;
+    } else {
+      const tps = al_at(gv, 1n);
+      if ((al_equal(stringDowncase(al_str(head(scrTy))), al_at(gv, 0n)) &&
+        (xaeProperListLenLoop(tps, 0n) === xaeProperListLenLoop(tail(scrTy), 0n)))) {
+        return xaeT15SubstList(al_at(gv, 2n), xaeT21nZip(tps, tail(scrTy), new Map()), null);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Maps `xae-t15-subst-many` over a list of raw field type expressions. */
+// local
+function xaeT15SubstList(ts, bm, acc) {
+  if ((!pairp(ts))) {
+    return reverse(acc);
+  } else {
+    return xaeT15SubstList(tail(ts), bm, cons(((head(ts) === null) ? null : xaeT15SubstMany(head(ts), bm)), acc));
+  }
+}
+
+/** Zips sub-patterns `pats` with field types `ftys`, extending `env` with typed pattern bindings. */
+// local
+function xaeT15BindPatZip(pats, ftys, env, smap) {
+  if (((!pairp(pats)) || (!pairp(ftys)))) {
+    return env;
+  } else {
+    return xaeT15BindPatZip(tail(pats), tail(ftys), xaeT15BindPatTy(head(pats), head(ftys), env, smap), smap);
+  }
+}
+
+/** Binds every sub-pattern in `pats` against one uniform element type `ety`. */
+// local
+function xaeT15BindPatAll(pats, ety, env, smap) {
+  if ((!pairp(pats))) {
+    return env;
+  } else {
+    return xaeT15BindPatAll(tail(pats), ety, xaeT15BindPatTy(head(pats), ety, env, smap), smap);
+  }
+}
+
+/** Binds pattern variables in `pat` against raw scrutinee type `scr-ty` after shadowing outer names. */
+function xaeT15BindPatEnv(pat, scrTy, env, ctx) {
+  const env0 = xaeT15ShadowPatVars(pat, env);
+  return xaeT15BindPatTy(pat, scrTy, env0, al_at(ctx, 0n));
+}
+
+/** Walks pattern `pat` against `scr-ty`, populating typed variable entries in `env`. */
+// local
+function xaeT15BindPatTy(pat, scrTy, env, smap) {
+  if ((symbolp(pat) && (!(pat === null)))) {
+    const s = stringDowncase(al_str(pat));
+    if ((al_equal(s, "_") ||
+      al_equal(s, "t") ||
+      al_equal(s, "nil") ||
+      ((al_len(s) > 0n) && (al_at(s, 0n) === 58n)) ||
+      (!((smap.get(stringToSymbol(("__t15_ctor:" + s))) ?? null) === null)) ||
+      (!((smap.get(stringToSymbol(("__dvar:" + s))) ?? null) === null)))) {
+      return env;
+    } else {
+      return mapPut(env, s, scrTy);
+    }
+  } else if ((!(pairp(pat) && al_truthy(xaeProperListP(pat)) && symbolp(head(pat)) && (!(head(pat) === null))))) {
+    return env;
+  } else {
+    const hn = stringDowncase(al_str(head(pat)));
+    const ps = tail(pat);
+    if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit") || al_equal(hn, "or"))) {
+      return env;
+    } else if ((al_equal(hn, ":") && pairp(ps) && pairp(tail(ps)))) {
+      return xaeT15BindPatTy(head(ps), head(tail(ps)), env, smap);
+    } else if ((al_equal(hn, "cons") &&
+      pairp(ps) &&
+      pairp(tail(ps)) &&
+      (tail(tail(ps)) === null) &&
+      pairp(scrTy) &&
+      al_truthy(xaeProperListP(scrTy)) &&
+      symbolp(head(scrTy)))) {
+      const sh = stringDowncase(al_str(head(scrTy)));
+      if ((al_equal(sh, "pair") && pairp(tail(scrTy)) && pairp(tail(tail(scrTy))))) {
+        return xaeT15BindPatTy(head(tail(ps)), nth(2n, scrTy), xaeT15BindPatTy(head(ps), head(tail(scrTy)), env, smap), smap);
+      } else if ((al_equal(sh, "list") && pairp(tail(scrTy)))) {
+        return xaeT15BindPatTy(head(tail(ps)), scrTy, xaeT15BindPatTy(head(ps), head(tail(scrTy)), env, smap), smap);
+      } else {
+        return env;
+      }
+    } else if (((al_equal(hn, "list") || al_equal(hn, "vec")) &&
+      pairp(scrTy) &&
+      al_truthy(xaeProperListP(scrTy)) &&
+      symbolp(head(scrTy)) &&
+      pairp(tail(scrTy)))) {
+      const sh = stringDowncase(al_str(head(scrTy)));
+      if ((al_equal(sh, hn) || (al_equal(hn, "vec") && al_equal(sh, "pvec")))) {
+        return xaeT15BindPatAll(ps, head(tail(scrTy)), env, smap);
+      } else {
+        return env;
+      }
+    } else {
+      const ftys = xaeT15MatchVariantFtys(hn, scrTy, smap);
+      if ((!(ftys === null))) {
+        return xaeT15BindPatZip(ps, ftys, env, smap);
+      } else {
+        return env;
+      }
+    }
+  }
+}
+
+/** True when `test` is an unshadowed `t` or `else` default `cond` clause test. */
+// local
+/** @returns {boolean} */
+function xaeT15CondDefaultP(test, env) {
+  return (
+    symbolp(test)
+      ? (
+        (!(test === null))
+          ? (() => {
+            const s = stringDowncase(al_str(test));
+            return ((al_equal(s, "t") || al_equal(s, "else")) && al_bool((!env.has(s))));
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** Infers the shared raw surface type of an exhaustive `cond` whose clauses all agree on one non-nil type. */
+// local
+function xaeT15InferCondRawTy(cls, env, ctx, first) {
+  if ((!pairp(cls))) {
+    return null;
+  } else {
+    const cl = head(cls);
+    const rem = tail(cls);
+    if ((!(pairp(cl) && al_truthy(xaeProperListP(cl)) && pairp(tail(cl))))) {
+      return null;
+    } else {
+      const ty = xaeT15InferSeqRawTy(tail(cl), env, ctx);
+      if ((ty === null)) {
+        return null;
+      } else if (((!(first === null)) && (!(al_equal(xaeT15TyNormStr(ty), xaeT15TyNormStr(first)))))) {
+        return null;
+      } else if ((rem === null)) {
+        if (al_truthy(xaeT15CondDefaultP(head(cl), env))) {
+          return ty;
+        } else {
+          return null;
+        }
+      } else {
+        return xaeT15InferCondRawTy(rem, env, ctx, ((first === null) ? ty : first));
+      }
+    }
+  }
+}
+
+/** Extracts the body expression list of a `match` clause `(pat [:when guard] body...)`. */
+// local
+function xaeT15MatchClBody(cl) {
+  const rest = tail(cl);
+  if ((pairp(rest) &&
+    symbolp(head(rest)) &&
+    (!(head(rest) === null)) &&
+    al_equal(stringDowncase(al_str(head(rest))), ":when") &&
+    pairp(tail(rest)))) {
+    return tail(tail(rest));
+  } else {
+    return rest;
+  }
+}
+
+/** Infers the shared raw surface type of a `match` whose clauses all agree on one non-nil type. */
+// local
+function xaeT15InferMatchRawTy(scrTy, cls, env, ctx, first) {
+  if ((!pairp(cls))) {
+    return first;
+  } else {
+    const cl = head(cls);
+    if ((!(pairp(cl) && al_truthy(xaeProperListP(cl)) && pairp(tail(cl))))) {
+      return null;
+    } else {
+      const env2 = xaeT15BindPatEnv(head(cl), scrTy, env, ctx);
+      const ty = xaeT15InferSeqRawTy(xaeT15MatchClBody(cl), env2, ctx);
+      if ((ty === null)) {
+        return null;
+      } else if (((!(first === null)) && (!(al_equal(xaeT15TyNormStr(ty), xaeT15TyNormStr(first)))))) {
+        return null;
+      } else {
+        return xaeT15InferMatchRawTy(scrTy, tail(cls), env, ctx, ((first === null) ? ty : first));
+      }
+    }
+  }
+}
+
+/** Joins two branch raw surface types when both are non-nil and canonically equal. */
+// local
+function xaeT15JoinRawTy(t1, t2) {
+  if (((!(t1 === null)) && (!(t2 === null)) && al_equal(xaeT15TyNormStr(t1), xaeT15TyNormStr(t2)))) {
+    return t1;
+  } else {
+    return null;
+  }
+}
+
 /** Infers a conservative raw surface type for a call form, matching the native monomorphizer (no untyped `cons`/`map`/empty `list`). */
 // local
 /** @param {string} h */
@@ -3874,15 +4218,39 @@ function xaeT15InferCallRawTy(h, args, env, ctx) {
     return xaeT15InferSeqRawTy(args, env, ctx);
   } else if (al_equal(h, "if")) {
     if ((xaeProperListLenLoop(args, 0n) === 3n)) {
-      const t1 = xaeT15InferRawTy(head(tail(args)), env, ctx);
-      const t2 = xaeT15InferRawTy(nth(2n, args), env, ctx);
-      if (((!(t1 === null)) && (!(t2 === null)) && al_equal(xaeT15TyNormStr(t1), xaeT15TyNormStr(t2)))) {
-        return t1;
-      } else {
-        return null;
-      }
+      return xaeT15JoinRawTy(xaeT15InferRawTy(head(tail(args)), env, ctx), xaeT15InferRawTy(nth(2n, args), env, ctx));
     } else {
       return null;
+    }
+  } else if (al_equal(h, "cond")) {
+    return xaeT15InferCondRawTy(args, env, ctx, null);
+  } else if ((al_equal(h, "match") && pairp(args) && pairp(tail(args)))) {
+    return xaeT15InferMatchRawTy(xaeT15InferRawTy(head(args), env, ctx), tail(args), env, ctx, null);
+  } else if ((al_equal(h, "if-some") && (xaeProperListLenLoop(args, 0n) === 3n))) {
+    const env2 = xaeT15BindSomeEnv(head(args), env, ctx);
+    return xaeT15JoinRawTy(xaeT15InferRawTy(head(tail(args)), env2, ctx), xaeT15InferRawTy(nth(2n, args), env, ctx));
+  } else if ((al_equal(h, "when-some") && pairp(args) && pairp(tail(args)))) {
+    const tb = xaeT15InferSeqRawTy(tail(args), xaeT15BindSomeEnv(head(args), env, ctx), ctx);
+    if ((tb === null)) {
+      return null;
+    } else if ((!(xaeT15UnwrapOptTy(tb, al_at(ctx, 0n), 0n) === null))) {
+      return tb;
+    } else {
+      return [sym("?"), tb];
+    }
+  } else if ((al_equal(h, "if-match") && (xaeProperListLenLoop(args, 0n) === 4n))) {
+    const scrTy = xaeT15InferRawTy(head(tail(args)), env, ctx);
+    const env2 = xaeT15BindPatEnv(head(args), scrTy, env, ctx);
+    return xaeT15JoinRawTy(xaeT15InferRawTy(nth(2n, args), env2, ctx), xaeT15InferRawTy(nth(3n, args), env, ctx));
+  } else if ((al_equal(h, "when-match") && pairp(args) && pairp(tail(args)) && pairp(tail(tail(args))))) {
+    const scrTy = xaeT15InferRawTy(head(tail(args)), env, ctx);
+    const tb = xaeT15InferSeqRawTy(tail(tail(args)), xaeT15BindPatEnv(head(args), scrTy, env, ctx), ctx);
+    if ((tb === null)) {
+      return null;
+    } else if ((!(xaeT15UnwrapOptTy(tb, al_at(ctx, 0n), 0n) === null))) {
+      return tb;
+    } else {
+      return [sym("?"), tb];
     }
   } else if ((al_equal(h, "funcall") &&
     pairp(args) &&

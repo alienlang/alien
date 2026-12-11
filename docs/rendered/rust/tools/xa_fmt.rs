@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 17 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 18 fns, 0 structs | 9 effectful]
 // effects: sys-exec=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -66,8 +66,35 @@ pub fn xaf_write_atomic(path: String, out: String) -> bool {
     }
 }
 
+/// Safely read a non-directory file under `xa-try`, returning `(values t text)` or `(values nil err-msg)`.
+// !caps: (!fs-ro !try)
+pub fn xaf_read_source_safe(path: String) -> Val {
+    let st_r = xa_try(
+        (|| {
+            sys_stat(path)
+        })
+    );
+    let st = (if (vecp(st_r) && al_eq(al_at(st_r, 0), sym("ok"))) { al_at(st_r, 1) } else { None });
+    if st.is_none() {
+        (None, concat("cannot read ", path, ": file not found"))
+    } else if al_truthy(&(nth(3, st))) {
+        (None, concat("cannot read ", path, ": is a directory"))
+    } else {
+        let rd = xa_try(
+            (|| {
+                read_file(path)
+            })
+        );
+        if (vecp(rd) && al_eq(al_at(rd, 0), sym("ok"))) {
+            (true, al_at(rd, 1))
+        } else {
+            (None, concat("cannot read ", path, ": ", (if vecp(rd) { al_at(rd, 1) } else { rd }).to_string()))
+        }
+    }
+}
+
 /// Format, check, or atomically rewrite each CLI input file while enforcing comment preservation.
-// !caps: (!io !fs !exec)
+// !caps: (!io !fs !exec !try)
 pub fn xaf_process_files(files: XafStrlist, in_place: Val, check_only: Val, flags: Vec<Val>, changed_cnt: i64) -> i64 {
     if files.is_none() {
         if (al_truthy(&(check_only)) && (changed_cnt > 0)) {
@@ -80,35 +107,40 @@ pub fn xaf_process_files(files: XafStrlist, in_place: Val, check_only: Val, flag
         if (al_truthy(&(in_place)) && al_truthy(&(xaf_not_regular_p(path)))) {
             panic!("{}", concat("alien-fmt: refusing to format symlink or non-regular file in place: ", path));
         } else {
-            let src = read_file(path);
-            let (ok, chg, out) = xaf_format_source(src, flags);
-            if ok.is_none() {
-                panic!("{}", concat("alien-fmt parse error in ", path, ": ", chg));
-            } else if ((!(al_eq(src, out))) && (!(al_truthy(&(xaf_check_comments_preserved(src, out)))))) {
-                panic!("{}", concat("alien-fmt internal error: comment drift in ", path));
-            } else if al_truthy(&(check_only)) {
-                if al_truthy(&(chg)) {
-                    print(concat("[DIFF] ", path));
-                    xaf_process_files(tail(files), in_place, check_only, flags, al_wrap((changed_cnt + 1)))
-                } else {
-                    xaf_process_files(tail(files), in_place, check_only, flags, changed_cnt)
-                }
-            } else if al_truthy(&(in_place)) {
-                if al_truthy(&(chg)) {
-                    xaf_write_atomic(path, out);
-                    print(concat("[FMT] ", path, " (", src.len().to_string(), " -> ", out.len().to_string(), " B)"));
-                    xaf_process_files(tail(files), in_place, check_only, flags, al_wrap((changed_cnt + 1)))
-                } else {
-                    xaf_process_files(tail(files), in_place, check_only, flags, changed_cnt)
-                }
+            let (rok, src) = xaf_read_source_safe(path);
+            if rok.is_none() {
+                print_err(concat("alien-fmt: ", src));
+                1
             } else {
-                let has_more = (!tail(files).is_none());
-                if (al_truthy(&(has_more)) && (out.len() > 0) && (!(al_at(out, -1) == 10))) {
-                    xaf_write_stdout(concat(out, "\n"));
+                let (ok, chg, out) = xaf_format_source(src, flags);
+                if ok.is_none() {
+                    panic!("{}", concat("alien-fmt parse error in ", path, ": ", chg));
+                } else if ((!(al_eq(src, out))) && (!(al_truthy(&(xaf_check_comments_preserved(src, out)))))) {
+                    panic!("{}", concat("alien-fmt internal error: comment drift in ", path));
+                } else if al_truthy(&(check_only)) {
+                    if al_truthy(&(chg)) {
+                        print(concat("[DIFF] ", path));
+                        xaf_process_files(tail(files), in_place, check_only, flags, al_wrap((changed_cnt + 1)))
+                    } else {
+                        xaf_process_files(tail(files), in_place, check_only, flags, changed_cnt)
+                    }
+                } else if al_truthy(&(in_place)) {
+                    if al_truthy(&(chg)) {
+                        xaf_write_atomic(path, out);
+                        print(concat("[FMT] ", path, " (", src.len().to_string(), " -> ", out.len().to_string(), " B)"));
+                        xaf_process_files(tail(files), in_place, check_only, flags, al_wrap((changed_cnt + 1)))
+                    } else {
+                        xaf_process_files(tail(files), in_place, check_only, flags, changed_cnt)
+                    }
                 } else {
-                    xaf_write_stdout(out);
+                    let has_more = (!tail(files).is_none());
+                    if (al_truthy(&(has_more)) && (out.len() > 0) && (!(al_at(out, -1) == 10))) {
+                        xaf_write_stdout(concat(out, "\n"));
+                    } else {
+                        xaf_write_stdout(out);
+                    }
+                    xaf_process_files(tail(files), in_place, check_only, flags, changed_cnt)
                 }
-                xaf_process_files(tail(files), in_place, check_only, flags, changed_cnt)
             }
         }
     }

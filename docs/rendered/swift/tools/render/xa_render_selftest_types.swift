@@ -2748,7 +2748,8 @@ func xarStRunOne(_ idx: Any?, _ td: Any?) -> Any? {
         let a = xarStRevParity(td)
         let b = xarStAuditLenNan(td)
         let c = xarStRenderEscInject(td)
-        return (a != nil && b != nil && c != nil)
+        let d = xarStRenderMalformed()
+        return (a != nil && b != nil && c != nil && d != nil)
     case 27:
         return xarStSol5Compact()
     case 28:

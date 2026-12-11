@@ -1450,7 +1450,7 @@ function xarRenderStmtCatchReturn(args, mode, lvl, env, stbl, lang, acc) {
 
 /** Render statement sequences, flattening tail bindings and sequencing in constant stack space. */
 function xarRenderStmts(stmts, mode, lvl, env, stbl, lang, acc) {
-  if ((stmts === null)) {
+  if ((!pairp(stmts))) {
     return bytesConcat(reverse(cons(xarEmitPass(mode, lvl, lang), acc)));
   } else {
     const cur = head(stmts);
@@ -2204,7 +2204,7 @@ function xarRenderDefunEnv(form, isLocal, env0, stbl, lang) {
  * scope.
  */
 function xarPrepStructFieldsIn(fields, env, stbl, lang, kw, accN, accT) {
-  if ((fields === null)) {
+  if ((!pairp(fields))) {
     return [reverse(accN), reverse(accT)];
   } else {
     const [fsym, hasTy, ty] = xarSplitTypedItem(head(fields));

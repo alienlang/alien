@@ -109,7 +109,7 @@ voters_rem(Vs, Id) ->
         end
     end.
 
-%% Parse a non-negative decimal node ID string, or -1 if malformed.
+%% Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed.
 % local
 % -spec parse_node_id_loop(string(), integer(), integer(), integer()) -> integer().
 parse_node_id_loop(S, I, N, Acc) ->
@@ -118,7 +118,12 @@ parse_node_id_loop(S, I, N, Acc) ->
         false ->
             C = al_at(S, I),
             case ((C >= 48) andalso (C =< 57)) of
-                true -> parse_node_id_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + al_wrap((C - 48)))));
+                true ->
+                    D = al_wrap((C - 48)),
+                    case ((Acc > 115292150460684697) orelse ((Acc =:= 115292150460684697) andalso (D > 5))) of
+                        true -> -1;
+                        false -> parse_node_id_loop(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + D)))
+                    end;
                 false -> -1
             end
     end.
@@ -705,13 +710,27 @@ apply_wal_body(Acc, Body) ->
                 case ((Mr =:= nil orelse Mr =:= []) orelse (not (al_at(Mr, 3) =:= N))) of
                     true -> nil;
                     false ->
-                        make_replayacc(
-                            al_at(Mr, 0),
-                            al_at(Mr, 1),
-                            al_at(Mr, 2),
-                            replayacc_log(Acc),
-                            replayacc_last_idx(Acc)
-                        )
+                        Nt = al_at(Mr, 0),
+                        Nv = al_at(Mr, 1),
+                        Nvs = al_at(Mr, 2),
+                        Ct = replayacc_term(Acc),
+                        Cv = replayacc_voted_for(Acc),
+                        case (Nt < Ct) of
+                            true -> Acc;
+                            false -> case (Nt > Ct) of
+                                true -> make_replayacc(Nt, Nv, Nvs, replayacc_log(Acc), replayacc_last_idx(Acc));
+                                false -> make_replayacc(
+                                    Ct,
+                                    case (Cv =:= nil orelse Cv =:= []) of
+                                        true -> Nv;
+                                        false -> Cv
+                                    end,
+                                    Nvs,
+                                    replayacc_log(Acc),
+                                    replayacc_last_idx(Acc)
+                                )
+                            end
+                        end
                 end;
                 false -> case (Typ =:= 2) of
                     true -> case (N < 5) of

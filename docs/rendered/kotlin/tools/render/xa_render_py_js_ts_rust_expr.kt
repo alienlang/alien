@@ -1411,7 +1411,12 @@ fun xarRenderCompoundExpr(expr: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
     when {
         (xarPjtrMStrIn(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match") != null ||
             xarMonadicFormP(expr) != null) -> {
+            val badArity = (!(xarMonadicFormP(expr) != null) &&
+                if (xarStrEq2(hn, "mv-let", "bind") != null) !(pairp(args) && pairp(args.second)) else !pairp(args))
             when {
+                badArity != null -> {
+                    return xarLitNil(lang)
+                }
                 xarStrEq2(lang, "js", "ts") != null -> {
                     val bstr = xarRenderStmts(listOf(expr), "ret", 1L, env, stbl, lang, null)
                     return "(() => {\n" + bstr + "})()"
@@ -1433,25 +1438,17 @@ fun xarRenderCompoundExpr(expr: Any?, env: Any?, stbl: Any?, lang: Any?): Any? {
                     return xarPyMvletExpr(args.first, cadr(args), cddr(args), env, stbl)
                 }
                 hn == "case" -> {
-                    if (args == null) {
-                        return "None"
-                    } else {
-                        val (kv, env2) = xarEnvAlloc("__xar_k", env, "py", true)
-                        val kstr = xarRenderExpr(args.first, env, stbl, "py")
-                        val bodyS = xarPyCaseExprLoop(kv, args.second, env2, stbl)
-                        return "(lambda " + kv + ": " + bodyS + ")(" + kstr + ")"
-                    }
+                    val (kv, env2) = xarEnvAlloc("__xar_k", env, "py", true)
+                    val kstr = xarRenderExpr(args.first, env, stbl, "py")
+                    val bodyS = xarPyCaseExprLoop(kv, args.second, env2, stbl)
+                    return "(lambda " + kv + ": " + bodyS + ")(" + kstr + ")"
                 }
                 hn == "match" -> {
-                    if (args == null) {
-                        return "None"
-                    } else {
-                        val isAdt = xarMatchAdtInP(args.second, env, stbl)
-                        val (mv, env2) = xarEnvAlloc("__xar_m", env, "py", true)
-                        val mstr = xarRenderExpr(args.first, env, stbl, "py")
-                        val bodyS = xarPyMatchExprLoop(mv, args.second, env2, stbl, isAdt)
-                        return "(lambda " + mv + ": " + bodyS + ")(" + mstr + ")"
-                    }
+                    val isAdt = xarMatchAdtInP(args.second, env, stbl)
+                    val (mv, env2) = xarEnvAlloc("__xar_m", env, "py", true)
+                    val mstr = xarRenderExpr(args.first, env, stbl, "py")
+                    val bodyS = xarPyMatchExprLoop(mv, args.second, env2, stbl, isAdt)
+                    return "(lambda " + mv + ": " + bodyS + ")(" + mstr + ")"
                 }
                 else -> {
                     return xarPyRecvMatchExpr(args, env, stbl)

@@ -911,7 +911,15 @@ function xaAcrUpbAcceptTableRoutines() {
       [sym("attrs"), sym("noguard")],
       [
         sym("let"),
-        [[sym("tail"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("a")], 48n]]],
+        [
+          [sym("head"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("a")], 40n]],
+          [sym("tail"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("a")], 48n]]
+        ],
+        [
+          sym("if"),
+          [sym(">="), [sym("-"), sym("tail"), sym("head")], 65536n],
+          [sym("progn"), [sym("sys-void"), sym("close"), sym("fd")], [sym("ret")]]
+        ],
         [
           sym("store"),
           sym("i32"),
@@ -1540,7 +1548,7 @@ function xaAcrUpbAcceptCqeRoutines() {
               [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 272n, 1n],
               [
                 sym("if"),
-                [sym("u>="), sym("res"), 65536n],
+                [sym("u>="), sym("res"), 1048576n],
                 [sym("sys-void"), sym("close"), sym("res")],
                 [
                   sym("set!"),
@@ -1687,7 +1695,7 @@ function xaAcrUpbAcceptActorRoutines() {
               [
                 sym("load"),
                 sym("i64"),
-                [sym("i64->ptr"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 4095n], 6n]]],
+                [sym("i64->ptr"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 1048575n], 6n]]],
                 24n
               ],
               0n
@@ -1795,7 +1803,11 @@ function xaAcrUpbAcceptActorRoutines() {
             sym("i64"),
             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n]
           ],
-          [sym("slot"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 4095n], 6n]]]
+          [
+            sym("slot"),
+            sym("i64"),
+            [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 1048575n], 6n]]
+          ]
         ],
         [
           sym("while"),
@@ -2098,7 +2110,7 @@ function xaAcrUpbAcceptActorRoutines() {
             sym("if"),
             [
               sym("and"),
-              [sym("u<"), sym("fd"), 65536n],
+              [sym("u<"), sym("fd"), 1048576n],
               [sym("=="), [sym("call"), "rt_acr_tcp_fd_live_p", sym("h")], 1n]
             ],
             [
@@ -2160,7 +2172,7 @@ function xaAcrUpbAcceptActorRoutines() {
             sym("i64"),
             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n]
           ],
-          [sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 4095n], 6n]]],
+          [sym("ep"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("h"), 1048575n], 6n]]],
           [sym("out"), sym("i64"), -1n]
         ],
         [
@@ -4020,7 +4032,7 @@ function xaAcrUpbOpRoutines() {
                 [
                   sym("load"),
                   sym("i64"),
-                  [sym("i64->ptr"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("th"), 4095n], 6n]]],
+                  [sym("i64->ptr"), [sym("+"), sym("tbl"), [sym("shl"), [sym("and"), sym("th"), 1048575n], 6n]]],
                   24n
                 ],
                 1n
@@ -4366,7 +4378,7 @@ function xaAcrUpbReadRoutines() {
             [
               sym("+"),
               [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n],
-              [sym("shl"), [sym("and"), sym("th"), 4095n], 6n]
+              [sym("shl"), [sym("and"), sym("th"), 1048575n], 6n]
             ]
           ]
         ],
@@ -4377,7 +4389,7 @@ function xaAcrUpbReadRoutines() {
             [sym("=="), sym("rc"), -2000n],
             [
               sym("!="),
-              [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 8n], 131072n],
+              [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 8n], 2097152n],
               0n
             ]
           ],
@@ -4429,7 +4441,7 @@ function xaAcrUpbReadRoutines() {
                   [
                     sym("+"),
                     [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n],
-                    [sym("shl"), [sym("and"), sym("th"), 4095n], 6n]
+                    [sym("shl"), [sym("and"), sym("th"), 1048575n], 6n]
                   ]
                 ]
               ],
@@ -4597,13 +4609,19 @@ function xaAcrUpbSpillRoutines() {
       null,
       [sym("attrs"), sym("noguard")],
       [
-        sym("let"),
+        sym("let*"),
         [
           [
             sym("tbl"),
             sym("i64"),
             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n]
           ],
+          [
+            sym("hi0"),
+            sym("i64"),
+            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_hi"]], 0n]
+          ],
+          [sym("hi"), sym("i64"), [sym("if"), [sym("u>"), sym("hi0"), 1048576n], 1048576n, sym("hi0")]],
           [sym("i"), sym("i64"), 0n]
         ],
         [
@@ -4617,7 +4635,7 @@ function xaAcrUpbSpillRoutines() {
         ],
         [
           sym("while"),
-          [sym("<"), sym("i"), 4096n],
+          [sym("<"), sym("i"), sym("hi")],
           [
             sym("let*"),
             [
@@ -4627,14 +4645,14 @@ function xaAcrUpbSpillRoutines() {
                 sym("i64"),
                 [
                   sym("-"),
-                  [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8n], 131071n],
+                  [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8n], 2097151n],
                   1n
                 ]
               ]
             ],
             [
               sym("if"),
-              [sym(">="), sym("fd"), 0n],
+              [sym("and"), [sym(">="), sym("fd"), 0n], [sym("u<"), sym("fd"), 65536n]],
               [
                 sym("let"),
                 [[sym("e"), sym("i64"), [sym("call"), "rt_acr_upb_ent", sym("r"), sym("fd")]]],
@@ -4734,7 +4752,7 @@ function xaAcrUpbSpillRoutines() {
             sym("or"),
             [
               sym("!="),
-              [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8n], 131071n],
+              [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 8n], 2097151n],
               [sym("+"), sym("fd"), 1n]
             ],
             [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("ep")], 24n], 1n]
@@ -4860,7 +4878,7 @@ function xaAcrUpbSpillRoutines() {
             [
               sym("+"),
               [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n],
-              [sym("shl"), [sym("and"), sym("th"), 4095n], 6n]
+              [sym("shl"), [sym("and"), sym("th"), 1048575n], 6n]
             ]
           ]
         ],
@@ -5165,7 +5183,7 @@ function xaAcrUpbSpliceRoutines() {
             [
               sym("+"),
               [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n],
-              [sym("shl"), [sym("and"), sym("sh"), 4095n], 6n]
+              [sym("shl"), [sym("and"), sym("sh"), 1048575n], 6n]
             ]
           ],
           [sym("tot"), sym("i64"), 0n]
@@ -6008,7 +6026,7 @@ function xaAcrUpbSendRoutines() {
             [
               sym("+"),
               [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n],
-              [sym("shl"), [sym("and"), sym("th"), 4095n], 6n]
+              [sym("shl"), [sym("and"), sym("th"), 1048575n], 6n]
             ]
           ],
           [
@@ -6201,7 +6219,7 @@ function xaAcrUpbSendRoutines() {
             [
               sym("+"),
               [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n],
-              [sym("shl"), [sym("and"), sym("th"), 4095n], 6n]
+              [sym("shl"), [sym("and"), sym("th"), 1048575n], 6n]
             ]
           ]
         ],
@@ -6213,6 +6231,7 @@ function xaAcrUpbSendRoutines() {
             [sym("=="), sym("tmo_ms"), 0n],
             [sym("=="), sym("slen"), 0n],
             [sym(">"), sym("slen"), 1048576n],
+            [sym("u>="), sym("fd"), 65536n],
             [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 24n], 1n]
           ],
           [sym("ret"), [sym("fix-word"), -8n]]
@@ -6533,7 +6552,7 @@ function xaAcrUpbZcWriteRoutines() {
             [
               sym("+"),
               [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n],
-              [sym("shl"), [sym("and"), sym("th"), 4095n], 6n]
+              [sym("shl"), [sym("and"), sym("th"), 1048575n], 6n]
             ]
           ]
         ],
@@ -7725,7 +7744,7 @@ function xaAcrUpbUdpSpillRoutines() {
             [
               sym("+"),
               [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0n],
-              [sym("shl"), [sym("and"), sym("th"), 4095n], 6n]
+              [sym("shl"), [sym("and"), sym("th"), 1048575n], 6n]
             ]
           ]
         ],

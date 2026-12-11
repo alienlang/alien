@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 76 fns, 2 structs | 0 effectful]
+// [Alien pure view (cpp) | 78 fns, 2 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -493,6 +493,7 @@ namespace acr_grpc_codec {
 // export: imin, ms-until, u32-be, u16-be, rd-u16, rd-u32, starts-with, ends-with, grpc-pct-encode, grpc-pct-decode, grpc-base64-encode, grpc-base64-decode, grpc-binary-metadata-values, grpc-parse-timeout, grpc-format-timeout, grpc-http-status-to-code, parse-digits, md-to-wire, md-decode, pairs-to-map, grpc-content-type-p, gsreqhdrs, make-gsreqhdrs, gsreqhdrs-err, gsreqhdrs-pseudo, gsreqhdrs-headers, gsflood, gs-flood-new, gs-flood-ctl, gs-flood-open, gs-flood-reset, gs-parse-hdrs, gs-req-hdrs, gs-hpack-decode, strip-headers, strip-data, chunks-len, header-frames, status-pairs, resp-pairs, call-headers, parse-status, grpc-path-ok
 
 // namespace h2 = acr_h2  (import acr_h2)
+// namespace h1x = http1_lex  (import http1_lex)
 
 /// Validated request header block: err is "" when well-formed.
 struct GsReqHdrs {
@@ -765,19 +766,20 @@ struct GsFlood;
   }
 }
 
-/// Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit.
+/// Parse decimal digits s[i..n) into a 61-bit fixnum; -1 on any non-digit or overflow.
 [[nodiscard]] int64_t parse_digits(std::string s, int64_t i, int64_t n, int64_t acc) {
   if (i >= n) {
     return acc;
   } else {
     const auto c = al_at(s, i);
     if ((c >= int64_t{48}) && (c <= int64_t{57})) {
-      return parse_digits(
-        s,
-        al_fx_add(i, int64_t{1}),
-        n,
-        al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(c, int64_t{48}))
-      );
+      const auto d = al_fx_sub(c, int64_t{48});
+      if ((acc > int64_t{115292150460684697LL}) ||
+        ((acc == int64_t{115292150460684697LL}) && (d > int64_t{5}))) {
+        return int64_t{-1};
+      } else {
+        return parse_digits(s, al_fx_add(i, int64_t{1}), n, al_fx_add(al_fx_mul(acc, int64_t{10}), d));
+      }
     } else {
       return int64_t{-1};
     }
@@ -1200,16 +1202,26 @@ struct GsFlood;
     pseudo_scheme_loop(s, int64_t{1}, al_len(s)));
 }
 
-/// True for a valid RFC 9113 Section 8.3.1 :authority (non-empty visible ASCII, no whitespace, userinfo, or path).
+/// True for a valid RFC 9113 Section 8.3.1 :authority or host value (non-empty host[:port]).
 // local
 [[nodiscard]] bool pseudo_authority_ok(std::string a) {
-  const auto n = al_len(a);
-  return ((n > int64_t{0}) &&
-    path_ok_loop(a, int64_t{0}, n) &&
-    (al_bytes_find_byte(a, int64_t{0}, int64_t{64}) < int64_t{0}) &&
-    (al_bytes_find_byte(a, int64_t{0}, int64_t{47}) < int64_t{0}) &&
-    (al_bytes_find_byte(a, int64_t{0}, int64_t{63}) < int64_t{0}) &&
-    (al_bytes_find_byte(a, int64_t{0}, int64_t{35}) < int64_t{0}));
+  return ((al_len(a) > int64_t{0}) && al_truthy(h1x::valid_host_value_p(a)));
+}
+
+/// True for message-framing/routing headers forbidden in trailers (RFC 9110 Section 6.5.1).
+// local
+[[nodiscard]] bool gs_forbidden_trailer_p(std::string k) {
+  return (al_equal(k, "content-length") || al_equal(k, "host") || al_equal(k, "te"));
+}
+
+/// Parse a non-empty decimal content-length value, or -1 if malformed or overflowing.
+// local
+[[nodiscard]] int64_t gs_parse_clen(std::string v) {
+  if (al_len(v) == int64_t{0}) {
+    return int64_t{-1};
+  } else {
+    return parse_digits(v, int64_t{0}, al_len(v), int64_t{0});
+  }
 }
 
 /// True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).
@@ -1282,8 +1294,36 @@ struct GsFlood;
       return make_gsreqhdrs_err(ps, hs, "invalid header name");
     } else if (conn_specific_p(k)) {
       return make_gsreqhdrs_err(ps, hs, al_cat("connection-specific header ", k));
-    } else if (al_equal(k, "te") && (!(al_equal(v, "trailers")))) {
-      return make_gsreqhdrs_err(ps, hs, "te other than trailers");
+    } else if (trailers_p && gs_forbidden_trailer_p(k)) {
+      return make_gsreqhdrs_err(ps, hs, al_cat("forbidden trailer header ", k));
+    } else if (al_equal(k, "te")) {
+      if ((!(al_equal(v, "trailers"))) || al_has(frags, "te")) {
+        return make_gsreqhdrs_err(ps, hs, "te other than single trailers");
+      } else {
+        return gs_parse_hdrs(al_tail(pairs), trailers_p, true, r, al_put(frags, k, al_list(v)));
+      }
+    } else if ((!trailers_p) && al_equal(k, "host")) {
+      if (al_has(frags, "host") || (!pseudo_authority_ok(v))) {
+        return make_gsreqhdrs_err(ps, hs, "duplicate or invalid host header");
+      } else {
+        return gs_parse_hdrs(al_tail(pairs), trailers_p, true, r, al_put(frags, k, al_list(v)));
+      }
+    } else if ((!trailers_p) && al_equal(k, "content-length")) {
+      const auto n = gs_parse_clen(v);
+      const auto prev = al_map_get_or(frags, "content-length", nullptr);
+      if (n < int64_t{0}) {
+        return make_gsreqhdrs_err(ps, hs, "invalid content-length");
+      } else if ((!al_is_null(prev)) && (!(gs_parse_clen(al_head(prev)) == n))) {
+        return make_gsreqhdrs_err(ps, hs, "conflicting content-length");
+      } else {
+        return gs_parse_hdrs(
+          al_tail(pairs),
+          trailers_p,
+          true,
+          r,
+          al_if(al_is_null(prev), [&]() { return al_put(frags, k, al_list(v)); }, [&]() { return frags; })
+        );
+      }
     } else {
       const auto prev = al_map_get_or(frags, k, nullptr);
       const auto parts = al_if(al_is_null(prev), [&]() { return al_list(v); }, [&]() { return al_cons(v, al_cons((al_equal(k, "cookie") ? "; " : ", "), prev)); });
@@ -1302,6 +1342,7 @@ struct GsFlood;
 [[nodiscard]] GsReqHdrs gs_req_hdrs(std::vector<std::pair<std::string, std::string>> pairs) {
   const auto r = gs_parse_hdrs(pairs, false, false, make_gsreqhdrs("", AlMap{}, AlMap{}), {});
   const auto ps = r.pseudo;
+  const auto hs = r.headers;
   if (!(al_equal(r.err, ""))) {
     return r;
   } else if (!(al_has(ps, ":method") && al_has(ps, ":scheme") && al_has(ps, ":path"))) {
@@ -1319,6 +1360,10 @@ struct GsFlood;
     } else if (al_has(ps, ":authority") &&
       (!(pseudo_authority_ok(al_narrow<std::string>(al_get(ps, ":authority")))))) {
       return gsreqhdrs_with_err(r, "invalid :authority pseudo-header");
+    } else if (al_has(ps, ":authority") &&
+      al_has(hs, "host") &&
+      (!(al_equal(al_string_downcase(al_get(ps, ":authority")), al_string_downcase(al_get(hs, "host")))))) {
+      return gsreqhdrs_with_err(r, "conflicting :authority and host");
     } else {
       return r;
     }

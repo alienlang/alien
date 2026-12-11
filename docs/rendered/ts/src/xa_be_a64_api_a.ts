@@ -3293,8 +3293,9 @@ export function xaAirIpaMarkSvNomv(funcs: unknown): unknown {
   if ((nth(2n, sd) === null)) {
     return funcs;
   } else {
-    const okM = xaAirIpaSvnmFixpoint(nth(2n, sd), nth(0n, sd), nth(1n, sd), nth(1n, sc), nth(2n, sc), true);
     const a64M = xaAirIpaSvnmFixpoint(nth(2n, sd), nth(0n, sd), nth(1n, sd), nth(1n, sc), nth(2n, sc), null);
+    const ok0 = xaAirIpaSvnmFixpoint(nth(2n, sd), nth(0n, sd), nth(1n, sd), nth(1n, sc), nth(2n, sc), true);
+    const okM = xaAirIpaSvnmX64Clean(funcs, a64M, ok0);
     if (((al_len(okM) === 0n) && (al_len(a64M) === 0n))) {
       return funcs;
     } else {

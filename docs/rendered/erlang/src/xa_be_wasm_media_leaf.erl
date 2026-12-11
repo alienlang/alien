@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 148 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 150 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_media_leaf_rec/2, xa_be_wasm_diet_neg_selftest_cli/0, xa_be_wasm_gd_adt_slow_ok_p/13, xa_be_wasm_gd_pred_counts/4, xa_be_wasm_dm_load_jump/2, xa_be_wasm_dm_rt_jump/2, xa_be_wasm_gd_match2_blks/10, xa_be_wasm_diet_diamonds_fns/2, xa_be_wasm_gd_prune_merge/10, xa_be_wasm_lh_innermost_p/3, xa_be_wasm_lh_match_vpair/14, xa_be_wasm_lh_collect_all_blks/12, xa_be_wasm_lh_commit_v/9, xa_be_wasm_lh_plan_loop/24, xa_be_wasm_lh_merge_map/3, xa_be_wasm_ghoist_emit_guard/4, xa_be_wasm_scfg_emit_guarded_loop/13, xa_be_wasm_airl_fixture_cli/0, xa_be_wasm_slot_of/2, xa_be_wasm_slot_pre/3, xa_be_wasm_set_pre/5, xa_be_wasm_set_from_local/4, xa_be_wasm_edge_copy_opt/5, xa_be_wasm_post_color_peep/1, xa_be_wasm_peep_sleb/3, xa_be_wasm_peep_i64and_ne0/2, xa_be_wasm_peep_ext_z/2, xa_be_wasm_peep_if_br/2, xa_be_wasm_peep_brif0_br/4, xa_be_wasm_peep_dead_blocks/1, xa_be_wasm_mul_ovf_fast/4, xa_be_wasm_ovf_fast/5, xa_be_wasm_vlh_i64_ty_p/1, xa_be_wasm_vlh_plan/6, xa_be_wasm_vlh_emit_guard/4, xa_be_wasm_vmem_addr_unck/6, xa_be_wasm_vlh_merge_skip/3, xa_be_wasm_emit_vmem/7, xa_be_wasm_emit_slot_op/6, xa_be_wasm_f32_exact_bits/1]).
 
@@ -4804,12 +4804,74 @@ xa_be_wasm_scfg_emit_range(Blks, Cur, HdrBi, EndBi, Nlbl, Inlif, Iskip, Lstack, 
     end.
 
 %% Emit one innermost `(loop 64 ... end)` for `bi..le` with label stack `ls-base` and function context `fx`.
+%% Map `iv-nm` and all zero-offset affine copy aliases of `iv-nm` in `aff` to `tiv32` in `bm`.
 % local
-xa_be_wasm_scfg_emit_inner_loop(Blks, Bi, Le, Nlbl, Stgts, Inlif, Iskip, LsBase, Fx, Mc, Acc) ->
+xa_be_wasm_hoist_iv_aliases(Ks, Aff, IvNm, Tiv32, Bm) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Bm;
+        false ->
+            K = al_car(Ks),
+            Ap = maps:get(K, Aff, nil),
+            xa_be_wasm_hoist_iv_aliases(
+                al_cdr(Ks),
+                Aff,
+                IvNm,
+                Tiv32,
+                case ((not (Ap =:= nil orelse Ap =:= [])) andalso (al_car(Ap) =:= IvNm) andalso (al_cdr(Ap) == 0)) of
+                    true -> al_put(Bm, K, Tiv32);
+                    false -> Bm
+                end
+            )
+    end.
+
+%% Hoist up to 2 unique loop-invariant base pointers from `hlst` into `tb32a`/`tb32b` before entering a fast loop.
+% local
+xa_be_wasm_hoist_b32_bases(Hlst, Slots, Bm, Fx, Mc, Acc) ->
+    case ((Hlst =:= nil orelse Hlst =:= []) orelse (Slots =:= nil orelse Slots =:= [])) of
+        true -> [Bm, Acc, Mc];
+        false ->
+            Bsym = al_nth(0, al_car(Hlst)),
+            Bnm = al_str(Bsym),
+            case (not al_null(maps:get(Bnm, Bm, nil))) of
+                true -> xa_be_wasm_hoist_b32_bases(al_cdr(Hlst), Slots, Bm, Fx, Mc, Acc);
+                false ->
+                    R = xa_be_wasm_op([var, Bsym], 126, nil, Fx, Mc, Acc),
+                    A1 = xa_obj_wasm_local_set(al_car(Slots), xa_obj_wasm_op(167, al_car(R))),
+                    xa_be_wasm_hoist_b32_bases(
+                        al_cdr(Hlst),
+                        al_cdr(Slots),
+                        al_put(Bm, Bnm, al_car(Slots)),
+                        Fx,
+                        al_cdr(R),
+                        A1
+                    )
+            end
+    end.
+
+% local
+xa_be_wasm_scfg_emit_inner_loop(Blks, Bi, Le, Nlbl, Stgts, Inlif, Iskip, LsBase, Fx, Mc, Acc, IvSym) ->
     Ls2 = al_cons(al_cons(loop, Bi), LsBase),
     A2 = xa_obj_wasm_loop(64, Acc),
-    Opn = xa_be_wasm_scfg_open_blks(maps:get(Bi, Stgts, nil), Ls2, A2),
-    Rr = xa_be_wasm_scfg_emit_range(Blks, Bi, Bi, Le, Nlbl, Inlif, Iskip, al_car(Opn), Fx, Mc, al_cdr(Opn)),
+    IvR = case ((not (IvSym =:= nil orelse IvSym =:= [])) andalso (not al_null(maps:get("tiv32", Fx, nil)))) of
+        true ->
+            R = xa_be_wasm_op([var, IvSym], 126, nil, Fx, Mc, A2),
+            al_cons(xa_obj_wasm_local_set(maps:get("tiv32", Fx, nil), xa_obj_wasm_op(167, al_car(R))), al_cdr(R));
+        false -> al_cons(A2, Mc)
+    end,
+    Opn = xa_be_wasm_scfg_open_blks(maps:get(Bi, Stgts, nil), Ls2, al_car(IvR)),
+    Rr = xa_be_wasm_scfg_emit_range(
+        Blks,
+        Bi,
+        Bi,
+        Le,
+        Nlbl,
+        Inlif,
+        Iskip,
+        al_car(Opn),
+        Fx,
+        al_cdr(IvR),
+        al_cdr(Opn)
+    ),
     LsEnd = al_nth(0, Rr),
     case ((is_list(LsEnd) andalso LsEnd =/= []) andalso
         (al_car(al_car(LsEnd)) =:= loop) andalso
@@ -4846,7 +4908,48 @@ xa_be_wasm_scfg_emit_guarded_loop(Blks, Bi, Le, Lend, Nlbl, Stgts, Inlif, Iskip,
         end
     end,
     VpFast = xa_be_wasm_lh_merge_map(maps:keys(Fvp), Fvp, Vp0),
-    FxFast = al_put(al_put(Fx, "mchk-skip", SkFast), "vp-skip", VpFast),
+    CanB32 = (al_null(maps:get("b32-map", Fx, nil)) andalso
+        (not al_null(maps:get("tb32a", Fx, nil))) andalso
+        (is_list(Hlst) andalso Hlst =/= [])),
+    Hb = case al_truthy(CanB32) of
+        true ->
+            xa_be_wasm_hoist_b32_bases(
+                Hlst,
+                [maps:get("tb32a", Fx, nil), maps:get("tb32b", Fx, nil)],
+                #{},
+                Fx,
+                al_cdr(Gr),
+                AIf
+            );
+        false -> [nil, AIf, al_cdr(Gr)]
+    end,
+    IvSym = case al_truthy(CanB32) of
+        true -> al_nth(1, al_car(Hlst));
+        false -> nil
+    end,
+    Aff0 = begin
+        Sp_1 = maps:get("mchk-span", Fx, nil),
+        case (Sp_1 =:= nil orelse Sp_1 =:= []) of
+            true -> nil;
+            false -> maps:get("aff", Sp_1, nil)
+        end
+    end,
+    Bm1 = case (al_truthy(CanB32) andalso
+        (not (IvSym =:= nil orelse IvSym =:= [])) andalso
+        (not al_null(maps:get("tiv32", Fx, nil)))) of
+        true ->
+            Bm0 = al_put(al_nth(0, Hb), al_str(IvSym), maps:get("tiv32", Fx, nil)),
+            case (Aff0 =:= nil orelse Aff0 =:= []) of
+                true -> Bm0;
+                false -> xa_be_wasm_hoist_iv_aliases(maps:keys(Aff0), Aff0, al_str(IvSym), maps:get("tiv32", Fx, nil), Bm0)
+            end;
+        false -> al_nth(0, Hb)
+    end,
+    FxFast0 = al_put(al_put(Fx, "mchk-skip", SkFast), "vp-skip", VpFast),
+    FxFast = case (not (Bm1 =:= nil orelse Bm1 =:= [])) of
+        true -> al_put(FxFast0, "b32-map", Bm1);
+        false -> FxFast0
+    end,
     Rf = xa_be_wasm_scfg_emit_inner_loop(
         Blks,
         Bi,
@@ -4857,8 +4960,9 @@ xa_be_wasm_scfg_emit_guarded_loop(Blks, Bi, Le, Lend, Nlbl, Stgts, Inlif, Iskip,
         Iskip,
         LsIf,
         FxFast,
-        al_cdr(Gr),
-        AIf
+        al_nth(2, Hb),
+        al_nth(1, Hb),
+        IvSym
     ),
     Rs = xa_be_wasm_scfg_emit_inner_loop(
         Blks,
@@ -4871,7 +4975,8 @@ xa_be_wasm_scfg_emit_guarded_loop(Blks, Bi, Le, Lend, Nlbl, Stgts, Inlif, Iskip,
         LsIf,
         Fx,
         al_cdr(Rf),
-        xa_obj_wasm_else(al_car(Rf))
+        xa_obj_wasm_else(al_car(Rf)),
+        nil
     ),
     AEnd = xa_obj_wasm_end(al_car(Rs)),
     Cl = xa_be_wasm_scfg_close_loops(Le, Lend, Ls1, AEnd),

@@ -3044,7 +3044,7 @@ export function xaAirOptHlFnsOpts(fns0: unknown, dataKinds0: unknown, modData: u
         return xaAirOptParStripIdx(tail(m), null);
       })()
   );
-  return xaAirPtwPostFns(xaAirPtwModPassSafe(pre, modData), null);
+  return xaAirPtwPostFnsData(xaAirPtwModPassSafe(pre, modData), modData);
 }
 
 /**

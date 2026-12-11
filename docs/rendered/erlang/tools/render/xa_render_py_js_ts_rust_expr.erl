@@ -1365,40 +1365,43 @@ xar_render_compound_expr(Expr, Env, Stbl, Lang) ->
     Hn = al_str(Hd),
     case (al_truthy(xar_pjtr_m_str_in(Hn, ["let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match"])) orelse
         al_truthy(xar_monadic_form_p(Expr))) of
-        true -> case al_truthy(xar_str_eq2(Lang, "js", "ts")) of
-            true -> Bstr = xar_render_stmts([Expr], "ret", 1, Env, Stbl, Lang, nil),
-            ("(() => {\n" ++ Bstr ++ "})()");
-            false -> case (Lang =:= "rust") of
-                true -> Bstr_1 = xar_render_stmts([Expr], "ret", 1, Env, Stbl, Lang, nil),
-                ("{\n" ++ Bstr_1 ++ "}");
-                false -> case al_truthy(xar_monadic_form_p(Expr)) of
-                    true -> xar_py_monadic_expr(Expr, Env, Stbl);
-                    false -> case al_truthy(xar_str_eq2(Hn, "let", "par-let")) of
-                        true -> xar_py_let_expr(al_car(Args), al_cdr(Args), Env, Stbl);
-                        false -> case (Hn =:= "let*") of
-                            true -> xar_py_letstar_expr(al_car(Args), al_cdr(Args), Env, Stbl);
-                            false -> case al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) of
-                                true -> xar_py_mvlet_expr(al_car(Args), al_car(al_cdr(Args)), al_cdr(al_cdr(Args)), Env, Stbl);
-                                false -> case (Hn =:= "case") of
-                                    true -> case (Args =:= nil orelse Args =:= []) of
-                                        true -> "None";
-                                        false ->
-                                            {values, Kv, Env2} = xar_env_alloc('__xar_k', Env, "py", true),
-                                            Kstr = xar_render_expr(al_car(Args), Env, Stbl, "py"),
-                                            BodyS = xar_py_case_expr_loop(Kv, al_cdr(Args), Env2, Stbl),
-                                            ("(lambda " ++ Kv ++ ": " ++ BodyS ++ ")(" ++ Kstr ++ ")")
-                                    end;
-                                    false -> case (Hn =:= "match") of
-                                        true -> case (Args =:= nil orelse Args =:= []) of
-                                            true -> "None";
-                                            false ->
-                                                IsAdt = xar_match_adt_in_p(al_cdr(Args), Env, Stbl),
-                                                {values, Mv, Env2_1} = xar_env_alloc('__xar_m', Env, "py", true),
-                                                Mstr = xar_render_expr(al_car(Args), Env, Stbl, "py"),
-                                                BodyS_1 = xar_py_match_expr_loop(Mv, al_cdr(Args), Env2_1, Stbl, IsAdt),
-                                                ("(lambda " ++ Mv ++ ": " ++ BodyS_1 ++ ")(" ++ Mstr ++ ")")
-                                        end;
-                                        false -> xar_py_recv_match_expr(Args, Env, Stbl)
+        true -> BadArity = case (not al_truthy(xar_monadic_form_p(Expr))) of
+            true ->
+                case al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) of
+                    true -> (not ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))));
+                    false -> (not (is_list(Args) andalso Args =/= []))
+                end;
+            false -> nil
+        end,
+        case al_truthy(BadArity) of
+            true -> xar_lit_nil(Lang);
+            false -> case al_truthy(xar_str_eq2(Lang, "js", "ts")) of
+                true -> Bstr = xar_render_stmts([Expr], "ret", 1, Env, Stbl, Lang, nil),
+                ("(() => {\n" ++ Bstr ++ "})()");
+                false -> case (Lang =:= "rust") of
+                    true -> Bstr_1 = xar_render_stmts([Expr], "ret", 1, Env, Stbl, Lang, nil),
+                    ("{\n" ++ Bstr_1 ++ "}");
+                    false -> case al_truthy(xar_monadic_form_p(Expr)) of
+                        true -> xar_py_monadic_expr(Expr, Env, Stbl);
+                        false -> case al_truthy(xar_str_eq2(Hn, "let", "par-let")) of
+                            true -> xar_py_let_expr(al_car(Args), al_cdr(Args), Env, Stbl);
+                            false -> case (Hn =:= "let*") of
+                                true -> xar_py_letstar_expr(al_car(Args), al_cdr(Args), Env, Stbl);
+                                false -> case al_truthy(xar_str_eq2(Hn, "mv-let", "bind")) of
+                                    true -> xar_py_mvlet_expr(al_car(Args), al_car(al_cdr(Args)), al_cdr(al_cdr(Args)), Env, Stbl);
+                                    false -> case (Hn =:= "case") of
+                                        true -> {values, Kv, Env2} = xar_env_alloc('__xar_k', Env, "py", true),
+                                        Kstr = xar_render_expr(al_car(Args), Env, Stbl, "py"),
+                                        BodyS = xar_py_case_expr_loop(Kv, al_cdr(Args), Env2, Stbl),
+                                        ("(lambda " ++ Kv ++ ": " ++ BodyS ++ ")(" ++ Kstr ++ ")");
+                                        false -> case (Hn =:= "match") of
+                                            true -> IsAdt = xar_match_adt_in_p(al_cdr(Args), Env, Stbl),
+                                            {values, Mv, Env2_1} = xar_env_alloc('__xar_m', Env, "py", true),
+                                            Mstr = xar_render_expr(al_car(Args), Env, Stbl, "py"),
+                                            BodyS_1 = xar_py_match_expr_loop(Mv, al_cdr(Args), Env2_1, Stbl, IsAdt),
+                                            ("(lambda " ++ Mv ++ ": " ++ BodyS_1 ++ ")(" ++ Mstr ++ ")");
+                                            false -> xar_py_recv_match_expr(Args, Env, Stbl)
+                                        end
                                     end
                                 end
                             end

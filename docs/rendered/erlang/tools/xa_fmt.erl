@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 17 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 18 fns, 0 structs | 9 effectful]
 % effects: sys-exec=9
 -module(alien_mod).
--export([xaf_write_stdout/1, xaf_not_regular_p/1, xaf_sh_portable_fns/0, xaf_atomic_script/0, xaf_write_atomic/2, xaf_process_files/5, xaf_parse_cli_files/2, xaf_disc_value_missing_p/1, xaf_parse_cli/7, xaf_usage_line/0, xaf_print_help/0, xaf_cli_error/1, xaf_cli_config/1, xaf_cli_mode_error/6, xaf_st_self_test_conflict_p/1, xaf_st_cli_discovery_modes/0, xa_cli_main/0]).
+-export([xaf_write_stdout/1, xaf_not_regular_p/1, xaf_sh_portable_fns/0, xaf_atomic_script/0, xaf_write_atomic/2, xaf_read_source_safe/1, xaf_process_files/5, xaf_parse_cli_files/2, xaf_disc_value_missing_p/1, xaf_parse_cli/7, xaf_usage_line/0, xaf_print_help/0, xaf_cli_error/1, xaf_cli_config/1, xaf_cli_mode_error/6, xaf_st_self_test_conflict_p/1, xaf_st_cli_discovery_modes/0, xa_cli_main/0]).
 
 %% Write formatted source bytes directly to stdout (fd 1) without appending an extraneous trailing newline.
 % !caps: !io
@@ -45,8 +45,33 @@ xaf_write_atomic(Path, Out) ->
         false -> error(("alien-fmt write error for " ++ Path ++ ": " ++ xaf_trim_right(al_nth(2, Ex))))
     end.
 
+%% Safely read a non-directory file under `xa-try`, returning `(values t text)` or `(values nil err-msg)`.
+% !caps: (!fs-ro !try)
+% -spec xaf_read_source_safe(string()) -> any().
+xaf_read_source_safe(Path) ->
+    StR = al_try(fun() -> sys_stat(Path) end),
+    St = case ((is_tuple(StR) andalso element(1, StR) =:= al_vec) andalso (al_at(StR, 0) =:= ok)) of
+        true -> al_at(StR, 1);
+        false -> nil
+    end,
+    case (St =:= nil orelse St =:= []) of
+        true -> {values, nil, ("cannot read " ++ Path ++ ": file not found")};
+        false -> case al_truthy(al_nth(3, St)) of
+            true -> {values, nil, ("cannot read " ++ Path ++ ": is a directory")};
+            false -> Rd = al_try(fun() -> read_file(Path) end),
+            case ((is_tuple(Rd) andalso element(1, Rd) =:= al_vec) andalso (al_at(Rd, 0) =:= ok)) of
+                true -> {values, true, al_at(Rd, 1)};
+                false ->
+                    {values, nil, ("cannot read " ++ Path ++ ": " ++ al_str(case (is_tuple(Rd) andalso element(1, Rd) =:= al_vec) of
+    true -> al_at(Rd, 1);
+    false -> Rd
+end))}
+            end
+        end
+    end.
+
 %% Format, check, or atomically rewrite each CLI input file while enforcing comment preservation.
-% !caps: (!io !fs !exec)
+% !caps: (!io !fs !exec !try)
 % -spec xaf_process_files(xaf_strlist(), any(), any(), list(), integer()) -> integer().
 xaf_process_files(Files, InPlace, CheckOnly, Flags, ChangedCnt) ->
     case (Files =:= nil orelse Files =:= []) of
@@ -60,36 +85,42 @@ xaf_process_files(Files, InPlace, CheckOnly, Flags, ChangedCnt) ->
             case (al_truthy(InPlace) andalso al_truthy(xaf_not_regular_p(Path))) of
                 true -> error(("alien-fmt: refusing to format symlink or non-regular file in place: " ++ Path));
                 false ->
-                    Src = read_file(Path),
-                    {values, Ok, Chg, Out} = xaf_format_source(Src, Flags),
-                    case (Ok =:= nil orelse Ok =:= []) of
-                        true -> error(("alien-fmt parse error in " ++ Path ++ ": " ++ Chg));
-                        false -> case ((not (Src =:= Out)) andalso (not al_truthy(xaf_check_comments_preserved(Src, Out)))) of
-                            true -> error(("alien-fmt internal error: comment drift in " ++ Path));
-                            false -> case al_truthy(CheckOnly) of
-                                true -> case al_truthy(Chg) of
-                                    true ->
-                                        print(("[DIFF] " ++ Path)),
-                                        xaf_process_files(al_cdr(Files), InPlace, CheckOnly, Flags, al_wrap((ChangedCnt + 1)));
-                                    false -> xaf_process_files(al_cdr(Files), InPlace, CheckOnly, Flags, ChangedCnt)
-                                end;
-                                false -> case al_truthy(InPlace) of
-                                    true -> case al_truthy(Chg) of
-                                        true ->
-                                            xaf_write_atomic(Path, Out),
-                                            print(("[FMT] " ++ Path ++ " (" ++ al_str(al_len(Src)) ++ " -> " ++ al_str(al_len(Out)) ++ " B)")),
-                                            xaf_process_files(al_cdr(Files), InPlace, CheckOnly, Flags, al_wrap((ChangedCnt + 1)));
-                                        false -> xaf_process_files(al_cdr(Files), InPlace, CheckOnly, Flags, ChangedCnt)
-                                    end;
-                                    false -> HasMore = (not al_null(al_cdr(Files))),
-                                    case (al_truthy(HasMore) andalso (al_len(Out) > 0) andalso (not (al_at(Out, -1) =:= 10))) of
-                                        true -> xaf_write_stdout((Out ++ "\n"));
-                                        false -> xaf_write_stdout(Out)
-                                    end,
-                                    xaf_process_files(al_cdr(Files), InPlace, CheckOnly, Flags, ChangedCnt)
+                    {values, Rok, Src} = xaf_read_source_safe(Path),
+                    case (Rok =:= nil orelse Rok =:= []) of
+                        true ->
+                            print_err(("alien-fmt: " ++ Src)),
+                            1;
+                        false ->
+                            {values, Ok, Chg, Out} = xaf_format_source(Src, Flags),
+                            case (Ok =:= nil orelse Ok =:= []) of
+                                true -> error(("alien-fmt parse error in " ++ Path ++ ": " ++ Chg));
+                                false -> case ((not (Src =:= Out)) andalso (not al_truthy(xaf_check_comments_preserved(Src, Out)))) of
+                                    true -> error(("alien-fmt internal error: comment drift in " ++ Path));
+                                    false -> case al_truthy(CheckOnly) of
+                                        true -> case al_truthy(Chg) of
+                                            true ->
+                                                print(("[DIFF] " ++ Path)),
+                                                xaf_process_files(al_cdr(Files), InPlace, CheckOnly, Flags, al_wrap((ChangedCnt + 1)));
+                                            false -> xaf_process_files(al_cdr(Files), InPlace, CheckOnly, Flags, ChangedCnt)
+                                        end;
+                                        false -> case al_truthy(InPlace) of
+                                            true -> case al_truthy(Chg) of
+                                                true ->
+                                                    xaf_write_atomic(Path, Out),
+                                                    print(("[FMT] " ++ Path ++ " (" ++ al_str(al_len(Src)) ++ " -> " ++ al_str(al_len(Out)) ++ " B)")),
+                                                    xaf_process_files(al_cdr(Files), InPlace, CheckOnly, Flags, al_wrap((ChangedCnt + 1)));
+                                                false -> xaf_process_files(al_cdr(Files), InPlace, CheckOnly, Flags, ChangedCnt)
+                                            end;
+                                            false -> HasMore = (not al_null(al_cdr(Files))),
+                                            case (al_truthy(HasMore) andalso (al_len(Out) > 0) andalso (not (al_at(Out, -1) =:= 10))) of
+                                                true -> xaf_write_stdout((Out ++ "\n"));
+                                                false -> xaf_write_stdout(Out)
+                                            end,
+                                            xaf_process_files(al_cdr(Files), InPlace, CheckOnly, Flags, ChangedCnt)
+                                        end
+                                    end
                                 end
                             end
-                        end
                     end
             end
     end.
@@ -515,6 +546,11 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 
 al_null(nil) -> true;
 al_null([]) -> true;

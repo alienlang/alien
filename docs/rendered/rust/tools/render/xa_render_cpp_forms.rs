@@ -1349,7 +1349,7 @@ pub fn xar_cpp_render_recv_match_stmt(clauses: Val, mode: Val, lvl: Val, env: Va
 
 /// Render a sequence of Alien body forms into C++20 statements in `ret`, `ret-typed`, or `void` mode.
 pub fn xar_cpp_render_stmts(stmts: Val, mode: Val, lvl: Val, env: Val, stbl: Val, multi_ret: Val, acc: Val) -> Val {
-    if stmts.is_none() {
+    if (!pairp(stmts)) {
         bytes_concat(reverse(cons(xar_cpp_emit_nil_fallback(mode, lvl, env, stbl, multi_ret), acc)))
     } else {
         let cur = head(stmts);
@@ -2131,7 +2131,7 @@ pub fn xar_cpp_render_defun_env(form: Val, kind_tag: Val, env0: Val, stbl: Val) 
 
 /// Prepare deduplicated C++20 struct field names, constructor param names, and field types (boxing recursive/incomplete types in `AlBox<T>`).
 pub fn xar_cpp_prep_struct_fields(fields: Val, env: Val, stbl: Val, kw: Val, tpset: Val, box_set: Val, acc_fn: Val, acc_pn: Val, acc_t: Val, seen_f: Val) -> Val {
-    if fields.is_none() {
+    if (!pairp(fields)) {
         (reverse(acc_fn), reverse(acc_pn), reverse(acc_t))
     } else {
         let (fsym, has_ty, ty) = xar_split_typed_item(head(fields));

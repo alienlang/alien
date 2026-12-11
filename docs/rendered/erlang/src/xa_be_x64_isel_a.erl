@@ -2153,57 +2153,99 @@ xa_be_x64_emit_idx_addr_clean(Areg, OpBase, OpIdx, OpSc, OpDisp, LocMap, Vmap, F
             false -> 0
         end
     end,
-    Forb0 = case (Bg >= 0) of
-        true -> [Areg, Bg];
-        false -> [Areg]
-    end,
-    Forb1 = case (Sg >= 0) of
-        true -> al_cons(Sg, Forb0);
-        false -> Forb0
-    end,
-    Forb = case (Dg >= 0) of
-        true -> al_cons(Dg, Forb1);
-        false -> Forb1
-    end,
-    T0 = xa_be_x64_pick_gpr_temp(Forb),
-    Tmp1 = xa_be_x64_fr_tmp1(Fr),
-    St0 = xa_be_x64_emit([3, 5, Tmp1, T0], St),
-    St1 = xa_be_x64_load_op_gpr(OpIdx, T0, LocMap, Vmap, Fr, nil, DataMap, St0),
-    St2 = case (ScVal =:= 1) of
-        true -> St1;
+    Lsc = case (ScVal =:= 1) of
+        true -> 0;
         false -> case (ScVal =:= 2) of
-            true -> xa_be_x64_emit([34, T0, 1], St1);
+            true -> 1;
             false -> case (ScVal =:= 4) of
-                true -> xa_be_x64_emit([34, T0, 2], St1);
+                true -> 2;
                 false -> case (ScVal =:= 8) of
-                    true -> xa_be_x64_emit([34, T0, 3], St1);
-                    false -> case ((ScVal >= 0) andalso al_truthy(xa_be_x64_i32_fits(ScVal))) of
-                        true -> xa_be_x64_emit([77, T0, T0, ScVal], St1);
-                        false -> _Th1 = St1,
-                        _Th2 = xa_be_x64_load_op_gpr(OpSc, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1),
-                        xa_be_x64_emit([37, T0, 11], _Th2)
-                    end
+                    true -> 3;
+                    false -> -1
                 end
             end
         end
     end,
-    St3 = case ((not (OpDisp =:= nil orelse OpDisp =:= [])) andalso (not al_truthy(DispImmOk))) of
+    UseR11T0 = case (not (Areg =:= 11)) of
         true ->
-            _Th1_1 = St2,
-            _Th2_1 = xa_be_x64_load_op_gpr(OpDisp, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1_1),
-            xa_be_x64_emit([23, T0, 11], _Th2_1);
-        false -> St2
+            case (not (Bg =:= 11)) of
+                true ->
+                    case (ScVal >= 0) of
+                        true ->
+                            case al_truthy(xa_be_x64_i32_fits(ScVal)) of true -> DispImmOk; false -> nil end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
     end,
-    St4 = begin
-        _Th1_2 = St3,
-        _Th2_2 = xa_be_x64_load_op_gpr(OpBase, Areg, LocMap, Vmap, Fr, nil, DataMap, _Th1_2),
-        xa_be_x64_emit([23, Areg, T0], _Th2_2)
-    end,
-    St5 = case (al_truthy(DispImmOk) andalso (not (DispVal =:= 0))) of
-        true -> xa_be_x64_emit([11, Areg, DispVal], St4);
-        false -> St4
-    end,
-    xa_be_x64_emit([2, T0, 5, Tmp1], St5).
+    case ((Bg >= 0) andalso (not (Bg =:= 11)) andalso (Lsc >= 0) andalso al_truthy(DispImmOk)) of
+        true ->
+            _Th1 = St,
+            _Th2 = xa_be_x64_load_op_gpr(OpIdx, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1),
+            xa_be_x64_emit([148, Areg, Bg, 11, Lsc, DispVal], _Th2);
+        false ->
+            Forb0 = case (Bg >= 0) of
+                true -> [Areg, Bg];
+                false -> [Areg]
+            end,
+            Forb1 = case (Sg >= 0) of
+                true -> al_cons(Sg, Forb0);
+                false -> Forb0
+            end,
+            Forb = case (Dg >= 0) of
+                true -> al_cons(Dg, Forb1);
+                false -> Forb1
+            end,
+            T0 = case al_truthy(UseR11T0) of
+                true -> 11;
+                false -> xa_be_x64_pick_gpr_temp(Forb)
+            end,
+            Tmp1 = xa_be_x64_fr_tmp1(Fr),
+            St0 = case al_truthy(UseR11T0) of
+                true -> St;
+                false -> xa_be_x64_emit([3, 5, Tmp1, T0], St)
+            end,
+            St1 = xa_be_x64_load_op_gpr(OpIdx, T0, LocMap, Vmap, Fr, nil, DataMap, St0),
+            St2 = case (ScVal =:= 1) of
+                true -> St1;
+                false -> case (ScVal =:= 2) of
+                    true -> xa_be_x64_emit([34, T0, 1], St1);
+                    false -> case (ScVal =:= 4) of
+                        true -> xa_be_x64_emit([34, T0, 2], St1);
+                        false -> case (ScVal =:= 8) of
+                            true -> xa_be_x64_emit([34, T0, 3], St1);
+                            false -> case ((ScVal >= 0) andalso al_truthy(xa_be_x64_i32_fits(ScVal))) of
+                                true -> xa_be_x64_emit([77, T0, T0, ScVal], St1);
+                                false -> _Th1_1 = St1,
+                                _Th2_1 = xa_be_x64_load_op_gpr(OpSc, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1_1),
+                                xa_be_x64_emit([37, T0, 11], _Th2_1)
+                            end
+                        end
+                    end
+                end
+            end,
+            St3 = case ((not (OpDisp =:= nil orelse OpDisp =:= [])) andalso (not al_truthy(DispImmOk))) of
+                true ->
+                    _Th1_2 = St2,
+                    _Th2_2 = xa_be_x64_load_op_gpr(OpDisp, 11, LocMap, Vmap, Fr, nil, DataMap, _Th1_2),
+                    xa_be_x64_emit([23, T0, 11], _Th2_2);
+                false -> St2
+            end,
+            St4 = begin
+                _Th1_3 = St3,
+                _Th2_3 = xa_be_x64_load_op_gpr(OpBase, Areg, LocMap, Vmap, Fr, nil, DataMap, _Th1_3),
+                xa_be_x64_emit([23, Areg, T0], _Th2_3)
+            end,
+            St5 = case (al_truthy(DispImmOk) andalso (not (DispVal =:= 0))) of
+                true -> xa_be_x64_emit([11, Areg, DispVal], St4);
+                false -> St4
+            end,
+            case al_truthy(UseR11T0) of
+                true -> St5;
+                false -> xa_be_x64_emit([2, T0, 5, Tmp1], St5)
+            end
+    end.
 
 %% Extract an optional disp32 displacement for x86-64 SIB addressing, or nil if dynamic/out-of-range.
 xa_be_x64_sib_disp_val(OpDisp) ->

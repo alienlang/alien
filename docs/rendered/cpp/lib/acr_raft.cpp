@@ -1362,41 +1362,45 @@ struct RaftRouterSt;
 }
 
 /// Single-pass contiguity check + conflict-only merge + entry count; returns (cons merged last-new)
-/// or nil if entries are non-contiguous, open a gap, or conflict with a committed/snapshot index.
+/// or nil if entries are non-contiguous, carry invalid terms, open a gap, or conflict with committed/snapshot state.
 // local
-[[nodiscard]] std::optional<std::pair<RaftNodeState, int64_t>> merge_contiguous(RaftNodeState st, std::vector<RaftLogEntry> entries, int64_t expected_index) {
+[[nodiscard]] std::optional<std::pair<RaftNodeState, int64_t>> merge_contiguous(RaftNodeState st, std::vector<RaftLogEntry> entries, int64_t expected_index, int64_t rpc_term) {
   if (al_list_empty(entries)) {
     return al_cons(st, al_fx_sub(expected_index, int64_t{1}));
   } else {
     const auto e = al_head(entries);
     const auto i = e.index;
-    if (!(i == expected_index)) {
+    const auto et = e.term;
+    if ((!(i == expected_index)) || (et < int64_t{0})) {
       return std::nullopt;
     } else {
       const auto snap = st.snapshot_index;
       const auto last = st.last_index;
       const auto next_exp = al_fx_add(expected_index, int64_t{1});
       if (i < snap) {
-        return merge_contiguous(st, al_tail(entries), next_exp);
+        return merge_contiguous(st, al_tail(entries), next_exp, rpc_term);
+      } else if (et > rpc_term) {
+        return std::nullopt;
       } else if (i == snap) {
-        if (e.term == st.snapshot_term) {
-          return merge_contiguous(st, al_tail(entries), next_exp);
+        if (et == st.snapshot_term) {
+          return merge_contiguous(st, al_tail(entries), next_exp, rpc_term);
         } else {
           return std::nullopt;
         }
       } else if (i > al_fx_add(last, int64_t{1})) {
         return std::nullopt;
       } else if (i == al_fx_add(last, int64_t{1})) {
-        return merge_contiguous(st_append(st, e), al_tail(entries), next_exp);
-      } else if (raft_term_at(st, i) == e.term) {
-        return merge_contiguous(st, al_tail(entries), next_exp);
+        return merge_contiguous(st_append(st, e), al_tail(entries), next_exp, rpc_term);
+      } else if (raft_term_at(st, i) == et) {
+        return merge_contiguous(st, al_tail(entries), next_exp, rpc_term);
       } else if (i <= st.commit_index) {
         return std::nullopt;
       } else {
         return merge_contiguous(
           st_append(st_truncate_after(st, al_fx_sub(i, int64_t{1})), e),
           al_tail(entries),
-          next_exp
+          next_exp,
+          rpc_term
         );
       }
     }
@@ -1410,12 +1414,12 @@ struct RaftRouterSt;
     return std::pair<RaftNodeState, bool>{st, nullptr};
   } else {
     const auto st1 = become_follower(step_down_if_higher(st, term));
-    if (prev_index < int64_t{0}) {
+    if ((prev_index < int64_t{0}) || (prev_term < int64_t{0}) || (prev_index > st1.last_index)) {
       return std::pair<RaftNodeState, bool>{st1, nullptr};
     } else if ((prev_index >= st1.snapshot_index) && (!(raft_term_at(st1, prev_index) == prev_term))) {
       return std::pair<RaftNodeState, bool>{st1, nullptr};
     } else {
-      const auto res = merge_contiguous(st1, entries, al_fx_add(prev_index, int64_t{1}));
+      const auto res = merge_contiguous(st1, entries, al_fx_add(prev_index, int64_t{1}), term);
       if (al_is_null(res)) {
         return std::pair<RaftNodeState, bool>{st1, nullptr};
       } else {
@@ -2371,19 +2375,20 @@ struct RaftRouterSt;
     return mpr;
   } else {
     const auto rt2 = al_head(mpr);
+    const auto fail_rt = al_if(al_truthy(meta_chg), [&]() { return raftnodert_with_st(rt, become_follower(step_down_if_higher(old, st1.term))); }, [&]() { return rt; });
     const auto old_last = old.last_index;
     const auto new_last = st1.last_index;
     const auto conflict = al_if((prev_index < old_last), [&]() { return first_conflict(old, entries); }, [&]() { return int64_t{0}; });
     const auto tpr = al_if((conflict > int64_t{0}), [&]() { return persist_truncate(rt2, al_fx_sub(conflict, int64_t{1})); }, [&]() { return al_cons(rt2, true); });
     if (!al_truthy(al_tail(tpr))) {
-      return std::pair<RaftNodeRt, bool>{raftnodert_with_store_seq(rt, al_head(tpr).store_seq), nullptr};
+      return std::pair<RaftNodeRt, bool>{raftnodert_with_store_seq(fail_rt, al_head(tpr).store_seq), nullptr};
     } else {
       const auto rt3 = al_head(tpr);
       const auto append_from = al_if((conflict > int64_t{0}), [&]() { return conflict; }, [&]() { return al_fx_add(old_last, int64_t{1}); });
       const auto to_write = al_if((append_from <= new_last), [&]() { return log_range(st1.log, append_from, new_last, {}); }, [&]() { return nullptr; });
       const auto apr = persist_append(rt3, to_write);
       if (!al_truthy(al_tail(apr))) {
-        return std::pair<RaftNodeRt, bool>{raftnodert_with_store_seq(rt, al_head(apr).store_seq), nullptr};
+        return std::pair<RaftNodeRt, bool>{raftnodert_with_store_seq(fail_rt, al_head(apr).store_seq), nullptr};
       } else {
         return apr;
       }

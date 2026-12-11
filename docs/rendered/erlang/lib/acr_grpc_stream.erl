@@ -1552,23 +1552,11 @@ gc_on_finish(St, Sid, ReplyTo, Tok) ->
             end
     end.
 
-%% Parse HTTP response status and regular headers from decoded HPACK pairs.
+%% True when stream id sid is invalid or still idle on this client connection (even or >= next-sid).
 % local
-% -spec gc_parse_resp_hdrs(list({string(), string()}), integer(), #{string() => string()}) -> {integer(), #{string() => string()}}.
-gc_parse_resp_hdrs(Pairs, Status, Hdrs) ->
-    case (Pairs =:= nil orelse Pairs =:= []) of
-        true -> al_cons(Status, Hdrs);
-        false ->
-            K = al_car(al_car(Pairs)),
-            V = al_cdr(al_car(Pairs)),
-            case (K =:= ":status") of
-                true -> gc_parse_resp_hdrs(al_cdr(Pairs), acr_grpc_codec:parse_digits(V, 0, al_len(V), 0), Hdrs);
-                false -> case ((al_len(K) > 0) andalso (al_at(K, 0) =:= 58)) of
-                    true -> gc_parse_resp_hdrs(al_cdr(Pairs), Status, Hdrs);
-                    false -> gc_parse_resp_hdrs(al_cdr(Pairs), Status, al_put(Hdrs, K, V))
-                end
-            end
-    end.
+% -spec gc_idle_or_bad_sid_p(gcconn(), integer()) -> boolean().
+gc_idle_or_bad_sid_p(St, Sid) ->
+    ((Sid =< 0) orelse ((Sid band 1) =:= 0) orelse (Sid >= gcconn_next_sid(St))).
 
 %% Interpret terminal gRPC status from response headers or trailers.
 % local
@@ -1628,38 +1616,48 @@ gc_finish_headers(St, Sid, Block, Es) ->
             false ->
                 S = maps:get(Sid, Ss, nil),
                 case (not al_truthy(gcstream_headers_done(S))) of
-                    true -> Pr = gc_parse_resp_hdrs(pairs, 0, #{}),
-                    Hst = al_car(Pr),
-                    Hdrs = acr_grpc_codec:md_decode(al_cdr(Pr)),
-                    case ((Hst >= 100) andalso (Hst < 200)) of
-                        true -> case (al_truthy(Es) orelse (Hst =:= 101)) of
-                            true -> gc_complete_stream(
-                                gc_push(St1, acr_h2:acr_h2_frame_rst_stream(Sid, 1)),
-                                Sid,
-                                13,
-                                "invalid informational response",
-                                #{}
-                            );
-                            false -> case (gcstream_interim(S) >= 8) of
+                    true -> Ph = acr_h2_conn:parse_header_block(pairs, 1),
+                    Perr = acr_h2_conn:h2parsedheaders_err(Ph),
+                    Hst = acr_h2_conn:h2parsedheaders_status(Ph),
+                    Hdrs = acr_grpc_codec:md_decode(acr_h2_conn:h2parsedheaders_headers(Ph)),
+                    case (not (Perr =:= "")) of
+                        true -> gc_complete_stream(
+                            gc_push(St1, acr_h2:acr_h2_frame_rst_stream(Sid, 1)),
+                            Sid,
+                            13,
+                            ("malformed response headers: " ++ Perr),
+                            #{}
+                        );
+                        false -> case ((Hst >= 100) andalso (Hst < 200)) of
+                            true -> case (al_truthy(Es) orelse (Hst =:= 101)) of
                                 true -> gc_complete_stream(
-                                    gc_push(St1, acr_h2:acr_h2_frame_rst_stream(Sid, 11)),
+                                    gc_push(St1, acr_h2:acr_h2_frame_rst_stream(Sid, 1)),
                                     Sid,
                                     13,
-                                    "too many interim responses",
+                                    "invalid informational response",
                                     #{}
                                 );
-                                false -> gc_put(St1, Sid, gcstream_with_interim(S, al_wrap((gcstream_interim(S) + 1))))
+                                false -> case (gcstream_interim(S) >= 8) of
+                                    true -> gc_complete_stream(
+                                        gc_push(St1, acr_h2:acr_h2_frame_rst_stream(Sid, 11)),
+                                        Sid,
+                                        13,
+                                        "too many interim responses",
+                                        #{}
+                                    );
+                                    false -> gc_put(St1, Sid, gcstream_with_interim(S, al_wrap((gcstream_interim(S) + 1))))
+                                end
+                            end;
+                            false -> case al_truthy(Es) of
+                                true -> StMsg = gc_resolve_status(Hst, Hdrs, #{}, true),
+                                S1 = gcstream_with_headers(gcstream_with_http_status(gcstream_with_headers_done(S, true), Hst), Hdrs),
+                                gc_complete_stream(gc_put(St1, Sid, S1), Sid, al_car(StMsg), al_cdr(StMsg), #{});
+                                false -> gc_put(
+                                    St1,
+                                    Sid,
+                                    gcstream_with_headers(gcstream_with_http_status(gcstream_with_headers_done(S, true), Hst), Hdrs)
+                                )
                             end
-                        end;
-                        false -> case al_truthy(Es) of
-                            true -> StMsg = gc_resolve_status(Hst, Hdrs, #{}, true),
-                            S1 = gcstream_with_headers(gcstream_with_http_status(gcstream_with_headers_done(S, true), Hst), Hdrs),
-                            gc_complete_stream(gc_put(St1, Sid, S1), Sid, al_car(StMsg), al_cdr(StMsg), #{});
-                            false -> gc_put(
-                                St1,
-                                Sid,
-                                gcstream_with_headers(gcstream_with_http_status(gcstream_with_headers_done(S, true), Hst), Hdrs)
-                            )
                         end
                     end;
                     false -> case (not al_truthy(Es)) of
@@ -1670,17 +1668,29 @@ gc_finish_headers(St, Sid, Block, Es) ->
                             "trailers without END_STREAM",
                             #{}
                         );
-                        false -> Pr_1 = gc_parse_resp_hdrs(pairs, 0, #{}),
-                        Trl = acr_grpc_codec:md_decode(al_cdr(Pr_1)),
-                        Fr = case al_truthy(grpc_input_pending_p(gcstream_in_buf(S))) of
-                            true -> al_cons(13, "truncated grpc response frame");
-                            false -> nil
-                        end,
-                        StMsg_1 = case (not (Fr =:= nil orelse Fr =:= [])) of
-                            true -> Fr;
-                            false -> gc_resolve_status(gcstream_http_status(S), gcstream_headers(S), Trl, nil)
-                        end,
-                        gc_complete_stream(St1, Sid, al_car(StMsg_1), al_cdr(StMsg_1), Trl)
+                        false -> Ph_1 = acr_h2_conn:parse_header_block(pairs, 2),
+                        Perr_1 = acr_h2_conn:h2parsedheaders_err(Ph_1),
+                        case (not (Perr_1 =:= "")) of
+                            true ->
+                                gc_complete_stream(
+                                    gc_push(St1, acr_h2:acr_h2_frame_rst_stream(Sid, 1)),
+                                    Sid,
+                                    13,
+                                    ("malformed trailers: " ++ Perr_1),
+                                    #{}
+                                );
+                            false ->
+                                Trl = acr_grpc_codec:md_decode(acr_h2_conn:h2parsedheaders_headers(Ph_1)),
+                                Fr = case al_truthy(grpc_input_pending_p(gcstream_in_buf(S))) of
+                                    true -> al_cons(13, "truncated grpc response frame");
+                                    false -> nil
+                                end,
+                                StMsg_1 = case (not (Fr =:= nil orelse Fr =:= [])) of
+                                    true -> Fr;
+                                    false -> gc_resolve_status(gcstream_http_status(S), gcstream_headers(S), Trl, nil)
+                                end,
+                                gc_complete_stream(St1, Sid, al_car(StMsg_1), al_cdr(StMsg_1), Trl)
+                        end
                     end
                 end
         end;
@@ -1712,10 +1722,11 @@ gc_on_data(St, Frame) ->
     N = al_len(Payload),
     Es = (not ((Flags band 1) =:= 0)),
     Cwin = al_wrap((gcconn_conn_recv_win(St) - N)),
-    case (Cwin < 0) of
-        true -> gc_fatal(St, 3, "connection receive window exceeded");
-        false ->
-            St0 = gc_credit_conn(gcconn_with_conn_recv_win(St, Cwin), N),
+    case al_truthy(gc_idle_or_bad_sid_p(St, Sid)) of
+        true -> gc_fatal(St, 1, "DATA on idle or invalid stream");
+        false -> case (Cwin < 0) of
+            true -> gc_fatal(St, 3, "connection receive window exceeded");
+            false -> St0 = gc_credit_conn(gcconn_with_conn_recv_win(St, Cwin), N),
             Ss = gcconn_streams(St0),
             case ((not maps:is_key(Sid, Ss)) orelse al_truthy(gcstream_done(maps:get(Sid, Ss, nil)))) of
                 true -> St0;
@@ -1785,6 +1796,7 @@ gc_on_data(St, Frame) ->
                         end
                     end
             end
+        end
     end.
 
 %% Adjust every active stream send window by delta, reporting whether any exceeds 2^31 - 1 (RFC 9113 Section 6.9.2).
@@ -1891,7 +1903,10 @@ gc_on_window_update(St, Sid, Inc) ->
                             );
                         false -> gc_drain(gc_put(St, Sid, gcstream_with_send_win(S, Nw_1)))
                     end;
-                    false -> St
+                    false -> case al_truthy(gc_idle_or_bad_sid_p(St, Sid)) of
+                        true -> gc_fatal(St, 1, "WINDOW_UPDATE on idle or invalid stream");
+                        false -> St
+                    end
                 end
             end
         end
@@ -1951,31 +1966,39 @@ gc_on_frame(St, Frame) ->
             false -> case (Ftype =:= 0) of
                 true -> gc_on_data(St, Frame);
                 false -> case (Ftype =:= 1) of
-                    true -> Es = (not ((Flags band 1) =:= 0)),
-                    Eh = (not ((Flags band 4) =:= 0)),
-                    Block = acr_grpc_codec:strip_headers(Flags, Payload),
-                    case al_truthy(Eh) of
-                        true -> gc_finish_headers(St, Sid, Block, Es);
-                        false -> gcconn_with_cont_es(gcconn_with_cont_chunks(gcconn_with_cont_sid(St, Sid), [Block]), Es)
+                    true -> case al_truthy(gc_idle_or_bad_sid_p(St, Sid)) of
+                        true -> gc_fatal(St, 1, "HEADERS on idle or invalid stream");
+                        false ->
+                            Es = (not ((Flags band 1) =:= 0)),
+                            Eh = (not ((Flags band 4) =:= 0)),
+                            Block = acr_grpc_codec:strip_headers(Flags, Payload),
+                            case al_truthy(Eh) of
+                                true -> gc_finish_headers(St, Sid, Block, Es);
+                                false -> gcconn_with_cont_es(gcconn_with_cont_chunks(gcconn_with_cont_sid(St, Sid), [Block]), Es)
+                            end
                     end;
                     false -> case (Ftype =:= 3) of
-                        true -> Ecode = acr_grpc_codec:rd_u32(Payload, 0),
-                        gc_complete_stream(
-                            St,
-                            Sid,
-                            case (Ecode =:= 8) of
-                                true -> 1;
-                                false -> case (Ecode =:= 7) of
-                                    true -> 14;
-                                    false -> case (Ecode =:= 11) of
-                                        true -> 8;
-                                        false -> 13
-                                    end
-                                end
-                            end,
-                            ("stream reset (HTTP/2 error " ++ al_str(Ecode) ++ ")"),
-                            #{}
-                        );
+                        true -> case al_truthy(gc_idle_or_bad_sid_p(St, Sid)) of
+                            true -> gc_fatal(St, 1, "RST_STREAM on idle or invalid stream");
+                            false ->
+                                Ecode = acr_grpc_codec:rd_u32(Payload, 0),
+                                gc_complete_stream(
+                                    St,
+                                    Sid,
+                                    case (Ecode =:= 8) of
+                                        true -> 1;
+                                        false -> case (Ecode =:= 7) of
+                                            true -> 14;
+                                            false -> case (Ecode =:= 11) of
+                                                true -> 8;
+                                                false -> 13
+                                            end
+                                        end
+                                    end,
+                                    ("stream reset (HTTP/2 error " ++ al_str(Ecode) ++ ")"),
+                                    #{}
+                                )
+                        end;
                         false -> case (Ftype =:= 4) of
                             true -> case (not ((Flags band 1) =:= 0)) of
                                 true -> St;

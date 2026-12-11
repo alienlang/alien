@@ -134,6 +134,7 @@ def xac_mc_hashed_opt_keys() -> XacStrlist:
         "a64-lse",
         "a64-dotprod",
         "gc-size",
+        "gc-max-heap",
         "fp-contract",
         "acr",
         "runtime-set",
@@ -912,6 +913,23 @@ def xac_do_compile_st(opts: XacOpts, self_dir: str, t0: int, cached_file_st: Any
         return xac_err_opts(opts, "cli", "--sandbox and --safe-jit require --jit-aln <path>", 1, t0)
     elif (not (xac_debug_info_err(opts) is None)):
         return xac_err_opts(opts, "cli", xac_debug_info_err(opts), 1, t0)
+    elif ((not (opts.get("gc-max-heap") is None)) and al_truthy(xac_wasm_target_p(opts))):
+        return xac_err_opts(
+            opts,
+            "cli",
+            "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)",
+            1,
+            t0
+        )
+    elif ((not (opts.get("gc-max-heap") is None)) and
+        (al_truthy(xac_obj_mode_p(opts)) or (not al_truthy(xac_elf_exe_target_p(opts))))):
+        return xac_err_opts(
+            opts,
+            "cli",
+            "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)",
+            1,
+            t0
+        )
     elif ((file_p is None) and (man_p is None)):
         return xac_err_opts(
             opts,

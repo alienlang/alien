@@ -519,14 +519,15 @@ func xaAcrRtDataIr() -> Any? {
             let __th_2 = xaAcrRtDataConfigIr(__th_1)
             let __th_3 = xaAcrRtDataSharedIr(__th_2)
             let __th_4 = xaAcrRtDataW12dIr(__th_3)
-            let __th_5 = xaRtDataBclo("acr_apply_list_clo", "rt_acr_apply_list_entry", 0, __th_4)
-            let __th_6 = xaRtDataBclo("rt_acr_clo_self", "rt_acr_self", 0, __th_5)
-            let __th_7 = xaRtDataBclo("rt_acr_clo_spawn", "rt_acr_spawn", 2, __th_6)
-            let __th_8 = xaRtDataBclo("rt_acr_clo_send", "rt_acr_send", 2, __th_7)
-            let __th_9 = xaRtDataBclo("rt_acr_clo_recv", "rt_acr_recv", 0, __th_8)
-            let __th_10 = xaRtDataBclo("rt_acr_clo_recv_timeout", "rt_acr_recv_timeout", 1, __th_9)
-            let __th_11 = xaRtDataBclo("rt_acr_clo_recv_mbox_raw", "rt_acr_recv_mbox_raw", 1, __th_10)
-            return xaRtDataBclo("rt_acr_clo_monitor", "rt_acr_monitor", 1, __th_11)
+            let __th_5 = xaAcrRtDataSleepIr(__th_4)
+            let __th_6 = xaRtDataBclo("acr_apply_list_clo", "rt_acr_apply_list_entry", 0, __th_5)
+            let __th_7 = xaRtDataBclo("rt_acr_clo_self", "rt_acr_self", 0, __th_6)
+            let __th_8 = xaRtDataBclo("rt_acr_clo_spawn", "rt_acr_spawn", 2, __th_7)
+            let __th_9 = xaRtDataBclo("rt_acr_clo_send", "rt_acr_send", 2, __th_8)
+            let __th_10 = xaRtDataBclo("rt_acr_clo_recv", "rt_acr_recv", 0, __th_9)
+            let __th_11 = xaRtDataBclo("rt_acr_clo_recv_timeout", "rt_acr_recv_timeout", 1, __th_10)
+            let __th_12 = xaRtDataBclo("rt_acr_clo_recv_mbox_raw", "rt_acr_recv_mbox_raw", 1, __th_11)
+            return xaRtDataBclo("rt_acr_clo_monitor", "rt_acr_monitor", 1, __th_12)
         }())
     )
 }
@@ -608,6 +609,7 @@ func xaAcrRtDataLabels() -> Any? {
         "acr_sim_tc_oom",
         "acr_idle_sleepers",
         "acr_idle_nappers",
+        "acr_sleep_bits",
         "acr_idle_spinner",
         "acr_rmon_lock",
         "acr_rmon_head",
@@ -1514,7 +1516,7 @@ func xaAcrRtOldPoolMaint() -> Any? {
             [
                 "let",
                 [["nw", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0]]],
-                ["ret", ["if", ["<", "nw", 4], 33554432, ["if", [">", "nw", 8], 67108864, ["shl", "nw", 23]]]]
+                ["ret", ["if", ["<", "nw", 4], 33554432, ["if", [">", "nw", 64], 536870912, ["shl", "nw", 23]]]]
             ]
         ],
         [
@@ -3204,8 +3206,12 @@ private func xaAcrRtAbiSpawnHelpers() -> Any? {
                                 "if",
                                 ["and", [">", "cur0", 256], [">=", "max_l", 1024]],
                                 [
-                                    "let",
-                                    [["guard", "i64", ["*", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0], 96]]],
+                                    "let*",
+                                    [
+                                        ["nw_l", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0]],
+                                        ["guard", "i64", ["*", "nw_l", 96]],
+                                        ["efl", "i64", ["if", [">", "nw_l", 32], ["shl", "nw_l", 1], 64]]
+                                    ],
                                     [
                                         "while",
                                         [
@@ -3229,11 +3235,11 @@ private func xaAcrRtAbiSpawnHelpers() -> Any? {
                                                         "if",
                                                         [
                                                             "and",
-                                                            [">", "tc_c", 64],
+                                                            [">", "tc_c", "efl"],
                                                             [">", ["+", "cur0", 32], ["+", "tc_c", 128]],
-                                                            [">", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0], 64]
+                                                            [">", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0], "efl"]
                                                         ],
-                                                        ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0, 64]
+                                                        ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0, "efl"]
                                                     ],
                                                     ["ret", "cur0"]
                                                 ],
@@ -3247,8 +3253,12 @@ private func xaAcrRtAbiSpawnHelpers() -> Any? {
                     ]
                 ],
                 [
-                    "let",
-                    [["tc_c", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_cache"]], 0]]],
+                    "let*",
+                    [
+                        ["tc_c", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_cache"]], 0]],
+                        ["nw_s", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0]],
+                        ["efl", "i64", ["if", [">", "nw_s", 32], ["shl", "nw_s", 1], 64]]
+                    ],
                     [
                         "while",
                         ["==", 1, 1],
@@ -3272,10 +3282,10 @@ private func xaAcrRtAbiSpawnHelpers() -> Any? {
                                                 [
                                                     "and",
                                                     [">", "cur", ["+", "tc_c", 128]],
-                                                    [">", "tc_c", 64],
-                                                    [">", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0], 64]
+                                                    [">", "tc_c", "efl"],
+                                                    [">", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0], "efl"]
                                                 ],
-                                                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0, 64]
+                                                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0, "efl"]
                                             ],
                                             ["ret", "cur"]
                                         ],
@@ -5722,10 +5732,11 @@ func xaAcrRtExpectedSigs() -> Any? {
                 ["rt_acr_pop_ready", ["i64"], ["i64"]],
                 ["rt_acr_wake_sleeping_peer", ["i64"], nil],
                 ["rt_acr_wake_sleeping_peer_io", ["i64"], nil],
+                ["rt_acr_sleep_bit", ["i64", "i64"], nil],
                 ["rt_acr_signal_sleeping_peer", ["i64"], nil],
                 ["rt_acr_peer_runnext_locked", ["i64"], ["i64"]],
                 ["rt_acr_rn_tag", ["i64"], ["i64"]],
-                ["rt_acr_try_steal", ["i64"], ["i64"]],
+                ["rt_acr_try_steal", ["i64", "i64"], ["i64"]],
                 ["rt_acr_no_thp_main", nil, nil],
                 ["rt_acr_ensure_main", nil, ["i64"]],
                 ["rt_acr_current_actor", nil, ["i64"]],
