@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 277 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 290 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -4948,6 +4962,315 @@ func xaAirRaRpoSortHot(ss any, al any, acc any) any {
 			al,
 			xaAirRaRpoInsDepth(s, xaAirRaRpoEdgeDepth(s, al), al, acc, nil),
 		)
+	}
+}
+
+// Builds full per-register occupancy lists `(end . (ranges . iv))` from all register-assigned intervals in `ivs`.
+// local
+func xaAirRaLxRefillOcc(ivs any, locMap any, idxM any, occ any) any {
+	if (ivs == nil) {
+		return occ
+	} else {
+		iv := alHead(ivs)
+		s := alVecRef(iv, 2)
+		loc := func() any { if (s < 0) { return nil }; return alGet(locMap, alVecRef(iv, 0)) }()
+		i := func() any { if stringp(loc) { return alGet(idxM, loc) }; return nil }()
+		return xaAirRaLxRefillOcc(
+			alTail(ivs),
+			locMap,
+			idxM,
+			func() any {
+				if (i == nil) {
+					return occ
+				} else {
+					return vecSet(
+						occ,
+						i,
+						alCons(alCons(alVecRef(iv, 3), alCons(xaAirRaIvRanges(iv), iv)), alVecRef(occ, i)),
+					)
+				}
+			}(),
+		)
+	}
+}
+
+// Tags each spilled interval with negated spill weight so `xa-air-ra-sort-car` orders heaviest spills first.
+// local
+func xaAirRaLxRefillTag(spills any, wm any, acc any) any {
+	if (spills == nil) {
+		return xaAirRaSortCar(acc)
+	} else {
+		iv := alHead(spills)
+		return xaAirRaLxRefillTag(
+			alTail(spills),
+			wm,
+			alCons(alCons(alWrap((0 - xaAirRaIvWeight(alVecRef(iv, 0), wm))), iv), acc),
+		)
+	}
+}
+
+// Picks the first register in `cands` present in `elig` whose full occupancy list in `occ` does not meet `rs`, or -1.
+// local
+func xaAirRaLxRefillPick(cands any, elig int64, occ any, rs any) int64 {
+	if (cands == nil) {
+		return -1
+	} else {
+		r := alHead(cands)
+		if ((!((elig & alWrap(alShl(1, r))) == 0)) && alTruthy(xaAirRaLxFitsAllP(alVecRef(occ, r), rs))) {
+			return r
+		} else {
+			return xaAirRaLxRefillPick(alTail(cands), elig, occ, rs)
+		}
+	}
+}
+
+// Retries spilled intervals against full occupancy after eviction freed earlier holes (preferring zero-new-save regs).
+// local
+func xaAirRaLxRefillLoop(pairs any, cx any, locMap any, occ any, used int64, rem any) any {
+	if (pairs == nil) {
+		return []any{locMap, rem, used}
+	} else {
+		p := alHead(pairs)
+		w := alWrap((0 - alHead(p)))
+		iv := alTail(p)
+		s := alVecRef(iv, 2)
+		code0 := func() any { if (s < 0) { return nil }; return xaAirRaLxCandCode(iv, alVecRef(cx, 3)) }()
+		if (code0 == nil) {
+			return xaAirRaLxRefillLoop(alTail(pairs), cx, locMap, occ, used, alCons(iv, rem))
+		} else {
+			rs := xaAirRaIvRanges(iv)
+			rp := alVecRef(cx, 12)
+			valP := (code0 == 1)
+			hot := alAnd(
+				valP,
+				func() any {
+					return alAnd((!(rp == nil)), func() any { return xaAirRaRawHotP(rp, rs) })
+				},
+			)
+			code := func() any { if alTruthy(hot) { return 9 }; return code0 }()
+			cands := alVecRef(alVecRef(cx, 6), code)
+			pmask := alVecRef(cx, 7)
+			cmask := func() any {
+				if alTruthy(hot) {
+					return alVecRef(pmask, 0)
+				} else if (alTruthy(valP) && alHas(alVecRef(cx, 13), xaAirRaIvClass(iv))) {
+					return xaAirRaBmAndnot(alVecRef(pmask, 1), alVecRef(pmask, 0))
+				} else {
+					return alVecRef(pmask, code)
+				}
+			}()
+			elig := xaAirRaBmAndnot(cmask, xaAirRaLxClobMask(iv, cx))
+			elig1 := (elig & (alVecRef(cx, 10) | used))
+			fi := xaAirRaLxCandIdx(alVecRef(iv, 6), alVecRef(cx, 5), elig1)
+			r0 := func() any {
+				if ((fi >= 0) && alTruthy(xaAirRaLxFitsAllP(alVecRef(occ, fi), rs))) {
+					return fi
+				} else if (!(elig1 == 0)) {
+					return xaAirRaLxRefillPick(cands, elig1, occ, rs)
+				} else {
+					return -1
+				}
+			}()
+			r := func() any { if ((r0 < 0) && (w >= 40) && (!(elig == elig1))) { return xaAirRaLxRefillPick(cands, elig, occ, rs) }; return r0 }()
+			if (r < 0) {
+				return xaAirRaLxRefillLoop(alTail(pairs), cx, locMap, occ, used, alCons(iv, rem))
+			} else {
+				return xaAirRaLxRefillLoop(
+					alTail(pairs),
+					cx,
+					alPut(locMap, alVecRef(iv, 0), alVecRef(alVecRef(cx, 4), r)),
+					vecSet(occ, r, alCons(alCons(alVecRef(iv, 3), alCons(rs, iv)), alVecRef(occ, r))),
+					(used | alWrap(alShl(1, r))),
+					rem,
+				)
+			}
+		}
+	}
+}
+
+// Post-eviction spill refill: when the linear scan ran eviction and left spills, earlier-spilled intervals may now
+// fit in registers whose blocking occupant was later evicted by a non-overlapping denser interval. Zero cost otherwise.
+func xaAirRaLxRefillSpills(sortedIvs any, cx any, st any) any {
+	spills := alVecRef(st, 2)
+	wm := alVecRef(st, 3)
+	if ((spills == nil) || vecp(wm)) {
+		return st
+	} else {
+		n := alLen(alVecRef(cx, 4))
+		occ := xaAirRaLxRefillOcc(
+			sortedIvs,
+			alVecRef(st, 0),
+			alVecRef(cx, 5),
+			xaAirListToVec(xaAirRaLxNils(n, nil)),
+		)
+		res := xaAirRaLxRefillLoop(
+			xaAirRaLxRefillTag(spills, wm, nil),
+			cx,
+			alVecRef(st, 0),
+			occ,
+			alVecRef(st, 4),
+			nil,
+		)
+		return []any{nth(0, res), alVecRef(st, 1), nth(1, res), wm, nth(2, res), alVecRef(st, 5)}
+	}
+}
+
+// True when AIR-L instruction `ins` is an x86-64 RIP-relative global constant (`imm-t`, `imm-sym`, or empty `imm-str`).
+// local
+func xaAirRaRematRipP(ins any) any {
+	return alAnd(
+		(!(ins == nil)),
+		func() any {
+			return alAnd(
+				alEqual(alStr(xaAirInstOp(ins)), "h.const"),
+				func() any {
+					return func() any {
+						args := xaAirInstArgs(ins)
+						return alAnd(
+							pairp(args),
+							func() any {
+								return alAnd(
+									pairp(alHead(args)),
+									func() any {
+										return func() any {
+											tag := alHead(alHead(args))
+											return (alEq(tag, alSym("imm-t")) || alEq(tag, alSym("imm-sym")) || alEq(tag, alSym("imm-str")))
+										}()
+									},
+								)
+							},
+						)
+					}()
+				},
+			)
+		},
+	)
+}
+
+// True when any name in `ks` maps in `defs` to a RIP-relative global constant.
+// local
+func xaAirRaRematAnyRipP(ks any, defs any) any {
+	if (ks == nil) {
+		return nil
+	} else if alTruthy(xaAirRaRematRipP(alGet(defs, alHead(ks)))) {
+		return true
+	} else {
+		return xaAirRaRematAnyRipP(alTail(ks), defs)
+	}
+}
+
+// Drops all RIP-relative global constants from `split` (preserving immediates and f64 zero).
+// local
+func xaAirRaRematDropRips(ks any, defs any, split any) any {
+	if (ks == nil) {
+		return split
+	} else if alTruthy(xaAirRaRematRipP(alGet(defs, alHead(ks)))) {
+		return xaAirRaRematDropRips(alTail(ks), defs, alDel(split, alHead(ks)))
+	} else {
+		return xaAirRaRematDropRips(alTail(ks), defs, split)
+	}
+}
+
+// Increments use counts in `cnts` for every variable in `vns` present in `rips`.
+// local
+func xaAirRaRematBumpUses(vns any, rips any, cnts any) any {
+	if (vns == nil) {
+		return cnts
+	} else {
+		vn := alHead(vns)
+		return xaAirRaRematBumpUses(
+			alTail(vns),
+			rips,
+			func() any {
+				if alHas(rips, vn) {
+					c := alGet(cnts, vn)
+					return alPut(cnts, vn, func() any { if (c == nil) { return 1 }; return alWrap((c + 1)) }())
+				} else {
+					return cnts
+				}
+			}(),
+		)
+	}
+}
+
+// Counts uses of RIP-relative candidates across instructions `i..n` of one block.
+// local
+func xaAirRaRematCntInsts(insts any, i int64, n int64, rips any, cnts any) any {
+	if (i >= n) {
+		return cnts
+	} else {
+		return xaAirRaRematCntInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			rips,
+			xaAirRaRematBumpUses(xaAirRaRematAllVars(xaAirInstArgs(alVecRef(insts, i)), nil), rips, cnts),
+		)
+	}
+}
+
+// Counts uses of RIP-relative candidates across blocks `b..nb`.
+// local
+func xaAirRaRematCntBlks(blocks any, b int64, nb int64, rips any, cnts any) any {
+	if (b >= nb) {
+		return cnts
+	} else {
+		blk := alVecRef(blocks, b)
+		is := xaAirBlkInsts(blk)
+		c1 := xaAirRaRematCntInsts(is, 0, alLen(is), rips, cnts)
+		tm := xaAirBlkTerm(blk)
+		return xaAirRaRematCntBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			rips,
+			func() any { if (tm == nil) { return c1 }; return xaAirRaRematBumpUses(xaAirRaRematAllVars(xaAirTermArgs(tm), nil), rips, c1) }(),
+		)
+	}
+}
+
+// Drops RIP-relative candidates from `split` whose use count in `cnts` exceeds `max-uses`.
+// local
+func xaAirRaRematPruneRipUses(ks any, defs any, cnts any, maxUses int64, split any) any {
+	if (ks == nil) {
+		return split
+	} else if (alTruthy(xaAirRaRematRipP(alGet(defs, alHead(ks)))) &&
+		alTruthy(func() any {
+			c := alGet(cnts, alHead(ks))
+			return ((!(c == nil)) && (c > maxUses))
+		}())) {
+		return xaAirRaRematPruneRipUses(alTail(ks), defs, cnts, maxUses, alDel(split, alHead(ks)))
+	} else {
+		return xaAirRaRematPruneRipUses(alTail(ks), defs, cnts, maxUses, split)
+	}
+}
+
+// Filters `split` for x86-64 pre-allocation splitting: keeps RIP-relative symbol/t constants only in loop-free
+// functions and with at most 3 uses (preventing loop-sinking and code bloat while freeing callee-saved roots across calls).
+func xaAirRaRematPresplitKeepBlks(split any, defs any, target any, airFn any) any {
+	if (!(alEqual(xaAirRaTgtName(target), "x86-64"))) {
+		return xaAirRaRematKeepVal(mapKeys(split), defs, split)
+	} else {
+		ks := mapKeys(split)
+		if (!(alTruthy(xaAirRaRematAnyRipP(ks, defs)))) {
+			return split
+		} else {
+			blocks := xaAirFnBlocks(airFn)
+			nb := alLen(blocks)
+			bi0 := xaAirFnBlkidx(airFn)
+			bmap := func() any { if (mapp(bi0) && (alLen(bi0) == nb)) { return bi0 }; return xaAirRaBridgeBlkMapLoop(blocks, 0, nb, map[any]any{}) }()
+			if alTruthy(xaAirOptLicmHasRetreatP(blocks, 0, nb, bmap)) {
+				return xaAirRaRematDropRips(ks, defs, split)
+			} else {
+				return xaAirRaRematPruneRipUses(
+					ks,
+					defs,
+					xaAirRaRematCntBlks(blocks, 0, nb, split, map[any]any{}),
+					3,
+					split,
+				)
+			}
+		}
 	}
 }
 
