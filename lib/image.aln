@@ -57,12 +57,12 @@
     (max-pixels i64)
     (max-bytes i64))
 
-  ;; Clamps any exact integer (BigInt included) into [0, hi] safely without raising; non-integers map to 0.
+  ;; Clamps any exact integer (BigInt included) into [0, hi] without float conversion; non-integers map to 0.
   (def- (clamp-cap a) ((x a) (hi i64)) -> i64
-    (if (and (numberp x) (not (f64p x)))
-      (let ((v (f64 x)))
-        (cond ((f64> v (f64 hi)) hi) ((f64> v 0.0) (f64->int v)) (t 0)))
-      0))
+    (cond
+      ((fixnump x) (let (((n i64) (narrow x))) (cond ((fx> n hi) hi) ((fx> n 0) n) (t 0))))
+      ((and (numberp x) (not (f64p x)) (> x 0)) hi)
+      (t 0)))
 
   ;; Default security limits: 16384x16384 max dimensions, 256 MP max pixels, 1 GiB max pixel bytes.
   (def image-default-limits () -> ImageLimits
@@ -146,7 +146,7 @@
       ((fx= i n) (fx= rem-rows 0))
       ((fx<= rem-rows 0) nil)
       (t (let ((nr (if (fx< rem-rows crows) rem-rows crows)))
-           (if (and (fx<= nr max-rows) (fx= (u8-vec-len (vec-ref chunks i)) (fx* nr row-b)))
+           (if (and (fx<= nr max-rows) (fx= (u8-vec-len (at chunks i)) (fx* nr row-b)))
              (check-chunks-loop chunks (fx+ i 1) n (fx- rem-rows nr) crows row-b max-rows)
              nil)))))
 
@@ -165,14 +165,14 @@
                 (max-rows (fx/ (ops/max-u8-vec-bytes) row-b)))
            (cond
              ((fx> h (fx/ 8589934592 row-b)) (res/Err "image: decoded byte size exceeds limit"))
-             ((check-chunks-loop chunks 0 (vec-len chunks) h chunk-rows row-b max-rows)
+             ((check-chunks-loop chunks 0 (len chunks) h chunk-rows row-b max-rows)
               (res/Ok (make-image w h ch depth cs (u8-vec-make 0 0) chunks chunk-rows)))
              (t (res/Err "image: chunk strip lengths do not match image dimensions")))))))
 
   ;; Wraps an internal (tuple bytes chunks chunk-rows) result into an Image.
   (def- wrap-storage ((w i64) (h i64) (ch i64) (depth i64) (cs sym)
                       (st (tuple u8-vec (vec u8-vec) i64))) -> Image
-    (make-image w h ch depth cs (vec-ref st 0) (vec-ref st 1) (vec-ref st 2)))
+    (make-image w h ch depth cs (at st 0) (at st 1) (at st 2)))
 
   ;; Number of bytes per scanline row.
   (def image-row-bytes ((img Image)) -> i64
@@ -194,10 +194,12 @@
         ((fx= (image-chunk-rows img) 0) (u8-vec-ref (image-bytes img) idx))
         (t
          (let* ((rb (image-row-bytes img))
+                (crows (image-chunk-rows img))
                 (y (fx/ idx rb))
                 (xoff (fx- idx (fx* y rb)))
-                (sr (ops/row-u8-ref (image-bytes img) (image-chunks img) (image-chunk-rows img) rb y)))
-           (u8-vec-ref (car sr) (fx+ (cdr sr) xoff)))))))
+                (ci (fx/ y crows))
+                (ry (fx- y (fx* ci crows))))
+           (u8-vec-ref (at (image-chunks img) ci) (fx+ (fx* ry rb) xoff)))))))
 
   ;; Reads sample (x, y, c) as 0..255 (depth 8) or 0..65535 (depth 16), or -1 if out of bounds.
   (def image-sample-at ((img Image) (x i64) (y i64) (c i64)) -> i64
@@ -208,35 +210,33 @@
       (let* ((depth (image-depth img))
              (bps (fxshr depth 3))
              (rb (image-row-bytes img))
-             (sr (ops/row-u8-ref (image-bytes img) (image-chunks img) (image-chunk-rows img) rb y))
-             (off (fx+ (cdr sr) (fx* (fx+ (fx* x (image-channels img)) c) bps))))
-        (ops/read-sample (car sr) off depth))))
+             (xoff (fx* (fx+ (fx* x (image-channels img)) c) bps))
+             (crows (image-chunk-rows img)))
+        (if (fx= crows 0)
+          (ops/read-sample (image-bytes img) (fx+ (fx* y rb) xoff) depth)
+          (let* ((ci (fx/ y crows)) (ry (fx- y (fx* ci crows))))
+            (ops/read-sample (at (image-chunks img) ci) (fx+ (fx* ry rb) xoff) depth))))))
 
-  ;; Compares two scanlines byte-by-byte.
-  (def- eq-row-loop ((a u8-vec) (ao i64) (b u8-vec) (bo i64) (n i64)) -> bool
-    (cond
-      ((fx<= n 0) t)
-      ((not (fx= (u8-vec-ref a ao) (u8-vec-ref b bo))) nil)
-      (t (eq-row-loop a (fx+ ao 1) b (fx+ bo 1) (fx- n 1)))))
-
-  ;; Compares all rows of two same-shaped images.
+  ;; Compares all rows of two same-shaped images using SIMD u8-vec-eq-range.
   (def- eq-rows ((a Image) (b Image) (rb i64) (y i64) (h i64)) -> bool
-    (if (fx>= y h)
-      t
-      (let ((ra (ops/row-u8-ref (image-bytes a) (image-chunks a) (image-chunk-rows a) rb y))
-            (rb2 (ops/row-u8-ref (image-bytes b) (image-chunks b) (image-chunk-rows b) rb y)))
-        (if (eq-row-loop (car ra) (cdr ra) (car rb2) (cdr rb2) rb)
-          (eq-rows a b rb (fx+ y 1) h)
-          nil))))
+    (if (fx>= y h) t
+      (let* ((ca (image-chunk-rows a)) (cb (image-chunk-rows b))
+             (ba (if (fx= ca 0) (image-bytes a) (at (image-chunks a) (fx/ y ca))))
+             (oa (if (fx= ca 0) (fx* y rb) (fx* (fx- y (fx* (fx/ y ca) ca)) rb)))
+             (bb (if (fx= cb 0) (image-bytes b) (at (image-chunks b) (fx/ y cb)))))
+        (if (u8-vec-eq-range ba oa bb (if (fx= cb 0) (fx* y rb) (fx* (fx- y (fx* (fx/ y cb) cb)) rb)) rb) (eq-rows a b rb (fx+ y 1) h) nil))))
 
-  ;; Exact pixel and metadata equality across contiguous and chunked images.
+  ;; Exact pixel and metadata equality across contiguous and chunked images (SIMD u8-vec-eq-range).
   (def image-equal? ((a Image) (b Image)) -> bool
     (and (fx= (image-width a) (image-width b))
          (fx= (image-height a) (image-height b))
          (fx= (image-channels a) (image-channels b))
          (fx= (image-depth a) (image-depth b))
          (eq (image-colorspace a) (image-colorspace b))
-         (eq-rows a b (image-row-bytes a) 0 (image-height a))))
+         (let ((rb (image-row-bytes a)) (h (image-height a)))
+           (if (and (fx= (image-chunk-rows a) 0) (fx= (image-chunk-rows b) 0))
+             (u8-vec-eq-range (image-bytes a) 0 (image-bytes b) 0 (fx* h rb))
+             (eq-rows a b rb 0 h)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Conversions, crop, resize, orientation, normalization, and PNM
@@ -351,11 +351,17 @@
   (def image-to-f32-chw ((img Image) (mean (list f64)) (std (list f64))) -> (res/Result f32-vec str)
     (image-to-f32 img 'chw mean std))
 
-  ;; Copies bpp bytes from src[soff..soff+bpp) to affine dst[doff..doff+bpp).
+  ;; Copies bpp bytes from src[soff..soff+bpp) to affine dst[doff..doff+bpp), unrolling 3-byte RGB.
   (def- copy-px-bytes ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (bpp i64) (k i64)) -> !u8-vec
-    (if (fx>= k bpp)
-      dst
-      (copy-px-bytes (u8-vec-set dst (fx+ doff k) (u8-vec-ref src (fx+ soff k))) doff src soff bpp (fx+ k 1))))
+    (cond
+      ((and (fx= k 0) (fx= bpp 3))
+       (u8-vec-set (u8-vec-set (u8-vec-set dst doff (u8-vec-ref src soff))
+                               (fx+ doff 1) (u8-vec-ref src (fx+ soff 1)))
+                   (fx+ doff 2) (u8-vec-ref src (fx+ soff 2))))
+      ((and (fx= k 0) (fx= bpp 4))
+       (u8-vec-set-u32 dst doff (u8-vec-u32-at src soff)))
+      ((fx>= k bpp) dst)
+      (t (copy-px-bytes (u8-vec-set dst (fx+ doff k) (u8-vec-ref src (fx+ soff k))) doff src soff bpp (fx+ k 1)))))
 
   ;; Fills one output scanline dy for a flat Image using the shared D4 mapping in media_exif_geom.
   (def- orient-flat-row! ((src u8-vec) (sw i64) (sh i64) (srow i64) (dw i64) (bpp i64) (ori i64)
@@ -364,8 +370,7 @@
       dst
       (let* ((sx (eg/d4-map-x sw sh ori dx dy))
              (sy (eg/d4-map-y sw sh ori dx dy))
-             (soff (fx+ (fx* sy srow) (fx* sx bpp)))
-             ((d1 !u8-vec) (copy-px-bytes dst doff src soff bpp 0)))
+             ((d1 !u8-vec) (copy-px-bytes dst doff src (fx+ (fx* sy srow) (fx* sx bpp)) bpp 0)))
         (orient-flat-row! src sw sh srow dw bpp ori dy (fx+ dx 1) d1 (fx+ doff bpp)))))
 
   ;; Renders all output scanlines 0..dh-1 for a flat Image under EXIF orientation ori.
@@ -397,8 +402,8 @@
        (let ((res (ops/apply-exif-orientation orient (image-width img) (image-height img) (image-channels img)
                                               (image-depth img) (image-bytes img) (image-chunks img)
                                               (image-chunk-rows img))))
-         (make-image (vec-ref res 0) (vec-ref res 1) (image-channels img) (image-depth img) (image-colorspace img)
-                     (vec-ref res 2) (vec-ref res 3) (vec-ref res 4))))))
+         (make-image (at res 0) (at res 1) (image-channels img) (image-depth img) (image-colorspace img)
+                     (at res 2) (at res 3) (at res 4))))))
 
   ;; Decodes a Netpbm PGM/PPM (P2/P3/P5/P6) image under explicit limits.
   (def pnm-decode-opts ((data str) (lim ImageLimits)) -> (res/Result Image str)
@@ -406,8 +411,8 @@
                               (imagelimits-max-pixels lim) (imagelimits-max-bytes lim))
       ((res/Err e) (res/Err e))
       ((res/Ok t6)
-       (res/Ok (make-image (vec-ref t6 0) (vec-ref t6 1) (vec-ref t6 2) (vec-ref t6 3)
-                           (vec-ref t6 4) (vec-ref t6 5) (vec) 0)))))
+       (res/Ok (make-image (at t6 0) (at t6 1) (at t6 2) (at t6 3)
+                           (at t6 4) (at t6 5) (vec) 0)))))
 
   ;; Decodes a Netpbm PGM/PPM (P2/P3/P5/P6) image under default limits.
   (def pnm-decode ((data str)) -> (res/Result Image str)
@@ -416,4 +421,7 @@
   ;; Encodes a 1-channel gray or 3-channel RGB image as binary PGM (P5) or PPM (P6).
   (def pnm-encode ((img Image)) -> (res/Result str str)
     (pnm/pnm-encode-raw (image-width img) (image-height img) (image-channels img) (image-depth img)
-                        (image-colorspace img) (image-bytes img) (image-chunks img) (image-chunk-rows img))))
+                        (image-colorspace img) (image-bytes img) (image-chunks img) (image-chunk-rows img)))
+
+  ;; Zero-allocation static type narrowing after a runtime predicate check.
+  (def- (narrow a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y)))

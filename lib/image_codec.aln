@@ -69,14 +69,14 @@
   (def push-u32le ((out !strbuf) (v i64)) -> !strbuf
     (strbuf-push-u32! out v))
 
-  ;; Writes a straight-alpha RGBA pixel packed low-to-high into a checked span.
+  ;; Writes a straight-alpha RGBA pixel packed low-to-high into a checked span in one 32-bit store.
+  ;; Masks to 32 bits before u8-vec-set-u32 so out-of-range callers never trigger a range error.
   (def put-rgba ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
-    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set out p (fxand v 255))
-                                       (fx+ p 1) (fxand (fxshr v 8) 255))
-                           (fx+ p 2) (fxand (fxshr v 16) 255))
-                (fx+ p 3) (fxand (fxshr v 24) 255)))
+    (let ((w (fxand v 4294967295)))
+      (u8-vec-set-u32 out p w)))
 
   ;; Copies validated row-aligned chunks into one contiguous buffer within the checked byte budget.
+  ;; Uses u8-vec-copy directly to avoid allocating an intermediate string per chunk.
   (def- flatten-chunks ((chunks (vec u8-vec)) (i i64) (n i64) (off i64) (total i64) (out !u8-vec)) -> (res/Result u8-vec str)
     (if (fx= i n)
       (if (fx= off total) (res/Ok out) (res/Err "image codec: chunked raster size mismatch"))
@@ -84,7 +84,7 @@
         (if (fx> cn (fx- total off))
           (res/Err "image codec: chunked raster exceeds limits")
           (flatten-chunks chunks (fx+ i 1) n (fx+ off cn) total
-                          (u8-vec-copy-str out off (bytes-from-tvec ch 0 cn)))))))
+                          (u8-vec-copy out off ch 0 cn))))))
 
   ;; Ensures an 8-bit RGBA image has contiguous storage within the validated byte budget.
   (def- ensure-contiguous ((im img/Image) (total i64)) -> (res/Result img/Image str)
