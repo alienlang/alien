@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **194** Lean 4 proof files prove **9,948 public / 12,507 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **194** Lean 4 proof files prove **9,954 public / 12,514 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -516,9 +516,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Core Security, Opt, Macro, Compiler, GC & Actor Suites:**
   - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`alien_{security_invariants,opt_rules,macro_proofs,compiler_proofs,actor_sandbox_proofs,gc_hamt_proofs}.lean`)
   - **Files:** 6
-  - **Public Theorems:** 512
-  - **Total Theorems:** 844
-  - **Make Target / Notes:** `make verify` (core suites)
+  - **Public Theorems:** 518
+  - **Total Theorems:** 851
+  - **Make Target / Notes:** `make verify` (core suites; includes 6 Init-only proofs for disjoint-bit `l.or -> l.add` BCE, Wasm32 shadow-slot interference coloring / `ssync`, and guarded `g_memlim` loop splits in `alien_compiler_proofs.lean`)
 - **Core Extracted Targets & C Model:**
   - **Directory / Files:** [`bench/verify/`](../bench/verify/) (`contracts_demo.lean`, `c_model_proofs.lean`, `alien_extracted.lean`, `alien_proofs.lean`)
   - **Files:** 4
@@ -693,8 +693,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **194**
-  - **Public Theorems:** **9,948**
-  - **Total Theorems:** **12,507**
+  - **Public Theorems:** **9,954**
+  - **Total Theorems:** **12,514**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
