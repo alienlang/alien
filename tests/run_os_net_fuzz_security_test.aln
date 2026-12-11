@@ -1,0 +1,492 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_fuzz_security_test.aln -- Track M1 adversarial security & fuzz suite (S1-S5 + codecs).
+;;;
+;;; Verifies:
+;;;   1. S1 (os_net_h2): locally-reset stream DATA/HEADERS ignore + conn window credit + HPACK sync.
+;;;   2. S2 (os_net_quic_v1 + os_net_quic_reasm): bounded out-of-order STREAM reassembly, highest-off flow, FIN, gap cap.
+;;;   3. S3 (os_net_quic_v1 + os_net_quic_reasm): bounded out-of-order CRYPTO reassembly -> contiguous tls-step.
+;;;   4. S4 (os_net_quic_v1): idempotent RESET_STREAM on untracked server-uni + uni-stream admission limit.
+;;;   5. S5 (os_net_tcp_srv): > 300 sequential SYN-cookie handshakes auto-rotate without ERR_PERM lockout + replay block.
+;;;   6. Deterministic adversarial fuzz cases: HTTP/1.1 smuggling, H2 HPACK/window bombs, H3 QPACK/VLQ truncation,
+;;;      DNS compression loops, DoH/DoT truncation, and TabFetchTicket replay/expiry.
+
+(import os_net_abi :as abi)
+(import os_net_h2 :as h2)
+(import os_net_quic_access :as qa)
+(import os_net_quic_reasm :as reasm)
+(import os_net_quic_v1 :as qv1)
+(import os_net_h3 :as h3)
+(import os_net_tcp_access :as ta)
+(import os_net_tcp_srv_access :as sa)
+(import os_net_tcp_srv :as srv)
+(import os_net_http1_codec :as h1c)
+(import os_net_dns :as ndns)
+(import os_net_dns_sec :as dsec)
+(import browser.net_tab :as nt)
+(import browser.net_svc :as nsvc)
+(import result :as res)
+
+;; Record pass/fail status for one security assertion.
+(def- chk ((cond-ok bool) (msg str) (acc bool)) -> bool (!io)
+  (if cond-ok
+    acc
+    (progn (print-err (cat "[FAIL] os_net_fuzz_security: " msg)) nil)))
+
+;; Build a string of n copies of byte b.
+(def- repeat-byte ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (repeat-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Construct a raw string from a list of byte values.
+(def- bytes-of ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs)
+    (strbuf-to-str sb)
+    (bytes-of (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; Encode a 32-bit big-endian integer as a 4-byte string.
+(def- u32-be ((v i64)) -> str
+  (bytes-of (list (fxand (fxshr v 24) 255) (fxand (fxshr v 16) 255)
+                  (fxand (fxshr v 8) 255) (fxand v 255))
+            (strbuf-new 4)))
+
+;; ---------------------------------------------------------------------------
+;; 1. S1: HTTP/2 Locally-Reset Stream In-Flight DATA + HPACK-Mutating HEADERS
+;; ---------------------------------------------------------------------------
+
+;; Verify S1: cancelling stream 1 ignores in-flight DATA (crediting conn window) and
+;; decodes/commits HPACK dynamic table updates from in-flight HEADERS so stream 3 stays synchronized.
+(def- test-s1-h2-local-reset ((ok bool)) -> bool (!io)
+  (let* ((c0 (match (h2/os-net-h2-client-new 1000 (h2/H2-DOMAIN-POOL-BYTES)) ((res/Ok c) c) ((res/Err e) (error e))))
+         (op1 (match (h2/os-net-h2-open-request c0 "GET" "a.test" "/s1" nil "" 65536)
+                ((res/Ok p) p) ((res/Err e) (error e))))
+         (c1 (car op1))
+         (sid1 (cdr op1))
+         (op3 (match (h2/os-net-h2-open-request c1 "GET" "a.test" "/s3" nil "" 65536)
+                ((res/Ok p) p) ((res/Err e) (error e))))
+         (c2 (car (h2/os-net-h2-take-tx (car op3))))
+         (sid3 (cdr op3))
+         ;; Stall-cancel stream 1 locally (sends RST_STREAM(CANCEL), sets locally-reset = t).
+         (c-canc (car (h2/os-net-h2-take-tx (h2/os-net-h2-cancel-stalled-stream c2 sid1))))
+         ;; M1-03: cancelling an already-closed stream (state == 4) must be a strict no-op (zero TX).
+         (c-canc-again (h2/os-net-h2-cancel-stalled-stream c-canc sid1))
+         (tx-noop (cdr (h2/os-net-h2-take-tx c-canc-again)))
+         ;; In-flight DATA on locally-reset stream 1: must NOT GOAWAY, must debit & credit stream-0 window.
+         (d1024 (repeat-byte 65 1024 (strbuf-new 1024)))
+         (r-data (h2/os-net-h2-feed c-canc (h2/os-net-h2-encode-data sid1 d1024 nil) 1001))
+         (c-after-data (h2/h2feedresult-conn r-data))
+         (tx-wu (cdr (h2/os-net-h2-take-tx c-after-data)))
+         (c-wu (car (h2/os-net-h2-take-tx c-after-data)))
+         ;; In-flight HEADERS on locally-reset stream 1 inserting ("x-s1-dyn" . "sync-val") into HPACK dyn table:
+         ;; 0x88 = :status 200 (static idx 8); 0x40 = literal with incremental indexing, new name.
+         (hdr-s1 (cat (bytes-of '(136 64 8) (strbuf-new 3)) "x-s1-dyn"
+                      (bytes-of '(8) (strbuf-new 1)) "sync-val"))
+         (r-hdr1 (h2/os-net-h2-feed c-wu (h2/os-net-h2-encode-headers sid1 hdr-s1 t t) 1002))
+         (c-after-h1 (h2/h2feedresult-conn r-hdr1))
+         ;; Stream 3 HEADERS referencing dynamic index 62 (0x80 | 62 = 190 = 0xbe) + :status 200 (0x88).
+         (hdr-s3 (bytes-of '(136 190) (strbuf-new 2)))
+         (r-hdr3 (h2/os-net-h2-feed c-after-h1 (h2/os-net-h2-encode-headers sid3 hdr-s3 t t) 1003))
+         (c-after-h3 (h2/h2feedresult-conn r-hdr3))
+         (s3 (h2/os-net-h2-get-stream c-after-h3 sid3))
+         (s3-hdrs (if (null s3) nil (h2/h2stream-resp-headers s3)))
+         (dyn-ok (and (not (null s3-hdrs))
+                      (equal (car (car s3-hdrs)) "x-s1-dyn")
+                      (equal (cdr (car s3-hdrs)) "sync-val"))))
+    (chk (and (fx= (len tx-noop) 0)
+              (h2/h2feedresult-ok r-data)
+              (not (h2/h2feedresult-goaway-sent r-data))
+              (fx= (h2/h2conn-recv-conn-win c-after-data) (h2/H2-CONN-WINDOW-TARGET))
+              (fx> (len tx-wu) 0)
+              (h2/h2feedresult-ok r-hdr1)
+              (not (h2/h2feedresult-goaway-sent r-hdr1))
+              (h2/h2feedresult-ok r-hdr3)
+              (not (null s3))
+              (fx= (h2/h2stream-status s3) 200)
+              dyn-ok)
+         "S1: H2 locally-reset stream ignores DATA/HEADERS, credits conn window & keeps HPACK synced for stream 3"
+         ok)))
+
+;; ---------------------------------------------------------------------------
+;; 2. S2, S3, S4: QUIC v1 Out-of-Order STREAM/CRYPTO Reassembly & RESET_STREAM
+;; ---------------------------------------------------------------------------
+
+;; Build a deterministic mock QuicCryptoPort echoing delivered CRYPTO bytes into tx-crypto-hs.
+(def- make-quic-port () -> qv1/QuicCryptoPort
+  (let ((ok-open (lambda ((cr qv1/QuicCryptoCtx) (_pn i64) (_hdr str) (ct str))
+                   (res/Ok (cons cr ct))))
+        (ok-seal (lambda ((cr qv1/QuicCryptoCtx) (_pn i64) (_hdr str) (pt str))
+                   (res/Ok (cons cr (cat pt "0123456789abcdef"))))))
+    (qv1/make-quiccryptoport
+      ok-open ok-seal ok-open ok-seal ok-open ok-open
+      (lambda ((cr qv1/QuicCryptoCtx) (pn i64) (_hdr str) (ct str))
+        (res/Ok (cons ct (qv1/make-verifiedcandtoken
+                           (qv1/quiccryptoctx-session-id cr) (qv1/quiccryptoctx-gen cr)
+                           (qv1/quiccryptoctx-rx-ku-epoch cr)
+                           (fx+ (qv1/quiccryptoctx-rx-ku-epoch cr) 1)
+                           (fxxor (qv1/quiccryptoctx-cur-rx-phase cr) 1) pn t))))
+      (lambda ((cr qv1/QuicCryptoCtx) (_tok qv1/VerifiedCandToken)) (res/Ok cr))
+      (lambda ((cr qv1/QuicCryptoCtx)) (res/Ok cr))
+      ok-seal
+      (lambda ((_odcid str) (_raw str)) t)
+      (lambda ((_cr qv1/QuicCryptoCtx) (_sp i64) (_s str)) (res/Ok "12345"))
+      (lambda ((cr qv1/QuicCryptoCtx) (_sp i64) (data str) (_pol qv1/QuicTlsPolicy))
+        (res/Ok (cons cr (qv1/make-quictlsstep
+                           "" data t t t "h3" "" "ALN3DCID" "" 262144 262144 8 8
+                           "0123456789abcdef"
+                           (qv1/make-quictlsfacts 772 1 1 1 1 "h3" 0 1)))))
+      (lambda ((cr qv1/QuicCryptoCtx) (_dcid str)) (res/Ok cr))
+      (lambda ((cr qv1/QuicCryptoCtx)) cr))))
+
+;; Build an established QUIC v1 client connection with stream 0 opened.
+(def- make-est-quic-conn ((port qv1/QuicCryptoPort)) -> qv1/QuicConn
+  (let* ((cr0 (qv1/make-quiccryptoctx 1 1 (qv1/QUIC-SUITE-GCM128) (qa/QUIC-AEAD-LIMIT-GCM)
+                                      0 0 0 0 nil nil 1))
+         (c0 (res/ok-val (qv1/os-net-quic-conn-new "93.184.216.34" 443 "a.test"
+                                                   "ALN3DCID" "CLISCID1" 8 cr0)))
+         (st0 (qv1/make-quictlsstep "" "" t t t "h3" "" "ALN3DCID" "" 262144 262144 8 8
+                                    "0123456789abcdef"
+                                    (qv1/make-quictlsfacts 772 1 1 1 1 "h3" 0 1)))
+         (c1 (res/ok-val (qv1/os-net-quic-apply-tls-step c0 cr0 st0))))
+    (car (res/ok-val (qv1/os-net-quic-open-bidi-stream c1)))))
+
+;; Insert n disjoint 1-byte out-of-order gaps at offsets 10, 12, 14, ... to test the 64-gap cap.
+(def- feed-ooo-gaps ((c qv1/QuicConn) (port qv1/QuicCryptoPort) (i i64) (n i64))
+  -> (res/Result qv1/QuicConn str)
+  (if (fx>= i n)
+    (res/Ok c)
+    (match (qv1/os-net-quic-apply-frame c port (qa/QUIC-SPACE-1RTT)
+                                        (qv1/QFrmStream 0 (fx+ 10 (fx* i 2)) nil "x") 100)
+      ((res/Err e) (res/Err e))
+      ((res/Ok c1) (feed-ooo-gaps c1 port (fx+ i 1) n)))))
+
+;; Reset k distinct server-uni streams (3, 7, 11, ...) to test S4 uni-stream admission limit.
+(def- reset-uni-loop ((c qv1/QuicConn) (port qv1/QuicCryptoPort) (i i64) (k i64))
+  -> (res/Result qv1/QuicConn str)
+  (if (fx>= i k)
+    (res/Ok c)
+    (match (qv1/os-net-quic-apply-frame c port (qa/QUIC-SPACE-1RTT)
+                                        (qv1/QFrmResetStream (fx+ 3 (fx* i 4)) 0 100) 200)
+      ((res/Err e) (res/Err e))
+      ((res/Ok c1) (reset-uni-loop c1 port (fx+ i 1) k)))))
+
+;; Insert n tiny adjacent 1-byte out-of-order frames at offsets base, base+1, ... (M1-1 DoS test).
+(def- feed-adj-ooo ((c qv1/QuicConn) (port qv1/QuicCryptoPort) (base i64) (i i64) (n i64))
+  -> (res/Result qv1/QuicConn str)
+  (if (fx>= i n)
+    (res/Ok c)
+    (match (qv1/os-net-quic-apply-frame c port (qa/QUIC-SPACE-1RTT)
+                                        (qv1/QFrmStream 0 (fx+ base i) nil "a") 100)
+      ((res/Err e) (res/Err e))
+      ((res/Ok c1) (feed-adj-ooo c1 port base (fx+ i 1) n)))))
+
+;; Verify M1-1 (bounded adjacent edge-extension DoS rejection) & M1-02 (fixnum overflow bounds).
+(def- test-quic-reasm-dos-and-overflow ((ok bool)) -> bool (!io)
+  (let* ((port (make-quic-port))
+         ;; M1-1a: 100+ tiny adjacent 1-byte out-of-order frames extending a 16 KiB segment must reject
+         ;; cleanly at QUIC-REASM-MAX-SEGS (64) without quadratic copying.
+         (c0 (make-est-quic-conn port))
+         (big (repeat-byte 88 16384 (strbuf-new 16384)))
+         (c1 (res/ok-val (qv1/os-net-quic-apply-frame c0 port (qa/QUIC-SPACE-1RTT)
+                                                      (qv1/QFrmStream 0 1000 nil big) 50)))
+         (r-adj110 (feed-adj-ooo c1 port 17384 0 110))
+         ;; M1-1b: multiple adjacent out-of-order segments drain cleanly into one contiguous buffer.
+         (cd0 (make-est-quic-conn port))
+         (cd1 (res/ok-val (qv1/os-net-quic-apply-frame cd0 port (qa/QUIC-SPACE-1RTT)
+                                                       (qv1/QFrmStream 0 6 nil "CCC") 51)))
+         (cd2 (res/ok-val (qv1/os-net-quic-apply-frame cd1 port (qa/QUIC-SPACE-1RTT)
+                                                       (qv1/QFrmStream 0 3 nil "BBB") 52)))
+         (cd3 (res/ok-val (qv1/os-net-quic-apply-frame cd2 port (qa/QUIC-SPACE-1RTT)
+                                                       (qv1/QFrmStream 0 0 nil "AAA") 53)))
+         (st-d3 (get (qv1/quicconn-streams cd3) 0))
+         ;; M1-02: near-max 61-bit fixnum offset (2^60 - 6, where off + 8 wraps negative in fx+)
+         ;; must reject with ERR_PROTO in both APIs.
+         (near-max 1152921504606846970)
+         (e-reasm-ovf (reasm/os-net-quic-reasm-step 0 0 nil near-max "abcdefgh" 262144))
+         (e-stream-ovf (qv1/os-net-quic-apply-frame
+                         (make-est-quic-conn port) port (qa/QUIC-SPACE-1RTT)
+                         (qv1/QFrmStream 0 near-max nil "abcdefgh") 54)))
+    (chk (and (res/err-p r-adj110)
+              (equal (match r-adj110 ((res/Err e) e) (_ "")) (abi/net-err-proto))
+              (equal (qv1/quicstreamstate-rx-buf st-d3) "AAABBBCCC")
+              (null (qv1/quicstreamstate-rx-ooo st-d3))
+              (res/err-p e-reasm-ovf)
+              (equal (match e-reasm-ovf ((res/Err e) e) (_ "")) "ERR_PROTO")
+              (res/err-p e-stream-ovf)
+              (equal (match e-stream-ovf ((res/Err e) e) (_ "")) (abi/net-err-proto)))
+         "M1-1/M1-02: QUIC reasm bounds 110 adjacent OOO frames, drains contiguous chunks & rejects fixnum overflow"
+         ok)))
+
+;; Verify S2 (out-of-order STREAM reassembly), S3 (out-of-order CRYPTO reassembly), and S4 (RESET_STREAM).
+(def- test-s2-s3-s4-quic ((ok bool)) -> bool (!io)
+  (let* ((port (make-quic-port))
+         (c0 (make-est-quic-conn port))
+         ;; S2a: pkt 6 (off=1200, 50B, FIN=t) arrives BEFORE pkt 5 (off=0, 1200B, FIN=nil).
+         (p6 (repeat-byte 66 50 (strbuf-new 50)))
+         (p5 (repeat-byte 65 1200 (strbuf-new 1200)))
+         (c1 (res/ok-val (qv1/os-net-quic-apply-frame c0 port (qa/QUIC-SPACE-1RTT)
+                                                      (qv1/QFrmStream 0 1200 t p6) 10)))
+         (st1 (get (qv1/quicconn-streams c1) 0))
+         (c2 (res/ok-val (qv1/os-net-quic-apply-frame c1 port (qa/QUIC-SPACE-1RTT)
+                                                      (qv1/QFrmStream 0 0 nil p5) 11)))
+         (st2 (get (qv1/quicconn-streams c2) 0))
+         ;; Conflicting FIN at wrong final-size (1240 != 1250) rejected.
+         (e-fin-bad (qv1/os-net-quic-apply-frame c2 port (qa/QUIC-SPACE-1RTT)
+                                                 (qv1/QFrmStream 0 1240 t "") 12))
+         ;; S2b: 65 disjoint out-of-order gaps rejected (cap = 64).
+         (c-fresh (make-est-quic-conn port))
+         (r-64 (feed-ooo-gaps c-fresh port 0 64))
+         (r-65 (feed-ooo-gaps c-fresh port 0 65))
+         (ok (chk (and (fx= (qv1/quicstreamstate-rx-recvd st1) 0)
+                       (fx= (qv1/quicstreamstate-highest-rx-off st1) 1250)
+                       (fx= (qv1/quicflowstate-conn-rx-recvd (qv1/quicconn-flow c1)) 1250)
+                       (fx= (qv1/quicstreamstate-rx-recvd st2) 1250)
+                       (fx= (qv1/quicflowstate-conn-rx-recvd (qv1/quicconn-flow c2)) 1250)
+                       (equal (qv1/quicstreamstate-rx-buf st2) (cat p5 p6))
+                       (qv1/quicstreamstate-has-final st2)
+                       (fx= (qv1/quicstreamstate-final-size st2) 1250)
+                       (null (qv1/quicstreamstate-rx-ooo st2))
+                       (res/err-p e-fin-bad)
+                       (res/ok-p r-64)
+                       (res/err-p r-65))
+                  "S2: QUIC out-of-order STREAM reassembly, highest-off flow, FIN consistency & 64-gap cap" ok))
+         ;; S3: Out-of-order CRYPTO delivery (frag 3 off=12, frag 2 off=6, then frag 1 off=0).
+         (cc0 (make-est-quic-conn port))
+         (cc1 (res/ok-val (qv1/os-net-quic-apply-frame cc0 port (qa/QUIC-SPACE-HANDSHAKE)
+                                                       (qv1/QFrmCrypto 12 "CCC") 20)))
+         (after-f3 (qv1/quicspacestate-crypto-tx-buf (qv1/quicconn-hs-sp cc1)))
+         (cc2 (res/ok-val (qv1/os-net-quic-apply-frame cc1 port (qa/QUIC-SPACE-HANDSHAKE)
+                                                       (qv1/QFrmCrypto 6 "BBBBBB") 21)))
+         (after-f2 (qv1/quicspacestate-crypto-tx-buf (qv1/quicconn-hs-sp cc2)))
+         (cc3 (res/ok-val (qv1/os-net-quic-apply-frame cc2 port (qa/QUIC-SPACE-HANDSHAKE)
+                                                       (qv1/QFrmCrypto 0 "AAAAAA") 22)))
+         (after-f1 (qv1/quicspacestate-crypto-tx-buf (qv1/quicconn-hs-sp cc3)))
+         (e-cr-cap (qv1/os-net-quic-apply-frame cc3 port (qa/QUIC-SPACE-HANDSHAKE)
+                                                (qv1/QFrmCrypto 16380 "0123456789") 23))
+         (ok (chk (and (equal after-f3 "")
+                       (equal after-f2 "")
+                       (equal after-f1 "AAAAAABBBBBBCCC")
+                       (fx= (qv1/quicspacestate-crypto-rx-bytes (qv1/quicconn-hs-sp cc3)) 15)
+                       (null (qv1/quicspacestate-crypto-ooo (qv1/quicconn-hs-sp cc3)))
+                       (res/err-p e-cr-cap))
+                  "S3: QUIC out-of-order CRYPTO reassembly delivers contiguous prefix to tls-step & enforces cap" ok))
+         ;; S4: Retransmitted RESET_STREAM on untracked server-uni charges conn-rx-recvd strictly once
+         ;;     and enforces server-uni stream admission limit (3 crit + 4 unknown = 7 max).
+         (cr0 (make-est-quic-conn port))
+         (cr1 (res/ok-val (qv1/os-net-quic-apply-frame cr0 port (qa/QUIC-SPACE-1RTT)
+                                                       (qv1/QFrmResetStream 3 0 5000) 30)))
+         (cr2 (res/ok-val (qv1/os-net-quic-apply-frame cr1 port (qa/QUIC-SPACE-1RTT)
+                                                       (qv1/QFrmResetStream 3 0 5000) 31)))
+         (e-rst-chg (qv1/os-net-quic-apply-frame cr2 port (qa/QUIC-SPACE-1RTT)
+                                                 (qv1/QFrmResetStream 3 0 6000) 32))
+         (cu0 (make-est-quic-conn port))
+         (cu7 (reset-uni-loop cu0 port 0 7))
+         (cu8 (reset-uni-loop cu0 port 0 8))
+         (ok (chk (and (fx= (qv1/quicflowstate-conn-rx-recvd (qv1/quicconn-flow cr1)) 5000)
+                       (fx= (qv1/quicflowstate-conn-rx-recvd (qv1/quicconn-flow cr2)) 5000)
+                       (res/err-p e-rst-chg)
+                       (res/ok-p cu7)
+                       (res/err-p cu8))
+                  "S4: QUIC RESET_STREAM idempotent flow charging & server-uni stream admission cap" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 3. S5: TCP Server > 300 Sequential SYN-Cookie Handshakes & Replay Rejection
+;; ---------------------------------------------------------------------------
+
+;; Deterministic read-only SynCookiePort keyed on secret-epoch + 4-tuple + peer-isn.
+(def- make-test-cookie-port () -> srv/SynCookiePort
+  (let ((calc (lambda ((ep i64) (pport i64) (isn i64) (midx i64))
+                (ta/os-net-tcp-u32 (fxxor (fx* ep 2654435) (fx+ (fx* pport 4099) (fx+ isn midx)))))))
+    (srv/make-syncookieport
+      (lambda ((ep i64) (_dip str) (_dp i64) (_sip str) (sp i64)
+               (_iid i64) (_iep i64) (_lg i64) (isn i64) (midx i64))
+        (calc ep sp isn midx))
+      (lambda ((tag i64) (ep i64) (_dip str) (_dp i64) (_sip str) (sp i64)
+               (_iid i64) (_iep i64) (_lg i64) (isn i64))
+        (if (fx= tag (calc ep sp isn 3)) (cons t 3) (cons nil 0))))))
+
+;; Run n sequential SYN-cookie handshakes (SYN -> ACK -> accept -> retire), returning (ok . (tbl . last-tag)).
+(def- run-cookie-handshakes ((tbl srv/TcpSrvTable) (i i64) (n i64) (now-ms i64) (last-tag i64))
+  -> (pair bool (pair srv/TcpSrvTable i64))
+  (if (fx>= i n)
+    (cons t (cons tbl last-tag))
+    (let* ((step-ms (if (fx= (fxmod i 50) 0) (fx+ now-ms 1050) (fx+ now-ms 10)))
+           (pport (fx+ 20000 i))
+           (pisn (fx+ 100000 (fx* i 17)))
+           (live (srv/make-srvliveauth 1 1 1 1 0))
+           (so (srv/os-net-tcp-srv-on-syn tbl 1 live "10.0.0.2" pport pisn 999 1460 1 1 step-ms)))
+      (if (or (not (equal (srv/tcpsrvstepout-err-code so) ""))
+              (null (srv/tcpsrvstepout-cmds so)))
+        (cons nil (cons (srv/tcpsrvstepout-table so) last-tag))
+        (let* ((synack (car (srv/tcpsrvstepout-cmds so)))
+               (tag (match synack ((srv/SrvEmitSeg _ _ _ _ _ _ _ _ s _ _ _ _ _) s) (_ 0)))
+               (acc-auth (srv/make-srvacceptauth
+                           1 1 1 1 11 11 1 1 1 1 1 1 1000 6000000 0 0
+                           1 12 0 8 3 1 1 1 8 3 1 1 1))
+               (ao (srv/os-net-tcp-srv-on-ack
+                     (srv/tcpsrvstepout-table so) 1 acc-auth "10.0.0.2" pport
+                     (ta/os-net-tcp-u32 (fx+ pisn 1)) (ta/os-net-tcp-u32 (fx+ tag 1)) 1 1 step-ms)))
+          (if (not (equal (srv/tcpsrvstepout-err-code ao) ""))
+            (cons nil (cons (srv/tcpsrvstepout-table ao) tag))
+            (match (srv/os-net-tcp-srv-accept (srv/tcpsrvstepout-table ao) 1 acc-auth step-ms)
+              ((res/Err _e) (cons nil (cons (srv/tcpsrvstepout-table ao) tag)))
+              ((res/Ok pr)
+               (let ((tbl-clean (srv/os-net-tcp-srv-conn-retire
+                                  (car pr)
+                                  (fx- (srv/tcpsrvtable-next-tcp-id (car pr)) 1))))
+                 (run-cookie-handshakes tbl-clean (fx+ i 1) n step-ms tag))))))))))
+
+;; Verify S5: > 300 sequential SYN-cookie handshakes succeed via auto-rotation, replay still rejected,
+;; and 60 s clock tick rotates epoch automatically.
+(def- test-s5-tcp-srv-cookie-rotation ((ok bool)) -> bool (!io)
+  (let* ((tbl0 (srv/os-net-tcp-srv-table-new 4 64))
+         (la (srv/make-srvlistenauth
+               1 1 1 1 11 11 1 1 1 1 1 1 1000 6000000 0 0
+               1 4 0 8 3 16 0 8080 8090 4 16 8080 1 1 1 3 1 0))
+         (tbl1 (res/ok-val (srv/os-net-tcp-srv-listen-open
+                             tbl0 la 1 1 10 1 1 4 "10.0.0.1" 8080 1 1 1500
+                             t (make-test-cookie-port) 16 8 8 1000)))
+         (res310 (run-cookie-handshakes tbl1 0 310 1000 0))
+         (all-ok (car res310))
+         (tbl-end (car (cdr res310)))
+         (last-tag (cdr (cdr res310)))
+         ;; Attempt to replay handshake #309's exact cookie -> MUST be rejected with ERR_PERM!
+         (pport-rep (fx+ 20000 309))
+         (pisn-rep (fx+ 100000 (fx* 309 17)))
+         (rep-auth (srv/make-srvacceptauth
+                     1 1 1 1 11 11 1 1 1 1 1 1 20000 6000000 0 0
+                     1 12 0 8 3 1 1 1 8 3 1 1 1))
+         (rep-out (srv/os-net-tcp-srv-on-ack
+                    tbl-end 1 rep-auth "10.0.0.2" pport-rep
+                    (ta/os-net-tcp-u32 (fx+ pisn-rep 1)) (ta/os-net-tcp-u32 (fx+ last-tag 1))
+                    1 1 20000))
+         ;; Verify clock-driven 60 s auto-rotation advances cur-cookie-epoch on now-ms + 60000.
+         (ep-before (srv/tcplistener-cur-cookie-epoch (get (srv/tcpsrvtable-listeners tbl-end) 1)))
+         (t-rot (fx+ (srv/tcplistener-last-cookie-rotate-ms (get (srv/tcpsrvtable-listeners tbl-end) 1)) 60000))
+         (so-rot (srv/os-net-tcp-srv-on-syn tbl-end 1 (srv/make-srvliveauth 1 1 1 1 0)
+                                            "10.0.0.3" 33333 77777 999 1460 1 1 t-rot))
+         (ep-after (srv/tcplistener-cur-cookie-epoch
+                     (get (srv/tcpsrvtable-listeners (srv/tcpsrvstepout-table so-rot)) 1)))
+         ;; M1-01/M1-2: cookie minted at t = 1000 MUST be rejected at t = 130000 (>= 120 s idle).
+         (so-idle (srv/os-net-tcp-srv-on-syn tbl1 1 (srv/make-srvliveauth 1 1 1 1 0)
+                                             "10.0.0.9" 44444 88888 999 1460 1 1 1000))
+         (idle-tag (match (car (srv/tcpsrvstepout-cmds so-idle))
+                     ((srv/SrvEmitSeg _ _ _ _ _ _ _ _ s _ _ _ _ _) s) (_ 0)))
+         (idle-auth (srv/make-srvacceptauth
+                      1 1 1 1 11 11 1 1 1 1 1 1 130000 6000000 0 0
+                      1 12 0 8 3 1 1 1 8 3 1 1 1))
+         (ao-idle (srv/os-net-tcp-srv-on-ack
+                    (srv/tcpsrvstepout-table so-idle) 1 idle-auth "10.0.0.9" 44444
+                    (ta/os-net-tcp-u32 (fx+ 88888 1)) (ta/os-net-tcp-u32 (fx+ idle-tag 1))
+                    1 1 130000))
+         (lsn-idle (get (srv/tcpsrvtable-listeners (srv/tcpsrvstepout-table ao-idle)) 1)))
+    (chk (and all-ok
+              (equal (srv/tcpsrvstepout-err-code rep-out) "ERR_PERM")
+              (fx> ep-before 1)
+              (fx> ep-after ep-before)
+              (equal (srv/tcpsrvstepout-err-code ao-idle) "ERR_PERM")
+              (fx= (srv/tcplistener-cur-cookie-epoch lsn-idle) 3)
+              (fx= (srv/tcplistener-prev-cookie-epoch lsn-idle) 0))
+         "S5/M1-01: TCP server completes 310 SYN-cookie handshakes, blocks replay, rotates at 60 s & expires at 120 s"
+         ok)))
+
+;; ---------------------------------------------------------------------------
+;; 4. Deterministic Malformed / Adversarial Fuzz Suite Across Codecs & Tickets
+;; ---------------------------------------------------------------------------
+
+;; Fuzz HTTP/1.1 smuggling, H2 HPACK/window bombs, H3 QPACK/VLQ truncation, DNS compression loops,
+;; DoH/DoT truncation, and TabFetchTicket replay/expiry.
+(def- test-adversarial-fuzz ((ok bool)) -> bool (!io)
+  (let* (;; A. HTTP/1.1 smuggling: CL+TE conflict, duplicate conflicting CL, bare LF, truncated chunk.
+         (h1-clte (h1c/os-net-http1-codec-parse-all
+                    nil nil nil 4096
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" t))
+         (h1-dupcl (h1c/os-net-http1-codec-parse-all
+                     nil nil nil 4096
+                     "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcd" t))
+         (h1-barelf (h1c/os-net-http1-codec-parse-all
+                      nil nil nil 4096
+                      "HTTP/1.1 200 OK\nContent-Length: 2\n\nab" t))
+         (h1-trunc (h1c/os-net-http1-codec-parse-all
+                     nil nil nil 4096
+                     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab" t))
+         (ok (chk (and (match h1-clte ((h1c/CodecError _ _) t) (_ nil))
+                       (match h1-dupcl ((h1c/CodecError _ _) t) (_ nil))
+                       (match h1-barelf ((h1c/CodecError _ _) t) (_ nil))
+                       (match h1-trunc ((h1c/CodecError _ _) t) (_ nil)))
+                  "Fuzz/HTTP1: CL+TE, duplicate CL, bare LF, and truncated chunk rejected" ok))
+         ;; B. H2 HPACK integer overflow & WINDOW_UPDATE zero/overflow bombs.
+         (hpack-ovf (bytes-of '(127 255 255 255 255 255 255 255 255 255 255 255 1) (strbuf-new 13)))
+         (r-hp-ovf (h2/os-net-h2-hpack-decode-block (h2/os-net-h2-hpack-dyn-new 4096) hpack-ovf))
+         (c0 (res/ok-val (h2/os-net-h2-client-new 1000 (h2/H2-DOMAIN-POOL-BYTES))))
+         (r-wu0 (h2/os-net-h2-feed c0 (h2/os-net-h2-encode-frame (h2/H2-FRAME-WINDOW-UPDATE) 0 0 (u32-be 0)) 1001))
+         (r-wu-ovf (h2/os-net-h2-feed c0 (h2/os-net-h2-encode-window-update 0 2147483647) 1002))
+         (ok (chk (and (res/err-p r-hp-ovf)
+                       (not (h2/h2feedresult-ok r-wu0))
+                       (not (h2/h2feedresult-ok r-wu-ovf)))
+                  "Fuzz/H2: HPACK integer overflow & WINDOW_UPDATE zero/overflow rejected" ok))
+         ;; C. H3 VLQ truncation & QPACK static-only / invalid index bombs.
+         (vlq-t2 (h3/os-net-h3-vlq-decode (bytes-of '(64) (strbuf-new 1)) 0))
+         (vlq-t4 (h3/os-net-h3-vlq-decode (bytes-of '(128 1) (strbuf-new 2)) 0))
+         (vlq-t8 (h3/os-net-h3-vlq-decode (bytes-of '(192 1 2 3) (strbuf-new 4)) 0))
+         ;; QPACK block with non-zero Required Insert Count (byte 0 = 1) or out-of-range static index (>= 99).
+         (qp-ric (h3/os-net-h3-qpack-decode-static (bytes-of '(1 0) (strbuf-new 2))))
+         (qp-oob (h3/os-net-h3-qpack-decode-static (bytes-of '(0 0 255 60) (strbuf-new 4))))
+         (ok (chk (and (null vlq-t2) (null vlq-t4) (null vlq-t8)
+                       (res/err-p qp-ric) (res/err-p qp-oob))
+                  "Fuzz/H3: truncated VLQ, non-zero QPACK RIC & out-of-range static index rejected" ok))
+         ;; D. DNS compression pointer self-loop (0xC0 0x0C at offset 12) + DoH/DoT truncation.
+         (dns-loop (bytes-of '(18 52 129 128 0 1 0 1 0 0 0 0 192 12 0 1 0 1) (strbuf-new 18)))
+         (r-dns-loop (ndns/os-net-dns-validate-udp dns-loop "a.test" 4660 1232))
+         (r-doh-short (dsec/os-net-dns-sec-doh-validate-resp
+                        200 (list (cons "content-type" "application/dns-message"))
+                        "short" "a.test" 1 nil))
+         (dot-short (dsec/os-net-dns-sec-dot-decode-frame (bytes-of '(0 5 1 2 3 4 5) (strbuf-new 7)) 0))
+         (dot-big (dsec/os-net-dns-sec-dot-decode-frame (bytes-of '(16 1 0 0) (strbuf-new 4)) 0))
+         (dot-neg (dsec/os-net-dns-sec-dot-decode-frame (bytes-of '(0 12) (strbuf-new 2)) -1))
+         (dot-errs (and (match dot-short ((dsec/DotFrameErr _) t) (_ nil))
+                        (match dot-big ((dsec/DotFrameErr _) t) (_ nil))
+                        (match dot-neg ((dsec/DotFrameErr _) t) (_ nil))))
+         (ok (chk (and (res/err-p r-dns-loop) (res/err-p r-doh-short) dot-errs)
+                  "Fuzz/DNS+DoH+DoT: compression loop, short DoH body & bad DoT lengths rejected" ok))
+         ;; E. TabFetchTicket replay, cross-slot/stale-gen poll, and zero-progress expiry.
+         (svc0 (res/ok-val (nsvc/net-svc-boot 1 "seed-m1" 1)))
+         (tgen1 (nsvc/net-svc-live-principal-gen svc0 "tab-1"))
+         (reg1 (nsvc/net-svc-wasm-register-ticket svc0 "tab-1" tgen1 "nav-1" "https://a.test" 1 "https://a.test/x" "GET"))
+         (svc1 (car reg1))
+         (tid1 (cdr reg1))
+         (caller1 (nsvc/make-authtabcaller "tab-1" tgen1))
+         (caller-bad (nsvc/make-authtabcaller "tab-2" tgen1))
+         (r-del1 (nsvc/net-svc-wasm-deliver-gen-prov svc1 caller1 tid1 200 t nil "" nil "ok"))
+         (svc2 (res/ok-val r-del1))
+         ;; Replay delivery on already-terminal ticket -> ERR_STALE!
+         (r-replay (nsvc/net-svc-wasm-deliver-gen-prov svc2 caller1 tid1 200 t nil "" nil "ok"))
+         ;; Cross-slot poll -> uniform ERR_RIGHTS!
+         (p-bad (nsvc/net-svc-poll-ticket svc2 caller-bad tid1))
+         ;; Zero-progress expiry on a fresh ticket past TAB-DRAIN-DEADLINE-MS (5,000 ms).
+         (reg2 (nsvc/net-svc-wasm-register-ticket svc2 "tab-1" tgen1 "nav-2" "https://a.test" 2 "https://a.test/y" "GET"))
+         (svc3 (car reg2))
+         (tid2 (cdr reg2))
+         (zp1 (nsvc/net-svc-on-zero-progress svc3 tid2 2000 5000))
+         (zp2 (nsvc/net-svc-on-zero-progress (car zp1) tid2 7500 5000))
+         (tkt2 (nt/tab-table-get-ticket (nsvc/browsernetsvcstate-tab-table (car zp2)) tid2))
+         (ok (chk (and (res/ok-p r-del1)
+                       (res/err-p r-replay)
+                       (equal (match r-replay ((res/Err e) e) (_ "")) "ERR_STALE")
+                       (equal (cdr (cdr p-bad)) "ERR_RIGHTS")
+                       (not (null tkt2))
+                       (not (fx= (nt/tabfetchticket-terminal-status tkt2) (nt/TERM-ACTIVE))))
+                  "Fuzz/TabTicket: single-use delivery blocks replay, cross-slot poll denied & drain expiry fires" ok)))
+    ok))
+
+;; Entrypoint running all Track M1 adversarial security & fuzz checks.
+(def xa-cli-main () -> i64 (!io)
+  (let* ((ok t)
+         (ok (test-s1-h2-local-reset ok))
+         (ok (test-s2-s3-s4-quic ok))
+         (ok (test-quic-reasm-dos-and-overflow ok))
+         (ok (test-s5-tcp-srv-cookie-rotation ok))
+         (ok (test-adversarial-fuzz ok)))
+    (if ok
+      (progn (print "[PASS] run_os_net_fuzz_security_test: S1-S5 & adversarial fuzz checks passed") 0)
+      1)))
