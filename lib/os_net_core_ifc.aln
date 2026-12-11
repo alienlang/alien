@@ -57,6 +57,7 @@
     net-ifc-starter-relinquish net-ifc-note-respawn-refusal
     net-ifc-start-recovery net-ifc-on-resume net-ifc-hal-ready-p
     net-ifc-publish-up net-ifc-publish-up-hal
+    net-ifc-link-kind net-ifc-update-dynamic-ip
     ;; Pure IPv4 prefix & sliding rate-window helpers (link-layer independent, Sections 5.3, 5.4)
     NetRateWindow make-netratewindow netratewindow-p
     netratewindow-limit netratewindow-events
@@ -1074,6 +1075,88 @@
       (if (not (net-ifc-hal-ready-p st ifc ticket w))
         (make-ifcfsmresult nil "ERR_STATE" st ifc tbl (cs/net-outcome-clean "ERR_STATE" q) nil)
         (net-ifc-publish-up st ifc tbl ticket caller-opt))))
+
+  ;; Find NetInterfaceSpec by ifc-id in policy interface list, returning its link-kind or 0 if absent.
+  (def- ifc-spec-link-kind ((specs (list prof/NetInterfaceSpec)) (ifc-id i64)) -> i64
+    (cond
+      ((null specs) 0)
+      ((fx= (prof/netinterfacespec-ifc-id (car specs)) ifc-id)
+       (prof/netinterfacespec-link-kind (car specs)))
+      (t (ifc-spec-link-kind (cdr specs) ifc-id))))
+
+  ;; Look up the certified policy link-kind for ifc-id in NetBrokerState (0 if absent).
+  (def net-ifc-link-kind ((st cs/NetBrokerState) (ifc-id i64)) -> i64
+    (ifc-spec-link-kind (prof/netpolicy-interfaces (cs/netbrokerstate-policy st)) ifc-id))
+
+  ;; Read big-endian 16-bit hextet idx (0..7) from a 16-byte raw IPv6 string.
+  (def- dyn-v6-hextet ((b str) (idx i64)) -> i64
+    (let ((o (fxshl idx 1)))
+      (fxor (fxshl (byte b o) 8) (byte b (fx+ o 1)))))
+
+  ;; True iff v4 is "" (unassigned) or a 4 B PUBLIC (zone == 3) or CGNAT 100.64.0.0/10 address
+  ;; (aligned with wwan-validate-modem-ip: rejects RFC-1918, DENY, and LOOPBACK).
+  (def- dyn-wwan-v4-ok-p ((v4 str)) -> bool
+    (cond
+      ((equal v4 "") t)
+      ((not (fx= (len v4) 4)) nil)
+      (t
+       (let* ((a (byte v4 0)) (b (byte v4 1)) (c (byte v4 2)) (d (byte v4 3))
+              (z (acc/os-net-zone-v4 a b c d)))
+         (or (fx= z 3)
+             (and (fx= z 2) (fx= a 100) (fx>= b 64) (fx<= b 127)))))))
+
+  ;; True iff v6 is "" (unassigned) or a 16 B PUBLIC (zone == 3) global unicast address
+  ;; (aligned with wwan-validate-modem-ip: rejects ULA, link-local, loopback, multicast, mapped, NAT64).
+  (def- dyn-wwan-v6-ok-p ((v6 str)) -> bool
+    (cond
+      ((equal v6 "") t)
+      ((not (fx= (len v6) 16)) nil)
+      (t
+       (let* ((h0 (dyn-v6-hextet v6 0)) (h1 (dyn-v6-hextet v6 1))
+              (h2 (dyn-v6-hextet v6 2)) (h3 (dyn-v6-hextet v6 3))
+              (h4 (dyn-v6-hextet v6 4)) (h5 (dyn-v6-hextet v6 5))
+              (h6 (dyn-v6-hextet v6 6)) (h7 (dyn-v6-hextet v6 7))
+              (is-mapped (and (acc/os-net-v6-zero80-p h0 h1 h2 h3 h4) (fx= h5 65535)))
+              (is-nat64 (and (fx= h0 100) (fx= h1 65435) (fx= h2 0) (fx= h3 0) (fx= h4 0) (fx= h5 0)))
+              (z (acc/os-net-zone-v6 h0 h1 h2 h3 h4 h5 h6 h7)))
+         (and (not is-mapped) (not is-nat64) (fx= z 3))))))
+
+  ;; Update dynamic point-to-point IPv4/IPv6 addresses on an UP link_kind = 2 (IP_WWAN) interface,
+  ;; enforcing non-quarantined broker state, APN allowed-families, strict PUBLIC/CGNAT filters,
+  ;; zero on-link prefix lengths, and ifc-epoch + 1 (v3 Section 1.1 seam (c)).
+  (def net-ifc-update-dynamic-ip ((st cs/NetBrokerState) (ifc-id i64) (allowed-families i64)
+                                  (new-v4 str) (new-v6 str)) -> (res/Result cs/NetBrokerState str)
+    (let ((ifcs (cs/netbrokerstate-ifcs st)))
+      (cond
+        ((core/net-quarantined-p st)
+         (res/Err "ERR_STATE: broker_quarantined"))
+        ((not (has ifcs ifc-id))
+         (res/Err "ERR_ENOENT"))
+        ((not (fx= (net-ifc-link-kind st ifc-id) 2))
+         (res/Err "ERR_KIND: dynamic_ip_wwan_only"))
+        ((not (cs/netinterfacestate-ifc-up (get ifcs ifc-id)))
+         (res/Err "ERR_STATE: ifc_down"))
+        ((and (not (equal new-v4 ""))
+              (not (or (fx= allowed-families 4) (fx= allowed-families 10))))
+         (res/Err "ERR_RIGHTS: ipv4_disallowed_by_apn"))
+        ((and (not (equal new-v6 ""))
+              (not (or (fx= allowed-families 6) (fx= allowed-families 10))))
+         (res/Err "ERR_RIGHTS: ipv6_disallowed_by_apn"))
+        ((not (dyn-wwan-v4-ok-p new-v4))
+         (res/Err "ERR_ARG: invalid_dynamic_v4"))
+        ((not (dyn-wwan-v6-ok-p new-v6))
+         (res/Err "ERR_ARG: invalid_dynamic_v6"))
+        (t
+         (let* ((is (get ifcs ifc-id))
+                (old-ep (cs/netinterfacestate-ifc-epoch is)))
+           (if (fx>= old-ep (cs/NET-MAX-ID))
+             (res/Err "ERR_LIMIT: ifc_epoch_exhausted")
+             (let* ((is2 (cs/make-netinterfacestate-v4
+                           ifc-id (fx+ old-ep 1) t
+                           new-v4 0 (cs/netinterfacestate-mtu is)
+                           (fx= (len new-v6) 16) new-v6 0 "" ""))
+                    (ifcs2 (put ifcs ifc-id is2)))
+               (res/Ok (broker-with-ifcs-gen st ifcs2 (cs/netbrokerstate-next-gen st))))))))))
 
 
   ;; ---------------------------------------------------------------------------
