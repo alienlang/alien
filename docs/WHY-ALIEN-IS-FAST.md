@@ -1,0 +1,409 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-lang-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-lang-banner-light.svg">
+    <img src="assets/alien-lang-banner-light.svg" alt="Why Alien Is Fast: Architecture, Techniques, Philosophies, and Methodologies" width="440">
+  </picture>
+</p>
+
+# Why Alien Is Fast: Architecture, Techniques, Philosophies, and Methodologies
+
+[Docs Index](README.md) · [Language Guide](language-guide.md) · [All Benchmarks](benchmarks.md) · [Compiler Internals](internals.md) · [AIR Reference](AIR.md) · [Verification & Security](verification-and-security.md)
+
+> **Core Thesis:** Alien is fast because three compounding multipliers reinforce one another across every layer of the stack:
+>
+> 1. **Language and compiler co-design:** Strict purity, immutability, affine uniqueness (`!T`), and a self-hosted direct-to-machine-code compiler eliminate the classic managed-runtime tax.
+> 2. **Full-stack vertical integration:** Eliminating serialization, FFI, GC, and process-boundary overhead from GPU ML kernels down to bare-metal OS leaves and zero-import Wasm32 apps.
+> 3. **Continuous AI-driven performance engineering:** Frontier AI models excelling at low-level compiler optimization and bottleneck hunting, persistent parallel performance swarms, a Benchmark-#1 ceiling-or-win discipline, proof-backed velocity, and independent cross-model adversarial review.
+
+Every technical mechanism, file path, symbol name, and benchmark result below is grounded directly in the live repository and its checked-in `bench/**/results*.json` snapshots (see [`benchmarks.md`](benchmarks.md) for full methodology and reproduction commands).
+
+---
+
+## 1. First-Principles Philosophies
+
+### Purity and Strict Immutability Turn Safety Into Speed
+
+Most managed runtimes pay a permanent tax for mutability: concurrent GC write barriers on every pointer store, conservative alias analysis that blocks optimization, and locks or defensive copies across threads. Alien eliminates those taxes at the language boundary:
+
+- **Direct SSA without `mem2reg` ([`AIR.md`](AIR.md)):** Without mutable globals or `setq`/`while` loops, `let` bindings are already SSA values, `if`/`match` joins map straight to block parameters, and self-tail recursion lowers directly to loop jumps.
+- **Zero heap write barriers in user code:** Lowered user code emits zero GC write barriers (`l.store.wb` appears only inside FBIP in-place mutations and runtime helpers).
+- **Alias-free immutable loads (`l.load.imm`):** Immutable field loads omit AIR's implicit memory-order token, unlocking aggressive GVN, CSE, and hoisting across ordinary operations without fragile C-style alias analysis.
+- **Lock-free, zero-copy parallelism (`--caps none`):** Statically enforced purity lets `pmap`, `par-let`, `pmap-vec`, and `pfold` share immutable inputs across threads with zero locks, zero mutexes, and zero defensive copies.
+
+### Affine Uniqueness (`!T`) and Borrows (`&T`): Value Semantics With In-Place Machine Code
+
+Immutability alone would still pay copy overhead on container updates. Alien closes that gap through **Functional-But-In-Place (FBIP)** linear ownership ([`xa_comp_o2_fbip.aln`](../src/xa_comp_o2_fbip.aln), [`xa_comp_borrow.aln`](../src/xa_comp_borrow.aln)):
+
+- **Compile-time single ownership:** Affine containers (`!vec`, `!map`, `!strbuf`, `!u8-vec`, `!i32-vec`, `!i64-vec`, `!f32-vec`, `!f64-vec`) lower updates to destructive in-place reuse ops (`h.vec.set.reuse`, `h.map.put.reuse`, `h.rev.reuse`, `rt_fbip_strbuf_to_str`).
+- **Zero GC tracing on packed scalars:** Homogeneous packed vectors store raw unboxed scalars with zero GC scanning and zero write barriers even in old space.
+- **Concurrent read-only borrows (`&T`):** Carried across separate compilation units (`UNIQ_BORROW`), `&T` lets `par-let` branches read an outer `!T` concurrently without cloning while preserving in-place FBIP ownership after the join.
+
+### One Compact Self-Hosted Compiler, Direct Machine Code, Zero External Toolchain
+
+Alien compiles itself and user programs through a single modular self-hosted compiler (assembled into [`xa_compiler_all.aln`](../src/xa_compiler_all.aln); see [`internals.md`](internals.md) for the live module inventory) with **zero LLVM, GCC, `as`, `ld`, or `libc` dependencies**:
+
+- **Direct multi-target emission ([`MULTI-TARGET.md`](MULTI-TARGET.md)):** One pipeline (`AST -> AIR-H -> AIR-L -> target MIR -> raw machine bytes`) emits static Linux ELF64, relocatable ELF64, Apple Mach-O 64, Win64 COFF64, WebAssembly (`wasm32`), authenticated `XAO7`/`XAO8` objects, and in-process W^X JIT buffers directly.
+- **Preassembled x86-64 runtime template shards ([`xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln)):** Runtime routines link directly as preassembled machine-code shards instead of being re-lowered on every compile.
+- **Cold compile speed ([`bench/results.json`](../bench/results.json), `mini_alien.aln`):**
+  - Alien `-O1`: **39.63 ms** (**1.82x** faster than Go, **24.28x** faster than `gcc -O2`, **58.13x** faster than `rustc -O`).
+  - Alien `-O2`: **104.10 ms** (**9.24x** faster than `gcc -O2`, **22.13x** faster than `rustc -O`).
+
+### Pay Only for What You Use (Zero Ambient Runtime Tax)
+
+- **Default whole-program tree-shaking (`--shake`):** Prunes unreachable user functions, runtime routines, `.data` records, closures, and trampolines before code emission (`xa-shake-mod-opts`, `xa-air-rt-shake-scan-mod-fns`, [`xa_be_wasm_diet.aln`](../src/xa_be_wasm_diet.aln)).
+- **Mechanically enforced zero-bloat closures:**
+  - Hello World carries **0** crypto symbols (`HELLO_WORLD_CRYPTO_SYMS=0`).
+  - Wired AlienOS builds carry **0** wireless modules.
+  - Cold AlienBrowser Wasm32 (**472.1 KiB** gz9) carries **0/34** JS, media, PDF, or studio modules.
+  - Default binaries pay **0** ACR scheduler or preemption poll overhead unless `--acr` is requested.
+- **No runtime interop bridges:**
+  - Alien-ML executes natively in compiled Alien plus C11/CUDA with zero Python, GIL, or PyTorch runtime bridge.
+  - AlienTouch compiles straight to ARM64 and Wasm32 with zero JS bridge.
+  - AlienWeb and AlienMVC talk to AlienDB in-process over ACR actors with zero TCP, SQL, or ORM serialization boundary.
+
+### Static Semantics and Formal Verification Unlock Speed
+
+In Alien, verification does not compete with optimization; it makes aggressive optimization safe:
+
+- **Static types eliminate runtime checks:** Length-indexed vectors (`(vec T N)`, `(vec T (+ M N))`), closed-world `def-` helpers, and compile-time `trait`/`impl` monomorphization remove bounds checks, type guards, and vtable calls.
+- **Verifiers unlock low-level compiler wins ([`verification-and-security.md`](verification-and-security.md)):**
+  - `alien-ir-verify` enforces MIR and GC-rooting soundness so call-free leaves can safely unlock pinned GC heap registers (`r12`/`r13`).
+  - [`gpu_bank_check.aln`](../lib/ml/gpu_bank_check.aln) statically catches and eliminates 32-way GPU shared-memory bank conflicts.
+  - `alien-opt` ([`xa_opt.aln`](../tools/xa_opt.aln)) applies **53** Lean-4-proved algebraic and stream-fusion rewrite laws in parallel.
+  - Thousands of machine-checked Lean 4.36.0 theorems (`0 sorry`, `0 axiom`; live public/total inventory in [`verification-and-security.md`](verification-and-security.md#complete-lean-4-verification-inventory)) certify compiler, ACR, OS, crypto, DB, DW, ML, browser, touch, games, audio, and media invariants.
+- **Architectural precision note:** Arbitrary Lean 4 `requires`/`ensures` contracts are erased before AIR lowering ([`xa_air_lower.aln`](../src/xa_air_lower.aln)) so they carry zero runtime cost in release builds (checked only under `--check-contracts`). Machine-code bounds-check elimination comes from length-indexed vector types, pinned AIR `h.refine` facts, and `-O2` counted-loop versioning.
+
+---
+
+## 2. Language, Compiler, Optimizer, and Direct Backends
+
+### Compact Tagged Representation and Unboxed Data
+
+- **61-bit tagged words with tag-folded addressing ([`xa_air.aln`](../src/xa_air.aln)):**
+  - 3-bit low tags: `0` fixnum (`n<<3`), `1` pair, `2` string, `3` symbol, `4` closure, `5` boxed-other, `6` BigInt, `7` immediate.
+  - Tags fold directly into x86-64 ModRM/SIB displacements (`[p+7]`, `[p+15]`, `[v+11+8i]`) and AArch64 unscaled `ldur`/`stur` offsets with zero untag instructions.
+- **Unboxed structs and vectors:** `SUBTAG_RAW_F64_STRUCT` (header kind `120`), `SUBTAG_RAW_I64_STRUCT` (kind `152`), and packed vectors (`f64-vec`, `f32-vec`, `i64-vec`, `i32-vec`, `u8-vec`) keep raw scalars contiguous with zero per-element boxing.
+- **Closed-world `def-` functions:** Enable parameter/return guard elision, interprocedural BCE, dead-code elimination, and raw unboxed `f64` calls.
+
+### Two-Tier, Parallel, and Cached Compilation Pipeline
+
+- **Two-tier compilation ([`xa_comp_o2.aln`](../src/xa_comp_o2.aln), [`xa_comp_mod_m4b.aln`](../src/xa_comp_mod_m4b.aln)):**
+  - `-O1` delivers sub-40 ms cold builds while still running guard elision, unboxed `f64`, GVN, LICM, and hole-aware linear-scan RA.
+  - `-O2` adds single-pass cached AST analysis, 4/8/16-worker parallel AST rewriting, and full loop, SROA, and SIMD passes.
+- **Deterministic parallel per-chunk codegen ([`xa_comp_mod.aln`](../src/xa_comp_mod.aln)):** Modules with `>= 64` functions split into 4 `pmap-vec` chunks (`8` at `>= 160` functions) with disjoint label ranges, preserving the exact byte-identical **Stage-2 == Stage-3** fixed point (the compiler compiles itself twice into byte-identical binaries).
+- **Two-tier Macro Expansion Cache ([`xa_comp_mod_macro.aln`](../src/xa_comp_mod_macro.aln)):** Content-hash caches Tier-1 private-macro modules and Tier-2 whole-program expansions with native SHA-256 checks and zero sandbox subprocess forks on hit.
+- **Incremental `XAO7`/`XAO8` linker & `--mod-cache` ([`xa_comp_mod_xao.aln`](../src/xa_comp_mod_xao.aln), [`xa_xao_linker.aln`](../tools/xa_xao_linker.aln)):** HMAC-SHA256-authenticated per-module objects link in parallel (`alien-link`) with verified cross-unit guard-eliding entries; `--mod-cache` caches frontend and single-output builds across Linux ELF, Apple Mach-O, and Wasm32.
+- **Warm `AF_UNIX` daemon (`--fast`, `--eval-fast`) & parallel E-graph optimizer ([`xa_opt.aln`](../tools/xa_opt.aln)):** Eliminates startup latency on iterative loops and accelerates equality saturation **1.88x-2.39x** via `!map`, `with-arena`, and 4-chunk `pmap-vec`.
+
+### AIR-H and AIR-L Optimization Passes
+
+- **Pinned `h.refine` / `vtag` facts & verified twins ([`xa_air_opt_airh.aln`](../src/xa_air_opt_airh.aln), [`xa_air_lower_h2l_flow.aln`](../src/xa_air_lower_h2l_flow.aln)):**
+  - Flow-sensitive facts (`kind`, `tag`, `fix`, `range`, `len-of`, `len-lin`, `shape`, `nonzero`, `unique`, `young`) attach via pinned `h.refine` instructions that cannot float above their justifying check edge.
+  - Certified `len-lin` and `shape` relations emit guard-free twin functions (`__air_u_<name>`) and drive length-indexed BCE (`xa-air-h2l-bce-eqlen`).
+- **Known-bits abstract interpretation ([`xa_air_opt_kb.aln`](../src/xa_air_opt_kb.aln)):** Tracks `(src, shift, mask, lo, hi)` and literal string lengths (`slen`), eliminating constant-table bounds checks (e.g., `(byte tbl (fxand x 255))`) and collapsing redundant tagged-fixnum shift-mask chains.
+- **Unboxed `f64` everywhere ([`xa_air_lower_dual.aln`](../src/xa_air_lower_dual.aln), [`xa_air_opt_licm.aln`](../src/xa_air_opt_licm.aln)):**
+  - Loop-carried and join `f64` values stay in FP registers; exported `f64` functions emit dual entries (`__air_lam_<name>_f64` raw worker plus boxed wrapper).
+  - Closed-world `raw-f64-v2` passes up to 32 raw `f64` args; `raw-mv` returns `2..8` typed values in GPR+FP registers.
+  - `xa-air-opt-licm-sink-fn` sinks cold `f64` boxes off hot paths; `xa-air-opt-l-fminmax-fn` fuses branchless `l.fmin`/`l.fmax`.
+- **Multi-round SROA, HOF specialization & IPA ([`xa_air_opt_sroa.aln`](../src/xa_air_opt_sroa.aln), [`xa_air_opt_ipa.aln`](../src/xa_air_opt_ipa.aln), [`xa_air_opt_ipa_ret.aln`](../src/xa_air_opt_ipa_ret.aln)):**
+  - Up to 4 nested rounds of SROA scalarize non-escaping pairs, structs, tuples, ADTs, and phi-groups.
+  - Return-value SROA (`xa-air-ipa-ret-sroa`) returns fresh pairs, structs, and `Result` values in registers.
+  - Escape-free closures devirtualize, HOFs specialize per callee (`xa-air-ipa-spec-hof`), and leaf loops inline directly.
+- **Availability GVN & register-pressure-budgeted LICM ([`xa_air_opt_airl_b.aln`](../src/xa_air_opt_airl_b.aln), [`xa_air_opt_licm.aln`](../src/xa_air_opt_licm.aln)):** Cold-block-aware GVN eliminates duplicate `vtag` checks, fixnum compares, and immutable byte loads; LICM hoists invariant ALU, float, length loads, and constants under an explicit `<= 8` live register budget.
+- **Counted-loop BCE, writable versioning & window BCE ([`xa_air_opt_loop.aln`](../src/xa_air_opt_loop.aln), [`xa_air_opt_loop_bw.aln`](../src/xa_air_opt_loop_bw.aln), [`xa_air_opt_pwf.aln`](../src/xa_air_opt_pwf.aln)):**
+  - Versions innermost counted loops behind one non-trapping range dispatch for affine indices, hoisting bounds checks, IV overflow checks, and FBIP `rt_w1d_vec_writable` probes.
+  - Coalesces straight-line offset runs (`v[3i]..v[3i+2]`) into one min/max guard and threads 1-bit loop-carried writability flags across `!vec`/`!strbuf` chains.
+- **Cross-target SIMD auto-vectorization & 5-type SLP ([`xa_air_opt_loop_vec.aln`](../src/xa_air_opt_loop_vec.aln), [`xa_air_opt_loop_slp.aln`](../src/xa_air_opt_loop_slp.aln)):**
+  - Auto-vectorizes reductions (`v16i8`, `v2i64`, `v4i32` dot), elementwise maps (`f64`/`f32`/`i64`/`i32`/`u8`), clamp trees, and unrolled multi-store loops.
+  - Emits 256-bit AVX2+FMA3 on x86-64, unconditionally legalized to 2x128-bit NEON (`ldp`/`stp q` pairing) on AArch64 and 2x128-bit SIMD128 (paired `offset=16` bounds-check fusion) on Wasm32.
+- **O(1) `case` dispatch ([`xa_air_lower_plan.aln`](../src/xa_air_lower_plan.aln)):** Compiles symbol `case` into multiplicative perfect-hash tables (up to 256 slots) and fixnum `case` into dense jump tables or balanced BSTs.
+
+### Shared Register Allocator and Multi-Target Direct Backends
+
+- **Hole-aware linear-scan MIR RA ([`xa_air_ra.aln`](../src/xa_air_ra.aln), [`xa_air_ra_alloc.aln`](../src/xa_air_ra_alloc.aln)):** Exact lifetime holes, loop-depth-weighted spill costs, relocation before eviction, edge-weighted coalescing, lookahead chain hints, constant rematerialization, and cold-safepoint save plans that keep hot caller-saved registers live across `l.alloc` slow paths.
+- **x86-64 direct encoder ([`xa_ir_asm.aln`](../src/xa_ir_asm.aln), [`xa_be_x64_peep.aln`](../src/xa_be_x64_peep.aln)):**
+  - Encodes x86-64 scalar, AVX2, FMA3, F16C, SHA-NI, VAES, AVX-512 crypto leaves, and SIMD byte-lane media leaves directly to ELF64, `XAO7`/`XAO8`, or W^X JIT.
+  - Applies streaming peepholes, SIB FP loads, read-modify-write ops, `tzcnt`/`ror` idioms, `align32` hot leaves, `r12`/`r13` NHR register unlocking, IPRA clobber masks for Typed Alien-S leaves, and dynamic `-O2` running GC-slot counts (`xa-gcd-run`).
+- **AArch64 & Apple Mach-O ([`xa_be_a64_peep.aln`](../src/xa_be_a64_peep.aln), [`xa_obj_macho.aln`](../src/xa_obj_macho.aln)):** Direct ARMv8-A encoder, `ldp`/`stp q` NEON pairing, NHR frameless call-graph fixpoint, `cbz`/`cbnz`/`csel` fusion, and ARMv8.1-A LSE atomics (`--a64-lse`).
+- **WebAssembly ([`xa_be_wasm_cfg.aln`](../src/xa_be_wasm_cfg.aln), [`xa_be_wasm_diet.aln`](../src/xa_be_wasm_diet.aln), [`xa_be_wasm_vec.aln`](../src/xa_be_wasm_vec.aln), [`xa_obj_wasm.aln`](../src/xa_obj_wasm.aln)):**
+  - Structured CFG lowering eliminates `$pc` `br_table` dispatchers on reducible loops and applies forward-meet bounds-check elimination.
+  - `--wasm-compact` plus `--wasm-strip` diet shrinks `hello.wasm` to **3,568 B** raw (**1,962 B** gzipped).
+  - Globally hash-consed 8B/cell static-quote DAGs unpack lazily into `.bss` with zero nursery churn.
+  - Native `0xFD` `v128` SIMD128 lowering covers auto-vectorized loops and SIMD byte-lane media leaves.
+
+### Runtime, Typed Alien-S, Zero-Stack-Map GC, Arenas, and SWAR Symtab
+
+- **Typed Alien-S portable leaves ([`xa_air_rt_expand.aln`](../src/xa_air_rt_expand.aln), [`ALIEN-S.md`](ALIEN-S.md)):** No-GC raw `i64` plus borrowed `(slice u8 [mut])` leaf dialect with automatic difference-constraint BCE, loop versioning, and zero MIR safepoints, powering hot byte/string kernels (`rt_w1d_cmp_bytes`, `rt_w1d_find_byte_raw`) and bare-metal OS/HAL/FS leaves.
+- **Counted-slot precise GC with pinned `hp`/`hl` registers ([`xa_air_rt_w1_sys_gc.aln`](../src/xa_air_rt_w1_sys_gc.aln)):**
+  - Inline bump allocation takes 3-5 instructions using pinned registers (`r12`/`r13` x86-64, `x27`/`x26` AArch64).
+  - Precise collection needs zero stack maps (each GC frame records slot count `N` at `[fp-8]`; pure leaves stay frameless `N=0`).
+  - Per-thread private heaps eliminate global stop-the-world pauses.
+  - Post-init globals freeze into immortal read-only memory (`0` static roots scanned); leaves `>= 256 KiB` promote into non-moving Large-Object Space.
+- **Scoped pure bump arenas `(with-arena ...)`:** 64-deep thread-local bump stack with `MAP_NORESERVE` nursery expansion; normal exit runs Cheney evacuation on only the live return value and rewinds `hp` in O(1), reclaiming all temporaries without running GC.
+- **16,384-bucket lock-free SWAR symbol table ([`xa_air_rt_core_str.aln`](../src/xa_air_rt_core_str.aln)):** Lock-free reads with 8-byte SWAR ASCII-lowercase compares, `getrandom`-keyed `wymix` hashing, and a young-symbol bitmap so minor GC sweeps only dirty buckets.
+
+### Verified Core Benchmark Evidence ([`bench/results.json`](../bench/results.json))
+
+- **Compile time (`mini_alien.aln`):**
+  - Alien `-O1`: **39.63 ms** (**1.82x** Go, **24.28x** `gcc -O2`, **58.13x** `rustc -O`).
+  - Alien `-O2`: **104.10 ms** (**9.24x** `gcc -O2`, **22.13x** `rustc -O`).
+- **Steady-state runtime (`mini_alien.*`, bit-identical output):**
+  - `parse-audit` (2.95M AST nodes): **152.42 ms** (**1.16x** Go, **1.29x** C `-O2`, **2.32x** Rust `-O`, **15.00x** Python).
+  - `eval-symbolic` (50k TCO + closures + HAMT): **9.54 ms** (**1.29x** C `-O2`, **1.96x** Rust `-O`, **2.35x** Go, **34.29x** Python).
+  - `parallel-batch` (72 files, 6.13M nodes, 4 workers): **24.96 ms** (**2.75x** C `-O2`, **3.22x** Go, **5.63x** Rust `-O`, **40.79x** Python).
+- **Static zero-libc binary size:**
+  - `mini_alien`: **362.9 KB** (`-O1`) / **371.4 KB** (`-O2`) (**~15x** smaller than Go `5.65 MB`, **~29x** smaller than Rust `10.84 MB`).
+  - Bare static zero-libc CLI binary: **13.8 KB** (`x86-64`) and **9.2 KB** (`aarch64`).
+- **Token compactness & formal surface (`mini_alien.*`):**
+  - **11,964** est. LLM tokens (**1.00x**), smaller than Python (`1.03x`), Erlang (`1.30x`), Node (`1.47x`), Go (`1.53x`), Rust (`1.84x`), and C11 (`1.88x`).
+  - **0** static safety hazards; **3.81 ms** Lean 4 extraction requiring **5.09x** less handwritten proof LOC and **53x** fewer hypotheses than C11.
+
+---
+
+## 3. Concurrency (`--acr`), Zero-GC Stdlib, and Built-In Cryptography
+
+### M:N Preemptive Green Actors (`--acr`) and Zero-Copy Fork-Join
+
+- **Zero-syscall context switches ([`xa_acr_x64_switch.aln`](../src/xa_acr_x64_switch.aln), [`xa_acr_a64_switch.aln`](../src/xa_acr_a64_switch.aln)):** Saves a 56-byte callee-saved frame and switches Thread Context via a single 5-byte `wrgsbase` (`HWCAP2_FSGSBASE`) on x86-64 or pinned `x28` on AArch64, cutting `pingpong` from `216 ns/hop` to **70.98 ns/hop**.
+- **3-instruction reduction polls ([`xa_acr_pass.aln`](../src/xa_acr_pass.aln)):** Post-RA CFG verification (`PreemptSafe.lean`) guarantees bounded preemption with zero poll-free cycles.
+- **256-slot Split Chase-Lev work-stealing deque ([`xa_acr_compile.aln`](../src/xa_acr_compile.aln), [`xa_acr_runtime_sched.aln`](../src/xa_acr_runtime_sched.aln)):** Cache-line-separated `CL_TOP`/`CL_SPLIT`/`CL_BOT` keep up to 8 items private for fence-free local pops and zero-atomic empty checks while publishing immediately whenever any peer sleeps.
+- **Direct actor-to-actor handoff & sub-KiB template-delta parking:** `runnext` LIFO direct handoff skips the scheduler stack on untimed `recv`, lock-free Treiber lanes handle fan-in, and parked actors detach their 128 KiB TC into compact template-delta images (`0.61-0.65 KiB/actor` at 50k-500k live actors).
+- **Zero-copy messaging & `mremap` page transfers ([`acr_linear.aln`](../lib/acr_linear.aln)):** Immutable binaries `>= 4 KiB` share atomically ref-counted `SHARED_BIN` buffers; sending affine `!i64-vec`/`!f64-vec` `>= 64 KiB` transfers whole 4 KiB pages via Linux `mremap(MREMAP_MAYMOVE | MREMAP_DONTUNMAP)`.
+- **Per-worker `epoll` shards & opt-in `io_uring` ([`xa_acr_uring_pbuf.aln`](../src/xa_acr_uring_pbuf.aln), [`ACR.md`](ACR.md)):**
+  - Generational socket tables use asymmetric `sys_membarrier` hazard pins (zero atomic RMW on hot borrows).
+  - Opt-in `SINGLE_ISSUER | DEFER_TASKRUN` `io_uring` with 256-entry provided buffer rings reaches **481.6k req/s** keep-alive HTTP (**1.087x** over `epoll`).
+- **Verified concurrency results ([`conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`proto_bench/results.json`](../bench/acr/proto_bench/results.json)):**
+  - `pingpong`: **70.98 ns/hop** (**2.23x** Go, **5.22x** Erlang, **85x-97x** OS threads).
+  - `ring` (1,000 actors): **95.47 ns/hop** (**2.02x** Go, **5.06x** Erlang).
+  - `fanout` (50k live actors): **37.37 ms** at **0.61 KiB/actor** (**2.72x** faster and **4.55x** less RSS than Go).
+  - `scale-500k` (500k live actors): **379.9 ms** at **0.65 KiB/actor** (**4.35x** less RSS than Go).
+  - `https` (TLS 1.3): **240.5k req/s** (**1.48x** Go).
+  - `grpc-tls`: **138.3k calls/s** (**2.03x** Go, **3.04x** lower p99).
+  - `grpc-h2c`: **162.7k calls/s** (**2.43x** Go).
+  - `raft` (3 replicas): **95.0k commits/s** (**1.17x** Go).
+  - Stock 8-core `pmap` scaling: **4.1x-7.1x**.
+
+### Pure Zero-GC Stdlib Codecs ([`lib/`](../lib/README.md))
+
+All core codecs compile under `--caps none --strict-types` using one zero-GC toolkit: affine `!strbuf` with inline word pushes and zero-copy freeze, inline unboxed `bytes-u16/32/56-at` reads, AVX2/SSE2/NEON byte scanners, unboxed `(values ...)` multi-value register returns, flat `!i32-vec`/`!i64-vec` arenas, and scoped `(with-arena ...)`:
+
+- **JSON ([`json.aln`](../lib/json.aln), [`json_scan.aln`](../lib/json_scan.aln)):** AVX2/SSE2 `bytes-find-json-special` returns direct `sub` slices for unescaped UTF-8 strings, allocating a `!strbuf` only on backslash escapes.
+- **WebSocket ([`websocket.aln`](../lib/websocket.aln)):** `mask-28` masks 28 octets/iteration via four 7-byte SWAR `u56` XORs in 5 registers.
+- **ASN.1/DER ([`asn1.aln`](../lib/asn1.aln)):** Two-pass `Plan` computes exact lengths and DER SET sort order before emitting into one pre-sized `!strbuf`.
+- **Cron ([`cron.aln`](../lib/cron.aln)):** Compiles schedules into 5 raw 6-field `i64` bitmask structs for O(1) `fxand`/`fxshl` matching.
+- **CDCL SAT ([`sat.aln`](../lib/sat.aln), [`sat_arena.aln`](../lib/sat_arena.aln)):** Packs the entire solver state (watch lists, trail, EVSIDS heap, clauses, DRAT log) into one flat affine `!i32-vec` with zero bytes allocated between conflicts.
+- **TSDB, Protobuf, DNS, HTTP/2, Raft & SQLite ([`tsdb.aln`](../lib/tsdb.aln), [`protobuf.aln`](../lib/protobuf.aln), [`dns.aln`](../lib/dns.aln), [`http2.aln`](../lib/http2.aln), [`raft.aln`](../lib/raft.aln), [`sqlite.aln`](../lib/sqlite.aln)):** 56-bit word-packed Gorilla bitstreams, bounded 16-entry `FieldOrder` spines, 61-bit wire fixnums, streaming zero-materialization B-tree cursor folds, and O(1) `!i64-vec` visited-page bitmaps.
+
+### Built-In Constant-Time SIMD Cryptography ([`CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md))
+
+- **Zero OpenSSL/EVP indirection:** Eliminates OpenSSL's `EVP_*` provider dispatch, heap-allocated context structs, `OSSL_PARAM` lookups, and PLT calls by invoking CPUID-gated, tree-shaken machine-code SIMD leaves directly ([`xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln), [`xa_comp_aead_simd_x64.aln`](../src/xa_comp_aead_simd_x64.aln), [`xa_comp_aead_a64.aln`](../src/xa_comp_aead_a64.aln)).
+- **Non-moving `SecretSlot` slabs + zero-alloc FBIP AEAD ([`xa_air_rt_w1_data_siv.aln`](../src/xa_air_rt_w1_data_siv.aln)):** Pre-expanded AES-GCM key and GHASH `H^1..H^16` caches live in `MADV_DONTDUMP`/`MADV_WIPEONFORK` slabs with zero GC tracing and zero per-call key expansion, feeding affine `AeadStream` into TLS 1.3, gRPC, and QUIC.
+- **Hand-emitted SIMD leaves audited by `--ct-check` (1,024 checks) & `--ct-leaf` (160 ELF byte audits):**
+  - 16-block ZMM VAES + Karatsuba GHASH and Montgomery POLYVAL: **7,743 MB/s** `AES-256-GCM-SIV` (**22.6x** OpenSSL `342 MB/s`).
+  - Stitched 16-block ZMM ChaCha20 + 8-way AVX-512 IFMA Poly1305: **1,598 MB/s** (**1.17x** OpenSSL).
+  - Pure 128-bit EVEX AVX-512VL Keccak in `xmm0..xmm24` (zero 512-bit downclocking, zero stack frame) + 4-lane AVX2 SHAKE + 4-lane AVX2 PQC NTT: **60.5k ops/s** ML-KEM-768 encap (**2.54x** OpenSSL, **4.73x** Go).
+  - ML-DSA-65 verify: **16.5k ops/s** (**3.46x** OpenSSL, **3.83x** Go).
+  - BMI2 (`mulx`) + ADX (`adcx`/`adox`) ECC field leaves: **53.3k ops/s** Ed25519 sign (**2.53x** OpenSSL) and **1.02x-1.22x** P-256 & X25519.
+  - Register-resident AVX-512F Argon2id keeping the full 1,024-byte block in `zmm0..zmm15` via in-register `vshufi64x2` transposes: **3.18x** faster than OpenSSL 3.5.9 in AlienKey (`23.06` vs `73.38 ms`) and **11.0x** faster Wasm32 unlock (`119.55 ms`).
+- **Scorecard & audit scope ([`bench/crypto/results.json`](../bench/crypto/results.json), [`CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)):**
+  - Strictly faster than OpenSSL 3.5.9 across all 16 core workloads (**1.01x-3.46x**).
+  - Faster than or at parity with Go 1.27.3 across all 15 Go-supported workloads (leading 14/15 up to **4.73x**; SHA-256 parity at **1,423** vs `1,428 MB/s`).
+  - Verified against 86,781+ OpenSSL differential checks and 27 Lean 4 proof files; built-in cryptography is new, still hardening, and not yet externally audited or FIPS 140-3 validated.
+
+---
+
+## 4. Full-Stack Vertical Wins Across Every Pillar
+
+### Alien-ML (GPU, CPU, and Mobile; [`ML-GUIDE.md`](ML-GUIDE.md))
+
+- **Zero Python/GIL/PyTorch runtime overhead:**
+  - Static memory planning and op fusion finish in **0.031-0.117 ms** (**695x-14,590x** faster than `torch.compile`, **2,438x-2,500x** faster than `jax.jit`).
+  - Cold-to-500-step A100 BF16 training runs **3.17x** faster than PyTorch.
+- **Direct PTX 7.x / `sm_80` / `sm_90a` / `sm_103` & `deftile` 0-spill kernels:**
+  - **161** PTX modules (**1,380** kernel entries) audited at **0 B** stack and **0 B** spills across `ptxas 12.8`, `13.0`, and `nvJitLink`.
+  - `deftile` auto-pads shared memory to eliminate 32-way bank conflicts ([`gpu_bank_check.aln`](../lib/ml/gpu_bank_check.aln)).
+  - Hopper `sm_90a` WGMMA+TMA persistent FA3 reaches **665.4 TF** BF16 and **750.5 TF** FP8.
+  - Blackwell `sm_103` native `tcgen05` FA4 + NVSwitch-5 `multimem` + cuBLASLt FP4 reaches **7,704 TF** MXFP4 and **3,155 tok/s** TP4 70B decode (**2.03x** PyTorch).
+- **Zero-IPC FFI, static CUDA Graphs & full-duplex SHM DMA AllReduce:**
+  - In-process `libalien_ml_rt.so` removes socket IPC; [`rt_dist_shm_dma.h`](../ext/ml/rt_dist_shm_dma.h) overlaps FSDP AllGather and ReduceScatter across 6 non-blocking PCIe streams with zero SM contention.
+  - DDIO/P2P one-shot AllReduce (`<= 512 KB`) beats NCCL by **3.71x-8.59x**.
+  - Zero-repack `tcmoe` W4A16/NVFP4/MXFP4 kernels avoid small-batch tile padding.
+- **Verified GPU & CPU results ([`benchmarks.md`](benchmarks.md#5-alien-ml-benchmarks-vs-pytorch--quantized-inference)):**
+  - A100-80GB Llama-3 inference vs PyTorch `gpt-fast`: up to **4.18x** faster across all 60 cells (0 PyTorch wins).
+  - Cross-framework A100 GPU (111 cells): **1.16x-2.04x** geomean over JAX, ONNX Runtime, `llama.cpp`, and vLLM (0 framework wins).
+  - A100-40GB 43-cell RecSys suite: up to **12.59x** faster (all 43 cells faster in raw latency, 0 PyTorch wins).
+  - 4xA100 live 70B & 235B MoE serving vs vLLM 0.34.0 & SGLang 1.0.0: **3.98x-6.03x** faster cold start, **1.14x-1.54x** higher throughput, and **30-46% less VRAM**.
+  - 8xA100 scale-out: **1.54x** TP8 70B, **1.42x** FSDP8, **2.38x** Ring FA2, and **1.67x** EP8 MoE; 4xA100 70B GRPO RL reaches **1.59x** BF16 and **1.73x** QLoRA.
+  - 192-vCPU Genoa CPU: up to **1.95x** faster continuous-batch Llama-3 than PyTorch and **1.08x-4.27x** faster GGUF decode/prefill than `llama.cpp` at half the RAM.
+
+### AlienDW (Columnar Lakehouse; [`ALIEN-DW-GUIDE.md`](ALIEN-DW-GUIDE.md))
+
+- **L1-sized columnar chunks & direct `io_uring` Parquet pushdown ([`format.aln`](../lib/dw/format.aln), [`parquet_scan.aln`](../lib/dw/parquet_scan.aln)):**
+  - Immutable CRC32C `ALNDW1` stripes split into 2,048-row packed vectors with zone maps and 256-bit Split-Block Bloom Filters.
+  - Pure zero-C `io_uring` Parquet scanning reads only the `~4 KiB` footer (**0.246 ms**) and streams projected columns in `<= 384 KiB/worker` bounded memory.
+- **Staged compilation, 150 public (159 total) Lean-proved rewrites & GPU VRAM -> ML bridge:**
+  - 22-query Dynamic AlienQL TPC-H SF1 (`T=8`): **489.1 ms** (**2.57x** DuckDB, **1.35x** DataFusion).
+  - Streaming disk spill (8M rows / 3M groups): **850.0 ms** at **107.7 MB** RSS where DuckDB OOMs at `48-128 MB`.
+  - 26 PTX GPU SQL kernels (8xA100): **1.86 ms** for 1B-row Q6 (**537B rows/s**).
+  - Out-of-VRAM 10B-row GPU scan (8xA100): **1.98 s** with zero OOM.
+  - Zero-copy DLPack VRAM -> Alien-ML bridge: **11.7x** faster than PCIe host bounce.
+  - `AlienDW-Lite` Wasm: **38.5 KiB** gzipped (**>420x** smaller than DuckDB-Wasm).
+
+### AlienDB and AlienDB Mobile ([`ALIEN-DB-GUIDE.md`](ALIEN-DB-GUIDE.md), [`ALIEN-DB-MOBILE-GUIDE.md`](ALIEN-DB-MOBILE-GUIDE.md))
+
+- **AlienDB:**
+  - Pure immutable MVCC/SI with cache-line B+Trees, snapshot-keyed SIMD `ColSegment`, **7.4 ns** O(1) CoW branching, 4 KiB inline-leaf verified `mmap` pager ([`pager_inline.aln`](../lib/db/pager_inline.aln), [`pager_mmap.aln`](../lib/db/pager_mmap.aln)), and binary `ALNR` v1 group commit.
+  - `500k` PK lookup: **17.48 ms** (**8.3x** LMDB, **12.9x** SQLite, **17.2x** RocksDB).
+  - `1M` columnar agg: **1.03 ms** (**7.7x** DuckDB, **31.1x** SQLite).
+  - `ALNR` v1 TCP `fsync` (16 clients): **14,323 TPS** (**1.59x-1.71x** PostgreSQL 17).
+  - `embed_lite_wasm`: **82.75 KiB** gz (**176x** faster 50k PK batch than `sql.js`).
+- **AlienDB Mobile:**
+  - Zero-copy `ADRS v2` `RowSegView`/`SearchSegView` over POSIX `mmap` + `ext-bytes`: constant **O(1) 924 KiB** dirty anon RAM across 10k-100k rows (**23.9x** lower than heap-backed).
+  - 100k warm reopen: **15.36 ms** (**9.34x** faster than heap-backed).
+  - Unboxed CSR `CompactSeg` prefix + MaxScore BM25: **35x-18,799x** faster than SQLite3 FTS5 on 100k keystrokes.
+  - Direct C-API durable POSIX OLTP vs SQLite3 WAL: PK read **0.66** vs `3.42 us` (**5.18x**), 50-row range **10.11** vs `22.54 us` (**2.23x**), and 1k-row batch commit **6.92** vs `15.13 ms` (**2.19x**).
+  - Persistent `ADMH-v1` HNSW: **17.4x-18.7x** faster reopen than rebuild.
+  - Wasm32 `-O1` profiles: **189.3-395.4 KiB** gz9.
+
+### AlienWeb and AlienMVC ([`ALIEN-WEB-GUIDE.md`](ALIEN-WEB-GUIDE.md), [`ALIEN-MVC-GUIDE.md`](ALIEN-MVC-GUIDE.md))
+
+- **Zero-alloc HTTP/TLS/RPC/SSR:**
+  - 4 `SO_REUSEPORT` ACR acceptors, SWAR header lowering, zero-copy `sendfile`, and compiled flat `DxPlan` HTML streaming into one `!strbuf`.
+  - Escaped SSR: **103.1k pages/s** default nursery (**1.17x** C `-O3`) and **123.8k pages/s** at `64 KiB` nursery (**1.40x** C `-O3`, **19.1x** Go).
+  - Binary `ALNR` RPC: **623k RPC/s** (**1.11x** C `-O3`, **22.8%** fewer user-space instructions).
+  - Pure-Alien TLS 1.3 + HTTP/2: **22.3k req/s** (**1.50x** Go).
+- **Compile-time MVC + in-process AlienDB:**
+  - `defroutes`, `defview`, `defcontroller`, and `defschema` eliminate runtime reflection, hook tables, and ORM serialization; one Writer Actor broadcasts data-only `RepoWriteOp` deltas to local Reader Actors using `AmortizedLease`.
+  - TechEmpower `/json`: **357.9k req/s** (**1.60x** Bun, **2.47x** Go); `/db`: **276.7k req/s**; `/fortunes`: **215.4k req/s** (**4.21x** Go); `/queries?queries=20`: **174.8k req/s**; `/updates?queries=20`: **151.9k req/s**.
+  - AlienMVC `M1-M4` multi-user board: **58.1k-270.8k req/s** (**1.16x-11.64x** Go, Bun, Node, and Python) in **211 LOC**.
+
+### AlienOS ([`ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md), [`ALIEN-OS-DESKTOP-GUIDE.md`](ALIEN-OS-DESKTOP-GUIDE.md))
+
+- **Layer-0 freestanding Typed Alien-S Ring-0 KVM:**
+  - Beats bare-metal GCC `-O3` on all 5 Ring-0 syscalls (**55.7 cyc** null, **62.7 ns** IPC).
+  - Hardware-isolated CR3+PCID IPC: **228.5 ns** (**10.1x** Linux `pipe2`).
+  - Hardware MMU fault + clean domain respawn: **763.8 ns** (**106.5x** Linux).
+  - Warm KVM dirty-page reset: **8.98 us**; 1,000-domain KVM boot: **23.7 ms** (**6.18x** Linux).
+- **Zero-syscall decision kernels & Typed Alien-S subsystem leaves:**
+  - HW-HAL leaves: beat C11 `-O3` on NVMe 4K QD1 (**38.2 ns**, **1.15x**) and ACPI walk (**0.26 us**, **1.19x**).
+  - AlienFS: O(1) CoW snapshots (**3.52 us**) and hot 4 KiB reads (**151.0 ns**, **3.94x** SQLite3 `:memory:`).
+  - AlienKey: **3.18x** faster Argon2id and **2.12x** faster GCM-SIV than OpenSSL 3.5.9; **134.7 KiB** gz9 zero-import `vaultd.wasm`.
+  - Desktop: 10% damage blit **14.0 us** native p50 / **14.5 us** Wasm32 p50 (**14.75 us** Wasm32 p99 = **8.66x** tighter than V8 JS).
+  - Desktop commit & decode: bitwise-fold `Root6` **23 ns** native / **19.9 ns** Wasm32; zero-alloc `Compact48` **11.6 us**.
+
+### AlienBrowser ([`ALIEN-BROWSER-GUIDE.md`](ALIEN-BROWSER-GUIDE.md))
+
+- **3-tier lazy zero-import Wasm32 & zero-overdraw rendering:**
+  - Cold boot fetches only `alien_browser_web.wasm` (**472.1 KiB** gz9, 0 imports, 0 JS/media/PDF bloat).
+  - Fused `.amlb` decode+audit (**35 us**) with macro-generated slicing-by-16 CRC-32; deterministic Q4 (`1/16 px`) layout with **1 us** incremental `AMLP1` patches.
+  - `BandTemplate` zero-overdraw compositor + lazy `GlyphAtlas`; strip-scroll back-buffer blitting in 1 MiB scoped-arena strips + `quiesce-nursery` (**0.00 MB** soak drift); flat-register `JBC` JS loop fusion (**70 ns**).
+- **Verified results ([`bench/browser/results.json`](../bench/browser/results.json)):**
+  - Full-fidelity 720p paint: **98 us** (**2.27x** C11 `-O3`, **2.85x** Rust `-O3`, **16.6x** Node V8).
+  - Dirty-tile repaint: **9 us** (**3.33x** C11).
+  - Apple M4 Pro vs Apple WebKit (`WKWebView`, 3-page core suite): **3.27x-3.34x** faster cold TTFR (`65.6-68.3 ms`) and **1.91x-2.13x** faster warm load (`4.0-4.2 ms`).
+  - Apple M4 Pro vs Apple WebKit (4-page suite adding CSS `calc`/`clamp` 2D Grid): up to **17.06x** faster cold TTFR (`61.1 ms`, 48/48 cold) and **1.29x-2.13x** faster warm load (`4.0-5.6 ms`, 42/48 warm).
+
+### AlienTouch and AlienGames ([`TOUCH.md`](TOUCH.md), [`ALIEN-GAMES-GUIDE.md`](ALIEN-GAMES-GUIDE.md))
+
+- **AlienTouch:**
+  - Zero-VM direct ARM64 & Wasm32 AOT with register-ABI leaf stubs: **89.8 KB** Android core, **83.7 KiB** iOS AlienPic Mach-O, and **37.5 KB** iOS AlienBrowser-on-AlienTouch Mach-O (**-19.4%** smaller than Apple Clang `-O2`).
+  - Apple M4 Pro pinch turn: **1.23x** p50 / **1.38x** p99 faster than Clang `-O2`.
+  - Cold start & memory vs native SDKs: **119.5 ms** iOS (**1.49x** SwiftUI, **-60.6%** RAM) and **203 ms** Android (**3.64x** Android SDK, **-37.9%** RAM).
+  - Live frames & PWA footprint: **34 us** iOS / **277 us** Android gesture p50, **0.00%** 120 Hz jank, and **64.94 KiB** gz9 cold PWA shell.
+  - Function-level `AMBC v1`/`AMDP v1` hot reload: **0.46 ms** incremental compile at 25k LOC; **1.28 ms** Android (**4,613x** native SDK) and **8.42 ms** iOS (**287x** SwiftUI) state-preserving live edits.
+- **AlienGames:**
+  - Two-pass branch-free + 4x-unrolled read-only fast-reject `!f64-vec` SoA simulation over hoisted FBIP and Wasm32 SIMD128 SLP.
+  - `G1` (6,512 entities x 300 ticks): **11.03 ms** on Node V8 (**1.29x** JS, **2.68x** Go) and **10.97 ms** on Bun JSC (**1.19x** JS, **2.69x** Go).
+  - `G2A` (200 circles): **18.20 ms** on Node V8 (**1.33x** JS, **1.83x** Go); on Bun JSC, Alien runs **21.76 ms** (**1.53x** Go) while JS `Float64Array` leads at `13.94 ms` (`0.64x`).
+  - Footprint & live coding: **22.7 KiB** gz9 kernel (**25.73x** smaller than Go) and **42.9 KiB** gz9 in-browser `livec` Wasm compiler (**0.32 ms** compile / **2.34 ms** E2E mid-frame hot reload).
+
+### AlienAudio (`audio_rt`) and Mobile Media ([`AUDIO-DSP.md`](AUDIO-DSP.md), [`MEDIA-GUIDE.md`](MEDIA-GUIDE.md))
+
+- **AlienAudio:**
+  - Bounded ADSP IR over one 128-byte cache-line-aligned prefaulted slab (0 allocs, 0 GC, 0 locks, 0 syscalls; **217 public / 217 total** Lean 4 proofs) lowered across 5 zero-ULP-parity backends (direct x86-64 AVX2/FMA, direct AArch64 NEON, direct Wasm32 SIMD128, freestanding `nm -u == 0` C11, exact reference oracle).
+  - Direct x86-64 AVX2 vs Alien's freestanding C11 AVX2: **1.22x-1.31x** faster.
+  - Apple M4 Pro vs JUCE 8.0.6: direct AArch64 NEON runs **1.30x-2.10x** faster across `W1/W2/W6` (trailing on `W3_synth64` at `27.00` vs `17.38 us`), while Clang-compiled freestanding Alien C11 runs **1.54x-2.64x** faster on `W1/W2/W6` and edges `W3_synth64` (**1.01x**).
+  - Voice vs WebRTC 1.3: **7.05x** faster AEC (`11.05` vs `77.93 us/10ms`, `59.17` vs `29.51 dB` ERLE), **1.76x-1.93x** RNN-VAD (`F1=1.0`), and **1.53x-1.82x** full APM.
+- **Mobile Media:**
+  - Pure-Alien 61-bit SWAR PNG unfiltering + 7 hand-assembled SIMD byte-lane media leaves across x86-64 AVX2 ([`xa_be_x64_media_leaf.aln`](../src/xa_be_x64_media_leaf.aln)), AArch64 NEON ([`xa_be_a64_media_leaf.aln`](../src/xa_be_a64_media_leaf.aln)), and Wasm32 `v128` ([`xa_be_wasm_media_leaf.aln`](../src/xa_be_wasm_media_leaf.aln)).
+  - Exploratory encode suite vs C libraries: **0.85x-1.67x** PNG encode vs `libpng 1.6.59` (leading 3 of 4 rows up to **1.67x**; trailing `ui_840x630` at `43.35` vs `36.90 ms`) and **0.95x-1.18x** `VP8L` preset-6 encode vs `libwebp 1.6.0` (leading 2 of 3 rows up to **1.18x**; trailing `photo_1920x1080` at `1,349.5` vs `1,282.6 ms`).
+  - Zero-import decode-only Wasm32 SDK: **486.0 KiB** gz9 (`1.25 MiB` raw), backed by **59 public / 131 total** Lean 4 proofs.
+
+---
+
+## 5. Development Methodologies: How Alien Gets Fast and Stays Fast
+
+Architecture sets the performance ceiling; **development methodology determines whether you actually reach it**. Alien's speed is built and protected by five engineering methodologies woven directly into the repository.
+
+### 1. Frontier AI Low-Level Compiler Optimization and Bottleneck Hunting
+
+A decisive force behind Alien's speed is pairing its compact, self-hosted S-expression compiler architecture with frontier AI models that excel at low-level compiler optimization and systems bottleneck hunting:
+
+- **End-to-end diagnosis across IR, machine code, and hardware counters:** Optimization agents read raw AIR-H/AIR-L/MIR dumps, emitted x86-64/AArch64/Wasm32 disassembly, `ptxas`/SASS register and spill reports, and `perf` / [`alien-flamegraph.aln`](../tools/scripts/alien-flamegraph.aln) profiles directly to pinpoint exact instruction-count, allocation, cache-miss, branch, and register-spill bottlenecks.
+- **General-purpose compiler and runtime fixes over narrow benchmark hacks:** When profiling exposes a slowdown, agents fix the underlying compiler pass or runtime mechanism so entire classes of workloads accelerate together:
+  - AIR-L GVN over `vtag`/`h.refine` facts and `fit61` `cmp`-only `shl3` strength reduction.
+  - Zero-duplication GC demand-init and `-O2` dynamic GC-slot counting (`xa-gcd-run`).
+  - Wasm32 structured-CFG lowering, `--wasm-compact` diet, and 8B/cell static-quote DAGs.
+  - Dual-width 256-bit AVX2 -> 2x128-bit NEON and Wasm32 SIMD128 legalization.
+  - Pure zero-GC stdlib codec modernization eliminating hot `rt_tail_guard` frames and boxing.
+- **Compounding velocity:** Hundreds of verified compiler, runtime, PTX kernel, and stdlib optimization merges land continuously while keeping `-O1` compile speed flat, shrinking native and Wasm32 binary footprints, and preserving exact `-O1 == -O2 == GC64K` parity.
+
+### 2. Persistent Parallel Performance and Hardening Swarms
+
+Performance in Alien is not a one-time pre-release polish phase; it is an **ongoing, always-on swarm workflow**:
+
+- **Continuous per-workstream optimization loops:** Dedicated long-running workstreams continuously optimize the core compiler/runtime/stdlib, ML/RecSys GPU PTX kernels, and every vertical pillar (AlienOS, AlienBrowser, AlienTouch, AlienGames, AlienDB/Mobile, AlienAudio, Cryptography, Mobile Media) alongside a continuous adversarial bug-hunting swarm and automated benchmark/docs synchronization.
+- **Isolated parallel execution:** Workers run in disjoint git worktrees with explicit file ownership, push verified topic branches before merging, and coordinate cross-cutting interface changes directly so parallel progress never clobbers in-flight work.
+- **Automated perf-to-scorecard feedback:** Every landed win triggers matched quiet-window re-benchmarking (`bench/**/results*.json`) and mechanical regeneration of responsive Light/Dark SVGs and Markdown scorecards (`make update-bench-docs`), keeping live ground truth visible across the entire swarm.
+
+### 3. The "Benchmark #1 or Hit a Proven Physical Ceiling" Discipline
+
+Alien treats performance ambition as an explicit engineering contract ([`AGENTS.md`](../AGENTS.md)):
+
+- **Head-to-head against the fastest production baselines:** Every pillar benchmarks directly against `C/C++ -O3`, `Rust`, `Go`, `PyTorch 2.x/torch.compile/vLLM/SGLang`, `DuckDB`, `SQLite3`, `PostgreSQL`, `OpenSSL 3.5.9`, `JUCE 8.0.6`, `WebRTC 1.3`, `SwiftUI`, `Android SDK`, and `Apple WebKit` with **mandatory bit-exact or strict numerical parity checks**.
+- **Every trailing cell is an optimization trigger:** No gap is excused as "fast enough for a managed language." Trailing cells trigger profiling, root-cause fixes, and Before-vs-After verification until Alien either takes `#1` or documents a concrete physical, OS, or architectural ceiling.
+- **Zero gaming of baselines:** Weakening rival flags, skipping parity checks, dropping losing cases, or publishing noisy loaded-host runs is prohibited; every remaining rival lead is disclosed transparently.
+
+### 4. Verification-Backed Velocity and Built-In Performance Tooling
+
+Low-level compiler and kernel tuning normally stalls when subtle miscompilations or GC-rooting bugs appear. Alien keeps optimization velocity high with fast, deterministic, zero-dependency verification and profiling built directly into the repo:
+
+- **Exact Stage-2 == Stage-3 fixed-point bootstrapping** on every compiler edit.
+- **3-way differential parity (`-O1 == -O2 == GC64K`) and [`xa_fuzz.aln`](../tools/xa_fuzz.aln)** randomized allocation-heavy fuzzing.
+- **Native profiling and low-level auditors:**
+  - [`alien-flamegraph.aln`](../tools/scripts/alien-flamegraph.aln) for hotspot profiling.
+  - [`xa_ir_verify.aln`](../tools/xa_ir_verify.aln) (`--verify-ir`) for post-RA MIR and GC-rooting soundness.
+  - [`audit-all-ptx-sass.aln`](../tools/scripts/audit-all-ptx-sass.aln) enforcing `0 B` PTX register spills and [`verify-ptx-repro.aln`](../tools/scripts/verify-ptx-repro.aln).
+  - `--ct-check` and `--ct-leaf` ELF constant-time cryptographic auditors.
+  - `make test-sanitizers` (ASan/UBSan/TSan/Valgrind on C11 host adapters) and [`check-test-hygiene.aln`](../tools/scripts/check-test-hygiene.aln) (forbidding orphan tests and unwired Lean proofs).
+- **Regression ratchets:** File/function modularity caps ([`size_ratchet.sexp`](../tools/size_ratchet.sexp)), Wasm32/mobile binary-size ratchets, macro-expansion caching (ensuring compile benchmarks never reward source bloat), and automated `--check` gates on benchmark SVGs, showcase GIFs, and documentation links ([`sync-doc-links.aln`](../tools/scripts/sync-doc-links.aln)).
+
+### 5. Design-Doc-First Governance and Independent Cross-Model Adversarial Review
+
+- **Multi-way adversarial design review before coding ([`DESIGN-REVIEW.md`](DESIGN-REVIEW.md)):** Every new subsystem or major redesign starts with a design doc iterated across multiple independent frontier model families until architecture, safety invariants, proof plans, and fair benchmark methodology converge.
+- **Mandatory independent read-only adversarial code review ([`AGENTS.md`](../AGENTS.md)):** Every authored change and every merge to `main` is red-teamed by an independent read-only reviewer hunting for register clobbers, ABI/stack misalignment, GC rooting or write-barrier bugs, overflow/bounds edge cases, FBIP aliasing hazards, proof gaps, and unfair benchmark setups. Every valid CRITICAL, HIGH, and MEDIUM finding must be fixed and regression-tested before landing.
+
+---
+
+## 6. Honest Ceilings and Where Rivals Still Lead
+
+A rigorous performance survey must also state where Alien does not yet win or deliberately trades raw speed for safety, determinism, or compile speed:
+
+- **Irregular pointer-chasing and data-dependent indirect indices:**
+  - Identical-search CDCL SAT (`173.5 ms` vs C `99.0 ms`, Rust `114.4 ms`, Go `129.8 ms`) and DLX exact cover (`187.9 ms` vs C `97.0 ms`) defeat affine loop BCE and expose the gap between single-pass linear-scan RA and LLVM/GCC graph-coloring RA + instruction scheduling.
+  - On AlienGames `G2A` under Bun JSC, JS `Float64Array` leads Alien Wasm32 (`13.94` vs `21.76 ms`, `0.64x`) because conditional `f64-vec-set` writes inside the pairwise loop still emit inner-loop writability and bounds checks.
+- **Scalar bit-level codecs and hand-tuned assembly libraries:**
+  - Lossy `VP8` decode (`3.63x` slower than SIMD `libwebp`), lossless `VP8L` decode (`1.63x-1.92x` `libwebp`), 1080p camera primitives vs AVX2 `libyuv`, and `SLH-DSA-SHA2-128f` (`0.74x-0.84x` OpenSSL) still trail hand-written C/assembly loops.
+- **Extreme register pressure and strict IEEE-754 determinism:**
+  - On 64-voice `W3_synth64` (Apple M4 Pro), direct AArch64 NEON (`27.00 us`) trails Clang-compiled Alien C11 (`17.25 us`), JUCE 8.0.6 (`17.38 us`), and `-ffast-math` C++ (`13.0 us`) due to linear-scan spills and Alien's strict `-fno-fast-math` 0-ULP determinism.
+- **Raw unsandboxed OS threads, tiny dynamic libc binaries, and lazy-paging opens:**
+  - Unsandboxed Rust `std` threads lead raw keep-alive HTTP (`758k` vs Alien ACR `680k req/s`).
+  - Dynamically linked C (`64.9 KB`) is smaller than static zero-libc `mini_alien` (`362.9 KB`).
+  - Lazy-paging SQLite3 opens faster (`0.68-5.40 ms` / `3.6 MiB` VmHWM) than AlienDB Mobile's full-CRC32C verified `mmap` reopen (`15.36 ms` warm / `14.6 MiB` VmHWM).
+  - Pure-Alien wireless codecs trail stack-buffer C11/Rust by `2x-6x`.
+- **Closed-source GPU libraries and separate-compilation boundaries:**
+  - Standalone Blackwell `sm_103` cuDNN `9.12` FlashAttention-4 (`0.68x-0.78x`) and large `> 512 KB` NCCL collectives (`0.96x-1.06x`) represent vendor-library ceilings.
+  - `.xao` separate-compilation boundaries disable whole-program `raw-f64-v2`/`raw-mv` specialization, and preemptive `--acr` loop polls currently disable writable-versioned in-place SIMD map loops.
+- **Hardware and audit milestones still pending:**
+  - Physical SPI-NOR, discrete hardware TPM 2.0, Cortex-M33, physical-device mobile ML (`ml_mobile` AMPK) comparisons against `llama.cpp`/MLX, multi-node IB RDMA, and independent external cryptographic/FIPS audits remain open workstreams.
