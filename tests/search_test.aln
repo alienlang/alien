@@ -662,11 +662,52 @@
                         "term0123 term0123 x1" "w0 w3" "rarehit2 abcd" "café a")))
          (and vocab-ok phr-ok (check-bmw2-parity? idx qs)))))))
 
+;; Verifies minmax-fuse, zscore-fuse, and rrf-fuse-weighted resist NaN/Inf poisoning and finite-extreme overflow.
+(def- test-fusion-nan-extreme? () -> bool
+  (let* ((nan (f64/ 0.0 0.0))
+         (pinf (f64/ 1.0 0.0))
+         (lh-ext (list (bm25/make-bm25hit 1 1.0e308) (bm25/make-bm25hit 2 -1.0e308)))
+         (mm-ext (srch/minmax-fuse lh-ext nil 1.0 0.0 2))
+         (mm-ext-ok (and (fx= (len mm-ext) 2)
+                         (fx= (srch/hybridhit-id (car mm-ext)) 1)
+                         (f64= (srch/hybridhit-score (car mm-ext)) 1.0)
+                         (fx= (srch/hybridhit-id (cadr mm-ext)) 2)
+                         (f64= (srch/hybridhit-score (cadr mm-ext)) 0.0)))
+         (lh-nan (list (bm25/make-bm25hit 1 10.0) (bm25/make-bm25hit 2 1.0) (bm25/make-bm25hit 3 nan)))
+         (mm-nan (srch/minmax-fuse lh-nan nil 1.0 0.0 3))
+         (mm-nan-ok (and (fx= (len mm-nan) 3)
+                         (fx= (srch/hybridhit-id (car mm-nan)) 1)
+                         (f64= (srch/hybridhit-score (car mm-nan)) 1.0)
+                         (fx= (srch/hybridhit-id (cadr mm-nan)) 2)
+                         (f64= (srch/hybridhit-score (cadr mm-nan)) 0.0)
+                         (f64= (srch/hybridhit-score (car (cdr (cdr mm-nan)))) 0.0)))
+         (lh-inf (list (bm25/make-bm25hit 1 1.0) (bm25/make-bm25hit 2 pinf)))
+         (mm-inf (srch/minmax-fuse lh-inf nil 1.0 0.0 2))
+         (mm-inf-ok (and (fx= (len mm-inf) 2)
+                         (fx= (srch/hybridhit-id (car mm-inf)) 1)
+                         (f64= (srch/hybridhit-score (car mm-inf)) 1.0)
+                         (f64= (srch/hybridhit-score (cadr mm-inf)) 1.0)))
+         (zs-ext (srch/zscore-fuse lh-ext nil 1.0 0.0 2))
+         (zs-ext-ok (and (fx= (len zs-ext) 2)
+                         (fx= (srch/hybridhit-id (car zs-ext)) 1)
+                         (f64> (srch/hybridhit-score (car zs-ext)) 0.99)
+                         (f64< (srch/hybridhit-score (cadr zs-ext)) -0.99)))
+         (zs-nan (srch/zscore-fuse (list (bm25/make-bm25hit 1 10.0) (bm25/make-bm25hit 2 2.0) (bm25/make-bm25hit 3 nan)) nil 1.0 0.0 3))
+         (zs-nan-ok (and (fx= (len zs-nan) 3)
+                         (fx= (srch/hybridhit-id (car zs-nan)) 1)
+                         (f64> (srch/hybridhit-score (car zs-nan)) 0.99)
+                         (f64< (srch/hybridhit-score (cadr zs-nan)) -0.99)
+                         (f64< (srch/hybridhit-score (car (cdr (cdr zs-nan)))) -1.99)))
+         (rrf-nan (srch/rrf-fuse-weighted (list (bm25/make-bm25hit 1 5.0)) nil 60 nan 1.0 1))
+         (rrf-nan-ok (and (fx= (len rrf-nan) 1) (f64= (srch/hybridhit-score (car rrf-nan)) 0.0))))
+    (and mm-ext-ok mm-nan-ok mm-inf-ok zs-ext-ok zs-nan-ok rrf-nan-ok)))
+
 ;; Verifies M5 lane caps, M6 hybrid-query k=1100 on 5k docs, L1 k1<=1e6, L3 max-d<0, L4 seed, and BM25 fastpaths.
 (def- test-review-regressions? () -> bool
   (let* (;; C1
          (c1-ok (test-c1-bmw-past-2m-blocks?))
          (fp-ok (test-bm25-fastpath-regressions?))
+         (fn-ok (test-fusion-nan-extreme?))
          ;; M5: sanitize-limits caps max-postings so 3*max-postings <= i32-vec-limit, grow-cap-clamped stays in bounds
          (lim-hi (lim/sanitize-limits
                    (lim/make-searchlimits 67108864 16777216 16777216 134217720 134217720 65536 256 4096 128 32 4096)))
@@ -707,7 +748,7 @@
                       (match (hnsw/hnsw-decode w)
                         ((res/Ok hd) (fx= (hnsw/hnswconfig-seed (hnsw/hnswindex-cfg hd)) -7))
                         (_ nil))))))))
-    (and c1-ok fp-ok m5-ok m6-ok l1-ok l3-ok l4-ok)))
+    (and c1-ok fp-ok fn-ok m5-ok m6-ok l1-ok l3-ok l4-ok)))
 
 ;; Builds a space-separated query string containing n distinct tokens "q0 q1 ... q{n-1}".
 (def- build-qterms ((i i64) (n i64) (sb !strbuf)) -> str
