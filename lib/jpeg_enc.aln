@@ -588,7 +588,7 @@
              (cr-ds (fx+ (fx* 20 pw) (fx* cr cw))))
         (if (fx>= (fx+ y0 r0) h)
           (let* ((prev-y (fx* (fx- r0 1) pw))
-                 ((s1 !u8-vec) (if (fx< r0 8)
+                 ((s1 !u8-vec) (if (or (fx< r0 8) (fx< (fx+ y0 8) h))
                                  (let (((s0 !u8-vec) (u8-vec-copy strip (fx* r0 pw) strip prev-y pw)))
                                    (u8-vec-copy s0 (fx* r1 pw) s0 prev-y pw))
                                  strip))
