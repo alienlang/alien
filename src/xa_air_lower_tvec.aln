@@ -1201,12 +1201,14 @@
                (sfs (if (and (not (null fn)) (xa-air-wproof-any-shape-p efs) (not (xa-air-wproof-has-raw-shape-p sfs0)))
                       (xa-air-wproof-shape-raw (if (null fi) (xa-air-wproof-h-info fn) fi) roots nil (vec-ref s 0) (vec-ref s 1) 0 sfs0)
                       sfs0))
-               (have0 (xa-air-wproof-facts-union sfs w3))
+               (sfs1 (if (and (null gefs) (xa-air-wproof-any-shape-p efs))
+                       (xa-air-wproof-facts-union sfs (xa-air-wproof-shape-up efs sfs nil)) sfs))
+               (have0 (xa-air-wproof-facts-union sfs1 w3))
                (have (xa-air-wproof-facts-union have0 (xa-air-wproof-shape-up efs have0 nil))))
           (xa-air-wproof-retarget-fn-opt (cdr ss) tw gefs cps subst fi fn
             (if (xa-air-wproof-facts-sub-p efs have)
               (put acc (xa-air-wproof-site-key (vec-ref s 0) (vec-ref s 1))
-                (list (xa-air-wproof-twin-name (vec-ref s 2)) (xa-air-wproof-wits efs sfs nil)))
+                (list (xa-air-wproof-twin-name (vec-ref s 2)) (xa-air-wproof-wits efs sfs1 nil)))
               acc)))))))
 
 ;; Witness entries `(I KIND FACT)` of entry facts `efs` (`w12` when a constructor or guard proved it, else `w3`).
@@ -1484,7 +1486,7 @@
                      (fns1 (xa-air-wproof-merge-final fns fin-m2 nil))
                      (wr (xa-air-wproof-w3-rounds-inc sl-w (xa-air-wproof-sl-keys sl-w (map)) fin-m2 data-kinds tw0 4 nm))
                      (tw (car wr))
-                     (sl (cdr wr))
+                     (sl (xa-air-wproof-sl-add-extra-shape fns1 fin-m2 nm tw sfs-m (cdr wr)))
                      (sm (xa-air-wproof-all-sites sl fin-m2 tw (map)))
                      (live (xa-air-wproof-live (map-keys fin-m2) sm (map))))
                 (if (fx= (map-len live) 0)

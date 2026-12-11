@@ -1,0 +1,134 @@
+;; regress: modes=o1,o2,gc64k,a64,eval
+;; Parallel >= 64-fn -O2 PTW (`xa-air-pwf-ptw-par-prep`) must use `xa-air-ptw-mod-pass-safe` and
+;; `xa-air-ptw-forbid-attr-p` so multi-callee `raw-f64-v2` and `raw-mv` chains never get unannotated
+;; legacy `ptw_go` tailcalls (regression for silent GPR/FP extra-args corruption and SIGSEGV).
+
+(def p00 ((x i64)) -> i64 (fx+ x 1))
+(def p01 ((x i64)) -> i64 (fx+ x 2))
+(def p02 ((x i64)) -> i64 (fx+ x 3))
+(def p03 ((x i64)) -> i64 (fx+ x 4))
+(def p04 ((x i64)) -> i64 (fx+ x 5))
+(def p05 ((x i64)) -> i64 (fx+ x 6))
+(def p06 ((x i64)) -> i64 (fx+ x 7))
+(def p07 ((x i64)) -> i64 (fx+ x 8))
+(def p08 ((x i64)) -> i64 (fx+ x 9))
+(def p09 ((x i64)) -> i64 (fx+ x 10))
+(def p10 ((x i64)) -> i64 (fx+ x 11))
+(def p11 ((x i64)) -> i64 (fx+ x 12))
+(def p12 ((x i64)) -> i64 (fx+ x 13))
+(def p13 ((x i64)) -> i64 (fx+ x 14))
+(def p14 ((x i64)) -> i64 (fx+ x 15))
+(def p15 ((x i64)) -> i64 (fx+ x 16))
+(def p16 ((x i64)) -> i64 (fx+ x 17))
+(def p17 ((x i64)) -> i64 (fx+ x 18))
+(def p18 ((x i64)) -> i64 (fx+ x 19))
+(def p19 ((x i64)) -> i64 (fx+ x 20))
+(def p20 ((x i64)) -> i64 (fx+ x 21))
+(def p21 ((x i64)) -> i64 (fx+ x 22))
+(def p22 ((x i64)) -> i64 (fx+ x 23))
+(def p23 ((x i64)) -> i64 (fx+ x 24))
+(def p24 ((x i64)) -> i64 (fx+ x 25))
+(def p25 ((x i64)) -> i64 (fx+ x 26))
+(def p26 ((x i64)) -> i64 (fx+ x 27))
+(def p27 ((x i64)) -> i64 (fx+ x 28))
+(def p28 ((x i64)) -> i64 (fx+ x 29))
+(def p29 ((x i64)) -> i64 (fx+ x 30))
+(def p30 ((x i64)) -> i64 (fx+ x 31))
+(def p31 ((x i64)) -> i64 (fx+ x 32))
+(def p32 ((x i64)) -> i64 (fx+ x 33))
+(def p33 ((x i64)) -> i64 (fx+ x 34))
+(def p34 ((x i64)) -> i64 (fx+ x 35))
+(def p35 ((x i64)) -> i64 (fx+ x 36))
+(def p36 ((x i64)) -> i64 (fx+ x 37))
+(def p37 ((x i64)) -> i64 (fx+ x 38))
+(def p38 ((x i64)) -> i64 (fx+ x 39))
+(def p39 ((x i64)) -> i64 (fx+ x 40))
+(def p40 ((x i64)) -> i64 (fx+ x 41))
+(def p41 ((x i64)) -> i64 (fx+ x 42))
+(def p42 ((x i64)) -> i64 (fx+ x 43))
+(def p43 ((x i64)) -> i64 (fx+ x 44))
+(def p44 ((x i64)) -> i64 (fx+ x 45))
+(def p45 ((x i64)) -> i64 (fx+ x 46))
+(def p46 ((x i64)) -> i64 (fx+ x 47))
+(def p47 ((x i64)) -> i64 (fx+ x 48))
+(def p48 ((x i64)) -> i64 (fx+ x 49))
+(def p49 ((x i64)) -> i64 (fx+ x 50))
+(def p50 ((x i64)) -> i64 (fx+ x 51))
+(def p51 ((x i64)) -> i64 (fx+ x 52))
+(def p52 ((x i64)) -> i64 (fx+ x 53))
+(def p53 ((x i64)) -> i64 (fx+ x 54))
+(def p54 ((x i64)) -> i64 (fx+ x 55))
+(def p55 ((x i64)) -> i64 (fx+ x 56))
+(def p56 ((x i64)) -> i64 (fx+ x 57))
+(def p57 ((x i64)) -> i64 (fx+ x 58))
+(def p58 ((x i64)) -> i64 (fx+ x 59))
+(def p59 ((x i64)) -> i64 (fx+ x 60))
+
+;; Multi-callee `raw-f64-v2` chain with 7th GPR (`g6`) placed after 9 `f64` params (`a0..a8`).
+(def- v2-leaf ((v !i64-vec) (i i64)
+               (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64)
+               (g2 i64) (g3 i64) (g4 i64) (g5 i64) (g6 i64)) -> !i64-vec
+  (if (fx< i 0)
+    (v2-leaf v (fx+ i 1) a0 a1 a2 a3 a4 a5 a6 a7 a8 g2 g3 g4 g5 g6)
+    (let ((d (fx+ (fx+ g2 g3) (fx+ (fx+ g4 g5) (fx+ g6 (if (f64> a8 8.5) 1000 1))))))
+      (i64-vec-set v i d))))
+
+(def- v2-mid ((v !i64-vec) (i i64) (n i64)
+              (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64)
+              (g3 i64) (g4 i64) (g5 i64) (g6 i64)) -> !i64-vec
+  (if (fx>= i n) v
+    (v2-mid (v2-leaf v i a0 a1 a2 a3 a4 a5 a6 a7 a8 10 g3 g4 g5 g6)
+      (fx+ i 1) n a0 a1 a2 a3 a4 a5 a6 a7 a8 g3 g4 g5 g6)))
+
+(def- v2-outer ((v !i64-vec) (n i64) (rounds i64)
+                (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64)
+                (g3 i64) (g4 i64) (g5 i64) (g6 i64)) -> !i64-vec
+  (if (fx<= rounds 0) v
+    (v2-outer (v2-mid v 0 n a0 a1 a2 a3 a4 a5 a6 a7 a8 g3 g4 g5 g6)
+      n (fx- rounds 1) a0 a1 a2 a3 a4 a5 a6 a7 a8 g3 g4 g5 g6)))
+
+;; Multi-callee `raw-f64-v2` chain whose overflow GPR is a heap `string` (SIGSEGV if mis-twinned).
+(def- v2s-leaf ((v !i64-vec) (i i64) (g2 i64) (g3 i64) (g4 i64) (g5 i64)
+                (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64)
+                (f5 f64) (f6 f64) (f7 f64) (f8 f64) (f9 f64) (s string)) -> !i64-vec
+  (if (fx< i 0)
+    (v2s-leaf v (fx+ i 1) g2 g3 g4 g5 f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 s)
+    (i64-vec-set v i (fx+ (len s) (if (f64> f9 1.0) g2 g3)))))
+
+(def- v2s-outer ((v !i64-vec) (i i64) (n i64) (g3 i64) (g4 i64) (g5 i64)
+                 (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64)
+                 (f5 f64) (f6 f64) (f7 f64) (f8 f64) (f9 f64) (s string)) -> !i64-vec
+  (if (fx>= i n) v
+    (v2s-outer (v2s-leaf v i 10 g3 g4 g5 f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 s)
+      (fx+ i 1) n g3 g4 g5 f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 s)))
+
+;; Multi-callee `raw-mv` chain returning two values alongside a packed-vector FBIP leaf.
+(def- mv-leaf ((v !i64-vec) (i i64) (d i64)) -> !i64-vec
+  (if (fx< i 0) (mv-leaf v (fx+ i 1) d) (i64-vec-set v i d)))
+
+(def- mv-outer ((v !i64-vec) (i i64) (n i64) (d i64)) -> (values i64 i64)
+  (if (fx>= i n)
+    (values (fx+ i n) (fx+ d 1))
+    (mv-outer (mv-leaf v i (fx+ d i)) (fx+ i 1) n d)))
+
+;; Normal legacy-ABI PTW chain coexisting in the same >= 64-fn module.
+(def ptw-leaf ((v !i64-vec) (i i64) (d i64)) -> !i64-vec
+  (let ((x (i64-vec-ref v i))) (i64-vec-set v i (fx+ x d))))
+
+(def ptw-mid ((v !i64-vec) (i i64) (n i64) (d i64)) -> !i64-vec
+  (if (fx>= i n) v (ptw-mid (ptw-leaf v i (fx+ d i)) (fx+ i 1) n d)))
+
+(def ptw-outer ((v !i64-vec) (n i64) (rounds i64)) -> !i64-vec
+  (if (fx<= rounds 0) v (ptw-outer (ptw-mid v 0 n rounds) n (fx- rounds 1))))
+
+(def- sum-i64 ((v i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len v)) acc (sum-i64 v (fx+ i 1) (fx+ acc (i64-vec-ref v i)))))
+
+;; Exercise all >= 64-fn parallel PTW ABI and multi-callee chains together.
+(def main ()
+  (let* ((r-v2 (sum-i64 (v2-outer (i64-vec-make 8 0) 8 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 20 30 40 500) 0 0))
+         (r-str (sum-i64 (v2s-outer (i64-vec-make 8 0) 0 8 1 2 3 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 "hello") 0 0))
+         (r-ptw (sum-i64 (ptw-outer (i64-vec-make 8 0) 8 3) 0 0))
+         (r-pad (fx+ (p00 1) (p59 1))))
+    (mv-let (a b) (mv-outer (i64-vec-make 8 0) 0 8 5)
+      (list r-v2 r-str a b r-ptw r-pad))))
