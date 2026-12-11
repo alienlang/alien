@@ -100,7 +100,7 @@ async function main() {
       node_v8: nodeBench.g2a_collide_200,
       bun_jsc: bunBench.g2a_collide_200 || bunBench,
       go_wasm_gc_divider: goBench.status === 'PASS' ? goBench.g2 : goBench,
-      compiler_ceiling_note: 'Single-latch g2-find-hit (&f64-vec) is #1 on Node V8 (16.64 ms, 1.24x vs JS, 1.13x vs Go); on Bun JSC, BCE removes f64-vec length checks in lc0 while src/xa_be_wasm_cfg.aln:919-921 rejects read-only early-exit loops from g_memlim hoisting (~55-70 us/tick, >235x under 16.67 ms 60 Hz budget).',
+      compiler_ceiling_note: 'Post-5d709cb76 preheader g_memlim hoisting (mchk 2->0 in g2-find-hit, 4->0 in g2-int): #1 on Node V8 (13.62 ms, 45.41 us/tick, 1.10x vs JS, 1.32x vs Go) and -31% faster on Bun JSC (14.44 ms vs 21.05 ms prior, 1.24x vs Go; >345x under 16.67 ms 60 Hz budget).',
     },
     g3_payload_footprint: {
       plasma_rift_wasm: gz9('build/games/plasma_rift.wasm'),
