@@ -776,12 +776,14 @@
         ((fx< p 0) (f64- 0.0 (f64* (bits->f64 (fx- 0 p)) (F64-ARENA-SCALE-UP))))
         (t (f64* (bits->f64 p) (F64-ARENA-SCALE-UP))))))
 
-  ;; Range-checked row validation and exact left-to-right scalar `f64` distance to canonical query `qv`.
+  ;; Range- and dimension-checked row validation and exact left-to-right scalar `f64` distance to canonical query `qv`.
   (def vseg-score-node ((view VectorSegView) (qv f32-vec) (u i64)) -> (res/Result f64 i64)
-    (if (or (fx< u 0) (fx>= u (vsegheader-n-nodes (vectorsegview-hdr view))))
-      (res/Err (VSEG-ERR-BAD-ARG))
-      (let ((sc (score-node-unboxed view qv u)))
-        (if (f64< sc -1.0e300) (res/Err (VSEG-ERR-BAD-SEG)) (res/Ok sc)))))
+    (let ((hdr (vectorsegview-hdr view)))
+      (if (or (fx< u 0) (fx>= u (vsegheader-n-nodes hdr))
+              (not (fx= (f32-vec-len qv) (vsegheader-dim hdr))))
+        (res/Err (VSEG-ERR-BAD-ARG))
+        (let ((sc (score-node-unboxed view qv u)))
+          (if (f64< sc -1.0e300) (res/Err (VSEG-ERR-BAD-SEG)) (res/Ok sc))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Fail-Closed Fast-L1 CSR Adjacency Verification & Full Upfront Certification
@@ -1287,6 +1289,10 @@
            (n (vsegheader-n-nodes hdr))
            (n-live-eff (fx- (vsegheader-n-live hdr) ov-count)))
       (cond
+        ((or (not (fx= (f32-vec-len qv) (vsegheader-dim hdr)))
+             (fx< ov-count 0) (fx> ov-count (vsegheader-n-live hdr))
+             (and (fx> n 0) (fx< (u8-vec-len ov-bm) (vectorsegview-tomb-bytes view))))
+         (res/Err (VSEG-ERR-BAD-ARG)))
         ((or (fx<= n 0) (fx<= n-live-eff 0) (fx<= k 0)) (res/Ok nil))
         (t
          (let* ((mbm-pr (if (null allowed)
