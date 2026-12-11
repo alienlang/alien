@@ -56,7 +56,7 @@ func xaAirParseFact(_ form: Any?) -> Any? {
         let n = xaListLen(form)
         if (hd == "kind" && n == 2) {
             let k = xaAirIdentStr(nth(1, form))
-            if (stringp(k) && xaAirKindInfo(k) != nil) {
+            if (stringp(k) && (k == "list" || xaAirKindInfo(k) != nil)) {
                 return xaAirOk(["kind", k])
             } else {
                 return xaAirErr("air-parse: invalid kind in fact")

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 156 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1337,9 +1337,9 @@ function xaBeWasmNlLayer(fns, nogc, okCallees) {
  * (acyclic non-tail call DAG of depth <= 2, closed under tailcalls). Callers calling only `nat-leaf` need no stack guard.
  */
 function xaBeWasmNatLeafSet(fns, nogc) {
-  const l0 = xaBeWasmNlLayer(fns, nogc, new Map());
-  const l1 = xaBeWasmNlLayer(fns, nogc, l0);
-  return xaBeWasmNlLayer(fns, nogc, l1);
+  const __th_1 = xaBeWasmNlLayer(fns, nogc, new Map());
+  const __th_2 = xaBeWasmNlLayer(fns, nogc, __th_1);
+  return xaBeWasmNlLayer(fns, nogc, __th_2);
 }
 
 /** Scan instructions of one block (see xa-be-wasm-scan-fn). */
@@ -3003,6 +3003,28 @@ function xaBeWasmShakeCompact(fs, nimp, roots, allNms) {
     const ordered = xaAppendFast(hot, cold);
     const remap = xaObjWasmPpHotRenum(ordered, nimp, impM);
     return cons(xaObjWasmPpHotKeep(ordered, remap, null), remap);
+  }
+}
+
+/** Like `xa-be-wasm-shake-compact`, returning `(list funcs remap exact-dbg-rows lmaps)` so `-g` preserves exact Code bytes. */
+function xaBeWasmShakeCompactDbg(fs, nimp, roots, allNms) {
+  const seen = xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, new Map()), new Map());
+  const impM = xaObjWasmPpImpMap(0n, nimp, new Map());
+  if ((al_wrap((nimp + al_len(seen))) <= 128n)) {
+    const remap = xaObjWasmPpRenum(fs, nimp, nimp, seen, impM);
+    const kr = xaObjWasmPpKeepDbg(fs, nimp, seen, remap, null, null, null);
+    return [nth(0n, kr), remap, nth(1n, kr), nth(2n, kr)];
+  } else {
+    const cnts = xaObjWasmPpCallCounts(fs, nimp, seen, new Map());
+    const sorted = xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, null));
+    const sp = xaBeWasmSplitAt(sorted, al_wrap((128n - nimp)), null);
+    const hot = head(sp);
+    const nmM = xaBeWasmNmMap(allNms, 0n, new Map());
+    const cold = xaBeWasmNmFold(xaObjWasmPpHotRuns(xaBeWasmRekeyNm(tail(sp), nmM, null), null));
+    const ordered = xaAppendFast(hot, cold);
+    const remap = xaObjWasmPpHotRenum(ordered, nimp, impM);
+    const kr = xaObjWasmPpHotKeepDbg(ordered, remap, null, null, null);
+    return [nth(0n, kr), remap, nth(1n, kr), nth(2n, kr)];
   }
 }
 

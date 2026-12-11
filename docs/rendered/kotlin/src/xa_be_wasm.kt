@@ -5344,6 +5344,9 @@ fun xaBeWasmCompileModOptsV(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?,
     val allNms = xaAppendFast(xaBeWasmImportNames(imports, null), nth(2L, fin))
     val shk = run {
         when {
+            (dbg != null && xaBeWasmO(mc6, "compact") != null) -> {
+                xaBeWasmShakeCompactDbg(nth(0L, fin), nimp, shkRoots, allNms)
+            }
             dbg != null -> {
                 xaObjWasmPpShakeDbg(nth(0L, fin), nimp, shkRoots)
             }

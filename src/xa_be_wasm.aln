@@ -2658,6 +2658,8 @@
          (shk-roots (xa-append-fast tslots root-fidxs))
          (all-nms (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin)))
          (shk (cond
+                ((and (not (null dbg)) (xa-be-wasm-o mc6 "compact"))
+                 (xa-be-wasm-shake-compact-dbg (nth 0 fin) nimp shk-roots all-nms))
                 ((not (null dbg)) (xa-obj-wasm-pp-shake-dbg (nth 0 fin) nimp shk-roots))
                 ((xa-be-wasm-o mc6 "compact") (xa-be-wasm-shake-compact (nth 0 fin) nimp shk-roots all-nms))
                 (t (xa-obj-wasm-pp-shake (nth 0 fin) nimp shk-roots))))

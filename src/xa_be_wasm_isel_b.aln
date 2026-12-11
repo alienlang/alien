@@ -814,9 +814,9 @@
 ;; Compute the inter-procedural bounded-depth `nat-leaf` set: `nogc` functions executing in O(1) engine stack depth
 ;; (acyclic non-tail call DAG of depth <= 2, closed under tailcalls). Callers calling only `nat-leaf` need no stack guard.
 (def xa-be-wasm-nat-leaf-set (fns nogc)
-  (let* ((l0 (xa-be-wasm-nl-layer fns nogc (map)))
-         (l1 (xa-be-wasm-nl-layer fns nogc l0)))
-    (xa-be-wasm-nl-layer fns nogc l1)))
+  (->> (xa-be-wasm-nl-layer fns nogc (map))
+    (xa-be-wasm-nl-layer fns nogc)
+    (xa-be-wasm-nl-layer fns nogc)))
 
 ;; Scan instructions of one block (see xa-be-wasm-scan-fn).
 (def xa-be-wasm-scan-insts (insts i n mc s r am fpp cp)
@@ -1749,6 +1749,25 @@
              (remap (xa-obj-wasm-pp-hot-renum ordered nimp imp-m)))
         (cons (xa-obj-wasm-pp-hot-keep ordered remap nil) remap)))))
 
+;; Like `xa-be-wasm-shake-compact`, returning `(list funcs remap exact-dbg-rows lmaps)` so `-g` preserves exact Code bytes.
+(def xa-be-wasm-shake-compact-dbg (fs nimp roots all-nms)
+  (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
+         (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map))))
+    (if (fx<= (fx+ nimp (map-len seen)) 128)
+      (let* ((remap (xa-obj-wasm-pp-renum fs nimp nimp seen imp-m))
+             (kr (xa-obj-wasm-pp-keep-dbg fs nimp seen remap nil nil nil)))
+        (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr)))
+      (let* ((cnts (xa-obj-wasm-pp-call-counts fs nimp seen (map)))
+             (sorted (xa-obj-wasm-pp-sort-hot (xa-obj-wasm-pp-hot-ents fs nimp seen cnts nil)))
+             (sp (xa-be-wasm-split-at sorted (fx- 128 nimp) nil))
+             (hot (car sp))
+             (nm-m (xa-be-wasm-nm-map all-nms 0 (map)))
+             (cold (xa-be-wasm-nm-fold (xa-obj-wasm-pp-hot-runs (xa-be-wasm-rekey-nm (cdr sp) nm-m nil) nil)))
+             (ordered (xa-append-fast hot cold))
+             (remap (xa-obj-wasm-pp-hot-renum ordered nimp imp-m))
+             (kr (xa-obj-wasm-pp-hot-keep-dbg ordered remap nil nil nil)))
+        (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr))))))
+
 ;; True when operand `opnd` is a non-heap-pointer immediate (`imm-i` within 61-bit fixnum range, or `imm-nil`/`imm-true`/`imm-bool`).
 ;; Rejects wide BigInt `imm-i` constants (which lower to heap BigInt objects via `xbig_*` and MUST stay GC-rooted).
 (def- xa-be-wasm-imm-const-opnd-p (opnd)
@@ -1955,11 +1974,10 @@
 
 ;; True when any `export-c` declaration in `exps` takes a parameter of FFI type `want` (e.g. `"c-bytes"`).
 (def xa-be-wasm-exps-has-ty-p (exps want)
-  (if (null exps)
-    nil
-    (if (xa-be-wasm-params-has-ty-p (xa-ffi-exp-params (car exps)) want)
-      t
-      (xa-be-wasm-exps-has-ty-p (cdr exps) want))))
+  (cond
+    ((null exps) nil)
+    ((xa-be-wasm-params-has-ty-p (xa-ffi-exp-params (car exps)) want) t)
+    (t (xa-be-wasm-exps-has-ty-p (cdr exps) want))))
 
 ;; Convert each export parameter into a val stored in frame slot si (consuming 2 i32 locals for `c-bytes`).
 (def xa-be-wasm-exp-params-at (ps si li fx mc acc)

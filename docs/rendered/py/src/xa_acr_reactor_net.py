@@ -1281,7 +1281,11 @@ def xa_acr_reactor_tcp_table_routines():
                                     [sym("ret"), [None]]
                                 ]
                             ],
-                            [sym("call"), "rt_acr_madvise", sym("tbl"), 67108864, 15],
+                            [
+                                sym("impl"),
+                                [sym("linux-kernel"), [sym("call"), "rt_acr_madvise", sym("tbl"), 67108864, 15]],
+                                [sym("portable"), [sym("progn")]]
+                            ],
                             [
                                 sym("impl"),
                                 [sym("apple"), [sym("progn")]],

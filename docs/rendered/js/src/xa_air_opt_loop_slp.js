@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 194 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1956,8 +1956,7 @@ function xaAirOptLvVtEq(wl, l, eb) {
       if ((al_equal(nth(1n, x), nth(1n, y)) &&
         al_equal(nth(2n, x), nth(2n, y)) &&
         (al_wrap((nth(3n, x) + al_wrap((eb * l)))) === nth(3n, y)) &&
-        al_equal(nth(4n, x), nth(4n, y)) &&
-        al_equal(nth(5n, x), nth(5n, y)))) {
+        al_equal(nth(4n, x), nth(4n, y)))) {
         return xaAirOptLvVtEq(tail(wl), l, eb);
       } else {
         return null;
@@ -2048,8 +2047,7 @@ function xaAirOptLvSlpLanes(es, first, c0, g, eb, m) {
       (!(al_equal(nth(2n, e), nth(2n, first)))) ||
       (!(al_equal(nth(3n, e), nth(3n, first)))) ||
       (!(al_equal(nth(4n, e), nth(4n, first)))) ||
-      (!(al_equal(nth(6n, e), nth(6n, first)))) ||
-      (!(al_equal(nth(7n, e), nth(7n, first)))))) {
+      (!(al_equal(nth(6n, e), nth(6n, first)))))) {
       return null;
     } else {
       return xaAirOptLvSlpLanes(tail(es), first, c0, g, eb, mapPut(m, k, e));
@@ -2152,7 +2150,7 @@ function xaAirOptLvMsAlias(ls, gs, mode, cx, c, u, eb, chk, poss, ps) {
     const x = head(ls);
     const ok = (
       al_eq(mode, sym("u"))
-        ? al_bool(chk.has(al_str(nth(7n, x))))
+        ? al_bool(chk.has(xaAirOptLvSlpIdxKey(nth(7n, x), al_vec_ref(cx, 3n), al_vec_ref(cx, 1n))))
         : al_equal(xaAirOptLvDv(nth(2n, x), cx, c, 0n), eb)
     );
     const p2 = (al_truthy(ok) ? xaAirOptLvMsX(x, gs, mode, u, eb, ps) : sym("no"));
@@ -2286,23 +2284,34 @@ function xaAirOptLvMsPlan(gs, ety, u, mode, cx, c, chk, lds) {
   }
 }
 
-/** Map of the resolved index operands (as strings) of the bounds checks among `chks`. */
-function xaAirOptLvSlpChk(chks, pb, m) {
+/** Canonical bounds-check key for `op`: normalizes `(l.val.bits v)` of a non-pointer `v` to `"vb:<v>"`. */
+function xaAirOptLvSlpIdxKey(op, pb, fx) {
+  const da = (al_equal(xaAirOptLoopDefOp(op, fx), "l.val.bits") ? xaAirOptLoopDefArgs(op, fx) : null);
+  const v = ((pairp(da) && (tail(da) === null)) ? xaAirOptLvURes(head(da), pb, 0n) : null);
+  if ((al_truthy(xaAirOptLicmVarP(v)) && al_truthy(xaAirOptBwNonptrP(nth(1n, v), fx)))) {
+    return ("vb:" + nth(1n, v));
+  } else {
+    return al_str(op);
+  }
+}
+
+/** Map of the resolved index operands (canonicalized keys) of the bounds checks among `chks`. */
+function xaAirOptLvSlpChk(chks, pb, fx, m) {
   if ((chks === null)) {
     return m;
   } else if (al_eq(head(head(chks)), sym("b"))) {
-    return xaAirOptLvSlpChk(tail(chks), pb, mapPut(m, al_str(xaAirOptLvURes(nth(1n, head(chks)), pb, 0n)), true));
+    return xaAirOptLvSlpChk(tail(chks), pb, fx, mapPut(m, xaAirOptLvSlpIdxKey(xaAirOptLvURes(nth(1n, head(chks)), pb, 0n), pb, fx), true));
   } else {
-    return xaAirOptLvSlpChk(tail(chks), pb, m);
+    return xaAirOptLvSlpChk(tail(chks), pb, fx, m);
   }
 }
 
 /** True when the index of every store entry of `es` is a checked index of `chk`. */
-function xaAirOptLvSlpStChkP(es, chk) {
+function xaAirOptLvSlpStChkP(es, chk, pb, fx) {
   if ((es === null)) {
     return true;
-  } else if (chk.has(al_str(nth(9n, head(es))))) {
-    return xaAirOptLvSlpStChkP(tail(es), chk);
+  } else if (chk.has(xaAirOptLvSlpIdxKey(nth(9n, head(es)), pb, fx))) {
+    return xaAirOptLvSlpStChkP(tail(es), chk, pb, fx);
   } else {
     return null;
   }
@@ -2328,7 +2337,7 @@ function xaAirOptLvSlpPart(es, keys, m) {
     return xaAirOptLvSlpPartOut(keys, m, null);
   } else {
     const e = head(es);
-    const k = al_str([nth(2n, e), nth(3n, e), nth(4n, e), nth(6n, e), nth(7n, e)]);
+    const k = al_str([nth(2n, e), nth(3n, e), nth(4n, e), nth(6n, e)]);
     return xaAirOptLvSlpPart(tail(es), (m.has(k) ? keys : cons(k, keys)), mapPut(m, k, cons(e, (m.get(k) ?? null))));
   }
 }
@@ -2382,10 +2391,10 @@ function xaAirOptLvSlpGbuild(ps, cx, ety, lds, acc) {
  */
 function xaAirOptLvSlpPlan(ws, cx) {
   const es = xaAirOptLvSlpEnts(reverse(al_vec_ref(ws, 4n)), cx, null);
-  const chk = xaAirOptLvSlpChk(al_vec_ref(ws, 5n), al_vec_ref(ws, 1n), new Map());
+  const chk = xaAirOptLvSlpChk(al_vec_ref(ws, 5n), al_vec_ref(ws, 1n), al_vec_ref(cx, 1n), new Map());
   const ety = (pairp(es) ? nth(2n, head(es)) : "");
   const ps = (
-    (pairp(es) && al_truthy(xaAirOptLvSlpStChkP(es, chk)))
+    (pairp(es) && al_truthy(xaAirOptLvSlpStChkP(es, chk, al_vec_ref(ws, 1n), al_vec_ref(cx, 1n))))
       ? xaAirOptLvSlpPart(es, null, new Map())
       : null
   );
