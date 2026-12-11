@@ -109,23 +109,38 @@
                 (ecdec-nend-bits d) (ecdec-nbits-total d) (ecdec-offs d) (ecdec-rng d) (ecdec-val d)
                 (ecdec-ext d) (ecdec-rem d) t))
 
+  ;; Scalar renormalization loop for `EcDec` (avoids intermediate 13-field struct allocations).
+  (def- dec-norm-scalars ((buf str) (base i64) (stor i64) (nbits i64) (offs i64) (rng i64) (val i64) (rem i64))
+    -> (values i64 i64 i64 i64 i64)
+    (if (or (fx> rng (EC-CODE-BOT)) (fx<= rng 0))
+      (values nbits offs rng val rem)
+      (let* ((has-b (fx< offs stor))
+             (next-b (if has-b (byte buf (fx+ base offs)) 0))
+             (new-offs (if has-b (fx+ offs 1) offs))
+             (sym0 (fxshr (fxor (fxshl rem 8) next-b) 1))
+             (inv (fxxor (fxand sym0 255) 255))
+             (new-val (fxand (fx+ (fxshl val 8) inv) (TOP-MASK)))
+             (new-rng (fxand (fxshl rng 8) (U32-MASK))))
+        (dec-norm-scalars buf base stor (fx+ nbits 8) new-offs new-rng new-val next-b))))
+
+  ;; Update `(rng, val)` on `EcDec` and renormalize in one struct allocation.
+  (def- dec-set-vr ((d EcDec) (nrng i64) (nval i64)) -> EcDec
+    (if (or (fx> nrng (EC-CODE-BOT)) (fx<= nrng 0))
+      (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d) (ecdec-end-window d)
+                  (ecdec-nend-bits d) (ecdec-nbits-total d) (ecdec-offs d) nrng nval
+                  (ecdec-ext d) (ecdec-rem d) (ecdec-error d))
+      (bind (nb offs rng val rem)
+        (dec-norm-scalars (ecdec-buf d) (ecdec-base d) (ecdec-storage d)
+                          (ecdec-nbits-total d) (ecdec-offs d) nrng nval (ecdec-rem d))
+        (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d) (ecdec-end-window d)
+                    (ecdec-nend-bits d) nb offs rng val (ecdec-ext d) rem (ecdec-error d)))))
+
   ;; Renormalize `EcDec` until `rng > EC_CODE_BOT`, feeding zero bytes past `storage`.
   (def- dec-normalize ((d EcDec)) -> EcDec
-    (if (or (fx> (ecdec-rng d) (EC-CODE-BOT)) (fx<= (ecdec-rng d) 0))
-      d
-      (let* ((offs (ecdec-offs d))
-             (stor (ecdec-storage d))
-             (has-b (fx< offs stor))
-             (next-b (if has-b (byte (ecdec-buf d) (fx+ (ecdec-base d) offs)) 0))
-             (new-offs (if has-b (fx+ offs 1) offs))
-             (sym0 (fxshr (fxor (fxshl (ecdec-rem d) 8) next-b) 1))
-             (inv (fxxor (fxand sym0 255) 255))
-             (new-val (fxand (fx+ (fxshl (ecdec-val d) 8) inv) (TOP-MASK)))
-             (new-rng (fxand (fxshl (ecdec-rng d) 8) (U32-MASK))))
-        (dec-normalize
-          (make-ecdec (ecdec-buf d) (ecdec-base d) stor (ecdec-end-offs d) (ecdec-end-window d)
-                      (ecdec-nend-bits d) (fx+ (ecdec-nbits-total d) 8) new-offs new-rng new-val
-                      (ecdec-ext d) next-b (ecdec-error d))))))
+    (let ((r (ecdec-rng d)))
+      (if (or (fx> r (EC-CODE-BOT)) (fx<= r 0))
+        d
+        (dec-set-vr d r (ecdec-val d)))))
 
   ;; Initialize an `EcDec` over slice `[base, base + storage)` of `buf` (clamped safely to `buf` bounds).
   (def ec-dec-init-slice ((buf str) (base i64) (storage i64)) -> EcDec
@@ -202,10 +217,7 @@
            (s (fxand (fx* ext (fx- ft fh)) (U32-MASK)))
            (nval (fxand (fx- (ecdec-val d) s) (U32-MASK)))
            (nrng (if (fx> fl 0) (fxand (fx* ext (fx- fh fl)) (U32-MASK)) (fxand (fx- (ecdec-rng d) s) (U32-MASK)))))
-      (dec-normalize
-        (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d) (ecdec-end-window d)
-                    (ecdec-nend-bits d) (ecdec-nbits-total d) (ecdec-offs d) nrng nval ext (ecdec-rem d)
-                    (ecdec-error d)))))
+      (dec-set-vr d nrng nval)))
 
   ;; Decode a single bit with `P(1) = 1 / 2^logp` (`ec_dec_bit_logp`).
   (def ec-dec-bit-logp ((d EcDec) (logp i64)) -> (values i64 EcDec)
@@ -217,11 +229,7 @@
              (ret (if (fx< dv s) 1 0))
              (nval (if (fx= ret 0) (fx- dv s) dv))
              (nrng (if (fx= ret 1) s (fx- r s))))
-        (values ret
-                (dec-normalize
-                  (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d)
-                              (ecdec-end-window d) (ecdec-nend-bits d) (ecdec-nbits-total d)
-                              (ecdec-offs d) nrng nval (ecdec-ext d) (ecdec-rem d) (ecdec-error d)))))))
+        (values ret (dec-set-vr d nrng nval)))))
 
   ;; Walk an inverse CDF vector starting at `base-idx` until `dval >= r * icdf[base-idx + ret]`.
   (def- dec-icdf-loop ((icdf i64-vec) (base-idx i64) (r i64) (dval i64) (s i64) (ret i64)) -> (values i64 i64 i64)
@@ -237,13 +245,7 @@
            (dval (ecdec-val d))
            (r (fxshr s0 ftb)))
       (bind (ret t-hi s-lo) (dec-icdf-loop icdf base-idx r dval s0 -1)
-        (values ret
-                (dec-normalize
-                  (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d)
-                              (ecdec-end-window d) (ecdec-nend-bits d) (ecdec-nbits-total d)
-                              (ecdec-offs d) (fxand (fx- t-hi s-lo) (U32-MASK))
-                              (fxand (fx- dval s-lo) (U32-MASK)) (ecdec-ext d) (ecdec-rem d)
-                              (ecdec-error d)))))))
+        (values ret (dec-set-vr d (fxand (fx- t-hi s-lo) (U32-MASK)) (fxand (fx- dval s-lo) (U32-MASK)))))))
 
   ;; Decode a symbol using a 16-bit inverse CDF table at `icdf[base-idx..]` (identical logic on `i64-vec`).
   (def ec-dec-icdf16 ((d EcDec) (icdf i64-vec) (base-idx i64) (ftb i64)) -> (values i64 EcDec)
