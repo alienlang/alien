@@ -141,11 +141,18 @@
           (qset-go (cdr ps) k v t (if seen acc (cons (cons k v) acc)))
           (qset-go (cdr ps) k v seen (cons kv acc))))))
 
+  ;; True when query parameter key `k` already exists in `ps`.
+  (def- qhas-go? ((ps (list (pair str str))) (k str)) -> bool
+    (cond ((null ps) nil) ((equal (car (car ps)) k) t) (t (qhas-go? (cdr ps) k))))
+
+  ;; Set or replace query parameter `k` on `u0`, preserving the 128-parameter cap.
   (def v18-url-search-set ((u0 UrlV18) (k str) (v str)) -> UrlV18
-    (if (or (fx= (len k) 0) (fx> (len k) 256) (fx> (len v) 2048))
-      u0
-      (make-urlv18 (urlv18-origin u0) (urlv18-scheme u0) (urlv18-host u0) (urlv18-port u0)
-        (urlv18-path u0) (qset-go (urlv18-query u0) k v nil nil) (urlv18-hash u0))))
+    (let ((qs (urlv18-query u0)))
+      (if (or (fx= (len k) 0) (fx> (len k) 256) (fx> (len v) 2048)
+              (and (not (qhas-go? qs k)) (fx>= (len qs) 128)))
+        u0
+        (make-urlv18 (urlv18-origin u0) (urlv18-scheme u0) (urlv18-host u0) (urlv18-port u0)
+          (urlv18-path u0) (qset-go qs k v nil nil) (urlv18-hash u0)))))
 
   ;; --- Headers (RFC 9110 tchar validation + complete Fetch forbidden request-header policy) ---
 
@@ -165,10 +172,11 @@
     (let ((n (len name)))
       (and (fx>= n 1) (fx<= n 128) (all-tchar? name 0 n))))
 
+  ;; Reject NUL, CR, LF, DEL, and all ASCII C0 control bytes except HTAB (RFC 9110 §5.5).
   (def- has-ctl-bytes? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) nil
       (let ((b (byte s i)))
-        (if (or (fx= b 0) (fx= b 10) (fx= b 13)) t (has-ctl-bytes? s (fx+ i 1) n)))))
+        (if (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127)) t (has-ctl-bytes? s (fx+ i 1) n)))))
 
   (def v18-headers-new () -> HeadersV18 (make-headersv18 (map)))
 

@@ -339,7 +339,10 @@
             (let* ((lay0 (w16fx/v16-filter-layer-new (fx- x pad) (fx- y pad) lw lh fl 0)))
               (if (not (w16fx/filterlayerv16-valid lay0))
                 buf
-                (let* ((lay1 (w16fx/v16-filter-layer-paint-rect lay0 pad pad (fx+ pad w) (fx+ pad h) rgba))
+                (let* ((col-rrggbbaa (fxor (fxshl (fxand rgba 255) 24)
+                                           (fxor (fxshl (fxand (fxshr rgba 8) 255) 16)
+                                                 (fxor (fxshl (fxand (fxshr rgba 16) 255) 8) sa))))
+                       (lay1 (w16fx/v16-filter-layer-paint-rect lay0 pad pad (fx+ pad w) (fx+ pad h) col-rrggbbaa))
                        (lay2 (w16fx/v16-filter-layer-run-ops lay1 fl 16))
                        (src (w16fx/filterlayerv16-rgba lay2)))
                   (v17-blit-object-fit-rgba! buf bw bh src lw lh (fx- x pad) (fx- y pad) lw lh 0
