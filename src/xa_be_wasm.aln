@@ -581,7 +581,9 @@
 
 ;; Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
 (def xa-be-wasm-rt-nogc-p (nm)
-  (or (and (fx>= (len nm) 8) (equal (sub nm 0 8) "rt_wasm_") (not (equal nm "rt_wasm_retguard")))
+  (or (and (fx>= (len nm) 8) (equal (sub nm 0 8) "rt_wasm_")
+           (not (equal nm "rt_wasm_retguard"))
+           (not (equal nm "rt_wasm_f64_from_num")))
       (equal nm "rt_rem_slot")
       (xa-be-a64-rt-nogc-p nm)))
 
