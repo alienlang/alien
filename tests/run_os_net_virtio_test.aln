@@ -761,7 +761,19 @@
          (ok (chk (and (not (null dq-after))
                        (fx= (acc-fs/domainstate-hwm-cls dq-after) 3)
                        (fx= (acc-fs/domainstate-sinks-ceil dq-after) 1))
-                  "virtio-t1-quiesce preserves T1ServiceState.fs instead of letting stale fs-opt overwrite it" ok)))
+                  "virtio-t1-quiesce preserves T1ServiceState.fs instead of letting stale fs-opt overwrite it" ok))
+         ;; 6. R429: VMM aperture rejects 61-bit wrapping broker-other & ap-base; reclaim rejects invalid qkind
+         (vmm-regs (vio/virtio-build-vmm-regions 4096))
+         (ovf-broker (vio/make-apertureregion "broker_wrap" 4096 1152921504606846975 t))
+         (wrap-reg (vio/make-apertureregion "dma_wrap" 1152921504606842880 4096 nil))
+         (td-ok (vio/virtio-fault-teardown st0 ifc-hal tbl0 drv0 ack-conf nil nil))
+         (bad-qk1 (vio/virtio-reclaim-fenced-buf (vio/teardownresult-drv td-ok) 99 0))
+         (bad-qk2 (vio/virtio-reclaim-fenced-buf (vio/teardownresult-drv td-ok) -1 0))
+         (ok (chk (and (res/err-p (vio/virtio-check-vmm-aperture 4096 (vio/NATIVE-VMM-APERTURE-SIZE) (cons ovf-broker vmm-regs)))
+                       (res/err-p (vio/virtio-check-vmm-aperture 1152921504606842880 (vio/NATIVE-VMM-APERTURE-SIZE) (list wrap-reg)))
+                       (res/err-p bad-qk1) (equal (res/err-err bad-qk1) "ERR_ARG")
+                       (res/err-p bad-qk2) (equal (res/err-err bad-qk2) "ERR_ARG"))
+                  "r429: VMM aperture rejects 61-bit wrapping broker/base and reclaim rejects invalid qkind" ok)))
     ok))
 
 ;; Entry point for standalone test runner.
