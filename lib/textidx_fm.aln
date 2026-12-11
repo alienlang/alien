@@ -7,19 +7,13 @@
   ;; An immutable query closure keeps trusted tables unreachable to forged records.
   (type TextIdxFM (fn (s/TextIdxBytes bool) (r/Result (or int i32-vec) str)))
 
-  ;; Sampled rows use a bitmap, a prefix per 32-row block, and a dense array of suffix positions.
-  (struct Samples (bits i64-vec) (before i32-vec) (positions i32-vec))
+  ;; Sampled rows pack (prefix-count << 32) | 32-bit sampled mask per 32-row block plus dense suffix positions.
+  (struct Samples (marks i64-vec) (positions i32-vec))
 
-  ;; Only present byte symbols occupy checkpoint lanes; the sentinel has no lane.
-  (struct Rank (column str) (primary i64) (starts i32-vec) (lanes i32-vec) (width i64) (checkpoints i32-vec))
-
-  ;; Preserve the local fixnum checks while exposing the load bounds to the optimizer.
-  (defmacro lane (v i)
-    `(let ((slot# (i32-vec-ref ,v ,i))) (if (fixnump slot#) slot# -1)))
-
-  ;; Inline sampled-row bitmap loads; the produced bitmap never uses more than 32 bits.
-  (defmacro word (v i)
-    `(let ((slot# (i64-vec-ref ,v ,i))) (if (fixnump slot#) slot# 0)))
+  ;; Compact alphabets (width<=32, within budget) use 32-row packed (count<<32)|mask32 i64 lanes;
+  ;; wider alphabets or tight budgets use 128-row i32 checkpoints plus SIMD/SWAR scanning.
+  (struct Rank (column u8-vec) (col-str str) (primary i64) (starts i32-vec) (lanes i32-vec)
+    (width i64) (checkpoints i32-vec) (masks i64-vec))
 
   ;; Convert a string only after its byte length has been approved by the caller.
   (def- packed ((x s/TextIdxBytes)) -> u8-vec
@@ -28,7 +22,7 @@
   ;; Row zero contains the empty suffix; the caller starts this loop at row one.
   (def- last-column ((x u8-vec) (sa i32-vec) (row i64) (primary i64) (out !u8-vec)) -> (pair u8-vec int)
     (if (fx= row (len out)) (cons out primary)
-      (let ((pos (lane sa (fx- row 1))))
+      (let ((pos (i32-vec-ref sa (fx- row 1))))
         (if (fx= pos 0) (last-column x sa (fx+ row 1) row (put out row 0))
           (last-column x sa (fx+ row 1) primary (put out row (u8-vec-ref x (fx- pos 1))))))))
 
@@ -47,27 +41,33 @@
   (defmacro symbol-at (x primary row)
     `(let ((row# ,row)) (if (fx= ,primary row#) 0 (fx+ 1 (u8-vec-ref ,x row#)))))
 
-  ;; Count occurrences of the augmented alphabet.
+  ;; Count occurrences of the augmented alphabet (with sentinel at row p).
   (def- counts ((x u8-vec) (p i64) (i i64) (out !i32-vec)) -> i32-vec
     (if (fx= i (len x)) out
-      (let* ((c (symbol-at x p i)) (n (lane out c))) (counts x p (fx+ i 1) (put out c (fx+ n 1))))))
+      (let* ((c (symbol-at x p i)) (n (i32-vec-ref out c))) (counts x p (fx+ i 1) (put out c (fx+ n 1))))))
+
+  ;; Count literal bytes into shifted buckets 1..256 without a sentinel-row branch.
+  (def- byte-hist ((x u8-vec) (i i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= i (len x)) out
+      (let* ((c (fx+ 1 (u8-vec-ref x i))) (n (i32-vec-ref out c)))
+        (byte-hist x (fx+ i 1) (put out c (fx+ n 1))))))
 
   ;; Convert counts to cumulative starts and put the final total at lane 257.
   (def- starts ((hist i32-vec) (i i64) (sum i64) (out !i32-vec)) -> !i32-vec
     (if (fx= i 257) (put out i sum)
-      (starts hist (fx+ i 1) (fx+ sum (lane hist i)) (put out i sum))))
+      (starts hist (fx+ i 1) (fx+ sum (i32-vec-ref hist i)) (put out i sum))))
 
   ;; Stable sorting maps each L occurrence to the same-ranked F occurrence.
   (def- lf-table ((x u8-vec) (p i64) (i i64) (cursor !i32-vec) (out !i32-vec)) -> i32-vec
     (if (fx= i (len x)) out
-      (let* ((c (symbol-at x p i)) (dest (lane cursor c)))
+      (let* ((c (symbol-at x p i)) (dest (i32-vec-ref cursor c)))
         (lf-table x p (fx+ i 1) (put cursor c (fx+ dest 1)) (put out i dest)))))
 
   ;; A valid transform has one LF cycle containing the primary row and every byte.
   (def- inverse ((x u8-vec) (lf i32-vec) (p i64) (row i64) (i i64) (out !u8-vec)) -> (r/Result u8-vec str)
     (cond ((fx< i 0) (if (fx= row p) (r/Ok out) (r/Err "textidx: invalid LF cycle")))
           ((fx= row p) (r/Err "textidx: short LF cycle"))
-          (t (inverse x lf p (lane lf row) (fx- i 1) (put out i (u8-vec-ref x row))))))
+          (t (inverse x lf p (i32-vec-ref lf row) (fx- i 1) (put out i (u8-vec-ref x row))))))
 
   ;; Invert in linear time, rejecting wide indices, a bad sentinel placeholder or disjoint LF cycles.
   (def (textidx-ibwt a) ((raw s/TextIdxBytes) (primary int) (limits a)) -> (r/Result u8-vec str)
@@ -80,127 +80,180 @@
                  (if (not (fx= (u8-vec-ref x p) 0)) (r/Err "textidx: invalid sentinel placeholder")
                    (let* ((hist (counts x p 0 (i32-vec-make 257 0)))
                           (lf (lf-table x p 0 (starts hist 0 0 (i32-vec-make 258 0)) (i32-vec-make n 0))))
-                     (inverse x lf p (lane lf p) (fx- n 2) (u8-vec-make (fx- n 1) 0)))))))))
+                     (inverse x lf p (i32-vec-ref lf p) (fx- n 2) (u8-vec-make (fx- n 1) 0)))))))))
 
   ;; Assign dense checkpoint lanes only to nonempty byte buckets.
-  (def- lane-map ((hist i32-vec) (i i64) (j i64) (out !i32-vec)) -> (pair i64 i32-vec)
-    (cond ((fx= i 257) (cons j out))
-          ((fx= (lane hist i) 0) (lane-map hist (fx+ i 1) j out))
+  (def- lane-map ((hist &i32-vec) (i i64) (j i64) (out !i32-vec)) -> (values i64 i32-vec)
+    (cond ((fx= i 257) (values j out))
+          ((fx= (i32-vec-ref hist i) 0) (lane-map hist (fx+ i 1) j out))
           (t (lane-map hist (fx+ i 1) (fx+ j 1) (put out i j)))))
 
   ;; Copy accumulated counts into the next 128-row checkpoint.
   (def- checkpoint ((v &i32-vec) (i i64) (base i64) (out !i32-vec)) -> !i32-vec
-    (if (fx= i (len v)) out (checkpoint v (fx+ i 1) base (put out (fx+ base i) (lane v i)))))
+    (if (fx= i (len v)) out (checkpoint v (fx+ i 1) base (put out (fx+ base i) (i32-vec-ref v i)))))
 
   ;; Scan bwt rows once; the sentinel placeholder never contributes to a byte count.
   (def- checkpoints ((x u8-vec) (p i64) (map i32-vec) (i i64) (running !i32-vec) (out !i32-vec)) -> i32-vec
     (if (fx= i (len x)) out
-      (let* ((next (fx+ i 1)) ((running !i32-vec)
+      (let* ((next (fx+ i 1))
+             ((running !i32-vec)
               (if (fx= i p) running
-                (let* ((j (lane map (fx+ 1 (u8-vec-ref x i)))) (c (lane running j))) (put running j (fx+ c 1)))))
+                (let* ((j (i32-vec-ref map (fx+ 1 (u8-vec-ref x i)))) (c (i32-vec-ref running j)))
+                  (put running j (fx+ c 1)))))
              ((out !i32-vec) (if (fx= (fxand next 127) 0)
                                (checkpoint running 0 (fx* (fxshr next 7) (len running)) out) out)))
         (checkpoints x p map next running out))))
 
-  ;; Count a few leftover bytes after the parallel equality scan.
-  (def- count-tail ((x str) (b i64) (i i64) (end i64) (n i64)) -> i64
-    (if (fx= i end) n (count-tail x b (fx+ i 1) end (fx+ n (if (fx= (byte x i) b) 1 0)))))
+  ;; Propagate cumulative 32-bit block ranks forward in one sequential i64-vec sweep using hardware popcnt.
+  (def- prefix-masks ((masks !i64-vec) (k i64) (end i64) (width i64)) -> i64-vec
+    (if (fx= k end) masks
+      (let* ((v (i64-vec-ref masks k))
+             (cnt (fx+ (fxshr v 32) (i64-popcnt (fxand v 4294967295))))
+             (dst (fx+ k width))
+             (next (i64-vec-ref masks dst)))
+        (prefix-masks (put masks dst (fxor next (fxshl cnt 32))) (fx+ k 1) end width))))
 
-  ;; One flag bit (bit 0 of each byte) for every zero byte of a 56-bit word; seven 7-bit additions set a
-  ;; high bit exactly when the byte is nonzero.
-  (defmacro zero-flags (d)
-    `(let* ((d# ,d) (nonzero# (fxor d# (fx+ (fxand d# 35887507618889599) 35887507618889599))))
-       (fxshr (fxand (fxxor nonzero# 36170086419038336) 36170086419038336) 7)))
+  ;; Fill BWT and 32-row per-symbol bitmasks in one call-free loop so BCE and writable flags stay hot.
+  (def- fill-bwt-masks ((x u8-vec) (sa i32-vec) (lanes i32-vec) (width i64) (i i64) (primary i64)
+                        (bwt !u8-vec) (masks !i64-vec)) -> (values u8-vec i64 i64-vec)
+    (if (fx= i (len sa))
+      (let ((end (fx- (len masks) width)))
+        (values bwt primary (prefix-masks masks 0 end width)))
+      (let ((p (i32-vec-ref sa i)) (row (fx+ i 1)))
+        (if (fx= p 0)
+          (fill-bwt-masks x sa lanes width row row bwt masks)
+          (let* ((b (u8-vec-ref x (fx- p 1))) (slot (i32-vec-ref lanes (fx+ b 1)))
+                 (idx (fx+ (fx* (fxshr row 5) width) slot))
+                 (old (i64-vec-ref masks idx)))
+            (fill-bwt-masks x sa lanes width row primary (put bwt row b)
+              (put masks idx (fxor old (fxshl 1 (fxand row 31))))))))))
 
-  ;; Each byte accumulator stays below 19 over one 128-row block, so there is no carry across lanes.
-  ;; The last partial word is read as the seven bytes ending at end with the already counted low bytes
-  ;; masked off, so a residual of 1 to 6 bytes costs one load and no per-byte branch.
-  (def- count-words ((x str) (b i64) (broadcast i64) (i i64) (end i64) (n i64) (acc i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 7) end)
-       (count-words x b broadcast (fx+ i 7) end n (fx+ acc (zero-flags (fxxor (bytes-u56-at x i) broadcast)))))
-      ((or (fx= i end) (fx< end 7))
-       (count-tail x b i end (fx+ n (fxand (fxshr (fx* acc 282578800148737) 48) 255))))
-      (t (let* ((flags (zero-flags (fxxor (bytes-u56-at x (fx- end 7)) broadcast)))
-                (live (fxand flags (fxshl 72057594037927935 (fxshl (fx- (fx+ i 7) end) 3)))))
-           (fx+ n (fxand (fxshr (fx* (fx+ acc live) 282578800148737) 48) 255))))))
-
-  ;; Count bytes equal to b in [i, end): the loop shape the optimizer runs as a 16-lane byte compare.
+  ;; Count bytes equal to b in [i, end): the loop shape the optimizer runs as a 16-lane SIMD compare + tail.
   (def- count-groups ((x str) (b i64) (i i64) (end i64) (n i64)) -> i64
     (if (fx< i end) (count-groups x b (fx+ i 1) end (if (fx= (byte x i) b) (fx+ n 1) n)) n))
 
-  ;; Exclusive occurrence rank of byte b (checkpoint lane slot) below row end: the 128-row checkpoint plus at most
-  ;; 127 bytes, whole 16-byte groups by vector compare and then at most 15 bytes by 7-byte SWAR. The sentinel
-  ;; placeholder at row p is never a byte occurrence.
-  (defmacro occ-at (x cps width p slot b end)
-    `(let* ((end# ,end) (b# ,b) (x# ,x) (p# ,p) (block# (fxshr end# 7)) (base# (fxshl block# 7))
-            (mid# (fx- end# (fxand (fx- end# base#) 15)))
-            (partial# (count-words x# b# (fx* b# 282578800148737) mid# end#
-                                   (count-groups x# b# base# mid# (lane ,cps (fx+ (fx* block# ,width) ,slot))) 0)))
-       (if (and (fx= b# 0) (fx>= p# base#) (fx< p# end#)) (fx- partial# 1) partial#)))
+  ;; Exclusive occurrence rank on the 128-row fallback path using SIMD-vectorized count-groups.
+  (def- occ-cp ((rank Rank) (slot i64) (b i64) (end i64)) -> i64
+    (let* ((block (fxshr end 7)) (base (fxshl block 7)) (p (rank-primary rank))
+           (init (i32-vec-ref (rank-checkpoints rank) (fx+ (fx* block (rank-width rank)) slot)))
+           (partial (count-groups (rank-col-str rank) b base end init)))
+      (if (and (fx= b 0) (fx>= p base) (fx< p end)) (fx- partial 1) partial)))
 
-  ;; Exclusive occurrence rank of augmented symbol sym (lane slot) below row end.
-  (def- occ ((rank Rank) (sym i64) (slot i64) (end i64)) -> i64
-    (occ-at (rank-column rank) (rank-checkpoints rank) (rank-width rank) (rank-primary rank) slot (fx- sym 1) end))
+  ;; Exclusive occurrence rank on the 32-row packed bitmask path using hardware popcnt.
+  (defmacro occ-mask (masks width slot end)
+    `(let* ((e# ,end) (w# (i64-vec-ref ,masks (fx+ (fx* (fxshr e# 5) ,width) ,slot)))
+            (m# (fx- (fxshl 1 (fxand e# 31)) 1)))
+       (fx+ (fxshr w# 32) (i64-popcnt (fxand w# m#)))))
 
-  ;; Narrow the half-open interval from the final pattern byte back to the first; the index fields stay
-  ;; unpacked across the whole search.
-  (def- backward ((x str) (cps i32-vec) (width i64) (p i64) (starts i32-vec) (lanes i32-vec) (q u8-vec)
-                  (i i64) (lo i64) (hi i64)) -> (pair i64 i64)
-    (if (or (fx< i 0) (fx= lo hi)) (cons lo hi)
-      (let* ((c (fx+ 1 (u8-vec-ref q i))) (slot (lane lanes c)))
-        (if (fx< slot 0) (cons 0 0)
-          (let ((start (lane starts c)) (b (fx- c 1)))
-            (backward x cps width p starts lanes q (fx- i 1) (fx+ start (occ-at x cps width p slot b lo))
-                      (fx+ start (occ-at x cps width p slot b hi))))))))
+  ;; Backward search on the 32-row bitmask table with single-row and same-block fast paths.
+  (def- backward-mask ((bwt u8-vec) (masks i64-vec) (width i64) (p i64) (starts i32-vec) (lanes i32-vec)
+                       (q u8-vec) (i i64) (lo i64) (hi i64)) -> (values i64 i64)
+    (if (or (fx< i 0) (fx= lo hi)) (values lo hi)
+      (let* ((b (u8-vec-ref q i)) (c (fx+ 1 b)) (slot (i32-vec-ref lanes c)))
+        (if (fx< slot 0) (values 0 0)
+          (let ((start (i32-vec-ref starts c)))
+            (if (fx= hi (fx+ lo 1))
+              (if (or (fx= lo p) (not (fx= (u8-vec-ref bwt lo) b))) (values 0 0)
+                (let ((r (fx+ start (occ-mask masks width slot lo))))
+                  (backward-mask bwt masks width p starts lanes q (fx- i 1) r (fx+ r 1))))
+              (let ((blo (fxshr lo 5)) (bhi (fxshr hi 5)))
+                (if (fx= blo bhi)
+                  (let* ((w (i64-vec-ref masks (fx+ (fx* blo width) slot)))
+                         (base (fx+ start (fxshr w 32))))
+                    (backward-mask bwt masks width p starts lanes q (fx- i 1)
+                      (fx+ base (i64-popcnt (fxand w (fx- (fxshl 1 (fxand lo 31)) 1))))
+                      (fx+ base (i64-popcnt (fxand w (fx- (fxshl 1 (fxand hi 31)) 1))))))
+                  (backward-mask bwt masks width p starts lanes q (fx- i 1)
+                    (fx+ start (occ-mask masks width slot lo))
+                    (fx+ start (occ-mask masks width slot hi)))))))))))
 
-  ;; The first row in the augmented SA is the virtual empty suffix at text length.
-  (def- suffix-pos ((sa i32-vec) (row i64)) -> i64
-    (if (fx= row 0) (len sa) (lane sa (fx- row 1))))
+  ;; Backward search on the 128-row checkpoint fallback table with single-row fast path.
+  (def- backward-cp ((rank Rank) (q u8-vec) (i i64) (lo i64) (hi i64)) -> (values i64 i64)
+    (if (or (fx< i 0) (fx= lo hi)) (values lo hi)
+      (let* ((b (u8-vec-ref q i)) (c (fx+ 1 b)) (slot (i32-vec-ref (rank-lanes rank) c)))
+        (if (fx< slot 0) (values 0 0)
+          (let ((start (i32-vec-ref (rank-starts rank) c)))
+            (if (fx= hi (fx+ lo 1))
+              (if (or (fx= lo (rank-primary rank)) (not (fx= (byte (rank-col-str rank) lo) b))) (values 0 0)
+                (let ((r (fx+ start (occ-cp rank slot b lo))))
+                  (backward-cp rank q (fx- i 1) r (fx+ r 1))))
+              (backward-cp rank q (fx- i 1)
+                (fx+ start (occ-cp rank slot b lo))
+                (fx+ start (occ-cp rank slot b hi)))))))))
 
-  ;; Record samples by suffix value, not by row, so LF reaches one in fewer than stride steps. A power-of-two
-  ;; stride tests the nonnegative position with a mask instead of a division.
-  (def- build-samples ((sa i32-vec) (stride i64) (row i64) (j i64) (mask i64)
-                       (bits !i64-vec) (before !i32-vec) (pos !i32-vec)) -> Samples
-    (if (fx> row (len sa)) (make-samples bits before pos)
-      (let* ((block (fxshr row 5)) (bit (fxand row 31)) (p (suffix-pos sa row))
-             (keep (fx= (if (fx= (fxand stride (fx- stride 1)) 0) (fxand p (fx- stride 1)) (fxmod p stride)) 0))
-             (head (if (fx= bit 0) 0 mask)) (next (if keep (fxor head (fxshl 1 bit)) head))
-             ((before !i32-vec) (if (fx= bit 0) (put before block j) before))
-             ((bits !i64-vec) (if (or (fx= bit 31) (fx= row (len sa))) (put bits block next) bits))
-             ((pos !i32-vec) (if keep (put pos j p) pos)))
-        (build-samples sa stride (fx+ row 1) (fx+ j (if keep 1 0)) next bits before pos))))
+  ;; Record packed (prefix<<32)|bits32 suffix samples over SA[0..n) after seeding row zero.
+  (def- build-samples-loop ((sa i32-vec) (stride i64) (pow2 bool) (i i64) (j i64) (base i64) (mask i64)
+                            (marks !i64-vec) (pos !i32-vec)) -> Samples
+    (let ((n (len sa)))
+      (if (fx= i n) (make-samples marks pos)
+        (let* ((row (fx+ i 1)) (block (fxshr row 5)) (bit (fxand row 31)) (p (i32-vec-ref sa i))
+               (keep (fx= (if pow2 (fxand p (fx- stride 1)) (fxmod p stride)) 0))
+               (nb (if (fx= bit 0) j base))
+               (head (if (fx= bit 0) 0 mask)) (next (if keep (fxor head (fxshl 1 bit)) head))
+               ((marks !i64-vec) (if (or (fx= bit 31) (fx= row n))
+                                   (put marks block (fxor (fxshl nb 32) next)) marks))
+               ((pos !i32-vec) (if keep (put pos j p) pos)))
+          (build-samples-loop sa stride pow2 row (fx+ j (if keep 1 0)) nb next marks pos)))))
 
-  ;; SWAR popcount for 32 bitmap bits without relying on machine-specific intrinsics.
-  (def- pop32 ((w i64)) -> i64
-    (let* ((a (fx- w (fxand (fxshr w 1) 1431655765)))
-           (b (fx+ (fxand a 858993459) (fxand (fxshr a 2) 858993459)))
-           (c (fxand (fx+ b (fxshr b 4)) 252645135))
-           (d (fx+ c (fxshr c 8))))
-      (fxand (fx+ d (fxshr d 16)) 63)))
+  ;; Seed row zero (virtual empty suffix at text length n) then scan SA[0..n) with BCE.
+  (def- build-samples ((sa i32-vec) (stride i64) (marks !i64-vec) (pos !i32-vec)) -> Samples
+    (let* ((n (len sa)) (pow2 (fx= (fxand stride (fx- stride 1)) 0))
+           (keep0 (fx= (if pow2 (fxand n (fx- stride 1)) (fxmod n stride)) 0)))
+      (if (fx= n 0) (make-samples (put marks 0 1) (put pos 0 0))
+        (build-samples-loop sa stride pow2 0 (if keep0 1 0) 0 (if keep0 1 0) marks
+          (if keep0 (put pos 0 n) pos)))))
 
-  ;; Bitmap prefix plus in-word population determines the index in the dense sample array.
-  (def- sample-at ((samples Samples) (row i64)) -> i64
-    (let* ((block (fxshr row 5)) (bit (fxshl 1 (fxand row 31))) (mask (word (samples-bits samples) block)))
-      (if (fx= (fxand mask bit) 0) -1
-        (lane (samples-positions samples) (fx+ (lane (samples-before samples) block) (pop32 (fxand mask (fx- bit 1))))))))
+  ;; Follow LF on the packed bitmask index until a sampled suffix is reached, using hardware popcnt.
+  (def- restore-mask ((bwt u8-vec) (masks i64-vec) (width i64) (starts i32-vec) (lanes i32-vec)
+                      (marks i64-vec) (positions i32-vec) (row i64) (steps i64)) -> i64
+    (let* ((w (i64-vec-ref marks (fxshr row 5))) (bit (fxshl 1 (fxand row 31))))
+      (if (not (fx= (fxand w bit) 0))
+        (fx+ (i32-vec-ref positions (fx+ (fxshr w 32) (i64-popcnt (fxand w (fx- bit 1))))) steps)
+        (let* ((c (fx+ 1 (u8-vec-ref bwt row))) (slot (i32-vec-ref lanes c))
+               (next (fx+ (i32-vec-ref starts c) (occ-mask masks width slot row))))
+          (restore-mask bwt masks width starts lanes marks positions next (fx+ steps 1))))))
 
-  ;; Follow LF until a sampled suffix is reached; subtracting one never crosses suffix zero.
-  (def- restore ((rank Rank) (samples Samples) (row i64) (steps i64)) -> i64
-    (let ((p (sample-at samples row)))
-      (if (fx>= p 0) (fx+ p steps)
-        (let* ((c (fx+ 1 (byte (rank-column rank) row))) (slot (lane (rank-lanes rank) c))
-               (next (fx+ (lane (rank-starts rank) c) (occ rank c slot row))))
-          (restore rank samples next (fx+ steps 1))))))
+  ;; Follow LF on the 128-row fallback index until a sampled suffix is reached.
+  (def- restore-cp ((rank Rank) (samples Samples) (row i64) (steps i64)) -> i64
+    (let* ((w (i64-vec-ref (samples-marks samples) (fxshr row 5))) (bit (fxshl 1 (fxand row 31))))
+      (if (not (fx= (fxand w bit) 0))
+        (fx+ (i32-vec-ref (samples-positions samples) (fx+ (fxshr w 32) (i64-popcnt (fxand w (fx- bit 1))))) steps)
+        (let* ((b (byte (rank-col-str rank) row)) (c (fx+ 1 b)) (slot (i32-vec-ref (rank-lanes rank) c))
+               (next (fx+ (i32-vec-ref (rank-starts rank) c) (occ-cp rank slot b row))))
+          (restore-cp rank samples next (fx+ steps 1))))))
 
-  ;; Materialize the match interval before sorting offsets into text order.
-  (def- locate ((rank Rank) (samples Samples) (row i64) (i i64) (out !i32-vec)) -> !i32-vec
+  ;; Materialize the match interval on the bitmask path before sorting offsets into text order.
+  (def- locate-mask ((bwt u8-vec) (masks i64-vec) (width i64) (starts i32-vec) (lanes i32-vec)
+                     (marks i64-vec) (positions i32-vec) (row i64) (i i64) (out !i32-vec)) -> !i32-vec
     (if (fx= i (len out)) out
-      (locate rank samples (fx+ row 1) (fx+ i 1) (put out i (restore rank samples row 0)))))
+      (locate-mask bwt masks width starts lanes marks positions (fx+ row 1) (fx+ i 1)
+        (put out i (restore-mask bwt masks width starts lanes marks positions row 0)))))
+
+  ;; Materialize the match interval on the 128-row fallback path.
+  (def- locate-cp ((rank Rank) (samples Samples) (row i64) (i i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= i (len out)) out
+      (locate-cp rank samples (fx+ row 1) (fx+ i 1) (put out i (restore-cp rank samples row 0)))))
 
   ;; Empty patterns match every boundary; generate them already sorted without walking LF.
   (def- boundaries ((out !i32-vec) (i i64)) -> i32-vec
     (if (fx= i (len out)) out (boundaries (put out i i) (fx+ i 1))))
+
+  ;; Materialize and sort [lo, hi) offsets, skipping heapsort on empty or singleton match intervals.
+  (def- resolve-hits ((rank Rank) (samples Samples) (lo i64) (size i64)) -> i32-vec
+    (if (fx= size 0)
+      (i32-vec-make 0 0)
+      (let ((masks (rank-masks rank)))
+        (cond
+          ((fx> (len masks) 0)
+           (let ((bwt (rank-column rank)) (marks (samples-marks samples)) (pos (samples-positions samples))
+                 (starts (rank-starts rank)) (lanes (rank-lanes rank)) (width (rank-width rank)))
+             (if (fx= size 1)
+               (i32-vec-make 1 (restore-mask bwt masks width starts lanes marks pos lo 0))
+               (s/textidx-sort-positions
+                 (locate-mask bwt masks width starts lanes marks pos lo 0 (i32-vec-make size 0))))))
+          ((fx= size 1) (i32-vec-make 1 (restore-cp rank samples lo 0)))
+          (t
+           (s/textidx-sort-positions (locate-cp rank samples lo 0 (i32-vec-make size 0))))))))
 
   ;; Pattern and output lengths are checked independently of the captured index tables.
   (def- (query a) ((rank Rank) (samples Samples) (pattern s/TextIdxBytes) (find bool) (lim a))
@@ -208,30 +261,48 @@
     (let ((m (len pattern)) (n (len (rank-column rank))))
       (cond ((not (s/textidx-budget? lim m m)) (r/Err "textidx: FM pattern exceeds limits"))
             ((fx= m 0) (r/Ok (if find (boundaries (i32-vec-make n 0) 0) n)))
-            (t (let* ((range (backward (rank-column rank) (rank-checkpoints rank) (rank-width rank) (rank-primary rank)
-                                       (rank-starts rank) (rank-lanes rank) (packed pattern) (fx- m 1) 0 n))
-                      (size (fx- (cdr range) (car range))))
-                 (r/Ok (if find (s/textidx-sort-positions (locate rank samples (car range) 0 (i32-vec-make size 0))) size)))))))
+            (t (let* ((q (packed pattern)) (starts (rank-starts rank)) (lanes (rank-lanes rank))
+                      (c0 (fx+ 1 (u8-vec-ref q (fx- m 1)))) (s0 (i32-vec-ref lanes c0))
+                      (sf (i32-vec-ref lanes (fx+ 1 (u8-vec-ref q 0)))))
+                 (if (or (fx< s0 0) (fx< sf 0)) (r/Ok (if find (i32-vec-make 0 0) 0))
+                   (let ((lo0 (i32-vec-ref starts c0)) (hi0 (i32-vec-ref starts (fx+ c0 1)))
+                         (masks (rank-masks rank)))
+                     (bind (lo hi)
+                       (if (fx> (len masks) 0)
+                         (backward-mask (rank-column rank) masks (rank-width rank) (rank-primary rank)
+                           starts lanes q (fx- m 2) lo0 hi0)
+                         (backward-cp rank q (fx- m 2) lo0 hi0))
+                       (let ((size (fx- hi lo)))
+                         (r/Ok (if find (resolve-hits rank samples lo size) size)))))))))))
 
-  ;; Assemble only after the caller checks all alphabet-dependent packed extents.
-  (def- (assemble-index a) ((sa i32-vec) (bwt (pair u8-vec int)) (sample i64) (hist i32-vec)
-                           (dense (pair i64 i32-vec)) (cells i64) (lim a)) -> TextIdxFM
-    (let* ((x (car bwt)) (p0 (cdr bwt)) (p (if (fixnump p0) p0 0)) (n (len x))
-           (width (car dense)) (blocks (fxshr (fx+ n 31) 5)) (ns (fx+ 1 (fx/ (fx- n 1) sample)))
+  ;; Assemble the bitmask or 128-row fallback index after checking all alphabet-dependent extents.
+  (def- (assemble-index a) ((x u8-vec) (sa i32-vec) (sample i64) (hist i32-vec) (width i64)
+                            (lanes i32-vec) (cells i64) (lim a)) -> TextIdxFM
+    (let* ((n (len x)) (rows (fx+ n 1)) (sblocks (fxshr (fx+ rows 31) 5)) (ns (fx+ 1 (fx/ n sample)))
            (c (starts hist 0 0 (i32-vec-make 258 0)))
-           (cp (checkpoints x p (cdr dense) 0 (i32-vec-make width 0) (i32-vec-make cells 0)))
-           (rank (make-rank (bytes-from-tvec x 0 n) p c (cdr dense) width cp))
-           (sampled (build-samples sa sample 0 0 0 (i64-vec-make blocks 0) (i32-vec-make blocks 0) (i32-vec-make ns 0))))
-      (lambda ((q s/TextIdxBytes) (find bool)) (query rank sampled q find lim))))
+           (mask-cells (fx* width (fx+ 1 (fxshr rows 5))))
+           (sampled (build-samples sa sample (i64-vec-make sblocks 0) (i32-vec-make ns 0))))
+      (if (and (fx> width 0) (fx<= width 32) (s/textidx-budget? lim n mask-cells))
+        (let* ((b0 (u8-vec-ref x (fx- n 1))) (s0 (i32-vec-ref lanes (fx+ b0 1))))
+          (bind (bwt p masks)
+            (fill-bwt-masks x sa lanes width 0 0 (put (u8-vec-make rows 0) 0 b0)
+              (put (i64-vec-make mask-cells 0) s0 1))
+            (let ((rank (make-rank bwt "" p c lanes width (i32-vec-make 0 0) masks)))
+              (lambda ((q s/TextIdxBytes) (find bool)) (query rank sampled q find lim)))))
+        (let* ((bwt-pair (column x sa)) (bwt (car bwt-pair)) (p0 (cdr bwt-pair)) (p (if (fixnump p0) p0 0))
+               (cp (checkpoints bwt p lanes 0 (i32-vec-make width 0) (i32-vec-make cells 0)))
+               (rank (make-rank bwt (bytes-from-tvec bwt 0 rows) p c lanes width cp (i64-vec-make 0 0))))
+          (lambda ((q s/TextIdxBytes) (find bool)) (query rank sampled q find lim))))))
 
   ;; Compute the effective alphabet before allocating SA or checkpoint workspaces.
   (def- (prepare-index a) ((x u8-vec) (sample i64) (lim a)) -> (r/Result TextIdxFM str)
-    (let* ((n (len x)) (rows (fx+ n 1)) (hist (counts x -1 0 (i32-vec-make 257 0)))
-           (dense (lane-map hist 1 0 (i32-vec-make 257 -1))) (cells (fx* (car dense) (fx+ 1 (fxshr rows 7)))))
-      (if (not (s/textidx-budget? lim n cells)) (r/Err "textidx: FM checkpoint table exceeds limits")
-        (match (s/textidx-suffix-array x lim)
-          ((r/Err msg) (r/Err msg))
-          ((r/Ok sa) (r/Ok (assemble-index sa (column x sa) sample (put hist 0 1) dense cells lim)))))))
+    (let* ((n (len x)) (rows (fx+ n 1)) ((hist !i32-vec) (byte-hist x 0 (i32-vec-make 257 0))))
+      (bind (width lanes) (lane-map hist 1 0 (i32-vec-make 257 -1))
+        (let ((cells (fx* width (fx+ 1 (fxshr rows 7)))))
+          (if (not (s/textidx-budget? lim n cells)) (r/Err "textidx: FM checkpoint table exceeds limits")
+            (match (s/textidx-suffix-array x lim)
+              ((r/Err msg) (r/Err msg))
+              ((r/Ok sa) (r/Ok (assemble-index x sa sample (put hist 0 1) width lanes cells lim)))))))))
 
   ;; Build once from SA-IS, checking stride and the augmented workspace before any packed allocation.
   (def (textidx-fm-build a) ((text s/TextIdxBytes) (sample int) (lim a)) -> (r/Result TextIdxFM str)

@@ -17,18 +17,10 @@
   ;; Each word fits into 56 bits, leaving room for the sum and its outgoing carry.
   (def- word-mask () -> i64 72057594037927935)
 
-  ;; Inline the packed word representation check inside the multiword recurrence.
-  (defmacro wide (v i)
-    `(let ((slot# (i64-vec-ref ,v ,i))) (if (fixnump slot#) slot# 0)))
-
-  ;; Score and predecessor cells are small fixnums by construction.
-  (defmacro lane (v i)
-    `(let ((slot# (i32-vec-ref ,v ,i))) (if (fixnump slot#) slot# -1)))
-
   ;; Byte-major masks keep all words for the current input byte contiguous.
   (def- peq ((pattern u8-vec) (words i64) (i i64) (w i64) (bit i64) (out !i64-vec)) -> i64-vec
     (if (fx= i (len pattern)) out
-      (let* ((offset (fx+ (fx* (u8-vec-ref pattern i) words) w)) (old (wide out offset))
+      (let* ((offset (fx+ (fx* (u8-vec-ref pattern i) words) w)) (old (i64-vec-ref out offset))
              ((out !i64-vec) (put out offset (fxor old (fxshl 1 bit)))))
         (if (fx= bit 55) (peq pattern words (fx+ i 1) (fx+ w 1) 0 out)
           (peq pattern words (fx+ i 1) w (fx+ bit 1) out)))))
@@ -37,109 +29,179 @@
   (def- init-state ((state !i64-vec) (i i64)) -> !i64-vec
     (if (fx= i (len state)) state (init-state (put state i (word-mask)) (fx+ i 2))))
 
-  ;; Propagate the D0 addition carry and the two horizontal shift carries independently.
-  ;; Carry bits are (addition, HP, HN) from least significant to most significant; the score delta reads
-  ;; HP and HN at bit s of the block without a branch.
-  (defmacro step-word (eqbits vp vn carry s)
-    `(let* ((e# ,eqbits) (p# ,vp) (n# ,vn) (c# ,carry) (mask# (word-mask))
-            (x# (fxor e# n#)) (sum# (fx+ (fx+ (fxand e# p#) p#) (fxand c# 1)))
+  ;; Single-word Myers step with constant HP carry-in (0 semiglobal, 1 global) and score delta at bit s.
+  (defmacro step-only (eqbits vp vn hp-in s)
+    `(let* ((e# ,eqbits) (p# ,vp) (n# ,vn) (mask# 72057594037927935)
+            (x# (fxor e# n#)) (sum# (fx+ (fxand e# p#) p#))
             (d0# (fxor (fxxor (fxand sum# mask#) p#) e#))
             (hp# (fxor n# (fxxor mask# (fxor d0# p#)))) (hn# (fxand d0# p#))
-            (carry-out# (fxor (fxshr sum# 56) (fxor (fxand (fxshr hp# 54) 2) (fxand (fxshr hn# 53) 4))))
-            (ph# (fxor (fxand (fxshl hp# 1) mask#) (fxand (fxshr c# 1) 1)))
-            (mh# (fxor (fxand (fxshl hn# 1) mask#) (fxshr c# 2)))
+            (ph# (fxor (fxand (fxshl hp# 1) mask#) ,hp-in))
+            (mh# (fxand (fxshl hn# 1) mask#))
             (delta# (fx- (fxand (fxshr hp# ,s) 1) (fxand (fxshr hn# ,s) 1))))
-       (values (fxor mh# (fxxor mask# (fxor x# ph#))) (fxand ph# x#) carry-out# delta#)))
+       (values (fxor mh# (fxxor mask# (fxor x# ph#))) (fxand ph# x#) delta#)))
 
-  ;; Record the score after one more text byte; a generic global-distance scan passes an empty buffer.
-  (defmacro record (out next d)
-    `(if (fx= (len ,out) 0) ,out (put ,out ,next ,d)))
+  ;; First word of a multiword block: produces unpacked carries (c-add, c-hp, c-hn) without bit-packing.
+  (defmacro step-first (eqbits vp vn hp-in)
+    `(let* ((e# ,eqbits) (p# ,vp) (n# ,vn) (mask# 72057594037927935)
+            (x# (fxor e# n#)) (sum# (fx+ (fxand e# p#) p#))
+            (d0# (fxor (fxxor (fxand sum# mask#) p#) e#))
+            (hp# (fxor n# (fxxor mask# (fxor d0# p#)))) (hn# (fxand d0# p#))
+            (ph# (fxor (fxand (fxshl hp# 1) mask#) ,hp-in))
+            (mh# (fxand (fxshl hn# 1) mask#)))
+       (values (fxor mh# (fxxor mask# (fxor x# ph#))) (fxand ph# x#)
+         (fxshr sum# 56) (fxshr hp# 55) (fxshr hn# 55))))
 
-  ;; Semiglobal one-block scan (zero carry-in): VP, VN and the score stay in registers.
-  (def- search-one ((text u8-vec) (masks i64-vec) (s i64) (i i64) (vp i64) (vn i64) (score i64)
-                    (out !i32-vec)) -> (pair i64 i32-vec)
-    (if (fx= i (len text)) (cons score out)
-      (bind (p n carry delta) (step-word (wide masks (u8-vec-ref text i)) vp vn 0 s)
+  ;; Middle word of a multiword block: consumes and produces unpacked (c-add, c-hp, c-hn) carries.
+  (defmacro step-mid (eqbits vp vn c-add c-hp c-hn)
+    `(let* ((e# ,eqbits) (p# ,vp) (n# ,vn) (mask# 72057594037927935)
+            (x# (fxor e# n#)) (sum# (fx+ (fx+ (fxand e# p#) p#) ,c-add))
+            (d0# (fxor (fxxor (fxand sum# mask#) p#) e#))
+            (hp# (fxor n# (fxxor mask# (fxor d0# p#)))) (hn# (fxand d0# p#))
+            (ph# (fxor (fxand (fxshl hp# 1) mask#) ,c-hp))
+            (mh# (fxor (fxand (fxshl hn# 1) mask#) ,c-hn)))
+       (values (fxor mh# (fxxor mask# (fxor x# ph#))) (fxand ph# x#)
+         (fxshr sum# 56) (fxshr hp# 55) (fxshr hn# 55))))
+
+  ;; Final word of a multiword block: consumes unpacked carries and emits only (vp, vn, score-delta).
+  (defmacro step-last (eqbits vp vn c-add c-hp c-hn s)
+    `(let* ((e# ,eqbits) (p# ,vp) (n# ,vn) (mask# 72057594037927935)
+            (x# (fxor e# n#)) (sum# (fx+ (fx+ (fxand e# p#) p#) ,c-add))
+            (d0# (fxor (fxxor (fxand sum# mask#) p#) e#))
+            (hp# (fxor n# (fxxor mask# (fxor d0# p#)))) (hn# (fxand d0# p#))
+            (ph# (fxor (fxand (fxshl hp# 1) mask#) ,c-hp))
+            (mh# (fxor (fxand (fxshl hn# 1) mask#) ,c-hn))
+            (delta# (fx- (fxand (fxshr hp# ,s) 1) (fxand (fxshr hn# ,s) 1))))
+       (values (fxor mh# (fxxor mask# (fxor x# ph#))) (fxand ph# x#) delta#)))
+
+  ;; Copies src[0..n) into a freshly sized i32-vec to grow or trim compact hit buffers.
+  (def- copy-i32 ((src &i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx= i n) dst (copy-i32 src (fx+ i 1) n (put dst i (i32-vec-ref src i)))))
+
+  ;; Doubles a compact hit buffer up to lim = n + 1 when full, preserving elements 0..cnt.
+  (def- grow-i32 ((v !i32-vec) (cnt i64) (lim i64)) -> !i32-vec
+    (let* ((dbl (fxshl cnt 1)) (ncap (if (fx< dbl lim) dbl lim)))
+      (copy-i32 v 0 cnt (i32-vec-make ncap 0))))
+
+  ;; Appends one value to a growable hit buffer bounded by lim, growing only when cnt == len.
+  (def- push-i32 ((v !i32-vec) (cnt i64) (lim i64) (val i64)) -> !i32-vec
+    (put (if (fx< cnt (len v)) v (grow-i32 v cnt lim)) cnt val))
+
+  ;; Finalizes compact hit buffers to exact length cnt without copying when already exact.
+  (def- finish-hits ((best i64) (cnt i64) (ends !i32-vec) (costs !i32-vec)) -> TextIdxSearch
+    (if (fx= cnt (len ends)) (vec best ends costs)
+      (vec best (copy-i32 ends 0 cnt (i32-vec-make cnt 0)) (copy-i32 costs 0 cnt (i32-vec-make cnt 0)))))
+
+  ;; Resumable write-free one-block semiglobal scan: stops only when score <= guard = max(best-1, budget).
+  (def- scan-one ((text u8-vec) (masks i64-vec) (s i64) (guard i64) (i i64) (vp i64)
+                  (vn i64) (score i64)) -> (values i64 i64 i64 i64)
+    (if (fx= i (len text)) (values -1 score vp vn)
+      (bind (p n delta) (step-only (i64-vec-ref masks (u8-vec-ref text i)) vp vn 0 s)
         (let ((next (fx+ i 1)) (d (fx+ score delta)))
-          (search-one text masks s next p n d (put out next d))))))
+          (if (fx<= d guard) (values next d p n)
+            (scan-one text masks s guard next p n d))))))
 
-  ;; Semiglobal two-block scan for patterns of 57 to 112 bytes.
-  (def- search-two ((text u8-vec) (masks i64-vec) (s i64) (i i64) (p0 i64) (n0 i64) (p1 i64) (n1 i64)
-                    (score i64) (out !i32-vec)) -> (pair i64 i32-vec)
-    (if (fx= i (len text)) (cons score out)
+  ;; Outer hit collector for one-block semiglobal search (1..56 bytes).
+  (def- collect-one ((text u8-vec) (masks i64-vec) (s i64) (budget i64) (best i64) (i i64)
+                     (vp i64) (vn i64) (score i64) (cnt i64) (ends !i32-vec) (costs !i32-vec)) -> TextIdxSearch
+    (let* ((b1 (fx- best 1)) (guard (if (fx> b1 budget) b1 budget)))
+      (bind (pos d p n) (scan-one text masks s guard i vp vn score)
+        (if (fx< pos 0) (finish-hits best cnt ends costs)
+          (let ((nb (if (fx< d best) d best)))
+            (if (fx> d budget) (collect-one text masks s budget nb pos p n d cnt ends costs)
+              (let ((lim (fx+ (len text) 1)))
+                (collect-one text masks s budget nb pos p n d (fx+ cnt 1)
+                  (push-i32 ends cnt lim pos) (push-i32 costs cnt lim d)))))))))
+
+  ;; Resumable write-free two-block semiglobal scan (57..112 bytes).
+  (def- scan-two ((text u8-vec) (masks i64-vec) (s i64) (guard i64) (i i64) (p0 i64)
+                  (n0 i64) (p1 i64) (n1 i64) (score i64)) -> (values i64 i64 i64 i64 i64 i64)
+    (if (fx= i (len text)) (values -1 score p0 n0 p1 n1)
       (let ((b (fxshl (u8-vec-ref text i) 1)))
-        (bind (q0 m0 c0 e0) (step-word (wide masks b) p0 n0 0 s)
-          (bind (q1 m1 c1 delta) (step-word (wide masks (fx+ b 1)) p1 n1 c0 s)
+        (bind (q0 m0 ca ch cn) (step-first (i64-vec-ref masks b) p0 n0 0)
+          (bind (q1 m1 delta) (step-last (i64-vec-ref masks (fx+ b 1)) p1 n1 ca ch cn s)
             (let ((next (fx+ i 1)) (d (fx+ score delta)))
-              (search-two text masks s next q0 m0 q1 m1 d (put out next d))))))))
+              (if (fx<= d guard) (values next d q0 m0 q1 m1)
+                (scan-two text masks s guard next q0 m0 q1 m1 d))))))))
 
-  ;; Semiglobal three-block scan for patterns of 113 to 168 bytes.
-  (def- search-three ((text u8-vec) (masks i64-vec) (s i64) (i i64) (p0 i64) (n0 i64) (p1 i64) (n1 i64)
-                      (p2 i64) (n2 i64) (score i64) (out !i32-vec)) -> (pair i64 i32-vec)
-    (if (fx= i (len text)) (cons score out)
+  ;; Outer hit collector for two-block semiglobal search (57..112 bytes).
+  (def- collect-two ((text u8-vec) (masks i64-vec) (s i64) (budget i64) (best i64) (i i64)
+                     (p0 i64) (n0 i64) (p1 i64) (n1 i64) (score i64) (cnt i64)
+                     (ends !i32-vec) (costs !i32-vec)) -> TextIdxSearch
+    (let* ((b1 (fx- best 1)) (guard (if (fx> b1 budget) b1 budget)))
+      (bind (pos d q0 m0 q1 m1) (scan-two text masks s guard i p0 n0 p1 n1 score)
+        (if (fx< pos 0) (finish-hits best cnt ends costs)
+          (let ((nb (if (fx< d best) d best)))
+            (if (fx> d budget) (collect-two text masks s budget nb pos q0 m0 q1 m1 d cnt ends costs)
+              (let ((lim (fx+ (len text) 1)))
+                (collect-two text masks s budget nb pos q0 m0 q1 m1 d (fx+ cnt 1)
+                  (push-i32 ends cnt lim pos) (push-i32 costs cnt lim d)))))))))
+
+  ;; Resumable write-free three-block semiglobal scan (113..168 bytes).
+  (def- scan-three ((text u8-vec) (masks i64-vec) (s i64) (guard i64) (i i64) (p0 i64)
+                    (n0 i64) (p1 i64) (n1 i64) (p2 i64) (n2 i64) (score i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (if (fx= i (len text)) (values -1 score p0 n0 p1 n1 p2 n2)
       (let ((b (fx* (u8-vec-ref text i) 3)))
-        (bind (q0 m0 c0 e0) (step-word (wide masks b) p0 n0 0 s)
-          (bind (q1 m1 c1 e1) (step-word (wide masks (fx+ b 1)) p1 n1 c0 s)
-            (bind (q2 m2 c2 delta) (step-word (wide masks (fx+ b 2)) p2 n2 c1 s)
+        (bind (q0 m0 ca0 ch0 cn0) (step-first (i64-vec-ref masks b) p0 n0 0)
+          (bind (q1 m1 ca1 ch1 cn1) (step-mid (i64-vec-ref masks (fx+ b 1)) p1 n1 ca0 ch0 cn0)
+            (bind (q2 m2 delta) (step-last (i64-vec-ref masks (fx+ b 2)) p2 n2 ca1 ch1 cn1 s)
               (let ((next (fx+ i 1)) (d (fx+ score delta)))
-                (search-three text masks s next q0 m0 q1 m1 q2 m2 d (put out next d)))))))))
+                (if (fx<= d guard) (values next d q0 m0 q1 m1 q2 m2)
+                  (scan-three text masks s guard next q0 m0 q1 m1 q2 m2 d)))))))))
+
+  ;; Outer hit collector for three-block semiglobal search (113..168 bytes).
+  (def- collect-three ((text u8-vec) (masks i64-vec) (s i64) (budget i64) (best i64) (i i64)
+                       (p0 i64) (n0 i64) (p1 i64) (n1 i64) (p2 i64) (n2 i64) (score i64) (cnt i64)
+                       (ends !i32-vec) (costs !i32-vec)) -> TextIdxSearch
+    (let* ((b1 (fx- best 1)) (guard (if (fx> b1 budget) b1 budget)))
+      (bind (pos d q0 m0 q1 m1 q2 m2) (scan-three text masks s guard i p0 n0 p1 n1 p2 n2 score)
+        (if (fx< pos 0) (finish-hits best cnt ends costs)
+          (let ((nb (if (fx< d best) d best)))
+            (if (fx> d budget) (collect-three text masks s budget nb pos q0 m0 q1 m1 q2 m2 d cnt ends costs)
+              (let ((lim (fx+ (len text) 1)))
+                (collect-three text masks s budget nb pos q0 m0 q1 m1 q2 m2 d (fx+ cnt 1)
+                  (push-i32 ends cnt lim pos) (push-i32 costs cnt lim d)))))))))
 
   ;; Global one-block distance (HP carry-in one) without a score buffer.
   (def- distance-one ((text u8-vec) (masks i64-vec) (s i64) (i i64) (vp i64) (vn i64) (score i64)) -> i64
     (if (fx= i (len text)) score
-      (bind (p n carry delta) (step-word (wide masks (u8-vec-ref text i)) vp vn 2 s)
+      (bind (p n delta) (step-only (i64-vec-ref masks (u8-vec-ref text i)) vp vn 1 s)
         (distance-one text masks s (fx+ i 1) p n (fx+ score delta)))))
 
-  ;; Global two-block distance for patterns of 57 to 112 bytes.
-  (def- distance-two ((text u8-vec) (masks i64-vec) (s i64) (i i64) (p0 i64) (n0 i64) (p1 i64) (n1 i64)
-                      (score i64)) -> i64
-    (if (fx= i (len text)) score
-      (let ((b (fxshl (u8-vec-ref text i) 1)))
-        (bind (q0 m0 c0 e0) (step-word (wide masks b) p0 n0 2 s)
-          (bind (q1 m1 c1 delta) (step-word (wide masks (fx+ b 1)) p1 n1 c0 s)
-            (distance-two text masks s (fx+ i 1) q0 m0 q1 m1 (fx+ score delta)))))))
+  ;; Multi-block Myers scan: budget=-1 computes global distance (hp-in=1), else semiglobal hits.
+  (def- search-blocks ((text u8-vec) (masks i64-vec) (words i64) (s i64) (budget i64) (best i64)
+                       (i i64) (base i64) (w i64) (ca i64) (ch i64) (cn i64) (score i64) (cnt i64)
+                       (state !i64-vec) (ends !i32-vec) (costs !i32-vec)) -> TextIdxSearch
+    (let* ((j (fxshl w 1))
+           (vp (i64-vec-ref state j))
+           (vn (i64-vec-ref state (fx+ j 1)))
+           (wn (fx+ w 1)))
+      (if (fx< wn words)
+        (bind (p n ca2 ch2 cn2) (step-mid (i64-vec-ref masks (fx+ base w)) vp vn ca ch cn)
+          (search-blocks text masks words s budget best i base wn ca2 ch2 cn2 score cnt
+            (put (put state j p) (fx+ j 1) n) ends costs))
+        (bind (p n delta)
+          (step-last (i64-vec-ref masks (fx+ base w)) vp vn ca ch cn s)
+          (let* (((state !i64-vec) (put (put state j p) (fx+ j 1) n))
+                 (next (fx+ i 1))
+                 (d (fx+ score delta))
+                 (nb
+                   (cond
+                     ((fx< budget 0) d)
+                     ((fx< d best) d)
+                     (t best)))
+                 (hit (fx<= d budget))
+                 (lim (fx+ (len text) 1))
+                 (ncnt (if hit (fx+ cnt 1) cnt))
+                 ((ends !i32-vec) (if hit (push-i32 ends cnt lim next) ends))
+                 ((costs !i32-vec) (if hit (push-i32 costs cnt lim d) costs)))
+            (if (fx= next (len text)) (finish-hits nb ncnt ends costs)
+              (search-blocks text masks words s budget nb next (fx* (u8-vec-ref text next) words)
+                0 0 (fxand (fxshr budget 60) 1) 0 d ncnt state ends costs)))))))
 
-  ;; Global three-block distance for patterns of 113 to 168 bytes.
-  (def- distance-three ((text u8-vec) (masks i64-vec) (s i64) (i i64) (p0 i64) (n0 i64) (p1 i64) (n1 i64)
-                        (p2 i64) (n2 i64) (score i64)) -> i64
-    (if (fx= i (len text)) score
-      (let ((b (fx* (u8-vec-ref text i) 3)))
-        (bind (q0 m0 c0 e0) (step-word (wide masks b) p0 n0 2 s)
-          (bind (q1 m1 c1 e1) (step-word (wide masks (fx+ b 1)) p1 n1 c0 s)
-            (bind (q2 m2 c2 delta) (step-word (wide masks (fx+ b 2)) p2 n2 c1 s)
-              (distance-three text masks s (fx+ i 1) q0 m0 q1 m1 q2 m2 (fx+ score delta))))))))
-
-  ;; Thread one private block state across text columns without allocating per word or per byte.
-  (def- scan-blocks ((text u8-vec) (masks i64-vec) (words i64) (seed i64) (s i64) (i i64)
-                     (base i64) (w i64) (carry i64) (score i64) (state !i64-vec) (out !i32-vec))
-    -> (pair i64 i32-vec)
-    (let* ((j (fxshl w 1)) (vp (wide state j)) (vn (wide state (fx+ j 1))))
-      (bind (p n next-carry delta) (step-word (wide masks (fx+ base w)) vp vn carry s)
-        (let* (((state !i64-vec) (put (put state j p) (fx+ j 1) n)) (word-next (fx+ w 1)))
-          (if (fx< word-next words)
-            (scan-blocks text masks words seed s i base word-next next-carry score state out)
-            (let* ((next (fx+ i 1)) (d (fx+ score delta)) ((out !i32-vec) (record out next d)))
-              (if (fx= next (len text)) (cons d out)
-                (scan-blocks text masks words seed s next (fx* (u8-vec-ref text next) words) 0 seed d state out))))))))
-
-  ;; Global scoring injects one into HP; semiglobal scoring injects zero (free leading text).
-  ;; Patterns of up to three blocks use register-carried scans; longer ones thread a block vector.
-  (def- scan ((text u8-vec) (pat u8-vec) (words i64) (global bool) (out !i32-vec)) -> (pair i64 i32-vec)
-    (let ((m (len pat)) (n (len text)))
-      (cond ((fx= m 0) (cons (if global n 0) out))
-            ((fx= n 0) (cons m out))
-            (t (let* ((s (fxmod (fx- m 1) 56)) (ones (word-mask))
-                      (masks (peq pat words 0 0 0 (i64-vec-make (fx* words 256) 0))))
-                 (cond ((fx> words 3)
-                        (scan-blocks text masks words (if global 2 0) s 0 (fx* (u8-vec-ref text 0) words) 0
-                                     (if global 2 0) m (init-state (i64-vec-make (fx* words 2) 0) 0) out))
-                       (global (cons (cond ((fx= words 1) (distance-one text masks s 0 ones 0 m))
-                                           ((fx= words 2) (distance-two text masks s 0 ones 0 ones 0 m))
-                                           (t (distance-three text masks s 0 ones 0 ones 0 ones 0 m)))
-                                     out))
-                       ((fx= words 1) (search-one text masks s 0 ones 0 m out))
-                       ((fx= words 2) (search-two text masks s 0 ones 0 ones 0 m out))
-                       (t (search-three text masks s 0 ones 0 ones 0 ones 0 m out))))))))
+  ;; Empty pattern matches every boundary 0..n with distance 0.
+  (def- fill-seq ((out !i32-vec) (i i64)) -> i32-vec
+    (if (fx= i (len out)) out (fill-seq (put out i i) (fx+ i 1))))
 
   ;; Round up to whole words only after lengths fit the host's byte containers.
   (def- block-count ((m i64)) -> i64 (fx/ (fx+ m 55) 56))
@@ -154,28 +216,34 @@
     (let* ((n (len text)) (m (len pattern)) (words (block-count m)))
       (cond ((not (fits? lim n m words nil)) (r/Err "textidx: Myers workspace exceeds limits"))
             ((fx= m 0) (r/Ok n)) ((fx= n 0) (r/Ok m))
-            (t (r/Ok (car (scan (packed text) (packed pattern) words t (i32-vec-make 0 0))))))))
-
-  ;; Produce exact-length hit arrays without retaining two full-length output arrays.
-  (def- hits ((scores i32-vec) (k i64) (i i64) (j i64) (best i64) (ends !i32-vec) (costs !i32-vec)) -> TextIdxSearch
-    (if (fx= i (len scores)) (vec best ends costs)
-      (let ((c (lane scores i)))
-        (if (fx<= c k) (hits scores k (fx+ i 1) (fx+ j 1) best (put ends j i) (put costs j c))
-          (hits scores k (fx+ i 1) j best ends costs)))))
-
-  ;; Find the minimum over every boundary, even when no boundary is within the threshold.
-  (def- summarize ((scores i32-vec) (k i64) (i i64) (best i64) (count i64)) -> TextIdxSearch
-    (if (fx= i (len scores)) (hits scores k 0 0 best (i32-vec-make count 0) (i32-vec-make count 0))
-      (let ((c (lane scores i)))
-        (summarize scores k (fx+ i 1) (if (fx< c best) c best) (fx+ count (if (fx<= c k) 1 0))))))
+            (t (let* ((x (packed text)) (pat (packed pattern)) (s (fxmod (fx- m 1) 56)) (ones (word-mask))
+                      (masks (peq pat words 0 0 0 (i64-vec-make (fx* words 256) 0))))
+                 (r/Ok (if (fx= words 1)
+                         (distance-one x masks s 0 ones 0 m)
+                         (at (search-blocks x masks words s -1 m 0 (fx* (u8-vec-ref x 0) words) 0 0 1 0 m 0
+                               (init-state (i64-vec-make (fx* words 2) 0) 0)
+                               (i32-vec-make 0 0) (i32-vec-make 0 0)) 0))))))))
 
   ;; Return the semiglobal minimum and every qualifying exclusive end, including boundary zero.
   (def (textidx-myers-search a) ((text s/TextIdxBytes) (pattern s/TextIdxBytes) (k int) (lim a)) -> (r/Result TextIdxSearch str)
     (let* ((n (len text)) (m (len pattern)) (words (block-count m)))
       (if (not (and (fixnump k) (fx>= k 0) (fits? lim n m words t))) (r/Err "textidx: invalid Myers threshold or workspace")
-        (let* ((budget (if (fixnump k) k 0))
-               (scores (cdr (scan (packed text) (packed pattern) words nil (i32-vec-make (fx+ n 1) m)))))
-          (r/Ok (summarize scores budget 0 m 0))))))
+        (let ((budget (if (fixnump k) k 0)))
+          (cond ((fx= m 0) (r/Ok (vec 0 (fill-seq (i32-vec-make (fx+ n 1) 0) 0) (i32-vec-make (fx+ n 1) 0))))
+                ((fx= n 0)
+                 (r/Ok (if (fx<= m budget) (vec m (i32-vec-make 1 0) (i32-vec-make 1 m))
+                         (vec m (i32-vec-make 0 0) (i32-vec-make 0 0)))))
+                (t (let* ((x (packed text)) (pat (packed pattern)) (s (fxmod (fx- m 1) 56)) (ones (word-mask))
+                          (masks (peq pat words 0 0 0 (i64-vec-make (fx* words 256) 0)))
+                          (cap0 (if (fx< (fx+ n 1) 64) (fx+ n 1) 64)) (hit0 (fx<= m budget))
+                          (cnt0 (if hit0 1 0))
+                          ((ends0 !i32-vec) (i32-vec-make cap0 0))
+                          ((costs0 !i32-vec) (if hit0 (put (i32-vec-make cap0 0) 0 m) (i32-vec-make cap0 0))))
+                     (r/Ok (cond ((fx= words 1) (collect-one x masks s budget m 0 ones 0 m cnt0 ends0 costs0))
+                                 ((fx= words 2) (collect-two x masks s budget m 0 ones 0 ones 0 m cnt0 ends0 costs0))
+                                 ((fx= words 3) (collect-three x masks s budget m 0 ones 0 ones 0 ones 0 m cnt0 ends0 costs0))
+                                 (t (search-blocks x masks words s budget m 0 (fx* (u8-vec-ref x 0) words) 0 0 0 0 m cnt0
+                                      (init-state (i64-vec-make (fx* words 2) 0) 0) ends0 costs0)))))))))))
 
   ;; Nonnegative min for unit edit-distance DP cells.
   (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
@@ -187,8 +255,8 @@
           ((fx= col 0) (trace-matrix x p cols row 1 base (put buf base row)))
           (t (let* ((i (fx+ base col)) (up (fx- i cols)) (prev (fx- i 1))
                     (same (fx= (u8-vec-ref p (fx- row 1)) (u8-vec-ref x (fx- col 1))))
-                    (d (min2 (fx+ (lane buf (fx- up 1)) (if same 0 1))
-                             (fx+ 1 (min2 (lane buf up) (lane buf prev))))))
+                    (d (min2 (fx+ (i32-vec-ref buf (fx- up 1)) (if same 0 1))
+                             (fx+ 1 (min2 (i32-vec-ref buf up) (i32-vec-ref buf prev))))))
                (trace-matrix x p cols row (fx+ col 1) base (put buf i d))))))
 
   ;; The traceback writes backwards from the end of a buffer; copy only its live suffix.
@@ -200,12 +268,12 @@
   (def- trace-path ((x u8-vec) (p u8-vec) (dp i32-vec) (cols i64) (row i64) (col i64) (score i64)
                     (i i64) (out !u8-vec)) -> TextIdxTrace
     (if (fx= row 0) (let ((n (fx- (len out) i))) (vec col score (script-str out i (strbuf-new n))))
-      (let* ((pos (fx+ (fx* row cols) col)) (up (fx- pos cols)) (value (lane dp pos))
+      (let* ((pos (fx+ (fx* row cols) col)) (up (fx- pos cols)) (value (i32-vec-ref dp pos))
              (same (and (fx> col 0) (fx= (u8-vec-ref x (fx- col 1)) (u8-vec-ref p (fx- row 1)))))
              (next (fx- i 1)))
-        (cond ((and (fx> col 0) (fx= value (fx+ (lane dp (fx- up 1)) (if same 0 1))))
+        (cond ((and (fx> col 0) (fx= value (fx+ (i32-vec-ref dp (fx- up 1)) (if same 0 1))))
                (trace-path x p dp cols (fx- row 1) (fx- col 1) score next (put out next (if same 77 88))))
-              ((or (fx= col 0) (fx= value (fx+ 1 (lane dp up))))
+              ((or (fx= col 0) (fx= value (fx+ 1 (i32-vec-ref dp up))))
                (trace-path x p dp cols (fx- row 1) col score next (put out next 68)))
               (t (trace-path x p dp cols row (fx- col 1) score next (put out next 73)))))))
 
@@ -217,5 +285,5 @@
         (let* ((e (if (fixnump end) end 0)) (cols (fx+ e 1)) (cells (fx* cols (fx+ m 1))) (ops (fx+ e m)))
           (if (not (and (s/textidx-budget? lim 0 cells) (s/textidx-budget? lim 0 ops))) (r/Err "textidx: traceback workspace exceeds limits")
             (let* ((x (packed text)) (p (packed pat)) (dp (trace-matrix x p cols 1 0 cols (i32-vec-make cells 0)))
-                   (score (lane dp (fx- cells 1))))
+                   (score (i32-vec-ref dp (fx- cells 1))))
               (r/Ok (trace-path x p dp cols m e score ops (u8-vec-make ops 0))))))))))
