@@ -69,6 +69,68 @@
     (if n-ok (print (at n-res 1)) nil)
     (chk n-ok (cat "desktop wireless panel E2E failed: " (at n-res 2)) ok1)))
 
+;; Verify DesktopV2Shell Wireless Control Panel adversarial races: retry recovery, superseded preload,
+;; custom-container lock fence, zero spurious labHost fetch, fenced lab button refusal, and direct RFKILL sync.
+(def- run-desktop-shell-adv-e2e ((wasm-out str) (node-bin str)) -> bool (!io !exec)
+  (let* ((js (cat "import fs from 'node:fs';"
+                  "import { createV2Shell } from './examples/alien_os/desktop/web/desktop_v2_shell.mjs';"
+                  "const bytes = fs.readFileSync('" wasm-out "');"
+                  "function mkEl(tag, doc) {"
+                  "  const listeners = new Map(); const attrs = new Map();"
+                  "  return {"
+                  "    tagName: tag.toUpperCase(), className: '', _text: '', hidden: false, type: '', disabled: false,"
+                  "    children: [], parentNode: null, style: {}, ownerDocument: doc,"
+                  "    get textContent() { return this._text; },"
+                  "    set textContent(v) { this._text = String(v); this.children = []; },"
+                  "    get firstChild() { return this.children[0] || null; },"
+                  "    get lastChild() { return this.children[this.children.length - 1] || null; },"
+                  "    appendChild(c) { c.parentNode = this; this.children.push(c); return c; },"
+                  "    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); c.parentNode = null; return c; },"
+                  "    setAttribute(k, v) { attrs.set(k, String(v)); }, getAttribute(k) { return attrs.get(k) ?? null; },"
+                  "    addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); },"
+                  "    removeEventListener(ev, fn) { const a = listeners.get(ev); if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } },"
+                  "    async click(ev = { isTrusted: true }) { for (const fn of (listeners.get('click') || [])) { await fn(ev); } },"
+                  "  };"
+                  "}"
+                  "const doc = { createElement(t) { return mkEl(t, doc); }, getElementById() { return null; } };"
+                  "const shim = { locked: false, halted: false, framedRo: false, manifest: {}, appWindows: new Map(), kernel: null };"
+                  "let tries = 0;"
+                  "const fetchImpl = async () => { tries++; if (tries === 1) return { ok: false, status: 503 }; return { ok: true, arrayBuffer: async () => bytes }; };"
+                  "const shell = createV2Shell(shim, { fetchImpl });"
+                  "const pan = mkEl('section', doc); pan.hidden = true;"
+                  "const rErr = await shell.openWirelessPanel({ container: pan, preloadWasm: true });"
+                  "if (rErr.ok || pan.children.length !== 4 || !shell._wirelessUi.labStatus.textContent.includes('Failed to fetch')) { console.error('retry-dom-wipe fail', rErr, pan.children.length); process.exit(1); }"
+                  "const rOk = await shell.openWirelessPanel({ container: pan, preloadWasm: true });"
+                  "if (!rOk.ok || !rOk.loaded || pan.children.length !== 4) { console.error('retry-recover fail', rOk); process.exit(1); }"
+                  "const prevTries = tries;"
+                  "await shell._wirelessUi.labHost.click();"
+                  "if (tries !== prevTries) { console.error('spurious labHost click fetch'); process.exit(1); }"
+                  "let resSlow; const origEnsure = shell.wirelessBridge.ensureLoaded.bind(shell.wirelessBridge);"
+                  "shell.wirelessBridge.ensureLoaded = () => new Promise((r) => { resSlow = r; });"
+                  "const pA = shell.openWirelessPanel({ container: pan, preloadWasm: true });"
+                  "const pB = await shell.openWirelessPanel({ container: pan });"
+                  "resSlow({}); const rA = await pA;"
+                  "if (rA.code !== 'ERR_CANCELLED' || !pB.ok || pan.hidden) { console.error('superseded preload clobbered panel', rA, pB, pan.hidden); process.exit(1); }"
+                  "shell.wirelessBridge.ensureLoaded = origEnsure;"
+                  "shim.locked = true;"
+                  "const labBtnRow = shell._wirelessUi.labHost.firstChild.children[1];"
+                  "const rfb = labBtnRow.lastChild;"
+                  "await rfb.click();"
+                  "if (shell.wirelessBridge.isRfkillLatched()) { console.error('fenced RFKILL click bypassed lock'); process.exit(1); }"
+                  "shell.onLockFence();"
+                  "if (!pan.hidden) { console.error('custom container not hidden on lock fence'); process.exit(1); }"
+                  "shim.locked = false;"
+                  "await shell.openWirelessPanel({ container: pan });"
+                  "await rfb.click();"
+                  "if (!shell.wirelessBridge.isRfkillLatched() || shell._wirelessUi.badge.textContent !== 'RFKILL: GATE_DEAD' || !shell._wirelessUi.btnAll.disabled) { console.error('direct rfkill sync fail', shell._wirelessUi.badge.textContent, shell._wirelessUi.btnAll.disabled); process.exit(1); }"
+                  "shell.destroy();"
+                  "console.log('DESKTOP_WIRELESS_PANEL_ADV_E2E_OK');"))
+         (n-res (sh/exec-cmd (list node-bin "--input-type=module" "-e" js) nil))
+         (n-ok (and (fx= (at n-res 0) 0)
+                    (s/contains (at n-res 1) "DESKTOP_WIRELESS_PANEL_ADV_E2E_OK"))))
+    (if n-ok (print (at n-res 1)) nil)
+    (chk n-ok (cat "desktop wireless panel adversarial E2E failed: " (at n-res 2)) t)))
+
 ;; Build and verify the zero-import Wasm32 Wireless Lab inside an isolated temp dir.
 ;; Returns (ok . skipped-node).
 (def- run-wasm-e2e ((root str)) -> (pair bool bool) (!io !fs-ro !fs !exec)
@@ -127,8 +189,9 @@
                                    (s/contains (at n-res 1) "WASM_E2E_OK"))))
                    (if n-ok (print (at n-res 1)) nil)
                    (let* ((ok2 (chk n-ok (cat "node Wasm32 E2E failed: " (at n-res 2)) ok1))
-                          (ok3 (if ok2 (run-desktop-shell-e2e root wasm-out node-bin) nil)))
-                     (cons ok3 nil))))))))
+                          (ok3 (if ok2 (run-desktop-shell-e2e root wasm-out node-bin) nil))
+                          (ok4 (if ok3 (run-desktop-shell-adv-e2e wasm-out node-bin) nil)))
+                     (cons ok4 nil))))))))
     (progn
       (sh/rm-rf tmpdir)
       res-pair)))
