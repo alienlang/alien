@@ -84,15 +84,17 @@
   (def- demo-module ((app-id str)) -> str
     (sha256 (cat "AOSD1-DEMO-MODULE-" app-id)))
 
-  ;; The seven fixed rows of the demo profile, strictly ascending by dom_id.
+  ;; The eight fixed rows of the demo profile, strictly ascending by dom_id.
   (def os-ui-prof-demo-rows () -> (list UiDomRow)
     (let ((fb 4096000))
       (list
         (make-uidomrow 3 "alien-files" "AlienFiles" 3 0 1 0 0 1 4 0 0 8 fb 0
                        (demo-icon "alien-files") (demo-module "alien-files"))
+        (make-uidomrow 4 "alien-term" "AlienTerm" 3 0 1 0 0 0 0 0 0 2 fb 0
+                       (demo-icon "alien-term") (demo-module "alien-term"))
         (make-uidomrow 5 "alien-browser" "AlienBrowser" 3 0 1 0 0 0 4 0 0 8 fb 1
                        (demo-icon "alien-browser") (demo-module "alien-browser"))
-        (make-uidomrow 6 "alien-pic" "AlienPic" 3 0 1 0 3 0 5 27 0 8 fb 0
+        (make-uidomrow 6 "alien-pic" "AlienPic" 3 0 1 0 7 0 7 27 3 8 fb 0
                        (demo-icon "alien-pic") (demo-module "alien-pic"))
         (make-uidomrow 11 "sec-inspector" "Inspector" 3 0 1 1 0 0 0 0 0 2 fb 0
                        (demo-icon "sec-inspector") (demo-module "sec-inspector"))

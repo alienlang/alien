@@ -223,11 +223,22 @@ async function testGroup1FixtureAndLiveBasics() {
   assert.equal(SENSOR_OFF_ACK_MS, 500);
   assert.deepEqual(MEDIA_CAPTURE_MODES, ['fixture', 'live']);
 
+  // Default-constructed MediaSlotController MUST fail closed (capGranted defaults to false).
+  const deniedDefault = new MediaSlotController(SENSOR_MIC, {
+    getPermitState: () => makePermit(SENSOR_MIC),
+  });
+  assert.equal(deniedDefault.capGranted, false, 'default capGranted must be false (default-denied)');
+  const deniedRes = await deniedDefault.start();
+  assert.equal(deniedRes.ok, false);
+  assert.equal(deniedRes.code, 'ERR_CAP_REVOKED');
+  assert.equal(deniedDefault.slotState, SLOT_IDLE);
+
   const clock = new FakeClock(1000);
   let camPermit = makePermit(SENSOR_CAMERA);
   let gumCalls = 0;
   const frames = [];
   const cam = new MediaSlotController(SENSOR_CAMERA, {
+    capGranted: true,
     nowMs: clock.nowMs,
     scheduleTimer: clock.scheduleTimer,
     clearTimer: clock.clearTimer,
@@ -276,6 +287,7 @@ async function testGroup1FixtureAndLiveBasics() {
   const MIC_SINKS = 3;
   let lastNode = null;
   const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
     mode: 'live',
     nowMs: clock.nowMs,
@@ -338,6 +350,7 @@ async function testGroup2PermitBoundaries() {
   const permit = makePermit(SENSOR_CAMERA, { permitExpiresMs: 2000 });
   const dispositions = [];
   const cam = new MediaSlotController(SENSOR_CAMERA, {
+    capGranted: true,
     mode: 'live',
     nowMs: clock.nowMs,
     scheduleTimer: clock.scheduleTimer,
@@ -366,6 +379,7 @@ async function testGroup3PauseVsTerminal() {
     const clock = new FakeClock(1000);
     let permit = makePermit(SENSOR_CAMERA);
     const cam = new MediaSlotController(SENSOR_CAMERA, {
+    capGranted: true,
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -396,6 +410,7 @@ async function testGroup3PauseVsTerminal() {
     const clock = new FakeClock(1000);
     const track = makeMockTrack('video');
     const cam = new MediaSlotController(SENSOR_CAMERA, {
+    capGranted: true,
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -423,6 +438,7 @@ async function testGroup3PauseVsTerminal() {
   {
     const clock = new FakeClock(1000);
     const cam = new MediaSlotController(SENSOR_CAMERA, {
+    capGranted: true,
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -450,6 +466,7 @@ async function testGroup4ZeroSamplingWhilePending() {
   const frames = [];
   const authOns = [];
   const cam = new MediaSlotController(SENSOR_CAMERA, {
+    capGranted: true,
     mode: 'live',
     nowMs: clock.nowMs,
     scheduleTimer: clock.scheduleTimer,
@@ -506,6 +523,7 @@ async function testGroup5StopDuringNeverSettlingPostAcqAwait() {
         closeFn: () => closeDef.promise,
       });
       const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
         mode: 'live',
         nowMs: clock.nowMs,
@@ -558,6 +576,7 @@ async function testGroup6AuthorizedPermissionDenial() {
     const clock = new FakeClock(1000);
     let attempt = 0;
     const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
@@ -590,6 +609,7 @@ async function testGroup6AuthorizedPermissionDenial() {
       closeFn: closeMode === 'reject' ? () => Promise.reject(new Error('close_failed')) : () => new Promise(() => {}),
     });
     const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
@@ -633,6 +653,7 @@ async function testGroup7PendingAcquisitionExemption() {
       const track = makeMockTrack('audio');
       const ctx = makeMockAudioContext({ closeFn: () => closeDef.promise });
       const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
         mode: 'live',
         nowMs: clock.nowMs,
@@ -701,6 +722,7 @@ async function testGroup8Unified500MsDrainBoundary() {
     const closeDef = defer();
     const ctx = makeMockAudioContext({ closeFn: () => closeDef.promise });
     const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
@@ -727,6 +749,7 @@ async function testGroup8Unified500MsDrainBoundary() {
     const closeDef = defer();
     const ctx = makeMockAudioContext({ closeFn: () => closeDef.promise });
     const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
@@ -762,6 +785,7 @@ async function testGroup9PendingCancelAndStaleAwaitEdges() {
     const clock = new FakeClock(1000);
     let tries = 0;
     const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
@@ -793,6 +817,7 @@ async function testGroup9PendingCancelAndStaleAwaitEdges() {
     const gumDef = defer();
     const track = makeMockTrack('video');
     const cam = new MediaSlotController(SENSOR_CAMERA, {
+    capGranted: true,
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -821,6 +846,7 @@ async function testGroup9PendingCancelAndStaleAwaitEdges() {
     const track = makeMockTrack('audio');
     const ctx = makeMockAudioContext({ addModule: () => modDef.promise });
     const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
@@ -848,6 +874,7 @@ async function testGroup9PendingCancelAndStaleAwaitEdges() {
     const clock = new FakeClock(1000);
     let node = null;
     const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
@@ -882,6 +909,7 @@ async function testGroup10RefuseNewSessionAndFixtureWhileRetiringOrHeld() {
   const closeDef = defer();
   const ctx = makeMockAudioContext({ closeFn: () => closeDef.promise });
   const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
     mode: 'live',
     nowMs: clock.nowMs,
@@ -1004,6 +1032,7 @@ async function testGroup12LazyAdspWasmAndMonitorUi() {
       let lastPcmNode = null;
       const pcmOut = [];
       const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
         mode: 'live',
         nowMs: clock.nowMs,
@@ -1187,6 +1216,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     let seenCamConstraints = null;
     const rogueAudio = makeMockTrack('audio');
     const cam = new MediaSlotController(SENSOR_CAMERA, {
+    capGranted: true,
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -1205,6 +1235,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     let seenMicConstraints = null;
     const rogueVideo = makeMockTrack('video');
     const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
@@ -1228,6 +1259,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     const gumDef = defer();
     let ctxCreated = 0;
     const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
@@ -1256,6 +1288,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     const clock = new FakeClock(1000);
     let gumCalled = 0;
     const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
@@ -1280,6 +1313,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     let permit = makePermit(SENSOR_CAMERA, { liveSessEp: 1, permitSessEp: 1, livePowerEp: 4, permitPowerEp: 4 });
     const playDef = defer();
     const cam = new MediaSlotController(SENSOR_CAMERA, {
+    capGranted: true,
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -1302,6 +1336,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     // PowerLost(4) tuple correlation: loose boolean -> TERMINAL; mismatched powerEp -> TERMINAL; exact tuple -> PAUSE!
     cam.grantCap();
     const cam2 = new MediaSlotController(SENSOR_CAMERA, {
+    capGranted: true,
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -1326,6 +1361,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     let root15 = true;
     const causes = [];
     const cam = new MediaSlotController(SENSOR_CAMERA, {
+    capGranted: true,
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -1348,6 +1384,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     root15 = true;
     const gumDef = defer();
     const camPend = new MediaSlotController(SENSOR_CAMERA, {
+    capGranted: true,
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -1372,6 +1409,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     const nodes = [];
     const delivered = [];
     const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
@@ -1515,6 +1553,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     const mutableWorklet = workletOrig.slice();
     let capturedBlobBytes = null;
     const mic = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -1543,6 +1582,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     mic.grantCap();
     let addModCalled = 0;
     const micNoBlob = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -1562,6 +1602,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
 
     // ERR_UNSUPPORTED_RATE must NOT emit misleading fallback: 'fixture'!
     const micBadRate = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
     ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
@@ -1616,6 +1657,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     const clock = new FakeClock(15000);
     let addModCalls = 0;
     const micUnpinned = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
       mode: "live",
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -1642,6 +1684,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     // 13l-1: SLOT_PERMANENTLY_HELD must NOT resurrect pausedResumable on a subsequent PAUSE cause.
     const closeNever = defer();
     const micHeld = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
       ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
@@ -1664,6 +1707,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     // 13l-2: Retired IDLE slot must NOT reuse a prior cycle tuple for power_lost_4!
     let capRevokedIdle = 0;
     const camIdle = new MediaSlotController(SENSOR_CAMERA, {
+    capGranted: true,
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -1722,6 +1766,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     assert.equal(aSyncTo.status, 'unavailable');
     let disconnectedCount = 0;
     const micDisconn = new MediaSlotController(SENSOR_MIC, {
+    capGranted: true,
       ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
