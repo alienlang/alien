@@ -37,10 +37,15 @@
   (def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
   (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
-  ;; Floor of finite `x` to `i64`.
+  ;; Floor of `x` to `i64` (saturating safely on NaN, Inf, or out-of-range values).
   (def- floor-i64 ((x f64)) -> i64
-    (let ((t0 (f64->int x)))
-      (if (f64< x (f64 t0)) (fx- t0 1) t0)))
+    (cond
+      ((not (f64= x x)) 0)
+      ((f64> x 1e15) 1000000000000000)
+      ((f64< x -1e15) -1000000000000000)
+      (t
+       (let ((t0 (f64->int x)))
+         (if (f64< x (f64 t0)) (fx- t0 1) t0)))))
 
   ;; Copy an `f64-vec` into a fresh unique `!f64-vec`.
   (def- clone-f64 ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec

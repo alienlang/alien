@@ -651,16 +651,29 @@ function checkRc(label, rc) {
 }
 
 function triggerNote(midi, velocity) {
-  const h = state.handles.synth64;
-  if (!h || !state.ctx) return;
-  const vIdx = ((midi % 64) + 64) % 64;
+  if (!state.ctx) return;
   const freq = 440.0 * Math.pow(2, (midi - 69) / 12);
   const dt = Math.min(0.45, Math.max(0.00001, freq / state.ctx.sampleRate));
   const gate = velocity > 0 ? Math.min(1.0, velocity) : 0.0;
-  checkRc("synth64 note", sendParamUpdates(h, [
-    { id: vIdx, value: dt },
-    { id: 64 + vIdx, value: gate },
-  ]));
+  const send64 = (h) => {
+    if (!h) return;
+    const vIdx = ((midi % 64) + 64) % 64;
+    checkRc("synth64 note", sendParamUpdates(h, [{ id: vIdx, value: dt }, { id: 64 + vIdx, value: gate }]));
+  };
+  const send8 = (h, label) => {
+    if (!h) return;
+    const vIdx = ((midi % 8) + 8) % 8;
+    checkRc(label, sendParamUpdates(h, [{ id: vIdx, value: dt }, { id: 8 + vIdx, value: gate }]));
+  };
+  if (gate === 0.0) {
+    send64(state.handles.synth64);
+    send8(state.handles.fm4_synth, "fm4_synth note");
+    send8(state.handles.wt_synth, "wt_synth note");
+    return;
+  }
+  if (state.activeSource === "fm4_synth") send8(state.handles.fm4_synth, "fm4_synth note");
+  else if (state.activeSource === "wt_synth") send8(state.handles.wt_synth, "wt_synth note");
+  else send64(state.handles.synth64);
 }
 
 function pushSynthGlobals() {
@@ -915,7 +928,11 @@ function updateVoiceLabGains() {
   const synthOn = state.voiceTestActive && !state.micActive;
   state.voiceOscs.bus.gain.setTargetAtTime(synthOn ? 0.85 : 0.0, t, 0.02);
   state.voiceOscs.farGain.gain.setTargetAtTime((state.voiceTestActive || state.micActive) ? 0.35 : 0.0, t, 0.02);
-  if (state.nodes.voiceMonGain) {
+  if (state.nodes.voiceMonGain && state.nodes.neuralNsMon) {
+    const mon = state.voiceMonitor ? 0.35 : 0.0;
+    state.nodes.neuralNsMon.gain.setTargetAtTime(state.neuralNsOn ? mon : 0.0, t, 0.02);
+    state.nodes.voiceMonGain.gain.setTargetAtTime(state.neuralNsOn ? 0.0 : mon, t, 0.02);
+  } else if (state.nodes.voiceMonGain) {
     state.nodes.voiceMonGain.gain.setTargetAtTime(state.voiceMonitor ? 0.35 : 0.0, t, 0.02);
   }
 }
@@ -1589,6 +1606,17 @@ function selectRackSource(srcKey) {
   }
 }
 
+function failAllWorkerPending(reason) {
+  for (const entry of state.workerPending.values()) {
+    entry.reject(new Error(reason));
+  }
+  state.workerPending.clear();
+  if (state.worker) {
+    try { state.worker.terminate(); } catch (_) {}
+    state.worker = null;
+  }
+}
+
 function getStudioWorker() {
   if (state.worker) return state.worker;
   const w = new Worker("./studio_worker.mjs", { type: "module" });
@@ -1599,6 +1627,12 @@ function getStudioWorker() {
     state.workerPending.delete(d.id);
     if (d.ok) entry.resolve(d);
     else entry.reject(new Error(d.error || "worker failed"));
+  };
+  w.onerror = (ev) => {
+    failAllWorkerPending((ev && ev.message) || "studio worker error");
+  };
+  w.onmessageerror = () => {
+    failAllWorkerPending("studio worker message deserialization error");
   };
   state.worker = w;
   return w;
@@ -1674,16 +1708,28 @@ function initV3ModularAndWorkerUi() {
       state.neuralNsOn = !state.neuralNsOn;
       $("btn-neural-ns").textContent = state.neuralNsOn ? "Neural Denoise: ON" : "Neural Denoise: OFF";
       $("btn-neural-ns").classList.toggle("active", state.neuralNsOn);
-      if (state.nodes.neuralNsMon && state.nodes.voiceMonGain && state.ctx) {
-        const t = state.ctx.currentTime;
-        const on = state.voiceMonitor ? 0.5 : 0.0;
-        state.nodes.neuralNsMon.gain.setTargetAtTime(state.neuralNsOn ? on : 0.0, t, 0.02);
-        state.nodes.voiceMonGain.gain.setTargetAtTime(state.neuralNsOn ? 0.0 : on, t, 0.02);
-      }
+      updateVoiceLabGains();
     });
   }
+  const runSeqTick = () => {
+    const s = state.seqPos % 16;
+    state.seqPos = (s + 1) % 16;
+    document.querySelectorAll(".seq-step").forEach((el, idx) => el.classList.toggle("now", idx === s));
+    if (state.seqSteps[s]) {
+      const m = state.seqNotes[s];
+      triggerNote(m, 0.72);
+      setTimeout(() => triggerNote(m, 0.0), 110);
+    }
+  };
   if ($("p-bpm") && $("val-bpm")) {
-    $("p-bpm").addEventListener("input", () => { $("val-bpm").textContent = $("p-bpm").value; });
+    $("p-bpm").addEventListener("input", () => {
+      $("val-bpm").textContent = $("p-bpm").value;
+      if (state.seqTimer) {
+        clearInterval(state.seqTimer);
+        const bpm = Math.max(40, Number($("p-bpm").value) || 118);
+        state.seqTimer = setInterval(runSeqTick, Math.round(60000 / bpm / 4));
+      }
+    });
   }
   if ($("btn-seq")) {
     $("btn-seq").addEventListener("click", () => {
@@ -1697,19 +1743,9 @@ function initV3ModularAndWorkerUi() {
       }
       $("btn-seq").textContent = "16-Step Seq: ON";
       $("btn-seq").classList.add("active");
-      const tick = () => {
-        const s = state.seqPos % 16;
-        state.seqPos = (s + 1) % 16;
-        document.querySelectorAll(".seq-step").forEach((el, idx) => el.classList.toggle("now", idx === s));
-        if (state.seqSteps[s]) {
-          const m = state.seqNotes[s];
-          triggerNote(m, 0.72);
-          setTimeout(() => triggerNote(m, 0.0), 110);
-        }
-      };
-      const bpm = Number(($("p-bpm") && $("p-bpm").value) || 118);
-      state.seqTimer = setInterval(tick, Math.round(60000 / bpm / 4));
-      tick();
+      const bpm = Math.max(40, Number(($("p-bpm") && $("p-bpm").value) || 118));
+      state.seqTimer = setInterval(runSeqTick, Math.round(60000 / bpm / 4));
+      runSeqTick();
     });
   }
   document.querySelectorAll(".opus-btn").forEach((btn) => {
