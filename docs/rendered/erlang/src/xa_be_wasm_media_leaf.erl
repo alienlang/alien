@@ -5397,32 +5397,35 @@ xa_be_wasm_peep_ext_z(Rest, Acc) ->
     R1 = al_car(Sk1),
     case (not ((is_list(R1) andalso R1 =/= []) andalso (not al_pairp(al_car(R1))))) of
         true -> nil;
-        false -> case (al_car(R1) =:= 80) of
-            true -> [al_cdr(R1) | [eqz | al_cons(69, al_cdr(Sk1))]];
-            false -> case ((al_car(R1) =:= 66) andalso
-                al_pairp(al_cdr(R1)) andalso
-                (not al_pairp(al_car(al_cdr(R1)))) andalso
-                (al_car(al_cdr(R1)) =:= 0)) of
-                true -> Sk2 = xa_obj_wasm_pp_skip_dbg(al_cdr(al_cdr(R1)), al_cdr(Sk1)),
-                R2 = al_car(Sk2),
-                case (not ((is_list(R2) andalso R2 =/= []) andalso (not al_pairp(al_car(R2))))) of
-                    true -> nil;
-                    false -> case (al_car(R2) =:= 81) of
-                        true -> [al_cdr(R2) | [eqz | al_cons(69, al_cdr(Sk2))]];
-                        false -> case (al_car(R2) =:= 82) of
-                            true -> Sk3 = xa_obj_wasm_pp_skip_dbg(al_cdr(R2), al_cdr(Sk2)),
-                            R3 = al_car(Sk3),
-                            case ((is_list(R3) andalso R3 =/= []) andalso
-                                (not al_pairp(al_car(R3))) andalso
-                                ((al_car(R3) =:= 13) orelse (al_car(R3) =:= 4))) of
-                                true -> [R3 | al_cons(nil, al_cdr(Sk3))];
+        false -> case (al_car(R1) =:= 167) of
+            true -> [al_cdr(R1) | al_cons(nil, al_cdr(Sk1))];
+            false -> case (al_car(R1) =:= 80) of
+                true -> [al_cdr(R1) | [eqz | al_cons(69, al_cdr(Sk1))]];
+                false -> case ((al_car(R1) =:= 66) andalso
+                    al_pairp(al_cdr(R1)) andalso
+                    (not al_pairp(al_car(al_cdr(R1)))) andalso
+                    (al_car(al_cdr(R1)) =:= 0)) of
+                    true -> Sk2 = xa_obj_wasm_pp_skip_dbg(al_cdr(al_cdr(R1)), al_cdr(Sk1)),
+                    R2 = al_car(Sk2),
+                    case (not ((is_list(R2) andalso R2 =/= []) andalso (not al_pairp(al_car(R2))))) of
+                        true -> nil;
+                        false -> case (al_car(R2) =:= 81) of
+                            true -> [al_cdr(R2) | [eqz | al_cons(69, al_cdr(Sk2))]];
+                            false -> case (al_car(R2) =:= 82) of
+                                true -> Sk3 = xa_obj_wasm_pp_skip_dbg(al_cdr(R2), al_cdr(Sk2)),
+                                R3 = al_car(Sk3),
+                                case ((is_list(R3) andalso R3 =/= []) andalso
+                                    (not al_pairp(al_car(R3))) andalso
+                                    ((al_car(R3) =:= 13) orelse (al_car(R3) =:= 4))) of
+                                    true -> [R3 | al_cons(nil, al_cdr(Sk3))];
+                                    false -> nil
+                                end;
                                 false -> nil
-                            end;
-                            false -> nil
+                            end
                         end
-                    end
-                end;
-                false -> nil
+                    end;
+                    false -> nil
+                end
             end
         end
     end.

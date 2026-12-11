@@ -4164,6 +4164,18 @@ func xrtWave1CoreTailJobs(repo any, needCd any, envS any) any {
 				envS,
 			},
 		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"zero-gap-codegen",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"zerogapcg",
+				xrtAlnScript(repo, "tests/multi_target/zero_gap_codegen_test.aln", nil),
+				envS,
+			},
+		),
 	}
 }
 

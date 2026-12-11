@@ -82,23 +82,31 @@ def xa_be_a64_peep_al_has_copy_p(r: int, al: XaBeA64RegPairList) -> bool:
     else:
         return xa_be_a64_peep_al_has_copy_p(r, tail(al))
 
-# Remove all register-copy entries mentioning `r` as either destination or source (zero-alloc when absent).
-def xa_be_a64_peep_al_del_copy_loop(r: int, al: XaBeA64RegPairList, acc: XaBeA64RegPairList) -> XaBeA64RegPairList:
+# Remove all register-copy entries mentioning `r`, relinking any remaining peers `(p2 . r)` to the first peer `p1`.
+def xa_be_a64_peep_al_del_copy_loop(r: int, al: XaBeA64RegPairList, peer: int, acc: XaBeA64RegPairList) -> XaBeA64RegPairList:
     if (al is None):
         return acc
     else:
         p = head(al)
         if (al_num_eq(head(p), r) or al_num_eq(tail(p), r)):
-            return xa_be_a64_peep_al_del_copy_loop(r, tail(al), acc)
+            other = (tail(p) if al_num_eq(head(p), r) else head(p))
+            if al_num_eq(other, r):
+                return xa_be_a64_peep_al_del_copy_loop(r, tail(al), peer, acc)
+            elif (peer < 0):
+                return xa_be_a64_peep_al_del_copy_loop(r, tail(al), other, acc)
+            elif al_num_eq(other, peer):
+                return xa_be_a64_peep_al_del_copy_loop(r, tail(al), peer, acc)
+            else:
+                return xa_be_a64_peep_al_del_copy_loop(r, tail(al), peer, cons(cons(other, peer), acc))
         else:
-            return xa_be_a64_peep_al_del_copy_loop(r, tail(al), cons(p, acc))
+            return xa_be_a64_peep_al_del_copy_loop(r, tail(al), peer, cons(p, acc))
 
 # Remove register-copy entries mentioning `r`, returning `al` unchanged without allocation when absent.
 def xa_be_a64_peep_al_del_copy(r: int, al: XaBeA64RegPairList, acc: XaBeA64RegPairList) -> XaBeA64RegPairList:
     if ((acc is None) and (not al_truthy(xa_be_a64_peep_al_has_copy_p(r, al)))):
         return al
     else:
-        return xa_be_a64_peep_al_del_copy_loop(r, al, acc)
+        return xa_be_a64_peep_al_del_copy_loop(r, al, -1, acc)
 
 # Read-only presence check for `r` in CSE alist (including 2-reg `orr-r` entries) to avoid allocating when absent.
 def xa_be_a64_peep_al_has_and_p(r: int, al) -> bool:
