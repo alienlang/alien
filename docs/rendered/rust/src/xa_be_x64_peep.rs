@@ -2301,10 +2301,18 @@ pub fn xa_be_x64_peep_arm_1(ins: Val, r1: Val, ref_m: Val, safe_slot_min: Val, h
         al_truthy(&({
             let rmw = head(tail(r1));
             if (nth(3, rmw) == d) {
-                if (!(nth(1, rmw) == 11)) {
-                    if (!(nth(2, rmw) == 11)) {
-                        if al_truthy(&(xa_be_x64_peep_dead_after_p(d, tail(tail(r1)), 6))) {
-                            xa_be_x64_peep_dead_after_p(11, tail(tail(r1)), 6)
+                if (!(nth(1, rmw) == d)) {
+                    if (!(nth(2, rmw) == d)) {
+                        if (!(nth(1, rmw) == 11)) {
+                            if (!(nth(2, rmw) == 11)) {
+                                if al_truthy(&(xa_be_x64_peep_dead_after_p(d, tail(tail(r1)), 6))) {
+                                    xa_be_x64_peep_dead_after_p(11, tail(tail(r1)), 6)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -2972,7 +2980,7 @@ fn xa_be_x64_ext_skip_u16(r: Val, xs: Val, lt_m: Val, lrc_m: Val, in_m: Val, pen
         } else if ((op == 5) || (op == 6)) {
             let l = nth(2, ins);
             let in1 = map_put(in_m, l, al_wrap(((if in_m.contains_key(l) { in_m.get(l) } else { 0 }) + 1)));
-            let dead_p = xa_be_x64_pp_dead_at_tgt_p(r, l, lt_m);
+            let dead_p = xa_be_x64_pp_dead_at_tgt_p(r, l, lt_m, true);
             let p1 = (if al_truthy(&(dead_p)) { pend_m } else { map_put(pend_m, l, true) });
             xa_be_x64_ext_skip_u16(r, tail(xs), lt_m, lrc_m, in1, p1, al_wrap((fuel - 1)), cons(ins, acc))
         } else if al_truthy(&(xa_be_x64_ext_indep_ins_p(ins, r))) {
@@ -3012,7 +3020,7 @@ fn xa_be_x64_ext_try_u16_join(ins: Val, r1: Val, lt_m: Val, lrc_m: Val) -> Val {
                 pairp(tail(c2)) &&
                 ((head(head(tail(c2))) == 5) || (head(head(tail(c2))) == 6)) &&
                 ((head(tail(head(tail(c2)))) == "e") || (head(tail(head(tail(c2)))) == "ne")) &&
-                al_truthy(&(xa_be_x64_pp_dead_at_tgt_p(r, nth(2, head(tail(c2))), lt_m))) &&
+                al_truthy(&(xa_be_x64_pp_dead_at_tgt_p(r, nth(2, head(tail(c2))), lt_m, true))) &&
                 al_truthy(&(xa_be_x64_pp_flags_dead_p(lt_m.get(nth(2, head(tail(c2)))), 16))))) {
                 None
             } else {
@@ -3032,7 +3040,7 @@ fn xa_be_x64_ext_try_u16_join(ins: Val, r1: Val, lt_m: Val, lrc_m: Val) -> Val {
                     pairp(tail(r3)) &&
                     ((head(head(tail(r3))) == 5) || (head(head(tail(r3))) == 6)) &&
                     ((head(tail(head(tail(r3)))) == "e") || (head(tail(head(tail(r3)))) == "ne")) &&
-                    al_truthy(&(xa_be_x64_pp_dead_at_tgt_p(r, nth(2, head(tail(r3))), lt_m))) &&
+                    al_truthy(&(xa_be_x64_pp_dead_at_tgt_p(r, nth(2, head(tail(r3))), lt_m, true))) &&
                     al_truthy(&(xa_be_x64_pp_flags_dead_p(lt_m.get(nth(2, head(tail(r3)))), 16))) &&
                     al_truthy(&(xa_be_x64_pp_flags_dead_p(tail(tail(r3)), 16))) &&
                     al_truthy(&(xa_be_x64_pp_overwrites_soon_p(r, tail(tail(r3)), lt_m, 16)))) {
@@ -3084,8 +3092,8 @@ fn xa_be_x64_ext_scan_u16_pair(r1: Val, xs: Val, lt_m: Val, fuel: i64, acc: Val)
             if ((((ca == r1) && (cb == r2)) || ((ca == r2) && (cb == r1))) &&
                 al_truthy(&(xa_be_x64_pp_flags_dead_p(tail_2, 16))) &&
                 al_truthy(&(xa_be_x64_pp_flags_dead_p(lt_m.get(nth(2, jcc)), 16))) &&
-                al_truthy(&(xa_be_x64_pp_dead_at_tgt_p(r1, nth(2, jcc), lt_m))) &&
-                al_truthy(&(xa_be_x64_pp_dead_at_tgt_p(r2, nth(2, jcc), lt_m))) &&
+                al_truthy(&(xa_be_x64_pp_dead_at_tgt_p(r1, nth(2, jcc), lt_m, true))) &&
+                al_truthy(&(xa_be_x64_pp_dead_at_tgt_p(r2, nth(2, jcc), lt_m, true))) &&
                 al_truthy(&(xa_be_x64_pp_overwrites_soon_p(r1, tail_2, lt_m, 16))) &&
                 al_truthy(&(xa_be_x64_pp_overwrites_soon_p(r2, tail_2, lt_m, 16)))) {
                 cons(cons(jcc, cons(cmpi, cons(ins, acc))), tail_2)
@@ -3103,7 +3111,8 @@ fn xa_be_x64_ext_scan_u16_pair(r1: Val, xs: Val, lt_m: Val, fuel: i64, acc: Val)
             (!(nth(2, head(rest)) == r1)) &&
             al_truthy(&(xa_be_x64_pp_flags_dead_p(tail(rest), 16)))) {
             xa_be_x64_ext_scan_u16_pair(r1, tail(rest), lt_m, al_wrap((fuel - 2)), cons(head(rest), cons(vec![10, r1, xa_be_x64_ext_sext16(nth(2, ins))], acc)))
-        } else if (((op == 5) || (op == 6)) && al_truthy(&(xa_be_x64_pp_dead_at_tgt_p(r1, nth(2, ins), lt_m)))) {
+        } else if (((op == 5) || (op == 6)) &&
+            al_truthy(&(xa_be_x64_pp_dead_at_tgt_p(r1, nth(2, ins), lt_m, true)))) {
             xa_be_x64_ext_scan_u16_pair(r1, rest, lt_m, al_wrap((fuel - 1)), cons(ins, acc))
         } else if al_truthy(&(xa_be_x64_ext_indep_ins_p(ins, r1))) {
             xa_be_x64_ext_scan_u16_pair(r1, rest, lt_m, al_wrap((fuel - 1)), cons(ins, acc))
@@ -3234,8 +3243,11 @@ fn xa_be_x64_ext_u16_pair_loop(xs: Val, lt_m: Val, acc: Val) -> Val {
 fn xa_be_x64_ext_def_mask(ins: Val) -> Val {
     let op = head(ins);
     match op {
-        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 17 | 18 | 20 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 50 | 51 | 71 | 75 | 136 | 142 | 144 | 186 | 188 | 190 | 191 | 210 | 211 => {
+        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 18 | 20 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 50 | 51 | 71 | 75 | 136 | 142 | 144 | 186 | 188 | 190 | 191 | 210 | 211 => {
             0
+        }
+        17 => {
+            2048
         }
         1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 19 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 138 | 207 | 139 | 141 | 143 | 148 | 163 | 183 | 187 | 189 => {
             al_wrap((1 << (nth(1, ins) & 63)))
@@ -5162,7 +5174,11 @@ fn xa_be_x64_sp_scan_add_lea(v: Val, j: Val, n: Val, r: Val, imm1: Val, lt_m: Va
             (head(tail(ins)) == r) &&
             (nth(4, ins) == 0) &&
             (((nth(3, ins) == r) && (!(nth(2, ins) == r))) || ((nth(2, ins) == r) && (!(nth(3, ins) == r)))) &&
-            al_truthy(&(xa_be_x64_i32_fits((imm1 + nth(5, ins)))))) {
+            al_truthy(&({
+                let b = (if (nth(3, ins) == r) { nth(2, ins) } else { nth(3, ins) });
+                let d2 = (imm1 + nth(5, ins));
+                (if al_truthy(&(xa_be_x64_i32_fits(d2))) { (!((b == 5) && (d2 < 0))) } else { None })
+            }))) {
             let b = (if (nth(3, ins) == r) { nth(2, ins) } else { nth(3, ins) });
             cons(cons(vec![148, r, b, r, 0, (imm1 + nth(5, ins))], acc), al_wrap((j + 1)))
         } else if (((op == 4) || (op == 10) || (op == 11) || (op == 12)) && (!(head(tail(ins)) == r))) {

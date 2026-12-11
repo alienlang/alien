@@ -3157,6 +3157,8 @@ func xaBeX64PeepArm1(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ safeSlotMin: Any?,
         ({
             let rmw = r1.1.0
             return (nth(3, rmw) == d &&
+                !(nth(1, rmw) == d) &&
+                !(nth(2, rmw) == d) &&
                 !(nth(1, rmw) == 11) &&
                 !(nth(2, rmw) == 11) &&
                 xaBeX64PeepDeadAfterP(d, r1.1.1, 6) != nil &&
@@ -4156,7 +4158,7 @@ private func xaBeX64ExtSkipU16(_ r: Any?, _ xs: Any?, _ ltM: Any?, _ lrcM: Any?,
         } else if (op == 5 || op == 6) {
             let l = nth(2, ins)
             let in1 = inM.merging([l: (((inM.index(forKey: l) != nil) ? inM[l] : 0)) + 1]) { _, new in new }
-            let deadP = xaBeX64PpDeadAtTgtP(r, l, ltM)
+            let deadP = xaBeX64PpDeadAtTgtP(r, l, ltM, true)
             let p1 = (deadP != nil ? pendM : pendM.merging([l: true]) { _, new in new })
             return xaBeX64ExtSkipU16(r, xs.1, ltM, lrcM, in1, p1, fuel - 1, (ins, acc))
         } else if xaBeX64ExtIndepInsP(ins, r) != nil {
@@ -4195,7 +4197,7 @@ private func xaBeX64ExtTryU16Join(_ ins: Any?, _ r1: Any?, _ ltM: Any?, _ lrcM: 
                 pairp(c2.1) &&
                 (cadr(c2).0 == 5 || cadr(c2).0 == 6) &&
                 (cadr(cadr(c2)) == "e" || cadr(cadr(c2)) == "ne") &&
-                xaBeX64PpDeadAtTgtP(r, nth(2, cadr(c2)), ltM) != nil &&
+                xaBeX64PpDeadAtTgtP(r, nth(2, cadr(c2)), ltM, true) != nil &&
                 xaBeX64PpFlagsDeadP(ltM[nth(2, cadr(c2))], 16) != nil) {
                 return nil
             } else {
@@ -4214,7 +4216,7 @@ private func xaBeX64ExtTryU16Join(_ ins: Any?, _ r1: Any?, _ ltM: Any?, _ lrcM: 
                     pairp(r3.1) &&
                     (cadr(r3).0 == 5 || cadr(r3).0 == 6) &&
                     (cadr(cadr(r3)) == "e" || cadr(cadr(r3)) == "ne") &&
-                    xaBeX64PpDeadAtTgtP(r, nth(2, cadr(r3)), ltM) != nil &&
+                    xaBeX64PpDeadAtTgtP(r, nth(2, cadr(r3)), ltM, true) != nil &&
                     xaBeX64PpFlagsDeadP(ltM[nth(2, cadr(r3))], 16) != nil &&
                     xaBeX64PpFlagsDeadP(r3.1.1, 16) != nil &&
                     xaBeX64PpOverwritesSoonP(r, r3.1.1, ltM, 16) != nil) {
@@ -4259,8 +4261,8 @@ private func xaBeX64ExtScanU16Pair(_ r1: Any?, _ xs: Any?, _ ltM: Any?, _ fuel: 
             if (((ca == r1 && cb == r2) || (ca == r2 && cb == r1)) &&
                 xaBeX64PpFlagsDeadP(tail, 16) != nil &&
                 xaBeX64PpFlagsDeadP(ltM[nth(2, jcc)], 16) != nil &&
-                xaBeX64PpDeadAtTgtP(r1, nth(2, jcc), ltM) != nil &&
-                xaBeX64PpDeadAtTgtP(r2, nth(2, jcc), ltM) != nil &&
+                xaBeX64PpDeadAtTgtP(r1, nth(2, jcc), ltM, true) != nil &&
+                xaBeX64PpDeadAtTgtP(r2, nth(2, jcc), ltM, true) != nil &&
                 xaBeX64PpOverwritesSoonP(r1, tail, ltM, 16) != nil &&
                 xaBeX64PpOverwritesSoonP(r2, tail, ltM, 16) != nil) {
                 return ((jcc, (cmpi, (ins, acc))), tail)
@@ -4284,7 +4286,7 @@ private func xaBeX64ExtScanU16Pair(_ r1: Any?, _ xs: Any?, _ ltM: Any?, _ fuel: 
                 fuel - 2,
                 (rest.0, ([10, r1, xaBeX64ExtSext16(nth(2, ins))], acc))
             )
-        } else if ((op == 5 || op == 6) && xaBeX64PpDeadAtTgtP(r1, nth(2, ins), ltM) != nil) {
+        } else if ((op == 5 || op == 6) && xaBeX64PpDeadAtTgtP(r1, nth(2, ins), ltM, true) != nil) {
             return xaBeX64ExtScanU16Pair(r1, rest, ltM, fuel - 1, (ins, acc))
         } else if xaBeX64ExtIndepInsP(ins, r1) != nil {
             return xaBeX64ExtScanU16Pair(r1, rest, ltM, fuel - 1, (ins, acc))
@@ -4403,8 +4405,10 @@ private func xaBeX64ExtU16PairLoop(_ xs: Any?, _ ltM: Any?, _ acc: Any?) -> Any?
 private func xaBeX64ExtDefMask(_ ins: Any?) -> Any? {
     let op = ins.0
     switch op {
-    case 0, 3, 5, 6, 7, 8, 10, 13, 17, 18, 20, 21, 22, 28, 39, 41, 43, 45, 50, 51, 71, 75, 136, 142, 144, 186, 188, 190, 191, 210, 211:
+    case 0, 3, 5, 6, 7, 8, 10, 13, 18, 20, 21, 22, 28, 39, 41, 43, 45, 50, 51, 71, 75, 136, 142, 144, 186, 188, 190, 191, 210, 211:
         return 0
+    case 17:
+        return 2048
     case 1, 2, 4, 11, 12, 14, 15, 16, 19, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 141, 143, 148, 163, 183, 187, 189:
         return 1 << nth(1, ins)
     case 76, 140, 145:
@@ -6094,7 +6098,11 @@ private func xaBeX64SpScanAddLea(_ v: Any?, _ j: Any?, _ n: Any?, _ r: Any?, _ i
             cadr(ins) == r &&
             nth(4, ins) == 0 &&
             ((nth(3, ins) == r && !(nth(2, ins) == r)) || (nth(2, ins) == r && !(nth(3, ins) == r))) &&
-            xaBeX64I32Fits(imm1 + nth(5, ins)) != nil) {
+            ({
+                let b = (nth(3, ins) == r ? nth(2, ins) : nth(3, ins))
+                let d2 = imm1 + nth(5, ins)
+                return (xaBeX64I32Fits(d2) != nil && !(b == 5 && d2 < 0))
+            }()) != nil) {
             let b = (nth(3, ins) == r ? nth(2, ins) : nth(3, ins))
             return (([148, r, b, r, 0, imm1 + nth(5, ins)], acc), j + 1)
         } else if ((op == 4 || op == 10 || op == 11 || op == 12) && !(cadr(ins) == r)) {
