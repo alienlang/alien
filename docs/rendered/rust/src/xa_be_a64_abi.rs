@@ -333,7 +333,10 @@ pub fn xa_be_a64_rt_nogc_p(rt_name: String) -> bool {
                         (rt_name == "rt_b_string_eq_at") ||
                         (
                             (rt_name == "rt_b_bytes_u32_at") ||
-                            ((rt_name == "rt_val_to_raw_i64") || (rt_name == "rt_w1d_in_nursery"))
+                            (
+                                (rt_name == "rt_val_to_raw_i64") ||
+                                ((rt_name == "rt_w1d_in_nursery") || (rt_name == "rt_ffi_memcpy_raw"))
+                            )
                         )
                     )
                 )

@@ -314,7 +314,10 @@ function xaBeA64RtDataHwTailOpts(tgtDesc: unknown, minos: unknown, shaniP: unkno
       [sym("lbl"), "rt_has_sha_ni"],
       [sym("u64"), (al_truthy(appleP) ? 1n : 0n)],
       [sym("lbl"), "rt_has_sse42"],
-      [sym("u64"), (al_truthy(crc32P) ? 1n : 2n)]
+      [
+        sym("u64"),
+        (al_truthy(crc32P) ? 1n : (((!(tgtDesc === null)) && al_truthy(xaTgtLinuxKernelP(tgtDesc))) ? 0n : 2n))
+      ]
     ],
     xaAppendFast(
       (

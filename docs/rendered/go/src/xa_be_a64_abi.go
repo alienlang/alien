@@ -363,7 +363,8 @@ func xaBeA64RtNogcP(rtName string) bool {
 				alEqual(rtName, "rt_b_string_eq_at") ||
 				alEqual(rtName, "rt_b_bytes_u32_at") ||
 				alEqual(rtName, "rt_val_to_raw_i64") ||
-				alEqual(rtName, "rt_w1d_in_nursery"))
+				alEqual(rtName, "rt_w1d_in_nursery") ||
+				alEqual(rtName, "rt_ffi_memcpy_raw"))
 		case 18:
 			return (alEqual(rtName, "rt_b_string_length") ||
 				alEqual(rtName, "rt_b_bytes_skip_ws") ||

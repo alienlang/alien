@@ -353,7 +353,10 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                     al_equal(rt_name, "rt_b_string_eq_at") or
                     (
                         al_equal(rt_name, "rt_b_bytes_u32_at") or
-                        (al_equal(rt_name, "rt_val_to_raw_i64") or al_equal(rt_name, "rt_w1d_in_nursery"))
+                        (
+                            al_equal(rt_name, "rt_val_to_raw_i64") or
+                            (al_equal(rt_name, "rt_w1d_in_nursery") or al_equal(rt_name, "rt_ffi_memcpy_raw"))
+                        )
                     )
                 )
             )
