@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
@@ -4355,6 +4354,45 @@ function xaBeA64W256Selftest() {
     null,
     true
   );
+  const live16 = xaBeA64PeepPairLdstEx(
+    [
+      [sym("add-i"), 2n, 1n, 16n],
+      [sym("movz"), 16n, 42n, 0n],
+      [sym("ldr-rq"), 0n, 20n, 1n, 0n],
+      [sym("ldr-rq"), 1n, 20n, 2n, 0n],
+      [sym("add-r"), 0n, 0n, 16n],
+      [sym("ret")]
+    ],
+    null,
+    null
+  );
+  const live16Br = xaBeA64PeepPairLdstEx(
+    [
+      [sym("add-i"), 2n, 1n, 16n],
+      [sym("movz"), 16n, 42n, 0n],
+      [sym("ldr-rq"), 0n, 20n, 1n, 0n],
+      [sym("ldr-rq"), 1n, 20n, 2n, 0n],
+      [sym("b"), ".Luse16"],
+      [sym("lbl"), ".Luse16"],
+      [sym("add-r"), 0n, 0n, 16n],
+      [sym("ret")]
+    ],
+    null,
+    null
+  );
+  const dead16Ok = xaBeA64PeepPairLdstEx(
+    [
+      [sym("add-i"), 2n, 1n, 16n],
+      [sym("movz"), 16n, 42n, 0n],
+      [sym("ldr-rq"), 0n, 20n, 1n, 0n],
+      [sym("ldr-rq"), 1n, 20n, 2n, 0n],
+      [sym("movz"), 16n, 99n, 0n],
+      [sym("add-r"), 0n, 0n, 16n],
+      [sym("ret")]
+    ],
+    null,
+    null
+  );
   const pr = xaAirParseStr(xaBeA64W256SelftestSrc());
   const fn0 = (al_truthy(head(pr)) ? head(xaAirModFuncs(tail(pr))) : null);
   const fn1 = ((fn0 === null) ? null : xaBeA64NeonW256Fn(fn0));
@@ -4426,26 +4464,62 @@ function xaBeA64W256Selftest() {
                               ? (
                                 al_equal(vol, [[sym("add-i"), 2n, 1n, 16n], [sym("ldr-rq"), 0n, 20n, 1n, 0n], [sym("ldr-rq"), 1n, 20n, 2n, 0n]])
                                   ? (
-                                    (!(fn1 === null))
+                                    al_equal(live16, [
+                                      [sym("add-i"), 2n, 1n, 16n],
+                                      [sym("movz"), 16n, 42n, 0n],
+                                      [sym("ldr-rq"), 0n, 20n, 1n, 0n],
+                                      [sym("ldr-rq"), 1n, 20n, 2n, 0n],
+                                      [sym("add-r"), 0n, 0n, 16n],
+                                      [sym("ret")]
+                                    ])
                                       ? (
-                                        (!al_truthy(xaAirOptLvAvx2P(fn1)))
+                                        al_equal(live16Br, [
+                                          [sym("add-i"), 2n, 1n, 16n],
+                                          [sym("movz"), 16n, 42n, 0n],
+                                          [sym("ldr-rq"), 0n, 20n, 1n, 0n],
+                                          [sym("ldr-rq"), 1n, 20n, 2n, 0n],
+                                          [sym("b"), ".Luse16"],
+                                          [sym("lbl"), ".Luse16"],
+                                          [sym("add-r"), 0n, 0n, 16n],
+                                          [sym("ret")]
+                                        ])
                                           ? (
-                                            (!(bfn1 === null))
+                                            al_equal(dead16Ok, [
+                                              [sym("add-i"), 2n, 1n, 16n],
+                                              [sym("movz"), 16n, 42n, 0n],
+                                              [sym("add-r"), 16n, 20n, 1n],
+                                              [sym("ldp-q-off"), 0n, 1n, 16n, 0n],
+                                              [sym("movz"), 16n, 99n, 0n],
+                                              [sym("add-r"), 0n, 0n, 16n],
+                                              [sym("ret")]
+                                            ])
                                               ? (
-                                                (!al_truthy(xaAirOptLvAvx2P(bfn1)))
+                                                (!(fn1 === null))
                                                   ? (
-                                                    al_truthy(bStrip)
+                                                    (!al_truthy(xaAirOptLvAvx2P(fn1)))
                                                       ? (
-                                                        al_truthy(bNoH4)
+                                                        (!(bfn1 === null))
                                                           ? (
-                                                            al_truthy(lfOk)
+                                                            (!al_truthy(xaAirOptLvAvx2P(bfn1)))
                                                               ? (
-                                                                al_truthy(dvOk)
+                                                                al_truthy(bStrip)
                                                                   ? (
-                                                                    (!(ir === null))
+                                                                    al_truthy(bNoH4)
                                                                       ? (
-                                                                        al_truthy(xaBeA64IrHasOpP(ir, sym("ldp-q-off")))
-                                                                          ? (al_truthy(xaBeA64IrHasOpP(ir, sym("stp-q-off"))) ? xaBeA64IrHasOpP(ir, sym("v-fadd")) : null)
+                                                                        al_truthy(lfOk)
+                                                                          ? (
+                                                                            al_truthy(dvOk)
+                                                                              ? (
+                                                                                (!(ir === null))
+                                                                                  ? (
+                                                                                    al_truthy(xaBeA64IrHasOpP(ir, sym("ldp-q-off")))
+                                                                                      ? (al_truthy(xaBeA64IrHasOpP(ir, sym("stp-q-off"))) ? xaBeA64IrHasOpP(ir, sym("v-fadd")) : null)
+                                                                                      : null
+                                                                                  )
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
                                                                           : null
                                                                       )
                                                                       : null

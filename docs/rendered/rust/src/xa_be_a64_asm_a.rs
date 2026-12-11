@@ -2426,19 +2426,27 @@ fn xa_be_a64_peep_try_pair_rq(i0: Val, i1: Val, a16: Val) -> Val {
     }
 }
 
-/// Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`).
+/// Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`),
+/// only when scratch `x16` is proven dead in the suffix (never clobbering live `x16`).
 // local
-fn xa_be_a64_peep_pair_rq_loop(xs: Val, a16: Val, acc: Val) -> Val {
+fn xa_be_a64_peep_pair_rq_loop(xs: Val, a16: Val, x16_ok: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
     } else {
         let i0 = head(xs);
         let r1 = tail(xs);
-        let pr = (if pairp(r1) { xa_be_a64_peep_try_pair_rq(i0, head(r1), a16) } else { None });
-        if (!pr.is_none()) {
-            xa_be_a64_peep_pair_rq_loop(tail(r1), a16, xa_rev_prepend(pr, acc))
+        let tail_2 = (if pairp(r1) { tail(r1) } else { None });
+        let pr = if (pairp(r1) &&
+                (al_truthy(&(xa_be_a64_peep_gpr_dead_in_p(tail_2, 16, 16))) ||
+                    al_truthy(&(xa_be_a64_peep_x16_dead_tail_p(tail_2, x16_ok, 16))))) {
+            xa_be_a64_peep_try_pair_rq(i0, head(r1), a16)
         } else {
-            xa_be_a64_peep_pair_rq_loop(r1, xa_be_a64_peep_a16_step(i0, a16), cons(i0, acc))
+            None
+        };
+        if (!pr.is_none()) {
+            xa_be_a64_peep_pair_rq_loop(tail_2, a16, x16_ok, xa_rev_prepend(pr, acc))
+        } else {
+            xa_be_a64_peep_pair_rq_loop(r1, xa_be_a64_peep_a16_step(i0, a16), x16_ok, cons(i0, acc))
         }
     }
 }
@@ -2828,7 +2836,7 @@ pub fn xa_be_a64_peep_pair_ldst_ex(xs: Val, acc: Val, fp_only: Val) -> Val {
         xs1
     };
     let xs3 = if ((!al_truthy(&(fp_only))) && al_truthy(&(xa_be_a64_peep_has_rq_p(xs2)))) {
-        xa_be_a64_peep_pair_rq_loop(xs2, HashMap::new(), None)
+        xa_be_a64_peep_pair_rq_loop(xs2, HashMap::new(), (!(al_truthy(&(xa_be_a64_peep_x16_ue_p(xs2, None))))), None)
     } else {
         xs2
     };
