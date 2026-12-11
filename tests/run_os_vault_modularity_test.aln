@@ -110,7 +110,8 @@
                           "lib/os_vault_browser_v18.aln"
                           "lib/os_vault_ssh.aln"
                           "lib/os_vault_pq_access.aln"
-                          "lib/os_vault_pq_sync.aln"))
+                          "lib/os_vault_pq_sync.aln"
+                          "lib/os_vault_ext_access.aln"))
          (caps-mods (list "lib/os_vault_import.aln"
                           "lib/os_vault_lease.aln"
                           "lib/os_vault_broker.aln"
@@ -137,10 +138,11 @@
                         (not (in-list-p "os_vault_pq_access" v2-vis))
                         (not (in-list-p "os_vault_pq_sync" v2-vis))))
          (b8b (chk b8 v1-no-pq "vaultd_wasm.aln & vaultd_v2_wasm.aln have 0 transitive PQ (os_vault_pq_*) imports"))
-         ;; Verify os_vault_access.aln & os_vault_pq_access.aln both have strictly zero imports.
+         ;; Verify os_vault_access.aln, os_vault_pq_access.aln & os_vault_ext_access.aln all have strictly zero imports.
          (va-imps (extract-imports-loop (s/split-lines (read-file "lib/os_vault_access.aln")) nil))
          (pq-imps (extract-imports-loop (s/split-lines (read-file "lib/os_vault_pq_access.aln")) nil))
-         (b9 (chk b8b (and (null va-imps) (null pq-imps)) "lib/os_vault_access.aln & lib/os_vault_pq_access.aln have zero imports"))
+         (ex-imps (extract-imports-loop (s/split-lines (read-file "lib/os_vault_ext_access.aln")) nil))
+         (b9 (chk b8b (and (null va-imps) (null pq-imps) (null ex-imps)) "lib/os_vault_{access,pq_access,ext_access}.aln have zero imports"))
          ;; Verify alien_key UI ABI has zero crypto / codec imports.
          (ui-imps (extract-imports-loop (s/split-lines (read-file "lib/os_vault_ui_abi.aln")) nil))
          (b10 (chk b9 (and (fx= (len ui-imps) 1) (equal (car ui-imps) "result"))
