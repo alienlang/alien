@@ -819,6 +819,45 @@
      (report t "pq_zero_simd_gate" "leaf+alien.leaves+kernel verified"))
     (t (report nil "pq_zero_simd_gate" "missing PQ-ZERO-SIMD PASS marker in build_unified output"))))
 
+;; Assemble one synthetic x86-64 test object in `work` and run `build_unified.aln --check-zero-simd` against it.
+(def- run-zero-simd-probe ((work str) (as-bin str) (tag str) (asm-src str) (sec str) (want-pass bool))
+  -> bool (!fs !fs-ro !io !exec)
+  (let* ((sp (cat work "/zsimd_" tag ".S"))
+         (op (cat work "/zsimd_" tag ".o"))
+         (_ (write-file sp asm-src))
+         (ar (sh/exec-timeout 30 nil (list as-bin "--64" "-o" op sp) "")))
+    (if (not (fx= (at ar 0) 0))
+      nil
+      (let* ((cr (sh/exec-timeout 60 nil
+                   (list "build/alien-run" "--lib-dir" "lib"
+                         "examples/alien_os/unified_x64/build_unified.aln"
+                         "--check-zero-simd" op sec "leaf")
+                   ""))
+             (rc (at cr 0))
+             (out (cat (at cr 1) (at cr 2))))
+        (if want-pass
+          (and (fx= rc 0) (has-sub out "PQ-ZERO-SIMD PASS"))
+          (and (not (fx= rc 0)) (has-sub out "FAIL:")))))))
+
+;; Adversarial negative checks for PQ-ZERO-SIMD: prefixed x87 (`data16 fnstcw`), `fbld`, and empty `.text` must fail closed.
+(def- check-pq-zero-simd-neg ((work str)) -> sym (!fs !fs-ro !io !exec)
+  (let ((as-bin (sh/which "as"))
+        (od-bin (sh/which "objdump")))
+    (if (or (not as-bin) (not od-bin))
+      (progn (print "[SKIP] pq_zero_simd_neg: as or objdump not found") 'skip)
+      (let* ((ok-pref (run-zero-simd-probe work as-bin "pref" ".text\ndata16 fnstcw (%rsp)\nret\n" ".text" nil))
+             (ok-fbld (run-zero-simd-probe work as-bin "fbld" ".text\nfbld (%rdi)\nret\n" ".text" nil))
+             (ok-empty (run-zero-simd-probe work as-bin "empty" ".section .text,\"ax\",@progbits\n" ".text" nil))
+             (ok-clean (run-zero-simd-probe work as-bin "clean" ".text\nxor %eax, %eax\nret\n" ".text" t))
+             (ok (and ok-pref ok-fbld ok-empty ok-clean)))
+        (report ok "pq_zero_simd_neg"
+                (if ok
+                  "prefixed x87 + fbld + empty section rejected; clean scalar accepted"
+                  (cat "pref=" (if ok-pref "ok" "FAIL")
+                       " fbld=" (if ok-fbld "ok" "FAIL")
+                       " empty=" (if ok-empty "ok" "FAIL")
+                       " clean=" (if ok-clean "ok" "FAIL"))))))))
+
 ;; Run a positive PQ KVM boot, retrying once on transient host-load ERR_TPM_FAULT reason=provision.
 ;; Never invoked for security-negative NEG-13 assertions; fails hard if the retry fails.
 (def- run-vmm-pq-pos ((work str) (args (list str)) (label str) (tf str) (raw-img str) (enc-img str))
@@ -948,12 +987,13 @@
                         (has-sub b-out "PQ-LEAF-LINK PASS elf=unified_pq_test.elf rx-bytes=20/20")))
              (st0 (report b-ok "build_unified_v21_pq" (if b-ok "PQ-LEAF-GATE + PQ-LEAF-LINK verified" (why b-r))))
              (st-pq-simd (check-pq-zero-simd-gate b-out))
+             (st-pq-simd-neg (check-pq-zero-simd-neg work))
              (st-pq-sym (check-pq-release-syms work))
              (sts-pq (if has-kvm
                        (check-kvm-v21-pq-neg13 work)
                        (progn (print "[SKIP] v21_kvm_pq_neg13_suite: /dev/kvm not found") (list 'skip)))))
         (if pq-only
-          (let* ((all (append (list st0 st-pq-simd st-pq-sym) sts-pq))
+          (let* ((all (append (list st0 st-pq-simd st-pq-simd-neg st-pq-sym) sts-pq))
                  (npass (tally all 'pass))
                  (nfail (tally all 'fail))
                  (nskip (tally all 'skip)))
@@ -985,7 +1025,7 @@
                  (st-req (if has-kvm
                            (check-require-tpm-downgrade work)
                            (progn (print "[SKIP] v21_neg10a_require_tpm_downgrade: /dev/kvm not found") 'skip)))
-                 (all (append (list st0 st-pq-simd st1 st-pq-sym st2) sts-cli sts-wire sts-pack-aosk
+                 (all (append (list st0 st-pq-simd st-pq-simd-neg st1 st-pq-sym st2) sts-cli sts-wire sts-pack-aosk
                               sts-kvm sts-w23 sts-e2e sts-reg sts-uafs (list st-req) sts-pq))
                  (npass (tally all 'pass))
                  (nfail (tally all 'fail))
