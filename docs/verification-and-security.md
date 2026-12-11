@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **185** Lean 4 proof files prove **9,657 public / 12,123 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **186** Lean 4 proof files prove **9,665 public / 12,141 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -585,12 +585,12 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 215
   - **Total Theorems:** 389
   - **Make Target / Notes:** `make verify-os` (also run by `make verify`; see [AlienOS Formal Verification](ALIEN-OS-FORMAL.md))
-- **AlienOS Proven Access (AlienFS):**
-  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsAccessExtracted`, `OsAccessSafety`, `OsAccessObligations`, `AlienOsAccessCert`)
-  - **Files:** 4
-  - **Public Theorems:** 177
-  - **Total Theorems:** 177
-  - **Make Target / Notes:** `make verify-alienfs` (also run by `make verify`; see [AlienFS & Proven Access](ALIEN-FS-PROVEN-ACCESS-DESIGN.md))
+- **AlienOS Proven Access (AlienFS & Flash Journal `AOSEJ2`):**
+  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsAccessExtracted`, `OsAccessSafety`, `OsAccessObligations`, `AlienOsAccessCert`, `OsFsFlashJournalSafety`)
+  - **Files:** 5
+  - **Public Theorems:** 185
+  - **Total Theorems:** 195
+  - **Make Target / Notes:** `make verify-alienfs` and `make test-alienfs-hw-storage-release` (also run by `make verify`; includes `OsFsFlashJournalSafety.lean` `EJ1..EJ8` abstract `AOSEJ2` v2.6 restart-closure, 4-segment floor, recovery-gated `E1`/`E2`, torn-pressure, two-phase `AOSW1` promotion/genesis disjointness, and physical wipe non-forgery; see [AlienFS & Proven Access](ALIEN-FS-PROVEN-ACCESS-DESIGN.md) and [AlienFS Hardware Storage](ALIEN-FS-HW-STORAGE-DESIGN.md))
 - **AlienOS Boot, Packages & Keystore:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsBootAccessExtracted`, `OsBootAccessSafety`, `OsBootAccessObligations`, `AlienOsBootCert`, `OsBootSmExtracted`, `OsBootCtlSafety`, `OsBootCommitSafety`, `OsKeystoreSafety`, `OsInitSafety`, `OsBootM5SmExtracted`, `OsBootM5Safety`)
   - **Files:** 11
@@ -686,9 +686,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 v1 roots of `lib/os_vault_access.aln`, stateful `lib/os_vault_sm.aln`, 11 v2 roots of `lib/os_vault_v2_access.aln`, stateful `lib/os_vault_v2_sm.aln`, and 7 PQ hybrid roots `PQ-0..PQ-6` of `lib/os_vault_pq_access.aln`, universal `V1..V20`, multi-step inductive `S1..S6`, v2 `V2_1..V2_17`, multi-step inductive `VS1..VS8`, PQ hybrid `PQ1..PQ11` incl. constructive finite-set quorum intersection & chain-wide vote-linearization unique finality, strict lock DAG acyclicity, 60 executable witnesses, 70+ mutants, byte-mutation fuzz suite, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](ALIEN-OS-VAULT-DESIGN.md), [AlienKey v2 Amendment](ALIEN-OS-VAULT-V2-DESIGN.md), and [AlienKey v2.1 PQ Hybrid Amendment](ALIEN-OS-VAULT-V2-PQ-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **185**
-  - **Public Theorems:** **9,657**
-  - **Total Theorems:** **12,123**
+  - **Files:** **186**
+  - **Public Theorems:** **9,665**
+  - **Total Theorems:** **12,141**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
