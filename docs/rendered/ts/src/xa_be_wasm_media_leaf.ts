@@ -5017,9 +5017,10 @@ export function xaBeWasmLhInnermostP(hs: unknown, lh: unknown, le: unknown): unk
   }
 }
 
-/** Try to match adjacent 2x128-bit `v.load`/`v.store` pair at `ii, ii+1` against loop counter `iv-nm`, updating `cands`. */
-export function xaBeWasmLhMatchVpair(insts: unknown, ii: unknown, n: unknown, bi: unknown, isBody: unknown, ivNm: unknown, defs: unknown, hpm: unknown, invMap: unknown, valtbl: unknown, aff: unknown, sar3: unknown, cands: unknown): unknown {
-  if ((al_wrap((ii + 1n)) >= n)) {
+/** Try to match a fused 2x128-bit `v.load`/`v.store` pair at `(bi, ii)` against loop counter `iv-nm`, updating `cands`. */
+export function xaBeWasmLhMatchVpair(insts: unknown, ii: unknown, n: unknown, bi: unknown, isBody: unknown, ivNm: unknown, defs: unknown, hpm: unknown, invMap: unknown, valtbl: unknown, aff: unknown, sar3: unknown, vpPos: unknown, cands: unknown): unknown {
+  const key = al_wrap((al_wrap((bi * 4294967296n)) + ii));
+  if (((al_wrap((ii + 1n)) >= n) || (vpPos === null) || ((vpPos.get(key) ?? null) === null))) {
     return null;
   } else {
     const ins0 = xaAirVInstAt(insts, ii);
@@ -5071,10 +5072,9 @@ export function xaBeWasmLhMatchVpair(insts: unknown, ii: unknown, n: unknown, bi
           const e = (k + 32n);
           const ck = (bnm + (bytesByte(0n) + ("1:" + al_str(sh))));
           const prev = (cands.get(ck) ?? null);
-          const vk = (al_str(bi) + (":" + (bnm + (":" + onm0))));
           const ent = (
             (prev === null)
-              ? [bsym, 1n, sh, k, e, null, isBody, [vk]]
+              ? [bsym, 1n, sh, k, e, null, isBody, [key]]
               : [
                 bsym,
                 1n,
@@ -5083,7 +5083,7 @@ export function xaBeWasmLhMatchVpair(insts: unknown, ii: unknown, n: unknown, bi
                 ((e > nth(4n, prev)) ? e : nth(4n, prev)),
                 nth(5n, prev),
                 al_or(nth(6n, prev), () => isBody),
-                cons(vk, nth(7n, prev))
+                cons(key, nth(7n, prev))
               ]
           );
           return mapPut(cands, ck, ent);
@@ -5096,7 +5096,7 @@ export function xaBeWasmLhMatchVpair(insts: unknown, ii: unknown, n: unknown, bi
 }
 
 /** Collect all eligible `l.loadx`/`l.storex`/32B-`vpair` candidates across blocks `bi..le` for guarded hoisting. */
-export function xaBeWasmLhCollectAllBlks(blks: unknown, bi: unknown, le: unknown, ivNm: unknown, defs: unknown, hpm: unknown, invMap: unknown, valtbl: unknown, aff: unknown, sar3: unknown, cands: unknown): unknown {
+export function xaBeWasmLhCollectAllBlks(blks: unknown, bi: unknown, le: unknown, ivNm: unknown, defs: unknown, hpm: unknown, invMap: unknown, valtbl: unknown, aff: unknown, sar3: unknown, vpPos: unknown, cands: unknown): unknown {
   if ((bi > le)) {
     return cands;
   } else {
@@ -5114,9 +5114,10 @@ export function xaBeWasmLhCollectAllBlks(blks: unknown, bi: unknown, le: unknown
       valtbl,
       aff,
       sar3,
+      vpPos,
       cands
     );
-    return xaBeWasmLhCollectAllBlks(blks, al_wrap((bi + 1n)), le, ivNm, defs, hpm, invMap, valtbl, aff, sar3, c2);
+    return xaBeWasmLhCollectAllBlks(blks, al_wrap((bi + 1n)), le, ivNm, defs, hpm, invMap, valtbl, aff, sar3, vpPos, c2);
   }
 }
 
@@ -5141,7 +5142,7 @@ export function xaBeWasmLhCommitV(cks: unknown, cands: unknown, ivSym: unknown, 
 }
 
 /** Plan Mode 1 (trapping preheader) or Mode 2 (non-trapping guarded fast/slow split) hoisting for one validated loop. */
-export function xaBeWasmLhPlanLoop(blks: unknown, lh: unknown, le: unknown, bodyBi: unknown, bidx: unknown, allHs: unknown, ivSym: unknown, ivNm: unknown, limNorm: unknown, step: unknown, leP: unknown, trapOk: unknown, ninsts: unknown, defs: unknown, hpm: unknown, invMap: unknown, valtbl: unknown, aff: unknown, sar3: unknown, skip: unknown, vpSkip: unknown, lhoist: unknown, ghoist: unknown): unknown {
+export function xaBeWasmLhPlanLoop(blks: unknown, lh: unknown, le: unknown, bodyBi: unknown, bidx: unknown, allHs: unknown, ivSym: unknown, ivNm: unknown, limNorm: unknown, step: unknown, leP: unknown, trapOk: unknown, ninsts: unknown, defs: unknown, hpm: unknown, invMap: unknown, valtbl: unknown, aff: unknown, sar3: unknown, vpPos: unknown, skip: unknown, vpSkip: unknown, lhoist: unknown, ghoist: unknown): unknown {
   const cm1 = (
     al_truthy(trapOk)
       ? (() => {
@@ -5158,6 +5159,7 @@ export function xaBeWasmLhPlanLoop(blks: unknown, lh: unknown, le: unknown, body
           valtbl,
           aff,
           sar3,
+          vpPos,
           new Map()
         );
         return xaBeWasmLhCommitV(mapKeys(c1), c1, ivSym, limNorm, step, leP, skip, vpSkip, null);
@@ -5167,7 +5169,7 @@ export function xaBeWasmLhPlanLoop(blks: unknown, lh: unknown, le: unknown, body
   if (((!(cm1 === null)) && (!(nth(2n, cm1) === null)))) {
     return [nth(0n, cm1), nth(1n, cm1), mapPut(lhoist, lh, nth(2n, cm1)), ghoist];
   } else if ((al_truthy(xaBeWasmLhInnermostP(allHs, lh, le)) && (ninsts <= 80n))) {
-    const c2 = xaBeWasmLhCollectAllBlks(blks, al_wrap((lh + 1n)), le, ivNm, defs, hpm, invMap, valtbl, aff, sar3, new Map());
+    const c2 = xaBeWasmLhCollectAllBlks(blks, al_wrap((lh + 1n)), le, ivNm, defs, hpm, invMap, valtbl, aff, sar3, vpPos, new Map());
     const cm2 = xaBeWasmLhCommitV(mapKeys(c2), c2, ivSym, limNorm, step, leP, new Map(), new Map(), null);
     if ((nth(2n, cm2) === null)) {
       return [skip, vpSkip, lhoist, ghoist];
@@ -6209,8 +6211,7 @@ function xaBeWasmVlhStepP(st: unknown): unknown {
 }
 
 /** True when AIR type `ty` is a 64-bit integer/word type (`i64`, `val`, or `ptr`). */
-// local
-function xaBeWasmVlhI64TyP(ty: unknown): unknown {
+export function xaBeWasmVlhI64TyP(ty: unknown): unknown {
   const s = xaBeWasmTyname(ty);
   return (al_equal(s, "i64") || (al_equal(s, "val") || al_equal(s, "ptr")));
 }
@@ -6364,7 +6365,7 @@ function xaBeWasmVlhCollect(insts: unknown, ii: unknown, n: unknown, bi: unknown
   }
 }
 
-/** Verify a 2-block loop `(lh, body)` has no safepoints/growth and collect defs in `lh..body`. */
+/** Verify a 2-block loop `(lh, body)` has no safepoints/growth and collect all defs in `lh..body`. */
 // local
 function xaBeWasmVlhScanPure(insts: unknown, ii: unknown, n: unknown, ng: unknown, defs: unknown): unknown {
   if ((ii >= n)) {
@@ -6374,8 +6375,7 @@ function xaBeWasmVlhScanPure(insts: unknown, ii: unknown, n: unknown, ng: unknow
     if ((al_truthy(xaBeWasmSafepointP(ins, ng)) || al_truthy(xaBeWasmMayGrowP(ins, ng)))) {
       return cons(null, defs);
     } else {
-      const ds = xaAirInstDsts(ins);
-      return xaBeWasmVlhScanPure(insts, al_wrap((ii + 1n)), n, ng, (pairp(ds) ? mapPut(defs, al_str(xaAirVDstName(head(ds))), true) : defs));
+      return xaBeWasmVlhScanPure(insts, al_wrap((ii + 1n)), n, ng, xaBeWasmLhAddParams(xaAirInstDsts(ins), defs));
     }
   }
 }
