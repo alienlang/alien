@@ -91,6 +91,7 @@ struct AmDesktopHost {
     AmDesktopHealth     health;
     bool                input_quarantined;
     bool                in_turn;
+    bool                has_committed_frame;
     AmDesktopTree       committed;
     AmDesktopTree       shadow;
     /* Pre-reserved AMEF FIFO buffer allocated at init so Phase-2 intake cannot OOM. */

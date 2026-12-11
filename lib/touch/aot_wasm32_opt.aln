@@ -64,14 +64,9 @@
            (_ orig)))
         (t orig))))
 
-  ;; Fold zero-work total string ops on constant string literals.
+  ;; Preserve string-literal materialization traps (e.g. OOM on tiny arena): do not erase MEStr via byte-len.
   (def- fold-strop ((op str) (es (list fe/MirExpr))) -> fe/MirExpr
-    (let ((orig (fe/MEStrOp op es)))
-      (if (and (equal op "byte-len") (= (len es) 1))
-        (match (car es)
-          ((fe/MEStr s) (in-range (len s) orig))
-          (_ orig))
-        orig)))
+    (fe/MEStrOp op es))
 
   ;; Short-circuit compile-time constant boolean prefixes in non-metered (and ...) / (or ...).
   (def- fold-and ((es (list fe/MirExpr))) -> fe/MirExpr

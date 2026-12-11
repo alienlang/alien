@@ -1485,15 +1485,17 @@
 
   ;; Public API: compile a checked MirMod directly to a standalone Wasm 1.0 binary.
   (def aot-wasm32-emit ((m fe/MirMod)) -> WasmAotResult
-    (let ((wp0 (wpool-new (fe/mirmod-schema-desc m)))
-          (live (reachable-mir-fns m)))
-      (match (compile-all-fns (fe/mirmod-fns m) 0 live wp0 nil)
-        ((res/Err ep) (WasmAotErr (car ep) (cdr ep)))
-        ((res/Ok pr)
-         (let ((wp-end (cdr pr)))
-           (if (> (wpool-total-rodata wp-end) 65536)
-             (WasmAotErr (p/AM-ERR-OOM) "aot_wasm32: rodata exceeds 64 KiB budget")
-             (WasmAotOk (assemble-wasm m (car pr) wp-end))))))))
+    (if (>= (len (fe/mirmod-types m)) 65535)
+      (WasmAotErr (p/AM-ERR-OOM) "aot_wasm32: struct type count exceeds 65534 tag budget")
+      (let ((wp0 (wpool-new (fe/mirmod-schema-desc m)))
+            (live (reachable-mir-fns m)))
+        (match (compile-all-fns (fe/mirmod-fns m) 0 live wp0 nil)
+          ((res/Err ep) (WasmAotErr (car ep) (cdr ep)))
+          ((res/Ok pr)
+           (let ((wp-end (cdr pr)))
+             (if (> (wpool-total-rodata wp-end) 65536)
+               (WasmAotErr (p/AM-ERR-OOM) "aot_wasm32: rodata exceeds 64 KiB budget")
+               (WasmAotOk (assemble-wasm m (car pr) wp-end)))))))))
 
   ;; Public API: compile AlienTouch source text directly to a standalone .wasm binary.
   (def aot-wasm32-compile-src ((src str)) -> WasmAotResult

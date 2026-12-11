@@ -301,7 +301,8 @@ static int phase2_intake_effects(AmDesktopHost *h, bool is_recovery) {
     uint32_t ef_len = 0U;
     int rc = am_app_read_effects(h->app, &ef_buf, &ef_len);
     if (rc != AM_OK) return AM_ERR_INVALID;
-    if (ef_len == 0U || ef_buf == NULL) return AM_OK;
+    if (ef_len == 0U) return AM_OK;
+    if (ef_buf == NULL) return AM_ERR_INVALID;
     if (ef_len > AM_DESKTOP_EFFECT_BUF_CAP) return AM_ERR_OOM;
 
     am_memcpy(h->effect_fifo, ef_buf, ef_len);
@@ -335,6 +336,7 @@ static void phase4_dispatch_effects(AmDesktopHost *h) {
     (void)code_epoch;
     size_t pos = AM_AMEF_HDR_SIZE;
     for (uint32_t i = 0U; i < count && pos + 8U <= len; ++i) {
+        if (h->health != AM_DESKTOP_OK) break;
         uint32_t eff_id = am_rd_u32(h->effect_fifo + pos);
         uint8_t  kind   = h->effect_fifo[pos + 4U];
         uint16_t plen   = am_rd_u16(h->effect_fifo + pos + 6U);
@@ -355,7 +357,7 @@ static int run_4phase_commit(AmDesktopHost *h, const AmPatchEnvelope *patch,
                              bool is_recovery, int recovery_depth);
 
 static int run_recovery(AmDesktopHost *h, int recovery_depth) {
-    if (!h->committed.has_tree || recovery_depth >= 2) {
+    if (!h->has_committed_frame || recovery_depth >= 2) {
         enter_faulted(h);
         return AM_ERR_INVALID;
     }
@@ -420,6 +422,7 @@ static int run_4phase_commit(AmDesktopHost *h, const AmPatchEnvelope *patch,
 
     /* Phase 3: Hold input quarantine gate BEFORE swap through present_frame! */
     h->input_quarantined = true;
+    h->has_committed_frame = true;
     am_memcpy(&h->committed, &h->shadow, sizeof(AmDesktopTree));
 
     int prc = AM_OK;
@@ -561,11 +564,13 @@ void am_desktop_host_destroy(AmDesktopHost *h) {
         am_app_destroy(h->app);
         h->app = NULL;
     }
+    h->has_committed_frame = false;
     enter_faulted(h);
 }
 
 int am_desktop_host_load_bytecode(AmDesktopHost *h, const uint8_t *ambc, size_t len) {
     if (h == NULL || h->app == NULL || h->health != AM_DESKTOP_OK) return AM_ERR_INVALID;
+    if (h->input_quarantined || h->in_turn) return AM_ERR_BUSY;
     return am_app_load_bytecode(h->app, ambc, len);
 }
 
@@ -675,7 +680,21 @@ int am_desktop_render_rgba(const AmDesktopTree *tree, uint32_t w_px, uint32_t h_
     if ((size_t)w_px > (SIZE_MAX / 4U) / (size_t)h_px) return AM_ERR_OOM;
     size_t need = (size_t)w_px * (size_t)h_px * 4U;
     if (out_cap < need) return AM_ERR_OOM;
-    fill_rect_rgba(out_rgba, w_px, h_px, 0, 0, (int64_t)w_px, (int64_t)h_px, clear_rgba);
+    if (clear_rgba == 0U) {
+        am_memset(out_rgba, 0, need);
+    } else {
+        uint8_t cr = (uint8_t)((clear_rgba >> 24U) & 0xFFU);
+        uint8_t cg = (uint8_t)((clear_rgba >> 16U) & 0xFFU);
+        uint8_t cb = (uint8_t)((clear_rgba >> 8U) & 0xFFU);
+        uint8_t ca = (uint8_t)(clear_rgba & 0xFFU);
+        size_t npix = (size_t)w_px * (size_t)h_px;
+        for (size_t i = 0U; i < npix; ++i) {
+            out_rgba[i * 4U + 0U] = cr;
+            out_rgba[i * 4U + 1U] = cg;
+            out_rgba[i * 4U + 2U] = cb;
+            out_rgba[i * 4U + 3U] = ca;
+        }
+    }
     if (tree->has_tree && tree->root_id != 0U)
         render_node_rgba(tree, tree->root_id, 0, 0, w_px, h_px, out_rgba, 0U);
     return AM_OK;
