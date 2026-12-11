@@ -498,14 +498,18 @@ static void applyTextFieldFormProp(AMUIKitNode *n, uint16_t p, int32_t x) {
                      : (x == AM_RETURN_SEND)   ? UIReturnKeySend
                                                : UIReturnKeyDefault;
   } else if (p == AM_PROP_FOCUSED) {
+    n.desiredFocused = (x != 0);
     if (x != 0) {
       if (tf.window) {
         if (!tf.isFirstResponder) [tf becomeFirstResponder];
       } else {
+        __weak AMUIKitNode *wn = n;
         __weak UITextField *wtf = tf;
         dispatch_async(dispatch_get_main_queue(), ^{
+          AMUIKitNode *sn = wn;
           UITextField *stf = wtf;
-          if (stf && stf.window && !stf.isFirstResponder) [stf becomeFirstResponder];
+          if (sn && sn.desiredFocused && stf && stf.window && !stf.isFirstResponder)
+            [stf becomeFirstResponder];
         });
       }
     } else if (tf.isFirstResponder) {
