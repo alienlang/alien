@@ -6427,6 +6427,14 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
       }
     }
   }();
+  const auto fn_res = [&]() -> AlVal {
+    const auto info = al_if((al_is_null(mc) || al_is_null(al_get(mc, "fns"))), [&]() { return nullptr; }, [&]() { return xa_be_wasm_fn_info(xa_air_fn_name(f), mc); });
+    if (al_is_null(info)) {
+      return xa_be_wasm_res_vts(xa_air_fn_rets(f));
+    } else {
+      return xa_be_wasm_info_rvts(info);
+    }
+  }();
   const auto scan = [&]() -> AlVal {
     if (avail_bytes <= int64_t{0}) {
       return nullptr;
@@ -6435,6 +6443,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         blks,
         int64_t{0},
         nb,
+        fn_res,
         mc,
         int64_t{0},
         int64_t{0},

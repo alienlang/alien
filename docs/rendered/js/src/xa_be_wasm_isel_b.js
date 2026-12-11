@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 222 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -154,10 +154,10 @@ function xaBeWasmNfScanInsts(insts, i, n, coldP, known, nogc, ab, ac, hb, hc) {
 
 /**
  * Scan one terminator for `xa-be-wasm-noframe-nat-set`: tracks `(all-bad all-cs hot-bad hot-cs tail-cs)`.
- * Under `--wasm-no-tail-call`, tail calls grow the native stack and go into `all-cs`/`hot-cs`; otherwise direct tail
- * calls are recorded in `tail-cs` (zero-weight edges so mixed `call` + `return_call` cycles never appear acyclic).
+ * Any tailcall lowered to `call` + `return` (under `--wasm-no-tail-call`, retguard, return-valtype mismatch, or
+ * variadic callee) grows the native stack and goes into `all-cs`/`hot-cs`; true `return_call` edges go into `tail-cs`.
  */
-function xaBeWasmNfScanTerm(tm, coldP, noTcP, known, ab, ac, hb, hc, tc) {
+function xaBeWasmNfScanTerm(tm, fnRes, noTcP, mc, known, ab, ac, hb, hc, tc) {
   if ((tm === null)) {
     return [ab, ac, hb, hc, tc];
   } else {
@@ -167,7 +167,19 @@ function xaBeWasmNfScanTerm(tm, coldP, noTcP, known, ab, ac, hb, hc, tc) {
       const rtLeaf = (al_equal(op, "tailcall.rt") ? (stringp(nm) ? xaBeWasmRtNogcP(nm) : null) : null);
       const knownP = (stringp(nm) && al_bool((!((known.get(nm) ?? null) === null))));
       const bad = (al_bool((!al_truthy(rtLeaf))) && al_bool((!al_truthy(knownP))));
-      if (al_truthy(noTcP)) {
+      const info = (stringp(nm) ? xaBeWasmFnInfo(nm, mc) : null);
+      const tg = xaBeWasmRetguard(xaAirTermAttrs(tm));
+      const realTc = (
+        al_bool((!al_truthy(noTcP))) &&
+        (
+          al_bool((!(info === null))) &&
+          (
+            al_bool((tg === null)) &&
+            (al_equal(fnRes, xaBeWasmInfoRvts(info)) && al_bool((!(al_truthy(xaBeWasmVariadicP(nm, mc))))))
+          )
+        )
+      );
+      if ((!al_truthy(realTc))) {
         const ac1 = ((al_truthy(knownP) && (!al_truthy(rtLeaf))) ? cons(nm, ac) : ac);
         const hc1 = ((al_truthy(knownP) && (!al_truthy(rtLeaf))) ? cons(nm, hc) : hc);
         return [(al_truthy(ab) ? ab : bad), ac1, (al_truthy(hb) ? hb : bad), hc1, tc];
@@ -184,7 +196,7 @@ function xaBeWasmNfScanTerm(tm, coldP, noTcP, known, ab, ac, hb, hc, tc) {
 }
 
 /** Scan all blocks of one function for `xa-be-wasm-noframe-nat-set`. */
-function xaBeWasmNfScanBlks(blks, i, n, noTcP, known, nogc, ab, ac, hb, hc, tc) {
+function xaBeWasmNfScanBlks(blks, i, n, fnRes, noTcP, mc, known, nogc, ab, ac, hb, hc, tc) {
   if ((i >= n)) {
     return [ab, ac, hb, hc, tc];
   } else {
@@ -192,20 +204,23 @@ function xaBeWasmNfScanBlks(blks, i, n, noTcP, known, nogc, ab, ac, hb, hc, tc) 
     const coldP = xaAirVHasAttrP(xaAirBlkAttrs(b), "cold");
     const insts = xaAirBlkInsts(b);
     const r1 = xaBeWasmNfScanInsts(insts, 0n, xaAirVNinsts(insts), coldP, known, nogc, ab, ac, hb, hc);
-    const r2 = xaBeWasmNfScanTerm(xaAirBlkTerm(b), coldP, noTcP, known, nth(0n, r1), nth(1n, r1), nth(2n, r1), nth(3n, r1), tc);
-    return xaBeWasmNfScanBlks(blks, al_wrap((i + 1n)), n, noTcP, known, nogc, nth(0n, r2), nth(1n, r2), nth(2n, r2), nth(3n, r2), nth(4n, r2));
+    const r2 = xaBeWasmNfScanTerm(xaAirBlkTerm(b), fnRes, noTcP, mc, known, nth(0n, r1), nth(1n, r1), nth(2n, r1), nth(3n, r1), tc);
+    return xaBeWasmNfScanBlks(blks, al_wrap((i + 1n)), n, fnRes, noTcP, mc, known, nogc, nth(0n, r2), nth(1n, r2), nth(2n, r2), nth(3n, r2), nth(4n, r2));
   }
 }
 
 /** Build per-function call-depth summaries `(name all-bad all-cs hot-bad hot-cs tail-cs)` across `fns`. */
-function xaBeWasmNfSummaries(fns, known, nogc, noTcP, acc) {
+function xaBeWasmNfSummaries(fns, known, nogc, noTcP, mc, acc) {
   if ((fns === null)) {
     return acc;
   } else {
     const f = head(fns);
+    const fnm = xaAirFnName(f);
+    const info = (((mc.get("fns") ?? null) === null) ? null : xaBeWasmFnInfo(fnm, mc));
+    const fnRes = ((info === null) ? xaBeWasmResVts(xaAirFnRets(f)) : xaBeWasmInfoRvts(info));
     const blks = xaAirFnBlocks(f);
-    const r = xaBeWasmNfScanBlks(blks, 0n, xaAirVNblks(blks), noTcP, known, nogc, null, null, null, null, null);
-    return xaBeWasmNfSummaries(tail(fns), known, nogc, noTcP, cons(cons(xaAirFnName(f), r), acc));
+    const r = xaBeWasmNfScanBlks(blks, 0n, xaAirVNblks(blks), fnRes, noTcP, mc, known, nogc, null, null, null, null, null);
+    return xaBeWasmNfSummaries(tail(fns), known, nogc, noTcP, mc, cons(cons(fnm, r), acc));
   }
 }
 
@@ -283,9 +298,10 @@ function xaBeWasmNfStepRaw(sums, prev, useHot, acc) {
  * elision (with zero-weight tail-edge closure so mixed call/tailcall cycles keep frames): `all-d2` needs zero
  * `nat` reserve when `K=S=R=0`; `hot-d0` (zero hot calls) and `hot-d2` (depth `<= 2`) enable cold-only shrink-wrap.
  */
-function xaBeWasmNoframeNatSet(fns, nogc, noTcP) {
+function xaBeWasmNoframeNatSet(fns, nogc, mc) {
   const known = xaBeWasmFnNameSet(fns, new Map());
-  const sums = xaBeWasmNfSummaries(fns, known, nogc, noTcP, null);
+  const noTcP = xaBeWasmO(mc, "no-tail-call");
+  const sums = xaBeWasmNfSummaries(fns, known, nogc, noTcP, mc, null);
   const trev = xaBeWasmNfTailRev(sums, new Map());
   const d0 = xaBeWasmNfStep(sums, new Map(), null, trev);
   const d1 = xaBeWasmNfStep(sums, d0, null, trev);
@@ -1293,25 +1309,63 @@ function xaBeWasmTermStage(tm, mc) {
 }
 
 /**
+ * True when terminator `tm` lowers to a Wasm `call`/`call_indirect` (not `return_call*`) that keeps the caller's
+ * engine frame live on the native stack (under `--wasm-no-tail-call`, retguard, return-valtype mismatch, variadic
+ * callee, or `tailcall.clo` with >1024 args / non-i64 return).
+ */
+function xaBeWasmTermCallsP(tm, fnRes, mc) {
+  if ((tm === null)) {
+    return null;
+  } else {
+    const op = al_str(xaAirTermOp(tm));
+    if ((al_equal(op, "tailcall") || al_equal(op, "tailcall.u") || al_equal(op, "tailcall.rt"))) {
+      const nm = xaAirVCalleeName(xaAirTermArgs(tm));
+      const info = (stringp(nm) ? xaBeWasmFnInfo(nm, mc) : null);
+      const tg = xaBeWasmRetguard(xaAirTermAttrs(tm));
+      return al_bool((!((!(al_truthy(xaBeWasmO(mc, "no-tail-call")))) &&
+        (!(info === null)) &&
+        (tg === null) &&
+        al_equal(fnRes, xaBeWasmInfoRvts(info)) &&
+        (!(al_truthy(xaBeWasmVariadicP(nm, mc)))))));
+    } else if (al_equal(op, "tailcall.clo")) {
+      const args = xaAirTermArgs(tm);
+      const tg = xaBeWasmRetguard(xaAirTermAttrs(tm));
+      const argc = al_wrap((xaListLen(args) - 1n));
+      return al_or(
+        xaBeWasmO(mc, "no-tail-call"),
+        () => (
+          al_bool((!(tg === null))) ||
+          (al_bool((argc > 1024n)) || al_bool((!(al_equal(fnRes, [126n])))))
+        )
+      );
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
  * Scan a function for stage need, alloca offsets (16-byte aligned), fp.get use and non-tail calls:
  * (S R alloca-map fp-p calls-p).
  */
-function xaBeWasmScanFn(blks, i, n, mc, s, r, am, fpp, cp) {
+function xaBeWasmScanFn(blks, i, n, fnRes, mc, s, r, am, fpp, cp) {
   if ((i >= n)) {
     return [s, r, am, fpp, cp];
   } else {
     const b = xaAirVBlkAt(blks, i);
     const insts = xaAirBlkInsts(b);
+    const tm = xaAirBlkTerm(b);
     const res = xaBeWasmScanInsts(insts, 0n, xaAirVNinsts(insts), mc, s, r, am, fpp, cp);
     const s2 = (() => {
-      const ts = xaBeWasmTermStage(xaAirBlkTerm(b), mc);
+      const ts = xaBeWasmTermStage(tm, mc);
       if ((ts > nth(0n, res))) {
         return ts;
       } else {
         return nth(0n, res);
       }
     })();
-    return xaBeWasmScanFn(blks, al_wrap((i + 1n)), n, mc, s2, nth(1n, res), nth(2n, res), nth(3n, res), nth(4n, res));
+    const cp2 = al_or(nth(4n, res), () => xaBeWasmTermCallsP(tm, fnRes, mc));
+    return xaBeWasmScanFn(blks, al_wrap((i + 1n)), n, fnRes, mc, s2, nth(1n, res), nth(2n, res), nth(3n, res), cp2);
   }
 }
 
@@ -1655,7 +1709,17 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
     (al_bool((!al_truthy(rtP))) && (al_bool((!(ilb === null))) && al_bool((al_len(ilb) > 0n))))
   );
   const k = tail(sl);
-  const scan = xaBeWasmScanFn(blks, 0n, nb, mc, 0n, 0n, new Map(), null, null);
+  const fnNm = xaAirFnName(fn);
+  const rets = xaAirFnRets(fn);
+  const fnRes = (() => {
+    const info = (((mc.get("fns") ?? null) === null) ? null : xaBeWasmFnInfo(fnNm, mc));
+    if ((info === null)) {
+      return xaBeWasmResVts(rets);
+    } else {
+      return xaBeWasmInfoRvts(info);
+    }
+  })();
+  const scan = xaBeWasmScanFn(blks, 0n, nb, fnRes, mc, 0n, 0n, new Map(), null, null);
   const s = nth(0n, scan);
   const r = nth(1n, scan);
   const hasV128 = al_or(
@@ -1727,7 +1791,6 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
       : 0n
   );
   const nfSets = (mc.get("noframe-nat") ?? null);
-  const fnNm = xaAirFnName(fn);
   const noNatPure = (
     al_bool((al_wrap((k + s)) === 0n)) &&
     (
@@ -1842,7 +1905,6 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
   );
   const moSet = (mc.get("mvn-obs") ?? null);
   const mvnObs = ((moSet === null) ? true : al_bool((!((moSet.get(fnNm) ?? null) === null))));
-  const rets = xaAirFnRets(fn);
   const __th_1 = new Map();
   const __th_2 = xaBeWasmMput("name", fnNm, __th_1);
   const __th_3 = xaBeWasmMput("valtbl", valtbl, __th_2);
@@ -1910,18 +1972,7 @@ function xaBeWasmMkFx(fn, dm, flm, rtP, mc) {
   const __th_65 = xaBeWasmMput("dispatch-depths", tail(dispatch), __th_64);
   const __th_66 = xaBeWasmMput("label-levels", levels, __th_65);
   const __th_67 = xaBeWasmMput("nlabels", al_len(head(layout)), __th_66);
-  const __th_68 = xaBeWasmMput(
-    "res",
-    (() => {
-      const info = (((mc.get("fns") ?? null) === null) ? null : xaBeWasmFnInfo(xaAirFnName(fn), mc));
-      if ((info === null)) {
-        return xaBeWasmResVts(rets);
-      } else {
-        return xaBeWasmInfoRvts(info);
-      }
-    })(),
-    __th_67
-  );
+  const __th_68 = xaBeWasmMput("res", fnRes, __th_67);
   const __th_69 = xaBeWasmMput("rets", rets, __th_68);
   const __th_70 = xaBeWasmMput("dm", dm, __th_69);
   const __th_71 = xaBeWasmMput("flm", flm, __th_70);

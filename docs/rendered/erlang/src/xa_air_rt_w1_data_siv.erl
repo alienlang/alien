@@ -2575,9 +2575,19 @@ xa_air_rt_w1d_sslot_tls13_ops() ->
                         i32,
                         nonce,
                         4,
-                        [trunc, i32, ['xor', [load, i32, ivbuf, 4], [bswap32, [trunc, i32, [shr, seq, 32]]]]]
+                        [
+                            trunc,
+                            i32,
+                            ['xor', [zext, i64, [load, i32, ivbuf, 4]], [zext, i64, [bswap32, [trunc, i32, [shr, seq, 32]]]]]
+                        ]
                     ],
-                    [store, i32, nonce, 8, [trunc, i32, ['xor', [load, i32, ivbuf, 8], [bswap32, [trunc, i32, seq]]]]],
+                    [
+                        store,
+                        i32,
+                        nonce,
+                        8,
+                        [trunc, i32, ['xor', [zext, i64, [load, i32, ivbuf, 8]], [zext, i64, [bswap32, [trunc, i32, seq]]]]]
+                    ],
                     [
                         'let',
                         [[e_ip, i64, ip], [e_plen, i64, plen], [e_tail, i64, 0]],

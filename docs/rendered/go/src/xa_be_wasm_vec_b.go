@@ -5529,7 +5529,15 @@ func xaBeWasmVShadowOne(f any, maxSlots any, availBytes any, mc any) any {
 			}
 		}
 	}()
-	scan := func() any { if (availBytes <= 0) { return nil }; return xaBeWasmScanFn(blks, 0, nb, mc, 0, 0, map[any]any{}, nil, nil) }()
+	fnRes := func() any {
+		info := func() any { if ((mc == nil) || (alGet(mc, "fns") == nil)) { return nil }; return xaBeWasmFnInfo(xaAirFnName(f), mc) }()
+		if (info == nil) {
+			return xaBeWasmResVts(xaAirFnRets(f))
+		} else {
+			return xaBeWasmInfoRvts(info)
+		}
+	}()
+	scan := func() any { if (availBytes <= 0) { return nil }; return xaBeWasmScanFn(blks, 0, nb, fnRes, mc, 0, 0, map[any]any{}, nil, nil) }()
 	s := func() any { if (scan == nil) { return 0 }; return nth(0, scan) }()
 	r := func() any { if (scan == nil) { return 0 }; return nth(1, scan) }()
 	hasCall := func() any { if (scan == nil) { return nil }; return nth(4, scan) }()
