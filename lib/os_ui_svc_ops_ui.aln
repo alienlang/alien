@@ -588,6 +588,10 @@
                                   (s/ok-out (io/os-ui-svc-pub-init st1 sid sep (disp/surface-configure-seq sf))
                                             (map "surface_handle" sh "input_handle" ih "configure_seq" (disp/surface-configure-seq sf))))))))))))))))))))
 
+  ;; Notify WM of every destroyed surface ID so drags, focus and saved geometry never dangle.
+  (def- wm-destroy-sids ((w wm/UiWm) (sids (list i64))) -> wm/UiWm
+    (if (null sids) w (wm-destroy-sids (wm/os-wm-on-destroy w (car sids)) (cdr sids))))
+
   ;; Helper: dispatch surface & window operations with full cap, egress-gate and display/WM checks.
   (def dispatch-surface-ops ((st s/UiKernelState) (did i64) (gen i64) (op str) (args (vec any))) -> (pair s/UiKernelState s/UiOutcome)
     (let ((ds (get (s/uikernelstate-domains st) did))
@@ -607,8 +611,9 @@
                        (rd (disp/os-display-destroy (s/uikernelstate-display st) sid)))
                   (if (res/err-p rd) (s/comm-err st (res/err-err rd))
                     (let* ((sc (scrub-destroyed-surfaces st (s/uikernelstate-caps st) all-sids))
-                           (st0 (car sc)) (ct1 (cdr sc)))
-                      (s/ok-out (s/st-upd st0 (s/uikernelstate-domains st0) ct1 (res/ok-val rd) (s/uikernelstate-ledger st0) (s/uikernelstate-media st0) (s/uikernelstate-focus st0) (s/uikernelstate-queues st0) (s/uikernelstate-gestures st0) (s/uikernelstate-next-id st0)) (map "destroyed" t))))))))))
+                           (st0 (car sc)) (ct1 (cdr sc))
+                           (w1 (wm-destroy-sids (s/uikernelstate-wm st0) all-sids)))
+                      (s/ok-out (s/st-set-wm (s/st-upd st0 (s/uikernelstate-domains st0) ct1 (res/ok-val rd) (s/uikernelstate-ledger st0) (s/uikernelstate-media st0) (s/uikernelstate-focus st0) (s/uikernelstate-queues st0) (s/uikernelstate-gestures st0) (s/uikernelstate-next-id st0)) w1) (map "destroyed" t))))))))))
         ((equal op "ui_surface_revoke")
          (if (or (fx< (vec-len args) 1) (not (fixnump (vec-ref args 0)))) (s/comm-err st "ERR_ARG: child cap slot required")
            (handle-sub-revoke-op st did gen (vec-ref args 0))))
@@ -632,7 +637,9 @@
                 ((res/err-p rc) (s/comm-err st (res/err-err rc)))
                 ((not (s/check-live-egress st (res/ok-val rc) ds (acc/SINK-UI-RENDER))) (s/comm-err st "ERR_RIGHTS: UI egress gate denied geometry request"))
                 (t (let ((rw (wm/os-wm-app-geometry-req (s/uikernelstate-wm st) (s/uikernelstate-display st) did t (caps/uicaprecord-target-id (res/ok-val rc)) (vec-ref args 1) (vec-ref args 2))))
-                     (if (res/err-p rw) (s/comm-err st (res/err-err rw)) (s/ok-out (s/st-set-display st (wm/uiwmstep-display (res/ok-val rw))) (map "resized" t))))))))))
+                     (if (res/err-p rw) (s/comm-err st (res/err-err rw))
+                       (let ((stp (res/ok-val rw)))
+                         (s/ok-out (s/st-set-wm (s/st-set-display st (wm/uiwmstep-display stp)) (wm/uiwmstep-wm stp)) (map "resized" t)))))))))))
         ((equal op "ui_configure_ack")
          (if (or (fx< (vec-len args) 2) (not (fixnump (vec-ref args 0))) (not (fixnump (vec-ref args 1))))
            (s/comm-err st "ERR_ARG: ui_configure_ack requires integer args")
