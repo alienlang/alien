@@ -1,0 +1,1865 @@
+;;; lib/ml/recsys_serve_core.aln -- Zero-tensor pure RecSys inference serving codec, dynamic micro-batch
+;;; coalescer/splitter, bundle schema validator, and rolling latency/QPS telemetry.
+;;;
+;;; 100% pure (--caps none) with zero ml.tensor/ml.ops/ml.autograd/CUDA dependencies. Used directly
+;;; by lean serving entrypoints (examples/ml/serve_recsys.aln) and re-exported with Tensor-backed
+;;; helpers by the ml.recsys_serve facade. Cohesive macro-free internals live in
+;;; recsys_serve_{util,codec,bundle_raw,plan,recommend}.aln.
+
+(module ml.recsys_serve_core
+  (import str :as strx)
+  (import sjson :as sjson)
+  (import ml.num :as num)
+  (import ml.recsys_dlrm_cfg :as rec)
+  (import ml.featprep :as fp)
+  (import ml.recsys_serve_util)
+  (import ml.recsys_serve_codec)
+  (import ml.recsys_serve_bundle_raw)
+  (import ml.recsys_serve_plan)
+  (import ml.recsys_serve_recommend)
+  (export PredictItem make-predictitem predictitem-p
+          predictitem-dense predictitem-sparse
+          PredictRequest make-predictrequest predictrequest-p
+          predictrequest-items predictrequest-request-id
+          RawCoalescedBatch make-rawcoalescedbatch rawcoalescedbatch-p
+          rawcoalescedbatch-batch-size rawcoalescedbatch-dense-f32
+          rawcoalescedbatch-raw-bags rawcoalescedbatch-split-lengths
+          coalesce-predict-requests-raw
+          ServeTelemetry make-servetelemetry servetelemetry-p
+          servetelemetry-total-requests servetelemetry-total-items
+          servetelemetry-total-batches servetelemetry-total-429
+          servetelemetry-total-errors servetelemetry-reload-count
+          servetelemetry-reload-failures servetelemetry-active-version
+          servetelemetry-lat-buf servetelemetry-lat-cap
+          servetelemetry-lat-head servetelemetry-lat-count
+          parse-predict-request parse-predict-request-opts
+          validate-predict-request-for-cfg
+          content-type-binary-p
+          encode-predict-binary decode-predict-binary scan-predict-binary scan-predict-binary-schema
+          encode-predict-response-binary decode-predict-response-binary
+          logits-to-probs format-predict-response format-error-response
+          parse-reload-request
+          dlrm-cfg-to-config-map parse-dlrm-config-map
+          decode-infer-bundle-raw
+          parse-bundle-manifest-meta decode-safetensors-raw-shard validate-dlrm-raw-shapes
+          dlrm-param-memory-bytes
+          compile-dlrm-plan-spec compile-dlrm-tbe-plan-spec compile-dlrm-quant-plan-spec
+          compile-dlrm-engine-plan-spec dlrm-resident-names model-resident-names
+          table-row-offsets
+          ServeSchema make-serveschema serveschema-p serveschema-model-type serveschema-num-dense
+          serveschema-table-names serveschema-table-sizes serveschema-emb-dim serveschema-num-tasks
+          serveschema-max-seq-len
+          MmoeServeCfg make-mmoeservecfg mmoeservecfg-p mmoeservecfg-num-dense mmoeservecfg-emb-dim
+          mmoeservecfg-table-names mmoeservecfg-table-sizes mmoeservecfg-pooling mmoeservecfg-num-experts
+          mmoeservecfg-expert-dims mmoeservecfg-num-tasks mmoeservecfg-tower-dims
+          DcnServeCfg make-dcnservecfg dcnservecfg-p dcnservecfg-num-dense dcnservecfg-emb-dim
+          dcnservecfg-table-names dcnservecfg-table-sizes dcnservecfg-pooling dcnservecfg-num-cross
+          dcnservecfg-deep-dims dcnservecfg-structure
+          HstuServeCfg make-hstuservecfg hstuservecfg-p hstuservecfg-num-dense hstuservecfg-item-vocab
+          hstuservecfg-d-model hstuservecfg-num-heads hstuservecfg-head-dim hstuservecfg-num-layers
+          hstuservecfg-max-seq-len hstuservecfg-eps hstuservecfg-head-dims
+          dlrm-serve-schema model-serve-schema
+          mmoe-cfg-to-config-map dcn-cfg-to-config-map hstu-cfg-to-config-map
+          parse-mmoe-config-map parse-dcn-config-map parse-hstu-config-map
+          parse-model-manifest-meta validate-model-raw-shapes
+          model-table-names model-table-sizes model-emb-dim
+          compile-mmoe-plan-spec compile-dcn-plan-spec compile-hstu-plan-spec
+          validate-predict-request-for-schema parse-predict-request-schema decode-predict-binary-schema
+          pack-hstu-batch hstu-dense-rows format-predict-response-tasks model-param-memory-bytes
+          RecommendCfg make-recommendcfg recommendcfg-p recommendcfg-ann-index recommendcfg-cand-slot
+          recommendcfg-k-max recommendcfg-spec recommendcfg-fp-sparse-slots
+          RecommendReq make-recommendreq recommendreq-p recommendreq-request-id recommendreq-query recommendreq-k
+          recommendreq-top-n recommendreq-filter-ids recommendreq-has-filter recommendreq-nprobe recommendreq-ef
+          recommendreq-features recommendreq-dense recommendreq-sparse
+          parse-recommend-config-map parse-recommend-request build-recommend-items merge-context-bags
+          format-recommend-response recommend-path-wire-safe-p hstu-tail-seqs
+          bucket-batch-size pad-dense-f32 pad-csr-offsets
+          TbePackedBatch make-tbepackedbatch tbepackedbatch-p tbepackedbatch-batch-size tbepackedbatch-bucket
+          tbepackedbatch-split-lengths tbepackedbatch-dense-bytes tbepackedbatch-idx-bytes
+          tbepackedbatch-idx-count tbepackedbatch-off-bytes tbepackedbatch-off-count
+          pack-tbe-request-batch pack-f32-vec-bytes pack-f64-list-f32-bytes pack-i64-list-bytes unpack-f32-prefix
+          split-predict-outputs serving-prefix
+          telemetry-init telemetry-record-batch telemetry-record-429
+          telemetry-record-error telemetry-record-reload-ok telemetry-record-reload-fail
+          telemetry-percentiles telemetry-avg-batch-size telemetry-qps
+          format-metrics-json format-metrics-prom)
+
+  ;; Single RecSys prediction item carrying dense float features and per-table sparse ID bags.
+  (struct PredictItem
+    (dense (list f64))
+    (sparse (list (list i64))))
+
+  ;; Validated inference request containing one or more items and an optional caller request ID.
+  (struct PredictRequest
+    (items (list PredictItem))
+    (request-id str))
+
+  ;; Tensor-free coalesced micro-batch storing per-table raw (values . offsets) lists.
+  (struct RawCoalescedBatch
+    (batch-size i64)
+    (dense-f32 f32-vec)
+    (raw-bags (list (pair (list i64) (list i64))))
+    (split-lengths (list i64)))
+
+  ;; Host-packed fused-engine micro-batch: batch size, padded bucket, per-request splits and the three PLAN_RUN
+  ;; request inputs as raw little-endian bytes (dense f32 [bucket, nd], TBE i64 indices and i64 offsets).
+  (struct TbePackedBatch
+    (batch-size i64)
+    (bucket i64)
+    (split-lengths (list i64))
+    (dense-bytes str)
+    (idx-bytes str)
+    (idx-count i64)
+    (off-bytes str)
+    (off-count i64))
+
+  ;; Rolling serving telemetry counters and bounded 512-sample latency ring buffer (microseconds).
+  (struct ServeTelemetry
+    (total-requests i64)
+    (total-items i64)
+    (total-batches i64)
+    (total-429 i64)
+    (total-errors i64)
+    (reload-count i64)
+    (reload-failures i64)
+    (active-version i64)
+    (lat-buf (pvec i64))
+    (lat-cap i64)
+    (lat-head i64)
+    (lat-count i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Request/Response Codec & Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses and validates a single PredictItem JSON object against model feature counts and optional table sizes.
+  (def- parse-predict-item ((obj any) (num-dense i64) (num-sparse i64)
+                            (table-sizes (? (list i64))) (allow-rid bool)) -> (pair sym any)
+    (if (not (mapp obj))
+      (cons 'err "predict item must be a JSON object")
+      (let* ((allowed (if allow-rid (list "dense" "sparse" "request_id") (list "dense" "sparse")))
+             (unk (find-unknown-key (map-keys obj) allowed)))
+        (if (not (null unk))
+          (cons 'err (cat "predict item contains unknown field: '" unk "'"))
+          (let ((dv (map-get-or obj "dense" nil))
+                (sv (map-get-or obj "sparse" (if (fx= num-sparse 0) (vec) nil))))
+            (cond
+              ((not (vecp dv))
+               (cons 'err "predict item missing 'dense' JSON array"))
+              ((not (fx= (len dv) num-dense))
+               (cons 'err (cat "predict item 'dense' length mismatch: expected "
+                               (str num-dense) ", got " (str (len dv)))))
+              ((not (vecp sv))
+               (cons 'err "predict item missing 'sparse' JSON array"))
+              ((not (fx= (len sv) num-sparse))
+               (cons 'err (cat "predict item 'sparse' table count mismatch: expected "
+                               (str num-sparse) ", got " (str (len sv)))))
+              (t
+               (let ((rd (parse-dense-loop dv 0 num-dense nil)))
+                 (if (eq (car rd) 'err)
+                   rd
+                   (let ((rs (parse-sparse-tables-loop sv 0 num-sparse table-sizes nil)))
+                     (if (eq (car rs) 'err)
+                       rs
+                       (cons 'ok (make-predictitem (cdr rd) (cdr rs))))))))))))))
+
+  ;; Parses and validates all PredictItem entries in a JSON array of items.
+  (def- parse-items-loop ((arr (vec any)) (i i64) (n i64) (num-dense i64) (num-sparse i64)
+                          (table-sizes (? (list i64))) (acc (list PredictItem))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((ri (parse-predict-item (at arr i) num-dense num-sparse table-sizes nil)))
+        (if (eq (car ri) 'err)
+          (cons 'err (cat "items[" (str i) "]: " (str (cdr ri))))
+          (parse-items-loop arr (fx+ i 1) n num-dense num-sparse table-sizes (cons (cdr ri) acc))))))
+
+  ;; Parses and validates a /v1/predict JSON body with configurable max batch size and optional sparse vocab bounds.
+  (def parse-predict-request-opts ((json-str str) (num-dense i64) (num-sparse i64)
+                                   (max-items i64) (table-sizes (? (list i64)))) -> (pair sym any)
+    (cond
+      ((or (fx<= num-dense 0) (fx< num-sparse 0) (fx<= max-items 0))
+       (cons 'err "invalid server feature or batch configuration"))
+      ((and (not (null table-sizes)) (not (valid-table-sizes-loop table-sizes num-sparse)))
+       (cons 'err "invalid server table-sizes configuration"))
+      ((fx> (len json-str) 4194304)
+       (cons 'err "request body exceeds maximum 4 MiB limit"))
+      (t
+       (let ((jr (sjson/decode json-str)))
+         (if (eq (car jr) 'err)
+           (cons 'err (cat "invalid JSON: " (str (cdr jr))))
+           (let ((root (cdr jr)))
+             (if (not (mapp root))
+               (cons 'err "predict request must be a JSON object")
+               (let* ((has-rid (has root "request_id"))
+                      (rid-val (if has-rid (get root "request_id") "")))
+                 (cond
+                   ((and has-rid (not (stringp rid-val)))
+                    (cons 'err "'request_id' must be a string"))
+                   ((and has-rid (fx> (len rid-val) 1024))
+                    (cons 'err "'request_id' exceeds maximum length 1024"))
+                   ((and has-rid (not (no-ctl-bytes-loop rid-val 0 (len rid-val))))
+                    (cons 'err "'request_id' contains invalid control characters"))
+                   ((has root "items")
+                    (let ((unk (find-unknown-key (map-keys root) (list "items" "request_id"))))
+                      (if (not (null unk))
+                        (cons 'err (cat "predict request contains unexpected field alongside 'items': '" unk "'"))
+                        (let ((items-v (get root "items")))
+                          (cond
+                            ((not (vecp items-v))
+                             (cons 'err "'items' must be a JSON array"))
+                            ((fx= (len items-v) 0)
+                             (cons 'err "'items' must be non-empty"))
+                            ((fx> (len items-v) max-items)
+                             (cons 'err (cat "'items' count " (str (len items-v))
+                                             " exceeds maximum " (str max-items))))
+                            (t
+                             (let ((rp (parse-items-loop items-v 0 (len items-v) num-dense num-sparse table-sizes nil)))
+                               (if (eq (car rp) 'err)
+                                 rp
+                                 (cons 'ok (make-predictrequest (cdr rp) rid-val))))))))))
+                   (t
+                    (let ((ri (parse-predict-item root num-dense num-sparse table-sizes t)))
+                      (if (eq (car ri) 'err)
+                        ri
+                        (cons 'ok (make-predictrequest (list (cdr ri)) rid-val))))))))))))))
+
+  ;; Parses and validates a /v1/predict JSON body with default max batch size 256.
+  (def parse-predict-request ((json-str str) (num-dense i64) (num-sparse i64)) -> (pair sym any)
+    (parse-predict-request-opts json-str num-dense num-sparse 256 nil))
+
+  ;; Verifies every dense f64 feature in xs is finite and within finite IEEE-754 f32 range.
+  (def- validate-dense-list-loop ((xs (list f64)) (idx i64)) -> (pair sym any)
+    (if (null xs)
+      (cons 'ok t)
+      (let ((v (car xs)))
+        (if (and (num/f64-finite-p v) (num/f64-finite-p (num/f32-round v)))
+          (validate-dense-list-loop (cdr xs) (fx+ idx 1))
+          (cons 'err (cat "dense[" (str idx) "]: float value overflows finite f32 range"))))))
+
+  ;; Verifies every sparse ID in a single bag is non-negative and within table vocab bounds.
+  (def- validate-sparse-ids-loop ((ids (list i64)) (vocab i64) (tidx i64) (idx i64)) -> (pair sym any)
+    (if (null ids)
+      (cons 'ok t)
+      (let ((el (car ids)))
+        (cond
+          ((fx< el 0)
+           (cons 'err (cat "sparse[" (str tidx) "][" (str idx) "]: sparse ID must be non-negative")))
+          ((and (fx> vocab 0) (fx>= el vocab))
+           (cons 'err (cat "sparse[" (str tidx) "][" (str idx) "]: sparse ID " (str el)
+                           " out of table range [0, " (str vocab) ")")))
+          (t (validate-sparse-ids-loop (cdr ids) vocab tidx (fx+ idx 1)))))))
+
+  ;; Verifies all sparse bags of one item against table-sizes bounds.
+  (def- validate-sparse-bags-loop ((bags (list (list i64))) (tsizes (? (list i64)))
+                                   (tidx i64)) -> (pair sym any)
+    (if (null bags)
+      (cons 'ok t)
+      (let ((bag (car bags))
+            (vocab (if (pairp tsizes) (car tsizes) 0))
+            (next-ts (if (pairp tsizes) (cdr tsizes) nil)))
+        (if (fx> (len bag) 4096)
+          (cons 'err (cat "sparse[" (str tidx) "]: bag length exceeds maximum 4096"))
+          (let ((rb (validate-sparse-ids-loop bag vocab tidx 0)))
+            (if (eq (car rb) 'err)
+              rb
+              (validate-sparse-bags-loop (cdr bags) next-ts (fx+ tidx 1))))))))
+
+  ;; Re-validates every PredictItem against target dense count, sparse table count, and vocab bounds.
+  (def- validate-predict-items-loop ((items (list PredictItem)) (num-dense i64) (num-sparse i64)
+                                     (table-sizes (? (list i64))) (idx i64)) -> (pair sym any)
+    (if (null items)
+      (cons 'ok t)
+      (let* ((it (car items))
+             (dn (predictitem-dense it))
+             (sp (predictitem-sparse it)))
+        (cond
+          ((not (fx= (len dn) num-dense))
+           (cons 'err (cat "items[" (str idx) "]: predict item 'dense' length mismatch: expected "
+                           (str num-dense) ", got " (str (len dn)))))
+          ((not (fx= (len sp) num-sparse))
+           (cons 'err (cat "items[" (str idx) "]: predict item 'sparse' table count mismatch: expected "
+                           (str num-sparse) ", got " (str (len sp)))))
+          (t
+           (let ((rd (validate-dense-list-loop dn 0)))
+             (if (eq (car rd) 'err)
+               (cons 'err (cat "items[" (str idx) "]: " (str (cdr rd))))
+               (let ((rs (validate-sparse-bags-loop sp table-sizes 0)))
+                 (if (eq (car rs) 'err)
+                   (cons 'err (cat "items[" (str idx) "]: " (str (cdr rs))))
+                   (validate-predict-items-loop (cdr items) num-dense num-sparse table-sizes (fx+ idx 1)))))))))))
+
+  ;; Re-validates a parsed PredictRequest against a target model config (e.g., after an atomic hot reload).
+  (def validate-predict-request-for-cfg ((req PredictRequest) (num-dense i64) (num-sparse i64)
+                                         (max-items i64) (table-sizes (? (list i64)))) -> (pair sym any)
+    (let* ((items (predictrequest-items req))
+           (n (len items)))
+      (cond
+        ((or (fx<= num-dense 0) (fx< num-sparse 0) (fx<= max-items 0))
+         (cons 'err "invalid server feature or batch configuration"))
+        ((and (not (null table-sizes)) (not (valid-table-sizes-loop table-sizes num-sparse)))
+         (cons 'err "invalid server table-sizes configuration"))
+        ((fx<= n 0)
+         (cons 'err "'items' must be non-empty"))
+        ((fx> n max-items)
+         (cons 'err (cat "'items' count " (str n) " exceeds maximum " (str max-items))))
+        (t
+         (let ((rv (validate-predict-items-loop items num-dense num-sparse table-sizes 0)))
+           (if (eq (car rv) 'err) rv (cons 'ok req)))))))
+
+  ;; Converts a list of raw logits into sigmoid probabilities.
+  (def logits-to-probs ((logits (list f64))) -> (list f64)
+    (logits-to-probs-loop logits nil))
+
+  ;; Formats a /v1/predict JSON response payload with logits, probabilities, bundle version, batch size, and latency.
+  (def format-predict-response ((logits (list f64)) (probs (list f64))
+                                (bundle-version i64) (batch-size i64)
+                                (latency-us i64)) -> str
+    (cat "{\"logits\":" (fmt-f64-array logits)
+         ",\"probs\":" (fmt-f64-array probs)
+         ",\"bundle_version\":" (str bundle-version)
+         ",\"batch_size\":" (str batch-size)
+         ",\"latency_us\":" (str latency-us) "}"))
+
+  ;; Formats a clean JSON error response payload.
+  (def format-error-response ((msg str)) -> str
+    (cat "{\"error\":\"" (sjson/json-escape msg) "\"}"))
+
+  ;; Parses and validates a /v1/reload JSON payload returning (ok . bundle-dir) or (err . msg).
+  (def parse-reload-request ((json-str str)) -> (pair sym any)
+    (if (fx> (len json-str) 65536)
+      (cons 'err "reload request body exceeds maximum 64 KiB limit")
+      (let ((jr (sjson/decode json-str)))
+        (if (eq (car jr) 'err)
+          (cons 'err (cat "invalid JSON: " (str (cdr jr))))
+          (let ((root (cdr jr)))
+            (if (not (mapp root))
+              (cons 'err "reload request must be a JSON object")
+              (let ((unk (find-unknown-key (map-keys root) (list "bundle_dir" "bundle")))
+                    (has-bd (has root "bundle_dir"))
+                    (has-b (has root "bundle")))
+                (cond
+                  ((not (null unk))
+                   (cons 'err (cat "reload request contains unknown field: '" unk "'")))
+                  ((and has-bd has-b)
+                   (cons 'err "reload request must specify only one of 'bundle_dir' or 'bundle'"))
+                  (t
+                   (let ((raw-dir (if has-bd (get root "bundle_dir") (map-get-or root "bundle" nil))))
+                     (cond
+                       ((not (stringp raw-dir))
+                        (cons 'err "reload request requires string field 'bundle_dir'"))
+                       ((fx= (len raw-dir) 0)
+                        (cons 'err "'bundle_dir' must be non-empty"))
+                       ((fx> (len raw-dir) 4096)
+                        (cons 'err "'bundle_dir' exceeds maximum path length"))
+                       ((not (no-ctl-bytes-loop raw-dir 0 (len raw-dir)))
+                        (cons 'err "'bundle_dir' contains invalid control characters"))
+                       ((has-dotdot-seg-loop (strx/split-char raw-dir 47))
+                        (cons 'err "'bundle_dir' must not contain '..' path segments"))
+                       (t (cons 'ok raw-dir)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; DLRM Bundle Config & Weight Schema Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Serializes a DlrmCfg into a JSON-encodable manifest config map for save-infer-bundle.
+  (def dlrm-cfg-to-config-map ((cfg rec/DlrmCfg)) -> (map str any)
+    (put (put (put (put (put (put (put (make-map)
+                                       "num_dense_features" (rec/dlrmcfg-num-dense-features cfg))
+                                  "embedding_dim" (rec/dlrmcfg-embedding-dim cfg))
+                             "table_names" (list-to-vec (rec/dlrmcfg-table-names cfg)))
+                        "table_sizes" (list-to-vec (rec/dlrmcfg-table-sizes cfg)))
+                   "dense_arch_layers" (list-to-vec (rec/dlrmcfg-dense-arch-layers cfg)))
+              "over_arch_layers" (list-to-vec (rec/dlrmcfg-over-arch-layers cfg)))
+         "pooling_mode" (symbol-to-string (rec/dlrmcfg-pooling-mode cfg))))
+
+  ;; Parses and validates a manifest.json "config" map into (ok . DlrmCfg) or (err . msg).
+  (def parse-dlrm-config-map ((m any)) -> (pair sym any)
+    (parse-dlrm-config-map-impl m))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dynamic Micro-Batch Coalescer, Bucketing, Padding & Output Splitter
+  ;; ---------------------------------------------------------------------------
+
+  ;; Flattens requests into a single item list and per-request split lengths (reversed accumulators).
+  (def- collect-items-and-splits ((reqs (list PredictRequest)) (items-acc (list PredictItem))
+                                  (splits-acc (list i64))) -> (pair (list PredictItem) (list i64))
+    (if (null reqs)
+      (cons (reverse items-acc) (reverse splits-acc))
+      (let* ((its (predictrequest-items (car reqs)))
+             (n (len its)))
+        (collect-items-and-splits (cdr reqs) (rev-prepend-items its items-acc) (cons n splits-acc)))))
+
+  ;; Prepends elements of xs onto acc in reversed order.
+  (def- rev-prepend-items ((xs (list PredictItem)) (acc (list PredictItem))) -> (list PredictItem)
+    (if (null xs) acc (rev-prepend-items (cdr xs) (cons (car xs) acc))))
+
+  ;; Writes one item's dense features into affine !f32-vec starting at base offset.
+  (def- write-dense-row ((vals (list f64)) (out !f32-vec) (idx i64)) -> !f32-vec
+    (if (null vals)
+      out
+      (let (((out1 !f32-vec) (put out idx (car vals))))
+        (write-dense-row (cdr vals) out1 (fx+ idx 1)))))
+
+  ;; Packs all items' dense feature rows into an affine !f32-vec of length B * num-dense.
+  (def- pack-dense-items ((items (list PredictItem)) (out !f32-vec) (row i64) (num-dense i64)) -> !f32-vec
+    (if (null items)
+      out
+      (let (((out1 !f32-vec) (write-dense-row (predictitem-dense (car items)) out (fx* row num-dense))))
+        (pack-dense-items (cdr items) out1 (fx+ row 1) num-dense))))
+
+  ;; Prepends elements of xs onto reversed i64 accumulator acc.
+  (def- rev-prepend-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (rev-prepend-i64 (cdr xs) (cons (car xs) acc))))
+
+  ;; Converts non-negative bag lengths to monotonic CSR offsets starting at 0.
+  (def- lens-to-offs-loop ((lens (list i64)) (cur i64) (acc (list i64))) -> (list i64)
+    (if (null lens)
+      (reverse acc)
+      (let ((nxt (fx+ cur (car lens))))
+        (lens-to-offs-loop (cdr lens) nxt (cons nxt acc)))))
+
+  ;; Collects raw (values . offsets) for sparse table index tidx across all items without Tensor wrappers.
+  (def- collect-table-raw-csr ((items (list PredictItem)) (tidx i64)
+                               (lens-acc (list i64)) (vals-acc (list i64))) -> (pair (list i64) (list i64))
+    (if (null items)
+      (cons (reverse vals-acc) (lens-to-offs-loop (reverse lens-acc) 0 '(0)))
+      (let* ((bag (nth-list (predictitem-sparse (car items)) tidx))
+             (blen (len bag)))
+        (collect-table-raw-csr (cdr items) tidx (cons blen lens-acc) (rev-prepend-i64 bag vals-acc)))))
+
+  ;; Builds per-table raw (values . offsets) bags for tables tidx .. num-sparse - 1.
+  (def- build-all-raw-bags ((items (list PredictItem)) (tidx i64) (num-sparse i64)
+                            (acc (list (pair (list i64) (list i64))))) -> (list (pair (list i64) (list i64)))
+    (if (fx>= tidx num-sparse)
+      (reverse acc)
+      (build-all-raw-bags items (fx+ tidx 1) num-sparse
+                          (cons (collect-table-raw-csr items tidx nil nil) acc))))
+
+  ;; Validates that every item has exact dense and sparse feature counts before coalescing.
+  (def- validate-coalesce-items ((items (list PredictItem)) (num-dense i64) (num-sparse i64)) -> bool
+    (if (null items)
+      t
+      (let ((it (car items)))
+        (cond
+          ((not (fx= (len (predictitem-dense it)) num-dense))
+           (error "coalesce-predict-requests: item dense feature count mismatch"))
+          ((not (fx= (len (predictitem-sparse it)) num-sparse))
+           (error "coalesce-predict-requests: item sparse table count mismatch"))
+          (t (validate-coalesce-items (cdr items) num-dense num-sparse))))))
+
+  ;; Coalesces K PredictRequests into a tensor-free RawCoalescedBatch with per-table (values . offsets) bags.
+  (def coalesce-predict-requests-raw ((reqs (list PredictRequest)) (num-dense i64)
+                                      (num-sparse i64)) -> RawCoalescedBatch
+    (cond
+      ((or (fx<= num-dense 0) (fx<= num-sparse 0))
+       (error "coalesce-predict-requests: num-dense and num-sparse must be positive"))
+      (t
+       (let* ((pair (collect-items-and-splits reqs nil nil))
+              (all-items (car pair))
+              (splits (cdr pair))
+              (b (len all-items)))
+         (if (fx<= b 0)
+           (error "coalesce-predict-requests: cannot coalesce empty request list")
+           (let* ((_ok (validate-coalesce-items all-items num-dense num-sparse))
+                  ((dense0 !f32-vec) (f32-vec-make (fx* b num-dense) 0.0))
+                  ((dense1 !f32-vec) (pack-dense-items all-items dense0 0 num-dense))
+                  (bags (build-all-raw-bags all-items 0 num-sparse nil)))
+             (make-rawcoalescedbatch b dense1 bags splits)))))))
+
+  ;; Finds the smallest power-of-2 bucket >= b starting from cur without overflowing 61-bit fixnums.
+  (def- next-pow2-loop ((b i64) (cur i64)) -> i64
+    (cond
+      ((fx>= cur b) cur)
+      ((fx>= cur 576460752303423488) b)
+      (t (next-pow2-loop b (fx* cur 2)))))
+
+  ;; Returns the power-of-2 batch-size bucket in [1, 2, 4, 8, 16, 32, ...] for PLAN_RUN cache reuse.
+  (def bucket-batch-size ((b i64) (max-batch i64)) -> i64
+    (let* ((b0 (if (fx<= b 1) 1 b))
+           (p2 (next-pow2-loop b0 1)))
+      (if (and (fx> max-batch 0) (fx> p2 max-batch) (fx<= b0 max-batch))
+        max-batch
+        p2)))
+
+  ;; Copies [i, n) from src f32-vec into affine !f32-vec dst.
+  (def- copy-f32-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> !f32-vec
+    (if (fx>= i n)
+      dst
+      (let (((dst1 !f32-vec) (put dst i (f32-vec-ref src i))))
+        (copy-f32-loop src dst1 (fx+ i 1) n))))
+
+  ;; Zero-pads dense f32-vec from [b, num-dense] to [bucket-b, num-dense] (zero-copy when b == bucket-b).
+  (def pad-dense-f32 ((fv f32-vec) (b i64) (bucket-b i64) (num-dense i64)) -> f32-vec
+    (cond
+      ((or (fx< b 0) (fx<= num-dense 0))
+       (error "pad-dense-f32: invalid batch or feature dimensions"))
+      ((fx> b (fx/ 1152921504606846975 num-dense))
+       (error "pad-dense-f32: dense element count overflow"))
+      ((fx< (f32-vec-len fv) (fx* b num-dense))
+       (error "pad-dense-f32: input f32-vec shorter than b * num-dense"))
+      ((fx<= bucket-b b) fv)
+      ((fx> bucket-b (fx/ 1152921504606846975 num-dense))
+       (error "pad-dense-f32: padded element count overflow"))
+      (t
+       (let* (((out0 !f32-vec) (f32-vec-make (fx* bucket-b num-dense) 0.0))
+              ((out1 !f32-vec) (copy-f32-loop fv out0 0 (fx* b num-dense))))
+         out1))))
+
+  ;; Repeats value v count times onto reversed accumulator acc.
+  (def- repeat-i64 ((v i64) (count i64) (acc (list i64))) -> (list i64)
+    (if (fx<= count 0) acc (repeat-i64 v (fx- count 1) (cons v acc))))
+
+  ;; Pads CSR offsets from length b+1 to bucket-b+1 by repeating the final offset (empty trailing bags).
+  (def pad-csr-offsets ((offs (list i64)) (b i64) (bucket-b i64)) -> (list i64)
+    (cond
+      ((or (fx< b 0) (null offs) (not (fx= (len offs) (fx+ b 1))))
+       (error "pad-csr-offsets: offsets must have length b + 1"))
+      ((fx<= bucket-b b) offs)
+      (t
+       (let* ((last-off (last-i64 offs))
+              (pad-cnt (fx- bucket-b b))
+              (rev-offs (reverse offs)))
+         (reverse (repeat-i64 last-off pad-cnt rev-offs))))))
+
+  ;; Slices flat [B] (or padded [B_bucket]) logits back into K per-request output lists of lengths n_1..n_K.
+  (def split-predict-outputs ((flat-logits (list f64)) (split-lengths (list i64))) -> (list (list f64))
+    (split-outputs-loop flat-logits split-lengths nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Rolling Telemetry & Latency Histogram (512-sample Ring Buffer)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes an empty ServeTelemetry state with active bundle version and 512-slot latency ring buffer.
+  (def telemetry-init ((active-version i64)) -> ServeTelemetry
+    (make-servetelemetry 0 0 0 0 0 0 0 active-version (pvec-empty) 512 0 0))
+
+  ;; Inserts a list of latency samples into the ring buffer without per-sample tuple allocations.
+  (def- ring-push-all ((buf (pvec i64)) (cap i64) (head i64) (cnt i64)
+                       (xs (list i64))) -> (tuple (pvec i64) i64 i64)
+    (if (null xs)
+      (vec buf head cnt)
+      (let* ((raw (car xs))
+             (s (if (fx< raw 0) 0 raw))
+             (nh (fxmod (fx+ head 1) cap)))
+        (if (fx< cnt cap)
+          (ring-push-all (pvec-push buf s) cap nh (fx+ cnt 1) (cdr xs))
+          (ring-push-all (pvec-set buf head s) cap nh cnt (cdr xs))))))
+
+  ;; Emit a telemetry copy in constructor order, substituting only the named field overrides.
+  (defmacro telemetry-copy (source &rest overrides)
+    (let* ((lookup (lambda (self field fallback xs)
+                     (cond
+                       ((null xs) fallback)
+                       ((eq (car (car xs)) field) (car (cdr (car xs))))
+                       (t (self self field fallback (cdr xs))))))
+           (emit (lambda (self fields acc)
+                   (if (null fields)
+                     `(make-servetelemetry ,@acc)
+                     (let ((field (car fields)))
+                       (self self (cdr fields)
+                         (cons (lookup lookup (car field) (car (cdr field)) overrides) acc)))))))
+      (emit emit
+        `((lat-count (servetelemetry-lat-count ,source))
+          (lat-head (servetelemetry-lat-head ,source))
+          (lat-cap (servetelemetry-lat-cap ,source))
+          (lat-buf (servetelemetry-lat-buf ,source))
+          (active-version (servetelemetry-active-version ,source))
+          (reload-failures (servetelemetry-reload-failures ,source))
+          (reload-count (servetelemetry-reload-count ,source))
+          (total-errors (servetelemetry-total-errors ,source))
+          (total-429 (servetelemetry-total-429 ,source))
+          (total-batches (servetelemetry-total-batches ,source))
+          (total-items (servetelemetry-total-items ,source))
+          (total-requests (servetelemetry-total-requests ,source))) nil)))
+
+  ;; Records a completed micro-batch covering num-reqs requests, num-items items, and per-request latencies (us).
+  (def telemetry-record-batch ((telem ServeTelemetry) (num-reqs i64) (num-items i64)
+                               (latencies-us (list i64))) -> ServeTelemetry
+    (let ((rst (ring-push-all (servetelemetry-lat-buf telem)
+                              (servetelemetry-lat-cap telem)
+                              (servetelemetry-lat-head telem)
+                              (servetelemetry-lat-count telem)
+                              latencies-us)))
+      (telemetry-copy telem
+        (total-requests (fx+ (servetelemetry-total-requests telem) num-reqs))
+        (total-items (fx+ (servetelemetry-total-items telem) num-items))
+        (total-batches (fx+ (servetelemetry-total-batches telem) 1))
+        (lat-buf (at rst 0)) (lat-head (at rst 1)) (lat-count (at rst 2)))))
+
+  ;; Increments the HTTP 429 overload counter.
+  (def telemetry-record-429 ((telem ServeTelemetry)) -> ServeTelemetry
+    (telemetry-copy telem (total-429 (fx+ (servetelemetry-total-429 telem) 1))))
+
+  ;; Increments the request error counter.
+  (def telemetry-record-error ((telem ServeTelemetry)) -> ServeTelemetry
+    (telemetry-copy telem (total-errors (fx+ (servetelemetry-total-errors telem) 1))))
+
+  ;; Records a successful atomic bundle reload and updates active-version.
+  (def telemetry-record-reload-ok ((telem ServeTelemetry) (new-version i64)) -> ServeTelemetry
+    (telemetry-copy telem
+      (reload-count (fx+ (servetelemetry-reload-count telem) 1)) (active-version new-version)))
+
+  ;; Records a rejected/failed bundle reload while keeping active-version unchanged.
+  (def telemetry-record-reload-fail ((telem ServeTelemetry)) -> ServeTelemetry
+    (telemetry-copy telem (reload-failures (fx+ (servetelemetry-reload-failures telem) 1))))
+
+  ;; Converts pvec[0..cnt) into a list of i64.
+  (def- pvec-to-list-loop ((pv (pvec i64)) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0)
+      acc
+      (pvec-to-list-loop pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+  ;; Merges two ascending i64 lists into one sorted list.
+  (def- merge-i64-asc ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (rev-prepend-i64 acc b))
+      ((null b) (rev-prepend-i64 acc a))
+      ((fx<= (car a) (car b)) (merge-i64-asc (cdr a) b (cons (car a) acc)))
+      (t (merge-i64-asc a (cdr b) (cons (car b) acc)))))
+
+  ;; Splits xs into alternating halves for O(N log N) merge sort.
+  (def- split-i64-halves ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
+    (if (null xs)
+      (cons a b)
+      (split-i64-halves (cdr xs) b (cons (car xs) a))))
+
+  ;; Sorts a list of i64 values in ascending order.
+  (def- sort-i64-list ((xs (list i64))) -> (list i64)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((halves (split-i64-halves xs nil nil)))
+        (merge-i64-asc (sort-i64-list (car halves)) (sort-i64-list (cdr halves)) nil))))
+
+  ;; Returns the element at 0-based index idx in a sorted i64 list.
+  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
+    (if (fx<= idx 0) (car xs) (nth-i64 (cdr xs) (fx- idx 1))))
+
+  ;; Computes nearest-rank percentile index for pct in [1, 100] over n >= 1 sorted elements.
+  (def- percentile-idx ((n i64) (pct i64)) -> i64
+    (let ((raw (fx- (fx/ (fx+ (fx* n pct) 99) 100) 1)))
+      (cond
+        ((fx< raw 0) 0)
+        ((fx>= raw n) (fx- n 1))
+        (t raw))))
+
+  ;; Computes exact nearest-rank #(p50 p95 p99) latencies in microseconds from the rolling ring buffer.
+  (def telemetry-percentiles ((telem ServeTelemetry)) -> (tuple i64 i64 i64)
+    (let ((cnt (servetelemetry-lat-count telem)))
+      (if (fx<= cnt 0)
+        (vec 0 0 0)
+        (let* ((xs (pvec-to-list-loop (servetelemetry-lat-buf telem) (fx- cnt 1) nil))
+               (sorted (sort-i64-list xs))
+               (p50 (nth-i64 sorted (percentile-idx cnt 50)))
+               (p95 (nth-i64 sorted (percentile-idx cnt 95)))
+               (p99 (nth-i64 sorted (percentile-idx cnt 99))))
+          (vec p50 p95 p99)))))
+
+  ;; Computes average items per executed micro-batch (0.0 when no batches executed yet).
+  (def telemetry-avg-batch-size ((telem ServeTelemetry)) -> f64
+    (let ((nb (servetelemetry-total-batches telem)))
+      (if (fx<= nb 0)
+        0.0
+        (f64/ (f64 (servetelemetry-total-items telem)) (f64 nb)))))
+
+  ;; Computes observed request throughput in queries per second given server uptime in milliseconds.
+  (def telemetry-qps ((telem ServeTelemetry) (uptime-ms i64)) -> f64
+    (if (fx<= uptime-ms 0)
+      0.0
+      (f64/ (f64* (f64 (servetelemetry-total-requests telem)) 1000.0) (f64 uptime-ms))))
+
+  ;; Formats ServeTelemetry as a compact JSON metrics object for GET /metrics.
+  (def format-metrics-json ((telem ServeTelemetry) (uptime-ms i64)) -> str
+    (let* ((pcts (telemetry-percentiles telem))
+           (avg-b (telemetry-avg-batch-size telem))
+           (qps (telemetry-qps telem uptime-ms)))
+      (cat "{\"total_requests\":" (str (servetelemetry-total-requests telem))
+           ",\"total_items\":" (str (servetelemetry-total-items telem))
+           ",\"total_batches\":" (str (servetelemetry-total-batches telem))
+           ",\"total_429\":" (str (servetelemetry-total-429 telem))
+           ",\"total_errors\":" (str (servetelemetry-total-errors telem))
+           ",\"reload_count\":" (str (servetelemetry-reload-count telem))
+           ",\"reload_failures\":" (str (servetelemetry-reload-failures telem))
+           ",\"active_version\":" (str (servetelemetry-active-version telem))
+           ",\"avg_batch_size\":" (fmt-f64-safe avg-b)
+           ",\"qps\":" (fmt-f64-safe qps)
+           ",\"p50_us\":" (str (at pcts 0))
+           ",\"p95_us\":" (str (at pcts 1))
+           ",\"p99_us\":" (str (at pcts 2))
+           ",\"uptime_ms\":" (str (if (fx< uptime-ms 0) 0 uptime-ms)) "}")))
+
+  ;; Formats ServeTelemetry in Prometheus 0.0.4 text exposition format for GET /metrics?format=prom.
+  (def format-metrics-prom ((telem ServeTelemetry) (uptime-ms i64)) -> str
+    (let* ((pcts (telemetry-percentiles telem))
+           (avg-b (telemetry-avg-batch-size telem))
+           (qps (telemetry-qps telem uptime-ms)))
+      (bytes-concat
+        (list
+          "# HELP recsys_serve_requests_total Total successful prediction requests served.\n"
+          "# TYPE recsys_serve_requests_total counter\n"
+          "recsys_serve_requests_total " (str (servetelemetry-total-requests telem)) "\n"
+          "# HELP recsys_serve_items_total Total prediction items scored.\n"
+          "# TYPE recsys_serve_items_total counter\n"
+          "recsys_serve_items_total " (str (servetelemetry-total-items telem)) "\n"
+          "# HELP recsys_serve_batches_total Total dynamic micro-batches executed.\n"
+          "# TYPE recsys_serve_batches_total counter\n"
+          "recsys_serve_batches_total " (str (servetelemetry-total-batches telem)) "\n"
+          "# HELP recsys_serve_overloaded_total Total requests rejected with HTTP 429.\n"
+          "# TYPE recsys_serve_overloaded_total counter\n"
+          "recsys_serve_overloaded_total " (str (servetelemetry-total-429 telem)) "\n"
+          "# HELP recsys_serve_errors_total Total invalid or failed prediction requests.\n"
+          "# TYPE recsys_serve_errors_total counter\n"
+          "recsys_serve_errors_total " (str (servetelemetry-total-errors telem)) "\n"
+          "# HELP recsys_serve_reloads_total Total successful atomic bundle reloads.\n"
+          "# TYPE recsys_serve_reloads_total counter\n"
+          "recsys_serve_reloads_total " (str (servetelemetry-reload-count telem)) "\n"
+          "# HELP recsys_serve_reload_failures_total Total rejected or failed bundle reloads.\n"
+          "# TYPE recsys_serve_reload_failures_total counter\n"
+          "recsys_serve_reload_failures_total " (str (servetelemetry-reload-failures telem)) "\n"
+          "# HELP recsys_serve_active_version Currently active inference bundle version.\n"
+          "# TYPE recsys_serve_active_version gauge\n"
+          "recsys_serve_active_version " (str (servetelemetry-active-version telem)) "\n"
+          "# HELP recsys_serve_avg_batch_size Average items per executed micro-batch.\n"
+          "# TYPE recsys_serve_avg_batch_size gauge\n"
+          "recsys_serve_avg_batch_size " (fmt-f64-safe avg-b) "\n"
+          "# HELP recsys_serve_qps Observed request throughput in queries per second.\n"
+          "# TYPE recsys_serve_qps gauge\n"
+          "recsys_serve_qps " (fmt-f64-safe qps) "\n"
+          "# HELP recsys_serve_latency_us Rolling request latency quantiles in microseconds.\n"
+          "# TYPE recsys_serve_latency_us summary\n"
+          "recsys_serve_latency_us{quantile=\"0.5\"} " (str (at pcts 0)) "\n"
+          "recsys_serve_latency_us{quantile=\"0.95\"} " (str (at pcts 1)) "\n"
+          "recsys_serve_latency_us{quantile=\"0.99\"} " (str (at pcts 2)) "\n"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure Standalone Inference Bundle Decoder (SHA-256 + .safetensors)
+  ;; ---------------------------------------------------------------------------
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure DLRM PLAN_CREATE_INLINE Op-Sequence Compiler
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compiles DLRM dense + interaction + over-arch into a daemon PLAN_CREATE_INLINE spec: (n-inputs out-reg op-lines).
+  (def compile-dlrm-plan-spec ((cfg rec/DlrmCfg) (dense-ks (list str)) (bucket-b i64)) -> (list any)
+    (compile-dlrm-plan-spec-impl cfg dense-ks bucket-b))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Binary Wire Format Codec (Content-Type: application/x-alien-recsys)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff an HTTP Content-Type or Accept header specifies application/x-alien-recsys.
+  (def content-type-binary-p ((hdr str)) -> bool
+    (if (not (stringp hdr))
+      nil
+      (let* ((low (string-downcase (strx/trim hdr)))
+             (semi (strx/index-of low ";"))
+             (media (if (fx< semi 0) low (strx/trim (sub low 0 semi)))))
+        (equal media "application/x-alien-recsys"))))
+
+  ;; Appends every item's dense row as little-endian binary32 bytes, rounding to nearest-even.
+  (def- sb-push-items-dense ((sb !strbuf) (items (list PredictItem))) -> !strbuf
+    (if (null items)
+      sb
+      (let (((s1 !strbuf) (sb-push-f64-rne-list sb (predictitem-dense (car items)))))
+        (sb-push-items-dense s1 (cdr items)))))
+
+  ;; Appends the running CSR offsets (after the leading 0) of feature tidx across items.
+  (def- sb-push-feature-offs ((sb !strbuf) (items (list PredictItem)) (tidx i64) (cur i64)) -> !strbuf
+    (if (null items)
+      sb
+      (let* ((nxt (fx+ cur (len (nth-list (predictitem-sparse (car items)) tidx))))
+             ((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 nxt))))
+        (sb-push-feature-offs s1 (cdr items) tidx nxt))))
+
+  ;; Appends the concatenated bag IDs of feature tidx across items.
+  (def- sb-push-feature-vals ((sb !strbuf) (items (list PredictItem)) (tidx i64)) -> !strbuf
+    (if (null items)
+      sb
+      (let (((s1 !strbuf) (sb-push-i64-list sb (nth-list (predictitem-sparse (car items)) tidx))))
+        (sb-push-feature-vals s1 (cdr items) tidx))))
+
+  ;; Appends CSR blocks (offsets[B+1] then values[nnz]) for features f .. num-sparse - 1.
+  (def- sb-push-bin-sparse ((sb !strbuf) (items (list PredictItem)) (f i64) (num-sparse i64)) -> !strbuf
+    (if (fx>= f num-sparse)
+      sb
+      (let* (((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 0)))
+             ((s2 !strbuf) (sb-push-feature-offs s1 items f 0))
+             ((s3 !strbuf) (sb-push-feature-vals s2 items f)))
+        (sb-push-bin-sparse s3 items (fx+ f 1) num-sparse))))
+
+  ;; Encodes a PredictRequest into the little-endian application/x-alien-recsys binary wire format.
+  ;; Header (20B): "AREC" | version=1 (u32) | B (u32) | num_dense (u32) | num_sparse (u32).
+  (def encode-predict-binary ((req PredictRequest) (num-dense i64) (num-sparse i64)) -> str
+    (let* ((items (predictrequest-items req))
+           (b (len items))
+           ((s0 !strbuf) (strbuf-new (fx+ 20 (fx+ (fx* (fx* b num-dense) 4) (fx* (fx* num-sparse (fx+ (fx* b 3) 1)) 8)))))
+           ((s1 !strbuf) (strbuf-push-str! s0 "AREC"))
+           ((s2 !strbuf) (strbuf-push-str! s1 (bytes-u32 1)))
+           ((s3 !strbuf) (strbuf-push-str! s2 (bytes-u32 b)))
+           ((s4 !strbuf) (strbuf-push-str! s3 (bytes-u32 num-dense)))
+           ((s5 !strbuf) (strbuf-push-str! s4 (bytes-u32 num-sparse)))
+           ((s6 !strbuf) (sb-push-items-dense s5 items))
+           ((s7 !strbuf) (sb-push-bin-sparse s6 items 0 num-sparse)))
+      (strbuf-to-str s7)))
+
+  ;; Assembles B PredictItem structs from decoded dense row vector and per-feature bag vectors.
+  (def- assemble-bin-items ((dense-v (vec any)) (feat-vecs (list (vec any))) (i i64) (b i64)
+                            (acc (list PredictItem))) -> (list PredictItem)
+    (if (fx>= i b)
+      (reverse acc)
+      (assemble-bin-items dense-v feat-vecs (fx+ i 1) b
+                          (cons (make-predictitem (at dense-v i) (collect-item-sparse feat-vecs i nil)) acc))))
+
+  ;; Decodes and strictly validates an application/x-alien-recsys binary prediction request.
+  (def decode-predict-binary ((raw str) (num-dense i64) (num-sparse i64)
+                              (max-items i64) (table-sizes (? (list i64)))) -> (pair sym any)
+    (let ((total-len (len raw)))
+      (cond
+        ((or (fx<= num-dense 0) (fx< num-sparse 0) (fx<= max-items 0))
+         (cons 'err "binary predict: invalid server feature or batch configuration"))
+        ((fx< total-len 20)
+         (cons 'err "binary predict: payload shorter than 20-byte header"))
+        ((and (not (null table-sizes)) (not (fx= (len table-sizes) num-sparse)))
+         (cons 'err "binary predict: table_sizes length mismatch with num_sparse"))
+        ((fx> total-len 8388608)
+         (cons 'err "binary predict: payload exceeds maximum 8 MiB limit"))
+        ((not (equal (sub raw 0 4) "AREC"))
+         (cons 'err "binary predict: invalid magic (expected AREC)"))
+        (t
+         (let ((ver (bytes-u32-at raw 4))
+               (b (bytes-u32-at raw 8))
+               (nd (bytes-u32-at raw 12))
+               (ns (bytes-u32-at raw 16)))
+           (cond
+             ((not (fx= ver 1))
+              (cons 'err (cat "binary predict: unsupported wire version " (str ver))))
+             ((or (fx<= b 0) (fx> b max-items))
+              (cons 'err (cat "binary predict: batch size " (str b) " out of range [1, " (str max-items) "]")))
+             ((not (fx= nd num-dense))
+              (cons 'err (cat "binary predict: num_dense mismatch: expected " (str num-dense) ", got " (str nd))))
+             ((not (fx= ns num-sparse))
+              (cons 'err (cat "binary predict: num_sparse mismatch: expected " (str num-sparse) ", got " (str ns))))
+             (t
+              (let ((dense-bytes (* (* b nd) 4)))
+                (if (> (+ 20 dense-bytes) total-len)
+                  (cons 'err "binary predict: truncated dense f32 block")
+                  (let ((rd (decode-bin-dense-rows raw 20 b nd nil)))
+                    (if (eq (car rd) 'err)
+                      rd
+                      (let* ((dense-v (car (cdr rd)))
+                             (pos1 (cdr (cdr rd)))
+                             (rs (decode-bin-all-sparse raw pos1 total-len b 0 ns table-sizes nil)))
+                        (if (eq (car rs) 'err)
+                          rs
+                          (let ((feat-vecs (car (cdr rs)))
+                                (end-pos (cdr (cdr rs))))
+                            (if (not (fx= end-pos total-len))
+                              (cons 'err (cat "binary predict: trailing garbage bytes ("
+                                              (str (fx- total-len end-pos)) " extra)"))
+                              (cons 'ok (make-predictrequest
+                                          (assemble-bin-items dense-v feat-vecs 0 b nil) "")))))))))))))))))
+
+  ;; Validates an application/x-alien-recsys body with exactly the checks, order and error messages of
+  ;; decode-predict-binary but without building any items, returning (ok . item-count) or (err . msg).
+  ;; Accepted bodies can be handed to pack-tbe-request-batch as-is (zero-copy binary passthrough).
+  (def scan-predict-binary ((raw str) (num-dense i64) (num-sparse i64)
+                            (max-items i64) (table-sizes (? (list i64)))) -> (pair sym any)
+    (scan-predict-binary-impl raw num-dense num-sparse max-items table-sizes))
+
+  ;; Validates a binary body against a non-HSTU schema without decoding it, returning (ok . item-count);
+  ;; HSTU schemas need the decoded jagged-history rules, so callers must use decode-predict-binary-schema.
+  (def scan-predict-binary-schema ((raw str) (schema ServeSchema) (max-items i64)) -> (pair sym any)
+    (if (eq (serveschema-model-type schema) 'hstu)
+      (cons 'err "binary predict: HSTU requests must be decoded")
+      (scan-predict-binary raw (serveschema-num-dense schema) (len (serveschema-table-names schema))
+                           max-items (serveschema-table-sizes schema))))
+
+  ;; Encodes a prediction response into the application/x-alien-recsys binary response format.
+  ;; Header (32B): "ARES" | ver=1 (u32) | B (u32) | batch_size (u32) | bundle_version (i64) | latency_us (i64).
+  (def encode-predict-response-binary ((logits (list f64)) (probs (list f64))
+                                       (bundle-version i64) (batch-size i64)
+                                       (latency-us i64)) -> str
+    (let* ((b (len logits))
+           ((s0 !strbuf) (strbuf-new (fx+ 32 (fx* 4 (fx+ b (len probs))))))
+           ((s1 !strbuf) (strbuf-push-str! s0 "ARES"))
+           ((s2 !strbuf) (strbuf-push-str! s1 (bytes-u32 1)))
+           ((s3 !strbuf) (strbuf-push-str! s2 (bytes-u32 b)))
+           ((s4 !strbuf) (strbuf-push-str! s3 (bytes-u32 batch-size)))
+           ((s5 !strbuf) (strbuf-push-str! s4 (bytes-u64 bundle-version)))
+           ((s6 !strbuf) (strbuf-push-str! s5 (bytes-u64 (if (fx< latency-us 0) 0 latency-us))))
+           ((s7 !strbuf) (sb-push-f64-rne-list s6 logits))
+           ((s8 !strbuf) (sb-push-f64-rne-list s7 probs)))
+      (strbuf-to-str s8)))
+
+  ;; Decodes an application/x-alien-recsys binary response into (ok . (logits probs ver batch-size lat-us)).
+  (def decode-predict-response-binary ((raw str)) -> (pair sym any)
+    (decode-predict-response-binary-impl raw))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-Unpack Bundle Decoder, Sharded Manifests & Memory Estimator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates all flat tensor shapes against DlrmCfg without unpacking tensor values, returning (ok . dense-ks).
+  (def validate-dlrm-raw-shapes ((cfg rec/DlrmCfg) (shapes (map str (list i64)))) -> (pair sym any)
+    (validate-dlrm-raw-shapes-impl cfg shapes))
+
+  ;; Validates one safetensors shard's SHA-256 and extracts (shapes-map . raw-bytes-map) without unpacking floats.
+  (def decode-safetensors-raw-shard ((shard-bytes str) (exp-sha str)) -> (pair sym any)
+    (decode-safetensors-raw-shard-impl shard-bytes exp-sha))
+
+  ;; Parses manifest.json metadata for single-file or sharded bundles, returning (ok . (ver cfg shards-list)).
+  (def parse-bundle-manifest-meta ((manifest-str str)) -> (pair sym any)
+    (parse-bundle-manifest-meta-impl manifest-str))
+
+  ;; Zero-unpack SHA-256 verification and validation for single-file DLRM bundles.
+  ;; Returns (ok . (list ver cfg dense-ks shapes-map raw-bytes-map)).
+  (def decode-infer-bundle-raw ((manifest-str str) (weights-bytes str)) -> (pair sym any)
+    (decode-infer-bundle-raw-impl manifest-str weights-bytes))
+
+  ;; Computes an analytical estimate of (fp32-param-bytes . active-param-bytes) for a DLRM config under an engine
+  ;; ('none/'fused/'legacy-fp32 FP32, 'bf16, 'int8, 'int4).
+  (def dlrm-param-memory-bytes ((cfg rec/DlrmCfg) (quant-mode sym)) -> (pair i64 i64)
+    (dlrm-param-memory-bytes-impl cfg quant-mode))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fused TBE CSR Packing, TBE FP32 Plan Compiler, and INT8/INT4 Batch Compiler
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes prefix-sum table row offsets [T+1] for packed TBE embedding tables.
+  (def table-row-offsets ((table-sizes (list i64))) -> (list i64)
+    (table-row-offsets-loop table-sizes 0 (list 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-List Host Packing: unboxed IEEE f32 codec and direct TBE byte packing into presized strbufs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packs an f32-vec into little-endian binary32 bytes through one presized builder (no per-lane lists).
+  (def pack-f32-vec-bytes ((fv f32-vec)) -> str
+    (let* ((n (f32-vec-len fv))
+           ((s0 !strbuf) (strbuf-new (fx* n 4)))
+           ((s1 !strbuf) (sb-push-f32-vec s0 fv 0 n)))
+      (strbuf-to-str s1)))
+
+  ;; Packs HSTU dense uploads as little-endian binary32, using the binary wire codec's nearest-even rounding.
+  (def pack-f64-list-f32-bytes ((xs (list f64))) -> str
+    (let* (((s0 !strbuf) (strbuf-new (fx* (len xs) 4)))
+           ((s1 !strbuf) (sb-push-f64-rne-list s0 xs)))
+      (strbuf-to-str s1)))
+
+  ;; Packs a list of i64 values into little-endian 64-bit bytes through one presized builder.
+  (def pack-i64-list-bytes ((xs (list i64))) -> str
+    (let* (((s0 !strbuf) (strbuf-new (fx* (len xs) 8)))
+           ((s1 !strbuf) (sb-push-i64-list s0 xs)))
+      (strbuf-to-str s1)))
+
+  ;; Decodes the first n little-endian binary32 values of raw into exact f64 values (raw must hold 4n bytes).
+  (def unpack-f32-prefix ((raw str) (n i64)) -> (list f64)
+    (if (fx> (fx* n 4) (len raw))
+      (error "unpack-f32-prefix: raw shorter than 4 * n bytes")
+      (unpack-f32-loop raw (fx- n 1) nil)))
+
+  ;; Collects each item's sparse bag list as a vector so table-major packing reads bag t in O(1).
+  (def- items-sparse-vecs ((items (list PredictItem)) (acc (list (vec any)))) -> (vec any)
+    (if (null items)
+      (list-to-vec (reverse acc))
+      (items-sparse-vecs (cdr items) (cons (list-to-vec (predictitem-sparse (car items))) acc))))
+
+  ;; Sums every bag length across items and tables (the TBE nnz).
+  (def- items-nnz ((items (list PredictItem)) (acc i64)) -> i64
+    (if (null items) acc (items-nnz (cdr items) (bags-nnz (predictitem-sparse (car items)) acc))))
+
+  ;; Builds one packing source per request: #('w raw b feature-pos nnz) for a validated
+  ;; application/x-alien-recsys body or #('p items b sparse-vecs nnz) for a parsed PredictRequest.
+  (def- tbe-sources ((reqs (list any)) (nd i64) (ns i64) (acc (list (vec any))) (splits (list i64)))
+    -> (pair (list (vec any)) (list i64))
+    (if (null reqs)
+      (cons (reverse acc) (reverse splits))
+      (let ((r (car reqs)))
+        (if (stringp r)
+          (let ((b (bytes-u32-at r 8)))
+            (cond
+              ((not (fx= (bytes-u32-at r 12) nd)) (error "coalesce-predict-requests: item dense feature count mismatch"))
+              ((not (fx= (bytes-u32-at r 16) ns)) (error "coalesce-predict-requests: item sparse table count mismatch"))
+              (t
+               (let* ((pos0 (fx+ 20 (fx* (fx* b nd) 4)))
+                      ((f0 !i64-vec) (i64-vec-make ns 0))
+                      ((f1 !i64-vec) (wire-feature-pos r b 0 ns pos0 f0))
+                      (nnz (fx/ (fx- (fx- (len r) pos0) (fx* (fx* ns (fx+ b 1)) 8)) 8)))
+                 (tbe-sources (cdr reqs) nd ns (cons (vec 'w r b f1 nnz) acc) (cons b splits))))))
+          (let* ((items (predictrequest-items r))
+                 (_ok (validate-coalesce-items items nd ns)))
+            (tbe-sources (cdr reqs) nd ns (cons (vec 'p items (len items) (items-sparse-vecs items nil) (items-nnz items 0)) acc)
+                         (cons (len items) splits)))))))
+
+  ;; Appends every source's dense rows: wire bodies copy their validated f32 block verbatim, parsed items are
+  ;; rounded to binary32 through an affine f32-vec exactly as coalesce-predict-requests does.
+  (def- sb-push-dense-sources ((sb !strbuf) (srcs (list (vec any))) (nd i64)) -> !strbuf
+    (if (null srcs)
+      sb
+      (let* ((src (car srcs))
+             (n (fx* (at src 2) nd)))
+        (if (eq (at src 0) 'w)
+          (let (((s1 !strbuf) (strbuf-push-slice! sb (at src 1) 20 (fx+ 20 (fx* n 4)))))
+            (sb-push-dense-sources s1 (cdr srcs) nd))
+          (let* (((d0 !f32-vec) (f32-vec-make n 0.0))
+                 ((d1 !f32-vec) (pack-dense-items (at src 1) d0 0 nd))
+                 ((s1 !strbuf) (sb-push-f32-vec sb d1 0 n)))
+            (sb-push-dense-sources s1 (cdr srcs) nd))))))
+
+  ;; Packs requests straight into the fused PLAN_RUN request bytes with the contract and errors of
+  ;; coalesce-predict-requests + pad-dense-f32 + coalesce-batch-to-tbe-csr but no CsrBag tensors or id lists.
+  ;; Each element of reqs is a PredictRequest or a binary body already accepted by scan-predict-binary (passed
+  ;; through: its dense block and value blocks are copied verbatim). Outputs dense f32 [bucket, nd] zero-padded,
+  ;; TBE indices i64 [nnz] (a single 0 when empty) and offsets i64 [T*bucket+1].
+  (def pack-tbe-request-batch ((reqs (list any)) (num-dense i64) (num-sparse i64)
+                               (max-batch i64)) -> TbePackedBatch
+    (if (or (fx<= num-dense 0) (fx<= num-sparse 0))
+      (error "coalesce-predict-requests: num-dense and num-sparse must be positive")
+      (let* ((sp (tbe-sources reqs num-dense num-sparse nil nil))
+             (srcs (car sp))
+             (b (sources-sum srcs 2 0)))
+        (if (fx<= b 0)
+          (error "coalesce-predict-requests: cannot coalesce empty request list")
+          (let* ((bucket (bucket-batch-size b max-batch))
+                 (nnz (sources-sum srcs 4 0))
+                 ((ds0 !strbuf) (strbuf-new (fx* (fx* bucket num-dense) 4)))
+                 ((ds1 !strbuf) (sb-push-dense-sources ds0 srcs num-dense))
+                 ((ds2 !strbuf) (sb-push-zeros ds1 (fx* (fx* (fx- bucket b) num-dense) 4)))
+                 ((is0 !strbuf) (strbuf-new (fx* (if (fx> nnz 0) nnz 1) 8)))
+                 ((is1 !strbuf) (sb-push-tbe-ids is0 srcs 0 num-sparse))
+                 ((is2 !strbuf) (if (fx> nnz 0) is1 (strbuf-push-str! is1 (bytes-u64 0))))
+                 (n-off (fx+ (fx* num-sparse bucket) 1))
+                 ((os0 !strbuf) (strbuf-new (fx* n-off 8)))
+                 ((os1 !strbuf) (strbuf-push-str! os0 (bytes-u64 0)))
+                 ((os2 !strbuf) (sb-push-tbe-offs os1 srcs srcs 0 num-sparse (fx- bucket b) 0)))
+            (make-tbepackedbatch b bucket (cdr sp) (strbuf-to-str ds2) (strbuf-to-str is2)
+                                 (if (fx> nnz 0) nnz 1) (strbuf-to-str os2) n-off))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; v2.5 Fused Plan Compilers (TBE_FWD / TBE_QUANT_FWD + GEMM_EPI / QGEMM + INTERACT_DOT_FWD)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lists the resident (per-model) plan inputs for a DLRM engine in plan order after the 3 request inputs.
+  ;; FP32/BF16: tbe.w tbe.row_offs + dense keys; INT8/INT4: tbe.q tbe.p tbe.row_offs + (k.q k.s | bias) per key.
+  (def dlrm-resident-names ((engine sym) (dense-ks (list str))) -> (list str)
+    (if (or (eq engine 'int8) (eq engine 'int4))
+      (append (list "tbe.q" "tbe.p" "tbe.row_offs") (quant-dense-names dense-ks nil))
+      (append (list "tbe.w" "tbe.row_offs") dense-ks)))
+
+  ;; Compiles the whole DLRM forward into ONE plan for any v2.5 CPU engine ('fused FP32, 'bf16, 'int8, 'int4):
+  ;;   TBE_FWD (FP32/BF16 table) or TBE_QUANT_FWD (row-wise INT8/INT4) -> [B, T, D]
+  ;;   bottom MLP (GEMM_EPI | BF16 GEMM | QGEMM + fused epilogue) -> [B, D]
+  ;;   INTERACT_DOT_FWD -> [B, D + T(T+1)/2]   (replaces CONCAT2 + BMM + COPY_STRIDED + GATHER + CONCAT2)
+  ;;   top MLP -> logits [B, 1]
+  ;; Inputs: p:0 dense [B, nd] f32, p:1 TBE indices, p:2 TBE bag offsets [T*B+1], p:3.. resident names.
+  ;; Returns (n-inputs out-reg op-lines).
+  (def compile-dlrm-engine-plan-spec ((cfg rec/DlrmCfg) (engine sym) (resident (list str))
+                                      (bucket-b i64)) -> (list any)
+    (compile-dlrm-engine-plan-spec-impl cfg engine resident bucket-b))
+
+  ;; Compiles the fused FP32 DLRM plan (TBE_FWD + GEMM_EPI MLPs + INTERACT_DOT_FWD) for dense-ks.
+  (def compile-dlrm-tbe-plan-spec ((cfg rec/DlrmCfg) (dense-ks (list str)) (bucket-b i64)) -> (list any)
+    (compile-dlrm-engine-plan-spec cfg 'fused (dlrm-resident-names 'fused dense-ks) bucket-b))
+
+  ;; Compiles the precompiled INT8/INT4 DLRM plan (TBE_QUANT_FWD + QGEMM + INTERACT_DOT_FWD) for dense-ks.
+  (def compile-dlrm-quant-plan-spec ((cfg rec/DlrmCfg) (dense-ks (list str)) (bits i64)
+                                     (bucket-b i64)) -> (list any)
+    (let ((engine (if (fx= bits 4) 'int4 'int8)))
+      (compile-dlrm-engine-plan-spec cfg engine (dlrm-resident-names engine dense-ks) bucket-b)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Multi-Model Serving Schema (DLRM, MMoE, DCNv2, HSTU ranker)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Request-facing feature schema shared by every model type; admission, binary decode and coalescing use it.
+  (struct ServeSchema
+    (model-type sym)
+    (num-dense i64)
+    (table-names (list str))
+    (table-sizes (list i64))
+    (emb-dim i64)
+    (num-tasks i64)
+    (max-seq-len i64))
+
+  ;; Embedding + Multi-gate Mixture-of-Experts multi-task ranker over x = [dense ; pooled sparse].
+  (struct MmoeServeCfg
+    (num-dense i64)
+    (emb-dim i64)
+    (table-names (list str))
+    (table-sizes (list i64))
+    (pooling sym)
+    (num-experts i64)
+    (expert-dims (list i64))
+    (num-tasks i64)
+    (tower-dims (list i64)))
+
+  ;; Embedding + full-rank DCNv2 ('parallel or 'stacked) ranker over x = [dense ; pooled sparse].
+  (struct DcnServeCfg
+    (num-dense i64)
+    (emb-dim i64)
+    (table-names (list str))
+    (table-sizes (list i64))
+    (pooling sym)
+    (num-cross i64)
+    (deep-dims (list i64))
+    (structure sym))
+
+  ;; Causal jagged HSTU sequential ranker: item-history encoder + [user ; candidate ; dense] scoring MLP.
+  (struct HstuServeCfg
+    (num-dense i64)
+    (item-vocab i64)
+    (d-model i64)
+    (num-heads i64)
+    (head-dim i64)
+    (num-layers i64)
+    (max-seq-len i64)
+    (eps f64)
+    (head-dims (list i64)))
+
+  ;; Builds the request schema of a DLRM config.
+  (def dlrm-serve-schema ((cfg rec/DlrmCfg)) -> ServeSchema
+    (make-serveschema 'dlrm (rec/dlrmcfg-num-dense-features cfg) (rec/dlrmcfg-table-names cfg)
+                      (rec/dlrmcfg-table-sizes cfg) (rec/dlrmcfg-embedding-dim cfg) 1 0))
+
+  ;; Builds the request schema of a typed model config (DlrmCfg, MmoeServeCfg, DcnServeCfg, HstuServeCfg).
+  (def model-serve-schema ((model-type sym) (cfg any)) -> ServeSchema
+    (cond
+      ((eq model-type 'mmoe)
+       (make-serveschema 'mmoe (mmoeservecfg-num-dense cfg) (mmoeservecfg-table-names cfg)
+                         (mmoeservecfg-table-sizes cfg) (mmoeservecfg-emb-dim cfg)
+                         (mmoeservecfg-num-tasks cfg) 0))
+      ((eq model-type 'dcnv2)
+       (make-serveschema 'dcnv2 (dcnservecfg-num-dense cfg) (dcnservecfg-table-names cfg)
+                         (dcnservecfg-table-sizes cfg) (dcnservecfg-emb-dim cfg) 1 0))
+      ((eq model-type 'hstu)
+       (make-serveschema 'hstu (hstuservecfg-num-dense cfg) (list "history" "candidate")
+                         (list (hstuservecfg-item-vocab cfg) (hstuservecfg-item-vocab cfg))
+                         (hstuservecfg-d-model cfg) 1 (hstuservecfg-max-seq-len cfg)))
+      (t (dlrm-serve-schema cfg))))
+
+  ;; Serializes an MmoeServeCfg into a manifest config map (model_type "mmoe").
+  (def mmoe-cfg-to-config-map ((cfg MmoeServeCfg)) -> (map str any)
+    (put (put (put (put (put (put (put (put (put (put (make-map) "model_type" "mmoe")
+                                                 "num_dense_features" (mmoeservecfg-num-dense cfg))
+                                            "embedding_dim" (mmoeservecfg-emb-dim cfg))
+                                       "table_names" (list-to-vec (mmoeservecfg-table-names cfg)))
+                                  "table_sizes" (list-to-vec (mmoeservecfg-table-sizes cfg)))
+                             "pooling_mode" (symbol-to-string (mmoeservecfg-pooling cfg)))
+                        "num_experts" (mmoeservecfg-num-experts cfg))
+                   "expert_dims" (list-to-vec (mmoeservecfg-expert-dims cfg)))
+              "num_tasks" (mmoeservecfg-num-tasks cfg))
+         "tower_dims" (list-to-vec (mmoeservecfg-tower-dims cfg))))
+
+  ;; Serializes a DcnServeCfg into a manifest config map (model_type "dcnv2").
+  (def dcn-cfg-to-config-map ((cfg DcnServeCfg)) -> (map str any)
+    (put (put (put (put (put (put (put (put (put (make-map) "model_type" "dcnv2")
+                                            "num_dense_features" (dcnservecfg-num-dense cfg))
+                                       "embedding_dim" (dcnservecfg-emb-dim cfg))
+                                  "table_names" (list-to-vec (dcnservecfg-table-names cfg)))
+                             "table_sizes" (list-to-vec (dcnservecfg-table-sizes cfg)))
+                        "pooling_mode" (symbol-to-string (dcnservecfg-pooling cfg)))
+                   "num_cross_layers" (dcnservecfg-num-cross cfg))
+              "deep_dims" (list-to-vec (dcnservecfg-deep-dims cfg)))
+         "structure" (symbol-to-string (dcnservecfg-structure cfg))))
+
+  ;; Serializes an HstuServeCfg into a manifest config map (model_type "hstu").
+  (def hstu-cfg-to-config-map ((cfg HstuServeCfg)) -> (map str any)
+    (put (put (put (put (put (put (put (put (put (put (make-map) "model_type" "hstu")
+                                                 "num_dense_features" (hstuservecfg-num-dense cfg))
+                                            "item_vocab" (hstuservecfg-item-vocab cfg))
+                                       "d_model" (hstuservecfg-d-model cfg))
+                                  "num_heads" (hstuservecfg-num-heads cfg))
+                             "head_dim" (hstuservecfg-head-dim cfg))
+                        "num_layers" (hstuservecfg-num-layers cfg))
+                   "max_seq_len" (hstuservecfg-max-seq-len cfg))
+              "eps" (hstuservecfg-eps cfg))
+         "head_dims" (list-to-vec (hstuservecfg-head-dims cfg))))
+
+  ;; Parses an MMoE manifest config map into (ok . MmoeServeCfg).
+  (def parse-mmoe-config-map ((m map)) -> (pair sym any)
+    (let ((eb (parse-emb-fields m)))
+      (if (eq (car eb) 'err)
+        eb
+        (let ((ne (cfg-pos-int m "num_experts" 64))
+              (nt (cfg-pos-int m "num_tasks" 16))
+              (ed (cfg-layer-list m "expert_dims" nil))
+              (td (cfg-layer-list m "tower_dims" t)))
+          (cond
+            ((eq (car ne) 'err) ne)
+            ((eq (car nt) 'err) nt)
+            ((eq (car ed) 'err) ed)
+            ((eq (car td) 'err) td)
+            (t
+             (let ((f (cdr eb)))
+               (cons 'ok (make-mmoeservecfg (nth 0 f) (nth 1 f) (nth 2 f) (nth 3 f) (nth 4 f)
+                                            (cdr ne) (cdr ed) (cdr nt) (cdr td))))))))))
+
+  ;; Parses a DCNv2 manifest config map into (ok . DcnServeCfg).
+  (def parse-dcn-config-map ((m map)) -> (pair sym any)
+    (let ((eb (parse-emb-fields m)))
+      (if (eq (car eb) 'err)
+        eb
+        (let ((nc (map-get-or m "num_cross_layers" nil))
+              (dd (cfg-layer-list m "deep_dims" t))
+              (sv (map-get-or m "structure" "parallel")))
+          (cond
+            ((not (int-in-range-p nc 0 16)) (cons 'err "config 'num_cross_layers' must be an integer in [0, 16]"))
+            ((eq (car dd) 'err) dd)
+            ((not (or (equal sv "parallel") (equal sv "stacked")))
+             (cons 'err "config 'structure' must be \"parallel\" or \"stacked\""))
+            (t
+             (let ((f (cdr eb)))
+               (cons 'ok (make-dcnservecfg (nth 0 f) (nth 1 f) (nth 2 f) (nth 3 f) (nth 4 f)
+                                           nc (cdr dd) (if (equal sv "stacked") 'stacked 'parallel))))))))))
+
+  ;; Parses an HSTU ranker manifest config map into (ok . HstuServeCfg); requires d_model == num_heads * head_dim.
+  (def parse-hstu-config-map ((m map)) -> (pair sym any)
+    (let ((nd (cfg-pos-int m "num_dense_features" 4096))
+          (iv (cfg-pos-int m "item_vocab" 268435456))
+          (dm (cfg-pos-int m "d_model" 4096))
+          (nh (cfg-pos-int m "num_heads" 64))
+          (hd (cfg-pos-int m "head_dim" 1024))
+          (nl (cfg-pos-int m "num_layers" 32))
+          (ms (cfg-pos-int m "max_seq_len" 4096))
+          (ev (map-get-or m "eps" nil))
+          (hl (cfg-layer-list m "head_dims" t)))
+      (cond
+        ((eq (car nd) 'err) nd)
+        ((eq (car iv) 'err) iv)
+        ((eq (car dm) 'err) dm)
+        ((eq (car nh) 'err) nh)
+        ((eq (car hd) 'err) hd)
+        ((eq (car nl) 'err) nl)
+        ((eq (car ms) 'err) ms)
+        ((eq (car hl) 'err) hl)
+        ((not (and (f64p ev) (num/f64-finite-p ev) (num/f64-ge ev 0.0) (f64< ev 1.0)))
+         (cons 'err "config 'eps' must be a finite float in [0, 1)"))
+        ((not (fx= (cdr dm) (fx* (cdr nh) (cdr hd))))
+         (cons 'err "config 'd_model' must equal num_heads * head_dim"))
+        ((> (* (cdr iv) (cdr dm)) 2147483648)
+         (cons 'err "config item table exceeds the 2^31 element serving cap"))
+        (t (cons 'ok (make-hstuservecfg (cdr nd) (cdr iv) (cdr dm) (cdr nh) (cdr hd) (cdr nl)
+                                        (cdr ms) ev (cdr hl)))))))
+
+  ;; Parses manifest.json for any served model type, returning (ok . (ver model-type cfg shards schema)).
+  ;; model_type comes from the manifest (top level or inside config) or the arch tag; DLRM stays the default.
+  (def parse-model-manifest-meta ((manifest-str str)) -> (pair sym any)
+    (let ((jr (sjson/decode manifest-str)))
+      (if (eq (car jr) 'err)
+        (cons 'err (cat "load-infer-bundle: invalid manifest JSON: " (str (cdr jr))))
+        (let ((manifest (cdr jr)))
+          (if (not (mapp manifest))
+            (cons 'err "load-infer-bundle: manifest.json must be a JSON object")
+            (let* ((cfg-raw (map-get-or manifest "config" nil))
+                   (mt-top (map-get-or manifest "model_type" nil))
+                   (mt-cfg (if (mapp cfg-raw) (map-get-or cfg-raw "model_type" nil) nil))
+                   (mtype (resolve-model-type (if (null mt-top) mt-cfg mt-top) (map-get-or manifest "arch" ""))))
+              (cond
+                ((and (not (null mt-top)) (not (null mt-cfg)) (not (equal mt-top mt-cfg)))
+                 (cons 'err "load-infer-bundle: manifest and config model_type disagree"))
+                ((null mtype)
+                 (cons 'err "load-infer-bundle: unsupported or inconsistent model_type / arch"))
+                ((eq mtype 'dlrm)
+                 (let ((rm (parse-bundle-manifest-meta
+                             (sjson/encode (put manifest "arch" "DLRM")))))
+                   (if (eq (car rm) 'err)
+                     rm
+                     (let ((meta (cdr rm)))
+                       (cons 'ok (list (nth 0 meta) 'dlrm (nth 1 meta) (nth 2 meta)
+                                       (dlrm-serve-schema (nth 1 meta))))))))
+                ((not (mapp cfg-raw)) (cons 'err "load-infer-bundle: manifest config must be an object"))
+                (t
+                 (let ((rc (cond
+                             ((eq mtype 'mmoe) (parse-mmoe-config-map cfg-raw))
+                             ((eq mtype 'dcnv2) (parse-dcn-config-map cfg-raw))
+                             (t (parse-hstu-config-map cfg-raw)))))
+                   (if (eq (car rc) 'err)
+                     rc
+                     ;; Reuse the DLRM manifest/shard parser with a placeholder config for the shared fields.
+                     (let ((rm (parse-bundle-manifest-meta
+                                 (sjson/encode (put (put manifest "arch" "DLRM") "config"
+                                                    (placeholder-dlrm-config-map))))))
+                       (if (eq (car rm) 'err)
+                         rm
+                         (let ((meta (cdr rm)))
+                           (cons 'ok (list (nth 0 meta) mtype (cdr rc) (nth 2 meta)
+                                           (model-serve-schema mtype (cdr rc)))))))))))))))))
+
+  ;; Checks MMoE experts 0..n-1 against in-dim.
+  (def- check-mmoe-experts ((shapes (map str (list i64))) (cfg MmoeServeCfg) (e i64) (in-dim i64)
+                            (seen (map str bool))) -> (pair sym any)
+    (if (fx>= e (mmoeservecfg-num-experts cfg))
+      (cons 'ok seen)
+      (let ((r (check-mlp-req-loop shapes (cat "expert." (str e)) 0 in-dim (mmoeservecfg-expert-dims cfg) seen)))
+        (if (eq (car r) 'err) r (check-mmoe-experts shapes cfg (fx+ e 1) in-dim (car (cdr r)))))))
+
+  ;; Checks MMoE gates and towers 0..n-1.
+  (def- check-mmoe-tasks ((shapes (map str (list i64))) (cfg MmoeServeCfg) (t-idx i64) (in-dim i64)
+                          (exp-out i64) (seen (map str bool))) -> (pair sym any)
+    (if (fx>= t-idx (mmoeservecfg-num-tasks cfg))
+      (cons 'ok seen)
+      (let ((rg (check-linear-shape shapes (cat "gate." (str t-idx)) (mmoeservecfg-num-experts cfg) in-dim nil seen)))
+        (if (eq (car rg) 'err)
+          rg
+          (let ((rt (check-mlp-req-loop shapes (cat "tower." (str t-idx)) 0 exp-out
+                                        (append (mmoeservecfg-tower-dims cfg) (list 1)) (cdr rg))))
+            (if (eq (car rt) 'err) rt (check-mmoe-tasks shapes cfg (fx+ t-idx 1) in-dim exp-out (car (cdr rt)))))))))
+
+  ;; Checks HSTU layers 0..n-1 of the "hstu" stack.
+  (def- check-hstu-layers ((shapes (map str (list i64))) (cfg HstuServeCfg) (l i64)
+                           (seen (map str bool))) -> (pair sym any)
+    (if (fx>= l (hstuservecfg-num-layers cfg))
+      (cons 'ok seen)
+      (let* ((d (hstuservecfg-d-model cfg))
+             (hd (fx* (hstuservecfg-num-heads cfg) (hstuservecfg-head-dim cfg)))
+             (p (cat "dense.hstu." (str l)))
+             (r1 (check-exact-shape shapes (cat p ".norm1.w") (list d) seen))
+             (r2 (if (eq (car r1) 'err) r1 (check-exact-shape shapes (cat p ".norm1.b") (list d) (cdr r1))))
+             (r3 (if (eq (car r2) 'err) r2
+                   (check-linear-shape shapes (cat "hstu." (str l) ".uvqk") (fx* 4 hd) d nil (cdr r2))))
+             (r4 (if (eq (car r3) 'err) r3 (check-exact-shape shapes (cat p ".norm2.w") (list hd) (cdr r3))))
+             (r5 (if (eq (car r4) 'err) r4 (check-exact-shape shapes (cat p ".norm2.b") (list hd) (cdr r4))))
+             (r6 (if (eq (car r5) 'err) r5
+                   (check-linear-shape shapes (cat "hstu." (str l) ".out") d hd nil (cdr r5)))))
+        (if (eq (car r6) 'err) r6 (check-hstu-layers shapes cfg (fx+ l 1) (cdr r6))))))
+
+  ;; Select the longest FIFO prefix that fits both row and sparse-ID budgets. Entries carry
+  ;; (items . nnz), and the result is (requests-to-dispatch . saturated), with zero on an oversized head.
+  (def serving-prefix ((counts (list (pair i64 i64))) (items i64) (ids i64) (n i64)) -> (pair i64 bool)
+    (cond
+      ((fx= items 0) (cons n t))
+      ((null counts) (cons n nil))
+      ((or (fx<= (car (car counts)) 0) (fx> (car (car counts)) items) (fx> (cdr (car counts)) ids)) (cons n t))
+      (t (serving-prefix (cdr counts) (fx- items (car (car counts))) (fx- ids (cdr (car counts))) (fx+ n 1)))))
+
+  ;; Validates all tensor shapes of any served model type without unpacking floats, returning (ok . dense-ks).
+  (def validate-model-raw-shapes ((model-type sym) (cfg any) (shapes (map str (list i64)))) -> (pair sym any)
+    (if (eq model-type 'dlrm)
+      (validate-dlrm-raw-shapes cfg shapes)
+      (let ((rk (check-key-prefixes-loop (map-keys shapes))))
+        (cond
+          ((eq (car rk) 'err) rk)
+          ((eq model-type 'mmoe)
+           (let* ((d (mmoeservecfg-emb-dim cfg))
+                  (in-dim (emb-ranker-in-dim (mmoeservecfg-num-dense cfg) d (mmoeservecfg-table-names cfg)))
+                  (rs (check-sparse-shapes-loop shapes (mmoeservecfg-table-names cfg)
+                                                (mmoeservecfg-table-sizes cfg) d (map)))
+                  (re (if (eq (car rs) 'err) rs (check-mmoe-experts shapes cfg 0 in-dim (cdr rs))))
+                  (rt (if (eq (car re) 'err) re
+                        (check-mmoe-tasks shapes cfg 0 in-dim (last-i64 (mmoeservecfg-expert-dims cfg)) (cdr re)))))
+             (if (eq (car rt) 'err) rt (finish-shape-check shapes (cdr rt)))))
+          ((eq model-type 'dcnv2)
+           (let* ((d (dcnservecfg-emb-dim cfg))
+                  (in-dim (emb-ranker-in-dim (dcnservecfg-num-dense cfg) d (dcnservecfg-table-names cfg)))
+                  (deep (dcnservecfg-deep-dims cfg))
+                  (rs (check-sparse-shapes-loop shapes (dcnservecfg-table-names cfg)
+                                                (dcnservecfg-table-sizes cfg) d (map)))
+                  (rc (if (eq (car rs) 'err) rs (check-dcn-cross shapes 0 (dcnservecfg-num-cross cfg) in-dim (cdr rs))))
+                  (rd (cond
+                        ((eq (car rc) 'err) rc)
+                        ((null deep) (cons 'ok (cons (cdr rc) in-dim)))
+                        (t (check-mlp-req-loop shapes "deep" 0 in-dim deep (cdr rc)))))
+                  (head-in (cond
+                             ((eq (car rd) 'err) 0)
+                             ((eq (dcnservecfg-structure cfg) 'parallel)
+                              (if (null deep) in-dim (fx+ in-dim (cdr (cdr rd)))))
+                             (t (cdr (cdr rd)))))
+                  (rh (if (eq (car rd) 'err) rd (check-linear-shape shapes "head" 1 head-in nil (car (cdr rd))))))
+             (if (eq (car rh) 'err) rh (finish-shape-check shapes (cdr rh)))))
+          (t
+           (let* ((d (hstuservecfg-d-model cfg))
+                  (rs (check-exact-shape shapes "sparse.item" (list (hstuservecfg-item-vocab cfg) d) (map)))
+                  (rl (if (eq (car rs) 'err) rs (check-hstu-layers shapes cfg 0 (cdr rs))))
+                  (rh (if (eq (car rl) 'err) rl
+                        (check-mlp-req-loop shapes "head" 0 (fx+ (fx* 2 d) (hstuservecfg-num-dense cfg))
+                                            (append (hstuservecfg-head-dims cfg) (list 1)) (cdr rl)))))
+             (if (eq (car rh) 'err) rh (finish-shape-check shapes (car (cdr rh))))))))))
+
+  ;; Returns the ordered sparse table names whose shards a model streams into its fused TBE table.
+  (def model-table-names ((model-type sym) (cfg any)) -> (list str)
+    (cond
+      ((eq model-type 'mmoe) (mmoeservecfg-table-names cfg))
+      ((eq model-type 'dcnv2) (dcnservecfg-table-names cfg))
+      ((eq model-type 'hstu) (list "item"))
+      (t (rec/dlrmcfg-table-names cfg))))
+
+  ;; Returns the per-table row counts matching model-table-names.
+  (def model-table-sizes ((model-type sym) (cfg any)) -> (list i64)
+    (cond
+      ((eq model-type 'mmoe) (mmoeservecfg-table-sizes cfg))
+      ((eq model-type 'dcnv2) (dcnservecfg-table-sizes cfg))
+      ((eq model-type 'hstu) (list (hstuservecfg-item-vocab cfg)))
+      (t (rec/dlrmcfg-table-sizes cfg))))
+
+  ;; Returns the embedding dimension of the model's fused TBE table.
+  (def model-emb-dim ((model-type sym) (cfg any)) -> i64
+    (cond
+      ((eq model-type 'mmoe) (mmoeservecfg-emb-dim cfg))
+      ((eq model-type 'dcnv2) (dcnservecfg-emb-dim cfg))
+      ((eq model-type 'hstu) (hstuservecfg-d-model cfg))
+      (t (rec/dlrmcfg-embedding-dim cfg))))
+
+  ;; Returns the pooling mode code (0 sum, 1 mean) of an embedding model; HSTU token lookups use 0.
+  (def- model-pool-code ((model-type sym) (cfg any)) -> i64
+    (cond
+      ((eq model-type 'mmoe) (if (eq (mmoeservecfg-pooling cfg) 'mean) 1 0))
+      ((eq model-type 'dcnv2) (if (eq (dcnservecfg-pooling cfg) 'mean) 1 0))
+      ((eq model-type 'hstu) 0)
+      (t (if (eq (rec/dlrmcfg-pooling-mode cfg) 'mean) 1 0))))
+
+  ;; Emits the [dense ; pooled sparse] input x [B, nd + T*D] for MMoE / DCNv2 plans.
+  (def- plan-emb-input ((pref-map (map str str)) (model-type sym) (cfg any) (nd i64) (bucket-b i64)
+                        (st (pair i64 (list str)))) -> (pair str (pair i64 (list str)))
+    (let* ((d (model-emb-dim model-type cfg))
+           (f-cnt (len (model-table-names model-type cfg)))
+           (em-tbe (plan-emit st (cat "TBE_FWD " (pref pref-map "tbe.w") " " (pref pref-map "tbe.row_offs")
+                                      " p:1 p:2 none " (str bucket-b) " " (str f-cnt) " " (str d) " "
+                                      (str (model-pool-code model-type cfg))))))
+      (plan-emit (cdr em-tbe) (cat "CONCAT2 p:0 " (car em-tbe) " " (str bucket-b) " " (str nd) " "
+                                   (str (fx* f-cnt d))))))
+
+  ;; Emits expert MLPs e..n-1 on x, returning (refs-with-widths . st) in expert order.
+  (def- plan-mmoe-experts ((pref-map (map str str)) (cfg MmoeServeCfg) (e i64) (x-ref str) (in-dim i64)
+                           (rows i64) (st (pair i64 (list str))) (acc (list (pair str i64))))
+    -> (pair (list (pair str i64)) (pair i64 (list str)))
+    (if (fx>= e (mmoeservecfg-num-experts cfg))
+      (cons (reverse acc) st)
+      (let ((r (plan-mlp-epi-loop pref-map (cat "expert." (str e)) 0 in-dim (mmoeservecfg-expert-dims cfg)
+                                  rows t x-ref st)))
+        (plan-mmoe-experts pref-map cfg (fx+ e 1) x-ref in-dim rows (cdr r)
+                           (cons (cons (car r) (last-i64 (mmoeservecfg-expert-dims cfg))) acc)))))
+
+  ;; Emits gates, softmax mixing (BMM [B,1,E] x [B,E,De]) and towers for tasks t..n-1, collecting logits.
+  (def- plan-mmoe-tasks ((pref-map (map str str)) (cfg MmoeServeCfg) (t-idx i64) (x-ref str) (in-dim i64)
+                         (ex-ref str) (de i64) (rows i64) (st (pair i64 (list str)))
+                         (acc (list (pair str i64)))) -> (pair (list (pair str i64)) (pair i64 (list str)))
+    (if (fx>= t-idx (mmoeservecfg-num-tasks cfg))
+      (cons (reverse acc) st)
+      (let* ((ne (mmoeservecfg-num-experts cfg))
+             (g (cat "gate." (str t-idx)))
+             (em-g (plan-linear-epi st "none" x-ref (pref pref-map (cat g ".w")) (pref pref-map (cat g ".b"))
+                                    "none" rows ne in-dim))
+             (em-p (plan-row-softmax (cdr em-g) (car em-g) rows ne))
+             (em-mx (plan-emit (cdr em-p) (cat "BMM " (car em-p) " " ex-ref " " (str rows) " 1 "
+                                               (str de) " " (str ne) " 0 0")))
+             (r-t (plan-mlp-epi-loop pref-map (cat "tower." (str t-idx)) 0 de
+                                     (append (mmoeservecfg-tower-dims cfg) (list 1)) rows nil
+                                     (car em-mx) (cdr em-mx))))
+        (plan-mmoe-tasks pref-map cfg (fx+ t-idx 1) x-ref in-dim ex-ref de rows (cdr r-t)
+                         (cons (cons (car r-t) 1) acc)))))
+
+  ;; Compiles an MMoE ranker into one plan: TBE_FWD + CONCAT2 input, GEMM_EPI experts, softmax gates,
+  ;; BMM mixing and GEMM_EPI towers; output logits [B, num_tasks]. Inputs p:0 dense, p:1 idx, p:2 offs, p:3.. resident.
+  (def compile-mmoe-plan-spec ((cfg MmoeServeCfg) (resident (list str)) (bucket-b i64)) -> (list any)
+    (let* ((nd (mmoeservecfg-num-dense cfg))
+           (in-dim (emb-ranker-in-dim nd (mmoeservecfg-emb-dim cfg) (mmoeservecfg-table-names cfg)))
+           (pref-map (index-param-refs resident 3 (map)))
+           (em-x (plan-emb-input pref-map 'mmoe cfg nd bucket-b (cons 0 nil)))
+           (r-e (plan-mmoe-experts pref-map cfg 0 (car em-x) in-dim bucket-b (cdr em-x) nil))
+           (de (last-i64 (mmoeservecfg-expert-dims cfg)))
+           (r-stack (plan-concat2-reduce (car r-e) bucket-b (cdr r-e)))
+           (r-t (plan-mmoe-tasks pref-map cfg 0 (car em-x) in-dim (car r-stack) de bucket-b (cdr r-stack) nil))
+           (r-out (plan-concat2-reduce (car r-t) bucket-b (cdr r-t)))
+           (st-fin (cdr r-out)))
+      (list (fx+ 3 (len resident)) (fx- (car st-fin) 1) (reverse (cdr st-fin)))))
+
+  ;; Compiles a full-rank DCNv2 ranker into one plan (TBE_FWD input, cross stack, GEMM_EPI deep tower, head).
+  (def compile-dcn-plan-spec ((cfg DcnServeCfg) (resident (list str)) (bucket-b i64)) -> (list any)
+    (let* ((nd (dcnservecfg-num-dense cfg))
+           (in-dim (emb-ranker-in-dim nd (dcnservecfg-emb-dim cfg) (dcnservecfg-table-names cfg)))
+           (pref-map (index-param-refs resident 3 (map)))
+           (deep (dcnservecfg-deep-dims cfg))
+           (em-x (plan-emb-input pref-map 'dcnv2 cfg nd bucket-b (cons 0 nil)))
+           (x0 (car em-x))
+           (r-c (plan-dcn-cross pref-map 0 (dcnservecfg-num-cross cfg) x0 x0 in-dim bucket-b (cdr em-x)))
+           (parallel-p (eq (dcnservecfg-structure cfg) 'parallel))
+           (r-feat (cond
+                     ((null deep) (cons (cons (car r-c) in-dim) (cdr r-c)))
+                     (parallel-p
+                      (let* ((r-d (plan-mlp-epi-loop pref-map "deep" 0 in-dim deep bucket-b t x0 (cdr r-c)))
+                             (em-cat (plan-emit (cdr r-d) (cat "CONCAT2 " (car r-c) " " (car r-d) " "
+                                                               (str bucket-b) " " (str in-dim) " "
+                                                               (str (last-i64 deep))))))
+                        (cons (cons (car em-cat) (fx+ in-dim (last-i64 deep))) (cdr em-cat))))
+                     (t
+                      (let ((r-d (plan-mlp-epi-loop pref-map "deep" 0 in-dim deep bucket-b t (car r-c) (cdr r-c))))
+                        (cons (cons (car r-d) (last-i64 deep)) (cdr r-d))))))
+           (em-h (plan-linear-epi (cdr r-feat) "none" (car (car r-feat)) (pref pref-map "head.w")
+                                  (pref pref-map "head.b") "none" bucket-b 1 (cdr (car r-feat)))))
+      (list (fx+ 3 (len resident)) (fx- (car (cdr em-h)) 1) (reverse (cdr (cdr em-h))))))
+
+  ;; Emits one causal jagged HSTU layer on rows x [L, D]: LayerNorm, SiLU(uvqk) GEMM_EPI, HSTU_ATTN_FWD,
+  ;; LayerNorm(attn) * u, and the output GEMM_EPI with the residual x fused into its epilogue.
+  (def- plan-hstu-layer ((pref-map (map str str)) (cfg HstuServeCfg) (l i64) (x str) (rows i64)
+                         (n-seq i64) (st (pair i64 (list str)))) -> (pair str (pair i64 (list str)))
+    (let* ((d (hstuservecfg-d-model cfg))
+           (h (hstuservecfg-num-heads cfg))
+           (dh (hstuservecfg-head-dim cfg))
+           (hd (fx* h dh))
+           (w4 (fx* 4 hd))
+           (eps (f32-hex-token (hstuservecfg-eps cfg)))
+           (p (cat "hstu." (str l)))
+           (em-n1 (plan-emit st (cat "LAYERNORM_FWD " x " " (pref pref-map (cat p ".norm1.w")) " "
+                                     (pref pref-map (cat p ".norm1.b")) " " (str rows) " " (str d) " " eps)))
+           (em-uv (plan-linear-epi (cdr em-n1) "silu" (car em-n1) (pref pref-map (cat p ".uvqk.w"))
+                                   (pref pref-map (cat p ".uvqk.b")) "none" rows w4 d))
+           (em-u (plan-emit (cdr em-uv) (col-slice-line (car em-uv) 0 rows hd w4)))
+           (em-v (plan-emit (cdr em-u) (col-slice-line (car em-uv) hd rows hd w4)))
+           (em-q (plan-emit (cdr em-v) (col-slice-line (car em-uv) (fx* 2 hd) rows hd w4)))
+           (em-k (plan-emit (cdr em-q) (col-slice-line (car em-uv) (fx* 3 hd) rows hd w4)))
+           (em-at (plan-emit (cdr em-k) (cat "HSTU_ATTN_FWD " (car em-q) " " (car em-k) " " (car em-v)
+                                             " p:3 none " (str n-seq) " " (str rows) " " (str h) " "
+                                             (str dh) " " (str (hstuservecfg-max-seq-len cfg))
+                                             " 0 0x3ff0000000000000 0 1")))
+           (em-n2 (plan-emit (cdr em-at) (cat "LAYERNORM_FWD " (car em-at) " " (pref pref-map (cat p ".norm2.w"))
+                                              " " (pref pref-map (cat p ".norm2.b")) " " (str rows) " "
+                                              (str hd) " " eps)))
+           (em-g (plan-emit (cdr em-n2) (cat "EW_BINARY mul " (car em-n2) " " (car em-u)))))
+      (plan-linear-epi (cdr em-g) "none" (car em-g) (pref pref-map (cat p ".out.w"))
+                       (pref pref-map (cat p ".out.b")) x rows d hd)))
+
+  ;; Emits HSTU layers l..n-1.
+  (def- plan-hstu-stack ((pref-map (map str str)) (cfg HstuServeCfg) (l i64) (x str) (rows i64)
+                         (n-seq i64) (st (pair i64 (list str)))) -> (pair str (pair i64 (list str)))
+    (if (fx>= l (hstuservecfg-num-layers cfg))
+      (cons x st)
+      (let ((r (plan-hstu-layer pref-map cfg l x rows n-seq st)))
+        (plan-hstu-stack pref-map cfg (fx+ l 1) (car r) rows n-seq (cdr r)))))
+
+  ;; Compiles an HSTU ranker for b-bkt candidates over l-bkt history tokens (n-seq = b-bkt + T, where
+  ;; T = (hstu-tail-seqs l-bkt max-seq-len) trailing padding sequences of at most max-seq-len tokens).
+  ;; Inputs: p:0 dense [b, nd], p:1 history ids [l], p:2 token bag offsets [l+1], p:3 sequence offsets [b+T+1],
+  ;; p:4 last-token row ids [b], p:5 candidate ids [b], p:6 candidate bag offsets [b+1], p:7.. resident.
+  (def compile-hstu-plan-spec ((cfg HstuServeCfg) (resident (list str)) (b-bkt i64) (l-bkt i64)) -> (list any)
+    (let* ((d (hstuservecfg-d-model cfg))
+           (nd (hstuservecfg-num-dense cfg))
+           (pref-map (index-param-refs resident 7 (map)))
+           (tw (pref pref-map "tbe.w"))
+           (ro (pref pref-map "tbe.row_offs"))
+           (em-x (plan-emit (cons 0 nil) (cat "TBE_FWD " tw " " ro " p:1 p:2 none " (str l-bkt) " 1 " (str d) " 0")))
+           (n-seq (fx+ b-bkt (hstu-tail-seqs l-bkt (hstuservecfg-max-seq-len cfg))))
+           (r-h (plan-hstu-stack pref-map cfg 0 (car em-x) l-bkt n-seq (cdr em-x)))
+           (em-u (plan-emit (cdr r-h) (cat "GATHER " (car r-h) " p:4 " (str l-bkt) " " (str d))))
+           (em-c (plan-emit (cdr em-u) (cat "TBE_FWD " tw " " ro " p:5 p:6 none " (str b-bkt) " 1 " (str d) " 0")))
+           (em-uc (plan-emit (cdr em-c) (cat "CONCAT2 " (car em-u) " " (car em-c) " " (str b-bkt) " "
+                                             (str d) " " (str d))))
+           (em-in (plan-emit (cdr em-uc) (cat "CONCAT2 " (car em-uc) " p:0 " (str b-bkt) " " (str (fx* 2 d))
+                                              " " (str nd))))
+           (r-o (plan-mlp-epi-loop pref-map "head" 0 (fx+ (fx* 2 d) nd)
+                                   (append (hstuservecfg-head-dims cfg) (list 1)) b-bkt nil
+                                   (car em-in) (cdr em-in))))
+      (list (fx+ 7 (len resident)) (fx- (car (cdr r-o)) 1) (reverse (cdr (cdr r-o))))))
+
+  ;; Lists the resident plan inputs of a non-DLRM FP32 model: tbe.w tbe.row_offs followed by dense keys.
+  (def model-resident-names ((dense-ks (list str))) -> (list str)
+    (append (list "tbe.w" "tbe.row_offs") dense-ks))
+
+  ;; Validates the HSTU-specific request shape: non-empty history of at most max-seq-len IDs, one candidate ID.
+  (def- hstu-items-ok-loop ((items (list PredictItem)) (max-len i64) (idx i64)) -> (pair sym any)
+    (if (null items)
+      (cons 'ok t)
+      (let* ((sp (predictitem-sparse (car items)))
+             (hist (car sp))
+             (cand (cadr sp)))
+        (cond
+          ((or (fx< (len hist) 1) (fx> (len hist) max-len))
+           (cons 'err (cat "items[" (str idx) "]: history length must be in [1, " (str max-len) "]")))
+          ((not (fx= (len cand) 1))
+           (cons 'err (cat "items[" (str idx) "]: candidate bag must hold exactly one item ID")))
+          (t (hstu-items-ok-loop (cdr items) max-len (fx+ idx 1)))))))
+
+  ;; Re-validates a parsed request against a model schema (feature counts, vocab bounds, HSTU sequence rules).
+  (def validate-predict-request-for-schema ((req PredictRequest) (schema ServeSchema)
+                                            (max-items i64)) -> (pair sym any)
+    (let ((rv (validate-predict-request-for-cfg req (serveschema-num-dense schema)
+                                                (len (serveschema-table-names schema)) max-items
+                                                (serveschema-table-sizes schema))))
+      (if (or (eq (car rv) 'err) (not (eq (serveschema-model-type schema) 'hstu)))
+        rv
+        (let ((rh (hstu-items-ok-loop (predictrequest-items req) (serveschema-max-seq-len schema) 0)))
+          (if (eq (car rh) 'err) rh rv)))))
+
+  ;; Parses a JSON predict body and applies the schema-specific checks.
+  (def parse-predict-request-schema ((json-str str) (schema ServeSchema) (max-items i64)) -> (pair sym any)
+    (let ((rp (parse-predict-request-opts json-str (serveschema-num-dense schema)
+                                          (len (serveschema-table-names schema)) max-items
+                                          (serveschema-table-sizes schema))))
+      (if (or (eq (car rp) 'err) (not (eq (serveschema-model-type schema) 'hstu)))
+        rp
+        (validate-predict-request-for-schema (cdr rp) schema max-items))))
+
+  ;; Decodes an application/x-alien-recsys body and applies the schema-specific checks.
+  (def decode-predict-binary-schema ((raw str) (schema ServeSchema) (max-items i64)) -> (pair sym any)
+    (let ((rp (decode-predict-binary raw (serveschema-num-dense schema) (len (serveschema-table-names schema))
+                                     max-items (serveschema-table-sizes schema))))
+      (if (or (eq (car rp) 'err) (not (eq (serveschema-model-type schema) 'hstu)))
+        rp
+        (validate-predict-request-for-schema (cdr rp) schema max-items))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; HSTU Request Packing (padded jagged history + candidates)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Number of trailing padding sequences of an (l-bkt) HSTU bucket: enough sequences of at most max-s tokens to
+  ;; absorb the largest possible tail (below l-bkt / 2, since l-bkt is the smallest power of two >= l-min).
+  (def hstu-tail-seqs ((l-bkt i64) (max-s i64)) -> i64
+    (let* ((half (fx/ l-bkt 2))
+           (ms (if (fx< max-s 1) 1 max-s))
+           (t0 (fx/ (fx+ half (fx- ms 1)) ms)))
+      (if (fx< t0 1) 1 t0)))
+
+  ;; Packs history and candidate IDs for HSTU items, returning
+  ;; (list hist-ids tok-offs seq-offs last-ids cand-ids cand-offs b-bkt l-bkt) (dense rows: hstu-dense-rows):
+  ;; padding candidates get a one-token history (id 0), and the remaining l-bkt tokens are split over
+  ;; (hstu-tail-seqs l-bkt max-seq-len) trailing padding sequences of at most max-seq-len tokens (empty ones
+  ;; fill the rest), so every plan dimension depends only on the (b-bkt, l-bkt) bucket.
+  (def pack-hstu-batch ((items (list PredictItem)) (max-batch i64) (max-seq-len i64)) -> (list any)
+    (let* ((b (len items))
+           (b-bkt (bucket-batch-size b max-batch))
+           (l-real (hstu-hist-len items 0))
+           (l-min (fx+ l-real (fx- b-bkt b)))
+           (l-bkt (hstu-pow2 l-min 1))
+           (packed (hstu-pack-loop items 0 nil nil nil nil nil 0))
+           (hist (nth 0 packed))
+           (seq-offs (nth 1 packed))
+           (last-ids (nth 2 packed))
+           (cands (nth 3 packed))
+           (cur (nth 4 packed))
+           (pad-n (fx- b-bkt b))
+           (pad (hstu-pad-loop pad-n cur hist seq-offs last-ids cands))
+           (hist2 (nth 0 pad))
+           (cur2 (nth 1 pad))
+           (tail-n (fx- l-bkt cur2))
+           (hist3 (rev-prepend-i64 (repeat-i64 0 tail-n nil) hist2))
+           (n-tail (hstu-tail-seqs l-bkt max-seq-len))
+           (seq-final (cons l-bkt (hstu-tail-starts 0 n-tail cur2 (if (fx< max-seq-len 1) 1 max-seq-len) l-bkt
+                                                    (nth 2 pad)))))
+      (list (reverse hist3) (iota-i64 0 l-bkt nil) (reverse seq-final) (reverse (nth 3 pad))
+            (reverse (nth 4 pad)) (iota-i64 0 b-bkt nil) b-bkt l-bkt)))
+
+  ;; Pushes the start offsets of the n trailing padding sequences (chunks of at most max-s tokens from cur up
+  ;; to l-bkt, then empty sequences at l-bkt) onto the reversed sequence-offset list.
+  (def- hstu-tail-starts ((j i64) (n i64) (cur i64) (max-s i64) (l-bkt i64) (acc (list i64))) -> (list i64)
+    (if (fx>= j n)
+      acc
+      (let ((s (fx+ cur (fx* j max-s))))
+        (hstu-tail-starts (fx+ j 1) n cur max-s l-bkt (cons (if (fx> s l-bkt) l-bkt s) acc)))))
+
+  ;; Sums history lengths across items.
+  (def- hstu-hist-len ((items (list PredictItem)) (acc i64)) -> i64
+    (if (null items) acc (hstu-hist-len (cdr items) (fx+ acc (len (car (predictitem-sparse (car items))))))))
+
+  ;; Returns the smallest power of two >= n (n >= 1).
+  (def- hstu-pow2 ((n i64) (cur i64)) -> i64
+    (if (fx>= cur n) cur (hstu-pow2 n (fx* cur 2))))
+
+  ;; Returns [lo, lo+1, ..., hi] as a list (inclusive).
+  (def- iota-i64 ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (fx> lo hi) (reverse acc) (iota-i64 (fx+ lo 1) hi (cons lo acc))))
+
+  ;; Packs real items, returning (list hist-rev seq-offs-rev last-rev cand-rev cursor).
+  (def- hstu-pack-loop ((items (list PredictItem)) (cur i64) (hist (list i64)) (seq (list i64))
+                        (lasts (list i64)) (cands (list i64)) (unused any) (idx i64)) -> (list any)
+    (if (null items)
+      (list hist seq lasts cands cur)
+      (let* ((sp (predictitem-sparse (car items)))
+             (h (car sp))
+             (n (len h)))
+        (hstu-pack-loop (cdr items) (fx+ cur n) (rev-prepend-i64 h hist) (cons cur seq)
+                        (cons (fx+ cur (fx- n 1)) lasts) (cons (car (cadr sp)) cands) unused (fx+ idx 1)))))
+
+  ;; Appends pad-n one-token padding sequences, returning (list hist-rev cursor seq-rev last-rev cand-rev).
+  (def- hstu-pad-loop ((pad-n i64) (cur i64) (hist (list i64)) (seq (list i64)) (lasts (list i64))
+                       (cands (list i64))) -> (list any)
+    (if (fx<= pad-n 0)
+      (list hist cur seq lasts cands)
+      (hstu-pad-loop (fx- pad-n 1) (fx+ cur 1) (cons 0 hist) (cons cur seq) (cons cur lasts) (cons 0 cands))))
+
+  ;; Collects the dense rows of HSTU items padded with zero rows to b-bkt, as a flat f64 list.
+  (def hstu-dense-rows ((items (list PredictItem)) (b-bkt i64) (nd i64)) -> (list f64)
+    (let ((real (hstu-dense-loop items nil)))
+      (append real (repeat-f64 0.0 (fx* nd (fx- b-bkt (len items))) nil))))
+
+  ;; Flattens item dense lists in order.
+  (def- hstu-dense-loop ((items (list PredictItem)) (acc (list f64))) -> (list f64)
+    (if (null items)
+      (reverse acc)
+      (hstu-dense-loop (cdr items) (rev-prepend-f64 (predictitem-dense (car items)) acc))))
+
+  ;; Prepends xs reversed onto acc.
+  (def- rev-prepend-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs) acc (rev-prepend-f64 (cdr xs) (cons (car xs) acc))))
+
+  ;; Builds a list of count copies of v.
+  (def- repeat-f64 ((v f64) (count i64) (acc (list f64))) -> (list f64)
+    (if (fx<= count 0) acc (repeat-f64 v (fx- count 1) (cons v acc))))
+
+  ;; Formats a multi-task response: task-0 logits/probs plus per-item task_logits / task_probs arrays.
+  (def format-predict-response-tasks ((flat (list f64)) (n-tasks i64) (bundle-version i64)
+                                      (batch-size i64) (latency-us i64)) -> str
+    (if (fx<= n-tasks 1)
+      (format-predict-response flat (logits-to-probs flat) bundle-version batch-size latency-us)
+      (let* ((rows (split-rows flat n-tasks nil))
+             (t0 (first-col rows nil))
+             (rows-s (fmt-rows-loop rows nil))
+             (prob-rows (fmt-rows-loop (probs-rows rows nil) nil)))
+        (cat "{\"logits\":" (fmt-f64-array t0)
+             ",\"probs\":" (fmt-f64-array (logits-to-probs t0))
+             ",\"task_logits\":[" rows-s "]"
+             ",\"task_probs\":[" prob-rows "]"
+             ",\"num_tasks\":" (str n-tasks)
+             ",\"bundle_version\":" (str bundle-version)
+             ",\"batch_size\":" (str batch-size)
+             ",\"latency_us\":" (str latency-us) "}"))))
+
+  ;; Applies sigmoid to every row.
+  (def- probs-rows ((rows (list (list f64))) (acc (list (list f64)))) -> (list (list f64))
+    (if (null rows) (reverse acc) (probs-rows (cdr rows) (cons (logits-to-probs (car rows)) acc))))
+
+  ;; Computes analytical (fp32-param-bytes . active-param-bytes) for any served model type and engine.
+  (def model-param-memory-bytes ((model-type sym) (cfg any) (shapes (map str (list i64)))
+                                 (engine sym)) -> (pair i64 i64)
+    (if (eq model-type 'dlrm)
+      (dlrm-param-memory-bytes cfg engine)
+      (let ((fp (shapes-fp32-bytes shapes (map-keys shapes) 0)))
+        (cons fp fp))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Live Two-Stage /v1/recommend: config, request parsing and candidate ranking
+  ;; ---------------------------------------------------------------------------
+
+  ;; Recommend stage configuration: ANN index file, ranker sparse slot receiving candidate IDs, candidate cap,
+  ;; optional feature-preparation spec and the ranker sparse slots its sparse outputs fill (in order).
+  (struct RecommendCfg
+    (ann-index str)
+    (cand-slot i64)
+    (k-max i64)
+    (spec (? fp/FeatureSpec))
+    (fp-sparse-slots (list i64)))
+
+  ;; Parsed /v1/recommend request.
+  (struct RecommendReq
+    (request-id str)
+    (query (list f64))
+    (k i64)
+    (top-n i64)
+    (filter-ids (? (list i64)))
+    (has-filter bool)
+    (nprobe i64)
+    (ef i64)
+    (features (map str any))
+    (dense (? (list f64)))
+    (sparse (? (list (list i64)))))
+
+  ;; True iff an ANN index path can be embedded in a daemon V1 command line: no ASCII control byte (so no
+  ;; CR/LF/TAB command injection) and no space (the daemon tokenizes on whitespace).
+  (def recommend-path-wire-safe-p ((p str)) -> bool
+    (and (no-ctl-bytes-loop p 0 (len p)) (fx< (string-find p " " 0) 0)))
+
+  ;; Parses a manifest / CLI recommend config map into (ok . RecommendCfg); ann-path (the operator's CLI flag)
+  ;; overrides "ann_index". A manifest path must stay inside the bundle: relative, with no ".." segment.
+  (def parse-recommend-config-map ((m any) (ann-path str) (num-sparse i64) (max-batch i64)) -> (pair sym any)
+    (let* ((mm (if (mapp m) m (make-map)))
+           (path (if (fx> (len ann-path) 0) ann-path (map-get-or mm "ann_index" "")))
+           (slot (map-get-or mm "candidate_feature" (if (fx> num-sparse 1) 1 0)))
+           (kmax (map-get-or mm "k_max" max-batch))
+           (fpm (map-get-or mm "featprep" nil)))
+      (cond
+        ((not (and (stringp path) (fx> (len path) 0))) (cons 'err "recommend: missing 'ann_index' path"))
+        ((not (recommend-path-wire-safe-p path))
+         (cons 'err "recommend: 'ann_index' must not contain whitespace or control characters"))
+        ((and (fx= (len ann-path) 0) (or (strx/starts-with path "/") (has-dotdot-seg-loop (strx/split-char path 47))))
+         (cons 'err "recommend: manifest 'ann_index' must be a relative path inside the bundle (no leading '/' or '..')"))
+        ((not (int-in-range-p slot 0 (fx- num-sparse 1)))
+         (cons 'err "recommend: 'candidate_feature' must index a ranker sparse feature"))
+        ((not (int-in-range-p kmax 1 65536)) (cons 'err "recommend: 'k_max' must be in [1, 65536]"))
+        ((null fpm)
+         (cons 'ok (make-recommendcfg path slot (if (fx> kmax max-batch) max-batch kmax) nil nil)))
+        ((not (mapp fpm)) (cons 'err "recommend: 'featprep' must be an object"))
+        (t
+         (let* ((dv (map-get-or fpm "dense" (list-to-vec nil)))
+                (sv (map-get-or fpm "sparse" (list-to-vec nil)))
+                (slv (map-get-or fpm "sparse_slots" (list-to-vec nil)))
+                (rd (if (vecp dv) (parse-fp-list dv 0 t nil) (cons 'err "recommend: featprep 'dense' must be an array")))
+                (rsp (if (vecp sv) (parse-fp-list sv 0 nil nil) (cons 'err "recommend: featprep 'sparse' must be an array")))
+                (rsl (if (vecp slv) (parse-sparse-bag-loop slv 0 (len slv) num-sparse 0 nil)
+                       (cons 'err "recommend: featprep 'sparse_slots' must be an array"))))
+           (cond
+             ((eq (car rd) 'err) rd)
+             ((eq (car rsp) 'err) rsp)
+             ((eq (car rsl) 'err) rsl)
+             ((not (fx= (len (cdr rsl)) (len (cdr rsp))))
+              (cons 'err "recommend: featprep 'sparse_slots' must match its sparse outputs"))
+             ((key-in-list-p (str slot) (map-str-list (cdr rsl) nil))
+              (cons 'err "recommend: featprep may not fill the candidate slot"))
+             (t
+              (let ((spec (fp/make-featurespec (cdr rd) (cdr rsp))))
+                (if (fp/feature-spec-valid-p spec)
+                  (cons 'ok (make-recommendcfg path slot (if (fx> kmax max-batch) max-batch kmax) spec (cdr rsl)))
+                  (cons 'err "recommend: featprep spec is invalid"))))))))))
+
+  ;; Parses one /v1/recommend body against the index dimension d and candidate cap k-max.
+  (def parse-recommend-request ((json-str str) (d i64) (k-max i64)) -> (pair sym any)
+    (let ((jr (sjson/decode json-str)))
+      (cond
+        ((eq (car jr) 'err) (cons 'err (cat "invalid JSON: " (str (cdr jr)))))
+        ((not (mapp (cdr jr))) (cons 'err "request body must be a JSON object"))
+        (t
+         (let* ((m (cdr jr))
+                (unknown (find-unknown-key (map-keys m) (list "request_id" "query" "k" "top_n" "filter_ids" "nprobe"
+                                                              "ef" "features" "dense" "sparse")))
+                (rid (map-get-or m "request_id" ""))
+                (qv (map-get-or m "query" nil))
+                (k (map-get-or m "k" k-max))
+                (top (map-get-or m "top_n" (if (int-in-range-p k 1 k-max) k k-max)))
+                (np (map-get-or m "nprobe" 8))
+                (ef (map-get-or m "ef" 64))
+                (feats (map-get-or m "features" (make-map))))
+           (cond
+             ((not (null unknown)) (cons 'err (cat "unknown request field: " unknown)))
+             ((not (stringp rid)) (cons 'err "'request_id' must be a string"))
+             ((not (and (vecp qv) (fx= (len qv) d))) (cons 'err (cat "'query' must be an array of " (str d) " numbers")))
+             ((not (int-in-range-p k 1 k-max)) (cons 'err (cat "'k' must be in [1, " (str k-max) "]")))
+             ((not (int-in-range-p top 1 k)) (cons 'err "'top_n' must be in [1, k]"))
+             ((not (int-in-range-p np 1 65536)) (cons 'err "'nprobe' must be in [1, 65536]"))
+             ((not (int-in-range-p ef 1 65536)) (cons 'err "'ef' must be in [1, 65536]"))
+             ((not (mapp feats)) (cons 'err "'features' must be an object"))
+             (t
+              (let* ((rq (parse-dense-loop qv 0 (len qv) nil))
+                     (rf (if (has m "filter_ids") (parse-id-vec (get m "filter_ids") 1048576 "filter_ids") (cons 'ok nil)))
+                     (rdn (if (has m "dense")
+                            (if (vecp (get m "dense")) (parse-dense-loop (get m "dense") 0 (len (get m "dense")) nil)
+                              (cons 'err "'dense' must be an array"))
+                            (cons 'ok nil)))
+                     (rsp (if (has m "sparse")
+                            (if (vecp (get m "sparse")) (parse-bags-vec (get m "sparse") 0 nil) (cons 'err "'sparse' must be an array"))
+                            (cons 'ok nil))))
+                (cond
+                  ((eq (car rq) 'err) rq)
+                  ((eq (car rf) 'err) rf)
+                  ((eq (car rdn) 'err) rdn)
+                  ((eq (car rsp) 'err) rsp)
+                  (t (cons 'ok (make-recommendreq rid (cdr rq) k top (cdr rf) (has m "filter_ids") np ef feats
+                                                  (cdr rdn) (cdr rsp)))))))))))))
+
+  ;; Builds ranker items for the retrieved candidate IDs: each item copies the context dense row and bags and
+  ;; places its candidate ID alone in the candidate slot.
+  (def build-recommend-items ((cands (list i64)) (dense (list f64)) (bags (list (list i64))) (slot i64)
+                              (acc (list PredictItem))) -> (list PredictItem)
+    (if (null cands)
+      (reverse acc)
+      (build-recommend-items (cdr cands) dense bags slot
+                             (cons (make-predictitem dense (replace-nth-bag bags slot (list (car cands)) 0 nil)) acc))))
+
+  ;; Fills context bags: request bags (or empty) padded to num-sparse, then featprep bags at their slots.
+  (def merge-context-bags ((req-bags (? (list (list i64)))) (num-sparse i64) (fp-slots (list i64))
+                           (fp-bags (list (list i64)))) -> (list (list i64))
+    (fill-fp-bags (pad-bags (if (null req-bags) nil req-bags) num-sparse 0 nil) fp-slots fp-bags))
+
+  ;; Formats the /v1/recommend response: top-n candidates sorted by ranker score.
+  (def format-recommend-response ((rid str) (ids (list i64)) (anns (list f64)) (scores (list f64)) (top-n i64)
+                                  (version i64) (retrieval-us i64) (ranking-us i64)) -> str
+    (let ((ranked (take-n (rank-loop ids anns scores) top-n nil)))
+      (cat "{\"request_id\":\"" (sjson/json-escape rid) "\",\"bundle_version\":" (str version)
+           ",\"num_retrieved\":" (str (len ids))
+           ",\"retrieval_us\":" (str retrieval-us) ",\"ranking_us\":" (str ranking-us)
+           ",\"candidates\":[" (string-join (map-fmt-cands ranked nil) ",") "]}"))))
