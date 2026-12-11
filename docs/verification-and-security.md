@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **179** Lean 4 proof files prove **9,487 public / 11,774 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **179** Lean 4 proof files prove **9,502 public / 11,789 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -668,9 +668,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienGames:**
   - **Directory / Files:** [`bench/verify/game/`](../bench/verify/game/) (`GameExtracted`, `GameProofs`)
   - **Files:** 2
-  - **Public Theorems:** 75
-  - **Total Theorems:** 82
-  - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback,math3d_guard,net_frame_guard,audio_guard,cam3d_guard,lockstep_guard}.aln` + 75 Init-only theorems covering fixed-timestep bounds G-P1, AGIN/AGDL binary framing G-P2, AGMP v1 fuel/depth/IEEE-754 canonicalizer G-P3, AGST v1 snapshot envelope bounds G-P4, deterministic rollback & ghost replay safety G-P5, 3D projection near-plane & budget safety G-P6, rollback P2P packet framing & horizon bounds G-P7, AudioWorklet audio_rt synth64 bounds G-P8, 6-DOF camera/ring/particle bounds G-P9, and cross-ISA replay/ring lockstep invariants G-P10; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
+  - **Public Theorems:** 90
+  - **Total Theorems:** 97
+  - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback,math3d_guard,net_frame_guard,audio_guard,cam3d_guard,lockstep_guard,agmp_v2_guard,depth3d_guard}.aln` + 90 Init-only theorems covering fixed-timestep bounds G-P1, AGIN/AGDL binary framing G-P2, AGMP v1 fuel/depth/IEEE-754 canonicalizer G-P3, AGST v1 snapshot envelope bounds G-P4, deterministic rollback & ghost replay safety G-P5, 3D projection near-plane & budget safety G-P6, rollback P2P packet framing & horizon bounds G-P7, AudioWorklet audio_rt synth64 bounds G-P8, 6-DOF camera/ring/particle bounds G-P9, cross-ISA replay/ring lockstep invariants G-P10, AGMP v2 reactive conditional/telemetry/desugaring bounds G-P11, and WebGL2 hardware Z-buffer/point-light/boss-arena bounds G-P12; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
 - **AlienKey Credential Vault & Blind Agent Auth:**
   - **Directory / Files:** [`bench/verify/vault/`](../bench/verify/vault/) (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`, `OsVaultSmExtracted`, `OsVaultStateSafety`, `OsVaultV2Extracted`, `OsVaultV2Safety`, `OsVaultV2SmExtracted`, `OsVaultV2StateSafety`)
   - **Files:** 11
@@ -680,8 +680,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **179**
-  - **Public Theorems:** **9,487**
-  - **Total Theorems:** **11,774**
+  - **Public Theorems:** **9,502**
+  - **Total Theorems:** **11,789**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

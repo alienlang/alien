@@ -22,8 +22,15 @@ async function verifyStudioPageAndShareLinks() {
   assert.ok(!html.includes('innerHTML'), 'studio must not use innerHTML');
   assert.ok(html.includes('Chaos Director'), 'studio must expose serverless Chaos Director');
   assert.ok(html.includes('auto-sliders') && html.includes('setSynthPatch'), 'studio must wire auto-sliders & AGMP v2 live audio synth patching');
-  assert.ok(html.includes('aether_drift_3d'), 'studio must support Game #8 Aether Drift 3D');
+  assert.ok(html.includes('aether_drift_3d') && html.includes('void_sentinel_3d'), 'studio must support Games #8 & #9');
+  assert.ok(html.includes('Reactive Combo') && html.includes('(tel combo)') && html.includes('(pulse '), 'studio must include AGMP v2 reactive presets');
   assert.ok(html.includes('res.mutatorGen') && !html.includes('res.activeMutatorGen'), 'studio must read validateAgdl res.mutatorGen');
+
+  // Verify Mobile PWA manifest & offline Service Worker
+  const pwaManifest = JSON.parse(fs.readFileSync(path.join(SITE, 'manifest.webmanifest'), 'utf8'));
+  assert.equal(pwaManifest.display, 'standalone', 'PWA manifest must declare standalone display');
+  const swSrc = fs.readFileSync(path.join(SITE, 'sw.js'), 'utf8');
+  assert.ok(swSrc.includes('void_sentinel_3d.wasm') && swSrc.includes('aether_drift_3d.wasm') && swSrc.includes('self.location.origin'), 'SW must cache all 9 games and restrict to same-origin');
 
   const fp = new FramePacer(64);
   for (let i = 0; i < 64; i++) fp.record(i % 16 === 0 ? 24.5 : 16.6);
@@ -71,15 +78,17 @@ function verifyCanvas2DHardening() {
   assert.ok(fillCalls <= 256, `starfield must cap at 256 draws, got ${fillCalls}`);
 }
 
-async function verifyAll8GamesBootAndDeterministicHash() {
-  const games = ['plasma_rift', 'hyperion_3d', 'aether_drift_3d', 'saucer_breaker', 'nebula_drop', 'swarm_gliese', 'kepler_dash', 'titan_defense'];
+async function verifyAll9GamesBootAndDeterministicHash() {
+  const games = ['plasma_rift', 'hyperion_3d', 'aether_drift_3d', 'void_sentinel_3d', 'saucer_breaker', 'nebula_drop', 'swarm_gliese', 'kepler_dash', 'titan_defense'];
   const hashes = {};
+  let depthTrisSeen = 0;
   for (const id of games) {
     const wasmBytes = fs.readFileSync(path.join(SITE, `${id}/${id}.wasm`));
     const h1 = new AlienGameHost({ seed: 133742, vw: 360, vh: 560 });
     const h2 = new AlienGameHost({ seed: 133742, vw: 360, vh: 560 });
     await h1.boot(wasmBytes, `${id}-1`);
     await h2.boot(wasmBytes, `${id}-2`);
+    let lastFrame = null;
     for (let t = 1; t <= 45; t++) {
       const agin = encodeAgin({
         tick: t, dtUs: 16667,
@@ -88,8 +97,28 @@ async function verifyAll8GamesBootAndDeterministicHash() {
         ptrX: 80 + ((t * 17) % 200), ptrY: 380, ptrFlags: (t % 3) === 0 ? 1 : 0,
         vw: 360, vh: 560
       });
-      await h1.stepAndRender(agin, 16667);
+      lastFrame = await h1.stepAndRender(agin, 16667);
       await h2.stepAndRender(agin, 16667);
+    }
+    if (id === 'void_sentinel_3d' && lastFrame && lastFrame.dv) {
+      let off = 40;
+      const end = Math.min(lastFrame.totalBytes, lastFrame.dv.byteLength);
+      while (off + 4 <= end) {
+        const hdr = lastFrame.dv.getUint32(off, true);
+        const op = hdr & 255;
+        if (op === 5) {
+          const z16 = (hdr >>> 16) & 65535;
+          if (z16 > 0) depthTrisSeen++;
+          off += 32;
+        } else if (op === 1) off += 8;
+        else if (op === 2 || op === 4 || op === 8) off += 28;
+        else if (op === 3) off += 24;
+        else if (op === 6) off += 24 + ((((hdr >>> 16) & 65535) + 3) & ~3);
+        else if (op === 7 || op === 10 || op === 12) off += 20;
+        else if (op === 9) off += 36;
+        else if (op === 11) off += 12;
+        else break;
+      }
     }
     const s1 = h1.snapshot();
     const s2 = h2.snapshot();
@@ -97,6 +126,7 @@ async function verifyAll8GamesBootAndDeterministicHash() {
     assert.deepEqual(s1, s2, `${id} dual-instance Wasm32 lockstep must be bit-exact`);
     hashes[id] = s1.length;
   }
+  assert.ok(depthTrisSeen >= 32, `Void Sentinel 3D must emit hardware Z-buffered 3D triangles (z16>0), got ${depthTrisSeen}`);
   return hashes;
 }
 
@@ -185,10 +215,10 @@ function verify100kRollbackAndPacketFuzzer() {
 async function main() {
   await verifyStudioPageAndShareLinks();
   verifyCanvas2DHardening();
-  const hashes = await verifyAll8GamesBootAndDeterministicHash();
+  const hashes = await verifyAll9GamesBootAndDeterministicHash();
   const xisa = await verifyCrossIsaLockstep();
   const fuzzed = verify100kRollbackAndPacketFuzzer();
-  console.log(`[PASS] games_w10_studio: /games/studio/ CSP + Auto-Sliders + AudioWorklet Patch + 8/8 games lockstep (${Object.keys(hashes).length}/8) + 100k net fuzzer (${fuzzed} pkts) + cross-ISA ${xisa} verified`);
+  console.log(`[PASS] games_w10_studio: /games/studio/ CSP + AGMP v2 + PWA + Auto-Sliders + AudioWorklet Patch + 9/9 games lockstep (${Object.keys(hashes).length}/9) + Z-buf + 100k net fuzzer (${fuzzed} pkts) + cross-ISA ${xisa} verified`);
 }
 
 main().catch((err) => {

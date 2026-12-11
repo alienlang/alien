@@ -45,6 +45,7 @@
          (pr-wasm (cat wasm-dir "/plasma_rift.wasm"))
          (h3-wasm (cat wasm-dir "/hyperion_3d.wasm"))
          (ad-wasm (cat wasm-dir "/aether_drift_3d.wasm"))
+         (vs-wasm (cat wasm-dir "/void_sentinel_3d.wasm"))
          (livec-wasm (cat wasm-dir "/alien_games_livec.wasm"))
          (sfx-wasm (cat wasm-dir "/adsp_game_sfx.unshared.wasm")))
     (if (not (sh/exec-p alien-bin))
@@ -60,6 +61,7 @@
         (sh/mkdir-p (cat out-dir "/plasma_rift"))
         (sh/mkdir-p (cat out-dir "/hyperion_3d"))
         (sh/mkdir-p (cat out-dir "/aether_drift_3d"))
+        (sh/mkdir-p (cat out-dir "/void_sentinel_3d"))
         (sh/mkdir-p (cat out-dir "/live-remote"))
         (sh/mkdir-p (cat out-dir "/rollback-lab"))
         (sh/mkdir-p (cat out-dir "/studio"))
@@ -71,7 +73,8 @@
                (b2e (if b2d (build-wasm alien-bin "examples/games/plasma_rift/plasma_rift_wasm.aln" pr-wasm) nil))
                (b2f (if b2e (build-wasm alien-bin "examples/games/hyperion_3d/hyperion_3d_wasm.aln" h3-wasm) nil))
                (b2g (if b2f (build-wasm alien-bin "examples/games/aether_drift_3d/aether_drift_3d_wasm.aln" ad-wasm) nil))
-               (b3 (if b2g (build-wasm alien-bin "examples/games/livec/agmp_livec_wasm.aln" livec-wasm) nil))
+               (b2h (if b2g (build-wasm alien-bin "examples/games/void_sentinel_3d/void_sentinel_3d_wasm.aln" vs-wasm) nil))
+               (b3 (if b2h (build-wasm alien-bin "examples/games/livec/agmp_livec_wasm.aln" livec-wasm) nil))
                (rsfx (if b3 (sh/exec-cmd (list alien-run "tools/scripts/emit-game-sfx.aln" sfx-wasm) "") (list 1 "" "skipped")))
                (b4 (and b3 (fx= (at rsfx 0) 0))))
           (if (not b4)
@@ -85,6 +88,9 @@
                    (ok2f (copy-file-checked "ext/game/web/plasma_rift.html" (cat out-dir "/plasma_rift/index.html")))
                    (ok2g (copy-file-checked "ext/game/web/hyperion_3d.html" (cat out-dir "/hyperion_3d/index.html")))
                    (ok2g2 (copy-file-checked "ext/game/web/aether_drift_3d.html" (cat out-dir "/aether_drift_3d/index.html")))
+                   (ok2g3 (copy-file-checked "ext/game/web/void_sentinel_3d.html" (cat out-dir "/void_sentinel_3d/index.html")))
+                   (ok2pwa1 (copy-file-checked "ext/game/web/manifest.webmanifest" (cat out-dir "/manifest.webmanifest")))
+                   (ok2pwa2 (copy-file-checked "ext/game/web/sw.js" (cat out-dir "/sw.js")))
                    (ok2h (copy-file-checked "ext/game/web/live_remote.html" (cat out-dir "/live-remote/index.html")))
                    (ok2i (copy-file-checked "ext/game/web/rollback_lab.html" (cat out-dir "/rollback-lab/index.html")))
                    (ok2j (copy-file-checked "ext/game/web/games_studio.html" (cat out-dir "/studio/index.html")))
@@ -119,10 +125,12 @@
                    (ok9f (copy-file-checked pr-wasm (cat out-dir "/plasma_rift/plasma_rift.wasm")))
                    (ok9g (copy-file-checked h3-wasm (cat out-dir "/hyperion_3d/hyperion_3d.wasm")))
                    (ok9h (copy-file-checked ad-wasm (cat out-dir "/aether_drift_3d/aether_drift_3d.wasm")))
+                   (ok9i (copy-file-checked vs-wasm (cat out-dir "/void_sentinel_3d/void_sentinel_3d.wasm")))
+                   (_ (copy-file-optional "docs/assets/alien-games-3d-aether-drift.gif" (cat out-dir "/assets/alien-games-3d-aether-drift.gif")))
                    (ok10 (copy-file-checked livec-wasm (cat out-dir "/assets/alien_games_livec.wasm")))
                    (ok11 (copy-file-checked "ext/game/web/game_mutator_worker.mjs" (cat out-dir "/assets/game_mutator_worker.mjs")))
                    (ok12 (copy-file-checked sfx-wasm (cat out-dir "/assets/adsp_game_sfx.unshared.wasm"))))
-              (if (not (and ok1 ok2 ok2b ok2c ok2d ok2e ok2f ok2g ok2g2 ok2h ok2i ok2j ok3 ok3a ok3b ok3b2 ok3c ok3d ok3e ok3f ok4 ok5 ok6 ok7 ok8 ok8a ok8b ok8c ok8d ok8e ok8f ok8g ok8h ok9 ok9b ok9c ok9d ok9e ok9f ok9g ok9h ok10 ok11 ok12))
+              (if (not (and ok1 ok2 ok2b ok2c ok2d ok2e ok2f ok2g ok2g2 ok2g3 ok2pwa1 ok2pwa2 ok2h ok2i ok2j ok3 ok3a ok3b ok3b2 ok3c ok3d ok3e ok3f ok4 ok5 ok6 ok7 ok8 ok8a ok8b ok8c ok8d ok8e ok8f ok8g ok8h ok9 ok9b ok9c ok9d ok9e ok9f ok9g ok9h ok9i ok10 ok11 ok12))
                 (progn (print "[FAIL] build-games-site: missing required asset file") 1)
                 (let ((sb-b (len (read-file sb-wasm)))
                       (nd-b (len (read-file nd-wasm)))
@@ -132,6 +140,7 @@
                       (pr-b (len (read-file pr-wasm)))
                       (h3-b (len (read-file h3-wasm)))
                       (ad-b (len (read-file ad-wasm)))
+                      (vs-b (len (read-file vs-wasm)))
                       (l-b (len (read-file livec-wasm)))
                       (a-b (len (read-file sfx-wasm))))
                   (write-file (cat out-dir "/manifest.json")
@@ -140,7 +149,8 @@
                          ",\"games\":[{\"id\":\"plasma_rift\",\"title\":\"Plasma Rift (2D HDR)\",\"path\":\"./plasma_rift/\",\"wasm_bytes\":"
                          (str pr-b) "},{\"id\":\"hyperion_3d\",\"title\":\"Hyperion 3D\",\"path\":\"./hyperion_3d/\",\"wasm_bytes\":"
                          (str h3-b) "},{\"id\":\"aether_drift_3d\",\"title\":\"Aether Drift 3D\",\"path\":\"./aether_drift_3d/\",\"wasm_bytes\":"
-                         (str ad-b) "},{\"id\":\"saucer_breaker\",\"title\":\"Saucer Breaker\",\"path\":\"./saucer_breaker/\",\"wasm_bytes\":"
+                         (str ad-b) "},{\"id\":\"void_sentinel_3d\",\"title\":\"Void Sentinel 3D\",\"path\":\"./void_sentinel_3d/\",\"wasm_bytes\":"
+                         (str vs-b) "},{\"id\":\"saucer_breaker\",\"title\":\"Saucer Breaker\",\"path\":\"./saucer_breaker/\",\"wasm_bytes\":"
                          (str sb-b) "},{\"id\":\"nebula_drop\",\"title\":\"Nebula Drop\",\"path\":\"./nebula_drop/\",\"wasm_bytes\":"
                          (str nd-b) "},{\"id\":\"swarm_gliese\",\"title\":\"Swarm of Gliese\",\"path\":\"./swarm_gliese/\",\"wasm_bytes\":"
                          (str sg-b) "},{\"id\":\"kepler_dash\",\"title\":\"Kepler Dash\",\"path\":\"./kepler_dash/\",\"wasm_bytes\":"
@@ -148,7 +158,7 @@
                          (str td-b) "}]}\n"))
                   (print (cat "[PASS] build-games-site: built " out-dir
                               " (plasma_rift=" (str pr-b) " B, hyperion_3d=" (str h3-b)
-                              " B, aether_drift_3d=" (str ad-b)
+                              " B, aether_drift_3d=" (str ad-b) " B, void_sentinel_3d=" (str vs-b)
                               " B, saucer_breaker=" (str sb-b) " B, nebula_drop=" (str nd-b)
                               " B, swarm_gliese=" (str sg-b) " B, kepler_dash=" (str kd-b)
                               " B, titan_defense=" (str td-b) " B, livec=" (str l-b) " B, audio_rt_sfx=" (str a-b) " B)"))
