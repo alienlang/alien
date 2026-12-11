@@ -253,7 +253,7 @@ fun xaDwlInvWalk(wl: Any?, fname: Any?, pnames: Any?, inv: Any?, mut: Any?): Any
                     hn == "quote" -> {
                         return xaDwlInvWalk(rest, fname, pnames, inv, mut)
                     }
-                    hn == "setq" -> {
+                    (hn == "setq" || hn == "__xa_setq") -> {
                         val vs = if (pairp(args) && symbolp(args.first)) symbolToString(args.first) else null
                         val idx = if (vs != null && !sh.containsKey(vs)) xaDwlParamIdx(vs, pnames, 0L) else -1L
                         val bit = if (idx >= 0L && idx < 30L) xaDwlBit(idx) else 0L
@@ -262,7 +262,7 @@ fun xaDwlInvWalk(wl: Any?, fname: Any?, pnames: Any?, inv: Any?, mut: Any?): Any
                         val wl1 = if (pairp(args)) xaDwlInvPushExprs(args.second, sh, rest) else rest
                         return xaDwlInvWalk(wl1, fname, pnames, inv1, mut1)
                     }
-                    hn == "let" -> {
+                    (hn == "let" || hn == "par-let") -> {
                         if (pairp(args)) {
                             val lr = xaDwlInvPushLet(args.first, sh, rest, sh)
                             val wl1 = xaDwlInvPushExprs(args.second, lr.second, lr.first)
@@ -288,7 +288,7 @@ fun xaDwlInvWalk(wl: Any?, fname: Any?, pnames: Any?, inv: Any?, mut: Any?): Any
                             return xaDwlInvWalk(rest, fname, pnames, inv, mut)
                         }
                     }
-                    (hn == "mv-let" || hn == "multiple-value-bind") -> {
+                    (hn == "mv-let" || hn == "bind" || hn == "multiple-value-bind") -> {
                         if (pairp(args) && pairp(args.second)) {
                             val wl1 = Pair(Pair(cadr(args), sh), rest)
                             val wl2 = xaDwlInvPushExprs(cddr(args), xaDwlShAddList(args.first, sh), wl1)
@@ -966,7 +966,7 @@ fun xaDwlA64FpMemOps(w: Any?, x16o: Any?, x17o: Any?, loadP: Any?): Any? {
             (w and 4292873216L) == (if (loadP != null) 4164943872L else 4160749568L) -> {
                 val imm9 = (w shr 12L) and 511L
                 val d = boff + (if (imm9 >= 256L) imm9 - 512L else imm9)
-                if (rt < 31L) {
+                if (!(loadP != null) || rt < 31L) {
                     return listOf(Pair(rt, d))
                 } else {
                     return null
@@ -974,7 +974,7 @@ fun xaDwlA64FpMemOps(w: Any?, x16o: Any?, x17o: Any?, loadP: Any?): Any? {
             }
             (w and 4290772992L) == (if (loadP != null) 4181721088L else 4177526784L) -> {
                 val d = boff + (8L * ((w shr 10L) and 4095L))
-                if (rt < 31L) {
+                if (!(loadP != null) || rt < 31L) {
                     return listOf(Pair(rt, d))
                 } else {
                     return null
@@ -983,8 +983,8 @@ fun xaDwlA64FpMemOps(w: Any?, x16o: Any?, x17o: Any?, loadP: Any?): Any? {
             (w and 4290772992L) == (if (loadP != null) 2839543808L else 2835349504L) -> {
                 val imm7 = (w shr 15L) and 127L
                 val d = boff + (8L * (if (imm7 >= 64L) imm7 - 128L else imm7))
-                val a1 = if (rt2 < 31L) listOf(Pair(rt2, d + 8L)) else null
-                if (rt < 31L) {
+                val a1 = if (!(loadP != null) || rt2 < 31L) listOf(Pair(rt2, d + 8L)) else null
+                if (!(loadP != null) || rt < 31L) {
                     return Pair(Pair(rt, d), a1)
                 } else {
                     return a1
@@ -1193,7 +1193,7 @@ fun xaDwlApplySpills(mask: Any?, slots: Any?, spills: Any?): Any? {
         val r = sp.first
         val d = sp.second
         val s1 = xaDwlSlotKillRng(slots, d, d + 8L, null)
-        val s2 = if (!((mask and xaDwlBit(r)) == 0L)) xaDwlSlotAdd(s1, d, null) else s1
+        val s2 = if (r >= 0L && r < 31L && !((mask and xaDwlBit(r)) == 0L)) xaDwlSlotAdd(s1, d, null) else s1
         return xaDwlApplySpills(mask, s2, spills.second)
     }
 }

@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 252 fns, 0 structs | 41 effectful]
-// effects: sys-exec=9, spawn=1
+// [Alien pure view (rust) | 245 fns, 0 structs | 37 effectful]
+// effects: sys-exec=6, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3554,42 +3554,9 @@ fn xal_macho_idx_field(idxs: Vec<i64>, fvec: Vec<Val>, slot: i64, acc: XalStrLis
     }
 }
 
-/// Push repeated `flag val` pairs onto `acc` in original list order.
-// local
-fn xal_dbg_push_kv_loop(flag: String, xs: XalStrList, acc: XalStrList) -> XalStrList {
-    if xs.is_none() {
-        reverse(acc)
-    } else {
-        xal_dbg_push_kv_loop(flag, tail(xs), cons(head(xs), cons(flag, acc)))
-    }
-}
-
-/// Push repeated `--debug-map OLD=NEW` pairs onto `acc` preserving exact CLI order.
-// local
-fn xal_dbg_push_map_loop(ps: Vec<XalStrPair>, acc: XalStrList) -> XalStrList {
-    if ps.is_none() {
-        reverse(acc)
-    } else {
-        let p = head(ps);
-        xal_dbg_push_map_loop(tail(ps), cons(concat(head(p), "=", tail(p)), cons("--debug-map", acc)))
-    }
-}
-
-/// Build `xa-compile-air-obj-cli` `-g` flags (`--debug-comp-dir`, `--debug-src`, `--debug-map`), or nil when `-g` is off.
-pub fn xal_dbg_obj_cli_flags(tc_mode: String, cwd: String, dbg_srcs: XalStrList) -> XalStrList {
-    if (!al_truthy(&(xal_dbg_mode_p(tc_mode)))) {
-        None
-    } else {
-        let pmaps = xal_dbg_extract_maps(tc_mode, 0, None);
-        let s_flags = xal_dbg_push_kv_loop("--debug-src", dbg_srcs, None);
-        let m_flags = xal_dbg_push_map_loop(pmaps, None);
-        append(vec!["--debug-comp-dir", cwd], append(s_flags, m_flags))
-    }
-}
-
 /// Build `xa-compile-air-obj-cli` argv for whole-program Mach-O arm64 compilation, forwarding all supported flags.
 // local
-fn xal_macho_obj_argv(comp_bin: String, tc_mode: String, in_flag: String, in_val: String, out_obj: String, cwd: String, dbg_srcs: XalStrList) -> XalStrList {
+fn xal_macho_obj_argv(comp_bin: String, tc_mode: String, in_flag: String, in_val: String, out_obj: String) -> XalStrList {
     let b0 = vec![
         comp_bin,
         "--call",
@@ -3616,9 +3583,7 @@ fn xal_macho_obj_argv(comp_bin: String, tc_mode: String, in_flag: String, in_val
     let dp = xal_a64_dp_dd_flag(tc_mode);
     let b5 = (if al_truthy(&(lse)) { append(b4, vec![lse]) } else { b4 });
     let b6 = (if al_truthy(&(dp)) { append(b5, vec![dp]) } else { b5 });
-    let dflags = xal_dbg_obj_cli_flags(tc_mode, cwd, dbg_srcs);
-    let b7 = (if al_truthy(&(dflags)) { append(b6, dflags) } else { b6 });
-    append(b7, vec![in_flag, in_val])
+    append(b6, vec![in_flag, in_val])
 }
 
 /// Join manifest file paths with trailing newlines for temporary ordered compilation manifests.
@@ -3655,7 +3620,7 @@ fn xal_macho_exe_out_path(out_path: String) -> String {
 
 /// Build deterministic JSON link plan describing the cached Mach-O `.o` object, BSD archive, and Apple `clang` command.
 // local
-fn xal_macho_link_plan_json(out_path: String, obj_path: String, parse_hits: i64, parse_misses: i64, obj_hit: bool, dbg_p: bool) -> String {
+fn xal_macho_link_plan_json(out_path: String, obj_path: String, parse_hits: i64, parse_misses: i64, obj_hit: bool) -> String {
     let exe_out = xal_macho_exe_out_path(out_path);
     let cmd = vec!["clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", exe_out];
     bytes_concat(
@@ -3682,9 +3647,6 @@ fn xal_macho_link_plan_json(out_path: String, obj_path: String, parse_hits: i64,
             ",\n",
             "  \"obj_hit\": ",
             (if al_truthy(&(obj_hit)) { "true" } else { "false" }),
-            ",\n",
-            "  \"debug\": ",
-            (if al_truthy(&(dbg_p)) { "true" } else { "false" }),
             "\n",
             "}\n"
         ]
@@ -3755,25 +3717,7 @@ fn xal_macho_stage_srcs(idxs: Vec<i64>, fvec: Vec<Val>, src_map: Val, stage_dir:
 // !caps: (!io !fs !exec !try)
 fn xal_macho_ensure_obj(topo_idxs: Vec<i64>, fvec: Vec<Val>, ordered_hashes: XalStrList, src_map: Val, compiler: Vec<Val>, tc_mode: String, cache_dir: String) -> Val {
     let comp_key = al_at(compiler, 1);
-    let dbg_p = xal_dbg_mode_p(tc_mode);
-    let cwd = (if al_truthy(&(dbg_p)) { xal_dbg_cwd() } else { "" });
-    let abs_paths = if al_truthy(&(dbg_p)) {
-        xal_dbg_abs_paths(cwd, xal_macho_idx_field(topo_idxs, fvec, 1, None), None)
-    } else {
-        None
-    };
-    let dbg_srcs = (if al_truthy(&(dbg_p)) { reverse(abs_paths) } else { None });
-    let okey = if al_truthy(&(dbg_p)) {
-        xal_hash16_multi(cons(
-            "macho-obj-dbg-v1",
-            cons(
-                comp_key,
-                cons("aarch64-apple-darwin", cons(tc_mode, cons(cwd, append(abs_paths, ordered_hashes))))
-            )
-        ))
-    } else {
-        xal_hash16_multi(cons("macho-obj-v2", cons(comp_key, cons("aarch64-apple-darwin", cons(tc_mode, ordered_hashes)))))
-    };
+    let okey = xal_hash16_multi(cons("macho-obj-v2", cons(comp_key, cons("aarch64-apple-darwin", cons(tc_mode, ordered_hashes)))));
     let obj_path = xal_path_join(cache_dir, concat("macho_", okey, ".o"));
     let sha_path = xal_path_join(cache_dir, concat("macho_", okey, ".sha256"));
     let c_obj = xal_read_input(obj_path);
@@ -3819,7 +3763,7 @@ fn xal_macho_ensure_obj(topo_idxs: Vec<i64>, fvec: Vec<Val>, ordered_hashes: Xal
                     } else {
                         None
                     };
-                    let argv = xal_macho_obj_argv(comp_bin, tc_mode, (if al_truthy(&(tmp_man)) { "--aln-manifest" } else { "--file" }), (if al_truthy(&(tmp_man)) { tmp_man } else { head(staged_paths) }), tmp_obj, cwd, dbg_srcs);
+                    let argv = xal_macho_obj_argv(comp_bin, tc_mode, (if al_truthy(&(tmp_man)) { "--aln-manifest" } else { "--file" }), (if al_truthy(&(tmp_man)) { tmp_man } else { head(staged_paths) }), tmp_obj);
                     let ex = sys_exec(argv, "");
                     if al_truthy(&(tmp_man)) {
                         sys_unlink(tmp_man);
@@ -3975,160 +3919,6 @@ fn xal_macho_publish_pair(out_path: String, ar_bytes: String, plan_p: String, pl
     }
 }
 
-/// True when `p` is an absolute path to a regular executable file accessible via `sys-stat`.
-// local
-// !caps: (!fs-ro !try)
-fn xal_darwin_exec_file_p(p: String) -> bool {
-    if stringp(p) {
-        if (p.len() > 0) {
-            if (al_at(p, 0) == 47) {
-                {
-                    let st = xal_stat_quiet(p);
-                    (pairp(st) && (((nth(2, st) & 61440) == 32768) && (!((nth(2, st) & 73) == 0))))
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-/// Locate `dsymutil` via absolute executable `$DSYMUTIL`, `/usr/bin/dsymutil`, `/opt/llvm/bin/dsymutil`, or `PATH`, returning `""` if absent.
-// local
-// !caps: (!fs-ro !exec !try)
-fn xal_darwin_find_dsymutil() -> String {
-    let ev = xal_getenv("DSYMUTIL");
-    if (stringp(ev) && al_truthy(&(xal_darwin_exec_file_p(ev)))) {
-        ev
-    } else if al_truthy(&(xal_darwin_exec_file_p("/usr/bin/dsymutil"))) {
-        "/usr/bin/dsymutil"
-    } else if al_truthy(&(xal_darwin_exec_file_p("/opt/llvm/bin/dsymutil"))) {
-        "/opt/llvm/bin/dsymutil"
-    } else {
-        let r = sys_exec(vec!["/bin/sh", "-c", "command -v dsymutil 2>/dev/null || true"], "");
-        let o0 = (if (head(r) == 0) { head(tail(r)) } else { "" });
-        let n = o0.len();
-        let o = if ((n > 1) && (al_at(o0, al_wrap((n - 1))) == 10)) {
-            (&o0[0..al_wrap((n - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        } else {
-            o0
-        };
-        if al_truthy(&(xal_darwin_exec_file_p(o))) {
-            o
-        } else {
-            ""
-        }
-    }
-}
-
-/// Run `dsymutil` inside the private staging dir, verify success, then publish `<out>` and `<out>.dSYM` safely.
-// local
-// !caps: (!fs !exec !try)
-fn xal_darwin_finish_dsym(dsymutil: String, staged_exe: String, staged_dsym: String, staged_obj: String, out_dst: String) -> Val {
-    let dsym_dst = concat(out_dst, ".dSYM");
-    let dx = sys_exec(vec![dsymutil, "-o", staged_dsym, staged_exe], "");
-    xa_try(
-        (|| {
-            sys_unlink(staged_obj)
-        })
-    );
-    if (!(head(dx) == 0)) {
-        concat("dsymutil failed: ", nth(2, dx), head(tail(dx)))
-    } else if xal_stat_quiet(staged_dsym).is_none() {
-        concat("dsymutil did not produce expected bundle: ", dsym_dst)
-    } else if al_truthy(&(xal_lstat_symlink_p(out_dst))) {
-        concat("Refusing symlinked Darwin output: ", out_dst)
-    } else if al_truthy(&({
-        let ost = xal_lstat_or_err(out_dst);
-        (if pairp(ost) { nth(3, ost) } else { None })
-    })) {
-        concat("Darwin output is a directory: ", out_dst)
-    } else if al_truthy(&(xal_lstat_symlink_p(dsym_dst))) {
-        concat("Refusing symlinked dSYM output: ", dsym_dst)
-    } else {
-        if pairp(xal_lstat_or_err(dsym_dst)) {
-            xal_rm_temp_dir(dsym_dst);
-        }
-        if (!(al_truthy(&(sys_rename(staged_dsym, dsym_dst))))) {
-            concat("Cannot publish dSYM bundle: ", dsym_dst)
-        } else if (!(al_truthy(&(sys_rename(staged_exe, out_dst))))) {
-            xal_rm_temp_dir(dsym_dst);
-            concat("Cannot publish Darwin executable: ", out_dst)
-        } else {
-            None
-        }
-    }
-}
-
-/// Link a cached `-g` Mach-O arm64 `.o` on macOS inside a private `mkdtemp` staging dir and publish `<out>` + `<out>.dSYM`.
-// local
-// !caps: (!io !fs !exec !try)
-fn xal_darwin_link_dbg(out_path: String, obj_bytes: String, stage_info: Val) -> Val {
-    let dsym_out = concat(out_path, ".dSYM");
-    let base = xal_path_basename(out_path);
-    let dsymutil = xal_darwin_find_dsymutil();
-    if ((base == "") || (base == ".") || (base == "..")) {
-        concat("Invalid Darwin output path: ", out_path)
-    } else if al_truthy(&(xal_lstat_symlink_p(out_path))) {
-        concat("Refusing symlinked Darwin output: ", out_path)
-    } else if al_truthy(&(xal_lstat_symlink_p(dsym_out))) {
-        concat("Refusing symlinked dSYM output: ", dsym_out)
-    } else if (dsymutil == "") {
-        "-g direct Darwin linking requires 'dsymutil' to generate <out>.dSYM (install Xcode Command Line Tools or set DSYMUTIL=/abs/path/dsymutil)"
-    } else {
-        let have_stage = (if al_truthy(&(stage_info)) { al_eq(al_at(stage_info, 0), sym("stage")) } else { None });
-        let st_res = if al_truthy(&(have_stage)) {
-            cons(al_at(stage_info, 1), None)
-        } else {
-            {
-                let (d, e) = xal_output_staging(out_path);
-                cons(d, e)
-            }
-        };
-        let staging = head(st_res);
-        let serr = tail(st_res);
-        if al_truthy(&(serr)) {
-            serr
-        } else {
-            let odir = xal_path_dirname(staging);
-            let ts = sys_time_ns().to_string();
-            let staged_obj = xal_path_join(staging, concat(".tmp_mobj_", ts, ".o"));
-            let staged_exe = xal_path_join(staging, base);
-            let staged_dsym = xal_path_join(staging, concat(base, ".dSYM"));
-            let out_dst = xal_path_join(odir, base);
-            let w_obj = xa_try(
-                (|| {
-                    bytes_write_file(obj_bytes, staged_obj, 384)
-                })
-            );
-            let err = if (!(al_eq(al_at(w_obj, 0), sym("ok")) && al_truthy(&(al_at(w_obj, 1))))) {
-                concat("Cannot stage Mach-O -g object for Darwin link: ", staged_obj)
-            } else {
-                {
-                    let lx = sys_exec(vec!["clang", "-arch", "arm64", "-Wl,-dead_strip", staged_obj, "-o", staged_exe], "");
-                    if (!(head(lx) == 0)) {
-                        concat("clang arm64 link failed: ", nth(2, lx), head(tail(lx)))
-                    } else {
-                        xal_darwin_finish_dsym(dsymutil, staged_exe, staged_dsym, staged_obj, out_dst)
-                    }
-                }
-            };
-            if al_truthy(&(err)) {
-                xal_rm_temp_dir(staging);
-            } else if al_truthy(&(have_stage)) {
-                None;
-            } else {
-                xal_rm_empty_stage(staging);
-            }
-            err
-        }
-    }
-}
-
 /// Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
 /// Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
 /// Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
@@ -4142,7 +3932,6 @@ pub fn xal_build_macho_manifest(manifest_path: String, out_path: String, compile
     let stage_info = al_vec_get_or(compiler, 8, None);
     let pre_upaths = al_vec_get_or(compiler, 9, None);
     let tc_mode = al_vec_get_or(compiler, 10, "");
-    let dbg_p = xal_dbg_mode_p(tc_mode);
     let acr_m = xal_acr_mode_of(tc_mode);
     let t_scan0 = sys_time_ns();
     if (!(acr_m == "")) {
@@ -4186,18 +3975,22 @@ pub fn xal_build_macho_manifest(manifest_path: String, out_path: String, compile
                     } else {
                         let comp_ns = al_wrap((sys_time_ns() - t_comp0));
                         let t_lnk0 = sys_time_ns();
-                        let link_err = (if (al_truthy(&(use_darwin_ld)) && al_truthy(&(dbg_p))) { xal_darwin_link_dbg(out_path, obj_bytes, stage_info) } else { (if al_truthy(&(use_darwin_ld)) { {
-                            let lx = sys_exec(vec!["clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", out_path], "");
-                            if (head(lx) == 0) {
-                                None
-                            } else {
-                                concat("clang arm64 link failed: ", nth(2, lx))
+                        let link_err = if al_truthy(&(use_darwin_ld)) {
+                            {
+                                let lx = sys_exec(vec!["clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", out_path], "");
+                                if (head(lx) == 0) {
+                                    None
+                                } else {
+                                    concat("clang arm64 link failed: ", nth(2, lx))
+                                }
                             }
-                        } } else { {
-                            let ar_bytes = xal_bsd_ar_pack("app.o", obj_bytes);
-                            let plan_json = xal_macho_link_plan_json(out_path, obj_path, parse_hits, parse_misses, obj_hit, dbg_p);
-                            xal_macho_publish_pair(out_path, ar_bytes, plan_p, plan_json, stage_info)
-                        } }) });
+                        } else {
+                            {
+                                let ar_bytes = xal_bsd_ar_pack("app.o", obj_bytes);
+                                let plan_json = xal_macho_link_plan_json(out_path, obj_path, parse_hits, parse_misses, obj_hit);
+                                xal_macho_publish_pair(out_path, ar_bytes, plan_p, plan_json, stage_info)
+                            }
+                        };
                         if al_truthy(&(link_err)) {
                             xal_fail_staged(stage_info, link_err)
                         } else {

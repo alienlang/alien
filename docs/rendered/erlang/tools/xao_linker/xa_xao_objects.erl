@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 252 fns, 0 structs | 41 effectful]
-% effects: sys-exec=9, spawn=1
+% [Alien pure view (erlang) | 245 fns, 0 structs | 37 effectful]
+% effects: sys-exec=6, spawn=1
 -module(alien_mod).
--export([xal_min2/2, xal_list_len_acc/2, xal_list_len/1, xal_rev_append/2, xal_align_pad/2, xal_page_align_4096/1, xal_slice_opt/3, xal_repeat_chunk/3, xal_zeros/1, xal_nops/1, xal_a64_nops/1, xal_bytes_of_loop/2, xal_bytes_of/1, xal_u32_to_i32/1, xal_check_range/4, xal_check_sec_len/2, xal_read_u32_at/2, xal_read_u64_at/2, xal_read_slice_at/4, xal_split_prefix/3, xal_v256_chunks/2, xal_list_to_v256/1, xal_v256_ref/2, xal_str_cmp_byte_loop/4, xal_str_cmp_loop/4, xal_str_lt_/2, xal_merge_str_car/3, xal_merge_str_pass/2, xal_runs_str_car/3, xal_msort_str_runs/1, xal_sort_by_car_str/1, xal_merge_str_list/3, xal_merge_str_list_pass/2, xal_runs_str_list/3, xal_msort_str_list_runs/1, xal_sort_str_list/1, xal_merge_fx_car/3, xal_merge_fx_pass/2, xal_runs_fx_car/3, xal_msort_fx_runs/1, xal_sort_by_car_fx/1, xal_merge_vdesc/4, xal_merge_vdesc_pass/3, xal_runs_vdesc/4, xal_msort_vdesc_runs/2, xal_sort_vdesc/2, xal_rfind_byte/3, xal_path_dirname/1, xal_path_basename/1, xal_path_join/2, xal_strip_ext/1, xal_is_stem_ok/1, xal_safe_stem_loop/5, xal_safe_stem/2, xal_mkdir_p_loop/3, xal_mkdir_p/1, xal_atomic_write_ts/5, xal_atomic_write/4, xal_mac_msg/2, xal_mac_path/1, xal_lstat_or_err/1, xal_stat_quiet/1, xal_lstat_quiet/1, xal_readlink_quiet/1, xal_read_regular/1, xal_read_authentic/2, xal_read_authentic_notry/2, xal_authentic_p/2, xal_read_plan_objects/3, xal_plan_obj_worker/2, xal_spawn_plan_workers/4, xal_plan_pool_loop/3, xal_mk_idx_path_jobs/3, xal_collect_plan_raws/4, xal_atomic_write_auth_ts/6, xal_atomic_write_auth/5, xal_sh_me_script/0, xal_chk_pfx_script/0, xal_pgsafe_defs_script/0, xal_check_ancestors_script/0, xal_cache_secret_script/0, xal_resolve_cache_secret_with_path/0, xal_output_staging/1, xal_rm_empty_stage/1, xal_publish_elf/2, xal_publish_elf_with_stage/3, xal_hex_ch/1, xal_hash16/1, xal_hash8/1, xal_hash16_multi_loop/2, xal_hash16_multi/1, xal_sha256_hex/1, xal_frame_parts_loop/2, xal_sha256_multi_hex/1, xal_hex_nib/1, xal_hex_dec_tail/4, xal_hex_dec_u32/5, xal_hex_decode/3, xal_hex_enc_loop/4, xal_hex_encode/1, xal_parse_int_digits/4, xal_parse_int_slice/3, xal_all_digits_slice/3, xal_is_int_slice/3, xal_parse_u60_digits/4, xal_parse_u60_slice/3, xal_obj_has_local_pfx/1, xal_body_suffix_p/1, xal_body_name_closures/2, xal_is_private_sym/3, xal_is_private_text_sym/2, xal_split_defs_loop/8, xal_split_defs/7, xal_split_cdata_defs_loop/8, xal_split_cdata_defs/3, xal_intern_rels_loop/6, xal_intern_rels/5, xal_pack_rel_pairs_loop/2, xal_pack_rel_pairs/1, xal_tag_off29/2, xal_untag_rel_pairs/2, xal_pack_rel_pairs_a64/1, xal_pack_syms_loop/2, xal_parse_cdata_ref/3, xal_pack_exports_loop/5, xal_has_start_def/1, xal_pack_u64_map_loop/3, xal_pack_u64_map/1, xal_unpack_u64_map_loop/4, xal_unpack_u64_map/1, xal_build_cdata_off_map/2, xal_pack_btbl_field/5, xal_pack_btbl_loop/4, xal_build_obj_full/17, xal_build_obj_arch/15, xal_build_obj/14, xal_encode_xao2/1, xal_btbl_field_end/5, xal_validate_btbl_bin/4, xal_cchk_mask_valid_p/1, xal_validate_cchk_bin/3, xal_decode_xao2/1, xal_decode_xao2_safe/1, xal_load_xao2_file/2, xal_unpack_syms_v256_loop/4, xal_unpack_syms_v256/1, xal_esc_rep/1, xal_esc_loop/5, xal_esc/1, xal_unesc_loop/5, xal_unesc_slice/3, xal_ser_defs_loop/5, xal_ser_rels_loop/6, xal_read_exp_field_str/2, xal_ser_exports_loop/4, xal_ser_btbl_loop/4, xal_ser_uniq_lines_loop/5, xal_a64_rel_tag/1, xal_ser_a64_rels_loop/5, xal_serialize_xao1/1, xal_is_line_ws/1, xal_skip_ws_l/3, xal_trim_ws_r/3, xal_scan_nonws/3, xal_next_tok/3, xal_parse_def_args/3, xal_parse_rel_args/3, xal_parse_exp_args/3, xal_parse_btbl_args/3, xal_check_btbl_field_bounds/6, xal_check_exports_bounds/4, xal_check_btbl_bounds/4, xal_parse_uniq_args/3, xal_parse_flag_arg/3, xal_check_defs_bounds/5, xal_check_rels_bounds/5, xal_xao1_finish/2, xal_xao1_sec_len_ok/2, xal_parse_a64_rel_line/7, xal_xao1_line/5, xal_parse_xao1_loop/5, xal_parse_xao1/1, xal_macho_arm64_valid_p/1, xal_dbg_obj_cli_flags/3, xal_build_macho_manifest/6]).
+-export([xal_min2/2, xal_list_len_acc/2, xal_list_len/1, xal_rev_append/2, xal_align_pad/2, xal_page_align_4096/1, xal_slice_opt/3, xal_repeat_chunk/3, xal_zeros/1, xal_nops/1, xal_a64_nops/1, xal_bytes_of_loop/2, xal_bytes_of/1, xal_u32_to_i32/1, xal_check_range/4, xal_check_sec_len/2, xal_read_u32_at/2, xal_read_u64_at/2, xal_read_slice_at/4, xal_split_prefix/3, xal_v256_chunks/2, xal_list_to_v256/1, xal_v256_ref/2, xal_str_cmp_byte_loop/4, xal_str_cmp_loop/4, xal_str_lt_/2, xal_merge_str_car/3, xal_merge_str_pass/2, xal_runs_str_car/3, xal_msort_str_runs/1, xal_sort_by_car_str/1, xal_merge_str_list/3, xal_merge_str_list_pass/2, xal_runs_str_list/3, xal_msort_str_list_runs/1, xal_sort_str_list/1, xal_merge_fx_car/3, xal_merge_fx_pass/2, xal_runs_fx_car/3, xal_msort_fx_runs/1, xal_sort_by_car_fx/1, xal_merge_vdesc/4, xal_merge_vdesc_pass/3, xal_runs_vdesc/4, xal_msort_vdesc_runs/2, xal_sort_vdesc/2, xal_rfind_byte/3, xal_path_dirname/1, xal_path_basename/1, xal_path_join/2, xal_strip_ext/1, xal_is_stem_ok/1, xal_safe_stem_loop/5, xal_safe_stem/2, xal_mkdir_p_loop/3, xal_mkdir_p/1, xal_atomic_write_ts/5, xal_atomic_write/4, xal_mac_msg/2, xal_mac_path/1, xal_lstat_or_err/1, xal_stat_quiet/1, xal_lstat_quiet/1, xal_readlink_quiet/1, xal_read_regular/1, xal_read_authentic/2, xal_read_authentic_notry/2, xal_authentic_p/2, xal_read_plan_objects/3, xal_plan_obj_worker/2, xal_spawn_plan_workers/4, xal_plan_pool_loop/3, xal_mk_idx_path_jobs/3, xal_collect_plan_raws/4, xal_atomic_write_auth_ts/6, xal_atomic_write_auth/5, xal_sh_me_script/0, xal_chk_pfx_script/0, xal_pgsafe_defs_script/0, xal_check_ancestors_script/0, xal_cache_secret_script/0, xal_resolve_cache_secret_with_path/0, xal_output_staging/1, xal_rm_empty_stage/1, xal_publish_elf/2, xal_publish_elf_with_stage/3, xal_hex_ch/1, xal_hash16/1, xal_hash8/1, xal_hash16_multi_loop/2, xal_hash16_multi/1, xal_sha256_hex/1, xal_frame_parts_loop/2, xal_sha256_multi_hex/1, xal_hex_nib/1, xal_hex_dec_tail/4, xal_hex_dec_u32/5, xal_hex_decode/3, xal_hex_enc_loop/4, xal_hex_encode/1, xal_parse_int_digits/4, xal_parse_int_slice/3, xal_all_digits_slice/3, xal_is_int_slice/3, xal_parse_u60_digits/4, xal_parse_u60_slice/3, xal_obj_has_local_pfx/1, xal_body_suffix_p/1, xal_body_name_closures/2, xal_is_private_sym/3, xal_is_private_text_sym/2, xal_split_defs_loop/8, xal_split_defs/7, xal_split_cdata_defs_loop/8, xal_split_cdata_defs/3, xal_intern_rels_loop/6, xal_intern_rels/5, xal_pack_rel_pairs_loop/2, xal_pack_rel_pairs/1, xal_tag_off29/2, xal_untag_rel_pairs/2, xal_pack_rel_pairs_a64/1, xal_pack_syms_loop/2, xal_parse_cdata_ref/3, xal_pack_exports_loop/5, xal_has_start_def/1, xal_pack_u64_map_loop/3, xal_pack_u64_map/1, xal_unpack_u64_map_loop/4, xal_unpack_u64_map/1, xal_build_cdata_off_map/2, xal_pack_btbl_field/5, xal_pack_btbl_loop/4, xal_build_obj_full/17, xal_build_obj_arch/15, xal_build_obj/14, xal_encode_xao2/1, xal_btbl_field_end/5, xal_validate_btbl_bin/4, xal_cchk_mask_valid_p/1, xal_validate_cchk_bin/3, xal_decode_xao2/1, xal_decode_xao2_safe/1, xal_load_xao2_file/2, xal_unpack_syms_v256_loop/4, xal_unpack_syms_v256/1, xal_esc_rep/1, xal_esc_loop/5, xal_esc/1, xal_unesc_loop/5, xal_unesc_slice/3, xal_ser_defs_loop/5, xal_ser_rels_loop/6, xal_read_exp_field_str/2, xal_ser_exports_loop/4, xal_ser_btbl_loop/4, xal_ser_uniq_lines_loop/5, xal_a64_rel_tag/1, xal_ser_a64_rels_loop/5, xal_serialize_xao1/1, xal_is_line_ws/1, xal_skip_ws_l/3, xal_trim_ws_r/3, xal_scan_nonws/3, xal_next_tok/3, xal_parse_def_args/3, xal_parse_rel_args/3, xal_parse_exp_args/3, xal_parse_btbl_args/3, xal_check_btbl_field_bounds/6, xal_check_exports_bounds/4, xal_check_btbl_bounds/4, xal_parse_uniq_args/3, xal_parse_flag_arg/3, xal_check_defs_bounds/5, xal_check_rels_bounds/5, xal_xao1_finish/2, xal_xao1_sec_len_ok/2, xal_parse_a64_rel_line/7, xal_xao1_line/5, xal_parse_xao1_loop/5, xal_parse_xao1/1, xal_macho_arm64_valid_p/1, xal_build_macho_manifest/6]).
 -export_type([xal_strlist/0, xal_intlist/0, xal_veclist/0, xal_intmap/0, xal_strset/0, xal_vecmap/0, xal_idxintmap/0, xal_idxset/0, xal_idxstrmap/0, xal_idxvecmap/0, xal_uniqstrset/0, xal_uniqintmap/0, xal_uniqvecmap/0, xal_uniqanymap/0, xal_ownermaskmap/0, xal_uniqownermaskmap/0, xal_strpair/0, xal_strintpair/0, xal_intstrpair/0, xal_intpair/0, xal_idxobjpair/0, xal_stranypair/0, xal_strv256/0]).
 
 -type xal_strlist() :: list(string()).
@@ -3892,42 +3892,10 @@ xal_macho_idx_field(Idxs, Fvec, Slot, Acc) ->
         false -> xal_macho_idx_field(al_cdr(Idxs), Fvec, Slot, al_cons(al_at(al_at(Fvec, al_car(Idxs)), Slot), Acc))
     end.
 
-%% Push repeated `flag val` pairs onto `acc` in original list order.
-% local
-% -spec xal_dbg_push_kv_loop(string(), xal_strlist(), xal_strlist()) -> xal_strlist().
-xal_dbg_push_kv_loop(Flag, Xs, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> lists:reverse(Acc);
-        false -> xal_dbg_push_kv_loop(Flag, al_cdr(Xs), [al_car(Xs) | al_cons(Flag, Acc)])
-    end.
-
-%% Push repeated `--debug-map OLD=NEW` pairs onto `acc` preserving exact CLI order.
-% local
-% -spec xal_dbg_push_map_loop(list(xal_strpair()), xal_strlist()) -> xal_strlist().
-xal_dbg_push_map_loop(Ps, Acc) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            P = al_car(Ps),
-            xal_dbg_push_map_loop(al_cdr(Ps), [(al_car(P) ++ "=" ++ al_cdr(P)) | al_cons("--debug-map", Acc)])
-    end.
-
-%% Build `xa-compile-air-obj-cli` `-g` flags (`--debug-comp-dir`, `--debug-src`, `--debug-map`), or nil when `-g` is off.
-% -spec xal_dbg_obj_cli_flags(string(), string(), xal_strlist()) -> xal_strlist().
-xal_dbg_obj_cli_flags(TcMode, Cwd, DbgSrcs) ->
-    case (not al_truthy(xal_dbg_mode_p(TcMode))) of
-        true -> nil;
-        false ->
-            Pmaps = xal_dbg_extract_maps(TcMode, 0, nil),
-            SFlags = xal_dbg_push_kv_loop("--debug-src", DbgSrcs, nil),
-            MFlags = xal_dbg_push_map_loop(Pmaps, nil),
-            (["--debug-comp-dir", Cwd] ++ (SFlags ++ MFlags))
-    end.
-
 %% Build `xa-compile-air-obj-cli` argv for whole-program Mach-O arm64 compilation, forwarding all supported flags.
 % local
-% -spec xal_macho_obj_argv(string(), string(), string(), string(), string(), string(), xal_strlist()) -> xal_strlist().
-xal_macho_obj_argv(CompBin, TcMode, InFlag, InVal, OutObj, Cwd, DbgSrcs) ->
+% -spec xal_macho_obj_argv(string(), string(), string(), string(), string()) -> xal_strlist().
+xal_macho_obj_argv(CompBin, TcMode, InFlag, InVal, OutObj) ->
     B0 = [
         CompBin,
         "--call",
@@ -3967,12 +3935,7 @@ xal_macho_obj_argv(CompBin, TcMode, InFlag, InVal, OutObj, Cwd, DbgSrcs) ->
         true -> (B5 ++ [Dp]);
         false -> B5
     end,
-    Dflags = xal_dbg_obj_cli_flags(TcMode, Cwd, DbgSrcs),
-    B7 = case al_truthy(Dflags) of
-        true -> (B6 ++ Dflags);
-        false -> B6
-    end,
-    (B7 ++ [InFlag, InVal]).
+    (B6 ++ [InFlag, InVal]).
 
 %% Join manifest file paths with trailing newlines for temporary ordered compilation manifests.
 % local
@@ -4011,8 +3974,8 @@ xal_macho_exe_out_path(OutPath) ->
 
 %% Build deterministic JSON link plan describing the cached Mach-O `.o` object, BSD archive, and Apple `clang` command.
 % local
-% -spec xal_macho_link_plan_json(string(), string(), integer(), integer(), boolean(), boolean()) -> string().
-xal_macho_link_plan_json(OutPath, ObjPath, ParseHits, ParseMisses, ObjHit, DbgP) ->
+% -spec xal_macho_link_plan_json(string(), string(), integer(), integer(), boolean()) -> string().
+xal_macho_link_plan_json(OutPath, ObjPath, ParseHits, ParseMisses, ObjHit) ->
     ExeOut = xal_macho_exe_out_path(OutPath),
     Cmd = ["clang", "-arch", "arm64", "-Wl,-dead_strip", ObjPath, "-o", ExeOut],
     bytes_concat(
@@ -4039,12 +4002,6 @@ xal_macho_link_plan_json(OutPath, ObjPath, ParseHits, ParseMisses, ObjHit, DbgP)
             ",\n",
             "  \"obj_hit\": ",
             case al_truthy(ObjHit) of
-                true -> "true";
-                false -> "false"
-            end,
-            ",\n",
-            "  \"debug\": ",
-            case al_truthy(DbgP) of
                 true -> "true";
                 false -> "false"
             end,
@@ -4115,23 +4072,7 @@ xal_macho_stage_srcs(Idxs, Fvec, SrcMap, StageDir, OutI, Acc) ->
 % -spec xal_macho_ensure_obj(list(integer()), list(), xal_strlist(), any(), list(), string(), string()) -> any().
 xal_macho_ensure_obj(TopoIdxs, Fvec, OrderedHashes, SrcMap, Compiler, TcMode, CacheDir) ->
     CompKey = al_at(Compiler, 1),
-    DbgP = xal_dbg_mode_p(TcMode),
-    Cwd = case al_truthy(DbgP) of
-        true -> xal_dbg_cwd();
-        false -> ""
-    end,
-    AbsPaths = case al_truthy(DbgP) of
-        true -> xal_dbg_abs_paths(Cwd, xal_macho_idx_field(TopoIdxs, Fvec, 1, nil), nil);
-        false -> nil
-    end,
-    DbgSrcs = case al_truthy(DbgP) of
-        true -> lists:reverse(AbsPaths);
-        false -> nil
-    end,
-    Okey = case al_truthy(DbgP) of
-        true -> xal_hash16_multi(["macho-obj-dbg-v1" | [CompKey | ["aarch64-apple-darwin" | [TcMode | al_cons(Cwd, (AbsPaths ++ OrderedHashes))]]]]);
-        false -> xal_hash16_multi(["macho-obj-v2" | [CompKey | ["aarch64-apple-darwin" | al_cons(TcMode, OrderedHashes)]]])
-    end,
+    Okey = xal_hash16_multi(["macho-obj-v2" | [CompKey | ["aarch64-apple-darwin" | al_cons(TcMode, OrderedHashes)]]]),
     ObjPath = xal_path_join(CacheDir, ("macho_" ++ Okey ++ ".o")),
     ShaPath = xal_path_join(CacheDir, ("macho_" ++ Okey ++ ".sha256")),
     CObj = xal_read_input(ObjPath),
@@ -4198,9 +4139,7 @@ xal_macho_ensure_obj(TopoIdxs, Fvec, OrderedHashes, SrcMap, Compiler, TcMode, Ca
                                             _ ->
                                                 al_car(StagedPaths)
                                         end,
-                                        TmpObj,
-                                        Cwd,
-                                        DbgSrcs
+                                        TmpObj
                                     ),
                                     Ex = sys_exec(Argv, ""),
                                     case al_truthy(TmpMan) of
@@ -4356,157 +4295,6 @@ xal_macho_publish_pair(OutPath, ArBytes, PlanP, PlanJson, StageInfo) ->
             Err
     end.
 
-%% True when `p` is an absolute path to a regular executable file accessible via `sys-stat`.
-% local
-% !caps: (!fs-ro !try)
-% -spec xal_darwin_exec_file_p(string()) -> boolean().
-xal_darwin_exec_file_p(P) ->
-    case is_list(P) of
-        true ->
-            case (al_len(P) > 0) of
-                true ->
-                    case (al_at(P, 0) =:= 47) of
-                        true ->
-                            begin
-                                St = xal_stat_quiet(P),
-                                ((is_list(St) andalso St =/= []) andalso
-                                    ((al_nth(2, St) band 61440) =:= 32768) andalso
-                                    (not ((al_nth(2, St) band 73) =:= 0)))
-                            end;
-                        false -> nil
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end.
-
-%% Locate `dsymutil` via absolute executable `$DSYMUTIL`, `/usr/bin/dsymutil`, `/opt/llvm/bin/dsymutil`, or `PATH`, returning `""` if absent.
-% local
-% !caps: (!fs-ro !exec !try)
-% -spec xal_darwin_find_dsymutil() -> string().
-xal_darwin_find_dsymutil() ->
-    Ev = xal_getenv("DSYMUTIL"),
-    case (is_list(Ev) andalso al_truthy(xal_darwin_exec_file_p(Ev))) of
-        true -> Ev;
-        false -> case al_truthy(xal_darwin_exec_file_p("/usr/bin/dsymutil")) of
-            true -> "/usr/bin/dsymutil";
-            false -> case al_truthy(xal_darwin_exec_file_p("/opt/llvm/bin/dsymutil")) of
-                true -> "/opt/llvm/bin/dsymutil";
-                false -> R = sys_exec(["/bin/sh", "-c", "command -v dsymutil 2>/dev/null || true"], ""),
-                O0 = case (al_car(R) =:= 0) of
-                    true -> al_car(al_cdr(R));
-                    false -> ""
-                end,
-                N = al_len(O0),
-                O = case ((N > 1) andalso (al_at(O0, al_wrap((N - 1))) =:= 10)) of
-                    true -> al_sub(O0, 0, al_wrap((N - 1)));
-                    false -> O0
-                end,
-                case al_truthy(xal_darwin_exec_file_p(O)) of
-                    true -> O;
-                    false -> ""
-                end
-            end
-        end
-    end.
-
-%% Run `dsymutil` inside the private staging dir, verify success, then publish `<out>` and `<out>.dSYM` safely.
-% local
-% !caps: (!fs !exec !try)
-% -spec xal_darwin_finish_dsym(string(), string(), string(), string(), string()) -> any().
-xal_darwin_finish_dsym(Dsymutil, StagedExe, StagedDsym, StagedObj, OutDst) ->
-    DsymDst = (OutDst ++ ".dSYM"),
-    Dx = sys_exec([Dsymutil, "-o", StagedDsym, StagedExe], ""),
-    al_try(fun() -> sys_unlink(StagedObj) end),
-    case (not (al_car(Dx) =:= 0)) of
-        true -> ("dsymutil failed: " ++ al_nth(2, Dx) ++ al_car(al_cdr(Dx)));
-        false -> case al_null(xal_stat_quiet(StagedDsym)) of
-            true -> ("dsymutil did not produce expected bundle: " ++ DsymDst);
-            false -> case al_truthy(xal_lstat_symlink_p(OutDst)) of
-                true -> ("Refusing symlinked Darwin output: " ++ OutDst);
-                false -> case al_truthy(begin
-                    Ost = xal_lstat_or_err(OutDst),
-                    case (is_list(Ost) andalso Ost =/= []) of true -> al_nth(3, Ost); false -> nil end
-                end) of
-                    true -> ("Darwin output is a directory: " ++ OutDst);
-                    false -> case al_truthy(xal_lstat_symlink_p(DsymDst)) of
-                        true -> ("Refusing symlinked dSYM output: " ++ DsymDst);
-                        false -> case al_pairp(xal_lstat_or_err(DsymDst)) of
-                            true -> xal_rm_temp_dir(DsymDst);
-                            false -> nil
-                        end,
-                        case (not al_truthy(sys_rename(StagedDsym, DsymDst))) of
-                            true -> ("Cannot publish dSYM bundle: " ++ DsymDst);
-                            false -> case (not al_truthy(sys_rename(StagedExe, OutDst))) of
-                                true -> xal_rm_temp_dir(DsymDst),
-                                ("Cannot publish Darwin executable: " ++ OutDst);
-                                false -> nil
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end.
-
-%% Link a cached `-g` Mach-O arm64 `.o` on macOS inside a private `mkdtemp` staging dir and publish `<out>` + `<out>.dSYM`.
-% local
-% !caps: (!io !fs !exec !try)
-% -spec xal_darwin_link_dbg(string(), string(), any()) -> any().
-xal_darwin_link_dbg(OutPath, ObjBytes, StageInfo) ->
-    DsymOut = (OutPath ++ ".dSYM"),
-    Base = xal_path_basename(OutPath),
-    Dsymutil = xal_darwin_find_dsymutil(),
-    case ((Base =:= "") orelse (Base =:= ".") orelse (Base =:= "..")) of
-        true -> ("Invalid Darwin output path: " ++ OutPath);
-        false -> case al_truthy(xal_lstat_symlink_p(OutPath)) of
-            true -> ("Refusing symlinked Darwin output: " ++ OutPath);
-            false -> case al_truthy(xal_lstat_symlink_p(DsymOut)) of
-                true -> ("Refusing symlinked dSYM output: " ++ DsymOut);
-                false -> case (Dsymutil =:= "") of
-                    true -> "-g direct Darwin linking requires 'dsymutil' to generate <out>.dSYM (install Xcode Command Line Tools or set DSYMUTIL=/abs/path/dsymutil)";
-                    false -> HaveStage = case al_truthy(StageInfo) of true -> (al_at(StageInfo, 0) =:= stage); false -> nil end,
-                    StRes = case al_truthy(HaveStage) of
-                        true -> [al_at(StageInfo, 1)];
-                        false ->
-                            {values, D, E} = xal_output_staging(OutPath),
-                            al_cons(D, E)
-                    end,
-                    Staging = al_car(StRes),
-                    Serr = al_cdr(StRes),
-                    case al_truthy(Serr) of
-                        true -> Serr;
-                        false ->
-                            Odir = xal_path_dirname(Staging),
-                            Ts = al_str(sys_time_ns()),
-                            StagedObj = xal_path_join(Staging, (".tmp_mobj_" ++ Ts ++ ".o")),
-                            StagedExe = xal_path_join(Staging, Base),
-                            StagedDsym = xal_path_join(Staging, (Base ++ ".dSYM")),
-                            OutDst = xal_path_join(Odir, Base),
-                            WObj = al_try(fun() -> bytes_write_file(ObjBytes, StagedObj, 384) end),
-                            Err = case (not ((al_at(WObj, 0) =:= ok) andalso al_truthy(al_at(WObj, 1)))) of
-                                true -> ("Cannot stage Mach-O -g object for Darwin link: " ++ StagedObj);
-                                false ->
-                                    Lx = sys_exec(["clang", "-arch", "arm64", "-Wl,-dead_strip", StagedObj, "-o", StagedExe], ""),
-                                    case (not (al_car(Lx) =:= 0)) of
-                                        true -> ("clang arm64 link failed: " ++ al_nth(2, Lx) ++ al_car(al_cdr(Lx)));
-                                        false -> xal_darwin_finish_dsym(Dsymutil, StagedExe, StagedDsym, StagedObj, OutDst)
-                                    end
-                            end,
-                            case al_truthy(Err) of
-                                true -> xal_rm_temp_dir(Staging);
-                                false -> case al_truthy(HaveStage) of
-                                    true -> nil;
-                                    false -> xal_rm_empty_stage(Staging)
-                                end
-                            end,
-                            Err
-                    end
-                end
-            end
-        end
-    end.
-
 %% Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
 %% Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
 %% Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
@@ -4524,7 +4312,6 @@ xal_build_macho_manifest(ManifestPath, OutPath, Compiler, CacheDir, WbPair, TTot
     StageInfo = al_vec_get_or(Compiler, 8, nil),
     PreUpaths = al_vec_get_or(Compiler, 9, nil),
     TcMode = al_vec_get_or(Compiler, 10, ""),
-    DbgP = xal_dbg_mode_p(TcMode),
     AcrM = xal_acr_mode_of(TcMode),
     TScan0 = sys_time_ns(),
     case (not (AcrM =:= "")) of
@@ -4578,18 +4365,17 @@ xal_build_macho_manifest(ManifestPath, OutPath, Compiler, CacheDir, WbPair, TTot
                                         false ->
                                             CompNs = al_wrap((sys_time_ns() - TComp0)),
                                             TLnk0 = sys_time_ns(),
-                                            LinkErr = case (al_truthy(UseDarwinLd) andalso al_truthy(DbgP)) of
-                                                true -> xal_darwin_link_dbg(OutPath, ObjBytes, StageInfo);
-                                                false -> case al_truthy(UseDarwinLd) of
-                                                    true -> Lx = sys_exec(["clang", "-arch", "arm64", "-Wl,-dead_strip", ObjPath, "-o", OutPath], ""),
+                                            LinkErr = case al_truthy(UseDarwinLd) of
+                                                true ->
+                                                    Lx = sys_exec(["clang", "-arch", "arm64", "-Wl,-dead_strip", ObjPath, "-o", OutPath], ""),
                                                     case (al_car(Lx) =:= 0) of
                                                         true -> nil;
                                                         false -> ("clang arm64 link failed: " ++ al_nth(2, Lx))
                                                     end;
-                                                    false -> ArBytes = xal_bsd_ar_pack("app.o", ObjBytes),
-                                                    PlanJson = xal_macho_link_plan_json(OutPath, ObjPath, ParseHits, ParseMisses, ObjHit, DbgP),
+                                                false ->
+                                                    ArBytes = xal_bsd_ar_pack("app.o", ObjBytes),
+                                                    PlanJson = xal_macho_link_plan_json(OutPath, ObjPath, ParseHits, ParseMisses, ObjHit),
                                                     xal_macho_publish_pair(OutPath, ArBytes, PlanP, PlanJson, StageInfo)
-                                                end
                                             end,
                                             case al_truthy(LinkErr) of
                                                 true -> xal_fail_staged(StageInfo, LinkErr);

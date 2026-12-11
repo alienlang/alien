@@ -503,7 +503,7 @@ func xaDwaFfiScanSaves(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ p: Any?, _ fsz: 
             let so = 8 * xaDwaSext((w >> 15) & 127, 7)
             let s1 = fsz - so
             let s2 = fsz - (so + 8)
-            if (s2 > 0 && (s1 & 7) == 0) {
+            if (so >= 0 && s2 > 0 && (s1 & 7) == 0) {
                 return xaDwaFfiScanSaves(
                     s,
                     off,
@@ -521,7 +521,7 @@ func xaDwaFfiScanSaves(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ p: Any?, _ fsz: 
             let so = 8 * xaDwaSext((w >> 15) & 127, 7)
             let s1 = fsz - so
             let s2 = fsz - (so + 8)
-            if (s2 > 0 && (s1 & 7) == 0) {
+            if (so >= 0 && s2 > 0 && (s1 & 7) == 0) {
                 return xaDwaFfiScanSaves(
                     s,
                     off,
@@ -664,9 +664,17 @@ func xaDwaFfiFnOps(_ s: Any?, _ off: Any?, _ fnlen: Any?) -> Any? {
                 let p1 = p0 + 4
                 let o0 = xaDwcUleb(fsz, (14, xaDwcEmitAdvance(p1 >> 2, nil)))
                 let r1 = xaDwaFfiEmitSaves(saves, p1, o0)
-                let r2 = xaDwaFfiEmitLoads(loads, r1.0, r1.1)
                 let pEnd = addP + 4
-                return xaDwcUleb(0, (14, xaDwcEmitAdvance((pEnd - r2.0) >> 2, r2.1)))
+                if loads.0.0 < r1.0 {
+                    return nil
+                } else {
+                    let r2 = xaDwaFfiEmitLoads(loads, r1.0, r1.1)
+                    if pEnd < r2.0 {
+                        return nil
+                    } else {
+                        return xaDwcUleb(0, (14, xaDwcEmitAdvance((pEnd - r2.0) >> 2, r2.1)))
+                    }
+                }
             }
         }
     }
