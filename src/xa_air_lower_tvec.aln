@@ -111,9 +111,12 @@
 ;; `f64-unbox-map`; narrow integers ('i32/'u8) sign/zero-extend directly to fixnums without an
 ;; overflow branch.
 (def xa-air-h2l-emit-tvec-ref (ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
-  (if (and inb known (not (null const-k)) (not (eq ek 'i64)))
+  (if (and inb known (not (null const-k))
+           (or (not (eq ek 'i64)) (xa-sb-has-p dst (xa-air-h2l-st-elideu64 st))))
     (let ((er (xa-air-h2l-tvec-load-raw ek x-op nil const-k st)))
       (cond
+        ((eq ek 'i64)
+         (xa-word-u64-put-map dst (car er) t (cdr er)))
         ((eq ek 'f64) (cdr (xa-air-h2l-box-f64-to (car er) dst facts attrs (cdr er))))
         ((eq ek 'f32)
          (let ((wr (xa-air-h2l-emit-fresh "f64" "l.cvt.f64.f32" (list (list 'var (car er))) (cdr er))))
@@ -171,15 +174,16 @@
 ;; Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
 ;; `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
 (def xa-air-h2l-emit-tvec-ref-chk (ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
-  (if (xa-air-h2l-tvec-trap-p ek rtn known attrs)
+  (if (xa-air-h2l-tvec-trap-p ek rtn known attrs dst st)
     (xa-air-h2l-emit-tvec-ref-trap ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
     (xa-air-h2l-emit-tvec-ref-join ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)))
 
 ;; True when every failing check of a typed element read raises (an explicit `rt_b_*_vec_ref`, or `at` on a proven
 ;; receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn` unless
-;; `fxuse` proves the immediately following instruction is an `h.fx.*` op that traps `int` on any non-fixnum.
-(def- xa-air-h2l-tvec-trap-p (ek rtn known attrs)
-  (and (or (not (eq ek 'i64)) (not (null (xa-air-v-get-attr attrs "fxuse"))))
+;; `fxuse` proves an `h.fx.*` consumer or `elide-u64` elides the box for a `u64` consumer.
+(def- xa-air-h2l-tvec-trap-p (ek rtn known attrs dst st)
+  (and (or (not (eq ek 'i64)) (not (null (xa-air-v-get-attr attrs "fxuse")))
+           (xa-sb-has-p dst (xa-air-h2l-st-elideu64 st)))
        (or known (not (equal rtn "rt_b_at")))))
 
 ;; Typed element read whose slow path only raises: a bad index reaches the shared `bounds` trap (the readers' own
@@ -274,6 +278,8 @@
     ((eq ek 'f32)
      (let ((wr (xa-air-h2l-emit-fresh "f64" "l.cvt.f64.f32" (list (list 'var (car er))) st)))
        (cdr (xa-air-h2l-box-f64-to (car wr) dst facts attrs (cdr wr)))))
+    ((and (eq ek 'i64) (xa-sb-has-p dst (xa-air-h2l-st-elideu64 st)))
+     (xa-word-u64-put-map dst (car er) t st))
     ((eq ek 'i64)
      (let* ((src (xa-air-h2l-st-src st))
             (brt (xa-air-h2l-ensure-type-trap-blk "int" src st))
@@ -330,35 +336,42 @@
   (let* ((ty (xa-air-h2l-tvec-ety ek))
          (sc0 (xa-air-h2l-tvec-scale ek))
          (sc (if (fx= sc0 8) 1 sc0)))
-    (if (xa-air-h2l-tvec-float-p ek)
-      (let* ((fr (xa-air-h2l-unbox-f64-chk x known-x fail src st))
-             (lane (if (eq ek 'f32)
-                     (xa-air-h2l-emit-fresh "f32" "l.cvt.f32.f64" (list (list 'var (car fr))) (cdr fr))
-                     fr)))
-        (xa-air-h2l-emit-facts nil "l.storex"
-          (list (list 'imm-type ty) v (list 'var i-var) (list 'imm-i sc) (list 'imm-i 11)
-            (list 'var (car lane))) nil nil (cdr lane)))
-      (let* ((s6 (if known-x st (xa-air-h2l-emit-fix-guard x fail src st)))
-             (xw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x) s6))
-             (raw (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car xw)) (list 'imm-i 3)) (cdr xw)))
-             (lane
-               (cond
-                 ((eq ek 'u8)
-                  (let ((ok (xa-air-h2l-guard "l.ule" (list (list 'var (car raw)) (list 'imm-i 255)) fail src (cdr raw))))
-                    (xa-air-h2l-emit-fresh "i8" "l.trunc" (list (list 'imm-type "i8") (list 'var (car raw))) ok)))
-                 ((eq ek 'i32)
-                  (->> (xa-air-h2l-guard "l.ge" (list (list 'var (car raw)) (list 'imm-i -2147483648)) fail src (cdr raw))
-                    (xa-air-h2l-guard "l.le"
-                      (list (list 'var (car raw)) (list 'imm-i 2147483647))
-                      fail
-                      src)
-                    (xa-air-h2l-emit-fresh "i32"
-                      "l.trunc"
-                      (list (list 'imm-type "i32") (list 'var (car raw))))))
-                 (t raw))))
-        (xa-air-h2l-emit-facts nil "l.storex"
-          (list (list 'imm-type ty) v (list 'var i-var) (list 'imm-i sc) (list 'imm-i 11)
-            (list 'var (car lane))) nil nil (cdr lane))))))
+    (cond
+      ((xa-air-h2l-tvec-float-p ek)
+       (let* ((fr (xa-air-h2l-unbox-f64-chk x known-x fail src st))
+              (lane (if (eq ek 'f32)
+                      (xa-air-h2l-emit-fresh "f32" "l.cvt.f32.f64" (list (list 'var (car fr))) (cdr fr))
+                      fr)))
+         (xa-air-h2l-emit-facts nil "l.storex"
+           (list (list 'imm-type ty) v (list 'var i-var) (list 'imm-i sc) (list 'imm-i 11)
+             (list 'var (car lane))) nil nil (cdr lane))))
+      ((and (eq ek 'i64) (eq (xa-air-v-op-tag x) 'var)
+            (xa-sb-has-p (xa-air-v-op-arg1 x) (xa-air-h2l-st-elideu64 st))
+            (not (null (xa-word-u64-lookup-signed x st))))
+       (xa-air-h2l-emit-facts nil "l.storex"
+         (list (list 'imm-type ty) v (list 'var i-var) (list 'imm-i sc) (list 'imm-i 11)
+           (list 'var (xa-word-u64-lookup-signed x st))) nil nil st))
+      (t (let* ((s6 (if known-x st (xa-air-h2l-emit-fix-guard x fail src st)))
+                (xw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x) s6))
+                (raw (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car xw)) (list 'imm-i 3)) (cdr xw)))
+                (lane
+                  (cond
+                    ((eq ek 'u8)
+                     (let ((ok (xa-air-h2l-guard "l.ule" (list (list 'var (car raw)) (list 'imm-i 255)) fail src (cdr raw))))
+                       (xa-air-h2l-emit-fresh "i8" "l.trunc" (list (list 'imm-type "i8") (list 'var (car raw))) ok)))
+                    ((eq ek 'i32)
+                     (->> (xa-air-h2l-guard "l.ge" (list (list 'var (car raw)) (list 'imm-i -2147483648)) fail src (cdr raw))
+                       (xa-air-h2l-guard "l.le"
+                         (list (list 'var (car raw)) (list 'imm-i 2147483647))
+                         fail
+                         src)
+                       (xa-air-h2l-emit-fresh "i32"
+                         "l.trunc"
+                         (list (list 'imm-type "i32") (list 'var (car raw))))))
+                    (t raw))))
+           (xa-air-h2l-emit-facts nil "l.storex"
+             (list (list 'imm-type ty) v (list 'var i-var) (list 'imm-i sc) (list 'imm-i 11)
+               (list 'var (car lane))) nil nil (cdr lane)))))))
 
 ;; Inline certified affine packed vector setters (`rt_fbip_{i64,f64,i32,f32,u8}_vec_set`).
 ;; Checks sandbox != 2, subtag (skipped if `known-v`), in-place ownership via `rt_w1d_vec_writable` (the nursery or
@@ -371,6 +384,9 @@
 (def xa-air-h2l-emit-packed-set (ek args known-v known-i known-x dst st)
   (let* ((v (nth 1 args)) (idx (nth 2 args)) (x (nth 3 args))
          (uv-x (if (xa-air-h2l-tvec-float-p ek) (xa-air-h2l-lookup-unboxed-f64 x st) nil))
+         (u64-x (if (and (eq ek 'i64) (eq (xa-air-v-op-tag x) 'var)
+                         (xa-sb-has-p (xa-air-v-op-arg1 x) (xa-air-h2l-st-elideu64 st)))
+                  (xa-word-u64-lookup-signed x st) nil))
          (bits-p (xa-air-h2l-tvec-bits-idx-p ek))
          (src (xa-air-h2l-st-src st))
          (slow (xa-air-h2l-fresh-blk st))
@@ -393,11 +409,17 @@
          (s7 (xa-air-h2l-emit-packed-set-store ek v (car i) x (or known-x (not (null uv-x))) fail src s5))
          (s8 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (xa-air-v-op-arg1 v)) src) s7))
          (s9 (xa-air-h2l-open-blk fail nil (list "cold") s8))
-         (ret (if (not (null uv-x))
-                (let ((bx (xa-air-h2l-box-f64-to uv-x nil nil nil s9)))
-                  (xa-air-h2l-emit-fresh "val" "call.rt"
-                    (list (nth 0 args) v idx (list 'var (car bx))) (cdr bx)))
-                (xa-air-h2l-emit-fresh "val" "call.rt" args s9)))
+         (ret (cond
+                ((not (null uv-x))
+                 (let ((bx (xa-air-h2l-box-f64-to uv-x nil nil nil s9)))
+                   (xa-air-h2l-emit-fresh "val" "call.rt"
+                     (list (nth 0 args) v idx (list 'var (car bx))) (cdr bx))))
+                ((not (null u64-x))
+                 (let ((bx (xa-air-h2l-emit-fresh "val" "call.rt"
+                             (list (list 'imm-sym "rt_w1d_i64_to_val") (list 'var u64-x)) s9)))
+                   (xa-air-h2l-emit-fresh "val" "call.rt"
+                     (list (nth 0 args) v idx (list 'var (car bx))) (cdr bx))))
+                (t (xa-air-h2l-emit-fresh "val" "call.rt" args s9))))
          (s10 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car ret)) src) (cdr ret))))
     (xa-air-h2l-open-blk (car join) (list (list dst "val" nil)) nil s10)))
 

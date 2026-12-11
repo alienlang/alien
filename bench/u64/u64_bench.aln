@@ -1,0 +1,369 @@
+;; Reproducible 64-bit wrapping arithmetic benchmark suite (OSS Wave 3).
+;; Compares BEFORE (exact 61-bit fixnum split-limb emulation) vs AFTER (native unboxed u64 ALU)
+;; plus built-in `bytes-xxh64` and a two-accumulator `(list lo hi)` exit-materialization loop.
+;; Public-domain algorithm references: SplitMix64 (Steele/Lea/Flood 2014), Thomas Wang 64-bit mix,
+;; MurmurHash64A (Austin Appleby), xxHash64 (Yann Collet, BSD-2-Clause spec).
+
+;; ---- Shared 61-bit fixnum split-limb (32+32) helpers for BEFORE baseline ----
+
+(def- m32 () 4294967295)
+
+(def- s-add-lo ((a0 i64) (b0 i64)) -> i64 (fxand (fx+ a0 b0) 4294967295))
+
+(def- s-add-hi ((a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> i64
+  (fxand (fx+ (fx+ a1 b1) (fxshr (fx+ a0 b0) 32)) 4294967295))
+
+(def- s-mul-lo ((a0 i64) (b0 i64)) -> i64
+  (let* ((a0l (fxand a0 65535))
+         (a0h (fxshr a0 16))
+         (b0l (fxand b0 65535))
+         (b0h (fxshr b0 16))
+         (p0 (fx* a0l b0l))
+         (p1 (fx+ (fx* a0l b0h) (fx* a0h b0l))))
+    (fxand (fx+ p0 (fxshl (fxand p1 65535) 16)) 4294967295)))
+
+(def- s-mul-hi ((a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> i64
+  (let* ((a0l (fxand a0 65535))
+         (a0h (fxshr a0 16))
+         (b0l (fxand b0 65535))
+         (b0h (fxshr b0 16))
+         (p0 (fx* a0l b0l))
+         (p1 (fx+ (fx* a0l b0h) (fx* a0h b0l)))
+         (c0 (fxshr (fx+ (fxshr p0 16) p1) 16))
+         (hi0 (fx+ (fx* a0h b0h) c0))
+         (c1 (s-mul-lo a0 b1))
+         (c2 (s-mul-lo a1 b0)))
+    (fxand (fx+ hi0 (fx+ c1 c2)) 4294967295)))
+
+(def- split-to-u64 ((lo i64) (hi i64)) -> int (u64-or (u64 lo) (u64-shl (u64 hi) 32)))
+
+;; ---- 1. SplitMix64 (100M iterations) ----
+
+(def- sm64-fx-loop ((i i64) (n i64) (s0 i64) (s1 i64) (a0 i64) (a1 i64)) -> int
+  (if (fx>= i n)
+    (split-to-u64 a0 a1)
+    (let* ((ns0 (s-add-lo s0 2135587861))
+           (ns1 (s-add-hi s0 s1 2135587861 2654435769))
+           (x0 (fxxor ns0 (fxand (fxor (fxshr ns0 30) (fxshl ns1 2)) 4294967295)))
+           (x1 (fxxor ns1 (fxshr ns1 30)))
+           (m0 (s-mul-lo x0 484763065))
+           (m1 (s-mul-hi x0 x1 484763065 3210233709))
+           (y0 (fxxor m0 (fxand (fxor (fxshr m0 27) (fxshl m1 5)) 4294967295)))
+           (y1 (fxxor m1 (fxshr m1 27)))
+           (z0 (s-mul-lo y0 321982955))
+           (z1 (s-mul-hi y0 y1 321982955 2496678331))
+           (r0 (fxxor z0 (fxand (fxor (fxshr z0 31) (fxshl z1 1)) 4294967295)))
+           (r1 (fxxor z1 (fxshr z1 31))))
+      (sm64-fx-loop (fx+ i 1) n ns0 ns1 (fxxor a0 r0) (fxxor a1 r1)))))
+
+(def- sm64-u64-loop ((i i64) (n i64) (s int) (acc int)) -> int
+  (if (fx>= i n)
+    acc
+    (let* ((ns (u64+ s 11400714819323198485))
+           (z1 (u64* (u64-xor ns (u64-shr ns 30)) 13787848793156543929))
+           (z2 (u64* (u64-xor z1 (u64-shr z1 27)) 10723151780598845931))
+           (r (u64-xor z2 (u64-shr z2 31))))
+      (sm64-u64-loop (fx+ i 1) n ns (u64-xor acc r)))))
+
+;; ---- 2. TwangMix64 (100M iterations) ----
+
+(def- twang-fx-loop ((i i64) (n i64) (k0 i64) (k1 i64)) -> int
+  (if (fx>= i n)
+    (split-to-u64 k0 k1)
+    (let* ((nk0 (fxxor k0 4294967295))
+           (nk1 (fxxor k1 4294967295))
+           (s21l (fxand (fxshl k0 21) 4294967295))
+           (s21h (fxand (fxor (fxshl k1 21) (fxshr k0 11)) 4294967295))
+           (a0 (s-add-lo nk0 s21l))
+           (a1 (s-add-hi nk0 nk1 s21l s21h))
+           (b0 (fxxor a0 (fxand (fxor (fxshr a0 24) (fxshl a1 8)) 4294967295)))
+           (b1 (fxxor a1 (fxshr a1 24)))
+           (c0 (s-add-lo b0 (fxand (fxshl b0 3) 4294967295)))
+           (c1 (s-add-hi b0 b1 (fxand (fxshl b0 3) 4294967295) (fxand (fxor (fxshl b1 3) (fxshr b0 29)) 4294967295)))
+           (d0 (s-add-lo c0 (fxand (fxshl b0 8) 4294967295)))
+           (d1 (s-add-hi c0 c1 (fxand (fxshl b0 8) 4294967295) (fxand (fxor (fxshl b1 8) (fxshr b0 24)) 4294967295)))
+           (e0 (fxxor d0 (fxand (fxor (fxshr d0 14) (fxshl d1 18)) 4294967295)))
+           (e1 (fxxor d1 (fxshr d1 14)))
+           (f0 (s-add-lo e0 (fxand (fxshl e0 2) 4294967295)))
+           (f1 (s-add-hi e0 e1 (fxand (fxshl e0 2) 4294967295) (fxand (fxor (fxshl e1 2) (fxshr e0 30)) 4294967295)))
+           (g0 (s-add-lo f0 (fxand (fxshl e0 4) 4294967295)))
+           (g1 (s-add-hi f0 f1 (fxand (fxshl e0 4) 4294967295) (fxand (fxor (fxshl e1 4) (fxshr e0 28)) 4294967295)))
+           (h0 (fxxor g0 (fxand (fxor (fxshr g0 28) (fxshl g1 4)) 4294967295)))
+           (h1 (fxxor g1 (fxshr g1 28)))
+           (j0 (s-add-lo h0 0))
+           (j1 (fxand (fx+ h1 (fxshl h0 31)) 4294967295))
+           (j0b (fxand (fx+ h0 (fxshl (fxand h0 1) 31)) 4294967295))
+           (j1b (s-add-hi h0 h1 (fxand (fxshl h0 31) 4294967295) (fxand (fxor (fxshl h1 31) (fxshr h0 1)) 4294967295))))
+      (twang-fx-loop (fx+ i 1) n (fxand (fx+ h0 (fxand (fxshl h0 31) 4294967295)) 4294967295) j1b))))
+
+(def- twang-u64-loop ((i i64) (n i64) (k int)) -> int
+  (if (fx>= i n)
+    k
+    (let* ((k1 (u64+ (u64-not k) (u64-shl k 21)))
+           (k2 (u64-xor k1 (u64-shr k1 24)))
+           (k3 (u64+ (u64+ k2 (u64-shl k2 3)) (u64-shl k2 8)))
+           (k4 (u64-xor k3 (u64-shr k3 14)))
+           (k5 (u64+ (u64+ k4 (u64-shl k4 2)) (u64-shl k4 4)))
+           (k6 (u64-xor k5 (u64-shr k5 28)))
+           (k7 (u64+ k6 (u64-shl k6 31))))
+      (twang-u64-loop (fx+ i 1) n k7))))
+
+;; ---- 3. MurmurHash64A (64 MiB buffer) ----
+
+(def- murmur-fx-loop ((s str) (i i64) (lim i64) (h0 i64) (h1 i64)) -> int
+  (if (fx>= i lim)
+    (split-to-u64 h0 h1)
+    (let* ((k0 (bytes-u32-at s i))
+           (k1 (bytes-u32-at s (fx+ i 4)))
+           (m0 (s-mul-lo k0 1540483477))
+           (m1 (s-mul-hi k0 k1 1540483477 3332679571))
+           (x0 (fxxor m0 (fxshr m1 15)))
+           (x1 m1)
+           (n0 (s-mul-lo x0 1540483477))
+           (n1 (s-mul-hi x0 x1 1540483477 3332679571))
+           (hx0 (fxxor h0 n0))
+           (hx1 (fxxor h1 n1))
+           (nh0 (s-mul-lo hx0 1540483477))
+           (nh1 (s-mul-hi hx0 hx1 1540483477 3332679571)))
+      (murmur-fx-loop s (fx+ i 8) lim nh0 nh1))))
+
+(def- murmur-u64-loop ((s str) (i i64) (lim i64) (h int)) -> int
+  (if (fx>= i lim)
+    h
+    (let* ((k0 (bytes-u64-at s i))
+           (k1 (u64* k0 14313749767032793493))
+           (k2 (u64-xor k1 (u64-shr k1 47)))
+           (k3 (u64* k2 14313749767032793493))
+           (nh (u64* (u64-xor h k3) 14313749767032793493)))
+      (murmur-u64-loop s (fx+ i 8) lim nh))))
+
+;; ---- 4. Pure-Alien xxHash64 (64 MiB buffer, 4-lane stripe) ----
+
+(def- xxh64-fx-round-lo ((v0 i64) (v1 i64) (d0 i64) (d1 i64)) -> i64
+  (let* ((p0 (s-mul-lo d0 668265295))
+         (p1 (s-mul-hi d0 d1 668265295 3266489917))
+         (a0 (s-add-lo v0 p0))
+         (a1 (s-add-hi v0 v1 p0 p1))
+         (r0 (fxand (fxor (fxshl a0 31) (fxshr a1 1)) 4294967295))
+         (r1 (fxand (fxor (fxshl a1 31) (fxshr a0 1)) 4294967295)))
+    (s-mul-lo r0 2246822535)))
+
+(def- xxh64-fx-round-hi ((v0 i64) (v1 i64) (d0 i64) (d1 i64)) -> i64
+  (let* ((p0 (s-mul-lo d0 668265295))
+         (p1 (s-mul-hi d0 d1 668265295 3266489917))
+         (a0 (s-add-lo v0 p0))
+         (a1 (s-add-hi v0 v1 p0 p1))
+         (r0 (fxand (fxor (fxshl a0 31) (fxshr a1 1)) 4294967295))
+         (r1 (fxand (fxor (fxshl a1 31) (fxshr a0 1)) 4294967295)))
+    (s-mul-hi r0 r1 2246822535 2654435761)))
+
+(def- xxh64-fx-stripes ((s str) (i i64) (lim i64) (v1l i64) (v1h i64) (v2l i64) (v2h i64) (v3l i64) (v3h i64) (v4l i64) (v4h i64)) -> int
+  (if (fx>= i lim)
+    (let* ((v1 (split-to-u64 v1l v1h))
+           (v2 (split-to-u64 v2l v2h))
+           (v3 (split-to-u64 v3l v3h))
+           (v4 (split-to-u64 v4l v4h))
+           (h0 (u64+ (u64+ (u64-rotl v1 1) (u64-rotl v2 7)) (u64+ (u64-rotl v3 12) (u64-rotl v4 18))))
+           (h1 (xxh64-u64-merge h0 v1))
+           (h2 (xxh64-u64-merge h1 v2))
+           (h3 (xxh64-u64-merge h2 v3))
+           (h4 (xxh64-u64-merge h3 v4))
+           (h5 (u64+ h4 (u64 (len s))))
+           (h6 (u64* (u64-xor h5 (u64-shr h5 33)) 14029467366897019727))
+           (h7 (u64* (u64-xor h6 (u64-shr h6 29)) 1609587929392839161)))
+      (u64-xor h7 (u64-shr h7 32)))
+    (let* ((d1l (bytes-u32-at s i))
+           (d1h (bytes-u32-at s (fx+ i 4)))
+           (d2l (bytes-u32-at s (fx+ i 8)))
+           (d2h (bytes-u32-at s (fx+ i 12)))
+           (d3l (bytes-u32-at s (fx+ i 16)))
+           (d3h (bytes-u32-at s (fx+ i 20)))
+           (d4l (bytes-u32-at s (fx+ i 24)))
+           (d4h (bytes-u32-at s (fx+ i 28))))
+      (xxh64-fx-stripes s (fx+ i 32) lim
+        (xxh64-fx-round-lo v1l v1h d1l d1h) (xxh64-fx-round-hi v1l v1h d1l d1h)
+        (xxh64-fx-round-lo v2l v2h d2l d2h) (xxh64-fx-round-hi v2l v2h d2l d2h)
+        (xxh64-fx-round-lo v3l v3h d3l d3h) (xxh64-fx-round-hi v3l v3h d3l d3h)
+        (xxh64-fx-round-lo v4l v4h d4l d4h) (xxh64-fx-round-hi v4l v4h d4l d4h)))))
+
+(def- xxh64-u64-round ((acc int) (lane int)) -> int
+  (u64* (u64-rotl (u64+ acc (u64* lane 14029467366897019727)) 31) 11400714785074694791))
+
+(def- xxh64-u64-merge ((h int) (v int)) -> int
+  (u64+ (u64* (u64-xor h (xxh64-u64-round 0 v)) 11400714785074694791) 9650029242287828579))
+
+(def- xxh64-u64-stripes ((s str) (i i64) (lim i64) (v1 int) (v2 int) (v3 int) (v4 int)) -> int
+  (if (fx>= i lim)
+    (let* ((h0 (u64+ (u64+ (u64-rotl v1 1) (u64-rotl v2 7)) (u64+ (u64-rotl v3 12) (u64-rotl v4 18))))
+           (h1 (xxh64-u64-merge h0 v1))
+           (h2 (xxh64-u64-merge h1 v2))
+           (h3 (xxh64-u64-merge h2 v3))
+           (h4 (xxh64-u64-merge h3 v4))
+           (h5 (u64+ h4 (u64 (len s))))
+           (h6 (u64* (u64-xor h5 (u64-shr h5 33)) 14029467366897019727))
+           (h7 (u64* (u64-xor h6 (u64-shr h6 29)) 1609587929392839161)))
+      (u64-xor h7 (u64-shr h7 32)))
+    (xxh64-u64-stripes s (fx+ i 32) lim
+      (u64* (u64-rotl (u64+ v1 (u64* (bytes-u64-at s i) 14029467366897019727)) 31) 11400714785074694791)
+      (u64* (u64-rotl (u64+ v2 (u64* (bytes-u64-at s (fx+ i 8)) 14029467366897019727)) 31) 11400714785074694791)
+      (u64* (u64-rotl (u64+ v3 (u64* (bytes-u64-at s (fx+ i 16)) 14029467366897019727)) 31) 11400714785074694791)
+      (u64* (u64-rotl (u64+ v4 (u64* (bytes-u64-at s (fx+ i 24)) 14029467366897019727)) 31) 11400714785074694791))))
+
+(def- xxh64-fx-full ((s str)) -> int
+  (xxh64-fx-stripes s 0 (len s)
+    2915087830 1625958382
+    668265295 3266489917
+    0 0
+    2048144761 1640531534))
+
+;; ---- 5. 128-Bit Multiply-Accumulate (100M iterations) ----
+
+(def- mul128-fx-loop ((i i64) (n i64) (a0 i64) (a1 i64) (b0 i64) (b1 i64) (l0 i64) (l1 i64) (h0 i64) (h1 i64)) -> int
+  (if (fx>= i n)
+    (u64-xor (split-to-u64 l0 l1) (split-to-u64 h0 h1))
+    (let* ((a0l (fxand a0 65535))
+           (a0h (fxshr a0 16))
+           (b0l (fxand b0 65535))
+           (b0h (fxshr b0 16))
+           (p0 (fx* a0l b0l))
+           (p1 (fx+ (fx* a0l b0h) (fx* a0h b0l)))
+           (lo0 (fxand (fx+ p0 (fxshl (fxand p1 65535) 16)) 4294967295))
+           (c0 (fxshr (fx+ (fxshr p0 16) p1) 16))
+           (q0 (fx+ (fx* a0h b0h) c0))
+           (a1l (fxand a1 65535))
+           (a1h (fxshr a1 16))
+           (b1l (fxand b1 65535))
+           (b1h (fxshr b1 16))
+           (m1 (fx+ (fx* a0l b1l) (fxshl (fxand (fx+ (fx* a0l b1h) (fx* a0h b1l)) 65535) 16)))
+           (m1c (fx+ (fx* a0h b1h) (fxshr (fx+ (fxshr (fx* a0l b1l) 16) (fx+ (fx* a0l b1h) (fx* a0h b1l))) 16)))
+           (m2 (fx+ (fx* a1l b0l) (fxshl (fxand (fx+ (fx* a1l b0h) (fx* a1h b0l)) 65535) 16)))
+           (m2c (fx+ (fx* a1h b0h) (fxshr (fx+ (fxshr (fx* a1l b0l) 16) (fx+ (fx* a1l b0h) (fx* a1h b0l))) 16)))
+           (mid (fx+ q0 (fx+ (fxand m1 4294967295) (fxand m2 4294967295))))
+           (lo1 (fxand mid 4294967295))
+           (midc (fx+ (fxshr mid 32) (fx+ m1c m2c)))
+           (p3 (fx* a1l b1l))
+           (p4 (fx+ (fx* a1l b1h) (fx* a1h b1l)))
+           (hi0t (fx+ midc (fxand (fx+ p3 (fxshl (fxand p4 65535) 16)) 4294967295)))
+           (hi0 (fxand hi0t 4294967295))
+           (hi1c (fx+ (fxshr hi0t 32) (fx+ (fx* a1h b1h) (fxshr (fx+ (fxshr p3 16) p4) 16))))
+           (hi1 (fxand hi1c 4294967295))
+           (nl0t (fx+ l0 lo0))
+           (nl0 (fxand nl0t 4294967295))
+           (nl1t (fx+ l1 (fx+ lo1 (fxshr nl0t 32))))
+           (nl1 (fxand nl1t 4294967295))
+           (nh0t (fx+ h0 (fx+ hi0 (fxshr nl1t 32))))
+           (nh0 (fxand nh0t 4294967295))
+           (nh1 (fxand (fx+ h1 (fx+ hi1 (fxshr nh0t 32))) 4294967295))
+           (na0 (s-add-lo a0 2135587861))
+           (na1 (s-add-hi a0 a1 2135587861 2654435769)))
+      (mul128-fx-loop (fx+ i 1) n na0 na1 (fxxor b0 484763065) (fxxor b1 3210233709) nl0 nl1 nh0 nh1))))
+
+(def- mul128-u64-loop ((i i64) (n i64) (a int) (b int) (lo int) (hi int)) -> int
+  (if (fx>= i n)
+    (u64-xor lo hi)
+    (let* ((plo (u64* a b))
+           (phi (u64-mulhi a b))
+           (nlo (u64+ lo plo)))
+      (->> plo
+        (u64-add-carry lo)
+        (u64+ (u64+ hi phi))
+        (mul128-u64-loop (fx+ i 1)
+          n
+          (u64+ a 11400714819323198485)
+          (u64-xor b 13787848793156543929)
+          nlo)))))
+
+;; ---- 6. Multi-accumulator (list lo hi) exit-materialization loop (20M iterations) ----
+
+(def- pair-u64-loop ((i i64) (n i64) (lo int) (hi int))
+  (if (fx>= i n)
+    (list lo hi)
+    (let* ((nlo (u64+ lo 11400714819323198485))
+           (nhi (u64-xor hi (u64-rotl nlo 31))))
+      (pair-u64-loop (fx+ i 1) n nlo nhi))))
+
+;; ---- Deterministic 64 MiB test buffer (matching C++20 baseline byte-for-byte) ----
+
+(def- make-chunk ((i i64) (n i64) (sb strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (make-chunk (fx+ i 1) n (strbuf-push-byte! sb (fxand (fx+ (fx* i 131) 17) 255)))))
+
+(def- double-str ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (double-str (cat s s) (fx- k 1))))
+
+(def- make-buf-64m () -> str
+  (double-str (make-chunk 0 1024 (strbuf-new 1024)) 16))
+
+(def- bench-ms ((t0 i64) (t1 i64)) -> f64 (f64/ (f64 (- t1 t0)) 1000000.0))
+
+(def run-case ((name str)) (!io)
+  (cond
+    ((equal name "sm64-before")
+     (let* ((t0 (sys-time-ns))
+            (r (sm64-fx-loop 0 100000000 1 0 0 0))
+            (t1 (sys-time-ns)))
+       (print (list name r (bench-ms t0 t1)))))
+    ((equal name "sm64-after")
+     (let* ((t0 (sys-time-ns))
+            (r (sm64-u64-loop 0 100000000 (u64 1) (u64 0)))
+            (t1 (sys-time-ns)))
+       (print (list name r (bench-ms t0 t1)))))
+    ((equal name "twang-before")
+     (let* ((t0 (sys-time-ns))
+            (r (twang-fx-loop 0 100000000 123456789 0))
+            (t1 (sys-time-ns)))
+       (print (list name r (bench-ms t0 t1)))))
+    ((equal name "twang-after")
+     (let* ((t0 (sys-time-ns))
+            (r (twang-u64-loop 0 100000000 (u64 123456789)))
+            (t1 (sys-time-ns)))
+       (print (list name r (bench-ms t0 t1)))))
+    ((equal name "murmur-before")
+     (let* ((buf (make-buf-64m))
+            (t0 (sys-time-ns))
+            (r (murmur-fx-loop buf 0 (len buf) 16909060 0))
+            (t1 (sys-time-ns)))
+       (print (list name r (bench-ms t0 t1)))))
+    ((equal name "murmur-after")
+     (let* ((buf (make-buf-64m))
+            (t0 (sys-time-ns))
+            (r (murmur-u64-loop buf 0 (len buf) (u64 16909060)))
+            (t1 (sys-time-ns)))
+       (print (list name r (bench-ms t0 t1)))))
+    ((equal name "xxh64-before")
+     (let* ((buf (make-buf-64m))
+            (t0 (sys-time-ns))
+            (r (xxh64-fx-full buf))
+            (t1 (sys-time-ns)))
+       (print (list name r (bench-ms t0 t1)))))
+    ((equal name "xxh64-after")
+     (let* ((buf (make-buf-64m))
+            (p1 11400714785074694791)
+            (p2 14029467366897019727)
+            (t0 (sys-time-ns))
+            (r (xxh64-u64-stripes buf 0 (len buf) (u64+ p1 p2) (u64 p2) (u64 0) (u64- 0 p1)))
+            (t1 (sys-time-ns)))
+       (print (list name r (bench-ms t0 t1)))))
+    ((equal name "xxh64-builtin")
+     (let* ((buf (make-buf-64m))
+            (t0 (sys-time-ns))
+            (r (bytes-xxh64 buf 0 (len buf) 0))
+            (t1 (sys-time-ns)))
+       (print (list name r (bench-ms t0 t1)))))
+    ((equal name "mul128-before")
+     (let* ((t0 (sys-time-ns))
+            (r (mul128-fx-loop 0 100000000 1 0 2 0 0 0 0 0))
+            (t1 (sys-time-ns)))
+       (print (list name r (bench-ms t0 t1)))))
+    ((equal name "mul128-after")
+     (let* ((t0 (sys-time-ns))
+            (r (mul128-u64-loop 0 100000000 (u64 1) (u64 2) (u64 0) (u64 0)))
+            (t1 (sys-time-ns)))
+       (print (list name r (bench-ms t0 t1)))))
+    ((equal name "pair-after")
+     (let* ((t0 (sys-time-ns))
+            (p (pair-u64-loop 0 20000000 (u64 1) (u64 2)))
+            (t1 (sys-time-ns)))
+       (print (list name (u64-xor (car p) (cadr p)) (bench-ms t0 t1)))))
+    (t (error (cat "unknown benchmark case: " name)))))

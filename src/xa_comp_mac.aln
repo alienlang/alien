@@ -1141,7 +1141,7 @@
     ((equal name "u8-vec-sum") (list 1 "rt_b_u8_vec_sum" "rt_clo_u8_vec_sum"))
     ((equal name "u8-vec-hamming-rows") (list 6 "rt_b_u8_vec_hamming_rows" "rt_clo_u8_vec_hamming_rows"))
     ((equal name "u8-vec-adc-rows") (list 6 "rt_b_u8_vec_adc_rows" "rt_clo_u8_vec_adc_rows"))
-    (t nil)))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`u*`): Unix-domain socket I/O primitives with fallback to `u8-vec*`.
 (def xa-builtin-info-u (name)

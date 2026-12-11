@@ -2956,6 +2956,17 @@
            (block entry ((c val) (x val))
              (tailcall.rt (sym rt_b_funcall) c x)))))))
 
+;; Fail-closed MIR negative tests for u64 raw-return R1 separation and tagged-val argument provenance.
+(def- xav-air-neg-u64-cases ()
+  (list
+    (xav-amir-neg "air-mir-neg-u64-unbox-raw-root" "xfn_u64w_674b" 1 t
+      (list 0 "xfn_u64w_674b") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7)
+      (list 9 "rt_w1d_val_to_low_u64") (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-u64-raw-to-val-arg" "xfn_u64w_674c" 0 t
+      (list 0 "xfn_u64w_674c") (list 18 5) (list 1 5 4) (list 20 0)
+      (list 9 "rt_w1d_val_to_low_u64") (list 1 7 0) (list 9 "rt_w1d_val_to_low_u64")
+      (list 1 4 5) (list 19 5) (list 21))))
+
 ;; Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 (def xav-air-negative-tests ()
   (xav-amir-cat-segs
@@ -2976,4 +2987,5 @@
       (xav-air-negative-tests-r69-w10-ror) (xav-air-negative-tests-r71-rmw-partial)
       (xav-air-negative-tests-r73-low1-low2) (xav-air-negative-tests-r75-low2) (xav-air-neg-group-43)
       (xav-air-neg-group-44) (xav-air-neg-group-45) (xav-air-neg-group-46) (xav-air-neg-group-47)
-      (xav-air-negative-tests-r67-tc216) (xav-air-neg-group-48) (xav-air-neg-group-49) (xav-air-neg-group-50) (xav-air-neg-group-51)) nil))
+      (xav-air-negative-tests-r67-tc216) (xav-air-neg-group-48) (xav-air-neg-group-49) (xav-air-neg-group-50)
+      (xav-air-neg-group-51) (xav-air-neg-u64-cases)) nil))
