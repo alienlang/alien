@@ -1907,7 +1907,11 @@ private func xaAirRtW1dSlicePart05() -> Any? {
                                 "x86-64",
                                 [
                                     "if",
-                                    ["and", [">=", "step", 32], [">=", "span", 31]],
+                                    [
+                                        "and",
+                                        [">=", "span", 31],
+                                        ["!=", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_has_avx2_fma"]], 0], 0]
+                                    ],
                                     ["tailcall", "rt_w1d_sfind_avx2", "hp", "np", "nxt", "lim", "nlen"]
                                 ],
                                 ["if", [">=", "span", 15], ["tailcall", "rt_w1d_sfind_sse2", "hp", "np", "nxt", "lim", "nlen"]],
