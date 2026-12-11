@@ -2045,6 +2045,162 @@ theorem verifyRawIRStream_rejects_bad :
     verifyRawIRStream [.invalidOp 999] = false := by
   decide
 
+/-! ============================================================================
+    Section 11: Disjoint-Bit `l.or -> l.add` BCE, Wasm32 Shadow-Slot Coloring &
+                Guarded `g_memlim` Loop-Split Soundness
+    ============================================================================ -/
+
+/-- Bitwise helper on `Nat`: if `a &&& b = 0`, then `a ||| b = a + b` (pure Init induction, zero axioms). -/
+private theorem nat_or_eq_add_of_and_zero : ∀ (a b : Nat), (a &&& b) = 0 → (a ||| b) = a + b := by
+  intro a
+  induction a using Nat.strongRecOn with
+  | ind a ih =>
+    intro b hand
+    by_cases ha : a = 0
+    · subst ha; simp
+    · have hdiv : (a / 2) &&& (b / 2) = 0 := by
+        have h : (a &&& b) >>> 1 = 0 := by rw [hand]; rfl
+        rw [Nat.shiftRight_and_distrib] at h
+        simpa [Nat.shiftRight_eq_div_pow] using h
+      have hrec := ih (a / 2) (Nat.div_lt_self (Nat.pos_of_ne_zero ha) (by omega)) (b / 2) hdiv
+      have hor_div : (a ||| b) / 2 = (a / 2) ||| (b / 2) := by
+        have h : (a ||| b) >>> 1 = (a >>> 1) ||| (b >>> 1) := Nat.shiftRight_or_distrib
+        simpa [Nat.shiftRight_eq_div_pow] using h
+      have ha0 : (a &&& b).testBit 0 = false := by rw [hand]; rfl
+      rw [Nat.testBit_and, Nat.testBit_zero, Nat.testBit_zero] at ha0
+      have hor0 : (a ||| b).testBit 0 = (decide (a % 2 = 1) || decide (b % 2 = 1)) := by
+        rw [Nat.testBit_or, Nat.testBit_zero, Nat.testBit_zero]
+      rw [Nat.testBit_zero] at hor0
+      have hor_mod : (a ||| b) % 2 = a % 2 + b % 2 := by
+        rcases Nat.mod_two_eq_zero_or_one a with ha2 | ha2 <;>
+        rcases Nat.mod_two_eq_zero_or_one b with hb2 | hb2 <;>
+        rcases Nat.mod_two_eq_zero_or_one (a ||| b) with hc2 | hc2 <;>
+        simp_all
+      have hrecomp : (a ||| b) = 2 * ((a ||| b) / 2) + (a ||| b) % 2 := (Nat.div_add_mod (a ||| b) 2).symm
+      rw [hrecomp, hor_div, hrec, hor_mod]
+      omega
+
+/-- Exact 64-bit two's-complement bit-disjointness: if `(a &&& b) = 0`, then `(a ||| b) = a + b`. -/
+theorem or_disjoint_eq_add_u64 (a b : UInt64) (h : (a &&& b) = 0) :
+    (a ||| b) = a + b := by
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_toNat_eq
+  have hand : a.toNat &&& b.toNat = 0 := by
+    have := congrArg UInt64.toNat h
+    simpa [UInt64.toNat_and] using this
+  have hnat := nat_or_eq_add_of_and_zero a.toNat b.toNat hand
+  have hlt : a.toNat ||| b.toNat < 2 ^ 64 := (a ||| b).toBitVec.isLt
+  show (a ||| b).toNat = (a + b).toNat
+  rw [UInt64.toNat_or, UInt64.toNat_add, hnat, Nat.mod_eq_of_lt (hnat ▸ hlt)]
+
+/-- Disjoint mask `l.and` rule (`xa-air-opt-or-disjoint-p`): `(m &&& c) = 0 -> ((y &&& m) ||| c) = (y &&& m) + c`. -/
+theorem or_disjoint_mask_eq_add (y m c : UInt64) (h : (m &&& c) = 0) :
+    ((y &&& m) ||| c) = (y &&& m) + c := by
+  apply or_disjoint_eq_add_u64
+  have hbv : m.toBitVec &&& c.toBitVec = 0#64 := congrArg UInt64.toBitVec h
+  apply UInt64.eq_of_toBitVec_eq
+  change (y.toBitVec &&& m.toBitVec) &&& c.toBitVec = 0#64
+  rw [BitVec.and_assoc, hbv, BitVec.and_zero]
+
+/-- Disjoint shift `l.shl` rule (`xa-air-opt-or-disjoint-p`): `s <= 20` and `c < 2^s` implies `((y <<< s) ||| c) = (y <<< s) + c`. -/
+theorem or_disjoint_shl_eq_add (y c : UInt64) (s : Nat) (hs : s ≤ 20) (hc : c.toNat < 2 ^ s) :
+    ((y <<< UInt64.ofNat s) ||| c) = (y <<< UInt64.ofNat s) + c := by
+  apply or_disjoint_eq_add_u64
+  apply UInt64.eq_of_toBitVec_eq
+  simp only [UInt64.toBitVec_and, UInt64.toBitVec_shiftLeft]
+  have hs64 : ((UInt64.ofNat s).toBitVec % 64).toNat = s := by
+    change ((BitVec.ofNat 64 s) % 64#64).toNat = s
+    simp [BitVec.toNat_umod, BitVec.toNat_ofNat]
+    omega
+  ext i hi
+  simp only [BitVec.getElem_and, UInt64.toBitVec_zero, BitVec.getElem_zero, Bool.and_eq_false_iff]
+  by_cases hlt : i < s
+  · left
+    rw [BitVec.shiftLeft_eq', hs64, BitVec.getElem_shiftLeft]
+    simp [hlt]
+  · right
+    have hge : s ≤ i := Nat.le_of_not_lt hlt
+    have hpow : 2 ^ s ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) hge
+    have hdiv : c.toNat / 2 ^ i = 0 := Nat.div_eq_of_lt (Nat.lt_of_lt_of_le hc hpow)
+    simp [BitVec.getElem_eq_testBit_toNat, Nat.testBit, Nat.shiftRight_eq_div_pow, hdiv]
+
+/-- Tagged-fixnum `+3` trailing-zero shift rule (`xa-air-opt-tag0-i64-p`): `y &&& 7 = 0`, `s <= 17`, `c < 2^(s+3)`. -/
+theorem or_disjoint_tag0_shl_eq_add (y c : UInt64) (s : Nat) (hs : s ≤ 17)
+    (htag : (y &&& 7) = 0) (hc : c.toNat < 2 ^ (s + 3)) :
+    ((y <<< UInt64.ofNat s) ||| c) = (y <<< UInt64.ofNat s) + c := by
+  apply or_disjoint_eq_add_u64
+  apply UInt64.eq_of_toBitVec_eq
+  simp only [UInt64.toBitVec_and, UInt64.toBitVec_shiftLeft]
+  have htagbv : y.toBitVec &&& (7#64) = 0#64 := congrArg UInt64.toBitVec htag
+  have hs64 : ((UInt64.ofNat s).toBitVec % 64).toNat = s := by
+    change ((BitVec.ofNat 64 s) % 64#64).toNat = s
+    simp [BitVec.toNat_umod, BitVec.toNat_ofNat]
+    omega
+  ext i hi
+  simp only [BitVec.getElem_and, UInt64.toBitVec_zero, BitVec.getElem_zero, Bool.and_eq_false_iff]
+  by_cases hlt : i < s + 3
+  · left
+    rw [BitVec.shiftLeft_eq', hs64, BitVec.getElem_shiftLeft]
+    by_cases hls : i < s
+    · simp [hls]
+    · have hge : s ≤ i := Nat.le_of_not_lt hls
+      have hsub : i - s < 3 := by omega
+      have hb : (y.toBitVec &&& 7#64)[i - s]'(by omega) = false := by
+        rw [htagbv]; simp
+      simp only [BitVec.getElem_and] at hb
+      have h7 : (7#64)[i - s]'(by omega) = true := by
+        have hcases : i - s = 0 ∨ i - s = 1 ∨ i - s = 2 := by omega
+        rcases hcases with h0 | h1 | h2
+        · simp [h0]
+        · simp [h1]
+        · simp [h2]
+      rw [h7, Bool.and_true] at hb
+      simp [hls, hb]
+  · right
+    have hge : s + 3 ≤ i := Nat.le_of_not_lt hlt
+    have hpow : 2 ^ (s + 3) ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) hge
+    have hdiv : c.toNat / 2 ^ i = 0 := Nat.div_eq_of_lt (Nat.lt_of_lt_of_le hc hpow)
+    simp [BitVec.getElem_eq_testBit_toNat, Nat.testBit, Nat.shiftRight_eq_div_pow, hdiv]
+
+/-- Wasm32 interference-graph shadow-slot coloring & same-slot `ssync` invalidation soundness:
+    if `slot` separates all distinct pairs in `across`, spilling `across` assigns unique slots (no root collisions)
+    and preserving only `sync` names not sharing a slot with a different name in `across` preserves exact slot-local equality. -/
+theorem wasm_shadow_color_ssync_sound
+    (slot : Nat → Nat) (across : List Nat) (loc : Nat → Nat) (mem : Nat → Nat) (sync : Nat → Bool)
+    (hcolor : ∀ u v, u ∈ across → v ∈ across → u ≠ v → slot u ≠ slot v)
+    (hsync : ∀ u, sync u = true → mem (slot u) = loc u) :
+    (∀ u v, u ∈ across → v ∈ across → slot u = slot v → u = v) ∧
+    (∀ u, sync u = true → (∀ v, v ∈ across → slot v = slot u → v = u) →
+      (match across.find? (fun v => decide (slot v = slot u)) with
+        | some v => loc v
+        | none => mem (slot u)) = loc u) := by
+  constructor
+  · intro u v hu hv heq
+    by_cases huv : u = v
+    · exact huv
+    · exact False.elim (hcolor u v hu hv huv heq)
+  · intro u hsu hno
+    cases hf : across.find? (fun v => decide (slot v = slot u)) with
+    | none => exact hsync u hsu
+    | some v =>
+      have hvmem : v ∈ across := List.mem_of_find?_eq_some hf
+      have hvdec : decide (slot v = slot u) = true :=
+        @List.find?_some Nat (fun w => decide (slot w = slot u)) v across hf
+      have hveq : slot v = slot u := of_decide_eq_true hvdec
+      have huv : v = u := hno v hvmem hveq
+      rw [huv]
+
+/-- Wasm32 non-trapping preheader `g_memlim` loop-split soundness:
+    when `4096 <= base` and `base + max_off + width <= memlim`, every loop iteration offset `off <= max_off`
+    satisfies linear-memory safety `4096 <= base + off` and `base + off + width <= memlim`. -/
+theorem wasm_memlim_guard_split_sound
+    (base off max_off width memlim : Nat)
+    (hlo : 4096 ≤ base)
+    (hhi : base + max_off + width ≤ memlim)
+    (hoff : off ≤ max_off) :
+    4096 ≤ base + off ∧ base + off + width ≤ memlim := by
+  omega
+
 
 /-! ============================================================================
     Axiom Footprint Certification (must contain ZERO sorryAx, ZERO custom axioms)
@@ -2107,5 +2263,11 @@ theorem verifyRawIRStream_rejects_bad :
 #print axioms branchRel8_oob_rejected
 #print axioms invalidOp_rejected
 #print axioms verifyRawIRStream_rejects_bad
+#print axioms or_disjoint_eq_add_u64
+#print axioms or_disjoint_mask_eq_add
+#print axioms or_disjoint_shl_eq_add
+#print axioms or_disjoint_tag0_shl_eq_add
+#print axioms wasm_shadow_color_ssync_sound
+#print axioms wasm_memlim_guard_split_sound
 
 end AlienCompilerProofs
