@@ -115,28 +115,40 @@
   ;; Bundle file access (#230: sys-stat regular-file checks so FIFOs/devices never block a worker)
   ;; ---------------------------------------------------------------------------
 
-  ;; Verifies path via sys-stat is a regular file within max-bytes before reading so FIFOs/devices never block.
+  ;; Scans s[i..n) for a NUL byte.
+  (def- path-has-nul-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx= (byte s i) 0) t)
+      (t (path-has-nul-p s (fx+ i 1) n))))
+
+  ;; Verifies path via sys-stat is a regular file within max-bytes before and after reading (blocks FIFOs/pseudo-files).
   (def read-regular-file-checked! ((path str) (label str) (max-bytes i64)) -> (pair sym any) (!fs-ro !try)
-    (let ((sr (xa-try (lambda () (sys-stat path)))))
-      (cond
-        ((not (eq (at sr 0) 'ok))
-         (cons 'err (cat "load-infer-bundle: failed to stat " label ": " (str (at sr 1)))))
-        ((null (at sr 1))
-         (cons 'err (cat "load-infer-bundle: " label " not found")))
-        (t
-         (let* ((st (at sr 1))
-                (fsize (nth 0 st))
-                (mode (nth 2 st)))
-           (cond
-             ((not (stat-regular-file-p mode))
-              (cons 'err (cat "load-infer-bundle: " label " must be a regular file")))
-             ((or (< fsize 0) (> fsize max-bytes))
-              (cons 'err (cat "load-infer-bundle: " label " size exceeds maximum limit")))
-             (t
-              (let ((rr (xa-try (lambda () (read-file path)))))
-                (if (eq (at rr 0) 'ok)
-                  (cons 'ok (at rr 1))
-                  (cons 'err (cat "load-infer-bundle: failed to read " label ": " (str (at rr 1)))))))))))))
+    (if (or (fx= (len path) 0) (path-has-nul-p path 0 (len path)))
+      (cons 'err (cat "load-infer-bundle: invalid path for " label))
+      (let ((sr (xa-try (lambda () (sys-stat path)))))
+        (cond
+          ((not (eq (at sr 0) 'ok))
+           (cons 'err (cat "load-infer-bundle: failed to stat " label ": " (str (at sr 1)))))
+          ((null (at sr 1))
+           (cons 'err (cat "load-infer-bundle: " label " not found")))
+          (t
+           (let* ((st (at sr 1))
+                  (fsize (nth 0 st))
+                  (mode (nth 2 st)))
+             (cond
+               ((not (stat-regular-file-p mode))
+                (cons 'err (cat "load-infer-bundle: " label " must be a regular file")))
+               ((or (< fsize 0) (> fsize max-bytes))
+                (cons 'err (cat "load-infer-bundle: " label " size exceeds maximum limit")))
+               (t
+                (let ((rr (xa-try (lambda () (read-file path)))))
+                  (cond
+                    ((not (eq (at rr 0) 'ok))
+                     (cons 'err (cat "load-infer-bundle: failed to read " label ": " (str (at rr 1)))))
+                    ((fx> (len (at rr 1)) max-bytes)
+                     (cons 'err (cat "load-infer-bundle: " label " size exceeds maximum limit")))
+                    (t (cons 'ok (at rr 1)))))))))))))
 
   ;; Returns t iff path names an existing directory.
   (def bundle-dir-p! ((path str)) -> bool (!fs-ro !try)

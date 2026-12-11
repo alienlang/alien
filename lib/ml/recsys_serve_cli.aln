@@ -1210,17 +1210,18 @@
       pos-rev
       (push-all-pos (cdr args) (cons (car args) pos-rev))))
 
-  ;; Returns t iff tok is "--", "-h"/"--help", or a declared option token (preventing value swallowing).
+  ;; Returns t iff tok is "--", "-h"/"--help" (including attached/eq forms), or a declared option token.
   (def- cli-option-token-p ((tok str) (specs (list any))) -> bool
     (let ((nt (len tok)))
       (cond
-        ((or (equal tok "--") (equal tok "-h") (equal tok "--help")) t)
+        ((equal tok "--") t)
         ((and (fx> nt 2) (strx/starts-with tok "--"))
          (let* ((eqi (strx/index-of tok "="))
                 (key (if (fx> eqi 0) (sub tok 0 eqi) tok)))
-           (not (null (find-cli-spec key specs)))))
+           (or (equal key "--help") (not (null (find-cli-spec key specs))))))
         ((and (fx>= nt 2) (fx= (byte tok 0) 45) (not (fx= (byte tok 1) 45)))
-         (not (null (find-cli-spec (sub tok 0 2) specs))))
+         (let ((sh (sub tok 0 2)))
+           (or (equal sh "-h") (not (null (find-cli-spec sh specs))))))
         (t nil))))
 
   ;; Parses one "--long" or "--long=val" option token, returning (ok . (opts . next-args)) or (err . msg).
@@ -1250,6 +1251,7 @@
            (sh (sub a 0 2))
            (sp (find-cli-spec sh specs)))
       (cond
+        ((and (equal sh "-h") (null sp)) (cons 'err (cat "flag -h does not take a value: " a)))
         ((null sp) (cons 'err (cat "unknown option: " a)))
         ((fx= na 2)
          (if (or (null rest) (cli-option-token-p (car rest) specs))
@@ -1464,9 +1466,17 @@
       ((equal (car segs) "..") t)
       (t (has-dotdot-seg-p (cdr segs)))))
 
-  ;; Returns t iff a manifest-sourced relative ann_index path is free of traversal or absolute escapes.
+  ;; Scans s[i..n) verifying absence of ASCII control/NUL/DEL bytes.
+  (def- no-ctl-path-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (or (fx< b 32) (fx= b 127))) nil)
+      (t (no-ctl-path-loop s (fx+ i 1) n))))
+
+  ;; Returns t iff a manifest-sourced relative ann_index path is free of traversal, CTL/NUL bytes, or absolute escapes.
   (def safe-manifest-rel-path-p ((p str)) -> bool
     (and (fx> (len p) 0)
+         (no-ctl-path-loop p 0 (len p))
          (not (strx/starts-with p "/"))
          (not (strx/contains p "\\"))
          (not (has-dotdot-seg-p (strx/split-char p 47)))))

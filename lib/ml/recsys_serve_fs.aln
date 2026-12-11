@@ -6,12 +6,16 @@
 (module ml.recsys_serve_fs
   (export path-join basename getenv file-p exec-p sys-which abs-path mkdir-p rm-rf exec-cmd)
 
-  ;; Scans s[i..n) for a NUL byte.
-  (def- has-nul-p ((s str) (i i64) (n i64)) -> bool
+  ;; Scans s[i..n) for byte target.
+  (def- has-byte-p ((s str) (i i64) (n i64) (target i64)) -> bool
     (cond
       ((fx>= i n) nil)
-      ((fx= (byte s i) 0) t)
-      (t (has-nul-p s (fx+ i 1) n))))
+      ((fx= (byte s i) target) t)
+      (t (has-byte-p s (fx+ i 1) n target))))
+
+  ;; Scans s[i..n) for a NUL byte.
+  (def- has-nul-p ((s str) (i i64) (n i64)) -> bool
+    (has-byte-p s i n 0))
 
   ;; Joins directory a and child b with a single '/'.
   (def path-join ((a str) (b str)) -> str
@@ -49,12 +53,12 @@
         (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))
       nil))
 
-  ;; Returns t iff p exists, is not a directory, and has an execute bit set.
+  ;; Returns t iff p exists, is a regular file (S_IFREG), and has an execute bit set.
   (def exec-p ((p (? str))) -> bool !fs-ro
     (if (and (stringp p) (fx> (len p) 0) (not (has-nul-p p 0 (len p))))
       (let ((st (sys-stat p)))
         (and (not (null st))
-             (not (fx= (fxand (nth 2 st) 61440) 16384))
+             (fx= (fxand (nth 2 st) 61440) 32768)
              (not (fx= (fxand (nth 2 st) 73) 0))))
       nil))
 
@@ -88,10 +92,12 @@
       ((fx= (byte buf i) 0) i)
       (t (find-nul buf (fx+ i 1) n))))
 
-  ;; Reads environment variable name, returning nil when unset.
+  ;; Reads environment variable name, returning nil when unset or invalid (empty, NUL, or '=').
   (def getenv ((name (? str))) -> (? str) !exec
-    (if (and (stringp name) (fx> (len name) 0) (not (has-nul-p name 0 (len name))))
-      (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
+    (if (and (stringp name) (fx> (len name) 0)
+             (not (has-nul-p name 0 (len name)))
+             (not (has-byte-p name 0 (len name) 61)))
+      (let ((ex (sys-exec (list "env" "-0") "")))
         (if (fx= (car ex) 0)
           (let ((pfx (cat name "=")))
             (find-env-val (cadr ex) 0 (len (cadr ex)) pfx (len pfx)))
@@ -123,12 +129,14 @@
           (let ((st2 (sys-stat p)))
             (and (not (null st2)) (fx= (fxand (nth 2 st2) 61440) 16384)))))))
 
-  ;; Removes a temporary session directory safely via rm -rf --.
+  ;; Removes a temporary session directory safely via rm -rf --, rejecting root and dot targets.
   (def rm-rf ((p (? str))) -> bool (!fs-ro !exec)
-    (if (or (not (stringp p)) (fx= (len p) 0) (has-nul-p p 0 (len p))
-            (equal p "/") (equal p ".") (equal p ".."))
+    (if (or (not (stringp p)) (fx= (len p) 0) (has-nul-p p 0 (len p)))
       nil
-      (fx= (car (sys-exec (list "rm" "-rf" "--" p) "")) 0)))
+      (let ((s (strip-trail-slash p)))
+        (if (or (equal s "/") (equal s ".") (equal s "..") (equal s "/.") (equal s "/.."))
+          nil
+          (fx= (car (sys-exec (list "rm" "-rf" "--" p) "")) 0)))))
 
   ;; Executes argv with optional stdin and returns #(exit-code stdout stderr).
   (def exec-cmd ((argv (list str)) (stdin (? str))) -> (vec any) !exec
