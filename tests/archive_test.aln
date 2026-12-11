@@ -951,6 +951,30 @@
       (ck-err-ents "R44 tar PAX key with leading space rejected" "invalid PAX key" (arc/tar-unpack tar-lead-sp))
       (ck-err-ents "R44 tar PAX key with leading tab rejected" "invalid PAX key" (arc/tar-unpack tar-lead-tab)))))
 
+;; Builds k synthetic ArchiveEntries with ~1500-byte paths so the central directory exceeds the 256 KiB cap.
+(def- mk-wide-cd-entries ((i i64) (pfx str) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx<= i 0) acc
+    (mk-wide-cd-entries (fx- i 1) pfx (cons (arc/archive-file (cat pfx (str i) ".txt") "x") acc))))
+
+;; Tests zip-pack bounded pre-allocation on oversized invalid paths and >256 KiB central directories.
+(def- t-zip-init-caps-hardening ((tl Tally)) -> Tally
+  (let* ((huge-bad-path (rep "a" 2097152))
+         (pfx (cat (rep "d/" 10) (rep "p" 1480)))
+         (wide-es (mk-wide-cd-entries 200 pfx nil))
+         (wide-packed (arc/zip-pack-opts wide-es (arc/make-zippackopts 0 0 "")))
+         (wide-ok (match wide-packed
+                    ((res/Err _) nil)
+                    ((res/Ok raw)
+                     (match (arc/zip-unpack raw)
+                       ((res/Err _) nil)
+                       ((res/Ok out) (fx= (len out) 200)))))))
+    (->> tl
+      (ck-err-str "zip-pack rejects 2 MiB invalid path without oversized pre-alloc" "exceeds 4096"
+        (arc/zip-pack (list (arc/archive-file huge-bad-path ""))))
+      (ck-err-str "zip-pack rejects traversal ahead of >256 KiB CD" "traversal segment"
+        (arc/zip-pack (cons (arc/archive-file "../escape" "") wide-es)))
+      (ck "zip-pack/unpack round-trips valid >256 KiB central directory" wide-ok))))
+
 ;; Runs all pure archive tests and returns "ALL_TESTS_PASSED <count>" or "FAIL: <labels>".
 (def main () -> str
   (let* ((t0 (make-tally 0 nil))
@@ -963,7 +987,8 @@
                (t-zip-security)
                (t-limits-and-boundaries)
                (t-r42-audit-hardening)
-               (t-r44-zipalign-and-pax-keys))))
+               (t-r44-zipalign-and-pax-keys)
+               (t-zip-init-caps-hardening))))
     (if (null (tally-fails t1))
       (cat "ALL_TESTS_PASSED " (str (tally-n t1)))
       (cat "FAIL (" (str (length (tally-fails t1))) "/" (str (tally-n t1)) "): "

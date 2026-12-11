@@ -55,11 +55,11 @@
           (->> st
             (xa-be-x64-load-op-gpr op-val 11 loc-map vmap fr nil data-map)
             (xa-be-x64-emit (if (fx= disp-val 0) (list sib-op bg ig 11) (list sib-op bg ig 11 disp-val)))))))
-      ((and (or (equal mty "f64") (equal mty "f32")) v-var-p (fx>= (xa-be-x64-op-xmm-id v-xloc) 0) sib-both
+      ((and (or (equal mty "f64") (equal mty "f32")) v-var-p (fx< vg 0) sib-both
             (not (null disp-val)) (xa-be-x64-lea-scale-p sc-val))
        (xa-be-x64-store-to-mem mty 11 disp-val op-val nil loc-map vmap fr data-map
          (xa-be-x64-emit-lea-scaled bg ig sc-val st)))
-      ((and (or (equal mty "f64") (equal mty "f32")) v-var-p (fx>= (xa-be-x64-op-xmm-id v-xloc) 0))
+      ((and (or (equal mty "f64") (equal mty "f32")) v-var-p (fx< vg 0))
        (->> st
          (xa-be-x64-emit-idx-addr-clean 11 op-base op-idx op-sc op-disp loc-map vmap fr data-map)
          (xa-be-x64-store-to-mem mty 11 0 op-val nil loc-map vmap fr data-map)))

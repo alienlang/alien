@@ -2828,8 +2828,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits): s*B (times the
-/// invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts and
-/// constant multiples, and a pure multiple of B times one invariant operand (an FFT twiddle `j * step`); else nil.
+/// invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts,
+/// disjoint-bit `l.or`, and constant multiples, and a pure multiple of B times one invariant operand; else nil.
 [[nodiscard]] AlVal xa_air_opt_loop_lin(auto a, auto b, auto lp, auto iv, auto fx, int64_t d) {
   const auto op = xa_air_opt_loop_def_op(a, fx);
   const auto args = xa_air_opt_loop_def_args(a, fx);
@@ -2851,6 +2851,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
       xa_air_opt_loop_lin1(x, b, lp, iv, fx, d),
       xa_air_opt_loop_lin1(y, b, lp, iv, fx, d),
       (al_equal(op, "l.add") ? int64_t{1} : int64_t{-1})
+    );
+  } else if (al_equal(op, "l.or") && al_is_int(ky) && al_truthy(xa_air_opt_or_disjoint_p(x, ky, fx))) {
+    return xa_air_opt_loop_lin_add(
+      xa_air_opt_loop_lin1(x, b, lp, iv, fx, d),
+      xa_air_opt_loop_lin_mk(int64_t{0}, nullptr, nullptr, ky),
+      int64_t{1}
+    );
+  } else if (al_equal(op, "l.or") && al_is_int(kx) && al_truthy(xa_air_opt_or_disjoint_p(y, kx, fx))) {
+    return xa_air_opt_loop_lin_add(
+      xa_air_opt_loop_lin1(y, b, lp, iv, fx, d),
+      xa_air_opt_loop_lin_mk(int64_t{0}, nullptr, nullptr, kx),
+      int64_t{1}
     );
   } else if (al_equal(op, "l.shl") && al_is_int(ky) && (ky >= int64_t{0}) && (ky <= int64_t{20})) {
     return xa_air_opt_loop_lin_add(
