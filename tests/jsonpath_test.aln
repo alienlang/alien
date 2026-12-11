@@ -764,7 +764,32 @@
       (ck "nested filter depth 256 compiles under default opts"
         (res/ok-p (jp/jpath-compile (cat "$" (rep "[?@" 256) " == 1" (rep "]" 256)))))
       (ck-qerr "nested filter depth 257 rejected under default opts"
-        (cat "$" (rep "[?@" 257) " == 1" (rep "]" 257))))))
+        (cat "$" (rep "[?@" 257) " == 1" (rep "]" 257)))
+      (t-deep-wasm32))))
+
+;; 13. deep jpatch-diff, recursive descent ($..a / $..*), and nested filter logic at depth 1000 (Wasm32 stack safety).
+(def- t-deep-wasm32 ((tl Tally)) -> Tally
+  (let* ((d1000 (deep-jobj 1000 (jp/JInt 1)))
+         (d1000b (deep-jobj 1000 (jp/JInt 2)))
+         (qopts (match (jp/jpath-opts 65536 1024 100000 1000000) ((res/Ok o) o) ((res/Err _) (jp/default-jpath-opts))))
+         (q-not (cat "$[?" (rep "!(" 1000) "@.a==1" (rep ")" 1000) "]"))
+         (q-and (cat "$[?" (rep "(@.a==1 && " 512) "@.a==1" (rep ")" 512) "]"))
+         (fdoc (jp/JArr (vec (jp/JObj (map "a" (jp/JInt 1)))))))
+    (->> tl
+      (ck "jpatch-diff at depth 1000 succeeds without stack overflow"
+        (match (jp/jpatch-diff d1000 d1000b) ((res/Ok ops) (fx= (len ops) 1)) ((res/Err _) nil)))
+      (ck "jpath-query $..a at depth 1000 succeeds without stack overflow"
+        (match (jp/jpath-query-opts "$..a" d1000 qopts) ((res/Ok xs) (fx= (len xs) 1000)) ((res/Err _) nil)))
+      (ck "jpath-query $..* at depth 1000 succeeds without stack overflow"
+        (match (jp/jpath-query-opts "$..*" d1000 qopts) ((res/Ok xs) (fx= (len xs) 1000)) ((res/Err _) nil)))
+      (ck "jpath-query nested ENot depth 1000 succeeds without stack overflow"
+        (match (jp/jpath-query-opts q-not fdoc qopts) ((res/Ok xs) (fx= (len xs) 1)) ((res/Err _) nil)))
+      (ck "jpath-query nested EAnd depth 512 succeeds without stack overflow"
+        (match (jp/jpath-query-opts q-and fdoc qopts) ((res/Ok xs) (fx= (len xs) 1)) ((res/Err _) nil))))))
+
+;; Tail-recursively wraps v in k single-member JObj("a": ...) containers.
+(def- deep-jobj ((k i64) (v jp/JVal)) -> jp/JVal
+  (if (fx<= k 0) v (deep-jobj (fx- k 1) (jp/JObj (map "a" v)))))
 
 ;; Erases a value's static type, so raw maps of any depth can be built for the bridge checks.
 (def- (erase a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
