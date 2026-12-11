@@ -338,11 +338,11 @@ export function admqWasmBudget(rawLen, callerBudget = ADMP_WASM_TOTAL_CAP) {
 export function admqOpValid(op) {
   return (
     Number.isInteger(op) &&
-    ((op >= 1 && op <= 8) ||
+    ((op >= 1 && op <= 10) ||
       (op >= 16 && op <= 21) ||
       (op >= 32 && op <= 34) ||
       (op >= 48 && op <= 52) ||
-      (op >= 64 && op <= 70))
+      (op >= 64 && op <= 72))
   );
 }
 
