@@ -4285,28 +4285,32 @@ func xaBeWasmQWork(tasks any, fx_2 any, mc any, acc any) any {
 		} else if (d >= alGet(fx_2, "N")) {
 			panic("unsupported on wasm32: quoted literal exceeds startup shadow slots")
 		} else if (pairp(qv) && alEq(alHead(qv), alSym("__xa_vec_lit"))) {
-			n := xaListLen(alTail(qv))
-			if (n >= 32) {
-				if (alWrap((d + 1)) >= alGet(fx_2, "N")) {
+			if (!alTruthy(xaAirProperListP(alTail(qv)))) {
+				panic("Malformed vector literal: improper argument list")
+			} else {
+				n := xaListLen(alTail(qv))
+				if (n >= 32) {
+					if (alWrap((d + 1)) >= alGet(fx_2, "N")) {
+						panic("unsupported on wasm32: quoted vector exceeds startup shadow slots")
+					} else {
+						alloc := func() any {
+							__th_1 := nil
+							__th_2 := xaObjWasmI64Const(n, __th_1)
+							return xaObjWasmCall(xaBeWasmFidx("rt_w2p_alloc_vec_nil", mc), __th_2)
+						}()
+						a1 := xaBeWasmSlotPut(d, alloc, fx_2, acc)
+						return xaBeWasmQWork(xaBeWasmQVecFill(reverse(alTail(qv)), d, alWrap((n - 1)), rest), fx_2, mc, a1)
+					}
+				} else if (alWrap((d + n)) >= alGet(fx_2, "N")) {
 					panic("unsupported on wasm32: quoted vector exceeds startup shadow slots")
 				} else {
-					alloc := func() any {
-						__th_1 := nil
-						__th_2 := xaObjWasmI64Const(n, __th_1)
-						return xaObjWasmCall(xaBeWasmFidx("rt_w2p_alloc_vec_nil", mc), __th_2)
-					}()
-					a1 := xaBeWasmSlotPut(d, alloc, fx_2, acc)
-					return xaBeWasmQWork(xaBeWasmQVecFill(reverse(alTail(qv)), d, alWrap((n - 1)), rest), fx_2, mc, a1)
+					return xaBeWasmQWork(
+						xaBeWasmQVector(reverse(alTail(qv)), alWrap((d + n)), alCons([]any{alSym("vec"), d, n}, rest)),
+						fx_2,
+						mc,
+						acc,
+					)
 				}
-			} else if (alWrap((d + n)) >= alGet(fx_2, "N")) {
-				panic("unsupported on wasm32: quoted vector exceeds startup shadow slots")
-			} else {
-				return xaBeWasmQWork(
-					xaBeWasmQVector(reverse(alTail(qv)), alWrap((d + n)), alCons([]any{alSym("vec"), d, n}, rest)),
-					fx_2,
-					mc,
-					acc,
-				)
 			}
 		} else if (pairp(qv) && alEq(alHead(qv), alSym("__xa_map_lit"))) {
 			return xaBeWasmQWork(

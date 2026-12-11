@@ -24,7 +24,7 @@
   (import browser.verify_sec :as vs)
   (import browser.legacy_parse :as lh)
   (import browser.web_style :as ws)
-  (import browser.web_media_core :as wm)
+  (import browser.web_media_cold :as wm)
   (import browser.web_v16_sel :as w16)
 
   ;; Maximum number of Find-in-Page matches returned per query.

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 208 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -285,8 +285,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -400,7 +399,12 @@ template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -1298,10 +1302,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
-/// Replaces the full `pmap-empty` wipe on a GVN memory/call barrier: pure SSA keys that cannot change
-/// (`val`/`b1` `h.*` arithmetic, `l.eq`, `l.ne`, `l.ult`, `l.gt`, `l.ge`, `l.fix.word`, `l.load.imm`)
-/// survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
-/// Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
+/// Replaces the full wipe on a call/safepoint GVN barrier: keeps call-safe pure `val`/`b1` keys (R1-safe).
 [[nodiscard]] AlVal xa_air_opt_gvn_filter_pure(auto pm) {
   if (al_len(al_at_c<0>(pm)) == int64_t{0}) {
     return pm;
@@ -1510,6 +1511,10 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
           return av;
         } else if (al_equal(op, "h.arena.exit")) {
           return xa_air_opt_gvn_av_empty();
+        } else if ((!al_truthy(hi)) &&
+          al_is_null(attrs) &&
+          (al_equal(op, "l.store") || al_equal(op, "l.storex"))) {
+          return xa_air_opt_gvn_filter_store(av, op, xa_air_inst_args(ins), valtbl);
         } else if (al_truthy(xa_air_opt_gvn_barrier_p(op, attrs))) {
           return xa_air_opt_gvn_filter_pure(av);
         } else {
@@ -6427,9 +6432,9 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 /// straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
 /// FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 /// W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
-[[nodiscard]] AlVal xa_air_opt_l_fn(auto fn0) {
-  const auto f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0))))));
-  const auto f1 = xa_air_opt_licm_fn(f0);
+[[nodiscard]] AlVal xa_air_opt_l_fn_pre(auto fn0) {
+  const auto f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0)))))));
+  const auto f1 = xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(f0));
   const auto caps1 = xa_air_fn_caps(f1);
   const auto f2 = [&]() -> AlVal {
     if ((!(al_eq(f1, f0))) &&
@@ -6441,7 +6446,11 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       return f1;
     }
   }();
-  return xa_air_wproof_l_check(xa_air_opt_lv_id_tramp_fn(xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2))))))));
+  return xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2)))));
+}
+
+[[nodiscard]] AlVal xa_air_opt_l_fn(auto fn0) {
+  return xa_air_opt_l_fn_post(xa_air_opt_l_fn_pre(fn0));
 }
 
 /// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
@@ -6625,7 +6634,13 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     return xa_air_err("xa-air-opt-l-mod: expected air-mod record");
   } else {
     const auto fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(lmod), xa_air_mod_data(lmod));
-    const auto fns1 = xa_air_opt_par_l_fns(fns0);
+    const auto fns1 = xa_air_ptw_post_fns(
+      xa_air_ptw_mod_pass_safe(
+        xa_air_opt_l_fns_pre_loop(fns0, nullptr),
+        xa_air_mod_data(lmod)
+      ),
+      nullptr
+    );
     const auto priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged");
     const auto fns = xa_air_l_fix_effects_opts(fns1, priv_p);
     return xa_air_ok(xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), fns, xa_air_mod_attrs(lmod)));

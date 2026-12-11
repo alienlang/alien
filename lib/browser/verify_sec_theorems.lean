@@ -8389,4 +8389,1074 @@ theorem v17_contracts_74_to_81_conjunction
   have p81 := v17_gif_showcase_bounds gfW gfH gfF gfD gfB h81
   omega
 
+
+/-!
+## Section 46: AlienBrowser V18 Two-Domain WebAuthn (dom=5 <-> dom=19) Contract (#82) — Theorems 671–680
+-/
+
+def webauthnV18Ok (topLevel ddh isHttps navMatch genMatch realmMatch origMatch
+    rpExact rpNotIp rpMin2 credOk notCanc inDdl tabDrn
+    cdChrome cdjEq reqMatch scopeOnce userAct chalMatch resFresh
+    authUp authUv uvReq isAgent op2048Ok dom19Rdy casAck postCasOk
+    vCdom uvCdom chalBytes cid : Int) : Bool :=
+  decide (topLevel = 1 ∧ ddh = 1 ∧ isHttps = 1 ∧ navMatch = 1 ∧ genMatch = 1 ∧
+    realmMatch = 1 ∧ origMatch = 1 ∧ rpExact = 1 ∧ rpNotIp = 1 ∧ rpMin2 = 1 ∧
+    credOk = 1 ∧ notCanc = 1 ∧ inDdl = 1 ∧ tabDrn = 0 ∧
+    cdChrome = 1 ∧ cdjEq = 1 ∧ reqMatch = 1 ∧ scopeOnce = 1 ∧ userAct = 1 ∧
+    chalMatch = 1 ∧ resFresh = 1 ∧ authUp = 1 ∧
+    0 ≤ vCdom ∧ vCdom ≤ 255 ∧ 0 ≤ uvCdom ∧ uvCdom ≤ 255 ∧
+    16 ≤ chalBytes ∧ chalBytes ≤ 128 ∧ 1 ≤ cid ∧ cid ≤ 2147483647 ∧
+    (uvReq = 0 ∨ (uvReq = 1 ∧ authUv = 1 ∧ isAgent = 0 ∧ dom19Rdy = 1 ∧
+      casAck = 1 ∧ postCasOk = 1 ∧ vCdom = 19 ∧ uvCdom = 19 ∧ op2048Ok = 1)))
+
+/-- Theorem 671 (WebAuthn V18 Exact-Host Non-IP Min-2-Label RP-ID Soundness). -/
+theorem v18_webauthn_rp_id_exact (a1 a2 a3 a4 a5 a6 a7 rpExact rpNotIp rpMin2
+    a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 : Int)
+    (h : webauthnV18Ok a1 a2 a3 a4 a5 a6 a7 rpExact rpNotIp rpMin2
+      a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 = true) :
+    rpExact = 1 ∧ rpNotIp = 1 ∧ rpMin2 = 1 := by
+  unfold webauthnV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 672 (WebAuthn V18 Requires Top-Level Direct HTTPS & Undrained Live Tab). -/
+theorem v18_webauthn_direct_https_live (topLevel ddh isHttps navMatch genMatch realmMatch origMatch
+    a8 a9 a10 a11 a12 a13 tabDrn a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 : Int)
+    (h : webauthnV18Ok topLevel ddh isHttps navMatch genMatch realmMatch origMatch
+      a8 a9 a10 a11 a12 a13 tabDrn a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 = true) :
+    topLevel = 1 ∧ ddh = 1 ∧ isHttps = 1 ∧ navMatch = 1 ∧ genMatch = 1 ∧ realmMatch = 1 ∧ origMatch = 1 ∧ tabDrn = 0 := by
+  unfold webauthnV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 673 (WebAuthn V18 Chrome-Built Byte-Equal clientDataJSON & Ceremony Correlation). -/
+theorem v18_webauthn_cdj_correlation (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
+    cdChrome cdjEq reqMatch scopeOnce userAct chalMatch resFresh a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 : Int)
+    (h : webauthnV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
+      cdChrome cdjEq reqMatch scopeOnce userAct chalMatch resFresh a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 = true) :
+    cdChrome = 1 ∧ cdjEq = 1 ∧ reqMatch = 1 ∧ scopeOnce = 1 ∧ userAct = 1 ∧ chalMatch = 1 ∧ resFresh = 1 := by
+  unfold webauthnV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 674 (WebAuthn V18 Rejects UV=required When Authenticator Emits UV=0). -/
+theorem v18_webauthn_uv_req_rejects_uv0 (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
+    a15 a16 a17 a18 a19 a20 a21 a22 a25 a26 a27 a28 a29 a30 a31 a32 a33 : Int) :
+    webauthnV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
+      a15 a16 a17 a18 a19 a20 a21 a22 0 1 a25 a26 a27 a28 a29 a30 a31 a32 a33 = false := by
+  unfold webauthnV18Ok; simp
+
+/-- Theorem 675 (WebAuthn V18 UV=1 Hardware Path Rejects Blind Agents). -/
+theorem v18_webauthn_uv1_rejects_agent (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
+    a15 a16 a17 a18 a19 a20 a21 a22 a23 a26 a27 a28 a29 a30 a31 a32 a33 : Int) :
+    webauthnV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
+      a15 a16 a17 a18 a19 a20 a21 a22 a23 1 1 a26 a27 a28 a29 a30 a31 a32 a33 = false := by
+  unfold webauthnV18Ok; simp
+
+/-- Theorem 676 (WebAuthn V18 UV=1 Requires Two-Domain dom=19 Service, op=2048 Receipt & Post-CAS Live Split Cut). -/
+theorem v18_webauthn_uv1_dom19_split_cut (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
+    a15 a16 a17 a18 a19 a20 a21 authUp authUv isAgent op2048Ok dom19Rdy casAck postCasOk vCdom uvCdom a32 a33 : Int)
+    (h : webauthnV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
+      a15 a16 a17 a18 a19 a20 a21 authUp authUv 1 isAgent op2048Ok dom19Rdy casAck postCasOk vCdom uvCdom a32 a33 = true) :
+    authUp = 1 ∧ authUv = 1 ∧ isAgent = 0 ∧ dom19Rdy = 1 ∧ casAck = 1 ∧ postCasOk = 1 ∧ vCdom = 19 ∧ uvCdom = 19 ∧ op2048Ok = 1 := by
+  unfold webauthnV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 677 (WebAuthn V18 Challenge Byte Length & Positive Ceremony ID Bounds). -/
+theorem v18_webauthn_challenge_and_cid_bounds (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
+    a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 chalBytes cid : Int)
+    (h : webauthnV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14
+      a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 chalBytes cid = true) :
+    16 ≤ chalBytes ∧ chalBytes ≤ 128 ∧ 1 ≤ cid ∧ cid ≤ 2147483647 := by
+  unfold webauthnV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 678 (WebAuthn V18 Full Release Recheck Enforces allowCredentials, Not-Cancelled & Deadline). -/
+theorem v18_webauthn_release_authority (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 credOk notCanc inDdl a14
+    a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 : Int)
+    (h : webauthnV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 credOk notCanc inDdl a14
+      a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 = true) :
+    credOk = 1 ∧ notCanc = 1 ∧ inDdl = 1 := by
+  unfold webauthnV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 679 (WebAuthn V18 Positive Reachability Witness: Path A UV=0 Blind Lease Ceremony). -/
+theorem v18_webauthn_path_a_reachable :
+    webauthnV18Ok 1 1 1 1 1 1 1 1 1 1 1 1 1 0 1 1 1 1 1 1 1 1 0 0 1 0 0 0 0 5 5 32 1 = true := by
+  decide
+
+/-- Theorem 680 (WebAuthn V18 Positive Reachability Witness: Path B Two-Domain dom=19 UV=1 Hardware Ceremony). -/
+theorem v18_webauthn_path_b_reachable :
+    webauthnV18Ok 1 1 1 1 1 1 1 1 1 1 1 1 1 0 1 1 1 1 1 1 1 1 1 1 0 1 1 1 1 19 19 32 7 = true := by
+  decide
+
+/-!
+## Section 47: AlienBrowser V18 5-Op Storage Transition & Outcome-Specific Hold Release (#83) — Theorems 681–690
+-/
+
+def storageIsoV18Ok (capSt isOpq reqTop docTop reqOrig docOrig
+    op partEx oldK newK oldV newV oldKeys newKeys oldOu delta
+    oldSp newSp oldGp newGp pquota sUsed tUsed
+    revOk txnCom rbAck cRel holdOk widOk tClr wRet incOk rProv wProm hAcc tPub : Int) : Bool :=
+  decide (capSt = 1 ∧ isOpq = 0 ∧ reqTop > 0 ∧ reqOrig > 0 ∧ reqTop = docTop ∧ reqOrig = docOrig ∧
+    0 ≤ op ∧ op ≤ 4 ∧ 0 ≤ partEx ∧ partEx ≤ 1 ∧
+    1 ≤ oldK ∧ oldK ≤ 256 ∧ 1 ≤ newK ∧ newK ≤ 256 ∧
+    0 ≤ oldV ∧ oldV ≤ 65536 ∧ 0 ≤ newV ∧ newV ≤ 65536 ∧
+    0 ≤ oldKeys ∧ oldKeys ≤ 512 ∧ 0 ≤ newKeys ∧ newKeys ≤ 512 ∧
+    0 ≤ oldSp ∧ oldSp ≤ 16 ∧ 0 ≤ newSp ∧ newSp ≤ 16 ∧
+    0 ≤ oldGp ∧ oldGp ≤ 256 ∧ 0 ≤ newGp ∧ newGp ≤ 256) &&
+  decide (1 ≤ pquota ∧ pquota ≤ 1048576 ∧
+    0 ≤ oldOu ∧ oldOu ≤ sUsed ∧ sUsed ≤ 1048576 ∧ sUsed ≤ tUsed ∧ tUsed ≤ 4194304 ∧
+    0 ≤ oldOu + delta ∧ oldOu + delta ≤ pquota ∧
+    0 ≤ sUsed + delta ∧ sUsed + delta ≤ 1048576 ∧
+    0 ≤ tUsed + delta ∧ tUsed + delta ≤ 4194304 ∧
+    oldKeys ≤ partEx * 512 ∧ oldOu ≤ partEx * 1048576 ∧ rProv = 1) &&
+  decide (0 ≤ revOk ∧ revOk ≤ 1 ∧ 0 ≤ txnCom ∧ txnCom ≤ 1 ∧ 0 ≤ rbAck ∧ rbAck ≤ 1 ∧ 0 ≤ cRel ∧ cRel ≤ 1 ∧
+    0 ≤ holdOk ∧ holdOk ≤ 1 ∧ 0 ≤ widOk ∧ widOk ≤ 1 ∧ 0 ≤ tClr ∧ tClr ≤ 1 ∧ 0 ≤ wRet ∧ wRet ≤ 1 ∧
+    0 ≤ incOk ∧ incOk ≤ 1 ∧ 0 ≤ wProm ∧ wProm ≤ 1 ∧ 0 ≤ hAcc ∧ hAcc ≤ 1 ∧ 0 ≤ tPub ∧ tPub ≤ 1) &&
+  decide (wRet ≤ holdOk ∧ wRet ≤ widOk ∧
+    hAcc ≤ revOk ∧ hAcc ≤ txnCom ∧ hAcc ≤ incOk ∧ hAcc ≤ holdOk ∧ hAcc ≤ widOk ∧ hAcc ≤ wProm ∧
+    tPub ≤ hAcc ∧ tClr ≤ holdOk ∧ tClr ≤ widOk ∧
+    (tClr = 0 ∨ hAcc = 1 ∨ wRet = 1 ∨ (revOk = 1 ∧ txnCom = 0 ∧ rbAck = 1) ∨ (revOk = 0 ∧ cRel = 1))) &&
+  decide ((op = 0 ∧ newKeys = oldKeys + 1 ∧ delta = 8 + newK + newV ∧
+        newSp = oldSp + (1 - partEx) ∧ newGp = oldGp + (1 - partEx)) ∨
+     (op = 1 ∧ oldK = newK ∧ partEx = 1 ∧ oldKeys ≥ 1 ∧ newKeys = oldKeys ∧
+        delta = newV - oldV ∧ newSp = oldSp ∧ newGp = oldGp) ∨
+     (op = 2 ∧ partEx = 1 ∧ oldKeys ≥ 1 ∧ newKeys = oldKeys - 1 ∧
+        delta = -(8 + oldK + oldV) ∧ newSp = oldSp ∧ newGp = oldGp) ∨
+     (op = 3 ∧ partEx = 1 ∧ newKeys = 0 ∧ delta = -oldOu ∧
+        newSp = oldSp - 1 ∧ newGp = oldGp - 1) ∨
+     (op = 4 ∧ newKeys = oldKeys ∧ delta = 0 ∧ newSp = oldSp ∧ newGp = oldGp))
+
+/-- Theorem 681 (Storage V18 Enforces Non-Opaque Partition Identity & 4 MiB Total Hierarchy). -/
+theorem v18_storage_hierarchy_and_partition (capSt isOpq reqTop docTop reqOrig docOrig
+    op partEx oldK newK oldV newV oldKeys newKeys oldOu delta oldSp newSp oldGp newGp pquota sUsed tUsed
+    a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 : Int)
+    (h : storageIsoV18Ok capSt isOpq reqTop docTop reqOrig docOrig
+      op partEx oldK newK oldV newV oldKeys newKeys oldOu delta oldSp newSp oldGp newGp pquota sUsed tUsed
+      a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 = true) :
+    capSt = 1 ∧ isOpq = 0 ∧ reqTop = docTop ∧ reqOrig = docOrig ∧
+    oldOu ≤ sUsed ∧ sUsed ≤ 1048576 ∧ sUsed ≤ tUsed ∧ tUsed ≤ 4194304 ∧
+    oldOu + delta ≤ pquota ∧ sUsed + delta ≤ 1048576 ∧ tUsed + delta ≤ 4194304 := by
+  unfold storageIsoV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 682 (Storage V18 INSERT Charges Exact 8-Byte Framing Overhead & Allocates Partition iff Absent). -/
+theorem v18_storage_insert_framing (a1 a2 a3 a4 a5 a6 partEx oldK newK oldV newV oldKeys newKeys oldOu delta
+    oldSp newSp oldGp newGp pquota sUsed tUsed a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 : Int)
+    (h : storageIsoV18Ok a1 a2 a3 a4 a5 a6 0 partEx oldK newK oldV newV oldKeys newKeys oldOu delta
+      oldSp newSp oldGp newGp pquota sUsed tUsed a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 = true) :
+    newKeys = oldKeys + 1 ∧ delta = 8 + newK + newV ∧ delta ≤ 65800 ∧
+    newSp = oldSp + (1 - partEx) ∧ newGp = oldGp + (1 - partEx) := by
+  unfold storageIsoV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 683 (Storage V18 DELETE Retains Empty Partition While CLEAR Removes Partition). -/
+theorem v18_storage_delete_vs_clear_partition (a1 a2 a3 a4 a5 a6 op partEx oldK newK oldV newV oldKeys newKeys oldOu delta
+    oldSp newSp oldGp newGp pquota sUsed tUsed a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 : Int)
+    (h : storageIsoV18Ok a1 a2 a3 a4 a5 a6 op partEx oldK newK oldV newV oldKeys newKeys oldOu delta
+      oldSp newSp oldGp newGp pquota sUsed tUsed a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 = true) :
+    (op = 2 → newSp = oldSp ∧ newGp = oldGp ∧ newKeys = oldKeys - 1) ∧
+    (op = 3 → newSp = oldSp - 1 ∧ newGp = oldGp - 1 ∧ newKeys = 0 ∧ delta = -oldOu) := by
+  unfold storageIsoV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 684 (Storage V18 Nonexistent Partition Must Have Zero Old Keys and Zero Old Bytes). -/
+theorem v18_storage_absent_partition_empty (a1 a2 a3 a4 a5 a6 op oldK newK oldV newV oldKeys newKeys oldOu delta
+    oldSp newSp oldGp newGp pquota sUsed tUsed a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 : Int)
+    (h : storageIsoV18Ok a1 a2 a3 a4 a5 a6 op 0 oldK newK oldV newV oldKeys newKeys oldOu delta
+      oldSp newSp oldGp newGp pquota sUsed tUsed a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 = true) :
+    oldKeys = 0 ∧ oldOu = 0 ∧ (op = 0 ∨ op = 4) := by
+  unfold storageIsoV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 685 (Storage V18 Publication Strictly Requires Host Acceptance & Worker-Confirmed Promotion). -/
+theorem v18_storage_pub_requires_host_accept (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+    a17 a18 a19 a20 a21 a22 a23 revOk txnCom rbAck cRel holdOk widOk tClr wRet incOk rProv wProm hAcc : Int)
+    (h : storageIsoV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+      a17 a18 a19 a20 a21 a22 a23 revOk txnCom rbAck cRel holdOk widOk tClr wRet incOk rProv wProm hAcc 1 = true) :
+    hAcc = 1 ∧ revOk = 1 ∧ txnCom = 1 ∧ incOk = 1 ∧ holdOk = 1 ∧ widOk = 1 ∧ wProm = 1 := by
+  unfold storageIsoV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 686 (Storage V18 Stale Delayed Reply Cannot Clear Hold or Retire Live Worker). -/
+theorem v18_storage_stale_continuation_blocked (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+    a17 a18 a19 a20 a21 a22 a23 revOk txnCom rbAck cRel widOk tClr wRet incOk rProv wProm hAcc tPub : Int)
+    (h : storageIsoV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+      a17 a18 a19 a20 a21 a22 a23 revOk txnCom rbAck cRel 0 widOk tClr wRet incOk rProv wProm hAcc tPub = true) :
+    tClr = 0 ∧ wRet = 0 ∧ hAcc = 0 ∧ tPub = 0 := by
+  unfold storageIsoV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 687 (Storage V18 Matching-Revision Non-Commit Abort Cannot Release Hold Before Rollback Ack or Retirement). -/
+theorem v18_storage_matching_rev_abort_waits_for_rollback (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+    a17 a18 a19 a20 a21 a22 a23 cRel holdOk widOk tClr incOk rProv wProm hAcc tPub : Int)
+    (h : storageIsoV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+      a17 a18 a19 a20 a21 a22 a23 1 0 0 cRel holdOk widOk tClr 0 incOk rProv wProm hAcc tPub = true) :
+    tClr = 0 ∧ hAcc = 0 ∧ tPub = 0 := by
+  unfold storageIsoV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 688 (Storage V18 Conflict Cannot Release Hold Before Winner Reload or Retirement). -/
+theorem v18_storage_conflict_waits_for_reload (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+    a17 a18 a19 a20 a21 a22 a23 txnCom rbAck holdOk widOk tClr incOk rProv wProm hAcc tPub : Int)
+    (h : storageIsoV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+      a17 a18 a19 a20 a21 a22 a23 0 txnCom rbAck 0 holdOk widOk tClr 0 incOk rProv wProm hAcc tPub = true) :
+    tClr = 0 ∧ hAcc = 0 ∧ tPub = 0 := by
+  unfold storageIsoV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 689 (Storage V18 Worker-Local Promotion Alone Does Not Imply Host Acceptance). -/
+theorem v18_storage_worker_promoted_distinct_from_host_accept :
+    storageIsoV18Ok 1 0 10 10 20 20 4 1 4 4 4 4 1 1 16 0 1 1 1 1 1048576 16 16
+      1 1 0 0 0 0 0 0 1 1 1 0 0 = true := by
+  decide
+
+/-- Theorem 690 (Storage V18 Positive Reachability Witness: Committed INSERT With Framing & New Partition). -/
+theorem v18_storage_insert_commit_reachable :
+    storageIsoV18Ok 1 0 10 10 20 20 0 0 4 4 0 12 0 1 0 24 0 1 0 1 1048576 0 0
+      1 1 0 0 1 1 1 0 1 1 1 1 1 = true := by
+  decide
+
+/-!
+## Section 48: AlienBrowser V18 Unified 20M Scheduler & Monotonic Remainder (#84) — Theorems 691–700
+-/
+
+def eventLoopV18Ok (navBud navBef turnMax effMax rem0 rem1 rem2 rem3 tFuel navAft
+    pDid pendDid setDid timers rafCbs mtasks obsC obsR obsB inhN delayMs heapB
+    pTerm tAdm hUncl bRb nfMat nfErr vFat fExh hExh qExh wLost
+    rTerm cByp fnByp pDrn pAbo : Int) : Bool :=
+  decide (1 ≤ navBud ∧ navBud ≤ 20000000 ∧ 0 ≤ navBef ∧ navBef ≤ navBud ∧
+    1 ≤ turnMax ∧ turnMax ≤ 500000 ∧
+    effMax ≤ turnMax ∧ effMax ≤ navBud - navBef ∧ (effMax = turnMax ∨ effMax = navBud - navBef) ∧
+    rem0 = effMax ∧ 0 ≤ rem3 ∧ rem3 ≤ rem2 ∧ rem2 ≤ rem1 ∧ rem1 ≤ rem0 ∧
+    tFuel = rem0 - rem3 ∧ 0 ≤ navAft ∧ navAft ≤ navBud) &&
+  decide (0 ≤ pDid ∧ pDid ≤ 2147483646 ∧ 1 ≤ pendDid ∧ pendDid ≤ 2147483647 ∧ 1 ≤ setDid ∧ setDid ≤ 2147483647 ∧
+    0 ≤ timers ∧ timers ≤ 64 ∧ 0 ≤ rafCbs ∧ rafCbs ≤ 16 ∧ 0 ≤ mtasks ∧ mtasks ≤ 128 ∧
+    0 ≤ obsC ∧ obsC ≤ 16 ∧ 0 ≤ obsR ∧ obsR ≤ 256 ∧ 0 ≤ obsB ∧ obsB ≤ 262144 ∧
+    0 ≤ inhN ∧ inhN ≤ 1000 ∧ 0 ≤ delayMs ∧ delayMs ≤ 86400000 ∧ (inhN ≤ 5 ∨ delayMs ≥ 4) ∧
+    0 ≤ heapB ∧ heapB ≤ 8388608 ∧ hUncl = 1 ∧ bRb = 1) &&
+  decide (0 ≤ pTerm ∧ pTerm ≤ 1 ∧ 0 ≤ tAdm ∧ tAdm ≤ 1 ∧ 0 ≤ nfMat ∧ nfMat ≤ 1 ∧ 0 ≤ nfErr ∧ nfErr ≤ 1 ∧
+    0 ≤ vFat ∧ vFat ≤ 1 ∧ 0 ≤ fExh ∧ fExh ≤ 1 ∧ 0 ≤ hExh ∧ hExh ≤ 1 ∧ 0 ≤ qExh ∧ qExh ≤ 1 ∧
+    0 ≤ wLost ∧ wLost ≤ 1 ∧ 0 ≤ rTerm ∧ rTerm ≤ 1 ∧ 0 ≤ cByp ∧ cByp ≤ 1 ∧ 0 ≤ fnByp ∧ fnByp ≤ 1 ∧
+    0 ≤ pDrn ∧ pDrn ≤ 1 ∧ 0 ≤ pAbo ∧ pAbo ≤ 1) &&
+  decide (nfErr ≤ nfMat ∧ fExh ≤ vFat ∧ hExh ≤ vFat ∧ qExh ≤ vFat ∧ wLost ≤ vFat ∧
+    pTerm + tAdm ≤ 1 ∧ pTerm ≤ rTerm ∧
+    vFat ≤ rTerm ∧ vFat ≤ cByp ∧ vFat ≤ fnByp ∧ vFat + pDrn ≤ 1 ∧ vFat ≤ pAbo ∧
+    ((tAdm = 0 ∧ rTerm = 1 ∧ navAft = navBef) ∨
+     (tAdm = 1 ∧ pTerm = 0 ∧ effMax > 0 ∧ pendDid > pDid ∧ setDid = pendDid ∧
+      ((vFat = 1 ∧ navAft = navBef + effMax) ∨ (vFat = 0 ∧ navAft = navBef + tFuel)))))
+
+/-- Theorem 691 (Scheduler V18 Terminated Realm Cannot Admit Any Subsequent Turn). -/
+theorem v18_sched_terminated_no_restart (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+    a14 a15 a16 a17 a18 a19 a20 a21 a22 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 : Int)
+    (h : eventLoopV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+      a14 a15 a16 a17 a18 a19 a20 a21 a22 1 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 = true) :
+    a24 = 0 ∧ a34 = 1 ∧ a10 = a2 := by
+  unfold eventLoopV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 692 (Scheduler V18 Zero Remaining Budget Rejects Turn Pre-Execution). -/
+theorem v18_sched_zero_budget_rejected (navBud turnMax effMax rem0 rem1 rem2 rem3 tFuel navAft
+    a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 tAdm a25 a26 a27 a28 a29 a30 a31 a32 a33 rTerm a35 a36 a37 a38 : Int)
+    (h : eventLoopV18Ok navBud navBud turnMax effMax rem0 rem1 rem2 rem3 tFuel navAft
+      a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 tAdm a25 a26 a27 a28 a29 a30 a31 a32 a33 rTerm a35 a36 a37 a38 = true) :
+    effMax = 0 ∧ tAdm = 0 ∧ rTerm = 1 ∧ navAft = navBud := by
+  unfold eventLoopV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 693 (Scheduler V18 Phase-to-Phase Remainder Monotonicity & Exact Total Fuel Conservation). -/
+theorem v18_sched_phase_remainder_conservation (navBud navBef turnMax effMax rem0 rem1 rem2 rem3 tFuel navAft
+    a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 : Int)
+    (h : eventLoopV18Ok navBud navBef turnMax effMax rem0 rem1 rem2 rem3 tFuel navAft
+      a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 = true) :
+    0 ≤ rem3 ∧ rem3 ≤ rem2 ∧ rem2 ≤ rem1 ∧ rem1 ≤ rem0 ∧
+    tFuel = (rem0 - rem1) + (rem1 - rem2) + (rem2 - rem3) ∧ navBef ≤ navAft ∧ navAft ≤ navBud := by
+  unfold eventLoopV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 694 (Scheduler V18 Any V18Fatal Forces Full Termination, Catch/Finally Bypass & Zero Post-Drains). -/
+theorem v18_sched_fatal_bypasses_catch_finally (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+    a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a30 a31 a32 a33 rTerm cByp fnByp pDrn pAbo : Int)
+    (h : eventLoopV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+      a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 1 a30 a31 a32 a33 rTerm cByp fnByp pDrn pAbo = true) :
+    rTerm = 1 ∧ cByp = 1 ∧ fnByp = 1 ∧ pDrn = 0 ∧ pAbo = 1 := by
+  unfold eventLoopV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 695 (Scheduler V18 Admitted Fatal/Worker-Loss Turn Debits Full Effective Turn Remainder Monotonically). -/
+theorem v18_sched_worker_loss_full_debit (navBud navBef turnMax effMax rem0 rem1 rem2 rem3 tFuel navAft
+    a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a25 a26 a27 a28 vFat a30 a31 a32 rTerm a35 a36 a37 a38 : Int)
+    (h : eventLoopV18Ok navBud navBef turnMax effMax rem0 rem1 rem2 rem3 tFuel navAft
+      a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 1 a25 a26 a27 a28 vFat a30 a31 a32 1 rTerm a35 a36 a37 a38 = true) :
+    vFat = 1 ∧ navAft = navBef + effMax ∧ navAft ≤ navBud ∧ rTerm = 1 := by
+  unfold eventLoopV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 696 (Scheduler V18 HTML Timer Nesting > 5 Enforces >= 4 ms Clamp Without Blocking Deep Chains). -/
+theorem v18_sched_html_nesting_clamp (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+    a14 a15 a16 a17 a18 a19 inhN delayMs a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 : Int)
+    (hn : inhN > 5)
+    (h : eventLoopV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+      a14 a15 a16 a17 a18 a19 inhN delayMs a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 = true) :
+    delayMs ≥ 4 := by
+  unfold eventLoopV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 697 (Scheduler V18 Single Settlement Binds Pending Debit ID Strictly Above Previous). -/
+theorem v18_sched_single_debit_settlement (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 pDid pendDid setDid
+    a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 : Int)
+    (h : eventLoopV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 pDid pendDid setDid
+      a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 1 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 = true) :
+    pendDid > pDid ∧ setDid = pendDid := by
+  unfold eventLoopV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 698 (Scheduler V18 Nonfatal JBC/AST Throw Requires Working-Realm Materialization). -/
+theorem v18_sched_nonfatal_materialized (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+    a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 nfMat a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 : Int)
+    (h : eventLoopV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+      a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 nfMat 1 a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 = true) :
+    nfMat = 1 := by
+  unfold eventLoopV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 699 (Scheduler V18 Queue & Heap Resource Ceilings Enforced). -/
+theorem v18_sched_queue_and_heap_caps (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+    timers rafCbs mtasks obsC obsR obsB a20 a21 heapB a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 : Int)
+    (h : eventLoopV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+      timers rafCbs mtasks obsC obsR obsB a20 a21 heapB a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34 a35 a36 a37 a38 = true) :
+    timers ≤ 64 ∧ rafCbs ≤ 16 ∧ mtasks ≤ 128 ∧ obsC ≤ 16 ∧ obsR ≤ 256 ∧ obsB ≤ 262144 ∧ heapB ≤ 8388608 := by
+  unfold eventLoopV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 700 (Scheduler V18 Positive Reachability Witness: Admitted Turn With JBC->AST->Drain Spend). -/
+theorem v18_sched_admitted_turn_reachable :
+    eventLoopV18Ok 20000000 19999900 500000 100 100 70 40 25 75 19999975
+      10 11 11 4 2 12 2 16 1024 6 4 65536
+      0 1 1 1 1 0 0 0 0 0 0 0 0 0 0 0 = true := by
+  decide
+
+/-!
+## Section 49: AlienBrowser V18 CSS 61-Bit Fixnum Gradients, Floor Border-Radius & Clip Stack (#85) — Theorems 701–710
+-/
+
+def cssV18FxOk (gStops dx dy rx ry lenSq dot sFb shCnt blurR bPass cReach spread
+    bw bh ntl ntr nbr nbl cDep sTrf cOut opac pSurf aSurf pPx aPx anims durMs : Int) : Bool :=
+  decide (0 ≤ gStops ∧ gStops ≤ 16 ∧ (gStops = 0 ∨ gStops ≥ 2) ∧
+    -8192 ≤ dx ∧ dx ≤ 8192 ∧ -8192 ≤ dy ∧ dy ≤ 8192 ∧
+    -8192 ≤ rx ∧ rx ≤ 8192 ∧ -8192 ≤ ry ∧ ry ≤ 8192 ∧
+    lenSq = dx * dx + dy * dy ∧ dot = rx * dx + ry * dy ∧
+    0 ≤ sFb ∧ sFb ≤ 1 ∧ (lenSq > 0 ∨ gStops = 0 ∨ sFb = 1)) &&
+  decide (0 ≤ shCnt ∧ shCnt ≤ 4 ∧ 0 ≤ blurR ∧ blurR ≤ 32 ∧ 0 ≤ bPass ∧ bPass ≤ 3 ∧
+    0 ≤ cReach ∧ cReach ≤ 96 ∧ -64 ≤ spread ∧ spread ≤ 64 ∧
+    1 ≤ bw ∧ bw ≤ 8192 ∧ 1 ≤ bh ∧ bh ≤ 8192 ∧
+    0 ≤ ntl ∧ ntl ≤ 512 ∧ 0 ≤ ntr ∧ ntr ≤ 512 ∧ 0 ≤ nbr ∧ nbr ≤ 512 ∧ 0 ≤ nbl ∧ nbl ≤ 512 ∧
+    ntl + ntr ≤ bw ∧ nbl + nbr ≤ bw ∧ ntl + nbl ≤ bh ∧ ntr + nbr ≤ bh) &&
+  decide (0 ≤ cDep ∧ cDep ≤ 16 ∧ 0 ≤ sTrf ∧ sTrf ≤ 1 ∧ 0 ≤ cOut ∧ cOut ≤ 1 ∧
+    sTrf ≤ cOut ∧ cDep ≤ 8 + cOut * 8 ∧ 0 ≤ opac ∧ opac ≤ 255 ∧
+    0 ≤ pSurf ∧ pSurf ≤ 32 ∧ 0 ≤ aSurf ∧ aSurf ≤ 32 ∧ pSurf + aSurf ≤ 32 ∧
+    0 ≤ pPx ∧ pPx ≤ 2097152 ∧ 0 ≤ aPx ∧ aPx ≤ 2097152 ∧ pPx + aPx ≤ 2097152 ∧
+    0 ≤ anims ∧ anims ≤ 64 ∧ 1 ≤ durMs ∧ durMs ≤ 60000)
+
+/-- Executable Q16 floor radius scaling helper for CSS Backgrounds 3 corner normalization (`(r * f) >> 16`). -/
+def v18FloorScaleQ16 (r fQ16 : Int) : Int := (r * fQ16) / 65536
+
+/-- Theorem 701 (CSS V18 Box-Local Gradient Dot-Product * 256 Strictly Fits Signed 61-Bit Fixnum: <= 2^35 < 2^60). -/
+theorem v18_css_gradient_fixnum61_safe (dx dy rx ry : Int)
+    (hdx : -8192 ≤ dx ∧ dx ≤ 8192) (hdy : -8192 ≤ dy ∧ dy ≤ 8192)
+    (hrx : -8192 ≤ rx ∧ rx ≤ 8192) (hry : -8192 ≤ ry ∧ ry ≤ 8192) :
+    -34359738368 ≤ (rx * dx + ry * dy) * 256 ∧ (rx * dx + ry * dy) * 256 ≤ 34359738368 := by
+  have hx : rx.natAbs * dx.natAbs ≤ 8192 * 8192 := Nat.mul_le_mul (by omega) (by omega)
+  have hy : ry.natAbs * dy.natAbs ≤ 8192 * 8192 := Nat.mul_le_mul (by omega) (by omega)
+  have h1 : -67108864 ≤ rx * dx ∧ rx * dx ≤ 67108864 := by
+    have hna : (rx * dx).natAbs = rx.natAbs * dx.natAbs := Int.natAbs_mul rx dx
+    omega
+  have h2 : -67108864 ≤ ry * dy ∧ ry * dy ≤ 67108864 := by
+    have hna : (ry * dy).natAbs = ry.natAbs * dy.natAbs := Int.natAbs_mul ry dy
+    omega
+  omega
+
+/-- Theorem 702 (CSS V18 Gradient Squared Length Non-Negative & <= 2^27). -/
+theorem v18_css_gradient_lensq_bound (dx dy : Int)
+    (hdx : -8192 ≤ dx ∧ dx ≤ 8192) (hdy : -8192 ≤ dy ∧ dy ≤ 8192) :
+    0 ≤ dx * dx + dy * dy ∧ dx * dx + dy * dy ≤ 134217728 := by
+  have hx : dx.natAbs * dx.natAbs ≤ 8192 * 8192 := Nat.mul_le_mul (by omega) (by omega)
+  have hy : dy.natAbs * dy.natAbs ≤ 8192 * 8192 := Nat.mul_le_mul (by omega) (by omega)
+  have h1 : 0 ≤ dx * dx ∧ dx * dx ≤ 67108864 := by
+    have hna : (dx * dx).natAbs = dx.natAbs * dx.natAbs := Int.natAbs_mul dx dx
+    have hnn : 0 ≤ dx * dx := by cases Int.le_total 0 dx with | inl h => exact Int.mul_nonneg h h | inr h => exact Int.mul_nonneg_of_nonpos_of_nonpos h h
+    omega
+  have h2 : 0 ≤ dy * dy ∧ dy * dy ≤ 67108864 := by
+    have hna : (dy * dy).natAbs = dy.natAbs * dy.natAbs := Int.natAbs_mul dy dy
+    have hnn : 0 ≤ dy * dy := by cases Int.le_total 0 dy with | inl h => exact Int.mul_nonneg h h | inr h => exact Int.mul_nonneg_of_nonpos_of_nonpos h h
+    omega
+  omega
+
+/-- Theorem 703 (CSS V18 Floor Q16 Border-Radius Scaling Guarantees Non-Overlap r1' + r2' <= edge). -/
+theorem v18_css_floor_radius_non_overlap (r1 r2 edge fQ16 : Int)
+    (_hr1 : 0 ≤ r1) (_hr2 : 0 ≤ r2) (_he : 1 ≤ edge) (_hf0 : 0 ≤ fQ16)
+    (hf : (r1 + r2) * fQ16 ≤ edge * 65536) :
+    v18FloorScaleQ16 r1 fQ16 + v18FloorScaleQ16 r2 fQ16 ≤ edge := by
+  unfold v18FloorScaleQ16
+  have hd : r1 * fQ16 + r2 * fQ16 = (r1 + r2) * fQ16 := by rw [Int.add_mul]
+  omega
+
+/-- Theorem 704 (CSS V18 Degenerate Zero-Length Active Gradient Forces Solid Fallback). -/
+theorem v18_css_gradient_degenerate_fallback (gStops rx ry dot sFb a9 a10 a11 a12 a13
+    a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 : Int)
+    (hg : gStops ≥ 2)
+    (h : cssV18FxOk gStops 0 0 rx ry 0 dot sFb a9 a10 a11 a12 a13
+      a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 = true) :
+    sFb = 1 := by
+  unfold cssV18FxOk at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 705 (CSS V18 Ancestor Clip Nesting > 8 Fails Closed to Clipped-Out). -/
+theorem v18_css_clip_depth_gt8_fails_closed (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+    a14 a15 a16 a17 a18 a19 cDep sTrf cOut a23 a24 a25 a26 a27 a28 a29 : Int)
+    (hd : cDep > 8)
+    (h : cssV18FxOk a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+      a14 a15 a16 a17 a18 a19 cDep sTrf cOut a23 a24 a25 a26 a27 a28 a29 = true) :
+    cOut = 1 := by
+  unfold cssV18FxOk at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 706 (CSS V18 Singular Ancestor Transform Fails Closed to Clipped-Out). -/
+theorem v18_css_singular_transform_fails_closed (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+    a14 a15 a16 a17 a18 a19 cDep cOut a23 a24 a25 a26 a27 a28 a29 : Int)
+    (h : cssV18FxOk a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+      a14 a15 a16 a17 a18 a19 cDep 1 cOut a23 a24 a25 a26 a27 a28 a29 = true) :
+    cOut = 1 := by
+  unfold cssV18FxOk at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 707 (CSS V18 Unified #80+#85 Offscreen Surface & Pixel Ledger Never Exceeds 32 / 2 MiB). -/
+theorem v18_css_unified_offscreen_ledger (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+    a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 pSurf aSurf pPx aPx a28 a29 : Int)
+    (h : cssV18FxOk a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+      a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 pSurf aSurf pPx aPx a28 a29 = true) :
+    pSurf + aSurf ≤ 32 ∧ pPx + aPx ≤ 2097152 := by
+  unfold cssV18FxOk at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 708 (CSS V18 Composed Filter Reach Strictly Bounded <= 96 Device px). -/
+theorem v18_css_composed_reach_cap (a1 a2 a3 a4 a5 a6 a7 a8 shCnt blurR bPass cReach a13
+    a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 : Int)
+    (h : cssV18FxOk a1 a2 a3 a4 a5 a6 a7 a8 shCnt blurR bPass cReach a13
+      a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 = true) :
+    shCnt ≤ 4 ∧ blurR ≤ 32 ∧ bPass ≤ 3 ∧ cReach ≤ 96 := by
+  unfold cssV18FxOk at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 709 (CSS V18 Normalized Radii Respect All Four Box Edges). -/
+theorem v18_css_normalized_radii_in_box (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+    bw bh ntl ntr nbr nbl a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 : Int)
+    (h : cssV18FxOk a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13
+      bw bh ntl ntr nbr nbl a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 = true) :
+    ntl + ntr ≤ bw ∧ nbl + nbr ≤ bw ∧ ntl + nbl ≤ bh ∧ ntr + nbr ≤ bh := by
+  unfold cssV18FxOk at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 710 (CSS V18 Positive Reachability Witness: Gradient + Multi-Shadow + Rounded Clip + Animation). -/
+theorem v18_css_v18_fx_reachable :
+    cssV18FxOk 4 100 0 50 0 10000 5000 0 2 8 2 16 0 400 200 12 12 12 12 3 0 0 255 4 2 65536 32768 2 300 = true := by
+  decide
+
+/-!
+## Section 50: AlienBrowser V18 Executable BiDi Stack, Overflow Counters, L2 Reversal & Chrome Strip (#86) — Theorems 711–720
+-/
+
+inductive BidiEntry where
+  | embed | override | isolate
+  deriving DecidableEq
+
+structure BidiChildState where
+  parentStack : List BidiEntry
+  childStack  : List BidiEntry
+  parentEov   : Nat
+  parentIov   : Nat
+  childEov    : Nat
+  childIov    : Nat
+
+def bidiEnterElement (parStack : List BidiEntry) (parEov parIov : Nat) : BidiChildState :=
+  { parentStack := parStack, childStack := [], parentEov := parEov, parentIov := parIov, childEov := 0, childIov := 0 }
+
+def bidiChildPop (st : BidiChildState) : BidiChildState :=
+  match st.childStack with
+  | [] =>
+      if st.childEov > 0 then { st with childEov := st.childEov - 1 }
+      else if st.childIov > 0 then { st with childIov := st.childIov - 1 }
+      else st
+  | _ :: rest => { st with childStack := rest }
+
+def bidiChildPush (st : BidiChildState) (e : BidiEntry) : BidiChildState :=
+  if st.parentStack.length + st.childStack.length < 125 then
+    { st with childStack := e :: st.childStack }
+  else match e with
+    | .isolate => { st with childIov := st.childIov + 1 }
+    | _        => { st with childEov := st.childEov + 1 }
+
+def bidiCloseElement (st : BidiChildState) : (List BidiEntry × Nat × Nat) :=
+  (st.parentStack, st.parentEov, st.parentIov)
+
+/-- Executable L2 visual subrange reversal map on run index i in [lo, hi]. -/
+def v18RevRange (lo hi i : Nat) : Nat :=
+  if lo ≤ i ∧ i ≤ hi then lo + (hi - i) else i
+
+/-- Complete Unicode Bidi_Control property predicate (U+061C, U+200E, U+200F, U+202A..U+202E, U+2066..U+2069). -/
+def isBidiControl (cp : Nat) : Bool :=
+  cp == 0x061C || cp == 0x200E || cp == 0x200F ||
+  (0x202A ≤ cp && cp ≤ 0x202E) || (0x2066 ≤ cp && cp ≤ 0x2069)
+
+def stripChromeBidiControls (xs : List Nat) : List Nat :=
+  xs.filter (fun cp => !isBidiControl cp)
+
+def countBidiControls (xs : List Nat) : Nat :=
+  (xs.filter isBidiControl).length
+
+def bidiRtlV18Ok (dBef dAft isoFl scFl pEov pIov aEov aIov elEnd isChr pSc runs vIdx chrC : Int) : Bool :=
+  decide (0 ≤ dBef ∧ dBef ≤ 125 ∧ 0 ≤ dAft ∧ dAft ≤ 125 ∧
+    0 ≤ isoFl ∧ isoFl ≤ dBef ∧ scFl = dBef ∧ dAft ≥ scFl ∧
+    0 ≤ pEov ∧ pEov ≤ 1024 ∧ 0 ≤ pIov ∧ pIov ≤ 1024 ∧
+    0 ≤ aEov ∧ aEov ≤ 1024 ∧ 0 ≤ aIov ∧ aIov ≤ 1024 ∧
+    0 ≤ elEnd ∧ elEnd ≤ 1 ∧ 0 ≤ isChr ∧ isChr ≤ 1 ∧
+    (elEnd = 0 ∨ (dAft = scFl ∧ aEov = pEov ∧ aIov = pIov)) ∧
+    0 ≤ pSc ∧ pSc ≤ 16384 ∧ 0 ≤ runs ∧ runs ≤ 1024 ∧
+    ((runs = 0 ∧ vIdx = -1) ∨ (runs > 0 ∧ 0 ≤ vIdx ∧ vIdx < runs)) ∧
+    0 ≤ chrC ∧ chrC ≤ (1 - isChr) * 125)
+
+/-- Theorem 711 (Executable BiDi Model: Child PDF/PDI Never Pops Below Scope Floor or Mutates Parent Stack/Overflow). -/
+theorem v18_bidi_child_pop_preserves_parent (st : BidiChildState) :
+    (bidiChildPop st).parentStack = st.parentStack ∧
+    (bidiChildPop st).parentEov = st.parentEov ∧
+    (bidiChildPop st).parentIov = st.parentIov ∧
+    (bidiChildPop st).parentStack.length ≤ (bidiChildPop st).parentStack.length + (bidiChildPop st).childStack.length := by
+  rcases st with ⟨ps, cs, pe, pi, ce, ci⟩
+  cases cs with
+  | nil =>
+      unfold bidiChildPop; dsimp only
+      split
+      · exact ⟨rfl, rfl, rfl, Nat.le_add_right _ _⟩
+      · split
+        · exact ⟨rfl, rfl, rfl, Nat.le_add_right _ _⟩
+        · exact ⟨rfl, rfl, rfl, Nat.le_add_right _ _⟩
+  | cons _ _ => unfold bidiChildPop; exact ⟨rfl, rfl, rfl, Nat.le_add_right _ _⟩
+
+/-- Theorem 712 (Executable BiDi Model: Child Push Never Exceeds UAX #9 Depth 125 and Preserves Parent Overflow). -/
+theorem v18_bidi_child_push_bounded (st : BidiChildState) (e : BidiEntry)
+    (h : st.parentStack.length + st.childStack.length ≤ 125) :
+    (bidiChildPush st e).parentStack.length + (bidiChildPush st e).childStack.length ≤ 125 ∧
+    (bidiChildPush st e).parentStack = st.parentStack ∧
+    (bidiChildPush st e).parentEov = st.parentEov ∧
+    (bidiChildPush st e).parentIov = st.parentIov := by
+  unfold bidiChildPush
+  split
+  · refine ⟨by simp; omega, rfl, rfl, rfl⟩
+  · cases e <;> exact ⟨h, rfl, rfl, rfl⟩
+
+/-- Theorem 713 (Executable BiDi Model: Element Close Restores Exact Parent Stack & Both Parent Overflow Counters). -/
+theorem v18_bidi_close_restores_exact_parent (parStack : List BidiEntry) (parEov parIov : Nat)
+    (ops : List (Option BidiEntry)) :
+    let st0 := bidiEnterElement parStack parEov parIov
+    let stEnd := ops.foldl (fun s o => match o with | some e => bidiChildPush s e | none => bidiChildPop s) st0
+    bidiCloseElement stEnd = (parStack, parEov, parIov) := by
+  have hinv : ∀ (xs : List (Option BidiEntry)) (s : BidiChildState),
+      s.parentStack = parStack → s.parentEov = parEov → s.parentIov = parIov →
+      let r := xs.foldl (fun st o => match o with | some e => bidiChildPush st e | none => bidiChildPop st) s
+      r.parentStack = parStack ∧ r.parentEov = parEov ∧ r.parentIov = parIov := by
+    intro xs
+    induction xs with
+    | nil => intro s hs he hi; exact ⟨hs, he, hi⟩
+    | cons o rest ih =>
+        intro s hs he hi
+        cases o with
+        | none =>
+            have hp := v18_bidi_child_pop_preserves_parent s
+            exact ih (bidiChildPop s) (hp.1.trans hs) (hp.2.1.trans he) (hp.2.2.1.trans hi)
+        | some e =>
+            have h1 : (bidiChildPush s e).parentStack = s.parentStack := by
+              unfold bidiChildPush; split <;> (try rfl); cases e <;> rfl
+            have h2 : (bidiChildPush s e).parentEov = s.parentEov := by
+              unfold bidiChildPush; split <;> (try rfl); cases e <;> rfl
+            have h3 : (bidiChildPush s e).parentIov = s.parentIov := by
+              unfold bidiChildPush; split <;> (try rfl); cases e <;> rfl
+            exact ih (bidiChildPush s e) (h1.trans hs) (h2.trans he) (h3.trans hi)
+  have hf := hinv ops (bidiEnterElement parStack parEov parIov) rfl rfl rfl
+  unfold bidiCloseElement
+  simp [hf.1, hf.2.1, hf.2.2]
+
+/-- Theorem 714 (Executable L2 Reversal: v18RevRange Is an Exact Involution on Every Index). -/
+theorem v18_bidi_revrange_involution (lo hi i : Nat) :
+    v18RevRange lo hi (v18RevRange lo hi i) = i := by
+  unfold v18RevRange
+  by_cases h : lo ≤ i ∧ i ≤ hi
+  · have h2 : lo ≤ lo + (hi - i) ∧ lo + (hi - i) ≤ hi := by omega
+    simp [h, h2]; omega
+  · simp [h]
+
+/-- Theorem 715 (Executable L2 Reversal: v18RevRange Is a Bijection Preserving [0, runs)). -/
+theorem v18_bidi_revrange_bijection (lo hi runs i j : Nat) (hhi : hi < runs) :
+    (i < runs → v18RevRange lo hi i < runs) ∧
+    (v18RevRange lo hi i = v18RevRange lo hi j → i = j) := by
+  constructor
+  · intro hi_lt
+    unfold v18RevRange
+    split <;> omega
+  · intro heq
+    have := congrArg (v18RevRange lo hi) heq
+    rw [v18_bidi_revrange_involution, v18_bidi_revrange_involution] at this
+    exact this
+
+/-- Theorem 716 (Executable Chrome Sanitizer: stripChromeBidiControls Always Yields Zero Bidi_Control Code Points). -/
+theorem v18_bidi_chrome_strip_zero_controls (xs : List Nat) :
+    countBidiControls (stripChromeBidiControls xs) = 0 := by
+  unfold countBidiControls stripChromeBidiControls
+  induction xs with
+  | nil => rfl
+  | cons x rest ih =>
+      simp only [List.filter]
+      cases h : isBidiControl x
+      · simp only [h, Bool.not_false, List.filter]; exact ih
+      · simp only [Bool.not_true]; exact ih
+
+/-- Theorem 717 (Executable Chrome Sanitizer Covers ALM, LRM, RLM, RLO and PDI). -/
+theorem v18_bidi_controls_complete_examples :
+    isBidiControl 0x061C = true ∧ isBidiControl 0x200E = true ∧ isBidiControl 0x200F = true ∧
+    isBidiControl 0x202E = true ∧ isBidiControl 0x2069 = true ∧ isBidiControl 0x0041 = false := by
+  decide
+
+/-- Theorem 718 (BiDi Contract #86 Enforces Chrome Zero Controls & Element-End Exact Restoration). -/
+theorem v18_bidi_contract_chrome_and_end (dBef dAft isoFl scFl pEov pIov aEov aIov elEnd isChr pSc runs vIdx chrC : Int)
+    (h : bidiRtlV18Ok dBef dAft isoFl scFl pEov pIov aEov aIov elEnd isChr pSc runs vIdx chrC = true) :
+    (isChr = 1 → chrC = 0) ∧ (elEnd = 1 → dAft = dBef ∧ aEov = pEov ∧ aIov = pIov) := by
+  unfold bidiRtlV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 719 (BiDi Contract #86 Enforces Empty vs Non-Empty Visual Run Index Totality). -/
+theorem v18_bidi_contract_run_index (dBef dAft isoFl scFl pEov pIov aEov aIov elEnd isChr pSc runs vIdx chrC : Int)
+    (h : bidiRtlV18Ok dBef dAft isoFl scFl pEov pIov aEov aIov elEnd isChr pSc runs vIdx chrC = true) :
+    (runs = 0 → vIdx = -1) ∧ (runs > 0 → 0 ≤ vIdx ∧ vIdx < runs) := by
+  unfold bidiRtlV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 720 (BiDi Contract #86 Positive Reachability Witness). -/
+theorem v18_bidi_contract_reachable :
+    bidiRtlV18Ok 3 3 1 3 2 1 2 1 1 1 64 4 2 0 = true := by
+  decide
+
+/-!
+## Section 51: AlienBrowser V18 Streaming wss:// & SSE Dual-Scrub Contract (#87) — Theorems 721–730
+-/
+
+def wsSseV18Ok (capP cspOk alwOk hDoc sTgt pHttp sniOk ipPin origOk ck1p upOk
+    corsOk acacOk hdrOk qFull drpCl clos trSet txScr rxScr debRel navAct
+    lBuf fByt sByt infl : Int) : Bool :=
+  decide (capP = 1 ∧ cspOk = 1 ∧ alwOk = 1 ∧
+    0 ≤ hDoc ∧ hDoc ≤ 1 ∧ 0 ≤ sTgt ∧ sTgt ≤ 1 ∧ 0 ≤ pHttp ∧ pHttp ≤ 1 ∧
+    hDoc ≤ sTgt ∧ sTgt + pHttp ≥ 1 ∧
+    sniOk = 1 ∧ ipPin = 1 ∧ origOk = 1 ∧ ck1p = 1 ∧ upOk = 1 ∧
+    corsOk = 1 ∧ acacOk = 1 ∧ hdrOk = 1 ∧ navAct = 1 ∧
+    0 ≤ qFull ∧ qFull ≤ 1 ∧ 0 ≤ drpCl ∧ drpCl ≤ 1 ∧ qFull ≤ drpCl ∧
+    0 ≤ clos ∧ clos ≤ 1 ∧ 0 ≤ trSet ∧ trSet ≤ 1 ∧
+    0 ≤ txScr ∧ txScr ≤ 1 ∧ 0 ≤ rxScr ∧ rxScr ≤ 1 ∧ 0 ≤ debRel ∧ debRel ≤ 1 ∧
+    clos + debRel ≤ 1 + trSet ∧ clos + debRel ≤ 1 + txScr ∧ clos + debRel ≤ 1 + rxScr ∧
+    0 ≤ lBuf ∧ lBuf ≤ 65536 ∧ 0 ≤ fByt ∧ fByt ≤ 65536 ∧
+    0 ≤ sByt ∧ sByt ≤ 131072 ∧ 0 ≤ infl ∧ infl ≤ 32)
+
+/-- Theorem 721 (WS/SSE V18 Rejects Mixed-Content Plaintext Downgrade From HTTPS Document). -/
+theorem v18_ws_sse_no_mixed_downgrade (a1 a2 a3 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+    a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 : Int) :
+    wsSseV18Ok a1 a2 a3 1 0 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+      a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 = false := by
+  unfold wsSseV18Ok; simp
+
+/-- Theorem 722 (WS/SSE V18 Plaintext Target Requires Explicit HTTP Policy Permission). -/
+theorem v18_ws_sse_http_policy_required (a1 a2 a3 hDoc pHttp a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+    a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 : Int)
+    (h : wsSseV18Ok a1 a2 a3 hDoc 0 pHttp a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+      a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 = true) :
+    hDoc = 0 ∧ pHttp = 1 := by
+  unfold wsSseV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 723 (WS/SSE V18 Debit Release On Close Requires Transport Settlement + Dual TX & RX Scrub). -/
+theorem v18_ws_sse_dual_scrub_gates_debit (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+    trSet txScr rxScr a22 a23 a24 a25 a26 : Int)
+    (h : wsSseV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+      1 trSet txScr rxScr 1 a22 a23 a24 a25 a26 = true) :
+    trSet = 1 ∧ txScr = 1 ∧ rxScr = 1 := by
+  unfold wsSseV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 724 (WS/SSE V18 Unscrubbed TX Handle Blocks Debit Release). -/
+theorem v18_ws_sse_unscrubbed_tx_blocks_debit (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+    trSet rxScr a22 a23 a24 a25 a26 : Int) :
+    wsSseV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+      1 trSet 0 rxScr 1 a22 a23 a24 a25 a26 = false := by
+  unfold wsSseV18Ok; simp
+
+/-- Theorem 725 (WS/SSE V18 Unscrubbed RX Handle Blocks Debit Release). -/
+theorem v18_ws_sse_unscrubbed_rx_blocks_debit (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+    trSet txScr a22 a23 a24 a25 a26 : Int) :
+    wsSseV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+      1 trSet txScr 0 1 a22 a23 a24 a25 a26 = false := by
+  unfold wsSseV18Ok; simp
+
+/-- Theorem 726 (WS/SSE V18 Enforces CSP, 1P Cookies, IP Pinning, SNI, CORS & ACAC). -/
+theorem v18_ws_sse_policy_completeness (capP cspOk alwOk a4 a5 a6 sniOk ipPin origOk ck1p upOk
+    corsOk acacOk hdrOk a15 a16 a17 a18 a19 a20 a21 navAct a23 a24 a25 a26 : Int)
+    (h : wsSseV18Ok capP cspOk alwOk a4 a5 a6 sniOk ipPin origOk ck1p upOk
+      corsOk acacOk hdrOk a15 a16 a17 a18 a19 a20 a21 navAct a23 a24 a25 a26 = true) :
+    capP = 1 ∧ cspOk = 1 ∧ alwOk = 1 ∧ sniOk = 1 ∧ ipPin = 1 ∧ origOk = 1 ∧
+    ck1p = 1 ∧ upOk = 1 ∧ corsOk = 1 ∧ acacOk = 1 ∧ hdrOk = 1 ∧ navAct = 1 := by
+  unfold wsSseV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 727 (WS/SSE V18 Pre-Buffer Line, Frame, Event & Inflight Ceilings). -/
+theorem v18_ws_sse_buffer_ceilings (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+    a17 a18 a19 a20 a21 a22 lBuf fByt sByt infl : Int)
+    (h : wsSseV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16
+      a17 a18 a19 a20 a21 a22 lBuf fByt sByt infl = true) :
+    0 ≤ lBuf ∧ lBuf ≤ 65536 ∧ 0 ≤ fByt ∧ fByt ≤ 65536 ∧ 0 ≤ sByt ∧ sByt ≤ 131072 ∧ 0 ≤ infl ∧ infl ≤ 32 := by
+  unfold wsSseV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 728 (WS/SSE V18 Full Queue Mandates Backpressure Drop or Close). -/
+theorem v18_ws_sse_backpressure_close (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 drpCl
+    a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 : Int)
+    (h : wsSseV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 1 drpCl
+      a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 = true) :
+    drpCl = 1 := by
+  unfold wsSseV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 729 (WS/SSE V18 Positive Reachability Witness: Active Secure WSS Session). -/
+theorem v18_ws_sse_active_reachable :
+    wsSseV18Ok 1 1 1 1 1 0 1 1 1 1 1 1 1 1 0 0 0 0 0 0 0 1 256 1024 0 4 = true := by
+  decide
+
+/-- Theorem 730 (WS/SSE V18 Positive Reachability Witness: Closed Session With Transport Settlement & Dual Scrub). -/
+theorem v18_ws_sse_closed_dual_scrub_reachable :
+    wsSseV18Ok 1 1 1 1 1 0 1 1 1 1 1 1 1 1 0 0 1 1 1 1 1 1 0 0 0 0 = true := by
+  decide
+
+/-!
+## Section 52: AlienBrowser V18 AlienOS Desktop V2 Adapter (#88) — Theorems 731–740
+-/
+
+def osDesktopV18Ok (chrDom tabDom domHwm tabNr tabIm
+    scapOk cReq cMode fPay dInc cgOk cgUnu cfOk pwdS pjsR cOk
+    tDrn fComp nMat gMat comOk cCal pFid fid : Int) : Bool :=
+  decide (chrDom = 5 ∧ 100 ≤ tabDom ∧ tabDom ≤ 103 ∧ 63 ≤ domHwm ∧ domHwm ≤ 99 ∧
+    tabNr = 0 ∧ tabIm = 0 ∧ 0 ≤ cCal ∧ cCal ≤ 255 ∧
+    0 ≤ pFid ∧ pFid ≤ 2147483646 ∧ 0 ≤ fid ∧ fid ≤ 2147483647 ∧
+    0 ≤ scapOk ∧ scapOk ≤ 1 ∧ 0 ≤ cReq ∧ cReq ≤ 1 ∧ 0 ≤ cMode ∧ cMode ≤ 1 ∧
+    0 ≤ fPay ∧ fPay ≤ 1 ∧ 0 ≤ dInc ∧ dInc ≤ 1 ∧ 0 ≤ cgOk ∧ cgOk ≤ 1 ∧
+    0 ≤ cgUnu ∧ cgUnu ≤ 1 ∧ 0 ≤ cfOk ∧ cfOk ≤ 1 ∧ 0 ≤ pwdS ∧ pwdS ≤ 1 ∧
+    0 ≤ pjsR ∧ pjsR ≤ 1 ∧ 0 ≤ cOk ∧ cOk ≤ 1 ∧ 0 ≤ tDrn ∧ tDrn ≤ 1 ∧
+    0 ≤ fComp ∧ fComp ≤ 1 ∧ 0 ≤ nMat ∧ nMat ≤ 1 ∧ 0 ≤ gMat ∧ gMat ≤ 1 ∧ 0 ≤ comOk ∧ comOk ≤ 1 ∧
+    cOk ≤ cReq ∧ cOk + pwdS ≤ 1 ∧ cOk + pjsR ≤ 1 ∧
+    comOk ≤ scapOk ∧ comOk + tDrn ≤ 1 ∧ comOk ≤ fComp ∧ comOk ≤ nMat ∧ comOk ≤ gMat ∧
+    (cOk = 0 ∨ (cCal = 5 ∧ ((cMode = 0 ∧ fPay = 0 ∧ dInc = 1) ∨ (cMode = 1 ∧ cgOk = 1 ∧ cgUnu = 1 ∧ cfOk = 1)))) ∧
+    (comOk = 0 ∨ fid > pFid))
+
+/-- Theorem 731 (Desktop V2 V18 Pairwise Disjointness: Chrome dom=5 < Store <= 99 < Tabs 100..103). -/
+theorem v18_desktop_domain_disjointness (chrDom tabDom domHwm a4 a5 a6 a7 a8 a9 a10
+    a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 : Int)
+    (h : osDesktopV18Ok chrDom tabDom domHwm a4 a5 a6 a7 a8 a9 a10
+      a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 = true) :
+    chrDom < domHwm ∧ domHwm < tabDom ∧ chrDom ≠ tabDom := by
+  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 732 (Desktop V2 V18 Supervised Tabs Remain Strictly Commit-Only & Network-Isolated). -/
+theorem v18_desktop_tab_commit_only (a1 a2 a3 tabNr tabIm a6 a7 a8 a9 a10
+    a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 : Int)
+    (h : osDesktopV18Ok a1 a2 a3 tabNr tabIm a6 a7 a8 a9 a10
+      a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 = true) :
+    tabNr = 0 ∧ tabIm = 0 := by
+  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 733 (Desktop V2 V18 No Vacuous Clipboard Approval When clip_req = 0). -/
+theorem v18_desktop_no_vacuous_clip (a1 a2 a3 a4 a5 a6 a8 a9 a10
+    a11 a12 a13 a14 a15 cOk a17 a18 a19 a20 a21 a22 a23 a24 : Int)
+    (h : osDesktopV18Ok a1 a2 a3 a4 a5 a6 0 a8 a9 a10
+      a11 a12 a13 a14 a15 cOk a17 a18 a19 a20 a21 a22 a23 a24 = true) :
+    cOk = 0 := by
+  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 734 (Desktop V2 V18 Clipboard Strictly Blocks Password Sources & Guest Page JS readText). -/
+theorem v18_desktop_clip_blocks_pwd_and_page_js (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+    a11 a12 a13 pwdS pjsR a17 a18 a19 a20 a21 cCal a23 a24 : Int)
+    (h : osDesktopV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+      a11 a12 a13 pwdS pjsR 1 a17 a18 a19 a20 a21 cCal a23 a24 = true) :
+    cCal = 5 ∧ pwdS = 0 ∧ pjsR = 0 := by
+  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 735 (Desktop V2 V18 LOCAL Clipboard Mode Forbids Foreign Payloads & Requires Incarnation Match). -/
+theorem v18_desktop_clip_local_mode (a1 a2 a3 a4 a5 a6 a7 fPay dInc
+    a11 a12 a13 a14 a15 a17 a18 a19 a20 a21 a22 a23 a24 : Int)
+    (h : osDesktopV18Ok a1 a2 a3 a4 a5 a6 a7 0 fPay dInc
+      a11 a12 a13 a14 a15 1 a17 a18 a19 a20 a21 a22 a23 a24 = true) :
+    fPay = 0 ∧ dInc = 1 := by
+  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 736 (Desktop V2 V18 GRANT Clipboard Mode Requires Unused Focus-Bound Grant With Zero Fallback to LOCAL). -/
+theorem v18_desktop_clip_grant_mode (a1 a2 a3 a4 a5 a6 a7 fPay dInc
+    cgOk cgUnu cfOk a14 a15 a17 a18 a19 a20 a21 a22 a23 a24 : Int)
+    (h : osDesktopV18Ok a1 a2 a3 a4 a5 a6 a7 1 fPay dInc
+      cgOk cgUnu cfOk a14 a15 1 a17 a18 a19 a20 a21 a22 a23 a24 = true) :
+    cgOk = 1 ∧ cgUnu = 1 ∧ cfOk = 1 := by
+  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 737 (Desktop V2 V18 DRAIN_SLOT Unconditionally Blocks Tile Commit). -/
+theorem v18_desktop_drain_blocks_commit (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+    a11 a12 a13 a14 a15 a16 a18 a19 a20 comOk a22 a23 a24 : Int)
+    (h : osDesktopV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+      a11 a12 a13 a14 a15 a16 1 a18 a19 a20 comOk a22 a23 a24 = true) :
+    comOk = 0 := by
+  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 738 (Desktop V2 V18 Admitted Tile Commit Enforces Live Surface Cap, Complete Frame & Monotonic Frame ID). -/
+theorem v18_desktop_commit_monotonic (a1 a2 a3 a4 a5 scapOk a7 a8 a9 a10
+    a11 a12 a13 a14 a15 a16 tDrn fComp nMat gMat a22 pFid fid : Int)
+    (h : osDesktopV18Ok a1 a2 a3 a4 a5 scapOk a7 a8 a9 a10
+      a11 a12 a13 a14 a15 a16 tDrn fComp nMat gMat 1 a22 pFid fid = true) :
+    scapOk = 1 ∧ tDrn = 0 ∧ fComp = 1 ∧ nMat = 1 ∧ gMat = 1 ∧ fid > pFid := by
+  unfold osDesktopV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 739 (Desktop V2 V18 Positive Reachability Witness: LOCAL Clipboard + Monotonic Commit). -/
+theorem v18_desktop_local_clip_reachable :
+    osDesktopV18Ok 5 100 64 0 0 1 1 0 0 1 0 0 0 0 0 1 0 1 1 1 1 5 10 11 = true := by
+  decide
+
+/-- Theorem 740 (Desktop V2 V18 Positive Reachability Witness: Focus-Bound GRANT Clipboard + Commit). -/
+theorem v18_desktop_grant_clip_reachable :
+    osDesktopV18Ok 5 103 99 0 0 1 1 1 1 0 1 1 1 0 0 1 0 1 1 1 1 5 41 42 = true := by
+  decide
+
+/-!
+## Section 53: AlienBrowser V18 Off-Heap Tile Cache & Scroll-Shift Model (#89) — Theorems 741–750
+-/
+
+def tileCacheV18Ok (tw th bw bh dprQ4 tx ty tcnt cReach inPad
+    bufOk sSh intR idepOk wbFull noOv ovB skOk depEq anyInv cClr bScr skipT : Int) : Bool :=
+  decide (tw = 256 ∧ th = 256 ∧ 1 ≤ bw ∧ bw ≤ 2560 ∧ 1 ≤ bh ∧ bh ≤ 1600 ∧
+    8 ≤ dprQ4 ∧ dprQ4 ≤ 64 ∧
+    1 ≤ tx ∧ tx ≤ 10 ∧ 1 ≤ ty ∧ ty ≤ 7 ∧
+    tx * 256 - 256 < bw ∧ bw ≤ tx * 256 ∧
+    ty * 256 - 256 < bh ∧ bh ≤ ty * 256 ∧
+    tcnt = tx * ty ∧ 1 ≤ tcnt ∧ tcnt ≤ 70 ∧
+    0 ≤ cReach ∧ cReach ≤ 96 ∧ inPad ≥ cReach ∧
+    0 ≤ bufOk ∧ bufOk ≤ 1 ∧ 0 ≤ sSh ∧ sSh ≤ 1 ∧ 0 ≤ intR ∧ intR ≤ 1 ∧
+    0 ≤ idepOk ∧ idepOk ≤ 1 ∧ 0 ≤ wbFull ∧ wbFull ≤ 1 ∧
+    noOv = 1 ∧ ovB = 1 ∧ 0 ≤ skOk ∧ skOk ≤ 1 ∧ 0 ≤ depEq ∧ depEq ≤ 1 ∧
+    0 ≤ anyInv ∧ anyInv ≤ 1 ∧ 0 ≤ cClr ∧ cClr ≤ 1 ∧ 0 ≤ bScr ∧ bScr ≤ 1 ∧ 0 ≤ skipT ∧ skipT ≤ 1 ∧
+    sSh ≤ intR ∧ sSh ≤ idepOk ∧ sSh ≤ wbFull ∧ sSh + skipT ≤ 1 ∧
+    anyInv ≤ cClr ∧ anyInv ≤ bScr ∧ anyInv + skipT ≤ 1 ∧ anyInv + sSh ≤ 1 ∧
+    1 - bufOk ≤ cClr ∧ 1 - bufOk ≤ bScr ∧ (1 - bufOk) + skipT ≤ 1 ∧ (1 - bufOk) + sSh ≤ 1 ∧
+    skipT + cClr ≤ 1 ∧ skipT ≤ skOk ∧ skipT ≤ depEq)
+
+/-- Theorem 741 (Tile Cache V18 Exact <= 70 Tile Count Bound on v17-viewport-desc <= 2560x1600). -/
+theorem v18_tile_count_le_70 (tw th bw bh dprQ4 tx ty tcnt a9 a10
+    a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 : Int)
+    (h : tileCacheV18Ok tw th bw bh dprQ4 tx ty tcnt a9 a10
+      a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 = true) :
+    tw = 256 ∧ th = 256 ∧ 1 ≤ tcnt ∧ tcnt ≤ 70 ∧ tx * 256 ≥ bw ∧ ty * 256 ≥ bh := by
+  unfold tileCacheV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 742 (Tile Cache V18 Scroll-Shift Mode & Same-Coordinate Tile-Skip Mode Are Strictly Disjoint). -/
+theorem v18_tile_scroll_shift_disjoint_from_skip (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+    a11 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 : Int) :
+    tileCacheV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+      a11 1 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 1 = false := by
+  unfold tileCacheV18Ok; simp
+
+/-- Theorem 743 (Tile Cache V18 Integral Scroll Shift Requires Non-Overlap, Overlay Dirtying, Interior Dep Check & Full Writeback). -/
+theorem v18_tile_scroll_shift_invariants (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+    a11 intR idepOk wbFull noOv ovB a18 a19 a20 a21 a22 skipT : Int)
+    (h : tileCacheV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+      a11 1 intR idepOk wbFull noOv ovB a18 a19 a20 a21 a22 skipT = true) :
+    intR = 1 ∧ idepOk = 1 ∧ wbFull = 1 ∧ noOv = 1 ∧ ovB = 1 ∧ skipT = 0 := by
+  unfold tileCacheV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 744 (Tile Cache V18 Any Invalidation Forces Cache Clear, Full Buffer Zero-Scrub & Zero Reuse). -/
+theorem v18_tile_invalidation_forces_scrub (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+    a11 sSh a13 a14 a15 a16 a17 a18 a19 cClr bScr skipT : Int)
+    (h : tileCacheV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+      a11 sSh a13 a14 a15 a16 a17 a18 a19 1 cClr bScr skipT = true) :
+    cClr = 1 ∧ bScr = 1 ∧ skipT = 0 ∧ sSh = 0 := by
+  unfold tileCacheV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 745 (Tile Cache V18 Host Buffer Identity Mismatch Forces Cache Clear & Full Scrub). -/
+theorem v18_tile_buf_mismatch_forces_scrub (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+    sSh a13 a14 a15 a16 a17 a18 a19 a20 cClr bScr skipT : Int)
+    (h : tileCacheV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+      0 sSh a13 a14 a15 a16 a17 a18 a19 a20 cClr bScr skipT = true) :
+    cClr = 1 ∧ bScr = 1 ∧ skipT = 0 ∧ sSh = 0 := by
+  unfold tileCacheV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 746 (Tile Cache V18 Tile Skip Requires Exact Scroll-Key & Transitive Dependency Equality). -/
+theorem v18_tile_skip_requires_exact_dep (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+    a11 sSh a13 a14 a15 a16 a17 skOk depEq anyInv cClr a22 : Int)
+    (h : tileCacheV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
+      a11 sSh a13 a14 a15 a16 a17 skOk depEq anyInv cClr a22 1 = true) :
+    sSh = 0 ∧ anyInv = 0 ∧ cClr = 0 ∧ skOk = 1 ∧ depEq = 1 := by
+  unfold tileCacheV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 747 (Tile Cache V18 Filter Input Padding Always Covers Composed Reach <= 96 Device px). -/
+theorem v18_tile_input_pad_covers_reach (a1 a2 a3 a4 a5 a6 a7 a8 cReach inPad
+    a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 : Int)
+    (h : tileCacheV18Ok a1 a2 a3 a4 a5 a6 a7 a8 cReach inPad
+      a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 = true) :
+    0 ≤ cReach ∧ cReach ≤ 96 ∧ cReach ≤ inPad := by
+  unfold tileCacheV18Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 748 (Tile Cache V18 Edge-Width Clamping Produces Exact Non-Empty Width <= 256). -/
+theorem v18_tile_edge_row_width_safe (bw tx : Int) (_hbw : 1 ≤ bw) (_htx0 : 0 ≤ tx) (htx : tx < bw) :
+    let w := if bw - tx < 256 then bw - tx else 256
+    1 ≤ w ∧ w ≤ 256 ∧ tx + w ≤ bw := by
+  dsimp only; split <;> omega
+
+/-- Theorem 749 (Tile Cache V18 Positive Reachability Witness: Same-Coordinate Exact Tile Skip). -/
+theorem v18_tile_skip_reachable :
+    tileCacheV18Ok 256 256 1280 720 16 5 3 15 24 24 1 0 0 0 0 1 1 1 1 0 0 0 1 = true := by
+  decide
+
+/-- Theorem 750 (Tile Cache V18 Positive Reachability Witness: Dependency-Checked Integral Scroll Shift). -/
+theorem v18_tile_scroll_shift_reachable :
+    tileCacheV18Ok 256 256 1366 768 16 6 3 18 16 16 1 1 1 1 1 1 1 0 0 0 0 0 0 = true := by
+  decide
+
+/-!
+## Section 54: AlienBrowser V18 Context-Aware Atomic PresentedFrame Cut (#90) & V18 Grand Unified Master — Theorems 751–760
+-/
+
+def animPresentV18Ok (pFid fid pTick tickMs epOk stOk ctxOk ictxOk drIso rPend rOk
+    inAdm foAdm pinOk fComp blOk swOk finAtt finOk vrbOk cHid rRet
+    rszF clkP aHld lAnm rbPf pubI : Int) : Bool :=
+  decide (0 ≤ pFid ∧ pFid ≤ 2147483646 ∧ 0 ≤ fid ∧ fid ≤ 2147483647 ∧
+    0 ≤ pTick ∧ pTick ≤ 86400000 ∧ 0 ≤ tickMs ∧ tickMs ≤ 86400000 ∧
+    rszF = 1 ∧ drIso = 1 ∧ epOk = 1 ∧ tickMs ≥ pTick) &&
+  decide (0 ≤ stOk ∧ stOk ≤ 1 ∧ 0 ≤ ctxOk ∧ ctxOk ≤ 1 ∧ 0 ≤ ictxOk ∧ ictxOk ≤ 1 ∧
+    0 ≤ rPend ∧ rPend ≤ 1 ∧ 0 ≤ rOk ∧ rOk ≤ 1 ∧ 0 ≤ inAdm ∧ inAdm ≤ 1 ∧ 0 ≤ foAdm ∧ foAdm ≤ 1 ∧
+    0 ≤ pinOk ∧ pinOk ≤ 1 ∧ 0 ≤ fComp ∧ fComp ≤ 1 ∧ 0 ≤ blOk ∧ blOk ≤ 1 ∧ 0 ≤ swOk ∧ swOk ≤ 1 ∧
+    0 ≤ finAtt ∧ finAtt ≤ 1 ∧ 0 ≤ finOk ∧ finOk ≤ 1 ∧ 0 ≤ vrbOk ∧ vrbOk ≤ 1 ∧
+    0 ≤ cHid ∧ cHid ≤ 1 ∧ 0 ≤ rRet ∧ rRet ≤ 1 ∧ 0 ≤ clkP ∧ clkP ≤ 1 ∧ 0 ≤ aHld ∧ aHld ≤ 1 ∧
+    0 ≤ lAnm ∧ lAnm ≤ 1 ∧ 0 ≤ rbPf ∧ rbPf ≤ 1 ∧ 0 ≤ pubI ∧ pubI ≤ 1) &&
+  decide (inAdm ≤ pubI ∧ inAdm ≤ ictxOk ∧ inAdm + cHid ≤ 1 ∧
+    foAdm ≤ pubI ∧ foAdm ≤ ictxOk ∧ foAdm + cHid ≤ 1 ∧
+    pubI ≤ stOk ∧ pubI + rPend ≤ 1 + rOk ∧
+    pubI ≤ ctxOk ∧ pubI ≤ pinOk ∧ pubI ≤ fComp ∧ pubI ≤ blOk ∧
+    pubI ≤ finAtt ∧ pubI ≤ finOk ∧ pubI ≤ swOk ∧ pubI + cHid ≤ 1 ∧
+    finAtt ≤ finOk + rRet ∧ clkP ≤ aHld ∧ lAnm ≤ rbPf ∧
+    (pubI = 0 ∨ fid > pFid) ∧
+    ((ctxOk = 1 ∧ blOk = 1 ∧ finAtt = 1 ∧ finOk = 1) ∨ (pubI = 0 ∧ vrbOk + cHid ≥ 1)))
+
+/-- Theorem 751 (Presentation V18 Silent Context Loss Immediately Blocks Both Input & Focus Dispatch). -/
+theorem v18_present_silent_ctx_loss_blocks_input_focus (a1 a2 a3 a4 a5 a6 a7 a9 a10 a11
+    inAdm foAdm a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 : Int)
+    (h : animPresentV18Ok a1 a2 a3 a4 a5 a6 a7 0 a9 a10 a11
+      inAdm foAdm a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 = true) :
+    inAdm = 0 ∧ foAdm = 0 := by
+  unfold animPresentV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 752 (Presentation V18 Interactivity Requires Full Staged Match, Usable Context, Pin, Blit, Finalize, Swap & Monotonic FID). -/
+theorem v18_present_pub_requires_full_atomic_cut (pFid fid a3 a4 a5 stOk ctxOk a8 a9 rPend rOk
+    a12 a13 pinOk fComp blOk swOk finAtt finOk a20 cHid a22 a23 a24 a25 a26 a27 : Int)
+    (h : animPresentV18Ok pFid fid a3 a4 a5 stOk ctxOk a8 a9 rPend rOk
+      a12 a13 pinOk fComp blOk swOk finAtt finOk a20 cHid a22 a23 a24 a25 a26 a27 1 = true) :
+    stOk = 1 ∧ ctxOk = 1 ∧ pinOk = 1 ∧ fComp = 1 ∧ blOk = 1 ∧
+    finAtt = 1 ∧ finOk = 1 ∧ swOk = 1 ∧ cHid = 0 ∧ fid > pFid ∧ (rPend = 0 ∨ rOk = 1) := by
+  unfold animPresentV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 753 (Presentation V18 Failed Blit Forces Non-Interactive + Rollback or Terminal Hidden Canvas). -/
+theorem v18_present_failed_blit_rollback_or_hidden (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11
+    a12 a13 a14 a15 a17 a18 a19 vrbOk cHid a22 a23 a24 a25 a26 a27 pubI : Int)
+    (h : animPresentV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11
+      a12 a13 a14 a15 0 a17 a18 a19 vrbOk cHid a22 a23 a24 a25 a26 a27 pubI = true) :
+    pubI = 0 ∧ (vrbOk = 1 ∨ cHid = 1) := by
+  unfold animPresentV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 754 (Presentation V18 Failed Finalize After Attempt Forces Renderer Retirement). -/
+theorem v18_present_failed_finalize_retires_renderer (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11
+    a12 a13 a14 a15 a16 a17 vrbOk cHid rRet a23 a24 a25 a26 a27 pubI : Int)
+    (h : animPresentV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11
+      a12 a13 a14 a15 a16 a17 1 0 vrbOk cHid rRet a23 a24 a25 a26 a27 pubI = true) :
+    rRet = 1 ∧ pubI = 0 ∧ (vrbOk = 1 ∨ cHid = 1) := by
+  unfold animPresentV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 755 (Presentation V18 Pre-Finalize Blit Abort Does Not Force Renderer Retirement). -/
+theorem v18_present_pre_finalize_abort_no_forced_retire :
+    animPresentV18Ok 10 11 100 116 1 1 1 1 1 0 0 0 0 1 1 0 0 0 0 1 0 0 1 0 0 0 0 0 = true := by
+  decide
+
+/-- Theorem 756 (Presentation V18 Pending Form Replay Must Succeed Pre-Paint Before Publishing Interactive). -/
+theorem v18_present_pending_restore_must_succeed (a1 a2 a3 a4 a5 a6 a7 a8 a9 rOk
+    a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 : Int)
+    (h : animPresentV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 1 rOk
+      a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 1 = true) :
+    rOk = 1 := by
+  unfold animPresentV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 757 (Presentation V18 Pending Click Token Holds Back Animation Tick & Layout Anim Rebuilds PresentedFrame). -/
+theorem v18_present_click_holdback_and_layout_rebuild (a1 a2 pTick tickMs a5 a6 a7 a8 drIso a10 a11
+    a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 rszF clkP aHld lAnm rbPf a28 : Int)
+    (h : animPresentV18Ok a1 a2 pTick tickMs a5 a6 a7 a8 drIso a10 a11
+      a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 rszF clkP aHld lAnm rbPf a28 = true) :
+    tickMs ≥ pTick ∧ rszF = 1 ∧ drIso = 1 ∧ (clkP = 1 → aHld = 1) ∧ (lAnm = 1 → rbPf = 1) := by
+  unfold animPresentV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 758 (Presentation V18 Terminal Hidden Canvas Unconditionally Disables Input & Focus). -/
+theorem v18_present_hidden_canvas_blocks_all (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11
+    inAdm foAdm a14 a15 a16 a17 a18 a19 a20 a22 a23 a24 a25 a26 a27 pubI : Int)
+    (h : animPresentV18Ok a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11
+      inAdm foAdm a14 a15 a16 a17 a18 a19 a20 1 a22 a23 a24 a25 a26 a27 pubI = true) :
+    pubI = 0 ∧ inAdm = 0 ∧ foAdm = 0 := by
+  unfold animPresentV18Ok at h; simp only [Bool.and_eq_true, decide_eq_true_eq] at h; omega
+
+/-- Theorem 759 (Presentation V18 Positive Reachability Witness: Atomic Commit With Pre-Paint Restore). -/
+theorem v18_present_atomic_commit_reachable :
+    animPresentV18Ok 10 11 100 116 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0 0 0 1 0 0 1 1 1 = true := by
+  decide
+
+/-- Theorem 760 (AlienBrowser V18 Grand Unified Security & Architecture Master Theorem Composing Contracts #82–#90). -/
+theorem v18_grand_unified_master
+    (waTop waDdh waH waNm waGm waRm waOm waRpe waRni waRm2 waCr waNc waId waTd
+     waCc waCeq waRq waSo waUa waCm waRf waUp waUv waUr waAg waOp waD19 waCa waPc waVc waUc waCb waCid : Int)
+    (stCap stOpq stRt stDt stRo stDo stOp stPe stOk stNk stOv stNv stOks stNks stOou stDel
+     stOsp stNsp stOgp stNgp stPq stSu stTu stRv stTc stRb stCr stHo stWi stTc2 stWr stIn stRp stWp stHa stTp : Int)
+    (elNb elNbf elTm elEm elR0 elR1 elR2 elR3 elTf elNa elPd elPnd elSd elTi elRf elMt elOc elOr elOb elIn elDl elHb
+     elPt elTa elHu elBr elNm elNe elVf elFe elHe elQe elWl elRt elCb elFb elPdr elPa : Int)
+    (csGs csDx csDy csRx csRy csLs csDt csFb csSc csBr csBp csCr csSp
+     csBw csBh csTl csTr csBr2 csBl csCd csSt csCo csOp csPs csAs csPp csAp csAn csDu : Int)
+    (bdDb bdDa bdIf bdSf bdPe bdPi bdAe bdAi bdEe bdIc bdPs bdRu bdVi bdCc : Int)
+    (wsCp wsCs wsAl wsHd wsSt wsPh wsSn wsIp wsOr wsCk wsUp wsCo wsAc wsHr wsQf wsDc
+     wsCl wsTs wsTx wsRx wsDr wsNa wsLb wsFb wsSb wsIn : Int)
+    (dkCd dkTd dkDh dkTn dkTi dkSc dkCr dkCm dkFp dkDi dkGo dkGu dkFo dkPw dkPj dkCo
+     dkTd2 dkFc dkNm dkGm dkCm2 dkCc dkPf dkFd : Int)
+    (tcTw tcTh tcBw tcBh tcDq tcTx tcTy tcCn tcCr tcIp
+     tcBo tcSs tcIr tcId tcWf tcNo tcOb tcSo tcDe tcAi tcCc tcBs tcSt : Int)
+    (apPf apFd apPt apTm apEo apSo apCo apIo apDi apRp apRo apIa apFa apPo apFc apBo apSw
+     apFa2 apFo apVo apCh apRr apRf apCp apAh apLa apRb apPi : Int)
+    (h82 : webauthnV18Ok waTop waDdh waH waNm waGm waRm waOm waRpe waRni waRm2 waCr waNc waId waTd
+      waCc waCeq waRq waSo waUa waCm waRf waUp waUv waUr waAg waOp waD19 waCa waPc waVc waUc waCb waCid = true)
+    (h83 : storageIsoV18Ok stCap stOpq stRt stDt stRo stDo stOp stPe stOk stNk stOv stNv stOks stNks stOou stDel
+      stOsp stNsp stOgp stNgp stPq stSu stTu stRv stTc stRb stCr stHo stWi stTc2 stWr stIn stRp stWp stHa stTp = true)
+    (h84 : eventLoopV18Ok elNb elNbf elTm elEm elR0 elR1 elR2 elR3 elTf elNa elPd elPnd elSd elTi elRf elMt elOc elOr elOb elIn elDl elHb
+      elPt elTa elHu elBr elNm elNe elVf elFe elHe elQe elWl elRt elCb elFb elPdr elPa = true)
+    (h85 : cssV18FxOk csGs csDx csDy csRx csRy csLs csDt csFb csSc csBr csBp csCr csSp
+      csBw csBh csTl csTr csBr2 csBl csCd csSt csCo csOp csPs csAs csPp csAp csAn csDu = true)
+    (h86 : bidiRtlV18Ok bdDb bdDa bdIf bdSf bdPe bdPi bdAe bdAi bdEe bdIc bdPs bdRu bdVi bdCc = true)
+    (h87 : wsSseV18Ok wsCp wsCs wsAl wsHd wsSt wsPh wsSn wsIp wsOr wsCk wsUp wsCo wsAc wsHr wsQf wsDc
+      wsCl wsTs wsTx wsRx wsDr wsNa wsLb wsFb wsSb wsIn = true)
+    (h88 : osDesktopV18Ok dkCd dkTd dkDh dkTn dkTi dkSc dkCr dkCm dkFp dkDi dkGo dkGu dkFo dkPw dkPj dkCo
+      dkTd2 dkFc dkNm dkGm dkCm2 dkCc dkPf dkFd = true)
+    (h89 : tileCacheV18Ok tcTw tcTh tcBw tcBh tcDq tcTx tcTy tcCn tcCr tcIp
+      tcBo tcSs tcIr tcId tcWf tcNo tcOb tcSo tcDe tcAi tcCc tcBs tcSt = true)
+    (h90 : animPresentV18Ok apPf apFd apPt apTm apEo apSo apCo apIo apDi apRp apRo apIa apFa apPo apFc apBo apSw
+      apFa2 apFo apVo apCh apRr apRf apCp apAh apLa apRb apPi = true) :
+    (waRpe = 1 ∧ 16 ≤ waCb ∧ waCb ≤ 128) ∧
+    (stTu + stDel ≤ 4194304 ∧ stTp ≤ stHa) ∧
+    (elTf = elR0 - elR3 ∧ elNbf ≤ elNa ∧ elNa ≤ elNb) ∧
+    (csPs + csAs ≤ 32 ∧ csPp + csAp ≤ 2097152 ∧ csCr ≤ 96) ∧
+    (bdIc = 0 ∨ bdCc = 0) ∧
+    (wsHd ≤ wsSt ∧ wsIn ≤ 32) ∧
+    (dkCd < dkDh ∧ dkDh < dkTd ∧ dkTn = 0) ∧
+    (1 ≤ tcCn ∧ tcCn ≤ 70 ∧ tcSs + tcSt ≤ 1) ∧
+    (apIa ≤ apPi ∧ apFa ≤ apPi ∧ apTm ≥ apPt) := by
+  have p82a := v18_webauthn_rp_id_exact waTop waDdh waH waNm waGm waRm waOm waRpe waRni waRm2 waCr waNc waId waTd
+    waCc waCeq waRq waSo waUa waCm waRf waUp waUv waUr waAg waOp waD19 waCa waPc waVc waUc waCb waCid h82
+  have p82b := v18_webauthn_challenge_and_cid_bounds waTop waDdh waH waNm waGm waRm waOm waRpe waRni waRm2 waCr waNc waId waTd
+    waCc waCeq waRq waSo waUa waCm waRf waUp waUv waUr waAg waOp waD19 waCa waPc waVc waUc waCb waCid h82
+  have p83 := v18_storage_hierarchy_and_partition stCap stOpq stRt stDt stRo stDo stOp stPe stOk stNk stOv stNv stOks stNks stOou stDel
+    stOsp stNsp stOgp stNgp stPq stSu stTu stRv stTc stRb stCr stHo stWi stTc2 stWr stIn stRp stWp stHa stTp h83
+  have p83b : stTp ≤ stHa := by
+    unfold storageIsoV18Ok at h83; simp only [Bool.and_eq_true, decide_eq_true_eq] at h83; omega
+  have p84 := v18_sched_phase_remainder_conservation elNb elNbf elTm elEm elR0 elR1 elR2 elR3 elTf elNa elPd elPnd elSd elTi elRf elMt elOc elOr elOb elIn elDl elHb
+    elPt elTa elHu elBr elNm elNe elVf elFe elHe elQe elWl elRt elCb elFb elPdr elPa h84
+  have p85a := v18_css_unified_offscreen_ledger csGs csDx csDy csRx csRy csLs csDt csFb csSc csBr csBp csCr csSp
+    csBw csBh csTl csTr csBr2 csBl csCd csSt csCo csOp csPs csAs csPp csAp csAn csDu h85
+  have p85b := v18_css_composed_reach_cap csGs csDx csDy csRx csRy csLs csDt csFb csSc csBr csBp csCr csSp
+    csBw csBh csTl csTr csBr2 csBl csCd csSt csCo csOp csPs csAs csPp csAp csAn csDu h85
+  have p86 := v18_bidi_contract_chrome_and_end bdDb bdDa bdIf bdSf bdPe bdPi bdAe bdAi bdEe bdIc bdPs bdRu bdVi bdCc h86
+  have p86b : bdIc = 0 ∨ bdCc = 0 := by
+    unfold bidiRtlV18Ok at h86; simp only [decide_eq_true_eq] at h86; omega
+  have p87a : wsHd ≤ wsSt := by
+    unfold wsSseV18Ok at h87; simp only [decide_eq_true_eq] at h87; omega
+  have p87b := v18_ws_sse_buffer_ceilings wsCp wsCs wsAl wsHd wsSt wsPh wsSn wsIp wsOr wsCk wsUp wsCo wsAc wsHr wsQf wsDc
+    wsCl wsTs wsTx wsRx wsDr wsNa wsLb wsFb wsSb wsIn h87
+  have p88a := v18_desktop_domain_disjointness dkCd dkTd dkDh dkTn dkTi dkSc dkCr dkCm dkFp dkDi dkGo dkGu dkFo dkPw dkPj dkCo
+    dkTd2 dkFc dkNm dkGm dkCm2 dkCc dkPf dkFd h88
+  have p88b := v18_desktop_tab_commit_only dkCd dkTd dkDh dkTn dkTi dkSc dkCr dkCm dkFp dkDi dkGo dkGu dkFo dkPw dkPj dkCo
+    dkTd2 dkFc dkNm dkGm dkCm2 dkCc dkPf dkFd h88
+  have p89a := v18_tile_count_le_70 tcTw tcTh tcBw tcBh tcDq tcTx tcTy tcCn tcCr tcIp
+    tcBo tcSs tcIr tcId tcWf tcNo tcOb tcSo tcDe tcAi tcCc tcBs tcSt h89
+  have p89b : tcSs + tcSt ≤ 1 := by
+    unfold tileCacheV18Ok at h89; simp only [decide_eq_true_eq] at h89; omega
+  have p90 : apIa ≤ apPi ∧ apFa ≤ apPi ∧ apTm ≥ apPt := by
+    unfold animPresentV18Ok at h90; simp only [Bool.and_eq_true, decide_eq_true_eq] at h90; omega
+  omega
+
 end AlienBrowserSec

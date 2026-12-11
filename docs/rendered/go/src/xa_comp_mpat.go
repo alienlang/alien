@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -99,6 +102,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1031,9 +1045,9 @@ func xaMpatWildP(p any) any {
 	return (symbolp(p) && (!(p == nil)) && alEqual(alStr(p), "_"))
 }
 
-// Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`.
-func xaMpatFsdx(msdx any, kstr any, mode any, pri any) any {
-	return xaMpatMark(nil, []any{alSym("__xa_mfld"), msdx, alSym(kstr), mode, pri})
+// Field descriptor marker: the static type of field `kstr` of the map described by `msdx` in `mode`, narrowed by `rsum`.
+func xaMpatFsdx(msdx any, kstr any, mode any, pri any, rsum any) any {
+	return xaMpatMark(nil, []any{alSym("__xa_mfld"), msdx, alSym(kstr), mode, pri, rsum})
 }
 
 // Pushes `(0 kid v sdx nil)` items for slot reads of kids (skipping wildcards), binding each read to a temporary;
@@ -1419,7 +1433,7 @@ func xaMpatFieldHkind(f any, closed any, top any, ctx any) any {
 }
 
 // Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-func xaMpatPcFields(fs any, m any, msdx any, top any, closed any, ctx any, items any, hks any, nreq any, gid any) any {
+func xaMpatPcFields(fs any, m any, msdx any, top any, closed any, rsum any, ctx any, items any, hks any, nreq any, gid any) any {
 	if (fs == nil) {
 		return []any{reverse(items), hks, nreq, gid}
 	} else {
@@ -1454,8 +1468,9 @@ func xaMpatPcFields(fs any, m any, msdx any, top any, closed any, ctx any, items
 			msdx,
 			top,
 			closed,
+			rsum,
 			ctx,
-			alCons([]any{1, f, m, msdx, rk, h, top, cached, hkd, deferP}, items),
+			alCons([]any{1, f, m, msdx, rk, h, top, cached, hkd, deferP, rsum}, items),
 			hks1,
 			nreq1,
 			alTail(g2),
@@ -1468,6 +1483,7 @@ func xaMpatPcFields(fs any, m any, msdx any, top any, closed any, ctx any, items
 func xaMpatPcRecord(p any, v any, sdx any, top any, rem any, steps any, gid any, ctx any) any {
 	pr := xaMpatParseRec(p)
 	closed := (!(alTruthy(nth(1, pr))))
+	rsum := xaMpatSummary(p, nth(2, ctx), nth(3, ctx))
 	sm := func() any { if alTruthy(top) { return nth(6, ctx) }; return nil }()
 	steps1 := func() any {
 		if alEq(sm, true) {
@@ -1478,7 +1494,7 @@ func xaMpatPcRecord(p any, v any, sdx any, top any, rem any, steps any, gid any,
 			return alCons([]any{true, []any{alSym("__xa_b_mapp"), v}}, steps)
 		}
 	}()
-	fr := xaMpatPcFields(nth(0, pr), v, sdx, top, closed, ctx, nil, nil, 0, gid)
+	fr := xaMpatPcFields(nth(0, pr), v, sdx, top, closed, rsum, ctx, nil, nil, 0, gid)
 	tail := func() any { if alTruthy(closed) { return alCons([]any{2, v, nth(2, fr), reverse(nth(1, fr))}, rem) }; return rem }()
 	return []any{xaMpatRevItems(reverse(nth(0, fr)), tail), steps1, nth(3, fr)}
 }
@@ -1495,6 +1511,7 @@ func xaMpatPcField(it any, rem any, steps any, dflts any, gid any, ctx any) any 
 	cached := nth(7, it)
 	hkd := nth(8, it)
 	deferP := nth(9, it)
+	rsum := nth(10, it)
 	kstr := alHead(f)
 	mode := nth(1, f)
 	qk := []any{alSym("quote"), alSym(kstr)}
@@ -1507,13 +1524,14 @@ func xaMpatPcField(it any, rem any, steps any, dflts any, gid any, ctx any) any 
 				rk,
 				hk,
 				nth(3, f),
-				xaMpatFsdx(msdx, kstr, alSym("dflt"), pri),
+				xaMpatFsdx(msdx, kstr, alSym("dflt"), pri, rsum),
 				msdx,
 				kstr,
 				pri,
 				m,
 				qk,
 				hkd,
+				rsum,
 			}, dflts),
 			gid,
 		}
@@ -1541,14 +1559,14 @@ func xaMpatPcField(it any, rem any, steps any, dflts any, gid any, ctx any) any 
 		}()
 		if alEqual(mode, "req") {
 			return []any{
-				alCons([]any{0, nth(2, f), rk, xaMpatFsdx(msdx, kstr, alSym("req"), pri), nil}, rem),
+				alCons([]any{0, nth(2, f), rk, xaMpatFsdx(msdx, kstr, alSym("req"), pri, rsum), nil}, rem),
 				func() any { if (pres == nil) { return s2 }; return alCons([]any{true, pres}, s2) }(),
 				dflts,
 				gid,
 			}
 		} else if alEqual(mode, "opt") {
 			return []any{
-				alCons([]any{0, nth(2, f), rk, xaMpatFsdx(msdx, kstr, alSym("opt"), pri), nil}, rem),
+				alCons([]any{0, nth(2, f), rk, xaMpatFsdx(msdx, kstr, alSym("opt"), pri, rsum), nil}, rem),
 				s2,
 				dflts,
 				gid,
@@ -1562,13 +1580,14 @@ func xaMpatPcField(it any, rem any, steps any, dflts any, gid any, ctx any) any 
 					rk,
 					pres,
 					nth(3, f),
-					xaMpatFsdx(msdx, kstr, alSym("dflt"), pri),
+					xaMpatFsdx(msdx, kstr, alSym("dflt"), pri, rsum),
 					msdx,
 					kstr,
 					pri,
 					nil,
 					nil,
 					nil,
+					rsum,
 				}, dflts),
 				gid,
 			}
@@ -1709,7 +1728,10 @@ func xaMpatPcDflts(ds any, binds any, outs any, gid any, stbl any) any {
 		b2 := func() any { if ((!(dm == nil)) && alEq(dhkd, alSym("has"))) { return alCons([]any{pres0, []any{alSym("if"), rk, true, xaMpatMany([]any{alSym("__xa_b_map-has"), dm, dqk})}}, b1) }; return b1 }()
 		ptest := func() any { if ((!(dm == nil)) && alEq(dhkd, alSym("rk"))) { return rk }; return pres0 }()
 		rw := xaMacRwEval(nth(3, d), nil, stbl, gid)
-		wrapped := xaMpatMark(alHead(rw), []any{alSym("__xa_mdflt"), nth(5, d), alSym(nth(6, d)), nth(7, d)})
+		wrapped := xaMpatMark(
+			alHead(rw),
+			[]any{alSym("__xa_mdflt"), nth(5, d), alSym(nth(6, d)), nth(7, d), nth(11, d)},
+		)
 		gp := xaMacGensym(alTail(rw))
 		tmp := alHead(gp)
 		return xaMpatPcDflts(

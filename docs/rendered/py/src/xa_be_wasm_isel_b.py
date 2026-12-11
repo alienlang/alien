@@ -172,11 +172,9 @@ def xa_be_wasm_fwd_depth(bi, j, d, fx):
         else:
             return al_wrap((al_wrap((al_wrap((level - xa_be_wasm_label_level(fx, bi))) - 1)) + d))
 
-# Emit just the parallel copy of an edge. The stack holds all arguments before any destination is written.
+# Emit the copy of an edge (sequential direct stores when conflict-free, else parallel stack copy).
 def xa_be_wasm_edge_copy(bref, j, fx, mc, acc):
-    params = fx.get("bparams").get(j)
-    r = xa_be_wasm_edge_push(xa_air_v_op_arg2(bref), params, fx, mc, acc)
-    return cons(xa_be_wasm_edge_pop(reverse(params), fx, head(r)), tail(r))
+    return xa_be_wasm_edge_copy_opt(xa_air_v_op_arg2(bref), fx.get("bparams").get(j), fx, mc, acc)
 
 # Assign block-parameter locals and branch, omitting the jump on a top-level fallthrough.
 def xa_be_wasm_edge(bref, bi, d, fx, mc, acc):
@@ -534,7 +532,7 @@ def xa_be_wasm_emit_switch(args, bi, d, fx, mc, acc):
     valp = al_equal(xa_be_wasm_opty(scrut, fx), "val")
     return xa_be_wasm_switch_arms(scrut, valp, arms, dflt, bi, d, fx, mc, acc)
 
-# Emit each switch arm test, then the default edge.
+# Emit each switch arm test (direct `br_if` when arm has no edge args), then the default edge.
 def xa_be_wasm_switch_arms(scrut, valp, arms, dflt, bi, d, fx, mc, acc):
     if (arms is None):
         return xa_be_wasm_edge(dflt, bi, d, fx, mc, acc)
@@ -544,8 +542,11 @@ def xa_be_wasm_switch_arms(scrut, valp, arms, dflt, bi, d, fx, mc, acc):
         bref = xa_air_v_op_arg2(arm)
         r0 = xa_be_wasm_op(scrut, 126, None, fx, mc, acc)
         r1 = (xa_be_wasm_sym_const(key, tail(r0), head(r0)) if stringp(key) else (xa_be_wasm_int_val(key, tail(r0), head(r0)) if al_truthy(valp) else cons(xa_obj_wasm_i64_const(key, head(r0)), tail(r0))))
-        r2 = xa_be_wasm_edge(bref, bi, al_wrap((d + 1)), fx, tail(r1), xa_obj_wasm_if(64, cons(81, head(r1))))
-        return xa_be_wasm_switch_arms(scrut, valp, tail(arms), dflt, bi, d, fx, tail(r2), xa_obj_wasm_end(head(r2)))
+        if al_truthy(xa_be_wasm_brif_p(bref, bi, fx)):
+            return xa_be_wasm_switch_arms(scrut, valp, tail(arms), dflt, bi, d, fx, tail(r1), xa_be_wasm_brif(bref, bi, d, fx, cons(81, head(r1))))
+        else:
+            r2 = xa_be_wasm_edge(bref, bi, al_wrap((d + 1)), fx, tail(r1), xa_obj_wasm_if(64, cons(81, head(r1))))
+            return xa_be_wasm_switch_arms(scrut, valp, tail(arms), dflt, bi, d, fx, tail(r2), xa_obj_wasm_end(head(r2)))
 
 # Ops the lowering dispatcher implements (used by the fail-closed pre-scan).
 def xa_be_wasm_op_supported_p(op):
@@ -1136,7 +1137,7 @@ def xa_be_wasm_emit_insts(insts, i, n, bi, fx, mc, acc):
             ((not (xa_be_wasm_tree_of(dn, fx) is None)) or (not (fx.get("dead-add16").get(dn) is None)))):
             return xa_be_wasm_emit_insts(insts, al_wrap((i + 1)), n, bi, fx, mc, acc)
         elif (not (fx.get("vpair-pos").get(al_wrap((al_wrap((bi * 4294967296)) + i))) is None)):
-            r = xa_be_wasm_emit_vpair(ins, xa_air_v_inst_at(insts, al_wrap((i + 1))), fx, mc, acc)
+            r = xa_be_wasm_emit_vpair(ins, xa_air_v_inst_at(insts, al_wrap((i + 1))), bi, i, fx, mc, acc)
             return xa_be_wasm_emit_insts(insts, al_wrap((i + 2)), n, bi, fx, tail(r), head(r))
         else:
             src = xa_air_inst_src(ins)

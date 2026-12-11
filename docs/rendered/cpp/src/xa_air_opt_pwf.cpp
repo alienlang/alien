@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 258 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 260 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -257,8 +257,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -389,7 +388,12 @@ template <typename X, typename C> inline bool al_member(const X& x, const C& xs)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -490,6 +494,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_pwf_def_insts(auto insts, auto i, auto b, auto m);
 [[nodiscard]] AlVal xa_air_pwf_edge_srcs(auto es, auto acc);
 [[nodiscard]] AlVal xa_air_pwf_succ_add(auto es, auto tg, auto m);
+[[nodiscard]] AlVal xa_air_pwf_versioned_p(auto blk, auto es, auto blocks);
 [[nodiscard]] AlVal xa_air_pwf_carry_attrs(auto recs, auto attrs);
 [[nodiscard]] AlVal xa_air_pwf_flag_params(auto recs, auto acc);
 [[nodiscard]] AlVal xa_air_pwf_sanitize_args(auto args, auto names, auto acc);
@@ -678,8 +683,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto op = xa_air_pwf_op(ins);
   if (al_equal(op, "call.rt")) {
     const auto rtn = xa_air_v_callee_name(xa_air_inst_args(ins));
-    return ((xa_list_len(xa_air_inst_args(ins)) == int64_t{2}) &&
-      (al_equal(rtn, "rt_w1d_vec_writable") || al_equal(rtn, "rt_w1d_in_nursery")));
+    const auto na = xa_list_len(xa_air_inst_args(ins));
+    return (((na == int64_t{1}) && al_equal(rtn, "rt_w1d_hash_seed")) ||
+      ((na == int64_t{2}) &&
+        (al_equal(rtn, "rt_w1d_vec_writable") ||
+          al_equal(rtn, "rt_w1d_in_nursery") ||
+          al_equal(rtn, "rt_b_i64_vec_len") ||
+          al_equal(rtn, "rt_b_i32_vec_len") ||
+          al_equal(rtn, "rt_b_f64_vec_len") ||
+          al_equal(rtn, "rt_b_f32_vec_len") ||
+          al_equal(rtn, "rt_b_u8_vec_len"))) ||
+      ((na == int64_t{3}) &&
+        (al_equal(rtn, "rt_b_i32_vec_ref") || al_equal(rtn, "rt_b_u8_vec_ref"))));
   } else {
     return xa_air_pwf_safe_op_p(op);
   }
@@ -1843,13 +1858,62 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// True when the second walk may carry proofs into cycle header `blk` (block `b`): at most 6 parameters, or a header of
-/// `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). A flag is one more value live around the whole loop, and
-/// in a loop that already carries more and updates only now and then (bench/tsdb's 13-parameter Gorilla encoder appends
-/// every few iterations) the extra spill cost more than the skipped checks saved; an update on every trip saves its
-/// sandbox, subtag and ownership checks each time, which outweighs that spill.
-[[nodiscard]] AlVal xa_air_pwf_carry_ok_p(auto blk, auto b, auto ev) {
-  return ((xa_list_len(xa_air_blk_params(blk)) <= int64_t{6}) || al_has(ev, b));
+/// Count of GPR-class header parameters in `ps` (excluding FP/SIMD parameters `f64`/`f32`/`(vec ...)`).
+// local
+[[nodiscard]] int64_t xa_air_pwf_gp_cnt(auto ps, int64_t n) {
+  if (al_is_null(ps)) {
+    return n;
+  } else {
+    const auto ty = xa_air_v_param_type(al_head(ps));
+    return xa_air_pwf_gp_cnt(
+      al_tail(ps),
+      al_if((al_is_pair(ty) || al_equal(al_str(ty), "f64") || al_equal(al_str(ty), "f32")), [&]() { return n; }, [&]() { return al_fx_add(n, int64_t{1}); })
+    );
+  }
+}
+
+/// True when parameter list `ps` carries at least one packed-vector container (`u8/i32/i64/f64/f32-vec`).
+// local
+[[nodiscard]] AlVal xa_air_pwf_has_pvec_p(auto ps) {
+  if (al_is_null(ps)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto p = al_head(ps);
+    return al_and(
+      al_is_pair(al_tail(al_tail(p))),
+      [&]() -> AlVal {
+        return xa_air_opt_licm_pvec_kind_p(al_nth(int64_t{2}, p));
+      }
+    );
+  }())) {
+    return true;
+  } else {
+    return xa_air_pwf_has_pvec_p(al_tail(ps));
+  }
+}
+
+/// True when the second/third walks may carry proofs into cycle header `blk` (block `b`): up to 6 total params, or
+/// outside writable-versioned pairs up to 9 GPR params (up to 12 GPR params for packed-vector loops), or a header of
+/// `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). Keeps 10+ GPR rare-flush strbuf encoders spill-free
+/// while hoisting writability checks out of wide packed-vector fill/encode loops even with non-writing back-edges.
+[[nodiscard]] AlVal xa_air_pwf_carry_ok_p(auto blk, auto b, auto es, auto blocks, auto ev) {
+  const auto ps = xa_air_blk_params(blk);
+  const auto np = xa_list_len(ps);
+  if (np <= int64_t{6}) {
+    return true;
+  } else if (al_has(ev, b)) {
+    return true;
+  } else if (al_truthy(xa_air_pwf_versioned_p(blk, es, blocks))) {
+    return nullptr;
+  } else {
+    const auto ngp = xa_air_pwf_gp_cnt(ps, int64_t{0});
+    return al_or(
+      (ngp <= int64_t{9}),
+      [&]() -> AlVal {
+        return al_and((ngp <= int64_t{12}), [&]() -> AlVal { return xa_air_pwf_has_pvec_p(ps); });
+      }
+    );
+  }
 }
 
 /// Source blocks of the retreating in-edges of `es` into the block of rank `rb` (its latches), consed onto `acc`.
@@ -2025,7 +2089,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return xa_air_pwf_retreat_p(es, xa_air_opt_rn_get(rn, b), rn);
       }
     );
-    const auto carry = al_and(cyc, [&]() -> AlVal { return xa_air_pwf_carry_ok_p(blk, b, ev); });
+    const auto carry = al_and(cyc, [&]() -> AlVal { return xa_air_pwf_carry_ok_p(blk, b, es, blocks, ev); });
     const auto jr = [&]() -> AlVal {
       if (al_truthy(hard) || (al_truthy(cyc) && (!(al_truthy(pass2) && al_truthy(carry))))) {
         return al_cons(AlMap{}, fl);
@@ -2433,10 +2497,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Both proof walks: the first with cycle headers as barriers, then, when it met a cycle header that may carry proofs,
-/// the second seeded with the first walk's exits and flag-name memo (its own flag records start empty) and given the
-/// dominance data its header joins need. The cycle headers with more than six parameters that may carry
-/// (xa-air-pwf-every-hdrs) come from the check blocks of `sites`. Returns `(exits fl hdrs)`.
+/// Three-walk proof pass: walk 1 treats cycle headers as barriers (discovering proofs established inside loops);
+/// walk 2 seeds walk 1's exits to create loop-carried header flags `pwf_H` and propagate them along safe non-writing
+/// paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
+/// instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
 [[nodiscard]] AlVal xa_air_pwf_walks(auto rr, auto blocks, auto preds, auto irr, auto wsite, auto fl0, auto sites) {
   const auto ev = xa_air_pwf_every_hdrs(
     al_head(rr),
@@ -2463,8 +2527,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (al_len(al_nth(int64_t{2}, w1)) == int64_t{0}) {
     return w1;
   } else {
+    const auto dom = xa_air_pwf_dom_info(rr, blocks, al_len(blocks), preds);
     const auto fl1 = al_nth(int64_t{1}, w1);
-    return xa_air_pwf_walk(
+    const auto w2 = xa_air_pwf_walk(
       al_head(rr),
       blocks,
       preds,
@@ -2479,10 +2544,34 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_nth(int64_t{3}, fl1),
         al_nth(int64_t{4}, fl1)
       ),
-      xa_air_pwf_dom_info(rr, blocks, al_len(blocks), preds),
+      dom,
       AlMap{},
       ev
     );
+    const auto fl2 = al_nth(int64_t{1}, w2);
+    if (al_is_null(al_nth(int64_t{1}, fl2))) {
+      return w2;
+    } else {
+      return xa_air_pwf_walk(
+        al_head(rr),
+        blocks,
+        preds,
+        irr,
+        al_tail(rr),
+        wsite,
+        al_nth(int64_t{0}, w2),
+        al_list(
+          al_nth(int64_t{0}, fl2),
+          nullptr,
+          al_nth(int64_t{2}, fl2),
+          al_nth(int64_t{3}, fl2),
+          al_nth(int64_t{4}, fl2)
+        ),
+        dom,
+        AlMap{},
+        ev
+      );
+    }
   }
 }
 
@@ -2652,13 +2741,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when some `blk-ref` operand of `ops` names the block `bname`.
+/// True when some `blk-ref` operand of `ops` (including `sw-arm` targets) names `bname`.
 [[nodiscard]] AlVal xa_air_pwf_names_blk_p(auto ops, auto bname) {
   if (al_is_null(ops)) {
     return nullptr;
   } else if (al_is_pair(al_head(ops)) &&
     al_eq(xa_air_v_op_tag(al_head(ops)), al_sym("blk-ref")) &&
     al_equal(xa_air_v_op_arg1(al_head(ops)), bname)) {
+    return true;
+  } else if (al_is_pair(al_head(ops)) &&
+    al_eq(xa_air_v_op_tag(al_head(ops)), al_sym("sw-arm")) &&
+    al_is_pair(al_tail(al_head(ops))) &&
+    al_is_pair(al_tail(al_tail(al_head(ops)))) &&
+    al_is_pair(al_nth(int64_t{2}, al_head(ops))) &&
+    al_eq(xa_air_v_op_tag(al_nth(int64_t{2}, al_head(ops))), al_sym("blk-ref")) &&
+    al_equal(xa_air_v_op_arg1(al_nth(int64_t{2}, al_head(ops))), bname)) {
     return true;
   } else {
     return xa_air_pwf_names_blk_p(al_tail(ops), bname);

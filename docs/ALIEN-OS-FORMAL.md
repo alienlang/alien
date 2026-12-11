@@ -143,7 +143,7 @@ Four headline theorems (plus the public T15->T16 [`vfs_init_establishes_vfs_inv`
   - Models [`os-launch-for`](../lib/os.aln#L731) (`filterRoleRows` followed by atomic `launchLoop` / `launchGrantsLoop`).
   - Proves every admitted `(role, principal, grants)` tuple lies in `declaredRoles ∩ hostRows`, undeclared roles receive zero grants and never appear in `res.admitted`, admitted role names are duplicate-free (`Nodup`), any failure rolls back atomically to `kst0`, and adding or removing undeclared host rows leaves `osLaunchFor` and `kst` identical.
 - **T18 ([`atomic_step_rollback_consistency`](../bench/verify/os/KernelInvariants.lean#L2803)):**
-  - Models [`os-trap`](../lib/os_sys.aln#L130), [`trap`](../lib/os.aln#L280), compound [`h-clock`](../lib/os.aln#L512) `advance` (`yield` + `clock_ns`), and [`run-loop`](../lib/os.aln#L596) over parametric `(K, E)` with the 1,024-effect ceiling and reversed-list accumulator (`pushEffects` + `reverse`).
+  - Models [`os-trap`](../lib/os_sys.aln#L139), [`trap`](../lib/os.aln#L280), compound [`h-clock`](../lib/os.aln#L512) `advance` (`yield` + `clock_ns`), and [`run-loop`](../lib/os.aln#L596) over parametric `(K, E)` with the 1,024-effect ceiling and reversed-list accumulator (`pushEffects` + `reverse`).
   - Proves any failed trap (including malformed driver results or compound `advance` failing on `clock_ns` after `yield`) or effect-log overflow leaves output state and materialized effects 1-to-1 equal to pre-step values, while accepted steps preserve `SchedRunInv` and append drained effects in chronological order.
 
 ### Ring-0 Leaf & Reference-Kernel IPC Invariants (T19 through T22, [`KernelInvariants.lean`](../bench/verify/os/KernelInvariants.lean))
@@ -164,10 +164,10 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - [`ring32Push`](../bench/verify/os/KernelInvariants.lean#L3324) succeeds iff `used ≤ m` (storing at `tail & m` with `used' = used + 1`), and [`ring32Pop`](../bench/verify/os/KernelInvariants.lean#L3331) succeeds iff `0 < used ≤ m + 1` (returning slot `head & m` with `used' = used - 1`), covering wraparound across `0xffffffff -> 0`.
   - Every corrupted header with `used > m + 1` (such as `head = 5, tail = 2`) fails closed on both push and pop, and for power-of-two `m + 1`, a push never overwrites any live slot `(head + i) & m`.
 - **T22 ([`staged_xfer_seq_reservation_send_recheck`](../bench/verify/os/KernelInvariants.lean#L4170)):**
-  - [`stagedStep`](../bench/verify/os/KernelInvariants.lean#L3557) models direct sends, reservations, commits ([`stagedCommitFor`](../bench/verify/os/KernelInvariants.lean#L3540)), aborts, receives, and sender-slot revocation under the [`send-seq-room-p`](../lib/os_ref_ipc.aln#L204) rule [`stagedSeqRoom`](../bench/verify/os/KernelInvariants.lean#L3498).
+  - [`stagedStep`](../bench/verify/os/KernelInvariants.lean#L3557) models direct sends, reservations, commits ([`stagedCommitFor`](../bench/verify/os/KernelInvariants.lean#L3540)), aborts, receives, and sender-slot revocation under the [`send-seq-room-p`](../lib/os_ref_ipc.aln#L226) rule [`stagedSeqRoom`](../bench/verify/os/KernelInvariants.lean#L3498).
   - [`StagedInv`](../bench/verify/os/KernelInvariants.lean#L3599) holds across all finite traces: `next_ipc + |xfers| ≤ 2^52 - 1`, audit logs are monotonic, `next_ipc` never decreases, and issued sequence numbers are strictly increasing below `2^52 - 1`.
   - With effect room, committing any pending reservation always succeeds (delivered or quarantined) and never fails with "ipc sequence exhausted".
-  - A commit whose sender lost its `SEND` right ([`commit-err`](../lib/os_ref_ipc.aln#L295)) leaves receiver queues and `next_ipc` unchanged, appends only a `quarantine` audit record, reclaims the frame, and retires the reservation; along every later trace, no commit record or queue entry carries that reservation's id ([`NeverDelivered`](../bench/verify/os/KernelInvariants.lean#L3615)).
+  - A commit whose sender lost its `SEND` right ([`commit-err`](../lib/os_ref_ipc.aln#L556)) leaves receiver queues and `next_ipc` unchanged, appends only a `quarantine` audit record, reclaims the frame, and retires the reservation; along every later trace, no commit record or queue entry carries that reservation's id ([`NeverDelivered`](../bench/verify/os/KernelInvariants.lean#L3615)).
 - **Implementation correspondence:** `test-staged-ipc-model-invariants` in [`tests/os_app_api_test.aln`](../tests/os_app_api_test.aln) replays 24 seeded 300-step traces of the reference kernel (half at the 52-bit ceiling, a third with 40-slot / 12-frame / 4-entry tables) checking `StagedInv` and quarantine invariants after every step.
 - **Non-vacuity (`wave11_nonvacuity_witness`):**
   - Checks accepted (`5 = 5`, `INT64_MAX`) and rejected (`0`, `-1`, `INT64_MIN`, mismatch, missing rights) epochs in both `cap_check` formulations.
@@ -234,16 +234,16 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
 - **T35 ([`sdk_frame_custody_conserved`](../bench/verify/os/KernelInvariants.lean#L6496)):**
   - At default limits, every trace holds at most 256 live frames total and at most 128 in any domain name's custody; ordinary and pinned DMA allocations share that quota.
   - Owned, staged, and outgoing queued frames count against the owner/sender; send, reserve, delivery commit, and abort keep the sender's charge, while quarantine removes one.
-  - A distinct-destination [`ipc-recv`](../lib/os_ref_ipc.aln#L252) moves exactly one charge without increasing the total or altering other domains; at quota it returns `ERR_LIMIT` with the entire original state unchanged.
+  - A distinct-destination [`ipc-recv`](../lib/os_ref_ipc.aln#L513) moves exactly one charge without increasing the total or altering other domains; at quota it returns `ERR_LIMIT` with the entire original state unchanged.
   - A sender crash leaves outgoing queued frames charged to its name; a receiver crash reclaims them.
 - **T35<->T36 bridge ([`sdk_custody_tombstone_refinement`](../bench/verify/os/KernelInvariants.lean#L7322)):**
-  - One unified frame table holds T36's owner, state, move count, and tombstones alongside pending destination, channel, and pinned bit, using the source guards and tombstone-based [`custody-p`](../lib/os_ref_ipc.aln#L439) quota count.
+  - One unified frame table holds T36's owner, state, move count, and tombstones alongside pending destination, channel, and pinned bit, using the source guards and tombstone-based [`custody-p`](../lib/os_ref_ipc.aln#L706) quota count.
   - Every unified step (accepted or rejected) projects to a valid T35 step, so T35's table and per-name bounds hold for the source count itself.
   - On every reachable table, each queued frame is charged to exactly one name: the sender whose tombstone holds the previous generation.
   - A full receiver's `ipc-recv` returns `ERR_LIMIT` unchanged; a successful receive moves one charge from sender to receiver.
   - After a domain crashes, its remaining charge equals its outgoing queued frames until received or until the receiver crashes.
 - **T36 ([`sdk_incarnation_tombstone_isolation`](../bench/verify/os/KernelInvariants.lean#L6788)):**
-  - [`ipc-handle-check`](../lib/os_ref_ipc.aln#L23) checks ownership before frame state; [`ref-principal-err`](../lib/os_ref.aln#L289) checks unknown name, then stale generation, then non-running state from the caller's own registry entry.
+  - [`ipc-handle-check`](../lib/os_ref_ipc.aln#L36) checks ownership before frame state; [`ref-principal-err`](../lib/os_ref.aln#L319) checks unknown name, then stale generation, then non-running state from the caller's own registry entry.
   - Stopped and non-live callers receive identical error text regardless of frame, handle, or parse result.
   - On the foreign branch, a live caller probing a well-formed handle gets the `ERR_PERM` text of an absent frame regardless of state or move count, unless its own tombstone matches its instance and the probed generation is at most the recorded one (`ERR_MOVED`).
   - Frames reclaimed by receiver crash (no tombstone) and respawned successors (different instance generation) are proved directly.

@@ -2793,24 +2793,27 @@ def xa_be_wasm_q_work(tasks, fx, mc, acc):
         elif (d >= fx.get("N")):
             raise RuntimeError("unsupported on wasm32: quoted literal exceeds startup shadow slots")
         elif (pairp(qv) and al_eq(head(qv), sym("__xa_vec_lit"))):
-            n = xa_list_len(tail(qv))
-            if (n >= 32):
-                if (al_wrap((d + 1)) >= fx.get("N")):
+            if (not al_truthy(xa_air_proper_list_p(tail(qv)))):
+                raise RuntimeError("Malformed vector literal: improper argument list")
+            else:
+                n = xa_list_len(tail(qv))
+                if (n >= 32):
+                    if (al_wrap((d + 1)) >= fx.get("N")):
+                        raise RuntimeError("unsupported on wasm32: quoted vector exceeds startup shadow slots")
+                    else:
+                        alloc = (
+                            lambda __th_1:
+                                (
+                                    lambda __th_2:
+                                        xa_obj_wasm_call(xa_be_wasm_fidx("rt_w2p_alloc_vec_nil", mc), __th_2)
+                                )(xa_obj_wasm_i64_const(n, __th_1))
+                        )(None)
+                        a1 = xa_be_wasm_slot_put(d, alloc, fx, acc)
+                        return xa_be_wasm_q_work(xa_be_wasm_q_vec_fill(reverse(tail(qv)), d, al_wrap((n - 1)), rest), fx, mc, a1)
+                elif (al_wrap((d + n)) >= fx.get("N")):
                     raise RuntimeError("unsupported on wasm32: quoted vector exceeds startup shadow slots")
                 else:
-                    alloc = (
-                        lambda __th_1:
-                            (
-                                lambda __th_2:
-                                    xa_obj_wasm_call(xa_be_wasm_fidx("rt_w2p_alloc_vec_nil", mc), __th_2)
-                            )(xa_obj_wasm_i64_const(n, __th_1))
-                    )(None)
-                    a1 = xa_be_wasm_slot_put(d, alloc, fx, acc)
-                    return xa_be_wasm_q_work(xa_be_wasm_q_vec_fill(reverse(tail(qv)), d, al_wrap((n - 1)), rest), fx, mc, a1)
-            elif (al_wrap((d + n)) >= fx.get("N")):
-                raise RuntimeError("unsupported on wasm32: quoted vector exceeds startup shadow slots")
-            else:
-                return xa_be_wasm_q_work(xa_be_wasm_q_vector(reverse(tail(qv)), al_wrap((d + n)), cons([sym("vec"), d, n], rest)), fx, mc, acc)
+                    return xa_be_wasm_q_work(xa_be_wasm_q_vector(reverse(tail(qv)), al_wrap((d + n)), cons([sym("vec"), d, n], rest)), fx, mc, acc)
         elif (pairp(qv) and al_eq(head(qv), sym("__xa_map_lit"))):
             return xa_be_wasm_q_work(cons([sym("visit"), al_wrap((d + 1)), tail(qv)], cons([sym("map"), d, None], rest)), fx, mc, acc)
         elif pairp(qv):

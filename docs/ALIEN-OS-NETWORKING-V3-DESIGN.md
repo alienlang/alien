@@ -229,13 +229,13 @@ AlienNet v3 completes the general-purpose, non-wireless AlienOS networking stack
   - Then:
     - **`ver(policy) = 6`** if `v3_trigger`,
     - else **`5`** if `v5_trigger` (reserved by [`docs/ALIEN-OS-WIRELESS-DESIGN.md`](ALIEN-OS-WIRELESS-DESIGN.md)),
-    - else **`4`** if `v4_trigger` ([`AOSN1-VERSION-V4`](../lib/os_net_profiles.aln#L76)),
-    - else **`3`** ([`AOSN1-VERSION`](../lib/os_net_profiles.aln#L74)).
+    - else **`4`** if `v4_trigger` ([`AOSN1-VERSION-V4`](../lib/os_net_profiles.aln#L77)),
+    - else **`3`** ([`AOSN1-VERSION`](../lib/os_net_profiles.aln#L75)).
   - **Strict Canonical Rejection & Coexistence:**
     - Every wire image MUST satisfy `header.ver == ver(decoded_policy)` (`encode(decode(w)) == w`); any non-canonical version, reserved non-zero bit, or trailing byte is rejected fail-closed as `ERR_CORRUPT`.
     - `version = 3` and `version = 4` golden digests and `AlienOsNetCert.lean` proofs stay bit-for-bit identical.
     - When `version = 6` AND `(global_flags & 128) == 128` (`allow_wireless = 1`), the `interfaces` table uses the exact `NetInterfaceSpec_v5` variable-length wire grammar from `docs/ALIEN-OS-WIRELESS-DESIGN.md` without renumbering any v5 field. Wave `anet-v3-0` lands a coordinated 1-line amendment to `docs/ALIEN-OS-WIRELESS-DESIGN.md` updating "`allow_wireless` admitted ONLY in `version = 5`" to "`version in {5, 6}` per `ver(policy)`".
-    - Old v3/v4 readers ([`os-net-policy-decode`](../lib/os_net_profiles.aln#L970)) and v5-only readers reject `version = 6` fail-closed (`ERR_CORRUPT: V1 bad AOSN1 version`) with zero reinterpretation or automatic downgrade.
+    - Old v3/v4 readers ([`os-net-policy-decode`](../lib/os_net_profiles.aln#L974)) and v5-only readers reject `version = 6` fail-closed (`ERR_CORRUPT: V1 bad AOSN1 version`) with zero reinterpretation or automatic downgrade.
 
 ### 0.17 Shared Core Invariants, Crypto Audit Gates & Global Lock Rank Table
 
@@ -702,7 +702,7 @@ Pure (`--caps none --strict-types`, `PURE_NET_NO_CRYPTO_IMPORT`) RFC 9000/9002 *
 
 ### 6.2 Pure Sans-I/O HTTP/2 (`lib/os_net_h2.aln`)
 
-Pure (`--caps none --strict-types`, `PURE_NET_NO_CRYPTO_IMPORT`) RFC 9113 / RFC 7541 HTTP/2 client engine wired into `lib/os_net_host_http.aln` (Wave `anet-v3-4a`, upgrading `TRANSPORT-DEFAULT = 0` from Wave 3's `["http/1.1"]`-only offer to `["h2", "http/1.1"]` when `allow_h2_alpn == 1` and qualifying combined `allow_h2_alpn == 1 && allow_quic_h3 == 1` against a real peer that actually selects `"h2"` once Wave 3 is landed!) and `T2-native-tls` (Wave `anet-v3-4b`) when TLS ALPN negotiates `"h2"` (with coordinated amendment to [`os-net-tls-verify-peer-parsed`](../lib/os_net_tls_host.aln#L384) in `lib/os_net_tls_host.aln` admitting `"h2"` ONLY when `v6_ext_flags` bit `3` `allow_h2_alpn = 1` is set; plaintext `h2c` forbidden):
+Pure (`--caps none --strict-types`, `PURE_NET_NO_CRYPTO_IMPORT`) RFC 9113 / RFC 7541 HTTP/2 client engine wired into `lib/os_net_host_http.aln` (Wave `anet-v3-4a`, upgrading `TRANSPORT-DEFAULT = 0` from Wave 3's `["http/1.1"]`-only offer to `["h2", "http/1.1"]` when `allow_h2_alpn == 1` and qualifying combined `allow_h2_alpn == 1 && allow_quic_h3 == 1` against a real peer that actually selects `"h2"` once Wave 3 is landed!) and `T2-native-tls` (Wave `anet-v3-4b`) when TLS ALPN negotiates `"h2"` (with coordinated amendment to [`os-net-tls-verify-peer-parsed`](../lib/os_net_tls_host.aln#L422) in `lib/os_net_tls_host.aln` admitting `"h2"` ONLY when `v6_ext_flags` bit `3` `allow_h2_alpn = 1` is set; plaintext `h2c` forbidden):
 
 - **Initial Settings & Separate Client vs Peer Stream Concurrency:** Advertises `SETTINGS_HEADER_TABLE_SIZE = 4,096`, `SETTINGS_ENABLE_PUSH = 0` (`PUSH_PROMISE` -> `GOAWAY PROTOCOL_ERROR`), **`SETTINGS_MAX_CONCURRENT_STREAMS = 0`** (client accepts zero server-initiated streams!), `SETTINGS_INITIAL_WINDOW_SIZE = 65,535`, `SETTINGS_MAX_FRAME_SIZE = 16,384`, `SETTINGS_MAX_HEADER_LIST_SIZE = 16,384`. Client outgoing concurrency is enforced separately as `client_max_concurrent_streams = min(16, peer_settings_max_concurrent_streams)`. Ignores 5-byte `PRIORITY`; rejects interleaved frames during `HEADERS..CONTINUATION`.
 - **HPACK, Header-Block Deadlines & Control-Frame Flood Defenses:**

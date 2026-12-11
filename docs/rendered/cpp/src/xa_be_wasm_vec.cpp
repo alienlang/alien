@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 184 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 185 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3285,6 +3285,18 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
+/// True when lowering evaluates `op`'s operands multiple times (disqualifying their producers from expression treeing).
+// local
+[[nodiscard]] AlVal xa_be_wasm_tree_multieval_p(auto op) {
+  return (al_equal(op, "v.fma") ||
+    al_equal(op, "v.f16.widen") ||
+    al_equal(op, "v.f16.narrow") ||
+    al_equal(op, "v.sdot") ||
+    al_equal(op, "v.reduce") ||
+    al_equal(op, "l.fmin") ||
+    al_equal(op, "l.fmax"));
+}
+
 /// Scan instructions `i..n-1` of block `bi`, recording treeable defs and safepoint-epoch uses.
 // local
 [[nodiscard]] AlVal xa_be_wasm_tree_scan_insts(auto insts, auto i, auto n, auto bi, auto ep, auto ust, auto dst) {
@@ -3294,12 +3306,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto ins = xa_air_v_inst_at(insts, i);
     const auto op = al_str(xa_air_inst_op(ins));
     const auto ep0 = al_if(al_truthy(xa_be_wasm_tree_pre_barrier_p(op)), [&]() { return al_fx_add(ep, int64_t{1}); }, [&]() { return ep; });
-    const auto ust1 = xa_be_wasm_tree_rec_uses(
-      xa_be_wasm_ops_vars(xa_air_inst_args(ins), nullptr),
-      bi,
-      ep0,
-      ust
-    );
+    const auto avs = xa_be_wasm_ops_vars(xa_air_inst_args(ins), nullptr);
+    const auto ust0 = xa_be_wasm_tree_rec_uses(avs, bi, ep0, ust);
+    const auto ust1 = al_if(al_truthy(xa_be_wasm_tree_multieval_p(op)), [&]() { return xa_be_wasm_tree_rec_uses(avs, bi, ep0, ust0); }, [&]() { return ust0; });
     const auto ep1 = al_if(al_truthy(xa_be_wasm_tree_barrier_p(op)), [&]() { return al_fx_add(ep0, int64_t{1}); }, [&]() { return ep0; });
     const auto ds = xa_air_inst_dsts(ins);
     const auto dst1 = [&]() -> AlVal {
@@ -4574,6 +4583,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto ty = xa_be_wasm_imm_type(args);
   const auto rest = al_if(al_is_null(ty), [&]() { return args; }, [&]() { return al_tail(args); });
   const auto d = al_head(xa_air_inst_dsts(ins));
+  const auto dn = xa_air_v_dst_name(d);
+  const auto dsk = xa_be_wasm_slot_of(dn, fx);
+  const auto a0 = xa_be_wasm_slot_pre(dsk, fx, acc);
   const auto mty = al_if(al_is_null(ty), [&]() { return xa_be_wasm_tyname(xa_air_v_dst_type(d)); }, [&]() { return ty; });
   const auto scale = al_nth(int64_t{2}, rest);
   const auto off = al_if((xa_list_len(rest) >= int64_t{4}), [&]() { return al_nth(int64_t{3}, rest); }, [&]() { return al_list(al_sym("imm-i"), int64_t{0}); });
@@ -4590,7 +4602,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto x4_info = al_if(((sk == int64_t{4}) && al_equal(mty, "i32")), [&]() { return xa_be_wasm_fn_info("__wasm_ld32_x4", mc); }, [&]() { return nullptr; });
   const auto stub = al_if((!al_is_null(x8_info)), [&]() { return x8_info; }, [&]() { return x4_info; });
   if (!al_is_null(stub)) {
-    const auto r0 = xa_be_wasm_op(al_nth(int64_t{0}, rest), int64_t{126}, nullptr, fx, mc, acc);
+    const auto r0 = xa_be_wasm_op(al_nth(int64_t{0}, rest), int64_t{126}, nullptr, fx, mc, a0);
     const auto r1 = xa_be_wasm_op(
       al_nth(int64_t{1}, rest),
       int64_t{126},
@@ -4600,8 +4612,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_head(r0)
     );
     const auto r2 = xa_be_wasm_op(off, int64_t{126}, nullptr, fx, al_tail(r1), al_head(r1));
-    return al_cons(xa_be_wasm_set(
-      xa_air_v_dst_name(d),
+    return al_cons(xa_be_wasm_set_pre(
+      dn,
+      dsk,
       int64_t{126},
       fx,
       xa_obj_wasm_call(al_nth(int64_t{0}, stub), al_head(r2))
@@ -4617,10 +4630,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         xa_be_wasm_mem_width(mty),
         fx,
         mc,
-        acc
+        a0
       );
-      return al_cons(xa_be_wasm_set(
-        xa_air_v_dst_name(d),
+      return al_cons(xa_be_wasm_set_pre(
+        dn,
+        dsk,
         xa_be_wasm_mem_vt(mty),
         fx,
         xa_be_wasm_load_ty(mty, al_head(r))
@@ -4634,10 +4648,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         xa_be_wasm_mem_width(mty),
         fx,
         mc,
-        acc
+        a0
       );
-      return al_cons(xa_be_wasm_set(
-        xa_air_v_dst_name(d),
+      return al_cons(xa_be_wasm_set_pre(
+        dn,
+        dsk,
         xa_be_wasm_mem_vt(mty),
         fx,
         xa_be_wasm_load_ty_o(mty, xa_be_wasm_moff(off), al_head(r))
@@ -5163,7 +5178,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   if ((!al_is_null(bi)) &&
     al_eq(xa_air_v_op_tag(bop), al_sym("var")) &&
     al_eq(xa_air_v_op_tag(oop), al_sym("var"))) {
-    const auto vk = al_cat(al_str(bi), al_cat(":", al_cat(al_str(xa_air_v_op_arg1(bop)), al_cat(":", al_str(xa_air_v_op_arg1(oop))))));
+    const auto vk = al_cat(al_str(bi), ":", al_str(xa_air_v_op_arg1(bop)), ":", al_str(xa_air_v_op_arg1(oop)));
     const auto vp1 = al_get(fx, "vp-skip");
     const auto sp = al_get(fx, "mchk-span");
     const auto vp2 = al_if(al_is_null(sp), [&]() { return nullptr; }, [&]() { return al_get(sp, "vp-skip"); });
@@ -5175,13 +5190,18 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
-[[nodiscard]] AlVal xa_be_wasm_emit_vpair(auto ins0, auto ins1, auto fx, auto mc, auto acc) {
+[[nodiscard]] AlVal xa_be_wasm_emit_vpair(auto ins0, auto ins1, auto bi, auto ii, auto fx, auto mc, auto acc) {
   const auto op = al_str(xa_air_inst_op(ins0));
   const auto a0 = xa_air_inst_args(ins0);
   const auto a1 = xa_air_inst_args(ins1);
   const auto ti = al_get(fx, "ti");
   const auto bop = al_nth(int64_t{1}, a0);
   const auto oop = al_nth(int64_t{2}, a0);
+  const auto skip = al_get(fx, "mchk-skip");
+  const auto k0 = al_fx_add(al_fx_mul(bi, int64_t{4294967296LL}), ii);
+  const auto unck = ((!al_is_null(skip)) &&
+    (!(al_is_null(al_get(skip, k0)))) &&
+    (!(al_is_null(al_get(skip, al_fx_add(k0, int64_t{1}))))));
   const auto r0 = [&]() -> AlVal {
     if (al_truthy(xa_be_wasm_vpair_skip_p(bop, oop, fx))) {
       const auto rb = xa_be_wasm_op(bop, int64_t{126}, nullptr, fx, mc, acc);
@@ -5198,6 +5218,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         al_tail(ro),
         int64_t{0}
       );
+    } else if (al_truthy(unck)) {
+      return xa_be_wasm_vmem_addr_unck(bop, oop, int64_t{4080}, fx, mc, acc);
     } else {
       return xa_be_wasm_vmem_addr32(bop, oop, fx, mc, acc);
     }
