@@ -15,6 +15,8 @@
 ;;;   s1_handoff_b13_check(buf, buf_len)                    [2 words, B.13 header + KVM fixture prefix >= 80 B]
 ;;;   s1_secret_page_b13_check(buf, buf_len)                [2 words, B.13 secret page matching bpk-secret-page-decode]
 ;;;   s1_scrub_allowlist_ok(tbl, tbl_len)                   [2 words, SPINE-9 (m) 4-region allowlist >= 80 B]
+;;;   s1_m5_recovery_bcb_reset_ok(buf, buf_len, mode, tgt)  [4 words, M5c MODE-RECOVERY=3 BCB-RESET(4) PENDING tries=1]
+;;;   s1_m5_aospv2_rollover_step(ver, cg, pg, mask, idx)    [5 words, M5c AOSPV2 idempotent 19-index rollover step]
 
 (def xa-bpk-s1-mod-src ()
   '(;; Castagnoli CRC32C (polynomial 0x82F63B78) matching lib/os_boot_codec.aln.
@@ -170,7 +172,7 @@
     ;;   0..4  : u32_le(version == 1)                [canonical Appendix B.13 header]
     ;;   4..8  : u32_le(total_len) == len(buf)       [canonical Appendix B.13 header]
     ;;   8..16 : u64_le(choice in 0..3)              [KVM fixture prefix]
-    ;;  16..24 : u64_le(mode in 1..2)
+    ;;  16..24 : u64_le(mode in 1..3: 1=VENDOR, 2=SELF-HOSTED, 3=RECOVERY)
     ;;  24..32 : u64_le(boot_count >= 1)
     ;;  32..40 : u64_le(kernel_entry, non-zero page-aligned)
     ;;  40..48 : u64_le(secret_page_phys, non-zero page-aligned)
@@ -189,7 +191,10 @@
                (spage i64 (load-u64 buf 40))
                (peak i64 (load-u64 buf 48))
                (flags i64 (load-u64 buf 56)))
-          (if (or (u> choice 3) (< mode 1) (> mode 2) (u< bcnt 1)) (return 0))
+          (if (or (u> choice 3) (< mode 1) (> mode 3) (u< bcnt 1)) (return 0))
+          ;; Production BootHandoff contract (lib/os_boot_codec.aln): MODE-RECOVERY(3) <=> choice in {2, 3}.
+          (if (and (= mode 3) (< choice 2)) (return 0))
+          (if (and (!= mode 3) (>= choice 2)) (return 0))
           (if (or (= kentry 0) (!= (bit-and kentry 4095) 0)) (return 0))
           (if (or (= spage 0) (!= (bit-and spage 4095) 0)) (return 0))
           (if (or (u< peak 1) (u> peak 458752)) (return 0))
@@ -235,7 +240,28 @@
               (if (or (= al 0) (!= (bit-and ab 4095) 0) (!= (bit-and al 4095) 0) (u< ae ab)) (return 0))
               (if (and (u< sb ae) (u< ab se)) (return 0)))
             (set! i (+ i 1))))
-        (return 1)))))
+        (return 1)))
+
+    ;; Wave M7 / M5c: Stage-1 MODE-RECOVERY (3) BCB-RESET (flags=4) re-image admission leaf.
+    ;; Matches lib/os_boot_ops_v2.aln ops-recovery-reimage verbatim: mode==3, target in {0,1}, valid 128-byte AOSC,
+    ;; flags==4 (BCB-RESET), active==target, target slot PENDING(1) with tries==1 (single trial boot).
+    (def s1_m5_recovery_bcb_reset_ok ((buf (slice u8)) (mode i64) (target i64)) -> i64
+      (if (or (!= mode 3) (u> target 1) (!= (call-leaf s1_aosc_valid buf) 0)) (return 0))
+      (let* ((flags i64 (load-u16 buf 6))
+             (act i64 (at buf 24))
+             (st i64 (at buf (if (= target 0) 25 27)))
+             (tr i64 (at buf (if (= target 0) 26 28))))
+        (if (and (= flags 4) (= act target) (= st 1) (= tr 1)) (return 1))
+        (return 0)))
+
+    ;; Wave M7 / M5c: Stage-1 AOSPV2 writer-credential rollover step leaf.
+    ;; Refuses AOSPV1 (ver != 2) with -2 (ERR_NOSYS), out-of-range inputs with -1, returns idempotent done_mask | (1 << idx).
+    (def s1_m5_aospv2_rollover_step ((ver i64) (cur_gen i64) (pend_gen i64) (done_mask i64) (idx i64)) -> i64
+      (if (!= ver 2) (return -2))
+      (if (or (< cur_gen 1) (>= cur_gen 4503599627370495) (!= pend_gen (+ cur_gen 1))
+              (< done_mask 0) (> done_mask 524287) (< idx 0) (> idx 18))
+        (return -1))
+      (return (bit-or done_mask (shl 1 idx))))))
 
 (def xa-bpk-s1-names (routines acc)
   (if (null routines) (reverse acc)
