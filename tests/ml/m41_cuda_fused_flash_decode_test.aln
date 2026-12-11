@@ -43,9 +43,9 @@
   (let* ((src (read-file "lib/ml/cuda_fused_flash_decode.aln"))
          (allk (append (ffd/ffd-all-kernels-for "sm_80") (ffd/ffd-all-kernels-for "sm_90"))))
     (assert-true "0 !dyn in lib" (fx= (count-sub src "!dyn") 0))
-    (assert-true "12 PTX modules" (fx= (len allk) 12))
+    (assert-true "14 PTX modules" (fx= (len allk) 14))
     (chk-ptx-list! allk)
-    (print "[PASS] Gate 1a: ml.cuda_fused_flash_decode pure (--caps none, 0 !dyn, 0 bra.uni, 1 .entry/mod across 12 PTX)\n")
+    (print "[PASS] Gate 1a: ml.cuda_fused_flash_decode pure (--caps none, 0 !dyn, 0 bra.uni, 1 .entry/mod across 14 PTX)\n")
     t))
 
 (def- run-gate-1b! () -> bool (!io)
@@ -98,7 +98,7 @@
         (ptxas-chk-list! ptxas tmpd "sm_90" k90)
         (ptxas-chk-list! ptxas tmpd "sm_100" k90)
         (sh/exec-cmd (list "rm" "-rf" tmpd) "")
-        (print "[PASS] Gate 1c: 6 kernels x 4 arches (24 compiles) ptxas -v 0-stack/0-spill/0-warn\n")
+        (print "[PASS] Gate 1c: 7 kernels x 4 arches (28 compiles) ptxas -v 0-stack/0-spill/0-warn\n")
         t))))
 
 ;; Live GPU helpers
@@ -239,6 +239,7 @@
          (_c0 (check-live-case! sess "f32_gqa_s1_cg0" (ffd/make-flashdecodecfg 'f32 2 8 2 64 128 1 0.125 0.0 nil 16)))
          (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t)))
          (_c1 (check-live-case! sess "bf16_gqa_s16_cap" (ffd/make-flashdecodecfg 'bf16 2 8 2 128 256 16 0.0883883476 30.0 nil 16)))
+         (_c1b (check-live-case! sess "bf16_gqa4_d128_fast" (ffd/make-flashdecodecfg 'bf16 2 8 2 128 256 16 0.0883883476 0.0 nil 16)))
          (_c2 (check-live-case! sess "f16_mqa_s8" (ffd/make-flashdecodecfg 'f16 2 8 1 64 192 8 0.125 0.0 nil 16)))
          (_p2a (print "[PASS] Gate 2a: live GPU FP64 oracle parity (bf16/f16/f32, GQA/MQA, D=64..128, S=1..16, softcap, cgraph=0 & 1, 0 leaks)\n"))
          (_2b (run-gate-2b! sess)))
