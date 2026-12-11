@@ -699,9 +699,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-touch` (fresh `alien-lean` extraction check over AlienTouch guards)
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **198**
-  - **Public Theorems:** **10,054**
-  - **Total Theorems:** **12,678**
+  - **Files:** **208**
+  - **Public Theorems:** **539**
+  - **Total Theorems:** **547**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
