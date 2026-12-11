@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -537,8 +537,9 @@ def xa_be_x64_dss_nhr_mark(h, used_m):
         return used_m
 
 # Scan IR for all read/address-taken `[rbp + off]` slots (including the no-heap-regs header save slots, see
-# xa-be-x64-dss-nhr-mark); returns `'bail` if any negative-rbp address escapes or is unaligned.
-def xa_be_x64_dss_scan(xs, used_m):
+# xa-be-x64-dss-nhr-mark); returns `'bail` if an unaligned negative-rbp access or an `lea` targeting the raw/tmp region
+# `[safe-slot-min, gc-floor)` escapes.
+def xa_be_x64_dss_scan_ex(xs, gc_floor, safe_slot_min, used_m):
     if (xs is None):
         return used_m
     else:
@@ -546,7 +547,7 @@ def xa_be_x64_dss_scan(xs, used_m):
         op = head(ins)
         __xar_case_k = op
         if al_equal(__xar_case_k, 20):
-            return xa_be_x64_dss_scan(tail(xs), xa_be_x64_dss_nhr_mark(nth(1, ins), used_m))
+            return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, xa_be_x64_dss_nhr_mark(nth(1, ins), used_m))
         elif al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 245):
             if al_num_eq(nth(2, ins), 5):
                 off = nth(3, ins)
@@ -554,86 +555,95 @@ def xa_be_x64_dss_scan(xs, used_m):
                     if (not al_num_eq((off & 7), 0)):
                         return sym("bail")
                     else:
-                        return xa_be_x64_dss_scan(tail(xs), (used_m if (off in used_m) else map_put(used_m, off, True)))
+                        return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, (used_m if (off in used_m) else map_put(used_m, off, True)))
                 else:
-                    return xa_be_x64_dss_scan(tail(xs), used_m)
+                    return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
             else:
-                return xa_be_x64_dss_scan(tail(xs), used_m)
+                return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
         elif al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 114):
             if (al_num_eq(nth(2, ins), 5) and (nth(3, ins) < 0)):
                 if (not al_num_eq((nth(3, ins) & 7), 0)):
                     return sym("bail")
                 else:
-                    return xa_be_x64_dss_scan(tail(xs), map_put(used_m, nth(3, ins), True))
+                    return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, map_put(used_m, nth(3, ins), True))
             else:
-                return xa_be_x64_dss_scan(tail(xs), used_m)
+                return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
         elif al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 171):
             if (al_num_eq(nth(2, ins), 5) and (nth(3, ins) < 0)):
                 if (not al_num_eq((nth(3, ins) & 7), 0)):
                     return sym("bail")
                 else:
-                    return xa_be_x64_dss_scan(tail(xs), xa_be_x64_dss_mark_span(nth(3, ins), 16, used_m))
+                    return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, xa_be_x64_dss_mark_span(nth(3, ins), 16, used_m))
             else:
-                return xa_be_x64_dss_scan(tail(xs), used_m)
+                return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
         elif al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 127):
             if (al_num_eq(nth(2, ins), 5) and (nth(3, ins) < 0)):
                 if (not al_num_eq((nth(3, ins) & 7), 0)):
                     return sym("bail")
                 else:
-                    return xa_be_x64_dss_scan(tail(xs), xa_be_x64_dss_mark_span(nth(3, ins), 32, used_m))
+                    return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, xa_be_x64_dss_mark_span(nth(3, ins), 32, used_m))
             else:
-                return xa_be_x64_dss_scan(tail(xs), used_m)
+                return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
         elif al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 151):
             if (al_num_eq(nth(1, ins), 5) and (nth(2, ins) < 0)):
                 if (not al_num_eq((nth(2, ins) & 7), 0)):
                     return sym("bail")
                 else:
-                    return xa_be_x64_dss_scan(tail(xs), xa_be_x64_dss_mark_span(nth(2, ins), 16, used_m))
+                    return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, xa_be_x64_dss_mark_span(nth(2, ins), 16, used_m))
             else:
-                return xa_be_x64_dss_scan(tail(xs), used_m)
+                return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
         elif al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128):
             if (al_num_eq(nth(1, ins), 5) and (nth(2, ins) < 0)):
                 if (not al_num_eq((nth(2, ins) & 7), 0)):
                     return sym("bail")
                 else:
-                    return xa_be_x64_dss_scan(tail(xs), xa_be_x64_dss_mark_span(nth(2, ins), 32, used_m))
+                    return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, xa_be_x64_dss_mark_span(nth(2, ins), 32, used_m))
             else:
-                return xa_be_x64_dss_scan(tail(xs), used_m)
+                return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
         elif al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 115):
             if (al_num_eq(nth(1, ins), 5) and (nth(2, ins) < 0)):
                 if (not al_num_eq((nth(2, ins) & 7), 0)):
                     return sym("bail")
                 else:
-                    return xa_be_x64_dss_scan(tail(xs), map_put(used_m, nth(2, ins), True))
+                    return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, map_put(used_m, nth(2, ins), True))
             else:
-                return xa_be_x64_dss_scan(tail(xs), used_m)
-        elif al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 148):
-            if (al_num_eq(nth(2, ins), 5) and ((nth(3, ins) if al_num_eq(op, 14) else nth(5, ins)) < 0)):
+                return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
+        elif al_equal(__xar_case_k, 14):
+            if (al_num_eq(nth(2, ins), 5) and (nth(3, ins) < gc_floor) and (nth(3, ins) >= safe_slot_min)):
                 return sym("bail")
             else:
-                return xa_be_x64_dss_scan(tail(xs), used_m)
+                return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
+        elif al_equal(__xar_case_k, 148):
+            if (al_num_eq(nth(2, ins), 5) or al_num_eq(nth(3, ins), 5)):
+                return sym("bail")
+            else:
+                return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
         elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247):
             if al_num_eq(nth(2, ins), 5):
                 return sym("bail")
             else:
-                return xa_be_x64_dss_scan(tail(xs), used_m)
+                return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
         elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 248) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74):
             if al_num_eq(nth(1, ins), 5):
                 return sym("bail")
             else:
-                return xa_be_x64_dss_scan(tail(xs), used_m)
+                return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
         elif al_equal(__xar_case_k, 210):
             if (al_num_eq(nth(2, ins), 5) or al_num_eq(nth(3, ins), 5)):
                 return sym("bail")
             else:
-                return xa_be_x64_dss_scan(tail(xs), used_m)
+                return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
         elif al_equal(__xar_case_k, 211):
             if (al_num_eq(nth(1, ins), 5) or al_num_eq(nth(2, ins), 5)):
                 return sym("bail")
             else:
-                return xa_be_x64_dss_scan(tail(xs), used_m)
+                return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
         else:
-            return xa_be_x64_dss_scan(tail(xs), used_m)
+            return xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
+
+# Backwards-compatible 2-argument dead-slot-store scanner (bails on any negative `lea [rbp+off]`).
+def xa_be_x64_dss_scan(xs, used_m):
+    return xa_be_x64_dss_scan_ex(xs, 0, -1000000000, used_m)
 
 # Drop stores `(3 5 off r)` / `(142 5 off imm)` to raw/tmp slots strictly below `gc-floor` that are never read.
 def xa_be_x64_dss_filter(xs, gc_floor, safe_slot_min, used_m, acc):
@@ -668,7 +678,7 @@ def xa_be_x64_dead_slot_stores(ir, fr, safe_slot_min, has_fp_get_p):
         (al_wrap((0 - xa_be_x64_fr_tot_bytes(fr))) >= gc_floor)):
         return ir
     else:
-        used_m = xa_be_x64_dss_scan(ir, {})
+        used_m = xa_be_x64_dss_scan_ex(ir, gc_floor, safe_slot_min, {})
         if (al_eq(used_m, sym("bail")) or
             (not al_truthy(xa_be_x64_dss_any_dead_p(ir, gc_floor, safe_slot_min, used_m)))):
             return ir
@@ -2852,7 +2862,9 @@ def xa_be_x64_lv_mark_bad_loop(cur, hi, bad_m):
         return xa_be_x64_lv_mark_bad_loop(al_wrap((cur + 8)), hi, map_put(bad_m, cur, True))
 
 # Prescan `xs` for strictly block-local 1-to-1 store->single-load raw stack slots (`off < gc-lo`, `off >= safe-min`).
-# Fails closed (returns nil) if `rbp` escapes via `lea`, the frame header is written, or an unknown op writes `rbp`.
+# Fails closed (returns nil) if `rbp` escapes into `[safe-min, gc-lo)` via `lea`, the frame header is written, or an
+# unknown op touches `rbp`. Same-block aligned 8-byte `movsd` (`96`/`95`) scratch uses on `tmp0..tmp3` stay block-local
+# without poisoning GPR emergency-scratch elimination on that slot.
 # local
 def xa_be_x64_lv_ls_scan(xs, gc_lo, safe_min, defd_m, read_m, bad_m):
     if (xs is None):
@@ -2876,7 +2888,7 @@ def xa_be_x64_lv_ls_scan(xs, gc_lo, safe_min, defd_m, read_m, bad_m):
             if ((off <= -1) and (off >= -15)):
                 return None
             elif ((off < gc_lo) and (off >= safe_min) and al_num_eq((off & 7), 0) and (not (off in bad_m))):
-                return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, map_put(defd_m, off, True), read_m, bad_m)
+                return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, map_put(defd_m, off, sym("gpr")), read_m, bad_m)
             else:
                 return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, xa_be_x64_lv_mark_bad_span(off, 8, bad_m))
         elif (al_num_eq(op, 2) and al_num_eq(nth(2, ins), 5)):
@@ -2884,13 +2896,36 @@ def xa_be_x64_lv_ls_scan(xs, gc_lo, safe_min, defd_m, read_m, bad_m):
             if ((off < gc_lo) and
                 (off >= safe_min) and
                 al_num_eq((off & 7), 0) and
-                (off in defd_m) and
+                al_eq(defd_m.get(off), sym("gpr")) and
                 (not (off in bad_m))):
                 return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, map_del(defd_m, off), map_put(read_m, off, True), bad_m)
             else:
                 return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, map_del(defd_m, off), read_m, xa_be_x64_lv_mark_bad_span(off, 8, bad_m))
-        elif ((al_num_eq(op, 14) and al_num_eq(nth(2, ins), 5)) or
-            (al_num_eq(op, 148) and (al_num_eq(nth(2, ins), 5) or al_num_eq(nth(3, ins), 5)))):
+        elif (al_num_eq(op, 96) and al_num_eq(nth(1, ins), 5)):
+            off = nth(2, ins)
+            if ((off <= -1) and (off >= -15)):
+                return None
+            elif ((off < gc_lo) and (off >= safe_min) and al_num_eq((off & 7), 0) and (not (off in bad_m))):
+                return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, map_put(defd_m, off, sym("xmm")), read_m, bad_m)
+            else:
+                return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, xa_be_x64_lv_mark_bad_span(off, 8, bad_m))
+        elif (al_num_eq(op, 95) and al_num_eq(nth(2, ins), 5)):
+            off = nth(3, ins)
+            if ((off < gc_lo) and
+                (off >= safe_min) and
+                al_num_eq((off & 7), 0) and
+                al_eq(defd_m.get(off), sym("xmm")) and
+                (not (off in bad_m))):
+                return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, map_del(defd_m, off), read_m, bad_m)
+            else:
+                return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, map_del(defd_m, off), read_m, xa_be_x64_lv_mark_bad_span(off, 8, bad_m))
+        elif (al_num_eq(op, 14) and al_num_eq(nth(2, ins), 5)):
+            off = nth(3, ins)
+            if ((off >= gc_lo) or (off < safe_min)):
+                return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m)
+            else:
+                return None
+        elif (al_num_eq(op, 148) and (al_num_eq(nth(2, ins), 5) or al_num_eq(nth(3, ins), 5))):
             return None
         elif (al_equal(ins, [18, 5]) or
             al_equal(ins, [19, 5]) or
@@ -2908,7 +2943,6 @@ def xa_be_x64_lv_ls_scan(xs, gc_lo, safe_min, defd_m, read_m, bad_m):
             else:
                 return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, xa_be_x64_lv_mark_bad_span(off, 8, bad_m))
         elif ((al_num_eq(op, 81) or
-                al_num_eq(op, 95) or
                 al_num_eq(op, 97) or
                 al_num_eq(op, 106) or
                 al_num_eq(op, 111) or
@@ -2920,8 +2954,7 @@ def xa_be_x64_lv_ls_scan(xs, gc_lo, safe_min, defd_m, read_m, bad_m):
                 al_num_eq(op, 171)) and
             al_num_eq(nth(2, ins), 5)):
             return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, xa_be_x64_lv_mark_bad_span(nth(3, ins), 32, bad_m))
-        elif ((al_num_eq(op, 96) or
-                al_num_eq(op, 98) or
+        elif ((al_num_eq(op, 98) or
                 al_num_eq(op, 107) or
                 al_num_eq(op, 115) or
                 al_num_eq(op, 122) or
@@ -2959,6 +2992,34 @@ def xa_be_x64_lv_ls_scan(xs, gc_lo, safe_min, defd_m, read_m, bad_m):
             return None
         else:
             return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m)
+
+# True when block-local raw slot `off` is never read in the remaining block suffix `xs` before overwrite or segment end.
+def xa_be_x64_lv_local_slot_dead_p(xs, off):
+    if (xs is None):
+        return True
+    else:
+        x = head(xs)
+        op = head(x)
+        if ((al_num_eq(op, 2) or al_num_eq(op, 95)) and
+            al_num_eq(nth(2, x), 5) and
+            al_num_eq(nth(3, x), off)):
+            return None
+        elif ((al_num_eq(op, 3) or al_num_eq(op, 96)) and
+            al_num_eq(nth(1, x), 5) and
+            al_num_eq(nth(2, x), off)):
+            return True
+        elif (al_num_eq(op, 0) or
+            al_num_eq(op, 5) or
+            al_num_eq(op, 6) or
+            al_num_eq(op, 7) or
+            al_num_eq(op, 8) or
+            al_num_eq(op, 9) or
+            al_num_eq(op, 21) or
+            al_num_eq(op, 59) or
+            al_num_eq(op, 60)):
+            return True
+        else:
+            return xa_be_x64_lv_local_slot_dead_p(tail(xs), off)
 
 # Keep only offsets in `ks` absent from `bad-m` (returning nil when none qualify).
 # local

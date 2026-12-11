@@ -2483,15 +2483,58 @@ fn xa_be_x64_st_dss_nhr_kept(hdr: Val) -> Val {
 
 /// Selftest: dead-slot-store elimination keeps the `r12`/`r13` save slots a no-heap-regs header declares (an error trap
 /// makes rt_restore_heap_regs reload them, so dropping a save leaves it loading stale stack bytes into r12/r13), drops
-/// them under a plain `push-i 0` header, and still drops the unread scratch store in every case.
+/// them under a plain `push-i 0` header, drops dead local emergency scratch saves even with variadic GC-slot `lea` or
+/// another block's `movsd` scratch reuse, and still bails on `lea` into `[safe-slot-min, gc-floor)`.
 pub fn xa_be_x64_dss_nhr_selftest() -> Val {
+    let emg_ir = vec![
+        vec![0, "f_emg"],
+        vec![18, 5],
+        vec![1, 5, 4],
+        vec![20, 2],
+        vec![12, 4, 48],
+        vec![3, 5, -48, 1],
+        vec![1, 1, 7],
+        vec![3, 5, -40, 1],
+        vec![2, 1, 5, -48],
+        vec![3, 5, -48, 1],
+        vec![1, 1, 6],
+        vec![3, 5, -32, 1],
+        vec![2, 1, 5, -48],
+        vec![14, 6, 5, -24],
+        vec![4, 7, 1],
+        vec![9, "rt_b_string_append"],
+        vec![0, 9],
+        vec![96, 5, -48, 0],
+        vec![95, 0, 5, -48],
+        vec![2, 0, 5, -40],
+        vec![1, 4, 5],
+        vec![19, 5],
+        vec![21]
+    ];
+    let emg_out = xa_be_x64_liveness_opt_r3(emg_ir, None, None, None, -1000000000, None);
+    let dss_gc_lea = xa_be_x64_dss_scan_ex(
+        vec![vec![14, 6, 5, -24], vec![3, 5, -48, 1], vec![21]],
+        -24,
+        -1000000000,
+        HashMap::new()
+    );
+    let dss_raw_lea = xa_be_x64_dss_scan_ex(
+        vec![vec![14, 6, 5, -48], vec![3, 5, -48, 1], vec![21]],
+        -24,
+        -1000000000,
+        HashMap::new()
+    );
     if ((xa_be_x64_st_dss_nhr_kept(1515870806) == vec![true, true, None]) &&
         (xa_be_x64_st_dss_nhr_kept(1515870800) == vec![true, None, None]) &&
         (xa_be_x64_st_dss_nhr_kept(1515870726) == vec![None, true, None]) &&
-        (xa_be_x64_st_dss_nhr_kept(0) == vec![None, None, None])) {
+        (xa_be_x64_st_dss_nhr_kept(0) == vec![None, None, None]) &&
+        (!(al_truthy(&(xa_be_x64_ir_has_exact_op_p(emg_out, vec![3, 5, -48, 1]))))) &&
+        (!(al_truthy(&(xa_be_x64_ir_has_exact_op_p(emg_out, vec![2, 1, 5, -48]))))) &&
+        (!(al_eq(dss_gc_lea, sym("bail")))) &&
+        al_eq(dss_raw_lea, sym("bail"))) {
         true
     } else {
-        panic!("{}", "x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination");
+        panic!("{}", "x64 selftest: dead-slot-store / emergency-scratch liveness regression failed");
     }
 }
 

@@ -2660,14 +2660,47 @@ xa_be_x64_st_dss_nhr_kept(Hdr) ->
 
 %% Selftest: dead-slot-store elimination keeps the `r12`/`r13` save slots a no-heap-regs header declares (an error trap
 %% makes rt_restore_heap_regs reload them, so dropping a save leaves it loading stale stack bytes into r12/r13), drops
-%% them under a plain `push-i 0` header, and still drops the unread scratch store in every case.
+%% them under a plain `push-i 0` header, drops dead local emergency scratch saves even with variadic GC-slot `lea` or
+%% another block's `movsd` scratch reuse, and still bails on `lea` into `[safe-slot-min, gc-floor)`.
 xa_be_x64_dss_nhr_selftest() ->
+    EmgIr = [
+        [0, "f_emg"],
+        [18, 5],
+        [1, 5, 4],
+        [20, 2],
+        [12, 4, 48],
+        [3, 5, -48, 1],
+        [1, 1, 7],
+        [3, 5, -40, 1],
+        [2, 1, 5, -48],
+        [3, 5, -48, 1],
+        [1, 1, 6],
+        [3, 5, -32, 1],
+        [2, 1, 5, -48],
+        [14, 6, 5, -24],
+        [4, 7, 1],
+        [9, "rt_b_string_append"],
+        [0, 9],
+        [96, 5, -48, 0],
+        [95, 0, 5, -48],
+        [2, 0, 5, -40],
+        [1, 4, 5],
+        [19, 5],
+        [21]
+    ],
+    EmgOut = xa_be_x64_liveness_opt_r3(EmgIr, nil, nil, nil, -1000000000, nil),
+    DssGcLea = xa_be_x64_dss_scan_ex([[14, 6, 5, -24], [3, 5, -48, 1], [21]], -24, -1000000000, #{}),
+    DssRawLea = xa_be_x64_dss_scan_ex([[14, 6, 5, -48], [3, 5, -48, 1], [21]], -24, -1000000000, #{}),
     case ((xa_be_x64_st_dss_nhr_kept(1515870806) =:= [true, true, nil]) andalso
         (xa_be_x64_st_dss_nhr_kept(1515870800) =:= [true, nil, nil]) andalso
         (xa_be_x64_st_dss_nhr_kept(1515870726) =:= [nil, true, nil]) andalso
-        (xa_be_x64_st_dss_nhr_kept(0) =:= [nil, nil, nil])) of
+        (xa_be_x64_st_dss_nhr_kept(0) =:= [nil, nil, nil]) andalso
+        (not al_truthy(xa_be_x64_ir_has_exact_op_p(EmgOut, [3, 5, -48, 1]))) andalso
+        (not al_truthy(xa_be_x64_ir_has_exact_op_p(EmgOut, [2, 1, 5, -48]))) andalso
+        (not (DssGcLea =:= bail)) andalso
+        (DssRawLea =:= bail)) of
         true -> true;
-        false -> error("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination")
+        false -> error("x64 selftest: dead-slot-store / emergency-scratch liveness regression failed")
     end.
 
 %% Golden SIB vector move encodings `(ins . hex)` (xa-enc-vsib-raw): rbp / r13 bases at disp 0 keep a disp8 0, rsp /
