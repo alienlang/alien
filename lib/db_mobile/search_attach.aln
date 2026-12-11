@@ -41,7 +41,7 @@
     mseg-add-exact-pks mseg-add-pref12-pks mseg-add-range-pks mseg-add-range-pks-restricted
     mseg-take-k-pref12 mseg-take-k-exact mseg-take-k-prefix
     mseg-full-del-map mseg-full-adj-map mseg-collect-all-tfs mseg-reopen-stats
-    doc-stride pad4-len uvarint-hdr-len read-i61-ext utf8-count-cps common-prefix-len)
+    doc-stride pad4-len uvarint-hdr-len utf8-count-cps common-prefix-len)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -177,7 +177,7 @@
       (if (not (fx= (fxand hi 4026531840) 0)) -1 (fxor lo (fxshl hi 32)))))
 
   ;; Decode canonical signed 61-bit two's-complement integer at off in ext-bytes; returns (values val ok?).
-  (def read-i61-ext ((raw ext-bytes) (off i64)) -> (values i64 bool)
+  (def- read-i61-ext ((raw ext-bytes) (off i64)) -> (values i64 bool)
     (let* ((lo (ext-bytes-u32-at raw off))
            (hi (ext-bytes-u32-at raw (fx+ off 4)))
            (top4 (fxand hi 4026531840)))
