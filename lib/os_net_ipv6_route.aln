@@ -99,18 +99,39 @@
             (same-pfx 1)
             (t 0))))))
 
-  ;; Tail-recursive fold over projected native interfaces calling os-net-v6-ifc-step per has_v6=1 row.
+  ;; True iff row has the point-to-point dynamic WWAN IPv6 shape (v6-prefix-len 0, empty link-local & gateway).
+  (def- v6-row-p2p-wwan-p ((row V6IfcRow)) -> bool
+    (and (fx= (v6ifcrow-v6-prefix-len row) 0)
+         (equal (v6ifcrow-link-local-ipv6 row) "")
+         (equal (v6ifcrow-gateway-ipv6 row) "")))
+
+  ;; Tail-recursive fold over projected native interfaces calling os-net-v6-ifc-step per active has_v6=1 row.
+  ;; Skips unassigned p2p WWAN rows without denying siblings, and denies PUBLIC when zero v6 rows were scanned.
   (def- scan-ifcs-loop ((ip6 str) (rows (list V6IfcRow)) (acc-z i64) (steps i64)) -> (pair i64 i64)
     (if (null rows)
-      (cons (v6a/os-net-v6-ifc-finalize acc-z) steps)
+      (if (and (fx= steps 0) (fx= acc-z (v6a/V6-ZONE-PUBLIC)))
+        (cons 0 0)
+        (cons (v6a/os-net-v6-ifc-finalize acc-z) steps))
       (let ((r (car rows)))
-        (if (not (v6ifcrow-has-v6 r))
-          (scan-ifcs-loop ip6 (cdr rows) acc-z steps)
-          (let* ((up (if (v6ifcrow-ifc-up r) 1 0))
-                 (pm (v6-row-prefix-match ip6 r))
-                 (gw (if (v6-gw-usable-p (v6ifcrow-gateway-ipv6 r)) 1 0))
-                 (nz (v6a/os-net-v6-ifc-step up pm gw acc-z)))
-            (scan-ifcs-loop ip6 (cdr rows) nz (fx+ steps 1)))))))
+        (cond
+          ((not (v6ifcrow-has-v6 r))
+           (scan-ifcs-loop ip6 (cdr rows) acc-z steps))
+          ((v6-row-p2p-wwan-p r)
+           (let ((own6 (v6ifcrow-ipv6 r)))
+             (if (equal own6 "")
+               (scan-ifcs-loop ip6 (cdr rows) acc-z steps)
+               (let* ((up (if (v6ifcrow-ifc-up r) 1 0))
+                      (valid16 (fx= (len own6) 16))
+                      (pm (if (or (not valid16) (equal ip6 own6)) 2 0))
+                      (gw (if valid16 1 0))
+                      (nz (v6a/os-net-v6-ifc-step up pm gw acc-z)))
+                 (scan-ifcs-loop ip6 (cdr rows) nz (fx+ steps 1))))))
+          (t
+           (let* ((up (if (v6ifcrow-ifc-up r) 1 0))
+                  (pm (v6-row-prefix-match ip6 r))
+                  (gw (if (v6-gw-usable-p (v6ifcrow-gateway-ipv6 r)) 1 0))
+                  (nz (v6a/os-net-v6-ifc-step up pm gw acc-z)))
+             (scan-ifcs-loop ip6 (cdr rows) nz (fx+ steps 1))))))))
 
   ;; Fold projected native interfaces via os-net-v6-ifc-step, returning (eff-zone . step-calls).
   (def v6-route-scan-ifcs-counted ((ip6 str) (raw-zone i64) (rows (list V6IfcRow))) -> (pair i64 i64)
