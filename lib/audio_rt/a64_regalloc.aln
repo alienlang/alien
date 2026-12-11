@@ -9,7 +9,7 @@
   (export
     LocSlot make-locslot locslot-is-reg locslot-idx locslot-ty
     LocPool lp-new lp-new-vlim lp-with-vlim lp-vlim lp-alloc lp-alloc-cap lp-free lp-free-list lp-reset-to
-    lp-max-spills lp-used-vregs lp-free-vregs lp-free-gregs
+    lp-max-spills lp-used-vregs lp-free-vregs lp-free-gregs lp-v3-free-p
     compute-last-use compute-last-use-ext
     stmts-peak-regs collect-v4-consts collect-s32-consts collect-sfor-aptrs)
 
@@ -157,6 +157,10 @@
   ;; Release every `LocSlot` in `sls`.
   (def lp-free-list ((lp LocPool) (sls (list LocSlot))) -> LocPool
     (if (null sls) lp (lp-free-list (lp-free lp (car sls)) (cdr sls))))
+
+  ;; True when NEON pool bit 24 (`v3`) is currently unallocated in `lp`.
+  (def lp-v3-free-p ((lp LocPool)) -> bool
+    (fx= (fxand (LocPool-used-v lp) 16777216) 0))
 
   ;; ---- Structured Liveness (Last-Use Analysis) ----
 
