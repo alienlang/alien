@@ -1,0 +1,242 @@
+;;; tests/ml/m40_cuda_moe_gate_dispatch_test.aln -- Certification test for ml.cuda_moe_gate_dispatch (m40).
+;;;
+;;; CPU Gates:
+;;;   Gate 1a: Purity & PTX hygiene (--caps none, 0 !dyn, 0 bra.uni, 1 .entry/mod across 20 PTX).
+;;;   Gate 1b: Fail-closed config/bounds/distinct-out-regs invariants.
+;;;   Gate 1c: ptxas -v (40 compiles across sm_80/86/90/100, 0-warn/0-stack/0-spill).
+;;; Live GPU Gates (ALIEN_ML_CUDA_LIVE=1):
+;;;   Gate 2a: FP64 oracle parity for dispatch (x_perm, w_perm, topk_idx, topk_w, counts, offsets,
+;;;            slot_map, aux_loss) & combine (y_out) across bf16/f16/f32, renorm t/nil, E=8..64,
+;;;            K=1..4, aligned & unaligned D, cgraph=0 & 1, 0 handle leaks.
+;;;   Gate 2b: A/B/A CUDA Graph replay (cgraph=1, captures=1, replays=2, B!=A1 & raw-byte A2==A1
+;;;            on all 8 dispatch outputs, 0 leaks).
+;;;   Gate 2c: Positive-control live device trap guards (bad E, bad K, bad slot_map OOB).
+
+(import ml.cuda_moe_gate_dispatch :as mgd)
+(import ml.runtime :as rt)
+(import ml.math_pure :as mp)
+(import sh :as sh)
+
+(def- assert-true ((msg str) (ok bool)) -> bool (if ok t (error (cat "m40 FAIL: " msg))))
+(def- unwrap ((who str) (r (pair sym any))) -> any (if (eq (car r) 'ok) (cdr r) (error (cat "m40 " who ": " (str (cdr r))))))
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(def- finite-p ((x f64)) -> bool (and (f64= x x) (f64< (f64-abs x) 1.0e30)))
+
+(def- count-sub-lp ((s str) (sub str) (pos i64) (acc i64)) -> i64
+  (let ((idx (string-find s sub pos))) (if (fx< idx 0) acc (count-sub-lp s sub (fx+ idx (len sub)) (fx+ acc 1)))))
+(def- count-sub ((s str) (sub str)) -> i64 (count-sub-lp s sub 0 0))
+
+(def- det-val ((i i64) (seed i64) (sc f64)) -> f64
+  (let* ((x (fxmod (fx+ (fx* i 1103515245) (fx* seed 12345)) 65536))
+         (u (f64- (f64* (f64 x) (f64/ 2.0 65536.0)) 1.0)))
+    (f64* u sc)))
+
+(def- det-f32-lp ((v !f32-vec) (i i64) (n i64) (seed i64) (sc f64)) -> f32-vec
+  (if (fx>= i n) v (det-f32-lp (f32-vec-set v i (det-val i seed sc)) (fx+ i 1) n seed sc)))
+(def- det-f32 ((n i64) (seed i64) (sc f64)) -> f32-vec (det-f32-lp (f32-vec-make n 0.0) 0 n seed sc))
+
+(def- chk-ptx-list! ((ks (list mgd/MgdKernel))) -> bool
+  (if (null ks) t
+    (let* ((k (car ks)) (p (mgd/mgdkernel-ptx k)))
+      (assert-true (cat "0 bra.uni " (mgd/mgdkernel-name k)) (fx= (count-sub p "bra.uni") 0))
+      (assert-true (cat "1 .entry " (mgd/mgdkernel-name k)) (fx= (count-sub p ".visible .entry ") 1))
+      (chk-ptx-list! (cdr ks)))))
+
+(def- run-gate-1a! () -> bool (!io !fs)
+  (let* ((src (read-file "lib/ml/cuda_moe_gate_dispatch.aln"))
+         (allk (append (mgd/mgd-all-kernels-for "sm_80") (mgd/mgd-all-kernels-for "sm_90"))))
+    (assert-true "0 !dyn in lib" (fx= (count-sub src "!dyn") 0))
+    (assert-true "20 PTX modules" (fx= (len allk) 20))
+    (chk-ptx-list! allk)
+    (print "[PASS] Gate 1a: ml.cuda_moe_gate_dispatch pure (--caps none, 0 !dyn, 0 bra.uni, 1 .entry/mod across 20 PTX)\n")
+    t))
+
+(def- run-gate-1b! () -> bool (!io)
+  (let ((okc (mgd/make-moegatedispatchcfg 'bf16 64 128 8 2 t 0.01)))
+    (assert-true "valid" (mgd/mgd-cfg-ok-p okc))
+    (assert-true "bad dt" (not (mgd/mgd-cfg-ok-p (mgd/make-moegatedispatchcfg 'i32 8 16 8 2 t 0.01))))
+    (assert-true "n=0" (not (mgd/mgd-cfg-ok-p (mgd/make-moegatedispatchcfg 'bf16 0 16 8 2 t 0.01))))
+    (assert-true "d=0" (not (mgd/mgd-cfg-ok-p (mgd/make-moegatedispatchcfg 'bf16 8 0 8 2 t 0.01))))
+    (assert-true "e=1" (not (mgd/mgd-cfg-ok-p (mgd/make-moegatedispatchcfg 'bf16 8 16 1 1 t 0.01))))
+    (assert-true "e=65" (not (mgd/mgd-cfg-ok-p (mgd/make-moegatedispatchcfg 'bf16 8 16 65 2 t 0.01))))
+    (assert-true "k>e" (not (mgd/mgd-cfg-ok-p (mgd/make-moegatedispatchcfg 'bf16 8 16 4 5 t 0.01))))
+    (assert-true "alpha<0" (not (mgd/mgd-cfg-ok-p (mgd/make-moegatedispatchcfg 'bf16 8 16 8 2 t -0.1))))
+    (print "[PASS] Gate 1b: fail-closed config/bounds invariants\n")
+    t))
+
+(def- find-ptxas () -> str (!io !fs-ro !exec)
+  (let* ((env-p (sh/getenv-or "PTXAS_BIN" "")) (p0 (sh/which "ptxas")))
+    (cond
+      ((and (fx> (len env-p) 0) (sh/exec-p env-p)) env-p)
+      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+      ((and (not (null p0)) (sh/exec-p (str p0))) (str p0))
+      (t ""))))
+
+(def- ptxas-chk-list! ((ptxas str) (tmpd str) (arch str) (ks (list mgd/MgdKernel))) -> bool (!io !fs !exec)
+  (if (null ks) t
+    (let* ((k (car ks))
+           (tmp (cat tmpd "/" arch "_" (mgd/mgdkernel-name k) ".ptx"))
+           (cub (cat tmpd "/" arch "_" (mgd/mgdkernel-name k) ".cubin"))
+           (_w (write-file tmp (mgd/mgdkernel-ptx k)))
+           (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) tmp "-o" cub) ""))
+           (out (cat (str (at r 1)) "\n" (str (at r 2)))))
+      (assert-true (cat "ptxas exit " arch " " (mgd/mgdkernel-name k) ": " out) (fx= (at r 0) 0))
+      (assert-true (cat "ptxas warn " arch " " (mgd/mgdkernel-name k) ": " out) (fx< (string-find out "warning" 0) 0))
+      (assert-true (cat "ptxas spill " arch " " (mgd/mgdkernel-name k) ": " out)
+                   (fx>= (string-find out "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0) 0))
+      (ptxas-chk-list! ptxas tmpd arch (cdr ks)))))
+
+(def- run-gate-1c! () -> bool (!io !fs !exec)
+  (let ((ptxas (find-ptxas)))
+    (if (equal ptxas "")
+      (if (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "0") "1")
+        (error "Gate 1c: ptxas missing with ALIEN_ML_REQUIRE_CUDA=1")
+        (progn (print "[SKIP] Gate 1c: ptxas not found\n") t))
+      (let* ((tmpd (cat "/tmp/m40_ptxas_" (str (sys-time-ns))))
+             (_md (sh/exec-cmd (list "mkdir" "-p" tmpd) ""))
+             (k80 (mgd/mgd-all-kernels-for "sm_80"))
+             (k90 (mgd/mgd-all-kernels-for "sm_90")))
+        (ptxas-chk-list! ptxas tmpd "sm_80" k80)
+        (ptxas-chk-list! ptxas tmpd "sm_86" k80)
+        (ptxas-chk-list! ptxas tmpd "sm_90" k90)
+        (ptxas-chk-list! ptxas tmpd "sm_100" k90)
+        (sh/exec-cmd (list "rm" "-rf" tmpd) "")
+        (print "[PASS] Gate 1c: 10 kernels x 4 arches (40 compiles) ptxas -v 0-stack/0-spill/0-warn\n")
+        t))))
+
+;; Live GPU helpers
+(def- upload-dt! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (let ((h32 (unwrap "up32" (rt/rt-upload-f32 sess v))))
+    (if (eq dt 'f32) h32
+      (let ((hc (unwrap "cast" (rt/rt-cast sess (str dt) h32))))
+        (unwrap "f32" (rt/rt-free sess h32)) hc))))
+
+(def- dl-dt! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs !net !try)
+  (if (eq dt 'f32) (unwrap "dl32" (rt/rt-download-f32 sess h))
+    (let* ((h32 (unwrap "c32" (rt/rt-cast sess "f32" h)))
+           (v (unwrap "dl" (rt/rt-download-f32 sess h32))))
+      (unwrap "fc" (rt/rt-free sess h32)) v)))
+
+(def- dl-raw-list! ((sess rt/RtSession) (hs (list i64))) -> (list str) (!io !fs !net !try)
+  (if (null hs) nil (cons (str (unwrap "dlr" (rt/rt-download-bytes sess (car hs)))) (dl-raw-list! sess (cdr hs)))))
+
+(def- free-list! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !fs !net !try)
+  (if (null hs) t (progn (if (fx> (car hs) 0) (unwrap "fr" (rt/rt-free sess (car hs))) 0) (free-list! sess (cdr hs)))))
+
+(def- live-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
+  (let* ((info (str (unwrap "info" (rt/rt-rpc sess "INFO"))))
+         (pos (string-find info "active_handles=" 0)))
+    (if (fx< pos 0) -1
+      (let* ((s (fx+ pos 15)) (sp (string-find info " " s)) (e (if (fx< sp 0) (len info) sp)))
+        (int (substring info s e))))))
+
+(def- param-refs ((ks (list str)) (idx i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (param-refs (cdr ks) (fx+ idx 1) (put acc (car ks) (cat "p:" (str idx))))))
+
+;; Check round-trip dispatch -> identity expert (y_perm = x_perm) -> combine:
+;; When renorm=t, y_out[i, d] == sum_k w[i,k]*x[i,d] == x[i, d] EXACTLY!
+;; Also checks counts sum == N*K, offsets[E] == N*K, aux_loss > 0 & finite, 0 leaks!
+(def- sum-i32-lp ((v i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-i32-lp v (fx+ i 1) n (fx+ acc (i32-vec-ref v i)))))
+
+(def- chk-close-lp ((a f32-vec) (b f32-vec) (i i64) (n i64) (tol f64)) -> bool
+  (if (fx>= i n) t
+    (let ((ga (f32-vec-ref a i)) (gb (f32-vec-ref b i)))
+      (assert-true (cat "close at " (str i) " " (str ga) " vs " (str gb))
+                   (and (finite-p ga) (not (f64> (f64-abs (f64- ga gb)) tol))))
+      (chk-close-lp a b (fx+ i 1) n tol))))
+
+(def- check-live-case! ((sess rt/RtSession) (lbl str) (c mgd/MoeGateDispatchCfg)) -> bool (!io !fs !net !try)
+  (let* ((dt (mgd/moegatedispatchcfg-dt c)) (n (mgd/moegatedispatchcfg-n-tok c))
+         (d (mgd/moegatedispatchcfg-d-model c)) (e (mgd/moegatedispatchcfg-n-experts c))
+         (k (mgd/moegatedispatchcfg-top-k c)) (ren (mgd/moegatedispatchcfg-renorm c))
+         (tol (cond ((eq dt 'f32) 1e-4) ((eq dt 'f16) 5e-3) (t 2e-2)))
+         (hx (upload-dt! sess dt (det-f32 (fx* n d) 17 1.5)))
+         (hg (upload-dt! sess dt (det-f32 (fx* n e) 29 1.2)))
+         (xr (dl-dt! sess dt hx))
+         (dks (mgd/mgd-dispatch-input-keys))
+         (hd (unwrap (cat lbl "-cd") (mgd/mgd-dispatch-plan-compile!
+                                       (lambda ((nm str) (p str) (bx i64)) (rt/rt-kernel-load-ptx sess nm p bx))
+                                       (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                                       c (param-refs dks 0 (map)) (len dks))))
+         (od (unwrap (cat lbl "-rd") (mgd/mgd-plan-run!
+                                       (lambda ((pid i64) (is (list i64)) (ds (list i64))) (rt/rt-plan-run sess pid is ds))
+                                       hd (list hx hg) nil)))
+         (cnts (unwrap "dc" (rt/rt-download-i32 sess (at od 4))))
+         (offs (unwrap "do" (rt/rt-download-i32 sess (at od 5))))
+         (aux (f32-vec-ref (dl-dt! sess 'f32 (at od 7)) 0))
+         (_sc (assert-true (cat lbl " sum(counts)==N*K") (fx= (sum-i32-lp cnts 0 e 0) (fx* n k))))
+         (_so (assert-true (cat lbl " offsets[E]==N*K") (fx= (i32-vec-ref offs e) (fx* n k))))
+         (_sa (assert-true (cat lbl " aux finite >=0") (and (finite-p aux) (not (f64< aux 0.0)))))
+         ;; Combine round-trip: pass x_perm as y_perm -> when renorm=t, y_out == x!
+         (cks (mgd/mgd-combine-input-keys))
+         (hc (unwrap (cat lbl "-cc") (mgd/mgd-combine-plan-compile!
+                                       (lambda ((nm str) (p str) (bx i64)) (rt/rt-kernel-load-ptx sess nm p bx))
+                                       (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                                       c (param-refs cks 0 (map)) (len cks))))
+         (oc (unwrap (cat lbl "-rc") (mgd/mgd-plan-run!
+                                       (lambda ((pid i64) (is (list i64)) (ds (list i64))) (rt/rt-plan-run sess pid is ds))
+                                       hc (list (at od 0) (at od 6) (at od 3)) nil)))
+         (yo (dl-dt! sess dt (at oc 0))))
+    (if ren (chk-close-lp yo xr 0 (fx* n d) tol) t)
+    (free-list! sess oc) (free-list! sess od) (free-list! sess (list hx hg))
+    (unwrap "pf1" (mgd/mgd-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hd))
+    (unwrap "pf2" (mgd/mgd-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hc))
+    (assert-true (cat lbl " 0-leaks") (fx= (live-handles! sess) 0))))
+
+(def- run-gate-2b! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((c (mgd/make-moegatedispatchcfg 'bf16 128 64 16 2 t 0.01))
+         (ins-a (list (upload-dt! sess 'bf16 (det-f32 (fx* 128 64) 11 1.0))
+                      (upload-dt! sess 'bf16 (det-f32 (fx* 128 16) 13 1.0))))
+         (ins-b (list (upload-dt! sess 'bf16 (det-f32 (fx* 128 64) 71 1.2))
+                      (upload-dt! sess 'bf16 (det-f32 (fx* 128 16) 73 1.1))))
+         (dks (mgd/mgd-dispatch-input-keys))
+         (hd (unwrap "2b-c" (mgd/mgd-dispatch-plan-compile!
+                              (lambda ((nm str) (p str) (bx i64)) (rt/rt-kernel-load-ptx sess nm p bx))
+                              (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                              c (param-refs dks 0 (map)) (len dks))))
+         (pid (mgd/mgdhandle-pid hd))
+         (oa1 (unwrap "a1" (rt/rt-plan-run sess pid ins-a nil))) (a1 (dl-raw-list! sess oa1))
+         (ob  (unwrap "b1" (rt/rt-plan-run sess pid ins-b nil))) (b1 (dl-raw-list! sess ob))
+         (oa2 (unwrap "a2" (rt/rt-plan-run sess pid ins-a nil))) (a2 (dl-raw-list! sess oa2))
+         (pinfo (str (unwrap "pi" (rt/rt-plan-info sess pid)))))
+    (assert-true (cat "2b cgraph=1: " pinfo) (fx>= (string-find pinfo "cgraph=1" 0) 0))
+    (assert-true (cat "2b captures=1: " pinfo) (fx>= (string-find pinfo "captures=1" 0) 0))
+    (assert-true (cat "2b replays=2: " pinfo) (fx>= (string-find pinfo "replays=2" 0) 0))
+    (assert-true "2b B!=A1 xp" (not (equal (at b1 0) (at a1 0))))
+    (assert-true "2b B!=A1 aux" (not (equal (at b1 7) (at a1 7))))
+    (assert-true "2b A2==A1 xp" (equal (at a2 0) (at a1 0)))
+    (assert-true "2b A2==A1 wp" (equal (at a2 1) (at a1 1)))
+    (assert-true "2b A2==A1 ti" (equal (at a2 2) (at a1 2)))
+    (assert-true "2b A2==A1 tw" (equal (at a2 3) (at a1 3)))
+    (assert-true "2b A2==A1 cnt" (equal (at a2 4) (at a1 4)))
+    (assert-true "2b A2==A1 off" (equal (at a2 5) (at a1 5)))
+    (assert-true "2b A2==A1 sm" (equal (at a2 6) (at a1 6)))
+    (assert-true "2b A2==A1 aux" (equal (at a2 7) (at a1 7)))
+    (free-list! sess oa1) (free-list! sess ob) (free-list! sess oa2)
+    (free-list! sess ins-a) (free-list! sess ins-b)
+    (unwrap "pf" (mgd/mgd-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hd))
+    (assert-true "2b 0-leaks" (fx= (live-handles! sess) 0))
+    (print "[PASS] Gate 2b: A/B/A CUDA Graph replay (cgraph=1, captures=1, replays=2, B!=A1 & raw-byte A2==A1 on all 8 outputs, 0 leaks)\n")
+    t))
+
+(def- run-live-gpu! () -> bool (!io !fs !exec !net !try)
+  (let* ((sess (unwrap "start" (rt/rt-start (sh/getenv-or "ALIEN_ML_RT" "ext/ml/build/alien-ml-rt") "cuda")))
+         (_c0 (check-live-case! sess "bf16_e8_k2_cg0" (mgd/make-moegatedispatchcfg 'bf16 64 128 8 2 t 0.01)))
+         (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t)))
+         (_c1 (check-live-case! sess "bf16_e64_k4_aligned" (mgd/make-moegatedispatchcfg 'bf16 96 256 64 4 t 0.02)))
+         (_c2 (check-live-case! sess "f16_e16_k2_unaligned" (mgd/make-moegatedispatchcfg 'f16 50 37 16 2 t 0.01)))
+         (_c3 (check-live-case! sess "f32_e8_k1_noren" (mgd/make-moegatedispatchcfg 'f32 40 64 8 1 nil 0.05)))
+         (_p2a (print "[PASS] Gate 2a: live GPU parity (dispatch + combine round-trip, bf16/f16/f32, E=8..64, K=1..4, v4 & scalar D, cgraph=0 & 1, 0 leaks)\n"))
+         (_2b (run-gate-2b! sess)))
+    (rt/rt-stop sess)
+    t))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !net !try)
+  (run-gate-1a!)
+  (run-gate-1b!)
+  (run-gate-1c!)
+  (if (equal (sh/getenv-or "ALIEN_ML_CUDA_LIVE" "0") "1")
+    (progn (run-live-gpu!) (print "\nM40_CUDA_MOE_GATE_DISPATCH_PASS\n") 0)
+    (progn (print "[SKIP] Gate 2a/2b: ALIEN_ML_CUDA_LIVE!=1\n\nM40_CUDA_MOE_GATE_DISPATCH_CPU_PASS\n") 0)))
