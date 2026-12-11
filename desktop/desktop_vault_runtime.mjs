@@ -179,6 +179,12 @@ export function createInProcVaultExec(wasmModule) {
             BigInt(safeIntArg(msg.catId, 3)), al.p, BigInt(al.len), au.p, BigInt(au.len),
             ar.p, BigInt(ar.len), as0.p, BigInt(as0.len), asd.p, BigInt(asd.len), now, op, BigInt(oc))));
       }
+      if (msg.op === 'EDIT_ENTRY') {
+        return withA([msg.label || '', msg.username || '', msg.url || '', msg.secret || '', msg.seedHex], ([al, au, ar, as0, asd]) =>
+          callJson((op, oc) => e.vlt_wasm_edit_entry(
+            BigInt(safeIntArg(msg.entryId)), al.p, BigInt(al.len), au.p, BigInt(au.len),
+            ar.p, BigInt(ar.len), as0.p, BigInt(as0.len), asd.p, BigInt(asd.len), now, op, BigInt(oc))));
+      }
       if (msg.op === 'DELETE_ENTRY') {
         return withA([msg.seedHex], ([asd]) =>
           callJson((op, oc) => e.vlt_wasm_delete_entry(
@@ -213,8 +219,9 @@ export function runInProcV2Lab(wasmModule, demoKind, seedHex, extra = {}) {
   const fnName = demoKind === 'rk1' ? 'vlt_v2_wasm_rk1_backup_demo'
     : (demoKind === 'hw_uv1' ? 'vlt_v2_wasm_hw_uv1_demo'
       : (demoKind === 'sync_relay' ? 'vlt_v2_wasm_sync_relay_demo'
-        : (demoKind === 'pq_hybrid' ? 'vlt_pq_wasm_hybrid_demo' : '')));
-  const isCustom = demoKind === 'import_user' || demoKind === 'backup_export';
+        : (demoKind === 'webauthn_ssh' ? 'vlt_v2_wasm_webauthn_ssh_demo'
+          : (demoKind === 'pq_hybrid' ? 'vlt_pq_wasm_hybrid_demo' : ''))));
+  const isCustom = demoKind === 'import_user' || demoKind === 'backup_export' || demoKind === 'backup_restore_file';
   if (!fnName && !isCustom) {
     return { ok: false, error: `ERR_NOSYS: unknown v2 demo ${String(demoKind)}` };
   }
@@ -227,14 +234,18 @@ export function runInProcV2Lab(wasmModule, demoKind, seedHex, extra = {}) {
     const str = String(s || '');
     if (str.length > MAX_IN_BYTES) throw new Error('ERR_SIZE: input exceeds 1 MiB cap');
     const b = TE.encode(str);
-    if (b.length > MAX_IN_BYTES) { b.fill(0); throw new Error('ERR_SIZE: input exceeds 1 MiB cap'); }
-    const al = b.length || 1;
-    const p = Number(ex.alien_wasm_alloc(al));
-    if (p <= 0) { b.fill(0); throw new Error('ERR_NOMEM: vaultd_v2 alloc failed'); }
-    if (b.length > 0) new Uint8Array(ex.memory.buffer, p, b.length).set(b);
-    const h = { p, len: b.length, al, b };
-    hs.push(h);
-    return h;
+    try {
+      if (b.length > MAX_IN_BYTES) throw new Error('ERR_SIZE: input exceeds 1 MiB cap');
+      const al = b.length || 1;
+      const p = Number(ex.alien_wasm_alloc(al));
+      if (p <= 0) throw new Error('ERR_NOMEM: vaultd_v2 alloc failed');
+      if (b.length > 0) new Uint8Array(ex.memory.buffer, p, b.length).set(b);
+      const h = { p, len: b.length, al };
+      hs.push(h);
+      return h;
+    } finally {
+      b.fill(0);
+    }
   };
   try {
     const inst = new WebAssembly.Instance(wasmModule, {});
@@ -249,7 +260,8 @@ export function runInProcV2Lab(wasmModule, demoKind, seedHex, extra = {}) {
     if (demoKind === 'import_user' && typeof ex.vlt_v2_wasm_import_user === 'function') {
       const af = allocS(extra.importFormat || 'csv');
       const at = allocS(extra.importText || '');
-      n2 = Number(ex.vlt_v2_wasm_import_user(af.p, BigInt(af.len), at.p, BigInt(at.len), op2, BigInt(outCap)));
+      const inc = BigInt(extra.includeSecrets ? 1 : 0);
+      n2 = Number(ex.vlt_v2_wasm_import_user(af.p, BigInt(af.len), at.p, BigInt(at.len), inc, op2, BigInt(outCap)));
     } else if (demoKind === 'backup_export' && typeof ex.vlt_v2_wasm_backup_export_restore === 'function') {
       if (!extra.backupPass || String(extra.backupPass).length < 1) {
         return { ok: false, error: 'ERR_ARG: user backup passphrase required (no default passphrase)' };
@@ -258,6 +270,13 @@ export function runInProcV2Lab(wasmModule, demoKind, seedHex, extra = {}) {
       const as = allocS(seedHex);
       const ac = allocS(extra.importText || '');
       n2 = Number(ex.vlt_v2_wasm_backup_export_restore(ap.p, BigInt(ap.len), as.p, BigInt(as.len), ac.p, BigInt(ac.len), op2, BigInt(outCap)));
+    } else if (demoKind === 'backup_restore_file' && typeof ex.vlt_v2_wasm_backup_restore_file === 'function') {
+      if (!extra.backupKey || String(extra.backupKey).length < 1) {
+        return { ok: false, error: 'ERR_ARG: passphrase or AOSVLT-RK1 key required to restore .aosvltbk1' };
+      }
+      const ah = allocS(extra.backupHex || '');
+      const ak = allocS(extra.backupKey);
+      n2 = Number(ex.vlt_v2_wasm_backup_restore_file(ah.p, BigInt(ah.len), ak.p, BigInt(ak.len), op2, BigInt(outCap)));
     } else if (fnName && typeof ex[fnName] === 'function') {
       const as = allocS(seedHex);
       n2 = Number(ex[fnName](as.p, BigInt(as.len), op2, BigInt(outCap)));
@@ -274,7 +293,6 @@ export function runInProcV2Lab(wasmModule, demoKind, seedHex, extra = {}) {
   } finally {
     if (outSlice) outSlice.fill(0);
     for (const h of hs) {
-      try { h.b.fill(0); } catch (_) {}
       if (ex && ex.memory) {
         try { if (h.p > 0) new Uint8Array(ex.memory.buffer, h.p, h.al).fill(0); } catch (_) {}
         try { if (h.p > 0 && typeof ex.alien_wasm_free === 'function') ex.alien_wasm_free(h.p); } catch (_) {}

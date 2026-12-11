@@ -16,15 +16,23 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
   let searchQuery = '';
   let showAddForm = false;
   let showRotateForm = false;
+  let editId = 0;
+  let editDraft = { label: '', username: '', url: '', secret: '' };
   let addDraft = { label: '', username: '', url: 'ht' + 'tps://', secret: '', catId: 3 };
   const demoScheme = 'ht' + 'tps://';
   let importFmt = 'csv';
   let importText = `label,username,url,password,totp_uri\nGitLab,alice,${demoScheme}gitlab.example/login,SynthPw#2026!,otpauth://totp/GL?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256`;
+  const defaultImportText = importText;
   let backupPassVal = '';
+  let uploadedBackupHex = '';
+  let uploadedFileName = '';
 
   const resetFormSecrets = () => {
     addDraft = { label: '', username: '', url: 'ht' + 'tps://', secret: '', catId: 3 };
-    backupPassVal = '';
+    editId = 0; editDraft = { label: '', username: '', url: '', secret: '' };
+    backupPassVal = ''; uploadedBackupHex = ''; uploadedFileName = '';
+    importText = defaultImportText;
+    searchQuery = '';
     showAddForm = false;
     showRotateForm = false;
   };
@@ -106,7 +114,11 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
     for (const [id, lbl] of [['ALL', 'All'], ['OS', 'OS'], ['APP', 'Apps'], ['SITE', 'Web'], ['LEASES', 'Leases'], ['V2LAB', 'v2+PQ Lab']]) {
       const b = el('button', vault.activeTab === id ? 'ak-tab ak-tab-active' : 'ak-tab', lbl);
       b.type = 'button'; b.dataset.akTab = id;
-      trustedClick(b, () => { vault.clearReveals(); vault.activeTab = id; render(); });
+      trustedClick(b, () => {
+        vault.clearReveals();
+        addDraft.secret = ''; backupPassVal = '';
+        vault.activeTab = id; render();
+      });
       tabs.appendChild(b);
     }
     container.appendChild(tabs);
@@ -150,7 +162,8 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       hdrCard.appendChild(el('div', 'ak-muted',
         `v2: ${vault.v2VerifiedCid ? vault.v2VerifiedCid.slice(0, 10) + '..' : 'lazy'} | PQ: ${vault.pqVerifiedCid ? vault.pqVerifiedCid.slice(0, 10) + '..' : 'lazy'} | ${vault.storageBackend} | ${vault.webAuthnStatus}`));
       const bRow = el('div', 'ak-btn-row');
-      for (const [dk, dlbl] of [['rk1', 'RK1 + Backup'], ['hw_uv1', 'HW UV=1'], ['sync_relay', 'Sync Relay'], ['pq_hybrid', 'PQ ML-KEM/DSA']]) {
+      for (const [dk, dlbl] of [['rk1', 'RK1 + Backup'], ['hw_uv1', 'HW UV=1'], ['sync_relay', 'Sync Relay'],
+        ['webauthn_ssh', 'WebAuthn + SSH'], ['pq_hybrid', 'PQ ML-KEM/DSA']]) {
         const b = el('button', 'ak-btn ak-btn-violet', dlbl); b.type = 'button'; b.dataset.akV2 = dk;
         trustedClick(b, () => vault.runV2Lab(dk));
         bRow.appendChild(b);
@@ -158,7 +171,7 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       const bAll = el('button', 'ak-btn ak-btn-teal', 'Run All v2+PQ');
       bAll.type = 'button'; bAll.id = 'ak-btn-v2-all';
       trustedClick(bAll, async () => {
-        for (const dk of ['rk1', 'hw_uv1', 'sync_relay', 'pq_hybrid']) {
+        for (const dk of ['rk1', 'hw_uv1', 'sync_relay', 'webauthn_ssh', 'pq_hybrid']) {
           if (vault.locked) break;
           const res = await vault.runV2Lab(dk);
           if (!res || !res.ok || vault.locked) break;
@@ -168,35 +181,70 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       bRow.appendChild(bAll); hdrCard.appendChild(bRow); sec.appendChild(hdrCard);
 
       const impCard = el('div', 'ak-card');
-      impCard.appendChild(el('div', 'ak-card-title', 'Confined Import & Downloadable .aosvltbk1 Backup'));
+      impCard.appendChild(el('div', 'ak-card-title', 'File Import (.csv/.json/.xml/.aosvltbk1) & RK1 Backup'));
       const fmtSel = document.createElement('select'); fmtSel.id = 'ak-v2-fmt'; fmtSel.className = 'ak-input';
-      for (const [v, l] of [['csv', 'CSV (label,username,url,password,totp_uri)'], ['bitwarden', 'Bitwarden JSON'],
-        ['1pux', '1Password 1PUX JSON'], ['keepass', 'KeePassXC XML'], ['otpauth', 'otpauth://totp/ URI']]) {
+      for (const [v, l] of [['csv', 'CSV (1Password / Chrome / generic)'], ['bitwarden', 'Bitwarden JSON'],
+        ['1pux', '1Password 1PUX JSON'], ['keepass', 'KeePassXC XML'], ['otpauth', 'otpauth://totp/ URI'],
+        ['aosvltbk1', 'Encrypted .aosvltbk1 Backup File']]) {
         const o = document.createElement('option'); o.value = v; o.textContent = l; fmtSel.appendChild(o);
       }
       fmtSel.value = importFmt;
       fmtSel.addEventListener('change', () => { importFmt = fmtSel.value; });
+      const fileInp = document.createElement('input');
+      fileInp.type = 'file'; fileInp.id = 'ak-v2-file'; fileInp.className = 'ak-input';
+      fileInp.accept = '.csv,.json,.xml,.aosvltbk1,.txt';
+      fileInp.addEventListener('change', async () => {
+        const f = fileInp.files && fileInp.files[0];
+        if (!f) return;
+        uploadedFileName = f.name || 'file';
+        if (uploadedFileName.toLowerCase().endsWith('.aosvltbk1')) {
+          const buf = new Uint8Array(await f.arrayBuffer());
+          uploadedBackupHex = Array.from(buf, (x) => x.toString(16).padStart(2, '0')).join('');
+          importFmt = 'aosvltbk1'; fmtSel.value = 'aosvltbk1';
+          vault.lastStatus = `Loaded ${uploadedFileName} (${buf.byteLength} B); enter passphrase or AOSVLT-RK1 & click Import Into Vault`;
+          render();
+        } else {
+          importText = await f.text();
+          uploadedBackupHex = '';
+          if (uploadedFileName.toLowerCase().endsWith('.xml')) { importFmt = 'keepass'; fmtSel.value = 'keepass'; }
+          else if (uploadedFileName.toLowerCase().endsWith('.json')) { importFmt = 'bitwarden'; fmtSel.value = 'bitwarden'; }
+          vault.lastStatus = `Loaded ${uploadedFileName} (${importText.length} chars)`;
+          render();
+        }
+      });
       const ta = document.createElement('textarea'); ta.id = 'ak-v2-input'; ta.className = 'ak-input'; ta.rows = 2;
       ta.value = importText;
       ta.addEventListener('input', () => { importText = ta.value; });
       const bpInp = document.createElement('input'); bpInp.type = 'password'; bpInp.id = 'ak-v2-bkpass';
-      bpInp.className = 'ak-input'; bpInp.placeholder = 'Backup passphrase (required for export)';
+      bpInp.className = 'ak-input'; bpInp.placeholder = 'Backup passphrase or AOSVLT-RK1 key (for export / .aosvltbk1 import)';
       bpInp.value = backupPassVal; bpInp.autocomplete = 'off';
       bpInp.addEventListener('input', () => { backupPassVal = bpInp.value; });
-      impCard.appendChild(fmtSel); impCard.appendChild(ta); impCard.appendChild(bpInp);
+      impCard.appendChild(fmtSel); impCard.appendChild(fileInp); impCard.appendChild(ta); impCard.appendChild(bpInp);
 
       const iRow = el('div', 'ak-btn-row');
-      const bImp = el('button', 'ak-btn ak-btn-violet', 'Parse Import'); bImp.type = 'button'; bImp.id = 'ak-btn-v2-import';
+      const bImp = el('button', 'ak-btn ak-btn-ghost', 'Preview Parse'); bImp.type = 'button'; bImp.id = 'ak-btn-v2-import';
       trustedClick(bImp, () => vault.runV2Lab('import_user', { importFormat: importFmt, importText }));
+      const bImpLive = el('button', 'ak-btn ak-btn-violet', 'Import Into Vault'); bImpLive.type = 'button'; bImpLive.id = 'ak-btn-v2-import-live';
+      trustedClick(bImpLive, async () => {
+        if (importFmt === 'aosvltbk1') {
+          const k = backupPassVal; backupPassVal = ''; bpInp.value = '';
+          const h = uploadedBackupHex || (vault.v2Results.backup_export?.backup_hex || '');
+          if (!h) { vault.lastStatus = 'ERR_ARG: select a .aosvltbk1 file or export one first'; render(); return; }
+          await vault.importIntoLiveVault('aosvltbk1', h, k);
+        } else {
+          await vault.importIntoLiveVault(importFmt, importText);
+        }
+      });
       const bExp = el('button', 'ak-btn ak-btn-teal', 'Export .aosvltbk1'); bExp.type = 'button'; bExp.id = 'ak-btn-v2-export';
       trustedClick(bExp, async () => {
         if (importFmt !== 'csv') { vault.lastStatus = 'ERR_ARG: select CSV format to export .aosvltbk1'; render(); return; }
         if (!backupPassVal) { vault.lastStatus = 'ERR_ARG: enter a backup passphrase first'; render(); return; }
-        await vault.runV2Lab('backup_export', { backupPass: backupPassVal, importText });
+        const passVal = backupPassVal; backupPassVal = ''; bpInp.value = '';
+        await vault.runV2Lab('backup_export', { backupPass: passVal, importText });
       });
       const bWa = el('button', 'ak-btn ak-btn-ghost', 'Probe WebAuthn'); bWa.type = 'button'; bWa.id = 'ak-btn-v2-webauthn';
       trustedClick(bWa, () => vault.probeBrowserWebAuthn());
-      iRow.appendChild(bImp); iRow.appendChild(bExp); iRow.appendChild(bWa);
+      iRow.appendChild(bImp); iRow.appendChild(bImpLive); iRow.appendChild(bExp); iRow.appendChild(bWa);
       impCard.appendChild(iRow); sec.appendChild(impCard);
 
       const rImp = vault.v2Results.import_user;
@@ -211,9 +259,11 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       const rExp = vault.v2Results.backup_export;
       if (rExp) {
         const ce = el('div', 'ak-entry');
-        ce.appendChild(el('div', 'ak-entry-top', `Encrypted AOSVLTBK1 (${rExp.backup_bytes} B, restored=${rExp.restored_count}/${rExp.exported_count})`));
+        const modeLbl = rExp.seal_mode === 'passphrase_argon2id' ? 'Passphrase-sealed AOSVLTBK1' : 'Encrypted AOSVLTBK1';
+        ce.appendChild(el('div', 'ak-entry-top', `${modeLbl} (${rExp.backup_bytes} B, restored=${rExp.restored_count}/${rExp.exported_count})`));
         ce.appendChild(el('div', 'ak-secret', rExp.rk1_kit));
         if (rExp.backup_hex && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+          const dlRow = el('div', 'ak-btn-row');
           const bDl = el('button', 'ak-btn ak-btn-teal', 'Download .aosvltbk1'); bDl.type = 'button';
           trustedClick(bDl, () => {
             const bytes = hexToBytes(rExp.backup_hex);
@@ -222,9 +272,26 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
             const a = document.createElement('a'); a.href = u; a.download = 'alienkey_backup.aosvltbk1'; a.click();
             setTimeout(() => URL.revokeObjectURL(u), 1000);
           });
-          ce.appendChild(bDl);
+          const bRkDl = el('button', 'ak-btn ak-btn-ghost', 'Download RK1 Kit'); bRkDl.type = 'button';
+          trustedClick(bRkDl, () => {
+            const txt = `ALIENKEY EMERGENCY RECOVERY KIT (KEEP OFFLINE)\nRK1: ${rExp.rk1_kit}\nBackup Size: ${rExp.backup_bytes} B\nFormat: AOSVLTBK1 (AES-256-GCM-SIV + Argon2id)\n`;
+            const u = URL.createObjectURL(new Blob([txt], { type: 'text/plain' }));
+            const a = document.createElement('a'); a.href = u; a.download = 'alienkey_recovery_kit.txt'; a.click();
+            setTimeout(() => URL.revokeObjectURL(u), 1000);
+          });
+          dlRow.appendChild(bDl); dlRow.appendChild(bRkDl); ce.appendChild(dlRow);
         }
         sec.appendChild(ce);
+      }
+      const rWaSsh = vault.v2Results.webauthn_ssh;
+      if (rWaSsh) {
+        const cw = el('div', 'ak-entry');
+        cw.appendChild(el('div', 'ak-entry-top', 'WebAuthn V18 create()+get() & Blind SSH Agent (Root 15)'));
+        cw.appendChild(el('div', 'ak-muted',
+          `create A=0x${Number(rWaSsh.webauthn_create_a_flags).toString(16)} B=0x${Number(rWaSsh.webauthn_create_b_flags).toString(16)} | get sc=${rWaSsh.webauthn_get_sc} | uv_rep=${rWaSsh.webauthn_uv_replay_blocked}`));
+        cw.appendChild(el('div', 'ak-muted',
+          `SSH ${rWaSsh.ssh_alg} ${rWaSsh.ssh_fp} | ver=${rWaSsh.ssh_verified} | rep_blk=${rWaSsh.ssh_replay_blocked} | agt_blk=${rWaSsh.ssh_agent_blocked}`));
+        sec.appendChild(cw);
       }
       const r1 = vault.v2Results.rk1;
       if (r1) {
@@ -252,7 +319,7 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       if (r4) {
         const c4 = el('div', 'ak-entry');
         c4.appendChild(el('div', 'ak-entry-top', '4. v2.1 PQ Hybrid (0-Import vaultd_pq.wasm: ML-KEM-768 + ML-DSA-65)'));
-        c4.appendChild(el('div', 'ak-muted', `ek=${r4.mlkem768_ek_bytes} B | pk=${r4.mldsa65_pk_bytes} B | ep=${r4.quorum_epoch} min=${r4.min_sync_epoch} | down=${r4.downgrade_blocked} | split=${r4.split_key_blocked} | df=${r4.data_frame_verified}`));
+        c4.appendChild(el('div', 'ak-muted', `ek=${r4.mlkem768_ek_bytes} B | pk=${r4.mldsa65_pk_bytes} B | ep=${r4.quorum_epoch} min=${r4.min_sync_epoch} | pq_ssh=${r4.pq_ssh_mldsa65_ok} | down=${r4.downgrade_blocked} | df=${r4.data_frame_verified}`));
         sec.appendChild(c4);
       }
       container.appendChild(sec);
@@ -265,13 +332,19 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       sInp.addEventListener('input', () => { searchQuery = sInp.value; render(); });
       const bAddTog = el('button', 'ak-btn ak-btn-violet', showAddForm ? 'Cancel Add' : '+ Add Entry');
       bAddTog.type = 'button'; bAddTog.id = 'ak-btn-toggle-add';
-      trustedClick(bAddTog, () => { showAddForm = !showAddForm; showRotateForm = false; render(); });
+      trustedClick(bAddTog, () => {
+        if (showAddForm) addDraft = { label: '', username: '', url: 'ht' + 'tps://', secret: '', catId: 3 };
+        showAddForm = !showAddForm; showRotateForm = false; render();
+      });
       const bHlth = el('button', 'ak-btn ak-btn-teal', 'Health Audit');
       bHlth.type = 'button'; bHlth.id = 'ak-btn-health';
       trustedClick(bHlth, () => vault.runHealthAudit());
       const bRotTog = el('button', 'ak-btn ak-btn-ghost', 'Rotate Key');
       bRotTog.type = 'button'; bRotTog.id = 'ak-btn-toggle-rotate';
-      trustedClick(bRotTog, () => { showRotateForm = !showRotateForm; showAddForm = false; render(); });
+      trustedClick(bRotTog, () => {
+        addDraft.secret = '';
+        showRotateForm = !showRotateForm; showAddForm = false; render();
+      });
       container.appendChild(sInp);
       bar.appendChild(bAddTog); bar.appendChild(bHlth); bar.appendChild(bRotTog);
       container.appendChild(bar);
@@ -290,7 +363,7 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
         iUsr.addEventListener('input', () => { addDraft.username = iUsr.value; });
         const iUrl = document.createElement('input'); iUrl.id = 'ak-add-url'; iUrl.className = 'ak-input'; iUrl.placeholder = demoScheme + 'example.com'; iUrl.value = addDraft.url;
         iUrl.addEventListener('input', () => { addDraft.url = iUrl.value; });
-        const iSec = document.createElement('input'); iSec.id = 'ak-add-secret'; iSec.type = 'password'; iSec.className = 'ak-input'; iSec.placeholder = 'Password / Secret'; iSec.value = addDraft.secret;
+        const iSec = document.createElement('input'); iSec.id = 'ak-add-secret'; iSec.type = 'password'; iSec.className = 'ak-input'; iSec.placeholder = 'Password / Secret'; iSec.value = addDraft.secret; iSec.autocomplete = 'new-password';
         iSec.addEventListener('input', () => { addDraft.secret = iSec.value; });
         const aRow = el('div', 'ak-btn-row');
         const bGen = el('button', 'ak-btn ak-btn-ghost', 'Generate 24-ch'); bGen.type = 'button'; bGen.id = 'ak-btn-gen-pw';
@@ -311,8 +384,8 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
       if (showRotateForm) {
         const rc = el('div', 'ak-card');
         rc.appendChild(el('div', 'ak-card-title', 'Rotate Master Passphrase (Argon2id VMK Re-Wrap)'));
-        const iOld = document.createElement('input'); iOld.type = 'password'; iOld.id = 'ak-rot-old'; iOld.className = 'ak-input'; iOld.placeholder = 'Current passphrase';
-        const iNew = document.createElement('input'); iNew.type = 'password'; iNew.id = 'ak-rot-new'; iNew.className = 'ak-input'; iNew.placeholder = 'New passphrase (>= 8 chars)';
+        const iOld = document.createElement('input'); iOld.type = 'password'; iOld.id = 'ak-rot-old'; iOld.className = 'ak-input'; iOld.placeholder = 'Current passphrase'; iOld.autocomplete = 'off';
+        const iNew = document.createElement('input'); iNew.type = 'password'; iNew.id = 'ak-rot-new'; iNew.className = 'ak-input'; iNew.placeholder = 'New passphrase (>= 8 chars)'; iNew.autocomplete = 'new-password';
         const bDoRot = el('button', 'ak-btn ak-btn-violet', 'Rotate & Persist'); bDoRot.type = 'button'; bDoRot.id = 'ak-btn-do-rotate';
         trustedClick(bDoRot, async () => {
           const o = iOld.value, n = iNew.value; iOld.value = ''; iNew.value = '';
@@ -355,19 +428,57 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
         } else {
           br.appendChild(el('span', 'ak-muted', 'OS-only (non-delegable)'));
         }
+        if (e.cat !== 1 && e.kind !== 9) {
+          const bEd = el('button', 'ak-btn ak-btn-ghost', editId === e.id ? 'Cancel Edit' : 'Edit');
+          bEd.type = 'button'; bEd.dataset.akEdit = String(e.id);
+          trustedClick(bEd, () => {
+            if (editId === e.id) { editId = 0; editDraft = { label: '', username: '', url: '', secret: '' }; }
+            else { editId = e.id; editDraft = { label: e.label || '', username: e.username || '', url: e.target || '', secret: '' }; }
+            render();
+          });
+          br.appendChild(bEd);
+        }
         if (e.cat !== 1) {
           const bRm = el('button', 'ak-btn ak-btn-danger', 'Delete');
           bRm.type = 'button'; bRm.dataset.akDelete = String(e.id);
           trustedClick(bRm, () => vault.deleteEntry(e.id));
           br.appendChild(bRm);
         }
-        c.appendChild(br); list.appendChild(c);
+        c.appendChild(br);
+        if (editId === e.id) {
+          const ec = el('div', 'ak-card');
+          const eLbl = document.createElement('input'); eLbl.id = 'ak-edit-label'; eLbl.className = 'ak-input'; eLbl.value = editDraft.label;
+          eLbl.addEventListener('input', () => { editDraft.label = eLbl.value; });
+          const eUsr = document.createElement('input'); eUsr.id = 'ak-edit-user'; eUsr.className = 'ak-input'; eUsr.value = editDraft.username;
+          eUsr.addEventListener('input', () => { editDraft.username = eUsr.value; });
+          const eUrl = document.createElement('input'); eUrl.id = 'ak-edit-url'; eUrl.className = 'ak-input'; eUrl.value = editDraft.url;
+          eUrl.addEventListener('input', () => { editDraft.url = eUrl.value; });
+          const eSec = document.createElement('input'); eSec.id = 'ak-edit-secret'; eSec.type = 'password'; eSec.className = 'ak-input';
+          eSec.placeholder = 'New secret (leave blank to keep current)'; eSec.value = editDraft.secret; eSec.autocomplete = 'new-password';
+          eSec.addEventListener('input', () => { editDraft.secret = eSec.value; });
+          const eRow = el('div', 'ak-btn-row');
+          const bEGen = el('button', 'ak-btn ak-btn-ghost', 'Gen 24-ch'); bEGen.type = 'button';
+          trustedClick(bEGen, async () => {
+            const gr = await vault.generatePassword(24);
+            if (gr?.ok && gr.password) { editDraft.secret = gr.password; eSec.value = gr.password; }
+          });
+          const bESave = el('button', 'ak-btn ak-btn-violet', 'Save Changes'); bESave.type = 'button'; bESave.id = 'ak-btn-save-edit';
+          trustedClick(bESave, async () => {
+            const r = await vault.editEntry(e.id, editDraft);
+            if (r?.ok) { editId = 0; editDraft = { label: '', username: '', url: '', secret: '' }; render(); }
+          });
+          ec.appendChild(eLbl); ec.appendChild(eUsr); ec.appendChild(eUrl); ec.appendChild(eSec);
+          eRow.appendChild(bEGen); eRow.appendChild(bESave); ec.appendChild(eRow);
+          c.appendChild(ec);
+        }
+        list.appendChild(c);
       }
       container.appendChild(list);
     }
 
     const aud = el('div', 'ak-audit');
-    aud.appendChild(el('div', 'ak-audit-hdr', 'Audit Trail (0 secrets logged)'));
+    const chainStr = vault.auditHead ? `chain:${vault.auditHead.slice(0, 12)}.. | ` : '';
+    aud.appendChild(el('div', 'ak-audit-hdr', `Audit Trail (${chainStr}0 secrets logged)`));
     for (const a of vault.audit.slice(0, 6)) aud.appendChild(el('div', 'ak-audit-row', `[${a.ts}] ${a.tag}: ${a.detail}`));
     container.appendChild(aud);
 
@@ -401,6 +512,7 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
   render();
   return () => {
     if (armTimer) { clearTimeout(armTimer); armTimer = null; }
+    resetFormSecrets();
     if (vault.onChange === render) vault.onChange = null;
   };
 }

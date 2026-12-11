@@ -32,7 +32,7 @@ function workerNowMs() {
   return lastWorkerNowMs;
 }
 
-function workerSeedHex(fallbackHex = '') {
+function workerSeedHex() {
   if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
     const b = new Uint8Array(32);
     try {
@@ -42,7 +42,7 @@ function workerSeedHex(fallbackHex = '') {
       b.fill(0);
     }
   }
-  return (typeof fallbackHex === 'string' && fallbackHex.length >= 32) ? fallbackHex : '';
+  return '';
 }
 
 function safeIntArg(v, defv = 0) {
@@ -119,8 +119,9 @@ async function runDisposableLab(wasmBytes, demoKind, seedHex, msg) {
   const fnName = demoKind === 'rk1' ? 'vlt_v2_wasm_rk1_backup_demo'
     : (demoKind === 'hw_uv1' ? 'vlt_v2_wasm_hw_uv1_demo'
       : (demoKind === 'sync_relay' ? 'vlt_v2_wasm_sync_relay_demo'
-        : (demoKind === 'pq_hybrid' ? 'vlt_pq_wasm_hybrid_demo' : '')));
-  const isCustom = demoKind === 'import_user' || demoKind === 'backup_export';
+        : (demoKind === 'webauthn_ssh' ? 'vlt_v2_wasm_webauthn_ssh_demo'
+          : (demoKind === 'pq_hybrid' ? 'vlt_pq_wasm_hybrid_demo' : ''))));
+  const isCustom = demoKind === 'import_user' || demoKind === 'backup_export' || demoKind === 'backup_restore_file';
   if (!fnName && !isCustom) {
     return { ok: false, error: `ERR_NOSYS: unknown lab op ${String(demoKind)}` };
   }
@@ -137,6 +138,7 @@ async function runDisposableLab(wasmBytes, demoKind, seedHex, msg) {
     }
     const inst = await WebAssembly.instantiate(mod, {});
     ex = inst.exports;
+    if (dead) return { ok: false, error: 'ERR_REVOKED: worker locked during instantiate' };
     if (typeof ex.alien_lib_init === 'function') ex.alien_lib_init();
     if (typeof ex.alien_wasm_alloc !== 'function' || typeof ex.alien_wasm_free !== 'function' || !ex.memory) {
       return { ok: false, error: 'ERR_CORRUPT: lab wasm missing allocator/memory exports' };
@@ -145,14 +147,18 @@ async function runDisposableLab(wasmBytes, demoKind, seedHex, msg) {
       const str = String(s || '');
       if (str.length > MAX_REQ_STR_BYTES) throw new Error('ERR_SIZE: input exceeds 1 MiB cap');
       const b = TE.encode(str);
-      if (b.length > MAX_REQ_STR_BYTES) { b.fill(0); throw new Error('ERR_SIZE: input exceeds 1 MiB cap'); }
-      const al = b.length || 1;
-      const p = Number(ex.alien_wasm_alloc(al));
-      if (p <= 0) { b.fill(0); throw new Error('ERR_NOMEM: lab wasm alloc failed'); }
-      if (b.length > 0) new Uint8Array(ex.memory.buffer, p, b.length).set(b);
-      const h = { p, len: b.length, al, b };
-      hs.push(h);
-      return h;
+      try {
+        if (b.length > MAX_REQ_STR_BYTES) throw new Error('ERR_SIZE: input exceeds 1 MiB cap');
+        const al = b.length || 1;
+        const p = Number(ex.alien_wasm_alloc(al));
+        if (p <= 0) throw new Error('ERR_NOMEM: lab wasm alloc failed');
+        if (b.length > 0) new Uint8Array(ex.memory.buffer, p, b.length).set(b);
+        const h = { p, len: b.length, al };
+        hs.push(h);
+        return h;
+      } finally {
+        b.fill(0);
+      }
     };
     op2 = Number(ex.alien_wasm_alloc(outCap));
     if (op2 <= 0) return { ok: false, error: 'ERR_NOMEM: lab wasm out alloc failed' };
@@ -160,7 +166,8 @@ async function runDisposableLab(wasmBytes, demoKind, seedHex, msg) {
     if (demoKind === 'import_user' && typeof ex.vlt_v2_wasm_import_user === 'function') {
       const af = alloc2(msg.importFormat || 'csv');
       const at = alloc2(msg.importText || '');
-      n2 = Number(ex.vlt_v2_wasm_import_user(af.p, BigInt(af.len), at.p, BigInt(at.len), op2, BigInt(outCap)));
+      const inc = BigInt(msg.includeSecrets ? 1 : 0);
+      n2 = Number(ex.vlt_v2_wasm_import_user(af.p, BigInt(af.len), at.p, BigInt(at.len), inc, op2, BigInt(outCap)));
     } else if (demoKind === 'backup_export' && typeof ex.vlt_v2_wasm_backup_export_restore === 'function') {
       if (!msg.backupPass || String(msg.backupPass).length < 1) {
         return { ok: false, error: 'ERR_ARG: backup passphrase required (no default passphrase)' };
@@ -169,6 +176,13 @@ async function runDisposableLab(wasmBytes, demoKind, seedHex, msg) {
       const as = alloc2(seedHex);
       const ac = alloc2(msg.importText || '');
       n2 = Number(ex.vlt_v2_wasm_backup_export_restore(ap.p, BigInt(ap.len), as.p, BigInt(as.len), ac.p, BigInt(ac.len), op2, BigInt(outCap)));
+    } else if (demoKind === 'backup_restore_file' && typeof ex.vlt_v2_wasm_backup_restore_file === 'function') {
+      if (!msg.backupKey || String(msg.backupKey).length < 1) {
+        return { ok: false, error: 'ERR_ARG: passphrase or AOSVLT-RK1 key required to restore .aosvltbk1' };
+      }
+      const ah = alloc2(msg.backupHex || '');
+      const ak = alloc2(msg.backupKey);
+      n2 = Number(ex.vlt_v2_wasm_backup_restore_file(ah.p, BigInt(ah.len), ak.p, BigInt(ak.len), op2, BigInt(outCap)));
     } else if (fnName && typeof ex[fnName] === 'function') {
       const as = alloc2(seedHex);
       n2 = Number(ex[fnName](as.p, BigInt(as.len), op2, BigInt(outCap)));
@@ -185,7 +199,6 @@ async function runDisposableLab(wasmBytes, demoKind, seedHex, msg) {
   } finally {
     if (outSlice) outSlice.fill(0);
     for (const h of hs) {
-      try { h.b.fill(0); } catch (_) {}
       try { if (ex && ex.memory && h.p > 0) { new Uint8Array(ex.memory.buffer, h.p, h.al).fill(0); ex.alien_wasm_free(h.p); } } catch (_) {}
     }
     try { if (ex && ex.memory && op2 > 0) { new Uint8Array(ex.memory.buffer, op2, outCap).fill(0); ex.alien_wasm_free(op2); } } catch (_) {}
@@ -219,7 +232,7 @@ async function handleReq(msg) {
   }
   const nowMs = BigInt(workerNowMs());
   if (op === 'RUN_V2_LAB' || op === 'RUN_PQ_LAB') {
-    const seedHex = workerSeedHex(msg.seedHex);
+    const seedHex = workerSeedHex();
     if (!seedHex) {
       port.postMessage({ ok: false, error: 'ERR_RNG: CSPRNG unavailable', reqId, op, lockEpoch: sessionMeta.lockEpoch });
       return;
@@ -237,13 +250,13 @@ async function handleReq(msg) {
     let resObj;
     const prod = BigInt(msg.prodKdf ? 1 : 0);
     if (op === 'INIT_DEMO') {
-      const seedHex = workerSeedHex(msg.seedHex);
-      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op }); return; }
+      const seedHex = workerSeedHex();
+      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op, lockEpoch: sessionMeta.lockEpoch }); return; }
       resObj = withAllocs([String(msg.pass || ''), seedHex], ([ap, as]) =>
         callJsonOut((optr, ocap) => e.vlt_wasm_init_demo(ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod, optr, BigInt(ocap))));
     } else if (op === 'UNLOCK_LIST') {
-      const seedHex = workerSeedHex(msg.seedHex);
-      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op }); return; }
+      const seedHex = workerSeedHex();
+      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op, lockEpoch: sessionMeta.lockEpoch }); return; }
       resObj = withAllocs([String(msg.vaultHex || ''), String(msg.expectedAnchorSha256 || ''), String(msg.pass || ''), seedHex], ([ah, aa, ap, as]) =>
         callJsonOut((optr, ocap) => e.vlt_wasm_unlock_list(
           ah.p, BigInt(ah.len), aa.p, BigInt(aa.len), ap.p, BigInt(ap.len), as.p, BigInt(as.len), prod, optr, BigInt(ocap))));
@@ -262,8 +275,8 @@ async function handleReq(msg) {
     } else if (op === 'REVOKE_LEASE') {
       resObj = callJsonOut((optr, ocap) => e.vlt_wasm_revoke_lease(BigInt(safeIntArg(msg.leaseId)), optr, BigInt(ocap)), 4096);
     } else if (op === 'BLIND_EXEC') {
-      const seedHex = workerSeedHex(msg.seedHex);
-      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op }); return; }
+      const seedHex = workerSeedHex();
+      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op, lockEpoch: sessionMeta.lockEpoch }); return; }
       const agentDom = safeIntArg(msg.agentDom, 0);
       const topFrame = msg.topFrame === 1 ? 1 : 0;
       resObj = withAllocs([String(msg.chalHex || ''), seedHex], ([ac, as]) =>
@@ -271,23 +284,34 @@ async function handleReq(msg) {
           BigInt(safeIntArg(msg.leaseId)), BigInt(agentDom), BigInt(safeIntArg(msg.entryId)),
           BigInt(safeIntArg(msg.authMode)), BigInt(topFrame), ac.p, BigInt(ac.len), as.p, BigInt(as.len), nowMs, optr, BigInt(ocap))));
     } else if (op === 'ADD_ENTRY') {
-      const seedHex = workerSeedHex(msg.seedHex);
+      const seedHex = workerSeedHex();
+      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op, lockEpoch: sessionMeta.lockEpoch }); return; }
       resObj = withAllocs([String(msg.label || ''), String(msg.username || ''), String(msg.url || ''), String(msg.secret || ''), seedHex],
         ([al, au, ar, as0, asd]) => callJsonOut((optr, ocap) => e.vlt_wasm_add_entry(
           BigInt(safeIntArg(msg.catId, 3)), al.p, BigInt(al.len), au.p, BigInt(au.len),
           ar.p, BigInt(ar.len), as0.p, BigInt(as0.len), asd.p, BigInt(asd.len), nowMs, optr, BigInt(ocap))));
+    } else if (op === 'EDIT_ENTRY') {
+      const seedHex = workerSeedHex();
+      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op, lockEpoch: sessionMeta.lockEpoch }); return; }
+      resObj = withAllocs([String(msg.label || ''), String(msg.username || ''), String(msg.url || ''), String(msg.secret || ''), seedHex],
+        ([al, au, ar, as0, asd]) => callJsonOut((optr, ocap) => e.vlt_wasm_edit_entry(
+          BigInt(safeIntArg(msg.entryId)), al.p, BigInt(al.len), au.p, BigInt(au.len),
+          ar.p, BigInt(ar.len), as0.p, BigInt(as0.len), asd.p, BigInt(asd.len), nowMs, optr, BigInt(ocap))));
     } else if (op === 'DELETE_ENTRY') {
-      const seedHex = workerSeedHex(msg.seedHex);
+      const seedHex = workerSeedHex();
+      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op, lockEpoch: sessionMeta.lockEpoch }); return; }
       resObj = withAllocs([seedHex], ([asd]) => callJsonOut((optr, ocap) => e.vlt_wasm_delete_entry(
         BigInt(safeIntArg(msg.entryId)), asd.p, BigInt(asd.len), nowMs, optr, BigInt(ocap))));
     } else if (op === 'GEN_PASSWORD') {
-      const seedHex = workerSeedHex(msg.seedHex);
+      const seedHex = workerSeedHex();
+      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op, lockEpoch: sessionMeta.lockEpoch }); return; }
       resObj = withAllocs([seedHex], ([asd]) => callJsonOut((optr, ocap) => e.vlt_wasm_gen_password(
         BigInt(safeIntArg(msg.length, 24)), asd.p, BigInt(asd.len), optr, BigInt(ocap)), 4096));
     } else if (op === 'HEALTH_AUDIT') {
       resObj = callJsonOut((optr, ocap) => e.vlt_wasm_health_audit(optr, BigInt(ocap)), 4096);
     } else if (op === 'ROTATE_PASS') {
-      const seedHex = workerSeedHex(msg.seedHex);
+      const seedHex = workerSeedHex();
+      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op, lockEpoch: sessionMeta.lockEpoch }); return; }
       resObj = withAllocs([String(msg.oldPass || ''), String(msg.newPass || ''), seedHex], ([ao, an, asd]) =>
         callJsonOut((optr, ocap) => e.vlt_wasm_rotate_pass(
           ao.p, BigInt(ao.len), an.p, BigInt(an.len), asd.p, BigInt(asd.len), prod, optr, BigInt(ocap))));
@@ -340,7 +364,7 @@ self.onmessage = async (ev) => {
       'alien_wasm_alloc', 'alien_wasm_free', 'vlt_wasm_init_demo', 'vlt_wasm_unlock_list',
       'vlt_wasm_issue_reveal_receipt', 'vlt_wasm_reveal_or_totp', 'vlt_wasm_mint_lease',
       'vlt_wasm_revoke_lease', 'vlt_wasm_blind_exec', 'vlt_wasm_wipe_ack',
-      'vlt_wasm_add_entry', 'vlt_wasm_delete_entry', 'vlt_wasm_gen_password',
+      'vlt_wasm_add_entry', 'vlt_wasm_edit_entry', 'vlt_wasm_delete_entry', 'vlt_wasm_gen_password',
       'vlt_wasm_health_audit', 'vlt_wasm_rotate_pass',
     ];
     for (const nm of reqExps) {
