@@ -296,6 +296,64 @@
          (err-has (csv/csv-format-opts (vec (vec "ab" "cd")) neg-field) "max-field-bytes")
          (err-has (csv/csv-format-opts (vec (vec "ab" "cd")) neg-cols) "max-cols"))))
 
+;; Pack a parsed Row vector into canonical US(0x1F)/RS(0x1E)-delimited bytes for differential csv-parse-flat checks.
+(def- pack-ref-row ((row (vec str)) (j i64) (out !strbuf)) -> !strbuf
+  (if (fx>= j (vec-len row)) (strbuf-push-byte! out 30)
+    (pack-ref-row row (fx+ j 1) (strbuf-push-byte! (strbuf-push-str! out (vec-ref row j)) 31))))
+
+;; Verify CsvFlat rows match csv-parse row-for-row and byte-for-byte.
+(def- flat-rows-match? ((flat csv/CsvFlat) (rows (vec (vec str))) (r i64)) -> bool
+  (if (fx>= r (vec-len rows)) t
+    (let ((expect (strbuf-to-str (pack-ref-row (vec-ref rows r) 0 (strbuf-new 64)))))
+      (and (equal (csv/csvflat-row-str flat r) expect)
+           (flat-rows-match? flat rows (fx+ r 1))))))
+
+;; Differential check: csv-parse-flat-opts agrees with csv-parse-opts on both Ok payloads and Err rejections.
+(def- flat-matches-parse? ((src str) (o csv/CsvOpts)) -> bool
+  (match (csv/csv-parse-opts src o)
+    ((res/Err _) (res/err-p (csv/csv-parse-flat-opts src o)))
+    ((res/Ok rows)
+     (match (csv/csv-parse-flat-opts src o)
+       ((res/Err _) nil)
+       ((res/Ok flat)
+        (and (fx= (csv/csvflat-nrows flat) (vec-len rows))
+             (flat-rows-match? flat rows 0)))))))
+
+;; Verify CsvFlat flat-table fast path, zero-borrow SWAR (including ,- negative numbers at all 7 alignments),
+;; quoted unescaping, offs growth & exact trim, OOB csvflat-row-str, BOM, CR fallback, and error parity.
+(def- flat-table-tests ((o csv/CsvOpts)) -> bool
+  (let* ((bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+         (many-short (repeat-csv-fixture "a,b\n" 300))
+         (multi-comma "a,b,c,d,e,f,g,h,i\n1,2,3,4,5,6,7,8,9\n")
+         (quoted-mix "0,parcel-0,\"dock, \"\"north\"\"\nlevel 2\",arrived\n1,parcel-1,west warehouse,arrived\n")
+         (neg-2400 (cat "x" (repeat-csv-fixture ",-" 2400) "\n"))
+         (overlong-q (cat (repeat-csv-fixture "aaaaaaaa" 131072) "a\"x\n"))
+         (tail-cases (list "" "x" "a,b" "a,b,c,d" "\"\"" "\"a\"\"b\"" "a,\"b,c\"\n\"d\"\"e\",f"
+                           (cat bom "h1,h2\n1,2\n") "a,b\r\nc,d\r\n" multi-comma quoted-mix many-short
+                           "1234,-5,6\n" "xxxxx,-\"b\"\n" neg-2400
+                           "a,--,b\n" "aa,--,b\n" "aaa,--,b\n" "aaaa,--,b\n" "aaaaa,--,b\n" "aaaaaa,--,b\n" "aaaaaaa,--,b\n"
+                           "a\"b,c\n" "\"unclosed" "\"ok\"junk,b\n" "a,\"b\"x\n")))
+    (and (let-check-flat tail-cases o)
+         (err-has (csv/csv-parse-flat overlong-q) "max-field-bytes")
+         (err-has (csv/csv-parse-flat (cat "a" (bytes-byte 31) "b,c\n")) "0x1e/0x1f")
+         (err-has (csv/csv-parse-flat (cat "a" (bytes-byte 30) "b,c\n")) "0x1e/0x1f")
+         (err-has (csv/csv-parse-flat-opts (cat "a" (bytes-byte 31) "b;c\n") (csv/csvopts-with-delimiter o ";")) "0x1e/0x1f")
+         (match (csv/csv-parse-flat "a,b\nc,d\n")
+           ((res/Err _) nil)
+           ((res/Ok f)
+            (and (fx= (i32-vec-len (csv/csvflat-row-offs f)) 3)
+                 (equal (csv/csvflat-row-str f -1) "")
+                 (equal (csv/csvflat-row-str f 2) "")
+                 (equal (csv/csvflat-row-str f 10) ""))))
+         (flat-matches-parse? "a;b\nc;d\n" (csv/csvopts-with-delimiter o ";"))
+         (flat-matches-parse? "a,b\nc\n" (csv/csvopts-with-strict-cols o t))
+         (res/err-p (csv/csv-parse-flat 42)))))
+
+;; Helper loop checking flat-matches-parse? across a list of CSV samples.
+(def- let-check-flat ((xs (list str)) (o csv/CsvOpts)) -> bool
+  (if (null xs) t
+    (and (flat-matches-parse? (car xs) o) (let-check-flat (cdr xs) o))))
+
 ;; Identify the failing class without requiring I/O or a throwing assertion.
 (def main () -> str
   (let ((o (csv/default-csv-opts)))
@@ -309,4 +367,5 @@
       ((not (finish-append-tests o)) "FAIL: csv-format-table-finish")
       ((not (bom-round-trip-tests o)) "FAIL: leading BOM round trip")
       ((not (forged-opts-tests o)) "FAIL: forged CsvOpts bit-pack clamping")
+      ((not (flat-table-tests o)) "FAIL: csv-parse-flat differential parity")
       (t "ALL_TESTS_PASSED"))))
