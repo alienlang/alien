@@ -577,26 +577,28 @@
 
 ;; Match exact compiler-generated fixed-arity closure thunk (`xa-be-wasm-thunk-body`, non-variadic branch)
 ;; against the callee's exact Wasm `(param-vts . res-vts)` signature in Type Section 1.
+;; Accepts both `local.get 2; i32.const n; i32.ne; if` and the `58f4346c1` 0-arg peephole `local.get 2; if`.
 (def- wasm-match-fixed-thunk ((buf str) (bs i64) (be i64) (nmap (map i64 str))
                               (ftypes (map i64 i64)) (sigs (map i64 (pair (list i64) (list i64))))) -> bool
-  (if (not (wasm-match-bytes buf bs be (list 0 32 2 65)))
-    nil
-    (let ((r-n (wasm-read-sleb buf (fx+ bs 4) be 0 1 0)))
-      (if (or (null r-n) (fx< (car r-n) 0))
-        nil
-        (let* ((n (car r-n))
-               (p1 (cdr r-n)))
-          (if (not (wasm-match-bytes buf p1 be (list 71 4 64 32 0 32 2 173 16)))
-            nil
-            (let ((r-ae (wasm-read-uleb buf (fx+ p1 9) be 0 1)))
-              (if (or (null r-ae) (not (equal (get nmap (car r-ae)) "rt_err_arity_clo")))
-                nil
-                (let ((p2 (cdr r-ae)))
-                  (if (not (wasm-match-bytes buf p2 be (list 0 11 32 0 36 4)))
-                    nil
-                    ;; Locate target after scanning n arg loads, then validate args & return strictly against callee sig!
-                    (let* ((p-scan (fx+ p2 6)))
-                      (wasm-match-fixed-tail buf p-scan be n nmap ftypes sigs))))))))))))
+  (let* ((peep0 (wasm-match-bytes buf bs be (list 0 32 2 4 64 32 0 32 2 173 16)))
+         (r-n (if peep0 (cons 0 (fx+ bs 11))
+                (if (not (wasm-match-bytes buf bs be (list 0 32 2 65))) nil
+                  (let ((rn (wasm-read-sleb buf (fx+ bs 4) be 0 1 0)))
+                    (if (or (null rn) (fx< (car rn) 0)
+                            (not (wasm-match-bytes buf (cdr rn) be (list 71 4 64 32 0 32 2 173 16))))
+                      nil
+                      (cons (car rn) (fx+ (cdr rn) 9))))))))
+    (if (null r-n)
+      nil
+      (let* ((n (car r-n))
+             (r-ae (wasm-read-uleb buf (cdr r-n) be 0 1)))
+        (if (or (null r-ae) (not (equal (get nmap (car r-ae)) "rt_err_arity_clo")))
+          nil
+          (let ((p2 (cdr r-ae)))
+            (if (not (wasm-match-bytes buf p2 be (list 0 11 32 0 36 4)))
+              nil
+              ;; Locate target after scanning n arg loads, then validate args & return strictly against callee sig!
+              (wasm-match-fixed-tail buf (fx+ p2 6) be n nmap ftypes sigs))))))))
 
 ;; Helper for `wasm-match-fixed-thunk`: validate `n` arg loads + callee dispatch + typed return against `sigs`.
 (def- wasm-match-fixed-tail ((buf str) (p-args i64) (be i64) (n i64) (nmap (map i64 str))
@@ -865,8 +867,11 @@
                 (wasm-match-fixed-thunk buf (car sp) (cdr sp) nmap ftypes sigs))
          (let* ((bs (car sp))
                 (be (cdr sp))
-                (r-n (wasm-read-sleb buf (fx+ bs 4) be 0 1 0))
-                (r-ae (if (null r-n) nil (wasm-read-uleb buf (fx+ (cdr r-n) 9) be 0 1))))
+                (p-ae (if (wasm-match-bytes buf bs be (list 0 32 2 4 64 32 0 32 2 173 16))
+                        (fx+ bs 11)
+                        (let ((r-n (wasm-read-sleb buf (fx+ bs 4) be 0 1 0)))
+                          (if (null r-n) -1 (fx+ (cdr r-n) 9)))))
+                (r-ae (if (fx< p-ae 0) nil (wasm-read-uleb buf p-ae be 0 1))))
            (if (null r-ae) -1 (fx+ (cdr r-ae) 5)))
          (wasm-find-thunk-gset-off buf (fx+ i 1) fn-cnt ttypes ftypes sigs nmap emap bmap))))
     (t
