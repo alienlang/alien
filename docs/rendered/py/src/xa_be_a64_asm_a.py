@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 158 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1082,6 +1082,57 @@ def xa_be_a64_peep_try_retarget(ins, r1):
             return cons(head(ins), cons(rd2, tail(tail(ins))))
         else:
             return None
+
+# True when `ins` unconditionally overwrites scalar FP register `d` without reading it.
+def xa_be_a64_peep_kills_fpr_p(ins, d):
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, sym("fmov-di")) or al_equal(__xar_case_k, sym("fmov-dx")) or al_equal(__xar_case_k, sym("fmov-sx")) or al_equal(__xar_case_k, sym("scvtf-dx")) or al_equal(__xar_case_k, sym("ldr-d")) or al_equal(__xar_case_k, sym("ldur-d")) or al_equal(__xar_case_k, sym("ldr-s")) or al_equal(__xar_case_k, sym("ldur-s")):
+        return al_equal(nth(1, ins), d)
+    elif al_equal(__xar_case_k, sym("fmov-dd")) or al_equal(__xar_case_k, sym("fmov-ss")) or al_equal(__xar_case_k, sym("fsqrt-d")) or al_equal(__xar_case_k, sym("fsqrt-s")) or al_equal(__xar_case_k, sym("fcvt-ds")) or al_equal(__xar_case_k, sym("fcvt-sd")):
+        return (al_equal(nth(1, ins), d) and al_bool((not al_equal(nth(2, ins), d))))
+    elif al_equal(__xar_case_k, sym("fadd-d")) or al_equal(__xar_case_k, sym("fsub-d")) or al_equal(__xar_case_k, sym("fmul-d")) or al_equal(__xar_case_k, sym("fdiv-d")) or al_equal(__xar_case_k, sym("fadd-s")) or al_equal(__xar_case_k, sym("fsub-s")) or al_equal(__xar_case_k, sym("fmul-s")) or al_equal(__xar_case_k, sym("fdiv-s")):
+        return (
+            al_equal(nth(1, ins), d) and
+            (al_bool((not al_equal(nth(2, ins), d))) and al_bool((not al_equal(nth(3, ins), d))))
+        )
+    elif al_equal(__xar_case_k, sym("fmadd-d")) or al_equal(__xar_case_k, sym("fmsub-d")) or al_equal(__xar_case_k, sym("fmadd-s")) or al_equal(__xar_case_k, sym("fmsub-s")):
+        return (
+            al_equal(nth(1, ins), d) and
+            (
+                al_bool((not al_equal(nth(2, ins), d))) and
+                (al_bool((not al_equal(nth(3, ins), d))) and al_bool((not al_equal(nth(4, ins), d))))
+            )
+        )
+    else:
+        return None
+
+# Retarget pure FP producer `(fop rd ...)` directly into `rd2` when followed by `(fmov-dd/ss rd2 rd)` and `rd` is immediately killed.
+def xa_be_a64_peep_try_fp_retarget(ins, r1):
+    if (not (pairp(r1) and pairp(tail(r1)))):
+        return None
+    else:
+        op = head(ins)
+        mv = head(r1)
+        mop = head(mv)
+        is_d = (lambda __xar_k: (True if al_equal(__xar_k, sym("fadd-d")) or al_equal(__xar_k, sym("fsub-d")) or al_equal(__xar_k, sym("fmul-d")) or al_equal(__xar_k, sym("fdiv-d")) or al_equal(__xar_k, sym("fsqrt-d")) or al_equal(__xar_k, sym("fmadd-d")) or al_equal(__xar_k, sym("fmsub-d")) or al_equal(__xar_k, sym("fcvt-ds")) else None))(op)
+        is_s = (lambda __xar_k: (True if al_equal(__xar_k, sym("fadd-s")) or al_equal(__xar_k, sym("fsub-s")) or al_equal(__xar_k, sym("fmul-s")) or al_equal(__xar_k, sym("fdiv-s")) or al_equal(__xar_k, sym("fsqrt-s")) or al_equal(__xar_k, sym("fmadd-s")) or al_equal(__xar_k, sym("fmsub-s")) or al_equal(__xar_k, sym("fcvt-sd")) else None))(op)
+        ok_mv = al_or(
+            (al_eq(mop, sym("fmov-dd")) if al_truthy(is_d) else None),
+            lambda: (al_eq(mop, sym("fmov-ss")) if al_truthy(is_s) else None)
+        )
+        if (not al_truthy(ok_mv)):
+            return None
+        else:
+            rd = nth(1, ins)
+            rd2 = nth(1, mv)
+            ms = nth(2, mv)
+            if (al_equal(ms, rd) and
+                (not al_equal(rd2, rd)) and
+                al_truthy(xa_be_a64_peep_kills_fpr_p(head(tail(r1)), rd))):
+                return cons(op, cons(rd2, tail(tail(ins))))
+            else:
+                return None
 
 # Fold two consecutive `add-i`/`sub-i` instructions writing GPR `d < 29` when their combined delta fits in `[-4095, 4095]`.
 def xa_be_a64_peep_fold_add_add(ins, ins1):

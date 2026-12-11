@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 101 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 104 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1921,7 +1921,11 @@ def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, 
             else (xa_air_opt_l_dp_nogc_call_p(op, attrs) if al_truthy(no_tc_p) else None)
         )
         ptr_m0 = (ptr_m if ((not al_truthy(has_ptr)) or al_truthy(keep_ptr)) else {})
-        add_m0 = (add_m if ((not al_truthy(has_add)) or al_truthy(keep_add)) else {})
+        add_m0 = (
+            add_m
+            if ((not al_truthy(has_add)) or al_truthy(keep_add))
+            else xa_air_opt_dp_keep_vbits(map_keys(add_m), add_m, {})
+        )
         srng1 = (
             xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng)
             if (al_truthy(one) and al_equal(dty, "i64"))
@@ -1934,8 +1938,18 @@ def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, 
         )
         ptr_m1 = (ptr_m0 if (dp_ex is None) else head(dp_ex))
         srng2 = (srng1 if (dp_ex is None) else tail(dp_ex))
+        fsub = xa_air_opt_dp_fast_sub(one, op, dty, args, facts, attrs, valtbl, add_m0)
         keep_acc = (cons(ins, acc) if al_truthy(chg) else (cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) if al_truthy(sub_chg) else None))
-        if (al_truthy(one) and
+        if (not (fsub is None)):
+            ft = head(fsub)
+            fv = tail(fsub)
+            if al_eq(ft, sym("imm")):
+                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, map_put(srng2, d0, cons(fv, fv))], map_put(gsubst, d0, [sym("imm-i"), fv]), valtbl, no_tc_p, blocks, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None)), True)
+            elif al_eq(ft, sym("hit")):
+                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, srng2], map_put(gsubst, d0, [sym("var"), fv]), valtbl, no_tc_p, blocks, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None)), True)
+            else:
+                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m1, map_put(add_m0, fv, d0), cmp_m, srng2], gsubst, valtbl, no_tc_p, blocks, keep_acc, sub_chg)
+        elif (al_truthy(one) and
             al_equal(op, "l.i64.to.ptr") and
             al_equal(dty, "ptr") and
             (facts is None) and
@@ -2031,7 +2045,7 @@ def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, 
                         if al_truthy(xa_air_opt_l_cmp_op_p(op))
                         else None
                     )
-                    if (attrs is None)
+                    if al_truthy(xa_air_opt_l_sr_cmp_attrs_ok_p(attrs))
                     else None
                 )
                 if (not al_truthy(ub_hit))
@@ -2354,4 +2368,61 @@ def xa_air_opt_l_dom_prop_fn(fn):
                 return xa_air_opt_l_cfg_dce(nfn)
             else:
                 return nfn
+
+# True when integer operand `y` has proven 3 trailing zero bits (multiple of 8: `l.val.bits` of a proven `(fix)` val,
+# `l.shl` by >= 3, or `l.and` with a mask divisible by 8).
+def xa_air_opt_tag0_i64_p(y, fx):
+    if (not al_truthy(xa_air_opt_licm_var_p(y))):
+        return None
+    else:
+        op = xa_air_opt_loop_def_op(y, fx)
+        as_ = xa_air_opt_loop_def_args(y, fx)
+        n = xa_list_len(as_)
+        if (al_equal(op, "l.val.bits") and
+            al_num_eq(n, 1) and
+            al_truthy(xa_air_opt_licm_var_p(nth(0, as_)))):
+            return xa_air_opt_tags_has_p(xa_air_opt_licm_facts_of(nth(1, nth(0, as_)), fx[2]), "fix")
+        elif (al_equal(op, "l.shl") and al_num_eq(n, 2)):
+            k = xa_air_opt_loop_imm(nth(1, as_))
+            return (numberp(k) and (al_bool((k >= 3)) and al_bool((k <= 60))))
+        elif (al_equal(op, "l.and") and al_num_eq(n, 2)):
+            k1 = xa_air_opt_loop_imm(nth(1, as_))
+            k0 = xa_air_opt_loop_imm(nth(0, as_))
+            return (
+                (numberp(k1) and al_bool(al_num_eq((k1 % 8), 0))) or
+                (numberp(k0) and al_bool(al_num_eq((k0 % 8), 0)))
+            )
+        else:
+            return None
+
+# Exact low 20 bits of integer `m` (fixnum or BigInt) in `[0, 1048576)` for two's-complement bit-disjointness checks.
+def xa_air_opt_low20(m):
+    r = (m % 1048576)
+    if (r < 0):
+        return (r + 1048576)
+    else:
+        return r
+
+# True when integer operand `x` has proven 0 bits wherever non-negative constant `c` (< 2^20) has 1 bits
+# (`x = l.shl y s` with `c < 2^(s + (3 if y is multiple of 8))`, or `x = l.and _ m` with `(m & c) == 0`),
+# so `(l.or x c) === (l.add x c)` with zero carry or overflow.
+def xa_air_opt_or_disjoint_p(x, c, fx):
+    if ((not numberp(c)) or (c < 0) or (c >= 1048576) or (not al_truthy(xa_air_opt_licm_var_p(x)))):
+        return None
+    else:
+        op = xa_air_opt_loop_def_op(x, fx)
+        args = xa_air_opt_loop_def_args(x, fx)
+        n = xa_list_len(args)
+        k1 = (xa_air_opt_loop_imm(nth(1, args)) if al_num_eq(n, 2) else None)
+        k0 = (xa_air_opt_loop_imm(nth(0, args)) if al_num_eq(n, 2) else None)
+        if (al_equal(op, "l.shl") and numberp(k1) and (k1 >= 1) and (k1 <= 20)):
+            extra = (3 if al_truthy(xa_air_opt_tag0_i64_p(nth(0, args), fx)) else 0)
+            tz = al_wrap((k1 + extra))
+            return al_bool((c < al_wrap((1 << ((20 if (tz > 20) else tz) & 63)))))
+        elif (al_equal(op, "l.and") and numberp(k1)):
+            return al_bool(al_num_eq((xa_air_opt_low20(k1) & c), 0))
+        elif (al_equal(op, "l.and") and numberp(k0)):
+            return al_bool(al_num_eq((xa_air_opt_low20(k0) & c), 0))
+        else:
+            return None
 

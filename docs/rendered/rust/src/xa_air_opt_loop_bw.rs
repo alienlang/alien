@@ -94,6 +94,10 @@ pub fn xa_air_opt_bw_lin(a: Val, cx: Val, k: Val, d: i64) -> Val {
             xa_air_opt_bw_lin(nth(1, as_), cx, (k + c0), al_wrap((d + 1)))
         } else if ((op == "l.sub") && numberp(c1) && al_truthy(&(xa_air_opt_licm_var_p(nth(0, as_))))) {
             xa_air_opt_bw_lin(nth(0, as_), cx, (k - c1), al_wrap((d + 1)))
+        } else if ((op == "l.or") && numberp(c1) && al_truthy(&(xa_air_opt_or_disjoint_p(nth(0, as_), c1, cx)))) {
+            xa_air_opt_bw_lin(nth(0, as_), cx, (k + c1), al_wrap((d + 1)))
+        } else if ((op == "l.or") && numberp(c0) && al_truthy(&(xa_air_opt_or_disjoint_p(nth(1, as_), c0, cx)))) {
+            xa_air_opt_bw_lin(nth(1, as_), cx, (k + c0), al_wrap((d + 1)))
         } else if ((op == "l.val.bits") && (n == 1) && al_truthy(&(xa_air_opt_bw_tag0_fw_p(nth(0, as_), cx)))) {
             xa_air_opt_bw_lin(head(xa_air_opt_loop_def_args(nth(0, as_), cx)), cx, k, al_wrap((d + 1)))
         } else if ((op == "l.val.bits") &&
