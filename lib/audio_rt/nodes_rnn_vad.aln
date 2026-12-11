@@ -491,8 +491,8 @@
     (let ((v4 (ir/TF32x4)))
       (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (kf32x4 0.0) e0) e1) e2) e3)))
 
-  ;; Emit 4th-order autocorrelation, Levinson-Durbin LPC, post-processing, and LP residual into `rv_lpr[0..863]`.
-  (def- emit-lp-residual ((fused bool)) -> (list ir/Stmt)
+  ;; Emit 4-wide SIMD128 5-lag autocorrelation and 4-step Levinson-Durbin LPC producing `lp0..lp4`.
+  (def- emit-lp-residual-lpc ((fused bool)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
           (i4 (ir/IMulc 4 (ir/IVar "i"))))
       (list
@@ -627,7 +627,13 @@
             (ir/SSet "lp1" (fmac fused f32 (kf32 0.8) (ir/XVar "a0") (ir/XVar "a1")))
             (ir/SSet "lp2" (fmac fused f32 (kf32 0.8) (ir/XVar "a1") (ir/XVar "a2")))
             (ir/SSet "lp3" (fmac fused f32 (kf32 0.8) (ir/XVar "a2") (ir/XVar "a3")))
-            (ir/SSet "lp4" (ir/XFBin (ir/FMul) f32 (kf32 0.8) (ir/XVar "a3")))))
+            (ir/SSet "lp4" (ir/XFBin (ir/FMul) f32 (kf32 0.8) (ir/XVar "a3"))))))))
+
+  ;; Emit 5-tap FIR LP residual into `rv_lpr[0..863]` and shifted 16B-aligned views `rv_lpr1..3`.
+  (def- emit-lp-residual-fir ((fused bool)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+          (i4 (ir/IMulc 4 (ir/IVar "i"))))
+      (list
         ;; FIR LP residual filter over `864` samples (`0..7` scalar boundary, `8..863 = 214 * 4` 4-wide `TF32x4` SIMD, 0-ULP exact!).
         (emit-zero-v4 "rv_lpr" 864)
         (ir/SLet "ic0" f32 (kf32 0.0)) (ir/SLet "ic1" f32 (kf32 0.0))
@@ -678,6 +684,10 @@
         (ir/SFor "i" 862 (list (ir/SStore f32 "rv_lpr2" (ir/IVar "i") (ir/XLoad f32 "rv_lpr" (ir/IAdd (ir/IVar "i") (ir/IConst 2))))))
         (emit-zero-v4 "rv_lpr3" 864)
         (ir/SFor "i" 861 (list (ir/SStore f32 "rv_lpr3" (ir/IVar "i") (ir/XLoad f32 "rv_lpr" (ir/IAdd (ir/IVar "i") (ir/IConst 3)))))))))
+
+  ;; Emit 4th-order autocorrelation, Levinson-Durbin LPC, post-processing, and LP residual into `rv_lpr[0..863]`.
+  (def- emit-lp-residual ((fused bool)) -> (list ir/Stmt)
+    (append (emit-lp-residual-lpc fused) (emit-lp-residual-fir fused)))
 
   ;; ---- 3. Multi-Stage Pitch Search (`12 kHz` FFT autocorr -> `24 kHz` refine -> `48 kHz` sub-harmonics) ----
 
