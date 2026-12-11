@@ -1560,10 +1560,134 @@
     ok))
 
 ;; ---------------------------------------------------------------------------
+;; 8d. Section 7d -- R590 Consent Binding Pins (Suite 25)
+;; ---------------------------------------------------------------------------
+
+;; Lowercase hex of byte string s from index i onto acc (test-local known-answer helper).
+(def- r590-hex ((s str) (i i64) (acc str)) -> str
+  (if (fx>= i (len s))
+    acc
+    (let ((b (byte s i)))
+      (r590-hex s (fx+ i 1)
+                (cat acc (sub "0123456789abcdef" (fxshr b 4) (fx+ (fxshr b 4) 1))
+                     (sub "0123456789abcdef" (fxand b 15) (fx+ (fxand b 15) 1)))))))
+
+;; Drive a LESC session (boot 3, radio 4, conn-gen 5, peer type 0, peer 0x41 x6) to phase 5 with code 654321, verify c.
+(def- r590-lesc-f6-alt ((c wlabi/WlConsentReservation))
+    -> (res/Result (pair lesc/BleLescSession (list wlabi/WlCryptoOp)) str)
+  (let* ((own-a (mk-bytes 6 17 (strbuf-new 6)))
+         (peer-a (mk-bytes 6 65 (strbuf-new 6)))
+         (s0 (res/ok-val (lesc/ble-lesc-session-new 3 4 5 1 own-a 0 peer-a (mk-lesc-slots))))
+         (s1 (car (res/ok-val (lesc/ble-lesc-start-pairing s0 1))))
+         (s2 (res/ok-val (lesc/ble-lesc-on-pairing-rsp s1 (r573-rsp7 1 0 12) 1)))
+         (s3 (car (res/ok-val (lesc/ble-lesc-on-public-key s2 (mk-bytes 32 51 (strbuf-new 32))
+                                (mk-bytes 32 68 (strbuf-new 32))
+                                (cat (bytes-byte 12) (mk-bytes 32 85 (strbuf-new 32))
+                                     (mk-bytes 32 102 (strbuf-new 32)))))))
+         (cb (mk-bytes 16 119 (strbuf-new 16)))
+         (s4 (res/ok-val (lesc/ble-lesc-on-confirm s3 (cat (bytes-byte 3) cb))))
+         (s5 (car (res/ok-val (lesc/ble-lesc-on-random s4 (mk-bytes 16 153 (strbuf-new 16))
+                                (cat (bytes-byte 4) (mk-bytes 16 170 (strbuf-new 16)))))))
+         (s5b (res/ok-val (lesc/ble-lesc-bind-crypto-f4-g2 s5 cb 654321))))
+    (lesc/ble-lesc-verify-confirm-and-consent s5b c 1000)))
+
+;; Drive the broker LESC flow on a fresh connection to phase 5 (Cb and code 123456 bound).
+(def- r590-bled-r6 () -> bled/BledRadioState
+  (let* ((own-a (mk-bytes 6 17 (strbuf-new 6)))
+         (peer-a (mk-bytes 6 34 (strbuf-new 6)))
+         (cb (mk-bytes 16 119 (strbuf-new 16)))
+         (r0 (res/ok-val (bled/bled-open-connection
+                           (mk-active-radio (wlp/WL-QUAL-HCI-HANDLE-DRAIN) nil)
+                           64 12 15 247 1048576)))
+         (r1 (car (res/ok-val (bled/bled-lesc-start r0 1 own-a 1 peer-a (mk-lesc-slots) 1))))
+         (r2 (res/ok-val (bled/bled-lesc-on-pairing-rsp r1 (r573-rsp7 4 0 12) 1)))
+         (r3 (car (res/ok-val (bled/bled-lesc-on-public-key r2 (mk-bytes 32 51 (strbuf-new 32))
+                                (mk-bytes 32 68 (strbuf-new 32))
+                                (cat (bytes-byte 12) (mk-bytes 32 85 (strbuf-new 32))
+                                     (mk-bytes 32 102 (strbuf-new 32)))))))
+         (r4 (res/ok-val (bled/bled-lesc-on-confirm r3 (cat (bytes-byte 3) cb))))
+         (r5 (car (res/ok-val (bled/bled-lesc-on-random r4 (mk-bytes 16 153 (strbuf-new 16))
+                                (cat (bytes-byte 4) (mk-bytes 16 170 (strbuf-new 16))))))))
+    (res/ok-val (bled/bled-lesc-bind-crypto-f4-g2 r5 cb 123456))))
+
+;; Build a DOM-BLED BLE-pair consent (boot b, radio r, attach-gen ag, rf-power-epoch rf) carrying digest dig.
+(def- r590-consent ((dom i64) (b i64) (r i64) (ag i64) (rf i64) (dig str)) -> wlabi/WlConsentReservation
+  (wlabi/make-wlconsentreservation b dom 1 (lesc/BLE-CONSENT-ACTION-PAIR) r ag 1 rf 60000 dig))
+
+;; Verify Suite 25: digest known-answer layout, live-session field binding, unmasked consent guards, digest clearing.
+(def- test-r590-consent-binding-pins () -> bool !io
+  (let* ((ok t)
+         (rsp (r573-rsp7 1 0 12))
+         (pa (mk-bytes 6 34 (strbuf-new 6)))
+         (pa-alt (mk-bytes 6 65 (strbuf-new 6)))
+         (mx 4503599627370495)
+         (a6 (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4) (bytes-byte 5) (bytes-byte 250)))
+         (ok (chk (and (equal (r590-hex (lesc/ble-lesc-consent-target-digest 1 2 1 1 2 1 1 pa 123456) 0 "")
+                              "5f1fc93deaf0d296719d45a2cc27e8bf9c88f2054a3a5beed75f004005240daa")
+                       (equal (r590-hex (lesc/ble-lesc-consent-target-digest mx mx mx mx mx mx 0 a6 999999) 0 "")
+                              "908e5d7a5c5b1e718282a92f8e424c24dd7c797140538bc1539aa55353815b11"))
+                  "WL-CONSENT-BLE-PAIR digest matches the canonical 79-byte layout known-answer vectors" ok))
+         (dom (wlabi/DOM-BLED))
+         (ok (chk (and (res/ok-p (r590-lesc-f6-alt
+                                   (r590-consent dom 3 4 1 2 (lesc/ble-lesc-consent-target-digest 3 4 1 1 2 5 0 pa-alt 654321))))
+                       (err-has-p (r590-lesc-f6-alt
+                                    (r590-consent dom 3 4 1 2 (lesc/ble-lesc-consent-target-digest 1 4 1 1 2 5 0 pa-alt 654321)))
+                                  "target-digest mismatch")
+                       (err-has-p (r590-lesc-f6-alt
+                                    (r590-consent dom 3 4 1 2 (lesc/ble-lesc-consent-target-digest 3 2 1 1 2 5 0 pa-alt 654321)))
+                                  "target-digest mismatch")
+                       (err-has-p (r590-lesc-f6-alt
+                                    (r590-consent dom 3 4 1 2 (lesc/ble-lesc-consent-target-digest 3 4 1 1 2 1 0 pa-alt 654321)))
+                                  "target-digest mismatch")
+                       (err-has-p (r590-lesc-f6-alt
+                                    (r590-consent dom 3 4 1 2 (lesc/ble-lesc-consent-target-digest 3 4 1 1 2 5 1 pa-alt 654321)))
+                                  "target-digest mismatch")
+                       (err-has-p (r590-lesc-f6-alt
+                                    (r590-consent dom 3 4 1 2 (lesc/ble-lesc-consent-target-digest 3 4 1 1 2 5 0 pa 654321)))
+                                  "target-digest mismatch")
+                       (err-has-p (r590-lesc-f6-alt
+                                    (r590-consent dom 3 4 1 2 (lesc/ble-lesc-consent-target-digest 3 4 1 1 2 5 0 pa-alt 123456)))
+                                  "target-digest mismatch"))
+                  "LESC consent digest binds the live session boot/radio/conn-gen/peer type/peer address/code" ok))
+         (good-dig (lesc/ble-lesc-consent-target-digest 1 2 1 1 2 1 1 pa 123456))
+         (ok (chk (and (err-has-p (r573-lesc-f6 rsp (r590-consent (wlabi/DOM-WLAND) 1 2 1 2 good-dig)) "consumer-dom mismatch")
+                       (err-has-p (r573-lesc-f6 rsp (r590-consent dom 9 2 1 2 good-dig)) "boot-id mismatch")
+                       (err-has-p (r573-lesc-f6 rsp (r590-consent dom 1 9 1 2 good-dig)) "radio-id mismatch"))
+                  "LESC consent rejects wrong consumer-dom, boot-id or radio-id even with the canonical session digest" ok))
+         (r6 (r590-bled-r6))
+         (ok (chk (and (res/ok-p (bled/bled-lesc-verify-confirm-and-consent r6 (r590-consent dom 1 2 1 2 good-dig) 1000))
+                       (err-has-p (bled/bled-lesc-verify-confirm-and-consent
+                                    r6 (r590-consent dom 1 2 9 2 (lesc/ble-lesc-consent-target-digest 1 2 9 1 2 1 1 pa 123456)) 1000)
+                                  "attach-gen or rf-power-epoch mismatch")
+                       (err-has-p (bled/bled-lesc-verify-confirm-and-consent
+                                    r6 (r590-consent dom 1 2 1 9 (lesc/ble-lesc-consent-target-digest 1 2 1 1 9 1 1 pa 123456)) 1000)
+                                  "attach-gen or rf-power-epoch mismatch"))
+                  "bled consent rejects stale attach-gen or rf-power-epoch even with a self-consistent digest" ok))
+         (r-v (mk-verified-radio))
+         (wr-pdu (cat (bytes-byte (hci/ATT-OP-WRITE-REQ)) (u16-le 23) (mk-bytes 16 90 (strbuf-new 16))))
+         (sealed (res/ok-val (bled/bled-seal-att-op r-v 1 1 60000 1000 5 1 wr-pdu 12)))
+         (r-mid (car (bled/bled-post-att-fragment (car sealed) (car (cdr (cdr sealed))) nil)))
+         (ok (chk (and (fx= (length (bled/bledradiostate-active-op-frag-digests r-mid)) 1)
+                       (null (bled/bledradiostate-active-op-frag-digests (bled/bled-rfkill-terminal r-mid)))
+                       (null (bled/bledradiostate-active-op-frag-digests (bled/bled-finalize-terminal r-mid t)))
+                       (null (bled/bledradiostate-active-op-frag-digests (bled/bled-on-disconn-complete r-mid 0 12))))
+                  "RFKILL, terminal finalize and disconnect clear a mid-op sealed fragment digest list" ok))
+         (ok (chk (and (equal (lesc/ble-lesc-consent-target-digest 1 2 1 1 2 1 257 pa 123456) "")
+                       (equal (lesc/ble-lesc-consent-target-digest 1 2 1 1 2 1 1 pa 4295090752) "")
+                       (equal (lesc/ble-lesc-consent-target-digest 1 2 1 1 2 1 1 pa 1000000) "")
+                       (equal (lesc/ble-lesc-consent-target-digest 1 2 1 1 2 1 1 (mk-bytes 5 34 (strbuf-new 5)) 123456) "")
+                       (equal (lesc/ble-lesc-consent-target-digest 0 2 1 1 2 1 1 pa 123456) "")
+                       (err-has-p (r573-lesc-f6 rsp (r590-consent dom 1 2 1 2
+                                                      (lesc/ble-lesc-consent-target-digest 1 2 1 1 2 1 257 pa 123456)))
+                                  "ERR_SIZE"))
+                  "WL-CONSENT-BLE-PAIR digest refuses out-of-domain fields instead of aliasing them" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
 ;; 9. Entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Run all 24 AlienOS Wireless v3 Wave awl-2 BLE 5.x adversarial test suites.
+;; Run all 25 AlienOS Wireless v3 Wave awl-2 BLE 5.x adversarial test suites.
 (def xa-cli-main () -> i64 !io
   (let* ((p1 (test-ble-drv-rx-and-tx))
          (p2 (test-ble-drv-sdu-handles-and-gap))
@@ -1589,8 +1713,9 @@
          (p22 (test-r573-lesc-gatt-pins))
          (p23 (test-r573-bled-pins))
          (p24 (test-r313-consent-and-ticket-digest-pins))
+         (p25 (test-r590-consent-binding-pins))
          (all-ok (and p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16
-                      p17 p18 p19 p20 p21 p22 p23 p24)))
+                      p17 p18 p19 p20 p21 p22 p23 p24 p25)))
     (if all-ok
-      (progn (print "[PASS] run_os_net_ble_test: all 24 BLE 5.x adversarial test suites passed") 0)
+      (progn (print "[PASS] run_os_net_ble_test: all 25 BLE 5.x adversarial test suites passed") 0)
       (progn (print-err "[FAIL] run_os_net_ble_test: one or more BLE 5.x test suites failed") 1))))
