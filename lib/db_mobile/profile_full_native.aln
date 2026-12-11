@@ -86,6 +86,8 @@
                (c (sstep/searchstate-core (fstep/fullstate-search st))))
           (if (or (not (fx= (core/corestate-phase c) (core/PHASE-READY)))
                   (ss/r2extstate-ckpt-active (core/corestate-r2 c))
+                  (not (fx= (core/corestate-last-staged-lsn c) 0))
+                  (not (null (core/corestate-last-published-ops c)))
                   (not (null (core/corestate-last-dropped-pks c))))
             -999
             (with-arena
