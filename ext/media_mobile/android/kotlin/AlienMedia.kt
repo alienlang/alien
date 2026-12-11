@@ -118,6 +118,25 @@ object AlienMedia {
         )
     }
 
+    fun decodeThumbnail(
+        data: ByteArray,
+        maxWidth: Int,
+        maxHeight: Int,
+        autoOrient: Boolean = true,
+    ): DecodedImage {
+        val meta = IntArray(6)
+        val pixels = nativeDecodeThumbnail(data, maxWidth, maxHeight, autoOrient, meta)
+        return DecodedImage(
+            pixels = pixels,
+            width = meta[0],
+            height = meta[1],
+            channels = meta[2],
+            pixelFormat = meta[3],
+            orientation = meta[4],
+            orientationApplied = meta[5] != 0,
+        )
+    }
+
     fun shutdown(): Int = nativeShutdown()
 
     @JvmStatic private external fun nativeAbiVersion(): Int
@@ -148,5 +167,12 @@ object AlienMedia {
         outMeta6: IntArray,
     ): ByteArray
     @JvmStatic private external fun nativeExtractMeta(data: ByteArray): Array<ByteArray?>
+    @JvmStatic private external fun nativeDecodeThumbnail(
+        data: ByteArray,
+        maxW: Int,
+        maxH: Int,
+        autoOrient: Boolean,
+        outMeta6: IntArray,
+    ): ByteArray
     @JvmStatic private external fun nativeShutdown(): Int
 }
