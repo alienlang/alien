@@ -261,13 +261,36 @@
   (def- free4-list! ((ss (list rt/RtSession)) (hlist (list (list i64)))) -> bool (!io !net !try)
     (if (null hlist) t (progn (free4! ss (car hlist)) (free4-list! ss (cdr hlist)))))
 
-  ;; Starts 4 CUDA daemons on devices 0..3, initializes NCCL pg 0, and enables 1 MiB host two-shot.
+  ;; True when any session attached an SHM ring (such daemons never answer the raw socket RPCs TP4 pipelines).
+  (def- shm-any-p ((ss (list rt/RtSession))) -> bool
+    (cond ((null ss) nil) ((fx> (rt/rtsession-shm-handle (car ss)) 0) t) (t (shm-any-p (cdr ss)))))
+
+  ;; Starts CUDA daemons on devices d..3, stopping every already-started daemon in acc if device d fails to start.
+  (def- start-ranks! ((rt-bin str) (d i64) (acc (list rt/RtSession))) -> (list rt/RtSession) (!io !fs !net !exec !try)
+    (if (fx>= d 4) (reverse acc)
+      (let ((r (rt/rt-start-device rt-bin "cuda" d)))
+        (if (eq (car r) 'ok)
+          (start-ranks! rt-bin (fx+ d 1) (cons (cdr r) acc))
+          (progn (stop-each! acc)
+                 (error (cat "tp4_awq_engine: daemon start failed on device " (str d) ": " (str (cdr r)))))))))
+
+  ;; Starts 4 CUDA daemons on devices 0..3 and runs tp4-init!, stopping all 4 daemons on any startup error (partial
+  ;; starts never leak daemons); fails fast (instead of a 60 s socket read timeout) when ALIEN_ML_SHM != 0 made the
+  ;; sessions attach SHM rings.
   (def tp4-start! ((rt-bin str) (port i64)) -> (list rt/RtSession) (!io !fs !net !exec !try)
-    (let* ((s0 (unwrap-s (rt/rt-start-device rt-bin "cuda" 0)))
-           (s1 (unwrap-s (rt/rt-start-device rt-bin "cuda" 1)))
-           (s2 (unwrap-s (rt/rt-start-device rt-bin "cuda" 2)))
-           (s3 (unwrap-s (rt/rt-start-device rt-bin "cuda" 3)))
-           (ss (list s0 s1 s2 s3)))
+    (let ((ss (start-ranks! rt-bin 0 nil)))
+      (if (shm-any-p ss)
+        (progn (stop-each! ss)
+               (error "tp4_awq_engine: TP4 pipelines raw AF_UNIX socket RPCs; run with ALIEN_ML_SHM=0 (SHM ring sessions)"))
+        nil)
+      (let ((r (xa-try (lambda () (tp4-init! ss port)))))
+        (if (eq (at r 0) 'ok)
+          ss
+          (progn (stop-each! ss) (error (cat "tp4_awq_engine: TP4 init failed: " (str (at r 1)))))))))
+
+  ;; Prepares serving kernels, initializes NCCL pg 0, and enables 1 MiB host two-shot on all 4 daemons.
+  (def- tp4-init! ((ss (list rt/RtSession)) (port i64)) -> bool (!io !net !try)
+    (progn
       (rpc-all! ss "SV_PREPARE" 60000)
       (rpc-all! ss "L3_PREPARE" 60000)
       (rpc-all! ss "AWQ_PREPARE" 60000)
@@ -279,11 +302,7 @@
         (rpc-each! ss (cmds4 r (j (list "DIST_ALLREDUCE" 0 1 "sum" (nth r ph) (nth r ph)))) 60000)
         (rpc-all! ss "SYNC" 60000)
         (free4! ss ph))
-      ss))
-
-  ;; Unwraps rt-start-device result.
-  (def- unwrap-s ((r (pair sym any))) -> rt/RtSession
-    (if (eq (car r) 'ok) (cdr r) (error (cat "tp4_awq_engine: daemon start failed: " (str (cdr r))))))
+      t))
 
   ;; Destroys pg 0 and stops all 4 daemons cleanly.
   (def tp4-stop! ((ss (list rt/RtSession))) -> bool (!io !net !exec !try)
@@ -573,8 +592,8 @@
       (map 'h h 'xn xn 'qkv qkv 'q q 'attn attn 'proj proj 'gu gu 'act act
            'handles (list h xn qkv q attn proj gu act))))
 
-  ;; Dequantizes all 80 layers' AWQ W4 projections into BF16 once on GPU (~250ms, 35 GiB/GPU)
-  ;; for cuBLASLt Tensor-Core prefill (T >= 64), while keeping AWQ W4A16 for memory-bound decode.
+  ;; Dequantizes every layer's AWQ W4 projections into BF16 once on GPU (~250ms, 35 GiB/GPU) for cuBLASLt
+  ;; Tensor-Core mixed/prefill buckets T >= 80 (hb >= 40); pure decode and mixed T <= 64 keep AWQ W4A16.
   (def- dequant-layers! ((ss (list rt/RtSession)) (c any) (ls (list any)) (acc (list any)))
     -> (list any) (!io !net !try)
     (if (null ls) (reverse acc)
@@ -600,7 +619,8 @@
       (let ((d0 (car ds)))
         (dense-hlist (cdr ds) (append (list (get d0 'qkv) (get d0 'o) (get d0 'gu) (get d0 'dn)) acc)))))
 
-  ;; Prepares cuBLASLt dense prefill plans for half-bucket row sizes m in (32 64).
+  ;; Prepares cuBLASLt dense BF16 plans for each half-bucket row width hb of the dense T >= 80 buckets
+  ;; (engine passes 40 48 56 64 80 96 128 192 256 272 288 320 384 512 768 1024, filtered to hb <= mhalf).
   (def- prep-dense-lt! ((ss (list rt/RtSession)) (e any) (ms (list i64))) -> bool (!io !net !try)
     (if (or (null ms) (null (get e 'dense))) t
       (let* ((m (car ms)) (c (get e 'cfg)) (d (get c 'dim)) (hd (get c 'head-dim))
@@ -774,7 +794,8 @@
          (list (nth 0 pair) (nth 1 pair) (get e 'dbt0) (get e 'dlen0)))
         (t (list (nth 2 pair) (nth 3 pair) (get e 'dbt1) (get e 'dlen1))))))
 
-  ;; Emits full unified step for bucket tt (dec-p uses FlashDecoding; prefill T>=64 uses BF16 dense cache if enabled).
+  ;; Emits full unified step for bucket tt: T < 12 runs single-stream on half 0, T >= 12 runs mb=2 halves (hb = T/2);
+  ;; dec-p uses PAGED_ATTN_DECODE FlashDecoding, and non-decode T >= 80 uses the BF16 dense cache when enabled.
   (def- emit-forward! ((ss (list rt/RtSession)) (e any) (tt i64) (seq0 i64) (cap-p bool) (dec-p bool))
     -> i64 (!io !net !try)
     (let* ((md (get e 'model)) (c (get md 'cfg)) (d (get c 'dim)) (v (get c 'vocab))
@@ -818,7 +839,8 @@
             (let ((s3 (emit-head-half! ss e (get e 'mh0) ah0 rr s2)))
               (emit-head-half! ss e (get e 'mh1) ah1 rr s3)))))))
 
-  ;; Allocates exact-sized (dq0 da0 dq1 da1) decode attention slots for rows in (1 2 4 8 16).
+  ;; Allocates exact-sized (dq0 da0 dq1 da1) decode attention slots per row width in rs (engine passes 1 2 4 6 8 10
+  ;; 12 14 16: single-stream T = 1/2/4/8 plus the hb = T/2 halves of decode buckets T = 12..32).
   (def- alloc-dec-bufs! ((ss (list rt/RtSession)) (ql i64) (rs (list i64)) (m any) (hs (list (list i64))))
     -> (pair any (list (list i64))) (!io !net !try)
     (if (null rs) (cons m hs)
@@ -977,17 +999,24 @@
     (let ((base (filter-le (list 1 16 32 64) max-rr nil)))
       (if (in-i64-list-p max-rr base) base (append base (list max-rr)))))
 
-  ;; Executes the smallest pre-compiled head batch in hmap covering nl logit rows.
+  ;; Executes the smallest pre-compiled head batch in hmap covering nl logit rows, failing closed (never
+  ;; skipping the head and returning stale tokens) when no bucket in rrs, or no compiled batch, covers nl.
   (def tp4-run-head-map! ((ss (list rt/RtSession)) (hmap any) (rrs (list i64)) (nl i64)) -> bool (!io !net !try)
     (if (fx<= nl 0) t
       (let ((rb (tp4-bucket-of rrs nl)))
-        (tp4-batch-run! ss (get hmap rb)))))
+        (if (or (fx< rb 0) (not (has hmap rb)))
+          (error (cat "tp4_awq_engine: no head bucket covers " (str nl) " logit rows (buckets " (csv rrs) ")"))
+          (tp4-batch-run! ss (get hmap rb))))))
 
   ;; Appends one non-blocking SHM_DMA_AR_ASYNC op onto acc, padding < 256 KiB slices up to 256 KiB
-  ;; when proj capacity cap permits so small decode/mixed halves stay on AVX-512 full-duplex DMA.
+  ;; when proj capacity cap permits so small decode/mixed halves stay on AVX-512 full-duplex DMA;
+  ;; fails closed when n is outside [1, cap] so a padded slice can never run past the proj buffer.
   (def tp4-batch-dma-ar-add ((acc (list (list str))) (h (list i64)) (n i64) (cap i64)
                              (wev (list i64)) (dev (list i64))) -> (list (list str))
-    (let* ((np (if (fx>= cap 131072) (imax n 131072) n))
+    (let* ((_chk (if (or (fx< n 1) (fx> n cap))
+                   (error (cat "tp4_awq_engine: DMA AR slice " (str n) " outside [1, " (str cap) "]"))
+                   t))
+           (np (if (fx>= cap 131072) (imax n 131072) n))
            (a1 (tp4-batch-add4 acc (cmds4 r (cat "EVENT_RECORD " (str (nth r wev)) " 0")))))
       (tp4-batch-add4 a1 (cmds4 r
         (j (list "SHM_DMA_AR_ASYNC" 0 (nth r h) (nth r h) "sum" (nth r wev) (nth r dev) 0 np))))))
@@ -1267,13 +1296,20 @@
         t
         (error (cat "tp4_awq_engine: SV_PREP fault err=" (str vs))))))
 
-  ;; Reads one SV_GET_I32 reply line from rank 0's socket fd0.
-  (def- recv-toks0! ((fd0 i64) (rid str)) -> (list i64) (!net !try)
-    (let ((ln (s/rstrip-nl (unix-read-line-bounded fd0 65536 30000)))
-          (okp (cat "OK " rid " ")))
+  ;; Reads one raw reply line from rank 0's socket fd0 (transport errors only; payload is not checked).
+  (def- recv-line0! ((fd0 i64)) -> str (!net !try)
+    (s/rstrip-nl (unix-read-line-bounded fd0 65536 30000)))
+
+  ;; Parses an "OK <rid> <csv>" SV_GET_I32 reply line into token ids, failing closed on any other reply.
+  (def- parse-toks-line ((ln str) (rid str)) -> (list i64)
+    (let ((okp (cat "OK " rid " ")))
       (if (s/starts-with ln okp)
         (parse-csv-i (sub ln (len okp) (len ln)))
         (error (cat "tp4_awq_engine: tok read failed: " ln)))))
+
+  ;; Reads and parses one SV_GET_I32 reply line from rank 0's socket fd0.
+  (def- recv-toks0! ((fd0 i64) (rid str)) -> (list i64) (!net !try)
+    (parse-toks-line (recv-line0! fd0) rid))
 
   ;; Downloads nl winning token IDs from rank 0's tok handle.
   (def- read-toks0! ((ss (list rt/RtSession)) (tok0 i64) (nl i64)) -> (list i64) (!io !net !try)
@@ -1283,7 +1319,8 @@
              (_w (unix-write-bounded fd0 (cat "V1 " rid " SV_GET_I32 " (str tok0) " " (str nl) "\n") 30000)))
         (recv-toks0! fd0 rid))))
 
-  ;; Pipelined dual-half token read from rank 0 (1 RTT when both halves emit logits).
+  ;; Pipelined dual-half token read from rank 0 (1 RTT when both halves emit logits); both reply lines are
+  ;; always read before either is parsed, so an error reply on the first never desyncs rank 0's socket.
   (def tp4-read-toks0-pair! ((ss (list rt/RtSession)) (tok0 i64) (nl0 i64) (tok1 i64) (nl1 i64))
     -> (list i64) (!io !net !try)
     (cond
@@ -1296,9 +1333,9 @@
               (wire (cat "V1 " r0 " SV_GET_I32 " (str tok0) " " (str nl0) "\n"
                          "V1 " r1 " SV_GET_I32 " (str tok1) " " (str nl1) "\n"))
               (_w (unix-write-bounded fd0 wire 30000))
-              (t0 (recv-toks0! fd0 r0))
-              (t1 (recv-toks0! fd0 r1)))
-         (append t0 t1)))))
+              (l0 (recv-line0! fd0))
+              (l1 (recv-line0! fd0)))
+         (append (parse-toks-line l0 r0) (parse-toks-line l1 r1))))))
 
   ;; True iff segs is a pure-decode batch (all segments have 1 token and count <= 32).
   (def- pure-decode-p ((segs (list any)) (cnt i64)) -> bool
