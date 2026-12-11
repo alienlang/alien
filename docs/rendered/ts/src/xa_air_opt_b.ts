@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 180 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -5198,7 +5198,8 @@ export function xaAirOptGvnBranchLb1(term: unknown, av: unknown, tests: unknown,
 
 /**
  * True when every variable link from `op` through single-pred params / `h.check` / `h.refine` to its defining box
- * has `use-cnt == 1`, ensuring no sibling return slot, closure, or data structure observes the box's `eq` identity.
+ * has `use-cnt == 1` and is not `rt_b_f64` (which returns an existing boxed `f64` input unchanged), ensuring no
+ * sibling return slot, closure, or data structure observes the box's `eq` identity.
  */
 // local
 function xaAirIpaChainUniqP(op: unknown, vt: unknown, blocks: unknown, inc1: unknown, uc: unknown, fuel: bigint): boolean {
@@ -5215,7 +5216,7 @@ function xaAirIpaChainUniqP(op: unknown, vt: unknown, blocks: unknown, inc1: unk
       const args = (inc1.get(xaAirBlkName(blk)) ?? null);
       const j = ((args === null) ? -1n : xaAirIpaParamIdx(xaAirBlkParams(blk), nm, 0n));
       if (((j < 0n) || (j >= xaListLen(args)))) {
-        return true;
+        return null;
       } else {
         return xaAirIpaChainUniqP(nth(j, args), vt, blocks, inc1, uc, al_wrap((fuel - 1n)));
       }
@@ -5224,10 +5225,16 @@ function xaAirIpaChainUniqP(op: unknown, vt: unknown, blocks: unknown, inc1: unk
       const args = ((ins === null) ? null : xaAirInstArgs(ins));
       const src = (al_equal(dop, "h.check") ? nth(1n, args) : head(args));
       if ((src === null)) {
-        return true;
+        return null;
       } else {
         return xaAirIpaChainUniqP(src, vt, blocks, inc1, uc, al_wrap((fuel - 1n)));
       }
+    } else if (al_equal(dop, "call.rt")) {
+      const ins = xaAirIpaDefInst(nm, vt, blocks);
+      const args = ((ins === null) ? null : xaAirInstArgs(ins));
+      return al_bool((!(pairp(args) &&
+        al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
+        al_equal(al_str(xaAirVOpArg1(head(args))), "rt_b_f64"))));
     } else {
       return true;
     }
@@ -5242,6 +5249,30 @@ export function xaAirIpaFreshCls(op: unknown, ctx: unknown): unknown {
     return sym("fresh");
   } else {
     return sym("f64");
+  }
+}
+
+/** True when no subsequent `h.refine` in `insts[i..n)` would remain pinned after folding an earlier `h.refine` to `h.const`. */
+export function xaAirOptHRefinePrefixOkP(insts: unknown, i: unknown, n: unknown, cvalM: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = xaAirInstOp(ins);
+    const opstr = (stringp(op) ? op : al_str(op));
+    if ((!(al_equal(opstr, "h.refine")))) {
+      return true;
+    } else {
+      const dsts = xaAirInstDsts(ins);
+      const d0 = (pairp(dsts) ? xaAirVDstName(head(dsts)) : null);
+      const args = xaAirInstArgs(ins);
+      const cv = ((stringp(d0) && pairp(args)) ? xaAirOptHResolveCval(head(args), cvalM) : null);
+      if ((pairp(cv) && al_eq(head(cv), sym("fix")) && (xaAirInstAttrs(ins) === null))) {
+        return xaAirOptHRefinePrefixOkP(insts, al_wrap((i + 1n)), n, mapPut(cvalM, d0, cv));
+      } else {
+        return null;
+      }
+    }
   }
 }
 

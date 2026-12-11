@@ -1889,19 +1889,53 @@ fn xa_be_wasm_gd_match_sub104(b_sub: Val, v: Val, err: Val, bmap: Val, uc: Val) 
                     xa_air_blk_params(b120).is_none() &&
                     (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(b120), "handler"))))) &&
                     (xa_air_v_ninsts(xa_air_blk_insts(b120)) == 1) &&
-                    (xa_air_term_op(xa_air_blk_term(b120)).to_string() == "br")) {
+                    (!xa_air_blk_term(b120).is_none())) {
                     let j0 = xa_air_v_inst_at(xa_air_blk_insts(b120), 0);
                     let c2 = xa_be_wasm_gd_dst(j0);
                     let ja = xa_air_inst_args(j0);
-                    let jta = xa_air_term_args(xa_air_blk_term(b120));
-                    let f2 = if (al_truthy(&(c2)) &&
-                            (uc.get(c2) == 1) &&
+                    let jtm = xa_air_blk_term(b120);
+                    let jop = xa_air_term_op(jtm).to_string();
+                    let jta = xa_air_term_args(jtm);
+                    let eq120 = if al_truthy(&(c2)) {
+                        (
                             (xa_air_inst_op(j0).to_string() == "l.eq") &&
-                            (xa_list_len(ja) == 2) &&
-                            al_eq(xa_air_v_op_tag(nth(0, ja)), sym("var")) &&
-                            (xa_air_v_op_arg1(nth(0, ja)) == sv) &&
-                            al_eq(xa_air_v_op_tag(nth(1, ja)), sym("imm-i")) &&
-                            (xa_air_v_op_arg1(nth(1, ja)) == 120) &&
+                            (
+                                (xa_list_len(ja) == 2) &&
+                                (
+                                    al_eq(xa_air_v_op_tag(nth(0, ja)), sym("var")) &&
+                                    (
+                                        (xa_air_v_op_arg1(nth(0, ja)) == sv) &&
+                                        (al_eq(xa_air_v_op_tag(nth(1, ja)), sym("imm-i")) && (xa_air_v_op_arg1(nth(1, ja)) == 120))
+                                    )
+                                )
+                            )
+                        )
+                    } else {
+                        None
+                    };
+                    let jmp_err = if al_truthy(&(eq120)) {
+                        (
+                            (svu == 2) &&
+                            (
+                                uc.get(c2).is_none() &&
+                                (
+                                    (jop == "jump") &&
+                                    (
+                                        (xa_list_len(jta) == 1) &&
+                                        (
+                                            al_eq(head(head(jta)), sym("blk-ref")) &&
+                                            ((nth(1, head(jta)) == err) && (nth(2, head(jta))).is_none())
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    } else {
+                        None
+                    };
+                    let f2 = if (al_truthy(&(eq120)) &&
+                            (uc.get(c2) == 1) &&
+                            (jop == "br") &&
                             (xa_list_len(jta) == 3) &&
                             al_eq(xa_air_v_op_tag(nth(0, jta)), sym("var")) &&
                             (xa_air_v_op_arg1(nth(0, jta)) == c2) &&
@@ -1912,7 +1946,9 @@ fn xa_be_wasm_gd_match_sub104(b_sub: Val, v: Val, err: Val, bmap: Val, uc: Val) 
                     } else {
                         None
                     };
-                    if f2.is_none() {
+                    if al_truthy(&(jmp_err)) {
+                        ok_nm
+                    } else if f2.is_none() {
                         None
                     } else if (svu == 2) {
                         if ((f2 == err) || al_truthy(&(xa_be_wasm_gd_jump_only_p(bmap.get(f2), err)))) {
@@ -2255,14 +2291,16 @@ fn xa_be_wasm_gd_match_adt(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) -> 
                 let tb = xa_be_wasm_gd_dst(t1);
                 let ta_v = xa_be_wasm_gd_dst(t2);
                 let ct0 = xa_be_wasm_gd_dst(t3);
+                let cse_ct = (if al_truthy(&(ct0)) { (uc.get(ct0) == 4) } else { None });
+                let lb1_ct = (if al_truthy(&(ct0)) { (uc.get(ct0) == 1) } else { None });
                 let blo = if (al_truthy(&(tv)) &&
                         al_truthy(&(tb)) &&
                         al_truthy(&(ta_v)) &&
                         al_truthy(&(ct0)) &&
                         (uc.get(tv) == 4) &&
                         (uc.get(tb) == 4) &&
-                        (uc.get(ta_v) == 2) &&
-                        (uc.get(ct0) == 4) &&
+                        ((al_truthy(&(cse_ct)) && (uc.get(ta_v) == 2)) ||
+                            (al_truthy(&(lb1_ct)) && ((uc.get(ta_v) == 3) || (uc.get(ta_v) == 4)))) &&
                         (xa_air_inst_op(t0).to_string() == "l.load") &&
                         (xa_air_v_op_arg1(nth(0, xa_air_inst_args(t0))) == "val") &&
                         al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(t0))), sym("var")) &&
@@ -2309,9 +2347,14 @@ fn xa_be_wasm_gd_match_adt(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) -> 
                             (xa_list_len(lota) == 3) &&
                             (xa_air_v_op_arg1(nth(0, lota)) == clo) &&
                             (nth(2, nth(1, lota))).is_none() &&
-                            (xa_list_len(lo_fa) == 1) &&
-                            al_eq(xa_air_v_op_tag(head(lo_fa)), sym("var")) &&
-                            (xa_air_v_op_arg1(head(lo_fa)) == ct0)) {
+                            al_truthy(&(if al_truthy(&(cse_ct)) {
+                                (
+                                    (xa_list_len(lo_fa) == 1) &&
+                                    (al_eq(xa_air_v_op_tag(head(lo_fa)), sym("var")) && (xa_air_v_op_arg1(head(lo_fa)) == ct0))
+                                )
+                            } else {
+                                lo_fa.is_none()
+                            }))) {
                         bmap.get(nth(1, nth(1, lota)))
                     } else {
                         None
@@ -2342,9 +2385,14 @@ fn xa_be_wasm_gd_match_adt(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) -> 
                             (xa_air_v_op_arg1(nth(0, hita)) == chi) &&
                             (nth(2, nth(1, hita))).is_none() &&
                             (bj_nm == nth(1, nth(2, lota))) &&
-                            (xa_list_len(hi_fa) == 1) &&
-                            al_eq(xa_air_v_op_tag(head(hi_fa)), sym("var")) &&
-                            (xa_air_v_op_arg1(head(hi_fa)) == ct0) &&
+                            al_truthy(&(if al_truthy(&(cse_ct)) {
+                                (
+                                    (xa_list_len(hi_fa) == 1) &&
+                                    (al_eq(xa_air_v_op_tag(head(hi_fa)), sym("var")) && (xa_air_v_op_arg1(head(hi_fa)) == ct0))
+                                )
+                            } else {
+                                hi_fa.is_none()
+                            })) &&
                             al_truthy(&(xa_be_wasm_gd_adt_slow_ok_p(
                                 bmap.get(nth(1, nth(2, tta))),
                                 bmap.get(bj_nm),

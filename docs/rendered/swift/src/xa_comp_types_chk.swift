@@ -3319,7 +3319,8 @@ func xaInferTypesModChkSubset(_ mod: Any?, _ chkNames: Any?) -> Any? {
                     (strictP != nil ||
                         xaSbHasP(" ?has_gen", st0) != nil ||
                         xaSbHasP(" ?has_ho", st0) != nil ||
-                        xaSbHasP(" ?has_ho_strong", st0) != nil) &&
+                        xaSbHasP(" ?has_ho_strong", st0) != nil ||
+                        (xaNteNeededP(st0) != nil && (xaSbHasP(" ?nt_erased", st0)) == nil)) &&
                     (st0 == nil || (xaSbHasP(" ?o2_transformed", st0)) == nil))))
         let ut0 = xaCmodUtbl(mod)
         let msets = ({
