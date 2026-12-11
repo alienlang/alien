@@ -6957,7 +6957,7 @@ function xaBeWasmEmitSlotOp(ins, op, d0, fx_2, mc, acc) {
     ),
     "l.fix.word"(
       (
-        (!(xaAirVGetAttr(xaAirInstAttrs(ins), "tag0") === null))
+        al_truthy(xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0"))
           ? xaBeWasmMove(ins, fx_2, mc, acc)
           : (() => {
             const r = xaBeWasmOp(head(args), 126n, null, fx_2, mc, xaBeWasmSlotPre(sk, fx_2, acc));

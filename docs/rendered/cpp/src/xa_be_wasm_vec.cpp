@@ -3395,7 +3395,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto dst1 = [&]() -> AlVal {
       if (al_is_pair(ds) &&
         al_is_null(al_tail(ds)) &&
-        al_truthy(xa_be_wasm_treeable_inst_p(op, xa_air_v_dst_type(al_head(ds))))) {
+        al_truthy(xa_be_wasm_treeable_inst_p(op, xa_air_v_dst_type(al_head(ds)))) &&
+        (!(al_equal(op, "l.fix.word") &&
+          (!(al_is_null(xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0")))) &&
+          (!(al_truthy(xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "tag0"))))))) {
         const auto nm = xa_air_v_dst_name(al_head(ds));
         return al_list(
           al_put(al_nth(int64_t{0}, dst), nm, bi),

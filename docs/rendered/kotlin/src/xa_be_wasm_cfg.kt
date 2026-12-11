@@ -1325,7 +1325,7 @@ private fun xaBeWasmMchkAffInst(ins: Any?, aff: Any?): Any? {
             (op == "l.val.bits" ||
                 op == "l.val.from.i64" ||
                 op == "l.mov" ||
-                (op == "l.fix.word" && (xaAirVGetAttr(xaAirInstAttrs(ins), "tag0")) != null)) -> {
+                (op == "l.fix.word" && xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0") != null)) -> {
                 if (pairp(args) && xaAirVOpTag(args.first) == "var") {
                     val vn = xaAirVOpArg1(args.first).toString()
                     val p = aff[vn]
