@@ -2018,6 +2018,78 @@
       (xaire-st-check "66b.html_special_error_order" m66 "hs_err" nil 10000 nil 'done
         "(values #(err \"Expected string\") #(err \"Index out of bounds\"))"))))
 
+;; Runs self-test cases `67a`..`67d`: map-fold tailcall ret-guard frame preservation and failure trapping,
+;; v.fma lane-count mismatch trap, and arena evacuation preserving builtin-closure dispatch tags.
+(def- xaire-tests-22-audit ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let ((m67a "(air-module m67a
+                 (func id_fn ((x val)) -> (val)
+                   (block entry ((x val)) (ret x)))
+                 (func cb_ok ((acc val) (k val) (v val)) -> (val)
+                   (block entry ((acc val) (k val) (v val))
+                     (= s (h.add acc v))
+                     (tailcall (sym id_fn) s (attr ret-guard \"fix\"))))
+                 (func xa_main () -> (val)
+                   (block entry ()
+                     (= m0 (call.rt (sym rt_b_make_map)))
+                     (= k1 (h.const (str \"a\"))) (= v1 (h.const 1))
+                     (= k2 (h.const (str \"b\"))) (= v2 (h.const 2))
+                     (= k3 (h.const (str \"c\"))) (= v3 (h.const 3))
+                     (= m1 (call.rt (sym rt_b_map_put) m0 k1 v1))
+                     (= m2 (call.rt (sym rt_b_map_put) m1 k2 v2))
+                     (= m3 (call.rt (sym rt_b_map_put) m2 k3 v3))
+                     (= clo (h.clo.new cb_ok))
+                     (= z (h.const 0))
+                     (= r (call.rt (sym rt_b_map_fold) clo z m3))
+                     (ret r))))")
+        (m67b "(air-module m67b
+                 (func bad_fn ((x val)) -> (val)
+                   (block entry ((x val)) (= s (h.const (str \"oops\"))) (ret s)))
+                 (func cb_bad ((acc val) (k val) (v val)) -> (val)
+                   (block entry ((acc val) (k val) (v val))
+                     (= s (h.add acc v))
+                     (tailcall (sym bad_fn) s (attr ret-guard \"fix\"))))
+                 (func thunk () -> (val)
+                   (block entry ()
+                     (= m0 (call.rt (sym rt_b_make_map)))
+                     (= k1 (h.const (str \"a\"))) (= v1 (h.const 1))
+                     (= m1 (call.rt (sym rt_b_map_put) m0 k1 v1))
+                     (= clo (h.clo.new cb_bad))
+                     (= z (h.const 0))
+                     (= r (call.rt (sym rt_b_map_fold) clo z m1))
+                     (ret r)))
+                 (func xa_main () -> (val)
+                   (block entry ()
+                     (= th (h.clo.new thunk))
+                     (= r (call.rt (sym rt_b_xa_try) th))
+                     (ret r))))")
+        (m67c "(air-module m67c
+                 (func xa_main () -> (val)
+                   (block entry ()
+                     (= f1 (h.const (f 1.0)))
+                     (= v4 (v.broadcast (vec f64 4) f1))
+                     (= v2 (v.broadcast (vec f64 2) f1))
+                     (= r (v.fma v4 v2 v2))
+                     (ret r))))")
+        (m67d "(air-module m67d
+                 (func + ((a val) (b val)) -> (val)
+                   (block entry ((a val) (b val)) (= c (h.const 999)) (ret c)))
+                 (func xa_main () -> (val)
+                   (block entry ()
+                     (h.arena.enter)
+                     (= b (call.rt (sym rt_b_string_to_number) (str \"9223372036854775807\")))
+                     (= c (h.clo.new __xa_b_+ b))
+                     (= ev (h.arena.exit c))
+                     (= one (h.const 1))
+                     (= r (call.clo ev one))
+                     (ret r))))"))
+    (->> acc
+      (xaire-st-check "67a.map_fold_tail_retguard_ok" m67a "xa_main" nil 20000 nil 'done "6")
+      (xaire-st-check "67b.map_fold_tail_retguard_trap" m67b "xa_main" nil 20000 nil 'done
+        "#(err \"ret-guard failed: expected fix\")")
+      (xaire-st-check "67c.simd_vfma_lane_mismatch" m67c "xa_main" nil 10000 nil 'trap "type")
+      (xaire-st-check "67d.arena_evac_builtin_clo_caps" m67d "xa_main" nil 10000 nil 'done
+        "9223372036854775808"))))
+
 ;; Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 ;; fact-check, and privileged-op regression suite.
 (def xaire-run-all-self-tests () -> xaae-st-list (!io !try)
@@ -2043,6 +2115,7 @@
     (xaire-tests-19)
     (xaire-tests-20-t21)
     (xaire-tests-21-html)
+    (xaire-tests-22-audit)
     reverse))
 
 ;; Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
