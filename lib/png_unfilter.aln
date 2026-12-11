@@ -499,12 +499,37 @@
         ((or (fx= (byte raw pos) 0) (and (fx= (byte raw pos) 2) (not has-prev)))
          (res/Ok (sub raw (fx+ pos 1) (fx+ (fx+ pos 1) rb))))
         (t
-         (let* (((buf0 !u8-vec) (u8-vec-make (if has-prev (fxshl rb 1) rb) 0))
-                (psrc (if has-prev (if (fx= (len prev) rb) prev (sub prev 0 rb)) ""))
-                ((buf1 !u8-vec) (if has-prev (u8-vec-copy-str buf0 0 psrc) buf0))
-                (row-off (if has-prev rb 0))
-                ((buf2 !u8-vec) (unfilter-str-to-u8-unchecked! raw pos buf1 row-off 0 has-prev rb bpp)))
-           (res/Ok (bytes-from-tvec (freeze-u8 buf2) row-off rb)))))))
+         (let* ((ft (byte raw pos))
+                (need-prev (and has-prev (fx>= ft 2))))
+           (if (and need-prev (fx> rb 134217728))
+             (res/Ok (bytes-from-tvec (freeze-u8 (unfilter-wide-str-row raw (fx+ pos 1) prev ft bpp 0 rb (u8-vec-make rb 0))) 0 rb))
+             (let* (((buf0 !u8-vec) (u8-vec-make (if need-prev (fxshl rb 1) rb) 0))
+                    (psrc (if need-prev (if (fx= (len prev) rb) prev (sub prev 0 rb)) ""))
+                    ((buf1 !u8-vec) (if need-prev (u8-vec-copy-str buf0 0 psrc) buf0))
+                    (row-off (if need-prev rb 0))
+                    ((buf2 !u8-vec) (unfilter-str-to-u8-unchecked! raw pos buf1 row-off 0 need-prev rb bpp)))
+               (res/Ok (bytes-from-tvec (freeze-u8 buf2) row-off rb)))))))))
+
+  ;; Single-buffer fallback for exotic >128 MiB scanlines where a 2*rb scratch vector exceeds the 256 MiB u8-vec cap.
+  (def- unfilter-wide-str-row ((raw str) (soff i64) (prev str) (ft i64) (bpp i64)
+                               (i i64) (rb i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i rb)
+      dst
+      (let* ((x (byte raw (fx+ soff i)))
+             (a (if (fx>= i bpp) (u8-vec-ref dst (fx- i bpp)) 0))
+             (b (byte prev i))
+             (c (if (fx>= i bpp) (byte prev (fx- i bpp)) 0))
+             (p (cond
+                  ((fx= ft 2) b)
+                  ((fx= ft 3) (fxshr (fx+ a b) 1))
+                  (t (let* ((p0 (fx- (fx+ a b) c))
+                            (pa (let ((d (fx- p0 a))) (if (fx< d 0) (fx- 0 d) d)))
+                            (pb (let ((d (fx- p0 b))) (if (fx< d 0) (fx- 0 d) d)))
+                            (pc (let ((d (fx- p0 c))) (if (fx< d 0) (fx- 0 d) d))))
+                       (cond ((and (fx<= pa pb) (fx<= pa pc)) a)
+                             ((fx<= pb pc) b)
+                             (t c)))))))
+        (unfilter-wide-str-row raw soff prev ft bpp (fx+ i 1) rb (u8-vec-set dst i (fxand (fx+ x p) 255))))))
 
   ;; Direct SWAR Up unfilter from u8-vec raw[si..end) into dst[di..) reading prev from dst[pi..).
   (def- u8-up-u8! ((raw u8-vec) (si i64) (end i64) (dst !u8-vec) (di i64) (pi i64)) -> !u8-vec
