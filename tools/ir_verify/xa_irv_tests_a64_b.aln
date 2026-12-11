@@ -1672,6 +1672,14 @@
           (list "a64-neg-ic-ivau-x28" (xav-fs-a64-v2-dump '((ic-ivau 28) (ret))) nil "forbidden ic-ivau from x28")
           (list "a64-neg-dc-cvac-tc" (xav-fs-a64-v2-dump '((mov-rr 0 28) (dc-cvac 0) (ret))) nil "TC/unknown pointer")
           (list "a64-neg-dc-civac-tc" (xav-fs-a64-v2-dump '((add-i 0 28 16) (dc-civac 0) (ret))) nil "TC/unknown pointer")
+          (list "a64-pos-dc-cvac-sp-derived"
+                (xav-fs-a64-v2-dump '((add-i 0 31 0) (dc-cvac 0) (movz 0 7 0) (ret))) t nil)
+          (list "a64-neg-dc-ivac-x29-frame"
+                (xav-fs-a64-v2-dump '((stp-pre 29 30 31 -2) (mov-rr 29 31) (dc-ivac 29) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                nil "frame pointer x29")
+          (list "a64-neg-dc-ivac-sp-derived"
+                (xav-fs-a64-v2-dump '((add-i 0 31 0) (dc-ivac 0) (ret)))
+                nil "frame/stack/TC/unknown pointer")
           (list "a64-neg-dc-ivac-unk" (xav-fs-a64-v2-dump '((add-r 0 28 1) (dc-ivac 0) (ret))) nil "TC/unknown pointer")
           (list "a64-neg-ic-ivau-unk" (xav-fs-a64-v2-dump '((add-r 0 28 1) (ic-ivau 0) (ret))) nil "TC/unknown pointer")
           (list "a64-neg-hvc-1" (xav-fs-a64-v2-dump '((hvc 1) (ret))) nil "only #0 allowed")
@@ -1763,17 +1771,22 @@
                    (list "bind-auto-air" air-ok t nil))
              rt-a nil nil))))))
 
-;; Test CLI flag guards: --target/--arch disagreement or freestanding override (L1) and --allow-priv-isa without --strict-unpriv (L2).
+;; Test CLI flag guards: --target/--arch disagreement or freestanding override (L1), --allow-priv-isa / *-none --target
+;; requiring --strict-unpriv (L2/L-b), and duplicate --target / --arch rejection (L-c).
 (def- xav-fs-test-cli-guards () -> (? str)
-  (let ((c1 (xav-parse-args-loop '("--target" "x86-64-none" "--arch" "aarch64") (xav-default-cfg)))
-        (c2 (xav-parse-args-loop '("--arch" "aarch64" "--target" "x86-64-none") (xav-default-cfg)))
-        (c3 (xav-parse-args-loop '("--target" "x86-64-none" "--arch" "x86-64") (xav-default-cfg)))
-        (c4 (xav-parse-args-loop '("--arch" "x86-64" "--target" "x86-64-none") (xav-default-cfg)))
+  (let ((c1 (xav-parse-args-loop '("--target" "x86-64-none" "--arch" "aarch64" "--strict-unpriv") (xav-default-cfg)))
+        (c2 (xav-parse-args-loop '("--arch" "aarch64" "--target" "x86-64-none" "--strict-unpriv") (xav-default-cfg)))
+        (c3 (xav-parse-args-loop '("--target" "x86-64-none" "--arch" "x86-64" "--strict-unpriv") (xav-default-cfg)))
+        (c4 (xav-parse-args-loop '("--arch" "x86-64" "--target" "x86-64-none" "--strict-unpriv") (xav-default-cfg)))
         (c5 (xav-parse-args-loop '("--target" "x86_64-linux" "--arch" "aarch64") (xav-default-cfg)))
         (c6 (xav-parse-args-loop '("--target" "x86_64-linux" "--arch" "x86-64") (xav-default-cfg)))
         (c7 (xav-parse-args-loop '("--allow-priv-isa") (xav-default-cfg)))
         (c8 (xav-parse-args-loop '("--target" "aarch64-none" "--allow-priv-isa") (xav-default-cfg)))
-        (c9 (xav-parse-args-loop '("--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa") (xav-default-cfg))))
+        (c9 (xav-parse-args-loop '("--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa") (xav-default-cfg)))
+        (c10 (xav-parse-args-loop '("--target" "x86-64-none") (xav-default-cfg)))
+        (c11 (xav-parse-args-loop '("--target" "aarch64-none") (xav-default-cfg)))
+        (c12 (xav-parse-args-loop '("--target" "x86-64-none" "--target" "aarch64-none" "--strict-unpriv") (xav-default-cfg)))
+        (c13 (xav-parse-args-loop '("--arch" "x86-64" "--arch" "aarch64") (xav-default-cfg))))
     (cond
       ((car c1) "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed")
       ((car c2) "fs-irv L1 failed: --arch aarch64 --target x86-64-none unexpectedly parsed")
@@ -1785,6 +1798,10 @@
       ((car c7) "fs-irv L2 failed: bare --allow-priv-isa unexpectedly parsed")
       ((car c8) "fs-irv L2 failed: --allow-priv-isa without --strict-unpriv unexpectedly parsed")
       ((null (car c9)) "fs-irv L2 failed: --strict-unpriv --allow-priv-isa rejected")
+      ((car c10) "fs-irv L-b failed: --target x86-64-none without --strict-unpriv unexpectedly parsed")
+      ((car c11) "fs-irv L-b failed: --target aarch64-none without --strict-unpriv unexpectedly parsed")
+      ((car c12) "fs-irv L-c failed: duplicate --target unexpectedly parsed")
+      ((car c13) "fs-irv L-c failed: duplicate --arch unexpectedly parsed")
       (t nil))))
 
 ;; Run all Wave-2a freestanding target, dump-root ISA binding, and `--strict-unpriv --allow-priv-isa` regression tests.
