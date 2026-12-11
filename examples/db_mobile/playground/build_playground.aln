@@ -1,0 +1,355 @@
+#!/usr/bin/env alien-run
+;;; examples/db_mobile/playground/build_playground.aln -- Builds the AlienDB Mobile Interactive Web Playground bundle.
+;;; Validates checkout-contained non-symlink sources, compiles profile_full.wasm and profile_seal.wasm into a fresh
+;;; staging directory, verifies the exact 11-file bundle, and atomically replaces --out-dir (refusing symlinks).
+
+(import cli :as cli)
+(import json :as json)
+(import sh :as sh)
+(import str :as s)
+
+;; Declare CLI flags for the playground bundle builder.
+(def- build-options ()
+  (list (list "out-dir" 'str "-o" "" "Output directory (default build/db-mobile-pages)")
+        (list "alien-bin" 'str "" "" "Path to build/alien compiler binary")
+        (list "help" 'flag "-h" nil "Show usage")))
+
+;; Locate Alien checkout root containing lib/db_mobile/profile_full.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_full.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Abort with a clear message when condition ok is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "build_playground: " msg))))
+
+;; Return the exact 11 filenames expected inside every built playground bundle.
+(def- expected-bundle-files () -> (list str)
+  (list "index.html" "playground.css" "playground_app.mjs" "index.mjs"
+        "worker.mjs" "wasm_bridge.mjs" "opfs_adapter.mjs" "admp_codec.mjs"
+        "profile_full.wasm" "profile_seal.wasm" "playground_manifest.json"))
+
+;; Convert raw SHA-256 bytes into a 64-character lowercase hexadecimal digest.
+(def- bytes-to-hex-loop ((b str) (i i64) (n i64) (sb any)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((v (byte b i))
+           (hx "0123456789abcdef"))
+      (bytes-to-hex-loop b (fx+ i 1) n
+                         (strbuf-push-byte! (strbuf-push-byte! sb (byte hx (fxshr v 4)))
+                                            (byte hx (fxand v 15)))))))
+
+;; Compute lowercase hex SHA-256 digest of a byte string.
+(def- sha256-hex ((raw str)) -> str
+  (let ((h (sha256 raw)))
+    (bytes-to-hex-loop h 0 (len h) (strbuf-new 64))))
+
+;; Join a list of non-empty strings with separator sep.
+(def- join-str ((xs (list str)) (sep str) (acc str)) -> str
+  (cond
+    ((null xs) acc)
+    ((equal (car xs) "") (join-str (cdr xs) sep acc))
+    ((equal acc "") (join-str (cdr xs) sep (car xs)))
+    (t (join-str (cdr xs) sep (cat acc sep (car xs))))))
+
+;; Check whether canonical path child lies strictly inside canonical directory canon-root.
+(def- inside-root-p ((canon-root str) (child str)) -> bool
+  (let ((pfx (cat canon-root "/")))
+    (and (fx> (len child) (len pfx)) (string-eq-at child 0 pfx))))
+
+;; Verify src-path is a regular non-symlink file strictly inside canon-root.
+(def- verify-source-file ((canon-root str) (src-path str)) -> str (!fs-ro !exec)
+  (need (not (sh/symlink-p src-path)) (cat "source path must not be a symlink: " src-path))
+  (need (sh/file-p src-path) (cat "missing regular source file: " src-path))
+  (let ((rp (sh/realpath-existing src-path)))
+    (need (and (stringp rp) (inside-root-p canon-root rp))
+          (cat "source escapes checkout root: " src-path))
+    rp))
+
+;; Walk every prefix of absolute path p[pos..n) and reject any existing symlink component.
+(def- reject-symlink-prefix-loop ((p str) (pos i64) (n i64)) -> bool !fs-ro
+  (if (fx>= pos n)
+    t
+    (let* ((sl (bytes-find-byte p pos 47))
+           (end (if (fx< sl 0) n sl))
+           (nxt (if (fx< sl 0) n (fx+ sl 1)))
+           (pref (if (fx> end 0) (sub p 0 end) "/"))
+           (st (sys-lstat pref)))
+      (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))
+        (error (cat "build_playground: symlink component forbidden in output path: " pref))
+        (reject-symlink-prefix-loop p nxt n)))))
+
+;; Validate out-dir path has no symlinked components and is not a non-directory entry.
+(def- validate-out-dir-path ((raw-out str)) -> str !fs-ro
+  (let ((abs-out (sh/abs-path raw-out)))
+    (need (and (stringp abs-out) (fx> (len abs-out) 1)) (cat "invalid output path: " raw-out))
+    (reject-symlink-prefix-loop abs-out 1 (len abs-out))
+    (let ((st (sys-lstat abs-out)))
+      (if (not (null st))
+        (need (fx= (fxand (nth 2 st) 61440) 16384)
+              (cat "output path exists and is not a regular directory: " abs-out))
+        t))
+    abs-out))
+
+;; Measure gzip -9 byte size of path when gzip is installed; return -1 if gzip is unavailable.
+(def- measure-gzip9 ((gz-bin (? str)) (path str)) -> i64 (!exec !fs-ro !try)
+  (if (null gz-bin)
+    -1
+    (let ((r (sh/exec-cmd (list gz-bin "-9nc" path) "")))
+      (if (fx= (at r 0) 0) (len (at r 1)) -1))))
+
+;; Compile one AlienDB Mobile profile module into stage-dir with shipped Web release flags.
+(def- compile-profile ((canon-root str) (alien-bin str) (stage-dir str)
+                       (prof str) (gz-bin (? str))) -> (tuple i64 str i64) (!io !fs-ro !exec !try)
+  (let* ((lib-dir (sh/path-join canon-root "lib"))
+         (src (verify-source-file canon-root (sh/path-join canon-root (cat "lib/db_mobile/profile_" prof ".aln"))))
+         (fname (cat "profile_" prof ".wasm"))
+         (dst (sh/path-join stage-dir fname))
+         (argv (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib"
+                     "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
+                     "--lib-dir" lib-dir "--file" src "--out-obj" dst))
+         (r (sh/exec-timeout 180 nil argv "")))
+    (if (not (fx= (at r 0) 0))
+      (progn
+        (print-err (cat "[FAIL] build_playground: compile " fname ": " (cat (at r 1) (at r 2))))
+        (vec 1 "" -1))
+      (let* ((raw (read-file dst))
+             (gz (measure-gzip9 gz-bin dst))
+             (sha (sha256-hex raw))
+             (gz-field (if (fx> gz 0) (cat ",\"gzip9_bytes\":" (str gz)) ""))
+             (entry (cat (json/quote-str (cat "profile_" prof)) ":{"
+                         "\"file\":" (json/quote-str fname)
+                         ",\"bytes\":" (str (len raw))
+                         gz-field
+                         ",\"sha256\":" (json/quote-str sha) "}")))
+        (print (cat "  [WASM] " fname ": raw=" (str (len raw)) " B"
+                    (if (fx> gz 0) (cat ", gzip9=" (str gz) " B") "")))
+        (vec 0 entry gz)))))
+
+;; Copy a validated checkout asset into stage-dir and return its manifest JSON field entry.
+(def- copy-asset ((canon-root str) (src str) (stage-dir str) (name str)) -> str (!fs !fs-ro !exec)
+  (let* ((vsrc (verify-source-file canon-root src))
+         (raw (read-file vsrc))
+         (dst (sh/path-join stage-dir name))
+         (_w (write-file dst raw)))
+    (cat (json/quote-str name) ":{\"bytes\":" (str (len raw))
+         ",\"sha256\":" (json/quote-str (sha256-hex raw)) "}")))
+
+;; Read a positive integer metric from a JSON map, or -1 if missing/non-positive.
+(def- read-pos-metric ((m any) (key str)) -> i64
+  (if (and (mapp m) (has m key))
+    (let ((v (json/get-int m key -1)))
+      (if (fx> v 0) v -1))
+    -1))
+
+;; Read a profile's verified wasm32_gzip9_bytes from parsed bench/db_mobile/results_sizes.json, or -1.
+(def- read-size-metric ((profs any) (name str)) -> i64
+  (if (and (mapp profs) (has profs name))
+    (read-pos-metric (get profs name) "wasm32_gzip9_bytes")
+    -1))
+
+;; Read sql.js wasm_gzip_bytes directly from bench/db/results_edge_w10.json (never hardcoded).
+(def- read-sqljs-gzip9 ((canon-root str)) -> i64 (!fs-ro !exec !try)
+  (let ((p (sh/path-join canon-root "bench/db/results_edge_w10.json")))
+    (if (not (sh/file-p p))
+      -1
+      (let* ((vp (verify-source-file canon-root p))
+             (pr (json/parse (read-file vp))))
+        (if (and (car pr) (mapp (cdr pr)) (has (cdr pr) "wasm32_vs_sqljs"))
+          (let ((vs (get (cdr pr) "wasm32_vs_sqljs")))
+            (if (and (mapp vs) (has vs "node"))
+              (let ((nd (get vs "node")))
+                (if (and (mapp nd) (has nd "sql_js"))
+                  (read-pos-metric (get nd "sql_js") "wasm_gzip_bytes")
+                  -1))
+              -1))
+          -1)))))
+
+;; Format one optional integer JSON field when val > 0, or empty string when unavailable.
+(def- opt-int-field ((k str) (val i64)) -> str
+  (if (fx> val 0) (cat (json/quote-str k) ":" (str val)) ""))
+
+;; Build scorecard JSON strictly from checked-in benchmark JSONs and live gzip -9 measurements.
+(def- build-scorecard-json ((canon-root str) (full-gz i64) (seal-gz i64)) -> str (!fs-ro !exec !try)
+  (let* ((sizes-rel "bench/db_mobile/results_sizes.json")
+         (sizes-p (sh/path-join canon-root sizes-rel))
+         (profs (if (sh/file-p sizes-p)
+                  (let* ((vp (verify-source-file canon-root sizes-p))
+                         (pr (json/parse (read-file vp))))
+                    (if (and (car pr) (mapp (cdr pr)) (has (cdr pr) "profiles"))
+                      (get (cdr pr) "profiles")
+                      nil))
+                  nil))
+         (loc-gz (read-size-metric profs "local"))
+         (cor-gz (read-size-metric profs "core"))
+         (src-gz (read-size-metric profs "search"))
+         (ful-gz (if (fx> full-gz 0) full-gz (read-size-metric profs "full")))
+         (sqljs-rel "bench/db/results_edge_w10.json")
+         (sqljs-gz (read-sqljs-gzip9 canon-root))
+         (fields (list (opt-int-field "local_gzip9_bytes" loc-gz)
+                       (opt-int-field "core_gzip9_bytes" cor-gz)
+                       (opt-int-field "search_gzip9_bytes" src-gz)
+                       (opt-int-field "full_gzip9_bytes" ful-gz)
+                       (opt-int-field "seal_gzip9_bytes" seal-gz)
+                       (opt-int-field "sqljs_gzip9_bytes" sqljs-gz)
+                       (if (fx> sqljs-gz 0)
+                         (cat "\"sqljs_source\":" (json/quote-str sqljs-rel))
+                         "")
+                       (if (not (null profs))
+                         (cat "\"sizes_source\":" (json/quote-str sizes-rel))
+                         ""))))
+    (cat "{" (join-str fields "," "") "}")))
+
+;; Verify every expected file exists as a regular non-symlink file inside dir.
+(def- verify-staged-files-loop ((dir str) (xs (list str))) -> bool !fs-ro
+  (if (null xs)
+    t
+    (let* ((fp (sh/path-join dir (car xs)))
+           (st (sys-lstat fp)))
+      (need (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))
+            (cat "staged file missing or non-regular: " (car xs)))
+      (verify-staged-files-loop dir (cdr xs)))))
+
+;; Verify staged directory has exact 11 regular non-symlink entries.
+(def- verify-staged-dir ((dir str)) -> bool !fs-ro
+  (verify-staged-files-loop dir (expected-bundle-files))
+  (let ((ents (sys-readdir dir)))
+    (need (not (null ents)) "unable to read staging directory")
+    (need (fx= (count-non-dots ents 0) 11) "unexpected entry count in staging directory")
+    t))
+
+;; Count directory entries excluding "." and "..".
+(def- count-non-dots ((xs (list str)) (acc i64)) -> i64
+  (cond
+    ((null xs) acc)
+    ((or (equal (car xs) ".") (equal (car xs) "..")) (count-non-dots (cdr xs) acc))
+    (t (count-non-dots (cdr xs) (fx+ acc 1)))))
+
+;; Copy exact bundle files from src-dir into fresh regular dst-dir (fallback when rename crosses filesystems).
+(def- copy-bundle-files-loop ((src-dir str) (dst-dir str) (xs (list str))) -> bool (!fs !fs-ro)
+  (if (null xs)
+    t
+    (let* ((name (car xs))
+           (raw (read-file (sh/path-join src-dir name))))
+      (write-file (sh/path-join dst-dir name) raw)
+      (copy-bundle-files-loop src-dir dst-dir (cdr xs)))))
+
+;; Move verified stage-dir into a sibling directory on the same filesystem as abs-out, then atomically swap.
+(def- atomic-publish-dir ((stage-dir str) (abs-out str)) -> bool (!fs !fs-ro !exec)
+  (let ((parent (sh/dirname abs-out)))
+    (reject-symlink-prefix-loop parent 1 (len parent))
+    (need (sh/mkdir-p parent) (cat "failed to create parent directory: " parent))
+    (reject-symlink-prefix-loop abs-out 1 (len abs-out))
+    (let ((sib-new (sh/path-join parent (cat ".dbm-pg-new-" (sh/rand-hex 8)))))
+      (if (not (sys-rename stage-dir sib-new))
+        (progn
+          (need (sys-mkdir sib-new) (cat "failed to create sibling staging dir: " sib-new))
+          (copy-bundle-files-loop stage-dir sib-new (expected-bundle-files))
+          (verify-staged-dir sib-new)
+          (sh/rm-rf stage-dir))
+        t)
+      (need (not (sh/symlink-p abs-out)) (cat "refusing symlink destination: " abs-out))
+      (cond
+        ((sh/dir-p abs-out)
+         (let ((sib-old (sh/path-join parent (cat ".dbm-pg-old-" (sh/rand-hex 8)))))
+           (need (sys-rename abs-out sib-old) (cat "failed to rotate existing output dir: " abs-out))
+           (if (sys-rename sib-new abs-out)
+             (progn (sh/rm-rf sib-old) t)
+             (progn
+               (sys-rename sib-old abs-out)
+               (sh/rm-rf sib-new)
+               (error (cat "build_playground: failed atomic publish into " abs-out))))))
+        ((sys-rename sib-new abs-out) t)
+        (t
+         (progn
+           (sh/rm-rf sib-new)
+           (error (cat "build_playground: failed atomic rename into " abs-out))))))))
+
+;; Copy all UI and shipped Web ESM SDK assets and write playground_manifest.json into stage-dir.
+(def- emit-assets-and-manifest ((canon-root str) (stage-dir str) (m-full str) (m-seal str)
+                                (full-gz i64) (seal-gz i64)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((pg-dir (sh/path-join canon-root "examples/db_mobile/playground"))
+         (sdk-dir (sh/path-join canon-root "ext/db_mobile/web"))
+         (a1 (copy-asset canon-root (sh/path-join pg-dir "index.html") stage-dir "index.html"))
+         (a2 (copy-asset canon-root (sh/path-join pg-dir "playground.css") stage-dir "playground.css"))
+         (a3 (copy-asset canon-root (sh/path-join pg-dir "playground_app.mjs") stage-dir "playground_app.mjs"))
+         (a4 (copy-asset canon-root (sh/path-join sdk-dir "index.mjs") stage-dir "index.mjs"))
+         (a5 (copy-asset canon-root (sh/path-join sdk-dir "worker.mjs") stage-dir "worker.mjs"))
+         (a6 (copy-asset canon-root (sh/path-join sdk-dir "wasm_bridge.mjs") stage-dir "wasm_bridge.mjs"))
+         (a7 (copy-asset canon-root (sh/path-join sdk-dir "opfs_adapter.mjs") stage-dir "opfs_adapter.mjs"))
+         (a8 (copy-asset canon-root (sh/path-join sdk-dir "admp_codec.mjs") stage-dir "admp_codec.mjs"))
+         (sc-json (build-scorecard-json canon-root full-gz seal-gz))
+         (manifest (cat "{\n  \"schema\": \"alien.db_mobile.playground.v1\",\n"
+                        "  \"modules\": {\n    " m-full ",\n    " m-seal "\n  },\n"
+                        "  \"assets\": {\n    "
+                        (join-str (list a1 a2 a3 a4 a5 a6 a7 a8) ",\n    " "") "\n  },\n"
+                        "  \"scorecard\": " sc-json "\n}\n")))
+    (write-file (sh/path-join stage-dir "playground_manifest.json") manifest)
+    t))
+
+;; Execute the full staged build and atomic replacement, cleaning up stage-dir on error.
+(def- run-staged-build ((canon-root str) (alien-bin str) (abs-out str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((gz-bin (sh/sys-which "gzip"))
+         (_sk (if (null gz-bin) (print "[SKIP] gzip9 size: gzip not found") nil))
+         (stage-dir (sh/mktemp-dir "dbm-pg-stage")))
+    (need (and (stringp stage-dir) (sh/dir-p stage-dir)) "failed to create staging directory")
+    (let ((tr (xa-try
+                (lambda () -> i64
+                  (print (cat "Building AlienDB Mobile Playground into " abs-out "..."))
+                  (let ((r1 (compile-profile canon-root alien-bin stage-dir "full" gz-bin)))
+                    (if (not (fx= (at r1 0) 0))
+                      1
+                      (let ((r2 (compile-profile canon-root alien-bin stage-dir "seal" gz-bin)))
+                        (if (not (fx= (at r2 0) 0))
+                          1
+                          (progn
+                            (emit-assets-and-manifest canon-root stage-dir (at r1 1) (at r2 1) (at r1 2) (at r2 2))
+                            (verify-staged-dir stage-dir)
+                            (atomic-publish-dir stage-dir abs-out)
+                            (print (cat "[PASS] AlienDB Mobile Playground built into " abs-out))
+                            0)))))))))
+      (if (sh/exists-p stage-dir) (sh/rm-rf stage-dir) nil)
+      (if (eq (at tr 0) 'ok)
+        (at tr 1)
+        (progn
+          (print-err (cat "[FAIL] " (str (at tr 1))))
+          1)))))
+
+;; CLI entrypoint: resolve paths, validate checkout & output path, and run staged atomic build.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (specs (build-options))
+         (parsed (cli/parse-args args specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cdr parsed)) 2)
+      (let* ((opts (cdr parsed))
+             (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+             (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+        (cond
+          ((get opts "help")
+           (print (cli/format-usage "build_playground.aln" "Build AlienDB Mobile Web Playground bundle" specs)) 0)
+          ((null root)
+           (print-err "[FAIL] build_playground.aln: run from the Alien checkout") 1)
+          (t
+           (let* ((canon-root (sh/realpath-existing root))
+                  (raw-bin (get opts "alien-bin"))
+                  (alien-bin (if (or (null raw-bin) (equal raw-bin ""))
+                               (sh/path-join canon-root "build/alien")
+                               raw-bin))
+                  (raw-out (get opts "out-dir"))
+                  (out-dir (if (or (null raw-out) (equal raw-out ""))
+                             (sh/path-join canon-root "build/db-mobile-pages")
+                             raw-out)))
+             (cond
+               ((not (stringp canon-root))
+                (print-err "[FAIL] build_playground.aln: unable to canonicalize checkout root") 1)
+               ((not (sh/exec-p alien-bin))
+                (print-err (cat "[FAIL] build_playground.aln: missing compiler " alien-bin)) 1)
+               (t
+                (let ((tr (xa-try (lambda () -> str (validate-out-dir-path out-dir)))))
+                  (if (not (eq (at tr 0) 'ok))
+                    (progn (print-err (cat "[FAIL] " (str (at tr 1)))) 1)
+                    (run-staged-build canon-root alien-bin (at tr 1)))))))))))))
