@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 172 fns, 0 structs | 7 effectful]
+% [Alien pure view (erlang) | 190 fns, 0 structs | 7 effectful]
 -module(alien_mod).
--export([xa_dw_u8/1, xa_dw_u16/1, xa_dw_u32/1, xa_dw_u64/1, xa_dw_cstr/1, xa_dw_uleb/1, xa_dw_sleb_rev/2, xa_dw_sleb/1, xa_dw_join/1, xa_dw_pad/2, xa_dw_zeros/1, xa_dw_zeros_loop/2, xa_dw_prefix_p/2, xa_dw_digits/2, xa_dw_digits_loop/4, xa_dw_skip_ws/3, xa_dw_skip_delim/4, xa_dw_skip_datum/4, xa_dw_unbar/4, xa_dw_read_sym/3, xa_dw_read_def_name/3, xa_dw_def_head_p/1, xa_dw_decl_head_p/1, xa_dw_struct_names/3, xa_dw_struct_fields/4, xa_dw_add_names/4, xa_dw_form_entries/7, xa_dw_data_names/4, xa_dw_variant_names/3, xa_dw_impl_entries/4, xa_dw_impl_methods/6, xa_dw_scan_module/5, xa_dw_scan_top/6, xa_dw_offs_lines/5, xa_dw_lines_map/4, xa_dw_scan_source/3, xa_dw_forms_offs/2, xa_dw_forms_lines/3, xa_dw_ents_offs/2, xa_dw_ents_names/2, xa_dw_ents_lines/3, xa_dw_off_line_map/3, xa_dw_fn_label_p/1, xa_dw_lbl_addr/1, xa_dw_code_labels/5, xa_dw_fid_names/3, xa_dw_chunk_split/1, xa_dw_lam_owners/2, xa_dw_lam_key/2, xa_dw_user_name/3, xa_dw_strip_lam/3, xa_dw_line_key/1, xa_dw_seed_kind/1, xa_dw_primary_label/2, xa_dw_str_less_p/3, xa_dw_rt_line/3, xa_dw_fn_records/4, xa_dw_user_fl/2, xa_dw_get2/3, xa_dw_rec_fid/1, xa_dw_known_fids/2, xa_dw_below/3, xa_dw_above/2, xa_dw_form_between/3, xa_dw_fallback_line/4, xa_dw_with_line/2, xa_dw_fill_pass/6, xa_dw_name_lines/2, xa_dw_fill_lines/2, xa_dw_scan_sources/1, xa_dw_scan_files/5, xa_dw_min_pos/2, xa_dw_rt_entries/5, xa_dw_scan_rt_source/4, xa_dw_scan_rt_sources/4, xa_dw_norm_path/1, xa_dw_norm_segs/4, xa_dw_norm_join/2, xa_dw_norm_all/2, xa_dw_resolve_maps/3, xa_dw_map_find/2, xa_dw_dir_prefix_p/2, xa_dw_map_path/2, xa_dw_map_all/3, xa_dw_rel_all/3, xa_dw_display/1, xa_dw_producer/0, xa_dw_lang/0, xa_dw_strtab_new/0, xa_dw_strtab_add/2, xa_dw_strtab_bytes/1, xa_dw_mod_pfx/3, xa_dw_resolve_alias/4, xa_dw_field_ty/3, xa_dw_builtin_ty_p/1, xa_dw_texpr_sym_p/4, xa_dw_all_field_ty_p/2, xa_dw_list_items/4, xa_dw_tparams_map/2, xa_dw_untyped_items/2, xa_dw_struct_field_specs/9, xa_dw_make_field_recs/4, xa_dw_data_struct_specs/7, xa_dw_form_structs/8, xa_dw_tdecl_form/6, xa_dw_tdecl_mod/5, xa_dw_tdecl_top/4, xa_dw_scan_structs_mod/7, xa_dw_scan_structs_top/6, xa_dw_read_texts/2, xa_dw_tdecl_texts/2, xa_dw_scan_structs_texts/4, xa_dw_dedup_structs/3, xa_dw_scan_structs/1, xa_dw_abbrev/0, xa_dw_one_base_type/7, xa_dw_base_types_st/5, xa_dw_struct_members/7, xa_dw_struct_types_st/9, xa_dw_collect_inl_callees_kids/3, xa_dw_collect_inl_callees/3, xa_dw_all_inl_callees/4, xa_dw_abstract_subs_st/9, xa_dw_param_ty/2, xa_dw_param_loc/1, xa_dw_param_dies/4, xa_dw_var_dies/4, xa_dw_inl_dies_kids/2, xa_dw_inl_dies/3, xa_dw_subprogram_die/2, xa_dw_inl_ranges/2, xa_dw_range_overlaps_p/3, xa_dw_filter_var_blocks/3, xa_dw_subprogram_die_kids/7, xa_dw_subprogram_dies/8, xa_dw_cu_info/7, xa_dw_runs/4, xa_dw_ranges/2, xa_dw_aranges/2, xa_dw_aranges_tuples/2, xa_dw_line_close/1, xa_dw_line_row_at/4, xa_dw_line_row/2, xa_dw_rows_from/2, xa_dw_stmt_rows/4, xa_dw_line_rows/4, xa_dw_line_files/2, xa_dw_line/3, xa_dw_debug_sections/8, xa_dw_sec/11, xa_dw_shstrtab/4, xa_dw_shdr/2, xa_dw_place/4, xa_dw_shdrs/3, xa_dw_symtab/5, xa_dw_fn_syms/2, xa_dw_label_syms/4, xa_dw_patch_ehdr/4, xa_dw_assemble/2, xa_dw_butlast/2, xa_dw_last/1, xa_dw_set_data/2, xa_dw_word_str/1, xa_dw_pvec_str/7, xa_dw_chunk_str/1, xa_dw_flatten/4, xa_dwarf_finish_elf/5, xa_dw_filter_user/3, xa_dw_cfi_funcs/3, xa_dw_elf_sections/4, xa_dwarf_elf_from_capture/3, xa_compile_air_m4b_elf_dbg/9]).
+-export([xa_dw_u8/1, xa_dw_u16/1, xa_dw_u32/1, xa_dw_u64/1, xa_dw_cstr/1, xa_dw_uleb/1, xa_dw_sleb_rev/2, xa_dw_sleb/1, xa_dw_join/1, xa_dw_pad/2, xa_dw_zeros/1, xa_dw_zeros_loop/2, xa_dw_prefix_p/2, xa_dw_digits/2, xa_dw_digits_loop/4, xa_dw_skip_ws/3, xa_dw_skip_delim/4, xa_dw_skip_datum/4, xa_dw_unbar/4, xa_dw_read_sym/3, xa_dw_read_def_name/3, xa_dw_def_head_p/1, xa_dw_decl_head_p/1, xa_dw_struct_names/3, xa_dw_struct_fields/4, xa_dw_add_names/4, xa_dw_form_entries/7, xa_dw_data_names/4, xa_dw_variant_names/3, xa_dw_impl_entries/4, xa_dw_impl_methods/6, xa_dw_scan_module/5, xa_dw_scan_top/6, xa_dw_offs_lines/5, xa_dw_lines_map/4, xa_dw_scan_source/3, xa_dw_forms_offs/2, xa_dw_forms_lines/3, xa_dw_ents_offs/2, xa_dw_ents_names/2, xa_dw_ents_lines/3, xa_dw_off_line_map/3, xa_dw_fn_label_p/1, xa_dw_lbl_addr/1, xa_dw_code_labels/5, xa_dw_fid_names/3, xa_dw_chunk_split/1, xa_dw_lam_owners/2, xa_dw_lam_key/2, xa_dw_user_name/3, xa_dw_strip_lam/3, xa_dw_line_key/1, xa_dw_seed_kind/1, xa_dw_primary_label/2, xa_dw_str_less_p/3, xa_dw_rt_line/3, xa_dw_fn_records/4, xa_dw_user_fl/2, xa_dw_get2/3, xa_dw_rec_fid/1, xa_dw_known_fids/2, xa_dw_below/3, xa_dw_above/2, xa_dw_form_between/3, xa_dw_fallback_line/4, xa_dw_with_line/2, xa_dw_fill_pass/6, xa_dw_name_lines/2, xa_dw_fill_lines/2, xa_dw_scan_sources/1, xa_dw_scan_files/5, xa_dw_min_pos/2, xa_dw_rt_entries/5, xa_dw_scan_rt_source/4, xa_dw_scan_rt_sources/4, xa_dw_norm_path/1, xa_dw_norm_segs/4, xa_dw_norm_join/2, xa_dw_norm_all/2, xa_dw_resolve_maps/3, xa_dw_map_find/2, xa_dw_dir_prefix_p/2, xa_dw_map_path/2, xa_dw_map_all/3, xa_dw_rel_all/3, xa_dw_display/1, xa_dw_producer/0, xa_dw_lang/0, xa_dw_strtab_new/0, xa_dw_strtab_add/2, xa_dw_strtab_bytes/1, xa_dw_mod_pfx/3, xa_dw_resolve_alias/4, xa_dw_field_ty/3, xa_dw_builtin_ty_p/1, xa_dw_texpr_sym_p/4, xa_dw_all_field_ty_p/2, xa_dw_list_items/4, xa_dw_tparams_map/2, xa_dw_untyped_items/2, xa_dw_struct_field_specs/9, xa_dw_make_field_recs/4, xa_dw_data_struct_specs/7, xa_dw_form_structs/8, xa_dw_tdecl_form/6, xa_dw_tdecl_mod/5, xa_dw_tdecl_top/4, xa_dw_scan_structs_mod/7, xa_dw_scan_structs_top/6, xa_dw_read_texts/2, xa_dw_tdecl_texts/2, xa_dw_scan_structs_texts/4, xa_dw_dedup_structs/3, xa_dw_scan_structs/1, xa_dw_abbrev/0, xa_dw_one_base_type/7, xa_dw_base_types_st/5, xa_dw_struct_members/7, xa_dw_struct_types_st/9, xa_dw_collect_inl_callees_kids/3, xa_dw_collect_inl_callees/3, xa_dw_all_inl_callees/4, xa_dw_abstract_subs_st/9, xa_dw_param_ty/2, xa_dw_param_loc/1, xa_dw_param_dies/4, xa_dw_var_dies/4, xa_dw_inl_dies_kids/2, xa_dw_inl_dies/3, xa_dw_subprogram_die/2, xa_dw_inl_ranges/2, xa_dw_range_overlaps_p/3, xa_dw_filter_var_blocks/3, xa_dw_subprogram_die_kids/7, xa_dw_subprogram_dies/8, xa_dw_cu_info/7, xa_dw_runs/4, xa_dw_ranges/2, xa_dw_aranges/2, xa_dw_aranges_tuples/2, xa_dw_line_close/1, xa_dw_line_row_at/4, xa_dw_line_row/2, xa_dw_rows_from/2, xa_dw_stmt_rows/4, xa_dw_line_rows/4, xa_dw_line_files/2, xa_dw_line/3, xa_dw_debug_sections/8, xa_dw_sec/11, xa_dw_shstrtab/4, xa_dw_shdr/2, xa_dw_place/4, xa_dw_shdrs/3, xa_dw_symtab/5, xa_dw_fn_syms/2, xa_dw_label_syms/4, xa_dw_patch_ehdr/4, xa_dw_assemble/2, xa_dw_butlast/2, xa_dw_last/1, xa_dw_set_data/2, xa_dw_word_str/1, xa_dw_pvec_str/7, xa_dw_chunk_str/1, xa_dw_flatten/4, xa_dwarf_finish_elf/5, xa_dw_filter_user/3, xa_dw_cfi_funcs/3, xa_dw_x64_ffi_pro_p/4, xa_dw_x64_ffi_find_pro/4, xa_dw_x64_ffi_bit/1, xa_dw_x64_ffi_merge/2, xa_dw_x64_ffi_body/2, xa_dw_x64_ffi_emit_cm/4, xa_dw_x64_ffi_emit_rule/5, xa_dw_x64_ffi_edge/5, xa_dw_x64_ffi_sweep/13, xa_dw_x64_ffi_fix/7, xa_dw_x64_ffi_fn_ops/3, xa_dw_fn_ops/5, xa_dw_frames_loop/9, xa_dw_debug_frame/4, xa_dw_eh_cie/1, xa_dw_eh_fde/3, xa_dw_eh_frames_loop/8, xa_dw_eh_frame/3, xa_dw_elf_sections/4, xa_dwarf_elf_from_capture/3, xa_compile_air_m4b_elf_dbg/9]).
 
 %% One-byte string.
 xa_dw_u8(V) ->
@@ -3260,6 +3260,430 @@ xa_dw_cfi_funcs(Fs, Lo, Acc) ->
             )
     end.
 
+%% True when `[off + p, off + p + 10)` of `s` is `push rbx; push rbp; push r12; push r13; push r14; push r15`.
+xa_dw_x64_ffi_pro_p(S, Off, Fnlen, P) ->
+    ((al_wrap((P + 10)) =< Fnlen) andalso
+        (al_at(S, al_wrap((Off + P))) =:= 83) andalso
+        (al_at(S, al_wrap((Off + al_wrap((P + 1))))) =:= 85) andalso
+        (al_at(S, al_wrap((Off + al_wrap((P + 2))))) =:= 65) andalso
+        (al_at(S, al_wrap((Off + al_wrap((P + 3))))) =:= 84) andalso
+        (al_at(S, al_wrap((Off + al_wrap((P + 4))))) =:= 65) andalso
+        (al_at(S, al_wrap((Off + al_wrap((P + 5))))) =:= 85) andalso
+        (al_at(S, al_wrap((Off + al_wrap((P + 6))))) =:= 65) andalso
+        (al_at(S, al_wrap((Off + al_wrap((P + 7))))) =:= 86) andalso
+        (al_at(S, al_wrap((Off + al_wrap((P + 8))))) =:= 65) andalso
+        (al_at(S, al_wrap((Off + al_wrap((P + 9))))) =:= 87)).
+
+%% Find the offset of the x86-64 6-push C-ABI trampoline prologue in `evs`, or -1.
+xa_dw_x64_ffi_find_pro(S, Off, Fnlen, Evs) ->
+    case (Evs =:= nil orelse Evs =:= []) of
+        true -> -1;
+        false -> case al_truthy(begin
+            P = al_car(al_car(Evs)),
+            case (xa_dwc_pk_kind(al_cdr(al_car(Evs))) =:= 1) of
+                true ->
+                    xa_dw_x64_ffi_pro_p(S, Off, Fnlen, P);
+                false -> nil
+            end
+        end) of
+            true -> al_car(al_car(Evs));
+            false -> xa_dw_x64_ffi_find_pro(S, Off, Fnlen, al_cdr(Evs))
+        end
+    end.
+
+%% Bit (0..4) in the 5-bit C callee-saved mask for x86-64 hardware reg `r` (`rbx/r12..r15`), or -1.
+xa_dw_x64_ffi_bit(R) ->
+    case (R =:= 3) of
+        true -> 1;
+        false -> case (R =:= 12) of
+            true -> 2;
+            false -> case (R =:= 13) of
+                true -> 4;
+                false -> case (R =:= 14) of
+                    true -> 8;
+                    false -> case (R =:= 15) of
+                        true -> 16;
+                        false -> 0
+                    end
+                end
+            end
+        end
+    end.
+
+%% Merge two `(cfa-st . cmask)` states with the same strong/weak priority as `xa-dwc-merge`.
+xa_dw_x64_ffi_merge(Old, New) ->
+    case (Old =:= nil orelse Old =:= []) of
+        true -> New;
+        false -> case (New =:= nil orelse New =:= []) of
+            true -> Old;
+            false -> Ow = xa_dwc_st_weak_p(al_car(Old)),
+            Nw = xa_dwc_st_weak_p(al_car(New)),
+            case (al_truthy(Nw) andalso (not al_truthy(Ow))) of
+                true -> Old;
+                false -> case (al_truthy(Ow) andalso (not al_truthy(Nw))) of
+                    true -> New;
+                    false -> al_cons(xa_dwc_merge(al_car(Old), al_car(New)), (al_cdr(Old) band al_cdr(New)))
+                end
+            end
+        end
+    end.
+
+%% Update fallback `body` state `(cfa-st . cmask)` for unreached catch-handler blocks.
+xa_dw_x64_ffi_body(In, Body) ->
+    C = al_car(In),
+    case (xa_dwc_st_fp(C) < 0) of
+        true -> Body;
+        false -> case ((not (al_cdr(Body) =:= 0)) andalso (al_cdr(In) =:= 0)) of
+            true -> Body;
+            false -> case (not al_truthy(xa_dwc_st_weak_p(C))) of
+                true -> al_cons(xa_dwc_st_strip(C), al_cdr(In));
+                false -> case (xa_dwc_st_fp(al_car(Body)) < 0) of
+                    true -> al_cons(xa_dwc_st_strip(C), al_cdr(In));
+                    false -> Body
+                end
+            end
+        end
+    end.
+
+%% Emit `DW_CFA_offset` / `DW_CFA_restore` diffs between `prev-cm` and `cur-cm` for `rbx/r12..r15`.
+xa_dw_x64_ffi_emit_cm(PrevCm, CurCm, Specs, Ops) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> Ops;
+        false ->
+            Sp = al_car(Specs),
+            B = al_nth(0, Sp),
+            Was = (not ((PrevCm band B) =:= 0)),
+            Now = (not ((CurCm band B) =:= 0)),
+            Ops1 = case (Was =:= Now) of
+                true -> Ops;
+                false -> case al_truthy(Now) of
+                    true -> xa_dwc_uleb(al_nth(2, Sp), al_cons((128 bor al_nth(1, Sp)), Ops));
+                    false -> al_cons((192 bor al_nth(1, Sp)), Ops)
+                end
+            end,
+            xa_dw_x64_ffi_emit_cm(PrevCm, CurCm, al_cdr(Specs), Ops1)
+    end.
+
+%% Emit CFI rule + C callee-saved register changes from `(prev-r . prev-cm)` to `(cur-r . cur-cm)`.
+xa_dw_x64_ffi_emit_rule(PrevR, PrevCm, CurR, CurCm, Ops) ->
+    Specs = [[1, 3, 2], [2, 12, 4], [4, 13, 5], [8, 14, 6], [16, 15, 7]],
+    Cm2 = case (CurR =:= 0) of
+        true -> 0;
+        false -> CurCm
+    end,
+    O1 = case (PrevR =:= CurR) of
+        true -> Ops;
+        false -> xa_dwc_emit_rule(PrevR, CurR, Ops, nil, nil)
+    end,
+    xa_dw_x64_ffi_emit_cm(PrevCm, Cm2, Specs, O1).
+
+%% Record a branch edge `(cfa . cmask)` into `pending` map: `(pending1 . changed-p)`.
+xa_dw_x64_ffi_edge(Pending, Ev, Fnlen, P, Out) ->
+    Tg = xa_dwc_ev_target(Ev, Fnlen, nil),
+    case (Tg < 0) of
+        true -> [Pending];
+        false ->
+            Ov = maps:get(Tg, Pending, nil),
+            Nv = xa_dw_x64_ffi_merge(Ov, Out),
+            case (Ov =:= Nv) of
+                true -> [Pending];
+                false -> al_cons(al_put(Pending, Tg, Nv), (Tg =< P))
+            end
+    end.
+
+%% One forward CFI sweep over an x86-64 C-ABI FFI wrapper: `#(ops pending changed)`.
+xa_dw_x64_ffi_sweep(Pts, Evs, All, Pending, Fnlen, Pro, Cur, PrevR, PrevCm, Loc, Body, Changed, Ops) ->
+    case (Pts =:= nil orelse Pts =:= []) of
+        true -> al_vec([Ops, Pending, Changed]);
+        false ->
+            P = al_car(Pts),
+            In0 = xa_dw_x64_ffi_merge(Cur, maps:get(P, Pending, nil)),
+            In = case (In0 =:= nil orelse In0 =:= []) of
+                true -> al_cons(xa_dwc_st_weak(al_car(Body)), al_cdr(Body));
+                false -> In0
+            end,
+            Rule = xa_dwc_rule(al_car(In)),
+            Cm = case (Rule =:= 0) of
+                true -> 0;
+                false -> al_cdr(In)
+            end,
+            Moved = ((not (Rule =:= PrevR)) orelse (not (Cm =:= PrevCm))),
+            Ops2 = case al_truthy(Moved) of
+                true -> xa_dw_x64_ffi_emit_rule(PrevR, PrevCm, Rule, Cm, xa_dwc_emit_advance(al_wrap((P - Loc)), Ops));
+                false -> Ops
+            end,
+            Body2 = xa_dw_x64_ffi_body(In, Body),
+            case (not ((is_list(Evs) andalso Evs =/= []) andalso (al_car(al_car(Evs)) =:= P))) of
+                true ->
+                    xa_dw_x64_ffi_sweep(
+                        al_cdr(Pts),
+                        Evs,
+                        All,
+                        Pending,
+                        Fnlen,
+                        Pro,
+                        In,
+                        Rule,
+                        Cm,
+                        case al_truthy(Moved) of
+                            true -> P;
+                            false -> Loc
+                        end,
+                        Body2,
+                        Changed,
+                        Ops2
+                    );
+                false ->
+                    Pk = al_cdr(al_car(Evs)),
+                    Kind = xa_dwc_pk_kind(Pk),
+                    Arg = xa_dwc_pk_arg(Pk),
+                    Cfa1 = xa_dwc_step_ev(al_car(In), Pk, Kind, al_cdr(Evs), All, Fnlen, nil),
+                    Bit = xa_dw_x64_ffi_bit(Arg),
+                    Cm1 = case ((Kind =:= 1) andalso (P >= Pro) andalso (P < al_wrap((Pro + 10))) andalso (not (Bit =:= 0))) of
+                        true -> (al_cdr(In) bor Bit);
+                        false -> case ((Kind =:= 2) andalso (not (Bit =:= 0))) of
+                            true -> (al_cdr(In) band (Bit bxor 31));
+                            false -> al_cdr(In)
+                        end
+                    end,
+                    Out = al_cons(Cfa1, Cm1),
+                    Rec = xa_dw_x64_ffi_edge(Pending, al_car(Evs), Fnlen, P, Out),
+                    Cur2 = case al_truthy(xa_dwc_path_end_p(Kind)) of
+                        true -> nil;
+                        false -> case (Kind =:= 18) of
+                            true -> al_cons(xa_dwc_st_weak(Cfa1), Cm1);
+                            false -> Out
+                        end
+                    end,
+                    xa_dw_x64_ffi_sweep(
+                        al_cdr(Pts),
+                        al_cdr(Evs),
+                        All,
+                        al_car(Rec),
+                        Fnlen,
+                        Pro,
+                        Cur2,
+                        Rule,
+                        Cm,
+                        case al_truthy(Moved) of
+                            true -> P;
+                            false -> Loc
+                        end,
+                        Body2,
+                        case Changed of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_cdr(Rec) end,
+                        Ops2
+                    )
+            end
+    end.
+
+%% Fixed-point wrapper for `xa-dw-x64-ffi-sweep` (at most `left` iterations).
+xa_dw_x64_ffi_fix(Pts, Evs, Pending, Fnlen, Pro, Seed, Left) ->
+    R = xa_dw_x64_ffi_sweep(
+        Pts,
+        Evs,
+        Evs,
+        Pending,
+        Fnlen,
+        Pro,
+        Seed,
+        xa_dwc_rule_entry(nil),
+        0,
+        0,
+        Seed,
+        nil,
+        nil
+    ),
+    case (not al_truthy(al_at(R, 2))) of
+        true -> case al_null(al_at(R, 0)) of
+            true -> [0];
+            false -> al_at(R, 0)
+        end;
+        false -> case (Left =< 0) of
+            true -> nil;
+            false -> xa_dw_x64_ffi_fix(Pts, Evs, al_at(R, 1), Fnlen, Pro, Seed, al_wrap((Left - 1)))
+        end
+    end.
+
+%% Reversed CFI instructions for an x86-64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
+xa_dw_x64_ffi_fn_ops(S, Off, Fnlen) ->
+    Dec = xa_dwc_fn_decode(S, Off, al_wrap((Off + Fnlen)), Off, nil, nil),
+    Evs = case al_truthy(al_car(Dec)) of
+        true -> lists:reverse(al_cdr(Dec));
+        false -> nil
+    end,
+    Pro = case (Evs =:= nil orelse Evs =:= []) of
+        true -> -1;
+        false -> xa_dw_x64_ffi_find_pro(S, Off, Fnlen, Evs)
+    end,
+    case (Pro < 0) of
+        true -> nil;
+        false ->
+            Tgts = xa_dwc_dedup(xa_dwc_isort(xa_dwc_fn_targets(Evs, Fnlen, nil, nil)), -1, nil),
+            case (not al_truthy(xa_dwc_fn_check_targets(S, Off, al_wrap((Off + Fnlen)), Off, Tgts, nil))) of
+                true -> nil;
+                false ->
+                    Pts = xa_dwc_dedup(xa_dwc_merge_asc(al_cons(0, xa_dwc_ev_points(Evs, Fnlen, nil)), Tgts, nil), -1, nil),
+                    xa_dw_x64_ffi_fix(Pts, Evs, #{}, Fnlen, Pro, al_cons(xa_dwc_st_entry(), 0), 8)
+            end
+    end.
+
+%% Reversed CFI instructions for one function, using FFI C callee-saved CFI for `export-c` / `ffi-callback` wrappers.
+xa_dw_fn_ops(S, Off, Fnlen, SeedKind, A64) ->
+    case ((SeedKind =:= 0) andalso (Fnlen > 0)) of
+        true ->
+            Ffi = case al_truthy(A64) of
+                true -> xa_dwa_ffi_fn_ops(S, Off, Fnlen);
+                false -> xa_dw_x64_ffi_fn_ops(S, Off, Fnlen)
+            end,
+            case (not (Ffi =:= nil orelse Ffi =:= [])) of
+                true -> Ffi;
+                false -> xa_dwc_fn_ops(S, Off, Fnlen, SeedKind, A64)
+            end;
+        false -> xa_dwc_fn_ops(S, Off, Fnlen, SeedKind, A64)
+    end.
+
+%% Build `.debug_frame` FDEs using `xa-dw-fn-ops`: `#(fde-bytes count failed relocs)`.
+xa_dw_frames_loop(S, Base, Funcs, Pos, Acc, Rel, Nf, Nbad, A64) ->
+    case (Funcs =:= nil orelse Funcs =:= []) of
+        true ->
+            al_vec([
+                case (Acc =:= nil orelse Acc =:= []) of
+                    true -> "";
+                    false -> bytes_concat(lists:reverse(Acc))
+                end,
+                Nf,
+                Nbad,
+                lists:reverse(Rel)
+            ]);
+        false ->
+            F = al_car(Funcs),
+            Off = al_nth(0, F),
+            Flen = al_nth(1, F),
+            Ops = case (Flen =< 0) of
+                true -> nil;
+                false -> xa_dw_fn_ops(S, Off, Flen, al_nth(2, F), A64)
+            end,
+            case (Ops =:= nil orelse Ops =:= []) of
+                true ->
+                    xa_dw_frames_loop(
+                        S,
+                        Base,
+                        al_cdr(Funcs),
+                        Pos,
+                        Acc,
+                        Rel,
+                        Nf,
+                        case (Flen =< 0) of
+                            true -> Nbad;
+                            false -> al_wrap((Nbad + 1))
+                        end,
+                        A64
+                    );
+                false ->
+                    Fde = xa_dwc_fde(al_wrap((Base + Off)), Flen, Ops),
+                    xa_dw_frames_loop(
+                        S,
+                        Base,
+                        al_cdr(Funcs),
+                        al_wrap((Pos + al_len(Fde))),
+                        al_cons(Fde, Acc),
+                        al_cons(al_cons(al_wrap((Pos + 8)), Off), Rel),
+                        al_wrap((Nf + 1)),
+                        Nbad,
+                        A64
+                    )
+            end
+    end.
+
+%% Assemble `.debug_frame` (including C callee-saved CFI for FFI wrappers): `#(section fde-count failed-count loc-relocs)`.
+xa_dw_debug_frame(S, Base, Funcs, A64) ->
+    Cie = xa_dwc_cie(A64),
+    R = xa_dw_frames_loop(S, Base, Funcs, al_len(Cie), nil, nil, 0, 0, A64),
+    al_vec([bytes_concat([Cie, al_at(R, 0)]), al_at(R, 1), al_at(R, 2), al_at(R, 3)]).
+
+%% Assemble `.eh_frame` CIE (version 1, augmentation `"zR"`, FDE encoding `DW_EH_PE_pcrel | DW_EH_PE_sdata4` = 0x1b).
+xa_dw_eh_cie(A64) ->
+    Body = lists:reverse(case al_truthy(A64) of
+    true -> [0, 0, 0, 0, 1, 122, 82, 0, 4, 120, 30, 1, 27, 12, 31, 0, 8, 30];
+    false -> [0, 0, 0, 0, 1, 122, 82, 0, 1, 120, 16, 1, 27, 12, 7, 8, 144, 1]
+end),
+    N = al_wrap((4 + al_len(Body))),
+    Padded = xa_dwc_pad8(N, Body),
+    Total = al_wrap((N + al_wrap((al_len(Padded) - al_len(Body))))),
+    xa_dwc_bytes((Padded ++ xa_dwc_uint(al_wrap((Total - 4)), 4, nil))).
+
+%% One `.eh_frame` FDE (self-relative `cie-ptr`, 4-byte PC-relative `pc_begin` zeroed for RELA, 4-byte `flen`, aug len 0).
+xa_dw_eh_fde(CiePtr, Flen, Ops) ->
+    N = al_wrap((17 + al_len(Ops))),
+    Pad = (al_wrap((8 - (N band 7))) band 7),
+    Hdr = xa_dwc_uint(
+        0,
+        1,
+        xa_dwc_uint(
+            Flen,
+            4,
+            xa_dwc_uint(0, 4, xa_dwc_uint(CiePtr, 4, xa_dwc_uint(al_wrap((al_wrap((N + Pad)) - 4)), 4, nil)))
+        )
+    ),
+    xa_dwc_bytes(xa_dwc_pad8(N, (Ops ++ Hdr))).
+
+%% Build `.eh_frame` FDEs using `xa-dw-fn-ops`: `#(fde-bytes count failed pc32-relocs)`.
+xa_dw_eh_frames_loop(S, Funcs, Pos, Acc, Rel, Nf, Nbad, A64) ->
+    case (Funcs =:= nil orelse Funcs =:= []) of
+        true ->
+            al_vec([
+                case (Acc =:= nil orelse Acc =:= []) of
+                    true -> "";
+                    false -> bytes_concat(lists:reverse(Acc))
+                end,
+                Nf,
+                Nbad,
+                lists:reverse(Rel)
+            ]);
+        false ->
+            F = al_car(Funcs),
+            Off = al_nth(0, F),
+            Flen = al_nth(1, F),
+            Ops = case (Flen =< 0) of
+                true -> nil;
+                false -> xa_dw_fn_ops(S, Off, Flen, al_nth(2, F), A64)
+            end,
+            case (Ops =:= nil orelse Ops =:= []) of
+                true ->
+                    xa_dw_eh_frames_loop(
+                        S,
+                        al_cdr(Funcs),
+                        Pos,
+                        Acc,
+                        Rel,
+                        Nf,
+                        case (Flen =< 0) of
+                            true -> Nbad;
+                            false -> al_wrap((Nbad + 1))
+                        end,
+                        A64
+                    );
+                false ->
+                    Fde = xa_dw_eh_fde(al_wrap((Pos + 4)), Flen, Ops),
+                    xa_dw_eh_frames_loop(
+                        S,
+                        al_cdr(Funcs),
+                        al_wrap((Pos + al_len(Fde))),
+                        al_cons(Fde, Acc),
+                        al_cons([al_wrap((Pos + 8)), 2, text, Off], Rel),
+                        al_wrap((Nf + 1)),
+                        Nbad,
+                        A64
+                    )
+            end
+    end.
+
+%% Assemble `.eh_frame` for ELF64 relocatable objects (Linux and Android): `#(section fde-count failed-count pc32-relocs)`.
+xa_dw_eh_frame(S, Funcs, A64) ->
+    Cie = xa_dw_eh_cie(A64),
+    R = xa_dw_eh_frames_loop(S, Funcs, al_len(Cie), nil, nil, 0, 0, A64),
+    al_vec([bytes_concat([Cie, al_at(R, 0)]), al_at(R, 1), al_at(R, 2), al_at(R, 3)]).
+
 %% Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 %% (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
 %% `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
@@ -3349,7 +3773,7 @@ xa_dwarf_elf_from_capture(Cap, Dbg, A64) ->
         al_wrap((al_len(Rsrcs) + 1))
     ]),
     Fs = xa_dw_fill_lines(xa_dw_fn_records(xa_dwc_isort(maps:keys(Lmap)), Hi, Ctx, nil), al_at(Sc, 2)),
-    Frames = xa_dwc_debug_frame(al_sub(Img, Codeoff, al_at(Parts, 2)), Lo, xa_dw_cfi_funcs(Fs, Lo, nil), A64),
+    Frames = xa_dw_debug_frame(al_sub(Img, Codeoff, al_at(Parts, 2)), Lo, xa_dw_cfi_funcs(Fs, Lo, nil), A64),
     Disp = xa_dw_display(Dbg),
     Ufs = xa_dw_filter_user(Fs, true, nil),
     Dctx = case (al_len(Cap) > 4) of

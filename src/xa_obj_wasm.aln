@@ -949,20 +949,24 @@
     (reverse acc)
     (xa-obj-wasm-pp-dbg-offs (cdr ds) total (cons (cons (fx- total (car (car ds))) (cdr (car ds))) acc))))
 
-;; Like `xa-obj-wasm-pp-fix`, returning `(cons forward-bytes exact-dbg-rows)` with zero `(dbg src)` markers left in bytes.
-(def xa-obj-wasm-pp-fix-dbg (rev remap lmap out tlen ds)
+;; Like `xa-obj-wasm-pp-fix`, returning `(list forward-bytes exact-dbg-rows (cons total-bytes local-uses-map))`
+;; with zero `(dbg src)` markers left in bytes and exact `(op tlen-start tlen-end)` access spans per final local.
+(def xa-obj-wasm-pp-fix-dbg (rev remap lmap out tlen ds luse)
   (cond
-    ((null rev) (cons out (xa-obj-wasm-pp-dbg-offs ds tlen nil)))
+    ((null rev) (list out (xa-obj-wasm-pp-dbg-offs ds tlen nil) (cons tlen luse)))
     ((pairp (car rev))
      (let ((x (car rev)))
        (if (eq (car x) 'dbg)
-         (xa-obj-wasm-pp-fix-dbg (cdr rev) remap lmap out tlen (cons (cons tlen (nth 1 x)) ds))
-         (let* ((v (nth 2 x))
-                (n (if (eq (car x) 'loc) (let ((l (get lmap v))) (if (null l) v l)) (get remap v)))
-                (ub (xa-obj-wasm-uleb n nil)))
+         (xa-obj-wasm-pp-fix-dbg (cdr rev) remap lmap out tlen (cons (cons tlen (nth 1 x)) ds) luse)
+         (let* ((is-loc (eq (car x) 'loc))
+                (v (nth 2 x))
+                (n (if is-loc (let ((l (get lmap v))) (if (null l) v l)) (get remap v)))
+                (ub (xa-obj-wasm-uleb n nil))
+                (tlen1 (fx+ tlen (fx+ 1 (xa-obj-wasm-len ub))))
+                (luse1 (if is-loc (put luse n (cons (list (nth 1 x) tlen1 tlen) (get luse n))) luse)))
            (xa-obj-wasm-pp-fix-dbg (cdr rev) remap lmap (cons (nth 1 x) (xa-obj-wasm-pp-revcat ub out))
-             (fx+ tlen (fx+ 1 (xa-obj-wasm-len ub))) ds)))))
-    (t (xa-obj-wasm-pp-fix-dbg (cdr rev) remap lmap (cons (car rev) out) (fx+ tlen 1) ds))))
+             tlen1 ds luse1)))))
+    (t (xa-obj-wasm-pp-fix-dbg (cdr rev) remap lmap (cons (car rev) out) (fx+ tlen 1) ds luse))))
 
 ;; Prepend the reverse of xs onto acc.
 (def xa-obj-wasm-pp-revcat (xs acc)
@@ -1089,18 +1093,22 @@
     ((null fs) (list (reverse acc) (reverse dacc) (reverse lacc)))
     ((null (get seen i)) (xa-obj-wasm-pp-keep-dbg (cdr fs) (fx+ i 1) seen remap acc dacc lacc))
     (t (let* ((f (car fs))
-              (fxr (xa-obj-wasm-pp-fix-dbg (nth 2 f) remap (nth 4 f) nil 0 nil)))
+              (fxr (xa-obj-wasm-pp-fix-dbg (nth 2 f) remap (nth 4 f) nil 0 nil (map))))
          (xa-obj-wasm-pp-keep-dbg (cdr fs) (fx+ i 1) seen remap
-           (cons (list (nth 0 f) (nth 1 f) (car fxr)) acc) (cons (cdr fxr) dacc) (cons (nth 4 f) lacc))))))
+           (cons (list (nth 0 f) (nth 1 f) (nth 0 fxr)) acc)
+           (cons (nth 1 fxr) dacc)
+           (cons (cons (nth 4 f) (nth 2 fxr)) lacc))))))
 
 ;; Like `xa-obj-wasm-pp-hot-keep`, returning `(list funcs-fwd exact-dbg-rows-fwd lmaps-fwd)`.
 (def xa-obj-wasm-pp-hot-keep-dbg (es remap acc dacc lacc)
   (if (null es)
     (list (reverse acc) (reverse dacc) (reverse lacc))
     (let* ((f (cdr (cdr (car es))))
-           (fxr (xa-obj-wasm-pp-fix-dbg (nth 2 f) remap (nth 4 f) nil 0 nil)))
+           (fxr (xa-obj-wasm-pp-fix-dbg (nth 2 f) remap (nth 4 f) nil 0 nil (map))))
       (xa-obj-wasm-pp-hot-keep-dbg (cdr es) remap
-        (cons (list (nth 0 f) (nth 1 f) (car fxr)) acc) (cons (cdr fxr) dacc) (cons (nth 4 f) lacc)))))
+        (cons (list (nth 0 f) (nth 1 f) (nth 0 fxr)) acc)
+        (cons (nth 1 fxr) dacc)
+        (cons (cons (nth 4 f) (nth 2 fxr)) lacc)))))
 
 ;; Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows lmaps)` with exact post-shake byte offsets.
 (def xa-obj-wasm-pp-shake-dbg (fs nimp roots)
@@ -1143,7 +1151,7 @@
          (h (get lmap nm)))
     (if (null h) (get lmap k) h)))
 
-;; Build DWARF subprogram records `(list name file line low sz stmts lmap)` for resolved user functions.
+;; Build DWARF subprogram records `(list name file line low sz stmts lmap luse)` for resolved user functions.
 (def- xa-obj-wasm-dw-subs (spans names drows lmaps user-set lmap idx acc)
   (if (null spans)
     (reverse acc)
@@ -1152,11 +1160,13 @@
            (sz (cdr sp))
            (nm (if (pairp names) (car names) nil))
            (stmts (if (pairp drows) (car drows) nil))
-           (lm (if (pairp lmaps) (car lmaps) nil))
+           (lm-rec (if (pairp lmaps) (car lmaps) nil))
+           (lm (if (pairp lm-rec) (car lm-rec) nil))
+           (luse (if (pairp lm-rec) (cdr lm-rec) nil))
            (fl (if (and (not (null (get user-set idx))) (stringp nm) (fx> sz 0)) (xa-obj-wasm-dw-fl nm lmap) nil)))
       (xa-obj-wasm-dw-subs (cdr spans) (if (pairp names) (cdr names) nil)
         (if (pairp drows) (cdr drows) nil) (if (pairp lmaps) (cdr lmaps) nil) user-set lmap (fx+ idx 1)
-        (if (null fl) acc (cons (list nm (car fl) (cdr fl) low sz stmts lm) acc))))))
+        (if (null fl) acc (cons (list nm (car fl) (cdr fl) low sz stmts lm luse) acc))))))
 
 ;; Compute `(cons min-low max-end)` across subprogram records `subs`.
 (def- xa-obj-wasm-dw-bounds (subs lo hi)
@@ -1183,6 +1193,7 @@
             10 19 1 3 14 11 15 0 0
             11 13 0 3 14 73 19 56 15 0 0
             12 15 0 11 11 73 19 0 0
+            13 11 1 17 1 18 6 0 0
             0))))
 
 ;; Encode `DW_OP_WASM_location 0x00 <uleb128 idx>, DW_OP_stack_value` as a `DW_FORM_exprloc` byte string.
@@ -1316,8 +1327,113 @@
     ((or (equal vty "b1") (equal lvt "b1")) "b1")
     (t "val")))
 
-;; Emit Wasm `DW_TAG_variable` DIEs (abbrev 6) for live `dbg-locals` entries `dlocs`: `(bytes . st1)`.
-(def- xa-obj-wasm-dw-var-dies (dlocs vmap lvt lmap np ty-map seen st acc)
+;; Earliest statement relative offset `ro` in `stmts` matching `(f . l)` within `[0, sz)`, or nil.
+(def- xa-obj-wasm-dw-decl-rel (stmts f l sz)
+  (if (null stmts)
+    nil
+    (let* ((r (car stmts))
+           (ro (car r))
+           (src (cdr r)))
+      (if (and (fx>= ro 0) (fx< ro sz) (fx= (xa-dws-src-file src) f) (fx= (xa-dws-src-line src) l))
+        ro
+        (xa-obj-wasm-dw-decl-rel (cdr stmts) f l sz)))))
+
+;; Count defining `local.set` (33) / `local.tee` (34) records in `recs`.
+(def- xa-obj-wasm-dw-def-count (recs cnt)
+  (if (null recs)
+    cnt
+    (let ((op (nth 0 (car recs))))
+      (xa-obj-wasm-dw-def-count (cdr recs) (if (or (fx= op 33) (fx= op 34)) (fx+ cnt 1) cnt)))))
+
+;; Extract `(list def-end last-end next-redef-start-or-nil)` for the first definition of a Wasm local at/after
+;; `min-rel` in ascending `(op tlen1 tlen)` records `recs`, stopping before any subsequent redefinition (slot reuse).
+(def- xa-obj-wasm-dw-lspan-from (recs total min-rel def-end last-end)
+  (if (null recs)
+    (if (numberp def-end) (list def-end last-end nil) nil)
+    (let* ((r (car recs))
+           (op (nth 0 r))
+           (ost (fx- total (nth 1 r)))
+           (oend (fx- total (nth 2 r)))
+           (is-def (or (fx= op 33) (fx= op 34))))
+      (cond
+        ((null def-end)
+         (if (and is-def (fx>= ost min-rel))
+           (xa-obj-wasm-dw-lspan-from (cdr recs) total min-rel oend oend)
+           (xa-obj-wasm-dw-lspan-from (cdr recs) total min-rel nil nil)))
+        (is-def (list def-end last-end ost))
+        (t (xa-obj-wasm-dw-lspan-from (cdr recs) total min-rel def-end oend))))))
+
+;; Earliest statement offset `ro` in `stmts` at/after `bound` (strictly after when `strict`) within `sz`, else `sz`.
+(def- xa-obj-wasm-dw-next-stmt (stmts bound strict sz)
+  (if (null stmts)
+    sz
+    (let ((ro (car (car stmts))))
+      (if (and (fx<= ro sz) (if strict (fx> ro bound) (fx>= ro bound)))
+        ro
+        (xa-obj-wasm-dw-next-stmt (cdr stmts) bound strict sz)))))
+
+;; Clamp upper relative bound `hi` before any instruction in `recs` starting at/after `bound`.
+(def- xa-obj-wasm-dw-clamp-recs (recs total bound strict hi)
+  (if (null recs)
+    hi
+    (let ((ost (fx- total (nth 1 (car recs)))))
+      (if (and (fx< ost hi) (if strict (fx> ost bound) (fx>= ost bound)))
+        (xa-obj-wasm-dw-clamp-recs (cdr recs) total bound strict ost)
+        (xa-obj-wasm-dw-clamp-recs (cdr recs) total bound strict hi)))))
+
+;; Clamp `hi` before any post-inner access to another local (outer or sibling) sharing the same source name.
+(def- xa-obj-wasm-dw-clamp-others (fins fin luse-m total bound strict hi)
+  (if (null fins)
+    hi
+    (let* ((ofin (car fins))
+           (hi1 (if (fx= ofin fin) hi
+                  (xa-obj-wasm-dw-clamp-recs (get luse-m ofin) total bound strict hi))))
+      (xa-obj-wasm-dw-clamp-others (cdr fins) fin luse-m total bound strict hi1))))
+
+;; Compute exact non-overlapping `[lo-rel, hi-rel)` lexical-block span for shadowed local `fin` declared at `(f . l)`,
+;; handling Wasm local-slot reuse across siblings and failing closed (nil) when unanchorable.
+(def- xa-obj-wasm-dw-shadow-span (fin f l same-fins luse stmts sz)
+  (if (or (not (pairp luse)) (not (mapp (cdr luse))))
+    nil
+    (let* ((total (car luse))
+           (luse-m (cdr luse))
+           (recs (get luse-m fin))
+           (drel (xa-obj-wasm-dw-decl-rel stmts f l sz))
+           (min-rel (cond ((numberp drel) drel) ((fx= (xa-obj-wasm-dw-def-count recs 0) 1) 0) (t -1))))
+      (if (fx< min-rel 0)
+        nil
+        (let ((sp (xa-obj-wasm-dw-lspan-from recs total min-rel nil nil)))
+          (if (null sp)
+            nil
+            (let* ((def-end (nth 0 sp))
+                   (last-end (nth 1 sp))
+                   (redef (nth 2 sp))
+                   (strict (fx= last-end def-end))
+                   (hi0 (xa-obj-wasm-dw-next-stmt stmts last-end strict sz))
+                   (hi1 (if (and (numberp redef) (fx< redef hi0)) redef hi0))
+                   (hi (xa-obj-wasm-dw-clamp-others same-fins fin luse-m total last-end strict hi1)))
+              (if (and (fx>= def-end 0) (fx> hi def-end) (fx<= hi sz))
+                (cons def-end hi)
+                nil))))))))
+
+;; Collect `var-name -> list-of-final-local-indices` across all live entries of `dlocs`.
+(def- xa-obj-wasm-dw-name-fins (dlocs vmap lmap np m)
+  (if (null dlocs)
+    m
+    (let* ((d (car dlocs))
+           (vnm (at d 0))
+           (ssa (at d 2))
+           (pre (if (mapp vmap) (get vmap ssa) nil))
+           (fin (cond ((not (numberp pre)) nil)
+                      ((fx< pre np) pre)
+                      ((mapp lmap) (get lmap pre))
+                      (t nil))))
+      (xa-obj-wasm-dw-name-fins (cdr dlocs) vmap lmap np
+        (if (null fin) m (put m vnm (cons fin (get m vnm))))))))
+
+;; Emit Wasm `DW_TAG_variable` DIEs (abbrev 6) for live `dbg-locals` entries `dlocs`, wrapping shadowed inner
+;; bindings in exact PC-scoped `DW_TAG_lexical_block` DIEs (abbrev 13): `(bytes . st1)`.
+(def- xa-obj-wasm-dw-var-dies (dlocs vmap lvt lmap luse np ty-map stmts low sz name-fins seen st acc)
   (if (null dlocs)
     (cons (xa-dw-join (reverse acc)) st)
     (let* ((d (car dlocs))
@@ -1330,18 +1446,31 @@
                       ((fx< pre np) pre)
                       ((mapp lmap) (get lmap pre))
                       (t nil))))
-      (if (or (null fin) (has seen vnm))
-        (xa-obj-wasm-dw-var-dies (cdr dlocs) vmap lvt lmap np ty-map seen st acc)
-        (let* ((sr (xa-dw-strtab-add vnm st))
-               (f (if (numberp dsrc) (xa-dws-src-file dsrc) 1))
-               (l (if (numberp dsrc) (xa-dws-src-line dsrc) 1))
-               (tk (xa-obj-wasm-dw-vty vty (if (mapp lvt) (get lvt ssa) nil)))
-               (t0 (get ty-map tk))
-               (ty (if (numberp t0) t0 (get ty-map "val")))
-               (die (xa-dw-join (list (xa-dw-u8 6) (xa-dw-u32 (car sr)) (xa-dw-uleb (if (fx> f 0) f 1))
-                                      (xa-dw-uleb (if (fx> l 0) l 1)) (xa-dw-u32 ty)
-                                      (xa-obj-wasm-dw-loc-expr fin)))))
-          (xa-obj-wasm-dw-var-dies (cdr dlocs) vmap lvt lmap np ty-map (put seen vnm t) (cdr sr) (cons die acc)))))))
+      (if (null fin)
+        (xa-obj-wasm-dw-var-dies (cdr dlocs) vmap lvt lmap luse np ty-map stmts low sz name-fins seen st acc)
+        (let* ((f0 (if (numberp dsrc) (xa-dws-src-file dsrc) 1))
+               (l0 (if (numberp dsrc) (xa-dws-src-line dsrc) 1))
+               (f (if (fx> f0 0) f0 1))
+               (l (if (fx> l0 0) l0 1))
+               (shad-p (has seen vnm))
+               (sp (if (and shad-p (fx> sz 0))
+                     (xa-obj-wasm-dw-shadow-span fin f l (get name-fins vnm) luse stmts sz)
+                     nil)))
+          (if (and shad-p (null sp))
+            (xa-obj-wasm-dw-var-dies (cdr dlocs) vmap lvt lmap luse np ty-map stmts low sz name-fins seen st acc)
+            (let* ((sr (xa-dw-strtab-add vnm st))
+                   (tk (xa-obj-wasm-dw-vty vty (if (mapp lvt) (get lvt ssa) nil)))
+                   (t0 (get ty-map tk))
+                   (ty (if (numberp t0) t0 (get ty-map "val")))
+                   (vdie (xa-dw-join (list (xa-dw-u8 6) (xa-dw-u32 (car sr)) (xa-dw-uleb f)
+                                           (xa-dw-uleb l) (xa-dw-u32 ty)
+                                           (xa-obj-wasm-dw-loc-expr fin))))
+                   (die (if shad-p
+                          (xa-dw-join (list (xa-dw-u8 13) (xa-dw-u32 (fx+ low (car sp)))
+                                            (xa-dw-u32 (fx- (cdr sp) (car sp))) vdie (xa-dw-u8 0)))
+                          vdie)))
+              (xa-obj-wasm-dw-var-dies (cdr dlocs) vmap lvt lmap luse np ty-map stmts low sz name-fins
+                (put seen vnm t) (cdr sr) (cons die acc)))))))))
 
 ;; Encode all Wasm `DW_TAG_subprogram` DIEs (with params, locals and inlined children): `(bytes-list . st1)`.
 (def- xa-obj-wasm-dw-sub-dies (subs funs ftypes dbg-vmaps inlm ty-map abs-map st acc)
@@ -1351,7 +1480,9 @@
            (nm (nth 0 s))
            (low (nth 3 s))
            (sz (nth 4 s))
+           (stmts (nth 5 s))
            (lmap (nth 6 s))
+           (luse (nth 7 s))
            (sr (xa-dw-strtab-add nm st))
            (vmr (if (mapp dbg-vmaps) (get dbg-vmaps nm) nil))
            (pv (if (vecp vmr) (at vmr 2) nil))
@@ -1360,8 +1491,10 @@
            (pr (if (null pnames) (cons "" (cdr sr))
                  (xa-obj-wasm-dw-param-dies pnames pv 0 ty-map (cdr sr) nil)))
            (dlocs (if (and (vecp vmr) (fx> (vec-len vmr) 3)) (at vmr 3) nil))
+           (nfins (if (null dlocs) nil (xa-obj-wasm-dw-name-fins dlocs (at vmr 0) lmap np (map))))
            (vr (if (null dlocs) (cons "" (cdr pr))
-                 (xa-obj-wasm-dw-var-dies dlocs (at vmr 0) (at vmr 1) lmap np ty-map (map) (cdr pr) nil)))
+                 (xa-obj-wasm-dw-var-dies dlocs (at vmr 0) (at vmr 1) lmap luse np ty-map stmts low sz nfins (map)
+                   (cdr pr) nil)))
            (inls (if (mapp inlm) (get inlm low) nil))
            (ib (if (null inls) "" (xa-obj-wasm-dw-inl-dies inls abs-map nil)))
            (kids (xa-dw-join (list (car pr) (car vr) ib)))

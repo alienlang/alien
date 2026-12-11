@@ -4463,6 +4463,7 @@ func xaTypBuiltinRetBool(hname any, argc any) any {
 			"unix-close",
 			"ffi-ptr-null?",
 			"shm-ring-close",
+			"secret-slot-live-p",
 		)) {
 			return "bool"
 		} else {
