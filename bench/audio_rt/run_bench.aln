@@ -20,6 +20,7 @@
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w2 :as kw2)
 (import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_x64 :as ex64)
 (import audio_rt.emit_wasm :as ew)
 (import audio_rt.manifest :as mf)
 
@@ -213,7 +214,23 @@
   (let ((u (s/trim (must-exec (list nm-bin "-u" obj) (cat "nm -u " obj)))))
     (if (equal u "") 0 (error (cat "freestanding audit failed (" obj ") has undefined symbols:\n" u)))))
 
-;; Build and execute the native benchmark, returning `(pair json-or-null nm-audited-bool)`.
+;; Emit a Program's audited direct x86-64 AVX2/FMA ELF64 `.o` into `tdir` under `fname`.
+(def- emit-x64-file ((tdir str) (fname str) (p sc/Program)) -> str !fs
+  (let ((nm (ir/kernel-name (sc/program-kernel p)))
+        (path (sh/path-join tdir fname)))
+    (match (ex64/emit-x64-elf p)
+      ((res/Err m) (error (cat "emit-x64(" nm "): " m)))
+      ((res/Ok bs) (progn (write-file path bs) path)))))
+
+;; Splice extra JSON array items `extra` right before the closing `\n  ]\n}` of `base-json`.
+(def- splice-json-results ((base-json str) (extra str)) -> str
+  (if (equal extra "") base-json
+    (let ((pos (string-find base-json "\n  ]\n}" 0)))
+      (if (fx< pos 0) base-json
+        (cat (sub base-json 0 pos) ",\n    " extra (sub base-json pos (len base-json)))))))
+
+;; Build and execute the native benchmark (`alien_c11` + audited `alien_x64_avx2` + C++ matched/fast-math),
+;; returning `(pair json-or-null nm-audited-bool)`.
 (def- run-native ((root str) (tdir str) (ref-path str) (iters i64) (warmup i64) (rounds i64))
     -> (pair str bool) (!io !fs !fs-ro !exec)
   (let ((cc (sh/which "clang"))
@@ -221,8 +238,10 @@
         (nm-bin (find-nm)))
     (if (or (null cc) (equal cc "") (null cxx) (equal cxx ""))
       (progn (print "[SKIP] native benchmark (native_x86_64): clang/clang++ not found") (cons "null" nil))
-      (let* ((hw-flags (append (if (host-cpu-flag "fma") (list "-mfma") nil)
-                               (if (host-cpu-flag "avx2") (list "-mavx2") nil)))
+      (let* ((has-fma (host-cpu-flag "fma"))
+             (has-avx2 (host-cpu-flag "avx2"))
+             (hw-flags (append (if has-fma (list "-mfma") nil)
+                               (if has-avx2 (list "-mavx2") nil)))
              ;; Exact section 7.2 freestanding release flags for Alien C11 kernels:
              (c-base (append (list cc "-std=c11" "-O2" "-ffreestanding" "-fno-builtin"
                                    "-fno-strict-aliasing" "-fno-unwind-tables"
@@ -237,6 +256,10 @@
              (_c2 (must-exec (append c-base (list "-c" (sh/path-join tdir "adsp_w2_svf16.c") "-o" o2)) "clang w2"))
              (_c3 (must-exec (append c-base (list "-c" (sh/path-join tdir "adsp_w3_synth64.c") "-o" o3)) "clang w3"))
              (_c6 (must-exec (append c-base (list "-c" (sh/path-join tdir "adsp_w6_comp_lim.c") "-o" o6)) "clang w6"))
+             (xo1 (emit-x64-file tdir "w1_x64.o" (kw1/w1-biquad8 t)))
+             (xo2 (emit-x64-file tdir "w2_x64.o" (kw1/w2-svf16 t)))
+             (xo3 (emit-x64-file tdir "w3_x64.o" (kw2/w3-synth64 t)))
+             (xo6 (emit-x64-file tdir "w6_x64.o" (kw2/w6-comp-lim t)))
              (nm-ok (if (null nm-bin)
                       (progn (print "[SKIP] freestanding nm -u audit: nm/llvm-nm not found") nil)
                       (progn
@@ -244,6 +267,10 @@
                         (audit-freestanding-obj nm-bin o2)
                         (audit-freestanding-obj nm-bin o3)
                         (audit-freestanding-obj nm-bin o6)
+                        (audit-freestanding-obj nm-bin xo1)
+                        (audit-freestanding-obj nm-bin xo2)
+                        (audit-freestanding-obj nm-bin xo3)
+                        (audit-freestanding-obj nm-bin xo6)
                         t)))
              (cpp-src (sh/path-join root "bench/audio_rt/cpp_matched.cc"))
              (_p1 (must-exec (append (list cxx "-std=c++17" "-O3" "-ffp-contract=off" "-fno-fast-math" "-DADSP_FUSED=1"
@@ -261,10 +288,24 @@
                                    o1 o2 o3 o6 (sh/path-join tdir "cpp_m.o") (sh/path-join tdir "cpp_fm.o")
                                    "-lm" "-o" bin)
                              "link bench_native"))
-             (out (s/trim (must-exec (list bin "--iters" (str iters) "--warmup" (str warmup)
-                                           "--rounds" (str rounds) "--ref" ref-path)
-                                     "bench_native"))))
-        (cons out nm-ok)))))
+             (out-c11 (s/trim (must-exec (list bin "--iters" (str iters) "--warmup" (str warmup)
+                                               "--rounds" (str rounds) "--ref" ref-path)
+                                         "bench_native")))
+             (out-x64
+               (if (and has-avx2 has-fma)
+                 (let* ((xbin (sh/path-join tdir "bench_native_x64"))
+                        (_lx (must-exec (list cc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror"
+                                              "-DADSP_ALIEN_ARM_NAME=\"alien_x64_avx2\""
+                                              (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
+                                              (sh/path-join root "bench/audio_rt/bench_native.c")
+                                              xo1 xo2 xo3 xo6 (sh/path-join tdir "cpp_m.o") (sh/path-join tdir "cpp_fm.o")
+                                              "-lm" "-o" xbin)
+                                        "link bench_native_x64")))
+                   (s/trim (must-exec (list xbin "--iters" (str iters) "--warmup" (str warmup)
+                                            "--rounds" (str rounds) "--ref" ref-path "--alien-only")
+                                      "bench_native_x64")))
+                 (progn (print "[SKIP] native direct x86-64 AVX2/FMA arm (alien_x64_avx2): host lacks AVX2/FMA") ""))))
+        (cons (splice-json-results out-c11 out-x64) nm-ok)))))
 
 ;; Run `bench_wasm.mjs` on `eng-name` (`node` or `bun`), or emit `[SKIP]` if unavailable.
 (def- run-wasm-engine ((root str) (spec-path str) (eng-name str) (iters i64) (warmup i64) (rounds i64))

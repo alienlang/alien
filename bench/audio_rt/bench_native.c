@@ -176,6 +176,7 @@ int main(int argc, char **argv) {
   uint32_t iters = 15000u;
   uint32_t warmup = 2000u;
   uint32_t rounds = 3u;
+  int alien_only = 0;
   const char *ref_path = NULL;
   for (int i = 1; i < argc; i++) {
     char *ep = NULL;
@@ -193,6 +194,8 @@ int main(int argc, char **argv) {
       rounds = (uint32_t)v;
     } else if (strcmp(argv[i], "--ref") == 0 && i + 1 < argc) {
       ref_path = argv[++i];
+    } else if (strcmp(argv[i], "--alien-only") == 0) {
+      alien_only = 1;
     } else {
       fprintf(stderr, "[FAIL] unknown or incomplete argument: %s\n", argv[i]);
       return 2;
@@ -303,17 +306,21 @@ int main(int argc, char **argv) {
   }
   if (rfp) fclose(rfp);
 
-  printf("{\n  \"parity\": \"BIT_EXACT_0ULP\",\n  \"ref_verified\": %s,\n  \"ref_frames\": 512,\n  \"frames_per_call\": 128,\n  \"sample_rate\": 48000,\n",
-         ref_path ? "true" : "false");
-  printf("  \"rounds\": %u,\n  \"results\": [\n", rounds);
+  if (!alien_only) {
+    printf("{\n  \"parity\": \"BIT_EXACT_0ULP\",\n  \"ref_verified\": %s,\n  \"ref_frames\": 512,\n  \"frames_per_call\": 128,\n  \"sample_rate\": 48000,\n",
+           ref_path ? "true" : "false");
+    printf("  \"rounds\": %u,\n  \"results\": [\n", rounds);
+  }
 
   int first = 1;
   uint32_t std_calls = n_blocks * batch;
   /* ---- W1 Timing ---- */
   for (uint32_t w = 0; w < warmup; w++) {
     CHECK_OK(adsp_w1_biquad8_process(w1_slab, ins2, outs2, 128u), "w1 warmup");
-    cpp_w1_biquad8_scalar(w1_st, w1_bk, in0, in1, o0s, o1s, 128u);
-    fm_w1_biquad8_scalar(w1_fm_st, w1_bk, in0, in1, o0v, o1v, 128u);
+    if (!alien_only) {
+      cpp_w1_biquad8_scalar(w1_st, w1_bk, in0, in1, o0s, o1s, 128u);
+      fm_w1_biquad8_scalar(w1_fm_st, w1_bk, in0, in1, o0v, o1v, 128u);
+    }
   }
   for (uint32_t r = 0; r < rounds; r++) {
     for (uint32_t b = 0; b < n_blocks; b++) {
@@ -323,24 +330,30 @@ int main(int argc, char **argv) {
       for (uint32_t k = 0; k < batch; k++) rc |= adsp_w1_biquad8_process(w1_slab, ins2, outs2, 128u);
       buf_a[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
       if (rc != 0) { fprintf(stderr, "[FAIL] w1 timed rc != 0\n"); return 1; }
-      t0 = now_ns();
-      for (uint32_t k = 0; k < batch; k++) cpp_w1_biquad8_scalar(w1_st, w1_bk, in0, in1, o0s, o1s, 128u);
-      buf_s[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
-      t0 = now_ns();
-      for (uint32_t k = 0; k < batch; k++) fm_w1_biquad8_scalar(w1_fm_st, w1_bk, in0, in1, o0v, o1v, 128u);
-      buf_f[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
+      if (!alien_only) {
+        t0 = now_ns();
+        for (uint32_t k = 0; k < batch; k++) cpp_w1_biquad8_scalar(w1_st, w1_bk, in0, in1, o0s, o1s, 128u);
+        buf_s[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
+        t0 = now_ns();
+        for (uint32_t k = 0; k < batch; k++) fm_w1_biquad8_scalar(w1_fm_st, w1_bk, in0, in1, o0v, o1v, 128u);
+        buf_f[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
+      }
     }
   }
   print_stat("W1_biquad8", ADSP_ALIEN_ARM_NAME, "matched_full_abi", "full_abi_with_xfade_hist", std_calls, warmup, batch, summarize(buf_a, total_samples), first); first = 0;
-  print_stat("W1_biquad8", "cpp_scalar", "matched_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_s, total_samples), first);
-  print_stat("W1_biquad8", "cpp_fastmath", "fast_math_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_f, total_samples), first);
+  if (!alien_only) {
+    print_stat("W1_biquad8", "cpp_scalar", "matched_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_s, total_samples), first);
+    print_stat("W1_biquad8", "cpp_fastmath", "fast_math_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_f, total_samples), first);
+  }
 
   /* ---- W2 Timing ---- */
   for (uint32_t w = 0; w < warmup; w++) {
     CHECK_OK(adsp_w2_svf16_process(w2_slab, ins1, outs1, 128u), "w2 warmup");
-    cpp_w2_svf16_scalar(w2_sts, w2_sc, in0, o0s, 0.15f, 1.4142135f, 128u);
-    cpp_w2_svf16_simd(w2_stv, w2_sc, in0, o0v, 0.15f, 1.4142135f, 128u);
-    fm_w2_svf16_simd(w2_stf, w2_sc, in0, o1v, 0.15f, 1.4142135f, 128u);
+    if (!alien_only) {
+      cpp_w2_svf16_scalar(w2_sts, w2_sc, in0, o0s, 0.15f, 1.4142135f, 128u);
+      cpp_w2_svf16_simd(w2_stv, w2_sc, in0, o0v, 0.15f, 1.4142135f, 128u);
+      fm_w2_svf16_simd(w2_stf, w2_sc, in0, o1v, 0.15f, 1.4142135f, 128u);
+    }
   }
   for (uint32_t r = 0; r < rounds; r++) {
     for (uint32_t b = 0; b < n_blocks; b++) {
@@ -350,21 +363,25 @@ int main(int argc, char **argv) {
       for (uint32_t k = 0; k < batch; k++) rc |= adsp_w2_svf16_process(w2_slab, ins1, outs1, 128u);
       buf_a[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
       if (rc != 0) { fprintf(stderr, "[FAIL] w2 timed rc != 0\n"); return 1; }
-      t0 = now_ns();
-      for (uint32_t k = 0; k < batch; k++) cpp_w2_svf16_scalar(w2_sts, w2_sc, in0, o0s, 0.15f, 1.4142135f, 128u);
-      buf_s[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
-      t0 = now_ns();
-      for (uint32_t k = 0; k < batch; k++) cpp_w2_svf16_simd(w2_stv, w2_sc, in0, o0v, 0.15f, 1.4142135f, 128u);
-      buf_v[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
-      t0 = now_ns();
-      for (uint32_t k = 0; k < batch; k++) fm_w2_svf16_simd(w2_stf, w2_sc, in0, o1v, 0.15f, 1.4142135f, 128u);
-      buf_f[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
+      if (!alien_only) {
+        t0 = now_ns();
+        for (uint32_t k = 0; k < batch; k++) cpp_w2_svf16_scalar(w2_sts, w2_sc, in0, o0s, 0.15f, 1.4142135f, 128u);
+        buf_s[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
+        t0 = now_ns();
+        for (uint32_t k = 0; k < batch; k++) cpp_w2_svf16_simd(w2_stv, w2_sc, in0, o0v, 0.15f, 1.4142135f, 128u);
+        buf_v[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
+        t0 = now_ns();
+        for (uint32_t k = 0; k < batch; k++) fm_w2_svf16_simd(w2_stf, w2_sc, in0, o1v, 0.15f, 1.4142135f, 128u);
+        buf_f[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
+      }
     }
   }
   print_stat("W2_svf16", ADSP_ALIEN_ARM_NAME, "matched_full_abi", "full_abi", std_calls, warmup, batch, summarize(buf_a, total_samples), first);
-  print_stat("W2_svf16", "cpp_scalar", "matched_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_s, total_samples), first);
-  print_stat("W2_svf16", "cpp_simd", "matched_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_v, total_samples), first);
-  print_stat("W2_svf16", "cpp_fastmath", "fast_math_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_f, total_samples), first);
+  if (!alien_only) {
+    print_stat("W2_svf16", "cpp_scalar", "matched_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_s, total_samples), first);
+    print_stat("W2_svf16", "cpp_simd", "matched_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_v, total_samples), first);
+    print_stat("W2_svf16", "cpp_fastmath", "fast_math_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_f, total_samples), first);
+  }
 
   /* ---- W3 Timing ---- */
   uint32_t w3_batch = batch / 4u;
@@ -373,9 +390,11 @@ int main(int argc, char **argv) {
   uint32_t w3_calls = n_blocks * w3_batch;
   for (uint32_t w = 0; w < w3_warm; w++) {
     CHECK_OK(adsp_w3_synth64_process(w3_slab, NULL, outs2, 128u), "w3 warmup");
-    cpp_w3_synth64_scalar(w3_sts, w3_ps, o0s, o1s, 128u);
-    cpp_w3_synth64_simd(w3_stv, w3_ps, o0v, o1v, 128u);
-    fm_w3_synth64_simd(w3_stf, w3_ps, o0v, o1v, 128u);
+    if (!alien_only) {
+      cpp_w3_synth64_scalar(w3_sts, w3_ps, o0s, o1s, 128u);
+      cpp_w3_synth64_simd(w3_stv, w3_ps, o0v, o1v, 128u);
+      fm_w3_synth64_simd(w3_stf, w3_ps, o0v, o1v, 128u);
+    }
   }
   for (uint32_t r = 0; r < rounds; r++) {
     for (uint32_t b = 0; b < n_blocks; b++) {
@@ -385,27 +404,33 @@ int main(int argc, char **argv) {
       for (uint32_t k = 0; k < w3_batch; k++) rc |= adsp_w3_synth64_process(w3_slab, NULL, outs2, 128u);
       buf_a[idx] = (now_ns() - t0) / (1000.0 * (double)w3_batch);
       if (rc != 0) { fprintf(stderr, "[FAIL] w3 timed rc != 0\n"); return 1; }
-      t0 = now_ns();
-      for (uint32_t k = 0; k < w3_batch; k++) cpp_w3_synth64_scalar(w3_sts, w3_ps, o0s, o1s, 128u);
-      buf_s[idx] = (now_ns() - t0) / (1000.0 * (double)w3_batch);
-      t0 = now_ns();
-      for (uint32_t k = 0; k < w3_batch; k++) cpp_w3_synth64_simd(w3_stv, w3_ps, o0v, o1v, 128u);
-      buf_v[idx] = (now_ns() - t0) / (1000.0 * (double)w3_batch);
-      t0 = now_ns();
-      for (uint32_t k = 0; k < w3_batch; k++) fm_w3_synth64_simd(w3_stf, w3_ps, o0v, o1v, 128u);
-      buf_f[idx] = (now_ns() - t0) / (1000.0 * (double)w3_batch);
+      if (!alien_only) {
+        t0 = now_ns();
+        for (uint32_t k = 0; k < w3_batch; k++) cpp_w3_synth64_scalar(w3_sts, w3_ps, o0s, o1s, 128u);
+        buf_s[idx] = (now_ns() - t0) / (1000.0 * (double)w3_batch);
+        t0 = now_ns();
+        for (uint32_t k = 0; k < w3_batch; k++) cpp_w3_synth64_simd(w3_stv, w3_ps, o0v, o1v, 128u);
+        buf_v[idx] = (now_ns() - t0) / (1000.0 * (double)w3_batch);
+        t0 = now_ns();
+        for (uint32_t k = 0; k < w3_batch; k++) fm_w3_synth64_simd(w3_stf, w3_ps, o0v, o1v, 128u);
+        buf_f[idx] = (now_ns() - t0) / (1000.0 * (double)w3_batch);
+      }
     }
   }
   print_stat("W3_synth64", ADSP_ALIEN_ARM_NAME, "matched_full_abi", "full_abi", w3_calls, w3_warm, w3_batch, summarize(buf_a, total_samples), first);
-  print_stat("W3_synth64", "cpp_scalar", "matched_dsp_bare", "dsp_kernel_only", w3_calls, w3_warm, w3_batch, summarize(buf_s, total_samples), first);
-  print_stat("W3_synth64", "cpp_simd", "matched_dsp_bare", "dsp_kernel_only", w3_calls, w3_warm, w3_batch, summarize(buf_v, total_samples), first);
-  print_stat("W3_synth64", "cpp_fastmath", "fast_math_dsp_bare", "dsp_kernel_only", w3_calls, w3_warm, w3_batch, summarize(buf_f, total_samples), first);
+  if (!alien_only) {
+    print_stat("W3_synth64", "cpp_scalar", "matched_dsp_bare", "dsp_kernel_only", w3_calls, w3_warm, w3_batch, summarize(buf_s, total_samples), first);
+    print_stat("W3_synth64", "cpp_simd", "matched_dsp_bare", "dsp_kernel_only", w3_calls, w3_warm, w3_batch, summarize(buf_v, total_samples), first);
+    print_stat("W3_synth64", "cpp_fastmath", "fast_math_dsp_bare", "dsp_kernel_only", w3_calls, w3_warm, w3_batch, summarize(buf_f, total_samples), first);
+  }
 
   /* ---- W6 Timing ---- */
   for (uint32_t w = 0; w < warmup; w++) {
     CHECK_OK(adsp_w6_comp_lim_process(w6_slab, ins2, outs2, 128u), "w6 warmup");
-    cpp_w6_comp_lim_scalar(w6_cst, w6_cdl0, w6_cdl1, w6_lst, w6_ldl0, w6_ldl1, w6_dc, w6_ps, in0, in1, o0s, o1s, 128u);
-    fm_w6_comp_lim_scalar(w6f_cst, w6f_cdl0, w6f_cdl1, w6f_lst, w6f_ldl0, w6f_ldl1, w6f_dc, w6_ps, in0, in1, o0v, o1v, 128u);
+    if (!alien_only) {
+      cpp_w6_comp_lim_scalar(w6_cst, w6_cdl0, w6_cdl1, w6_lst, w6_ldl0, w6_ldl1, w6_dc, w6_ps, in0, in1, o0s, o1s, 128u);
+      fm_w6_comp_lim_scalar(w6f_cst, w6f_cdl0, w6f_cdl1, w6f_lst, w6f_ldl0, w6f_ldl1, w6f_dc, w6_ps, in0, in1, o0v, o1v, 128u);
+    }
   }
   for (uint32_t r = 0; r < rounds; r++) {
     for (uint32_t b = 0; b < n_blocks; b++) {
@@ -415,19 +440,24 @@ int main(int argc, char **argv) {
       for (uint32_t k = 0; k < batch; k++) rc |= adsp_w6_comp_lim_process(w6_slab, ins2, outs2, 128u);
       buf_a[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
       if (rc != 0) { fprintf(stderr, "[FAIL] w6 timed rc != 0\n"); return 1; }
-      t0 = now_ns();
-      for (uint32_t k = 0; k < batch; k++) cpp_w6_comp_lim_scalar(w6_cst, w6_cdl0, w6_cdl1, w6_lst, w6_ldl0, w6_ldl1, w6_dc, w6_ps, in0, in1, o0s, o1s, 128u);
-      buf_s[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
-      t0 = now_ns();
-      for (uint32_t k = 0; k < batch; k++) fm_w6_comp_lim_scalar(w6f_cst, w6f_cdl0, w6f_cdl1, w6f_lst, w6f_ldl0, w6f_ldl1, w6f_dc, w6_ps, in0, in1, o0v, o1v, 128u);
-      buf_f[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
+      if (!alien_only) {
+        t0 = now_ns();
+        for (uint32_t k = 0; k < batch; k++) cpp_w6_comp_lim_scalar(w6_cst, w6_cdl0, w6_cdl1, w6_lst, w6_ldl0, w6_ldl1, w6_dc, w6_ps, in0, in1, o0s, o1s, 128u);
+        buf_s[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
+        t0 = now_ns();
+        for (uint32_t k = 0; k < batch; k++) fm_w6_comp_lim_scalar(w6f_cst, w6f_cdl0, w6f_cdl1, w6f_lst, w6f_ldl0, w6f_ldl1, w6f_dc, w6_ps, in0, in1, o0v, o1v, 128u);
+        buf_f[idx] = (now_ns() - t0) / (1000.0 * (double)batch);
+      }
     }
   }
   print_stat("W6_comp_lim", ADSP_ALIEN_ARM_NAME, "matched_full_abi", "full_abi", std_calls, warmup, batch, summarize(buf_a, total_samples), first);
-  print_stat("W6_comp_lim", "cpp_scalar", "matched_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_s, total_samples), first);
-  print_stat("W6_comp_lim", "cpp_fastmath", "fast_math_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_f, total_samples), first);
-
-  printf("\n  ]\n}\n");
+  if (!alien_only) {
+    print_stat("W6_comp_lim", "cpp_scalar", "matched_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_s, total_samples), first);
+    print_stat("W6_comp_lim", "cpp_fastmath", "fast_math_dsp_bare", "dsp_kernel_only", std_calls, warmup, batch, summarize(buf_f, total_samples), first);
+    printf("\n  ]\n}\n");
+  } else {
+    printf("\n");
+  }
   free(w1_slab); free(w2_slab); free(w3_slab); free(w6_slab);
   free(buf_a); free(buf_s); free(buf_v); free(buf_f);
   return 0;
