@@ -147,10 +147,31 @@
       (ir/SFor "i_one" 1 (list (ir/SStore f32 "m4_buf" (ir/IAdd (ir/IVar "i_one") (ir/IConst 12)) (f32b 1084227584))))
       ;; Non-multiple-of-8 bulk copy (`n=11`, exercises 8-wide YMM + 3-element scalar tail).
       (ir/SFor "ci" 11 (list (ir/SStore f32 "m4_cp" (ir/IVar "ci") (ir/XLoad f32 "m4_buf" (ir/IAdd (ir/IVar "ci") (ir/IConst 2))))))
+      ;; M6-6 HIGH regression: 6-stmt xcorr with same acc (`ca==ca`) AND cross-paired (`ca,cb` vs `cb,ca`) MUST NOT miscompile!
+      (ir/SLet "xc_a" f32x4 (ir/XSplat f32x4 (f32b 1065353216)))
+      (ir/SLet "xc_b" f32x4 (ir/XSplat f32x4 (f32b 1073741824)))
+      (ir/SFor "xj" 2
+        (let ((j8 (ir/IMulc 8 (ir/IVar "xj"))))
+          (list (ir/SLet "x0" f32x4 (ir/XLoad f32x4 "y_in" j8))
+                (ir/SLet "x1" f32x4 (ir/XLoad f32x4 "y_in" (ir/IAdd j8 (ir/IConst 4))))
+                (ir/SSet "xc_a" (ir/XFma f32x4 (ir/XVar "x0") (ir/XLoad f32x4 "y_in" j8) (ir/XVar "xc_a")))
+                (ir/SSet "xc_b" (ir/XFma f32x4 (ir/XVar "x0") (ir/XLoad f32x4 "m4_buf" j8) (ir/XVar "xc_b")))
+                (ir/SSet "xc_a" (ir/XFma f32x4 (ir/XVar "x1") (ir/XLoad f32x4 "y_in" (ir/IAdd j8 (ir/IConst 4))) (ir/XVar "xc_a")))
+                (ir/SSet "xc_b" (ir/XFma f32x4 (ir/XVar "x1") (ir/XLoad f32x4 "m4_buf" (ir/IAdd j8 (ir/IConst 4))) (ir/XVar "xc_b"))))))
+      (ir/SFor "xk" 2
+        (let ((k8 (ir/IMulc 8 (ir/IVar "xk"))))
+          (list (ir/SLet "z0" f32x4 (ir/XLoad f32x4 "y_in" k8))
+                (ir/SLet "z1" f32x4 (ir/XLoad f32x4 "y_in" (ir/IAdd k8 (ir/IConst 4))))
+                (ir/SSet "xc_a" (ir/XFma f32x4 (ir/XVar "z0") (ir/XLoad f32x4 "y_in" k8) (ir/XVar "xc_a")))
+                (ir/SSet "xc_b" (ir/XFma f32x4 (ir/XVar "z0") (ir/XLoad f32x4 "m4_buf" k8) (ir/XVar "xc_b")))
+                (ir/SSet "xc_b" (ir/XFma f32x4 (ir/XVar "z1") (ir/XLoad f32x4 "y_in" (ir/IAdd k8 (ir/IConst 4))) (ir/XVar "xc_b")))
+                (ir/SSet "xc_a" (ir/XFma f32x4 (ir/XVar "z1") (ir/XLoad f32x4 "m4_buf" (ir/IAdd k8 (ir/IConst 4))) (ir/XVar "xc_a"))))))
       (ir/SLet "m4_sum" f32
         (ir/XFBin (ir/FAdd) f32
-          (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "m4_cp" (ir/IConst 5)) (ir/XLoad f32 "m4_cp" (ir/IConst 7)))
-          (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "m4_cp" (ir/IConst 10)) (ir/XVar "ex_acc")))))))
+          (ir/XFBin (ir/FAdd) f32
+            (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "m4_cp" (ir/IConst 5)) (ir/XLoad f32 "m4_cp" (ir/IConst 7)))
+            (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "m4_cp" (ir/IConst 10)) (ir/XVar "ex_acc")))
+          (ir/XHadd f32x4 (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "xc_a") (ir/XVar "xc_b"))))))))
 
 ;; Build `adsp_x64_m1`: M5-1 M1 (`IAdd (IClamp -4 10 d) (IConst 4)` with negative `d = -4`),
 ;; M6-1 MEDIUM regression (32B YMM eval spills inside widened `SKBlock` `SFor`), and M6-4 codegen regressions.
