@@ -446,6 +446,42 @@
         (fuzz-loop (fx- rem 1) (car st) idx pqi ivf data q8 blob lim)
         (error (cat "FUZZ FAILURE tag=" (str tag) " r=" (str r)))))))
 
+;; Patches 8-byte f64 at off in blob and reseals trailing CRC32C.
+(def- patch-f64-crc ((blob str) (off i64) (val f64)) -> str
+  (let* ((body (cat (sub blob 0 off)
+                    (cat (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) val))
+                         (sub blob (fx+ off 8) (fx- (len blob) 4)))))
+         (crc (bytes-crc32c body 0 (len body))))
+    (cat body (bytes-u32 crc))))
+
+;; Verifies 'dot hnsw-insert scale bounds, centered-cosine subnormal-spread queries, and hostile AHN1 scale/center rejection.
+(def- test-scale-and-center-hardening ((l2-blob str)) -> bool
+  (let* ((d-tiny (f32-vec-set (f32-vec-make 4 0.0) 0 1.0e-25))
+         (dot-idx (must-ok "dot-tiny" (ann/hnsw-build d-tiny 4 (ann/hnsw-config 'dot 4 16 16 42))))
+         (v-big (f32-vec-set (f32-vec-make 4 0.0) 0 1.0e15))
+         (e-dot (must-ok "dot-empty" (ann/hnsw-build-empty 4 (ann/hnsw-config 'dot 4 16 16 42))))
+         (v-max (f32-vec-set (f32-vec-make 4 0.0) 0 3.0e38))
+         (dc0 (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 8 0.0) 0 1.0) 1 1.0e-44) 4 1.0) 5 2.0e-44))
+         (c-idx (must-ok "cos-sub" (ann/hnsw-build dc0 4 (ann/hnsw-config 'cosine 4 16 16 42))))
+         (q-opp (f32-vec-set (f32-vec-make 4 0.0) 0 -1.0))
+         (c-hits (must-ok "cos-search" (ann/hnsw-search c-idx q-opp 2)))
+         (c-blob (must-ok "cos-enc" (ann/hnsw-encode c-idx)))
+         (b-big-sc (patch-f64-crc c-blob 60 1.0e40))
+         (b-bad-ctr (patch-f64-crc c-blob 68 10.0))
+         (b-tiny-sc (patch-f64-crc l2-blob 60 1.0e-154)))
+    (and (check! (res/err-p (ann/hnsw-insert dot-idx v-big)) "dot insert refuses f32 slab overflow")
+         (check! (match (ann/hnsw-insert e-dot v-max)
+                   ((res/Ok idx1) (match (ann/hnsw-encode idx1) ((res/Ok b) (res/ok-p (ann/hnsw-decode-default b))) (_ nil)))
+                   (_ nil))
+                 "empty dot insert of 3e38 vector succeeds and round-trips")
+         (check! (and (fx= (len c-hits) 2)
+                      (f64= (f64- (ann/annhit-dist (vec-ref c-hits 0)) (ann/annhit-dist (vec-ref c-hits 0))) 0.0)
+                      (f64= (f64- (ann/annhit-dist (vec-ref c-hits 1)) (ann/annhit-dist (vec-ref c-hits 1))) 0.0))
+                 "centered cosine subnormal-spread query returns all 2 finite hits")
+         (check! (res/err-p (ann/hnsw-decode-default b-big-sc)) "hostile centered cosine scale=1e40 rejected")
+         (check! (res/err-p (ann/hnsw-decode-default b-bad-ctr)) "hostile centered cosine center norm>1 rejected")
+         (check! (res/err-p (ann/hnsw-decode-default b-tiny-sc)) "hostile L2 tiny scale=1e-154 rejected"))))
+
 ;; Executes all crafted wide-int, binary-attack, H2/M5 regression, domain-error, and 60,000 randomized fuzz checks.
 (def main () -> str
   (let* ((lim (ann/default-ann-limits))
@@ -458,5 +494,6 @@
          (_1 (check! (test-wide-ints idx pqi ivf data q8 blob) "wide ints"))
          (_2 (check! (test-crafted-blobs blob q8) "crafted blobs"))
          (_3 (check! (test-domain-errors idx pqi ivf data q8) "domain errors"))
+         (_3b (check! (test-scale-and-center-hardening blob) "scale and center hardening"))
          (_4 (check! (fuzz-loop 60000 20261206 idx pqi ivf data q8 blob lim) "60000 fuzz trials")))
     "ANN_EDGE_OK 60000_FUZZ_TRIALS 0_RAISES ALL_TESTS_PASSED"))

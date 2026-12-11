@@ -167,13 +167,28 @@
 (def- walk ((t0 fb/Table) (k i64) (max i64)) -> i64
   (if (fx= k max) k (match (fb/get-table t0 0) ((r/Ok u) (if (null u) k (walk u (fx+ k 1) max))) (_ k))))
 
+;; Direct table-at calls validate the buffer window [lo, hi) against the string before touching bytes,
+;; and layout-buckets refuses an inline struct exceeding the 65535-byte table size cap immediately.
+(def- table-at-window? () -> bool
+  (let* ((z8 (bytes-u64 0))
+         (z64 (cat z8 z8 z8 z8 z8 z8 z8 z8))
+         (z512 (cat z64 z64 z64 z64 z64 z64 z64 z64))
+         (z4k (cat z512 z512 z512 z512 z512 z512 z512 z512))
+         (z32k (cat z4k z4k z4k z4k z4k z4k z4k z4k))
+         (z64k (cat z32k z32k)))
+    (and (r/err-p (fb/table-at "abc" 0 100 0))
+         (r/err-p (fb/table-at "abcdefgh" -4 8 -4))
+         (r/err-p (fb/table-at "abcdefgh" 6 4 6))
+         (r/err-p (fb/finish (fb/table-obj (list (fb/struct-slot 0 1 z64k))))))))
+
 ;; The builder refuses duplicate or out-of-range slot ids, inconsistent vectors and oversized output.
 (def- builder-errors? () -> bool
   (and (r/err-p (fb/finish (fb/table-obj (list (fb/u8-slot 1 1) (fb/u8-slot 1 2)))))
        (r/err-p (fb/finish (fb/table-obj (list (fb/u8-slot 1024 1)))))
        (r/err-p (fb/finish (fb/table-obj (list (fb/ref-slot 0 (fb/vec-raw 8 8 2 "short"))))))
        (r/err-p (fb/finish-limit (vector-obj) 16))
-       (r/ok-p (fb/finish (fb/table-obj nil)))))
+       (r/ok-p (fb/finish (fb/table-obj nil)))
+       (table-at-window?)))
 
 ;; Runs every check.
 (def main () -> str
