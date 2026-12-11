@@ -334,7 +334,7 @@
                                                       (vec-ref g 2) (vec-ref g 3)))
                          (rd (wm-set-geom d sid rc)))
                     (if (res/err-p rd) (res/Err (res/err-err rd))
-                      (res/Ok (make-uiwmstep (wm-with wm (uiwm-cascade-n wm) (del saved sid) (uiwm-drag wm)
+                      (res/Ok (make-uiwmstep (wm-with wm (uiwm-cascade-n wm) (del saved sid) (clear-drag-if (uiwm-drag wm) sid)
                                                       (uiwm-pending-closes wm) (uiwm-focused-sid wm))
                                              (res/ok-val rd) (list sid) (WM-ACT-RESTORE))))))
                  (t
@@ -347,7 +347,7 @@
                                 (wm-with wm (uiwm-cascade-n wm)
                                          (put saved sid (vec (disp/surface-x s) (disp/surface-y s)
                                                              (disp/surface-w s) (disp/surface-h s)))
-                                         (uiwm-drag wm) (uiwm-pending-closes wm) (uiwm-focused-sid wm))
+                                         (clear-drag-if (uiwm-drag wm) sid) (uiwm-pending-closes wm) (uiwm-focused-sid wm))
                                 (res/ok-val rd) (list sid) (WM-ACT-MAXIMIZE)))))))))))))
 
   ;; Queue a polite close request for window sid (only init kills a domain, Section 9.3).
@@ -506,7 +506,8 @@
                           (rd (disp/os-display-set-geometry d sid sx sy nw nh)))
                      (if (res/err-p rd) (res/Err (res/err-err rd))
                        (res/Ok (make-uiwmstep (wm-with wm (uiwm-cascade-n wm) (del (uiwm-saved-geom wm) sid)
-                                                       (uiwm-drag wm) (uiwm-pending-closes wm) (uiwm-focused-sid wm))
+                                                       (clear-drag-if (uiwm-drag wm) sid) (uiwm-pending-closes wm)
+                                                       (uiwm-focused-sid wm))
                                               (res/ok-val rd) nil (WM-ACT-NONE)))))))))))))
 
   ;; Remove all WM tracking for destroyed surface sid (saved maximize state, active drag, focus -> 0, suspended-sids).
@@ -828,35 +829,39 @@
                                     (uiwm-pending-closes wm1) (uiwm-focused-sid wm1))
                            d1 (uiwmstep-exempt st) (WM-ACT-DRAG))))))))))
 
-  ;; Dispatch a stamped MOVE event: verifies active grab (btn, press_seq) is present in held_seqs and live
-  ;; against ptr_fence_gen/display_ep/target_gen; otherwise fails closed as ungrabbed hover.
+  ;; Dispatch a stamped MOVE event: clears any dead/stale grab (retired, fence/epoch/target-gen mismatch or
+  ;; destroyed surface) so future drags never wedge, and verifies live (btn, press_seq) in held_seqs.
   (def- dispatch-move ((wm UiWm) (d disp/UiDisplay) (ev UiWmStampedEv) (display-ep i64))
     -> (res/Result UiWmStep str)
     (let ((dr (uiwm-drag wm)) (pid (uiwmstampedev-pointer-id ev)))
-      (if (or (null dr) (not (fx= (uiwmdrag-pointer-id dr) pid))
-              (not (held-contains-p (uiwmstampedev-held-seqs ev) (uiwmdrag-button-id dr) (uiwmdrag-press-seq dr)))
-              (os-wm-contact-retired-p wm pid (uiwmdrag-button-id dr) (uiwmdrag-press-seq dr))
-              (not (fx= (uiwmdrag-display-epoch dr) display-ep))
-              (not (fx= (uiwmdrag-ptr-fence-gen dr) (uiwm-ptr-fence-gen wm)))
-              (not (has (disp/uidisplay-surfaces d) (uiwmdrag-surface-id dr)))
-              (not (fx= (disp/surface-geom-ep (get (disp/uidisplay-surfaces d) (uiwmdrag-surface-id dr)))
-                        (uiwmdrag-target-gen dr))))
-        (res/Ok (make-uiwmstep wm d nil (WM-ACT-NONE)))
-        (let ((rm (os-wm-drag-move wm d pid (uiwmstampedev-x ev) (uiwmstampedev-y ev))))
-          (if (res/err-p rm)
-            (res/Err (res/err-err rm))
-            (let* ((st (res/ok-val rm)) (wm1 (uiwmstep-wm st)) (d1 (uiwmstep-display st))
-                   (sid (uiwmdrag-surface-id dr))
-                   (new-gen (disp/surface-geom-ep (get (disp/uidisplay-surfaces d1) sid)))
-                   (dr1 (make-uiwmdrag sid (uiwmdrag-mode dr) pid (uiwmdrag-start-x dr) (uiwmdrag-start-y dr)
-                                       (uiwmdrag-orig-x dr) (uiwmdrag-orig-y dr)
-                                       (uiwmdrag-orig-w dr) (uiwmdrag-orig-h dr)
-                                       (uiwmdrag-button-id dr) (uiwmdrag-press-seq dr)
-                                       new-gen display-ep (uiwmdrag-ptr-fence-gen dr))))
-              (res/Ok (make-uiwmstep
-                        (wm-with wm1 (uiwm-cascade-n wm1) (uiwm-saved-geom wm1) dr1
-                                 (uiwm-pending-closes wm1) (uiwm-focused-sid wm1))
-                        d1 (uiwmstep-exempt st) (WM-ACT-DRAG)))))))))
+      (cond
+        ((null dr) (res/Ok (make-uiwmstep wm d nil (WM-ACT-NONE))))
+        ((or (os-wm-contact-retired-p wm (uiwmdrag-pointer-id dr) (uiwmdrag-button-id dr) (uiwmdrag-press-seq dr))
+             (not (fx= (uiwmdrag-display-epoch dr) display-ep))
+             (not (fx= (uiwmdrag-ptr-fence-gen dr) (uiwm-ptr-fence-gen wm)))
+             (not (has (disp/uidisplay-surfaces d) (uiwmdrag-surface-id dr)))
+             (not (fx= (disp/surface-geom-ep (get (disp/uidisplay-surfaces d) (uiwmdrag-surface-id dr)))
+                       (uiwmdrag-target-gen dr))))
+         (res/Ok (make-uiwmstep (os-wm-drag-end wm) d nil (WM-ACT-NONE))))
+        ((or (not (fx= (uiwmdrag-pointer-id dr) pid))
+             (not (held-contains-p (uiwmstampedev-held-seqs ev) (uiwmdrag-button-id dr) (uiwmdrag-press-seq dr))))
+         (res/Ok (make-uiwmstep wm d nil (WM-ACT-NONE))))
+        (t
+         (let ((rm (os-wm-drag-move wm d pid (uiwmstampedev-x ev) (uiwmstampedev-y ev))))
+           (if (res/err-p rm)
+             (res/Err (res/err-err rm))
+             (let* ((st (res/ok-val rm)) (wm1 (uiwmstep-wm st)) (d1 (uiwmstep-display st))
+                    (sid (uiwmdrag-surface-id dr))
+                    (new-gen (disp/surface-geom-ep (get (disp/uidisplay-surfaces d1) sid)))
+                    (dr1 (make-uiwmdrag sid (uiwmdrag-mode dr) pid (uiwmdrag-start-x dr) (uiwmdrag-start-y dr)
+                                        (uiwmdrag-orig-x dr) (uiwmdrag-orig-y dr)
+                                        (uiwmdrag-orig-w dr) (uiwmdrag-orig-h dr)
+                                        (uiwmdrag-button-id dr) (uiwmdrag-press-seq dr)
+                                        new-gen display-ep (uiwmdrag-ptr-fence-gen dr))))
+               (res/Ok (make-uiwmstep
+                         (wm-with wm1 (uiwm-cascade-n wm1) (uiwm-saved-geom wm1) dr1
+                                  (uiwm-pending-closes wm1) (uiwm-focused-sid wm1))
+                         d1 (uiwmstep-exempt st) (WM-ACT-DRAG))))))))))
 
   ;; Ordered dispatch of one ingress-stamped pointer event (V2 Section 2.2.1): enforces fence/secure flags,
   ;; routes DOWN/MOVE against held_seqs and retired tables, and retires contacts strictly at dispatch on UP or
@@ -868,7 +873,8 @@
       (cond
         ((or (uiwmstampedev-retired-all ev) (fx= k (WM-EV-CANCEL)) (fx= k (WM-EV-RETIRE)))
          (let* ((dr (uiwm-drag wm))
-                (dr2 (if (and (not (null dr)) (fx= (uiwmdrag-pointer-id dr) pid)) nil dr))
+                (dr2 (if (or (and (not (null dr)) (fx= (uiwmdrag-pointer-id dr) pid))
+                             secure-mode locked quarantined) nil dr))
                 (prev (if (has (uiwm-retired-ptrs wm) pid) (get (uiwm-retired-ptrs wm) pid) 0))
                 (rp2 (put (uiwm-retired-ptrs wm) pid (max-i prev (uiwmstampedev-press-seq ev)))))
            (res/Ok (make-uiwmstep (wm-set-ret wm dr2 (uiwm-retired-contacts wm) rp2) d nil (WM-ACT-NONE)))))
