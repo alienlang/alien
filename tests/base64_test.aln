@@ -141,12 +141,30 @@
          (ok-is (b64/base64url-decode eubig) big)
          (ok-is (b64/base64url-nopad-decode enbig) big))))
 
+;; Exhaustively verify canonical trailing-bit enforcement across all 64 sextets for 2-char and 3-char tails.
+(def- noncanonical-tail-sweep ((i i64) (sa str) (ua str)) -> bool
+  (if (fx>= i 64) t
+    (let* ((cs (sub sa i (fx+ i 1)))
+           (cu (sub ua i (fx+ i 1)))
+           (ok2 (fx= (fxand i 15) 0))
+           (ok3 (fx= (fxand i 3) 0)))
+      (and (equal (res/ok-p (b64/base64-decode (cat "A" cs "=="))) ok2)
+           (equal (res/ok-p (b64/base64url-decode (cat "A" cu "=="))) ok2)
+           (equal (res/ok-p (b64/base64url-nopad-decode (cat "A" cu))) ok2)
+           (equal (res/ok-p (b64/base64-decode (cat "AA" cs "="))) ok3)
+           (equal (res/ok-p (b64/base64url-decode (cat "AA" cu "="))) ok3)
+           (equal (res/ok-p (b64/base64url-nopad-decode (cat "AA" cu))) ok3)
+           (noncanonical-tail-sweep (fx+ i 1) sa ua)))))
+
 ;; Run all pure RFC 4648 Base64/Base64url conformance, corruption, boundary, and differential parity checks.
 (def main () -> str
   (cond
     ((not (rfc4648-vectors)) "FAIL: rfc4648 vectors")
     ((not (length-sweep 0)) "FAIL: length sweep 0..160")
     ((not (rejection-tests)) "FAIL: rejection cases")
+    ((not (noncanonical-tail-sweep 0 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"))
+     "FAIL: exhaustive noncanonical trailing bits")
     ((not (byte-corruption-loop 0 "AAAAAAAAAAAAAAAAAAAAAAAA" "AAAA")) "FAIL: 256-byte fast-path corruption")
     ((not (large-tests)) "FAIL: large 65 KiB round trip")
     (t "ALL_TESTS_PASSED")))
