@@ -3,10 +3,12 @@
 // Supports AlienOS 2-phase staged linear ArrayBuffer transfers (STAGE_TRANSFER -> IPC_RELEASE/IPC_DISCARD)
 // and echoes workerGen + modelGen for generation-fenced continuations.
 
-const TE = new TextEncoder();
-const TD = new TextDecoder();
+import { compileWasmModule, createStatelessWasmCaller } from "./playground_wasm_rt.mjs";
 
-let exp = null;
+const TE = new TextEncoder();
+const ML_RECYCLE_BYTES = 24 * 1024 * 1024;
+
+let wasmCaller = null;
 let activePackB64 = "";
 let workerGen = 0;
 let modelGen = 0;
@@ -23,41 +25,8 @@ function bytesToB64(bytes) {
 }
 
 function callWasm(fnName, inBytes, initCap = 524288) {
-  if (!exp) throw new Error("ML Wasm not initialized");
-  const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = exp;
-  const inLen = inBytes.length;
-  const inPtr = alloc(Math.max(1, inLen));
-  if (!inPtr) throw new Error("ml wasm alloc OOM (in)");
-  if (inLen > 0) new Uint8Array(memory.buffer, inPtr, inLen).set(inBytes);
-  let cap = initCap;
-  let outPtr = alloc(cap);
-  if (!outPtr) { free(inPtr, Math.max(1, inLen)); throw new Error("ml wasm alloc OOM (out)"); }
-  try {
-    let rc = Number(exp[fnName](inPtr, BigInt(inLen), outPtr, BigInt(cap)));
-    if (rc <= -2) {
-      free(outPtr, cap);
-      cap = -rc - 1;
-      outPtr = alloc(cap);
-      if (!outPtr) throw new Error("ml wasm alloc OOM (resize)");
-      rc = Number(exp[fnName](inPtr, BigInt(inLen), outPtr, BigInt(cap)));
-    }
-    if (rc <= 0) {
-      let errMsg = `${fnName} failed (rc=${rc})`;
-      if (typeof exp.alien_last_error === "function") {
-        const ep = exp.alien_last_error();
-        const mem = new Uint8Array(memory.buffer);
-        let q = ep;
-        while (q < mem.length && mem[q]) q++;
-        const s = TD.decode(mem.subarray(ep, q)).trim();
-        if (s) errMsg = s;
-      }
-      return { ok: false, error: errMsg };
-    }
-    return JSON.parse(TD.decode(new Uint8Array(memory.buffer, outPtr, rc)));
-  } finally {
-    free(inPtr, Math.max(1, inLen));
-    free(outPtr, cap);
-  }
+  if (!wasmCaller) throw new Error("ML Wasm not initialized");
+  return wasmCaller.callJson(fnName, inBytes, { initCap });
 }
 
 async function handleMsg(msg) {
@@ -66,17 +35,21 @@ async function handleMsg(msg) {
   if (type === "INIT") {
     workerGen = Number(msg.workerGen || 0);
     stagedTransfers.clear();
-    let inst;
+    let mod;
     if (msg.wasmModule instanceof WebAssembly.Module) {
-      inst = await WebAssembly.instantiate(msg.wasmModule, {});
+      mod = msg.wasmModule;
     } else if (msg.wasmBytes) {
-      ({ instance: inst } = await WebAssembly.instantiate(msg.wasmBytes, {}));
+      mod = await compileWasmModule(msg.wasmBytes);
     } else {
       const resp = await fetch(msg.wasmUrl || "./alienpic_ml.wasm");
       if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ml wasm`);
-      ({ instance: inst } = await WebAssembly.instantiate(await resp.arrayBuffer(), {}));
+      mod = await compileWasmModule(await resp.arrayBuffer());
     }
-    exp = inst.exports;
+    wasmCaller = createStatelessWasmCaller({
+      module: mod,
+      maxLinearBytes: ML_RECYCLE_BYTES,
+      label: "ml",
+    });
     if (msg.packB64) {
       activePackB64 = msg.packB64;
       modelGen++;

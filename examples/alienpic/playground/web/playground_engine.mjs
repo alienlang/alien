@@ -8,6 +8,8 @@
 //   3. Framed read-only clickjacking lockout (pure in-memory storage, zero writes/mutations)
 //   4. Live OLTP -> Warehouse delta event emitter + strict Agentic Tool Confirm dispatcher.
 
+import { compileWasmModule, createStatelessWasmCaller } from "./playground_wasm_rt.mjs";
+
 const TE = new TextEncoder();
 const TD = new TextDecoder();
 const WAL_COMPACT_THRESHOLD = 32768;
@@ -171,48 +173,8 @@ function createIdbStorage() {
   };
 }
 
-function callWasmBytes(exp, fn, inBytes = null, initCap = 65536, hasErrSentinel = false) {
-  const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = exp;
-  let inPtr = 0;
-  let inLen = 0;
-  if (inBytes !== null) {
-    inLen = inBytes.length;
-    inPtr = alloc(Math.max(1, inLen));
-    if (!inPtr) throw new Error("wasm alloc OOM (in)");
-    if (inLen > 0) new Uint8Array(memory.buffer, inPtr, inLen).set(inBytes);
-  }
-  let cap = initCap;
-  let outPtr = alloc(cap);
-  if (!outPtr) {
-    if (inPtr) free(inPtr, Math.max(1, inLen));
-    throw new Error("wasm alloc OOM (out)");
-  }
-  try {
-    let rc = Number(inBytes === null ? fn(outPtr, BigInt(cap)) : fn(inPtr, BigInt(inLen), outPtr, BigInt(cap)));
-    const needsResize = hasErrSentinel ? (rc <= -2 && rc > -1000000) : (rc <= -2);
-    if (needsResize) {
-      free(outPtr, cap);
-      outPtr = 0;
-      cap = -rc - 1;
-      outPtr = alloc(cap);
-      if (!outPtr) throw new Error("wasm alloc OOM (resize)");
-      rc = Number(inBytes === null ? fn(outPtr, BigInt(cap)) : fn(inPtr, BigInt(inLen), outPtr, BigInt(cap)));
-    }
-    if (rc >= 0) {
-      if (!Number.isSafeInteger(rc) || rc > cap) {
-        throw new Error(`wasm output length out of bounds: rc=${rc} cap=${cap}`);
-      }
-      return { ok: true, rc, bytes: new Uint8Array(memory.buffer, outPtr, rc).slice() };
-    }
-    if (hasErrSentinel && rc <= -1000000) {
-      const n = -rc - 1000000;
-      if (n <= cap) return { ok: false, rc, bytes: new Uint8Array(memory.buffer, outPtr, n).slice() };
-    }
-    return { ok: false, rc, bytes: new Uint8Array(0) };
-  } finally {
-    if (inPtr) free(inPtr, Math.max(1, inLen));
-    if (outPtr) free(outPtr, cap);
-  }
+function callWasmBytes(caller, fnName, inBytes = null, initCap = 65536, hasErrSentinel = false) {
+  return caller.callBytes(fnName, inBytes, { initCap, hasErrSentinel });
 }
 
 /**
@@ -293,11 +255,11 @@ export async function createPlaygroundEngine({
   nowFn = () => performance.now(),
 } = {}) {
   const [compMod, backMod] = await Promise.all([
-    WebAssembly.instantiate(compilerWasmBytes, {}),
-    WebAssembly.instantiate(backendWasmBytes, {}),
+    compileWasmModule(compilerWasmBytes),
+    compileWasmModule(backendWasmBytes),
   ]);
-  const cExp = compMod.instance.exports;
-  let bExp = backMod.instance.exports;
+  const cWasm = createStatelessWasmCaller({ module: compMod, label: "compiler" });
+  const bWasm = createStatelessWasmCaller({ module: backMod, label: "backend" });
   // Framed read-only lockout: NEVER touch IndexedDB on cold boot OR crash recovery; force pure in-memory store!
   const store = framedReadOnly ? createMemoryStorage() : (storage || createIdbStorage());
 
@@ -408,7 +370,7 @@ export async function createPlaygroundEngine({
   }
 
   async function seed({ clearAll = false, bumpIncarnation = false } = {}) {
-    const r = callWasmBytes(bExp, bExp.backend_seed, null, 65536, false);
+    const r = callWasmBytes(bWasm, "backend_seed", null, 65536, false);
     if (!r.ok) throw new Error("backend_seed failed");
     const parsed = JSON.parse(TD.decode(r.bytes));
     if (!parsed.ok) throw new Error(parsed.error || "seed failed");
@@ -475,8 +437,7 @@ export async function createPlaygroundEngine({
       let ok = false;
       try {
         await onBeginRecovery?.();
-        const freshMod = await WebAssembly.instantiate(backendWasmBytes, {});
-        bExp = freshMod.instance.exports;
+        bWasm.recycle();
         if (onReloadBackendSrc) {
           const reloadedSrc = await onReloadBackendSrc();
           if (typeof reloadedSrc === "string" && reloadedSrc.length > 0) {
@@ -511,7 +472,7 @@ export async function createPlaygroundEngine({
   function compactCandidate(cand) {
     if (framedReadOnly || cand.walBytes.length < WAL_COMPACT_THRESHOLD) return cand;
     const req = JSON.stringify({ manifest_b64: cand.manifestB64, ckpt_b64: cand.ckptB64, wal_b64: bytesToB64(cand.walBytes) });
-    const r = callWasmBytes(bExp, bExp.backend_compact, TE.encode(req), 65536, false);
+    const r = callWasmBytes(bWasm, "backend_compact", TE.encode(req), 65536, false);
     if (!r.ok) return cand;
     const parsed = JSON.parse(TD.decode(r.bytes));
     if (!parsed.ok) return cand;
@@ -542,14 +503,14 @@ export async function createPlaygroundEngine({
   function compileUi(src) {
     const t0 = nowFn();
     const srcBytes = TE.encode(src);
-    if (typeof cExp.ambc_inc_diff === "function") {
+    if (cWasm.hasExport("ambc_inc_diff")) {
       const hasBase = Boolean(lastCompiledUiBytes && lastCompiledAmbc && lastCompiledAmbc.length > 0);
       const prev = hasBase ? lastCompiledUiBytes : new Uint8Array(0);
       const req = new Uint8Array(4 + prev.length + srcBytes.length);
       new DataView(req.buffer).setUint32(0, prev.length, true);
       if (prev.length > 0) req.set(prev, 4);
       req.set(srcBytes, 4 + prev.length);
-      const inc = callWasmBytes(cExp, cExp.ambc_inc_diff, req, 98304, true);
+      const inc = callWasmBytes(cWasm, "ambc_inc_diff", req, 98304, true);
       const ms = nowFn() - t0;
       if (!inc.ok) {
         let msg = `compile error (rc=${inc.rc})`;
@@ -580,7 +541,7 @@ export async function createPlaygroundEngine({
             return { ok: true, ambc, amdp, mode, modeName, recompiledFns: 0, schemaHash: lastCompiledSchemaHash, ms };
           }
           if (ambc.length > 0) {
-            const h = callWasmBytes(cExp, cExp.ambc_schema_hash, srcBytes, 256, true);
+            const h = callWasmBytes(cWasm, "ambc_schema_hash", srcBytes, 256, true);
             const schemaHash = h.ok ? TD.decode(h.bytes) : "";
             lastCompiledUiBytes = srcBytes;
             lastCompiledAmbc = ambc.slice();
@@ -590,7 +551,7 @@ export async function createPlaygroundEngine({
         }
       }
     }
-    const comp = callWasmBytes(cExp, cExp.ambc_compile, srcBytes, 65536, true);
+    const comp = callWasmBytes(cWasm, "ambc_compile", srcBytes, 65536, true);
     const ms = nowFn() - t0;
     if (!comp.ok) {
       let msg = `compile error (rc=${comp.rc})`;
@@ -604,7 +565,7 @@ export async function createPlaygroundEngine({
       }
       return { ok: false, error: msg, ms };
     }
-    const h = callWasmBytes(cExp, cExp.ambc_schema_hash, srcBytes, 256, true);
+    const h = callWasmBytes(cWasm, "ambc_schema_hash", srcBytes, 256, true);
     const schemaHash = h.ok ? TD.decode(h.bytes) : "";
     lastCompiledUiBytes = srcBytes;
     lastCompiledAmbc = comp.bytes.slice();
@@ -614,7 +575,7 @@ export async function createPlaygroundEngine({
 
   function checkBackend(src) {
     const t0 = nowFn();
-    const r = callWasmBytes(bExp, bExp.backend_check, TE.encode(src), 4096, false);
+    const r = callWasmBytes(bWasm, "backend_check", TE.encode(src), 4096, false);
     const ms = nowFn() - t0;
     if (!r.ok) return { ok: false, error: `backend_check rc=${r.rc}`, ms };
     const parsed = JSON.parse(TD.decode(r.bytes));
@@ -889,7 +850,7 @@ export async function createPlaygroundEngine({
         csrf_header: useAuth && authSession?.csrf ? authSession.csrf : "",
         csrf_cookie: useAuth && authSession?.csrf ? authSession.csrf : "",
       };
-      const r = callWasmBytes(bExp, bExp.backend_handle, TE.encode(JSON.stringify(env)), 65536, false);
+      const r = callWasmBytes(bWasm, "backend_handle", TE.encode(JSON.stringify(env)), 65536, false);
       const ms = nowFn() - t0;
       if (!r.ok) throw new Error(`backend_handle failed rc=${r.rc}`);
       const parsed = JSON.parse(TD.decode(r.bytes));
