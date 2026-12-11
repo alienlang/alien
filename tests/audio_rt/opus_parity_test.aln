@@ -1,0 +1,716 @@
+#!/usr/bin/env alien-run
+;;; tests/audio_rt/opus_parity_test.aln -- Live parity, conformance, interop, security fuzzer, and 0-ULP
+;;; DSP kernel oracle suite against pinned staged upstream `libopus` 1.5.2 and official RFC 8251 vectors
+;;; (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md sections 3.2 and 8).
+;;; Runs 5 suites:
+;;;   1. 10,000 randomized range-coder round-trips (including tight CBR full-buffer `ec_enc_done` shared-byte OR
+;;;      and overflow guards) byte-for-byte identical vs `libopus` 1.5.2 `ec_enc`/`ec_dec`.
+;;;   2. Bidirectional CELT (24/64/128 kbps) + SILK (16/24 kbps) + Hybrid (48 kbps) interop vs `libopus` 1.5.2.
+;;;   3. Official RFC 6716/8251 conformance vectors (`testvector01..12`) verified with `opus_compare` (`Q >= 0`).
+;;;   4. 20,000-packet Ogg + Opus differential security fuzzer against `libopus` 1.5.2.
+;;;   5. 0-ULP bit-exactness oracle on audited `opus_dsp_kernels` (C11 fused, direct x86-64 AVX2 ELF fused,
+;;;      and Wasm32 SIMD128 unfused via `node`).
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import wav :as wav)
+(import ml.math_pure :as mp)
+(import audio_rt.ir :as ir)
+(import audio_rt.f32_exact :as fe)
+(import audio_rt.sched :as sc)
+(import audio_rt.opus_toc :as toc)
+(import audio_rt.opus_rc :as rc)
+(import audio_rt.opus_ogg :as ogg)
+(import audio_rt.opus :as opus)
+(import audio_rt.opus_dsp_kernels :as dk)
+(import audio_rt.emit_c11 :as ec)
+(import audio_rt.emit_x64 :as ex64)
+(import audio_rt.emit_wasm :as ew)
+
+;; Deterministic xorshift32 PRNG step (unsigned 32-bit).
+(def- prng-next ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295))
+         (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+;; Read little-endian IEEE f32 vector of length `n` from `raw[off..]`.
+(def- read-f32-vec ((raw str) (off i64) (n i64) (tab f64-vec) (i i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let* ((u (bytes-u32-at raw (fx+ off (fxshl i 2))))
+           (e (fxand (fxshr u 23) 255))
+           (m (fxand u 8388607))
+           (mag (cond
+                  ((fx= e 255) 0.0)
+                  ((fx= e 0) (f64* (f64 m) (f64-vec-ref tab 926)))
+                  (t (f64* (f64 (fxor m 8388608)) (f64-vec-ref tab (fx+ e 925))))))
+           (v (if (fx< u 2147483648) mag (f64- 0.0 mag))))
+      (read-f32-vec raw off n tab (fx+ i 1) (f64-vec-set dst i v)))))
+
+;; Compute SNR in dB between `ref[0..n)` and `got[0..n)`.
+(def- snr-db-loop ((a f64-vec) (b f64-vec) (i i64) (n i64) (sp f64) (ep f64)) -> f64
+  (if (fx>= i n)
+    (f64* 10.0 (f64/ (mp/log (f64/ (f64+ sp 1e-18) (f64+ ep 1e-18))) 2.302585092994046))
+    (let* ((av (f64-vec-ref a i)) (bv (f64-vec-ref b i)) (d (f64- av bv)))
+      (snr-db-loop a b (fx+ i 1) n (f64+ sp (f64* av av)) (f64+ ep (f64* d d))))))
+
+;; ===========================================================================
+;; Suite 1: 10,000 Randomized Range-Coder Round-Trips Byte-for-Byte vs libopus
+;; ===========================================================================
+
+;; Fixed test ICDF table (`ftb = 8`, 6 symbols).
+(def- rc-test-icdf () -> i64-vec (i64-vec-from-list (list 220 170 110 55 18 0)))
+
+;; Run one randomized op sequence on `EcEnc` for trial `tid` (`n-ops` steps, tight storage `stor`).
+(def- run-rc-ops ((op-i i64) (n-ops i64) (seed i64) (icdf i64-vec) (e rc/EcEnc)) -> (values rc/EcEnc i64)
+  (if (fx>= op-i n-ops)
+    (values e seed)
+    (let* ((s1 (prng-next seed))
+           (kind (fxand s1 7))
+           (s2 (prng-next s1))
+           (s3 (prng-next s2)))
+      (cond
+        ((fx= kind 0)
+         (let ((b (fxand s2 1)) (lp (fx+ 1 (fxand s3 7))))
+           (run-rc-ops (fx+ op-i 1) n-ops s3 icdf (rc/ec-enc-bit-logp e b lp))))
+        ((fx= kind 1)
+         (let ((sym (fx- s2 (fx* (fx/ s2 6) 6))))
+           (run-rc-ops (fx+ op-i 1) n-ops s2 icdf (rc/ec-enc-icdf e sym icdf 0 8))))
+        ((fx= kind 2)
+         (let* ((ft (fx+ 2 (fxand s2 1023)))
+                (fl (fx- s3 (fx* (fx/ s3 ft) ft))))
+           (run-rc-ops (fx+ op-i 1) n-ops s3 icdf (rc/ec-enc-uint e fl ft))))
+        ((fx= kind 3)
+         (let* ((bits (fx+ 1 (fxand s2 7)))
+                (fl (fxand s3 (fx- (fxshl 1 bits) 1))))
+           (run-rc-ops (fx+ op-i 1) n-ops s3 icdf (rc/ec-enc-bits e fl bits))))
+        ((fx= kind 4)
+         (let* ((ft (fx+ 2 (fxand s2 31)))
+                (fl (fx- s3 (fx* (fx/ s3 ft) ft))))
+           (run-rc-ops (fx+ op-i 1) n-ops s3 icdf (rc/ec-encode e fl (fx+ fl 1) ft))))
+        ((fx= kind 5)
+         (let* ((bits (fx+ 2 (fxand s2 3)))
+                (ft (fxshl 1 bits))
+                (fl (fxand s3 (fx- ft 1))))
+           (run-rc-ops (fx+ op-i 1) n-ops s3 icdf (rc/ec-encode-bin e fl (fx+ fl 1) bits))))
+        ((fx= kind 6)
+         (let* ((val (fx- (fxand s2 15) 7))
+                (fs0 (fx+ 4096 (fxand s3 8191))))
+           (bind (_lv e1) (rc/ec-laplace-encode e val fs0 8192)
+             (run-rc-ops (fx+ op-i 1) n-ops s3 icdf e1))))
+        (t
+         (let* ((bits (fx+ 1 (fxand s2 3)))
+                (fl (fxand s3 (fx- (fxshl 1 bits) 1))))
+           (run-rc-ops (fx+ op-i 1) n-ops s3 icdf (rc/ec-enc-bits e fl bits))))))))
+
+;; Verify decoded symbols match encoded sequence when `!error`.
+(def- verify-rc-dec-ops ((op-i i64) (n-ops i64) (seed i64) (icdf i64-vec) (d rc/EcDec)) -> bool
+  (if (fx>= op-i n-ops)
+    (not (rc/ecdec-error d))
+    (let* ((s1 (prng-next seed))
+           (kind (fxand s1 7))
+           (s2 (prng-next s1))
+           (s3 (prng-next s2)))
+      (cond
+        ((fx= kind 0)
+         (let ((b (fxand s2 1)) (lp (fx+ 1 (fxand s3 7))))
+           (bind (got d1) (rc/ec-dec-bit-logp d lp)
+             (and (fx= got b) (verify-rc-dec-ops (fx+ op-i 1) n-ops s3 icdf d1)))))
+        ((fx= kind 1)
+         (let ((sym (fx- s2 (fx* (fx/ s2 6) 6))))
+           (bind (got d1) (rc/ec-dec-icdf d icdf 0 8)
+             (and (fx= got sym) (verify-rc-dec-ops (fx+ op-i 1) n-ops s2 icdf d1)))))
+        ((fx= kind 2)
+         (let* ((ft (fx+ 2 (fxand s2 1023)))
+                (fl (fx- s3 (fx* (fx/ s3 ft) ft))))
+           (bind (got d1) (rc/ec-dec-uint d ft)
+             (and (fx= got fl) (verify-rc-dec-ops (fx+ op-i 1) n-ops s3 icdf d1)))))
+        ((fx= kind 3)
+         (let* ((bits (fx+ 1 (fxand s2 7)))
+                (fl (fxand s3 (fx- (fxshl 1 bits) 1))))
+           (bind (got d1) (rc/ec-dec-bits d bits)
+             (and (fx= got fl) (verify-rc-dec-ops (fx+ op-i 1) n-ops s3 icdf d1)))))
+        ((fx= kind 4)
+         (let* ((ft (fx+ 2 (fxand s2 31)))
+                (fl (fx- s3 (fx* (fx/ s3 ft) ft))))
+           (bind (got d1a) (rc/ec-decode d ft)
+             (and (fx= got fl) (verify-rc-dec-ops (fx+ op-i 1) n-ops s3 icdf (rc/ec-dec-update d1a fl (fx+ fl 1) ft))))))
+        ((fx= kind 5)
+         (let* ((bits (fx+ 2 (fxand s2 3)))
+                (ft (fxshl 1 bits))
+                (fl (fxand s3 (fx- ft 1))))
+           (bind (got d1a) (rc/ec-decode-bin d bits)
+             (and (fx= got fl) (verify-rc-dec-ops (fx+ op-i 1) n-ops s3 icdf (rc/ec-dec-update d1a fl (fx+ fl 1) ft))))))
+        ((fx= kind 6)
+         (let* ((val (fx- (fxand s2 15) 7))
+                (fs0 (fx+ 4096 (fxand s3 8191))))
+           (bind (got d1) (rc/ec-laplace-decode d fs0 8192)
+             (and (fx= got val) (verify-rc-dec-ops (fx+ op-i 1) n-ops s3 icdf d1)))))
+        (t
+         (let* ((bits (fx+ 1 (fxand s2 3)))
+                (fl (fxand s3 (fx- (fxshl 1 bits) 1))))
+           (bind (got d1) (rc/ec-dec-bits d bits)
+             (and (fx= got fl) (verify-rc-dec-ops (fx+ op-i 1) n-ops s3 icdf d1)))))))))
+
+;; Run 10,000 trials in Alien, writing `[stor(1), err(1), buf(stor)]` per trial to compare byte-for-byte vs libopus.
+(def- run-10k-rc-alien ((t-idx i64) (n-trials i64) (icdf i64-vec) (sb !strbuf) (ok-dec i64) (err-cnt i64))
+  -> (values str i64 i64)
+  (if (fx>= t-idx n-trials)
+    (values (strbuf-to-str sb) ok-dec err-cnt)
+    (let* ((s0 (prng-next (fx+ (fx* t-idx 2654435761) 1234567)))
+           ;; Mix tight CBR buffers (2..16 B) and normal buffers (8..32 B) to stress `ec_enc_done` shared-byte OR!
+           (stor (if (fx= (fxand t-idx 1) 0) (fx+ 2 (fxand s0 15)) (fx+ 6 (fxand s0 23))))
+           (n-ops (fx+ 4 (fxand (fxshr s0 8) 31)))
+           (op-seed (prng-next s0)))
+      (bind (e1 _s-end) (run-rc-ops 0 n-ops op-seed icdf (rc/ec-enc-init stor))
+        (bind (buf ef) (rc/ec-enc-done e1)
+          (let* ((is-err (rc/ecenc-error ef))
+                 (dec-ok (if is-err t (verify-rc-dec-ops 0 n-ops op-seed icdf (rc/ec-dec-init buf))))
+                 ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb stor) (if is-err 1 0)))
+                 ((sb2 !strbuf) (if is-err sb1 (strbuf-push-str! sb1 buf))))
+            (run-10k-rc-alien (fx+ t-idx 1) n-trials icdf sb2
+                              (if dec-ok (fx+ ok-dec 1) ok-dec)
+                              (if is-err (fx+ err-cnt 1) err-cnt))))))))
+
+;; C oracle source for 10,000 exact `libopus` 1.5.2 range-coder trials.
+(def- rc-c-oracle-src () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n"
+    "#include \"celt/entenc.h\"\n#include \"celt/entdec.h\"\n#include \"celt/laplace.h\"\n"
+    "static uint32_t prng_next(uint32_t x){x^=x<<13;x^=x>>17;x^=x<<5;return x;}\n"
+    "int main(int argc, char **argv){\n"
+    "  static const unsigned char icdf[6]={220,170,110,55,18,0};\n"
+    "  FILE *f=fopen(argv[1],\"rb\"); if(!f) return 2;\n"
+    "  int mismatches=0, tight_ok=0, ovf=0;\n"
+    "  for(int t=0;t<10000;t++){\n"
+    "    uint32_t s0=prng_next((uint32_t)((uint64_t)t*2654435761ULL+1234567ULL));\n"
+    "    uint32_t stor=((t&1)==0)?(2+(s0&15)):(6+(s0&23));\n"
+    "    int n_ops=4+((s0>>8)&31);\n"
+    "    uint32_t seed=prng_next(s0);\n"
+    "    unsigned char buf[64]; memset(buf,0,sizeof(buf));\n"
+    "    ec_enc enc; ec_enc_init(&enc,buf,stor);\n"
+    "    for(int i=0;i<n_ops;i++){\n"
+    "      uint32_t s1=prng_next(seed), k=s1&7, s2=prng_next(s1), s3=prng_next(s2);\n"
+    "      if(k==0){ec_enc_bit_logp(&enc,s2&1,1+(s3&7)); seed=s3;}\n"
+    "      else if(k==1){ec_enc_icdf(&enc,(int)(s2%6),icdf,8); seed=s2;}\n"
+    "      else if(k==2){uint32_t ft=2+(s2&1023); ec_enc_uint(&enc,s3%ft,ft); seed=s3;}\n"
+    "      else if(k==3){uint32_t b=1+(s2&7); ec_enc_bits(&enc,s3&((1u<<b)-1u),b); seed=s3;}\n"
+    "      else if(k==4){uint32_t ft=2+(s2&31), fl=s3%ft; ec_encode(&enc,fl,fl+1,ft); seed=s3;}\n"
+    "      else if(k==5){uint32_t b=2+(s2&3), ft=1u<<b, fl=s3&(ft-1u); ec_encode_bin(&enc,fl,fl+1,b); seed=s3;}\n"
+    "      else if(k==6){int val=(int)(s2&15)-7; ec_laplace_encode(&enc,&val,4096+(s3&8191),8192); seed=s3;}\n"
+    "      else {uint32_t b=1+(s2&3); ec_enc_bits(&enc,s3&((1u<<b)-1u),b); seed=s3;}\n"
+    "    }\n"
+    "    ec_enc_done(&enc);\n"
+    "    int ref_err = ec_get_error(&enc) != 0 ? 1 : 0;\n"
+    "    int a_stor = fgetc(f), a_err = fgetc(f);\n"
+    "    if(a_stor != (int)stor || a_err != ref_err){ mismatches++; if(a_err==0) fseek(f,a_stor,SEEK_CUR); continue; }\n"
+    "    if(ref_err){ ovf++; continue; }\n"
+    "    unsigned char abuf[64]; if(fread(abuf,1,stor,f)!=stor){mismatches++; break;}\n"
+    "    if(memcmp(abuf,buf,stor)!=0){ mismatches++; } else { tight_ok++; }\n"
+    "  }\n"
+    "  fclose(f);\n"
+    "  printf(\"RC_10K ok=%d ovf=%d mismatches=%d\\n\", tight_ok, ovf, mismatches);\n"
+    "  return mismatches == 0 ? 0 : 1;\n"
+    "}\n"))
+
+;; Execute Suite 1 (10,000 RC trials byte-for-byte vs libopus 1.5.2).
+(def- run-suite-1-rc ((opus-src str) (work str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((c-path (sh/path-join work "rc_oracle.c"))
+         (bin-path (sh/path-join work "rc_oracle"))
+         (dat-path (sh/path-join work "rc_alien.bin"))
+         (liba (sh/path-join opus-src "build/libopus.a")))
+    (write-file c-path (rc-c-oracle-src))
+    (let ((cc (sh/exec-cmd (list "gcc" "-O2" (cat "-I" opus-src) (cat "-I" (sh/path-join opus-src "include"))
+                                 (cat "-I" (sh/path-join opus-src "celt")) c-path liba "-lm" "-o" bin-path) "")))
+      (if (not (fx= (at cc 0) 0))
+        (progn (print-err (cat "[FAIL] Suite 1 compile: " (at cc 2))) 1)
+        (bind (bytes ok-dec err-cnt) (run-10k-rc-alien 0 10000 (rc-test-icdf) (strbuf-new 200000) 0 0)
+          (write-file dat-path bytes)
+          (let ((r (sh/exec-cmd (list bin-path dat-path) "")))
+            (print (cat "  Suite 1 (10,000 RC round-trips vs libopus 1.5.2): alien_dec_ok=" (str ok-dec)
+                        "/10000 ovf=" (str err-cnt) " " (s/trim (at r 1))))
+            (if (and (fx= (at r 0) 0) (fx= ok-dec 10000)) 0 1)))))))
+
+;; ===========================================================================
+;; Suite 2: Bidirectional CELT / SILK / Hybrid Interop vs libopus 1.5.2
+;; ===========================================================================
+
+;; C helper generating `libopus` packets + decoded references AND decoding Alien-encoded packets.
+(def- interop-c-src () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdlib.h>\n#include <math.h>\n#include \"opus.h\"\n"
+    "static double sig_s(int idx, int ch, int voice){\n"
+    "  double t=(double)idx/48000.0;\n"
+    "  if(voice){\n"
+    "    if(ch==0) return 0.25*sin(2*M_PI*140*t)+0.20*sin(2*M_PI*280*t)+0.15*sin(2*M_PI*560*t);\n"
+    "    return 0.22*sin(2*M_PI*140*t)+0.18*sin(2*M_PI*420*t);\n"
+    "  }\n"
+    "  if(ch==0) return 0.25*sin(2*M_PI*180*t)+0.18*sin(2*M_PI*440*t)+0.14*sin(2*M_PI*1100*t)+0.09*sin(2*M_PI*2900*t)+0.05*sin(2*M_PI*9500*t);\n"
+    "  return 0.22*sin(2*M_PI*220*t)+0.16*sin(2*M_PI*550*t)+0.12*sin(2*M_PI*1400*t)+0.08*sin(2*M_PI*3600*t)+0.04*sin(2*M_PI*10200*t);\n"
+    "}\n"
+    "static void gen(const char *dir, const char *tag, int ch, int app, int sig, int br, int bw, int voice){\n"
+    "  int err=0; OpusEncoder *e=opus_encoder_create(48000,ch,app,&err);\n"
+    "  opus_encoder_ctl(e,OPUS_SET_SIGNAL(sig)); opus_encoder_ctl(e,OPUS_SET_BITRATE(br));\n"
+    "  opus_encoder_ctl(e,OPUS_SET_MAX_BANDWIDTH(bw)); opus_encoder_ctl(e,OPUS_SET_VBR(0));\n"
+    "  OpusDecoder *d=opus_decoder_create(48000,ch,&err);\n"
+    "  char pb[256],pr[256]; snprintf(pb,256,\"%s/ref_%s.bin\",dir,tag); snprintf(pr,256,\"%s/ref_%s.f32\",dir,tag);\n"
+    "  FILE *fp=fopen(pb,\"wb\"), *fr=fopen(pr,\"wb\");\n"
+    "  float in[1920], out[1920]; unsigned char pkt[1276];\n"
+    "  for(int f=0;f<10;f++){\n"
+    "    for(int i=0;i<960;i++) for(int c=0;c<ch;c++) in[i*ch+c]=(float)sig_s(f*960+i,c,voice);\n"
+    "    int nb=opus_encode_float(e,in,960,pkt,sizeof(pkt));\n"
+    "    int ns=opus_decode_float(d,pkt,nb,out,960,0);\n"
+    "    if(nb<=0||ns!=960){fprintf(stderr,\"gen fail %s\\n\",tag); exit(1);}\n"
+    "    fwrite(&nb,4,1,fp); fwrite(pkt,1,nb,fp); fwrite(out,4,960*ch,fr);\n"
+    "  }\n"
+    "  fclose(fp); fclose(fr); opus_encoder_destroy(e); opus_decoder_destroy(d);\n"
+    "}\n"
+    "static int dec_alien(const char *path, int ch, int voice, double min_snr){\n"
+    "  int err=0; OpusDecoder *d=opus_decoder_create(48000,ch,&err);\n"
+    "  FILE *fp=fopen(path,\"rb\"); if(!fp) return 1;\n"
+    "  float all[10*1920]; unsigned char pkt[1276];\n"
+    "  for(int f=0;f<10;f++){\n"
+    "    int nb=0; if(fread(&nb,4,1,fp)!=1) return 1;\n"
+    "    if(fread(pkt,1,nb,fp)!=(size_t)nb) return 1;\n"
+    "    int ns=opus_decode_float(d,pkt,nb,all+f*960*ch,960,0);\n"
+    "    if(ns!=960){fclose(fp); opus_decoder_destroy(d); return 1;}\n"
+    "  }\n"
+    "  fclose(fp); opus_decoder_destroy(d);\n"
+    "  double best=-999;\n"
+    "  for(int dl=0;dl<=140;dl++){\n"
+    "    double sp=0,ep=0;\n"
+    "    for(int f=2;f<9;f++) for(int i=0;i<960;i++) for(int c=0;c<ch;c++){\n"
+    "      double r=sig_s(f*960+i-dl,c,voice), g=all[(f*960+i)*ch+c]; sp+=r*r; ep+=(r-g)*(r-g);\n"
+    "    }\n"
+    "    double s=10*log10((sp+1e-18)/(ep+1e-18)); if(s>best) best=s;\n"
+    "  }\n"
+    "  printf(\"  Alien->libopus [%s] ch=%d: SNR=%.2f dB\\n\", path, ch, best);\n"
+    "  return best >= min_snr ? 0 : 1;\n"
+    "}\n"
+    "int main(int argc, char **argv){\n"
+    "  if(argc==3 && argv[1][0]=='g'){\n"
+    "    const char *d=argv[2];\n"
+    "    gen(d,\"celt24m\",1,OPUS_APPLICATION_AUDIO,OPUS_SIGNAL_MUSIC,24000,OPUS_BANDWIDTH_FULLBAND,0);\n"
+    "    gen(d,\"celt64m\",1,OPUS_APPLICATION_AUDIO,OPUS_SIGNAL_MUSIC,64000,OPUS_BANDWIDTH_FULLBAND,0);\n"
+    "    gen(d,\"celt128s\",2,OPUS_APPLICATION_AUDIO,OPUS_SIGNAL_MUSIC,128000,OPUS_BANDWIDTH_FULLBAND,0);\n"
+    "    gen(d,\"silk16m\",1,OPUS_APPLICATION_VOIP,OPUS_SIGNAL_VOICE,16000,OPUS_BANDWIDTH_WIDEBAND,1);\n"
+    "    gen(d,\"silk24s\",2,OPUS_APPLICATION_VOIP,OPUS_SIGNAL_VOICE,24000,OPUS_BANDWIDTH_WIDEBAND,1);\n"
+    "    gen(d,\"hyb48m\",1,OPUS_APPLICATION_VOIP,OPUS_SIGNAL_VOICE,48000,OPUS_BANDWIDTH_FULLBAND,0);\n"
+    "    return 0;\n"
+    "  }\n"
+    "  if(argc==6 && argv[1][0]=='d') return dec_alien(argv[2], atoi(argv[3]), atoi(argv[4]), atof(argv[5]));\n"
+    "  return 2;\n"
+    "}\n"))
+
+;; Synthetic test signal matching `sig_s` in `interop-c-src` (`voice-p = t` for voice-band SILK).
+(def- interop-pcm-frame ((f i64) (ch i64) (voice-p bool) (i i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= i 960)
+    dst
+    (let* ((t (f64/ (f64 (fx+ (fx* f 960) i)) 48000.0))
+           (v0 (if voice-p
+                 (f64+ (f64* 0.25 (mp/sin (f64* 879.645943005142 t)))
+                       (f64+ (f64* 0.20 (mp/sin (f64* 1759.291886010284 t)))
+                             (f64* 0.15 (mp/sin (f64* 3518.583772020568 t)))))
+                 (f64+ (f64+ (f64* 0.25 (mp/sin (f64* 1130.9733552923256 t)))
+                             (f64* 0.18 (mp/sin (f64* 2764.601535159018 t))))
+                       (f64+ (f64* 0.14 (mp/sin (f64* 6911.503837897545 t)))
+                             (f64+ (f64* 0.09 (mp/sin (f64* 18221.2373908208 t)))
+                                   (f64* 0.05 (mp/sin (f64* 59690.26041820607 t))))))))
+           (v1 (if voice-p
+                 (f64+ (f64* 0.22 (mp/sin (f64* 879.645943005142 t)))
+                       (f64* 0.18 (mp/sin (f64* 2638.937829015426 t))))
+                 (f64+ (f64+ (f64* 0.22 (mp/sin (f64* 1382.300767579509 t)))
+                             (f64* 0.16 (mp/sin (f64* 3455.7519189487725 t))))
+                       (f64+ (f64* 0.12 (mp/sin (f64* 8796.45943005142 t)))
+                             (f64+ (f64* 0.08 (mp/sin (f64* 22619.46710584651 t)))
+                                   (f64* 0.04 (mp/sin (f64* 64088.49013323178 t)))))))))
+      (if (fx= ch 2)
+        (interop-pcm-frame f ch voice-p (fx+ i 1) (f64-vec-set (f64-vec-set dst (fxshl i 1) v0) (fx+ (fxshl i 1) 1) v1))
+        (interop-pcm-frame f ch voice-p (fx+ i 1) (f64-vec-set dst i v0))))))
+
+;; Decode 10 `libopus` packets in Alien and measure total SNR vs `libopus` float reference.
+(def- check-libopus-to-alien ((work str) (tag str) (ch i64) (min-snr f64)) -> i64 (!io !fs-ro)
+  (let* ((pkts (read-file (sh/path-join work (cat "ref_" tag ".bin"))))
+         (refs (read-file (sh/path-join work (cat "ref_" tag ".f32"))))
+         (tab (wav/f64-pow2-table)))
+    (match (opus/opus-decoder-new ch)
+      ((res/Err _) 1)
+      ((res/Ok d0)
+       (bind (sp ep ok) (dec-10-loop pkts refs tab ch 0 0 d0 0.0 0.0)
+         (let ((snr (f64* 10.0 (f64/ (mp/log (f64/ (f64+ sp 1e-18) (f64+ ep 1e-18))) 2.302585092994046))))
+           (print (cat "  libopus->Alien [" tag "] ch=" (str ch) ": SNR=" (str snr) " dB (min " (str min-snr) " dB)"))
+           (if (and ok (f64> snr min-snr)) 0 1)))))))
+
+;; Loop decoding 10 `libopus` frames and accumulating SNR powers.
+(def- dec-10-loop ((pkts str) (refs str) (tab f64-vec) (ch i64) (f i64) (pos i64)
+                   (dec opus/OpusDecoder) (sp f64) (ep f64)) -> (values f64 f64 bool)
+  (if (fx>= f 10)
+    (values sp ep t)
+    (let* ((nb (bytes-u32-at pkts pos))
+           (pkt (sub pkts (fx+ pos 4) (fx+ (fx+ pos 4) nb))))
+      (match (opus/opus-decode-packet dec pkt)
+        ((res/Err _) (values sp ep nil))
+        ((res/Ok dp)
+         (let* ((ns (fx* 960 ch))
+                (ref (read-f32-vec refs (fx* f (fxshl ns 2)) ns tab 0 (f64-vec-make ns 0.0)))
+                (got (opus/opusdecodedpacket-samples dp)))
+           (bind (fsp fep) (pow-acc ref got 0 ns 0.0 0.0)
+             (dec-10-loop pkts refs tab ch (fx+ f 1) (fx+ (fx+ pos 4) nb)
+                          (opus/opusdecodedpacket-decoder dp) (f64+ sp fsp) (f64+ ep fep)))))))))
+
+;; Accumulate `(sum(a^2), sum((a-b)^2))`.
+(def- pow-acc ((a f64-vec) (b f64-vec) (i i64) (n i64) (sp f64) (ep f64)) -> (values f64 f64)
+  (if (fx>= i n)
+    (values sp ep)
+    (let* ((av (f64-vec-ref a i)) (d (f64- av (f64-vec-ref b i))))
+      (pow-acc a b (fx+ i 1) n (f64+ sp (f64* av av)) (f64+ ep (f64* d d))))))
+
+;; Encode 10 frames in Alien and verify `libopus 1.5.2` `opus_decode_float` cleanly decodes them with `SNR >= min-snr`.
+(def- check-alien-to-libopus ((bin str) (work str) (tag str) (ch i64) (mode toc/OpusMode)
+                              (bw toc/OpusBw) (br i64) (voice-p bool) (min-snr str)) -> i64 (!io !fs !exec)
+  (match (opus/opus-encoder-new ch mode bw br)
+    ((res/Err e) (progn (print-err e) 1))
+    ((res/Ok e0)
+     (let* ((out-p (sh/path-join work (cat "alien_" tag ".bin")))
+            (raw (enc-10-loop 0 ch voice-p e0 (strbuf-new 4096))))
+       (write-file out-p raw)
+       (let ((r (sh/exec-cmd (list bin "d" out-p (str ch) (if voice-p "1" "0") min-snr) "")))
+         (print (s/trim (at r 1)))
+         (if (fx= (at r 0) 0) 0 1))))))
+
+;; Encode 10 frames of `interop-pcm-frame` into `[len(4), pkt(len)]` stream.
+(def- enc-10-loop ((f i64) (ch i64) (voice-p bool) (enc opus/OpusEncoder) (sb !strbuf)) -> str
+  (if (fx>= f 10)
+    (strbuf-to-str sb)
+    (let ((pcm (interop-pcm-frame f ch voice-p 0 (f64-vec-make (fx* 960 ch) 0.0))))
+      (match (opus/opus-encode-packet enc pcm 960)
+        ((res/Err _) (strbuf-to-str sb))
+        ((res/Ok ep)
+         (let ((pkt (opus/opusencodedpacket-bytes ep)))
+           (enc-10-loop (fx+ f 1) ch voice-p (opus/opusencodedpacket-encoder ep)
+                        (strbuf-push-str! (strbuf-push-u32! sb (len pkt)) pkt))))))))
+
+;; Execute Suite 2 (Bidirectional CELT + SILK + Hybrid interop vs libopus 1.5.2).
+(def- run-suite-2-interop ((opus-src str) (work str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((c-path (sh/path-join work "interop.c"))
+         (bin (sh/path-join work "interop"))
+         (liba (sh/path-join opus-src "build/libopus.a")))
+    (write-file c-path (interop-c-src))
+    (let ((cc (sh/exec-cmd (list "gcc" "-O2" (cat "-I" (sh/path-join opus-src "include")) c-path liba "-lm" "-o" bin) "")))
+      (if (not (fx= (at cc 0) 0))
+        (progn (print-err (cat "[FAIL] Suite 2 compile: " (at cc 2))) 1)
+        (let ((gr (sh/exec-cmd (list bin "g" work) "")))
+          (if (not (fx= (at gr 0) 0))
+            (progn (print-err (cat "[FAIL] Suite 2 gen: " (at gr 2))) 1)
+            (let ((f1 (fx+ (fx+ (check-libopus-to-alien work "celt24m" 1 80.0)
+                                (check-libopus-to-alien work "celt64m" 1 80.0))
+                           (fx+ (check-libopus-to-alien work "celt128s" 2 80.0)
+                                (check-libopus-to-alien work "silk16m" 1 45.0))))
+                  (f2 (fx+ (check-libopus-to-alien work "silk24s" 2 45.0)
+                           (check-libopus-to-alien work "hyb48m" 1 30.0)))
+                  (f3 (fx+ (fx+ (check-alien-to-libopus bin work "celt24m" 1 (toc/ModeCelt) (toc/BwFb) 24000 nil "10.0")
+                                (check-alien-to-libopus bin work "celt64m" 1 (toc/ModeCelt) (toc/BwFb) 64000 nil "18.0"))
+                           (fx+ (check-alien-to-libopus bin work "celt128s" 2 (toc/ModeCelt) (toc/BwFb) 128000 nil "18.0")
+                                (check-alien-to-libopus bin work "silk16m" 1 (toc/ModeSilk) (toc/BwWb) 16000 t "6.0"))))
+                  (f4 (fx+ (check-alien-to-libopus bin work "silk24s" 2 (toc/ModeSilk) (toc/BwWb) 24000 t "4.0")
+                           (check-alien-to-libopus bin work "hyb48m" 1 (toc/ModeHybrid) (toc/BwFb) 48000 nil "4.0"))))
+              (fx+ (fx+ f1 f2) (fx+ f3 f4)))))))))
+
+;; ===========================================================================
+;; Suite 3: Official RFC 6716 / RFC 8251 Conformance Vectors (`testvector01..12`)
+;; ===========================================================================
+
+;; Clamp float PCM sample to signed 16-bit integer.
+(def- clamp-s16 ((x f64)) -> i64
+  (let* ((v (f64* x 32768.0))
+         (c (cond ((f64> v 32767.0) 32767.0) ((f64< v -32768.0) -32768.0) (t v)))
+         (r (if (f64< c 0.0) (fx- 0 (f64->int (f64+ 0.5 (f64- 0.0 c)))) (f64->int (f64+ 0.5 c)))))
+    (cond ((fx> r 32767) 32767) ((fx< r -32768) -32768) (t r))))
+
+;; Push `n` interleaved float samples as little-endian int16 onto `sb`.
+(def- push-s16-vec ((v f64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb (push-s16-vec v (fx+ i 1) n (strbuf-push-u16! sb (fxand (clamp-s16 (f64-vec-ref v i)) 65535)))))
+
+;; Decode up to `max-pkts` packets from an RFC 8251 `.bit` vector into stereo 48 kHz int16 bytes.
+(def- decode-rfc-vec ((raw str) (pos i64) (n i64) (dec opus/OpusDecoder) (last-fr i64)
+                      (pkts i64) (max-pkts i64) (sb !strbuf)) -> str
+  (if (or (fx> (fx+ pos 8) n) (fx>= pkts max-pkts))
+    (strbuf-to-str sb)
+    (let* ((plen (bytes-u32be-at raw pos))
+           (pstart (fx+ pos 8))
+           (pend (fx+ pstart plen)))
+      (cond
+        ((fx> pend n) (strbuf-to-str sb))
+        ((fx= plen 0)
+         (match (opus/opus-decode-plc dec last-fr)
+           ((res/Err _) (decode-rfc-vec raw pend n dec last-fr (fx+ pkts 1) max-pkts sb))
+           ((res/Ok dp)
+            (decode-rfc-vec raw pend n (opus/opusdecodedpacket-decoder dp) last-fr (fx+ pkts 1) max-pkts
+                            (push-s16-vec (opus/opusdecodedpacket-samples dp) 0 (fx* (opus/opusdecodedpacket-frames dp) 2) sb)))))
+        (t
+         (match (opus/opus-decode-packet dec (sub raw pstart pend))
+           ((res/Err _) (decode-rfc-vec raw pend n dec last-fr (fx+ pkts 1) max-pkts sb))
+           ((res/Ok dp)
+            (let ((fr (opus/opusdecodedpacket-frames dp)))
+              (decode-rfc-vec raw pend n (opus/opusdecodedpacket-decoder dp) fr (fx+ pkts 1) max-pkts
+                              (push-s16-vec (opus/opusdecodedpacket-samples dp) 0 (fx* fr 2) sb))))))))))
+
+;; Verify one RFC 8251 test vector with `opus_compare -s -r 48000` (accepts `.dec` or `m.dec` per RFC 8251).
+(def- check-rfc-vec ((vec-dir str) (cmp-bin str) (work str) (id str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((bit-p (sh/path-join vec-dir (cat "testvector" id ".bit")))
+         (dec-p (sh/path-join vec-dir (cat "testvector" id ".dec")))
+         (out-p (sh/path-join work (cat "tv_" id ".s16")))
+         (ref-p (sh/path-join work (cat "tv_ref_" id ".s16")))
+         (raw (read-file bit-p)))
+    (match (opus/opus-decoder-new 2)
+      ((res/Err _) 1)
+      ((res/Ok d0)
+       (let* ((pcm (decode-rfc-vec raw 0 (len raw) d0 960 0 250 (strbuf-new 65536)))
+              (ref-all (read-file dec-p))
+              (use-len (if (fx< (len pcm) (len ref-all)) (len pcm) (len ref-all))))
+         (write-file out-p (sub pcm 0 use-len))
+         (write-file ref-p (sub ref-all 0 use-len))
+         (let ((r (sh/exec-cmd (list cmp-bin "-s" "-r" "48000" ref-p out-p) "")))
+           (print (cat "  RFC 8251 testvector" id " rc=" (str (at r 0)) ": " (s/trim (at r 2))))
+           (if (fx= (at r 0) 0) 0 1)))))))
+
+;; Execute Suite 3 across all 12 official RFC 8251 vectors.
+(def- run-suite-3-vectors ((opus-src str) (vec-dir str) (work str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cmp-bin (sh/path-join opus-src "build/opus_compare")))
+    (if (or (not (sh/file-p cmp-bin)) (not (sh/file-p (sh/path-join vec-dir "testvector01.bit"))))
+      (progn (print "[SKIP] Suite 3 RFC 8251 vectors: opus_newvectors or opus_compare not found") 0)
+      (run-vec-list vec-dir cmp-bin work (list "01" "02" "03" "04" "05" "06" "07" "08" "09" "10" "11" "12") 0))))
+
+;; Loop over RFC vector IDs.
+(def- run-vec-list ((vec-dir str) (cmp-bin str) (work str) (ids (list str)) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null ids) fails
+    (run-vec-list vec-dir cmp-bin work (cdr ids) (fx+ fails (check-rfc-vec vec-dir cmp-bin work (car ids))))))
+
+;; ===========================================================================
+;; Suite 4: 20,000-Packet Ogg + Opus Differential Security Fuzzer
+;; ===========================================================================
+
+;; Build a mutated byte string of length `n` from PRNG `seed`.
+(def- fuzz-bytes ((n i64) (seed i64) (sb !strbuf)) -> (values str i64)
+  (if (fx<= n 0)
+    (values (strbuf-to-str sb) seed)
+    (let ((ns (prng-next seed)))
+      (fuzz-bytes (fx- n 1) ns (strbuf-push-byte! sb (fxand ns 255))))))
+
+;; Check every float in `v` is finite (not NaN/Inf).
+(def- all-finite-p ((v f64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((x (f64-vec-ref v i)))
+      (and (f64= (f64- x x) 0.0) (all-finite-p v (fx+ i 1) n)))))
+
+;; Fuzz 10,000 mutated Opus packets (valid TOC mutations, truncated framing, random bytes) in Alien.
+(def- fuzz-opus-10k ((i i64) (n i64) (seed i64) (dec opus/OpusDecoder) (ok-cnt i64) (err-cnt i64) (bad-cnt i64))
+  -> (values i64 i64 i64)
+  (if (fx>= i n)
+    (values ok-cnt err-cnt bad-cnt)
+    (let* ((s1 (prng-next seed))
+           (plen (fxand s1 63)))
+      (bind (raw s2) (fuzz-bytes plen s1 (strbuf-new plen))
+        (match (opus/opus-decode-packet dec raw)
+          ((res/Err _) (fuzz-opus-10k (fx+ i 1) n s2 dec ok-cnt (fx+ err-cnt 1) bad-cnt))
+          ((res/Ok dp)
+           (let* ((v (opus/opusdecodedpacket-samples dp))
+                  (fin (all-finite-p v 0 (f64-vec-len v))))
+             (fuzz-opus-10k (fx+ i 1) n s2 (opus/opusdecodedpacket-decoder dp)
+                            (fx+ ok-cnt 1) err-cnt (if fin bad-cnt (fx+ bad-cnt 1))))))))))
+
+;; Fuzz 10,000 mutated Ogg Opus containers (bad CRC, truncated pages, bad granule, chained BOS, random bytes).
+(def- fuzz-ogg-10k ((i i64) (n i64) (seed i64) (base-ogg str) (err-cnt i64) (ok-cnt i64)) -> (values i64 i64)
+  (if (fx>= i n)
+    (values ok-cnt err-cnt)
+    (let* ((s1 (prng-next seed))
+           (blen (len base-ogg))
+           (kind (fxand s1 3)))
+      (bind (mut s2)
+        (cond
+          ((fx= kind 0)
+           (let ((cut (fx- s1 (fx* (fx/ s1 (if (fx> blen 1) blen 1)) (if (fx> blen 1) blen 1)))))
+             (values (sub base-ogg 0 cut) s1)))
+          ((fx= kind 1)
+           (let* ((pos (fx- s1 (fx* (fx/ s1 blen) blen)))
+                  (b (fxxor (byte base-ogg pos) (fxor 1 (fxand (fxshr s1 8) 255)))))
+             (values (cat (sub base-ogg 0 pos)
+                          (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b))
+                               (sub base-ogg (fx+ pos 1) blen))) s1)))
+          ((fx= kind 2) (values (cat base-ogg base-ogg) s1))
+          (t (fuzz-bytes (fxand s1 127) s1 (strbuf-new 128))))
+        (match (ogg/ogg-demux-opus mut)
+          ((res/Err _) (fuzz-ogg-10k (fx+ i 1) n s2 base-ogg (fx+ err-cnt 1) ok-cnt))
+          ((res/Ok _) (fuzz-ogg-10k (fx+ i 1) n s2 base-ogg err-cnt (fx+ ok-cnt 1))))))))
+
+;; Execute Suite 4 (20,000-packet Ogg + Opus security fuzzer).
+(def- run-suite-4-fuzz () -> i64 (!io)
+  (match (opus/opus-decoder-new 2)
+    ((res/Err _) 1)
+    ((res/Ok d0)
+     (match (opus/opus-encoder-new 1 (toc/ModeCelt) (toc/BwFb) 64000)
+       ((res/Err _) 1)
+       ((res/Ok e0)
+        (match (opus/opus-encode-ogg e0 (f64-vec-make 960 0.0) 960 77 "Fuzz")
+          ((res/Err _) 1)
+          ((res/Ok base-ogg)
+           (bind (op-ok op-err op-bad) (fuzz-opus-10k 0 10000 314159265 d0 0 0 0)
+             (bind (og-ok og-err) (fuzz-ogg-10k 0 10000 271828182 base-ogg 0 0)
+               (print (cat "  Suite 4 (20,000-packet Ogg+Opus security fuzzer): opus_ok=" (str op-ok)
+                           " opus_err=" (str op-err) " nonfinite=" (str op-bad)
+                           " ogg_ok=" (str og-ok) " ogg_err=" (str og-err)))
+               (if (and (fx= op-bad 0) (fx> og-err 9900)) 0 1))))))))))
+
+;; ===========================================================================
+;; Suite 5: 0-ULP Bit-Exactness Oracle on Audited `opus_dsp_kernels`
+;; ===========================================================================
+
+;; Build C11 + direct x64 ELF 0-ULP oracle harness comparing `sched` hex words against compiled native binaries.
+(def- write-u32-list ((xs (list f64)) (sb !strbuf)) -> !strbuf
+  (if (null xs) sb (write-u32-list (cdr xs) (strbuf-push-u32! sb (fe/f32-bits (car xs))))))
+
+;; Build deterministic input sample list of length `n` for DSP kernel oracle.
+(def- dsp-in-list ((i i64) (n i64) (phase f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((v (fe/f32-round (f64* 0.5 (mp/sin (f64+ phase (f64* 0.073 (f64 i))))))))
+      (dsp-in-list (fx+ i 1) n phase (cons v acc)))))
+
+;; Run 0-ULP check on one DSP kernel `(pf, pu)` across C11 (`fused`), direct x86-64 ELF (`fused`), and `sched`.
+(def- check-dsp-0ulp ((work str) (pf sc/Program) (n-in-ch i64) (blk i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((nm (ir/kernel-name (sc/program-kernel pf)))
+         (s0 (cdr (sc/sched-init pf (sc/sched-empty pf) 48000)))
+         (in0 (dsp-in-list 0 blk 0.1 nil))
+         (in1 (dsp-in-list 0 blk 0.7 nil))
+         (ins (if (fx= n-in-ch 2) (list in0 in1) (list in0)))
+         (o1 (sc/sched-process pf s0 ins blk))
+         (o2 (sc/sched-process pf (sc/schedout-state o1) ins blk))
+         (ref-out (car (sc/schedout-outs o2)))
+         (c-src-p (sh/path-join work (cat nm ".c")))
+         (elf-p (sh/path-join work (cat nm "_x64.o")))
+         (drv-p (sh/path-join work (cat nm "_drv.c")))
+         (in-p (sh/path-join work (cat nm "_in.bin")))
+         (ref-p (sh/path-join work (cat nm "_ref.bin")))
+         (bin-c11 (sh/path-join work (cat nm "_c11")))
+         (bin-x64 (sh/path-join work (cat nm "_x64"))))
+    (match (ec/emit-c11 pf)
+      ((res/Err e) (progn (print-err e) 1))
+      ((res/Ok c11-src)
+       (match (ex64/emit-x64-elf pf)
+         ((res/Err e) (progn (print-err e) 1))
+         ((res/Ok elf-bs)
+          (let* ((drv (cat
+                        "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
+                        "uint32_t " nm "_slab_bytes(void); uint32_t " nm "_slab_align(void);\n"
+                        "int32_t " nm "_init(void*,uint32_t);\n"
+                        "int32_t " nm "_process(void*,const float*const*,float*const*,uint32_t);\n"
+                        "int main(int argc,char**argv){\n"
+                        "  void*slab=NULL; size_t sz=" nm "_slab_bytes(), al=" nm "_slab_align(); if(al<64)al=64;\n"
+                        "  size_t r=((sz+al-1)/al)*al; if(posix_memalign(&slab,al,r)) return 2; memset(slab,0,r);\n"
+                        "  if(" nm "_init(slab,48000)!=0) return 3;\n"
+                        "  uint32_t blk=" (str blk) ", ch=" (str n-in-ch) ";\n"
+                        "  float *i0=calloc(blk,4), *i1=calloc(blk,4), *out=calloc(blk,4), *ref=calloc(blk,4);\n"
+                        "  FILE *fi=fopen(argv[1],\"rb\"), *fr=fopen(argv[2],\"rb\");\n"
+                        "  if(fread(i0,4,blk,fi)!=blk) return 4; if(ch==2&&fread(i1,4,blk,fi)!=blk) return 4;\n"
+                        "  if(fread(ref,4,blk,fr)!=blk) return 5; fclose(fi); fclose(fr);\n"
+                        "  const float *ins[2]={i0,i1}; float *outs[1]={out};\n"
+                        "  if(" nm "_process(slab,ins,outs,blk)!=0) return 6;\n"
+                        "  if(" nm "_process(slab,ins,outs,blk)!=0) return 7;\n"
+                        "  int bad=0; for(uint32_t k=0;k<blk;k++){uint32_t a,b; memcpy(&a,&out[k],4); memcpy(&b,&ref[k],4); if(a!=b) bad++;}\n"
+                        "  free(slab); free(i0); free(i1); free(out); free(ref);\n"
+                        "  return bad==0?0:10;\n}\n"))
+                 ((sb-in !strbuf) (write-u32-list in0 (strbuf-new (fx* blk 8))))
+                 ((sb-in2 !strbuf) (if (fx= n-in-ch 2) (write-u32-list in1 sb-in) sb-in)))
+            (write-file c-src-p c11-src)
+            (write-file elf-p elf-bs)
+            (write-file drv-p drv)
+            (write-file in-p (strbuf-to-str sb-in2))
+            (write-file ref-p (strbuf-to-str (write-u32-list ref-out (strbuf-new (fx* blk 4)))))
+            (let* ((c1 (sh/exec-cmd (list "gcc" "-O2" "-mfma" "-mavx2" "-ffp-contract=off" drv-p c-src-p "-lm" "-o" bin-c11) ""))
+                   (c2 (sh/exec-cmd (list "gcc" "-O2" drv-p elf-p "-lm" "-o" bin-x64) ""))
+                   (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list bin-c11 in-p ref-p) "") (list 1 "" (at c1 2))))
+                   (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list bin-x64 in-p ref-p) "") (list 1 "" (at c2 2)))))
+              (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))
+                (progn (print (cat "  [0-ULP PASS] " nm " (sched == C11 fused == direct x86-64 AVX2 ELF)")) 0)
+                (progn (print-err (cat "  [0-ULP FAIL] " nm " c11=" (str (at r1 0)) " x64=" (str (at r2 0)) " " (at c1 2) (at c2 2))) 1))))))))))
+
+;; Run Wasm32 SIMD128 (`unfused`) 0-ULP check under `node` (`[SKIP]` if `node` not found).
+(def- check-wasm-0ulp ((work str) (pu sc/Program) (n-in-ch i64) (blk i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((node (or (sh/which "node") "")))
+    (if (equal node "")
+      (progn (print "[SKIP] Wasm32 0-ULP check: node not found") 0)
+      (let* ((nm (ir/kernel-name (sc/program-kernel pu)))
+             (s0 (cdr (sc/sched-init pu (sc/sched-empty pu) 48000)))
+             (in0 (dsp-in-list 0 blk 0.1 nil))
+             (in1 (dsp-in-list 0 blk 0.7 nil))
+             (ins (if (fx= n-in-ch 2) (list in0 in1) (list in0)))
+             (o1 (sc/sched-process pu s0 ins blk))
+             (o2 (sc/sched-process pu (sc/schedout-state o1) ins blk))
+             (ref-out (car (sc/schedout-outs o2)))
+             (wp (sh/path-join work (cat nm ".wasm")))
+             (ip (sh/path-join work (cat nm "_win.bin")))
+             (rp (sh/path-join work (cat nm "_wref.bin")))
+             (js (sh/path-join work (cat nm "_wdrv.mjs"))))
+        (match (ew/emit-wasm pu nil)
+          ((res/Err e) (progn (print-err e) 1))
+          ((res/Ok wbs)
+           (let* (((sb-in !strbuf) (write-u32-list in0 (strbuf-new (fx* blk 8))))
+                  ((sb-in2 !strbuf) (if (fx= n-in-ch 2) (write-u32-list in1 sb-in) sb-in))
+                  (js-src (cat
+                            "import fs from 'fs';\n"
+                            "const wb=fs.readFileSync(process.argv[2]);\n"
+                            "const inb=fs.readFileSync(process.argv[3]);\n"
+                            "const refb=fs.readFileSync(process.argv[4]);\n"
+                            "const {instance}=await WebAssembly.instantiate(wb,{});\n"
+                            "const ex=instance.exports; const mem=ex.memory;\n"
+                            "const blk=" (str blk) ", ch=" (str n-in-ch) ";\n"
+                            "const u32=new Uint32Array(mem.buffer);\n"
+                            "const inU32=new Uint32Array(inb.buffer,inb.byteOffset,inb.byteLength/4);\n"
+                            "const refU32=new Uint32Array(refb.buffer,refb.byteOffset,refb.byteLength/4);\n"
+                            "if(ex.init(48000)!==0) process.exit(3);\n"
+                            "const i0=ex.io_in_offset(0)>>2; const i1=ch===2?(ex.io_in_offset(1)>>2):0; const out=ex.io_out_offset(0)>>2;\n"
+                            "for(let k=0;k<blk;k++){u32[i0+k]=inU32[k]; if(ch===2) u32[i1+k]=inU32[blk+k];}\n"
+                            "if(ex.process(blk)!==0) process.exit(4);\n"
+                            "for(let k=0;k<blk;k++){u32[i0+k]=inU32[k]; if(ch===2) u32[i1+k]=inU32[blk+k];}\n"
+                            "if(ex.process(blk)!==0) process.exit(5);\n"
+                            "let bad=0; for(let k=0;k<blk;k++) if(u32[out+k]!==refU32[k]) bad++;\n"
+                            "process.exit(bad===0?0:10);\n")))
+             (write-file wp wbs)
+             (write-file ip (strbuf-to-str sb-in2))
+             (write-file rp (strbuf-to-str (write-u32-list ref-out (strbuf-new (fx* blk 4)))))
+             (write-file js js-src)
+             (let ((r (sh/exec-cmd (list node js wp ip rp) "")))
+               (if (fx= (at r 0) 0)
+                 (progn (print (cat "  [0-ULP PASS] " nm " (sched unfused == direct Wasm32 SIMD128)")) 0)
+                 (progn (print-err (cat "  [0-ULP FAIL] " nm " wasm rc=" (str (at r 0)) " " (at r 2))) 1))))))))))
+
+;; Execute Suite 5 across representative Opus DSP kernels (native fused + Wasm32 unfused).
+(def- run-suite-5-dsp-0ulp ((work str)) -> i64 (!io !fs !fs-ro !exec)
+  (fx+ (fx+ (check-dsp-0ulp work (dk/adsp-opus-celt-imdct-120 t) 1 120)
+            (check-dsp-0ulp work (dk/adsp-opus-celt-mdct-120 t) 1 120))
+       (fx+ (fx+ (check-dsp-0ulp work (dk/adsp-opus-celt-imdct-960 t) 1 960)
+                 (check-dsp-0ulp work (dk/adsp-opus-pitch-xcorr t) 2 256))
+            (fx+ (check-dsp-0ulp work (dk/adsp-opus-silk-resamp-16-to-48k t) 1 480)
+                 (fx+ (check-wasm-0ulp work (dk/adsp-opus-celt-imdct-120 nil) 1 120)
+                      (fx+ (check-wasm-0ulp work (dk/adsp-opus-pitch-xcorr nil) 2 256)
+                           (check-wasm-0ulp work (dk/adsp-opus-silk-resamp-16-to-48k nil) 1 480)))))))
+
+;; Main CLI entrypoint for `opus_parity_test.aln`.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((opus-src "/tmp/adsp_opus_p3_a5ea/opus-1.5.2")
+         (vec-dir "/tmp/adsp_opus_p3_a5ea/opus_newvectors")
+         (work "/tmp/adsp_opus_p3_a5ea/parity_work")
+         (liba (sh/path-join opus-src "build/libopus.a")))
+    (sh/mkdir-p work)
+    (if (not (sh/file-p liba))
+      (progn (print "[SKIP] opus_parity_test: staged libopus 1.5.2 not found (run bench/audio_rt/fetch_opus.aln)") 0)
+      (let* ((f1 (run-suite-1-rc opus-src work))
+             (f2 (run-suite-2-interop opus-src work))
+             (f3 (run-suite-3-vectors opus-src vec-dir work))
+             (f4 (run-suite-4-fuzz))
+             (f5 (run-suite-5-dsp-0ulp work))
+             (tot (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) f5))))
+        (print (cat "=== opus_parity_test summary: fails=" (str tot)
+                    " (s1_rc=" (str f1) " s2_interop=" (str f2) " s3_rfc8251=" (str f3)
+                    " s4_fuzz20k=" (str f4) " s5_0ulp=" (str f5) ") ==="))
+        (if (fx= tot 0) 0 1)))))

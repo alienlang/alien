@@ -1,0 +1,446 @@
+;;; tests/audio_rt/opus_test.aln -- Pure (`--caps none --strict-types`) RFC 6716 Opus & RFC 7845 Ogg Opus
+;;; unit, conformance, state-transition mutant, and 12-kernel 4-backend ADSP IR audit test suite
+;;; (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md sections 3 and 8). Returns 0 on pass, else 1-based failing group.
+(import result :as res)
+(import ml.math_pure :as mp)
+(import audio_rt.opus_toc :as toc)
+(import audio_rt.opus_rc :as rc)
+(import audio_rt.opus_celt_tables :as ct)
+(import audio_rt.opus_ogg :as ogg)
+(import audio_rt.opus :as opus)
+(import audio_rt.check :as ck)
+(import audio_rt.bounds :as bn)
+(import audio_rt.guards :as gd)
+(import audio_rt.work :as wk)
+(import audio_rt.sched :as sc)
+(import audio_rt.opus_dsp_kernels :as dk)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_x64 :as ex64)
+(import audio_rt.x64_audit :as ax64)
+(import audio_rt.emit_a64 :as ea64)
+(import audio_rt.a64_audit :as aa64)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt.wasm_audit :as wa)
+
+;; Build a deterministic byte string of length `n` filled with byte `b`.
+(def- mk-bytes ((n i64) (b i64)) -> str
+  (mk-bytes-loop (strbuf-new n) n b))
+
+;; Loop pushing `n` copies of byte `b` into `sb`.
+(def- mk-bytes-loop ((sb !strbuf) (n i64) (b i64)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (mk-bytes-loop (strbuf-push-byte! sb b) (fx- n 1) b)))
+
+;; Build a list of `n` identical strings `s`.
+(def- rep-str ((n i64) (s str) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (rep-str (fx- n 1) s (cons s acc))))
+
+;; True when `r` is `res/Err`.
+(def- is-err-p ((r (res/Result a str))) -> bool
+  (match r ((res/Err _) t) (_ nil)))
+
+;; ===========================================================================
+;; Group 1: RFC 6716 TOC & Framing Ceilings
+;; ===========================================================================
+
+;; Verify all 32 TOC configs `0..31` map cleanly to valid mode/bandwidth/duration/samples.
+(def- check-all-configs ((cfg i64)) -> bool
+  (if (fx>= cfg 32)
+    t
+    (let* ((t0 (toc/opus-toc-parse (toc/opus-toc-byte cfg nil 0)))
+           (t1 (toc/opus-toc-parse (toc/opus-toc-byte cfg t 3)))
+           (dur (toc/opustoc-dur-half-ms t0))
+           (ok-cfg (match (toc/opus-config-for (toc/opustoc-mode t0) (toc/opustoc-bw t0) dur)
+                     ((res/Ok c2) (fx= c2 cfg))
+                     (_ nil))))
+      (and ok-cfg
+           (not (toc/opustoc-stereo t0))
+           (toc/opustoc-stereo t1)
+           (fx= (toc/opustoc-code t0) 0)
+           (fx= (toc/opustoc-code t1) 3)
+           (fx= (toc/opustoc-frame-samples-48k t0) (fx* dur 24))
+           (check-all-configs (fx+ cfg 1))))))
+
+;; Round-trip serialize + parse check for one packet shape.
+(def- rt-pkt-ok ((cfg i64) (st bool) (frames (list str)) (pad i64) (fc3 bool)) -> bool
+  (match (toc/opus-packet-serialize-opts cfg st frames pad fc3)
+    ((res/Err _) nil)
+    ((res/Ok pkt)
+     (match (toc/opus-packet-parse pkt)
+       ((res/Err _) nil)
+       ((res/Ok p)
+        (and (fx= (toc/opustoc-config (toc/opuspacket-toc p)) cfg)
+             (equal (toc/opustoc-stereo (toc/opuspacket-toc p)) st)
+             (fx= (len (toc/opuspacket-frames p)) (len frames))
+             (fx= (toc/opuspacket-padding p) pad)))))))
+
+;; Test TOC configs, codes 0/1/2/3 CBR/VBR + padding, and all hard RFC 6716 / Phase 3 caps.
+(def- test-group-1-toc () -> bool
+  (let* ((f10 (mk-bytes 10 65))
+         (f300 (mk-bytes 300 66))
+         (f1275 (mk-bytes 1275 67))
+         (f1276 (mk-bytes 1276 68))
+         ;; 48 frames of 2.5 ms (cfg 28, dur=5): 48 * 5 = 240 half-ms = 120 ms, 48 * 1275 = 61200 B!
+         (max48 (rep-str 48 f1275 nil))
+         ;; 7 frames of 20 ms (cfg 31, dur=40): 7 * 40 = 280 > 240 -> MUST REJECT!
+         (over-dur (rep-str 7 f10 nil))
+         ;; 49 frames of 2.5 ms -> MUST REJECT!
+         (over-cnt (rep-str 49 f10 nil))
+         ;; Raw packet > 61440 B -> MUST REJECT!
+         (huge-pkt (mk-bytes 61441 0))
+         ;; Code 1 odd payload length -> MUST REJECT!
+         (odd-c1 (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (toc/opus-toc-byte 31 nil 1))) (mk-bytes 5 1)))
+         ;; Code 3 frame count 0 -> MUST REJECT!
+         (c3-zero (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (toc/opus-toc-byte 31 nil 3)) 0)))
+         ;; Code 3 truncated padding -> MUST REJECT!
+         (c3-tpad (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3)
+                                                                                          (toc/opus-toc-byte 31 nil 3))
+                                                                       65) 255))))
+    (and (check-all-configs 0)
+         (rt-pkt-ok 31 nil (list f10) 0 nil)
+         (rt-pkt-ok 31 t (list f300 f300) 0 nil)
+         (rt-pkt-ok 28 nil (list f10 f300) 0 nil)
+         (rt-pkt-ok 31 t (list f10 f300 f1275) 0 nil)
+         (rt-pkt-ok 28 nil (list f10 f10 f10) 1 nil)
+         (rt-pkt-ok 28 nil (list f10 f10 f10) 254 nil)
+         (rt-pkt-ok 28 nil (list f10 f10 f10) 255 nil)
+         (rt-pkt-ok 28 nil (list f10 f10 f10) 508 nil)
+         (rt-pkt-ok 28 nil (list f10 f10 f10) 509 nil)
+         (rt-pkt-ok 28 t max48 0 nil)
+         (is-err-p (toc/opus-packet-parse ""))
+         (is-err-p (toc/opus-packet-parse huge-pkt))
+         (is-err-p (toc/opus-packet-parse odd-c1))
+         (is-err-p (toc/opus-packet-parse c3-zero))
+         (is-err-p (toc/opus-packet-parse c3-tpad))
+         (is-err-p (toc/opus-packet-serialize 31 nil (list f1276)))
+         (is-err-p (toc/opus-packet-serialize 31 nil over-dur))
+         (is-err-p (toc/opus-packet-serialize 28 nil over-cnt))
+         (is-err-p (toc/opus-packet-serialize-opts 28 t max48 300 nil)))))
+
+;; ===========================================================================
+;; Group 2: RFC 6716 Range Coder Pure Self-Tests (incl. Tight `ec_enc_done`)
+;; ===========================================================================
+
+;; Test range coder round-trip, Laplace, patch-initial-bits, shrink, tight CBR shared-byte OR, and overflow.
+(def- test-group-2-rc () -> bool
+  (let* ((icdf (i64-vec-from-list (list 200 120 40 0)))
+         (e0 (rc/ec-enc-init 32))
+         (e1 (rc/ec-enc-bit-logp e0 1 1))
+         (e2 (rc/ec-enc-bit-logp e1 0 3))
+         (e3 (rc/ec-enc-icdf e2 2 icdf 0 8))
+         (e4 (rc/ec-enc-uint e3 12345 65536))
+         (e5 (rc/ec-enc-bits e4 29 5))
+         (e6 (rc/ec-encode e5 3 7 19)))
+    (bind (lv e7) (rc/ec-laplace-encode e6 -4 12800 4096)
+      (let ((e8 (rc/ec-enc-shrink e7 24)))
+        (bind (buf ef) (rc/ec-enc-done e8)
+          (let ((d0 (rc/ec-dec-init buf)))
+            (bind (b1 d1) (rc/ec-dec-bit-logp d0 1)
+              (bind (b2 d2) (rc/ec-dec-bit-logp d1 3)
+                (bind (s3 d3) (rc/ec-dec-icdf d2 icdf 0 8)
+                  (bind (u4 d4) (rc/ec-dec-uint d3 65536)
+                    (bind (r5 d5) (rc/ec-dec-bits d4 5)
+                      (bind (f6 d6a) (rc/ec-decode d5 19)
+                        (let ((d6 (rc/ec-dec-update d6a 3 7 19)))
+                          (bind (lv-dec d7) (rc/ec-laplace-decode d6 12800 4096)
+                            ;; Overflow check: 2-byte storage with 30 bits -> must set `error = t`.
+                            (let* ((eo0 (rc/ec-enc-init 2))
+                                   (eo1 (rc/ec-enc-bits (rc/ec-enc-uint eo0 1000 2000) 255 8))
+                                   (eo2 (rc/ec-enc-bits eo1 255 8)))
+                              (bind (_ob eof) (rc/ec-enc-done eo2)
+                                ;; Patch initial bits check: encode 000 then patch to 101 (5).
+                                (let* ((ep0 (rc/ec-enc-bit-logp (rc/ec-enc-bit-logp (rc/ec-enc-bit-logp (rc/ec-enc-init 8) 0 1) 0 1) 0 1))
+                                       (ep1 (rc/ec-enc-patch-initial-bits ep0 5 3)))
+                                  (bind (pbuf epf) (rc/ec-enc-done ep1)
+                                    (let ((dp0 (rc/ec-dec-init pbuf)))
+                                      (bind (pb0 dp1) (rc/ec-dec-bit-logp dp0 1)
+                                        (bind (pb1 dp2) (rc/ec-dec-bit-logp dp1 1)
+                                          (bind (pb2 _dp3) (rc/ec-dec-bit-logp dp2 1)
+                                            (and (not (rc/ecenc-error ef))
+                                                 (fx= (len buf) 24)
+                                                 (fx= b1 1) (fx= b2 0) (fx= s3 2) (fx= u4 12345) (fx= r5 29)
+                                                 (fx>= f6 3) (fx< f6 7) (fx= lv -4) (fx= lv-dec -4)
+                                                 (not (rc/ecdec-error d7))
+                                                 (rc/ecenc-error eof)
+                                                 (not (rc/ecenc-error epf))
+                                                 (fx= pb0 1) (fx= pb1 0) (fx= pb2 1))))))))))))))))))))))))
+
+;; ===========================================================================
+;; Group 3: Pure CELT Mathops, CWRS, MDCT<->IMDCT, and Full Codec Round-Trips
+;; ===========================================================================
+
+;; Generate deterministic 48 kHz mono or stereo test PCM frame of length `n`.
+(def- gen-pcm ((n i64) (ch i64) (i i64) (dst !f64-vec)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let* ((t (f64/ (f64 i) 48000.0))
+           (l (f64+ (f64* 0.35 (mp/sin (f64* 2764.601535159018 t)))
+                    (f64* 0.2 (mp/sin (f64* 6911.503837897545 t)))))
+           (r (f64+ (f64* 0.3 (mp/sin (f64* 3482.589894391994 t)))
+                    (f64* 0.15 (mp/sin (f64* 9424.77796076938 t))))))
+      (if (fx= ch 2)
+        (gen-pcm n ch (fx+ i 1) (f64-vec-set (f64-vec-set dst (fxshl i 1) l) (fx+ (fxshl i 1) 1) r))
+        (gen-pcm n ch (fx+ i 1) (f64-vec-set dst i l))))))
+
+;; Verify `a` and `b` are finite and non-zero with L2 energy > `min-e`.
+(def- finite-energy-p ((v f64-vec) (i i64) (n i64) (acc f64) (min-e f64)) -> bool
+  (if (fx>= i n)
+    (f64> acc min-e)
+    (let ((x (f64-vec-ref v i)))
+      (and (f64= (f64- x x) 0.0)
+           (finite-energy-p v (fx+ i 1) n (f64+ acc (f64* x x)) min-e)))))
+
+;; Verify CELT MDCT -> IMDCT exact TDAC reconstruction across all 4 block sizes `{120, 240, 480, 960}`.
+(def- check-mdct-rt ((blk i64)) -> bool
+  (let* ((win (ct/celt-window120))
+         (sig (gen-pcm (fx+ (fxshl blk 1) 240) 1 0 (f64-vec-make (fx+ (fxshl blk 1) 240) 0.0)))
+         (f0 (ct/celt-mdct-forward sig 0 (f64-vec-make blk 0.0) 0 win blk 1))
+         (f1 (ct/celt-mdct-forward sig blk (f64-vec-make blk 0.0) 0 win blk 1))
+         ((o0 !f64-vec) (ct/celt-mdct-backward f0 0 (f64-vec-make (fx+ (fxshl blk 1) 120) 0.0) 0 win blk 1))
+         (o1 (ct/celt-mdct-backward f1 0 o0 blk win blk 1)))
+    (mdct-err-ok sig o1 blk blk 0 blk)))
+
+;; Verify max abs error between `a[a-off+i]` and `b[b-off+i]` is `< 1e-10`.
+(def- mdct-err-ok ((a f64-vec) (b f64-vec) (ao i64) (bo i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((d (f64- (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i))))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (and (f64< ad 1e-10) (mdct-err-ok a b ao bo (fx+ i 1) n)))))
+
+;; Check encode -> decode round-trip for `(ch, mode, bw, bitrate, frame-samples)`.
+(def- check-codec-rt ((ch i64) (mode toc/OpusMode) (bw toc/OpusBw) (br i64) (nsam i64)) -> bool
+  (match (opus/opus-encoder-new ch mode bw br)
+    ((res/Err _) nil)
+    ((res/Ok e0)
+     (match (opus/opus-decoder-new ch)
+       ((res/Err _) nil)
+       ((res/Ok d0)
+        (let ((pcm (gen-pcm nsam ch 0 (f64-vec-make (fx* nsam ch) 0.0))))
+          (match (opus/opus-encode-packet e0 pcm nsam)
+            ((res/Err _) nil)
+            ((res/Ok ep1)
+             (match (opus/opus-decode-packet d0 (opus/opusencodedpacket-bytes ep1))
+               ((res/Err _) nil)
+               ((res/Ok dp1)
+                (match (opus/opus-encode-packet (opus/opusencodedpacket-encoder ep1) pcm nsam)
+                  ((res/Err _) nil)
+                  ((res/Ok ep2)
+                   (match (opus/opus-decode-packet (opus/opusdecodedpacket-decoder dp1) (opus/opusencodedpacket-bytes ep2))
+                     ((res/Err _) nil)
+                     ((res/Ok dp2)
+                      (and (fx= (opus/opusdecodedpacket-frames dp2) nsam)
+                           (finite-energy-p (opus/opusdecodedpacket-samples dp2) 0 (fx* nsam ch) 0.0 1.0))))))))))))))))
+
+;; Test CELT mathops, CWRS, MDCT<->IMDCT (all 4 sizes), CELT/SILK/Hybrid encode-decode, and PLC.
+(def- test-group-3-codec () -> bool
+  (let* ((pv (i64-vec-from-list (list 2 -1 0 3 -2 1 0 0)))
+         (pe0 (ct/celt-encode-pulses pv 8 9 (rc/ec-enc-init 16))))
+    (bind (pbytes _pef) (rc/ec-enc-done pe0)
+      (bind (pv-dec yy _pd) (ct/celt-decode-pulses 8 9 (rc/ec-dec-init pbytes))
+        (let ((cwrs-ok (and (fx= yy 19)
+                            (fx= (i64-vec-ref pv-dec 0) 2) (fx= (i64-vec-ref pv-dec 1) -1)
+                            (fx= (i64-vec-ref pv-dec 3) 3) (fx= (i64-vec-ref pv-dec 4) -2)))
+              (plc-ok (match (opus/opus-decoder-new 2)
+                        ((res/Err _) nil)
+                        ((res/Ok d0)
+                         (match (opus/opus-decode-plc d0 960)
+                           ((res/Ok dp) (fx= (opus/opusdecodedpacket-frames dp) 960))
+                           (_ nil))))))
+          (and cwrs-ok plc-ok
+               ;; Exact `libopus` `test_unit_mathops.c` bitexact vectors.
+               (fx= (ct/celt-bitexact-cos 64) 32767)
+               (fx= (ct/celt-bitexact-cos 8192) 23171)
+               (fx= (ct/celt-bitexact-cos 16320) 200)
+               (fx= (ct/celt-bitexact-log2tan 32767 200) 15059)
+               (fx= (ct/celt-bitexact-log2tan 30274 12540) 2611)
+               (fx= (ct/celt-bitexact-log2tan 23171 23171) 0)
+               (check-mdct-rt 120) (check-mdct-rt 240) (check-mdct-rt 480) (check-mdct-rt 960)
+               (check-codec-rt 1 (toc/ModeCelt) (toc/BwFb) 64000 960)
+               (check-codec-rt 2 (toc/ModeCelt) (toc/BwFb) 128000 960)
+               (check-codec-rt 1 (toc/ModeCelt) (toc/BwFb) 48000 120)
+               (check-codec-rt 1 (toc/ModeSilk) (toc/BwNb) 12000 960)
+               (check-codec-rt 1 (toc/ModeSilk) (toc/BwWb) 16000 960)
+               (check-codec-rt 2 (toc/ModeSilk) (toc/BwWb) 24000 960)
+               (check-codec-rt 1 (toc/ModeHybrid) (toc/BwFb) 48000 960)
+               (check-codec-rt 2 (toc/ModeHybrid) (toc/BwSwb) 64000 960)))))))
+
+;; ===========================================================================
+;; Group 4: RFC 7845 Ogg Opus Mux/Demux & State-Transition Mutants
+;; ===========================================================================
+
+;; Build a raw custom Ogg page with arbitrary lacing vector for state-transition mutant testing.
+(def- build-raw-ogg-page ((tb i64-vec) (flags i64) (gran i64) (serial i64) (seq i64)
+                          (laces (list i64)) (body str)) -> str
+  (let* ((nsegs (len laces))
+         (plen (fx+ (fx+ 27 nsegs) (len body)))
+         (glo (if (fx< gran 0) 4294967295 (fxand gran 4294967295)))
+         (ghi (if (fx< gran 0) 4294967295 (fxand (fxshr gran 32) 4294967295)))
+         ((s0 !strbuf) (strbuf-push-str! (strbuf-new plen) "OggS"))
+         ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s0 0) flags))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 glo) ghi))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 serial) seq))
+         ((s4 !strbuf) (strbuf-push-byte! (strbuf-push-u32! s3 0) nsegs))
+         ((s5 !strbuf) (push-byte-list s4 laces))
+         (raw0 (strbuf-to-str (strbuf-push-str! s5 body)))
+         (crc (ogg/ogg-crc32-page tb raw0 0 plen)))
+    (bytes-patch-u32 raw0 22 crc)))
+
+;; Push a list of bytes onto `sb`.
+(def- push-byte-list ((sb !strbuf) (xs (list i64))) -> !strbuf
+  (if (null xs) sb (push-byte-list (strbuf-push-byte! sb (car xs)) (cdr xs))))
+
+;; Build `n` copies of byte `255` as a list of ints.
+(def- rep-i64 ((n i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-i64 (fx- n 1) v (cons v acc))))
+
+;; Unwrap `res/Ok str` helper for test fixture building.
+(def- must-str ((r (res/Result str str))) -> str
+  (match r ((res/Ok s) s) ((res/Err e) (error e))))
+
+;; Test valid Ogg Opus round-trip + every required RFC 7845 state-transition mutant.
+(def- test-group-4-ogg () -> bool
+  (let* ((tb (ogg/ogg-crc32-table))
+         (hd-ok (must-str (ogg/ogg-build-opus-head 2 312 48000 0)))
+         ;; Minor-version OpusHead: version = 0x05 (major 0, minor 5), 32 bytes total (valid per RFC 7845!).
+         (hd-minor (cat (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new 9) "OpusHead") 5))
+                        (cat (sub hd-ok 9 19) (mk-bytes 13 0))))
+         ;; Major-version 1 OpusHead (version = 0x10) -> MUST REJECT!
+         (hd-bad-ver (cat (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new 9) "OpusHead") 16))
+                          (sub hd-ok 9 19)))
+         ;; Mapping family 1 -> MUST REJECT!
+         (hd-fam1 (cat (sub hd-ok 0 18) "\x01"))
+         (tg-ok (ogg/ogg-build-opus-tags "AlienOpus" (list "TITLE=Test")))
+         (dummy-pkt (must-str (toc/opus-packet-serialize 31 t (list (mk-bytes 40 0)))))
+         (p0 (must-str (ogg/ogg-build-page tb 2 0 42 0 (list hd-ok))))
+         (p1 (must-str (ogg/ogg-build-page tb 0 0 42 1 (list tg-ok))))
+         (p2-eos (must-str (ogg/ogg-build-page tb 4 960 42 2 (list dummy-pkt))))
+         ;; Valid multi-page audio continuation: page 2 ends with 255 lace and granule == -1, page 3 completes!
+         (p2-cont (build-raw-ogg-page tb 0 -1 42 2 (list 255) (mk-bytes 255 0)))
+         (p3-fin (build-raw-ogg-page tb 5 960 42 3 (list 10) (mk-bytes 10 0)))
+         ;; Mutant: granule == -1 on page completing an audio packet -> MUST REJECT!
+         (p2-bad-gm1 (must-str (ogg/ogg-build-page tb 4 -1 42 2 (list dummy-pkt))))
+         ;; Mutant: OpusHead page with granule == 1 -> MUST REJECT!
+         (p0-bad-g (must-str (ogg/ogg-build-page tb 2 1 42 0 (list hd-ok))))
+         ;; Mutant: OpusTags page with granule == 10 -> MUST REJECT!
+         (p1-bad-g (must-str (ogg/ogg-build-page tb 0 10 42 1 (list tg-ok))))
+         ;; Mutant: bad CRC on page 2 -> MUST REJECT!
+         (p2-bad-crc (bytes-patch-u32 p2-eos 22 (fxxor (bytes-u32-at p2-eos 22) 1)))
+         ;; Mutant: chained stream (second BOS after EOS) -> MUST REJECT!
+         (p3-chain (must-str (ogg/ogg-build-page tb 2 0 99 0 (list hd-ok))))
+         ;; Mutant: mismatched serial on page 2 -> MUST REJECT!
+         (p2-bad-ser (must-str (ogg/ogg-build-page tb 4 960 99 2 (list dummy-pkt))))
+         ;; Mutant: oversized OpusTags (> 262144 B via 5 pages of 65025 B) -> MUST REJECT pre-append!
+         (tg-big-seg (mk-bytes 65025 65))
+         (l255 (rep-i64 255 255 nil))
+         (pt1 (build-raw-ogg-page tb 0 -1 42 1 l255 tg-big-seg))
+         (pt2 (build-raw-ogg-page tb 1 -1 42 2 l255 tg-big-seg))
+         (pt3 (build-raw-ogg-page tb 1 -1 42 3 l255 tg-big-seg))
+         (pt4 (build-raw-ogg-page tb 1 -1 42 4 l255 tg-big-seg))
+         (pt5 (build-raw-ogg-page tb 1 0 42 5 (list 1025) (mk-bytes 10 65)))
+         ;; Full encode -> decode Ogg Opus round-trip (2500 frames with pre-skip & EOS end-trimming!).
+         (ogg-rt-ok
+           (match (opus/opus-encoder-new 1 (toc/ModeCelt) (toc/BwFb) 64000)
+             ((res/Err _) nil)
+             ((res/Ok e0)
+              (let ((pcm (gen-pcm 2500 1 0 (f64-vec-make 2500 0.0))))
+                (match (opus/opus-encode-ogg e0 pcm 2500 12345 "AlienOpus")
+                  ((res/Err _) nil)
+                  ((res/Ok raw)
+                   (match (opus/opus-decode-ogg raw)
+                     ((res/Err _) nil)
+                     ((res/Ok out)
+                      (and (fx= (opus/opusoggaudio-frames out) 2500)
+                           (fx= (opus/opusoggaudio-channels out) 1)
+                           (finite-energy-p (opus/opusoggaudio-samples out) 0 2500 0.0 10.0)))))))))))
+    (and ogg-rt-ok
+         ;; Valid minor-version OpusHead (32 bytes, ver=0x05) accepted.
+         (match (ogg/ogg-parse-opus-head hd-minor) ((res/Ok h) (fx= (ogg/opushead-version h) 5)) (_ nil))
+         ;; Major v1 & family!=0 & >128 B OpusHead rejected.
+         (is-err-p (ogg/ogg-parse-opus-head hd-bad-ver))
+         (is-err-p (ogg/ogg-parse-opus-head hd-fam1))
+         (is-err-p (ogg/ogg-parse-opus-head (cat hd-ok (mk-bytes 115 0))))
+         ;; Valid multi-page continuation with granule == -1 accepted!
+         (match (ogg/ogg-demux-opus (cat p0 (cat p1 (cat p2-cont p3-fin)))) ((res/Ok s) (fx= (ogg/oggopusstream-total-packets s) 1)) (_ nil))
+         ;; All negative state-transition mutants rejected fail-closed!
+         (is-err-p (ogg/ogg-demux-opus (cat p0 (cat p1 p2-bad-gm1))))
+         (is-err-p (ogg/ogg-demux-opus (cat p0-bad-g (cat p1 p2-eos))))
+         (is-err-p (ogg/ogg-demux-opus (cat p0 (cat p1-bad-g p2-eos))))
+         (is-err-p (ogg/ogg-demux-opus (cat p0 (cat p1 p2-bad-crc))))
+         (is-err-p (ogg/ogg-demux-opus (cat p0 (cat p1 (cat p2-eos p3-chain)))))
+         (is-err-p (ogg/ogg-demux-opus (cat p0 (cat p1 p2-bad-ser))))
+         (is-err-p (ogg/ogg-demux-opus (cat p0 (cat pt1 (cat pt2 (cat pt3 (cat pt4 pt5)))))))
+         (is-err-p (ogg/ogg-trim-bounds (fx+ (ogg/AUDIO-RT-MAX-FRAMES) 1) 0 -1)))))
+
+;; ===========================================================================
+;; Group 5: 12 Audited Opus DSP Hot Kernels (IR + 4-Backend Audits + `sched` Math)
+;; ===========================================================================
+
+;; Verify all IR checks + C11 + x64_audit + a64_audit + wasm_audit for one kernel pair `(pf, pu)`.
+(def- audit-kernel-4be ((pf sc/Program) (pu sc/Program)) -> bool
+  (let ((kf (sc/program-kernel pf))
+        (ku (sc/program-kernel pu)))
+    (and (null (ck/kernel-check-violations kf))
+         (null (bn/kernel-bounds-violations kf))
+         (null (gd/guard-violations kf nil))
+         (null (wk/ceiling-violations kf (sc/sched-template-costs pf)))
+         (null (sc/program-violations pf))
+         (null (sc/program-violations pu))
+         (match (c11/emit-c11 pf) ((res/Ok _) t) (_ nil))
+         (match (c11/emit-c11 pu) ((res/Ok _) t) (_ nil))
+         (match (ex64/emit-x64-elf pf) ((res/Ok bs) (null (ax64/audit-x64-elf pf bs))) (_ nil))
+         (match (ea64/emit-a64-elf pf) ((res/Ok bs) (null (aa64/audit-a64-elf pf bs))) (_ nil))
+         (match (ew/emit-wasm pu nil) ((res/Ok bs) (null (wa/audit-wasm pu nil bs))) (_ nil)))))
+
+;; Audit all 12 kernel pairs.
+(def- audit-all-12 ((pfs (list sc/Program)) (pus (list sc/Program))) -> bool
+  (if (null pfs)
+    t
+    (and (audit-kernel-4be (car pfs) (car pus)) (audit-all-12 (cdr pfs) (cdr pus)))))
+
+;; Build a list of `n` constant f64 values `v`.
+(def- rep-f64 ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (rep-f64 (fx- n 1) v (cons v acc))))
+
+;; Verify `adsp_opus_pitch_xcorr` via `audio_rt.sched`: unit step inputs `[1..1]` -> exact lag dot = `128.0`.
+(def- check-xcorr-sched () -> bool
+  (let* ((p (dk/adsp-opus-pitch-xcorr t))
+         (s0 (cdr (sc/sched-init p (sc/sched-empty p) 48000)))
+         (ones (rep-f64 256 1.0 nil))
+         (o1 (sc/sched-process p s0 (list ones ones) 256))
+         (o2 (sc/sched-process p (sc/schedout-state o1) (list ones ones) 256))
+         (ch0 (car (sc/schedout-outs o2)))
+         (v0 (car ch0))
+         (d0 (f64- v0 128.0)))
+    (and (fx= (sc/schedout-status o1) 0)
+         (fx= (sc/schedout-status o2) 0)
+         (f64< (if (f64< d0 0.0) (f64- 0.0 d0) d0) 1e-4))))
+
+;; Verify `adsp_opus_silk_resamp_16_to_48k` DC unity gain via `audio_rt.sched`.
+(def- check-resamp-sched () -> bool
+  (let* ((p (dk/adsp-opus-silk-resamp-16-to-48k t))
+         (s0 (cdr (sc/sched-init p (sc/sched-empty p) 48000)))
+         (ones (rep-f64 480 1.0 nil))
+         (o1 (sc/sched-process p s0 (list ones) 480))
+         (o2 (sc/sched-process p (sc/schedout-state o1) (list ones) 480))
+         (o3 (sc/sched-process p (sc/schedout-state o2) (list ones) 480))
+         (ch0 (car (sc/schedout-outs o3)))
+         (v100 (nth 100 ch0))
+         (d (f64- v100 1.0)))
+    (and (fx= (sc/schedout-status o3) 0)
+         (f64< (if (f64< d 0.0) (f64- 0.0 d) d) 1e-5))))
+
+;; Test all 12 Opus DSP kernels across IR verifiers, 4 backends, and `sched` math.
+(def- test-group-5-dsp () -> bool
+  (and (audit-all-12 (dk/opus-dsp-all-programs t) (dk/opus-dsp-all-programs nil))
+       (check-xcorr-sched)
+       (check-resamp-sched)))
+
+;; Run all 5 pure Opus test groups; returns `0` on full pass or 1-based failing group index.
+(def main () -> i64
+  (cond
+    ((not (test-group-1-toc)) 1)
+    ((not (test-group-2-rc)) 2)
+    ((not (test-group-3-codec)) 3)
+    ((not (test-group-4-ogg)) 4)
+    ((not (test-group-5-dsp)) 5)
+    (t 0)))
