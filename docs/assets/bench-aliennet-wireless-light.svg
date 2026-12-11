@@ -8,41 +8,41 @@
   <text x="16" y="80" font-size="16.5" font-weight="700" fill="#1f2328">Proven Access Roots (100k ops)</text>
   <text x="16" y="99" font-size="13.5" fill="#57606a">23 Lean-proven roots | lower is better</text>
   <text x="16" y="124" font-size="14.5" font-weight="700" fill="#1f2328">os-wl-wpan-rx-ok</text>
-  <text x="370" y="124" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.05 ns</text>
+  <text x="370" y="124" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.04 ns</text>
   <rect x="16" y="131" width="354" height="10" rx="4" fill="#eaeef2"/>
   <rect x="16" y="131" width="66" height="10" rx="4" fill="#0f766e"/>
   <text x="16" y="164" font-size="14.5" font-weight="700" fill="#1f2328">os-wl-wifi-auth-ok</text>
-  <text x="370" y="164" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.04 ns</text>
+  <text x="370" y="164" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.38 ns</text>
   <rect x="16" y="171" width="354" height="10" rx="4" fill="#eaeef2"/>
-  <rect x="16" y="171" width="66" height="10" rx="4" fill="#0f766e"/>
+  <rect x="16" y="171" width="76" height="10" rx="4" fill="#0f766e"/>
   <text x="16" y="204" font-size="14.5" font-weight="700" fill="#1f2328">os-wl-wwan-pdn-ok</text>
-  <text x="370" y="204" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.04 ns</text>
+  <text x="370" y="204" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.38 ns</text>
   <rect x="16" y="211" width="354" height="10" rx="4" fill="#eaeef2"/>
-  <rect x="16" y="211" width="66" height="10" rx="4" fill="#0f766e"/>
+  <rect x="16" y="211" width="76" height="10" rx="4" fill="#0f766e"/>
   <text x="16" y="244" font-size="14.5" font-weight="700" fill="#1f2328">os-wl-tx-emit-ok</text>
-  <text x="370" y="244" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.38 ns</text>
+  <text x="370" y="244" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.52 ns</text>
   <rect x="16" y="251" width="354" height="10" rx="4" fill="#eaeef2"/>
-  <rect x="16" y="251" width="76" height="10" rx="4" fill="#0f766e"/>
+  <rect x="16" y="251" width="80" height="10" rx="4" fill="#0f766e"/>
   <text x="16" y="292" font-size="16.5" font-weight="700" fill="#1f2328">Pure Sans-I/O Codecs (10k ops)</text>
   <text x="16" y="311" font-size="13.5" fill="#57606a">p50 latency | sqrt-scaled bars</text>
   <text x="16" y="336" font-size="14.5" font-weight="700" fill="#1f2328">WPA3 EAPOL-M3 (123 B)</text>
-  <text x="370" y="336" text-anchor="end" font-size="14.5" font-weight="700" fill="#0284c7">11.61 ns</text>
+  <text x="370" y="336" text-anchor="end" font-size="14.5" font-weight="700" fill="#0284c7">11.22 ns</text>
   <rect x="16" y="343" width="354" height="10" rx="4" fill="#eaeef2"/>
-  <rect x="16" y="343" width="106" height="10" rx="4" fill="#0284c7"/>
+  <rect x="16" y="343" width="103" height="10" rx="4" fill="#0284c7"/>
   <text x="16" y="376" font-size="14.5" font-weight="700" fill="#1f2328">WWAN NTB16 (4x1500 B)</text>
-  <text x="370" y="376" text-anchor="end" font-size="14.5" font-weight="700" fill="#0284c7">84.23 ns</text>
+  <text x="370" y="376" text-anchor="end" font-size="14.5" font-weight="700" fill="#0284c7">85.13 ns</text>
   <rect x="16" y="383" width="354" height="10" rx="4" fill="#eaeef2"/>
-  <rect x="16" y="383" width="284" height="10" rx="4" fill="#0284c7"/>
+  <rect x="16" y="383" width="283" height="10" rx="4" fill="#0284c7"/>
   <text x="16" y="416" font-size="14.5" font-weight="700" fill="#1f2328">WWAN NTB32 (4x1500 B)</text>
-  <text x="370" y="416" text-anchor="end" font-size="14.5" font-weight="700" fill="#0284c7">84.82 ns</text>
+  <text x="370" y="416" text-anchor="end" font-size="14.5" font-weight="700" fill="#0284c7">86.53 ns</text>
   <rect x="16" y="423" width="354" height="10" rx="4" fill="#eaeef2"/>
   <rect x="16" y="423" width="285" height="10" rx="4" fill="#0284c7"/>
   <text x="16" y="456" font-size="14.5" font-weight="700" fill="#1f2328">BLE GATT 256 B (10 frags)</text>
-  <text x="370" y="456" text-anchor="end" font-size="14.5" font-weight="700" fill="#0284c7">32.65 ns</text>
+  <text x="370" y="456" text-anchor="end" font-size="14.5" font-weight="700" fill="#0284c7">33.45 ns</text>
   <rect x="16" y="463" width="354" height="10" rx="4" fill="#eaeef2"/>
   <rect x="16" y="463" width="177" height="10" rx="4" fill="#0284c7"/>
   <text x="16" y="496" font-size="14.5" font-weight="700" fill="#1f2328">6LoWPAN 1280 B (12 frags)</text>
-  <text x="370" y="496" text-anchor="end" font-size="14.5" font-weight="700" fill="#0284c7">130.49 ns</text>
+  <text x="370" y="496" text-anchor="end" font-size="14.5" font-weight="700" fill="#0284c7">133.20 ns</text>
   <rect x="16" y="503" width="354" height="10" rx="4" fill="#eaeef2"/>
   <rect x="16" y="503" width="354" height="10" rx="4" fill="#0284c7"/>
   <text x="16" y="544" font-size="16.5" font-weight="700" fill="#1f2328">Isolation &amp; Formal Proof Floor</text>

@@ -301,15 +301,11 @@ export function xaBeWasmEmitTree(ins: unknown, want: unknown, fx: unknown, mc: u
       (() => {
         const r0 = xaBeWasmOp(nth(0n, args), 126n, null, fx, mc, acc);
         const zm = xaBeWasmZmask(dt);
-        const a1 = (
-          (al_equal(op, "l.shr") && (!(zm === null)))
-            ? (
-              (zm === 4294967295n)
-                ? cons(173n, cons(167n, head(r0)))
-                : cons(131n, xaObjWasmI64Const(zm, head(r0)))
-            )
-            : head(r0)
-        );
+        const a1 = ((al_equal(op, "l.shr") && (!(zm === null))) ? (
+          (zm === 4294967295n)
+            ? cons(173n, cons(167n, head(r0)))
+            : cons(131n, xaObjWasmI64Const(zm, head(r0)))
+        ) : ((al_equal(op, "l.sar") && (!(zm === null))) ? xaBeWasmWrap(dt, head(r0)) : head(r0)));
         const r1 = xaBeWasmOp(nth(1n, args), 126n, null, fx, tail(r0), a1);
         const opc = (al_equal(op, "l.shl") ? 134n : (al_equal(op, "l.shr") ? 136n : 135n));
         return [xaBeWasmWrap(dt, cons(opc, head(r1))), tail(r1), 126n];

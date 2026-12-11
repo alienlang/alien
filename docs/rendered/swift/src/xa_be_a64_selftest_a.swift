@@ -1728,6 +1728,7 @@ private func xaBeA64R3CodegenSelftestFullAirLCompilation(_ frCnt: Any?) -> Any? 
         xaBeA64RtFixedArity1("rt_b_cons") == 2 &&
         xaBeA64RtFixedArity1("rt_b_self") == 0 &&
         xaBeA64RtFixedArity1("rt_jit_invoke_tramp") == 7 &&
+        xaBeA64RtFixedArity1("rt_b_bytes_find_non_ascii") == 2 &&
         xaBeA64RtFixedArity1("rt_unknown_xyz") == -1)
     let mvDeadIr = reverse(
         nth(

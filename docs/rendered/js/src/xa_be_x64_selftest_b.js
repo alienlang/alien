@@ -3119,6 +3119,45 @@ function xaBeX64RawMvPeepSelftest() {
   ];
   const rcsMv = xaBeX64RemapCalleeSavedEx(rcsIr, frCs, null, null, null, true);
   const rcsSv = xaBeX64RemapCalleeSavedEx(rcsIr, frCs, null, null, null, null);
+  const ppK63 = xaBeX64PostPeepRaw(
+    [
+      [0n, "xfn_pp_k63"],
+      [4n, 0n, 9223372036854775808n],
+      [28n, 0n, 0n],
+      [5n, "s", 1n],
+      [4n, 0n, 222n],
+      [21n],
+      [0n, 1n],
+      [4n, 0n, 111n],
+      [21n]
+    ]
+  );
+  const ppK64 = xaBeX64PostPeepRaw(
+    [
+      [0n, "xfn_pp_k64"],
+      [4n, 0n, 18446744073709551616n],
+      [28n, 0n, 0n],
+      [5n, "e", 1n],
+      [4n, 0n, 222n],
+      [21n],
+      [0n, 1n],
+      [4n, 0n, 111n],
+      [21n]
+    ]
+  );
+  const ppPos = xaBeX64PostPeepRaw(
+    [
+      [0n, "xfn_pp_pos"],
+      [4n, 0n, 42n],
+      [28n, 0n, 0n],
+      [5n, "s", 1n],
+      [4n, 0n, 222n],
+      [21n],
+      [0n, 1n],
+      [4n, 0n, 111n],
+      [21n]
+    ]
+  );
   const ok = (
     al_truthy(xaBeX64IrHasExactOpP(lvMv, [4n, 2n, 16n]))
       ? (
@@ -3133,7 +3172,25 @@ function xaBeX64RawMvPeepSelftest() {
                         (!(al_truthy(xaBeX64IrHasExactOpP(rcsMv, [1n, 8n, 7n]))))
                           ? (
                             (!(al_truthy(xaBeX64IrHasExactOpP(rcsSv, [3n, 5n, -16n, 3n]))))
-                              ? xaBeX64IrHasExactOpP(rcsSv, [1n, 8n, 7n])
+                              ? (
+                                al_truthy(xaBeX64IrHasExactOpP(rcsSv, [1n, 8n, 7n]))
+                                  ? (
+                                    al_truthy(xaBeX64IrHasExactOpP(ppK63, [5n, "s", 1n]))
+                                      ? (
+                                        al_truthy(xaBeX64IrHasExactOpP(ppK64, [5n, "e", 1n]))
+                                          ? (
+                                            al_bool((!(al_truthy(xaBeX64IrHasExactOpP(ppPos, [5n, "s", 1n]))))) &&
+                                            (
+                                              al_eq(xaBeX64PeepStaticJcc("e", [sym("test-rr"), 0n, 0n], [cons(0n, 18446744073709551616n)]), sym("taken")) &&
+                                              al_bool((xaBeX64RtFixedArity1("rt_b_sys_random_bytes") === 1n))
+                                            )
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
                               : null
                           )
                           : null

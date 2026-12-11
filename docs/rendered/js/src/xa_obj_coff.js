@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 108 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 109 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -252,10 +252,12 @@ function xaObjCoffEncodeUop(op, useFpP, slotsRev) {
     }
   } else if (al_eq(kind, sym("alloc"))) {
     const sz = nth(2n, op);
-    if (((sz >= 8n) && (sz <= 128n) && ((sz & 7n) === 0n))) {
+    if ((!(numberp(sz) && (!f64p(sz)) && (sz > 0n) && (sz <= 4294967288n) && ((sz & 7n) === 0n)))) {
+      throw new Error(("xa-obj-coff-emit: invalid Win64 unwind alloc size: " + al_str(sz)));
+    } else if (((sz >= 8n) && (sz <= 128n))) {
       const info = al_wrap(((sz >> 3n) - 1n));
       return cons((off | al_wrap(((2n | al_wrap((info << 4n))) << 8n))), slotsRev);
-    } else if (((sz > 128n) && (sz <= 524280n) && ((sz & 7n) === 0n))) {
+    } else if ((sz <= 524280n)) {
       const s0 = (off | al_wrap((1n << 8n)));
       const s1 = (sz >> 3n);
       return cons(s1, cons(s0, slotsRev));
@@ -268,15 +270,23 @@ function xaObjCoffEncodeUop(op, useFpP, slotsRev) {
   } else if (al_eq(kind, sym("save-xmm128"))) {
     const xmm = (nth(2n, op) & 15n);
     const disp = nth(3n, op);
-    const scaled = (disp >> 4n);
-    if ((scaled <= 65535n)) {
-      const s0 = (off | al_wrap(((8n | al_wrap((xmm << 4n))) << 8n)));
-      return cons(scaled, cons(s0, slotsRev));
+    if ((!(numberp(disp) &&
+      (!f64p(disp)) &&
+      (disp >= 0n) &&
+      (disp <= 4294967280n) &&
+      ((disp & 15n) === 0n)))) {
+      throw new Error(("xa-obj-coff-emit: invalid Win64 unwind save-xmm128 offset: " + al_str(disp)));
     } else {
-      const s0 = (off | al_wrap(((9n | al_wrap((xmm << 4n))) << 8n)));
-      const s1 = (disp & 65535n);
-      const s2 = ((disp >> 16n) & 65535n);
-      return cons(s2, cons(s1, cons(s0, slotsRev)));
+      const scaled = (disp >> 4n);
+      if ((scaled <= 65535n)) {
+        const s0 = (off | al_wrap(((8n | al_wrap((xmm << 4n))) << 8n)));
+        return cons(scaled, cons(s0, slotsRev));
+      } else {
+        const s0 = (off | al_wrap(((9n | al_wrap((xmm << 4n))) << 8n)));
+        const s1 = (disp & 65535n);
+        const s2 = ((disp >> 16n) & 65535n);
+        return cons(s2, cons(s1, cons(s0, slotsRev)));
+      }
     }
   } else {
     return slotsRev;
@@ -484,6 +494,16 @@ function xaObjCoffEmitExtSyms(exts, idx, extM, strRev, strOff, acc) {
   }
 }
 
+/** Validate that an inline COFF REL32 addend fits in signed 32-bit range [-2^31, 2^31-1], failing closed on overflow. */
+// local
+function xaObjCoffChkRel32(val, sname) {
+  if ((numberp(val) && (!f64p(val)) && (val >= -2147483648n) && (val <= 2147483647n))) {
+    return val;
+  } else {
+    throw new Error(("xa-obj-coff-emit: 32-bit relocation addend out of range for " + (al_str(sname) + (": " + al_str(val)))));
+  }
+}
+
 /** Resolve .text relocations into (relocs . patch-map) for inline COFF REL32* patching. */
 function xaObjCoffProcTrelocs(trelocs, textSz, localM, extM, patchM, acc) {
   if ((trelocs === null)) {
@@ -508,7 +528,8 @@ function xaObjCoffProcTrelocs(trelocs, textSz, localM, extM, patchM, acc) {
         if ((sidx === null)) {
           throw new Error(("xa-obj-coff-emit: undefined external symbol: " + sname));
         } else {
-          const pm1 = ((!(addend === 0n)) ? xaObjCoffPatchU32(patchM, off, addend) : patchM);
+          const a32 = xaObjCoffChkRel32(addend, sname);
+          const pm1 = ((!(a32 === 0n)) ? xaObjCoffPatchU32(patchM, off, a32) : patchM);
           return xaObjCoffProcTrelocs(tail(trelocs), textSz, localM, extM, pm1, cons([off, sidx, rtype], acc));
         }
       } else {
@@ -517,7 +538,7 @@ function xaObjCoffProcTrelocs(trelocs, textSz, localM, extM, patchM, acc) {
           throw new Error(("xa-obj-coff-emit: undefined local symbol: " + sname));
         } else {
           const sidx = head(hit);
-          const inl = (tail(hit) + addend);
+          const inl = xaObjCoffChkRel32((tail(hit) + addend), sname);
           const pm1 = xaObjCoffPatchU32(patchM, off, inl);
           return xaObjCoffProcTrelocs(tail(trelocs), textSz, localM, extM, pm1, cons([off, sidx, rtype], acc));
         }
