@@ -389,9 +389,9 @@
          (frsq-code (strbuf-to-str (enc/emit-insns! (strbuf-new 4) (list 1856100384))))
          (neg-svc (match (om/emit-macho64-reloc (om/PLAT-MACOS) svc-code "" 16 nil nil) ((res/Err _) t) (_ nil)))
          (neg-frsq (match (om/emit-macho64-reloc (om/PLAT-MACOS) frsq-code "" 16 nil nil) ((res/Err _) t) (_ nil))))
-    (and (chk-plat (om/PLAT-MACOS) (om/MINOS-MACOS-14))
-         (chk-plat (om/PLAT-IOS) (om/MINOS-IOS-17))
-         (chk-plat (om/PLAT-IOSSIM) (om/MINOS-IOS-17))
+    (and (chk-plat (om/PLAT-MACOS) (om/MINOS-MACOS-11))
+         (chk-plat (om/PLAT-IOS) (om/MINOS-IOS-12))
+         (chk-plat (om/PLAT-IOSSIM) (om/MINOS-IOS-12))
          neg-plat neg-al neg-dup-rel neg-loc-txt neg-ovl neg-no0 neg-oob-pair neg-xatom neg-svc neg-frsq)))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
