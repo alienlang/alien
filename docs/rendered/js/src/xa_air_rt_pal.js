@@ -254,7 +254,7 @@ function xaAirRtPalCoreOpenFlags() {
         sym("impl"),
         [sym("static"), [sym("ret")]],
         [
-          sym("x86-64-linux"),
+          sym("x86-64"),
           [
             sym("let*"),
             [

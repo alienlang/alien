@@ -731,7 +731,18 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
       al_list(al_sym("lbl"), "rt_has_sha_ni"),
       al_list(al_sym("u64"), (al_truthy(apple_p) ? int64_t{1} : int64_t{0})),
       al_list(al_sym("lbl"), "rt_has_sse42"),
-      al_list(al_sym("u64"), (al_truthy(crc32_p) ? int64_t{1} : int64_t{2}))
+      al_list(
+        al_sym("u64"),
+        [&]() -> AlVal {
+          if (al_truthy(crc32_p)) {
+            return int64_t{1};
+          } else if ((!al_is_null(tgt_desc)) && al_truthy(xa_tgt_linux_kernel_p(tgt_desc))) {
+            return int64_t{0};
+          } else {
+            return int64_t{2};
+          }
+        }()
+      )
     ),
     xa_append_fast(
       [&]() -> AlVal {

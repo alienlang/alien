@@ -190,7 +190,8 @@
       (list
         (list 'lbl "rt_has_avx2_fma") (list 'u64 1)
         (list 'lbl "rt_has_sha_ni") (list 'u64 (if apple-p 1 0))
-        (list 'lbl "rt_has_sse42") (list 'u64 (if crc32-p 1 2)))
+        (list 'lbl "rt_has_sse42")
+        (list 'u64 (cond (crc32-p 1) ((and (not (null tgt-desc)) (xa-tgt-linux-kernel-p tgt-desc)) 0) (t 2))))
       (xa-append-fast
         (if shani-p
           (list (list 'align16) (list 'lbl "a64_sha256_k64") (list 'bytes (xa-be-a64-sha256-k64-bytes)))
