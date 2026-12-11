@@ -4,6 +4,8 @@
 (import sat_dimacs :as d)
 (import sat_gen :as g)
 (import sat_arena :as a)
+(import sat_cdcl :as cdcl)
+(import sat_dlx :as dlx)
 (import sat_check :as k)
 (import result :as r)
 
@@ -498,6 +500,14 @@
           (test (flat-certified php6 20) "flat: uncapped PHP 6")
           (test (fx= (len (a/arena-new (a/arena-normalize (i32-vec-make 2 0) 2 1) 1 nil 100)) 0) "arena: new over the cap is empty"))))
 
+;; Packs a list of column-index lists into the typed row vector expected by sat_dlx.
+(def- dlx-rows ((rows (list (list i64))) (out (!vec i64-vec)) (i i64)) -> (vec i64-vec)
+  (if (null rows) out (dlx-rows (cdr rows) (put out i (i64-vec-from-list (car rows))) (fx+ i 1))))
+
+;; Converts a list of exact-cover rows into a typed (vec i64-vec).
+(def- mk-dlx-rows ((rows (list (list i64)))) -> (vec i64-vec)
+  (dlx-rows rows (vec-make (length rows) (i64-vec-make 0 0)) 0))
+
 ;; HIGH-2, MEDIUM-1, MEDIUM-2, LOW-2, LOW-3.
 (def- review-tests () -> (list str)
   (let* ((php4 (flat 20 (pigeon 4))) (run (sat/sat-solve-flat php4 (sat/sat-budget-default)))
@@ -526,7 +536,19 @@
                 "opts: i64min returns invalid-options")
           (test (match (sat/dimacs-parse (cat (str-repeat "c\r" 20000) "p cnf 1 1\r1 0\r"))
                   ((r/Ok c) (and (fx= (sat/cnf-nvars c) 1) (fx= (length (sat/cnf-clauses c)) 1))) (_ nil))
-                "dimacs: 20k CR-only comments parse linearly"))))
+                "dimacs: 20k CR-only comments parse linearly")
+          (test (equal (dlx/sat-dlx-count 2 2045 (mk-dlx-rows '((1 2044) (0) (0 1))) (cdcl/sat-default-limits))
+                       (r/Ok 2))
+                "dlx: packed 13-bit column boundary c=2045")
+          (test (equal (dlx/sat-dlx-count 2 2046 (mk-dlx-rows '((1 2045) (0) (0 1))) (cdcl/sat-default-limits))
+                       (r/Ok 2))
+                "dlx: unpacked fallback boundary c=2046")
+          (test (equal (dlx/sat-dlx-count 2 2049 (mk-dlx-rows '((1 2048) (0) (0 1))) (cdcl/sat-default-limits))
+                       (r/Ok 2))
+                "dlx: high secondary column c=2049 p=2")
+          (test (equal (dlx/sat-dlx-count 7 2049 (mk-dlx-rows '((3 1 5) (0) (0) (2047 2 6 4))) (cdcl/sat-default-limits))
+                       (r/Ok 2))
+                "dlx: high secondary column c=2049 p=7"))))
 
 ;; Repeats s n times in O(log n) concatenations for regression inputs.
 (def- str-repeat ((s str) (n i64)) -> str
