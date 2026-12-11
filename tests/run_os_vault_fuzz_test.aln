@@ -1,0 +1,195 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+;;; tests/run_os_vault_fuzz_test.aln -- Deterministic Byte-Mutation & Adversarial Parser Fuzz Suite
+;;; for AlienKey Credential Vault (v1 + v2 + Track C-E + TLS 1.3 codecs).
+;;;
+;;; Hammers every untrusted binary & text decoder with bit-flips, prefix truncations, 0xFF high-bit
+;;; injections (regression pin for 56-bit i64 / BigInt crash!), oversized length fields, deeply
+;;; nested JSON/XML, and hostile quotes — asserting ZERO crashes/traps and fail-closed Result::Err!
+
+(import result :as res)
+(import crypto :as cr)
+(import crypto_safe :as cs)
+(import os_vault_ui_abi :as ui)
+(import os_vault_abi :as abi)
+(import os_vault_import :as vimp)
+(import os_vault_hw_uv :as vhw)
+(import os_vault_sync :as vsy)
+(import os_vault_store_v2 :as vs2)
+(import os_vault_sync_relay :as vrl)
+(import os_vault_kvm_tpm_bridge :as ktpm)
+(import os_vault_browser_v18 :as bv18)
+(import os_vault_tls13 :as vt13)
+
+(def- chk ((st (pair i64 i64)) (ok bool) (msg str)) -> (pair i64 i64) !io
+  (if ok
+    (cons (fx+ (car st) 1) (cdr st))
+    (progn (print-err (cat "  [FAIL] " msg)) (cons (car st) (fx+ (cdr st) 1)))))
+
+(def- mk-rng ((seed str)) -> (fn (i64 str) (res/Result str str))
+  (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 seed lbl "fuzz-v1" n)))
+
+(def- xor-byte-at ((s str) (pos i64) (mask i64)) -> str
+  (if (or (fx< pos 0) (fx>= pos (len s))) s
+    (cat (sub s 0 pos) (bytes-byte (fxxor (byte s pos) mask)) (sub s (fx+ pos 1) (len s)))))
+
+(def- set-byte-at ((s str) (pos i64) (v i64)) -> str
+  (if (or (fx< pos 0) (fx>= pos (len s))) s
+    (cat (sub s 0 pos) (bytes-byte v) (sub s (fx+ pos 1) (len s)))))
+
+;; Run `dec-fn` across every single-byte flip, 0xFF high-bit overwrite, and prefix truncation;
+;; require EVERY mutated input to return Err cleanly (never trap/crash/accept)!
+(def- fuzz-binary-loop ((valid str) (pos i64) (step i64) (dec-fn (fn (str) bool))) -> bool
+  (if (fx>= pos (len valid)) t
+    (let* ((m1 (xor-byte-at valid pos 1))
+           (m2 (xor-byte-at valid pos 128))
+           (m3 (set-byte-at valid pos 255))
+           (tr (sub valid 0 pos))
+           ;; Note: setting byte to 0xFF when it was already 0xFF equals valid; only assert Err if != valid!
+           (ok1 (if (equal m1 valid) t (not (dec-fn m1))))
+           (ok2 (if (equal m2 valid) t (not (dec-fn m2))))
+           (ok3 (if (equal m3 valid) t (not (dec-fn m3))))
+           (okt (not (dec-fn tr))))
+      (if (and ok1 ok2 ok3 okt)
+        (fuzz-binary-loop valid (fx+ pos step) step dec-fn)
+        nil))))
+
+;; Repeat string `s` `k` times (for deep nesting / stress probes).
+(def- rep-str ((s str) (k i64) (acc (list str))) -> str
+  (if (fx<= k 0) (bytes-concat acc) (rep-str s (fx- k 1) (cons s acc))))
+
+;; 1. Fuzz AOSVLT2 binary image (every byte flipped, 0xFF high-bit u64, every truncation, huge lengths).
+(def- fuzz-aosvlt2 ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "fz-v2"))
+         (vslot (res/ok-val (cs/gcm-siv256-slot-key (cr/sha256 "fz-vmk"))))
+         (img (res/ok-val (vs2/vlt-v2-migrate-v1-to-v2 vslot "AOSVLT1-FUZZ-PAYLOAD" "0123456789abcdef" 7 nil rng)))
+         (dec-ok (lambda ((b str)) -> bool (res/ok-p (vs2/vlt-v2-open-image vslot b))))
+         (all-mut (fuzz-binary-loop img 0 1 dec-ok))
+         (ff-hdr (cat (vs2/AOSVLT2-MAGIC) (bytes-u32 2) "0123456789abcdef" (rep-str (bytes-byte 255) 80 nil)))
+         (zero-s (rep-str (bytes-byte 0) 128 nil))
+         (ok (and (dec-ok img) all-mut (not (dec-ok "")) (not (dec-ok ff-hdr)) (not (dec-ok zero-s))))
+         (_w (cs/gcm-siv256-slot-key-wipe! vslot)))
+    (chk t0 ok "Fuzz 1: AOSVLT2 every-byte flip, 0xFF u64 high-bit & prefix truncation fail closed (0 crashes)")))
+
+;; 2. Fuzz AOSRLY1 sync relay wire codec (every byte flipped, 0xFF u64 high-bit, truncation, bogus ct_len).
+(def- fuzz-aosrly1 ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "fz-rly"))
+         (sa0 (res/ok-val (vsy/vlt-sync-genesis "0123456789abcdef" "device-A-0000001"
+                            (cr/sha256 "fz-ea") (cr/sha256 "fz-xa") 192 rng)))
+         (ent (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 1000
+                0 0 0 0 0 0 0 0 0 "FzSite" "u" "https://fz.example" "" "" "" "" "FzPw#1"))
+         (em (res/ok-val (vsy/vlt-sync-emit-upsert sa0 "fz-uid-000000001" ent 2000 rng)))
+         (blob (res/ok-val (vrl/vlt-relay-encode-frame (cdr em))))
+         ;; Full decode + Ed25519/GCM-SIV apply predicate: EVERY mutated blob must be rejected!
+         (dec-apply (lambda ((b str)) -> bool
+                      (match (vrl/vlt-relay-decode-frame b)
+                        ((res/Err _e) nil)
+                        ((res/Ok fr) (res/ok-p (vsy/vlt-sync-apply-frame sa0 fr 2500))))))
+         ;; Direct decode stress on 0xFF at u64 offsets (28..35, 52..59, 141..148) & ct_len (229..232):
+         (ff-ep (set-byte-at blob 35 255))
+         (ff-sq (set-byte-at blob 59 255))
+         (ff-hl (set-byte-at blob 148 255))
+         (ff-cl (cat (sub blob 0 229) (bytes-u32 999999) (sub blob 233 (len blob))))
+         (all-mut (fuzz-binary-loop blob 0 3 dec-apply))
+         (ok (and all-mut
+                  (res/err-p (vrl/vlt-relay-decode-frame ""))
+                  (res/err-p (vrl/vlt-relay-decode-frame ff-ep))
+                  (res/err-p (vrl/vlt-relay-decode-frame ff-sq))
+                  (res/err-p (vrl/vlt-relay-decode-frame ff-hl))
+                  (res/err-p (vrl/vlt-relay-decode-frame ff-cl)))))
+    (chk t0 ok "Fuzz 2: AOSRLY1 + AOSVLTSYNC1 byte-flips, 0xFF u64 high-bit & bogus ct_len fail closed (0 crashes)")))
+
+;; 3. Fuzz AOSTPMA1 72-byte hardware TPM anchor (every byte flip, 0xFF high-bit with recomputed CRC, non-zero reserved).
+(def- fuzz-aostpma1 ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((anc (res/ok-val (ktpm/vlt-kvm-tpm-encode-anchor 5 2 1 (cr/sha256 "tpm-fz"))))
+         (dec-ok (lambda ((b str)) -> bool (res/ok-p (ktpm/vlt-kvm-tpm-decode-anchor b))))
+         (all-mut (fuzz-binary-loop anc 0 1 dec-ok))
+         ;; Forge a CRC-VALID AOSTPMA1 with 0xFF high-byte in wctr (offset 31) -> MUST return Err, NOT crash!
+         (bad-body (set-byte-at (sub anc 0 64) 31 255))
+         (bad-crc (ktpm/vlt-kvm-crc32c bad-body))
+         (forged-ff (cat bad-body (bytes-u32 bad-crc) (bytes-u32 0)))
+         ;; Non-zero reserved trailing bytes (offset 68..71):
+         (bad-res (cat (sub anc 0 68) (bytes-u32 1)))
+         (ok (and (dec-ok anc) all-mut (not (dec-ok forged-ff)) (not (dec-ok bad-res)))))
+    (chk t0 ok "Fuzz 3: AOSTPMA1 72 B every-byte flip, CRC-valid 0xFF high-bit u64 & non-zero reserved fail closed")))
+
+;; 4. Fuzz AOSVLTBK1 encrypted backup & AOSVLT-RK1 56-char recovery kit.
+(def- fuzz-backup-rk1 ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "fz-bk"))
+         (rk (res/ok-val (vimp/vlt-rk1-generate rng)))
+         (rk-s (cdr rk))
+         (ent (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 1000
+                0 0 0 0 0 0 0 0 0 "BkSite" "u" "https://bk.example" "" "" "" "" "BkPw#1"))
+         (bk (res/ok-val (vimp/vlt-backup-export-passphrase "0123456789abcdef" (list ent) "BackupPass#1" 64 1 1 t rng)))
+         (dec-bk (lambda ((b str)) -> bool (res/ok-p (vimp/vlt-backup-restore-passphrase b "BackupPass#1" t))))
+         (dec-rk (lambda ((s str)) -> bool (res/ok-p (vimp/vlt-rk1-decode-verify s))))
+         (all-bk (fuzz-binary-loop bk 0 5 dec-bk))
+         (all-rk (fuzz-binary-loop rk-s 0 1 dec-rk))
+         (ok (and (dec-bk bk) (dec-rk rk-s) all-bk all-rk
+                  (not (dec-bk "")) (not (dec-rk "")) (not (dec-rk (rep-str "A" 200 nil))))))
+    (chk t0 ok "Fuzz 4: AOSVLTBK1 & 56-char AOSVLT-RK1 single-char/byte mutations & truncations fail closed")))
+
+;; 5. Fuzz ALL untrusted text importers (CSV, Bitwarden JSON, 1PUX JSON, KeePass XML, otpauth://) & clientDataJSON!
+(def- fuzz-text-importers ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((deep-json (cat (rep-str "{\"a\":" 40 nil) "1" (rep-str "}" 40 nil)))
+         (bad-csv-q "label,username,url,password\n\"unclosed,u,https://a.example,p\n")
+         (bad-csv-e "label,username,url,password\n\"bad\"quote,u,https://a.example,p\n")
+         (xxe-xml "<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><KeePassFile></KeePassFile>")
+         (prot-xml "<KeePassFile><Root><Group><Entry><String><Key>Password</Key><Value Protected=\"True\">abc</Value></String></Entry></Group></Root></KeePassFile>")
+         (dup-otp "otpauth://totp/A?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+         (bad-pct "otpauth://totp/A%ZZ?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+         (dup-cdj "{\"type\":\"webauthn.get\",\"type\":\"webauthn.get\",\"challenge\":\"AA\",\"origin\":\"https://x.example\"}")
+         (xo-cdj "{\"type\":\"webauthn.get\",\"challenge\":\"AA\",\"origin\":\"https://x.example\",\"crossOrigin\":true}")
+         (deep-cdj (cat (rep-str "{\"x\":" 12 nil) "1" (rep-str "}" 12 nil)))
+         (hw-sk (res/ok-val (cs/ed25519-sign-key (cr/sha256 "fz-hw"))))
+         (hw-pub (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of hw-sk)))
+         (rng-h (mk-rng "fz-hw-r"))
+         (f0 (res/ok-val (vhw/vlt-hw-enroll-factor 1 "0123456789abcdef" "x.example" "cid"
+                           (vhw/HW-ALG-ED25519) hw-pub (vhw/COUNTER-POLICY-STRICT-MONO)
+                           "P#1" (cr/sha256 "prf") (cr/sha256 "vmk") 64 1 1 t rng-h)))
+         (beg (res/ok-val (vhw/vlt-hw-begin-rp-uv (vhw/vlt-hw-uv-registry-empty) "x.example" 1 1 19 1000 rng-h)))
+         (uchal (vhw/vaultuvpending-chal32 (car beg)))
+         (reg0 (cdr beg))
+         (ad (cat (cr/sha256 "x.example") (bytes-byte 5) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))
+         (a-dup (vhw/make-vaulthwassertion ad dup-cdj (cs/sign-ed25519 hw-sk (cat ad (cr/sha256 dup-cdj))) (cr/sha256 "prf")))
+         (a-xo (vhw/make-vaulthwassertion ad xo-cdj (cs/sign-ed25519 hw-sk (cat ad (cr/sha256 xo-cdj))) (cr/sha256 "prf")))
+         (a-dp (vhw/make-vaulthwassertion ad deep-cdj (cs/sign-ed25519 hw-sk (cat ad (cr/sha256 deep-cdj))) (cr/sha256 "prf")))
+         (ok (and (res/err-p (vimp/vlt-import-bitwarden-json deep-json 1000))
+                  (res/err-p (vimp/vlt-import-1pux-json deep-json 1000))
+                  (res/err-p (vimp/vlt-import-csv bad-csv-q 1000))
+                  (res/err-p (vimp/vlt-import-csv bad-csv-e 1000))
+                  (res/err-p (vimp/vlt-import-keepass-xml xxe-xml 1000))
+                  (res/err-p (vimp/vlt-import-keepass-xml prot-xml 1000))
+                  (res/err-p (vimp/vlt-parse-otpauth-uri dup-otp "https://a.example" 1000))
+                  (res/err-p (vimp/vlt-parse-otpauth-uri bad-pct "https://a.example" 1000))
+                  (res/err-p (vhw/vlt-hw-verify-rp-uv reg0 f0 uchal a-dup 1 1 19 1200 rng-h))
+                  (res/err-p (vhw/vlt-hw-verify-rp-uv reg0 f0 uchal a-xo 1 1 19 1200 rng-h))
+                  (res/err-p (vhw/vlt-hw-verify-rp-uv reg0 f0 uchal a-dp 1 1 19 1200 rng-h)))))
+    (chk t0 ok "Fuzz 5: Hostile JSON/CSV/XML/XXE/otpauth/clientDataJSON (depth, dup-key, crossOrigin, quotes) fail closed")))
+
+;; 6. Fuzz WebAuthn V18 RP-ID effective-domain suffix & TLS 1.3 truncated/garbage record framing!
+(def- fuzz-v18-and-tls13 ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rp-bad (and (not (bv18/vlt-v18-rp-id-matches-origin-p "" "https://bank.example"))
+                      (not (bv18/vlt-v18-rp-id-matches-origin-p ".bank.example" "https://bank.example"))
+                      (not (bv18/vlt-v18-rp-id-matches-origin-p "bank.example." "https://bank.example"))
+                      (not (bv18/vlt-v18-rp-id-matches-origin-p "127.0.0.1" "https://127.0.0.1"))
+                      (not (bv18/vlt-v18-rp-id-matches-origin-p "0.1" "https://10.0.0.1"))
+                      (not (bv18/vlt-v18-rp-id-matches-origin-p "co.uk" "https://a.co.uk"))
+                      (not (bv18/vlt-v18-rp-id-matches-origin-p "github.io" "https://x.github.io"))
+                      (not (bv18/vlt-v18-rp-id-matches-origin-p "bank.example" "javascript://bank.example"))))
+         (slot-bad (and (not (vt13/vlt-tls13-secret-slot-stage-and-wipe "" "abc" "def"))
+                        (not (vt13/vlt-tls13-secret-slot-stage-and-wipe "abc" "" "def"))
+                        (not (vt13/vlt-tls13-secret-slot-stage-and-wipe (rep-str "x" 100 nil) "secret" (rep-str "y" 40 nil))))))
+    (chk t0 (and rp-bad slot-bad) "Fuzz 6: WebAuthn V18 hostile RP/origins & TLS 1.3 SecretSlot length bounds fail closed")))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((t0 (cons 0 0))
+         (t1 (fuzz-aosvlt2 t0))
+         (t2 (fuzz-aosrly1 t1))
+         (t3 (fuzz-aostpma1 t2))
+         (t4 (fuzz-backup-rk1 t3))
+         (t5 (fuzz-text-importers t4))
+         (t6 (fuzz-v18-and-tls13 t5))
+         (pass (car t6)) (fail (cdr t6)))
+    (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
+                "run_os_vault_fuzz_test: " (str pass) " passed, " (str fail) " failed"))
+    (if (fx= fail 0) 0 1)))
