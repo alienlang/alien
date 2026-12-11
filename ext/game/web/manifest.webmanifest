@@ -1,5 +1,5 @@
 {
-  "name": "AlienGames — Zero-Import Wasm32 Arcade",
+  "name": "AlienGames -- Zero-Import Wasm32 Arcade",
   "short_name": "AlienGames",
   "description": "9 pure deterministic Alien 2D & 3D Wasm32 games with WebGL2 HDR Bloom, live .aln hot-reload & offline play.",
   "start_url": "./",

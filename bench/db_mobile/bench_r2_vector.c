@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -132,6 +133,13 @@ typedef struct MemSnap {
 
 static MemSnap sample_proc_status(void) {
     MemSnap m = {0u, 0u, 0u};
+#if defined(__APPLE__)
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+        m.vm_hwm_kib = (uint64_t)ru.ru_maxrss / 1024u;
+    }
+    return m;
+#else
     FILE *fp = fopen("/proc/self/status", "r");
     if (fp == NULL) return m;
     char line[256];
@@ -146,6 +154,7 @@ static MemSnap sample_proc_status(void) {
     }
     fclose(fp);
     return m;
+#endif
 }
 
 static int cmp_double(const void *a, const void *b) {
@@ -260,6 +269,7 @@ static int64_t evict_and_mincore(const char *path) {
 #if defined(__APPLE__)
     /* Darwin lacks posix_fadvise(POSIX_FADV_DONTNEED); F_NOCACHE + msync(MS_INVALIDATE)
      * is best-effort and actual residual residency is reported honestly via mincore(). */
+    (void)fsync(efd);
     (void)fcntl(efd, F_NOCACHE, 1);
 #else
     (void)posix_fadvise(efd, 0, 0, POSIX_FADV_DONTNEED);

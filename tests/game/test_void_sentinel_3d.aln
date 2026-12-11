@@ -7,6 +7,44 @@
 (def- step-n ((st vs/VoidSentinelState) (k i64)) -> vs/VoidSentinelState
   (if (fx<= k 0) st (step-n (vs/vs-step st "" "" 16667) (fx- k 1))))
 
+;; Builds a canonical 64-byte AGIN v1 input frame for directional steering tests.
+(def- mk-agin ((kd i64) (px f64) (py f64) (pf i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 64))
+         ((sb !strbuf) (strbuf-push-u32! sb 1313425217))
+         ((sb !strbuf) (strbuf-push-u16! (strbuf-push-u16! sb 1) 0))
+         ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb kd) 0))
+         ((sb !strbuf) (strbuf-push-f32! (strbuf-push-f32! sb px) py))
+         ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb pf) 360) 640))
+         ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb 65536) 0))
+         ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb 0) 0) 0) 0) 0)))
+    (strbuf-to-str sb)))
+
+;; Steps Void Sentinel `k` times with a fixed AGIN v1 buffer.
+(def- step-n-in ((st vs/VoidSentinelState) (in-b str) (k i64)) -> vs/VoidSentinelState
+  (if (fx<= k 0) st (step-n-in (vs/vs-step st in-b "" 16667) in-b (fx- k 1))))
+
+;; Builds a 528-byte AGOV v1 frame with custom magic and slot 0 value.
+(def- mk-agov ((magic i64) (gen i64) (p0 f64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 528))
+         ((sb !strbuf) (strbuf-push-u32! sb magic))
+         ((sb !strbuf) (strbuf-push-u16! (strbuf-push-u16! sb 1) 1))
+         ((sb !strbuf) (strbuf-push-u32! sb gen))
+         ((sb !strbuf) (strbuf-push-u16! (strbuf-push-u16! sb 0) 0))
+         ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb p0) 1.0) 1.0) 1.0) 1.0))
+         (pad (strbuf-to-str (strbuf-new 472))))
+    (cat (strbuf-to-str sb) (sub (cat (vs/vs-telemetry (vs/vs-init 1 360 640)) pad) 0 472))))
+
+;; Replaces a 4-byte u32 at offset `off` inside a snapshot string for adversarial restore tests.
+(def- patch-u32 ((buf str) (off i64) (val i64)) -> str
+  (let* (((sb !strbuf) (strbuf-push-u32! (strbuf-new 4) val)))
+    (cat (sub buf 0 off) (cat (strbuf-to-str sb) (sub buf (fx+ off 4) (len buf))))))
+
+;; Replaces an 8-byte f64 at offset `off` inside a snapshot string for adversarial restore tests.
+(def- patch-f64 ((buf str) (off i64) (val f64)) -> str
+  (let* (((sb !strbuf) (strbuf-push-f64! (strbuf-new 8) val)))
+    (cat (sub buf 0 off) (cat (strbuf-to-str sb) (sub buf (fx+ off 8) (len buf))))))
+
+;; Runs Void Sentinel 3D determinism, AGIN steering, AGOV validation, and adversarial snapshot/restore checks.
 (def main () -> i64
   (let* ((s0 (vs/vs-init 90210 360 640))
          (s1 (step-n s0 180))
@@ -14,15 +52,41 @@
          (dl1 (vs/vs-render s1 0))
          (dl2 (vs/vs-render s2 0))
          (snap (vs/vs-snapshot s1))
-         (tel (vs/vs-telemetry s1)))
+         (tel (vs/vs-telemetry s1))
+         ;; Canonical AGIN v1 steering: Right (8) moves +X, Left (4) moves -X
+         (s-right (step-n-in s0 (mk-agin 8 180.0 460.0 0) 20))
+         (s-left (step-n-in s0 (mk-agin 4 180.0 460.0 0) 20))
+         (px-right (bytes-f64-at (vs/vs-telemetry s-right) 32))
+         (px-left (bytes-f64-at (vs/vs-telemetry s-left) 32))
+         ;; Valid vs invalid AGOV v1 handling
+         (bad-agov (mk-agov 1111111111 77 3.0))
+         (good-agov (mk-agov 1448036161 9 2.5))
+         (s-bad-ov (vs/vs-step s0 "" bad-agov 16667))
+         (s-good-ov (vs/vs-step s0 "" good-agov 16667))
+         (snap-bad-ver (patch-u32 snap 4 1))
+         (snap-bad-vw (patch-u32 snap 40 0))
+         (snap-bad-tier (patch-u32 snap 16 999))
+         (snap-bad-sh (patch-u32 snap 80 99))
+         (snap-bad-bz (patch-f64 snap 152 0.0)))
     (cond
       ((not (gcore/ag-bytes-eq? (vs/vs-game-id) "void_sentinel_3d")) 1)
       ((not (fx= (len (vs/vs-schema-hash)) 32)) 2)
       ((not (fx= (len (vs/vs-param-contract)) 1544)) 3)
+      ((not (fx= (vs/vs-state-boss-hp s0) 56)) 10)
       ((not (fx= (vs/vs-state-tick s1) 180)) 4)
       ((not (gcore/ag-bytes-eq? dl1 dl2)) 5)
       ((not (fx= (len tel) 512)) 6)
       ((not (fx> (vs/vs-state-score s1) 0)) 7)
+      ((not (fx= (len snap) 216)) 11)
+      ((not (f64> px-right 0.1)) 12)
+      ((not (f64< px-left -0.1)) 13)
+      ((not (fx= (vs/vs-state-mut-gen s-bad-ov) 0)) 14)
+      ((not (fx= (vs/vs-state-mut-gen s-good-ov) 9)) 15)
+      ((match (vs/vs-restore s0 snap-bad-ver) ((r/Err _) nil) ((r/Ok _) t)) 16)
+      ((match (vs/vs-restore s0 snap-bad-vw) ((r/Err _) nil) ((r/Ok _) t)) 17)
+      ((match (vs/vs-restore s0 snap-bad-tier) ((r/Err _) nil) ((r/Ok _) t)) 18)
+      ((match (vs/vs-restore s0 snap-bad-sh) ((r/Err _) nil) ((r/Ok _) t)) 19)
+      ((match (vs/vs-restore s0 snap-bad-bz) ((r/Err _) nil) ((r/Ok _) t)) 20)
       (t
        (match (vs/vs-restore s0 snap)
          ((r/Err _) 8)
