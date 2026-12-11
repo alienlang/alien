@@ -32,6 +32,7 @@
         (list "tests/media/w5_admission_test.aln" "MEDIA_W5_ADMISSION_OK")
         (list "tests/media/webp_vp8_test.aln" "MEDIA_WEBP_VP8_OK")
         (list "tests/media/r4_simd_test.aln" "MEDIA_R4_SIMD_OK")
+        (list "tests/media/r5_simd_test.aln" "MEDIA_R5_SIMD_OK")
         (list "tests/media/r5_pool_cap_test.aln" "MEDIA_R5_POOL_CAP_OK")
         (list "tests/media/exif_test.aln" "MEDIA_EXIF_OK")
         (list "tests/media/webp_vp8_enc_test.aln" "MEDIA_WEBP_VP8_ENC_OK")
@@ -329,6 +330,7 @@
     (list (cat "could not remove the earlier binary " bin " before rebuilding it") "" "")
     (let* ((caps (cond
                    ((equal file "tests/media/r4_simd_test.aln") "io,fs,try")
+                   ((equal file "tests/media/r5_simd_test.aln") "io,fs,try")
                    ((equal file "tests/media/r5_pool_cap_test.aln") "io,fs,actors")
                    (t "io,fs")))
            (r (sh/exec-cmd (append (list (timeout-path) secs alien)

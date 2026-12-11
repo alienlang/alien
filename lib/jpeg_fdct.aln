@@ -464,19 +464,20 @@
   (def fdct-quantize-zz! ((ws !i64-vec) (qtab i64-vec) (recip i64-vec) (zz-nat i64-vec)) -> !i64-vec
     (quant-zz-loop! ws qtab recip zz-nat 0))
 
-  ;; Builds natural-order packed quant table: qpack[nat] = (recip << 16) | ((q << 2) << 6) | zz_idx.
+  ;; Builds 128-entry natural-order quant table: [0..63]=packed (recip,h,zz), [64..127]=raw quantizers (1..255) for R5.
   (def- build-qpack-loop ((qtab i64-vec) (zz-nat i64-vec) (dst !i64-vec) (k i64)) -> i64-vec
     (if (fx>= k 64)
       dst
       (let* ((q (i64-vec-ref qtab k))
              (rc (fx/ (fx+ 16777216 (fx- q 1)) q))
              (nat (i64-vec-ref zz-nat k))
-             (pk (fxor (fxor (fxshl rc 16) (fxshl (fxshl q 2) 6)) k)))
-        (build-qpack-loop qtab zz-nat (i64-vec-set dst nat pk) (fx+ k 1)))))
+             (pk (fxor (fxor (fxshl rc 16) (fxshl (fxshl q 2) 6)) k))
+             ((d1 !i64-vec) (i64-vec-set dst nat pk)))
+        (build-qpack-loop qtab zz-nat (i64-vec-set d1 (fx+ 64 nat) q) (fx+ k 1)))))
 
-  ;; Precomputes a 64-entry natural-order packed quantization table for fused Pass-2 + quantization.
+  ;; Precomputes a 128-entry natural-order quantization table (packed + raw quantizers) once per DQT table.
   (def build-qpack ((qtab i64-vec) (zz-nat i64-vec)) -> i64-vec
-    (build-qpack-loop qtab zz-nat (i64-vec-make 64 0) 0))
+    (build-qpack-loop qtab zz-nat (i64-vec-make 128 0) 0))
 
   ;; Fused 8x8 block load (2x u8-vec-u32-at/row) + exact IJG Pass 1 horizontal DCT (-128 shift cancels everywhere except y0).
   (def- fdct-load-pass1! ((ws !i64-vec) (plane &u8-vec) (poff i64) (stride i64) (r i64)) -> !i64-vec
@@ -593,4 +594,6 @@
 
   ;; Runs fused load + exact IJG FDCT + quantization + zigzag scatter into ws[64..127] with last-nz in ws[0].
   (def fdct-block-quant-zz! ((ws !i64-vec) (plane &u8-vec) (base i64) (stride i64) (qpack i64-vec)) -> !i64-vec
-    (fdct-pass2-quant! (fdct-load-pass1! ws plane base stride 0) qpack 0)))
+    (if (fx>= (i64-vec-len qpack) 128)
+      (i64-vec-jpeg-fdct8x8 ws 64 plane base stride qpack 64)
+      (fdct-pass2-quant! (fdct-load-pass1! ws plane base stride 0) qpack 0))))
