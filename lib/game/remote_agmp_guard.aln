@@ -1,0 +1,36 @@
+;;; lib/game/remote_agmp_guard.aln -- Pure float-free multi-game signed AGMP1 remote & PWA guards (G-P14).
+;;; Extracted directly into Lean 4 (`bench/verify/game/GameExtracted.lean`).
+
+(module game.remote_agmp_guard
+  (export g14-remote-game-id-valid g14-remote-seq-monotonic g14-remote-sig-len
+          g14-remote-payload-cap g14-remote-session-match g14-pwa-icon-size-valid
+          g14-bloom-reduced-pct)
+
+  ;; Validates multi-game live_remote.html dispatch index across the 7 supported titles [0, 6].
+  (def g14-remote-game-id-valid ((idx i64)) -> i64
+    (if (and (fx>= idx 0) (fx<= idx 6)) 1 0))
+
+  ;; Strict monotonic anti-replay sequence check (rejects replays & >1024 sequence jumps).
+  (def g14-remote-seq-monotonic ((prev i64) (next i64)) -> i64
+    (if (or (fx< prev 0) (fx> prev 1000000000)) 0
+      (if (and (fx> next prev) (fx<= next (fx+ prev 1024))) 1 0)))
+
+  ;; Enforces exact 64-byte Ed25519 signature envelope length.
+  (def g14-remote-sig-len ((sig-bytes i64)) -> i64
+    (if (fx= sig-bytes 64) 1 0))
+
+  ;; Enforces bounded AGMP1 remote rule source length [1, 4096] bytes.
+  (def g14-remote-payload-cap ((n i64)) -> i64
+    (if (and (fx>= n 1) (fx<= n 4096)) 1 0))
+
+  ;; Enforces positive matching client_session_id before compiling remote AGMP1 frames.
+  (def g14-remote-session-match ((local-sid i64) (req-sid i64)) -> i64
+    (if (and (fx> local-sid 0) (fx= local-sid req-sid)) 1 0))
+
+  ;; Validates supported PNG PWA icon dimensions (180 apple-touch-icon, 192, or 512 px).
+  (def g14-pwa-icon-size-valid ((px i64)) -> i64
+    (if (or (fx= px 180) (fx= px 192) (fx= px 512)) 1 0))
+
+  ;; Scales HDR bloom percentage safely for prefers-reduced-motion accessibility.
+  (def g14-bloom-reduced-pct ((reduced i64)) -> i64
+    (if (fx= reduced 1) 45 100)))

@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **186** Lean 4 proof files prove **9,665 public / 12,141 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **186** Lean 4 proof files prove **9,680 public / 12,156 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -675,9 +675,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienGames:**
   - **Directory / Files:** [`bench/verify/game/`](../bench/verify/game/) (`GameExtracted`, `GameProofs`)
   - **Files:** 2
-  - **Public Theorems:** 90
-  - **Total Theorems:** 97
-  - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback,math3d_guard,net_frame_guard,audio_guard,cam3d_guard,lockstep_guard,agmp_v2_guard,depth3d_guard}.aln` + 90 Init-only theorems covering fixed-timestep bounds G-P1, AGIN/AGDL binary framing G-P2, AGMP v1 fuel/depth/IEEE-754 canonicalizer G-P3, AGST v1 snapshot envelope bounds G-P4, deterministic rollback & ghost replay safety G-P5, 3D projection near-plane & budget safety G-P6, rollback P2P packet framing & horizon bounds G-P7, AudioWorklet audio_rt synth64 bounds G-P8, 6-DOF camera/ring/particle bounds G-P9, cross-ISA replay/ring lockstep invariants G-P10, AGMP v2 reactive conditional/telemetry/desugaring bounds G-P11, and WebGL2 hardware Z-buffer/point-light/boss-arena bounds G-P12; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
+  - **Public Theorems:** 105
+  - **Total Theorems:** 112
+  - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over 15 pure modules `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback,math3d_guard,net_frame_guard,audio_guard,cam3d_guard,lockstep_guard,agmp_v2_guard,depth3d_guard,metal_depth_guard,remote_agmp_guard}.aln` + 105 Init-only theorems covering fixed-timestep bounds G-P1, AGIN/AGDL framing G-P2, AGMP v1 fuel/depth/IEEE-754 canonicalizer G-P3, AGST v1 snapshot bounds G-P4, rollback & ghost replay G-P5, 3D projection near-plane G-P6, P2P packet bounds G-P7, AudioWorklet synth64 G-P8, 6-DOF camera/ring bounds G-P9, cross-ISA lockstep G-P10, AGMP v2 reactive bounds G-P11, WebGL2 Z-buffer/point-light G-P12, Metal Z32/GLES3 depth-stencil & native audio/gamepad guards G-P13, and multi-game signed AGMP1 remote & PWA icon/accessibility guards G-P14; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
 - **AlienKey Credential Vault & Blind Agent Auth:**
   - **Directory / Files:** [`bench/verify/vault/`](../bench/verify/vault/) (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`, `OsVaultSmExtracted`, `OsVaultStateSafety`, `OsVaultV2Extracted`, `OsVaultV2Safety`, `OsVaultV2SmExtracted`, `OsVaultV2StateSafety`, `OsVaultPqExtracted`, `OsVaultPqSafety`)
   - **Files:** 13
@@ -687,8 +687,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **186**
-  - **Public Theorems:** **9,665**
-  - **Total Theorems:** **12,141**
+  - **Public Theorems:** **9,680**
+  - **Total Theorems:** **12,156**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

@@ -1284,6 +1284,162 @@ theorem gp12_clamp_bolt_count_and_pwa_bounds (n : Int) (h0 : -10000 ≤ n) (h1 :
   · simp only [Bool.and_eq_true, decide_eq_true_eq]
     intro h; omega
 
+-- ===========================================================================
+-- G-P13: Native Metal / GLES3 Z-Buffer, Audio & Gamepad Guards (lib/game/metal_depth_guard.aln)
+-- ===========================================================================
+
+theorem gp13_depth32_u16_valid_iff (z : Int) (h0 : -100000 ≤ z) (h1 : z ≤ 100000) :
+    game_metal_depth_guard_g13_depth32_u16_valid_typed z = 1 ↔ (1 ≤ z ∧ z ≤ 65535) := by
+  unfold game_metal_depth_guard_g13_depth32_u16_valid_typed
+  rw [wrap_id z (by omega) (by omega), wrap_id 1 (by decide) (by decide), wrap_id 65535 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp13_metal_vert_cap_bounds (t : Int) (h0 : -100000 ≤ t) (h1 : t ≤ 100000) :
+    0 ≤ game_metal_depth_guard_g13_metal_vert_cap_typed t ∧
+    game_metal_depth_guard_g13_metal_vert_cap_typed t ≤ 49152 := by
+  unfold game_metal_depth_guard_g13_metal_vert_cap_typed
+  rw [wrap_id t (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 16384 (by decide) (by decide)]
+  by_cases c1 : t < 0
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : t > 16384
+    · simp only [c2, ↓reduceDIte]; omega
+    · simp only [c2, ↓reduceDIte]
+      rw [mul_id t 3 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+      omega
+
+theorem gp13_audio_pcm_frames_bounds (f : Int) (h0 : -100000 ≤ f) (h1 : f ≤ 100000) :
+    64 ≤ game_metal_depth_guard_g13_audio_pcm_frames_typed f ∧
+    game_metal_depth_guard_g13_audio_pcm_frames_typed f ≤ 16384 := by
+  unfold game_metal_depth_guard_g13_audio_pcm_frames_typed
+  rw [wrap_id f (by omega) (by omega), wrap_id 64 (by decide) (by decide), wrap_id 16384 (by decide) (by decide)]
+  by_cases c1 : f < 64
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : f > 16384
+    · simp only [c2, ↓reduceDIte]; omega
+    · simp only [c2, ↓reduceDIte]; omega
+
+theorem gp13_audio_sr_clamp_bounds (sr : Int) (h0 : -1000000 ≤ sr) (h1 : sr ≤ 1000000) :
+    8000 ≤ game_metal_depth_guard_g13_audio_sr_clamp_typed sr ∧
+    game_metal_depth_guard_g13_audio_sr_clamp_typed sr ≤ 96000 := by
+  unfold game_metal_depth_guard_g13_audio_sr_clamp_typed
+  rw [wrap_id sr (by omega) (by omega), wrap_id 8000 (by decide) (by decide), wrap_id 96000 (by decide) (by decide)]
+  by_cases c1 : sr < 8000
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : sr > 96000
+    · simp only [c2, ↓reduceDIte]; omega
+    · simp only [c2, ↓reduceDIte]; omega
+
+theorem gp13_sfx_freq_hz_audible_bounds (id : Int) (h0 : 1 ≤ id) (h1 : id ≤ 32) :
+    315 ≤ game_metal_depth_guard_g13_sfx_freq_hz_typed id ∧
+    game_metal_depth_guard_g13_sfx_freq_hz_typed id ≤ 3260 := by
+  unfold game_metal_depth_guard_g13_sfx_freq_hz_typed
+  rw [wrap_id id (by omega) (by omega), wrap_id 1 (by decide) (by decide), wrap_id 32 (by decide) (by decide)]
+  simp only [Bool.or_eq_true, decide_eq_true_eq]
+  have hnot : ¬ (id < 1 ∨ id > 32) := by omega
+  simp only [hnot, ↓reduceDIte]
+  rw [mul_id id 95 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      add_id 220 (id * 95) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)]
+  omega
+
+theorem gp13_game_slot_mod_bounds (seed : Int) (h0 : -1000000 ≤ seed) (h1 : seed ≤ 2147483647) :
+    0 ≤ game_metal_depth_guard_g13_game_slot_mod_typed seed ∧
+    game_metal_depth_guard_g13_game_slot_mod_typed seed ≤ 2 := by
+  unfold game_metal_depth_guard_g13_game_slot_mod_typed
+  rw [wrap_id seed (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 2147483647 (by decide) (by decide)]
+  simp only [Bool.or_eq_true, decide_eq_true_eq]
+  by_cases c : seed < 0 ∨ seed > 2147483647
+  · simp only [c, ↓reduceDIte]; omega
+  · simp only [c, ↓reduceDIte]
+    unfold aFxModInt
+    rw [wrap_id seed (by omega) (by omega), wrap_id 3 (by decide) (by decide)]
+    simp only [show ((3 : Int) == 0) = false by decide, Bool.false_eq_true, ↓reduceIte]
+    have hge : 0 ≤ seed := by omega
+    have hm0 : 0 ≤ seed.fmod 3 := Int.fmod_nonneg_of_pos seed (by decide)
+    have hm1 : seed.fmod 3 < 3 := Int.fmod_lt_of_pos seed (by decide)
+    rw [wrap_id (seed.fmod 3) (by omega) (by omega)]
+    omega
+
+theorem gp13_gles3_dl_bounds_iff (n : Int) (h0 : -1000000 ≤ n) (h1 : n ≤ 1000000) :
+    game_metal_depth_guard_g13_gles3_dl_bounds_typed n = 1 ↔ (40 ≤ n ∧ n ≤ 524288) := by
+  unfold game_metal_depth_guard_g13_gles3_dl_bounds_typed
+  rw [wrap_id n (by omega) (by omega), wrap_id 40 (by decide) (by decide), wrap_id 524288 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp13_gamepad_mask_bounds (m : Int) (h0 : -100000 ≤ m) (h1 : m ≤ 100000) :
+    0 ≤ game_metal_depth_guard_g13_gamepad_mask_valid_typed m ∧
+    game_metal_depth_guard_g13_gamepad_mask_valid_typed m ≤ 31 := by
+  unfold game_metal_depth_guard_g13_gamepad_mask_valid_typed
+  rw [wrap_id m (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 31 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+-- ===========================================================================
+-- G-P14: Multi-Game Signed AGMP1 Remote & PWA Guards (lib/game/remote_agmp_guard.aln)
+-- ===========================================================================
+
+theorem gp14_remote_game_id_valid_iff (idx : Int) (h0 : -1000 ≤ idx) (h1 : idx ≤ 1000) :
+    game_remote_agmp_guard_g14_remote_game_id_valid_typed idx = 1 ↔ (0 ≤ idx ∧ idx ≤ 6) := by
+  unfold game_remote_agmp_guard_g14_remote_game_id_valid_typed
+  rw [wrap_id idx (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 6 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp14_remote_seq_monotonic_rejects_replay (prev next : Int)
+    (hp0 : 0 ≤ prev) (hp1 : prev ≤ 1000000000)
+    (hn0 : -1000000000 ≤ next) (hn1 : next ≤ 2000000000) :
+    game_remote_agmp_guard_g14_remote_seq_monotonic_typed prev next = 1 ↔ (prev < next ∧ next ≤ prev + 1024) := by
+  unfold game_remote_agmp_guard_g14_remote_seq_monotonic_typed
+  rw [wrap_id prev (by omega) (by omega), wrap_id next (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 1000000000 (by decide) (by decide)]
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+  have hnot : ¬ (prev < 0 ∨ prev > 1000000000) := by omega
+  simp only [hnot, ↓reduceDIte]
+  rw [add_id prev 1024 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      wrap_id (prev + 1024) (by omega) (by omega)]
+  split <;> omega
+
+theorem gp14_remote_sig_len_exact (n : Int) (h0 : -1000 ≤ n) (h1 : n ≤ 1000) :
+    game_remote_agmp_guard_g14_remote_sig_len_typed n = 1 ↔ n = 64 := by
+  unfold game_remote_agmp_guard_g14_remote_sig_len_typed
+  rw [wrap_id n (by omega) (by omega), wrap_id 64 (by decide) (by decide)]
+  split <;> omega
+
+theorem gp14_remote_payload_cap_iff (n : Int) (h0 : -100000 ≤ n) (h1 : n ≤ 100000) :
+    game_remote_agmp_guard_g14_remote_payload_cap_typed n = 1 ↔ (1 ≤ n ∧ n ≤ 4096) := by
+  unfold game_remote_agmp_guard_g14_remote_payload_cap_typed
+  rw [wrap_id n (by omega) (by omega), wrap_id 1 (by decide) (by decide), wrap_id 4096 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp14_remote_session_match_iff (lsid rsid : Int)
+    (hl0 : -1000000 ≤ lsid) (hl1 : lsid ≤ 1000000)
+    (hr0 : -1000000 ≤ rsid) (hr1 : rsid ≤ 1000000) :
+    game_remote_agmp_guard_g14_remote_session_match_typed lsid rsid = 1 ↔ (0 < lsid ∧ lsid = rsid) := by
+  unfold game_remote_agmp_guard_g14_remote_session_match_typed
+  rw [wrap_id lsid (by omega) (by omega), wrap_id rsid (by omega) (by omega), wrap_id 0 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp14_pwa_icon_size_valid_bounds (px : Int) (h0 : -10000 ≤ px) (h1 : px ≤ 10000) :
+    game_remote_agmp_guard_g14_pwa_icon_size_valid_typed px = 1 → (180 ≤ px ∧ px ≤ 512) := by
+  unfold game_remote_agmp_guard_g14_pwa_icon_size_valid_typed
+  rw [wrap_id px (by omega) (by omega), wrap_id 180 (by decide) (by decide),
+      wrap_id 192 (by decide) (by decide), wrap_id 512 (by decide) (by decide)]
+  simp only [Bool.or_eq_true, decide_eq_true_eq]
+  split <;> omega
+
+theorem gp14_bloom_reduced_pct_bounds (r : Int) (h0 : -100 ≤ r) (h1 : r ≤ 100) :
+    45 ≤ game_remote_agmp_guard_g14_bloom_reduced_pct_typed r ∧
+    game_remote_agmp_guard_g14_bloom_reduced_pct_typed r ≤ 100 := by
+  unfold game_remote_agmp_guard_g14_bloom_reduced_pct_typed
+  rw [wrap_id r (by omega) (by omega), wrap_id 1 (by decide) (by decide)]
+  split <;> omega
+
 end GameProofs
 
 -- ===========================================================================
@@ -1379,3 +1535,18 @@ end GameProofs
 #print axioms GameProofs.gp12_clamp_shield_hp_bounds
 #print axioms GameProofs.gp12_boss_max_hp_bounds
 #print axioms GameProofs.gp12_clamp_bolt_count_and_pwa_bounds
+#print axioms GameProofs.gp13_depth32_u16_valid_iff
+#print axioms GameProofs.gp13_metal_vert_cap_bounds
+#print axioms GameProofs.gp13_audio_pcm_frames_bounds
+#print axioms GameProofs.gp13_audio_sr_clamp_bounds
+#print axioms GameProofs.gp13_sfx_freq_hz_audible_bounds
+#print axioms GameProofs.gp13_game_slot_mod_bounds
+#print axioms GameProofs.gp13_gles3_dl_bounds_iff
+#print axioms GameProofs.gp13_gamepad_mask_bounds
+#print axioms GameProofs.gp14_remote_game_id_valid_iff
+#print axioms GameProofs.gp14_remote_seq_monotonic_rejects_replay
+#print axioms GameProofs.gp14_remote_sig_len_exact
+#print axioms GameProofs.gp14_remote_payload_cap_iff
+#print axioms GameProofs.gp14_remote_session_match_iff
+#print axioms GameProofs.gp14_pwa_icon_size_valid_bounds
+#print axioms GameProofs.gp14_bloom_reduced_pct_bounds

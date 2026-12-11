@@ -106,7 +106,7 @@ Run the full AlienGames pure unit test suite, site builder, and headless Wasm32 
 make test-game
 ```
 
-Run the Lean 4 formal verification gate (re-extracts `GameExtracted.lean` from the 13 pure leaf modules in `lib/game/` and verifies all 90 theorems with `-DwarningAsError=true`, zero `sorry`, and standard axioms only):
+Run the Lean 4 formal verification gate (re-extracts `GameExtracted.lean` from the 15 pure leaf modules in `lib/game/` and verifies all 105 theorems with `-DwarningAsError=true`, zero `sorry`, and standard axioms only):
 
 ```bash
 make verify-game
@@ -127,7 +127,7 @@ node bench/games/run_all_benchmarks.mjs
 
 ## Formal Verification (`make verify-game`)
 
-Thirteen pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `lib/game/agin_frame.aln`, `lib/game/agdl_frame.aln`, `lib/game/agst_frame.aln`, `lib/game/agmp_guard.aln`, `lib/game/rollback.aln`, `lib/game/math3d_guard.aln`, `lib/game/net_frame_guard.aln`, `lib/game/audio_guard.aln`, `lib/game/cam3d_guard.aln`, `lib/game/lockstep_guard.aln`, `lib/game/agmp_v2_guard.aln`, `lib/game/depth3d_guard.aln`) are mechanically extracted into `bench/verify/game/GameExtracted.lean` and proved in Init-only Lean 4 (`bench/verify/game/GameProofs.lean`, checked by `bench/verify/game/check-game-extraction.aln`):
+Fifteen pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `lib/game/agin_frame.aln`, `lib/game/agdl_frame.aln`, `lib/game/agst_frame.aln`, `lib/game/agmp_guard.aln`, `lib/game/rollback.aln`, `lib/game/math3d_guard.aln`, `lib/game/net_frame_guard.aln`, `lib/game/audio_guard.aln`, `lib/game/cam3d_guard.aln`, `lib/game/lockstep_guard.aln`, `lib/game/agmp_v2_guard.aln`, `lib/game/depth3d_guard.aln`, `lib/game/metal_depth_guard.aln`, `lib/game/remote_agmp_guard.aln`) are mechanically extracted into `bench/verify/game/GameExtracted.lean` and proved in Init-only Lean 4 (`bench/verify/game/GameProofs.lean`, checked by `bench/verify/game/check-game-extraction.aln`):
 
 - **Fixed-Timestep Accumulator (`G-P1`):** Proves sub-step clamping (`0 <= steps <= max_sub`), accumulator remainder bounds (`0 <= next_accum < fixed_dt`), `alpha_q16` bounds (`[0, 65535]`), and zero 61-bit fixnum overflow.
 - **Wire-Protocol Frame Safety (`G-P2`):** Proves `AGIN v1`, `AGDL v1`, and `AGST v1` header/alignment/record-length bounds and padding invariants.
@@ -141,6 +141,8 @@ Thirteen pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `
 - **Cross-ISA Replay & Rollback Ring Invariants (`G-P10`):** Proves modular 16-slot ring bounds, bounded replay wire length (`<= 3008` bytes), clamped step `dt_us` (`[1000, 50000]`), nonzero seed normalization, rollback horizon monotonicity (`<= 16`), and `FramePacer` ring bounds (`[16, 240]`).
 - **`AGMP v2` Reactive Branch, Telemetry Alias & Desugaring Safety (`G-P11`):** Proves named telemetry alias slots lie in `[0, 6]`, reactive `when`/`cond` recursion depth stays `<= 28`, branch fuel deduction strictly descends under `250000`, `lerp` (`11 + na + nb + nt`) and `pulse` (`13 + nf + nlo + nhi`) desugaring node costs stay strictly bounded, and commit generation counters stay positive and non-wrapping.
 - **WebGL2 Hardware Z-Buffer, Point-Light & Boss Arena Guards (`G-P12`):** Proves 16-bit depth quantization stays inside `[1, 65535]`, strict near/far depth ordering, positive bounded point-light radii (`2*r < vw`), shield HP `[0, 64]`, deterministic boss tier max HP `[56, 1640]`, active bolt caps `[0, 28]`, and PWA offline cache entry caps `[1, 128]`.
+- **Native Metal Z32 / GLES3 Depth-Stencil, Audio & Gamepad Guards (`G-P13`):** Proves `z16` Z-pass classification `[1, 65535]`, triangle vertex buffer cap `<= 49152`, native PCM chunk `[64, 16384]` frames, sample rate clamp `[8000, 96000]` Hz, audible Nyquist-safe FM SFX frequencies `[315, 3260]` Hz, overflow-safe 3-game native switcher slot `[0, 2]`, `AGDL v1` native length bounds `[40, 524288]`, and canonical 5-bit Gamepad API bitmask `[0, 31]`.
+- **Multi-Game Signed `AGMP1` Remote & PWA Guards (`G-P14`):** Proves 7-game remote dispatch index `[0, 6]`, strict monotonic anti-replay sequence acceptance (`prev < next <= prev + 1024`), exact 64-byte Ed25519 signature length, bounded source payload `[1, 4096]`, positive session-ID matching, valid PNG PWA icon sizes `{180, 192, 512}`, and reduced-motion bloom percentage `[45, 100]`.
 
 ## Writing a New Game
 
