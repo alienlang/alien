@@ -728,12 +728,13 @@
              (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst (list (put fit61-m d0 t) alloc-m fstore1) tmp-id acc-keep nchg-keep))
 
             ((and (fx= c2 108) (equal opstr "l.loadx") (pairp args))
-             (let ((lxf (xa-air-opt-l-fold-loadx-inst dsts args facts isrc attrs ci64-m)))
+             (let* ((lxf0 (xa-air-opt-l-fold-loadx-inst dsts args facts isrc attrs ci64-m))
+                    (lxf (if (null lxf0) (xa-word-l-fold-loadx-add dsts args facts isrc attrs def-m) lxf0)))
                (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
                  (if (null lxf) acc-keep (xa-air-opt-l-sr-acc insts i lxf acc chg t)) (or nchg-keep (not (null lxf))))))
-
-            ;; Unsigned i64 div/rem by positive constant
-            ((and (fx= c2 117) (equal (str (xa-air-v-dst-type (car dsts))) "i64") (or (equal opstr "l.udiv") (equal opstr "l.urem"))
+            ;; Unsigned i64 div/rem/umulh by constant
+            ((and (fx= c2 117) (equal (str (xa-air-v-dst-type (car dsts))) "i64")
+                  (or (equal opstr "l.udiv") (equal opstr "l.urem") (equal opstr "l.umulh"))
                   (pairp args) (pairp (cdr args))
                   (equal (str (xa-air-v-op-type (nth 0 args) valtbl)) "i64"))
              (xa-air-opt-l-sr-unsigned-divrem insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst
@@ -745,18 +746,15 @@
                   (equal (str (xa-air-v-op-type (nth 0 args) valtbl)) "i64"))
              (xa-air-opt-l-sr-signed-divrem insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1
                tmp-id acc chg acc-keep nchg-keep d0 dsts opstr args facts isrc attrs fit61-m alloc-m fstore1))
-
             ;; Binary raw integer arithmetic / bitwise / shifts
             ((and (equal (str (xa-air-v-dst-type (car dsts))) "i64") (pairp args) (pairp (cdr args)) (xa-air-opt-l-bin-op-p opstr))
              (xa-air-opt-l-sr-binop insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
                acc chg acc-keep nchg-keep d0 dsts opstr args facts isrc attrs ins fit61-m alloc-m fstore1))
-
             ;; Overflow ops tag0 propagation
             ((and (or (equal opstr "l.add.ovf") (equal opstr "l.sub.ovf") (equal opstr "l.mul.ovf"))
                   (pairp args) (pairp (cdr args)))
              (xa-air-opt-l-sr-overflow insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
                acc-keep nchg-keep opstr args d0))
-
             ;; Integer comparisons (incl. l.eq/l.ne (l.val.bits (l.select flag t nil)) 7)
             ((and (pairp args) (pairp (cdr args)) (xa-air-opt-l-cmp-op-p opstr))
              (xa-air-opt-l-sr-compare insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1
@@ -913,6 +911,9 @@
                     (> d 0) (< d 18446744073709551616)))
          (is-rem (equal opstr "l.urem")))
     (cond
+      ((equal opstr "l.umulh")
+       (xa-word-l-sr-umulh-step insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
+         acc chg acc-keep nchg-keep d0 dsts a0 a1 ca cb facts isrc attrs fit61-m alloc-m fstore1))
       ((not d-ok)
        (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc-keep nchg-keep))
       ((and (not (null ca)) (numberp (cdr ca)) (not (f64p (cdr ca)))

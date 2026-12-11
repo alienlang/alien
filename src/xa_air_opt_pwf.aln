@@ -2672,6 +2672,7 @@
                ((and (or (equal op "l.val.bits") (equal op "h.refine"))
                      (pairp args) (eq (xa-air-v-op-tag (car args)) 'var) (has cm (xa-air-v-op-arg1 (car args))))
                 (put cm dn (get cm (xa-air-v-op-arg1 (car args)))))
+               ((equal op "call.rt") (xa-word-kd-caller-u64-const dn args cm))
                (t cm))))
       (xa-air-opt-kd-caller-consts insts (fx+ i 1) n ncm))))
 

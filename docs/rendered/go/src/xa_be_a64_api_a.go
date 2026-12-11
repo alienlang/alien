@@ -2203,6 +2203,10 @@ func xaBeA64SvNomvSafeP(xs any) any {
 			alEqual(nth(2, ins), 28) &&
 			alEqual(nth(3, ins), 224)) {
 			return nil
+		} else if ((alEq(op, alSym("ldp-off")) || alEq(op, alSym("stp-off"))) &&
+			alEqual(nth(3, ins), 28) &&
+			(alEqual(nth(4, ins), 27) || alEqual(nth(4, ins), 28))) {
+			return nil
 		} else if ((alEq(op, alSym("str-x")) || alEq(op, alSym("stur-x"))) &&
 			alEqual(nth(2, ins), 28) &&
 			alEqual(nth(3, ins), 224) &&

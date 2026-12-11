@@ -2663,7 +2663,8 @@
          (wr (xa-air-opt-kd-walk rpo blocks blkidx rn valtbl pred-m back-m spec-m hdr-in-m st0 (map) (map) (map) (map) (map))))
     (if (fx= (map-len back-m) 0)
       wr
-      (let ((cr (xa-air-opt-kd-check-hdrs (map-keys back-m) blocks (nth 4 wr) (nth 5 wr) (nth 6 wr) entry-seed step (map) t)))
+      (let* ((init-m (if (null entry-seed) (map) (put (map) 0 entry-seed)))
+             (cr (xa-air-opt-kd-check-hdrs (map-keys back-m) blocks (nth 4 wr) (nth 5 wr) (nth 6 wr) entry-seed step init-m t)))
         (cond
           ((car cr) wr)
           ((fx>= step 9) nil)
@@ -2699,7 +2700,7 @@
                ((and (equal (str (xa-air-v-dst-type (car dsts))) "i64")
                      (pairp rv) (= (car rv) (cdr rv))
                      (xa-air-l-fixnum-fits (car rv))
-                     (xa-air-opt-kb-int-op-p opstr)
+                     (or (xa-air-opt-kb-int-op-p opstr) (equal opstr "l.val.bits"))
                      (not (xa-air-opt-kb-const-form-p ins (car rv))))
                 (xa-air-mk-inst dsts "l.add" (list (list 'imm-i (car rv)) (list 'imm-i 0))
                   (xa-air-inst-facts ins) (xa-air-inst-src ins) nil))
@@ -2731,7 +2732,9 @@
 (def xa-air-opt-kd-fn-seeded (fn entry-seed)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks)))
-    (if (or (fx= nb 0) (not (xa-air-opt-kd-has-div-blks blocks 0 nb)))
+    (if (or (fx= nb 0)
+            (and (not (xa-air-opt-kd-has-div-blks blocks 0 nb))
+                 (or (null entry-seed) (not (xa-air-opt-loop-enabled-p fn)) (fx> nb 128))))
       fn
       (let* ((valtbl (xa-air-fn-valtbl fn))
              (blkidx (xa-air-fn-blkidx fn))
@@ -2744,7 +2747,7 @@
              (pred-m (xa-air-opt-kd-preds rpo blocks blkidx (map)))
              (hdr0 (if (null entry-seed) (map) (put (map) 0 entry-seed)))
              (wr (xa-air-opt-kd-fp rpo blocks blkidx rn valtbl pred-m back-m spec-m entry-seed hdr0 1)))
-        (if (or (null wr) (and (fx= (map-len (nth 1 wr)) 0) (fx= (map-len (nth 2 wr)) 0)))
+        (if (or (null wr) (and (null entry-seed) (fx= (map-len (nth 1 wr)) 0) (fx= (map-len (nth 2 wr)) 0)))
           fn
           (let ((rw (xa-air-opt-kd-rw-blks rpo blocks (nth 3 wr) (nth 0 wr) (nth 1 wr) (nth 2 wr) (map) nil)))
             (cond
@@ -2968,7 +2971,7 @@
            (li (xa-air-opt-licm-loop-info h hm preds-m rn rpo bm blocks blkidx valtbl))
            (bids (nth 1 li))
            (pre (nth 2 li)))
-      (if (or (null pre) (not (xa-air-opt-lh-loop-safe-p bids bm)))
+      (if (or (null pre) (and (numberp pre) (has hm pre)) (not (xa-air-opt-lh-loop-safe-p bids bm)))
         (xa-air-opt-lh-loops (cdr hdrs) hm preds-m rn rpo blocks blkidx valtbl bm entry-ins id chg)
         (let* ((cr (xa-air-opt-lh-count-blks bids bm (map) nil))
                (pr (xa-air-opt-lh-pick-n (cdr cr) (car cr) valtbl 4 id (map) nil))

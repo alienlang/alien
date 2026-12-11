@@ -3026,56 +3026,21 @@ pub fn xa_air_opt_l_sc_params_loop(bparams: Val, j: Val, edges: Val, bp_set: Val
         let pty = xa_air_v_param_type(p);
         let pfacts = xa_air_v_param_facts(p);
         let vfacts = xa_air_v_val_facts(pname, valtbl);
-        let rep = if (al_truthy(&(xa_air_opt_l_sc_protected_fact_p(pfacts))) ||
-                al_truthy(&(xa_air_opt_l_sc_protected_fact_p(vfacts)))) {
-            None
-        } else {
-            xa_air_opt_l_sc_check_param(edges, j, pname, None)
-        };
-        let root_op = if ((!rep.is_none()) && (!bp_set.contains_key(rep))) {
-            xa_air_opt_subst_resolve(vec![sym("var"), rep], subst, 0)
-        } else {
-            None
-        };
-        let root_nm = (if (pairp(root_op) && al_eq(head(root_op), sym("var"))) { head(tail(root_op)) } else { None });
-        let ve = if ((!root_nm.is_none()) && (!bp_set.contains_key(root_nm))) {
-            valtbl.get(root_nm)
-        } else {
-            None
-        };
-        let def_rpo = (if ve.is_none() { None } else { xa_air_opt_rn_get(rpo_num, nth(3, ve)) });
-        let ok = if (!ve.is_none()) {
-            if (!def_rpo.is_none()) {
-                if (def_rpo < b_rpo) {
-                    if al_truthy(&(xa_air_type_eq_p(pty, nth(1, ve)))) {
-                        if al_truthy(&(xa_air_opt_l_sc_facts_compat_p(pfacts, nth(2, ve)))) {
-                            if al_truthy(&(xa_air_opt_l_sc_facts_compat_p(vfacts, nth(2, ve)))) {
-                                (
-                                    (!(al_truthy(&(xa_air_opt_tags_has_p(nth(2, ve), "unique"))))) &&
-                                    (
-                                        (!(al_truthy(&(xa_air_opt_tags_has_p(nth(2, ve), "young"))))) &&
-                                        (!(al_truthy(&(xa_air_v_val_immutable_p(root_nm, valtbl, orig_blocks)))))
-                                    )
-                                )
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if al_truthy(&(ok)) {
+        let root_op = xa_word_l_sc_resolve_param(
+            pname,
+            pty,
+            pfacts,
+            vfacts,
+            edges,
+            j,
+            bp_set,
+            b_rpo,
+            rpo_num,
+            valtbl,
+            orig_blocks,
+            subst
+        );
+        if (!root_op.is_none()) {
             xa_air_opt_l_sc_params_loop(tail(bparams), al_wrap((j + 1)), edges, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, kept_acc, cons(None, mask_acc), map_put(subst, pname, root_op), true)
         } else {
             xa_air_opt_l_sc_params_loop(tail(bparams), al_wrap((j + 1)), edges, bp_set, b_rpo, rpo_num, valtbl, orig_blocks, cons(p, kept_acc), cons(true, mask_acc), subst, any_drop)
@@ -4385,7 +4350,7 @@ pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
 /// strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 /// reduction folds the branches they decide.
 pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
-    let fn_ = xa_air_opt_l_dom_prop_fn(xa_air_opt_kd_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0)))));
+    let fn_ = xa_word_l_cse_addc_fn(xa_air_opt_l_dom_prop_fn(xa_air_opt_kd_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0))))));
     let blocks0 = xa_air_fn_blocks(fn_);
     let valtbl0 = xa_air_fn_valtbl(fn_);
     let blkidx0 = xa_air_fn_blkidx(fn_);

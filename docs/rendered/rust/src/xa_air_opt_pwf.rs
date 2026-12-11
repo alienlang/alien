@@ -4474,7 +4474,7 @@ fn xa_air_opt_kd_caller_consts(insts: Vec<Val>, i: i64, n: i64, cm: Val) -> Val 
         } } else { (if (((op == "l.val.bits") || (op == "h.refine")) &&
             pairp(args) &&
             al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
-            cm.contains_key(xa_air_v_op_arg1(head(args)))) { map_put(cm, dn, cm.get(xa_air_v_op_arg1(head(args)))) } else { cm }) }) }) }) }) });
+            cm.contains_key(xa_air_v_op_arg1(head(args)))) { map_put(cm, dn, cm.get(xa_air_v_op_arg1(head(args)))) } else { (if (op == "call.rt") { xa_word_kd_caller_u64_const(dn, args, cm) } else { cm }) }) }) }) }) }) });
         xa_air_opt_kd_caller_consts(insts, al_wrap((i + 1)), n, ncm)
     }
 }

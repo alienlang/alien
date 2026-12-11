@@ -3564,21 +3564,7 @@ export function xaAirOptLoopFactor(lp: unknown, iv: unknown, fx: unknown): unkno
     blocks,
     [null, null, null]
   );
-  if (((xaListLen(bids) > 4n) ||
-    (n > 16n) ||
-    al_truthy(nth(0n, sum_2)) ||
-    al_truthy(nth(1n, sum_2)) ||
-    al_truthy(nth(2n, sum_2)))) {
-    return 0n;
-  } else if ((!(al_truthy(xaAirOptLoopNoColdP(bids, blocks))))) {
-    return 0n;
-  } else if ((!(al_truthy(xaAirOptLoopClosedP(bids, al_vec_ref(lp, 0n), al_vec_ref(lp, 1n), blocks, al_vec_ref(fx, 1n)))))) {
-    return 0n;
-  } else if ((n <= 10n)) {
-    return 4n;
-  } else {
-    return 2n;
-  }
+  return xaWordLoopUnrollFactor(bids, blocks, n, sum_2, lp, fx);
 }
 
 /** Clones the loop `f` times: returns (copies . taken) with copies a list of #(blocks bmap vmap). */
@@ -3604,7 +3590,14 @@ export function xaAirOptLoopUnrollCopy(cl: unknown, nextHn: unknown, lp: unknown
   const tref = nth((al_truthy(al_vec_ref(iv, 11n)) ? 2n : 1n), xaAirTermArgs(xaAirBlkTerm(hb)));
   const hb2 = (
     (cu === null)
-      ? xaAirOptLoopWith(hb, xaAirBlkInsts(hb), xaAirOptLoopJump(tref))
+      ? xaAirMkBlk(
+        -1n,
+        xaAirBlkName(hb),
+        xaWordLoopStripRangeParams(xaAirBlkParams(hb), null),
+        xaAirBlkInsts(hb),
+        xaAirOptLoopJump(tref),
+        xaAirBlkAttrs(hb)
+      )
       : xaAirOptLoopUnrollHead(hb, tref, lp, iv, vmap, lm, cu)
   );
   const b0 = xaAirOptLoopReplaceNamed(al_vec_ref(cl, 0n), hn, hb2, null);
@@ -4100,7 +4093,9 @@ export function xaAirOptLoopPhases(fn: unknown): unknown {
   const fx0 = xaAirOptLoopFcx(fn);
   const f0 = ((fx0 === null) ? fn : xaAirOptLoopPropFactsFx(fn, fx0));
   const p1 = xaAirOptLoopPhaseC(sym("bce"), f0, new Map(), 0n, 6n, (al_eq(f0, fn) ? cons(fn, fx0) : null));
-  const f1 = ((nth(2n, p1) > 0n) ? xaAirOptLFnCore(nth(0n, p1)) : nth(0n, p1));
+  const f1a = ((nth(2n, p1) > 0n) ? xaAirOptLFnCore(nth(0n, p1)) : nth(0n, p1));
+  const f1b = ((nth(2n, p1) > 0n) ? xaWordLBceSarFn(f1a) : f1a);
+  const f1 = (al_eq(f1b, f1a) ? f1a : xaAirOptLFnCore(f1b));
   const noVec = xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec");
   const pv = (
     al_truthy(noVec)
@@ -4143,7 +4138,7 @@ export function xaAirOptLoopFn(fn: unknown): unknown {
     if ((nth(1n, r) === 0n)) {
       return fn;
     } else {
-      return xaAirOptLicmFn(xaAirOptLFnCore(nth(0n, r)));
+      return xaWordLoopPostOpt(nth(0n, r));
     }
   }
 }

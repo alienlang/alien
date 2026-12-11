@@ -3196,7 +3196,7 @@ fun xaBeX64TryMulMulh(ins0: Any?, ins1: Any?, ctx: Any?, st: Any?): Any? {
                 val loXloc = xaBeX64VregLoc(xaAirVDstName(loD), locMap, vmap, fr)
                 val hiXloc = xaBeX64VregLoc(xaAirVDstName(hiD), locMap, vmap, fr)
                 if (loXloc == hiXloc) {
-                    return null
+                    error("xa-be-x64-try-mul-mulh: fused lo/hi share location")
                 } else {
                     val mulOp = if ((if (fwdP != null) op1 else op0) == "l.umulh") 63L else 64L
                     return xaBeX64EmitMulWide(mulOp, x0, y0, loXloc, hiXloc, locMap, vmap, fr, dataMap, st)
@@ -3273,6 +3273,7 @@ fun xaBeX64LowerBlkInsts(insts: Any?, i: Any?, n: Any?, bstart: Any?, airFn: Any
         val ins1 = if (hasNext != null) xaAirVInstAt(insts, i + 1L) else null
         val vfused = if (hasNext != null && c0 == 118L) xaBeX64TryVloadWiden(ins, ins1, ctx, st) else null
         val rot = if (hasNext != null && c0 == 108L && c2 == 115L) xaBeX64TryRotate(insts, i, n, airFn, ctx, st) else null
+        val adc = if (hasNext != null && c0 == 108L && c2 == 97L && opstr == "l.add.c") xaBeX64TryAddcAdc(insts, i, n, ctx, st) else null
         val lek = if (hasNext != null && c0 == 108L && c2 == 108L) xaBeX64FusibleLoadExtKind(ins, ins1, ctx[8]) else null
         val tsSt = if (hasNext != null && c0 == 108L && c2 == 116L) xaBeX64TryTruncStore(ins, ins1, ctx, st) else null
         when {
@@ -3284,6 +3285,9 @@ fun xaBeX64LowerBlkInsts(insts: Any?, i: Any?, n: Any?, bstart: Any?, airFn: Any
             }
             rot != null -> {
                 return xaBeX64LowerBlkInsts(insts, i + 3L, n, bstart, airFn, ctx, rot)
+            }
+            adc != null -> {
+                return xaBeX64LowerBlkInsts(insts, i + 4L, n, bstart, airFn, ctx, adc)
             }
             vfused != null -> {
                 return xaBeX64LowerBlkInsts(insts, i + 2L, n, bstart, airFn, ctx, vfused)
@@ -3317,7 +3321,7 @@ fun xaBeX64LowerBlkInsts(insts: Any?, i: Any?, n: Any?, bstart: Any?, airFn: Any
                 return xaBeX64LowerBlkInsts(insts, i + 2L, n, bstart, airFn, ctx, st1)
             }
             else -> {
-                val mmSt = if (hasNext != null && c0 == 108L && (c2 == 109L || c2 == 117L)) xaBeX64TryMulMulh(ins, ins1, ctx, st) else null
+                val mmSt = if ((i + 1L) < n && c0 == 108L && (c2 == 109L || c2 == 117L)) xaBeX64TryMulMulh(ins, xaAirVInstAt(insts, i + 1L), ctx, st) else null
                 if (mmSt != null) {
                     return xaBeX64LowerBlkInsts(insts, i + 2L, n, bstart, airFn, ctx, mmSt)
                 } else {

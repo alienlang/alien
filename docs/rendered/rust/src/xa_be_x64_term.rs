@@ -2917,7 +2917,7 @@ pub fn xa_be_x64_try_mul_mulh(ins0: Val, ins1: Val, ctx: Val, st: Val) -> Val {
                 let lo_xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(lo_d), loc_map, vmap, fr);
                 let hi_xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(hi_d), loc_map, vmap, fr);
                 if (lo_xloc == hi_xloc) {
-                    None
+                    panic!("{}", "xa-be-x64-try-mul-mulh: fused lo/hi share location");
                 } else {
                     let mul_op = (if ((if al_truthy(&(fwd_p)) { op1 } else { op0 }) == "l.umulh") { 63 } else { 64 });
                     xa_be_x64_emit_mul_wide(mul_op, x0, y0, lo_xloc, hi_xloc, loc_map, vmap, fr, data_map, st)
@@ -3018,6 +3018,11 @@ pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
         } else {
             None
         };
+        let adc = if (al_truthy(&(has_next)) && (c0 == 108) && (c2 == 97) && (opstr == "l.add.c")) {
+            xa_be_x64_try_addc_adc(insts, i, n, ctx, st)
+        } else {
+            None
+        };
         let lek = if (al_truthy(&(has_next)) && (c0 == 108) && (c2 == 108)) {
             xa_be_x64_fusible_load_ext_kind(ins, ins1, al_at(ctx, 8))
         } else {
@@ -3034,6 +3039,8 @@ pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
             xa_be_x64_lower_blk_insts(insts, al_wrap((i + 1)), n, bstart, air_fn, ctx, xa_be_x64_emit_rmw(rmw, ctx, st))
         } else if (!rot.is_none()) {
             xa_be_x64_lower_blk_insts(insts, al_wrap((i + 3)), n, bstart, air_fn, ctx, rot)
+        } else if (!adc.is_none()) {
+            xa_be_x64_lower_blk_insts(insts, al_wrap((i + 4)), n, bstart, air_fn, ctx, adc)
         } else if (!vfused.is_none()) {
             xa_be_x64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, vfused)
         } else if (!ts_st.is_none()) {
@@ -3071,8 +3078,8 @@ pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
             };
             xa_be_x64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, st1)
         } else {
-            let mm_st = if (al_truthy(&(has_next)) && (c0 == 108) && ((c2 == 109) || (c2 == 117))) {
-                xa_be_x64_try_mul_mulh(ins, ins1, ctx, st)
+            let mm_st = if ((al_wrap((i + 1)) < n) && (c0 == 108) && ((c2 == 109) || (c2 == 117))) {
+                xa_be_x64_try_mul_mulh(ins, xa_air_v_inst_at(insts, al_wrap((i + 1))), ctx, st)
             } else {
                 None
             };
