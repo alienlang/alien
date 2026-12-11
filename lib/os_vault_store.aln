@@ -63,6 +63,7 @@
     vlt-store-init-new
     vlt-store-unlock
     vlt-store-lock-wipe!
+    vlt-store-session-slot-live-p
     vlt-store-rotate-passphrase!
     vlt-store-rotate-passphrase-ex!
     vlt-store-list-entries
@@ -673,6 +674,10 @@
                                  (vaultunlockedsession-img sess)
                                  (vaultunlockedsession-img-sha256 sess)
                                  nil (vaultunlockedsession-policy sess) t)))
+
+  ;; True iff the unlocked session has not been locked/wiped (vmk_slot still live).
+  (def vlt-store-session-slot-live-p ((sess VaultUnlockedSession)) -> bool
+    (not (vaultunlockedsession-wiped sess)))
 
   ;; Ensure session is live (not wiped) and backend is STORE-READY.
   (def- check-live-session ((be VaultSlotBackend) (sess VaultUnlockedSession)) -> (res/Result bool str)
