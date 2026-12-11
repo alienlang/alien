@@ -22,6 +22,10 @@
   (def- clamp255 ((x i64)) -> i64
     (cond ((fx= (fxand x -256) 0) x) ((fx< x 0) 0) (t 255)))
 
+  ;; Clamps dequantized IDCT coefficient to [-2^35, 2^35] (16x wider than int32) to prevent 61-bit fixnum wraparound.
+  (def- clamp-coef ((x i64)) -> i64
+    (cond ((fx> x 34359738368) 34359738368) ((fx< x -34359738368) -34359738368) (t x)))
+
   ;; Packs four unsigned bytes (p0..p3) into a signed 32-bit i32 word for i32-vec-set.
   (def- pack4-i32 ((p0 i64) (p1 i64) (p2 i64) (p3 i64)) -> i64
     (fxor (fxor p0 (fxshl p1 8))
@@ -102,7 +106,7 @@
 
   ;; Writes 1x1 scaled IDCT sample (divisor 8) for block (bx, by) into packed 4-px-per-i32 dst.
   (def idct-1x1-i32! ((dc-dequant i64) (dst !i32-vec) (bx i64) (by i64) (stride4 i64)) -> !i32-vec
-    (let* ((v (clamp255 (fx+ 128 (fxshr (fx+ dc-dequant 4) 3))))
+    (let* ((v (clamp255 (fx+ 128 (fxshr (fx+ (clamp-coef dc-dequant) 4) 3))))
            (wi (fx+ (fx* by stride4) (fxshr bx 2)))
            (sh (fxshl (fxand bx 3) 3))
            (old (fxand (i32-vec-ref dst wi) 4294967295))
@@ -112,9 +116,9 @@
   ;; Pass 1 of exact IJG jpeg_idct_2x2 on one column c in {0, 1, 3, 5, 7}: reads st[16+c..], writes st[80+c..].
   (def- idct-2x2-col! ((st !i64-vec) (c i64)) -> !i64-vec
     (let* ((sc (fx+ 16 c)) (wb (fx+ 80 c))
-           (d0 (i64-vec-ref st sc)) (d1 (i64-vec-ref st (fx+ sc 8)))
-           (d3 (i64-vec-ref st (fx+ sc 24))) (d5 (i64-vec-ref st (fx+ sc 40)))
-           (d7 (i64-vec-ref st (fx+ sc 56))))
+           (d0 (clamp-coef (i64-vec-ref st sc))) (d1 (clamp-coef (i64-vec-ref st (fx+ sc 8))))
+           (d3 (clamp-coef (i64-vec-ref st (fx+ sc 24)))) (d5 (clamp-coef (i64-vec-ref st (fx+ sc 40))))
+           (d7 (clamp-coef (i64-vec-ref st (fx+ sc 56)))))
       (if (fx= (fxor (fxor d1 d3) (fxor d5 d7)) 0)
         (let* ((dc (fxshl d0 2)) ((s1 !i64-vec) (i64-vec-set st wb dc)))
           (i64-vec-set s1 (fx+ wb 8) dc))
@@ -167,9 +171,10 @@
   ;; Pass 1 of exact IJG jpeg_idct_4x4 on column c in {0, 1, 2, 3, 5, 6, 7}: reads st[16+c..], writes st[80+c..].
   (def- idct-4x4-col! ((st !i64-vec) (c i64)) -> !i64-vec
     (let* ((sc (fx+ 16 c)) (wb (fx+ 80 c))
-           (d0 (i64-vec-ref st sc)) (d1 (i64-vec-ref st (fx+ sc 8)))
-           (d2 (i64-vec-ref st (fx+ sc 16))) (d3 (i64-vec-ref st (fx+ sc 24)))
-           (d5 (i64-vec-ref st (fx+ sc 40))) (d6 (i64-vec-ref st (fx+ sc 48))) (d7 (i64-vec-ref st (fx+ sc 56))))
+           (d0 (clamp-coef (i64-vec-ref st sc))) (d1 (clamp-coef (i64-vec-ref st (fx+ sc 8))))
+           (d2 (clamp-coef (i64-vec-ref st (fx+ sc 16)))) (d3 (clamp-coef (i64-vec-ref st (fx+ sc 24))))
+           (d5 (clamp-coef (i64-vec-ref st (fx+ sc 40)))) (d6 (clamp-coef (i64-vec-ref st (fx+ sc 48))))
+           (d7 (clamp-coef (i64-vec-ref st (fx+ sc 56)))))
       (if (fx= (fxor (fxor (fxor d1 d2) (fxor d3 d5)) (fxor d6 d7)) 0)
         (let* ((dc (fxshl d0 2))
                ((s1 !i64-vec) (i64-vec-set st wb dc)) ((s2 !i64-vec) (i64-vec-set s1 (fx+ wb 8) dc))
@@ -441,15 +446,19 @@
                           ((s2 !i64-vec) (i64-vec-set s1 16 (fx* dc (fxshr (i64-vec-ref qzz 0) 8)))))
                      (decode-ac-scaled! data end ac-tab qzz keep-ac? 1 0 0 p2 b2 c2 m2 s2))))))))))
 
-  ;; Consumes a DRI restart marker between MCUs (libjpeg-tolerant: skips RST0..RST7 if present, resets DC preds).
+  ;; Consumes expected DRI restart marker RST(st[6]) between MCUs, resetting DC preds or flagging err=3 on mismatch.
   (def- consume-rst! ((data str) (end i64) (st !i64-vec)) -> !i64-vec
     (let* ((pos (i64-vec-ref st 0)) (mk (i64-vec-ref st 3))
+           (ridx (i64-vec-ref st 6)) (want (fx+ 208 (fxand ridx 7)))
            ((s0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set st 8 0) 9 0) 10 0) 11 0)))
-      (cond
-        ((and (fx>= mk 208) (fx<= mk 215)) (save-st s0 pos 0 0 0 0))
-        ((not (fx= mk 0)) (save-st s0 pos 0 0 mk 0))
-        (t (bind ((p1 i64) (m1 i64)) (scan-to-rst data end pos)
-             (if (and (fx>= m1 208) (fx<= m1 215)) (save-st s0 p1 0 0 0 0) (save-st s0 p1 0 0 m1 0)))))))
+      (if (not (fx= mk 0))
+        (if (fx= mk want)
+          (save-st (i64-vec-set s0 6 (fxand (fx+ ridx 1) 7)) pos 0 0 0 0)
+          (save-st s0 pos 0 0 mk 3))
+        (bind ((p1 i64) (m1 i64)) (scan-to-rst data end pos)
+          (if (fx= m1 want)
+            (save-st (i64-vec-set s0 6 (fxand (fx+ ridx 1) 7)) p1 0 0 0 0)
+            (save-st s0 p1 0 0 m1 3))))))
 
   ;; Advances byte cursor past padding bytes to the next marker for DRI restart synchronization.
   (def- scan-to-rst ((data str) (end i64) (pos i64)) -> (values i64 i64)
@@ -477,9 +486,12 @@
   (def- blk-step-dst! ((st &i64-vec) (dst !i32-vec) (bx i64) (by i64) (s4 i64) (cscale i64)) -> !i32-vec
     (if (fx= (i64-vec-ref st 5) 0) (scaled-pass2! st dst bx by s4 cscale) dst))
 
-  ;; Formats baseline entropy scan error code (1=truncated, 2=invalid Huffman).
+  ;; Formats baseline entropy scan error code (1=truncated, 2=invalid Huffman, 3=bad/missing restart marker).
   (def- scan-err-str ((err i64)) -> str
-    (if (fx= err 1) "jpeg: truncated entropy-coded scan" "jpeg: invalid Huffman code in scan"))
+    (cond
+      ((fx= err 1) "jpeg: truncated entropy-coded scan")
+      ((fx= err 3) "jpeg: missing or mismatched restart marker")
+      (t "jpeg: invalid Huffman code in scan")))
 
   ;; Decodes a single-component (ns=1, nf=1) baseline scan directly into scaled plane dst.
   (def- base-1comp-loop ((data str) (end i64) (dc-t i64-vec) (ac-t i64-vec) (qz i64-vec)
@@ -498,7 +510,11 @@
              (let* (((d1 !i32-vec) (scaled-pass2! s1 dst bx by s4 scale))
                     (nbx (fx+ bx 1)) (more (or (fx< nbx cbw) (fx< (fx+ by 1) cbh))))
                (if (and (fx> dri 0) more (fx= rst-left 1))
-                 (base-1comp-loop data end dc-t ac-t qz cbw cbh s4 scale dri nbx by dri (consume-rst! data end s1) d1)
+                 (let* (((sr !i64-vec) (consume-rst! data end s1))
+                        (re (i64-vec-ref sr 5)))
+                   (if (not (fx= re 0))
+                     (res/Err (scan-err-str re))
+                     (base-1comp-loop data end dc-t ac-t qz cbw cbh s4 scale dri nbx by dri sr d1)))
                  (base-1comp-loop data end dc-t ac-t qz cbw cbh s4 scale dri nbx by (if (fx> dri 0) (fx- rst-left 1) 0) s1 d1))))))))
 
   ;; Loops over all mcols x mrows MCUs of a 3-component 4:2:0 or 4:4:4 baseline scan using per-component (y-scale, c-scale).
@@ -534,28 +550,41 @@
              (res/Err (scan-err-str err))
              (let ((nmx (fx+ mx 1)) (more (or (fx< (fx+ mx 1) mcols) (fx< (fx+ my 1) mrows))))
                (if (and (fx> dri 0) more (fx= rst-left 1))
-                 (base-3comp-loop data end is420? y-sc c-sc mcols mrows dri dc0 ac0 qz0 dc1 ac1 qz1 dc2 ac2 qz2
-                                  s4-0 s4-1 s4-2 nmx my dri (consume-rst! data end s6) a3 b1 c1)
+                 (let* (((sr !i64-vec) (consume-rst! data end s6))
+                        (re (i64-vec-ref sr 5)))
+                   (if (not (fx= re 0))
+                     (res/Err (scan-err-str re))
+                     (base-3comp-loop data end is420? y-sc c-sc mcols mrows dri dc0 ac0 qz0 dc1 ac1 qz1 dc2 ac2 qz2
+                                      s4-0 s4-1 s4-2 nmx my dri sr a3 b1 c1)))
                  (base-3comp-loop data end is420? y-sc c-sc mcols mrows dri dc0 ac0 qz0 dc1 ac1 qz1 dc2 ac2 qz2
                                   s4-0 s4-1 s4-2 nmx my (if (fx> dri 0) (fx- rst-left 1) 0) s6 a3 b1 c1))))))))
 
-  ;; Verifies trailing markers after a single baseline scan reach EOI (rejecting truncated stream or unexpected extra SOS).
-  (def- verify-eoi ((data str) (n i64) (pos i64) (pmk i64)) -> (res/Result bool str)
+  ;; Verifies trailing markers after a single baseline scan reach EOI under rem-work (rejecting dup SOI / SOF / budget blowup).
+  (def- verify-eoi ((data str) (n i64) (pos i64) (pmk i64) (rw i64)) -> (res/Result (pair bool i64) str)
     (cond
-      ((fx= pmk 217) (res/Ok t))
-      ((fx= pmk 218) (res/Ok nil))
+      ((fx< rw 0) (res/Err "jpeg: work budget exceeded"))
+      ((fx= pmk 217) (res/Ok (cons t rw)))
+      ((fx= pmk 218) (res/Ok (cons nil rw)))
+      ((fx= pmk 216) (res/Err "jpeg: unexpected duplicate SOI marker"))
+      ((or (and (fx>= pmk 192) (fx<= pmk 207) (not (fx= pmk 196))) (fx= pmk 222))
+       (res/Err "jpeg: unexpected SOF or unsupported marker after scan"))
       ((fx= pmk -1) (res/Err "jpeg: truncated stream (missing EOI marker)"))
-      ((or (and (fx>= pmk 208) (fx<= pmk 215)) (fx= pmk 1)) (verify-eoi data n pos 0))
+      ((or (and (fx>= pmk 208) (fx<= pmk 215)) (fx= pmk 1))
+       (if (fx< rw 2) (res/Err "jpeg: work budget exceeded") (verify-eoi data n pos 0 (fx- rw 2))))
       ((not (fx= pmk 0))
        (if (fx> (fx+ pos 2) n)
          (res/Err "jpeg: truncated marker segment length")
          (let ((slen (fxor (fxshl (byte data pos) 8) (byte data (fx+ pos 1)))))
-           (if (or (fx< slen 2) (fx> (fx+ pos slen) n))
-             (res/Err "jpeg: invalid or truncated marker segment")
-             (verify-eoi data n (fx+ pos slen) 0)))))
+           (cond
+             ((or (fx< slen 2) (fx> (fx+ pos slen) n)) (res/Err "jpeg: invalid or truncated marker segment"))
+             ((fx< rw slen) (res/Err "jpeg: work budget exceeded"))
+             (t (verify-eoi data n (fx+ pos slen) 0 (fx- rw slen)))))))
       ((fx>= pos n) (res/Err "jpeg: truncated stream (missing EOI marker)"))
       (t (bind ((p1 i64) (m1 i64)) (scan-to-rst data n pos)
-           (verify-eoi data n p1 m1)))))
+           (let ((step (fx- p1 pos)))
+             (if (fx< rw (if (fx> step 0) step 1))
+               (res/Err "jpeg: work budget exceeded")
+               (verify-eoi data n p1 m1 (fx- rw (if (fx> step 0) step 1)))))))))
 
   ;; Assembles final Image from scaled planes and geometry table.
   (def- assemble-scaled-img ((sw i64) (sh i64) (nf i64) (cs sym) (pls (vec i32-vec))
@@ -566,17 +595,16 @@
         (img/image-make-cs sw sh nf 8 img-cs (vec-ref sto 0))
         (img/image-make-chunked sw sh nf 8 img-cs (vec-ref sto 1) (vec-ref sto 2)))))
 
-  ;; Full-resolution fallback (eff-s = 1) with explicit work debit against rem-work.
+  ;; Full-resolution fallback (eff-s = 1) with budgeted marker/scan decoding and output work debit against rem-work.
   (def- fallback-full-decode ((data str) (lay jpg/JpegSofLayout) (lim img/ImageLimits)
                               (rem-work i64)) -> (res/Result (pair img/Image i64) str)
     (let* ((w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay))
-           (nf (jpg/jpegsoflayout-ncomp lay)) (blks (jpg/jpegsoflayout-total-blocks lay))
-           (cost (fx+ (len data) (fx+ (fx* blks 64) (fx* (fx* w h) nf)))))
-      (if (fx< rem-work cost)
+           (nf (jpg/jpegsoflayout-ncomp lay)) (out-cost (fx* (fx* w h) nf)))
+      (if (fx< rem-work out-cost)
         (res/Err "jpeg: work budget exceeded")
-        (match (jpg/jpeg-decode-image-opts data (jpg/jpeg-opts lim nil))
+        (match (jpg/jpeg-decode-image-opts-work data (jpg/jpeg-opts lim nil) (fx- rem-work out-cost))
           ((res/Err e) (res/Err e))
-          ((res/Ok im) (res/Ok (cons im (fx- rem-work cost))))))))
+          ((res/Ok pr) (res/Ok pr))))))
 
   ;; Decodes progressive SOF2 JPEG at allowlisted eff-s in {2, 4, 8} with per-component jdmaster.c scaling.
   (def- decode-prog-scaled ((data str) (lay jpg/JpegSofLayout) (eff-s i64) (lim img/ImageLimits)
@@ -645,7 +673,7 @@
                               (and (fx= nf 3) (fx= ns 3) (fx= (i64-vec-ref sc-idx 0) 0)
                                    (fx= (i64-vec-ref sc-idx 1) 1) (fx= (i64-vec-ref sc-idx 2) 2)))))
          (if (not std-single)
-           (fallback-full-decode data lay lim rem-work)
+           (fallback-full-decode data lay lim rw1)
            (let* ((w (jpg/jpegheader-w hdr)) (h (jpg/jpegheader-h hdr))
                   (sw (jtg/jpeg-scaled-dim w eff-s)) (sh (jtg/jpeg-scaled-dim h eff-s))
                   (scan-cost (fx+ (fx* (jpg/jpegsoflayout-total-blocks lay) 64) (fx* (fx* sw sh) nf))))
@@ -654,36 +682,37 @@
                (match (run-base-scaled-scan data hdr eff-s (i64-vec-set (i64-vec-make 208 0) 0 (jpg/jpegheader-sos-pos hdr)))
                  ((res/Err e) (res/Err e))
                  ((res/Ok out)
-                  (match (verify-eoi data (len data) (scaledscanout-pos out) (scaledscanout-mk out))
+                  (match (verify-eoi data (len data) (scaledscanout-pos out) (scaledscanout-mk out) (fx- rw1 scan-cost))
                     ((res/Err e) (res/Err e))
-                    ((res/Ok single-eoi?)
-                     (if (not single-eoi?)
-                       (fallback-full-decode data lay lim rem-work)
+                    ((res/Ok eoi-pr)
+                     (if (not (car eoi-pr))
+                       (fallback-full-decode data lay lim (cdr eoi-pr))
                        (let* ((geom (build-scaled-geom w h nf (jpg/jpegheader-comp-h hdr) (jpg/jpegheader-comp-v hdr)
                                                        (if (fx= nf 1) (jpg/jpegheader-comp-cbw hdr) (jpg/jpegheader-comp-bw hdr))
                                                        (jpg/jpegheader-max-h hdr) (jpg/jpegheader-max-v hdr) eff-s)))
                          (match (assemble-scaled-img sw sh nf (jpg/resolve-colorspace hdr) (scaledscanout-planes out) geom)
                            ((res/Err e) (res/Err e))
-                           ((res/Ok im) (res/Ok (cons im (fx- rw1 scan-cost))))))))))))))))))
+                           ((res/Ok im) (res/Ok (cons im (cdr eoi-pr))))))))))))))))))
 
   ;; Decodes JPEG at IJG reduced IDCT scale in {1, 2, 4, 8} with explicit max-work budget, returning (Image . rem-work).
   (def jpeg-decode-scaled-work ((data str) (scale i64) (lim img/ImageLimits)
                                 (max-work i64)) -> (res/Result (pair img/Image i64) str)
     (cond
       ((not (jtg/jpeg-scale-ok? scale)) (res/Err "jpeg: invalid IDCT scale factor (must be 1, 2, 4, or 8)"))
-      (t (match (jpg/jpeg-probe-sof-layout data (img/imagelimits-max-width lim) (img/imagelimits-max-height lim))
+      (t (match (jpg/jpeg-probe-sof-layout-work data (img/imagelimits-max-width lim) (img/imagelimits-max-height lim) max-work)
            ((res/Err e) (res/Err e))
-           ((res/Ok lay)
-            (let* ((w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay)) (nf (jpg/jpegsoflayout-ncomp lay))
+           ((res/Ok lp)
+            (let* ((lay (car lp)) (rw0 (cdr lp))
+                   (w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay)) (nf (jpg/jpegsoflayout-ncomp lay))
                    (eff-s (if (and (fx> scale 1) (jpg/jpegsoflayout-fast-layout lay)) scale 1))
                    (ew (jtg/jpeg-scaled-dim w eff-s)) (eh (jtg/jpeg-scaled-dim h eff-s)))
               (match (img/image-check-dims ew eh nf 8 lim)
                 ((res/Err e) (res/Err (cat "jpeg: " e)))
                 ((res/Ok _)
                  (cond
-                   ((fx= eff-s 1) (fallback-full-decode data lay lim max-work))
-                   ((jpg/jpegsoflayout-prog lay) (decode-prog-scaled data lay eff-s lim max-work))
-                   (t (decode-base-scaled data lay eff-s lim max-work)))))))))))
+                   ((fx= eff-s 1) (fallback-full-decode data lay lim rw0))
+                   ((jpg/jpegsoflayout-prog lay) (decode-prog-scaled data lay eff-s lim rw0))
+                   (t (decode-base-scaled data lay eff-s lim rw0)))))))))))
 
   ;; Decodes JPEG at IJG reduced IDCT scale in {1, 2, 4, 8} under default 512M work budget (zero media_resize import).
   (def jpeg-decode-scaled ((data str) (scale i64) (lim img/ImageLimits)) -> (res/Result img/Image str)
