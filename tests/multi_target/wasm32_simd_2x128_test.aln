@@ -293,7 +293,7 @@
     "  process.exit(rc);\n"
     "}\n"
     "function inspect(noSimd) {\n"
-    "  let p = 8, ld16 = 0, st16 = 0, simdOps = 0, v128Types = 0, nloops = 0;\n"
+    "  let p = 8, ld16 = 0, st16 = 0, simdOps = 0, v128Types = 0, nloops = 0, selfMoves = 0, ifBrEnd = 0, unckSimdLoops = 0;\n"
     "  const u = () => { let r = 0, s = 0, x; do { x = bytes[p++]; r += (x & 127) * (2 ** s); s += 7; } while (x & 128); return r; };\n"
     "  while (p < bytes.length) {\n"
     "    const id = bytes[p++], sz = u(), end = p + sz;\n"
@@ -307,34 +307,46 @@
     "      for (let n = u(); n > 0; n--) {\n"
     "        const bsz = u(), bend = p + bsz;\n"
     "        for (let lc = u(); lc > 0; lc--) { const c = u(); if (bytes[p++] === 123) v128Types += c; }\n"
+    "        let prevOp = -1, prevImm = -1, prev2Op = -1, inLoop = 0, loopCalls = 0, loopSimdMem = 0;\n"
+    "        const lpStk = [];\n"
     "        while (p < bend) {\n"
-    "          const op = bytes[p++];\n"
-    "          if (op === 12) { const d = u(); if (d === 0 && p < bend && bytes[p] === 11) nloops++; }\n"
-    "          else if ((op >= 2 && op <= 4) || op === 6 || (op >= 7 && op <= 9) || op === 13 || op === 16 || op === 18) u();\n"
+    "          const op = bytes[p++]; let imm = -1;\n"
+    "          if (op === 3) { u(); lpStk.push([loopCalls, loopSimdMem]); inLoop++; loopCalls = 0; loopSimdMem = 0; }\n"
+    "          else if (op === 2 || op === 4 || op === 6) { u(); lpStk.push(null); }\n"
+    "          else if (op === 11) {\n"
+    "            if (prev2Op === 4 && prevOp === 12) ifBrEnd++;\n"
+    "            const fr = lpStk.pop();\n"
+    "            if (fr) { if (loopSimdMem >= 2 && loopCalls === 0) unckSimdLoops++; inLoop--; loopCalls = fr[0]; loopSimdMem = fr[1]; }\n"
+    "          } else if (op === 12) { const d = u(); imm = d; if (d === 0 && p < bend && bytes[p] === 11) nloops++; }\n"
+    "          else if ((op >= 7 && op <= 9) || op === 13 || op === 16 || op === 18) { imm = u(); if (op === 16 && inLoop > 0) loopCalls++; }\n"
     "          else if (op === 14) { const m = u(); for (let i = 0; i <= m; i++) u(); }\n"
     "          else if (op === 17 || op === 19 || (op >= 40 && op <= 62)) { u(); u(); }\n"
     "          else if (op === 28) { p += u(); }\n"
-    "          else if ((op >= 32 && op <= 38) || op === 65 || op === 66 || op === 210) u();\n"
-    "          else if (op === 39 || op === 63 || op === 64) p++;\n"
+    "          else if ((op >= 32 && op <= 38) || op === 65 || op === 66 || op === 210) {\n"
+    "            imm = u();\n"
+    "            if ((op === 33 || op === 34) && prevOp === 32 && prevImm === imm) selfMoves++;\n"
+    "          } else if (op === 39 || op === 63 || op === 64) p++;\n"
     "          else if (op === 67) p += 4;\n"
     "          else if (op === 68) p += 8;\n"
     "          else if (op === 252) { const s = u(); if (s === 8 || s === 10) { u(); p++; } else if (s === 9 || s === 11) p++; }\n"
     "          else if (op === 253) {\n"
     "            const s = u(); simdOps++;\n"
-    "            if (s <= 11) { const al = u(), off = u(); if (s === 0 && off === 16) ld16++; if (s === 11 && off === 16) st16++; }\n"
+    "            if (s <= 11) { const al = u(), off = u(); if (s === 0 && off === 16) ld16++; if (s === 11 && off === 16) st16++; if ((s === 0 || s === 11) && inLoop > 0) loopSimdMem++; }\n"
     "            else if (s === 12 || s === 13) p += 16;\n"
     "            else if (s >= 21 && s <= 34) p++;\n"
     "            else if (s >= 84 && s <= 91) { u(); u(); p++; }\n"
     "            else if (s === 92 || s === 93) { u(); u(); }\n"
     "          }\n"
+    "          prev2Op = prevOp; prevOp = op; prevImm = imm;\n"
     "        }\n"
     "      }\n"
     "    }\n"
     "    p = end;\n"
     "  }\n"
-    "  console.log(`ld16=${ld16} st16=${st16} nloops=${nloops} simdOps=${simdOps} v128Types=${v128Types}`);\n"
+    "  console.log(`ld16=${ld16} st16=${st16} nloops=${nloops} simdOps=${simdOps} v128Types=${v128Types} selfMoves=${selfMoves} ifBrEnd=${ifBrEnd} unckSimdLoops=${unckSimdLoops}`);\n"
+    "  if (selfMoves !== 0 || ifBrEnd !== 0) process.exit(5);\n"
     "  if (noSimd) { if (simdOps !== 0 || v128Types !== 0) process.exit(3); }\n"
-    "  else { if (ld16 < 4 || st16 < 4 || nloops < 4) process.exit(4); }\n"
+    "  else { if (ld16 < 4 || st16 < 4 || nloops < 4 || unckSimdLoops < 8) process.exit(4); }\n"
     "}\n"
     "if (mode === 'wasi') runWasi();\n"
     "else if (mode === 'web') runWeb();\n"
@@ -438,9 +450,35 @@
          (f7 (if (and (fx= (vec-ref tc1 0) 0) (fx= (vec-ref tc2 0) 0))
                (fx+ (check-trap-eng "node" node js tw1 tw2) (check-trap-eng "bun" bun js tw1 tw2))
                (ck nil "compile wasm32 trap fixtures" (cat (vec-ref tc1 2) (vec-ref tc2 2)))))
-         (tot (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (fx+ f6 f7)))))
+         (f8 (check-vlh-nested work node))
+         (tot (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (fx+ (fx+ f6 f7) f8)))))
     (print (if (fx= tot 0) "wasm32_simd_2x128_test: PASS" (cat "wasm32_simd_2x128_test: FAIL (" (str tot) " check(s))")))
     (if (fx= tot 0) 0 1)))
+
+;; Verify VLH nested-loop shared end-block closing & OOB guard parity via raw-AIR fixture.
+(def- check-vlh-nested ((work str) (node str)) -> i64 (!io !exec !fs !fs-ro)
+  (if (fx= (len node) 0)
+    0
+    (let* ((air-p (jpath work "vlh_nest.air"))
+           (wasm-p (jpath work "vlh_nest.wasm"))
+           (air-src (cat
+             "(air-module nest0 (attrs privileged)\n"
+             "  (func nest0 () -> (i64) (attrs (effects read write div) loop-opt)\n"
+             "    (block entry () (jump pre (i 8192) (i 320) (i 3)))\n"
+             "    (block pre ((b64 i64) (lm0 i64) (mm i64)) (= (bp ptr) (l.i64.to.ptr b64)) (jump oh (i 0) (i 0) bp lm0 mm))\n"
+             "    (block oh ((j i64) (cnt i64) (bs ptr) (lm i64) (m i64)) (attrs loop-header) (= (cj b1) (l.lt j m)) (br cj (ih j (i 0) cnt bs lm m) (done cnt)))\n"
+             "    (block ih ((j2 i64) (iv i64) (c2 i64) (bs2 ptr) (lm2 i64) (m2 i64)) (attrs loop-header) (= (ci b1) (l.lt iv lm2)) (= (j3 i64) (l.add j2 (i 1))) (br ci ib (oh j3 c2 bs2 lm2 m2)))\n"
+             "    (block ib () (= (s i64) (l.sar iv (i 1))) (= (o i64) (l.add s (i 0))) (= (va (vec i32 4)) (v.load (type (vec i32 4)) bs2 o)) (v.store (type (vec i32 4)) bs2 o va) (= (iv2 i64) (l.add iv (i 32))) (= (c3 i64) (l.add c2 (i 1))) (jump ih j2 iv2 c3 bs2 lm2 m2))\n"
+             "    (block done ((r i64)) (ret r))))\n"))
+           (_ (write-file air-p air-src))
+           (comp (env-or "COMPILER" "build/alien-compiler"))
+           (c (sh/exec-cmd (list comp "--call" "xa-be-wasm-sdot-fixture-cli" "--" air-p wasm-p) ""))
+           (r (if (fx= (vec-ref c 0) 0)
+                (sh/exec-cmd (list node "-e" "const fs=require('fs'),b=fs.readFileSync(process.argv[1]);const m=new WebAssembly.Module(b);const p=new Proxy({},{get:()=>()=>0});const imp={};for(const x of WebAssembly.Module.imports(m))imp[x.module]=p;const i=new WebAssembly.Instance(m,imp);console.log(String(i.exports.check()));" wasm-p) "")
+                c)))
+      (ck (and (fx= (vec-ref c 0) 0) (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "30"))
+        "vlh nested-loop shared end-block raw-AIR regression == 30"
+        (cat (vec-ref c 2) (vec-ref r 1) (vec-ref r 2))))))
 
 ;; Entry point: run suite in a user-provided or temporary scratch directory.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 184 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 185 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/5, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_dst/1, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3]).
+-export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/7, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_dst/1, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3]).
 
 %% Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
 xa_be_wasm_vec_ready_p() ->
@@ -2584,6 +2584,17 @@ xa_be_wasm_tree_rec_uses(Vs, Bi, Ep, St) ->
             )
     end.
 
+%% True when lowering evaluates `op`'s operands multiple times (disqualifying their producers from expression treeing).
+% local
+xa_be_wasm_tree_multieval_p(Op) ->
+    ((Op =:= "v.fma") orelse
+        (Op =:= "v.f16.widen") orelse
+        (Op =:= "v.f16.narrow") orelse
+        (Op =:= "v.sdot") orelse
+        (Op =:= "v.reduce") orelse
+        (Op =:= "l.fmin") orelse
+        (Op =:= "l.fmax")).
+
 %% Scan instructions `i..n-1` of block `bi`, recording treeable defs and safepoint-epoch uses.
 % local
 xa_be_wasm_tree_scan_insts(Insts, I, N, Bi, Ep, Ust, Dst) ->
@@ -2596,7 +2607,12 @@ xa_be_wasm_tree_scan_insts(Insts, I, N, Bi, Ep, Ust, Dst) ->
                 true -> al_wrap((Ep + 1));
                 false -> Ep
             end,
-            Ust1 = xa_be_wasm_tree_rec_uses(xa_be_wasm_ops_vars(xa_air_inst_args(Ins), nil), Bi, Ep0, Ust),
+            Avs = xa_be_wasm_ops_vars(xa_air_inst_args(Ins), nil),
+            Ust0 = xa_be_wasm_tree_rec_uses(Avs, Bi, Ep0, Ust),
+            Ust1 = case al_truthy(xa_be_wasm_tree_multieval_p(Op)) of
+                true -> xa_be_wasm_tree_rec_uses(Avs, Bi, Ep0, Ust0);
+                false -> Ust0
+            end,
             Ep1 = case al_truthy(xa_be_wasm_tree_barrier_p(Op)) of
                 true -> al_wrap((Ep0 + 1));
                 false -> Ep0
@@ -3664,6 +3680,9 @@ xa_be_wasm_emit_loadx_diet(Ins, Fx, Mc, Acc) ->
         false -> al_cdr(Args)
     end,
     D = al_car(xa_air_inst_dsts(Ins)),
+    Dn = xa_air_v_dst_name(D),
+    Dsk = xa_be_wasm_slot_of(Dn, Fx),
+    A0 = xa_be_wasm_slot_pre(Dsk, Fx, Acc),
     Mty = case (Ty =:= nil orelse Ty =:= []) of
         true -> xa_be_wasm_tyname(xa_air_v_dst_type(D));
         false -> Ty
@@ -3691,10 +3710,10 @@ xa_be_wasm_emit_loadx_diet(Ins, Fx, Mc, Acc) ->
     end,
     case (not (Stub =:= nil orelse Stub =:= [])) of
         true ->
-            R0 = xa_be_wasm_op(al_nth(0, Rest), 126, nil, Fx, Mc, Acc),
+            R0 = xa_be_wasm_op(al_nth(0, Rest), 126, nil, Fx, Mc, A0),
             R1 = xa_be_wasm_op(al_nth(1, Rest), 126, nil, Fx, al_cdr(R0), al_car(R0)),
             R2 = xa_be_wasm_op(Off, 126, nil, Fx, al_cdr(R1), al_car(R1)),
-            al_cons(xa_be_wasm_set(xa_air_v_dst_name(D), 126, Fx, xa_obj_wasm_call(al_nth(0, Stub), al_car(R2))), al_cdr(R2));
+            al_cons(xa_be_wasm_set_pre(Dn, Dsk, 126, Fx, xa_obj_wasm_call(al_nth(0, Stub), al_car(R2))), al_cdr(R2));
         false ->
             ChkP = (not al_null(xa_be_wasm_fn_info("__wasm_chk8", Mc))),
             case al_truthy(ChkP) of
@@ -3707,9 +3726,9 @@ xa_be_wasm_emit_loadx_diet(Ins, Fx, Mc, Acc) ->
                         xa_be_wasm_mem_width(Mty),
                         Fx,
                         Mc,
-                        Acc
+                        A0
                     ),
-                    al_cons(xa_be_wasm_set(xa_air_v_dst_name(D), xa_be_wasm_mem_vt(Mty), Fx, xa_be_wasm_load_ty(Mty, al_car(R))), al_cdr(R));
+                    al_cons(xa_be_wasm_set_pre(Dn, Dsk, xa_be_wasm_mem_vt(Mty), Fx, xa_be_wasm_load_ty(Mty, al_car(R))), al_cdr(R));
                 false ->
                     R_1 = xa_be_wasm_addrx_b(
                         al_nth(0, Rest),
@@ -3719,10 +3738,11 @@ xa_be_wasm_emit_loadx_diet(Ins, Fx, Mc, Acc) ->
                         xa_be_wasm_mem_width(Mty),
                         Fx,
                         Mc,
-                        Acc
+                        A0
                     ),
-                    al_cons(xa_be_wasm_set(
-    xa_air_v_dst_name(D),
+                    al_cons(xa_be_wasm_set_pre(
+    Dn,
+    Dsk,
     xa_be_wasm_mem_vt(Mty),
     Fx,
     xa_be_wasm_load_ty_o(Mty, xa_be_wasm_moff(Off), al_car(R_1))
@@ -4233,7 +4253,7 @@ xa_be_wasm_vpair_skip_p(Bop, Oop, Fx) ->
         (xa_air_v_op_tag(Bop) =:= var) andalso
         (xa_air_v_op_tag(Oop) =:= var)) of
         true ->
-            Vk = (al_str(Bi) ++ (":" ++ (al_str(xa_air_v_op_arg1(Bop)) ++ (":" ++ al_str(xa_air_v_op_arg1(Oop)))))),
+            Vk = (al_str(Bi) ++ ":" ++ al_str(xa_air_v_op_arg1(Bop)) ++ ":" ++ al_str(xa_air_v_op_arg1(Oop))),
             Vp1 = maps:get("vp-skip", Fx, nil),
             Sp = maps:get("mchk-span", Fx, nil),
             Vp2 = case (Sp =:= nil orelse Sp =:= []) of
@@ -4246,19 +4266,26 @@ xa_be_wasm_vpair_skip_p(Bop, Oop, Fx) ->
     end.
 
 %% Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
-xa_be_wasm_emit_vpair(Ins0, Ins1, Fx, Mc, Acc) ->
+xa_be_wasm_emit_vpair(Ins0, Ins1, Bi, Ii, Fx, Mc, Acc) ->
     Op = al_str(xa_air_inst_op(Ins0)),
     A0 = xa_air_inst_args(Ins0),
     A1 = xa_air_inst_args(Ins1),
     Ti = maps:get("ti", Fx, nil),
     Bop = al_nth(1, A0),
     Oop = al_nth(2, A0),
+    Skip = maps:get("mchk-skip", Fx, nil),
+    K0 = al_wrap((al_wrap((Bi * 4294967296)) + Ii)),
+    Unck = ((not (Skip =:= nil orelse Skip =:= [])) andalso
+        (not al_null(maps:get(K0, Skip, nil))) andalso
+        (not al_null(maps:get(al_wrap((K0 + 1)), Skip, nil)))),
     R0 = case al_truthy(xa_be_wasm_vpair_skip_p(Bop, Oop, Fx)) of
-        true ->
-            Rb = xa_be_wasm_op(Bop, 126, nil, Fx, Mc, Acc),
-            Ro = xa_be_wasm_op(Oop, 126, nil, Fx, al_cdr(Rb), xa_obj_wasm_op(167, al_car(Rb))),
-            [xa_obj_wasm_op(106, xa_obj_wasm_op(167, al_car(Ro))), al_cdr(Ro), 0];
-        false -> xa_be_wasm_vmem_addr32(Bop, Oop, Fx, Mc, Acc)
+        true -> Rb = xa_be_wasm_op(Bop, 126, nil, Fx, Mc, Acc),
+        Ro = xa_be_wasm_op(Oop, 126, nil, Fx, al_cdr(Rb), xa_obj_wasm_op(167, al_car(Rb))),
+        [xa_obj_wasm_op(106, xa_obj_wasm_op(167, al_car(Ro))), al_cdr(Ro), 0];
+        false -> case al_truthy(Unck) of
+            true -> xa_be_wasm_vmem_addr_unck(Bop, Oop, 4080, Fx, Mc, Acc);
+            false -> xa_be_wasm_vmem_addr32(Bop, Oop, Fx, Mc, Acc)
+        end
     end,
     Mo = al_nth(2, R0),
     case (Op =:= "v.load") of

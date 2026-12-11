@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 211 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 214 fns, 0 structs | 5 effectful]
 // effects: sys-exec=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -879,6 +879,36 @@ function xaBeWasmScfgCloseLoops(bi, lend, lstack, acc) {
   }
 }
 
+/** Emit a 2-version guarded SIMD loop (`if (all_in_bounds) { unchecked } else { checked } end`) for blocks `bi, bi+1`. */
+// local
+function xaBeWasmScfgEmitVlh(blks, bi, ve, ls1, a1, fx_2, mc) {
+  const gr = xaBeWasmVlhEmitGuard(tail(ve), fx_2, mc, a1);
+  const lsIf = cons(cons(sym("if"), -1n), ls1);
+  const lsLp = cons(cons(sym("loop"), bi), lsIf);
+  const aIf = xaObjWasmLoop(64n, xaObjWasmIf(64n, head(gr)));
+  const fskip = xaBeWasmVlhMergeSkip(mapKeys(head(ve)), head(ve), (fx_2.get("mchk-skip") ?? null));
+  const fxF = mapPut(mapPut(fx_2, "mchk-skip", fskip), "lstack", lsLp);
+  const rf0 = xaBeWasmEmitBlk(xaAirVBlkAt(blks, bi), bi, mapPut(fxF, "cur-bi", bi), tail(gr), aIf);
+  const rf1 = xaBeWasmEmitBlk(
+    xaAirVBlkAt(blks, al_wrap((bi + 1n))),
+    al_wrap((bi + 1n)),
+    mapPut(fxF, "cur-bi", al_wrap((bi + 1n))),
+    tail(rf0),
+    head(rf0)
+  );
+  const aEl = xaObjWasmLoop(64n, xaObjWasmElse(xaObjWasmEnd(head(rf1))));
+  const fxS = mapPut(fx_2, "lstack", lsLp);
+  const rs0 = xaBeWasmEmitBlk(xaAirVBlkAt(blks, bi), bi, mapPut(fxS, "cur-bi", bi), tail(rf1), aEl);
+  const rs1 = xaBeWasmEmitBlk(
+    xaAirVBlkAt(blks, al_wrap((bi + 1n))),
+    al_wrap((bi + 1n)),
+    mapPut(fxS, "cur-bi", al_wrap((bi + 1n))),
+    tail(rs0),
+    head(rs0)
+  );
+  return cons(xaObjWasmEnd(xaObjWasmEnd(head(rs1))), tail(rs1));
+}
+
 /** Emit blocks `bi..nb-1` of a certified structured CFG, maintaining exact Wasm label stack `lstack`. */
 // local
 function xaBeWasmScfgEmitBlks(blks, bi, nb, lend, nlbl, stgts, inlif, iskip, lstack, fx_2, mc, acc) {
@@ -916,23 +946,46 @@ function xaBeWasmScfgEmitBlks(blks, bi, nb, lend, nlbl, stgts, inlif, iskip, lst
         })()
         : null
     );
+    const hlst = (
+      (al_truthy(isLp) && (!(sp === null)))
+        ? (() => {
+          const lh = (sp.get("lhoist") ?? null);
+          if ((lh === null)) {
+            return null;
+          } else {
+            return (lh.get(bi) ?? null);
+          }
+        })()
+        : null
+    );
+    const ve = (
+      (al_truthy(isLp) &&
+        (gh === null) &&
+        (hlst === null) &&
+        (!(al_truthy(xaBeWasmO(mc, "compact")))) &&
+        (!(sp === null)) &&
+        ((inlif.get(bi) ?? null) === null) &&
+        ((inlif.get(al_wrap((bi + 1n))) ?? null) === null) &&
+        ((nlbl.get(al_wrap((bi + 1n))) ?? null) === null))
+        ? (() => {
+          const vlh = (sp.get("vlh") ?? null);
+          if ((vlh === null)) {
+            return null;
+          } else {
+            return (vlh.get(bi) ?? null);
+          }
+        })()
+        : null
+    );
     if ((!(gh === null))) {
       const le = (lend.get(bi) ?? null);
       const gr = xaBeWasmScfgEmitGuardedLoop(blks, bi, le, lend, nlbl, stgts, inlif, iskip, gh, ls1, fx_2, mc, a1);
       return xaBeWasmScfgEmitBlks(blks, al_wrap((le + 1n)), nb, lend, nlbl, stgts, inlif, iskip, nth(0n, gr), fx_2, nth(2n, gr), nth(1n, gr));
+    } else if ((!(ve === null))) {
+      const vr = xaBeWasmScfgEmitVlh(blks, bi, ve, ls1, a1, fx_2, mc);
+      const vcl = xaBeWasmScfgCloseLoops(al_wrap((bi + 1n)), lend, ls1, head(vr));
+      return xaBeWasmScfgEmitBlks(blks, al_wrap((bi + 2n)), nb, lend, nlbl, stgts, inlif, iskip, head(vcl), fx_2, tail(vr), tail(vcl));
     } else {
-      const hlst = (
-        (al_truthy(isLp) && (!(sp === null)))
-          ? (() => {
-            const lh = (sp.get("lhoist") ?? null);
-            if ((lh === null)) {
-              return null;
-            } else {
-              return (lh.get(bi) ?? null);
-            }
-          })()
-          : null
-      );
       const hr = ((hlst === null) ? cons(a1, mc) : xaBeWasmLhoistEmitList(hlst, fx_2, mc, a1));
       const ls2 = (al_truthy(isLp) ? cons(cons(sym("loop"), bi), ls1) : ls1);
       const a2 = (al_truthy(isLp) ? xaObjWasmLoop(64n, head(hr)) : head(hr));
@@ -1178,7 +1231,10 @@ function xaBeWasmMchkAffInst(ins, aff) {
     const dn = al_str(xaAirVDstName(head(dsts)));
     const op = al_str(xaAirInstOp(ins));
     const args = xaAirInstArgs(ins);
-    if ((al_equal(op, "l.val.bits") || al_equal(op, "l.mov") || al_equal(op, "l.fix.word"))) {
+    if ((al_equal(op, "l.val.bits") ||
+      al_equal(op, "l.val.from.i64") ||
+      al_equal(op, "l.mov") ||
+      al_equal(op, "l.fix.word"))) {
       if ((pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("var")))) {
         const vn = al_str(xaAirVOpArg1(head(args)));
         const p = (aff.get(vn) ?? null);
@@ -2468,11 +2524,13 @@ function xaBeWasmMchkPlan(blks, infos, nb, scfg, ng, valtbl) {
       : xaBeWasmLhAllLoops(lhs, lhs, blks, lend, xaBeWasmLhBidx(blks, 0n, nb, new Map()), ng, valtbl, aff, sar3, new Map(), new Map(), new Map(), new Map())
   );
   const res = xaBeWasmMchkBlks(blks, 0n, nb, preds, lend, new Map(), nth(0n, lhR), new Map(), ng, valtbl, aff);
+  const vlh = xaBeWasmVlhPlan(blks, nb, scfg, ng, valtbl, aff);
   const sp0 = tail(res);
   const sp1 = ((al_len(nth(1n, lhR)) > 0n) ? mapPut(sp0, "vp-skip", nth(1n, lhR)) : sp0);
   const sp2 = ((al_len(nth(2n, lhR)) > 0n) ? mapPut(sp1, "lhoist", nth(2n, lhR)) : sp1);
   const sp3 = ((al_len(nth(3n, lhR)) > 0n) ? mapPut(sp2, "ghoist", nth(3n, lhR)) : sp2);
-  return cons(head(res), sp3);
+  const sp4 = ((al_len(vlh) > 0n) ? mapPut(sp3, "vlh", vlh) : sp3);
+  return cons(head(res), sp4);
 }
 
 /** True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls. */
@@ -2673,6 +2731,8 @@ function xaBeWasmEmitLoadOpt(ins, bi, ii, fx_2, mc, acc) {
   const ty = xaBeWasmImmType(args);
   const rest = ((ty === null) ? args : tail(args));
   const d = head(xaAirInstDsts(ins));
+  const dn = xaAirVDstName(d);
+  const sk = xaBeWasmSlotOf(dn, fx_2);
   const mty = ((ty === null) ? xaBeWasmTyname(xaAirVDstType(d)) : ty);
   const off = (pairp(tail(rest)) ? nth(1n, rest) : [sym("imm-i"), 0n]);
   const key = al_wrap((al_wrap((bi * 4294967296n)) + ii));
@@ -2680,10 +2740,11 @@ function xaBeWasmEmitLoadOpt(ins, bi, ii, fx_2, mc, acc) {
   const spans = (fx_2.get("mchk-span") ?? null);
   if (((!(skip === null)) && (!((skip.get(key) ?? null) === null)))) {
     const k = xaAirVOpArg1(off);
-    const r = xaBeWasmUncheckedAddr(nth(0n, rest), k, fx_2, mc, acc);
+    const r = xaBeWasmUncheckedAddr(nth(0n, rest), k, fx_2, mc, xaBeWasmSlotPre(sk, fx_2, acc));
     return cons(
-      xaBeWasmSet(
-        xaAirVDstName(d),
+      xaBeWasmSetPre(
+        dn,
+        sk,
         xaBeWasmMemVt(mty),
         fx_2,
         xaBeWasmLoadTyO(mty, xaBeWasmUncheckedMoff(k), head(r))
@@ -2692,21 +2753,13 @@ function xaBeWasmEmitLoadOpt(ins, bi, ii, fx_2, mc, acc) {
     );
   } else if (((!(spans === null)) && (!((spans.get(key) ?? null) === null)))) {
     const sp = (spans.get(key) ?? null);
-    const r = xaBeWasmSpanAddr(nth(0n, rest), head(sp), tail(sp), fx_2, mc, acc);
+    const r = xaBeWasmSpanAddr(nth(0n, rest), head(sp), tail(sp), fx_2, mc, xaBeWasmSlotPre(sk, fx_2, acc));
     const mo = (4096n + (xaAirVOpArg1(off) - head(sp)));
-    return cons(
-      xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx_2, xaBeWasmLoadTyO(mty, mo, head(r))),
-      tail(r)
-    );
+    return cons(xaBeWasmSetPre(dn, sk, xaBeWasmMemVt(mty), fx_2, xaBeWasmLoadTyO(mty, mo, head(r))), tail(r));
   } else if (al_truthy(xaBeWasmInlineMemP(bi, fx_2, mc))) {
-    const r = xaBeWasmAddrInline(nth(0n, rest), off, xaBeWasmMemWidth(mty), fx_2, mc, acc);
+    const r = xaBeWasmAddrInline(nth(0n, rest), off, xaBeWasmMemWidth(mty), fx_2, mc, xaBeWasmSlotPre(sk, fx_2, acc));
     return cons(
-      xaBeWasmSet(
-        xaAirVDstName(d),
-        xaBeWasmMemVt(mty),
-        fx_2,
-        xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), head(r))
-      ),
+      xaBeWasmSetPre(dn, sk, xaBeWasmMemVt(mty), fx_2, xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), head(r))),
       tail(r)
     );
   } else {
@@ -2744,6 +2797,8 @@ function xaBeWasmEmitLoadxOpt(ins, bi, ii, fx_2, mc, acc) {
   const ty = xaBeWasmImmType(args);
   const rest = ((ty === null) ? args : tail(args));
   const d = head(xaAirInstDsts(ins));
+  const dn = xaAirVDstName(d);
+  const sk = xaBeWasmSlotOf(dn, fx_2);
   const mty = ((ty === null) ? xaBeWasmTyname(xaAirVDstType(d)) : ty);
   const off = ((xaListLen(rest) >= 4n) ? nth(3n, rest) : [sym("imm-i"), 0n]);
   const key = al_wrap((al_wrap((bi * 4294967296n)) + ii));
@@ -2751,10 +2806,11 @@ function xaBeWasmEmitLoadxOpt(ins, bi, ii, fx_2, mc, acc) {
   const spans = (fx_2.get("mchk-span") ?? null);
   if (((!(skip === null)) && (!((skip.get(key) ?? null) === null)))) {
     const k = xaAirVOpArg1(off);
-    const r = xaBeWasmUncheckedAddrx(nth(0n, rest), nth(1n, rest), nth(2n, rest), k, fx_2, mc, acc);
+    const r = xaBeWasmUncheckedAddrx(nth(0n, rest), nth(1n, rest), nth(2n, rest), k, fx_2, mc, xaBeWasmSlotPre(sk, fx_2, acc));
     return cons(
-      xaBeWasmSet(
-        xaAirVDstName(d),
+      xaBeWasmSetPre(
+        dn,
+        sk,
         xaBeWasmMemVt(mty),
         fx_2,
         xaBeWasmLoadTyO(mty, xaBeWasmUncheckedMoff(k), head(r))
@@ -2763,21 +2819,13 @@ function xaBeWasmEmitLoadxOpt(ins, bi, ii, fx_2, mc, acc) {
     );
   } else if (((!(spans === null)) && (!((spans.get(key) ?? null) === null)))) {
     const sp = (spans.get(key) ?? null);
-    const r = xaBeWasmSpanAddrx(nth(0n, rest), nth(1n, rest), nth(2n, rest), head(sp), tail(sp), fx_2, mc, acc);
+    const r = xaBeWasmSpanAddrx(nth(0n, rest), nth(1n, rest), nth(2n, rest), head(sp), tail(sp), fx_2, mc, xaBeWasmSlotPre(sk, fx_2, acc));
     const mo = (4096n + (xaAirVOpArg1(off) - head(sp)));
-    return cons(
-      xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx_2, xaBeWasmLoadTyO(mty, mo, head(r))),
-      tail(r)
-    );
+    return cons(xaBeWasmSetPre(dn, sk, xaBeWasmMemVt(mty), fx_2, xaBeWasmLoadTyO(mty, mo, head(r))), tail(r));
   } else if (al_truthy(xaBeWasmInlineMemP(bi, fx_2, mc))) {
-    const r = xaBeWasmAddrxInline(nth(0n, rest), nth(1n, rest), nth(2n, rest), off, xaBeWasmMemWidth(mty), fx_2, mc, acc);
+    const r = xaBeWasmAddrxInline(nth(0n, rest), nth(1n, rest), nth(2n, rest), off, xaBeWasmMemWidth(mty), fx_2, mc, xaBeWasmSlotPre(sk, fx_2, acc));
     return cons(
-      xaBeWasmSet(
-        xaAirVDstName(d),
-        xaBeWasmMemVt(mty),
-        fx_2,
-        xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), head(r))
-      ),
+      xaBeWasmSetPre(dn, sk, xaBeWasmMemVt(mty), fx_2, xaBeWasmLoadTyO(mty, xaBeWasmMoff(off), head(r))),
       tail(r)
     );
   } else {
@@ -4242,14 +4290,14 @@ function xaBeWasmPeepI32z(rest, acc) {
   } else {
     const op2 = head(r);
     if ((op2 === 70n)) {
-      return cons(tail(r), cons(sym("bool"), cons(69n, tail(sk))));
+      return [tail(r), sym("eqz"), cons(69n, tail(sk))];
     } else if (((op2 === 106n) || (op2 === 107n) || (op2 === 114n) || (op2 === 115n) || (op2 === 26n))) {
-      return cons(tail(r), tail(sk));
+      return [tail(r), null, tail(sk)];
     } else if ((op2 === 71n)) {
       const sk2 = xaObjWasmPpSkipDbg(tail(r), tail(sk));
       const r2 = head(sk2);
       if ((pairp(r2) && (!pairp(head(r2))) && ((head(r2) === 13n) || (head(r2) === 4n)))) {
-        return cons(r2, tail(sk2));
+        return [r2, null, tail(sk2)];
       } else {
         return null;
       }
@@ -4259,7 +4307,7 @@ function xaBeWasmPeepI32z(rest, acc) {
   }
 }
 
-/** Match `i64.const 0` (`66 0`) followed (across `(dbg src)`) by `i64.eq`, identity binop, or `drop`. */
+/** Match `i64.const 0` (`66 0`) followed (across `(dbg src)`) by `i64.eq`, `i64.ne` (+ `i32.eqz`/`if..else`), identity binop, or `drop`. */
 // local
 function xaBeWasmPeepI64z(rest, acc) {
   const sk = xaObjWasmPpSkipDbg(rest, acc);
@@ -4269,9 +4317,29 @@ function xaBeWasmPeepI64z(rest, acc) {
   } else {
     const op2 = head(r);
     if ((op2 === 81n)) {
-      return cons(tail(r), cons(sym("bool"), cons(80n, tail(sk))));
+      return [tail(r), sym("bool"), cons(80n, tail(sk))];
     } else if (((op2 === 124n) || (op2 === 125n) || (op2 === 132n) || (op2 === 133n) || (op2 === 26n))) {
-      return cons(tail(r), tail(sk));
+      return [tail(r), null, tail(sk)];
+    } else if ((op2 === 82n)) {
+      const sk2 = xaObjWasmPpSkipDbg(tail(r), tail(sk));
+      const r2 = head(sk2);
+      if ((pairp(r2) && (!pairp(head(r2))) && (head(r2) === 69n))) {
+        return [tail(r2), sym("bool"), cons(80n, tail(sk2))];
+      } else if ((pairp(r2) &&
+        (!pairp(head(r2))) &&
+        (head(r2) === 4n) &&
+        pairp(tail(r2)) &&
+        (!pairp(head(tail(r2)))))) {
+        const sp = xaBeWasmPeepSplitIf(tail(tail(r2)), 0n, null, null, null);
+        if ((sp === null)) {
+          return [tail(r), sym("i64ne0"), cons(82n, cons(0n, cons(66n, tail(sk))))];
+        } else {
+          const reord = xaAppendFast(nth(1n, sp), cons(5n, xaAppendFast(nth(0n, sp), cons(11n, nth(2n, sp)))));
+          return [cons(4n, cons(head(tail(r2)), reord)), sym("bool"), cons(80n, tail(sk2))];
+        }
+      } else {
+        return [tail(r), sym("i64ne0"), cons(82n, cons(0n, cons(66n, tail(sk))))];
+      }
     } else {
       return null;
     }
@@ -4284,7 +4352,7 @@ function xaBeWasmPeepEqzBool(rest, acc) {
   const sk = xaObjWasmPpSkipDbg(rest, acc);
   const r = head(sk);
   if ((pairp(r) && (!pairp(head(r))) && (head(r) === 69n))) {
-    return cons(tail(r), tail(sk));
+    return [tail(r), sym("bool"), tail(sk)];
   } else {
     return null;
   }
@@ -4301,7 +4369,7 @@ function xaBeWasmPeepEqz2(rest, acc) {
     const sk2 = xaObjWasmPpSkipDbg(tail(r), tail(sk));
     const r2 = head(sk2);
     if ((pairp(r2) && (!pairp(head(r2))) && ((head(r2) === 13n) || (head(r2) === 4n)))) {
-      return cons(r2, tail(sk2));
+      return [r2, null, tail(sk2)];
     } else {
       return null;
     }
@@ -4337,41 +4405,98 @@ function xaBeWasmPeepSplitIf(xs, d, hasElse, aRev, cur) {
   }
 }
 
-/** Match `i32.eqz; if <bt> A else B end` -> `if <bt> B else A end`, preserving all `(dbg src)` markers. */
+/** Match `i32.eqz; if <bt> A else B end` -> `if <bt> B else A end`, splicing `if <bt>` back into `xs` for `cstk` parity. */
 // local
 function xaBeWasmPeepEqzIf(rest, acc) {
   const sk = xaObjWasmPpSkipDbg(rest, acc);
   const r = head(sk);
-  if ((!(pairp(r) && (!pairp(head(r))) && (head(r) === 4n)))) {
+  if ((!(pairp(r) && (!pairp(head(r))) && (head(r) === 4n) && pairp(tail(r)) && (!pairp(head(tail(r))))))) {
     return null;
   } else {
-    const cp = xaObjWasmPpCopyImm(4n, tail(r), cons(4n, tail(sk)));
-    const sp = xaBeWasmPeepSplitIf(head(cp), 0n, null, null, null);
+    const sp = xaBeWasmPeepSplitIf(tail(tail(r)), 0n, null, null, null);
     if ((sp === null)) {
       return null;
     } else {
       const reord = xaAppendFast(nth(1n, sp), cons(5n, xaAppendFast(nth(0n, sp), cons(11n, nth(2n, sp)))));
-      return cons(reord, tail(cp));
+      return [cons(4n, cons(head(tail(r)), reord)), null, tail(sk)];
     }
   }
 }
 
-/** Pass 2 of bytecode peephole: fold zero comparisons, identity ops, eqz/branch polarity, `nop`, and pure-push+`drop`. */
+/** True when `prev-op` proves top-of-stack is already a `0`/`1` boolean. */
 // local
-function xaBeWasmPeepBytes(xs, prevBool, acc) {
+function xaBeWasmPeepBoolP(prevOp) {
+  return (
+    al_eq(prevOp, sym("bool")) ||
+    (
+      al_eq(prevOp, sym("eqz")) ||
+      (al_eq(prevOp, sym("i64ne0")) || (pairp(prevOp) && al_eq(head(prevOp), sym("inv"))))
+    )
+  );
+}
+
+/** Classify normal emitted opcode `op` for downstream peepholes without ever inspecting raw immediate bytes. */
+// local
+function xaBeWasmPeepNextPrev(op) {
+  if ((op === 69n)) {
+    return sym("eqz");
+  } else if ((xaObjWasmPpInvCmp(op) >= 0n)) {
+    return cons(sym("inv"), op);
+  } else if (((op >= 69n) && (op <= 102n))) {
+    return sym("bool");
+  } else if (al_truthy(xaObjWasmPpNoreturnP(op))) {
+    return sym("noret");
+  } else {
+    return null;
+  }
+}
+
+/** Pass 2 of bytecode peephole: fold zero/tag comparisons, extends, `if; br; end`, `br_if 0; br L; end`, `unreachable`, `nop`, and pure-push+`drop`. */
+// local
+function xaBeWasmPeepBytes(xs, prevOp, cstk, acc) {
   if ((xs === null)) {
     return reverse(acc);
   } else if (pairp(head(xs))) {
-    return xaBeWasmPeepBytes(tail(xs), (al_eq(head(head(xs)), sym("dbg")) ? prevBool : null), cons(head(xs), acc));
+    return xaBeWasmPeepBytes(tail(xs), (al_eq(head(head(xs)), sym("dbg")) ? prevOp : null), cstk, cons(head(xs), acc));
   } else if ((head(xs) === 1n)) {
-    return xaBeWasmPeepBytes(tail(xs), prevBool, acc);
+    return xaBeWasmPeepBytes(tail(xs), prevOp, cstk, acc);
+  } else if (((head(xs) === 0n) && al_eq(prevOp, sym("noret")))) {
+    return xaBeWasmPeepBytes(tail(xs), sym("noret"), cstk, acc);
   } else {
     const op = head(xs);
     const rest = tail(xs);
-    const m = (((op === 65n) && pairp(rest) && (!pairp(head(rest))) && (head(rest) === 0n)) ? xaBeWasmPeepI32z(tail(rest), acc) : (((op === 66n) && pairp(rest) && (!pairp(head(rest))) && (head(rest) === 0n)) ? xaBeWasmPeepI64z(tail(rest), acc) : ((op === 69n) ? (() => {
-      const m0 = (al_truthy(prevBool) ? xaBeWasmPeepEqzBool(rest, acc) : null);
+    const m = (((op === 65n) && pairp(rest) && (!pairp(head(rest))) && (head(rest) === 0n)) ? xaBeWasmPeepI32z(tail(rest), acc) : (((op === 66n) && pairp(rest) && (!pairp(head(rest))) && (head(rest) === 0n)) ? xaBeWasmPeepI64z(tail(rest), acc) : ((op === 66n) ? (() => {
+      const m0 = xaBeWasmPeepI64andNe0(rest, acc);
+      if ((m0 === null)) {
+        return null;
+      } else {
+        return [head(m0), null, tail(m0)];
+      }
+    })() : (((op === 172n) || (op === 173n)) ? (() => {
+      const m0 = xaBeWasmPeepExtZ(rest, acc);
+      if ((m0 === null)) {
+        return null;
+      } else {
+        return [head(m0), head(tail(m0)), tail(tail(m0))];
+      }
+    })() : ((op === 4n) ? (() => {
+      const m0 = xaBeWasmPeepIfBr(rest, acc);
+      if ((m0 === null)) {
+        return null;
+      } else {
+        return [head(m0), null, tail(m0)];
+      }
+    })() : ((op === 13n) ? (() => {
+      const m0 = xaBeWasmPeepBrif0Br(rest, cstk, prevOp, acc);
+      if ((m0 === null)) {
+        return null;
+      } else {
+        return [head(m0), null, tail(m0)];
+      }
+    })() : ((op === 69n) ? (() => {
+      const m0 = (al_truthy(xaBeWasmPeepBoolP(prevOp)) ? xaBeWasmPeepEqzBool(rest, acc) : null);
       if ((!(m0 === null))) {
-        return cons(head(m0), cons(sym("bool"), tail(m0)));
+        return m0;
       } else {
         const m1 = xaBeWasmPeepEqz2(rest, acc);
         if ((!(m1 === null))) {
@@ -4380,33 +4505,33 @@ function xaBeWasmPeepBytes(xs, prevBool, acc) {
           return xaBeWasmPeepEqzIf(rest, acc);
         }
       }
-    })() : null)));
+    })() : null)))))));
     if ((!(m === null))) {
-      const keepB = (pairp(tail(m)) && al_eq(head(tail(m)), sym("bool")));
-      const ma = (al_truthy(keepB) ? tail(tail(m)) : tail(m));
-      return xaBeWasmPeepBytes(head(m), keepB, ma);
+      return xaBeWasmPeepBytes(nth(0n, m), nth(1n, m), cstk, nth(2n, m));
     } else if (al_truthy(xaBeWasmPeepPurePushP(op))) {
       const after = head(xaObjWasmPpCopyImm(op, rest, null));
       const sk = xaObjWasmPpSkipDbg(after, acc);
       const r = head(sk);
       if ((pairp(r) && (!pairp(head(r))) && (head(r) === 26n))) {
-        return xaBeWasmPeepBytes(tail(r), null, tail(sk));
+        return xaBeWasmPeepBytes(tail(r), null, cstk, tail(sk));
       } else {
         const cp = xaObjWasmPpCopyImm(op, rest, cons(op, acc));
-        return xaBeWasmPeepBytes(head(cp), null, tail(cp));
+        return xaBeWasmPeepBytes(head(cp), null, cstk, tail(cp));
       }
     } else {
       const cp = xaObjWasmPpCopyImm(op, rest, cons(op, acc));
-      return xaBeWasmPeepBytes(head(cp), (al_bool((op >= 69n)) && al_bool((op <= 102n))), tail(cp));
+      const cstk2 = ((op === 2n) ? cons(((pairp(rest) && (!pairp(head(rest))) && (head(rest) === 64n)) ? 0n : 2n), cstk) : ((op === 3n) ? cons(1n, cstk) : (((op === 4n) || (op === 6n)) ? cons(2n, cstk) : (((op === 11n) || (op === 24n)) ? (pairp(cstk) ? tail(cstk) : null) : cstk))));
+      return xaBeWasmPeepBytes(head(cp), xaBeWasmPeepNextPrev(op), cstk2, tail(cp));
     }
   }
 }
 
-/** Run sound post-lowering bytecode peepholes on a resolved forward Wasm body, preserving `(dbg src)` markers. */
+/** Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body. */
 function xaBeWasmPeepOpt(body, np) {
   const cnt = xaBeWasmPeepCount(body, new Map(), new Map(), new Map());
   const b1 = xaBeWasmPeepDeadRw(body, np, nth(0n, cnt), nth(1n, cnt), nth(2n, cnt), null);
-  return xaBeWasmPeepBytes(b1, null, null);
+  const b2 = xaBeWasmPeepBytes(b1, null, null, null);
+  return xaBeWasmPeepDeadBlocks(b2);
 }
 
 /** Map local index `idx + k` -> valtype from declared local type list `locals`. */
@@ -4756,7 +4881,7 @@ function xaBeWasmFinishOne(r, tidx, amap, thunks, trapFn) {
   const res1 = xaBeWasmPeepOpt(res0, np);
   const rw = xaObjWasmPpBodyRw(res1, np, nth(3n, r), nth(2n, r), trapFn);
   const cp = xaBeWasmColorLocalsMap(head(rw), np, nth(3n, r));
-  const crev = head(cp);
+  const crev = xaBeWasmPostColorPeep(head(cp));
   const cmap = tail(cp);
   const lr = xaObjWasmPpRelocal(crev, np, nth(3n, r));
   const lmap = (mapp(cmap) ? xaBeWasmClrComposeLmap(mapKeys(cmap), cmap, tail(lr)) : tail(lr));
