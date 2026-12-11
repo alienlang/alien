@@ -451,6 +451,30 @@
                           ((res/Ok fr1) (res/Ok (make-DecodedMedia fr1 ori t))))
                         (res/Ok (make-DecodedMedia fr0 ori nil)))))))))))))))
 
+  ;; Decodes PNG with eXIf orientation, asymmetric FrameLimits, and at-most-once frame-orient when orient-mode is 'all.
+  (def- decode-png-core ((data str) (flim mf/FrameLimits) (plim mf/PipelineLimits)
+                         (orient-mode sym)) -> (res/Result DecodedMedia str)
+    (let* ((ori (match (mex/exif-png-orientation data)
+                  ((res/Ok o) o)
+                  ((res/Err _) 1)))
+           (apply? (and (eq orient-mode 'all) (fx>= ori 2) (fx<= ori 8)))
+           (swap? (and (eq orient-mode 'all) (fx>= ori 5) (fx<= ori 8)))
+           (mw (mf/framelimits-max-width flim))
+           (mh (mf/framelimits-max-height flim))
+           (mdim (if (fx> mw mh) mw mh))
+           (pre-flim (if swap?
+                       (mf/frame-limits mdim mdim (mf/framelimits-max-pixels flim)
+                                        (mf/framelimits-max-bytes flim))
+                       flim)))
+      (match (decode-png-to-frame data pre-flim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok fr0)
+         (if apply?
+           (match (mf/frame-orient fr0 ori flim plim)
+             ((res/Err e) (res/Err e))
+             ((res/Ok fr1) (res/Ok (make-DecodedMedia fr1 ori t))))
+           (res/Ok (make-DecodedMedia fr0 ori nil)))))))
+
   ;; Shared raster-limits-only dispatcher decoupling WebP codec profile from orient-mode.
   (def- decode-raster-core ((data str) (mlim MediaLimits) (orient-mode sym)
                             (enforce-frame-cap bool) (webp-16mp? bool)) -> (res/Result DecodedMedia str)
@@ -466,10 +490,7 @@
              (flim (medialimits-flim mlim))
              (plim (medialimits-plim mlim)))
          (cond
-           ((eq fmt 'png)
-            (match (decode-png-to-frame data flim)
-              ((res/Err e) (res/Err e))
-              ((res/Ok fr) (res/Ok (make-DecodedMedia fr 1 nil)))))
+           ((eq fmt 'png) (decode-png-core data flim plim orient-mode))
            ((eq fmt 'jpeg) (decode-jpeg-core data flim plim orient-mode))
            ((eq fmt 'webp) (decode-webp-core data mlim orient-mode enforce-frame-cap webp-16mp?))
            ((eq fmt 'gif)
