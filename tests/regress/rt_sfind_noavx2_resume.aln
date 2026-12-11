@@ -1,0 +1,93 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression test for multi-byte string-find false-positive resume across AVX2/SSE2/SWAR/NEON paths
+;; (verifying rt_w1d_sfind_verify_resume gates AVX2 resume on rt_has_avx2_fma, plus SWAR/SIMD edge checks).
+
+;; Build an n-byte string filled with byte ch.
+(def- sfind-fill-lp ((sb !strbuf) (i i64) (n i64) (ch i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (sfind-fill-lp (strbuf-push-byte! sb ch) (fx+ i 1) n ch)))
+
+;; Allocate an n-byte constant string using a fresh strbuf.
+(def- sfind-fill ((n i64) (ch i64)) -> str
+  (sfind-fill-lp (strbuf-new (if (fx> n 16) n 16)) 0 n ch))
+
+;; Verify multi-byte string-find false positives across 32B/16B/8B/tail resume boundaries and high/NUL bytes.
+(def- chk-sfind-fp () -> bool
+  (let* ((h1 (cat "aZc" (sfind-fill 100 46) "aXc" (sfind-fill 20 46)))
+         (h2 (cat (sfind-fill 31 97) "b" (sfind-fill 31 97) "c" (sfind-fill 31 97) "d"))
+         (h3 (cat "a1c" "............." "a2c" "a3c" "............." "a4c" "a5c" (sfind-fill 40 46) "a9c"))
+         (b0 (bytes-byte 0))
+         (b1 (bytes-byte 1))
+         (b7f (bytes-byte 127))
+         (b80 (bytes-byte 128))
+         (bff (bytes-byte 255))
+         (n-hi (cat bff b0 b80))
+         (h-hi (cat bff b1 b80 (sfind-fill 70 127) bff b7f b80 (sfind-fill 40 1) n-hi)))
+    (and (fx= (string-find h1 "aXc" 0) 103)
+         (fx= (string-find h1 "aYc" 0) -1)
+         (fx= (string-find h2 "aab" 0) 29)
+         (fx= (string-find h2 "aac" 0) 61)
+         (fx= (string-find h2 "aad" 0) 93)
+         (fx= (string-find h2 "aae" 0) -1)
+         (fx= (string-find h3 "a9c" 0) 81)
+         (fx= (string-find h-hi n-hi 0) 116)
+         (fx= (string-find h-hi n-hi 117) -1))))
+
+;; Verify exact 128-bit i64-vec-sum fixnum/BigInt boundaries and u8-vec-sum past the 2048B flush boundary.
+(def- chk-vec-sums () -> bool
+  (let* ((p57 (fxshl 1 57))
+         (v8p (i64-vec-make 8 p57))
+         (v8n (i64-vec-make 8 (fx- 0 p57)))
+         (v8f (i64-vec-set (i64-vec-make 8 p57) 7 (fx- p57 1)))
+         (v9b (i64-vec-set (i64-vec-make 9 (fx- 0 p57)) 8 -1))
+         (v23 (i64-vec-make 23 2147483648))
+         (v25 (i64-vec-make 25 4294967295))
+         (v29 (i64-vec-make 29 -2147483648))
+         (u2200 (u8-vec-make 2200 255)))
+    (and (= (i64-vec-sum v8p) (* 8 p57))
+         (= (i64-vec-sum v8n) (* -8 p57))
+         (= (i64-vec-sum v8f) (- (* 8 p57) 1))
+         (= (i64-vec-sum v9b) (- (* -8 p57) 1))
+         (= (i64-vec-sum v23) (* 23 2147483648))
+         (= (i64-vec-sum v25) (* 25 4294967295))
+         (= (i64-vec-sum v29) (* 29 -2147483648))
+         (fx= (u8-vec-sum u2200) 561000))))
+
+;; Verify frameless elementwise vector ops, strbuf freeze paths, and affine u8-vec-copy-str isolation.
+(def- chk-ew-and-fbip () -> bool
+  (let* ((v1 (f32-vec-make 37 1.5))
+         (s-f64 (f32-vec-scale v1 2.0))
+         (s-fix (f32-vec-scale v1 2))
+         (s-neg0 (f32-vec-scale v1 -0.0))
+         (fa (f64-vec-make 37 1.25))
+         (fb (f64-vec-make 37 2.5))
+         (fadd (f64-vec-add fa fb))
+         (fmul (f64-vec-mul fa fb))
+         (ia (i32-vec-make 37 2147483647))
+         (ib (i32-vec-make 37 1))
+         (iadd (i32-vec-add ia ib))
+         (sb-big (strbuf-push-str! (strbuf-new 8192) "short"))
+         (junk (sfind-fill 100 66))
+         (s-big (strbuf-to-str sb-big))
+         (u0 (u8-vec-make 64 65))
+         (u1 (u8-vec-copy-str u0 10 "XYZ"))
+         (ar-ok (with-arena
+                  (let ((u2 (u8-vec-copy-str u0 0 "QQQ")))
+                    (and (fx= (u8-vec-ref u0 0) 65) (fx= (u8-vec-ref u2 0) 81))))))
+    (and (f64= (f32-vec-ref s-f64 36) 3.0)
+         (f64= (f32-vec-ref s-fix 36) 3.0)
+         (f64< (/ 1.0 (f32-vec-ref s-neg0 0)) 0.0)
+         (f64= (f64-vec-ref fadd 36) 3.75)
+         (f64= (f64-vec-ref fmul 36) 3.125)
+         (fx= (i32-vec-ref iadd 36) -2147483648)
+         (equal s-big "short")
+         (fx= (len junk) 100)
+         (fx= (u8-vec-ref u0 10) 65)
+         (fx= (u8-vec-ref u1 10) 88)
+         (fx= (u8-vec-ref u1 12) 90)
+         ar-ok)))
+
+;; Run all SIMD/SWAR/frameless regression checks and return t on success.
+(def main ()
+  (and (chk-sfind-fp) (chk-vec-sums) (chk-ew-and-fbip)))
