@@ -400,6 +400,24 @@
             "  mul.wide.u32 %rd7, %r7, 256; cvt.u64.u32 %rd9, %r8; add.u64 %rd7, %rd7, %rd9;"
             "  mov.u32 %r10, %nctaid.x; mul.wide.u32 %rd8, %r10, 256;"
             "  setp.eq.u32 %p1, %r5, 0;"
+            ;; 128-bit v4.u32 fast path when both pointers and total byte count are 16-byte aligned!
+            (cat "  shl.b64 %rd12, %rd5, " (str sh) ";")
+            "  or.b64 %rd13, %rd0, %rd2; or.b64 %rd13, %rd13, %rd12; and.b64 %rd13, %rd13, 15;"
+            "  setp.ne.u64 %p2, %rd13, 0; @%p2 bra L_SC_LOOP;"
+            "  shr.u64 %rd12, %rd12, 4;"
+            "L_SC_V4:"
+            "  setp.ge.u64 %p0, %rd7, %rd12; @%p0 bra L_SC_DONE;"
+            "  shl.b64 %rd9, %rd7, 4;"
+            "  add.u64 %rd10, %rd0, %rd9; add.u64 %rd11, %rd2, %rd9;"
+            "  @%p1 bra L_SC_V4_EXT;"
+            "  ld.global.v4.u32 {%r11, %r12, %r13, %r14}, [%rd11];"
+            "  st.global.v4.u32 [%rd10], {%r11, %r12, %r13, %r14};"
+            "  bra L_SC_V4_NEXT;"
+            "L_SC_V4_EXT:"
+            "  ld.global.v4.u32 {%r11, %r12, %r13, %r14}, [%rd10];"
+            "  st.global.v4.u32 [%rd11], {%r11, %r12, %r13, %r14};"
+            "L_SC_V4_NEXT:"
+            "  add.u64 %rd7, %rd7, %rd8; bra L_SC_V4;"
             "L_SC_LOOP:"
             "  setp.ge.u64 %p0, %rd7, %rd5; @%p0 bra L_SC_DONE;"
             (cat "  shl.b64 %rd9, %rd7, " (str sh) ";")
@@ -762,8 +780,8 @@
           (emit-logit-xform dt "P2")
           (list
             "  sub.f32 %f11, %f10, %f24; mul.f32 %f11, %f11, 0f3fb8aa3b; ex2.approx.f32 %f11, %f11;"
-            "  setp.eq.f32 %p5, %f10, 0fff800000; selp.f32 %f11, 0f00000000, %f11, %p5;"
             "  mul.f32 %f11, %f11, %f27;"
+            "  setp.eq.f32 %p5, %f10, 0fff800000; selp.f32 %f11, 0f00000000, %f11, %p5;"
             "  sub.f32 %f11, %f11, %f9;"
             "  setp.eq.u32 %p5, %r14, %r17; @%p5 sub.f32 %f11, %f11, %f30;"
             "  mul.f32 %f11, %f11, %f15;"
@@ -800,7 +818,7 @@
   ;; Emit PTX for in-place fcer_ce_inplace_{dt}.
   (def fcer-ce-inplace-ptx ((arch str) (dt sym)) -> str (fcer-ce-ptx arch dt t))
 
-  ;; Return all 14 PTX kernels for target arch ("sm_80" or "sm_90").
+  ;; Return all 17 PTX kernels for target arch ("sm_80" or "sm_90").
   (def fcer-all-kernels-for ((arch str)) -> (list FcerKernel)
     (check-arch! arch)
     (append
