@@ -58,7 +58,17 @@
        (r/err-p (s/decompress (bs (list 10 244 255 255 255))))
        (r/err-p (s/decompress (cat (w/uvar 60000000) (bs (list 0)))))
        (r/err-p (s/decompress-limit (cat (bs (list 5 16)) "hello") 4))
+       (r/err-p (s/decompress-limit (bs (list 0)) -1))
        (r/err-p (s/decompress-range "abc" 2 1 10))
+       (r/err-p (s/decompress-range "abc" -1 2 10))
+       (r/err-p (s/decompress-range "abc" 0 4 10))
+       (r/err-p (s/decompress (bs (list 255 255 255 255 16))))
+       (r/err-p (s/decompress (bs (list 128 128 128 128 128 0))))
+       (r/err-p (s/decompress (cat (bs (list 10 0)) "a" (bs (list 1 0)))))
+       (r/err-p (s/decompress (cat (bs (list 10 0)) "a" (bs (list 2 0 0)))))
+       (r/err-p (s/decompress (cat (bs (list 10 0)) "a" (bs (list 1)))))
+       (r/err-p (s/decompress (cat (bs (list 10 0)) "a" (bs (list 2 1)))))
+       (r/err-p (s/decompress (bs (list 10 252 255 255 255 255))))
        (match (s/decompress (w/uvar 67108865)) ((r/Err e) (equal e (w/string-limit-error))) (_ nil))))
 
 ;; Runs every check; fixture files are read with the fs-ro capability only.

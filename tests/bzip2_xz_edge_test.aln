@@ -3,8 +3,11 @@
 (import xz :as xz)
 (import xz_wire :as w)
 (import lzma :as lz)
+(import lzma_chunks :as lzc)
+(import lzma_encode :as lze)
 (import codec_limits :as lim)
 (import compress_bytes :as b)
+(import compress_output :as co)
 (import crypto :as cr)
 (import result :as res)
 
@@ -232,12 +235,28 @@
          (match (xz/xz-encode-opts src 4 16 1048576 defaults)
            ((res/Ok w) (equal (xz/xz-decode w) (res/Ok src))) ((res/Err _) nil)))))
 
+;; Pins direct exported entrypoints against undersized CRC64 tables, invalid slices, and sub-minimum dictionaries.
+(def- direct-api-edges () -> bool
+  (let ((lz2-ok (res/result-unwrap-or (lz/lzma2-encode "aaaaaaaaaaaaaaaaaaaaaaaaaaaa") "")))
+    (and (equal (w/checksum-range "abcdefgh" 0 8 4 (i64-vec-make 0 0)) (w/checksum "abcdefgh" 4))
+         (fx< (w/vli "a" -1 1) 0)
+         (fx< (w/vli "a" 0 2) 0)
+         (res/none-p (lzc/read-chunk (bytes-byte 0) -1 1))
+         (res/none-p (lzc/read-chunk (bytes-byte 0) 0 2))
+         (match (lz/decode-block (bytes-byte 0) -1 1 4096 100) ((co/Invalid _) t) (_ nil))
+         (match (lz/decode-block lz2-ok 0 (len lz2-ok) 0 100) ((co/Invalid _) t) (_ nil))
+         (match (lz/decode-block lz2-ok 0 (len lz2-ok) 4096 -1) ((co/Invalid _) t) (_ nil))
+         (res/err-p (lze/encode-block "abc" 2 1 4096 100))
+         (res/err-p (lze/encode-block "abc" -1 2 4096 100))
+         (res/err-p (lze/encode-block "abc" 0 3 0 100)))))
+
 ;; Any raise terminates the pure test binary and fails the required marker check.
 (def main () -> str
   (cond ((not (lzma2-continuation)) "LZMA2 continuation regression")
         ((not (lzma-dictionary-64)) "LZMA 64 MiB dictionary regression")
         ((not (lzma-alone-empty)) "LZMA-Alone empty or properties regression")
         ((not (window-growth)) "LZMA history window growth regression")
+        ((not (direct-api-edges)) "direct XZ/LZMA API boundary failure")
         ((not (chunk-edges)) "LZMA2 chunk edge failure")
         ((not (limit-edges)) "codec limit edge failure")
         ((not (bzip-edges)) "Bzip2 Huffman or CRC edge failure")

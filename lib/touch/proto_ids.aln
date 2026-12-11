@@ -540,7 +540,7 @@
       ((= prop-id 23) 256)
       (t 0)))
 
-  ;; Validate scalar i32 prop value range across all frozen profiles (1..29).
+  ;; Validate scalar i32 prop value range across all frozen profiles (1..32).
   (def am-prop-i32-valid-p ((prop-id i64) (val i64)) -> bool
     (cond
       ((or (= prop-id 1)

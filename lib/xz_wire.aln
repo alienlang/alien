@@ -20,7 +20,8 @@
               (t (fxor (fxshl q 28) n))))))
 
   ;; Returns the next byte cursor and the bounded VLI packed into a nonnegative scalar.
-  (def vli ((s str) (p i64) (end i64)) -> i64 (vli-loop s p end 0 0))
+  (def vli ((s str) (p i64) (end i64)) -> i64
+    (if (or (fx< p 0) (fx> end (len s))) -1 (vli-loop s p end 0 0)))
 
   ;; Extracts the VLI value from a verified packed result.
   (def vli-value ((r i64)) -> i64 (fxand r 268435455))
@@ -105,9 +106,9 @@
   (def checksum-range ((s str) (p i64) (end i64) (check i64) (tab i64-vec)) -> str
     (cond ((fx= check 1) (bytes-u32 (crc32-range s p end)))
           ((fx= check 4)
-           (if (fx>= (i64-vec-len tab) 4096)
-             (crc64-loop8 s p end tab 4294967295 4294967295)
-             (crc64-loop s p end tab 4294967295 4294967295)))
+           (cond ((fx>= (i64-vec-len tab) 4096) (crc64-loop8 s p end tab 4294967295 4294967295))
+                 ((fx>= (i64-vec-len tab) 2048) (crc64-loop s p end tab 4294967295 4294967295))
+                 (t (crc64-loop8 s p end (check-table 4) 4294967295 4294967295))))
           ((fx= check 10) (cr/sha256 (sub s p end)))
           (t "")))
 
