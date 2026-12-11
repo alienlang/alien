@@ -4027,18 +4027,12 @@ private fun xaBeWasmVmemAddr32(base: Any?, off: Any?, fx: Any?, mc: Any?, acc: A
     }
 }
 
-// True when a 32-byte `vpair` access `(base, off)` in the current block is proven in-bounds by a hoisted loop preheader.
-private fun xaBeWasmVpairSkipP(bop: Any?, oop: Any?, fx: Any?): Any? {
-    val bi = fx["cur-bi"]
-    if (bi != null && xaAirVOpTag(bop) == "var" && xaAirVOpTag(oop) == "var") {
-        val vk = bi.toString() + ":" + xaAirVOpArg1(bop).toString() + ":" + xaAirVOpArg1(oop).toString()
-        val vp1 = fx["vp-skip"]
-        val sp = fx["mchk-span"]
-        val vp2 = if (sp == null) null else sp["vp-skip"]
-        return ((vp1 != null && vp1[vk] != null) || (vp2 != null && vp2[vk] != null))
-    } else {
-        return null
-    }
+// True when the 32-byte `vpair` access at instruction key `k0` is proven in-bounds by a hoisted loop preheader.
+private fun xaBeWasmVpairSkipP(k0: Any?, fx: Any?): Any? {
+    val vp1 = fx["vp-skip"]
+    val sp = fx["mchk-span"]
+    val vp2 = if (sp == null) null else sp["vp-skip"]
+    return ((vp1 != null && vp1[k0] != null) || (vp2 != null && vp2[k0] != null))
 }
 
 // Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
@@ -4054,7 +4048,7 @@ fun xaBeWasmEmitVpair(ins0: Any?, ins1: Any?, bi: Any?, ii: Any?, fx: Any?, mc: 
     val unck = (skip != null && skip[k0] != null && (skip[k0 + 1L]) != null)
     val r0 = run {
         when {
-            xaBeWasmVpairSkipP(bop, oop, fx) != null -> {
+            xaBeWasmVpairSkipP(k0, fx) != null -> {
                 val rb = xaBeWasmOp(bop, 126L, null, fx, mc, acc)
                 val ro = xaBeWasmOp(oop, 126L, null, fx, rb.second, xaObjWasmOp(167L, rb.first))
                 listOf(xaObjWasmOp(106L, xaObjWasmOp(167L, ro.first)), ro.second, 0L)

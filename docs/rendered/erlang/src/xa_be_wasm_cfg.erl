@@ -1,7 +1,7 @@
 % [Alien pure view (erlang) | 214 fns, 0 structs | 5 effectful]
 % effects: sys-exec=2
 -module(alien_mod).
--export([xa_be_wasm_scfg_emit_inlif/6, xa_be_wasm_scfg_plan/3, xa_be_wasm_scfg_depth/4, xa_be_wasm_scfg_open_blks/3, xa_be_wasm_scfg_close_loops/4, xa_be_wasm_scfg_emit_body/3, xa_be_wasm_scfg_selftest_cli/0, xa_be_wasm_may_grow_p/2, xa_be_wasm_lh_inv_p/4, xa_be_wasm_lh_match_idx/6, xa_be_wasm_lh_collect_chain/13, xa_be_wasm_lh_collect_insts/13, xa_be_wasm_lh_mark_skip/2, xa_be_wasm_lhoist_scale/3, xa_be_wasm_lhoist_push_ivmax/7, xa_be_wasm_mchk_plan/6, xa_be_wasm_inline_mem_p/3, xa_be_wasm_chk_limit_fx/3, xa_be_wasm_addr_inline/6, xa_be_wasm_addrx_inline/8, xa_be_wasm_emit_load_opt/6, xa_be_wasm_emit_store_opt/6, xa_be_wasm_emit_loadx_opt/6, xa_be_wasm_emit_storex_opt/6, xa_be_wasm_emit_call_inline/5, xa_be_wasm_q_vec_fill/4, xa_be_wasm_q_check_cap/2, xa_be_wasm_q_need_slots/1, xa_be_wasm_qs_build/2, xa_be_wasm_qs_unpack_body/0, xa_be_wasm_dwarf_customs/8, xa_be_wasm_p4_selftest_cli/0, xa_be_wasm_detect_darwin_cpus/0, xa_be_wasm_read_par_workers/0, xa_be_wasm_par_compile_chunk/1, xa_be_wasm_compile_fns_par/5, xa_be_wasm_peep_opt/2, xa_be_wasm_color_locals/3, xa_be_wasm_finish_chunk/1, xa_be_wasm_finish_funcs_live_par/6]).
+-export([xa_be_wasm_scfg_emit_inlif/6, xa_be_wasm_scfg_plan/3, xa_be_wasm_scfg_depth/4, xa_be_wasm_scfg_open_blks/3, xa_be_wasm_scfg_close_loops/4, xa_be_wasm_scfg_emit_body/3, xa_be_wasm_scfg_selftest_cli/0, xa_be_wasm_may_grow_p/2, xa_be_wasm_lh_add_params/2, xa_be_wasm_lh_inv_p/4, xa_be_wasm_lh_match_idx/6, xa_be_wasm_lh_collect_chain/14, xa_be_wasm_lh_collect_insts/14, xa_be_wasm_lh_mark_skip/2, xa_be_wasm_lhoist_scale/3, xa_be_wasm_lhoist_push_ivmax/7, xa_be_wasm_mchk_plan/7, xa_be_wasm_inline_mem_p/3, xa_be_wasm_chk_limit_fx/3, xa_be_wasm_addr_inline/6, xa_be_wasm_addrx_inline/8, xa_be_wasm_emit_load_opt/6, xa_be_wasm_emit_store_opt/6, xa_be_wasm_emit_loadx_opt/6, xa_be_wasm_emit_storex_opt/6, xa_be_wasm_emit_call_inline/5, xa_be_wasm_q_vec_fill/4, xa_be_wasm_q_check_cap/2, xa_be_wasm_q_need_slots/1, xa_be_wasm_qs_build/2, xa_be_wasm_qs_unpack_body/0, xa_be_wasm_dwarf_customs/8, xa_be_wasm_p4_selftest_cli/0, xa_be_wasm_detect_darwin_cpus/0, xa_be_wasm_read_par_workers/0, xa_be_wasm_par_compile_chunk/1, xa_be_wasm_compile_fns_par/5, xa_be_wasm_peep_opt/2, xa_be_wasm_color_locals/3, xa_be_wasm_finish_chunk/1, xa_be_wasm_finish_funcs_live_par/6]).
 
 %% Append unique elements of `xs` onto `acc` (preserving order of first appearance).
 % local
@@ -1394,11 +1394,13 @@ xa_be_wasm_may_grow_p(Ins, Ng) ->
 xa_be_wasm_mchk_xkey(Bnm, Inm, Sc) ->
     (al_str(Bnm) ++ (bytes_byte(0) ++ (al_str(Inm) ++ (bytes_byte(0) ++ al_str(Sc))))).
 
-%% Record SSA affine index aliases (`l.val.bits`, `l.mov`, `l.add`/`l.sub` with small const) into `aff`.
+%% Record 64-bit SSA affine index aliases (`l.val.bits`, `l.val.from.i64`, `l.mov`, `(tag0)` `l.fix.word`, `l.add`/`l.sub` with small const) into `aff`.
 % local
 xa_be_wasm_mchk_aff_inst(Ins, Aff) ->
     Dsts = xa_air_inst_dsts(Ins),
-    case ((Dsts =:= nil orelse Dsts =:= []) orelse al_pairp(al_cdr(Dsts))) of
+    case ((Dsts =:= nil orelse Dsts =:= []) orelse
+        al_pairp(al_cdr(Dsts)) orelse
+        (not al_truthy(xa_be_wasm_vlh_i64_ty_p(xa_air_v_dst_type(al_car(Dsts)))))) of
         true -> Aff;
         false ->
             Dn = al_str(xa_air_v_dst_name(al_car(Dsts))),
@@ -1407,7 +1409,7 @@ xa_be_wasm_mchk_aff_inst(Ins, Aff) ->
             case ((Op =:= "l.val.bits") orelse
                 (Op =:= "l.val.from.i64") orelse
                 (Op =:= "l.mov") orelse
-                (Op =:= "l.fix.word")) of
+                ((Op =:= "l.fix.word") andalso (not al_null(xa_air_v_get_attr(xa_air_inst_attrs(Ins), "tag0"))))) of
                 true -> case ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= var)) of
                     true ->
                         Vn = al_str(xa_air_v_op_arg1(al_car(Args))),
@@ -1967,18 +1969,16 @@ xa_be_wasm_lh_scan_insts(Insts, Ii, N, Ng, Defs, HasSt, HasTrap) ->
                                 (Op =:= "l.memset") orelse
                                 (Op =:= "l.cas") orelse
                                 (Op =:= "l.xchg") orelse
-                                (Op =:= "l.xadd"))
+                                (Op =:= "l.xadd") orelse
+                                (Op =:= "l.hp.set") orelse
+                                (Op =:= "l.hl.set"))
                     end,
                     Tr2 = case HasTrap of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
                             ((Op =:= "l.sdiv") orelse (Op =:= "l.srem") orelse (Op =:= "l.udiv") orelse (Op =:= "l.urem"))
                     end,
-                    Ds = xa_air_inst_dsts(Ins),
-                    Defs2 = case (is_list(Ds) andalso Ds =/= []) of
-                        true -> al_put(Defs, al_str(xa_air_v_dst_name(al_car(Ds))), true);
-                        false -> Defs
-                    end,
+                    Defs2 = xa_be_wasm_lh_add_params(xa_air_inst_dsts(Ins), Defs),
                     xa_be_wasm_lh_scan_insts(Insts, al_wrap((Ii + 1)), N, Ng, Defs2, St2, Tr2)
             end
     end.
@@ -2046,8 +2046,7 @@ xa_be_wasm_lh_scan_blks(Blks, Bi, Lh, Le, Bidx, Ng, Defs, HasSt, HasEarly, HasTr
             end
     end.
 
-%% Add block parameter names to defined-in-loop map `defs`.
-% local
+%% Add destination/parameter names `ps` to defined-in-loop map `defs`.
 xa_be_wasm_lh_add_params(Ps, Defs) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Defs;
@@ -2132,6 +2131,8 @@ xa_be_wasm_lh_sar3_inst(Ins, Aff, Sar3) ->
             Ds = xa_air_inst_dsts(Ins),
             Args = xa_air_inst_args(Ins),
             case (not ((is_list(Ds) andalso Ds =/= []) andalso
+                al_null(al_cdr(Ds)) andalso
+                al_truthy(xa_be_wasm_vlh_i64_ty_p(xa_air_v_dst_type(al_car(Ds)))) andalso
                 (is_list(Args) andalso Args =/= []) andalso
                 al_pairp(al_cdr(Args)))) of
                 true -> Sar3;
@@ -2398,7 +2399,7 @@ xa_be_wasm_lh_match_idx(Inm, Sc, OffVal, IvNm, Aff, Sar3) ->
     end.
 
 %% Follow unconditional strictly-forward `(jump nxt ...)` chain from `cur` inside `[lh+1, le]` collecting hoistable accesses.
-xa_be_wasm_lh_collect_chain(Blks, Cur, Lh, Le, Bidx, IvNm, Defs, Hpm, InvMap, Valtbl, Aff, Sar3, Cands) ->
+xa_be_wasm_lh_collect_chain(Blks, Cur, Lh, Le, Bidx, IvNm, Defs, Hpm, InvMap, Valtbl, Aff, Sar3, VpPos, Cands) ->
     B = xa_air_v_blk_at(Blks, Cur),
     Insts = xa_air_blk_insts(B),
     C2 = xa_be_wasm_lh_collect_insts(
@@ -2414,6 +2415,7 @@ xa_be_wasm_lh_collect_chain(Blks, Cur, Lh, Le, Bidx, IvNm, Defs, Hpm, InvMap, Va
         Valtbl,
         Aff,
         Sar3,
+        VpPos,
         Cands
     ),
     Tm = xa_air_blk_term(B),
@@ -2421,14 +2423,30 @@ xa_be_wasm_lh_collect_chain(Blks, Cur, Lh, Le, Bidx, IvNm, Defs, Hpm, InvMap, Va
         true ->
             Nxt = maps:get(al_str(xa_air_v_op_arg1(al_nth(0, xa_air_term_args(Tm)))), Bidx, nil),
             case ((not (Nxt =:= nil orelse Nxt =:= [])) andalso (Nxt > Cur) andalso (Nxt =< Le)) of
-                true -> xa_be_wasm_lh_collect_chain(Blks, Nxt, Lh, Le, Bidx, IvNm, Defs, Hpm, InvMap, Valtbl, Aff, Sar3, C2);
+                true ->
+                    xa_be_wasm_lh_collect_chain(
+                        Blks,
+                        Nxt,
+                        Lh,
+                        Le,
+                        Bidx,
+                        IvNm,
+                        Defs,
+                        Hpm,
+                        InvMap,
+                        Valtbl,
+                        Aff,
+                        Sar3,
+                        VpPos,
+                        C2
+                    );
                 false -> C2
             end;
         false -> C2
     end.
 
 %% Scan instructions `ii..n-1` of block `bi` collecting hoistable `(base, iv-nm, scale, sh)` indexed & 32B-`vpair` accesses.
-xa_be_wasm_lh_collect_insts(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, Valtbl, Aff, Sar3, Cands) ->
+xa_be_wasm_lh_collect_insts(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, Valtbl, Aff, Sar3, VpPos, Cands) ->
     case (Ii >= N) of
         true -> Cands;
         false ->
@@ -2448,6 +2466,7 @@ xa_be_wasm_lh_collect_insts(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, V
                     Valtbl,
                     Aff,
                     Sar3,
+                    VpPos,
                     Cands
                 ),
                 case (not (Vc =:= nil orelse Vc =:= [])) of
@@ -2465,6 +2484,7 @@ xa_be_wasm_lh_collect_insts(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, V
                             Valtbl,
                             Aff,
                             Sar3,
+                            VpPos,
                             Vc
                         );
                     false ->
@@ -2481,6 +2501,7 @@ xa_be_wasm_lh_collect_insts(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, V
                             Valtbl,
                             Aff,
                             Sar3,
+                            VpPos,
                             Cands
                         )
                 end;
@@ -2498,6 +2519,7 @@ xa_be_wasm_lh_collect_insts(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, V
                         Valtbl,
                         Aff,
                         Sar3,
+                        VpPos,
                         Cands
                     );
                     false -> Args = xa_air_inst_args(Ins),
@@ -2543,6 +2565,7 @@ xa_be_wasm_lh_collect_insts(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, V
                                 Valtbl,
                                 Aff,
                                 Sar3,
+                                VpPos,
                                 Cands
                             );
                         false ->
@@ -2595,6 +2618,7 @@ xa_be_wasm_lh_collect_insts(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, V
                                         Valtbl,
                                         Aff,
                                         Sar3,
+                                        VpPos,
                                         al_put(Cands, Ck, Ent)
                                     );
                                 false ->
@@ -2611,6 +2635,7 @@ xa_be_wasm_lh_collect_insts(Insts, Ii, N, Bi, IsBody, IvNm, Defs, Hpm, InvMap, V
                                         Valtbl,
                                         Aff,
                                         Sar3,
+                                        VpPos,
                                         Cands
                                     )
                             end
@@ -2628,7 +2653,7 @@ xa_be_wasm_lh_mark_skip(Ks, Skip) ->
 
 %% Analyze one certified loop `lh..le` for Mode 1 or Mode 2 bounds-check hoisting, returning `(list skip vp-skip lhoist ghoist)`.
 % local
-xa_be_wasm_lh_one_loop(Blks, Lh, Le, AllHs, Bidx, Ng, Valtbl, Aff, Sar3, Skip, VpSkip, Lhoist, Ghoist) ->
+xa_be_wasm_lh_one_loop(Blks, Lh, Le, AllHs, Bidx, Ng, Valtbl, Aff, Sar3, VpPos, Skip, VpSkip, Lhoist, Ghoist) ->
     Hb = xa_air_v_blk_at(Blks, Lh),
     Tm = xa_air_blk_term(Hb),
     Unch = [Skip, VpSkip, Lhoist, Ghoist],
@@ -2693,7 +2718,8 @@ xa_be_wasm_lh_one_loop(Blks, Lh, Le, AllHs, Bidx, Ng, Valtbl, Aff, Sar3, Skip, V
                                 true -> -1;
                                 false -> xa_be_wasm_lh_param_idx(Hps, IvNm, 0)
                             end,
-                            case (IvPi < 0) of
+                            case ((IvPi < 0) orelse
+                                (not al_truthy(xa_be_wasm_vlh_i64_ty_p(xa_air_v_dst_type(al_nth(IvPi, Hps)))))) of
                                 true -> Unch;
                                 false ->
                                     Sc = xa_be_wasm_lh_scan_blks(Blks, Lh, Lh, Le, Bidx, Ng, #{}, nil, nil, nil, 0),
@@ -2754,7 +2780,11 @@ xa_be_wasm_lh_one_loop(Blks, Lh, Le, AllHs, Bidx, Ng, Valtbl, Aff, Sar3, Skip, V
                                                         _ ->
                                                             case (xa_air_v_op_tag(LimNorm) =:= var) of
                                                                 true ->
-                                                                    xa_be_wasm_lh_inv_p(al_str(xa_air_v_op_arg1(LimNorm)), Defs, Hpm, InvMap);
+                                                                    case al_truthy(xa_be_wasm_vlh_i64_ty_p(xa_air_v_op_type(LimNorm, Valtbl))) of
+                                                                        true ->
+                                                                            xa_be_wasm_lh_inv_p(al_str(xa_air_v_op_arg1(LimNorm)), Defs, Hpm, InvMap);
+                                                                        false -> nil
+                                                                    end;
                                                                 false -> nil
                                                             end
                                                     end;
@@ -2797,6 +2827,7 @@ xa_be_wasm_lh_one_loop(Blks, Lh, Le, AllHs, Bidx, Ng, Valtbl, Aff, Sar3, Skip, V
                                                         Valtbl,
                                                         Aff,
                                                         Sar3,
+                                                        VpPos,
                                                         Skip,
                                                         VpSkip,
                                                         Lhoist,
@@ -2811,7 +2842,7 @@ xa_be_wasm_lh_one_loop(Blks, Lh, Le, AllHs, Bidx, Ng, Valtbl, Aff, Sar3, Skip, V
 
 %% Run loop-invariant indexed bounds-check hoisting across all loops in `lend`.
 % local
-xa_be_wasm_lh_all_loops(Hs, AllHs, Blks, Lend, Bidx, Ng, Valtbl, Aff, Sar3, Skip, VpSkip, Lhoist, Ghoist) ->
+xa_be_wasm_lh_all_loops(Hs, AllHs, Blks, Lend, Bidx, Ng, Valtbl, Aff, Sar3, VpPos, Skip, VpSkip, Lhoist, Ghoist) ->
     case (Hs =:= nil orelse Hs =:= []) of
         true -> [Skip, VpSkip, Lhoist, Ghoist];
         false ->
@@ -2826,6 +2857,7 @@ xa_be_wasm_lh_all_loops(Hs, AllHs, Blks, Lend, Bidx, Ng, Valtbl, Aff, Sar3, Skip
                 Valtbl,
                 Aff,
                 Sar3,
+                VpPos,
                 Skip,
                 VpSkip,
                 Lhoist,
@@ -2841,6 +2873,7 @@ xa_be_wasm_lh_all_loops(Hs, AllHs, Blks, Lend, Bidx, Ng, Valtbl, Aff, Sar3, Skip
                 Valtbl,
                 Aff,
                 Sar3,
+                VpPos,
                 al_nth(0, R),
                 al_nth(1, R),
                 al_nth(2, R),
@@ -3001,7 +3034,7 @@ xa_be_wasm_lhoist_emit_list(Hlst, Fx, Mc, Acc) ->
     end.
 
 %% Build `(cons skip-chk span-chk)` bounds-check plan (with affine index coalescing and loop hoisting) for a function.
-xa_be_wasm_mchk_plan(Blks, Infos, Nb, Scfg, Ng, Valtbl) ->
+xa_be_wasm_mchk_plan(Blks, Infos, Nb, Scfg, Ng, Valtbl, VpPos) ->
     Preds = xa_be_wasm_ssync_preds(Infos, 0, Nb, #{}),
     Lend = case (Scfg =:= nil orelse Scfg =:= []) of
         true -> #{};
@@ -3029,6 +3062,7 @@ xa_be_wasm_mchk_plan(Blks, Infos, Nb, Scfg, Ng, Valtbl) ->
                 Valtbl,
                 Aff,
                 Sar3,
+                VpPos,
                 #{},
                 #{},
                 #{},
