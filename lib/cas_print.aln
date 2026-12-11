@@ -43,9 +43,10 @@
   (def- strip-keys ((ps (list (pair q/Rat x/Expr))) (acc (list x/Expr))) -> (list x/Expr)
     (if (null ps) (reverse acc) (strip-keys (cdr ps) (cons (cdr (car ps)) acc))))
 
-  ;; Splits a list into two halves keeping relative order within each half.
-  (def- halve ((xs (list (pair q/Rat x/Expr))) (k i64) (acc (list (pair q/Rat x/Expr)))) -> (pair (list (pair q/Rat x/Expr)) (list (pair q/Rat x/Expr)))
-    (if (or (fx<= k 0) (null xs)) (cons (reverse acc) xs) (halve (cdr xs) (fx- k 1) (cons (car xs) acc))))
+  ;; Splits a list into two halves keeping relative order within each half (zero pair allocation).
+  (def- halve ((xs (list (pair q/Rat x/Expr))) (k i64) (acc (list (pair q/Rat x/Expr))))
+    -> (values (list (pair q/Rat x/Expr)) (list (pair q/Rat x/Expr)))
+    (if (or (fx<= k 0) (null xs)) (values (reverse acc) xs) (halve (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
   ;; Stable merge by descending degree (ties keep the left element first).
   (def- merge-desc ((a (list (pair q/Rat x/Expr))) (b (list (pair q/Rat x/Expr))) (acc (list (pair q/Rat x/Expr)))) -> (list (pair q/Rat x/Expr))
@@ -56,18 +57,17 @@
   ;; Stable merge sort by descending degree.
   (def- sort-desc ((xs (list (pair q/Rat x/Expr)))) -> (list (pair q/Rat x/Expr))
     (if (or (null xs) (null (cdr xs))) xs
-      (let ((h (halve xs (fx/ (length xs) 2) nil))) (merge-desc (sort-desc (car h)) (sort-desc (cdr h)) nil))))
+      (mv-let (lo hi) (halve xs (fxshr (length xs) 1) nil)
+        (merge-desc (sort-desc lo) (sort-desc hi) nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; Products split into sign, numerator and denominator
   ;; ---------------------------------------------------------------------------
 
-  ;; A product view: coefficient, numerator factors and denominator factors (with positive exponents).
-  (struct ProdView (coef q/Rat) (numer (list x/Expr)) (denom (list x/Expr)))
-
-  ;; Splits a factor list into the view; b^(-k) with a constant k moves to the denominator as b^k.
-  (def- view-loop ((lim x/CasLimits) (fs (list x/Expr)) (c q/Rat) (nu (list x/Expr)) (de (list x/Expr))) -> ProdView
-    (if (null fs) (make-prodview c (reverse nu) (reverse de))
+  ;; Splits a factor list into (values coef numer denom); b^(-k) with constant k moves to denom as b^k.
+  (def- view-loop ((lim x/CasLimits) (fs (list x/Expr)) (c q/Rat) (nu (list x/Expr)) (de (list x/Expr)))
+    -> (values q/Rat (list x/Expr) (list x/Expr))
+    (if (null fs) (values c (reverse nu) (reverse de))
       (let ((f (car fs)))
         (match f
           ((x/ENum v) (view-loop lim (cdr fs) (q/rat-mul c v) nu de))
@@ -79,16 +79,13 @@
              (_ (view-loop lim (cdr fs) c (cons f nu) de))))
           (_ (view-loop lim (cdr fs) c (cons f nu) de))))))
 
-  ;; The view of any expression (a lone negative power is 1 / b^k).
-  (def- view ((lim x/CasLimits) (e x/Expr)) -> ProdView
+  ;; The (values coef numer denom) view of any expression (a lone negative power is 1 / b^k).
+  (def- view ((lim x/CasLimits) (e x/Expr)) -> (values q/Rat (list x/Expr) (list x/Expr))
     (match e ((x/EMul fs _n _d) (view-loop lim fs (q/rat-one) nil nil)) (_ (view-loop lim (list e) (q/rat-one) nil nil))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Infix
+  ;; Infix (single !strbuf, zero intermediate string allocations)
   ;; ---------------------------------------------------------------------------
-
-  ;; Wraps s in parentheses when wrap is true.
-  (def- paren ((wrap bool) (s str)) -> str (if wrap (cat "(" s ")") s))
 
   ;; True for a power base or exponent that prints without parentheses.
   (def- atom-p ((e x/Expr)) -> bool
@@ -98,114 +95,189 @@
   ;; True for a sum or product (a lone denominator factor needs parentheses only then).
   (def- sum-or-prod-p ((e x/Expr)) -> bool (match e ((x/EAdd _t _n _d) t) ((x/EMul _f _n _d) t) (_ nil)))
 
-  ;; Infix text of e at context precedence p (1 sum, 2 product, 3 power operand).
-  (def- fmt ((lim x/CasLimits) (e x/Expr) (p i64)) -> str
+  ;; Pushes an exact integer into sb without allocating a temporary string when it fits in a fixnum.
+  (def- push-int! ((sb !strbuf) (n int)) -> !strbuf
+    (if (fixnump n) (strbuf-push-i64! sb (fx+ n 0)) (strbuf-push-str! sb (str n))))
+
+  ;; Pushes a rational constant in infix format directly into sb (zero temporary strings for fixnum rationals).
+  (def- push-rat! ((sb !strbuf) (v q/Rat)) -> !strbuf
+    (if (q/rat-is-int v) (push-int! sb (q/rat-num v))
+      (push-int! (strbuf-push-byte! (push-int! sb (q/rat-num v)) 47) (q/rat-den v))))
+
+  ;; Pushes infix text of e into sb at context precedence p (1 sum, 2 product, 3 power operand).
+  (def- fmt-into! ((lim x/CasLimits) (e x/Expr) (p i64) (sb !strbuf)) -> !strbuf
     (match e
-      ((x/ENum v) (paren (and (fx>= p 2) (or (fx< (q/rat-sign v) 0) (not (q/rat-is-int v)))) (q/rat-to-str v)))
-      ((x/EVar s) s)
-      ((x/EFun f a _n _d) (cat f "(" (fmt lim a 0) ")"))
-      ((x/EAdd ts _n _d) (paren (fx>= p 2) (fmt-sum lim (print-order ts) t nil)))
-      ((x/EPow b ex _n _d) (fmt-pow lim e b ex p))
-      ((x/EMul _fs _n _d) (fmt-prod lim e p))
-      ((x/EBad w) (cat "<error: " w ">"))))
+      ((x/ENum v)
+       (if (and (fx>= p 2) (or (fx< (q/rat-sign v) 0) (not (q/rat-is-int v))))
+         (strbuf-push-byte! (push-rat! (strbuf-push-byte! sb 40) v) 41)
+         (push-rat! sb v)))
+      ((x/EVar s) (strbuf-push-str! sb s))
+      ((x/EFun f a _n _d)
+       (strbuf-push-byte! (fmt-into! lim a 0 (strbuf-push-byte! (strbuf-push-str! sb f) 40)) 41))
+      ((x/EAdd ts _n _d)
+       (let ((wrap (fx>= p 2)))
+         (if wrap
+           (strbuf-push-byte! (fmt-sum! lim (print-order ts) t (strbuf-push-byte! sb 40)) 41)
+           (fmt-sum! lim (print-order ts) t sb))))
+      ((x/EPow b ex _n _d) (fmt-pow! lim e b ex p sb))
+      ((x/EMul _fs _n _d) (fmt-prod! lim e p sb))
+      ((x/EBad w) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "<error: ") w) 62))))
 
-  ;; Joins sum terms with + and binary - for negative terms (pieces collected, joined once: linear time).
-  (def- fmt-sum ((lim x/CasLimits) (ts (list x/Expr)) (first bool) (acc (list str))) -> str
-    (if (null ts) (string-join (reverse acc) "")
-      (let* ((tm (car ts)) (neg (fx< (q/rat-sign (car (x/term-split lim tm))) 0))
-             (body (fmt lim (if neg (x/mk-neg lim tm) tm) 1)))
-        (fmt-sum lim (cdr ts) nil
-          (cond (first (cons (if neg (cat "-" (fmt lim (x/mk-neg lim tm) 2)) body) acc))
-                (neg (cons body (cons " - " acc)))
-                (t (cons body (cons " + " acc))))))))
+  ;; Pushes sum terms with + and binary - directly into sb (single pass, no duplicate mk-neg on first term).
+  (def- fmt-sum! ((lim x/CasLimits) (ts (list x/Expr)) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null ts) sb
+      (let* ((tm (car ts)) (neg (fx< (q/rat-sign (car (x/term-split lim tm))) 0)))
+        (cond
+          (first (if neg (fmt-sum! lim (cdr ts) nil (fmt-into! lim (x/mk-neg lim tm) 2 (strbuf-push-byte! sb 45)))
+                   (fmt-sum! lim (cdr ts) nil (fmt-into! lim tm 1 sb))))
+          (neg (fmt-sum! lim (cdr ts) nil (fmt-into! lim (x/mk-neg lim tm) 1 (strbuf-push-str! sb " - "))))
+          (t (fmt-sum! lim (cdr ts) nil (fmt-into! lim tm 1 (strbuf-push-str! sb " + "))))))))
 
-  ;; A power: sqrt for exponent 1/2, a fraction for negative constant exponents.
-  (def- fmt-pow ((lim x/CasLimits) (e x/Expr) (b x/Expr) (ex x/Expr) (p i64)) -> str
+  ;; Pushes b^ex with parentheses around non-atomic base or exponent.
+  (def- fmt-pow-plain! ((lim x/CasLimits) (b x/Expr) (ex x/Expr) (sb !strbuf)) -> !strbuf
+    (let* ((wb (not (atom-p b))) (we (not (atom-p ex)))
+           ((sb1 !strbuf) (if wb (strbuf-push-byte! (fmt-into! lim b 0 (strbuf-push-byte! sb 40)) 41) (fmt-into! lim b 0 sb)))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 94)))
+      (if we (strbuf-push-byte! (fmt-into! lim ex 0 (strbuf-push-byte! sb2 40)) 41) (fmt-into! lim ex 0 sb2))))
+
+  ;; Pushes a power: sqrt for exponent 1/2, a fraction for negative constant exponents.
+  (def- fmt-pow! ((lim x/CasLimits) (e x/Expr) (b x/Expr) (ex x/Expr) (p i64) (sb !strbuf)) -> !strbuf
     (match ex
-      ((x/ENum v) (cond ((and (= (q/rat-num v) 1) (= (q/rat-den v) 2)) (cat "sqrt(" (fmt lim b 0) ")"))
-                        ((fx< (q/rat-sign v) 0) (fmt-prod lim e p))
-                        (t (cat (paren (not (atom-p b)) (fmt lim b 0)) "^" (paren (not (atom-p ex)) (fmt lim ex 0))))))
-      (_ (cat (paren (not (atom-p b)) (fmt lim b 0)) "^" (paren (not (atom-p ex)) (fmt lim ex 0))))))
+      ((x/ENum v) (cond ((and (= (q/rat-num v) 1) (= (q/rat-den v) 2))
+                         (strbuf-push-byte! (fmt-into! lim b 0 (strbuf-push-str! sb "sqrt(")) 41))
+                        ((fx< (q/rat-sign v) 0) (fmt-prod! lim e p sb))
+                        (t (fmt-pow-plain! lim b ex sb))))
+      (_ (fmt-pow-plain! lim b ex sb))))
 
-  ;; Factors joined with *.
-  (def- join-factors ((lim x/CasLimits) (fs (list x/Expr)) (acc str)) -> str
-    (if (null fs) acc (join-factors lim (cdr fs) (if (equal acc "") (fmt lim (car fs) 2) (cat acc "*" (fmt lim (car fs) 2))))))
+  ;; Pushes factors joined with * directly into sb (linear time).
+  (def- join-factors! ((lim x/CasLimits) (fs (list x/Expr)) (start i64) (sb !strbuf)) -> !strbuf
+    (if (null fs) sb
+      (let ((n (strbuf-len sb)))
+        (join-factors! lim (cdr fs) start
+          (fmt-into! lim (car fs) 2 (if (fx= n start) sb (strbuf-push-byte! sb 42)))))))
 
-  ;; A product as [-]numerator[/denominator].
-  (def- fmt-prod ((lim x/CasLimits) (e x/Expr) (p i64)) -> str
-    (let* ((v (view lim e)) (c (prodview-coef v)) (nu (prodview-numer v)) (de (prodview-denom v))
-           (cn (q/iabs-int (q/rat-num c))) (cd (q/rat-den c)) (neg (fx< (q/rat-sign c) 0))
-           (nstr (cond ((null nu) (str cn)) ((= cn 1) (join-factors lim nu "")) (t (cat (str cn) "*" (join-factors lim nu "")))))
-           (dfs (if (= cd 1) de (cons (x/e-int cd) de)))
-           (dstr (cond ((null dfs) "") ((null (cdr dfs)) (let ((d0 (car dfs))) (paren (sum-or-prod-p d0) (fmt lim d0 0))))
-                       (t (cat "(" (join-factors lim dfs "") ")"))))
-           (body (if (null dfs) nstr (cat nstr "/" dstr))))
-      (paren (and neg (fx>= p 2)) (if neg (cat "-" body) body))))
+  ;; Starts a factor join at the current buffer end, so "*" appears only after the join's own first output.
+  (def- join-all! ((lim x/CasLimits) (fs (list x/Expr)) (sb !strbuf)) -> !strbuf
+    (let ((st (strbuf-len sb))) (join-factors! lim fs st sb)))
+
+  ;; Pushes a product as [-]numerator[/denominator] directly into sb.
+  (def- fmt-prod! ((lim x/CasLimits) (e x/Expr) (p i64) (sb !strbuf)) -> !strbuf
+    (mv-let (c nu de) (view lim e)
+      (let* ((cn (q/iabs-int (q/rat-num c))) (cd (q/rat-den c)) (neg (fx< (q/rat-sign c) 0))
+             (wrap (and neg (fx>= p 2)))
+             (dfs (if (= cd 1) de (cons (x/e-int cd) de)))
+             ((sb0 !strbuf) (if wrap (strbuf-push-byte! sb 40) sb))
+             ((sb1 !strbuf) (if neg (strbuf-push-byte! sb0 45) sb0))
+             ((sb2 !strbuf) (cond ((null nu) (push-int! sb1 cn))
+                                  ((= cn 1) (join-all! lim nu sb1))
+                                  (t (join-all! lim nu (strbuf-push-byte! (push-int! sb1 cn) 42)))))
+             ((sb3 !strbuf)
+              (cond ((null dfs) sb2)
+                    ((null (cdr dfs))
+                     (let* ((d0 (car dfs)) ((sbd !strbuf) (strbuf-push-byte! sb2 47)))
+                       (if (sum-or-prod-p d0) (strbuf-push-byte! (fmt-into! lim d0 0 (strbuf-push-byte! sbd 40)) 41)
+                         (fmt-into! lim d0 0 sbd))))
+                    (t (strbuf-push-byte! (join-all! lim dfs (strbuf-push-str! sb2 "/(")) 41)))))
+        (if wrap (strbuf-push-byte! sb3 41) sb3))))
 
   ;; The infix text of an expression (cas-parse reads it back to the same expression).
-  (def cas-format ((e x/Expr)) -> str (fmt (x/cas-limits-default) e 0))
+  (def cas-format ((e x/Expr)) -> str
+    (strbuf-to-str (fmt-into! (x/cas-limits-default) e 0 (strbuf-new 64))))
 
   ;; ---------------------------------------------------------------------------
-  ;; LaTeX
+  ;; LaTeX (single !strbuf, zero intermediate string allocations)
   ;; ---------------------------------------------------------------------------
 
-  ;; \left( ... \right) when wrap is true.
-  (def- lparen ((wrap bool) (s str)) -> str (if wrap (cat "\\left(" s "\\right)") s))
-
-  ;; LaTeX of e at context precedence p.
-  (def- tex ((lim x/CasLimits) (e x/Expr) (p i64)) -> str
+  ;; Pushes LaTeX of e into sb at context precedence p.
+  (def- tex-into! ((lim x/CasLimits) (e x/Expr) (p i64) (sb !strbuf)) -> !strbuf
     (match e
-      ((x/ENum v) (lparen (and (fx>= p 3) (fx< (q/rat-sign v) 0)) (tex-num v)))
-      ((x/EVar s) s)
-      ((x/EFun f a _n _d) (tex-fun lim f a))
-      ((x/EAdd ts _n _d) (lparen (fx>= p 2) (tex-sum lim (print-order ts) t nil)))
-      ((x/EPow b ex _n _d) (tex-pow lim e b ex p))
-      ((x/EMul _fs _n _d) (tex-prod lim e p))
-      ((x/EBad w) (cat "\\text{error}"))))
+      ((x/ENum v)
+       (if (and (fx>= p 3) (fx< (q/rat-sign v) 0))
+         (strbuf-push-str! (tex-num! v (strbuf-push-str! sb "\\left(")) "\\right)")
+         (tex-num! v sb)))
+      ((x/EVar s) (strbuf-push-str! sb s))
+      ((x/EFun f a _n _d) (tex-fun! lim f a sb))
+      ((x/EAdd ts _n _d)
+       (if (fx>= p 2)
+         (strbuf-push-str! (tex-sum! lim (print-order ts) t (strbuf-push-str! sb "\\left(")) "\\right)")
+         (tex-sum! lim (print-order ts) t sb)))
+      ((x/EPow b ex _n _d) (tex-pow! lim e b ex p sb))
+      ((x/EMul _fs _n _d) (tex-prod! lim e p sb))
+      ((x/EBad _w) (strbuf-push-str! sb "\\text{error}"))))
 
-  ;; A rational constant.
-  (def- tex-num ((v q/Rat)) -> str
-    (if (q/rat-is-int v) (str (q/rat-num v))
-      (cat (if (fx< (q/rat-sign v) 0) "- " "") "\\frac{" (str (q/iabs-int (q/rat-num v))) "}{" (str (q/rat-den v)) "}")))
+  ;; Pushes a rational constant in LaTeX (zero temporary strings for fixnum rationals).
+  (def- tex-num! ((v q/Rat) (sb !strbuf)) -> !strbuf
+    (if (q/rat-is-int v) (push-int! sb (q/rat-num v))
+      (let* (((sb0 !strbuf) (if (fx< (q/rat-sign v) 0) (strbuf-push-str! sb "- \\frac{") (strbuf-push-str! sb "\\frac{")))
+             ((sb1 !strbuf) (strbuf-push-str! (push-int! sb0 (q/iabs-int (q/rat-num v))) "}{")))
+        (strbuf-push-byte! (push-int! sb1 (q/rat-den v)) 125))))
 
-  ;; A function application.
-  (def- tex-fun ((lim x/CasLimits) (f str) (a x/Expr)) -> str
-    (cond ((equal f "exp") (cat "e^{" (tex lim a 0) "}"))
-          ((equal f "abs") (cat "\\left|" (tex lim a 0) "\\right|"))
-          (t (cat "\\" f "\\left(" (tex lim a 0) "\\right)"))))
+  ;; Pushes a function application in LaTeX.
+  (def- tex-fun! ((lim x/CasLimits) (f str) (a x/Expr) (sb !strbuf)) -> !strbuf
+    (cond ((equal f "exp") (strbuf-push-byte! (tex-into! lim a 0 (strbuf-push-str! sb "e^{")) 125))
+          ((equal f "abs") (strbuf-push-str! (tex-into! lim a 0 (strbuf-push-str! sb "\\left|")) "\\right|"))
+          (t (strbuf-push-str! (tex-into! lim a 0 (strbuf-push-str! (strbuf-push-str! (strbuf-push-byte! sb 92) f) "\\left(")) "\\right)"))))
 
-  ;; Sum terms with + and - (pieces collected, joined once: linear time).
-  (def- tex-sum ((lim x/CasLimits) (ts (list x/Expr)) (first bool) (acc (list str))) -> str
-    (if (null ts) (string-join (reverse acc) "")
-      (let* ((tm (car ts)) (neg (fx< (q/rat-sign (car (x/term-split lim tm))) 0))
-             (body (tex lim (if neg (x/mk-neg lim tm) tm) 1)))
-        (tex-sum lim (cdr ts) nil
-          (cond (first (cons (if neg (cat "- " body) body) acc)) (neg (cons body (cons " - " acc))) (t (cons body (cons " + " acc))))))))
+  ;; Pushes sum terms with + and - directly into sb.
+  (def- tex-sum! ((lim x/CasLimits) (ts (list x/Expr)) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null ts) sb
+      (let* ((tm (car ts)) (neg (fx< (q/rat-sign (car (x/term-split lim tm))) 0)))
+        (cond
+          (first (if neg (tex-sum! lim (cdr ts) nil (tex-into! lim (x/mk-neg lim tm) 1 (strbuf-push-str! sb "- ")))
+                   (tex-sum! lim (cdr ts) nil (tex-into! lim tm 1 sb))))
+          (neg (tex-sum! lim (cdr ts) nil (tex-into! lim (x/mk-neg lim tm) 1 (strbuf-push-str! sb " - "))))
+          (t (tex-sum! lim (cdr ts) nil (tex-into! lim tm 1 (strbuf-push-str! sb " + "))))))))
 
-  ;; A power: \sqrt and \sqrt[k] for unit fractions, \frac for negative exponents, else b^{x}.
-  (def- tex-pow ((lim x/CasLimits) (e x/Expr) (b x/Expr) (ex x/Expr) (p i64)) -> str
+  ;; Pushes b^{ex} with \left(...\right) around a non-atomic base.
+  (def- tex-pow-plain! ((lim x/CasLimits) (b x/Expr) (ex x/Expr) (sb !strbuf)) -> !strbuf
+    (let* (((sb1 !strbuf) (if (not (atom-p b))
+                            (strbuf-push-str! (tex-into! lim b 0 (strbuf-push-str! sb "\\left(")) "\\right)^{")
+                            (strbuf-push-str! (tex-into! lim b 0 sb) "^{"))))
+      (strbuf-push-byte! (tex-into! lim ex 0 sb1) 125)))
+
+  ;; Pushes a power: \sqrt and \sqrt[k] for unit fractions, \frac for negative exponents, else b^{x}.
+  (def- tex-pow! ((lim x/CasLimits) (e x/Expr) (b x/Expr) (ex x/Expr) (p i64) (sb !strbuf)) -> !strbuf
     (match ex
-      ((x/ENum v) (cond ((and (= (q/rat-num v) 1) (= (q/rat-den v) 2)) (cat "\\sqrt{" (tex lim b 0) "}"))
-                        ((and (= (q/rat-num v) 1) (> (q/rat-den v) 2)) (cat "\\sqrt[" (str (q/rat-den v)) "]{" (tex lim b 0) "}"))
-                        ((fx< (q/rat-sign v) 0) (tex-prod lim e p))
-                        (t (cat (lparen (not (atom-p b)) (tex lim b 0)) "^{" (tex lim ex 0) "}"))))
-      (_ (cat (lparen (not (atom-p b)) (tex lim b 0)) "^{" (tex lim ex 0) "}"))))
+      ((x/ENum v) (cond ((and (= (q/rat-num v) 1) (= (q/rat-den v) 2))
+                         (strbuf-push-byte! (tex-into! lim b 0 (strbuf-push-str! sb "\\sqrt{")) 125))
+                        ((and (= (q/rat-num v) 1) (> (q/rat-den v) 2))
+                         (strbuf-push-byte! (tex-into! lim b 0 (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "\\sqrt[") (str (q/rat-den v))) "]{")) 125))
+                        ((fx< (q/rat-sign v) 0) (tex-prod! lim e p sb))
+                        (t (tex-pow-plain! lim b ex sb))))
+      (_ (tex-pow-plain! lim b ex sb))))
 
-  ;; Factors joined with spaces (\cdot between two numbers).
-  (def- tex-factors ((lim x/CasLimits) (fs (list x/Expr)) (acc str) (prev-num bool)) -> str
-    (if (null fs) acc
-      (let* ((f (car fs)) (isnum (x/num-p f)) (s (tex lim f 2)))
-        (tex-factors lim (cdr fs) (cond ((equal acc "") s) ((and prev-num isnum) (cat acc " \\cdot " s)) (t (cat acc " " s))) isnum))))
+  ;; Pushes factors joined with spaces (\cdot between two numbers) directly into sb (linear time).
+  (def- tex-factors! ((lim x/CasLimits) (fs (list x/Expr)) (start i64) (prev-num bool) (sb !strbuf)) -> !strbuf
+    (if (null fs) sb
+      (let* ((f (car fs)) (isnum (x/num-p f)) (n (strbuf-len sb))
+             ((sb1 !strbuf) (cond ((fx= n start) sb) ((and prev-num isnum) (strbuf-push-str! sb " \\cdot ")) (t (strbuf-push-byte! sb 32)))))
+        (tex-factors! lim (cdr fs) start isnum (tex-into! lim f 2 sb1)))))
 
-  ;; A product as [-]\frac{numerator}{denominator} (a lone factor inside a \frac brace needs no parentheses).
-  (def- tex-prod ((lim x/CasLimits) (e x/Expr) (p i64)) -> str
-    (let* ((v (view lim e)) (c (prodview-coef v)) (nu (prodview-numer v)) (de (prodview-denom v))
-           (cn (q/iabs-int (q/rat-num c))) (cd (q/rat-den c)) (neg (fx< (q/rat-sign c) 0))
-           (nus (if (= cn 1) nu (cons (x/e-int cn) nu)))
-           (dfs (if (= cd 1) de (cons (x/e-int cd) de)))
-           (nstr (cond ((null nus) "1") ((and (pairp dfs) (null (cdr nus))) (tex lim (car nus) 0)) (t (tex-factors lim nus "" nil))))
-           (body (if (null dfs) nstr (cat "\\frac{" nstr "}{" (if (null (cdr dfs)) (tex lim (car dfs) 0) (tex-factors lim dfs "" nil)) "}"))))
-      (lparen (and neg (fx>= p 2)) (if neg (cat "- " body) body))))
+  ;; Starts a LaTeX factor join at the current buffer end (separators only after the join's own first output).
+  (def- tex-all! ((lim x/CasLimits) (fs (list x/Expr)) (sb !strbuf)) -> !strbuf
+    (let ((st (strbuf-len sb))) (tex-factors! lim fs st nil sb)))
+
+  ;; Pushes a product as [-]\frac{numerator}{denominator} directly into sb.
+  (def- tex-prod! ((lim x/CasLimits) (e x/Expr) (p i64) (sb !strbuf)) -> !strbuf
+    (mv-let (c nu de) (view lim e)
+      (let* ((cn (q/iabs-int (q/rat-num c))) (cd (q/rat-den c)) (neg (fx< (q/rat-sign c) 0))
+             (wrap (and neg (fx>= p 2)))
+             (nus (if (= cn 1) nu (cons (x/e-int cn) nu)))
+             (dfs (if (= cd 1) de (cons (x/e-int cd) de)))
+             ((sb0 !strbuf) (if wrap (strbuf-push-str! sb "\\left(") sb))
+             ((sb1 !strbuf) (if neg (strbuf-push-str! sb0 "- ") sb0))
+             ((sb2 !strbuf)
+              (if (null dfs)
+                (if (null nus) (strbuf-push-byte! sb1 49) (tex-all! lim nus sb1))
+                (let* (((sbn !strbuf) (strbuf-push-str! sb1 "\\frac{"))
+                       ((sbn2 !strbuf) (cond ((null nus) (strbuf-push-byte! sbn 49))
+                                             ((null (cdr nus)) (tex-into! lim (car nus) 0 sbn))
+                                             (t (tex-all! lim nus sbn))))
+                       ((sbd !strbuf) (strbuf-push-str! sbn2 "}{"))
+                       ((sbd2 !strbuf) (if (null (cdr dfs)) (tex-into! lim (car dfs) 0 sbd) (tex-all! lim dfs sbd))))
+                  (strbuf-push-byte! sbd2 125)))))
+        (if wrap (strbuf-push-str! sb2 "\\right)") sb2))))
 
   ;; The LaTeX text of an expression.
-  (def cas-latex ((e x/Expr)) -> str (tex (x/cas-limits-default) e 0)))
+  (def cas-latex ((e x/Expr)) -> str
+    (strbuf-to-str (tex-into! (x/cas-limits-default) e 0 (strbuf-new 64)))))
