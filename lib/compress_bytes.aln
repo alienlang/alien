@@ -39,11 +39,13 @@
   (def limit-message ((cap i64)) -> str
     (if (fx= cap 67108864) "String length limit exceeded (limit 67108864 bytes)" "compression: output exceeds limit"))
 
-  ;; Skips a checked skippable-frame magic, returning -1 for a truncated payload.
+  ;; Skips a checked skippable-frame magic, returning -1 for a negative offset or truncated payload.
   (def skip-frame ((s str) (p i64)) -> i64
-    (if (fx> (fx+ p 8) (len s)) -1
-      (let ((end (fx+ (fx+ p 8) (bytes-u32-at s (fx+ p 4)))))
-        (if (fx> end (len s)) -1 end))))
+    (let ((n (len s)))
+      (if (or (fx< p 0) (fx> p (fx- n 8)))
+        -1
+        (let ((sz (bytes-u32-at s (fx+ p 4))))
+          (if (fx> sz (fx- n (fx+ p 8))) -1 (fx+ (fx+ p 8) sz))))))
 
   ;; Repeats a nonempty binary pattern to n bytes in one strbuf backref pass.
   (def repeat-pattern ((s str) (n i64)) -> str
