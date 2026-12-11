@@ -1,0 +1,87 @@
+;;; Freestanding embedded safety-critical hardware sensor-interlock FSM.
+;;; Single source of truth: compiles directly to zero-GC Wasm32 (`--wasm-embedded`), x86-64, and AArch64 `--lib`
+;;; AND extracts with zero drift to Lean 4 via `build/alien-lean` (`bench/verify/interlock/InterlockExtracted.lean`).
+;;;
+;;; State packed into 5 bits:
+;;;   bit0 = indicatorOn, bit1 = sensorActive, bit2 = thermalTripped, bit3 = faultLatched, bit4 = consentToken.
+;;; Action codes 0..8:
+;;;   0=indicatorAckOn, 1=indicatorOff, 2=requestSensor(unpriv), 3=requestSensor(priv),
+;;;   4=releaseSensor, 5=grantConsent, 6=thermalTrip, 7=hardwareFault, 8=clearFaults.
+
+;; Pack the 5 boolean hardware interlock flags into a 5-bit integer state.
+(def interlock-pack ((ind i64) (sens i64) (therm i64) (flt i64) (tok i64)) -> i64
+  (fxor (fxand ind 1)
+    (fxor (fxshl (fxand sens 1) 1)
+      (fxor (fxshl (fxand therm 1) 2)
+        (fxor (fxshl (fxand flt 1) 3)
+              (fxshl (fxand tok 1) 4))))))
+
+;; Advance the packed 5-bit hardware interlock state under action code `act` (0..8; out-of-range fails safe).
+(def interlock-step ((st i64) (act i64)) -> i64
+  (let ((ind (fxand st 1))
+        (sens (fxand (fxshr st 1) 1))
+        (therm (fxand (fxshr st 2) 1))
+        (flt (fxand (fxshr st 3) 1))
+        (tok (fxand (fxshr st 4) 1)))
+    (cond
+      ((fx= act 0) (if (fx= flt 1) (interlock-pack ind sens therm flt tok) (interlock-pack 1 sens therm flt tok)))
+      ((fx= act 1) (interlock-pack 0 0 therm flt tok))
+      ((fx= act 2)
+       (cond
+         ((or (fx= flt 1) (fx= therm 1) (fx= ind 0)) (interlock-pack ind 0 therm flt tok))
+         ((fx= tok 1) (interlock-pack ind 1 therm flt 0))
+         (t (interlock-pack ind 0 therm flt tok))))
+      ((fx= act 3)
+       (if (or (fx= flt 1) (fx= therm 1) (fx= ind 0))
+         (interlock-pack ind 0 therm flt tok)
+         (interlock-pack ind 1 therm flt tok)))
+      ((fx= act 4) (interlock-pack ind 0 therm flt tok))
+      ((fx= act 5)
+       (if (or (fx= flt 1) (fx= therm 1))
+         (interlock-pack ind sens therm flt 0)
+         (interlock-pack ind sens therm flt 1)))
+      ((fx= act 6) (interlock-pack ind 0 1 flt 0))
+      ((fx= act 7) (interlock-pack 0 0 therm 1 0))
+      ((fx= act 8) (interlock-pack ind 0 0 0 0))
+      (t (interlock-pack ind 0 therm flt 0)))))
+
+;; Return 1 iff `st` satisfies the safety invariant: sensor active implies indicator on and no thermal/hardware fault.
+(def interlock-is-safe ((st i64)) -> i64
+  (let ((ind (fxand st 1))
+        (sens (fxand (fxshr st 1) 1))
+        (therm (fxand (fxshr st 2) 1))
+        (flt (fxand (fxshr st 3) 1)))
+    (if (or (fx= sens 0) (and (fx= ind 1) (fx= therm 0) (fx= flt 0))) 1 0)))
+
+;; Innermost loop over second action `a2` in `0..8`, counting any violation of `interlock-is-safe`.
+(def- sweep-a2 ((s1 i64) (s1-safe i64) (a2 i64) (bad i64)) -> i64
+  (if (fx>= a2 9)
+    bad
+    (let* ((s2 (interlock-step s1 a2))
+           (ok (and (fx= s1-safe 1) (fx= (interlock-is-safe s2) 1))))
+      (sweep-a2 s1 s1-safe (fx+ a2 1) (if ok bad (fx+ bad 1))))))
+
+;; Middle loop over first action `a1` in `0..8`, hoisting `s1` and `s1-safe` out of `sweep-a2`.
+(def- sweep-a1 ((st i64) (a1 i64) (bad i64)) -> i64
+  (if (fx>= a1 9)
+    bad
+    (let* ((s1 (interlock-step st a1))
+           (s1-safe (interlock-is-safe s1))
+           (nbad (sweep-a2 s1 s1-safe 0 bad)))
+      (sweep-a1 st (fx+ a1 1) nbad))))
+
+;; Outer loop over all 32 packed 5-bit states `st` in `0..31`.
+(def- sweep-st ((st i64) (bad i64)) -> i64
+  (if (fx>= st 32)
+    bad
+    (let ((nbad (if (fx= (interlock-is-safe st) 0) bad (sweep-a1 st 0 bad))))
+      (sweep-st (fx+ st 1) nbad))))
+
+;; Exhaustively sweep all 2-step transitions from every safe state (returns 0 iff all 2-step paths stay safe).
+(def interlock-sweep-two () -> i64
+  (sweep-st 0 0))
+
+(export-c "interlock_pack" interlock-pack ((ind i64) (sens i64) (therm i64) (flt i64) (tok i64)) -> i64)
+(export-c "interlock_step" interlock-step ((st i64) (act i64)) -> i64)
+(export-c "interlock_is_safe" interlock-is-safe ((st i64)) -> i64)
+(export-c "interlock_sweep_two" interlock-sweep-two () -> i64)
