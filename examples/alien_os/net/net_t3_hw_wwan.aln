@@ -1,0 +1,123 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/net/net_t3_hw_wwan.aln -- T3-HW WWAN (WL-PROF-T3-HW-WWAN = 9) profile root.
+;;;
+;;; Independent WWAN profile root linking ONLY WWAN + core wireless/HAL modules
+;;; (ZERO wlan/wpa3/ble/wpan/virtio/host/acr/browser imports). Validates AOSWL1 T3-HW WWAN policy,
+;;; fail-closed ERR_NOSYS boot gate, 6-op MBIM REQUAL-INIT, alt=1 activation, session-purge gating,
+;;; NTB16 TX/RX checked cuts, atomic metered quota debit, wwan_drv RX-only isolation, and RFKILL.
+
+(import result :as res)
+(import os_net_wl_abi :as wlabi)
+(import os_net_wl_access :as wla)
+(import os_net_wl_profiles :as wlp)
+(import os_net_hal_link :as hlink)
+(import os_net_wwan :as wwan)
+(import os_net_wwan_drv :as wdrv)
+(import os_net_wwand :as wwand)
+
+;; Append n copies of byte b to string builder sb.
+(def- push-rep ((sb !strbuf) (n i64) (b i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-rep (strbuf-push-byte! sb b) (fx- n 1) b)))
+
+;; Build a minimal 20-byte IPv4 datagram (version=4, IHL=5) for NTB16 TX/RX smoke checks.
+(def- mk-ipv4-pkt () -> str
+  (let* (((sb !strbuf) (strbuf-new 20))
+         ((sb !strbuf) (strbuf-push-byte! sb 69))
+         ((sb !strbuf) (push-rep sb 19 1)))
+    (strbuf-to-str sb)))
+
+;; Build a 4-byte CGNAT IPv4 address (100.64.0.1) admitted by wwan-validate-modem-ip.
+(def- mk-cgnat-v4 () -> str
+  (let* (((sb !strbuf) (strbuf-new 4))
+         ((sb !strbuf) (strbuf-push-byte! sb 100))
+         ((sb !strbuf) (strbuf-push-byte! sb 64))
+         ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb 1)))
+    (strbuf-to-str sb)))
+
+;; Drive all 6 non-RF MBIM REQUAL-INIT ops and open RadioGateWord into ACTIVE (0).
+(def- run-wwan-requal ((r0 wwand/WwandRadioState) (ntbp wwan/NtbParams))
+    -> (res/Result wwand/WwandRadioState str)
+  (let* ((uuid (wwan/wwan-basic-connect-uuid))
+         (r1 (res/ok-val (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-OPEN) 1 0 0 0 nil)))
+         (r2 (res/ok-val (wwand/wwand-requal-init-step r1 (wwan/WWAN-INIT-GET-ENCAP-RSP) 1 0 0 0 nil)))
+         (r3 (res/ok-val (wwand/wwand-on-mbim-reply r2 (wwan/MBIM-OPEN-DONE) 1 1 1 "" 0 1 16 0)))
+         (r4 (res/ok-val (wwand/wwand-requal-init-step r3 (wwan/WWAN-INIT-DEVICE-CAPS) 1
+                           (wwan/MBIM-CID-DEVICE-CAPS) (wwan/MBIM-CMD-QUERY) 0 nil)))
+         (r5 (res/ok-val (wwand/wwand-on-mbim-reply r4 (wwan/MBIM-COMMAND-DONE) 1 1 2 uuid
+                           (wwan/MBIM-CID-DEVICE-CAPS) 1 64 0)))
+         (r6 (res/ok-val (wwand/wwand-requal-init-step r5 (wwan/WWAN-INIT-GET-NTB-PARAMS) 1 0 0 0 ntbp)))
+         (r7 (res/ok-val (wwand/wwand-requal-init-step r6 (wwan/WWAN-INIT-SET-NTB-FORMAT) 1 0 0 0 nil)))
+         (r8 (res/ok-val (wwand/wwand-requal-init-step r7 (wwan/WWAN-INIT-SET-NTB-IN-SIZE) 1 0 0 0 nil))))
+    (wwand/wwand-finish-requal-open r8)))
+
+;; Exercise wwand + wwan_drv end-to-end: REQUAL-INIT -> ACTIVE -> alt=1 -> TX/RX NTB16 -> RFKILL.
+(def- verify-wwan-control-plane () -> bool !io
+  (let* ((ledg (res/ok-val (wwan/wwan-quota-ledger-new 4 1 1048576)))
+         (ntbp (wwan/make-ntbparams (wwan/NTB-MODE-16) 4096 4096 4 4 0 4 4 0 8 1420))
+         (r0 (wwand/wwand-radio-new 1 4 1 1 (wlp/WL-QUAL-MBIM-SESSION-PURGE) 4 nil ledg))
+         (rf-denied (res/err-p (wwand/wwand-requal-init-step r0 (wwan/WWAN-INIT-RADIO-ON) 1 0 0 0 nil)))
+         (alt-early (res/err-p (wwand/wwand-activate-data-alt1 r0)))
+         (r-open (res/ok-val (run-wwan-requal r0 ntbp)))
+         (r-alt (res/ok-val (wwand/wwand-activate-data-alt1 r-open)))
+         (r-reg (wwand/wwand-update-reg-state r-alt (wwan/WWAN-REG-HOME) nil nil))
+         (r-pdn (res/ok-val (wwand/wwand-replace-pdn-session r-reg 0 t 4 1 0 0)))
+         (r-ip (res/ok-val (wwand/wwand-apply-ip-config r-pdn (mk-cgnat-v4) "")))
+         (rf-ep (wwand/wwandradiostate-rf-power-epoch r-ip))
+         (rg (wwand/wwandradiostate-reg-gen r-ip))
+         (pg (wwand/wwandradiostate-pdn-gen r-ip))
+         (ie (wwand/wwandradiostate-ifc-epoch r-ip))
+         (tx-pr (res/ok-val (wwand/wwand-tx-cut-begin r-ip nil)))
+         (tx-out (res/ok-val (wwand/wwand-tx-prepare-and-post
+                               (car tx-pr) (cdr tx-pr) (list (mk-ipv4-pkt)))))
+         (r-tx (car tx-out))
+         (ntb-blob (car (cdr tx-out)))
+         (drv0 (res/ok-val (wdrv/wwan-drv-new 1 4 1)))
+         (tx-denied (res/err-p (wdrv/wwan-drv-reject-tx drv0 ntb-blob)))
+         (drv1 (wdrv/wwan-drv-grant-rx-slice drv0 rf-ep rg pg ie))
+         (drv2 (res/ok-val (wdrv/wwan-drv-set-alt1 drv1 t)))
+         (drv3 (res/ok-val (wdrv/wwan-drv-submit-bulk-in drv2 0 1)))
+         (comp-pr (res/ok-val (wdrv/wwan-drv-complete-bulk-in drv3 0 1 ntb-blob)))
+         (comp (cdr comp-pr))
+         (rx-pr (res/ok-val (wwand/wwand-rx-cut-begin r-tx nil)))
+         (r-rx (if (null comp) r-tx
+                 (res/ok-val (wwand/wwand-rx-process-completion (car rx-pr) (cdr rx-pr) comp))))
+         (q-len (length (hlink/l3deliveryqueue-pkts (wwand/wwandradiostate-l3-queue r-rx))))
+         (used (wwan/wwanquotaledger-bytes-used (wwand/wwandradiostate-ledger r-rx)))
+         (probe-ok (res/ok-p (wdrv/wwan-drv-probe-usb (car comp-pr))))
+         (r-dead (wwand/wwand-rfkill-retire r-rx t)))
+    (and rf-denied alt-early tx-denied probe-ok (not (null comp))
+         (fx= q-len 1)
+         (fx= used 40)
+         (fx= (wwand/wwand-radio-state r-open) (wlabi/WL-RADIO-ACTIVE))
+         (fx= (wwand/wwand-radio-state r-dead) (wlabi/WL-RADIO-DEAD))
+         (fx= (wwand/wwandradiostate-term-commit-word r-dead)
+              (wwand/WWAND-TERM-CONFIRMED-RETIRED)))))
+
+;; Run the independent T3-HW WWAN profile root smoke check.
+(def- run-t3-hw-wwan-demo () -> bool (!io !ffi !fs-ro)
+  (let* ((wpol (wlp/os-wl-demo-policy-t3-wwan))
+         (wl-ok (match (wlp/os-wl-policy-encode wpol)
+                  ((res/Err _) nil)
+                  ((res/Ok w)
+                   (res/ok-p (wlp/os-wl-policy-decode-and-validate
+                               w (wlp/os-wl-demo-net-t3-wwan) (wlp/os-wl-demo-aosh1-t3-wwan)
+                               (wlp/WL-PROF-T3-HW-WWAN) t)))))
+         (br (wwand/wwand-broker-new 1))
+         (nosys-ok (match (wwand/wwand-boot-production br wpol)
+                     ((res/Err code) (equal code "ERR_NOSYS"))
+                     ((res/Ok _) nil)))
+         (qual-ok (hlink/hal-ip-link-qual-ok-p (hlink/make-iplinkqual 4096 t 5000)))
+         (rt-ok (and (wwan/wwan-route-allowed-p nil 3 1)
+                     (not (wwan/wwan-route-allowed-p t 3 1))
+                     (not (wwan/wwan-route-allowed-p nil 2 1))))
+         (cp-ok (verify-wwan-control-plane)))
+    (if (and wl-ok nosys-ok qual-ok rt-ok cp-ok
+             (wla/os-wl-profile-matrix-ok (wlp/WL-PROF-T3-HW-WWAN) (wlp/WL-FLAG-WWAN)))
+      (progn (print "[PASS] net_t3_hw_wwan: T3-HW WWAN AOSWL1 + wwand/wwan_drv NTB16 OK") t)
+      (progn (print-err (cat "[FAIL] net_t3_hw_wwan: wl=" (str wl-ok) " nosys=" (str nosys-ok)
+                             " qual=" (str qual-ok) " rt=" (str rt-ok) " cp=" (str cp-ok))) nil))))
+
+;; CLI entry point for the independent T3-HW WWAN profile root.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro)
+  (if (run-t3-hw-wwan-demo) 0 1))
