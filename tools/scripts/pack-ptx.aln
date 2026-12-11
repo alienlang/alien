@@ -1,0 +1,690 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/pack-ptx.aln -- Build-time PTX packer for alien-ml-rt and libalien_ml_rt.so
+;;;
+;;; `make ml-runtime` preprocesses the runtime translation units (`cc -E`) and runs this script, which:
+;;;   1. reads every `static const char NAME[] = "...";` declaration of the preprocessed output (macros already
+;;;      expanded) and keeps the PTX images (a `.version` directive and at least --min-bytes bytes);
+;;;   2. keeps only images whose declaration is unique and self-contained in its ext/ml source header and whose
+;;;      every use is a whole cuModuleLoadDataEx argument (a ternary arm included), a `NAME[0] != '\0'` presence
+;;;      test, or the initializer of an alias (pointer or pointer table) whose every use in its scope is itself a
+;;;      whole cuModuleLoadDataEx argument; anything that could read the bytes (sizeof, strlen, memcpy, unknown
+;;;      callees, re-aliasing) keeps the image unpacked;
+;;;   3. LZMA-compresses each image (pure Alien lib/lzma), checks the exact round trip, and wraps it in the
+;;;      ext/ml/rt_ptx_codec.h blob format (magic, length, CRC-32, payload);
+;;;   4. writes rt_ptxz_pool.h (every blob in one pool plus an {offset, length} index, the registry the loader shim
+;;;      trusts), an overlay copy of every ext/ml *.h / *.c / *.m file into --out in which each packed declaration
+;;;      becomes `#define NAME ((const char *)(rt_ptxz_pool + OFFSET))` and alien_ml_rt.c includes the pool, plus
+;;;      MANIFEST.txt; stale overlay files are pruned. The sources in ext/ml stay unchanged.
+;;; Usage:
+;;;   tools/scripts/pack-ptx.aln --src ext/ml --out ext/ml/build/ptx_z --pre rt.i [--pre lib.i]
+;;;                              [--min-bytes 1024] [--dict-prop 22] [--emit-corpus DIR] [--quiet]
+;;;   --emit-corpus DIR  also writes NAME.ptx (original bytes), NAME.ptxz (blob) and list.txt for codec tests.
+;;; Exit 0 on success, 1 on bad arguments, unreadable inputs, or any round-trip mismatch.
+
+(import str :as s)
+(import sh :as sh)
+(import deflate :as z)
+(import lzma :as lz)
+(import codec_limits :as lim)
+(import result :as res)
+
+;; ---------------------------------------------------------------------------
+;; Arguments
+;; ---------------------------------------------------------------------------
+
+;; Usage text.
+(def- usage () -> str
+  (cat "usage: pack-ptx.aln --src DIR --out DIR --pre FILE.i [--pre FILE.i] [--min-bytes N] [--dict-prop P]\n"
+       "                    [--emit-corpus DIR] [--quiet]\n"))
+
+;; Parses argv into a symbol-keyed option map ('pre holds a list): (ok . map) or (err . message).
+(def- parse-args ((args (list str)) (m any)) -> (pair sym any)
+  (cond
+    ((null args) (cons 'ok m))
+    ((equal (car args) "--quiet") (parse-args (cdr args) (put m 'quiet t)))
+    ((null (cdr args)) (cons 'err (cat "missing value for " (car args))))
+    (t (let ((v (car (cdr args))) (rest (cdr (cdr args))))
+         (cond
+           ((equal (car args) "--src") (parse-args rest (put m 'src v)))
+           ((equal (car args) "--out") (parse-args rest (put m 'out v)))
+           ((equal (car args) "--pre") (parse-args rest (put m 'pre (append (map-get-or m 'pre nil) (list v)))))
+           ((equal (car args) "--emit-corpus") (parse-args rest (put m 'corpus v)))
+           ((equal (car args) "--min-bytes") (parse-args rest (put m 'min (int-or-neg v))))
+           ((equal (car args) "--dict-prop") (parse-args rest (put m 'prop (int-or-neg v))))
+           (t (cons 'err (cat "unknown argument '" (car args) "'"))))))))
+
+;; Non-negative integer value of v, or -1.
+(def- int-or-neg ((v str)) -> i64
+  (let ((x (s/parse-int-strict v))) (if (and (not (null x)) (fixnump x) (fx>= x 0)) x -1)))
+
+;; ---------------------------------------------------------------------------
+;; C string-literal decoding (preprocessed initializers)
+;; ---------------------------------------------------------------------------
+
+;; Value of an ASCII hex digit, or -1.
+(def- hexv ((c i64)) -> i64
+  (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+        ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+        ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+        (t -1)))
+
+;; Reads up to max octal digits at i: returns (value . next-index).
+(def- octal-at ((t0 str) (i i64) (end i64) (k i64) (v i64)) -> (pair i64 i64)
+  (if (and (fx< k 3) (fx< i end) (fx>= (byte t0 i) 48) (fx<= (byte t0 i) 55))
+    (octal-at t0 (fx+ i 1) end (fx+ k 1) (fx+ (fx* v 8) (fx- (byte t0 i) 48)))
+    (cons v i)))
+
+;; Reads hex digits at i: returns (value mod 256 . next-index), value -1 when there are none.
+(def- hex-at ((t0 str) (i i64) (end i64) (v i64) (any bool)) -> (pair i64 i64)
+  (if (and (fx< i end) (fx>= (hexv (byte t0 i)) 0))
+    (hex-at t0 (fx+ i 1) end (fxand (fx+ (fx* v 16) (hexv (byte t0 i))) 255) t)
+    (cons (if any v -1) i)))
+
+;; Decodes the escape after a backslash at i: returns (byte . next-index), byte -1 on an unsupported escape.
+(def- escape-at ((t0 str) (i i64) (end i64)) -> (pair i64 i64)
+  (let ((c (if (fx< i end) (byte t0 i) -1)))
+    (cond
+      ((fx= c 110) (cons 10 (fx+ i 1)))
+      ((fx= c 116) (cons 9 (fx+ i 1)))
+      ((fx= c 114) (cons 13 (fx+ i 1)))
+      ((or (fx= c 92) (fx= c 34) (fx= c 39) (fx= c 63)) (cons c (fx+ i 1)))
+      ((fx= c 97) (cons 7 (fx+ i 1)))
+      ((fx= c 98) (cons 8 (fx+ i 1)))
+      ((fx= c 102) (cons 12 (fx+ i 1)))
+      ((fx= c 118) (cons 11 (fx+ i 1)))
+      ((and (fx>= c 48) (fx<= c 55)) (octal-at t0 i end 0 0))
+      ((fx= c 120) (hex-at t0 (fx+ i 1) end 0 nil))
+      (t (cons -1 i)))))
+
+;; Decodes the rest of a string literal body from i (inside the quotes), then continues with decode-init.
+(def- decode-lit ((t0 str) (i i64) (end i64) (out !strbuf)) -> (pair i64 str)
+  (let ((q (bytes-find-byte-in t0 i end 34)))
+    (if (fx< q 0)
+      (cons -1 "")
+      (let ((b (bytes-find-byte-in t0 i q 92)))
+        (if (fx< b 0)
+          (decode-init t0 (fx+ q 1) end (strbuf-push-slice! out t0 i q))
+          (let ((e (escape-at t0 (fx+ b 1) end)))
+            (if (fx< (car e) 0)
+              (cons -1 "")
+              (decode-lit t0 (cdr e) end (strbuf-push-byte! (strbuf-push-slice! out t0 i b) (car e))))))))))
+
+;; Decodes adjacent string literals from i until ';' (skipping whitespace and `#` line-marker lines): returns
+;; (index-after-semicolon . bytes), or (-1 . "") when the initializer is not a plain literal sequence.
+(def- decode-init ((t0 str) (i i64) (end i64) (out !strbuf)) -> (pair i64 str)
+  (if (fx>= i end)
+    (cons -1 "")
+    (let ((c (byte t0 i)))
+      (cond
+        ((or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13)) (decode-init t0 (fx+ i 1) end out))
+        ((and (fx= c 35) (or (fx= i 0) (fx= (byte t0 (fx- i 1)) 10)))
+         (let ((nl (bytes-find-byte-in t0 i end 10))) (if (fx< nl 0) (cons -1 "") (decode-init t0 nl end out))))
+        ((fx= c 34) (decode-lit t0 (fx+ i 1) end out))
+        ((fx= c 59) (cons (fx+ i 1) (strbuf-to-str out)))
+        (t (cons -1 ""))))))
+
+;; ---------------------------------------------------------------------------
+;; Windowed scan of preprocessed translation units (they can approach the 64 MiB string limit)
+;; ---------------------------------------------------------------------------
+
+;; Window size for positional reads of a preprocessed file.
+(def- win-bytes () -> i64 16777216)
+
+;; Bytes an initializer may span inside one window (larger declarations stay unpacked).
+(def- min-tail () -> i64 8388608)
+
+;; Base name of a path.
+(def- base-name ((p str)) -> str
+  (let ((k (s/last-index-of p "/"))) (if (fx< k 0) p (sub p (fx+ k 1) (len p)))))
+
+;; File named by the last `# <line> "<file>"` marker in w[lo, hi), or cur when there is none.
+(def- marker-file ((w str) (lo i64) (hi i64) (cur str)) -> str
+  (let ((k (s/last-index-of (sub w lo hi) "\n# ")))
+    (cond
+      ((fx< k 0) cur)
+      ((let ((c (byte w (fx+ lo (fx+ k 3))))) (and (fx>= c 48) (fx<= c 57)))
+       (let* ((a (fx+ lo k)) (q1 (bytes-find-byte-in w a hi 34)) (q2 (if (fx< q1 0) -1 (bytes-find-byte-in w (fx+ q1 1) hi 34))))
+         (if (fx< q2 0) cur (base-name (sub w (fx+ q1 1) q2)))))
+      (t (marker-file w lo (fx+ lo k) cur)))))
+
+;; Declaration name at w[i, ...) after "static const char ", followed by "[] =", or "".
+(def- decl-name ((w str) (i i64) (end i64)) -> str
+  (let ((j (ident-end w i end)))
+    (if (and (fx> j i) (fx<= (fx+ j 4) end) (equal (sub w j (fx+ j 4)) "[] ="))
+      (sub w i j)
+      "")))
+
+;; End index of the C identifier starting at i.
+(def- ident-end ((w str) (i i64) (end i64)) -> i64
+  (if (and (fx< i end) (ident-char-p (byte w i))) (ident-end w (fx+ i 1) end) i))
+
+;; True for [A-Za-z0-9_].
+(def- ident-char-p ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)))
+
+;; Scans one preprocessed file: returns a map name -> (file . bytes) of every plain-literal char-array
+;; declaration, with name -> nil for names declared more than once.
+(def- scan-pre ((path str)) -> any (!fs !fs-ro)
+  (let ((fd (fd-open path 64 0)))
+    (if (fx< fd 0)
+      (error (cat "pack-ptx: cannot open " path))
+      (let ((r (scan-go fd (fd-size fd) 0 (fd-pread fd (win-bytes) 0) 0 "" (map))))
+        (fd-close fd)
+        r))))
+
+;; Tail loop of scan-pre over absolute position pos with window w starting at ws.
+(def- scan-go ((fd i64) (size i64) (ws i64) (w str) (pos i64) (cur str) (acc any)) -> any (!fs-ro)
+  (let* ((wend (fx+ ws (len w))) (k (string-find w "\nstatic const char " (fx- pos ws))))
+    (cond
+      ((and (fx< k 0) (fx>= wend size)) acc)
+      ((fx< k 0)
+       (let ((np (imax (fx+ pos 1) (fx- wend 64))))
+         (scan-go fd size np (fd-pread fd (win-bytes) np) np (marker-file w (fx- pos ws) (len w) cur) acc)))
+      (t (let* ((a (fx+ ws k)) (file (marker-file w (fx- pos ws) k cur)))
+           (if (and (fx< (fx- wend a) (min-tail)) (fx< wend size))
+             (scan-go fd size a (fd-pread fd (win-bytes) a) a file acc)
+             (scan-decl fd size ws w a file acc)))))))
+
+;; Decodes the declaration at absolute a (window w at ws) and continues the scan after it.
+(def- scan-decl ((fd i64) (size i64) (ws i64) (w str) (a i64) (file str) (acc any)) -> any (!fs-ro)
+  (let* ((i (fx+ (fx- a ws) 19)) (nm (decl-name w i (len w))))
+    (if (fx= (len nm) 0)
+      (scan-go fd size ws w (fx+ a 1) file acc)
+      (let* ((r (decode-init w (fx+ i (fx+ (len nm) 4)) (len w) (strbuf-new 4096)))
+             (acc1 (cond ((fx< (car r) 0) acc)
+                         ((has acc nm) (put acc nm nil))
+                         (t (put acc nm (cons file (cdr r))))))
+             (next (if (fx< (car r) 0) (fx+ a 1) (fx+ ws (car r)))))
+        (scan-go fd size ws w next file acc1)))))
+
+;; Maximum of two integers.
+(def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; Merges per-file scan maps: a name stays only when every scan that has it agrees on file and bytes.
+(def- merge-scans ((ms (list any)) (acc any)) -> any
+  (if (null ms) acc (merge-scans (cdr ms) (merge-one (car ms) (map-keys (car ms)) acc))))
+
+;; Merges the keys ks of map m into acc.
+(def- merge-one ((m any) (ks (list any)) (acc any)) -> any
+  (if (null ks) acc
+    (let* ((k (car ks)) (v (get m k)))
+      (merge-one m (cdr ks)
+                 (cond ((not (has acc k)) (put acc k v))
+                       ((or (null v) (null (get acc k)) (not (equal v (get acc k)))) (put acc k nil))
+                       (t acc))))))
+
+;; ---------------------------------------------------------------------------
+;; Source-side checks: self-contained declaration region and safe uses
+;; ---------------------------------------------------------------------------
+
+;; Index just past a C string or char literal whose opening quote q sits at i.
+(def- skip-quoted ((t0 str) (i i64) (end i64) (q i64)) -> i64
+  (let ((k (bytes-find-byte-in t0 (fx+ i 1) end q)))
+    (cond ((fx< k 0) end)
+          ((odd-backslashes-p t0 k (fx+ i 1) 0) (skip-quoted t0 k end q))
+          (t (fx+ k 1)))))
+
+;; True when an odd number of backslashes immediately precede index k (not before lo).
+(def- odd-backslashes-p ((t0 str) (k i64) (lo i64) (n i64)) -> bool
+  (if (and (fx> k lo) (fx= (byte t0 (fx- k 1)) 92)) (odd-backslashes-p t0 (fx- k 1) lo (fx+ n 1)) (fx= (fxand n 1) 1)))
+
+;; Index just past the comment starting at i ("//" or "/*"), or i when none starts there.
+(def- skip-comment ((t0 str) (i i64) (end i64)) -> i64
+  (cond
+    ((fx>= (fx+ i 1) end) i)
+    ((and (fx= (byte t0 i) 47) (fx= (byte t0 (fx+ i 1)) 47))
+     (let ((k (bytes-find-byte-in t0 i end 10))) (if (fx< k 0) end k)))
+    ((and (fx= (byte t0 i) 47) (fx= (byte t0 (fx+ i 1)) 42))
+     (let ((k (string-find t0 "*/" (fx+ i 2)))) (if (fx< k 0) end (fx+ k 2))))
+    (t i)))
+
+;; Scans a declaration initializer from i to its terminating ';' at paren depth 0: returns (end . ok) where ok is
+;; nil when the region holds a preprocessor line or a depth-0 comma (several declarators).
+(def- region-end ((t0 str) (i i64) (end i64) (depth i64)) -> (pair i64 bool)
+  (if (fx>= i end) (cons end nil)
+    (let ((c (byte t0 i)) (j (skip-comment t0 i end)))
+      (cond
+        ((fx> j i) (region-end t0 j end depth))
+        ((or (fx= c 34) (fx= c 39)) (region-end t0 (skip-quoted t0 i end c) end depth))
+        ((and (fx= c 35) (line-start-p t0 i)) (cons i nil))
+        ((fx= c 40) (region-end t0 (fx+ i 1) end (fx+ depth 1)))
+        ((fx= c 41) (region-end t0 (fx+ i 1) end (fx- depth 1)))
+        ((and (fx= c 44) (fx= depth 0)) (cons i nil))
+        ((and (fx= c 59) (fx= depth 0)) (cons i t))
+        (t (region-end t0 (fx+ i 1) end depth))))))
+
+;; True when only spaces or tabs separate index i from the start of its line.
+(def- line-start-p ((t0 str) (i i64)) -> bool
+  (cond ((fx= i 0) t)
+        ((fx= (byte t0 (fx- i 1)) 10) t)
+        ((or (fx= (byte t0 (fx- i 1)) 32) (fx= (byte t0 (fx- i 1)) 9)) (line-start-p t0 (fx- i 1)))
+        (t nil)))
+
+;; Finds the unique line-start declaration "static const char NAME[] =" in text: returns (decl-start . end) of the
+;; whole declaration (end at its ';'), or (-1 . reason).
+(def- find-decl ((text str) (nm str)) -> (pair i64 any)
+  (let* ((pat (cat "static const char " nm "[] ="))
+         (k1 (find-decl-at text pat 0)) (k2 (if (fx< k1 0) -1 (find-decl-at text pat (fx+ k1 1)))))
+    (cond
+      ((fx< k1 0) (cons -1 "declaration not found at a line start"))
+      ((fx>= k2 0) (cons -1 "declared more than once in its source file"))
+      (t (let* ((st (fx+ k1 (len pat))) (re (region-end text st (len text) 0)))
+           (cond ((cdr re) (cons k1 (car re)))
+                 ((fx> (include-only-end text st) 0) (cons k1 (include-only-end text st)))
+                 (t (cons -1 "initializer holds a preprocessor line or several declarators"))))))))
+
+;; For an initializer that is exactly one `#include "file"` line (a generated literal-only header) followed by ';',
+;; returns the index of that ';', else -1.
+(def- include-only-end ((text str) (st i64)) -> i64
+  (let* ((h (skip-ws text st)) (e (line-end text h)))
+    (if (and (fx< h (len text)) (fx= (byte text h) 35)
+             (s/starts-with (s/trim (sub text (fx+ h 1) e)) "include \"")
+             (fx< (skip-ws text e) (len text)) (fx= (byte text (skip-ws text e)) 59))
+      (skip-ws text e)
+      -1)))
+
+;; Skips spaces, tabs and newlines forward from i.
+(def- skip-ws ((t0 str) (i i64)) -> i64
+  (if (and (fx< i (len t0)) (let ((c (byte t0 i))) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))) (skip-ws t0 (fx+ i 1)) i))
+
+;; First line-start occurrence of pat in text at or after i (identifier-bounded), or -1.
+(def- find-decl-at ((text str) (pat str) (i i64)) -> i64
+  (let ((k (string-find text pat i)))
+    (cond ((fx< k 0) -1)
+          ((line-start-p text k) k)
+          (t (find-decl-at text pat (fx+ k 1))))))
+
+;; Identifier ending right before index i (skipping spaces), or "".
+(def- ident-before ((t0 str) (i i64)) -> str
+  (let* ((e (skip-space-back t0 i)) (b (ident-start t0 e)))
+    (sub t0 b e)))
+
+;; Index after skipping spaces, tabs and newlines backwards from i.
+(def- skip-space-back ((t0 str) (i i64)) -> i64
+  (if (and (fx> i 0) (let ((c (byte t0 (fx- i 1)))) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))))
+    (skip-space-back t0 (fx- i 1))
+    i))
+
+;; Start index of the identifier ending at e.
+(def- ident-start ((t0 str) (e i64)) -> i64
+  (if (and (fx> e 0) (ident-char-p (byte t0 (fx- e 1)))) (ident-start t0 (fx- e 1)) e))
+
+;; Index of the innermost unmatched '(' enclosing i within the current statement (scanning back at most 4096
+;; bytes, stopping at ';', '{' or '}' at depth 0), or -1.
+(def- enclosing-paren ((t0 str) (i i64) (depth i64) (left i64)) -> i64
+  (if (or (fx<= i 0) (fx<= left 0)) -1
+    (let ((c (byte t0 (fx- i 1))))
+      (cond
+        ((fx= c 41) (enclosing-paren t0 (fx- i 1) (fx+ depth 1) (fx- left 1)))
+        ((and (fx= c 40) (fx= depth 0)) (fx- i 1))
+        ((fx= c 40) (enclosing-paren t0 (fx- i 1) (fx- depth 1) (fx- left 1)))
+        ((and (fx= depth 0) (or (fx= c 59) (fx= c 123) (fx= c 125))) -1)
+        (t (enclosing-paren t0 (fx- i 1) depth (fx- left 1)))))))
+
+;; Skips spaces and tabs forward from i.
+(def- skip-space ((t0 str) (i i64)) -> i64
+  (if (and (fx< i (len t0)) (let ((c (byte t0 i))) (or (fx= c 32) (fx= c 9)))) (skip-space t0 (fx+ i 1)) i))
+
+;; Byte at i, or 0 outside the text.
+(def- byte-at ((t0 str) (i i64)) -> i64 (if (and (fx>= i 0) (fx< i (len t0))) (byte t0 i) 0))
+
+;; True when one of the bytes in cs equals c.
+(def- one-of-p ((c i64) (cs (list i64))) -> bool
+  (cond ((null cs) nil) ((fx= (car cs) c) t) (t (one-of-p c (cdr cs)))))
+
+;; True when [a, b) is a whole argument of a cuModuleLoadDataEx call (p is the call's '('); arm-p also admits the
+;; arms of a ternary argument.
+(def- loader-arg-p ((t0 str) (p i64) (a i64) (b i64) (arm-p bool)) -> bool
+  (let ((pc (byte-at t0 (fx- (skip-space-back t0 a) 1))) (nc (byte-at t0 (skip-ws t0 b))))
+    (and (equal (ident-before t0 p) "cuModuleLoadDataEx")
+         (one-of-p pc (if arm-p (list 44 40 63 58) (list 44 40)))
+         (one-of-p nc (if arm-p (list 44 41 58) (list 44 41))))))
+
+;; True when the subscript or comparison after [a, b) is exactly the presence test "[0] != '\0'".
+(def- presence-test-p ((t0 str) (b i64)) -> bool
+  (let ((nx (skip-ws t0 b))) (s/starts-with (sub t0 nx (imin (len t0) (fx+ nx 12))) "[0] != '\\0'")))
+
+;; Index of the plain '=' of the declaration or assignment whose initializer contains index i (crossing one
+;; initializer brace that directly follows the '='), or -1 (statement boundary, block brace, compound assignment).
+(def- assign-eq ((t0 str) (i i64) (left i64)) -> i64
+  (if (or (fx<= i 0) (fx<= left 0)) -1
+    (let ((c (byte t0 (fx- i 1))))
+      (cond
+        ((or (fx= c 59) (fx= c 125)) -1)
+        ((fx= c 123) (let ((e (skip-space-back t0 (fx- i 1)))) (if (fx= (byte-at t0 (fx- e 1)) 61) (assign-eq t0 e left) -1)))
+        ((and (fx= c 61) (not (fx= (byte-at t0 i) 61)))
+         (if (one-of-p (byte-at t0 (fx- i 2)) (list 61 33 60 62 43 45 42 47 37 38 124 94)) -1 (fx- i 1)))
+        (t (assign-eq t0 (fx- i 1) (fx- left 1)))))))
+
+;; Alias name declared or assigned by the '=' at q (skipping a `[...]` array declarator), or "".
+(def- alias-name ((t0 str) (q i64)) -> str
+  (let ((e (skip-space-back t0 q)))
+    (if (fx= (byte-at t0 (fx- e 1)) 93)
+      (let ((o (s/last-index-of (sub t0 0 e) "["))) (if (fx< o 0) "" (ident-before t0 o)))
+      (ident-before t0 e))))
+
+;; Index just past the `[...]` subscript starting at i (bracket-balanced), or i when none starts there.
+(def- skip-subscript ((t0 str) (i i64) (depth i64)) -> i64
+  (cond ((fx>= i (len t0)) i)
+        ((fx= (byte t0 i) 91) (skip-subscript t0 (fx+ i 1) (fx+ depth 1)))
+        ((and (fx= (byte t0 i) 93) (fx= depth 1)) (fx+ i 1))
+        ((fx= (byte t0 i) 93) (skip-subscript t0 (fx+ i 1) (fx- depth 1)))
+        ((fx= depth 0) i)
+        (t (skip-subscript t0 (fx+ i 1) depth))))
+
+;; True when every use of alias from i to the end of the enclosing block is a whole cuModuleLoadDataEx argument
+;; (optionally subscripted, for pointer tables).
+(def- alias-scan ((t0 str) (i i64) (alias str) (depth i64)) -> bool
+  (if (fx>= i (len t0)) t
+    (let ((c (byte t0 i)) (j (skip-comment t0 i (len t0))))
+      (cond
+        ((fx> j i) (alias-scan t0 j alias depth))
+        ((or (fx= c 34) (fx= c 39)) (alias-scan t0 (skip-quoted t0 i (len t0) c) alias depth))
+        ((fx= c 123) (alias-scan t0 (fx+ i 1) alias (fx+ depth 1)))
+        ((fx= c 125) (if (fx= depth 0) t (alias-scan t0 (fx+ i 1) alias (fx- depth 1))))
+        ((ident-char-p c)
+         (let* ((e (ident-end t0 i (len t0))) (b (skip-subscript t0 (skip-ws t0 e) 0)))
+           (cond ((not (equal (sub t0 i e) alias)) (alias-scan t0 e alias depth))
+                 ((let ((p (enclosing-paren t0 i 0 4096))) (and (fx>= p 0) (loader-arg-p t0 p i (if (fx> b e) b e) nil)))
+                  (alias-scan t0 e alias depth))
+                 (t nil))))
+        (t (alias-scan t0 (fx+ i 1) alias depth))))))
+
+;; True when the use of a candidate name occupying [a, b) can only forward the pointer to the loader (see the header
+;; docblock): a whole loader argument, a presence test, or an alias initializer whose alias passes alias-scan.
+(def- safe-use-p ((t0 str) (a i64) (b i64)) -> bool
+  (let ((p (enclosing-paren t0 a 0 4096)))
+    (cond
+      ((equal (ident-before t0 a) "sizeof") nil)
+      ((fx= (byte-at t0 (skip-ws t0 b)) 91) (presence-test-p t0 b))
+      ((fx>= p 0) (loader-arg-p t0 p a b t))
+      (t (let* ((q (assign-eq t0 a 65536)) (al (if (fx< q 0) "" (alias-name t0 q))))
+           (and (fx> (len al) 0) (alias-scan t0 b al 0)))))))
+
+;; Minimum of two integers.
+(def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; ---------------------------------------------------------------------------
+;; Use scan: identifiers outside comments, literals and `#if 0` blocks
+;; ---------------------------------------------------------------------------
+
+;; Index of the line end at or after i.
+(def- line-end ((t0 str) (i i64)) -> i64
+  (let ((k (bytes-find-byte-in t0 i (len t0) 10))) (if (fx< k 0) (len t0) k)))
+
+;; True when the preprocessor line starting at i (at '#') is "#if 0".
+(def- if0-line-p ((t0 str) (i i64)) -> bool
+  (let ((l (s/trim (sub t0 (fx+ i 1) (line-end t0 i)))))
+    (or (equal l "if 0") (s/starts-with l "if 0 ") (s/starts-with l "if 0/"))))
+
+;; Index after the #endif matching an `#if 0` whose line starts at i (nested conditionals counted).
+(def- skip-if0 ((t0 str) (i i64) (depth i64)) -> i64
+  (let ((k (string-find t0 "#" (line-end t0 i))))
+    (cond
+      ((fx< k 0) (len t0))
+      ((not (line-start-p t0 k)) (skip-if0 t0 (fx+ k 1) depth))
+      (t (let ((l (s/trim (sub t0 (fx+ k 1) (line-end t0 k)))))
+           (cond ((s/starts-with l "if") (skip-if0 t0 k (fx+ depth 1)))
+                 ((and (s/starts-with l "endif") (fx= depth 0)) (line-end t0 k))
+                 ((s/starts-with l "endif") (skip-if0 t0 k (fx- depth 1)))
+                 (t (skip-if0 t0 k depth))))))))
+
+;; Scans text for uses of names in cand (map), returning bad updated with name -> reason for every unsafe use.
+(def- scan-uses ((t0 str) (fname str) (i i64) (cand any) (bad any)) -> any
+  (if (fx>= i (len t0)) bad
+    (let ((c (byte t0 i)) (j (skip-comment t0 i (len t0))))
+      (cond
+        ((fx> j i) (scan-uses t0 fname j cand bad))
+        ((or (fx= c 34) (fx= c 39)) (scan-uses t0 fname (skip-quoted t0 i (len t0) c) cand bad))
+        ((and (fx= c 35) (line-start-p t0 i) (if0-line-p t0 i)) (scan-uses t0 fname (skip-if0 t0 i 0) cand bad))
+        ((ident-char-p c)
+         (let* ((e (ident-end t0 i (len t0))) (nm (sub t0 i e)))
+           (scan-uses t0 fname e cand
+                      (if (and (has cand nm) (not (decl-site-p t0 i)) (not (safe-use-p t0 i e)))
+                        (put bad nm (cat "unsafe use in " fname))
+                        bad))))
+        (t (scan-uses t0 fname (fx+ i 1) cand bad))))))
+
+;; True when the identifier at i is the declarator of "static const char NAME[] =".
+(def- decl-site-p ((t0 str) (i i64)) -> bool
+  (and (fx>= i 18) (equal (sub t0 (fx- i 18) i) "static const char ")))
+
+;; ---------------------------------------------------------------------------
+;; Blob encoding and overlay emission
+;; ---------------------------------------------------------------------------
+
+;; Packed blob magic (must match RT_PTXZ_MAGIC in ext/ml/rt_ptx_codec.h).
+(def- magic () -> str (cat (bytes-byte 127) "APTXZ1" (bytes-byte 10)))
+
+;; Compresses one PTX image into a codec blob and verifies the round trip: (ok . blob) or (err . message).
+(def- pack-blob ((nm str) (ptx str) (prop i64)) -> (pair sym str)
+  (let ((r (lz/lzma-encode-opts ptx prop (lim/default-limits))))
+    (if (res/err-p r)
+      (cons 'err (cat nm ": lzma encode failed: " (res/err-err r)))
+      (let* ((c (res/ok-val r)) (d (lz/lzma-decode c)))
+        (if (not (and (res/ok-p d) (equal (res/ok-val d) ptx)))
+          (cons 'err (cat nm ": lzma round trip mismatch"))
+          (cons 'ok (cat (magic) (bytes-u32 (len ptx)) (bytes-u32 (z/crc32 ptx)) (bytes-u32 (len c)) c)))))))
+
+;; Appends byte c of a C string literal: printable ASCII except quote, backslash and '?' (trigraphs) stays raw,
+;; everything else becomes a 3-digit octal escape (which never absorbs a following digit).
+(def- lit-byte ((out !strbuf) (c i64)) -> !strbuf
+  (if (and (fx>= c 32) (fx<= c 126) (not (fx= c 34)) (not (fx= c 92)) (not (fx= c 63)))
+    (strbuf-push-byte! out c)
+    (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out 92) (fx+ 48 (fxshr c 6)))
+                                          (fx+ 48 (fxand (fxshr c 3) 7)))
+                       (fx+ 48 (fxand c 7)))))
+
+;; Emits blob[i, n) as quoted 96-byte chunks, one per line.
+(def- lit-lines ((blob str) (i i64) (n i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i n) out
+    (let ((e (imin n (fx+ i 96))))
+      (lit-lines blob e n (strbuf-push-str! (lit-chunk blob i e (strbuf-push-str! out "\n\"")) "\"")))))
+
+;; Emits blob[i, e) escaped.
+(def- lit-chunk ((blob str) (i i64) (e i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i e) out (lit-chunk blob (fx+ i 1) e (lit-byte out (byte blob i)))))
+
+;; Replacement text for one packed declaration: the name becomes a pointer to its blob in the pool.
+(def- blob-define ((nm str) (orig i64) (blen i64) (off i64)) -> str
+  (cat "#define " nm " ((const char *)(rt_ptxz_pool + " (str off) "u)) /* " nm ": packed by tools/scripts/pack-ptx.aln, "
+       (str orig) " -> " (str blen) " bytes (ext/ml/rt_ptx_codec.h) */\n"))
+
+;; Pool offsets of the packed entries (in pool order).
+(def- offsets ((pk (list any)) (off i64) (acc (list i64))) -> (list i64)
+  (if (null pk) (reverse acc) (offsets (cdr pk) (fx+ off (len (nth 3 (car pk)))) (cons off acc))))
+
+;; "{offset, length}" index rows.
+(def- index-rows ((pk (list any)) (offs (list i64)) (acc (list str))) -> (list str)
+  (if (null pk) (reverse acc)
+    (index-rows (cdr pk) (cdr offs) (cons (cat "{" (str (car offs)) "u, " (str (len (nth 3 (car pk)))) "u}") acc))))
+
+;; Blobs of the packed entries.
+(def- blobs ((pk (list any)) (acc (list str))) -> (list str)
+  (if (null pk) (reverse acc) (blobs (cdr pk) (cons (nth 3 (car pk)) acc))))
+
+;; rt_ptxz_pool.h: the blob pool and its ascending {offset, length} index (the shim's registry).
+(def- pool-header ((pk (list any)) (offs (list i64))) -> str
+  (let* ((pool (bytes-concat (blobs pk nil)))
+         (lit (strbuf-to-str (lit-lines pool 0 (len pool) (strbuf-new (fx+ 64 (fx* 2 (len pool))))))))
+    (cat "/* rt_ptxz_pool.h -- generated by tools/scripts/pack-ptx.aln (do not edit): packed PTX blobs and their\n"
+         " * {offset, length} registry for ext/ml/rt_ptx_codec.h. Included once, by the overlay alien_ml_rt.c. */\n"
+         "#include <stddef.h>\n#include <stdint.h>\n"
+         "const unsigned char rt_ptxz_pool[] =" (if (fx= (len pool) 0) " \"\"" lit) ";\n"
+         "const size_t rt_ptxz_pool_size = sizeof(rt_ptxz_pool);\n"
+         "const uint32_t rt_ptxz_index[][2] = {" (if (null pk) "{0u, 0u}" (string-join (index-rows pk offs nil) ", ")) "};\n"
+         "const size_t rt_ptxz_index_count = " (str (length pk)) "u;\n")))
+
+;; Applies sorted (start end replacement) edits to text.
+(def- apply-edits ((text str) (edits (list any)) (i i64) (out !strbuf)) -> str
+  (if (null edits)
+    (strbuf-to-str (strbuf-push-slice! out text i (len text)))
+    (let ((e (car edits)))
+      (apply-edits text (cdr edits) (nth 1 e)
+                   (strbuf-push-str! (strbuf-push-slice! out text i (nth 0 e)) (nth 2 e))))))
+
+;; Inserts edit e into a list sorted by start offset.
+(def- ins-edit ((e any) (es (list any))) -> (list any)
+  (cond ((null es) (list e)) ((fx< (nth 0 e) (nth 0 (car es))) (cons e es)) (t (cons (car es) (ins-edit e (cdr es))))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Source files mirrored into the overlay (headers, C and Objective-C sources).
+(def- overlay-file-p ((nm str)) -> bool
+  (or (s/ends-with nm ".h") (s/ends-with nm ".c") (s/ends-with nm ".m")))
+
+;; Files whose uses are scanned (everything compiled into the runtime; tests, mocks and the standalone RecSys
+;; driver build against the unpacked sources).
+(def- runtime-file-p ((nm str)) -> bool
+  (and (overlay-file-p nm) (not (s/starts-with nm "test_")) (not (s/starts-with nm "mock_"))
+       (not (equal nm "alien_recsys_e2e.c"))))
+
+;; Candidate map name -> (file . bytes) of PTX images at least min bytes long.
+(def- ptx-cands ((all any) (ks (list any)) (min i64) (acc any)) -> any
+  (if (null ks) acc
+    (let* ((k (car ks)) (v (get all k)))
+      (ptx-cands all (cdr ks) min
+                 (if (and (not (null v)) (fx>= (len (cdr v)) min) (fx>= (string-find (cdr v) ".version" 0) 0))
+                   (put acc k v)
+                   acc)))))
+
+;; Runs the use scan over every runtime source file.
+(def- scan-all-uses ((src str) (names (list str)) (cand any) (bad any)) -> any (!fs-ro)
+  (if (null names) bad
+    (scan-all-uses src (cdr names) cand
+                   (if (runtime-file-p (car names))
+                     (scan-uses (read-file (sh/path-join src (car names))) (car names) 0 cand bad)
+                     bad))))
+
+;; Plans the packing: returns (packed skipped) where packed is a list of (name file orig-bytes blob start end) and
+;; skipped a list of (name reason).
+(def- plan ((src str) (cand any) (ks (list any)) (bad any) (prop i64) (texts any) (pk (list any)) (sk (list any)))
+  -> (list any) (!fs-ro)
+  (if (null ks) (list (reverse pk) (reverse sk))
+    (let* ((nm (car ks)) (v (get cand nm)) (file (car v)) (bytes (cdr v))
+           (text (map-get-or texts file nil))
+           (txt (if (null text) (if (sh/file-p (sh/path-join src file)) (read-file (sh/path-join src file)) "") text))
+           (texts1 (put texts file txt)))
+      (cond
+        ((has bad nm) (plan src cand (cdr ks) bad prop texts1 pk (cons (list nm (get bad nm)) sk)))
+        ((fx= (len txt) 0) (plan src cand (cdr ks) bad prop texts1 pk (cons (list nm (cat "source " file " not found")) sk)))
+        (t (let ((fd (find-decl txt nm)))
+             (if (fx< (car fd) 0)
+               (plan src cand (cdr ks) bad prop texts1 pk (cons (list nm (cdr fd)) sk))
+               (let ((pb (pack-blob nm bytes prop)))
+                 (if (eq (car pb) 'err)
+                   (error (cat "pack-ptx: " (cdr pb)))
+                   (plan src cand (cdr ks) bad prop texts1
+                         (cons (list nm file bytes (cdr pb) (car fd) (cdr fd)) pk) sk))))))))))
+
+;; Groups packed entries into a map file -> sorted edit list (each replaces the whole declaration through its ';').
+(def- edits-by-file ((pk (list any)) (offs (list i64)) (acc any)) -> any
+  (if (null pk) acc
+    (let* ((p (car pk)) (f (nth 1 p))
+           (e (list (nth 4 p) (fx+ (nth 5 p) 1) (blob-define (nth 0 p) (len (nth 2 p)) (len (nth 3 p)) (car offs)))))
+      (edits-by-file (cdr pk) (cdr offs) (put acc f (ins-edit e (map-get-or acc f nil)))))))
+
+;; Writes path only when its content differs (keeps unchanged overlay files' mtimes).
+(def- write-if-changed ((path str) (text str)) -> bool (!fs !fs-ro)
+  (if (and (sh/file-p path) (equal (read-file path) text)) nil (progn (write-file path text) t)))
+
+;; Writes the overlay copy of every source file.
+(def- write-overlay ((src str) (out str) (names (list str)) (edits any) (n i64)) -> i64 (!fs !fs-ro)
+  (if (null names) n
+    (let ((nm (car names)))
+      (if (not (overlay-file-p nm))
+        (write-overlay src out (cdr names) edits n)
+        (let* ((text (read-file (sh/path-join src nm))) (es (map-get-or edits nm nil))
+               (new0 (if (null es) text (apply-edits text es 0 (strbuf-new (len text)))))
+               (new (if (equal nm "alien_ml_rt.c") (cat "#include \"rt_ptxz_pool.h\"\n" new0) new0)))
+          (write-if-changed (sh/path-join out nm) new)
+          (write-overlay src out (cdr names) edits (fx+ n 1)))))))
+
+;; Deletes overlay sources in out that no longer exist in src (the generated pool header is kept).
+(def- prune-overlay ((out str) (names (list str)) (srcs any) (n i64)) -> i64 (!fs-ro !exec)
+  (if (null names) n
+    (let ((nm (car names)))
+      (if (and (overlay-file-p nm) (not (has srcs nm)) (not (equal nm "rt_ptxz_pool.h")))
+        (progn (sh/rm-rf (sh/path-join out nm)) (prune-overlay out (cdr names) srcs (fx+ n 1)))
+        (prune-overlay out (cdr names) srcs n)))))
+
+;; Set (map name -> t) of names.
+(def- name-set ((names (list str)) (acc any)) -> any
+  (if (null names) acc (name-set (cdr names) (put acc (car names) t))))
+
+;; Sum of (len (nth k e)) over entries.
+(def- sum-len ((pk (list any)) (k i64) (acc i64)) -> i64
+  (if (null pk) acc (sum-len (cdr pk) k (fx+ acc (len (nth k (car pk)))))))
+
+;; MANIFEST.txt text: one "name file orig blob crc" line per packed image, then skipped images with reasons.
+(def- manifest ((pk (list any)) (sk (list any))) -> str
+  (cat (string-join (manifest-lines pk nil) "\n") "\n" (string-join (skip-lines sk nil) "\n") "\n"))
+
+;; Manifest lines of packed entries.
+(def- manifest-lines ((pk (list any)) (acc (list str))) -> (list str)
+  (if (null pk) (reverse acc)
+    (let ((p (car pk)))
+      (manifest-lines (cdr pk) (cons (cat "packed " (nth 0 p) " " (nth 1 p) " " (str (len (nth 2 p))) " "
+                                          (str (len (nth 3 p))) " " (str (z/crc32 (nth 2 p)))) acc)))))
+
+;; Manifest lines of skipped entries.
+(def- skip-lines ((sk (list any)) (acc (list str))) -> (list str)
+  (if (null sk) (reverse acc) (skip-lines (cdr sk) (cons (cat "skipped " (nth 0 (car sk)) " " (nth 1 (car sk))) acc))))
+
+;; Writes the round-trip corpus (NAME.ptx, NAME.ptxz, list.txt) into dir.
+(def- write-corpus ((dir str) (pk (list any)) (names (list str))) -> bool (!fs)
+  (if (null pk)
+    (progn (write-file (sh/path-join dir "list.txt") (cat (string-join (reverse names) "\n") "\n")) t)
+    (let ((p (car pk)))
+      (write-file (sh/path-join dir (cat (nth 0 p) ".ptx")) (nth 2 p))
+      (write-file (sh/path-join dir (cat (nth 0 p) ".ptxz")) (nth 3 p))
+      (write-corpus dir (cdr pk) (cons (nth 0 p) names)))))
+
+;; Ratio text a/b with two decimals.
+(def- ratio ((a i64) (b i64)) -> str
+  (if (fx<= b 0) "n/a" (s/fmt-f64-2 (f64/ (f64 a) (f64 b)))))
+
+;; Runs the packer with validated options; returns the exit code.
+(def- run ((m any)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (get m 'src)) (out (get m 'out)) (min (map-get-or m 'min 1024)) (prop (map-get-or m 'prop 22))
+         (scans (scan-pres (get m 'pre) nil))
+         (all (merge-scans scans (map)))
+         (cand (ptx-cands all (map-keys all) min (map)))
+         (names (s/sort-strings (sys-readdir src)))
+         (bad (scan-all-uses src names cand (map)))
+         (pl (plan src cand (s/sort-strings (map-keys cand)) bad prop (map) nil nil))
+         (pk (nth 0 pl)) (sk (nth 1 pl)) (offs (offsets pk 0 nil)))
+    (sh/mkdir-p out)
+    (prune-overlay out (sys-readdir out) (name-set names (map)) 0)
+    (write-if-changed (sh/path-join out "rt_ptxz_pool.h") (pool-header pk offs))
+    (write-overlay src out names (edits-by-file pk offs (map)) 0)
+    (write-if-changed (sh/path-join out "MANIFEST.txt") (manifest pk sk))
+    (if (has m 'corpus) (progn (sh/mkdir-p (get m 'corpus)) (write-corpus (get m 'corpus) pk nil)) nil)
+    (let ((orig (sum-len pk 2 0)) (comp (sum-len pk 3 0)))
+      (print (cat "PACK_PTX packed=" (str (length pk)) " skipped=" (str (length sk)) " ptx_bytes=" (str orig)
+                  " packed_bytes=" (str comp) " ratio=" (ratio orig comp)))
+      (if (has m 'quiet) nil (print-skips sk))
+      0)))
+
+;; Scans every preprocessed file.
+(def- scan-pres ((ps (list str)) (acc (list any))) -> (list any) (!fs !fs-ro)
+  (if (null ps) (reverse acc) (scan-pres (cdr ps) (cons (scan-pre (car ps)) acc))))
+
+;; Prints one line per skipped image.
+(def- print-skips ((sk (list any))) -> bool !io
+  (if (null sk) t (progn (print (cat "  skipped " (nth 0 (car sk)) ": " (nth 1 (car sk)))) (print-skips (cdr sk)))))
+
+;; Entry point: validates arguments and runs the packer (exit 1 on any error).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((pr (parse-args (cdr (sys-argv)) (map))))
+    (cond
+      ((eq (car pr) 'err) (progn (print-err (cat "pack-ptx: " (cdr pr) "\n" (usage))) 1))
+      ((or (not (has (cdr pr) 'src)) (not (has (cdr pr) 'out)) (null (map-get-or (cdr pr) 'pre nil)))
+       (progn (print-err (cat "pack-ptx: --src, --out and at least one --pre are required\n" (usage))) 1))
+      ((or (fx< (map-get-or (cdr pr) 'min 1024) 0) (fx< (map-get-or (cdr pr) 'prop 22) 0) (fx> (map-get-or (cdr pr) 'prop 22) 26))
+       (progn (print-err "pack-ptx: --min-bytes must be >= 0 and --dict-prop in [0, 26]\n") 1))
+      (t (let ((r (xa-try (lambda () (run (cdr pr))))))
+           (if (eq (at r 0) 'ok) (at r 1)
+             (progn (print-err (cat "pack-ptx: " (str (at r 1)))) 1)))))))
