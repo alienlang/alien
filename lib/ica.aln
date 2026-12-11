@@ -189,59 +189,66 @@
                     (math/cos (f64/ (f64* 3.141592653589793 (f64* (f64 j) (f64+ 0.5 (f64 k)))) nf))))))
         (initial c (fx+ i 1) (f64-vec-set out i v)))))
 
-  ;; Computes one short, contiguous dot product with a fixed arithmetic order.
-  (def- dot-range ((a f64-vec) (b f64-vec) (i i64) (j i64) (count i64) (s f64)) -> f64
+  ;; Computes one short, contiguous dot product with a fixed arithmetic order, borrowing b.
+  (def- dot-range ((a f64-vec) (b &f64-vec) (i i64) (j i64) (count i64) (s f64)) -> f64
     (if (fx= count 0) s
       (dot-range a b (fx+ i 1) (fx+ j 1) (fx- count 1) (f64+ s (f64* (f64-vec-ref a i) (f64-vec-ref b j))))))
 
-  ;; Copies a contiguous row or column out of a packed matrix.
-  (def- row-copy ((x f64-vec) (off i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  ;; Copies a contiguous row or column out of a packed matrix into a reusable !f64-vec.
+  (def- row-copy! ((x f64-vec) (off i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
     (if (fx= i n) out
-      (row-copy x off (fx+ i 1) n (f64-vec-set out i (f64-vec-ref x (fx+ off i))))))
+      (row-copy! x off (fx+ i 1) n (f64-vec-set out i (f64-vec-ref x (fx+ off i))))))
+
+  ;; Copies a contiguous row or column into a fresh f64-vec.
+  (def- row-copy ((x f64-vec) (off i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (row-copy! x off i n out))
 
   ;; Extracts contiguous observation columns once for native vector dot products in all iterations.
   (def- feature-cols ((z f64-vec) (n i64) (c i64) (j i64) (out (!vec f64-vec))) -> (vec f64-vec)
     (if (fx= j c) out
       (feature-cols z n c (fx+ j 1) (put out j (row-copy z (fx* n j) 0 n (f64-vec-make n 0.0))))))
 
-  ;; Computes g(u) and g'(u) with one nonlinear evaluation per observation.
-  (defmacro contrast-pair (kind u body)
-    `(case ,kind
-       (logcosh (let* ((g (math/tanh ,u)) (d (f64- 1.0 (f64* g g)))) ,body))
-       (exp (let* ((sq# (f64* ,u ,u)) (ex# (math/exp (f64* -0.5 sq#)))
-                    (g (f64* ,u ex#)) (d (f64* (f64- 1.0 sq#) ex#))) ,body))
-       (t (let* ((sq# (f64* ,u ,u)) (g (f64* ,u sq#)) (d (f64* 3.0 sq#))) ,body))))
+  ;; Packs loop-invariant symmetric-row context so inner contrast loops stay within native register budgets.
+  (struct SymCtx (cfg Config) (old f64-vec) (row i64) (off i64) (step i64))
 
-  ;; Projects a whole component and accumulates its mean contrast derivative.
-  (def- activate ((cfg Config) (w f64-vec) (i i64) (s f64) (out !f64-vec)) -> (pair f64-vec f64)
-    (if (fx= i (config-n cfg)) (cons out (f64/ s (f64 i)))
-      (let* ((c (config-c cfg)) (u (dot-range (config-z cfg) w (fx* i c) 0 c 0.0)))
-        (contrast-pair (config-contrast cfg) u
-          (activate cfg w (fx+ i 1) (f64+ s d) (f64-vec-set out i g))))))
-
-  ;; Evaluates E[z*g(w*z)] - E[g'(w*z)]*w for the current component.
-  (def- fixed-lanes ((cfg Config) (w f64-vec) (g f64-vec) (deriv f64) (j i64) (out !f64-vec)) -> f64-vec
-    (if (fx= j (config-c cfg)) out
-      (let* ((s (f64/ (f64-vec-dot (at (config-cols cfg) j) g) (f64 (config-n cfg))))
+  ;; Evaluates E[z*g(w*z)] - E[g'(w*z)]*w directly into out[off..off+c) using AVX2 f64-vec-dot (zero row copy).
+  (def- fixed-lanes-at! ((cols (vec f64-vec)) (n i64) (c i64) (w &f64-vec) (g &f64-vec) (deriv f64)
+                         (off i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j c) out
+      (let* ((s (f64/ (f64-vec-dot (at cols j) g) (f64 n)))
              (v (f64- s (f64* deriv (f64-vec-ref w j)))))
-        (fixed-lanes cfg w g deriv (fx+ j 1) (f64-vec-set out j v)))))
+        (fixed-lanes-at! cols n c w g deriv off (fx+ j 1) (f64-vec-set out (fx+ off j) v)))))
 
-  ;; Forms one raw fixed-point update before removing other source directions.
-  (def- fixed-row ((cfg Config) (w f64-vec)) -> f64-vec
-    (let ((a (activate cfg w 0 0.0 (f64-vec-make (config-n cfg) 0.0))))
-      (fixed-lanes cfg w (car a) (cdr a) 0 (f64-vec-make (config-c cfg) 0.0))))
+  ;; Projects observations through logcosh contrast g(u)=tanh(u), g'(u)=1-g^2 into gbuf[0..n) in 10 register params.
+  (def- sym-logcosh! ((ctx SymCtx) (z f64-vec) (wbuf !f64-vec) (n i64) (c i64)
+                      (i i64) (zi i64) (s f64) (gbuf !f64-vec) (out !f64-vec)) -> (r/Result FitState str)
+    (if (fx>= i n)
+      (let* ((cfg (symctx-cfg ctx))
+             ((o1 !f64-vec) (fixed-lanes-at! (config-cols cfg) n c wbuf gbuf (f64/ s (f64 n)) (symctx-off ctx) 0 out)))
+        (fixed-all-reuse cfg (symctx-old ctx) (fx+ (symctx-row ctx) 1) wbuf gbuf o1 (symctx-step ctx)))
+      (let* ((u (dot-range z wbuf zi 0 c 0.0)) (g (math/tanh u)) (d (f64- 1.0 (f64* g g))))
+        (sym-logcosh! ctx z wbuf n c (fx+ i 1) (fx+ zi c) (f64+ s d) (f64-vec-set gbuf i g) out))))
 
-  ;; Writes a row to a packed workspace without exposing mutable aliases.
-  (def- insert-row ((v f64-vec) (off i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i n) out
-      (insert-row v off (fx+ i 1) n (f64-vec-set out (fx+ off i) (f64-vec-ref v i)))))
+  ;; Projects observations through exp contrast g(u)=u*exp(-u^2/2) into gbuf[0..n) in 10 register params.
+  (def- sym-exp! ((ctx SymCtx) (z f64-vec) (wbuf !f64-vec) (n i64) (c i64)
+                  (i i64) (zi i64) (s f64) (gbuf !f64-vec) (out !f64-vec)) -> (r/Result FitState str)
+    (if (fx>= i n)
+      (let* ((cfg (symctx-cfg ctx))
+             ((o1 !f64-vec) (fixed-lanes-at! (config-cols cfg) n c wbuf gbuf (f64/ s (f64 n)) (symctx-off ctx) 0 out)))
+        (fixed-all-reuse cfg (symctx-old ctx) (fx+ (symctx-row ctx) 1) wbuf gbuf o1 (symctx-step ctx)))
+      (let* ((u (dot-range z wbuf zi 0 c 0.0)) (sq (f64* u u)) (ex (math/exp (f64* -0.5 sq)))
+             (g (f64* u ex)) (d (f64* (f64- 1.0 sq) ex)))
+        (sym-exp! ctx z wbuf n c (fx+ i 1) (fx+ zi c) (f64+ s d) (f64-vec-set gbuf i g) out))))
 
-  ;; All symmetric rows are updated from the same previous rotation.
-  (def- fixed-all ((cfg Config) (old f64-vec) (row i64) (out !f64-vec)) -> f64-vec
-    (let ((c (config-c cfg)))
-      (if (fx= row c) out
-        (let* ((off (fx* row c)) (w (row-copy old off 0 c (f64-vec-make c 0.0))) (u (fixed-row cfg w)))
-          (fixed-all cfg old (fx+ row 1) (insert-row u off 0 c out))))))
+  ;; Projects observations through cube contrast g(u)=u^3, g'(u)=3*u^2 into gbuf[0..n) in 10 register params.
+  (def- sym-cube! ((ctx SymCtx) (z f64-vec) (wbuf !f64-vec) (n i64) (c i64)
+                   (i i64) (zi i64) (s f64) (gbuf !f64-vec) (out !f64-vec)) -> (r/Result FitState str)
+    (if (fx>= i n)
+      (let* ((cfg (symctx-cfg ctx))
+             ((o1 !f64-vec) (fixed-lanes-at! (config-cols cfg) n c wbuf gbuf (f64/ s (f64 n)) (symctx-off ctx) 0 out)))
+        (fixed-all-reuse cfg (symctx-old ctx) (fx+ (symctx-row ctx) 1) wbuf gbuf o1 (symctx-step ctx)))
+      (let* ((u (dot-range z wbuf zi 0 c 0.0)) (sq (f64* u u)) (g (f64* u sq)) (d (f64* 3.0 sq)))
+        (sym-cube! ctx z wbuf n c (fx+ i 1) (fx+ zi c) (f64+ s d) (f64-vec-set gbuf i g) out))))
 
   ;; The thin SVD polar factor UVt equals (WWt)^(-1/2)W without explicitly forming the Gram matrix.
   (def- polar ((w f64-vec) (c i64)) -> (r/Result f64-vec str)
@@ -259,15 +266,76 @@
       (let* ((off (fx* j c)) (q (num/abs (dot-range a b off off c 0.0))))
         (rotation-change a b c (fx+ j 1) (num/max-f worst (num/abs (f64- 1.0 q)))))))
 
-  ;; Symmetric FastICA alternates fixed-point steps with a joint polar projection.
+  ;; All symmetric rows updated in place, reusing one gbuf and wbuf across every component and step.
+  (def- fixed-all-reuse ((cfg Config) (old f64-vec) (row i64) (wbuf !f64-vec) (gbuf !f64-vec)
+                          (out !f64-vec) (step i64)) -> (r/Result FitState str)
+    (let ((c (config-c cfg)) (n (config-n cfg)) (z (config-z cfg)))
+      (if (fx= row c)
+        (match (polar out c)
+          ((r/Err e) (r/Err e))
+          ((r/Ok u)
+           (let ((done (and (f64> (config-tol cfg) 0.0) (le-f (rotation-change old u c 0 0.0) (config-tol cfg)))))
+             (if (or done (fx= step (config-steps cfg))) (r/Ok (make-fitstate u step done))
+               (fixed-all-reuse cfg u 0 wbuf gbuf (f64-vec-make (fx* c c) 0.0) (fx+ step 1))))))
+        (let* ((off (fx* row c))
+               ((w1 !f64-vec) (row-copy! old off 0 c wbuf))
+               (ctx (make-symctx cfg old row off step)))
+          (case (config-contrast cfg)
+            (logcosh (sym-logcosh! ctx z w1 n c 0 0 0.0 gbuf out))
+            (exp (sym-exp! ctx z w1 n c 0 0 0.0 gbuf out))
+            (t (sym-cube! ctx z w1 n c 0 0 0.0 gbuf out)))))))
+
+  ;; Symmetric FastICA alternates fixed-point steps with a joint polar projection, reusing scratch across all iterations.
   (def- symmetric-fit ((cfg Config) (w f64-vec) (step i64)) -> (r/Result FitState str)
-    (let ((c (config-c cfg)))
-      (match (polar (fixed-all cfg w 0 (f64-vec-make (fx* c c) 0.0)) c)
-        ((r/Err e) (r/Err e))
-        ((r/Ok u)
-         (let ((done (and (f64> (config-tol cfg) 0.0) (le-f (rotation-change w u c 0 0.0) (config-tol cfg)))))
-           (if (or done (fx= step (config-steps cfg))) (r/Ok (make-fitstate u step done))
-             (symmetric-fit cfg u (fx+ step 1))))))))
+    (let ((c (config-c cfg)) (n (config-n cfg)))
+      (fixed-all-reuse cfg w 0 (f64-vec-make c 0.0) (f64-vec-make n 0.0) (f64-vec-make (fx* c c) 0.0) step)))
+
+  ;; Finishes one deflation step from populated gbuf and mean derivative, looping until convergence.
+  (def- defl-finish! ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64) (deriv f64) (gbuf !f64-vec))
+      -> (r/Result FitState str)
+    (let* ((c (config-c cfg))
+           (raw (fixed-lanes-at! (config-cols cfg) (config-n cfg) c w gbuf deriv 0 0 (f64-vec-make c 0.0)))
+           (v (project raw base c j)))
+      (if (fx= (f64-vec-len v) 0) (r/Err "ica: vanishing deflation update")
+        (let ((done (and (f64> (config-tol cfg) 0.0)
+                         (le-f (num/abs (f64- 1.0 (num/abs (dot-range w v 0 0 c 0.0)))) (config-tol cfg)))))
+          (if (or done (fx= step (config-steps cfg))) (r/Ok (make-fitstate v step done))
+            (deflation-row-reuse cfg base j v (fx+ step 1) gbuf))))))
+
+  ;; Deflation logcosh contrast loop reusing gbuf[0..n).
+  (def- defl-logcosh! ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64) (z f64-vec) (n i64) (c i64)
+                       (i i64) (zi i64) (s f64) (gbuf !f64-vec)) -> (r/Result FitState str)
+    (if (fx>= i n) (defl-finish! cfg base j w step (f64/ s (f64 n)) gbuf)
+      (let* ((u (dot-range z w zi 0 c 0.0)) (g (math/tanh u)) (d (f64- 1.0 (f64* g g))))
+        (defl-logcosh! cfg base j w step z n c (fx+ i 1) (fx+ zi c) (f64+ s d) (f64-vec-set gbuf i g)))))
+
+  ;; Deflation exp contrast loop reusing gbuf[0..n).
+  (def- defl-exp! ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64) (z f64-vec) (n i64) (c i64)
+                   (i i64) (zi i64) (s f64) (gbuf !f64-vec)) -> (r/Result FitState str)
+    (if (fx>= i n) (defl-finish! cfg base j w step (f64/ s (f64 n)) gbuf)
+      (let* ((u (dot-range z w zi 0 c 0.0)) (sq (f64* u u)) (ex (math/exp (f64* -0.5 sq)))
+             (g (f64* u ex)) (d (f64* (f64- 1.0 sq) ex)))
+        (defl-exp! cfg base j w step z n c (fx+ i 1) (fx+ zi c) (f64+ s d) (f64-vec-set gbuf i g)))))
+
+  ;; Deflation cube contrast loop reusing gbuf[0..n).
+  (def- defl-cube! ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64) (z f64-vec) (n i64) (c i64)
+                    (i i64) (zi i64) (s f64) (gbuf !f64-vec)) -> (r/Result FitState str)
+    (if (fx>= i n) (defl-finish! cfg base j w step (f64/ s (f64 n)) gbuf)
+      (let* ((u (dot-range z w zi 0 c 0.0)) (sq (f64* u u)) (g (f64* u sq)) (d (f64* 3.0 sq)))
+        (defl-cube! cfg base j w step z n c (fx+ i 1) (fx+ zi c) (f64+ s d) (f64-vec-set gbuf i g)))))
+
+  ;; Deflation fixed-point update reusing one gbuf (length n) across every step of component j.
+  (def- deflation-row-reuse ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64) (gbuf !f64-vec))
+      -> (r/Result FitState str)
+    (let ((z (config-z cfg)) (n (config-n cfg)) (c (config-c cfg)))
+      (case (config-contrast cfg)
+        (logcosh (defl-logcosh! cfg base j w step z n c 0 0 0.0 gbuf))
+        (exp (defl-exp! cfg base j w step z n c 0 0 0.0 gbuf))
+        (t (defl-cube! cfg base j w step z n c 0 0 0.0 gbuf)))))
+
+  ;; Deflation uses projected fixed-point updates and keeps locked rows fixed.
+  (def- deflation-row ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64)) -> (r/Result FitState str)
+    (deflation-row-reuse cfg base j w step (f64-vec-make (config-n cfg) 0.0)))
 
   ;; Subtracts a single accepted row's contribution during modified Gram-Schmidt.
   (def- row-sub ((w f64-vec) (base f64-vec) (off i64) (d f64) (i i64) (c i64) (out !f64-vec)) -> f64-vec
@@ -285,15 +353,6 @@
   (def- project ((w f64-vec) (base f64-vec) (c i64) (j i64)) -> f64-vec
     (let* ((v (orthogonal (orthogonal w base c 0 j) base c 0 j)) (s (f64sqrt (dot-range v v 0 0 c 0.0))))
       (if (and (num/finite? s) (f64> s 1e-100)) (f64-vec-scale v (f64/ 1.0 s)) (f64-vec-make 0 0.0))))
-
-  ;; Deflation uses projected fixed-point updates and keeps locked rows fixed.
-  (def- deflation-row ((cfg Config) (base f64-vec) (j i64) (w f64-vec) (step i64)) -> (r/Result FitState str)
-    (let* ((c (config-c cfg)) (v (project (fixed-row cfg w) base c j)))
-      (if (fx= (f64-vec-len v) 0) (r/Err "ica: vanishing deflation update")
-        (let ((done (and (f64> (config-tol cfg) 0.0)
-                         (le-f (num/abs (f64- 1.0 (num/abs (dot-range w v 0 0 c 0.0)))) (config-tol cfg)))))
-          (if (or done (fx= step (config-steps cfg))) (r/Ok (make-fitstate v step done))
-            (deflation-row cfg base j v (fx+ step 1)))))))
 
   ;; Tries other deterministic orthogonal starts if earlier deflation rows span the preferred seed.
   (def- deflation-seed ((old f64-vec) (base f64-vec) (c i64) (j i64) (try i64)) -> f64-vec

@@ -4,47 +4,76 @@
   (import result :as res)
   (import gf256 :as g)
 
-  ;; Stores the generator tail so callers can share it across equal-parity blocks.
-  (struct RsCodec (field g/GfField) (fcr i64) (generator str))
+  ;; Stores the generator tail plus branchless GF(2^8) log/exp tables (lg[0]=510, ex[510..1023]=0) for zero-branch products.
+  (struct RsCodec (field g/GfField) (fcr i64) (generator str) (ex u8-vec) (lg i32-vec) (gen-lg i32-vec))
 
-  ;; Multiplies an ascending monic polynomial by (1*x + root).
-  (def- factor ((f g/GfField) (p str) (c i64) (j i64) (prev i64) (out !u8-vec)) -> str
+  ;; Normalizes a signed exponent into [0, 254] for multiplicative-group indexing.
+  (def- mod255 ((n i64)) -> i64
+    (let ((m (fxmod n 255))) (if (fx< m 0) (fx+ m 255) m)))
+
+  ;; Populates doubled exp table (1024 B, zero past 509) and log table (256 entries, lg[0]=510) from the field.
+  (def- fill-tables ((f g/GfField) (i i64) (ex !u8-vec) (lg !i32-vec)) -> (values u8-vec i32-vec)
+    (if (fx>= i 255) (values ex lg)
+      (let* ((v (g/gf-alpha f i))
+             ((ex1 !u8-vec) (u8-vec-set (u8-vec-set ex i v) (fx+ i 255) v)))
+        (fill-tables f (fx+ i 1) ex1 (i32-vec-set lg v i)))))
+
+  ;; Stores generator logs in descending wire order so encode-row scans forward with single-IV BCE.
+  (def- fill-gen-lg ((p str) (lg i32-vec) (m i64) (s i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= m s) out
+      (fill-gen-lg p lg (fx+ m 1) s (i32-vec-set out m (i32-vec-ref lg (byte p (fx- (fx- s 1) m)))))))
+
+  ;; Branchless GF(2^8) product a * b using ex[lg[a] + lg[b]] (zero inputs map to >= 510 -> ex[...] = 0).
+  (defmacro gf-mul-b (ex lg a b)
+    `(u8-vec-ref ,ex (fx+ (i32-vec-ref ,lg ,a) (i32-vec-ref ,lg ,b))))
+
+  ;; Branchless GF(2^8) division a / b for validated nonzero b in 1..255.
+  (def- gf-div-b ((ex u8-vec) (lg i32-vec) (a i64) (b i64)) -> i64
+    (if (fx= a 0) 0 (u8-vec-ref ex (fx+ 255 (fx- (i32-vec-ref lg a) (i32-vec-ref lg b))))))
+
+  ;; Multiplies an ascending monic polynomial by (1*x + alpha^lc).
+  (def- factor ((ex u8-vec) (lg i32-vec) (p str) (lc i64) (j i64) (prev i64) (out !u8-vec)) -> str
     (if (fx= j (len p)) (bytes-from-tvec (u8-vec-set out j prev) 0 (fx+ j 1))
       (let ((b (byte p j)))
-        (factor f p c (fx+ j 1) b (u8-vec-set out j (fxxor prev (g/gf-mul f c b)))))))
+        (factor ex lg p lc (fx+ j 1) b (u8-vec-set out j (fxxor prev (u8-vec-ref ex (fx+ lc (i32-vec-ref lg b)))))))))
 
   ;; Forms the monic product over the consecutive roots, discarding the implicit leading one.
-  (def- generator ((f g/GfField) (fcr i64) (i i64) (n i64) (p str)) -> str
+  (def- generator ((ex u8-vec) (lg i32-vec) (fcr i64) (i i64) (n i64) (p str)) -> str
     (if (fx= i n) (sub p 0 n)
-      (generator f fcr (fx+ i 1) n (factor f p (g/gf-alpha f (fx+ fcr i)) 0 0 (u8-vec-make (fx+ i 2) 0)))))
+      (generator ex lg fcr (fx+ i 1) n (factor ex lg p (mod255 (fx+ fcr i)) 0 0 (u8-vec-make (fx+ i 2) 0)))))
 
   ;; Prepares a reusable codec for a validated field and first root in 0..254.
   (def rs-codec ((f g/GfField) (nsym int) (fcr int)) -> (res/Result RsCodec str)
     (if (and (fixnump nsym) (fx>= nsym 1) (fx<= nsym 254) (fixnump fcr) (fx>= fcr 0) (fx<= fcr 254))
-      (res/Ok (make-rscodec f fcr (generator f fcr 0 nsym (bytes-byte 1))))
+      (bind ((ex u8-vec) (lg i32-vec)) (fill-tables f 0 (u8-vec-make 1024 0) (i32-vec-make 256 510))
+        (let* ((gen (generator ex lg fcr 0 nsym (bytes-byte 1)))
+               (glg (fill-gen-lg gen lg 0 nsym (i32-vec-make nsym 510))))
+          (res/Ok (make-rscodec f fcr gen ex lg glg))))
       (res/Err "reed-solomon: expected 1..254 parity symbols and first root in 0..254")))
 
   ;; Builds the IEEE/QR polynomial-basis codec with first root alpha^0.
   (def rs-default-codec ((nsym int)) -> (res/Result RsCodec str)
     (rs-codec (g/gf-default) nsym 0))
 
-  ;; Adds one scaled generator tail during high-to-low synthetic division.
-  (def- encode-row ((f g/GfField) (p str) (x i64) (j i64) (k i64) (out !u8-vec)) -> !u8-vec
-    (if (fx< j 0) out
-      (let ((v (fxxor (u8-vec-ref out k) (g/gf-mul f x (byte p j)))))
-        (encode-row f p x (fx- j 1) (fx+ k 1) (u8-vec-set out k v)))))
+  ;; Adds one scaled generator tail during high-to-low synthetic division (single-IV BCE, branchless log/exp).
+  (def- encode-row ((ex u8-vec) (glg i32-vec) (lx i64) (m i64) (s i64) (k i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= m s) out
+      (let* ((km (fx+ k m))
+             (v (fxxor (u8-vec-ref out km) (u8-vec-ref ex (fx+ lx (i32-vec-ref glg m))))))
+        (encode-row ex glg lx (fx+ m 1) s k (u8-vec-set out km v)))))
 
   ;; Divides message times x^nsym without modifying the original systematic bytes.
-  (def- encode-rows ((f g/GfField) (p str) (i i64) (n i64) (out !u8-vec)) -> u8-vec
-    (if (fx= i n) out
+  (def- encode-rows ((ex u8-vec) (lg i32-vec) (glg i32-vec) (s i64) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out
       (let ((x (u8-vec-ref out i)) (k (fx+ i 1)))
-        (encode-rows f p k n (if (fx= x 0) out (encode-row f p x (fx- (len p) 1) k out))))))
+        (encode-rows ex lg glg s k n (if (fx= x 0) out (encode-row ex glg (i32-vec-ref lg x) 0 s k out))))))
 
   ;; Appends parity to a nonempty message; the resulting shortened word may have at most 255 bytes.
   (def rs-encode-with ((c RsCodec) (msg str)) -> (res/Result str str)
-    (let* ((p (rscodec-generator c)) (s (len p)) (n (len msg)))
+    (let* ((glg (rscodec-gen-lg c)) (s (i32-vec-len glg)) (n (len msg)))
       (if (or (fx= n 0) (fx> n (fx- 255 s))) (res/Err "reed-solomon: invalid message length")
-        (let ((r (encode-rows (rscodec-field c) p 0 n (u8-vec-copy-str (u8-vec-make (fx+ n s) 0) 0 msg))))
+        (let ((r (encode-rows (rscodec-ex c) (rscodec-lg c) glg s 0 n
+                              (u8-vec-copy-str (u8-vec-make (fx+ n s) 0) 0 msg))))
           (res/Ok (cat msg (bytes-from-tvec r n s)))))))
 
   ;; Encodes one systematic word with the default polynomial and first root.
@@ -53,19 +82,45 @@
       ((res/Ok c) (rs-encode-with c msg))
       ((res/Err e) (res/Err e))))
 
-  ;; Evaluates a received word using its descending wire coefficient order.
-  (def- word-at ((f g/GfField) (s str) (x i64) (i i64) (a i64)) -> i64
-    (if (fx= i (len s)) a (word-at f s x (fx+ i 1) (fxxor (g/gf-mul f x a) (byte s i)))))
+  ;; Evaluates a received word at alpha^lx using descending wire order (branchless single-IV BCE).
+  (def- word-at ((ex u8-vec) (lg i32-vec) (s str) (n i64) (lx i64) (i i64) (a i64)) -> i64
+    (if (fx>= i n) a
+      (word-at ex lg s n lx (fx+ i 1) (fxxor (u8-vec-ref ex (fx+ (i32-vec-ref lg a) lx)) (byte s i)))))
 
-  ;; Collects S_j = R(alpha^(fcr+j)) for all consecutive roots.
-  (def- syndromes ((f g/GfField) (s str) (fcr i64) (j i64) (out !u8-vec)) -> str
-    (if (fx= j (len out)) (bytes-from-tvec out 0 j)
-      (syndromes f s fcr (fx+ j 1) (u8-vec-set out j (word-at f s (g/gf-alpha f (fx+ fcr j)) 0 0)))))
+  ;; Evaluates a received word at four roots alpha^l0..alpha^l3 in one pass over the bytes (4x fewer byte loads).
+  (def- word-at-4 ((ex u8-vec) (lg i32-vec) (s str) (n i64) (l0 i64) (l1 i64) (l2 i64) (l3 i64)
+                   (i i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64)) -> (values i64 i64 i64 i64)
+    (if (fx>= i n) (values a0 a1 a2 a3)
+      (let ((b (byte s i)))
+        (word-at-4 ex lg s n l0 l1 l2 l3 (fx+ i 1)
+          (fxxor (u8-vec-ref ex (fx+ (i32-vec-ref lg a0) l0)) b)
+          (fxxor (u8-vec-ref ex (fx+ (i32-vec-ref lg a1) l1)) b)
+          (fxxor (u8-vec-ref ex (fx+ (i32-vec-ref lg a2) l2)) b)
+          (fxxor (u8-vec-ref ex (fx+ (i32-vec-ref lg a3) l3)) b)))))
 
-  ;; Verifies every syndrome before accepting a corrected candidate.
-  (def- clean? ((f g/GfField) (s str) (root i64) (left i64)) -> bool
-    (or (fx= left 0)
-        (and (fx= (word-at f s (g/gf-alpha f root) 0 0) 0) (clean? f s (fx+ root 1) (fx- left 1)))))
+  ;; Collects S_j = R(alpha^(fcr+j)) for all consecutive roots using 4-way simultaneous Horner passes.
+  (def- syndromes ((ex u8-vec) (lg i32-vec) (s str) (n i64) (fcr i64) (j i64) (nsym i64) (out !u8-vec)) -> str
+    (cond
+      ((fx<= (fx+ j 4) nsym)
+       (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64))
+         (word-at-4 ex lg s n (mod255 (fx+ fcr j)) (mod255 (fx+ fcr (fx+ j 1)))
+                    (mod255 (fx+ fcr (fx+ j 2))) (mod255 (fx+ fcr (fx+ j 3))) 0 0 0 0 0)
+         (let (((o1 !u8-vec) (u8-vec-set (u8-vec-set out j a0) (fx+ j 1) a1)))
+           (syndromes ex lg s n fcr (fx+ j 4) nsym (u8-vec-set (u8-vec-set o1 (fx+ j 2) a2) (fx+ j 3) a3)))))
+      ((fx< j nsym)
+       (syndromes ex lg s n fcr (fx+ j 1) nsym (u8-vec-set out j (word-at ex lg s n (mod255 (fx+ fcr j)) 0 0))))
+      (t (bytes-from-tvec out 0 nsym))))
+
+  ;; Verifies every syndrome before accepting a corrected candidate (4-way simultaneous check).
+  (def- clean? ((ex u8-vec) (lg i32-vec) (s str) (n i64) (root i64) (left i64)) -> bool
+    (cond
+      ((fx<= left 0) t)
+      ((fx>= left 4)
+       (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64))
+         (word-at-4 ex lg s n (mod255 root) (mod255 (fx+ root 1))
+                    (mod255 (fx+ root 2)) (mod255 (fx+ root 3)) 0 0 0 0 0)
+         (and (fx= (fxor (fxor a0 a1) (fxor a2 a3)) 0) (clean? ex lg s n (fx+ root 4) (fx- left 4)))))
+      (t (and (fx= (word-at ex lg s n (mod255 root) 0 0) 0) (clean? ex lg s n (fx+ root 1) (fx- left 1))))))
 
   ;; Checks computed syndromes for the error-free fast path.
   (def- zero? ((s str) (j i64)) -> bool
@@ -79,97 +134,105 @@
           (if (or (fx< p 0) (fx>= p n) (not (fx= (u8-vec-ref flags p) 0))) ""
             (erasure-flags es (fx+ j 1) (u8-vec-set flags p 1)))))))
 
-  ;; Applies (shift + X) to the syndrome sequence, eliminating a known erasure exponential.
-  (def- forney-row ((f g/GfField) (s str) (x i64) (i i64) (out !u8-vec)) -> str
+  ;; Applies (shift + alpha^lx) to the syndrome sequence, eliminating a known erasure exponential.
+  (def- forney-row ((ex u8-vec) (lg i32-vec) (s str) (lx i64) (i i64) (out !u8-vec)) -> str
     (if (fx= i (len out)) (bytes-from-tvec out 0 i)
-      (let* ((k (fx+ i 1)) (v (fxxor (byte s k) (g/gf-mul f x (byte s i)))))
-        (forney-row f s x k (u8-vec-set out i v)))))
+      (let* ((k (fx+ i 1)) (v (fxxor (byte s k) (u8-vec-ref ex (fx+ lx (i32-vec-ref lg (byte s i)))))))
+        (forney-row ex lg s lx k (u8-vec-set out i v)))))
 
   ;; Removes the known erasure contributions before finding the unknown-error locator.
-  (def- forney-syndromes ((f g/GfField) (s str) (n i64) (es i64-vec) (i i64)) -> str
+  (def- forney-syndromes ((ex u8-vec) (lg i32-vec) (s str) (n i64) (es i64-vec) (i i64)) -> str
     (if (fx= i (len es)) s
-      (let ((x (g/gf-alpha f (fx- (fx- n 1) (i64-vec-ref es i)))))
-        (forney-syndromes f (forney-row f s x 0 (u8-vec-make (fx- (len s) 1) 0)) n es (fx+ i 1)))))
+      (let ((lx (mod255 (fx- (fx- n 1) (i64-vec-ref es i)))))
+        (forney-syndromes ex lg (forney-row ex lg s lx 0 (u8-vec-make (fx- (len s) 1) 0)) n es (fx+ i 1)))))
 
   ;; Computes the discrepancy between the next syndrome and the current recurrence.
-  (def- discrepancy ((f g/GfField) (s str) (p str) (n i64) (j i64) (d i64)) -> i64
-    (if (fx= j (len p)) d
-      (discrepancy f s p n (fx+ j 1) (fxxor d (g/gf-mul f (byte p j) (byte s (fx- n j)))))))
+  (def- discrepancy ((ex u8-vec) (lg i32-vec) (s str) (p str) (n i64) (j i64) (np i64) (d i64)) -> i64
+    (if (fx>= j np) d
+      (discrepancy ex lg s p n (fx+ j 1) np (fxxor d (gf-mul-b ex lg (byte p j) (byte s (fx- n j)))))))
 
-  ;; Adds scale*z^shift times the previous recurrence to cancel the discrepancy.
-  (def- bm-update ((f g/GfField) (b str) (scale i64) (shift i64) (j i64) (out !u8-vec)) -> str
-    (if (fx= j (len b))      (let ((n (len out))) (bytes-from-tvec out 0 n))
-      (let* ((k (fx+ shift j)) (v (fxxor (u8-vec-ref out k) (g/gf-mul f scale (byte b j)))))
-        (bm-update f b scale shift (fx+ j 1) (u8-vec-set out k v)))))
+  ;; Adds alpha^ls * z^shift times the previous recurrence to cancel the discrepancy.
+  (def- bm-update ((ex u8-vec) (lg i32-vec) (b str) (ls i64) (shift i64) (j i64) (nb i64) (out !u8-vec)) -> str
+    (if (fx>= j nb) (let ((n (len out))) (bytes-from-tvec out 0 n))
+      (let* ((k (fx+ shift j)) (v (fxxor (u8-vec-ref out k) (u8-vec-ref ex (fx+ ls (i32-vec-ref lg (byte b j)))))))
+        (bm-update ex lg b ls shift (fx+ j 1) nb (u8-vec-set out k v)))))
 
   ;; Berlekamp-Massey tracks a normalized recurrence and the last degree-increasing discrepancy.
-  (def- bm ((f g/GfField) (s str) (n i64) (c str) (b str) (shift i64) (prev i64)) -> str
+  (def- bm ((ex u8-vec) (lg i32-vec) (s str) (n i64) (c str) (b str) (shift i64) (prev i64)) -> str
     (if (fx= n (len s)) c
-      (let* ((l (fx- (len c) 1)) (d (discrepancy f s c n 1 (byte s n))) (k (fx+ n 1)))
-        (if (fx= d 0) (bm f s k c b (fx+ shift 1) prev)
+      (let* ((l (fx- (len c) 1)) (d (discrepancy ex lg s c n 1 (len c) (byte s n))) (k (fx+ n 1)))
+        (if (fx= d 0) (bm ex lg s k c b (fx+ shift 1) prev)
           (let* ((grow (fx<= (fx* 2 l) n)) (cap (if grow (fx+ (fx- k l) 1) (len c)))
-                 (next (bm-update f b (g/gf-div f d prev) shift 0 (u8-vec-copy-str (u8-vec-make cap 0) 0 c))))
-            (if grow (bm f s k next c 1 d) (bm f s k next b (fx+ shift 1) prev)))))))
+                 (sc (gf-div-b ex lg d prev))
+                 (next (bm-update ex lg b (i32-vec-ref lg sc) shift 0 (len b)
+                                  (u8-vec-copy-str (u8-vec-make cap 0) 0 c))))
+            (if grow (bm ex lg s k next c 1 d) (bm ex lg s k next b (fx+ shift 1) prev)))))))
 
   ;; Builds the product of (1 + X*z) for the known erasure positions.
-  (def- erasure-locator ((f g/GfField) (es i64-vec) (n i64) (i i64) (p str)) -> str
+  (def- erasure-locator ((ex u8-vec) (lg i32-vec) (es i64-vec) (n i64) (i i64) (p str)) -> str
     (if (fx= i (len es)) p
-      (let* ((x (g/gf-alpha f (fx- (fx- n 1) (i64-vec-ref es i))))
-             (q (bm-update f p x 1 0 (u8-vec-copy-str (u8-vec-make (fx+ (len p) 1) 0) 0 p))))
-        (erasure-locator f es n (fx+ i 1) q))))
+      (let* ((lx (mod255 (fx- (fx- n 1) (i64-vec-ref es i))))
+             (q (bm-update ex lg p lx 1 0 (len p) (u8-vec-copy-str (u8-vec-make (fx+ (len p) 1) 0) 0 p))))
+        (erasure-locator ex lg es n (fx+ i 1) q))))
+
+  ;; Evaluates an ascending polynomial at alpha^lx (branchless Horner).
+  (def- poly-eval-log ((ex u8-vec) (lg i32-vec) (p str) (lx i64) (j i64) (v i64)) -> i64
+    (if (fx< j 0) v
+      (poly-eval-log ex lg p lx (fx- j 1) (fxxor (u8-vec-ref ex (fx+ (i32-vec-ref lg v) lx)) (byte p j)))))
 
   ;; Chien search tests reciprocal locations present in the shortened codeword, not the missing prefix.
-  (def- find-roots ((f g/GfField) (p str) (n i64) (i i64) (out (list i64))) -> (list i64)
-    (if (fx= i n) out
-      (find-roots f p n (fx+ i 1)
-        (if (fx= (g/gf-poly-eval f p (g/gf-alpha f (fx- i (fx- n 1)))) 0) (cons i out) out))))
+  (def- find-roots ((ex u8-vec) (lg i32-vec) (p str) (top i64) (n i64) (i i64) (out (list i64))) -> (list i64)
+    (if (fx>= i n) out
+      (find-roots ex lg p top n (fx+ i 1)
+        (if (fx= (poly-eval-log ex lg p (mod255 (fx- i (fx- n 1))) top 0) 0) (cons i out) out))))
 
-  ;; Evaluates the formal derivative; even-degree coefficients disappear in characteristic two.
-  (def- deriv-at ((f g/GfField) (p str) (x2 i64) (j i64) (v i64)) -> i64
+  ;; Evaluates the formal derivative at alpha^lx2; even-degree coefficients disappear in characteristic two.
+  (def- deriv-at ((ex u8-vec) (lg i32-vec) (p str) (lx2 i64) (j i64) (v i64)) -> i64
     (if (fx< j 1) v
-      (deriv-at f p x2 (fx- j 2) (fxxor (g/gf-mul f v x2) (byte p j)))))
+      (deriv-at ex lg p lx2 (fx- j 2) (fxxor (u8-vec-ref ex (fx+ (i32-vec-ref lg v) lx2)) (byte p j)))))
 
   ;; Applies Forney magnitudes using the general first-root factor X^(1-fcr).
-  (def- correct ((f g/GfField) (fcr i64) (p str) (o str) (roots (list i64)) (out !u8-vec)) -> str
+  (def- correct ((ex u8-vec) (lg i32-vec) (fcr i64) (p str) (o str) (roots (list i64)) (out !u8-vec)) -> str
     (if (null roots) (let ((n (len out))) (bytes-from-tvec out 0 n))
-      (let* ((i (car roots)) (e (fx- (fx- (len out) 1) i)) (x (g/gf-alpha f (fx- 0 e)))
-             (d (deriv-at f p (g/gf-mul f x x) (fx- (fxand (len p) -2) 1) 0)))
+      (let* ((i (car roots)) (e (fx- (fx- (len out) 1) i)) (lx (mod255 (fx- 0 e))) (lx2 (mod255 (fxshl lx 1)))
+             (d (deriv-at ex lg p lx2 (fx- (fxand (len p) -2) 1) 0)))
         (if (fx= d 0) ""
-          (let* ((q (g/gf-div f (g/gf-poly-eval f o x) d))
-                 (m (g/gf-mul f q (g/gf-alpha f (fx* e (fx- 1 fcr))))))
-            (correct f fcr p o (cdr roots) (u8-vec-set out i (fxxor (u8-vec-ref out i) m))))))))
+          (let* ((q (gf-div-b ex lg (poly-eval-log ex lg o lx (fx- (len o) 1) 0) d))
+                 (m (u8-vec-ref ex (fx+ (i32-vec-ref lg q) (mod255 (fx* e (fx- 1 fcr)))))))
+            (correct ex lg fcr p o (cdr roots) (u8-vec-set out i (fxxor (u8-vec-ref out i) m))))))))
 
   ;; Rejects split failures, repeated or shortened-away roots, and any non-codeword candidate.
-  (def- repair ((f g/GfField) (fcr i64) (p str) (s str) (word str)) -> (res/Result str str)
-    (let* ((n (len word)) (degree (fx- (len p) 1)) (roots (find-roots f p n 0 nil)))
+  (def- repair ((f g/GfField) (ex u8-vec) (lg i32-vec) (fcr i64) (p str) (s str) (word str)) -> (res/Result str str)
+    (let* ((n (len word)) (degree (fx- (len p) 1)) (roots (find-roots ex lg p degree n 0 nil)))
       (if (or (fx= degree 0) (not (fx= (len roots) degree))) (res/Err "reed-solomon: locator does not split in word")
         (match (g/gf-poly-mul f p s)
           ((res/Err e) (res/Err e))
           ((res/Ok product)
-           (let ((w (correct f fcr p (sub product 0 degree) roots (u8-vec-copy-str (u8-vec-make n 0) 0 word))))
-             (if (and (fx= (len w) n) (clean? f w fcr (len s))) (res/Ok (sub w 0 (fx- n (len s))))
+           (let ((w (correct ex lg fcr p (sub product 0 degree) roots (u8-vec-copy-str (u8-vec-make n 0) 0 word))))
+             (if (and (fx= (len w) n) (clean? ex lg w n fcr (len s))) (res/Ok (sub w 0 (fx- n (len s))))
                (res/Err "reed-solomon: correction failed syndrome check"))))))))
 
   ;; Enforces the mixed error/erasure correction radius before attempting repair.
-  (def- recover ((f g/GfField) (fcr i64) (s str) (word str) (es i64-vec)) -> (res/Result str str)
-    (let* ((n (len word)) (m (len es)) (short (forney-syndromes f s n es 0))
-           (c (bm f short 0 (bytes-byte 1) (bytes-byte 1) 1 1)))
+  (def- recover ((f g/GfField) (ex u8-vec) (lg i32-vec) (fcr i64) (s str) (word str) (es i64-vec)) -> (res/Result str str)
+    (let* ((n (len word)) (m (len es)) (short (forney-syndromes ex lg s n es 0))
+           (c (bm ex lg short 0 (bytes-byte 1) (bytes-byte 1) 1 1)))
       (if (fx> (fx+ (fx* 2 (fx- (len c) 1)) m) (len s)) (res/Err "reed-solomon: correction radius exceeded")
-        (match (g/gf-poly-mul f c (erasure-locator f es n 0 (bytes-byte 1)))
+        (match (g/gf-poly-mul f c (erasure-locator ex lg es n 0 (bytes-byte 1)))
           ((res/Err e) (res/Err e))
-          ((res/Ok p) (repair f fcr p s word))))))
+          ((res/Ok p) (repair f ex lg fcr p s word))))))
 
   ;; Decodes a shortened word with optional zero-based erasure positions and returns payload only.
   ;; Beyond the correction radius another valid codeword can be indistinguishable from the original.
   (def rs-decode-with ((c RsCodec) (word str) (es i64-vec)) -> (res/Result str str)
-    (let* ((s (len (rscodec-generator c))) (n (len word)) (f (rscodec-field c)) (b (rscodec-fcr c)))
+    (let* ((s (len (rscodec-generator c))) (n (len word)) (f (rscodec-field c))
+           (ex (rscodec-ex c)) (lg (rscodec-lg c)) (b (rscodec-fcr c)))
       (cond
         ((or (fx<= n s) (fx> n 255)) (res/Err "reed-solomon: invalid codeword length"))
         ((or (fx> (len es) s)
              (and (fx> (len es) 0) (fx= (len (erasure-flags es 0 (u8-vec-make n 0))) 0)))
          (res/Err "reed-solomon: invalid erasures"))
-        (t (let ((syn (syndromes f word b 0 (u8-vec-make s 0))))
-             (if (zero? syn 0) (res/Ok (sub word 0 (fx- n s))) (recover f b syn word es)))))))
+        (t (let ((syn (syndromes ex lg word n b 0 s (u8-vec-make s 0))))
+             (if (zero? syn 0) (res/Ok (sub word 0 (fx- n s))) (recover f ex lg b syn word es)))))))
 
   ;; Rejects truncation against an out-of-band block length before interpreting a shortened word.
   (def rs-decode-exact-with ((c RsCodec) (word str) (expected int) (es i64-vec)) -> (res/Result str str)
