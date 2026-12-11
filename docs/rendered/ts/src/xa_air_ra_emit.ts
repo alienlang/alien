@@ -1442,11 +1442,7 @@ export function xaAirRaChkPreciseInsts(minsts: unknown, i: unknown, blkStart: un
             : (al_truthy(callP) ? callP : (al_truthy(cspP) ? cspP : al_bool((!((fl & 32n) === 0n)))))
         )
     );
-    const colocP = (
-      al_truthy(spP)
-        ? spP
-        : (al_truthy(callP) ? callP : (al_truthy(cspP) ? cspP : al_bool((!((fl & 32n) === 0n)))))
-    );
+    const colocP = (al_truthy(spP) ? spP : (al_truthy(cspP) ? cspP : al_bool((!((fl & 32n) === 0n)))));
     const errs1a = (
       (!al_truthy(specialP))
         ? errs

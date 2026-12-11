@@ -1526,7 +1526,7 @@
       (xa-air-opt-l-dp-rpo (cdr rpo) cfg (nth 1 tr) (put exit-m b st1) gsubst1 nedits (or cfg-chg fc)))))
 
 ;; AIR-L dominating predicated value propagation, signed/unsigned interval folding, and pure CSE (`-O2`/`no-tc`/`noguard`).
-(def xa-air-opt-l-dom-prop-fn (fn)
+(def xa-air-opt-l-dom-prop-core (fn)
   (let* ((attrs (xa-air-fn-attrs fn)) (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
     (if (or (fx= nb 0) (and (fx= nb 1) (fx< (vec-len (xa-air-blk-insts (vec-ref blocks 0))) 2))
             (not (or (xa-air-v-has-attr-p attrs "loop-opt") (xa-air-v-has-attr-p attrs "no-tc")
@@ -1547,6 +1547,10 @@
           fn
           (let ((nfn (xa-air-opt-rebuild-fn-bi fn (xa-air-opt-h-merge-blks blocks 0 nb edits nil) blkidx)))
             (if (nth 1 res) (xa-air-opt-l-cfg-dce nfn) nfn)))))))
+
+;; (Wrapped entry point: runs normalized-index domination right after `xa-air-opt-l-dom-prop-core`.)
+(def xa-air-opt-l-dom-prop-fn (fn)
+  (xa-air-opt-l-norm-idx-fn (xa-air-opt-l-dom-prop-core fn)))
 
 ;; True when integer operand `y` has proven 3 trailing zero bits (multiple of 8: `l.val.bits` of a proven `(fix)` val,
 ;; `l.shl` by >= 3, or `l.and` with a mask divisible by 8).
@@ -2395,16 +2399,16 @@
        (or (and (not (vec-ref cx 5)) (not (vec-ref cx 10)) (xa-air-opt-licm-fconst-p c))
            (and (xa-air-opt-licm-dconst-p c)
                 (or (and (not (vec-ref cx 5)) (not (vec-ref cx 10)))
-                    (and (not (vec-ref cx 11)) (xa-air-opt-licm-lut-str-p c)))))))
+                    (xa-air-opt-licm-lut-str-p c))))))
 
 ;; Counts non-cold blocks/insts and total blocks against LICM's small-loop pressure-measurement bound.
 (def xa-air-opt-licm-small-hot-p (bids bm blocks (nb i64) (ni i64))
   (xa-air-opt-licm-small-hot-loop bids bm blocks nb ni 0))
 
-;; Tail-recursive bound check: hot_blks <= 32, hot_insts <= 200, total_blks <= 100 (prevents slow liveness on unrolled loops).
+;; Tail-recursive bound check: hot_blks <= 64, hot_insts <= 700, total_blks <= 220 (covers unrolled LUT loops like base64).
 (def- xa-air-opt-licm-small-hot-loop (bids bm blocks (nb i64) (ni i64) (tot i64))
   (cond
-    ((or (fx> nb 32) (fx> ni 200) (fx> tot 100)) nil)
+    ((or (fx> nb 64) (fx> ni 700) (fx> tot 220)) nil)
     ((null bids) t)
     ((xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks (car bids))) "cold")
      (xa-air-opt-licm-small-hot-loop (cdr bids) bm blocks nb ni (fx+ tot 1)))

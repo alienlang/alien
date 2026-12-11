@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 181 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2689,7 +2689,7 @@ function xaAirOptLDpRpo(rpo, cfg, inM, exitM, gsubst, edits, cfgChg) {
 }
 
 /** AIR-L dominating predicated value propagation, signed/unsigned interval folding, and pure CSE (`-O2`/`no-tc`/`noguard`). */
-function xaAirOptLDomPropFn(fn) {
+function xaAirOptLDomPropCore(fn) {
   const attrs = xaAirFnAttrs(fn);
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
@@ -2725,6 +2725,11 @@ function xaAirOptLDomPropFn(fn) {
       }
     }
   }
+}
+
+/** (Wrapped entry point: runs normalized-index domination right after `xa-air-opt-l-dom-prop-core`.) */
+function xaAirOptLDomPropFn(fn) {
+  return xaAirOptLNormIdxFn(xaAirOptLDomPropCore(fn));
 }
 
 /**
@@ -4405,7 +4410,7 @@ function xaAirOptLicmWantP(c, skipP, cx) {
                 ? (
                   ((!(al_truthy(al_vec_ref(cx, 5n)))) && (!(al_truthy(al_vec_ref(cx, 10n)))))
                     ? true
-                    : ((!(al_truthy(al_vec_ref(cx, 11n)))) ? xaAirOptLicmLutStrP(c) : null)
+                    : xaAirOptLicmLutStrP(c)
                 )
                 : null
             )
@@ -4422,11 +4427,11 @@ function xaAirOptLicmSmallHotP(bids, bm, blocks, nb, ni) {
   return xaAirOptLicmSmallHotLoop(bids, bm, blocks, nb, ni, 0n);
 }
 
-/** Tail-recursive bound check: hot_blks <= 32, hot_insts <= 200, total_blks <= 100 (prevents slow liveness on unrolled loops). */
+/** Tail-recursive bound check: hot_blks <= 64, hot_insts <= 700, total_blks <= 220 (covers unrolled LUT loops like base64). */
 // local
 /** @param {bigint} nb @param {bigint} ni @param {bigint} tot */
 function xaAirOptLicmSmallHotLoop(bids, bm, blocks, nb, ni, tot) {
-  if (((nb > 32n) || (ni > 200n) || (tot > 100n))) {
+  if (((nb > 64n) || (ni > 700n) || (tot > 220n))) {
     return null;
   } else if ((bids === null)) {
     return true;
