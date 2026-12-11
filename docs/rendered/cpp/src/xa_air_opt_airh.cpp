@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 177 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3903,30 +3903,6 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Indexes static data kinds for cloning and retains boxed literal payloads for read folding.
-[[nodiscard]] AlVal xa_air_opt_h_inline_build_data_kinds(auto data_list, auto acc) {
-  if (al_is_null(data_list)) {
-    return acc;
-  } else {
-    const auto d = al_head(data_list);
-    const auto name = al_str(al_nth(int64_t{0}, d));
-    const auto kind = al_str(al_nth(int64_t{1}, d));
-    const auto payload = al_nth(int64_t{2}, d);
-    const auto next = al_put(acc, name, kind);
-    return xa_air_opt_h_inline_build_data_kinds(
-      al_tail(data_list),
-      [&]() -> AlVal {
-        if (al_equal(kind, "vec") && al_is_vec(payload)) {
-          const auto old = al_get(acc, al_sym("literal-vecs"));
-          return al_put(next, al_sym("literal-vecs"), al_put(al_if(al_is_null(old), [&]() { return AlMap{}; }, [&]() { return old; }), name, payload));
-        } else {
-          return next;
-        }
-      }()
-    );
-  }
-}
-
 /// Indexes each module function name to its declared AIR return-type list.
 // local
 [[nodiscard]] AlVal xa_air_opt_h_inline_build_rets_map(auto fns, auto acc) {
@@ -6131,7 +6107,7 @@ inline std::string al_string_downcase(std::string s) {
 /// Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 /// This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 [[nodiscard]] AlVal xa_air_opt_h_inline_m4b_fns(auto funcs, auto data_kinds) {
-  return xa_air_opt_h_mv_stamp_fns(
+  return xa_air_opt_h_mv_stamp_fns_dk(
     xa_air_w13b_promote_mod(
       xa_air_ipa_ret_sroa(
         xa_air_opt_h_inline_leaf_loops_fns(
@@ -6149,7 +6125,8 @@ inline std::string al_string_downcase(std::string s) {
         data_kinds
       ),
       data_kinds
-    )
+    ),
+    data_kinds
   );
 }
 
@@ -6162,7 +6139,7 @@ inline std::string al_string_downcase(std::string s) {
   } else {
     const auto funcs = xa_air_mod_funcs(hmod);
     const auto data_kinds = al_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), AlMap{}), al_sym("keep-frames"), true);
-    const auto nfuns = xa_air_opt_h_mv_stamp_fns(
+    const auto nfuns = xa_air_opt_h_mv_stamp_fns_dk(
       xa_air_w13b_promote_mod(
         xa_air_ipa_ret_sroa(
           xa_air_opt_h_inline_leaf_loops_fns(
@@ -6175,7 +6152,8 @@ inline std::string al_string_downcase(std::string s) {
           data_kinds
         ),
         data_kinds
-      )
+      ),
+      data_kinds
     );
     if (al_eq(nfuns, funcs)) {
       return hmod;
