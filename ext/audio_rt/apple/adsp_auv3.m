@@ -159,53 +159,34 @@ static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad
   out_list.num_buffers = n_out;
   out_list.buffers = out_bufs;
 
-<<<<<<< HEAD
   /* Acquire one continuous gate span covering BOTH pullInputBlock and adsp_auv3_render_c_locked
    * so deallocateRenderResources cannot free ctx->in_scratch_mem between pull and render (zero TOCTOU/UAF). */
   if (!ad || !outputData) return (AUAudioUnitStatus)ADSP_AU_ERR_PARAM;
-=======
-  /* Acquire `ctx->gate` ONCE across BOTH pullInputBlock and adsp_auv3_render_locked_c (zero pull-to-render UAF!). */
->>>>>>> ae4b115d8 (audio_rt: seal Phase 3 3-provider adversarial audit findings (x64 COFF, AUv3, Opus, CLAP, WASAPI, Worklet, WebAudio))
   struct adsp_auv3_active_ctx *ctx = __atomic_load_n(&ad->active_ctx, __ATOMIC_ACQUIRE);
   if (!ctx || !adsp_gate_is_ready(&ctx->gate)) return (AUAudioUnitStatus)ADSP_AU_ERR_CANNOT_DO;
   int gap = 0;
   if (adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED) {
     return (AUAudioUnitStatus)ADSP_AU_ERR_CANNOT_DO;
   }
-<<<<<<< HEAD
   if ((uint32_t)frameCount == 0u) {
     adsp_gate_exit(&ctx->gate);
     return noErr;
   }
-=======
->>>>>>> ae4b115d8 (audio_rt: seal Phase 3 3-provider adversarial audit findings (x64 COFF, AUv3, Opus, CLAP, WASAPI, Worklet, WebAudio))
   if ((uint32_t)frameCount > ctx->h_max) {
     adsp_gate_exit(&ctx->gate);
     return (AUAudioUnitStatus)ADSP_AU_ERR_TOO_MANY_FRAMES;
   }
 
-<<<<<<< HEAD
-  /* Pull input into preallocated disjoint `ctx->in_ptrs` scratch AudioBufferList (safe even when outputData mData==NULL!). */
-=======
   /* Pull input into preallocated disjoint `ctx->in_ptrs` scratch AudioBufferList (properly aligned, mData==NULL safe). */
->>>>>>> ae4b115d8 (audio_rt: seal Phase 3 3-provider adversarial audit findings (x64 COFF, AUv3, Opus, CLAP, WASAPI, Worklet, WebAudio))
   struct adsp_au_buffer in_bufs[ADSP_AU_MAX_CHANS];
   struct adsp_au_buffer_list in_list;
   const struct adsp_au_buffer_list *in_ptr = NULL;
   uint32_t n_in = ctx->channels_in;
   if (n_in > ADSP_AU_MAX_CHANS) n_in = ADSP_AU_MAX_CHANS;
   if (n_in > 0u && pullInputBlock != NULL) {
-<<<<<<< HEAD
     const uint32_t req_bytes = (uint32_t)frameCount * (uint32_t)sizeof(float);
     _Alignas(AudioBufferList) uint8_t pull_abl_mem[sizeof(AudioBufferList) + ADSP_AU_MAX_CHANS * sizeof(AudioBuffer)];
     AudioBufferList *pull_abl = (AudioBufferList *)pull_abl_mem;
-=======
-    union {
-      AudioBufferList abl;
-      uint8_t raw[sizeof(AudioBufferList) + ADSP_AU_MAX_CHANS * sizeof(AudioBuffer)];
-    } pull_mem;
-    AudioBufferList *pull_abl = &pull_mem.abl;
->>>>>>> ae4b115d8 (audio_rt: seal Phase 3 3-provider adversarial audit findings (x64 COFF, AUv3, Opus, CLAP, WASAPI, Worklet, WebAudio))
     pull_abl->mNumberBuffers = n_in;
     for (uint32_t i = 0u; i < n_in; ++i) {
       pull_abl->mBuffers[i].mNumberChannels = 1u;
@@ -218,7 +199,6 @@ static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad
       adsp_gate_exit(&ctx->gate);
       return prc;
     }
-<<<<<<< HEAD
     if ((pullFlags & kAudioUnitRenderAction_OutputIsSilence) != 0u) {
       /* Silence flag allows host to skip writing mData; keep in_ptr == NULL so render zeroes inputs cleanly. */
       in_ptr = NULL;
@@ -240,16 +220,6 @@ static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad
       in_list.buffers = in_bufs;
       in_ptr = &in_list;
     }
-=======
-    for (uint32_t i = 0u; i < n_in; ++i) {
-      in_bufs[i].num_channels = pull_abl->mBuffers[i].mNumberChannels;
-      in_bufs[i].data_byte_size = pull_abl->mBuffers[i].mDataByteSize;
-      in_bufs[i].data = pull_abl->mBuffers[i].mData;
-    }
-    in_list.num_buffers = n_in;
-    in_list.buffers = in_bufs;
-    in_ptr = &in_list;
->>>>>>> ae4b115d8 (audio_rt: seal Phase 3 3-provider adversarial audit findings (x64 COFF, AUv3, Opus, CLAP, WASAPI, Worklet, WebAudio))
   }
 
   /* Translate up to ADSP_AU_MAX_SUFFIX_SCAN (2048) + 1 sentinel AURenderEvent nodes into preallocated `ctx->ev_nodes`
@@ -286,7 +256,6 @@ static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad
   int64_t base_t = 0;
   if (timestamp && (timestamp->mFlags & kAudioTimeStampSampleTimeValid)) {
     double st = timestamp->mSampleTime;
-<<<<<<< HEAD
     if (isfinite(st)) {
       if (st >= 9223372036854774784.0) base_t = INT64_MAX;
       else if (st <= -9223372036854775808.0) base_t = INT64_MIN;
@@ -302,23 +271,6 @@ static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad
       outputData->mBuffers[i].mData = out_bufs[i].data;
       outputData->mBuffers[i].mDataByteSize = out_bufs[i].data_byte_size;
     }
-=======
-    if (st >= -9223372036854775808.0 && st < 9223372036854775808.0) {
-      base_t = (int64_t)st;
-    } else if (st >= 9223372036854775808.0) {
-      base_t = INT64_MAX;
-    } else if (st < -9223372036854775808.0) {
-      base_t = INT64_MIN;
-    }
-  }
-  (void)actionFlags;
-  int32_t rc = adsp_auv3_render_locked_c(ad, ctx, base_t, (uint32_t)frameCount,
-                                         ev_cnt > 0u ? &ev_nodes[0] : NULL, in_ptr, &out_list);
-  adsp_gate_exit(&ctx->gate);
-  for (uint32_t i = 0u; i < n_out; ++i) {
-    outputData->mBuffers[i].mData = out_bufs[i].data;
-    outputData->mBuffers[i].mDataByteSize = out_bufs[i].data_byte_size;
->>>>>>> ae4b115d8 (audio_rt: seal Phase 3 3-provider adversarial audit findings (x64 COFF, AUv3, Opus, CLAP, WASAPI, Worklet, WebAudio))
   }
   return (AUAudioUnitStatus)rc;
 }
