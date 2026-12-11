@@ -721,7 +721,10 @@
 
 ;; True for the kinds a `list` guard accepts (`pair`, `nil`, or the `list` union itself).
 (def xa-air-l-cw-list-k-p (k)
-  (or (equal k "pair") (equal k "nil") (equal k "list")))
+  (or (equal k "pair") (equal k "nil") (equal k "list") (equal k "plist") (equal k "ppair")))
+
+(def xa-air-l-cw-plist-k-p (k)
+  (or (equal k "nil") (equal k "plist") (equal k "ppair")))
 
 ;; True for the kinds a `number` guard accepts (fixnum, bigint, boxed `f64`, or the `number` union itself).
 (def xa-air-l-cw-num-k-p (k)
@@ -840,6 +843,7 @@
       ((equal k1 "nil") 'bot)
       ((xa-air-l-cw-opt-p k1) (cdr k1))
       ((equal k1 "list") "pair")
+      ((equal k1 "plist") "ppair")
       (t k1))))
 
 ;; Slotwise join of two multiple-value slot lists; a slot only one side has becomes `'none` (it may be padded).
@@ -855,7 +859,8 @@
   (cond
     ((or (eq j 'none) (xa-air-l-cw-mv-p j)) 'none)
     ((eq j 'bot) "nil")
-    ((or (equal j "nil") (equal j "list") (xa-air-l-cw-opt-p j)) j)
+    ((or (equal j "nil") (equal j "list") (equal j "plist") (xa-air-l-cw-opt-p j)) j)
+    ((equal j "ppair") "plist")
     ((equal j "pair") "list")
     (t (cons 'O j))))
 
@@ -871,6 +876,7 @@
     ((xa-air-l-cw-st-p a) (if (stringp b) (xa-air-l-cw-join-nonopt (xa-air-l-cw-st-base a) b) 'none))
     ((xa-air-l-cw-st-p b) (if (stringp a) (xa-air-l-cw-join-nonopt a (xa-air-l-cw-st-base b)) 'none))
     ((or (not (stringp a)) (not (stringp b))) 'none)
+    ((and (xa-air-l-cw-plist-k-p a) (xa-air-l-cw-plist-k-p b)) "plist")
     ((and (xa-air-l-cw-list-k-p a) (xa-air-l-cw-list-k-p b)) "list")
     ((and (xa-air-l-cw-num-k-p a) (xa-air-l-cw-num-k-p b)) "number")
     ((and (xa-air-l-cw-vec-k-p a) (xa-air-l-cw-vec-k-p b)) "vec")
@@ -912,6 +918,8 @@
     ((and (xa-air-l-cw-st-p k) (stringp g)) (xa-air-l-cw-sat-p (xa-air-l-cw-st-base k) g))
     ((or (not (stringp k)) (not (stringp g))) nil)
     ((equal k g) t)
+    ((equal g "plist") (xa-air-l-cw-plist-k-p k))
+    ((equal g "pair") (or (equal k "pair") (equal k "ppair")))
     ((equal g "list") (xa-air-l-cw-list-k-p k))
     ((equal g "int") (xa-air-l-int-kind-p k))
     ((equal g "number") (xa-air-l-cw-num-k-p k))
@@ -965,8 +973,14 @@
            ((eq k0 'bot) 'bot)
            ((numberp pl) (list 'S 'tup pl))
            (t "vec"))))
+      ((equal bn "cons")
+       (let ((k1 (if (and (pairp kinds) (pairp (cdr kinds))) (nth 1 kinds) 'none)))
+         (cond ((eq k1 'bot) 'bot) ((xa-air-l-cw-plist-k-p k1) "ppair") (t "pair"))))
+      ((equal bn "cdr")
+       (let ((k0 (if (pairp kinds) (car kinds) 'none)))
+         (cond ((eq k0 'bot) 'bot) ((xa-air-l-cw-plist-k-p k0) "plist") (t 'none))))
       ((not (null hop)) (xa-air-l-cw-fact-kind (xa-air-opt-h-def-proven-fact hop nil)))
-      ((equal bn "list") (if (fx= argc 0) "nil" "pair"))
+      ((equal bn "list") (if (fx= argc 0) "nil" "ppair"))
       ((equal bn "vec") (list 'S 'tup argc))
       ((or (equal bn "cat") (equal bn "string-append")) "string")
       ((equal bn "map") "map")
@@ -993,27 +1007,7 @@
        (let ((bi (xa-air-l-rt-builtin bn)))
          (if (null bi) 'none (xa-air-l-cw-fact-kind (xa-air-opt-h-rt-proven-fact (nth 2 bi)))))))))
 
-;; Struct kind of a raw struct constructor `(__xa_raw_{f64,i64}_struct 'tag f1 ... fn)`: its `n` fields and tag are
-;; exactly what the struct guard checks (the plain raw kind when the tag is not a symbol).
-(def xa-air-l-cw-raw-ctor-kind (f64-p args argc)
-  (let ((tg (if (pairp args) (xa-air-l-unwrap-tag-sym (car args)) nil)))
-    (cond
-      ((and (symbolp tg) (not (null tg)) (fx>= argc 2))
-       (list 'S (if f64-p 'raw-f64-struct 'raw-i64-struct) (fx- argc 1) (symbol-to-string tg)))
-      (f64-p "raw-f64-struct")
-      (t "raw-i64-struct"))))
-
-;; Struct/tuple kind of a builtin `(vec x0 ...)` call: boxed struct when `x0` is a quoted non-nil symbol, ADT tag range
-;; with exact length when `x0` is a fixnum literal, else plain tuple `(S tup argc)`.
-(def xa-air-l-cw-vec-lit-kind (args argc)
-  (let ((a0 (if (pairp args) (car args) nil)))
-    (cond
-      ((fx< argc 1) (list 'S 'tup 0))
-      ((and (pairp a0) (xa-air-proper-list-p a0) (fx= (xa-list-len a0) 2) (xa-air-l-sym-eq (car a0) "quote")
-            (symbolp (nth 1 a0)) (not (null (nth 1 a0))))
-       (list 'S 'struct (fx- argc 1) (symbol-to-string (nth 1 a0))))
-      ((and (numberp a0) (not (f64p a0)) (xa-air-l-fixnum-fits a0)) (list 'R a0 a0 argc))
-      (t (list 'S 'tup argc)))))
+;; (xa-air-l-cw-raw-ctor-kind and xa-air-l-cw-vec-lit-kind moved to src/xa_comp_rec.aln for 3000-LOC cap)
 
 ;; Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
 ;; every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.
@@ -1047,7 +1041,8 @@
       ((pairp rg)
        (cond
          ((not (and (null (cdr rg)) (equal (nth 1 sig) 1))) 'none)
-         ((stringp (car rg)) (car rg))
+         ((stringp (car rg))
+          (if (and (equal (car rg) "list") (or (eq rk 'bot) (xa-air-l-cw-plist-k-p rk))) rk (car rg)))
          (t (xa-air-l-cw-ret-desc-kind (car rg)))))
       ((null rk) 'none)
       (t rk))))
@@ -1246,11 +1241,12 @@
      (cons (xa-air-l-cw-narrow (nth 1 tst) "vec" env) env))
     ((and (symbolp tst) (not (null tst)) (not (eq tst t))
           (let ((vk (xa-sb-get-val (symbol-to-string tst) (car env))))
-            (or (equal vk "list") (xa-air-l-cw-opt-p vk))))
+            (or (equal vk "list") (equal vk "plist") (xa-air-l-cw-opt-p vk))))
      (let ((vk (xa-sb-get-val (symbol-to-string tst) (car env))))
-       (if (equal vk "list")
-         (cons (xa-air-l-cw-narrow tst "pair" env) (xa-air-l-cw-narrow tst "nil" env))
-         (cons (xa-air-l-cw-narrow tst (cdr vk) env) (xa-air-l-cw-narrow tst "nil" env)))))
+       (cond
+         ((equal vk "plist") (cons (xa-air-l-cw-narrow tst "ppair" env) (xa-air-l-cw-narrow tst "nil" env)))
+         ((equal vk "list") (cons (xa-air-l-cw-narrow tst "pair" env) (xa-air-l-cw-narrow tst "nil" env)))
+         (t (cons (xa-air-l-cw-narrow tst (cdr vk) env) (xa-air-l-cw-narrow tst "nil" env))))))
     ((and (pairp tst) (pairp (cdr tst)) (null (cdr (cdr tst))) (symbolp (nth 1 tst)) (not (null (nth 1 tst)))
           (not (eq (nth 1 tst) t)))
      (let* ((bn (xa-air-l-cw-bi-head (car tst) env ctx))
@@ -1612,7 +1608,8 @@
 ;; True for the builtins whose xa-air-l-cw-bi-kind result reads their argument kinds (`vec-set`, `put`, `at`) or count
 ;; (`list`, `vec`); every other builtin's result kind depends on its name alone.
 (def xa-air-l-cw-bi-dep-p (bn)
-  (or (equal bn "put") (equal bn "at") (equal bn "list") (equal bn "vec") (equal bn "vec-set")))
+  (or (equal bn "put") (equal bn "at") (equal bn "list") (equal bn "vec") (equal bn "vec-set")
+      (equal bn "cons") (equal bn "cdr")))
 
 ;; Result kind of a builtin outside xa-air-l-cw-bi-dep-p through the context's per-module memo (result kinds are never
 ;; nil, so a nil read is a miss). Returns `(kind . ctx)`.
@@ -1766,11 +1763,14 @@
 
 ;; Definitions whose call results are inferred from their bodies: neither the entry function nor return-guarded.
 ;; Maps each such name to `(def . setq-set)` (`sqs` lists the setq sets of `defs`).
+;; Inferred definitions: every unguarded single-value def (plus `"list"`-guarded defs for proper-list refinement).
 (def xa-air-l-cw-infer-defs (defs sqs dm acc)
   (if (null defs)
     (cons dm (reverse acc))
-    (let ((d (car defs)))
-      (if (or (not (null (nth 5 d))) (pairp (nth 7 d)) (not (stringp (nth 0 d))) (xa-sb-has-p (nth 0 d) dm))
+    (let* ((d (car defs))
+           (rg (nth 7 d))
+           (list-rg (and (pairp rg) (null (cdr rg)) (equal (car rg) "list"))))
+      (if (or (not (null (nth 5 d))) (and (pairp rg) (not list-rg)) (not (stringp (nth 0 d))) (xa-sb-has-p (nth 0 d) dm))
         (xa-air-l-cw-infer-defs (cdr defs) (cdr sqs) dm acc)
         (xa-air-l-cw-infer-defs (cdr defs) (cdr sqs) (xa-sb-put (nth 0 d) (cons d (car sqs)) dm) (cons (nth 0 d) acc))))))
 
