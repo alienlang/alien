@@ -646,6 +646,35 @@ static int test_contraction_and_subnormals() {
         uint32_t got = ampk_f32_bits(rt_out[i]);
         if (got != rt_bits[i]) { std::fprintf(stderr, "[FAIL] strict float_rt[%d] %08x != %08x\n", i, got, rt_bits[i]); return 1; }
     }
+    /* Strict mode 8 (AMPK_MTL_PROBE_PRIMS): ld16/ld32/ld64/d4/u4/s4 at odd 18/34/210 B offsets. */
+    uint8_t pb[256];
+    for (uint32_t k = 0; k < 256u; k++) pb[k] = (uint8_t)((k * 73u + 19u) & 0xFFu);
+    pb[34] = 0x80u; pb[35] = 0xFFu; pb[36] = 0x7Fu; pb[37] = 0x01u;
+    pb[18] = 0xFFu; pb[19] = 0x80u; pb[20] = 0x02u; pb[21] = 0x7Fu;
+    pb[210] = 0xFEu; pb[211] = 0x81u; pb[212] = 0x7Eu; pb[213] = 0x00u;
+    pb[214] = 0x03u; pb[215] = 0x80u; pb[216] = 0xFFu; pb[217] = 0x40u;
+    uint32_t po[16] = {};
+    pa = {AMPK_MTL_PROBE_PRIMS, 256u, 0u, 0u, 0u, 0u, 0u, 0u};
+    emu::dispatch_1d(1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
+        msl_ns::ampk_k_probe_math(ctrl, (const uint32_t *)(const void *)pb, po, pa, g, t, p);
+    });
+    uint32_t w0 = (uint32_t)ampk_load_u16(pb + 34u) | ((uint32_t)ampk_load_u16(pb + 18u) << 16);
+    if (po[0] != w0 || po[1] != ampk_load_u32(pb + 34u) ||
+        po[2] != ampk_load_u32(pb + 34u) || po[3] != ampk_load_u32(pb + 38u)) {
+        std::fprintf(stderr, "[FAIL] strict mode 8 prims load mismatch\n"); return 1;
+    }
+    const uint32_t o0[2] = {34u, 210u}, o1[2] = {18u, 214u};
+    for (int k = 0; k < 2; k++) {
+        int32_t sd = 0, ud = 0, ss = 0;
+        for (int j = 0; j < 4; j++) {
+            int32_t wb0 = (int32_t)(int8_t)pb[o0[k] + j], ub0 = (int32_t)pb[o0[k] + j];
+            int32_t ab0 = (int32_t)(int8_t)pb[o1[k] + j];
+            sd += wb0 * ab0; ud += ub0 * ab0; ss += wb0;
+        }
+        if (po[4 + k * 3] != (uint32_t)sd || po[5 + k * 3] != (uint32_t)ud || po[6 + k * 3] != (uint32_t)ss) {
+            std::fprintf(stderr, "[FAIL] strict mode 8 prims dot mismatch k=%d\n", k); return 1;
+        }
+    }
     return 0;
 }
 
@@ -998,8 +1027,8 @@ static int test_exact_kv_and_attn() {
         aa.kv_base_off = kv_off; aa.kv_side_stride = side_str; aa.kv_head_stride = kh_str; aa.kv_row_bytes = kv_rb;
         aa.op = AMPK_OP_ATTN; aa.n_rows = att_n; aa.pos = att_pos; aa.dim0 = heads; aa.dim1 = kvh; aa.dim2 = hd;
         aa.dt = q8kv ? AMPK_DT_Q8_0 : AMPK_DT_F16; aa.f0 = scale;
-        emu::dispatch_1d(att_n * heads, 64u, [&](uint32_t g, uint32_t t, uint32_t p) {
-            msl_ns::ampk_k_attn(kslab.data(), wbuf.data(), aux.data(), aa, g, t, p);
+        emu::dispatch_1d(att_n * heads, 128u, [&](uint32_t g, uint32_t t, uint32_t p) {
+            msl_ns::ampk_k_attn(kslab.data(), wbuf.data(), aux.data(), aa, g, t, p, t >> 5, t & 31u);
         });
         for (uint32_t r = 0; r < att_n; r++) {
             uint32_t vis = att_pos + r + 1u;
@@ -1049,22 +1078,125 @@ static int test_exact_kv_and_attn() {
     return 0;
 }
 
+static int test_attn_wide_and_subnorm() {
+    struct ACfg { uint32_t hd, heads, kvh, vis; int q8kv; bool sub; };
+    const ACfg cs[] = {
+        {80u, 3u, 1u, 67u, 0, false},
+        {128u, 5u, 1u, 67u, 0, true},
+        {128u, 5u, 1u, 67u, 1, true},
+        {256u, 8u, 1u, 66u, 0, false},
+        {256u, 4u, 1u, 66u, 1, false}
+    };
+    for (const auto &c : cs) {
+        uint32_t kv_rb = c.q8kv ? ((c.hd / 32u) * 34u) : (c.hd * 2u);
+        uint64_t kh_str = (uint64_t)c.vis * kv_rb, side_str = (uint64_t)c.kvh * kh_str;
+        uint64_t q_off = 256u, out_off = q_off + (uint64_t)c.heads * c.hd * 4u + 64u;
+        uint64_t kv_off = (out_off + (uint64_t)c.heads * c.hd * 4u + 63u) & ~63ull;
+        std::vector<uint8_t> sl(kv_off + 2u * side_str + 256u, 0u), wb(64u, 0u);
+        float *qr = (float *)(void *)(sl.data() + q_off), scale = 0.125f;
+        for (uint32_t i = 0; i < c.heads * c.hd; i++) qr[i] = rand_f32(1.0f);
+        for (uint32_t kh = 0; kh < c.kvh; kh++) {
+            for (uint32_t p = 0; p < c.vis; p++) {
+                uint8_t *kp = sl.data() + kv_off + kh * kh_str + p * kv_rb;
+                uint8_t *vp = kp + side_str;
+                if (!c.q8kv) {
+                    for (uint32_t d = 0; d < c.hd; d++) {
+                        uint16_t khv = (c.sub && (p == 0u || (d & 7u) == 0u)) ? ((d & 1u) ? 0x83FFu : 0x0001u) : ampk_f32_to_f16(rand_f32(1.0f));
+                        uint16_t vhv = (c.sub && (p == 1u || (d & 7u) == 1u)) ? ((d & 1u) ? 0x0001u : 0x83FFu) : ampk_f32_to_f16(rand_f32(1.0f));
+                        ampk_store_u16(kp + 2u * d, khv); ampk_store_u16(vp + 2u * d, vhv);
+                    }
+                } else {
+                    for (uint32_t b = 0; b < c.hd / 32u; b++) {
+                        uint16_t ks = (c.sub && (p == 0u || b == 0u)) ? 0x0001u : ampk_f32_to_f16(0.0625f);
+                        uint16_t vs0 = (c.sub && (p == 1u || b == 0u)) ? 0x83FFu : ampk_f32_to_f16(0.03125f);
+                        ampk_store_u16(kp + b * 34u, ks); ampk_store_u16(vp + b * 34u, vs0);
+                        for (uint32_t j = 0; j < 32u; j++) {
+                            kp[b * 34u + 2u + j] = (uint8_t)(int8_t)((int32_t)((p * 11u + b * 7u + j * 5u) & 127u) - 64);
+                            vp[b * 34u + 2u + j] = (uint8_t)(int8_t)((int32_t)((p * 13u + b * 9u + j * 3u) & 127u) - 64);
+                        }
+                    }
+                }
+            }
+        }
+        ampk_mtl_op_args aa = {};
+        aa.in0_off = q_off; aa.out_off = out_off; aa.in0_stride = c.heads * c.hd * 4u; aa.out_stride = c.heads * c.hd * 4u;
+        aa.kv_base_off = kv_off; aa.kv_side_stride = side_str; aa.kv_head_stride = kh_str; aa.kv_row_bytes = kv_rb;
+        aa.op = AMPK_OP_ATTN; aa.n_rows = 1u; aa.pos = c.vis - 1u; aa.dim0 = c.heads; aa.dim1 = c.kvh; aa.dim2 = c.hd;
+        aa.dt = c.q8kv ? AMPK_DT_Q8_0 : AMPK_DT_F16; aa.f0 = scale;
+        emu::dispatch_1d(c.heads, 128u, [&](uint32_t g, uint32_t t, uint32_t p) {
+            msl_ns::ampk_k_attn(sl.data(), wb.data(), wb.data(), aa, g, t, p, t >> 5, t & 31u);
+        });
+        if (((ampk_mtl_gpu_ctrl *)(void *)sl.data())->status != 0u) {
+            std::fprintf(stderr, "[FAIL] attn wide status!=0 hd=%u q8=%d\n", c.hd, c.q8kv); return 1;
+        }
+        for (uint32_t qh = 0; qh < c.heads; qh++) {
+            uint32_t kh = qh / (c.heads / c.kvh);
+            const float *qp = qr + qh * c.hd;
+            uint8_t qa[288];
+            if (c.q8kv) ampk_quant_a8_32_scalar(qp, c.hd, qa);
+            float M = 0.0f, L = 0.0f, O[256] = {};
+            for (uint32_t t0 = 0; t0 < c.vis; t0 += 64u) {
+                uint32_t tl = (c.vis - t0 < 64u) ? (c.vis - t0) : 64u;
+                float sc[64], mt = 0.0f, ep[8] = {}, ot[256] = {};
+                for (uint32_t j = 0; j < tl; j++) {
+                    const uint8_t *kp = sl.data() + kv_off + kh * kh_str + (t0 + j) * kv_rb;
+                    sc[j] = (c.q8kv ? ampk_dot_q8_0_a8_32_scalar(kp, qa, c.hd / 32u) : ampk_dot_f16_f32(kp, qp, c.hd)) * scale;
+                    mt = (j == 0u) ? sc[j] : ampk_fmax(mt, sc[j]);
+                }
+                for (uint32_t j = 0; j < tl; j++) {
+                    float ej = ampk_expdiff_f32(sc[j], mt);
+                    ep[j & 7u] += ej;
+                    const uint8_t *vp = sl.data() + kv_off + side_str + kh * kh_str + (t0 + j) * kv_rb;
+                    for (uint32_t d = 0; d < c.hd; d++) {
+                        float vd = c.q8kv ? (ampk_f16_to_f32(ampk_load_u16(vp + (d / 32u) * 34u)) * (float)(int8_t)vp[(d / 32u) * 34u + 2u + (d & 31u)])
+                                          : ampk_f16_to_f32(ampk_load_u16(vp + 2u * d));
+                        ot[d] = ot[d] + ej * vd;
+                    }
+                }
+                float lt = ((ep[0] + ep[1]) + (ep[2] + ep[3])) + ((ep[4] + ep[5]) + (ep[6] + ep[7]));
+                if (t0 == 0u) { M = mt; L = lt; std::memcpy(O, ot, c.hd * sizeof(float)); }
+                else {
+                    float mn = ampk_fmax(M, mt), af = ampk_expdiff_f32(M, mn), bf = ampk_expdiff_f32(mt, mn);
+                    L = L * af + lt * bf;
+                    for (uint32_t d = 0; d < c.hd; d++) O[d] = O[d] * af + ot[d] * bf;
+                    M = mn;
+                }
+            }
+            const float *got = (const float *)(const void *)(sl.data() + out_off) + qh * c.hd;
+            for (uint32_t d = 0; d < c.hd; d++) {
+                if (ampk_f32_bits(got[d]) != ampk_f32_bits(O[d] / L)) {
+                    std::fprintf(stderr, "[FAIL] attn wide hd=%u qpk=%u q8=%d sub=%d qh=%u d=%u\n",
+                                 c.hd, c.heads / c.kvh, c.q8kv, (int)c.sub, qh, d);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static int test_bounded_matmul() {
     struct Cfg { uint32_t dt, ly, K, N, M; };
     const Cfg cfgs[] = {
         {AMPK_DT_Q4_0, AMPK_LAYOUT_GGUF, 128u, 19u, 1u},
         {AMPK_DT_Q4_0, AMPK_LAYOUT_GGUF, 128u, 19u, 5u},
+        {AMPK_DT_Q4_0, AMPK_LAYOUT_I4, 1056u, 19u, 1u},
         {AMPK_DT_Q4_0, AMPK_LAYOUT_I4, 128u, 19u, 7u},
+        {AMPK_DT_Q4_0, AMPK_LAYOUT_I8, 1056u, 37u, 1u},
         {AMPK_DT_Q4_0, AMPK_LAYOUT_I8, 128u, 37u, 13u},
         {AMPK_DT_Q8_0, AMPK_LAYOUT_GGUF, 128u, 17u, 1u},
         {AMPK_DT_Q8_0, AMPK_LAYOUT_GGUF, 128u, 17u, 5u},
+        {AMPK_DT_Q8_0, AMPK_LAYOUT_I4, 1056u, 23u, 1u},
         {AMPK_DT_Q8_0, AMPK_LAYOUT_I4, 128u, 23u, 8u},
+        {AMPK_DT_Q8_0, AMPK_LAYOUT_I8, 1056u, 35u, 1u},
         {AMPK_DT_Q8_0, AMPK_LAYOUT_I8, 128u, 35u, 35u},
-        {AMPK_DT_Q4_K, AMPK_LAYOUT_GGUF, 512u, 17u, 1u},
+        {AMPK_DT_Q4_K, AMPK_LAYOUT_GGUF, 2304u, 17u, 1u},
         {AMPK_DT_Q4_K, AMPK_LAYOUT_GGUF, 512u, 17u, 5u},
+        {AMPK_DT_Q4_K, AMPK_LAYOUT_SPLIT, 2304u, 19u, 1u},
         {AMPK_DT_Q4_K, AMPK_LAYOUT_SPLIT, 512u, 35u, 9u},
-        {AMPK_DT_Q6_K, AMPK_LAYOUT_GGUF, 512u, 17u, 1u},
+        {AMPK_DT_Q6_K, AMPK_LAYOUT_GGUF, 2304u, 17u, 1u},
         {AMPK_DT_Q6_K, AMPK_LAYOUT_GGUF, 512u, 17u, 5u},
+        {AMPK_DT_Q6_K, AMPK_LAYOUT_SPLIT, 2304u, 19u, 1u},
         {AMPK_DT_Q6_K, AMPK_LAYOUT_SPLIT, 512u, 35u, 9u}
     };
     for (const auto &c : cfgs) {
@@ -1270,8 +1402,8 @@ static int test_argmax_and_fault_ordering() {
     oa.dt = AMPK_DT_Q8_0; oa.f0 = 3.0e38f;
     for (int iter = 0; iter < 20; iter++) {
         std::memset(aslab.data(), 0, 64u);
-        emu::dispatch_1d(1u, 64u, [&](uint32_t g, uint32_t t, uint32_t p) {
-            msl_ns::ampk_k_attn(aslab.data(), aslab.data(), aslab.data(), oa, g, t, p);
+        emu::dispatch_1d(1u, 128u, [&](uint32_t g, uint32_t t, uint32_t p) {
+            msl_ns::ampk_k_attn(aslab.data(), aslab.data(), aslab.data(), oa, g, t, p, t >> 5, t & 31u);
         });
         if (((ampk_mtl_gpu_ctrl *)(void *)aslab.data())->status != AMPK_ERR_NONFINITE || emu::g_divergences.load() != 0u) {
             std::fprintf(stderr, "[FAIL] attn Q8 non-finite race iter=%d st=%u div=%u\n",
@@ -1331,7 +1463,7 @@ static int test_synthetic_step_e2e() {
         a = {}; a.in0_off = 4096u; a.out_off = 8192u; a.in0_stride = 3u * K * 4u; a.out_stride = K * 4u;
         a.kv_base_off = 32768u; a.kv_side_stride = side_str; a.kv_head_stride = kh_str; a.kv_row_bytes = (uint32_t)kv_rb;
         a.op = AMPK_OP_ATTN; a.n_rows = n; a.pos = pos; a.dim0 = heads; a.dim1 = kvh; a.dim2 = hd; a.dt = AMPK_DT_F16; a.f0 = 0.176776695f;
-        emu::dispatch_1d(n * heads, 128u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ns::ampk_k_attn(slab.data(), wspan.data(), aux.data(), a, g, t, p); });
+        emu::dispatch_1d(n * heads, 128u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ns::ampk_k_attn(slab.data(), wspan.data(), aux.data(), a, g, t, p, t >> 5, t & 31u); });
         a = {}; a.in0_off = 8192u; a.out_off = 12288u; a.in0_stride = K * 4u; a.out_stride = (K / 32u) * 36u;
         a.op = AMPK_OP_QUANT_A8; a.flags = AMPK_OPF_QUANT_A8_32; a.n_rows = n; a.dim0 = K;
         emu::dispatch_1d(n, 64u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ns::ampk_k_quant_a8(slab.data(), wspan.data(), aux.data(), a, g, t, p); });
@@ -1371,6 +1503,7 @@ int main(int argc, char **argv) {
     if (test_exact_embed_and_norm() != 0) return 1;
     if (test_exact_elem_and_rope() != 0) return 1;
     if (test_exact_kv_and_attn() != 0) return 1;
+    if (test_attn_wide_and_subnorm() != 0) return 1;
     if (test_bounded_matmul() != 0) return 1;
     if (test_adversarial_bounds() != 0) return 1;
     if (test_argmax_and_fault_ordering() != 0) return 1;

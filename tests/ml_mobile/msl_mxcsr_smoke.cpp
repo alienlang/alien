@@ -68,6 +68,10 @@ static void barrier_wait(TgState *st) {
 }
 
 static void simd_barrier_wait(TgState *st, uint32_t sg) {
+    if ((sg + 1u) * 32u > st->total) {
+        std::fprintf(stderr, "[FAIL] mxcsr simd_barrier_wait on partial simdgroup sg=%u total=%u\n", sg, st->total);
+        std::abort();
+    }
     std::unique_lock<std::mutex> lk(st->mu);
     if (st->diverged) return;
     if (st->simd_exited[sg] > 0u) { st->diverged = true; g_divergences++; st->cv.notify_all(); return; }
