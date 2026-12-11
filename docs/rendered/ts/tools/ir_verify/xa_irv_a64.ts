@@ -6916,7 +6916,12 @@ export function xavA64VerifyFormRt(form: unknown, rtTbls: readonly unknown[]): [
             if ((!al_truthy(okT2))) {
               return [null, ("[" + mode + " A64-MIR-T2] " + msgT2), al_wrap((nfH + nfL)), mf, mi];
             } else {
-              return [true, "OK", al_wrap((nfH + nfL)), mf, mi];
+              const [okGc, msgGc] = xavA64GcR14VerifyMod(mirFns, lmod, cfgm, xavRtStrictNoallocSet());
+              if ((!al_truthy(okGc))) {
+                return [null, ("[" + mode + " A64-MIR-GC] " + msgGc), al_wrap((nfH + nfL)), mf, mi];
+              } else {
+                return [true, "OK", al_wrap((nfH + nfL)), mf, mi];
+              }
             }
           }
         }

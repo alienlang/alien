@@ -475,6 +475,7 @@ func xaAirOptHRtProvenFact(rtn any) any {
 	if (!(xaAirRtSimdFact(rtn) == nil)) {
 		return xaAirRtSimdFact(rtn)
 	} else if (alEqual(rtn, "rt_b_f64") ||
+		alEqual(rtn, "rt_b_f64_i64") ||
 		alEqual(rtn, "rt_b_f64_add") ||
 		alEqual(rtn, "rt_b_f64_sub") ||
 		alEqual(rtn, "rt_b_f64_mul") ||
@@ -1252,7 +1253,7 @@ func xaAirOptHEnrichConsumer(opstr any, args any, attrs any, fm any) any {
 						}
 					}()
 					return alCons(a2, nil)
-				} else if (alEqual(rtn, "rt_b_f64") || alEqual(rtn, "rt_b_f64_to_str")) {
+				} else if (alEqual(rtn, "rt_b_f64") || alEqual(rtn, "rt_b_f64_i64") || alEqual(rtn, "rt_b_f64_to_str")) {
 					if alTruthy(xaAirOptHFactsSatisfyP(xaAirOptHOpFacts(nth(1, args), fm), "fix")) {
 						return alCons(xaAirOptAttrsSet(attrs, "k1", "fix"), nil)
 					} else {
@@ -3139,9 +3140,12 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 		nrets := xaListLen(xaAirFnRets(fn))
 		pureP := alEqual(xaAirFnCaps(fn), 0)
 		compactP := xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")
+		sizeP := alOr(compactP, func() any { return xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size") })
 		maxInsts := func() any {
 			if alTruthy(compactP) {
 				return 10
+			} else if alTruthy(sizeP) {
+				return 12
 			} else if alTruthy(pureP) {
 				if (nrets > 1) {
 					return 64
@@ -3163,7 +3167,17 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 				(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler")))),
 				func() any {
 					return alAnd(
-						(alLen(insts) <= func() any { if alTruthy(compactP) { return 10 }; return func() any { if alTruthy(pureP) { return 20 }; return 40 }() }()),
+						(alLen(insts) <= func() any {
+							if alTruthy(compactP) {
+								return 10
+							} else if alTruthy(sizeP) {
+								return 12
+							} else if alTruthy(pureP) {
+								return 120
+							} else {
+								return 40
+							}
+						}()),
 						func() any {
 							return alAnd(
 								xaAirOptHInlineTermOkP(term, nrets, dk1, nil, xaAirFnName(fn)),
@@ -3185,7 +3199,8 @@ func xaAirOptHInlineCalleeOkP(fn any, dataKinds any) any {
 					)
 				},
 			)
-		} else if ((nb >= 2) &&
+		} else if ((!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")))) &&
+			(nb >= 2) &&
 			(nrets <= 4) &&
 			alTruthy(func() any { if alTruthy(compactP) { return (nb <= 3) }; return func() any { if alTruthy(pureP) { return (nb <= func() any { if (nrets > 1) { return 12 }; return 360 }()) }; return (nb <= func() any { if (nrets > 1) { return 28 }; return 36 }()) }() }())) {
 			blk0 := alVecRef(blocks, 0)
@@ -5207,9 +5222,11 @@ func xaAirOptHInlineMod(hmod any) any {
 						xaAirW13bPromoteMod(
 							xaAirIpaRetSroa(
 								xaAirOptHInlineLeafLoopsFns(
-									xaAirOptHInlineLocalFns(
-										xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
-										dataKinds,
+									xaAirIpaSpecFixnum(
+										xaAirOptHInlineLocalFns(
+											xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds),
+											dataKinds,
+										),
 									),
 									dataKinds,
 								),

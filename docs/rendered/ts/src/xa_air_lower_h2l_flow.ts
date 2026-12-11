@@ -592,7 +592,7 @@ export function xaAirH2lIsF64BoxCandP(op: unknown, args: unknown, origArgs: unkn
           xaAirH2lOpIsKindP(nth(1n, origArgs), kmap, "f64"),
           () => xaAirH2lOpIsKindP(nth(1n, args), kmap, "f64")
         );
-      } else if ((al_equal(cname, "rt_b_f64") &&
+      } else if (((al_equal(cname, "rt_b_f64") || al_equal(cname, "rt_b_f64_i64")) &&
         (xaListLen(args) === 2n) &&
         al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))) {
         return true;

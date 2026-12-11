@@ -2076,13 +2076,6 @@
 ;; Zero/sentinel value of an FFI result valtype for error returns.
 (def xa-be-wasm-ffi-zero (ty acc) (xa-be-wasm-ffi-err-val ty 0 acc))
 
-;; Convert each export parameter into a val stored in frame slot i.
-(def xa-be-wasm-exp-params (ps i fx mc acc)
-  (if (null ps)
-    acc
-    (xa-be-wasm-exp-params (cdr ps) (fx+ i 1) fx mc
-      (xa-be-wasm-slot-put i (xa-be-wasm-ffi-in (cdr (car ps)) mc (xa-obj-wasm-local-get i nil)) fx acc))))
-
 ;; Push frame slots 0..n-1.
 (def xa-be-wasm-push-slots (i n fx acc)
   (if (fx>= i n) acc (xa-be-wasm-push-slots (fx+ i 1) n fx (xa-be-wasm-slot-get i fx acc))))
@@ -2097,11 +2090,12 @@
          (ret (xa-ffi-exp-ret d))
          (np (xa-list-len ps))
          (pvts (xa-be-wasm-ffi-pvts ps nil))
+         (nwp (xa-list-len pvts))
          (rvt (if (equal (str ret) "void") nil (xa-be-wasm-ffi-vt ret)))
          (info (xa-be-wasm-fn-info afn mc))
          (_ (if (null info) (error (cat "xa-be-wasm: export-c target not found: " (str afn))) t))
-         (fx (put (xa-be-wasm-gen-fx np (if (fx> np 0) np 1)) "has-hnd" t))
-         (sv (fx+ np 13))
+         (fx (put (xa-be-wasm-gen-fx nwp (if (fx> np 0) np 1)) "has-hnd" t))
+         (sv (fx+ nwp 13))
          (bt (if (null rvt) 64 rvt))
          (call (let ((a (xa-obj-wasm-call (nth 0 info) (xa-be-wasm-push-slots 0 np fx nil))))
                  (if (null (xa-be-wasm-info-rvt info)) (xa-obj-wasm-i64-const 7 a)
@@ -2116,10 +2110,6 @@
                  (xa-be-wasm-ffi-out ret mc)))
          (a0 (xa-be-wasm-helper-guard sv bt body (xa-be-wasm-ffi-err-val ret (xa-ffi-exp-on-error d) nil) mc)))
     (list csym pvts (if (null rvt) nil (list rvt)) (xa-append-fast (xa-be-wasm-gen-locals) (xa-be-wasm-state-locals)) a0)))
-
-;; Wasm valtypes of FFI parameters.
-(def xa-be-wasm-ffi-pvts (ps acc)
-  (if (null ps) (reverse acc) (xa-be-wasm-ffi-pvts (cdr ps) (cons (xa-be-wasm-ffi-vt (cdr (car ps))) acc))))
 
 ;; Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
 ;; ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages", "max-pages", "import-memory"); nil when unset.
@@ -2558,7 +2548,8 @@
          (lmod2 (xa-be-wasm-spec-f64-mod lmod2a cmod td))
          (bclo-tbl (xa-air-rt-bclo-table))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod2 cmod))
-         (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
+         (bclo-flbls0 (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
+         (bclo-flbls (if (xa-be-wasm-exps-has-ty-p exps "c-bytes") (cons "rt_ffi_cbytes_to_val" bclo-flbls0) bclo-flbls0))
          (caps0 (xa-be-wasm-analyze-caps lmod2 data-map exps exts bclo-flbls))
          (rt-built (xa-be-wasm-build-rt td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0))
          (rfns (nth 0 rt-built))
@@ -2592,10 +2583,10 @@
                                                   (list "wasi_clock_time_get" nil nil) (list "wasi_proc_exit" nil nil))
                         0 mc0))
                  mc0))
-         (nogc0 (xa-be-wasm-nogc-set (xa-append-fast ufns (xa-append-fast rfns own-fns))))
-         (mc0c (put (put mc0b "nogc" nogc0) "noframe-nat"
-                 (xa-be-wasm-noframe-nat-set (xa-append-fast ufns (xa-append-fast rfns own-fns))
-                   nogc0 (xa-be-wasm-o mc0b "no-tail-call"))))
+         (all-fns (xa-append-fast ufns (xa-append-fast rfns own-fns)))
+         (nogc0 (xa-be-wasm-nogc-set all-fns))
+         (mc0c (put (put (put mc0b "nogc" nogc0) "nat-leaf" (xa-be-wasm-nat-leaf-set all-fns nogc0))
+                 "noframe-nat" (xa-be-wasm-noframe-nat-set all-fns nogc0 (xa-be-wasm-o mc0b "no-tail-call"))))
          ;; Register stubs first at low function indices (< 128) so hot outlined calls encode as 2 bytes.
          (stub-specs (xa-be-wasm-stub-specs))
          (r0 (xa-be-wasm-reg-named stub-specs nimp mc0c))

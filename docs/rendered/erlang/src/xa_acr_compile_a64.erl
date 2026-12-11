@@ -1891,7 +1891,7 @@ xa_acr_compile_a64_obj_cli() ->
     FilePath = maps:get("file", Opts, nil),
     LibP = (not al_null(maps:get("lib", Opts, nil))),
     LibPfx = maps:get("lib-prefix", Opts, nil),
-    O2 = (not al_null(maps:get("o2", Opts, nil))),
+    O2 = maps:get("o2", Opts, nil),
     _Chk1 = case (is_list(OutObj) andalso (al_len(OutObj) > 0)) of
         true -> true;
         false -> error("xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>")

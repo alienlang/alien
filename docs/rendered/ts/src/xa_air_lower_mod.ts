@@ -4765,11 +4765,12 @@ export function xaAirLScanCmod(cmod0: unknown, topFn: unknown, extSigs: unknown)
  * else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
  */
 export function xaAirLLoopOptApply(sd: unknown, cmod: unknown): unknown {
-  const lo = (
+  const lo0 = (
     al_truthy(xaCmodO2P(cmod))
       ? (al_truthy(xaCmodAcrPreemptP(cmod)) ? sym("acr-preempt") : true)
       : null
   );
+  const lo = ((al_truthy(lo0) && al_truthy(xaCmodOptSizeP(cmod))) ? cons(sym("size"), lo0) : lo0);
   const fast = al_equal(xaCmodFpContractKey(cmod), "fp-contract=fast");
   if ((al_truthy(lo) || al_truthy(fast))) {
     return cons(

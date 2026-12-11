@@ -1195,6 +1195,9 @@ pub fn xa_be_wasm_may_grow_p(ins: Val, ng: Val) -> Val {
     let op = xa_air_inst_op(ins).to_string();
     if al_truthy(&(xa_be_wasm_safepoint_p(ins, ng))) {
         true
+    } else if (((op == "call") || (op == "call.u") || (op == "call.rt")) &&
+        (!ng.get(xa_air_v_callee_name(xa_air_inst_args(ins))).is_none())) {
+        None
     } else if ((op == "call.ext.raw") ||
         (op == "l.sys") ||
         (op == "l.store.wb") ||
@@ -2146,7 +2149,8 @@ pub fn xa_be_wasm_lh_collect_insts(insts: Val, ii: Val, n: Val, bi: Val, is_body
             if (!vc.is_none()) {
                 xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 2)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, vc)
             } else {
-                xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, cands)
+                let vc1 = xa_be_wasm_lh_match_v128(ins, ii, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands);
+                xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, (if vc1.is_none() { cands } else { vc1 }))
             }
         } else if (!((op == "l.loadx") || (op == "l.storex"))) {
             xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vp_pos, cands)

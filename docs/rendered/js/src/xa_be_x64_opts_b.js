@@ -95,6 +95,7 @@ function xaBeX64MvUserCallP(tgt) {
               case "rt_f64_box":
               case "rt_f64_box_slow":
               case "rt_f64_unbox":
+              case "rt_f64_from_i64_u":
               case "rt_i64_to_val":
               case "rt_u64_to_val":
               case "rt_val_to_i64":
@@ -5955,7 +5956,14 @@ function xaBeX64CompactRawFrame(ir, airFn, fr, noguardP, hasFpGetP) {
   const singleRetP = (al_truthy(noguardP) ? xaBeX64SingleRetFnP(airFn) : null);
   const ir1 = (
     al_truthy(singleRetP)
-      ? xaBeX64PostPeepRawOpts(ir0, (al_truthy(noTcP) ? al_bool((!al_truthy(isRtFn))) : null), true)
+      ? xaBeX64PostPeepRawOpts(ir0, (
+        al_truthy(noTcP)
+          ? (
+            al_bool((!al_truthy(isRtFn))) &&
+            al_bool((!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(airFn), "opt-size")))))
+          )
+          : null
+      ), true)
       : ir0
   );
   const res = (

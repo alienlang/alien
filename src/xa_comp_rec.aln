@@ -2709,12 +2709,13 @@
       (xa-air-wproof-l-check-pre-ipa (cdr fns)
         (cons (if (null (xa-air-wproof-calls-of fn)) fn (xa-air-wproof-l-check fn)) acc)))))
 
-;; Run pre-IPA W13-C demotion, module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA, and x86-64 `"sv-nomv"` promotion
-;; before post-PTW passes (which also run the final `xa-air-wproof-l-check` after `pwf`/`id-tramp`).
+;; Run pre-IPA W13-C demotion, module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA, post-loop read-only leaf-loop
+;; inlining, and x86-64 `"sv-nomv"` promotion before post-PTW passes.
 (def xa-air-ptw-post-fns-data (fns mod-data)
   (let* ((fns0 (xa-air-wproof-l-check-pre-ipa fns nil))
          (fns1 (xa-air-ipa-len-range-l-mod fns0 mod-data))
-         (fns2 (xa-air-ipa-svnm-promote-x64 fns1))
+         (fns1b (xa-air-opt-l-inline-ro-loop-fns fns1))
+         (fns2 (xa-air-ipa-svnm-promote-x64 fns1b))
          (ro-fns (xa-air-pwf-ro-fns fns2 (map))))
     (xa-air-ptw-post-fns-ro fns2 ro-fns nil)))
 

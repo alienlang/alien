@@ -3204,7 +3204,9 @@ func xaAirLLowerDef(_ defItem: Any?, _ st: Any?) -> Any? {
 func xaAirLDefFnAttrs(_ defItem: Any?, _ retcnt: Any?) -> Any? {
     let tag = (xaListLen(defItem) > 14 ? nth(14, defItem) : nil)
     let fast = (pairp(tag) && tag.0 == "fp-contract-fast")
-    let lo = (fast != nil ? tag.1 : tag)
+    let lo1 = (fast != nil ? tag.1 : tag)
+    let sz = (pairp(lo1) && lo1.0 == "size")
+    let lo = (sz != nil ? lo1.1 : lo1)
     let a0 = ({
         if lo == "no-vec" {
             return ["loop-opt", "no-loop-vec"]
@@ -3216,7 +3218,8 @@ func xaAirLDefFnAttrs(_ defItem: Any?, _ retcnt: Any?) -> Any? {
             return nil
         }
     }())
-    let a = (fast != nil ? ("fp-contract-fast", a0) : a0)
+    let a1 = (sz != nil ? ("opt-size", a0) : a0)
+    let a = (fast != nil ? ("fp-contract-fast", a1) : a1)
     if retcnt < 0 {
         return ("var-results", a)
     } else {

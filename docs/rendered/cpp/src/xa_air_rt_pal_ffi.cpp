@@ -569,6 +569,68 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
     ),
     sexp(
       al_sym("routine"),
+      "rt_ffi_cbytes_to_val",
+      sexp(sexp(al_sym("p"), al_sym("i64")), sexp(al_sym("n"), al_sym("i64"))),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2}),
+        sexp(al_sym("tailcall"), "rt_ffi_sb_cap_val")
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("or"),
+          sexp(al_sym("<"), al_sym("n"), int64_t{0}),
+          sexp(al_sym(">"), al_sym("n"), int64_t{1073741824})
+        ),
+        sexp(
+          al_sym("progn"),
+          sexp(al_sym("call-void"), "rt_ffi_trap_msg", sexp(al_sym("data"), "rt_d_ffi_oob")),
+          sexp(al_sym("ret"), sexp(nullptr))
+        )
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("=="), al_sym("n"), int64_t{0}),
+        sexp(al_sym("tailcall"), "rt_str_alloc", int64_t{0})
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("=="), al_sym("p"), int64_t{0}),
+        sexp(
+          al_sym("progn"),
+          sexp(al_sym("call-void"), "rt_ffi_trap_msg", sexp(al_sym("data"), "rt_d_ffi_null_ptr")),
+          sexp(al_sym("ret"), sexp(nullptr))
+        )
+      ),
+      sexp(
+        al_sym("let*"),
+        sexp(
+          sexp(al_sym("s"), al_sym("val"), sexp(al_sym("call"), "rt_str_alloc", al_sym("n"))),
+          sexp(
+            al_sym("dst"),
+            al_sym("i64"),
+            sexp(
+              al_sym("+"),
+              sexp(al_sym("-"), sexp(al_sym("val->i64"), al_sym("s")), int64_t{2}),
+              int64_t{16}
+            )
+          )
+        ),
+        sexp(
+          al_sym("memcpy"),
+          sexp(al_sym("i64->ptr"), al_sym("dst")),
+          sexp(al_sym("i64->ptr"), al_sym("p")),
+          al_sym("n")
+        ),
+        sexp(al_sym("ret"), al_sym("s"))
+      )
+    ),
+    sexp(
+      al_sym("routine"),
       "rt_ffi_val_to_cstr_buf",
       sexp(sexp(al_sym("v"), al_sym("val"))),
       al_sym("->"),

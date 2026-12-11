@@ -1939,7 +1939,7 @@ func xaAcrCompileA64ObjCli() any {
 	filePath := alGet(opts, "file")
 	libP := (!(alGet(opts, "lib") == nil))
 	libPfx := alGet(opts, "lib-prefix")
-	o2 := (!(alGet(opts, "o2") == nil))
+	o2 := alGet(opts, "o2")
 	_chk1 := func() any { if (stringp(outObj) && (alLen(outObj) > 0)) { return true }; return func() any { panic("xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>") }() }()
 	_chk2 := func() any { if (stringp(filePath) && (alLen(filePath) > 0)) { return true }; return func() any { panic("xa-acr-compile-a64-obj-cli: missing --file <path.aln>") }() }()
 	_chk3 := xaAcrA64CheckObjTarget(tgt)

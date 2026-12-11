@@ -257,7 +257,10 @@ function xaFfiAtomicParamTypeValidP(ty) {
               al_equal(ty, "f64") ||
               (
                 al_equal(ty, "f32") ||
-                (al_equal(ty, "bool") || (al_equal(ty, "c-ptr") || al_equal(ty, "c-str")))
+                (
+                  al_equal(ty, "bool") ||
+                  (al_equal(ty, "c-ptr") || (al_equal(ty, "c-str") || al_equal(ty, "c-bytes")))
+                )
               )
             )
           )
@@ -332,7 +335,7 @@ function xaFfiTypeToAlienNorm(ty) {
     return "f64";
   } else if (al_equal(ty, "bool")) {
     return "bool";
-  } else if (al_equal(ty, "c-str")) {
+  } else if ((al_equal(ty, "c-str") || al_equal(ty, "c-bytes"))) {
     return "str";
   } else {
     return 0n;
@@ -385,7 +388,7 @@ function xaFfiAlienTypeCompatP(ffiTy, normTy, rawTy, isRetP) {
     return al_equal(normTy, "f64");
   } else if (al_equal(ffiTy, "bool")) {
     return al_equal(normTy, "bool");
-  } else if (al_equal(ffiTy, "c-str")) {
+  } else if ((al_equal(ffiTy, "c-str") || al_equal(ffiTy, "c-bytes"))) {
     return al_equal(normTy, "str");
   } else {
     return null;
@@ -411,8 +414,8 @@ function xaFfiParseCFnType(raw, ctx) {
     } else {
       const ps = xaFfiParseParamsLoopOpts(rawPs, null, null, (ctx + " c-fn"), null, true);
       const rty = xaFfiTypeTok(rawRet);
-      if (al_equal(rty, "c-str")) {
-        throw new Error(("FFI error in " + (ctx + ": c-str is param-only and disallowed as c-fn return type")));
+      if ((al_equal(rty, "c-str") || al_equal(rty, "c-bytes"))) {
+        throw new Error(("FFI error in " + (ctx + (": " + (rty + " is param-only and disallowed as c-fn return type")))));
       } else if ((xaFfiRetTypeValidP(rty) === null)) {
         throw new Error(("FFI error in " + (ctx + (": invalid c-fn return type " + al_str(rawRet)))));
       } else {
@@ -448,6 +451,8 @@ function xaFfiParseParamsLoopOpts(ps, seen, acc, ctx, allowCfn, inCfn) {
         const ty = xaFfiTypeTok(rawTy);
         if (al_equal(ty, "void")) {
           throw new Error(("FFI error in " + (ctx + ": void is only allowed as a return type")));
+        } else if ((al_equal(ty, "c-bytes") && (al_truthy(allowCfn) || al_truthy(inCfn)))) {
+          throw new Error(("FFI error in " + (ctx + ": c-bytes is only supported in export-c parameters in v1")));
         } else if ((xaFfiAtomicParamTypeValidP(ty) === null)) {
           throw new Error(("FFI error in " + (ctx + (": invalid FFI parameter type " + al_str(rawTy)))));
         } else {
@@ -551,8 +556,8 @@ function xaFfiParseExtern(form) {
       const ctx = ("extern-c " + al_str(anameSym));
       const params = xaFfiParseParamsLoopOpts(rawPs, null, null, ctx, true, null);
       const rty = xaFfiTypeTok(rawRet);
-      if (al_equal(rty, "c-str")) {
-        throw new Error(("FFI error in " + (ctx + ": c-str is param-only and disallowed as return type in v1")));
+      if ((al_equal(rty, "c-str") || al_equal(rty, "c-bytes"))) {
+        throw new Error(("FFI error in " + (ctx + (": " + (rty + " is param-only and disallowed as return type in v1")))));
       } else if ((xaFfiRetTypeValidP(rty) === null)) {
         throw new Error(("FFI error in " + (ctx + (": invalid FFI return type " + al_str(rawRet)))));
       } else {
@@ -636,8 +641,8 @@ function xaFfiParseExport(form) {
       const ctx = ("export-c " + cSym);
       const params = xaFfiParseParamsLoopOpts(rawPs, null, null, ctx, null, null);
       const rty = xaFfiTypeTok(rawRet);
-      if (al_equal(rty, "c-str")) {
-        throw new Error(("FFI error in " + (ctx + ": c-str is param-only and disallowed as return type in v1")));
+      if ((al_equal(rty, "c-str") || al_equal(rty, "c-bytes"))) {
+        throw new Error(("FFI error in " + (ctx + (": " + (rty + " is param-only and disallowed as return type in v1")))));
       } else if ((xaFfiRetTypeValidP(rty) === null)) {
         throw new Error(("FFI error in " + (ctx + (": invalid FFI return type " + al_str(rawRet)))));
       } else {
@@ -675,8 +680,8 @@ function xaFfiParseCallback(form) {
       const ctx = ("ffi-callback " + al_str(afnSym));
       const params = xaFfiParseParamsLoopOpts(rawPs, null, null, ctx, null, true);
       const rty = xaFfiTypeTok(rawRet);
-      if (al_equal(rty, "c-str")) {
-        throw new Error(("FFI error in " + (ctx + ": c-str is param-only and disallowed as return type in v1")));
+      if ((al_equal(rty, "c-str") || al_equal(rty, "c-bytes"))) {
+        throw new Error(("FFI error in " + (ctx + (": " + (rty + " is param-only and disallowed as return type in v1")))));
       } else if ((xaFfiRetTypeValidP(rty) === null)) {
         throw new Error(("FFI error in " + (ctx + (": invalid FFI return type " + al_str(rawRet)))));
       } else {
@@ -2123,6 +2128,8 @@ function xaFfiTypeToC99(ty) {
     return "void *";
   } else if (al_equal(ty, "c-str")) {
     return "const char *";
+  } else if (al_equal(ty, "c-bytes")) {
+    return "const uint8_t *";
   } else if (al_equal(ty, "void")) {
     return "void";
   } else {
@@ -2375,9 +2382,16 @@ function xaFfiC99ParamsLoopCb(ps, idx, seen, cbMap, acc) {
     const p = head(ps);
     const pnm0 = xaFfiCParamName(head(p), idx);
     const pnm = xaFfiC99DedupParam(pnm0, idx, seen);
-    const nseen = mapPut(seen, pnm, true);
+    const nseen0 = mapPut(seen, pnm, true);
+    const isCb = al_equal(tail(p), "c-bytes");
+    const lnm = (al_truthy(isCb) ? xaFfiC99DedupParam((pnm + "_len"), idx, nseen0) : "");
+    const nseen = (al_truthy(isCb) ? mapPut(nseen0, lnm, true) : nseen0);
     const cty = xaFfiTypeToC99WithCb(tail(p), cbMap);
-    const decl = xaFfiC99Decl(cty, pnm);
+    const decl = (
+      al_truthy(isCb)
+        ? (xaFfiC99Decl("const uint8_t *", pnm) + (", " + xaFfiC99Decl("size_t", lnm)))
+        : xaFfiC99Decl(cty, pnm)
+    );
     const nacc = ((idx === 0n) ? decl : (acc + (", " + decl)));
     return xaFfiC99ParamsLoopCb(tail(ps), al_wrap((idx + 1n)), nseen, cbMap, nacc);
   }
@@ -2769,7 +2783,17 @@ function xaFfiClassifyIndep8Loop(ps, idx, gpr, fpr, stkOff, maxGpr, acc) {
     const ty = xaFfiParamTyOf(head(ps));
     const sz = xaFfiTypeSize(ty);
     const isFpr = xaFfiTypeIsFprP(ty);
-    if ((al_truthy(isFpr) && (fpr < 8n))) {
+    if (al_equal(ty, "c-bytes")) {
+      const pCls = ((gpr < maxGpr) ? "gpr" : "stack");
+      const pSlot = ((gpr < maxGpr) ? gpr : stkOff);
+      const g1 = ((gpr < maxGpr) ? al_wrap((gpr + 1n)) : gpr);
+      const s1 = ((gpr < maxGpr) ? stkOff : al_wrap((stkOff + 8n)));
+      const lCls = ((g1 < maxGpr) ? "gpr" : "stack");
+      const lSlot = ((g1 < maxGpr) ? g1 : s1);
+      const g2 = ((g1 < maxGpr) ? al_wrap((g1 + 1n)) : g1);
+      const s2 = ((g1 < maxGpr) ? s1 : al_wrap((s1 + 8n)));
+      return xaFfiClassifyIndep8Loop(tail(ps), al_wrap((idx + 1n)), g2, fpr, s2, maxGpr, cons([idx, "cbytes", cons(pCls, pSlot), cons(lCls, lSlot)], acc));
+    } else if ((al_truthy(isFpr) && (fpr < 8n))) {
       return xaFfiClassifyIndep8Loop(tail(ps), al_wrap((idx + 1n)), gpr, al_wrap((fpr + 1n)), stkOff, maxGpr, cons([idx, "fpr", fpr, sz], acc));
     } else if (((isFpr === null) && (gpr < maxGpr))) {
       return xaFfiClassifyIndep8Loop(tail(ps), al_wrap((idx + 1n)), al_wrap((gpr + 1n)), fpr, stkOff, maxGpr, cons([idx, "gpr", gpr, sz], acc));
@@ -2788,7 +2812,17 @@ function xaFfiClassifyAppleA64Loop(ps, idx, gpr, fpr, stkOff, nfixed, acc) {
     const sz = xaFfiTypeSize(ty);
     const isFpr = xaFfiTypeIsFprP(ty);
     const isVar = (al_bool((nfixed > 0n)) && al_bool((idx >= nfixed)));
-    if (al_truthy(isVar)) {
+    if (al_equal(ty, "c-bytes")) {
+      const pCls = ((gpr < 8n) ? "gpr" : "stack");
+      const pOff = ((gpr < 8n) ? gpr : xaFfiAlignUp(stkOff, 8n));
+      const g1 = ((gpr < 8n) ? al_wrap((gpr + 1n)) : gpr);
+      const s1 = ((gpr < 8n) ? stkOff : al_wrap((pOff + 8n)));
+      const lCls = ((g1 < 8n) ? "gpr" : "stack");
+      const lOff = ((g1 < 8n) ? g1 : xaFfiAlignUp(s1, 8n));
+      const g2 = ((g1 < 8n) ? al_wrap((g1 + 1n)) : g1);
+      const s2 = ((g1 < 8n) ? s1 : al_wrap((lOff + 8n)));
+      return xaFfiClassifyAppleA64Loop(tail(ps), al_wrap((idx + 1n)), g2, fpr, s2, nfixed, cons([idx, "cbytes", cons(pCls, pOff), cons(lCls, lOff)], acc));
+    } else if (al_truthy(isVar)) {
       const off = xaFfiAlignUp(stkOff, 8n);
       return xaFfiClassifyAppleA64Loop(tail(ps), al_wrap((idx + 1n)), gpr, fpr, al_wrap((off + 8n)), nfixed, cons([idx, "stack", off, 8n], acc));
     } else if ((al_truthy(isFpr) && (fpr < 8n))) {

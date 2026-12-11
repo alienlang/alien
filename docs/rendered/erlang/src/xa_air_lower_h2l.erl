@@ -1611,7 +1611,8 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                                         (Rtn =:= "rt_b_f64_fma") orelse
                                                         (Rtn =:= "rt_b_f32_fma") orelse
                                                         (Rtn =:= "rt_b_f64_sqrt") orelse
-                                                        (Rtn =:= "rt_b_f64")) of
+                                                        (Rtn =:= "rt_b_f64") orelse
+                                                        (Rtn =:= "rt_b_f64_i64")) of
                                                         true -> "f64";
                                                         false -> case ((Rtn =:= "rt_b_make_map") orelse
                                                             (Rtn =:= "rt_b_map_put") orelse

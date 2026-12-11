@@ -671,27 +671,35 @@
              (t nil))))
     (if (null clone) nil (xa-be-x64-leaf-emit-tramp-td c-sym flbl params ret-ty (xa-ffi-exp-on-error d) clone td))))
 
-;; Tail-recursively emit each export's trampoline (the leaf entry when idx proves it, else the general one), flattened.
-(def xa-be-x64-emit-export-c-tramps-loop (exps lib-pfx td fn-lbl-map idx acc)
+;; Tail-recursively emit each export's trampoline (with shared cold TC/gs helper outlining when `out-p`).
+(def xa-be-x64-emit-export-c-tramps-loop-opt (exps lib-pfx td fn-lbl-map idx out-p acc)
   (if (null exps)
-    (xa-obj-flatten-irs-rev (reverse acc) nil)
+    (let ((base (xa-obj-flatten-irs-rev (reverse acc) nil)))
+      (if out-p
+        (xa-append-fast base (xa-be-x64-tramp-shared-helpers (and (not (null td)) (xa-tgt-tc-r15-p td))))
+        base))
     (let* ((d (car exps))
            (flbl (xa-obj-resolve-fn-lbl (xa-ffi-exp-alien-fn d) fn-lbl-map))
            (lir (if (null idx) nil (xa-be-x64-leaf-tramp-try d flbl idx td)))
            (r15-gen (and (null lir) (not (null td)) (xa-tgt-tc-r15-p td) (not (xa-tgt-win64-abi-p td))))
            (tir (if (null lir)
-                  (let ((g (xa-be-x64-emit-export-c-tramp-lbl-td d lib-pfx flbl td)))
+                  (let ((g (xa-be-x64-emit-export-c-tramp-lbl-td-opt d lib-pfx flbl td out-p)))
                     (if r15-gen (xa-be-x64-leaf-patch-r15-err g (xa-ffi-exp-c-sym d) 0 nil) g))
                   lir)))
-      (xa-be-x64-emit-export-c-tramps-loop (cdr exps) lib-pfx td fn-lbl-map idx (cons tir acc)))))
+      (xa-be-x64-emit-export-c-tramps-loop-opt (cdr exps) lib-pfx td fn-lbl-map idx out-p (cons tir acc)))))
+
+;; Legacy wrapper for `xa-be-x64-emit-export-c-tramps-loop-opt`.
+(def xa-be-x64-emit-export-c-tramps-loop (exps lib-pfx td fn-lbl-map idx acc)
+  (xa-be-x64-emit-export-c-tramps-loop-opt exps lib-pfx td fn-lbl-map idx nil acc))
 
 ;; Emit the export-c trampolines of an x86-64 relocatable object for target td: on x86-64 Linux --lib objects every
-;; qualifying export gets the TC-free leaf entry in front of its general trampoline. funcs and irs are the user
-;; AIR-L functions and their compiled IR lists, in the same order.
+;; qualifying export gets the TC-free leaf entry in front of its general trampoline, and non-Win64 objects share
+;; outlined cold TC save/restore and `gs:` restore helpers across exports.
 (def xa-be-x64-emit-export-c-tramps-td (exps lib-pfx td fn-lbl-map lib-p funcs irs)
-  (xa-be-x64-emit-export-c-tramps-loop exps lib-pfx td fn-lbl-map
-    (if (and lib-p (xa-be-x64-leaf-target-p td)) (xa-be-x64-leaf-index funcs irs (map)) nil)
-    nil))
+  (let ((out-p (and (pairp exps) (not (and (not (null td)) (xa-tgt-win64-abi-p td))))))
+    (xa-be-x64-emit-export-c-tramps-loop-opt exps lib-pfx td fn-lbl-map
+      (if (and lib-p (xa-be-x64-leaf-target-p td)) (xa-be-x64-leaf-index funcs irs (map)) nil)
+      out-p nil)))
 
 ;; Run the machine-level leaf clone of the self-test function "f" (clone label .Lleaf_t) with tagged registers fixr.
 (def xa-be-x64-leaf-st-clone (ir fixr ret-ty)
@@ -1008,8 +1016,8 @@
     (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
     (list 21)))
 
-;; Emit x86-64 library lifecycle wrappers for target descriptor td (SysV, Android-x64 tc-r15, Win64).
-(def xa-be-x64-emit-lib-lifecycle-wrappers-td (lib-pfx td)
+;; Emit x86-64 library lifecycle wrappers for target descriptor td with optional R2 ext-bytes exports (`eb-p`).
+(def xa-be-x64-emit-lib-lifecycle-wrappers-td-opt (lib-pfx td eb-p)
   (let* ((pfx (if (stringp lib-pfx) lib-pfx ""))
          (win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
          (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td))))
@@ -1025,7 +1033,7 @@
       (tc-r15-p
        (xa-append-fast
          (xa-append-fast
-           (xa-be-x64-emit-eb-lifecycle-wrappers pfx)
+           (if eb-p (xa-be-x64-emit-eb-lifecycle-wrappers pfx) nil)
            (list
              (list 0 (cat pfx "alien_abi_version")) (list 4 0 1) (list 21)
              (list 0 (cat pfx "alien_lib_init")) (list 7 "rt_lib_init")
@@ -1033,7 +1041,11 @@
              (list 0 (cat pfx "alien_lib_shutdown")) (list 7 "rt_lib_shutdown")
              (list 0 (cat pfx "alien_last_error")) (list 7 "rt_lib_last_error")))
          (xa-be-x64-emit-tc-r15-lib-helpers)))
-      (t (xa-be-x64-emit-lib-lifecycle-wrappers lib-pfx)))))
+      (t (xa-be-x64-emit-lib-lifecycle-wrappers-opt lib-pfx eb-p)))))
+
+;; Emit x86-64 library lifecycle wrappers for target descriptor td (SysV, Android-x64 tc-r15, Win64).
+(def xa-be-x64-emit-lib-lifecycle-wrappers-td (lib-pfx td)
+  (xa-be-x64-emit-lib-lifecycle-wrappers-td-opt lib-pfx td t))
 
 ;; Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64).
 (def xa-be-x64-emit-x64-c-main-td (entry-fn-lbl td nursery-bytes)
