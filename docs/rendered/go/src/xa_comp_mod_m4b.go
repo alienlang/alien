@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 216 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 214 fns, 0 structs | 21 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -172,24 +172,6 @@ func xaQsMinCells() any {
 // Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
 func xaQsPrefaultP(ncells any) any {
 	return (ncells >= 65536)
-}
-
-// True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
-func xaQsMarkerP(hd any) any {
-	return alAnd(
-		symbolp(hd),
-		func() any {
-			return alAnd(
-				(!(hd == nil)),
-				func() any {
-					return func() any {
-						s := alStr(hd)
-						return (alEqual(s, "__xa_vec_lit") || alEqual(s, "__xa_map_lit"))
-					}()
-				},
-			)
-		},
-	)
 }
 
 // Count the cons cells of the quoted data on the work stack `stk` while every atom has a static encoding (nil,
@@ -1373,9 +1355,8 @@ func xaAirM4bParFusedLowerLoop(hfuncs any, dataKinds any, bcloTbl any, jitP any,
 	if (hfuncs == nil) {
 		return []any{reverse(acc), jitP, bcloSeen, bcloAcc, rtAcc}
 	} else {
-		afn1 := xaAirOptHFnDk(alHead(hfuncs), dataKinds)
-		afn2 := xaAirOptKdApplyOne(xaAirH2lFnWithData(afn1, dataKinds), kdCtx)
-		afn3 := xaAirOptLFn(afn2)
+		it := alHead(hfuncs)
+		afn3 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirOptLFnPost(xaAirOptKdApplyOne(alTail(it), kdCtx)) }; return xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx)) }()
 		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
 		blks := xaAirFnBlocks(afn3)
 		nb := xaAirVNblks(blks)
@@ -1468,9 +1449,8 @@ func xaAirM4bParFusedStreamLoop(hfuncs any, dataKinds any, fnLblMap any, dataMap
 	if (hfuncs == nil) {
 		return []any{mod, sst, sdefs, jitP, bcloSeen, bcloAcc, rtAcc}
 	} else {
-		afn1 := xaAirOptHFnDk(alHead(hfuncs), dataKinds)
-		afn2 := xaAirOptKdApplyOne(xaAirH2lFnWithData(afn1, dataKinds), kdCtx)
-		afn3 := xaAirOptLFn(afn2)
+		it := alHead(hfuncs)
+		afn3 := func() any { if alEq(alHead(it), alSym("ptw-l")) { return xaAirOptLFnPost(xaAirOptKdApplyOne(alTail(it), kdCtx)) }; return xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(it, dataKinds), dataKinds), kdCtx)) }()
 		afn4 := func() any { if (pctx == nil) { return afn3 }; return xaAirAttachProfFidOne(afn3, alHead(pctx), alTail(pctx)) }()
 		blks := xaAirFnBlocks(afn3)
 		nb := xaAirVNblks(blks)
@@ -2669,9 +2649,9 @@ func xaAirHfnBlksWeight(blks any, i any, n any, acc any) any {
 	}
 }
 
-// Compute total AIR instruction weight for an already-lowered AIR-H function.
+// Compute total AIR instruction weight for an already-lowered AIR-H function (or `'ptw-l` pre-lowered entry).
 func xaAirHfnWeight(afn any) any {
-	blks := xaAirFnBlocks(afn)
+	blks := xaAirFnBlocks(func() any { if alEq(alHead(afn), alSym("ptw-l")) { return alTail(afn) }; return afn }())
 	return xaAirHfnBlksWeight(blks, 0, alLen(blks), 1)
 }
 
@@ -2777,11 +2757,12 @@ func xaAirWeightHfnsOrigLoop(hfns any, wmap any, acc any) any {
 		return reverse(acc)
 	} else {
 		f := alHead(hfns)
-		w0 := alGet(wmap, xaAirFnName(f))
+		af := func() any { if alEq(alHead(f), alSym("ptw-l")) { return alTail(f) }; return f }()
+		w0 := alGet(wmap, xaAirFnName(af))
 		return xaAirWeightHfnsOrigLoop(
 			alTail(hfns),
 			wmap,
-			alCons(alCons(func() any { if (w0 == nil) { return xaAirHfnWeight(f) }; return w0 }(), f), acc),
+			alCons(alCons(func() any { if (w0 == nil) { return xaAirHfnWeight(af) }; return w0 }(), f), acc),
 		)
 	}
 }
@@ -4561,17 +4542,20 @@ func xaAirM4bFinishUnifiedJit(cmodp any, topFn any, userTasks any, topTask any, 
 // running a pending deferred type check `chk` inside the codegen wave.
 func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData any, chk any) any {
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
-	fnLblMap1 := xaAirRegLiftedLamsLoop(hfuncs, fnLblMap0, 0)
-	cmod0b := xaAirEmitLamClos(hfuncs, fnLblMap1, topFn, cmod0)
-	fnLblMap := xaBeX64FpxLabelMap(fnLblMap1)
-	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
 	wcr := xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, map[any]any{}))
 	dataKinds := alTail(wcr)
 	kdCtx := xaAirOptKdCollectSeeds(alHead(wcr), modData)
+	ptw := func() any { if (prof == nil) { return xaAirPwfPtwParPrep(alHead(wcr), dataKinds, modData, fnLblMap0) }; return []any{alHead(wcr), nil, nil} }()
+	regFns := func() any { if (nth(2, ptw) == nil) { return hfuncs }; return xaAppendFast(hfuncs, nth(2, ptw)) }()
+	fnLblMap1 := xaAirRegLiftedLamsLoop(regFns, fnLblMap0, 0)
+	cmod0b := xaAirEmitLamClos(regFns, fnLblMap1, topFn, cmod0)
+	fnLblMap := xaBeX64FpxLabelMap(fnLblMap1)
+	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
 	cmodp := xaAirPreinternDataLoop(modData, cmod0b)
-	fSp := xaAirSplitTopFn(alHead(wcr), topFn, xaCmodXcmfuns(cmodp), nil, nil)
-	uHfns := alHead(fSp)
-	topHfns := alTail(fSp)
+	fSp := xaAirSplitTopFn(nth(0, ptw), topFn, xaCmodXcmfuns(cmodp), nil, nil)
+	lSp := func() any { if (nth(1, ptw) == nil) { return alCons(nil, nil) }; return xaAirSplitTopFn(nth(1, ptw), topFn, xaCmodXcmfuns(cmodp), nil, nil) }()
+	uHfns := func() any { if (alHead(lSp) == nil) { return alHead(fSp) }; return xaAppendFast(alHead(fSp), xaAirPwfPtwTag(alHead(lSp), nil)) }()
+	topHfns := func() any { if (alTail(lSp) == nil) { return alTail(fSp) }; return xaAppendFast(alTail(fSp), xaAirPwfPtwTag(alTail(lSp), nil)) }()
 	hjit := xaAirM4bHfuncsJitP(hfuncs)
 	bcloTbl := func() any { if alTruthy(hjit) { return nil }; return xaAirRtBcloTable() }()
 	cmodBclos0 := func() any { if alTruthy(hjit) { return nil }; return xaAirM4bCmodBclosTbl(cmodp, bcloTbl) }()
@@ -4991,7 +4975,27 @@ func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any, chk any) any {
 	wpP := alAnd(
 		(sb == nil),
 		func() any {
-			return alAnd((nF0 >= 64), func() any { return xaAirWproofModuleProposalsP(cmod0) })
+			return alAnd(
+				(nF0 >= 64),
+				func() any {
+					return alOr(
+						xaAirWproofModuleProposalsP(cmod0),
+						func() any {
+							return alAnd(
+								xaCmodO2P(cmod0),
+								func() any {
+									return alAnd(
+										(prof == nil),
+										func() any {
+											return alAnd((nF0 <= 2048), func() any { return xaAirPwfUtblPvecP(xaCmodUtbl(cmod0)) })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
 		},
 	)
 	parFusedP := ((sb == nil) && (nF0 >= 64) && (wpP == nil))
@@ -5176,15 +5180,6 @@ func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any, chk any) any {
 		hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
 		return xaAirM4bFinishHmod(cmod0, topFn, prof, inlineP, noInl, hmod)
 	}
-}
-
-// Module-wide route for a module with W13-C proof proposals: lower every def with `xa-air-m4b-lower-defs-par` (no
-// chunk-local H2L) and finish through `xa-air-m4b-finish-hmod-par`, whose certifier hook sees the whole list.
-func xaAirM4bWproofRoute(cmod any, topFn any, prof any, chk any) any {
-	sr := xaAirLScanCmod(cmod, topFn, nil)
-	sigs := func() any { if alTruthy(xaAirErrP(sr)) { return func() any { panic(alTail(sr)) }() }; return nth(0, alTail(sr)) }()
-	hd := xaAirM4bLowerDefsPar(nth(1, alTail(sr)), sigs, topFn, xaAirLCmodPureCloP(cmod, true))
-	return xaAirM4bFinishHmodPar(cmod, topFn, prof, alHead(hd), alTail(hd), chk)
 }
 
 // Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.

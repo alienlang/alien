@@ -1467,3 +1467,175 @@
 (def xa-air-opt-l-sr (fn)
   (let ((sr (xa-air-opt-l-sr-core (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-blkidx fn))))
     (if (null (cdr sr)) fn (xa-air-opt-rebuild-fn fn (car sr)))))
+
+
+;; True when some entry block parameter of `ps` has type `"val"`.
+(def- xa-air-pwf-ptw-val-param-p (ps)
+  (cond ((null ps) nil) ((equal (str (xa-air-v-param-type (car ps))) "val") t) (t (xa-air-pwf-ptw-val-param-p (cdr ps)))))
+
+;; Cheap AIR-H header screen matching `xa-air-ptw-analyze-fn` invariants (admitting 1-block AIR-H leaves before H2L).
+(def- xa-air-pwf-ptw-elig-p (fn)
+  (let* ((nm (xa-air-fn-name fn)) (nl (len nm)) (at (xa-air-fn-attrs fn)) (bs (xa-air-fn-blocks fn)))
+    (and (vecp bs) (fx>= (vec-len bs) 1) (xa-air-v-has-attr-p at "loop-opt")
+         (not (xa-air-v-has-attr-p at "entry")) (not (xa-air-v-has-attr-p at "acr-preempt"))
+         (not (xa-air-v-has-attr-p at "wproof-calls")) (not (xa-air-v-has-attr-p at "ffi-export"))
+         (not (and (fx>= nl 5) (string-eq-at nm (fx- nl 5) "__pwf")))
+         (xa-air-pwf-ptw-val-param-p (xa-air-blk-params (vec-ref bs 0))))))
+
+;; Scan AIR-H instructions `i..n-1` for packed-vector FBIP writes and direct call or closure-capture targets.
+(def- xa-air-pwf-ptw-scan-insts (insts i n fb cs)
+  (if (fx>= i n) (cons fb cs)
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (xa-air-pwf-op ins)) (args (xa-air-inst-args ins)))
+      (cond
+        ((equal op "call.rt")
+         (let ((k (xa-air-pwf-rt-kind (xa-air-v-callee-name args))))
+           (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n (or fb (and (not (null k)) (not (eq k 'strbuf)))) cs)))
+        ((or (xa-air-v-call-op-p op) (equal op "h.clo.new"))
+         (let ((cn (xa-air-v-callee-name args)))
+           (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb (if (stringp cn) (cons cn cs) cs))))
+        (t (xa-air-pwf-ptw-scan-insts insts (fx+ i 1) n fb cs))))))
+
+;; Scan AIR-H blocks `b..nb-1` for packed-vector FBIP writes and direct/tailcall/closure targets.
+(def- xa-air-pwf-ptw-scan-blks (blks b nb fb cs)
+  (if (fx>= b nb) (cons fb cs)
+    (let* ((blk (vec-ref blks b)) (ins (xa-air-blk-insts blk)) (ir (xa-air-pwf-ptw-scan-insts ins 0 (xa-air-v-ninsts ins) fb cs))
+           (term (xa-air-blk-term blk))
+           (cn (if (and (not (null term)) (xa-air-v-call-op-p (str (xa-air-term-op term))))
+                 (xa-air-v-callee-name (xa-air-term-args term)) nil)))
+      (xa-air-pwf-ptw-scan-blks blks (fx+ b 1) nb (car ir) (if (stringp cn) (cons cn (cdr ir)) (cdr ir))))))
+
+;; Record `caller` in the reverse-call adjacency map `rev` for each callee in `cs`.
+(def- xa-air-pwf-ptw-add-rev (cs caller rev)
+  (if (null cs) rev
+    (let* ((c (car cs)) (old (get rev c)))
+      (xa-air-pwf-ptw-add-rev (cdr cs) caller (put rev c (cons caller (if (null old) nil old)))))))
+
+;; Single-pass AIR-H module scan: builds `(all-names rev-calls fbip-seeds)` in O(insts).
+(def- xa-air-pwf-ptw-scan-all (fns all-m rev seeds)
+  (if (null fns) (list all-m rev seeds)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (am (put all-m nm t)))
+      (if (not (xa-air-pwf-ptw-elig-p fn)) (xa-air-pwf-ptw-scan-all (cdr fns) am rev seeds)
+        (let* ((bs (xa-air-fn-blocks fn)) (sr (xa-air-pwf-ptw-scan-blks bs 0 (vec-len bs) nil nil)))
+          (xa-air-pwf-ptw-scan-all (cdr fns) am (xa-air-pwf-ptw-add-rev (cdr sr) nm rev) (if (car sr) (cons nm seeds) seeds)))))))
+
+;; Reverse-call BFS from packed-vector FBIP seeds, excluding names whose `<name>__pwf` collides with `all-m` or `flm0`.
+(def- xa-air-pwf-ptw-bfs (wl rev all-m flm0 sel)
+  (if (null wl) sel
+    (let* ((x (car wl)) (tw (cat x "__pwf")))
+      (if (or (has sel x) (has all-m tw) (not (null (xa-sb-get tw flm0)))) (xa-air-pwf-ptw-bfs (cdr wl) rev all-m flm0 sel)
+        (xa-air-pwf-ptw-bfs (xa-rev-prepend (get rev x) (cdr wl)) rev all-m flm0 (put sel x t))))))
+
+;; Partition `fns` into `(ptw-fns . rest-fns)` by membership in `sel`, preserving module order.
+(def- xa-air-pwf-ptw-part (fns sel pacc racc)
+  (if (null fns) (cons (reverse pacc) (reverse racc))
+    (let ((fn (car fns)))
+      (if (has sel (xa-air-fn-name fn)) (xa-air-pwf-ptw-part (cdr fns) sel (cons fn pacc) racc)
+        (xa-air-pwf-ptw-part (cdr fns) sel pacc (cons fn racc))))))
+
+;; True when unique-param list `pu` names a packed-vector base type (or external `!any`).
+(def- xa-air-pwf-pu-pvec-p (pu)
+  (if (not (pairp pu)) nil
+    (let ((x (car pu)))
+      (if (and (stringp x)
+               (or (equal x "i64-vec") (equal x "f64-vec") (equal x "i32-vec")
+                   (equal x "f32-vec") (equal x "u8-vec") (equal x "!any")))
+        t (xa-air-pwf-pu-pvec-p (cdr pu))))))
+
+;; True when any function in `ks` declares a packed-vector `!`-parameter in `utbl`.
+(def- xa-air-pwf-utbl-ks-p (ks utbl)
+  (if (null ks) nil
+    (let ((ent (xa-sb-get-val (car ks) utbl)))
+      (if (and (pairp ent) (xa-air-pwf-pu-pvec-p (car ent))) t (xa-air-pwf-utbl-ks-p (cdr ks) utbl)))))
+
+;; True when `utbl` declares at least one packed-vector `!`-parameter (fast-skips `!strbuf`/`!vec`/`!map`-only modules).
+(def xa-air-pwf-utbl-pvec-p (utbl)
+  (if (not (xa-uq-utbl-nonempty-p utbl)) nil
+    (xa-air-pwf-utbl-ks-p (if (xa-sb-has-p " ?saw_fnmeta" utbl) (xa-sb-get-val " ?uq_pfns" utbl) (map-keys utbl)) utbl)))
+
+;; Map of newly emitted twin names in `fns` (names absent from `all-m`), plus `nm -> fn` lookup from `pre`.
+(def- xa-air-pwf-ptw-fn-map (fns acc)
+  (if (null fns) acc (xa-air-pwf-ptw-fn-map (cdr fns) (put acc (xa-air-fn-name (car fns)) (car fns)))))
+
+;; Mark twin `nm` and every callee in `cs` that is also in `twm` as chained twins in `acc`.
+(def- xa-air-pwf-ptw-mark-cs (cs nm twm acc)
+  (if (null cs) acc
+    (let ((c (car cs)))
+      (xa-air-pwf-ptw-mark-cs (cdr cs) nm twm (if (has twm c) (put (put acc nm t) c t) acc)))))
+
+;; Keep only twins participating in a multi-callee/recursive twin call edge (drops standalone single-fn self-loops).
+(def- xa-air-pwf-ptw-chained (fns twm acc)
+  (if (null fns) acc
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)))
+      (if (not (has twm nm)) (xa-air-pwf-ptw-chained (cdr fns) twm acc)
+        (let* ((bs (xa-air-fn-blocks fn)) (sr (xa-air-pwf-ptw-scan-blks bs 0 (vec-len bs) nil nil)))
+          (xa-air-pwf-ptw-chained (cdr fns) twm (xa-air-pwf-ptw-mark-cs (cdr sr) nm twm acc)))))))
+
+;; Keep wrapped originals for twins in `keep` (restoring unwrapped `prem` fns for dropped standalone twins) and tag
+;; kept twins with `("ipa-owner" orig)` for exact backtraces and `-g` symbols. Returns `(marked-fns . new-twins)`.
+(def- xa-air-pwf-ptw-filter-mark (fns all-m keep prem macc tacc)
+  (if (null fns) (cons (reverse macc) (reverse tacc))
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)))
+      (cond
+        ((has all-m nm)
+         (xa-air-pwf-ptw-filter-mark (cdr fns) all-m keep prem
+           (cons (if (has keep (cat nm "__pwf")) fn (get prem nm)) macc) tacc))
+        ((not (has keep nm)) (xa-air-pwf-ptw-filter-mark (cdr fns) all-m keep prem macc tacc))
+        (t
+         (let* ((at (xa-air-fn-attrs fn)) (nl (len nm))
+                (fn1 (if (and (null (xa-air-v-get-attr at "ipa-owner")) (fx> nl 5) (string-eq-at nm (fx- nl 5) "__pwf"))
+                       (xa-air-mk-fn nm (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+                         (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
+                         (cons (list "ipa-owner" (sub nm 0 (fx- nl 5))) at))
+                       fn)))
+           (xa-air-pwf-ptw-filter-mark (cdr fns) all-m keep prem (cons fn1 macc) (cons fn1 tacc))))))))
+
+;; Set of newly emitted twin names in `fns` (names absent from `all-m`).
+(def- xa-air-pwf-ptw-twin-set (fns all-m acc)
+  (if (null fns) acc
+    (let ((nm (xa-air-fn-name (car fns))))
+      (xa-air-pwf-ptw-twin-set (cdr fns) all-m (if (has all-m nm) acc (put acc nm t))))))
+
+;; Wrap pre-lowered AIR-L functions `lfns` with `'ptw-l` tags so fused M4b workers run only `xa-air-opt-l-fn-post`.
+(def xa-air-pwf-ptw-tag (lfns acc)
+  (if (null lfns) (reverse acc) (xa-air-pwf-ptw-tag (cdr lfns) (cons (cons 'ptw-l (car lfns)) acc))))
+
+;; Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
+;; only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass`,
+;; retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
+(def xa-air-pwf-ptw-par-prep (hfuncs data-kinds mod-data flm0)
+  (let* ((sc (xa-air-pwf-ptw-scan-all hfuncs (map) (map) nil)) (seeds (nth 2 sc)))
+    (if (null seeds) (list hfuncs nil nil)
+      (let* ((all-m (nth 0 sc)) (sel (xa-air-pwf-ptw-bfs seeds (nth 1 sc) all-m flm0 (map))))
+        (if (fx= (map-len sel) 0) (list hfuncs nil nil)
+          (let* ((pt (xa-air-pwf-ptw-part hfuncs sel nil nil)) (pfns (car pt))
+                 (tg (xa-air-opt-par-tag-all pfns 0 nil 0))
+                 (pre (if (or (fx< (nth 1 tg) 16) (fx< (nth 2 tg) 200))
+                        (xa-air-opt-hl-fns-loop pfns data-kinds nil nil)
+                        (let* ((bks (xa-air-opt-par-lpt-buckets (nth 0 tg) (xa-air-choose-nchunks (nth 1 tg) nil)))
+                               (ts (xa-air-opt-par-mk-tasks bks (cons data-kinds nil) nil))
+                               (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-hl-par-chunk ts))))
+                          (xa-air-opt-par-strip-idx (cdr m) nil))))
+                 (mid (xa-air-ptw-mod-pass pre mod-data)))
+            (if (eq mid pre) (list hfuncs nil nil)
+              (let ((keep (xa-air-pwf-ptw-chained mid (xa-air-pwf-ptw-twin-set mid all-m (map)) (map))))
+                (if (fx= (map-len keep) 0) (list hfuncs nil nil)
+                  (let ((mk (xa-air-pwf-ptw-filter-mark mid all-m keep (xa-air-pwf-ptw-fn-map pre (map)) nil nil)))
+                    (list (cdr pt) (car mk) (cdr mk))))))))))))
+
+;; True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
+(def xa-qs-marker-p (hd)
+  (and (symbolp hd)
+       (not (null hd))
+       (let ((s (str hd)))
+         (or (equal s "__xa_vec_lit") (equal s "__xa_map_lit")))))
+
+;; Route a module with pending W-proof proposals or `-O2` packed-vector `!` signatures through AIR-H lowering and
+;; `xa-air-m4b-finish-hmod-par` so `xa-air-wproof-certify-fns-opt` and `xa-air-pwf-ptw-par-prep` both run.
+(def xa-air-m4b-wproof-route (cmod top-fn prof chk)
+  (let* ((sr (xa-air-l-scan-cmod cmod top-fn nil))
+         (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
+         (hd (xa-air-m4b-lower-defs-par (nth 1 (cdr sr)) sigs top-fn (xa-air-l-cmod-pure-clo-p cmod t)))
+         (hf (if (and (xa-cmod-o2-p cmod) (not (xa-air-m4b-no-inline-p cmod prof))
+                      (not (xa-air-wproof-module-proposals-p cmod)))
+               (xa-air-opt-h-known-clo-local (car hd)) (car hd))))
+    (xa-air-m4b-finish-hmod-par cmod top-fn prof hf (cdr hd) chk)))
