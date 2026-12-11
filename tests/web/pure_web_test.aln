@@ -522,6 +522,25 @@
            (match (db/db-commit-si (at out 0) stale 1)
              ((res/Err (dt/DbErrConflict _)) t) (_ nil))))))
 
+;; Build n DxFrame copies embedding d for O(1)-stack html-dx-render regression testing.
+(def- make-dx-embed-frames ((n i64) (d wh/SafeHtml) (acc (list wh/DxFrame))) -> (list wh/DxFrame)
+  (if (fx<= n 0) acc
+    (make-dx-embed-frames (fx- n 1) d (cons (wh/html-dx-frame (vec) (vec (wh/DxDoc d))) acc))))
+
+;; Build n SafeHtml copies for O(1)-stack html-dx-render-flat regression testing.
+(def- make-dx-embed-docs ((n i64) (d wh/SafeHtml) (acc (list wh/SafeHtml))) -> (list wh/SafeHtml)
+  (if (fx<= n 0) acc (make-dx-embed-docs (fx- n 1) d (cons d acc))))
+
+;; High-iteration dx-embed loops must stay strictly self-tail-recursive (O(1) stack on Wasm32 --wasm-no-tail-call).
+(def- test-html-dx-embed-stack () -> bool
+  (let* ((leaf (wh/html-render-safe (wh/h-text "x")))
+         (prog (cat "[" (wh/html-prog-char 0) "m" (wh/html-prog-char 0) "]"))
+         (root (wh/html-dx-frame (vec) (vec (wh/DxRep (make-dx-embed-frames 3000 leaf nil)))))
+         (d1 (wh/html-dx-render prog root 1024))
+         (d2 (wh/html-dx-render-flat prog nil (list 3000) (make-dx-embed-docs 3000 leaf nil) 1024)))
+    (and (chk "html-dx-render-3000-embeds" (fx= (len (wh/safehtml-bytes d1)) 3000))
+         (chk "html-dx-render-flat-3000-embeds" (fx= (len (wh/safehtml-bytes d2)) 3000)))))
+
 ;; Run pure web primitives and immutable batch transaction regressions.
 (def main () -> i64
   (if (and (test-batch-overwrites nil)
@@ -530,6 +549,7 @@
            (test-huffman)
            (test-router)
            (test-html-xss)
+           (test-html-dx-embed-stack)
            (test-middleware)
            (test-rpc-and-alnr))
     42
