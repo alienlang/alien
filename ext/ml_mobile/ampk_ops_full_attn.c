@@ -20,36 +20,6 @@
 /* Shared noinline exp(a - b) wrapper so the online-softmax rescale emits once. */
 AMPK_FA_COLD static float fa_expdiff(float a, float b) { return ampk_expdiff_f32(a, b); }
 
-/* In-place 4-wide 0-ULP exp(sc[j] - m_t) across tlen <= 64 scores (speech/vision only, 0 B in text builds). */
-__attribute__((noinline))
-static void fa_expdiff_inplace(float *sc, float m_t, uint32_t tlen) {
-    uint32_t j = 0u;
-#if defined(__aarch64__)
-    float32x4_t vm = vdupq_n_f32(m_t);
-    uint32x4_t abs_m = vdupq_n_u32(0x7FFFFFFFu), lim = vdupq_n_u32(0x42AE0000u);
-    for (; j + 4u <= tlen; j += 4u) {
-        float32x4_t d = vsubq_f32(vld1q_f32(sc + j), vm);
-        if (__builtin_expect(vmaxvq_u32(vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(d), abs_m), lim)) != 0u, 0)) {
-            for (uint32_t k = 0u; k < 4u; k++) sc[j + k] = fa_expdiff(sc[j + k], m_t);
-            continue;
-        }
-        vst1q_f32(sc + j, ampk_exp_f32x4_fast(d));
-    }
-#elif defined(__wasm_simd128__)
-    v128_t vm = wasm_f32x4_splat(m_t);
-    v128_t abs_m = wasm_i32x4_splat(0x7FFFFFFF), lim = wasm_i32x4_splat(0x42AE0000);
-    for (; j + 4u <= tlen; j += 4u) {
-        v128_t d = wasm_f32x4_sub(wasm_v128_load(sc + j), vm);
-        if (__builtin_expect(wasm_v128_any_true(wasm_u32x4_ge(wasm_v128_and(d, abs_m), lim)), 0)) {
-            for (uint32_t k = 0u; k < 4u; k++) sc[j + k] = fa_expdiff(sc[j + k], m_t);
-            continue;
-        }
-        wasm_v128_store(sc + j, ampk_exp_f32x4_fast(d));
-    }
-#endif
-    for (; j < tlen; j++) sc[j] = fa_expdiff(sc[j], m_t);
-}
-
 typedef struct {
     const ampk_model *m;
     const float *q_fixed; /* non-NULL: the single query row of a POOL attention probe (vision) */
@@ -76,6 +46,11 @@ static inline void attn_acc_v_f32(float *ot, const float *vp, float ej, uint32_t
     for (; d + 4u <= hd; d += 4u) {
         wasm_v128_store(ot + d, wasm_f32x4_add(wasm_v128_load(ot + d), wasm_f32x4_mul(vej, wasm_v128_load(vp + d))));
     }
+    for (; d < hd; d++) ot[d] = ot[d] + ej * vp[d];
+#elif defined(AMPK_X64_SIMD)
+    ampk_vf32x4 vej = ampk_x64_splat(ej);
+    uint32_t d = 0u;
+    for (; d + 4u <= hd; d += 4u) ampk_x64_st4(ot + d, ampk_x64_ld4(ot + d) + vej * ampk_x64_ld4(vp + d));
     for (; d < hd; d++) ot[d] = ot[d] + ej * vp[d];
 #else
     for (uint32_t d = 0u; d < hd; d++) ot[d] = ot[d] + ej * vp[d];
@@ -126,32 +101,26 @@ static int full_attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end)
                         m_t[rk] = (j == 0u) ? sj : ampk_fmax(m_t[rk], sj);
                     }
                 }
-                float ep[4][8];
+                float l_t[4];
                 for (uint32_t rk = 0u; rk < mc; rk++) {
-                    fa_expdiff_inplace(sc4[rk], m_t[rk], tlen);
-                    for (uint32_t u = 0u; u < 8u; u++) ep[rk][u] = 0.0f;
+                    ampk_expdiff_row_f32(sc4[rk], m_t[rk], tlen);
+                    l_t[rk] = ampk_sum_f32(sc4[rk], tlen);
                     for (uint32_t d = 0u; d < hd; d++) ot4[rk][d] = 0.0f;
                 }
                 for (uint32_t j = 0u; j < tlen; j++) {
                     const float *vp = (const float *)(const void *)ampk_view_buf_row(m, c->v_v, t0 + j) + (uint64_t)kh * hd;
-                    for (uint32_t rk = 0u; rk < mc; rk++) {
-                        float ej = sc4[rk][j];
-                        ep[rk][j & 7u] += ej;
-                        attn_acc_v_f32(ot4[rk], vp, ej, hd);
-                    }
+                    for (uint32_t rk = 0u; rk < mc; rk++) attn_acc_v_f32(ot4[rk], vp, sc4[rk][j], hd);
                 }
                 for (uint32_t rk = 0u; rk < mc; rk++) {
-                    float l_t = ((ep[rk][0] + ep[rk][1]) + (ep[rk][2] + ep[rk][3])) +
-                                ((ep[rk][4] + ep[rk][5]) + (ep[rk][6] + ep[rk][7]));
                     if (t0 == 0u) {
                         M[rk] = m_t[rk];
-                        L[rk] = l_t;
+                        L[rk] = l_t[rk];
                         for (uint32_t d = 0u; d < hd; d++) o_ptrs[rk][d] = ot4[rk][d];
                     } else {
                         float m_new = ampk_fmax(M[rk], m_t[rk]);
                         float a = fa_expdiff(M[rk], m_new);
                         float b = fa_expdiff(m_t[rk], m_new);
-                        L[rk] = L[rk] * a + l_t * b;
+                        L[rk] = L[rk] * a + l_t[rk] * b;
                         ampk_attn_rescale_f32(o_ptrs[rk], ot4[rk], a, b, hd);
                         M[rk] = m_new;
                     }

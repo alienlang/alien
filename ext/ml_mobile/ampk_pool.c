@@ -1,11 +1,12 @@
 /* AMPK fixed worker thread pool (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.3 step 8 and 7.6).
- * Lives inside Region 0 of the static slab: zero heap allocation after open, static work-range
- * dispatch, lock-free per-worker 64B-isolated completion stamps with time-bounded (40 us) spinning
- * and automatic short-spin fallback under CPU oversubscription, then futex (Linux/Android) or
- * Dekker-guarded condvar (Apple/POSIX), Android/Linux cpufreq big-core pinning (intersected with
- * inherited affinity and never collapsing workers onto fewer cores than worker count) and Apple
- * user-interactive QoS (each disabled by opts.disable_thread_pinning), ampk_fenv_call on every
- * worker task, and measured stack touch at startup. */
+ * Lives inside Region 0 of the static slab: zero heap allocation after open, guided dynamic
+ * chunking over work items, cache-line-isolated dispatch/cursor/waiter/per-worker completion
+ * stamps with time-bounded (250 us) spinning and automatic short-spin fallback under CPU
+ * oversubscription, then futex (Linux/Android) or Dekker-guarded condvar (Apple/POSIX),
+ * Android/Linux cpufreq/cpu_capacity big-core pinning (intersected with inherited affinity and
+ * sized for all eff_threads so workers never collapse onto fewer cores than active threads) and
+ * Apple user-interactive QoS (each disabled by opts.disable_thread_pinning), ampk_fenv_call once
+ * per worker task, and measured stack touch at startup. */
 #define _DARWIN_C_SOURCE 1
 #define _GNU_SOURCE 1
 #define _DEFAULT_SOURCE
@@ -104,10 +105,10 @@ _Static_assert(sizeof(_Atomic uint32_t) == sizeof(uint32_t) && _Alignof(_Atomic 
 #endif
 
 #define AMPK_POOL_MAX_WORKERS 64u
-#define AMPK_POOL_FAST_SPINS 256u
+#define AMPK_POOL_FAST_SPINS 2048u
 #define AMPK_POOL_OVERSUB_SPINS 32u
-#define AMPK_POOL_SPIN_NS 40000ull
-#define AMPK_POOL_MAX_TIME_SPINS 65536u
+#define AMPK_POOL_SPIN_NS 250000ull
+#define AMPK_POOL_MAX_TIME_SPINS 2097152u
 
 static inline void ampk_cpu_pause(void) {
 #if defined(__aarch64__) && defined(__has_builtin)
@@ -151,9 +152,10 @@ typedef struct {
     uint32_t tid;
 } ampk_worker_arg;
 
-/* Cache-line isolated per-worker completion stamp so 8+ workers never contend on one LL/SC counter. */
+/* Cache-line isolated per-worker completion stamp and status so 8+ workers never false-share. */
 typedef struct {
     _Alignas(64) _Atomic uint64_t done_gen;
+    int rc;
 } ampk_worker_slot;
 
 struct ampk_pool {
@@ -166,8 +168,15 @@ struct ampk_pool {
     int has_big_mask;
     cpu_set_t big_mask;
     _Alignas(64) _Atomic uint32_t gen;
-    _Atomic uint32_t work_waiters;
     _Atomic uint32_t stop;
+    ampk_par_task_fn fn;
+    void *ctx;
+    uint32_t total_items;
+    uint32_t static_n;
+    uint32_t dyn_chunk;
+    _Alignas(64) _Atomic uint32_t next_item;
+    _Atomic uint32_t err_flag;
+    _Alignas(64) _Atomic uint32_t work_waiters;
     _Alignas(64) _Atomic uint32_t done_seq;
     _Atomic uint32_t done_waiter;
     _Atomic uint32_t ready_cnt;
@@ -176,16 +185,19 @@ struct ampk_pool {
     pthread_cond_t cv_work;
     pthread_cond_t cv_done;
     _Alignas(64) _Atomic uint64_t gen;
-    _Atomic uint32_t work_waiters;
     _Atomic uint32_t stop;
+    ampk_par_task_fn fn;
+    void *ctx;
+    uint32_t total_items;
+    uint32_t static_n;
+    uint32_t dyn_chunk;
+    _Alignas(64) _Atomic uint32_t next_item;
+    _Atomic uint32_t err_flag;
+    _Alignas(64) _Atomic uint32_t work_waiters;
     _Alignas(64) _Atomic uint32_t done_waiter;
     _Atomic uint32_t ready_cnt;
 #endif
     _Alignas(64) _Atomic uint32_t max_stack;
-    ampk_par_task_fn fn;
-    void *ctx;
-    uint32_t total_items;
-    int rc[AMPK_POOL_MAX_WORKERS];
     uintptr_t worker_top[AMPK_POOL_MAX_WORKERS];
     pthread_t threads[AMPK_POOL_MAX_WORKERS];
     ampk_worker_arg args[AMPK_POOL_MAX_WORKERS];
@@ -201,10 +213,9 @@ static void futex_wake(_Atomic uint32_t *addr, int count) {
     (void)syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE_PRIVATE, count, NULL, NULL, 0);
 }
 
-/* Format `/sys/devices/system/cpu/cpu<id>/cpufreq/cpuinfo_max_freq` without stdio/malloc. */
-static void fmt_cpufreq_path(uint32_t cpu, char out[80]) {
+/* Format `/sys/devices/system/cpu/cpu<id>/<sfx>` without stdio/malloc. */
+static void fmt_cpu_sysfs_path(uint32_t cpu, const char *sfx, char out[80]) {
     static const char pfx[] = "/sys/devices/system/cpu/cpu";
-    static const char sfx[] = "/cpufreq/cpuinfo_max_freq";
     size_t p = 0u;
     for (size_t i = 0u; pfx[i]; i++) out[p++] = pfx[i];
     char dig[12];
@@ -212,14 +223,14 @@ static void fmt_cpufreq_path(uint32_t cpu, char out[80]) {
     uint32_t v = cpu;
     do { dig[nd++] = (char)('0' + (v % 10u)); v /= 10u; } while (v > 0u);
     while (nd > 0u) out[p++] = dig[--nd];
-    for (size_t i = 0u; sfx[i]; i++) out[p++] = sfx[i];
+    for (size_t i = 0u; sfx[i] && p < 79u; i++) out[p++] = sfx[i];
     out[p] = '\0';
 }
 
-/* Read unsigned integer frequency from sysfs cpufreq file (0 if unreadable). */
-static uint64_t read_cpu_max_freq(uint32_t cpu) {
+/* Read unsigned integer metric from sysfs cpu file (0 if unreadable). */
+static uint64_t read_cpu_sysfs_u64(uint32_t cpu, const char *sfx) {
     char path[80];
-    fmt_cpufreq_path(cpu, path);
+    fmt_cpu_sysfs_path(cpu, sfx, path);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0u;
     char buf[32];
@@ -243,11 +254,30 @@ static uint64_t read_cpu_max_freq(uint32_t cpu) {
     return v;
 }
 
+/* Read one consistent sysfs performance metric across all allowed CPUs (returns 1 iff all readable & heterogeneous). */
+static int read_cpu_metric_all(const uint32_t *cpus, uint32_t n_avail, const char *sfx, uint64_t *vals) {
+    uint64_t fmax = 0u, fmin = UINT64_MAX;
+    for (uint32_t i = 0u; i < n_avail; i++) {
+        uint64_t f = read_cpu_sysfs_u64(cpus[i], sfx);
+        if (f == 0u) return 0;
+        vals[i] = f;
+        if (f > fmax) fmax = f;
+        if (f < fmin) fmin = f;
+    }
+    return fmax > fmin;
+}
+
 /* Detect fastest heterogeneous cores within the process's inherited affinity mask (Section 7.6):
- * picks descending frequency tiers until at least `need_cores` (worker count) cores are selected so
- * 1+4+4 / 1+3+2+2 Android SoCs never collapse all workers onto one prime core, and never widens host
- * cpuset/taskset masks. Returns 1 iff a strict subset of allowed cores with >= need_cores was built. */
+ * tries cpuinfo_max_freq, scaling_max_freq, then ARM EAS cpu_capacity (using one consistent unit
+ * across all allowed CPUs), picking descending tiers until at least `need_cores` (eff_threads)
+ * cores are selected so 1+4+4 / 1+3+2+2 Android SoCs never collapse workers onto fewer cores than
+ * active threads, and never widens host cpuset/taskset masks. */
 static int detect_big_cores(uint32_t need_cores, cpu_set_t *out_mask) {
+    static const char *const k_metrics[3] = {
+        "/cpufreq/cpuinfo_max_freq",
+        "/cpufreq/scaling_max_freq",
+        "/cpu_capacity"
+    };
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
     if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return 0;
@@ -255,19 +285,17 @@ static int detect_big_cores(uint32_t need_cores, cpu_set_t *out_mask) {
     uint32_t cpus[256];
     uint64_t freqs[256];
     uint32_t n_avail = 0u;
-    uint64_t fmax = 0u, fmin = UINT64_MAX;
     for (uint32_t c = 0u; c < limit; c++) {
         if (!CPU_ISSET((int)c, &allowed)) continue;
         if (n_avail >= 256u) return 0; /* >256 allowed CPUs: never truncate mask, leave unpinned */
-        uint64_t f = read_cpu_max_freq(c);
-        if (f == 0u) return 0; /* incomplete cpufreq visibility: leave unpinned */
-        cpus[n_avail] = c;
-        freqs[n_avail] = f;
-        if (f > fmax) fmax = f;
-        if (f < fmin) fmin = f;
-        n_avail++;
+        cpus[n_avail++] = c;
     }
-    if (n_avail <= need_cores || fmax <= fmin) return 0;
+    if (n_avail <= need_cores) return 0;
+    int found = 0;
+    for (int m = 0; m < 3 && !found; m++) {
+        found = read_cpu_metric_all(cpus, n_avail, k_metrics[m], freqs);
+    }
+    if (!found) return 0;
     CPU_ZERO(out_mask);
     uint32_t picked = 0u;
     uint64_t ceil_f = UINT64_MAX;
@@ -300,11 +328,8 @@ static void touch_worker_stack(void) {
 }
 
 typedef struct {
-    ampk_par_task_fn fn;
-    void *ctx;
+    ampk_pool *pool;
     uint32_t tid;
-    uint32_t begin;
-    uint32_t end;
 } worker_fenv_ctx;
 
 static void record_stack_depth(ampk_pool *pool, uint32_t used) {
@@ -324,16 +349,60 @@ void ampk_pool_record_sp(void *pool_mem, uint32_t tid, uintptr_t leaf_addr) {
     record_stack_depth(p, (diff > UINT32_MAX) ? UINT32_MAX : (uint32_t)diff);
 }
 
-static int worker_fenv_trampoline(void *p) {
-    worker_fenv_ctx *c = (worker_fenv_ctx *)p;
-    return c->fn(c->ctx, c->tid, c->begin, c->end);
+/* Hybrid static-prefix + wait-free atomic_fetch_add dynamic tail execution on thread `tid`:
+ * - When total_items <= n_threads: direct 1-to-1 static assignment (zero atomic cursor traffic).
+ * - Otherwise: each thread first runs its contention-free static prefix [tid*static_n, (tid+1)*static_n),
+ *   then claims remaining dynamic chunks via wait-free atomic_fetch_add (eliminating CAS retry storms
+ *   while load-balancing skewed causal attention and heterogeneous big.LITTLE cores). */
+static int pool_exec_chunks(ampk_pool *p, uint32_t tid) {
+    uint32_t total = p->total_items;
+    if (total <= p->n_threads) {
+        if (tid < total) {
+            int rc = p->fn(p->ctx, tid, tid, tid + 1u);
+            if (rc != AMPK_OK) atomic_store_explicit(&p->err_flag, 1u, memory_order_relaxed);
+            return rc;
+        }
+        return AMPK_OK;
+    }
+    uint32_t sn = p->static_n;
+    if (sn > 0u) {
+        uint32_t sb = tid * sn;
+        int rc = p->fn(p->ctx, tid, sb, sb + sn);
+        if (rc != AMPK_OK) {
+            atomic_store_explicit(&p->err_flag, 1u, memory_order_relaxed);
+            return rc;
+        }
+    }
+    uint32_t chunk = p->dyn_chunk;
+    while (atomic_load_explicit(&p->err_flag, memory_order_relaxed) == 0u) {
+        if (atomic_load_explicit(&p->next_item, memory_order_relaxed) >= total) break;
+        uint32_t beg = atomic_fetch_add_explicit(&p->next_item, chunk, memory_order_relaxed);
+        if (beg >= total) break;
+        uint32_t end = (total - beg < chunk) ? total : (beg + chunk);
+        int rc = p->fn(p->ctx, tid, beg, end);
+        if (rc != AMPK_OK) {
+            atomic_store_explicit(&p->err_flag, 1u, memory_order_relaxed);
+            return rc;
+        }
+    }
+    return AMPK_OK;
 }
 
-static void slice_for(uint32_t tid, uint32_t nt, uint32_t total, uint32_t *begin, uint32_t *end) {
-    uint32_t base = total / nt;
-    uint32_t rem = total % nt;
-    *begin = tid * base + (tid < rem ? tid : rem);
-    *end = *begin + base + (tid < rem ? 1u : 0u);
+static int worker_fenv_trampoline(void *arg) {
+    worker_fenv_ctx *c = (worker_fenv_ctx *)arg;
+    return pool_exec_chunks(c->pool, c->tid);
+}
+
+/* Return 1 when spin budget is exhausted (checks CLOCK_MONOTONIC only every 1024 spins after fast phase). */
+static inline int pool_spin_expired(const ampk_pool *p, uint32_t spins, uint64_t *t0) {
+    if (spins < p->fast_spins) return 0;
+    if (p->spin_budget_ns == 0u || spins >= AMPK_POOL_MAX_TIME_SPINS) return 1;
+    if ((spins & 1023u) == 0u) {
+        uint64_t now = pool_now_ns();
+        if (*t0 == 0u) *t0 = now;
+        else if (now == 0u || now - *t0 >= p->spin_budget_ns) return 1;
+    }
+    return 0;
 }
 
 static void apply_worker_placement(const ampk_pool *p) {
@@ -346,6 +415,53 @@ static void apply_worker_placement(const ampk_pool *p) {
     (void)p;
 #endif
 }
+
+/* Wait until p->gen advances past seen_gen or p->stop is set; returns the new generation. */
+#if defined(AMPK_USE_FUTEX)
+static uint32_t worker_wait_gen(ampk_pool *p, uint32_t seen_gen) {
+    uint32_t g = atomic_load_explicit(&p->gen, memory_order_relaxed);
+    uint32_t spins = 0u;
+    uint64_t t0 = 0u;
+    while (g == seen_gen) {
+        if (pool_spin_expired(p, spins, &t0)) break;
+        ampk_cpu_pause();
+        spins++;
+        g = atomic_load_explicit(&p->gen, memory_order_relaxed);
+    }
+    if (g == seen_gen && !atomic_load_explicit(&p->stop, memory_order_acquire)) {
+        atomic_fetch_add_explicit(&p->work_waiters, 1u, memory_order_seq_cst);
+        while ((g = atomic_load_explicit(&p->gen, memory_order_seq_cst)) == seen_gen &&
+               !atomic_load_explicit(&p->stop, memory_order_seq_cst)) {
+            futex_wait(&p->gen, seen_gen);
+        }
+        atomic_fetch_sub_explicit(&p->work_waiters, 1u, memory_order_release);
+    }
+    return g;
+}
+#else
+static uint64_t worker_wait_gen(ampk_pool *p, uint64_t seen_gen) {
+    uint64_t g = atomic_load_explicit(&p->gen, memory_order_relaxed);
+    uint32_t spins = 0u;
+    uint64_t t0 = 0u;
+    while (g == seen_gen) {
+        if (pool_spin_expired(p, spins, &t0)) break;
+        ampk_cpu_pause();
+        spins++;
+        g = atomic_load_explicit(&p->gen, memory_order_relaxed);
+    }
+    if (g == seen_gen && !atomic_load_explicit(&p->stop, memory_order_acquire)) {
+        pthread_mutex_lock(&p->mu);
+        atomic_fetch_add_explicit(&p->work_waiters, 1u, memory_order_seq_cst);
+        while ((g = atomic_load_explicit(&p->gen, memory_order_seq_cst)) == seen_gen &&
+               !atomic_load_explicit(&p->stop, memory_order_seq_cst)) {
+            pthread_cond_wait(&p->cv_work, &p->mu);
+        }
+        atomic_fetch_sub_explicit(&p->work_waiters, 1u, memory_order_release);
+        pthread_mutex_unlock(&p->mu);
+    }
+    return g;
+}
+#endif
 
 static void *worker_main(void *arg) {
     volatile uint8_t anchor = 0u;
@@ -360,100 +476,40 @@ static void *worker_main(void *arg) {
     uint32_t seen_gen = 0u;
     atomic_fetch_add_explicit(&p->ready_cnt, 1u, memory_order_seq_cst);
     futex_wake(&p->ready_cnt, 1);
-    for (;;) {
-        uint32_t g = atomic_load_explicit(&p->gen, memory_order_relaxed);
-        uint32_t spins = 0u;
-        uint64_t t0 = 0u;
-        while (g == seen_gen && !atomic_load_explicit(&p->stop, memory_order_relaxed)) {
-            if (spins >= p->fast_spins) {
-                if (p->spin_budget_ns == 0u || spins >= AMPK_POOL_MAX_TIME_SPINS) break;
-                if ((spins & 255u) == 0u) {
-                    uint64_t now = pool_now_ns();
-                    if (t0 == 0u) t0 = now;
-                    else if (now == 0u || now - t0 >= p->spin_budget_ns) break;
-                }
-            }
-            ampk_cpu_pause();
-            spins++;
-            g = atomic_load_explicit(&p->gen, memory_order_relaxed);
-        }
-        if (g == seen_gen && !atomic_load_explicit(&p->stop, memory_order_acquire)) {
-            atomic_fetch_add_explicit(&p->work_waiters, 1u, memory_order_seq_cst);
-            while ((g = atomic_load_explicit(&p->gen, memory_order_seq_cst)) == seen_gen &&
-                   !atomic_load_explicit(&p->stop, memory_order_seq_cst)) {
-                futex_wait(&p->gen, seen_gen);
-            }
-            atomic_fetch_sub_explicit(&p->work_waiters, 1u, memory_order_relaxed);
-        }
-        atomic_thread_fence(memory_order_acquire);
-        if (atomic_load_explicit(&p->stop, memory_order_acquire)) break;
-        seen_gen = g;
-        uint32_t beg = 0u, end = 0u;
-        slice_for(tid, p->n_threads, p->total_items, &beg, &end);
-        int rc = AMPK_OK;
-        if (beg < end) {
-            worker_fenv_ctx fc = {p->fn, p->ctx, tid, beg, end};
-            rc = ampk_fenv_call(worker_fenv_trampoline, &fc);
-        }
-        p->rc[tid] = rc;
-        atomic_store_explicit(&p->slots[tid].done_gen, (uint64_t)g, memory_order_seq_cst);
-        if (atomic_load_explicit(&p->done_waiter, memory_order_seq_cst) != 0u) {
-            atomic_fetch_add_explicit(&p->done_seq, 1u, memory_order_seq_cst);
-            futex_wake(&p->done_seq, 1);
-        }
-    }
 #else
     pthread_mutex_lock(&p->mu);
     atomic_fetch_add_explicit(&p->ready_cnt, 1u, memory_order_release);
     pthread_cond_signal(&p->cv_done);
     uint64_t seen_gen = 0u;
     pthread_mutex_unlock(&p->mu);
+#endif
     for (;;) {
-        uint64_t g = atomic_load_explicit(&p->gen, memory_order_relaxed);
-        uint32_t spins = 0u;
-        uint64_t t0 = 0u;
-        while (g == seen_gen && !atomic_load_explicit(&p->stop, memory_order_relaxed)) {
-            if (spins >= p->fast_spins) {
-                if (p->spin_budget_ns == 0u || spins >= AMPK_POOL_MAX_TIME_SPINS) break;
-                if ((spins & 255u) == 0u) {
-                    uint64_t now = pool_now_ns();
-                    if (t0 == 0u) t0 = now;
-                    else if (now == 0u || now - t0 >= p->spin_budget_ns) break;
-                }
-            }
-            ampk_cpu_pause();
-            spins++;
-            g = atomic_load_explicit(&p->gen, memory_order_relaxed);
-        }
-        if (g == seen_gen && !atomic_load_explicit(&p->stop, memory_order_acquire)) {
-            pthread_mutex_lock(&p->mu);
-            atomic_fetch_add_explicit(&p->work_waiters, 1u, memory_order_seq_cst);
-            while ((g = atomic_load_explicit(&p->gen, memory_order_seq_cst)) == seen_gen &&
-                   !atomic_load_explicit(&p->stop, memory_order_seq_cst)) {
-                pthread_cond_wait(&p->cv_work, &p->mu);
-            }
-            atomic_fetch_sub_explicit(&p->work_waiters, 1u, memory_order_relaxed);
-            pthread_mutex_unlock(&p->mu);
-        }
+#if defined(AMPK_USE_FUTEX)
+        uint32_t g = worker_wait_gen(p, seen_gen);
+#else
+        uint64_t g = worker_wait_gen(p, seen_gen);
+#endif
         atomic_thread_fence(memory_order_acquire);
         if (atomic_load_explicit(&p->stop, memory_order_acquire)) break;
         seen_gen = g;
-        uint32_t beg = 0u, end = 0u;
-        slice_for(tid, p->n_threads, p->total_items, &beg, &end);
         int rc = AMPK_OK;
-        if (beg < end) {
-            worker_fenv_ctx fc = {p->fn, p->ctx, tid, beg, end};
+        if (p->total_items > p->n_threads || tid < p->total_items) {
+            worker_fenv_ctx fc = {p, tid};
             rc = ampk_fenv_call(worker_fenv_trampoline, &fc);
         }
-        p->rc[tid] = rc;
-        atomic_store_explicit(&p->slots[tid].done_gen, g, memory_order_seq_cst);
+        p->slots[tid].rc = rc;
+        atomic_store_explicit(&p->slots[tid].done_gen, (uint64_t)g, memory_order_seq_cst);
         if (atomic_load_explicit(&p->done_waiter, memory_order_seq_cst) != 0u) {
+#if defined(AMPK_USE_FUTEX)
+            atomic_fetch_add_explicit(&p->done_seq, 1u, memory_order_seq_cst);
+            futex_wake(&p->done_seq, 1);
+#else
             pthread_mutex_lock(&p->mu);
             pthread_cond_signal(&p->cv_done);
             pthread_mutex_unlock(&p->mu);
+#endif
         }
     }
-#endif
     return NULL;
 }
 
@@ -481,7 +537,7 @@ int ampk_pool_init(void *mem, uint32_t eff_threads, size_t stack_bytes, int disa
     }
     uint32_t workers = eff_threads - 1u;
 #if defined(AMPK_USE_FUTEX)
-    if (!disable_pinning) p->has_big_mask = detect_big_cores(workers, &p->big_mask);
+    if (!disable_pinning) p->has_big_mask = detect_big_cores(eff_threads, &p->big_mask);
 #else
     if (pthread_mutex_init(&p->mu, NULL) != 0) return AMPK_ERR_MEMORY;
     if (pthread_cond_init(&p->cv_work, NULL) != 0) { pthread_mutex_destroy(&p->mu); return AMPK_ERR_MEMORY; }
@@ -531,11 +587,12 @@ int ampk_pool_init(void *mem, uint32_t eff_threads, size_t stack_bytes, int disa
     return AMPK_OK;
 }
 
-static int all_workers_done(const ampk_pool *p, uint64_t target, memory_order ord) {
-    for (uint32_t tid = 1u; tid < p->n_threads; tid++) {
-        if (atomic_load_explicit(&p->slots[tid].done_gen, ord) != target) return 0;
+/* Advance monotonic completion cursor `tid` past all consecutive finished workers. */
+static inline uint32_t advance_done_tid(const ampk_pool *p, uint32_t tid, uint64_t target, memory_order ord) {
+    while (tid < p->n_threads && atomic_load_explicit(&p->slots[tid].done_gen, ord) == target) {
+        tid++;
     }
-    return 1;
+    return tid;
 }
 
 int ampk_pool_run(void *pool_mem, uint32_t total_items, ampk_par_task_fn fn, void *ctx) {
@@ -544,7 +601,16 @@ int ampk_pool_run(void *pool_mem, uint32_t total_items, ampk_par_task_fn fn, voi
     p->fn = fn;
     p->ctx = ctx;
     p->total_items = total_items;
-    for (uint32_t i = 0; i < p->n_threads; i++) p->rc[i] = AMPK_OK;
+    uint32_t nt = p->n_threads;
+    uint32_t sn = (total_items > nt) ? ((total_items / 2u) / nt) : 0u;
+    uint32_t static_end = sn * nt;
+    uint32_t dyn = total_items - static_end;
+    uint32_t dc = (dyn + 3u * nt - 1u) / (3u * nt);
+    if (dc < 1u) dc = 1u;
+    p->static_n = sn;
+    p->dyn_chunk = dc;
+    atomic_store_explicit(&p->next_item, static_end, memory_order_relaxed);
+    atomic_store_explicit(&p->err_flag, 0u, memory_order_relaxed);
 #if defined(AMPK_USE_FUTEX)
     uint32_t next_g = atomic_load_explicit(&p->gen, memory_order_relaxed) + 1u;
     atomic_store_explicit(&p->gen, next_g, memory_order_seq_cst);
@@ -561,47 +627,39 @@ int ampk_pool_run(void *pool_mem, uint32_t total_items, ampk_par_task_fn fn, voi
         pthread_mutex_unlock(&p->mu);
     }
 #endif
-    uint32_t beg0 = 0u, end0 = 0u;
-    slice_for(0u, p->n_threads, total_items, &beg0, &end0);
-    if (beg0 < end0) p->rc[0] = fn(ctx, 0u, beg0, end0);
+    p->slots[0].rc = pool_exec_chunks(p, 0u);
+    uint32_t done_tid = 1u;
     uint32_t spins = 0u;
     uint64_t t0 = 0u;
-    while (!all_workers_done(p, target, memory_order_relaxed)) {
-        if (spins >= p->fast_spins) {
-            if (p->spin_budget_ns == 0u || spins >= AMPK_POOL_MAX_TIME_SPINS) break;
-            if ((spins & 255u) == 0u) {
-                uint64_t now = pool_now_ns();
-                if (t0 == 0u) t0 = now;
-                else if (now == 0u || now - t0 >= p->spin_budget_ns) break;
-            }
-        }
+    while ((done_tid = advance_done_tid(p, done_tid, target, memory_order_relaxed)) < p->n_threads) {
+        if (pool_spin_expired(p, spins, &t0)) break;
         ampk_cpu_pause();
         spins++;
     }
+    done_tid = advance_done_tid(p, done_tid, target, memory_order_acquire);
+    if (done_tid < p->n_threads) {
 #if defined(AMPK_USE_FUTEX)
-    if (!all_workers_done(p, target, memory_order_acquire)) {
         atomic_store_explicit(&p->done_waiter, 1u, memory_order_seq_cst);
         for (;;) {
             uint32_t seq = atomic_load_explicit(&p->done_seq, memory_order_seq_cst);
-            if (all_workers_done(p, target, memory_order_seq_cst)) break;
+            done_tid = advance_done_tid(p, done_tid, target, memory_order_seq_cst);
+            if (done_tid >= p->n_threads) break;
             futex_wait(&p->done_seq, seq);
         }
-        atomic_store_explicit(&p->done_waiter, 0u, memory_order_relaxed);
-    }
+        atomic_store_explicit(&p->done_waiter, 0u, memory_order_release);
 #else
-    if (!all_workers_done(p, target, memory_order_acquire)) {
         pthread_mutex_lock(&p->mu);
         atomic_store_explicit(&p->done_waiter, 1u, memory_order_seq_cst);
-        while (!all_workers_done(p, target, memory_order_seq_cst)) {
+        while ((done_tid = advance_done_tid(p, done_tid, target, memory_order_seq_cst)) < p->n_threads) {
             pthread_cond_wait(&p->cv_done, &p->mu);
         }
-        atomic_store_explicit(&p->done_waiter, 0u, memory_order_relaxed);
+        atomic_store_explicit(&p->done_waiter, 0u, memory_order_release);
         pthread_mutex_unlock(&p->mu);
-    }
 #endif
+    }
     atomic_thread_fence(memory_order_acquire);
-    for (uint32_t i = 0; i < p->n_threads; i++) {
-        if (p->rc[i] != AMPK_OK) return p->rc[i];
+    for (uint32_t i = 0u; i < p->n_threads; i++) {
+        if (p->slots[i].rc != AMPK_OK) return p->slots[i].rc;
     }
     return AMPK_OK;
 }
@@ -617,6 +675,7 @@ void ampk_pool_destroy(void *pool_mem) {
 #else
     pthread_mutex_lock(&p->mu);
     atomic_store_explicit(&p->stop, 1u, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&p->gen, 1u, memory_order_seq_cst);
     pthread_cond_broadcast(&p->cv_work);
     pthread_mutex_unlock(&p->mu);
     for (uint32_t i = 0; i < p->created; i++) pthread_join(p->threads[i], NULL);
