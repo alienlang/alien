@@ -733,10 +733,8 @@
 
 ;; Verify every callee-saved GPR in `{3, 12, 13, 14, 15}` read by `rmask` has an active entry copy in `cs-copy-m`.
 (def xa-be-x64-sw-cs-reads-ok-p (rmask cs-copy-m)
-  (and (or (fx= (fxand rmask 8) 0) (has cs-copy-m 3))
-       (or (fx= (fxand rmask 4096) 0) (has cs-copy-m 12))
-       (or (fx= (fxand rmask 8192) 0) (has cs-copy-m 13))
-       (or (fx= (fxand rmask 16384) 0) (has cs-copy-m 14))
+  (and (or (fx= (fxand rmask 8) 0) (has cs-copy-m 3)) (or (fx= (fxand rmask 4096) 0) (has cs-copy-m 12))
+       (or (fx= (fxand rmask 8192) 0) (has cs-copy-m 13)) (or (fx= (fxand rmask 16384) 0) (has cs-copy-m 14))
        (or (fx= (fxand rmask 32768) 0) (has cs-copy-m 15))))
 
 ;; Verify no callee-saved GPR read by `rmask` maps via `cs-copy-m` to a source register already overwritten in `written`.
@@ -914,7 +912,25 @@
              (xa-be-x64-sw-prefix-cands (cdr xs) cs-copy-m forbid-wm (fxor written (cdr pi)) cand-m)
              cand-m)))))))
 
-;; Collect clean direct or 1-hop split early exits, indexing continuations only after a split shape matches.
+;; True when `xs` is a cold straight-line noreturn trap body ending in `(9 noreturn-rt) (75)` within `k` ops
+;; and `r11` is dead on entry (never read before overwritten, so `.Lswp_` stack-guard writes to `r11` are safe).
+(def xa-be-x64-sw-trap-body-p (xs k r11-def-p)
+  (if (or (null xs) (fx< k 0)) nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((fx= op 9) (and (xa-be-x64-gcd-noreturn-lbl-p (nth 1 ins)) (pairp (cdr xs)) (equal (cadr xs) '(75))))
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 18) (fx= op 19) (fx= op 20)
+             (fx= op 21) (fx= op 53) (fx= op 59) (fx= op 60)) nil)
+        (r11-def-p (xa-be-x64-sw-trap-body-p (cdr xs) (fx- k 1) t))
+        ((or (and (or (fx= op 4) (fx= op 15) (fx= op 16) (fx= op 70)) (fx= (nth 1 ins) 11))
+             (and (or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 38) (fx= op 135) (fx= op 143))
+                  (fx= (nth 1 ins) 11) (not (fx= (nth 2 ins) 11)))
+             (and (fx= op 163) (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)))
+         (xa-be-x64-sw-trap-body-p (cdr xs) (fx- k 1) t))
+        (t (let ((gm (xa-be-x64-ccw-ins-gpr-mask ins)))
+             (if (and (fx>= gm 0) (fx= (fxand gm 2048) 0)) (xa-be-x64-sw-trap-body-p (cdr xs) (fx- k 1) nil) nil)))))))
+
+;; Collect clean direct, 1-hop split, or cold noreturn trap targets for prefix shrink-wrapping.
 (def xa-be-x64-sw-collect-exits (xs full-rest cand-m allow-empty-tail-p allow-split-p tails m)
   (if (null xs)
     m
@@ -922,11 +938,13 @@
       (if (and (fx= (car ins) 0) (has cand-m (nth 1 ins)))
         (let ((eb (xa-be-x64-sw-parse-exit-body (cdr xs) 0 nil allow-empty-tail-p)))
           (if (not (null eb))
-            (xa-be-x64-sw-collect-exits (cdr xs) full-rest cand-m allow-empty-tail-p allow-split-p tails
-              (put m (nth 1 ins) (cons 'direct eb)))
+            (xa-be-x64-sw-collect-exits (cdr xs) full-rest cand-m allow-empty-tail-p allow-split-p tails (put m (nth 1 ins) (cons 'direct eb)))
             (let ((split (if allow-split-p (xa-be-x64-sw-parse-split-exit (cdr xs) 0 nil allow-empty-tail-p) nil)))
               (if (null split)
-                (xa-be-x64-sw-collect-exits (cdr xs) full-rest cand-m allow-empty-tail-p allow-split-p tails m)
+                (let ((m1 (if (and allow-split-p (xa-be-x64-sw-trap-body-p (cdr xs) 16 nil)
+                                   (xa-be-x64-peep-flags-dead-next-p (cdr xs) nil 16))
+                            (put m (nth 1 ins) 'trap) m)))
+                  (xa-be-x64-sw-collect-exits (cdr xs) full-rest cand-m allow-empty-tail-p allow-split-p tails m1))
                 (let* ((index (if (null tails) (xa-be-x64-sw-local-tails full-rest (map)) tails))
                        (target (get index (nth 3 split)))
                        (m1 (if (xa-be-x64-peep-flags-dead-next-p target nil 16) (put m (nth 1 ins) split) m)))
@@ -970,15 +988,19 @@
       (cond
         ((fx= op 5)
          (let* ((lex (nth 2 ins))
-                (spec (if (has clean-exits lex) (get clean-exits lex) nil))
-                (built (if (null spec) nil (xa-be-x64-sw-build-stub spec cs-copy-m forbid-wm sunk-movs allow-et))))
-           (if (null built)
-             best
-             (let* ((pfx1 (cons (list 'sw-br (nth 1 ins) lex built) pfx-acc))
-                    (nbest (if (xa-be-x64-peep-flags-dead-next-p r1 nil 16)
-                             (list pfx1 r1 (reverse sunk-movs))
-                             best)))
-               (xa-be-x64-sw-scan-prefix r1 clean-exits cs-copy-m sunk-movs forbid-wm written allow-et pfx1 nbest)))))
+                (spec (if (has clean-exits lex) (get clean-exits lex) nil)))
+           (cond
+             ((eq spec 'trap)
+              (xa-be-x64-sw-scan-prefix r1 clean-exits cs-copy-m sunk-movs forbid-wm written allow-et
+                (cons (list 'sw-trap (nth 1 ins) lex (reverse sunk-movs)) pfx-acc) best))
+             ((null spec) best)
+             (t
+              (let ((built (xa-be-x64-sw-build-stub spec cs-copy-m forbid-wm sunk-movs allow-et)))
+                (if (null built)
+                  best
+                  (let* ((pfx1 (cons (list 'sw-br (nth 1 ins) lex built) pfx-acc))
+                         (nbest (if (xa-be-x64-peep-flags-dead-next-p r1 nil 16) (list pfx1 r1 (reverse sunk-movs)) best)))
+                    (xa-be-x64-sw-scan-prefix r1 clean-exits cs-copy-m sunk-movs forbid-wm written allow-et pfx1 nbest))))))))
         ((and (fx= op 1) (xa-be-x64-sw-cs-reg-p (nth 1 ins)) (xa-be-x64-sw-caller-src-p (nth 2 ins))
               (not (has cs-copy-m (nth 1 ins))) (fx= (fxand written (fxshl 1 (nth 2 ins))) 0))
          (xa-be-x64-sw-scan-prefix r1 clean-exits (put cs-copy-m (nth 1 ins) (nth 2 ins))
@@ -1189,82 +1211,69 @@
 (def- xa-be-x64-sw-drop-mvclr (xs acc)
   (cond ((null xs) (reverse acc)) ((equal (car xs) '(150 224 0)) (xa-be-x64-sw-drop-mvclr (cdr xs) acc)) (t (xa-be-x64-sw-drop-mvclr (cdr xs) (cons (car xs) acc)))))
 
-;; Materialize hoisted prefix `sw-br` entries into fresh frameless local `.Lsw_` direct or split exit stubs
-;; (outlining eligible single-value 1-call fast-return split continuations into zero-callee-save `.Lswm_` mini-frames).
+;; Materialize hoisted prefix `sw-br`/`sw-trap` entries into frameless `.Lsw_` exit stubs and deduplicated `.Lswp_`
+;; prologue bridges (outlining eligible single-value 1-call fast-return split continuations into `.Lswm_` mini-frames).
 (def xa-be-x64-sw-rewrite-pfx (xs pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj-m cmod pfx-acc stubs-acc)
   (if (null xs)
     (list (reverse pfx-acc) (reverse stubs-acc) inj-m cmod)
     (let ((ins (car xs)))
-      (if (eq (car ins) 'sw-br)
-        (let* ((cc (nth 1 ins))
-               (lex (nth 2 ins))
-               (built (nth 3 ins)))
-          (if (and (eq (car built) 'direct) (has stub-lbl-m lex)
-                   (equal (cdr (get stub-lbl-m lex)) built))
-            (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj-m cmod
-              (cons (list 5 cc (car (get stub-lbl-m lex))) pfx-acc) stubs-acc)
-            (let* ((lp (xa-cmod-label ".Lsw_" cmod))
-                   (slbl (car lp))
-                   (cmod1 (cdr lp)))
-              (if (eq (car built) 'direct)
-                (let ((st1 (cons (nth 2 built) (xa-rev-prepend (nth 1 built) (cons (list 0 slbl) stubs-acc)))))
-                  (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m (put stub-lbl-m lex (cons slbl built)) inj-m cmod1
-                    (cons (list 5 cc slbl) pfx-acc) st1))
-                (let* ((cs-copy-m (nth 7 built))
-                       (save-args (xa-be-x64-sw-mini-save-args cs-copy-m air-l-fn fr pro (xa-be-x64-sw-sunk-spill-m (nth 6 built) spill-m)))
-                       (no-mv-rx-p
-                         (and (pairp save-args)
-                              (not (null air-l-fn))
-                              (let ((blks (xa-air-fn-blocks air-l-fn)))
-                                (not (xa-be-x64-fn-has-mv-call-loop blks 0 (xa-air-v-nblks blks) use-cnt-m)))
-                              (not (xa-be-x64-ir-reads-mv-p rem))))
-                       (fc (if (pairp save-args)
-                             (xa-be-x64-sw-parse-fast-call rem (nth 3 built) cs-copy-m sv-m no-mv-rx-p (xa-be-x64-sw-args-mask save-args 0))
-                             nil)))
-                  (if (not (null fc))
-                    (let* ((k-args (xa-list-len save-args))
-                           (lm-p (xa-cmod-label ".Lswm_" cmod1))
-                           (mlbl (car lm-p))
-                           (lp2 (xa-cmod-label ".Lswp_" (cdr lm-p)))
-                           (plbl (car lp2))
-                           (slow-i (nth 5 fc))
-                           (has-si (has inj-m slow-i))
-                           (ls-p (if has-si (cons (get inj-m slow-i) (cdr lp2)) (xa-cmod-label ".Lsws_" (cdr lp2))))
-                           (slbl2 (car ls-p))
-                           (cmod2 (cdr ls-p))
-                           (inj1 (if has-si inj-m (put inj-m slow-i slbl2)))
-                           (st1 (cons (nth 5 built)
-                                  (xa-rev-prepend (nth 4 built)
-                                    (cons (list 5 (nth 2 built) mlbl)
-                                      (xa-rev-prepend (nth 1 built) (cons (list 0 slbl) stubs-acc))))))
-                           (a0 (cons (list 20 k-args) (cons '(1 5 4) (cons '(18 5) (cons (list 0 mlbl) st1)))))
-                           (a1 (xa-be-x64-sw-push-args save-args a0))
-                           (a2 (if (fx= (fxand k-args 1) 0) (cons '(12 4 8) a1) a1))
-                           (a3 (cons (list 9 (nth 1 fc)) (xa-rev-prepend (nth 0 fc) a2)))
-                           (a4 (cons (list 5 (xa-be-x64-invert-cc (nth 3 fc)) plbl) (xa-rev-prepend (nth 2 fc) a3)))
-                           (fc-sv-p (or (xa-be-x64-peep-rt-sv-p (nth 1 fc))
-                                        (and (not (null sv-m)) (has sv-m (nth 1 fc)))))
-                           (ret-body (if fc-sv-p (xa-be-x64-sw-drop-mvclr (nth 4 fc) nil) (nth 4 fc)))
-                           (a5 (cons '(21) (cons '(19 5) (cons '(1 4 5) (xa-rev-prepend ret-body a4)))))
-                           (a6 (xa-be-x64-sw-reload-args save-args 0 (cons (list 0 plbl) a5)))
-                           (a7 (cons (list 7 slbl2)
-                                 (xa-rev-prepend (nth 6 built)
-                                   (xa-rev-prepend pro (cons '(19 5) (cons '(1 4 5) a6)))))))
-                      (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj1 cmod2
-                        (cons (list 5 cc slbl) pfx-acc) a7))
-                    (let* ((lp2 (xa-cmod-label ".Lswp_" cmod1))
-                           (plbl (car lp2))
-                           (cmod2 (cdr lp2))
-                           (st1 (cons (nth 5 built)
-                                  (xa-rev-prepend (nth 4 built)
-                                    (cons (list 5 (nth 2 built) plbl)
-                                      (xa-rev-prepend (nth 1 built) (cons (list 0 slbl) stubs-acc))))))
-                           (st2 (cons (list 7 (nth 3 built))
-                                  (xa-rev-prepend (nth 6 built)
-                                    (xa-rev-prepend pro (cons (list 0 plbl) st1))))))
-                      (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj-m cmod2
-                        (cons (list 5 cc slbl) pfx-acc) st2))))))))
-        (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj-m cmod (cons ins pfx-acc) stubs-acc)))))
+      (cond
+        ((eq (car ins) 'sw-trap)
+         (let* ((cc (nth 1 ins)) (ltrap (nth 2 ins)) (smovs (nth 3 ins))
+                (tkey (cons ltrap (xa-list-len smovs))))
+           (if (has stub-lbl-m tkey)
+             (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj-m cmod
+               (cons (list 5 cc (get stub-lbl-m tkey)) pfx-acc) stubs-acc)
+             (let* ((lp (xa-cmod-label ".Lswp_" cmod)) (plbl (car lp)) (cmod1 (cdr lp))
+                    (st1 (cons (list 7 ltrap) (xa-rev-prepend smovs (xa-rev-prepend pro (cons (list 0 plbl) stubs-acc))))))
+               (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m (put stub-lbl-m tkey plbl) inj-m cmod1
+                 (cons (list 5 cc plbl) pfx-acc) st1)))))
+        ((eq (car ins) 'sw-br)
+         (let* ((cc (nth 1 ins)) (lex (nth 2 ins)) (built (nth 3 ins)))
+           (if (and (eq (car built) 'direct) (has stub-lbl-m lex) (equal (cdr (get stub-lbl-m lex)) built))
+             (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj-m cmod
+               (cons (list 5 cc (car (get stub-lbl-m lex))) pfx-acc) stubs-acc)
+             (let* ((lp (xa-cmod-label ".Lsw_" cmod)) (slbl (car lp)) (cmod1 (cdr lp)))
+               (if (eq (car built) 'direct)
+                 (let ((st1 (cons (nth 2 built) (xa-rev-prepend (nth 1 built) (cons (list 0 slbl) stubs-acc)))))
+                   (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m (put stub-lbl-m lex (cons slbl built)) inj-m cmod1
+                     (cons (list 5 cc slbl) pfx-acc) st1))
+                 (let* ((cs-copy-m (nth 7 built))
+                        (save-args (xa-be-x64-sw-mini-save-args cs-copy-m air-l-fn fr pro (xa-be-x64-sw-sunk-spill-m (nth 6 built) spill-m)))
+                        (no-mv-rx-p (and (pairp save-args) (not (null air-l-fn))
+                                         (let ((blks (xa-air-fn-blocks air-l-fn)))
+                                           (not (xa-be-x64-fn-has-mv-call-loop blks 0 (xa-air-v-nblks blks) use-cnt-m)))
+                                         (not (xa-be-x64-ir-reads-mv-p rem))))
+                        (fc (if (pairp save-args)
+                              (xa-be-x64-sw-parse-fast-call rem (nth 3 built) cs-copy-m sv-m no-mv-rx-p (xa-be-x64-sw-args-mask save-args 0))
+                              nil)))
+                   (if (not (null fc))
+                     (let* ((k-args (xa-list-len save-args))
+                            (lm-p (xa-cmod-label ".Lswm_" cmod1)) (mlbl (car lm-p))
+                            (lp2 (xa-cmod-label ".Lswp_" (cdr lm-p))) (plbl (car lp2))
+                            (slow-i (nth 5 fc)) (has-si (has inj-m slow-i))
+                            (ls-p (if has-si (cons (get inj-m slow-i) (cdr lp2)) (xa-cmod-label ".Lsws_" (cdr lp2))))
+                            (slbl2 (car ls-p)) (cmod2 (cdr ls-p))
+                            (inj1 (if has-si inj-m (put inj-m slow-i slbl2)))
+                            (st1 (cons (nth 5 built) (xa-rev-prepend (nth 4 built) (cons (list 5 (nth 2 built) mlbl) (xa-rev-prepend (nth 1 built) (cons (list 0 slbl) stubs-acc))))))
+                            (a0 (cons (list 20 k-args) (cons '(1 5 4) (cons '(18 5) (cons (list 0 mlbl) st1)))))
+                            (a1 (xa-be-x64-sw-push-args save-args a0))
+                            (a2 (if (fx= (fxand k-args 1) 0) (cons '(12 4 8) a1) a1))
+                            (a3 (cons (list 9 (nth 1 fc)) (xa-rev-prepend (nth 0 fc) a2)))
+                            (a4 (cons (list 5 (xa-be-x64-invert-cc (nth 3 fc)) plbl) (xa-rev-prepend (nth 2 fc) a3)))
+                            (fc-sv-p (or (xa-be-x64-peep-rt-sv-p (nth 1 fc)) (and (not (null sv-m)) (has sv-m (nth 1 fc)))))
+                            (ret-body (if fc-sv-p (xa-be-x64-sw-drop-mvclr (nth 4 fc) nil) (nth 4 fc)))
+                            (a5 (cons '(21) (cons '(19 5) (cons '(1 4 5) (xa-rev-prepend ret-body a4)))))
+                            (a6 (xa-be-x64-sw-reload-args save-args 0 (cons (list 0 plbl) a5)))
+                            (a7 (cons (list 7 slbl2) (xa-rev-prepend (nth 6 built) (xa-rev-prepend pro (cons '(19 5) (cons '(1 4 5) a6)))))))
+                       (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj1 cmod2
+                         (cons (list 5 cc slbl) pfx-acc) a7))
+                     (let* ((lp2 (xa-cmod-label ".Lswp_" cmod1)) (plbl (car lp2)) (cmod2 (cdr lp2))
+                            (st1 (cons (nth 5 built) (xa-rev-prepend (nth 4 built) (cons (list 5 (nth 2 built) plbl) (xa-rev-prepend (nth 1 built) (cons (list 0 slbl) stubs-acc))))))
+                            (st2 (cons (list 7 (nth 3 built)) (xa-rev-prepend (nth 6 built) (xa-rev-prepend pro (cons (list 0 plbl) st1))))))
+                       (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj-m cmod2
+                         (cons (list 5 cc slbl) pfx-acc) st2)))))))))
+        (t (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj-m cmod (cons ins pfx-acc) stubs-acc))))))
 
 ;; Early-exit prologue shrink-wrapping with optional single-value 1-call fast-return mini-frame outlining: hoist
 ;; straight-line pure entry checks and direct or 1-hop split early-exit branches above `push rbp`, outlining eligible
@@ -1317,18 +1326,13 @@
 (def xa-be-x64-shrink-wrap (ir fr fn-lbl noguard-p cmod)
   (xa-be-x64-shrink-wrap-ex ir nil fr fn-lbl noguard-p nil nil cmod))
 
-;; Collect the label set of the maximal trailing all-cold suffix of `ord` (non-entry `(attrs cold)` / `bjoin-m` blocks)
-;; Return nil if there is no trailing cold block, so hot blocks do not allocate empty maps.
+;; Collect the label set of the maximal trailing all-cold suffix of `ord` (non-entry `(attrs cold)` blocks only;
+;; excludes `bjoin-m` boolean-join blocks so hot paths like `numberp` fixnum joins stay frameless under `cold-call-wrap`).
 (def xa-be-x64-cold-lbl-set (ord blks bjoin-m blk-lbl-map m)
-  (if (null ord)
-    m
-    (let* ((bid (car ord))
-           (blk (xa-air-v-blk-at blks bid))
-           (cold-p (and (not (fx= bid 0))
-                        (or (and (pairp (xa-air-blk-attrs blk))
-                                 (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold"))
-                            (and (not (null bjoin-m))
-                                 (has bjoin-m (xa-air-blk-name blk)))))))
+  (if (null ord) m
+    (let* ((bid (car ord)) (blk (xa-air-v-blk-at blks bid))
+           (cold-p (and (not (fx= bid 0)) (pairp (xa-air-blk-attrs blk))
+                        (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold"))))
       (xa-be-x64-cold-lbl-set (cdr ord) blks bjoin-m blk-lbl-map
         (if cold-p (put (if (null m) (map) m) (xa-be-x64-block-label blk-lbl-map bid) t) nil)))))
 
@@ -1383,56 +1387,58 @@
 
 ;; Collect local labels targeted by a conditional jump `(5/6 cc L)` in `xs` that are in `tail-m`.
 (def xa-be-x64-ext-jcc-used (xs tail-m m)
-  (if (null xs)
-    m
+  (if (null xs) m
     (let ((ins (car xs)))
-      (if (and (or (fx= (car ins) 5) (fx= (car ins) 6)) (has tail-m (nth 2 ins)))
-        (xa-be-x64-ext-jcc-used (cdr xs) tail-m (put m (nth 2 ins) t))
-        (xa-be-x64-ext-jcc-used (cdr xs) tail-m m)))))
+      (xa-be-x64-ext-jcc-used (cdr xs) tail-m
+        (if (and (or (fx= (car ins) 5) (fx= (car ins) 6)) (has tail-m (nth 2 ins))) (put m (nth 2 ins) t) m)))))
 
 ;; Insert `(163 11 11)` (`xor r11d, r11d`, zero-latency 3B scratch zero) at any remaining bare `(0 L) (7 ext)` block
 ;; targeted by a `jcc` so downstream `xa-peephole-o2` never threads `jcc L` into an illegal cross-function `jcc ext`.
 (def xa-be-x64-guard-ext-tails (xs guard-m acc)
-  (if (null xs)
-    (reverse acc)
+  (if (null xs) (reverse acc)
     (let ((ins (car xs)))
-      (if (and (fx= (car ins) 0) (has guard-m (nth 1 ins)))
-        (xa-be-x64-guard-ext-tails (cdr xs) guard-m (cons '(163 11 11) (cons ins acc)))
-        (xa-be-x64-guard-ext-tails (cdr xs) guard-m (cons ins acc))))))
+      (xa-be-x64-guard-ext-tails (cdr xs) guard-m
+        (if (and (fx= (car ins) 0) (has guard-m (nth 1 ins))) (cons '(163 11 11) (cons ins acc)) (cons ins acc))))))
 
 ;; Eliminate `(5 cc L)` branches to empty external-tailcall labels in frameless (or remapper-stripped) functions.
 (def xa-be-x64-fix-ext-jcc (ir fr cmod stripped-p)
-  (if (not (or stripped-p (xa-be-x64-fr-frameless-p fr)))
-    (cons ir cmod)
+  (if (not (or stripped-p (xa-be-x64-fr-frameless-p fr))) (cons ir cmod)
     (let ((tm (xa-be-x64-ext-tail-lbls ir (map))))
-      (if (fx= (map-len tm) 0)
-        (cons ir cmod)
-        (let* ((r1 (xa-be-x64-fix-ext-jcc-loop ir tm cmod nil))
-               (ir1 (car r1))
-               (cmod1 (cdr r1))
-               (gm (xa-be-x64-ext-jcc-used ir1 tm (map))))
-          (cons (if (fx= (map-len gm) 0) ir1 (xa-be-x64-guard-ext-tails ir1 gm nil)) cmod1))))))
+      (if (fx= (map-len tm) 0) (cons ir cmod)
+        (let* ((r1 (xa-be-x64-fix-ext-jcc-loop ir tm cmod nil)) (ir1 (car r1)) (gm (xa-be-x64-ext-jcc-used ir1 tm (map))))
+          (cons (if (fx= (map-len gm) 0) ir1 (xa-be-x64-guard-ext-tails ir1 gm nil)) (cdr r1)))))))
 
 ;; Map SysV GPR parameter count `0..6` to its 16-bit incoming argument register mask (`rdi,rsi,rdx,rcx,r8,r9`).
 (def xa-be-x64-ccw-entry-mask (gcnt)
-  (case gcnt
-    (0 0) (1 128) (2 192) (3 196) (4 198) (5 454) (else 966)))
+  (case gcnt (0 0) (1 128) (2 192) (3 196) (4 198) (5 454) (else 966)))
 
-;; Split at the cold boundary only if the hot prefix contains no calls and cannot fall through.
-;; Check the last hot instruction on the reversed prefix, before reversing or indexing any labels.
-(def xa-be-x64-ccw-split-cold (xs cold-m acc)
-  (if (null xs)
-    nil
-    (let* ((ins (car xs))
-           (op (car ins)))
+;; True when a cold-suffix block `xs` has zero calls, touches neither `rsp` nor `rbp` (except canonical epilogue
+;; ops/cs-restores), and ends with an unconditional transfer before the next label (so it stays frameless in `hot-ir`).
+(def- xa-be-x64-ccw-blk-callfree-p (xs last-op)
+  (if (null xs) nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((fx= op 0) (or (fx= last-op 7) (fx= last-op 8) (fx= last-op 21) (fx= last-op 60)))
+        ((or (fx= op 21) (equal ins '(1 4 5)) (equal ins '(19 5))
+             (and (fx= op 2) (fx= (nth 2 ins) 5) (let ((d (nth 1 ins))) (or (fx= d 3) (fx= d 12) (fx= d 13) (fx= d 14) (fx= d 15)))))
+         (xa-be-x64-ccw-blk-callfree-p (cdr xs) op))
+        (t (let ((gm (xa-be-x64-ccw-ins-gpr-mask ins)))
+             (if (and (fx>= gm 0) (fx= (fxand gm 48) 0)) (xa-be-x64-ccw-blk-callfree-p (cdr xs) op) nil)))))))
+
+;; Split at the first frame-needing cold boundary only if the hot prefix contains no calls and cannot fall through.
+(def xa-be-x64-ccw-split-cold-loop (xs cold-m seen-cold acc)
+  (if (null xs) nil
+    (let* ((ins (car xs)) (op (car ins)))
       (case op
         ((9 59) nil)
-        (0 (if (has cold-m (nth 1 ins))
-             (and (pairp acc) (case (car (car acc))
-                               ((7 8 21 60 75) (cons (reverse acc) xs))
-                               (else nil)))
-             (xa-be-x64-ccw-split-cold (cdr xs) cold-m (cons ins acc))))
-        (else (xa-be-x64-ccw-split-cold (cdr xs) cold-m (cons ins acc)))))))
+        (0 (let ((sc (or seen-cold (has cold-m (nth 1 ins)))))
+             (if (and sc (not (xa-be-x64-ccw-blk-callfree-p (cdr xs) -1)))
+               (and (pairp acc) (case (car (car acc)) ((7 8 21 60 75) (cons (reverse acc) xs)) (else nil)))
+               (xa-be-x64-ccw-split-cold-loop (cdr xs) cold-m sc (cons ins acc)))))
+        (else (xa-be-x64-ccw-split-cold-loop (cdr xs) cold-m seen-cold (cons ins acc)))))))
+
+;; Backwards-compatible 3-arg wrapper for `xa-be-x64-ccw-split-cold-loop`.
+(def xa-be-x64-ccw-split-cold (xs cold-m acc) (xa-be-x64-ccw-split-cold-loop xs cold-m nil acc))
 
 ;; Split `hot-ir` into `(list pre-pro pro-frame hot-body cs-offs)` where `pro-frame` is strictly the stack frame
 ;; setup (counted with `n-tot == |cs-offs|` or uncounted with raw saves) and `cs-offs` is `((cs . rbp-off) ...)`.
@@ -1477,35 +1483,45 @@
            ((and (fx= op 142) (fx= (nth 1 ins) 5) (fx< (nth 2 ins) -8) (equal (nth 3 ins) 7)) nil)
            (t
             (let ((cs-fwd (reverse cs-offs)))
-              (if (and (not (null cs-fwd))
-                       (or (fx= n-hdr 0) (fx= n-hdr (xa-list-len cs-fwd))))
+              (if (or (fx= n-hdr 0) (fx= n-hdr (xa-list-len cs-fwd)))
                 (list (reverse pre-acc) (reverse pro-acc) xs cs-fwd)
                 nil)))))
         (else nil)))))
 
+;; Prepend `n` nil-slot pushes `(20 7)` onto `acc`.
+(def- xa-be-x64-ccw-push-nils (n acc)
+  (if (fx<= n 0) acc (xa-be-x64-ccw-push-nils (fx- n 1) (cons '(20 7) acc))))
+
+;; Restore a `gcd`-shortened cold prologue `(20 k-cs) ... (12 4 sub)` to full `(20 n-tot) ... (20 7)*extra [(12 4 ns)]`
+;; so `.Lhc_` never sets MIR running-count bit 1024 and `.Lch_` merges cleanly back into frameless hot blocks.
+(def- xa-be-x64-ccw-unroll-gcd-pro (xs n-tot extra acc)
+  (if (null xs) nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((fx= op 20) (xa-be-x64-ccw-unroll-gcd-pro (cdr xs) n-tot extra (cons (list 20 n-tot) acc)))
+        ((and (fx= op 12) (fx= (nth 1 ins) 4) (null (cdr xs)))
+         (let ((ns (fx- (nth 2 ins) (fx* 8 extra))))
+           (if (fx< ns 0) nil
+             (let ((a1 (xa-be-x64-ccw-push-nils extra acc)))
+               (reverse (if (fx> ns 0) (cons (list 12 4 ns) a1) a1))))))
+        (t (xa-be-x64-ccw-unroll-gcd-pro (cdr xs) n-tot extra (cons ins acc)))))))
+
 ;; Collect all label definitions `(0 lbl)` in `xs` into map `m`.
 (def xa-be-x64-ccw-collect-lbls (xs m)
-  (if (null xs)
-    m
+  (if (null xs) m
     (let ((ins (car xs)))
       (xa-be-x64-ccw-collect-lbls (cdr xs) (if (fx= (car ins) 0) (put m (nth 1 ins) t) m)))))
 
 ;; Build a lookup map of callee-saved GPR ids present in `cs-offs`.
 (def xa-be-x64-ccw-cs-set (cs-offs m)
-  (if (null cs-offs)
-    m
-    (xa-be-x64-ccw-cs-set (cdr cs-offs) (put m (car (car cs-offs)) t))))
+  (if (null cs-offs) m (xa-be-x64-ccw-cs-set (cdr cs-offs) (put m (car (car cs-offs)) t))))
 
 ;; Peel leading `(1 cs arg)` entry-parameter copies from `hot-body`, returning `(cons entry-copy-m rest)`.
 (def xa-be-x64-ccw-peel-entry-copies (xs cs-set copy-m)
-  (if (null xs)
-    (cons copy-m xs)
+  (if (null xs) (cons copy-m xs)
     (let ((ins (car xs)))
-      (if (and (fx= (car ins) 1)
-               (has cs-set (nth 1 ins))
-               (not (has copy-m (nth 1 ins)))
-               (let ((s (nth 2 ins)))
-                 (or (fx= s 0) (fx= s 1) (fx= s 2) (fx= s 6) (fx= s 7) (fx= s 8) (fx= s 9))))
+      (if (and (fx= (car ins) 1) (has cs-set (nth 1 ins)) (not (has copy-m (nth 1 ins)))
+               (let ((s (nth 2 ins))) (or (fx= s 0) (fx= s 1) (fx= s 2) (fx= s 6) (fx= s 7) (fx= s 8) (fx= s 9))))
         (xa-be-x64-ccw-peel-entry-copies (cdr xs) cs-set (put copy-m (nth 1 ins) (nth 2 ins)))
         (cons copy-m xs)))))
 
@@ -1638,36 +1654,26 @@
 
 ;; Check that every cold target in `hc-m` is flags-dead on entry (safe after `pro-frame`'s `sub rsp`).
 (def xa-be-x64-ccw-cold-fdead-ok-p (xs hc-m)
-  (cond
-    ((null xs) t)
-    ((and (fx= (car (car xs)) 0) (has hc-m (nth 1 (car xs))))
-     (if (xa-be-x64-peep-flags-dead-next-p (cdr xs) nil 12)
-       (xa-be-x64-ccw-cold-fdead-ok-p (cdr xs) hc-m)
-       nil))
-    (t (xa-be-x64-ccw-cold-fdead-ok-p (cdr xs) hc-m))))
+  (cond ((null xs) t)
+        ((and (fx= (car (car xs)) 0) (has hc-m (nth 1 (car xs))))
+         (and (xa-be-x64-peep-flags-dead-next-p (cdr xs) nil 12) (xa-be-x64-ccw-cold-fdead-ok-p (cdr xs) hc-m)))
+        (t (xa-be-x64-ccw-cold-fdead-ok-p (cdr xs) hc-m))))
 
 ;; Allocate `.Lhc_` hot-to-cold bridge labels for every target label in `tgts`.
 (def xa-be-x64-ccw-alloc-hc (tgts m cmod)
-  (if (null tgts)
-    (cons m cmod)
+  (if (null tgts) (cons m cmod)
     (let ((lp (xa-cmod-label ".Lhc_" cmod)))
       (xa-be-x64-ccw-alloc-hc (cdr tgts) (put m (car tgts) (car lp)) (cdr lp)))))
 
 ;; Return true when `r11` (bit 2048) is provably dead on entry to `xs` (checked conservatively via straight-line
 ;; kills/exits and `lv-in` at branch/label targets).
 (def xa-be-x64-ccw-r11-dead-p (xs lv-l2b lv-in fuel)
-  (if (or (fx<= fuel 0) (null xs))
-    nil
-    (let* ((ins (car xs))
-           (op (car ins)))
+  (if (or (fx<= fuel 0) (null xs)) nil
+    (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((fx= op 21) t)
-        ((fx= op 0)
-         (let ((bid (get lv-l2b (nth 1 ins))))
-           (and (not (null bid)) (fx= (fxand (xa-be-x64-lv-get lv-in bid) 2048) 0))))
-        ((or (fx= op 7) (fx= op 8))
-         (let ((bid (get lv-l2b (nth 1 ins))))
-           (and (not (null bid)) (fx= (fxand (xa-be-x64-lv-get lv-in bid) 2048) 0))))
+        ((or (fx= op 0) (fx= op 7) (fx= op 8))
+         (let ((bid (get lv-l2b (nth 1 ins)))) (and (not (null bid)) (fx= (fxand (xa-be-x64-lv-get lv-in bid) 2048) 0))))
         ((or (fx= op 5) (fx= op 6))
          (let ((bid (get lv-l2b (nth 2 ins))))
            (and (not (null bid)) (fx= (fxand (xa-be-x64-lv-get lv-in bid) 2048) 0)
@@ -1676,20 +1682,14 @@
         ((and (or (fx= op 1) (fx= op 2) (fx= op 14) (fx= op 38) (fx= op 135) (fx= op 143) (fx= op 245))
               (fx= (nth 1 ins) 11) (not (fx= (nth 2 ins) 11))) t)
         ((and (fx= op 163) (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) t)
-        (t
-         (let ((gm (xa-be-x64-ccw-ins-gpr-mask ins)))
-           (if (and (fx>= gm 0) (fx= (fxand gm 2048) 0))
-             (xa-be-x64-ccw-r11-dead-p (cdr xs) lv-l2b lv-in (fx- fuel 1))
-             nil)))))))
+        (t (let ((gm (xa-be-x64-ccw-ins-gpr-mask ins)))
+             (if (and (fx>= gm 0) (fx= (fxand gm 2048) 0)) (xa-be-x64-ccw-r11-dead-p (cdr xs) lv-l2b lv-in (fx- fuel 1)) nil)))))))
 
 ;; Compute the union of `lv-in` register bitmasks across all cold entry labels in `tgts` (65535 if any is missing).
 (def xa-be-x64-ccw-cold-live-u (tgts lv-l2b lv-in acc)
-  (if (null tgts)
-    acc
+  (if (null tgts) acc
     (let ((bid (get lv-l2b (car tgts))))
-      (if (null bid)
-        65535
-        (xa-be-x64-ccw-cold-live-u (cdr tgts) lv-l2b lv-in (fxor acc (xa-be-x64-lv-get lv-in bid)))))))
+      (if (null bid) 65535 (xa-be-x64-ccw-cold-live-u (cdr tgts) lv-l2b lv-in (fxor acc (xa-be-x64-lv-get lv-in bid)))))))
 
 ;; Compute the 16-bit mask of all hot caller-saved registers assigned in map `m`.
 (def xa-be-x64-ccw-vals-mask (ks m acc)
@@ -1855,114 +1855,107 @@
 ;; Emit `.Lhc_` hot-to-cold bridge stubs: run `pro-frame`, populate live and definitely-defined `cs` roots from `hot[cs]`
 ;; (or tagged nil 7 when dead or never written on hot paths into `Lc` for GC safety), spill promoted raw regs, and jump to `Lc`.
 (def xa-be-x64-ccw-hc-cs-moves (cs-offs cs-remap live-lc must-lc acc)
-  (if (null cs-offs)
-    acc
-    (let* ((cs (car (car cs-offs)))
-           (bit (fxshl 1 cs))
-           (copy-p (and (not (fx= (fxand live-lc bit) 0))
-                        (not (fx= (fxand must-lc bit) 0)))))
+  (if (null cs-offs) acc
+    (let* ((cs (car (car cs-offs))) (bit (fxshl 1 cs))
+           (copy-p (and (not (fx= (fxand live-lc bit) 0)) (not (fx= (fxand must-lc bit) 0)))))
       (xa-be-x64-ccw-hc-cs-moves (cdr cs-offs) cs-remap live-lc must-lc
         (cons (if copy-p (list 1 cs (get cs-remap cs)) (list 4 cs 7)) acc)))))
 
 ;; Emit raw-slot spill stores `(3 5 off hot[off])` inside a `.Lhc_` bridge stub.
 (def xa-be-x64-ccw-hc-raw-moves (raw-offs raw-remap acc)
-  (if (null raw-offs)
-    acc
-    (let ((off (car raw-offs)))
-      (xa-be-x64-ccw-hc-raw-moves (cdr raw-offs) raw-remap (cons (list 3 5 off (get raw-remap off)) acc)))))
+  (if (null raw-offs) acc
+    (let ((off (car raw-offs))) (xa-be-x64-ccw-hc-raw-moves (cdr raw-offs) raw-remap (cons (list 3 5 off (get raw-remap off)) acc)))))
 
 ;; Build all `.Lhc_` hot-to-cold bridge stubs for targets in `tgts`.
 (def xa-be-x64-ccw-build-hc (tgts pro-frame cs-offs cs-remap raw-offs raw-remap hc-lbl-m lbl-to-bid live-in-m hc-r hc-m acc)
-  (if (null tgts)
-    (reverse acc)
-    (let* ((lc (car tgts))
-           (blbl (get hc-lbl-m lc))
-           (bid (get lbl-to-bid lc))
+  (if (null tgts) (reverse acc)
+    (let* ((lc (car tgts)) (bid (get lbl-to-bid lc))
            (lr0 (if (null bid) nil (xa-be-x64-lv-get live-in-m bid)))
-           (live-lc (if (null lr0) 65535 lr0))
-           (must-lc (if (has hc-r lc) (get hc-m lc) 0))
-           (a1 (xa-rev-prepend pro-frame (cons (list 0 blbl) acc)))
-           (a2 (xa-be-x64-ccw-hc-cs-moves cs-offs cs-remap live-lc must-lc a1))
-           (a3 (xa-be-x64-ccw-hc-raw-moves raw-offs raw-remap a2)))
+           (a3 (xa-be-x64-ccw-hc-raw-moves raw-offs raw-remap
+                 (xa-be-x64-ccw-hc-cs-moves cs-offs cs-remap (if (null lr0) 65535 lr0) (if (has hc-r lc) (get hc-m lc) 0)
+                   (xa-rev-prepend pro-frame (cons (list 0 (get hc-lbl-m lc)) acc))))))
       (xa-be-x64-ccw-build-hc (cdr tgts) pro-frame cs-offs cs-remap raw-offs raw-remap hc-lbl-m lbl-to-bid live-in-m hc-r hc-m
         (cons (list 7 lc) a3)))))
 
 ;; Rewrite `cold-ir` redirecting every jump/jcc targeting a hot label `Lh` to a shared `.Lch_` return-to-hot bridge.
 (def xa-be-x64-ccw-rw-cold (xs hot-lbls ch-m cmod acc)
-  (if (null xs)
-    (list (reverse acc) ch-m cmod)
-    (let* ((ins (car xs))
-           (op (car ins)))
-      (cond
-        ((and (or (fx= op 5) (fx= op 6)) (has hot-lbls (nth 2 ins)))
-         (let ((lh (nth 2 ins)))
-           (if (has ch-m lh)
-             (xa-be-x64-ccw-rw-cold (cdr xs) hot-lbls ch-m cmod (cons (list op (nth 1 ins) (get ch-m lh)) acc))
-             (let ((lp (xa-cmod-label ".Lch_" cmod)))
-               (xa-be-x64-ccw-rw-cold (cdr xs) hot-lbls (put ch-m lh (car lp)) (cdr lp)
-                 (cons (list op (nth 1 ins) (car lp)) acc))))))
-        ((and (or (fx= op 7) (fx= op 8)) (has hot-lbls (nth 1 ins)))
-         (let ((lh (nth 1 ins)))
-           (if (has ch-m lh)
-             (xa-be-x64-ccw-rw-cold (cdr xs) hot-lbls ch-m cmod (cons (list op (get ch-m lh)) acc))
-             (let ((lp (xa-cmod-label ".Lch_" cmod)))
-               (xa-be-x64-ccw-rw-cold (cdr xs) hot-lbls (put ch-m lh (car lp)) (cdr lp)
-                 (cons (list op (car lp)) acc))))))
-        (t (xa-be-x64-ccw-rw-cold (cdr xs) hot-lbls ch-m cmod (cons ins acc)))))))
+  (if (null xs) (list (reverse acc) ch-m cmod)
+    (let* ((ins (car xs)) (op (car ins))
+           (jcc-p (or (fx= op 5) (fx= op 6)))
+           (lh (cond (jcc-p (nth 2 ins)) ((or (fx= op 7) (fx= op 8)) (nth 1 ins)) (t nil))))
+      (if (and (not (null lh)) (has hot-lbls lh))
+        (let* ((has-p (has ch-m lh))
+               (lp (if has-p (cons (get ch-m lh) cmod) (xa-cmod-label ".Lch_" cmod)))
+               (blbl (car lp)))
+          (xa-be-x64-ccw-rw-cold (cdr xs) hot-lbls (if has-p ch-m (put ch-m lh blbl)) (cdr lp)
+            (cons (if jcc-p (list op (nth 1 ins) blbl) (list op blbl)) acc)))
+        (xa-be-x64-ccw-rw-cold (cdr xs) hot-lbls ch-m cmod (cons ins acc))))))
 
 ;; Emit cold-to-hot moves `(1 hot[cs] cs)` inside a `.Lch_` bridge stub (flag-free).
 (def xa-be-x64-ccw-ch-cs-moves (cs-offs cs-remap acc)
-  (if (null cs-offs)
-    acc
-    (let ((cs (car (car cs-offs))))
-      (xa-be-x64-ccw-ch-cs-moves (cdr cs-offs) cs-remap (cons (list 1 (get cs-remap cs) cs) acc)))))
+  (if (null cs-offs) acc (let ((cs (car (car cs-offs)))) (xa-be-x64-ccw-ch-cs-moves (cdr cs-offs) cs-remap (cons (list 1 (get cs-remap cs) cs) acc)))))
 
 ;; Emit cold-to-hot raw slot reloads `(2 hot[off] 5 off)` inside a `.Lch_` bridge stub (flag-free).
 (def xa-be-x64-ccw-ch-raw-moves (raw-offs raw-remap acc)
-  (if (null raw-offs)
-    acc
-    (let ((off (car raw-offs)))
-      (xa-be-x64-ccw-ch-raw-moves (cdr raw-offs) raw-remap (cons (list 2 (get raw-remap off) 5 off) acc)))))
+  (if (null raw-offs) acc (let ((off (car raw-offs))) (xa-be-x64-ccw-ch-raw-moves (cdr raw-offs) raw-remap (cons (list 2 (get raw-remap off) 5 off) acc)))))
 
 ;; Emit canonical callee-saved restores `(2 cs 5 save-off)` inside a `.Lch_` bridge stub (flag-free).
 (def xa-be-x64-ccw-ch-restores (cs-offs acc)
-  (if (null cs-offs)
-    acc
-    (let ((p (car cs-offs)))
-      (xa-be-x64-ccw-ch-restores (cdr cs-offs) (cons (list 2 (car p) 5 (cdr p)) acc)))))
+  (if (null cs-offs) acc (let ((p (car cs-offs))) (xa-be-x64-ccw-ch-restores (cdr cs-offs) (cons (list 2 (car p) 5 (cdr p)) acc)))))
 
 ;; Build all `.Lch_` cold-to-hot return bridge stubs (100% flag-preserving: moves + restores + mov rsp,rbp + pop rbp).
 (def xa-be-x64-ccw-build-ch (lhs ch-m cs-offs cs-remap raw-offs raw-remap acc)
   (if (null lhs)
     (reverse acc)
-    (let* ((lh (car lhs))
-           (blbl (get ch-m lh))
-           (a1 (cons (list 0 blbl) acc))
-           (a2 (xa-be-x64-ccw-ch-cs-moves cs-offs cs-remap a1))
-           (a3 (xa-be-x64-ccw-ch-raw-moves raw-offs raw-remap a2))
-           (a4 (xa-be-x64-ccw-ch-restores cs-offs a3)))
+    (let* ((lh (car lhs)) (blbl (get ch-m lh))
+           (a4 (xa-be-x64-ccw-ch-restores cs-offs
+                 (xa-be-x64-ccw-ch-raw-moves raw-offs raw-remap
+                   (xa-be-x64-ccw-ch-cs-moves cs-offs cs-remap (cons (list 0 blbl) acc))))))
       (xa-be-x64-ccw-build-ch (cdr lhs) ch-m cs-offs cs-remap raw-offs raw-remap
         (cons (list 7 lh) (cons '(19 5) (cons '(1 4 5) a4)))))))
+
+;; Drop running-count `[rbp-8]` header stores `(142 5 -8 _)` from `cold-ir` once `.Lhc_` pushes full `n-tot`.
+(def- xa-be-x64-ccw-strip-hdr-st (xs acc)
+  (if (null xs) (reverse acc)
+    (let ((ins (car xs)))
+      (xa-be-x64-ccw-strip-hdr-st (cdr xs)
+        (if (and (fx= (car ins) 142) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) -8)) acc (cons ins acc))))))
+
+;; Verify fail-closed that cold-only extra GC slots `[gc-floor .. extra-hi)` in `cold-ir` are never read before
+;; being written in the same straight-line cold block and that every cold `call` has `[rbp-8]` updated to cover them.
+(def xa-be-x64-ccw-cold-gcs-ok-p (xs gc-floor extra-hi wr-m max-k cur-hdr)
+  (if (null xs) t
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (fx= op 0) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 75))
+         (xa-be-x64-ccw-cold-gcs-ok-p (cdr xs) gc-floor extra-hi (map) 0 0))
+        ((and (fx= op 142) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) -8) (numberp (nth 3 ins)))
+         (xa-be-x64-ccw-cold-gcs-ok-p (cdr xs) gc-floor extra-hi wr-m max-k (nth 3 ins)))
+        ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) -8)) nil)
+        ((and (or (fx= op 3) (fx= op 142)) (fx= (nth 1 ins) 5) (fx>= (nth 2 ins) gc-floor) (fx< (nth 2 ins) extra-hi))
+         (let* ((off (nth 2 ins)) (k (fx- (fx/ (fx- 0 off) 8) 1)))
+           (xa-be-x64-ccw-cold-gcs-ok-p (cdr xs) gc-floor extra-hi (put wr-m off t) (if (fx> k max-k) k max-k) cur-hdr)))
+        ((and (or (fx= op 2) (fx= op 38) (fx= op 135) (fx= op 143)) (fx= (nth 2 ins) 5) (fx>= (nth 3 ins) gc-floor) (fx< (nth 3 ins) extra-hi))
+         (if (has wr-m (nth 3 ins)) (xa-be-x64-ccw-cold-gcs-ok-p (cdr xs) gc-floor extra-hi wr-m max-k cur-hdr) nil))
+        ((and (fx= op 9) (fx> max-k 0) (fx< cur-hdr max-k)) nil)
+        ((case op
+           (14 (and (fx= (nth 2 ins) 5) (fx>= (nth 3 ins) gc-floor) (fx< (nth 3 ins) extra-hi)))
+           ((39 72 73 74 96 98 115 136 144 151) (fx= (nth 1 ins) 5))
+           ((81 95 97 114) (fx= (nth 2 ins) 5))
+           ((40 42 44 120 148 187 196 197 210) (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))
+           ((41 43 45 188 190 211) (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)))
+           (else nil)) nil)
+        (t (xa-be-x64-ccw-cold-gcs-ok-p (cdr xs) gc-floor extra-hi wr-m max-k cur-hdr))))))
 
 ;; Cold-call frameless hot-path shrink-wrapping: for functions whose `call` instructions live exclusively in the
 ;; out-of-line cold suffix (`gcd-cold-m`), remap callee-saved roots and raw slots in the call-free hot path into free
 ;; caller-saved GPRs, run the hot path 100% frameless, and construct/tear down the canonical counted/uncounted frame
-;; strictly on hot<->cold bridge edges.
+;; strictly on hot<->cold bridge edges (supporting zero-CS and cold-safepoint GC save-slot frames).
 (def xa-be-x64-cold-call-wrap (ir air-l-fn fr gcd-cold-m clo-self-vids has-jtbl-p has-fp-get-p call-arity-m cmod)
-  (if (or (null ir)
-          (xa-be-x64-fr-frameless-p fr)
-          (null gcd-cold-m)
-          (fx= (map-len gcd-cold-m) 0)
-          has-jtbl-p
-          has-fp-get-p
-          (not (null (xa-be-x64-fr-prof-fid fr)))
-          (xa-be-x64-fr-has-simd fr)
-          (fx< (xa-be-x64-fr-alloca-base fr) 0)
-          (pairp clo-self-vids)
-          (and (xa-be-x64-fr-counted-p fr)
-               (not (fx= (xa-be-x64-fr-n-tot fr) (xa-list-len (xa-be-x64-fr-saved-roots fr)))))
-          (and (not (null air-l-fn))
-               (fx>= (xa-be-x64-ret-gpr-count (xa-air-fn-rets air-l-fn) 0) 2))
+  (if (or (null ir) (xa-be-x64-fr-frameless-p fr) (null gcd-cold-m) (fx= (map-len gcd-cold-m) 0)
+          has-jtbl-p has-fp-get-p (not (null (xa-be-x64-fr-prof-fid fr))) (xa-be-x64-fr-has-simd fr)
+          (fx< (xa-be-x64-fr-alloca-base fr) 0) (pairp clo-self-vids)
+          (and (not (null air-l-fn)) (fx>= (xa-be-x64-ret-gpr-count (xa-air-fn-rets air-l-fn) 0) 2))
           (xa-cmod-sandbox-p cmod))
     (cons ir cmod)
     (let* ((pk (xa-be-x64-count-params-kinds (xa-air-fn-params air-l-fn) 0 0))
@@ -1976,74 +1969,60 @@
             (let ((sp (xa-be-x64-ccw-split-pro hot-ir 0 nil nil 0 nil)))
               (if (null sp)
                 (cons ir cmod)
-                (let* ((pre-pro (nth 0 sp))
-                       (pro-frame (nth 1 sp))
-                       (hot-body (nth 2 sp))
-                       (cs-offs (nth 3 sp))
-                       (gc-floor (if (xa-be-x64-fr-counted-p fr)
-                                   (fx- -8 (fx* 8 (xa-be-x64-fr-n-tot fr)))
-                                   (fx- -8 (fx* 8 (xa-list-len cs-offs)))))
+                (let* ((pre-pro (nth 0 sp)) (pro-frame (nth 1 sp)) (hot-body (nth 2 sp)) (cs-offs (nth 3 sp))
+                       (k-cs (xa-list-len cs-offs))
+                       (n-tot (xa-be-x64-fr-n-tot fr))
+                       (unroll-p (and (xa-be-x64-fr-counted-p fr) (fx> n-tot k-cs)))
+                       (pro-use (if unroll-p (xa-be-x64-ccw-unroll-gcd-pro pro-frame n-tot (fx- n-tot k-cs) nil) pro-frame))
+                       (gc-floor (if (xa-be-x64-fr-counted-p fr) (fx- -8 (fx* 8 n-tot)) (fx- -8 (fx* 8 k-cs))))
+                       (extra-gc-ok (and (not (null pro-use))
+                                         (or (not unroll-p)
+                                             (xa-be-x64-ccw-cold-gcs-ok-p cold-ir gc-floor (fx- -8 (fx* 8 k-cs)) (map) 0 0))))
                        (cs-set (xa-be-x64-ccw-cs-set cs-offs (map)))
                        (ec (xa-be-x64-ccw-peel-entry-copies hot-body cs-set (map)))
-                       (entry-copy-m (car ec))
-                       (hot-after-ec (cdr ec))
+                       (entry-copy-m (car ec)) (hot-after-ec (cdr ec))
                        (hot-lbls (xa-be-x64-ccw-collect-lbls hot-body (map)))
                        (cold-lbls (xa-be-x64-ccw-collect-lbls cold-ir (map)))
-                       (hs (xa-be-x64-ccw-scan-hot hot-after-ec cs-offs gc-floor cold-lbls hot-lbls 0 (map) (map))))
+                       (hs (if extra-gc-ok (xa-be-x64-ccw-scan-hot hot-after-ec cs-offs gc-floor cold-lbls hot-lbls 0 (map) (map)) nil)))
                   (if (or (null hs) (fx= (map-len (nth 2 hs)) 0))
                     (cons ir cmod)
-                    (let* ((used-m (nth 0 hs))
-                           (raw-m (nth 1 hs))
-                           (hc-m (nth 2 hs))
+                    (let* ((used-m (nth 0 hs)) (raw-m (nth 1 hs)) (hc-m (nth 2 hs))
                            (entry-arg-m (xa-be-x64-ccw-entry-mask gcnt))
                            (ca (xa-be-x64-ccw-assign-cs cs-offs entry-copy-m used-m entry-arg-m 0 (map))))
-                      (if (null ca)
-                        (cons ir cmod)
-                        (let* ((cs-remap (nth 0 ca))
-                               (taken-m (nth 1 ca))
-                               (raw-offs (map-keys raw-m))
+                      (if (null ca) (cons ir cmod)
+                        (let* ((cs-remap (nth 0 ca)) (taken-m (nth 1 ca)) (raw-offs (map-keys raw-m))
                                (raw-remap (xa-be-x64-ccw-assign-raw raw-offs used-m entry-arg-m taken-m (map))))
                           (if (or (null raw-remap) (not (xa-be-x64-ccw-cold-fdead-ok-p cold-ir hc-m)))
                             (cons ir cmod)
                             ;; Compute exact liveness of the original IR so `.Lhc_` bridges nil-fill dead GC roots.
                             (let* ((lv-sp (xa-be-x64-lv-split ir nil nil 0 nil nil nil nil nil (map)))
-                                   (lv-blks-raw (nth 0 lv-sp))
-                                   (lv-l2b (nth 1 lv-sp))
+                                   (lv-blks-raw (nth 0 lv-sp)) (lv-l2b (nth 1 lv-sp))
                                    (lv-rmask (if (nth 2 lv-sp) 61759 61497))
                                    (lv-blks (if (null lv-blks-raw) nil (xa-be-x64-lv-prep-blks lv-blks-raw lv-l2b call-arity-m lv-rmask nil)))
                                    (lv-in (if (null lv-blks) nil (xa-be-x64-lv-solve lv-blks (vec-len lv-blks)))))
-                              (if (null lv-in)
-                                (cons ir cmod)
+                              (if (null lv-in) (cons ir cmod)
                                 (let* ((hc-tgts (map-keys hc-m))
                                        (all-hot-m (fxor taken-m (xa-be-x64-ccw-vals-mask raw-offs raw-remap 0)))
                                        (cold-lu (xa-be-x64-ccw-cold-live-u hc-tgts lv-l2b lv-in 0)))
-                                  ;; Ensure no reused entry-arg hot GPR is live-in to any cold block entry (non-entry
-                                  ;; hot GPRs are absent from `used-m` and `entry-arg-m`, so hot cannot define them).
                                   (if (not (fx= (fxand cold-lu (fxand all-hot-m entry-arg-m)) 0))
                                     (cons ir cmod)
                                     (let* ((ha (xa-be-x64-ccw-alloc-hc hc-tgts (map) cmod))
-                                           (hc-lbl-m (car ha))
-                                           (cmod1 (cdr ha))
+                                           (hc-lbl-m (car ha)) (cmod1 (cdr ha))
                                            (cr (xa-be-x64-ccw-rw-cold cold-ir hot-lbls (map) cmod1 nil))
-                                           (cold-rw (nth 0 cr))
-                                           (ch-m (nth 1 cr))
-                                           (cmod2 (nth 2 cr))
+                                           (cold-rw0 (nth 0 cr)) (ch-m (nth 1 cr)) (cmod2 (nth 2 cr))
+                                           (cold-rw (if unroll-p (xa-be-x64-ccw-strip-hdr-st cold-rw0 nil) cold-rw0))
                                            (cs-all-m (xa-be-x64-ccw-cs-mask cs-offs 0))
                                            (seed-ch (xa-be-x64-ccw-def-seed-ch (map-keys ch-m) cs-all-m (map) (map) (map)))
                                            (hdefs (xa-be-x64-ccw-def-fix hot-body cs-offs cs-all-m cold-lbls hot-lbls
-                                                    (nth 0 seed-ch) (nth 1 seed-ch) (nth 2 seed-ch)
-                                                    (map) (map) (map) 16)))
+                                                    (nth 0 seed-ch) (nth 1 seed-ch) (nth 2 seed-ch) (map) (map) (map) 16)))
                                       (if (or (null hdefs)
                                               (not (xa-be-x64-ccw-hc-defs-ok-p hc-tgts cs-all-m lv-l2b lv-in
                                                      (nth 0 hdefs) (nth 1 hdefs) (nth 2 hdefs))))
                                         (cons ir cmod)
                                         (let* ((hot-rw (xa-be-x64-ccw-rw-hot hot-body cs-offs cs-remap raw-remap hc-lbl-m lv-l2b lv-in nil))
-                                               (hc-br (xa-be-x64-ccw-build-hc hc-tgts pro-frame cs-offs cs-remap raw-offs raw-remap hc-lbl-m lv-l2b lv-in (nth 0 hdefs) (nth 1 hdefs) nil))
+                                               (hc-br (xa-be-x64-ccw-build-hc hc-tgts pro-use cs-offs cs-remap raw-offs raw-remap hc-lbl-m lv-l2b lv-in (nth 0 hdefs) (nth 1 hdefs) nil))
                                                (ch-br (xa-be-x64-ccw-build-ch (map-keys ch-m) ch-m cs-offs cs-remap raw-offs raw-remap nil))
-                                               (out-ir (xa-append-fast pre-pro
-                                                         (xa-append-fast hot-rw
-                                                           (xa-append-fast hc-br
-                                                             (xa-append-fast cold-rw ch-br))))))
+                                               (out-ir (xa-append-fast pre-pro (xa-append-fast hot-rw (xa-append-fast hc-br (xa-append-fast cold-rw ch-br))))))
                                           (cons out-ir cmod2))))))))))))))))))))))
 
 ;;; ---- Compact push/pop / sub-rsp frame for raw no-tc/noguard functions with zero spills ----
@@ -2802,13 +2781,33 @@
     ((let ((p (car m))) (or (and (fx= (car p) a) (fx= (cdr p) b)) (and (fx= (car p) b) (fx= (cdr p) a)))) t)
     (t (xa-be-x64-xs-eq-p (cdr m) a b))))
 
-;; True when `(3 5 off r)` precedes `ins` within `fuel` flag/branch-only ops (proving `r` still caches `[rbp+off]`).
+;; Collapse `(4/15/16 cr val); (1 t s); (1 s cr); (1 cr t)` (or symmetric `(1 t cr); (1 cr s); (1 s t)`) with dead `t`
+;; into `(1 cr s); (4/15/16 s val)`, eliminating 2-cycle parallel-copy swaps after rematerialized return constants.
+(def xa-be-x64-lv-fold-const-swap (ins op rem o0 out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
+  (if (and (or (fx= op 4) (fx= op 15) (fx= op 16)) (pairp (cdr out)) (pairp (cdr (cdr out))))
+    (let* ((cr (nth 1 ins)) (t0 (nth 1 o0)) (s0 (nth 2 o0)) (o1 (nth 1 out)) (o2 (nth 2 out)) (l2 (nth 2 out-lives))
+           (s (cond
+                ((and (fx= (car o1) 1) (fx= (car o2) 1) (fx= (nth 1 o1) s0) (fx= (nth 2 o1) cr) (fx= (nth 1 o2) cr) (fx= (nth 2 o2) t0)) s0)
+                ((and (fx= (car o1) 1) (fx= (car o2) 1) (fx= s0 cr) (fx= (nth 1 o1) cr) (fx= (nth 1 o2) (nth 2 o1)) (fx= (nth 2 o2) t0)) (nth 2 o1))
+                (t -1))))
+      (if (and (fx>= s 0) (not (fx= s cr)) (not (fx= t0 cr)) (not (fx= t0 s))
+               (not (fx= cr 4)) (not (fx= cr 5)) (not (fx= s 4)) (not (fx= s 5)) (not (fx= t0 4)) (not (fx= t0 5))
+               (fx= (fxand l2 (fxshl 1 t0)) 0))
+        (let* ((n2 (list op s (nth 2 ins))) (n1 (list 1 cr s))
+               (lm (xa-be-x64-lv-step n2 l2 lbl-to-bid live-in-m call-arity-m ret-mask))
+               (nl (xa-be-x64-lv-step n1 lm lbl-to-bid live-in-m call-arity-m ret-mask)))
+          (list rem nl (cons n1 (cons n2 (cdr (cdr (cdr out))))) (cons lm (cons l2 (cdr (cdr (cdr out-lives)))))))
+        nil))
+    nil))
+
+;; True when `(3 5 off r)` precedes `ins` within `fuel` non-clobbering ops (proving `r` still caches `[rbp+off]`).
 (def- xa-be-x64-lv-has-prior-spill-p (r off rem (fuel i64))
   (if (or (null rem) (fx<= fuel 0)) nil
     (let* ((x (car rem)) (op (car x)))
       (cond
         ((and (fx= op 3) (fx= (nth 1 x) 5) (fx= (nth 2 x) off) (fx= (nth 3 x) r)) t)
-        ((or (fx= op 5) (fx= op 6) (fx= op 10) (fx= op 13) (fx= op 22) (fx= op 28))
+        ((or (fx= op 5) (fx= op 6) (fx= op 10) (fx= op 13) (fx= op 22) (fx= op 28)
+             (and (or (fx= op 1) (fx= op 2) (fx= op 4) (fx= op 14) (fx= op 38) (fx= op 135)) (not (fx= (nth 1 x) r))))
          (xa-be-x64-lv-has-prior-spill-p r off (cdr rem) (fx- fuel 1)))
         (t nil)))))
 
@@ -2824,7 +2823,7 @@
             (fx= (fxand l0 (fxshl 1 r)) 0) (pairp (cdr out)) (pairp (cdr (cdr out)))
             (let ((o1 (nth 1 out)) (o2 (nth 2 out)))
               (and (or (fx= (car o1) 5) (fx= (car o1) 6)) (fx= (car o2) 2) (fx= (nth 2 o2) 5) (fx< (nth 3 o2) -8)
-                   (not (fx= (nth 1 o2) 4)) (not (fx= (nth 1 o2) 5)) (xa-be-x64-lv-has-prior-spill-p r (nth 3 o2) rem 4))))
+                   (not (fx= (nth 1 o2) 4)) (not (fx= (nth 1 o2) 5)) (xa-be-x64-lv-has-prior-spill-p r (nth 3 o2) rem 6))))
        (let* ((o1 (nth 1 out)) (o2 (nth 2 out)) (l2 (nth 2 out-lives)) (dst (nth 1 o2))
               (tin (xa-be-x64-lv-tgt-in (nth 2 o1) lbl-to-bid live-in-m))
               (tf (if (fx< tin 0) -1
