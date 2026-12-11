@@ -2846,12 +2846,37 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto lo = al_if(al_truthy(xa_air_err_p(pr)), [&]() { return pr; }, [&]() { return xa_air_opt_l_mod(al_tail(pr)); });
   const auto lv = al_if(al_truthy(xa_air_err_p(lo)), [&]() { return al_list(nullptr, nullptr); }, [&]() { return xa_air_verify_mod(al_tail(lo)); });
   const auto lfn = al_if(al_truthy(xa_air_err_p(lo)), [&]() { return nullptr; }, [&]() { return xa_air_opt_st_find_fn(al_tail(lo), "f"); });
-  return ((!al_is_null(al_head(hv))) &&
-    (!al_is_null(hfn)) &&
-    (al_len(xa_air_fn_blocks(hfn)) == int64_t{3}) &&
-    (!al_is_null(al_head(lv))) &&
-    (!al_is_null(lfn)) &&
-    (al_len(xa_air_fn_blocks(lfn)) == int64_t{3}));
+  return al_and(
+    (!al_is_null(al_head(hv))),
+    [&]() -> AlVal {
+      return al_and(
+        (!al_is_null(hfn)),
+        [&]() -> AlVal {
+          return al_and(
+            (al_len(xa_air_fn_blocks(hfn)) == int64_t{3}),
+            [&]() -> AlVal {
+              return al_and(
+                (!al_is_null(al_head(lv))),
+                [&]() -> AlVal {
+                  return al_and(
+                    (!al_is_null(lfn)),
+                    [&]() -> AlVal {
+                      return al_and(
+                        (al_len(xa_air_fn_blocks(lfn)) == int64_t{3}),
+                        [&]() -> AlVal {
+                          return xa_air_ipa2_soundness_st_p();
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Tests AIR-H fixnum-cmp complement + passthrough threading + first-inst read-only PRE, NaN safety for non-fixnum

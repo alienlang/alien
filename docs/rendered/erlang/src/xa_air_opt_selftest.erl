@@ -2555,12 +2555,31 @@ xa_air_opt_st_hcase_kept_p() ->
         true -> nil;
         false -> xa_air_opt_st_find_fn(al_cdr(Lo), "f")
     end,
-    ((not al_null(al_car(Hv))) andalso
-        (not (Hfn =:= nil orelse Hfn =:= [])) andalso
-        (al_len(xa_air_fn_blocks(Hfn)) =:= 3) andalso
-        (not al_null(al_car(Lv))) andalso
-        (not (Lfn =:= nil orelse Lfn =:= [])) andalso
-        (al_len(xa_air_fn_blocks(Lfn)) =:= 3)).
+    case (not al_null(al_car(Hv))) of
+        true ->
+            case (not (Hfn =:= nil orelse Hfn =:= [])) of
+                true ->
+                    case (al_len(xa_air_fn_blocks(Hfn)) =:= 3) of
+                        true ->
+                            case (not al_null(al_car(Lv))) of
+                                true ->
+                                    case (not (Lfn =:= nil orelse Lfn =:= [])) of
+                                        true ->
+                                            case (al_len(xa_air_fn_blocks(Lfn)) =:= 3) of
+                                                true ->
+                                                    xa_air_ipa2_soundness_st_p();
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
 %% Tests AIR-H fixnum-cmp complement + passthrough threading + first-inst read-only PRE, NaN safety for non-fixnum
 %% comparisons, and AIR-L consecutive same-condition diamond fusion (all verified by xa-air-verify-mod).
