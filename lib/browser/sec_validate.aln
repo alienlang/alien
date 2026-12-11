@@ -181,11 +181,17 @@
           (contains-sub? lo "<foreignobject" 0 hl 14)
           (contains-sub? lo ":foreignobject" 0 hl 14)
           (contains-sub? lo "<iframe" 0 hl 7)
+          (contains-sub? lo ":iframe" 0 hl 7)
           (contains-sub? lo "<object" 0 hl 7)
+          (contains-sub? lo ":object" 0 hl 7)
           (contains-sub? lo "<embed" 0 hl 6)
+          (contains-sub? lo ":embed" 0 hl 6)
           (contains-sub? lo "<animate" 0 hl 8)
+          (contains-sub? lo ":animate" 0 hl 8)
           (contains-sub? lo "<set" 0 hl 4)
+          (contains-sub? lo ":set" 0 hl 4)
           (contains-sub? lo "<handler" 0 hl 8)
+          (contains-sub? lo ":handler" 0 hl 8)
           (svg-scan-hrefs? lo 0 hl))))
 
   ;; Check whether any finding has severity >= SEV-ERROR.
