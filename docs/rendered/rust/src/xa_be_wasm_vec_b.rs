@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 91 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 100 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3945,6 +3945,278 @@ pub fn xa_be_wasm_verify_bin_selftest_cli() -> Val {
                 ]
             ))
         );
+        1
+    }
+}
+
+/// Add all peers of `u` in `xs` (except `u` itself) to interference adjacency set `adj[u]`.
+pub fn xa_be_wasm_adj_peers(u: Val, xs: Val, s: Val) -> Val {
+    if xs.is_none() {
+        s
+    } else if (head(xs) == u) {
+        xa_be_wasm_adj_peers(u, tail(xs), s)
+    } else {
+        xa_be_wasm_adj_peers(u, tail(xs), map_put(s, head(xs), true))
+    }
+}
+
+/// Record pairwise interference among every `val` name in one safepoint `across` set `xs`.
+pub fn xa_be_wasm_adj_set(rem: Val, xs: Val, adj: Val) -> Val {
+    if rem.is_none() {
+        adj
+    } else {
+        let u = head(rem);
+        let cur = {
+            let v = adj.get(u);
+            if v.is_none() {
+                HashMap::new()
+            } else {
+                v
+            }
+        };
+        xa_be_wasm_adj_set(tail(rem), xs, map_put(adj, u, xa_be_wasm_adj_peers(u, xs, cur)))
+    }
+}
+
+/// Build the complete safepoint interference graph `val-name -> neighbor-set` over all `across` sets.
+pub fn xa_be_wasm_build_adj(keys: Val, across: Val, adj: Val) -> Val {
+    if keys.is_none() {
+        adj
+    } else {
+        let xs = across.get(head(keys));
+        xa_be_wasm_build_adj(tail(keys), across, xa_be_wasm_adj_set(xs, xs, adj))
+    }
+}
+
+/// Collect the set of shadow slot indices already assigned to any interfering neighbor in `nbrs`.
+pub fn xa_be_wasm_used_colors(nbrs: Val, m: Val, used: Val) -> Val {
+    if nbrs.is_none() {
+        used
+    } else {
+        let c = m.get(head(nbrs));
+        xa_be_wasm_used_colors(tail(nbrs), m, (if c.is_none() { used } else { map_put(used, c, true) }))
+    }
+}
+
+/// Find the smallest non-negative shadow slot index absent from `used`.
+pub fn xa_be_wasm_first_free_color(c: Val, used: Val) -> Val {
+    if used.get(c).is_none() {
+        c
+    } else {
+        xa_be_wasm_first_free_color(al_wrap((c + 1)), used)
+    }
+}
+
+/// Greedily color all unassigned `val` names in `names` using interference graph `adj` starting at `base`, preserving pre-assigned entries in `m`.
+pub fn xa_be_wasm_color_loop(names: Val, adj: Val, m: Val, base: Val, k: Val) -> Val {
+    if names.is_none() {
+        cons(m, k)
+    } else if (!m.get(head(names)).is_none()) {
+        xa_be_wasm_color_loop(tail(names), adj, m, base, k)
+    } else {
+        let u = head(names);
+        let nbrs = {
+            let v = adj.get(u);
+            if v.is_none() {
+                None
+            } else {
+                map_keys(v)
+            }
+        };
+        let used = xa_be_wasm_used_colors(nbrs, m, HashMap::new());
+        let c = xa_be_wasm_first_free_color(base, used);
+        let k1 = (if (c >= k) { al_wrap((c + 1)) } else { k });
+        xa_be_wasm_color_loop(tail(names), adj, map_put(m, u, c), base, k1)
+    }
+}
+
+/// Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`.
+pub fn xa_be_wasm_ssync_owners(xs: Val, slots: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        let sl = slots.get(head(xs));
+        xa_be_wasm_ssync_owners(tail(xs), slots, (if sl.is_none() { m } else { map_put(m, sl, head(xs)) }))
+    }
+}
+
+/// Drop any variable `u` in `ks` whose shadow slot is overwritten by a different variable in `owners`.
+pub fn xa_be_wasm_ssync_kill_clob(ks: Val, s: Val, slots: Val, owners: Val) -> Val {
+    if ks.is_none() {
+        s
+    } else {
+        let u = head(ks);
+        let sl = slots.get(u);
+        let ow = (if sl.is_none() { None } else { owners.get(sl) });
+        xa_be_wasm_ssync_kill_clob(tail(ks), (if ((!ow.is_none()) && (!(ow == u))) { map_del(s, u) } else { s }), slots, owners)
+    }
+}
+
+/// CLI self-test (`--call xa-be-wasm-slot-compact-selftest-cli`) verifying shadow-slot interference coloring,
+/// same-slot `ssync` invalidation, `--wasm-stack-size` bounds, and XIF1 `raw-f64-v2`/`raw-mv` `abi-entry` parity.
+// !caps: !io
+pub fn xa_be_wasm_slot_compact_selftest_cli() -> Val {
+    let seq_ac = {
+        let __th_1 = HashMap::new();
+        let __th_2 = xa_be_wasm_mput(1, vec!["v0"], __th_1);
+        let __th_3 = xa_be_wasm_mput(2, vec!["v1"], __th_2);
+        let __th_4 = xa_be_wasm_mput(3, vec!["v2"], __th_3);
+        let __th_5 = xa_be_wasm_mput(4, vec!["v3"], __th_4);
+        let __th_6 = xa_be_wasm_mput(5, vec!["v4"], __th_5);
+        let __th_7 = xa_be_wasm_mput(6, vec!["v5"], __th_6);
+        let __th_8 = xa_be_wasm_mput(7, vec!["v6"], __th_7);
+        let __th_9 = xa_be_wasm_mput(8, vec!["v7"], __th_8);
+        let __th_10 = xa_be_wasm_mput(9, vec!["v8"], __th_9);
+        xa_be_wasm_mput(10, vec!["v9"], __th_10)
+    };
+    let r_seq = xa_be_wasm_assign_slots(map_keys(seq_ac), seq_ac, HashMap::new(), 0);
+    let sim_ac = map_put(map_put(HashMap::new(), 1, vec!["a", "b", "c", "d"]), 2, vec!["b", "e"]);
+    let r_sim = xa_be_wasm_assign_slots(map_keys(sim_ac), sim_ac, HashMap::new(), 0);
+    let sl_sim = head(r_sim);
+    let sl_sh = map_put(map_put(map_put(HashMap::new(), "v0", 0), "v1", 0), "v2", 1);
+    let s_init = map_put(map_put(HashMap::new(), "v0", true), "v2", true);
+    let ac_sp = map_put(HashMap::new(), 5, vec!["v1"]);
+    let fake_call = xa_air_mk_inst(None, "call.rt", vec![vec![sym("imm-sym"), "rt_b_cons"]], None, None, None);
+    let fake_alloc = xa_air_mk_inst(None, "l.alloc", vec![vec![sym("imm-i"), 16]], None, None, None);
+    let s_after_call = xa_be_wasm_ssync_step(fake_call, 5, s_init, ac_sp, sl_sh);
+    let s_after_alloc = xa_be_wasm_ssync_step(fake_alloc, 5, s_init, ac_sp, sl_sh);
+    let hi_512 = xa_be_wasm_shadow_hi(map_put(HashMap::new(), "wo", map_put(HashMap::new(), "stack-kib", 512)));
+    let hi_2048 = xa_be_wasm_shadow_hi(map_put(HashMap::new(), "wo", map_put(HashMap::new(), "stack-kib", 2048)));
+    let obj = "0000000000000000000000000000000000000000000000000000000000000000";
+    let e_v2 = xa_xif_abi_entry_mk(
+        "k10",
+        "m1",
+        "raw-f64-v2",
+        vec![
+            sym("f64"),
+            sym("f64"),
+            sym("f64"),
+            sym("f64"),
+            sym("f64"),
+            sym("f64"),
+            sym("f64"),
+            sym("f64"),
+            sym("f64"),
+            sym("f64")
+        ],
+        vec![sym("f64")],
+        None,
+        "x86_64-linux",
+        "o2",
+        obj
+    );
+    let e_mv = xa_xif_abi_entry_mk(
+        "pair2",
+        "m1",
+        "raw-mv",
+        vec![sym("i64"), sym("i64")],
+        vec![sym("i64"), sym("i64")],
+        None,
+        "aarch64-linux",
+        "o2",
+        obj
+    );
+    let e_bad = xa_xif_abi_entry_mk(
+        "badk",
+        "m1",
+        "bogus-abi",
+        vec![sym("val")],
+        vec![sym("val")],
+        None,
+        "x86_64-linux",
+        "o2",
+        obj
+    );
+    let e_bad_mv = xa_xif_abi_entry_mk(
+        "badmv",
+        "m1",
+        "raw-mv",
+        vec![sym("i64")],
+        vec![sym("i64")],
+        None,
+        "aarch64-linux",
+        "o2",
+        obj
+    );
+    let e_bad_v2 = xa_xif_abi_entry_mk(
+        "badv2",
+        "m1",
+        "raw-f64-v2",
+        vec![sym("val"), sym("val")],
+        vec![sym("val")],
+        None,
+        "x86_64-linux",
+        "o2",
+        obj
+    );
+    let ok = if (tail(r_seq) == 1) {
+        if (tail(r_sim) == 4) {
+            if (!(sl_sim.get("a") == sl_sim.get("b"))) {
+                if (!(sl_sim.get("b") == sl_sim.get("e"))) {
+                    if s_after_call.get("v0").is_none() {
+                        if (!s_after_call.get("v1").is_none()) {
+                            if (!s_after_call.get("v2").is_none()) {
+                                if s_after_alloc.get("v0").is_none() {
+                                    if s_after_alloc.get("v1").is_none() {
+                                        if (!s_after_alloc.get("v2").is_none()) {
+                                            if (hi_512 == al_wrap((xa_be_wasm_shadow_lo() + al_wrap((512 * 1024))))) {
+                                                if (hi_2048 == al_wrap((xa_be_wasm_shadow_lo() + al_wrap((2048 * 1024))))) {
+                                                    if al_truthy(&(xa_xif_abi_entry_valid_p(e_v2))) {
+                                                        if al_truthy(&(xa_xif_abi_entry_valid_p(e_mv))) {
+                                                            (
+                                                                (!al_truthy(&(xa_xif_abi_entry_valid_p(e_bad)))) &&
+                                                                (
+                                                                    (!al_truthy(&(xa_xif_abi_entry_valid_p(e_bad_mv)))) &&
+                                                                    (!al_truthy(&(xa_xif_abi_entry_valid_p(e_bad_v2))))
+                                                                )
+                                                            )
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if al_truthy(&(ok)) {
+        print("[PASS] Wasm32 slot compaction (10->1, 4->4), ssync kill, stack-kib & XIF1 raw-f64-v2/raw-mv");
+        0
+    } else {
+        print("[FAIL] xa-be-wasm-slot-compact-selftest-cli failed");
         1
     }
 }
