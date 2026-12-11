@@ -4281,6 +4281,18 @@ func xrtWave1CoreTailJobs(repo any, needCd any, envS any) any {
 				envS,
 			},
 		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"ra-coalesce-loop-spills",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"racoal",
+				xrtAlnScript(repo, "tests/multi_target/ra_coalesce_loop_spills_test.aln", nil),
+				envS,
+			},
+		),
 	}
 }
 
