@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 53 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 55 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -857,9 +857,41 @@ def xa_xao_ae_alias(f) -> str:
     d = sha256(format_sexp(cons(sym("abi-entry"), cons(nth(1, f), xa_xao_ae_no_obj(tail(tail(tail(f))), None)))))
     return ("__air_w_" + (xa_xao_ae_hex(d, 0, 8, None) + ("_" + nth(1, f))))
 
+# True when rep list `rs` contains at least one `f64` representation.
+# local
+def xa_xao_ae_has_f64_p(rs) -> bool:
+    if (rs is None):
+        return None
+    elif al_equal(str(head(rs)), "f64"):
+        return True
+    else:
+        return xa_xao_ae_has_f64_p(tail(rs))
+
+# True when `(k, ps, rs)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
+# local
+def xa_xao_ae_worker_kind_ok_p(k: str, ps, rs) -> bool:
+    nrs = al_len(rs)
+    nps = al_len(ps)
+    if (al_equal(k, "raw-f64") or al_equal(k, "raw-f64+unchecked")):
+        return (al_or(xa_xao_ae_has_f64_p(ps), lambda: xa_xao_ae_has_f64_p(rs)) if al_num_eq(nrs, 1) else None)
+    elif al_equal(k, "unchecked"):
+        return al_bool(al_num_eq(nrs, 1))
+    elif (al_equal(k, "raw-f64-v2") or al_equal(k, "raw-f64-v2+unchecked")):
+        return ((xa_xao_ae_has_f64_p(ps) if (nps <= 32) else None) if al_num_eq(nrs, 1) else None)
+    elif (al_equal(k, "raw-mv") or al_equal(k, "raw-mv+unchecked")):
+        return (al_bool((nrs >= 2)) and al_bool((nrs <= 8)))
+    elif (al_equal(k, "raw-f64-v2+raw-mv") or al_equal(k, "raw-f64-v2+raw-mv+unchecked")):
+        return (
+            ((xa_xao_ae_has_f64_p(ps) if (nps <= 32) else None) if (nrs <= 8) else None)
+            if (nrs >= 2)
+            else None
+        )
+    else:
+        return None
+
 # True for a well-formed current `(abi-entry "<name>" "<worker-sym>" FIELD ...)` record: the full schema (each of the
-# nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind, rep lists,
-# dropped guards) and a worker symbol equal to the recomputed alias.
+# nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind matching
+# its rep lists, dropped guards) and a worker symbol equal to the recomputed alias.
 def xa_xao_abi_entry_form_ok_p(f) -> bool:
     return (
         (
@@ -877,11 +909,11 @@ def xa_xao_abi_entry_form_ok_p(f) -> bool:
                                                         (
                                                             lambda wk:
                                                                 (
-                                                                    lambda k:
+                                                                    lambda ps:
                                                                         (
-                                                                            (
+                                                                            lambda rs:
                                                                                 (
-                                                                                    (
+                                                                                    lambda k:
                                                                                         (
                                                                                             (
                                                                                                 (
@@ -893,53 +925,59 @@ def xa_xao_abi_entry_form_ok_p(f) -> bool:
                                                                                                                         (
                                                                                                                             (
                                                                                                                                 (
-                                                                                                                                    al_equal(nth(2, f), xa_xao_ae_alias(f))
-                                                                                                                                    if al_truthy(xa_xao_ae_guards_p(tail(xa_xao_ae_field(fs, "dropped-guards"))))
+                                                                                                                                    (
+                                                                                                                                        (
+                                                                                                                                            (
+                                                                                                                                                (
+                                                                                                                                                    al_equal(nth(2, f), xa_xao_ae_alias(f))
+                                                                                                                                                    if al_truthy(xa_xao_ae_guards_p(tail(xa_xao_ae_field(fs, "dropped-guards"))))
+                                                                                                                                                    else None
+                                                                                                                                                )
+                                                                                                                                                if al_truthy(xa_xao_ae_worker_kind_ok_p(k, ps, rs))
+                                                                                                                                                else None
+                                                                                                                                            )
+                                                                                                                                            if (tail(tail(wk)) is None)
+                                                                                                                                            else None
+                                                                                                                                        )
+                                                                                                                                        if al_truthy(xa_xao_ae_reps_p(rs))
+                                                                                                                                        else None
+                                                                                                                                    )
+                                                                                                                                    if al_truthy(xa_xao_ae_reps_p(ps))
                                                                                                                                     else None
                                                                                                                                 )
-                                                                                                                                if al_truthy(xa_xao_ae_reps_p(tail(xa_xao_ae_field(fs, "rets"))))
+                                                                                                                                if al_truthy(xa_xao_ae_hex64_p(nth(1, ob)))
                                                                                                                                 else None
                                                                                                                             )
-                                                                                                                            if al_truthy(xa_xao_ae_reps_p(tail(xa_xao_ae_field(fs, "params"))))
+                                                                                                                            if al_truthy(xa_xao_ae_str1_p(ob))
                                                                                                                             else None
                                                                                                                         )
-                                                                                                                        if (al_equal(k, "raw-f64") or al_equal(k, "unchecked") or al_equal(k, "raw-f64+unchecked"))
+                                                                                                                        if al_truthy(xa_xao_ae_str1_p(xa_xao_ae_field(fs, "opts")))
                                                                                                                         else None
                                                                                                                     )
-                                                                                                                    if (tail(tail(wk)) is None)
+                                                                                                                    if al_truthy(xa_xao_ae_str1_p(xa_xao_ae_field(fs, "target")))
                                                                                                                     else None
                                                                                                                 )
-                                                                                                                if al_truthy(xa_xao_ae_hex64_p(nth(1, ob)))
+                                                                                                                if al_truthy(xa_xao_ae_str1_p(xa_xao_ae_field(fs, "provider")))
                                                                                                                 else None
                                                                                                             )
-                                                                                                            if al_truthy(xa_xao_ae_str1_p(ob))
+                                                                                                            if (tail(tail(ab)) is None)
                                                                                                             else None
                                                                                                         )
-                                                                                                        if al_truthy(xa_xao_ae_str1_p(xa_xao_ae_field(fs, "opts")))
+                                                                                                        if al_equal(nth(1, ab), 1)
                                                                                                         else None
                                                                                                     )
-                                                                                                    if al_truthy(xa_xao_ae_str1_p(xa_xao_ae_field(fs, "target")))
+                                                                                                    if pairp(tail(ab))
                                                                                                     else None
                                                                                                 )
-                                                                                                if al_truthy(xa_xao_ae_str1_p(xa_xao_ae_field(fs, "provider")))
+                                                                                                if pairp(ab)
                                                                                                 else None
                                                                                             )
-                                                                                            if (tail(tail(ab)) is None)
+                                                                                            if al_truthy(xa_xao_ae_fields_ok_p(fs, {}))
                                                                                             else None
                                                                                         )
-                                                                                        if al_equal(nth(1, ab), 1)
-                                                                                        else None
-                                                                                    )
-                                                                                    if pairp(tail(ab))
-                                                                                    else None
-                                                                                )
-                                                                                if pairp(ab)
-                                                                                else None
-                                                                            )
-                                                                            if al_truthy(xa_xao_ae_fields_ok_p(fs, {}))
-                                                                            else None
-                                                                        )
-                                                                )((str(nth(1, wk)) if (pairp(wk) and pairp(tail(wk)) and symbolp(nth(1, wk))) else ""))
+                                                                                )((str(nth(1, wk)) if (pairp(wk) and pairp(tail(wk)) and symbolp(nth(1, wk))) else ""))
+                                                                        )(tail(xa_xao_ae_field(fs, "rets")))
+                                                                )(tail(xa_xao_ae_field(fs, "params")))
                                                         )(xa_xao_ae_field(fs, "worker-kind"))
                                                 )(xa_xao_ae_field(fs, "obj"))
                                         )(xa_xao_ae_field(fs, "abi"))

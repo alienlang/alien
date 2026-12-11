@@ -1407,7 +1407,7 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
     _Th43 = xa_be_wasm_mput("has-hnd", HasHnd, _Th42),
     _Th44 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "noguard"), _Th43),
     _Th45 = xa_be_wasm_mput("across", Across, _Th44),
-    _Th46 = xa_be_wasm_mput("ssync", xa_be_wasm_ssync_skip(Blks, Infos, Nb, Across, Bparams), _Th45),
+    _Th46 = xa_be_wasm_mput("ssync", xa_be_wasm_ssync_skip(Blks, Infos, Nb, Across, Bparams, al_car(Sl)), _Th45),
     _Th47 = xa_be_wasm_mput("bidx", al_nth(1, Cfg), _Th46),
     _Th48 = xa_be_wasm_mput("bparams", Bparams, _Th47),
     _Th49 = xa_be_wasm_mput("nb", Nb, _Th48),

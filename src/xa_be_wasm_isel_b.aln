@@ -717,7 +717,7 @@
       (xa-be-wasm-mput "slots" (car sl)) (xa-be-wasm-mput "slot-res" srm) (xa-be-wasm-mput "K" k) (xa-be-wasm-mput "S" s) (xa-be-wasm-mput "N" (fx+ k s)) (xa-be-wasm-mput "R" (fx+ (xa-be-wasm-align r 16) nat))
       (xa-be-wasm-mput "alloca" (nth 2 scan)) (xa-be-wasm-mput "framed" framed) (xa-be-wasm-mput "has-hnd" has-hnd)
       (xa-be-wasm-mput "noguard" (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard"))
-      (xa-be-wasm-mput "across" across) (xa-be-wasm-mput "ssync" (xa-be-wasm-ssync-skip blks infos nb across bparams))
+      (xa-be-wasm-mput "across" across) (xa-be-wasm-mput "ssync" (xa-be-wasm-ssync-skip blks infos nb across bparams (car sl)))
       (xa-be-wasm-mput "bidx" (nth 1 cfg)) (xa-be-wasm-mput "bparams" bparams) (xa-be-wasm-mput "nb" nb)
       (xa-be-wasm-mput "back" (fx> (map-len back) 0)) (xa-be-wasm-mput "dispatch" (car dispatch))
       (xa-be-wasm-mput "dispatch-depths" (cdr dispatch)) (xa-be-wasm-mput "label-levels" levels)

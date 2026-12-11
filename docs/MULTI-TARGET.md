@@ -84,7 +84,7 @@ It also emits relocatable ELF64, Mach-O, and COFF objects, or final WebAssembly 
 - `--a64-dotprod` / `--no-a64-dotprod`: Emit ARMv8.2-A `+dotprod` `sdot` or baseline ARMv8.0-A NEON for signed-byte `v.sdot` on any AArch64 target (OFF by default on every AArch64 target; explicit opt-in via `--a64-dotprod`).
 - `--minos <major.minor[.patch]>`: Override `LC_BUILD_VERSION.minos` on Apple targets (defaults: `14.0.0` macOS, `17.0.0` iOS and iOS Simulator).
 - `--sdk-version <major.minor[.patch]>`: Optional `LC_BUILD_VERSION.sdk` on Apple targets (default `0` / `n/a`, matching `clang`).
-- `--wasm-no-eh`, `--wasm-no-simd`, `--wasm-no-tail-call`, `--wasm-compact`, `--wasm-strip`, `--wasm-min-pages <N>`, `--wasm-max-pages <N>`, `--wasm-import-memory`, `--wasm-embedded`: Opt-in `wasm32` flags (see [WebAssembly Freestanding & Embedded Output Flags](#webassembly-freestanding--embedded-output-flags)).
+- `--wasm-no-eh`, `--wasm-no-simd`, `--wasm-no-tail-call`, `--wasm-compact`, `--wasm-strip`, `--wasm-min-pages <N>`, `--wasm-max-pages <N>`, `--wasm-stack-size <KiB>`, `--wasm-import-memory`, `--wasm-embedded`: Opt-in `wasm32` flags (see [WebAssembly Freestanding & Embedded Output Flags](#webassembly-freestanding--embedded-output-flags)).
 
 ### Optional Host Link Convenience Flags (`alien` CLI)
 

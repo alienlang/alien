@@ -305,6 +305,7 @@ func xacMcHashedOptKeys() XacStrlist {
 		"wasm-embedded",
 		"wasm-min-pages",
 		"wasm-max-pages",
+		"wasm-stack-size",
 	}
 }
 
@@ -1700,6 +1701,7 @@ func xacPushWasmFlags(opts XacOpts, rev XacStrlist) XacStrlist {
 	r5 := xacPushOptFlag(r4, "--wasm-strip", alGet(opts, "wasm-strip"))
 	r6 := xacPushOptFlag(r5, "--wasm-import-memory", alGet(opts, "wasm-import-memory"))
 	r7 := xacPushOptKv(r6, "--wasm-min-pages", alGet(opts, "wasm-min-pages"))
-	return xacPushOptKv(r7, "--wasm-max-pages", alGet(opts, "wasm-max-pages"))
+	r8 := xacPushOptKv(r7, "--wasm-max-pages", alGet(opts, "wasm-max-pages"))
+	return xacPushOptKv(r8, "--wasm-stack-size", alGet(opts, "wasm-stack-size"))
 }
 

@@ -1023,7 +1023,8 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 								},
 							)
 							r1 := func() any { if alTruthy(xacPosUintStr(workersS)) { return xacPushOptKv(r0, "--workers", workersS) }; return r0 }()
-							r2 := func() any { if alTruthy(xacA64TargetP(opts)) { return xacPushOptKv(r1, "--target", "aarch64-linux") }; return r1 }()
+							xtgt := xacXaoLinkTarget(opts)
+							r2 := func() any { if (stringp(xtgt) && (!(alEqual(xtgt, "x86_64-linux")))) { return xacPushOptKv(r1, "--target", xtgt) }; return r1 }()
 							r3 := xacPushOptFlag(r2, "--verify-ir", alGet(opts, "verify-ir"))
 							r4 := xacPushOptFlag(r3, "--strict-types", alGet(opts, "strict-types"))
 							r5 := xacPushOptFlag(r4, "--no-typecheck", alGet(opts, "no-typecheck"))
@@ -1076,7 +1077,7 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 								}
 							} else {
 								gcszS := alGet(opts, "gc-size")
-								pr := func() any { if alTruthy(xacPosUintStr(gcszS)) { return xacPatchElfGcSize(binPath, gcszS) }; return alCons(true, "") }()
+								pr := func() any { if (alTruthy(xacElfExeTargetP(opts)) && alTruthy(xacPosUintStr(gcszS))) { return xacPatchElfGcSize(binPath, gcszS) }; return alCons(true, "") }()
 								if (alHead(pr) == nil) {
 									return xacErrOpts(opts, "compile", alTail(pr), 1, t0)
 								} else {
@@ -1192,9 +1193,8 @@ func xacDebugInfoErr(opts XacOpts) any {
 		((!(alGet(opts, "link-exe") == nil)) || (!(alGet(opts, "link-shared") == nil)))) {
 		return alCat("-g is not supported with ", func() any { if (!(alGet(opts, "link-shared") == nil)) { return "--link-shared" }; return "--link-exe" }(), " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)")
 	} else if ((alTruthy(alGet(opts, "xao-cache")) || alTruthy(alGet(opts, "auto-xao"))) &&
-		alTruthy(xacNonX64TargetP(opts)) &&
-		(!alTruthy(xacA64TargetP(opts)))) {
-		return "-g with --xao-cache or --auto-xao is only supported on Linux ELF64 targets (x86-64-linux, aarch64-linux)"
+		(!alTruthy(xacXaoTargetP(opts)))) {
+		return "-g with --xao-cache or --auto-xao is supported on Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets"
 	} else {
 		return nil
 	}

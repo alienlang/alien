@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 252 fns, 0 structs | 32 effectful]
+# [Alien pure view (python) | 254 fns, 0 structs | 32 effectful]
 # effects: sys-exec=2, xa-jit-call=1, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3586,8 +3586,42 @@ def xa_xif_abi_guards_p(xs):
     else:
         return None
 
+# True when rep list `rs` contains at least one `f64` representation.
+def xa_xif_abi_has_f64_p(rs):
+    if (rs is None):
+        return None
+    elif al_equal(str(head(rs)), "f64"):
+        return True
+    else:
+        return xa_xif_abi_has_f64_p(tail(rs))
+
+# True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
+def xa_xif_abi_worker_kind_ok_p(k, ps, rs):
+    nrs = xa_list_len(rs)
+    nps = xa_list_len(ps)
+    if (al_equal(k, "raw-f64") or al_equal(k, "raw-f64+unchecked")):
+        return (
+            al_or(xa_xif_abi_has_f64_p(ps), lambda: xa_xif_abi_has_f64_p(rs))
+            if al_num_eq(nrs, 1)
+            else None
+        )
+    elif al_equal(k, "unchecked"):
+        return al_bool(al_num_eq(nrs, 1))
+    elif (al_equal(k, "raw-f64-v2") or al_equal(k, "raw-f64-v2+unchecked")):
+        return ((xa_xif_abi_has_f64_p(ps) if (nps <= 32) else None) if al_num_eq(nrs, 1) else None)
+    elif (al_equal(k, "raw-mv") or al_equal(k, "raw-mv+unchecked")):
+        return (al_bool((nrs >= 2)) and al_bool((nrs <= 8)))
+    elif (al_equal(k, "raw-f64-v2+raw-mv") or al_equal(k, "raw-f64-v2+raw-mv+unchecked")):
+        return (
+            ((xa_xif_abi_has_f64_p(ps) if (nps <= 32) else None) if (nrs <= 8) else None)
+            if (nrs >= 2)
+            else None
+        )
+    else:
+        return None
+
 # True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
-# `obj`, a known worker kind, rep lists, dropped guards, and a worker symbol equal to the alias recomputed from it.
+# `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
 def xa_xif_abi_entry_valid_p(m):
     ab = xa_xif_abi_field(m, "abi")
     pv = xa_xif_abi_field(m, "provider")
@@ -3623,31 +3657,28 @@ def xa_xif_abi_entry_valid_p(m):
                                                                                             (
                                                                                                 (
                                                                                                     al_equal(nth(2, m), xa_xif_abi_entry_wsym(m))
-                                                                                                    if al_truthy(xa_xif_abi_guards_p(tail(dg)))
+                                                                                                    if al_truthy(xa_xif_abi_worker_kind_ok_p(str(nth(1, wk)), tail(ps), tail(rs)))
                                                                                                     else None
                                                                                                 )
-                                                                                                if pairp(dg)
+                                                                                                if pairp(wk)
                                                                                                 else None
                                                                                             )
-                                                                                            if al_truthy(xa_xif_abi_reps_p(tail(rs)))
+                                                                                            if al_truthy(xa_xif_abi_guards_p(tail(dg)))
                                                                                             else None
                                                                                         )
-                                                                                        if pairp(rs)
+                                                                                        if pairp(dg)
                                                                                         else None
                                                                                     )
-                                                                                    if al_truthy(xa_xif_abi_reps_p(tail(ps)))
+                                                                                    if al_truthy(xa_xif_abi_reps_p(tail(rs)))
                                                                                     else None
                                                                                 )
-                                                                                if pairp(ps)
+                                                                                if pairp(rs)
                                                                                 else None
                                                                             )
-                                                                            if al_truthy((
-                                                                                lambda k:
-                                                                                    (al_equal(k, "raw-f64") or (al_equal(k, "unchecked") or al_equal(k, "raw-f64+unchecked")))
-                                                                            )(str(nth(1, wk))))
+                                                                            if al_truthy(xa_xif_abi_reps_p(tail(ps)))
                                                                             else None
                                                                         )
-                                                                        if pairp(wk)
+                                                                        if pairp(ps)
                                                                         else None
                                                                     )
                                                                     if al_num_eq(al_len(nth(1, ob)), 64)

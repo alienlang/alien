@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 261 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 260 fns, 0 structs | 5 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -30,9 +30,12 @@ pub fn xa_be_wasm_shadow_lo() -> Val {
     135168
 }
 
-/// One-past-highest shadow stack address (initial $ssp): 1 MiB stack, 192 KiB under --wasm-compact.
+/// One-past-highest shadow stack address (initial $ssp): --wasm-stack-size <KiB> when set, else 192 KiB compact / 1 MiB default.
 pub fn xa_be_wasm_shadow_hi(mc: Val) -> Val {
-    if al_truthy(&(xa_be_wasm_o(mc, "compact"))) {
+    let sk = xa_be_wasm_o(mc, "stack-kib");
+    if numberp(sk) {
+        al_wrap((xa_be_wasm_shadow_lo() + al_wrap((sk * 1024))))
+    } else if al_truthy(&(xa_be_wasm_o(mc, "compact"))) {
         331776
     } else {
         1183744
@@ -1655,24 +1658,13 @@ pub fn xa_be_wasm_slot_res_map(slots: Val, across: Val, uses: Val, blks: Val) ->
     }
 }
 
-/// Assign one shadow slot per val name appearing in any across set, returning (slot-map . K).
+/// Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`.
 pub fn xa_be_wasm_assign_slots(keys: Val, across: Val, m: Val, k: Val) -> Val {
     if keys.is_none() {
         cons(m, k)
     } else {
-        let r = xa_be_wasm_assign_names(across.get(head(keys)), m, k);
-        xa_be_wasm_assign_slots(tail(keys), across, head(r), tail(r))
-    }
-}
-
-/// Assign slots to fresh names.
-pub fn xa_be_wasm_assign_names(names: Val, m: Val, k: Val) -> Val {
-    if names.is_none() {
-        cons(m, k)
-    } else if (!m.get(head(names)).is_none()) {
-        xa_be_wasm_assign_names(tail(names), m, k)
-    } else {
-        xa_be_wasm_assign_names(tail(names), map_put(m, head(names), k), al_wrap((k + 1)))
+        let adj = xa_be_wasm_build_adj(keys, across, HashMap::new());
+        xa_be_wasm_color_loop(map_keys(adj), adj, m, k, k)
     }
 }
 
@@ -1823,19 +1815,29 @@ pub fn xa_be_wasm_alloc_imm_p(op_n: Val) -> Val {
     )
 }
 
-/// Sync set after instruction ins at across key k: a safepoint's spills and reloads add its across set (the inline
-/// alloc only on its slow branch, so it adds nothing), the arena-exit scrub keeps only that set, and the
-/// instruction's destinations are redefined.
-pub fn xa_be_wasm_ssync_step(ins: Val, k: Val, s: Val, across: Val) -> Val {
+/// Sync set after instruction ins at across key k: spilling `xs` invalidates any different variable sharing a slot
+/// with `xs` (including on inline `l.alloc` slow branches), adds `xs` on unconditional safepoints, scrubs on arena exit,
+/// and kills redefined destinations.
+pub fn xa_be_wasm_ssync_step(ins: Val, k: Val, s: Val, across: Val, slots: Val) -> Val {
     let op = xa_air_inst_op(ins).to_string();
     let xs = across.get(k);
-    let s1 = (if (op == "h.arena.exit") { xa_be_wasm_set_add_list(xs, HashMap::new()) } else { (if ((op == "l.alloc") && al_truthy(&(xa_be_wasm_alloc_imm_p(head(xa_air_inst_args(ins)))))) { s } else { xa_be_wasm_set_add_list(xs, s) }) });
+    let s0 = if (xs.is_none() || slots.is_none() || (s.len() == 0)) {
+        s
+    } else {
+        xa_be_wasm_ssync_kill_clob(
+            map_keys(s),
+            s,
+            slots,
+            xa_be_wasm_ssync_owners(xs, slots, HashMap::new())
+        )
+    };
+    let s1 = (if (op == "h.arena.exit") { xa_be_wasm_set_add_list(xs, HashMap::new()) } else { (if ((op == "l.alloc") && al_truthy(&(xa_be_wasm_alloc_imm_p(head(xa_air_inst_args(ins)))))) { s0 } else { xa_be_wasm_set_add_list(xs, s0) }) });
     xa_be_wasm_set_del_list(xa_be_wasm_dst_names(xa_air_inst_dsts(ins), None), s1)
 }
 
 /// Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
 /// each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
-pub fn xa_be_wasm_ssync_insts(insts: Val, i: Val, n: Val, bi: Val, s: Val, across: Val, skip: Val) -> Val {
+pub fn xa_be_wasm_ssync_insts(insts: Val, i: Val, n: Val, bi: Val, s: Val, across: Val, slots: Val, skip: Val) -> Val {
     if (i >= n) {
         cons(s, skip)
     } else {
@@ -1846,7 +1848,7 @@ pub fn xa_be_wasm_ssync_insts(insts: Val, i: Val, n: Val, bi: Val, s: Val, acros
         } else {
             map_put(skip, k, xa_be_wasm_ssync_inter(xs, s, HashMap::new()))
         };
-        xa_be_wasm_ssync_insts(insts, al_wrap((i + 1)), n, bi, xa_be_wasm_ssync_step(xa_air_v_inst_at(insts, i), k, s, across), across, skip1)
+        xa_be_wasm_ssync_insts(insts, al_wrap((i + 1)), n, bi, xa_be_wasm_ssync_step(xa_air_v_inst_at(insts, i), k, s, across, slots), across, slots, skip1)
     }
 }
 
@@ -1901,58 +1903,58 @@ pub fn xa_be_wasm_ssync_preds(infos: Val, i: Val, n: Val, m: Val) -> Val {
 
 /// One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
 /// Sets only shrink once known, so an unchanged size means an unchanged set.
-pub fn xa_be_wasm_ssync_sweep(blks: Val, i: Val, n: Val, preds: Val, bparams: Val, across: Val, outs: Val, changed: Val) -> Val {
+pub fn xa_be_wasm_ssync_sweep(blks: Val, i: Val, n: Val, preds: Val, bparams: Val, across: Val, slots: Val, outs: Val, changed: Val) -> Val {
     if (i >= n) {
         cons(changed, outs)
     } else {
         let s = xa_be_wasm_ssync_in(i, preds, outs, bparams);
         if s.is_none() {
-            xa_be_wasm_ssync_sweep(blks, al_wrap((i + 1)), n, preds, bparams, across, outs, changed)
+            xa_be_wasm_ssync_sweep(blks, al_wrap((i + 1)), n, preds, bparams, across, slots, outs, changed)
         } else {
             let insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i));
-            let out = head(xa_be_wasm_ssync_insts(insts, 0, xa_air_v_ninsts(insts), i, s, across, None));
+            let out = head(xa_be_wasm_ssync_insts(insts, 0, xa_air_v_ninsts(insts), i, s, across, slots, None));
             let old = outs.get(i);
             let same = ((!old.is_none()) && (head(old).len() == out.len()));
-            xa_be_wasm_ssync_sweep(blks, al_wrap((i + 1)), n, preds, bparams, across, (if al_truthy(&(same)) { outs } else { map_put(outs, i, vec![out]) }), (if al_truthy(&(changed)) { changed } else { (!al_truthy(&(same))) }))
+            xa_be_wasm_ssync_sweep(blks, al_wrap((i + 1)), n, preds, bparams, across, slots, (if al_truthy(&(same)) { outs } else { map_put(outs, i, vec![out]) }), (if al_truthy(&(changed)) { changed } else { (!al_truthy(&(same))) }))
         }
     }
 }
 
 /// Iterate sweeps to the greatest fixed point.
-pub fn xa_be_wasm_ssync_fix(blks: Val, n: Val, preds: Val, bparams: Val, across: Val, outs: Val) -> Val {
-    let r = xa_be_wasm_ssync_sweep(blks, 0, n, preds, bparams, across, outs, None);
+pub fn xa_be_wasm_ssync_fix(blks: Val, n: Val, preds: Val, bparams: Val, across: Val, slots: Val, outs: Val) -> Val {
+    let r = xa_be_wasm_ssync_sweep(blks, 0, n, preds, bparams, across, slots, outs, None);
     if al_truthy(&(head(r))) {
-        xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, tail(r))
+        xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, slots, tail(r))
     } else {
         tail(r)
     }
 }
 
 /// Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable).
-pub fn xa_be_wasm_ssync_record(blks: Val, i: Val, n: Val, preds: Val, bparams: Val, across: Val, outs: Val, skip: Val) -> Val {
+pub fn xa_be_wasm_ssync_record(blks: Val, i: Val, n: Val, preds: Val, bparams: Val, across: Val, slots: Val, outs: Val, skip: Val) -> Val {
     if (i >= n) {
         skip
     } else {
         let s = xa_be_wasm_ssync_in(i, preds, outs, bparams);
-        xa_be_wasm_ssync_record(blks, al_wrap((i + 1)), n, preds, bparams, across, outs, if s.is_none() {
+        xa_be_wasm_ssync_record(blks, al_wrap((i + 1)), n, preds, bparams, across, slots, outs, if s.is_none() {
             skip
         } else {
             {
                 let insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i));
-                tail(xa_be_wasm_ssync_insts(insts, 0, xa_air_v_ninsts(insts), i, s, across, skip))
+                tail(xa_be_wasm_ssync_insts(insts, 0, xa_air_v_ninsts(insts), i, s, across, slots, skip))
             }
         })
     }
 }
 
 /// Map across key -> set of the names whose slot already matches their local at that safepoint (no spill needed).
-pub fn xa_be_wasm_ssync_skip(blks: Val, infos: Val, n: Val, across: Val, bparams: Val) -> Val {
+pub fn xa_be_wasm_ssync_skip(blks: Val, infos: Val, n: Val, across: Val, bparams: Val, slots: Val) -> Val {
     if (across.len() == 0) {
         HashMap::new()
     } else {
         let preds = xa_be_wasm_ssync_preds(infos, 0, n, HashMap::new());
-        let outs = xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, HashMap::new());
-        xa_be_wasm_ssync_record(blks, 0, n, preds, bparams, across, outs, HashMap::new())
+        let outs = xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, slots, HashMap::new());
+        xa_be_wasm_ssync_record(blks, 0, n, preds, bparams, across, slots, outs, HashMap::new())
     }
 }
 

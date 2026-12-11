@@ -1947,9 +1947,18 @@
       (error (cat flag " expects a page count from 1 to 65536, got: " raw))
       n)))
 
+;; Parse a decimal KiB stack size in 128..16384 for `--wasm-stack-size`.
+(def xa-obj-cli-wasm-stack-kib (raw flag)
+  (let ((n (if (or (fx= (len raw) 0) (fx> (len raw) 10) (not (equal (string-find raw ":" 0) -1)))
+             nil
+             (xa-parse-uint-until (cat raw ":") 0 (fx+ (len raw) 1) 58 0 nil))))
+    (if (or (null n) (fx< n 128) (fx> n 16384))
+      (error (cat flag " expects a KiB stack size from 128 to 16384, got: " raw))
+      n)))
+
 ;; Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
 ;; --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
-;; and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
+;; --wasm-stack-size <128..16384>, and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
 (def xa-obj-cli-wasm-opt (a rest opts)
   (let* ((wo (let ((m (get opts "wasm"))) (if (null m) (map) m)))
          (k (sub a 7 (len a))))
@@ -1958,6 +1967,10 @@
        (let* ((raw (if (null rest) "" (car rest)))
               (n (xa-obj-cli-wasm-pages raw a)))
          (xa-obj-cli-parse (cdr rest) (put opts "wasm" (put wo k n)))))
+      ((equal k "stack-size")
+       (let* ((raw (if (null rest) "" (car rest)))
+              (n (xa-obj-cli-wasm-stack-kib raw a)))
+         (xa-obj-cli-parse (cdr rest) (put opts "wasm" (put wo "stack-kib" n)))))
       ((equal k "embedded")
        (xa-obj-cli-parse rest
          (put opts "wasm" (put (put (put (put (put (put wo "min-pages" (let ((n (get wo "min-pages"))) (if (null n) 1 n)))

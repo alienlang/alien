@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 91 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 100 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4017,6 +4017,280 @@ export function xaBeWasmVerifyBinSelftestCli(): unknown {
         ]
       ))
     );
+    return 1n;
+  }
+}
+
+/** Add all peers of `u` in `xs` (except `u` itself) to interference adjacency set `adj[u]`. */
+export function xaBeWasmAdjPeers(u: unknown, xs: unknown, s: unknown): unknown {
+  if ((xs === null)) {
+    return s;
+  } else if (al_equal(head(xs), u)) {
+    return xaBeWasmAdjPeers(u, tail(xs), s);
+  } else {
+    return xaBeWasmAdjPeers(u, tail(xs), mapPut(s, head(xs), true));
+  }
+}
+
+/** Record pairwise interference among every `val` name in one safepoint `across` set `xs`. */
+export function xaBeWasmAdjSet(rem: unknown, xs: unknown, adj: unknown): unknown {
+  if ((rem === null)) {
+    return adj;
+  } else {
+    const u = head(rem);
+    const cur = (() => {
+      const v = (adj.get(u) ?? null);
+      if ((v === null)) {
+        return new Map();
+      } else {
+        return v;
+      }
+    })();
+    return xaBeWasmAdjSet(tail(rem), xs, mapPut(adj, u, xaBeWasmAdjPeers(u, xs, cur)));
+  }
+}
+
+/** Build the complete safepoint interference graph `val-name -> neighbor-set` over all `across` sets. */
+export function xaBeWasmBuildAdj(keys: unknown, across: unknown, adj: unknown): unknown {
+  if ((keys === null)) {
+    return adj;
+  } else {
+    const xs = (across.get(head(keys)) ?? null);
+    return xaBeWasmBuildAdj(tail(keys), across, xaBeWasmAdjSet(xs, xs, adj));
+  }
+}
+
+/** Collect the set of shadow slot indices already assigned to any interfering neighbor in `nbrs`. */
+export function xaBeWasmUsedColors(nbrs: unknown, m: unknown, used: unknown): unknown {
+  if ((nbrs === null)) {
+    return used;
+  } else {
+    const c = (m.get(head(nbrs)) ?? null);
+    return xaBeWasmUsedColors(tail(nbrs), m, ((c === null) ? used : mapPut(used, c, true)));
+  }
+}
+
+/** Find the smallest non-negative shadow slot index absent from `used`. */
+export function xaBeWasmFirstFreeColor(c: unknown, used: unknown): unknown {
+  if (((used.get(c) ?? null) === null)) {
+    return c;
+  } else {
+    return xaBeWasmFirstFreeColor(al_wrap((c + 1n)), used);
+  }
+}
+
+/** Greedily color all unassigned `val` names in `names` using interference graph `adj` starting at `base`, preserving pre-assigned entries in `m`. */
+export function xaBeWasmColorLoop(names: unknown, adj: unknown, m: unknown, base: unknown, k: unknown): unknown {
+  if ((names === null)) {
+    return cons(m, k);
+  } else if ((!((m.get(head(names)) ?? null) === null))) {
+    return xaBeWasmColorLoop(tail(names), adj, m, base, k);
+  } else {
+    const u = head(names);
+    const nbrs = (() => {
+      const v = (adj.get(u) ?? null);
+      if ((v === null)) {
+        return null;
+      } else {
+        return mapKeys(v);
+      }
+    })();
+    const used = xaBeWasmUsedColors(nbrs, m, new Map());
+    const c = xaBeWasmFirstFreeColor(base, used);
+    const k1 = ((c >= k) ? al_wrap((c + 1n)) : k);
+    return xaBeWasmColorLoop(tail(names), adj, mapPut(m, u, c), base, k1);
+  }
+}
+
+/** Build map `slot-idx -> owner-val-name` for all variables in safepoint `xs`. */
+export function xaBeWasmSsyncOwners(xs: unknown, slots: unknown, m: unknown): unknown {
+  if ((xs === null)) {
+    return m;
+  } else {
+    const sl = (slots.get(head(xs)) ?? null);
+    return xaBeWasmSsyncOwners(tail(xs), slots, ((sl === null) ? m : mapPut(m, sl, head(xs))));
+  }
+}
+
+/** Drop any variable `u` in `ks` whose shadow slot is overwritten by a different variable in `owners`. */
+export function xaBeWasmSsyncKillClob(ks: unknown, s: unknown, slots: unknown, owners: unknown): unknown {
+  if ((ks === null)) {
+    return s;
+  } else {
+    const u = head(ks);
+    const sl = (slots.get(u) ?? null);
+    const ow = ((sl === null) ? null : (owners.get(sl) ?? null));
+    return xaBeWasmSsyncKillClob(tail(ks), (((!(ow === null)) && (!(al_equal(ow, u)))) ? mapDel(s, u) : s), slots, owners);
+  }
+}
+
+/**
+ * CLI self-test (`--call xa-be-wasm-slot-compact-selftest-cli`) verifying shadow-slot interference coloring,
+ * same-slot `ssync` invalidation, `--wasm-stack-size` bounds, and XIF1 `raw-f64-v2`/`raw-mv` `abi-entry` parity.
+ */
+/** @caps !io */
+export function xaBeWasmSlotCompactSelftestCli(): unknown {
+  const seqAc = (() => {
+    const __th_1 = new Map();
+    const __th_2 = xaBeWasmMput(1n, ["v0"], __th_1);
+    const __th_3 = xaBeWasmMput(2n, ["v1"], __th_2);
+    const __th_4 = xaBeWasmMput(3n, ["v2"], __th_3);
+    const __th_5 = xaBeWasmMput(4n, ["v3"], __th_4);
+    const __th_6 = xaBeWasmMput(5n, ["v4"], __th_5);
+    const __th_7 = xaBeWasmMput(6n, ["v5"], __th_6);
+    const __th_8 = xaBeWasmMput(7n, ["v6"], __th_7);
+    const __th_9 = xaBeWasmMput(8n, ["v7"], __th_8);
+    const __th_10 = xaBeWasmMput(9n, ["v8"], __th_9);
+    return xaBeWasmMput(10n, ["v9"], __th_10);
+  })();
+  const rSeq = xaBeWasmAssignSlots(mapKeys(seqAc), seqAc, new Map(), 0n);
+  const simAc = mapPut(mapPut(new Map(), 1n, ["a", "b", "c", "d"]), 2n, ["b", "e"]);
+  const rSim = xaBeWasmAssignSlots(mapKeys(simAc), simAc, new Map(), 0n);
+  const slSim = head(rSim);
+  const slSh = mapPut(mapPut(mapPut(new Map(), "v0", 0n), "v1", 0n), "v2", 1n);
+  const sInit = mapPut(mapPut(new Map(), "v0", true), "v2", true);
+  const acSp = mapPut(new Map(), 5n, ["v1"]);
+  const fakeCall = xaAirMkInst(null, "call.rt", [[sym("imm-sym"), "rt_b_cons"]], null, null, null);
+  const fakeAlloc = xaAirMkInst(null, "l.alloc", [[sym("imm-i"), 16n]], null, null, null);
+  const sAfterCall = xaBeWasmSsyncStep(fakeCall, 5n, sInit, acSp, slSh);
+  const sAfterAlloc = xaBeWasmSsyncStep(fakeAlloc, 5n, sInit, acSp, slSh);
+  const hi512 = xaBeWasmShadowHi(mapPut(new Map(), "wo", mapPut(new Map(), "stack-kib", 512n)));
+  const hi2048 = xaBeWasmShadowHi(mapPut(new Map(), "wo", mapPut(new Map(), "stack-kib", 2048n)));
+  const obj = "0000000000000000000000000000000000000000000000000000000000000000";
+  const eV2 = xaXifAbiEntryMk(
+    "k10",
+    "m1",
+    "raw-f64-v2",
+    [
+      sym("f64"),
+      sym("f64"),
+      sym("f64"),
+      sym("f64"),
+      sym("f64"),
+      sym("f64"),
+      sym("f64"),
+      sym("f64"),
+      sym("f64"),
+      sym("f64")
+    ],
+    [sym("f64")],
+    null,
+    "x86_64-linux",
+    "o2",
+    obj
+  );
+  const eMv = xaXifAbiEntryMk(
+    "pair2",
+    "m1",
+    "raw-mv",
+    [sym("i64"), sym("i64")],
+    [sym("i64"), sym("i64")],
+    null,
+    "aarch64-linux",
+    "o2",
+    obj
+  );
+  const eBad = xaXifAbiEntryMk(
+    "badk",
+    "m1",
+    "bogus-abi",
+    [sym("val")],
+    [sym("val")],
+    null,
+    "x86_64-linux",
+    "o2",
+    obj
+  );
+  const eBadMv = xaXifAbiEntryMk(
+    "badmv",
+    "m1",
+    "raw-mv",
+    [sym("i64")],
+    [sym("i64")],
+    null,
+    "aarch64-linux",
+    "o2",
+    obj
+  );
+  const eBadV2 = xaXifAbiEntryMk(
+    "badv2",
+    "m1",
+    "raw-f64-v2",
+    [sym("val"), sym("val")],
+    [sym("val")],
+    null,
+    "x86_64-linux",
+    "o2",
+    obj
+  );
+  const ok = (
+    (tail(rSeq) === 1n)
+      ? (
+        (tail(rSim) === 4n)
+          ? (
+            (!((slSim.get("a") ?? null) === (slSim.get("b") ?? null)))
+              ? (
+                (!((slSim.get("b") ?? null) === (slSim.get("e") ?? null)))
+                  ? (
+                    ((sAfterCall.get("v0") ?? null) === null)
+                      ? (
+                        (!((sAfterCall.get("v1") ?? null) === null))
+                          ? (
+                            (!((sAfterCall.get("v2") ?? null) === null))
+                              ? (
+                                ((sAfterAlloc.get("v0") ?? null) === null)
+                                  ? (
+                                    ((sAfterAlloc.get("v1") ?? null) === null)
+                                      ? (
+                                        (!((sAfterAlloc.get("v2") ?? null) === null))
+                                          ? (
+                                            (hi512 === al_wrap((xaBeWasmShadowLo() + al_wrap((512n * 1024n)))))
+                                              ? (
+                                                (hi2048 === al_wrap((xaBeWasmShadowLo() + al_wrap((2048n * 1024n)))))
+                                                  ? (
+                                                    al_truthy(xaXifAbiEntryValidP(eV2))
+                                                      ? (
+                                                        al_truthy(xaXifAbiEntryValidP(eMv))
+                                                          ? (
+                                                            al_bool((!al_truthy(xaXifAbiEntryValidP(eBad)))) &&
+                                                            (
+                                                              al_bool((!al_truthy(xaXifAbiEntryValidP(eBadMv)))) &&
+                                                              al_bool((!al_truthy(xaXifAbiEntryValidP(eBadV2))))
+                                                            )
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  if (al_truthy(ok)) {
+    print("[PASS] Wasm32 slot compaction (10->1, 4->4), ssync kill, stack-kib & XIF1 raw-f64-v2/raw-mv");
+    return 0n;
+  } else {
+    print("[FAIL] xa-be-wasm-slot-compact-selftest-cli failed");
     return 1n;
   }
 }

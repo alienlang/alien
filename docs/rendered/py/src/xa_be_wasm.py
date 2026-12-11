@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 261 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 260 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -55,9 +55,12 @@ def xa_be_wasm_tc_base():
 def xa_be_wasm_shadow_lo():
     return 135168
 
-# One-past-highest shadow stack address (initial $ssp): 1 MiB stack, 192 KiB under --wasm-compact.
+# One-past-highest shadow stack address (initial $ssp): --wasm-stack-size <KiB> when set, else 192 KiB compact / 1 MiB default.
 def xa_be_wasm_shadow_hi(mc):
-    if al_truthy(xa_be_wasm_o(mc, "compact")):
+    sk = xa_be_wasm_o(mc, "stack-kib")
+    if numberp(sk):
+        return al_wrap((xa_be_wasm_shadow_lo() + al_wrap((sk * 1024))))
+    elif al_truthy(xa_be_wasm_o(mc, "compact")):
         return 331776
     else:
         return 1183744
@@ -1440,22 +1443,13 @@ def xa_be_wasm_slot_res_map(slots, across, uses, blks):
     else:
         return xa_be_wasm_slot_res_loop(ks, slots, xa_be_wasm_slot_mult(ks, slots, {}), xa_be_wasm_across_counts(map_keys(across), across, blks, {}), uses, {})
 
-# Assign one shadow slot per val name appearing in any across set, returning (slot-map . K).
+# Assign compacted shadow slots starting at `k` via greedy interference-graph coloring over `across`, returning `(slot-map . K)`.
 def xa_be_wasm_assign_slots(keys, across, m, k):
     if (keys is None):
         return cons(m, k)
     else:
-        r = xa_be_wasm_assign_names(across.get(head(keys)), m, k)
-        return xa_be_wasm_assign_slots(tail(keys), across, head(r), tail(r))
-
-# Assign slots to fresh names.
-def xa_be_wasm_assign_names(names, m, k):
-    if (names is None):
-        return cons(m, k)
-    elif (not (m.get(head(names)) is None)):
-        return xa_be_wasm_assign_names(tail(names), m, k)
-    else:
-        return xa_be_wasm_assign_names(tail(names), map_put(m, head(names), k), al_wrap((k + 1)))
+        adj = xa_be_wasm_build_adj(keys, across, {})
+        return xa_be_wasm_color_loop(map_keys(adj), adj, m, k, k)
 
 # Tagged word of an h.const operand that is a single i64.const (nil or a fixnum), or nil.
 def xa_be_wasm_kconst_word(op):
@@ -1570,18 +1564,23 @@ def xa_be_wasm_alloc_imm_p(op_n):
         (al_bool((xa_air_v_op_arg1(op_n) > 0)) and al_bool((xa_air_v_op_arg1(op_n) <= 536870912)))
     )
 
-# Sync set after instruction ins at across key k: a safepoint's spills and reloads add its across set (the inline
-# alloc only on its slow branch, so it adds nothing), the arena-exit scrub keeps only that set, and the
-# instruction's destinations are redefined.
-def xa_be_wasm_ssync_step(ins, k, s, across):
+# Sync set after instruction ins at across key k: spilling `xs` invalidates any different variable sharing a slot
+# with `xs` (including on inline `l.alloc` slow branches), adds `xs` on unconditional safepoints, scrubs on arena exit,
+# and kills redefined destinations.
+def xa_be_wasm_ssync_step(ins, k, s, across, slots):
     op = str(xa_air_inst_op(ins))
     xs = across.get(k)
-    s1 = (xa_be_wasm_set_add_list(xs, {}) if al_equal(op, "h.arena.exit") else (s if (al_equal(op, "l.alloc") and al_truthy(xa_be_wasm_alloc_imm_p(head(xa_air_inst_args(ins))))) else xa_be_wasm_set_add_list(xs, s)))
+    s0 = (
+        s
+        if ((xs is None) or (slots is None) or al_num_eq(al_len(s), 0))
+        else xa_be_wasm_ssync_kill_clob(map_keys(s), s, slots, xa_be_wasm_ssync_owners(xs, slots, {}))
+    )
+    s1 = (xa_be_wasm_set_add_list(xs, {}) if al_equal(op, "h.arena.exit") else (s0 if (al_equal(op, "l.alloc") and al_truthy(xa_be_wasm_alloc_imm_p(head(xa_air_inst_args(ins))))) else xa_be_wasm_set_add_list(xs, s0)))
     return xa_be_wasm_set_del_list(xa_be_wasm_dst_names(xa_air_inst_dsts(ins), None), s1)
 
 # Walk instructions i..n-1 of block bi from sync set s, returning the exit set; when skip is a map, also record at
 # each safepoint key the across names whose slot already matches (returns (exit-set . skip) then).
-def xa_be_wasm_ssync_insts(insts, i, n, bi, s, across, skip):
+def xa_be_wasm_ssync_insts(insts, i, n, bi, s, across, slots, skip):
     if (i >= n):
         return cons(s, skip)
     else:
@@ -1592,7 +1591,7 @@ def xa_be_wasm_ssync_insts(insts, i, n, bi, s, across, skip):
             if ((skip is None) or (xs is None))
             else map_put(skip, k, xa_be_wasm_ssync_inter(xs, s, {}))
         )
-        return xa_be_wasm_ssync_insts(insts, al_wrap((i + 1)), n, bi, xa_be_wasm_ssync_step(xa_air_v_inst_at(insts, i), k, s, across), across, skip1)
+        return xa_be_wasm_ssync_insts(insts, al_wrap((i + 1)), n, bi, xa_be_wasm_ssync_step(xa_air_v_inst_at(insts, i), k, s, across, slots), across, slots, skip1)
 
 # Set of the names in list ks that set map b holds.
 def xa_be_wasm_ssync_inter(ks, b, acc):
@@ -1636,51 +1635,51 @@ def xa_be_wasm_ssync_preds(infos, i, n, m):
 
 # One forward sweep over blocks i..n-1 recomputing exit sets (outs entries are (set)); returns (changed-p . outs).
 # Sets only shrink once known, so an unchanged size means an unchanged set.
-def xa_be_wasm_ssync_sweep(blks, i, n, preds, bparams, across, outs, changed):
+def xa_be_wasm_ssync_sweep(blks, i, n, preds, bparams, across, slots, outs, changed):
     if (i >= n):
         return cons(changed, outs)
     else:
         s = xa_be_wasm_ssync_in(i, preds, outs, bparams)
         if (s is None):
-            return xa_be_wasm_ssync_sweep(blks, al_wrap((i + 1)), n, preds, bparams, across, outs, changed)
+            return xa_be_wasm_ssync_sweep(blks, al_wrap((i + 1)), n, preds, bparams, across, slots, outs, changed)
         else:
             insts = xa_air_blk_insts(xa_air_v_blk_at(blks, i))
-            out = head(xa_be_wasm_ssync_insts(insts, 0, xa_air_v_ninsts(insts), i, s, across, None))
+            out = head(xa_be_wasm_ssync_insts(insts, 0, xa_air_v_ninsts(insts), i, s, across, slots, None))
             old = outs.get(i)
             same = (al_bool((not (old is None))) and al_bool(al_num_eq(al_len(head(old)), al_len(out))))
-            return xa_be_wasm_ssync_sweep(blks, al_wrap((i + 1)), n, preds, bparams, across, (outs if al_truthy(same) else map_put(outs, i, [out])), (changed if al_truthy(changed) else al_bool((not al_truthy(same)))))
+            return xa_be_wasm_ssync_sweep(blks, al_wrap((i + 1)), n, preds, bparams, across, slots, (outs if al_truthy(same) else map_put(outs, i, [out])), (changed if al_truthy(changed) else al_bool((not al_truthy(same)))))
 
 # Iterate sweeps to the greatest fixed point.
-def xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, outs):
-    r = xa_be_wasm_ssync_sweep(blks, 0, n, preds, bparams, across, outs, None)
+def xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, slots, outs):
+    r = xa_be_wasm_ssync_sweep(blks, 0, n, preds, bparams, across, slots, outs, None)
     if al_truthy(head(r)):
-        return xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, tail(r))
+        return xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, slots, tail(r))
     else:
         return tail(r)
 
 # Record the skip sets of blocks i..n-1 from the fixed point (a block whose entry stays unknown is unreachable).
-def xa_be_wasm_ssync_record(blks, i, n, preds, bparams, across, outs, skip):
+def xa_be_wasm_ssync_record(blks, i, n, preds, bparams, across, slots, outs, skip):
     if (i >= n):
         return skip
     else:
         s = xa_be_wasm_ssync_in(i, preds, outs, bparams)
-        return xa_be_wasm_ssync_record(blks, al_wrap((i + 1)), n, preds, bparams, across, outs, (
+        return xa_be_wasm_ssync_record(blks, al_wrap((i + 1)), n, preds, bparams, across, slots, outs, (
             skip
             if (s is None)
             else (
                 lambda insts:
-                    tail(xa_be_wasm_ssync_insts(insts, 0, xa_air_v_ninsts(insts), i, s, across, skip))
+                    tail(xa_be_wasm_ssync_insts(insts, 0, xa_air_v_ninsts(insts), i, s, across, slots, skip))
             )(xa_air_blk_insts(xa_air_v_blk_at(blks, i)))
         ))
 
 # Map across key -> set of the names whose slot already matches their local at that safepoint (no spill needed).
-def xa_be_wasm_ssync_skip(blks, infos, n, across, bparams):
+def xa_be_wasm_ssync_skip(blks, infos, n, across, bparams, slots):
     if al_num_eq(al_len(across), 0):
         return {}
     else:
         preds = xa_be_wasm_ssync_preds(infos, 0, n, {})
-        outs = xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, {})
-        return xa_be_wasm_ssync_record(blks, 0, n, preds, bparams, across, outs, {})
+        outs = xa_be_wasm_ssync_fix(blks, n, preds, bparams, across, slots, {})
+        return xa_be_wasm_ssync_record(blks, 0, n, preds, bparams, across, slots, outs, {})
 
 # Arithmetic, memory, and non-allocating string-print helpers the lowering calls.
 def xa_be_wasm_rt_helper_routines():

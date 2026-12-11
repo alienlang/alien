@@ -38,7 +38,7 @@
         "android-api" "a64-lse" "a64-dotprod" "gc-size" "fp-contract" "acr" "runtime-set" "acr-coop"
         "acr-rt-qos" "acr-workers" "no-actor-fastpath" "acr-fastpath" "opt" "opt-laws"
         "opt-bin" "trace" "wasm-no-eh" "wasm-no-simd" "wasm-no-tail-call" "wasm-compact"
-        "wasm-strip" "wasm-import-memory" "wasm-embedded" "wasm-min-pages" "wasm-max-pages"))
+        "wasm-strip" "wasm-import-memory" "wasm-embedded" "wasm-min-pages" "wasm-max-pages" "wasm-stack-size"))
 
 ;; Driver/routing option keys that do not alter compiled output bytes (safe to ignore in Layer-3 keys).
 (def- xac-mc-driver-opt-keys () -> xac-StrList
@@ -910,5 +910,6 @@
          (r4 (xac-push-opt-flag r3 "--wasm-compact" (get opts "wasm-compact")))
          (r5 (xac-push-opt-flag r4 "--wasm-strip" (get opts "wasm-strip")))
          (r6 (xac-push-opt-flag r5 "--wasm-import-memory" (get opts "wasm-import-memory")))
-         (r7 (xac-push-opt-kv r6 "--wasm-min-pages" (get opts "wasm-min-pages"))))
-    (xac-push-opt-kv r7 "--wasm-max-pages" (get opts "wasm-max-pages"))))
+         (r7 (xac-push-opt-kv r6 "--wasm-min-pages" (get opts "wasm-min-pages")))
+         (r8 (xac-push-opt-kv r7 "--wasm-max-pages" (get opts "wasm-max-pages"))))
+    (xac-push-opt-kv r8 "--wasm-stack-size" (get opts "wasm-stack-size"))))

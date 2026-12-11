@@ -502,8 +502,9 @@
                           (r1 (if (xac-pos-uint-str workers-s)
                                 (xac-push-opt-kv r0 "--workers" workers-s)
                                 r0))
-                          (r2 (if (xac-a64-target-p opts)
-                                (xac-push-opt-kv r1 "--target" "aarch64-linux")
+                          (xtgt (xac-xao-link-target opts))
+                          (r2 (if (and (stringp xtgt) (not (equal xtgt "x86_64-linux")))
+                                (xac-push-opt-kv r1 "--target" xtgt)
                                 r1))
                           (r3 (xac-push-opt-flag r2 "--verify-ir" (get opts "verify-ir")))
                           (r4 (xac-push-opt-flag r3 "--strict-types" (get opts "strict-types")))
@@ -548,7 +549,9 @@
                               (xac-err (cat "xao linker produced no output: " bin-path)))))
                          (t
                           (let* ((gcsz-s (get opts "gc-size"))
-                                 (pr (if (xac-pos-uint-str gcsz-s) (xac-patch-elf-gc-size bin-path gcsz-s) (cons t ""))))
+                                 (pr (if (and (xac-elf-exe-target-p opts) (xac-pos-uint-str gcsz-s))
+                                       (xac-patch-elf-gc-size bin-path gcsz-s)
+                                       (cons t ""))))
                             (if (null (car pr))
                               (xac-err-opts opts "compile" (cdr pr) 1 t0)
                               (progn
@@ -636,8 +639,8 @@
             (if (not (null (get opts "link-shared"))) "--link-shared" "--link-exe")
             " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)"))
       ((and (or (get opts "xao-cache") (get opts "auto-xao"))
-            (xac-non-x64-target-p opts) (not (xac-a64-target-p opts)))
-       "-g with --xao-cache or --auto-xao is only supported on Linux ELF64 targets (x86-64-linux, aarch64-linux)")
+            (not (xac-xao-target-p opts)))
+       "-g with --xao-cache or --auto-xao is supported on Linux ELF64, Apple Silicon (darwin/ios/ios-sim), and Windows x64 COFF targets")
       (t nil))))
 
 ;; The first `--debug-prefix-map` value without an `=` after a non-empty OLD, or nil.

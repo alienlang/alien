@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 201 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 202 fns, 0 structs | 21 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2889,9 +2889,23 @@ def xa_obj_cli_wasm_pages(raw, flag):
     else:
         return n
 
+# Parse a decimal KiB stack size in 128..16384 for `--wasm-stack-size`.
+def xa_obj_cli_wasm_stack_kib(raw, flag):
+    n = (
+        None
+        if (al_num_eq(al_len(raw), 0) or
+            (al_len(raw) > 10) or
+            (not al_equal(string_find(raw, ":", 0), -1)))
+        else xa_parse_uint_until((raw + ":"), 0, al_wrap((al_len(raw) + 1)), 58, 0, None)
+    )
+    if ((n is None) or (n < 128) or (n > 16384)):
+        raise RuntimeError((flag + " expects a KiB stack size from 128 to 16384, got: " + raw))
+    else:
+        return n
+
 # Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
 # --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
-# and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
+# --wasm-stack-size <128..16384>, and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
 def xa_obj_cli_wasm_opt(a, rest, opts):
     wo = (lambda m: ({} if (m is None) else m))(opts.get("wasm"))
     k = al_sub(a, 7, al_len(a))
@@ -2899,6 +2913,10 @@ def xa_obj_cli_wasm_opt(a, rest, opts):
         raw = ("" if (rest is None) else head(rest))
         n = xa_obj_cli_wasm_pages(raw, a)
         return xa_obj_cli_parse(tail(rest), map_put(opts, "wasm", map_put(wo, k, n)))
+    elif al_equal(k, "stack-size"):
+        raw = ("" if (rest is None) else head(rest))
+        n = xa_obj_cli_wasm_stack_kib(raw, a)
+        return xa_obj_cli_parse(tail(rest), map_put(opts, "wasm", map_put(wo, "stack-kib", n)))
     elif al_equal(k, "embedded"):
         return xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(map_put(map_put(map_put(map_put(map_put(wo, "min-pages", (lambda n: (1 if (n is None) else n))(wo.get("min-pages"))), "no-eh", True), "no-simd", True), "no-tail-call", True), "compact", True), "strip", True)))
     elif (al_equal(k, "no-eh") or

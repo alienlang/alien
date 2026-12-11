@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 201 fns, 0 structs | 21 effectful]
+// [Alien pure view (js) | 202 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3097,10 +3097,24 @@ function xaObjCliWasmPages(raw, flag) {
   }
 }
 
+/** Parse a decimal KiB stack size in 128..16384 for `--wasm-stack-size`. */
+function xaObjCliWasmStackKib(raw, flag) {
+  const n = (
+    ((al_len(raw) === 0n) || (al_len(raw) > 10n) || (!(al_equal(stringFind(raw, ":", 0n), -1n))))
+      ? null
+      : xaParseUintUntil((raw + ":"), 0n, al_wrap((al_len(raw) + 1n)), 58n, 0n, null)
+  );
+  if (((n === null) || (n < 128n) || (n > 16384n))) {
+    throw new Error((flag + " expects a KiB stack size from 128 to 16384, got: " + raw));
+  } else {
+    return n;
+  }
+}
+
 /**
  * Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
  * --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
- * and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
+ * --wasm-stack-size <128..16384>, and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
  */
 function xaObjCliWasmOpt(a, rest, opts) {
   const wo = (() => {
@@ -3116,6 +3130,10 @@ function xaObjCliWasmOpt(a, rest, opts) {
     const raw = ((rest === null) ? "" : head(rest));
     const n = xaObjCliWasmPages(raw, a);
     return xaObjCliParse(tail(rest), mapPut(opts, "wasm", mapPut(wo, k, n)));
+  } else if (al_equal(k, "stack-size")) {
+    const raw = ((rest === null) ? "" : head(rest));
+    const n = xaObjCliWasmStackKib(raw, a);
+    return xaObjCliParse(tail(rest), mapPut(opts, "wasm", mapPut(wo, "stack-kib", n)));
   } else if (al_equal(k, "embedded")) {
     return xaObjCliParse(rest, mapPut(opts, "wasm", mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(wo, "min-pages", (() => {
       const n = (wo.get("min-pages") ?? null);
