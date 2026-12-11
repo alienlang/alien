@@ -1423,15 +1423,20 @@
          (sp1 (if (fx> (map-len (nth 1 lh-r)) 0) (put sp0 "vp-skip" (nth 1 lh-r)) sp0))
          (sp2 (if (fx> (map-len (nth 2 lh-r)) 0) (put sp1 "lhoist" (nth 2 lh-r)) sp1))
          (sp3 (if (fx> (map-len (nth 3 lh-r)) 0) (put sp2 "ghoist" (nth 3 lh-r)) sp2))
-         (sp4 (if (fx> (map-len vlh) 0) (put sp3 "vlh" vlh) sp3)))
-    (cons (car res) sp4)))
+         (sp4 (if (fx> (map-len vlh) 0) (put sp3 "vlh" vlh) sp3))
+         (sp5 (if (fx> (map-len aff) 0) (put sp4 "aff" aff) sp4)))
+    (cons (car res) sp5)))
 
 ;; True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 (def xa-be-wasm-inline-mem-p (bi fx mc)
   (and (not (xa-be-wasm-o mc "compact"))
        (not (get fx "rt-p"))
-       (let ((ilb (get fx "in-loop-blks")))
-         (and (not (null ilb)) (not (null (get ilb bi)))))))
+       (or (let ((ilb (get fx "in-loop-blks")))
+             (and (not (null ilb)) (not (null (get ilb bi)))))
+           (and (get fx "use-tlim8")
+                (let ((scfg (get fx "scfg")))
+                  (and (not (null scfg))
+                       (not (xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at (nth 0 scfg) bi)) "cold"))))))))
 
 ;; Compare `addr - 4096` on the stack against the `nb`-byte limit, reading hoisted `$tlim8` when active.
 (def xa-be-wasm-chk-limit-fx (nb fx acc)
@@ -1513,11 +1518,20 @@
 (def- xa-be-wasm-unchecked-moff (k) (if (and (>= k 0) (<= k 4096)) k 0))
 
 ;; Push an already-proven-safe i32 indexed address `(wrap(base) + wrap(idx)*scale)` (+ k when outside 0..4096).
+;; Reuses preheader-hoisted `i32` base/IV locals from `b32-map` when available to avoid redundant `i32.wrap_i64` ops.
 (def- xa-be-wasm-unchecked-addrx (base idx scale k fx mc acc)
-  (let* ((r0 (xa-be-wasm-op base 126 nil fx mc acc))
-         (a0 (xa-obj-wasm-op 167 (car r0)))
-         (r1 (xa-be-wasm-op idx 126 nil fx (cdr r0) a0))
-         (a1 (xa-obj-wasm-op 167 (car r1)))
+  (let* ((bm (get fx "b32-map"))
+         (bl (if (and (not (null bm)) (eq (xa-air-v-op-tag base) 'var)) (get bm (str (xa-air-v-op-arg1 base))) nil))
+         (r0 (if (not (null bl))
+               (cons (xa-obj-wasm-local-get bl acc) mc)
+               (let ((rb (xa-be-wasm-op base 126 nil fx mc acc)))
+                 (cons (xa-obj-wasm-op 167 (car rb)) (cdr rb)))))
+         (il (if (and (not (null bm)) (eq (xa-air-v-op-tag idx) 'var)) (get bm (str (xa-air-v-op-arg1 idx))) nil))
+         (r1 (if (not (null il))
+               (cons (xa-obj-wasm-local-get il (car r0)) (cdr r0))
+               (let ((ri (xa-be-wasm-op idx 126 nil fx (cdr r0) (car r0))))
+                 (cons (xa-obj-wasm-op 167 (car ri)) (cdr ri)))))
+         (a1 (car r1))
          (sk (if (eq (xa-air-v-op-tag scale) 'imm-i) (xa-air-v-op-arg1 scale) 0))
          (a2 (cond
                ((= sk 1) a1)
