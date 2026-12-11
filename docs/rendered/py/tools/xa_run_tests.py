@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 173 fns, 0 structs | 90 effectful]
+# [Alien pure view (python) | 174 fns, 0 structs | 90 effectful]
 # effects: sys-exec=1, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -16,10 +16,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -29,7 +29,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -41,8 +41,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -2516,7 +2516,7 @@ def xrt_wave1_dwarf_jobs(repo, need_cd, env_s):
 # Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 # local
 def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b):
-    append(
+    return append(
         xrt_wave1_dwarf_jobs(repo, need_cd, env_s),
         [
             xrt_cmd_job("alien-runner summary-selftest", "", [self_exe, "summary-selftest"], [cons("PATH", script_path), cons("ALIEN_TEST_JOBS", None)], wd, None),
@@ -2846,47 +2846,47 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             ])
         ]
     )
-    return def__2(
-        xrt_wave1_core_tail_jobs,
-        repo(need_cd, env_s),
-        [
-            xrt_mk_job(sym("temp-cmd"), "p5-diag-macro-link", "", [
-                repo,
-                need_cd,
-                "p5t4",
-                xrt_aln_script(repo, "tests/compiler/p5_diag_macro_link_test.aln", None),
-                env_s
-            ]),
-            xrt_mk_job(sym("temp-cmd"), "p6-warn-zero-waiver-xao-dbg", "", [
-                repo,
-                need_cd,
-                "p6t4",
-                xrt_aln_script(repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", None),
-                env_s
-            ]),
-            xrt_mk_job(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", [
-                repo,
-                need_cd,
-                "o2licmsroa",
-                xrt_aln_script(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", None),
-                env_s
-            ]),
-            xrt_mk_job(sym("temp-cmd"), "o2-gvn-shl3-gcd-opt", "", [
-                repo,
-                need_cd,
-                "o2gvnshl3",
-                xrt_aln_script(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", None),
-                env_s
-            ]),
-            xrt_mk_job(sym("temp-cmd"), "x64-uarch-codegen", "", [
-                repo,
-                need_cd,
-                "x64uarch",
-                xrt_aln_script(repo, "tests/multi_target/x64_uarch_codegen_test.aln", None),
-                env_s
-            ])
-        ]
-    )
+
+# Build Wave 1 tail compiler hardening and microarchitecture verification jobs in deterministic order.
+# local
+def xrt_wave1_core_tail_jobs(repo, need_cd, env_s):
+    return [
+        xrt_mk_job(sym("temp-cmd"), "p5-diag-macro-link", "", [
+            repo,
+            need_cd,
+            "p5t4",
+            xrt_aln_script(repo, "tests/compiler/p5_diag_macro_link_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p6-warn-zero-waiver-xao-dbg", "", [
+            repo,
+            need_cd,
+            "p6t4",
+            xrt_aln_script(repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", [
+            repo,
+            need_cd,
+            "o2licmsroa",
+            xrt_aln_script(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "o2-gvn-shl3-gcd-opt", "", [
+            repo,
+            need_cd,
+            "o2gvnshl3",
+            xrt_aln_script(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "x64-uarch-codegen", "", [
+            repo,
+            need_cd,
+            "x64uarch",
+            xrt_aln_script(repo, "tests/multi_target/x64_uarch_codegen_test.aln", None),
+            env_s
+        ])
+    ]
 
 # Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
 # deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.
