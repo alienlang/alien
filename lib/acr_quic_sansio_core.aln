@@ -1,0 +1,1130 @@
+;;; lib/acr_quic_sansio_core.aln -- Pure sans-I/O RFC 9001 QUIC v1 crypto + TLS 1.3 + SecretSlot engine.
+;;;
+;;; Pure (--caps none --strict-types), ZERO acr_net, ZERO os_sys, ZERO os_net_* imports.
+;;; Implements RFC 9001 packet protection (Initial, Handshake, 1-RTT AES-128-GCM + AES-128-ECB HP),
+;;; RFC 9001 Section 5.8 Retry Integrity Tag verification, RFC 9001 Section 6 reordering-safe 1-RTT
+;;; Key Update (cur/prev/cand + atomic peer-triggered RX/TX rotation + local TX advance),
+;;; single 128-byte post-handshake SecretSlot custody (cur_tx_sec[32] || cur_rx_sec[32] ||
+;;; prev_rx_sec[32] || tx_hp[16] || rx_hp[16], zero GC-heap traffic keys, hs-state == "" once
+;;; established), RFC 8446 / 9000 TLS-over-QUIC 1.3 client handshake with X25519MLKEM768 (0x11EC)
+;;; and X25519 (0x001D), constant-time SPKI/Ed25519 32-byte pin verification, RFC 6125 SAN matching,
+;;; and a deterministic RFC 9001 server flight generator for zero-I/O loopback and interop tests.
+
+(module acr_quic_sansio_core
+  (export
+    ;; Constants
+    QSO-SUITE-GCM128 QSO-AEAD-LIMIT-GCM
+    QSO-SPACE-INITIAL QSO-SPACE-HANDSHAKE QSO-SPACE-1RTT
+    ;; Core types (zero os_net_* coupling)
+    QsoPolicy make-qsopolicy qsopolicy-sni qsopolicy-pins qsopolicy-kex-policy
+    QsoFacts make-qsofacts qsofacts-tls-ver qsofacts-chain-ok qsofacts-san-ok
+    qsofacts-pin-ok qsofacts-kex-hybrid qsofacts-alpn qsofacts-resumed qsofacts-key-ok
+    QsoTlsStep make-qsotlsstep qsotlsstep-tx-crypto-init qsotlsstep-tx-crypto-hs
+    qsotlsstep-hs-keys-ready qsotlsstep-app-keys-ready qsotlsstep-verified-id-fin
+    qsotlsstep-alpn qsotlsstep-tp-init-scid qsotlsstep-tp-orig-dcid qsotlsstep-tp-retry-scid
+    qsotlsstep-tp-max-data qsotlsstep-tp-max-stream-data qsotlsstep-tp-max-bidi
+    qsotlsstep-tp-max-uni qsotlsstep-tp-reset-token qsotlsstep-facts
+    QsoCtx make-qsoctx qsoctx-session-id qsoctx-gen qsoctx-suite-id qsoctx-aead-limit
+    qsoctx-rx-ku-epoch qsoctx-tx-ku-epoch qsoctx-cur-rx-phase qsoctx-cur-tx-phase
+    qsoctx-prev-key-live qsoctx-scrubbed qsoctx-opaque-handle qsoctx-hs-state
+    QsoCandToken qsocandtoken-session-id qsocandtoken-gen
+    qsocandtoken-prev-rx-epoch qsocandtoken-next-rx-epoch qsocandtoken-next-phase
+    qsocandtoken-trigger-pn qsocandtoken-valid
+    ;; Core sans-I/O operations (1:1 with QuicCryptoPort + explicit HS discard & prev-KU retire)
+    qso-init-ctx qso-rekey-initial! qso-discard-hs-keys! qso-ku-retire-prev! qso-scrub-keys! qso-slots-live-p
+    qso-seal-initial qso-open-initial qso-seal-hs qso-open-hs
+    qso-seal-1rtt qso-open-1rtt-cur qso-open-1rtt-prev qso-open-1rtt-cand
+    qso-ku-commit-rx-and-respond-tx! qso-ku-advance-tx!
+    qso-hp-mask qso-verify-retry-tag qso-compute-retry-tag
+    qso-tls-step
+    ;; Deterministic RFC 9001 server peer fixture for zero-I/O end-to-end & KeyUpdate tests
+    QsoSrvFlight make-qsosrvflight qsosrvflight-sh qsosrvflight-hs-flight
+    qsosrvflight-init-slot qsosrvflight-hs-slot qsosrvflight-app-slot
+    qsosrvflight-leaf-pin qsosrvflight-leaf-ed-pub
+    qso-build-server-flight qso-srv-seal-1rtt qso-srv-open-1rtt qso-srv-ku-advance!)
+
+  (import result :as r)
+  (import crypto :as c)
+  (import crypto_mlkem :as kem)
+  (import acr_tls_crypto :as tc)
+  (import acr_tls_pqc :as pqc)
+  (import x509 :as x509)
+  (import x509_ext :as xext)
+  (import x509_verify :as xver)
+  (import x509_pqc :as xpqc)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Core Types
+  ;; ---------------------------------------------------------------------------
+
+  ;; TLS_AES_128_GCM_SHA256 (0x1301).
+  (def QSO-SUITE-GCM128 () -> i64 4865)
+  ;; RFC 9001 Section 6.6 AEAD confidentiality packet limit for AES-GCM (2^23).
+  (def QSO-AEAD-LIMIT-GCM () -> i64 8388608)
+  ;; Packet number spaces matching os_net_quic_access.
+  (def QSO-SPACE-INITIAL () -> i64 0)
+  ;; Handshake packet number space.
+  (def QSO-SPACE-HANDSHAKE () -> i64 1)
+  ;; 1-RTT application packet number space.
+  (def QSO-SPACE-1RTT () -> i64 2)
+
+  ;; Hard DoS limits for sans-I/O QUIC handshake buffering.
+  (def- MAX-HS-BUF () -> i64 16384)
+  (def- MAX-TRANSCRIPT () -> i64 24576)
+
+  ;; Per-connection TLS policy passed into qso-tls-step.
+  (struct QsoPolicy (sni str) (pins (list str)) (kex-policy i64))
+
+  ;; Verified TLS 1.3 handshake facts returned on handshake completion.
+  (struct QsoFacts
+    (tls-ver i64) (chain-ok i64) (san-ok i64) (pin-ok i64)
+    (kex-hybrid i64) (alpn str) (resumed i64) (key-ok i64))
+
+  ;; Output of one pure TLS-over-QUIC handshake step including RFC 9000 Section 7.3 CID params.
+  (struct QsoTlsStep
+    (tx-crypto-init str) (tx-crypto-hs str) (hs-keys-ready bool) (app-keys-ready bool)
+    (verified-id-fin bool) (alpn str) (tp-init-scid str) (tp-orig-dcid str)
+    (tp-retry-scid str) (tp-max-data i64) (tp-max-stream-data i64)
+    (tp-max-bidi i64) (tp-max-uni i64) (tp-reset-token str) (facts QsoFacts))
+
+  ;; Pure sans-I/O QUIC crypto context; post-handshake opaque-handle holds ONE 128-byte SecretSlot
+  ;; (cur_tx_sec[32] || cur_rx_sec[32] || prev_rx_sec[32] || tx_hp[16] || rx_hp[16]) and hs-state == "".
+  (struct QsoCtx
+    (session-id i64) (gen i64) (suite-id i64) (aead-limit i64)
+    (rx-ku-epoch i64) (tx-ku-epoch i64) (cur-rx-phase i64) (cur-tx-phase i64)
+    (prev-key-live bool) (scrubbed bool) (opaque-handle i64) (hs-state str))
+
+  ;; Authenticated candidate KeyUpdate token minted ONLY on successful qso-open-1rtt-cand AEAD open.
+  (struct QsoCandToken
+    (session-id i64) (gen i64) (prev-rx-epoch i64) (next-rx-epoch i64)
+    (next-phase i64) (trigger-pn i64) (valid bool))
+
+  ;; Deterministic RFC 9001 server flight bundle for self-tests and loopback interop.
+  (struct QsoSrvFlight
+    (sh str) (hs-flight str) (init-slot i64) (hs-slot i64) (app-slot i64)
+    (leaf-pin str) (leaf-ed-pub str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Byte, VLQ, HKDF & SecretSlot Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Wipe a SecretSlot handle if positive and live.
+  (def- wipe-sl ((h i64)) -> bool
+    (if (and (fx> h 0) (secret-slot-live-p h)) (secret-slot-wipe! h) nil))
+
+  ;; Big-endian 16-bit encoding.
+  (def- u16be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Big-endian 24-bit encoding.
+  (def- u24be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Read big-endian 16-bit integer at s[p..p+2).
+  (def- rd16 ((s str) (p i64)) -> i64 (bytes-u16be-at s p))
+
+  ;; Read big-endian 24-bit integer at s[p..p+3).
+  (def- rd24 ((s str) (p i64)) -> i64 (fxor (fxshl (bytes-u16be-at s p) 8) (byte s (fx+ p 2))))
+
+  ;; Encode QUIC VLQ integer (RFC 9000 Section 16).
+  (def- enc-vlq ((v i64)) -> str
+    (cond
+      ((fx< v 64) (bytes-byte v))
+      ((fx< v 16384) (u16be (fxor 16384 v)))
+      ((fx< v 1073741824)
+       (cat (u16be (fxor 32768 (fxshr v 16))) (u16be (fxand v 65535))))
+      (t
+       (cat (u16be (fxor 49152 (fxshr v 48))) (u16be (fxand (fxshr v 32) 65535))
+            (u16be (fxand (fxshr v 16) 65535)) (u16be (fxand v 65535))))))
+
+  ;; Decode one QUIC VLQ integer at s[p..end), returning (val . next-p) or nil.
+  (def- dec-vlq ((s str) (p i64) (end i64)) -> (? (pair i64 i64))
+    (if (fx>= p end) nil
+      (let* ((b0 (byte s p)) (k (fxshr b0 6)))
+        (case k
+          (0 (cons (fxand b0 63) (fx+ p 1)))
+          (1 (if (fx> (fx+ p 2) end) nil
+               (cons (fxor (fxshl (fxand b0 63) 8) (byte s (fx+ p 1))) (fx+ p 2))))
+          (2 (if (fx> (fx+ p 4) end) nil
+               (cons (fxor (fxshl (fxand b0 63) 24)
+                       (fxor (fxshl (byte s (fx+ p 1)) 16) (bytes-u16be-at s (fx+ p 2))))
+                     (fx+ p 4))))
+          (else (if (fx> (fx+ p 8) end) nil
+                  (let ((hi (fxor (fxshl (fxand b0 63) 24)
+                              (fxor (fxshl (byte s (fx+ p 1)) 16) (bytes-u16be-at s (fx+ p 2)))))
+                        (lo (bytes-u32be-at s (fx+ p 4))))
+                    (if (fx> hi 268435455) nil
+                      (cons (fxor (fxshl hi 32) lo) (fx+ p 8))))))))))
+
+  ;; Length-prefixed 16-bit TLS vector.
+  (def- vec16 ((s str)) -> str (cat (u16be (len s)) s))
+
+  ;; Length-prefixed 24-bit TLS vector.
+  (def- vec24 ((s str)) -> str (cat (u24be (len s)) s))
+
+  ;; TLS extension (type u16, len u16, body).
+  (def- tls-ext ((etype i64) (body str)) -> str (cat (u16be etype) (vec16 body)))
+
+  ;; Wrap a TLS handshake message (type u8, len u24, body).
+  (def- hs-wrap ((mt i64) (body str)) -> str (cat (bytes-byte mt) (vec24 body)))
+
+  ;; Decode known-valid constant hex string.
+  (def- hx ((s str)) -> str
+    (match (c/hex-decode s) ((r/Ok b) b) ((r/Err _) "")))
+
+  ;; Produce n zero bytes.
+  (def- zbytes ((n i64)) -> str (zbytes-loop (strbuf-new n) n))
+
+  ;; Append n zero bytes into sb.
+  (def- zbytes-loop ((sb !strbuf) (n i64)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (zbytes-loop (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; RFC 8446 / 9001 HkdfLabel wire encoding (length u16 || "tls13 " + label || context).
+  (def- hkdf-label-info ((out-len i64) (label str) (ctx str)) -> str
+    (let ((full (cat "tls13 " label)))
+      (cat (u16be out-len) (bytes-byte (len full)) full (bytes-byte (len ctx)) ctx)))
+
+  ;; XOR 12-byte base IV with 64-bit big-endian packet number pn (RFC 9001 Section 5.3).
+  (def- pn-nonce ((iv str) (pn i64)) -> str
+    (let* ((sb (strbuf-new 12))
+           (sb (strbuf-push-byte! sb (byte iv 0)))
+           (sb (strbuf-push-byte! sb (byte iv 1)))
+           (sb (strbuf-push-byte! sb (byte iv 2)))
+           (sb (strbuf-push-byte! sb (byte iv 3)))
+           (sb (strbuf-push-byte! sb (fxxor (byte iv 4) (fxand (fxshr pn 56) 255))))
+           (sb (strbuf-push-byte! sb (fxxor (byte iv 5) (fxand (fxshr pn 48) 255))))
+           (sb (strbuf-push-byte! sb (fxxor (byte iv 6) (fxand (fxshr pn 40) 255))))
+           (sb (strbuf-push-byte! sb (fxxor (byte iv 7) (fxand (fxshr pn 32) 255))))
+           (sb (strbuf-push-byte! sb (fxxor (byte iv 8) (fxand (fxshr pn 24) 255))))
+           (sb (strbuf-push-byte! sb (fxxor (byte iv 9) (fxand (fxshr pn 16) 255))))
+           (sb (strbuf-push-byte! sb (fxxor (byte iv 10) (fxand (fxshr pn 8) 255)))))
+      (strbuf-to-str (strbuf-push-byte! sb (fxxor (byte iv 11) (fxand pn 255))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. SecretSlot Space & 128-Byte 1-RTT Key Custody
+  ;; ---------------------------------------------------------------------------
+
+  ;; Derive RFC 9001 Section 5.2 Initial secrets (client_in[32] || server_in[32]) into ONE 64 B SecretSlot.
+  (def- derive-initial-pair-slot ((odcid str)) -> i64
+    (let* ((salt (hx "38762cf7f55934b34d179ae6a4c80cadccbb7f0a"))
+           (init-prk (secret-slot-from-bytes (c/hkdf-extract salt odcid)))
+           (c-sl (secret-slot-hkdf-expand 1 init-prk (hkdf-label-info 32 "client in" "") 32))
+           (s-sl (secret-slot-hkdf-expand 1 init-prk (hkdf-label-info 32 "server in" "") 32))
+           (pair-sl (secret-slot-concat c-sl s-sl))
+           (_w1 (wipe-sl init-prk)) (_w2 (wipe-sl c-sl)) (_w3 (wipe-sl s-sl)))
+      pair-sl))
+
+  ;; Pack 4 post-handshake 1-RTT secrets (cur_tx[32] || cur_rx[32] || tx_hp[16] || rx_hp[16])
+  ;; into ONE 96-byte SecretSlot (exact SecretSlot payload capacity), wiping concat intermediates.
+  (def- pack-1rtt-96 ((tx-sl i64) (rx-sl i64) (tx-hp i64) (rx-hp i64)) -> i64
+    (let* ((ab (secret-slot-concat tx-sl rx-sl))
+           (cd (secret-slot-concat tx-hp rx-hp))
+           (all (secret-slot-concat ab cd))
+           (_w1 (wipe-sl ab)) (_w2 (wipe-sl cd)))
+      all))
+
+  ;; Seal one AES-128-GCM QUIC packet using 32-byte traffic secret at [off..off+32) inside slot-h.
+  (def- seal-from-sec-slice ((slot-h i64) (off i64) (pn i64) (hdr str) (pt str)) -> (? str)
+    (if (or (fx<= slot-h 0) (not (secret-slot-live-p slot-h)) (fx< pn 0))
+      nil
+      (let* ((sec (secret-slot-slice slot-h off 32))
+             (ks (secret-slot-hkdf-expand 1 sec (hkdf-label-info 16 "quic key" "") 16))
+             (iv (secret-slot-hkdf-iv12 1 sec (hkdf-label-info 12 "quic iv" "")))
+             (ct (secret-slot-aead-seal 1 ks (pn-nonce iv pn) hdr pt))
+             (_w1 (wipe-sl ks)) (_w2 (wipe-sl sec)))
+        ct)))
+
+  ;; Open one AES-128-GCM QUIC packet using 32-byte traffic secret at [off..off+32) inside slot-h.
+  (def- open-from-sec-slice ((slot-h i64) (off i64) (pn i64) (hdr str) (ct str)) -> (? str)
+    (if (or (fx<= slot-h 0) (not (secret-slot-live-p slot-h)) (fx< pn 0) (fx< (len ct) 16))
+      nil
+      (let* ((sec (secret-slot-slice slot-h off 32))
+             (ks (secret-slot-hkdf-expand 1 sec (hkdf-label-info 16 "quic key" "") 16))
+             (iv (secret-slot-hkdf-iv12 1 sec (hkdf-label-info 12 "quic iv" "")))
+             (pt (secret-slot-aead-open 1 ks (pn-nonce iv pn) hdr ct))
+             (_w1 (wipe-sl ks)) (_w2 (wipe-sl sec)))
+        pt)))
+
+  ;; Compute 5-byte AES-128-ECB HP mask from 32-byte traffic secret at [off..off+32) inside slot-h.
+  (def- hp-from-sec-slice ((slot-h i64) (off i64) (sample16 str)) -> (? str)
+    (if (or (fx<= slot-h 0) (not (secret-slot-live-p slot-h)) (not (fx= (len sample16) 16)))
+      nil
+      (let* ((sec (secret-slot-slice slot-h off 32))
+             (hps (secret-slot-hkdf-expand 1 sec (hkdf-label-info 16 "quic hp" "") 16))
+             (blk (secret-slot-aes128-ecb hps sample16))
+             (_w1 (wipe-sl hps)) (_w2 (wipe-sl sec)))
+        (sub blk 0 5))))
+
+  ;; Compute 5-byte AES-128-ECB HP mask directly from 16-byte HP key at [off..off+16) inside 96 B 1-RTT slot.
+  (def- hp-from-1rtt-slice ((slot96 i64) (off i64) (sample16 str)) -> (? str)
+    (if (or (fx<= slot96 0) (not (secret-slot-live-p slot96))
+            (not (fx= (secret-slot-len slot96) 96)) (not (fx= (len sample16) 16)))
+      nil
+      (let* ((hps (secret-slot-slice slot96 off 16))
+             (blk (secret-slot-aes128-ecb hps sample16))
+             (_w (wipe-sl hps)))
+        (sub blk 0 5))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Non-Secret Handshake State Serialization (hs-state == "" once ESTABLISHED)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decoded non-secret handshake state (ALL secret keys live exclusively in SecretSlot handles;
+  ;; wrapped-fkc is AEAD-sealed under wrap-sl so zero plaintext secrets reside in hs-state).
+  (struct HsState
+    (stage i64) (init-sl i64) (hs-sl i64) (wrap-sl i64) (hs-sec-sl i64)
+    (client-scid str) (orig-dcid str) (transcript str) (hs-buf str) (wrapped-fkc str))
+
+  ;; Encode a length-prefixed field (u32be len || bytes).
+  (def- lp-enc ((s str)) -> str
+    (let ((n (len s)))
+      (cat (u16be (fxshr n 16)) (u16be (fxand n 65535)) s)))
+
+  ;; Encode an integer field as decimal ASCII length-prefixed string.
+  (def- lp-int ((v i64)) -> str (lp-enc (str v)))
+
+  ;; Decode one length-prefixed field at s[p..end) returning (bytes . next-p) or nil.
+  (def- lp-dec ((s str) (p i64) (end i64)) -> (? (pair str i64))
+    (if (fx> (fx+ p 4) end) nil
+      (let ((n (bytes-u32be-at s p)))
+        (if (or (fx< n 0) (fx> (fx+ (fx+ p 4) n) end)) nil
+          (cons (sub s (fx+ p 4) (fx+ (fx+ p 4) n)) (fx+ (fx+ p 4) n))))))
+
+  ;; Serialize HsState into hs-state string (non-secret handles + public TLS handshake bytes + AEAD-wrapped fk_c).
+  (def- encode-hs-state ((h HsState)) -> str
+    (cat "QSO1" (lp-int (hsstate-stage h)) (lp-int (hsstate-init-sl h)) (lp-int (hsstate-hs-sl h))
+         (lp-int (hsstate-wrap-sl h)) (lp-int (hsstate-hs-sec-sl h))
+         (lp-enc (hsstate-client-scid h)) (lp-enc (hsstate-orig-dcid h))
+         (lp-enc (hsstate-transcript h)) (lp-enc (hsstate-hs-buf h)) (lp-enc (hsstate-wrapped-fkc h))))
+
+  ;; Extract string value from a proven non-null lp-dec pair.
+  (def- lp-val ((p (? (pair str i64)))) -> str (if (null p) "" (car p)))
+
+  ;; Deserialize hs-state string back into HsState, or nil on empty/malformed state.
+  (def- decode-hs-state ((s str)) -> (? HsState)
+    (let ((n (len s)))
+      (if (or (fx< n 4) (not (equal (sub s 0 4) "QSO1"))) nil
+        (let* ((f0 (lp-dec s 4 n))
+               (f1 (if (null f0) nil (lp-dec s (cdr f0) n)))
+               (f2 (if (null f1) nil (lp-dec s (cdr f1) n)))
+               (f3 (if (null f2) nil (lp-dec s (cdr f2) n)))
+               (f4 (if (null f3) nil (lp-dec s (cdr f3) n)))
+               (f5 (if (null f4) nil (lp-dec s (cdr f4) n)))
+               (f6 (if (null f5) nil (lp-dec s (cdr f5) n)))
+               (f7 (if (null f6) nil (lp-dec s (cdr f6) n)))
+               (f8 (if (null f7) nil (lp-dec s (cdr f7) n)))
+               (f9 (if (null f8) nil (lp-dec s (cdr f8) n))))
+          (if (or (null f9) (not (fx= (cdr f9) n))) nil
+            (make-hsstate (int (lp-val f0)) (int (lp-val f1)) (int (lp-val f2)) (int (lp-val f3)) (int (lp-val f4))
+              (lp-val f5) (lp-val f6) (lp-val f7) (lp-val f8) (lp-val f9)))))))
+
+  ;; Parse post-FIN pending Handshake TX handle "QHSF:<hs-sl>" (used solely to seal Client Finished once).
+  (def- parse-pending-hs-sl ((s str)) -> i64
+    (if (and (fx> (len s) 5) (equal (sub s 0 5) "QHSF:")) (int (sub s 5 (len s))) 0))
+
+  ;; Parse previous-epoch 1-RTT RX secret handle "QPRV:<prev-sl>" (transient 3-PTO KU overlap window).
+  (def- parse-prev-rx-sl ((s str)) -> i64
+    (if (and (fx> (len s) 5) (equal (sub s 0 5) "QPRV:")) (int (sub s 5 (len s))) 0))
+
+  ;; Wipe every SecretSlot referenced by HsState.
+  (def- wipe-hs-state! ((h (? HsState))) -> bool
+    (if (null h) nil
+      (let ((_1 (wipe-sl (hsstate-init-sl h)))
+            (_2 (wipe-sl (hsstate-hs-sl h)))
+            (_3 (wipe-sl (hsstate-wrap-sl h)))
+            (_4 (wipe-sl (hsstate-hs-sec-sl h))))
+        t)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Initialization, Rekey-Initial, Scrub & Retry Integrity Tag (RFC 9001 §5.8)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize a pure sans-I/O QUIC crypto context from orig-dcid, client-scid, and a 32-byte seed.
+  ;; Moves seed and Initial secrets immediately into non-moving wipeable SecretSlots.
+  (def qso-init-ctx ((session-id i64) (gen i64) (orig-dcid str) (client-scid str) (seed32 str)) -> (r/Result QsoCtx str)
+    (cond
+      ((or (fx< (len orig-dcid) 1) (fx> (len orig-dcid) 20)) (r/Err "ERR_ARG"))
+      ((fx> (len client-scid) 20) (r/Err "ERR_ARG"))
+      ((not (fx= (len seed32) 32)) (r/Err "ERR_ARG"))
+      (t
+       (let* ((init-sl (derive-initial-pair-slot orig-dcid))
+              (wrap-sl (secret-slot-from-bytes (c/sha256 (cat "qso-wrap:" seed32))))
+              (hs (make-hsstate 0 init-sl 0 wrap-sl 0 client-scid orig-dcid "" "" "")))
+         (r/Ok (make-qsoctx session-id gen (QSO-SUITE-GCM128) (QSO-AEAD-LIMIT-GCM)
+                 0 0 0 0 nil nil init-sl (encode-hs-state hs)))))))
+
+  ;; Re-key Initial secrets after a verified RFC 9000 Retry packet (Stage 0/1 only; wipes previous Initial
+  ;; SecretSlot and resets handshake transcript/buffer for the post-Retry ClientHello).
+  (def qso-rekey-initial! ((cr QsoCtx) (retry-scid str)) -> (r/Result QsoCtx str)
+    (let ((hs (decode-hs-state (qsoctx-hs-state cr))))
+      (cond
+        ((or (qsoctx-scrubbed cr) (null hs)) (r/Err "ERR_STATE"))
+        ((and (not (fx= (hsstate-stage hs) 0)) (not (fx= (hsstate-stage hs) 1))) (r/Err "ERR_STATE"))
+        ((or (fx< (len retry-scid) 1) (fx> (len retry-scid) 20)) (r/Err "ERR_ARG"))
+        (t
+         (let* ((_w (wipe-sl (hsstate-init-sl hs)))
+                (ninit (derive-initial-pair-slot retry-scid))
+                (hs2 (make-hsstate 0 ninit (hsstate-hs-sl hs) (hsstate-wrap-sl hs)
+                       (hsstate-hs-sec-sl hs) (hsstate-client-scid hs) (hsstate-orig-dcid hs) "" "" "")))
+           (r/Ok (make-qsoctx (qsoctx-session-id cr) (qsoctx-gen cr) (qsoctx-suite-id cr)
+                   (qsoctx-aead-limit cr) (qsoctx-rx-ku-epoch cr) (qsoctx-tx-ku-epoch cr)
+                   (qsoctx-cur-rx-phase cr) (qsoctx-cur-tx-phase cr) (qsoctx-prev-key-live cr)
+                   nil ninit (encode-hs-state hs2))))))))
+
+  ;; Discard Handshake keys upon RFC 9001 Section 4.9.2 handshake confirmation (HANDSHAKE_DONE):
+  ;; wipes the retained post-FIN Handshake SecretSlot and clears hs-state to "".
+  (def qso-discard-hs-keys! ((cr QsoCtx)) -> QsoCtx
+    (let ((pend-sl (parse-pending-hs-sl (qsoctx-hs-state cr))))
+      (if (fx<= pend-sl 0)
+        cr
+        (let ((_w (wipe-sl pend-sl)))
+          (make-qsoctx (qsoctx-session-id cr) (qsoctx-gen cr) (qsoctx-suite-id cr) (qsoctx-aead-limit cr)
+            (qsoctx-rx-ku-epoch cr) (qsoctx-tx-ku-epoch cr) (qsoctx-cur-rx-phase cr) (qsoctx-cur-tx-phase cr)
+            (qsoctx-prev-key-live cr) (qsoctx-scrubbed cr) (qsoctx-opaque-handle cr) "")))))
+
+  ;; Retire previous-epoch 1-RTT RX SecretSlot after RFC 9001 Section 6.5 3-PTO reordering window,
+  ;; restoring hs-state == "" and prev-key-live == nil for strict forward secrecy.
+  (def qso-ku-retire-prev! ((cr QsoCtx)) -> QsoCtx
+    (let ((prev-sl (parse-prev-rx-sl (qsoctx-hs-state cr))))
+      (if (and (fx<= prev-sl 0) (not (qsoctx-prev-key-live cr)))
+        cr
+        (let ((_w (wipe-sl prev-sl)))
+          (make-qsoctx (qsoctx-session-id cr) (qsoctx-gen cr) (qsoctx-suite-id cr) (qsoctx-aead-limit cr)
+            (qsoctx-rx-ku-epoch cr) (qsoctx-tx-ku-epoch cr) (qsoctx-cur-rx-phase cr) (qsoctx-cur-tx-phase cr)
+            nil (qsoctx-scrubbed cr) (qsoctx-opaque-handle cr) "")))))
+
+  ;; Unconditionally wipe EVERY live SecretSlot (handshake + pending FIN + prev RX + 1-RTT) and clear hs-state to "".
+  (def qso-scrub-keys! ((cr QsoCtx)) -> QsoCtx
+    (let ((_1 (wipe-hs-state! (decode-hs-state (qsoctx-hs-state cr))))
+          (_2 (wipe-sl (parse-pending-hs-sl (qsoctx-hs-state cr))))
+          (_3 (wipe-sl (parse-prev-rx-sl (qsoctx-hs-state cr))))
+          (_4 (wipe-sl (qsoctx-opaque-handle cr))))
+      (make-qsoctx (qsoctx-session-id cr) (qsoctx-gen cr) (qsoctx-suite-id cr) (qsoctx-aead-limit cr)
+        (qsoctx-rx-ku-epoch cr) (qsoctx-tx-ku-epoch cr) (qsoctx-cur-rx-phase cr) (qsoctx-cur-tx-phase cr)
+        nil t 0 "")))
+
+  ;; True iff cr is unwiped and its opaque-handle SecretSlot is live.
+  (def qso-slots-live-p ((cr QsoCtx)) -> bool
+    (and (not (qsoctx-scrubbed cr)) (fx> (qsoctx-opaque-handle cr) 0)
+         (secret-slot-live-p (qsoctx-opaque-handle cr))))
+
+  ;; Compute the 16-byte RFC 9001 Section 5.8 Retry Integrity Tag over orig-dcid and retry-pkt-without-tag.
+  (def qso-compute-retry-tag ((orig-dcid str) (retry-no-tag str)) -> str
+    (let ((key (hx "be0c690b9f66575a1d766b54e368c84e"))
+          (nonce (hx "461599d35d632bf2239825bb"))
+          (pseudo (cat (bytes-byte (len orig-dcid)) orig-dcid retry-no-tag)))
+      (bytes-aes128-gcm-seal key nonce pseudo "")))
+
+  ;; Verify RFC 9001 Section 5.8 Retry Integrity Tag on raw-retry-pkt in constant time.
+  (def qso-verify-retry-tag ((orig-dcid str) (raw-retry-pkt str)) -> bool
+    (let ((n (len raw-retry-pkt)))
+      (if (or (fx> (len orig-dcid) 20) (fx< n 17))
+        nil
+        (let ((want (qso-compute-retry-tag orig-dcid (sub raw-retry-pkt 0 (fx- n 16))))
+              (got (sub raw-retry-pkt (fx- n 16) n)))
+          (c/ct-eq want got)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Initial, Handshake & 1-RTT Packet AEAD + HP + Key Update Callbacks
+  ;; ---------------------------------------------------------------------------
+
+  ;; Seal an Initial packet (client TX = [0..32) of init-sl).
+  (def qso-seal-initial ((cr QsoCtx) (pn i64) (hdr str) (pt str)) -> (r/Result (pair QsoCtx str) str)
+    (let ((hs (decode-hs-state (qsoctx-hs-state cr))))
+      (if (or (qsoctx-scrubbed cr) (null hs))
+        (r/Err "ERR_STATE")
+        (let ((ct (seal-from-sec-slice (hsstate-init-sl hs) 0 pn hdr pt)))
+          (if (null ct) (r/Err "ERR_PROTO") (r/Ok (cons cr ct)))))))
+
+  ;; Open an Initial packet (client RX = [32..64) of init-sl).
+  (def qso-open-initial ((cr QsoCtx) (pn i64) (hdr str) (ct str)) -> (r/Result (pair QsoCtx str) str)
+    (let ((hs (decode-hs-state (qsoctx-hs-state cr))))
+      (if (or (qsoctx-scrubbed cr) (null hs))
+        (r/Err "ERR_STATE")
+        (let ((pt (open-from-sec-slice (hsstate-init-sl hs) 32 pn hdr ct)))
+          (if (null pt) (r/Err "ERR_PROTO") (r/Ok (cons cr pt)))))))
+
+  ;; Seal a Handshake packet (client TX = [0..32) of hs-sl); keeps QHSF:<hs-sl> alive for HP masking and
+  ;; Client Finished retransmission until explicit qso-discard-hs-keys! on HANDSHAKE_DONE or qso-scrub-keys!.
+  (def qso-seal-hs ((cr QsoCtx) (pn i64) (hdr str) (pt str)) -> (r/Result (pair QsoCtx str) str)
+    (let* ((hs (decode-hs-state (qsoctx-hs-state cr)))
+           (pend-sl (parse-pending-hs-sl (qsoctx-hs-state cr))))
+      (cond
+        ((qsoctx-scrubbed cr) (r/Err "ERR_STATE"))
+        ((and (not (null hs)) (fx> (hsstate-hs-sl hs) 0))
+         (let ((ct (seal-from-sec-slice (hsstate-hs-sl hs) 0 pn hdr pt)))
+           (if (null ct) (r/Err "ERR_PROTO") (r/Ok (cons cr ct)))))
+        ((fx> pend-sl 0)
+         (let ((ct (seal-from-sec-slice pend-sl 0 pn hdr pt)))
+           (if (null ct) (r/Err "ERR_PROTO") (r/Ok (cons cr ct)))))
+        (t (r/Err "ERR_STATE")))))
+
+  ;; Open a Handshake packet (client RX = [32..64) of hs-sl, including Handshake ACKs while QHSF:<hs-sl> is live).
+  (def qso-open-hs ((cr QsoCtx) (pn i64) (hdr str) (ct str)) -> (r/Result (pair QsoCtx str) str)
+    (let ((hs (decode-hs-state (qsoctx-hs-state cr)))
+          (pend-sl (parse-pending-hs-sl (qsoctx-hs-state cr))))
+      (cond
+        ((qsoctx-scrubbed cr) (r/Err "ERR_STATE"))
+        ((and (not (null hs)) (fx> (hsstate-hs-sl hs) 0))
+         (let ((pt (open-from-sec-slice (hsstate-hs-sl hs) 32 pn hdr ct)))
+           (if (null pt) (r/Err "ERR_PROTO") (r/Ok (cons cr pt)))))
+        ((fx> pend-sl 0)
+         (let ((pt (open-from-sec-slice pend-sl 32 pn hdr ct)))
+           (if (null pt) (r/Err "ERR_PROTO") (r/Ok (cons cr pt)))))
+        (t (r/Err "ERR_STATE")))))
+
+  ;; True iff cr holds an active 96-byte post-handshake 1-RTT SecretSlot.
+  (def- app-1rtt-ready-p ((cr QsoCtx)) -> bool
+    (and (not (qsoctx-scrubbed cr))
+         (fx> (qsoctx-opaque-handle cr) 0)
+         (secret-slot-live-p (qsoctx-opaque-handle cr))
+         (fx= (secret-slot-len (qsoctx-opaque-handle cr)) 96)))
+
+  ;; Seal a 1-RTT packet using cur_tx_sec at [0..32) of the 96 B SecretSlot.
+  (def qso-seal-1rtt ((cr QsoCtx) (pn i64) (hdr str) (pt str)) -> (r/Result (pair QsoCtx str) str)
+    (if (not (app-1rtt-ready-p cr))
+      (r/Err "ERR_STATE")
+      (let ((ct (seal-from-sec-slice (qsoctx-opaque-handle cr) 0 pn hdr pt)))
+        (if (null ct) (r/Err "ERR_PROTO") (r/Ok (cons cr ct))))))
+
+  ;; Open a current-phase 1-RTT packet using cur_rx_sec at [32..64) of the 96 B SecretSlot.
+  (def qso-open-1rtt-cur ((cr QsoCtx) (pn i64) (hdr str) (ct str)) -> (r/Result (pair QsoCtx str) str)
+    (if (not (app-1rtt-ready-p cr))
+      (r/Err "ERR_STATE")
+      (let ((pt (open-from-sec-slice (qsoctx-opaque-handle cr) 32 pn hdr ct)))
+        (if (null pt) (r/Err "ERR_PROTO") (r/Ok (cons cr pt))))))
+
+  ;; Open a reordered previous-phase 1-RTT packet using the retained prev_rx SecretSlot (only when prev-key-live).
+  (def qso-open-1rtt-prev ((cr QsoCtx) (pn i64) (hdr str) (ct str)) -> (r/Result (pair QsoCtx str) str)
+    (let ((prev-sl (parse-prev-rx-sl (qsoctx-hs-state cr))))
+      (if (or (not (app-1rtt-ready-p cr)) (not (qsoctx-prev-key-live cr)) (fx<= prev-sl 0))
+        (r/Err "ERR_STATE")
+        (let ((pt (open-from-sec-slice prev-sl 0 pn hdr ct)))
+          (if (null pt) (r/Err "ERR_PROTO") (r/Ok (cons cr pt)))))))
+
+  ;; Probe a candidate opposite-phase 1-RTT packet under ku(cur_rx_sec) WITHOUT mutating cr;
+  ;; mints a valid QsoCandToken ONLY on AEAD authentication success.
+  (def qso-open-1rtt-cand ((cr QsoCtx) (pn i64) (hdr str) (ct str)) -> (r/Result (pair str QsoCandToken) str)
+    (if (or (not (app-1rtt-ready-p cr)) (fx< pn 0) (fx< (len ct) 16))
+      (r/Err "ERR_STATE")
+      (let* ((sl (qsoctx-opaque-handle cr))
+             (cur-rx (secret-slot-slice sl 32 32))
+             (cand-rx (secret-slot-hkdf-expand 1 cur-rx (hkdf-label-info 32 "quic ku" "") 32))
+             (ks (secret-slot-hkdf-expand 1 cand-rx (hkdf-label-info 16 "quic key" "") 16))
+             (iv (secret-slot-hkdf-iv12 1 cand-rx (hkdf-label-info 12 "quic iv" "")))
+             (pt (secret-slot-aead-open 1 ks (pn-nonce iv pn) hdr ct))
+             (_w1 (wipe-sl ks)) (_w2 (wipe-sl cand-rx)) (_w3 (wipe-sl cur-rx)))
+        (if (null pt)
+          (r/Err "ERR_PROTO")
+          (let ((rx-ep (qsoctx-rx-ku-epoch cr)))
+            (r/Ok (cons pt (make-qsocandtoken (qsoctx-session-id cr) (qsoctx-gen cr)
+                             rx-ep (fx+ rx-ep 1) (fxxor (qsoctx-cur-rx-phase cr) 1) pn t))))))))
+
+  ;; Atomically commit a verified candidate RX Key Update and respond with TX rotation when rx_epoch' > tx_epoch
+  ;; (RFC 9001 Section 6.2), rejecting pre-confirmation KU and wiping superseded SecretSlots deterministically.
+  (def qso-ku-commit-rx-and-respond-tx! ((cr QsoCtx) (tok QsoCandToken)) -> (r/Result QsoCtx str)
+    (cond
+      ((or (not (app-1rtt-ready-p cr)) (fx> (parse-pending-hs-sl (qsoctx-hs-state cr)) 0)) (r/Err "ERR_STATE"))
+      ((or (not (qsocandtoken-valid tok))
+           (not (fx= (qsocandtoken-session-id tok) (qsoctx-session-id cr)))
+           (not (fx= (qsocandtoken-gen tok) (qsoctx-gen cr)))
+           (not (fx= (qsocandtoken-prev-rx-epoch tok) (qsoctx-rx-ku-epoch cr)))
+           (not (fx= (qsocandtoken-next-rx-epoch tok) (fx+ (qsoctx-rx-ku-epoch cr) 1)))
+           (not (fx= (qsocandtoken-next-phase tok) (fxxor (qsoctx-cur-rx-phase cr) 1))))
+       (r/Err "ERR_PROTO"))
+      (t
+       (let* ((old-sl (qsoctx-opaque-handle cr))
+              (old-prev (parse-prev-rx-sl (qsoctx-hs-state cr)))
+              (nrx-ep (qsocandtoken-next-rx-epoch tok))
+              (rot-tx (fx> nrx-ep (qsoctx-tx-ku-epoch cr)))
+              (old-tx (secret-slot-slice old-sl 0 32))
+              (old-rx (secret-slot-slice old-sl 32 32))
+              (tx-hp (secret-slot-slice old-sl 64 16))
+              (rx-hp (secret-slot-slice old-sl 80 16))
+              (new-rx (secret-slot-hkdf-expand 1 old-rx (hkdf-label-info 32 "quic ku" "") 32))
+              (new-tx (if rot-tx (secret-slot-hkdf-expand 1 old-tx (hkdf-label-info 32 "quic ku" "") 32) old-tx))
+              (new-sl (pack-1rtt-96 new-tx new-rx tx-hp rx-hp))
+              (_w0 (wipe-sl old-prev))
+              (_w1 (if rot-tx (wipe-sl new-tx) nil))
+              (_w2 (wipe-sl new-rx)) (_w3 (wipe-sl old-tx))
+              (_w5 (wipe-sl tx-hp)) (_w6 (wipe-sl rx-hp)) (_w7 (wipe-sl old-sl)))
+         (r/Ok (make-qsoctx (qsoctx-session-id cr) (qsoctx-gen cr) (qsoctx-suite-id cr) (qsoctx-aead-limit cr)
+                 nrx-ep (if rot-tx (fx+ (qsoctx-tx-ku-epoch cr) 1) (qsoctx-tx-ku-epoch cr))
+                 (qsocandtoken-next-phase tok)
+                 (if rot-tx (fxxor (qsoctx-cur-tx-phase cr) 1) (qsoctx-cur-tx-phase cr))
+                 t nil new-sl (cat "QPRV:" (str old-rx))))))))
+
+  ;; Locally initiate a 1-RTT TX Key Update (RFC 9001 Section 6.2): requires handshake confirmed
+  ;; (hs keys discarded) and tx_ku_epoch == rx_ku_epoch (no unconfirmed local update in flight).
+  (def qso-ku-advance-tx! ((cr QsoCtx)) -> (r/Result QsoCtx str)
+    (if (or (not (app-1rtt-ready-p cr))
+            (fx> (parse-pending-hs-sl (qsoctx-hs-state cr)) 0)
+            (not (fx= (qsoctx-tx-ku-epoch cr) (qsoctx-rx-ku-epoch cr))))
+      (r/Err "ERR_STATE")
+      (let* ((old-sl (qsoctx-opaque-handle cr))
+             (old-tx (secret-slot-slice old-sl 0 32))
+             (cur-rx (secret-slot-slice old-sl 32 32))
+             (tx-hp (secret-slot-slice old-sl 64 16))
+             (rx-hp (secret-slot-slice old-sl 80 16))
+             (new-tx (secret-slot-hkdf-expand 1 old-tx (hkdf-label-info 32 "quic ku" "") 32))
+             (new-sl (pack-1rtt-96 new-tx cur-rx tx-hp rx-hp))
+             (_w1 (wipe-sl new-tx)) (_w2 (wipe-sl old-tx)) (_w3 (wipe-sl cur-rx))
+             (_w5 (wipe-sl tx-hp)) (_w6 (wipe-sl rx-hp)) (_w7 (wipe-sl old-sl)))
+        (r/Ok (make-qsoctx (qsoctx-session-id cr) (qsoctx-gen cr) (qsoctx-suite-id cr) (qsoctx-aead-limit cr)
+                (qsoctx-rx-ku-epoch cr) (fx+ (qsoctx-tx-ku-epoch cr) 1)
+                (qsoctx-cur-rx-phase cr) (fxxor (qsoctx-cur-tx-phase cr) 1)
+                (qsoctx-prev-key-live cr) nil new-sl (qsoctx-hs-state cr))))))
+
+  ;; Compute 5-byte RFC 9001 Section 5.4.3 AES-128-ECB header protection mask for space (0/1/2 RX or 10/11/12 TX).
+  (def qso-hp-mask ((cr QsoCtx) (space i64) (sample16 str)) -> (r/Result str str)
+    (cond
+      ((or (qsoctx-scrubbed cr) (not (fx= (len sample16) 16))) (r/Err "ERR_STATE"))
+      ((or (fx= space 2) (fx= space 12))
+       (let ((m (hp-from-1rtt-slice (qsoctx-opaque-handle cr) (if (fx= space 12) 64 80) sample16)))
+         (if (null m) (r/Err "ERR_STATE") (r/Ok m))))
+      (t
+       (let ((hs (decode-hs-state (qsoctx-hs-state cr)))
+             (pend-sl (parse-pending-hs-sl (qsoctx-hs-state cr))))
+         (cond
+           ((and (not (null hs)) (or (fx= space 0) (fx= space 10)))
+            (let ((m (hp-from-sec-slice (hsstate-init-sl hs) (if (fx= space 10) 0 32) sample16)))
+              (if (null m) (r/Err "ERR_STATE") (r/Ok m))))
+           ((and (not (null hs)) (or (fx= space 1) (fx= space 11)))
+            (let ((m (hp-from-sec-slice (hsstate-hs-sl hs) (if (fx= space 11) 0 32) sample16)))
+              (if (null m) (r/Err "ERR_STATE") (r/Ok m))))
+           ((and (fx> pend-sl 0) (or (fx= space 1) (fx= space 11)))
+            (let ((m (hp-from-sec-slice pend-sl (if (fx= space 11) 0 32) sample16)))
+              (if (null m) (r/Err "ERR_STATE") (r/Ok m))))
+           (t (r/Err "ERR_STATE")))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Pure RFC 8446 / 9000 TLS-over-QUIC 1.3 Client Handshake (qso-tls-step)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Empty default QsoFacts before handshake verification.
+  (def- empty-facts () -> QsoFacts (make-qsofacts 0 0 0 0 0 "" 0 0))
+
+  ;; Encode one QUIC transport parameter (id, bytes).
+  (def- tp-bytes ((id i64) (b str)) -> str (cat (enc-vlq id) (enc-vlq (len b)) b))
+
+  ;; Encode one QUIC integer transport parameter.
+  (def- tp-int ((id i64) (v i64)) -> str (tp-bytes id (enc-vlq v)))
+
+  ;; Build client QUIC transport parameters carrying initial_source_connection_id and conservative limits.
+  (def- build-client-tp ((scid str)) -> str
+    (cat (tp-int 1 30000) (tp-int 3 1452) (tp-int 4 1048576)
+         (tp-int 5 262144) (tp-int 6 262144) (tp-int 7 262144)
+         (tp-int 8 100) (tp-int 9 100) (tp-int 14 4) (tp-bytes 15 scid)))
+
+  ;; Decode QUIC transport parameters into (map id -> raw bytes), rejecting duplicates and truncation.
+  (def- decode-tp ((s str) (off i64) (end i64) (acc (map i64 str))) -> (? (map i64 str))
+    (if (fx>= off end)
+      acc
+      (let ((id-r (dec-vlq s off end)))
+        (if (null id-r) nil
+          (let ((len-r (dec-vlq s (cdr id-r) end)))
+            (if (null len-r) nil
+              (let ((p (cdr len-r)) (n (car len-r)))
+                (if (or (fx< n 0) (fx> (fx+ p n) end) (has acc (car id-r))) nil
+                  (decode-tp s (fx+ p n) end (put acc (car id-r) (sub s p (fx+ p n))))))))))))
+
+  ;; Decode integer transport parameter or default/error (-1).
+  (def- tp-get-int ((m (map i64 str)) (id i64) (dflt i64)) -> i64
+    (if (not (has m id)) dflt
+      (let* ((raw (get m id)) (r0 (dec-vlq raw 0 (len raw))))
+        (if (and (not (null r0)) (fx= (cdr r0) (len raw))) (car r0) -1))))
+
+  ;; Build TLS 1.3 QUIC ClientHello (ALPN "h3", TLS_AES_128_GCM_SHA256, X25519MLKEM768 + X25519, ext 0x0039).
+  (def- build-quic-ch ((sni str) (scid str) (seed32 str) (kex-policy i64)) -> (r/Result str str)
+    (let* ((rnd (tc/hkdf-expand-label-h 32 seed32 "qso ch random" "" 32))
+           (xsk (tc/hkdf-expand-label-h 32 seed32 "qso x25519" "" 32))
+           (xpk (match (c/x25519-base xsk) ((r/Ok p) p) ((r/Err _) "")))
+           (ml-seed (tc/hkdf-expand-label-h 32 seed32 "qso mlkem seed" "" 64))
+           (hyb-xsk (tc/hkdf-expand-label-h 32 seed32 "qso hyb x25519" "" 32))
+           (hyb-pk (if (fx= kex-policy 2) ""
+                     (match (kem/x25519-mlkem768-client-share ml-seed hyb-xsk) ((r/Ok p) p) ((r/Err _) "")))))
+      (if (not (fx= (len xpk) 32))
+        (r/Err "ERR_PROTO")
+        (let* ((sni-ext (if (fx= (len sni) 0) ""
+                          (tls-ext 0 (vec16 (cat (bytes-byte 0) (vec16 sni))))))
+               (alpn-ext (tls-ext 16 (vec16 (cat (bytes-byte 2) "h3"))))
+               (sv-ext (tls-ext 43 (cat (bytes-byte 2) (u16be 772))))
+               ;; Supported signature algorithms: Ed25519, ECDSA-P256, ECDSA-P384, RSA-PSS-SHA256, ML-DSA-44/65/87
+               (sa-ext (tls-ext 13 (vec16 (cat (u16be 2055) (u16be 1027) (u16be 1283) (u16be 2052)
+                                               (u16be 2308) (u16be 2309) (u16be 2310)))))
+               (use-hyb (fx= (len hyb-pk) 1216))
+               (only-hyb (and use-hyb (fx= kex-policy 1)))
+               (groups (cond (only-hyb (u16be 4588)) (use-hyb (cat (u16be 4588) (u16be 29))) (t (u16be 29))))
+               (shares (cond (only-hyb (cat (u16be 4588) (vec16 hyb-pk)))
+                             (use-hyb (cat (u16be 4588) (vec16 hyb-pk) (u16be 29) (vec16 xpk)))
+                             (t (cat (u16be 29) (vec16 xpk)))))
+               (sg-ext (tls-ext 10 (vec16 groups)))
+               (ks-ext (tls-ext 51 (vec16 shares)))
+               (tp-ext (tls-ext 57 (build-client-tp scid)))
+               (exts (cat sni-ext alpn-ext sv-ext sa-ext sg-ext ks-ext tp-ext))
+               (body (cat (u16be 771) rnd (bytes-byte 0) (vec16 (u16be 4865)) (cat (bytes-byte 1) (bytes-byte 0))
+                          (vec16 exts))))
+          (r/Ok (hs-wrap 1 body))))))
+
+  ;; Parse ServerHello extensions rejecting duplicates and malformed lengths on known extensions (43, 51).
+  (def- parse-sh-exts ((s str) (p i64) (end i64) (seen (map i64 bool))
+                       (ver i64) (grp i64) (sh str)) -> (? (pair i64 (pair i64 str)))
+    (cond
+      ((fx= p end) (cons ver (cons grp sh)))
+      ((fx> (fx+ p 4) end) nil)
+      (t
+       (let* ((et (rd16 s p))
+              (el (rd16 s (fx+ p 2)))
+              (vp (fx+ p 4))
+              (nxt (fx+ vp el)))
+         (cond
+           ((or (fx> nxt end) (has seen et)) nil)
+           ((fx= et 43)
+            (if (not (fx= el 2)) nil
+              (parse-sh-exts s nxt end (put seen et t) (rd16 s vp) grp sh)))
+           ((fx= et 51)
+            (if (fx< el 4) nil
+              (let ((g (rd16 s vp)) (kl (rd16 s (fx+ vp 2))))
+                (if (not (fx= (fx+ 4 kl) el)) nil
+                  (parse-sh-exts s nxt end (put seen et t) ver g (sub s (fx+ vp 4) nxt))))))
+           (t (parse-sh-exts s nxt end (put seen et t) ver grp sh)))))))
+
+  ;; Parse ServerHello body, verifying legacy_version 0x0303, 0-byte echoed session ID, TLS 1.3 (0x0304),
+  ;; suite 0x1301, and rejecting HRR magic + RFC 8446 Section 4.1.3 downgrade sentinels.
+  (def- parse-sh ((body str)) -> (? (pair i64 str))
+    (let ((n (len body)))
+      (if (fx< n 40) nil
+        (let* ((lver (rd16 body 0))
+               (rnd (sub body 2 34))
+               (tail8 (sub body 26 34))
+               (sid-len (byte body 34))
+               (p1 (fx+ 35 sid-len)))
+          (if (or (not (fx= lver 771)) (not (fx= sid-len 0))
+                  (equal rnd (hx "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"))
+                  (equal tail8 (hx "444f574e47524401")) (equal tail8 (hx "444f574e47524400"))
+                  (fx> (fx+ p1 5) n))
+            nil
+            (let ((cs (rd16 body p1)) (comp (byte body (fx+ p1 2))) (el (rd16 body (fx+ p1 3))))
+              (if (or (not (fx= cs 4865)) (not (fx= comp 0)) (not (fx= (fx+ (fx+ p1 5) el) n)))
+                nil
+                (let ((ex (parse-sh-exts body (fx+ p1 5) n (map) 0 0 "")))
+                  (if (or (null ex) (not (fx= (car ex) 772))) nil (cdr ex))))))))))
+
+  ;; Parse EncryptedExtensions rejecting duplicates and malformed ALPN lengths; returns (alpn . tp-bytes) or nil.
+  (def- parse-ee-loop ((s str) (p i64) (end i64) (seen (map i64 bool)) (alpn str) (tp str)) -> (? (pair str str))
+    (cond
+      ((fx= p end) (cons alpn tp))
+      ((fx> (fx+ p 4) end) nil)
+      (t
+       (let* ((et (rd16 s p))
+              (el (rd16 s (fx+ p 2)))
+              (vp (fx+ p 4))
+              (nxt (fx+ vp el)))
+         (cond
+           ((or (fx> nxt end) (has seen et)) nil)
+           ((fx= et 16)
+            (if (fx< el 4) nil
+              (let ((ll (rd16 s vp)) (pl (byte s (fx+ vp 2))))
+                (if (or (not (fx= (fx+ 2 ll) el)) (not (fx= (fx+ 1 pl) ll)) (fx= pl 0)) nil
+                  (parse-ee-loop s nxt end (put seen et t) (sub s (fx+ vp 3) nxt) tp)))))
+           ((fx= et 57) (parse-ee-loop s nxt end (put seen et t) alpn (sub s vp nxt)))
+           (t (parse-ee-loop s nxt end (put seen et t) alpn tp)))))))
+
+  ;; Extract leaf DER certificate from a TLS 1.3 Certificate message body, requiring empty request context
+  ;; (RFC 8446 Section 4.4.2) and valid CertificateEntry extensions bounds, or "".
+  (def- parse-cert-leaf ((body str)) -> str
+    (let ((n (len body)))
+      (if (or (fx< n 4) (not (fx= (byte body 0) 0))) ""
+        (let ((clen (rd24 body 1)))
+          (if (or (not (fx= (fx+ 4 clen) n)) (fx< clen 5)) ""
+            (let ((dlen (rd24 body 4)))
+              (if (or (fx<= dlen 0) (fx> (fx+ 9 dlen) n)) ""
+                (let ((elen (rd16 body (fx+ 7 dlen))))
+                  (if (fx> (fx+ (fx+ 9 dlen) elen) n) ""
+                    (sub body 7 (fx+ 7 dlen)))))))))))
+
+  ;; True iff pins contains a 32-byte match for either SHA-256(spki-der) or raw 32-byte Ed25519 leaf pubkey.
+  (def- pin-matches-p ((pins (list str)) (spki-pin str) (raw-ed str)) -> bool
+    (cond
+      ((null pins) nil)
+      ((and (fx= (len (car pins)) 32)
+            (or (c/ct-eq (car pins) spki-pin)
+                (and (fx= (len raw-ed) 32) (c/ct-eq (car pins) raw-ed))))
+       t)
+      (t (pin-matches-p (cdr pins) spki-pin raw-ed))))
+
+  ;; Verify TLS 1.3 CertificateVerify signature over transcript hash th using parsed leaf cert public key.
+  (def- verify-leaf-cv ((cert xext/X509Cert) (scheme i64) (sig str) (th str)) -> bool
+    (let* ((msg (cat (zbytes 0) "                                                                "
+                     "TLS 1.3, server CertificateVerify" (bytes-byte 0) th))
+           (pub (xext/x509cert-spki cert))
+           (salg (cond
+                   ((fx= scheme 2055) (xext/make-sigalg "1.3.101.112" 'ed25519 nil))
+                   ((fx= scheme 1027) (xext/make-sigalg "1.2.840.10045.4.3.2" 'ecdsa-sha256 nil))
+                   ((fx= scheme 1283) (xext/make-sigalg "1.2.840.10045.4.3.3" 'ecdsa-sha384 nil))
+                   ((fx= scheme 2052) (xext/make-sigalg "1.2.840.113549.1.1.10" 'rsa-pss
+                                        (xext/make-pssparams 'sha256 'sha256 32)))
+                   ((fx= scheme 2308) (xext/make-sigalg "2.16.840.1.101.3.4.3.17" 'mldsa44 nil))
+                   ((fx= scheme 2309) (xext/make-sigalg "2.16.840.1.101.3.4.3.18" 'mldsa65 nil))
+                   ((fx= scheme 2310) (xext/make-sigalg "2.16.840.1.101.3.4.3.19" 'mldsa87 nil))
+                   (t nil))))
+      (if (null salg) nil
+        (match (xver/x509-verify-signature msg salg sig pub 2048 nil)
+          ((r/Ok ok) ok)
+          ((r/Err _) nil)))))
+
+  ;; Walk TLS 1.3 Handshake flight messages (EE, Certificate, CertificateVerify, Finished) from buf.
+  (def- parse-hs-flight ((buf str) (p i64) (n i64) (acc (list (pair i64 (pair str str)))))
+                        -> (r/Result (pair (list (pair i64 (pair str str))) str) str)
+    (if (fx< (fx- n p) 4)
+      (r/Ok (cons (reverse acc) (sub buf p n)))
+      (let ((mt (byte buf p)) (ml (rd24 buf (fx+ p 1))))
+        (cond
+          ((fx> ml (MAX-HS-BUF)) (r/Err "ERR_PROTO"))
+          ((fx> (fx+ (fx+ p 4) ml) n) (r/Ok (cons (reverse acc) (sub buf p n))))
+          (t
+           (let ((end (fx+ (fx+ p 4) ml)))
+             (parse-hs-flight buf end n (cons (cons mt (cons (sub buf (fx+ p 4) end) (sub buf p end))) acc))))))))
+
+  ;; Complete Handshake flight verification (EE + Cert + CV + Fin), derive 1-RTT 128 B SecretSlot,
+  ;; wipe handshake SecretSlots, clear hs-state == "", and return Client Finished in tx-crypto-hs.
+  (def- finish-hs-flight ((cr QsoCtx) (hs HsState) (msgs (list (pair i64 (pair str str))))
+                          (pol QsoPolicy)) -> (r/Result (pair QsoCtx QsoTlsStep) str)
+    (if (not (fx= (len msgs) 4))
+      (r/Err "ERR_PROTO")
+      (let* ((m-ee (nth 0 msgs)) (m-ct (nth 1 msgs)) (m-cv (nth 2 msgs)) (m-fn (nth 3 msgs)))
+        (if (not (and (fx= (car m-ee) 8) (fx= (car m-ct) 11) (fx= (car m-cv) 15) (fx= (car m-fn) 20)))
+          (r/Err "ERR_PROTO")
+          (let* ((ee-b (car (cdr m-ee)))
+                 (ee-r (if (and (fx>= (len ee-b) 2) (fx= (fx+ 2 (rd16 ee-b 0)) (len ee-b)))
+                         (parse-ee-loop ee-b 2 (len ee-b) (map) "" "") nil))
+                 (tpm (if (null ee-r) nil (decode-tp (cdr ee-r) 0 (len (cdr ee-r)) (map)))))
+            (if (or (null ee-r) (null tpm) (fx= (len (cdr ee-r)) 0))
+              (r/Err "ERR_PROTO")
+              (let* ((alpn (car ee-r))
+                     (tp-odcid (get-or tpm 0 ""))
+                     (tp-iscid (get-or tpm 15 ""))
+                     (tp-md (tp-get-int tpm 4 0))
+                     (tp-sd-bl (tp-get-int tpm 5 0))
+                     (tp-sd-br (tp-get-int tpm 6 0))
+                     (tp-sd-u (tp-get-int tpm 7 0))
+                     (tp-mb (tp-get-int tpm 8 0))
+                     (tp-mu (tp-get-int tpm 9 0))
+                     (tp-ade (tp-get-int tpm 10 3))
+                     (tp-mad (tp-get-int tpm 11 25))
+                     (tp-acl (tp-get-int tpm 14 2))
+                     (tp-mig-bad (and (has tpm 12) (not (fx= (len (get tpm 12)) 0))))
+                     (rtok (get-or tpm 2 ""))
+                     (tp-ok (and (equal alpn "h3")
+                                 (has tpm 0) (c/ct-eq tp-odcid (hsstate-orig-dcid hs))
+                                 (has tpm 15) (fx> (len tp-iscid) 0) (fx<= (len tp-iscid) 20)
+                                 (or (not (has tpm 2)) (fx= (len rtok) 16))
+                                 (not tp-mig-bad)
+                                 (fx>= tp-md 0) (fx>= tp-sd-bl 0) (fx>= tp-sd-br 0) (fx>= tp-sd-u 0)
+                                 (fx>= tp-mb 0) (fx>= tp-mu 0)
+                                 (fx>= tp-ade 0) (fx<= tp-ade 20)
+                                 (fx>= tp-mad 0) (fx< tp-mad 16384)
+                                 (fx>= tp-acl 2)))
+                     (leaf-der (parse-cert-leaf (car (cdr m-ct))))
+                     (cert-r (if (and tp-ok (fx> (len leaf-der) 0)) (x509/x509-parse-der leaf-der) (r/Err "bad")))
+                     (cv-b (car (cdr m-cv)))
+                     (tr-ee (cat (hsstate-transcript hs) (cdr (cdr m-ee))))
+                     (tr-ct (cat tr-ee (cdr (cdr m-ct))))
+                     (tr-cv (cat tr-ct (cdr (cdr m-cv))))
+                     (tr-sf (cat tr-cv (cdr (cdr m-fn)))))
+                (match cert-r
+                  ((r/Err _) (r/Err "ERR_PROTO"))
+                  ((r/Ok cert)
+                   (if (or (fx< (len cv-b) 4) (not (fx= (fx+ 4 (rd16 cv-b 2)) (len cv-b))))
+                     (r/Err "ERR_PROTO")
+                     (let* ((cv-ok (verify-leaf-cv cert (rd16 cv-b 0) (sub cv-b 4 (len cv-b)) (c/sha256 tr-ct)))
+                            (has-sni (fx> (len (qsopolicy-sni pol)) 0))
+                            (san-ok (and has-sni
+                                         (match (xext/x509-verify-host cert (qsopolicy-sni pol) t)
+                                           ((r/Ok ok) ok) ((r/Err _) nil))))
+                            (spki-pin (c/sha256 (xext/x509cert-spki-der cert)))
+                            (raw-ed (match (xext/x509cert-spki cert) ((xext/PkEd25519 pk) pk) (_ "")))
+                            (pin-ok (pin-matches-p (qsopolicy-pins pol) spki-pin raw-ed))
+                            ;; Verify Server Finished inside SecretSlots using s_hs at [32..64) of hs-sl
+                            (sfin-raw (car (cdr m-fn)))
+                            (fin-ok
+                              (if (not (fx= (len sfin-raw) 32))
+                                nil
+                                (let* ((s-hs-sl (secret-slot-slice (hsstate-hs-sl hs) 32 32))
+                                       (fk-s-sl (secret-slot-hkdf-expand 1 s-hs-sl (hkdf-label-info 32 "finished" "") 32))
+                                       (exp-sfin-sl (secret-slot-hmac-into 1 fk-s-sl (c/sha256 tr-cv)))
+                                       (got-sfin-sl (secret-slot-from-bytes sfin-raw))
+                                       (eq-ok (secret-slot-ct-eq exp-sfin-sl got-sfin-sl))
+                                       (_wf1 (wipe-sl s-hs-sl)) (_wf2 (wipe-sl fk-s-sl))
+                                       (_wf3 (wipe-sl exp-sfin-sl)) (_wf4 (wipe-sl got-sfin-sl)))
+                                  eq-ok))))
+                       (cond
+                         ((or (not cv-ok) (not fin-ok)) (r/Err "ERR_PROTO"))
+                         ((or (not san-ok) (not pin-ok)) (r/Err "ERR_RIGHTS"))
+                         (t
+                          ;; Derive 1-RTT traffic secrets & HP keys directly SecretSlot -> SecretSlot!
+                          (let* ((hs-sec-sl (hsstate-hs-sec-sl hs))
+                                 (d-sl (secret-slot-hkdf-expand 1 hs-sec-sl
+                                         (hkdf-label-info 32 "derived" (c/sha256 "")) 32))
+                                 ;; Master secret = HKDF-Extract(derived, 0^32) = HMAC(derived, 0^32)
+                                 (master-sl (secret-slot-hmac-into 1 d-sl (zbytes 32)))
+                                 (th-sf (c/sha256 tr-sf))
+                                 (c-ap-sl (secret-slot-hkdf-expand 1 master-sl (hkdf-label-info 32 "c ap traffic" th-sf) 32))
+                                 (s-ap-sl (secret-slot-hkdf-expand 1 master-sl (hkdf-label-info 32 "s ap traffic" th-sf) 32))
+                                 (tx-hp-sl (secret-slot-hkdf-expand 1 c-ap-sl (hkdf-label-info 16 "quic hp" "") 16))
+                                 (rx-hp-sl (secret-slot-hkdf-expand 1 s-ap-sl (hkdf-label-info 16 "quic hp" "") 16))
+                                 (slot96 (pack-1rtt-96 c-ap-sl s-ap-sl tx-hp-sl rx-hp-sl))
+                                 ;; Unwrap AEAD-sealed client finished_key via wrap-sl to produce exact RFC 8446 §4.4.4 Client Finished
+                                 (fk-c (secret-slot-aead-open 2 (hsstate-wrap-sl hs) (zbytes 12) "qso-fkc"
+                                         (hsstate-wrapped-fkc hs)))
+                                 (cfin-vd (if (and (not (null fk-c)) (fx= (len fk-c) 32))
+                                            (c/hmac-sha256 fk-c th-sf) ""))
+                                 (_wm1 (wipe-sl d-sl)) (_wm2 (wipe-sl master-sl))
+                                 (_wm3 (wipe-sl c-ap-sl)) (_wm4 (wipe-sl s-ap-sl))
+                                 (_wm6 (wipe-sl tx-hp-sl)) (_wm7 (wipe-sl rx-hp-sl))
+                                 ;; Wipe init-sl, wrap-sl, and hs-sec-sl now; keep hs-sl ONLY as QHSF:<hs-sl> until qso-discard-hs-keys!
+                                 (_wi (wipe-sl (hsstate-init-sl hs)))
+                                 (_ww (wipe-sl (hsstate-wrap-sl hs)))
+                                 (_ws (wipe-sl (hsstate-hs-sec-sl hs)))
+                                 (hyb-bit (if (fx= (hsstate-stage hs) 2) 1 0)))
+                            (if (not (fx= (len cfin-vd) 32))
+                              (progn (wipe-sl (hsstate-hs-sl hs)) (wipe-sl slot96) (r/Err "ERR_STATE"))
+                              (let* ((cfin-msg (hs-wrap 20 cfin-vd))
+                                     (cr2 (make-qsoctx (qsoctx-session-id cr) (qsoctx-gen cr) (QSO-SUITE-GCM128)
+                                            (qsoctx-aead-limit cr) 0 0 0 0 nil nil slot96
+                                            (cat "QHSF:" (str (hsstate-hs-sl hs)))))
+                                     (facts (make-qsofacts 772 0 (if san-ok 1 0) (if pin-ok 1 0) hyb-bit alpn 0 1))
+                                     (step (make-qsotlsstep "" cfin-msg t t t alpn
+                                             tp-iscid tp-odcid (get-or tpm 16 "")
+                                             tp-md tp-sd-br tp-mb tp-mu rtok facts)))
+                                (r/Ok (cons cr2 step))))))))))))))))))
+
+  ;; Execute one pure TLS-over-QUIC 1.3 handshake step (Initial CH/SH with fragmented SH buffering, or
+  ;; Handshake EE+Cert+CV+Fin). Requires a 32-byte eph-seed32 during Stages 0 and 1.
+  (def qso-tls-step ((cr QsoCtx) (space i64) (in-crypto str) (pol QsoPolicy)
+                     (eph-seed32 str)) -> (r/Result (pair QsoCtx QsoTlsStep) str)
+    (let ((hs (decode-hs-state (qsoctx-hs-state cr))))
+      (cond
+        ((or (qsoctx-scrubbed cr) (null hs)) (r/Err "ERR_STATE"))
+        ;; Stage 0: emit ClientHello when called with INITIAL + empty in-crypto
+        ((and (fx= (hsstate-stage hs) 0) (fx= space (QSO-SPACE-INITIAL)) (fx= (len in-crypto) 0))
+         (if (not (fx= (len eph-seed32) 32))
+           (r/Err "ERR_ARG")
+           (match (build-quic-ch (qsopolicy-sni pol) (hsstate-client-scid hs) eph-seed32 (qsopolicy-kex-policy pol))
+             ((r/Err e) (r/Err e))
+             ((r/Ok ch)
+              (let* ((hs2 (make-hsstate 1 (hsstate-init-sl hs) 0 (hsstate-wrap-sl hs) 0
+                            (hsstate-client-scid hs) (hsstate-orig-dcid hs) ch "" ""))
+                     (cr2 (make-qsoctx (qsoctx-session-id cr) (qsoctx-gen cr) (qsoctx-suite-id cr)
+                            (qsoctx-aead-limit cr) 0 0 0 0 nil nil (hsstate-init-sl hs) (encode-hs-state hs2)))
+                     (st0 (make-qsotlsstep ch "" nil nil nil "" "" "" "" 0 0 0 0 "" (empty-facts))))
+                (r/Ok (cons cr2 st0)))))))
+        ;; Stage 1: buffer & consume ServerHello in INITIAL (supports fragmented X25519MLKEM768 ServerHello)
+        ((and (fx= (hsstate-stage hs) 1) (fx= space (QSO-SPACE-INITIAL)))
+         (let ((shbuf (cat (hsstate-hs-buf hs) in-crypto)))
+           (cond
+             ((not (fx= (len eph-seed32) 32)) (r/Err "ERR_ARG"))
+             ((fx> (len shbuf) (MAX-HS-BUF)) (r/Err "ERR_PROTO"))
+             ((fx< (len shbuf) 4)
+              (let* ((hs2 (make-hsstate 1 (hsstate-init-sl hs) 0 (hsstate-wrap-sl hs) 0
+                            (hsstate-client-scid hs) (hsstate-orig-dcid hs) (hsstate-transcript hs) shbuf ""))
+                     (cr2 (make-qsoctx (qsoctx-session-id cr) (qsoctx-gen cr) (qsoctx-suite-id cr)
+                            (qsoctx-aead-limit cr) 0 0 0 0 nil nil (hsstate-init-sl hs) (encode-hs-state hs2))))
+                (r/Ok (cons cr2 (make-qsotlsstep "" "" nil nil nil "" "" "" "" 0 0 0 0 "" (empty-facts))))))
+             (t
+              (let ((mt (byte shbuf 0)) (ml (rd24 shbuf 1)))
+                (cond
+                  ((or (not (fx= mt 2)) (fx> ml (MAX-HS-BUF))) (r/Err "ERR_PROTO"))
+                  ((fx< (len shbuf) (fx+ 4 ml))
+                   (let* ((hs2 (make-hsstate 1 (hsstate-init-sl hs) 0 (hsstate-wrap-sl hs) 0
+                                 (hsstate-client-scid hs) (hsstate-orig-dcid hs) (hsstate-transcript hs) shbuf ""))
+                          (cr2 (make-qsoctx (qsoctx-session-id cr) (qsoctx-gen cr) (qsoctx-suite-id cr)
+                                 (qsoctx-aead-limit cr) 0 0 0 0 nil nil (hsstate-init-sl hs) (encode-hs-state hs2))))
+                     (r/Ok (cons cr2 (make-qsotlsstep "" "" nil nil nil "" "" "" "" 0 0 0 0 "" (empty-facts))))))
+                  ((not (fx= (fx+ 4 ml) (len shbuf))) (r/Err "ERR_PROTO"))
+                  (t
+                   (let ((sh (parse-sh (sub shbuf 4 (len shbuf)))))
+                     (if (null sh)
+                       (r/Err "ERR_PROTO")
+                       (let* ((grp (car sh)) (peer-share (cdr sh))
+                              (is-hyb (fx= grp 4588))
+                              (pol-ok (cond ((fx= (qsopolicy-kex-policy pol) 1) is-hyb)
+                                            ((fx= (qsopolicy-kex-policy pol) 2) (fx= grp 29))
+                                            (t (or is-hyb (fx= grp 29)))))
+                              (ss (cond
+                                    ((not pol-ok) "")
+                                    ((and is-hyb (fx= (len peer-share) 1120))
+                                     (let ((ml-seed (tc/hkdf-expand-label-h 32 eph-seed32 "qso mlkem seed" "" 64))
+                                           (hxsk (tc/hkdf-expand-label-h 32 eph-seed32 "qso hyb x25519" "" 32)))
+                                       (match (kem/x25519-mlkem768-client-decaps ml-seed hxsk peer-share)
+                                         ((r/Ok s) s) ((r/Err _) ""))))
+                                    ((and (fx= grp 29) (fx= (len peer-share) 32))
+                                     (let ((xsk (tc/hkdf-expand-label-h 32 eph-seed32 "qso x25519" "" 32)))
+                                       (match (c/x25519 xsk peer-share) ((r/Ok s) s) ((r/Err _) ""))))
+                                    (t ""))))
+                         (if (fx= (len ss) 0)
+                           (r/Err "ERR_PROTO")
+                           (let* ((tr (cat (hsstate-transcript hs) shbuf))
+                                  (th (c/sha256 tr))
+                                  (early (c/hkdf-extract (zbytes 32) (zbytes 32)))
+                                  (d0 (tc/derive-secret-h 32 early "derived" ""))
+                                  (hs-sec-raw (c/hkdf-extract d0 ss))
+                                  (hs-sec-sl (secret-slot-from-bytes hs-sec-raw))
+                                  (c-hs-raw (tc/hkdf-expand-label-h 32 hs-sec-raw "c hs traffic" th 32))
+                                  (fk-c-raw (tc/hkdf-expand-label-h 32 c-hs-raw "finished" "" 32))
+                                  (wrapped-fkc (secret-slot-aead-seal 2 (hsstate-wrap-sl hs) (zbytes 12) "qso-fkc" fk-c-raw))
+                                  (c-hs-sl (secret-slot-hkdf-expand 1 hs-sec-sl (hkdf-label-info 32 "c hs traffic" th) 32))
+                                  (s-hs-sl (secret-slot-hkdf-expand 1 hs-sec-sl (hkdf-label-info 32 "s hs traffic" th) 32))
+                                  (hs-pair-sl (secret-slot-concat c-hs-sl s-hs-sl))
+                                  (_w1 (wipe-sl c-hs-sl)) (_w2 (wipe-sl s-hs-sl))
+                                  (hs2 (make-hsstate (if is-hyb 2 3) (hsstate-init-sl hs) hs-pair-sl (hsstate-wrap-sl hs) hs-sec-sl
+                                         (hsstate-client-scid hs) (hsstate-orig-dcid hs) tr "" wrapped-fkc))
+                                  (cr2 (make-qsoctx (qsoctx-session-id cr) (qsoctx-gen cr) (qsoctx-suite-id cr)
+                                         (qsoctx-aead-limit cr) 0 0 0 0 nil nil hs-pair-sl (encode-hs-state hs2)))
+                                  (st1 (make-qsotlsstep "" "" t nil nil "" "" "" "" 0 0 0 0 "" (empty-facts))))
+                             (r/Ok (cons cr2 st1))))))))))))))
+        ;; Stage 2 (hybrid) / 3 (x25519): buffer & process Handshake flight (EE + Cert + CV + Fin)
+        ((and (or (fx= (hsstate-stage hs) 2) (fx= (hsstate-stage hs) 3)) (fx= space (QSO-SPACE-HANDSHAKE)))
+         (let ((nbuf (cat (hsstate-hs-buf hs) in-crypto)))
+           (if (fx> (len nbuf) (MAX-HS-BUF))
+             (r/Err "ERR_PROTO")
+             (match (parse-hs-flight nbuf 0 (len nbuf) nil)
+               ((r/Err e) (r/Err e))
+               ((r/Ok pr)
+                (let ((msgs (car pr)) (rem (cdr pr)))
+                  (cond
+                    ((fx< (len msgs) 4)
+                     (let* ((hs2 (make-hsstate (hsstate-stage hs) (hsstate-init-sl hs) (hsstate-hs-sl hs)
+                                   (hsstate-wrap-sl hs) (hsstate-hs-sec-sl hs) (hsstate-client-scid hs)
+                                   (hsstate-orig-dcid hs) (hsstate-transcript hs) nbuf (hsstate-wrapped-fkc hs)))
+                            (cr2 (make-qsoctx (qsoctx-session-id cr) (qsoctx-gen cr) (qsoctx-suite-id cr)
+                                   (qsoctx-aead-limit cr) 0 0 0 0 nil nil (qsoctx-opaque-handle cr)
+                                   (encode-hs-state hs2))))
+                       (r/Ok (cons cr2 (make-qsotlsstep "" "" t nil nil "" "" "" "" 0 0 0 0 "" (empty-facts))))))
+                    ((fx> (len rem) 0) (r/Err "ERR_PROTO"))
+                    (t (finish-hs-flight cr hs msgs pol)))))))))
+        (t (r/Err "ERR_STATE")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Deterministic RFC 9001 Server Peer Fixture (for zero-I/O loopback tests)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract client key share (group . share-bytes) from a ClientHello built by build-quic-ch.
+  (def- find-ch-share ((s str) (p i64) (end i64)) -> (? (pair i64 str))
+    (if (fx> (fx+ p 4) end) nil
+      (let* ((et (rd16 s p)) (el (rd16 s (fx+ p 2))) (vp (fx+ p 4)) (nxt (fx+ vp el)))
+        (cond
+          ((fx> nxt end) nil)
+          ((and (fx= et 51) (fx>= el 6))
+           (let ((g (rd16 s (fx+ vp 2))) (kl (rd16 s (fx+ vp 4))))
+             (if (fx> (fx+ (fx+ vp 6) kl) nxt) nil
+               (cons g (sub s (fx+ vp 6) (fx+ (fx+ vp 6) kl))))))
+          (t (find-ch-share s nxt end))))))
+
+  ;; Build a complete RFC 9001 server handshake flight (SH + EE/Cert/CV/Fin) + server SecretSlots
+  ;; answering client-ch for sni, orig-dcid, srv-scid, retry-scid ("" if no Retry), and 16-byte reset-token.
+  (def qso-build-server-flight ((client-ch str) (sni str) (orig-dcid str) (srv-scid str)
+                                (retry-scid str) (reset-tok16 str) (srv-seed32 str)) -> (r/Result QsoSrvFlight str)
+    (if (or (fx< (len client-ch) 45) (not (fx= (len srv-seed32) 32)))
+      (r/Err "ERR_ARG")
+      (let* ((ch-b (sub client-ch 4 (len client-ch)))
+             (p1 (fx+ 35 (byte ch-b 34)))
+             (p2 (fx+ (fx+ p1 2) (rd16 ch-b p1)))
+             (p3 (fx+ (fx+ p2 1) (byte ch-b p2)))
+             (ex-end (fx+ (fx+ p3 2) (rd16 ch-b p3)))
+             (ks (if (fx<= ex-end (len ch-b)) (find-ch-share ch-b (fx+ p3 2) ex-end) nil)))
+        (if (null ks)
+          (r/Err "ERR_PROTO")
+          (let* ((grp (car ks)) (cli-pub (cdr ks))
+                 (kex-r (if (fx= grp 4588)
+                          (match (kem/x25519-mlkem768-server-encaps cli-pub
+                                   (tc/hkdf-expand-label-h 32 srv-seed32 "qso srv m" "" 32)
+                                   (tc/hkdf-expand-label-h 32 srv-seed32 "qso srv hyb x" "" 32))
+                            ((r/Ok e) (cons (kem/kemenc-ct e) (kem/kemenc-ss e)))
+                            ((r/Err _) (cons "" "")))
+                          (let ((xsk (tc/hkdf-expand-label-h 32 srv-seed32 "qso srv x" "" 32)))
+                            (match (c/x25519 xsk cli-pub)
+                              ((r/Ok ss) (match (c/x25519-base xsk)
+                                           ((r/Ok pk) (cons pk ss)) ((r/Err _) (cons "" ""))))
+                              ((r/Err _) (cons "" ""))))))
+                 (srv-share (car kex-r)) (ss (cdr kex-r)))
+            (if (fx= (len ss) 0)
+              (r/Err "ERR_PROTO")
+              (let* ((srnd (tc/hkdf-expand-label-h 32 srv-seed32 "qso sh rnd" "" 32))
+                     (sh-exts (cat (tls-ext 43 (u16be 772)) (tls-ext 51 (cat (u16be grp) (vec16 srv-share)))))
+                     (sh (hs-wrap 2 (cat (u16be 771) srnd (bytes-byte 0) (u16be 4865) (bytes-byte 0) (vec16 sh-exts))))
+                     (tr-sh (cat client-ch sh))
+                     (th-sh (c/sha256 tr-sh))
+                     (early (c/hkdf-extract (zbytes 32) (zbytes 32)))
+                     (d0 (tc/derive-secret-h 32 early "derived" ""))
+                     (hs-sec (c/hkdf-extract d0 ss))
+                     (c-hs (tc/hkdf-expand-label-h 32 hs-sec "c hs traffic" th-sh 32))
+                     (s-hs (tc/hkdf-expand-label-h 32 hs-sec "s hs traffic" th-sh 32))
+                     ;; Build self-signed Ed25519 leaf cert for sni
+                     (ed-seed (tc/hkdf-expand-label-h 32 srv-seed32 "qso leaf ed25519" "" 32))
+                     (ed-pub (match (c/ed25519-public-key ed-seed) ((r/Ok p) p) ((r/Err _) "")))
+                     (dn (list (cons "CN" sni)))
+                     (spec (x509/make-certbuildspec 1 dn dn 1700000000 1900000000 nil nil 0
+                             (xext/ku-digital-signature) (list (xext/oid-eku-server-auth))
+                             (list sni) nil nil nil nil nil nil nil))
+                     (leaf-der (match (x509/x509-build-cert spec (xext/PkEd25519 ed-pub) (x509/PrivEd25519 ed-seed ed-pub))
+                                 ((r/Ok d) d) ((r/Err _) "")))
+                     (leaf-cert (match (x509/x509-parse-der leaf-der) ((r/Ok ct) ct) ((r/Err e) (error e))))
+                     (leaf-pin (c/sha256 (xext/x509cert-spki-der leaf-cert)))
+                     ;; Build EE with ALPN "h3" + QUIC transport parameters
+                     (srv-tp (cat (tp-bytes 0 orig-dcid)
+                                  (if (fx= (len reset-tok16) 16) (tp-bytes 2 reset-tok16) "")
+                                  (tp-int 4 1048576) (tp-int 5 262144) (tp-int 6 262144) (tp-int 7 262144)
+                                  (tp-int 8 100) (tp-int 9 100) (tp-bytes 15 srv-scid)
+                                  (if (fx> (len retry-scid) 0) (tp-bytes 16 retry-scid) "")))
+                     (ee (hs-wrap 8 (vec16 (cat (tls-ext 16 (vec16 (cat (bytes-byte 2) "h3"))) (tls-ext 57 srv-tp)))))
+                     (cert-msg (hs-wrap 11 (cat (bytes-byte 0) (vec24 (cat (vec24 leaf-der) (u16be 0))))))
+                     (tr-ct (cat tr-sh ee cert-msg))
+                     (cv-msg-bytes (cat "                                                                "
+                                        "TLS 1.3, server CertificateVerify" (bytes-byte 0) (c/sha256 tr-ct)))
+                     (cv-sig (match (c/ed25519-sign ed-seed cv-msg-bytes) ((r/Ok sg) sg) ((r/Err _) "")))
+                     (cv (hs-wrap 15 (cat (u16be 2055) (vec16 cv-sig))))
+                     (tr-cv (cat tr-ct cv))
+                     (sfin (hs-wrap 20 (tc/tls13-finished-verify s-hs (c/sha256 tr-cv))))
+                     (tr-sf (cat tr-cv sfin))
+                     (th-sf (c/sha256 tr-sf))
+                     (d1 (tc/derive-secret-h 32 hs-sec "derived" ""))
+                     (master (c/hkdf-extract d1 (zbytes 32)))
+                     (c-ap (tc/hkdf-expand-label-h 32 master "c ap traffic" th-sf 32))
+                     (s-ap (tc/hkdf-expand-label-h 32 master "s ap traffic" th-sf 32))
+                     ;; Server 1-RTT 96 B slot: tx=s_ap, rx=c_ap, tx_hp, rx_hp
+                     (s-ap-sl (secret-slot-from-bytes s-ap))
+                     (c-ap-sl (secret-slot-from-bytes c-ap))
+                     (tx-hp (secret-slot-hkdf-expand 1 s-ap-sl (hkdf-label-info 16 "quic hp" "") 16))
+                     (rx-hp (secret-slot-hkdf-expand 1 c-ap-sl (hkdf-label-info 16 "quic hp" "") 16))
+                     (srv-app-sl (pack-1rtt-96 s-ap-sl c-ap-sl tx-hp rx-hp))
+                     (srv-init-sl (derive-initial-pair-slot orig-dcid))
+                     (c-hs-sl (secret-slot-from-bytes c-hs))
+                     (s-hs-sl (secret-slot-from-bytes s-hs))
+                     (srv-hs-sl (secret-slot-concat c-hs-sl s-hs-sl))
+                     (_w1 (wipe-sl s-ap-sl)) (_w2 (wipe-sl c-ap-sl))
+                     (_w4 (wipe-sl tx-hp)) (_w5 (wipe-sl rx-hp)) (_w6 (wipe-sl c-hs-sl)) (_w7 (wipe-sl s-hs-sl)))
+                (r/Ok (make-qsosrvflight sh (cat ee cert-msg cv sfin) srv-init-sl srv-hs-sl srv-app-sl
+                        leaf-pin ed-pub)))))))))
+
+  ;; Server-side 1-RTT seal using server 96 B SecretSlot ([0..32) = s_ap).
+  (def qso-srv-seal-1rtt ((srv-app-sl i64) (pn i64) (hdr str) (pt str)) -> (? str)
+    (seal-from-sec-slice srv-app-sl 0 pn hdr pt))
+
+  ;; Server-side 1-RTT open using server 96 B SecretSlot ([32..64) = c_ap).
+  (def qso-srv-open-1rtt ((srv-app-sl i64) (pn i64) (hdr str) (ct str)) -> (? str)
+    (open-from-sec-slice srv-app-sl 32 pn hdr ct))
+
+  ;; Advance server 96 B SecretSlot (tx and/or rx) by one RFC 9001 Key Update generation, wiping old slot.
+  (def qso-srv-ku-advance! ((srv-app-sl i64) (adv-tx bool) (adv-rx bool)) -> i64
+    (let* ((old-tx (secret-slot-slice srv-app-sl 0 32))
+           (old-rx (secret-slot-slice srv-app-sl 32 32))
+           (tx-hp (secret-slot-slice srv-app-sl 64 16))
+           (rx-hp (secret-slot-slice srv-app-sl 80 16))
+           (new-tx (if adv-tx (secret-slot-hkdf-expand 1 old-tx (hkdf-label-info 32 "quic ku" "") 32) old-tx))
+           (new-rx (if adv-rx (secret-slot-hkdf-expand 1 old-rx (hkdf-label-info 32 "quic ku" "") 32) old-rx))
+           (new-sl (pack-1rtt-96 new-tx new-rx tx-hp rx-hp))
+           (_w1 (if adv-tx (wipe-sl new-tx) nil)) (_w2 (if adv-rx (wipe-sl new-rx) nil))
+           (_w3 (wipe-sl old-tx)) (_w4 (wipe-sl old-rx))
+           (_w6 (wipe-sl tx-hp)) (_w7 (wipe-sl rx-hp)) (_w8 (wipe-sl srv-app-sl)))
+      new-sl)))

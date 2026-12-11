@@ -14,6 +14,12 @@
     KuOpenRes kuopenres-status kuopenres-pn kuopenres-payload kuopenres-b0 kuopenres-ku
     kuopenres-rx-key kuopenres-rx-iv kuopenres-rotate-tx
     ku-empty ku-init ku-can-initiate ku-derive-key-iv ku-rotate-tx ku-inc-tx-pkts ku-clear-prev ku-precompute-next-rx ku-unprotect-1rtt ku-unprotect-1rtt-cached
+    QSlotKu qslotku-tx-phase qslotku-rx-phase qslotku-updates qslotku-first-tx-pn qslotku-first-rx-pn
+    qslotku-tx-pkts qslotku-rx-fails qslotku-integ-limit qslotku-conf-limit
+    qslotku-with-tx-pkts qslotku-with-integ-limit qslotku-with-conf-limit
+    SkuOpenRes skuopenres-status skuopenres-pn skuopenres-payload skuopenres-b0 skuopenres-ku skuopenres-rotate-tx
+    sku-empty sku-init sku-live-p sku-can-initiate sku-clear-prev! sku-rotate-tx! sku-inc-tx-pkts
+    sku-unprotect-1rtt sku-commit-rx! sku-protect-1rtt sku-mig-finish-probe sku-wipe!
     HsStepRes hsstepres-err hsstepres-reason hsstepres-hs hsstepres-flow hsstepres-c0 hsstepres-c1
     hsstepres-hs-tx hsstepres-hs-rx hsstepres-ap-tx hsstepres-ap-rx hsstepres-est hsstepres-discard
     hs-step-msg
@@ -218,6 +224,199 @@
   (def ku-unprotect-1rtt ((ku QKeyUp) (cipher i64) (pkt str) (pnoff i64) (end i64)
                           (cur-key str) (cur-iv str) (hp str) (largest i64)) -> KuOpenRes
     (ku-unprotect-1rtt-cached ku cipher pkt pnoff end cur-key cur-iv hp largest "" "" ""))
+
+  ;; --------------------------------------------------------------------------
+  ;; 2b. Zero-GC-Residue SecretSlot 1-RTT Key Update & Packet Protection State
+  ;; --------------------------------------------------------------------------
+
+  ;; Live 1-RTT connection key state backed by non-moving wipeable SecretSlots (zero GC traffic secrets/keys).
+  (struct QSlotKu
+    (cipher i64) (tx-sec-sl i64) (rx-sec-sl i64)
+    (tx-phase i64) (rx-phase i64) (updates i64) (first-tx-pn i64) (first-rx-pn i64)
+    (tx-key-sl i64) (tx-iv str) (tx-hp-sl i64) (tx-hp str)
+    (rx-key-sl i64) (rx-iv str) (rx-hp-sl i64) (rx-hp str)
+    (prev-rx-key-sl i64) (prev-rx-iv str)
+    (next-rx-sec-sl i64) (next-rx-key-sl i64) (next-rx-iv str)
+    (tx-pkts i64) (rx-fails i64) (integ-limit i64) (conf-limit i64))
+
+  ;; Outcome of 1-RTT SecretSlot unprotect: status 0 auth fail, 1 cur/prev ok, 2 candidate KU authenticated.
+  (struct SkuOpenRes
+    (status i64) (pn i64) (payload str) (b0 i64) (ku QSlotKu) (rotate-tx bool))
+
+  ;; RFC 8446 / 9001 HkdfLabel wire encoding for secret-slot-hkdf-expand / -iv12.
+  (def- sku-hkdf-info ((out-len i64) (label str)) -> str
+    (let ((full (cat "tls13 " label)))
+      (cat (bytes-byte (fxand (fxshr out-len 8) 255)) (bytes-byte (fxand out-len 255))
+           (bytes-byte (len full)) full (bytes-byte 0))))
+
+  ;; Hash algorithm ID (1=SHA-256, 2=SHA-384) and secret length (32/48) for cipher.
+  (def- sku-halg ((cipher i64)) -> i64 (if (fx= cipher (qc/cipher-aes-256-gcm)) 2 1))
+  ;; Secret length in bytes (48 for AES-256-GCM-SHA384, 32 otherwise).
+  (def- sku-seclen ((cipher i64)) -> i64 (if (fx= cipher (qc/cipher-aes-256-gcm)) 48 32))
+
+  ;; Wipe a SecretSlot handle if positive and live.
+  (def- wipe-if ((h i64)) -> bool
+    (if (and (fx> h 0) (secret-slot-live-p h)) (secret-slot-wipe! h) nil))
+
+  ;; Empty SecretSlot 1-RTT key state prior to handshake completion.
+  (def sku-empty () -> QSlotKu
+    (make-qslotku 0 0 0 0 0 0 -1 0 0 "" 0 "" 0 "" 0 "" 0 "" 0 0 "" 0 0 4503599627370496 8388608))
+
+  ;; True iff live 1-RTT TX and RX AEAD SecretSlots are installed.
+  (def sku-live-p ((sk QSlotKu)) -> bool
+    (and (fx> (qslotku-tx-key-sl sk) 0) (secret-slot-live-p (qslotku-tx-key-sl sk))
+         (fx> (qslotku-rx-key-sl sk) 0) (secret-slot-live-p (qslotku-rx-key-sl sk))))
+
+  ;; Initialize QSlotKu from initial 1-RTT application traffic secrets, moving all keys/secrets into SecretSlots
+  ;; and precomputing the next RX key phase directly SecretSlot -> SecretSlot.
+  (def sku-init ((cipher i64) (tx-sec str) (rx-sec str)) -> QSlotKu
+    (let* ((halg (if (fx= (len rx-sec) 48) 2 1))
+           (hl (len rx-sec))
+           (kl (qc/quic-key-len cipher))
+           (t-ss (secret-slot-from-bytes tx-sec))
+           (r-ss (secret-slot-from-bytes rx-sec))
+           (t-ks (secret-slot-hkdf-expand halg t-ss (sku-hkdf-info kl "quic key") kl))
+           (t-iv (secret-slot-hkdf-iv12 halg t-ss (sku-hkdf-info 12 "quic iv")))
+           (r-ks (secret-slot-hkdf-expand halg r-ss (sku-hkdf-info kl "quic key") kl))
+           (r-iv (secret-slot-hkdf-iv12 halg r-ss (sku-hkdf-info 12 "quic iv")))
+           (aes128 (fx= cipher (qc/cipher-aes-128-gcm)))
+           (t-hps (if aes128 (secret-slot-hkdf-expand halg t-ss (sku-hkdf-info 16 "quic hp") 16) 0))
+           (t-hp (if aes128 "" (qc/quic-hkdf-label tx-sec "quic hp" kl)))
+           (r-hps (if aes128 (secret-slot-hkdf-expand halg r-ss (sku-hkdf-info 16 "quic hp") 16) 0))
+           (r-hp (if aes128 "" (qc/quic-hkdf-label rx-sec "quic hp" kl)))
+           (nr-ss (secret-slot-hkdf-expand halg r-ss (sku-hkdf-info hl "quic ku") hl))
+           (nr-ks (secret-slot-hkdf-expand halg nr-ss (sku-hkdf-info kl "quic key") kl))
+           (nr-iv (secret-slot-hkdf-iv12 halg nr-ss (sku-hkdf-info 12 "quic iv"))))
+      (make-qslotku cipher t-ss r-ss 0 0 0 0 0 t-ks t-iv t-hps t-hp r-ks r-iv r-hps r-hp
+        0 "" nr-ss nr-ks nr-iv 0 0 (qc/quic-aead-integ-limit cipher) (qc/quic-aead-conf-limit cipher))))
+
+  ;; True when local 1-RTT Key Update initiation is permitted per RFC 9001 Section 6.2.
+  (def sku-can-initiate ((sk QSlotKu) (largest-acked i64)) -> bool
+    (and (sku-live-p sk)
+         (fx> (qslotku-tx-sec-sl sk) 0) (secret-slot-live-p (qslotku-tx-sec-sl sk))
+         (fx= (qslotku-tx-phase sk) (qslotku-rx-phase sk))
+         (fx>= (qslotku-first-tx-pn sk) 0)
+         (fx>= largest-acked (qslotku-first-tx-pn sk))))
+
+  ;; Deterministically wipe and clear previous-phase 1-RTT RX SecretSlot once 3-PTO window expires.
+  (def sku-clear-prev! ((sk QSlotKu)) -> QSlotKu
+    (let ((psl (qslotku-prev-rx-key-sl sk)))
+      (if (fx<= psl 0) sk
+        (let ((_w (wipe-if psl)))
+          (qslotku-with-prev-rx-iv (qslotku-with-prev-rx-key-sl sk 0) "")))))
+
+  ;; Advance local 1-RTT TX SecretSlots to the next key phase directly SecretSlot -> SecretSlot, wiping old TX slots.
+  (def sku-rotate-tx! ((sk QSlotKu) (next-pn i64)) -> QSlotKu
+    (let* ((cipher (qslotku-cipher sk))
+           (old-ss (qslotku-tx-sec-sl sk))
+           (old-ks (qslotku-tx-key-sl sk))
+           (hl (sku-seclen cipher))
+           (halg (sku-halg cipher))
+           (kl (qc/quic-key-len cipher))
+           (nss (secret-slot-hkdf-expand halg old-ss (sku-hkdf-info hl "quic ku") hl))
+           (nks (secret-slot-hkdf-expand halg nss (sku-hkdf-info kl "quic key") kl))
+           (niv (secret-slot-hkdf-iv12 halg nss (sku-hkdf-info 12 "quic iv")))
+           (_w1 (wipe-if old-ks))
+           (_w2 (wipe-if old-ss)))
+      (make-qslotku cipher nss (qslotku-rx-sec-sl sk) (fxxor (qslotku-tx-phase sk) 1) (qslotku-rx-phase sk)
+        (qslotku-updates sk) next-pn (qslotku-first-rx-pn sk)
+        nks niv (qslotku-tx-hp-sl sk) (qslotku-tx-hp sk)
+        (qslotku-rx-key-sl sk) (qslotku-rx-iv sk) (qslotku-rx-hp-sl sk) (qslotku-rx-hp sk)
+        (qslotku-prev-rx-key-sl sk) (qslotku-prev-rx-iv sk)
+        (qslotku-next-rx-sec-sl sk) (qslotku-next-rx-key-sl sk) (qslotku-next-rx-iv sk)
+        0 (qslotku-rx-fails sk) (qslotku-integ-limit sk) (qslotku-conf-limit sk))))
+
+  ;; Increment the count of packets encrypted under the current 1-RTT TX SecretSlot.
+  (def sku-inc-tx-pkts ((sk QSlotKu)) -> QSlotKu
+    (qslotku-with-tx-pkts sk (fx+ (qslotku-tx-pkts sk) 1)))
+
+  ;; Record one 1-RTT AEAD authentication failure without mutating any SecretSlot.
+  (def- sku-fail ((sk QSlotKu)) -> SkuOpenRes
+    (make-skuopenres 0 -1 "" 0 (qslotku-with-rx-fails sk (fx+ (qslotku-rx-fails sk) 1)) nil))
+
+  ;; Unprotect a 1-RTT packet using SecretSlot current/prev/next keys WITHOUT committing a candidate Key Update
+  ;; until caller passes state/reserved-bit/dup-PN checks (zero SecretSlot mutation on rejected candidate).
+  (def sku-unprotect-1rtt ((sk QSlotKu) (pkt str) (pnoff i64) (end i64) (largest i64)) -> SkuOpenRes
+    (if (not (sku-live-p sk)) (sku-fail sk)
+      (let* ((cipher (qslotku-cipher sk))
+             (u (qc/unmask-short-slot-cipher cipher pkt pnoff end (qslotku-rx-hp-sl sk) (qslotku-rx-hp sk) largest)))
+        (if (null u) (sku-fail sk)
+          (let* ((pn (qc/unmaskedshort-pn u))
+                 (b0 (qc/unmaskedshort-b0 u))
+                 (kp (fxand (fxshr b0 2) 1))
+                 (rxp (qslotku-rx-phase sk)))
+            (cond
+              ((fx= kp rxp)
+               (let ((pt (qc/open-short-slot-unmasked cipher pkt u end (qslotku-rx-key-sl sk) (qslotku-rx-iv sk))))
+                 (if (null pt) (sku-fail sk)
+                   (let ((sk2 (if (fx< pn (qslotku-first-rx-pn sk)) (qslotku-with-first-rx-pn sk pn) sk)))
+                     (make-skuopenres 1 pn pt b0 sk2 nil)))))
+              ((fx< pn (qslotku-first-rx-pn sk))
+               (if (fx> (qslotku-prev-rx-key-sl sk) 0)
+                 (let ((pt (qc/open-short-slot-unmasked cipher pkt u end
+                             (qslotku-prev-rx-key-sl sk) (qslotku-prev-rx-iv sk))))
+                   (if (null pt) (sku-fail sk) (make-skuopenres 1 pn pt b0 sk nil)))
+                 (sku-fail sk)))
+              ((or (fx<= (qslotku-next-rx-key-sl sk) 0) (not (secret-slot-live-p (qslotku-next-rx-key-sl sk))))
+               (sku-fail sk))
+              (t
+               (let ((pt (qc/open-short-slot-unmasked cipher pkt u end
+                           (qslotku-next-rx-key-sl sk) (qslotku-next-rx-iv sk))))
+                 (if (null pt) (sku-fail sk)
+                   (make-skuopenres 2 pn pt b0 sk (not (fx= (qslotku-tx-phase sk) kp))))))))))))
+
+  ;; Commit an authenticated candidate 1-RTT Key Update: wipes old rx-sec & old prev-rx-key SecretSlots,
+  ;; moves current rx-key into prev-rx-key, promotes next-rx -> current, precomputes fresh next-rx directly
+  ;; SecretSlot -> SecretSlot, and rotates TX if rotate-tx is true.
+  (def sku-commit-rx! ((sk QSlotKu) (pn i64) (rot-tx bool) (next-tx-pn i64)) -> QSlotKu
+    (let* ((cipher (qslotku-cipher sk))
+           (hl (sku-seclen cipher))
+           (halg (sku-halg cipher))
+           (kl (qc/quic-key-len cipher))
+           (new-rx-ss (qslotku-next-rx-sec-sl sk))
+           (new-rx-ks (qslotku-next-rx-key-sl sk))
+           (new-rx-iv (qslotku-next-rx-iv sk))
+           (_w1 (wipe-if (qslotku-rx-sec-sl sk)))
+           (_w2 (wipe-if (qslotku-prev-rx-key-sl sk)))
+           (nn-ss (secret-slot-hkdf-expand halg new-rx-ss (sku-hkdf-info hl "quic ku") hl))
+           (nn-ks (secret-slot-hkdf-expand halg nn-ss (sku-hkdf-info kl "quic key") kl))
+           (nn-iv (secret-slot-hkdf-iv12 halg nn-ss (sku-hkdf-info 12 "quic iv")))
+           (sk1 (make-qslotku cipher (qslotku-tx-sec-sl sk) new-rx-ss
+                  (qslotku-tx-phase sk) (fxxor (qslotku-rx-phase sk) 1)
+                  (fx+ (qslotku-updates sk) 1) (qslotku-first-tx-pn sk) pn
+                  (qslotku-tx-key-sl sk) (qslotku-tx-iv sk) (qslotku-tx-hp-sl sk) (qslotku-tx-hp sk)
+                  new-rx-ks new-rx-iv (qslotku-rx-hp-sl sk) (qslotku-rx-hp sk)
+                  (qslotku-rx-key-sl sk) (qslotku-rx-iv sk)
+                  nn-ss nn-ks nn-iv
+                  (qslotku-tx-pkts sk) (qslotku-rx-fails sk) (qslotku-integ-limit sk) (qslotku-conf-limit sk))))
+      (if rot-tx (sku-rotate-tx! sk1 next-tx-pn) sk1)))
+
+  ;; Protect a 1-RTT short header packet directly from QSlotKu TX SecretSlots (optional 1200 B path padding).
+  (def sku-protect-1rtt ((sk QSlotKu) (dcid str) (pn i64) (la i64) (raw str) (pad-path bool)) -> str
+    (if (not (sku-live-p sk)) ""
+      (let ((payload (if pad-path (w/pad-short-1200 raw (len dcid) pn la) raw)))
+        (qc/protect-short-slot-cipher (qslotku-cipher sk) (qslotku-tx-phase sk) dcid pn la payload
+          (qslotku-tx-key-sl sk) (qslotku-tx-iv sk) (qslotku-tx-hp-sl sk) (qslotku-tx-hp sk)))))
+
+  ;; Build a padded migration probe packet directly from QSlotKu TX SecretSlots if anti-amplification permits.
+  (def sku-mig-finish-probe ((p1 qcc/QPath) (sk QSlotKu) (dcid str) (pn i64) (la i64)
+                             (raw str)) -> (pair qcc/QPath bool)
+    (let* ((ppkt (sku-protect-1rtt sk dcid pn la raw (qcc/path-amp-ok p1 1200)))
+           (ok (and (fx> (len ppkt) 0) (qcc/path-amp-ok p1 (len ppkt)))))
+      (cons (if ok (qcc/qpath-with-probe (qcc/path-add-tx p1 (len ppkt)) ppkt) p1) ok)))
+
+  ;; Deterministically wipe (store-rel + fence) every live SecretSlot owned by QSlotKu.
+  (def sku-wipe! ((sk QSlotKu)) -> QSlotKu
+    (let ((_1 (wipe-if (qslotku-tx-sec-sl sk)))
+          (_2 (wipe-if (qslotku-rx-sec-sl sk)))
+          (_3 (wipe-if (qslotku-tx-key-sl sk)))
+          (_4 (wipe-if (qslotku-rx-key-sl sk)))
+          (_5 (wipe-if (qslotku-prev-rx-key-sl sk)))
+          (_6 (wipe-if (qslotku-next-rx-sec-sl sk)))
+          (_7 (wipe-if (qslotku-next-rx-key-sl sk)))
+          (_8 (wipe-if (qslotku-tx-hp-sl sk)))
+          (_9 (wipe-if (qslotku-rx-hp-sl sk))))
+      (sku-empty)))
 
   ;; ==========================================================================
   ;; 3. Pure RFC 8446 TLS 1.3 / RFC 9001 Handshake Step Transitions

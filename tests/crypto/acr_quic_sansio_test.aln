@@ -1,0 +1,223 @@
+;;; tests/crypto/acr_quic_sansio_test.aln -- End-to-end pure sans-I/O RFC 9001 QUIC crypto + TLS 1.3 + SecretSlot suite
+;;;
+;;; Compiles and runs pure (`--caps none --strict-types`):
+;;; - Full RFC 9001 TLS-over-QUIC 1.3 handshakes (X25519MLKEM768 hybrid & X25519 classic)
+;;; - Multi-chunk fragmented Handshake CRYPTO reassembly (128 B slices)
+;;; - RFC 9001 Section 5.8 Retry Integrity Tag verification (valid + tampered) & Initial re-keying
+;;; - Exact RFC 8446 Section 4.4.4 Client Finished verification + post-FIN Handshake SecretSlot wipe (hs-state == "")
+;;; - Bidirectional 1-RTT AES-128-GCM seal/open + AES-128-ECB header protection mask (tx & rx)
+;;; - RFC 9001 Section 6 reordering-safe Key Update: open-1rtt-cand -> QsoCandToken -> ku-commit-rx-and-respond-tx!,
+;;;   reordered previous-epoch open-1rtt-prev, forged token/wrong-epoch rejection, local ku-advance-tx!
+;;; - Wrong PIN / wrong SAN / tampered tag / post-scrub fail-closed checks
+
+(import result :as r)
+(import crypto :as c)
+(import acr_tls_crypto :as tc)
+(import acr_quic_sansio_core :as qso)
+
+;; Unwrap Ok or abort with error.
+(def- (must a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; Assert condition ok and increment check counter.
+(def- ck ((ok bool) (msg str) (n i64)) -> i64
+  (if ok (fx+ n 1) (error (cat "acr_quic_sansio_test FAIL: " msg))))
+
+;; Flip byte at idx in s.
+(def- flip-byte ((s str) (idx i64)) -> str
+  (cat (sub s 0 idx) (bytes-byte (fxxor (byte s idx) 255)) (sub s (fx+ idx 1) (len s))))
+
+;; Feed a Handshake CRYPTO flight in chunks of size step until verified-id-fin == t.
+(def- feed-hs-chunks ((cr qso/QsoCtx) (flight str) (pos i64) (step i64) (pol qso/QsoPolicy)
+                      (seed str)) -> (pair qso/QsoCtx qso/QsoTlsStep)
+  (let* ((end (let ((e (fx+ pos step))) (if (fx> e (len flight)) (len flight) e)))
+         (chunk (sub flight pos end))
+         (pr (must (qso/qso-tls-step cr (qso/QSO-SPACE-HANDSHAKE) chunk pol seed))))
+    (if (fx>= end (len flight))
+      pr
+      (feed-hs-chunks (car pr) flight end step pol seed))))
+
+;; Exercise full handshake, 1-RTT, KeyUpdate, prev-key reordering, and scrub for one KEX policy (0=hybrid, 2=x25519).
+(def- test-handshake-and-ku ((kex-pol i64) (want-hyb i64) (n0 i64)) -> i64
+  (let* ((odcid "ODCID123") (cscid "CSCID456") (sscid "SSCID789")
+         (rtok "0123456789abcdef")
+         (cseed (c/sha256 (cat "cli-seed-" (str kex-pol))))
+         (sseed (c/sha256 (cat "srv-seed-" (str kex-pol))))
+         (cr0 (must (qso/qso-init-ctx 7 1 odcid cscid cseed)))
+         ;; Step 0: ClientHello
+         (pol0 (qso/make-qsopolicy "quic.example" nil kex-pol))
+         (st0-pr (must (qso/qso-tls-step cr0 (qso/QSO-SPACE-INITIAL) "" pol0 cseed)))
+         (cr1 (car st0-pr)) (st0 (cdr st0-pr))
+         (ch (qso/qsotlsstep-tx-crypto-init st0))
+         (n (ck (fx> (len ch) 100) "ClientHello emitted" n0))
+         ;; Build deterministic RFC 9001 server flight
+         (srv (must (qso/qso-build-server-flight ch "quic.example" odcid sscid "" rtok sseed)))
+         ;; Step 1: ServerHello split across 2 Initial fragments (Neon MED-1 hybrid SH fragmentation test!)
+         (pol-ok (qso/make-qsopolicy "quic.example" (list (qso/qsosrvflight-leaf-pin srv)) kex-pol))
+         (sh-all (qso/qsosrvflight-sh srv))
+         (sh-mid (fx/ (len sh-all) 2))
+         (st1a-pr (must (qso/qso-tls-step cr1 (qso/QSO-SPACE-INITIAL) (sub sh-all 0 sh-mid) pol-ok cseed)))
+         (st1-pr (must (qso/qso-tls-step (car st1a-pr) (qso/QSO-SPACE-INITIAL) (sub sh-all sh-mid (len sh-all)) pol-ok cseed)))
+         (cr2 (car st1-pr)) (st1 (cdr st1-pr))
+         (n (ck (and (not (qso/qsotlsstep-hs-keys-ready (cdr st1a-pr)))
+                     (qso/qsotlsstep-hs-keys-ready st1) (not (qso/qsotlsstep-verified-id-fin st1)))
+                "Fragmented SH installs Handshake keys" n))
+         ;; Neon MED-1: qso-rekey-initial! rejected after Stage 1 (post-ServerHello)
+         (n (ck (r/err-p (qso/qso-rekey-initial! cr2 "RETRYBAD"))
+                "rekey-initial rejected post-ServerHello" n))
+         ;; Test Initial seal/open & HP mask during handshake
+         (init-ct (cdr (must (qso/qso-seal-initial cr2 0 "IHDR" "hello-init"))))
+         (n (ck (fx= (len init-ct) (fx+ 10 16)) "Initial seal produces 16B tag" n))
+         (hp0 (must (qso/qso-hp-mask cr2 0 "0123456789abcdef")))
+         (n (ck (fx= (len hp0) 5) "Initial HP mask is 5 bytes" n))
+         ;; Step 2: Feed Handshake flight fragmented into 128-byte chunks!
+         (st2-pr (feed-hs-chunks cr2 (qso/qsosrvflight-hs-flight srv) 0 128 pol-ok cseed))
+         (cr3 (car st2-pr)) (st2 (cdr st2-pr))
+         (facts (qso/qsotlsstep-facts st2))
+         (n (ck (and (qso/qsotlsstep-verified-id-fin st2) (qso/qsotlsstep-app-keys-ready st2)
+                     (equal (qso/qsotlsstep-alpn st2) "h3")
+                     (equal (qso/qsotlsstep-tp-orig-dcid st2) odcid)
+                     (equal (qso/qsotlsstep-tp-init-scid st2) sscid)
+                     (equal (qso/qsotlsstep-tp-reset-token st2) rtok)
+                     (fx= (qso/qsofacts-tls-ver facts) 772)
+                     (fx= (qso/qsofacts-pin-ok facts) 1)
+                     (fx= (qso/qsofacts-san-ok facts) 1)
+                     (fx= (qso/qsofacts-kex-hybrid facts) want-hyb)
+                     (fx= (len (qso/qsotlsstep-tx-crypto-hs st2)) 36))
+                "Fragmented HS flight verified & Client Finished built" n))
+         ;; Neon CRIT-1: Sealing Client Finished keeps QHSF:<hs-sl> alive for HP masking (space 11) and retransmit,
+         ;; and pre-confirmation KU is rejected until explicit qso-discard-hs-keys! on HANDSHAKE_DONE!
+         (fin-pr (must (qso/qso-seal-hs cr3 0 "HSHDR" (qso/qsotlsstep-tx-crypto-hs st2))))
+         (cr3b (car fin-pr))
+         (hp-hs-tx (must (qso/qso-hp-mask cr3b 11 (sub (cdr fin-pr) 0 16))))
+         (hp-hs-rx (must (qso/qso-hp-mask cr3b 1 (sub (cdr fin-pr) 0 16))))
+         (n (ck (and (fx= (len hp-hs-tx) 5) (fx= (len hp-hs-rx) 5)
+                     (r/ok-p (qso/qso-seal-hs cr3b 1 "HSHDR" (qso/qsotlsstep-tx-crypto-hs st2)))
+                     (r/err-p (qso/qso-ku-advance-tx! cr3b)))
+                "Neon CRIT-1 & HIGH-2: post-FIN HS HP mask & retransmit work; pre-confirm KU blocked" n))
+         (cr4 (qso/qso-discard-hs-keys! cr3b))
+         (n (ck (and (fx= (len (qso/qsoctx-hs-state cr4)) 0)
+                     (qso/qso-slots-live-p cr4)
+                     (r/err-p (qso/qso-seal-hs cr4 2 "HSHDR" "x"))
+                     (r/err-p (qso/qso-hp-mask cr4 11 (sub (cdr fin-pr) 0 16))))
+                "qso-discard-hs-keys! wipes HS slot & clears hs-state == \"\"" n))
+         ;; Bidirectional 1-RTT AES-128-GCM + HP mask parity with server
+         (srv-app0 (qso/qsosrvflight-app-slot srv))
+         (c2s-ct (cdr (must (qso/qso-seal-1rtt cr4 10 "1HDR" "client-app-payload"))))
+         (c2s-pt (qso/qso-srv-open-1rtt srv-app0 10 "1HDR" c2s-ct))
+         (n (ck (and (not (null c2s-pt)) (equal c2s-pt "client-app-payload"))
+                "Client->Server 1-RTT round-trip" n))
+         (s2c-ct0 (let ((x (qso/qso-srv-seal-1rtt srv-app0 20 "SHDR" "server-epoch0"))) (if (null x) "" x)))
+         (s2c-pt0 (cdr (must (qso/qso-open-1rtt-cur cr4 20 "SHDR" s2c-ct0))))
+         (n (ck (equal s2c-pt0 "server-epoch0") "Server->Client 1-RTT epoch 0 round-trip" n))
+         ;; Delayed epoch-0 packet sealed before server rotates TX
+         (s2c-delayed (let ((x (qso/qso-srv-seal-1rtt srv-app0 19 "SHDR" "delayed-epoch0"))) (if (null x) "" x)))
+         ;; Tampered 1-RTT ciphertext rejected
+         (n (ck (r/err-p (qso/qso-open-1rtt-cur cr4 20 "SHDR" (flip-byte s2c-ct0 0)))
+                "Tampered 1-RTT ciphertext rejected" n))
+         ;; HP mask on 1-RTT (RX=2, TX=12)
+         (hp-rx (must (qso/qso-hp-mask cr4 2 "fedcba9876543210")))
+         (hp-tx (must (qso/qso-hp-mask cr4 12 "fedcba9876543210")))
+         (n (ck (and (fx= (len hp-rx) 5) (fx= (len hp-tx) 5)) "1-RTT HP masks are 5 bytes" n))
+         ;; RFC 9001 Section 6: Server initiates Key Update (advances server TX)
+         (srv-app1 (qso/qso-srv-ku-advance! srv-app0 t nil))
+         (s2c-ct1 (let ((x (qso/qso-srv-seal-1rtt srv-app1 25 "SHDR1" "server-epoch1"))) (if (null x) "" x)))
+         ;; Candidate open authenticates without mutating cr4; forged packet fails cand open
+         (n (ck (r/err-p (qso/qso-open-1rtt-cand cr4 25 "SHDR1" (flip-byte s2c-ct1 0)))
+                "Forged candidate KU packet rejected" n))
+         (cand-pr (must (qso/qso-open-1rtt-cand cr4 25 "SHDR1" s2c-ct1)))
+         (tok (cdr cand-pr))
+         (n (ck (and (equal (car cand-pr) "server-epoch1") (qso/qsocandtoken-valid tok)
+                     (fx= (qso/qsocandtoken-next-rx-epoch tok) 1) (fx= (qso/qsocandtoken-next-phase tok) 1))
+                "Candidate KU authenticated & minted valid QsoCandToken" n))
+         ;; Commit peer KU -> advances RX epoch 0->1 AND responds by advancing TX epoch 0->1!
+         (cr5 (must (qso/qso-ku-commit-rx-and-respond-tx! cr4 tok)))
+         ;; Replaying the same epoch-0->1 token against epoch-1 cr5 fails closed!
+         (n (ck (r/err-p (qso/qso-ku-commit-rx-and-respond-tx! cr5 tok))
+                "Replayed QsoCandToken rejected at epoch 1" n))
+         (n (ck (and (fx= (qso/qsoctx-rx-ku-epoch cr5) 1) (fx= (qso/qsoctx-tx-ku-epoch cr5) 1)
+                     (fx= (qso/qsoctx-cur-rx-phase cr5) 1) (fx= (qso/qsoctx-cur-tx-phase cr5) 1)
+                     (qso/qsoctx-prev-key-live cr5))
+                "Atomic ku-commit-rx-and-respond-tx advances both RX & TX epochs" n))
+         ;; Delayed epoch-0 packet still opens via open-1rtt-prev!
+         (prev-pt (cdr (must (qso/qso-open-1rtt-prev cr5 19 "SHDR" s2c-delayed))))
+         (n (ck (equal prev-pt "delayed-epoch0") "Reordered epoch-0 packet opens under open-1rtt-prev" n))
+         ;; Neon MED-3: qso-ku-retire-prev! wipes prev_rx_sec and restores hs-state == ""!
+         (cr5r (qso/qso-ku-retire-prev! cr5))
+         (n (ck (and (not (qso/qsoctx-prev-key-live cr5r)) (fx= (len (qso/qsoctx-hs-state cr5r)) 0)
+                     (r/err-p (qso/qso-open-1rtt-prev cr5r 19 "SHDR" s2c-delayed)))
+                "Neon MED-3: qso-ku-retire-prev! wipes prev key & restores hs-state == \"\"" n))
+         ;; Server advances RX to match client's peer-triggered TX KU, verifies client epoch-1 packet!
+         (srv-app2 (qso/qso-srv-ku-advance! srv-app1 nil t))
+         (c2s-ct1 (cdr (must (qso/qso-seal-1rtt cr5r 11 "1HDR1" "client-epoch1"))))
+         (c2s-pt1 (qso/qso-srv-open-1rtt srv-app2 11 "1HDR1" c2s-ct1))
+         (n (ck (and (not (null c2s-pt1)) (equal c2s-pt1 "client-epoch1"))
+                "Client peer-triggered TX KU decrypts on server epoch 1" n))
+         ;; Local TX Key Update (epoch 1 -> 2), and second unconfirmed local TX KU rejected per RFC 9001 §6.2!
+         (cr6 (must (qso/qso-ku-advance-tx! cr5r)))
+         (n (ck (r/err-p (qso/qso-ku-advance-tx! cr6))
+                "Neon HIGH-2: second unconfirmed local ku-advance-tx! rejected" n))
+         (srv-app3 (qso/qso-srv-ku-advance! srv-app2 nil t))
+         (c2s-ct2 (cdr (must (qso/qso-seal-1rtt cr6 12 "1HDR2" "client-epoch2"))))
+         (c2s-pt2 (qso/qso-srv-open-1rtt srv-app3 12 "1HDR2" c2s-ct2))
+         (n (ck (and (fx= (qso/qsoctx-tx-ku-epoch cr6) 2) (fx= (qso/qsoctx-cur-tx-phase cr6) 0)
+                     (not (null c2s-pt2)) (equal c2s-pt2 "client-epoch2"))
+                "Local ku-advance-tx! epoch 2 decrypts on server" n))
+         ;; Scrub wipes every SecretSlot & blocks further seal/open
+         (cr-sc (qso/qso-scrub-keys! cr6))
+         (_ws1 (secret-slot-wipe! (qso/qsosrvflight-init-slot srv)))
+         (_ws2 (secret-slot-wipe! (qso/qsosrvflight-hs-slot srv)))
+         (_ws3 (secret-slot-wipe! srv-app3)))
+    (ck (and (qso/qsoctx-scrubbed cr-sc) (not (qso/qso-slots-live-p cr-sc))
+             (fx= (qso/qsoctx-opaque-handle cr-sc) 0) (fx= (len (qso/qsoctx-hs-state cr-sc)) 0)
+             (r/err-p (qso/qso-seal-1rtt cr-sc 13 "H" "x"))
+             (r/err-p (qso/qso-open-1rtt-cur cr-sc 26 "H" s2c-ct1)))
+        "Scrub wipes SecretSlot and fails closed on subsequent ops" n)))
+
+;; Test RFC 9001 §5.8 Retry Integrity Tag, Initial rekey, raw Ed25519 pin match, wrong PIN, and wrong SAN rejection.
+(def- test-retry-and-policy ((n0 i64)) -> i64
+  (let* ((odcid "ORIG1234") (cscid "CSCID000") (rscid "RETRY999")
+         (retry-body "retry-header-and-token-bytes")
+         (tag (qso/qso-compute-retry-tag odcid retry-body))
+         (raw-retry (cat retry-body tag))
+         (n (ck (and (fx= (len tag) 16)
+                     (qso/qso-verify-retry-tag odcid raw-retry)
+                     (not (qso/qso-verify-retry-tag odcid (flip-byte raw-retry (fx- (len raw-retry) 1))))
+                     (not (qso/qso-verify-retry-tag "WRONGDCID" raw-retry)))
+                "RFC 9001 Section 5.8 Retry Integrity Tag valid + tampered checks" n0))
+         ;; Rekey Initial wipes old Initial slot & produces distinct ciphertext
+         (seed (c/sha256 "rekey-seed"))
+         (cr0 (must (qso/qso-init-ctx 1 1 odcid cscid seed)))
+         (ct0 (cdr (must (qso/qso-seal-initial cr0 0 "H" "init-msg"))))
+         (cr1 (must (qso/qso-rekey-initial! cr0 rscid)))
+         (ct1 (cdr (must (qso/qso-seal-initial cr1 0 "H" "init-msg"))))
+         (n (ck (not (equal ct0 ct1)) "rekey-initial changes Initial ciphertext" n))
+         (_sc1 (qso/qso-scrub-keys! cr1))
+         ;; Wrong PIN and wrong SAN must fail closed with ERR_RIGHTS
+         (cr-a (must (qso/qso-init-ctx 2 1 odcid cscid seed)))
+         (pol-init (qso/make-qsopolicy "good.example" nil 2))
+         (s0 (must (qso/qso-tls-step cr-a (qso/QSO-SPACE-INITIAL) "" pol-init seed)))
+         (srv (must (qso/qso-build-server-flight (qso/qsotlsstep-tx-crypto-init (cdr s0))
+                      "good.example" odcid "SRV12345" "" "" (c/sha256 "srv-pol"))))
+         (s1 (must (qso/qso-tls-step (car s0) (qso/QSO-SPACE-INITIAL) (qso/qsosrvflight-sh srv) pol-init seed)))
+         (bad-pin (qso/make-qsopolicy "good.example" (list (c/sha256 "wrong-pin")) 2))
+         (bad-san (qso/make-qsopolicy "evil.example" (list (qso/qsosrvflight-leaf-pin srv)) 2))
+         (ed-pin (qso/make-qsopolicy "good.example" (list (qso/qsosrvflight-leaf-ed-pub srv)) 2))
+         (r-bp (qso/qso-tls-step (car s1) (qso/QSO-SPACE-HANDSHAKE) (qso/qsosrvflight-hs-flight srv) bad-pin seed))
+         (r-bs (qso/qso-tls-step (car s1) (qso/QSO-SPACE-HANDSHAKE) (qso/qsosrvflight-hs-flight srv) bad-san seed))
+         (r-ed (qso/qso-tls-step (car s1) (qso/QSO-SPACE-HANDSHAKE) (qso/qsosrvflight-hs-flight srv) ed-pin seed))
+         (_sc2 (match r-ed ((r/Ok pr) (qso/qso-scrub-keys! (car pr))) ((r/Err _) (qso/qso-scrub-keys! (car s1)))))
+         (_ws1 (secret-slot-wipe! (qso/qsosrvflight-init-slot srv)))
+         (_ws2 (secret-slot-wipe! (qso/qsosrvflight-hs-slot srv)))
+         (_ws3 (secret-slot-wipe! (qso/qsosrvflight-app-slot srv))))
+    (ck (and (r/err-p r-bp) (equal (r/err-err r-bp) "ERR_RIGHTS")
+             (r/err-p r-bs) (equal (r/err-err r-bs) "ERR_RIGHTS")
+             (r/ok-p r-ed))
+        "Wrong PIN & wrong SAN fail ERR_RIGHTS; raw 32B Ed25519 pin accepted" n)))
+
+;; Entrypoint returning ACR_QUIC_SANSIO_TESTS_PASSED on full pass.
+(def main () -> str
+  (let* ((n1 (test-handshake-and-ku 0 1 0))
+         (n2 (test-handshake-and-ku 2 0 n1))
+         (n3 (test-retry-and-policy n2)))
+    (cat "ACR_QUIC_SANSIO_TESTS_PASSED " (str n3) " checks")))

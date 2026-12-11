@@ -29,7 +29,7 @@
   (import crypto_hpke :as hp)
   (import crypto_mldsa :as dsa)
   (import crypto_mlkem :as kem)
-  (export Aead256Key GcmSiv256Key Aead256SlotKey GcmSiv256SlotKey
+  (export Aead256Key GcmSiv256Key Aead256SlotKey GcmSiv256SlotKey Hmac256SlotKey RootSecretSlot
           Ed25519SignKey Ed25519VerifyKey MlDsa65SignKey MlDsa65VerifyKey
           HybridKemSecretKey HybridKemPublicKey AeadTx AeadRx AeadStream AeadOpenStream
           SafeKey key-ct-eq Subkey derive-subkey
@@ -37,6 +37,9 @@
           aead256-slot-key aead256-slot-key-derive aead256-slot-key-wipe!
           aead256-slot-stream-new aead256-slot-open-stream-new
           gcm-siv256-slot-key gcm-siv256-slot-key-derive gcm-siv256-slot-seal gcm-siv256-slot-open gcm-siv256-slot-key-wipe!
+          hmac256-slot-key hmac256-slot-key-derive hmac256-slot-tag-slot hmac256-slot-verify hmac256-slot-key-wipe!
+          root-secret-slot root-secret-slot-from-kem root-secret-derive-aead256
+          root-secret-derive-gcm-siv256 root-secret-derive-hmac256 root-secret-slot-wipe!
           ed25519-sign-key ed25519-verify-key ed25519-verify-key-of ed25519-verify-key-bytes sign-ed25519 verify-ed25519
           mldsa65-sign-key mldsa65-verify-key mldsa65-verify-key-of mldsa65-verify-key-bytes sign-mldsa65 verify-mldsa65
           hybrid-kem-secret-key hybrid-kem-public-key hybrid-kem-public-key-of hybrid-kem-public-key-bytes
@@ -111,6 +114,10 @@
   (struct Aead256SlotKey (slot i64))
   ;; A non-moving wipeable SecretSlot-backed 256-bit RFC 8452 AES-256-GCM-SIV key (zero GC-heap secret copies).
   (struct GcmSiv256SlotKey (slot i64))
+  ;; A non-moving wipeable SecretSlot-backed 256-bit HMAC-SHA256 authentication key (zero GC-heap secret copies).
+  (struct Hmac256SlotKey (slot i64))
+  ;; A non-moving wipeable SecretSlot-backed high-entropy root secret for domain-separated slot subkey derivation.
+  (struct RootSecretSlot (slot i64))
   ;; An RFC 8032 Ed25519 signing key: its 32-byte seed and the expanded key from crypto.
   (struct Ed25519SignKey (seed (fn () str)) (x (fn () c/Ed25519Key)))
   ;; A strictly decoded, non-torsion Ed25519 public key.
@@ -151,6 +158,26 @@
   (impl (SafeKey HybridKemPublicKey)
     (def key-ct-eq ((x HybridKemPublicKey) (y HybridKemPublicKey)) -> bool
       (c/ct-eq (hybridkempublickey-share x) (hybridkempublickey-share y))))
+  (impl (SafeKey Aead256SlotKey)
+    (def key-ct-eq ((x Aead256SlotKey) (y Aead256SlotKey)) -> bool
+      (and (fx> (aead256slotkey-slot x) 0) (fx> (aead256slotkey-slot y) 0)
+           (secret-slot-live-p (aead256slotkey-slot x)) (secret-slot-live-p (aead256slotkey-slot y))
+           (secret-slot-ct-eq (aead256slotkey-slot x) (aead256slotkey-slot y)))))
+  (impl (SafeKey GcmSiv256SlotKey)
+    (def key-ct-eq ((x GcmSiv256SlotKey) (y GcmSiv256SlotKey)) -> bool
+      (and (fx> (gcmsiv256slotkey-slot x) 0) (fx> (gcmsiv256slotkey-slot y) 0)
+           (secret-slot-live-p (gcmsiv256slotkey-slot x)) (secret-slot-live-p (gcmsiv256slotkey-slot y))
+           (secret-slot-ct-eq (gcmsiv256slotkey-slot x) (gcmsiv256slotkey-slot y)))))
+  (impl (SafeKey Hmac256SlotKey)
+    (def key-ct-eq ((x Hmac256SlotKey) (y Hmac256SlotKey)) -> bool
+      (and (fx> (hmac256slotkey-slot x) 0) (fx> (hmac256slotkey-slot y) 0)
+           (secret-slot-live-p (hmac256slotkey-slot x)) (secret-slot-live-p (hmac256slotkey-slot y))
+           (secret-slot-ct-eq (hmac256slotkey-slot x) (hmac256slotkey-slot y)))))
+  (impl (SafeKey RootSecretSlot)
+    (def key-ct-eq ((x RootSecretSlot) (y RootSecretSlot)) -> bool
+      (and (fx> (rootsecretslot-slot x) 0) (fx> (rootsecretslot-slot y) 0)
+           (secret-slot-live-p (rootsecretslot-slot x)) (secret-slot-live-p (rootsecretslot-slot y))
+           (secret-slot-ct-eq (rootsecretslot-slot x) (rootsecretslot-slot y)))))
 
   ;; HKDF-SHA256 subkey of the same type: salt = version label, info = type tag || 0x00 || domain, so equal domains
   ;; under different key types (or different domains) never collide. An empty domain is rejected.
@@ -171,6 +198,15 @@
       (match (subkey-bytes (funcall (gcmsiv256key-k k)) "gcm-siv256" domain)
         ((res/Ok b) (res/Ok (make-gcmsiv256key (hide b))))
         ((res/Err e) (res/Err e)))))
+  (impl (Subkey Aead256SlotKey)
+    (def derive-subkey ((k Aead256SlotKey) (domain str)) -> (res/Result Aead256SlotKey str)
+      (aead256-slot-key-derive k domain)))
+  (impl (Subkey GcmSiv256SlotKey)
+    (def derive-subkey ((k GcmSiv256SlotKey) (domain str)) -> (res/Result GcmSiv256SlotKey str)
+      (gcm-siv256-slot-key-derive k domain)))
+  (impl (Subkey Hmac256SlotKey)
+    (def derive-subkey ((k Hmac256SlotKey) (domain str)) -> (res/Result Hmac256SlotKey str)
+      (hmac256-slot-key-derive k domain)))
 
   ;; Wrap exactly 32 secret bytes as an AEAD stream key.
   (def aead256-key ((b str)) -> (res/Result Aead256Key str)
@@ -641,4 +677,98 @@
 
   ;; Messages opened so far (borrowed).
   (def aead-open-stream-count ((s (&record (:rx AeadRx) (:out (res/Result str str))))) -> i64
-    (aeadrx-ctr (get s ':rx))))
+    (aeadrx-ctr (get s ':rx)))
+
+  ;; ==========================================================================
+  ;; 6. SecretSlot-Backed HMAC-SHA256 & Root Secret Subkey Derivation
+  ;; ==========================================================================
+
+  ;; Wrap a 32-byte key into a non-moving wipeable Hmac256SlotKey.
+  (def hmac256-slot-key ((b str)) -> (res/Result Hmac256SlotKey str)
+    (if (fx= (len b) 32)
+      (res/Ok (make-hmac256slotkey (secret-slot-from-bytes b)))
+      (res/Err "crypto_safe: Hmac256SlotKey must be 32 bytes")))
+
+  ;; Derive a domain-separated child Hmac256SlotKey directly SecretSlot -> SecretSlot (zero GC key copy).
+  (def hmac256-slot-key-derive ((k Hmac256SlotKey) (domain str)) -> (res/Result Hmac256SlotKey str)
+    (let ((sl (hmac256slotkey-slot k)))
+      (cond
+        ((or (fx<= sl 0) (not (secret-slot-live-p sl)))
+         (res/Err "crypto_safe: Hmac256SlotKey is wiped"))
+        ((fx= (len domain) 0)
+         (res/Err "crypto_safe: derive-subkey requires a non-empty domain label"))
+        (t
+         (res/Ok (make-hmac256slotkey
+                   (secret-slot-hkdf-expand 1 sl
+                     (cat (label) (bytes-byte 0) "hmac256-slot" (bytes-byte 0) (sha256 domain)) 32)))))))
+
+  ;; Compute 32-byte HMAC-SHA256(k, msg) directly into a fresh SecretSlot handle (zero GC key or MAC copy).
+  (def hmac256-slot-tag-slot ((k Hmac256SlotKey) (msg str)) -> (res/Result i64 str)
+    (let ((sl (hmac256slotkey-slot k)))
+      (if (or (fx<= sl 0) (not (secret-slot-live-p sl)))
+        (res/Err "crypto_safe: Hmac256SlotKey is wiped")
+        (res/Ok (secret-slot-hmac-into 1 sl msg)))))
+
+  ;; Verify a 32-byte HMAC-SHA256 tag in constant time directly inside SecretSlots (wiping scratch slots immediately).
+  (def hmac256-slot-verify ((k Hmac256SlotKey) (msg str) (tag str)) -> bool
+    (let ((sl (hmac256slotkey-slot k)))
+      (if (or (not (fx= (len tag) 32)) (fx<= sl 0) (not (secret-slot-live-p sl)))
+        nil
+        (let* ((mac-sl (secret-slot-hmac-into 1 sl msg))
+               (tag-sl (secret-slot-from-bytes tag))
+               (eq-ok (secret-slot-ct-eq mac-sl tag-sl))
+               (_w1 (secret-slot-wipe! mac-sl))
+               (_w2 (secret-slot-wipe! tag-sl)))
+          eq-ok))))
+
+  ;; Deterministically wipe Hmac256SlotKey (store-rel + fence).
+  (def hmac256-slot-key-wipe! ((k Hmac256SlotKey)) -> bool
+    (let ((sl (hmac256slotkey-slot k)))
+      (if (and (fx> sl 0) (secret-slot-live-p sl)) (secret-slot-wipe! sl) nil)))
+
+  ;; Extract a 32..96-byte high-entropy secret via domain-separated HKDF-Extract into a uniform 32-byte
+  ;; non-moving wipeable RootSecretSlot PRK (prevents >64B HMAC key-hash collisions per RFC 5869 §2.2).
+  (def root-secret-slot ((ikm str)) -> (res/Result RootSecretSlot str)
+    (if (or (fx< (len ikm) 32) (fx> (len ikm) 96))
+      (res/Err "crypto_safe: RootSecretSlot requires 32..96 bytes")
+      (res/Ok (make-rootsecretslot
+                (secret-slot-from-bytes (c/hkdf-extract (cat (label) (bytes-byte 0) "root-secret") ikm))))))
+
+  ;; Derive a RootSecretSlot from a KEM shared secret via HKDF-Extract(salt, ikm) into a SecretSlot.
+  (def root-secret-slot-from-kem ((ikm str) (salt str)) -> (res/Result RootSecretSlot str)
+    (if (fx< (len ikm) 32)
+      (res/Err "crypto_safe: root-secret-slot-from-kem requires >= 32 secret bytes")
+      (res/Ok (make-rootsecretslot (secret-slot-from-bytes (c/hkdf-extract salt ikm))))))
+
+  ;; Derive a 32-byte domain-separated child SecretSlot from RootSecretSlot under tag and domain.
+  (def- root-derive-slot ((rs RootSecretSlot) (tag str) (domain str)) -> (res/Result i64 str)
+    (let ((sl (rootsecretslot-slot rs)))
+      (cond
+        ((or (fx<= sl 0) (not (secret-slot-live-p sl))) (res/Err "crypto_safe: RootSecretSlot is wiped"))
+        ((fx= (len domain) 0) (res/Err "crypto_safe: root-secret derivation requires a non-empty domain"))
+        (t
+         (res/Ok (secret-slot-hkdf-expand 1 sl
+                   (cat (label) (bytes-byte 0) tag (bytes-byte 0) (sha256 domain)) 32))))))
+
+  ;; Derive a domain-separated Aead256SlotKey directly from RootSecretSlot (zero GC-heap subkey copy).
+  (def root-secret-derive-aead256 ((rs RootSecretSlot) (domain str)) -> (res/Result Aead256SlotKey str)
+    (match (root-derive-slot rs "root->aead256" domain)
+      ((res/Ok h) (res/Ok (make-aead256slotkey h)))
+      ((res/Err e) (res/Err e))))
+
+  ;; Derive a domain-separated GcmSiv256SlotKey directly from RootSecretSlot (zero GC-heap subkey copy).
+  (def root-secret-derive-gcm-siv256 ((rs RootSecretSlot) (domain str)) -> (res/Result GcmSiv256SlotKey str)
+    (match (root-derive-slot rs "root->gcm-siv256" domain)
+      ((res/Ok h) (res/Ok (make-gcmsiv256slotkey h)))
+      ((res/Err e) (res/Err e))))
+
+  ;; Derive a domain-separated Hmac256SlotKey directly from RootSecretSlot (zero GC-heap subkey copy).
+  (def root-secret-derive-hmac256 ((rs RootSecretSlot) (domain str)) -> (res/Result Hmac256SlotKey str)
+    (match (root-derive-slot rs "root->hmac256" domain)
+      ((res/Ok h) (res/Ok (make-hmac256slotkey h)))
+      ((res/Err e) (res/Err e))))
+
+  ;; Deterministically wipe RootSecretSlot (store-rel + fence).
+  (def root-secret-slot-wipe! ((rs RootSecretSlot)) -> bool
+    (let ((sl (rootsecretslot-slot rs)))
+      (if (and (fx> sl 0) (secret-slot-live-p sl)) (secret-slot-wipe! sl) nil))))

@@ -341,6 +341,12 @@
            (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "ACR_TLS_SANSIO_TESTS_PASSED")
            (step-into (cat f " -O2") (cons alien (cons "-O2" base)) "ACR_TLS_SANSIO_TESTS_PASSED")
            (step-into (cat f " -O2 GC64K") (append (list alien "-O2" "--gc-size" "65536") base) "ACR_TLS_SANSIO_TESTS_PASSED"))))
+      ((equal name "acr_quic_sansio_test.aln")
+       (let ((base (list "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" f "--run" "main")))
+         (->> g
+           (step-into (cat f " -O1") (cons alien (cons "-O1" base)) "ACR_QUIC_SANSIO_TESTS_PASSED")
+           (step-into (cat f " -O2") (cons alien (cons "-O2" base)) "ACR_QUIC_SANSIO_TESTS_PASSED")
+           (step-into (cat f " -O2 GC64K") (append (list alien "-O2" "--gc-size" "65536") base) "ACR_QUIC_SANSIO_TESTS_PASSED"))))
       ((s/starts-with (sh/read-file-or f "") "#!")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) ""))
       (t

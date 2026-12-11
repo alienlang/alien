@@ -37,6 +37,11 @@
           hpke-seal-base hpke-open-base
           hpke-seal-psk hpke-open-psk
           hpke-seal-auth hpke-open-auth
+          HpkeSlotContext hpkeslotctx-role hpkeslotctx-suite hpkeslotctx-seq hpkeslotctx-max-seq hpkeslotctx-wiped
+          HpkeSlotSenderSetup hpkeslotsetup-enc hpkeslotsetup-ctx
+          hpke-setup-base-slot-s hpke-setup-base-slot-r hpke-ctx-into-slot
+          hpke-slot-ctx-with-max-seq hpke-slot-ctx-seal hpke-slot-ctx-open
+          hpke-slot-ctx-export-slot hpke-slot-ctx-live? hpke-slot-ctx-wipe!
           aes128-gcm-seal aes128-gcm-open aes256-gcm-seal aes256-gcm-open ghash-blocks3)
 
   ;; ---------------------------------------------------------------------------
@@ -1086,4 +1091,169 @@
       ((res/Ok ctx)
        (match (hpke-ctx-open ctx aad ct)
          ((res/Err e) (res/Err e))
-         ((res/Ok pair-pt) (res/Ok (cdr pair-pt))))))))
+         ((res/Ok pair-pt) (res/Ok (cdr pair-pt)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. SecretSlot-Backed Zero-GC-Residue HPKE Context
+  ;; ---------------------------------------------------------------------------
+
+  ;; Non-moving wipeable SecretSlot-backed HPKE context (zero GC-heap AEAD key or exporter secret).
+  (struct HpkeSlotContext
+    (role i64) (suite HpkeSuite) (key-slot i64) (base-nonce str)
+    (seq i64) (max-seq i64) (exp-slot i64) (wiped bool))
+
+  ;; Sender setup output pairing encapsulated key enc with a SecretSlot-backed HpkeSlotContext.
+  (struct HpkeSlotSenderSetup (enc str) (ctx HpkeSlotContext))
+
+  ;; Return role (0 = sender, 1 = receiver) of slot context ctx.
+  (def hpkeslotctx-role ((ctx HpkeSlotContext)) -> i64 (hpkeslotcontext-role ctx))
+  ;; Return ciphersuite of slot context ctx.
+  (def hpkeslotctx-suite ((ctx HpkeSlotContext)) -> HpkeSuite (hpkeslotcontext-suite ctx))
+  ;; Return current sequence number of slot context ctx.
+  (def hpkeslotctx-seq ((ctx HpkeSlotContext)) -> i64 (hpkeslotcontext-seq ctx))
+  ;; Return exclusive sequence ceiling of slot context ctx.
+  (def hpkeslotctx-max-seq ((ctx HpkeSlotContext)) -> i64 (hpkeslotcontext-max-seq ctx))
+  ;; Return true iff slot context ctx has been deterministically wiped.
+  (def hpkeslotctx-wiped ((ctx HpkeSlotContext)) -> bool (hpkeslotcontext-wiped ctx))
+  ;; Return encapsulated key enc from HpkeSlotSenderSetup.
+  (def hpkeslotsetup-enc ((su HpkeSlotSenderSetup)) -> str (hpkeslotsendersetup-enc su))
+  ;; Return HpkeSlotContext from HpkeSlotSenderSetup.
+  (def hpkeslotsetup-ctx ((su HpkeSlotSenderSetup)) -> HpkeSlotContext (hpkeslotsendersetup-ctx su))
+
+  ;; RFC 9180 LabeledExpand info byte string (I2OSP(out-len, 2) || "HPKE-v1" || suite_id || label || info).
+  (def- labeled-expand-info ((sid str) (label str) (info str) (out-len i64)) -> str
+    (cat (u16-be out-len) "HPKE-v1" sid label info))
+
+  ;; RFC 9180 KeySchedule deriving key, base_nonce, and exporter_secret directly SecretSlot -> SecretSlot.
+  (def- key-schedule-slot ((role i64) (mode i64) (s HpkeSuite) (ss str) (info str) (psk str) (psk-id str))
+      -> (res/Result HpkeSlotContext str)
+    (let ((nk (suite-nk s)))
+      (if (or (fx< nk 0) (not (fx= (hpkesuite-kdf s) 1)))
+        (res/Err "hpke: unsupported ciphersuite or KDF")
+        (match (verify-psk-inputs mode psk psk-id)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _ok)
+           (let* ((sid (hpke-suite-id s))
+                  (psk-id-hash (hpke-labeled-extract sid "" "psk_id_hash" psk-id))
+                  (info-hash (hpke-labeled-extract sid "" "info_hash" info))
+                  (ks-ctx (cat (bytes-byte mode) psk-id-hash info-hash))
+                  (sec-sl (secret-slot-from-bytes (hpke-labeled-extract sid ss "secret" psk)))
+                  (exp-sl (secret-slot-hkdf-expand 1 sec-sl (labeled-expand-info sid "exp" ks-ctx 32) 32)))
+             (if (fx= nk 0)
+               (let ((_w (secret-slot-wipe! sec-sl)))
+                 (res/Ok (make-hpkeslotcontext role s 0 "" 0 (default-max-seq) exp-sl nil)))
+               (let* ((key-sl (secret-slot-hkdf-expand 1 sec-sl (labeled-expand-info sid "key" ks-ctx nk) nk))
+                      (bn (secret-slot-hkdf-iv12 1 sec-sl (labeled-expand-info sid "base_nonce" ks-ctx 12)))
+                      (_w (secret-slot-wipe! sec-sl)))
+                 (res/Ok (make-hpkeslotcontext role s key-sl bn 0 (default-max-seq) exp-sl nil))))))))))
+
+  ;; Move an existing HpkeContext's key and exporter_secret into non-moving wipeable SecretSlots.
+  (def hpke-ctx-into-slot ((ctx HpkeContext)) -> (res/Result HpkeSlotContext str)
+    (let* ((s (hpkecontext-suite ctx))
+           (nk (suite-nk s))
+           (k (hpkecontext-key ctx))
+           (es (hpkecontext-exporter-secret ctx)))
+      (cond
+        ((or (fx< nk 0) (not (fx= (hpkesuite-kdf s) 1)) (not (fx= (len es) 32)))
+         (res/Err "hpke: invalid context suite/key/exporter length"))
+        ((and (fx> nk 0) (not (fx= (len k) nk))) (res/Err "hpke: invalid context AEAD key length"))
+        (t
+         (let ((ksl (if (fx> nk 0) (secret-slot-from-bytes k) 0))
+               (esl (secret-slot-from-bytes es)))
+           (res/Ok (make-hpkeslotcontext (hpkecontext-role ctx) s ksl (hpkecontext-base-nonce ctx)
+                     (hpkecontext-seq ctx) (hpkecontext-max-seq ctx) esl nil)))))))
+
+  ;; RFC 9180 SetupBaseS directly into a SecretSlot-backed HpkeSlotContext (zero GC-heap traffic key).
+  (def hpke-setup-base-slot-s ((s HpkeSuite) (pk-r str) (info str) (ikm-e str)) -> (res/Result HpkeSlotSenderSetup str)
+    (match (kem-encap (hpkesuite-kem s) pk-r ikm-e)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ko)
+       (match (key-schedule-slot 0 0 s (kemout-ss ko) info "" "")
+         ((res/Err e) (res/Err e))
+         ((res/Ok ctx) (res/Ok (make-hpkeslotsendersetup (kemout-enc ko) ctx)))))))
+
+  ;; RFC 9180 SetupBaseR directly into a SecretSlot-backed HpkeSlotContext (zero GC-heap traffic key).
+  (def hpke-setup-base-slot-r ((s HpkeSuite) (enc str) (sk-r str) (info str)) -> (res/Result HpkeSlotContext str)
+    (match (kem-decap (hpkesuite-kem s) enc sk-r)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ss) (key-schedule-slot 1 0 s ss info "" ""))))
+
+  ;; Tighten max-seq on an HpkeSlotContext (0 <= limit <= current max-seq).
+  (def hpke-slot-ctx-with-max-seq ((ctx HpkeSlotContext) (limit i64)) -> (res/Result HpkeSlotContext str)
+    (cond
+      ((hpkeslotcontext-wiped ctx) (res/Err "hpke: slot context wiped"))
+      ((or (fx< limit 0) (fx> limit (hpkeslotcontext-max-seq ctx))) (res/Err "hpke: max-seq limit out of range"))
+      (t
+       (res/Ok (make-hpkeslotcontext (hpkeslotcontext-role ctx) (hpkeslotcontext-suite ctx)
+                 (hpkeslotcontext-key-slot ctx) (hpkeslotcontext-base-nonce ctx)
+                 (hpkeslotcontext-seq ctx) limit (hpkeslotcontext-exp-slot ctx) nil)))))
+
+  ;; True iff slot context ctx is unwiped and its live SecretSlots remain valid.
+  (def hpke-slot-ctx-live? ((ctx HpkeSlotContext)) -> bool
+    (and (not (hpkeslotcontext-wiped ctx))
+         (fx> (hpkeslotcontext-exp-slot ctx) 0) (secret-slot-live-p (hpkeslotcontext-exp-slot ctx))
+         (or (fx= (hpkesuite-aead (hpkeslotcontext-suite ctx)) 65535)
+             (and (fx> (hpkeslotcontext-key-slot ctx) 0) (secret-slot-live-p (hpkeslotcontext-key-slot ctx))))))
+
+  ;; RFC 9180 ContextS.Seal directly from key-slot (hardware-cached VAES/ChaCha, zero GC-heap key copy).
+  (def hpke-slot-ctx-seal ((ctx HpkeSlotContext) (aad str) (pt str)) -> (res/Result (pair HpkeSlotContext str) str)
+    (let ((aead-id (hpkesuite-aead (hpkeslotcontext-suite ctx)))
+          (ksl (hpkeslotcontext-key-slot ctx))
+          (seq (hpkeslotcontext-seq ctx)))
+      (cond
+        ((hpkeslotcontext-wiped ctx) (res/Err "hpke: slot context wiped"))
+        ((not (fx= (hpkeslotcontext-role ctx) 0)) (res/Err "hpke: Seal requires a sender context"))
+        ((or (fx= aead-id 65535) (fx< aead-id 1) (fx> aead-id 3)) (res/Err "hpke: unsupported or Export-only AEAD"))
+        ((or (fx<= ksl 0) (not (secret-slot-live-p ksl))) (res/Err "hpke: key SecretSlot wiped"))
+        ((fx>= seq (hpkeslotcontext-max-seq ctx)) (res/Err "hpke: message limit reached (nonce sequence overflow)"))
+        (t
+         (let* ((nonce (compute-nonce (hpkeslotcontext-base-nonce ctx) seq))
+                (ct (secret-slot-aead-seal aead-id ksl nonce aad pt))
+                (next (make-hpkeslotcontext 0 (hpkeslotcontext-suite ctx) ksl (hpkeslotcontext-base-nonce ctx)
+                        (fx+ seq 1) (hpkeslotcontext-max-seq ctx) (hpkeslotcontext-exp-slot ctx) nil)))
+           (res/Ok (cons next ct)))))))
+
+  ;; RFC 9180 ContextR.Open directly from key-slot (zero GC-heap key copy).
+  (def hpke-slot-ctx-open ((ctx HpkeSlotContext) (aad str) (ct str)) -> (res/Result (pair HpkeSlotContext str) str)
+    (let ((aead-id (hpkesuite-aead (hpkeslotcontext-suite ctx)))
+          (ksl (hpkeslotcontext-key-slot ctx))
+          (seq (hpkeslotcontext-seq ctx)))
+      (cond
+        ((hpkeslotcontext-wiped ctx) (res/Err "hpke: slot context wiped"))
+        ((not (fx= (hpkeslotcontext-role ctx) 1)) (res/Err "hpke: Open requires a receiver context"))
+        ((or (fx= aead-id 65535) (fx< aead-id 1) (fx> aead-id 3)) (res/Err "hpke: unsupported or Export-only AEAD"))
+        ((or (fx<= ksl 0) (not (secret-slot-live-p ksl))) (res/Err "hpke: key SecretSlot wiped"))
+        ((fx>= seq (hpkeslotcontext-max-seq ctx)) (res/Err "hpke: message limit reached (nonce sequence overflow)"))
+        ((fx< (len ct) 16) (res/Err "hpke: ciphertext too short"))
+        (t
+         (let* ((nonce (compute-nonce (hpkeslotcontext-base-nonce ctx) seq))
+                (pt (secret-slot-aead-open aead-id ksl nonce aad ct)))
+           (if (null pt)
+             (res/Err "hpke: authentication failed")
+             (let ((next (make-hpkeslotcontext 1 (hpkeslotcontext-suite ctx) ksl (hpkeslotcontext-base-nonce ctx)
+                           (fx+ seq 1) (hpkeslotcontext-max-seq ctx) (hpkeslotcontext-exp-slot ctx) nil)))
+               (res/Ok (cons next pt)))))))))
+
+  ;; RFC 9180 Section 5.3 Context.Export directly into a fresh SecretSlot (1..96 bytes, zero GC-heap output).
+  (def hpke-slot-ctx-export-slot ((ctx HpkeSlotContext) (exporter-ctx str) (out-len i64)) -> (res/Result i64 str)
+    (let ((esl (hpkeslotcontext-exp-slot ctx)))
+      (cond
+        ((not (fx= (hpkesuite-kdf (hpkeslotcontext-suite ctx)) 1))
+         (res/Err "hpke: SecretSlot export supports HKDF-SHA256 only"))
+        ((or (hpkeslotcontext-wiped ctx) (fx<= esl 0) (not (secret-slot-live-p esl)))
+         (res/Err "hpke: exporter SecretSlot wiped"))
+        ((or (fx< out-len 1) (fx> out-len 96))
+         (res/Err "hpke: SecretSlot export length must be 1..96 bytes"))
+        (t
+         (res/Ok (secret-slot-hkdf-expand 1 esl
+                   (labeled-expand-info (hpke-suite-id (hpkeslotcontext-suite ctx)) "sec" exporter-ctx out-len)
+                   out-len))))))
+
+  ;; Deterministically wipe both SecretSlots (key-slot and exp-slot) of an HpkeSlotContext.
+  (def hpke-slot-ctx-wipe! ((ctx HpkeSlotContext)) -> HpkeSlotContext
+    (let ((_1 (if (and (fx> (hpkeslotcontext-key-slot ctx) 0) (secret-slot-live-p (hpkeslotcontext-key-slot ctx)))
+                (secret-slot-wipe! (hpkeslotcontext-key-slot ctx)) nil))
+          (_2 (if (and (fx> (hpkeslotcontext-exp-slot ctx) 0) (secret-slot-live-p (hpkeslotcontext-exp-slot ctx)))
+                (secret-slot-wipe! (hpkeslotcontext-exp-slot ctx)) nil)))
+      (make-hpkeslotcontext (hpkeslotcontext-role ctx) (hpkeslotcontext-suite ctx) 0 ""
+        (hpkeslotcontext-seq ctx) (hpkeslotcontext-max-seq ctx) 0 t))))
