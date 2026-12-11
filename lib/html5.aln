@@ -9,7 +9,8 @@
     html-attr-names html-children html-element-children html-descendants html-parent html-text html-text-content
     html-elements html-node-count html-doc-mem html-doc-src html-doc-strs html-doc-names html-doc-order
     html-class-bits html-id-bits
-    html-tag-id-of)
+    html-tag-id-of HtmlRawFrag htmlrawfrag-src htmlrawfrag-mem htmlrawfrag-strs htmlrawfrag-root
+    html-parse-fragment-raw html-esc-end)
   (import result :as res)
   (import html5_ent :as ent)
   (import html5_tags :as tg)
@@ -26,6 +27,12 @@
   ;; root is the Document node, or for a fragment the html element whose children are the fragment.
   (struct HtmlDoc (src str) (mem i64-vec) (strs (pvec str)) (names (map str i64)) (root i64) (frag bool)
     (quirks i64) (order i64-vec))
+
+  ;; Unindexed parsed fragment arena strictly for html5_sanitize (distinct type so it cannot reach selector APIs).
+  (struct HtmlRawFrag (src str) (mem i64-vec) (strs (pvec str)) (root i64))
+
+  ;; Private EOF wrapper letting one step driver produce either a full HtmlDoc or an HtmlRawFrag.
+  (data ParseOut (OutDoc (doc HtmlDoc)) (OutRaw (frag HtmlRawFrag)))
 
   ;; Clamps a caller value to [lo, hi], treating non-integers as lo.
   (def- (clamp a) ((v a) (lo i64) (hi i64)) -> i64
@@ -76,20 +83,20 @@
         (names-map s strs (cdr r5) (put acc (d/ref-str s strs s0 a0 b0) t)))))
 
   ;; Collects start tag attributes from i (duplicates dropped, names lowercased, values decoded), returning
-  ;; (values kind next attrs strs) where kind is the tok-attr end kind, or -2 past lim attributes. Duplicate checks
-  ;; scan the list for the first 8 attributes and use the seen map afterwards, so a tag costs O(k log k).
-  (def- collect-attrs ((s str) (n i64) (strs (pvec str)) (i i64) (acc (list i64)) (cnt i64) (lim i64) (seen (map str bool)))
+  ;; (values kind next attrs strs) where kind is the tok-attr end kind, or -2 past lim attributes. Allocates the
+  ;; duplicate-check map lazily only once cnt reaches 8, avoiding a map allocation on small attribute lists.
+  (def- collect-attrs ((s str) (n i64) (strs (pvec str)) (i i64) (acc (list i64)) (cnt i64) (lim i64) (seen (? (map str bool))))
     -> (values i64 i64 (list i64) (pvec str))
     (bind (kind na nb va vb fix nx) (tok/tok-attr s i n)
-      (if (not (fx= kind (tok/tk attr))) (values kind nx (reverse acc) strs)
+      (if (not (fx= kind (tok/tk attr))) (values kind nx (if (null acc) nil (reverse acc)) strs)
         (let* ((ns (if fix (pvec-len strs) -1))
                (strs1 (if fix (pvec-push strs (tok/tok-name-string s na nb)) strs))
                (a1 (if fix 0 na)) (b1 (if fix (len (pvec-ref strs1 ns)) nb))
                (big (fx>= cnt 8))
-               (seen1 (if (and big (fx= (map-len seen) 0)) (names-map s strs1 acc seen) seen))
+               (seen1 (if (and big (null seen)) (names-map s strs1 acc (make-map)) seen))
                (key (if big (d/ref-str s strs1 ns a1 b1) "")))
           (cond
-            ((if big (has seen1 key) (dup-name? s strs1 acc ns a1 b1)) (collect-attrs s n strs1 nx acc cnt lim seen1))
+            ((if (and big seen1) (has seen1 key) (dup-name? s strs1 acc ns a1 b1)) (collect-attrs s n strs1 nx acc cnt lim seen1))
             ((fx>= cnt lim) (values -2 nx nil strs1))
             (t (let* ((dec (ent/html-ref-needs-decode? s va vb))
                       (v (if dec (ent/html-decode-refs s va vb t) ""))
@@ -97,7 +104,7 @@
                       (strs2 (if dec (pvec-push strs1 v) strs1)))
                  (collect-attrs s n strs2 nx
                    (cons (if dec (len v) vb) (cons (if dec 0 va) (cons vs (cons b1 (cons a1 (cons ns acc))))))
-                   (fx+ cnt 1) lim (if big (put seen1 key t) seen1)))))))))
+                   (fx+ cnt 1) lim (if (and big seen1) (put seen1 key t) seen1)))))))))
 
   ;; Skips the attributes of an end tag, returning (values kind next).
   (def- skip-attrs ((s str) (n i64) (i i64)) -> (values i64 i64)
@@ -153,20 +160,24 @@
       ((22) (tr/after-after-frameset-mode m s strs k t0 attrs src a b))
       (else m)))
 
-  ;; Processes one token: the tree construction dispatcher when use is -1, else the rules of mode use; follows redo
-  ;; requests (at most max-depth + 64 per token: each reprocess at EOF pops an open template) and clears foster
-  ;; parenting when the token is done.
+  ;; Processes one token: fast-paths HTML in-body mode (skipping foreign-pick and 21-way by-mode dispatch),
+  ;; follows redo requests (at most max-depth + 64 per token), and clears foster parenting only when set.
   (def- run-token ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64) (a i64) (b i64)
                    (use i64) (guard i64)) -> !i64-vec
     (let* ((node (adjusted-node m))
-           (fns (if (fx>= use 0) 0 (foreign-pick (d/reg m sp) (i64-vec-ref m node) (d/nd-tag m node) k t0)))
-           (mode (if (fx>= use 0) use (d/reg m mode)))
-           ((m0 !i64-vec) (d/set-reg m redo 0))
-           ((m1 !i64-vec) (if (fx> fns 0) (tr/foreign-mode m0 s strs k t0 attrs src a b fns)
-                            (by-mode m0 s strs k t0 attrs src a b mode)))
+           (nw (at m node))
+           (fast-body (and (fx< use 0) (fx= (d/reg m mode) 6) (fx= (fxand nw 48) 0)))
+           ((m1 !i64-vec)
+            (if fast-body
+              (bd/body-mode (if (fx= (d/reg m redo) 0) m (d/set-reg m redo 0)) s strs k t0 attrs src a b)
+              (let* ((fns (if (fx>= use 0) 0 (foreign-pick (d/reg m sp) nw (d/nd-tag m node) k t0)))
+                     (mode (if (fx>= use 0) use (d/reg m mode)))
+                     ((m0 !i64-vec) (d/set-reg m redo 0)))
+                (if (fx> fns 0) (tr/foreign-mode m0 s strs k t0 attrs src a b fns)
+                  (by-mode m0 s strs k t0 attrs src a b mode)))))
            (redo (d/reg m1 redo)))
       (cond
-        ((fx= redo 0) (d/set-reg m1 foster 0))
+        ((fx= redo 0) (if (fx= (d/reg m1 foster) 0) m1 (d/set-reg m1 foster 0)))
         ((or (fx> guard (fx+ (d/reg m1 lim-depth) 64)) (not (fx= (d/reg m1 err) 0)))
          (let ((e (d/reg m1 err))) (d/set-reg (d/set-reg m1 foster 0) err (if (fx= e 0) 5 e))))
         (t (let* ((ra (d/reg m1 ra))
@@ -179,17 +190,22 @@
     -> !i64-vec
     (run-token m s strs k t0 attrs src a b -1 0))
 
-  ;; Delivers a character token, dropping a leading LF right after pre, listing or textarea start tags.
+  ;; Delivers a character token, fast-pathing direct in-body insertion when skiplf/afn/foster/fsok are all 0 and
+  ;; the adjusted current node is an HTML element.
   (def- deliver ((m !i64-vec) (s str) (strs (pvec str)) (src i64) (a i64) (b i64)) -> !i64-vec
-    (let* ((skip (fx= (d/reg m skiplf) 1))
-           (a2 (if (and skip (fx< a b) (fx= (d/ref-byte s strs src a 0) 10)) (fx+ a 1) a))
-           ((m1 !i64-vec) (if skip (d/set-reg m skiplf 0) m)))
-      (if (fx>= a2 b) m1 (dispatch m1 s strs (d/tt chars) 0 nil src a2 b))))
+    (if (and (fx= (d/reg m skiplf) 0) (fx= (d/reg m mode) 6) (fx= (d/reg m afn) 0)
+             (fx= (d/reg m foster) 0) (fx= (d/reg m fsok) 0) (fx> (d/reg m sp) 0)
+             (fx= (fxand (at m (adjusted-node m)) 48) 0))
+      (if (fx>= a b) m (d/insert-chars-fast m src a b))
+      (let* ((skip (fx= (d/reg m skiplf) 1))
+             (a2 (if (and skip (fx< a b) (fx= (d/ref-byte s strs src a 0) 10)) (fx+ a 1) a))
+             ((m1 !i64-vec) (if skip (d/set-reg m skiplf 0) m)))
+        (if (fx>= a2 b) m1 (dispatch m1 s strs (d/tt chars) 0 nil src a2 b)))))
 
-  ;; Dispatches a non-character token after clearing the pending LF skip.
+  ;; Dispatches a non-character token after clearing the pending LF skip (skipping the write when already 0).
   (def- deliver-tok ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (attrs (list i64)) (src i64) (a i64) (b i64))
     -> !i64-vec
-    (dispatch (d/set-reg m skiplf 0) s strs k t0 attrs src a b))
+    (dispatch (if (fx= (d/reg m skiplf) 0) m (d/set-reg m skiplf 0)) s strs k t0 attrs src a b))
 
   ;; Next position of byte c at or after pos (cached in cur while still ahead), or n.
   (def- next-of ((s str) (pos i64) (n i64) (cur i64) (c i64)) -> i64
@@ -235,19 +251,23 @@
   (def- nul-in? ((s str) (i i64) (b i64)) -> bool
     (and (fx< i b) (or (fx= (byte s i) 0) (nul-in? s (fx+ i 1) b))))
 
-  ;; Pure helper: scans a start tag name & attributes without touching the unique arena, returning (values kind nx id attrs strs names).
+  ;; Pure helper: scans a start tag name & attributes without touching the unique arena, fast-pathing immediate `>`.
   (def- scan-start-tag ((s str) (n i64) (strs (pvec str)) (names (map str i64)) (a i64) (b i64) (lim i64))
     -> (values i64 i64 i64 (list i64) (pvec str) (map str i64))
     (bind (id strs1 names1) (intern s strs names a b)
-      (bind (kind nx attrs strs2) (collect-attrs s n strs1 b nil 0 lim (make-map))
-        (values kind nx id attrs strs2 names1))))
+      (if (and (fx< b n) (fx= (byte s b) 62))
+        (values (tok/tk gt) (fx+ b 1) id nil strs1 names1)
+        (bind (kind nx attrs strs2) (collect-attrs s n strs1 b nil 0 lim nil)
+          (values kind nx id attrs strs2 names1)))))
 
-  ;; Pure helper: scans an end tag name & trailing attributes without touching the unique arena.
+  ;; Pure helper: scans an end tag name & trailing attributes without touching the unique arena, fast-pathing immediate `>`.
   (def- scan-end-tag ((s str) (n i64) (strs (pvec str)) (names (map str i64)) (a i64) (b i64))
     -> (values i64 i64 i64 (pvec str) (map str i64))
     (bind (id strs1 names1) (intern s strs names a b)
-      (bind (kind nx) (skip-attrs s n b)
-        (values kind nx id strs1 names1))))
+      (if (and (fx< b n) (fx= (byte s b) 62))
+        (values (tok/tk gt) (fx+ b 1) id strs1 names1)
+        (bind (kind nx) (skip-attrs s n b)
+          (values kind nx id strs1 names1)))))
 
   ;; Pure helper: scans a DOCTYPE token body starting at i without touching the unique arena.
   (def- scan-doctype ((s str) (n i64) (strs (pvec str)) (i i64)) -> (values i64 i64 i64 i64 (pvec str))
@@ -270,23 +290,25 @@
           (bind (kind nx) (skip-attrs s n as)
             (values te kind nx src a b strs1))))))
 
-  ;; Direct self-recursive tokenizer driver (O(1) stack even under --wasm-no-tail-call): stops on errors or EOF.
+  ;; Direct self-recursive tokenizer driver (O(1) stack even under --wasm-no-tail-call); raw? builds HtmlRawFrag at EOF.
   (def- step ((s str) (n i64) (m !i64-vec) (strs (pvec str)) (names (map str i64)) (pos i64) (amp i64) (nul i64)
-              (lt-end i64)) -> (res/Result HtmlDoc str)
+              (lt-end i64) (raw? bool)) -> (res/Result ParseOut str)
     (let ((e (d/reg m err)) (ts (d/reg m tstate)))
       (cond
         ((not (fx= e 0)) (res/Err (err-msg e)))
         ((fx>= pos n)
          (let* (((m1 !i64-vec) (deliver-tok m s strs (d/tt eof) 0 nil 0 0 0)) (e2 (d/reg m1 err)))
-           (if (fx= e2 0) (res/Ok (finish s m1 strs names)) (res/Err (err-msg e2)))))
+           (if (fx= e2 0)
+             (res/Ok (if raw? (OutRaw (finish-raw s m1 strs)) (OutDoc (finish s m1 strs names))))
+             (res/Err (err-msg e2)))))
         ((not (fx= ts 0))
          (let ((last (d/reg m last)))
            (bind (te kind nx src a b strs1) (scan-raw-span s n strs pos ts last)
              (let (((m1 !i64-vec) (if (fx> te pos) (deliver m s strs1 src a b) m)))
                (if (or (fx< kind 0) (fx= kind (tok/tk eof)))
-                 (step s n m1 strs1 names n amp nul -1)
+                 (step s n m1 strs1 names n amp nul -1 raw?)
                  (step s n (deliver-tok (d/set-reg m1 tstate 0) s strs1 (d/tt end) last nil 0 0 0)
-                       strs1 names nx amp nul -1))))))
+                   strs1 names nx amp nul -1 raw?))))))
         ((fx= (byte s pos) 60)
          (let* ((node (adjusted-node m))
                 (cdata? (and (fx> (d/reg m sp) 0) (fx> (d/nd-ns m node) 0))))
@@ -296,25 +318,25 @@
                 (bind (sk snx id attrs strs2 names1) (scan-start-tag s n strs names a b (d/reg m lim-attrs))
                   (cond
                     ((fx= sk -2) (res/Err (err-msg 4)))
-                    ((fx= sk (tok/tk eof)) (step s n m strs2 names1 n amp nul -1))
+                    ((fx= sk (tok/tk eof)) (step s n m strs2 names1 n amp nul -1 raw?))
                     (t (step s n (deliver-tok m s strs2 (d/tt start) id attrs (if (fx= sk (tok/tk sclose)) 1 0) 0 0)
-                             strs2 names1 snx amp nul -1)))))
+                         strs2 names1 snx amp nul -1 raw?)))))
                ((fx= kind (tok/tk end))
                 (bind (ek enx id strs1 names1) (scan-end-tag s n strs names a b)
-                  (if (fx= ek (tok/tk eof)) (step s n m strs1 names1 n amp nul -1)
-                    (step s n (deliver-tok m s strs1 (d/tt end) id nil 0 0 0) strs1 names1 enx amp nul -1))))
-               ((fx= kind (tok/tk text)) (step s n (deliver m s strs -1 a b) strs names nx amp nul -1))
+                  (if (fx= ek (tok/tk eof)) (step s n m strs1 names1 n amp nul -1 raw?)
+                    (step s n (deliver-tok m s strs1 (d/tt end) id nil 0 0 0) strs1 names1 enx amp nul -1 raw?))))
+               ((fx= kind (tok/tk text)) (step s n (deliver m s strs -1 a b) strs names nx amp nul -1 raw?))
                ((fx= kind (tok/tk comment))
                 (bind (src ca cb strs1) (text-ref s strs a b nil)
-                  (step s n (deliver-tok m s strs1 (d/tt comment) 0 nil src ca cb) strs1 names nx amp nul -1)))
+                  (step s n (deliver-tok m s strs1 (d/tt comment) 0 nil src ca cb) strs1 names nx amp nul -1 raw?)))
                ((fx= kind (tok/tk cdata))
                 (let* (((m1 !i64-vec) (cdata-deliver s n m strs a b nul))
                        (nul1 (d/reg m1 res)))
-                  (step s n m1 strs names nx amp nul1 -1)))
+                  (step s n m1 strs names nx amp nul1 -1 raw?)))
                ((fx= kind (tok/tk doctype))
                 (bind (q id dlen dnx strs1) (scan-doctype s n strs a)
-                  (step s n (deliver-tok m s strs1 (d/tt doctype) q nil id 0 dlen) strs1 names dnx amp nul -1)))
-               (t (step s n m strs names nx amp nul -1))))))
+                  (step s n (deliver-tok m s strs1 (d/tt doctype) q nil id 0 dlen) strs1 names dnx amp nul -1 raw?)))
+               (t (step s n m strs names nx amp nul -1 raw?))))))
         (t
          (let* ((end (if (fx>= lt-end pos) lt-end
                        (let ((lt (bytes-find-byte s pos 60))) (if (fx< lt 0) n lt))))
@@ -322,62 +344,55 @@
                 (nul2 (next-of s pos n nul 0)))
            (cond
              ((and (fx>= amp2 end) (fx>= nul2 end))
-              (step s n (deliver m s strs -1 pos end) strs names end amp2 nul2 -1))
+              (step s n (deliver m s strs -1 pos end) strs names end amp2 nul2 -1 raw?))
              ((fx< nul2 amp2)
               (let* (((m1 !i64-vec) (if (fx> nul2 pos) (deliver m s strs -1 pos nul2) m))
                      (re (nul-end s nul2 end)))
-                (step s n (nul-run m1 s strs (fx- re nul2)) strs names re amp2 nul2 end)))
+                (step s n (nul-run m1 s strs (fx- re nul2)) strs names re amp2 nul2 end raw?)))
              (t
               (let* ((stop (if (fx< nul2 end) nul2 end))
                      (v (ent/html-decode-refs s pos stop nil))
                      (id (pvec-len strs))
                      (strs1 (pvec-push strs v)))
-                (step s n (deliver m s strs1 id 0 (len v)) strs1 names stop amp2 nul2 end)))))))))
+                (step s n (deliver m s strs1 id 0 (len v)) strs1 names stop amp2 nul2 end raw?)))))))))
 
   ;; Stores each node's document-order index and element sibling position, the element child counts and the class
-  ;; and id bloom signature, walking the tree iteratively from root; leaves the node and element counts in tmp0 and
-  ;; tmp1.
+  ;; and id bloom signature, walking the tree iteratively from root; leaves the node and element counts in tmp0 and tmp1.
   (def- number-nodes ((m !i64-vec) (s str) (strs (pvec str)) (root i64) (cur i64) (k i64) (ne i64)) -> !i64-vec
     (if (fx< cur 0) (d/set-reg (d/set-reg m tmp0 k) tmp1 ne)
       (let* (((m1 !i64-vec) (d/nd-set m cur idx k))
+             (elem? (fx= (d/nd-kind m1 cur) 1))
              (par (d/nd-get m1 cur parent))
-             ((m2 !i64-vec) (if (and (fx= (d/nd-kind m1 cur) 1) (fx>= par 0))
-                              (let ((ne (fx+ (d/nd-get m1 par nelem) 1)))
-                                (d/nd-set (d/nd-set m1 par nelem ne) cur esib ne))
+             ((m2 !i64-vec) (if (and elem? (fx>= par 0))
+                              (let ((nch (fx+ (d/nd-get m1 par nelem) 1)))
+                                (d/nd-set (d/nd-set m1 par nelem nch) cur esib nch))
                               m1))
-             ((m3 !i64-vec) (if (fx= (d/nd-kind m2 cur) 1) (class-sig m2 s strs cur) m2))
+             ((m3 !i64-vec) (if (and elem? (fx> (d/nd-get m2 cur x) 0))
+                              (let ((bits (sig-attrs m2 s strs (d/nd-get m2 cur y) (d/nd-get m2 cur x) 0)))
+                                (if (fx= bits 0) m2 (d/nd-set m2 cur cls bits)))
+                              m2))
              (f (d/nd-get m3 cur first))
-             ((m4 !i64-vec) (if (fx>= f 0) (d/set-reg m3 res f) (next-up m3 root cur)))
-             (nx (d/reg m4 res))
-             (ne2 (if (fx= (d/nd-kind m4 cur) 1) (fx+ ne 1) ne)))
-        (number-nodes m4 s strs root nx (fx+ k 1) ne2))))
+             (nx (if (fx>= f 0) f (next-up m3 root cur))))
+        (number-nodes m3 s strs root nx (fx+ k 1) (if elem? (fx+ ne 1) ne)))))
 
-  ;; Stores in res the nearest following sibling of node or of an ancestor below root, or -1.
-  (def- next-up ((m !i64-vec) (root i64) (node i64)) -> !i64-vec
+  ;; Returns the nearest following sibling of node or of an ancestor below root, or -1 (borrows m, zero writes).
+  (def- next-up ((m &i64-vec) (root i64) (node i64)) -> i64
     (let ((nx (d/nd-get m node next)) (p (d/nd-get m node parent)))
-      (cond ((fx= node root) (d/set-reg m res -1))
-            ((fx>= nx 0) (d/set-reg m res nx))
-            ((or (fx< p 0) (fx= p root)) (d/set-reg m res -1))
+      (cond ((fx= node root) -1)
+            ((fx>= nx 0) nx)
+            ((or (fx< p 0) (fx= p root)) -1)
             (t (next-up m root p)))))
 
-  ;; Computes the 60-bit bloom of an element: two bits per whitespace-separated class token plus two for the id
-  ;; value, hashed in place in one pass over its attributes without copying values.
-  (def- class-sig ((m !i64-vec) (s str) (strs (pvec str)) (e i64)) -> !i64-vec
-    (let* ((blk (d/nd-get m e y)) (cnt (d/nd-get m e x))
-           ((m1 !i64-vec) (sig-attrs m s strs blk cnt 0))
-           (bits (d/reg m1 res)))
-      (if (fx= bits 0) m1 (d/nd-set m1 e cls bits))))
-
-  ;; Folds the class-token and id hashes of the cnt attribute records at blk into res (the tokenizer already
-  ;; dropped duplicate attributes).
-  (def- sig-attrs ((m !i64-vec) (s str) (strs (pvec str)) (blk i64) (cnt i64) (acc i64)) -> !i64-vec
-    (if (fx<= cnt 0) (d/set-reg m res acc)
-      (let* ((src (i64-vec-ref m blk)) (a (i64-vec-ref m (fx+ blk 1))) (ln (fx- (i64-vec-ref m (fx+ blk 2)) a))
-             (vs (i64-vec-ref m (fx+ blk 3))) (va (i64-vec-ref m (fx+ blk 4))) (vb (i64-vec-ref m (fx+ blk 5)))
+  ;; Folds the class-token and id hashes of the cnt attribute records at blk (borrows m, returns bits directly).
+  (def- sig-attrs ((m &i64-vec) (s str) (strs (pvec str)) (blk i64) (cnt i64) (acc i64)) -> i64
+    (if (fx<= cnt 0) acc
+      (let* ((src (at m blk)) (a (at m (fx+ blk 1))) (ln (fx- (at m (fx+ blk 2)) a))
              (bits (cond ((and (fx= ln 5) (string-eq-at (if (fx< src 0) s (pvec-ref strs src)) a "class"))
-                          (sig-loop (if (fx< vs 0) s (pvec-ref strs vs)) va vb 0))
+                          (let ((vs (at m (fx+ blk 3))))
+                            (sig-loop (if (fx< vs 0) s (pvec-ref strs vs)) (at m (fx+ blk 4)) (at m (fx+ blk 5)) 0)))
                          ((and (fx= ln 2) (string-eq-at (if (fx< src 0) s (pvec-ref strs src)) a "id"))
-                          (html-id-bits (if (fx< vs 0) s (pvec-ref strs vs)) va vb))
+                          (let ((vs (at m (fx+ blk 3))))
+                            (bloom2 (fnv (if (fx< vs 0) s (pvec-ref strs vs)) (at m (fx+ blk 4)) (at m (fx+ blk 5)) 84696351))))
                          (t 0))))
         (sig-attrs m s strs (fx+ blk 6) (fx- cnt 1) (fxor acc bits)))))
 
@@ -385,7 +400,7 @@
   (def- sig-loop ((v str) (i i64) (n i64) (acc i64)) -> i64
     (let ((a (ws-skip v i n)))
       (if (fx>= a n) acc
-        (let ((b (tok-end v a n))) (sig-loop v b n (fxor acc (html-class-bits v a b)))))))
+        (let ((b (tok-end v a n))) (sig-loop v b n (fxor acc (bloom2 (fnv v a b 2166136261))))))))
 
   ;; Skips HTML whitespace in v from i.
   (def- ws-skip ((v str) (i i64) (n i64)) -> i64
@@ -423,6 +438,11 @@
   ;; FNV-1a over v[i..b) kept in 32 bits.
   (def- fnv ((v str) (i i64) (b i64) (h i64)) -> i64
     (if (fx>= i b) h (fnv v (fx+ i 1) b (fxand (fx* (fxxor h (byte v i)) 16777619) 4294967295))))
+
+  ;; Freezes the parsed memory into an unindexed HtmlRawFrag for internal sanitizer passes.
+  (def- finish-raw ((s str) (m !i64-vec) (strs (pvec str))) -> HtmlRawFrag
+    (let ((root (if (fx= (d/reg m frag) 1) (d/reg m root) (d/reg m doc))))
+      (make-htmlrawfrag s m strs root)))
 
   ;; Freezes the parsed memory into a document after numbering its nodes.
   (def- finish ((s str) (m !i64-vec) (strs (pvec str)) (names (map str i64))) -> HtmlDoc
@@ -484,7 +504,9 @@
              ((m !i64-vec) (d/mem-new (arena-estimate s (htmllimits-nodes lim)) (htmllimits-depth lim) (htmllimits-nodes lim) (htmllimits-attrs lim) (heap-cap)))
              ((m1 !i64-vec) (d/node-new m 0 0 0))
              (docid (d/reg m1 tmp0)))
-        (step s n (d/set-reg m1 doc docid) (strs0) (make-map) 0 -1 -1 -1))))
+        (match (step s n (d/set-reg m1 doc docid) (strs0) (make-map) 0 -1 -1 -1 nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok out) (match out ((OutDoc d) (res/Ok d)) ((OutRaw _) (res/Err "html5: internal parse error"))))))))
 
   ;; Parses a complete document under the default limits.
   (def (html-parse a) ((src a)) -> (res/Result HtmlDoc str)
@@ -499,9 +521,8 @@
       ((plaintext) 4)
       (else 0)))
 
-  ;; Parses an HTML fragment in the context of an element named ctx (HTML namespace, or "svg"/"math" roots), as for
-  ;; innerHTML (13.4). The fragment is the children of the returned document's root element.
-  (def html-parse-fragment-opts ((src str) (ctx str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
+  ;; Shared fragment parser driver returning ParseOut (OutDoc or OutRaw).
+  (def- parse-fragment-impl ((src str) (ctx str) (lim HtmlLimits) (raw? bool)) -> (res/Result ParseOut str)
     (if (fx> (len src) (htmllimits-bytes lim)) (res/Err "html5: input exceeds max-bytes")
       (let* ((s (tok/tok-normalize src)) (n (len s))
              (lc (bytes-ascii-downcase ctx))
@@ -517,7 +538,20 @@
              ((m5 !i64-vec) (d/set-reg (d/set-reg (d/set-reg (d/set-reg m4 frag 1) ctx ce) root root) last 0))
              ((m6 !i64-vec) (d/set-reg m5 tstate (if (fx= cns 0) (context-tstate t0) 0)))
              ((m7 !i64-vec) (if (fx= t0 (tg/tag template)) (tr/tms-push m6 (d/md in-template)) m6)))
-        (step s n (d/reset-mode m7) (strs0) (make-map) 0 -1 -1 -1))))
+        (step s n (d/reset-mode m7) (strs0) (make-map) 0 -1 -1 -1 raw?))))
+
+  ;; Parses an HTML fragment in the context of an element named ctx (HTML namespace, or "svg"/"math" roots), as for
+  ;; innerHTML (13.4). The fragment is the children of the returned document's root element.
+  (def html-parse-fragment-opts ((src str) (ctx str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
+    (match (parse-fragment-impl src ctx lim nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok out) (match out ((OutDoc d) (res/Ok d)) ((OutRaw _) (res/Err "html5: internal parse error"))))))
+
+  ;; Parses an HTML fragment into an unindexed HtmlRawFrag for html5_sanitize (cannot be passed to selector APIs).
+  (def html-parse-fragment-raw ((src str) (ctx str) (lim HtmlLimits)) -> (res/Result HtmlRawFrag str)
+    (match (parse-fragment-impl src ctx lim t)
+      ((res/Err e) (res/Err e))
+      ((res/Ok out) (match out ((OutRaw f) (res/Ok f)) ((OutDoc _) (res/Err "html5: internal parse error"))))))
 
   ;; Parses a fragment in a body context under the default limits.
   (def (html-parse-fragment a) ((src a)) -> (res/Result HtmlDoc str)
@@ -577,12 +611,11 @@
                 ((fx= k 4) (d/ref-str (htmldoc-src doc) (htmldoc-strs doc) (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z)))
                 (t ""))))))
 
-  ;; Returns the name of tag id t0 in doc.
+  ;; Returns the name of tag id t0 in doc (non-tail pvec-ref avoids rt_tail_guard).
   (def- tag-name-of ((doc HtmlDoc) (t0 i64)) -> str
-    (if (fx>= t0 (tg/tag-unknown-base))
+    (if (fx< t0 (tg/tag-unknown-base)) (tg/html-tag-name t0)
       (let ((i (fx- t0 (tg/tag-unknown-base))) (st (htmldoc-strs doc)))
-        (if (fx< i (pvec-len st)) (pvec-ref st i) ""))
-      (tg/html-tag-name t0)))
+        (if (fx< i (pvec-len st)) (let ((r (pvec-ref st i))) (if (stringp r) r "")) ""))))
 
   ;; Returns the namespace of an element: html, svg or mathml.
   (def html-namespace ((doc HtmlDoc) (id int)) -> sym
@@ -701,22 +734,65 @@
             (t (let ((m (htmldoc-mem doc)))
                  (strbuf-to-str (text-walk m (htmldoc-src doc) (htmldoc-strs doc) n (d/nd-get m n first) (strbuf-new 64))))))))
 
-  ;; Builds the 256-byte escape class table: bit 1 escapes in text (& < > and the C2 lead of U+00A0), bit 2 in
-  ;; attribute values (& " < > and C2).
+  ;; Builds the shared 256-byte escape class table:
+  ;; bit 1: serializer text (& < > 0xC2); bit 2: serializer attr (adds ");
+  ;; bit 4: sanitizer text (adds CR); bit 8: sanitizer attr (adds " and CR).
   (defmacro make-esc-lut ()
     (let ((go (lambda (me i acc)
                 (if (= i 256) (bytes-concat (reverse acc))
                   (let ((v (+ (if (or (= i 38) (= i 60) (= i 62) (= i 194)) 1 0)
-                              (if (or (= i 38) (= i 34) (= i 60) (= i 62) (= i 194)) 2 0))))
+                              (if (or (= i 38) (= i 34) (= i 60) (= i 62) (= i 194)) 2 0)
+                              (if (or (= i 38) (= i 60) (= i 62) (= i 194) (= i 13)) 4 0)
+                              (if (or (= i 38) (= i 34) (= i 60) (= i 62) (= i 194) (= i 13)) 8 0))))
                     (me me (+ i 1) (cons (bytes-byte v) acc)))))))
       (go go 0 nil)))
 
-  ;; Returns the static escape class table.
+  ;; Returns the static shared escape class table.
   (def- esc-lut () -> str (make-esc-lut))
 
-  ;; Finds the next byte of x[i..e) with escape class bit cls, or e.
-  (def- esc-end ((x str) (i i64) (e i64) (lut str) (cls i64)) -> i64
-    (if (or (fx>= i e) (fx= (fxand (byte lut (byte x i)) cls) cls)) i (esc-end x (fx+ i 1) e lut cls)))
+  ;; Scalar tail scan for esc-end over x[i..e).
+  (def- esc-end-tail ((x str) (i i64) (e i64) (lut str) (cls i64)) -> i64
+    (if (or (fx>= i e) (fx= (fxand (byte lut (byte x i)) cls) cls)) i (esc-end-tail x (fx+ i 1) e lut cls)))
+
+  ;; Shared 7-byte SWAR scan for HTML serializer and sanitizer escaping (cls: 1 text, 2 attr, 4 san-text, 8 san-attr).
+  ;; Uses bytes-u56-at and exact 0xC2 matching so UTF-8 text stays at full SWAR speed and i64-ctz lands directly on the first hit.
+  (def- esc-end-swar ((x str) (i i64) (e i64) (lut str) (cls i64)) -> i64
+    (if (fx> (fx+ i 7) e)
+      (esc-end-tail x i e lut cls)
+      (let* ((w (bytes-u56-at x i))
+             (m7 36170086419038336)
+             (l7 282578800148737)
+             (x1 (fxxor w 10737994405652006))
+             (x2 (fxxor w 16954728008924220))
+             (x3 (fxxor w 17519885609221694))
+             (x6 (fxxor w 54820287228854978))
+             (h0 (fxor (fxand (fxand (fx- x6 l7) (fxxor -1 x6)) m7)
+                   (fxor (fxand (fxand (fx- x1 l7) (fxxor -1 x1)) m7)
+                     (fxor (fxand (fxand (fx- x2 l7) (fxxor -1 x2)) m7)
+                           (fxand (fxand (fx- x3 l7) (fxxor -1 x3)) m7)))))
+             (h1 (if (fx>= cls 4)
+                   (let ((x5 (fxxor w 3673524401933581)))
+                     (fxor h0 (fxand (fxand (fx- x5 l7) (fxxor -1 x5)) m7)))
+                   h0))
+             (hit (if (or (fx= cls 2) (fx= cls 8))
+                    (let ((x4 (fxxor w 9607679205057058)))
+                      (fxor h1 (fxand (fxand (fx- x4 l7) (fxxor -1 x4)) m7)))
+                    h1)))
+        (if (fx= hit 0)
+          (esc-end-swar x (fx+ i 7) e lut cls)
+          (fx+ i (fxshr (i64-ctz hit) 3))))))
+
+  ;; Finds the next byte of x[i..e) needing escape for cls (1 text, 2 attr, 4 san-text, 8 san-attr), or e.
+  ;; Checks the first two bytes inline so escape-dense runs (e.g. &lt; or <pre><code>) return immediately without SWAR setup.
+  (def html-esc-end ((x str) (i i64) (e i64) (cls i64)) -> i64
+    (let ((lut (esc-lut)))
+      (cond
+        ((fx>= i e) e)
+        ((fx= (fxand (byte lut (byte x i)) cls) cls) i)
+        ((fx>= (fx+ i 1) e) e)
+        ((fx= (fxand (byte lut (byte x (fx+ i 1))) cls) cls) (fx+ i 1))
+        ((fx< (fx- e i) 9) (esc-end-tail x (fx+ i 2) e lut cls))
+        (t (esc-end-swar x (fx+ i 2) e lut cls)))))
 
   ;; Appends x[a..b) into sb without exceeding cap + 1 bytes so oversized nodes fail fast without large allocations.
   (def- push-slice-cap ((sb !strbuf) (x str) (a i64) (b i64) (cap i64)) -> !strbuf
@@ -738,7 +814,7 @@
   ;; stopping as soon as the builder passes cap bytes (callers then report the output limit).
   (def- push-escaped ((sb !strbuf) (x str) (i i64) (e i64) (cls i64) (cap i64)) -> !strbuf
     (if (or (fx>= i e) (fx> (strbuf-len sb) cap)) sb
-      (let* ((j (esc-end x i e (esc-lut) cls))
+      (let* ((j (html-esc-end x i e cls))
              ((sb1 !strbuf) (if (fx> j i) (push-slice-cap sb x i j cap) sb)))
         (if (or (fx>= j e) (fx> (strbuf-len sb1) cap)) sb1
           (let ((c (byte x j)))
@@ -831,9 +907,18 @@
 
   ;; Serializes the children of node (or the node itself when outer? holds) under an output byte cap.
   (def- serialize-node ((doc HtmlDoc) (node i64) (outer? bool) (cap i64)) -> (res/Result str str)
-    (if (not (html-node? doc node)) (res/Err "html5: invalid node handle")
+    (if (not (html-node? doc node))
+      (res/Err "html5: invalid node handle")
       (let* ((m (htmldoc-mem doc))
-             ((sb !strbuf) (strbuf-new 1024))
+             (init-cap
+               (if (fx= node (htmldoc-root doc))
+                 (let ((est (fx+ (len (htmldoc-src doc)) 256)))
+                   (cond
+                     ((fx< est cap) (if (fx< est 1024) 1024 est))
+                     ((fx< cap 67108848) (fx+ cap 16))
+                     (t 67108864)))
+                 1024))
+             ((sb !strbuf) (strbuf-new init-cap))
              ((sb2 !strbuf) (if outer?
                               (ser-outer sb doc m node cap)
                               (ser-walk sb doc m node (d/nd-get m node first) cap))))
