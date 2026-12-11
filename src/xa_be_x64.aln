@@ -233,7 +233,8 @@
 (def xa-be-x64-rt-nogc-p ((rt-name str)) -> bool
   (cond
     ((fx< (len rt-name) 6) nil)
-    ((or (equal rt-name "rt_w1d_in_nursery") (equal rt-name "rt_w1d_vec_writable") (equal rt-name "rt_w1d_hash_seed")) t)
+    ((or (equal rt-name "rt_w1d_in_nursery") (equal rt-name "rt_w1d_vec_writable") (equal rt-name "rt_w1d_hash_seed")
+         (equal rt-name "rt_err_i32_rng") (equal rt-name "rt_err_u8_rng")) t)
     ((xa-be-x64-fpx-soft-nogc-p rt-name) t)
     ((xa-word-rt-nogc-p rt-name) t)
     ((and (fx= (char-code-at rt-name 3) 98) (fx= (char-code-at rt-name 4) 95))
@@ -515,7 +516,9 @@
           ((equal rt-name "rt_clone_thread") 4)
           (t -1)))
     (100 (if (equal rt-name "rt_div2") 2 -1))
-    (101 (if (equal rt-name "rt_equal_bool") 2 -1))
+    (101 (cond ((equal rt-name "rt_equal_bool") 2)
+               ((or (equal rt-name "rt_err_i32_rng") (equal rt-name "rt_err_u8_rng")) 0)
+               (t -1)))
     (102 (cond
            ((equal rt-name "rt_ffi_state_get") 0)
            ((or (equal rt-name "rt_f64_unbox") (equal rt-name "rt_f64_box")

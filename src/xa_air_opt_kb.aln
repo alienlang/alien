@@ -424,16 +424,21 @@
       (t (xa-air-opt-kb-mk nil 0 -1 (- 0 (xa-air-opt-kb-pow2 (fx- w 1))) (- (xa-air-opt-kb-pow2 (fx- w 1)) 1))))))
 
 ;; `(l.load (type i64) s (i 6))` reads the length word of string s: a constant for an `h.const` string whose byte
-;; length slen-m records.
-(def xa-air-opt-kb-load (args slen-m)
+;; length slen-m records. `(l.load (type i64) v (i 3))` on a proven packed vector is non-negative (`[0, 2^50]`).
+(def xa-air-opt-kb-load (args slen-m valtbl)
   (let ((ty (car args))
         (base (nth 1 args))
         (off (nth 2 args)))
-    (if (and (eq (xa-air-v-op-tag ty) 'imm-type) (equal (str (xa-air-v-op-arg1 ty)) "i64")
-             (eq (xa-air-v-op-tag base) 'var) (equal off '(imm-i 6)))
-      (let ((n (get slen-m (xa-air-v-op-arg1 base))))
-        (if (null n) nil (xa-air-opt-kb-k n)))
-      nil)))
+    (cond
+      ((and (eq (xa-air-v-op-tag ty) 'imm-type) (equal (str (xa-air-v-op-arg1 ty)) "i64")
+            (eq (xa-air-v-op-tag base) 'var) (equal off '(imm-i 6)))
+       (let ((n (get slen-m (xa-air-v-op-arg1 base))))
+         (if (null n) nil (xa-air-opt-kb-k n))))
+      ((and (eq (xa-air-v-op-tag ty) 'imm-type) (equal (str (xa-air-v-op-arg1 ty)) "i64")
+            (eq (xa-air-v-op-tag base) 'var) (equal off '(imm-i 3))
+            (xa-air-opt-licm-pvec-kind-p (xa-air-v-val-facts (xa-air-v-op-arg1 base) valtbl)))
+       (xa-air-opt-kb-mk nil 0 2251799813685247 0 1125899906842624))
+      (t nil))))
 
 ;; Abstract value of a `val` constant's word: a fixnum n is n << 3 and nil is 7.
 (def xa-air-opt-kb-hconst (args)
@@ -458,7 +463,7 @@
     ((equal opstr "h.const") (xa-air-opt-kb-hconst args))
     ((equal opstr "l.zext") (xa-air-opt-kb-ext t args valtbl))
     ((equal opstr "l.sext") (xa-air-opt-kb-ext nil args valtbl))
-    ((equal opstr "l.load") (xa-air-opt-kb-load args slen-m))
+    ((equal opstr "l.load") (xa-air-opt-kb-load args slen-m valtbl))
     ((and (equal opstr "call.rt") (pairp args))
      (let ((rtn (xa-air-v-callee-name args)))
        (cond
@@ -726,17 +731,35 @@
 (def xa-air-opt-kb-tails (edges acc)
   (if (null edges) (reverse acc) (xa-air-opt-kb-tails (cdr edges) (cons (cdr (car edges)) acc))))
 
+;; Extract `(lo . hi)` from a `(range lo hi)` fact on a parameter, or nil.
+(def xa-air-opt-kb-param-rng (fs)
+  (cond
+    ((null fs) nil)
+    ((and (pairp (car fs)) (equal (str (car (car fs))) "range")
+          (pairp (cdr (car fs))) (pairp (cddr (car fs)))
+          (numberp (nth 1 (car fs))) (not (f64p (nth 1 (car fs))))
+          (numberp (nth 2 (car fs))) (not (f64p (nth 2 (car fs))))
+          (<= (nth 1 (car fs)) (nth 2 (car fs))))
+     (cons (nth 1 (car fs)) (nth 2 (car fs))))
+    (t (xa-air-opt-kb-param-rng (cdr fs)))))
+
 ;; Abstract values of a block's parameters: the join of the live incoming edges' arguments, or for blocks with
-;; unknown inputs (edges nil) the declared facts (`fix` on a `val` clears the tag bits).
+;; unknown inputs (edges nil) the declared facts (`fix` on a `val` clears the tag bits; `range` narrows [lo, hi]).
 (def xa-air-opt-kb-params (params edges av-m)
   (if (null params)
     av-m
     (let* ((p (car params))
            (j (if (null edges) nil (xa-air-opt-kb-join-heads (cdr edges) (car (car edges)))))
+           (fs (xa-air-v-param-facts p))
            (av (cond
                  ((not (null j)) j)
-                 ((and (equal (str (xa-air-v-param-type p)) "val") (xa-air-v-has-fact-p (xa-air-v-param-facts p) "fix"))
-                  (list nil 0 -8 nil nil))
+                 ((and (equal (str (xa-air-v-param-type p)) "val") (xa-air-v-has-fact-p fs "fix"))
+                  (let ((rg (xa-air-opt-kb-param-rng fs)))
+                    (if (and (not (null rg))
+                             (>= (* (car rg) 8) -9223372036854775808) (<= (* (cdr rg) 8) 9223372036854775807))
+                      (let ((lo8 (* (car rg) 8)) (hi8 (* (cdr rg) 8)))
+                        (xa-air-opt-kb-mk nil 0 (if (>= lo8 0) 9223372036854775800 -8) lo8 hi8))
+                      (list nil 0 -8 nil nil))))
                  (t nil))))
       (xa-air-opt-kb-params (cdr params) (if (null edges) nil (xa-air-opt-kb-tails edges nil))
         (if (null av) av-m (put av-m (xa-air-v-param-name p) av))))))
