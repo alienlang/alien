@@ -1303,8 +1303,9 @@
          (sd (xa-air-ipa-svnm-seed funcs (nth 0 sc) (map) (map) nil)))
     (if (null (nth 2 sd))
       funcs
-      (let ((ok-m (xa-air-ipa-svnm-fixpoint (nth 2 sd) (nth 0 sd) (nth 1 sd) (nth 1 sc) (nth 2 sc) t))
-            (a64-m (xa-air-ipa-svnm-fixpoint (nth 2 sd) (nth 0 sd) (nth 1 sd) (nth 1 sc) (nth 2 sc) nil)))
+      (let* ((a64-m (xa-air-ipa-svnm-fixpoint (nth 2 sd) (nth 0 sd) (nth 1 sd) (nth 1 sc) (nth 2 sc) nil))
+             (ok0 (xa-air-ipa-svnm-fixpoint (nth 2 sd) (nth 0 sd) (nth 1 sd) (nth 1 sc) (nth 2 sc) t))
+             (ok-m (xa-air-ipa-svnm-x64-clean funcs a64-m ok0)))
         (if (and (fx= (map-len ok-m) 0) (fx= (map-len a64-m) 0))
           funcs
           (xa-air-ipa-svnm-apply funcs ok-m a64-m nil))))))

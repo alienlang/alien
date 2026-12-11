@@ -1376,3 +1376,28 @@
          (mod1ty (xa-infer-types-mod mod1f)))
     (xa-be-x64-compile-jit-from-cmod mod1ty symalist jitvbase)))
 
+;; Strictly audited x86-64 pure XMM-to-memory store opcodes (`movsd`/`movupd`/`movss [base+disp], xmm`)
+;; proven against `xa-enc-pfx-xmem-raw` to never write any GPR (`r11`, `b`, `i`) or alter control flow.
+(def- xa-be-x64-lea11-safe-op-p (op)
+  (case op
+    ((96 98 115) t)
+    (else nil)))
+
+;; Eliminate back-to-back identical `(148 11 b i sc d)` (`lea r11, [b + i*2^sc + d]`) across non-GPR stores/FP ops.
+(def- xa-be-x64-dedup-lea11-loop (xs cur acc)
+  (if (null xs) (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 148) (fx>= (xa-list-len ins) 4) (fx= (nth 1 ins) 11) (not (fx= (nth 2 ins) 11)) (not (fx= (nth 3 ins) 11)))
+         (if (equal ins cur)
+           (xa-be-x64-dedup-lea11-loop (cdr xs) cur acc)
+           (xa-be-x64-dedup-lea11-loop (cdr xs) ins (cons ins acc))))
+        ((and (not (null cur)) (xa-be-x64-lea11-safe-op-p op))
+         (xa-be-x64-dedup-lea11-loop (cdr xs) cur (cons ins acc)))
+        (t (xa-be-x64-dedup-lea11-loop (cdr xs) nil (cons ins acc)))))))
+
+;; Drop redundant duplicate `lea r11, [base + idx*sc + disp]` instructions emitted across consecutive scalar FP stores.
+(def xa-be-x64-dedup-lea-r11 (ir)
+  (if (pairp ir) (xa-be-x64-dedup-lea11-loop ir nil nil) ir))
+
+
