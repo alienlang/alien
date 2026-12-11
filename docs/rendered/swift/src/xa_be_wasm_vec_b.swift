@@ -1978,7 +1978,7 @@ private func xaBeWasmGdMatchStruct(_ b_len: Any?, _ v: Any?, _ err: Any?, _ bmap
 }
 
 /// Match ADT guard tail `(b_len -> b_t0 -> b_lo -> b_hi -> ok)` for `v` and `err` (supporting `-O1` `l.ge lfx 8`
-/// and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`); return `(list lfx-or-nil lo_w hi_w ok)` or nil.
+/// and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`/`lv`); return `(list lfx-or-nil lo_w hi_w ok lv-or-nil)` or nil.
 private func xaBeWasmGdMatchAdt(_ b_len: Any?, _ v: Any?, _ err: Any?, _ bmap: Any?, _ uc: Any?) -> Any? {
     let ni = ({
         if (b_len == nil ||
@@ -2011,6 +2011,7 @@ private func xaBeWasmGdMatchAdt(_ b_len: Any?, _ v: Any?, _ err: Any?, _ bmap: A
             (nth(2, nth(1, ta))) == nil &&
             nth(1, nth(2, ta)) == err &&
             (nth(2, nth(2, ta))) == nil)
+        let lvU = (lv != nil ? uc[lv] : 0)
         let lfxRes = ({
             if !(lenOk != nil) {
                 return nil
@@ -2034,10 +2035,14 @@ private func xaBeWasmGdMatchAdt(_ b_len: Any?, _ v: Any?, _ err: Any?, _ bmap: A
                     xaListLen(a2) == 2 &&
                     xaAirVOpTag(nth(0, a2)) == "var" &&
                     xaAirVOpTag(nth(1, a2)) == "imm-i" &&
-                    xaAirVOpArg1(nth(0, ta)) == cl &&
-                    ((uc[lv] == 1 && xaAirVOpArg1(nth(0, a2)) == lfx && xaAirVOpArg1(nth(1, a2)) == 8) ||
-                        (uc[lv] == 2 && xaAirVOpArg1(nth(0, a2)) == lv && xaAirVOpArg1(nth(1, a2)) == 1))) {
-                    return (true, lfx)
+                    xaAirVOpArg1(nth(0, ta)) == cl) {
+                    if (xaAirVOpArg1(nth(0, a2)) == lfx && xaAirVOpArg1(nth(1, a2)) == 8 && lvU >= 1) {
+                        return (lfx, (lvU > 1 ? lv : nil))
+                    } else if (xaAirVOpArg1(nth(0, a2)) == lv && xaAirVOpArg1(nth(1, a2)) == 1 && lvU >= 2) {
+                        return (lfx, (lvU > 2 ? lv : nil))
+                    } else {
+                        return nil
+                    }
                 } else {
                     return nil
                 }
@@ -2046,7 +2051,7 @@ private func xaBeWasmGdMatchAdt(_ b_len: Any?, _ v: Any?, _ err: Any?, _ bmap: A
                 let cl = xaBeWasmGdDst(i1)
                 let a1 = xaAirInstArgs(i1)
                 if (cl != nil &&
-                    uc[lv] == 1 &&
+                    lvU >= 1 &&
                     uc[cl] == 1 &&
                     String(xaAirInstOp(i1)) == "l.ge" &&
                     xaListLen(a1) == 2 &&
@@ -2055,14 +2060,15 @@ private func xaBeWasmGdMatchAdt(_ b_len: Any?, _ v: Any?, _ err: Any?, _ bmap: A
                     xaAirVOpTag(nth(1, a1)) == "imm-i" &&
                     xaAirVOpArg1(nth(1, a1)) == 1 &&
                     xaAirVOpArg1(nth(0, ta)) == cl) {
-                    return (true, nil)
+                    return (nil, (lvU > 1 ? lv : nil))
                 } else {
                     return nil
                 }
             }
         }())
         if lfxRes != nil {
-            let lfx = lfxRes.1
+            let lfx = lfxRes.0
+            let liveLv = lfxRes.1
             let bt0 = bmap[nth(1, nth(1, ta))]
             if (bt0 != nil &&
                 xaAirBlkParams(bt0) == nil &&
@@ -2185,7 +2191,7 @@ private func xaBeWasmGdMatchAdt(_ b_len: Any?, _ v: Any?, _ err: Any?, _ bmap: A
                                 bmap,
                                 uc
                             ) != nil) {
-                            return [lfx, lo_w, hi_w, ok]
+                            return [lfx, lo_w, hi_w, ok, liveLv]
                         } else {
                             return nil
                         }
@@ -2495,6 +2501,7 @@ private func xaBeWasmGdOutlineBlks(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ bmap:
                 )
             } else if adtM != nil {
                 let lfx0 = nth(0, adtM)
+                let liveLv = nth(4, adtM)
                 let fr = (lfx0 == nil ? xaBeWasmGdFresh("__wgd_", vt, uc, nid) : (lfx0, nid))
                 let dvar = fr.0
                 let vt1 = (lfx0 == nil ? vt.merging([dvar: [dvar, "i64", nil]]) { _, new in new } : vt)
@@ -2508,6 +2515,20 @@ private func xaBeWasmGdOutlineBlks(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ bmap:
                     tsrc,
                     nil
                 ), p0)
+                let p2 = ({
+                    if liveLv == nil {
+                        return p1
+                    } else {
+                        return (xaAirMkInst(
+                            [[liveLv, "i64"]],
+                            "l.load",
+                            [["imm-type", "i64"], ["var", v], ["imm-i", 3]],
+                            nil,
+                            tsrc,
+                            nil
+                        ), p1)
+                    }
+                }())
                 return xaBeWasmGdOutlineBlks(
                     blks,
                     bi + 1,
@@ -2521,7 +2542,7 @@ private func xaBeWasmGdOutlineBlks(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ bmap:
                         xaAirBlkId(b),
                         bn,
                         xaAirBlkParams(b),
-                        xaAirListToVec(reverse(p1)),
+                        xaAirListToVec(reverse(p2)),
                         xaAirMkTerm("jump", [["blk-ref", nth(3, adtM), nil]], tsrc, nil),
                         xaAirBlkAttrs(b)
                     ), acc)

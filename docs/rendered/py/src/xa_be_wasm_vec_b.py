@@ -2119,7 +2119,7 @@ def xa_be_wasm_gd_match_struct(b_len, v, err, bmap, uc):
             return None
 
 # Match ADT guard tail `(b_len -> b_t0 -> b_lo -> b_hi -> ok)` for `v` and `err` (supporting `-O1` `l.ge lfx 8`
-# and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`); return `(list lfx-or-nil lo_w hi_w ok)` or nil.
+# and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`/`lv`); return `(list lfx-or-nil lo_w hi_w ok lv-or-nil)` or nil.
 # local
 def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
     ni = (
@@ -2177,6 +2177,7 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
             if al_truthy(lv)
             else None
         )
+        lv_u = (uc.get(lv) if al_truthy(lv) else 0)
         lfx_res = (None if (not al_truthy(len_ok)) else ((
             lambda i1:
                 (
@@ -2190,7 +2191,11 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                                                 (
                                                     lambda a2:
                                                         (
-                                                            cons(True, lfx)
+                                                            (cons(lfx, (lv if (lv_u > 1) else None)) if (al_equal(xa_air_v_op_arg1(nth(0, a2)), lfx) and
+                                                                al_equal(xa_air_v_op_arg1(nth(1, a2)), 8) and
+                                                                (lv_u >= 1)) else (cons(lfx, (lv if (lv_u > 2) else None)) if (al_equal(xa_air_v_op_arg1(nth(0, a2)), lv) and
+                                                                al_equal(xa_air_v_op_arg1(nth(1, a2)), 1) and
+                                                                (lv_u >= 2)) else None))
                                                             if (al_truthy(lfx) and
                                                                 al_truthy(cl) and
                                                                 al_equal(uc.get(cl), 1) and
@@ -2204,13 +2209,7 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                                                                 al_num_eq(xa_list_len(a2), 2) and
                                                                 al_eq(xa_air_v_op_tag(nth(0, a2)), sym("var")) and
                                                                 al_eq(xa_air_v_op_tag(nth(1, a2)), sym("imm-i")) and
-                                                                al_equal(xa_air_v_op_arg1(nth(0, ta)), cl) and
-                                                                ((al_equal(uc.get(lv), 1) and
-                                                                        al_equal(xa_air_v_op_arg1(nth(0, a2)), lfx) and
-                                                                        al_equal(xa_air_v_op_arg1(nth(1, a2)), 8)) or
-                                                                    (al_equal(uc.get(lv), 2) and
-                                                                        al_equal(xa_air_v_op_arg1(nth(0, a2)), lv) and
-                                                                        al_equal(xa_air_v_op_arg1(nth(1, a2)), 1))))
+                                                                al_equal(xa_air_v_op_arg1(nth(0, ta)), cl))
                                                             else None
                                                         )
                                                 )(xa_air_inst_args(i2))
@@ -2225,9 +2224,9 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                         (
                             lambda a1:
                                 (
-                                    cons(True, None)
+                                    cons(None, (lv if (lv_u > 1) else None))
                                     if (al_truthy(cl) and
-                                        al_equal(uc.get(lv), 1) and
+                                        (lv_u >= 1) and
                                         al_equal(uc.get(cl), 1) and
                                         al_equal(str(xa_air_inst_op(i1)), "l.ge") and
                                         al_num_eq(xa_list_len(a1), 2) and
@@ -2242,7 +2241,8 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                 )(xa_be_wasm_gd_dst(i1))
         )(xa_air_v_inst_at(is_, 1))))
         if (not (lfx_res is None)):
-            lfx = tail(lfx_res)
+            lfx = head(lfx_res)
+            live_lv = tail(lfx_res)
             bt0 = bmap.get(nth(1, nth(1, ta)))
             if ((not (bt0 is None)) and
                 (xa_air_blk_params(bt0) is None) and
@@ -2382,7 +2382,7 @@ def xa_be_wasm_gd_match_adt(b_len, v, err, bmap, uc):
                                 bmap,
                                 uc
                             ))):
-                            return [lfx, lo_w, hi_w, ok]
+                            return [lfx, lo_w, hi_w, ok, live_lv]
                         else:
                             return None
                     else:
@@ -2656,6 +2656,7 @@ def xa_be_wasm_gd_outline_blks(blks, bi, nb, bmap, uc, dm, vt, nid, acc):
                 ))
             elif (not (adt_m is None)):
                 lfx0 = nth(0, adt_m)
+                live_lv = nth(4, adt_m)
                 fr = (xa_be_wasm_gd_fresh("__wgd_", vt, uc, nid) if (lfx0 is None) else cons(lfx0, nid))
                 dvar = head(fr)
                 vt1 = (map_put(vt, dvar, [dvar, "i64", None]) if (lfx0 is None) else vt)
@@ -2677,12 +2678,27 @@ def xa_be_wasm_gd_outline_blks(blks, bi, nb, bmap, uc, dm, vt, nid, acc):
                     ),
                     p0
                 )
+                p2 = (
+                    p1
+                    if (live_lv is None)
+                    else cons(
+                        xa_air_mk_inst(
+                            [[live_lv, "i64"]],
+                            "l.load",
+                            [[sym("imm-type"), "i64"], [sym("var"), v], [sym("imm-i"), 3]],
+                            None,
+                            tsrc,
+                            None
+                        ),
+                        p1
+                    )
+                )
                 return xa_be_wasm_gd_outline_blks(blks, al_wrap((bi + 1)), nb, bmap, uc, dm, vt1, nid1, cons(
                     xa_air_mk_blk(
                         xa_air_blk_id(b),
                         bn,
                         xa_air_blk_params(b),
-                        xa_air_list_to_vec(reverse(p1)),
+                        xa_air_list_to_vec(reverse(p2)),
                         xa_air_mk_term("jump", [[sym("blk-ref"), nth(3, adt_m), None]], tsrc, None),
                         xa_air_blk_attrs(b)
                     ),

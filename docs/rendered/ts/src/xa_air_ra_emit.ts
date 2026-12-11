@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 157 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4511,5 +4511,104 @@ export function xaAirRaBenchSuite(): unknown {
     [sym("stress-x64"), bStressX64],
     [sym("stress-a64"), bStressA64]
   ];
+}
+
+/** Removes the occupancy entry for `vid` from `occ`. */
+// local
+function xaAirRaOccDropVid(occ: unknown, vid: bigint, acc: unknown): unknown {
+  if ((occ === null)) {
+    return reverse(acc);
+  } else if ((al_vec_ref(tail(tail(head(occ))), 0n) === vid)) {
+    return xaRevPrepend(acc, tail(occ));
+  } else {
+    return xaAirRaOccDropVid(tail(occ), vid, cons(head(occ), acc));
+  }
+}
+
+/** True when any vreg in `ps` is currently assigned register name `reg-s` in `loc-map`. */
+// local
+function xaAirRaRecoalHasRegP(ps: unknown, regS: unknown, locMap: unknown): unknown {
+  if ((ps === null)) {
+    return null;
+  } else if (al_equal((locMap.get(head(ps)) ?? null), regS)) {
+    return true;
+  } else {
+    return xaAirRaRecoalHasRegP(tail(ps), regS, locMap);
+  }
+}
+
+/** First already-used eligible register of an `eout` partner `ps` (distinct from `cur`) that fits `rs` without soft hit. */
+// local
+function xaAirRaRecoalPick(ps: unknown, cur: bigint, elig: unknown, occ: unknown, rs: unknown, softv: unknown, vid: bigint, locMap: unknown, idxM: unknown): unknown {
+  if ((ps === null)) {
+    return -1n;
+  } else {
+    const l = (locMap.get(head(ps)) ?? null);
+    const r = (stringp(l) ? (idxM.get(l) ?? null) : null);
+    if (((!(r === null)) &&
+      (!(r === cur)) &&
+      (!((elig & al_wrap((1n << (r & 63n)))) === 0n)) &&
+      al_truthy(xaAirRaLxFitsAllP(al_vec_ref(occ, r), rs)) &&
+      ((softv === null) ||
+        (al_vec_ref(softv, r) === null) ||
+        (!(al_truthy(xaAirRaSoftHitP(al_vec_ref(softv, r), vid, rs))))))) {
+      return r;
+    } else {
+      return xaAirRaRecoalPick(tail(ps), cur, elig, occ, rs, softv, vid, locMap, idxM);
+    }
+  }
+}
+
+/**
+ * Post-eviction edge-copy re-coalescing: moves non-fixed, untied intervals into an already-used partner register that
+ * freed up after later eviction (or was allocated later in RPO), eliminating edge moves at zero extra callee-save cost.
+ */
+export function xaAirRaLxRecoalLoop(ivs: unknown, cx: unknown, locMap: unknown, occ: unknown, used: bigint): unknown {
+  if ((ivs === null)) {
+    return locMap;
+  } else {
+    const iv = head(ivs);
+    const vid = al_vec_ref(iv, 0n);
+    const eout = xaAirRaIvEout(iv);
+    const curS = (
+      ((!(eout === null)) &&
+        (al_vec_ref(iv, 2n) >= 0n) &&
+        (al_vec_ref(iv, 6n) === null) &&
+        (al_vec_ref(iv, 7n) === null) &&
+        (xaAirRaIvTied2(iv) === null) &&
+        (xaAirRaIvCroot(iv) === null) &&
+        (!(al_vec_ref(cx, 13n)).has(vid)))
+        ? (locMap.get(vid) ?? null)
+        : null
+    );
+    if (((!stringp(curS)) ||
+      al_truthy(xaAirRaRecoalHasRegP(xaAirRaIvEin(iv), curS, locMap)) ||
+      al_truthy(xaAirRaRecoalHasRegP(eout, curS, locMap)) ||
+      ((al_len(cx) > 16n) &&
+        al_truthy(xaAirRaRecoalHasRegP(((al_vec_ref(cx, 16n)).get(vid) ?? null), curS, locMap))))) {
+      return xaAirRaLxRecoalLoop(tail(ivs), cx, locMap, occ, used);
+    } else {
+      const code = xaAirRaLxCandCode(iv, al_vec_ref(cx, 3n));
+      const cur = ((al_vec_ref(cx, 5n)).get(curS) ?? null);
+      const rs = xaAirRaIvRanges(iv);
+      const elig = (
+        ((code === null) || (cur === null))
+          ? 0n
+          : (xaAirRaBmAndnot(al_vec_ref(al_vec_ref(cx, 7n), code), xaAirRaLxClobMask(iv, cx)) & used)
+      );
+      const r = (
+        (elig === 0n)
+          ? -1n
+          : xaAirRaRecoalPick(eout, cur, elig, occ, rs, al_vec_ref(cx, 11n), vid, locMap, al_vec_ref(cx, 5n))
+      );
+      if ((r < 0n)) {
+        return xaAirRaLxRecoalLoop(tail(ivs), cx, locMap, occ, used);
+      } else {
+        const occ1 = vecSet(occ, cur, xaAirRaOccDropVid(al_vec_ref(occ, cur), vid, null));
+        const occ2 = vecSet(occ1, r, cons(cons(al_vec_ref(iv, 3n), cons(rs, iv)), al_vec_ref(occ1, r)));
+        return xaAirRaLxRecoalLoop(tail(ivs), cx, mapPut(locMap, vid, al_vec_ref(al_vec_ref(cx, 4n), r)), occ2, used);
+      }
+    }
+  }
 }
 

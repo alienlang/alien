@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 238 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6860,5 +6860,204 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Multi-block interval-construction entry point wrapping `xa-air-ra-build-intervals-core`.
 [[nodiscard]] AlVal xa_air_ra_build_intervals(auto mfn, auto order, auto live_in, auto live_out) {
   return xa_air_ra_build_intervals_core(mfn, order, live_in, live_out, nullptr);
+}
+
+/// Active positions of ascending ranges `rs` within [from-s, lim], ignoring cold-tail positions past `lim` for hot values.
+// local
+[[nodiscard]] int64_t xa_air_ra_ranges_len_lim(auto rs, int64_t from_s, int64_t lim, int64_t acc) {
+  if (al_is_null(rs)) {
+    return acc;
+  } else {
+    const auto r = al_head(rs);
+    const auto lo0 = al_head(r);
+    const auto hi0 = al_tail(r);
+    if (lo0 > lim) {
+      return acc;
+    } else if (hi0 < from_s) {
+      return xa_air_ra_ranges_len_lim(al_tail(rs), from_s, lim, acc);
+    } else {
+      const auto lo = al_if((lo0 < from_s), [&]() { return from_s; }, [&]() { return lo0; });
+      const auto hi = al_if((hi0 > lim), [&]() { return lim; }, [&]() { return hi0; });
+      return xa_air_ra_ranges_len_lim(
+        al_tail(rs),
+        from_s,
+        lim,
+        al_fx_add(acc, al_fx_add(al_fx_sub(hi, lo), int64_t{1}))
+      );
+    }
+  }
+}
+
+/// Hot active register-time of `rs` from `from-s` onward: clamps at `hot-end` for hot intervals, full length for cold ones.
+[[nodiscard]] int64_t xa_air_ra_ranges_len_hot(auto rs, int64_t from_s, int64_t hot_end) {
+  if ((hot_end >= int64_t{0}) && (from_s <= hot_end)) {
+    return xa_air_ra_ranges_len_lim(rs, from_s, hot_end, int64_t{0});
+  } else {
+    return xa_air_ra_ranges_len_from(rs, from_s, int64_t{0});
+  }
+}
+
+/// Collects all unexpired occupancy records in `occ` whose live ranges intersect `rs`.
+[[nodiscard]] AlVal xa_air_ra_lx_conflicts(auto occ, auto rs, int64_t s, auto acc) {
+  if (al_is_null(occ)) {
+    return acc;
+  } else if ((al_head(al_head(occ)) >= s) &&
+    al_truthy(xa_air_ra_ranges_meet_p(al_head(al_tail(al_head(occ))), rs))) {
+    return xa_air_ra_lx_conflicts(al_tail(occ), rs, s, al_cons(al_head(occ), acc));
+  } else {
+    return xa_air_ra_lx_conflicts(al_tail(occ), rs, s, acc);
+  }
+}
+
+/// Sums total weight, remaining hot active length from `s`, and max span end across conflicting occupants of `occ`.
+// local
+[[nodiscard]] AlVal xa_air_ra_evict_many_loop(auto occ, auto rs, int64_t s, int64_t hot_end, auto weight_m, int64_t wsum, int64_t lsum, int64_t mend) {
+  if (al_is_null(occ)) {
+    return std::vector<AlVal>{wsum, lsum, mend};
+  } else if ((al_head(al_head(occ)) >= s) &&
+    al_truthy(xa_air_ra_ranges_meet_p(al_head(al_tail(al_head(occ))), rs))) {
+    const auto ent = al_head(occ);
+    const auto other = al_tail(al_tail(ent));
+    const auto w = xa_air_ra_iv_weight(al_at_c<0>(other), weight_m);
+    const auto rl = xa_air_ra_ranges_len_hot(al_head(al_tail(ent)), s, hot_end);
+    return xa_air_ra_evict_many_loop(
+      al_tail(occ),
+      rs,
+      s,
+      hot_end,
+      weight_m,
+      al_fx_add(wsum, w),
+      al_fx_add(lsum, rl),
+      xa_air_ra_max2(mend, al_head(ent))
+    );
+  } else {
+    return xa_air_ra_evict_many_loop(al_tail(occ), rs, s, hot_end, weight_m, wsum, lsum, mend);
+  }
+}
+
+/// Multi-occupant eviction score for `occ` (only called on `'many` conflicts); returns `(density . max-end)` or nil.
+[[nodiscard]] AlVal xa_air_ra_evict_many(auto occ, auto rs, int64_t s, int64_t hot_end, int64_t iv_d, int64_t iv_w, auto weight_m) {
+  const auto sm = xa_air_ra_evict_many_loop(
+    occ,
+    rs,
+    s,
+    hot_end,
+    weight_m,
+    int64_t{0},
+    int64_t{0},
+    int64_t{-1}
+  );
+  const auto ws = al_at_c<0>(sm);
+  const auto ow = xa_air_ra_density_len(ws, al_at_c<1>(sm));
+  if ((ws < iv_w) && (ow < iv_d)) {
+    return al_cons(ow, al_at_c<2>(sm));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Fallback step of `xa-air-ra-lx-find-evict` checking `'many` conflicts before advancing to `(cdr cands)`.
+// local
+[[nodiscard]] AlVal xa_air_ra_lx_find_evict_rest(auto ent, auto i, auto cands, auto active, auto rs, auto s, auto cm, auto hot_end, auto iv_len, auto iv_d, auto iv_w, auto weight_m, auto best, auto best_w, auto best_end) {
+  const auto sc = [&]() -> AlVal {
+    if (al_eq(ent, al_sym("many"))) {
+      return xa_air_ra_evict_many(
+        al_vec_ref(active, i),
+        rs,
+        al_narrow<int64_t>(s),
+        al_narrow<int64_t>(hot_end),
+        al_narrow<int64_t>(iv_d),
+        al_narrow<int64_t>(iv_w),
+        weight_m
+      );
+    } else {
+      return nullptr;
+    }
+  }();
+  if ((!al_is_null(sc)) &&
+    ((best < int64_t{0}) ||
+      (al_head(sc) < best_w) ||
+      ((al_head(sc) == best_w) && (al_tail(sc) > best_end)))) {
+    return xa_air_ra_lx_find_evict(
+      al_tail(cands),
+      active,
+      rs,
+      s,
+      cm,
+      hot_end,
+      iv_len,
+      iv_d,
+      iv_w,
+      weight_m,
+      i,
+      al_head(sc),
+      al_tail(sc)
+    );
+  } else {
+    return xa_air_ra_lx_find_evict(
+      al_tail(cands),
+      active,
+      rs,
+      s,
+      cm,
+      hot_end,
+      iv_len,
+      iv_d,
+      iv_w,
+      weight_m,
+      best,
+      best_w,
+      best_end
+    );
+  }
+}
+
+/// Removes all conflicting occupancy records `confs` from `loc-map` and `occ` and prepends their intervals to `spills`.
+[[nodiscard]] AlVal xa_air_ra_lx_evict_drop(auto confs, auto loc_map, auto occ, auto spills) {
+  if (al_is_null(confs)) {
+    return std::vector<AlVal>{loc_map, occ, spills};
+  } else {
+    const auto ent = al_head(confs);
+    const auto other = al_tail(al_tail(ent));
+    return xa_air_ra_lx_evict_drop(
+      al_tail(confs),
+      al_del(loc_map, al_at_c<0>(other)),
+      xa_air_ra_occ_drop(occ, ent, nullptr),
+      al_cons(other, spills)
+    );
+  }
+}
+
+/// Attempts to relocate an un-coalesced lone occupant of fixed register `fi` into a free caller-saved or already-used
+/// register (zero new callee saves); returns `(list fi ent r)` or nil.
+[[nodiscard]] AlVal xa_air_ra_lx_reloc_fixed(int64_t fi, auto rs, int64_t s, auto cx, auto active, auto pm, int64_t used) {
+  const auto ent = xa_air_ra_lx_conflict(al_vec_ref(active, fi), rs, s, nullptr);
+  if (!al_is_pair(ent)) {
+    return nullptr;
+  } else {
+    const auto v = al_tail(al_tail(ent));
+    if ((al_at_c<2>(v) < int64_t{0}) ||
+      (!al_is_null(al_at_c<6>(v))) ||
+      (!al_is_null(xa_air_ra_iv_ein(v))) ||
+      (!al_is_null(xa_air_ra_iv_eout(v))) ||
+      (!al_is_null(xa_air_ra_iv_croot(v)))) {
+      return nullptr;
+    } else {
+      const auto code = xa_air_ra_lx_cand_code(v, al_at_c<3>(cx));
+      if (al_is_null(code)) {
+        return nullptr;
+      } else {
+        const auto vc = al_vec_ref(al_at_c<6>(cx), code);
+        const auto vrs = al_head(al_tail(ent));
+        const auto vcm = al_if(((code == int64_t{1}) && al_has(al_at_c<13>(cx), xa_air_ra_iv_class(v))), [&]() { return (xa_air_ra_lx_clob_mask(v, cx) | al_at_c<0>(al_at_c<7>(cx))); }, [&]() { return xa_air_ra_lx_clob_mask(v, cx); });
+        const auto r = xa_air_ra_lx_reloc_pick(vc, fi, v, vrs, vcm, active, pm, (used | al_at_c<10>(cx)), true);
+        if (r >= int64_t{0}) {
+          return al_list(fi, ent, r);
+        } else {
+          return nullptr;
+        }
+      }
+    }
+  }
 }
 

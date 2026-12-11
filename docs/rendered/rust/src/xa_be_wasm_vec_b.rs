@@ -2194,7 +2194,7 @@ fn xa_be_wasm_gd_match_struct(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) 
 }
 
 /// Match ADT guard tail `(b_len -> b_t0 -> b_lo -> b_hi -> ok)` for `v` and `err` (supporting `-O1` `l.ge lfx 8`
-/// and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`); return `(list lfx-or-nil lo_w hi_w ok)` or nil.
+/// and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`/`lv`); return `(list lfx-or-nil lo_w hi_w ok lv-or-nil)` or nil.
 // local
 fn xa_be_wasm_gd_match_adt(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) -> Val {
     let ni = if (b_len.is_none() ||
@@ -2252,6 +2252,7 @@ fn xa_be_wasm_gd_match_adt(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) -> 
         } else {
             None
         };
+        let lv_u = (if al_truthy(&(lv)) { uc.get(lv) } else { 0 });
         let lfx_res = (if (!al_truthy(&(len_ok))) { None } else { (if (ni == 3) { {
             let i1 = xa_air_v_inst_at(is, 1);
             let i2 = xa_air_v_inst_at(is, 2);
@@ -2272,14 +2273,14 @@ fn xa_be_wasm_gd_match_adt(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) -> 
                 (xa_list_len(a2) == 2) &&
                 al_eq(xa_air_v_op_tag(nth(0, a2)), sym("var")) &&
                 al_eq(xa_air_v_op_tag(nth(1, a2)), sym("imm-i")) &&
-                (xa_air_v_op_arg1(nth(0, ta)) == cl) &&
-                (((uc.get(lv) == 1) &&
-                        (xa_air_v_op_arg1(nth(0, a2)) == lfx) &&
-                        (xa_air_v_op_arg1(nth(1, a2)) == 8)) ||
-                    ((uc.get(lv) == 2) &&
-                        (xa_air_v_op_arg1(nth(0, a2)) == lv) &&
-                        (xa_air_v_op_arg1(nth(1, a2)) == 1)))) {
-                cons(true, lfx)
+                (xa_air_v_op_arg1(nth(0, ta)) == cl)) {
+                if ((xa_air_v_op_arg1(nth(0, a2)) == lfx) && (xa_air_v_op_arg1(nth(1, a2)) == 8) && (lv_u >= 1)) {
+                    cons(lfx, (if (lv_u > 1) { lv } else { None }))
+                } else if ((xa_air_v_op_arg1(nth(0, a2)) == lv) && (xa_air_v_op_arg1(nth(1, a2)) == 1) && (lv_u >= 2)) {
+                    cons(lfx, (if (lv_u > 2) { lv } else { None }))
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -2288,7 +2289,7 @@ fn xa_be_wasm_gd_match_adt(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) -> 
             let cl = xa_be_wasm_gd_dst(i1);
             let a1 = xa_air_inst_args(i1);
             if (al_truthy(&(cl)) &&
-                (uc.get(lv) == 1) &&
+                (lv_u >= 1) &&
                 (uc.get(cl) == 1) &&
                 (xa_air_inst_op(i1).to_string() == "l.ge") &&
                 (xa_list_len(a1) == 2) &&
@@ -2297,13 +2298,14 @@ fn xa_be_wasm_gd_match_adt(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) -> 
                 al_eq(xa_air_v_op_tag(nth(1, a1)), sym("imm-i")) &&
                 (xa_air_v_op_arg1(nth(1, a1)) == 1) &&
                 (xa_air_v_op_arg1(nth(0, ta)) == cl)) {
-                cons(true, None)
+                cons(None, (if (lv_u > 1) { lv } else { None }))
             } else {
                 None
             }
         } }) });
         if (!lfx_res.is_none()) {
-            let lfx = tail(lfx_res);
+            let lfx = head(lfx_res);
+            let live_lv = tail(lfx_res);
             let bt0 = bmap.get(nth(1, nth(1, ta)));
             if ((!bt0.is_none()) &&
                 xa_air_blk_params(bt0).is_none() &&
@@ -2437,7 +2439,7 @@ fn xa_be_wasm_gd_match_adt(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) -> 
                                 bmap,
                                 uc
                             )))) {
-                            vec![lfx, lo_w, hi_w, ok]
+                            vec![lfx, lo_w, hi_w, ok, live_lv]
                         } else {
                             None
                         }
@@ -2769,6 +2771,7 @@ fn xa_be_wasm_gd_outline_blks(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, d
                 ))
             } else if (!adt_m.is_none()) {
                 let lfx0 = nth(0, adt_m);
+                let live_lv = nth(4, adt_m);
                 let fr = (if lfx0.is_none() { xa_be_wasm_gd_fresh("__wgd_", vt, uc, nid) } else { cons(lfx0, nid) });
                 let dvar = head(fr);
                 let vt1 = (if lfx0.is_none() { map_put(vt, dvar, vec![dvar, "i64", None]) } else { vt });
@@ -2790,12 +2793,27 @@ fn xa_be_wasm_gd_outline_blks(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, d
                     ),
                     p0
                 );
+                let p2 = if live_lv.is_none() {
+                    p1
+                } else {
+                    cons(
+                        xa_air_mk_inst(
+                            vec![vec![live_lv, "i64"]],
+                            "l.load",
+                            vec![vec![sym("imm-type"), "i64"], vec![sym("var"), v], vec![sym("imm-i"), 3]],
+                            None,
+                            tsrc,
+                            None
+                        ),
+                        p1
+                    )
+                };
                 xa_be_wasm_gd_outline_blks(blks, al_wrap((bi + 1)), nb, bmap, uc, dm, vt1, nid1, cons(
                     xa_air_mk_blk(
                         xa_air_blk_id(b),
                         bn,
                         xa_air_blk_params(b),
-                        xa_air_list_to_vec(reverse(p1)),
+                        xa_air_list_to_vec(reverse(p2)),
                         xa_air_mk_term("jump", vec![vec![sym("blk-ref"), nth(3, adt_m), None]], tsrc, None),
                         xa_air_blk_attrs(b)
                     ),

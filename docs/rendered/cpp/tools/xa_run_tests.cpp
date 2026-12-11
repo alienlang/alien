@@ -4930,6 +4930,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         xrt_aln_script(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", nullptr),
         env_s,
       }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "ra-coalesce-loop-spills",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "racoal",
+        xrt_aln_script(repo, "tests/multi_target/ra_coalesce_loop_spills_test.aln", nullptr),
+        env_s,
+      }
     )
   );
 }

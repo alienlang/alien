@@ -1006,15 +1006,19 @@ fun xaBeX64SteadySelftest(cmod0: Any?): Any? {
         listOf(1L, 5L, 4L),
         listOf(20L, 0L),
         listOf(18L, 3L),
-        listOf(9L, "rt_str_range_to_sym"),
+        listOf(9L, "rt_b_cons"),
         listOf(2L, 3L, 5L, -16L),
         listOf(1L, 4L, 5L),
         listOf(19L, 5L),
         listOf(21L)
     )
     val rtcOut = xaBeX64RtTailcall(rtcIn, null)
-    val rtcOk = (reverse(rtcOut).first == listOf(7L, "rt_str_range_to_sym") &&
+    val rtcOk = (reverse(rtcOut).first == listOf(7L, "rt_b_cons") &&
         !(xaBeX64IrHasOpP(rtcOut, 9L) != null) &&
+        xaBeX64RtTailcall(
+            listOf(listOf(9L, "rt_b_vec_ref"), listOf(1L, 4L, 5L), listOf(19L, 5L), listOf(21L)),
+            null
+        ) == listOf(listOf(9L, "rt_b_vec_ref"), listOf(1L, 4L, 5L), listOf(19L, 5L), listOf(21L)) &&
         xaBeX64RtTailcall(
             listOf(listOf(9L, "rt_b_custom_unknown"), listOf(1L, 4L, 5L), listOf(19L, 5L), listOf(21L)),
             null

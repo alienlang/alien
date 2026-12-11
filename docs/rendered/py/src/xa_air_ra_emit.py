@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 153 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4229,4 +4229,89 @@ def xa_air_ra_bench_suite():
         [sym("stress-x64"), b_stress_x64],
         [sym("stress-a64"), b_stress_a64]
     ]
+
+# Removes the occupancy entry for `vid` from `occ`.
+# local
+def xa_air_ra_occ_drop_vid(occ, vid: int, acc):
+    if (occ is None):
+        return reverse(acc)
+    elif al_num_eq(tail(tail(head(occ)))[0], vid):
+        return xa_rev_prepend(acc, tail(occ))
+    else:
+        return xa_air_ra_occ_drop_vid(tail(occ), vid, cons(head(occ), acc))
+
+# True when any vreg in `ps` is currently assigned register name `reg-s` in `loc-map`.
+# local
+def xa_air_ra_recoal_has_reg_p(ps, reg_s, loc_map):
+    if (ps is None):
+        return None
+    elif al_equal(loc_map.get(head(ps)), reg_s):
+        return True
+    else:
+        return xa_air_ra_recoal_has_reg_p(tail(ps), reg_s, loc_map)
+
+# First already-used eligible register of an `eout` partner `ps` (distinct from `cur`) that fits `rs` without soft hit.
+# local
+def xa_air_ra_recoal_pick(ps, cur: int, elig, occ, rs, softv, vid: int, loc_map, idx_m):
+    if (ps is None):
+        return -1
+    else:
+        l = loc_map.get(head(ps))
+        r = (idx_m.get(l) if stringp(l) else None)
+        if ((not (r is None)) and
+            (not al_num_eq(r, cur)) and
+            (not al_num_eq((elig & al_wrap((1 << (r & 63)))), 0)) and
+            al_truthy(xa_air_ra_lx_fits_all_p(al_vec_ref(occ, r), rs)) and
+            ((softv is None) or
+                (al_vec_ref(softv, r) is None) or
+                (not al_truthy(xa_air_ra_soft_hit_p(al_vec_ref(softv, r), vid, rs))))):
+            return r
+        else:
+            return xa_air_ra_recoal_pick(tail(ps), cur, elig, occ, rs, softv, vid, loc_map, idx_m)
+
+# Post-eviction edge-copy re-coalescing: moves non-fixed, untied intervals into an already-used partner register that
+# freed up after later eviction (or was allocated later in RPO), eliminating edge moves at zero extra callee-save cost.
+def xa_air_ra_lx_recoal_loop(ivs, cx, loc_map, occ, used: int):
+    if (ivs is None):
+        return loc_map
+    else:
+        iv = head(ivs)
+        vid = iv[0]
+        eout = xa_air_ra_iv_eout(iv)
+        cur_s = (
+            loc_map.get(vid)
+            if ((not (eout is None)) and
+                (iv[2] >= 0) and
+                (iv[6] is None) and
+                (iv[7] is None) and
+                (xa_air_ra_iv_tied2(iv) is None) and
+                (xa_air_ra_iv_croot(iv) is None) and
+                (not (vid in cx[13])))
+            else None
+        )
+        if ((not stringp(cur_s)) or
+            al_truthy(xa_air_ra_recoal_has_reg_p(xa_air_ra_iv_ein(iv), cur_s, loc_map)) or
+            al_truthy(xa_air_ra_recoal_has_reg_p(eout, cur_s, loc_map)) or
+            ((al_len(cx) > 16) and al_truthy(xa_air_ra_recoal_has_reg_p(cx[16].get(vid), cur_s, loc_map)))):
+            return xa_air_ra_lx_recoal_loop(tail(ivs), cx, loc_map, occ, used)
+        else:
+            code = xa_air_ra_lx_cand_code(iv, cx[3])
+            cur = cx[5].get(cur_s)
+            rs = xa_air_ra_iv_ranges(iv)
+            elig = (
+                0
+                if ((code is None) or (cur is None))
+                else (xa_air_ra_bm_andnot(al_vec_ref(cx[7], code), xa_air_ra_lx_clob_mask(iv, cx)) & used)
+            )
+            r = (
+                -1
+                if al_num_eq(elig, 0)
+                else xa_air_ra_recoal_pick(eout, cur, elig, occ, rs, cx[11], vid, loc_map, cx[5])
+            )
+            if (r < 0):
+                return xa_air_ra_lx_recoal_loop(tail(ivs), cx, loc_map, occ, used)
+            else:
+                occ1 = vec_set(occ, cur, xa_air_ra_occ_drop_vid(al_vec_ref(occ, cur), vid, None))
+                occ2 = vec_set(occ1, r, cons(cons(iv[3], cons(rs, iv)), al_vec_ref(occ1, r)))
+                return xa_air_ra_lx_recoal_loop(tail(ivs), cx, map_put(loc_map, vid, al_vec_ref(cx[4], r)), occ2, used)
 

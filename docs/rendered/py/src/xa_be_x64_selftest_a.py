@@ -1114,7 +1114,7 @@ def xa_be_x64_steady_selftest(cmod0):
         [1, 5, 4],
         [20, 0],
         [18, 3],
-        [9, "rt_str_range_to_sym"],
+        [9, "rt_b_cons"],
         [2, 3, 5, -16],
         [1, 4, 5],
         [19, 5],
@@ -1122,14 +1122,17 @@ def xa_be_x64_steady_selftest(cmod0):
     ]
     rtc_out = xa_be_x64_rt_tailcall(rtc_in, None)
     rtc_ok = (
-        al_equal(head(reverse(rtc_out)), [7, "rt_str_range_to_sym"]) and
+        al_equal(head(reverse(rtc_out)), [7, "rt_b_cons"]) and
         (
             al_bool((not al_truthy(xa_be_x64_ir_has_op_p(rtc_out, 9)))) and
             (
-                al_equal(xa_be_x64_rt_tailcall([[9, "rt_b_custom_unknown"], [1, 4, 5], [19, 5], [21]], None), [[9, "rt_b_custom_unknown"], [1, 4, 5], [19, 5], [21]]) and
+                al_equal(xa_be_x64_rt_tailcall([[9, "rt_b_vec_ref"], [1, 4, 5], [19, 5], [21]], None), [[9, "rt_b_vec_ref"], [1, 4, 5], [19, 5], [21]]) and
                 (
-                    al_bool(al_num_eq((xa_be_x64_steady_prescan(rtc_in, None, None, None, 0) & 10), 2)) and
-                    al_bool(al_num_eq((xa_be_x64_steady_prescan(cons([14, 7, 5, -40], rtc_in), None, None, None, 0) & 8), 8))
+                    al_equal(xa_be_x64_rt_tailcall([[9, "rt_b_custom_unknown"], [1, 4, 5], [19, 5], [21]], None), [[9, "rt_b_custom_unknown"], [1, 4, 5], [19, 5], [21]]) and
+                    (
+                        al_bool(al_num_eq((xa_be_x64_steady_prescan(rtc_in, None, None, None, 0) & 10), 2)) and
+                        al_bool(al_num_eq((xa_be_x64_steady_prescan(cons([14, 7, 5, -40], rtc_in), None, None, None, 0) & 8), 8))
+                    )
                 )
             )
         )
