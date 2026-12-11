@@ -1528,7 +1528,7 @@
                    (opos (vectorsegview-l0-off-pos view))
                    (npos (vectorsegview-l0-nbr-pos view)))
               (cond
-                ((and all-live (not acorn) (or (fx= mc 1) (fx= mc 2)))
+                ((and all-live (not acorn) (fx<= ef 4096) (or (fx= mc 1) (fx= mc 2)))
                  (let* ((ccap-b (imin (fx+ n 1) (imax 256 (fx* ef 4))))
                         (vw (fxshr (fx+ n 63) 6))
                         (slen (fx+ (fx+ 4 (fxshl (fx+ ef ccap-b) 1)) vw))
