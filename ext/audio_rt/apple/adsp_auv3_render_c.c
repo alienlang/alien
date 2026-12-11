@@ -228,50 +228,34 @@ static void au_apply_event(struct adsp_auv3_adapter *ad, struct adsp_auv3_active
   }
 }
 
-int32_t adsp_auv3_render_c(struct adsp_auv3_adapter *ad,
-                           int64_t base_sample_time,
-                           uint32_t frame_count,
-                           const struct adsp_au_render_event *event_head,
-                           const struct adsp_au_buffer_list *in_opt,
-                           struct adsp_au_buffer_list *output_data) {
+int32_t adsp_auv3_render_c_locked(struct adsp_auv3_adapter *ad,
+                                  struct adsp_auv3_active_ctx *ctx,
+                                  int64_t base_sample_time,
+                                  uint32_t frame_count,
+                                  const struct adsp_au_render_event *event_head,
+                                  const struct adsp_au_buffer_list *in_opt,
+                                  struct adsp_au_buffer_list *output_data) {
   ADSP_RT_SCOPE_ENTER();
-  if (!ad || !output_data) {
+  if (!ad || !ctx || !output_data) {
     ADSP_RT_SCOPE_LEAVE();
     return ADSP_AU_ERR_PARAM;
   }
 
-  struct adsp_auv3_active_ctx *ctx = __atomic_load_n(&ad->active_ctx, __ATOMIC_ACQUIRE);
-  if (!ctx || !adsp_gate_is_ready(&ctx->gate)) {
-    ADSP_RT_SCOPE_LEAVE();
-    return ADSP_AU_ERR_CANNOT_DO;
-  }
-
-  int gap = 0;
-  if (adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED) {
-    ADSP_RT_SCOPE_LEAVE();
-    return ADSP_AU_ERR_CANNOT_DO;
-  }
-
   if (frame_count == 0u) {
-    adsp_gate_exit(&ctx->gate);
     ADSP_RT_SCOPE_LEAVE();
     return ADSP_AU_OK;
   }
   if (frame_count > ctx->h_max) {
-    adsp_gate_exit(&ctx->gate);
     ADSP_RT_SCOPE_LEAVE();
     return ADSP_AU_ERR_TOO_MANY_FRAMES;
   }
 
   uint32_t need_bytes = frame_count * (uint32_t)sizeof(float);
+  /* Validate ALL output and input channels before mutating any output_data entry (no partial mutation on param_err). */
   if (ctx->channels_out > 0u) {
     if (!output_data->buffers || output_data->num_buffers < ctx->channels_out) goto param_err;
     for (uint32_t c = 0u; c < ctx->channels_out; ++c) {
-      if (output_data->buffers[c].data == NULL) {
-        /* Phase 3 Design §4.3: assign preallocated scratch output buffer when host passes mData == NULL. */
-        output_data->buffers[c].data = ctx->out_ptrs[c];
-        output_data->buffers[c].data_byte_size = need_bytes;
-      } else if (output_data->buffers[c].data_byte_size < need_bytes) {
+      if (output_data->buffers[c].data != NULL && output_data->buffers[c].data_byte_size < need_bytes) {
         goto param_err;
       }
     }
@@ -280,6 +264,15 @@ int32_t adsp_auv3_render_c(struct adsp_auv3_adapter *ad,
     if (!in_opt->buffers || in_opt->num_buffers < ctx->channels_in) goto param_err;
     for (uint32_t c = 0u; c < ctx->channels_in; ++c) {
       if (!in_opt->buffers[c].data || in_opt->buffers[c].data_byte_size < need_bytes) goto param_err;
+    }
+  }
+  if (ctx->channels_out > 0u) {
+    for (uint32_t c = 0u; c < ctx->channels_out; ++c) {
+      if (output_data->buffers[c].data == NULL) {
+        /* Phase 3 Design §4.3: assign preallocated scratch output buffer when host passes mData == NULL. */
+        output_data->buffers[c].data = ctx->out_ptrs[c];
+        output_data->buffers[c].data_byte_size = need_bytes;
+      }
     }
   }
 
@@ -349,7 +342,7 @@ int32_t adsp_auv3_render_c(struct adsp_auv3_adapter *ad,
         if (src == ctx->in_ptrs[c]) {
           chunk_in[c] = src + off;
         } else {
-          memcpy(ctx->in_ptrs[c], src + off, (size_t)chunk * sizeof(float));
+          memmove(ctx->in_ptrs[c], src + off, (size_t)chunk * sizeof(float));
           chunk_in[c] = ctx->in_ptrs[c];
         }
       } else {
@@ -398,19 +391,32 @@ int32_t adsp_auv3_render_c(struct adsp_auv3_adapter *ad,
     }
   }
 
-  adsp_gate_exit(&ctx->gate);
   ADSP_RT_SCOPE_LEAVE();
   return ADSP_AU_OK;
 
 param_err:
-  adsp_gate_exit(&ctx->gate);
   ADSP_RT_SCOPE_LEAVE();
   return ADSP_AU_ERR_PARAM;
 
 fail_err:
-  adsp_gate_exit(&ctx->gate);
   ADSP_RT_SCOPE_LEAVE();
   return ADSP_AU_ERR_CANNOT_DO;
+}
+
+int32_t adsp_auv3_render_c(struct adsp_auv3_adapter *ad,
+                           int64_t base_sample_time,
+                           uint32_t frame_count,
+                           const struct adsp_au_render_event *event_head,
+                           const struct adsp_au_buffer_list *in_opt,
+                           struct adsp_au_buffer_list *output_data) {
+  if (!ad || !output_data) return ADSP_AU_ERR_PARAM;
+  struct adsp_auv3_active_ctx *ctx = __atomic_load_n(&ad->active_ctx, __ATOMIC_ACQUIRE);
+  if (!ctx || !adsp_gate_is_ready(&ctx->gate)) return ADSP_AU_ERR_CANNOT_DO;
+  int gap = 0;
+  if (adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED) return ADSP_AU_ERR_CANNOT_DO;
+  int32_t rc = adsp_auv3_render_c_locked(ad, ctx, base_sample_time, frame_count, event_head, in_opt, output_data);
+  adsp_gate_exit(&ctx->gate);
+  return rc;
 }
 
 int adsp_auv3_set_param_offthread(struct adsp_auv3_adapter *ad, uint32_t param_id, double value) {
