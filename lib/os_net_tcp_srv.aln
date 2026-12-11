@@ -14,7 +14,7 @@
   (export
     ;; Constants
     SRV-DEFAULT-RX-CAP SRV-DEFAULT-TX-CAP SRV-CTRL-MAX-PER-SEC SRV-SYN-RCVD-TTL-MS
-    SRV-DEFAULT-MAX-CONNS-TOTAL
+    SRV-DEFAULT-MAX-CONNS-TOTAL SRV-COOKIE-ROTATE-MS
     ;; Auth projection records & read-only SynCookiePort
     SynCookiePort make-syncookieport syncookieport-p
     syncookieport-make-cookie syncookieport-verify-cookie
@@ -44,7 +44,7 @@
     tcplistener-max-conns tcplistener-active-conns-count tcplistener-reserved-conns
     tcplistener-syn-backlog tcplistener-accept-queue tcplistener-consumed-cookies
     tcplistener-syn-rate tcplistener-cookie-ack-rate tcplistener-ctrl-rate
-    tcplistener-next-child-id
+    tcplistener-next-child-id tcplistener-last-cookie-rotate-ms
     TcpSrvTable make-tcpsrvtable tcpsrvtable-p
     tcpsrvtable-listeners tcpsrvtable-active-conns tcpsrvtable-tw-table
     tcpsrvtable-next-tcp-id tcpsrvtable-next-tcp-gen tcpsrvtable-active-count
@@ -85,6 +85,8 @@
   (def SRV-SYN-RCVD-TTL-MS () -> i64 30000)
   ;; Default global active + pre-reserved server connection ceiling (matches NET-MAX-CONNS-TOTAL).
   (def SRV-DEFAULT-MAX-CONNS-TOTAL () -> i64 256)
+  ;; Automatic SYN-cookie secret rotation interval in milliseconds (60 s).
+  (def SRV-COOKIE-ROTATE-MS () -> i64 60000)
 
   ;; Read-only SYN-cookie provider port (zero crypto imports in os_net_tcp_srv).
   ;; make-cookie: (secret-ep dst-ip dst-port src-ip src-port ifc-id ifc-ep lgen peer-isn mss-idx) -> tag
@@ -149,7 +151,7 @@
     (accept-queue (list SrvPendingChild))
     (consumed-cookies (list ConsumedCookieEntry))
     (syn-rate l2/RateWindow) (cookie-ack-rate l2/RateWindow) (ctrl-rate l2/RateWindow)
-    (next-child-id i64))
+    (next-child-id i64) (last-cookie-rotate-ms i64))
 
   ;; Broker-wide bounded native TCP server table.
   (struct TcpSrvTable
@@ -347,7 +349,7 @@
                        nil nil nil
                        (l2/l2l3-rate-window-new now-ms (sa/SRV-MAX-SYN-PER-SEC))
                        (l2/l2l3-rate-window-new now-ms (sa/SRV-MAX-COOKIE-ACK-PER-SEC))
-                       (l2/l2l3-rate-window-new now-ms (SRV-CTRL-MAX-PER-SEC)) 1))
+                       (l2/l2l3-rate-window-new now-ms (SRV-CTRL-MAX-PER-SEC)) 1 now-ms))
                 (tbl2 (make-tcpsrvtable
                         (put (tcpsrvtable-listeners tbl) listen-id lsn)
                         (tcpsrvtable-active-conns tbl) (tcpsrvtable-tw-table tbl)
@@ -390,17 +392,67 @@
           (prune-consumed-cookies (cdr es) cur-ep prev-ep (cons e acc))
           (prune-consumed-cookies (cdr es) cur-ep prev-ep acc)))))
 
+  ;; Count consumed-cookie entries belonging to secret epoch ep.
+  (def- count-cookies-for-epoch ((es (list ConsumedCookieEntry)) (ep i64) (acc i64)) -> i64
+    (if (null es)
+      acc
+      (count-cookies-for-epoch
+        (cdr es) ep
+        (if (fx= (consumedcookieentry-secret-epoch (car es)) ep) (fx+ acc 1) acc))))
+
+  ;; Advance a listener's SYN-cookie secret epoch by 1, prune expired entries, and record now-ms.
+  (def- rotate-listener-cookie-once ((lsn TcpListener) (now-ms i64)) -> TcpListener
+    (let* ((new-prev (tcplistener-cur-cookie-epoch lsn))
+           (new-cur (fx+ new-prev 1))
+           (cc2 (prune-consumed-cookies (tcplistener-consumed-cookies lsn) new-cur new-prev nil)))
+      (tcplistener-with-last-cookie-rotate-ms
+        (tcplistener-with-consumed-cookies
+          (tcplistener-with-prev-cookie-epoch
+            (tcplistener-with-cur-cookie-epoch lsn new-cur) new-prev) cc2) now-ms)))
+
+  ;; Drive clock-based (60 s / 120 s idle expiry) and capacity-safe SYN-cookie rotation (S5).
+  ;; Idle >= 120 s advances cur by 2 and clears prev + ledger so stale epochs cannot survive.
+  ;; Time rotation and half-cap rotation never stack in the same call unless ledger is full.
+  (def- maybe-auto-rotate-cookie ((lsn TcpListener) (now-ms i64) (on-syn bool)) -> TcpListener
+    (if (not (tcplistener-require-syn-cookie lsn))
+      lsn
+      (let* ((rot-ms (SRV-COOKIE-ROTATE-MS))
+             (elapsed (fx- now-ms (tcplistener-last-cookie-rotate-ms lsn))))
+        (if (fx>= elapsed (fx* 2 rot-ms))
+          (tcplistener-with-last-cookie-rotate-ms
+            (tcplistener-with-consumed-cookies
+              (tcplistener-with-prev-cookie-epoch
+                (tcplistener-with-cur-cookie-epoch
+                  lsn (fx+ (tcplistener-cur-cookie-epoch lsn) 2)) 0) nil) now-ms)
+          (let* ((half-cap (fxshr (sa/SRV-MAX-CONSUMED-COOKIES) 1))
+                 (lsn1
+                   (cond
+                     ((fx>= elapsed rot-ms)
+                      (rotate-listener-cookie-once lsn now-ms))
+                     ((and on-syn
+                           (fx>= (count-cookies-for-epoch
+                                   (tcplistener-consumed-cookies lsn)
+                                   (tcplistener-cur-cookie-epoch lsn) 0)
+                                 half-cap))
+                      (rotate-listener-cookie-once lsn now-ms))
+                     (t lsn))))
+            (if (fx< (length (tcplistener-consumed-cookies lsn1)) (sa/SRV-MAX-CONSUMED-COOKIES))
+              lsn1
+              (let ((lsn2 (rotate-listener-cookie-once lsn1 now-ms)))
+                (if (fx< (length (tcplistener-consumed-cookies lsn2)) (sa/SRV-MAX-CONSUMED-COOKIES))
+                  lsn2
+                  (tcplistener-with-last-cookie-rotate-ms
+                    (tcplistener-with-consumed-cookies
+                      (tcplistener-with-prev-cookie-epoch
+                        (tcplistener-with-cur-cookie-epoch
+                          lsn2 (fx+ (tcplistener-cur-cookie-epoch lsn2) 1)) 0) nil) now-ms)))))))))
+
   ;; Rotate a listener's SYN-cookie secret epoch (60 s rotation) and prune expired ledger entries.
   (def os-net-tcp-srv-rotate-cookie-secret ((tbl TcpSrvTable) (listen-id i64)) -> TcpSrvTable
     (if (not (has (tcpsrvtable-listeners tbl) listen-id))
       tbl
       (let* ((lsn (get (tcpsrvtable-listeners tbl) listen-id))
-             (new-prev (tcplistener-cur-cookie-epoch lsn))
-             (new-cur (fx+ new-prev 1))
-             (cc2 (prune-consumed-cookies (tcplistener-consumed-cookies lsn) new-cur new-prev nil))
-             (lsn2 (tcplistener-with-consumed-cookies
-                     (tcplistener-with-prev-cookie-epoch
-                       (tcplistener-with-cur-cookie-epoch lsn new-cur) new-prev) cc2)))
+             (lsn2 (rotate-listener-cookie-once lsn (tcplistener-last-cookie-rotate-ms lsn))))
         (tcpsrvtable-with-listeners tbl (put (tcpsrvtable-listeners tbl) listen-id lsn2)))))
 
   ;; Partition accept-queue keeping only children bound to new-ifc-ep, returning (kept . evicted).
@@ -651,7 +703,8 @@
                               (now-ms i64)) -> TcpSrvStepOut
     (if (not (has (tcpsrvtable-listeners tbl) listen-id))
       (make-tcpsrvstepout tbl nil "ERR_ENOENT")
-      (let* ((lsn (get (tcpsrvtable-listeners tbl) listen-id))
+      (let* ((lsn0 (get (tcpsrvtable-listeners tbl) listen-id))
+             (lsn (maybe-auto-rotate-cookie lsn0 now-ms t))
              (exp-fbit (if (fx= (tcplistener-family lsn) 6) 2 1))
              (mss-floor (if (fx= (tcplistener-family lsn) 6) (sa/SRV-MIN-MSS-V6) (sa/SRV-MIN-MSS-V4))))
         (if (or (fx< peer-port 1) (fx> peer-port 65535)
@@ -846,7 +899,7 @@
                               (peer-zone i64) (peer-family-bit i64) (now-ms i64)) -> TcpSrvStepOut
     (if (not (has (tcpsrvtable-listeners tbl) listen-id))
       (make-tcpsrvstepout tbl nil "ERR_ENOENT")
-      (let* ((lsn0 (get (tcpsrvtable-listeners tbl) listen-id))
+      (let* ((lsn0 (maybe-auto-rotate-cookie (get (tcpsrvtable-listeners tbl) listen-id) now-ms nil))
              (bl-sw (sweep-syn-backlog (tcplistener-syn-backlog lsn0) now-ms nil))
              (lsn (tcplistener-with-syn-backlog lsn0 bl-sw))
              (tbl-sw (tcpsrvtable-with-listeners tbl (put (tcpsrvtable-listeners tbl) listen-id lsn)))
