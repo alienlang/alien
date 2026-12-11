@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k
+;; Rejects an ill-typed default on a discriminated union variant even when a disjoint sibling shares the same
+;; optional key with the default's type.
+(type RecD1 (record (:kind 'u1) (:a i64) (:opt :opt i64)))
+(type RecD2 (record (:kind 'u2) (:b str) (:opt :opt str)))
+
+(def match-disc-bad ((s (or RecD1 RecD2))) -> i64
+  (match s
+    ((record (:kind 'u1) (:a v) (:opt :opt dv "wrong")) (+ v dv))
+    ((record (:kind 'u2) (:b t1) (:opt :opt _)) (len t1))))
+
+(def main () -> i64
+  (match-disc-bad (map ':kind 'u1 ':a 2)))
