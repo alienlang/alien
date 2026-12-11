@@ -245,7 +245,7 @@
           ((fx= b 13) i)
           ((fx< b 128) (if (or (fx>= b 32) (fx= b 9) (fx= b 10)) (plain-end-raw-tail s (fx+ i 1) n) -1))
           (t (bind (cp size) (scalar s i n b)
-               (if (char? cp) (plain-end-raw s (fx+ i size) n) -1)))))))
+               (if (char? cp) (plain-end-raw-tail s (fx+ i size) n) -1)))))))
 
   ;; SWAR7 + i64-ctz scanner for raw sections (comments/CDATA/PIs): stops on CR, invalid control/UTF-8, or end.
   (def- plain-end-raw ((s str) (i i64) (n i64)) -> i64
@@ -273,7 +273,7 @@
           ((fx= b 93) (if (string-eq-at s i "]]>") -2 (plain-end-text-tail s (fx+ i 1) n)))
           ((fx< b 128) (if (or (fx>= b 32) (fx= b 9) (fx= b 10)) (plain-end-text-tail s (fx+ i 1) n) -1))
           (t (bind (cp size) (scalar s i n b)
-               (if (char? cp) (plain-end-text s (fx+ i size) n) -1)))))))
+               (if (char? cp) (plain-end-text-tail s (fx+ i size) n) -1)))))))
 
   ;; Scans seven text bytes at once via SWAR7 + i64-ctz, jumping straight to the first special/non-ASCII byte.
   (def- plain-end-text ((s str) (i i64) (n i64)) -> i64
@@ -305,7 +305,7 @@
           ((or (fx= b q) (fx= b 38) (fx= b 60) (fx= b 13) (fx= b 9) (fx= b 10)) i)
           ((fx< b 128) (if (fx>= b 32) (plain-end-attr-tail s (fx+ i 1) n q mq) -1))
           (t (bind (cp size) (scalar s i n b)
-               (if (char? cp) (plain-end-attr s (fx+ i size) n q mq) -1)))))))
+               (if (char? cp) (plain-end-attr-tail s (fx+ i size) n q mq) -1)))))))
 
   ;; SWAR7 + i64-ctz scanner for quoted attribute values (q is 34 or 39, mq is swar7(q)).
   (def- plain-end-attr ((s str) (i i64) (n i64) (q i64) (mq i64)) -> i64
@@ -480,22 +480,14 @@
   (def- add-text ((body str) (pending (list str))) -> (list str)
     (if (fx= (len body) 0) pending (cons body pending)))
 
-  ;; Append the chosen node or merge its text, then continue scanning siblings in constant stack space.
-  (def- continue-child ((s str) (n i64) (o XmlOpts) (depth i64) (name str)
-    (attrs (list XmlAttr)) (rev (list XmlNode)) (pending (list str))
-    (node (? XmlNode)) (err str) (next i64) (left i64)) -> (values (? XmlNode) str i64 i64)
-    (if (null node) (values nil err 0 0)
-      (match node
-        ((XComment _) (if (xmlopts-comments o)
-                        (read-children s next n o depth left name attrs (cons node (flush-text pending rev)) nil)
-                        (read-children s next n o depth left name attrs rev pending)))
-        ((XPi _ _) (if (xmlopts-pi o)
-                     (read-children s next n o depth left name attrs (cons node (flush-text pending rev)) nil)
-                     (read-children s next n o depth left name attrs rev pending)))
-        ((XCData body) (if (xmlopts-cdata o)
-                         (read-children s next n o depth left name attrs (cons node (flush-text pending rev)) nil)
-                         (read-children s next n o depth left name attrs rev (add-text body pending))))
-        (_ (read-children s next n o depth left name attrs (cons node (flush-text pending rev)) nil)))))
+  ;; Applies a parsed comment/PI/CDATA child to the current sibling accumulators without recursive tail-bounce.
+  (def- apply-child ((o XmlOpts) (rev (list XmlNode)) (pending (list str)) (node XmlNode))
+    -> (values (list XmlNode) (list str))
+    (match node
+      ((XComment _) (if (xmlopts-comments o) (values (cons node (flush-text pending rev)) nil) (values rev pending)))
+      ((XPi _ _) (if (xmlopts-pi o) (values (cons node (flush-text pending rev)) nil) (values rev pending)))
+      ((XCData body) (if (xmlopts-cdata o) (values (cons node (flush-text pending rev)) nil) (values rev (add-text body pending))))
+      (_ (values (cons node (flush-text pending rev)) nil))))
 
   ;; Consume mixed content with one decreasing node budget shared by the whole document.
   (def- read-children ((s str) (i i64) (n i64) (o XmlOpts) (depth i64) (left i64) (name str)
@@ -531,10 +523,14 @@
              (cond
                ((fx= next 63)
                 (bind (nd msg nx rem) (read-pi s i n rest)
-                  (continue-child s n o depth name attrs rev pending nd msg nx rem)))
+                  (if (null nd) (values nil msg 0 0)
+                    (bind (rev1 pend1) (apply-child o rev pending nd)
+                      (read-children s nx n o depth rem name attrs rev1 pend1)))))
                ((fx= next 33)
                 (bind (nd msg nx rem) (if (string-eq-at s i "<!--") (read-comment s i rest) (read-cdata s i rest))
-                  (continue-child s n o depth name attrs rev pending nd msg nx rem)))
+                  (if (null nd) (values nil msg 0 0)
+                    (bind (rev1 pend1) (apply-child o rev pending nd)
+                      (read-children s nx n o depth rem name attrs rev1 pend1)))))
                (t
                 (bind (nd msg end remaining) (read-element s i n o (fx+ depth 1) rest)
                   (if (null nd) (values nil msg 0 0)

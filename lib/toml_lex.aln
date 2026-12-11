@@ -167,23 +167,23 @@
 
   ;; Checks s[i..end) for disallowed TOML control bytes (< 32 except tab 9, or DEL 127) using 4-byte SWAR.
   (def- has-bad-ctrl? ((s str) (i i64) (end i64)) -> bool
-    (if (fx<= (fx+ i 4) end)
-      (let ((w (bytes-u32-at s i)))
-        (if (fx= (fxand (fxor (fxor (fx- w (swar4 32)) (fx+ w (swar4 1))) w) (swar4 128)) 0)
-          (has-bad-ctrl? s (fx+ i 4) end)
-          (has-bad-ctrl-step? s i (fx+ i 4) end)))
-      (has-bad-ctrl-step? s i end end)))
-
-  ;; Scalar check over [i, lim) for has-bad-ctrl?, allowing tab (9) and valid UTF-8 >= 128.
-  (def- has-bad-ctrl-step? ((s str) (i i64) (lim i64) (end i64)) -> bool
     (cond
       ((fx>= i end) nil)
-      ((fx>= i lim) (has-bad-ctrl? s i end))
-      (t
-       (let ((b (byte s i)))
-         (if (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127))))
-           (has-bad-ctrl-step? s (fx+ i 1) lim end)
-           t)))))
+      ((fx<= (fx+ i 4) end)
+       (let ((w (bytes-u32-at s i)))
+         (if (fx= (fxand (fxor (fxor (fx- w (swar4 32)) (fx+ w (swar4 1))) w) (swar4 128)) 0)
+           (has-bad-ctrl? s (fx+ i 4) end)
+           (or (has-bad-ctrl-step? s i (fx+ i 4)) (has-bad-ctrl? s (fx+ i 4) end)))))
+      (t (has-bad-ctrl-step? s i end))))
+
+  ;; Scalar check over [i, lim) for has-bad-ctrl?, allowing tab (9) and valid UTF-8 >= 128.
+  (def- has-bad-ctrl-step? ((s str) (i i64) (lim i64)) -> bool
+    (if (fx>= i lim)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127))))
+          (has-bad-ctrl-step? s (fx+ i 1) lim)
+          t))))
 
   ;; Validates and skips a comment body starting just after '#' up to newline or EOF using SIMD + SWAR.
   ;; Returns (values next-pos err-or-empty).
@@ -533,20 +533,15 @@
 
   ;; Finds the next '"', '\', or invalid control byte (< 32 except tab 9, or DEL 127 when not no-del?) via SIMD.
   (def- scan-basic-stop ((s str) (i i64) (n i64) (no-del? bool)) -> i64
-    (let ((j (bytes-find-json-special s i n)))
-      (if (not no-del?)
-        (let ((d (bytes-find-byte-in s i j 127)))
-          (if (fx>= d 0) d (scan-basic-stop-hit s j n nil)))
-        (scan-basic-stop-hit s j n t))))
-
-  ;; Handles a bytes-find-json-special hit inside a basic string: skips allowed tab (9) and validated UTF-8 (>= 128).
-  (def- scan-basic-stop-hit ((s str) (j i64) (n i64) (no-del? bool)) -> i64
-    (if (fx>= j n)
-      n
-      (let ((b (byte s j)))
-        (if (or (fx= b 9) (fx>= b 128))
-          (scan-basic-stop s (fx+ j 1) n no-del?)
-          j))))
+    (let* ((j (bytes-find-json-special s i n))
+           (d (if no-del? -1 (bytes-find-byte-in s i j 127))))
+      (cond
+        ((fx>= d 0) d)
+        ((fx>= j n) n)
+        (t (let ((b (byte s j)))
+             (if (or (fx= b 9) (fx>= b 128))
+               (scan-basic-stop s (fx+ j 1) n no-del?)
+               j))))))
 
   ;; Continues decoding an escaped basic string into one !strbuf in bulk slices.
   (def- scan-basic-sb ((s str) (i i64) (n i64) (no-del? bool) (sb !strbuf)) -> (values bool str i64)
@@ -594,40 +589,32 @@
 
   ;; Finds next '"', '\', CR, or invalid control inside a multiline basic string via SIMD bytes-find-json-special.
   (def- scan-ml-basic-stop ((s str) (i i64) (n i64) (no-del? bool)) -> i64
-    (let ((j (bytes-find-json-special s i n)))
-      (if (not no-del?)
-        (let ((d (bytes-find-byte-in s i j 127)))
-          (if (fx>= d 0) d (scan-ml-basic-hit s j n nil)))
-        (scan-ml-basic-hit s j n t))))
+    (let* ((j (bytes-find-json-special s i n))
+           (d (if no-del? -1 (bytes-find-byte-in s i j 127))))
+      (cond
+        ((fx>= d 0) d)
+        ((fx>= j n) n)
+        (t (let ((b (byte s j)))
+             (if (or (fx= b 9) (fx= b 10) (fx>= b 128))
+               (scan-ml-basic-stop s (fx+ j 1) n no-del?)
+               j))))))
 
-  ;; Continues past allowed tab (9), LF (10), and validated UTF-8 (>= 128) in multiline basic strings.
-  (def- scan-ml-basic-hit ((s str) (j i64) (n i64) (no-del? bool)) -> i64
-    (if (fx>= j n)
-      n
-      (let ((b (byte s j)))
-        (if (or (fx= b 9) (fx= b 10) (fx>= b 128))
-          (scan-ml-basic-stop s (fx+ j 1) n no-del?)
-          j))))
-
-  ;; Handles a backslash inside a multiline basic string, appending onto sb.
-  (def- handle-ml-bs-sb ((s str) (i i64) (n i64) (no-del? bool) (sb !strbuf)) -> (values bool str i64)
+  ;; Decodes a backslash inside a multiline basic string: cp >= 0 pushes UTF-8, cp = -2 is line-ending skip, -1 is error.
+  (def- decode-ml-bs ((s str) (i i64) (n i64)) -> (values i64 str i64)
     (if (fx>= i n)
-      (values nil "toml: unterminated escape in multiline basic string" 0)
+      (values -1 "toml: unterminated escape in multiline basic string" 0)
       (let ((b (byte s i)))
         (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
           (let ((j (skip-ws s i n)))
             (cond
               ((and (fx< j n) (fx= (byte s j) 10))
-               (scan-ml-basic-sb s (skip-line-ending-ws s (fx+ j 1) n) n no-del? sb))
+               (values -2 "" (skip-line-ending-ws s (fx+ j 1) n)))
               ((and (fx< (fx+ j 1) n) (fx= (byte s j) 13) (fx= (byte s (fx+ j 1)) 10))
-               (scan-ml-basic-sb s (skip-line-ending-ws s (fx+ j 2) n) n no-del? sb))
-              (t (values nil "toml: invalid line-ending backslash in multiline basic string" 0))))
-          (bind (cp err nxt) (decode-escape-cp s i n)
-            (if (fx< cp 0)
-              (values nil err 0)
-              (scan-ml-basic-sb s nxt n no-del? (push-utf8! sb cp))))))))
+               (values -2 "" (skip-line-ending-ws s (fx+ j 2) n)))
+              (t (values -1 "toml: invalid line-ending backslash in multiline basic string" 0))))
+          (decode-escape-cp s i n)))))
 
-  ;; Scans multiline basic string body into one !strbuf in bulk slices.
+  ;; Scans multiline basic string body into one !strbuf in bulk slices (self-tail-recursive for Wasm32 O(1) stack).
   (def- scan-ml-basic-sb ((s str) (i i64) (n i64) (no-del? bool) (sb !strbuf)) -> (values bool str i64)
     (let ((j (scan-ml-basic-stop s i n no-del?)))
       (if (fx>= j n)
@@ -647,7 +634,11 @@
                             (fx+ j q)))))))
             ((fx= b 92)
              (let (((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
-               (handle-ml-bs-sb s (fx+ j 1) n no-del? sb1)))
+               (bind (cp err nxt) (decode-ml-bs s (fx+ j 1) n)
+                 (cond
+                   ((fx= cp -1) (values nil err 0))
+                   ((fx= cp -2) (scan-ml-basic-sb s nxt n no-del? sb1))
+                   (t (scan-ml-basic-sb s nxt n no-del? (push-utf8! sb1 cp)))))))
             ((fx= b 13)
              (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10))
                (let (((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
@@ -670,7 +661,11 @@
                  (t (values t (sub s start (fx+ j (fx- q 3))) (fx+ j q))))))
             ((fx= b 92)
              (let (((sb0 !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 64)) s start j)))
-               (handle-ml-bs-sb s (fx+ j 1) n no-del? sb0)))
+               (bind (cp err nxt) (decode-ml-bs s (fx+ j 1) n)
+                 (cond
+                   ((fx= cp -1) (values nil err 0))
+                   ((fx= cp -2) (scan-ml-basic-sb s nxt n no-del? sb0))
+                   (t (scan-ml-basic-sb s nxt n no-del? (push-utf8! sb0 cp)))))))
             ((fx= b 13)
              (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10))
                (let (((sb0 !strbuf) (strbuf-push-byte! (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 64)) s start j) 10)))
@@ -706,23 +701,25 @@
   ;; Checks s[i..end) for multiline literal disallowed control bytes (< 32 except tab 9 and LF 10, or DEL 127).
   ;; Stops on CR (13) or invalid control, returning the first stop offset or end if clean.
   (def- scan-ml-lit-ctrl ((s str) (i i64) (end i64)) -> i64
-    (if (fx<= (fx+ i 4) end)
-      (let ((w (bytes-u32-at s i)))
-        (if (fx= (fxand (fxor (fxor (fx- w (swar4 32)) (fx+ w (swar4 1))) w) (swar4 128)) 0)
-          (scan-ml-lit-ctrl s (fx+ i 4) end)
-          (scan-ml-lit-ctrl-step s i (fx+ i 4) end)))
-      (scan-ml-lit-ctrl-step s i end end)))
-
-  ;; Scalar step for scan-ml-lit-ctrl over [i, lim); skips tab (9), LF (10), and validated UTF-8 >= 128.
-  (def- scan-ml-lit-ctrl-step ((s str) (i i64) (lim i64) (end i64)) -> i64
     (cond
       ((fx>= i end) end)
-      ((fx>= i lim) (scan-ml-lit-ctrl s i end))
-      (t
-       (let ((b (byte s i)))
-         (if (or (fx= b 9) (fx= b 10) (and (fx>= b 32) (not (fx= b 127))))
-           (scan-ml-lit-ctrl-step s (fx+ i 1) lim end)
-           i)))))
+      ((fx<= (fx+ i 4) end)
+       (let ((w (bytes-u32-at s i)))
+         (if (fx= (fxand (fxor (fxor (fx- w (swar4 32)) (fx+ w (swar4 1))) w) (swar4 128)) 0)
+           (scan-ml-lit-ctrl s (fx+ i 4) end)
+           (let* ((lim (fx+ i 4))
+                  (hit (scan-ml-lit-ctrl-step s i lim)))
+             (if (fx< hit lim) hit (scan-ml-lit-ctrl s lim end))))))
+      (t (scan-ml-lit-ctrl-step s i end))))
+
+  ;; Scalar step for scan-ml-lit-ctrl over [i, lim); skips tab (9), LF (10), and validated UTF-8 >= 128.
+  (def- scan-ml-lit-ctrl-step ((s str) (i i64) (lim i64)) -> i64
+    (if (fx>= i lim)
+      lim
+      (let ((b (byte s i)))
+        (if (or (fx= b 9) (fx= b 10) (and (fx>= b 32) (not (fx= b 127))))
+          (scan-ml-lit-ctrl-step s (fx+ i 1) lim)
+          i))))
 
   ;; Scans multiline literal string body into one !strbuf once CRLF normalization is needed, caching qpos for O(N) time.
   (def- scan-ml-lit-sb ((s str) (i i64) (n i64) (qpos i64) (sb !strbuf)) -> (values bool str i64)
