@@ -237,14 +237,15 @@
              (nm (od/decsym-name s))
              (off (od/decsym-val s))
              (e (cond
-                  ((and (starts-with-p nm "Lx64_c32_") (fx= (len nm) 17))
-                   (let ((w (parse-hex8 nm 9 0 0)))
-                     (if (and (fx>= w 0) (check-ro-u32x4 ro off w)) ""
-                       (cat "x64_audit: float32 literal constant bit mismatch for " nm))))
-                  ((and (starts-with-p nm "Lx64_c64_") (fx= (len nm) 25))
-                   (let ((hi (parse-hex8 nm 9 0 0)) (lo (parse-hex8 nm 17 0 0)))
-                     (if (and (fx>= hi 0) (fx>= lo 0) (check-ro-u64x2 ro off lo hi)) ""
-                       (cat "x64_audit: float64 literal constant bit mismatch for " nm))))
+                  ((starts-with-p nm "Lx64_c32_")
+                   (if (and (fx= (len nm) 17)
+                            (let ((w (parse-hex8 nm 9 0 0))) (and (fx>= w 0) (check-ro-u32x4 ro off w)))) ""
+                     (cat "x64_audit: float32 literal constant bit mismatch for " nm)))
+                  ((starts-with-p nm "Lx64_c64_")
+                   (if (and (fx= (len nm) 25)
+                            (let ((hi (parse-hex8 nm 9 0 0)) (lo (parse-hex8 nm 17 0 0)))
+                              (and (fx>= hi 0) (fx>= lo 0) (check-ro-u64x2 ro off lo hi)))) ""
+                     (cat "x64_audit: float64 literal constant bit mismatch for " nm)))
                   (t ""))))
         (audit-rodata-lit-bits ro (cdr syms) (add-err errs e)))))
 
@@ -317,13 +318,13 @@
              (n3 (if (null r3) nil (car r3))))
         (build-win-map r1 cur (map-put acc (dec/decinsn-off cur) (cons prev (cons n1 (cons n2 n3))))))))
 
-  ;; Verify read-only VEX load binding for certified IR float literal symbols (`Lx64_c32_*` / `Lx64_c64_*`).
+  ;; Verify read-only VEX load binding and exact canonical symbol length for `Lx64_c32_*` / `Lx64_c64_*`.
   (def- check-lit-reloc-binding ((ins dec/DecInsn) (snm str) (is64 bool)) -> str
     (let ((op (dec/decinsn-op ins))
           (sub (dec/decinsn-subop ins))
           (wd (dec/decinsn-width ins)))
-      (if (or (dec/decinsn-mem-write ins) (not (dec/decinsn-is-vex ins)))
-        (cat "x64_audit: float literal " snm " must bind only read-only VEX instructions")
+      (if (or (not (fx= (len snm) (if is64 25 17))) (dec/decinsn-mem-write ins) (not (dec/decinsn-is-vex ins)))
+        (cat "x64_audit: float literal " snm " must bind only read-only VEX instructions with canonical name")
         (let ((ok-w (if is64 (or (fx= wd 8) (fx= wd 16)) (or (fx= wd 4) (fx= wd 16))))
               (ok-op (or (fx= op (dec/OP-VMOV)) (fx= op (dec/OP-VFP)) (fx= op (dec/OP-VFMA))
                          (fx= op (dec/OP-VCMP)) (fx= op (dec/OP-VUCOMI)) (fx= op (dec/OP-VBLEND))
@@ -730,18 +731,20 @@
   ;; - Rejects ANY memory access through `rbp` (`mem-base == 5` or `mem-idx == 5`) and ANY SIB-indexed stack access.
   ;; - Rejects ANY mid-body `push`/`pop`, writes to `rsp`/`rbp`, or reads of `rsp`/`rbp` outside prologue/epilogue!
   (def- audit-stack-safety ((nm str) (insns (list dec/DecInsn)) (idx i64) (fbytes i64) (is-fp bool)
-                            (ret-idxs (list i64)) (errs (list str))) -> (list str)
+                            (ret-idxs (list i64)) (rdi-mod bool) (rbx-init bool) (errs (list str))) -> (list str)
     (if (null insns) errs
       (let* ((i (car insns))
              (op (dec/decinsn-op i))
              (in-ep-add (not (null (member (fx+ idx 2) ret-idxs))))
              (in-ep-pop (not (null (member (fx+ idx 1) ret-idxs))))
              (in-ep-rbx (not (null (member (fx+ idx 7) ret-idxs))))
-             (is-rbx-init (and (fx<= idx 18) (fx= op (dec/OP-MOV)) (not (dec/decinsn-has-mem i))
+             (is-rbx-init (and (not rbx-init) (not rdi-mod) (fx<= idx 18) (fx= op (dec/OP-MOV)) (not (dec/decinsn-has-mem i))
                                (fx= (dec/decinsn-dst i) 3) (fx= (dec/decinsn-src1 i) 7) (fx= (dec/decinsn-width i) 8)))
              (is-rbx-rest (and in-ep-rbx (fx= op (dec/OP-MOV)) (dec/decinsn-has-mem i) (not (dec/decinsn-mem-write i))
                                (fx= (dec/decinsn-dst i) 3) (fx= (dec/decinsn-mem-base i) 4)
                                (fx= (dec/decinsn-mem-disp i) 0)))
+             (rdi-mod1 (or rdi-mod (and (writes-gpr-p i) (fx= (dec/decinsn-dst i) 7))))
+             (rbx-init1 (or rbx-init is-rbx-init))
              (e (cond
                   ;; Mid-body push/pop forbidden outside prologue (`idx==0`) and epilogue (`ret_idx-1`)
                   ((and (fx= op (dec/OP-PUSH)) (not (fx= idx 0)))
@@ -782,7 +785,7 @@
                         (cat "x64_audit: illegal write into protected prologue/MXCSR slot [rsp+" (str d) "] in " nm))
                        (t ""))))
                   (t ""))))
-        (audit-stack-safety nm (cdr insns) (fx+ idx 1) fbytes is-fp ret-idxs (add-err errs e)))))
+        (audit-stack-safety nm (cdr insns) (fx+ idx 1) fbytes is-fp ret-idxs rdi-mod1 rbx-init1 (add-err errs e)))))
 
   ;; Verify no branch in `insns` lands strictly inside `(ep-start-pc, ret-pc]` (H2: prevents skipping `vzeroupper`/MXCSR/restores!).
   (def- audit-no-mid-epilogue-jumps ((nm str) (insns (list dec/DecInsn)) (ep-spans (list (pair i64 i64)))
@@ -1467,27 +1470,33 @@
                            (cons (cat "x64_audit: function " nm " does not end in terminator (ret/jmp)") errs))))
                  (decode-all-fns text pfx (cdr sfxs) syms mode (map-put fmap nm insns) (append all insns) e1)))))))))
 
-  ;; Reject forbidden direct `[rbx + disp]` stores in non-`_process`/non-`_init` entries:
-  ;; - All 4 reject out-of-slab stores and header `[0, 128)` (`magic`, `layout_hash`, `init_flag`).
-  ;; - `_ring_push_n` permits ONLY `prod @ 128` (4 B) in the header (rejects `[132, 264)` and `KParam`/`KTable`).
-  ;; - `_param_set`, `_table_set`, `_bank_set` reject the entire header `[0, 264)`.
+  ;; Reject forbidden `[rbx + ...]` stores (direct & SIB-indexed) and header `lea [rbx + disp]` in non-`_process`/non-`_init` entries:
+  ;; - All 4 reject out-of-slab stores/LEAs and header `[0, 264)` (except exact `prod @ 128` in `_ring_push_n`,
+  ;;   and `Lparam_meta`-indexed `[rbx + rax*1 + 0]` in `_param_set`).
   (def- audit-nonproc-slab-writes ((nm str) (sfx str) (insns (list dec/DecInsn))
                                    (slab-sz i64) (errs (list str))) -> (list str)
     (if (null insns)
       errs
       (let* ((i (car insns))
+             (op (dec/decinsn-op i))
              (wr (and (dec/decinsn-has-mem i) (dec/decinsn-mem-write i)))
+             (is-lea-rbx (and (dec/decinsn-has-mem i) (fx= op (dec/OP-LEA)) (fx= (dec/decinsn-mem-base i) 3)))
              (is-rbx (and wr (fx= (dec/decinsn-mem-base i) 3)))
              (d (dec/decinsn-mem-disp i))
              (w (dec/decinsn-width i))
-             (is-prod (and (equal sfx "_ring_push_n") (fx= (dec/decinsn-mem-idx i) -1)
-                           (fx= d 128) (fx= w 4)))
+             (idx-r (dec/decinsn-mem-idx i))
+             (is-prod (and (equal sfx "_ring_push_n") (fx= idx-r -1) (fx= d 128) (fx= w 4)))
+             (is-pmeta (and (equal sfx "_param_set") (fx= idx-r 0) (fx= d 0)))
              (e
                (cond
+                 (is-lea-rbx
+                  (if (or (fx< d 264) (fx>= d slab-sz))
+                    (cat "x64_audit: forbidden header/oob lea [rbx] in " nm " at " (str (dec/decinsn-off i)))
+                    ""))
                  ((not is-rbx) "")
                  ((or (fx< d 0) (fx> (fx+ d w) slab-sz))
                   (cat "x64_audit: out-of-slab [rbx] store in " nm " at " (str (dec/decinsn-off i))))
-                 ((and (fx= (dec/decinsn-mem-idx i) -1) (fx< d 264) (not is-prod))
+                 ((and (fx< d 264) (not is-prod) (not is-pmeta))
                   (cat "x64_audit: forbidden header store in " nm " at " (str (dec/decinsn-off i))))
                  (t ""))))
         (audit-nonproc-slab-writes nm sfx (cdr insns) slab-sz (add-err errs e)))))
@@ -1508,7 +1517,7 @@
           (let* ((pr (audit-prologue nm insns))
                  (fb (car pr)) (e0 (cdr pr))
                  (ret-idxs (find-ret-indices insns 0 nil))
-                 (e1 (audit-stack-safety nm insns 0 fb is-fp ret-idxs nil))
+                 (e1 (audit-stack-safety nm insns 0 fb is-fp ret-idxs nil nil nil))
                  (e2 (if is-fp (audit-fp-mxcsr nm insns rel-map fb ret-idxs)
                        (append (audit-no-fp nm insns) (audit-nonfp-exits nm insns 0 (len insns) fb ret-idxs nil))))
                  (is-proc (or (equal sfx "_process") (equal sfx "_process_interleaved")))

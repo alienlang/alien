@@ -1780,6 +1780,82 @@
               (null (map-keys (wm/uiwm-ingress-contacts (svc/uikernelstate-wm (car ovf-dn))))))
          "V2-T7(d): Sol H1/H5/M1/M5 regressions (diverging req_id!=consent_id, monotonic nseq, atomic ptr-q overflow, exact (dom,gen))" t)))
 
+;; Group 15 (R332 adversarial regressions): V2 TCB dispatch auth (incl. dom=16), full AOSA1 manifest tail binding
+;; (publisher_key_id, fs/net/ui ceiling, display_name), clip-wipe endpoint/token retirement & stale-token recovery,
+;; and ui_clip_paste_prompt live (dom, gen) validation.
+(def- test-v2-r332-regressions () -> bool !io
+  (let* ((st0 (unlocked-kst nil 1000))
+         (p16 (y/make-principal 7 "media" 1))
+         ;; 1. Non-TCB dom=16 via os-ui-svc-dispatch & dom=5 via os-ui-v2-dispatch MUST be refused on WM/ptr ops!
+         (n-d16-wa (svc/os-ui-svc-dispatch st0 p16 "ui_wm_work_area" (vec 200 100 0)))
+         (n-d16-pi (svc/os-ui-svc-dispatch st0 p16 "ui_ptr_ingress" (vec 1 1 0 0 10 10 5000)))
+         (n-d5-wa (v2/os-ui-v2-dispatch st0 5 1 "ui_wm_work_area" (vec 200 100 0)))
+         (n-d5-pi (v2/os-ui-v2-dispatch st0 5 1 "ui_ptr_ingress" (vec 1 1 0 0 10 10 5000)))
+         ;; 2. Full AOSA1 binary tail binding: forged fs request, forged media_mask, forged display_name, non-zero pubkey!
+         (wb "WASM-calc-v1")
+         (nz32 (sha256 "nonzero-pubkey"))
+         (mw-pub (bc/bpk-aosa1-encode
+                   (bc/make-appmanifest "org.alien.calc" 1 0 0 1 1 65536 32 1 nz32 2 2 1 2 0
+                                        (list (bc/make-appentry 4 (bc/bpk-zero32) 16 "worker_step"))
+                                        nil nil nil nil nil
+                                        (list (bc/make-uirequest 1 3 1 0 0 0 0 2 4096000 "AlienCalc" (bc/bpk-zero32)))
+                                        "AlienCalc")))
+         (mw-fs (bc/bpk-aosa1-encode
+                  (bc/make-appmanifest "org.alien.calc" 1 0 0 1 1 65536 32 1 (bc/bpk-zero32) 2 2 1 2 0
+                                       (list (bc/make-appentry 4 (bc/bpk-zero32) 16 "worker_step"))
+                                       nil (list (bc/make-fsrequest 0 "work" 1 1 1 1 0 0 0)) nil nil nil
+                                       (list (bc/make-uirequest 1 3 1 0 0 0 0 2 4096000 "AlienCalc" (bc/bpk-zero32)))
+                                       "AlienCalc")))
+         (mw-med (bc/bpk-aosa1-encode
+                   (bc/make-appmanifest "org.alien.calc" 1 0 0 1 1 65536 32 1 (bc/bpk-zero32) 2 2 1 2 0
+                                        (list (bc/make-appentry 4 (bc/bpk-zero32) 16 "worker_step"))
+                                        nil nil nil nil nil
+                                        (list (bc/make-uirequest 1 3 1 0 1 0 0 2 4096000 "AlienCalc" (bc/bpk-zero32)))
+                                        "AlienCalc")))
+         (mw-nm (bc/bpk-aosa1-encode
+                  (bc/make-appmanifest "org.alien.calc" 1 0 0 1 1 65536 32 1 (bc/bpk-zero32) 2 2 1 2 0
+                                       (list (bc/make-appentry 4 (bc/bpk-zero32) 16 "worker_step"))
+                                       nil nil nil nil nil
+                                       (list (bc/make-uirequest 1 3 1 0 0 0 0 2 4096000 "AlienFiles" (bc/bpk-zero32)))
+                                       "AlienFiles")))
+         (n-pub (v2/os-ui-v2-dispatch st0 14 1 "ui_store_stage" (vec mw-pub wb (mk-store-rep mw-pub wb "org.alien.calc" "AlienCalc" 1))))
+         (n-fs (v2/os-ui-v2-dispatch st0 14 1 "ui_store_stage" (vec mw-fs wb (mk-store-rep mw-fs wb "org.alien.calc" "AlienCalc" 1))))
+         (n-med (v2/os-ui-v2-dispatch st0 14 1 "ui_store_stage" (vec mw-med wb (mk-store-rep mw-med wb "org.alien.calc" "AlienCalc" 1))))
+         (n-nm (v2/os-ui-v2-dispatch st0 14 1 "ui_store_stage" (vec mw-nm wb (mk-store-rep mw-nm wb "org.alien.calc" "AlienCalc" 1))))
+         ;; 3. Lock/wipe retires live Store endpoint & pending tokens; relaunch succeeds cleanly after wipe!
+         (mw (mk-aosa1-wire "org.alien.calc" "AlienCalc" 1))
+         (rep1 (mk-store-rep mw wb "org.alien.calc" "AlienCalc" 1))
+         (s1 (car (v2/os-ui-v2-dispatch st0 14 1 "ui_store_stage" (vec mw wb rep1))))
+         (s1p (adv-ms (car (v2/os-ui-v2-dispatch s1 14 1 "ui_store_present" (vec))) 450))
+         (s2 (car (v2/os-ui-v2-dispatch s1p 14 1 "ui_store_consent_decide" (vec t 1))))
+         (p-com (v2/os-ui-v2-dispatch s2 14 1 "ui_store_commit" (vec 1 64)))
+         (st-com (car p-com)) (tok1 (get (svc/uioutcome-payload (cdr p-com)) "launch_token"))
+         ;; Case 3a: wipe while pending token exists -> relaunch must NOT be permanently bricked!
+         (st-w-pend (v2/os-ui-v2-clip-wipe st-com))
+         (p-rel-pend (v2/os-ui-v2-dispatch st-w-pend 14 1 "ui_store_relaunch" (vec "org.alien.calc")))
+         ;; Case 3b: finalize live app -> wipe -> old endpoint retired AND relaunch succeeds!
+         (st-live (car (v2/os-ui-v2-dispatch st-com 14 1 "ui_store_relaunch" (mk-fin-args tok1 (get rep1 "wasm_sha256")))))
+         (st-w-live (v2/os-ui-v2-clip-wipe st-live))
+         (n-ep-wiped (svcs/os-ui-svc-resolve-principal-dom st-w-live (y/make-principal 7 "org.alien.calc" (get tok1 "endpoint_gen"))))
+         (p-rel-live (v2/os-ui-v2-dispatch st-w-live 14 1 "ui_store_relaunch" (vec "org.alien.calc")))
+         ;; 4. ui_clip_paste_prompt rejects non-existent dom=4 and stale/future generation (6, 999)!
+         (n-pr-d4 (v2/os-ui-v2-dispatch st0 14 1 "ui_clip_paste_prompt" (vec 4 1)))
+         (n-pr-g999 (v2/os-ui-v2-dispatch st0 14 1 "ui_clip_paste_prompt" (vec 6 999))))
+    (chk (and (equal (svc/uioutcome-code (cdr n-d16-wa)) "ERR_PERM")
+              (equal (svc/uioutcome-code (cdr n-d16-pi)) "ERR_PERM")
+              (equal (svc/uioutcome-code (cdr n-d5-wa)) "ERR_PERM")
+              (equal (svc/uioutcome-code (cdr n-d5-pi)) "ERR_PERM")
+              (equal (svc/uioutcome-code (cdr n-pub)) "ERR_PERM")
+              (equal (svc/uioutcome-code (cdr n-fs)) "ERR_PERM")
+              (equal (svc/uioutcome-code (cdr n-med)) "ERR_PERM")
+              (equal (svc/uioutcome-code (cdr n-nm)) "ERR_PERM")
+              (fx= (svc/uioutcome-kind (cdr p-rel-pend)) (svc/UI-OUT-OK))
+              (res/err-p n-ep-wiped)
+              (fx= (svc/uioutcome-kind (cdr p-rel-live)) (svc/UI-OUT-OK))
+              (equal (svc/uioutcome-code (cdr n-pr-d4)) "ERR_PERM")
+              (equal (svc/uioutcome-code (cdr n-pr-g999)) "ERR_PERM"))
+         "V2-T7(e): R332 regressions (TCB auth incl. dom=16, full AOSA1 tail binding, wipe retire/relaunch, live paste target)" t)))
+
 ;; Group 13 (V2-T7(c)): host_tick watchdog gap pet keeps live session unlocked while >1000 ms stall commits FULL lock fence!
 (def- test-v2-host-tick-watchdog () -> bool !io
   (let* ((bt (svwm/boot-desktop-state nil 1 0 (map "host_nonce" "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "w" 512 "h" 300 "now_ms" 1000)))
@@ -1821,8 +1897,9 @@
          (ok (and (test-v2-store-kernel) ok))
          (ok (and (test-v2-clip-and-wm) ok))
          (ok (and (test-v2-sol-regressions) ok))
+         (ok (and (test-v2-r332-regressions) ok))
          (ok (and (test-v2-host-tick-watchdog) ok)))
     (if ok
-      (progn (print "[PASS] run_os_desktop_svc_test: all 14 CONSENT, PICKER, MEDIA, SYS, LOCK, DISP-fences, INSPECT, MOD, HARDENING, V2-STORE, V2-CLIP-WM, V2-SOL and V2-WATCHDOG groups OK")
+      (progn (print "[PASS] run_os_desktop_svc_test: all 15 CONSENT, PICKER, MEDIA, SYS, LOCK, DISP-fences, INSPECT, MOD, HARDENING, V2-STORE, V2-CLIP-WM, V2-SOL, V2-R332 and V2-WATCHDOG groups OK")
              0)
       1)))
