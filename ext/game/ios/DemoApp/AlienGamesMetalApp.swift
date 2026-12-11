@@ -4,7 +4,52 @@
 import UIKit
 import Metal
 import MetalKit
+import AVFoundation
 import Darwin
+import os.lock
+
+// Lock-guarded FM synth state shared cleanly between main thread and CoreAudio real-time thread
+// without capturing the UIViewController inside the audio render callback.
+final class NativeSynthState {
+  private var lock = os_unfair_lock_s()
+  private var freq: Float = 0
+  private var env: Float = 0
+  private var phase: Float = 0
+
+  func trigger(freqHz: Float) {
+    os_unfair_lock_lock(&lock)
+    freq = freqHz
+    env = 0.7
+    os_unfair_lock_unlock(&lock)
+  }
+
+  func render(frameCount: Int, sampleRate: Float, abl: UnsafeMutableAudioBufferListPointer) {
+    os_unfair_lock_lock(&lock)
+    var f = freq; var e = env; var ph = phase
+    os_unfair_lock_unlock(&lock)
+    if e <= 0.001 {
+      for buf in abl {
+        if let ptr = buf.mData?.assumingMemoryBound(to: Float.self) {
+          for i in 0..<frameCount { ptr[i] = 0 }
+        }
+      }
+      return
+    }
+    let invSr = 2.0 * Float.pi / max(8000.0, sampleRate)
+    for i in 0..<frameCount {
+      ph += f * invSr
+      if ph > 2.0 * Float.pi { ph -= 2.0 * Float.pi }
+      let s = sinf(ph + 0.45 * sinf(ph * 2.0)) * e * 0.18
+      e *= 0.9992
+      for buf in abl {
+        if let ptr = buf.mData?.assumingMemoryBound(to: Float.self) { ptr[i] = s }
+      }
+    }
+    os_unfair_lock_lock(&lock)
+    env = e; phase = ph
+    os_unfair_lock_unlock(&lock)
+  }
+}
 
 // Dedicated-thread native serve-loop bridge (ext/game/ios/DemoApp/ag_native_bridge.c)
 @_silgen_name("ag_bridge_init") func ag_bridge_init(_ seed: Int32, _ vw: Int32, _ vh: Int32) -> Int32
@@ -52,6 +97,12 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
   private var addPipe: MTLRenderPipelineState!
   private var hudLabel: UILabel!
   private var mutBtn: UIButton!
+  private var gameSeg: UISegmentedControl!
+  private var audioEngine: AVAudioEngine?
+  private let synthState = NativeSynthState()
+  private var activeGame: Int = 2 // 0=Hyperion 3D, 1=Aether Drift 3D, 2=Void Sentinel 3D
+  private let gameNames = ["HYPERION 3D", "AETHER DRIFT", "VOID SENTINEL"]
+  private let gameSeeds: [Int32] = [20263002, 20268001, 20269001] // %3 == 0, 1, 2
   private var dlBuf = [UInt8](repeating: 0, count: 131072)
   private var aginBuf = [UInt8](repeating: 0, count: 64)
   private var agovBuf = [UInt8](repeating: 0, count: 528)
@@ -132,26 +183,66 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     mutBtn.layer.borderColor = UIColor(red: 0.96, green: 0.36, blue: 0.85, alpha: 0.72).cgColor
     mutBtn.addTarget(self, action: #selector(toggleMutator), for: .touchUpInside)
     view.addSubview(mutBtn)
+
+    gameSeg = UISegmentedControl(items: ["HYP", "AETHER", "SENTINEL"])
+    gameSeg.selectedSegmentIndex = activeGame
+    gameSeg.translatesAutoresizingMaskIntoConstraints = false
+    gameSeg.backgroundColor = UIColor(red: 0.04, green: 0.08, blue: 0.16, alpha: 0.88)
+    gameSeg.selectedSegmentTintColor = UIColor(red: 0.08, green: 0.72, blue: 0.56, alpha: 0.92)
+    gameSeg.setTitleTextAttributes([.foregroundColor: UIColor(red: 0.75, green: 0.88, blue: 1.0, alpha: 1), .font: UIFont.monospacedSystemFont(ofSize: 10, weight: .bold)], for: .normal)
+    gameSeg.setTitleTextAttributes([.foregroundColor: UIColor(red: 0.02, green: 0.06, blue: 0.12, alpha: 1), .font: UIFont.monospacedSystemFont(ofSize: 10, weight: .heavy)], for: .selected)
+    gameSeg.addTarget(self, action: #selector(onSwitchGame), for: .valueChanged)
+    view.addSubview(gameSeg)
+
     NSLayoutConstraint.activate([
-      mutBtn.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+      gameSeg.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 10),
+      gameSeg.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+      gameSeg.heightAnchor.constraint(equalToConstant: 28),
+      mutBtn.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -10),
       mutBtn.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
       mutBtn.heightAnchor.constraint(equalToConstant: 28)
     ])
 
-    let r1 = ag_bridge_init(20261211, vw, vh)
-    hudLabel.text = "  NATIVE ARM64 · METAL HDR · init=\(r1)  "
-    // Pre-step 65 frames and activate GEN 1 Hyper-Warp live mutator so first frame showcases HDR Bloom + Magenta Ribbons!
-    for _ in 0..<50 { stepSim() }
-    mutGen = 1
-    mutBtn.setTitle("  LIVE AGOV: GEN 1 HYPER-WARP  ", for: .normal)
-    for _ in 0..<25 { stepSim() }
+    setupNativeAudio()
+    bootSelectedGame()
     mtkView.isPaused = false
     mtkView.enableSetNeedsDisplay = false
   }
 
+  private func setupNativeAudio() {
+    let eng = AVAudioEngine()
+    let sr = max(44100.0, eng.outputNode.inputFormat(forBus: 0).sampleRate)
+    guard let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sr, channels: 2, interleaved: false) else { return }
+    let synth = self.synthState
+    let src = AVAudioSourceNode(format: fmt) { _, _, frameCount, audioBufferList -> OSStatus in
+      synth.render(frameCount: Int(frameCount), sampleRate: Float(sr), abl: UnsafeMutableAudioBufferListPointer(audioBufferList))
+      return noErr
+    }
+    eng.attach(src)
+    eng.connect(src, to: eng.mainMixerNode, format: fmt)
+    try? eng.start()
+    audioEngine = eng
+  }
+
+  private func bootSelectedGame() {
+    tick = 0
+    let seed = gameSeeds[activeGame]
+    let r1 = ag_bridge_init(seed, vw, vh)
+    hudLabel.text = "  ARM64 METAL · \(gameNames[activeGame]) · init=\(r1)  "
+    for _ in 0..<45 { stepSim() }
+    mutGen = 1
+    mutBtn.setTitle("  AGOV GEN 1  ", for: .normal)
+    for _ in 0..<30 { stepSim() }
+  }
+
+  @objc private func onSwitchGame() {
+    activeGame = max(0, min(2, gameSeg.selectedSegmentIndex))
+    bootSelectedGame()
+  }
+
   @objc private func toggleMutator() {
     mutGen = (mutGen == 0) ? 1 : 0
-    mutBtn.setTitle(mutGen > 0 ? "  LIVE AGOV: GEN \(mutGen) HYPER-WARP  " : "  LIVE AGOV: GEN 0 BASE  ", for: .normal)
+    mutBtn.setTitle(mutGen > 0 ? "  AGOV GEN \(mutGen)  " : "  AGOV GEN 0  ", for: .normal)
   }
 
   private func writeF64(_ buf: inout [UInt8], _ off: Int, _ v: Double) {
@@ -365,12 +456,16 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
         pushDisc(true, cx, cy, rOut * 0.52, 16, (cIn.0, cIn.1, cIn.2, cIn.3 * 0.45), fw, fh)
         off += 28
       } else if op == 9 { off += 36 }
-      else if op == 10 { off += 20 }
+      else if op == 10 {
+        let sfxId = (hdr >> 8) & 255
+        if sfxId > 0 { synthState.trigger(freqHz: 220.0 + Float(sfxId) * 95.0) }
+        off += 20
+      }
       else if op == 11 { off += 12 }
       else { break }
     }
 
-    hudLabel.text = "  ARM64 METAL HDR · GEN \(mutGen) · T\(tick) · \(triCount) TRIS  "
+    hudLabel.text = "  ARM64 METAL · \(gameNames[activeGame]) · GEN \(mutGen) · T\(tick) · \(triCount)T  "
 
     guard let pass = view.currentRenderPassDescriptor,
           let drawable = view.currentDrawable,

@@ -1,0 +1,42 @@
+;;; lib/game/depth3d_guard.aln -- Verified WebGL2 hardware 16-bit Z-buffer, dynamic point-light &
+;;; Void Sentinel 3D boss-arena guards. Extracted into Lean 4 (`GameExtracted.lean`, G-P12).
+
+(module game.depth3d_guard
+  (export g12-z16-min g12-z16-max g12-max-bolts g12-shield-count
+          g12-clamp-z16 g12-depth-ordered? g12-light-radius-ok?
+          g12-clamp-shield-hp g12-boss-max-hp g12-clamp-bolt-count g12-pwa-cache-entries-ok?)
+
+  (def g12-z16-min () -> i64 1)
+  (def g12-z16-max () -> i64 65535)
+  (def g12-max-bolts () -> i64 28)
+  (def g12-shield-count () -> i64 4)
+
+  ;; Clamps 16-bit hardware depth tag into [1, 65535] (0 is reserved for legacy depth-less triangles).
+  (def g12-clamp-z16 ((z i64)) -> i64
+    (if (fx< z 1) 1 (if (fx> z 65535) 65535 z)))
+
+  ;; True when near depth z-near strictly precedes far depth z-far inside valid 16-bit range.
+  (def g12-depth-ordered? ((z-near i64) (z-far i64)) -> bool
+    (and (fx>= z-near 1) (fx< z-near z-far) (fx<= z-far 65535)))
+
+  ;; True when a dynamic point-light candidate orb radius stays positive and strictly under half viewport width.
+  (def g12-light-radius-ok? ((r-px i64) (vw i64)) -> bool
+    (and (fx> r-px 0) (fx>= vw 240) (fx<= vw 4096) (fx< (fx* r-px 2) vw)))
+
+  ;; Clamps orbiting 3D shield plate HP into [0, 64].
+  (def g12-clamp-shield-hp ((hp i64)) -> i64
+    (if (fx< hp 0) 0 (if (fx> hp 64) 64 hp)))
+
+  ;; Deterministic boss tier max HP: 40 + 16*tier for tier in [1, 100], clamped cleanly.
+  (def g12-boss-max-hp ((tier i64)) -> i64
+    (let ((tc (if (fx< tier 1) 1 (if (fx> tier 100) 100 tier))))
+      (fx+ 40 (fx* tc 16))))
+
+  ;; Clamps active 3D plasma bolt + boss salvo list length into [0, 28].
+  (def g12-clamp-bolt-count ((n i64)) -> i64
+    (if (fx< n 0) 0 (if (fx> n 28) 28 n)))
+
+  ;; Bounded PWA offline cache manifest entry count [1, 128].
+  (def g12-pwa-cache-entries-ok? ((n i64)) -> bool
+    (and (fx>= n 1) (fx<= n 128)))
+)

@@ -1,0 +1,411 @@
+;;; examples/games/void_sentinel_3d/void_sentinel_3d.aln -- Game #9: Void Sentinel 3D.
+;;; Pure deterministic 3D orbital boss-rush arena using hardware Z-buffered 3D octahedra,
+;;; destructible orbiting shield plates, homing plasma bolts, dynamic WebGL2 point-light
+;;; cores, and AGMP v2 live boss-AI hot-reloading. Zero I/O, zero lib/os_* imports.
+
+(module void_sentinel_3d
+  (import result :as r)
+  (import game.core :as gcore)
+  (import game.draw :as gdraw)
+  (import game.math3d :as m3)
+  (export VoidSentinelState vs-fixed-dt-us vs-game-id vs-schema-hash vs-param-contract
+          vs-init vs-step vs-render vs-snapshot vs-restore vs-telemetry
+          vs-state-tick vs-state-score vs-state-boss-hp vs-state-tier vs-state-mut-gen)
+
+  (struct VoidSentinelState
+    (seed i64) (rng i64) (vw i64) (vh i64) (tick i64) (commit-seq i64)
+    (score i64) (tier i64) (lives i64) (combo i64) (mut-gen i64) (has-agov i64)
+    (boss-hp i64) (boss-max-hp i64) (fire-cd i64) (salvo-cd i64) (hit-flash i64)
+    (px f64) (py f64) (vx f64) (vy f64) (bank f64)
+    (boss-x f64) (boss-y f64) (boss-z f64) (boss-yaw f64) (shield-ang f64)
+    (sh-hp (list i64))
+    (bx (list f64)) (by (list f64)) (bz (list f64)) (bkind (list i64))
+    (burst-x f64) (burst-y f64) (burst-z f64) (burst-age f64)
+    (sfx-ev i64) (params f64-vec))
+
+  (def vs-fixed-dt-us () -> i64 16667)
+  (def vs-game-id () -> str "void_sentinel_3d")
+
+  (def- push-cslot ((sb !strbuf) (lo f64) (hi f64) (dv f64)) -> !strbuf
+    (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb lo) hi) dv))
+
+  (def- push-f64-zeros ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (push-f64-zeros (strbuf-push-f64! sb 0.0) (fx- k 1))))
+
+  (def vs-schema-hash () -> str
+    (let* (((sb !strbuf) (strbuf-new 32))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
+             3141592659) 2718281829) 1618033989) 1732050809))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
+             2236067979) 2449489749) 2645751319) 2828427129)))
+      (strbuf-to-str sb)))
+
+  (def vs-param-contract () -> str
+    (let* (((sb !strbuf) (strbuf-new 1544))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb 1129334593) 1))
+           ((sb !strbuf) (push-cslot sb 0.3 3.5 1.0)) ;; 0: boss orbit speed
+           ((sb !strbuf) (push-cslot sb 0.5 3.0 1.0)) ;; 1: player fire rate
+           ((sb !strbuf) (push-cslot sb 0.4 2.5 1.0)) ;; 2: boss salvo speed
+           ((sb !strbuf) (push-cslot sb 0.6 2.4 1.0)) ;; 3: player thrust
+           ((sb !strbuf) (push-cslot sb 0.5 4.0 1.0)) ;; 4: plasma damage
+           ((sb !strbuf) (push-f64-zeros sb 177)))
+      (strbuf-to-str sb)))
+
+  (def- default-params () -> f64-vec
+    (let* ((p0 (f64-vec-make 64 1.0))
+           (p1 (f64-vec-set p0 0 1.0))
+           (p2 (f64-vec-set p1 1 1.0))
+           (p3 (f64-vec-set p2 2 1.0))
+           (p4 (f64-vec-set p3 3 1.0)))
+      (f64-vec-set p4 4 1.0)))
+
+  (def- init-shields ((tier i64)) -> (list i64)
+    (let ((hp (fx+ 4 (fx* tier 2))))
+      (list hp hp hp hp)))
+
+  (def vs-init ((seed i64) (vw i64) (vh i64)) -> VoidSentinelState
+    (let* ((w (if (fx< vw 240) 360 (if (fx> vw 1920) 1920 vw)))
+           (h (if (fx< vh 320) 640 (if (fx> vh 1920) 1920 vh)))
+           (r0 (gcore/ag-rng-next (if (fx= seed 0) 90210 seed))))
+      (make-voidsentinelstate seed r0 w h 0 0 0 1 5 1 0 0 40 40 0 28 0
+        0.0 -0.85 0.0 0.0 0.0
+        0.0 0.55 15.0 0.0 0.0
+        (init-shields 1)
+        nil nil nil nil
+        0.0 0.0 15.0 99.0 0 (default-params))))
+
+  (def- read-params-agov ((agov str) (old f64-vec)) -> f64-vec
+    (if (fx< (len agov) 528)
+      old
+      (let* ((p0 (m3/m3-clamp (bytes-f64-at agov 16) 0.3 3.5))
+             (p1 (m3/m3-clamp (bytes-f64-at agov 24) 0.5 3.0))
+             (p2 (m3/m3-clamp (bytes-f64-at agov 32) 0.4 2.5))
+             (p3 (m3/m3-clamp (bytes-f64-at agov 40) 0.6 2.4))
+             (p4 (m3/m3-clamp (bytes-f64-at agov 48) 0.5 4.0)))
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set old 0 p0) 1 p1) 2 p2) 3 p3) 4 p4))))
+
+  (def- list-at-i ((xs (list i64)) (k i64)) -> i64
+    (if (null xs) 0 (if (fx= k 0) (car xs) (list-at-i (cdr xs) (fx- k 1)))))
+
+  (def- list-set-i ((xs (list i64)) (k i64) (v i64)) -> (list i64)
+    (if (null xs) nil (if (fx= k 0) (cons v (cdr xs)) (cons (car xs) (list-set-i (cdr xs) (fx- k 1) v)))))
+
+  (def- alive-shields ((xs (list i64))) -> i64
+    (if (null xs) 0 (fx+ (if (fx> (car xs) 0) 1 0) (alive-shields (cdr xs)))))
+
+  ;; Check if a player plasma bolt hits one of the 4 orbiting 3D shield plates.
+  (def- hit-shield-idx ((bx f64) (by f64) (bz f64) (boss-x f64) (boss-y f64) (boss-z f64) (sang f64) (sh-hp (list i64)) (k i64)) -> i64
+    (if (fx>= k 4)
+      -1
+      (if (fx<= (list-at-i sh-hp k) 0)
+        (hit-shield-idx bx by bz boss-x boss-y boss-z sang sh-hp (fx+ k 1))
+        (let* ((a (f64+ sang (f64* (f64 k) 1.5707963267948966)))
+               (sx (f64+ boss-x (f64* 2.45 (gcore/ag-cos a))))
+               (sz (f64+ boss-z (f64* 2.45 (gcore/ag-sin a))))
+               (dx (f64- bx sx)) (dy (f64- by boss-y)) (dz (f64- bz sz)))
+          (if (f64< (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)) 1.65)
+            k
+            (hit-shield-idx bx by bz boss-x boss-y boss-z sang sh-hp (fx+ k 1)))))))
+
+  (struct BoltStepRes
+    (bx (list f64)) (by (list f64)) (bz (list f64)) (bkind (list i64))
+    (sh-hp (list i64)) (boss-dmg i64) (player-hit i64) (score-add i64)
+    (hit-x f64) (hit-y f64) (hit-z f64) (did-hit bool))
+
+  ;; Advances player plasma bolts (kind=1, homing toward boss) & boss orbs (kind=2, flying toward player).
+  (def- step-bolts ((xs (list f64)) (ys (list f64)) (zs (list f64)) (ks (list i64))
+                    (px f64) (py f64) (boss-x f64) (boss-y f64) (boss-z f64) (sang f64)
+                    (sh-hp (list i64)) (salvo-sp f64) (dmg i64) (dt f64)
+                    (ox (list f64)) (oy (list f64)) (oz (list f64)) (ok (list i64))
+                    (bdmg i64) (phit i64) (sadd i64) (hx f64) (hy f64) (hz f64) (dh bool)) -> BoltStepRes
+    (if (null xs)
+      (make-boltstepres (reverse ox) (reverse oy) (reverse oz) (reverse ok) sh-hp bdmg phit sadd hx hy hz dh)
+      (let ((x0 (car xs)) (y0 (car ys)) (z0 (car zs)) (k0 (car ks)))
+        (if (fx= k0 1)
+          ;; Player homing plasma bolt moving +Z toward boss
+          (let* ((nx (f64+ x0 (f64* (f64- boss-x x0) (f64* dt 2.4))))
+                 (ny (f64+ y0 (f64* (f64- boss-y y0) (f64* dt 2.4))))
+                 (nz (f64+ z0 (f64* 26.0 dt)))
+                 (si (hit-shield-idx nx ny nz boss-x boss-y boss-z sang sh-hp 0)))
+            (cond
+              ((fx>= si 0)
+               (let* ((nhp (fx- (list-at-i sh-hp si) dmg))
+                      (sh2 (list-set-i sh-hp si (if (fx< nhp 0) 0 nhp)))
+                      (bonus (if (fx<= nhp 0) 150 25)))
+                 (step-bolts (cdr xs) (cdr ys) (cdr zs) (cdr ks) px py boss-x boss-y boss-z sang sh2 salvo-sp dmg dt
+                   ox oy oz ok bdmg phit (fx+ sadd bonus) nx ny nz t)))
+              ((and (f64> nz (f64- boss-z 1.4)) (f64< nz (f64+ boss-z 1.4))
+                    (f64< (f64+ (f64* (f64- nx boss-x) (f64- nx boss-x)) (f64* (f64- ny boss-y) (f64- ny boss-y))) 2.9))
+               (step-bolts (cdr xs) (cdr ys) (cdr zs) (cdr ks) px py boss-x boss-y boss-z sang sh-hp salvo-sp dmg dt
+                 ox oy oz ok (fx+ bdmg dmg) phit (fx+ sadd 40) nx ny nz t))
+              ((f64> nz 24.0)
+               (step-bolts (cdr xs) (cdr ys) (cdr zs) (cdr ks) px py boss-x boss-y boss-z sang sh-hp salvo-sp dmg dt
+                 ox oy oz ok bdmg phit sadd hx hy hz dh))
+              (t
+               (step-bolts (cdr xs) (cdr ys) (cdr zs) (cdr ks) px py boss-x boss-y boss-z sang sh-hp salvo-sp dmg dt
+                 (cons nx ox) (cons ny oy) (cons nz oz) (cons 1 ok) bdmg phit sadd hx hy hz dh))))
+          ;; Boss orbital plasma orb flying -Z toward player
+          (let* ((nz (f64- z0 (f64* (f64* 11.5 salvo-sp) dt)))
+                 (dx (f64- x0 px)) (dy (f64- y0 py)))
+            (cond
+              ((and (f64< nz 2.4) (f64> nz 0.9) (f64< (f64+ (f64* dx dx) (f64* dy dy)) 0.72))
+               (step-bolts (cdr xs) (cdr ys) (cdr zs) (cdr ks) px py boss-x boss-y boss-z sang sh-hp salvo-sp dmg dt
+                 ox oy oz ok bdmg (fx+ phit 1) sadd x0 y0 2.0 t))
+              ((f64< nz 0.8)
+               (step-bolts (cdr xs) (cdr ys) (cdr zs) (cdr ks) px py boss-x boss-y boss-z sang sh-hp salvo-sp dmg dt
+                 ox oy oz ok bdmg phit sadd hx hy hz dh))
+              (t
+               (step-bolts (cdr xs) (cdr ys) (cdr zs) (cdr ks) px py boss-x boss-y boss-z sang sh-hp salvo-sp dmg dt
+                 (cons x0 ox) (cons y0 oy) (cons nz oz) (cons 2 ok) bdmg phit sadd hx hy hz dh))))))))
+
+  (def- cap-list-f ((xs (list f64)) (k i64)) -> (list f64)
+    (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (cap-list-f (cdr xs) (fx- k 1)))))
+
+  (def- cap-list-i ((xs (list i64)) (k i64)) -> (list i64)
+    (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (cap-list-i (cdr xs) (fx- k 1)))))
+
+  (def vs-step ((st VoidSentinelState) (agin str) (agov str) (dt-us i64)) -> VoidSentinelState
+    (let* ((tick (fx+ (voidsentinelstate-tick st) 1))
+           (dt (f64/ (f64 (if (fx< dt-us 1000) 16667 (if (fx> dt-us 50000) 50000 dt-us))) 1000000.0))
+           (has-ov (fx>= (len agov) 528))
+           (mgen (if has-ov (bytes-u32-at agov 8) (voidsentinelstate-mut-gen st)))
+           (params (if has-ov (read-params-agov agov (voidsentinelstate-params st)) (voidsentinelstate-params st)))
+           (p-orbit (f64-vec-ref params 0))
+           (p-fire (f64-vec-ref params 1))
+           (p-salvo (f64-vec-ref params 2))
+           (p-thrust (f64-vec-ref params 3))
+           (p-dmg (let ((d (f64->int (f64+ 0.5 (f64-vec-ref params 4))))) (if (fx< d 1) 1 d)))
+           ;; Parse AGIN v1 inputs
+           (in-ok (fx>= (len agin) 40))
+           (btns (if in-ok (bytes-u32-at agin 4) 0))
+           (ax0 (if in-ok (bytes-f32-at agin 8) 0.0))
+           (ay0 (if in-ok (bytes-f32-at agin 12) 0.0))
+           (pdown (if in-ok (fxand (bytes-u32-at agin 24) 1) 0))
+           (ppx (if in-ok (bytes-f32-at agin 16) 0.5))
+           (ppy (if in-ok (bytes-f32-at agin 20) 0.5))
+           (d-left (not (fx= (fxand btns 1) 0)))
+           (d-right (not (fx= (fxand btns 2) 0)))
+           (d-up (not (fx= (fxand btns 4) 0)))
+           (d-down (not (fx= (fxand btns 8) 0)))
+           (steer-x (if (fx= pdown 1)
+                      (m3/m3-clamp (f64* (f64- (f64* (f64- ppx 0.5) 6.4) (voidsentinelstate-px st)) 2.1) -1.0 1.0)
+                      (f64+ ax0 (if d-left -1.0 (if d-right 1.0 0.0)))))
+           (steer-y (if (fx= pdown 1)
+                      (m3/m3-clamp (f64* (f64- (f64* (f64- 0.55 ppy) 4.0) (voidsentinelstate-py st)) 2.1) -1.0 1.0)
+                      (f64+ (f64- 0.0 ay0) (if d-up 1.0 (if d-down -1.0 0.0)))))
+           ;; Gentle autopilot sway when idle so live showcase demos look alive immediately
+           (idle (and (f64< (if (f64< steer-x 0.0) (f64- 0.0 steer-x) steer-x) 0.02)
+                      (f64< (if (f64< steer-y 0.0) (f64- 0.0 steer-y) steer-y) 0.02)))
+           (tx (if idle (f64* (gcore/ag-sin (f64* (f64 tick) 0.032)) 0.62) steer-x))
+           (ty (if idle (f64* (gcore/ag-cos (f64* (f64 tick) 0.024)) 0.30) steer-y))
+           (vx1 (f64* (f64+ (voidsentinelstate-vx st) (f64* (f64* tx 17.5) (f64* p-thrust dt))) 0.87))
+           (vy1 (f64* (f64+ (voidsentinelstate-vy st) (f64* (f64* ty 14.0) (f64* p-thrust dt))) 0.87))
+           (px1 (m3/m3-clamp (f64+ (voidsentinelstate-px st) (f64* vx1 dt)) -3.1 3.1))
+           (py1 (m3/m3-clamp (f64+ (voidsentinelstate-py st) (f64* vy1 dt)) -1.45 1.35))
+           (bank1 (m3/m3-clamp (f64* vx1 0.13) -0.58 0.58))
+           ;; Boss orbital figure-8 & shield rotation
+           (t-f (f64* (f64 tick) (f64* 0.028 p-orbit)))
+           (bx1 (f64* 1.85 (gcore/ag-sin t-f)))
+           (by1 (f64+ 0.48 (f64* 0.55 (gcore/ag-cos (f64* t-f 1.5)))))
+           (bz1 (f64+ 14.5 (f64* 2.2 (gcore/ag-sin (f64* t-f 0.7)))))
+           (byaw1 (f64+ (voidsentinelstate-boss-yaw st) (f64* (f64* 1.35 p-orbit) dt)))
+           (sang1 (f64+ (voidsentinelstate-shield-ang st) (f64* (f64* 1.95 p-orbit) dt)))
+           ;; Step projectiles & collisions
+           (bs (step-bolts (voidsentinelstate-bx st) (voidsentinelstate-by st) (voidsentinelstate-bz st) (voidsentinelstate-bkind st)
+                 px1 py1 bx1 by1 bz1 sang1 (voidsentinelstate-sh-hp st) p-salvo p-dmg dt
+                 nil nil nil nil 0 0 0 0.0 0.0 0.0 nil))
+           ;; Auto-fire twin homing plasma bolts
+           (fcd0 (fx- (voidsentinelstate-fire-cd st) 1))
+           (fire-now (fx<= fcd0 0))
+           (fire-iv (let ((v (f64->int (f64/ 13.0 p-fire)))) (if (fx< v 4) 4 v)))
+           (fcd1 (if fire-now fire-iv fcd0))
+           (bx-a (if fire-now (cons (f64- px1 0.35) (cons (f64+ px1 0.35) (boltstepres-bx bs))) (boltstepres-bx bs)))
+           (by-a (if fire-now (cons py1 (cons py1 (boltstepres-by bs))) (boltstepres-by bs)))
+           (bz-a (if fire-now (cons 2.2 (cons 2.2 (boltstepres-bz bs))) (boltstepres-bz bs)))
+           (bk-a (if fire-now (cons 1 (cons 1 (boltstepres-bkind bs))) (boltstepres-bkind bs)))
+           ;; Boss spiral plasma salvo
+           (scd0 (fx- (voidsentinelstate-salvo-cd st) 1))
+           (salvo-now (fx<= scd0 0))
+           (scd1 (if salvo-now (let ((v (f64->int (f64/ 30.0 p-salvo)))) (if (fx< v 10) 10 v)) scd0))
+           (sa (f64* (f64 tick) 0.35))
+           (bx-b (if salvo-now (cons (f64+ bx1 (f64* 1.2 (gcore/ag-cos sa))) (cons (f64- bx1 (f64* 1.2 (gcore/ag-cos sa))) bx-a)) bx-a))
+           (by-b (if salvo-now (cons (f64+ by1 (f64* 0.7 (gcore/ag-sin sa))) (cons (f64- by1 (f64* 0.7 (gcore/ag-sin sa))) by-a)) by-a))
+           (bz-b (if salvo-now (cons (f64- bz1 1.2) (cons (f64- bz1 1.2) bz-a)) bz-a))
+           (bk-b (if salvo-now (cons 2 (cons 2 bk-a)) bk-a))
+           ;; Boss HP & tier escalation
+           (hp0 (fx- (voidsentinelstate-boss-hp st) (boltstepres-boss-dmg bs)))
+           (defeated (fx<= hp0 0))
+           (tier1 (if defeated (fx+ (voidsentinelstate-tier st) 1) (voidsentinelstate-tier st)))
+           (maxhp1 (if defeated (fx+ 40 (fx* tier1 16)) (voidsentinelstate-boss-max-hp st)))
+           (hp1 (if defeated maxhp1 hp0))
+           (sh1 (if defeated (init-shields tier1) (boltstepres-sh-hp bs)))
+           (combo1 (if (fx> (boltstepres-player-hit bs) 0) 1
+                     (if (or defeated (boltstepres-did-hit bs))
+                       (let ((nc (fx+ (voidsentinelstate-combo st) (if defeated 2 1)))) (if (fx> nc 12) 12 nc))
+                       (voidsentinelstate-combo st))))
+           (lives1 (let ((nl (fx- (voidsentinelstate-lives st) (boltstepres-player-hit bs))))
+                     (if (fx<= nl 0) 5 nl)))
+           (score1 (fx+ (voidsentinelstate-score st)
+                     (fx+ (fx* (boltstepres-score-add bs) (if (fx< combo1 1) 1 combo1))
+                          (if defeated (fx* 1000 tier1) 0))))
+           (bage0 (f64+ (voidsentinelstate-burst-age st) dt))
+           (did-b (or defeated (boltstepres-did-hit bs)))
+           (bux (if did-b (if defeated bx1 (boltstepres-hit-x bs)) (voidsentinelstate-burst-x st)))
+           (buy (if did-b (if defeated by1 (boltstepres-hit-y bs)) (voidsentinelstate-burst-y st)))
+           (buz (if did-b (if defeated bz1 (boltstepres-hit-z bs)) (voidsentinelstate-burst-z st)))
+           (bage1 (if did-b 0.0 (if (f64> bage0 1.2) 99.0 bage0)))
+           (hfl1 (if (or defeated (fx> (boltstepres-boss-dmg bs) 0)) 6
+                   (if (fx> (voidsentinelstate-hit-flash st) 0) (fx- (voidsentinelstate-hit-flash st) 1) 0)))
+           (sfx (cond (defeated 6) ((fx> (boltstepres-player-hit bs) 0) 5) ((boltstepres-did-hit bs) 3) (fire-now 1) (t 0))))
+      (make-voidsentinelstate (voidsentinelstate-seed st) (gcore/ag-rng-next (voidsentinelstate-rng st))
+        (voidsentinelstate-vw st) (voidsentinelstate-vh st) tick (fx+ (voidsentinelstate-commit-seq st) 1)
+        score1 tier1 lives1 combo1 mgen (if has-ov 1 (voidsentinelstate-has-agov st))
+        hp1 maxhp1 fcd1 scd1 hfl1
+        px1 py1 vx1 vy1 bank1
+        bx1 by1 bz1 byaw1 sang1 sh1
+        (cap-list-f bx-b 28) (cap-list-f by-b 28) (cap-list-f bz-b 28) (cap-list-i bk-b 28)
+        bux buy buz bage1 sfx params)))
+
+  ;; Perspective arena floor grid lines.
+  (def- emit-grid-z ((db gdraw/AgDrawBuf) (k i64) (z-off f64) (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)) -> gdraw/AgDrawBuf
+    (if (fx>= k 9)
+      db
+      (let* ((z (f64- (f64+ 3.0 (f64* (f64 k) 3.6)) z-off))
+             (x0 (m3/m3-proj-x -6.0 -2.1 z cx focal cr sr)) (y0 (m3/m3-proj-y -6.0 -2.1 z cy focal cr sr))
+             (x1 (m3/m3-proj-x 6.0 -2.1 z cx focal cr sr))  (y1 (m3/m3-proj-y 6.0 -2.1 z cy focal cr sr)))
+        (emit-grid-z (gdraw/agdl-line db 1 x0 y0 x1 y1 1.4 812171912) (fx+ k 1) z-off cx cy focal cr sr))))
+
+  ;; Emit the 4 hardware Z-buffered orbiting 3D shield plates around the Void Sentinel.
+  (def- emit-shields ((db gdraw/AgDrawBuf) (k i64) (sh-hp (list i64))
+                      (bx f64) (by f64) (bz f64) (sang f64)
+                      (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)) -> gdraw/AgDrawBuf
+    (if (fx>= k 4)
+      db
+      (let ((hp (list-at-i sh-hp k)))
+        (if (fx<= hp 0)
+          (emit-shields db (fx+ k 1) sh-hp bx by bz sang cx cy focal cr sr)
+          (let* ((a (f64+ sang (f64* (f64 k) 1.5707963267948966)))
+                 (sx (f64+ bx (f64* 2.45 (gcore/ag-cos a))))
+                 (sz (f64+ bz (f64* 2.45 (gcore/ag-sin a))))
+                 (d1 (m3/m3-emit-octahedron-z db sx by sz 0.62 (f64* a -2.0) 0.35 769658111 584314623 cx cy focal cr sr)))
+            (emit-shields d1 (fx+ k 1) sh-hp bx by bz sang cx cy focal cr sr))))))
+
+  (def- emit-bolts ((db gdraw/AgDrawBuf) (xs (list f64)) (ys (list f64)) (zs (list f64)) (ks (list i64))
+                    (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)) -> gdraw/AgDrawBuf
+    (if (null xs)
+      db
+      (let* ((x (car xs)) (y (car ys)) (z (car zs)) (k (car ks))
+             (sx (m3/m3-proj-x x y z cx focal cr sr))
+             (sy (m3/m3-proj-y x y z cy focal cr sr))
+             (rad (m3/m3-clamp (f64/ (if (fx= k 1) 42.0 62.0) (if (f64< z 1.0) 1.0 z)) 2.5 14.0))
+             (col (if (fx= k 1) 584314623 4281911295)))
+        (emit-bolts (gdraw/agdl-circle db 1 sx sy rad col 0) (cdr xs) (cdr ys) (cdr zs) (cdr ks) cx cy focal cr sr))))
+
+  (def vs-render ((st VoidSentinelState) (alpha-q16 i64)) -> str
+    (let* ((vw (voidsentinelstate-vw st)) (vh (voidsentinelstate-vh st))
+           (fw (f64 vw)) (fh (f64 vh))
+           (cx (f64* fw 0.5)) (cy (f64* fh 0.44))
+           (focal (f64* fw 0.88))
+           (roll (f64* (voidsentinelstate-bank st) -0.18))
+           (cr (gcore/ag-cos roll)) (sr (gcore/ag-sin roll))
+           (tick (voidsentinelstate-tick st))
+           (z-off (f64* (f64 (fxmod tick 36)) 0.1))
+           (bx (voidsentinelstate-boss-x st)) (by (voidsentinelstate-boss-y st)) (bz (voidsentinelstate-boss-z st))
+           (bsx (m3/m3-proj-x bx by bz cx focal cr sr))
+           (bsy (m3/m3-proj-y bx by bz cy focal cr sr))
+           (d0 (gdraw/agdl-begin vw vh alpha-q16 tick (voidsentinelstate-commit-seq st) (voidsentinelstate-mut-gen st) 24576))
+           (d1 (gdraw/agdl-world-theme d0 4 0 202116351 471215615 4101158655 1528936191))
+           (d2 (gdraw/agdl-starfield d1 4 72 (voidsentinelstate-seed st) (f64* (f64 tick) 1.2) 0.85 3858759679))
+           (d3 (emit-grid-z d2 0 z-off cx cy focal cr sr))
+           ;; Boss orbital aura & point-light core (drives WebGL2 dynamic uLightPos/uLightCol!)
+           (d4 (gdraw/agdl-ring-glow d3 1 bsx bsy (f64/ 260.0 bz) (f64/ 360.0 bz) 4101158580 1528936020))
+           (d5 (gdraw/agdl-circle d4 1 bsx bsy (f64/ 240.0 bz) 4281911240 0))
+           ;; Hardware Z-buffered 3D Void Sentinel core + 4 orbiting destructible 3D shield plates
+           (boss-col (if (fx> (voidsentinelstate-hit-flash st) 0) 4294967295 3625205759))
+           (d6 (m3/m3-emit-octahedron-z d5 bx by bz 1.55 (voidsentinelstate-boss-yaw st)
+                 (f64* 0.35 (gcore/ag-sin (f64* (f64 tick) 0.04))) boss-col 4101158655 cx cy focal cr sr))
+           (d7 (emit-shields d6 0 (voidsentinelstate-sh-hp st) bx by bz (voidsentinelstate-shield-ang st) cx cy focal cr sr))
+           ;; Projectiles & 3D spark bursts
+           (d8 (emit-bolts d7 (voidsentinelstate-bx st) (voidsentinelstate-by st) (voidsentinelstate-bz st) (voidsentinelstate-bkind st) cx cy focal cr sr))
+           (d9 (if (f64< (voidsentinelstate-burst-age st) 1.0)
+                 (m3/m3-emit-particle-burst d8 (voidsentinelstate-burst-x st) (voidsentinelstate-burst-y st) (voidsentinelstate-burst-z st)
+                   (voidsentinelstate-burst-age st) 4289901567 cx cy focal cr sr)
+                 d8))
+           ;; Player banking 3D delta starfighter
+           (psx (f64+ cx (f64* (voidsentinelstate-px st) (f64* fw 0.125))))
+           (psy (f64+ (f64* fh 0.78) (f64* (f64- 0.0 (voidsentinelstate-py st)) (f64* fh 0.085))))
+           (d10 (m3/m3-emit-starfighter d9 psx psy (voidsentinelstate-bank st) 0.45 (gcore/ag-sin (f64* (f64 tick) 0.25))))
+           ;; Boss HP bar & crisp minimal HUD
+           (hpf (m3/m3-clamp01 (f64/ (f64 (voidsentinelstate-boss-hp st)) (f64 (if (fx< (voidsentinelstate-boss-max-hp st) 1) 1 (voidsentinelstate-boss-max-hp st))))))
+           (bar-w (f64- fw 40.0))
+           (d11 (gdraw/agdl-rect d10 0 64 20.0 50.0 bar-w 8.0 607668479 0))
+           (d12 (gdraw/agdl-rect d11 1 64 20.0 50.0 (f64* bar-w hpf) 8.0 4281911295 0))
+           (d13 (gdraw/agdl-text d12 0 14.0 24.0 13.0 4126408703
+                  (cat "SENTINEL T" (cat (str (voidsentinelstate-tier st)) (cat "  SCORE " (str (voidsentinelstate-score st)))))))
+           (d14 (gdraw/agdl-text d13 2 (f64- fw 14.0) 24.0 13.0 584314623
+                  (cat "x" (cat (str (voidsentinelstate-combo st)) (cat "  GEN " (str (voidsentinelstate-mut-gen st)))))))
+           (ev (voidsentinelstate-sfx-ev st))
+           (d15 (if (fx> ev 0) (gdraw/agdl-sfx-trigger d14 ev 0 1.0 0.72 0.0) d14)))
+      (gdraw/agdl-finish d15)))
+
+  (def vs-snapshot ((st VoidSentinelState)) -> str
+    (let* (((sb !strbuf) (strbuf-new 640))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
+             1414743873) 1) (voidsentinelstate-tick st)) (voidsentinelstate-score st)))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
+             (voidsentinelstate-tier st)) (voidsentinelstate-lives st)) (voidsentinelstate-combo st)) (voidsentinelstate-mut-gen st)))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
+             (voidsentinelstate-boss-hp st)) (voidsentinelstate-boss-max-hp st)) (voidsentinelstate-vw st)) (voidsentinelstate-vh st)))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
+             (voidsentinelstate-seed st)) (voidsentinelstate-commit-seq st)) (voidsentinelstate-fire-cd st)) (voidsentinelstate-salvo-cd st)))
+           ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb
+             (voidsentinelstate-px st)) (voidsentinelstate-py st)) (voidsentinelstate-vx st)) (voidsentinelstate-vy st)))
+           ((sb !strbuf) (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! sb
+             (voidsentinelstate-boss-x st)) (voidsentinelstate-boss-y st)) (voidsentinelstate-boss-z st)) (voidsentinelstate-boss-yaw st)))
+           ((sb !strbuf) (strbuf-push-f64! sb (voidsentinelstate-shield-ang st)))
+           (sh (voidsentinelstate-sh-hp st))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb
+             (list-at-i sh 0)) (list-at-i sh 1)) (list-at-i sh 2)) (list-at-i sh 3))))
+      (strbuf-to-str sb)))
+
+  (def vs-restore ((old VoidSentinelState) (buf str)) -> (r/Result VoidSentinelState i64)
+    (if (or (fx< (len buf) 152) (not (fx= (bytes-u32-at buf 0) 1414743873)))
+      (r/Err -2)
+      (let* ((tick (bytes-u32-at buf 8)) (score (bytes-u32-at buf 12))
+             (tier (bytes-u32-at buf 16)) (lives (bytes-u32-at buf 20))
+             (combo (bytes-u32-at buf 24)) (mgen (bytes-u32-at buf 28))
+             (bhp (bytes-u32-at buf 32)) (bmax (bytes-u32-at buf 36))
+             (vw (bytes-u32-at buf 40)) (vh (bytes-u32-at buf 44))
+             (seed (bytes-u32-at buf 48)) (cseq (bytes-u32-at buf 52))
+             (fcd (bytes-u32-at buf 56)) (scd (bytes-u32-at buf 60))
+             (px (bytes-f64-at buf 64)) (py (bytes-f64-at buf 72))
+             (vx (bytes-f64-at buf 80)) (vy (bytes-f64-at buf 88))
+             (bx (bytes-f64-at buf 96)) (by (bytes-f64-at buf 104))
+             (bz (bytes-f64-at buf 112)) (byaw (bytes-f64-at buf 120))
+             (sang (bytes-f64-at buf 128))
+             (sh (list (bytes-u32-at buf 136) (bytes-u32-at buf 140)
+                       (bytes-u32-at buf 144) (bytes-u32-at buf 148))))
+        (r/Ok (make-voidsentinelstate seed (voidsentinelstate-rng old) vw vh tick cseq
+                score tier lives combo mgen (voidsentinelstate-has-agov old)
+                bhp bmax fcd scd 0
+                px py vx vy 0.0 bx by bz byaw sang sh
+                nil nil nil nil 0.0 0.0 15.0 99.0 0 (voidsentinelstate-params old))))))
+
+  (def vs-telemetry ((st VoidSentinelState)) -> str
+    (let* (((sb !strbuf) (strbuf-new 512))
+           ((sb !strbuf) (strbuf-push-f64! sb (f64 (voidsentinelstate-tick st))))
+           ((sb !strbuf) (strbuf-push-f64! sb (f64 (voidsentinelstate-score st))))
+           ((sb !strbuf) (strbuf-push-f64! sb (f64 (voidsentinelstate-combo st))))
+           ((sb !strbuf) (strbuf-push-f64! sb (f64 (voidsentinelstate-tier st))))
+           ((sb !strbuf) (strbuf-push-f64! sb (voidsentinelstate-px st)))
+           ((sb !strbuf) (strbuf-push-f64! sb (voidsentinelstate-py st)))
+           ((sb !strbuf) (strbuf-push-f64! sb (f64 (voidsentinelstate-mut-gen st))))
+           ((sb !strbuf) (push-f64-zeros sb 57)))
+      (strbuf-to-str sb)))
+
+  (def vs-state-tick ((st VoidSentinelState)) -> i64 (voidsentinelstate-tick st))
+  (def vs-state-score ((st VoidSentinelState)) -> i64 (voidsentinelstate-score st))
+  (def vs-state-boss-hp ((st VoidSentinelState)) -> i64 (voidsentinelstate-boss-hp st))
+  (def vs-state-tier ((st VoidSentinelState)) -> i64 (voidsentinelstate-tier st))
+  (def vs-state-mut-gen ((st VoidSentinelState)) -> i64 (voidsentinelstate-mut-gen st))
+)

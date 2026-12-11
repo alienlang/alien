@@ -62,6 +62,8 @@
                                   "examples/games/hyperion_3d/hyperion_3d.aln"))
            (ok3k (run-pure-suite alien-bin tmp "test_aether_drift_3d" "tests/game/test_aether_drift_3d.aln"
                                  "examples/games/aether_drift_3d/aether_drift_3d.aln"))
+           (ok3l (run-pure-suite alien-bin tmp "test_void_sentinel_3d" "tests/game/test_void_sentinel_3d.aln"
+                                 "examples/games/void_sentinel_3d/void_sentinel_3d.aln"))
            (rsite (sh/exec-cmd (list alien-run "tools/scripts/build-games-site.aln") ""))
            (ok4 (fx= (at rsite 0) 0)))
       (sh/rm-rf tmp)
@@ -129,6 +131,6 @@
                        (if (fx= (at re10 0) 0)
                          (progn (print (s/trim (at re10 1))) t)
                          (progn (print (cat "[FAIL] games_w10_studio_test.mjs:\n" (at re10 1) (at re10 2))) nil))))))
-        (if (and ok1 ok2 ok3 ok3b ok3c ok3d ok3e ok3f ok3g ok3h ok3i ok3j ok3k ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14)
+        (if (and ok1 ok2 ok3 ok3b ok3c ok3d ok3e ok3f ok3g ok3h ok3i ok3j ok3k ok3l ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14)
           (progn (print "[PASS] test-game: all AlienGames suites green") 0)
           1)))))

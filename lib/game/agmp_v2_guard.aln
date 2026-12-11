@@ -1,0 +1,49 @@
+;;; lib/game/agmp_v2_guard.aln -- Verified AGMP v2 reactive conditional, telemetry-alias & desugaring guards.
+;;; Float-free, zero imports, first-order fixnum logic extracted into Lean 4 (`GameExtracted.lean`, G-P11).
+
+(module game.agmp_v2_guard
+  (export g11-max-tel-alias g11-max-cond-depth g11-max-ast-nodes
+          g11-tel-alias-valid? g11-cond-depth-ok? g11-branch-fuel-ok?
+          g11-lerp-node-cost g11-pulse-node-cost g11-clamp-node-budget
+          g11-desugar-nodes-ok? g11-reactive-gen-next)
+
+  (def g11-max-tel-alias () -> i64 6)
+  (def g11-max-cond-depth () -> i64 28)
+  (def g11-max-ast-nodes () -> i64 512)
+
+  ;; True when a named telemetry alias index lies inside canonical slots [0, 6].
+  (def g11-tel-alias-valid? ((idx i64)) -> bool
+    (and (fx>= idx 0) (fx<= idx 6)))
+
+  ;; True when recursive parser depth for when/unless/cond remains within [0, 28].
+  (def g11-cond-depth-ok? ((d i64)) -> bool
+    (and (fx>= d 0) (fx<= d 28)))
+
+  ;; True when a reactive branch deducts positive fuel strictly below remaining fuel <= 250000.
+  (def g11-branch-fuel-ok? ((fuel i64) (cost i64)) -> bool
+    (and (fx>= fuel 0) (fx<= fuel 250000) (fx> cost 0) (fx< cost fuel)))
+
+  ;; Exact AST node overhead added by desugaring (lerp a b t) into AgmpLet/AgmpClamp/AgmpBinOp (11 wrapper nodes).
+  (def g11-lerp-node-cost ((na i64) (nb i64) (nt i64)) -> i64
+    (if (or (fx< na 1) (fx< nb 1) (fx< nt 1) (fx> na 128) (fx> nb 128) (fx> nt 128))
+      -1
+      (fx+ 11 (fx+ na (fx+ nb nt)))))
+
+  ;; Exact AST node overhead added by desugaring (pulse freq lo hi) into AgmpLet/AgmpUnOp/AgmpTel.
+  (def g11-pulse-node-cost ((nf i64) (nlo i64) (nhi i64)) -> i64
+    (if (or (fx< nf 1) (fx< nlo 1) (fx< nhi 1) (fx> nf 128) (fx> nlo 128) (fx> nhi 128))
+      -1
+      (fx+ 13 (fx+ nf (fx+ nlo nhi)))))
+
+  ;; Clamps node budget into [1, 512].
+  (def g11-clamp-node-budget ((n i64)) -> i64
+    (if (fx< n 1) 1 (if (fx> n 512) 512 n)))
+
+  ;; True when post-desugaring AST node count fits inside the 512-node cap.
+  (def g11-desugar-nodes-ok? ((nodes i64)) -> bool
+    (and (fx>= nodes 1) (fx<= nodes 512)))
+
+  ;; Monotonic non-wrapping generation counter for live AGMP v2 probation commits in [0, 1000000000].
+  (def g11-reactive-gen-next ((gen i64)) -> i64
+    (if (or (fx< gen 0) (fx>= gen 1000000000)) 1 (fx+ gen 1)))
+)
