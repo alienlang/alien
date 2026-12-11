@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 83 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 84 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7099,6 +7099,223 @@ template <typename C> inline auto al_reverse(const C& xs) {
         }
       )
     ),
+    al_list(
+      "fp3-pos-and-ri-copy-fx7",
+      true,
+      xav_pol_dump(
+        "xfn_fp3p8",
+        int64_t{2},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_fp3p8"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{2}),
+          al_list(int64_t{18}, int64_t{3}),
+          al_list(int64_t{20}, int64_t{7}),
+          al_list(int64_t{12}, int64_t{4}, int64_t{64}),
+          al_list(int64_t{1}, int64_t{1}, int64_t{7}),
+          al_list(int64_t{1}, int64_t{2}, int64_t{1}),
+          al_list(int64_t{31}, int64_t{2}, int64_t{7}),
+          al_list(int64_t{5}, "e", int64_t{9}),
+          al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+          al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+          al_list(int64_t{0}, int64_t{9}),
+          al_list(int64_t{23}, int64_t{1}, int64_t{1}),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{1}),
+          al_list(int64_t{9}, "rt_b_cons"),
+          al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      )
+    ),
+    al_list(
+      "fp3-pos-and-ri-setcc-movzx-jne",
+      true,
+      xav_pol_dump(
+        "xfn_fp3p9",
+        int64_t{2},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_fp3p9"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{2}),
+          al_list(int64_t{18}, int64_t{3}),
+          al_list(int64_t{20}, int64_t{7}),
+          al_list(int64_t{12}, int64_t{4}, int64_t{64}),
+          al_list(int64_t{1}, int64_t{1}, int64_t{7}),
+          al_list(int64_t{1}, int64_t{2}, int64_t{1}),
+          al_list(int64_t{31}, int64_t{2}, int64_t{7}),
+          al_list(int64_t{140}, "e", int64_t{6}),
+          al_list(int64_t{141}, int64_t{6}),
+          al_list(int64_t{5}, "ne", int64_t{9}),
+          al_list(int64_t{23}, int64_t{1}, int64_t{1}),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{1}),
+          al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+          al_list(int64_t{9}, "rt_b_cons"),
+          al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+          al_list(int64_t{0}, int64_t{9}),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{6}),
+          al_list(int64_t{9}, "rt_b_cons"),
+          al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      )
+    ),
+    al_list(
+      "fp3-pos-fx-guard-slot-intervening-load",
+      true,
+      xav_pol_dump(
+        "xfn_fp3p10",
+        int64_t{2},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_fp3p10"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{2}),
+          al_list(int64_t{18}, int64_t{3}),
+          al_list(int64_t{20}, int64_t{7}),
+          al_list(int64_t{12}, int64_t{4}, int64_t{64}),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-48}, int64_t{6}),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-56}, int64_t{7}),
+          al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-56}),
+          al_list(int64_t{2}, int64_t{2}, int64_t{5}, int64_t{-48}),
+          al_list(int64_t{13}, int64_t{1}, int64_t{7}),
+          al_list(int64_t{5}, "ne", int64_t{9}),
+          al_list(int64_t{9}, "rt_b_cons"),
+          al_list(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-56}),
+          al_list(int64_t{12}, int64_t{0}, int64_t{8}),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{0}),
+          al_list(int64_t{4}, int64_t{7}, int64_t{7}),
+          al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+          al_list(int64_t{9}, "rt_b_cons"),
+          al_list(int64_t{0}, int64_t{9}),
+          al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+          al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      )
+    ),
+  };
+}
+
+/// Companion negative cases for `and r, 7; setcc; movzx; jcc` copy-clobber and `xav-fx-guard-slot` intervening
+/// store / register-clobber boundaries.
+// local
+[[nodiscard]] std::vector<AlVal> xav_pol_neg_fp3b_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "fp3-neg-and-ri-setcc-clobbers-copy",
+      true,
+      xav_pol_dump(
+        "xfn_fp3n3b",
+        int64_t{2},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_fp3n3b"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{2}),
+          al_list(int64_t{18}, int64_t{3}),
+          al_list(int64_t{20}, int64_t{7}),
+          al_list(int64_t{12}, int64_t{4}, int64_t{64}),
+          al_list(int64_t{1}, int64_t{1}, int64_t{7}),
+          al_list(int64_t{1}, int64_t{2}, int64_t{1}),
+          al_list(int64_t{31}, int64_t{2}, int64_t{7}),
+          al_list(int64_t{140}, "e", int64_t{1}),
+          al_list(int64_t{141}, int64_t{1}),
+          al_list(int64_t{5}, "ne", int64_t{9}),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{1}),
+          al_list(int64_t{9}, "rt_b_cons"),
+          al_list(int64_t{0}, int64_t{9}),
+          al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+          al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      ),
+      "R1 violation"
+    ),
+    al_list(
+      "fp3-neg-fx-guard-slot-intervening-store",
+      true,
+      xav_pol_dump(
+        "xfn_fp3n3c",
+        int64_t{2},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_fp3n3c"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{2}),
+          al_list(int64_t{18}, int64_t{3}),
+          al_list(int64_t{20}, int64_t{7}),
+          al_list(int64_t{12}, int64_t{4}, int64_t{64}),
+          al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-56}, int64_t{7}),
+          al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-56}),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-56}, int64_t{6}),
+          al_list(int64_t{13}, int64_t{1}, int64_t{7}),
+          al_list(int64_t{5}, "ne", int64_t{9}),
+          al_list(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-56}),
+          al_list(int64_t{12}, int64_t{0}, int64_t{8}),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{0}),
+          al_list(int64_t{9}, "rt_b_cons"),
+          al_list(int64_t{0}, int64_t{9}),
+          al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+          al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      ),
+      "R1 violation"
+    ),
+    al_list(
+      "fp3-neg-fx-guard-slot-intervening-clobber-tr",
+      true,
+      xav_pol_dump(
+        "xfn_fp3n3d",
+        int64_t{2},
+        std::vector<AlVal>{
+          al_list(int64_t{0}, "xfn_fp3n3d"),
+          al_list(int64_t{18}, int64_t{5}),
+          al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+          al_list(int64_t{20}, int64_t{2}),
+          al_list(int64_t{18}, int64_t{3}),
+          al_list(int64_t{20}, int64_t{7}),
+          al_list(int64_t{12}, int64_t{4}, int64_t{64}),
+          al_list(int64_t{4}, int64_t{6}, int64_t{7}),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-56}, int64_t{6}),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-64}, int64_t{7}),
+          al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-56}),
+          al_list(int64_t{2}, int64_t{1}, int64_t{5}, int64_t{-64}),
+          al_list(int64_t{13}, int64_t{1}, int64_t{7}),
+          al_list(int64_t{5}, "ne", int64_t{9}),
+          al_list(int64_t{2}, int64_t{0}, int64_t{5}, int64_t{-56}),
+          al_list(int64_t{12}, int64_t{0}, int64_t{8}),
+          al_list(int64_t{3}, int64_t{5}, int64_t{-24}, int64_t{0}),
+          al_list(int64_t{9}, "rt_b_cons"),
+          al_list(int64_t{0}, int64_t{9}),
+          al_list(int64_t{4}, int64_t{0}, int64_t{7}),
+          al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
+          al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+          al_list(int64_t{19}, int64_t{5}),
+          al_list(int64_t{21}),
+        }
+      ),
+      "R1 violation"
+    ),
   };
 }
 
@@ -7152,7 +7369,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           al_list(int64_t{4}, int64_t{2}, int64_t{8}),
           al_list(int64_t{31}, int64_t{2}, int64_t{1}),
           al_list(int64_t{1}, int64_t{6}, int64_t{2}),
-          al_list(int64_t{31}, int64_t{6}, int64_t{7}),
+          al_list(int64_t{31}, int64_t{6}, int64_t{8}),
           al_list(int64_t{5}, "e", int64_t{9}),
           al_list(int64_t{4}, int64_t{0}, int64_t{7}),
           al_list(int64_t{2}, int64_t{3}, int64_t{5}, int64_t{-16}),
@@ -10838,7 +11055,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
   const auto negs = xav_pol_acr_neg(
     xav_pol_acr_internal(),
-    al_append(xav_pol_neg_jtbl_cases(), al_append(xav_pol_neg_call_cases(), al_append(xav_pol_neg_v2_jtbl_cases(), al_append(xav_pol_neg_v2_policy_cases(), al_append(xav_pol_neg_v3_cases(), al_append(xav_pol_neg_arity_cases(), al_append(xav_pol_neg_clo_cases(), al_append(xav_pol_neg_s1_frame_cases(), al_append(al_append(xav_pol_neg_s1_nhr_cases(), al_append(xav_pol_neg_s1_nhr_join_cases(), al_append(xav_pol_neg_s1_nhr_slot_cases(), al_append(xav_pol_neg_s1_nhr_slot2_cases(), al_append(xav_pol_neg_s1_nhr_dead_cases(), al_append(xav_pol_neg_s1_nhr_dead2_cases(), al_append(xav_pol_neg_s1_nhr_scope_cases(), al_append(xav_pol_neg_s1_nhr_lane_slot_cases(), al_append(xav_pol_neg_s1_nhr_fphdr_cases(), xav_pol_neg_s1_nhr_cmp_cases()))))))))), al_append(xav_pol_neg_s1_ipra_cases(), al_append(xav_pol_neg_s1_r2_cases(), al_append(xav_pol_neg_isr_cases(), al_append(al_append(xav_pol_neg_tsv_all(), xav_pol_neg_fp3_cases()), al_append(xav_pol_neg_bsx_cases(), al_append(al_append(xav_pol_neg_link_cases_a(), xav_pol_neg_link_cases_b()), al_append(xav_pol_neg_link_adr_cases(), al_append(xav_pol_neg_vscr_cases(), al_append(xav_pol_neg_vscr_ext_cases(), al_append(xav_pol_neg_r191_low4_cases(), xav_pol_neg_r360_cases())))))))))))))))))))
+    al_append(xav_pol_neg_jtbl_cases(), al_append(xav_pol_neg_call_cases(), al_append(xav_pol_neg_v2_jtbl_cases(), al_append(xav_pol_neg_v2_policy_cases(), al_append(xav_pol_neg_v3_cases(), al_append(xav_pol_neg_arity_cases(), al_append(xav_pol_neg_clo_cases(), al_append(xav_pol_neg_s1_frame_cases(), al_append(al_append(xav_pol_neg_s1_nhr_cases(), al_append(xav_pol_neg_s1_nhr_join_cases(), al_append(xav_pol_neg_s1_nhr_slot_cases(), al_append(xav_pol_neg_s1_nhr_slot2_cases(), al_append(xav_pol_neg_s1_nhr_dead_cases(), al_append(xav_pol_neg_s1_nhr_dead2_cases(), al_append(xav_pol_neg_s1_nhr_scope_cases(), al_append(xav_pol_neg_s1_nhr_lane_slot_cases(), al_append(xav_pol_neg_s1_nhr_fphdr_cases(), xav_pol_neg_s1_nhr_cmp_cases()))))))))), al_append(xav_pol_neg_s1_ipra_cases(), al_append(xav_pol_neg_s1_r2_cases(), al_append(xav_pol_neg_isr_cases(), al_append(al_append(xav_pol_neg_tsv_all(), al_append(xav_pol_neg_fp3_cases(), xav_pol_neg_fp3b_cases())), al_append(xav_pol_neg_bsx_cases(), al_append(al_append(xav_pol_neg_link_cases_a(), xav_pol_neg_link_cases_b()), al_append(xav_pol_neg_link_adr_cases(), al_append(xav_pol_neg_vscr_cases(), al_append(xav_pol_neg_vscr_ext_cases(), al_append(xav_pol_neg_r191_low4_cases(), xav_pol_neg_r360_cases())))))))))))))))))))
   );
   const auto [oku, erru] = xav_run_rslots_ubnd_unit_tests(rt_a);
   if (al_is_null(oku)) {

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 83 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 84 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_run_v1_policy_tests/1]).
 
@@ -5400,6 +5400,223 @@ xav_pol_pos_fp3_cases() ->
                     [21]
                 ]
             )
+        ],
+        [
+            "fp3-pos-and-ri-copy-fx7",
+            true,
+            xav_pol_dump(
+                "xfn_fp3p8",
+                2,
+                [
+                    [0, "xfn_fp3p8"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 2],
+                    [18, 3],
+                    [20, 7],
+                    [12, 4, 64],
+                    [1, 1, 7],
+                    [1, 2, 1],
+                    [31, 2, 7],
+                    [5, "e", 9],
+                    [4, 0, 7],
+                    [2, 3, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21],
+                    [0, 9],
+                    [23, 1, 1],
+                    [3, 5, -24, 1],
+                    [9, "rt_b_cons"],
+                    [2, 3, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "fp3-pos-and-ri-setcc-movzx-jne",
+            true,
+            xav_pol_dump(
+                "xfn_fp3p9",
+                2,
+                [
+                    [0, "xfn_fp3p9"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 2],
+                    [18, 3],
+                    [20, 7],
+                    [12, 4, 64],
+                    [1, 1, 7],
+                    [1, 2, 1],
+                    [31, 2, 7],
+                    [140, "e", 6],
+                    [141, 6],
+                    [5, "ne", 9],
+                    [23, 1, 1],
+                    [3, 5, -24, 1],
+                    [4, 6, 7],
+                    [9, "rt_b_cons"],
+                    [2, 3, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21],
+                    [0, 9],
+                    [3, 5, -24, 6],
+                    [9, "rt_b_cons"],
+                    [2, 3, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "fp3-pos-fx-guard-slot-intervening-load",
+            true,
+            xav_pol_dump(
+                "xfn_fp3p10",
+                2,
+                [
+                    [0, "xfn_fp3p10"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 2],
+                    [18, 3],
+                    [20, 7],
+                    [12, 4, 64],
+                    [3, 5, -48, 6],
+                    [3, 5, -56, 7],
+                    [2, 1, 5, -56],
+                    [2, 2, 5, -48],
+                    [13, 1, 7],
+                    [5, "ne", 9],
+                    [9, "rt_b_cons"],
+                    [2, 0, 5, -56],
+                    [12, 0, 8],
+                    [3, 5, -24, 0],
+                    [4, 7, 7],
+                    [4, 6, 7],
+                    [9, "rt_b_cons"],
+                    [0, 9],
+                    [4, 0, 7],
+                    [2, 3, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            )
+        ]
+    ].
+
+%% Companion negative cases for `and r, 7; setcc; movzx; jcc` copy-clobber and `xav-fx-guard-slot` intervening
+%% store / register-clobber boundaries.
+% local
+% -spec xav_pol_neg_fp3b_cases() -> list().
+xav_pol_neg_fp3b_cases() ->
+    [
+        [
+            "fp3-neg-and-ri-setcc-clobbers-copy",
+            true,
+            xav_pol_dump(
+                "xfn_fp3n3b",
+                2,
+                [
+                    [0, "xfn_fp3n3b"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 2],
+                    [18, 3],
+                    [20, 7],
+                    [12, 4, 64],
+                    [1, 1, 7],
+                    [1, 2, 1],
+                    [31, 2, 7],
+                    [140, "e", 1],
+                    [141, 1],
+                    [5, "ne", 9],
+                    [3, 5, -24, 1],
+                    [9, "rt_b_cons"],
+                    [0, 9],
+                    [4, 0, 7],
+                    [2, 3, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "R1 violation"
+        ],
+        [
+            "fp3-neg-fx-guard-slot-intervening-store",
+            true,
+            xav_pol_dump(
+                "xfn_fp3n3c",
+                2,
+                [
+                    [0, "xfn_fp3n3c"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 2],
+                    [18, 3],
+                    [20, 7],
+                    [12, 4, 64],
+                    [4, 6, 7],
+                    [3, 5, -56, 7],
+                    [2, 1, 5, -56],
+                    [3, 5, -56, 6],
+                    [13, 1, 7],
+                    [5, "ne", 9],
+                    [2, 0, 5, -56],
+                    [12, 0, 8],
+                    [3, 5, -24, 0],
+                    [9, "rt_b_cons"],
+                    [0, 9],
+                    [4, 0, 7],
+                    [2, 3, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "R1 violation"
+        ],
+        [
+            "fp3-neg-fx-guard-slot-intervening-clobber-tr",
+            true,
+            xav_pol_dump(
+                "xfn_fp3n3d",
+                2,
+                [
+                    [0, "xfn_fp3n3d"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 2],
+                    [18, 3],
+                    [20, 7],
+                    [12, 4, 64],
+                    [4, 6, 7],
+                    [3, 5, -56, 6],
+                    [3, 5, -64, 7],
+                    [2, 1, 5, -56],
+                    [2, 1, 5, -64],
+                    [13, 1, 7],
+                    [5, "ne", 9],
+                    [2, 0, 5, -56],
+                    [12, 0, 8],
+                    [3, 5, -24, 0],
+                    [9, "rt_b_cons"],
+                    [0, 9],
+                    [4, 0, 7],
+                    [2, 3, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "R1 violation"
         ]
     ].
 
@@ -5454,7 +5671,7 @@ xav_pol_neg_fp3_cases() ->
                     [4, 2, 8],
                     [31, 2, 1],
                     [1, 6, 2],
-                    [31, 6, 7],
+                    [31, 6, 8],
                     [5, "e", 9],
                     [4, 0, 7],
                     [2, 3, 5, -16],
@@ -8225,7 +8442,7 @@ xav_run_v1_policy_tests(RtA) ->
     ),
     Negs = xav_pol_acr_neg(
         xav_pol_acr_internal(),
-        (xav_pol_neg_jtbl_cases() ++ (xav_pol_neg_call_cases() ++ (xav_pol_neg_v2_jtbl_cases() ++ (xav_pol_neg_v2_policy_cases() ++ (xav_pol_neg_v3_cases() ++ (xav_pol_neg_arity_cases() ++ (xav_pol_neg_clo_cases() ++ (xav_pol_neg_s1_frame_cases() ++ ((xav_pol_neg_s1_nhr_cases() ++ (xav_pol_neg_s1_nhr_join_cases() ++ (xav_pol_neg_s1_nhr_slot_cases() ++ (xav_pol_neg_s1_nhr_slot2_cases() ++ (xav_pol_neg_s1_nhr_dead_cases() ++ (xav_pol_neg_s1_nhr_dead2_cases() ++ (xav_pol_neg_s1_nhr_scope_cases() ++ (xav_pol_neg_s1_nhr_lane_slot_cases() ++ (xav_pol_neg_s1_nhr_fphdr_cases() ++ xav_pol_neg_s1_nhr_cmp_cases()))))))))) ++ (xav_pol_neg_s1_ipra_cases() ++ (xav_pol_neg_s1_r2_cases() ++ (xav_pol_neg_isr_cases() ++ ((xav_pol_neg_tsv_all() ++ xav_pol_neg_fp3_cases()) ++ (xav_pol_neg_bsx_cases() ++ ((xav_pol_neg_link_cases_a() ++ xav_pol_neg_link_cases_b()) ++ (xav_pol_neg_link_adr_cases() ++ (xav_pol_neg_vscr_cases() ++ (xav_pol_neg_vscr_ext_cases() ++ (xav_pol_neg_r191_low4_cases() ++ xav_pol_neg_r360_cases())))))))))))))))))))
+        (xav_pol_neg_jtbl_cases() ++ (xav_pol_neg_call_cases() ++ (xav_pol_neg_v2_jtbl_cases() ++ (xav_pol_neg_v2_policy_cases() ++ (xav_pol_neg_v3_cases() ++ (xav_pol_neg_arity_cases() ++ (xav_pol_neg_clo_cases() ++ (xav_pol_neg_s1_frame_cases() ++ ((xav_pol_neg_s1_nhr_cases() ++ (xav_pol_neg_s1_nhr_join_cases() ++ (xav_pol_neg_s1_nhr_slot_cases() ++ (xav_pol_neg_s1_nhr_slot2_cases() ++ (xav_pol_neg_s1_nhr_dead_cases() ++ (xav_pol_neg_s1_nhr_dead2_cases() ++ (xav_pol_neg_s1_nhr_scope_cases() ++ (xav_pol_neg_s1_nhr_lane_slot_cases() ++ (xav_pol_neg_s1_nhr_fphdr_cases() ++ xav_pol_neg_s1_nhr_cmp_cases()))))))))) ++ (xav_pol_neg_s1_ipra_cases() ++ (xav_pol_neg_s1_r2_cases() ++ (xav_pol_neg_isr_cases() ++ ((xav_pol_neg_tsv_all() ++ (xav_pol_neg_fp3_cases() ++ xav_pol_neg_fp3b_cases())) ++ (xav_pol_neg_bsx_cases() ++ ((xav_pol_neg_link_cases_a() ++ xav_pol_neg_link_cases_b()) ++ (xav_pol_neg_link_adr_cases() ++ (xav_pol_neg_vscr_cases() ++ (xav_pol_neg_vscr_ext_cases() ++ (xav_pol_neg_r191_low4_cases() ++ xav_pol_neg_r360_cases())))))))))))))))))))
     ),
     {values, Oku, Erru} = xav_run_rslots_ubnd_unit_tests(RtA),
     case (Oku =:= nil orelse Oku =:= []) of

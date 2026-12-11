@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 83 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 84 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4764,6 +4764,198 @@ def xav_pol_pos_fp3_cases() -> list[Any]:
                 [19, 5],
                 [21]
             ])
+        ],
+        [
+            "fp3-pos-and-ri-copy-fx7",
+            True,
+            xav_pol_dump("xfn_fp3p8", 2, [
+                [0, "xfn_fp3p8"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 2],
+                [18, 3],
+                [20, 7],
+                [12, 4, 64],
+                [1, 1, 7],
+                [1, 2, 1],
+                [31, 2, 7],
+                [5, "e", 9],
+                [4, 0, 7],
+                [2, 3, 5, -16],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [0, 9],
+                [23, 1, 1],
+                [3, 5, -24, 1],
+                [9, "rt_b_cons"],
+                [2, 3, 5, -16],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ])
+        ],
+        [
+            "fp3-pos-and-ri-setcc-movzx-jne",
+            True,
+            xav_pol_dump("xfn_fp3p9", 2, [
+                [0, "xfn_fp3p9"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 2],
+                [18, 3],
+                [20, 7],
+                [12, 4, 64],
+                [1, 1, 7],
+                [1, 2, 1],
+                [31, 2, 7],
+                [140, "e", 6],
+                [141, 6],
+                [5, "ne", 9],
+                [23, 1, 1],
+                [3, 5, -24, 1],
+                [4, 6, 7],
+                [9, "rt_b_cons"],
+                [2, 3, 5, -16],
+                [1, 4, 5],
+                [19, 5],
+                [21],
+                [0, 9],
+                [3, 5, -24, 6],
+                [9, "rt_b_cons"],
+                [2, 3, 5, -16],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ])
+        ],
+        [
+            "fp3-pos-fx-guard-slot-intervening-load",
+            True,
+            xav_pol_dump("xfn_fp3p10", 2, [
+                [0, "xfn_fp3p10"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 2],
+                [18, 3],
+                [20, 7],
+                [12, 4, 64],
+                [3, 5, -48, 6],
+                [3, 5, -56, 7],
+                [2, 1, 5, -56],
+                [2, 2, 5, -48],
+                [13, 1, 7],
+                [5, "ne", 9],
+                [9, "rt_b_cons"],
+                [2, 0, 5, -56],
+                [12, 0, 8],
+                [3, 5, -24, 0],
+                [4, 7, 7],
+                [4, 6, 7],
+                [9, "rt_b_cons"],
+                [0, 9],
+                [4, 0, 7],
+                [2, 3, 5, -16],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ])
+        ]
+    ]
+
+# Companion negative cases for `and r, 7; setcc; movzx; jcc` copy-clobber and `xav-fx-guard-slot` intervening
+# store / register-clobber boundaries.
+# local
+def xav_pol_neg_fp3b_cases() -> list[Any]:
+    return [
+        [
+            "fp3-neg-and-ri-setcc-clobbers-copy",
+            True,
+            xav_pol_dump("xfn_fp3n3b", 2, [
+                [0, "xfn_fp3n3b"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 2],
+                [18, 3],
+                [20, 7],
+                [12, 4, 64],
+                [1, 1, 7],
+                [1, 2, 1],
+                [31, 2, 7],
+                [140, "e", 1],
+                [141, 1],
+                [5, "ne", 9],
+                [3, 5, -24, 1],
+                [9, "rt_b_cons"],
+                [0, 9],
+                [4, 0, 7],
+                [2, 3, 5, -16],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "R1 violation"
+        ],
+        [
+            "fp3-neg-fx-guard-slot-intervening-store",
+            True,
+            xav_pol_dump("xfn_fp3n3c", 2, [
+                [0, "xfn_fp3n3c"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 2],
+                [18, 3],
+                [20, 7],
+                [12, 4, 64],
+                [4, 6, 7],
+                [3, 5, -56, 7],
+                [2, 1, 5, -56],
+                [3, 5, -56, 6],
+                [13, 1, 7],
+                [5, "ne", 9],
+                [2, 0, 5, -56],
+                [12, 0, 8],
+                [3, 5, -24, 0],
+                [9, "rt_b_cons"],
+                [0, 9],
+                [4, 0, 7],
+                [2, 3, 5, -16],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "R1 violation"
+        ],
+        [
+            "fp3-neg-fx-guard-slot-intervening-clobber-tr",
+            True,
+            xav_pol_dump("xfn_fp3n3d", 2, [
+                [0, "xfn_fp3n3d"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 2],
+                [18, 3],
+                [20, 7],
+                [12, 4, 64],
+                [4, 6, 7],
+                [3, 5, -56, 6],
+                [3, 5, -64, 7],
+                [2, 1, 5, -56],
+                [2, 1, 5, -64],
+                [13, 1, 7],
+                [5, "ne", 9],
+                [2, 0, 5, -56],
+                [12, 0, 8],
+                [3, 5, -24, 0],
+                [9, "rt_b_cons"],
+                [0, 9],
+                [4, 0, 7],
+                [2, 3, 5, -16],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "R1 violation"
         ]
     ]
 
@@ -4810,7 +5002,7 @@ def xav_pol_neg_fp3_cases() -> list[Any]:
                 [4, 2, 8],
                 [31, 2, 1],
                 [1, 6, 2],
-                [31, 6, 7],
+                [31, 6, 8],
                 [5, "e", 9],
                 [4, 0, 7],
                 [2, 3, 5, -16],
@@ -7299,7 +7491,7 @@ def xav_run_v1_policy_tests(rt_a: list[Any]):
                                                 append(
                                                     xav_pol_neg_isr_cases(),
                                                     append(
-                                                        append(xav_pol_neg_tsv_all(), xav_pol_neg_fp3_cases()),
+                                                        append(xav_pol_neg_tsv_all(), append(xav_pol_neg_fp3_cases(), xav_pol_neg_fp3b_cases())),
                                                         append(
                                                             xav_pol_neg_bsx_cases(),
                                                             append(

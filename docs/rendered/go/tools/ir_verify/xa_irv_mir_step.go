@@ -4160,8 +4160,16 @@ func xavAmirBlkDesc(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []
 	nb1,
 	func() any { if pairp(pre) { return nth(0, pre) }; return nil }(),
 )
+	zb, zm := xavZeroGuardEdge(
+	imap,
+	s,
+	e,
+	l2b,
+	nb1,
+	func() any { if pairp(pre) { return nth(0, pre) }; return nil }(),
+)
 	if (gb >= 0) {
-		return alValues(gb, gm, -1, 0)
+		return alValues(gb, gm, zb, zm)
 	} else {
 		ib, im := xavImplGuardEdge(
 	imap,
@@ -4170,14 +4178,6 @@ func xavAmirBlkDesc(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []
 	l2b,
 	nb1,
 	func() any { if pairp(pre) { return nth(1, pre) }; return nil }(),
-)
-		zb, zm := xavZeroGuardEdge(
-	imap,
-	s,
-	e,
-	l2b,
-	nb1,
-	func() any { if pairp(pre) { return nth(0, pre) }; return nil }(),
 )
 		if (ib >= 0) {
 			return alValues(ib, im, zb, zm)
