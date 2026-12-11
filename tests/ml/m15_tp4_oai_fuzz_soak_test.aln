@@ -165,8 +165,8 @@
 (def- op-list ((r i64) (i i64) (k i64) (acc (list str))) -> (list str)
   (if (fx>= i k) (reverse acc) (op-list r (fx+ i 1) k (cons (cat "OP " (str r) " " (str i)) acc))))
 
-;; Unit-tests the <= 4000-op single-batch invariant and multi-batch split correctness.
-(def- test-batch-compile () -> bool (!io)
+;; Unit-tests the <= 4000-op single-batch invariant, multi-batch split correctness, and fail-closed guards.
+(def- test-batch-compile () -> bool (!io !try)
   (check! "batch-compile k=0 -> nil" (null (tp4/tp4-batch-compile (tp4/tp4-batch-empty) 4000)))
   (check-split! 1 4000 1)
   (check-split! 3999 4000 1)
@@ -178,7 +178,15 @@
   (let ((bs (tp4/tp4-batch-compile (ops-acc 0 4001 (tp4/tp4-batch-empty)) 4000)))
     (check! "4001 split: first batch holds exactly 4000 ops" (fx= (fx+ 1 (count-sub (nth 0 (nth 0 bs)) " ; " 0 0)) 4000))
     (check! "4001 split: tail batch is the single 4001st op" (equal (nth 2 (nth 1 bs)) "EXT_MULTI OP 2 4000")))
-  (print "  [PASS] tp4-batch-compile <= 4000-op batches & order-preserving multi-batch splits")
+  (throws! "batch-compile max-ops=0 fails closed"
+           (xa-try (lambda () (tp4/tp4-batch-compile (ops-acc 0 1 (tp4/tp4-batch-empty)) 0))))
+  (throws! "batch-compile max-ops=-1 fails closed"
+           (xa-try (lambda () (tp4/tp4-batch-compile (ops-acc 0 1 (tp4/tp4-batch-empty)) -1))))
+  (throws! "batch-compile rank0 longer fails closed"
+           (xa-try (lambda () (tp4/tp4-batch-compile (list (list "A" "B") (list "C") (list "D") (list "E")) 1))))
+  (throws! "batch-compile rank0 shorter fails closed"
+           (xa-try (lambda () (tp4/tp4-batch-compile (list (list "A") (list "C" "D") (list "E" "F") (list "G" "H")) 1))))
+  (print "  [PASS] tp4-batch-compile <= 4000-op batches, multi-batch splits & fail-closed guards")
   t)
 
 ;; Unit-tests tp4-run-head-map! fail-closed behavior (L2) and tp4-head-rr-list coverage.
@@ -198,6 +206,8 @@
     (throws! "head-map empty bucket list" (xa-try (lambda () (tp4/tp4-run-head-map! nil hm nil 1))))
     (throws! "head-map missing compiled batch" (xa-try (lambda () (tp4/tp4-run-head-map! nil (map 1 nil) rrs 5))))
     (throws! "head-map 12-row list nl=13" (xa-try (lambda () (tp4/tp4-run-head-map! nil (map 1 nil 12 nil) (list 1 12) 13))))
+    (throws! "head-rr-list 0 fails closed" (xa-try (lambda () (tp4/tp4-head-rr-list 0))))
+    (throws! "head-rr-list -5 fails closed" (xa-try (lambda () (tp4/tp4-head-rr-list -5))))
     (print "  [PASS] tp4-run-head-map! fails closed when no bucket covers nl (L2)")
     t))
 
@@ -339,7 +349,8 @@
     (check! (cat "spec kind: " lbl) (eq (get sp 'kind) kind))
     (check! (cat "spec model string: " lbl) (stringp (get sp 'model)))
     (check! (cat "spec max-tokens in [1, 4095]: " lbl) (and (fixnump mt) (fx>= mt 1) (fx<= mt 4095)))
-    (check! (cat "spec temperature in [0, 2]: " lbl) (and (f64p tp) (not (f64< tp 0.0)) (not (f64> tp 2.0))))
+    (check! (cat "spec temperature in [0, 2]: " lbl)
+            (and (f64p tp) (or (f64> tp 0.0) (f64= tp 0.0)) (or (f64< tp 2.0) (f64= tp 2.0))))
     (if (eq kind 'comp)
       (check! (cat "spec prompt shape: " lbl)
               (or (and (stringp (get sp 'prompt-str)) (null (get sp 'prompt-ids)))
@@ -494,6 +505,24 @@
             (s/contains (str (cdr (vrun 'comp (cat "{\"prompt\":[" (rep-join "\"a\"" 4096) "]}")))) "at most 4095 entries"))
     (check! "random validator fuzz accepts some bodies" (fx> (car fz) 0))
     (check! "random validator fuzz rejects some bodies" (fx> (cdr fz) 0))
+    (let ((c64 (srv/tp4-validate-comp-req "{\"prompt\":\"hi\"}" 64 "m"))
+          (h64 (srv/tp4-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" 64 "m")))
+      (check! "comp max-ctx=64 omits max_tokens -> clamps default to 63"
+              (and (eq (car c64) 'ok) (fx= (get (cdr c64) 'max-tokens) 63)))
+      (check! "chat max-ctx=64 omits max_tokens -> clamps default to 63"
+              (and (eq (car h64) 'ok) (fx= (get (cdr h64) 'max-tokens) 63)))
+      (check! "comp max-ctx=64 explicit max_tokens=128 still rejected"
+              (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\",\"max_tokens\":128}" 64 "m")) 'err))
+      (check! "comp max-ctx=1 omits max_tokens still rejected"
+              (eq (car (srv/tp4-validate-comp-req "{\"prompt\":\"hi\"}" 1 "m")) 'err)))
+    (let* ((sc0 (srv/tp4-sched-submit (srv/tp4-sched-submit (srv/tp4-sched-new 4 64 128 16 nil nil)
+                                                            1 (iota 10 4 nil) 2 t)
+                                      2 (iota 20 4 nil) 2 t))
+           (pl (srv/tp4-sched-plan sc0)))
+      (throws! "apply-outs rejects short outs"
+               (xa-try (lambda () (srv/tp4-sched-apply-outs (nth 0 pl) (nth 2 pl) (list 42) (nth 3 pl)))))
+      (throws! "apply-outs rejects extra outs"
+               (xa-try (lambda () (srv/tp4-sched-apply-outs (nth 0 pl) (nth 2 pl) (list 42 43 44) (nth 3 pl))))))
     (fuzz-sse 777 1500)
     (test-pf-mode)
     (print (cat "  [PASS] OpenAI validator: " (str n) " adversarial cases + 3000 random fuzz bodies ("
@@ -633,16 +662,13 @@
     (let* ((b (get (get nodes (car ks)) 'block)) (old (at cnt b)))
       (mark-nodes nodes (cdr ks) (i64-vec-set cnt b (fx+ old 1000))))))
 
-;; Adds 1 for each private (non-radix-node) block of every live sequence.
+;; Adds 1 for each private (post-radix, post-pending) block of every live sequence.
 (def- mark-seqs ((seqs any) (ks (list any)) (cnt !i64-vec)) -> !i64-vec
   (if (null ks) cnt
-    (mark-seqs seqs (cdr ks) (mark-priv (pv-list (get (get seqs (car ks)) 'blocks)) cnt))))
-
-;; Adds 1 for each block of bs not already tagged as a radix node block (>= 1000).
-(def- mark-priv ((bs (list i64)) (cnt !i64-vec)) -> !i64-vec
-  (if (null bs) cnt
-    (let* ((b (car bs)) (old (at cnt b)))
-      (mark-priv (cdr bs) (if (fx>= old 1000) cnt (i64-vec-set cnt b (fx+ old 1)))))))
+    (let* ((sq (get seqs (car ks)))
+           (skip (fx+ (length (get sq 'nodes)) (length (get sq 'pend-nodes))))
+           (priv (drop-n (pv-list (get sq 'blocks)) skip)))
+      (mark-seqs seqs (cdr ks) (mark-add priv 1 cnt)))))
 
 ;; Converts a pvec to a list.
 (def- pv-list ((pv any)) -> (list i64) (pv-list-go pv (fx- (pvec-len pv) 1) nil))
@@ -981,9 +1007,11 @@
       (check! (cat "multi-row step returns one token per row (n=" (str (length rows)) ")") (fx= (length outs) (length rows)))
       (live-batch! ss e rows plens firsts refs (fx+ k 1) kmax (live-mismatch rows outs k refs acc)))))
 
-;; Spacing of bf16 values near x (2^(e-7) for |x| in [2^e, 2^(e+1)), floored at 2^-7).
+;; Spacing of bf16 values near x (2^(e-7) for |x| in [2^e, 2^(e+1)), floored at 2^-7); fails closed on NaN/Inf.
 (def- bf16-ulp ((x f64)) -> f64
-  (bf16-ulp-go (if (f64< x 0.0) (f64- 0.0 x) x) 1.0 0.0078125))
+  (if (not (f64= (f64- x x) 0.0))
+    (error (cat "m15_tp4_oai_fuzz_soak_test FAILED: non-finite logit in bf16-ulp: " (str x)))
+    (bf16-ulp-go (if (f64< x 0.0) (f64- 0.0 x) x) 1.0 0.0078125)))
 
 ;; Tail helper of bf16-ulp.
 (def- bf16-ulp-go ((ax f64) (p f64) (u f64)) -> f64
@@ -1005,6 +1033,8 @@
          (t1 (car (tp4/tp4-step! ss e (list (list r (fx+ (nth r plens) k) (list tok) t)))))
          (lr (shard-logit ss e ref)) (lg (shard-logit ss e got)) (d (f64- lr lg)))
     (check! "step-0 T=1 re-run reproduces the reference token" (or (fx> k 0) (fx= t1 ref)))
+    (check! "reference logit is finite" (f64= (f64- lr lr) 0.0))
+    (check! "got logit is finite" (f64= (f64- lg lg) 0.0))
     (cons (if (f64< d 0.0) (f64- 0.0 d) d) (bf16-ulp lr))))
 
 ;; Checks every mismatch is a bf16 near-tie (reference margin <= 2 ulp), printing each; returns the count checked.
@@ -1014,7 +1044,8 @@
     (let* ((m (car mms)) (g (live-logit-gap! ss e plens firsts refs m)))
       (print (cat "      near-tie " lbl ": row=" (str (nth 0 m)) " step=" (str (nth 1 m)) " got=" (str (nth 2 m))
                   " ref=" (str (nth 3 m)) " margin=" (str (car g)) " bf16_ulp=" (str (cdr g))))
-      (check! (cat lbl ": mismatch is a bf16 logit near-tie (|margin| <= 2 ulp)") (not (f64> (car g) (f64* 2.0 (cdr g)))))
+      (check! (cat lbl ": mismatch is a bf16 logit near-tie (|margin| <= 2 ulp)")
+              (let ((lim (f64* 2.0 (cdr g)))) (or (f64< (car g) lim) (f64= (car g) lim))))
       (live-near-ties! ss e lbl plens firsts refs (cdr mms) (fx+ n 1)))))
 
 ;; Runs one multi-row configuration (label, row order, expected DMA bucket): strict-p requires 0 mismatches;
@@ -1101,7 +1132,12 @@
     (check! "cross-check oracle accepts consistent configs" (fx= (live-cross-check! "oracle" ok-rs) 2))
     (throws! "cross-check oracle rejects a config missing a shared-row flip" (xa-try (lambda () (live-cross-check! "oracle" bad-rs))))
     (throws! "cross-check oracle rejects a divergent token" (xa-try (lambda () (live-cross-check! "oracle" bad-tok))))
-    (print "  [PASS] live cross-bucket consistency oracle self-test")
+    (check! "bf16-ulp(0.0) == 2^-7" (f64= (bf16-ulp 0.0) 0.0078125))
+    (check! "bf16-ulp(16.0) == 0.125" (f64= (bf16-ulp 16.0) 0.125))
+    (throws! "bf16-ulp rejects NaN" (xa-try (lambda () (bf16-ulp (f64/ 0.0 0.0)))))
+    (throws! "bf16-ulp rejects +Inf" (xa-try (lambda () (bf16-ulp (f64/ 1.0 0.0)))))
+    (throws! "bf16-ulp rejects -Inf" (xa-try (lambda () (bf16-ulp (f64/ -1.0 0.0)))))
+    (print "  [PASS] live cross-bucket consistency oracle & bf16-ulp NaN/Inf self-test")
     t))
 
 ;; Tail helper of live-cross-check!.
@@ -1197,35 +1233,156 @@
        "A simple melody can recall a memory from childhood or the feeling of a summer evening long ago. "
        "Orchestras combine dozens of instruments, each player listening closely to stay in perfect time. "))
 
-;; Runs the live 4-GPU section: starts daemons on GPUs 0..3, runs the multi-row probe, and checks 0 leaks.
+;; Pure-Alien AF_UNIX mock daemon loop serving V1 RPCs for transport drain & fail-closed regression checks.
+(def- mock-daemon-loop! ((cfd i64) (dev str)) -> bool (!net !try)
+  (let ((ln (unix-read-line-bounded cfd 65536 10000)))
+    (if (not (stringp ln))
+      t
+      (let ((ps (s/split-ws (s/rstrip-nl ln))))
+        (if (or (fx< (length ps) 3) (not (equal (nth 0 ps) "V1")))
+          (mock-daemon-loop! cfd dev)
+          (let ((rid (nth 1 ps)) (verb (nth 2 ps)))
+            (cond
+              ((equal verb "INFO")
+               (unix-write-bounded cfd (cat "OK " rid " active_handles=0 peak_bytes=0 sm_arch=sm_80 cublas=1\n") 5000)
+               (mock-daemon-loop! cfd dev))
+              ((equal verb "SHUTDOWN")
+               (unix-write-bounded cfd (cat "OK " rid "\n") 5000)
+               t)
+              ((equal verb "PING")
+               (unix-write-bounded cfd (cat "OK " rid " PONG\n") 5000)
+               (mock-daemon-loop! cfd dev))
+              ((equal verb "FAIL_RANK0")
+               (unix-write-bounded cfd
+                 (if (equal dev "0") (cat "ERR " rid " ERR_INVALID_ARG rank0_boom\n") (cat "OK " rid " ok_rank_" dev "\n"))
+                 5000)
+               (mock-daemon-loop! cfd dev))
+              ((equal verb "SV_GET_I32")
+               (let ((h (if (fx> (length ps) 3) (nth 3 ps) "0")))
+                 (cond
+                   ((equal h "111")
+                    (unix-write-bounded cfd (cat "OK " rid " 42\n") 5000)
+                    (mock-daemon-loop! cfd dev))
+                   ((equal h "222")
+                    (unix-write-bounded cfd (cat "ERR " rid " ERR_STALE_HANDLE bad\n") 5000)
+                    (mock-daemon-loop! cfd dev))
+                   ((equal h "333")
+                    (unix-write-bounded cfd (cat "OK " rid " 7,8\n") 5000)
+                    (mock-daemon-loop! cfd dev))
+                   ((equal h "999") t)
+                   (t
+                    (unix-write-bounded cfd (cat "OK " rid " 1\n") 5000)
+                    (mock-daemon-loop! cfd dev)))))
+              (t
+               (unix-write-bounded cfd (cat "OK " rid "\n") 5000)
+               (mock-daemon-loop! cfd dev)))))))))
+
+;; Runs a self-spawned pure-Alien AF_UNIX mock daemon when invoked with --backend mock-tp4 --device <d>.
+(def- run-mock-daemon! ((dev str)) -> i64 (!io !fs !net !exec !try)
+  (let* ((dir (cat "/tmp/alien_tp4_mock_" dev "_" (str (sys-time-ns))))
+         (_mk (sys-mkdir dir))
+         (sp (cat dir "/rt.sock"))
+         (lfd (unix-listen sp)))
+    (print (cat "READY " sp " " dir " cuda"))
+    (let ((cfd (unix-accept lfd)))
+      (if (and (fixnump cfd) (fx>= cfd 0))
+        (progn (mock-daemon-loop! cfd dev) (xa-try (lambda () (unix-close cfd))))
+        nil))
+    (xa-try (lambda () (unix-close lfd)))
+    (xa-try (lambda () (sys-unlink sp)))
+    (xa-try (lambda () (sh/rm-rf dir)))
+    0))
+
+;; Stops all sessions in ss cleanly (best effort).
+(def- stop-mock-all! ((ss (list rt/RtSession))) -> bool (!io !net !exec !try)
+  (if (null ss) t (progn (rt/rt-stop (car ss)) (stop-mock-all! (cdr ss)))))
+
+;; Starts 4 self-spawned mock AF_UNIX daemons on devices d..3, returning (ok . ss) or (err . msg).
+(def- start-mock4! ((self-bin str) (d i64) (acc (list rt/RtSession))) -> (pair sym any) (!io !net !exec !try)
+  (if (fx>= d 4) (cons 'ok (reverse acc))
+    (let ((r (rt/rt-start-device self-bin "mock-tp4" d)))
+      (if (eq (car r) 'ok)
+        (start-mock4! self-bin (fx+ d 1) (cons (cdr r) acc))
+        (progn (stop-mock-all! acc) r)))))
+
+;; Verifies live 4-rank AF_UNIX socket draining on rank-0 ERR, L3 pair drain, short token-count rejection, and clean EOF.
+(def- test-transport-drain! () -> bool (!io !fs !net !exec !try)
+  (let* ((self-bin (car (sys-argv)))
+         (ms (start-mock4! self-bin 0 nil)))
+    (if (not (eq (car ms) 'ok))
+      (progn (print (cat "[SKIP] transport AF_UNIX drain test: self-spawn unavailable (" (str (cdr ms)) ")")) t)
+      (let* ((ss (cdr ms))
+             (tr (xa-try (lambda ()
+                           (throws! "rank-0 ERR fails closed" (xa-try (lambda () (tp4/tp4-rpc-all! ss "FAIL_RANK0" 5000))))
+                           (check! "ranks 0..3 stay in sync after rank-0 ERR"
+                                   (equal (tp4/tp4-rpc-all! ss "PING" 5000) (list "PONG" "PONG" "PONG" "PONG")))
+                           (throws! "read-toks0! rejects short token count"
+                                    (xa-try (lambda () (tp4/tp4-read-toks0! ss 111 2))))
+                           (throws! "read-toks0-pair! rejects ERR first half"
+                                    (xa-try (lambda () (tp4/tp4-read-toks0-pair! ss 222 1 333 2))))
+                           (check! "rank 0 stays in sync after pipelined ERR first half"
+                                   (equal (tp4/tp4-rpc-all! ss "PING" 5000) (list "PONG" "PONG" "PONG" "PONG")))
+                           (check! "read-toks0-pair! returns exact concatenated tokens"
+                                   (equal (tp4/tp4-read-toks0-pair! ss 333 2 333 2) (list 7 8 7 8)))
+                           (throws! "read-toks0-pair! rejects short count on second half"
+                                    (xa-try (lambda () (tp4/tp4-read-toks0-pair! ss 333 2 111 2))))
+                           (let ((eof-r (xa-try (lambda () (tp4/tp4-read-toks0! ss 999 1)))))
+                             (check! "peer EOF fails closed with tp4_awq_engine error (no Runtime type error)"
+                                     (and (not (eq (at eof-r 0) 'ok))
+                                          (s/contains (str (at eof-r 1)) "tp4_awq_engine:"))))
+                           t))))
+        (stop-mock-all! ss)
+        (if (eq (at tr 0) 'ok)
+          (progn (print "  [PASS] AF_UNIX 4-rank ERR drain, L3 pair sync, exact token count & clean EOF") t)
+          (error (str (at tr 1))))))))
+
+;; Runs the live 4-GPU section: starts daemons on GPUs 0..3, runs the multi-row probe, and always stops daemons.
 (def- test-live-4gpu! ((ckpt str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((rt-bin (resolve-rt))
          (port (fx+ 30410 (fxmod (fxand (sys-time-ns) 1023) 400)))
-         (ss (tp4/tp4-start! rt-bin port)))
-    (check! "0 handles after tp4-start!" (fx= (tp4/tp4-active-handles! ss) 0))
-    (run-live-multirow! ss ckpt)
-    (let ((ah (tp4/tp4-active-handles! ss)))
-      (tp4/tp4-stop! ss)
-      (check! "active_handles == 0 after the live multi-row probe" (fx= ah 0))
-      (print "  [PASS] Live 4-GPU active_handles == 0")
-      t)))
+         (ss (tp4/tp4-start! rt-bin port))
+         (tr (xa-try (lambda ()
+                       (check! "0 handles after tp4-start!" (fx= (tp4/tp4-active-handles! ss) 0))
+                       (run-live-multirow! ss ckpt)
+                       (let ((ah (tp4/tp4-active-handles! ss)))
+                         (check! "active_handles == 0 after the live multi-row probe" (fx= ah 0))
+                         t)))))
+    (tp4/tp4-stop! ss)
+    (if (eq (at tr 0) 'ok)
+      (progn (print "  [PASS] Live 4-GPU active_handles == 0") t)
+      (error (str (at tr 1))))))
+
+;; Extracts --device value when invoked as self-spawned mock daemon, or nil otherwise.
+(def- mock-dev-arg ((args (list str))) -> any
+  (if (and (fx>= (length args) 4)
+           (equal (nth 0 args) "--backend")
+           (equal (nth 1 args) "mock-tp4")
+           (equal (nth 2 args) "--device"))
+    (nth 3 args)
+    nil))
 
 ;; Entrypoint: CPU helper, fuzz and soak sections always; live 4-GPU section with 4 GPUs + checkpoint, else [SKIP].
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (print "=== m15_tp4_oai_fuzz_soak_test ===")
-  (test-dma-ar-add)
-  (test-batch-compile)
-  (test-head-map)
-  (test-cross-check-oracle)
-  (test-oai-fuzz)
-  (test-soak)
-  (let ((ngpus (count-cuda-gpus))
-        (ckpt (sh/getenv-or "ALIEN_70B_CKPT" "/tmp/ckpts/llama3_3_70b_awq_int4")))
-    (cond
-      ((fx< ngpus 4)
-       (print (cat "[SKIP] m15_tp4_oai_fuzz_soak live multi-row dec-DMA parity: requires 4 CUDA GPUs (found " (str ngpus) ")")))
-      ((not (sh/file-p (cat ckpt "/config.json")))
-       (print (cat "[SKIP] m15_tp4_oai_fuzz_soak live multi-row dec-DMA parity: checkpoint absent at " ckpt)))
-      (t (test-live-4gpu! ckpt))))
-  (print "M15_TP4_OAI_FUZZ_SOAK_PASS")
-  0)
+  (let* ((av (sys-argv))
+         (mdev (if (null av) nil (mock-dev-arg (cdr av)))))
+    (if (not (null mdev))
+      (run-mock-daemon! mdev)
+      (progn
+        (print "=== m15_tp4_oai_fuzz_soak_test ===")
+        (test-dma-ar-add)
+        (test-batch-compile)
+        (test-head-map)
+        (test-cross-check-oracle)
+        (test-transport-drain!)
+        (test-oai-fuzz)
+        (test-soak)
+        (let ((ngpus (count-cuda-gpus))
+              (ckpt (sh/getenv-or "ALIEN_70B_CKPT" "/tmp/ckpts/llama3_3_70b_awq_int4")))
+          (cond
+            ((fx< ngpus 4)
+             (print (cat "[SKIP] m15_tp4_oai_fuzz_soak live multi-row dec-DMA parity: requires 4 CUDA GPUs (found " (str ngpus) ")")))
+            ((not (sh/file-p (cat ckpt "/config.json")))
+             (print (cat "[SKIP] m15_tp4_oai_fuzz_soak live multi-row dec-DMA parity: checkpoint absent at " ckpt)))
+            (t (test-live-4gpu! ckpt))))
+        (print "M15_TP4_OAI_FUZZ_SOAK_PASS")
+        0))))
