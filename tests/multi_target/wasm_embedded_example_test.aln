@@ -1,102 +1,141 @@
 #!/usr/bin/env alien-run
-;;; tests/multi_target/wasm_embedded_example_test.aln -- Verifies examples/wasm_embedded/dsp_signal.aln
-;;; Builds with --target wasm32-unknown-unknown --lib -O2 --wasm-embedded, audits binary hygiene
-;;; (0 imports, <= 8 pages, stripped name section, no EH tag section), and asserts exact outputs for
-;;; every C-ABI export live in Node/V8.
+;;; tests/multi_target/wasm_embedded_example_test.aln -- Verifies the 4-module OSS embedded reference kit
+;;; (dsp_signal, interlock_fsm, crc8_frame, power_budget) built with
+;;; `--target wasm32-unknown-unknown --lib -O2 --wasm-embedded --verify-ir`:
+;;; checks raw/gz9 size ceilings, 0 imports, stripped name section, no EH tag section, <= 8 pages with
+;;; zero nursery growth on `alien_lib_init()`, exact C-ABI outputs for every export, overflow-free
+;;; boundary behavior, and overflow-trap + `alien_last_error()` + clean recovery live in Node/V8.
 
 (import sh :as sh)
 (import str :as s)
 
-(def- check-wasm ((src str) (wasm str)) -> i64 (!io !fs-ro !exec)
+;; Compile one embedded module with `--wasm-embedded --verify-ir` and enforce raw + gzip-9 size ceilings.
+(def- check-wasm-one ((name str) (src str) (wasm str) (max-raw i64) (max-gz i64)) -> i64 (!io !fs-ro !exec)
   (let ((cr (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
                                "--wasm-embedded" "--verify-ir" "--file" src "--out-obj" wasm) "")))
     (if (not (fx= (at cr 0) 0))
-      (progn (print-err (cat "[FAIL] wasm-embedded compile:\n" (at cr 1) (at cr 2))) 1)
+      (progn (print-err (cat "[FAIL] wasm-embedded compile " name ":\n" (at cr 1) (at cr 2))) 1)
       (let* ((raw (read-file wasm))
              (rlen (len raw))
-             (gz-r (sh/exec-cmd (list "sh" "-c" (cat "gzip -9 -c \"" wasm "\" | wc -c | tr -d ' '")) ""))
-             (gz-b (if (fx= (at gz-r 0) 0) (int (s/trim (at gz-r 1))) -1)))
+             (gz-r (sh/exec-cmd (list "gzip" "-9" "-n" "-c" wasm) ""))
+             (gz-b (if (fx= (at gz-r 0) 0) (len (at gz-r 1)) -1)))
         (cond
           ((not (and (fx> rlen 16) (fx= (byte raw 0) 0) (fx= (byte raw 1) 97)
                      (fx= (byte raw 2) 115) (fx= (byte raw 3) 109)))
-           (print-err "[FAIL] wasm-embedded output missing WASM magic") 1)
-          ((fx> rlen 6200)
-           (print-err (cat "[FAIL] dsp_signal.wasm raw=" (str rlen) " B exceeds 6200 B ceiling")) 1)
-          ((and (fx>= gz-b 0) (fx> gz-b 3379))
-           (print-err (cat "[FAIL] dsp_signal.wasm gz9=" (str gz-b) " B exceeds 3379 B (3.3 KiB) ceiling")) 1)
+           (print-err (cat "[FAIL] " name ".wasm missing WASM magic")) 1)
+          ((fx> rlen max-raw)
+           (print-err (cat "[FAIL] " name ".wasm raw=" (str rlen) " B exceeds " (str max-raw) " B ceiling")) 1)
+          ((and (fx>= gz-b 0) (fx> gz-b max-gz))
+           (print-err (cat "[FAIL] " name ".wasm gz9=" (str gz-b) " B exceeds " (str max-gz) " B ceiling")) 1)
           (t
-           (print (cat "[PASS] wasm-embedded build (--verify-ir): raw=" (str rlen) " B (<= 6200), gz9="
-                       (if (fx>= gz-b 0) (cat (str gz-b) " B (<= 3379)") "SKIP(no gzip)")))
+           (print (cat "[PASS] wasm-embedded " name " (--verify-ir): raw=" (str rlen)
+                       " B (<= " (str max-raw) "), gz9="
+                       (if (fx>= gz-b 0) (cat (str gz-b) " B (<= " (str max-gz) ")") "SKIP(no gzip)")))
            0))))))
 
-(def- check-runtime ((wasm str) (js str)) -> i64 (!io !fs-ro !fs !exec)
+;; Audit Wasm binary hygiene (0 imports, stripped names, no EH tag, <=8 pages, zero nursery growth) and live C-ABI behavior across all 4 modules in Node/V8.
+(def- check-runtime-all ((work str) (js str)) -> i64 (!io !fs-ro !fs !exec)
   (let ((node (sh/which "node")))
     (if (null node)
       (progn (print "[SKIP] wasm-embedded runtime check: node not found") 0)
       (progn
         (write-file js
           (cat "import fs from 'fs';\n"
-               "const bytes = fs.readFileSync(process.argv[2]);\n"
-               "const mod = new WebAssembly.Module(bytes);\n"
-               "const imports = WebAssembly.Module.imports(mod);\n"
-               "if (imports.length !== 0) { console.error('UNEXPECTED IMPORTS', imports); process.exit(2); }\n"
-               "if (WebAssembly.Module.customSections(mod, 'name').length !== 0) {\n"
-               "  console.error('UNSTRIPPED NAME SECTION'); process.exit(5);\n"
+               "const dir = process.argv[2];\n"
+               "function loadAudit(name) {\n"
+               "  const bytes = fs.readFileSync(`${dir}/${name}.wasm`);\n"
+               "  const mod = new WebAssembly.Module(bytes);\n"
+               "  if (WebAssembly.Module.imports(mod).length !== 0) throw new Error(`${name}: unexpected imports`);\n"
+               "  if (WebAssembly.Module.customSections(mod, 'name').length !== 0) throw new Error(`${name}: unstripped name`);\n"
+               "  let off = 8;\n"
+               "  while (off < bytes.length) {\n"
+               "    const id = bytes[off++];\n"
+               "    let sz = 0, sh = 0;\n"
+               "    while (true) { const b = bytes[off++]; sz |= (b & 0x7f) << sh; if ((b & 0x80) === 0) break; sh += 7; }\n"
+               "    if (id === 13) throw new Error(`${name}: unexpected EH tag section`);\n"
+               "    off += sz;\n"
+               "  }\n"
+               "  const inst = new WebAssembly.Instance(mod, {});\n"
+               "  const e = inst.exports;\n"
+               "  const pages = e.memory ? (e.memory.buffer.byteLength / 65536) : 0;\n"
+               "  if (pages > 8) throw new Error(`${name}: too many pages ${pages}`);\n"
+               "  const rc = e.alien_lib_init();\n"
+               "  if (rc !== 0) throw new Error(`${name}: init failed rc=${rc}`);\n"
+               "  const pagesAfter = e.memory ? (e.memory.buffer.byteLength / 65536) : 0;\n"
+               "  if (pagesAfter !== pages) throw new Error(`${name}: unexpected nursery growth ${pages}->${pagesAfter}`);\n"
+               "  return { e, pages, bytes: bytes.length };\n"
                "}\n"
-               "// Walk top-level WASM sections to verify no EH tag section (id=13).\n"
-               "let off = 8, hasTag = false;\n"
-               "while (off < bytes.length) {\n"
-               "  const id = bytes[off++];\n"
-               "  let sz = 0, shift = 0;\n"
-               "  while (true) { const b = bytes[off++]; sz |= (b & 0x7f) << shift; if ((b & 0x80) === 0) break; shift += 7; }\n"
-               "  if (id === 13) hasTag = true;\n"
-               "  off += sz;\n"
-               "}\n"
-               "if (hasTag) { console.error('UNEXPECTED EH TAG SECTION'); process.exit(6); }\n"
-               "const inst = new WebAssembly.Instance(mod, {});\n"
-               "const e = inst.exports;\n"
-               "const pages = e.memory ? (e.memory.buffer.byteLength / 65536) : 0;\n"
-               "if (pages > 8) { console.error('TOO MANY PAGES', pages); process.exit(3); }\n"
-               "const rc = e.alien_lib_init();\n"
-               "const pagesAfter = e.memory ? (e.memory.buffer.byteLength / 65536) : 0;\n"
-               "if (pagesAfter !== pages) { console.error('UNEXPECTED NURSERY GROWTH', pages, pagesAfter); process.exit(7); }\n"
-               "const ema = e.dsp_ema_step(100n, 200n);\n"
-               "const clpLo = e.dsp_clamp(-5n, 0n, 1023n);\n"
-               "const clpMid = e.dsp_clamp(42n, 0n, 1023n);\n"
-               "const clpHi = e.dsp_clamp(1500n, 0n, 1023n);\n"
-               "const fld = e.dsp_ring_fold(1n, 10000n);\n"
+               "// 1. dsp_signal (+ overflow trap & alien_last_error recovery)\n"
+               "const dsp = loadAudit('dsp_signal');\n"
                "let wantFld = 1n;\n"
-               "for (let i = 0n; i < 10000n; ++i) {\n"
-               "  const smp = (i * 37n + 13n) & 1023n;\n"
-               "  wantFld = (wantFld * 31n + smp) & 1073741823n;\n"
-               "}\n"
+               "for (let i = 0n; i < 10000n; ++i) wantFld = (wantFld * 31n + ((i * 37n + 13n) & 1023n)) & 1073741823n;\n"
+               "if (dsp.e.dsp_ema_step(100n, 200n) !== 112n || dsp.e.dsp_clamp(-5n, 0n, 1023n) !== 0n ||\n"
+               "    dsp.e.dsp_clamp(42n, 0n, 1023n) !== 42n || dsp.e.dsp_clamp(1500n, 0n, 1023n) !== 1023n ||\n"
+               "    dsp.e.dsp_ring_fold(1n, 10000n) !== wantFld) throw new Error('dsp_signal mismatch');\n"
                "let ovfTrap = false;\n"
-               "try { e.dsp_ema_step(1n << 61n, 0n); } catch (_) { ovfTrap = true; }\n"
-               "const ep = e.alien_last_error();\n"
-               "const mem = new Uint8Array(e.memory.buffer);\n"
+               "try { dsp.e.dsp_ema_step(1n << 61n, 0n); } catch (_) { ovfTrap = true; }\n"
+               "const ep = dsp.e.alien_last_error();\n"
+               "const mem = new Uint8Array(dsp.e.memory.buffer);\n"
                "let emsg = ''; if (ep) { for (let q = ep; mem[q]; ++q) emsg += String.fromCharCode(mem[q]); }\n"
-               "const rec = e.dsp_ema_step(100n, 200n);\n"
-               "if (!ovfTrap || !emsg.includes('61-bit i64 range') || rec !== 112n) {\n"
-               "  console.error('OVF_RECOVERY_FAIL', { ovfTrap, emsg, rec }); process.exit(8);\n"
+               "if (!ovfTrap || !emsg.includes('61-bit i64 range') || dsp.e.dsp_ema_step(100n, 200n) !== 112n) {\n"
+               "  throw new Error(`dsp_signal ovf recovery fail: ${ovfTrap} ${emsg}`);\n"
                "}\n"
-               "if (rc !== 0 || ema !== 112n || clpLo !== 0n || clpMid !== 42n || clpHi !== 1023n || fld !== wantFld) {\n"
-               "  console.error('MISMATCH', { rc, ema, clpLo, clpMid, clpHi, fld, wantFld }); process.exit(4);\n"
+               "// 2. interlock_fsm\n"
+               "const il = loadAudit('interlock_fsm');\n"
+               "if (il.e.interlock_sweep_two() !== 0n) throw new Error('interlock_sweep_two failed');\n"
+               "let st = il.e.interlock_pack(0n, 0n, 0n, 0n, 0n);\n"
+               "st = il.e.interlock_step(st, 0n);\n"
+               "st = il.e.interlock_step(st, 5n);\n"
+               "st = il.e.interlock_step(st, 2n);\n"
+               "if (st !== 3n || il.e.interlock_is_safe(st) !== 1n) throw new Error('interlock active mismatch');\n"
+               "st = il.e.interlock_step(st, 7n);\n"
+               "if ((st & 3n) !== 0n || ((st >> 3n) & 1n) !== 1n) throw new Error('interlock fault mismatch');\n"
+               "// 3. crc8_frame (+ 61-bit max, duplicate bit rejection & negative fail-closed anti-replay checks)\n"
+               "const fr = loadAudit('crc8_frame');\n"
+               "const hdr = fr.e.frame_pack_hdr(5n, 123n, 64n);\n"
+               "if (fr.e.frame_verify_hdr(hdr) !== 1n) throw new Error('frame_verify_hdr valid failed');\n"
+               "for (let b = 0n; b < 32n; ++b) {\n"
+               "  if (fr.e.frame_verify_hdr(hdr ^ (1n << b)) !== 0n) throw new Error(`crc8 missed flip bit ${b}`);\n"
                "}\n"
-               "console.log(`pages=${pages}->${pagesAfter} imports=0 stripped=1 eh_tag=0 init=${rc} ema=${ema} clamp=${clpLo}/${clpMid}/${clpHi} fold=${fld} ovf=ok`);\n"))
-        (let* ((vr (sh/exec-cmd (list node js wasm) ""))
+               "const fxmax = (1n << 60n) - 1n;\n"
+               "if (fr.e.replay_window_accept(100n, 5n, 101n) !== 1n ||\n"
+               "    fr.e.replay_window_accept(100n, 5n, 100n) !== 0n ||\n"
+               "    fr.e.replay_window_accept(100n, 5n, 99n) !== 1n ||\n"
+               "    fr.e.replay_window_accept(100n, 5n, 68n) !== 0n ||\n"
+               "    fr.e.replay_window_accept(fxmax, 0n, fxmax - 5n) !== 1n ||\n"
+               "    fr.e.replay_window_accept(fxmax, 1n << 5n, fxmax - 5n) !== 0n ||\n"
+               "    fr.e.replay_window_accept(fxmax, 1n, fxmax) !== 0n ||\n"
+               "    fr.e.replay_window_accept(fxmax, 0n, fxmax - 32n) !== 0n ||\n"
+               "    fr.e.replay_window_accept(-1n, 0n, 0n) !== 0n ||\n"
+               "    fr.e.replay_window_accept(10n, 0n, -1n) !== 0n) throw new Error('replay_window mismatch');\n"
+               "// 4. power_budget (+ overflow-free 61-bit max power_budget_admit checks)\n"
+               "const pw = loadAudit('power_budget');\n"
+               "if (pw.e.power_ewma_step(1000n, 1800n) !== 1100n ||\n"
+               "    pw.e.power_duty_limit(50n, 800n) !== 1000n ||\n"
+               "    pw.e.power_duty_limit(85n, 500n) !== 0n ||\n"
+               "    pw.e.power_duty_limit(60n, 2000n) !== 500n ||\n"
+               "    pw.e.power_budget_admit(700n, 300n, 1000n) !== 1n ||\n"
+               "    pw.e.power_budget_admit(700n, 301n, 1000n) !== 0n ||\n"
+               "    pw.e.power_budget_admit(1n << 59n, 1n << 59n, fxmax) !== 0n ||\n"
+               "    pw.e.power_budget_admit(1n << 59n, (1n << 59n) - 1n, fxmax) !== 1n) throw new Error('power_budget mismatch');\n"
+               "console.log(`ALL_4_MODULES_PASS pages=${dsp.pages} imports=0 stripped=1 eh_tag=0 ovf=ok dsp=${dsp.bytes}B il=${il.bytes}B crc8=${fr.bytes}B power=${pw.bytes}B`);\n"))
+        (let* ((vr (sh/exec-cmd (list node js work) ""))
                (out (s/trim (at vr 1))))
-          (if (and (fx= (at vr 0) 0) (s/contains out "imports=0") (s/contains out "stripped=1")
-                   (s/contains out "eh_tag=0") (s/contains out "ema=112") (s/contains out "ovf=ok")
-                   (s/contains out "clamp=0/42/1023") (s/contains out "fold=540374441"))
-            (progn (print (cat "[PASS] wasm-embedded live audit: " out)) 0)
-            (progn (print-err (cat "[FAIL] wasm-embedded live audit:\n" (at vr 1) (at vr 2))) 1)))))))
+          (if (and (fx= (at vr 0) 0) (s/contains out "ALL_4_MODULES_PASS")
+                   (s/contains out "imports=0") (s/contains out "stripped=1")
+                   (s/contains out "eh_tag=0") (s/contains out "ovf=ok"))
+            (progn (print (cat "[PASS] 4-module wasm-embedded live audit: " out)) 0)
+            (progn (print-err (cat "[FAIL] 4-module wasm-embedded live audit:\n" (at vr 1) (at vr 2))) 1)))))))
 
+;; Entry point: build and live-audit all 4 modules in examples/wasm_embedded/ under tight raw and gzip-9 ratchets.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
-  (let* ((src "examples/wasm_embedded/dsp_signal.aln")
-         (work (sh/mktemp-dir "alien-wasm-emb-"))
-         (wasm (cat work "/dsp_signal.wasm"))
-         (js (cat work "/verify.mjs"))
-         (f1 (check-wasm src wasm))
-         (f2 (if (fx= f1 0) (check-runtime wasm js) 1))
+  (let* ((work (sh/mktemp-dir "alien-wasm-emb-"))
+         (f1 (check-wasm-one "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal.wasm") 6200 3379))
+         (f2 (check-wasm-one "interlock_fsm" "examples/wasm_embedded/interlock_fsm.aln" (cat work "/interlock_fsm.wasm") 6800 3379))
+         (f3 (check-wasm-one "crc8_frame" "examples/wasm_embedded/crc8_frame.aln" (cat work "/crc8_frame.wasm") 6800 3379))
+         (f4 (check-wasm-one "power_budget" "examples/wasm_embedded/power_budget.aln" (cat work "/power_budget.wasm") 6200 3379))
+         (f5 (if (fx= (fx+ (fx+ f1 f2) (fx+ f3 f4)) 0)
+               (check-runtime-all work (cat work "/verify.mjs"))
+               1))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ f1 f2) 0) 0 1)))
+    (if (fx= (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) f5)) 0) 0 1)))
