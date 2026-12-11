@@ -209,22 +209,21 @@
                    (chirp (fx- 65470 (fx/ (fxshl (fx- mxc 32767) 14) den))))
               (lpc-fit-exact (silk-bwexpander-32 a d chirp) d (fx+ it 1))))))))
 
-  ;; Inner AR update loop of `LPC_inverse_pred_gain_QA_c` (`n = 0 .. ((k+1)>>1)-1`).
-  (def- inv-pg-inner ((a !i64-vec) (n i64) (half i64) (k i64) (rc-q31 i64) (rc-m2 i64) (m2q i64))
-    -> (values i64-vec bool)
+  ;; Inner AR update loop of `LPC_inverse_pred_gain_QA_c` in-place on unique `!i64-vec` `a` (stores `ok` at `a[d]`).
+  (def- inv-pg-inner ((a !i64-vec) (d i64) (n i64) (half i64) (k i64) (rc-q31 i64) (rc-m2 i64) (m2q i64)) -> !i64-vec
     (if (fx>= n half)
-      (values a t)
+      (i64-vec-set a d 1)
       (let* ((j (fx- (fx- k n) 1))
              (t1 (i64-vec-ref a n))
              (t2 (i64-vec-ref a j))
              (v1 (smull-rshift-round (sub-sat32 t1 (smull-rshift-round t2 rc-q31 31)) rc-m2 m2q))
              (v2 (smull-rshift-round (sub-sat32 t2 (smull-rshift-round t1 rc-q31 31)) rc-m2 m2q)))
         (if (or (fx> v1 2147483647) (fx< v1 -2147483648) (fx> v2 2147483647) (fx< v2 -2147483648))
-          (values a nil)
-          (inv-pg-inner (i64-vec-set (i64-vec-set a n v1) j v2) (fx+ n 1) half k rc-q31 rc-m2 m2q)))))
+          (i64-vec-set a d 0)
+          (inv-pg-inner (i64-vec-set (i64-vec-set a n v1) j v2) d (fx+ n 1) half k rc-q31 rc-m2 m2q)))))
 
-  ;; Outer Schur-Cohn loop of `LPC_inverse_pred_gain_QA_c` (`k = order - 1` down to `0`).
-  (def- inv-pg-loop ((a i64-vec) (k i64) (inv-g i64)) -> bool
+  ;; Outer Schur-Cohn loop of `LPC_inverse_pred_gain_QA_c` (`k = order - 1` down to `0`, zero clones).
+  (def- inv-pg-loop ((a !i64-vec) (d i64) (k i64) (inv-g i64)) -> bool
     (let ((ak (i64-vec-ref a k)))
       (if (or (fx> ak 16773022) (fx< ak -16773022))
         nil
@@ -236,23 +235,21 @@
             ((fx<= k 0) t)
             (t
              (let* ((m2q (rc/ec-ilog (iabs rc-m1)))
-                    (rc-m2 (silk-inv32-varq-exact rc-m1 (fx+ m2q 30))))
-               (bind (a1 ok)
-                 (inv-pg-inner (clone-i64 a (i64-vec-make (i64-vec-len a) 0) 0 (i64-vec-len a))
-                               0 (fxshr (fx+ k 1) 1) k rc-q31 rc-m2 m2q)
-                 (if ok (inv-pg-loop a1 (fx- k 1) ng) nil)))))))))
+                    (rc-m2 (silk-inv32-varq-exact rc-m1 (fx+ m2q 30)))
+                    ((a1 !i64-vec) (inv-pg-inner a d 0 (fxshr (fx+ k 1) 1) k rc-q31 rc-m2 m2q)))
+               (if (fx= (i64-vec-ref a1 d) 1) (inv-pg-loop a1 d (fx- k 1) ng) nil))))))))
 
-  ;; Convert Q12 `a_Q12` to Q24 `A_QA` and accumulate `DC_resp = sum(a_Q12[0..d))`.
-  (def- q12-to-q24 ((a i64-vec) (i i64) (d i64) (dc i64) (dst !i64-vec)) -> (values i64-vec i64)
+  ;; Convert Q12 `a_Q12` to Q24 `A_QA` in `dst[0..d)` and store `DC_resp = sum(a_Q12[0..d))` at `dst[d]`.
+  (def- q12-to-q24 ((a i64-vec) (i i64) (d i64) (dc i64) (dst !i64-vec)) -> !i64-vec
     (if (fx>= i d)
-      (values dst dc)
+      (i64-vec-set dst d dc)
       (let ((v (i64-vec-ref a i)))
         (q12-to-q24 a (fx+ i 1) d (fx+ dc v) (i64-vec-set dst i (fxshl v 12))))))
 
-  ;; Bit-exact `silk_LPC_inverse_pred_gain(a_Q12, d) != 0` (including `DC_resp >= 4096 -> 0`).
+  ;; Bit-exact `silk_LPC_inverse_pred_gain(a_Q12, d) != 0` (including `DC_resp >= 4096 -> 0`, zero clones).
   (def- lpc-inv-pg-ok ((a-q12 i64-vec) (d i64)) -> bool
-    (bind (a-qa dc) (q12-to-q24 a-q12 0 d 0 (i64-vec-make d 0))
-      (if (fx>= dc 4096) nil (inv-pg-loop a-qa (fx- d 1) 1073741824))))
+    (let (((a-qa !i64-vec) (q12-to-q24 a-q12 0 d 0 (i64-vec-make (fx+ d 1) 0))))
+      (if (fx>= (i64-vec-ref a-qa d) 4096) nil (inv-pg-loop a-qa d (fx- d 1) 1073741824))))
 
   ;; Stabilize `a_Q12` via `silk_bwexpander_32` on modified `a32_QA1` matching `silk_NLSF2A`.
   (def- lpc-stabilize-exact ((a-q12 i64-vec) (a32 i64-vec) (d i64) (i i64)) -> i64-vec
