@@ -23,6 +23,7 @@ typedef struct {
 } AgNativeCtx;
 
 static AgNativeCtx g_ctx;
+static pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
 
 int32_t ag_host_wait_cmd(void *vctx, void *out16) {
   AgNativeCtx *c = (AgNativeCtx *)vctx;
@@ -57,6 +58,10 @@ static void *game_thread(void *arg) {
 
 static int32_t call_ag(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2,
                        const uint8_t *in_p, int32_t in_l, uint8_t *out_p, int32_t out_c) {
+  pthread_mutex_lock(&g_init_mu);
+  int started = g_ctx.started;
+  pthread_mutex_unlock(&g_init_mu);
+  if (!started) return -3;
   pthread_mutex_lock(&g_ctx.mu);
   g_ctx.hdr[0] = op; g_ctx.hdr[1] = a0; g_ctx.hdr[2] = a1; g_ctx.hdr[3] = a2;
   g_ctx.in_ptr = in_p; g_ctx.in_len = in_l; g_ctx.out_ptr = out_p; g_ctx.out_cap = out_c;
@@ -69,15 +74,38 @@ static int32_t call_ag(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2,
 }
 
 int32_t ag_bridge_init(int32_t seed, int32_t vw, int32_t vh) {
+  pthread_mutex_lock(&g_init_mu);
   if (!g_ctx.started) {
-    alien_lib_init();
+    if (alien_lib_init() != 0) {
+      pthread_mutex_unlock(&g_init_mu);
+      return -1;
+    }
     memset(&g_ctx, 0, sizeof(g_ctx));
-    pthread_mutex_init(&g_ctx.mu, NULL);
-    pthread_cond_init(&g_ctx.cv_req, NULL);
-    pthread_cond_init(&g_ctx.cv_rep, NULL);
-    pthread_create(&g_ctx.th, NULL, game_thread, &g_ctx);
+    if (pthread_mutex_init(&g_ctx.mu, NULL) != 0) {
+      pthread_mutex_unlock(&g_init_mu);
+      return -1;
+    }
+    if (pthread_cond_init(&g_ctx.cv_req, NULL) != 0) {
+      pthread_mutex_destroy(&g_ctx.mu);
+      pthread_mutex_unlock(&g_init_mu);
+      return -1;
+    }
+    if (pthread_cond_init(&g_ctx.cv_rep, NULL) != 0) {
+      pthread_cond_destroy(&g_ctx.cv_req);
+      pthread_mutex_destroy(&g_ctx.mu);
+      pthread_mutex_unlock(&g_init_mu);
+      return -1;
+    }
+    if (pthread_create(&g_ctx.th, NULL, game_thread, &g_ctx) != 0) {
+      pthread_cond_destroy(&g_ctx.cv_rep);
+      pthread_cond_destroy(&g_ctx.cv_req);
+      pthread_mutex_destroy(&g_ctx.mu);
+      pthread_mutex_unlock(&g_init_mu);
+      return -1;
+    }
     g_ctx.started = 1;
   }
+  pthread_mutex_unlock(&g_init_mu);
   return call_ag(1, (uint32_t)seed, (uint32_t)vw, (uint32_t)vh, NULL, 0, NULL, 0);
 }
 

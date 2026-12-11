@@ -1368,12 +1368,13 @@
              (values n2 rpcs (append rejs r2) (if (null p2) p1 p2)))))
         (t (start-election n)))))
 
-  ;; Dispatch an inbound RaftRpc to its handler, ignoring misrouted or invalid-sender RPCs.
+  ;; Dispatch an inbound RaftRpc to its handler, ignoring misrouted, self-addressed, or invalid-sender RPCs.
   (def- handle-rpc ((n RaftNode) (rpc rl/RaftRpc))
     -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
-    (if (or (fx<= (rl/raftrpc-from rpc) 0) (not (fx= (rl/raftrpc-to rpc) (raftmeta-id (raftnode-meta n)))))
-      (values n nil nil nil)
-      (let ((from (rl/raftrpc-from rpc)))
+    (let ((self (raftmeta-id (raftnode-meta n)))
+          (from (rl/raftrpc-from rpc)))
+      (if (or (fx<= from 0) (fx= from self) (not (fx= (rl/raftrpc-to rpc) self)))
+        (values n nil nil nil)
         (match (rl/raftrpc-body rpc)
           ((rl/BodyAppendReq req) (handle-append-req n from req))
           ((rl/BodyAppendResp resp) (handle-append-resp n from resp))
