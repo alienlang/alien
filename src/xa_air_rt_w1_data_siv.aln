@@ -1651,14 +1651,50 @@
           (ret))))
   ))
 
+;; Windows x64 2-accumulator AVX2+FMA arm of `rt_w1x_f32_dot_ext_simd` (stays within Win64's 6 volatile xmm0..xmm5).
+(def- xa-air-rt-w1d-ext-bytes-f32-dot-win ()
+  '(windows
+     (let ((pa ptr (i64->ptr pa_i))
+           (pb ptr (i64->ptr pb_i))
+           (k i64 0)
+           (acc f64 (f 0.0)))
+       (if (and (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0) (>= dim 8))
+         (let ((y0 (vec f32 8) (vzero (vec f32 8)))
+               (y1 (vec f32 8) (vzero (vec f32 8)))
+               (lim16 i64 (and dim -16)))
+           (while (< k lim16)
+             (set! y0 (vfma (vload (vec f32 8) pa 0) (vload (vec f32 8) pb 0) y0))
+             (set! y1 (vfma (vload (vec f32 8) pa 32) (vload (vec f32 8) pb 32) y1))
+             (set! pa (ptr+ pa 64))
+             (set! pb (ptr+ pb 64))
+             (set! k (+ k 16)))
+           (if (<= (+ k 8) dim)
+             (progn
+               (set! y0 (vfma (vload (vec f32 8) pa 0) (vload (vec f32 8) pb 0) y0))
+               (set! pa (ptr+ pa 32))
+               (set! pb (ptr+ pb 32))
+               (set! k (+ k 8))))
+           (let* ((sv (vec f32 8) (vadd y0 y1))
+                  (wv (vec f64 4) (vadd (vwiden (vec f64 4) (vget (vec f32 4) sv 0))
+                                        (vwiden (vec f64 4) (vget (vec f32 4) sv 1))))
+                  (hv (vec f64 2) (vadd (vget (vec f64 2) wv 0) (vget (vec f64 2) wv 1))))
+             (vzeroupper)
+             (set! acc (fadd (vget f64 hv 0) (vget f64 hv 1))))))
+       (while (< k dim)
+         (set! acc (fadd acc (fmul (f32->f64 (load f32 pa 0)) (f32->f64 (load f32 pb 0)))))
+         (set! pa (ptr+ pa 4))
+         (set! pb (ptr+ pb 4))
+         (set! k (+ k 1)))
+       (ret acc))))
+
 ;; Wave P2-1b SIMD f32 dot kernel over unaligned raw byte pointer `pa` (`ext-bytes`) and `pb` (`f32-vec`).
 (def- xa-air-rt-w1d-ext-bytes-f32-dot-simd ()
-  '(
-    ;; Unaligned LE f32 dot product over `dim` lanes: AVX2+FMA 4x8 on x86-64, NEON 4x4 on AArch64, scalar portable.
-    (routine "rt_w1x_f32_dot_ext_simd" ((pa_i i64) (pb_i i64) (dim i64)) -> (f64)
-      (attrs noguard)
-      (impl
-        (x86-64
+  (list
+    (list 'routine "rt_w1x_f32_dot_ext_simd" '((pa_i i64) (pb_i i64) (dim i64)) '-> '(f64)
+      '(attrs noguard)
+      (list 'impl
+        (xa-air-rt-w1d-ext-bytes-f32-dot-win)
+        '(x86-64
           (let ((pa ptr (i64->ptr pa_i))
                 (pb ptr (i64->ptr pb_i))
                 (k i64 0)
@@ -1715,7 +1751,7 @@
               (set! pb (ptr+ pb 4))
               (set! k (+ k 1)))
             (ret acc)))
-        (aarch64
+        '(aarch64
           (let ((pa ptr (i64->ptr pa_i))
                 (pb ptr (i64->ptr pb_i))
                 (n0 (vec f32 4) (vzero (vec f32 4)))
@@ -1760,7 +1796,7 @@
               (set! pb (ptr+ pb 4))
               (set! k (+ k 1)))
             (ret acc)))
-        (portable
+        '(portable
           (let ((pa ptr (i64->ptr pa_i))
                 (pb ptr (i64->ptr pb_i))
                 (k i64 0)
@@ -1770,17 +1806,57 @@
               (set! pa (ptr+ pa 4))
               (set! pb (ptr+ pb 4))
               (set! k (+ k 1)))
-            (ret acc)))))
-  ))
+            (ret acc)))))))
+
+;; Windows x64 2-accumulator AVX2+FMA arm of `rt_w1x_f32_l2_ext_simd` (peak 5 YMMs, fits Win64 xmm0..xmm5).
+(def- xa-air-rt-w1d-ext-bytes-f32-l2-win ()
+  '(windows
+     (let ((pa ptr (i64->ptr pa_i))
+           (pb ptr (i64->ptr pb_i))
+           (k i64 0)
+           (acc f64 (f 0.0)))
+       (if (and (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0) (>= dim 8))
+         (let ((y0 (vec f32 8) (vzero (vec f32 8)))
+               (y1 (vec f32 8) (vzero (vec f32 8)))
+               (neg1 (vec f32 8) (vbcast (vec f32 8) (f64->f32 (f -1.0))))
+               (lim16 i64 (and dim -16)))
+           (while (< k lim16)
+             (let ((d0 (vec f32 8) (vfma neg1 (vload (vec f32 8) pb 0) (vload (vec f32 8) pa 0))))
+               (set! y0 (vfma d0 d0 y0)))
+             (let ((d1 (vec f32 8) (vfma neg1 (vload (vec f32 8) pb 32) (vload (vec f32 8) pa 32))))
+               (set! y1 (vfma d1 d1 y1)))
+             (set! pa (ptr+ pa 64))
+             (set! pb (ptr+ pb 64))
+             (set! k (+ k 16)))
+           (if (<= (+ k 8) dim)
+             (progn
+               (let ((d0 (vec f32 8) (vfma neg1 (vload (vec f32 8) pb 0) (vload (vec f32 8) pa 0))))
+                 (set! y0 (vfma d0 d0 y0)))
+               (set! pa (ptr+ pa 32))
+               (set! pb (ptr+ pb 32))
+               (set! k (+ k 8))))
+           (let* ((sv (vec f32 8) (vadd y0 y1))
+                  (wv (vec f64 4) (vadd (vwiden (vec f64 4) (vget (vec f32 4) sv 0))
+                                        (vwiden (vec f64 4) (vget (vec f32 4) sv 1))))
+                  (hv (vec f64 2) (vadd (vget (vec f64 2) wv 0) (vget (vec f64 2) wv 1))))
+             (vzeroupper)
+             (set! acc (fadd (vget f64 hv 0) (vget f64 hv 1))))))
+       (while (< k dim)
+         (let ((df f64 (fsub (f32->f64 (load f32 pa 0)) (f32->f64 (load f32 pb 0)))))
+           (set! acc (fadd acc (fmul df df))))
+         (set! pa (ptr+ pa 4))
+         (set! pb (ptr+ pb 4))
+         (set! k (+ k 1)))
+       (ret acc))))
 
 ;; Wave P2-1b SIMD f32 squared L2 kernel over unaligned raw byte pointer `pa` (`ext-bytes`) and `pb` (`f32-vec`).
 (def- xa-air-rt-w1d-ext-bytes-f32-l2-simd ()
-  '(
-    ;; Unaligned LE f32 squared L2 distance over `dim` lanes: AVX2+FMA 4x8 on x86-64, NEON 4x4 on AArch64, scalar portable.
-    (routine "rt_w1x_f32_l2_ext_simd" ((pa_i i64) (pb_i i64) (dim i64)) -> (f64)
-      (attrs noguard)
-      (impl
-        (x86-64
+  (list
+    (list 'routine "rt_w1x_f32_l2_ext_simd" '((pa_i i64) (pb_i i64) (dim i64)) '-> '(f64)
+      '(attrs noguard)
+      (list 'impl
+        (xa-air-rt-w1d-ext-bytes-f32-l2-win)
+        '(x86-64
           (let ((pa ptr (i64->ptr pa_i))
                 (pb ptr (i64->ptr pb_i))
                 (k i64 0)
@@ -1831,7 +1907,7 @@
               (set! pb (ptr+ pb 4))
               (set! k (+ k 1)))
             (ret acc)))
-        (aarch64
+        '(aarch64
           (let ((pa ptr (i64->ptr pa_i))
                 (pb ptr (i64->ptr pb_i))
                 (n0 (vec f32 4) (vzero (vec f32 4)))
@@ -1883,7 +1959,7 @@
               (set! pb (ptr+ pb 4))
               (set! k (+ k 1)))
             (ret acc)))
-        (portable
+        '(portable
           (let ((pa ptr (i64->ptr pa_i))
                 (pb ptr (i64->ptr pb_i))
                 (k i64 0)
@@ -1894,8 +1970,7 @@
               (set! pa (ptr+ pa 4))
               (set! pb (ptr+ pb 4))
               (set! k (+ k 1)))
-            (ret acc)))))
-  ))
+            (ret acc)))))))
 
 ;; Wave P2-1b `ext-bytes-f32-{dot,l2}-at` boxed and unboxed (`nogc`) entry points.
 (def- xa-air-rt-w1d-ext-bytes-f32-api ()
