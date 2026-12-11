@@ -1,0 +1,1 @@
+COMPILE-ERROR: Uniqueness error: aliased/double use of unique variable b
