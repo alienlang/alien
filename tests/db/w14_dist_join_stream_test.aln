@@ -593,9 +593,62 @@
          (_o (check "L1 cross-shard copart-agg sum-parts fails closed on i61 overflow" (null (cdr ab)))))
     (car d2)))
 
+;; Insert n KV rows (pk=i..n-1, val=1, ver=1) into table 1 of snap for DB-I61-MAX boundary pushdown tests.
+(def- fill-kv-const ((snap st/DbSnap) (i i64) (hi i64)) -> st/DbSnap
+  (let* ((r (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt 1) (dbt/DbInt 1))))
+         (next (match (st/db-snap-put snap 1 r) ((res/Ok s) s) ((res/Err e) (error (dbt/db-err-msg e))))))
+    (if (fx>= i hi) next (fill-kv-const next (fx+ i 1) hi))))
+
+;; Regression: pushdown scan/agg/bjoin terminate at DB-I61-MAX without i61 overflow loop, and partial/bool decoders fail closed.
+(def- pushdown-hardening-check () -> bool (!io !try)
+  (let* ((sch (dbt/make-tableschema 1 "kv" 1 "id"
+                (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "val" 'i64 nil "") (dbt/make-coldef "ver" 'i64 nil ""))
+                nil 'none))
+         (s0 (match (st/db-create-table (st/db-empty-snap "push-hard") sch)
+               ((res/Ok s) s) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (mx (dbt/DB-I61-MAX))
+         (lo (fx- mx 511))
+         (s-hi2 (fill-kv-const s0 lo mx))
+         (all-own (lambda ((_k i64)) -> bool t))
+         (agg-rep (pq/daq-serve s-hi2 (pq/daq-op-agg) (pq/daq-agg-body lo mx 1 -1 1 (aq/AqlTrue)) all-own))
+         (agg-ps (pq/daq-dec-parts agg-rep))
+         (_1 (check "pushdown serve-agg terminates at DB-I61-MAX (512 rows)"
+               (and (fx= (len agg-ps) 1) (fx= (pq/daqpart-rows (car agg-ps)) 512))))
+         (scan-rep (pq/daq-serve s-hi2 (pq/daq-op-scan) (pq/daq-scan-body lo mx 600 (aq/AqlTrue)) all-own))
+         (scan-dec (pq/daq-dec-rows scan-rep))
+         (_2 (check "pushdown serve-scan terminates at DB-I61-MAX without overflow loop"
+               (and (not (null scan-dec)) (not (car scan-dec)) (fx= (len (cdr (cdr scan-dec))) 512))))
+         (bjoin-rep (pq/daq-serve s-hi2 (pq/daq-op-bjoin)
+                      (pq/daq-bjoin-body lo mx 600 0 nil 2 0 1 1 (pq/daq-enc-build (list (vec (dbt/DbInt 1))) 1) (aq/AqlTrue))
+                      all-own))
+         (bjoin-dec (pq/daq-dec-rows bjoin-rep))
+         (_3 (check "pushdown serve-bjoin walk terminates at DB-I61-MAX without overflow loop"
+               (and (not (null bjoin-dec)) (not (car bjoin-dec)) (fx= (len (cdr (cdr bjoin-dec))) 512))))
+         (i61-bytes (lambda ((v i64)) -> str (match (dbt/enc-i61 v) ((res/Ok b) b) ((res/Err _) ""))))
+         (bad-zero-cnt (cat (bytes-byte 0) (bytes-u32 1) (pq/daq-enc-val (dbt/DbNull))
+                         (funcall i61-bytes 1) (funcall i61-bytes 0) (pq/daq-enc-val (dbt/DbInt 5))
+                         (pq/daq-enc-val (dbt/DbNull)) (pq/daq-enc-val (dbt/DbNull))))
+         (bad-neg-rows (cat (bytes-byte 0) (bytes-u32 1) (pq/daq-enc-val (dbt/DbNull))
+                         (funcall i61-bytes -1) (funcall i61-bytes 0) (pq/daq-enc-val (dbt/DbNull))
+                         (pq/daq-enc-val (dbt/DbNull)) (pq/daq-enc-val (dbt/DbNull))))
+         (bad-cnt-gt (cat (bytes-byte 0) (bytes-u32 1) (pq/daq-enc-val (dbt/DbNull))
+                       (funcall i61-bytes 1) (funcall i61-bytes 2) (pq/daq-enc-val (dbt/DbInt 5))
+                       (pq/daq-enc-val (dbt/DbInt 5)) (pq/daq-enc-val (dbt/DbInt 5))))
+         (tr-zc (res/from-try (xa-try (lambda () (pq/daq-dec-parts bad-zero-cnt)))))
+         (tr-nr (res/from-try (xa-try (lambda () (pq/daq-dec-parts bad-neg-rows)))))
+         (tr-cg (res/from-try (xa-try (lambda () (pq/daq-dec-parts bad-cnt-gt)))))
+         (tr-bool (res/from-try (xa-try (lambda () (pq/daq-dec-val (cat (bytes-byte 4) (bytes-byte 2)) 0)))))
+         (avg-z (at (pq/daq-part-row (pq/make-daqpart (dbt/DbNull) 1 0 (dbt/DbInt 5) (dbt/DbNull) (dbt/DbNull)) nil) 5)))
+    (and (check "daq-dec-parts rejects count=0 with non-null sum" (res/err-p tr-zc))
+         (check "daq-dec-parts rejects negative rows" (res/err-p tr-nr))
+         (check "daq-dec-parts rejects count > rows" (res/err-p tr-cg))
+         (check "daq-dec-val rejects non-boolean tag-4 byte" (res/err-p tr-bool))
+         (check "daq-part-row guards count=0 against div-by-zero" (match avg-z (dbt/DbNull t) (_ nil))))))
+
 ;; Phase 3: 2 groups x 1 replica; join page bounds, column clamps, empty range, refused page, session, M1 and L1/L2 checks.
 (def- regress-phase ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
   (let* ((_l2 (agg-group-cap-check))
+         (_ph (pushdown-hardening-check))
          (cl (must (da/dist-alnr-launch exe (cat base "/r") 2 0 1 1 nil (KMAX)))) (seeds (da/dancluster-seeds cl))
          (ld (load7 (da/dist-alnr-session seeds nil 1601) 0 4200 nil))
          (dd (docs-pad (car ld) 0 4200 (rep 300 "d") nil)) (_c (da/dist-alnr-close (car dd)))
