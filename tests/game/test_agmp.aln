@@ -189,9 +189,14 @@
             ((r/Err _) 305)
             ((r/Ok wasm) (if (fx= (gaud/agmp-audit-wasm wasm) 0) 0 306)))))))))
 
-;; Verifies AGMP v2 reactive sugar: when, unless, cond, not, and, or, lerp, pulse, and named tel aliases.
+;; Verifies AGMP v2 reactive sugar: when, unless, cond, not, and, or, lerp, pulse, named tel aliases,
+;; unforgeable hygiene, left-to-right lerp evaluation, post-desugar depth parity, and sibling local reuse.
 (def- test-agmp-v2-reactive () -> i64
   (let* ((src "(begin (set-param 0 (lerp 10.0 30.0 0.25)) (set-param 1 (pulse 0.05 1.0 3.0)) (when (and (>= (tel tick) 10.0) (not (< (tel score) 5.0))) (set-param 2 42.0)) (unless (or (< (tel tick) 0.0) (> (tel combo) 99.0)) (set-param 3 7.0)) (cond ((> (tel tick) 100.0) (set-param 4 9.0)) ((>= (tel tick) 5.0) (set-param 4 5.0)) (else (set-param 4 1.0))))")
+         (hyg "(begin (let ((__ag_la 99.0)) (set-param 0 (lerp 1.0 __ag_la 0.5))) (let ((__ag_pl 99.0)) (set-param 1 (pulse 0.0 1.0 __ag_pl))) (set-param 2 10.0) (set-param 3 (lerp (param 2) (set-param 2 30.0) (if (= (param 2) 30.0) 0.5 0.0))))")
+         (many-lerps "(begin (set-param 0 (lerp 1.0 3.0 0.5)) (set-param 1 (lerp 1.0 3.0 0.5)) (set-param 2 (lerp 1.0 3.0 0.5)) (set-param 3 (lerp 1.0 3.0 0.5)) (set-param 4 (lerp 1.0 3.0 0.5)) (set-param 5 (lerp 1.0 3.0 0.5)) (set-param 6 (lerp 1.0 3.0 0.5)) (set-param 7 (lerp 1.0 3.0 0.5)) (set-param 8 (lerp 1.0 3.0 0.5)) (set-param 9 (lerp 1.0 3.0 0.5)) (set-param 10 (lerp 1.0 3.0 0.5)) (set-param 11 (lerp 1.0 3.0 0.5)) (set-param 12 (lerp 1.0 3.0 0.5)) (set-param 13 (lerp 1.0 3.0 0.5)) (set-param 14 (lerp 1.0 3.0 0.5)) (set-param 15 (lerp 1.0 3.0 0.5)) (set-param 16 (lerp 1.0 3.0 0.5)) (set-param 17 (lerp 1.0 3.0 0.5)))")
+         (deep-pulse "(pulse (pulse (pulse (pulse (pulse 0.1 1.0 2.0) 1.0 2.0) 1.0 2.0) 1.0 2.0) 1.0 2.0)")
+         (deep-ast (mk-deep-add 33 (gast/AgmpNum 0.0)))
          (tel (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 64 0.0) 0 12.0) 1 8.0) 2 2.0))
          (params (make-test-params)))
     (match (geval/agmp-eval-source src tel params 5)
@@ -205,10 +210,33 @@
          ((match (gast/agmp-parse-source "(when (> (tel tick) 0.0))") ((r/None) nil) ((r/Some _) t)) 406)
          ((match (gast/agmp-parse-source "(tel nonexistent_metric)") ((r/None) nil) ((r/Some _) t)) 407)
          ((match (gast/agmp-parse-source "(cond (1.0))") ((r/None) nil) ((r/Some _) t)) 408)
+         ;; Post-desugar depth cap parity: 5 nested pulse (depth 35 > 32) rejected at parse time
+         ((match (gast/agmp-parse-source deep-pulse) ((r/None) nil) ((r/Some _) t)) 411)
+         ((match (geval/agmp-eval-ast deep-ast tel params 1) ((r/Err rc) (not (fx= rc -11))) ((r/Ok _) t)) 412)
+         ((match (gcomp/agmp-compile-ast deep-ast) ((r/Err rc) (not (fx= rc -11))) ((r/Ok _) t)) 413)
          (t
-          (match (gcomp/agmp-compile-source src)
-            ((r/Err _) 409)
-            ((r/Ok wasm) (if (fx= (gaud/agmp-audit-wasm wasm) 0) 0 410)))))))))
+          (match (geval/agmp-eval-source hyg tel params 6)
+            ((r/Err _) 414)
+            ((r/Ok hagov)
+             (cond
+               ((not (f64= (bytes-f64-at hagov 16) 50.0)) 415) ;; lerp hygiene: __ag_la not captured
+               ((not (f64= (bytes-f64-at hagov 24) 50.0)) 416) ;; pulse hygiene: __ag_pl not captured
+               ((not (f64= (bytes-f64-at hagov 40) 20.0)) 417) ;; lerp left-to-right eval: b before t
+               (t
+                (match (gcomp/agmp-compile-source src)
+                  ((r/Err _) 409)
+                  ((r/Ok wasm)
+                   (if (not (fx= (gaud/agmp-audit-wasm wasm) 0))
+                     410
+                     ;; 18 sequential lerps reuse dead sibling local slots and pass eval + compile + audit
+                     (match (geval/agmp-eval-source many-lerps tel params 7)
+                       ((r/Err _) 418)
+                       ((r/Ok mlagov)
+                        (if (not (f64= (bytes-f64-at mlagov 152) 2.0))
+                          419
+                          (match (gcomp/agmp-compile-source many-lerps)
+                            ((r/Err _) 420)
+                            ((r/Ok mlwasm) (if (fx= (gaud/agmp-audit-wasm mlwasm) 0) 0 421)))))))))))))))))))
 
 ;; Entry point executing all AGMP parser, evaluator, compiler, and auditor tests.
 (def main () -> i64

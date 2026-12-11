@@ -241,17 +241,18 @@
       ((gcore/ag-bytes-eq? (car (car env)) nm) (cdr (car env)))
       (t (env-find (cdr env) nm))))
 
+  ;; Emits sequential statements, reusing dead sibling local slots (`nl`) across items.
   (def- emit-seq ((es (list gast/AgmpExpr)) (env (list (pair str i64))) (nl i64) (ld i64) (fc str) (acc str)) -> EmitRes
     (cond
       ((null es) (make-emitres t (cat acc (strbuf-to-str (op-f64-const (strbuf-new 12) 0.0))) nl))
       ((null (cdr es))
        (let ((r1 (emit-expr (car es) env nl ld fc)))
          (if (not (emitres-ok r1)) r1
-           (make-emitres t (cat acc (emitres-code r1)) (emitres-next-local r1)))))
+           (make-emitres t (cat acc (emitres-code r1)) nl))))
       (t
        (let ((r1 (emit-expr (car es) env nl ld fc)))
          (if (not (emitres-ok r1)) r1
-           (emit-seq (cdr es) env (emitres-next-local r1) ld fc
+           (emit-seq (cdr es) env nl ld fc
              (cat acc (cat (emitres-code r1) (strbuf-to-str (b1 (strbuf-new 2) 26)))))))))) ;; drop (0x1a)
 
   ;; Emits nesting-safe clamp: lo<=hi ? canon(min(max(x, lo), hi)) : 0.0 using f64 scratch locals 12..13.
@@ -259,9 +260,9 @@
                     (env (list (pair str i64))) (nl i64) (ld i64)) -> EmitRes
     (let ((rx (emit-expr xe env nl ld fc)))
       (if (not (emitres-ok rx)) rx
-        (let ((rlo (emit-expr loe env (emitres-next-local rx) ld fc)))
+        (let ((rlo (emit-expr loe env nl ld fc)))
           (if (not (emitres-ok rlo)) rlo
-            (let ((rhi (emit-expr hie env (emitres-next-local rlo) ld fc)))
+            (let ((rhi (emit-expr hie env nl ld fc)))
               (if (not (emitres-ok rhi)) rhi
                 (let* (((cl !strbuf) (strbuf-new 48))
                        ((cl !strbuf) (op-local-set cl 13))
@@ -273,7 +274,7 @@
                   (make-emitres t
                     (cat fc (cat (emitres-code rx) (cat (emitres-code rlo)
                       (cat (emitres-code rhi) (strbuf-to-str cl)))))
-                    (emitres-next-local rhi))))))))))
+                    nl)))))))))
 
   ;; Emits a bounded, fuel-metered repeat loop returning 0.0.
   (def- emit-repeat ((fc str) (cnt i64) (body gast/AgmpExpr)
@@ -318,13 +319,13 @@
                  (make-emitres t
                    (cat fc (cat (emitres-code rv)
                      (cat (strbuf-to-str (op-local-set (strbuf-new 8) slot)) (emitres-code rb))))
-                   (emitres-next-local rb))))))))
+                   nl)))))))
       ((gast/AgmpIf ce te fe)
        (let ((rc (emit-expr ce env nl ld fc)))
          (if (not (emitres-ok rc)) rc
-           (let ((rt (emit-expr te env (emitres-next-local rc) ld fc)))
+           (let ((rt (emit-expr te env nl ld fc)))
              (if (not (emitres-ok rt)) rt
-               (let ((rf (emit-expr fe env (emitres-next-local rt) ld fc)))
+               (let ((rf (emit-expr fe env nl ld fc)))
                  (if (not (emitres-ok rf)) rf
                    (let* (((pre !strbuf) (strbuf-new 16))
                           ((pre !strbuf) (b3 (op-f64-const pre 0.0) 98 4 124))) ;; f64.ne 0.0, if f64
@@ -332,7 +333,7 @@
                        (cat fc (cat (emitres-code rc) (cat (strbuf-to-str pre)
                          (cat (emitres-code rt) (cat (strbuf-to-str (b1 (strbuf-new 2) 5))
                            (cat (emitres-code rf) (strbuf-to-str (b1 (strbuf-new 2) 11))))))))
-                       (emitres-next-local rf))))))))))
+                       nl)))))))))
       ((gast/AgmpSeq es) (emit-seq es env nl ld fc fc))
       ((gast/AgmpUnOp op ae)
        (let ((ra (emit-expr ae env nl ld fc)))
@@ -345,11 +346,11 @@
                      ((fx= op 3) (op-call s 3)) ;; sin
                      ((fx= op 4) (op-call (b1 (op-f64-const s 1.5707963267948966) 160) 3)) ;; cos(x)=sin(x+pi/2)
                      (t (op-call (b1 s 154) 0))))) ;; neg (0x9a)
-             (make-emitres t (cat fc (cat (emitres-code ra) (strbuf-to-str s))) (emitres-next-local ra))))))
+             (make-emitres t (cat fc (cat (emitres-code ra) (strbuf-to-str s))) nl)))))
       ((gast/AgmpBinOp op ae be)
        (let ((ra (emit-expr ae env nl ld fc)))
          (if (not (emitres-ok ra)) ra
-           (let ((rb (emit-expr be env (emitres-next-local ra) ld fc)))
+           (let ((rb (emit-expr be env nl ld fc)))
              (if (not (emitres-ok rb)) rb
                (let* (((s !strbuf) (strbuf-new 24))
                       ((s !strbuf)
@@ -367,7 +368,7 @@
                          ((fx= op 11) (b2 s 97 183))         ;; f64.eq -> f64
                          (t (b2 s 98 183)))))                ;; f64.ne -> f64
                  (make-emitres t (cat fc (cat (emitres-code ra) (cat (emitres-code rb) (strbuf-to-str s))))
-                               (emitres-next-local rb))))))))
+                               nl)))))))
       ((gast/AgmpClamp xe loe hie) (emit-clamp fc xe loe hie env nl ld))
       ((gast/AgmpTel idx)
        (make-emitres t (cat fc (strbuf-to-str (op-call (op-f64-load (op-i32-const (strbuf-new 16) (fx* idx 8)) 0) 0))) nl))
@@ -379,17 +380,17 @@
            (make-emitres t
              (cat fc (cat (strbuf-to-str (op-i32-const (strbuf-new 8) idx))
                (cat (emitres-code rv) (strbuf-to-str (op-call (strbuf-new 8) 4)))))
-             (emitres-next-local rv)))))
+             nl))))
       ((gast/AgmpSpawn kind flags xe ye vxe vye auxe)
        (let ((rx (emit-expr xe env nl ld fc)))
          (if (not (emitres-ok rx)) rx
-           (let ((ry (emit-expr ye env (emitres-next-local rx) ld fc)))
+           (let ((ry (emit-expr ye env nl ld fc)))
              (if (not (emitres-ok ry)) ry
-               (let ((rvx (emit-expr vxe env (emitres-next-local ry) ld fc)))
+               (let ((rvx (emit-expr vxe env nl ld fc)))
                  (if (not (emitres-ok rvx)) rvx
-                   (let ((rvy (emit-expr vye env (emitres-next-local rvx) ld fc)))
+                   (let ((rvy (emit-expr vye env nl ld fc)))
                      (if (not (emitres-ok rvy)) rvy
-                       (let ((raux (emit-expr auxe env (emitres-next-local rvy) ld fc)))
+                       (let ((raux (emit-expr auxe env nl ld fc)))
                          (if (not (emitres-ok raux)) raux
                            (let* (((pre !strbuf) (op-i32-const (op-i32-const (strbuf-new 16) kind) flags)))
                              (make-emitres t
@@ -397,20 +398,20 @@
                                  (cat (emitres-code rx) (cat (emitres-code ry)
                                    (cat (emitres-code rvx) (cat (emitres-code rvy)
                                      (cat (emitres-code raux) (strbuf-to-str (op-call (strbuf-new 8) 5)))))))))
-                               (emitres-next-local raux))))))))))))))
+                               nl)))))))))))))
       ((gast/AgmpFx kind rgba xe ye sze)
        (let ((rx (emit-expr xe env nl ld fc)))
          (if (not (emitres-ok rx)) rx
-           (let ((ry (emit-expr ye env (emitres-next-local rx) ld fc)))
+           (let ((ry (emit-expr ye env nl ld fc)))
              (if (not (emitres-ok ry)) ry
-               (let ((rsz (emit-expr sze env (emitres-next-local ry) ld fc)))
+               (let ((rsz (emit-expr sze env nl ld fc)))
                  (if (not (emitres-ok rsz)) rsz
                    (let* (((pre !strbuf) (op-i32-const (op-i32-const (strbuf-new 16) kind) rgba)))
                      (make-emitres t
                        (cat fc (cat (strbuf-to-str pre)
                          (cat (emitres-code rx) (cat (emitres-code ry)
                            (cat (emitres-code rsz) (strbuf-to-str (op-call (strbuf-new 8) 6)))))))
-                       (emitres-next-local rsz))))))))))
+                       nl)))))))))
       ((gast/AgmpRepeat cnt body) (emit-repeat fc cnt body env nl ld))))
 
   ;; Build f7: agmp_mutate(gen: i32) -> i32
@@ -534,11 +535,12 @@
             (r/Err (gcore/ag-err-limit))
             (r/Ok wasm))))))
 
-  ;; Compiles a validated AGMP AST into a self-contained Wasm 1.0 binary, failing closed on invalid/oversized ASTs.
+  ;; Compiles a validated AGMP AST into a self-contained Wasm 1.0 binary, failing closed on invalid/oversized/too-deep ASTs.
   (def agmp-compile-ast ((ast gast/AgmpExpr)) -> (r/Result str i64)
     (cond
       ((not (gast/agmp-ast-bounds-ok? ast)) (r/Err (gcore/ag-err-bad-input)))
       ((fx> (gast/agmp-expr-nodes ast) 512) (r/Err (gcore/ag-err-limit)))
+      ((fx> (gast/agmp-expr-depth ast) 32) (r/Err (gcore/ag-err-depth)))
       (t (compile-ast-body ast))))
 
   ;; Parses and compiles AGMP v1 source text directly into a Wasm 1.0 binary.
