@@ -1247,12 +1247,12 @@ verify-browser: build/alien-compiler build/alien build/alien-verify build/alien-
 # AlienGames Lean 4 files (generated extraction + proofs; referenced by verify-game and check-test-hygiene).
 GAME_LEAN_FILES := bench/verify/game/GameExtracted.lean bench/verify/game/GameProofs.lean
 
-# Verify AlienGames Lean 4 formal proofs (bench/verify/game/GameExtracted.lean + GameProofs.lean, G-P1..G-P4).
-# Fails closed if lean is missing, extraction is stale, or any theorem uses non-standard axioms.
+# Verify AlienGames Lean 4 formal proofs (bench/verify/game/GameExtracted.lean + GameProofs.lean, G-P1..G-P18).
+# Fails closed if lean is missing, extraction is stale, or any theorem fails canonical run_verify.aln + GameContract.txt.
 verify-game: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in $(GAME_LEAN_FILES); do \
+	for req in $(GAME_LEAN_FILES) bench/verify/game/GameContract.txt; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
 	./bench/verify/game/check-game-extraction.aln
@@ -1893,7 +1893,7 @@ check: all stage0-smoke
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
 	@$(MAKE) --no-print-directory test-db-mobile test-alienfs-desktop-sync
-	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienboot verify-os-ui verify-audio-rt verify-ml-mobile verify-alienfs verify-os-whole-access verify-alienvault
+	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienboot verify-os-ui verify-audio-rt verify-game verify-ml-mobile verify-alienfs verify-os-whole-access verify-alienvault
 
 # Run pure-Alien differential fuzzer with Lean 4 oracle
 fuzz: all
