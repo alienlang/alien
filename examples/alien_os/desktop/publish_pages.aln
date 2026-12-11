@@ -23,7 +23,7 @@
         "desktop_fs_sync_bridge.mjs" "desktop_fs_lab_ui.mjs"
         "web_fs_persist.mjs" "desktop_attack_lab.mjs" "desktop_browser_v16_bridge.mjs"
         "desktop_store_bridge.mjs" "desktop_v2_shell.mjs"
-        "alien-key-icon-dark.svg" "desktop_vault_bridge.mjs" "desktop_vault_worker.mjs"
+        "alien-key-icon-dark.svg" "desktop_vault_bridge.mjs" "desktop_vault_runtime.mjs" "desktop_vault_ui.mjs" "desktop_vault_worker.mjs"
         "desktop_worker.mjs" "desktop_worklet.mjs"
         "alien_os_desktop.wasm" "alien_browser_v16.wasm" "vaultd.wasm" "vaultd_v2.wasm" "alien_fs_sync.wasm"
         "alien_pkg_verify.wasm" "alien_calc.wasm" "alien_calc.aospkg2" "store_anchor.json" "store_cids.json"
@@ -38,7 +38,7 @@
         "desktop_fs_sync_bridge.mjs" "desktop_fs_lab_ui.mjs"
         "web_fs_persist.mjs" "desktop_attack_lab.mjs" "desktop_browser_v16_bridge.mjs"
         "desktop_store_bridge.mjs" "desktop_v2_shell.mjs"
-        "alien-key-icon-dark.svg" "desktop_vault_bridge.mjs" "desktop_vault_worker.mjs"
+        "alien-key-icon-dark.svg" "desktop_vault_bridge.mjs" "desktop_vault_runtime.mjs" "desktop_vault_ui.mjs" "desktop_vault_worker.mjs"
         "desktop_worker.mjs" "desktop_worklet.mjs"))
 
 ;; Ordered list of the 5 certified TC1 worker keys pinned in desktop_manifest.json.
