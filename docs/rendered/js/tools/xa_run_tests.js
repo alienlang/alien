@@ -3179,6 +3179,7 @@ function xrtWave1CoreTailJobs(repo, needCd, envS) {
       envS
     ]),
     xrtMkJob(sym("temp-cmd"), "m8-opt-diff-fuzz", "", [repo, needCd, "m8t2", xrtAlnScript(repo, "tests/compiler/m8_opt_diff_fuzz_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "m8-irv-parity-wasm", "", [repo, needCd, "m8t1", xrtAlnScript(repo, "tests/compiler/m8_irv_parity_wasm_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", [
       repo,
       needCd,

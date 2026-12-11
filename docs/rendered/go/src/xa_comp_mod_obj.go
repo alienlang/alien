@@ -3437,7 +3437,7 @@ func xaObjFinishIsa(prep any, td any, libP any, pfx any, minos any, sdk any, nur
 			checkP,
 		)
 	} else if alEqual(isa, "wasm32") {
-		return xaBeWasmCompileModOpts(
+		return xaBeWasmCompileModOptsV(
 			nth(0, prep),
 			nth(1, prep),
 			nth(2, prep),
@@ -3450,6 +3450,7 @@ func xaObjFinishIsa(prep any, td any, libP any, pfx any, minos any, sdk any, nur
 			td,
 			nurseryBytes,
 			shk,
+			checkP,
 		)
 	} else {
 		panic(alCat("xa-compile-air-obj: unsupported target ISA: ", alStr(isa)))
@@ -3516,7 +3517,6 @@ func xaCompileAirObjOptsIrFpc(forms any, tgtDesc any, outObjPath any, libP any, 
 	hasMm := (stringp(modmapPath) && (alLen(modmapPath) > 0))
 	_mchk := func() any { if (alTruthy(hasMm) && (!alTruthy(hasHdr))) { return func() any { panic("Target error: --emit-modulemap requires --emit-header <path>") }() }; return true }()
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
-	_vchk := func() any { if (alTruthy(checkP) && alTruthy(xaTgtWasmP(td))) { return func() any { panic("--verify-ir is not supported for Wasm") }() }; return true }()
 	prep := xaObjPrepLmodFpc(
 		forms,
 		td,

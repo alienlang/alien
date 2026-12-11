@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 151 fns, 0 structs | 18 effectful]
+// [Alien pure view (js) | 161 fns, 0 structs | 20 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2201,6 +2201,246 @@ function xatSlSelfcheckScan() {
   );
 }
 
+/** Return top-level `def`/`def-` forms in `forms` whose name is in `names`. */
+// local
+function xatIrvpDefs(forms, names, acc) {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    return xatIrvpDefs(tail(forms), names, (
+      (pairp(f) &&
+        pairp(tail(f)) &&
+        symbolp(head(f)) &&
+        symbolp(head(tail(f))) &&
+        (al_equal(al_str(head(f)), "def") || al_equal(al_str(head(f)), "def-")) &&
+        al_truthy(xatMemberStrP(al_str(head(tail(f))), names)))
+        ? cons(f, acc)
+        : acc
+    ));
+  }
+}
+
+/** Collect string literals inside S-expression worklist `todo` matching predicate `pred` into set map `acc`. */
+// local
+function xatIrvpStrs(todo, pred, acc) {
+  if ((todo === null)) {
+    return acc;
+  } else {
+    const x = head(todo);
+    const r = tail(todo);
+    if (stringp(x)) {
+      return xatIrvpStrs(r, pred, (al_truthy(pred(x)) ? mapPut(acc, x, true) : acc));
+    } else if (pairp(x)) {
+      return xatIrvpStrs(cons(head(x), cons(tail(x), r)), pred, acc);
+    } else {
+      return xatIrvpStrs(r, pred, acc);
+    }
+  }
+}
+
+/** True when string `s` is an `rt_*` runtime symbol literal. */
+// local
+function xatIrvpRtP(s) {
+  return (al_bool((al_len(s) > 3n)) && al_equal(al_sub(s, 0n, 3n), "rt_"));
+}
+
+/** Return the first key in list `ks` absent from map `have`, or nil. */
+// local
+function xatIrvpFirstMissing(ks, have) {
+  if ((ks === null)) {
+    return null;
+  } else if (((have.get(head(ks)) ?? null) === null)) {
+    return head(ks);
+  } else {
+    return xatIrvpFirstMissing(tail(ks), have);
+  }
+}
+
+/** Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses in worklist `todo`. */
+// local
+function xatIrvpBiPairs(todo, acc) {
+  if ((todo === null)) {
+    return acc;
+  } else {
+    const x = head(todo);
+    const r = tail(todo);
+    if ((!pairp(x))) {
+      return xatIrvpBiPairs(r, acc);
+    } else {
+      const hit = (
+        pairp(head(x))
+          ? (
+            pairp(tail(x))
+              ? (
+                pairp(head(tail(x)))
+                  ? (
+                    (tail(tail(x)) === null)
+                      ? (() => {
+                        const tst = head(x);
+                        const res = head(tail(x));
+                        return (
+                          al_eq(head(tst), sym("equal")) &&
+                          (
+                            pairp(tail(tst)) &&
+                            (
+                              al_eq(head(tail(tst)), sym("name")) &&
+                              (
+                                pairp(tail(tail(tst))) &&
+                                (
+                                  stringp(nth(2n, tst)) &&
+                                  (
+                                    al_eq(head(res), sym("list")) &&
+                                    (
+                                      al_bool((xatListLen(res) === 4n)) &&
+                                      (
+                                        stringp(nth(3n, res)) &&
+                                        (al_bool((al_len(nth(3n, res)) > 7n)) && al_equal(al_sub((nth(3n, res)), 0n, 7n), "rt_clo_"))
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        );
+                      })()
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      return xatIrvpBiPairs(cons(head(x), cons(tail(x), r)), (al_truthy(hit) ? cons(cons(nth(2n, head(x)), nth(3n, head(tail(x)))), acc) : acc));
+    }
+  }
+}
+
+/** Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`. */
+// local
+function xatIrvpBcloDescs(todo, acc) {
+  if ((todo === null)) {
+    return acc;
+  } else {
+    const x = head(todo);
+    const r = tail(todo);
+    if ((!pairp(x))) {
+      return xatIrvpBcloDescs(r, acc);
+    } else {
+      const acc1 = (
+        (stringp(head(x)) && pairp(tail(x)) && numberp(head(tail(x))))
+          ? mapPut(acc, ("rt_clo_" + head(x)), true)
+          : acc
+      );
+      return xatIrvpBcloDescs(cons(head(x), cons(tail(x), r)), acc1);
+    }
+  }
+}
+
+/** Return the first builtin in `pairs` whose closure is in `descs` but whose name is absent from `have`, or nil. */
+// local
+function xatIrvpBcloMissing(pairs, descs, have) {
+  if ((pairs === null)) {
+    return null;
+  } else {
+    const p = head(pairs);
+    if (((!((descs.get(tail(p)) ?? null) === null)) && ((have.get(head(p)) ?? null) === null))) {
+      return head(p);
+    } else {
+      return xatIrvpBcloMissing(tail(pairs), descs, have);
+    }
+  }
+}
+
+/** Parse top-level forms of `rel` under `root` and extract definitions named in `names`. */
+// local
+/** @caps !fs-ro */
+function xatIrvpReadDefs(root, rel, names) {
+  return xatIrvpDefs(xaStdParseLisp(readFile(xatPathJoin(root, rel))), names, null);
+}
+
+/** Self-check for the Phase 0 compiler<->verifier helper-table parity helpers (both directions & empty-def refusal). */
+// local
+function xatIrvpSelfcheck() {
+  const srcM = xatIrvpStrs(xatIrvpDefs(xaStdParseLisp("(def f () (or (equal x \"rt_a\") (equal x \"rt_b\")))"), ["f"], null), xatIrvpRtP, new Map());
+  const irvOk = mapPut(mapPut(new Map(), "rt_a", true), "rt_b", true);
+  const irvMiss = mapPut(new Map(), "rt_a", true);
+  const irvExtra = mapPut(mapPut(mapPut(new Map(), "rt_a", true), "rt_b", true), "rt_stale", true);
+  return xatFirstErr(
+    [
+      ((xatIrvpFirstMissing(mapKeys(srcM), irvOk) === null) ? null : "irv-parity false positive"),
+      (
+        al_equal(xatIrvpFirstMissing(mapKeys(srcM), irvMiss), "rt_b")
+          ? null
+          : "irv-parity missed dropped rt_b"
+      ),
+      (
+        al_equal(xatIrvpFirstMissing(mapKeys(irvExtra), srcM), "rt_stale")
+          ? null
+          : "irv-parity missed stale verifier helper"
+      ),
+      (
+        al_equal(xatIrvpBcloMissing([cons("foo", "rt_clo_foo")], mapPut(new Map(), "rt_clo_foo", true), new Map()), "foo")
+          ? null
+          : "irv-parity missed dropped builtin closure"
+      )
+    ]
+  );
+}
+
+/**
+ * Phase 0 compiler<->verifier helper-table parity gate: verifies bidirectional AArch64 nogc equality,
+ * x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing/empty defs.
+ */
+/** @caps !fs-ro */
+function xatPhase0IrvParity(root) {
+  if (((!(al_truthy(xatStatExists(xatPathJoin(root, "tools/ir_verify/xa_irv_a64_csp.aln"))))) ||
+    (!(al_truthy(xatStatExists(xatPathJoin(root, "src/xa_be_a64_abi.aln"))))))) {
+    return null;
+  } else {
+    const a64Src = xatIrvpStrs(append(
+      xatIrvpReadDefs(root, "src/xa_be_a64_abi.aln", ["xa-be-a64-rt-nogc-p"]),
+      append(
+        xatIrvpReadDefs(root, "src/xa_air.aln", ["xa-air-ffi-nogc-p"]),
+        xatIrvpReadDefs(root, "src/xa_comp_word.aln", ["xa-word-rt-nogc-p", "xa-word-rt-fix-p", "xa-word-rt-bitop-p"])
+      )
+    ), xatIrvpRtP, new Map());
+    const a64Irv = xatIrvpStrs(xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_a64_csp.aln", ["xav-a64-csp-rt-nogc-names"]), xatIrvpRtP, new Map());
+    const mA64 = xatIrvpFirstMissing(mapKeys(a64Src), a64Irv);
+    const xA64 = xatIrvpFirstMissing(mapKeys(a64Irv), a64Src);
+    const fpxSrc = xatIrvpStrs(xatIrvpReadDefs(root, "src/xa_be_x64.aln", ["xa-be-x64-fpx-soft-nogc-p"]), xatIrvpRtP, new Map());
+    const fpxIrv = xatIrvpStrs(xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_core.aln", ["xav-rt-strict-noalloc-set"]), xatIrvpRtP, new Map());
+    const mFpx = xatIrvpFirstMissing(mapKeys(fpxSrc), fpxIrv);
+    const biPairs = xatIrvpBiPairs(xaStdParseLisp(readFile(xatPathJoin(root, "src/xa_comp_mac.aln"))), null);
+    const bcloDescs = xatIrvpBcloDescs(xatIrvpReadDefs(root, "src/xa_air_rt_link.aln", ["xa-air-rt-bclo-table-a", "xa-air-rt-bclo-table-b"]), new Map());
+    const bcloIrv = xatIrvpStrs(xatIrvpReadDefs(root, "tools/ir_verify/xa_irv_air.aln", ["xav-air-builtin-clo-names"]), ((s) => {
+      return stringp(s);
+    }), new Map());
+    const mBclo = xatIrvpBcloMissing(biPairs, bcloDescs, bcloIrv);
+    if ((al_len(a64Src) < 150n)) {
+      return "failed to extract AArch64 nogc helpers from src/ (check predicate names)";
+    } else if ((al_len(fpxSrc) < 8n)) {
+      return "failed to extract x86-64 fpx-soft nogc helpers from src/xa_be_x64.aln";
+    } else if ((xatListLen(biPairs) < 100n)) {
+      return "failed to extract xa-builtin-info clauses from src/xa_comp_mac.aln";
+    } else if ((al_len(bcloDescs) < 100n)) {
+      return "failed to extract xa-air-rt-bclo-table descriptors from src/xa_air_rt_link.aln";
+    } else if ((!(mA64 === null))) {
+      return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) missing compiler nogc helper: " + mA64);
+    } else if ((!(xA64 === null))) {
+      return ("tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) has stale/unsound nogc helper absent from src/: " + xA64);
+    } else if ((!(mFpx === null))) {
+      return ("tools/ir_verify/xa_irv_core.aln (xav-rt-strict-noalloc-set) missing fpx-soft nogc helper: " + mFpx);
+    } else if ((!(mBclo === null))) {
+      return ("tools/ir_verify/xa_irv_air.aln (xav-air-builtin-clo-names) missing bclo builtin: " + mBclo);
+    } else {
+      return null;
+    }
+  }
+}
+
 /** Phase 0 unit self-test for the size ratchet lint and module-list parity helpers (positive and negative fixtures). */
 function xatPhase0SizeLintSelfcheck() {
   const mk = "all:\nCOMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln)\nX := 1\n";
@@ -2238,7 +2478,8 @@ function xatPhase0SizeLintSelfcheck() {
       ((xatMsDiff(["a", "b"], ["a"], 0n) === null) ? "modlist diff missed a dropped module" : null),
       xatSlSelfcheckSchema(),
       xatSlSelfcheckCaps(),
-      xatSlSelfcheckScan()
+      xatSlSelfcheckScan(),
+      xatIrvpSelfcheck()
     ]
   );
 }
@@ -2478,6 +2719,25 @@ function xatRunPhase0(cfg) {
               ? null
               : xatPhase0R2Lint(root)
           );
+          const irvpErr = (
+            (al_truthy(dups) ||
+              al_truthy(w12Sc) ||
+              al_truthy(t7Sc) ||
+              al_truthy(t9aSc) ||
+              al_truthy(t9bSc) ||
+              al_truthy(t9cSc) ||
+              al_truthy(t11Sc) ||
+              al_truthy(slSc) ||
+              al_truthy(objErr) ||
+              al_truthy(embedErr) ||
+              al_truthy(rgErr) ||
+              al_truthy(mlErr) ||
+              al_truthy(t18Err) ||
+              al_truthy(sizeErr) ||
+              al_truthy(r2Err))
+              ? null
+              : xatPhase0IrvParity(root)
+          );
           const slMs = xatMsSince(tSl);
           const ip = (
             (al_truthy(dups) ||
@@ -2494,7 +2754,8 @@ function xatRunPhase0(cfg) {
               al_truthy(mlErr) ||
               al_truthy(t18Err) ||
               al_truthy(sizeErr) ||
-              al_truthy(r2Err))
+              al_truthy(r2Err) ||
+              al_truthy(irvpErr))
               ? null
               : xatPhase0InitPrefix(comp)
           );
@@ -2529,6 +2790,8 @@ function xatRunPhase0(cfg) {
             return ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " + sizeErr);
           } else if (al_truthy(r2Err)) {
             return ("Phase 0 R2 kind-64 / TC-offset lint: " + r2Err);
+          } else if (al_truthy(irvpErr)) {
+            return ("Phase 0 compiler<->ir-verify helper-table parity: " + irvpErr);
           } else if (stringp(ip)) {
             return ("Phase 0 init-prefix budget (docs/internals.md): " + ip);
           } else if ((fcnt < 8n)) {

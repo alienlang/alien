@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 40 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 41 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4921,6 +4921,178 @@ def xav_a64_neg_r181b_cases() -> list[Any]:
         ]
     ]
 
+# Negative AArch64 fixtures: inter-procedural live-in argument-mask leaks across `bl` and tail `b`,
+# call-clobbered dead argument leaks into user callees, and `raw-mv` `ret` returning a call-clobbered dead `x1`.
+# local
+def xav_a64_neg_m8_interproc_cases() -> list[Any]:
+    callee_x1 = ["xfn_m8_c1", 0, 0, None, [[sym("lbl"), "xfn_m8_c1"], [sym("mov-rr"), 0, 1], [sym("ret")]]]
+    callee_x2 = ["xfn_m8_c2", 0, 0, None, [[sym("lbl"), "xfn_m8_c2"], [sym("mov-rr"), 0, 2], [sym("ret")]]]
+    clob = ["xfn_m8_w", 0, 0, None, [[sym("lbl"), "xfn_m8_w"], [sym("movz"), 0, 8, 0], [sym("ret")]]]
+    return [
+        [
+            "a64-neg-m8-interproc-bl-ptr",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_m8_01",
+                        0,
+                        16,
+                        None,
+                        [
+                            [sym("lbl"), "xfn_m8_01"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("movz"), 0, 8, 0],
+                            [sym("mov-rr"), 1, 29],
+                            [sym("bl"), "xfn_m8_c1"],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    callee_x1
+                ]
+            ],
+            "frame/stack/TC pointer passed in x1 to xfn_m8_c1"
+        ],
+        [
+            "a64-neg-m8-interproc-tail-b-ptr",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_m8_02",
+                        0,
+                        0,
+                        None,
+                        [[sym("lbl"), "xfn_m8_02"], [sym("movz"), 0, 8, 0], [sym("mov-rr"), 2, 28], [sym("b"), "xfn_m8_c2"]]
+                    ],
+                    callee_x2
+                ]
+            ],
+            "frame/stack/TC pointer passed in x2 to xfn_m8_c2"
+        ],
+        [
+            "a64-neg-m8-interproc-bl-cd",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                [
+                    [
+                        "xfn_m8_03",
+                        0,
+                        16,
+                        None,
+                        [
+                            [sym("lbl"), "xfn_m8_03"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("movz"), 0, 8, 0],
+                            [sym("bl"), "xfn_m8_w"],
+                            [sym("mov-rr"), 1, 3],
+                            [sym("bl"), "xfn_m8_c1"],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ]
+                    ],
+                    clob,
+                    callee_x1
+                ]
+            ],
+            "call-clobbered dead register passed in x1 to xfn_m8_c1"
+        ],
+        [
+            "a64-neg-m8-raw-mv-ret-cd",
+            True,
+            [
+                sym("xa-air-a64-mir-dump"),
+                "a64-o2",
+                None,
+                [
+                    sym("air-module"),
+                    sym("module"),
+                    [sym("attrs"), sym("target-independent")],
+                    [
+                        sym("func"),
+                        sym("rmv_leak"),
+                        None,
+                        sym("->"),
+                        [sym("val"), sym("val")],
+                        [sym("attrs"), sym("raw-mv"), sym("closed-world")],
+                        [
+                            sym("block"),
+                            sym("entry"),
+                            None,
+                            [sym("="), [sym("v0"), sym("val")], [sym("h.const"), [sym("i"), 1]]],
+                            [sym("="), [sym("v1"), sym("val")], [sym("h.const"), [sym("i"), 2]]],
+                            [sym("ret"), sym("v0"), sym("v1")]
+                        ]
+                    ],
+                    [
+                        sym("func"),
+                        sym("helper"),
+                        None,
+                        sym("->"),
+                        [sym("val")],
+                        [sym("attrs"), sym("loop-opt")],
+                        [
+                            sym("block"),
+                            sym("entry"),
+                            None,
+                            [sym("="), [sym("v0"), sym("val")], [sym("h.const"), [sym("i"), 1]]],
+                            [sym("ret"), sym("v0")]
+                        ]
+                    ]
+                ],
+                [
+                    [
+                        "xfn_m8_04",
+                        0,
+                        16,
+                        None,
+                        [
+                            [sym("lbl"), "xfn_m8_04"],
+                            [sym("stp-pre"), 29, 30, 31, -2],
+                            [sym("mov-rr"), 29, 31],
+                            [sym("bl"), "xfn_m8_w"],
+                            [sym("movz"), 0, 8, 0],
+                            [sym("ldp-post"), 29, 30, 31, 2],
+                            [sym("ret")]
+                        ],
+                        None,
+                        [
+                            sym("ev"),
+                            1,
+                            [sym("air-fn"), "rmv_leak"],
+                            [
+                                sym("tier2-v1"),
+                                [sym("sig"), [sym("params")], [sym("rets"), sym("val"), sym("val")], [sym("raw-mv")]],
+                                [sym("layout")],
+                                0,
+                                0,
+                                [sym("entry-copy"), 0, 0],
+                                [sym("calls")]
+                            ]
+                        ]
+                    ],
+                    clob
+                ]
+            ],
+            "ret returns a call-clobbered dead register in x1"
+        ]
+    ]
+
 # Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 # Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 # !caps: (!fs !exec !try)
@@ -5028,7 +5200,10 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                                                                                                                                                                                                             xav_a64_neg_r191h_cases_a(),
                                                                                                                                                                                                             append(
                                                                                                                                                                                                                 xav_a64_neg_r191h_cases_b(),
-                                                                                                                                                                                                                append(xav_a64_neg_r191h_cases_c(), append(xav_a64_neg_r191i_cases(), xav_a64_neg_csp_cases()))
+                                                                                                                                                                                                                append(
+                                                                                                                                                                                                                    xav_a64_neg_r191h_cases_c(),
+                                                                                                                                                                                                                    append(xav_a64_neg_r191i_cases(), append(xav_a64_neg_m8_interproc_cases(), xav_a64_neg_csp_cases()))
+                                                                                                                                                                                                                )
                                                                                                                                                                                                             )
                                                                                                                                                                                                         )
                                                                                                                                                                                                     )
