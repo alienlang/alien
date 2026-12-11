@@ -395,11 +395,25 @@
     (list "rt_r4_resample_v16_hw" (xa-r4w-rep 6 126 nil) (list 126)
       (xa-r4w-rep 13 127 (xa-r4w-rep 3 126 (xa-r4w-rep 4 123 nil))) body)))
 
-;; Dispatch Wasm32 SIMD128 R4 media leaf routines and `rt_media_hw_probe`; returns nil when not overridden.
+;; Returns true when nm is a registered Wasm32 R4 or R5 media leaf routine name.
+(def- xa-be-wasm-media-leaf-known-p (nm)
+  (or (equal nm "rt_r4_byte_op_hw") (equal nm "rt_r4_swizzle4_hw")
+      (equal nm "rt_r4_deinterleave_hw") (equal nm "rt_r4_interleave_hw")
+      (equal nm "rt_r4_macc_u8_hw") (equal nm "rt_r4_resample_h_hw")
+      (equal nm "rt_r4_resample_v16_hw") (equal nm "rt_r5_png_unfilter_hw")
+      (equal nm "rt_r5_vp8l_xform_hw") (equal nm "rt_r5_idct8x8_hw")
+      (equal nm "rt_r5_fdct8x8_hw") (equal nm "rt_r5_vp8_lpf_hw")))
+
+;; Dispatch Wasm32 SIMD128 R4/R5 media leaf routines and `rt_media_hw_probe`; fails closed on any unregistered
+;; rt_r4_* / rt_r5_* leaf name even under --wasm-no-simd, and returns nil for known leaves when --wasm-no-simd is set.
 (def xa-be-wasm-media-leaf-rec (nm ns)
   (cond
     ((equal nm "rt_media_hw_probe")
      (list nm (list 126) (list 126) nil (xa-obj-wasm-i64-const (if ns 0 1) nil)))
+    ((and (stringp nm) (fx>= (len nm) 6)
+          (or (string-eq-at nm 0 "rt_r4_") (string-eq-at nm 0 "rt_r5_"))
+          (not (xa-be-wasm-media-leaf-known-p nm)))
+     (error (cat "xa-be-wasm-media-leaf-rec: unknown wasm media leaf " nm)))
     (ns nil)
     ((equal nm "rt_r4_byte_op_hw") (xa-r4w-byte-op-rec))
     ((equal nm "rt_r4_swizzle4_hw") (xa-r4w-swizzle4-rec))
@@ -408,7 +422,7 @@
     ((equal nm "rt_r4_macc_u8_hw") (xa-r4w-macc-u8-rec))
     ((equal nm "rt_r4_resample_h_hw") (xa-r4w-resample-h-rec))
     ((equal nm "rt_r4_resample_v16_hw") (xa-r4w-resample-v16-rec))
-    (t nil)))
+    (t (xa-be-wasm-r5-media-leaf-rec nm))))
 
 ;; AIR fixture (part A) with negative diamond/bounds/strbuf/veclen counterexamples that MUST NOT outline.
 (def- xa-be-wasm-diet-neg-fixture-a ()
