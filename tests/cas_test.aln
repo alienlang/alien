@@ -468,12 +468,37 @@
       (check (equal f16 "0.0000152587890625") (cat "pow5-fix k=16 " f16))
       (check (equal f25 "2.98023223876953125E-8") (cat "pow5-fix k=25 " f25)))))
 
+;; Verifies iterative Wasm32-safe deep CAS traversals and honest pow-f64 overflow handling (no silent p=0 fallback).
+(def- cas-deep-and-pow-checks ((acc (list str))) -> (list str)
+  (let* ((lim (cl))
+         (s950 (cat (repeat "sin(" 950 "") "x" (repeat ")" 950 "")))
+         (deep-ok
+           (match (c/cas-parse lim s950)
+             ((r/Err _e) nil)
+             ((r/Ok e950)
+              (and (fx= (len (c/cas-format e950)) (fx+ (fx* 950 5) 1))
+                   (fx> (len (c/cas-latex e950)) 9500)
+                   (match (c/cas-eval-f64 e950 (list (cons "x" 0.5))) ((r/Ok y) (and (f64> y 0.0) (f64< y 1.0))) (_ nil))
+                   (match (c/cas-diff lim e950 "x") ((r/Ok _d) t) (_ nil))
+                   (match (c/cas-expand lim e950) ((r/Ok _x) t) (_ nil))
+                   (match (c/cas-simplify lim e950) ((r/Ok _s) t) (_ nil))))))
+         (hx (ex "x^(10^400)"))
+         (hx1 (ex "x^(10^400 + 1)"))
+         (hxf (ex "x^(10^400 + 1/2)")))
+    (->> acc
+      (check deep-ok "deep-950 sin chain parse/fmt/tex/eval/diff/expand/simplify")
+      (check (r/err-p (c/cas-eval-f64 hx (list (cons "x" 2.0)))) "2^(10^400) must be Err, not 1.0")
+      (check (match (c/cas-eval-f64 hx (list (cons "x" 0.5))) ((r/Ok y) (f64= y 0.0)) (_ nil)) "0.5^(10^400) == 0.0")
+      (check (match (c/cas-eval-f64 hx (list (cons "x" -1.0))) ((r/Ok y) (f64= y 1.0)) (_ nil)) "(-1)^(10^400) == 1.0")
+      (check (match (c/cas-eval-f64 hx1 (list (cons "x" -1.0))) ((r/Ok y) (f64= y -1.0)) (_ nil)) "(-1)^(10^400+1) == -1.0")
+      (check (r/err-p (c/cas-eval-f64 hxf (list (cons "x" -2.0)))) "(-2)^(10^400+1/2) must be Err"))))
+
 ;; Runs every check; returns the pass marker or the failures.
 (def main () -> str
   (let* ((f0 (kat-loop (dec-kat) nil)) (f1 (dec-props 1234 0 300 f0)) (f2 (dec-limits f1)) (f3 (rat-checks f2))
          (f4 (cas-parse-checks (cas-cases) f3)) (f5 (diff-checks (diff-cases) f4)) (f6 (fd-checks 999 0 130 f5))
          (f7 (taylor-checks f6)) (f8 (cas-limit-checks f7)) (f9 (poly-props 31337 0 200 f8)) (f10 (poly-checks f9))
-         (f11 (dec-max-prec-checks f10))
-         (dg (digest)) (f12 (check (equal dg (golden)) (cat "golden digest " dg) f11)))
+         (f11 (dec-max-prec-checks f10)) (f11b (cas-deep-and-pow-checks f11))
+         (dg (digest)) (f12 (check (equal dg (golden)) (cat "golden digest " dg) f11b)))
     (if (null f12) (cat "CAS_SUITE_OK digest=" dg " ALL_TESTS_PASSED")
       (cat "FAIL: " (string-join (reverse f12) "; ")))))
