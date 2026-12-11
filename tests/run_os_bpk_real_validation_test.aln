@@ -1,0 +1,343 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_bpk_real_validation_test.aln -- Wave M11 Cross-Target Real-World Validation Suite (R1..R3)
+;;;
+;;; Verifies three non-mocked cross-target validation legs (reporting PASS-WITH-SKIPS if optional host tools are absent):
+;;;   R1 (Wasm32 AOSKW1 + Node.js host simulation of IndexedDB/OPFS/WebLocks): compiles examples/alien_os/bpk_opfs_wasm.aln
+;;;       to standalone wasm32-web (--target wasm32-web --lib -O2 --wasm-compact --wasm-strip, <= 45 KiB gz9) and runs live
+;;;       in Node.js with real non-extractable WebCrypto AES-GCM-256 key wrapping (in-memory CryptoKey + host file wrapped seed),
+;;;       atomic host-file temp-swap (write+fsync+rename), 8-way async-suspended Promise-mutex lock contention, compare-and-commit,
+;;;       stale-session & last_gen wipe on failed init/open/rollback, 1-bit tamper, 52-bit high-bit overflow, independent origin &
+;;;       store_id mismatches, and positive reinit control.
+;;;   R2 (Live Native AArch64 via qemu-aarch64): cross-compiles an AArch64 ELF64 (--target aarch64-linux -O2) exercising
+;;;       core os_boot_access, os_boot_sm, and os_boot_m5_sm roots, AOSA1/AOSU1/AOST1/AOSC field-checked round-trips, BlobRef
+;;;       256 KiB Merkle, live SIG-HYBRID-1 Ed25519 + ML-DSA-65 verification with BOTH Ed25519-byte & ML-DSA-65-byte tamper
+;;;       negatives, independently-derived pinned HKDF-SHA256 hex vector, contiguous/dense/sparse Kahn + extreme-negative
+;;;       guard, and AOSKW1 under qemu-aarch64.
+;;;   R3 (Live Freestanding aarch64-none Stage-1 Scalar Leaves via qemu-aarch64): emits the standalone zero-libc
+;;;       aarch64-none ELF64 self-test (stage1_kvm_leaves.aln xa-bpk-s1-emit-a64-selftest, two-base relocatable parity)
+;;;       executing s1_ba_slot_bootable (Root 5), s1_ba_rec_choice (Root 6 all 6 branches), and s1_m5_aospv2_rollover_step (K9)
+;;;       directly on AArch64 instructions under qemu-aarch64.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Print failure diagnostic and propagate boolean status.
+(def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
+  (if ok prev (progn (print-err (cat "[FAIL] bpk_real_validation: " msg)) nil)))
+
+;; Build the Node.js WebCrypto + simulated OPFS/IndexedDB/WebLocks harness for bpk_opfs_wasm.wasm.
+(def- opfs-node-script () -> str
+  (cat
+    "const fs = require('fs'), path = require('path'), zlib = require('zlib'), { webcrypto } = require('crypto');\n"
+    "(async () => {\n"
+    "  const wasmPath = process.argv[2], opfsDir = process.argv[3];\n"
+    "  const raw = fs.readFileSync(wasmPath);\n"
+    "  const gz = zlib.gzipSync(raw, { level: 9 }).length;\n"
+    "  if (gz > 46080) { console.error('opfs wasm gz too big:', gz); process.exit(10); }\n"
+    "  const e = new WebAssembly.Instance(new WebAssembly.Module(raw), {}).exports;\n"
+    "  e.alien_lib_init();\n"
+    "  const mem = () => new Uint8Array(e.memory.buffer);\n"
+    "  const putBytes = (ptr, u8) => mem().set(u8, ptr);\n"
+    "  const getBytes = (ptr, n) => Buffer.from(mem().slice(ptr, ptr + n));\n"
+    "  const pSeed = Number(e.alien_wasm_alloc(64)), pOrig = Number(e.alien_wasm_alloc(128));\n"
+    "  const pStore = Number(e.alien_wasm_alloc(128)), pNonce = Number(e.alien_wasm_alloc(32));\n"
+    "  const pIn = Number(e.alien_wasm_alloc(4096)), pOut = Number(e.alien_wasm_alloc(4096));\n"
+    "  if (e.opfs_wasm_last_gen() !== -1n) process.exit(11);\n"
+    "  if (e.opfs_wasm_seal(0n, 1n, pNonce, 12n, pIn, 4n, pOut, 4096n) !== -1n) process.exit(12);\n"
+    "  if (e.opfs_wasm_open(1n, pIn, 64n, pOut, 4096n) !== -1n) process.exit(13);\n"
+    "  const wrapKey = await webcrypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);\n"
+    "  if (wrapKey.extractable !== false) process.exit(14);\n"
+    "  const seedPlain = webcrypto.getRandomValues(new Uint8Array(32));\n"
+    "  const wrapIv = webcrypto.getRandomValues(new Uint8Array(12));\n"
+    "  const wrappedSeed = new Uint8Array(await webcrypto.subtle.encrypt({ name: 'AES-GCM', iv: wrapIv }, wrapKey, seedPlain));\n"
+    "  seedPlain.fill(0);\n"
+    "  const idbPath = path.join(opfsDir, 'idb_wrapped_seed.bin');\n"
+    "  fs.writeFileSync(idbPath, Buffer.concat([Buffer.from(wrapIv), Buffer.from(wrappedSeed)]));\n"
+    "  const unwrapSeed = async () => {\n"
+    "    const w = fs.readFileSync(idbPath);\n"
+    "    return new Uint8Array(await webcrypto.subtle.decrypt({ name: 'AES-GCM', iv: w.subarray(0, 12) }, wrapKey, w.subarray(12)));\n"
+    "  };\n"
+    "  const initSession = async (origStr, sidStr) => {\n"
+    "    const u = await unwrapSeed(); const o = Buffer.from(origStr), s = Buffer.from(sidStr);\n"
+    "    putBytes(pSeed, u); u.fill(0); putBytes(pOrig, o); putBytes(pStore, s);\n"
+    "    const rc = e.opfs_wasm_init(pSeed, 32n, pOrig, BigInt(o.length), pStore, BigInt(s.length));\n"
+    "    mem().fill(0, pSeed, pSeed + 32);\n"
+    "    return rc;\n"
+    "  };\n"
+    "  const orig0 = 'https://vault.alienos.example', sid0 = 'user-opfs-store-1';\n"
+    "  if (await initSession(orig0, sid0) !== 1n) process.exit(16);\n"
+    "  let lockChain = Promise.resolve();\n"
+    "  const withOpfsLock = (fn) => { const p = lockChain.then(fn, fn); lockChain = p.catch(() => {}); return p; };\n"
+    "  const liveFile = path.join(opfsDir, 'aoskw1.live');\n"
+    "  const commitNext = (payloadStr) => withOpfsLock(async () => {\n"
+    "    let prevGen = 0n;\n"
+    "    if (fs.existsSync(liveFile)) {\n"
+    "      const cur = fs.readFileSync(liveFile); putBytes(pIn, cur);\n"
+    "      if (e.opfs_wasm_open(1n, pIn, BigInt(cur.length), pOut, 4096n) < 0n) throw new Error('open failed');\n"
+    "      prevGen = e.opfs_wasm_last_gen();\n"
+    "    }\n"
+    "    await new Promise((r) => setTimeout(r, 2));\n"
+    "    const nextGen = prevGen + 1n;\n"
+    "    const nonce = webcrypto.getRandomValues(new Uint8Array(12));\n"
+    "    const pt = Buffer.from(payloadStr, 'utf8');\n"
+    "    putBytes(pNonce, nonce); putBytes(pIn, pt);\n"
+    "    const wn = e.opfs_wasm_seal(prevGen, nextGen, pNonce, 12n, pIn, BigInt(pt.length), pOut, 4096n);\n"
+    "    if (wn < 44n) throw new Error('seal failed');\n"
+    "    const wire = getBytes(pOut, Number(wn));\n"
+    "    const tmpFile = path.join(opfsDir, 'aoskw1.tmp.' + nextGen.toString());\n"
+    "    const fd = fs.openSync(tmpFile, 'w'); fs.writeSync(fd, wire); fs.fsyncSync(fd); fs.closeSync(fd);\n"
+    "    fs.renameSync(tmpFile, liveFile);\n"
+    "    return { gen: nextGen, wire };\n"
+    "  });\n"
+    "  const c1 = await commitNext('secret-v1'), c2 = await commitNext('secret-v2'), c3 = await commitNext('secret-v3');\n"
+    "  if (c1.gen !== 1n || c2.gen !== 2n || c3.gen !== 3n) process.exit(17);\n"
+    "  const conc = await Promise.all(Array.from({ length: 8 }, (_, k) => commitNext('conc-' + k)));\n"
+    "  for (let i = 0; i < 8; i++) if (Number(conc[i].gen) !== 4 + i) process.exit(18);\n"
+    "  const finalWire = fs.readFileSync(liveFile); putBytes(pIn, finalWire);\n"
+    "  const pn11 = e.opfs_wasm_open(11n, pIn, BigInt(finalWire.length), pOut, 4096n);\n"
+    "  if (pn11 !== 6n || getBytes(pOut, 6).toString('utf8') !== 'conc-7' || e.opfs_wasm_last_gen() !== 11n) process.exit(19);\n"
+    "  // Failed open with invalid out_cap / null out_ptr MUST wipe last_gen to -1\n"
+    "  if (e.opfs_wasm_open(1n, pIn, BigInt(finalWire.length), pOut, -1n) !== -1n || e.opfs_wasm_last_gen() !== -1n) process.exit(20);\n"
+    "  if (e.opfs_wasm_open(11n, pIn, BigInt(finalWire.length), pOut, 4096n) !== 6n || e.opfs_wasm_last_gen() !== 11n) process.exit(21);\n"
+    "  if (e.opfs_wasm_open(1n, pIn, BigInt(finalWire.length), 0, 64n) !== -1n || e.opfs_wasm_last_gen() !== -1n) process.exit(22);\n"
+    "  // Compare-and-commit gaps, bounds, rollback, 1-bit tamper, gen=0 & high-12-bit gen overflow\n"
+    "  putBytes(pNonce, webcrypto.getRandomValues(new Uint8Array(12)));\n"
+    "  if (e.opfs_wasm_seal(11n, 13n, pNonce, 12n, pIn, 4n, pOut, 4096n) !== -1n) process.exit(23);\n"
+    "  if (e.opfs_wasm_seal(11n, 11n, pNonce, 12n, pIn, 4n, pOut, 4096n) !== -1n) process.exit(24);\n"
+    "  if (e.opfs_wasm_seal(-1n, 0n, pNonce, 12n, pIn, 4n, pOut, 4096n) !== -1n) process.exit(25);\n"
+    "  if (e.opfs_wasm_seal(4503599627370495n, 4503599627370496n, pNonce, 12n, pIn, 4n, pOut, 4096n) !== -1n) process.exit(26);\n"
+    "  if (e.opfs_wasm_seal(0n, 1n, pNonce, 12n, pIn, 4n, pOut, 43n) !== -1n) process.exit(27);\n"
+    "  // Re-establish valid last_gen=11, then confirm rollback failure wipes last_gen to -1\n"
+    "  putBytes(pIn, finalWire);\n"
+    "  if (e.opfs_wasm_open(11n, pIn, BigInt(finalWire.length), pOut, 4096n) !== 6n || e.opfs_wasm_last_gen() !== 11n) process.exit(271);\n"
+    "  putBytes(pIn, c1.wire);\n"
+    "  if (e.opfs_wasm_open(11n, pIn, BigInt(c1.wire.length), pOut, 4096n) !== -1n || e.opfs_wasm_last_gen() !== -1n) process.exit(28);\n"
+    "  // Re-establish valid last_gen=11, then confirm 1-bit tamper failure wipes last_gen to -1\n"
+    "  putBytes(pIn, finalWire);\n"
+    "  if (e.opfs_wasm_open(11n, pIn, BigInt(finalWire.length), pOut, 4096n) !== 6n || e.opfs_wasm_last_gen() !== 11n) process.exit(281);\n"
+    "  const badCt = Buffer.from(finalWire); badCt[badCt.length - 1] ^= 1; putBytes(pIn, badCt);\n"
+    "  if (e.opfs_wasm_open(1n, pIn, BigInt(badCt.length), pOut, 4096n) !== -1n || e.opfs_wasm_last_gen() !== -1n) process.exit(29);\n"
+    "  const badGen0 = Buffer.from(finalWire); badGen0.fill(0, 8, 16); putBytes(pIn, badGen0);\n"
+    "  if (e.opfs_wasm_open(0n, pIn, BigInt(badGen0.length), pOut, 4096n) !== -1n) process.exit(30);\n"
+    "  const badHi = Buffer.from(finalWire); badHi[15] |= 0x80; putBytes(pIn, badHi);\n"
+    "  if (e.opfs_wasm_open(1n, pIn, BigInt(badHi.length), pOut, 4096n) !== -1n) process.exit(31);\n"
+    "  // Independent origin mismatch, store_id mismatch, positive reinit control, & failed-init stale-session wipe\n"
+    "  if (await initSession('https://evil.alienos.example', sid0) !== 1n) process.exit(32);\n"
+    "  putBytes(pIn, finalWire);\n"
+    "  if (e.opfs_wasm_open(1n, pIn, BigInt(finalWire.length), pOut, 4096n) !== -1n) process.exit(33);\n"
+    "  if (await initSession(orig0, 'other-store') !== 1n) process.exit(34);\n"
+    "  if (e.opfs_wasm_open(1n, pIn, BigInt(finalWire.length), pOut, 4096n) !== -1n) process.exit(35);\n"
+    "  if (await initSession(orig0, sid0) !== 1n) process.exit(36);\n"
+    "  if (e.opfs_wasm_open(11n, pIn, BigInt(finalWire.length), pOut, 4096n) !== 6n) process.exit(37);\n"
+    "  if (e.opfs_wasm_init(pSeed, 31n, pOrig, 5n, pStore, 5n) !== 0n) process.exit(38);\n"
+    "  if (e.opfs_wasm_last_gen() !== -1n || e.opfs_wasm_open(1n, pIn, BigInt(finalWire.length), pOut, 4096n) !== -1n) process.exit(39);\n"
+    "  if (e.opfs_wasm_reset() !== 1n) process.exit(40);\n"
+    "  console.log('OPFS_WASM_OK raw=' + raw.length + ' gz=' + gz);\n"
+    "})().catch((err) => { console.error(err); process.exit(99); });\n"))
+
+;; Build the standalone AArch64 native probe program covering core BPK roots, 4 codecs, BlobRef, SIG-HYBRID-1 (Ed+ML), KDF KAT, Kahn & AOSKW1.
+(def- a64-probe-src () -> str
+  (cat
+    "(import result :as res)\n"
+    "(import crypto :as c)\n"
+    "(import crypto_mldsa :as ml)\n"
+    "(import os_boot_access :as ba)\n"
+    "(import os_boot_sm :as sm)\n"
+    "(import os_boot_m5_sm :as m5sm)\n"
+    "(import os_boot_codec :as bc)\n"
+    "(import os_boot_blob :as bb)\n"
+    "(import os_boot_sig :as sg)\n"
+    "(import os_boot_ctl :as ctl)\n"
+    "(import os_boot_kdf :as kdf)\n"
+    "(import os_init :as ini)\n"
+    "(import os_wasm_opfs_env :as opfs)\n\n"
+    ";; Build n repeated copies of byte ch.\n"
+    "(def- mk-fill ((ch i64) (n i64) (sb !strbuf)) -> str\n"
+    "  (if (fx<= n 0) (strbuf-to-str sb) (mk-fill ch (fx- n 1) (strbuf-push-byte! sb ch))))\n\n"
+    ";; Construct a minimal InitSvc with dom_id d and requires list rq.\n"
+    "(def- mk-svc ((d i64) (rq (list i64))) -> ini/InitSvc\n"
+    "  (ini/make-initsvc d (cat \"s\" (str d)) (cat \"org.a.s\" (str d)) 1 1 0 3 60000 100 1000 5000 10000 63 16 16 rq))\n\n"
+    ";; Entrypoint exercising core Boot/Pkg/Keystore modules natively on AArch64.\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* (;; 1. Representative os_boot_access, os_boot_sm & os_boot_m5_sm roots\n"
+    "         (ba-ok (and (ba/os-ba-valid-id-p 4503599627370495) (not (ba/os-ba-valid-id-p 4503599627370496))\n"
+    "                     (ba/os-ba-slot-bootable 2 3 1) (not (ba/os-ba-slot-bootable 3 3 1))\n"
+    "                     (fx= (ba/os-ba-slot-choice 0 0 2 3 1 1 2 1 0 1 1) 0)\n"
+    "                     (fx= (ba/os-ba-slot-choice 0 0 3 0 0 1 2 1 0 1 1) 1)\n"
+    "                     (ba/os-ba-confirm-ok 2 1 1 0 2000 1000 500)\n"
+    "                     (ba/os-ba-launch-ok 1 1 1 2 1 0 1 1 4 4 0 0 0 0 0 5 32 1 0)\n"
+    "                     (not (ba/os-ba-launch-ok 1 1 1 2 1 0 1 1 4 4 0 0 1 0 0 5 32 1 0))\n"
+    "                     (fx= (ba/os-ba-svc-step 1 2 0) 2) (fx= (ba/os-ba-restart-action 1 1 1 0 1 3) 0)\n"
+    "                     (fx= (ba/os-ba-tier-bit 5) 32)))\n"
+    "         (sm-ok (and (fx= (sm/sm-init-kahn-step-ok 5 0) 1) (fx= (sm/sm-init-kahn-next-rem 5 0) 4)\n"
+    "                     (fx= (sm/sm-ctl-mirror-winner 1 5 1 4 0) 1)\n"
+    "                     (fx= (m5sm/m5-agg-begin-ok 0 1 0 1 5) 1)\n"
+    "                     (fx= (m5sm/m5-roll-step-mask 2 1 1 2 0 13) 8192)\n"
+    "                     (fx= (m5sm/m5-roll-complete-next-gen 2 1 1 2 524287) 2)))\n"
+    "         ;; 2. AOSA1, AOSU1, AOST1, AOSC round-trips + BlobRef 256 KiB Merkle + 1-bit tamper\n"
+    "         (pay (mk-fill 65 262144 (strbuf-new 262144))) (cid (bb/bpk-blob-cid pay 65536))\n"
+    "         (bad-pay (cat \"B\" (sub pay 1 (len pay))))\n"
+    "         (am (bc/make-appmanifest \"example.alienos.a64\" 1 0 0 1 1 65536 32 0 (bc/bpk-zero32) 1 0 0 63 1\n"
+    "                                  (list (bc/make-appentry 4 cid (len pay) \"main\")) nil nil nil nil nil nil \"A64\"))\n"
+    "         (aw (bc/bpk-aosa1-encode am))\n"
+    "         (av (let ((d (bc/bpk-aosa1-decode aw))) (if (res/ok-p d) (bc/bpk-aosa1-v1-check (res/ok-val d)) d)))\n"
+    "         (rel (bc/make-releasemanifest 1 5 1 1 1 1 1 1 65536 3 120000 0 cid 262144 cid 262144\n"
+    "                                       (bc/bpk-zero32) (bc/bpk-zero32) (bc/bpk-zero32) (c/sha256 \"I\")\n"
+    "                                       (bc/bpk-zero32) (c/sha256 \"H\") (bc/bpk-zero32) (bc/bpk-zero32)\n"
+    "                                       (list (bc/make-sysbundleref \"example.alienos.a64\" (c/sha256 aw) 524288 128)) \"a64\"))\n"
+    "         (uw (bc/bpk-aosu1-encode rel))\n"
+    "         (ud (bc/bpk-aosu1-decode uw nil))\n"
+    "         (r0 (ctl/make-bootcontrol 0 1 1 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (c/sha256 uw) (bc/bpk-zero32) 1 0 1 0))\n"
+    "         (cw0 (ctl/bpk-aosc-encode r0))\n"
+    "         (cd (ctl/bpk-aosc-decode cw0))\n"
+    "         (codec-ok (and (res/ok-p av) (equal (bc/appmanifest-app-id (res/ok-val av)) \"example.alienos.a64\")\n"
+    "                        (fx= (bc/appmanifest-app-svn (res/ok-val av)) 1) (equal (bc/bpk-aosa1-encode (res/ok-val av)) aw)\n"
+    "                        (res/ok-p ud) (equal (bc/releasemanifest-version-label (res/ok-val ud)) \"a64\")\n"
+    "                        (fx= (bc/releasemanifest-tier (res/ok-val ud)) 5) (fx= (bc/releasemanifest-svn (res/ok-val ud)) 1)\n"
+    "                        (equal (bc/bpk-aosu1-encode (res/ok-val ud)) uw)\n"
+    "                        (res/ok-p cd) (fx= (ctl/bootcontrol-active (res/ok-val cd)) 0)\n"
+    "                        (fx= (ctl/bootcontrol-state-a (res/ok-val cd)) (ctl/BPK-ST-GOOD))\n"
+    "                        (fx= (ctl/bootcontrol-tries-a (res/ok-val cd)) 3) (equal (ctl/bpk-aosc-encode (res/ok-val cd)) cw0)\n"
+    "                        (res/ok-p (bb/bpk-blob-check pay cid 65536)) (res/err-p (bb/bpk-blob-check bad-pay cid 65536))))\n"
+    "         ;; 3. Live SIG-HYBRID-1 (Ed25519 + ML-DSA-65) verify + BOTH Ed25519 & ML-DSA-65 byte tamper negatives + AOST1 round-trip\n"
+    "         (ed-sk (c/sha256 \"A64-ED-SK\")) (ed-pk (res/ok-val (c/ed25519-public-key ed-sk)))\n"
+    "         (ml-xi (c/sha256 \"A64-ML-SK\")) (ml-pk (ml/keypair-pk (res/ok-val (ml/mldsa-keygen 65 ml-xi))))\n"
+    "         (tk (bc/make-trustkey (bc/bpk-key-id ed-pk ml-pk) (sg/BPK-ROLE-RELEASE) ed-pk ml-pk))\n"
+    "         (ed-skp (c/sha256 \"A64-ED-P\")) (ed-pkp (res/ok-val (c/ed25519-public-key ed-skp)))\n"
+    "         (ml-xip (c/sha256 \"A64-ML-P\")) (ml-pkp (ml/keypair-pk (res/ok-val (ml/mldsa-keygen 65 ml-xip))))\n"
+    "         (tkp (bc/make-trustkey (bc/bpk-key-id ed-pkp ml-pkp) (sg/BPK-ROLE-PLATFORM) ed-pkp ml-pkp))\n"
+    "         (tks (if (bc/bpk-bytes-lt-p (bc/trustkey-key-id tkp) (bc/trustkey-key-id tk)) (list tkp tk) (list tk tkp)))\n"
+    "         (tset (bc/make-trustanchorset 1 1 1 1 1 0 0 (bc/bpk-zero32) tks))\n"
+    "         (tset-rt (bc/bpk-aost1-decode (bc/bpk-aost1-encode tset)))\n"
+    "         (pks (res/ok-val (sg/bpk-sig-prepare tset)))\n"
+    "         (stmt (bc/bpk-stmt (sg/BPK-KIND-RELEASE) (c/sha256 aw)))\n"
+    "         (sigw (bc/bpk-sigblock-encode (list (bc/make-sigentry (bc/trustkey-key-id tk)\n"
+    "                  (res/ok-val (c/ed25519-sign ed-sk stmt))\n"
+    "                  (res/ok-val (ml/mldsa-sign-deterministic 65 ml-xi stmt (sg/bpk-sig-ctx)))))))\n"
+    "         (sv-ok (sg/bpk-sig-count-doc pks (sg/BPK-KIND-RELEASE) aw sigw))\n"
+    "         (bad-ed (cat (sub sigw 0 40) (bytes-byte (fxxor (byte sigw 40) 1)) (sub sigw 41 (len sigw))))\n"
+    "         (bad-ml (cat (sub sigw 0 200) (bytes-byte (fxxor (byte sigw 200) 1)) (sub sigw 201 (len sigw))))\n"
+    "         (sv-bed (sg/bpk-sig-count-doc pks (sg/BPK-KIND-RELEASE) aw bad-ed))\n"
+    "         (sv-bml (sg/bpk-sig-count-doc pks (sg/BPK-KIND-RELEASE) aw bad-ml))\n"
+    "         (sig-ok (and (res/ok-p tset-rt) (fx= (bc/trustanchorset-trust-epoch (res/ok-val tset-rt)) 1)\n"
+    "                      (fx= (bc/trustanchorset-thr-release (res/ok-val tset-rt)) 1)\n"
+    "                      (fx= (len (bc/trustanchorset-anchors (res/ok-val tset-rt))) 2)\n"
+    "                      (equal (bc/bpk-aost1-encode (res/ok-val tset-rt)) (bc/bpk-aost1-encode tset))\n"
+    "                      (res/ok-p sv-ok) (fx= (res/ok-val sv-ok) 1)\n"
+    "                      (or (res/err-p sv-bed) (fx= (res/ok-val sv-bed) 0))\n"
+    "                      (or (res/err-p sv-bml) (fx= (res/ok-val sv-bml) 0))))\n"
+    "         ;; 4. Independent pinned HKDF-SHA256 hex vector (Python hashlib/hmac) + 3 Kahn paths + extreme negative\n"
+    "         (k1 (kdf/bpk-kdf-derive (c/sha256 \"A64-DSK\") \"slot-a\"))\n"
+    "         (k1-kat \"61ec5ce83149b5c9cda520e2f70c07dd56916b356ff29367ba6abebf5876f304\")\n"
+    "         (fx-lo -1152921504606846976) (b40 1099511627776)\n"
+    "         (cw (ini/init-topo-order (list (mk-svc 10 (list 16)) (mk-svc 11 (list 14)) (mk-svc 12 (list 15))\n"
+    "                                        (mk-svc 13 (list 14)) (mk-svc 14 nil) (mk-svc 15 (list 16))\n"
+    "                                        (mk-svc 16 nil) (mk-svc 17 nil))))\n"
+    "         (dn (ini/init-topo-order (list (mk-svc 10 nil) (mk-svc 12 (list 10)) (mk-svc 15 (list 12)))))\n"
+    "         (sp (ini/init-topo-order (list (mk-svc (fx+ b40 2) (list (fx+ b40 1))) (mk-svc (fx+ b40 1) nil))))\n"
+    "         (cmis (ini/init-topo-order (list (mk-svc 10 nil) (mk-svc 11 (list fx-lo)))))\n"
+    "         (kahn-ok (and (res/ok-p k1) (equal (bc/bpk-hex (res/ok-val k1)) k1-kat)\n"
+    "                       (res/ok-p cw) (equal (res/ok-val cw) (list 14 11 13 16 10 15 12 17))\n"
+    "                       (res/ok-p dn) (equal (res/ok-val dn) (list 10 12 15))\n"
+    "                       (res/ok-p sp) (equal (res/ok-val sp) (list (fx+ b40 1) (fx+ b40 2)))\n"
+    "                       (res/err-p cmis)))\n"
+    "         ;; 5. AOSKW1 OPFS envelope on AArch64\n"
+    "         (ok-k (res/ok-val (opfs/opfs-derive-key (c/sha256 \"A64-OPFS\") \"https://a64.test\" \"s1\")))\n"
+    "         (env (res/ok-val (opfs/opfs-seal-envelope ok-k \"https://a64.test\" \"s1\" 0 1 \"a64nonce0001\" \"A64-PT\")))\n"
+    "         (op (opfs/opfs-open-envelope ok-k \"https://a64.test\" \"s1\" 1 env))\n"
+    "         (opfs-ok (and (res/ok-p op) (equal (opfs/opfsenvelope-plaintext (res/ok-val op)) \"A64-PT\"))))\n"
+    "    (if (and ba-ok sm-ok codec-ok sig-ok kahn-ok opfs-ok)\n"
+    "        (progn (print \"[PASS] a64_bpk_probe: roots+sm+m5sm+4codecs+blob256k+sig_hybrid(ed+ml)+kdf_kat+3kahn+aoskw1 OK\") 0)\n"
+    "      (progn (print-err (cat \"[FAIL] a64_bpk_probe ba=\" (str ba-ok) \" sm=\" (str sm-ok) \" cod=\" (str codec-ok)\n"
+    "                             \" sig=\" (str sig-ok) \" kahn=\" (str kahn-ok) \" opfs=\" (str opfs-ok))) 1))))\n"))
+
+;; R1: Compile & execute examples/alien_os/bpk_opfs_wasm.aln in live Node.js; returns (pair ok skipped).
+(def- test-r1-opfs-wasm ((root str) (td str)) -> (pair bool bool) (!io !fs !fs-ro !exec !try)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (libd (sh/path-join root "lib"))
+         (wasm-out (sh/path-join td "bpk_opfs_wasm.wasm"))
+         (opfs-dir (sh/path-join td "opfs"))
+         (js-path (sh/path-join td "opfs_test.js"))
+         (node (sh/which "node"))
+         (rb (sh/exec-cmd (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-strip"
+                                "--lib-dir" libd "--file" (sh/path-join root "examples/alien_os/bpk_opfs_wasm.aln")
+                                "--out-obj" wasm-out) "")))
+    (cond
+      ((not (fx= (at rb 0) 0)) (cons (chk nil (cat "R1: compile bpk_opfs_wasm.aln failed: " (at rb 2)) t) nil))
+      ((null node) (progn (print "[SKIP] R1: node not found for live WebCrypto/OPFS host simulation") (cons t t)))
+      (t (let* ((_md (sh/mkdir-p opfs-dir))
+                (_w (write-file js-path (opfs-node-script)))
+                (rr (sh/exec-cmd (list node js-path wasm-out opfs-dir) "")))
+           (cons (chk (and (fx= (at rr 0) 0) (s/contains (at rr 1) "OPFS_WASM_OK"))
+                      (cat "R1: live Node WebCrypto+OPFS host test failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2)) t)
+                 nil))))))
+
+;; R2: Cross-compile native AArch64 BPK suite (--target aarch64-linux -O2) and execute live under qemu-aarch64; returns (pair ok skipped).
+(def- test-r2-aarch64-native ((root str) (td str)) -> (pair bool bool) (!io !fs !fs-ro !exec !try)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (libd (sh/path-join root "lib"))
+         (src-p (sh/path-join td "a64_probe.aln"))
+         (bin-p (sh/path-join td "a64_probe"))
+         (qemu (sh/which "qemu-aarch64"))
+         (_w (write-file src-p (a64-probe-src)))
+         (rb (sh/exec-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" libd "--file" src-p "--bin" bin-p) "")))
+    (cond
+      ((not (fx= (at rb 0) 0)) (cons (chk nil (cat "R2: cross-compile aarch64-linux probe failed: " (at rb 2)) t) nil))
+      (t (let* ((eb (read-file bin-p))
+                (is-a64 (and (fx>= (len eb) 64) (fx= (bytes-u16-at eb 18) 183))))
+           (cond
+             ((not is-a64) (cons (chk nil "R2: compiled binary e_machine != EM_AARCH64 (183)" t) nil))
+             ((null qemu) (progn (print "[SKIP] R2: qemu-aarch64 not found (AArch64 ELF64 compile verified)") (cons t t)))
+             (t (let ((rr (sh/exec-cmd (list qemu bin-p) "")))
+                  (cons (chk (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] a64_bpk_probe:"))
+                             (cat "R2: live qemu-aarch64 execution failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2)) t)
+                        nil)))))))))
+
+;; R3: Emit standalone zero-libc aarch64-none Stage-1 3-leaf self-test ELF64 and execute live under qemu-aarch64; returns (pair ok skipped).
+(def- test-r3-freestanding-a64-leaves ((root str) (td str)) -> (pair bool bool) (!io !fs !fs-ro !exec !try)
+  (let* ((emit-src (sh/path-join td "a64_st_emit.aln"))
+         (emit-bin (sh/path-join td "a64_st_emit"))
+         (a64-elf (sh/path-join td "s1_a64_selftest.elf"))
+         (qemu (sh/which "qemu-aarch64"))
+         (bdir (sh/path-join root "examples/alien_os/boot_stage1"))
+         (_w (write-file emit-src
+               (bytes-concat (list (read-file (sh/path-join root "src/xa_compiler_all.aln")) "\n"
+                                   (read-file (sh/path-join root "tests/alien_s_os_selftest.aln")) "\n"
+                                   (read-file (sh/path-join root "bench/alien_os/kvm/kvm_os_inline.aln")) "\n"
+                                   (read-file (sh/path-join root "bench/alien_os/kvm/kvm_os_kernels.aln")) "\n"
+                                   (read-file (sh/path-join root "examples/alien_os/smp_net_x64/net_emit.aln")) "\n"
+                                   (read-file (sh/path-join bdir "stage1_kvm_leaves.aln")) "\n"))))
+         (r0 (sh/exec-cmd (list (sh/path-join root "build/alien-compiler") "--call" "xa-compile-air-m4b-elf-packed"
+                                "--aln-file-arg" emit-src "--out-elf" emit-bin) "")))
+    (if (not (fx= (at r0 0) 0))
+        (cons (chk nil (cat "R3: compile freestanding a64 emitter failed: " (at r0 2)) t) nil)
+      (let* ((r1 (sh/exec-cmd (list emit-bin "--call" "xa-bpk-s1-emit-a64-selftest" "--arg" a64-elf) ""))
+             (eb (if (fx= (at r1 0) 0) (read-file a64-elf) ""))
+             (elf-ok (and (fx>= (len eb) 4096) (fx= (bytes-u16-at eb 16) 2) (fx= (bytes-u16-at eb 18) 183))))
+        (cond
+          ((not (fx= (at r1 0) 0)) (cons (chk nil (cat "R3: xa-bpk-s1-emit-a64-selftest failed: " (at r1 2)) t) nil))
+          ((not elf-ok) (cons (chk nil "R3: emitted aarch64-none ELF64 header invalid" t) nil))
+          ((null qemu) (progn (print "[SKIP] R3: qemu-aarch64 not found (freestanding AArch64 ELF64 verified)") (cons t t)))
+          (t (let* ((_ch (sh/exec-cmd (list "chmod" "755" a64-elf) ""))
+                    (r2 (sh/exec-cmd (list qemu a64-elf) "")))
+               (cons (chk (fx= (at r2 0) 0)
+                          (cat "R3: live qemu-aarch64 freestanding Stage-1 leaves failed (rc=" (str (at r2 0)) "): " (at r2 1) (at r2 2)) t)
+                     nil))))))))
+
+;; Main entrypoint running R1..R3 with honest PASS vs PASS-WITH-SKIPS reporting.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
+         (td0 (sh/mktemp-dir "bpk-real")) (td (if (null td0) nil (sh/realpath-existing td0))))
+    (if (null td)
+        (progn (print-err "[FAIL] run_os_bpk_real_validation_test: mktemp-dir failed") 1)
+      (let* ((r1 (test-r1-opfs-wasm root td))
+             (r2 (test-r2-aarch64-native root td))
+             (r3 (test-r3-freestanding-a64-leaves root td))
+             (_rm (sh/rm-rf td))
+             (ok (and (car r1) (car r2) (car r3)))
+             (any-skip (or (cdr r1) (cdr r2) (cdr r3))))
+        (cond
+          ((not ok) 1)
+          (any-skip
+           (progn (print "[PASS-WITH-SKIPS] run_os_bpk_real_validation_test: executed legs passed; one or more optional tool legs skipped") 0))
+          (t (progn (print "[PASS] run_os_bpk_real_validation_test: R1 (wasm32-web AOSKW1 + Node WebCrypto/host-OPFS/8x async locks), R2 (qemu-aarch64 native BPK + Ed/ML sig + 4 codecs + KDF KAT + 3 Kahn), R3 (qemu-aarch64 freestanding 3 scalar Stage-1 leaves) OK") 0)))))))

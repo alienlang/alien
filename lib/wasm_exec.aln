@@ -1,9 +1,14 @@
 ;;; Pure execution helpers shared by fused and ordinary wasm bytecode instructions.
 (module wasm_exec
   (import wasm_num)
-  (export i32-binop i32-alu! store-word store-word-fast! simple-branch-pc put4 cexpr-op)
+  (export iref i32-binop i32-alu! store-word store-word-fast! simple-branch-pc put4 cexpr-op
+          fused-f64-body! fused-f32-body!)
 
-  ;; Inline evaluator for the hot total i32 ALU opcodes; cold signed ops fall back to i32-binop to keep run compact.
+  ;; Fixnum-narrowed i64-vec-ref: lowers inline without rt_b_i64_vec_ref or BigInt fallback and unlocks __pwf.
+  (defmacro iref (v i)
+    `(fx+ (i64-vec-ref ,v ,i) 0))
+
+  ;; Inline evaluator for every total i32 ALU opcode (zero calls in wasm/run so __pwf hoists all writable checks).
   (defmacro i32-alu! (op a b)
     `(let ((op# ,op) (a# ,a) (b# ,b))
        (case op#
@@ -14,12 +19,20 @@
          (114 (fxor a# b#))
          (115 (fxxor a# b#))
          (116 (fxand (fxshl a# (fxand b# 31)) 4294967295))
+         (117 (fxand (fxshr (fx- (fxxor a# 2147483648) 2147483648) (fxand b# 31)) 4294967295))
          (118 (fxshr a# (fxand b# 31)))
          (119 (let ((k# (fxand b# 31))) (fxand (fxor (fxshl a# k#) (fxshr a# (fx- 32 k#))) 4294967295)))
-         (73 (if (fx< a# b#) 1 0))
+         (120 (let ((k# (fxand b# 31))) (fxand (fxor (fxshr a# k#) (fxshl a# (fx- 32 k#))) 4294967295)))
          (70 (if (fx= a# b#) 1 0))
          (71 (if (fx= a# b#) 0 1))
-         (else (i32-binop op# a# b#)))))
+         (72 (if (fx< (fx- (fxxor a# 2147483648) 2147483648) (fx- (fxxor b# 2147483648) 2147483648)) 1 0))
+         (73 (if (fx< a# b#) 1 0))
+         (74 (if (fx> (fx- (fxxor a# 2147483648) 2147483648) (fx- (fxxor b# 2147483648) 2147483648)) 1 0))
+         (75 (if (fx> a# b#) 1 0))
+         (76 (if (fx<= (fx- (fxxor a# 2147483648) 2147483648) (fx- (fxxor b# 2147483648) 2147483648)) 1 0))
+         (77 (if (fx<= a# b#) 1 0))
+         (78 (if (fx>= (fx- (fxxor a# 2147483648) 2147483648) (fx- (fxxor b# 2147483648) 2147483648)) 1 0))
+         (else (if (fx>= a# b#) 1 0)))))
 
   ;; Inline aligned-word fast path for bounds-checked i32.store, falling back to store-word when unaligned.
   (defmacro store-word-fast! (mem addr v)
@@ -84,4 +97,29 @@
   ;; Computes the next pc of a validated simple conditional without another native call or stack round trip.
   (defmacro simple-branch-pc (code p v)
     `(let ((p# ,p))
-       (if (eq (fx= (i64-vec-ref ,code p#) 5) (not (fx= ,v 0))) (i64-vec-ref ,code (fx+ p# 1)) (fx+ p# 2)))))
+       (if (eq (fx= (iref ,code p#) 5) (not (fx= ,v 0))) (iref ,code (fx+ p# 1)) (fx+ p# 2))))
+
+  ;; Runs a fused f64.const + f64.binop [+ local.set64/tee64] with exact low-fuel fallback to f64.const.
+  (defmacro fused-f64-body! (px code pc st sp fp f1 op tab cont)
+    `(if (fx< ,f1 1)
+       (,cont (fx+ ,pc 3) (put (put ,st ,sp (iref ,code (fx+ ,pc 1))) (fx+ ,sp 1) (iref ,code (fx+ ,pc 2))) (fx+ ,sp 2) ,f1)
+       (let ((al# (iref ,st (fx- ,sp 2))) (ah# (iref ,st (fx- ,sp 1))))
+         (bind ((rl# i64) (rh# i64)) (f64-binop ,tab (iref ,code (fx+ ,pc 3)) al# ah# (iref ,code (fx+ ,pc 1)) (iref ,code (fx+ ,pc 2)))
+           (if (and (fx= ,op 238) (fx>= ,f1 2))
+             (let* ((o# (fx+ ,fp (iref ,code (fx+ ,pc 5)))) ((u# !i64-vec) (put (put ,st o# rl#) (fx+ o# 1) rh#)))
+               (if (fx= (iref ,code (fx+ ,pc 4)) 38)
+                 (,cont (fx+ ,pc 6) u# (fx- ,sp 2) (fx- ,f1 2))
+                 (,cont (fx+ ,pc 6) (put (put u# (fx- ,sp 2) rl#) (fx- ,sp 1) rh#) ,sp (fx- ,f1 2))))
+             (,cont (fx+ ,pc 4) (put (put ,st (fx- ,sp 2) rl#) (fx- ,sp 1) rh#) ,sp (fx- ,f1 1)))))))
+
+  ;; Runs a fused f32.const + f32.binop [+ local.set32/tee32] with exact low-fuel fallback to f32.const.
+  (defmacro fused-f32-body! (px code pc st sp fp f1 op tab cont)
+    `(if (fx< ,f1 1)
+       (,cont (fx+ ,pc 2) (put ,st ,sp (iref ,code (fx+ ,pc 1))) (fx+ ,sp 1) ,f1)
+       (let ((r# (f32-binop ,tab (iref ,code (fx+ ,pc 2)) (iref ,st (fx- ,sp 1)) (iref ,code (fx+ ,pc 1)))))
+         (if (and (fx= ,op 240) (fx>= ,f1 2))
+           (let (((u# !i64-vec) (put ,st (fx+ ,fp (iref ,code (fx+ ,pc 4))) r#)))
+             (if (fx= (iref ,code (fx+ ,pc 3)) 33)
+               (,cont (fx+ ,pc 5) u# (fx- ,sp 1) (fx- ,f1 2))
+               (,cont (fx+ ,pc 5) (put u# (fx- ,sp 1) r#) ,sp (fx- ,f1 2))))
+           (,cont (fx+ ,pc 3) (put ,st (fx- ,sp 1) r#) ,sp (fx- ,f1 1)))))))

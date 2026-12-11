@@ -1952,8 +1952,8 @@ fun xaAirOptLoopLinStr(l: Any?, y: Any?, lp: Any?, fx: Any?): Any? {
 }
 
 // Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits): s*B (times the
-// invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts and
-// constant multiples, and a pure multiple of B times one invariant operand (an FFT twiddle `j * step`); else nil.
+// invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts,
+// disjoint-bit `l.or`, and constant multiples, and a pure multiple of B times one invariant operand; else nil.
 fun xaAirOptLoopLin(a: Any?, b: Any?, lp: Any?, iv: Any?, fx: Any?, d: Long): Any? {
     val op = xaAirOptLoopDefOp(a, fx)
     val args = xaAirOptLoopDefArgs(a, fx)
@@ -1980,6 +1980,20 @@ fun xaAirOptLoopLin(a: Any?, b: Any?, lp: Any?, iv: Any?, fx: Any?, d: Long): An
                 xaAirOptLoopLin1(x, b, lp, iv, fx, d),
                 xaAirOptLoopLin1(y, b, lp, iv, fx, d),
                 if (op == "l.add") 1L else -1L
+            )
+        }
+        (op == "l.or" && numberp(ky) && xaAirOptOrDisjointP(x, ky, fx) != null) -> {
+            return xaAirOptLoopLinAdd(
+                xaAirOptLoopLin1(x, b, lp, iv, fx, d),
+                xaAirOptLoopLinMk(0L, null, null, ky),
+                1L
+            )
+        }
+        (op == "l.or" && numberp(kx) && xaAirOptOrDisjointP(y, kx, fx) != null) -> {
+            return xaAirOptLoopLinAdd(
+                xaAirOptLoopLin1(y, b, lp, iv, fx, d),
+                xaAirOptLoopLinMk(0L, null, null, kx),
+                1L
             )
         }
         (op == "l.shl" && numberp(ky) && ky >= 0L && ky <= 20L) -> {

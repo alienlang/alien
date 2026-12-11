@@ -293,6 +293,13 @@ final class AndroidViewTypes {
         int animDurationMs;
         int animCurve;
         ValueAnimator transformAnimator;
+        boolean hasAnimTarget;
+        float animTargetTx;
+        float animTargetTy;
+        float animTargetRot;
+        float animTargetScale;
+        int animTargetDurationMs;
+        int animTargetCurve;
         Runnable alphaEndAction;
         int sheetDetent;
         boolean hasInitialFrame;
@@ -379,6 +386,13 @@ final class AndroidViewTypes {
             animDurationMs = 0;
             animCurve = 0;
             transformAnimator = null;
+            hasAnimTarget = false;
+            animTargetTx = 0f;
+            animTargetTy = 0f;
+            animTargetRot = 0f;
+            animTargetScale = 1f;
+            animTargetDurationMs = 0;
+            animTargetCurve = 0;
             alphaEndAction = null;
             sheetDetent = 0;
             hasInitialFrame = false;
@@ -486,6 +500,15 @@ final class AndroidViewTypes {
             defaultMaxHeight = getMaxHeight();
         }
 
+        void applyText(String next) {
+            CharSequence cur = getText();
+            if (cur != null && !(cur instanceof android.text.Spanned)
+                    && cur.length() == next.length() && next.contentEquals(cur)) {
+                return;
+            }
+            setText(next);
+        }
+
         void applySize(int sizeQ4, float scaledDensity) {
             if (fontSizeQ4 == sizeQ4 && appliedScaledDensity == scaledDensity) return;
             setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(sizeQ4, scaledDensity));
@@ -566,6 +589,15 @@ final class AndroidViewTypes {
             defaultClickable = isClickable();
             defaultElevation = getElevation();
             defaultTranslationZ = getTranslationZ();
+        }
+
+        void applyText(String next) {
+            CharSequence cur = getText();
+            if (cur != null && !(cur instanceof android.text.Spanned)
+                    && cur.length() == next.length() && next.contentEquals(cur)) {
+                return;
+            }
+            setText(next);
         }
 
         void applyWeight(int style) {
@@ -719,10 +751,20 @@ final class AndroidViewTypes {
         }
     }
 
+    /** Cached M3 active-chrome tint lists (avoids per-commit PorterDuffColorFilter allocation). */
+    static final ColorStateList M3_TINT_DARK = ColorStateList.valueOf(0xFFE8DEF8);
+    static final ColorStateList M3_TINT_LIGHT = ColorStateList.valueOf(0xFF1D192B);
+
+    static boolean isTintedChromeRole(String role) {
+        return "chrome:chip_active".equals(role)
+            || "chrome:tab_active".equals(role)
+            || "chrome:action_btn".equals(role);
+    }
+
     /** Bounded per-backend pools for recycled Android views and NodeRecords. */
     static final class ViewPool {
-        private static final int MAX_VIEW_POOL = 64;
-        private final NodeRecord[] recordPool = new NodeRecord[128];
+        private static final int MAX_VIEW_POOL = 96;
+        private final NodeRecord[] recordPool = new NodeRecord[256];
         private int recordPoolCount;
         private final PooledTextView[] textViewPool = new PooledTextView[MAX_VIEW_POOL];
         private int textViewPoolCount;
@@ -787,8 +829,12 @@ final class AndroidViewTypes {
             if (imagePoolCount >= imagePool.length) return;
             ImageView iv = (ImageView) rec.view;
             resetPooledView(rec);
-            if ((rec.dirtyFlags & DIRTY_IMAGE_TINT) != 0) iv.setImageTintList(null);
-            if (iv.getColorFilter() != null) iv.clearColorFilter(); // Also set by chrome tinting.
+            /* Always clear imageTintList & colorFilter because tintM3Children may tint child ImageViews
+             * without toggling the child's own DIRTY_IMAGE_TINT flag. */
+            if ((rec.dirtyFlags & DIRTY_IMAGE_TINT) != 0 || iv.getImageTintList() != null) {
+                iv.setImageTintList(null);
+            }
+            if (iv.getColorFilter() != null) iv.clearColorFilter();
             if (iv.getScaleType() != ImageView.ScaleType.CENTER_INSIDE) {
                 iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
             }

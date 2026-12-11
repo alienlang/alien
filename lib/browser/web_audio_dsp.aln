@@ -851,12 +851,15 @@
   (def- run-id-map ((run (list WebAudioNode)) (acc (map i64 bool))) -> (map i64 bool)
     (if (null run) acc (run-id-map (cdr run) (put acc (webaudionode-id (car run)) t))))
 
-  ;; Fold a contiguous run of graph-lowerable nodes into `SubAcc` (rejecting multi-source cross-stage fan-in fail-closed).
-  (def- build-subacc ((sr i64) (run (list WebAudioNode)) (acc SubAcc)) -> (res/Result SubAcc str)
+  ;; Fold a contiguous run of graph-lowerable nodes into `SubAcc`, verifying external input strictly matches `prev-out`.
+  (def- build-subacc ((sr i64) (prev-out i64) (run (list WebAudioNode)) (acc SubAcc)) -> (res/Result SubAcc str)
     (let ((ext-ins (collect-run-ext-ins run (run-id-map run (map)) nil)))
-      (if (fx> (len ext-ins) 1)
-        (res/Err "ERR_WEB_AUDIO_STAGE: cross-stage multi-source fan-in requires explicit stage mixer")
-        (build-subacc-loop sr run acc))))
+      (cond
+        ((fx> (len ext-ins) 1)
+         (res/Err "ERR_WEB_AUDIO_STAGE: cross-stage multi-source fan-in requires explicit stage mixer"))
+        ((and (fx= (len ext-ins) 1) (not (fx= (car ext-ins) prev-out)))
+         (res/Err "ERR_WEB_AUDIO_STAGE: cross-stage skip-edge not supported in linear multi-stage schedule"))
+        (t (build-subacc-loop sr run acc)))))
 
   ;; Inner loop folding nodes into `SubAcc`.
   (def- build-subacc-loop ((sr i64) (run (list WebAudioNode)) (acc SubAcc)) -> (res/Result SubAcc str)
@@ -869,80 +872,122 @@
   (def- run-ids ((run (list WebAudioNode)) (acc (list i64))) -> (list i64)
     (if (null run) (reverse acc) (run-ids (cdr run) (cons (webaudionode-id (car run)) acc))))
 
-  ;; Lower one contiguous `audio_rt.graph` run into a `WebAudioStage`, wiring `output-node` when present in `run`.
-  (def- lower-graph-stage ((gname str) (sidx i64) (sr i64) (mf i64) (fused bool) (output-node i64)
-                           (run (list WebAudioNode))) -> (res/Result WebAudioStage str)
-    (match (build-subacc sr run (make-subacc 0 0 0 nil nil nil (map)))
+  ;; Collect distinct node IDs in `in-run` referenced by any downstream node in `rem-ord`.
+  (def- collect-down-refs-node ((ins (list i64)) (in-run (map i64 bool)) (seen (list i64))) -> (list i64)
+    (if (null ins) seen
+      (let ((id (car ins)))
+        (if (and (has in-run id) (null (member id seen)))
+          (collect-down-refs-node (cdr ins) in-run (cons id seen))
+          (collect-down-refs-node (cdr ins) in-run seen)))))
+
+  ;; Collect all distinct node IDs in `in-run` read by downstream nodes in `rem-ord`.
+  (def- collect-down-refs ((rem-ord (list i64)) (nm (map i64 WebAudioNode)) (in-run (map i64 bool))
+                           (seen (list i64))) -> (list i64)
+    (if (null rem-ord) seen
+      (let ((nd (get nm (car rem-ord))))
+        (collect-down-refs (cdr rem-ord) nm in-run (collect-down-refs-node (webaudionode-inputs nd) in-run seen)))))
+
+  ;; Resolve the exact output node ID of a `StageGraph` run given remaining downstream order `rem-ord`.
+  (def- resolve-run-out ((run (list WebAudioNode)) (output-node i64) (rem-ord (list i64))
+                         (nm (map i64 WebAudioNode))) -> (res/Result i64 str)
+    (let ((in-run (run-id-map run (map))))
+      (cond
+        ((null rem-ord)
+         (if (has in-run output-node)
+           (res/Ok output-node)
+           (res/Err "ERR_WEB_AUDIO_STAGE: final stage does not contain output-node")))
+        ((has in-run output-node)
+         (res/Err "ERR_WEB_AUDIO_STAGE: trailing stages after output-node not supported in linear schedule"))
+        (t
+         (let ((drefs (collect-down-refs rem-ord nm in-run nil)))
+           (if (fx= (len drefs) 1)
+             (res/Ok (car drefs))
+             (res/Err "ERR_WEB_AUDIO_STAGE: intermediate graph stage must feed exactly one downstream handoff node")))))))
+
+  ;; Lower one contiguous `audio_rt.graph` run into `(stage . stage-out-id)` wired strictly from `prev-out`.
+  (def- lower-graph-stage ((gname str) (sidx i64) (sr i64) (mf i64) (fused bool) (prev-out i64)
+                           (output-node i64) (rem-ord (list i64)) (nm (map i64 WebAudioNode))
+                           (run (list WebAudioNode))) -> (res/Result (pair WebAudioStage i64) str)
+    (match (resolve-run-out run output-node rem-ord nm)
       ((res/Err e) (res/Err e))
-      ((res/Ok acc)
-       (let* ((pm (subacc-port-map acc))
-              (last-id (webaudionode-id (car (reverse run))))
-              (out-id (if (has pm output-node) output-node last-id))
-              (out-gid (get pm out-id))
-              (sname (cat "adsp_" gname "_s" (str sidx)))
-              (grph (gr/make-graph sname mf 2 2 (list sr) 7 64 64 fused 67108864
-                                   (subacc-params acc) (subacc-banks acc)
-                                   (subacc-gnodes acc)
-                                   (list (gr/GNodePort out-gid 0) (gr/GNodePort out-gid 1)))))
-         (match (lo/lower-graph grph)
-           ((res/Err e) (res/Err (cat "ERR_WEB_AUDIO_LOWER: " e)))
-           ((res/Ok prog)
-            (res/Ok (make-webaudiostage (StageGraph) sname (run-ids run nil)
-                                        (sc/program-latency prog) prog))))))))
+      ((res/Ok out-id)
+       (match (build-subacc sr prev-out run (make-subacc 0 0 0 nil nil nil (map)))
+         ((res/Err e) (res/Err e))
+         ((res/Ok acc)
+          (let* ((pm (subacc-port-map acc))
+                 (out-gid (get pm out-id))
+                 (sname (cat "adsp_" gname "_s" (str sidx)))
+                 (grph (gr/make-graph sname mf 2 2 (list sr) 7 64 64 fused 67108864
+                                      (subacc-params acc) (subacc-banks acc)
+                                      (subacc-gnodes acc)
+                                      (list (gr/GNodePort out-gid 0) (gr/GNodePort out-gid 1)))))
+            (match (lo/lower-graph grph)
+              ((res/Err e) (res/Err (cat "ERR_WEB_AUDIO_LOWER: " e)))
+              ((res/Ok prog)
+               (res/Ok (cons (make-webaudiostage (StageGraph) sname (run-ids run nil)
+                                                 (sc/program-latency prog) prog)
+                             out-id))))))))))
 
   ;; Schedule a standalone `ConvolverNode` or `PannerNode` HRTF stage as an audited `sc/Program`,
-  ;; verifying callback `mf` does not exceed the kernel's `max_frames` ceiling.
-  (def- lower-standalone-stage ((sr i64) (mf i64) (fused bool) (nd WebAudioNode)) -> (res/Result WebAudioStage str)
-    (let ((nid (webaudionode-id nd)) (nm (webaudionode-name nd)))
-      (match (webaudionode-kind nd)
-        ((WAConvolver _ _ _)
-         (let* ((p (kw4/w4-conv-reverb-dynamic fused))
-                (vs (sc/program-violations p)))
-           (cond
-             ((fx> mf 128)
-              (res/Err "ERR_WEB_AUDIO_MAX_FRAMES: ConvolverNode requires callback max_frames <= 128"))
-             ((null vs)
-              (res/Ok (make-webaudiostage (StageConvolver) nm (list nid) (sc/program-latency p) p)))
-             (t (res/Err (cat "ERR_WEB_AUDIO_CONVOLVER: " (car vs)))))))
-        ((WAPannerHrtf ndirs nparts _ _ _)
-         (let* ((p (nsp/binaural-hrtf-program sr ndirs nparts fused))
-                (vs (sc/program-violations p)))
-           (cond
-             ((fx> mf 128)
-              (res/Err "ERR_WEB_AUDIO_MAX_FRAMES: PannerNode HRTF requires callback max_frames <= 128"))
-             ((null vs)
-              (res/Ok (make-webaudiostage (StagePannerHrtf) nm (list nid) (sc/program-latency p) p)))
-             (t (res/Err (cat "ERR_WEB_AUDIO_PANNER: " (car vs)))))))
-        (_ (res/Err "ERR_WEB_AUDIO_STAGE: expected standalone stage node")))))
+  ;; verifying single-input linear handoff from `prev-out` and callback `mf <= 128`.
+  (def- lower-standalone-stage ((sr i64) (mf i64) (fused bool) (prev-out i64) (nd WebAudioNode))
+      -> (res/Result WebAudioStage str)
+    (let ((nid (webaudionode-id nd)) (nm (webaudionode-name nd)) (ins (webaudionode-inputs nd)))
+      (if (not (and (fx= (len ins) 1) (fx= (car ins) prev-out)))
+        (res/Err "ERR_WEB_AUDIO_STAGE: standalone stage requires single input from immediately preceding stage")
+        (match (webaudionode-kind nd)
+          ((WAConvolver _ _ _)
+           (let* ((p (kw4/w4-conv-reverb-dynamic fused))
+                  (vs (sc/program-violations p)))
+             (cond
+               ((fx> mf 128)
+                (res/Err "ERR_WEB_AUDIO_MAX_FRAMES: ConvolverNode requires callback max_frames <= 128"))
+               ((null vs)
+                (res/Ok (make-webaudiostage (StageConvolver) nm (list nid) (sc/program-latency p) p)))
+               (t (res/Err (cat "ERR_WEB_AUDIO_CONVOLVER: " (car vs)))))))
+          ((WAPannerHrtf ndirs nparts _ _ _)
+           (let* ((p (nsp/binaural-hrtf-program sr ndirs nparts fused))
+                  (vs (sc/program-violations p)))
+             (cond
+               ((fx> mf 128)
+                (res/Err "ERR_WEB_AUDIO_MAX_FRAMES: PannerNode HRTF requires callback max_frames <= 128"))
+               ((null vs)
+                (res/Ok (make-webaudiostage (StagePannerHrtf) nm (list nid) (sc/program-latency p) p)))
+               (t (res/Err (cat "ERR_WEB_AUDIO_PANNER: " (car vs)))))))
+          (_ (res/Err "ERR_WEB_AUDIO_STAGE: expected standalone stage node"))))))
 
-  ;; Partition topologically ordered nodes into maximal contiguous graph runs + standalone stages.
+  ;; Partition topologically ordered nodes into maximal contiguous graph runs + standalone stages,
+  ;; enforcing exact stage-to-stage handoff ending at `output-node`.
   (def- schedule-stages ((gname str) (sr i64) (mf i64) (fused bool) (output-node i64)
                          (ord (list i64)) (nm (map i64 WebAudioNode))
-                         (cur-run (list WebAudioNode)) (sidx i64)
+                         (cur-run (list WebAudioNode)) (prev-out i64) (sidx i64)
                          (stages (list WebAudioStage))) -> (res/Result (list WebAudioStage) str)
     (if (null ord)
       (if (null cur-run)
-        (res/Ok (reverse stages))
-        (match (lower-graph-stage gname sidx sr mf fused output-node (reverse cur-run))
+        (if (fx= prev-out output-node)
+          (res/Ok (reverse stages))
+          (res/Err "ERR_WEB_AUDIO_STAGE: trailing stages after output-node not supported in linear schedule"))
+        (match (lower-graph-stage gname sidx sr mf fused prev-out output-node nil nm (reverse cur-run))
           ((res/Err e) (res/Err e))
-          ((res/Ok st) (res/Ok (reverse (cons st stages))))))
+          ((res/Ok pr) (res/Ok (reverse (cons (car pr) stages))))))
       (let ((nd (get nm (car ord))))
         (if (is-graph-node-p (webaudionode-kind nd))
-          (schedule-stages gname sr mf fused output-node (cdr ord) nm (cons nd cur-run) sidx stages)
+          (schedule-stages gname sr mf fused output-node (cdr ord) nm (cons nd cur-run) prev-out sidx stages)
           (let ((flushed
                   (if (null cur-run)
-                    (res/Ok (cons sidx stages))
-                    (match (lower-graph-stage gname sidx sr mf fused output-node (reverse cur-run))
+                    (res/Ok (cons prev-out (cons sidx stages)))
+                    (match (lower-graph-stage gname sidx sr mf fused prev-out output-node ord nm (reverse cur-run))
                       ((res/Err e) (res/Err e))
-                      ((res/Ok gst) (res/Ok (cons (fx+ sidx 1) (cons gst stages))))))))
+                      ((res/Ok gpr) (res/Ok (cons (cdr gpr) (cons (fx+ sidx 1) (cons (car gpr) stages)))))))))
             (match flushed
               ((res/Err e) (res/Err e))
-              ((res/Ok pr)
-               (match (lower-standalone-stage sr mf fused nd)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok sst)
-                  (schedule-stages gname sr mf fused output-node (cdr ord) nm nil
-                                   (fx+ (car pr) 1) (cons sst (cdr pr))))))))))))
+              ((res/Ok fpr)
+               (let ((pout (car fpr)) (nsidx (car (cdr fpr))) (nsts (cdr (cdr fpr))))
+                 (match (lower-standalone-stage sr mf fused pout nd)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok sst)
+                    (schedule-stages gname sr mf fused output-node (cdr ord) nm nil
+                                     (webaudionode-id nd) (fx+ nsidx 1) (cons sst nsts))))))))))))
 
   ;; Validate and lower a Web Audio DAG into a topological multi-stage `WebAudioSchedule` with exact
   ;; path-latency accounting and Schur-Cohn / cycle / IR-size / DAG-size enforcement.
@@ -961,7 +1006,7 @@
                     (tot-lat (or (map-get lm out-id) 0)))
                (match (schedule-stages (webaudiograph-name g) (webaudiograph-sample-rate g)
                                        (webaudiograph-max-frames g) (webaudiograph-fused g)
-                                       out-id ord nm nil 0 nil)
+                                       out-id ord nm nil -1 0 nil)
                  ((res/Err e) (res/Err e))
                  ((res/Ok stages)
                   (res/Ok (make-webaudioschedule (webaudiograph-name g) (webaudiograph-sample-rate g)

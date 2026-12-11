@@ -136,7 +136,7 @@ def xa_air_rt_pal_win_core():
                     [
                         sym("if"),
                         [sym("!="), sym("no_avx"), 0],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sse42"]], 0, 4]
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sse42"]], 0, 8]
                     ]
                 ],
                 [

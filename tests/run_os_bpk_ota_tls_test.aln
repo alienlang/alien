@@ -1,0 +1,419 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_bpk_ota_tls_test.aln -- Live loopback TLS 1.3 (x25519mlkem768 + mode-3 SPKI pin) AOSUPD1 OTA -> BootControl E2E
+;;;
+;;; Compiled and run under ACR (`build/alien --acr -O2 --lib-dir lib --file tests/run_os_bpk_ota_tls_test.aln --out-elf ...`):
+;;;   1. Spawns a real Alien ACR TLS 1.3 loopback server on 127.0.0.1:ephemeral with ephemeral X.509 cert & hybrid PQ KEX
+;;;      (`x25519mlkem768`, ALPN `http/1.1`), drawing fresh entropy per handshake (zero seed reuse).
+;;;   2. Positive E2E: client connects via lib/os_net_tls_host.aln (mode-3 SPKI pin + hybrid KEX), verifies TlsSessionFacts
+;;;      (key-ok=1, pin-ok=1, kex-hybrid=1, alpn-ok=1, exact ALPN="http/1.1", exact leaf-pin=pin), strictly parses HTTP/1.1
+;;;      headers (rejecting duplicate Content-Length / Transfer-Encoding / header > 4 KiB / Content-Length > 64 MiB F1 cap),
+;;;      stages via lib/os_boot_ops_v2.aln (ops-ota-stage-aosupd1), writes & reads back Slot B verifying SHA-256 before
+;;;      publishing dual-mirror BootControl transitions (W1 clear -> W3 arm PENDING tries=3 -> Root 6 picks Slot B -> C2 GOOD).
+;;;   3. 7 live loopback TLS/OTA negative tests asserting exact error codes & server-side outcomes:
+;;;      N1: Wrong SPKI pin -> post-handshake pin verification fails (`ERR_TLS: ERR_RIGHTS`, server accepted TLS then saw
+;;;          zero HTTP bytes = -3) & staging with `net_prereqs_ok = false` fails (`ERR_RIGHTS`).
+;;;      N2: Oversize HTTP Content-Length (> 64 MiB F1 cap, empty body sent) -> client aborts pre-body (`ERR_LIMIT`).
+;;;      N3: Truncated HTTP/TLS transfer (EOF mid-body < Content-Length) -> rejected (`ERR_CORRUPT: truncated`).
+;;;      N4: 1-bit tampered SigBlock ML-DSA-65 byte AND 1-bit tampered AOSU1 manifest byte over valid TLS -> both `ERR_SIG`.
+;;;      N5: 1-bit tampered payload chunk failing BlobRef over valid TLS -> `ERR_DIGEST`.
+;;;      N6: Schema-epoch mismatch (`rel_schema=2 != run_schema=1`, admitted by Root 4 with `rel_svn=3 > run_svn=1`) -> `v1.20 V1 refuses schema_epoch`.
+;;;      N7: Downgrade SVN (`rel_svn=1 < run_svn=2`, admitted by `svn_floor=1`) over valid TLS -> `Root 4 update admission denied`.
+
+(import result :as res)
+(import str :as s)
+(import crypto :as c)
+(import crypto_mldsa :as ml)
+(import acr_tls :as tls)
+(import acr_tls_asn1 :as asn1)
+(import acr_net :as net)
+(import os_net_entropy_host :as ent)
+(import os_net_tls_host :as th)
+(import os_boot_access :as ba)
+(import os_boot_codec :as bc)
+(import os_boot_blob :as bb)
+(import os_boot_sig :as sg)
+(import os_boot_ctl :as ctl)
+(import os_boot_ops_v2 :as ops2)
+
+;; Print failure banner and propagate boolean status.
+(def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
+  (if ok prev (progn (print-err (cat "[FAIL] bpk_ota_tls: " msg)) nil)))
+
+;; Demo hybrid Ed25519 + ML-DSA-65 signing keypair with canonical TrustKey descriptor.
+(struct DemoKey (tk bc/TrustKey) (ed-sk str) (ml-sk str))
+
+;; Deterministically construct a hybrid Ed25519 + ML-DSA-65 keypair for role.
+(def- mk-demo-key ((seed-id i64) (role i64)) -> DemoKey
+  (let* ((ed-sk (c/sha256 (cat "OTA-TLS-ED-" (str seed-id))))
+         (ed-pk (res/ok-val (c/ed25519-public-key ed-sk)))
+         (ml-xi (c/sha256 (cat "OTA-TLS-ML-" (str seed-id))))
+         (ml-pk (ml/keypair-pk (res/ok-val (ml/mldsa-keygen 65 ml-xi))))
+         (kid (bc/bpk-key-id ed-pk ml-pk)))
+    (make-demokey (bc/make-trustkey kid role ed-pk ml-pk) ed-sk ml-xi)))
+
+;; Sign a canonical statement with SIG-HYBRID-1 (Ed25519 + ML-DSA-65 pure ctx="AOSTS1").
+(def- sign-stmt ((k DemoKey) (stmt str)) -> str
+  (let* ((tk (demokey-tk k))
+         (ed-sig (res/ok-val (c/ed25519-sign (demokey-ed-sk k) stmt)))
+         (ml-sig (res/ok-val (ml/mldsa-sign-deterministic 65 (demokey-ml-sk k) stmt (sg/bpk-sig-ctx)))))
+    (bc/bpk-sigblock-encode (list (bc/make-sigentry (bc/trustkey-key-id tk) ed-sig ml-sig)))))
+
+;; Build a complete signed AOSSLOT1 image (kernel + init + SysBundle) for OTA staging.
+(def- mk-ota-slot ((k DemoKey) (kind i64) (stmt-kind i64) (rel-seq i64) (svn i64) (schema i64)
+                   (aosh1 str) (kb str) (ib str) (tamper-pay bool)) -> str
+  (let* ((kcid (bb/bpk-blob-cid kb 4096))
+         (icid (bb/bpk-blob-cid ib 4096))
+         (sb-body "OTA-SYSBUNDLE-BODY-V2")
+         (sb-cid (bb/bpk-blob-cid sb-body 4096))
+         (sb-am (bc/make-appmanifest "org.alien.sys" 1 0 0 1 1 4096 4 0 (bc/bpk-zero32) 1 0 0 63 1
+                                     (list (bc/make-appentry 1 sb-cid (len sb-body) "main"))
+                                     nil nil nil nil nil nil "Sys"))
+         (sb-aw (bc/bpk-aosa1-encode sb-am))
+         (sb-wire (bc/bpk-sysbundle-encode sb-aw (list sb-body)))
+         (sb-ref (bc/make-sysbundleref "org.alien.sys" (c/sha256 sb-aw) (fx+ (len kb) (len ib)) (len sb-wire)))
+         (rel (bc/make-releasemanifest kind 2 1 1 rel-seq svn 1 schema 4096 3 60000 0
+                                       kcid (len kb) icid (len ib)
+                                       (c/sha256 "P") (c/sha256 "BS") (bc/bpk-zero32) (c/sha256 "IN")
+                                       (bc/bpk-zero32) aosh1 (bc/bpk-zero32) (bc/bpk-zero32) (list sb-ref) "ota-v2"))
+         (aw (bc/bpk-aosu1-encode rel))
+         (sig (sign-stmt k (bc/bpk-stmt stmt-kind (c/sha256 aw))))
+         (kb-out (if tamper-pay (cat (bytes-byte (fxxor (byte kb 0) 1)) (sub kb 1 (len kb))) kb)))
+    (bc/bpk-slot-encode aw sig "" (cat kb-out ib sb-wire))))
+
+;; Flip 1 bit at offset pos in byte string s.
+(def- flip-bit ((s str) (pos i64)) -> str
+  (cat (sub s 0 pos) (bytes-byte (fxxor (byte s pos) 1)) (sub s (fx+ pos 1) (len s))))
+
+;; Build n repeated copies of byte ch.
+(def- mk-fill ((ch i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (mk-fill ch (fx- n 1) (strbuf-push-byte! sb ch))))
+
+;; True when every byte in s[i..end) is 0xFF (blank flash).
+(def- all-ff-p ((s str) (i i64) (end i64)) -> bool
+  (cond ((fx>= i end) t) ((not (fx= (byte s i) 255)) nil) (t (all-ff-p s (fx+ i 1) end))))
+
+;; Dual-mirror RAM BootBackend (2 erase blocks x 4 KiB, 256 B slots) for real W1/W3/C2 BootControl verification.
+(def- mk-ram-be () -> (pair ctl/BootBackend str)
+  (let* ((geom (ctl/make-bootgeom 4096 256 16 0 4096))
+         (blank (mk-fill 255 8192 (strbuf-new 8192)))
+         (rd (lambda ((st any) (off i64) (n i64)) -> (res/Result str str) (res/Ok (sub st off (fx+ off n)))))
+         (wr (lambda ((st any) (off i64) (d str)) -> (pair any (res/Result bool str))
+               (cons (cat (sub st 0 off) d (sub st (fx+ off (len d)) (len st))) (res/Ok t))))
+         (er (lambda ((st any) (off i64)) -> (pair any (res/Result bool str))
+               (cons (cat (sub st 0 off) (mk-fill 255 4096 (strbuf-new 4096)) (sub st (fx+ off 4096) (len st))) (res/Ok t))))
+         (ib (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str) (res/Ok (all-ff-p st off (fx+ off n)))))
+         (fl (lambda ((st any)) -> (pair any (res/Result bool str)) (cons st (res/Ok t)))))
+    (cons (ctl/make-bootbackend geom 1 255 t t rd wr er ib fl) blank)))
+
+;; Parse non-negative ASCII decimal integer in s[i..end), returning -1 on empty or non-digit byte.
+(def- parse-uint ((s str) (i i64) (end i64) (acc i64) (any bool)) -> i64
+  (cond
+    ((fx>= i end) (if any acc -1))
+    ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (fx<= acc 1000000000))
+     (parse-uint s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte s i) 48)) t))
+    (t -1)))
+
+;; True when byte c is a valid RFC 9110 Section 5.6.2 tchar (!#$%&'*+-.^_`|~ or ALPHA/DIGIT).
+(def- http-tchar-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))
+      (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37) (fx= c 38) (fx= c 39) (fx= c 42) (fx= c 43)
+      (fx= c 45) (fx= c 46) (fx= c 94) (fx= c 95) (fx= c 96) (fx= c 124) (fx= c 126)))
+
+;; True when every byte of s[i..n) is a valid HTTP header field-name token char.
+(def- http-name-ok-p ((s str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) (fx> n 0)) ((not (http-tchar-p (byte s i))) nil) (t (http-name-ok-p s (fx+ i 1) n))))
+
+;; Strictly split HTTP header block on exact CRLF ("\r\n"); returns nil if any bare CR or LF is present.
+(def- split-crlf-strict ((s str) (pos i64) (acc (list str))) -> (? (list str))
+  (let* ((n (len s))
+         (p (s/index-of (sub s pos n) "\r\n"))
+         (seg (if (fx< p 0) (sub s pos n) (sub s pos (fx+ pos p)))))
+    (if (or (fx>= (s/index-of seg "\r") 0) (fx>= (s/index-of seg "\n") 0))
+        nil
+      (let ((acc2 (cons seg acc)))
+        (if (fx< p 0) (reverse acc2) (split-crlf-strict s (fx+ (fx+ pos p) 2) acc2))))))
+
+;; Strictly parse HTTP/1.1 header lines: require valid token field names (no whitespace before ':'), reject
+;; malformed lines, Transfer-Encoding, and duplicate/invalid Content-Length; returns Content-Length or -2 on error.
+(def- parse-http-cl-loop ((ls (list str)) (cl i64)) -> i64
+  (if (null ls) cl
+    (let* ((ln (car ls))
+           (colon (s/index-of ln ":")))
+      (if (or (fx<= colon 0) (not (http-name-ok-p ln 0 colon)))
+          -2
+        (let ((low (bytes-ascii-downcase (sub ln 0 colon))))
+          (cond
+            ((equal low "transfer-encoding") -2)
+            ((equal low "content-length")
+             (if (fx>= cl 0) -2
+               (let* ((val (s/trim (sub ln (fx+ colon 1) (len ln))))
+                      (v (parse-uint val 0 (len val) 0 nil)))
+                 (if (fx< v 0) -2 (parse-http-cl-loop (cdr ls) v)))))
+            (t (parse-http-cl-loop (cdr ls) cl))))))))
+
+;; Strictly validate full HTTP/1.1 response header block (<= 4096 B, exact CRLF, HTTP/1.1 200, single Content-Length).
+(def- parse-http-head-cl ((head str)) -> i64
+  (if (fx> (len head) 4096) -3
+    (let ((lines (split-crlf-strict head 0 nil)))
+      (cond
+        ((or (null lines) (not (s/starts-with (car lines) "HTTP/1.1 200 "))) -2)
+        (t (parse-http-cl-loop (cdr lines) -1))))))
+
+;; Write full HTTP/1.1 response payload over ACR TLS server connection in <= 16 KiB chunks.
+(def- srv-tls-write-all ((conn tls/TLSConnection) (data str) (off i64)) -> tls/TLSConnection !io
+  (if (fx>= off (len data))
+      conn
+    (let* ((end (if (fx> (fx+ off 16384) (len data)) (len data) (fx+ off 16384)))
+           (wr (tls/acr-tls-write conn (sub data off end))))
+      (if (null wr) conn (srv-tls-write-all wr data end)))))
+
+;; Spawned ACR TLS 1.3 loopback OTA server: -1 = TLS accept failed, -4 = TLS read err/timeout, -3 = authenticated 'eof, -5 = empty app-data.
+(def- ota-tls-server ((lfd i64) (cert-der str) (priv-key str) (claimed-cl i64) (body str) (parent (pid i64)))
+    -> i64 (!io !fs-ro !actors)
+  (let ((c0 (tls/acr-tls-accept-opts lfd cert-der priv-key
+                                     (map 'alpn "http/1.1" 'groups "x25519mlkem768" 'timeout-ms "5000"))))
+    (if (null c0)
+        (progn (send parent -1) 0)
+      (let ((rr (tls/acr-tls-read c0 5000)))
+        (cond
+          ((null rr) (progn (tls/acr-tls-close-scrub c0) (send parent -4) 0))
+          ((eq (cdr rr) 'eof) (progn (tls/acr-tls-close-scrub (car rr)) (send parent -3) 0))
+          ((or (not (stringp (cdr rr))) (fx= (len (cdr rr)) 0))
+           (progn (tls/acr-tls-close-scrub (car rr)) (send parent -5) 0))
+          (t (let* ((hdr (cat "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
+                              (str claimed-cl) "\r\nConnection: close\r\n\r\n"))
+                    (c2 (srv-tls-write-all (car rr) (cat hdr body) 0))
+                    (_sc (tls/acr-tls-close-scrub c2)))
+               (send parent (len body))
+               0)))))))
+
+;; Read HTTP/1.1 headers from TLS connection until "\r\n\r\n" enforcing <= 4096 B header cap (4100 B including 4-byte delimiter).
+(def- cli-read-until-hdr ((h th/TlsConnHandle) (acc str)) -> (pair th/TlsConnHandle (res/Result str str)) !io
+  (let ((hp (s/index-of acc "\r\n\r\n")))
+    (cond
+      ((and (fx>= hp 0) (fx<= hp 4096)) (cons h (res/Ok acc)))
+      ((or (fx> hp 4096) (fx> (len acc) 4100)) (cons h (res/Err "ERR_LIMIT: HTTP response header exceeds 4096 B")))
+      (t (match (th/os-net-tls-read-once h 5000)
+           ((th/TlsReadData h1 d)
+            (if (fx= (len d) 0) (cons h1 (res/Err "ERR_IO: EOF before HTTP header end"))
+              (cli-read-until-hdr h1 (cat acc d))))
+           ((th/TlsReadEof h1) (cons h1 (res/Err "ERR_IO: EOF before HTTP header end")))
+           ((th/TlsReadErr h1 e) (cons h1 (res/Err (cat "ERR_IO: " e)))))))))
+
+;; Read exact remaining HTTP body bytes into !strbuf checking allowance BEFORE appending (O(n), zero overshoot).
+(def- cli-read-body ((h th/TlsConnHandle) (sb !strbuf) (got i64) (want i64))
+    -> (pair th/TlsConnHandle (res/Result str str)) !io
+  (cond
+    ((fx= got want) (cons h (res/Ok (strbuf-to-str sb))))
+    (t (match (th/os-net-tls-read-once h 5000)
+         ((th/TlsReadData h1 d)
+          (let ((dn (len d)))
+            (cond
+              ((fx= dn 0) (cons h1 (res/Err "ERR_CORRUPT: truncated HTTP OTA response body")))
+              ((fx> dn (fx- want got)) (cons h1 (res/Err "ERR_CORRUPT: HTTP response body exceeded Content-Length")))
+              (t (cli-read-body h1 (strbuf-push-str! sb d) (fx+ got dn) want)))))
+         ((th/TlsReadEof h1) (cons h1 (res/Err "ERR_CORRUPT: truncated HTTP OTA response body")))
+         ((th/TlsReadErr h1 e) (cons h1 (res/Err (cat "ERR_IO: " e))))))))
+
+;; Fetch AOSUPD1 over live loopback TLS 1.3 (fresh entropy per handshake, mode-3 pin, hybrid KEX, exact ALPN="http/1.1").
+(def- fetch-ota-over-tls ((port i64) (pin str)) -> (res/Result str str) (!io !fs-ro !try)
+  (let* ((seed-r (ent/os-net-entropy-host-tls-seed))
+         (cr (if (res/err-p seed-r) (res/Err "entropy failed")
+               (th/os-net-tls-connect "127.0.0.1" port "127.0.0.1" 3 1 "" (list pin) "http/1.1" 5000 (res/ok-val seed-r)))))
+    (match cr
+      ((res/Err e) (res/Err (cat "ERR_TLS: " e)))
+      ((res/Ok h0)
+       (let* ((f (th/tlsconnhandle-facts h0))
+              (facts-ok (and (fx= (th/tlssessionfacts-key-ok f) 1)
+                             (fx= (th/tlssessionfacts-pin-ok f) 1)
+                             (fx= (th/tlssessionfacts-kex-hybrid f) 1)
+                             (fx= (th/tlssessionfacts-alpn-ok f) 1)
+                             (equal (th/tlssessionfacts-alpn f) "http/1.1")
+                             (equal (th/tlssessionfacts-leaf-pin f) pin))))
+         (if (not facts-ok)
+             (let ((_c (th/os-net-tls-close h0))) (res/Err "ERR_RIGHTS: TLS facts failed hybrid+pin+alpn gate"))
+           (match (th/os-net-tls-write-unit h0 "GET /ota/v2.aosupd1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+             ((th/TlsWriteErr h1 e) (let ((_c (th/os-net-tls-close h1))) (res/Err (cat "ERR_IO: " e))))
+             ((th/TlsWriteOk h1 _wn)
+              (let* ((hr (cli-read-until-hdr h1 ""))
+                     (h2 (car hr)))
+                (match (cdr hr)
+                  ((res/Err e) (let ((_c (th/os-net-tls-close h2))) (res/Err e)))
+                  ((res/Ok buf)
+                   (let* ((hp (s/index-of buf "\r\n\r\n"))
+                          (head (sub buf 0 hp))
+                          (rest (sub buf (fx+ hp 4) (len buf)))
+                          (cl (parse-http-head-cl head)))
+                     (cond
+                       ((fx= cl -3) (let ((_c (th/os-net-tls-close h2))) (res/Err "ERR_LIMIT: HTTP response header exceeds 4096 B")))
+                       ((fx<= cl 0) (let ((_c (th/os-net-tls-close h2))) (res/Err "ERR_HTTP: invalid or ambiguous Content-Length")))
+                       ((fx> cl (bc/BPK-STR-CAP))
+                        (let ((_c (th/os-net-tls-close h2))) (res/Err "ERR_LIMIT: Content-Length exceeds F1 64 MiB cap")))
+                       ((fx> (len rest) cl)
+                        (let ((_c (th/os-net-tls-close h2))) (res/Err "ERR_CORRUPT: HTTP response body exceeded Content-Length")))
+                       (t (let* (((sb !strbuf) (strbuf-push-str! (strbuf-new cl) rest))
+                                 (br (cli-read-body h2 sb (len rest) cl))
+                                 (_c (th/os-net-tls-close (car br))))
+                            (cdr br))))))))))))))))
+
+;; Run one live loopback TLS 1.3 OTA fetch attempt; returns (pair client-result server-sent-bytes-or-neg1).
+(def- run-tls-fetch-case ((cert-der str) (priv-key str) (cli-pin str) (claimed-cl i64) (body str))
+    -> (pair (res/Result str str) i64) (!io !fs-ro !try !actors)
+  (let ((lst (net/acr-tcp-listen-opt 0)))
+    (if (or (null lst) (fx<= (cdr lst) 0))
+        (cons (res/Err "ERR_NO_ACR") -2)
+      (let* ((lfd (car lst))
+             (port (cdr lst))
+             ((me (pid i64)) (self))
+             (_srv (spawn (lambda () -> i64 (ota-tls-server lfd cert-der priv-key claimed-cl body me)) nil))
+             (r (fetch-ota-over-tls port cli-pin))
+             (ack (recv-timeout 5000))
+             (_cl (net/acr-tcp-close lfd)))
+        (cons r (if (null ack) -2 (cdr ack)))))))
+
+;; Run N4..N7 fetched-over-TLS staging negative cases and check exact error prefix.
+(def- check-tls-stage-neg ((cert-der str) (priv-key str) (pin str) (akeys (list sg/SigKey)) (aosh1 str)
+                           (upd str) (svn-flr i64) (run-svn i64) (want-pfx str) (label str) (ok bool))
+    -> bool (!io !fs-ro !try !actors)
+  (let* ((fc (run-tls-fetch-case cert-der priv-key pin (len upd) upd))
+         (fr (car fc))
+         (st (if (res/ok-p fr)
+                 (ops2/ops-ota-stage-aosupd1 akeys 1 akeys 1
+                   (ops2/make-otafetchreq t 1 2 1 1 svn-flr 1 100 1 run-svn 1 aosh1 (res/ok-val fr) 2))
+               (res/Err (cat "FETCH_FAILED:" (res/err-err fr))))))
+    (chk (and (res/ok-p fr) (fx= (cdr fc) (len upd)) (res/err-p st) (s/starts-with (res/err-err st) want-pfx))
+         (cat label " (want prefix '" want-pfx "', got '" (if (res/err-p st) (res/err-err st) "OK") "')") ok)))
+
+;; Execute live loopback TLS 1.3 OTA fetch -> ops-ota-stage-aosupd1 -> Slot B readback -> W1/W3/Root6/C2 + N1..N7.
+(def- run-ota-tls-suite () -> bool (!io !fs-ro !try !actors)
+  (let* ((lst-probe (net/acr-tcp-listen-opt 0)))
+    (if (or (null lst-probe) (fx<= (cdr lst-probe) 0))
+        (progn (print-err "[FAIL] bpk_ota_tls: ACR reactor required (compile with build/alien --acr -O2)") nil)
+      (let* ((_cp (net/acr-tcp-close (car lst-probe)))
+             (cert-pair (tls/acr-tls-self-signed-cert))
+             (cert-der (car cert-pair))
+             (priv-key (cdr cert-pair))
+             (leaf (car (asn1/x509-parse-list (list cert-der) nil)))
+             (pin (res/ok-val (th/os-net-tls-x509-pubkey-pin (asn1/x509certificate-public-key leaf))))
+             (bad-pin (flip-bit pin 0))
+             (k-rel (mk-demo-key 1 (sg/BPK-ROLE-RELEASE)))
+             (k-rec (mk-demo-key 2 (sg/BPK-ROLE-RECOVERY)))
+             (tset (bc/make-trustanchorset 1 1 1 1 1 1 1 (bc/bpk-zero32) (list (demokey-tk k-rel) (demokey-tk k-rec))))
+             (akeys (res/ok-val (sg/bpk-sig-prepare tset)))
+             (aosh1 (c/sha256 "LIVE-OTA-BOARD-AOSH1"))
+             (kb (mk-fill 75 8192 (strbuf-new 8192)))
+             (ib (mk-fill 73 8192 (strbuf-new 8192)))
+             (slot-v2 (mk-ota-slot k-rel 1 (sg/BPK-KIND-RELEASE) 2 2 1 aosh1 kb ib nil))
+             (rec-v2 (mk-ota-slot k-rec 2 (sg/BPK-KIND-RECOVERY) 2 2 1 aosh1 kb ib nil))
+             (upd-ok (res/ok-val (bc/bpk-update-encode slot-v2 rec-v2)))
+             (sf-v2 (res/ok-val (bc/bpk-slot-split slot-v2 (bc/BPK-STR-CAP))))
+             (sig-off-in-slot (fx+ 16 (len (bc/slotframe-aosu1-wire sf-v2))))
+             (slot-bad-sig (flip-bit slot-v2 (fx+ sig-off-in-slot 200)))
+             (upd-bad-sig (res/ok-val (bc/bpk-update-encode slot-bad-sig rec-v2)))
+             (slot-bad-man (flip-bit slot-v2 64))
+             (upd-bad-man (res/ok-val (bc/bpk-update-encode slot-bad-man rec-v2)))
+             (upd-bad-pay (res/ok-val (bc/bpk-update-encode (mk-ota-slot k-rel 1 (sg/BPK-KIND-RELEASE) 2 2 1 aosh1 kb ib t) rec-v2)))
+             (upd-sc2 (res/ok-val (bc/bpk-update-encode (mk-ota-slot k-rel 1 (sg/BPK-KIND-RELEASE) 3 3 2 aosh1 kb ib nil) rec-v2)))
+             (upd-old (res/ok-val (bc/bpk-update-encode (mk-ota-slot k-rel 1 (sg/BPK-KIND-RELEASE) 2 1 1 aosh1 kb ib nil) rec-v2)))
+             ;; P1/P2: fetch valid AOSUPD1 over live TLS 1.3 -> ops-ota-stage-aosupd1
+             (fc-ok (run-tls-fetch-case cert-der priv-key pin (len upd-ok) upd-ok))
+             (f-ok (car fc-ok))
+             (ok (chk (and (res/ok-p f-ok) (fx= (cdr fc-ok) (len upd-ok)) (equal (res/ok-val f-ok) upd-ok))
+                      "P1: live loopback TLS 1.3 (fresh seed, x25519mlkem768, mode-3 pin, http/1.1) fetched byte-exact AOSUPD1" t))
+             (st-ok (ops2/ops-ota-stage-aosupd1 akeys 1 akeys 1
+                      (ops2/make-otafetchreq (res/ok-p f-ok) 1 2 1 1 1 1 100 1 1 1 aosh1
+                                             (if (res/ok-p f-ok) (res/ok-val f-ok) "") 2)))
+             (ok (chk (and (res/ok-p st-ok)
+                           (fx= (ops2/otastagedupdate-rel-seq (res/ok-val st-ok)) 2)
+                           (fx= (ops2/otastagedupdate-rel-svn (res/ok-val st-ok)) 2)
+                           (equal (ops2/otastagedupdate-sys-slot-dig (res/ok-val st-ok)) (c/sha256 slot-v2)))
+                      "P2: ops-ota-stage-aosupd1 verified hybrid sigs, Root 4, aosh1 & BlobRef on fetched payload" ok))
+             ;; P3: W1 clear -> write fetched sys-slot to a real 64 KiB RAM Slot-B partition -> readback & SHA-256 verify ->
+             ;;     W3 arm PENDING(tries=3) ONLY if readback matches -> Root 6 picks B (and 1-bit partition tamper falls back to A) -> C2 GOOD
+             (fetched-sys (if (res/ok-p f-ok) (car (res/ok-val (bc/bpk-update-split (res/ok-val f-ok) (bc/BPK-STR-CAP) (bc/BPK-STR-CAP)))) ""))
+             (be-pair (mk-ram-be)) (be (car be-pair)) (be0 (cdr be-pair))
+             (r0 (ctl/make-bootcontrol 0 1 1 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-BAD) 0
+                                       (c/sha256 "SLOT-A-V1") (c/sha256 "SLOT-B-OLD") 1 1 1 1))
+             (r0-pad (cat (ctl/bpk-aosc-encode r0) (mk-fill 255 128 (strbuf-new 128))))
+             (be1 (cat r0-pad (sub be0 256 4096) r0-pad (sub be0 4352 8192)))
+             (w1-res (ctl/bpk-exec-publish be be1 r0 (ctl/bpk-pub-w1-clear r0 1 nil) nil nil))
+             (r-w1 (ctl/execresult-record w1-res))
+             (w1-ok (and (fx= (ctl/execresult-outcome w1-res) (ctl/BPK-EXEC-DUAL))
+                         (fx= (ctl/bootcontrol-state-b r-w1) (ctl/BPK-ST-EMPTY))))
+             (part-b0 (mk-fill 255 65536 (strbuf-new 65536)))
+             (part-b1 (if w1-ok (cat fetched-sys (sub part-b0 (len fetched-sys) (len part-b0))) part-b0))
+             (rb-b (sub part-b1 0 (len fetched-sys)))
+             (exp-dig (if (res/ok-p st-ok) (ops2/otastagedupdate-sys-slot-dig (res/ok-val st-ok)) ""))
+             (slot-b-ok (if (and w1-ok (res/ok-p st-ok) (fx> (len rb-b) 0) (equal (c/sha256 rb-b) exp-dig)) 1 0))
+             (rb-b-bad (sub (flip-bit part-b1 80) 0 (len fetched-sys)))
+             (slot-b-bad-ok (if (equal (c/sha256 rb-b-bad) exp-dig) 1 0))
+             (aosu1-d (if (res/ok-p st-ok) (ops2/otastagedupdate-aosu1-dig (res/ok-val st-ok)) (bc/bpk-zero32)))
+             (w3-res (if (fx= slot-b-ok 1)
+                         (ctl/bpk-exec-publish be (ctl/execresult-state w1-res) r-w1
+                                               (ctl/bpk-pub-w3-arm r-w1 1 aosu1-d 2 2 3 nil nil) nil nil)
+                       w1-res))
+             (rec3 (ctl/selection-record (ctl/scansnap-sel (ctl/bpk-exec-scan be (ctl/execresult-state w3-res)))))
+             (choice3 (ba/os-ba-slot-choice 0 (ctl/bootcontrol-active rec3)
+                                            (ctl/bootcontrol-state-a rec3) (ctl/bootcontrol-tries-a rec3) 1
+                                            (ctl/bootcontrol-state-b rec3) (ctl/bootcontrol-tries-b rec3) slot-b-ok 0 1 1))
+             (choice-bad (ba/os-ba-slot-choice 0 (ctl/bootcontrol-active rec3)
+                                               (ctl/bootcontrol-state-a rec3) (ctl/bootcontrol-tries-a rec3) 1
+                                               (ctl/bootcontrol-state-b rec3) (ctl/bootcontrol-tries-b rec3) slot-b-bad-ok 0 1 1))
+             (c2-res (if (fx= choice3 1)
+                         (ctl/bpk-exec-publish be (ctl/execresult-state w3-res) rec3 (ctl/bpk-pub-c2-confirm rec3 1 3 nil) nil nil)
+                       w3-res))
+             (rec4 (ctl/selection-record (ctl/scansnap-sel (ctl/bpk-exec-scan be (ctl/execresult-state c2-res)))))
+             (ok (chk (and (fx= slot-b-ok 1) (fx= slot-b-bad-ok 0) (fx= choice-bad 0)
+                           (fx= (ctl/execresult-outcome w1-res) (ctl/BPK-EXEC-DUAL))
+                           (fx= (ctl/execresult-outcome w3-res) (ctl/BPK-EXEC-DUAL))
+                           (fx= (ctl/execresult-outcome c2-res) (ctl/BPK-EXEC-DUAL))
+                           (fx= (ctl/bootcontrol-active rec3) 1) (fx= (ctl/bootcontrol-state-b rec3) (ctl/BPK-ST-PENDING))
+                           (fx= (ctl/bootcontrol-tries-b rec3) 3) (fx= (ctl/bootcontrol-svn-b rec3) 2)
+                           (fx= choice3 1) (fx= (ctl/bootcontrol-state-b rec4) (ctl/BPK-ST-GOOD))
+                           (equal (ctl/bootcontrol-release-b rec4) aosu1-d))
+                      "P3: real Slot-B RAM partition write/readback + tamper fallback + W1/W3(tries=3)/Root6/C2 GOOD" ok))
+             ;; Strict HTTP/1.1 framing parser unit positives & independent negatives (RFC 9110 tchar, bare LF/CR, ws-before-colon, TE, dup CL, 4096 B cap)
+             (ok (chk (and (fx= (parse-http-head-cl "HTTP/1.1 200 OK\r\nX+Trace: ok\r\nContent-Length: 5") 5)
+                           (fx= (parse-http-head-cl "HTTP/1.1 200 OK\nContent-Length: 5") -2)
+                           (fx= (parse-http-head-cl "HTTP/1.1 200 OK\rContent-Length: 5") -2)
+                           (fx= (parse-http-head-cl "HTTP/1.1 200 OK\r\nX-Foo : bar\r\nContent-Length: 5") -2)
+                           (fx= (parse-http-head-cl "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5") -2)
+                           (fx= (parse-http-head-cl "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5") -2)
+                           (fx= (parse-http-head-cl (cat "HTTP/1.1 200 OK\r\nX-Pad: " (mk-fill 65 4050 (strbuf-new 4050)) "\r\nContent-Length: 5")) 5)
+                           (fx= (parse-http-head-cl (cat "HTTP/1.1 200 OK\r\nX-Pad: " (mk-fill 65 4100 (strbuf-new 4100)))) -3))
+                      "H1: strict HTTP/1.1 parser accepts RFC 9110 tchar/<=4096B & rejects bare LF/CR, ws-before-colon, TE, dup CL & >4096B" ok))
+             ;; Negative live TLS/OTA cases (N1..N7) asserting exact error prefixes & server-side outcomes
+             (n1-c (run-tls-fetch-case cert-der priv-key bad-pin (len upd-ok) upd-ok))
+             (n1-st (ops2/ops-ota-stage-aosupd1 akeys 1 akeys 1
+                      (ops2/make-otafetchreq (res/ok-p (car n1-c)) 1 2 1 1 1 1 100 1 1 1 aosh1 upd-ok 2)))
+             (n2-c (run-tls-fetch-case cert-der priv-key pin (fx+ (bc/BPK-STR-CAP) 1) ""))
+             (n3-c (run-tls-fetch-case cert-der priv-key pin (len upd-ok) (sub upd-ok 0 (fx- (len upd-ok) 64))))
+             (ok (chk (and (res/err-p (car n1-c)) (equal (res/err-err (car n1-c)) "ERR_TLS: ERR_RIGHTS")
+                           (fx= (cdr n1-c) -3)
+                           (res/err-p n1-st) (s/starts-with (res/err-err n1-st) "ERR_RIGHTS:"))
+                      "N1: wrong SPKI pin -> exact ERR_TLS: ERR_RIGHTS (server saw -3, 0 HTTP) & staging ERR_RIGHTS" ok))
+             (ok (chk (and (res/err-p (car n2-c))
+                           (equal (res/err-err (car n2-c)) "ERR_LIMIT: Content-Length exceeds F1 64 MiB cap"))
+                      "N2: oversize Content-Length (> 64 MiB F1, empty body) aborted pre-body with exact ERR_LIMIT" ok))
+             (ok (chk (and (res/err-p (car n3-c))
+                           (equal (res/err-err (car n3-c)) "ERR_CORRUPT: truncated HTTP OTA response body"))
+                      "N3: truncated HTTP/TLS body rejected with exact ERR_CORRUPT" ok))
+             (ok (check-tls-stage-neg cert-der priv-key pin akeys aosh1 upd-bad-sig 1 1 "ERR_SIG:"
+                                      "N4a: 1-bit tampered ML-DSA-65 SigBlock byte over TLS" ok))
+             (ok (check-tls-stage-neg cert-der priv-key pin akeys aosh1 upd-bad-man 1 1 "ERR_SIG:"
+                                      "N4b: 1-bit tampered AOSU1 manifest byte over TLS (P2)" ok))
+             (ok (check-tls-stage-neg cert-der priv-key pin akeys aosh1 upd-bad-pay 1 1 "ERR_DIGEST:"
+                                      "N5: 1-bit tampered payload over TLS" ok))
+             (ok (check-tls-stage-neg cert-der priv-key pin akeys aosh1 upd-sc2 1 1
+                                      "ERR_POLICY: v1.20 V1 refuses schema_epoch"
+                                      "N6: schema_epoch=2 change (admitted by Root 4) over TLS" ok))
+             (ok (check-tls-stage-neg cert-der priv-key pin akeys aosh1 upd-old 1 2
+                                      "ERR_POLICY: Root 4 update admission denied"
+                                      "N7: downgrade rel_svn=1 < run_svn=2 (above svn_floor=1) over TLS" ok)))
+        ok))))
+
+;; Main entrypoint for live loopback TLS 1.3 OTA E2E suite.
+(def xa-cli-main () -> i64 (!io !fs-ro !try !actors)
+  (if (run-ota-tls-suite)
+      (progn (print "[PASS] run_os_bpk_ota_tls_test: live loopback TLS 1.3 (fresh seed, x25519mlkem768, mode-3 pin, http/1.1) AOSUPD1 OTA -> Slot-B readback -> W1/W3/Root6/C2 + N1..N7 OK") 0)
+    1))

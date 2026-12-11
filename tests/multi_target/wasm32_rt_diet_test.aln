@@ -949,12 +949,29 @@
     "  (print (f32of 2.5))\n"
     "  0)\n"))
 
-;; Verify Wasm32 no-BigInt f32/f64 overrides and dead-result v.sdot (zero v128 locals) allocation safety.
+;; Program verifying `--strict-types` Wasm32 `spec-f64` never confuses a plain vector whose slot 0 equals an ADT tag
+;; with that ADT variant (preserving `(f64 "3.25")` string parsing alongside typed ADT numeric field specialization).
+(def- wd-strict-adt-f64-src () -> str
+  (cat
+    "(data Foo (Bar (x i64) (s str)) (Baz (y i64)))\n"
+    "(def- check-vec ((v (vec (or i64 str)))) -> f64\n"
+    "  (if (eq (at v 0) 648104) (f64 (at v 1)) 0.0))\n"
+    "(def- check-adt ((f Foo)) -> f64\n"
+    "  (match f ((Bar x s) (f64+ (f64 x) (f64 s))) ((Baz y) (f64 y))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((a (Bar 10 \"3.25\"))\n"
+    "         (v (vec (at a 0) \"3.25\")))\n"
+    "    (print \"vec=\" (check-vec v) \"adt=\" (check-adt a)))\n"
+    "  0)\n"))
+
+;; Verify Wasm32 no-BigInt f32/f64 overrides, `--strict-types` ADT-tag `spec-f64` safety, and dead-result v.sdot.
 (def- wd-run-track3-checks ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
   (let* ((s-nb (cat dir "/r_nb_f32.aln"))
+         (s-adt (cat dir "/r_strict_adt_f64.aln"))
          (air-dead (cat dir "/r_dead_sdot.air"))
          (w-dead (cat dir "/r_dead_sdot.wasm")))
     (write-file s-nb (wd-nobig-f32-src))
+    (write-file s-adt (wd-strict-adt-f64-src))
     (write-file air-dead
       (cat "(air-module ds (attrs privileged) (func dot_check () -> (i64)\n"
            " (attrs (effects read write) noguard) (block entry ()\n"
@@ -964,23 +981,29 @@
            " (= (_d (vec i32 4)) (v.sdot c a b)) (ret (i 42)))))\n"))
     (wd-exec-ok "nat-nb" (list "./build/alien" "-O2" "--file" s-nb "--out-elf" (cat dir "/r_nb_nat")))
     (wd-exec-ok "w-nb" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-nb "--out-obj" (cat dir "/r_nb.wasm")))
+    (wd-exec-ok "nat-adt" (list "./build/alien" "--strict-types" "-O2" "--file" s-adt "--out-elf" (cat dir "/r_adt_nat")))
+    (wd-exec-ok "w-adt-o1" (list "./build/alien" "--strict-types" "--target" "wasm32-web" "--file" s-adt "--out-obj" (cat dir "/r_adt_o1.wasm")))
+    (wd-exec-ok "w-adt-o2" (list "./build/alien" "--strict-types" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-adt "--out-obj" (cat dir "/r_adt_o2.wasm")))
     (wd-exec-ok "w-dead-sdot" (list "./build/alien-compiler" "--call" "xa-be-wasm-sdot-fixture-cli" "--" air-dead w-dead))
-    (let ((want-nb (wd-exec-ok "run-nb-nat" (list (cat dir "/r_nb_nat")))))
-      (wd-run-track3-engines engines runner dir want-nb w-dead))))
+    (let ((want-nb (wd-exec-ok "run-nb-nat" (list (cat dir "/r_nb_nat"))))
+          (want-adt (wd-exec-ok "run-adt-nat" (list (cat dir "/r_adt_nat")))))
+      (wd-run-track3-engines engines runner dir want-nb want-adt w-dead))))
 
-;; Run no-BigInt f32/f64 rounding parity across all discovered JS engines.
-(def- wd-run-track3-engines ((engines (list str)) (runner str) (dir str) (want-nb str) (w-dead str)) -> i64 (!io !exec)
+;; Run no-BigInt f32/f64 rounding, strict-ADT f64 parity, and dead-result v.sdot across all discovered JS engines.
+(def- wd-run-track3-engines ((engines (list str)) (runner str) (dir str) (want-nb str) (want-adt str) (w-dead str)) -> i64 (!io !exec)
   (if (null engines)
     0
     (let ((eng (car engines)))
       (wd-run-js eng runner "run" (cat dir "/r_nb.wasm") want-nb)
+      (wd-run-js eng runner "run" (cat dir "/r_adt_o1.wasm") want-adt)
+      (wd-run-js eng runner "run" (cat dir "/r_adt_o2.wasm") want-adt)
       (wd-exec-ok (cat eng "-dead-sdot")
         (list eng "-e" (cat "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);"
                             "if(!WebAssembly.validate(b))process.exit(2);"
                             "const i=new WebAssembly.Instance(new WebAssembly.Module(b),{host:{trap(){},unused(){}}});"
                             "if(i.exports.check()!==42n)process.exit(3);") w-dead))
-      (print (cat "[PASS] " eng ": regress(no-bigint-f32-rounding + dead-result-vsdot-tv0)"))
-      (wd-run-track3-engines (cdr engines) runner dir want-nb w-dead))))
+      (print (cat "[PASS] " eng ": regress(no-bigint-f32-rounding + strict-adt-f64-parity + dead-result-vsdot-tv0)"))
+      (wd-run-track3-engines (cdr engines) runner dir want-nb want-adt w-dead))))
 
 ;; Run all 4 regression suites across every discovered JS engine (`node` / `bun`).
 (def- wd-run-regress-engines ((engines (list str)) (runner str) (dir str) (w-ar str) (w-big str) (w-fv str) (w-gc str)) -> i64 (!io !exec)

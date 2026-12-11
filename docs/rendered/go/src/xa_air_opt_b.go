@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 104 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2533,11 +2533,12 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 			},
 		)
 		ptrM0 := func() any { if ((!alTruthy(hasPtr)) || alTruthy(keepPtr)) { return ptrM }; return map[any]any{} }()
-		addM0 := func() any { if ((!alTruthy(hasAdd)) || alTruthy(keepAdd)) { return addM }; return map[any]any{} }()
+		addM0 := func() any { if ((!alTruthy(hasAdd)) || alTruthy(keepAdd)) { return addM }; return xaAirOptDpKeepVbits(mapKeys(addM), addM, map[any]any{}) }()
 		srng1 := func() any { if (alTruthy(one) && alEqual(dty, "i64")) { return xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) }; return srng }()
 		dpEx := func() any { if (alTruthy(one) && alEqual(dty, "i64")) { return xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, srng1) }; return nil }()
 		ptrM1 := func() any { if (dpEx == nil) { return ptrM0 }; return alHead(dpEx) }()
 		srng2 := func() any { if (dpEx == nil) { return srng1 }; return alTail(dpEx) }()
+		fsub := xaAirOptDpFastSub(one, op, dty, args, facts, attrs, valtbl, addM0)
 		keepAcc := func() any {
 			if alTruthy(chg) {
 				return alCons(ins, acc)
@@ -2547,7 +2548,50 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 				return nil
 			}
 		}()
-		if (alTruthy(one) &&
+		if (!(fsub == nil)) {
+			ft := alHead(fsub)
+			fv := alTail(fsub)
+			if alEq(ft, alSym("imm")) {
+				return xaAirOptLDpInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					[]any{lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, alPut(srng2, d0, alCons(fv, fv))},
+					alPut(gsubst, d0, []any{alSym("imm-i"), fv}),
+					valtbl,
+					noTcP,
+					blocks,
+					func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }(),
+					true,
+				)
+			} else if alEq(ft, alSym("hit")) {
+				return xaAirOptLDpInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					[]any{lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng2},
+					alPut(gsubst, d0, []any{alSym("var"), fv}),
+					valtbl,
+					noTcP,
+					blocks,
+					func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }(),
+					true,
+				)
+			} else {
+				return xaAirOptLDpInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					[]any{lsubst, ubnd, zext32, add1, ptrM1, alPut(addM0, fv, d0), cmpM, srng2},
+					gsubst,
+					valtbl,
+					noTcP,
+					blocks,
+					keepAcc,
+					subChg,
+				)
+			}
+		} else if (alTruthy(one) &&
 			alEqual(op, "l.i64.to.ptr") &&
 			alEqual(dty, "ptr") &&
 			(facts == nil) &&
@@ -2715,7 +2759,7 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 				(!alTruthy(ubHit)),
 				func() any {
 					return alAnd(
-						(attrs == nil),
+						xaAirOptLSrCmpAttrsOkP(attrs),
 						func() any {
 							return alAnd(
 								xaAirOptLCmpOpP(op),
@@ -3116,6 +3160,66 @@ func xaAirOptLDomPropFn(fn any) any {
 			} else {
 				return nfn
 			}
+		}
+	}
+}
+
+// True when integer operand `y` has proven 3 trailing zero bits (multiple of 8: `l.val.bits` of a proven `(fix)` val,
+// `l.shl` by >= 3, or `l.and` with a mask divisible by 8).
+func xaAirOptTag0I64P(y any, fx_2 any) any {
+	if (!alTruthy(xaAirOptLicmVarP(y))) {
+		return nil
+	} else {
+		op := xaAirOptLoopDefOp(y, fx_2)
+		as := xaAirOptLoopDefArgs(y, fx_2)
+		n := xaListLen(as)
+		if (alEqual(op, "l.val.bits") && (n == 1) && alTruthy(xaAirOptLicmVarP(nth(0, as)))) {
+			return xaAirOptTagsHasP(xaAirOptLicmFactsOf(nth(1, nth(0, as)), alVecRef(fx_2, 2)), "fix")
+		} else if (alEqual(op, "l.shl") && (n == 2)) {
+			k := xaAirOptLoopImm(nth(1, as))
+			return (numberp(k) && (k >= 3) && (k <= 60))
+		} else if (alEqual(op, "l.and") && (n == 2)) {
+			k1 := xaAirOptLoopImm(nth(1, as))
+			k0 := xaAirOptLoopImm(nth(0, as))
+			return ((numberp(k1) && (alMod(k1, 8) == 0)) || (numberp(k0) && (alMod(k0, 8) == 0)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Exact low 20 bits of integer `m` (fixnum or BigInt) in `[0, 1048576)` for two's-complement bit-disjointness checks.
+func xaAirOptLow20(m any) any {
+	r := alMod(m, 1048576)
+	if (r < 0) {
+		return (r + 1048576)
+	} else {
+		return r
+	}
+}
+
+// True when integer operand `x` has proven 0 bits wherever non-negative constant `c` (< 2^20) has 1 bits
+// (`x = l.shl y s` with `c < 2^(s + (3 if y is multiple of 8))`, or `x = l.and _ m` with `(m & c) == 0`),
+// so `(l.or x c) === (l.add x c)` with zero carry or overflow.
+func xaAirOptOrDisjointP(x any, c any, fx_2 any) any {
+	if ((!numberp(c)) || (c < 0) || (c >= 1048576) || (!alTruthy(xaAirOptLicmVarP(x)))) {
+		return nil
+	} else {
+		op := xaAirOptLoopDefOp(x, fx_2)
+		args := xaAirOptLoopDefArgs(x, fx_2)
+		n := xaListLen(args)
+		k1 := func() any { if (n == 2) { return xaAirOptLoopImm(nth(1, args)) }; return nil }()
+		k0 := func() any { if (n == 2) { return xaAirOptLoopImm(nth(0, args)) }; return nil }()
+		if (alEqual(op, "l.shl") && numberp(k1) && (k1 >= 1) && (k1 <= 20)) {
+			extra := func() any { if alTruthy(xaAirOptTag0I64P(nth(0, args), fx_2)) { return 3 }; return 0 }()
+			tz := alWrap((k1 + extra))
+			return (c < alWrap(alShl(1, func() any { if (tz > 20) { return 20 }; return tz }())))
+		} else if (alEqual(op, "l.and") && numberp(k1)) {
+			return ((xaAirOptLow20(k1) & c) == 0)
+		} else if (alEqual(op, "l.and") && numberp(k0)) {
+			return ((xaAirOptLow20(k0) & c) == 0)
+		} else {
+			return nil
 		}
 	}
 }

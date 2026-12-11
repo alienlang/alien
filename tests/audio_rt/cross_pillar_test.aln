@@ -685,6 +685,32 @@
          (res-out0 (sc/sched-process p-out0 st-out0 (list (list 1.0 1.0) (list 1.0 1.0)) 2))
          (_11c (need (f64= (car (nth 0 (sc/schedout-outs res-out0))) 0.5)
                      "output-node not last in topo order wired wrong branch!"))
+         ;; 3c. Multi-stage handoff regressions: standalone fan-in, cross-stage skip-edge, trailing dead stage,
+         ;; and intermediate StageGraph wiring exact handoff branch rather than last-id
+         (g-conv-fi (wad/make-webaudiograph "conv_fi" 48000 128 nil
+                      (list (wad/make-webaudionode 0 "g0" (wad/WAGain 0.5) (list -1))
+                            (wad/make-webaudionode 1 "c0" (wad/WAConvolver 1024 0.5 t) (list -1 0))) 1))
+         (_11d (need (res/err-p (wad/web-audio-lower-graph g-conv-fi)) "standalone Convolver multi-input fan-in must reject"))
+         (g-skip (wad/make-webaudiograph "skip_edge" 48000 128 nil
+                   (list (wad/make-webaudionode 0 "g0" (wad/WAGain 0.5) (list -1))
+                         (wad/make-webaudionode 1 "c0" (wad/WAConvolver 1024 0.5 t) (list 0))
+                         (wad/make-webaudionode 2 "g1" (wad/WAGain 0.5) (list 0))) 2))
+         (_11e (need (res/err-p (wad/web-audio-lower-graph g-skip)) "cross-stage skip-edge must reject"))
+         (g-trail (wad/make-webaudiograph "trail_dead" 48000 128 nil
+                    (list (wad/make-webaudionode 0 "g0" (wad/WAGain 0.5) (list -1))
+                          (wad/make-webaudionode 1 "c0" (wad/WAConvolver 1024 0.5 t) (list 0))) 0))
+         (_11f (need (res/err-p (wad/web-audio-lower-graph g-trail)) "trailing dead stage after output-node must reject"))
+         (g-mid-br (wad/make-webaudiograph "mid_branch" 48000 128 nil
+                     (list (wad/make-webaudionode 0 "g_fed" (wad/WAGain 0.25) (list -1))
+                           (wad/make-webaudionode 1 "g_dead" (wad/WAGain 2.0) (list -1))
+                           (wad/make-webaudionode 2 "c0" (wad/WAConvolver 1024 0.5 t) (list 0))) 2))
+         (sch-mid (match (wad/web-audio-lower-graph g-mid-br)
+                    ((res/Ok v) v) ((res/Err e) (error (cat "mid_branch failed: " e)))))
+         (p-mid0 (wad/webaudiostage-program (nth 0 (wad/webaudioschedule-stages sch-mid))))
+         (st-mid0 (cdr (sc/sched-init p-mid0 (sc/sched-empty p-mid0) 48000)))
+         (res-mid0 (sc/sched-process p-mid0 st-mid0 (list (list 1.0 1.0) (list 1.0 1.0)) 2))
+         (_11g (need (f64= (car (nth 0 (sc/schedout-outs res-mid0))) 0.25)
+                     "intermediate StageGraph wired last-id instead of exact downstream handoff node!"))
          ;; 4. Valid full Web Audio DAG: Gain -> Biquad -> 4th-order SOS IIR -> Compressor -> Convolver -> PannerHRTF
          (fb4 (list 1.0 -0.9 0.65 -0.2 0.05))
          (ff4 (list 0.1 0.2 0.3 0.2 0.1))

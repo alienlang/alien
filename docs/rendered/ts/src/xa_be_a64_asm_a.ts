@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 160 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2060,6 +2060,131 @@ export function xaBeA64PeepTryRetarget(ins: unknown, r1: unknown): unknown {
       return cons(head(ins), cons(rd2, tail(tail(ins))));
     } else {
       return null;
+    }
+  }
+}
+
+/** True when `ins` unconditionally overwrites scalar FP register `d` without reading it. */
+export function xaBeA64PeepKillsFprP(ins: unknown, d: unknown): unknown {
+  const op = head(ins);
+  switch (op) {
+    case sym("fmov-di"):
+    case sym("fmov-dx"):
+    case sym("fmov-sx"):
+    case sym("scvtf-dx"):
+    case sym("ldr-d"):
+    case sym("ldur-d"):
+    case sym("ldr-s"):
+    case sym("ldur-s"):
+    {
+      return al_equal(nth(1n, ins), d);
+    }
+    case sym("fmov-dd"):
+    case sym("fmov-ss"):
+    case sym("fsqrt-d"):
+    case sym("fsqrt-s"):
+    case sym("fcvt-ds"):
+    case sym("fcvt-sd"):
+    {
+      return (al_equal(nth(1n, ins), d) && al_bool((!(al_equal(nth(2n, ins), d)))));
+    }
+    case sym("fadd-d"):
+    case sym("fsub-d"):
+    case sym("fmul-d"):
+    case sym("fdiv-d"):
+    case sym("fadd-s"):
+    case sym("fsub-s"):
+    case sym("fmul-s"):
+    case sym("fdiv-s"):
+    {
+      return (
+        al_equal(nth(1n, ins), d) &&
+        (al_bool((!(al_equal(nth(2n, ins), d)))) && al_bool((!(al_equal(nth(3n, ins), d)))))
+      );
+    }
+    case sym("fmadd-d"):
+    case sym("fmsub-d"):
+    case sym("fmadd-s"):
+    case sym("fmsub-s"):
+    {
+      return (
+        al_equal(nth(1n, ins), d) &&
+        (
+          al_bool((!(al_equal(nth(2n, ins), d)))) &&
+          (al_bool((!(al_equal(nth(3n, ins), d)))) && al_bool((!(al_equal(nth(4n, ins), d)))))
+        )
+      );
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/** Retarget pure FP producer `(fop rd ...)` directly into `rd2` when followed by `(fmov-dd/ss rd2 rd)` and `rd` is immediately killed. */
+export function xaBeA64PeepTryFpRetarget(ins: unknown, r1: unknown): unknown {
+  if ((!(pairp(r1) && pairp(tail(r1))))) {
+    return null;
+  } else {
+    const op = head(ins);
+    const mv = head(r1);
+    const mop = head(mv);
+    const isD = (() => {
+      switch (op) {
+        case sym("fadd-d"):
+        case sym("fsub-d"):
+        case sym("fmul-d"):
+        case sym("fdiv-d"):
+        case sym("fsqrt-d"):
+        case sym("fmadd-d"):
+        case sym("fmsub-d"):
+        case sym("fcvt-ds"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })();
+    const isS = (() => {
+      switch (op) {
+        case sym("fadd-s"):
+        case sym("fsub-s"):
+        case sym("fmul-s"):
+        case sym("fdiv-s"):
+        case sym("fsqrt-s"):
+        case sym("fmadd-s"):
+        case sym("fmsub-s"):
+        case sym("fcvt-sd"):
+        {
+          return true;
+        }
+        default:
+        {
+          return null;
+        }
+      }
+    })();
+    const okMv = al_or(
+      (al_truthy(isD) ? al_eq(mop, sym("fmov-dd")) : null),
+      () => (al_truthy(isS) ? al_eq(mop, sym("fmov-ss")) : null)
+    );
+    if ((!al_truthy(okMv))) {
+      return null;
+    } else {
+      const rd = nth(1n, ins);
+      const rd2 = nth(1n, mv);
+      const ms = nth(2n, mv);
+      if ((al_equal(ms, rd) &&
+        (!(al_equal(rd2, rd))) &&
+        al_truthy(xaBeA64PeepKillsFprP(head(tail(r1)), rd)))) {
+        return cons(op, cons(rd2, tail(tail(ins))));
+      } else {
+        return null;
+      }
     }
   }
 }

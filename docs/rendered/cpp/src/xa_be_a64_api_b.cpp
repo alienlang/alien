@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 184 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1943,7 +1943,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Collect leading entry copies `(mov-rr cs arg_r)` (recording `1 <= arg_r <= 7`, skipping `arg_r == 0`) at start of
+/// Collect leading entry copies `(mov-rr cs arg_r)` (stopping on duplicate `cs`) at start of
 /// `items`, returning `(cons entry-copy-alist remaining-items)`.
 [[nodiscard]] AlVal xa_be_a64_ccsw_entry_copies(auto items, auto acc) {
   if (al_is_null(items)) {
@@ -1954,10 +1954,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       (al_nth(int64_t{1}, it) >= int64_t{19}) &&
       (al_nth(int64_t{1}, it) <= int64_t{25}) &&
       (al_nth(int64_t{2}, it) >= int64_t{0}) &&
-      (al_nth(int64_t{2}, it) <= int64_t{7})) {
+      (al_nth(int64_t{2}, it) <= int64_t{7}) &&
+      al_is_null(xa_be_a64_peep_al_get(al_nth(int64_t{1}, it), acc))) {
       return xa_be_a64_ccsw_entry_copies(
         al_tail(items),
-        al_if((al_nth(int64_t{2}, it) >= int64_t{1}), [&]() { return al_cons(al_cons(al_nth(int64_t{1}, it), al_nth(int64_t{2}, it)), acc); }, [&]() { return acc; })
+        al_cons(al_cons(al_nth(int64_t{1}, it), al_nth(int64_t{2}, it)), acc)
       );
     } else {
       return al_cons(al_reverse(acc), items);
@@ -1976,53 +1977,92 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Assign distinct unused caller-saved GPRs (`x9..x15, x8..x1`, never `x0`) to each `cs` in `cs-list`,
-/// preferring an entry-copy source `arg_r` when `arg_r` is completely untouched in `rest-mask`. Returns `remap-m` or nil.
-[[nodiscard]] AlVal xa_be_a64_ccsw_assign(auto cs_list, auto ec_al, auto rest_mask, auto used_m, auto remap_m) {
+/// Bitmask of non-`x0` argument registers (`x1..x7`) read by leading entry copies in `ec-al`.
+// local
+[[nodiscard]] AlVal xa_be_a64_ccsw_ec_src_mask(auto ec_al, auto m) {
+  if (al_is_null(ec_al)) {
+    return m;
+  } else {
+    const auto r = al_tail(al_head(ec_al));
+    return xa_be_a64_ccsw_ec_src_mask(
+      al_tail(ec_al),
+      al_if((r >= int64_t{1}), [&]() { return (m | al_shl(int64_t{1}, r)); }, [&]() { return m; })
+    );
+  }
+}
+
+/// Pass 1 of register assignment: coalesce `cs -> ec` (`1 <= ec <= 7`, dropped as a NOP) when untouched in `rest-mask`.
+// local
+[[nodiscard]] AlVal xa_be_a64_ccsw_assign_prefs(auto cs_list, auto ec_al, auto rest_mask, auto used_m, auto remap_m) {
   if (al_is_null(cs_list)) {
-    return remap_m;
+    return al_cons(used_m, remap_m);
   } else {
     const auto cs = al_head(cs_list);
     const auto ec = xa_be_a64_peep_al_get(cs, ec_al);
-    const auto pref = al_if(((!al_is_null(ec)) && (((rest_mask | used_m) & al_shl(int64_t{1}, ec)) == int64_t{0})), [&]() { return ec; }, [&]() { return int64_t{-1}; });
-    const auto tr = [&]() -> AlVal {
-      if (pref >= int64_t{0}) {
-        return pref;
-      } else {
-        return xa_be_a64_rcs_pick_free(
-          (rest_mask | used_m),
-          sexp(
-            int64_t{9},
-            int64_t{10},
-            int64_t{11},
-            int64_t{12},
-            int64_t{13},
-            int64_t{14},
-            int64_t{15},
-            int64_t{8},
-            int64_t{7},
-            int64_t{6},
-            int64_t{5},
-            int64_t{4},
-            int64_t{3},
-            int64_t{2},
-            int64_t{1}
-          )
-        );
-      }
-    }();
+    const auto ok = ((!al_is_null(ec)) &&
+      (ec >= int64_t{1}) &&
+      (((rest_mask | used_m) & al_shl(int64_t{1}, ec)) == int64_t{0}));
+    return xa_be_a64_ccsw_assign_prefs(
+      al_tail(cs_list),
+      ec_al,
+      rest_mask,
+      al_if(al_truthy(ok), [&]() { return (used_m | al_shl(int64_t{1}, ec)); }, [&]() { return used_m; }),
+      al_if(al_truthy(ok), [&]() { return al_put(remap_m, cs, ec); }, [&]() { return remap_m; })
+    );
+  }
+}
+
+/// Pass 2 of register assignment: allocate distinct caller-saved GPRs avoiding `forbid-m` (body + entry-copy sources).
+// local
+[[nodiscard]] AlVal xa_be_a64_ccsw_assign_rest(auto cs_list, auto forbid_m, auto used_m, auto remap_m) {
+  if (al_is_null(cs_list)) {
+    return remap_m;
+  } else if (al_has(remap_m, al_head(cs_list))) {
+    return xa_be_a64_ccsw_assign_rest(al_tail(cs_list), forbid_m, used_m, remap_m);
+  } else {
+    const auto tr = xa_be_a64_rcs_pick_free(
+      (forbid_m | used_m),
+      sexp(
+        int64_t{9},
+        int64_t{10},
+        int64_t{11},
+        int64_t{12},
+        int64_t{13},
+        int64_t{14},
+        int64_t{15},
+        int64_t{8},
+        int64_t{7},
+        int64_t{6},
+        int64_t{5},
+        int64_t{4},
+        int64_t{3},
+        int64_t{2},
+        int64_t{1}
+      )
+    );
     if (tr < int64_t{0}) {
       return nullptr;
     } else {
-      return xa_be_a64_ccsw_assign(
+      return xa_be_a64_ccsw_assign_rest(
         al_tail(cs_list),
-        ec_al,
-        rest_mask,
+        forbid_m,
         (used_m | al_shl(int64_t{1}, tr)),
-        al_put(remap_m, cs, tr)
+        al_put(remap_m, al_head(cs_list), tr)
       );
     }
   }
+}
+
+/// Assign distinct unused caller-saved GPRs (`x9..x15, x8..x1`, never `x0`) to each `cs` in `cs-list`,
+/// coalescing self-moves first and keeping fallback targets disjoint from entry-copy source regs. Returns `remap-m` or nil.
+[[nodiscard]] AlVal xa_be_a64_ccsw_assign(auto cs_list, auto ec_al, auto rest_mask, auto used_m, auto remap_m) {
+  const auto p1 = xa_be_a64_ccsw_assign_prefs(cs_list, ec_al, rest_mask, used_m, remap_m);
+  return xa_be_a64_ccsw_assign_rest(
+    cs_list,
+    (rest_mask | xa_be_a64_ccsw_ec_src_mask(ec_al, int64_t{0})),
+    al_head(p1),
+    al_tail(p1)
+  );
 }
 
 /// Compute `live_after_bl` for every cold block label in `rest` via exact 29-bit liveness; returns `cold-live-m` or nil

@@ -557,7 +557,7 @@
   ;; Decode one QUIC v1 frame from buf at off; unknown frame types fail closed.
   (def os-net-quic-decode-frame ((buf str) (off i64)) -> (res/Result (pair QuicFrame i64) str)
     (let ((n (len buf)))
-      (if (fx>= off n) (res/Err (abi/net-err-proto))
+      (if (or (fx< off 0) (fx>= off n)) (res/Err (abi/net-err-proto))
         (let ((pt (h3/os-net-h3-vlq-decode buf off)))
           (if (null pt) (res/Err (abi/net-err-proto))
             (let ((ft (car pt)) (o1 (cdr pt)))
@@ -835,6 +835,10 @@
                            (ct-eq-str (quictlsstep-tp-retry-scid step) (quicids-retry-scid ids)))
                      1 0)))
       (cond
+        ((or (fx>= (quicconn-state c) (qa/QUIC-STATE-CLOSING))
+             (quiccryptoctx-scrubbed (quicconn-crypto c))
+             (quiccryptoctx-scrubbed cr))
+         (res/Err "ERR_STATE"))
         ((not (qa/os-net-quic-retry-tp-ok retry-used init-ok orig-ok ret-ok))
          (res/Err (abi/net-err-proto)))
         ((and ver (or (not (equal (quictlsstep-alpn step) "h3"))
@@ -976,6 +980,9 @@
         ;; Reject server-initiated bidi (1), client-initiated uni (2), and unopened client bidi (0).
         ((or (fx= stype 1) (fx= stype 2) (and (fx= stype 0) (not existed)))
          (res/Err (abi/net-err-proto)))
+        ((and is-server-uni
+              (fx>= (fxshr sid 2) (fx+ (qa/QUIC-MAX-CRIT-UNI-STREAMS) (qa/QUIC-MAX-UNKNOWN-UNI-STREAMS))))
+         (res/Err (abi/net-err-proto)))
         ((and (not existed) is-server-uni (fx>= (len (map-keys sm)) 15))
          (res/Err (abi/net-err-proto)))
         (t
@@ -1108,6 +1115,9 @@
          (res/Err (abi/net-err-proto)))
         ((or (fx= stype 1) (fx= stype 2))
          (res/Err (abi/net-err-proto)))
+        ((and (fx= stype 3)
+              (fx>= (fxshr sid 2) (fx+ (qa/QUIC-MAX-CRIT-UNI-STREAMS) (qa/QUIC-MAX-UNKNOWN-UNI-STREAMS))))
+         (res/Err (abi/net-err-proto)))
         ((not (has sm sid))
          (if (or (fx= stype 0) (fx>= (len (map-keys sm)) 15))
            (res/Err (abi/net-err-proto))
@@ -1134,7 +1144,8 @@
          (let* ((st0 (get sm sid))
                 (prev-hi (quicstreamstate-highest-rx-off st0))
                 (hf (if (quicstreamstate-has-final st0) 1 0)))
-           (if (not (qa/os-net-quic-final-size-ok hf (quicstreamstate-final-size st0) fsz prev-hi))
+           (if (or (fx> fsz (quicstreamstate-local-max-data st0))
+                   (not (qa/os-net-quic-final-size-ok hf (quicstreamstate-final-size st0) fsz prev-hi)))
              (res/Err (abi/net-err-proto))
              (let* ((delta (if (fx> fsz prev-hi) (fx- fsz prev-hi) 0))
                     (nc-rx (fx+ (quicflowstate-conn-rx-recvd fl) delta)))
@@ -1147,8 +1158,7 @@
                                                    (quicstreamstate-peer-max-data st0)
                                                    (quicstreamstate-rx-recvd st0)
                                                    (quicstreamstate-local-max-data st0) t fsz
-                                                   (quicstreamstate-fin-sent st0) t
-                                                   (quicstreamstate-rx-buf st0) nhi nil))
+                                                   (quicstreamstate-fin-sent st0) t "" nhi nil))
                         (fl2 (quicflowstate-with-conn-rx-recvd fl nc-rx)))
                    (res/Ok (conn-set-flow c fl2 (put sm sid st1))))))))))))
 
@@ -1181,14 +1191,23 @@
   ;; Apply one decoded QUIC frame in packet space sp-id at now-ms (enforces RFC 9000 §12.4).
   (def os-net-quic-apply-frame ((c QuicConn) (port QuicCryptoPort) (sp-id i64)
                                 (frm QuicFrame) (now-ms i64)) -> (res/Result QuicConn str)
-    (if (not (frame-allowed-in-space-p sp-id frm))
-      (res/Err (abi/net-err-proto))
-      (match frm
-        ((QFrmPadding _cnt) (res/Ok c))
-        ((QFrmPing) (res/Ok c))
-        ((QFrmAck largest _delay _fr _ecn) (apply-ack-frame c sp-id largest))
-        ((QFrmResetStream sid _ec fsz) (apply-reset-stream-frame c sid fsz))
-        ((QFrmStopSending _sid _ec) (res/Ok c))
+    (cond
+      ((fx= (quicconn-state c) (qa/QUIC-STATE-CLOSED))
+       (res/Err "ERR_STATE"))
+      ((or (not (qa/os-net-quic-space-ok sp-id)) (not (frame-allowed-in-space-p sp-id frm)))
+       (res/Err (abi/net-err-proto)))
+      (t
+       (match frm
+         ((QFrmPadding _cnt) (res/Ok c))
+         ((QFrmPing) (res/Ok c))
+         ((QFrmAck largest _delay _fr _ecn) (apply-ack-frame c sp-id largest))
+         ((QFrmResetStream sid _ec fsz) (apply-reset-stream-frame c sid fsz))
+         ((QFrmStopSending sid ec)
+          (let ((stype (fxand sid 3)))
+            (if (or (fx< sid 0) (fx< ec 0) (fx= stype 1) (fx= stype 3)
+                    (and (fx= stype 0) (not (has (quicconn-streams c) sid))))
+              (res/Err (abi/net-err-proto))
+              (res/Ok c))))
         ((QFrmCrypto off data) (apply-crypto-frame c port sp-id off data))
         ((QFrmNewToken _tok) (res/Ok c))
         ((QFrmStream sid off fin data) (apply-stream-frame c sid off fin data))
@@ -1232,26 +1251,21 @@
          (let ((cr2 ((quiccryptoport-scrub-keys! port) (quicconn-crypto c))))
            (res/Ok (conn-set-life c (qa/QUIC-STATE-CLOSED) cr2 (quicconn-close-sent c) (abi/net-err-reset)))))
         ((QFrmHandshakeDone)
-         (if (not (fx= sp-id (qa/QUIC-SPACE-1RTT))) (res/Err (abi/net-err-proto))
-           (res/Ok (make-quicconn (quicconn-state c) (quicconn-ids c) (quicconn-server-initial-seen c)
-                                  (quicconn-server-pkt-seen c) (quicconn-verified-id-fin c) t
-                                  (quicconn-close-sent c) (quicconn-pre-ver-init-sent c)
-                                  (quicconn-pre-ver-hs-sent c) (quicconn-init-sp c)
-                                  (quicconn-hs-sp c) (quicconn-app-sp c) (quicconn-ku c)
-                                  (quicconn-flow c) (quicconn-streams c) (quicconn-cids c)
-                                  (quicconn-cc c) (quicconn-crypto c) (quicconn-path-resp-win-ms c)
-                                  (quicconn-path-resp-cnt c) (quicconn-h3-state c)
-                                  (quicconn-pending-tx c) (quicconn-last-err c)
-                                  (quicconn-initial-keys-dropped c) (quicconn-tls-pol c)
-                                  (quicconn-tls-facts c))))))))
+         (if (not (fx= sp-id (qa/QUIC-SPACE-1RTT)))
+           (res/Err (abi/net-err-proto))
+           (res/Ok (quicconn-with-hs-confirmed c t))))))))
 
-  ;; Apply an ordered list of decoded frames to conn in packet space sp-id.
+  ;; Apply an ordered list of decoded frames to conn in packet space sp-id, stopping immediately
+  ;; once CONNECTION_CLOSE transitions the connection to QUIC-STATE-CLOSED.
   (def- apply-frames-loop ((c QuicConn) (port QuicCryptoPort) (sp-id i64)
                           (fs (list QuicFrame)) (now-ms i64)) -> (res/Result QuicConn str)
-    (if (null fs) (res/Ok c)
+    (if (or (null fs) (fx= (quicconn-state c) (qa/QUIC-STATE-CLOSED))) (res/Ok c)
       (match (os-net-quic-apply-frame c port sp-id (car fs) now-ms)
         ((res/Err e) (res/Err e))
-        ((res/Ok c1) (apply-frames-loop c1 port sp-id (cdr fs) now-ms)))))
+        ((res/Ok c1)
+         (if (fx= (quicconn-state c1) (qa/QUIC-STATE-CLOSED))
+           (res/Ok c1)
+           (apply-frames-loop c1 port sp-id (cdr fs) now-ms))))))
 
   ;; Wrap charge-aead-fail result for on-1rtt-rx-inner with pkt-processed = nil.
   (def- aead-fail-unprocessed ((c QuicConn) (port QuicCryptoPort))

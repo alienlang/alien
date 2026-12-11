@@ -645,6 +645,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_is_int(c1) &&
       al_truthy(xa_air_opt_licm_var_p(al_nth(int64_t{0}, as)))) {
       return xa_air_opt_bw_lin(al_nth(int64_t{0}, as), cx, (k - c1), al_fx_add(d, int64_t{1}));
+    } else if (al_equal(op, "l.or") &&
+      al_is_int(c1) &&
+      al_truthy(xa_air_opt_or_disjoint_p(al_nth(int64_t{0}, as), c1, cx))) {
+      return xa_air_opt_bw_lin(al_nth(int64_t{0}, as), cx, (k + c1), al_fx_add(d, int64_t{1}));
+    } else if (al_equal(op, "l.or") &&
+      al_is_int(c0) &&
+      al_truthy(xa_air_opt_or_disjoint_p(al_nth(int64_t{1}, as), c0, cx))) {
+      return xa_air_opt_bw_lin(al_nth(int64_t{1}, as), cx, (k + c0), al_fx_add(d, int64_t{1}));
     } else if (al_equal(op, "l.val.bits") &&
       (n == int64_t{1}) &&
       al_truthy(xa_air_opt_bw_tag0_fw_p(al_nth(int64_t{0}, as), cx))) {

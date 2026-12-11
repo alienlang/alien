@@ -23,6 +23,8 @@
 (import os_net_h3 :as h3)
 (import os_net_quic_host :as qh)
 (import os_net_host_loop :as hloop)
+(import acr_quic_sansio_core :as qso)
+(import acr_quic_sansio :as aquic)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared Test Assertions & Deterministic Pure Zero-Crypto Fixtures
@@ -1152,6 +1154,116 @@
                   "H3 host rejects truncated DATA, missing FIN, RESET_STREAM, CRLF headers, and strips forbidden headers" ok)))
     ok))
 
+;; Verify R419-5: out-of-order FIN with missing intermediate STREAM gap is rejected by H3 host exchange.
+(def- test-reg-r419-ooo-fin-trunc ((ok bool)) -> bool (!io !fs-ro !try)
+  (let* ((ok-resp (build-h3-resp-bytes "200" nil "ok"))
+         (auth-tx (qv1/make-quicauthctx 1 1 1 0 1 0))
+         (auth-cl (qv1/make-quicauthctx 1 1 1 0 1 1))
+         (pins (list (rep-byte 42 0 32 (strbuf-new 32))))
+         (qport-ok (make-mock-quic-port "" "" "" "h3" t))
+         (init-pl (encode-frames-list (list (qv1/QFrmCrypto 0 "SH")) (strbuf-new 32)))
+         (p-init (res/ok-val (qh/os-net-quic-host-pack-rx-pkt (qa/QUIC-SPACE-INITIAL) 0 0 "H" init-pl)))
+         (gap-pl (encode-frames-list (list (qv1/QFrmStream 0 0 nil ok-resp)
+                                           (qv1/QFrmStream 0 100 t "tail"))
+                                     (strbuf-new 64)))
+         (p-gap (res/ok-val (qh/os-net-quic-host-pack-rx-pkt (qa/QUIC-SPACE-1RTT) 0 0 "H" gap-pl)))
+         (udp-gap (lambda ((_ip str) (_p i64) (tx str) (_to i64))
+                    (if (fx>= (len tx) (qa/QUIC-INITIAL-MIN-DGRAM))
+                      (let* ((od (sub tx 1 9))
+                             (hs-pl (encode-frames-list (list (qv1/QFrmCrypto 0 (cat "OD:" od))) (strbuf-new 32)))
+                             (p-hs (res/ok-val (qh/os-net-quic-host-pack-rx-pkt (qa/QUIC-SPACE-HANDSHAKE) 0 0 "H" hs-pl))))
+                        (res/Ok (list p-init p-hs)))
+                      (res/Ok (list p-gap)))))
+         (r-gap (qh/os-net-quic-host-execute-h3-with-io
+                  "93.184.216.34" 443 "h3.example" "GET" "/" nil "" 3 t 4 2000
+                  auth-tx auth-cl pins 1 "0123456789abcdef" (res/Some qport-ok) (res/Some udp-gap))))
+    (chk (and (res/err-p r-gap) (equal (res/err-err r-gap) (abi/net-err-proto)))
+         "R419-5: H3 host rejects out-of-order FIN when intermediate STREAM bytes are still missing"
+         ok)))
+
+;; Verify live pure sans-I/O acr_quic_sansio QuicCryptoPort full RFC 9000/9001 packet flight through os_net_quic_v1 + os_net_h3.
+(def- test-live-acr-quic-sansio-port ((ok bool)) -> bool !io
+  (let* ((odcid "ALN3DCID")
+         (cscid "ALN3SCID")
+         (sscid "SRV3SCID")
+         (rtok "0123456789abcdef")
+         (cseed (cat "TestQuicCliSeed1" "23456789abcdef01"))
+         (sseed (cat "TestQuicSrvSeed9" "876543210fedcba9"))
+         (qport (aquic/acr-quic-sansio-port odcid cscid cseed))
+         (cr0 (res/ok-val (aquic/acr-quic-sansio-init-ctx 1 1 odcid cscid cseed)))
+         (pol0 (qv1/make-quictlspolicy "h3.example" nil 1))
+         (st0-pr (res/ok-val ((qv1/quiccryptoport-tls-step qport) cr0 (qa/QUIC-SPACE-INITIAL) "" pol0)))
+         (cr1 (car st0-pr))
+         (ch (qv1/quictlsstep-tx-crypto-init (cdr st0-pr)))
+         (srv (res/ok-val (aquic/acr-quic-sansio-build-server-flight ch "h3.example" odcid sscid "" rtok sseed)))
+         (pol (qv1/make-quictlspolicy "h3.example" (list (qso/qsosrvflight-leaf-pin srv)) 1))
+         (c0 (qv1/os-net-quic-conn-with-tls-policy
+               (res/ok-val (qv1/os-net-quic-conn-new "93.184.216.34" 443 "h3.example" odcid cscid 4 cr1))
+               pol))
+         (auth (qv1/make-quicauthctx 1 1 1 0 1 1))
+         (c1 (car (res/ok-val (qv1/os-net-quic-emit-initial c0 qport auth ch))))
+         ;; Real Server Initial packet sealed with server s_in slice ([32..64) of init-slot)
+         (s-in-sl (secret-slot-slice (qso/qsosrvflight-init-slot srv) 32 32))
+         (s-hs-sl (secret-slot-slice (qso/qsosrvflight-hs-slot srv) 32 32))
+         (init-hdr (cat (bytes-byte 192) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)
+                        (bytes-byte 8) cscid (bytes-byte 8) sscid))
+         (init-pt (res/ok-val (qv1/os-net-quic-encode-frame (qv1/QFrmCrypto 0 (qso/qsosrvflight-sh srv)))))
+         (init-ct (let ((x (aquic/acr-quic-sansio-srv-seal-1rtt s-in-sl 0 init-hdr init-pt)))
+                    (if (null x) "" x)))
+         (c2 (res/ok-val (qv1/os-net-quic-on-datagram c1 qport "93.184.216.34" 443
+                                                      (qa/QUIC-SPACE-INITIAL) 0 0 8 init-hdr init-ct "RAW" 10)))
+         ;; Real Server Handshake packet sealed with server s_hs slice ([32..64) of hs-slot)
+         (hs-pt (res/ok-val (qv1/os-net-quic-encode-frame (qv1/QFrmCrypto 0 (qso/qsosrvflight-hs-flight srv)))))
+         (hs-ct (let ((x (aquic/acr-quic-sansio-srv-seal-1rtt s-hs-sl 0 "HSHDR" hs-pt)))
+                  (if (null x) "" x)))
+         (c3 (res/ok-val (qv1/os-net-quic-on-datagram c2 qport "93.184.216.34" 443
+                                                      (qa/QUIC-SPACE-HANDSHAKE) 0 0 8 "HSHDR" hs-ct "RAW" 20)))
+         (ok (chk (and (fx= (qv1/quicconn-state c3) (qa/QUIC-STATE-ESTABLISHED))
+                       (equal (qv1/quicids-server-init-scid (qv1/quicconn-ids c3)) sscid))
+                  "live acr_quic_sansio: full Initial+HS encrypted flight reaches QUIC-STATE-ESTABLISHED" ok))
+         ;; Real 1-RTT HANDSHAKE_DONE sealed with SecretSlot app-slot
+         (srv-app0 (qso/qsosrvflight-app-slot srv))
+         (hd-pt (res/ok-val (qv1/os-net-quic-encode-frame (qv1/QFrmHandshakeDone))))
+         (hd-ct (let ((x (aquic/acr-quic-sansio-srv-seal-1rtt srv-app0 0 "1RTTHD" hd-pt)))
+                  (if (null x) "" x)))
+         (c4 (res/ok-val (qv1/os-net-quic-on-datagram c3 qport "93.184.216.34" 443
+                                                      (qa/QUIC-SPACE-1RTT) 0 0 8 "1RTTHD" hd-ct "RAW" 25)))
+         ;; Discard retained HS keys on HANDSHAKE_DONE before RFC 9001 Section 6 KeyUpdate
+         (cr4-clean (aquic/acr-quic-sansio-discard-hs-keys! (qv1/quicconn-crypto c4)))
+         (c4b (res/ok-val (qv1/os-net-quic-apply-tls-step c4 cr4-clean
+                            (qv1/make-quictlsstep "" "" t t t "h3" sscid odcid "" 0 0 0 0 ""
+                              (qv1/make-quictlsfacts 772 1 1 1 1 "h3" 0 1)))))
+         (c4c (car (res/ok-val (qv1/os-net-quic-h3-open c4b))))
+         ;; Live 1-RTT client->server H3 request & server->client KeyUpdate + 1-RTT decrypt
+         (req-r (qv1/os-net-quic-h3-send-request
+                  c4c qport auth
+                  (list (cons ":method" "GET") (cons ":scheme" "https")
+                        (cons ":authority" "h3.example") (cons ":path" "/"))
+                  ""))
+         (ok (chk (res/ok-p req-r) "live acr_quic_sansio: os-net-quic-h3-send-request succeeds" ok))
+         (c5 (car (res/ok-val req-r)))
+         ;; Peer initiates RFC 9001 Section 6 Key Update; os-net-quic-on-1rtt-rx commits & responds
+         (srv-app1 (aquic/acr-quic-sansio-srv-ku-advance! srv-app0 t nil))
+         (ping-wire (res/ok-val (qv1/os-net-quic-encode-frame (qv1/QFrmPing))))
+         (ku-ct (let ((x (aquic/acr-quic-sansio-srv-seal-1rtt srv-app1 5 "1RTT-KU" ping-wire)))
+                  (if (null x) "" x)))
+         (ku-r (qv1/os-net-quic-on-1rtt-rx c5 qport 1 5 8 "1RTT-KU" ku-ct 30))
+         (ok (chk (and (res/ok-p ku-r)
+                       (fx= (qv1/quiccryptoctx-rx-ku-epoch (qv1/quicconn-crypto (res/ok-val ku-r))) 1)
+                       (fx= (qv1/quiccryptoctx-tx-ku-epoch (qv1/quicconn-crypto (res/ok-val ku-r))) 1))
+                  "live acr_quic_sansio: peer KeyUpdate commits RX=1 & TX=1 through os-net-quic-on-1rtt-rx" ok))
+         (cl-r (qv1/os-net-quic-close (res/ok-val ku-r) qport auth 0 "done"))
+         (c-closed (car cl-r))
+         (_w0a (secret-slot-wipe! s-in-sl))
+         (_w0b (secret-slot-wipe! s-hs-sl))
+         (_w1 (secret-slot-wipe! (qso/qsosrvflight-init-slot srv)))
+         (_w2 (secret-slot-wipe! (qso/qsosrvflight-hs-slot srv)))
+         (_w3 (secret-slot-wipe! srv-app1))
+         (ok (chk (and (qv1/quiccryptoctx-scrubbed (qv1/quicconn-crypto c-closed))
+                       (not (aquic/acr-quic-sansio-slots-live-p (qv1/quicconn-crypto c-closed))))
+                  "live acr_quic_sansio: os-net-quic-close scrubs all live SecretSlots" ok)))
+    ok))
+
 ;; Main entry point executing all Wave anet-v3-3 QUIC v1 / HTTP/3 test suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !try)
   (let* ((ok t)
@@ -1168,7 +1280,9 @@
          (ok (test-reg-space-retry-stream ok))
          (ok (test-reg-1rtt-reset-host-limits ok))
          (ok (test-reg-ku-retry-close-l2 ok))
-         (ok (test-reg-adversarial-hardening ok)))
+         (ok (test-reg-adversarial-hardening ok))
+         (ok (test-reg-r419-ooo-fin-trunc ok))
+         (ok (test-live-acr-quic-sansio-port ok)))
     (if ok
       (progn (print "[PASS] run_os_net_quic_v1_test: all Wave anet-v3-3 QUIC v1 & HTTP/3 gates passed") 0)
       1)))

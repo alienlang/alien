@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 126 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7296,7 +7296,129 @@ def xa_be_wasm_num_vec_params(fn, cmod):
     else:
         return {}
 
-# Look up ADT variant field-type list for tagged fixnum `tag-w` (`tagk = tag-w >> 3`) in `st0`, else nil.
+# Collect AIR parameter names declared as a known ADT in `st0` (`var -> "struct:<adt>"`) under `--strict-types`.
+# local
+def xa_be_wasm_adt_params_loop(aps, rts, st0, acc):
+    if ((aps is None) or (rts is None)):
+        return acc
+    else:
+        ap = xa_air_v_param_name(head(aps))
+        rt = head(rts)
+        tn = (string_downcase(rt) if stringp(rt) else (string_downcase(str(rt)) if (symbolp(rt) and (not (rt is None))) else None))
+        is_adt = (al_bool((not (tn is None))) and al_bool((not (xa_sb_get_val(("data:" + tn), st0) is None))))
+        return xa_be_wasm_adt_params_loop(tail(aps), tail(rts), st0, (map_put(acc, ap, ("struct:" + tn)) if al_truthy(is_adt) else acc))
+
+# Return map of parameter names in `fn` statically declared as a known ADT (`var -> "struct:<adt>"`) under `--strict-types`.
+# local
+def xa_be_wasm_adt_params(fn, cmod):
+    tt = (None if (cmod is None) else xa_cmod_typtbl(cmod))
+    st0 = (None if (tt is None) else head(tail(tt)))
+    grec = (
+        xa_sb_get_val((" ?gfn:" + string_downcase(xa_air_fn_name(fn))), st0)
+        if ((not (st0 is None)) and al_truthy(xa_cmod_strict_types_p(cmod)))
+        else None
+    )
+    if (pairp(grec) and pairp(head(grec))):
+        return xa_be_wasm_adt_params_loop(xa_air_fn_params(fn), head(grec), st0, {})
+    else:
+        return {}
+
+# Propagate static ADT var types through `h.refine` within block instructions `i..n-1`.
+# local
+def xa_be_wasm_prop_adt_insts(insts, i, n, adtp):
+    if (i >= n):
+        return adtp
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        args = xa_air_inst_args(ins)
+        adtp1 = (
+            (
+                lambda tkey:
+                    (adtp if (tkey is None) else map_put(adtp, xa_air_v_dst_name(head(ds)), tkey))
+            )(adtp.get(xa_air_v_op_arg1(head(args))))
+            if (pairp(ds) and
+                (tail(ds) is None) and
+                al_equal(str(xa_air_inst_op(ins)), "h.refine") and
+                pairp(args) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("var")))
+            else adtp
+        )
+        return xa_be_wasm_prop_adt_insts(insts, al_wrap((i + 1)), n, adtp1)
+
+# Return common ADT type key if every incoming edge passes `pn` itself or a var with the exact same ADT key in `adtp`.
+# local
+def xa_be_wasm_common_adt_key(iedges, k, pn, adtp, acc):
+    if (iedges is None):
+        return acc
+    else:
+        op = nth(k, tail(head(iedges)))
+        if (not (pairp(op) and al_eq(xa_air_v_op_tag(op), sym("var")))):
+            return None
+        else:
+            vn = xa_air_v_op_arg1(op)
+            if al_equal(vn, pn):
+                return xa_be_wasm_common_adt_key(tail(iedges), k, pn, adtp, acc)
+            else:
+                tk = adtp.get(vn)
+                if (tk is None):
+                    return None
+                elif (acc is None):
+                    return xa_be_wasm_common_adt_key(tail(iedges), k, pn, adtp, tk)
+                elif al_equal(acc, tk):
+                    return xa_be_wasm_common_adt_key(tail(iedges), k, pn, adtp, acc)
+                else:
+                    return None
+
+# Update `adtp` with block parameters `ps` from index `k` that unanimously carry one static ADT type key.
+# local
+def xa_be_wasm_bparam_adt_loop(ps, k, iedges, adtp):
+    if (ps is None):
+        return adtp
+    else:
+        pn = xa_air_v_param_name(head(ps))
+        tk = (xa_be_wasm_common_adt_key(iedges, k, pn, adtp, None) if (adtp.get(pn) is None) else None)
+        return xa_be_wasm_bparam_adt_loop(tail(ps), al_wrap((k + 1)), iedges, (adtp if (tk is None) else map_put(adtp, pn, tk)))
+
+# One pass propagating static ADT var types across `h.refine` and block params of reachable non-handler blocks.
+# local
+def xa_be_wasm_prop_adt_pass(blks, bi, nb, reach, in_cnt, rincs, adtp):
+    if (bi >= nb):
+        return adtp
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        bn = xa_air_blk_name(b)
+        if (reach.get(bn) is None):
+            return xa_be_wasm_prop_adt_pass(blks, al_wrap((bi + 1)), nb, reach, in_cnt, rincs, adtp)
+        else:
+            ps = xa_air_blk_params(b)
+            ic = in_cnt.get(bn)
+            iedges = (
+                None
+                if (al_num_eq(bi, 0) or
+                    (ps is None) or
+                    (ic is None) or
+                    al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler")))
+                else (
+                    lambda es:
+                        (es if ((not (es is None)) and al_num_eq(xa_list_len(es), ic)) else None)
+                )(rincs.get(bn))
+            )
+            adtp1 = (adtp if (iedges is None) else xa_be_wasm_bparam_adt_loop(ps, 0, iedges, adtp))
+            is_ = xa_air_blk_insts(b)
+            adtp2 = xa_be_wasm_prop_adt_insts(is_, 0, xa_air_v_ninsts(is_), adtp1)
+            return xa_be_wasm_prop_adt_pass(blks, al_wrap((bi + 1)), nb, reach, in_cnt, rincs, adtp2)
+
+# Propagate static ADT var types to fixed point across reachable blocks.
+# local
+def xa_be_wasm_prop_adt_vars(blks, nb, reach, in_cnt, rincs, adtp):
+    adtp1 = xa_be_wasm_prop_adt_pass(blks, 0, nb, reach, in_cnt, rincs, adtp)
+    if (al_len(adtp1) > al_len(adtp)):
+        return xa_be_wasm_prop_adt_vars(blks, nb, reach, in_cnt, rincs, adtp1)
+    else:
+        return adtp1
+
+# Look up `(cons adt-key field-type-list)` for tagged fixnum `tag-w` (`tagk = tag-w >> 3`) in `st0`, else nil.
 # local
 def xa_be_wasm_adt_ftypes(tag_w, st0):
     if ((st0 is None) or (not al_num_eq((tag_w & 7), 0))):
@@ -7314,12 +7436,12 @@ def xa_be_wasm_adt_ftypes(tag_w, st0):
                 idx = al_wrap((tagk - head(dhit)))
                 vmeta = nth(1, dhit)
                 if ((idx >= 0) and (idx < xa_list_len(vmeta))):
-                    return nth(3, nth(idx, vmeta))
+                    return cons(dstr, nth(3, nth(idx, vmeta)))
                 else:
                     return None
 
-# Collect `(val -> src-vec)` map for `l.load (imm-type "val") src 11` (plain-vec slot 0) and `l.load (imm-type "val") src 3`
-# (record slot 0; excludes `(len v)` which is `l.load (imm-type "i64") src 3`), plus `(val -> imm-i)` map.
+# Collect `(val -> (cons src field0-off))` for `l.load (imm-type "val") src 11` (plain-vec slot 0 -> field 0 at 19)
+# and `l.load (imm-type "val") src 3` (record slot 0 -> field 0 at 11), plus `(val -> imm-i)` map.
 # local
 def xa_be_wasm_collect_tag_loads_insts(insts, i, n, lm, km):
     if (i >= n):
@@ -7334,7 +7456,7 @@ def xa_be_wasm_collect_tag_loads_insts(insts, i, n, lm, km):
             op = str(xa_air_inst_op(ins))
             args = xa_air_inst_args(ins)
             lm1 = (
-                map_put(lm, dn, xa_air_v_op_arg1(nth(1, args)))
+                map_put(lm, dn, cons(xa_air_v_op_arg1(nth(1, args)), (11 if al_equal(xa_air_v_op_arg1(nth(2, args)), 3) else 19)))
                 if (al_equal(op, "l.load") and
                     (xa_list_len(args) >= 3) and
                     al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-type")) and
@@ -7423,10 +7545,10 @@ def xa_be_wasm_bparam_tag_loads(blks, bi, nb, reach, in_cnt, rincs, lm):
         return xa_be_wasm_bparam_tag_loads(blks, al_wrap((bi + 1)), nb, reach, in_cnt, rincs, lm1)
 
 # Scan block instructions for tag-0 fixnum guard (`(l.eq (l.and (l.val.bits v) 7) 0)`) or ADT variant tag check
-# (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm`), returning `(cons 'fix v)` or
-# `(cons 'adt (cons sv ftypes))` or nil.
+# (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm` and `sv`'s static ADT type in
+# `adtp` matches `tag-w`), returning `(cons 'fix v)` or `(cons 'adt (cons sv (cons field0-off ftypes)))` or nil.
 # local
-def xa_be_wasm_blk_num_guard(insts, i, n, cond_nm, st0, lm, bm, am, em):
+def xa_be_wasm_blk_num_guard(insts, i, n, cond_nm, st0, lm, adtp, bm, am, em):
     if (i >= n):
         return em.get(cond_nm)
     else:
@@ -7463,14 +7585,28 @@ def xa_be_wasm_blk_num_guard(insts, i, n, cond_nm, st0, lm, bm, am, em):
             al_truthy(am1.get(xa_air_v_op_arg1(head(args))))) else ((
             lambda bv:
                 (
-                    lambda sv:
+                    lambda lp:
                         (
-                            lambda fts:
-                                (em if (fts is None) else map_put(em, dn, cons(sym("adt"), cons(sv, fts))))
-                        )(xa_be_wasm_adt_ftypes(xa_air_v_op_arg1(nth(1, args)), st0))
+                            lambda sv:
+                                (
+                                    lambda boff:
+                                        (
+                                            lambda sv_ty:
+                                                (
+                                                    lambda aft:
+                                                        (
+                                                            map_put(em, dn, cons(sym("adt"), cons(sv, cons(boff, tail(aft)))))
+                                                            if ((not (aft is None)) and al_equal(head(aft), sv_ty))
+                                                            else em
+                                                        )
+                                                )((None if (sv_ty is None) else xa_be_wasm_adt_ftypes(xa_air_v_op_arg1(nth(1, args)), st0)))
+                                        )(adtp.get(sv))
+                                )(tail(lp))
+                        )(head(lp))
                 )(lm.get(bv))
         )(bm1.get(xa_air_v_op_arg1(head(args)))) if (al_truthy(dn) and
             (not (st0 is None)) and
+            (not (adtp is None)) and
             al_equal(op, "l.eq") and
             pairp(tail(args)) and
             al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
@@ -7479,7 +7615,7 @@ def xa_be_wasm_blk_num_guard(insts, i, n, cond_nm, st0, lm, bm, am, em):
                 lambda bv:
                     (al_bool((not (bv is None))) and al_bool((not (lm.get(bv) is None))))
             )(bm1.get(xa_air_v_op_arg1(head(args)))))) else em))
-        return xa_be_wasm_blk_num_guard(insts, al_wrap((i + 1)), n, cond_nm, st0, lm, bm1, am1, em1)
+        return xa_be_wasm_blk_num_guard(insts, al_wrap((i + 1)), n, cond_nm, st0, lm, adtp, bm1, am1, em1)
 
 # True when a runtime callee name is one of the trapping fixnum comparison helpers (`rt_b_fx_eq/lt/gt/le/ge`).
 # local
@@ -7525,14 +7661,14 @@ def xa_be_wasm_seed_succ_fx(fg, sn, entry, bn, in_cnt, fxv):
 # Seed single-predecessor true-branch targets with tag-0 fixnum guards (`fg`) and ADT variant guards (`ag`),
 # plus single-predecessor successors of blocks calling trapping `rt_b_fx_*` comparisons (never the block entry itself).
 # local
-def xa_be_wasm_seed_num_guards(blks, bi, nb, entry, reach, in_cnt, st0, lm, fg, ag):
+def xa_be_wasm_seed_num_guards(blks, bi, nb, entry, reach, in_cnt, st0, lm, adtp, fg, ag):
     if (bi >= nb):
         return cons(fg, ag)
     else:
         b = xa_air_v_blk_at(blks, bi)
         bn = xa_air_blk_name(b)
         if (reach.get(bn) is None):
-            return xa_be_wasm_seed_num_guards(blks, al_wrap((bi + 1)), nb, entry, reach, in_cnt, st0, lm, fg, ag)
+            return xa_be_wasm_seed_num_guards(blks, al_wrap((bi + 1)), nb, entry, reach, in_cnt, st0, lm, adtp, fg, ag)
         else:
             insts = xa_air_blk_insts(b)
             ni = xa_air_v_ninsts(insts)
@@ -7556,7 +7692,7 @@ def xa_be_wasm_seed_num_guards(blks, bi, nb, entry, reach, in_cnt, st0, lm, fg, 
                                             (
                                                 lambda g:
                                                     (cons(fg, ag) if (g is None) else (cons(map_put(fg, tn, tail(g)), ag) if al_eq(head(g), sym("fix")) else cons(fg, map_put(ag, tn, tail(g)))))
-                                            )(xa_be_wasm_blk_num_guard(insts, 0, ni, xa_air_v_op_arg1(head(targs)), st0, lm, {}, {}, {}))
+                                            )(xa_be_wasm_blk_num_guard(insts, 0, ni, xa_air_v_op_arg1(head(targs)), st0, lm, adtp, {}, {}, {}))
                                             if ((not al_equal(tn, entry)) and
                                                 (not al_equal(tn, bn)) and
                                                 (not al_equal(tn, fn)) and
@@ -7570,7 +7706,7 @@ def xa_be_wasm_seed_num_guards(blks, bi, nb, entry, reach, in_cnt, st0, lm, fg, 
                 al_eq(xa_air_v_op_tag(head(targs)), sym("var")) and
                 al_eq(head(nth(1, targs)), sym("blk-ref")) and
                 al_eq(head(nth(2, targs)), sym("blk-ref"))) else (cons(xa_be_wasm_seed_succ_fx(fg, nth(1, head(targs)), entry, bn, in_cnt, fxv), ag) if (al_equal(top, "jmp") and pairp(targs) and al_eq(head(head(targs)), sym("blk-ref"))) else cons(fg, ag)))
-            return xa_be_wasm_seed_num_guards(blks, al_wrap((bi + 1)), nb, entry, reach, in_cnt, st0, lm, head(res), tail(res))
+            return xa_be_wasm_seed_num_guards(blks, al_wrap((bi + 1)), nb, entry, reach, in_cnt, st0, lm, adtp, head(res), tail(res))
 
 # Collect numeric-proven SSA defs in block `bn` (given `nvp`, `km`, and dominating ADT variant guard map `agm`) into `nm`.
 # local
@@ -7620,20 +7756,26 @@ def xa_be_wasm_nm_insts(insts, i, n, nvp, km, agm, nm):
                                                             else (
                                                                 (
                                                                     (
-                                                                        (
+                                                                        lambda age:
                                                                             (
-                                                                                lambda fts:
+                                                                                lambda boff:
                                                                                     (
-                                                                                        lambda k:
-                                                                                            ((xa_be_wasm_num_ty_p(nth(k, fts)) if (k < xa_list_len(fts)) else None) if (k >= 0) else None)
-                                                                                    )((al_wrap((off - 19)) >> 3))
-                                                                            )(agm.get(srcv))
-                                                                            if al_num_eq((al_wrap((off - 19)) & 7), 0)
-                                                                            else None
-                                                                        )
-                                                                        if (off >= 19)
-                                                                        else None
-                                                                    )
+                                                                                        lambda fts:
+                                                                                            (
+                                                                                                (
+                                                                                                    (
+                                                                                                        lambda k:
+                                                                                                            ((xa_be_wasm_num_ty_p(nth(k, fts)) if (k < xa_list_len(fts)) else None) if (k >= 0) else None)
+                                                                                                    )((al_wrap((off - boff)) >> 3))
+                                                                                                    if al_num_eq((al_wrap((off - boff)) & 7), 0)
+                                                                                                    else None
+                                                                                                )
+                                                                                                if (off >= boff)
+                                                                                                else None
+                                                                                            )
+                                                                                    )(tail(age))
+                                                                            )(head(age))
+                                                                    )(agm.get(srcv))
                                                                     if (not (agm.get(srcv) is None))
                                                                     else None
                                                                 )
@@ -7673,21 +7815,25 @@ def xa_be_wasm_nm_insts(insts, i, n, nvp, km, agm, nm):
                                                                     (
                                                                         (
                                                                             (
-                                                                                lambda iv:
-                                                                                    (
+                                                                                (
+                                                                                    lambda iv:
                                                                                         (
                                                                                             (
-                                                                                                lambda fts, k:
-                                                                                                    (xa_be_wasm_num_ty_p(nth(k, fts)) if (k < xa_list_len(fts)) else None)
-                                                                                            )(agm.get(srcv), al_wrap((iv - 1)))
-                                                                                            if (iv >= 1)
+                                                                                                (
+                                                                                                    lambda fts, k:
+                                                                                                        (xa_be_wasm_num_ty_p(nth(k, fts)) if (k < xa_list_len(fts)) else None)
+                                                                                                )(tail(agm.get(srcv)), al_wrap((iv - 1)))
+                                                                                                if (iv >= 1)
+                                                                                                else None
+                                                                                            )
+                                                                                            if numberp(iv)
                                                                                             else None
                                                                                         )
-                                                                                        if numberp(iv)
-                                                                                        else None
-                                                                                    )
-                                                                            )(km.get(xa_air_v_op_arg1(nth(2, args))))
-                                                                            if al_eq(xa_air_v_op_tag(nth(2, args)), sym("var"))
+                                                                                )(km.get(xa_air_v_op_arg1(nth(2, args))))
+                                                                                if al_eq(xa_air_v_op_tag(nth(2, args)), sym("var"))
+                                                                                else None
+                                                                            )
+                                                                            if al_num_eq(head(agm.get(srcv)), 19)
                                                                             else None
                                                                         )
                                                                         if (not (agm.get(srcv) is None))
@@ -7983,46 +8129,56 @@ def xa_be_wasm_spec_f64_fns(fns, cmod, st0, acc):
                                                                 (
                                                                     lambda km:
                                                                         (
-                                                                            lambda gs:
+                                                                            lambda adtp0:
                                                                                 (
-                                                                                    lambda fg_eff:
+                                                                                    lambda adtp:
                                                                                         (
-                                                                                            lambda ag_eff:
+                                                                                            lambda gs:
                                                                                                 (
-                                                                                                    lambda nvp0:
+                                                                                                    lambda fg_eff:
                                                                                                         (
-                                                                                                            lambda nvp:
+                                                                                                            lambda ag_eff:
                                                                                                                 (
-                                                                                                                    lambda nm0:
+                                                                                                                    lambda nvp0:
                                                                                                                         (
-                                                                                                                            lambda nm:
-                                                                                                                                xa_air_mk_fn(
-                                                                                                                                    xa_air_fn_name(fn),
-                                                                                                                                    xa_air_fn_params(fn),
-                                                                                                                                    xa_air_fn_rets(fn),
-                                                                                                                                    xa_air_fn_effects(fn),
-                                                                                                                                    xa_air_fn_caps(fn),
-                                                                                                                                    xa_be_wasm_spec_f64_blks(blks, 0, nb, reach, fg_eff, nm, None),
-                                                                                                                                    xa_air_fn_valtbl(fn),
-                                                                                                                                    xa_air_fn_valord(fn),
-                                                                                                                                    xa_air_fn_blkidx(fn),
-                                                                                                                                    xa_air_fn_attrs(fn)
-                                                                                                                                )
-                                                                                                                        )(xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), fg_eff, nm0))
-                                                                                                                )(xa_be_wasm_nm_blks(blks, 0, nb, reach, nvp, km, ag_eff, nth(1, st)))
+                                                                                                                            lambda nvp:
+                                                                                                                                (
+                                                                                                                                    lambda nm0:
+                                                                                                                                        (
+                                                                                                                                            lambda nm:
+                                                                                                                                                xa_air_mk_fn(
+                                                                                                                                                    xa_air_fn_name(fn),
+                                                                                                                                                    xa_air_fn_params(fn),
+                                                                                                                                                    xa_air_fn_rets(fn),
+                                                                                                                                                    xa_air_fn_effects(fn),
+                                                                                                                                                    xa_air_fn_caps(fn),
+                                                                                                                                                    xa_be_wasm_spec_f64_blks(blks, 0, nb, reach, fg_eff, nm, None),
+                                                                                                                                                    xa_air_fn_valtbl(fn),
+                                                                                                                                                    xa_air_fn_valord(fn),
+                                                                                                                                                    xa_air_fn_blkidx(fn),
+                                                                                                                                                    xa_air_fn_attrs(fn)
+                                                                                                                                                )
+                                                                                                                                        )(xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), fg_eff, nm0))
+                                                                                                                                )(xa_be_wasm_nm_blks(blks, 0, nb, reach, nvp, km, ag_eff, nth(1, st)))
+                                                                                                                        )((
+                                                                                                                                nvp0
+                                                                                                                                if al_num_eq(al_len(nvp0), 0)
+                                                                                                                                else xa_be_wasm_bparam_nvps(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), nvp0)
+                                                                                                                            ))
+                                                                                                                )(xa_be_wasm_num_vec_params(fn, cmod))
                                                                                                         )((
-                                                                                                                nvp0
-                                                                                                                if al_num_eq(al_len(nvp0), 0)
-                                                                                                                else xa_be_wasm_bparam_nvps(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), nvp0)
+                                                                                                                {}
+                                                                                                                if al_num_eq(al_len(tail(gs)), 0)
+                                                                                                                else xa_be_wasm_ag_loop(blks, nb, entry, reach, nth(1, rcfg), tail(gs), map_put({}, entry, {}))
                                                                                                             ))
-                                                                                                )(xa_be_wasm_num_vec_params(fn, cmod))
-                                                                                        )((
-                                                                                                {}
-                                                                                                if al_num_eq(al_len(tail(gs)), 0)
-                                                                                                else xa_be_wasm_ag_loop(blks, nb, entry, reach, nth(1, rcfg), tail(gs), map_put({}, entry, {}))
-                                                                                            ))
-                                                                                )(xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), head(gs)))
-                                                                        )(xa_be_wasm_seed_num_guards(blks, 0, nb, entry, reach, nth(0, rcfg), st0, lm, {}, {}))
+                                                                                                )(xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), head(gs)))
+                                                                                        )(xa_be_wasm_seed_num_guards(blks, 0, nb, entry, reach, nth(0, rcfg), st0, lm, adtp, {}, {}))
+                                                                                )((
+                                                                                        adtp0
+                                                                                        if al_num_eq(al_len(adtp0), 0)
+                                                                                        else xa_be_wasm_prop_adt_vars(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), adtp0)
+                                                                                    ))
+                                                                        )(xa_be_wasm_adt_params(fn, cmod))
                                                                 )(tail(tl))
                                                         )(xa_be_wasm_bparam_tag_loads(blks, 0, nb, reach, nth(0, rcfg), nth(2, rcfg), head(tl)))
                                                 )(xa_be_wasm_collect_tag_loads_blks(blks, 0, nb, reach, {}, {}))

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 61 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 62 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2368,6 +2368,198 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   );
 }
 
+/// Verify `xa-be-a64-cold-call-sw` never clobbers a later entry-copy source register (`x1..x7`)
+/// when remapping an earlier callee-saved register (e.g. `(mov-rr 19 0) (mov-rr 20 7)`).
+[[nodiscard]] AlVal xa_be_a64_ccsw_ec_clobber_selftest() {
+  const auto fr2 = std::vector<AlVal>{
+    al_sym("a64-frame"),
+    nullptr,
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    nullptr,
+    sexp(al_cons("x19", int64_t{-16}), al_cons("x20", int64_t{-24})),
+    nullptr,
+    nullptr,
+    nullptr,
+    int64_t{-48},
+    int64_t{-64},
+    int64_t{-80},
+    int64_t{-96},
+    int64_t{32},
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    nullptr,
+    int64_t{24},
+    nullptr,
+    int64_t{0},
+    nullptr,
+  };
+  const auto fr3 = std::vector<AlVal>{
+    al_sym("a64-frame"),
+    nullptr,
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    nullptr,
+    sexp(
+      al_cons("x19", int64_t{-16}),
+      al_cons("x20", int64_t{-24}),
+      al_cons("x21", int64_t{-32})
+    ),
+    nullptr,
+    nullptr,
+    nullptr,
+    int64_t{-48},
+    int64_t{-64},
+    int64_t{-80},
+    int64_t{-96},
+    int64_t{32},
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    nullptr,
+    int64_t{32},
+    nullptr,
+    int64_t{0},
+    nullptr,
+  };
+  const auto body = sexp(
+    sexp(al_sym("add-i"), int64_t{8}, int64_t{1}, int64_t{1}),
+    sexp(al_sym("add-i"), int64_t{9}, int64_t{2}, int64_t{1}),
+    sexp(al_sym("add-i"), int64_t{10}, int64_t{3}, int64_t{1}),
+    sexp(al_sym("add-i"), int64_t{11}, int64_t{4}, int64_t{1}),
+    sexp(al_sym("add-i"), int64_t{12}, int64_t{4}, int64_t{2}),
+    sexp(al_sym("add-r"), int64_t{13}, int64_t{8}, int64_t{9}),
+    sexp(al_sym("add-r"), int64_t{14}, int64_t{10}, int64_t{11}),
+    sexp(al_sym("add-r"), int64_t{15}, int64_t{12}, int64_t{13}),
+    sexp(al_sym("add-r"), int64_t{0}, int64_t{14}, int64_t{15}),
+    sexp(al_sym("cbnz"), int64_t{1}, int64_t{99})
+  );
+  const auto ir2 = xa_append_fast(
+    sexp(
+      sexp(al_sym("lbl"), "ccsw_ec2"),
+      sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+      sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+      sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+      sexp(al_sym("stur-x"), int64_t{31}, int64_t{29}, int64_t{-8}),
+      sexp(al_sym("stur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+      sexp(al_sym("stur-x"), int64_t{20}, int64_t{29}, int64_t{-24}),
+      sexp(al_sym("mov-rr"), int64_t{19}, int64_t{0}),
+      sexp(al_sym("mov-rr"), int64_t{20}, int64_t{7})
+    ),
+    xa_append_fast(
+      body,
+      sexp(
+        sexp(al_sym("add-r"), int64_t{0}, int64_t{19}, int64_t{20}),
+        sexp(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224}),
+        sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+        sexp(al_sym("ldur-x"), int64_t{20}, int64_t{29}, int64_t{-24}),
+        sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+        sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+        sexp(al_sym("ret")),
+        sexp(al_sym("lbl"), int64_t{99}),
+        sexp(al_sym("mov-rr"), int64_t{0}, int64_t{19}),
+        sexp(al_sym("mov-rr"), int64_t{1}, int64_t{20}),
+        sexp(al_sym("bl"), "rt_add2"),
+        sexp(al_sym("add-r"), int64_t{0}, int64_t{0}, int64_t{19}),
+        sexp(al_sym("add-r"), int64_t{0}, int64_t{0}, int64_t{20}),
+        sexp(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224}),
+        sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+        sexp(al_sym("ldur-x"), int64_t{20}, int64_t{29}, int64_t{-24}),
+        sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+        sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+        sexp(al_sym("ret"))
+      )
+    )
+  );
+  const auto out2 = xa_be_a64_cold_call_sw(ir2, fr2, nullptr, nullptr, nullptr, xa_cmod_new());
+  const auto ok2 = al_and(
+    xa_be_a64_ir_has_exact_op_p(out2, sexp(al_sym("mov-rr"), int64_t{6}, int64_t{0})),
+    [&]() -> AlVal {
+      return al_and(
+        (!(al_truthy(xa_be_a64_ir_has_exact_op_p(out2, sexp(al_sym("mov-rr"), int64_t{7}, int64_t{0}))))),
+        [&]() -> AlVal {
+          return al_and(
+            (!(al_truthy(xa_be_a64_ir_has_exact_op_p(out2, sexp(al_sym("mov-rr"), int64_t{6}, int64_t{7}))))),
+            [&]() -> AlVal {
+              return xa_be_a64_ir_has_exact_op_p(
+                out2,
+                sexp(al_sym("add-r"), int64_t{0}, int64_t{6}, int64_t{7})
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+  const auto ir3 = xa_append_fast(
+    sexp(
+      sexp(al_sym("lbl"), "ccsw_ec3"),
+      sexp(al_sym("stp-pre"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{-2}),
+      sexp(al_sym("mov-rr"), int64_t{29}, int64_t{31}),
+      sexp(al_sym("sub-i"), int64_t{31}, int64_t{31}, int64_t{32}),
+      sexp(al_sym("stur-x"), int64_t{31}, int64_t{29}, int64_t{-8}),
+      sexp(al_sym("stur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+      sexp(al_sym("stur-x"), int64_t{20}, int64_t{29}, int64_t{-24}),
+      sexp(al_sym("stur-x"), int64_t{21}, int64_t{29}, int64_t{-32}),
+      sexp(al_sym("mov-rr"), int64_t{19}, int64_t{0}),
+      sexp(al_sym("mov-rr"), int64_t{20}, int64_t{7}),
+      sexp(al_sym("mov-rr"), int64_t{21}, int64_t{7})
+    ),
+    xa_append_fast(
+      body,
+      sexp(
+        sexp(al_sym("add-r"), int64_t{0}, int64_t{19}, int64_t{20}),
+        sexp(al_sym("add-r"), int64_t{0}, int64_t{0}, int64_t{21}),
+        sexp(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224}),
+        sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+        sexp(al_sym("ldur-x"), int64_t{20}, int64_t{29}, int64_t{-24}),
+        sexp(al_sym("ldur-x"), int64_t{21}, int64_t{29}, int64_t{-32}),
+        sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+        sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+        sexp(al_sym("ret")),
+        sexp(al_sym("lbl"), int64_t{99}),
+        sexp(al_sym("mov-rr"), int64_t{0}, int64_t{19}),
+        sexp(al_sym("mov-rr"), int64_t{1}, int64_t{20}),
+        sexp(al_sym("bl"), "rt_add2"),
+        sexp(al_sym("add-r"), int64_t{0}, int64_t{0}, int64_t{21}),
+        sexp(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224}),
+        sexp(al_sym("ldur-x"), int64_t{19}, int64_t{29}, int64_t{-16}),
+        sexp(al_sym("ldur-x"), int64_t{20}, int64_t{29}, int64_t{-24}),
+        sexp(al_sym("ldur-x"), int64_t{21}, int64_t{29}, int64_t{-32}),
+        sexp(al_sym("mov-rr"), int64_t{31}, int64_t{29}),
+        sexp(al_sym("ldp-post"), int64_t{29}, int64_t{30}, int64_t{31}, int64_t{2}),
+        sexp(al_sym("ret"))
+      )
+    )
+  );
+  const auto out3 = xa_be_a64_cold_call_sw(ir3, fr3, nullptr, nullptr, nullptr, xa_cmod_new());
+  const auto ok3 = al_and(
+    (!(al_truthy(xa_be_a64_ir_has_exact_op_p(out3, sexp(al_sym("mov-rr"), int64_t{7}, int64_t{0}))))),
+    [&]() -> AlVal {
+      return al_and(
+        xa_be_a64_ir_has_exact_op_p(out3, sexp(al_sym("mov-rr"), int64_t{6}, int64_t{0})),
+        [&]() -> AlVal {
+          return xa_be_a64_ir_has_exact_op_p(out3, sexp(al_sym("mov-rr"), int64_t{5}, int64_t{7}));
+        }
+      );
+    }
+  );
+  return al_and(ok2, [&]() -> AlVal { return ok3; });
+}
+
 /// Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 /// full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 [[nodiscard]] AlVal xa_be_a64_selftest() {
@@ -2509,6 +2701,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     al_truthy(xa_be_a64_cmp0_tst_selftest()) &&
     al_truthy(xa_be_a64_shcmp_reuse_selftest()) &&
     al_truthy(xa_be_a64_r12_selftest()) &&
+    al_truthy(xa_be_a64_ccsw_ec_clobber_selftest()) &&
     al_is_str(xa_be_a64_leaf_selftest()) &&
     al_is_null(al_head(bad_chk)) &&
     al_is_null(al_head(bad_big)) &&

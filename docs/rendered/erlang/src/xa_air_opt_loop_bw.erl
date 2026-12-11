@@ -75,16 +75,26 @@ xa_air_opt_bw_lin(A, Cx, K, D) ->
                         true -> xa_air_opt_bw_lin(al_nth(1, As), Cx, (K + C0), al_wrap((D + 1)));
                         false -> case ((Op =:= "l.sub") andalso is_number(C1) andalso al_truthy(xa_air_opt_licm_var_p(al_nth(0, As)))) of
                             true -> xa_air_opt_bw_lin(al_nth(0, As), Cx, (K - C1), al_wrap((D + 1)));
-                            false -> case ((Op =:= "l.val.bits") andalso
-                                (N =:= 1) andalso
-                                al_truthy(xa_air_opt_bw_tag0_fw_p(al_nth(0, As), Cx))) of
-                                true -> xa_air_opt_bw_lin(al_car(xa_air_opt_loop_def_args(al_nth(0, As), Cx)), Cx, K, al_wrap((D + 1)));
-                                false -> case ((Op =:= "l.val.bits") andalso
-                                    (N =:= 1) andalso
-                                    al_truthy(xa_air_opt_licm_var_p(al_nth(0, As))) andalso
-                                    al_truthy(xa_air_opt_bw_nonptr_p(al_nth(1, al_nth(0, As)), Cx))) of
-                                    true -> xa_air_opt_bw_lk([bits, al_nth(1, al_nth(0, As))], K);
-                                    false -> xa_air_opt_bw_lk(al_nth(1, A), K)
+                            false -> case ((Op =:= "l.or") andalso
+                                is_number(C1) andalso
+                                al_truthy(xa_air_opt_or_disjoint_p(al_nth(0, As), C1, Cx))) of
+                                true -> xa_air_opt_bw_lin(al_nth(0, As), Cx, (K + C1), al_wrap((D + 1)));
+                                false -> case ((Op =:= "l.or") andalso
+                                    is_number(C0) andalso
+                                    al_truthy(xa_air_opt_or_disjoint_p(al_nth(1, As), C0, Cx))) of
+                                    true -> xa_air_opt_bw_lin(al_nth(1, As), Cx, (K + C0), al_wrap((D + 1)));
+                                    false -> case ((Op =:= "l.val.bits") andalso
+                                        (N =:= 1) andalso
+                                        al_truthy(xa_air_opt_bw_tag0_fw_p(al_nth(0, As), Cx))) of
+                                        true -> xa_air_opt_bw_lin(al_car(xa_air_opt_loop_def_args(al_nth(0, As), Cx)), Cx, K, al_wrap((D + 1)));
+                                        false -> case ((Op =:= "l.val.bits") andalso
+                                            (N =:= 1) andalso
+                                            al_truthy(xa_air_opt_licm_var_p(al_nth(0, As))) andalso
+                                            al_truthy(xa_air_opt_bw_nonptr_p(al_nth(1, al_nth(0, As)), Cx))) of
+                                            true -> xa_air_opt_bw_lk([bits, al_nth(1, al_nth(0, As))], K);
+                                            false -> xa_air_opt_bw_lk(al_nth(1, A), K)
+                                        end
+                                    end
                                 end
                             end
                         end

@@ -4877,6 +4877,56 @@ private fun xaBeA64PeepRunR6G7(cfg: Any?, safeSlotMin: Any?, fpdEnv: Any?, copyM
                 Pair(ins, acc)
             )
         }
+        "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fmadd-d", "fmsub-d", "fmov-dd", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmadd-s", "fmsub-s", "fmov-ss", "fcvt-ds", "fcvt-sd" -> {
+            when {
+                (op == "fmov-dd" && nth(1L, ins) == nth(2L, ins)) -> {
+                    return xaBeA64PeepRunR6(
+                        r1, cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, null, extM, kt,
+                        cmpSig, mvclrP, edgeM, acc
+                    )
+                }
+                else -> {
+                    val fret = xaBeA64PeepTryFpRetarget(ins, r1)
+                    if (fret != null) {
+                        return xaBeA64PeepRunR6(
+                            Pair(fret, r1.second),
+                            cfg,
+                            safeSlotMin,
+                            fpdEnv,
+                            fpd1,
+                            copyM,
+                            andM,
+                            slotM,
+                            null,
+                            extM,
+                            kt,
+                            cmpSig,
+                            mvclrP,
+                            edgeM,
+                            acc
+                        )
+                    } else {
+                        return xaBeA64PeepRunR6(
+                            r1,
+                            cfg,
+                            safeSlotMin,
+                            fpdEnv,
+                            fpd1,
+                            copyM,
+                            andM,
+                            slotM,
+                            null,
+                            extM,
+                            kt,
+                            cmpSig,
+                            mvclrP,
+                            edgeM,
+                            Pair(ins, acc)
+                        )
+                    }
+                }
+            }
+        }
         else -> {
             return xaBeA64PeepRunR6(
                 r1,

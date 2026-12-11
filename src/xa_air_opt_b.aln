@@ -1516,3 +1516,49 @@
           fn
           (let ((nfn (xa-air-opt-rebuild-fn-bi fn (xa-air-opt-h-merge-blks blocks 0 nb edits nil) blkidx)))
             (if (nth 1 res) (xa-air-opt-l-cfg-dce nfn) nfn)))))))
+
+;; True when integer operand `y` has proven 3 trailing zero bits (multiple of 8: `l.val.bits` of a proven `(fix)` val,
+;; `l.shl` by >= 3, or `l.and` with a mask divisible by 8).
+(def xa-air-opt-tag0-i64-p (y fx)
+  (if (not (xa-air-opt-licm-var-p y))
+    nil
+    (let* ((op (xa-air-opt-loop-def-op y fx))
+           (as (xa-air-opt-loop-def-args y fx))
+           (n (xa-list-len as)))
+      (cond
+        ((and (equal op "l.val.bits") (fx= n 1) (xa-air-opt-licm-var-p (nth 0 as)))
+         (xa-air-opt-tags-has-p (xa-air-opt-licm-facts-of (nth 1 (nth 0 as)) (vec-ref fx 2)) "fix"))
+        ((and (equal op "l.shl") (fx= n 2))
+         (let ((k (xa-air-opt-loop-imm (nth 1 as)))) (and (numberp k) (fx>= k 3) (fx<= k 60))))
+        ((and (equal op "l.and") (fx= n 2))
+         (let ((k1 (xa-air-opt-loop-imm (nth 1 as))) (k0 (xa-air-opt-loop-imm (nth 0 as))))
+           (or (and (numberp k1) (fx= (mod k1 8) 0))
+               (and (numberp k0) (fx= (mod k0 8) 0)))))
+        (t nil)))))
+
+;; Exact low 20 bits of integer `m` (fixnum or BigInt) in `[0, 1048576)` for two's-complement bit-disjointness checks.
+(def xa-air-opt-low20 (m)
+  (let ((r (mod m 1048576)))
+    (if (< r 0) (+ r 1048576) r)))
+
+;; True when integer operand `x` has proven 0 bits wherever non-negative constant `c` (< 2^20) has 1 bits
+;; (`x = l.shl y s` with `c < 2^(s + (3 if y is multiple of 8))`, or `x = l.and _ m` with `(m & c) == 0`),
+;; so `(l.or x c) === (l.add x c)` with zero carry or overflow.
+(def xa-air-opt-or-disjoint-p (x c fx)
+  (if (or (not (numberp c)) (< c 0) (>= c 1048576) (not (xa-air-opt-licm-var-p x)))
+    nil
+    (let* ((op (xa-air-opt-loop-def-op x fx))
+           (args (xa-air-opt-loop-def-args x fx))
+           (n (xa-list-len args))
+           (k1 (if (fx= n 2) (xa-air-opt-loop-imm (nth 1 args)) nil))
+           (k0 (if (fx= n 2) (xa-air-opt-loop-imm (nth 0 args)) nil)))
+      (cond
+        ((and (equal op "l.shl") (numberp k1) (fx>= k1 1) (fx<= k1 20))
+         (let* ((extra (if (xa-air-opt-tag0-i64-p (nth 0 args) fx) 3 0))
+                (tz (fx+ k1 extra)))
+           (< c (fxshl 1 (if (fx> tz 20) 20 tz)))))
+        ((and (equal op "l.and") (numberp k1))
+         (fx= (fxand (xa-air-opt-low20 k1) c) 0))
+        ((and (equal op "l.and") (numberp k0))
+         (fx= (fxand (xa-air-opt-low20 k0) c) 0))
+        (t nil)))))

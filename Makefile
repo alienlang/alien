@@ -1402,7 +1402,7 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 # 100% #print axioms, mutation tests, scalar parity, AOSW1 negative manifests, T0/T1/T1-Enc 0 B modularity).
 # FAILS, exit 1, if lean is missing.
 # AlienKey Vault Lean 4 files (bench/verify/vault/*; zero edits in bench/verify/os/).
-VAULT_LEAN_FILES := bench/verify/vault/OsVaultExtracted.lean bench/verify/vault/OsVaultLockDag.lean bench/verify/vault/AlienOsVaultCert.lean bench/verify/vault/OsVaultSafety.lean bench/verify/vault/OsVaultObligations.lean bench/verify/vault/OsVaultSmExtracted.lean bench/verify/vault/OsVaultStateSafety.lean bench/verify/vault/OsVaultV2Extracted.lean bench/verify/vault/OsVaultV2Safety.lean bench/verify/vault/OsVaultV2SmExtracted.lean bench/verify/vault/OsVaultV2StateSafety.lean bench/verify/vault/OsVaultPqExtracted.lean bench/verify/vault/OsVaultPqSafety.lean
+VAULT_LEAN_FILES := bench/verify/vault/OsVaultExtracted.lean bench/verify/vault/OsVaultLockDag.lean bench/verify/vault/AlienOsVaultCert.lean bench/verify/vault/OsVaultSafety.lean bench/verify/vault/OsVaultObligations.lean bench/verify/vault/OsVaultSmExtracted.lean bench/verify/vault/OsVaultStateSafety.lean bench/verify/vault/OsVaultV2Extracted.lean bench/verify/vault/OsVaultV2Safety.lean bench/verify/vault/OsVaultV2SmExtracted.lean bench/verify/vault/OsVaultV2StateSafety.lean bench/verify/vault/OsVaultPqExtracted.lean bench/verify/vault/OsVaultPqSafety.lean bench/verify/vault/OsVaultExtExtracted.lean bench/verify/vault/OsVaultExtSafety.lean
 
 # Run AlienKey Vault tests (Lean-free fast path: witnesses, ABI/policy codecs, 44 mutants, 0 B modularity).
 test-os-vault: build/alien-compiler build/alien build/alien-lean build/alien-run
@@ -1498,6 +1498,9 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	"$$td/tpm_sim_test"; \
 	build/alien --acr -O2 --lib-dir lib --file tests/run_os_bpk_m5_tpm_sim_test.aln --out-elf "$$td/m5_tpm_sim_test"; \
 	"$$td/m5_tpm_sim_test"; \
+	build/alien --acr -O2 --lib-dir lib --file tests/run_os_bpk_ota_tls_test.aln --out-elf "$$td/ota_tls_test"; \
+	"$$td/ota_tls_test"; \
+	build/alien-run --lib-dir lib tests/run_os_bpk_real_validation_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_kvm_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_spine_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_m5_test.aln; \
@@ -1575,16 +1578,19 @@ test-os-wasm: build/alien-compiler build/alien build/alien-run
 	if command -v node >/dev/null 2>&1; then ALIEN_OS_DIST="$$d" node tests/web/os_wasm_e2e_test.mjs; else echo "[SKIP] tests/web/os_wasm_e2e_test.mjs: node not found"; fi
 
 # Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
-# OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean: 0-drift re-extraction from lib/os_net_access.aln,
+# OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean, bench/verify/os/OsNetWlV4CompExtracted.lean,
+# bench/verify/os/OsNetWlV4CompSafety.lean: 0-drift re-extraction from lib/os_net_access.aln and lib/os_whole_wl_v4_access.aln,
 # byte-exact certificate freshness, N17 AlienFS provenance bridge, lean -DwarningAsError=true, 100% #print axioms,
-# mutation tests, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW,
-# HTTP/1.1, host TLS/TCP, T2 host-loop, and modularity checks). FAILS, exit 1, if lean is missing.
+# mutation tests, constant-time lib/crypto_wl.aln --ct-check-all, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP,
+# DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, and modularity checks). FAILS, exit 1, if lean is missing.
 verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-ir-verify --lib-dir lib --file lib/crypto_wl.aln --ct-check-all; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_composition_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_net_ble_v4_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wpa3_v4_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_failover_test.aln; \
@@ -1630,6 +1636,7 @@ test-aliennet: build/alien-compiler build/alien build/alien-run build/alien-ir-v
 	build/alien-run --lib-dir lib tests/run_os_net_wl_failover_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_e2e_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_v4_composition_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_wl_parity_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_fuzz_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_wl_lab_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \

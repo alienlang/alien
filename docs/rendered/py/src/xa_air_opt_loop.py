@@ -1493,8 +1493,8 @@ def xa_air_opt_loop_lin_str(l, y, lp, fx):
         return None
 
 # Linear form (s S ts c) of `i64` operand `a` over IV base B (`b` 'u: untagged, 'x: raw tagged bits): s*B (times the
-# invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts and
-# constant multiples, and a pure multiple of B times one invariant operand (an FFT twiddle `j * step`); else nil.
+# invariant stride S) + sum of k*t over the invariant terms (k . t) of ts + c, through sums, differences, shifts,
+# disjoint-bit `l.or`, and constant multiples, and a pure multiple of B times one invariant operand; else nil.
 def xa_air_opt_loop_lin(a, b, lp, iv, fx, d: int):
     op = xa_air_opt_loop_def_op(a, fx)
     args = xa_air_opt_loop_def_args(a, fx)
@@ -1517,6 +1517,10 @@ def xa_air_opt_loop_lin(a, b, lp, iv, fx, d: int):
         return None
     elif (al_equal(op, "l.add") or al_equal(op, "l.sub")):
         return xa_air_opt_loop_lin_add(xa_air_opt_loop_lin1(x, b, lp, iv, fx, d), xa_air_opt_loop_lin1(y, b, lp, iv, fx, d), (1 if al_equal(op, "l.add") else -1))
+    elif (al_equal(op, "l.or") and numberp(ky) and al_truthy(xa_air_opt_or_disjoint_p(x, ky, fx))):
+        return xa_air_opt_loop_lin_add(xa_air_opt_loop_lin1(x, b, lp, iv, fx, d), xa_air_opt_loop_lin_mk(0, None, None, ky), 1)
+    elif (al_equal(op, "l.or") and numberp(kx) and al_truthy(xa_air_opt_or_disjoint_p(y, kx, fx))):
+        return xa_air_opt_loop_lin_add(xa_air_opt_loop_lin1(y, b, lp, iv, fx, d), xa_air_opt_loop_lin_mk(0, None, None, kx), 1)
     elif (al_equal(op, "l.shl") and numberp(ky) and (ky >= 0) and (ky <= 20)):
         return xa_air_opt_loop_lin_add([0, None, None, 0], xa_air_opt_loop_lin1(x, b, lp, iv, fx, d), al_wrap((1 << (ky & 63))))
     elif (not al_equal(op, "l.mul")):
