@@ -24,16 +24,19 @@ static inline float ampk_neon_f16_to_f32(uint16_t h) {
 
 /* Narrow n binary32 values to little-endian binary16 via baseline ARMv8-A fcvtn (RNE, 0-ULP
  * bit-exact with ampk_f32_to_f16 for all finite in-range values). Rejects NaN, +-Inf, and
- * binary16 overflow (|x| >= 65520) with AMPK_ERR_NONFINITE. */
+ * binary16 overflow (|x| >= 65520, i.e. raw |bits| >= 0x477FF000) on input bits BEFORE fcvtn
+ * so FPCR.AHP=1 or FPCR.RZ can never silently accept NaN or overflow (defense in depth). */
 static inline int ampk_neon_store_f16_row(const float *src, uint8_t *dst, uint32_t n) {
     uint32_t j = 0u;
-    const uint16x4_t exp_mask = vdup_n_u16(0x7C00u);
+    const uint32x4_t abs_mask = vdupq_n_u32(0x7FFFFFFFu);
+    const uint32x4_t ovf_lim = vdupq_n_u32(0x477FF000u);
     for (; j + 4u <= n; j += 4u) {
-        uint16x4_t h4 = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(src + j)));
-        uint16x4_t bad = vceq_u16(vand_u16(h4, exp_mask), exp_mask);
-        if (__builtin_expect(vget_lane_u64(vreinterpret_u64_u16(bad), 0) != 0u, 0)) {
+        float32x4_t vx = vld1q_f32(src + j);
+        uint32x4_t bad = vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(vx), abs_mask), ovf_lim);
+        if (__builtin_expect(vmaxvq_u32(bad) != 0u, 0)) {
             return AMPK_ERR_NONFINITE;
         }
+        uint16x4_t h4 = vreinterpret_u16_f16(vcvt_f16_f32(vx));
         uint16_t tmp[4];
         vst1_u16(tmp, h4);
         AMPK_MEMCPY(dst + 2u * j, tmp, 8u);

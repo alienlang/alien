@@ -534,7 +534,11 @@ static int exec_rope(const ampk_model *m, const uint32_t *v, uint32_t n_heads, u
 }
 
 /* Write one KV head row `src` (length hd) into Region 3 or ENCODER_KV at `dst` in F16 or Q8_0
- * (Section 5.7 check point 4). */
+ * (Section 5.7 check point 4). Note on error-path partial writes: when kv_fmt == AMPK_DT_F16
+ * encounters a non-finite or overflow element, ampk_store_f16_row may have written valid prefix
+ * elements/4-lane blocks to the uncommitted row at `dst` before returning AMPK_ERR_NONFINITE;
+ * this is unobservable because STEP poisons the model with committed_pos unchanged (Section 7.2)
+ * and Whisper audio_encode invalidates encoder_kv via fail_audio_encode_reset. */
 int ampk_store_kv_row(const ampk_model *m, const float *src, uint8_t *dst, uint32_t hd, uint32_t kv_fmt) {
     if (kv_fmt == AMPK_DT_F16) {
         return ampk_store_f16_row(src, dst, hd);

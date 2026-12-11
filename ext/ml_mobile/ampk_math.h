@@ -656,7 +656,8 @@ static inline float32x4_t ampk_silu_f32x4_fast(float32x4_t x) {
     return vmulq_f32(x, vdivq_f32(num, vaddq_f32(one, e)));
 }
 
-/* Total 4-wide 0-ULP binary32 SiLU (bit-identical to ampk_silu_f32 on all inputs). */
+/* Total 4-wide 0-ULP binary32 SiLU (bit-identical to ampk_silu_f32 on all non-NaN inputs;
+ * NaN payload propagation is target-defined and rejected by ampk_silu_swiglu_row_f32). */
 static inline float32x4_t ampk_silu_f32x4(float32x4_t x) {
     uint32x4_t ax = vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x7FFFFFFFu));
     if (__builtin_expect(vmaxvq_u32(vcgeq_u32(ax, vdupq_n_u32(0x42AE0000u))) != 0u, 0)) {
@@ -706,7 +707,8 @@ static inline v128_t ampk_silu_f32x4_fast(v128_t x) {
     return wasm_f32x4_mul(x, wasm_f32x4_div(num, wasm_f32x4_add(one, e)));
 }
 
-/* Total 4-wide 0-ULP binary32 SiLU (bit-identical to ampk_silu_f32 on all inputs). */
+/* Total 4-wide 0-ULP binary32 SiLU (bit-identical to ampk_silu_f32 on all non-NaN inputs;
+ * NaN payload propagation is target-defined and rejected by ampk_silu_swiglu_row_f32). */
 static inline v128_t ampk_silu_f32x4(v128_t x) {
     v128_t ax = wasm_v128_and(x, wasm_i32x4_splat(0x7FFFFFFF));
     if (__builtin_expect(wasm_v128_any_true(wasm_u32x4_ge(ax, wasm_i32x4_splat(0x42AE0000))), 0)) {

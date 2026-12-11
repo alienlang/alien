@@ -98,10 +98,11 @@ static ampk_metal_envelope generous_env(void) {
 static ampk_metal_ftz_params valid_ftz_params(void) {
     ampk_metal_ftz_params p;
     memset(&p, 0, sizeof(p));
-    p.input_daz = 0u;
-    p.tininess_rule = AMPK_FTZ_TINY_AFTER_ROUNDING_IEEE;
-    p.compare_daz = 0u;
-    p.daz_sign = AMPK_FTZ_SIGN_NA;
+    /* Matches Apple Silicon Metal 3.2 (MTLMathModeSafe) hardware FTZ 5-tuple. */
+    p.input_daz = 1u;
+    p.tininess_rule = AMPK_FTZ_TINY_BEFORE_ROUNDING;
+    p.compare_daz = 1u;
+    p.daz_sign = AMPK_FTZ_SIGN_SIGNED;
     p.ftz_sign = AMPK_FTZ_SIGN_SIGNED;
     return p;
 }
@@ -130,24 +131,6 @@ static uint64_t default_metal_allow(void) {
     return 64ull * 1024ull * 1024ull;
 #else
     return 16ull * 1024ull * 1024ull;
-#endif
-}
-
-/* On live Apple Silicon macOS (FTZ hardware), STRICT passes Step 4 selection and Step 9 device
- * binding, then fails Step 9's hardware subnormal probe (AMPK_MTL_REJ_PROBE) rather than activating
- * FTZ_V1; on Linux stubs (and any non-FTZ GPU), STRICT activates directly. */
-static int check_strict_open_result(ampk_model *m) {
-    ampk_metal_open_stats st;
-    if (ampk_metal_open_stats_get(m, &st) != AMPK_OK) return 0;
-#if defined(__APPLE__)
-    if (st.active == 1u) {
-        return ampk_metal_active_profile(m) == AMPK_MTL_PROF_STRICT && st.profile == AMPK_MTL_PROF_STRICT;
-    }
-    return ampk_metal_active_profile(m) == AMPK_MTL_PROF_NONE &&
-           st.object_created == 1u && st.fallback_reason == AMPK_MTL_REJ_PROBE;
-#else
-    return ampk_metal_active_profile(m) == AMPK_MTL_PROF_STRICT &&
-           st.active == 1u && st.profile == AMPK_MTL_PROF_STRICT;
 #endif
 }
 
@@ -206,6 +189,27 @@ static int check_ledger_eq(uint64_t want_b, uint64_t want_cg) {
     uint64_t rb = 1u, rcg = 1u;
     ampk_test_ledger_totals(&rb, &rcg);
     return rb == want_b && rcg == want_cg;
+}
+
+/* Deterministic STRICT expectation: on Apple Silicon (FTZ hardware), STRICT passes Step 4 selection
+ * and Step 9 device binding then MUST fail closed at Step 9's subnormal probe (AMPK_MTL_REJ_PROBE)
+ * while retaining the Metal residual in the ledger; on Linux stubs (and non-arm64 hosts), STRICT
+ * MUST activate directly. */
+static int check_strict_open_result(ampk_model *m, const ampk_budget_info *cbi, const ampk_budget_info *mbi) {
+    ampk_metal_open_stats st;
+    if (ampk_metal_open_stats_get(m, &st) != AMPK_OK) return 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+    return ampk_metal_active_profile(m) == AMPK_MTL_PROF_NONE &&
+           st.active == 0u && st.profile == AMPK_MTL_PROF_NONE &&
+           st.object_created == 1u && st.fallback_reason == AMPK_MTL_REJ_PROBE &&
+           st.residual_bytes == mbi->total_bytes - cbi->total_bytes && st.residual_bytes > 0u &&
+           check_ledger_eq(mbi->total_bytes, mbi->cgroup_bytes);
+#else
+    (void)cbi;
+    (void)mbi;
+    return ampk_metal_active_profile(m) == AMPK_MTL_PROF_STRICT &&
+           st.active == 1u && st.profile == AMPK_MTL_PROF_STRICT;
+#endif
 }
 
 /* Test 1: Step 4 qualification table, unlisted OS build, unlisted device, MSL hash, 0 allowance, iOS-on-Mac. */
@@ -880,9 +884,14 @@ static int test_model_matching_and_cross_profile(const char *q_path) {
 
     /* Mac16,1 -> STRICT; Mac16,10 -> FTZ_V1; Mac16,11 -> unqualified device! */
     ampk_model *m = NULL; ampk_err err = {0, NULL}; ampk_metal_open_stats st;
+    ampk_budget_info cbi, mbi;
+    opts.backend = AMPK_BACKEND_CPU;
+    CHECK(budget_for_path(q_path, &opts, &cbi, &err) == AMPK_OK, "exact cbi");
+    opts.backend = AMPK_BACKEND_METAL_PREFERRED;
     te.device_model = "Mac16,1"; ampk_metal_test_set_env_hook(&te);
+    CHECK(budget_for_path(q_path, &opts, &mbi, &err) == AMPK_OK, "exact mbi");
     CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && m != NULL, "exact Mac16,1 open");
-    CHECK(check_strict_open_result(m), "Mac16,1 STRICT");
+    CHECK(check_strict_open_result(m, &cbi, &mbi), "Mac16,1 STRICT");
     ampk_close(m);
 
 #if defined(__APPLE__)
@@ -923,7 +932,7 @@ static int test_model_matching_and_cross_profile(const char *q_path) {
     CHECK(ampk_metal_qual_table_valid(pair_ok, 2u) == 1, "valid cross-profile pair");
     te.custom_table = pair_ok; te.custom_table_count = 2u; te.device_model = "Mac16,1";
     ampk_metal_test_set_env_hook(&te);
-    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && check_strict_open_result(m), "STRICT wins under ANY");
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && check_strict_open_result(m, &cbi, &mbi), "STRICT wins under ANY");
     ampk_close(m);
 
     /* Cross-profile negative fixtures: broad STRICT shadowing narrower FTZ_V1, differing name/family, duplicate profile. */
@@ -1019,6 +1028,7 @@ static int test_policy_profile_and_step9_bind(const char *q_path) {
     ampk_metal_test_set_env_hook(&oe);
     CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_ERR_UNSUPPORTED && g_create_calls == 0, "profile=99 rejected");
     oe.override_entry.profile = AMPK_MTL_PROF_FTZ_V1;
+    oe.override_entry.ftz.input_daz = 0u;
     oe.override_entry.ftz.daz_sign = AMPK_FTZ_SIGN_SIGNED; /* invalid when input_daz == 0 */
     ampk_metal_test_set_env_hook(&oe);
     CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_ERR_UNSUPPORTED && g_create_calls == 0, "bad ftz 5-tuple rejected");
@@ -1046,6 +1056,17 @@ static int test_policy_profile_and_step9_bind(const char *q_path) {
     CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && ampk_metal_active_profile(m) == AMPK_MTL_PROF_NONE, "Step 9 name mismatch pref");
     CHECK(ampk_metal_open_stats_get(m, &st) == AMPK_OK && st.fallback_reason == AMPK_MTL_REJ_DEVICE_BIND && st.profile == AMPK_MTL_PROF_NONE, "Step 9 name reason");
     ampk_close(m);
+#if defined(__APPLE__)
+    /* Exercise the real non-mock [dev name] / supportsFamily: binding path against live hardware. */
+    oe.has_live_device_mock = 0;
+    oe.override_entry.mtl_device_name = "Nonexistent AMPK Test GPU";
+    ampk_metal_test_set_env_hook(&oe);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && ampk_metal_active_profile(m) == AMPK_MTL_PROF_NONE, "real device bind mismatch pref");
+    CHECK(ampk_metal_open_stats_get(m, &st) == AMPK_OK && st.object_created == 1u &&
+          st.fallback_reason == AMPK_MTL_REJ_DEVICE_BIND && st.residual_bytes == allow &&
+          check_ledger_eq(mtl_bi.total_bytes, mtl_bi.cgroup_bytes), "real device bind residual");
+    ampk_close(m);
+#endif
     CHECK(check_ledger_eq(0u, 0u), "policy & step9 bind clean ledger");
     return 0;
 }

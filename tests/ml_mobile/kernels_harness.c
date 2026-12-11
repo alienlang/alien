@@ -24,7 +24,7 @@ static float g_x_static[MAX_FLOATS];
 static float g_y_static[MAX_FLOATS];
 static float g_aux0[256];
 static float g_aux1[256];
-static float g_out_f[1024];
+static float g_out_f[2080];
 static uint8_t g_w_static[MAX_BLOCKS * AMPK_Q8_0_BYTES];
 static uint8_t g_a_static[MAX_BLOCKS * AMPK_A8_32_BYTES];
 static uint8_t g_wq3[MAX_KBLOCKS * AMPK_Q6_K_Q_BYTES];
@@ -409,8 +409,22 @@ static int run_attn_rescale(cursor *c, long idx) {
     return 1;
 }
 
+/* Fill and verify 16 trailing guard floats (64 bytes) past an output float buffer. */
+static void guard_f_fill(float *p, size_t n) {
+    for (size_t i = 0; i < 16u; i++) p[n + i] = ampk_bits_f32(0xA5A5A5A5u);
+}
+
+static void guard_f_check(const float *p, size_t n, const char *tag, long idx) {
+    for (size_t i = 0; i < 16u; i++) {
+        if (ampk_f32_bits(p[n + i]) != 0xA5A5A5A5u) {
+            report(tag, idx, (uint32_t)i, 0xA5A5A5A5u);
+            break;
+        }
+    }
+}
+
 /* ROPE mode hd x_0..x_{hd-1} cos_0..cos_{half-1} sin_0..sin_{half-1} want_0..want_{hd-1}:
- * checks both out-of-place (dst != src) and in-place aliasing (dst == src) bit-exact. */
+ * checks both out-of-place (dst != src) and in-place aliasing (dst == src) bit-exact with guard canaries. */
 static int run_rope(cursor *c, long idx) {
     size_t mode, hd;
     if (!parse_dec(next_token(c), &mode) || (mode != 1u && mode != 2u)) return 0;
@@ -418,11 +432,15 @@ static int run_rope(cursor *c, long idx) {
     size_t half = hd / 2u;
     g_x = g_xb + (MAX_FLOATS - hd);
     if (!parse_floats(c, g_x, hd) || !parse_floats(c, g_aux0, half) || !parse_floats(c, g_aux1, half)) return 0;
+    guard_f_fill(g_out_f, hd);
     ampk_rope_head_f32(g_x, g_out_f, g_aux0, g_aux1, (uint32_t)hd, (uint32_t)mode);
-    /* Also check in-place aliasing dst == src in g_out_f + 512. */
-    float *inpl = g_out_f + 512u;
+    guard_f_check(g_out_f, hd, "ROPE wrote past output", idx);
+    /* Also check in-place aliasing dst == src in g_out_f + 1040 with trailing guard canaries. */
+    float *inpl = g_out_f + 1040u;
     AMPK_MEMCPY(inpl, g_x, hd * sizeof(float));
+    guard_f_fill(inpl, hd);
     ampk_rope_head_f32(inpl, inpl, g_aux0, g_aux1, (uint32_t)hd, (uint32_t)mode);
+    guard_f_check(inpl, hd, "ROPE_INPL wrote past output", idx);
     int failed = 0;
     for (size_t i = 0; i < hd; i++) {
         uint32_t want;
@@ -440,7 +458,7 @@ static int run_rope(cursor *c, long idx) {
 }
 
 /* SILU n has_up gate_0..gate_{n-1} [up_0..up_{n-1}] want_status [want_0..want_{n-1}]:
- * checks ampk_silu_swiglu_row_f32 (both SiLU and SwiGLU), plus 4-wide ampk_exp_f32x4 / ampk_silu_f32x4. */
+ * checks out-of-place & in-place ampk_silu_swiglu_row_f32 with guard canaries, plus 4-wide exp/SiLU. */
 static int run_silu(cursor *c, long idx) {
     size_t n, has_up;
     uint32_t want_status;
@@ -451,8 +469,17 @@ static int run_silu(cursor *c, long idx) {
     if (!parse_floats(c, g_x, n)) return 0;
     if (has_up && !parse_floats(c, g_y, n)) return 0;
     if (!parse_u32(next_token(c), &want_status)) return 0;
+    guard_f_fill(g_out_f, n);
     int rc = ampk_silu_swiglu_row_f32(g_x, has_up ? g_y : NULL, g_out_f, (uint32_t)n);
+    guard_f_check(g_out_f, n, "SILU wrote past output", idx);
     if ((uint32_t)rc != want_status) report("SILU status", idx, (uint32_t)rc, want_status);
+    /* Also verify in-place dst == gate (and dst == up when SwiGLU) with guard canaries. */
+    float *inpl = g_out_f + 1040u;
+    if (n > 0u) AMPK_MEMCPY(inpl, g_x, n * sizeof(float));
+    guard_f_fill(inpl, n);
+    int rc_in = ampk_silu_swiglu_row_f32(inpl, has_up ? g_y : NULL, inpl, (uint32_t)n);
+    guard_f_check(inpl, n, "SILU_INPL wrote past output", idx);
+    if ((uint32_t)rc_in != want_status) report("SILU_INPL status", idx, (uint32_t)rc_in, want_status);
     if (want_status == AMPK_OK) {
         int failed = 0;
         for (size_t i = 0; i < n; i++) {
@@ -461,6 +488,23 @@ static int run_silu(cursor *c, long idx) {
             if (!failed && ampk_f32_bits(g_out_f[i]) != want) {
                 report(has_up ? "SWIGLU" : "SILU", idx, ampk_f32_bits(g_out_f[i]), want);
                 failed = 1;
+            }
+            if (!failed && ampk_f32_bits(inpl[i]) != want) {
+                report(has_up ? "SWIGLU_INPL" : "SILU_INPL", idx, ampk_f32_bits(inpl[i]), want);
+                failed = 1;
+            }
+        }
+        if (has_up && !failed && n > 0u) {
+            AMPK_MEMCPY(inpl, g_y, n * sizeof(float));
+            guard_f_fill(inpl, n);
+            int rc_up = ampk_silu_swiglu_row_f32(g_x, inpl, inpl, (uint32_t)n);
+            guard_f_check(inpl, n, "SWIGLU_INPL_UP wrote past output", idx);
+            if (rc_up != AMPK_OK) report("SWIGLU_INPL_UP status", idx, (uint32_t)rc_up, AMPK_OK);
+            for (size_t i = 0; i < n && !failed; i++) {
+                if (ampk_f32_bits(inpl[i]) != ampk_f32_bits(g_out_f[i])) {
+                    report("SWIGLU_INPL_UP", idx, ampk_f32_bits(inpl[i]), ampk_f32_bits(g_out_f[i]));
+                    failed = 1;
+                }
             }
         }
 #if defined(__aarch64__) || defined(__wasm_simd128__)

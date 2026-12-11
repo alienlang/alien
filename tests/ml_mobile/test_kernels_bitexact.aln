@@ -874,7 +874,7 @@
            (r1 (rn/r32-add (rn/r32-mul x0 s) (rn/r32-mul x1 c))))
       (ref-rope-normal (cdr (cdr xs)) (cdr cs) (cdr ss) (cons r1 (cons r0 acc))))))
 
-;; Reference RoPE NEOX (half-split) on first half x0s and second half x1s: returns (out0 . out1).
+;; Reference RoPE NEOX (half-split) on first half x0s and second half x1s: returns flat list (out0 ++ out1).
 (def- ref-rope-neox ((x0s (list f64)) (x1s (list f64)) (cs (list f64)) (ss (list f64))
                      (a0 (list f64)) (a1 (list f64))) -> (list f64)
   (if (null cs)
@@ -919,7 +919,7 @@
          (c5 (list (rn/f32-from-bits 1065351168) 0.0 (rn/r32 0.8) (rn/r32 -0.6) 1.0))
          (s5 (list 1.0 -0.0 (rn/r32 0.6) (rn/r32 0.8) -0.0)))
     (append (list (rope-line 1 x10 c5 s5) (rope-line 2 x10 c5 s5))
-            (rope-lines-loop (list 2 4 6 8 10 14 16 18 30 32 64 128) 987654321 nil))))
+            (rope-lines-loop (list 2 4 6 8 10 14 16 18 22 30 32 64 66 98 128 130) 987654321 nil))))
 
 ;; Reference binary32 SiLU: x * sigmoid32(x).
 (def- ref-silu32 ((x f64)) -> f64 (rn/r32-mul (rn/r32 x) (rs/sigmoid32 x)))
@@ -1017,6 +1017,9 @@
                              3011510272 3011510273 939524095 939524096 947912704
                              947916800 947924992 1065353216 1065361408 1065365504 1065369600
                              1199562752 1199566847 3347046400 3347050495))
+         ;; Pure normal/zero 4-lane block so min-normal RNE tie 0x38801000 (947916800) hits Wasm SIMD128 fast path.
+         (fast-norm-ties (list 947916800 947924992 1065353216 1065361408
+                               1065365504 1065369600 1199562752 3347050495))
          (ov-l0 (list 1199566848 1065353216 0 2147483648))
          (ov-l2 (list 1065353216 2147483648 3347050496 1065353216))
          (ov-tail (list 1065353216 1065353216 1065353216 1065353216 1199566848))
@@ -1024,6 +1027,7 @@
          (nan-l3 (list 1065353216 1065353216 1065353216 4290772993)))
     (append (list (f2h4-line 0 finite-edges) (f2h4-line 1 finite-edges)
                   (f2h4-line 2 finite-edges) (f2h4-line 3 finite-edges)
+                  (f2h4-line 0 fast-norm-ties) (f2h4-line 1 fast-norm-ties)
                   (f2h4-line 0 ov-l0) (f2h4-line 1 ov-l2) (f2h4-line 2 ov-tail)
                   (f2h4-line 3 inf-l1) (f2h4-line 0 nan-l3))
             (f2h4-tail-loop (list 0 1 2 3 4 5 6 7 8 9 13 16 17 32 64) 246801357 0 nil))))
