@@ -1348,6 +1348,26 @@
           (if (null fd) nil (net/acr-tcp-close fd)))
         t))))
 
+;; Build n rapid-reset pairs (HEADERS END_HEADERS + RST_STREAM CANCEL) starting at odd stream id sid.
+(def- rapid-reset-wire ((sid i64) (n i64) (hblock str) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat (reverse acc))
+    (let ((hf (h2/acr-h2-encode-frame 1 5 sid hblock))
+          (rf (h2/acr-h2-frame-rst-stream sid 8)))
+      (rapid-reset-wire (fx+ sid 2) (fx- n 1) hblock (cons rf (cons hf acc))))))
+
+;; CVE-2023-44487 regression: rapid-reset flood must trigger GOAWAY(ENHANCE_YOUR_CALM = 11).
+(def- test-rapid-reset-flood ((port i64)) -> bool !io
+  (let* ((hp (h2/acr-h2-hpack-new 4096))
+         (enc (h2/acr-h2-hpack-encode hp
+                (list (cons ":method" "GET") (cons ":scheme" "http")
+                      (cons ":authority" "localhost") (cons ":path" "/fast/rr")) nil))
+         (burst (rapid-reset-wire 1 2050 (car enc) nil))
+         (fd (raw-open port burst))
+         (ecode (read-until-goaway fd "" 6000)))
+    (net/acr-tcp-close fd)
+    (check "rapid-reset flood triggers GOAWAY(ENHANCE_YOUR_CALM=11)" (fx= ecode 11))))
+
 ;; Run every adversarial-review regression against the main server (default bounds) and srv2
 ;; (max-body 1000, max-streams 4).
 (def- test-review-regressions ((port i64)) -> bool (!io !actors !dyn)
@@ -1363,6 +1383,7 @@
         (test-h5-write-failure port)
         (test-h6-h8-m9-m11-m12-server port)
         (test-m16-server port)
+        (test-rapid-reset-flood port)
         (test-client-fake-peers)
         (test-m15-listener-stop)
         (check "srv2 stop" (h2/acr-h2-stop srv2))))))

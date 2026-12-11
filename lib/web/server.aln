@@ -128,17 +128,67 @@
                 (slice-hval-fast s (fx+ i 1) end)))))
       (t (slice-hval-loop s i end))))
 
-  ;; Validate Host authority slice s[i..end) (RFC 9110 host[:port]: alnum, '.', '-', '_', ':', '[', ']', '%').
-  (def- valid-host-slice-loop ((s str) (i i64) (end i64)) -> bool
+  ;; True iff byte b is an ASCII hex digit [0-9A-Fa-f].
+  (def- host-hex-p ((b i64)) -> bool
+    (let ((lc (fxor b 32)))
+      (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= lc 97) (fx<= lc 102)))))
+
+  ;; True iff s[lo..hi) is a strict RFC 9110 port (1..65535, 1..5 decimal digits, no leading zero).
+  (def- valid-host-port-p ((s str) (lo i64) (hi i64) (acc i64)) -> bool
+    (cond
+      ((fx>= lo hi) (and (fx>= acc 1) (fx<= acc 65535)))
+      (t
+       (let ((b (byte s lo)))
+         (if (and (fx>= b 48) (fx<= b 57))
+           (valid-host-port-p s (fx+ lo 1) hi (fx+ (fx* acc 10) (fx- b 48)))
+           nil)))))
+
+  ;; Check port suffix s[lo..hi) (rejecting empty, >5 digits, leading zero, or >65535).
+  (def- host-port-ok-p ((s str) (lo i64) (hi i64)) -> bool
+    (let ((n (fx- hi lo)))
+      (and (fx>= n 1) (fx<= n 5) (not (fx= (byte s lo) 48)) (valid-host-port-p s lo hi 0))))
+
+  ;; Validate bracketed IPv6 literal body s[i..end) (non-empty hex/':'/'.' with at least one ':').
+  (def- valid-ipv6-body-p ((s str) (i i64) (end i64) (has-colon bool)) -> bool
+    (if (fx>= i end)
+      has-colon
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 58) (valid-ipv6-body-p s (fx+ i 1) end t))
+          ((or (host-hex-p b) (fx= b 46)) (valid-ipv6-body-p s (fx+ i 1) end has-colon))
+          (t nil)))))
+
+  ;; Validate reg-name host slice s[i..end) (alnum, '.', '-', '_', or %HH; rejects stray '%', ':', '[', ']').
+  (def- valid-reg-host-p ((s str) (i i64) (end i64)) -> bool
     (if (fx>= i end)
       t
-      (let* ((b (byte s i))
-             (lc (fxor b 32)))
-        (if (or (and (fx>= b 48) (fx<= b 58))
-                (and (fx>= lc 97) (fx<= lc 122))
-                (fx= b 46) (fx= b 45) (fx= b 95) (fx= b 91) (fx= b 93) (fx= b 37))
-          (valid-host-slice-loop s (fx+ i 1) end)
-          nil))))
+      (let* ((b (byte s i)) (lc (fxor b 32)))
+        (cond
+          ((or (and (fx>= b 48) (fx<= b 57)) (and (fx>= lc 97) (fx<= lc 122))
+               (fx= b 46) (fx= b 45) (fx= b 95))
+           (valid-reg-host-p s (fx+ i 1) end))
+          ((and (fx= b 37) (fx<= (fx+ i 3) end) (host-hex-p (byte s (fx+ i 1))) (host-hex-p (byte s (fx+ i 2))))
+           (valid-reg-host-p s (fx+ i 3) end))
+          (t nil)))))
+
+  ;; Validate Host authority slice s[i..end) per RFC 9110/3986 (reg-name[:port] or [ipv6][:port]).
+  (def- valid-host-slice-loop ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) nil)
+      ((fx= (byte s i) 91)
+       (let ((rb (bytes-find-byte-in s (fx+ i 1) end 93)))
+         (and (fx> rb (fx+ i 1))
+              (valid-ipv6-body-p s (fx+ i 1) rb nil)
+              (or (fx= (fx+ rb 1) end)
+                  (and (fx= (byte s (fx+ rb 1)) 58) (host-port-ok-p s (fx+ rb 2) end))))))
+      (t
+       (let ((col (bytes-find-byte-in s i end 58)))
+         (if (fx< col 0)
+           (valid-reg-host-p s i end)
+           (and (fx> col i)
+                (fx< (bytes-find-byte-in s (fx+ col 1) end 58) 0)
+                (valid-reg-host-p s i col)
+                (host-port-ok-p s (fx+ col 1) end)))))))
 
   ;; Fast-path check for common response header names, falling back to full tchar validation for any other name.
   (def- fast-hdr-name-ok-p ((k str) (kn i64)) -> bool
