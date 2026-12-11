@@ -397412,13 +397412,14 @@ QH U2 ^ !QH0 xA8w
      (xa-air-m4b-drop-cw-attr (cdr attrs) acc))
     (t (xa-air-m4b-drop-cw-attr (cdr attrs) (cons (car attrs) acc)))))
 
-;; Strip `"closed-world"` from any function in `fns` named in `excl` (e.g. called from `top-defs` in another chunk).
-(def- xa-air-m4b-rmv-strip-excl (fns excl acc)
+;; Strip `"closed-world"` from any function in `fns` not in `allow` so cross-chunk callers keep their legacy ABI.
+(def- xa-air-m4b-rmv-keep-cw (fns allow acc)
   (if (null fns)
     (reverse acc)
     (let ((fn (car fns)))
-      (xa-air-m4b-rmv-strip-excl (cdr fns) excl
-        (cons (if (has excl (xa-air-fn-name fn))
+      (xa-air-m4b-rmv-keep-cw (cdr fns) allow
+        (cons (if (and (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "closed-world")
+                       (not (has allow (xa-air-fn-name fn))))
                 (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
                   (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-fn-blocks fn)
                   (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
@@ -397426,11 +397427,13 @@ QH U2 ^ !QH0 xA8w
                 fn)
               acc)))))
 
-;; Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`, excluding `excl`.
-(def xa-air-m4b-o1-unbox-rmv-fns-excl (fns data-kinds excl)
-  (let ((fns0 (if (or (null excl) (fx= (map-len excl) 0)) fns (xa-air-m4b-rmv-strip-excl fns excl nil))))
+;; Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`.
+;; When `allow` is non-nil (chunk-0 parallel `-O1`), only workers in `allow` keep `"closed-world"` so non-co-located
+;; workers (such as `raw-f64-v2` helpers called from other chunks) keep their legacy ABI.
+(def xa-air-m4b-o1-unbox-rmv-fns-allow (fns data-kinds allow)
+  (let ((fns0 (if (null allow) fns (xa-air-m4b-rmv-keep-cw fns allow nil))))
     (if (not (xa-air-m4b-rmv-any-p fns0))
-      (xa-air-w13b-promote-mod fns0 data-kinds)
+      (if (null allow) (xa-air-w13b-promote-mod fns0 data-kinds) fns0)
       (let* ((cands (xa-air-m4b-rmv-collect-cands fns0 (map)))
              (fns1
                (if (fx= (map-len cands) 0)
@@ -397450,7 +397453,7 @@ QH U2 ^ !QH0 xA8w
 
 ;; Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod` (`raw-mv` + `(attr abi ...)`).
 (def xa-air-m4b-o1-unbox-rmv-fns (fns data-kinds)
-  (xa-air-m4b-o1-unbox-rmv-fns-excl fns data-kinds nil))
+  (xa-air-m4b-o1-unbox-rmv-fns-allow fns data-kinds nil))
 
 ;;; ----------------------------------------------------------------------------
 ;;; -O1 Tiny Trap-Free Closed-World Leaf Inliner & Parallel Fused Chunk Helpers
@@ -397656,9 +397659,17 @@ QH U2 ^ !QH0 xA8w
     acc
     (xa-air-m4b-top-rmv-excl (cdr top-defs) omap (xa-air-m4b-sexp-hit-omap (list (nth 4 (car top-defs))) omap acc))))
 
+;; Collect `_rmv` / `_rmv6` worker names present in `omap` and not excluded by `rmv-excl` (safe to promote in chunk 0).
+(def- xa-air-m4b-rmv-allow-set (keys omap rmv-excl acc)
+  (if (null keys)
+    acc
+    (let ((w (get omap (car keys))))
+      (xa-air-m4b-rmv-allow-set (cdr keys) omap rmv-excl
+        (if (and (stringp w) (not (has rmv-excl w))) (put acc w t) acc)))))
+
 ;; Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny trap-free leaf defs (with `base-did = 0`)
 ;; and co-locate any `_rmv` workers with all of their referencing defs in chunk 0.
-;; Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-excl)`.
+;; Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-allow)`.
 (def xa-air-m4b-o1-par-prep (cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks)
   (let* ((plan0 (xa-air-m4b-o1-inline-plan cmod0))
          (plan (if (fx= (map-len plan0) 0) plan0 (xa-air-m4b-inline-plan-duals (map-keys plan0) fn-sigs plan0)))
@@ -397678,7 +397689,8 @@ QH U2 ^ !QH0 xA8w
          (rmv-w (xa-air-m4b-rmv-def-workers defs (map)))
          (omap (if (fx= (map-len rmv-w) 0) (map) (xa-air-m4b-rmv-owner-map (map-keys fn-sigs) fn-sigs rmv-w (map))))
          (rmv-excl (if (fx= (map-len omap) 0) (map) (xa-air-m4b-top-rmv-excl top-defs omap (map))))
-         (sp (if (fx= (map-len omap) 0) nil (xa-air-m4b-split-rmv-defs defs omap nil nil)))
+         (rmv-allow (if (fx= (map-len omap) 0) (map) (xa-air-m4b-rmv-allow-set (map-keys omap) omap rmv-excl (map))))
+         (sp (if (fx= (map-len rmv-allow) 0) nil (xa-air-m4b-split-rmv-defs defs omap nil nil)))
          (use-rc (and (not (null sp)) (not (null (car sp))) (fx<= (xa-list-len (car sp)) 128)))
          (chunks (if use-rc
                    (let ((rc (if (null (cdr sp)) nil
@@ -397686,14 +397698,14 @@ QH U2 ^ !QH0 xA8w
                                  (if (fx> nchunks 1) (fx- nchunks 1) 1)))))
                      (cons (car sp) rc))
                    (xa-air-lpt-partition (xa-air-weight-defs-loop defs nil) nchunks))))
-    (list chunks use-rc (nth 0 lres) (nth 1 lres) (nth 2 lres) rmv-excl)))
+    (list chunks use-rc (nth 0 lres) (nth 1 lres) (nth 2 lres) rmv-allow)))
 
 ;; Run per-chunk `-O1` bounded trap-free tiny leaf inlining and (on chunk 0) closed-world `_rmv` unboxing in parallel.
 (def xa-air-m4b-o1-chunk-opt (hfuncs o1-ctx data-kinds)
   (let* ((leaves (nth 0 o1-ctx))
          (micro (nth 1 o1-ctx))
          (rmv-p (nth 3 o1-ctx))
-         (rmv-excl (nth 4 o1-ctx))
+         (rmv-allow (nth 4 o1-ctx))
          (h1 (if (fx= (map-len leaves) 0)
                hfuncs
                (let* ((room (fx/ (fx* 15 (fx+ (xa-air-m4b-fns-insts hfuncs 0) 200)) 1000))
@@ -397702,7 +397714,7 @@ QH U2 ^ !QH0 xA8w
                             (xa-air-m4b-thin-pass (nth 0 p1) micro (xa-air-m4b-name-set (map-keys micro) (map))
                               nil (nth 1 p1) (nth 2 p1) nil))))
                  (if (nth 2 p2) (xa-air-m4b-f64-clean-changed hfuncs (nth 0 p2) data-kinds nil) hfuncs)))))
-    (if rmv-p (xa-air-m4b-o1-unbox-rmv-fns-excl h1 data-kinds rmv-excl) h1)))
+    (if rmv-p (xa-air-m4b-o1-unbox-rmv-fns-allow h1 data-kinds rmv-allow) h1)))
 
 ;;; src/xa_comp_mod_m4b_b.aln -- Contiguous companion shard split from src/xa_comp_mod_m4b.aln.
 

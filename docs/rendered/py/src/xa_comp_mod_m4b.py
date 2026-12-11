@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 192 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3358,14 +3358,14 @@ def xa_air_m4b_drop_cw_attr(attrs, acc):
     else:
         return xa_air_m4b_drop_cw_attr(tail(attrs), cons(head(attrs), acc))
 
-# Strip `"closed-world"` from any function in `fns` named in `excl` (e.g. called from `top-defs` in another chunk).
+# Strip `"closed-world"` from any function in `fns` not in `allow` so cross-chunk callers keep their legacy ABI.
 # local
-def xa_air_m4b_rmv_strip_excl(fns, excl, acc):
+def xa_air_m4b_rmv_keep_cw(fns, allow, acc):
     if (fns is None):
         return reverse(acc)
     else:
         fn = head(fns)
-        return xa_air_m4b_rmv_strip_excl(tail(fns), excl, cons(
+        return xa_air_m4b_rmv_keep_cw(tail(fns), allow, cons(
             (
                 xa_air_mk_fn(
                     xa_air_fn_name(fn),
@@ -3379,21 +3379,23 @@ def xa_air_m4b_rmv_strip_excl(fns, excl, acc):
                     xa_air_fn_blkidx(fn),
                     xa_air_m4b_drop_cw_attr(xa_air_fn_attrs(fn), None)
                 )
-                if (xa_air_fn_name(fn) in excl)
+                if (al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "closed-world")) and
+                    (not (xa_air_fn_name(fn) in allow)))
                 else fn
             ),
             acc
         ))
 
-# Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`, excluding `excl`.
-def xa_air_m4b_o1_unbox_rmv_fns_excl(fns, data_kinds, excl):
-    fns0 = (
-        fns
-        if ((excl is None) or al_num_eq(al_len(excl), 0))
-        else xa_air_m4b_rmv_strip_excl(fns, excl, None)
-    )
+# Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`.
+# When `allow` is non-nil (chunk-0 parallel `-O1`), only workers in `allow` keep `"closed-world"` so non-co-located
+# workers (such as `raw-f64-v2` helpers called from other chunks) keep their legacy ABI.
+def xa_air_m4b_o1_unbox_rmv_fns_allow(fns, data_kinds, allow):
+    fns0 = (fns if (allow is None) else xa_air_m4b_rmv_keep_cw(fns, allow, None))
     if (not al_truthy(xa_air_m4b_rmv_any_p(fns0))):
-        return xa_air_w13b_promote_mod(fns0, data_kinds)
+        if (allow is None):
+            return xa_air_w13b_promote_mod(fns0, data_kinds)
+        else:
+            return fns0
     else:
         cands = xa_air_m4b_rmv_collect_cands(fns0, {})
         fns1 = (
@@ -3427,7 +3429,7 @@ def xa_air_m4b_o1_unbox_rmv_fns_excl(fns, data_kinds, excl):
 
 # Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod` (`raw-mv` + `(attr abi ...)`).
 def xa_air_m4b_o1_unbox_rmv_fns(fns, data_kinds):
-    return xa_air_m4b_o1_unbox_rmv_fns_excl(fns, data_kinds, None)
+    return xa_air_m4b_o1_unbox_rmv_fns_allow(fns, data_kinds, None)
 
 # Fast AST screen for `-O1` tiny trap-free leaf helpers (pre-gated by `xa-air-expr-weight-loop` so large functions exit
 # in <= 20 steps with zero full-AST walks): private `def-` (<= 6 args, <= 20 AST nodes) -> 0, exported (<= 4 args,
@@ -3764,9 +3766,18 @@ def xa_air_m4b_top_rmv_excl(top_defs, omap, acc):
     else:
         return xa_air_m4b_top_rmv_excl(tail(top_defs), omap, xa_air_m4b_sexp_hit_omap([nth(4, head(top_defs))], omap, acc))
 
+# Collect `_rmv` / `_rmv6` worker names present in `omap` and not excluded by `rmv-excl` (safe to promote in chunk 0).
+# local
+def xa_air_m4b_rmv_allow_set(keys, omap, rmv_excl, acc):
+    if (keys is None):
+        return acc
+    else:
+        w = omap.get(head(keys))
+        return xa_air_m4b_rmv_allow_set(tail(keys), omap, rmv_excl, (map_put(acc, w, True) if (stringp(w) and (not (w in rmv_excl))) else acc))
+
 # Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny trap-free leaf defs (with `base-did = 0`)
 # and co-locate any `_rmv` workers with all of their referencing defs in chunk 0.
-# Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-excl)`.
+# Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-allow)`.
 def xa_air_m4b_o1_par_prep(cmod0, fn_sigs, defs, top_defs, top_fn, pure_clo, nchunks):
     plan0 = xa_air_m4b_o1_inline_plan(cmod0)
     plan = (
@@ -3817,7 +3828,12 @@ def xa_air_m4b_o1_par_prep(cmod0, fn_sigs, defs, top_defs, top_fn, pure_clo, nch
         else xa_air_m4b_rmv_owner_map(map_keys(fn_sigs), fn_sigs, rmv_w, {})
     )
     rmv_excl = ({} if al_num_eq(al_len(omap), 0) else xa_air_m4b_top_rmv_excl(top_defs, omap, {}))
-    sp = (None if al_num_eq(al_len(omap), 0) else xa_air_m4b_split_rmv_defs(defs, omap, None, None))
+    rmv_allow = (
+        {}
+        if al_num_eq(al_len(omap), 0)
+        else xa_air_m4b_rmv_allow_set(map_keys(omap), omap, rmv_excl, {})
+    )
+    sp = (None if al_num_eq(al_len(rmv_allow), 0) else xa_air_m4b_split_rmv_defs(defs, omap, None, None))
     use_rc = (
         al_bool((not (sp is None))) and
         (al_bool((not (head(sp) is None))) and al_bool((xa_list_len(head(sp)) <= 128)))
@@ -3834,14 +3850,14 @@ def xa_air_m4b_o1_par_prep(cmod0, fn_sigs, defs, top_defs, top_fn, pure_clo, nch
         if al_truthy(use_rc)
         else xa_air_lpt_partition(xa_air_weight_defs_loop(defs, None), nchunks)
     )
-    return [chunks, use_rc, nth(0, lres), nth(1, lres), nth(2, lres), rmv_excl]
+    return [chunks, use_rc, nth(0, lres), nth(1, lres), nth(2, lres), rmv_allow]
 
 # Run per-chunk `-O1` bounded trap-free tiny leaf inlining and (on chunk 0) closed-world `_rmv` unboxing in parallel.
 def xa_air_m4b_o1_chunk_opt(hfuncs, o1_ctx, data_kinds):
     leaves = nth(0, o1_ctx)
     micro = nth(1, o1_ctx)
     rmv_p = nth(3, o1_ctx)
-    rmv_excl = nth(4, o1_ctx)
+    rmv_allow = nth(4, o1_ctx)
     h1 = (
         hfuncs
         if al_num_eq(al_len(leaves), 0)
@@ -3881,7 +3897,7 @@ def xa_air_m4b_o1_chunk_opt(hfuncs, o1_ctx, data_kinds):
         )(al_wrap((al_wrap((15 * al_wrap((xa_air_m4b_fns_insts(hfuncs, 0) + 200)))) // 1000)))
     )
     if al_truthy(rmv_p):
-        return xa_air_m4b_o1_unbox_rmv_fns_excl(h1, data_kinds, rmv_excl)
+        return xa_air_m4b_o1_unbox_rmv_fns_allow(h1, data_kinds, rmv_allow)
     else:
         return h1
 
