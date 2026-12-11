@@ -43,6 +43,7 @@
           recsysloader-kind recsysloader-cfg recsysloader-epoch recsysloader-cursor
           recsysloader-num-batches recsysloader-prefetch
           recsys-loader-create! recsys-loader-create-dlrm! recsys-loader-create-hstu!
+          dlrm-data-cfg-validate hstu-data-cfg-validate
           recsys-loader-prefetch! recsys-loader-mark-consumed! recsys-loader-next!
           recsys-loader-reset! recsys-loader-seek! recsys-loader-free!
           recsys-loader-num-batches recsys-loader-epoch)
@@ -164,7 +165,7 @@
   (def- make-epoch-perm ((n i64) (seed i64) (epoch i64) (do-shuffle bool)) -> i64-vec
     (let (((v0 !i64-vec) (init-perm-loop (i64-vec-make n 0) 0 n)))
       (if do-shuffle
-        (shuffle-loop v0 (fx- n 1) (fx+ seed (fx* epoch 1000003)))
+        (shuffle-loop v0 (fx- n 1) (fxand (fx+ (fxand seed 2147483647) (fx* (fxand epoch 1073741823) 1000003)) 2147483647))
         v0)))
 
   ;; Maps dtype symbol ('f32/'bf16/'f16) to wire dtype string, or "" if unsupported.
@@ -500,8 +501,7 @@
           (id (dlrmdatacfg-in-dim c))
           (nt (dlrmdatacfg-nt c))
           (vc (dlrmdatacfg-vocab-size c))
-          (bl (dlrmdatacfg-bag-len c))
-          (eb (if (eq (dlrmdatacfg-dt c) 'f32) 4 2)))
+          (bl (dlrmdatacfg-bag-len c)))
       (cond
         ((fx<= ns 0) "num-samples must be > 0")
         ((fx> ns (max-perm-len)) "num-samples exceeds the epoch permutation length limit")
@@ -513,11 +513,18 @@
         ((fx> vc 2147483647) "vocab-size exceeds i32 index limit")
         ((fx<= bl 0) "bag-len must be > 0")
         ((equal (dt-wire (dlrmdatacfg-dt c)) "") "dt must be 'f32, 'bf16, or 'f16")
-        ((not (prod2-le-p b id (fx/ (max-payload-bytes) eb))) "batch-size * in-dim exceeds the 64 MiB dense payload limit")
+        ((not (prod2-le-p b id (fx/ (max-payload-bytes) 4))) "batch-size * in-dim exceeds the 64 MiB dense payload limit")
         ((not (prod2-le-p nt b (fx- (fx/ (max-payload-bytes) 4) 1))) "nt * batch-size exceeds the i32 CSR offsets payload limit")
         ((not (prod2-le-p (fx* nt b) bl (fx/ (max-payload-bytes) 4)))
          "nt * batch-size * bag-len exceeds the i32 CSR index payload limit")
         (t ""))))
+
+  ;; Pure validator for DlrmDataCfg returning (ok . t) or (err . msg).
+  (def dlrm-data-cfg-validate ((c any)) -> (pair sym any)
+    (if (not (dlrmdatacfg-p c))
+      (cons 'err "dlrm-data-cfg-validate: expected DlrmDataCfg")
+      (let ((e (dlrm-cfg-err c)))
+        (if (equal e "") (cons 'ok t) (cons 'err e)))))
 
   ;; Validates HstuDataCfg, returning "" when valid or an error string (guards i32 cu_seqlens & upload payloads).
   (def- hstu-cfg-err ((c HstuDataCfg)) -> str
@@ -525,8 +532,7 @@
           (b (hstudatacfg-batch-size c))
           (dm (hstudatacfg-d-model c))
           (mn (hstudatacfg-min-seq-len c))
-          (mx (hstudatacfg-max-seq-len c))
-          (eb (if (eq (hstudatacfg-dt c) 'f32) 4 2)))
+          (mx (hstudatacfg-max-seq-len c)))
       (cond
         ((fx<= ns 0) "num-samples must be > 0")
         ((fx> ns (max-perm-len)) "num-samples exceeds the epoch permutation length limit")
@@ -538,9 +544,16 @@
         ((equal (dt-wire (hstudatacfg-dt c)) "") "dt must be 'f32, 'bf16, or 'f16")
         ((not (prod2-le-p b mx 2147483647)) "batch-size * max-seq-len exceeds i32 cu_seqlens limit")
         ((fx>= b (fx/ (max-payload-bytes) 4)) "batch-size exceeds the i32 cu_seqlens payload limit")
-        ((not (prod2-le-p (fx* b mx) dm (fx/ (max-payload-bytes) eb)))
+        ((not (prod2-le-p (fx* b mx) dm (fx/ (max-payload-bytes) 4)))
          "batch-size * max-seq-len * d-model exceeds the 64 MiB token payload limit")
         (t ""))))
+
+  ;; Pure validator for HstuDataCfg returning (ok . t) or (err . msg).
+  (def hstu-data-cfg-validate ((c any)) -> (pair sym any)
+    (if (not (hstudatacfg-p c))
+      (cons 'err "hstu-data-cfg-validate: expected HstuDataCfg")
+      (let ((e (hstu-cfg-err c)))
+        (if (equal e "") (cons 'ok t) (cons 'err e)))))
 
   ;; Creates a double-buffered GPU RecSysLoader for tabular DLRM-V2 training/eval.
   (def recsys-loader-create-dlrm! ((sess rt/RtSession) (cfg DlrmDataCfg))
@@ -783,7 +796,8 @@
     -> (pair sym any) (!io !net !try)
     (let ((nb (recsysloader-num-batches ld)))
       (cond
-        ((fx< epoch 0) (cons 'err "recsys-loader-seek!: epoch must be >= 0"))
+        ((or (fx< epoch 0) (fx> epoch 1000000000))
+         (cons 'err "recsys-loader-seek!: epoch out of range [0, 1000000000]"))
         ((or (fx< cursor 0) (fx> cursor nb))
          (cons 'err (cat "recsys-loader-seek!: cursor out of range [0, " (str nb) "]")))
         (t

@@ -28,14 +28,54 @@
           (parse-pos-i64-vec-loop v (fx+ i 1) n hi field (cons el acc))
           (cons 'err (cat field "[" (str i) "]: expected integer in [1, " (str hi) "]"))))))
 
-  ;; Validates that every embedding table's element count V * D fits within 268435456 elements.
-  (def- check-table-sizes-cap-loop ((ts (list i64)) (d i64) (idx i64)) -> (pair sym any)
+  ;; Validates that every embedding table's element count V * D fits within 268435456 (2^28) elements
+  ;; and cumulative total across all tables fits within 2147483648 (2^31) elements.
+  (def- check-table-sizes-cap-loop ((ts (list i64)) (d i64) (idx i64) (tot i64)) -> (pair sym any)
     (if (null ts)
       (cons 'ok t)
       (let ((v (car ts)))
         (if (fx> v (fx/ 268435456 d))
           (cons 'err (cat "table_sizes[" (str idx) "]: table element count exceeds limit"))
-          (check-table-sizes-cap-loop (cdr ts) d (fx+ idx 1))))))
+          (let ((el (fx* v d)))
+            (if (fx> el (fx- 2147483648 tot))
+              (cons 'err (cat "table_sizes[" (str idx) "]: cumulative embedding element count exceeds limit"))
+              (check-table-sizes-cap-loop (cdr ts) d (fx+ idx 1) (fx+ tot el))))))))
+
+  ;; Returns t iff s is a valid 64-character lowercase hex SHA-256 digest.
+  (def- hex-lower-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 97) (fx<= b 102))))
+
+  ;; Scans bytes [i, n) of s verifying lowercase hex digits.
+  (def- valid-hex-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (hex-lower-byte-p (byte s i))) nil)
+      (t (valid-hex-loop s (fx+ i 1) n))))
+
+  ;; Returns t iff s is a well-formed 64-char lowercase hex SHA-256 string.
+  (def- valid-sha256-hex-p ((s any)) -> bool
+    (and (stringp s) (fx= (len s) 64) (valid-hex-loop s 0 64)))
+
+  ;; Returns t iff table name s is safe (1..128 bytes, no control/NUL chars, no '/', '\', spaces,
+  ;; no leading '.', and no '..' sequence; internal single '.' such as PyTorch 'emb.user_id' is allowed).
+  (def- safe-table-name-p ((s str)) -> bool
+    (and (fx> (len s) 0)
+         (fx<= (len s) 128)
+         (no-ctl-bytes-loop s 0 (len s))
+         (not (fx= (byte s 0) 46))
+         (fx< (strx/index-of s "..") 0)
+         (fx< (strx/index-of s "/") 0)
+         (fx< (strx/index-of s "\\") 0)
+         (fx< (strx/index-of s " ") 0)))
+
+  ;; Validates every table name in xs against safe-table-name-p.
+  (def- check-table-names-safe-loop ((xs (list str)) (idx i64)) -> (pair sym any)
+    (cond
+      ((null xs) (cons 'ok t))
+      ((not (safe-table-name-p (car xs)))
+       (cons 'err (cat "table_names[" (str idx) "]: unsafe or invalid table name")))
+      (t (check-table-names-safe-loop (cdr xs) (fx+ idx 1)))))
 
   ;; Validates uniqueness of table names in a list.
   (def- unique-names-p ((xs (list str)) (seen (map str bool))) -> bool
@@ -87,8 +127,10 @@
                                   (ts (cdr rts))
                                   (dl (cdr rdl))
                                   (ol (cdr rol))
-                                  (rtcap (check-table-sizes-cap-loop ts d 0)))
+                                  (rtcap (check-table-sizes-cap-loop ts d 0 0))
+                                  (rtns (check-table-names-safe-loop tn 0)))
                              (cond
+                               ((eq (car rtns) 'err) rtns)
                                ((eq (car rtcap) 'err) rtcap)
                                ((not (unique-names-p tn (map)))
                                 (cons 'err "config 'table_names' contains duplicate names"))
@@ -356,63 +398,65 @@
 
   ;; Purely verifies SHA-256 manifest.json + decodes weights.safetensors bytes into (ok . (ver cfg tree raw-bytes)).
   (def decode-infer-bundle-bytes-impl ((manifest-str str) (weights-bytes str)) -> (pair sym any)
-    (let ((jr (sjson/decode manifest-str)))
-      (if (eq (car jr) 'err)
-        (cons 'err (cat "load-infer-bundle: invalid manifest JSON: " (str (cdr jr))))
-        (let ((manifest (cdr jr)))
-          (if (not (mapp manifest))
-            (cons 'err "load-infer-bundle: manifest.json must be a JSON object")
-            (let* ((fmt (map-get-or manifest "format" ""))
-                   (arch (map-get-or manifest "arch" ""))
-                   (ver (map-get-or manifest "version" nil))
-                   (exp-sha (map-get-or manifest "weights_sha256" ""))
-                   (cfg-raw (map-get-or manifest "config" nil)))
-              (cond
-                ((not (equal fmt "alien-infer-v1"))
-                 (cons 'err (cat "load-infer-bundle: unsupported bundle format: " (str fmt))))
-                ((not (equal arch "DLRM"))
-                 (cons 'err (cat "load-infer-bundle: unsupported arch (expected DLRM): " (str arch))))
-                ((not (int-in-range-p ver 0 1152921504606846975))
-                 (cons 'err "load-infer-bundle: manifest missing non-negative fixnum integer 'version'"))
-                ((not (stringp exp-sha))
-                 (cons 'err "load-infer-bundle: manifest missing string 'weights_sha256'"))
-                ((not (equal (strx/bytes-to-hex (sha256 weights-bytes)) exp-sha))
-                 (cons 'err "load-infer-bundle: weights.safetensors SHA-256 mismatch"))
-                (t
-                 (let ((rhl (read-u64-le-bounded weights-bytes)))
-                   (if (eq (car rhl) 'err)
-                     rhl
-                     (let* ((hlen (cdr rhl))
-                            (total-len (len weights-bytes))
-                            (data-base (fx+ 8 hlen))
-                            (data-len (fx- total-len data-base)))
-                       (if (or (fx<= hlen 0) (fx> data-base total-len))
-                         (cons 'err "safetensors: header length out of bounds")
-                         (let ((hjr (sjson/decode (sub weights-bytes 8 data-base))))
-                           (if (eq (car hjr) 'err)
-                             (cons 'err (cat "safetensors: invalid header JSON: " (str (cdr hjr))))
-                             (let ((hdr (cdr hjr)))
-                               (if (not (mapp hdr))
-                                 (cons 'err "safetensors: header must be a JSON object")
-                                 (let ((rd (decode-st-entries-loop hdr (map-keys hdr) weights-bytes
-                                                                   data-base data-len nil (map) (map) nil)))
-                                   (if (eq (car rd) 'err)
-                                     rd
-                                     (let* ((res-l (cdr rd))
-                                            (flat-w (nth 0 res-l))
-                                            (raw-m (nth 1 res-l))
-                                            (ivs (nth 2 res-l))
-                                            (rcov (check-intervals-cover (sort-intervals ivs) 0 data-len)))
-                                       (if (eq (car rcov) 'err)
-                                         rcov
-                                         (let ((rcfg (parse-dlrm-config-map-impl cfg-raw)))
-                                           (if (eq (car rcfg) 'err)
-                                             rcfg
-                                             (let* ((cfg (cdr rcfg))
-                                                    (rw (validate-dlrm-bundle-weights-impl cfg flat-w)))
-                                               (if (eq (car rw) 'err)
-                                                 rw
-                                                 (cons 'ok (list ver cfg (cdr rw) raw-m))))))))))))))))))))))))))
+    (if (fx> (len manifest-str) 4194304)
+      (cons 'err "load-infer-bundle: manifest.json exceeds 4 MiB limit")
+      (let ((jr (sjson/decode manifest-str)))
+        (if (eq (car jr) 'err)
+          (cons 'err (cat "load-infer-bundle: invalid manifest JSON: " (str (cdr jr))))
+          (let ((manifest (cdr jr)))
+            (if (not (mapp manifest))
+              (cons 'err "load-infer-bundle: manifest.json must be a JSON object")
+              (let* ((fmt (map-get-or manifest "format" ""))
+                     (arch (map-get-or manifest "arch" ""))
+                     (ver (map-get-or manifest "version" nil))
+                     (exp-sha (map-get-or manifest "weights_sha256" ""))
+                     (cfg-raw (map-get-or manifest "config" nil)))
+                (cond
+                  ((not (equal fmt "alien-infer-v1"))
+                   (cons 'err (cat "load-infer-bundle: unsupported bundle format: " (str fmt))))
+                  ((not (equal arch "DLRM"))
+                   (cons 'err (cat "load-infer-bundle: unsupported arch (expected DLRM): " (str arch))))
+                  ((not (int-in-range-p ver 0 1152921504606846975))
+                   (cons 'err "load-infer-bundle: manifest missing non-negative fixnum integer 'version'"))
+                  ((not (valid-sha256-hex-p exp-sha))
+                   (cons 'err "load-infer-bundle: manifest 'weights_sha256' must be 64-char lowercase hex"))
+                  ((not (equal (strx/bytes-to-hex (sha256 weights-bytes)) exp-sha))
+                   (cons 'err "load-infer-bundle: weights.safetensors SHA-256 mismatch"))
+                  (t
+                   (let ((rhl (read-u64-le-bounded weights-bytes)))
+                     (if (eq (car rhl) 'err)
+                       rhl
+                       (let* ((hlen (cdr rhl))
+                              (total-len (len weights-bytes))
+                              (data-base (fx+ 8 hlen))
+                              (data-len (fx- total-len data-base)))
+                         (if (or (fx<= hlen 0) (fx> data-base total-len))
+                           (cons 'err "safetensors: header length out of bounds")
+                           (let ((hjr (sjson/decode (sub weights-bytes 8 data-base))))
+                             (if (eq (car hjr) 'err)
+                               (cons 'err (cat "safetensors: invalid header JSON: " (str (cdr hjr))))
+                               (let ((hdr (cdr hjr)))
+                                 (if (not (mapp hdr))
+                                   (cons 'err "safetensors: header must be a JSON object")
+                                   (let ((rd (decode-st-entries-loop hdr (map-keys hdr) weights-bytes
+                                                                     data-base data-len nil (map) (map) nil)))
+                                     (if (eq (car rd) 'err)
+                                       rd
+                                       (let* ((res-l (cdr rd))
+                                              (flat-w (nth 0 res-l))
+                                              (raw-m (nth 1 res-l))
+                                              (ivs (nth 2 res-l))
+                                              (rcov (check-intervals-cover (sort-intervals ivs) 0 data-len)))
+                                         (if (eq (car rcov) 'err)
+                                           rcov
+                                           (let ((rcfg (parse-dlrm-config-map-impl cfg-raw)))
+                                             (if (eq (car rcfg) 'err)
+                                               rcfg
+                                               (let* ((cfg (cdr rcfg))
+                                                      (rw (validate-dlrm-bundle-weights-impl cfg flat-w)))
+                                                 (if (eq (car rw) 'err)
+                                                   rw
+                                                   (cons 'ok (list ver cfg (cdr rw) raw-m)))))))))))))))))))))))))))
 
   ;; Validates sparse table shapes in a raw shape map against DlrmCfg.
   (def check-sparse-shapes-loop ((shapes (map str (list i64))) (names (list str))
@@ -507,8 +551,8 @@
                             (if (eq (car cover) 'err) cover
                               (cons 'ok (cons (nth 0 res) (nth 1 res)))))))))))))))))
 
-  ;; Parses manifest.json shards array into (ok . (list (file . sha256))) rejecting unsafe path characters.
-  (def- parse-shards-vec-loop ((v (vec any)) (i i64) (n i64)
+  ;; Parses manifest.json shards array into (ok . (list (file . sha256))) rejecting unsafe or duplicate paths.
+  (def- parse-shards-vec-loop ((v (vec any)) (i i64) (n i64) (seen (map str bool))
                                (acc (list (pair str str)))) -> (pair sym any)
     (if (fx>= i n)
       (cons 'ok (reverse acc))
@@ -518,53 +562,58 @@
           (let ((fn (map-get-or el "file" nil))
                 (sh (map-get-or el "sha256" nil)))
             (cond
-              ((or (not (stringp fn)) (fx= (len fn) 0))
-               (cons 'err "load-infer-bundle: shard missing non-empty 'file'"))
-              ((or (fx>= (strx/index-of fn "/") 0) (fx>= (strx/index-of fn "..") 0)
+              ((or (not (stringp fn)) (fx= (len fn) 0) (fx> (len fn) 255))
+               (cons 'err "load-infer-bundle: shard missing valid 'file' (1..255 bytes)"))
+              ((or (fx>= (strx/index-of fn "/") 0) (fx>= (strx/index-of fn "\\") 0)
+                   (fx>= (strx/index-of fn "..") 0) (fx= (byte fn 0) 46)
                    (not (no-ctl-bytes-loop fn 0 (len fn))))
                (cons 'err (cat "load-infer-bundle: unsafe shard filename: " fn)))
-              ((or (not (stringp sh)) (fx= (len sh) 0))
-               (cons 'err "load-infer-bundle: shard missing 'sha256'"))
-              (t (parse-shards-vec-loop v (fx+ i 1) n (cons (cons fn sh) acc)))))))))
+              ((has seen fn)
+               (cons 'err (cat "load-infer-bundle: duplicate shard filename: " fn)))
+              ((not (valid-sha256-hex-p sh))
+               (cons 'err "load-infer-bundle: shard 'sha256' must be 64-char lowercase hex"))
+              (t (parse-shards-vec-loop v (fx+ i 1) n (put seen fn t) (cons (cons fn sh) acc)))))))))
 
   ;; Parses manifest.json metadata for single-file or sharded bundles, returning (ok . (ver cfg shards-list)).
   (def parse-bundle-manifest-meta-impl ((manifest-str str)) -> (pair sym any)
-    (let ((jr (sjson/decode manifest-str)))
-      (if (eq (car jr) 'err)
-        (cons 'err (cat "load-infer-bundle: invalid manifest JSON: " (str (cdr jr))))
-        (let ((manifest (cdr jr)))
-          (if (not (mapp manifest))
-            (cons 'err "load-infer-bundle: manifest.json must be a JSON object")
-            (let* ((fmt (map-get-or manifest "format" ""))
-                   (arch (map-get-or manifest "arch" ""))
-                   (ver (map-get-or manifest "version" nil))
-                   (cfg-raw (map-get-or manifest "config" nil)))
-              (cond
-                ((not (or (equal fmt "alien-infer-v1") (equal fmt "alien-infer-v1-sharded")))
-                 (cons 'err (cat "load-infer-bundle: unsupported bundle format: " (str fmt))))
-                ((not (equal arch "DLRM"))
-                 (cons 'err (cat "load-infer-bundle: unsupported arch (expected DLRM): " (str arch))))
-                ((not (int-in-range-p ver 0 1152921504606846975))
-                 (cons 'err "load-infer-bundle: manifest missing non-negative fixnum integer 'version'"))
-                ((or (and (equal fmt "alien-infer-v1") (has manifest "weights_shards"))
-                     (and (equal fmt "alien-infer-v1-sharded") (has manifest "weights_sha256")))
-                 (cons 'err "load-infer-bundle: weight fields do not match manifest format"))
-                (t
-                 (let ((rcfg (parse-dlrm-config-map-impl cfg-raw)))
-                   (if (eq (car rcfg) 'err)
-                     rcfg
-                     (let ((shards-v (map-get-or manifest "weights_shards" nil)))
-                       (if (equal fmt "alien-infer-v1-sharded")
-                         (if (or (not (vecp shards-v)) (fx= (len shards-v) 0) (fx> (len shards-v) 4096))
-                           (cons 'err "load-infer-bundle: 'weights_shards' must be a non-empty array")
-                           (let ((rs (parse-shards-vec-loop shards-v 0 (len shards-v) nil)))
-                             (if (eq (car rs) 'err)
-                               rs
-                               (cons 'ok (list ver (cdr rcfg) (cdr rs))))))
-                         (let ((exp-sha (map-get-or manifest "weights_sha256" "")))
-                           (if (or (not (stringp exp-sha)) (fx= (len exp-sha) 0))
-                             (cons 'err "load-infer-bundle: manifest missing string 'weights_sha256'")
-                             (cons 'ok (list ver (cdr rcfg) (list (cons "weights.safetensors" exp-sha))))))))))))))))))
+    (if (fx> (len manifest-str) 4194304)
+      (cons 'err "load-infer-bundle: manifest.json exceeds 4 MiB limit")
+      (let ((jr (sjson/decode manifest-str)))
+        (if (eq (car jr) 'err)
+          (cons 'err (cat "load-infer-bundle: invalid manifest JSON: " (str (cdr jr))))
+          (let ((manifest (cdr jr)))
+            (if (not (mapp manifest))
+              (cons 'err "load-infer-bundle: manifest.json must be a JSON object")
+              (let* ((fmt (map-get-or manifest "format" ""))
+                     (arch (map-get-or manifest "arch" ""))
+                     (ver (map-get-or manifest "version" nil))
+                     (cfg-raw (map-get-or manifest "config" nil)))
+                (cond
+                  ((not (or (equal fmt "alien-infer-v1") (equal fmt "alien-infer-v1-sharded")))
+                   (cons 'err (cat "load-infer-bundle: unsupported bundle format: " (str fmt))))
+                  ((not (equal arch "DLRM"))
+                   (cons 'err (cat "load-infer-bundle: unsupported arch (expected DLRM): " (str arch))))
+                  ((not (int-in-range-p ver 0 1152921504606846975))
+                   (cons 'err "load-infer-bundle: manifest missing non-negative fixnum integer 'version'"))
+                  ((or (and (equal fmt "alien-infer-v1") (has manifest "weights_shards"))
+                       (and (equal fmt "alien-infer-v1-sharded") (has manifest "weights_sha256")))
+                   (cons 'err "load-infer-bundle: weight fields do not match manifest format"))
+                  (t
+                   (let ((rcfg (parse-dlrm-config-map-impl cfg-raw)))
+                     (if (eq (car rcfg) 'err)
+                       rcfg
+                       (let ((shards-v (map-get-or manifest "weights_shards" nil)))
+                         (if (equal fmt "alien-infer-v1-sharded")
+                           (if (or (not (vecp shards-v)) (fx= (len shards-v) 0) (fx> (len shards-v) 4096))
+                             (cons 'err "load-infer-bundle: 'weights_shards' must be a non-empty array")
+                             (let ((rs (parse-shards-vec-loop shards-v 0 (len shards-v) (map) nil)))
+                               (if (eq (car rs) 'err)
+                                 rs
+                                 (cons 'ok (list ver (cdr rcfg) (cdr rs))))))
+                           (let ((exp-sha (map-get-or manifest "weights_sha256" "")))
+                             (if (not (valid-sha256-hex-p exp-sha))
+                               (cons 'err "load-infer-bundle: manifest 'weights_sha256' must be 64-char lowercase hex")
+                               (cons 'ok (list ver (cdr rcfg) (list (cons "weights.safetensors" exp-sha)))))))))))))))))))
 
   ;; Zero-unpack SHA-256 verification and validation for single-file DLRM bundles.
   ;; Returns (ok . (list ver cfg dense-ks shapes-map raw-bytes-map)).
@@ -634,32 +683,38 @@
             (+ emb-act (+ (cdr dn-m) (cdr ov-m))))))
 
   ;; Reads a required positive fixnum field (<= hi) from a config map.
-  (def cfg-pos-int ((m map) (k str) (hi i64)) -> (pair sym any)
-    (let ((v (map-get-or m k nil)))
-      (if (int-in-range-p v 1 hi)
-        (cons 'ok v)
-        (cons 'err (cat "config '" k "' must be an integer in [1, " (str hi) "]")))))
+  (def cfg-pos-int ((m any) (k str) (hi i64)) -> (pair sym any)
+    (if (not (mapp m))
+      (cons 'err "bundle manifest 'config' must be a JSON object")
+      (let ((v (map-get-or m k nil)))
+        (if (int-in-range-p v 1 hi)
+          (cons 'ok v)
+          (cons 'err (cat "config '" k "' must be an integer in [1, " (str hi) "]"))))))
 
   ;; Reads a required JSON array of positive layer sizes (each <= 65536, 1..16 entries) from a config map.
-  (def cfg-layer-list ((m map) (k str) (allow-empty bool)) -> (pair sym any)
-    (let ((v (map-get-or m k nil)))
-      (cond
-        ((not (vecp v)) (cons 'err (cat "config '" k "' must be an array")))
-        ((and (fx= (len v) 0) (not allow-empty)) (cons 'err (cat "config '" k "' must be non-empty")))
-        ((fx> (len v) 16) (cons 'err (cat "config '" k "' has too many layers")))
-        (t (parse-pos-i64-vec-loop v 0 (len v) 65536 k nil)))))
+  (def cfg-layer-list ((m any) (k str) (allow-empty bool)) -> (pair sym any)
+    (if (not (mapp m))
+      (cons 'err "bundle manifest 'config' must be a JSON object")
+      (let ((v (map-get-or m k nil)))
+        (cond
+          ((not (vecp v)) (cons 'err (cat "config '" k "' must be an array")))
+          ((and (fx= (len v) 0) (not allow-empty)) (cons 'err (cat "config '" k "' must be non-empty")))
+          ((fx> (len v) 16) (cons 'err (cat "config '" k "' has too many layers")))
+          (t (parse-pos-i64-vec-loop v 0 (len v) 65536 k nil))))))
 
   ;; Parses the shared embedding fields (dense count, D, table names/sizes, pooling) of a non-DLRM ranker.
-  (def parse-emb-fields ((m map)) -> (pair sym any)
-    (let ((base (parse-dlrm-config-map-impl
-                  (put (put m "dense_arch_layers" (list-to-vec (list (map-get-or m "embedding_dim" 1))))
-                       "over_arch_layers" (list-to-vec (list 1))))))
-      (if (eq (car base) 'err)
-        base
-        (let ((c (cdr base)))
-          (cons 'ok (list (rec/dlrmcfg-num-dense-features c) (rec/dlrmcfg-embedding-dim c)
-                          (rec/dlrmcfg-table-names c) (rec/dlrmcfg-table-sizes c)
-                          (rec/dlrmcfg-pooling-mode c)))))))
+  (def parse-emb-fields ((m any)) -> (pair sym any)
+    (if (not (mapp m))
+      (cons 'err "bundle manifest 'config' must be a JSON object")
+      (let ((base (parse-dlrm-config-map-impl
+                    (put (put m "dense_arch_layers" (list-to-vec (list (map-get-or m "embedding_dim" 1))))
+                         "over_arch_layers" (list-to-vec (list 1))))))
+        (if (eq (car base) 'err)
+          base
+          (let ((c (cdr base)))
+            (cons 'ok (list (rec/dlrmcfg-num-dense-features c) (rec/dlrmcfg-embedding-dim c)
+                            (rec/dlrmcfg-table-names c) (rec/dlrmcfg-table-sizes c)
+                            (rec/dlrmcfg-pooling-mode c))))))))
 
   ;; Maps a manifest model_type / arch pair to a model symbol, or nil when unsupported or contradictory.
   (def resolve-model-type ((mt any) (arch any)) -> (? sym)
