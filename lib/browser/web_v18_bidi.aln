@@ -1,0 +1,302 @@
+;;; lib/browser/web_v18_bidi.aln -- Bounded Unicode 15.1 UAX #9 BiDi Subset & Trusted Chrome Bidi_Control Stripper
+;;; 100% pure (--caps none --strict-types), zero !dyn, zero `unicode*` stdlib imports.
+;;; Implements bounded explicit embedding/override/isolate stack (depth <= 125) with typed entries,
+;;; separate child-local `(child_eov, child_iov)` overflow counters, exact `scope_floor` protection,
+;;; L2 run reordering, logical<->visual index map, and complete chrome `Bidi_Control` stripping
+;;; (`U+061C`, `U+200E`, `U+200F`, `U+202A..U+202E`, `U+2066..U+2069`).
+
+(module browser.web_v18_bidi
+  (export BIDI-MAX-DEPTH BIDI-MAX-CODEPOINTS
+          BIDI-CLS-L BIDI-CLS-R BIDI-CLS-AL BIDI-CLS-EN BIDI-CLS-AN
+          BIDI-CLS-ES BIDI-CLS-ET BIDI-CLS-CS BIDI-CLS-NSM BIDI-CLS-BN
+          BIDI-CLS-WS BIDI-CLS-ON
+          BIDI-CLS-LRE BIDI-CLS-RLE BIDI-CLS-LRO BIDI-CLS-RLO BIDI-CLS-PDF
+          BIDI-CLS-LRI BIDI-CLS-RLI BIDI-CLS-FSI BIDI-CLS-PDI
+          BidiEntry make-bidientry bidientry-p bidientry-level bidientry-kind bidientry-ovr
+          BidiStack make-bidistack bidistack-p bidistack-entries bidistack-scope-floor
+          bidistack-eov bidistack-iov
+          BidiRun make-bidirun bidirun-p bidirun-start bidirun-end bidirun-level
+          v18-bidi-class
+          v18-bidi-control-cp?
+          v18-strip-chrome-bidi
+          v18-bidi-stack-new
+          v18-bidi-enter-scope
+          v18-bidi-push-embed
+          v18-bidi-push-isolate
+          v18-bidi-pop-pdf
+          v18-bidi-pop-pdi
+          v18-bidi-close-scope
+          v18-bidi-resolve-levels
+          v18-bidi-reorder-runs)
+
+  (def BIDI-MAX-DEPTH () -> i64 125)
+  (def BIDI-MAX-CODEPOINTS () -> i64 16384)
+
+  ;; Compact UAX #9 class constants.
+  (def BIDI-CLS-L () -> i64 0)
+  (def BIDI-CLS-R () -> i64 1)
+  (def BIDI-CLS-AL () -> i64 2)
+  (def BIDI-CLS-EN () -> i64 3)
+  (def BIDI-CLS-AN () -> i64 4)
+  (def BIDI-CLS-ES () -> i64 5)
+  (def BIDI-CLS-ET () -> i64 6)
+  (def BIDI-CLS-CS () -> i64 7)
+  (def BIDI-CLS-NSM () -> i64 8)
+  (def BIDI-CLS-BN () -> i64 9)
+  (def BIDI-CLS-WS () -> i64 10)
+  (def BIDI-CLS-ON () -> i64 11)
+  (def BIDI-CLS-LRE () -> i64 12)
+  (def BIDI-CLS-RLE () -> i64 13)
+  (def BIDI-CLS-LRO () -> i64 14)
+  (def BIDI-CLS-RLO () -> i64 15)
+  (def BIDI-CLS-PDF () -> i64 16)
+  (def BIDI-CLS-LRI () -> i64 17)
+  (def BIDI-CLS-RLI () -> i64 18)
+  (def BIDI-CLS-FSI () -> i64 19)
+  (def BIDI-CLS-PDI () -> i64 20)
+
+  ;; Entry kind: 0 = EMBED, 1 = OVERRIDE, 2 = ISOLATE; ovr: 0 = neutral, 1 = L, 2 = R.
+  (struct BidiEntry (level i64) (kind i64) (ovr i64))
+
+  ;; Typed BiDi status stack with child-local `scope-floor` and separate overflow counters `(eov, iov)`.
+  (struct BidiStack (entries (list BidiEntry)) (scope-floor i64) (eov i64) (iov i64))
+
+  ;; Resolved visual run `[start, end)` at embedding level `level`.
+  (struct BidiRun (start i64) (end i64) (level i64))
+
+  ;; Compact bounded Unicode 15.1 BiDi classifier (ASCII, Latin, Hebrew, Arabic, digits, explicit controls).
+  (def v18-bidi-class ((cp i64)) -> i64
+    (cond
+      ((or (and (fx>= cp 65) (fx<= cp 90)) (and (fx>= cp 97) (fx<= cp 122))
+           (and (fx>= cp 192) (fx<= cp 687))) (BIDI-CLS-L))
+      ((and (fx>= cp 48) (fx<= cp 57)) (BIDI-CLS-EN))
+      ((or (fx= cp 43) (fx= cp 45)) (BIDI-CLS-ES))
+      ((or (fx= cp 35) (fx= cp 36) (fx= cp 37)) (BIDI-CLS-ET))
+      ((or (fx= cp 44) (fx= cp 46) (fx= cp 47) (fx= cp 58)) (BIDI-CLS-CS))
+      ((or (fx= cp 9) (fx= cp 12) (fx= cp 32)) (BIDI-CLS-WS))
+      ;; Hebrew (U+0590..U+05FF, excluding combining marks U+0591..U+05BD)
+      ((and (fx>= cp 1425) (fx<= cp 1469)) (BIDI-CLS-NSM))
+      ((and (fx>= cp 1488) (fx<= cp 1535)) (BIDI-CLS-R))
+      ;; Arabic letter mark U+061C & Arabic block U+0600..U+06FF / U+0750..U+077F / U+FB50..U+FDFF / U+FE70..U+FEFF
+      ((fx= cp 1564) (BIDI-CLS-AL))
+      ((and (fx>= cp 1632) (fx<= cp 1641)) (BIDI-CLS-AN))
+      ((and (fx>= cp 1611) (fx<= cp 1631)) (BIDI-CLS-NSM))
+      ((or (and (fx>= cp 1536) (fx<= cp 1791)) (and (fx>= cp 1872) (fx<= cp 1919))
+           (and (fx>= cp 64336) (fx<= cp 65023)) (and (fx>= cp 65136) (fx<= cp 65279))) (BIDI-CLS-AL))
+      ;; Explicit BiDi marks and formatting controls
+      ((fx= cp 8206) (BIDI-CLS-L))
+      ((fx= cp 8207) (BIDI-CLS-R))
+      ((fx= cp 8234) (BIDI-CLS-LRE))
+      ((fx= cp 8235) (BIDI-CLS-RLE))
+      ((fx= cp 8236) (BIDI-CLS-PDF))
+      ((fx= cp 8237) (BIDI-CLS-LRO))
+      ((fx= cp 8238) (BIDI-CLS-RLO))
+      ((fx= cp 8294) (BIDI-CLS-LRI))
+      ((fx= cp 8295) (BIDI-CLS-RLI))
+      ((fx= cp 8296) (BIDI-CLS-FSI))
+      ((fx= cp 8297) (BIDI-CLS-PDI))
+      ((fx< cp 32) (BIDI-CLS-BN))
+      (t (BIDI-CLS-ON))))
+
+  ;; Complete Unicode `Bidi_Control` predicate (Trojan Source defense for trusted chrome surfaces):
+  ;; U+061C (1564), U+200E (8206), U+200F (8207), U+202A..U+202E (8234..8238), U+2066..U+2069 (8294..8297).
+  (def v18-bidi-control-cp? ((cp i64)) -> bool
+    (or (fx= cp 1564) (fx= cp 8206) (fx= cp 8207)
+        (and (fx>= cp 8234) (fx<= cp 8238))
+        (and (fx>= cp 8294) (fx<= cp 8297))))
+
+  ;; Decode one UTF-8 scalar from `s` at byte `i` -> `(pair cp next-i)` (invalid byte -> U+FFFD, +1).
+  (def- utf8-next ((s str) (i i64) (n i64)) -> (pair i64 i64)
+    (let ((b0 (byte s i)))
+      (cond
+        ((fx< b0 128) (cons b0 (fx+ i 1)))
+        ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n))
+         (let ((b1 (byte s (fx+ i 1))))
+           (if (fx= (fxand b1 192) 128)
+             (cons (fxor (fxshl (fxand b0 31) 6) (fxand b1 63)) (fx+ i 2))
+             (cons 65533 (fx+ i 1)))))
+        ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) n))
+         (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+           (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128))
+             (cons (fxor (fxshl (fxand b0 15) 12) (fxor (fxshl (fxand b1 63) 6) (fxand b2 63))) (fx+ i 3))
+             (cons 65533 (fx+ i 1)))))
+        ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) n))
+         (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
+           (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128))
+             (cons (fxor (fxshl (fxand b0 7) 18) (fxor (fxshl (fxand b1 63) 12)
+                     (fxor (fxshl (fxand b2 63) 6) (fxand b3 63)))) (fx+ i 4))
+             (cons 65533 (fx+ i 1)))))
+        (t (cons 65533 (fx+ i 1))))))
+
+  (def- strip-chrome-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((r (utf8-next s i n)) (cp (car r)) (ni (cdr r)))
+        (if (v18-bidi-control-cp? cp)
+          (strip-chrome-go s ni n sb)
+          (strip-chrome-go s ni n (strbuf-push-str! sb (sub s i ni)))))))
+
+  ;; Strip every Unicode `Bidi_Control` code point from trusted chrome strings (URL bar, title, dialog, autofill).
+  (def v18-strip-chrome-bidi ((s str)) -> str
+    (strip-chrome-go s 0 (len s) (strbuf-new (len s))))
+
+  ;; --- Typed Explicit Stack with Child-Local Overflow Counters & `scope_floor` ---
+
+  ;; Strict UAX #9 next-even / next-odd embedding level helpers (explicit parity, zero bitwise ambiguity).
+  (def- next-even ((lv i64)) -> i64 (if (fx= (fxand lv 1) 0) (fx+ lv 2) (fx+ lv 1)))
+  (def- next-odd ((lv i64)) -> i64 (if (fx= (fxand lv 1) 0) (fx+ lv 1) (fx+ lv 2)))
+
+  (def v18-bidi-stack-new ((base-rtl bool)) -> BidiStack
+    (make-bidistack (list (make-bidientry (if base-rtl 1 0) 0 0)) 1 0 0))
+
+  ;; Enter an inline child scope: records current stack length as `scope_floor` and zeroes child-local `(eov, iov)`.
+  (def v18-bidi-enter-scope ((st BidiStack)) -> BidiStack
+    (make-bidistack (bidistack-entries st) (len (bidistack-entries st)) 0 0))
+
+  (def v18-bidi-push-embed ((st BidiStack) (rtl bool) (is-override bool)) -> BidiStack
+    (let* ((es (bidistack-entries st))
+           (top (car es))
+           (nxt (if rtl (next-odd (bidientry-level top)) (next-even (bidientry-level top)))))
+      (if (or (fx> (bidistack-iov st) 0) (fx> (bidistack-eov st) 0) (fx> nxt (BIDI-MAX-DEPTH)))
+        (make-bidistack es (bidistack-scope-floor st)
+          (if (fx= (bidistack-iov st) 0) (fx+ (bidistack-eov st) 1) (bidistack-eov st))
+          (bidistack-iov st))
+        (make-bidistack (cons (make-bidientry nxt (if is-override 1 0) (if is-override (if rtl 2 1) 0)) es)
+          (bidistack-scope-floor st) 0 0))))
+
+  (def v18-bidi-push-isolate ((st BidiStack) (rtl bool)) -> BidiStack
+    (let* ((es (bidistack-entries st))
+           (top (car es))
+           (nxt (if rtl (next-odd (bidientry-level top)) (next-even (bidientry-level top)))))
+      (if (or (fx> (bidistack-iov st) 0) (fx> (bidistack-eov st) 0) (fx> nxt (BIDI-MAX-DEPTH)))
+        (make-bidistack es (bidistack-scope-floor st) (bidistack-eov st) (fx+ (bidistack-iov st) 1))
+        (make-bidistack (cons (make-bidientry nxt 2 0) es) (bidistack-scope-floor st) 0 0))))
+
+  ;; PDF only pops non-isolate entries strictly above `scope_floor`; never leaks past `scope_floor` or an isolate.
+  (def v18-bidi-pop-pdf ((st BidiStack)) -> BidiStack
+    (cond
+      ((fx> (bidistack-iov st) 0) st)
+      ((fx> (bidistack-eov st) 0)
+       (make-bidistack (bidistack-entries st) (bidistack-scope-floor st) (fx- (bidistack-eov st) 1) 0))
+      (t
+       (let ((es (bidistack-entries st)))
+         (if (and (fx> (len es) (bidistack-scope-floor st)) (not (fx= (bidientry-kind (car es)) 2)))
+           (make-bidistack (cdr es) (bidistack-scope-floor st) 0 0)
+           st)))))
+
+  (def- pop-to-iso ((es (list BidiEntry)) (floor i64)) -> (list BidiEntry)
+    (cond
+      ((fx<= (len es) floor) es)
+      ((fx= (bidientry-kind (car es)) 2) (cdr es))
+      (t (pop-to-iso (cdr es) floor))))
+
+  (def- has-iso-above? ((es (list BidiEntry)) (floor i64)) -> bool
+    (cond
+      ((fx<= (len es) floor) nil)
+      ((fx= (bidientry-kind (car es)) 2) t)
+      (t (has-iso-above? (cdr es) floor))))
+
+  ;; PDI decrements `iov` or pops back through the nearest isolate strictly above `scope_floor`.
+  (def v18-bidi-pop-pdi ((st BidiStack)) -> BidiStack
+    (if (fx> (bidistack-iov st) 0)
+      (make-bidistack (bidistack-entries st) (bidistack-scope-floor st) (bidistack-eov st) (fx- (bidistack-iov st) 1))
+      (let ((es (bidistack-entries st)) (fl (bidistack-scope-floor st)))
+        (if (has-iso-above? es fl)
+          (make-bidistack (pop-to-iso es fl) fl 0 0)
+          st))))
+
+  (def- unwind-to-floor ((es (list BidiEntry)) (fl i64)) -> (list BidiEntry)
+    (if (fx<= (len es) fl) es (unwind-to-floor (cdr es) fl)))
+
+  ;; Close an inline element scope: unwind stack to exact `scope_floor` and restore parent counters.
+  (def v18-bidi-close-scope ((st BidiStack) (parent-floor i64) (parent-eov i64) (parent-iov i64)) -> BidiStack
+    (make-bidistack (unwind-to-floor (bidistack-entries st) (bidistack-scope-floor st))
+      parent-floor parent-eov parent-iov))
+
+  ;; --- Bounded Paragraph Level Resolution & L2 Run Reordering ---
+
+  (def- list-i64-to-vec-go ((xs (list i64)) (i i64) (v (vec i64))) -> (vec i64)
+    (if (null xs) v (list-i64-to-vec-go (cdr xs) (fx+ i 1) (vec-set v i (car xs)))))
+
+  (def- list-i64-to-vec ((xs (list i64))) -> (vec i64)
+    (list-i64-to-vec-go xs 0 (vec-make (len xs) 0)))
+
+  (def- decode-cps-go ((s str) (i i64) (n i64) (cnt i64) (acc (list i64))) -> (vec i64)
+    (if (or (fx>= i n) (fx>= cnt (BIDI-MAX-CODEPOINTS)))
+      (list-i64-to-vec (reverse acc))
+      (let ((r (utf8-next s i n)))
+        (decode-cps-go s (cdr r) n (fx+ cnt 1) (cons (car r) acc)))))
+
+  (def- resolve-go ((cps (vec i64)) (i i64) (n i64) (st BidiStack) (acc (list i64))) -> (vec i64)
+    (if (fx>= i n)
+      (list-i64-to-vec (reverse acc))
+      (let* ((cp (at cps i))
+             (cls (v18-bidi-class cp))
+             (top (car (bidistack-entries st)))
+             (lv (bidientry-level top))
+             (ovr (bidientry-ovr top)))
+        (cond
+          ((fx= cls (BIDI-CLS-LRE)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-embed st nil nil) (cons lv acc)))
+          ((fx= cls (BIDI-CLS-RLE)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-embed st t nil) (cons lv acc)))
+          ((fx= cls (BIDI-CLS-LRO)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-embed st nil t) (cons lv acc)))
+          ((fx= cls (BIDI-CLS-RLO)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-embed st t t) (cons lv acc)))
+          ((fx= cls (BIDI-CLS-PDF)) (resolve-go cps (fx+ i 1) n (v18-bidi-pop-pdf st) (cons lv acc)))
+          ((fx= cls (BIDI-CLS-LRI)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-isolate st nil) (cons lv acc)))
+          ((fx= cls (BIDI-CLS-RLI)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-isolate st t) (cons lv acc)))
+          ((fx= cls (BIDI-CLS-FSI)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-isolate st nil) (cons lv acc)))
+          ((fx= cls (BIDI-CLS-PDI)) (resolve-go cps (fx+ i 1) n (v18-bidi-pop-pdi st) (cons lv acc)))
+          (t
+           ;; I1/I2 resolved level under active override or strong/number class.
+           (let* ((eff (cond ((fx= ovr 1) (BIDI-CLS-L)) ((fx= ovr 2) (BIDI-CLS-R)) (t cls)))
+                  (odd? (fx= (fxand lv 1) 1))
+                  (rlv (cond
+                         ((and (not odd?) (or (fx= eff (BIDI-CLS-R)) (fx= eff (BIDI-CLS-AL)))) (fx+ lv 1))
+                         ((and (not odd?) (fx= eff (BIDI-CLS-AN))) (fx+ lv 2))
+                         ((and odd? (or (fx= eff (BIDI-CLS-L)) (fx= eff (BIDI-CLS-EN)) (fx= eff (BIDI-CLS-AN)))) (fx+ lv 1))
+                         (t lv))))
+             (resolve-go cps (fx+ i 1) n st (cons (if (fx> rlv 127) 127 rlv) acc))))))))
+
+  ;; Resolve per-codepoint embedding levels for UTF-8 string `s` (bounded to 16,384 codepoints).
+  (def v18-bidi-resolve-levels ((s str) (base-rtl bool)) -> (vec i64)
+    (let ((cps (decode-cps-go s 0 (len s) 0 nil)))
+      (resolve-go cps 0 (len cps) (v18-bidi-stack-new base-rtl) nil)))
+
+  (def- group-runs-go ((lvs (vec i64)) (i i64) (n i64) (st i64) (lv i64) (acc (list BidiRun))) -> (list BidiRun)
+    (if (fx>= i n)
+      (reverse (cons (make-bidirun st n lv) acc))
+      (let ((cur (at lvs i)))
+        (if (fx= cur lv)
+          (group-runs-go lvs (fx+ i 1) n st lv acc)
+          (group-runs-go lvs (fx+ i 1) n i cur (cons (make-bidirun st i lv) acc))))))
+
+  ;; Reverse every contiguous subrange of runs with `level >= lv` once (since `out` is reversed at the end,
+  ;; pushing `(reverse seg)` onto `out` reverses `seg` exactly once in final visual order).
+  (def- rev-sub-at ((rs (list BidiRun)) (lv i64) (seg (list BidiRun)) (out (list BidiRun))) -> (list BidiRun)
+    (if (null rs)
+      (reverse (append (reverse seg) out))
+      (let ((r (car rs)))
+        (if (fx>= (bidirun-level r) lv)
+          (rev-sub-at (cdr rs) lv (cons r seg) out)
+          (rev-sub-at (cdr rs) lv nil (cons r (append (reverse seg) out)))))))
+
+  (def- l2-pass-go ((rs (list BidiRun)) (lv i64) (min-odd i64)) -> (list BidiRun)
+    (if (fx< lv min-odd) rs (l2-pass-go (rev-sub-at rs lv nil nil) (fx- lv 1) min-odd)))
+
+  (def- runs-max-lv ((xs (list BidiRun)) (m i64)) -> i64
+    (if (null xs) m
+      (let ((l (bidirun-level (car xs)))) (runs-max-lv (cdr xs) (if (fx> l m) l m)))))
+
+  (def- runs-min-odd ((xs (list BidiRun)) (m i64)) -> i64
+    (if (null xs) m
+      (let ((l (bidirun-level (car xs))))
+        (runs-min-odd (cdr xs) (if (and (fx= (fxand l 1) 1) (fx< l m)) l m)))))
+
+  ;; Group contiguous level runs and apply UAX #9 L2 subrange reversals from max level down to min odd level.
+  (def v18-bidi-reorder-runs ((lvs (vec i64))) -> (list BidiRun)
+    (let ((n (len lvs)))
+      (if (fx= n 0)
+        nil
+        (let* ((runs (group-runs-go lvs 1 n 0 (at lvs 0) nil))
+               (mx (runs-max-lv runs 0))
+               (mo (runs-min-odd runs 128)))
+          (if (or (fx= mx 0) (fx> mo mx)) runs (l2-pass-go runs mx mo)))))))

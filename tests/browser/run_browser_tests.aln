@@ -34,6 +34,7 @@
 ;; without this count, so the copies in README.md, docs/ALIEN-BROWSER-GUIDE.md and bench/browser/README.md
 ;; are updated with it instead of drifting.
 (def- TSEC-ASSERTIONS () -> i64 1335)
+(def- TSEC-V18-ASSERTIONS () -> i64 250)
 
 ;; Print any [SKIP] lines from child output so skipped sub-checks are never silently hidden; returns true iff any skip line was found.
 (def- print-skip-lines-go ((lines (list str)) (found bool)) -> bool !io
@@ -183,7 +184,7 @@
        "const wgz=zlib.gzipSync(wb,{level:9}).length;a(wgz<524288,\"web wasm gz9>=512KiB: \"+wgz);"
        "const wm=new WebAssembly.Module(wb);a.strictEqual(WebAssembly.Module.imports(wm).length,0);"
        "const we=(await WebAssembly.instantiate(wm,{})).exports;const jb=we.alien_wasm_alloc(16384);"
-       "const wsj=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jb,Number(we.browser_web_status_json(jb,16384n)))));a(wsj.ok&&wsj.version===\"17.0\"&&wsj.lean4_theorems>=751);"
+       "const wsj=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jb,Number(we.browser_web_status_json(jb,16384n)))));a(wsj.ok&&wsj.version===\"18.0\"&&wsj.lean4_theorems>=850);"
        "const jgb=fs.readFileSync(\"tests/data/image/jpg_base_420.jpg\"),jgu=TE.encode(\"https://v11.example.com/p.jpg\");"
        "const jgup=we.alien_wasm_alloc(jgu.length),jgbp=we.alien_wasm_alloc(jgb.length);"
        "new Uint8Array(we.memory.buffer,jgup,jgu.length).set(jgu);new Uint8Array(we.memory.buffer,jgbp,jgb.length).set(jgb);"
@@ -251,7 +252,7 @@
        "const dup=me.alien_wasm_alloc(du.length),duo=me.alien_wasm_alloc(16384);new Uint8Array(me.memory.buffer,dup,du.length).set(du);"
        "const dul=Number(me.browser_media_decode_data_uri_rgba(dup,BigInt(du.length),duo,16384n));a.strictEqual(dul,8+8*8*4);"
        "me.alien_wasm_free(dup,du.length);me.alien_wasm_free(duo,16384);"
-       "const imob=we.alien_wasm_alloc(8192);const iml=Number(we.browser_web_inline_media_json(imob,8192n));a(Array.isArray(JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,imob,iml)))));we.alien_wasm_free(imob,8192);"
+       "const him=Number(we.browser_web_has_inline_media());a(him===0||him===1);const imh=TE.encode(\"<html><body><svg width=\\\"8\\\" height=\\\"8\\\"></svg></body></html>\");const imhp=me.alien_wasm_alloc(imh.length),imob=me.alien_wasm_alloc(8192);new Uint8Array(me.memory.buffer,imhp,imh.length).set(imh);const iml=Number(me.browser_media_inline_media_json(imhp,BigInt(imh.length),16n,imob,8192n));a(Array.isArray(JSON.parse(TD.decode(new Uint8Array(me.memory.buffer,imob,iml)))));me.alien_wasm_free(imhp,imh.length);me.alien_wasm_free(imob,8192);"
        "we.alien_wasm_free(wmup,wmu.length);we.alien_wasm_free(wmpp,jmpx.length);"
        "const fob=me.alien_wasm_alloc(8192);"
        "const odb=TE.encode(JSON.stringify([{id:1,kind:\"bookmark\",url:\"https://alienlang.org/\",title:\"Alien Language\",visits:5}])),oqb=TE.encode(\"ali\");"
@@ -383,8 +384,8 @@
 
 ;; Build shell command for Gate 18: V17 hygiene, Wave R0 <=1450 LOC cap, import isolation, and smoke_v17.c AOT-only + shared web_v17 AOT engine + AMBC audits.
 (def- gate18-hygiene-cmd ((tmp str)) -> str
-  (cat "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal|omnibox_search|reader|aml_parse|session|legacy_html|css_parse|paint\\b|web_native_v17)' examples/alien_browser/browser_wasm_web.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
-       "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal|web_native_v17)' lib/browser/web_engine_core.aln lib/browser/web_media_core.aln lib/browser/web_media_scan.aln lib/browser/web_live_v17.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
+  (cat "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal|omnibox_search|reader|aml_parse|session|legacy_html|css_parse|paint\\b|web_native_v17|web_media_core|webauthn_v18|os_browser_v18|net_ws_sse)' examples/alien_browser/browser_wasm_web.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
+       "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal|web_native_v17|webauthn_v18|os_browser_v18|net_ws_sse)' lib/browser/web_engine_core.aln lib/browser/web_media_cold.aln lib/browser/web_media_core.aln lib/browser/web_media_scan.aln lib/browser/web_live_v17.aln lib/browser/web_v18_paint.aln lib/browser/web_v18.aln lib/browser/web_v18_bidi.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
        "for f in lib/browser/*.aln; do n=$(wc -l < \"$f\"); if [ \"$n\" -gt 1450 ]; then echo \"FAIL: $f has $n LOC (> 1450)\" >&2; exit 1; fi; done && "
        "(grep -qE '^[[:space:]]*\\(import[[:space:]]+.*(raster|ttf|paint|layout|jpeg|png|pdf)' examples/alien_browser/browser_wasm_js.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
        "if command -v cc >/dev/null 2>&1 && command -v nm >/dev/null 2>&1; then "
@@ -502,15 +503,15 @@
        "a(nonCust(wb).equals(nonCust(sb)),\"ab_web.wasm vs ab_web.sym.wasm non-custom section byte parity failed\");"
        "const parseMods=(buf)=>{let p=8,mods=new Set(),nCnt=0;const u=()=>{let r=0,s=0;while(true){const b=buf[p++];r|=(b&127)<<s;if(!(b&128))return r;s+=7;}};while(p<buf.length){const id=buf[p++],l=u(),end=p+l;if(id===0){const nl=u(),sn=buf.subarray(p,p+nl).toString(\"utf8\");p+=nl;if(sn===\"name\"){while(p<end){const sid=buf[p++],sl=u(),send=p+sl;if(sid===1){const c=u();for(let i=0;i<c;i++){u();const fl=u(),fn=buf.subarray(p,p+fl).toString(\"utf8\");p+=fl;nCnt++;const si=fn.indexOf(\"/\");if(si>0)mods.add(fn.slice(0,si));}}p=send;}}}p=end;}return{mods,nCnt};};"
        "const pm=parseMods(sb);a(pm.nCnt>1000,\"sym.wasm name section missing functions: \"+pm.nCnt);"
-       "const banned34=[\"png\",\"png_enc\",\"png_filter\",\"png_unfilter\",\"png_zlib\",\"deflate\",\"image\",\"image_codec\",\"image_ops\",\"raster\",\"raster_stroke\",\"unicode\",\"unicode_norm\",\"unicode_data_norm\",\"unicode_case\",\"unicode_data_case\",\"unicode_seg\",\"unicode_data_seg\",\"browser.paint\",\"browser.paint_fx\",\"browser.layout\",\"browser.aml_vm\",\"browser.aml_ast\",\"browser.js_vm\",\"browser.aml_style\",\"browser.legacy_html\",\"browser.css_parse\",\"css_selector\",\"css_selector_parse\",\"browser.web_media_scan\",\"json\",\"browser.js_dom_v16\",\"browser.web_canvas2d\",\"browser.web_native_v17\"];"
-       "for(const m of banned34){a(!pm.mods.has(m),\"BANNED cold module linked in name section: \"+m);}"
+       "const banned39=[\"png\",\"png_enc\",\"png_filter\",\"png_unfilter\",\"png_zlib\",\"deflate\",\"image\",\"image_codec\",\"image_ops\",\"raster\",\"raster_stroke\",\"unicode\",\"unicode_norm\",\"unicode_data_norm\",\"unicode_case\",\"unicode_data_case\",\"unicode_seg\",\"unicode_data_seg\",\"browser.paint\",\"browser.paint_fx\",\"browser.layout\",\"browser.aml_vm\",\"browser.aml_ast\",\"browser.js_vm\",\"browser.aml_style\",\"browser.legacy_html\",\"browser.css_parse\",\"css_selector\",\"css_selector_parse\",\"browser.web_media_scan\",\"browser.web_media_core\",\"json\",\"browser.js_dom_v16\",\"browser.js_dom_v18\",\"browser.js_es6_desugar\",\"browser.js_sched_v18\",\"browser.web_canvas2d\",\"browser.web_native_v17\",\"browser.webauthn_v18\",\"browser.os_browser_v18\",\"browser.net_ws_sse\",\"browser.verify_sec\",\"browser.verify_sec_v18\"];"
+       "for(const m of banned39){a(!pm.mods.has(m),\"BANNED cold module linked in name section: \"+m);}"
        "const wm=new WebAssembly.Module(wb);a.strictEqual(WebAssembly.Module.imports(wm).length,0);"
        "const we=(await WebAssembly.instantiate(wm,{})).exports;"
        "function alloc(e,s){const b=typeof s===\"string\"?TE.encode(s):s,p=e.alien_wasm_alloc(Math.max(1,b.length));new Uint8Array(e.memory.buffer,p,b.length).set(b);return[p,BigInt(b.length)];}"
        "const jp=we.alien_wasm_alloc(8192);"
        "const getMeta=()=>JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jp,Number(we.browser_web_meta_json(jp,8192n)))));"
        "const st=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jp,Number(we.browser_web_status_json(jp,8192n)))));"
-       "a(st.ok&&st.version===\"17.0\"&&st.lean4_theorems===751&&st.security_assertions>=1335);"
+       "a(st.ok&&st.version===\"18.0\"&&st.lean4_theorems===850&&st.security_assertions>=1510);"
        "const u=alloc(we,\"https://v17.example/app\"),h=alloc(we,\"<!doctype html><html><head><style>.box{width:calc(100% - 20px);padding:clamp(8px,2vw,16px)}</style></head><body style=\\\"height:1200px\\\"><div class=\\\"box\\\"><a href=\\\"https://v17.example/next\\\">V17 Link</a></div><canvas width=\\\"32\\\" height=\\\"32\\\"></canvas></body></html>\");"
        "const fb=we.alien_wasm_alloc(320*180*4);a.strictEqual(Number(we.browser_render_web_rgba(...u,...h,320n,180n,16n,0n,0n,fb,BigInt(320*180*4))),320*180*4);"
        "const m0=getMeta();const fid0=BigInt(m0.frame_id);a(fid0>=1n&&m0.frame_complete===true&&m0.backing_w===320&&m0.backing_h===180);"
@@ -549,24 +550,78 @@
        "const lj=JSON.parse(TD.decode(new Uint8Array(je.memory.buffer,jout,ln)));a.strictEqual(lj.value,\"undefined|undefined\",\"guest JS must never see host-only image/canvas buffers\");"
        "})();'"))
 
-;; Run all 22 V17 gates with build artifacts under the private temp dir tmp; returns (fails . skips).
+;; Build shell command for Gate 23 (AlienBrowser V18):
+;;   - Diet Wave 8 tight cold ratchet (<= 450,560 B / < 440 KiB GNU & Node gz9, <= 1,160,297 B raw)
+;;   - Dedicated 64 MiB `--wasm-max-pages 1024 --wasm-no-eh` `ab_imgdec.wasm` build + memory-limit + SVG->RGBA decode proof
+;;   - Cold `browser_web_bidi_strip` verification
+;;   - Wave R0 `--caps none --strict-types` check across all pure V18 modules (incl. `webauthn_v18_autofill.aln`)
+;;   - Native Mobile V18 C AOT `smoke_v18` build & execution (`16/16 checks`, explicit `[SKIP]` if `cc` absent)
+(def- gate23-v18-e2e-cmd ((tmp str)) -> str
+  (cat "gz9=$(gzip -9 -n -c " tmp "/ab_web.wasm | wc -c) && test -n \"$gz9\" && test \"$gz9\" -gt 0 && test \"$gz9\" -le 450560 && "
+       "./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 1024 --lib-dir lib --file examples/alien_browser/browser_wasm_imgdec.aln --out-obj "
+       tmp "/ab_imgdec.wasm && "
+       "node -e '"
+       "const fs=require(\"fs\"),zlib=require(\"zlib\"),a=require(\"assert\"),TE=new TextEncoder(),TD=new TextDecoder();"
+       "(async()=>{"
+       "const wb=fs.readFileSync(\"" tmp "/ab_web.wasm\");"
+       "a(wb.length<=1160297,\"V18 Diet Wave 8 raw ratchet violated: \"+wb.length);"
+       "const ngz=zlib.gzipSync(wb,{level:9}).length;a(ngz<=450560,\"V18 Diet Wave 8 <440 KiB Node gz9 ratchet violated: \"+ngz);"
+       "const ib=fs.readFileSync(\"" tmp "/ab_imgdec.wasm\");"
+       "const im=new WebAssembly.Module(ib);a.strictEqual(WebAssembly.Module.imports(im).length,0);"
+       "let p=8,mMax=-1,hasTag=false;const u=()=>{let r=0,s=0;while(true){const b=ib[p++];r|=(b&127)<<s;if(!(b&128))return r;s+=7;}};"
+       "while(p<ib.length){const id=ib[p++],l=u(),end=p+l;if(id===13)hasTag=true;if(id===5){const c=u();if(c>0){const fl=u();u();if(fl&1)mMax=u();}}p=end;}"
+       "a.strictEqual(mMax,1024,\"imgdec max_pages must equal 1024 (64 MiB), got \"+mMax);a.strictEqual(hasTag,false,\"imgdec must be --wasm-no-eh\");"
+       "const ie=(await WebAssembly.instantiate(im,{})).exports;"
+       "const ip=ie.alien_wasm_alloc(8192);"
+       "const ist=JSON.parse(TD.decode(new Uint8Array(ie.memory.buffer,ip,Number(ie.browser_imgdec_status_json(ip,8192n)))));"
+       "a(ist.ok&&ist.max_pages===1024&&ist.max_bytes===67108864&&ist.no_eh===true);"
+       "const hs=TE.encode(\"<html><body><svg width=\\\"12\\\" height=\\\"12\\\"><rect width=\\\"12\\\" height=\\\"12\\\" fill=\\\"#0ea5e9\\\"/></svg></body></html>\");"
+       "const hp=ie.alien_wasm_alloc(hs.length);new Uint8Array(ie.memory.buffer,hp,hs.length).set(hs);"
+       "const inl=JSON.parse(TD.decode(new Uint8Array(ie.memory.buffer,ip,Number(ie.browser_imgdec_inline_media_json(hp,BigInt(hs.length),8n,ip,8192n)))));"
+       "a(Array.isArray(inl)&&inl.length===1&&inl[0].key===\"iseq:0\");"
+       "const sb=TE.encode(inl[0].payload),sp=ie.alien_wasm_alloc(sb.length),rp=ie.alien_wasm_alloc(16384);new Uint8Array(ie.memory.buffer,sp,sb.length).set(sb);"
+       "const rl=Number(ie.browser_imgdec_decode_image_rgba(sp,BigInt(sb.length),2048n,rp,16384n));"
+       "a.strictEqual(rl,8+12*12*4,\"imgdec must decode SVG to exact 12x12 RGBA\");"
+       "const we=(await WebAssembly.instantiate(new WebAssembly.Module(wb),{})).exports;"
+       "const jp=we.alien_wasm_alloc(8192);"
+       "const tb=TE.encode(\"pay\\u202Emoc.live\\u202C.com\"),tp=we.alien_wasm_alloc(tb.length);new Uint8Array(we.memory.buffer,tp,tb.length).set(tb);"
+       "const bn=Number(we.browser_web_bidi_strip(tp,BigInt(tb.length),jp,8192n));"
+       "a.strictEqual(TD.decode(new Uint8Array(we.memory.buffer,jp,bn)),\"paymoc.live.com\");"
+       "})();' && "
+       "for f in lib/browser/web_media_cold.aln lib/browser/web_v18_paint.aln lib/browser/web_v18.aln lib/browser/web_v18_bidi.aln lib/browser/js_es6_desugar.aln lib/browser/js_dom_v18.aln lib/browser/js_sched_v18.aln lib/browser/webauthn_v18.aln lib/browser/os_browser_v18.aln; do "
+       "./build/alien --check-only --caps none --strict-types --lib-dir lib --file \"$f\" >/dev/null || exit 1; done && "
+       "./build/alien --check-only --caps none --lib-dir lib --file lib/browser/webauthn_v18_autofill.aln >/dev/null && "
+       "./build/alien --check-only --caps io,fs-ro,try,actors --strict-types --lib-dir lib --file lib/browser/net_ws_sse.aln >/dev/null && "
+       "if command -v cc >/dev/null 2>&1; then "
+       "./build/alien -O2 --lib --caps none --strict-types --lib-dir lib --file examples/alien_browser/mobile/mobile_v18_engine.aln --out-obj "
+       tmp "/mobile_v18_engine.o && "
+       "cc -O2 -Wall -Wextra examples/alien_browser/mobile/smoke_v18.c " tmp "/mobile_v18_engine.o -lm -lpthread -ldl -o " tmp "/smoke_v18 && "
+       tmp "/smoke_v18; else echo '[SKIP] 23. smoke_v18.c native AOT check: cc not found'; fi"))
+
+;; Run all 23 V18 gates with build artifacts under the private temp dir tmp; returns (fails . skips).
 (def- run-gates ((tmp str) (require-lean bool)) -> (pair i64 i64) (!io !exec)
-  (let* ((r0 (run-cmd "1. verify-native (verify_sec.aln, >= 81 contracts)"
-               "out=$(./build/alien --verify-native --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*contracts=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 81"))
-         (r1 (lean-gate "2. Lean 4 --verify (verify_sec.aln, >= 81 theorems, 0 sorry)"
-               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 81"
+  (let* ((r0 (run-cmd "1. verify-native (verify_sec.aln >= 81 + verify_sec_v18.aln >= 9 = 90 contracts)"
+               "out=$(./build/alien --verify-native --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*contracts=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 81 && out2=$(./build/alien --verify-native --lib-dir lib --file lib/browser/verify_sec_v18.aln) && printf '%s\\n' \"$out2\" && n2=$(printf '%s\\n' \"$out2\" | sed -n 's/.*contracts=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n2\" && test \"$n2\" -ge 9"))
+         (r1 (lean-gate "2. Lean 4 --verify (verify_sec.aln >= 81 + verify_sec_v18.aln >= 9 = 90 extracted theorems, 0 sorry)"
+               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 81 && PATH=\"$HOME/.local/bin:$PATH\" out2=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec_v18.aln) && printf '%s\\n' \"$out2\" && n2=$(printf '%s\\n' \"$out2\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n2\" && test \"$n2\" -ge 9"
                require-lean))
-         (r2 (lean-gate "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 751 public / 772 total, 0 sorry)"
-               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 670"
+         (r2 (lean-gate "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 760 public / 781 total => 850 public / 871 total, 0 sorry)"
+               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 760"
                require-lean))
-         (r3 (run-cmd (cat "4. Adversarial security & V16 suite (" (str (TSEC-ASSERTIONS))
-                           " assertions, -O2 + -O1 --check-contracts) + regression guards (test_browser_security/regress/r106/net_live.aln)")
+         (r3 (run-cmd (cat "4. Adversarial security V1..V18 suite (" (str (fx+ (TSEC-ASSERTIONS) (TSEC-V18-ASSERTIONS)))
+                           " assertions = 1,335 V1..V17 + 250 V18, -O2 + -O1 --check-contracts) + regression guards")
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_security.aln --bin " tmp "/tsec && "
                     (run-bin-zero (cat tmp "/tsec") "--call main") " && printf '%s\\n' \"$out\" | grep -qF '"
                     (str (TSEC-ASSERTIONS)) "/" (str (TSEC-ASSERTIONS)) " security assertions PASSED' && "
                     "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_security.aln --bin " tmp "/tsec_c && "
                     (run-bin-zero (cat tmp "/tsec_c") "--call main") " && printf '%s\\n' \"$out\" | grep -qF '"
                     (str (TSEC-ASSERTIONS)) "/" (str (TSEC-ASSERTIONS)) " security assertions PASSED' && "
+                    "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_security_v18.aln --bin " tmp "/tsec18 && "
+                    (run-bin-zero (cat tmp "/tsec18") "--call main") " && printf '%s\\n' \"$out\" | grep -qF '"
+                    (str (TSEC-V18-ASSERTIONS)) "/" (str (TSEC-V18-ASSERTIONS)) " V18 security assertions PASSED' && "
+                    "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_security_v18.aln --bin " tmp "/tsec18_c && "
+                    (run-bin-zero (cat tmp "/tsec18_c") "--call main") " && printf '%s\\n' \"$out\" | grep -qF '"
+                    (str (TSEC-V18-ASSERTIONS)) "/" (str (TSEC-V18-ASSERTIONS)) " V18 security assertions PASSED' && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin " tmp "/treg && "
                     (run-bin-zero (cat tmp "/treg") "--call main") " && "
                     "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_regress.aln --bin " tmp "/treg_c && "
@@ -575,14 +630,15 @@
                     (run-bin-zero (cat tmp "/tr106") "--call main") " && "
                     "./build/alien --acr --lib-dir lib -O2 --file tests/browser/test_browser_net_live.aln --bin " tmp "/tnet && "
                     (run-bin-zero (cat tmp "/tnet") "--call main"))))
-         (r4 (run-cmd "5. Deterministic 15,000,000-trial (15.0M) hostile + differential fuzz gate"
+         (r4 (run-cmd "5. Deterministic 20,000,000-trial (20.0M) hostile + differential fuzz gate"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin " tmp "/tfuzz && "
                     (run-bin-zero (cat tmp "/tfuzz") "--gc-size 67108864 --call main") " && "
-                    "printf '%s\\n' \"$out\" | grep -qF '15000000/15000000 hostile + differential trials clean'")))
+                    "printf '%s\\n' \"$out\" | grep -qF '20000000/20000000 hostile + differential trials clean'")))
          (r5 (if (has-bin? "node")
                (run-cmd "6. Live wasm32-web AlienBrowser 6 stripped profiles (Full + V16 Diet Wave 6 3-tier split: Sub-512 KiB gz9 Lean Web < 1.40 MB + Lazy JS <= 1.70 MB + Lazy Media <= 4.20 MB + Slim <= 1.05 MB + Core <= 490 KB, 0 imports) in Node.js"
                  (cat (gate6-wasm-full-cmd tmp) " && " (gate6-wasm-split-cmd tmp) " && " (gate6-wasm-js-cmd tmp)
-                      " && ALIEN_FULL_WASM=" tmp "/ab.wasm ALIEN_WEB_WASM=" tmp "/ab_web.wasm ALIEN_JS_WASM=" tmp "/ab_js.wasm ALIEN_MEDIA_WASM=" tmp "/ab_media.wasm node tests/browser/test_browser_demo_race.mjs"))
+                      " && ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 1024 --lib-dir lib --file examples/alien_browser/browser_wasm_imgdec.aln --out-obj " tmp "/ab_imgdec.wasm"
+                      " && ALIEN_FULL_WASM=" tmp "/ab.wasm ALIEN_WEB_WASM=" tmp "/ab_web.wasm ALIEN_IMGDEC_WASM=" tmp "/ab_imgdec.wasm ALIEN_JS_WASM=" tmp "/ab_js.wasm ALIEN_MEDIA_WASM=" tmp "/ab_media.wasm node tests/browser/test_browser_demo_race.mjs"))
                (progn (print "[SKIP] 6. Live wasm32-web E2E (node not on PATH)\n") (cons 0 1))))
          (r6 (run-cmd "7. Live --acr loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned net_live E2E"
                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/dual_serve_demo.aln --bin "
@@ -593,10 +649,10 @@
          (r8 (run-cmd "9. Live --acr loopback HTTP/2 (acr_h2) + Site-Partitioned Pool (acr_http_pool) E2E"
                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/h2_pool_demo.aln --bin "
                     tmp "/ab_h2 && " (run-bin-zero (cat tmp "/ab_h2") "--call main"))))
-         (r9 (run-cmd "10. 120-Page Real-World Offline Web & AML Corpus (V1..V17: CSS calc/clamp/object-fit/aspect-ratio/Grid/Scroll/Transforms/Filters/Canvas 2D/Async DOM/Obsidian)"
+         (r9 (run-cmd "10. 150-Page Real-World Offline Web & AML Corpus (V1..V18: Gradients/Shadows/Border-Radius/BiDi/ES6/EventLoop/Storage/Tiles/Calc/Grid/Canvas2D)"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin "
                     tmp "/tcorp && " (run-bin-zero (cat tmp "/tcorp") "--call main") " && "
-                    "printf '%s\\n' \"$out\" | grep -qF '120/120 real-world corpus pages PASSED'")))
+                    "printf '%s\\n' \"$out\" | grep -qF '150/150 real-world corpus pages PASSED'")))
          (r10 (run-cmd "11. Responsive Browser SVGs --check + AlienOS Tier-1 app-browser + AlienTouch Bridge E2E"
                 (cat "./build/alien-run --lib-dir lib bench/browser/gen_browser_svgs.aln --check && "
                      "./build/alien --lib-dir lib -O2 --file examples/alien_browser/os_shell_browser_demo.aln --bin "
@@ -640,12 +696,16 @@
                   (gate21-v16-live-e2e-cmd tmp))
                 (progn (print "[SKIP] 21. V16 Live Wasm32 E2E (node not on PATH)\n") (cons 0 1))))
          (r21 (if (has-bin? "node")
-                (run-cmd "22. AlienBrowser V17 Diet Wave 7 (<485 KiB gz9 & node-gz9, <1.30M raw, 0/34 banned cold modules + sym parity, 0 imports) + Live V17 Dev-Px Scroll/Click/Hover/Close-Ingress & Canvas 2D E2E"
+                (run-cmd "22. AlienBrowser V18 Diet Wave 8 (<440 KiB gz9, <=483,488 B GNU gz9 & <=484,921 B Node gz9, 0/43 banned cold modules + sym parity, 0 imports) + Live Dev-Px Scroll/Click/Hover/Close-Ingress & Canvas 2D E2E"
                   (gate22-v17-live-e2e-cmd tmp))
-                (progn (print "[SKIP] 22. V17 Live Wasm32 E2E (node not on PATH)\n") (cons 0 1)))))
+                (progn (print "[SKIP] 22. V17/V18 Live Wasm32 E2E (node not on PATH)\n") (cons 0 1))))
+         (r22 (if (has-bin? "node")
+                (run-cmd "23. AlienBrowser V18 64 MiB ImgDec Sandbox (max_pages=1024, no-eh, 0 imports), Chrome BiDi Strip, Pure V18 --caps none --strict-types & Mobile V18 AOT smoke_v18 E2E"
+                  (gate23-v18-e2e-cmd tmp))
+                (progn (print "[SKIP] 23. V18 ImgDec/Mobile AOT E2E (node not on PATH)\n") (cons 0 1)))))
     (add-res r0 (add-res r1 (add-res r2 (add-res r3 (add-res r4 (add-res r5 (add-res r6 (add-res r7
       (add-res r8 (add-res r9 (add-res r10 (add-res r11 (add-res r12 (add-res r13 (add-res r14 (add-res r15
-        (add-res r16 (add-res r17 (add-res r18 (add-res r19 (add-res r20 r21)))))))))))))))))))))))
+        (add-res r16 (add-res r17 (add-res r18 (add-res r19 (add-res r20 (add-res r21 r22))))))))))))))))))))))))
 
 ;; Entry point: run every gate in an isolated temp dir (removed afterwards) and fail on any gate failure.
 (def main () -> i64 (!io !fs !exec !try)
@@ -655,9 +715,9 @@
          (skips (cdr res)))
     (cond
       ((and (= fails 0) (= skips 0))
-       (progn (print "[OK] ALL 22 ALIENBROWSER V17 GATES PASSED (0 failures)\n") 0))
+       (progn (print "[OK] ALL 23 ALIENBROWSER V18 GATES PASSED (0 failures)\n") 0))
       ((= fails 0)
-       (progn (print (cat "[OK] ALL 22 ALIENBROWSER V17 GATES PASSED-WITH-SKIPS (0 failures, " (str skips) " skipped)\n")) 0))
+       (progn (print (cat "[OK] ALL 23 ALIENBROWSER V18 GATES PASSED-WITH-SKIPS (0 failures, " (str skips) " skipped)\n")) 0))
       (t (error (cat "FAIL: ALIENBROWSER GATES: " (str fails) " failure(s)"))))))
 
 (main)
