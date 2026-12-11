@@ -1221,7 +1221,30 @@
          (chk "4 MiB ADMR-MAX-BYTES fail-closed on positive & negative PK range scans"
               (and too-big-pos too-big-neg)))))
 
-;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..13.
+;; Build a deterministic n-byte test payload for incremental CRC32C verification.
+(def- make-crc-payload ((n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (make-crc-payload n (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* i 37) 13) 255)))))
+
+;; Verify encode-write-ok-resp incremental CRC32C matches pr/admr-decode across edge lengths.
+(def- check-write-ok-crc-lens ((ls (list i64))) -> bool
+  (if (null ls)
+    t
+    (let* ((flen (car ls))
+           (frame (make-crc-payload flen 0 (strbuf-new flen)))
+           (r0 (sc/encode-write-ok-resp 42 frame nil nil))
+           (r1 (sc/encode-write-ok-resp 42 frame t (list 1 2 3)))
+           (ok0 (match (pr/admr-decode r0 4194304) ((res/Ok _) t) (_ nil)))
+           (ok1 (match (pr/admr-decode r1 4194304) ((res/Ok _) t) (_ nil))))
+      (and ok0 ok1 (check-write-ok-crc-lens (cdr ls))))))
+
+;; Group 14: Zero-copy encode-write-ok-resp incremental CRC32C edge-length parity (0..64 KiB).
+(def- test-write-ok-crc-edge-lengths () -> bool
+  (chk "encode-write-ok-resp incremental CRC32C parity across edge lengths 0..64 KiB"
+       (check-write-ok-crc-lens (list 0 1 2 7 8 9 15 16 17 31 32 33 63 64 65 127 128 129 4096 65536))))
+
+;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..14.
 (def main () -> i64
   (cond
     ((not (test-ffi-slot)) 1)
@@ -1237,4 +1260,5 @@
     ((not (test-wave-a-fast-path-parity)) 11)
     ((not (test-wave-a-audit-regressions)) 12)
     ((not (test-chunk-range-and-iit-parity)) 13)
+    ((not (test-write-ok-crc-edge-lengths)) 14)
     (t 0)))
