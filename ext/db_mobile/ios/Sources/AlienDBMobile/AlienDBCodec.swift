@@ -220,6 +220,20 @@ public enum AlienDBMmapOverride: Int32, Sendable, Equatable, Hashable {
     case forceOff = 2
 }
 
+/// Per-open ADMS verification policy matching AdmOpenOptsV2.open_verify in adm_core.h.
+public enum AlienDBOpenVerify: Int32, Sendable, Equatable, Hashable {
+    case defaultPolicy = 0
+    case full = 1
+    case lazyBlock = 2
+}
+
+/// Per-open or runtime ADMS segment format matching AdmOpenOptsV2.seg_format_override / adm_db_set_seg_format.
+public enum AlienDBSegFormat: Int32, Sendable, Equatable, Hashable {
+    case defaultFormat = 0
+    case v1 = 1
+    case v2 = 2
+}
+
 /// Weighted text field specification inside an AlienDBSearchDef.
 public struct AlienDBSearchField: Sendable, Equatable, Hashable {
     public let colIndex: Int64
@@ -316,20 +330,28 @@ public struct AlienDBSearchDef: Sendable, Equatable, Hashable {
     }
 }
 
-/// Typed options for opening an AlienDB Mobile database via adm_db_open_with_opts.
+/// Typed options for opening an AlienDB Mobile database via adm_db_open_with_opts2.
+/// Note: A corrupt/unsupported-profile error when opening an ADMS v2 database on an older binary after
+/// downgrade MUST fail closed and NEVER trigger automatic database recreation.
 public struct AlienDBOpenOptions: Sendable, Equatable, Hashable {
     public let requireWritable: Bool
     public let mmapOverride: AlienDBMmapOverride
     public let searchDefs: [AlienDBSearchDef]
+    public let openVerify: AlienDBOpenVerify
+    public let segFormat: AlienDBSegFormat
 
     public init(
         requireWritable: Bool = true,
         mmapOverride: AlienDBMmapOverride = .shellDefault,
-        searchDefs: [AlienDBSearchDef] = []
+        searchDefs: [AlienDBSearchDef] = [],
+        openVerify: AlienDBOpenVerify = .defaultPolicy,
+        segFormat: AlienDBSegFormat = .defaultFormat
     ) {
         self.requireWritable = requireWritable
         self.mmapOverride = mmapOverride
         self.searchDefs = searchDefs
+        self.openVerify = openVerify
+        self.segFormat = segFormat
     }
 }
 
@@ -566,6 +588,10 @@ public enum AlienDBCodec {
     /// Map ADMR protocol status codes (lib/db_mobile/step_codec.aln) to typed AlienDBError.
     public static func mapAdmrStatus(_ status: UInt32) -> AlienDBError {
         switch status {
+        case 1:
+            return .capacityExceeded
+        case 110:
+            return .quotaFull
         case 901:
             return .badArg
         case 902:
@@ -590,6 +616,8 @@ public enum AlienDBCodec {
             return .notFound
         case 913:
             return .busy
+        case 914:
+            return .corrupt
         default:
             return .unknownStatus(Int32(bitPattern: status))
         }

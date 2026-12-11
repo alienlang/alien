@@ -59,9 +59,9 @@ Reproduce exact per-module size attribution at any time with:
                                   | fixed 16+4 MiB buffers (wasm32)
                                   v
 +-------------------------------------------------------------------+
-|  Pure Alien Engine (lib/db_mobile/, 53 modules, --caps none)      |
-|  - engine, recover, log, segment, row_seg_view, query, live       |
-|  - validate, admit, registers, sync, sync_{tree,codec,persist}    |
+|  Pure Alien Engine (lib/db_mobile/, 54 modules, --caps none)      |
+|  - engine, recover, log, segment, verified_view, row_seg_view     |
+|  - query, live, validate, admit, registers, sync{,_tree,_codec,_persist} |
 |  - search, search_{norm,attach,seg,util,view}, vector{,_seg,_seg_view} |
 |  - seal, seal_ffi, seal_key_{native,wasm}, profile_seal{,_native} |
 |  - step_{codec,state,open,local,core,search,full}                 |
@@ -71,7 +71,7 @@ Reproduce exact per-module size attribution at any time with:
 
 ### Core Guarantees
 
-1. **Zero-ambient-I/O pure engine**: All 53 modules in `lib/db_mobile/` compile with `--strict-types` and perform zero direct syscalls or host imports (except the thin `!ffi` boundary and key-adapter modules); storage reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
+1. **Zero-ambient-I/O pure engine**: All 54 modules in `lib/db_mobile/` compile with `--strict-types` and perform zero direct syscalls or host imports (except the thin `!ffi` boundary and key-adapter modules); storage reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
 2. **Crash-safe storage (S1-S10) and full typed SDK pumps**: Dual 64 KiB `ADMN` manifest slots with CRC32C, `ADML` append-only framed logs, 6-state edition classification (`EdStable`, `EdUnstable`, `EdDestroying`, `EdUnreadableMeta`, `EdCorrupt`, `EdGarbage`), component-by-component `O_NOFOLLOW` descriptor traversal below the trusted OS app container on POSIX, exclusive Web Locks + OPFS sync handles on the Web, and full storage-command pumps (`write`, `flush`, `maintainCheckpoint`, `syncStep`) with uniform raw-exec safety guards across C11, Swift, Kotlin, and Web.
 3. **R2 `ext-bytes` POSIX `mmap` zero-copy `RowSegView` (`ADRS v2`) and paired `SearchSegView` (`ADMF`/`ADMD`)**: Reopened row checkpoints and search segments read directly out of POSIX `mmap(PROT_READ | MAP_PRIVATE)` segments (`ext-bytes`, zero retained FDs, versioned `ExtBytesRegistry`, Lean 4 safety proofs, and in-place 3-way `ADMS v1` CRC32C verification + P5 bounds checks), keeping dirty anonymous heap RAM constant at **`928 KiB` (`0.91 MiB`)** across both 10k and 100k row reopens (**23.8x lower** than `22.1 MiB` heap-backed reopen) while reopening 100k rows in **`8.79 ms`** (**9.1x faster** than `80.13 ms` heap-backed reopen).
 4. **Per-thread GC-rooted R1 library handles**: Native profiles expose direct `adm_{open,step,read,close}_r1` handles over the compiler's per-thread 62-slot GC-rooted handle table (`ffi-handle-*`) alongside the serve-loop ABI, with busy-state reentrancy rejection, allocation-free unwind trap poisoning, `alien_lib_thread_detach` busy guards, and global atomic generation isolation.
