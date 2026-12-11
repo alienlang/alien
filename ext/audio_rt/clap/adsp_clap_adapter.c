@@ -135,17 +135,33 @@ static inline uint32_t adsp_voice_param_id(const struct adsp_note_map *nm, uint3
   return nm->base_param_id + v * nm->param_stride + off;
 }
 
+static inline void adsp_fill_param_ev(struct adsp_event *ev, uint32_t param_id,
+                                      double value, uint32_t when) {
+  ev->kind = (uint16_t)ADSP_EV_PARAM;
+  ev->flags = (uint16_t)ADSP_EV_FLAG_SINGLE;
+  ev->target = param_id;
+  ev->when = when;
+  ev->group = 0u;
+  ev->value = value;
+}
+
 static int32_t adsp_push_one_param(const struct adsp_kernel_vtable *vt, void *slab,
                                    uint32_t param_id, double value, uint32_t when) {
   struct adsp_event ev;
-  ev.kind = (uint16_t)ADSP_EV_PARAM;
-  ev.flags = (uint16_t)ADSP_EV_FLAG_SINGLE;
-  ev.target = param_id;
-  ev.when = when;
-  ev.group = 0u;
-  ev.value = value;
+  adsp_fill_param_ev(&ev, param_id, value, when);
   return vt->ring_push_n(slab, &ev, 1u);
 }
+
+/* Binary-compatible CLAP v1.2 `clap_event_note_expression_t` layout (MIT License). */
+struct adsp_clap_event_note_expr {
+  clap_event_header_t header;
+  int32_t expression_id;
+  int32_t note_id;
+  int16_t port_index;
+  int16_t channel;
+  int16_t key;
+  double value;
+};
 
 /* Drain up to `E <= min(ring_cap, 16)` pending Note-Offs at the start of a chunk (strictly BEFORE ordinary events).
  * Clears bit `v` ONLY on `ADSP_OK`; preserves mask unchanged on any `ADSP_ERR_*` so zero releases are lost! */
@@ -243,25 +259,33 @@ static void adsp_apply_clap_event(struct adsp_clap_adapter *ad, struct adsp_acti
   if (hdr->type == CLAP_EVENT_NOTE_ON && hdr->size >= sizeof(clap_event_note_t)) {
     const clap_event_note_t *ne = (const clap_event_note_t *)hdr;
     uint32_t v = adsp_alloc_voice(ctx, nm);
-    ctx->voice_key[v] = ne->key;
-    ctx->voice_ch[v] = ne->channel;
-    ctx->voice_note_id[v] = ne->note_id;
-    ctx->voice_age[v] = ++ctx->age_counter;
-    ctx->active_voice_mask |= (1ull << v);
-    ctx->pending_note_off_mask &= ~(1ull << v);
 
     int k = (ne->key < 0) ? 0 : (ne->key > 127 ? 127 : ne->key);
     double hz = adsp_midi_hz[k];
     double pitch = (nm->pitch_unit == ADSP_PITCH_DT_NORM && ctx->sample_rate > 0u)
                        ? (hz / (double)ctx->sample_rate)
                        : hz;
-    (void)adsp_push_one_param(&ad->vt, ctx->slab, adsp_voice_param_id(nm, v, nm->freq_off), pitch, when);
+
+    struct adsp_event batch[4];
+    uint32_t cnt = 0u;
+    adsp_fill_param_ev(&batch[cnt++], adsp_voice_param_id(nm, v, nm->freq_off), pitch, when);
     if (nm->vel_off != ADSP_PARAM_NONE) {
       double vel = !(ne->velocity == ne->velocity) ? 0.0
                    : ((ne->velocity < 0.0) ? 0.0 : (ne->velocity > 1.0 ? 1.0 : ne->velocity));
-      (void)adsp_push_one_param(&ad->vt, ctx->slab, adsp_voice_param_id(nm, v, nm->vel_off), vel, when);
+      adsp_fill_param_ev(&batch[cnt++], adsp_voice_param_id(nm, v, nm->vel_off), vel, when);
     }
-    (void)adsp_push_one_param(&ad->vt, ctx->slab, adsp_voice_param_id(nm, v, nm->gate_off), 1.0, when);
+    adsp_fill_param_ev(&batch[cnt++], adsp_voice_param_id(nm, v, nm->gate_off), 1.0, when);
+
+    /* Atomic all-or-nothing submission: never mutate voice state or leave half-applied freq without gate! */
+    int32_t rc = ad->vt.ring_push_n(ctx->slab, batch, cnt);
+    if (rc == ADSP_OK) {
+      ctx->voice_key[v] = ne->key;
+      ctx->voice_ch[v] = ne->channel;
+      ctx->voice_note_id[v] = ne->note_id;
+      ctx->voice_age[v] = ++ctx->age_counter;
+      ctx->active_voice_mask |= (1ull << v);
+      ctx->pending_note_off_mask &= ~(1ull << v);
+    }
     return;
   }
 
@@ -270,15 +294,49 @@ static void adsp_apply_clap_event(struct adsp_clap_adapter *ad, struct adsp_acti
     const clap_event_note_t *ne = (const clap_event_note_t *)hdr;
     uint64_t matched = adsp_match_note_off(ctx, nm, ne);
     while (matched != 0ull) {
-      uint32_t v = adsp_ctz64(matched);
-      matched &= ~(1ull << v);
-      uint32_t gate_id = adsp_voice_param_id(nm, v, nm->gate_off);
-      int32_t rc = adsp_push_one_param(&ad->vt, ctx->slab, gate_id, 0.0, when);
+      struct adsp_event batch[4];
+      uint32_t cnt = 0u;
+      uint64_t batch_mask = 0ull;
+      while (matched != 0ull && cnt < 4u) {
+        uint32_t v = adsp_ctz64(matched);
+        matched &= ~(1ull << v);
+        batch_mask |= (1ull << v);
+        adsp_fill_param_ev(&batch[cnt++], adsp_voice_param_id(nm, v, nm->gate_off), 0.0, when);
+      }
+      int32_t rc = ad->vt.ring_push_n(ctx->slab, batch, cnt);
       if (rc == ADSP_OK) {
-        ctx->active_voice_mask &= ~(1ull << v);
+        ctx->active_voice_mask &= ~batch_mask;
       } else {
-        /* Enqueue failed -> record in priority pending_note_off_mask so release is never lost! */
-        ctx->pending_note_off_mask |= (1ull << v);
+        /* Atomic batch failed -> record all voices in pending_note_off_mask so zero releases are lost! */
+        ctx->pending_note_off_mask |= batch_mask;
+      }
+    }
+    return;
+  }
+
+  if (hdr->type == CLAP_EVENT_NOTE_EXPRESSION &&
+      hdr->size >= sizeof(struct adsp_clap_event_note_expr) &&
+      nm->vel_off != ADSP_PARAM_NONE) {
+    const struct adsp_clap_event_note_expr *ex = (const struct adsp_clap_event_note_expr *)hdr;
+    if (ex->expression_id == 0) { /* CLAP_NOTE_EXPRESSION_VOLUME */
+      clap_event_note_t match_ne;
+      memset(&match_ne, 0, sizeof(match_ne));
+      match_ne.note_id = ex->note_id;
+      match_ne.port_index = ex->port_index;
+      match_ne.channel = ex->channel;
+      match_ne.key = ex->key;
+      double vel = !(ex->value == ex->value) ? 0.0
+                   : ((ex->value < 0.0) ? 0.0 : (ex->value > 1.0 ? 1.0 : ex->value));
+      uint64_t matched = adsp_match_note_off(ctx, nm, &match_ne);
+      while (matched != 0ull) {
+        struct adsp_event batch[4];
+        uint32_t cnt = 0u;
+        while (matched != 0ull && cnt < 4u) {
+          uint32_t v = adsp_ctz64(matched);
+          matched &= ~(1ull << v);
+          adsp_fill_param_ev(&batch[cnt++], adsp_voice_param_id(nm, v, nm->vel_off), vel, when);
+        }
+        (void)ad->vt.ring_push_n(ctx->slab, batch, cnt);
       }
     }
   }
