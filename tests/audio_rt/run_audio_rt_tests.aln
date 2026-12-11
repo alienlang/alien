@@ -42,7 +42,7 @@
         "native_shim_test.aln" "platform_cert_test.aln" "spectral_oracle_test.aln" "vad_parity_test.aln"
         "ns_parity_test.aln" "voice2_parity_test.aln" "duplex_shim_test.aln" "fuzz_ir_test.aln"
         "spatial_studio_test.aln" "x64_oracle_test.aln" "rnn_vad_parity_test.aln" "studio_test.aln" "cross_pillar_test.aln"
-        "synth_p3_test.aln" "x64_coff_test.aln" "plugin_shim_test.aln"))
+        "synth_p3_test.aln" "x64_coff_test.aln" "plugin_shim_test.aln" "opus_test.aln" "opus_parity_test.aln"))
 
 ;; Heavy toolchain / million-quantum / upstream-comparator parity suites skipped only under `--fast`.
 (def- heavy-suites () -> (list str)
