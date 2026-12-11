@@ -158,6 +158,30 @@
   (def- zero-bytes ((n i64) (sb !strbuf)) -> str
     (if (fx<= n 0) (strbuf-to-str sb) (zero-bytes (fx- n 1) (strbuf-push-byte! sb 0))))
 
+  ;; True iff every byte of s in [i, n) is zero.
+  (def- all-zero-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (byte s i) 0)) nil)
+      (t (all-zero-p s (fx+ i 1) n))))
+
+  ;; True iff m is a 6-byte non-zero unicast MAC address.
+  (def- valid-unicast-mac-p ((m str)) -> bool
+    (and (fx= (len m) 6)
+         (fx= (fxand (byte m 0) 1) 0)
+         (not (all-zero-p m 0 6))))
+
+  ;; True iff v is a valid IEEE 802.11 48-bit PN/IPN counter [0 .. 2^48 - 1].
+  (def- valid-pn48-p ((v i64)) -> bool
+    (and (fx>= v 0) (fx<= v 281474976710655)))
+
+  ;; True iff kidx is a valid IEEE 802.11 key index for GTK (1..3) or IGTK (4..5).
+  (def- valid-group-key-idx-p ((kk i64) (kidx i64)) -> bool
+    (cond
+      ((fx= kk 2) (and (fx>= kidx 1) (fx<= kidx 3)))
+      ((fx= kk 3) (and (fx>= kidx 4) (fx<= kidx 5)))
+      (t nil)))
+
   ;; Read big-endian u16 from string at off.
   (def- be16 ((s str) (off i64)) -> i64
     (fxor (fxshl (byte s off) 8) (byte s (fx+ off 1))))
@@ -240,6 +264,11 @@
        (res/Err "ERR_SIZE: PTK context requires 6-byte MACs and 32-byte nonces"))
       ((or (fx< send-confirm 0) (fx> send-confirm 65535))
        (res/Err "ERR_ARG: send_confirm out of u16"))
+      ((or (all-zero-p scalar-sum48 0 48) (all-zero-p anonce32 0 32) (all-zero-p snonce32 0 32))
+       (res/Err "ERR_NET_PROTO: AKM 24 KDF inputs must be non-zero"))
+      ((or (equal aa6 spa6) (equal anonce32 snonce32)
+           (and (equal own-s48 peer-s48) (equal own-ex48 peer-ex48) (equal own-ey48 peer-ey48)))
+       (res/Err "ERR_NET_PROTO: AKM 24 reflection attack detected (identical MACs, nonces, or commits)"))
       (t
        (let* ((salt48 (zero-bytes 48 (strbuf-new 48)))
               ((sb !strbuf) (strbuf-new 290))
@@ -273,6 +302,10 @@
         ((fx< ki 0) (res/Err "ERR_ARG: tx_kind must be 2 (M2), 4 (M4), or 6 (GTK-M2)"))
         ((not (fx= (len snonce32) 32)) (res/Err "ERR_SIZE: nonce must be 32 bytes"))
         ((not (fx= (len mic24) 24)) (res/Err "ERR_SIZE: AKM 24 MIC must be exactly 24 bytes"))
+        ((or (fx< rhi 0) (fx> rhi 4294967295) (fx< rlo 0) (fx> rlo 4294967295))
+         (res/Err "ERR_ARG: EAPOL replay counter halves must be u32"))
+        ((fx> (len kd) 65432)
+         (res/Err "ERR_SIZE: AKM 24 EAPOL Key Data exceeds u16 body_len ceiling (65432 B)"))
         (t
          (let* ((kdl (len kd))
                 (body-len (fx+ 103 kdl))
@@ -374,12 +407,18 @@
        (res/Err "ERR_SIZE: FT R0KH-ID must be 1..48 bytes"))
       ((fx< attempt-id 1) (res/Err "ERR_ARG: attempt_id must be positive"))
       (t
-       (let* (((sb !strbuf) (strbuf-new (fx+ 24 (len r0kh-id))))
+       (let* (((sb !strbuf) (strbuf-new (fx+ 26 (len r0kh-id))))
               ((sb !strbuf) (strbuf-push-str! sb "FT-R1"))
               ((sb !strbuf) (strbuf-push-str! sb target-bssid6))
               ((sb !strbuf) (strbuf-push-str! sb r1kh-id6))
               ((sb !strbuf) (strbuf-push-byte! sb (len r0kh-id)))
               ((sb !strbuf) (strbuf-push-str! sb r0kh-id))
+              ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr attempt-id 56) 255)))
+              ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr attempt-id 48) 255)))
+              ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr attempt-id 40) 255)))
+              ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr attempt-id 32) 255)))
+              ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr attempt-id 24) 255)))
+              ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr attempt-id 16) 255)))
               ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr attempt-id 8) 255)))
               ((sb !strbuf) (strbuf-push-byte! sb (fxand attempt-id 255))))
          (res/Ok (strbuf-to-str sb))))))
@@ -416,6 +455,21 @@
           (upsert-group-floor (cdr xs) entry t (cons entry acc))
           (upsert-group-floor (cdr xs) entry found (cons cur acc))))))
 
+  ;; Mark all installed group keys of kind kk as uninstalled (preserving floors/status) so at most one is live.
+  (def- clear-installed-kind ((xs (list FtGroupKeyFloor)) (kk i64)
+                               (acc (list FtGroupKeyFloor))) -> (list FtGroupKeyFloor)
+    (if (null xs) (reverse acc)
+      (let ((e (car xs)))
+        (clear-installed-kind (cdr xs) kk
+          (cons (if (and (ftgroupkeyfloor-installed-now e) (fx= (ftgroupkeyfloor-key-kind e) kk))
+                  (make-ftgroupkeyfloor kk (ftgroupkeyfloor-key-fp e)
+                                        (ftgroupkeyfloor-retained-floor e)
+                                        (ftgroupkeyfloor-hwm-status e)
+                                        nil (ftgroupkeyfloor-key-idx e)
+                                        (ftgroupkeyfloor-install-op-seq e))
+                  e)
+                acc)))))
+
   ;; Mark all installed group keys as uninstalled (used on session abort/wipe).
   (def- mark-all-uninstalled ((xs (list FtGroupKeyFloor)) (acc (list FtGroupKeyFloor))) -> (list FtGroupKeyFloor)
     (if (null xs) (reverse acc)
@@ -433,6 +487,7 @@
                         (supports-final-hwm bool) (init-ptk-fp str)) -> (res/Result FtRoamState str)
     (let ((qnfr (if qual-no-fw-roam 1 0)))
       (cond
+        ((fx= (len init-ptk-fp) 0) (res/Err "ERR_ARG: init_ptk_fp must be non-empty"))
         ((not qual-ft-tx-flush) (res/Err "ERR_NOSYS: FT-SAE requires WL-QUAL-V4-FT-TX-FLUSH"))
         ((not (wla4/os-wl-v4-wifi-auth-ok 4 9 19 1 126 0 1 1 4 4 6 0 1 mdid mdid-eq r0kh-nz
                                          qual-ext-auth qnfr entropy-ok 0 0))
@@ -471,24 +526,35 @@
   ;; Seed an installed group key (GTK or IGTK) in seen_group_floors for the initial BSS.
   (def wpa3-v4-ft-seed-group-key ((st FtRoamState) (kk i64) (kidx i64) (fp str)
                                   (floor-pn i64)) -> (res/Result FtRoamState str)
-    (let* ((seq (ftroamstate-next-op-seq st))
-           (ent (make-ftgroupkeyfloor kk fp floor-pn (FT-HWM-CAPTURED) t kidx seq))
-           (ur (upsert-group-floor (ftroamstate-seen-group-floors st) ent nil nil)))
-      (if (res/err-p ur)
-        (res/Err (res/err-err ur))
-        (res/Ok (make-ftroamstate
-                  (ftroamstate-akm st) (ftroamstate-mdid st) (ftroamstate-qual-no-fw-roam st)
-                  (ftroamstate-qual-ft-tx-flush st) (ftroamstate-supports-floor-max st)
-                  (ftroamstate-supports-atomic-replace st) (ftroamstate-supports-final-hwm st)
-                  (ftroamstate-link-up st) (ftroamstate-link-gen st) (ftroamstate-roam-phase st)
-                  (ftroamstate-attempt-id st) (ftroamstate-pending-tx-ids st)
-                  (ftroamstate-posted-bus-ids st) (ftroamstate-flush-op-seq st)
-                  (ftroamstate-flush-issued st) (ftroamstate-flush-acked st) (ftroamstate-rx-drained st)
-                  (ftroamstate-hw-mutations st) (ftroamstate-install-count st) (fx+ seq 1)
-                  (ftroamstate-ptk-acked st) (ftroamstate-gtk-acked st) (ftroamstate-igtk-acked st)
-                  (ftroamstate-needs-hw-reset st) (ftroamstate-reset-inc st)
-                  (ftroamstate-radio-closed st) (ftroamstate-session-ended st)
-                  (ftroamstate-seen-ptk-fps st) (res/ok-val ur) (ftroamstate-active-plan st))))))
+    (cond
+      ((or (ftroamstate-radio-closed st) (ftroamstate-needs-hw-reset st) (ftroamstate-session-ended st))
+       (res/Err "ERR_STATE: cannot seed group key on closed/ended FT session"))
+      ((not (valid-group-key-idx-p kk kidx))
+       (res/Err "ERR_ARG: group key kind/index invalid (GTK 2: 1..3, IGTK 3: 4..5)"))
+      ((fx= (len fp) 0)
+       (res/Err "ERR_ARG: group key fingerprint must be non-empty"))
+      ((not (valid-pn48-p floor-pn))
+       (res/Err "ERR_ARG: group key floor_pn out of 48-bit range"))
+      (t
+       (let* ((seq (ftroamstate-next-op-seq st))
+              (ent (make-ftgroupkeyfloor kk fp floor-pn (FT-HWM-CAPTURED) t kidx seq))
+              (cleared (clear-installed-kind (ftroamstate-seen-group-floors st) kk nil))
+              (ur (upsert-group-floor cleared ent nil nil)))
+         (if (res/err-p ur)
+           (res/Err (res/err-err ur))
+           (res/Ok (make-ftroamstate
+                     (ftroamstate-akm st) (ftroamstate-mdid st) (ftroamstate-qual-no-fw-roam st)
+                     (ftroamstate-qual-ft-tx-flush st) (ftroamstate-supports-floor-max st)
+                     (ftroamstate-supports-atomic-replace st) (ftroamstate-supports-final-hwm st)
+                     (ftroamstate-link-up st) (ftroamstate-link-gen st) (ftroamstate-roam-phase st)
+                     (ftroamstate-attempt-id st) (ftroamstate-pending-tx-ids st)
+                     (ftroamstate-posted-bus-ids st) (ftroamstate-flush-op-seq st)
+                     (ftroamstate-flush-issued st) (ftroamstate-flush-acked st) (ftroamstate-rx-drained st)
+                     (ftroamstate-hw-mutations st) (ftroamstate-install-count st) (fx+ seq 1)
+                     (ftroamstate-ptk-acked st) (ftroamstate-gtk-acked st) (ftroamstate-igtk-acked st)
+                     (ftroamstate-needs-hw-reset st) (ftroamstate-reset-inc st)
+                     (ftroamstate-radio-closed st) (ftroamstate-session-ended st)
+                     (ftroamstate-seen-ptk-fps st) (res/ok-val ur) (ftroamstate-active-plan st))))))))
 
   ;; Pre-roam Cut Step 1: atomically close data-plane admission (link_up:=false, link_gen++, attempt_id++).
   (def wpa3-v4-ft-begin-roam ((st FtRoamState)) -> (res/Result FtRoamState str)
@@ -629,63 +695,75 @@
   ;; the same kind regardless of key_idx, with zero hardware mutations emitted.
   (def- plan-one-group-key ((st FtRoamState) (want-kk i64) (spec FtTargetKeySpec) (next-seq i64)
                             (extra-entries i64) (auth-ok i64)) -> (res/Result (pair (list i64) str) str)
-    (if (not (fx= (fttargetkeyspec-key-kind spec) want-kk))
-      (res/Err "ERR_ARG: target group key_kind mismatch")
-      (let* ((kidx (fttargetkeyspec-key-idx spec))
-             (fp (fttargetkeyspec-key-fp spec))
-             (kb (fttargetkeyspec-key-bytes spec))
-             (tcnt (fttargetkeyspec-target-counter spec))
-             (lpn (fttargetkeyspec-live-hw-rx-pn spec))
-             (ex (find-group-floor (ftroamstate-seen-group-floors st) want-kk fp))
-             (dep (find-any-installed-kind (ftroamstate-seen-group-floors st) want-kk))
-             (dep-fp
-               (cond
-                 ((null dep) "")
-                 ((equal (ftgroupkeyfloor-key-fp dep) fp) "")
-                 (t (ftgroupkeyfloor-key-fp dep))))
-             (dep-seq
-               (cond
-                 ((null dep) 0)
-                 ((equal dep-fp "") 0)
-                 (t (ftgroupkeyfloor-install-op-seq dep))))
-             (dep-same-idx (if (null dep) nil (and (not (equal dep-fp "")) (fx= (ftgroupkeyfloor-key-idx dep) kidx)))))
-        (cond
-          ((null ex)
-           ;; Fresh key -> WL4-R12 (auth_origin=2, already_installed=0).
-           (let* ((mode (if (and dep-same-idx (ftroamstate-supports-atomic-replace st))
-                          (FT-KEY-OP-PATH-B-ATOMIC)
-                          (FT-KEY-OP-PATH-A-DEL-INST))))
-             (cond
-               ((fx> (fx+ (len (ftroamstate-seen-group-floors st)) (fx+ extra-entries 1))
-                     (v4abi/MAX-MD-GROUP-KEYS-V4))
-                (res/Err "ERR_RANGE: MAX_MD_GROUP_KEYS (64) cap reached; full SAE re-join required"))
-               ((not (wla4/os-wl-v4-key-install-ok want-kk kb 1 0 1 auth-ok 0 0 2 2))
-                (res/Err "ERR_REPLAY: WL4-R12 (FT_REASSOC) rejected fresh group key installation"))
-               (t (res/Ok (cons (list mode dep-seq next-seq tcnt 1) dep-fp))))))
-          ((ftgroupkeyfloor-installed-now ex)
-           ;; Currently installed same-key floor-advance-only path (NO WL4-R12 install call).
-           (let ((base-fl (if (fx> lpn (ftgroupkeyfloor-retained-floor ex)) lpn (ftgroupkeyfloor-retained-floor ex))))
-             (cond
-               ((not (fx= kidx (ftgroupkeyfloor-key-idx ex)))
-                (res/Err "ERR_REPLAY: same-key floor advance key_idx mismatch"))
-               ((fx< tcnt base-fl)
-                (res/Err "ERR_REPLAY: same-key target counter below retained_floor/live_hw_rx_pn"))
-               ((not (ftroamstate-supports-floor-max st))
-                (res/Err "ERR_NOSYS: receiver lacks monotonic SET_RX_FLOOR_MAX"))
-               (t (res/Ok (cons (list (FT-KEY-OP-FLOOR-ADV) 0 next-seq tcnt 0) ""))))))
-          ;; Retired key -> origin-specific already_installed + WL4-R12 (auth_origin=2).
-          (t
-           (let* ((ret-ok (and (fx= (ftgroupkeyfloor-hwm-status ex) (FT-HWM-CAPTURED))
-                               (fx>= tcnt (ftgroupkeyfloor-retained-floor ex))))
-                  (already (if ret-ok 0 1))
-                  (ifloor (if (fx> (ftgroupkeyfloor-retained-floor ex) tcnt)
-                            (ftgroupkeyfloor-retained-floor ex) tcnt))
-                  (mode (if (and dep-same-idx (ftroamstate-supports-atomic-replace st))
-                          (FT-KEY-OP-PATH-B-ATOMIC)
-                          (FT-KEY-OP-PATH-A-DEL-INST))))
-             (if (not (wla4/os-wl-v4-key-install-ok want-kk kb 1 already 1 auth-ok 0 0 2 2))
-               (res/Err "ERR_REPLAY: WL4-R12 (FT_REASSOC) rejected retired group key installation")
-               (res/Ok (cons (list mode dep-seq next-seq ifloor 0) dep-fp)))))))))
+    (let ((kidx (fttargetkeyspec-key-idx spec))
+          (fp (fttargetkeyspec-key-fp spec))
+          (kb (fttargetkeyspec-key-bytes spec))
+          (tcnt (fttargetkeyspec-target-counter spec))
+          (lpn (fttargetkeyspec-live-hw-rx-pn spec)))
+      (cond
+        ((not (fx= (fttargetkeyspec-key-kind spec) want-kk))
+         (res/Err "ERR_ARG: target group key_kind mismatch"))
+        ((not (valid-group-key-idx-p want-kk kidx))
+         (res/Err "ERR_ARG: target group key_idx invalid (GTK 1..3, IGTK 4..5)"))
+        ((fx= (len fp) 0)
+         (res/Err "ERR_ARG: target group key fingerprint must be non-empty"))
+        ((not (valid-pn48-p tcnt))
+         (res/Err "ERR_REPLAY: target group key counter out of 48-bit PN/IPN range"))
+        ((fx< lpn 0)
+         (res/Err "ERR_ARG: live_hw_rx_pn must be non-negative"))
+        (t
+         (let* ((ex (find-group-floor (ftroamstate-seen-group-floors st) want-kk fp))
+                (dep (find-any-installed-kind (ftroamstate-seen-group-floors st) want-kk))
+                (dep-fp
+                  (cond
+                    ((null dep) "")
+                    ((equal (ftgroupkeyfloor-key-fp dep) fp) "")
+                    (t (ftgroupkeyfloor-key-fp dep))))
+                (dep-seq
+                  (cond
+                    ((null dep) 0)
+                    ((equal dep-fp "") 0)
+                    (t (ftgroupkeyfloor-install-op-seq dep))))
+                (dep-same-idx (if (null dep) nil (and (not (equal dep-fp "")) (fx= (ftgroupkeyfloor-key-idx dep) kidx)))))
+           (cond
+             ((null ex)
+              ;; Fresh key -> WL4-R12 (auth_origin=2, already_installed=0).
+              (let* ((mode (if (and dep-same-idx (ftroamstate-supports-atomic-replace st))
+                             (FT-KEY-OP-PATH-B-ATOMIC)
+                             (FT-KEY-OP-PATH-A-DEL-INST))))
+                (cond
+                  ((fx> (fx+ (len (ftroamstate-seen-group-floors st)) (fx+ extra-entries 1))
+                        (v4abi/MAX-MD-GROUP-KEYS-V4))
+                   (res/Err "ERR_RANGE: MAX_MD_GROUP_KEYS (64) cap reached; full SAE re-join required"))
+                  ((not (wla4/os-wl-v4-key-install-ok want-kk kb 1 0 1 auth-ok 0 0 2 2))
+                   (res/Err "ERR_REPLAY: WL4-R12 (FT_REASSOC) rejected fresh group key installation"))
+                  (t (res/Ok (cons (list mode dep-seq next-seq tcnt 1) dep-fp))))))
+             ((ftgroupkeyfloor-installed-now ex)
+              ;; Currently installed same-key floor-advance-only path (NO WL4-R12 install call).
+              (let ((base-fl (if (fx> lpn (ftgroupkeyfloor-retained-floor ex)) lpn (ftgroupkeyfloor-retained-floor ex))))
+                (cond
+                  ((not (fx= kb 16))
+                   (res/Err "ERR_REPLAY: same-key floor advance requires 16-byte CCMP/BIP key length"))
+                  ((not (fx= kidx (ftgroupkeyfloor-key-idx ex)))
+                   (res/Err "ERR_REPLAY: same-key floor advance key_idx mismatch"))
+                  ((fx< tcnt base-fl)
+                   (res/Err "ERR_REPLAY: same-key target counter below retained_floor/live_hw_rx_pn"))
+                  ((not (ftroamstate-supports-floor-max st))
+                   (res/Err "ERR_NOSYS: receiver lacks monotonic SET_RX_FLOOR_MAX"))
+                  (t (res/Ok (cons (list (FT-KEY-OP-FLOOR-ADV) 0 next-seq tcnt 0) ""))))))
+             ;; Retired key -> origin-specific already_installed + WL4-R12 (auth_origin=2).
+             (t
+              (let* ((ret-ok (and (fx= (ftgroupkeyfloor-hwm-status ex) (FT-HWM-CAPTURED))
+                                  (fx>= tcnt (ftgroupkeyfloor-retained-floor ex))))
+                     (already (if ret-ok 0 1))
+                     (ifloor (if (fx> (ftgroupkeyfloor-retained-floor ex) tcnt)
+                               (ftgroupkeyfloor-retained-floor ex) tcnt))
+                     (mode (if (and dep-same-idx (ftroamstate-supports-atomic-replace st))
+                             (FT-KEY-OP-PATH-B-ATOMIC)
+                             (FT-KEY-OP-PATH-A-DEL-INST))))
+                (if (not (wla4/os-wl-v4-key-install-ok want-kk kb 1 already 1 auth-ok 0 0 2 2))
+                  (res/Err "ERR_REPLAY: WL4-R12 (FT_REASSOC) rejected retired group key installation")
+                  (res/Ok (cons (list mode dep-seq next-seq ifloor 0) dep-fp)))))))))))
 
   ;; End FT session permanently (used on cap exhaustion or abort).
   (def- end-ft-session ((st FtRoamState)) -> FtRoamState
@@ -722,11 +800,14 @@
                     (if (ftroamstate-qual-ft-tx-flush st) 1 0) 0 0))
            (auth-ok (if (and r4-ok (fx= (ftroamauthevidence-reassoc-rsp-attempt-bound ev) 1)) 1 0)))
       (cond
+        ((or (ftroamstate-radio-closed st) (ftroamstate-needs-hw-reset st) (ftroamstate-session-ended st))
+         (cons st (res/Err "ERR_STATE: FT pre-auth blocked on closed/ended session")))
         ((not (fx= (ftroamstate-roam-phase st) (FT-ROAM-REASSOC-SENT)))
          (cons st (res/Err "ERR_STATE: FT pre-auth requires REASSOC-SENT phase")))
         ((not (fx= auth-ok 1))
          (cons st (res/Err "ERR_RIGHTS: WL4-R4 or Reassoc Response attempt binding rejected")))
         ((or (not (fx= (fttargetkeyspec-key-kind ptk) 1))
+             (fx= (len (fttargetkeyspec-key-fp ptk)) 0)
              (not (wla4/os-wl-v4-key-install-ok 1 (fttargetkeyspec-key-bytes ptk) 1
                     (if (str-in-p (fttargetkeyspec-key-fp ptk) (ftroamstate-seen-ptk-fps st)) 1 0)
                     1 auth-ok 0 0 2 2)))
@@ -799,13 +880,13 @@
                      (ftroamstate-next-op-seq st) nil nil nil nil (ftroamstate-reset-inc st) nil nil
                      (ftroamstate-seen-ptk-fps st) (ftroamstate-seen-group-floors st) plan2)))))))
 
-  ;; Record retiring group key HWM into seen_group_floors (CAPTURED if supported & >= 0, else NON_REUSABLE).
+  ;; Record retiring group key HWM into seen_group_floors (CAPTURED if supported & valid 48-bit PN, else NON_REUSABLE).
   (def- record-departing-hwm ((st FtRoamState) (kk i64) (dep-fp str) (dep-seq i64)
                               (final-hw-rx-pn i64)) -> (res/Result (list FtGroupKeyFloor) str)
     (let ((ent (find-group-floor (ftroamstate-seen-group-floors st) kk dep-fp)))
       (if (null ent)
         (res/Err "ERR_STATE: departing group key missing from seen_group_floors")
-        (let* ((can-cap (and (ftroamstate-supports-final-hwm st) (fx>= final-hw-rx-pn 0)))
+        (let* ((can-cap (and (ftroamstate-supports-final-hwm st) (valid-pn48-p final-hw-rx-pn)))
                (old-fl (ftgroupkeyfloor-retained-floor ent))
                (next-fl (if can-cap (let ((c (fx+ final-hw-rx-pn 1))) (if (fx> c old-fl) c old-fl)) old-fl))
                (hst (if can-cap (FT-HWM-CAPTURED) (FT-HWM-NON-REUSABLE)))
@@ -822,14 +903,17 @@
          (res/Err "ERR_STATE: Path A delete ack requires submitted FT commit"))
         ((not (fx= attempt-id (ftroamplan-attempt-id plan)))
          (res/Err "ERR_STALE: delete ack attempt_id mismatch"))
-        ((or (not (fx= kind 2)) (not (fx= kind 3)))
+        ((or (fx= kind 2) (fx= kind 3))
          (let* ((is-g (fx= kind 2))
                 (mode (if is-g (ftroamplan-gtk-mode plan) (ftroamplan-igtk-mode plan)))
+                (already-del (if is-g (ftroamplan-gtk-del-acked plan) (ftroamplan-igtk-del-acked plan)))
                 (want-seq (if is-g (ftroamplan-gtk-dep-seq plan) (ftroamplan-igtk-dep-seq plan)))
                 (dep-fp (if is-g (ftroamplan-gtk-dep-fp plan) (ftroamplan-igtk-dep-fp plan))))
            (cond
              ((not (fx= mode (FT-KEY-OP-PATH-A-DEL-INST)))
               (res/Err "ERR_STATE: delete ack only valid on Path A"))
+             (already-del
+              (res/Err "ERR_STALE: duplicate Path A delete ack"))
              ((or (fx= want-seq 0) (not (fx= dep-seq want-seq)))
               (res/Err "ERR_STALE: delayed delete ack departing_key_op_seq mismatch"))
              (t
@@ -903,7 +987,9 @@
            (cond
              ((not (fx= mode (FT-KEY-OP-PATH-B-ATOMIC)))
               (res/Err "ERR_STATE: atomic ack rejected on non-Path-B plan"))
-             ((or (not (fx= dep-seq want-dep)) (not (fx= tgt-seq want-tgt)))
+             ((if is-g (ftroamstate-gtk-acked st) (ftroamstate-igtk-acked st))
+              (res/Err "ERR_STALE: duplicate Path B atomic replace ack"))
+             ((or (fx= want-dep 0) (not (fx= dep-seq want-dep)) (not (fx= tgt-seq want-tgt)))
               (res/Err "ERR_STALE: Path B atomic ack departing or target op_seq mismatch"))
              (t
               (let ((dr (record-departing-hwm st kind dep-fp dep-seq old-final-hw-rx-pn)))
@@ -930,11 +1016,15 @@
         ((not (fx= attempt-id (ftroamplan-attempt-id plan)))
          (res/Err "ERR_STALE: key ack attempt_id mismatch"))
         ((fx= kind 1)
-         (if (not (fx= op-seq (ftroamplan-ptk-op-seq plan)))
-           (res/Err "ERR_STALE: PTK ack op_seq mismatch")
-           (res/Ok (finish-ack-update st plan t (ftroamstate-gtk-acked st) (ftroamstate-igtk-acked st)
-                     (add-ptk-fp-bounded (ftroamplan-ptk-fp plan) (ftroamstate-seen-ptk-fps st))
-                     (ftroamstate-seen-group-floors st)))))
+         (cond
+           ((ftroamstate-ptk-acked st)
+            (res/Err "ERR_STALE: duplicate PTK ack"))
+           ((not (fx= op-seq (ftroamplan-ptk-op-seq plan)))
+            (res/Err "ERR_STALE: PTK ack op_seq mismatch"))
+           (t
+            (res/Ok (finish-ack-update st plan t (ftroamstate-gtk-acked st) (ftroamstate-igtk-acked st)
+                      (add-ptk-fp-bounded (ftroamplan-ptk-fp plan) (ftroamstate-seen-ptk-fps st))
+                      (ftroamstate-seen-group-floors st))))))
         ((or (fx= kind 2) (fx= kind 3))
          (let* ((is-g (fx= kind 2))
                 (mode (if is-g (ftroamplan-gtk-mode plan) (ftroamplan-igtk-mode plan)))
@@ -946,6 +1036,8 @@
            (cond
              ((fx= mode (FT-KEY-OP-PATH-B-ATOMIC))
               (res/Err "ERR_STATE: Path B requires single-step atomic replace ack (no separate install)"))
+             ((if is-g (ftroamstate-gtk-acked st) (ftroamstate-igtk-acked st))
+              (res/Err "ERR_STALE: duplicate group key ack"))
              ((and (fx= mode (FT-KEY-OP-PATH-A-DEL-INST)) (not del-ok))
               (res/Err "ERR_STATE: Path A target install blocked until departing delete ack arrives"))
              ((not (fx= op-seq want-seq))
@@ -1003,11 +1095,13 @@
                                (tls-mode i64) (tls-engine-bound i64) (resolver-count i64)
                                (dir-inbound-new i64) (rfkill i64) (quarantined i64))
       -> (res/Result bool str)
-    (let ((smg (if (equal src-mac pinned-gw-mac) 1 0)))
-      (if (wla4/os-wl-v4-owe-v4-ok 1 1 0 1 1 smg is-group-addr eff-zone tls-mode tls-engine-bound
-                                   resolver-count dir-inbound-new rfkill quarantined)
-        (res/Ok t)
-        (res/Err "ERR_RIGHTS: WL4-R8 rejected IPv4 OWE Cut 1 flow"))))
+    (if (not (and (valid-unicast-mac-p pinned-gw-mac) (fx= (len src-mac) 6)))
+      (res/Err "ERR_ARG: pinned_gw_mac must be 6-byte non-zero unicast MAC")
+      (let ((smg (if (equal src-mac pinned-gw-mac) 1 0)))
+        (if (wla4/os-wl-v4-owe-v4-ok 1 1 0 1 1 smg is-group-addr eff-zone tls-mode tls-engine-bound
+                                     resolver-count dir-inbound-new rfkill quarantined)
+          (res/Ok t)
+          (res/Err "ERR_RIGHTS: WL4-R8 rejected IPv4 OWE Cut 1 flow")))))
 
   ;; Cut 2 Authenticated Application Delivery: release decrypted bytes strictly after TLS peer auth succeeds.
   (def wpa3-v4-owe-cut2-deliver ((tls-authenticated bool) (plaintext str)) -> (res/Result str str)
