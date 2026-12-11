@@ -1117,6 +1117,7 @@ function xcaSimdSrcs(ins) {
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
     case sym("v-sha256su1"):
+    case sym("v-sdot-s4"):
     {
       return [xcaV(nth(1n, ins)), xcaV(nth(2n, ins)), xcaV(nth(3n, ins))];
     }
@@ -1988,6 +1989,7 @@ function xcaSimdOpP(op) {
         case sym("v-sha256h2"):
         case sym("v-sha256su0"):
         case sym("v-sha256su1"):
+        case sym("v-sdot-s4"):
         {
           return true;
         }

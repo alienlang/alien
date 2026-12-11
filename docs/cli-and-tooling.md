@@ -68,7 +68,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make compiler`:** Builds `build/alien-compiler` from [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln), verifying exact byte-for-byte **Stage-2 == Stage-3**. Uses a SHA-256-checked `.build_cache` entry when present; pass `NO_CACHE=1` to bypass the cache and re-verify the fixed point.
 - **`make compiler-fast`:** Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`); `NO_CACHE=1` keeps linker intermediates in disposable scratch.
 - **`make tools`:** Builds all 16 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.
-- **`make assemble`:** Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the 200 modules in `COMPILER_MODULES` (`180` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
+- **`make assemble`:** Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the 201 modules in `COMPILER_MODULES` (`181` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
 - **`make test-mt`:** Runs multi-target smoke checks (swarm selftest, seeded multi-target differential oracle, Win64 SIMD spill, and native macOS host/SDK checks on Darwin).
 - **`make test-darwin-full`:** On Apple Silicon macOS hosts, runs a cold bootstrap verifying byte-exact Stage-2 == Stage-3 Mach-O objects, `alien-test --only 0`, `make render-src`, and portable `build/alien-test` suites.
@@ -350,7 +350,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 
 - **`--file <path>`:** Input `.aln` source file to compile, execute, verify, render, format, or extract.
 - **`--aln-manifest <path>`:** Manifest file listing `.aln` sources to compile, instead of `--file`.
-- **`--assemble [dir]`:** Writes all compiler modules to `<dir>/xa_compiler_all.aln` (`dir` defaults to `.`), in the same order and byte format as `make assemble`. Run `build/alien --assemble src` from the repository root. Standalone `--assemble` (without `--file` or `--aln-manifest`) rejects compile-only multi-target flags (such as `--out-obj`, `--lib`, `--wasm-*`, `--a64-lse`/`--no-a64-lse`, `--minos`, `--sdk-version`, `--android-api`, and `--link-*`).
+- **`--assemble [dir]`:** Writes all compiler modules to `<dir>/xa_compiler_all.aln` (`dir` defaults to `.`), in the same order and byte format as `make assemble`. Run `build/alien --assemble src` from the repository root. Standalone `--assemble` (without `--file` or `--aln-manifest`) rejects compile-only multi-target flags (such as `--out-obj`, `--lib`, `--wasm-*`, `--a64-lse`/`--no-a64-lse`, `--a64-dotprod`/`--no-a64-dotprod`, `--minos`, `--sdk-version`, `--android-api`, and `--link-*`).
 - **`--jit-aln <path>`:** Run in-process W^X JIT directly via the native compiler (no temp ELF). Cannot be combined with `--file` or `--aln-manifest`. The compiler binary must carry the JIT capability ELF `PT_NOTE`; with `--target aarch64-linux`, pass an AArch64 compiler binary (`--compiler`), run natively or via `qemu-aarch64` (`--safe-jit` on AArch64 requires a native AArch64 host).
 - **`--sandbox`:** Run `--jit-aln` in the Tier 1 hardened in-process sandbox.
 - **`--safe-jit`:** Run `--jit-aln` in the Tier 2 OS-isolated `seccomp-bpf` sandbox (`--caps none`).
@@ -385,6 +385,9 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--a64-lse` / `--no-a64-lse`:**
   - Force ARMv8.1-A LSE atomics (`casal`/`ldaddal`/`swpal`) on or off (baseline ARMv8.0 LL/SC) for AArch64 targets (also `ALIEN_A64_LSE=1|0`; CLI overrides env).
   - Auto-enabled on `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios` with `--minos >= 16` (default `17.0`); disabled on iOS `< 16`, `aarch64-linux`, and `aarch64-linux-android`.
+- **`--a64-dotprod` / `--no-a64-dotprod`:**
+  - Emit ARMv8.2-A `+dotprod` `sdot vD.4s, vA.16b, vB.16b` (`--a64-dotprod`) or baseline ARMv8.0-A NEON `smull`/`saddlp`/`addp` (`--no-a64-dotprod`) for signed-byte `v.sdot` on AArch64 targets.
+  - Disabled by default on every AArch64 target (including `aarch64-linux`, `aarch64-linux-android`, `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios`) so default builds stay portable across ARMv8.0-A and A10/A11/A12-class devices without `FEAT_DotProd`.
 - **`--fp-contract=<fast\|off>`:** `off` (default) preserves separate multiply and add/subtract rounding; `fast` may fuse eligible single-use products. Explicit FMA builtins always fuse, XAO isolates `fast` cache keys, and JIT accepts `off` only.
 - **`--acr`:**
   - Opt into the first-party **ACR** M:N preemptive green-actor runtime (`--runtime=acr`; zero overhead on default stock builds; see [Concurrency Guide](concurrency-guide.md) and [ACR Reference](ACR.md)).
@@ -436,7 +439,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--no-typecheck`:** Skip offline static type checking and type-inference rounds for fast scripting/JIT iteration (see [`--no-typecheck` Reference](#--no-typecheck-reference--compatibility)).
 - **`--check-only`:**
   - Run all compile checks on `--file` / `--aln-manifest` (reader, macros, name/arity, static types, `--strict-types`, `!T`, `--caps`, codegen) into a temp directory and discard the artifact without running it.
-  - Prints `Checked <file> (no errors, no artifact) in <ms> ms` (or JSON `stage: "check"`); rejected with `--bin`/`--out-elf`, `--out-obj`, `--link-*`, `--run`, `--acr`, `--lib`, `--strict-c-abi`, `--a64-lse`/`--no-a64-lse`, `--assemble`, and non-compile modes.
+  - Prints `Checked <file> (no errors, no artifact) in <ms> ms` (or JSON `stage: "check"`); rejected with `--bin`/`--out-elf`, `--out-obj`, `--link-*`, `--run`, `--acr`, `--lib`, `--strict-c-abi`, `--a64-lse`/`--no-a64-lse`, `--a64-dotprod`/`--no-a64-dotprod`, `--assemble`, and non-compile modes.
 - **`--strict-types`:** Require explicit type annotations on all top-level user defs and forbid implicit/explicit `any`, bare containers/generics, and unconstrained untyped lambdas (see [`--strict-types` Reference](#--strict-types-reference--compatibility)).
 - **`--opt`:** Run proof-carrying E-Graph AST optimizer (`alien-opt`) before compile or verify.
 - **`--opt-laws <path>`:** Custom agent rewrite laws file for `--opt` (disallowed with `--verify` / `--verify-native`).
@@ -741,6 +744,7 @@ build/alien --file app.aln --xao-cache .xao_cache --workers 4 --bin build/app
 - **`--strict-types`:** Compile user units with `--strict-types` (uses isolated cache keys; mutually exclusive with `--no-typecheck`).
 - **`--no-typecheck`:** Compile user units with `--no-typecheck` (uses isolated cache keys; mutually exclusive with `--strict-types`).
 - **`-O2` / `--O2`:** Compile `x86_64-linux` and `aarch64-linux` user and stdlib units with `-O2` optimizations (isolated cache key; mutually exclusive with `--acr-coop`).
+- **`--a64-dotprod` / `--no-a64-dotprod`:** Opt-in ARMv8.2-A `+dotprod` `sdot` codegen for AArch64 targets (OFF by default on every AArch64 target; isolated XAO cache key; mutually exclusive with each other and rejected on non-AArch64 targets).
 - **`--acr` / `--acr-coop`:** Compile and link x86-64 units with the ACR green-actor runtime (preemptive or cooperative; caches `_runtime_acr_<sha>.xao2` once per compiler; `--acr-coop` is mutually exclusive with `-O2`).
 - **`--json`:** Emit single-line JSON status/diagnostics.
 - **`--self-test`:** Run built-in linker verification suite.
@@ -929,7 +933,7 @@ All 16 native tools are written in pure-by-default Alien, compile to zero-libc s
   - **Purpose & Key Flags:** Unified compiler/JIT/sandbox/verify/render/fmt/daemon CLI (see [Section 3](#3-the-alien-cli-buildalien)).
 - **`alien-link`:**
   - **Source:** [`tools/xa_xao_linker.aln`](../tools/xa_xao_linker.aln)
-  - **Purpose & Key Flags:** Parallel HMAC-authenticated `.xao` (`XAO7`/`XSG8`/`XPL2`/`XIF1`) linker: `--manifest <file>`, `--out-elf <path>`, `--compiler <path>`, `--cache-dir <dir>`, `--target x86_64-linux\|aarch64-linux`, `--workers 0..64`, `--bss-size <N>`, `--strict-types`, `--no-typecheck`, `-O2`/`--O2`, `--acr`, `--acr-coop`, `--verify-ir`, `--fp-contract=fast\|off` (hidden; `fast` isolates the compiler cache key), `--json`, `--self-test`.
+  - **Purpose & Key Flags:** Parallel HMAC-authenticated `.xao` (`XAO7`/`XSG8`/`XPL2`/`XIF1`) linker: `--manifest <file>`, `--out-elf <path>`, `--compiler <path>`, `--cache-dir <dir>`, `--target x86_64-linux\|aarch64-linux`, `--workers 0..64`, `--bss-size <N>`, `--strict-types`, `--no-typecheck`, `-O2`/`--O2`, `--a64-dotprod`/`--no-a64-dotprod`, `--acr`, `--acr-coop`, `--verify-ir`, `--fp-contract=fast\|off` (hidden; `fast` isolates the compiler cache key), `--json`, `--self-test`.
 - **`alien-opt`:**
   - **Source:** [`tools/xa_opt.aln`](../tools/xa_opt.aln)
   - **Purpose & Key Flags:** Proof-carrying parallel E-Graph AST optimizer: `--file <in.aln>`, `--out <out.aln>`, `--lib-dir <dir>` (repeatable), `--emit-lean-proof <out.lean>`, `--laws <laws.aln>`, `--iters <N>` (default `4`), `--node-cap <N>` (default `250`), `--stats`, `--list-builtin-laws`, `--list-builtin-law-definitions`, `--self-test`.

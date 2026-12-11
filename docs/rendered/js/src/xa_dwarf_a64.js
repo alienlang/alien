@@ -745,9 +745,12 @@ function xaDwarfA64Link(cmod, codeChunks, rtData, udata, jitNoteP) {
  */
 /** @caps (!jit !io !fs-ro !try) */
 function xaCompileAirA64ElfDbg(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, dbg) {
-  const cmod0 = xaBeA64CmodWithLse(
-    xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
-    xaBeA64CliLseP()
+  const cmod0 = xaBeA64CmodWithDotprod(
+    xaBeA64CmodWithLse(
+      xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
+      xaBeA64CliLseP()
+    ),
+    xaBeA64CliDotprodP()
   );
   const cap = xaBeA64BuildElfFromCmod(xaCmodUpd(cmod0, _dbg, xaDwsCtx(nth(1n, dbg))), prof);
   if ((vecp(cap) && al_eq(al_at(cap, 0n), sym("xa-dwarf-capture")))) {

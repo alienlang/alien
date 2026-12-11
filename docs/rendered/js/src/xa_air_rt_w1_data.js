@@ -1056,38 +1056,24 @@ function xaAirRtW1dHelperPart01() {
       [[sym("mx"), sym("i64")]],
       sym("->"),
       null,
-      [sym("attrs"), sym("noreturn")],
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
       [sym("call-void"), "rt_restore_heap_regs"],
       [
         sym("if"),
-        [
-          sym("not"),
-          [
-            sym("or"),
-            [sym("=="), sym("mx"), 33554432n],
-            [sym("=="), sym("mx"), 134217724n],
-            [sym("=="), sym("mx"), 268435456n]
-          ]
-        ],
-        [sym("tailcall"), "rt_prim_oob"]
+        [sym("=="), sym("mx"), 33554432n],
+        [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_ef_vsz_33m"]]
       ],
       [
-        sym("let*"),
-        [
-          [
-            sym("m1"),
-            sym("val"),
-            [
-              sym("call"),
-              "rt_str_append2",
-              [sym("data"), "rt_d_ef_vsz1"],
-              [sym("call"), "rt_b_number_to_string", [sym("fix-word"), [sym("shl"), sym("mx"), 3n]]]
-            ]
-          ],
-          [sym("m2"), sym("val"), [sym("call"), "rt_str_append2", sym("m1"), [sym("data"), "rt_d_ef_vsz2"]]]
-        ],
-        [sym("tailcall"), "rt_fatal_str", sym("m2")]
-      ]
+        sym("if"),
+        [sym("=="), sym("mx"), 134217724n],
+        [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_ef_vsz_134m"]]
+      ],
+      [
+        sym("if"),
+        [sym("=="), sym("mx"), 268435456n],
+        [sym("tailcall"), "rt_fatal_str", [sym("data"), "rt_d_ef_vsz_268m"]]
+      ],
+      [sym("tailcall"), "rt_prim_oob"]
     ],
     [
       sym("routine"),

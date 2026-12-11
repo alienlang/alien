@@ -953,6 +953,7 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("v-smull2-s4"):
     case sym("v-addp-s4"):
     case sym("v-saddlp-s4"):
+    case sym("v-sdot-s4"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):
@@ -1575,6 +1576,7 @@ export function xaBeA64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case sym("v-smull2-s4"):
     case sym("v-addp-s4"):
     case sym("v-saddlp-s4"):
+    case sym("v-sdot-s4"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):
@@ -2029,6 +2031,7 @@ export function xaBeA64RcsUsesFpSpLrP(ins: unknown): unknown {
     case sym("v-smull2-s4"):
     case sym("v-addp-s4"):
     case sym("v-saddlp-s4"):
+    case sym("v-sdot-s4"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):

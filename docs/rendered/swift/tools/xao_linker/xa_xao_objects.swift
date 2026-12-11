@@ -3620,8 +3620,10 @@ private func xalMachoObjArgv(_ compBin: String, _ tcMode: String, _ inFlag: Stri
     let b3 = (stringFind(tcMode, "verify-ir", 0) >= 0 ? append(b2, ["--verify-ir"]) : b2)
     let b4 = (stringFind(tcMode, "+fp-contract=fast", 0) >= 0 ? append(b3, ["--fp-contract=fast"]) : b3)
     let lse = xalA64LseDdFlag(tcMode)
+    let dp = xalA64DpDdFlag(tcMode)
     let b5 = (lse != nil ? append(b4, [lse]) : b4)
-    return append(b5, [inFlag, inVal])
+    let b6 = (dp != nil ? append(b5, [dp]) : b5)
+    return append(b6, [inFlag, inVal])
 }
 
 /// Join manifest file paths with trailing newlines for temporary ordered compilation manifests.

@@ -2042,6 +2042,9 @@ private fun xaBeA64InstWordPq(op: Any?, a1: Any?, a2: Any?, a3: Any?, a4: Any?):
         "v-addp-s4" -> {
             return xaBeA64Dproc2Word(1319156736L, a1, a2, a3)
         }
+        "v-sdot-s4" -> {
+            return xaBeA64Dproc2Word(1317049344L, a1, a2, a3)
+        }
         "v-umull-s2" -> {
             return xaBeA64Dproc2Word(782286848L, a1, a2, a3)
         }

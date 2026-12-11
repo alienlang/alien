@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 124 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5327,6 +5327,218 @@ function xaBeWasmDietCompactFbipBeamRoutines(): unknown {
   ];
 }
 
+/**
+ * Compact Wasm32 Cheney GC scanners under `--wasm-compact`: delegates to `rt_w1s_gc_scan_obj_{minor,2gen}`,
+ * replacing ~5.5 KiB of unrolled SIMD copy trees with two compact 10-line loops (exact 2-gen GC semantics).
+ */
+// local
+function xaBeWasmDietCompactGcLoops(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_w1s_gc_scan_minor_loop",
+      [
+        [sym("scan_s"), sym("i64")],
+        [sym("to_p_in"), sym("i64")],
+        [sym("ns"), sym("i64")],
+        [sym("nsz"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [
+          [sym("scan"), sym("i64"), sym("scan_s")],
+          [sym("to_p"), sym("i64"), sym("to_p_in")],
+          [sym("tmp"), sym("ptr"), [sym("alloca"), 8n]]
+        ],
+        [
+          sym("while"),
+          [sym("u<"), sym("scan"), sym("to_p")],
+          [sym("store"), sym("i64"), sym("tmp"), 0n, sym("to_p")],
+          [
+            sym("set!"),
+            sym("scan"),
+            [
+              sym("call"),
+              "rt_w1s_gc_scan_obj_minor",
+              sym("scan"),
+              sym("ns"),
+              sym("nsz"),
+              [sym("ptr->i64"), sym("tmp")]
+            ]
+          ],
+          [sym("set!"), sym("to_p"), [sym("load"), sym("i64"), sym("tmp"), 0n]]
+        ],
+        [sym("ret"), sym("to_p")]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_w1s_gc_scan_major_loop",
+      [
+        [sym("scan_s"), sym("i64")],
+        [sym("to_p_in"), sym("i64")],
+        [sym("ns"), sym("i64")],
+        [sym("nsz"), sym("i64")],
+        [sym("os"), sym("i64")],
+        [sym("osz"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [
+          [sym("scan"), sym("i64"), sym("scan_s")],
+          [sym("to_p"), sym("i64"), sym("to_p_in")],
+          [sym("tmp"), sym("ptr"), [sym("alloca"), 8n]]
+        ],
+        [
+          sym("while"),
+          [sym("u<"), sym("scan"), sym("to_p")],
+          [sym("store"), sym("i64"), sym("tmp"), 0n, sym("to_p")],
+          [
+            sym("set!"),
+            sym("scan"),
+            [
+              sym("call"),
+              "rt_w1s_gc_scan_obj_2gen",
+              sym("scan"),
+              sym("ns"),
+              [sym("+"), sym("ns"), sym("nsz")],
+              sym("os"),
+              [sym("+"), sym("os"), sym("osz")],
+              [sym("ptr->i64"), sym("tmp")],
+              1n
+            ]
+          ],
+          [sym("set!"), sym("to_p"), [sym("load"), sym("i64"), sym("tmp"), 0n]]
+        ],
+        [sym("ret"), sym("to_p")]
+      ]
+    ]
+  ];
+}
+
+/** Compact no-BigInt `rt_w1n_f64_unbox_slow` and `rt_w1d_val_to_f32_bits` when BigInts are provably unconstructible. */
+// local
+function xaBeWasmDietNobigFltRoutines(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_w1n_f64_unbox_slow",
+      [[sym("x"), sym("val")]],
+      sym("->"),
+      [sym("f64")],
+      [sym("attrs"), sym("noguard")],
+      [sym("call-void"), "rt_err_not_num"],
+      [sym("ret"), [sym("bits->f64"), 0n]]
+    ],
+    [
+      sym("routine"),
+      "rt_w1d_val_to_f32_bits",
+      [[sym("x"), sym("val")]],
+      sym("->"),
+      [sym("i32")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("w"), sym("i64"), [sym("val->i64"), sym("x")]],
+          [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("tg"), 0n],
+          [
+            sym("let"),
+            [[sym("v"), sym("i64"), [sym("sar"), sym("w"), 3n]]],
+            [sym("if"), [sym("=="), sym("v"), 0n], [sym("ret"), [sym("trunc"), sym("i32"), 0n]]],
+            [
+              sym("let*"),
+              [
+                [sym("neg"), sym("i64"), [sym("if"), [sym("<"), sym("v"), 0n], 1n, 0n]],
+                [
+                  sym("mag"),
+                  sym("i64"),
+                  [sym("if"), [sym("!="), sym("neg"), 0n], [sym("-"), 0n, sym("v")], sym("v")]
+                ],
+                [sym("lz"), sym("i64"), [sym("clz"), sym("mag")]],
+                [sym("norm64"), sym("i64"), [sym("shl"), sym("mag"), sym("lz")]],
+                [sym("exp"), sym("i64"), [sym("-"), 63n, sym("lz")]],
+                [sym("mant"), sym("i64"), [sym("shr"), sym("norm64"), 40n]],
+                [sym("rem40"), sym("i64"), [sym("and"), sym("norm64"), 1099511627775n]],
+                [sym("rnd"), sym("i64"), [sym("shr"), sym("rem40"), 39n]],
+                [sym("stk"), sym("i64"), [sym("and"), sym("rem40"), 549755813887n]]
+              ],
+              [
+                sym("if"),
+                [sym("!="), sym("rnd"), 0n],
+                [
+                  sym("if"),
+                  [sym("or"), [sym("!="), sym("stk"), 0n], [sym("!="), [sym("and"), sym("mant"), 1n], 0n]],
+                  [
+                    sym("progn"),
+                    [sym("set!"), sym("mant"), [sym("+"), sym("mant"), 1n]],
+                    [
+                      sym("if"),
+                      [sym("!="), [sym("shr"), sym("mant"), 24n], 0n],
+                      [
+                        sym("progn"),
+                        [sym("set!"), sym("mant"), [sym("shr"), sym("mant"), 1n]],
+                        [sym("set!"), sym("exp"), [sym("+"), sym("exp"), 1n]]
+                      ]
+                    ]
+                  ]
+                ]
+              ],
+              [
+                sym("let"),
+                [
+                  [
+                    sym("fbits"),
+                    sym("i64"),
+                    [sym("or"), [sym("shl"), [sym("+"), sym("exp"), 127n], 23n], [sym("and"), sym("mant"), 8388607n]]
+                  ]
+                ],
+                [
+                  sym("if"),
+                  [sym("!="), sym("neg"), 0n],
+                  [sym("set!"), sym("fbits"), [sym("or"), sym("fbits"), 2147483648n]]
+                ],
+                [sym("ret"), [sym("trunc"), sym("i32"), sym("fbits")]]
+              ]
+            ]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("tg"), 5n],
+          [
+            sym("if"),
+            [
+              sym("=="),
+              [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n], 248n],
+              216n
+            ],
+            [
+              sym("ret"),
+              [
+                sym("f32->bits"),
+                [sym("f64->f32"), [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 8n]]
+              ]
+            ]
+          ]
+        ],
+        [sym("call-void"), "rt_err_not_num"],
+        [sym("ret"), [sym("trunc"), sym("i32"), 0n]]
+      ]
+    ]
+  ];
+}
+
 /** Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`). */
 // local
 function xaBeWasmRtDietOverridesFor(caps: unknown, rtSet: unknown, compactP: unknown): unknown {
@@ -5367,18 +5579,22 @@ function xaBeWasmRtDietOverridesFor(caps: unknown, rtSet: unknown, compactP: unk
   const r0b = (
     al_truthy(compactP)
       ? xaAppendFast(
-        xaBeWasmDietCompactSha256Routine(),
+        xaBeWasmDietCompactGcLoops(),
         xaAppendFast(
-          xaBeWasmDietCompactHeapRoutines(),
+          xaBeWasmDietCompactSha256Routine(),
           xaAppendFast(
-            xaBeWasmDietCompactVecRoutines(),
-            xaAppendFast(xaBeWasmDietCompactFbipBeamRoutines(), r0)
+            xaBeWasmDietCompactHeapRoutines(),
+            xaAppendFast(
+              xaBeWasmDietCompactVecRoutines(),
+              xaAppendFast(xaBeWasmDietCompactFbipBeamRoutines(), r0)
+            )
           )
         )
       )
       : r0
   );
-  const r1 = (al_truthy(hasFlt) ? r0b : xaAppendFast(xaBeWasmDietNoF64Arith(rtSet), r0b));
+  const r1a = (al_truthy(hasBig) ? r0b : xaAppendFast(xaBeWasmDietNobigFltRoutines(), r0b));
+  const r1 = (al_truthy(hasFlt) ? r1a : xaAppendFast(xaBeWasmDietNoF64Arith(rtSet), r1a));
   const r2 = cons(
     [
       sym("routine"),

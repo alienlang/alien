@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 186 fns, 0 structs | 64 effectful]
+// [Alien pure view (js) | 187 fns, 0 structs | 64 effectful]
 // effects: sys-exec=11, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2522,11 +2522,25 @@ function xalA64LseDdFlag(mode) {
   }
 }
 
+/** Recover the AArch64 dotprod override flag (`"--no-a64-dotprod"`, `"--a64-dotprod"`, or `nil`) from a build mode. */
+// local
+/** @param {string} mode @returns {unknown} */
+function xalA64DpDdFlag(mode) {
+  if ((stringFind(mode, "+no-a64-dotprod", 0n) >= 0n)) {
+    return "--no-a64-dotprod";
+  } else if ((stringFind(mode, "+a64-dotprod", 0n) >= 0n)) {
+    return "--a64-dotprod";
+  } else {
+    return null;
+  }
+}
+
 /** Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`). */
 /** @param {string} mode @returns {XalStrlist} */
 function xalBuildDdFlagsExt(mode) {
   const acr = xalAcrModeOf(mode);
   const lse = xalA64LseDdFlag(mode);
+  const dp = xalA64DpDdFlag(mode);
   return append(
     (al_truthy(xalVerifyIrModeP(mode)) ? ["--verify-ir"] : null),
     append(
@@ -2535,7 +2549,7 @@ function xalBuildDdFlagsExt(mode) {
         (al_truthy(xalO2ModeP(mode)) ? ["-O2"] : null),
         append(
           (al_equal(acr, "acr") ? ["--acr"] : (al_equal(acr, "acr-coop") ? ["--acr-coop"] : null)),
-          (al_truthy(lse) ? [lse] : null)
+          append((al_truthy(lse) ? [lse] : null), (al_truthy(dp) ? [dp] : null))
         )
       )
     )
@@ -2875,7 +2889,15 @@ function xalRunMissBuildChecked(userPaths, fstats, srcMap, mkey, planPath, manif
   const rtEntry = (al_equal(target, "aarch64-linux") ? "xa-compile-rt-xao-a64" : (al_truthy(acrP) ? "xa-compile-rt-acr-xao-air-x64" : "xa-compile-rt-xao-air-x64"));
   const rtBmode = (
     al_truthy(isA64)
-      ? ((stringFind(tcMode, "+no-a64-lse", 0n) >= 0n) ? "+no-a64-lse" : ((stringFind(tcMode, "+a64-lse", 0n) >= 0n) ? "+a64-lse" : null))
+      ? (() => {
+        const m0 = ((stringFind(tcMode, "+no-a64-lse", 0n) >= 0n) ? "+no-a64-lse" : ((stringFind(tcMode, "+a64-lse", 0n) >= 0n) ? "+a64-lse" : ""));
+        const m1 = ((stringFind(tcMode, "+no-a64-dotprod", 0n) >= 0n) ? (m0 + "+no-a64-dotprod") : ((stringFind(tcMode, "+a64-dotprod", 0n) >= 0n) ? (m0 + "+a64-dotprod") : m0));
+        if (al_equal(m1, "")) {
+          return null;
+        } else {
+          return m1;
+        }
+      })()
       : null
   );
   const rtJob = (
@@ -4028,8 +4050,10 @@ function xalExtObjArgv(compBin, target, tcMode, inFlag, inVal, outObj) {
   const b3 = ((stringFind(tcMode, "verify-ir", 0n) >= 0n) ? append(b2, ["--verify-ir"]) : b2);
   const b4 = ((stringFind(tcMode, "+fp-contract=fast", 0n) >= 0n) ? append(b3, ["--fp-contract=fast"]) : b3);
   const lse = (al_truthy(isIos) ? xalA64LseDdFlag(tcMode) : null);
+  const dp = (al_truthy(isIos) ? xalA64DpDdFlag(tcMode) : null);
   const b5 = (al_truthy(lse) ? append(b4, [lse]) : b4);
-  return append(b5, [inFlag, inVal]);
+  const b6 = (al_truthy(dp) ? append(b5, [dp]) : b5);
+  return append(b6, [inFlag, inVal]);
 }
 
 /**

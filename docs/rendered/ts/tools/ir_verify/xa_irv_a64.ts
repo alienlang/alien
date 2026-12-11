@@ -547,6 +547,7 @@ function xavA64ChkInstG1(ins: readonly unknown[], fnName: string, idx: bigint, o
     case sym("v-smull-s4"):
     case sym("v-smull2-s4"):
     case sym("v-addp-s4"):
+    case sym("v-sdot-s4"):
     case sym("casal-x"):
     case sym("casal-w"):
     case sym("casal-h"):
@@ -1734,6 +1735,7 @@ function xavA64GprWriteMask(ins: readonly unknown[]): bigint {
     case sym("v-smull2-s4"):
     case sym("v-addp-s4"):
     case sym("v-saddlp-s4"):
+    case sym("v-sdot-s4"):
     case sym("v-fcvtl-h"):
     case sym("v-fcvtl2-h"):
     case sym("v-fcvtn-h"):
@@ -2032,6 +2034,7 @@ function xavA64GprValReadMask(ins: readonly unknown[]): bigint {
     case sym("v-smull2-s4"):
     case sym("v-addp-s4"):
     case sym("v-saddlp-s4"):
+    case sym("v-sdot-s4"):
     case sym("v-umov-b"):
     case sym("v-umov-h"):
     case sym("v-umov-s"):
@@ -3357,6 +3360,7 @@ export function xavA64FpDestMask(ins: readonly unknown[]): bigint {
     case sym("v-smull-s4"):
     case sym("v-smull2-s4"):
     case sym("v-addp-s4"):
+    case sym("v-sdot-s4"):
     case sym("v-saddlp-s4"):
     {
       return xavA64Vbit(xavI1(ins));
@@ -3481,6 +3485,7 @@ function xavA64FpSrcMask(ins: readonly unknown[]): bigint {
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
     case sym("v-sha256su1"):
+    case sym("v-sdot-s4"):
     {
       return (xavA64Vbit(xavI1(ins)) | (xavA64Vbit(xavI2(ins)) | xavA64Vbit(xavI3(ins))));
     }

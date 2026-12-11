@@ -1638,10 +1638,18 @@
     ((fx>= (string-find mode "+a64-lse" 0) 0) "--a64-lse")
     (t nil)))
 
+;; Recover the AArch64 dotprod override flag (`"--no-a64-dotprod"`, `"--a64-dotprod"`, or `nil`) from a build mode.
+(def- xal-a64-dp-dd-flag ((mode str)) -> any
+  (cond
+    ((fx>= (string-find mode "+no-a64-dotprod" 0) 0) "--no-a64-dotprod")
+    ((fx>= (string-find mode "+a64-dotprod" 0) 0) "--a64-dotprod")
+    (t nil)))
+
 ;; Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`).
 (def xal-build-dd-flags-ext ((mode str)) -> xal-StrList
   (let ((acr (xal-acr-mode-of mode))
-        (lse (xal-a64-lse-dd-flag mode)))
+        (lse (xal-a64-lse-dd-flag mode))
+        (dp (xal-a64-dp-dd-flag mode)))
     (append (if (xal-verify-ir-mode-p mode) (list "--verify-ir") nil)
             (append (if (fx>= (string-find mode "+fp-contract=fast" 0) 0) (list "--fp-contract=fast") nil)
                     (append (if (xal-o2-mode-p mode) (list "-O2") nil)
@@ -1649,7 +1657,8 @@
                                       ((equal acr "acr") (list "--acr"))
                                       ((equal acr "acr-coop") (list "--acr-coop"))
                                       (t nil))
-                                    (if lse (list lse) nil)))))))
+                                    (append (if lse (list lse) nil)
+                                            (if dp (list dp) nil))))))))
 
 ;; Cache key for `_runtime_acr_<sha>.xao2`: keyed per compiler binary and target so one ACR runtime serves all modes.
 (def xal-rt-acr-key ((target str) (comp-key str) comp-bytes) -> str
@@ -1862,10 +1871,15 @@
                      (acr-p "xa-compile-rt-acr-xao-air-x64")
                      (t "xa-compile-rt-xao-air-x64")))
          (rt-bmode (if is-a64
-                     (cond
-                       ((fx>= (string-find tc-mode "+no-a64-lse" 0) 0) "+no-a64-lse")
-                       ((fx>= (string-find tc-mode "+a64-lse" 0) 0) "+a64-lse")
-                       (t nil))
+                     (let* ((m0 (cond
+                                  ((fx>= (string-find tc-mode "+no-a64-lse" 0) 0) "+no-a64-lse")
+                                  ((fx>= (string-find tc-mode "+a64-lse" 0) 0) "+a64-lse")
+                                  (t "")))
+                            (m1 (cond
+                                  ((fx>= (string-find tc-mode "+no-a64-dotprod" 0) 0) (cat m0 "+no-a64-dotprod"))
+                                  ((fx>= (string-find tc-mode "+a64-dotprod" 0) 0) (cat m0 "+a64-dotprod"))
+                                  (t m0))))
+                       (if (equal m1 "") nil m1))
                      nil))
          (rt-job (if (not rt-hit)
                    (if rt-bmode
@@ -2491,8 +2505,10 @@
          (b3 (if (fx>= (string-find tc-mode "verify-ir" 0) 0) (append b2 (list "--verify-ir")) b2))
          (b4 (if (fx>= (string-find tc-mode "+fp-contract=fast" 0) 0) (append b3 (list "--fp-contract=fast")) b3))
          (lse (if is-ios (xal-a64-lse-dd-flag tc-mode) nil))
-         (b5 (if lse (append b4 (list lse)) b4)))
-    (append b5 (list in-flag in-val))))
+         (dp (if is-ios (xal-a64-dp-dd-flag tc-mode) nil))
+         (b5 (if lse (append b4 (list lse)) b4))
+         (b6 (if dp (append b5 (list dp)) b5)))
+    (append b6 (list in-flag in-val))))
 
 ;; Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and
 ;; TOCTOU-free staged source copies, with key-bound SHA-256 verification and mode-0600 atomic cache publication.

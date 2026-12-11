@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 122 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5154,6 +5154,210 @@ def xa_be_wasm_diet_compact_fbip_beam_routines():
         ]
     ]
 
+# Compact Wasm32 Cheney GC scanners under `--wasm-compact`: delegates to `rt_w1s_gc_scan_obj_{minor,2gen}`,
+# replacing ~5.5 KiB of unrolled SIMD copy trees with two compact 10-line loops (exact 2-gen GC semantics).
+# local
+def xa_be_wasm_diet_compact_gc_loops():
+    return [
+        [
+            sym("routine"),
+            "rt_w1s_gc_scan_minor_loop",
+            [
+                [sym("scan_s"), sym("i64")],
+                [sym("to_p_in"), sym("i64")],
+                [sym("ns"), sym("i64")],
+                [sym("nsz"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [sym("scan"), sym("i64"), sym("scan_s")],
+                    [sym("to_p"), sym("i64"), sym("to_p_in")],
+                    [sym("tmp"), sym("ptr"), [sym("alloca"), 8]]
+                ],
+                [
+                    sym("while"),
+                    [sym("u<"), sym("scan"), sym("to_p")],
+                    [sym("store"), sym("i64"), sym("tmp"), 0, sym("to_p")],
+                    [
+                        sym("set!"),
+                        sym("scan"),
+                        [
+                            sym("call"),
+                            "rt_w1s_gc_scan_obj_minor",
+                            sym("scan"),
+                            sym("ns"),
+                            sym("nsz"),
+                            [sym("ptr->i64"), sym("tmp")]
+                        ]
+                    ],
+                    [sym("set!"), sym("to_p"), [sym("load"), sym("i64"), sym("tmp"), 0]]
+                ],
+                [sym("ret"), sym("to_p")]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_w1s_gc_scan_major_loop",
+            [
+                [sym("scan_s"), sym("i64")],
+                [sym("to_p_in"), sym("i64")],
+                [sym("ns"), sym("i64")],
+                [sym("nsz"), sym("i64")],
+                [sym("os"), sym("i64")],
+                [sym("osz"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [
+                    [sym("scan"), sym("i64"), sym("scan_s")],
+                    [sym("to_p"), sym("i64"), sym("to_p_in")],
+                    [sym("tmp"), sym("ptr"), [sym("alloca"), 8]]
+                ],
+                [
+                    sym("while"),
+                    [sym("u<"), sym("scan"), sym("to_p")],
+                    [sym("store"), sym("i64"), sym("tmp"), 0, sym("to_p")],
+                    [
+                        sym("set!"),
+                        sym("scan"),
+                        [
+                            sym("call"),
+                            "rt_w1s_gc_scan_obj_2gen",
+                            sym("scan"),
+                            sym("ns"),
+                            [sym("+"), sym("ns"), sym("nsz")],
+                            sym("os"),
+                            [sym("+"), sym("os"), sym("osz")],
+                            [sym("ptr->i64"), sym("tmp")],
+                            1
+                        ]
+                    ],
+                    [sym("set!"), sym("to_p"), [sym("load"), sym("i64"), sym("tmp"), 0]]
+                ],
+                [sym("ret"), sym("to_p")]
+            ]
+        ]
+    ]
+
+# Compact no-BigInt `rt_w1n_f64_unbox_slow` and `rt_w1d_val_to_f32_bits` when BigInts are provably unconstructible.
+# local
+def xa_be_wasm_diet_nobig_flt_routines():
+    return [
+        [
+            sym("routine"),
+            "rt_w1n_f64_unbox_slow",
+            [[sym("x"), sym("val")]],
+            sym("->"),
+            [sym("f64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("call-void"), "rt_err_not_num"],
+            [sym("ret"), [sym("bits->f64"), 0]]
+        ],
+        [
+            sym("routine"),
+            "rt_w1d_val_to_f32_bits",
+            [[sym("x"), sym("val")]],
+            sym("->"),
+            [sym("i32")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("w"), sym("i64"), [sym("val->i64"), sym("x")]],
+                    [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("tg"), 0],
+                    [
+                        sym("let"),
+                        [[sym("v"), sym("i64"), [sym("sar"), sym("w"), 3]]],
+                        [sym("if"), [sym("=="), sym("v"), 0], [sym("ret"), [sym("trunc"), sym("i32"), 0]]],
+                        [
+                            sym("let*"),
+                            [
+                                [sym("neg"), sym("i64"), [sym("if"), [sym("<"), sym("v"), 0], 1, 0]],
+                                [sym("mag"), sym("i64"), [sym("if"), [sym("!="), sym("neg"), 0], [sym("-"), 0, sym("v")], sym("v")]],
+                                [sym("lz"), sym("i64"), [sym("clz"), sym("mag")]],
+                                [sym("norm64"), sym("i64"), [sym("shl"), sym("mag"), sym("lz")]],
+                                [sym("exp"), sym("i64"), [sym("-"), 63, sym("lz")]],
+                                [sym("mant"), sym("i64"), [sym("shr"), sym("norm64"), 40]],
+                                [sym("rem40"), sym("i64"), [sym("and"), sym("norm64"), 1099511627775]],
+                                [sym("rnd"), sym("i64"), [sym("shr"), sym("rem40"), 39]],
+                                [sym("stk"), sym("i64"), [sym("and"), sym("rem40"), 549755813887]]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("!="), sym("rnd"), 0],
+                                [
+                                    sym("if"),
+                                    [sym("or"), [sym("!="), sym("stk"), 0], [sym("!="), [sym("and"), sym("mant"), 1], 0]],
+                                    [
+                                        sym("progn"),
+                                        [sym("set!"), sym("mant"), [sym("+"), sym("mant"), 1]],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), [sym("shr"), sym("mant"), 24], 0],
+                                            [
+                                                sym("progn"),
+                                                [sym("set!"), sym("mant"), [sym("shr"), sym("mant"), 1]],
+                                                [sym("set!"), sym("exp"), [sym("+"), sym("exp"), 1]]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("fbits"),
+                                        sym("i64"),
+                                        [sym("or"), [sym("shl"), [sym("+"), sym("exp"), 127], 23], [sym("and"), sym("mant"), 8388607]]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("!="), sym("neg"), 0],
+                                    [sym("set!"), sym("fbits"), [sym("or"), sym("fbits"), 2147483648]]
+                                ],
+                                [sym("ret"), [sym("trunc"), sym("i32"), sym("fbits")]]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("tg"), 5],
+                    [
+                        sym("if"),
+                        [
+                            sym("=="),
+                            [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 0], 248],
+                            216
+                        ],
+                        [
+                            sym("ret"),
+                            [
+                                sym("f32->bits"),
+                                [sym("f64->f32"), [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 8]]
+                            ]
+                        ]
+                    ]
+                ],
+                [sym("call-void"), "rt_err_not_num"],
+                [sym("ret"), [sym("trunc"), sym("i32"), 0]]
+            ]
+        ]
+    ]
+
 # Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 # local
 def xa_be_wasm_rt_diet_overrides_for(caps, rt_set, compact_p):
@@ -5190,19 +5394,23 @@ def xa_be_wasm_rt_diet_overrides_for(caps, rt_set, compact_p):
     )
     r0b = (
         xa_append_fast(
-            xa_be_wasm_diet_compact_sha256_routine(),
+            xa_be_wasm_diet_compact_gc_loops(),
             xa_append_fast(
-                xa_be_wasm_diet_compact_heap_routines(),
+                xa_be_wasm_diet_compact_sha256_routine(),
                 xa_append_fast(
-                    xa_be_wasm_diet_compact_vec_routines(),
-                    xa_append_fast(xa_be_wasm_diet_compact_fbip_beam_routines(), r0)
+                    xa_be_wasm_diet_compact_heap_routines(),
+                    xa_append_fast(
+                        xa_be_wasm_diet_compact_vec_routines(),
+                        xa_append_fast(xa_be_wasm_diet_compact_fbip_beam_routines(), r0)
+                    )
                 )
             )
         )
         if al_truthy(compact_p)
         else r0
     )
-    r1 = (r0b if al_truthy(has_flt) else xa_append_fast(xa_be_wasm_diet_no_f64_arith(rt_set), r0b))
+    r1a = (r0b if al_truthy(has_big) else xa_append_fast(xa_be_wasm_diet_nobig_flt_routines(), r0b))
+    r1 = (r1a if al_truthy(has_flt) else xa_append_fast(xa_be_wasm_diet_no_f64_arith(rt_set), r1a))
     r2 = cons(
         [
             sym("routine"),

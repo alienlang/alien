@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 186 fns, 0 structs | 64 effectful]
+// [Alien pure view (go) | 187 fns, 0 structs | 64 effectful]
 // effects: sys-exec=11, spawn=2
 package alien
 
@@ -2827,10 +2827,23 @@ func xalA64LseDdFlag(mode string) any {
 	}
 }
 
+// Recover the AArch64 dotprod override flag (`"--no-a64-dotprod"`, `"--a64-dotprod"`, or `nil`) from a build mode.
+// local
+func xalA64DpDdFlag(mode string) any {
+	if (stringFind(mode, "+no-a64-dotprod", 0) >= 0) {
+		return "--no-a64-dotprod"
+	} else if (stringFind(mode, "+a64-dotprod", 0) >= 0) {
+		return "--a64-dotprod"
+	} else {
+		return nil
+	}
+}
+
 // Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`).
 func xalBuildDdFlagsExt(mode string) XalStrlist {
 	acr := xalAcrModeOf(mode)
 	lse := xalA64LseDdFlag(mode)
+	dp := xalA64DpDdFlag(mode)
 	return append(
 		func() any { if alTruthy(xalVerifyIrModeP(mode)) { return []any{"--verify-ir"} }; return nil }(),
 		append(
@@ -2847,7 +2860,10 @@ func xalBuildDdFlagsExt(mode string) XalStrlist {
 							return nil
 						}
 					}(),
-					func() any { if alTruthy(lse) { return []any{lse} }; return nil }(),
+					append(
+						func() any { if alTruthy(lse) { return []any{lse} }; return nil }(),
+						func() any { if alTruthy(dp) { return []any{dp} }; return nil }(),
+					),
 				),
 			),
 		),
@@ -3234,12 +3250,28 @@ func xalRunMissBuildChecked(userPaths any, fstats any, srcMap any, mkey any, pla
 	}()
 	rtBmode := func() any {
 		if alTruthy(isA64) {
-			if (stringFind(tcMode, "+no-a64-lse", 0) >= 0) {
-				return "+no-a64-lse"
-			} else if (stringFind(tcMode, "+a64-lse", 0) >= 0) {
-				return "+a64-lse"
-			} else {
+			m0 := func() any {
+				if (stringFind(tcMode, "+no-a64-lse", 0) >= 0) {
+					return "+no-a64-lse"
+				} else if (stringFind(tcMode, "+a64-lse", 0) >= 0) {
+					return "+a64-lse"
+				} else {
+					return ""
+				}
+			}()
+			m1 := func() any {
+				if (stringFind(tcMode, "+no-a64-dotprod", 0) >= 0) {
+					return alCat(m0, "+no-a64-dotprod")
+				} else if (stringFind(tcMode, "+a64-dotprod", 0) >= 0) {
+					return alCat(m0, "+a64-dotprod")
+				} else {
+					return m0
+				}
+			}()
+			if alEqual(m1, "") {
 				return nil
+			} else {
+				return m1
 			}
 		} else {
 			return nil
@@ -4338,8 +4370,10 @@ func xalExtObjArgv(compBin string, target string, tcMode string, inFlag string, 
 	b3 := func() any { if (stringFind(tcMode, "verify-ir", 0) >= 0) { return append(b2, []any{"--verify-ir"}) }; return b2 }()
 	b4 := func() any { if (stringFind(tcMode, "+fp-contract=fast", 0) >= 0) { return append(b3, []any{"--fp-contract=fast"}) }; return b3 }()
 	lse := func() any { if alTruthy(isIos) { return xalA64LseDdFlag(tcMode) }; return nil }()
+	dp := func() any { if alTruthy(isIos) { return xalA64DpDdFlag(tcMode) }; return nil }()
 	b5 := func() any { if alTruthy(lse) { return append(b4, []any{lse}) }; return b4 }()
-	return append(b5, []any{inFlag, inVal})
+	b6 := func() any { if alTruthy(dp) { return append(b5, []any{dp}) }; return b5 }()
+	return append(b6, []any{inFlag, inVal})
 }
 
 // Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and

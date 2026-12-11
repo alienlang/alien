@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 210 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 213 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4931,7 +4931,51 @@ export function xaBeX64SdotTemp(avoid: unknown): unknown {
   return xaBeX64PickTempLoop([15n, 14n, 0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n, 12n, 13n], avoid);
 }
 
-/** Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator. */
+/** Bitmask of XMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector. */
+// local
+function xaBeX64SdotUsedXmms(xm: unknown, i: bigint, n: bigint, mask: bigint): unknown {
+  if ((!vecp(xm))) {
+    return 65535n;
+  } else if ((i >= n)) {
+    return mask;
+  } else {
+    const xl = al_vec_ref(xm, i);
+    return xaBeX64SdotUsedXmms(xm, al_wrap((i + 1n)), n, ((pairp(xl) && al_eq(head(xl), sym("xmm"))) ? (mask | al_wrap((1n << (tail(xl) & 63n)))) : mask));
+  }
+}
+
+/** Pick an unused XMM temp outside `avoid` when `free15` holds, falling back to `xa-be-x64-sdot-temp`. */
+// local
+function xaBeX64SdotPick(pool: unknown, avoid: unknown, used: bigint): unknown {
+  if ((pool === null)) {
+    return xaBeX64SdotTemp(avoid);
+  } else if (((!(al_truthy(xaBeX64InListP(head(pool), avoid)))) &&
+    ((head(pool) === 15n) || ((used & al_wrap((1n << (head(pool) & 63n)))) === 0n)))) {
+    return head(pool);
+  } else {
+    return xaBeX64SdotPick(tail(pool), avoid, used);
+  }
+}
+
+/** Subset of `temps` that may hold a live or callee-saved XMM value and must be preserved across `v.sdot`. */
+// local
+function xaBeX64SdotSaves(temps: unknown, free15: unknown, used: bigint, acc: unknown): unknown {
+  if ((temps === null)) {
+    return reverse(acc);
+  } else {
+    const r = head(temps);
+    return xaBeX64SdotSaves(tail(temps), free15, used, (
+      (al_truthy(free15) && ((r === 15n) || ((used & al_wrap((1n << (r & 63n)))) === 0n)))
+        ? acc
+        : cons(r, acc)
+    ));
+  }
+}
+
+/**
+ * Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator.
+ * On SysV/Android (`xmm15` free, all XMMs caller-saved), picks unallocated XMM temps first to avoid stack spills.
+ */
 export function xaBeX64EmitVsdot(dst: unknown, args: unknown, valtbl: unknown, lm: unknown, vm: unknown, fr: unknown, dm: unknown, st: unknown): unknown {
   const acc = head(args);
   const a = nth(1n, args);
@@ -4943,26 +4987,45 @@ export function xaBeX64EmitVsdot(dst: unknown, args: unknown, valtbl: unknown, l
     xaBeX64VOpXid(a, lm, vm, fr),
     xaBeX64VOpXid(b, lm, vm, fr)
   ];
-  const ra = xaBeX64SdotTemp(avoid);
-  const rb = xaBeX64SdotTemp(cons(ra, avoid));
-  const ha = (al_truthy(i8P) ? xaBeX64SdotTemp(cons(rb, cons(ra, avoid))) : null);
-  const hb = (al_truthy(i8P) ? xaBeX64SdotTemp(cons(ha, cons(rb, cons(ra, avoid)))) : null);
+  const free15 = xaBeX64XmmFreeP(fr, 15n);
+  const xm = al_at(fr, 25n);
+  const used = (al_truthy(free15) ? xaBeX64SdotUsedXmms(xm, 0n, (vecp(xm) ? al_len(xm) : 0n), 0n) : 65535n);
+  const pool = [15n, 14n, 13n, 12n, 11n, 10n, 9n, 8n, 7n, 6n, 5n, 4n, 3n, 2n, 1n, 0n];
+  const ra = xaBeX64SdotPick(pool, avoid, used);
+  const rb = xaBeX64SdotPick(pool, cons(ra, avoid), used);
+  const ha = (al_truthy(i8P) ? xaBeX64SdotPick(pool, cons(rb, cons(ra, avoid)), used) : null);
+  const hb = (al_truthy(i8P) ? xaBeX64SdotPick(pool, cons(ha, cons(rb, cons(ra, avoid))), used) : null);
   const temps = (al_truthy(i8P) ? [ra, rb, ha, hb] : [ra, rb]);
-  const nb = (al_truthy(i8P) ? 64n : 32n);
+  const saves = xaBeX64SdotSaves(temps, free15, used, null);
+  const nb = al_wrap((xaListLen(saves) * 16n));
+  const s00 = (
+    (nb > 0n)
+      ? (() => {
+        const __th_1 = st;
+        const __th_2 = xaBeX64Emit([12n, 4n, nb], __th_1);
+        return xaBeX64SdotSave(saves, 0n, true, __th_2);
+      })()
+      : st
+  );
   const s0 = (() => {
-    const __th_1 = st;
-    const __th_2 = xaBeX64Emit([12n, 4n, nb], __th_1);
-    const __th_3 = xaBeX64SdotSave(temps, 0n, true, __th_2);
-    const __th_4 = xaBeX64LoadOpXmm(a, ra, lm, vm, fr, dm, __th_3);
-    return xaBeX64LoadOpXmm(b, rb, lm, vm, fr, dm, __th_4);
+    const __th_1 = s00;
+    const __th_2 = xaBeX64LoadOpXmm(a, ra, lm, vm, fr, dm, __th_1);
+    return xaBeX64LoadOpXmm(b, rb, lm, vm, fr, dm, __th_2);
   })();
   const s1 = (al_truthy(i8P) ? xaBeX64SdotI8(ra, rb, ha, hb, s0) : xaBeX64Emit([217n, ra, rb], s0));
-  const __th_1 = s1;
-  const __th_2 = xaBeX64LoadOpXmm(acc, rb, lm, vm, fr, dm, __th_1);
-  const __th_3 = xaBeX64Emit([154n, ra, rb], __th_2);
-  const __th_4 = xaBeX64StoreXmm(dst, ra, fr, __th_3);
-  const __th_5 = xaBeX64SdotSave(temps, 0n, null, __th_4);
-  return xaBeX64Emit([11n, 4n, nb], __th_5);
+  const s2 = (() => {
+    const __th_1 = s1;
+    const __th_2 = xaBeX64LoadOpXmm(acc, rb, lm, vm, fr, dm, __th_1);
+    const __th_3 = xaBeX64Emit([154n, ra, rb], __th_2);
+    return xaBeX64StoreXmm(dst, ra, fr, __th_3);
+  })();
+  if ((nb > 0n)) {
+    const __th_1 = s2;
+    const __th_2 = xaBeX64SdotSave(saves, 0n, null, __th_1);
+    return xaBeX64Emit([11n, 4n, nb], __th_2);
+  } else {
+    return s2;
+  }
 }
 
 /** Text of `(rt-air-v1 ...)` appended to an x86-64 MIR dump, or "" for dump-only mode without a linked image. */

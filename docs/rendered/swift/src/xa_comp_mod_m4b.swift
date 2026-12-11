@@ -862,7 +862,7 @@ func xaAirM4bExtraRootsOpts(_ cmod: Any?, _ bcloRefs: Any?, _ bcloTbl: Any?, _ u
     let r0a = (xaAirM4bMainExportP(cmod) != nil ? base : xaRevPrepend(xaAirM4bGenericCliRoots(), base))
     let r0 = (usesJitP != nil ? ("rt_sandbox_worker_main", ("rt_w2s_jit_cli_exec", ("rt_w2s_jit_cli_cleanup", r0a))) : r0a)
     let __th_1 = (xaCmodXcmbigord(cmod) == nil ? r0 : ("rt_cstr_to_num", r0))
-    let __th_2 = xaAirRtScanQuosRoots(xaCmodXcmquos(cmod), true, __th_1)
+    let __th_2 = xaAirRtScanQuosRoots(xaCmodXcmquos(cmod), nil, __th_1)
     return xaAirM4bBcloTargetFns(bcloRefs, bcloTbl, __th_2)
 }
 
@@ -2594,7 +2594,7 @@ func xaAirM4bUnpackFusedLoop(_ rawVec: Any?, _ idx: Any?, _ n: Any?, _ chunksRev
         let cquos = nth(9, pch)
         let nqs = (njit != nil ? qsCells : xaAirM4bQsCellsSum(cquos, qsCells))
         let qrefs0 = ((njit != nil || (nth(8, pch)) == nil) ? nil : ["rt_cstr_to_num"])
-        let qrefs = (njit != nil ? nil : xaAirRtScanQuosRoots(cquos, true, qrefs0))
+        let qrefs = (njit != nil ? nil : xaAirRtScanQuosRoots(cquos, nil, qrefs0))
         let crefs1 = (qrefs == nil ? crefs : xaRevPrepend(qrefs, crefs))
         let br = (njit != nil ? (bseen, bacc) : xaAirM4bDedupRefsLoop(cbclos, bseen, bacc))
         let rr = (njit != nil ? (rseen, racc) : xaAirM4bDedupRefsLoop(crefs1, rseen, racc))
@@ -2630,7 +2630,7 @@ func xaAirM4bSelectRtRawPrep(_ uRefs: Any?, _ cmod0b: Any?, _ usesJitP: Any?, _ 
         let bcloFns = xaAirM4bBcloTargetFns(bcloRefs0, bcloTbl, nil)
         let initQ = xaAirRtScanQuosRoots(
             xaCmodXcmquos(cmod0b),
-            true,
+            nil,
             (xaCmodXcmbigord(cmod0b) == nil ? nil : ["rt_cstr_to_num"])
         )
         let qExtra = ({
@@ -2645,7 +2645,7 @@ func xaAirM4bSelectRtRawPrep(_ uRefs: Any?, _ cmod0b: Any?, _ usesJitP: Any?, _ 
                     "rt_w2p_alloc_vec_nil",
                     "rt_b_cons",
                     "rt_b_map_from_pairs",
-                    "rt_b_f64",
+                    "rt_f64_box",
                     "rt_cstr_to_num"
                 ]
             }
@@ -2659,7 +2659,7 @@ func xaAirM4bSelectRtRawPrep(_ uRefs: Any?, _ cmod0b: Any?, _ usesJitP: Any?, _ 
             } else {
                 return xaRevPrepend(
                     qExtra,
-                    ("rt_cstr_to_num", ("rt_b_f64", ("rt_w2p_alloc_vec_nil", xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, nil))))
+                    ("rt_cstr_to_num", ("rt_f64_box", ("rt_w2p_alloc_vec_nil", xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, nil))))
                 )
             }
         }())

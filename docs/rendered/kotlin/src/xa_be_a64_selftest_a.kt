@@ -261,6 +261,7 @@ fun xaBeA64NeonEncTable(): Any? {
         listOf(listOf("v-smull2-h8", 0L, 1L, 2L), 1310900256L),
         listOf(listOf("v-saddlp-s4", 0L, 1L), 1314924576L),
         listOf(listOf("v-addp-s4", 0L, 1L, 2L), 1319287840L),
+        listOf(listOf("v-sdot-s4", 0L, 1L, 2L), 1317180448L),
         listOf(listOf("v-ushr", "b8", 0L, 1L, 1L), 789513248L),
         listOf(listOf("v-ushr", "b16", 31L, 30L, 7L), 1862862815L),
         listOf(listOf("v-ushr", "h4", 2L, 3L, 15L), 789644386L),
@@ -2018,7 +2019,8 @@ fun xaBeA64AirElfCli(): Any? {
     val outPath = nth(1L, args)
     val pr = xaAirParseStr(readFile(inPath))
     val m = if (pr.first != null) pr.second else error("A64 AIR-L parse failed: " + pr.second.toString())
-    val res = xaBeA64CompileModOpts(m, emptyMap(), xaCmodNew(), null, true)
+    val cmod = if (xaListLen(args) >= 3L && nth(2L, args) == "--a64-dotprod") xaBeA64CmodWithDotprod(xaCmodNew(), "on") else xaCmodNew()
+    val res = xaBeA64CompileModOpts(m, emptyMap(), cmod, null, true)
     val irs = if (xaAirErrP(res) != null) error(res.second.toString()) else nth(1L, res)
     val fnIr = xaObjFlattenIrsRev(irs, null)
     val startIr = listOf(

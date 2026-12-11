@@ -1490,9 +1490,12 @@ private fun xaBeA64ElfRtPlan(usesJitP: Any?, refs: Any?, roots: Any?, bcloRefs: 
 // !caps: (!jit !io !try)
 fun xaBeA64BuildElfFromAirOpts(forms: Any?, capsStr: Any?, shk: Any?, prof: Any?, pure: Any?, o2: Any?, contracts: Any?, traceFn: Any?): Any? {
     return xaBeA64BuildElfFromCmod(
-        xaBeA64CmodWithLse(
-            xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
-            xaBeA64CliLseP()
+        xaBeA64CmodWithDotprod(
+            xaBeA64CmodWithLse(
+                xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
+                xaBeA64CliLseP()
+            ),
+            xaBeA64CliDotprodP()
         ),
         prof
     )

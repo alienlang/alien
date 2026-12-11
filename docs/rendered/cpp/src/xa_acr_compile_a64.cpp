@@ -1919,9 +1919,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     if (al_is_null(al_nth(int64_t{0}, ver))) {
       throw std::runtime_error(al_str(al_cat("acr-compile-a64: optional AIR verification failed: ", xa_be_a64_join_errs(al_nth(int64_t{1}, ver)))));
     } else {
-      const auto cmod0p = xa_be_a64_cmod_with_lse(
-        xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b),
-        xa_be_a64_cli_lse_p()
+      const auto cmod0p = xa_be_a64_cmod_with_dotprod(
+        xa_be_a64_cmod_with_lse(
+          xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b),
+          xa_be_a64_cli_lse_p()
+        ),
+        xa_be_a64_cli_dotprod_p()
       );
       const auto f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), nullptr, nullptr);
       const auto ra_tgt = xa_air_ra_target_a64();

@@ -3,7 +3,7 @@
 
 // Return the single-line CLI usage string for alien-link.
 fun xalUsageLine(): String {
-    return "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help"
+    return "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--a64-dotprod|--no-a64-dotprod] [--json] | --self-test | --help"
 }
 
 // Check whether the leading CLI argument requests help (--help or -h).
@@ -70,13 +70,17 @@ fun xaCliMain(): Long {
                 val bssSz = opts[5]
                 val asJson = opts[6]
                 val a64Lse = vecGetOr(opts, 14L, "")
-                val mode = xalCompilerBuildModeEx(
-                    opts[9],
-                    opts[10],
-                    vecGetOr(opts, 11L, ""),
-                    vecGetOr(opts, 12L, null),
-                    vecGetOr(opts, 13L, ""),
-                    a64Lse
+                val a64Dp = vecGetOr(opts, 15L, "")
+                val mode = xalCompilerBuildModeDp(
+                    xalCompilerBuildModeEx(
+                        opts[9],
+                        opts[10],
+                        vecGetOr(opts, 11L, ""),
+                        vecGetOr(opts, 12L, null),
+                        vecGetOr(opts, 13L, ""),
+                        a64Lse
+                    ),
+                    a64Dp
                 )
                 val target = opts[8]
                 when {
@@ -86,6 +90,14 @@ fun xaCliMain(): Long {
                             target == "aarch64-apple-ios" ||
                             target == "aarch64-apple-ios-sim")) -> {
                         println("ERROR: " + (if (a64Lse == "off") "--no-a64-lse" else "--a64-lse") + " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)")
+                        return 1L
+                    }
+                    (!(a64Dp == "") &&
+                        !(target == "aarch64-linux" ||
+                            target == "aarch64-apple-darwin" ||
+                            target == "aarch64-apple-ios" ||
+                            target == "aarch64-apple-ios-sim")) -> {
+                        println("ERROR: " + (if (a64Dp == "off") "--no-a64-dotprod" else "--a64-dotprod") + " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)")
                         return 1L
                     }
                     (target == "aarch64-apple-darwin" && !(vecGetOr(opts, 13L, "") == "")) -> {

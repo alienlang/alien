@@ -529,6 +529,7 @@
   (if (null lse-mode)
     mo
     (let ((strict-c (if (pairp mo) (xa-nth-safe 7 mo) nil))
+          (dp-mode (if (pairp mo) (xa-nth-safe 8 mo) nil))
           (base (list (if (pairp mo) (xa-nth-safe 0 mo) nil)
                       (if (pairp mo) (xa-nth-safe 1 mo) nil)
                       (if (pairp mo) (xa-nth-safe 2 mo) nil)
@@ -536,7 +537,31 @@
                       (if (pairp mo) (xa-nth-safe 4 mo) 0)
                       (if (pairp mo) (xa-nth-safe 5 mo) 0)
                       (if (eq lse-mode 'off) 'off 'on))))
-      (if (null strict-c) base (xa-append-fast base (list strict-c))))))
+      (cond ((not (null dp-mode)) (xa-append-fast base (list strict-c dp-mode)))
+            ((null strict-c) base)
+            (t (xa-append-fast base (list strict-c)))))))
+
+;; Return `mt-opts` with slot 8 (`a64-dotprod-mode`: `'on` or `'off`) set when `dp-mode` is non-nil; else `mo`.
+(def xa-be-a64-mt-opts-with-dotprod (mo dp-mode)
+  (if (null dp-mode)
+    mo
+    (list (if (pairp mo) (xa-nth-safe 0 mo) nil)
+          (if (pairp mo) (xa-nth-safe 1 mo) nil)
+          (if (pairp mo) (xa-nth-safe 2 mo) nil)
+          (if (pairp mo) (xa-nth-safe 3 mo) "")
+          (if (pairp mo) (xa-nth-safe 4 mo) 0)
+          (if (pairp mo) (xa-nth-safe 5 mo) 0)
+          (if (pairp mo) (xa-nth-safe 6 mo) nil)
+          (if (pairp mo) (xa-nth-safe 7 mo) nil)
+          (if (eq dp-mode 'off) 'off 'on))))
+
+;; Return `cmod` with ARMv8.2-A `+dotprod` override (`'on`/`'off`) stored in `mt-opts` slot 8 when `dp-mode` is non-nil.
+(def xa-be-a64-cmod-with-dotprod (cmod dp-mode)
+  (if (or (null dp-mode) (null cmod))
+    cmod
+    (let* ((cf (xa-cmod-cflags cmod))
+           (mo1 (xa-be-a64-mt-opts-with-dotprod (xa-cmod-mt-opts cmod) dp-mode)))
+      (xa-cmod-set-cflags cmod (xa-cflags-with-mt cf mo1)))))
 
 ;; Return `cmod` with ARMv8.1-A LSE override (`'on`/`'off`) stored in `mt-opts` slot 6 when `lse-mode` is non-nil.
 (def xa-be-a64-cmod-with-lse (cmod lse-mode)
@@ -591,6 +616,34 @@
     (if (and (eq (vec-ref r 0) 'ok) (pairp (vec-ref r 1)))
       (xa-be-a64-cli-lse-after-dd-p (cdr (vec-ref r 1)) nil nil)
       nil)))
+
+;; Scan argv tail after `--` for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
+(def- xa-be-a64-cli-dp-after-dd-p (argv seen-dd mode)
+  (if (not (pairp argv))
+    mode
+    (let ((a (car argv)) (rest (cdr argv)))
+      (cond
+        ((not seen-dd) (xa-be-a64-cli-dp-after-dd-p rest (equal a "--") mode))
+        ((equal a "--a64-dotprod") (xa-be-a64-cli-dp-after-dd-p rest t 'on))
+        ((equal a "--no-a64-dotprod") (xa-be-a64-cli-dp-after-dd-p rest t 'off))
+        ((xa-ffi-cli-obj-val-flag-p a) (if (pairp rest) (xa-be-a64-cli-dp-after-dd-p (cdr rest) t mode) mode))
+        (t (xa-be-a64-cli-dp-after-dd-p rest t mode))))))
+
+;; Return `'on`, `'off`, or `nil` based on `--a64-dotprod` / `--no-a64-dotprod` after `--` in compiler process argv.
+(def xa-be-a64-cli-dotprod-p () (!io !try)
+  (let ((r (xa-try (lambda () (sys-argv)))))
+    (if (and (eq (vec-ref r 0) 'ok) (pairp (vec-ref r 1)))
+      (xa-be-a64-cli-dp-after-dd-p (cdr (vec-ref r 1)) nil nil)
+      nil)))
+
+;; Return true when AArch64 ARMv8.2-A `+dotprod` `sdot` should be emitted (pure: OFF by default on every AArch64
+;; target, including Apple iOS/macOS, enabled only when explicit `--a64-dotprod` sets `mt-opts` slot 8).
+(def xa-be-a64-use-dotprod-p (cmod)
+  (if (null cmod)
+    nil
+    (let* ((mo (xa-cmod-mt-opts cmod))
+           (mode (if (pairp mo) (xa-nth-safe 8 mo) nil)))
+      (and (not (null mode)) (not (eq mode 'off))))))
 
 ;; Select the width-specific ARMv8.1-A LSE opcode for `kind` (`"cas"`, `"xadd"`, or `"xchg"`) and `mty`.
 (def- xa-be-a64-lse-op (kind mty)
@@ -1118,25 +1171,52 @@
                s1)))
     (xa-be-a64-emit (list 'v-addp-s4 r0 r0 r1) s2)))
 
-;; Lower signed byte or halfword dots on baseline NEON, preserving live vectors and permitting dst = acc.
+;; Lower signed byte dot using ARMv8.2-A `+dotprod` `sdot vD.4s, vA.16b, vB.16b` in place when possible.
+(def- xa-be-a64-emit-vsdot-dp (dst acc a b loc-map vmap fr data-map st)
+  (let* ((pa (xa-be-a64-v-src a 30 loc-map vmap fr data-map st))
+         (pb (xa-be-a64-v-src b 31 loc-map vmap fr data-map (cdr pa)))
+         (ra (car pa)) (rb (car pb))
+         (dx (xa-be-a64-op-fpr-id dst))
+         (cx (xa-be-a64-op-fpr-reg acc loc-map vmap fr))
+         (in-dst (and (fx>= dx 0) (or (fx= dx cx) (and (not (fx= dx ra)) (not (fx= dx rb))))))
+         (free-sc (cond ((and (not (fx= ra 30)) (not (fx= rb 30))) 30)
+                        ((and (not (fx= ra 31)) (not (fx= rb 31))) 31)
+                        (t -1)))
+         (borrow (and (not in-dst) (fx< free-sc 0)))
+         (rc (cond (in-dst dx) ((fx>= free-sc 0) free-sc) (t (xa-be-a64-pick-fpr-temp (list dx cx ra rb 30 31)))))
+         (s0 (if borrow
+               (->> (cdr pb) (xa-be-a64-emit (list 'sub-i 31 31 16)) (xa-be-a64-emit (list 'str-q rc 31 0)))
+               (cdr pb)))
+         (s1 (cond ((fx= cx rc) s0)
+                   ((fx>= cx 0) (xa-be-a64-emit (list 'v-mov rc cx) s0))
+                   (t (xa-be-a64-load-op-fpr acc rc loc-map vmap fr data-map s0))))
+         (s2 (xa-be-a64-emit (list 'v-sdot-s4 rc ra rb) s1))
+         (s3 (if in-dst s2 (xa-be-a64-v-put dst rc fr s2))))
+    (if borrow
+      (->> s3 (xa-be-a64-emit (list 'ldr-q rc 31 0)) (xa-be-a64-emit (list 'add-i 31 31 16)))
+      s3)))
+
+;; Lower signed byte or halfword dots: uses ARMv8.2-A `sdot` when `+dotprod` is enabled, else baseline NEON.
 (def- xa-be-a64-emit-vsdot (dst args valtbl loc-map vmap fr data-map st)
   (let* ((acc (car args)) (a (nth 1 args)) (b (nth 2 args))
-         (byte-p (equal (nth 0 (xa-be-a64-vec-info (xa-air-v-op-type a valtbl))) "i8"))
-         (pa (xa-be-a64-v-src a 30 loc-map vmap fr data-map st))
-         (pb (xa-be-a64-v-src b 31 loc-map vmap fr data-map (cdr pa)))
-         (rd (xa-be-a64-v-dst-reg dst 30))
-         (avoid (list rd (car pa) (car pb) (xa-be-a64-op-fpr-reg acc loc-map vmap fr)))
-         (r0 (xa-be-a64-pick-fpr-temp avoid))
-         (r1 (xa-be-a64-pick-fpr-temp (cons r0 avoid)))
-         (s0 (->> (cdr pb) (xa-be-a64-emit (list 'sub-i 31 31 32))
-               (xa-be-a64-emit (list 'stp-q-off r0 r1 31 0))))
-         (s1 (xa-be-a64-vsdot-partials byte-p r0 r1 (car pa) (car pb) s0))
-         (pc (xa-be-a64-v-src acc 31 loc-map vmap fr data-map s1)))
-    (->> (cdr pc)
-      (xa-be-a64-emit (list 'v-add 's4 rd r0 (car pc)))
-      (xa-be-a64-emit (list 'ldp-q-off r0 r1 31 0))
-      (xa-be-a64-emit (list 'add-i 31 31 32))
-      (xa-be-a64-v-put dst rd fr))))
+         (byte-p (equal (nth 0 (xa-be-a64-vec-info (xa-air-v-op-type a valtbl))) "i8")))
+    (if (and byte-p (xa-be-a64-use-dotprod-p (nth 2 st)))
+      (xa-be-a64-emit-vsdot-dp dst acc a b loc-map vmap fr data-map st)
+      (let* ((pa (xa-be-a64-v-src a 30 loc-map vmap fr data-map st))
+             (pb (xa-be-a64-v-src b 31 loc-map vmap fr data-map (cdr pa)))
+             (rd (xa-be-a64-v-dst-reg dst 30))
+             (avoid (list rd (car pa) (car pb) (xa-be-a64-op-fpr-reg acc loc-map vmap fr)))
+             (r0 (xa-be-a64-pick-fpr-temp avoid))
+             (r1 (xa-be-a64-pick-fpr-temp (cons r0 avoid)))
+             (s0 (->> (cdr pb) (xa-be-a64-emit (list 'sub-i 31 31 32))
+                   (xa-be-a64-emit (list 'stp-q-off r0 r1 31 0))))
+             (s1 (xa-be-a64-vsdot-partials byte-p r0 r1 (car pa) (car pb) s0))
+             (pc (xa-be-a64-v-src acc 31 loc-map vmap fr data-map s1)))
+        (->> (cdr pc)
+          (xa-be-a64-emit (list 'v-add 's4 rd r0 (car pc)))
+          (xa-be-a64-emit (list 'ldp-q-off r0 r1 31 0))
+          (xa-be-a64-emit (list 'add-i 31 31 32))
+          (xa-be-a64-v-put dst rd fr))))))
 
 ;; Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into
 ;; c's value: in place when the result shares c's register, else in the result register when it aliases neither

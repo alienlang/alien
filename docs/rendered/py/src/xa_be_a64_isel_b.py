@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 92 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 98 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -720,6 +720,7 @@ def xa_be_a64_mt_opts_with_lse(mo, lse_mode):
         return mo
     else:
         strict_c = (xa_nth_safe(7, mo) if pairp(mo) else None)
+        dp_mode = (xa_nth_safe(8, mo) if pairp(mo) else None)
         base = [
             (xa_nth_safe(0, mo) if pairp(mo) else None),
             (xa_nth_safe(1, mo) if pairp(mo) else None),
@@ -729,10 +730,38 @@ def xa_be_a64_mt_opts_with_lse(mo, lse_mode):
             (xa_nth_safe(5, mo) if pairp(mo) else 0),
             (sym("off") if al_eq(lse_mode, sym("off")) else sym("on"))
         ]
-        if (strict_c is None):
+        if (not (dp_mode is None)):
+            return xa_append_fast(base, [strict_c, dp_mode])
+        elif (strict_c is None):
             return base
         else:
             return xa_append_fast(base, [strict_c])
+
+# Return `mt-opts` with slot 8 (`a64-dotprod-mode`: `'on` or `'off`) set when `dp-mode` is non-nil; else `mo`.
+def xa_be_a64_mt_opts_with_dotprod(mo, dp_mode):
+    if (dp_mode is None):
+        return mo
+    else:
+        return [
+            (xa_nth_safe(0, mo) if pairp(mo) else None),
+            (xa_nth_safe(1, mo) if pairp(mo) else None),
+            (xa_nth_safe(2, mo) if pairp(mo) else None),
+            (xa_nth_safe(3, mo) if pairp(mo) else ""),
+            (xa_nth_safe(4, mo) if pairp(mo) else 0),
+            (xa_nth_safe(5, mo) if pairp(mo) else 0),
+            (xa_nth_safe(6, mo) if pairp(mo) else None),
+            (xa_nth_safe(7, mo) if pairp(mo) else None),
+            (sym("off") if al_eq(dp_mode, sym("off")) else sym("on"))
+        ]
+
+# Return `cmod` with ARMv8.2-A `+dotprod` override (`'on`/`'off`) stored in `mt-opts` slot 8 when `dp-mode` is non-nil.
+def xa_be_a64_cmod_with_dotprod(cmod, dp_mode):
+    if ((dp_mode is None) or (cmod is None)):
+        return cmod
+    else:
+        cf = xa_cmod_cflags(cmod)
+        mo1 = xa_be_a64_mt_opts_with_dotprod(xa_cmod_mt_opts(cmod), dp_mode)
+        return xa_cmod_set_cflags(cmod, xa_cflags_with_mt(cf, mo1))
 
 # Return `cmod` with ARMv8.1-A LSE override (`'on`/`'off`) stored in `mt-opts` slot 6 when `lse-mode` is non-nil.
 def xa_be_a64_cmod_with_lse(cmod, lse_mode):
@@ -798,6 +827,47 @@ def xa_be_a64_cli_lse_p():
         return xa_be_a64_cli_lse_after_dd_p(tail(r[1]), None, None)
     else:
         return None
+
+# Scan argv tail after `--` for `--a64-dotprod` (`'on`) / `--no-a64-dotprod` (`'off`), skipping value flags.
+# local
+def xa_be_a64_cli_dp_after_dd_p(argv, seen_dd, mode):
+    if (not pairp(argv)):
+        return mode
+    else:
+        a = head(argv)
+        rest = tail(argv)
+        if (not al_truthy(seen_dd)):
+            return xa_be_a64_cli_dp_after_dd_p(rest, al_equal(a, "--"), mode)
+        elif al_equal(a, "--a64-dotprod"):
+            return xa_be_a64_cli_dp_after_dd_p(rest, True, sym("on"))
+        elif al_equal(a, "--no-a64-dotprod"):
+            return xa_be_a64_cli_dp_after_dd_p(rest, True, sym("off"))
+        elif al_truthy(xa_ffi_cli_obj_val_flag_p(a)):
+            if pairp(rest):
+                return xa_be_a64_cli_dp_after_dd_p(tail(rest), True, mode)
+            else:
+                return mode
+        else:
+            return xa_be_a64_cli_dp_after_dd_p(rest, True, mode)
+
+# Return `'on`, `'off`, or `nil` based on `--a64-dotprod` / `--no-a64-dotprod` after `--` in compiler process argv.
+# !caps: (!io !try)
+def xa_be_a64_cli_dotprod_p():
+    r = xa_try((lambda : sys_argv()))
+    if (al_eq(r[0], sym("ok")) and pairp(r[1])):
+        return xa_be_a64_cli_dp_after_dd_p(tail(r[1]), None, None)
+    else:
+        return None
+
+# Return true when AArch64 ARMv8.2-A `+dotprod` `sdot` should be emitted (pure: OFF by default on every AArch64
+# target, including Apple iOS/macOS, enabled only when explicit `--a64-dotprod` sets `mt-opts` slot 8).
+def xa_be_a64_use_dotprod_p(cmod):
+    if (cmod is None):
+        return None
+    else:
+        mo = xa_cmod_mt_opts(cmod)
+        mode = (xa_nth_safe(8, mo) if pairp(mo) else None)
+        return (al_bool((not (mode is None))) and al_bool((not al_eq(mode, sym("off")))))
 
 # Select the width-specific ARMv8.1-A LSE opcode for `kind` (`"cas"`, `"xadd"`, or `"xchg"`) and `mty`.
 # local
@@ -1688,33 +1758,76 @@ def xa_be_a64_vsdot_partials(byte_p, r0, r1, ra, rb, st):
     )
     return xa_be_a64_emit([sym("v-addp-s4"), r0, r0, r1], s2)
 
-# Lower signed byte or halfword dots on baseline NEON, preserving live vectors and permitting dst = acc.
+# Lower signed byte dot using ARMv8.2-A `+dotprod` `sdot vD.4s, vA.16b, vB.16b` in place when possible.
+# local
+def xa_be_a64_emit_vsdot_dp(dst, acc, a, b, loc_map, vmap, fr, data_map, st):
+    pa = xa_be_a64_v_src(a, 30, loc_map, vmap, fr, data_map, st)
+    pb = xa_be_a64_v_src(b, 31, loc_map, vmap, fr, data_map, tail(pa))
+    ra = head(pa)
+    rb = head(pb)
+    dx = xa_be_a64_op_fpr_id(dst)
+    cx = xa_be_a64_op_fpr_reg(acc, loc_map, vmap, fr)
+    in_dst = (
+        al_bool((dx >= 0)) and
+        (
+            al_bool(al_num_eq(dx, cx)) or
+            (al_bool((not al_num_eq(dx, ra))) and al_bool((not al_num_eq(dx, rb))))
+        )
+    )
+    free_sc = (30 if ((not al_num_eq(ra, 30)) and (not al_num_eq(rb, 30))) else (31 if ((not al_num_eq(ra, 31)) and (not al_num_eq(rb, 31))) else -1))
+    borrow = (al_bool((not al_truthy(in_dst))) and al_bool((free_sc < 0)))
+    rc = (dx if al_truthy(in_dst) else (free_sc if (free_sc >= 0) else xa_be_a64_pick_fpr_temp([dx, cx, ra, rb, 30, 31])))
+    s0 = (
+        (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        xa_be_a64_emit([sym("str-q"), rc, 31, 0], __th_2)
+                )(xa_be_a64_emit([sym("sub-i"), 31, 31, 16], __th_1))
+        )(tail(pb))
+        if al_truthy(borrow)
+        else tail(pb)
+    )
+    s1 = (s0 if al_num_eq(cx, rc) else (xa_be_a64_emit([sym("v-mov"), rc, cx], s0) if (cx >= 0) else xa_be_a64_load_op_fpr(acc, rc, loc_map, vmap, fr, data_map, s0)))
+    s2 = xa_be_a64_emit([sym("v-sdot-s4"), rc, ra, rb], s1)
+    s3 = (s2 if al_truthy(in_dst) else xa_be_a64_v_put(dst, rc, fr, s2))
+    if al_truthy(borrow):
+        __th_1 = s3
+        __th_2 = xa_be_a64_emit([sym("ldr-q"), rc, 31, 0], __th_1)
+        return xa_be_a64_emit([sym("add-i"), 31, 31, 16], __th_2)
+    else:
+        return s3
+
+# Lower signed byte or halfword dots: uses ARMv8.2-A `sdot` when `+dotprod` is enabled, else baseline NEON.
 # local
 def xa_be_a64_emit_vsdot(dst, args, valtbl, loc_map, vmap, fr, data_map, st):
     acc = head(args)
     a = nth(1, args)
     b = nth(2, args)
     byte_p = al_equal(nth(0, xa_be_a64_vec_info(xa_air_v_op_type(a, valtbl))), "i8")
-    pa = xa_be_a64_v_src(a, 30, loc_map, vmap, fr, data_map, st)
-    pb = xa_be_a64_v_src(b, 31, loc_map, vmap, fr, data_map, tail(pa))
-    rd = xa_be_a64_v_dst_reg(dst, 30)
-    avoid = [rd, head(pa), head(pb), xa_be_a64_op_fpr_reg(acc, loc_map, vmap, fr)]
-    r0 = xa_be_a64_pick_fpr_temp(avoid)
-    r1 = xa_be_a64_pick_fpr_temp(cons(r0, avoid))
-    s0 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    xa_be_a64_emit([sym("stp-q-off"), r0, r1, 31, 0], __th_2)
-            )(xa_be_a64_emit([sym("sub-i"), 31, 31, 32], __th_1))
-    )(tail(pb))
-    s1 = xa_be_a64_vsdot_partials(byte_p, r0, r1, head(pa), head(pb), s0)
-    pc = xa_be_a64_v_src(acc, 31, loc_map, vmap, fr, data_map, s1)
-    __th_1 = tail(pc)
-    __th_2 = xa_be_a64_emit([sym("v-add"), sym("s4"), rd, r0, head(pc)], __th_1)
-    __th_3 = xa_be_a64_emit([sym("ldp-q-off"), r0, r1, 31, 0], __th_2)
-    __th_4 = xa_be_a64_emit([sym("add-i"), 31, 31, 32], __th_3)
-    return xa_be_a64_v_put(dst, rd, fr, __th_4)
+    if (al_truthy(byte_p) and al_truthy(xa_be_a64_use_dotprod_p(nth(2, st)))):
+        return xa_be_a64_emit_vsdot_dp(dst, acc, a, b, loc_map, vmap, fr, data_map, st)
+    else:
+        pa = xa_be_a64_v_src(a, 30, loc_map, vmap, fr, data_map, st)
+        pb = xa_be_a64_v_src(b, 31, loc_map, vmap, fr, data_map, tail(pa))
+        rd = xa_be_a64_v_dst_reg(dst, 30)
+        avoid = [rd, head(pa), head(pb), xa_be_a64_op_fpr_reg(acc, loc_map, vmap, fr)]
+        r0 = xa_be_a64_pick_fpr_temp(avoid)
+        r1 = xa_be_a64_pick_fpr_temp(cons(r0, avoid))
+        s0 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        xa_be_a64_emit([sym("stp-q-off"), r0, r1, 31, 0], __th_2)
+                )(xa_be_a64_emit([sym("sub-i"), 31, 31, 32], __th_1))
+        )(tail(pb))
+        s1 = xa_be_a64_vsdot_partials(byte_p, r0, r1, head(pa), head(pb), s0)
+        pc = xa_be_a64_v_src(acc, 31, loc_map, vmap, fr, data_map, s1)
+        __th_1 = tail(pc)
+        __th_2 = xa_be_a64_emit([sym("v-add"), sym("s4"), rd, r0, head(pc)], __th_1)
+        __th_3 = xa_be_a64_emit([sym("ldp-q-off"), r0, r1, 31, 0], __th_2)
+        __th_4 = xa_be_a64_emit([sym("add-i"), 31, 31, 32], __th_3)
+        return xa_be_a64_v_put(dst, rd, fr, __th_4)
 
 # Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into
 # c's value: in place when the result shares c's register, else in the result register when it aliases neither

@@ -875,8 +875,8 @@
         (t (xa-air-rt-scan-qval-loop rem flags))))))
 
 ;; Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`.
-;; Bit 1 records any float in quotes/data (`rt_b_f64` on x86-64, `rt_f64_box` on AArch64); bit 32 records a static
-;; IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal so `rt_b_vec` is never pruned away.
+;; Bit 1 records any float in quotes/data (`rt_f64_box` on both x86-64 and AArch64, or `rt_b_f64` when `f64-p` is
+;; explicitly requested); bit 32 records a static IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal.
 (def xa-air-rt-qflags-to-roots (flags f64-p acc)
   (let* ((a00 (if (not (fx= (fxand flags 32) 0)) (cons "rt_f64_box" acc) acc))
          (a0 (if (not (fx= (fxand flags 1) 0)) (cons (if f64-p "rt_b_f64" "rt_f64_box") a00) a00))
@@ -1089,8 +1089,7 @@
                (if (null h) (cons form acc) (cons (car (cdr h)) (cons form acc)))))
            (xa-air-rt-raw-scan-body rem target bclo-tbl acc)))
         ((f64p form)
-         (xa-air-rt-raw-scan-body rem target bclo-tbl
-           (if (equal target "x86-64") (cons "rt_b_f64" acc) acc)))
+         (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
         ((not (pairp form))
          (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
         ((not (xa-air-proper-list-p form))
@@ -1161,8 +1160,7 @@
                 (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl
                   (if (stringp nm) (cons nm acc) acc))))
              ((equal hd "f")
-              (xa-air-rt-raw-scan-body rem target bclo-tbl
-                (if (equal target "x86-64") (cons "rt_b_f64" acc) acc)))
+              (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
              ((equal hd "trap")
               (let ((kind (xa-air-rt-kw-str (nth 1 form))))
                 (xa-air-rt-raw-scan-body rem target bclo-tbl

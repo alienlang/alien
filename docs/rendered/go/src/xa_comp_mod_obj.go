@@ -2009,10 +2009,8 @@ func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, ex
 	initIr := alTail(ipr)
 	bcloRefs := xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf))
 	tmplRefs := xaObjX64CaccRefLbls(rtCacc, map[any]any{})
-	udata0 := xaBuildUserDataPooled(modf)
-	udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjX64SaAnchorData()) }; return udata0 }()
-	preRefs := func() any {
-		__th_1 := xaObjX64CollectRefLbls(udata, tmplRefs)
+	codeRefs := func() any {
+		__th_1 := xaObjX64CollectRefLbls(xaCmodXcmdata(modf), tmplRefs)
 		__th_2 := xaObjX64CollectRefLbls(entryIr, __th_1)
 		__th_3 := xaObjX64CollectRefLbls(cbEnterIr, __th_2)
 		__th_4 := xaObjX64CollectRefLbls(expIr, __th_3)
@@ -2022,6 +2020,9 @@ func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, ex
 		__th_8 := xaObjX64IrsCollectRefLbls(uIrs, __th_7)
 		return xaObjAddBcloFlbls(bcloRefs, bcloTbl, __th_8)
 	}()
+	udata0 := xaBuildUserDataShaken(modf, codeRefs)
+	udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjX64SaAnchorData()) }; return udata0 }()
+	preRefs := xaObjX64CollectRefLbls(udata, codeRefs)
 	trampBase := xaObjX64TrampsShaken(
 		nil,
 		nil,
@@ -2162,7 +2163,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	)
 	extraRoots := xaAppendFast(
 		ebRoots,
-		xaObjRtRootsForOptsQs(cmod2, libP, hasFfi, exactP, true, qsP, irRefs, bcloFlbls),
+		xaObjRtRootsForOptsQs(cmod2, libP, hasFfi, exactP, nil, qsP, irRefs, bcloFlbls),
 	)
 	uRefs0 := func() any { if alTruthy(usesJitP) { return nil }; return xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil) }()
 	ffiFl := func() any { if alTruthy(usesJitP) { return alCons(true, true) }; return xaObjFfiTyFlags(exps, exts, cbs) }()
@@ -2647,13 +2648,11 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 			)
 		}
 	}()
-	udata0 := xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), nil)
-	udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjA64SaAnchorData()) }; return udata0 }()
-	preRefs := func() any {
+	codeRefs := func() any {
 		if alTruthy(usesJitP) {
 			return nil
 		} else {
-			__th_1 := xaObjA64CollectRefLbls(udata, tRefs)
+			__th_1 := xaObjX64CollectRefLbls(xaCmodXcmdata(modf), tRefs)
 			__th_2 := xaObjA64CollectRefLbls(entryIr, __th_1)
 			__th_3 := xaObjA64CollectRefLbls(expIr, __th_2)
 			__th_4 := xaObjA64CollectRefLbls(cbIr, __th_3)
@@ -2661,6 +2660,9 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 			return xaObjAddBcloFlbls(bcloRefs, bcloTbl, __th_5)
 		}
 	}()
+	udata0 := xaBeA64X86dataToA64Loop(xaBuildUserDataShaken(modf, codeRefs), nil)
+	udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjA64SaAnchorData()) }; return udata0 }()
+	preRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjA64CollectRefLbls(udata, codeRefs) }()
 	shaniP := alOr(usesJitP, func() any { return xaSbHasP("rt_sha256_blocks_shani", preRefs) })
 	crc32cP := alOr(usesJitP, func() any { return xaSbHasP("rt_crc32c_hw", preRefs) })
 	cpuDetP := alOr(
@@ -3646,6 +3648,8 @@ func xaObjCliParse(av any, opts any) any {
 			return xaObjCliParse(rest, alPut(opts_2, "eval-host", true))
 		} else if (alEqual(a, "--a64-lse") || alEqual(a, "--no-a64-lse")) {
 			return xaObjCliParse(rest, alPut(opts_2, "a64-lse", alEqual(a, "--a64-lse")))
+		} else if (alEqual(a, "--a64-dotprod") || alEqual(a, "--no-a64-dotprod")) {
+			return xaObjCliParse(rest, opts_2)
 		} else if alEqual(a, "--file") {
 			return xaObjCliParse(alTail(rest), alPut(opts_2, "file", alHead(rest)))
 		} else if alEqual(a, "--aln-manifest") {
