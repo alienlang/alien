@@ -227,11 +227,12 @@
   (def- clone-f64-64 ((src f64-vec) (dst f64-vec) (i i64)) -> f64-vec
     (if (fx>= i 64) dst (clone-f64-64 src (f64-vec-set dst i (gcore/ag-clean-f64 (at src i))) (fx+ i 1))))
 
-  ;; Evaluates a pre-parsed AGMP AST with strict node-count, index, and buffer-length bounds, emitting AGOV v1 bytes.
+  ;; Evaluates a pre-parsed AGMP AST with strict node-count, depth, index, and buffer-length bounds, emitting AGOV v1 bytes.
   (def agmp-eval-ast ((ast gast/AgmpExpr) (tel f64-vec) (params f64-vec) (gen i64)) -> (r/Result str i64)
     (cond
       ((not (gast/agmp-ast-bounds-ok? ast)) (r/Err (gcore/ag-err-bad-input)))
       ((fx> (gast/agmp-expr-nodes ast) 512) (r/Err (gcore/ag-err-limit)))
+      ((fx> (gast/agmp-expr-depth ast) 32) (r/Err (gcore/ag-err-depth)))
       (t (eval-ast-body ast tel params gen))))
 
   ;; Parses and evaluates AGMP v1 source text into canonical AGOV v1 bytes.
