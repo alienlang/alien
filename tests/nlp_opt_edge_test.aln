@@ -188,8 +188,49 @@
         (fuzz (fx+ i 1) (fxmod (fx+ (fx* seed 1664525) 1013904223) 2147483648) lim o)
         (cat "FAIL case=" (str kind) " trial=" (str i) " seed=" (str seed))))))
 
+;; Regression checks: NaN propagation in KKT certifier and finite-only FD probes at DBL_MAX.
+(def- cert-and-fd-regressions? ((lim c/NlpLimits)) -> bool
+  (let* ((inf (c/inf-f64)) (nan (f64/ 0.0 0.0)) (lo (f64-vec-make 1 (f64- 0.0 inf))) (hi (f64-vec-make 1 inf))
+         (f1 (lambda ((x f64-vec)) -> f64 (f64-vec-ref x 0)))
+         (g1 (lambda ((x f64-vec)) -> f64-vec (f64-vec-make 1 1.0e308)))
+         (c1 (lambda ((x f64-vec)) -> f64-vec (f64-vec-make 2 0.0)))
+         (j1 (lambda ((x f64-vec)) -> f64-vec (fv (list 1.0e308 -1.0e308))))
+         (f-lin (lambda ((x f64-vec)) -> f64
+                  (let ((v (f64-vec-ref x 0)))
+                    (if (f64= (f64- v v) 0.0) (f64* 1.0e-300 v) 1.0e100))))
+         (c-lin (lambda ((x f64-vec)) -> f64-vec
+                  (let ((v (f64-vec-ref x 0)))
+                    (f64-vec-make 1 (if (f64= (f64- v v) 0.0) (f64* 1.0e-300 v) 1.0e100)))))
+         (xm (f64-vec-make 1 1.7976931348623157e308))
+         (kkt-ok
+           (match (c/nlp-problem-exact 1 2 0 f1 g1 c1 j1 none none lo hi)
+             ((r/Err _) nil)
+             ((r/Ok prob)
+              (and (match (c/nlp-kkt-residuals prob (f64-vec-make 1 0.0) (fv (list 2.0 2.0))
+                            (f64-vec-make 0 0.0) (f64-vec-make 1 0.0) (f64-vec-make 1 0.0) lim)
+                     ((r/Err _) t)
+                     ((r/Ok k) (not (f64= (at k 1) (at k 1)))))
+                   (match (c/problem-parts prob lim)
+                     ((r/Err _) nil)
+                     ((r/Ok parts)
+                      (let* ((nv (f64-vec-make 1 nan)) (nv2 (f64-vec-make 2 nan)) (e0 (f64-vec-make 0 0.0))
+                             (k (c/kkt-core parts nv nv2 nv nv2 nv2 e0 nv nv)))
+                        (and (not (f64= (at k 0) (at k 0))) (not (f64= (at k 1) (at k 1))) (not (f64= (at k 2) (at k 2)))))))))))
+         (fd-ok
+           (and (match (c/nlp-fd-gradient f-lin xm lo hi)
+                  ((r/Err _) nil)
+                  ((r/Ok g) (f64< (absf (f64- (f64-vec-ref g 0) 1.0e-300)) 1.0e-308)))
+                (match (c/nlp-fd-jacobian c-lin xm 1 lo hi)
+                  ((r/Err _) nil)
+                  ((r/Ok j) (f64< (absf (f64- (f64-vec-ref j 0) 1.0e-300)) 1.0e-308))))))
+    (and kkt-ok fd-ok)))
+
 ;; Strict zero-capability corpus: any raise or missing marker is a failure.
 (def main () -> str
   (match (c/nlp-options 1.0e-8 40)
     ((r/Err e) e)
-    ((r/Ok o) (fuzz 0 5381 (c/nlp-default-limits) o))))
+    ((r/Ok o)
+     (let ((lim (c/nlp-default-limits)))
+       (if (cert-and-fd-regressions? lim)
+         (fuzz 0 5381 lim o)
+         "FAIL cert-and-fd-regressions")))))
