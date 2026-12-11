@@ -521,13 +521,18 @@ static void resetPooledView(UIView *v) {
   if (v.alpha != 1.0) v.alpha = 1.0;
   if (v.hidden) v.hidden = NO;
   if (!v.userInteractionEnabled) v.userInteractionEnabled = YES;
-  v.backgroundColor = UIColor.clearColor;
+  v.backgroundColor = nil;
   if (v.opaque) v.opaque = NO;
   if (v.clipsToBounds) v.clipsToBounds = NO;
   CALayer *ly = v.layer;
+  if (ly.animationKeys.count > 0) [ly removeAllAnimations];
+  if (ly.backgroundColor != NULL) ly.backgroundColor = NULL;
   BOOL clearedContents = (ly.contents != nil);
   if (clearedContents) ly.contents = nil;
   if (ly.cornerRadius != 0.0) ly.cornerRadius = 0.0;
+  if (@available(iOS 13.0, *)) {
+    if (ly.cornerCurve != kCACornerCurveCircular) ly.cornerCurve = kCACornerCurveCircular;
+  }
   if (ly.borderWidth != 0.0) ly.borderWidth = 0.0;
   if (ly.borderColor != NULL) ly.borderColor = NULL;
   if (ly.shadowOpacity != 0.0f) ly.shadowOpacity = 0.0f;
@@ -656,6 +661,7 @@ static int ui_destroy(void *c, uint32_t id) {
   if (n.refreshControl) { [n.refreshControl endRefreshing]; n.refreshControl = nil; }
   if (n.blurView) { [n.blurView removeFromSuperview]; n.blurView = nil; }
   [n.view removeFromSuperview];
+  if (v.rootNodeView == n.view) v.rootNodeView = nil;
   objc_setAssociatedObject(n.view, &nodeIdKey, nil, OBJC_ASSOCIATION_ASSIGN);
   if (n.view.subviews.count == 0 && n.chromeRole.length == 0) {
     if (n.kind == AM_VIEW_TEXT && [n.view isKindOfClass:UILabel.class] && v.labelPool.count < 64) {
@@ -1063,7 +1069,7 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
         tmpl = [sym imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
         if (tmpl) [photoAssetCache() setObject:tmpl forKey:sfKey];
       }
-      if (iv.image != tmpl) iv.image = tmpl;
+      if (iv.image != tmpl || (tmpl != nil && iv.layer.contents == nil)) iv.image = tmpl;
       iv.contentMode = UIViewContentModeScaleAspectFit;
       iv.clipsToBounds = NO;
       iv.tintColor = n.hasFgColor ? n.fgColor : UIColor.labelColor;
