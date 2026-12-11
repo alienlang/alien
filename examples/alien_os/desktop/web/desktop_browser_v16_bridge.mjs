@@ -96,10 +96,11 @@ export class AlienBrowserV16Bridge {
 
   _allocStr(str) {
     const bytes = TE.encode(str);
-    const p = this.e.alien_wasm_alloc(bytes.length || 1);
+    const allocLen = bytes.length || 1;
+    const p = this.e.alien_wasm_alloc(allocLen);
     if (p <= 0) throw new Error('ERR_NOMEM: alien_wasm_alloc failed');
     if (bytes.length > 0) new Uint8Array(this.e.memory.buffer, p, bytes.length).set(bytes);
-    return { p, len: bytes.length };
+    return { p, len: bytes.length, allocLen };
   }
 
   _callJsonOut(fn, initCap = 8192) {
@@ -107,13 +108,16 @@ export class AlienBrowserV16Bridge {
     for (let tries = 0; tries < 6; tries++) {
       const p = this.e.alien_wasm_alloc(cap);
       if (p <= 0) throw new Error('ERR_NOMEM: alien_wasm_alloc failed');
-      const r = Number(fn(p, cap));
-      if (r >= 0) {
-        const txt = TD.decode(new Uint8Array(this.e.memory.buffer, p, r).slice());
-        this.e.alien_wasm_free(p);
-        return JSON.parse(txt);
+      let r;
+      try {
+        r = Number(fn(p, cap));
+        if (r >= 0) {
+          const txt = TD.decode(new Uint8Array(this.e.memory.buffer, p, r).slice());
+          return JSON.parse(txt);
+        }
+      } finally {
+        this.e.alien_wasm_free(p, cap);
       }
-      this.e.alien_wasm_free(p);
       if (r < -1) { cap = -r + 64; continue; }
       throw new Error(`ERR_STATE: V16 engine JSON call failed (${r})`);
     }
@@ -181,8 +185,8 @@ export class AlienBrowserV16Bridge {
     const preset = V16_PRESETS.find((p) => p.id === presetId) || V16_PRESETS[0];
     const urlCheck = validateV16LabUrl(preset.url);
     if (!urlCheck.ok) return urlCheck;
-    const cw = Math.max(160, Math.min(1280, Math.floor(w)));
-    const ch = Math.max(120, Math.min(720, Math.floor(h)));
+    const cw = Math.max(160, Math.min(1280, Number.isFinite(w) ? Math.floor(w) : 480));
+    const ch = Math.max(120, Math.min(720, Number.isFinite(h) ? Math.floor(h) : 280));
     const needBytes = cw * ch * 4;
     let src = null;
     let q = null;
@@ -216,9 +220,9 @@ export class AlienBrowserV16Bridge {
       this.lastError = String(err?.message || err);
       return { ok: false, code: 'ERR_RENDER', error: this.lastError };
     } finally {
-      if (src?.p) this.e.alien_wasm_free(src.p);
-      if (q?.p) this.e.alien_wasm_free(q.p);
-      if (outPtr > 0) this.e.alien_wasm_free(outPtr);
+      if (outPtr > 0) this.e.alien_wasm_free(outPtr, needBytes);
+      if (q?.p) this.e.alien_wasm_free(q.p, q.allocLen);
+      if (src?.p) this.e.alien_wasm_free(src.p, src.allocLen);
     }
   }
 }
