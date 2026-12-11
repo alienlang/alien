@@ -13,11 +13,12 @@
         <span class="brand-mark" aria-hidden="true">AM</span>
         <div class="brand-text">
           <h1>Alien Mobile Media Studio</h1>
-          <p class="subtitle">Zero-import Wasm32 codecs, EXIF D4 auto-orient, 3D LUT grading</p>
+          <p class="subtitle">Zero-import Wasm32 codecs, probe, thumbnails, region crop, EXIF/XMP &amp; 3D LUT</p>
         </div>
       </div>
       <div class="status-pills" aria-live="polite">
         <span id="wasm-status" class="pill pill-loading">Loading Wasm32...</span>
+        <span id="probe-badge" class="pill pill-probe">Probe: --</span>
         <span id="latency-badge" class="pill pill-metric">Decode: -- ms</span>
       </div>
     </header>
@@ -47,12 +48,20 @@
             <strong id="meta-source">--</strong>
           </div>
           <div class="meta-item">
+            <span class="meta-label">Probe</span>
+            <strong id="meta-probe">--</strong>
+          </div>
+          <div class="meta-item">
             <span class="meta-label">Dimensions</span>
             <strong id="meta-dims">--</strong>
           </div>
           <div class="meta-item">
             <span class="meta-label">EXIF</span>
             <strong id="meta-exif">--</strong>
+          </div>
+          <div class="meta-item">
+            <span class="meta-label">Mode</span>
+            <strong id="meta-mode">Full</strong>
           </div>
           <div class="meta-item">
             <span class="meta-label">Grade</span>
@@ -63,6 +72,30 @@
 
       <aside class="controls-panel" aria-label="Studio Controls">
         <section class="control-card">
+          <h2>Fast Thumbnail Mode</h2>
+          <p class="card-desc">Decode aspect-preserving thumbnails via <code>decodeThumbnail</code> without full raster allocation.</p>
+          <div id="thumb-grid" class="segmented-grid" role="group" aria-label="Thumbnail Scale">
+            <button type="button" class="btn seg-btn thumb-btn active" data-scale="1">Full</button>
+            <button type="button" class="btn seg-btn thumb-btn" data-scale="2">1/2</button>
+            <button type="button" class="btn seg-btn thumb-btn" data-scale="4">1/4</button>
+            <button type="button" class="btn seg-btn thumb-btn" data-scale="8">1/8</button>
+          </div>
+          <div id="thumb-detail" class="detail-line">Scale: Full (1:1 native decode)</div>
+        </section>
+
+        <section class="control-card">
+          <h2>Interactive Region Crop</h2>
+          <p class="card-desc">Bounded-memory ROI decode via <code>decodeRegion</code> (JPEG &amp; PNG stored orientation).</p>
+          <div id="crop-grid" class="crop-grid" role="group" aria-label="Region Crop Presets">
+            <button type="button" class="btn seg-btn crop-btn active" data-crop="full">Full Frame</button>
+            <button type="button" class="btn seg-btn crop-btn" data-crop="center50">Center 50%</button>
+            <button type="button" class="btn seg-btn crop-btn" data-crop="tl50">Top-Left 50%</button>
+            <button type="button" class="btn seg-btn crop-btn" data-crop="br50">Bottom-Right 50%</button>
+          </div>
+          <div id="crop-detail" class="detail-line">Crop: Full Frame</div>
+        </section>
+
+        <section class="control-card">
           <h2>EXIF D4 Auto-Orient</h2>
           <p class="card-desc">Toggle lossless dihedral D4 orientation transform during Wasm32 decode.</p>
           <label class="toggle-row" for="auto-orient-toggle">
@@ -72,6 +105,33 @@
           </label>
           <div id="exif-detail" class="detail-line">Detected orientation: 1 (Normal)</div>
         </section>
+
+        <details id="meta-inspector" class="control-card meta-drawer">
+          <summary class="drawer-summary">
+            <span>Metadata Inspector (EXIF / ICC / XMP)</span>
+            <span id="meta-summary-badge" class="drawer-badge">None</span>
+          </summary>
+          <div class="drawer-body">
+            <div class="meta-counts">
+              <div class="stat-box">
+                <span class="meta-label">EXIF</span>
+                <strong id="meta-exif-bytes">None</strong>
+              </div>
+              <div class="stat-box">
+                <span class="meta-label">ICC</span>
+                <strong id="meta-icc-bytes">None</strong>
+              </div>
+              <div class="stat-box">
+                <span class="meta-label">XMP</span>
+                <strong id="meta-xmp-bytes">None</strong>
+              </div>
+            </div>
+            <div class="xmp-block">
+              <span class="meta-label">XMP UTF-8 Preview</span>
+              <pre id="meta-xmp-preview" class="xmp-preview">None</pre>
+            </div>
+          </div>
+        </details>
 
         <section class="control-card">
           <h2>Live Camera Preset &amp; 3D LUT</h2>

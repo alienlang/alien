@@ -323,6 +323,12 @@ final class AlienMediaTests: XCTestCase {
         XCTAssertNil(plainMeta.icc)
         XCTAssertNil(plainMeta.exif)
         XCTAssertNil(plainMeta.xmp)
+        XCTAssertFalse(plainMeta.hasIcc)
+        XCTAssertFalse(plainMeta.hasExif)
+        XCTAssertFalse(plainMeta.hasXmp)
+        XCTAssertEqual(plainMeta.totalBytes, 0)
+        XCTAssertNil(plainMeta.xmpString)
+        XCTAssertEqual(plainMeta.exifOrientation, 1)
 
         let rgb = Data([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120])
         let jpg = try AlienMedia.encode(
@@ -339,6 +345,46 @@ final class AlienMediaTests: XCTestCase {
         XCTAssertEqual(meta.exif?.count, 26)
         XCTAssertEqual(meta.exif?.prefix(3), Data([0x49, 0x49, 42]))
         XCTAssertEqual(meta.xmp, Data("<x:xmpmeta/>".utf8))
+        XCTAssertTrue(meta.hasIcc)
+        XCTAssertTrue(meta.hasExif)
+        XCTAssertTrue(meta.hasXmp)
+        XCTAssertEqual(meta.totalBytes, 16 + 26 + "<x:xmpmeta/>".utf8.count)
+        XCTAssertEqual(meta.xmpString, "<x:xmpmeta/>")
+        XCTAssertEqual(meta.exifOrientation, 6)
+    }
+
+    func testAlienMediaMetaTypedHelpers() {
+        let empty = AlienMediaMeta(icc: nil, exif: nil, xmp: nil)
+        XCTAssertFalse(empty.hasIcc)
+        XCTAssertFalse(empty.hasExif)
+        XCTAssertFalse(empty.hasXmp)
+        XCTAssertEqual(empty.totalBytes, 0)
+        XCTAssertNil(empty.xmpString)
+        XCTAssertEqual(empty.exifOrientation, 1)
+
+        // Big-endian TIFF IFD0 with Orientation = 8
+        let beExif = Data([
+            0x4d, 0x4d, 0x00, 42,
+            0x00, 0x00, 0x00, 8,
+            0x00, 1,
+            0x01, 0x12, 0x00, 3, 0x00, 0x00, 0x00, 1, 0x00, 8, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ])
+        let populated = AlienMediaMeta(
+            icc: Data([1, 2, 3]),
+            exif: beExif,
+            xmp: Data("<x:xmpmeta/>".utf8)
+        )
+        XCTAssertTrue(populated.hasIcc)
+        XCTAssertTrue(populated.hasExif)
+        XCTAssertTrue(populated.hasXmp)
+        XCTAssertEqual(populated.totalBytes, 3 + 26 + 12)
+        XCTAssertEqual(populated.xmpString, "<x:xmpmeta/>")
+        XCTAssertEqual(populated.exifOrientation, 8)
+
+        let badUtf8 = AlienMediaMeta(icc: nil, exif: Data([0xff, 0xfe]), xmp: Data([0xff, 0xfe]))
+        XCTAssertNil(badUtf8.xmpString)
+        XCTAssertEqual(badUtf8.exifOrientation, 1)
     }
 
     func testDecodeThumbnail() throws {
