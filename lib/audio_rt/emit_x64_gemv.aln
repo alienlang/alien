@@ -7,7 +7,8 @@
 ;;; preserving exact 0-ULP IEEE-754 bit-exactness for both fused and unfused arithmetic.
 (module audio_rt.emit_x64_gemv
   (export
-    try-emit-gemv-for)
+    try-emit-gemv-for
+    try-widen-sfor-vec8)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.layout :as lay)
@@ -225,6 +226,17 @@
                    (t (enc/x-vfp-rr (enc/x-vfp-rm b 0 89 1 0 rcx disp) 0 88 rl rl 1)))))
         (emit-gemv-muls b1 (cdr its) fused))))
 
+  ;; True when `rn` is a `KConst` `EF32` region (emitted in `.rodata` as `Lconst_<rn>`).
+  (def- const-f32-p ((p sc/Program) (rn str)) -> bool
+    (if-some (r (find-reg-loop (ir/kernel-regions (sc/program-kernel p)) rn))
+      (and (equal (ir/region-elem r) (ir/EF32)) (ir/rkind-const-p (ir/region-kind r)))
+      nil))
+
+  ;; Emit hoisted base pointer `dst = Lconst_<rn> + off` for a constant-index `KConst` region.
+  (def- emit-const-ptr ((b enc/X64Buf) (dst i64) (rn str) (off i64)) -> enc/X64Buf
+    (let ((b1 (enc/x-lea-rip b dst (cat "Lconst_" rn))))
+      (if (fx= off 0) b1 (enc/x-alu-ri b1 0 1 dst off))))
+
   ;; Emit 64-bit pointer `dst-r = rbx + base-off + inv * 4` (clobbers `rdx`, `dst-r`; uses `rdi` via `eval-ix-fn`).
   (def- emit-inv-ptr ((b enc/X64Buf) (dst-r i64) (base-off i64) (inv ir/IExpr)
                       (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> enc/X64Buf
@@ -243,52 +255,93 @@
       nil
       (match (car body)
         ((ir/SSet anm rhs)
-         (if-some (sl (map-get env anm))
-           (if (and (ra/LocSlot-is-reg sl) (equal (ra/LocSlot-ty sl) (ir/TF32x4)))
-             (let ((acc-r (ra/LocSlot-idx sl))
-                   (pr (match rhs
-                         ((ir/XFma (ir/TF32x4) (ir/XLoad (ir/TF32x4) r1 ix1) (ir/XLoad (ir/TF32x4) r2 ix2) (ir/XVar a2))
-                          (if (equal a2 anm) (list r1 ix1 r2 ix2 t) nil))
-                         ((ir/XFBin (ir/FAdd) (ir/TF32x4)
-                                    (ir/XFBin (ir/FMul) (ir/TF32x4) (ir/XLoad (ir/TF32x4) r1 ix1) (ir/XLoad (ir/TF32x4) r2 ix2))
-                                    (ir/XVar a2))
-                          (if (equal a2 anm) (list r1 ix1 r2 ix2 nil) nil))
-                         (_ nil))))
-               (if (null pr)
-                 nil
-                 (let* ((r1 (nth 0 pr)) (ix1 (nth 1 pr)) (r2 (nth 2 pr)) (ix2 (nth 3 pr)) (fused (nth 4 pr))
-                        (o1 (slab-f32-off p r1)) (o2 (slab-f32-off p r2))
-                        (s1 (split-lin-ix ix1 vn)) (s2 (split-lin-ix ix2 vn)))
-                   (if (or (fx< o1 0) (fx< o2 0) (null s1) (null s2))
-                     nil
-                     (let* ((inv1 (car s1)) (st1 (car (cdr s1))) (c1 (cdr (cdr s1)))
-                            (inv2 (car s2)) (st2 (car (cdr s2))) (c2 (cdr (cdr s2))))
-                       (if (or (fx< st1 0) (fx< st2 0) (fx< c1 0) (fx< c2 0))
-                         nil
-                         (let ((c1-p (match inv1 ((ir/IConst _) t) (_ nil)))
-                               (c2-p (match inv2 ((ir/IConst _) t) (_ nil))))
-                           (if (and (not c1-p) (not c2-p))
-                             nil
-                             (let* ((rax (ops/SCR-G0)) (rcx (ops/SCR-G1)) (rdi (enc/RDI))
-                                    (b0 (if c1-p
-                                          (emit-inv-ptr b rcx (fx+ o2 (fx* c2 4)) inv2 eval-ix-fn)
-                                          (emit-inv-ptr b rax (fx+ o1 (fx* c1 4)) inv1 eval-ix-fn)))
-                                    (b1 (if c1-p
-                                          (emit-inv-ptr b0 rax (fx+ o1 (fx* c1 4)) inv1 eval-ix-fn)
-                                          (emit-inv-ptr b0 rcx (fx+ o2 (fx* c2 4)) inv2 eval-ix-fn)))
-                                    (b2 (enc/x-alu-rr b1 6 0 rdi rdi))
-                                    (lt-p (enc/buf-new-lbl b2)) (l-top (car lt-p)) (b3 (cdr lt-p))
-                                    (b4 (enc/buf-def-lbl b3 l-top))
-                                    (b5 (enc/x-vmov-rm b4 16 0 rax 0))
-                                    (b6 (if fused
-                                          (enc/x-vfma-rm b5 184 acc-r 0 rcx 0)
-                                          (enc/x-vfp-rr (enc/x-vfp-rm b5 0 89 1 0 rcx 0) 0 88 acc-r acc-r 1)))
-                                    (b7 (if (fx= st1 0) b6 (enc/x-alu-ri b6 0 1 rax (fx* st1 4))))
-                                    (b8 (if (fx= st2 0) b7 (enc/x-alu-ri b7 0 1 rcx (fx* st2 4))))
-                                    (b9 (enc/x-alu-ri b8 0 0 rdi 1)))
-                               (enc/x-jcc (enc/x-alu-ri b9 7 0 rdi n) (enc/CC-L) l-top))))))))))
-             nil)
-           nil))
+          (if-some (sl (map-get env anm))
+            (if (and (ra/LocSlot-is-reg sl) (equal (ra/LocSlot-ty sl) (ir/TF32x4)))
+              (let ((acc-r (ra/LocSlot-idx sl))
+                    (pr (match rhs
+                          ((ir/XFma (ir/TF32x4) (ir/XLoad (ir/TF32x4) r1 ix1) (ir/XLoad (ir/TF32x4) r2 ix2) (ir/XVar a2))
+                           (if (equal a2 anm) (list r1 ix1 r2 ix2 t) nil))
+                          ((ir/XFBin (ir/FAdd) (ir/TF32x4)
+                                     (ir/XFBin (ir/FMul) (ir/TF32x4) (ir/XLoad (ir/TF32x4) r1 ix1) (ir/XLoad (ir/TF32x4) r2 ix2))
+                                     (ir/XVar a2))
+                           (if (equal a2 anm) (list r1 ix1 r2 ix2 nil) nil))
+                          (_ nil))))
+                (if (null pr)
+                  nil
+                  (let* ((r1 (nth 0 pr))
+                         (ix1 (nth 1 pr))
+                         (r2 (nth 2 pr))
+                         (ix2 (nth 3 pr))
+                         (fused (nth 4 pr))
+                         (o1 (slab-f32-off p r1))
+                         (o2 (slab-f32-off p r2))
+                         (k1-p (and (fx< o1 0) (const-f32-p p r1)))
+                         (k2-p (and (fx< o2 0) (const-f32-p p r2)))
+                         (s1 (split-lin-ix ix1 vn))
+                         (s2 (split-lin-ix ix2 vn)))
+                    (if (or (and (fx< o1 0) (not k1-p)) (and (fx< o2 0) (not k2-p)) (null s1) (null s2))
+                      nil
+                      (let* ((inv1 (car s1))
+                             (st1 (car (cdr s1)))
+                             (c1 (cdr (cdr s1)))
+                             (inv2 (car s2))
+                             (st2 (car (cdr s2)))
+                             (c2 (cdr (cdr s2))))
+                        (if (or (fx< st1 0) (fx< st2 0) (fx< c1 0) (fx< c2 0))
+                          nil
+                          (let ((c1-v (match inv1 ((ir/IConst v) v) (_ -1)))
+                                (c2-v (match inv2 ((ir/IConst v) v) (_ -1))))
+                            (if (or (and (fx< c1-v 0) (fx< c2-v 0))
+                                    (and k1-p (fx< c1-v 0)) (and k2-p (fx< c2-v 0)))
+                              nil
+                              (let* ((rax (ops/SCR-G0))
+                                     (rcx (ops/SCR-G1))
+                                     (rdi (enc/RDI))
+                                     (c1-p (fx>= c1-v 0))
+                                     (b0
+                                       (cond
+                                         (c1-p
+                                          (if k2-p
+                                            (emit-const-ptr b rcx r2 (fx* (fx+ c2 c2-v) 4))
+                                            (emit-inv-ptr b rcx (fx+ o2 (fx* c2 4)) inv2 eval-ix-fn)))
+                                         (k1-p
+                                          (emit-const-ptr b rax r1 (fx* (fx+ c1 c1-v) 4)))
+                                         (t
+                                          (emit-inv-ptr b rax (fx+ o1 (fx* c1 4)) inv1 eval-ix-fn))))
+                                     (b1
+                                       (cond
+                                         (c1-p
+                                          (if k1-p
+                                            (emit-const-ptr b0 rax r1 (fx* (fx+ c1 c1-v) 4))
+                                            (emit-inv-ptr b0 rax (fx+ o1 (fx* c1 4)) inv1 eval-ix-fn)))
+                                         (k2-p
+                                          (emit-const-ptr b0 rcx r2 (fx* (fx+ c2 c2-v) 4)))
+                                         (t
+                                          (emit-inv-ptr b0 rcx (fx+ o2 (fx* c2 4)) inv2 eval-ix-fn))))
+                                     (u2 (and (fx>= n 4) (fx= (fxand n 1) 0) (fx= st1 4) (fx= st2 4)))
+                                     (b2 (enc/x-alu-rr b1 6 0 rdi rdi))
+                                     (lt-p (enc/buf-new-lbl b2))
+                                     (l-top (car lt-p))
+                                     (b3 (cdr lt-p))
+                                     (b4 (enc/buf-def-lbl b3 l-top))
+                                     (b5 (enc/x-vmov-rm b4 16 0 rax 0))
+                                     (b6 (if fused
+                                           (enc/x-vfma-rm b5 184 acc-r 0 rcx 0)
+                                           (enc/x-vfp-rr (enc/x-vfp-rm b5 0 89 1 0 rcx 0) 0 88 acc-r acc-r 1)))
+                                     (b6b (if u2
+                                            (let ((b6a (enc/x-vmov-rm b6 16 0 rax 16)))
+                                              (if fused
+                                                (enc/x-vfma-rm b6a 184 acc-r 0 rcx 16)
+                                                (enc/x-vfp-rr (enc/x-vfp-rm b6a 0 89 1 0 rcx 16) 0 88 acc-r acc-r 1)))
+                                            b6))
+                                     (step1 (if u2 32 (fx* st1 4)))
+                                     (step2 (if u2 32 (fx* st2 4)))
+                                     (b7 (if (fx= st1 0) b6b (enc/x-alu-ri b6b 0 1 rax step1)))
+                                     (b8 (if (fx= st2 0) b7 (enc/x-alu-ri b7 0 1 rcx step2)))
+                                     (b9 (enc/x-alu-ri b8 0 0 rdi (if u2 2 1))))
+                                (enc/x-jcc (enc/x-alu-ri b9 7 0 rdi n) (enc/CC-L) l-top))))))))))
+              nil)
+            nil))
         (_ nil))))
 
   ;; Parse multi-region `TF32x4` xcorr accumulator statements sharing `(inv, stride, coff, fused)` with distinct regs.
@@ -477,12 +530,233 @@
                 nil)))))))
 
   ;; Try emitting `SFor vn n body` as a 256-bit YMM paired-accumulator GEMV loop or hoisted-pointer `TF32x4` dot loop;
+  ;; Emit hoisted-pointer 256-bit YMM (`32B`) zero-fill or disjoint region copy for single-store `SFor vn n` loops.
+  (def- try-emit-copy-zero-for ((b enc/X64Buf) (p sc/Program) (vn str) (n i64) (body (list ir/Stmt))
+                                (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
+    (if (or (fx< n 2) (null body) (not (null (cdr body))))
+      nil
+      (match (car body)
+        ((ir/SStore ty dst-rn dst-ix val)
+         (let* ((is-v4 (equal ty (ir/TF32x4)))
+                (is-f32 (equal ty (ir/TF32)))
+                (dst-off (slab-f32-off p dst-rn))
+                (sd (if (or is-f32 is-v4) (split-lin-ix dst-ix vn) nil)))
+           (if (or (fx< dst-off 0) (null sd))
+             nil
+             (let* ((invd (car sd)) (std (car (cdr sd))) (cd (cdr (cdr sd)))
+                    (want-st (if is-v4 4 1))
+                    (nf (if is-v4 (fx* n 4) n)))
+               (if (or (not (fx= std want-st)) (fx< cd 0) (fx< nf 8) (not (fx= (fxand nf 7) 0)))
+                 nil
+                 (let ((is-zero (match val
+                                  ((ir/XF32 bits) (and is-f32 (fx= (fxand bits 4294967295) 0)))
+                                  ((ir/XSplat (ir/TF32x4) (ir/XF32 bits)) (and is-v4 (fx= (fxand bits 4294967295) 0)))
+                                  (_ nil)))
+                       (src-p (match val
+                                ((ir/XLoad lty srn six)
+                                 (if (and (equal lty ty) (not (equal srn dst-rn))) (cons srn six) nil))
+                                (_ nil))))
+                   (cond
+                     (is-zero
+                      (let* ((rdx (ops/SCR-G2)) (rdi (enc/RDI))
+                             (d-c0 (match invd ((ir/IConst c) c) (_ -1)))
+                             (disp (fx+ dst-off (fx* (if (fx>= d-c0 0) (fx+ cd d-c0) cd) 4)))
+                             (b0 (if (fx>= d-c0 0) b
+                                   (enc/x-movsxd (eval-ix-fn b invd rdi) rdx rdi)))
+                             (b1 (enc/x-vfp256-rr (enc/x-alu-rr b0 6 0 rdi rdi) 0 87 0 0 0))
+                             (lt-p (enc/buf-new-lbl b1)) (l-top (car lt-p)) (b2 (cdr lt-p))
+                             (idx-r (if (fx>= d-c0 0) rdi rdx))
+                             (b3 (enc/x-vmov256-sibr (enc/buf-def-lbl b2 l-top) 16 (enc/RBX) idx-r 4 disp 0))
+                             (b4 (if (fx>= d-c0 0) b3 (enc/x-alu-ri b3 0 1 rdx 8)))
+                             (b5 (enc/x-alu-ri b4 0 0 rdi 8)))
+                        (enc/x-jcc (enc/x-alu-ri b5 7 0 rdi nf) (enc/CC-L) l-top)))
+                     ((not (null src-p))
+                      (let* ((srn (car src-p)) (six (cdr src-p))
+                             (src-off (slab-f32-off p srn))
+                             (ss (split-lin-ix six vn)))
+                        (if (or (fx< src-off 0) (null ss))
+                          nil
+                          (let* ((invs (car ss)) (sts (car (cdr ss))) (cs (cdr (cdr ss)))
+                                 (d-c0 (match invd ((ir/IConst c) c) (_ -1)))
+                                 (s-c0 (match invs ((ir/IConst c) c) (_ -1))))
+                            (if (or (not (fx= sts want-st)) (fx< cs 0) (and (fx< d-c0 0) (fx< s-c0 0)))
+                              nil
+                              (let* ((rax (ops/SCR-G0)) (rdx (ops/SCR-G2)) (rdi (enc/RDI))
+                                     (disp (fx+ dst-off (fx* (if (fx>= d-c0 0) (fx+ cd d-c0) cd) 4)))
+                                     (b0 (if (fx>= d-c0 0)
+                                           (emit-inv-ptr b rax (fx+ src-off (fx* cs 4)) invs eval-ix-fn)
+                                           (let ((ba (enc/x-movsxd (eval-ix-fn b invd rdi) rdx rdi)))
+                                             (emit-inv-ptr ba rax (fx+ src-off (fx* cs 4)) invs eval-ix-fn))))
+                                     (b1 (enc/x-alu-rr b0 6 0 rdi rdi))
+                                     (lt-p (enc/buf-new-lbl b1)) (l-top (car lt-p)) (b2 (cdr lt-p))
+                                     (idx-r (if (fx>= d-c0 0) rdi rdx))
+                                     (b3 (enc/x-vmov256-rm (enc/buf-def-lbl b2 l-top) 16 0 rax 0))
+                                     (b4 (enc/x-vmov256-sibr b3 16 (enc/RBX) idx-r 4 disp 0))
+                                     (b5 (enc/x-alu-ri b4 0 1 rax 32))
+                                     (b6 (if (fx>= d-c0 0) b5 (enc/x-alu-ri b5 0 1 rdx 8)))
+                                     (b7 (enc/x-alu-ri b6 0 0 rdi 8)))
+                                (enc/x-jcc (enc/x-alu-ri b7 7 0 rdi nf) (enc/CC-L) l-top)))))))
+                     (t nil))))))))
+        (_ nil))))
+
+  ;; ---- 256-bit AVX2 YMM (`TF32x8`) Widening for Even-Trip `TF32x4` `SFor` Loops in `SKBlock` ----
+
+  ;; Rewrite strictly linear `4 * vn + c` (`c >= 0`) into `(8 * vn + c . c)` for 256-bit YMM widening, else `nil`.
+  (def- rewrite-v8-ix ((ix ir/IExpr) (vn str)) -> (? (pair ir/IExpr i64))
+    (if-some (sp (split-lin-ix ix vn))
+      (let ((inv (car sp)) (st (car (cdr sp))) (c (cdr (cdr sp))))
+        (if (and (fx= st 4) (fx>= c 0) (match inv ((ir/IConst v) (fx= v 0)) (_ nil)))
+          (cons (if (fx= c 0) (ir/IMulc 8 (ir/IVar vn)) (ir/IAdd (ir/IMulc 8 (ir/IVar vn)) (ir/IConst c))) c)
+          nil))
+      nil))
+
+  ;; Rewrite expression `e` inside a widened `vn` loop (`4*vn` -> `8*vn`), returning `nil` if any op is not YMM-safe.
+  (def- rewrite-v8-expr ((e ir/Expr) (vn str)) -> (? ir/Expr)
+    (let ((ok-ty (lambda ((t0 ir/Ty)) -> bool
+                   (or (equal t0 (ir/TF32x4)) (equal t0 (ir/TMask4)) (equal t0 (ir/TF32))))))
+      (match e
+        ((ir/XF32 _) e)
+        ((ir/XVar nm) (if (equal nm vn) nil e))
+        ((ir/XLoad ty rn ix)
+         (cond
+           ((and (equal ty (ir/TF32)) (ix-free-p ix vn)) e)
+           ((or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))
+            (if-some (pr (rewrite-v8-ix ix vn)) (ir/XLoad ty rn (car pr)) nil))
+           (t nil)))
+        ((ir/XFBin op ty a b)
+         (if (not (funcall ok-ty ty)) nil
+           (if-some (a1 (rewrite-v8-expr a vn))
+             (if-some (b1 (rewrite-v8-expr b vn)) (ir/XFBin op ty a1 b1) nil) nil)))
+        ((ir/XFUn op ty a)
+         (if (not (funcall ok-ty ty)) nil
+           (if-some (a1 (rewrite-v8-expr a vn)) (ir/XFUn op ty a1) nil)))
+        ((ir/XFma ty a b c)
+         (if (not (funcall ok-ty ty)) nil
+           (if-some (a1 (rewrite-v8-expr a vn))
+             (if-some (b1 (rewrite-v8-expr b vn))
+               (if-some (c1 (rewrite-v8-expr c vn)) (ir/XFma ty a1 b1 c1) nil) nil) nil)))
+        ((ir/XFCmp op ty a b)
+         (if (not (funcall ok-ty ty)) nil
+           (if-some (a1 (rewrite-v8-expr a vn))
+             (if-some (b1 (rewrite-v8-expr b vn)) (ir/XFCmp op ty a1 b1) nil) nil)))
+        ((ir/XSelect ty m a b)
+          (if (not (funcall ok-ty ty))
+            nil
+            (if-some (m1 (rewrite-v8-expr m vn))
+              (if-some (a1 (rewrite-v8-expr a vn))
+                (if-some (b1 (rewrite-v8-expr b vn))
+                  (ir/XSelect ty m1 a1 b1)
+                  nil)
+                nil)
+              nil)))
+        ((ir/XGuard ty a r)
+         (if (not (funcall ok-ty ty)) nil
+           (if-some (a1 (rewrite-v8-expr a vn))
+             (if-some (r1 (rewrite-v8-expr r vn)) (ir/XGuard ty a1 r1) nil) nil)))
+        ((ir/XSplat ty a)
+         (if (not (equal ty (ir/TF32x4))) nil
+           (if-some (a1 (rewrite-v8-expr a vn)) (ir/XSplat ty a1) nil)))
+        (_ nil))))
+
+  ;; Collect `(region . offset)` pairs for all `XLoad`s in `e` (`offset = -1` marks non-linear load).
+  (def- v8-collect-loads ((e ir/Expr) (vn str) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (match e
+      ((ir/XLoad ty rn ix)
+        (if (equal ty (ir/TF32))
+          (cons (cons rn -1) acc)
+          (if-some (pr (rewrite-v8-ix ix vn))
+            (cons (cons rn (cdr pr)) acc)
+            (cons (cons rn -1) acc))))
+      ((ir/XFBin _ _ a b) (v8-collect-loads b vn (v8-collect-loads a vn acc)))
+      ((ir/XFUn _ _ a) (v8-collect-loads a vn acc))
+      ((ir/XFma _ a b c) (v8-collect-loads c vn (v8-collect-loads b vn (v8-collect-loads a vn acc))))
+      ((ir/XFCmp _ _ a b) (v8-collect-loads b vn (v8-collect-loads a vn acc)))
+      ((ir/XSelect _ m a b) (v8-collect-loads b vn (v8-collect-loads a vn (v8-collect-loads m vn acc))))
+      ((ir/XGuard _ a r) (v8-collect-loads r vn (v8-collect-loads a vn acc)))
+      ((ir/XSplat _ a) (v8-collect-loads a vn acc))
+      (_ acc)))
+
+  ;; True when write `(rn . cw)` has zero loop-carried overlap with any access in `all` across `span = 4*n`.
+  (def- v8-write-indep-p ((rn str) (cw i64) (span i64) (all (list (pair str i64)))) -> bool
+    (cond
+      ((null all) t)
+      ((not (equal rn (car (car all)))) (v8-write-indep-p rn cw span (cdr all)))
+      (t (let ((ca (cdr (car all))))
+           (if (or (fx< cw 0) (fx< ca 0)) nil
+             (let ((diff (if (fx>= cw ca) (fx- cw ca) (fx- ca cw))))
+               (and (or (fx= diff 0) (fx>= diff span))
+                    (v8-write-indep-p rn cw span (cdr all)))))))))
+
+  ;; True when every write in `wrs` is loop-carried-dependence-free against `all` across `span`.
+  (def- v8-dep-free-p ((wrs (list (pair str i64))) (all (list (pair str i64))) (span i64)) -> bool
+    (if (null wrs) t
+      (and (v8-write-indep-p (car (car wrs)) (cdr (car wrs)) span all)
+           (v8-dep-free-p (cdr wrs) all span))))
+
+  ;; Rewrite flat `SLet`/`SStore` statements for 256-bit YMM widening, tracking memory accesses `(wrs . all)`.
+  (def- rewrite-v8-stmts ((ss (list ir/Stmt)) (vn str) (wrs (list (pair str i64))) (all (list (pair str i64)))
+                          (acc (list ir/Stmt)))
+      -> (? (pair (list ir/Stmt) (pair (list (pair str i64)) (list (pair str i64)))))
+    (if (null ss)
+      (if (null wrs) nil (cons (reverse acc) (cons wrs all)))
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (if (or (equal nm vn) (not (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4))))) nil
+           (if-some (e1 (rewrite-v8-expr e vn))
+             (rewrite-v8-stmts (cdr ss) vn wrs (v8-collect-loads e vn all) (cons (ir/SLet nm ty e1) acc))
+             nil)))
+        ((ir/SStore ty rn ix v)
+         (if (not (or (equal ty (ir/TF32x4)) (equal ty (ir/TMask4)))) nil
+           (if-some (pr (rewrite-v8-ix ix vn))
+             (if-some (v1 (rewrite-v8-expr v vn))
+               (let ((c (cdr pr)))
+                 (rewrite-v8-stmts (cdr ss) vn (cons (cons rn c) wrs)
+                                   (v8-collect-loads v vn (cons (cons rn c) all))
+                                   (cons (ir/SStore ty rn (car pr) v1) acc)))
+               nil)
+             nil)))
+        (_ nil))))
+
+  ;; Validate free variables `ks` used inside widened `SFor`: outer `TF32x4` vars must be reg-resident splats.
+  ;; Returns list of XMM register numbers to broadcast (`vinsertf128`), or `nil` wrapped in `(cons nil nil)` on failure.
+  (def- check-v8-free-vars ((ks (list str)) (env (map str ra/LocSlot)) (splats (map str bool))
+                            (body (list ir/Stmt)) (regs (list i64))) -> (pair bool (list i64))
+    (if (null ks) (cons t regs)
+      (let* ((k (car ks)) (sl (map-get env k)))
+        (if (null sl) (cons nil nil)
+          (let ((ty (ra/LocSlot-ty sl)))
+            (cond
+              ((or (equal ty (ir/TF32)) (equal ty (ir/TI32)) (equal ty (ir/TI64)) (equal ty (ir/TMask)))
+               (check-v8-free-vars (cdr ks) env splats body regs))
+              ((equal ty (ir/TF32x4))
+               (if (and (ra/LocSlot-is-reg sl) (or (map-get splats k) nil) (not (ra/stmts-mutates-var-p body k)))
+                 (let ((r (ra/LocSlot-idx sl)))
+                   (check-v8-free-vars (cdr ks) env splats body (if (null (member r regs)) (cons r regs) regs)))
+                 (cons nil nil)))
+              (t (cons nil nil))))))))
+
+  ;; Try widening an even-trip `TF32x4` `SFor vn n body` to 256-bit YMM (`n/2` trips), returning `(bcast-regs . body')`.
+  (def try-widen-sfor-vec8 ((vn str) (n i64) (body (list ir/Stmt)) (env (map str ra/LocSlot))
+                            (splats (map str bool))) -> (? (pair (list i64) (list ir/Stmt)))
+    (if (or (fx< n 4) (not (fx= (fxand n 1) 0)) (null body))
+      nil
+      (if-some (rw (rewrite-v8-stmts body vn nil nil nil))
+        (let ((body1 (car rw)) (wrs (car (cdr rw))) (all (cdr (cdr rw))))
+          (if (not (v8-dep-free-p wrs all (fx* n 4)))
+            nil
+            (let* ((used (ra/stmts-free-vars body (list vn)))
+                   (chk (check-v8-free-vars (map-keys used) env splats body nil)))
+              (if (car chk) (cons (cdr chk) body1) nil))))
+        nil)))
+
   ;; returns `nil` if not matched. `eval-ix-fn` evaluates a loop-invariant `IExpr` into GPR `EV-G1` (`RDI`).
   (def try-emit-gemv-for ((b enc/X64Buf) (p sc/Program) (env (map str ra/LocSlot))
                           (vn str) (n i64) (body (list ir/Stmt))
                           (eval-ix-fn (fn (enc/X64Buf ir/IExpr i64) enc/X64Buf))) -> (? enc/X64Buf)
-    (if-some (bd (try-emit-dot4-for b p env vn n body eval-ix-fn))
-      bd
+    (if-some (bc (try-emit-copy-zero-for b p vn n body eval-ix-fn))
+      bc
+      (if-some (bd (try-emit-dot4-for b p env vn n body eval-ix-fn))
+        bd
       (if-some (bx (try-emit-xcorr4-for b p env vn n body eval-ix-fn))
         bx
         (if-some (b4 (try-emit-xcorr4x4-for b p env vn n body eval-ix-fn))
@@ -538,4 +812,4 @@
                             (b10 (enc/x-jcc (enc/x-alu-ri b9 7 0 rdi n) (enc/CC-L) l-top)))
                        (emit-unpack-pairs b10 its))))
                  nil)))))
-        (_ nil))))))))
+        (_ nil)))))))))
