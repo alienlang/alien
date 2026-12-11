@@ -516,8 +516,8 @@
                                 (t r6)))
                           (fpc (get opts "fp-contract"))
                           (r8 (if (null fpc) r7 (cons (cat "--fp-contract=" fpc) r7)))
-                          (lse-f (if (xac-a64-target-p opts) (xac-a64-lse-flag opts) nil))
-                          (dp-f (if (xac-a64-target-p opts) (xac-a64-dotprod-flag opts) nil))
+                          (lse-f (if (xac-any-a64-target-p opts) (xac-a64-lse-flag opts) nil))
+                          (dp-f (if (xac-any-a64-target-p opts) (xac-a64-dotprod-flag opts) nil))
                           (r9 (if (null lse-f) r8 (cons lse-f r8)))
                           (r9b (if (null dp-f) r9 (cons dp-f r9)))
                           (r10 (xac-push-opt-flag r9b "-g" (get opts "debug-info")))
@@ -531,6 +531,7 @@
                        (xac-rm-temp-dir tmp-dir)
                        (cond
                          ((and (not (fx= rc 0))
+                               (xac-elf-exe-target-p opts)
                                (get opts "xao-nan-fallback")
                                (null man-opt)
                                (let ((comb (cat out err)))

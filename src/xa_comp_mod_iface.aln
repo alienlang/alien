@@ -2652,28 +2652,31 @@
     ((and (pairp (car xs)) (numberp (car (car xs))) (>= (car (car xs)) 0) (pairp (cdr (car xs)))) (xa-xif-abi-guards-p (cdr xs)))
     (t nil)))
 
-;; True when rep list `rs` contains at least one `f64` representation.
-(def xa-xif-abi-has-f64-p (rs)
-  (cond ((null rs) nil) ((equal (str (car rs)) "f64") t) (t (xa-xif-abi-has-f64-p (cdr rs)))))
+;; Count `(ngpr . nfp)` representations in rep list `rs`.
+(def xa-xif-abi-cnt-reps (rs ng nf)
+  (cond ((null rs) (cons ng nf))
+        ((equal (str (car rs)) "f64") (xa-xif-abi-cnt-reps (cdr rs) ng (fx+ nf 1)))
+        (t (xa-xif-abi-cnt-reps (cdr rs) (fx+ ng 1) nf))))
 
-;; True when `(k, params, rets)` satisfies worker-kind representation consistency (`raw-mv` 2..8 rets, `raw-f64-v2` >=1 f64 param).
-(def xa-xif-abi-worker-kind-ok-p (k ps rs)
-  (let ((nrs (xa-list-len rs))
-        (nps (xa-list-len ps)))
+;; True when `(k, tgt, ps, rs)` satisfies target-aware worker-kind representation consistency.
+(def xa-xif-abi-worker-kind-ok-p (k tgt ps rs)
+  (let* ((nrs (xa-list-len rs)) (nps (xa-list-len ps))
+         (rc (xa-xif-abi-cnt-reps rs 0 0)) (ng (car rc)) (nf (cdr rc))
+         (win64 (or (fx>= (string-find tgt "windows" 0) 0) (equal tgt "win64")))
+         (x64 (or win64 (fx>= (string-find tgt "x86_64" 0) 0) (fx>= (string-find tgt "x86-64" 0) 0)))
+         (mv-ok (and (fx>= nrs 2) (fx<= nrs 8) (or (not x64) (fx<= ng 4)) (or (not win64) (fx<= nf 6))))
+         (v2-ok (and (not win64) (fx<= nps 32) (fx> (cdr (xa-xif-abi-cnt-reps ps 0 0)) 0))))
     (cond
       ((or (equal k "raw-f64") (equal k "raw-f64+unchecked"))
-       (and (fx= nrs 1) (or (xa-xif-abi-has-f64-p ps) (xa-xif-abi-has-f64-p rs))))
+       (and (fx= nrs 1) (or (fx> (cdr (xa-xif-abi-cnt-reps ps 0 0)) 0) (fx> nf 0))))
       ((equal k "unchecked") (fx= nrs 1))
-      ((or (equal k "raw-f64-v2") (equal k "raw-f64-v2+unchecked"))
-       (and (fx= nrs 1) (fx<= nps 32) (xa-xif-abi-has-f64-p ps)))
-      ((or (equal k "raw-mv") (equal k "raw-mv+unchecked"))
-       (and (fx>= nrs 2) (fx<= nrs 8)))
-      ((or (equal k "raw-f64-v2+raw-mv") (equal k "raw-f64-v2+raw-mv+unchecked"))
-       (and (fx>= nrs 2) (fx<= nrs 8) (fx<= nps 32) (xa-xif-abi-has-f64-p ps)))
+      ((or (equal k "raw-f64-v2") (equal k "raw-f64-v2+unchecked")) (and (fx= nrs 1) v2-ok))
+      ((or (equal k "raw-mv") (equal k "raw-mv+unchecked")) mv-ok)
+      ((or (equal k "raw-f64-v2+raw-mv") (equal k "raw-f64-v2+raw-mv+unchecked")) (and mv-ok v2-ok))
       (t nil))))
 
 ;; True for a well-formed, current `abi-entry` record: ABI version 1, string names, a provider module, a 64-digit
-;; `obj`, a known worker kind with matching reps, dropped guards, and a worker symbol equal to the recomputed alias.
+;; `obj`, a known worker kind with target-consistent reps, dropped guards, and a worker symbol equal to the recomputed alias.
 (def xa-xif-abi-entry-valid-p (m)
   (let ((ab (xa-xif-abi-field m "abi"))
         (pv (xa-xif-abi-field m "provider"))
@@ -2688,7 +2691,8 @@
          (pairp ab) (equal (nth 1 ab) 1) (pairp pv) (stringp (nth 1 pv)) (fx> (len (nth 1 pv)) 0) (pairp tg) (stringp (nth 1 tg)) (pairp op) (stringp (nth 1 op))
          (pairp ob) (stringp (nth 1 ob)) (fx= (len (nth 1 ob)) 64)
          (pairp ps) (xa-xif-abi-reps-p (cdr ps)) (pairp rs) (xa-xif-abi-reps-p (cdr rs)) (pairp dg) (xa-xif-abi-guards-p (cdr dg))
-         (pairp wk) (xa-xif-abi-worker-kind-ok-p (str (nth 1 wk)) (cdr ps) (cdr rs))
+         (pairp wk) (pairp (cdr wk)) (null (cdr (cdr wk))) (symbolp (nth 1 wk))
+         (xa-xif-abi-worker-kind-ok-p (str (nth 1 wk)) (nth 1 tg) (cdr ps) (cdr rs))
          (equal (nth 2 m) (xa-xif-abi-entry-wsym m)))))
 
 ;; True for an interface item `(xif-meta (abi-entry ...))`.
@@ -2727,6 +2731,13 @@
               "x86_64-linux" "o2" obj))
          (bad-name (cons 'abi-entry (cons "other" (cdr (cdr r)))))
          (bad-abi (xa-xif-abi-st-set r "abi" (list 'abi 2)))
+         (bad-w64-v2 (xa-xif-abi-entry-mk "k" "m1" "raw-f64-v2" (list 'f64 'f64) (list 'f64) nil "x86_64-pc-windows-msvc" "o2" obj))
+         (bad-x64-mv (xa-xif-abi-entry-mk "k" "m1" "raw-mv" (list 'i64) (list 'i64 'i64 'i64 'i64 'i64) nil "x86_64-linux" "o2" obj))
+         (bad-w64-mvf (xa-xif-abi-entry-mk "k" "m1" "raw-mv" (list 'f64) (list 'f64 'f64 'f64 'f64 'f64 'f64 'f64) nil "x86_64-pc-windows-msvc" "o2" obj))
+         (wk-str0 (xa-xif-abi-st-set r "worker-kind" (list 'worker-kind "unchecked")))
+         (wk-str (cons 'abi-entry (cons "rows" (cons (xa-xif-abi-entry-wsym wk-str0) (cdr (cdr (cdr wk-str0)))))))
+         (wk-ext0 (xa-xif-abi-st-set r "worker-kind" (list 'worker-kind 'unchecked 'extra)))
+         (wk-ext (cons 'abi-entry (cons "rows" (cons (xa-xif-abi-entry-wsym wk-ext0) (cdr (cdr (cdr wk-ext0)))))))
          (items (list (list 'xif-meta r) (list 'xif-sig "f" 1 nil) (list 'xif-meta bad-name) (list 'xif-meta bad-abi)))
          (cs (list
                (cons "sha-empty" (equal (xa-xif-sha256-hex "") "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
@@ -2743,6 +2754,11 @@
                (cons "no-provider" (not (xa-xif-abi-entry-valid-p (xa-xif-abi-st-set r "provider" (list 'provider "")))))
                (cons "tampered" (not (xa-xif-abi-entry-valid-p bad-name)))
                (cons "version" (not (xa-xif-abi-entry-valid-p bad-abi)))
+               (cons "win64-v2" (not (xa-xif-abi-entry-valid-p bad-w64-v2)))
+               (cons "x64-mv5g" (not (xa-xif-abi-entry-valid-p bad-x64-mv)))
+               (cons "win64-mv7f" (not (xa-xif-abi-entry-valid-p bad-w64-mvf)))
+               (cons "wk-str" (not (xa-xif-abi-entry-valid-p wk-str)))
+               (cons "wk-extra" (not (xa-xif-abi-entry-valid-p wk-ext)))
                (cons "stale" (equal (xa-xif-abi-entry-stale-items items) (list (car items) (nth 1 items))))
                (cons "no-records-eq" (let ((xs (list (list 'xif-sig "f" 1 nil)))) (eq (xa-xif-abi-entry-stale-items xs) xs))))))
     (xa-xif-abi-st-fails cs nil)))
