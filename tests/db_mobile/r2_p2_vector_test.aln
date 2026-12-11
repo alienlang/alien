@@ -874,6 +874,68 @@
          (crc (bytes-crc32c body 0 (len body))))
     (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) crc))))
 
+;; Helper: push `dim` f32 lanes from `v` into `sb` (tail-rec).
+(def- push-f32-lanes-t ((sb !strbuf) (v f32-vec) (i i64) (dim i64)) -> !strbuf
+  (if (fx>= i dim) sb (push-f32-lanes-t (strbuf-push-f32! sb (f32-vec-ref v i)) v (fx+ i 1) dim)))
+
+;; Helper: push `n` vectors for the L2/IP rescore-margin fixture (ord 15 = winner `vw`, 1..14 = `vl`, else `vfar`).
+(def- push-rescore-vecs-t ((sb !strbuf) (i i64) (n i64) (vw f32-vec) (vl f32-vec) (vfar f32-vec)) -> !strbuf
+  (if (fx>= i n) sb
+    (let ((v (cond ((fx= i 15) vw) ((and (fx>= i 1) (fx<= i 14)) vl) (t vfar))))
+      (push-rescore-vecs-t (push-f32-lanes-t sb v 0 64) (fx+ i 1) n vw vl vfar))))
+
+;; Build an 80-node `dim=64` ADMH v1 segment for metric `mc` (`0`=L2, `2`=IP) where ord 0 connects to 1..15,
+;; ord 15 (`PK=1`) is the true exact `f64` top-1 winner while `f32` SIMD rounding ranks it worse than ords 1..14.
+(def- mk-rescore-margin-admh ((mc i64) (vw f32-vec) (vl f32-vec) (vfar f32-vec)) -> str
+  (let* ((n 80) (dim 64)
+         (vec-off 80)
+         (graph-off (fx+ vec-off (fx* n (fx* dim 4))))
+         (graph-end (fx+ graph-off 468))
+         (pk-pad (fxand (fx- 8 (fxand graph-end 7)) 7))
+         (pk-off (fx+ graph-end pk-pad))
+         (tomb-off (fx+ pk-off (fx* n 36)))
+         (pks (mk-tie-pk-vec n 15 1))
+         ((s0 !strbuf) (strbuf-new (fx+ tomb-off 32)))
+         ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
+                         (strbuf-push-str! s0 "ADMH") 1) 1) 1) dim))
+         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 mc) 8) 32) 0))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s2 0) n) n) vec-off))
+         ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s3 graph-off) pk-off) tomb-off) 0))
+         ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 1) 0) 0))
+         ((s6 !strbuf) (push-zero-u8s (push-rescore-vecs-t s5 0 n vw vl vfar) 0 n))
+         ((s7 !strbuf) (push-u32-const (strbuf-push-u32! (strbuf-push-u32! s6 0) 15) 2 n 15))
+         ((s8 !strbuf) (push-u32-list s7 (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)))
+         ((s9 !strbuf) (push-zero-u8s (strbuf-push-u32! s8 0) 0 pk-pad))
+         ((s10 !strbuf) (push-tie-node-pks s9 pks 0 n))
+         ((s11 !strbuf) (push-zero-u8s (push-tie-spo s10 (build-sorted-pk-ord pks 0 n nil)) 0 10))
+         (body (strbuf-to-str s11))
+         (crc (bytes-crc32c body 0 (len body))))
+    (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) crc))))
+
+;; Verify Wave P2-1b `maxheap-rescore-exact` preserves exact top-1 winner under L2 high-scale f32 rounding and IP cancellation.
+(def- check-p21b-rescore-l2-ip () -> bool
+  (let* ((dim 64) (ov (u8-vec-make 10 0))
+         ;; L2: vw (PK=1) exact=10000001152.0 vs vl exact=10000001296.0 (f32 SIMD rounds vw UP to 10000002048.0).
+         (q-l2 (f32-vec-make dim 0.0))
+         (vw-l2 (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 100000.0) 32 24.0) 16 24.0))
+         (vl-l2 (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 100000.0) 1 36.0))
+         (vf-l2 (f32-vec-set (f32-vec-make dim 0.0) 0 200000.0))
+         (admh-l2 (mk-rescore-margin-admh 0 vw-l2 vl-l2 vf-l2))
+         (v-l2 (match (vsv/admh-open-view-ext (ext-bytes-from-str admh-l2) nil t "l2-rs")
+                 ((res/Ok x) x) ((res/Err _) (error "l2-rs"))))
+         (h-l2 (match (vsv/vseg-search v-l2 ov 0 q-l2 1 16 nil nil) ((res/Ok x) x) ((res/Err _) nil)))
+         ;; IP: vw (PK=1) exact=-400.0 vs vl exact=-200.0 (f32 SIMD cancels +1e10/+400/-1e10 to 0.0).
+         (q-ip (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 100000.0) 1 1.0) 32 100000.0) 16 100000.0))
+         (vw-ip (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make dim 0.0) 0 100000.0) 32 0.004) 16 -100000.0))
+         (vl-ip (f32-vec-set (f32-vec-make dim 0.0) 1 200.0))
+         (vf-ip (f32-vec-set (f32-vec-make dim 0.0) 1 -1000.0))
+         (admh-ip (mk-rescore-margin-admh 2 vw-ip vl-ip vf-ip))
+         (v-ip (match (vsv/admh-open-view-ext (ext-bytes-from-str admh-ip) nil t "ip-rs")
+                 ((res/Ok x) x) ((res/Err _) (error "ip-rs"))))
+         (h-ip (match (vsv/vseg-search v-ip ov 0 q-ip 1 16 nil nil) ((res/Ok x) x) ((res/Err _) nil))))
+    (and (fx= (len h-l2) 1) (fx= (car (car h-l2)) 1) (f64= (cdr (car h-l2)) 10000001152.0)
+         (fx= (len h-ip) 1) (fx= (car (car h-ip)) 1) (f64< (cdr (car h-ip)) -399.0))))
+
 ;; Group 7: Wave P2-1b SIMD leaves (`ext-bytes-f32-{dot,l2}-at`, `ext-bytes-f32-dot-batch`), strict `lanes-certified`
 ;; gate, near-tie bad-branch fixture, exact rescoring parity across Cosine/L2/IP, and equal-distance PK tie regressions.
 (def- test-p21b-simd-leaves-and-gates () -> i64
@@ -941,9 +1003,11 @@
          (q-no (f32-vec-set (f32-vec-make 2 0.0) 0 1.0))
          (h-no (match (vsv/vseg-search vw-no (u8-vec-make 2 0) 0 q-no 1 1 nil nil)
                  ((res/Ok x) x) ((res/Err _) nil)))
-         (ok-no (and (fx= (len h-no) 1) (fx= (car (car h-no)) 1))))
+         (ok-no (and (fx= (len h-no) 1) (fx= (car (car h-no)) 1)))
+         ;; 7g. Exact-rescore margin under L2 high-scale f32 rounding and IP cancellation.
+         (ok-l2-ip (check-p21b-rescore-l2-ip)))
     (cond ((not ok-leaves) 1) ((not ok-nt-cert) 2) ((not ok-nt-p21a) 3)
-          ((not ok-cos-p21b) 4) ((not ok-tie10) 5) ((not ok-tie80) 6) ((not ok-no) 7) (t 0))))
+          ((not ok-cos-p21b) 4) ((not ok-tie10) 5) ((not ok-tie80) 6) ((not ok-no) 7) ((not ok-l2-ip) 8) (t 0))))
 
 ;; Entry point returning 0 on PASS, non-zero on failure.
 (def main () -> i64
