@@ -115,8 +115,10 @@
       ((not (stringp model)) "field 'model' must be a string")
       ((or (fx< max-ctx 2) (not (int-in-range-p mt 1 (fx- max-ctx 1))))
        (cat "field 'max_tokens' must be in [1, " (str (imax 1 (fx- max-ctx 1))) "]"))
-      ((or (f64< temp 0.0) (f64> temp 2.0)) "field 'temperature' must be a finite number in [0.0, 2.0]")
-      ((or (f64< topp 0.0) (f64= topp 0.0) (f64> topp 1.0)) "field 'top_p' must be a finite number in (0.0, 1.0]")
+      ((not (and (or (f64> temp 0.0) (f64= temp 0.0)) (or (f64< temp 2.0) (f64= temp 2.0))))
+       "field 'temperature' must be a finite number in [0.0, 2.0]")
+      ((not (and (f64> topp 0.0) (or (f64< topp 1.0) (f64= topp 1.0))))
+       "field 'top_p' must be a finite number in (0.0, 1.0]")
       ((and (not (null topk-v)) (not (int-in-range-p topk-v 1 2147483647)))
        "field 'top_k' must be an integer in [1, 2147483647]")
       ((not (j/json-bool-p stream-v)) "field 'stream' must be a boolean")
@@ -151,7 +153,7 @@
         (let* ((obj (cdr dr))
                (pr (map-get-or obj "prompt" nil))
                (model (map-get-or obj "model" default-model))
-               (mt (map-get-or obj "max_tokens" 128))
+               (mt (map-get-or obj "max_tokens" (imin 128 (imax 1 (fx- max-ctx 1)))))
                (temp (json-num->f64 (map-get-or obj "temperature" 0.0)))
                (stream-v (if (has obj "stream") (get obj "stream") (j/json-false)))
                (igeos-v (if (has obj "ignore_eos") (get obj "ignore_eos") (j/json-false)))
@@ -243,7 +245,7 @@
               (if (eq (car mr) 'err)
                 mr
                 (let* ((model (map-get-or obj "model" default-model))
-                       (mt (map-get-or obj "max_tokens" 128))
+                       (mt (map-get-or obj "max_tokens" (imin 128 (imax 1 (fx- max-ctx 1)))))
                        (temp (json-num->f64 (map-get-or obj "temperature" 0.0)))
                        (stream-v (if (has obj "stream") (get obj "stream") (j/json-false)))
                        (igeos-v (if (has obj "ignore_eos") (get obj "ignore_eos") (j/json-false)))
@@ -582,11 +584,14 @@
             (apply-prefill-adv sc1 (cdr pinfo)))))))
 
   ;; Applies sampled output tokens to logit-rids: returns (sc1 . emissions) where each emission is
-  ;; (rid tok finished-p reason plen hit gen).
+  ;; (rid tok finished-p reason plen hit gen); fails closed when lrids and outs lengths differ.
   (def tp4-sched-apply-outs ((sc any) (lrids (list i64)) (outs (list i64)) (pinfo (list any)))
     -> (pair any (list any))
-    (let ((sc1 (apply-prefill-adv (put sc 'steps (fx+ (get sc 'steps) 1)) pinfo)))
-      (apply-outs-go sc1 lrids outs nil)))
+    (if (not (fx= (length lrids) (length outs)))
+      (error (cat "tp4-sched-apply-outs: logit/output length mismatch ("
+                  (str (length lrids)) " != " (str (length outs)) ")"))
+      (let ((sc1 (apply-prefill-adv (put sc 'steps (fx+ (get sc 'steps) 1)) pinfo)))
+        (apply-outs-go sc1 lrids outs nil))))
 
   ;; Tail helper applying each sampled token and retiring completed sequences.
   (def- apply-outs-go ((sc any) (lrids (list i64)) (outs (list i64)) (emits (list any))) -> (pair any (list any))
