@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 258 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 260 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -333,9 +333,34 @@ def xa_air_pwf_safe_inst_p(ins):
     op = xa_air_pwf_op(ins)
     if al_equal(op, "call.rt"):
         rtn = xa_air_v_callee_name(xa_air_inst_args(ins))
+        na = xa_list_len(xa_air_inst_args(ins))
         return (
-            al_bool(al_num_eq(xa_list_len(xa_air_inst_args(ins)), 2)) and
-            (al_equal(rtn, "rt_w1d_vec_writable") or al_equal(rtn, "rt_w1d_in_nursery"))
+            (al_bool(al_num_eq(na, 1)) and al_equal(rtn, "rt_w1d_hash_seed")) or
+            (
+                (
+                    al_bool(al_num_eq(na, 2)) and
+                    (
+                        al_equal(rtn, "rt_w1d_vec_writable") or
+                        (
+                            al_equal(rtn, "rt_w1d_in_nursery") or
+                            (
+                                al_equal(rtn, "rt_b_i64_vec_len") or
+                                (
+                                    al_equal(rtn, "rt_b_i32_vec_len") or
+                                    (
+                                        al_equal(rtn, "rt_b_f64_vec_len") or
+                                        (al_equal(rtn, "rt_b_f32_vec_len") or al_equal(rtn, "rt_b_u8_vec_len"))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                ) or
+                (
+                    al_bool(al_num_eq(na, 3)) and
+                    (al_equal(rtn, "rt_b_i32_vec_ref") or al_equal(rtn, "rt_b_u8_vec_ref"))
+                )
+            )
         )
     else:
         return xa_air_pwf_safe_op_p(op)
@@ -1147,13 +1172,41 @@ def xa_air_pwf_barrier_p(b, blk, es, irr, rn):
         )
     )
 
-# True when the second walk may carry proofs into cycle header `blk` (block `b`): at most 6 parameters, or a header of
-# `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). A flag is one more value live around the whole loop, and
-# in a loop that already carries more and updates only now and then (bench/tsdb's 13-parameter Gorilla encoder appends
-# every few iterations) the extra spill cost more than the skipped checks saved; an update on every trip saves its
-# sandbox, subtag and ownership checks each time, which outweighs that spill.
-def xa_air_pwf_carry_ok_p(blk, b, ev):
-    return (al_bool((xa_list_len(xa_air_blk_params(blk)) <= 6)) or al_bool((b in ev)))
+# Count of GPR-class header parameters in `ps` (excluding FP/SIMD parameters `f64`/`f32`/`(vec ...)`).
+# local
+def xa_air_pwf_gp_cnt(ps, n: int) -> int:
+    if (ps is None):
+        return n
+    else:
+        ty = xa_air_v_param_type(head(ps))
+        return xa_air_pwf_gp_cnt(tail(ps), (n if (pairp(ty) or al_equal(str(ty), "f64") or al_equal(str(ty), "f32")) else al_wrap((n + 1))))
+
+# True when parameter list `ps` carries at least one packed-vector container (`u8/i32/i64/f64/f32-vec`).
+# local
+def xa_air_pwf_has_pvec_p(ps):
+    if (ps is None):
+        return None
+    elif al_truthy((lambda p: (xa_air_opt_licm_pvec_kind_p(nth(2, p)) if pairp(tail(tail(p))) else None))(head(ps))):
+        return True
+    else:
+        return xa_air_pwf_has_pvec_p(tail(ps))
+
+# True when the second/third walks may carry proofs into cycle header `blk` (block `b`): up to 6 total params, or
+# outside writable-versioned pairs up to 9 GPR params (up to 12 GPR params for packed-vector loops), or a header of
+# `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). Keeps 10+ GPR rare-flush strbuf encoders spill-free
+# while hoisting writability checks out of wide packed-vector fill/encode loops even with non-writing back-edges.
+def xa_air_pwf_carry_ok_p(blk, b, es, blocks, ev):
+    ps = xa_air_blk_params(blk)
+    np = xa_list_len(ps)
+    if (np <= 6):
+        return True
+    elif (b in ev):
+        return True
+    elif al_truthy(xa_air_pwf_versioned_p(blk, es, blocks)):
+        return None
+    else:
+        ngp = xa_air_pwf_gp_cnt(ps, 0)
+        return (True if (ngp <= 9) else (xa_air_pwf_has_pvec_p(ps) if (ngp <= 12) else None))
 
 # Source blocks of the retreating in-edges of `es` into the block of rank `rb` (its latches), consed onto `acc`.
 def xa_air_pwf_latches(es, rb, rn, acc):
@@ -1263,7 +1316,7 @@ def xa_air_pwf_walk(rpo, blocks, preds, irr, rn, wsite, exits, fl, pass2, hdrs, 
         es = preds.get(b)
         hard = xa_air_pwf_barrier_p(b, blk, es, irr, rn)
         cyc = (xa_air_pwf_retreat_p(es, xa_air_opt_rn_get(rn, b), rn) if (not al_truthy(hard)) else None)
-        carry = (xa_air_pwf_carry_ok_p(blk, b, ev) if al_truthy(cyc) else None)
+        carry = (xa_air_pwf_carry_ok_p(blk, b, es, blocks, ev) if al_truthy(cyc) else None)
         jr = (
             cons({}, fl)
             if (al_truthy(hard) or (al_truthy(cyc) and (not (al_truthy(pass2) and al_truthy(carry)))))
@@ -1528,18 +1581,24 @@ def xa_air_pwf_assemble(bv, i, nb, hmap, extra, acc):
         nbk = hmap.get(i)
         return xa_air_pwf_assemble(bv, al_wrap((i + 1)), nb, hmap, extra, cons((al_vec_ref(bv, i) if (nbk is None) else nbk), acc))
 
-# Both proof walks: the first with cycle headers as barriers, then, when it met a cycle header that may carry proofs,
-# the second seeded with the first walk's exits and flag-name memo (its own flag records start empty) and given the
-# dominance data its header joins need. The cycle headers with more than six parameters that may carry
-# (xa-air-pwf-every-hdrs) come from the check blocks of `sites`. Returns `(exits fl hdrs)`.
+# Three-walk proof pass: walk 1 treats cycle headers as barriers (discovering proofs established inside loops);
+# walk 2 seeds walk 1's exits to create loop-carried header flags `pwf_H` and propagate them along safe non-writing
+# paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
+# instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
 def xa_air_pwf_walks(rr, blocks, preds, irr, wsite, fl0, sites):
     ev = xa_air_pwf_every_hdrs(head(rr), blocks, preds, tail(rr), xa_air_pwf_site_hs(sites, {}), xa_air_pwf_succ_map(map_keys(preds), preds, {}), {})
     w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, {}, fl0, None, {}, ev)
     if al_num_eq(al_len(nth(2, w1)), 0):
         return w1
     else:
+        dom = xa_air_pwf_dom_info(rr, blocks, al_len(blocks), preds)
         fl1 = nth(1, w1)
-        return xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), [nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], xa_air_pwf_dom_info(rr, blocks, al_len(blocks), preds), {}, ev)
+        w2 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), [nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], dom, {}, ev)
+        fl2 = nth(1, w2)
+        if (nth(1, fl2) is None):
+            return w2
+        else:
+            return xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w2), [nth(0, fl2), None, nth(2, fl2), nth(3, fl2), nth(4, fl2)], dom, {}, ev)
 
 # Flag records `recs` with every forwarded incoming flag that no record of `names` defines replaced by 0 (a
 # first-walk flag that the second walk did not recreate; a 0 always runs the checks).
@@ -1648,13 +1707,21 @@ def xa_air_pwf_entry_loop_p(blocks, b, nb, ename):
     else:
         return xa_air_pwf_entry_loop_p(blocks, al_wrap((b + 1)), nb, ename)
 
-# True when some `blk-ref` operand of `ops` names the block `bname`.
+# True when some `blk-ref` operand of `ops` (including `sw-arm` targets) names `bname`.
 def xa_air_pwf_names_blk_p(ops, bname):
     if (ops is None):
         return None
     elif (pairp(head(ops)) and
         al_eq(xa_air_v_op_tag(head(ops)), sym("blk-ref")) and
         al_equal(xa_air_v_op_arg1(head(ops)), bname)):
+        return True
+    elif (pairp(head(ops)) and
+        al_eq(xa_air_v_op_tag(head(ops)), sym("sw-arm")) and
+        pairp(tail(head(ops))) and
+        pairp(tail(tail(head(ops)))) and
+        pairp(nth(2, head(ops))) and
+        al_eq(xa_air_v_op_tag(nth(2, head(ops))), sym("blk-ref")) and
+        al_equal(xa_air_v_op_arg1(nth(2, head(ops))), bname)):
         return True
     else:
         return xa_air_pwf_names_blk_p(tail(ops), bname)

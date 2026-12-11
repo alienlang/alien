@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 207 fns, 0 structs | 37 effectful]
+// [Alien pure view (ts) | 211 fns, 0 structs | 37 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -2885,20 +2884,20 @@ export function xaAirOptHlFnsLoop(fns: unknown, dataKinds: unknown, kdCtx: unkno
     return reverse(acc);
   } else {
     return xaAirOptHlFnsLoop(tail(fns), dataKinds, kdCtx, cons(
-      xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(head(fns), dataKinds), dataKinds), kdCtx)),
+      xaAirOptLFnPre(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(head(fns), dataKinds), dataKinds), kdCtx)),
       acc
     ));
   }
 }
 
-/** Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt on one LPT bucket. */
+/** Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L pre-opt on one LPT bucket. */
 // local
 function xaAirOptHlParLoop(items: unknown, dk: unknown, kdCtx: unknown, acc: unknown): unknown {
   if ((items === null)) {
     return cons(true, reverse(acc));
   } else {
     const it = head(items);
-    const nfn = xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(tail(it), dk), dk), kdCtx));
+    const nfn = xaAirOptLFnPre(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(tail(it), dk), dk), kdCtx));
     return xaAirOptHlParLoop(tail(items), dk, kdCtx, cons(cons(head(it), nfn), acc));
   }
 }
@@ -2929,6 +2928,103 @@ export function xaAirOptHlMergeLoop(resVec: unknown, idx: unknown, n: unknown, a
   }
 }
 
+/**
+ * True when function `fn` carries an attribute or worker name incompatible with Proven-Writable Fast Twin wrapping
+ * (`raw-f64-v2`/`raw-mv` non-legacy ABIs, W13-C `wproof-body` twins, `no-tc`/`isr`/`noguard`/`abi-entry`, or profiling).
+ */
+export function xaAirPtwForbidAttrP(fn: unknown): unknown {
+  const attrs = xaAirFnAttrs(fn);
+  const fname = xaAirFnName(fn);
+  return al_or(
+    xaAirVHasAttrP(attrs, "raw-f64-v2"),
+    () => al_or(
+      xaAirVHasAttrP(attrs, "raw-mv"),
+      () => al_or(
+        xaAirVHasAttrP(attrs, "wproof-body"),
+        () => al_or(
+          xaAirVHasAttrP(attrs, "no-tc"),
+          () => al_or(
+            xaAirVHasAttrP(attrs, "isr"),
+            () => al_or(
+              xaAirVHasAttrP(attrs, "noguard"),
+              () => al_or(
+                xaAirVHasAttrP(attrs, "abi-entry"),
+                () => al_or(
+                  xaAirVHasAttrP(attrs, "prof"),
+                  () => al_or(
+                    xaAirVHasAttrP(attrs, "prof-id"),
+                    () => al_or(
+                      xaAirVHasAttrP(attrs, "prof-fid"),
+                      () => al_or(xaAirVHasAttrP(attrs, "trace"), () => xaAirWproofWorkerSymP(fname))
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Mask PTW-incompatible functions with a temporary `ffi-export` attribute before `xa-air-ptw-mod-pass`, returning
+ * `(masked-fns . orig-map)` so name collision tables and callee pruning stay exact.
+ */
+// local
+function xaAirPtwMaskFns(fns: unknown, acc: unknown, origs: unknown): unknown {
+  if ((fns === null)) {
+    return cons(reverse(acc), origs);
+  } else {
+    const fn = head(fns);
+    const attrs = xaAirFnAttrs(fn);
+    if ((al_truthy(xaAirPtwForbidAttrP(fn)) && (!(al_truthy(xaAirVHasAttrP(attrs, "ffi-export")))))) {
+      const mfn = xaAirMkFn(
+        xaAirFnName(fn),
+        xaAirFnParams(fn),
+        xaAirFnRets(fn),
+        xaAirFnEffects(fn),
+        xaAirFnCaps(fn),
+        xaAirFnBlocks(fn),
+        xaAirFnValtbl(fn),
+        xaAirFnValord(fn),
+        xaAirFnBlkidx(fn),
+        cons("ffi-export", attrs)
+      );
+      return xaAirPtwMaskFns(tail(fns), cons(mfn, acc), mapPut(origs, xaAirFnName(fn), fn));
+    } else {
+      return xaAirPtwMaskFns(tail(fns), cons(fn, acc), origs);
+    }
+  }
+}
+
+/** Restore the original untouched function records for every function masked by `xa-air-ptw-mask-fns`. */
+// local
+function xaAirPtwUnmaskFns(fns: unknown, origs: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(fns);
+    const orig = (origs.get(xaAirFnName(fn)) ?? null);
+    return xaAirPtwUnmaskFns(tail(fns), origs, cons(((orig === null) ? fn : orig), acc));
+  }
+}
+
+/**
+ * Guarded entry to `xa-air-ptw-mod-pass` that keeps non-legacy ABI (`raw-f64-v2`/`raw-mv`), W13-C `wproof-body`
+ * twins, and TC-free/instrumented functions untouched so synthesized `ptw_go` tailcalls never violate ABI or wproof rules.
+ */
+export function xaAirPtwModPassSafe(fns: unknown, modData: unknown): unknown {
+  const mr = xaAirPtwMaskFns(fns, null, new Map());
+  const origs = tail(mr);
+  if ((al_len(origs) === 0n)) {
+    return xaAirPtwModPass(fns, modData);
+  } else {
+    return xaAirPtwUnmaskFns(xaAirPtwModPass(head(mr), modData), origs, null);
+  }
+}
+
 /** Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds. */
 export function xaAirOptHlFnsOpts(fns0: unknown, dataKinds0: unknown, modData: unknown, minN: bigint, minW: bigint): unknown {
   const wcr = xaAirWproofCertifyFnsOpt(fns0, dataKinds0);
@@ -2938,14 +3034,17 @@ export function xaAirOptHlFnsOpts(fns0: unknown, dataKinds0: unknown, modData: u
   const tg = xaAirOptParTagAll(fns, 0n, null, 0n);
   const n = nth(1n, tg);
   const tw = nth(2n, tg);
-  if (((n < minN) || (tw < minW))) {
-    return xaAirOptHlFnsLoop(fns, dataKinds, kdCtx, null);
-  } else {
-    const buckets = xaAirOptParLptBuckets(nth(0n, tg), xaAirChooseNchunks(n, null));
-    const tasks = xaAirOptParMkTasks(buckets, cons(dataKinds, kdCtx), null);
-    const m = xaAirOptParMergeRes(pmapVec(xaAirOptHlParChunk, tasks));
-    return xaAirOptParStripIdx(tail(m), null);
-  }
+  const pre = (
+    ((n < minN) || (tw < minW))
+      ? xaAirOptHlFnsLoop(fns, dataKinds, kdCtx, null)
+      : (() => {
+        const buckets = xaAirOptParLptBuckets(nth(0n, tg), xaAirChooseNchunks(n, null));
+        const tasks = xaAirOptParMkTasks(buckets, cons(dataKinds, kdCtx), null);
+        const m = xaAirOptParMergeRes(pmapVec(xaAirOptHlParChunk, tasks));
+        return xaAirOptParStripIdx(tail(m), null);
+      })()
+  );
+  return xaAirPtwPostFns(xaAirPtwModPassSafe(pre, modData), null);
 }
 
 /**

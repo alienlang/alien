@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 258 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 260 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -360,9 +359,34 @@ export function xaAirPwfSafeInstP(ins: unknown): unknown {
   const op = xaAirPwfOp(ins);
   if (al_equal(op, "call.rt")) {
     const rtn = xaAirVCalleeName(xaAirInstArgs(ins));
+    const na = xaListLen(xaAirInstArgs(ins));
     return (
-      al_bool((xaListLen(xaAirInstArgs(ins)) === 2n)) &&
-      (al_equal(rtn, "rt_w1d_vec_writable") || al_equal(rtn, "rt_w1d_in_nursery"))
+      (al_bool((na === 1n)) && al_equal(rtn, "rt_w1d_hash_seed")) ||
+      (
+        (
+          al_bool((na === 2n)) &&
+          (
+            al_equal(rtn, "rt_w1d_vec_writable") ||
+            (
+              al_equal(rtn, "rt_w1d_in_nursery") ||
+              (
+                al_equal(rtn, "rt_b_i64_vec_len") ||
+                (
+                  al_equal(rtn, "rt_b_i32_vec_len") ||
+                  (
+                    al_equal(rtn, "rt_b_f64_vec_len") ||
+                    (al_equal(rtn, "rt_b_f32_vec_len") || al_equal(rtn, "rt_b_u8_vec_len"))
+                  )
+                )
+              )
+            )
+          )
+        ) ||
+        (
+          al_bool((na === 3n)) &&
+          (al_equal(rtn, "rt_b_i32_vec_ref") || al_equal(rtn, "rt_b_u8_vec_ref"))
+        )
+      )
     );
   } else {
     return xaAirPwfSafeOpP(op);
@@ -1339,15 +1363,55 @@ export function xaAirPwfBarrierP(b: unknown, blk: unknown, es: unknown, irr: unk
   );
 }
 
+/** Count of GPR-class header parameters in `ps` (excluding FP/SIMD parameters `f64`/`f32`/`(vec ...)`). */
+// local
+function xaAirPwfGpCnt(ps: unknown, n: bigint): bigint {
+  if ((ps === null)) {
+    return n;
+  } else {
+    const ty = xaAirVParamType(head(ps));
+    return xaAirPwfGpCnt(tail(ps), (
+      (pairp(ty) || al_equal(al_str(ty), "f64") || al_equal(al_str(ty), "f32"))
+        ? n
+        : al_wrap((n + 1n))
+    ));
+  }
+}
+
+/** True when parameter list `ps` carries at least one packed-vector container (`u8/i32/i64/f64/f32-vec`). */
+// local
+function xaAirPwfHasPvecP(ps: unknown): unknown {
+  if ((ps === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const p = head(ps);
+    return (pairp(tail(tail(p))) ? xaAirOptLicmPvecKindP(nth(2n, p)) : null);
+  })())) {
+    return true;
+  } else {
+    return xaAirPwfHasPvecP(tail(ps));
+  }
+}
+
 /**
- * True when the second walk may carry proofs into cycle header `blk` (block `b`): at most 6 parameters, or a header of
- * `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). A flag is one more value live around the whole loop, and
- * in a loop that already carries more and updates only now and then (bench/tsdb's 13-parameter Gorilla encoder appends
- * every few iterations) the extra spill cost more than the skipped checks saved; an update on every trip saves its
- * sandbox, subtag and ownership checks each time, which outweighs that spill.
+ * True when the second/third walks may carry proofs into cycle header `blk` (block `b`): up to 6 total params, or
+ * outside writable-versioned pairs up to 9 GPR params (up to 12 GPR params for packed-vector loops), or a header of
+ * `ev` (xa-air-pwf-every-hdrs: an update runs on every trip). Keeps 10+ GPR rare-flush strbuf encoders spill-free
+ * while hoisting writability checks out of wide packed-vector fill/encode loops even with non-writing back-edges.
  */
-export function xaAirPwfCarryOkP(blk: unknown, b: unknown, ev: unknown): unknown {
-  return (al_bool((xaListLen(xaAirBlkParams(blk)) <= 6n)) || al_bool(ev.has(b)));
+export function xaAirPwfCarryOkP(blk: unknown, b: unknown, es: unknown, blocks: unknown, ev: unknown): unknown {
+  const ps = xaAirBlkParams(blk);
+  const np = xaListLen(ps);
+  if ((np <= 6n)) {
+    return true;
+  } else if (ev.has(b)) {
+    return true;
+  } else if (al_truthy(xaAirPwfVersionedP(blk, es, blocks))) {
+    return null;
+  } else {
+    const ngp = xaAirPwfGpCnt(ps, 0n);
+    return ((ngp <= 9n) ? true : ((ngp <= 12n) ? xaAirPwfHasPvecP(ps) : null));
+  }
 }
 
 /** Source blocks of the retreating in-edges of `es` into the block of rank `rb` (its latches), consed onto `acc`. */
@@ -1481,7 +1545,7 @@ export function xaAirPwfWalk(rpo: unknown, blocks: unknown, preds: unknown, irr:
     const es = (preds.get(b) ?? null);
     const hard = xaAirPwfBarrierP(b, blk, es, irr, rn);
     const cyc = ((!al_truthy(hard)) ? xaAirPwfRetreatP(es, xaAirOptRnGet(rn, b), rn) : null);
-    const carry = (al_truthy(cyc) ? xaAirPwfCarryOkP(blk, b, ev) : null);
+    const carry = (al_truthy(cyc) ? xaAirPwfCarryOkP(blk, b, es, blocks, ev) : null);
     const jr = (
       (al_truthy(hard) || (al_truthy(cyc) && (!(al_truthy(pass2) && al_truthy(carry)))))
         ? cons(new Map(), fl)
@@ -1790,10 +1854,10 @@ export function xaAirPwfAssemble(bv: unknown, i: unknown, nb: unknown, hmap: unk
 }
 
 /**
- * Both proof walks: the first with cycle headers as barriers, then, when it met a cycle header that may carry proofs,
- * the second seeded with the first walk's exits and flag-name memo (its own flag records start empty) and given the
- * dominance data its header joins need. The cycle headers with more than six parameters that may carry
- * (xa-air-pwf-every-hdrs) come from the check blocks of `sites`. Returns `(exits fl hdrs)`.
+ * Three-walk proof pass: walk 1 treats cycle headers as barriers (discovering proofs established inside loops);
+ * walk 2 seeds walk 1's exits to create loop-carried header flags `pwf_H` and propagate them along safe non-writing
+ * paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
+ * instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
  */
 export function xaAirPwfWalks(rr: unknown, blocks: unknown, preds: unknown, irr: unknown, wsite: unknown, fl0: unknown, sites: unknown): unknown {
   const ev = xaAirPwfEveryHdrs(head(rr), blocks, preds, tail(rr), xaAirPwfSiteHs(sites, new Map()), xaAirPwfSuccMap(mapKeys(preds), preds, new Map()), new Map());
@@ -1801,8 +1865,15 @@ export function xaAirPwfWalks(rr: unknown, blocks: unknown, preds: unknown, irr:
   if ((al_len(nth(2n, w1)) === 0n)) {
     return w1;
   } else {
+    const dom = xaAirPwfDomInfo(rr, blocks, al_len(blocks), preds);
     const fl1 = nth(1n, w1);
-    return xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0n, w1), [nth(0n, fl1), null, nth(2n, fl1), nth(3n, fl1), nth(4n, fl1)], xaAirPwfDomInfo(rr, blocks, al_len(blocks), preds), new Map(), ev);
+    const w2 = xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0n, w1), [nth(0n, fl1), null, nth(2n, fl1), nth(3n, fl1), nth(4n, fl1)], dom, new Map(), ev);
+    const fl2 = nth(1n, w2);
+    if ((nth(1n, fl2) === null)) {
+      return w2;
+    } else {
+      return xaAirPwfWalk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0n, w2), [nth(0n, fl2), null, nth(2n, fl2), nth(3n, fl2), nth(4n, fl2)], dom, new Map(), ev);
+    }
   }
 }
 
@@ -1933,13 +2004,21 @@ export function xaAirPwfEntryLoopP(blocks: unknown, b: unknown, nb: unknown, ena
   }
 }
 
-/** True when some `blk-ref` operand of `ops` names the block `bname`. */
+/** True when some `blk-ref` operand of `ops` (including `sw-arm` targets) names `bname`. */
 export function xaAirPwfNamesBlkP(ops: unknown, bname: unknown): unknown {
   if ((ops === null)) {
     return null;
   } else if ((pairp(head(ops)) &&
     al_eq(xaAirVOpTag(head(ops)), sym("blk-ref")) &&
     al_equal(xaAirVOpArg1(head(ops)), bname))) {
+    return true;
+  } else if ((pairp(head(ops)) &&
+    al_eq(xaAirVOpTag(head(ops)), sym("sw-arm")) &&
+    pairp(tail(head(ops))) &&
+    pairp(tail(tail(head(ops)))) &&
+    pairp(nth(2n, head(ops))) &&
+    al_eq(xaAirVOpTag(nth(2n, head(ops))), sym("blk-ref")) &&
+    al_equal(xaAirVOpArg1(nth(2n, head(ops))), bname))) {
     return true;
   } else {
     return xaAirPwfNamesBlkP(tail(ops), bname);

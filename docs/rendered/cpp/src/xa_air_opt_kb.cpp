@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 243 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 244 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1309,8 +1309,8 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 }
 
 /// `(l.load (type i64) s (i 6))` reads the length word of string s: a constant for an `h.const` string whose byte
-/// length slen-m records.
-[[nodiscard]] AlVal xa_air_opt_kb_load(auto args, auto slen_m) {
+/// length slen-m records. `(l.load (type i64) v (i 3))` on a proven packed vector is non-negative (`[0, 2^50]`).
+[[nodiscard]] AlVal xa_air_opt_kb_load(auto args, auto slen_m, auto valtbl) {
   const auto ty = al_head(args);
   const auto base = al_nth(int64_t{1}, args);
   const auto off = al_nth(int64_t{2}, args);
@@ -1324,6 +1324,18 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     } else {
       return xa_air_opt_kb_k(n);
     }
+  } else if (al_eq(xa_air_v_op_tag(ty), al_sym("imm-type")) &&
+    al_equal(al_str(xa_air_v_op_arg1(ty)), "i64") &&
+    al_eq(xa_air_v_op_tag(base), al_sym("var")) &&
+    al_equal(off, sexp(al_sym("imm-i"), int64_t{3})) &&
+    al_truthy(xa_air_opt_licm_pvec_kind_p(xa_air_v_val_facts(xa_air_v_op_arg1(base), valtbl)))) {
+    return xa_air_opt_kb_mk(
+      nullptr,
+      int64_t{0},
+      int64_t{2251799813685247LL},
+      int64_t{0},
+      int64_t{1125899906842624LL}
+    );
   } else {
     return nullptr;
   }
@@ -1367,7 +1379,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   } else if (al_equal(opstr, "l.sext")) {
     return xa_air_opt_kb_ext(nullptr, args, valtbl);
   } else if (al_equal(opstr, "l.load")) {
-    return xa_air_opt_kb_load(args, slen_m);
+    return xa_air_opt_kb_load(args, slen_m, valtbl);
   } else if (al_equal(opstr, "call.rt") && al_is_pair(args)) {
     const auto rtn = xa_air_v_callee_name(args);
     if (al_equal(rtn, "rt_b_i32_vec_ref")) {
@@ -1750,6 +1762,8 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         return xa_air_opt_kb_step_l(ins, opstr, valtbl, av_m, fold_m, slen_m, spec_m, cand);
       } else if (c0 == int64_t{104}) {
         return xa_air_opt_kb_step_h(ins, opstr, blkidx, valtbl, av_m, fold_m, slen_m, spec_m, cand);
+      } else if ((c0 == int64_t{99}) && al_equal(opstr, "call.rt")) {
+        return xa_air_opt_kb_step_l(ins, opstr, valtbl, av_m, fold_m, slen_m, spec_m, cand);
       } else {
         return nullptr;
       }
@@ -1904,20 +1918,55 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
+/// Extract `(lo . hi)` from a `(range lo hi)` fact on a parameter, or nil.
+[[nodiscard]] AlVal xa_air_opt_kb_param_rng(auto fs) {
+  if (al_is_null(fs)) {
+    return nullptr;
+  } else if (al_is_pair(al_head(fs)) &&
+    al_equal(al_str(al_head(al_head(fs))), "range") &&
+    al_is_pair(al_tail(al_head(fs))) &&
+    al_is_pair(al_tail(al_tail(al_head(fs)))) &&
+    al_is_int(al_nth(int64_t{1}, al_head(fs))) &&
+    (!(al_is_f64(al_nth(int64_t{1}, al_head(fs))))) &&
+    al_is_int(al_nth(int64_t{2}, al_head(fs))) &&
+    (!(al_is_f64(al_nth(int64_t{2}, al_head(fs))))) &&
+    (al_nth(int64_t{1}, al_head(fs)) <= al_nth(int64_t{2}, al_head(fs)))) {
+    return al_cons(al_nth(int64_t{1}, al_head(fs)), al_nth(int64_t{2}, al_head(fs)));
+  } else {
+    return xa_air_opt_kb_param_rng(al_tail(fs));
+  }
+}
+
 /// Abstract values of a block's parameters: the join of the live incoming edges' arguments, or for blocks with
-/// unknown inputs (edges nil) the declared facts (`fix` on a `val` clears the tag bits).
+/// unknown inputs (edges nil) the declared facts (`fix` on a `val` clears the tag bits; `range` narrows [lo, hi]).
 [[nodiscard]] AlVal xa_air_opt_kb_params(auto params, auto edges, auto av_m) {
   if (al_is_null(params)) {
     return av_m;
   } else {
     const auto p = al_head(params);
     const auto j = al_if(al_is_null(edges), [&]() { return nullptr; }, [&]() { return xa_air_opt_kb_join_heads(al_tail(edges), al_head(al_head(edges))); });
+    const auto fs = xa_air_v_param_facts(p);
     const auto av = [&]() -> AlVal {
       if (!al_is_null(j)) {
         return j;
       } else if (al_equal(al_str(xa_air_v_param_type(p)), "val") &&
-        al_truthy(xa_air_v_has_fact_p(xa_air_v_param_facts(p), "fix"))) {
-        return al_list(nullptr, int64_t{0}, int64_t{-8}, nullptr, nullptr);
+        al_truthy(xa_air_v_has_fact_p(fs, "fix"))) {
+        const auto rg = xa_air_opt_kb_param_rng(fs);
+        if ((!al_is_null(rg)) &&
+          ((al_head(rg) * int64_t{8}) >= int64_t{-9223372036854775807LL-1}) &&
+          ((al_tail(rg) * int64_t{8}) <= int64_t{9223372036854775807LL})) {
+          const auto lo8 = (al_head(rg) * int64_t{8});
+          const auto hi8 = (al_tail(rg) * int64_t{8});
+          return xa_air_opt_kb_mk(
+            nullptr,
+            int64_t{0},
+            ((lo8 >= int64_t{0}) ? int64_t{9223372036854775800LL} : int64_t{-8}),
+            lo8,
+            hi8
+          );
+        } else {
+          return al_list(nullptr, int64_t{0}, int64_t{-8}, nullptr, nullptr);
+        }
       } else {
         return nullptr;
       }
@@ -2627,6 +2676,8 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   const auto op = al_if(al_is_str(op0), [&]() { return op0; }, [&]() { return al_str(op0); });
   if (!(al_eq(xa_air_v_op_tag(v), al_sym("var")))) {
     return xa_air_opt_kb_opnd(v, AlMap{});
+  } else if (al_equal(op, "call.rt")) {
+    return xa_air_opt_kb_xfer(op, xa_air_inst_args(d), AlMap{}, AlMap{}, AlMap{}, valtbl);
   } else if (al_is_null(d) ||
     (!(al_truthy(xa_air_opt_kb_range_op_p(op)) ||
       al_equal(op, "l.fix.word") ||
@@ -2692,7 +2743,8 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
       al_equal(op, "l.shr") ||
       al_equal(op, "l.sar") ||
       al_equal(op, "l.zext") ||
-      al_equal(op, "l.sext")) {
+      al_equal(op, "l.sext") ||
+      al_equal(op, "call.rt")) {
       return xa_air_opt_kb_xfer(op, args, AlMap{}, AlMap{}, AlMap{}, valtbl);
     } else {
       return nullptr;

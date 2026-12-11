@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 207 fns, 0 structs | 37 effectful]
+// [Alien pure view (cpp) | 211 fns, 0 structs | 37 effectful]
 
 #include <any>
 #include <cstddef>
@@ -251,8 +251,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -370,7 +369,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -4256,7 +4260,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_tail(fns),
       data_kinds,
       kd_ctx,
-      al_cons(xa_air_opt_l_fn(
+      al_cons(xa_air_opt_l_fn_pre(
         xa_air_opt_kd_apply_one(
           xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(al_head(fns), data_kinds), data_kinds),
           kd_ctx
@@ -4266,14 +4270,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt on one LPT bucket.
+/// Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L pre-opt on one LPT bucket.
 // local
 [[nodiscard]] AlVal xa_air_opt_hl_par_loop(auto items, auto dk, auto kd_ctx, auto acc) {
   if (al_is_null(items)) {
     return al_cons(true, al_reverse(acc));
   } else {
     const auto it = al_head(items);
-    const auto nfn = xa_air_opt_l_fn(
+    const auto nfn = xa_air_opt_l_fn_pre(
       xa_air_opt_kd_apply_one(
         xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(al_tail(it), dk), dk),
         kd_ctx
@@ -4327,6 +4331,131 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// True when function `fn` carries an attribute or worker name incompatible with Proven-Writable Fast Twin wrapping
+/// (`raw-f64-v2`/`raw-mv` non-legacy ABIs, W13-C `wproof-body` twins, `no-tc`/`isr`/`noguard`/`abi-entry`, or profiling).
+[[nodiscard]] AlVal xa_air_ptw_forbid_attr_p(auto fn) {
+  const auto attrs = xa_air_fn_attrs(fn);
+  const auto fname = xa_air_fn_name(fn);
+  return al_or(
+    xa_air_v_has_attr_p(attrs, "raw-f64-v2"),
+    [&]() -> AlVal {
+      return al_or(
+        xa_air_v_has_attr_p(attrs, "raw-mv"),
+        [&]() -> AlVal {
+          return al_or(
+            xa_air_v_has_attr_p(attrs, "wproof-body"),
+            [&]() -> AlVal {
+              return al_or(
+                xa_air_v_has_attr_p(attrs, "no-tc"),
+                [&]() -> AlVal {
+                  return al_or(
+                    xa_air_v_has_attr_p(attrs, "isr"),
+                    [&]() -> AlVal {
+                      return al_or(
+                        xa_air_v_has_attr_p(attrs, "noguard"),
+                        [&]() -> AlVal {
+                          return al_or(
+                            xa_air_v_has_attr_p(attrs, "abi-entry"),
+                            [&]() -> AlVal {
+                              return al_or(
+                                xa_air_v_has_attr_p(attrs, "prof"),
+                                [&]() -> AlVal {
+                                  return al_or(
+                                    xa_air_v_has_attr_p(attrs, "prof-id"),
+                                    [&]() -> AlVal {
+                                      return al_or(
+                                        xa_air_v_has_attr_p(attrs, "prof-fid"),
+                                        [&]() -> AlVal {
+                                          return al_or(
+                                            xa_air_v_has_attr_p(attrs, "trace"),
+                                            [&]() -> AlVal {
+                                              return xa_air_wproof_worker_sym_p(fname);
+                                            }
+                                          );
+                                        }
+                                      );
+                                    }
+                                  );
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Mask PTW-incompatible functions with a temporary `ffi-export` attribute before `xa-air-ptw-mod-pass`, returning
+/// `(masked-fns . orig-map)` so name collision tables and callee pruning stay exact.
+// local
+[[nodiscard]] AlVal xa_air_ptw_mask_fns(auto fns, auto acc, auto origs) {
+  if (al_is_null(fns)) {
+    return al_cons(al_reverse(acc), origs);
+  } else {
+    const auto fn = al_head(fns);
+    const auto attrs = xa_air_fn_attrs(fn);
+    if (al_truthy(xa_air_ptw_forbid_attr_p(fn)) &&
+      (!(al_truthy(xa_air_v_has_attr_p(attrs, "ffi-export"))))) {
+      const auto mfn = xa_air_mk_fn(
+        xa_air_fn_name(fn),
+        xa_air_fn_params(fn),
+        xa_air_fn_rets(fn),
+        xa_air_fn_effects(fn),
+        xa_air_fn_caps(fn),
+        xa_air_fn_blocks(fn),
+        xa_air_fn_valtbl(fn),
+        xa_air_fn_valord(fn),
+        xa_air_fn_blkidx(fn),
+        al_cons("ffi-export", attrs)
+      );
+      return xa_air_ptw_mask_fns(
+        al_tail(fns),
+        al_cons(mfn, acc),
+        al_put(origs, xa_air_fn_name(fn), fn)
+      );
+    } else {
+      return xa_air_ptw_mask_fns(al_tail(fns), al_cons(fn, acc), origs);
+    }
+  }
+}
+
+/// Restore the original untouched function records for every function masked by `xa-air-ptw-mask-fns`.
+// local
+[[nodiscard]] AlVal xa_air_ptw_unmask_fns(auto fns, auto origs, auto acc) {
+  if (al_is_null(fns)) {
+    return al_reverse(acc);
+  } else {
+    const auto fn = al_head(fns);
+    const auto orig = al_get(origs, xa_air_fn_name(fn));
+    return xa_air_ptw_unmask_fns(
+      al_tail(fns),
+      origs,
+      al_cons(al_if(al_is_null(orig), [&]() { return fn; }, [&]() { return orig; }), acc)
+    );
+  }
+}
+
+/// Guarded entry to `xa-air-ptw-mod-pass` that keeps non-legacy ABI (`raw-f64-v2`/`raw-mv`), W13-C `wproof-body`
+/// twins, and TC-free/instrumented functions untouched so synthesized `ptw_go` tailcalls never violate ABI or wproof rules.
+[[nodiscard]] AlVal xa_air_ptw_mod_pass_safe(auto fns, auto mod_data) {
+  const auto mr = xa_air_ptw_mask_fns(fns, nullptr, AlMap{});
+  const auto origs = al_tail(mr);
+  if (al_len(origs) == int64_t{0}) {
+    return xa_air_ptw_mod_pass(fns, mod_data);
+  } else {
+    return xa_air_ptw_unmask_fns(xa_air_ptw_mod_pass(al_head(mr), mod_data), origs, nullptr);
+  }
+}
+
 /// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds.
 [[nodiscard]] AlVal xa_air_opt_hl_fns_opts(auto fns0, auto data_kinds0, auto mod_data, int64_t min_n, int64_t min_w) {
   const auto wcr = xa_air_wproof_certify_fns_opt(fns0, data_kinds0);
@@ -4336,14 +4465,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto tg = xa_air_opt_par_tag_all(fns, int64_t{0}, nullptr, int64_t{0});
   const auto n = al_nth(int64_t{1}, tg);
   const auto tw = al_nth(int64_t{2}, tg);
-  if ((n < min_n) || (tw < min_w)) {
-    return xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, nullptr);
-  } else {
-    const auto buckets = xa_air_opt_par_lpt_buckets(al_nth(int64_t{0}, tg), xa_air_choose_nchunks(n, nullptr));
-    const auto tasks = xa_air_opt_par_mk_tasks(buckets, al_cons(data_kinds, kd_ctx), nullptr);
-    const auto m = xa_air_opt_par_merge_res(al_pmap(xa_air_opt_hl_par_chunk, tasks));
-    return xa_air_opt_par_strip_idx(al_tail(m), nullptr);
-  }
+  const auto pre = [&]() -> AlVal {
+    if ((n < min_n) || (tw < min_w)) {
+      return xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, nullptr);
+    } else {
+      const auto buckets = xa_air_opt_par_lpt_buckets(al_nth(int64_t{0}, tg), xa_air_choose_nchunks(n, nullptr));
+      const auto tasks = xa_air_opt_par_mk_tasks(buckets, al_cons(data_kinds, kd_ctx), nullptr);
+      const auto m = xa_air_opt_par_merge_res(al_pmap(xa_air_opt_hl_par_chunk, tasks));
+      return xa_air_opt_par_strip_idx(al_tail(m), nullptr);
+    }
+  }();
+  return xa_air_ptw_post_fns(xa_air_ptw_mod_pass_safe(pre, mod_data), nullptr);
 }
 
 /// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
