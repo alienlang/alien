@@ -418,7 +418,7 @@
            ((equal rt-name "rt_b_pfold") 4)
            (t -1)))
     (114 (cond
-           ((or (equal rt-name "rt_b_reverse") (equal rt-name "rt_b_read_file") (equal rt-name "rt_b_sys_random_bytes")
+           ((or (equal rt-name "rt_b_reverse") (equal rt-name "rt_b_read_file")
                 (equal rt-name "rt_b_recv_timeout") (equal rt-name "rt_b_recv_deadline")
                 (equal rt-name "rt_b_recv_mbox_raw") (equal rt-name "rt_b_recv_stash_put")) 1)
            ((or (equal rt-name "rt_b_read_line") (equal rt-name "rt_b_recv")
@@ -434,6 +434,7 @@
                 (equal rt-name "rt_b_sys_stat") (equal rt-name "rt_b_sys_lstat")
                 (equal rt-name "rt_b_sys_readlink") (equal rt-name "rt_b_sys_mkdir")
                 (equal rt-name "rt_b_sys_unlink") (equal rt-name "rt_b_sys_readdir")
+                (equal rt-name "rt_b_sys_random_bytes")
                 (equal rt-name "rt_b_slice_to_string") (equal rt-name "rt_b_slice_to_symbol")
                 (equal rt-name "rt_b_shm_ring_attach") (equal rt-name "rt_b_shm_ring_close")) 1)
            ((or (equal rt-name "rt_b_string_ref") (equal rt-name "rt_b_string_join")
