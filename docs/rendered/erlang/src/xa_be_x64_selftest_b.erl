@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 95 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 97 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_eb_lifecycle_wrappers/1, xa_be_x64_emit_lib_lifecycle_wrappers_opt/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_tramp_err_ret_onto/3, xa_be_x64_emit_export_c_tramp_win64_err/5, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_shared_helpers/1, xa_be_x64_tramp_sysv_entry_onto_opt/6, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto_opt/8, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto_opt/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2_opt/7, xa_be_x64_emit_export_c_tramp_sysv_v2_err/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td_opt/5, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0, xa_be_x64_crf_demote_selftest/0, xa_be_x64_dss_nhr_selftest/0, xa_be_x64_vsib_selftest/0, xa_be_x64_avx2_dual_selftest/0, xa_be_x64_raw_mv_peep_selftest/0, xa_be_x64_noop_tmpsave_selftest/0]).
 
@@ -1117,49 +1117,79 @@ xa_be_x64_tramp_marshal_args_sysv(Params, Idx, Gi, Fi, So, OuterOff, CSym, Acc) 
             end
     end.
 
-%% Emit Win64 FFI v2 argument marshaling (0..16 params: slots 0..3 from [r10+192/224+slot*8], 4..15 from [r10+368+(slot-4)*8]).
-xa_be_x64_tramp_marshal_args_win64(Params, Idx, OuterOff, Acc) ->
+%% Compute Win64 trampoline saved-arg / stack-arg offset from outer_c_rsp for positional slot `slot`.
+% local
+xa_be_x64_win64_slot_off(Slot, IsFp) ->
+    case (Slot < 4) of
+        true ->
+            al_wrap((case al_truthy(IsFp) of
+    true -> 224;
+    false -> 192
+end + al_wrap((Slot * 8))));
+        false -> al_wrap((368 + al_wrap((al_wrap((Slot - 4)) * 8))))
+    end.
+
+%% Emit Win64 FFI v2 argument marshaling tracking positional `slot` separately from GC slot `idx` (`c-bytes` uses 2 slots).
+% local
+xa_be_x64_tramp_marshal_args_win64_at(Params, Idx, Slot, OuterOff, Acc) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> Acc;
         false ->
             Fty = xa_be_x64_param_fty(al_car(Params)),
             GcOff = al_wrap((-16 - al_wrap((Idx * 8)))),
             IsFp = ((Fty =:= "f64") orelse (Fty =:= "f32")),
-            SrcOff = case (Idx < 4) of
-                true ->
-                    al_wrap((case al_truthy(IsFp) of
-    true -> 224;
-    false -> 192
-end + al_wrap((Idx * 8))));
-                false -> al_wrap((368 + al_wrap((al_wrap((Idx - 4)) * 8))))
-            end,
+            SrcOff = xa_be_x64_win64_slot_off(Slot, IsFp),
             A0 = al_cons([2, 10, 5, OuterOff], Acc),
             case ((Fty =:= "i64") orelse (Fty =:= "int")) of
                 true -> _Th1 = A0,
                 _Th2 = al_cons([2, 7, 10, SrcOff], _Th1),
                 _Th3 = al_cons([9, "rt_ffi_i64_to_val"], _Th2),
                 _Th4 = al_cons([3, 5, GcOff, 0], _Th3),
-                xa_be_x64_tramp_marshal_args_win64(al_cdr(Params), al_wrap((Idx + 1)), OuterOff, _Th4);
+                xa_be_x64_tramp_marshal_args_win64_at(
+                    al_cdr(Params),
+                    al_wrap((Idx + 1)),
+                    al_wrap((Slot + 1)),
+                    OuterOff,
+                    _Th4
+                );
                 false -> case ((Fty =:= "u64") orelse (Fty =:= "c-ptr")) of
                     true -> _Th1_1 = A0,
                     _Th2_1 = al_cons([2, 7, 10, SrcOff], _Th1_1),
                     _Th3_1 = al_cons([9, "rt_ffi_u64_to_val"], _Th2_1),
                     _Th4_1 = al_cons([3, 5, GcOff, 0], _Th3_1),
-                    xa_be_x64_tramp_marshal_args_win64(al_cdr(Params), al_wrap((Idx + 1)), OuterOff, _Th4_1);
+                    xa_be_x64_tramp_marshal_args_win64_at(
+                        al_cdr(Params),
+                        al_wrap((Idx + 1)),
+                        al_wrap((Slot + 1)),
+                        OuterOff,
+                        _Th4_1
+                    );
                     false -> case (Fty =:= "i32") of
                         true -> _Th1_2 = A0,
                         _Th2_2 = al_cons([2, 0, 10, SrcOff], _Th1_2),
                         _Th3_2 = al_cons([145, 32, 0, 0], _Th2_2),
                         _Th4_2 = al_cons([34, 0, 3], _Th3_2),
                         _Th5 = al_cons([3, 5, GcOff, 0], _Th4_2),
-                        xa_be_x64_tramp_marshal_args_win64(al_cdr(Params), al_wrap((Idx + 1)), OuterOff, _Th5);
+                        xa_be_x64_tramp_marshal_args_win64_at(
+                            al_cdr(Params),
+                            al_wrap((Idx + 1)),
+                            al_wrap((Slot + 1)),
+                            OuterOff,
+                            _Th5
+                        );
                         false -> case (Fty =:= "u32") of
                             true -> _Th1_3 = A0,
                             _Th2_3 = al_cons([2, 0, 10, SrcOff], _Th1_3),
                             _Th3_3 = al_cons([56, 0, 0], _Th2_3),
                             _Th4_3 = al_cons([34, 0, 3], _Th3_3),
                             _Th5_1 = al_cons([3, 5, GcOff, 0], _Th4_3),
-                            xa_be_x64_tramp_marshal_args_win64(al_cdr(Params), al_wrap((Idx + 1)), OuterOff, _Th5_1);
+                            xa_be_x64_tramp_marshal_args_win64_at(
+                                al_cdr(Params),
+                                al_wrap((Idx + 1)),
+                                al_wrap((Slot + 1)),
+                                OuterOff,
+                                _Th5_1
+                            );
                             false -> case (Fty =:= "bool") of
                                 true -> _Th1_4 = A0,
                                 _Th2_4 = al_cons([38, 0, 10, SrcOff], _Th1_4),
@@ -1169,27 +1199,66 @@ end + al_wrap((Idx * 8))));
                                 _Th6 = al_cons([16, 10, "rt_val_t"], _Th5_2),
                                 _Th7 = al_cons([76, "ne", 11, 10], _Th6),
                                 _Th8 = al_cons([3, 5, GcOff, 11], _Th7),
-                                xa_be_x64_tramp_marshal_args_win64(al_cdr(Params), al_wrap((Idx + 1)), OuterOff, _Th8);
+                                xa_be_x64_tramp_marshal_args_win64_at(
+                                    al_cdr(Params),
+                                    al_wrap((Idx + 1)),
+                                    al_wrap((Slot + 1)),
+                                    OuterOff,
+                                    _Th8
+                                );
                                 false -> case (Fty =:= "f64") of
                                     true -> _Th1_5 = A0,
                                     _Th2_5 = al_cons([95, 0, 10, SrcOff], _Th1_5),
                                     _Th3_5 = al_cons([9, "rt_ffi_box_f64"], _Th2_5),
                                     _Th4_5 = al_cons([3, 5, GcOff, 0], _Th3_5),
-                                    xa_be_x64_tramp_marshal_args_win64(al_cdr(Params), al_wrap((Idx + 1)), OuterOff, _Th4_5);
+                                    xa_be_x64_tramp_marshal_args_win64_at(
+                                        al_cdr(Params),
+                                        al_wrap((Idx + 1)),
+                                        al_wrap((Slot + 1)),
+                                        OuterOff,
+                                        _Th4_5
+                                    );
                                     false -> case (Fty =:= "f32") of
                                         true -> _Th1_6 = A0,
                                         _Th2_6 = al_cons([114, 0, 10, SrcOff], _Th1_6),
                                         _Th3_6 = al_cons([116, 0, 0], _Th2_6),
                                         _Th4_6 = al_cons([9, "rt_ffi_box_f64"], _Th3_6),
                                         _Th5_3 = al_cons([3, 5, GcOff, 0], _Th4_6),
-                                        xa_be_x64_tramp_marshal_args_win64(al_cdr(Params), al_wrap((Idx + 1)), OuterOff, _Th5_3);
+                                        xa_be_x64_tramp_marshal_args_win64_at(
+                                            al_cdr(Params),
+                                            al_wrap((Idx + 1)),
+                                            al_wrap((Slot + 1)),
+                                            OuterOff,
+                                            _Th5_3
+                                        );
                                         false -> case (Fty =:= "c-str") of
                                             true -> _Th1_7 = A0,
                                             _Th2_7 = al_cons([2, 7, 10, SrcOff], _Th1_7),
                                             _Th3_7 = al_cons([9, "rt_ffi_cstr_to_val"], _Th2_7),
                                             _Th4_7 = al_cons([3, 5, GcOff, 0], _Th3_7),
-                                            xa_be_x64_tramp_marshal_args_win64(al_cdr(Params), al_wrap((Idx + 1)), OuterOff, _Th4_7);
-                                            false -> error(("xa-be-x64-emit-export-c-tramp-win64: unsupported FFI param type: " ++ Fty))
+                                            xa_be_x64_tramp_marshal_args_win64_at(
+                                                al_cdr(Params),
+                                                al_wrap((Idx + 1)),
+                                                al_wrap((Slot + 1)),
+                                                OuterOff,
+                                                _Th4_7
+                                            );
+                                            false -> case (Fty =:= "c-bytes") of
+                                                true -> LenOff = xa_be_x64_win64_slot_off(al_wrap((Slot + 1)), nil),
+                                                _Th1_8 = A0,
+                                                _Th2_8 = al_cons([2, 7, 10, SrcOff], _Th1_8),
+                                                _Th3_8 = al_cons([2, 6, 10, LenOff], _Th2_8),
+                                                _Th4_8 = al_cons([9, "rt_ffi_cbytes_to_val"], _Th3_8),
+                                                _Th5_4 = al_cons([3, 5, GcOff, 0], _Th4_8),
+                                                xa_be_x64_tramp_marshal_args_win64_at(
+                                                    al_cdr(Params),
+                                                    al_wrap((Idx + 1)),
+                                                    al_wrap((Slot + 2)),
+                                                    OuterOff,
+                                                    _Th5_4
+                                                );
+                                                false -> error(("xa-be-x64-emit-export-c-tramp-win64: unsupported FFI param type: " ++ Fty))
+                                            end
                                         end
                                     end
                                 end
@@ -1199,6 +1268,10 @@ end + al_wrap((Idx * 8))));
                 end
             end
     end.
+
+%% Emit Win64 FFI v2 argument marshaling (0..16 params: slots 0..3 from [r10+192/224+slot*8], 4..15 from [r10+368+(slot-4)*8]).
+xa_be_x64_tramp_marshal_args_win64(Params, Idx, OuterOff, Acc) ->
+    xa_be_x64_tramp_marshal_args_win64_at(Params, Idx, Idx, OuterOff, Acc).
 
 %% Emit Win64 return-value unmarshaling from GC slot [rbp - 16] into [outer_c_rsp + 192].
 xa_be_x64_tramp_unmarshal_ret_off(RetTy, OuterOff, DstOff, Acc) ->
