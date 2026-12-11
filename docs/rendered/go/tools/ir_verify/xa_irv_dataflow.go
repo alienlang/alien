@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3275,40 +3275,124 @@ func xavAmirCopyEq(n int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []a
 	}
 }
 
-// rbp offset of the frame slot that a fixnum guard tests right after reloading or spilling it, `(2 tr 5 off) (13 tr 7)
-// (5|6 ..)` or `(3 5 off tr) (13 tr 7) (5|6 ..)` ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the
-// same proven fixnum as `tr` (applied only to a slot holding a tagged value, so raw or uninitialized words stay raw).
-// Nil otherwise.
-func xavFxGuardSlot(imap XaiInstVec, s int64, e int64) any {
-	i0 := alWrap((e - 1))
-	if (alWrap((i0 - 2)) < s) {
+// Pure non-store GPR load/move opcodes whose destination `(nth 1 ins)` is their only write (safe to skip when
+// scanning backward from `(13 tr 7)` to a matching frame-slot load/spill of `tr` in the same basic block).
+// local
+func xavFxSlotSkipP(ins []any, tr int64) bool {
+	__xar_case_k := alHead(ins)
+	switch __xar_case_k {
+	case 1, 2, 4, 14, 15, 16, 38, 40, 42, 44, 56, 120, 135, 143, 148, 163, 187, 245, 246, 247:
+		d := nth(1, ins)
+		return (numberp(d) && (!(d == tr)) && (!(d == 5)))
+	default:
+		return nil
+	}
+}
+
+// Walk backward in `[s, j]` from `(13 tr 7)` for `(2 tr 5 off)` or `(3 5 off tr)`, skipping only pure non-store
+// instructions that write neither `tr` nor `rbp`.
+// local
+func xavFxGuardSlotScan(imap XaiInstVec, s int64, j int64, tr int64) any {
+	if (j < s) {
 		return nil
 	} else {
-		ins1 := alAt(imap, alWrap((i0 - 1)))
-		ins2 := alAt(imap, alWrap((i0 - 2)))
-		op2 := alHead(ins2)
-		tr := func() any { if ((alHead(ins1) == 13) && (nth(2, ins1) == 7)) { return nth(1, ins1) }; return -1 }()
-		off := func() any {
-			if ((tr < 0) || (tr == 5)) {
-				return nil
-			} else if ((op2 == 2) && (nth(1, ins2) == tr) && (nth(2, ins2) == 5)) {
-				return nth(3, ins2)
-			} else if ((op2 == 3) && (nth(1, ins2) == 5) && (nth(3, ins2) == tr)) {
-				return nth(2, ins2)
+		ins := alAt(imap, j)
+		op := alHead(ins)
+		if ((op == 2) && (nth(1, ins) == tr) && (nth(2, ins) == 5)) {
+			off := nth(3, ins)
+			if (numberp(off) && ((off & 7) == 0) && (off <= -16)) {
+				return off
 			} else {
 				return nil
 			}
-		}()
-		if (numberp(off) && ((off & 7) == 0) && (off <= -16)) {
-			return off
+		} else if ((op == 3) && (nth(1, ins) == 5) && (nth(3, ins) == tr)) {
+			off := nth(2, ins)
+			if (numberp(off) && ((off & 7) == 0) && (off <= -16)) {
+				return off
+			} else {
+				return nil
+			}
+		} else if alTruthy(xavFxSlotSkipP(ins, tr)) {
+			return xavFxGuardSlotScan(imap, s, alWrap((j - 1)), tr)
 		} else {
 			return nil
 		}
 	}
 }
 
+// Step `i0 - 1` back past an optional flag-preserving `(140 cc f) (141 f)` pair right before the jcc at `i0`,
+// returning `(values k kill-mask)` where `k` is the flag-setting instruction index and `kill-mask` masks out `f`.
+// local
+func xavFxGuardPreJcc(imap XaiInstVec, s int64, i0 int64) (int64, int64) {
+	k1 := alWrap((i0 - 1))
+	if (alWrap((i0 - 3)) >= s) {
+		a := alAt(imap, k1)
+		b := alAt(imap, alWrap((i0 - 2)))
+		if ((alHead(a) == 141) &&
+			numberp(nth(1, a)) &&
+			(nth(1, a) >= 0) &&
+			(nth(1, a) < 16) &&
+			(alHead(b) == 140) &&
+			alEqual(nth(2, b), nth(1, a))) {
+			return alWrap((i0 - 3)), xavBitm(nth(1, a))
+		} else {
+			return k1, 0
+		}
+	} else {
+		return k1, 0
+	}
+}
+
+// rbp offset of the frame slot that a fixnum guard tests after reloading or spilling it, `(2 tr 5 off) ... (13 tr 7)
+// [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` ending block `[s, e)`:
+// on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a slot holding a tagged
+// value, so raw or uninitialized words stay raw). Nil otherwise.
+func xavFxGuardSlot(imap XaiInstVec, s int64, e int64) any {
+	i0 := alWrap((e - 1))
+	if (alWrap((i0 - 2)) < s) {
+		return nil
+	} else {
+		k, killM := xavFxGuardPreJcc(imap, s, i0)
+		if (k <= s) {
+			return nil
+		} else {
+			ins1 := alAt(imap, k)
+			tr := func() any { if ((alHead(ins1) == 13) && (nth(2, ins1) == 7)) { return nth(1, ins1) }; return -1 }()
+			if ((tr < 0) || (tr == 5) || (!((killM & xavBitm(tr)) == 0))) {
+				return nil
+			} else {
+				return xavFxGuardSlotScan(imap, s, alWrap((k - 1)), tr)
+			}
+		}
+	}
+}
+
+// Compute the proven fixnum register bitmask for an `and`/`test` guard at index `k` (with optional preceding
+// `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).
+// local
+func xavFxGuardMask(imap XaiInstVec, s int64, k int64, reg int64, killM int64, eq0 any) int64 {
+	km := ((65535 ^ killM) & 65535)
+	if ((alWrap((k - 1)) >= s) &&
+		alTruthy(func() any {
+			p := alAt(imap, alWrap((k - 1)))
+			return ((alHead(p) == 25) && (nth(1, p) == reg))
+		}())) {
+		p := alAt(imap, alWrap((k - 1)))
+		r2 := nth(2, p)
+		vids := xavVidSimLoop(imap, s, alWrap((k - 1)), xavEqToVids(eq0, 0, map[any]any{}), 16)
+		v1 := alMapGetOr(vids, reg, reg)
+		v2 := alMapGetOr(vids, r2, r2)
+		return (xavVidMatchMaskLoop(vids, v1, v2, 0, 0) & km)
+	} else {
+		vids := xavVidSimLoop(imap, s, k, xavEqToVids(eq0, 0, map[any]any{}), 16)
+		v1 := alMapGetOr(vids, reg, reg)
+		return (xavVidMatchMaskLoop(vids, v1, v1, 0, 0) & km)
+	}
+}
+
 // Identify a fixnum tag-guard exit on basic block `[s, e)` proving `(reg & 7) == 0` along a single outgoing edge.
-// Handles `(5|6 "ne"|"e" tgt)` preceded by `[or tr r2] (13 tr 7)` or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
+// Handles `(5|6 "ne"|"e" tgt)` preceded by optional flag-preserving `(140 cc f) (141 f)` and either
+// `[or tr r2] (13 tr 7)`, `[or tmp r2] (31 tmp 7)`, or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
 // Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none); `eq0` seeds the copy
 // simulation with the registers proven equal at block entry (xav-amir-copy-eq), so copies made in predecessors count.
 func xavFxGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64, eq0 any) (any, any) {
@@ -3349,49 +3433,20 @@ func xavFxGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk
 		if (fxBlk < 0) {
 			return -1, 0
 		} else {
-			ins1 := alAt(imap, alWrap((i0 - 1)))
+			k, killM := xavFxGuardPreJcc(imap, s, i0)
+			ins1 := alAt(imap, k)
 			if ((alHead(ins1) == 13) && (nth(2, ins1) == 7)) {
-				tr := nth(1, ins1)
-				if ((alWrap((i0 - 2)) >= s) &&
-					alTruthy(func() any {
-						ins2 := alAt(imap, alWrap((i0 - 2)))
-						return ((alHead(ins2) == 25) && (nth(1, ins2) == tr))
-					}())) {
-					ins2 := alAt(imap, alWrap((i0 - 2)))
-					r2 := nth(2, ins2)
-					vids := xavVidSimLoop(imap, s, alWrap((i0 - 2)), xavEqToVids(eq0, 0, map[any]any{}), 16)
-					v1 := alMapGetOr(vids, tr, tr)
-					v2 := alMapGetOr(vids, r2, r2)
-					return fxBlk, xavVidMatchMaskLoop(vids, v1, v2, 0, 0)
-				} else {
-					vids := xavVidSimLoop(imap, s, alWrap((i0 - 1)), xavEqToVids(eq0, 0, map[any]any{}), 16)
-					v1 := alMapGetOr(vids, tr, tr)
-					return fxBlk, xavVidMatchMaskLoop(vids, v1, v1, 0, 0)
-				}
-			} else if ((i0 >= alWrap((s + 2))) &&
+				return fxBlk, xavFxGuardMask(imap, s, k, nth(1, ins1), killM, eq0)
+			} else if ((alHead(ins1) == 31) && (nth(2, ins1) == 7)) {
+				return fxBlk, xavFxGuardMask(imap, s, k, nth(1, ins1), killM, eq0)
+			} else if ((k >= alWrap((s + 1))) &&
 				(((alHead(ins1) == 28) && (nth(1, ins1) == nth(2, ins1))) ||
 					((alHead(ins1) == 10) && (nth(2, ins1) == 0))) &&
 				alTruthy(func() any {
-					ins2 := alAt(imap, alWrap((i0 - 2)))
+					ins2 := alAt(imap, alWrap((k - 1)))
 					return ((alHead(ins2) == 31) && (nth(1, ins2) == nth(1, ins1)) && (nth(2, ins2) == 7))
 				}())) {
-				tmp := nth(1, alAt(imap, alWrap((i0 - 2))))
-				if ((alWrap((i0 - 3)) >= s) &&
-					alTruthy(func() any {
-						ins3 := alAt(imap, alWrap((i0 - 3)))
-						return ((alHead(ins3) == 25) && (nth(1, ins3) == tmp))
-					}())) {
-					ins3 := alAt(imap, alWrap((i0 - 3)))
-					r2 := nth(2, ins3)
-					vids := xavVidSimLoop(imap, s, alWrap((i0 - 3)), xavEqToVids(eq0, 0, map[any]any{}), 16)
-					v1 := alMapGetOr(vids, tmp, tmp)
-					v2 := alMapGetOr(vids, r2, r2)
-					return fxBlk, xavVidMatchMaskLoop(vids, v1, v2, 0, 0)
-				} else {
-					vids := xavVidSimLoop(imap, s, alWrap((i0 - 2)), xavEqToVids(eq0, 0, map[any]any{}), 16)
-					v1 := alMapGetOr(vids, tmp, tmp)
-					return fxBlk, xavVidMatchMaskLoop(vids, v1, v1, 0, 0)
-				}
+				return fxBlk, xavFxGuardMask(imap, s, alWrap((k - 1)), nth(1, alAt(imap, alWrap((k - 1)))), killM, eq0)
 			} else {
 				return -1, 0
 			}

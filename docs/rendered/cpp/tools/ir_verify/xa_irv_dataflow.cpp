@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 172 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4620,44 +4620,157 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// rbp offset of the frame slot that a fixnum guard tests right after reloading or spilling it, `(2 tr 5 off) (13 tr 7)
-/// (5|6 ..)` or `(3 5 off tr) (13 tr 7) (5|6 ..)` ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the
-/// same proven fixnum as `tr` (applied only to a slot holding a tagged value, so raw or uninitialized words stay raw).
-/// Nil otherwise.
-[[nodiscard]] AlVal xav_fx_guard_slot(XaiInstVec imap, int64_t s, int64_t e) {
-  const auto i0 = al_fx_sub(e, int64_t{1});
-  if (al_fx_sub(i0, int64_t{2}) < s) {
+/// Pure non-store GPR load/move opcodes whose destination `(nth 1 ins)` is their only write (safe to skip when
+/// scanning backward from `(13 tr 7)` to a matching frame-slot load/spill of `tr` in the same basic block).
+// local
+[[nodiscard]] bool xav_fx_slot_skip_p(std::vector<AlVal> ins, int64_t tr) {
+  const auto xar_case_k = al_head(ins);
+  if (al_is_int(xar_case_k)) {
+    switch (al_int(xar_case_k)) {
+      case int64_t{1}:
+      case int64_t{2}:
+      case int64_t{4}:
+      case int64_t{14}:
+      case int64_t{15}:
+      case int64_t{16}:
+      case int64_t{38}:
+      case int64_t{40}:
+      case int64_t{42}:
+      case int64_t{44}:
+      case int64_t{56}:
+      case int64_t{120}:
+      case int64_t{135}:
+      case int64_t{143}:
+      case int64_t{148}:
+      case int64_t{163}:
+      case int64_t{187}:
+      case int64_t{245}:
+      case int64_t{246}:
+      case int64_t{247}:
+      {
+        const auto d = al_nth(int64_t{1}, ins);
+        return (al_is_int(d) && (!(d == tr)) && (!(d == int64_t{5})));
+      }
+      default: break;
+    }
+  }
+  return false;
+}
+
+/// Walk backward in `[s, j]` from `(13 tr 7)` for `(2 tr 5 off)` or `(3 5 off tr)`, skipping only pure non-store
+/// instructions that write neither `tr` nor `rbp`.
+// local
+[[nodiscard]] AlVal xav_fx_guard_slot_scan(XaiInstVec imap, int64_t s, int64_t j, int64_t tr) {
+  if (j < s) {
     return nullptr;
   } else {
-    const auto ins1 = al_at(imap, al_fx_sub(i0, int64_t{1}));
-    const auto ins2 = al_at(imap, al_fx_sub(i0, int64_t{2}));
-    const auto op2 = al_head(ins2);
-    const auto tr = al_if(((al_head(ins1) == int64_t{13}) && (al_nth(int64_t{2}, ins1) == int64_t{7})), [&]() { return al_nth(int64_t{1}, ins1); }, [&]() { return int64_t{-1}; });
-    const auto off = [&]() -> AlVal {
-      if ((tr < int64_t{0}) || (tr == int64_t{5})) {
-        return nullptr;
-      } else if ((op2 == int64_t{2}) &&
-        (al_nth(int64_t{1}, ins2) == tr) &&
-        (al_nth(int64_t{2}, ins2) == int64_t{5})) {
-        return al_nth(int64_t{3}, ins2);
-      } else if ((op2 == int64_t{3}) &&
-        (al_nth(int64_t{1}, ins2) == int64_t{5}) &&
-        (al_nth(int64_t{3}, ins2) == tr)) {
-        return al_nth(int64_t{2}, ins2);
+    const auto ins = al_at(imap, j);
+    const auto op = al_head(ins);
+    if ((op == int64_t{2}) &&
+      (al_nth(int64_t{1}, ins) == tr) &&
+      (al_nth(int64_t{2}, ins) == int64_t{5})) {
+      const auto off = al_nth(int64_t{3}, ins);
+      if (al_is_int(off) && ((off & int64_t{7}) == int64_t{0}) && (off <= int64_t{-16})) {
+        return off;
       } else {
         return nullptr;
       }
-    }();
-    if (al_is_int(off) && ((off & int64_t{7}) == int64_t{0}) && (off <= int64_t{-16})) {
-      return off;
+    } else if ((op == int64_t{3}) &&
+      (al_nth(int64_t{1}, ins) == int64_t{5}) &&
+      (al_nth(int64_t{3}, ins) == tr)) {
+      const auto off = al_nth(int64_t{2}, ins);
+      if (al_is_int(off) && ((off & int64_t{7}) == int64_t{0}) && (off <= int64_t{-16})) {
+        return off;
+      } else {
+        return nullptr;
+      }
+    } else if (xav_fx_slot_skip_p(ins, tr)) {
+      return xav_fx_guard_slot_scan(imap, s, al_fx_sub(j, int64_t{1}), tr);
     } else {
       return nullptr;
     }
   }
 }
 
+/// Step `i0 - 1` back past an optional flag-preserving `(140 cc f) (141 f)` pair right before the jcc at `i0`,
+/// returning `(values k kill-mask)` where `k` is the flag-setting instruction index and `kill-mask` masks out `f`.
+// local
+[[nodiscard]] std::tuple<int64_t, int64_t> xav_fx_guard_pre_jcc(XaiInstVec imap, int64_t s, int64_t i0) {
+  const auto k1 = al_fx_sub(i0, int64_t{1});
+  if (al_fx_sub(i0, int64_t{3}) >= s) {
+    const auto a = al_at(imap, k1);
+    const auto b = al_at(imap, al_fx_sub(i0, int64_t{2}));
+    if ((al_head(a) == int64_t{141}) &&
+      al_is_int(al_nth(int64_t{1}, a)) &&
+      (al_nth(int64_t{1}, a) >= int64_t{0}) &&
+      (al_nth(int64_t{1}, a) < int64_t{16}) &&
+      (al_head(b) == int64_t{140}) &&
+      al_equal(al_nth(int64_t{2}, b), al_nth(int64_t{1}, a))) {
+      return std::make_tuple(al_fx_sub(i0, int64_t{3}), xav_bitm(al_nth(int64_t{1}, a)));
+    } else {
+      return std::make_tuple(k1, int64_t{0});
+    }
+  } else {
+    return std::make_tuple(k1, int64_t{0});
+  }
+}
+
+/// rbp offset of the frame slot that a fixnum guard tests after reloading or spilling it, `(2 tr 5 off) ... (13 tr 7)
+/// [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` ending block `[s, e)`:
+/// on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a slot holding a tagged
+/// value, so raw or uninitialized words stay raw). Nil otherwise.
+[[nodiscard]] AlVal xav_fx_guard_slot(XaiInstVec imap, int64_t s, int64_t e) {
+  const auto i0 = al_fx_sub(e, int64_t{1});
+  if (al_fx_sub(i0, int64_t{2}) < s) {
+    return nullptr;
+  } else {
+    const auto [k, kill_m] = xav_fx_guard_pre_jcc(imap, s, i0);
+    if (k <= s) {
+      return nullptr;
+    } else {
+      const auto ins1 = al_at(imap, k);
+      const auto tr = al_if(((al_head(ins1) == int64_t{13}) && (al_nth(int64_t{2}, ins1) == int64_t{7})), [&]() { return al_nth(int64_t{1}, ins1); }, [&]() { return int64_t{-1}; });
+      if ((tr < int64_t{0}) || (tr == int64_t{5}) || (!((kill_m & xav_bitm(tr)) == int64_t{0}))) {
+        return nullptr;
+      } else {
+        return xav_fx_guard_slot_scan(imap, s, al_fx_sub(k, int64_t{1}), tr);
+      }
+    }
+  }
+}
+
+/// Compute the proven fixnum register bitmask for an `and`/`test` guard at index `k` (with optional preceding
+/// `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).
+// local
+[[nodiscard]] int64_t xav_fx_guard_mask(XaiInstVec imap, int64_t s, int64_t k, int64_t reg, int64_t kill_m, auto eq0) {
+  const auto km = ((int64_t{65535} ^ kill_m) & int64_t{65535});
+  if ((al_fx_sub(k, int64_t{1}) >= s) &&
+    al_truthy([&]() -> AlVal {
+      const auto p = al_at(imap, al_fx_sub(k, int64_t{1}));
+      return ((al_head(p) == int64_t{25}) && (al_nth(int64_t{1}, p) == reg));
+    }())) {
+    const auto p = al_at(imap, al_fx_sub(k, int64_t{1}));
+    const auto r2 = al_nth(int64_t{2}, p);
+    const auto vids = xav_vid_sim_loop(
+      imap,
+      s,
+      al_fx_sub(k, int64_t{1}),
+      xav_eq_to_vids(eq0, int64_t{0}, AlMap{}),
+      int64_t{16}
+    );
+    const auto v1 = al_map_get_or(vids, reg, reg);
+    const auto v2 = al_map_get_or(vids, r2, r2);
+    return (xav_vid_match_mask_loop(vids, v1, v2, int64_t{0}, int64_t{0}) & km);
+  } else {
+    const auto vids = xav_vid_sim_loop(imap, s, k, xav_eq_to_vids(eq0, int64_t{0}, AlMap{}), int64_t{16});
+    const auto v1 = al_map_get_or(vids, reg, reg);
+    return (xav_vid_match_mask_loop(vids, v1, v1, int64_t{0}, int64_t{0}) & km);
+  }
+}
+
 /// Identify a fixnum tag-guard exit on basic block `[s, e)` proving `(reg & 7) == 0` along a single outgoing edge.
-/// Handles `(5|6 "ne"|"e" tgt)` preceded by `[or tr r2] (13 tr 7)` or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
+/// Handles `(5|6 "ne"|"e" tgt)` preceded by optional flag-preserving `(140 cc f) (141 f)` and either
+/// `[or tr r2] (13 tr 7)`, `[or tmp r2] (31 tmp 7)`, or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
 /// Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none); `eq0` seeds the copy
 /// simulation with the registers proven equal at block entry (xav-amir-copy-eq), so copies made in predecessors count.
 [[nodiscard]] std::tuple<AlVal, AlVal> xav_fx_guard_edge(XaiInstVec imap, int64_t s, int64_t e, XaiStrIntMap l2b, int64_t fall_blk, auto eq0) {
@@ -4698,75 +4811,29 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (fx_blk < int64_t{0}) {
       return std::make_tuple(int64_t{-1}, int64_t{0});
     } else {
-      const auto ins1 = al_at(imap, al_fx_sub(i0, int64_t{1}));
+      const auto [k, kill_m] = xav_fx_guard_pre_jcc(imap, s, i0);
+      const auto ins1 = al_at(imap, k);
       if ((al_head(ins1) == int64_t{13}) && (al_nth(int64_t{2}, ins1) == int64_t{7})) {
-        const auto tr = al_nth(int64_t{1}, ins1);
-        if ((al_fx_sub(i0, int64_t{2}) >= s) &&
-          al_truthy([&]() -> AlVal {
-            const auto ins2 = al_at(imap, al_fx_sub(i0, int64_t{2}));
-            return ((al_head(ins2) == int64_t{25}) && (al_nth(int64_t{1}, ins2) == tr));
-          }())) {
-          const auto ins2 = al_at(imap, al_fx_sub(i0, int64_t{2}));
-          const auto r2 = al_nth(int64_t{2}, ins2);
-          const auto vids = xav_vid_sim_loop(
-            imap,
-            s,
-            al_fx_sub(i0, int64_t{2}),
-            xav_eq_to_vids(eq0, int64_t{0}, AlMap{}),
-            int64_t{16}
-          );
-          const auto v1 = al_map_get_or(vids, tr, tr);
-          const auto v2 = al_map_get_or(vids, r2, r2);
-          return std::make_tuple(fx_blk, xav_vid_match_mask_loop(vids, v1, v2, int64_t{0}, int64_t{0}));
-        } else {
-          const auto vids = xav_vid_sim_loop(
-            imap,
-            s,
-            al_fx_sub(i0, int64_t{1}),
-            xav_eq_to_vids(eq0, int64_t{0}, AlMap{}),
-            int64_t{16}
-          );
-          const auto v1 = al_map_get_or(vids, tr, tr);
-          return std::make_tuple(fx_blk, xav_vid_match_mask_loop(vids, v1, v1, int64_t{0}, int64_t{0}));
-        }
-      } else if ((i0 >= al_fx_add(s, int64_t{2})) &&
+        return std::make_tuple(fx_blk, xav_fx_guard_mask(imap, s, k, al_nth(int64_t{1}, ins1), kill_m, eq0));
+      } else if ((al_head(ins1) == int64_t{31}) && (al_nth(int64_t{2}, ins1) == int64_t{7})) {
+        return std::make_tuple(fx_blk, xav_fx_guard_mask(imap, s, k, al_nth(int64_t{1}, ins1), kill_m, eq0));
+      } else if ((k >= al_fx_add(s, int64_t{1})) &&
         (((al_head(ins1) == int64_t{28}) && (al_nth(int64_t{1}, ins1) == al_nth(int64_t{2}, ins1))) ||
           ((al_head(ins1) == int64_t{10}) && (al_nth(int64_t{2}, ins1) == int64_t{0}))) &&
         al_truthy([&]() -> AlVal {
-          const auto ins2 = al_at(imap, al_fx_sub(i0, int64_t{2}));
+          const auto ins2 = al_at(imap, al_fx_sub(k, int64_t{1}));
           return ((al_head(ins2) == int64_t{31}) &&
             (al_nth(int64_t{1}, ins2) == al_nth(int64_t{1}, ins1)) &&
             (al_nth(int64_t{2}, ins2) == int64_t{7}));
         }())) {
-        const auto tmp = al_nth(int64_t{1}, al_at(imap, al_fx_sub(i0, int64_t{2})));
-        if ((al_fx_sub(i0, int64_t{3}) >= s) &&
-          al_truthy([&]() -> AlVal {
-            const auto ins3 = al_at(imap, al_fx_sub(i0, int64_t{3}));
-            return ((al_head(ins3) == int64_t{25}) && (al_nth(int64_t{1}, ins3) == tmp));
-          }())) {
-          const auto ins3 = al_at(imap, al_fx_sub(i0, int64_t{3}));
-          const auto r2 = al_nth(int64_t{2}, ins3);
-          const auto vids = xav_vid_sim_loop(
-            imap,
-            s,
-            al_fx_sub(i0, int64_t{3}),
-            xav_eq_to_vids(eq0, int64_t{0}, AlMap{}),
-            int64_t{16}
-          );
-          const auto v1 = al_map_get_or(vids, tmp, tmp);
-          const auto v2 = al_map_get_or(vids, r2, r2);
-          return std::make_tuple(fx_blk, xav_vid_match_mask_loop(vids, v1, v2, int64_t{0}, int64_t{0}));
-        } else {
-          const auto vids = xav_vid_sim_loop(
-            imap,
-            s,
-            al_fx_sub(i0, int64_t{2}),
-            xav_eq_to_vids(eq0, int64_t{0}, AlMap{}),
-            int64_t{16}
-          );
-          const auto v1 = al_map_get_or(vids, tmp, tmp);
-          return std::make_tuple(fx_blk, xav_vid_match_mask_loop(vids, v1, v1, int64_t{0}, int64_t{0}));
-        }
+        return std::make_tuple(fx_blk, xav_fx_guard_mask(
+          imap,
+          s,
+          al_fx_sub(k, int64_t{1}),
+          al_nth(int64_t{1}, al_at(imap, al_fx_sub(k, int64_t{1}))),
+          kill_m,
+          eq0
+        ));
       } else {
         return std::make_tuple(int64_t{-1}, int64_t{0});
       }

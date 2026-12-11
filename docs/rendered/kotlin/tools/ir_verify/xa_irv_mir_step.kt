@@ -3873,11 +3873,11 @@ private fun xavAmirBlkDesc(b: Long, nb: Long, bmap: XaiBlkVec, imap: XaiInstVec,
             val (fxBlk, fxMask, zBlk, zMask) = run {
                 val pre = if (eqM.size == 0L) null else eqM[b]
                 val (gb, gm) = xavFxGuardEdge(imap, s, e, l2b, nb1, if (pairp(pre)) nth(0L, pre) else null)
+                val (zb, zm) = xavZeroGuardEdge(imap, s, e, l2b, nb1, if (pairp(pre)) nth(0L, pre) else null)
                 if (gb >= 0L) {
-                    listOf(gb, gm, -1L, 0L)
+                    listOf(gb, gm, zb, zm)
                 } else {
                     val (ib, im) = xavImplGuardEdge(imap, s, e, l2b, nb1, if (pairp(pre)) nth(1L, pre) else null)
-                    val (zb, zm) = xavZeroGuardEdge(imap, s, e, l2b, nb1, if (pairp(pre)) nth(0L, pre) else null)
                     if (ib >= 0L) {
                         listOf(ib, im, zb, zm)
                     } else {
