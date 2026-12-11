@@ -111,7 +111,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private static final int DEFAULT_FONT_SIZE_Q4 = 14 * 16;
     private static final AtomicLong NEXT_BACKEND_INSTANCE_GEN = new AtomicLong(1L);
 
-    private static final int ASSET_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+    private static final int ASSET_CACHE_MAX_BYTES = 24 * 1024 * 1024;
     private static final int ASSET_PREFETCH_LOOKAHEAD = 6;
     private static final int ASSET_NEGATIVE_CACHE_CAP = 512;
     private static final String[] ASSET_EXTS = new String[] { ".jpg", ".png", ".webp" };
@@ -147,13 +147,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private final Object assetCacheLock = new Object();
     private static int computeAssetCacheBytes() {
         long maxHeap = Runtime.getRuntime().maxMemory();
-        long budget = (maxHeap > 0L) ? (maxHeap / 4L) : ASSET_CACHE_MAX_BYTES;
+        long budget = (maxHeap > 0L) ? (maxHeap / 8L) : ASSET_CACHE_MAX_BYTES;
         if (budget < 8L * 1024L * 1024L) budget = 8L * 1024L * 1024L;
         if (budget > ASSET_CACHE_MAX_BYTES) budget = ASSET_CACHE_MAX_BYTES;
         return (int) budget;
     }
 
-    /** Byte-bounded bitmap cache (up to 64 MiB, scaled to process heap) to prevent scroll eviction stalls. */
+    /** Byte-bounded bitmap cache (up to 24 MiB, scaled to process heap) capping scroll PSS cleanly. */
     private final LruCache<String, CachedBitmap> assetBitmapCache =
         new LruCache<String, CachedBitmap>(computeAssetCacheBytes()) {
             @Override
@@ -431,15 +431,21 @@ public final class AndroidViewBackend implements AlienViewBackend {
         modalPresenter.cancelNavTransitionOverlay();
     }
 
-    /** Trim cached bitmaps in response to Activity/ComponentCallbacks2.onTrimMemory(level). */
+    /** Trim cached bitmaps, pooled views, and measure caches in response to onTrimMemory(level). */
     public void onTrimMemory(int level) {
         checkUiThread();
         synchronized (assetCacheLock) {
-            if (level >= 60) {
+            if (level >= 40) {
                 assetBitmapCache.evictAll();
             } else if (level >= 15) {
                 assetBitmapCache.trimToSize(assetBitmapCache.maxSize() / 2);
             }
+        }
+        if (level >= 40) {
+            clearViewPools();
+        } else if (level >= 15) {
+            viewPool.trimHalf();
+            measureTextCache.clear();
         }
     }
 
@@ -459,6 +465,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             exec.shutdownNow();
         }
         tintedChromeNodes.clear();
+        clearViewPools();
         modalPresenter.cancelNavTransitionOverlay();
         imageLoader.tearDown();
     }
@@ -1060,16 +1067,21 @@ public final class AndroidViewBackend implements AlienViewBackend {
         int yPx = q4ToPx(yQ4);
         int wPx = Math.max(0, q4ToPx(wQ4));
         int hPx = Math.max(0, q4ToPx(hQ4));
-        /* ALIEN-UI-DESIGN §2.2.B: the pivot stays at the center of the frame. */
+        /* ALIEN-UI-DESIGN §2.2.B: lazy centered pivot — Android's implicit pivot
+         * is already centered after layout; only pin an explicit RenderNode pivot
+         * when a non-identity scale/rotate transform is active or already pinned. */
         if (!rec.hasInitialFrame || rec.frameWQ4 != wQ4 || rec.frameHQ4 != hQ4
                 || rec.frameDensity != density) {
-            v.setPivotX(wPx * 0.5f);
-            v.setPivotY(hPx * 0.5f);
-            rec.dirtyFlags |= AndroidViewTypes.DIRTY_PIVOT;
             rec.hasInitialFrame = true;
             rec.frameWQ4 = wQ4;
             rec.frameHQ4 = hQ4;
             rec.frameDensity = density;
+            if (rec.scaleQ8 != 256 || rec.rotateQ4 != 0
+                    || (rec.dirtyFlags & AndroidViewTypes.DIRTY_PIVOT) != 0) {
+                v.setPivotX(wPx * 0.5f);
+                v.setPivotY(hPx * 0.5f);
+                rec.dirtyFlags |= AndroidViewTypes.DIRTY_PIVOT;
+            }
         }
         if (rec.kind == AmProtocol.VIEW_IMAGE) {
             stageNodeImageCandidate(rec);

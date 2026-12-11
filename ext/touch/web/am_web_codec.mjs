@@ -48,7 +48,7 @@ const s = utf8(r.str ?? ""), w = writer(44 + s.length);
 if (s.length > 65535) fail("str_len");
 w.u8(r.kind); w.u8(0); w.u16(s.length);
 [r.target, r.handler, r.ts].forEach(w.u32);
-w.i64(fin(r.arg0)); w.u32(r.arg1); w.i32(r.arg2);
+w.i64(typeof r.arg0 === "bigint" ? r.arg0 : fin(r.arg0)); w.u32(r.arg1); w.i32(r.arg2);
 [r.arg3, r.arg4, r.aux].forEach(w.u32);
 w.bytes(s); return w.b;
 }

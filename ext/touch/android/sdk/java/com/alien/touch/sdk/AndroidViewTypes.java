@@ -893,6 +893,28 @@ final class AndroidViewTypes {
             }
         }
 
+        void trimHalf() {
+            textViewPoolCount = trimArrayHalf(textViewPool, textViewPoolCount);
+            boxPoolCount = trimArrayHalf(boxPool, boxPoolCount);
+            imagePoolCount = trimArrayHalf(imagePool, imagePoolCount);
+            buttonPoolCount = trimArrayHalf(buttonPool, buttonPoolCount);
+            spacerPoolCount = trimArrayHalf(spacerPool, spacerPoolCount);
+            recordPoolCount = trimArrayHalf(recordPool, recordPoolCount);
+        }
+
+        private static int trimArrayHalf(Object[] arr, int count) {
+            int keep = count >>> 1;
+            if (keep < count) {
+                java.util.Arrays.fill(arr, keep, count, null);
+            }
+            return keep;
+        }
+
+        int totalPooledCount() {
+            return textViewPoolCount + boxPoolCount + imagePoolCount
+                + buttonPoolCount + spacerPoolCount + recordPoolCount;
+        }
+
         void clear() {
             java.util.Arrays.fill(textViewPool, 0, textViewPoolCount, null);
             textViewPoolCount = 0;

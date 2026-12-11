@@ -38,11 +38,11 @@
 
   ;; Convert logical points to Q4 fixed-point units (1 pt = 16 Q4).
   (def pt ((n i64)) -> i64
-    (* n 16))
+    (fx* n 16))
 
   ;; Mask integer v modulo power-of-two m into [0, m - 1] without signed-shift UB.
   (def- mask-mod ((v i64) (m i64)) -> i64
-    (mod (+ (mod v m) m) m))
+    (fxmod (fx+ (fxmod v m) m) m))
 
   ;; Mask integer v to low 8 bits [0..255] without signed-shift UB.
   (def- u8-mask ((v i64)) -> i64
@@ -50,24 +50,24 @@
 
   ;; Pack RGBA channels [0..255] into a signed int32_t (sign-extending bit 31).
   (def rgba ((r i64) (g i64) (b i64) (a i64)) -> i64
-    (let ((u (+ (* (u8-mask r) 16777216)
-                (+ (* (u8-mask g) 65536)
-                   (+ (* (u8-mask b) 256) (u8-mask a))))))
-      (if (>= u 2147483648) (- u 4294967296) u)))
+    (let ((u (fx+ (fx* (u8-mask r) 16777216)
+                (fx+ (fx* (u8-mask g) 65536)
+                   (fx+ (fx* (u8-mask b) 256) (u8-mask a))))))
+      (if (>= u 2147483648) (fx- u 4294967296) u)))
 
   ;; Sign-extend raw two's-complement u32 (from AM_EV_PINCH.arg1_u) to signed i32 Q4.
   (def pinch-fx-u32 ((arg1-u i64)) -> i64
     (let ((u (mask-mod arg1-u 4294967296)))
-      (if (>= u 2147483648) (- u 4294967296) u)))
+      (if (>= u 2147483648) (fx- u 4294967296) u)))
 
   ;; Sign-extend a 16-bit unsigned integer into signed int16_t [-32768, 32767].
   (def- i16-sext ((u16 i64)) -> i64
     (let ((u (mask-mod u16 65536)))
-      (if (>= u 32768) (- u 65536) u)))
+      (if (>= u 32768) (fx- u 65536) u)))
 
   ;; Unpack signed int16_t horizontal velocity (pt/s) from AM_EV_PAN.arg1_u.
   (def pan-vx-u32 ((vel-packed i64)) -> i64
-    (i16-sext (mask-mod (/ (mask-mod vel-packed 4294967296) 65536) 65536)))
+    (i16-sext (mask-mod (fx/ (mask-mod vel-packed 4294967296) 65536) 65536)))
 
   ;; Unpack signed int16_t vertical velocity (pt/s) from AM_EV_PAN.arg1_u.
   (def pan-vy-u32 ((vel-packed i64)) -> i64
@@ -75,7 +75,7 @@
 
   ;; Truncating integer division toward zero for positive divisor b (matches C / and am_mob_div_trunc).
   (def- trunc-div ((a i64) (b i64)) -> i64
-    (if (< a 0) (- 0 (/ (- 0 a) b)) (/ a b)))
+    (if (< a 0) (fx- 0 (fx/ (fx- 0 a) b)) (fx/ a b)))
 
   ;; Frozen 91-entry Q16 quarter-wave cosine table: round(cos(k * pi / 180) * 65536), k in 0..90.
   (def- cos-q16-table () -> (vec i64)
@@ -95,20 +95,20 @@
 
   ;; Full-circle Q16 cosine for degree k in [0, 359] via quarter-wave symmetry.
   (def cos-deg-q16 ((k i64)) -> i64
-    (let ((d (mod (+ (mod k 360) 360) 360)))
+    (let ((d (fxmod (fx+ (fxmod k 360) 360) 360)))
       (cond
         ((<= d 90) (cos-q16-quarter d))
-        ((<= d 180) (- 0 (cos-q16-quarter (- 180 d))))
-        ((<= d 270) (- 0 (cos-q16-quarter (- d 180))))
-        (t (cos-q16-quarter (- 360 d))))))
+        ((<= d 180) (fx- 0 (cos-q16-quarter (fx- 180 d))))
+        ((<= d 270) (fx- 0 (cos-q16-quarter (fx- d 180))))
+        (t (cos-q16-quarter (fx- 360 d))))))
 
   ;; Full-circle Q16 sine for degree k in [0, 359] via cos((k + 270) % 360).
   (def sin-deg-q16 ((k i64)) -> i64
-    (cos-deg-q16 (mod (+ k 270) 360)))
+    (cos-deg-q16 (fxmod (fx+ k 270) 360)))
 
   ;; Frozen Q4 fractional-degree interpolation: a + trunc_div((b - a) * f, 16).
   (def interp-q16 ((a-val i64) (b-val i64) (f i64)) -> i64
-    (+ a-val (trunc-div (* (- b-val a-val) f) 16)))
+    (fx+ a-val (trunc-div (fx* (fx- b-val a-val) f) 16)))
 
   ;; Normative fixed-point pinch-anchor solver (ALIEN-UI-DESIGN §2.2.B.3).
   (def pinch-translate-delta ((t0x i64) (t0y i64) (s0 i64) (rot0 i64)
@@ -119,21 +119,21 @@
            (hi0 (p/am-clamp-i64 max-s-q8 16 4096))
            (lo (if (> lo0 hi0) hi0 lo0))
            (hi (if (> lo0 hi0) lo0 hi0))
-           (s-eff (p/am-clamp-i64 (trunc-div (* s0 scale-q8) 256) lo hi))
-           (ux-q5 (trunc-div (+ (* (* 2 s0) dfx) (* (- s0 s-eff) (- (* 2 f0x) w-q4))) 256))
-           (uy-q5 (trunc-div (+ (* (* 2 s0) dfy) (* (- s0 s-eff) (- (* 2 f0y) h-q4))) 256))
-           (a (mod (+ (mod rot0 5760) 5760) 5760))
-           (d (/ a 16))
-           (f (mod a 16))
-           (d1 (mod (+ d 1) 360))
+           (s-eff (p/am-clamp-i64 (trunc-div (fx* s0 scale-q8) 256) lo hi))
+           (ux-q5 (trunc-div (fx+ (fx* (fx* 2 s0) dfx) (fx* (fx- s0 s-eff) (fx- (fx* 2 f0x) w-q4))) 256))
+           (uy-q5 (trunc-div (fx+ (fx* (fx* 2 s0) dfy) (fx* (fx- s0 s-eff) (fx- (fx* 2 f0y) h-q4))) 256))
+           (a (fxmod (fx+ (fxmod rot0 5760) 5760) 5760))
+           (d (fx/ a 16))
+           (f (fxmod a 16))
+           (d1 (fxmod (fx+ d 1) 360))
            (c-q16 (interp-q16 (cos-deg-q16 d) (cos-deg-q16 d1) f))
            (s-q16 (interp-q16 (sin-deg-q16 d) (sin-deg-q16 d1) f))
-           (rx (- (* ux-q5 c-q16) (* uy-q5 s-q16)))
-           (ry (+ (* ux-q5 s-q16) (* uy-q5 c-q16)))
+           (rx (fx- (fx* ux-q5 c-q16) (fx* uy-q5 s-q16)))
+           (ry (fx+ (fx* ux-q5 s-q16) (fx* uy-q5 c-q16)))
            (dtx (trunc-div rx 131072))
            (dty (trunc-div ry 131072))
-           (tx (p/am-clamp-i64 (+ t0x dtx) (p/AM-Q4-COORD-MIN) (p/AM-Q4-COORD-MAX)))
-           (ty (p/am-clamp-i64 (+ t0y dty) (p/AM-Q4-COORD-MIN) (p/AM-Q4-COORD-MAX))))
+           (tx (p/am-clamp-i64 (fx+ t0x dtx) (p/AM-Q4-COORD-MIN) (p/AM-Q4-COORD-MAX)))
+           (ty (p/am-clamp-i64 (fx+ t0y dty) (p/AM-Q4-COORD-MIN) (p/AM-Q4-COORD-MAX))))
       (make-PinchResult s-eff tx ty dtx dty c-q16 s-q16)))
 
   ;; ---------------------------------------------------------------------------
