@@ -961,7 +961,7 @@ test-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-lean
 # bench/verify/audio_rt/AdspCertificates.lean must equal the audio_rt.cert rendering of
 # bench/verify/audio_rt/AdspModel.lean.in byte for byte, bench/verify/audio_rt/AdspHelpers.lean must match
 # the fresh alien-lean extraction of lib/audio_rt/voice_alloc.aln, and AdspCertificates.lean, AdspHelpers.lean,
-# AdspWave345.lean, and AdspPhase2.lean must all pass run_verify.aln --verify-acr-file (0 sorry, every theorem
+# AdspWave345.lean, AdspPhase2.lean, and AdspPhase3.lean must all pass run_verify.aln --verify-acr-file (0 sorry, every theorem
 # axiom-audited, exact Lean 4.36.0) with negative tests. FAILS, exit 1, if lean is missing.
 verify-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -970,6 +970,7 @@ verify-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-le
 	test -f bench/verify/audio_rt/AdspHelpers.lean; \
 	test -f bench/verify/audio_rt/AdspWave345.lean; \
 	test -f bench/verify/audio_rt/AdspPhase2.lean; \
+	test -f bench/verify/audio_rt/AdspPhase3.lean; \
 	build/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean
 
 # Run AlienDW warehouse regression suite.
