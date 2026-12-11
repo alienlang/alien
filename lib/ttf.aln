@@ -731,7 +731,7 @@
   (def ttf-draw-text-buf ((buf !u8-vec) (w i64) (h i64) (clip sc/ClipRect) (lim rp/RasterLimits)
                           (font TtfFont) (text str) (x f64) (y f64) (px-size f64) (paint sc/Paint))
     -> !u8-vec
-    (if (or (fx<= w 0) (fx<= h 0) (fx< (u8-vec-len buf) (fxshl (fx* w h) 2)))
+    (if (or (fx<= w 0) (fx<= h 0) (fx> w (fx/ (fxshr (u8-vec-len buf) 2) h)))
       buf
       (match (ttf-text-path-bounded font text x y px-size (rp/rasterlimits-max-segments lim))
         ((res/Err _) buf)
