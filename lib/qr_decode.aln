@@ -7,31 +7,39 @@
   (import qr_segments :as seg)
   (import reed_solomon :as rs)
 
-  ;; Exposes the unrotated coordinate view without allocating a rotated copy.
-  (def- module-at ((m u8-vec) (n i64) (rot i64) (p i64)) -> i64
+  ;; Exposes the unrotated coordinate view using precomputed magic reciprocal inv = ceil(2^26/n) (zero idiv).
+  (def- module-at-inv ((m u8-vec) (n i64) (inv i64) (rot i64) (p i64)) -> i64
     (if (fx= rot 0) (u8-vec-ref m p)
-      (let* ((x (fxmod p n)) (y (fx/ p n)) (far (fx- n 1)))
+      (let* ((y (fxshr (fx* p inv) 26)) (x (fx- p (fx* y n))) (far (fx- n 1)))
         (u8-vec-ref m (case rot
           ((1) (fx+ (fx* x n) (fx- far y)))
           ((2) (fx- (fx- (fx* n n) 1) p))
           (else (fx+ (fx* (fx- far x) n) y)))))))
+
+  ;; Exposes the unrotated coordinate view without allocating a rotated copy.
+  (def- module-at ((m u8-vec) (n i64) (rot i64) (p i64)) -> i64
+    (if (fx= rot 0) (u8-vec-ref m p)
+      (module-at-inv m n (fx+ (fx/ 67108864 n) 1) rot p)))
 
   ;; Finder cores are three concentric dark/light/dark rectangles.
   (def- finder-bit ((x i64) (y i64)) -> i64
     (if (or (fx= x 0) (fx= x 6) (fx= y 0) (fx= y 6)
             (and (fx>= x 2) (fx<= x 4) (fx>= y 2) (fx<= y 4))) 1 0))
 
-  ;; Scores finder mismatches, leaving margin for partially damaged finder patterns.
-  (def- finder-distance ((m u8-vec) (n i64) (rot i64) (p i64) (i i64) (diff i64)) -> i64
-    (if (fx= i 49) diff
-      (let* ((x (fxmod i 7)) (y (fx/ i 7)) (k (fx+ p (fx+ (fx* y n) x))))
-        (finder-distance m n rot p (fx+ i 1) (fx+ diff (fxxor (module-at m n rot k) (finder-bit x y)))))))
+  ;; Scores finder mismatches with division-free (x, y) loops, leaving margin for damaged finder patterns.
+  (def- finder-distance-xy ((m u8-vec) (n i64) (inv i64) (rot i64) (p i64) (x i64) (y i64) (diff i64)) -> i64
+    (cond
+      ((fx= y 7) diff)
+      ((fx= x 7) (finder-distance-xy m n inv rot (fx+ p n) 0 (fx+ y 1) diff))
+      (t (finder-distance-xy m n inv rot p (fx+ x 1) y
+           (fx+ diff (fxxor (module-at-inv m n inv rot (fx+ p x)) (finder-bit x y)))))))
 
   ;; Tests the three canonical finder corners, not the intentionally empty fourth corner.
   (def- plausible? ((m u8-vec) (n i64) (rot i64)) -> bool
-    (let ((far (fx- n 7)))
-      (and (fx<= (finder-distance m n rot 0 0 0) 10) (fx<= (finder-distance m n rot far 0 0) 10)
-           (fx<= (finder-distance m n rot (fx* far n) 0 0) 10))))
+    (let ((far (fx- n 7)) (inv (fx+ (fx/ 67108864 n) 1)))
+      (and (fx<= (finder-distance-xy m n inv rot 0 0 0 0) 10)
+           (fx<= (finder-distance-xy m n inv rot far 0 0 0) 10)
+           (fx<= (finder-distance-xy m n inv rot (fx* far n) 0 0 0) 10))))
 
   ;; Reads one metadata copy in polynomial-bit order from the oriented input.
   (def- metadata ((m u8-vec) (n i64) (rot i64) (copy i64) (i i64) (ver bool) (w i64)) -> i64
@@ -56,26 +64,29 @@
           (or (fx< (distance (fxxor expected (metadata m n rot 0 17 t 0)) 0) 4)
               (fx< (distance (fxxor expected (metadata m n rot 1 17 t 0)) 0) 4)))))
 
-  ;; Extracts codewords in zigzag order, leaving unprotected remainder bits unused.
-  (def- wire ((m u8-vec) (n i64) (rot i64) (ma i64) (route i32-vec) (i i64) (end i64)
-              (a i64) (out !u8-vec)) -> str
-    (if (fx= i end) (bytes-from-tvec out 0 (fxshr end 3))
-      (let* ((p (i32-vec-ref route i)) (b (fxxor (module-at m n rot p) (mask/qr-mask-bit ma (fxmod p n) (fx/ p n))))
-             (v (fxxor (fxshl a 1) b)) (next (fx+ i 1)))
-        (if (fx= (fxand i 7) 7) (wire m n rot ma route next end 0 (u8-vec-set out (fxshr i 3) v))
-          (wire m n rot ma route next end v out)))))
+  ;; Extracts codewords in zigzag order with zero idiv (out param 0 for PWF, 6 GPRs via packed nmr = n|(ma<<9)|(rot<<12)|(inv<<14)).
+  (def- wire-loop ((out !u8-vec) (m u8-vec) (route i32-vec) (i i64) (end i64) (nmr i64) (a i64)) -> str
+    (if (fx>= i end) (bytes-from-tvec out 0 (fxshr end 3))
+      (let* ((p (i32-vec-ref route i))
+             (n (fxand nmr 511)) (ma (fxand (fxshr nmr 9) 7)) (rot (fxand (fxshr nmr 12) 3)) (inv (fxshr nmr 14))
+             (y (fxshr (fx* p inv) 26)) (x (fx- p (fx* y n)))
+             (mv (if (fx= rot 0) (u8-vec-ref m p) (module-at-inv m n inv rot p)))
+             (v (fxxor (fxshl a 1) (fxxor mv (mask/qr-mask-bit ma x y)))) (next (fx+ i 1)))
+        (if (fx= (fxand i 7) 7)
+          (wire-loop (u8-vec-set out (fxshr i 3) v) m route next end nmr 0)
+          (wire-loop out m route next end nmr v)))))
 
-  ;; Gathers one complete systematic block using the encoder's shared column map.
-  (def- gather ((lay q/QrLayout) (s str) (b i64) (d i64) (n i64) (i i64) (out !u8-vec)) -> str
+  ;; Gathers one complete systematic block using the encoder's shared column map (out param 0 for PWF).
+  (def- gather ((out !u8-vec) (lay q/QrLayout) (s str) (b i64) (d i64) (n i64) (i i64)) -> str
     (if (fx= i n) (bytes-from-tvec out 0 n)
       (let ((p (if (fx< i d) (q/qr-data-slot lay b i) (q/qr-ecc-slot lay b (fx- i d)))))
-        (gather lay s b d n (fx+ i 1) (u8-vec-set out i (byte s p))))))
+        (gather (u8-vec-set out i (byte s p)) lay s b d n (fx+ i 1)))))
 
   ;; Decodes each block and concatenates its corrected data in original order.
   (def- blocks ((lay q/QrLayout) (codec rs/RsCodec) (s str) (b i64) (o !strbuf) (erasures i64-vec)) -> (res/Result str str)
     (if (fx= b (q/qrlayout-blocks lay)) (res/Ok (strbuf-to-str o))
       (let* ((d (q/qr-block-data lay b)) (n (fx+ d (q/qrlayout-ecc lay)))
-             (w (gather lay s b d n 0 (u8-vec-make n 0))))
+             (w (gather (u8-vec-make n 0) lay s b d n 0)))
         (match (rs/rs-decode-with codec w erasures)
           ((res/Err e) (res/Err e))
           ((res/Ok data) (blocks lay codec s (fx+ b 1) (strbuf-push-str! o data) erasures))))))
@@ -83,7 +94,9 @@
   ;; Separates metadata recovery from the bounded layout and codeword allocations.
   (def- read-symbol ((m u8-vec) (n i64) (rot i64) (v i64) (fmt i64) (budget i64)) -> (res/Result str str)
     (let* ((lay (q/qr-layout v (fxshr fmt 3))) (route (q/qr-route lay (q/qr-template v n))) (len (q/qrlayout-total lay))
-           (s (wire m n rot (fxand fmt 7) route 0 (fxshl len 3) 0 (u8-vec-make len 0))))
+           (inv (fx+ (fx/ 67108864 n) 1))
+           (nmr (fx+ n (fx+ (fxshl (fxand fmt 7) 9) (fx+ (fxshl rot 12) (fxshl inv 14)))))
+           (s (wire-loop (u8-vec-make len 0) m route 0 (fxshl len 3) nmr 0)))
       (match (rs/rs-default-codec (q/qrlayout-ecc lay))
         ((res/Err e) (res/Err e))
         ((res/Ok codec)
