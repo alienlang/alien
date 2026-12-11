@@ -233,19 +233,22 @@
   ;; Computes exact tie-averaged Mann-Whitney / trapezoidal ROC-AUC over all accumulated chunks.
   (def metrics-acc-roc-auc ((acc MetricsAcc)) -> (pair sym any)
     (let ((n (metricsacc-count acc)))
-      (if (fx<= n 0)
-        (cons 'err "metrics-acc-roc-auc: empty accumulator")
-        (let* ((pos (metricsacc-pos-sum acc))
-               (neg (f64- (f64 n) pos)))
-          (if (or (num/f64-le pos 0.0) (num/f64-le neg 0.0))
-            (cons 'err "metrics-acc-roc-auc: degenerate single-class labels")
-            (let* ((probs (flatten-chunks (metricsacc-prob-chunks acc) n))
-                   (labels (flatten-chunks (metricsacc-label-chunks acc) n))
-                   (w (f64-vec-make n 1.0))
-                   (auc (ev/weighted-roc-auc probs labels w)))
-              (if (num/f64-finite-p auc)
-                (cons 'ok auc)
-                (cons 'err "metrics-acc-roc-auc: non-finite AUC"))))))))
+      (cond
+        ((fx<= n 0) (cons 'err "metrics-acc-roc-auc: empty accumulator"))
+        ((fx> n 33554432)
+         (cons 'err "metrics-acc-roc-auc: accumulated sample count exceeds 33554432 packed-vector limit"))
+        (t
+         (let* ((pos (metricsacc-pos-sum acc))
+                (neg (f64- (f64 n) pos)))
+           (if (or (num/f64-le pos 0.0) (num/f64-le neg 0.0))
+             (cons 'err "metrics-acc-roc-auc: degenerate single-class labels")
+             (let* ((probs (flatten-chunks (metricsacc-prob-chunks acc) n))
+                    (labels (flatten-chunks (metricsacc-label-chunks acc) n))
+                    (w (f64-vec-make n 1.0))
+                    (auc (ev/weighted-roc-auc probs labels w)))
+               (if (num/f64-finite-p auc)
+                 (cons 'ok auc)
+                 (cons 'err "metrics-acc-roc-auc: non-finite AUC")))))))))
 
   ;; Finalizes count, positive rate, log-loss, base entropy, NE, and ROC-AUC into a MetricsSummary.
   (def metrics-acc-summary ((acc MetricsAcc)) -> (pair sym any)
@@ -735,6 +738,8 @@
                      (shv (map-get-or ent "shape" nil))
                      (offs (map-get-or ent "data_offsets" nil)))
                  (cond
+                   ((not (fx= (map-len ent) 3))
+                    (cons 'err (cat "st-decode: tensor entry must have exactly dtype, shape, and data_offsets: " k)))
                    ((not (and (stringp dt) (fx> (st-dtype-bytes dt) 0)))
                     (cons 'err (cat "st-decode: unsupported dtype for tensor: " k)))
                    ((not (and (vecp shv) (fx<= (len shv) 8)))
@@ -773,30 +778,34 @@
              (cons 'err "st-decode: invalid or out-of-bounds header length"))
             (t
              (let ((hstr (sub img 8 (fx+ 8 hlen))))
-               (if (not (js/valid-utf8-p hstr))
-                 (cons 'err "st-decode: header is not valid UTF-8")
-                 (let ((jr (sj/decode hstr)))
-                   (if (eq (car jr) 'err)
-                     (cons 'err (cat "st-decode: malformed header JSON: " (str (cdr jr))))
-                     (let ((root (cdr jr)))
-                       (if (not (mapp root))
-                         (cons 'err "st-decode: header root must be a JSON object")
-                         (let* ((mraw (map-get-or root "__metadata__" nil))
-                                (mr (cond
-                                      ((null mraw) (cons 'ok (make-map)))
-                                      ((mapp mraw) (parse-meta-loop (map-keys mraw) mraw (make-map)))
-                                      (t (cons 'err "st-decode: __metadata__ must be an object")))))
-                           (if (eq (car mr) 'err)
-                             mr
-                             (let* ((ks (sort-strs (map-keys root)))
-                                    (data-off (fx+ 8 hlen))
-                                    (data-len (fx- n data-off))
-                                    (er (decode-entries-loop ks root img data-off data-len
-                                                             (make-map) nil nil)))
-                               (if (eq (car er) 'err)
-                                 er
-                                 (let ((st (cdr er)))
-                                   (cons 'ok (make-stfile (cdr mr) (at st 0) (at st 1))))))))))))))))))))
+               (cond
+                 ((not (fx= (byte hstr 0) 123))
+                  (cons 'err "st-decode: header must start with '{' at byte 0"))
+                 ((not (js/valid-utf8-p hstr))
+                  (cons 'err "st-decode: header is not valid UTF-8"))
+                 (t
+                  (let ((jr (sj/decode hstr)))
+                    (if (eq (car jr) 'err)
+                      (cons 'err (cat "st-decode: malformed header JSON: " (str (cdr jr))))
+                      (let ((root (cdr jr)))
+                        (if (not (mapp root))
+                          (cons 'err "st-decode: header root must be a JSON object")
+                          (let* ((mraw (map-get-or root "__metadata__" nil))
+                                 (mr (cond
+                                       ((null mraw) (cons 'ok (make-map)))
+                                       ((mapp mraw) (parse-meta-loop (map-keys mraw) mraw (make-map)))
+                                       (t (cons 'err "st-decode: __metadata__ must be an object")))))
+                            (if (eq (car mr) 'err)
+                              mr
+                              (let* ((ks (sort-strs (map-keys root)))
+                                     (data-off (fx+ 8 hlen))
+                                     (data-len (fx- n data-off))
+                                     (er (decode-entries-loop ks root img data-off data-len
+                                                              (make-map) nil nil)))
+                                (if (eq (car er) 'err)
+                                  er
+                                  (let ((st (cdr er)))
+                                    (cons 'ok (make-stfile (cdr mr) (at st 0) (at st 1)))))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Typed Payload Pack / Unpack Helpers (F32, I64, I32)
