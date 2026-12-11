@@ -163,7 +163,12 @@
     (check-reject (list 15 174 240) (dec/MODE-DIRECT))               ;; mfence
     (check-reject (list 243 15 189 193) (dec/MODE-DIRECT))           ;; lzcnt eax, ecx
     (check-reject (list 98 241 124 72 88 193) (dec/MODE-DIRECT))     ;; EVEX AVX-512
-    (check-reject (list 197 252 88 193) (dec/MODE-DIRECT))           ;; VEX.256 YMM
+    (check-reject (list 197 254 88 193) (dec/MODE-DIRECT))           ;; VEX.256 scalar vaddss (L=1 forbidden)
+    (check-reject (list 197 252 119) (dec/MODE-DIRECT))              ;; VEX.256 vzeroupper (#UD)
+    (check-reject (list 197 252 174 20 36) (dec/MODE-DIRECT))        ;; VEX.256 vldmxcsr (#UD)
+    (check-reject (list 196 227 117 25 224 1) (dec/MODE-DIRECT))     ;; vextractf128 non-zero vvvv (#UD)
+    (check-reject (list 196 226 117 24 224) (dec/MODE-DIRECT))       ;; vbroadcastss ymm non-zero vvvv (#UD)
+    (check-reject (list 197 252 88 193) (dec/MODE-SSE2))             ;; VEX.256 YMM rejected in SSE2 mode
     (check-reject (list 72 137 68 36 248) (dec/MODE-DIRECT))         ;; red-zone [rsp - 8]
     ;; Baseline SSE2 mode rejects SSE4.1 `roundss`, VEX, `cpuid`, `mfence`, `lock`!
     (check-reject (list 102 15 58 10 192 0) (dec/MODE-SSE2))         ;; roundss xmm0, xmm0, 0
@@ -273,7 +278,27 @@
     (check-dec-ok (enc/x-vbroadcastss-rm (enc/buf-new) 4 (enc/RBX) 64) (dec/OP-VSHUF) 4 3 64)
     (check-dec-ok (enc/x-vbroadcastss-rip (enc/buf-new) 5 "Lx64_c32_3f800000") (dec/OP-VSHUF) 4 -2 0)
     (check-dec-ok (enc/x-vucomi-rm (enc/buf-new) 0 11 (enc/RSP) 128) (dec/OP-VUCOMI) 4 4 128)
-    (check-dec-ok (enc/x-vpermilps-rm (enc/buf-new) 1 (enc/RSP) 256 2) (dec/OP-VSHUF) 16 4 256)))
+    (check-dec-ok (enc/x-vpermilps-rm (enc/buf-new) 1 (enc/RSP) 256 2) (dec/OP-VSHUF) 16 4 256)
+    ;; 256-bit YMM (`VEX.L=1`) memory & register round-trips with exact 32B/16B/4B widths
+    (check-dec-ok (enc/x-vmov256-rm (enc/buf-new) 16 4 (enc/RBX) 256) (dec/OP-VMOV) 32 3 256)
+    (check-dec-ok (enc/x-vmov256-mr (enc/buf-new) 16 (enc/RSP) 128 12) (dec/OP-VMOV) 32 4 128)
+    (check-dec-ok (enc/x-vfp256-rm (enc/buf-new) 0 88 4 5 (enc/RSP) 160) (dec/OP-VFP) 32 4 160)
+    (check-dec-ok (enc/x-vfma256-rm (enc/buf-new) 184 4 5 (enc/RBX) 384) (dec/OP-VFMA) 32 3 384)
+    (check-dec-ok (enc/x-vfma256-rip (enc/buf-new) 184 4 5 "Lx64_c32_3f800000") (dec/OP-VFMA) 32 -2 0)
+    (check-dec-ok (enc/x-vcmp256-rip (enc/buf-new) 0 2 4 "Lx64_c32_3f800000" 0) (dec/OP-VCMP) 32 -2 0)
+    (check-dec-ok (enc/x-vblendv256-rip (enc/buf-new) nil 4 5 "Lx64_c32_3f800000" 2) (dec/OP-VBLEND) 32 -2 0)
+    (check-dec-ok (enc/x-vint256-rip (enc/buf-new) 1 219 2 4 "Lx64_abs_f32") (dec/OP-VINT) 32 -2 0)
+    (check-dec-ok (enc/x-vbroadcastss256-rip (enc/buf-new) 4 "Lx64_c32_3f800000") (dec/OP-VSHUF) 4 -2 0)
+    ;; Golden bytes for 256-bit YMM shuffles/extract/insert/wavefront shift
+    (check-insn (enc/x-vmov256-rr (enc/buf-new) 4 5) (list 197 252 40 229) (dec/OP-VMOV))
+    (check-insn (enc/x-vfp256-rr (enc/buf-new) 0 88 4 5 6) (list 197 212 88 230) (dec/OP-VFP))
+    (check-insn (enc/x-vfma256-rr (enc/buf-new) 184 4 5 6) (list 196 226 85 184 230) (dec/OP-VFMA))
+    (check-insn (enc/x-vextractf128-rr (enc/buf-new) 0 12 1) (list 196 99 125 25 224 1) (dec/OP-VSHUF))
+    (check-insn (enc/x-vinsertf128-rr (enc/buf-new) 4 5 0 1) (list 196 227 85 24 224 1) (dec/OP-VSHUF))
+    (check-insn (enc/x-vpermilps256 (enc/buf-new) 4 5 144) (list 196 227 125 4 229 144) (dec/OP-VSHUF))
+    (check-insn (enc/x-vperm2f128 (enc/buf-new) 0 13 13 8) (list 196 195 21 6 197 8) (dec/OP-VSHUF))
+    (check-insn (enc/x-vpalignr256 (enc/buf-new) 13 13 0 12) (list 196 99 21 15 232 12) (dec/OP-VSHUF))
+    (check-insn (enc/x-vblendps256 (enc/buf-new) 13 13 0 1) (list 196 99 21 12 232 1) (dec/OP-VSHUF))))
 
 ;; Entry point: returns 0 on full pass, or bitmask of failed tests.
 (def main () -> i64
