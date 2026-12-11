@@ -21,6 +21,8 @@ extern int64_t s1_ba_release_admit(const uint8_t *args, int64_t args_len);
 extern int64_t s1_handoff_b13_check(const uint8_t *buf, int64_t buf_len);
 extern int64_t s1_secret_page_b13_check(const uint8_t *buf, int64_t buf_len);
 extern int64_t s1_scrub_allowlist_ok(const uint8_t *tbl, int64_t tbl_len);
+extern int64_t s1_m5_recovery_bcb_reset_ok(const uint8_t *buf, int64_t buf_len, int64_t mode, int64_t target);
+extern int64_t s1_m5_aospv2_rollover_step(int64_t ver, int64_t cur_gen, int64_t pend_gen, int64_t done_mask, int64_t idx);
 
 /* Assembly primitives (examples/alien_os/boot_stage1/stage1_kvm_entry.S) */
 extern uint64_t tpm_retire_buffers(uint64_t crb_data_phys, uint64_t len);
@@ -61,10 +63,12 @@ typedef struct {
     uint8_t  mirror_b[128];
     int64_t  release_admit_args[18]; /* 144 B packed for s1_ba_release_admit */
     uint64_t boot_count;
-    uint32_t mode;                   /* 1=VENDOR, 2=SELF-HOSTED */
+    uint32_t mode;                   /* 1=VENDOR, 2=SELF-HOSTED, 3=RECOVERY */
     uint32_t force_recovery;
     uint32_t tamper_handoff;
     uint32_t tamper_dup_secret;
+    uint32_t m5_test_mode;           /* 0=normal, 1=K8 M5c recovery BCB-RESET, 2=K9 M5c AOSPV2 rollover */
+    uint8_t  m5_reimage_b[128];      /* K8 Slot-B re-image AOSC fixture (flags=4, active=1, Slot B PENDING tries=1) */
 } BootMedia;
 
 /* Low-level COM1 serial output (0x3F8) */
@@ -198,6 +202,7 @@ void kernel_entry(uint64_t handoff_phys, uint64_t secret_phys) {
     uint64_t peak_mem = rd_le64(h + 48);
     uint64_t flags = rd_le64(h + 56);
     uint64_t mirror = rd_le64(h + 64);
+    uint64_t m5_tag = rd_le64(h + 72);
     uint64_t pcr12_closed = (flags & 1ULL) ? 1ULL : 0ULL;
     uint64_t all_ok = (scrub_ok && crb_retired && handoff_ok && pcr12_closed && peak_mem >= 131072ULL && peak_mem <= 458752ULL);
 
@@ -215,6 +220,8 @@ void kernel_entry(uint64_t handoff_phys, uint64_t secret_phys) {
     k_put_u64(scrub_ok);
     k_puts(" handoff_ok=");
     k_put_u64(handoff_ok);
+    if (m5_tag == 1ULL) k_puts(" m5_k8_ok=1");
+    else if (m5_tag == 2ULL) k_puts(" m5_k9_ok=1");
     k_puts("\n");
 
     for (;;) __asm__ volatile("hlt");
@@ -277,6 +284,68 @@ void stage1_main(uint64_t media_phys) {
     if (s1_ba_release_admit(admit_args, 144) != 1) {
         fail_retire_and_report("BPK_KVM_STAGE1 status=DENY_ROLLBACK\n");
         return;
+    }
+
+    /* Step 3b (Wave M7 K8/K9): Exercise compiled Typed Alien-S M5c leaves + strict negatives inside bare-metal Stage 1 */
+    uint64_t m5_done_tag = 0ULL;
+    if (bm->m5_test_mode == 1u) {
+        /* K8: MODE-RECOVERY(3) BCB-RESET(flags=4) PENDING(1) tries=1 on BOTH Slot A (win) & Slot B (m5_reimage_b),
+         * plus isolated single-field CRC-valid negatives (flags!=4, tries!=1, st!=1, mode!=3, wrong target, target>=2)! */
+        uint8_t *reb = s1_alloc(128);
+        uint8_t *mut = s1_alloc(128);
+        if (!reb || !mut) { fail_retire_and_report("BPK_KVM_STAGE1 status=OOM\n"); return; }
+        for (int i = 0; i < 128; i++) reb[i] = bm->m5_reimage_b[i];
+        int single_neg_ok = 1;
+        /* (a) Isolated flags=0 with PENDING tries=1 & valid CRC */
+        for (int i = 0; i < 128; i++) mut[i] = win[i];
+        mut[6] = 0u; mut[7] = 0u; wr_le32(mut + 124, (uint32_t)s1_crc32c(mut, 128, 124));
+        if (s1_aosc_valid(mut, 128) != 0 || s1_m5_recovery_bcb_reset_ok(mut, 128, 3, 0) != 0) single_neg_ok = 0;
+        /* (b) Isolated tries=2 with flags=4 PENDING & valid CRC */
+        for (int i = 0; i < 128; i++) mut[i] = win[i];
+        mut[26] = 2u; wr_le32(mut + 124, (uint32_t)s1_crc32c(mut, 128, 124));
+        if (s1_aosc_valid(mut, 128) != 0 || s1_m5_recovery_bcb_reset_ok(mut, 128, 3, 0) != 0) single_neg_ok = 0;
+        /* (c) Isolated state=2(GOOD) with flags=4 tries=1 & valid CRC */
+        for (int i = 0; i < 128; i++) mut[i] = win[i];
+        mut[25] = 2u; wr_le32(mut + 124, (uint32_t)s1_crc32c(mut, 128, 124));
+        if (s1_aosc_valid(mut, 128) != 0 || s1_m5_recovery_bcb_reset_ok(mut, 128, 3, 0) != 0) single_neg_ok = 0;
+        if (!single_neg_ok || choice != 2 ||
+            s1_m5_recovery_bcb_reset_ok(win, 128, 3, 0) != 1 ||
+            s1_m5_recovery_bcb_reset_ok(reb, 128, 3, 1) != 1 ||
+            s1_m5_recovery_bcb_reset_ok(win, 128, 1, 0) != 0 ||
+            s1_m5_recovery_bcb_reset_ok(win, 128, 3, 1) != 0 ||
+            s1_m5_recovery_bcb_reset_ok(win, 128, 3, 2) != 0) {
+            fail_retire_and_report("BPK_KVM_STAGE1 status=M5_REC_FAIL\n");
+            return;
+        }
+        m5_done_tag = 1ULL;
+    } else if (bm->m5_test_mode == 2u) {
+        /* K9: Pure AOSPV2 rollover bitmap leaf: AOSPV1 -> -2, ALL 7 bounds guards -> -1 (incl. BA-MAX-ID & mask=-1),
+         * sparse bit 13 -> exact 8192, idempotent repeat, & full 19-index convergence -> 524287 (0x7FFFF)! */
+        if (s1_m5_aospv2_rollover_step(1, 1, 2, 0, 0) != -2 ||
+            s1_m5_aospv2_rollover_step(2, 0, 1, 0, 0) != -1 ||
+            s1_m5_aospv2_rollover_step(2, 4503599627370495LL, 4503599627370496LL, 0, 0) != -1 ||
+            s1_m5_aospv2_rollover_step(2, 1, 3, 0, 0) != -1 ||
+            s1_m5_aospv2_rollover_step(2, 1, 2, -1, 0) != -1 ||
+            s1_m5_aospv2_rollover_step(2, 1, 2, 524288, 0) != -1 ||
+            s1_m5_aospv2_rollover_step(2, 1, 2, 0, -1) != -1 ||
+            s1_m5_aospv2_rollover_step(2, 1, 2, 0, 19) != -1 ||
+            s1_m5_aospv2_rollover_step(2, 1, 2, 0, 13) != 8192) {
+            fail_retire_and_report("BPK_KVM_STAGE1 status=M5_ROLL_NEG_FAIL\n");
+            return;
+        }
+        int64_t mask = 0;
+        for (int64_t k = 0; k < 9; k++) mask = s1_m5_aospv2_rollover_step(2, 1, 2, mask, k);
+        int64_t dup_m = s1_m5_aospv2_rollover_step(2, 1, 2, mask, 8);
+        if (dup_m != mask || mask != 511) {
+            fail_retire_and_report("BPK_KVM_STAGE1 status=M5_ROLL_CUT_FAIL\n");
+            return;
+        }
+        for (int64_t k = 9; k < 19; k++) mask = s1_m5_aospv2_rollover_step(2, 1, 2, mask, k);
+        if (mask != 524287) {
+            fail_retire_and_report("BPK_KVM_STAGE1 status=M5_ROLL_DONE_FAIL\n");
+            return;
+        }
+        m5_done_tag = 2ULL;
     }
 
     /* Step 4: Live TCG libtpms TPM 2.0 CRB MMIO (0xFED40000): GetRandom(32) + immediate retire, PCR_Read(12), PCR_Extend(12) */
@@ -374,6 +443,16 @@ void stage1_main(uint64_t media_phys) {
     wr_le64(h + 48, 131072ULL); /* placeholder for pre-sample validation check */
     wr_le64(h + 56, 3ULL); /* bit 0 = pcr12_closed, bit 1 = crb_retired */
     wr_le64(h + 64, (uint64_t)mirror);
+    wr_le64(h + 72, m5_done_tag);
+    /* In K8, also prove s1_handoff_b13_check rejects mismatched (mode=3, choice=0) before passing real choice=2! */
+    if (bm->m5_test_mode == 1u) {
+        wr_le64(h + 8, 0ULL);
+        if (s1_handoff_b13_check(h, 80) != 0) {
+            fail_retire_and_report("BPK_KVM_STAGE1 status=M5_BAD_MODE_CHOICE_ACCEPTED\n");
+            return;
+        }
+        wr_le64(h + 8, (uint64_t)choice);
+    }
 
     /* Validate SPINE-9 (m) scrub vs allowlist disjointness, B.13 header/fixture & B.13 Secret Page BEFORE sampling stack watermark */
     wr_le64(allow_tbl + 0,  S1_SCRUB_BASE);      wr_le64(allow_tbl + 8,  S1_SCRUB_LEN);
