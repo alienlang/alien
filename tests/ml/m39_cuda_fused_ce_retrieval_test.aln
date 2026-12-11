@@ -10,8 +10,8 @@
 ;;;            z_loss, ignore_index, all-ignored, mean/sum, cgraph=0 & 1, 0 handle leaks.
 ;;;   Gate 2b: A/B/A CUDA Graph replay (cgraph=1, captures==1, replays>=2, A1 & B parity, B!=A1 &
 ;;;            raw-byte A2==A1 on all 6 outputs, distinct handles, 0 leaks).
-;;;   Gate 2c: Live CUDA 719 / ERR_SESSION_POISONED device trap guards (OOB/neg target, bad inv_temp,
-;;;            bad softcap, bad blockDim, bad gridDim).
+;;;   Gate 2c: Live device trap guards with positive controls (count OOB target, count bad gridDim,
+;;;            ce_bwd bad inv_temp).
 
 (import ml.cuda_fused_ce_retrieval :as fcer)
 (import ml.runtime :as rt)
@@ -505,6 +505,7 @@
          (pinfo (str (unwrap "pi" (rt/rt-plan-info sess pid)))))
     (assert-true (cat "2b cgraph=1: " pinfo) (fx>= (string-find pinfo "cgraph=1" 0) 0))
     (assert-true (cat "2b captures=1: " pinfo) (fx>= (string-find pinfo "captures=1" 0) 0))
+    (assert-true (cat "2b replays=2: " pinfo) (fx>= (string-find pinfo "replays=2" 0) 0))
     (assert-true "2b B!=A1 0" (not (equal (at b1 0) (at a1 0))))
     (assert-true "2b B!=A1 1" (not (equal (at b1 1) (at a1 1))))
     (assert-true "2b B!=A1 2" (not (equal (at b1 2) (at a1 2))))
@@ -575,8 +576,30 @@
       (print "[PASS] Gate 2c: live device trap guards with positive controls (count OOB target, count bad gridDim, ce_bwd bad inv_temp)\n")
       t)))
 
+;; Check fully masked (-inf) logits via logq = +1e35 produces zero NaNs in d_logits (Opus R2 MED-1).
+(def- check-masked-row! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((c (fcer/make-fusedceretrievalcfg 'f32 2 0 16 0 'mean -100 1.0 0.0 0.0 1.0 nil t))
+         (hlog (upload-dt! sess 'f32 (f32-vec-make 32 0.0)))
+         (htgt (unwrap "mt" (rt/rt-upload-i32 sess (i32-vec-make 2 0))))
+         (hlq (upload-dt! sess 'f32 (f32-vec-make 16 (f64* 1.0e38 1.0e10))))
+         (ks (fcer/fcer-logits-input-keys c))
+         (h (unwrap "mc" (fcer/fcer-logits-plan-compile!
+                           (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                           (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                           c (param-refs ks 0 (map)) (len ks))))
+         (outs (unwrap "mr" (fcer/fcer-plan-run!
+                              (lambda ((pid i64) (is (list i64)) (ds (list i64))) (rt/rt-plan-run sess pid is ds))
+                              h (list hlog htgt hlq) nil)))
+         (dz (dl-dt! sess 'f32 (at outs 3))))
+    (assert-true "masked row dz[0] finite" (finite-p (f32-vec-ref dz 0)))
+    (assert-true "masked row dz[1] == 0" (f64< (f64-abs (f32-vec-ref dz 1)) 1.0e-6))
+    (free-list! sess outs) (free-list! sess (list hlog htgt hlq))
+    (unwrap "pf" (fcer/fcer-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) h))
+    (assert-true "masked row 0-leaks" (fx= (live-handles! sess) 0))))
+
 (def- run-live-gpu! () -> bool (!io !fs !exec !net !try)
   (let* ((sess (unwrap "start" (rt/rt-start (sh/getenv-or "ALIEN_ML_RT" "ext/ml/build/alien-ml-rt") "cuda")))
+         (_cm (check-masked-row! sess))
          (_c0 (check-logits-case! sess "bf16_logits_full_cg0"
                 (fcer/make-fusedceretrievalcfg 'bf16 32 0 130 0 'mean -100 1.4 20.0 0.1 1e-4 t t) nil))
          (_t00 (check-train-case! sess "bf16_train_cg0"
