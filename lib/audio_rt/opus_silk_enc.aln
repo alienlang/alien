@@ -79,13 +79,16 @@
   (def- wrap-s32 ((x i64)) -> i64
     (fx- (fxand (fx+ x 2147483648) 4294967295) 2147483648))
 
-  ;; Local inlineable `silk_SAT16`, `silk_RSHIFT_ROUND` (`sh >= 2`), `silk_RAND`, and `silk_SMULWW`.
+  ;; Local inlineable `silk_SAT16` clamp to `[-32768, 32767]`.
   (def- sat16-fast ((x i64)) -> i64
     (cond ((fx> x 32767) 32767) ((fx< x -32768) -32768) (t x)))
+  ;; Local inlineable `silk_RSHIFT_ROUND` (`sh >= 2`).
   (def- rshift-round-fast ((a i64) (sh i64)) -> i64
     (fxshr (fx+ (fxshr a (fx- sh 1)) 1) 1))
+  ;; Local inlineable `silk_RAND` 32-bit LCG step.
   (def- rand-fast ((seed i64)) -> i64
     (wrap-s32 (fx+ 907633515 (fx* seed 196314165))))
+  ;; Local inlineable `silk_SMULWW` `(a * b) >> 16` wrapped to s32.
   (def- smulww-fast ((a i64) (b i64)) -> i64
     (let* ((ah (fxshr a 16)) (al (fxand a 65535))
            (bh (fxshr b 16)) (bl (fxand b 65535)))
@@ -322,7 +325,7 @@
   (def- fill-uniform-nlsf ((k i64) (d i64) (dst !i64-vec)) -> i64-vec
     (if (fx>= k d) dst (fill-uniform-nlsf (fx+ k 1) d (i64-vec-set dst k (fx/ (fx* (fx+ k 1) 32768) (fx+ d 1))))))
 
-  ;; Refine `w = acos(xr)` from initial guess `w0` using 2 safeguarded Newton steps (exact to `< 1e-10`).
+  ;; Refine `w = acos(xr)` from initial grid guess `w0` using 2 safeguarded Newton steps.
   (def- acos-newton ((xr f64) (w0 f64)) -> f64
     (let* ((s0 (mp/sin w0))
            (w1 (if (f64> (fabs s0) 1e-6) (f64+ w0 (f64/ (f64- (mp/cos w0) xr) s0)) w0))
@@ -818,7 +821,7 @@
                   (values 1 0 0 0 (i64-vec-make nb 0) (i64-vec-make (fx* nb 5) 0) z-pl))))
             (values 1 0 0 0 (i64-vec-make nb 0) (i64-vec-make (fx* nb 5) 0) z-pl))))))
 
-  ;; Closed-loop noise-shaped LPC+LTP quantization for one subframe (`i = 0..slen-1`, 100% leaf loop, Q12 integer noise shaping).
+  ;; Closed-loop noise-shaped LPC+LTP quantization for one subframe (`i = 0..slen-1`, 100% leaf loop, Q20 integer noise shaping).
   (def- nsq-subfr-loop ((in i64-vec) (base i64) (a i64-vec) (a-sh i64-vec) (ord i64) (sig i64)
                         (b-q14 i64-vec) (b-off i64) (lag i64) (gain-q10 i64) (inv-g f64) (off-q14 i64)
                         (i i64) (slen i64) (s-idx i64) (seed i64)
