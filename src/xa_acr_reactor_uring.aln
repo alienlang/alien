@@ -433,7 +433,7 @@
       (if (!= (load i64 (i64->ptr r) 232) 0) (ret 1))
       (let ((rc i64 (call "rt_acr_sys_io_uring_register" (load i64 (i64->ptr r) 0) 12 0 0)))
         (if (< rc 0) (progn (store-rel i64 (i64->ptr r) 216 1) (ret 0))))
-      (store i64 (i64->ptr r) 232 1)
+      (store-rel i64 (i64->ptr r) 232 1)
       (ret 1))
     ))
 
@@ -621,8 +621,18 @@
         (ret (if (and (!= cw 0) (== (+ (load i64 (i64->ptr cw) 72) 1) (load i64 (i64->ptr sb) 64))) 1 0))))
 
     ;; Wake the owner in or before its kernel reactor wait (EAGAIN: already readable; EINTR: retry).
+    ;; Also wake a worker sleeping in futex mode (smode == 1) when its cold ring receives a kick.
     (routine "rt_acr_uring_kick" ((sb i64)) -> ()
       (attrs noguard)
+      (let ((owner i64 (load i64 (i64->ptr sb) 64)))
+        (if (!= owner 0)
+          (let ((warr i64 (load-acq i64 (i64->ptr (sym-addr "acr_workers_ptr")) 0)))
+            (if (!= warr 0)
+              (let ((target i64 (+ warr (* (- owner 1) 192))))
+                (fence)
+                (if (== (load-acq i64 (i64->ptr target) 176) 1)
+                  (let ((mode i64 (call "rt_acr_claim_worker_wake_ex" target)))
+                    (if (!= mode 0) (call-void "rt_acr_signal_worker" target mode)))))))))
       (let ((one ptr (alloca 8)) (fd i64 (load i64 (i64->ptr sb) 16)))
         (store i64 one 0 1)
         (let ((rc i64 (sys write fd (ptr->i64 one) 8)))
@@ -973,15 +983,19 @@
             (load-acq i32 (i64->ptr (load i64 (i64->ptr r) 56)) 0))))
       (store i64 (i64->ptr r) 4112 0))
 
-    ;; After productive traffic, give the next edge a short chance to arrive before sleeping.
+    ;; After productive traffic, give the next edge a brief inline check before sleeping.
     ;; An idle or timed-out ring earns no more spin until it posts another socket completion.
     (routine "rt_acr_uring_spin" ((r i64) (ns i64)) -> ()
       (attrs noguard)
       (if (or (== (load i64 (i64->ptr r) 272) 0) (and (>= ns 0) (< ns 50000))) (ret))
       (store i64 (i64->ptr r) 272 0)
-      (let ((i i64 0))
-        (while (and (< i 32) (== (call "rt_acr_uring_cq_ready" r) 0)
-                    (== (call "rt_acr_uring_needs_enter" r) 0))
+      (let ((ch ptr (i64->ptr (load i64 (i64->ptr r) 96)))
+            (ct ptr (i64->ptr (load i64 (i64->ptr r) 104)))
+            (sqf ptr (i64->ptr (load i64 (i64->ptr r) 168)))
+            (i i64 0))
+        (while (and (< i 8)
+                    (== (load i32 ch 0) (load-acq i32 ct 0))
+                    (== (and (zext i64 (load-acq i32 sqf 0)) 6) 0))
           (spin-hint)
           (set! i (+ i 1)))))
 
@@ -1041,6 +1055,54 @@
         (ret wake)))
     ))
 
+;; Emit hit-adaptive zero-syscall micro-recheck for active green actors parking on an inline io_uring shard.
+(def- xa-acr-reactor-uring-repoll-routines ()
+  '(
+    ;; Hit-adaptive zero-syscall io_uring recheck mirroring rt_acr_reactor_epoll_repoll: polls the mmap'd CQ tail
+    ;; and SQ flags (SQ_TASKRUN | SQ_CQ_OVERFLOW) directly in L1 cache while an active green actor (self_act != 0)
+    ;; parks on its own healthy ring with an empty runq. Shares the per-worker budget (0..3) at sched TC+128088
+    ;; and 1-in-16 re-probe counter at +128096: hits stay armed and flush deferred task work via one non-blocking
+    ;; GETEVENTS enter (zero OS sleep), while misses disarm immediately so idle sockets burn ~0% spin CPU.
+    (routine "rt_acr_uring_repoll" ((w i64) (r i64) (self_act i64)) -> (i64)
+      (attrs noguard)
+      (let* ((stc i64 (load i64 (i64->ptr w) 48))
+             (bud i64 (load i64 (i64->ptr (+ stc 128088)) 0)))
+        (if (<= bud 0)
+          (let ((pc i64 (+ (load i64 (i64->ptr (+ stc 128096)) 0) 1)))
+            (store i64 (i64->ptr (+ stc 128096)) 0 pc)
+            (if (!= (and pc 15) 0) (ret 0))
+            (set! bud 2)))
+        (let ((ch ptr (i64->ptr (load i64 (i64->ptr r) 96)))
+              (ct ptr (i64->ptr (load i64 (i64->ptr r) 104)))
+              (sqf ptr (i64->ptr (load i64 (i64->ptr r) 168)))
+              (round i64 0))
+          (while (< round bud)
+            (impl (acr-lib (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_lib_stopping")) 0) 0) (ret 0))))
+            (let ((s i64 0))
+              (while (< s 24)
+                (if (or (!= (load-acq i64 (i64->ptr w) 8) 0)
+                        (!= (load-acq i64 (i64->ptr w) 80) 0)
+                        (> (load i64 (i64->ptr (+ stc 128064)) 0) (load i64 (i64->ptr (+ stc 128072)) 0))
+                        (!= (load-acq i64 (i64->ptr self_act) 216) 0)
+                        (== (load-acq i64 (i64->ptr self_act) 192) 2))
+                  (ret 0))
+                (let ((cqr i64 (if (!= (load i32 ch 0) (load-acq i32 ct 0)) 1 0))
+                      (ne i64 (and (zext i64 (load-acq i32 sqf 0)) 6)))
+                  (if (or (!= cqr 0) (!= ne 0))
+                    (progn
+                      (store i64 (i64->ptr (+ stc 128088)) 0 (if (< bud 3) (+ bud 1) 3))
+                      (if (== cqr 0) (call-void "rt_acr_uring_wait" r 0))
+                      (ret 1))))
+                (spin-hint)
+                (spin-hint)
+                (spin-hint)
+                (spin-hint)
+                (set! s (+ s 1))))
+            (set! round (+ round 1))))
+        (store i64 (i64->ptr (+ stc 128088)) 0 0)
+        (ret 0)))
+    ))
+
 ;; Emit the worker inline poll, cancel slots, SQE fill and waiter token lookup.
 (def- xa-acr-reactor-uring-inline-routines ()
   '(
@@ -1058,8 +1120,13 @@
                  (== (call "rt_acr_uring_cq_ready" r) 0))
           (progn
             (if (!= ns 0) (call-void "rt_acr_uring_spin" r ns))
+            ;; When SQ_TASKRUN / SQ_CQ_OVERFLOW is already set, drain via one zero-timeout GETEVENTS enter
+            ;; (no EXT_ARG / kernel hrtimer) before considering a blocking wait.
+            (if (and (== (call "rt_acr_uring_cq_ready" r) 0)
+                     (!= (call "rt_acr_uring_needs_enter" r) 0))
+              (call-void "rt_acr_uring_wait" r 0))
             (if (== (call "rt_acr_uring_cq_ready" r) 0)
-              (if (or (!= ns 0) (!= (call "rt_acr_uring_needs_enter" r) 0))
+              (if (!= ns 0)
                 (call-void "rt_acr_uring_wait" r ns)
                 (ret 0)))
             (if (and (== (call "rt_acr_uring_cq_ready" r) 0)
@@ -1113,13 +1180,20 @@
           ;; Deferred task work left by a submit-only flush runs in a GETEVENTS enter outside sb.
           (if (or (== own 0) (!= pass 0) (and (!= wake 0) (== (call "rt_acr_uring_needs_enter" r) 0))) (ret wake))
           (if (!= wake 0) (set! may_wait 0))
+          (if (and (== (call "rt_acr_uring_cq_ready" r) 0)
+                   (!= (call "rt_acr_uring_needs_enter" r) 0))
+            (call-void "rt_acr_uring_wait" r 0))
           (if (== (call "rt_acr_uring_cq_ready" r) 0)
-            (if (or (!= may_wait 0) (!= (call "rt_acr_uring_needs_enter" r) 0))
+            (if (!= may_wait 0)
               (call-void "rt_acr_uring_wait" r may_wait)
               (ret wake)))
           (set! pass 1))
         (ret wake)))
+    ))
 
+;; Emit cancel slot lookup, SQE encoding and waiter token allocation.
+(def- xa-acr-reactor-uring-token-routines ()
+  '(
     ;; Find the link that owns a cancelled token, or zero if no cancellation reserves it.
     (routine "rt_acr_uring_cancel_slot" ((r i64) (id i64)) -> (i64)
       (attrs noguard)
@@ -1212,12 +1286,14 @@
                   (if (< (call "rt_acr_reactor_heap_push" sb cur) 0)
                     (progn
                       (call-void "rt_acr_reactor_unlink_locked" whd cur)
+                      (if (== (load i64 (i64->ptr cur) 112) 2) (call-void "rt_acr_uring_writer_left_locked" sb cur))
                       (store i64 (i64->ptr cur) 48 0)
                       (store i64 (i64->ptr cur) 0 wake)
                       (set! wake cur))))
                 (progn
                   (store i64 (i64->ptr cur) 144 0)
                   (call-void "rt_acr_reactor_unlink_locked" whd cur)
+                  (if (== (load i64 (i64->ptr cur) 112) 2) (call-void "rt_acr_uring_writer_left_locked" sb cur))
                   (store i64 (i64->ptr cur) 48 0)
                   (store i64 (i64->ptr cur) 0 wake)
                   (set! wake cur))))
@@ -1510,7 +1586,9 @@
       (xa-acr-reactor-uring-watch-routines)
       (xa-acr-reactor-uring-harvest-routines)
       (xa-acr-reactor-uring-wait-routines)
+      (xa-acr-reactor-uring-repoll-routines)
       (xa-acr-reactor-uring-inline-routines)
+      (xa-acr-reactor-uring-token-routines)
       (xa-acr-reactor-expire-routines)
       (xa-acr-reactor-uring-stage-routines)
       (xa-acr-reactor-uring-entry-routines))))
