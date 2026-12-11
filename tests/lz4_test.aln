@@ -138,9 +138,21 @@
          (reject "extension without final token" (l/block-decompress (cat head (bytes-byte 0))) "lz4: missing final literal sequence")
          (reject "unterminated match extension" (l/block-decompress (cat head (bytes-byte 255))) "lz4: truncated match length"))))
 
+;; Verifies independent blocks reject cross-block backrefs while linked blocks accept valid ones.
+(def- block-independence-bounds () -> bool
+  (let* ((hc-ind (fxand (fxshr (l/xxh32 (hex "6040")) 8) 255))
+         (hc-lnk (fxand (fxshr (l/xxh32 (hex "4040")) 8) 255))
+         (b1 (cat (hex "08000080") "ABCDEFGH"))
+         (b2-body (cat (hex "00040080") "12345678"))
+         (b2 (cat (bytes-byte (len b2-body)) (hex "000000") b2-body))
+         (fr-ind (cat (hex "04224d186040") (bytes-byte hc-ind) b1 b2 (hex "00000000")))
+         (fr-lnk (cat (hex "04224d184040") (bytes-byte hc-lnk) b1 b2 (hex "00000000"))))
+    (and (reject "independent block cross-boundary backref" (l/frame-decompress fr-ind) "lz4: invalid match offset")
+         (expect "linked block cross-boundary backref" (l/frame-decompress fr-lnk) "ABCDEFGHEFGH12345678"))))
+
 ;; Tests independent XXH32 vectors, raw and framed decode, error paths, and the greedy encoder.
 (def main () -> str
-  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (xxh32-margins) (round-trip "") (round-trip (hex "00"))
+  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (xxh32-margins) (round-trip "") (round-trip (hex "00"))
            (round-trip (hex "00ffaa30313233343500ffaa30313233343500ffaa30313233343500ffaa30313233343521"))
            (fx= (l/xxh32 "") 46947589) (fx= (l/xxh32 "hello") 4211111929))
     "ALL_TESTS_PASSED lz4" "FAIL lz4"))
