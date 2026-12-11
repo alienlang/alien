@@ -243,6 +243,7 @@ function xacCompilerModules() {
     "xa_comp_mod_m4b.aln",
     "xa_comp_mod_m4b_b.aln",
     "xa_comp_mod_obj.aln",
+    "xa_comp_mod_freestanding.aln",
     "xa_comp_modscope.aln",
     "xa_comp_word.aln",
     "xa_comp_aead_x64.aln",
@@ -321,6 +322,10 @@ function xacFlagForKey(opts, k) {
     return "--link-lib";
   } else if (al_equal(k, "link-dirs-rev")) {
     return "--link-dir";
+  } else if (al_equal(k, "quoted-defs-rev")) {
+    return "--quoted-def";
+  } else if (al_equal(k, "sources-rev")) {
+    return "--source";
   } else if (al_equal(k, "a64-lse")) {
     if (al_equal((opts.get("a64-lse") ?? null), "off")) {
       return "--no-a64-lse";
@@ -495,6 +500,8 @@ function xacCheckOnlyConflictErr(opts) {
 function xacDispatchSt(opts, selfDir, t0, fileSt) {
   if (al_truthy((opts.get("help") ?? null))) {
     return xacPrintHelp();
+  } else if ((al_truthy(xacFreestandingTargetP(opts)) && (!(al_truthy((opts.get("lean") ?? null)))))) {
+    return xacDispatchFreestanding(opts, selfDir, t0);
   } else if ((al_truthy((opts.get("native") ?? null)) &&
     ((opts.get("verify") ?? null) === null) &&
     ((opts.get("verify-native") ?? null) === null))) {
@@ -535,7 +542,9 @@ function xacDispatch(opts, selfDir, t0) {
 // local
 /** @param {XacOpts} opts @param {string} selfDir @param {bigint} t0 @param {unknown} fileSt @caps (!io !fs !net !exec !try) @returns {bigint} */
 function xacDispatchBuildSt(opts, selfDir, t0, fileSt) {
-  if (al_truthy((opts.get("reader-self-test") ?? null))) {
+  if ((al_truthy(xacFreestandingTargetP(opts)) && (!(al_truthy((opts.get("lean") ?? null)))))) {
+    return xacDispatchFreestanding(opts, selfDir, t0);
+  } else if (al_truthy((opts.get("reader-self-test") ?? null))) {
     return xacReaderSelfTest();
   } else if ((al_truthy((opts.get("native") ?? null)) &&
     ((opts.get("verify") ?? null) === null) &&
@@ -1518,6 +1527,7 @@ function xacApplyLseEnv(opts) {
     (!(al_truthy((opts.get("check-only") ?? null)))) &&
     (!(al_truthy((opts.get("assemble") ?? null)))) &&
     (!(al_truthy((opts.get("help") ?? null)))) &&
+    (!al_truthy(xacFreestandingTargetP(opts))) &&
     al_truthy(xacAnyA64TargetP(opts)))) {
     const lseEnv = xacGetenv("ALIEN_A64_LSE");
     if (al_equal(lseEnv, "1")) {
@@ -1560,7 +1570,10 @@ function xaCliMain() {
       (() => {
         const sourceOutputErr = xacSourceOutputConflictErr(opts0);
         const irErr = xacVerifyIrConflictErr(opts0);
-        const preErr = (al_truthy((opts0.get("help") ?? null)) ? null : ((al_truthy((opts0.get("strict-types") ?? null)) &&
+        const preErr = (al_truthy((opts0.get("help") ?? null)) ? null : ((al_truthy((opts0.get("lean") ?? null)) && al_truthy((opts0.get("alien-s") ?? null))) ? xacLeanAlienSPreErr(opts0) : ((al_truthy(xacFreestandingTargetP(opts0)) && al_truthy((opts0.get("lean") ?? null))) ? cons(
+          "lean",
+          ("--lean on freestanding target " + (opts0.get("target") ?? null) + " requires --alien-s")
+        ) : (al_truthy(xacFreestandingTargetP(opts0)) ? xacFsPreErr(opts0) : ((!(xacHostedFsFlagErr(opts0) === null)) ? xacHostedFsFlagErr(opts0) : ((al_truthy((opts0.get("strict-types") ?? null)) &&
           al_truthy((opts0.get("no-typecheck") ?? null))) ? cons("cli", "--strict-types cannot be combined with --no-typecheck") : (al_truthy(sourceOutputErr) ? cons("cli", sourceOutputErr) : (al_truthy(irErr) ? irErr : ((!(xacCheckOnlyConflictErr(opts0) === null)) ? cons("cli", xacCheckOnlyConflictErr(opts0)) : ((al_truthy((opts0.get("native") ?? null)) &&
           ((opts0.get("verify") ?? null) === null) &&
           ((opts0.get("verify-native") ?? null) === null)) ? cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") : ((al_truthy((opts0.get("verify-native") ?? null)) ||
@@ -1592,7 +1605,7 @@ function xaCliMain() {
           } else {
             return cons((al_truthy((opts0.get("emit-air-l") ?? null)) ? "emit-air-l" : "emit-air"), ce);
           }
-        })() : ((!(xacMtConflictErr(opts0) === null)) ? xacMtConflictErr(opts0) : null)))))))))))))))));
+        })() : ((!(xacMtConflictErr(opts0) === null)) ? xacMtConflictErr(opts0) : null)))))))))))))))))))));
         if ((!(preErr === null))) {
           return xacErrOpts(opts0, head(preErr), tail(preErr), 1n, t0);
         } else {

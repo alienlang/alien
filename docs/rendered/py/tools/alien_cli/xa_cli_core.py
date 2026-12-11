@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 246 fns, 0 structs | 53 effectful]
+# [Alien pure view (python) | 248 fns, 0 structs | 54 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1420,6 +1420,11 @@ def xac_resolve_render_bin(opts: XacOpts, self_dir: str) -> XacResult[str]:
 def xac_resolve_fmt_bin(opts: XacOpts, self_dir: str) -> XacResult[str]:
     return xac_resolve_tool(opts, "fmt-bin", self_dir, ["alien-fmt"], "formatter", "--fmt-bin")
 
+# Resolve the native AIR/MIR verifier binary (alien-ir-verify).
+# !caps: (!fs-ro !exec !try)
+def xac_resolve_ir_verify_bin(opts: XacOpts, self_dir: str) -> XacResult[str]:
+    return xac_resolve_tool(opts, "ir-verify-bin", self_dir, ["alien-ir-verify"], "ir verifier", "--ir-verify-bin")
+
 # Reverse-append a reversed prefix list onto a tail list in O(n) tail-recursive steps.
 def xac_rev_append[A](rxs: list[A], tail_2: list[A]) -> list[A]:
     if (rxs is None):
@@ -1492,7 +1497,9 @@ def xac_print_help() -> int:
     print("                            aarch64-linux-android (arm64-android, android-arm64),")
     print("                            x86-64-linux-android (x86_64-linux-android, android-x64),")
     print("                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
-    print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
+    print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1),")
+    print("                            x86-64-none (x86_64-none, x86_64-unknown-none, x86-64-unknown-none, x86_64-none-elf),")
+    print("                            aarch64-none (arm64-none, aarch64-unknown-none, aarch64-none-elf)")
     print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)")
     print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)")
     print("  --a64-dotprod             Emit ARMv8.2-A +dotprod sdot on AArch64 (OFF by default on every AArch64 target)")
@@ -1571,6 +1578,7 @@ def xac_print_help() -> int:
     print("  --workers <N>             Parallel compile workers for --xao-cache")
     print("  --compiler, --native-compiler <path>")
     print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)")
+    xac_print_help_freestanding()
     xac_print_help_run()
     print("  --help, -h                Show this help message")
     return 0
@@ -1796,7 +1804,9 @@ def xac_target_table() -> Any:
         ["x86-64-linux-android", "x86_64-linux-android", "android-x64"],
         ["x86-64-pc-windows-msvc", "x86_64-pc-windows-msvc", "x86-64-windows", "win64"],
         ["wasm32-unknown-unknown", "wasm32", "wasm32-web"],
-        ["wasm32-wasi", "wasm32-wasip1"]
+        ["wasm32-wasi", "wasm32-wasip1"],
+        ["x86-64-none", "x86_64-none", "x86_64-unknown-none", "x86-64-unknown-none", "x86_64-none-elf"],
+        ["aarch64-none", "arm64-none", "aarch64-unknown-none", "aarch64-none-elf"]
     ]
 
 # Scan the target table for a row whose canonical name or alias equals tgt, returning the canonical triple or nil.
@@ -1812,13 +1822,15 @@ def xac_normalize_target_loop(rows: Any, tgt: str) -> Any:
 def xac_normalize_target(tgt: str) -> Any:
     return xac_normalize_target_loop(xac_target_table(), tgt)
 
-# Human-readable list of the 10 canonical --target triples for diagnostics.
+# Human-readable list of the 12 canonical --target triples for diagnostics.
 def xac_target_expected_msg() -> str:
-    return "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, or wasm32-wasi"
+    return "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, wasm32-wasi, x86-64-none, or aarch64-none"
 
-# Consume and normalize the --target flag against all supported canonical triples and aliases.
+# Consume and normalize the --target flag against all supported canonical triples and aliases, rejecting duplicates.
 def xac_take_target(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
-    if (rest is None):
+    if al_truthy(opts.get("target-set")):
+        return cons(None, "duplicate --target flag")
+    elif (rest is None):
         return cons(None, ("missing value for --target (" + xac_target_expected_msg() + ")"))
     else:
         tgt = head(rest)
@@ -1863,6 +1875,10 @@ def xac_wasm_target_p(opts: XacOpts) -> bool:
         al_equal(opts.get("target"), "wasm32-unknown-unknown") or
         al_equal(opts.get("target"), "wasm32-wasi")
     )
+
+# Check whether the parsed CLI options target a freestanding bare-metal platform (x86-64-none or aarch64-none).
+def xac_freestanding_target_p(opts: XacOpts) -> bool:
+    return (al_equal(opts.get("target"), "x86-64-none") or al_equal(opts.get("target"), "aarch64-none"))
 
 # Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
 # -import-memory/-min-pages/-max-pages/-stack-size) is set.
@@ -2319,6 +2335,24 @@ def xac_bool_flag_key(a: str) -> Any:
         return "debug-info"
     elif (al_equal(a, "-Werror") or al_equal(a, "--warn-error")):
         return "warn-error"
+    elif al_equal(a, "--alien-s"):
+        return "alien-s"
+    elif al_equal(a, "--allow-priv-isa"):
+        return "allow-priv-isa"
+    elif al_equal(a, "--allow-fp-simd"):
+        return "allow-fp-simd"
+    elif al_equal(a, "--standalone-leaves"):
+        return "standalone-leaves"
+    elif al_equal(a, "--emit-prelude"):
+        return "emit-prelude"
+    elif al_equal(a, "--import-prelude"):
+        return "import-prelude"
+    elif al_equal(a, "--model-unchecked-as-checked"):
+        return "model-unchecked-as-checked"
+    elif al_equal(a, "--check"):
+        return "check"
+    elif al_equal(a, "--verify-lean"):
+        return "verify-lean"
     else:
         return None
 
@@ -2385,6 +2419,38 @@ def xac_str_flag_key(a: str) -> Any:
         return "render-bin"
     elif al_equal(a, "--fmt-bin"):
         return "fmt-bin"
+    elif al_equal(a, "--out-bin"):
+        return "out-bin"
+    elif al_equal(a, "--emit-symmap"):
+        return "emit-symmap"
+    elif al_equal(a, "--emit-mir"):
+        return "emit-mir"
+    elif al_equal(a, "--base-addr"):
+        return "base-addr"
+    elif al_equal(a, "--phys-addr"):
+        return "phys-addr"
+    elif al_equal(a, "--entry"):
+        return "entry"
+    elif al_equal(a, "--section"):
+        return "section"
+    elif al_equal(a, "--sym-prefix"):
+        return "sym-prefix"
+    elif al_equal(a, "--leaf-align"):
+        return "leaf-align"
+    elif al_equal(a, "--trap-mode"):
+        return "trap-mode"
+    elif al_equal(a, "--ir-verify-bin"):
+        return "ir-verify-bin"
+    elif al_equal(a, "--roots"):
+        return "roots"
+    elif al_equal(a, "--prelude-module"):
+        return "prelude-module"
+    elif al_equal(a, "--mmio-model"):
+        return "mmio-model"
+    elif al_equal(a, "--isa-oracle"):
+        return "isa-oracle"
+    elif al_equal(a, "--lean-exe"):
+        return "lean-exe"
     else:
         return None
 
@@ -2558,12 +2624,18 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_take_link_arg(a, rest, opts, "link-dirs-rev")
         elif al_equal(a, "--debug-prefix-map"):
             return xac_take_link_arg(a, rest, opts, "debug-prefix-map-rev")
+        elif al_equal(a, "--quoted-def"):
+            return xac_take_rep_str(a, rest, opts, "quoted-defs-rev")
+        elif al_equal(a, "--source"):
+            return xac_take_rep_str(a, rest, opts, "sources-rev")
         elif al_equal(a, "--gc-size"):
             return xac_take_gc_size(a, rest, opts)
         elif al_equal(a, "--gc-max-heap"):
             return xac_take_gc_bytes(a, rest, opts, "gc-max-heap")
         elif (al_equal(a, "--lean-out") or al_equal(a, "--out") or al_equal(a, "--render-out")):
-            return xac_take_str(a, rest, map_put(opts, "lean-out-flag", a), "lean-out")
+            prev = opts.get("lean-out-flag")
+            flg = (prev if ((not (prev is None)) and (not al_equal(prev, "--out"))) else a)
+            return xac_take_str(a, rest, map_put(opts, "lean-out-flag", flg), "lean-out")
         elif al_equal(a, "--render"):
             return xac_take_render(rest, opts)
         elif (al_equal(a, "--fmt-in-place") or al_equal(a, "-i")):

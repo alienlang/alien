@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -874,16 +874,29 @@ func xavAmirCheckUnprivD4aFns(mirFns any) *string {
 	}
 }
 
-// Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`).
+// True when x86-64 bounds-option value `bopts` enables linked-image CPU-feature FMA/F16C opcodes (`t` or odd bitmask).
 // local
-func xavAmirCheckD4aIsa(ins any, fnName string, idx int64, strictP bool, op int64, alen int64) *string {
+func xavBoptsFpxP(bopts any) bool {
+	return (alEq(bopts, true) || (alTruthy(fixnump(bopts)) && (!((bopts & 1) == 0))))
+}
+
+// True when x86-64 bounds-option value `bopts` enables the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv`.
+// local
+func xavBoptsPrivP(bopts any) bool {
+	return (alTruthy(fixnump(bopts)) && (!((bopts & 2) == 0)))
+}
+
+// Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`
+// unless `--allow-priv-isa` is also active).
+// local
+func xavAmirCheckD4aIsa(ins any, fnName string, idx int64, strictP bool, allowPriv bool, op int64, alen int64) *string {
 	if ((op == 235) || (op == 236)) {
 		if ((alen == 2) && alTruthy(xavRegOkP(xavI1(ins)))) {
 			return nil
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": invalid rdrand/rdseed operand in op ", alStr(op))
 		}
-	} else if alTruthy(strictP) {
+	} else if (alTruthy(strictP) && (!alTruthy(allowPriv))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden privileged ISA op under --strict-unpriv: ", alStr(op))
 	} else if (!(alen == 1)) {
 		return alCat(fnName, "@", alStr(idx), ": unexpected operands on 0-arg op ", alStr(op))
@@ -897,7 +910,7 @@ func xavAmirCheckD4aIsa(ins any, fnName string, idx int64, strictP bool, op int6
 // minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
 // SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
 // probe 182); label ops route to `xav-amir-check-inst-labels`.
-func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls map[string]V, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool, allowFpx bool) any {
+func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls map[string]V, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool, bopts any) any {
 	if (!pairp(ins)) {
 		return alCat(fnName, "@", alStr(idx), ": MIR instruction is not a list")
 	} else {
@@ -943,7 +956,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				return alOr(
 					xavCheckFpxInst(ins, fnName, idx, op, alen),
 					func() any {
-						return func() any { if alTruthy(allowFpx) { return nil }; return alCat(fnName, "@", alStr(idx), ": numeric SIMD opcode requires byte-grounded CPU feature evidence") }()
+						return func() any { if alTruthy(xavBoptsFpxP(bopts)) { return nil }; return alCat(fnName, "@", alStr(idx), ": numeric SIMD opcode requires byte-grounded CPU feature evidence") }()
 					},
 				)
 			case 217, 218, 219, 220, 221, 222, 223, 224:
@@ -1132,7 +1145,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 					return xavCheckInstBounds(ins, fnName, idx, localLbls, fnEntries)
 				}
 			case 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237:
-				return xavAmirCheckD4aIsa(ins, fnName, idx, strictP, op, alen)
+				return xavAmirCheckD4aIsa(ins, fnName, idx, strictP, xavBoptsPrivP(bopts), op, alen)
 			case 183:
 				if ((alen == 3) &&
 					alTruthy(xavRegOkP(xavI1(ins))) &&
@@ -1322,7 +1335,7 @@ func xavAmirCheckInstLabels[V any](ins []any, fnName string, idx int64, localLbl
 }
 
 // Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
-func xavAmirCheckBoundsLoop[V any](insts []any, idx int64, fnName string, localLbls map[string]V, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool, allowFpx bool) any {
+func xavAmirCheckBoundsLoop[V any](insts []any, idx int64, fnName string, localLbls map[string]V, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool, bopts any) any {
 	if (insts == nil) {
 		return nil
 	} else {
@@ -1334,7 +1347,7 @@ func xavAmirCheckBoundsLoop[V any](insts []any, idx int64, fnName string, localL
 			fnEntries,
 			codeLbls,
 			strictP,
-			allowFpx,
+			bopts,
 		)
 		if (!(e == nil)) {
 			return e
@@ -1347,7 +1360,7 @@ func xavAmirCheckBoundsLoop[V any](insts []any, idx int64, fnName string, localL
 				fnEntries,
 				codeLbls,
 				strictP,
-				allowFpx,
+				bopts,
 			)
 		}
 	}

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 161 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1259,16 +1259,30 @@ template <typename V = AlVal>
   }
 }
 
-/// Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`).
+/// True when x86-64 bounds-option value `bopts` enables linked-image CPU-feature FMA/F16C opcodes (`t` or odd bitmask).
 // local
-[[nodiscard]] std::optional<std::string> xav_amir_check_d4a_isa(auto ins, std::string fn_name, int64_t idx, bool strict_p, int64_t op, int64_t alen) {
+[[nodiscard]] bool xav_bopts_fpx_p(auto bopts) {
+  return (al_eq(bopts, true) ||
+    (al_truthy(fixnump(bopts)) && (!((bopts & int64_t{1}) == int64_t{0}))));
+}
+
+/// True when x86-64 bounds-option value `bopts` enables the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv`.
+// local
+[[nodiscard]] bool xav_bopts_priv_p(auto bopts) {
+  return (al_truthy(fixnump(bopts)) && (!((bopts & int64_t{2}) == int64_t{0})));
+}
+
+/// Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`
+/// unless `--allow-priv-isa` is also active).
+// local
+[[nodiscard]] std::optional<std::string> xav_amir_check_d4a_isa(auto ins, std::string fn_name, int64_t idx, bool strict_p, bool allow_priv, int64_t op, int64_t alen) {
   if ((op == int64_t{235}) || (op == int64_t{236})) {
     if ((alen == int64_t{2}) && al_truthy(xav_reg_ok_p(xav_i1(ins)))) {
       return std::nullopt;
     } else {
       return al_cat(fn_name, "@", al_str(idx), ": invalid rdrand/rdseed operand in op ", al_str(op));
     }
-  } else if (strict_p) {
+  } else if (strict_p && (!allow_priv)) {
     return al_cat(fn_name, "@", al_str(idx), ": forbidden privileged ISA op under --strict-unpriv: ", al_str(op));
   } else if (!(alen == int64_t{1})) {
     return al_cat(fn_name, "@", al_str(idx), ": unexpected operands on 0-arg op ", al_str(op));
@@ -1283,7 +1297,7 @@ template <typename V = AlVal>
 /// SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
 /// probe 182); label ops route to `xav-amir-check-inst-labels`.
 template <typename V = AlVal>
-[[nodiscard]] AlVal xav_amir_check_inst_bounds(auto ins, std::string fn_name, int64_t idx, std::unordered_map<std::string, V> local_lbls, XaiStrSet fn_entries, XaiStrSet code_lbls, bool strict_p, bool allow_fpx) {
+[[nodiscard]] AlVal xav_amir_check_inst_bounds(auto ins, std::string fn_name, int64_t idx, std::unordered_map<std::string, V> local_lbls, XaiStrSet fn_entries, XaiStrSet code_lbls, bool strict_p, auto bopts) {
   if (!al_is_pair(ins)) {
     return al_cat(fn_name, "@", al_str(idx), ": MIR instruction is not a list");
   } else {
@@ -1373,7 +1387,7 @@ template <typename V = AlVal>
             return al_or(
               xav_check_fpx_inst(ins, fn_name, idx, op, alen),
               [&]() -> AlVal {
-                return al_if(allow_fpx, [&]() { return nullptr; }, [&]() { return al_cat(fn_name, "@", al_str(idx), ": numeric SIMD opcode requires byte-grounded CPU feature evidence"); });
+                return al_if(xav_bopts_fpx_p(bopts), [&]() { return nullptr; }, [&]() { return al_cat(fn_name, "@", al_str(idx), ": numeric SIMD opcode requires byte-grounded CPU feature evidence"); });
               }
             );
           }
@@ -1680,7 +1694,7 @@ template <typename V = AlVal>
           case int64_t{236}:
           case int64_t{237}:
           {
-            return xav_amir_check_d4a_isa(ins, fn_name, idx, strict_p, op, alen);
+            return xav_amir_check_d4a_isa(ins, fn_name, idx, strict_p, xav_bopts_priv_p(bopts), op, alen);
           }
           case int64_t{183}:
           {
@@ -1923,7 +1937,7 @@ template <typename V>
 
 /// Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
 template <typename V = AlVal>
-[[nodiscard]] AlVal xav_amir_check_bounds_loop(std::vector<AlVal> insts, int64_t idx, std::string fn_name, std::unordered_map<std::string, V> local_lbls, XaiStrSet fn_entries, XaiStrSet code_lbls, bool strict_p, bool allow_fpx) {
+[[nodiscard]] AlVal xav_amir_check_bounds_loop(std::vector<AlVal> insts, int64_t idx, std::string fn_name, std::unordered_map<std::string, V> local_lbls, XaiStrSet fn_entries, XaiStrSet code_lbls, bool strict_p, auto bopts) {
   if (al_list_empty(insts)) {
     return nullptr;
   } else {
@@ -1935,7 +1949,7 @@ template <typename V = AlVal>
       fn_entries,
       code_lbls,
       strict_p,
-      allow_fpx
+      bopts
     );
     if (!al_is_null(e)) {
       return e;
@@ -1948,7 +1962,7 @@ template <typename V = AlVal>
         fn_entries,
         code_lbls,
         strict_p,
-        allow_fpx
+        bopts
       );
     }
   }

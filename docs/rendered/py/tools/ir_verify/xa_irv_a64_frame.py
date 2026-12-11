@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 80 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 83 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -284,32 +284,55 @@ def xav_a64_d4a_priv_op_p(op) -> bool:
     else:
         return None
 
-# True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with read (`ro` or `rw`) access.
+# Return true when `op` is in the narrow Typed Alien-S `l.isa` privileged AArch64 MIR allowlist (excludes TLBI and DAIF).
+def xav_a64_fs_priv_op_p(op) -> bool:
+    __xar_case_k = op
+    if al_equal(__xar_case_k, sym("mrs-sysreg")) or al_equal(__xar_case_k, sym("msr-sysreg")) or al_equal(__xar_case_k, sym("hvc")) or al_equal(__xar_case_k, sym("smc")) or al_equal(__xar_case_k, sym("wfi")) or al_equal(__xar_case_k, sym("dc-cvac")) or al_equal(__xar_case_k, sym("dc-civac")) or al_equal(__xar_case_k, sym("dc-ivac")) or al_equal(__xar_case_k, sym("ic-ivau")):
+        return True
+    else:
+        return None
+
+# True when 15-bit AArch64 sysreg encoding `enc` is readable (`ro` or `rw`) in the exact 27-entry `xa-air-a64-sysreg-info` table.
+# local
+def xav_a64_fs_sysreg_readable_p(enc: int) -> bool:
+    __xar_case_k = enc
+    if al_equal(__xar_case_k, 16389) or al_equal(__xar_case_k, 16432) or al_equal(__xar_case_k, 16944) or al_equal(__xar_case_k, 17984) or al_equal(__xar_case_k, 17986) or al_equal(__xar_case_k, 17987) or al_equal(__xar_case_k, 18011) or al_equal(__xar_case_k, 18016) or al_equal(__xar_case_k, 18018) or al_equal(__xar_case_k, 18019) or al_equal(__xar_case_k, 18020) or al_equal(__xar_case_k, 18021) or al_equal(__xar_case_k, 18022) or al_equal(__xar_case_k, 18023) or al_equal(__xar_case_k, 22816) or al_equal(__xar_case_k, 22817) or al_equal(__xar_case_k, 24320) or al_equal(__xar_case_k, 24322) or al_equal(__xar_case_k, 24344) or al_equal(__xar_case_k, 24345) or al_equal(__xar_case_k, 24346):
+        return True
+    else:
+        return None
+
+# True when 15-bit AArch64 sysreg encoding `enc` is writable (`wo` or `rw`) in the exact 27-entry `xa-air-a64-sysreg-info` table.
+# local
+def xav_a64_fs_sysreg_writable_p(enc: int) -> bool:
+    __xar_case_k = enc
+    if al_equal(__xar_case_k, 16944) or al_equal(__xar_case_k, 17985) or al_equal(__xar_case_k, 17987) or al_equal(__xar_case_k, 18009) or al_equal(__xar_case_k, 18013) or al_equal(__xar_case_k, 18014) or al_equal(__xar_case_k, 18015) or al_equal(__xar_case_k, 18017) or al_equal(__xar_case_k, 18019) or al_equal(__xar_case_k, 18020) or al_equal(__xar_case_k, 18021) or al_equal(__xar_case_k, 18022) or al_equal(__xar_case_k, 18023) or al_equal(__xar_case_k, 24344) or al_equal(__xar_case_k, 24345) or al_equal(__xar_case_k, 24346):
+        return True
+    else:
+        return None
+
+# True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry non-strict D4a allowlist (27 `xa-air-a64-sysreg-info` plus TTBR0_EL1 16640) with read access.
 # local
 def xav_a64_sysreg_readable_p(enc: int) -> bool:
-    __xar_case_k = enc
-    if al_equal(__xar_case_k, 16389) or al_equal(__xar_case_k, 16432) or al_equal(__xar_case_k, 16640) or al_equal(__xar_case_k, 16944) or al_equal(__xar_case_k, 17984) or al_equal(__xar_case_k, 17986) or al_equal(__xar_case_k, 17987) or al_equal(__xar_case_k, 18011) or al_equal(__xar_case_k, 18016) or al_equal(__xar_case_k, 18018) or al_equal(__xar_case_k, 18019) or al_equal(__xar_case_k, 18020) or al_equal(__xar_case_k, 18021) or al_equal(__xar_case_k, 18022) or al_equal(__xar_case_k, 18023) or al_equal(__xar_case_k, 22816) or al_equal(__xar_case_k, 22817) or al_equal(__xar_case_k, 24320) or al_equal(__xar_case_k, 24322) or al_equal(__xar_case_k, 24344) or al_equal(__xar_case_k, 24345) or al_equal(__xar_case_k, 24346):
-        return True
-    else:
-        return None
+    return (True if al_num_eq(enc, 16640) else xav_a64_fs_sysreg_readable_p(enc))
 
-# True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with write (`wo` or `rw`) access.
+# True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry non-strict D4a allowlist (27 `xa-air-a64-sysreg-info` plus TTBR0_EL1 16640) with write access.
 # local
 def xav_a64_sysreg_writable_p(enc: int) -> bool:
-    __xar_case_k = enc
-    if al_equal(__xar_case_k, 16640) or al_equal(__xar_case_k, 16944) or al_equal(__xar_case_k, 17985) or al_equal(__xar_case_k, 17987) or al_equal(__xar_case_k, 18009) or al_equal(__xar_case_k, 18013) or al_equal(__xar_case_k, 18014) or al_equal(__xar_case_k, 18015) or al_equal(__xar_case_k, 18017) or al_equal(__xar_case_k, 18019) or al_equal(__xar_case_k, 18020) or al_equal(__xar_case_k, 18021) or al_equal(__xar_case_k, 18022) or al_equal(__xar_case_k, 18023) or al_equal(__xar_case_k, 24344) or al_equal(__xar_case_k, 24345) or al_equal(__xar_case_k, 24346):
-        return True
-    else:
-        return None
+    return (True if al_num_eq(enc, 16640) else xav_a64_fs_sysreg_writable_p(enc))
 
 # Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op;
-# reject every D4a privileged/system opcode unconditionally under `--strict-unpriv` (reachable or dead blocks alike).
-def xav_a64_chk_d4a_op(ins: list[Any], fn_name: str, idx: int, strict_p: bool) -> str:
-    if al_truthy(strict_p):
+# reject every D4a op under plain `--strict-unpriv`, and permit only the narrow Typed Alien-S `l.isa` matrix under `--strict-unpriv --allow-priv-isa`.
+def xav_a64_chk_d4a_op(ins: list[Any], fn_name: str, idx: int, strict_p: bool, allow_priv: bool) -> str:
+    if (al_truthy(strict_p) and (not al_truthy(allow_priv))):
         return (fn_name + "@" + str(idx) + ": forbidden privileged/system instruction under --strict-unpriv: " + str(head(ins)))
+    elif (al_truthy(strict_p) and
+        al_truthy(allow_priv) and
+        (not al_truthy(xav_a64_fs_priv_op_p(head(ins))))):
+        return (fn_name + "@" + str(idx) + ": forbidden privileged/system instruction under --strict-unpriv --allow-priv-isa: " + str(head(ins)))
     else:
         op = head(ins)
         n = xav_list_len(ins)
+        fs_p = (allow_priv if al_truthy(strict_p) else None)
         __xar_case_k = op
         if al_equal(__xar_case_k, sym("mrs-sysreg")):
             if (not (al_num_eq(n, 3) and
@@ -318,7 +341,11 @@ def xav_a64_chk_d4a_op(ins: list[Any], fn_name: str, idx: int, strict_p: bool) -
                 (xav_i2(ins) >= 0) and
                 (xav_i2(ins) <= 65535))):
                 return (fn_name + "@" + str(idx) + ": invalid mrs-sysreg operands")
-            elif (not al_truthy(xav_a64_sysreg_readable_p(xav_i2(ins)))):
+            elif (not al_truthy((
+                xav_a64_fs_sysreg_readable_p(xav_i2(ins))
+                if al_truthy(fs_p)
+                else xav_a64_sysreg_readable_p(xav_i2(ins))
+            ))):
                 return (fn_name + "@" + str(idx) + ": disallowed mrs-sysreg encoding: " + str(xav_i2(ins)))
             else:
                 return ""
@@ -331,28 +358,38 @@ def xav_a64_chk_d4a_op(ins: list[Any], fn_name: str, idx: int, strict_p: bool) -
                 return (fn_name + "@" + str(idx) + ": invalid msr-sysreg operands")
             elif al_num_eq(xav_i1(ins), 28):
                 return (fn_name + "@" + str(idx) + ": forbidden msr-sysreg from x28")
-            elif (not al_truthy(xav_a64_sysreg_writable_p(xav_i2(ins)))):
+            elif (not al_truthy((
+                xav_a64_fs_sysreg_writable_p(xav_i2(ins))
+                if al_truthy(fs_p)
+                else xav_a64_sysreg_writable_p(xav_i2(ins))
+            ))):
                 return (fn_name + "@" + str(idx) + ": disallowed msr-sysreg encoding: " + str(xav_i2(ins)))
             else:
                 return ""
         elif al_equal(__xar_case_k, sym("hvc")) or al_equal(__xar_case_k, sym("smc")):
-            if (al_num_eq(n, 2) and
+            if (not (al_num_eq(n, 2) and
                 al_truthy(xav_a64_fx_p(xav_i1(ins))) and
                 (xav_i1(ins) >= 0) and
-                (xav_i1(ins) <= 65535)):
-                return ""
-            else:
+                (xav_i1(ins) <= 65535))):
                 return (fn_name + "@" + str(idx) + ": invalid " + str(op) + " immediate")
+            elif (al_truthy(fs_p) and (not al_num_eq(xav_i1(ins), 0))):
+                return (fn_name + "@" + str(idx) + ": disallowed " + str(op) + " immediate under --allow-priv-isa (only #0 allowed): " + str(xav_i1(ins)))
+            else:
+                return ""
         elif al_equal(__xar_case_k, sym("wfi")):
             if al_num_eq(n, 1):
                 return ""
             else:
                 return (fn_name + "@" + str(idx) + ": unexpected operand on wfi")
         elif al_equal(__xar_case_k, sym("dc-cvac")) or al_equal(__xar_case_k, sym("dc-civac")) or al_equal(__xar_case_k, sym("dc-ivac")) or al_equal(__xar_case_k, sym("ic-ivau")):
-            if (al_num_eq(n, 2) and al_truthy(xav_a64_gpr30_p(xav_i1(ins)))):
-                return ""
-            else:
+            if (not (al_num_eq(n, 2) and al_truthy(xav_a64_gpr30_p(xav_i1(ins))))):
                 return (fn_name + "@" + str(idx) + ": invalid " + str(op) + " register operand")
+            elif al_num_eq(xav_i1(ins), 28):
+                return (fn_name + "@" + str(idx) + ": forbidden " + str(op) + " from x28")
+            elif (al_eq(op, sym("dc-ivac")) and al_num_eq(xav_i1(ins), 29)):
+                return (fn_name + "@" + str(idx) + ": forbidden dc-ivac from frame pointer x29")
+            else:
+                return ""
         elif al_equal(__xar_case_k, sym("tlbi-aside1is")) or al_equal(__xar_case_k, sym("tlbi-vae1is")):
             if (not (al_num_eq(n, 2) and al_truthy(xav_a64_gpr30_p(xav_i1(ins))))):
                 return (fn_name + "@" + str(idx) + ": invalid " + str(op) + " register operand")
@@ -961,26 +998,32 @@ def xav_a64_check_ptr_escape(ins: list[Any], st: list[Any], base: int, lo: int, 
         else:
             return (fn_name + "@" + str(idx) + ": forbidden store escaping TC/frame/stack pointer to memory")
 
-# True when `ins` is one of the 4 `h.catch-ret` `rt_arena_unwind_to` stack pushes saving `x0..x7` (`stp-pre r r+1 31 -2`).
+# True when `ins` is an own-stack `stp-pre r1 r2 31 -2` saving `x0..x15` (`rt_arena_unwind_to` or LL/SC atomic scratch
+# save/restore): `esc == 0` blocks tracked pointers and `xav-a64-mark-cd-stp` taints the pushed stack words with bit 8.
 def xav_a64_cd_stp_pre_p(ins: list[Any]) -> bool:
     return (
-        al_eq(head(ins), sym("stp-pre")) and
         (
-            al_equal(xav_i3(ins), 31) and
             (
-                al_equal(xav_i4(ins), -2) and
                 (
-                    (al_equal(xav_i1(ins), 0) and al_equal(xav_i2(ins), 1)) or
                     (
-                        (al_equal(xav_i1(ins), 2) and al_equal(xav_i2(ins), 3)) or
                         (
-                            (al_equal(xav_i1(ins), 4) and al_equal(xav_i2(ins), 5)) or
-                            (al_equal(xav_i1(ins), 6) and al_equal(xav_i2(ins), 7))
+                            al_bool((xav_i1(ins) >= 0)) and
+                            (al_bool((xav_i1(ins) < 16)) and (al_bool((xav_i2(ins) >= 0)) and al_bool((xav_i2(ins) < 16))))
                         )
+                        if al_truthy(fixnump(xav_i2(ins)))
+                        else None
                     )
+                    if al_truthy(fixnump(xav_i1(ins)))
+                    else None
                 )
+                if al_equal(xav_i4(ins), -2)
+                else None
             )
+            if al_equal(xav_i3(ins), 31)
+            else None
         )
+        if al_eq(head(ins), sym("stp-pre"))
+        else None
     )
 
 # Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
@@ -1279,11 +1322,18 @@ def xav_a64_inst_policy_err(ins: list[Any], st: list[Any], fn_entries: XaiStrSet
         else:
             return ""
     elif al_equal(__xar_case_k, sym("mrs-sysreg")) or al_equal(__xar_case_k, sym("msr-sysreg")) or al_equal(__xar_case_k, sym("hvc")) or al_equal(__xar_case_k, sym("smc")) or al_equal(__xar_case_k, sym("wfi")) or al_equal(__xar_case_k, sym("dc-cvac")) or al_equal(__xar_case_k, sym("dc-civac")) or al_equal(__xar_case_k, sym("dc-ivac")) or al_equal(__xar_case_k, sym("ic-ivau")) or al_equal(__xar_case_k, sym("tlbi-aside1is")) or al_equal(__xar_case_k, sym("tlbi-vae1is")) or al_equal(__xar_case_k, sym("msr-daifset")) or al_equal(__xar_case_k, sym("msr-daifclr")):
-        if al_truthy(strict_p):
+        allow_priv = (al_bool((al_len(ctx) > 11)) and al_bool((not (al_at(ctx, 11) is None))))
+        if (al_truthy(strict_p) and
+            ((not al_truthy(allow_priv)) or (not al_truthy(xav_a64_fs_priv_op_p(op))))):
             return (fn_name + "@" + str(idx) + ": forbidden privileged/system instruction under --strict-unpriv: " + str(op))
+        elif (al_eq(op, sym("dc-ivac")) and al_truthy(xav_a64_frame_addr_reg_p(xav_i1(ins), st))):
+            return (fn_name + "@" + str(idx) + ": forbidden dc-ivac from frame/stack/TC/unknown pointer x" + str(xav_i1(ins)))
         elif ((al_eq(op, sym("msr-sysreg")) or
                 al_eq(op, sym("tlbi-aside1is")) or
-                al_eq(op, sym("tlbi-vae1is"))) and
+                al_eq(op, sym("tlbi-vae1is")) or
+                al_eq(op, sym("dc-cvac")) or
+                al_eq(op, sym("dc-civac")) or
+                al_eq(op, sym("ic-ivau"))) and
             (al_truthy(xav_a64_tc_reg_p(xav_i1(ins), st)) or
                 al_truthy(xav_a64_unk_ptr_reg_p(xav_i1(ins), st)))):
             return (fn_name + "@" + str(idx) + ": forbidden " + str(op) + " from TC/unknown pointer x" + str(xav_i1(ins)))
@@ -2156,8 +2206,8 @@ def xav_a64_catch_tail_err(st: list[Any], imap: list[Any], s: int, body_end: int
     else:
         return ""
 
-# Mark stack words `[nsp, nsp+8)` and `[nsp+8, nsp+16)` with `eslots` bit 8 for whichever registers of an
-# `rt_arena_unwind_to` `stp-pre` save held call-clobbered-dead values (`cd-m`), setting sticky bit 31 in `cd-m`.
+# Mark stack words `[nsp, nsp+8)` and `[nsp+8, nsp+16)` with `eslots` bit 8 for whichever registers of an own-stack
+# `stp-pre` save (`rt_arena_unwind_to` or LL/SC atomic scratch) held call-clobbered-dead values (`cd-m`), setting bit 31.
 # local
 def xav_a64_mark_cd_stp(ins: list[Any], st: list[Any], nst: list[Any]) -> list[Any]:
     cd = al_at(st, 33)
