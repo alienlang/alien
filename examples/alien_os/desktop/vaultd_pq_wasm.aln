@@ -122,25 +122,29 @@
                                                             (match (pqs/vlt-pq-open-data-frame sb2 fr2)
                                                               ((res/Err e) (res/Err e))
                                                               ((res/Ok op)
-                                                               (let* ((pt-ok (and (equal (cdr op) "pq-live-msg")
-                                                                                  (res/err-p (pqs/vlt-pq-open-data-frame (car op) fr2))))
-                                                                      ;; Live PQ Blind SSH ML-DSA-65 signature verification!
-                                                                      (ssh-sk (res/ok-val (cs/mldsa65-sign-key (cr/sha256 (cat "pq-ssh:" seed)))))
-                                                                      (ssh-vk (cs/mldsa65-verify-key-of ssh-sk))
-                                                                      (ssh-sig (res/ok-val (cs/sign-mldsa65 ssh-sk "ALIEN-SSH-PQ-DEMO" "alien-ssh" (cr/sha256 (cat "rnd:" seed)))))
-                                                                      (pq-ssh-ok (and (fx= (len ssh-sig) 3309) (cs/verify-mldsa65 ssh-vk "ALIEN-SSH-PQ-DEMO" "alien-ssh" ssh-sig))))
-                                                                 (res/Ok
-                                                                   (cat "{\"ok\":true,\"mlkem768_ek_bytes\":" (i64-str (len (pqs/vaultpqmember-mlkem-ek ma))) ","
-                                                                        "\"mldsa65_pk_bytes\":" (i64-str (len (pqs/vaultpqmember-mldsa-pk ma))) ","
-                                                                        "\"quorum_epoch\":" (i64-str (pqs/vaultpqstate-epoch sa2)) ","
-                                                                        "\"min_sync_epoch\":" (i64-str (pqs/vaultpqstate-min-sync-epoch sa2)) ","
-                                                                        "\"downgrade_blocked\":" (jbool down-blk) ","
-                                                                        "\"split_key_blocked\":" (jbool sp-blk) ","
-                                                                        "\"data_frame_verified\":" (jbool pt-ok) ","
-                                                                        "\"pq_ssh_mldsa65_ok\":" (jbool pq-ssh-ok) ","
-                                                                        "\"pq_ssh_sig_bytes\":" (i64-str (len ssh-sig)) ","
-                                                                        "\"wire_frame_bytes\":" (i64-str (len wire)) ","
-                                                                        "\"envelope_bytes\":" (i64-str (pqs/vlt-pq-envelope-bytes-estimate c2 3)) "}")))))))))))))))))))))))))))))))))))))))))))
+                                                               (let ((pt-ok (and (equal (cdr op) "pq-live-msg")
+                                                                                 (res/err-p (pqs/vlt-pq-open-data-frame (car op) fr2)))))
+                                                                 ;; Live PQ Blind SSH ML-DSA-65 signature verification (zero res/ok-val!).
+                                                                 (match (cs/mldsa65-sign-key (cr/sha256 (cat "pq-ssh:" seed)))
+                                                                   ((res/Err e) (res/Err e))
+                                                                   ((res/Ok ssh-sk)
+                                                                    (let ((ssh-vk (cs/mldsa65-verify-key-of ssh-sk)))
+                                                                      (match (cs/sign-mldsa65 ssh-sk "ALIEN-SSH-PQ-DEMO" "alien-ssh" (cr/sha256 (cat "rnd:" seed)))
+                                                                        ((res/Err e) (res/Err e))
+                                                                        ((res/Ok ssh-sig)
+                                                                         (let ((pq-ssh-ok (and (fx= (len ssh-sig) 3309) (cs/verify-mldsa65 ssh-vk "ALIEN-SSH-PQ-DEMO" "alien-ssh" ssh-sig))))
+                                                                           (res/Ok
+                                                                             (cat "{\"ok\":true,\"mlkem768_ek_bytes\":" (i64-str (len (pqs/vaultpqmember-mlkem-ek ma))) ","
+                                                                                  "\"mldsa65_pk_bytes\":" (i64-str (len (pqs/vaultpqmember-mldsa-pk ma))) ","
+                                                                                  "\"quorum_epoch\":" (i64-str (pqs/vaultpqstate-epoch sa2)) ","
+                                                                                  "\"min_sync_epoch\":" (i64-str (pqs/vaultpqstate-min-sync-epoch sa2)) ","
+                                                                                  "\"downgrade_blocked\":" (jbool down-blk) ","
+                                                                                  "\"split_key_blocked\":" (jbool sp-blk) ","
+                                                                                  "\"data_frame_verified\":" (jbool pt-ok) ","
+                                                                                  "\"pq_ssh_mldsa65_ok\":" (jbool pq-ssh-ok) ","
+                                                                                  "\"pq_ssh_sig_bytes\":" (i64-str (len ssh-sig)) ","
+                                                                                  "\"wire_frame_bytes\":" (i64-str (len wire)) ","
+                                                                                  "\"envelope_bytes\":" (i64-str (pqs/vlt-pq-envelope-bytes-estimate c2 3)) "}")))))))))))))))))))))))))))))))))))))))))))))))))
 
 (def vlt-pq-wasm-hybrid-demo ((seed-ptr any) (seed-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
   (if (or (ffi-ptr-null? seed-ptr) (fx< seed-len 32) (fx> seed-len 256))
