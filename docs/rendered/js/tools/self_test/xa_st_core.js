@@ -8,16 +8,14 @@ const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.descriptio
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -1080,6 +1079,7 @@ function xatCompilerModules() {
     "xa_air_rt_w1_sys_gc_b",
     "xa_air_rt_w1_sys_io",
     "xa_air_rt_w1_fd",
+    "xa_air_rt_w1_r5",
     "xa_air_rt_w1_uring",
     "xa_air_rt_w2_sb",
     "xa_air_rt_w2_sb_iso",
@@ -1101,6 +1101,7 @@ function xatCompilerModules() {
     "xa_air_opt_ipa",
     "xa_air_opt_ipa_ret",
     "xa_air_opt_airl_a",
+    "xa_air_opt_airl_a2",
     "xa_air_opt_licm",
     "xa_air_opt_loop",
     "xa_air_opt_loop_vec",
@@ -1118,15 +1119,18 @@ function xatCompilerModules() {
     "xa_be_x64",
     "xa_be_x64_isel_a",
     "xa_be_x64_isel_b",
+    "xa_be_x64_isel_c",
     "xa_be_x64_term",
     "xa_be_x64_peep",
     "xa_be_x64_opts_a",
     "xa_be_x64_opts_b",
     "xa_be_x64_api",
+    "xa_be_x64_api_b",
     "xa_be_x64_selftest_a",
     "xa_be_x64_selftest_b",
     "xa_be_x64_leaf",
     "xa_be_x64_media_leaf",
+    "xa_be_x64_r5_leaf",
     "xa_be_a64",
     "xa_be_a64_asm_a",
     "xa_be_a64_asm_b",
@@ -1141,20 +1145,24 @@ function xatCompilerModules() {
     "xa_be_a64_prog_a",
     "xa_be_a64_prog_b",
     "xa_be_a64_media_leaf",
+    "xa_be_a64_r5_leaf",
     "xa_be_a64_selftest_a",
     "xa_be_a64_selftest_b",
     "xa_be_wasm",
     "xa_be_wasm_isel",
+    "xa_be_wasm_isel_b",
     "xa_be_wasm_vec",
     "xa_be_wasm_diet",
     "xa_be_wasm_cfg",
     "xa_be_wasm_media_leaf",
+    "xa_be_wasm_r5_leaf",
     "xa_comp_mac",
     "xa_comp_mac_struct",
     "xa_comp_newtype",
     "xa_comp_mac_match",
     "xa_comp_mpat",
     "xa_comp_mac_expand",
+    "xa_comp_mac_expand_b",
     "xa_comp_mac_hygiene",
     "xa_comp_mac_module",
     "xa_comp_traits",

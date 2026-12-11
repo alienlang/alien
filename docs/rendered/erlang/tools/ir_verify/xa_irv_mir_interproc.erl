@@ -1781,13 +1781,10 @@ xav_amir_blk_arg_plain(Imap, Ins, Op, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, N
         Callees
     ).
 
-%% Summarize every block `b` in `[b, nb)` of one MIR function into `(vec use-mask def-mask succs callees)`; a block
-%% whose successors cannot be resolved reads every GPR (53199): unreachable it adds nothing, reachable the verifier
-%% rejects its function anyway. Returns (values t acc acyclic cl), `acyclic` when every successor follows its block
-%% (one backward pass then reaches the liveness fixed point) and `cl` every user callee target, `fn-name` included,
-%% which also stands for a jump back to the function's own entry block 0 (re-entering its entry environment).
+%% Summarize every block `b` in `[b, nb)` of one MIR function into `!vec` slot `b` = `(vec use-mask def-mask succs callees)`.
 % local
-% -spec xav_amir_fn_arg_blks(integer(), integer(), xai_blk_vec(), xai_inst_vec(), list(), xai_str_int_map(), string(), integer(), boolean(), xai_jtbl_map(), #{integer() => any()}, boolean(), list()) -> any().
+% !unique: Acc: (!vec any)
+% -spec xav_amir_fn_arg_blks(integer(), integer(), xai_blk_vec(), xai_inst_vec(), list(), xai_str_int_map(), string(), integer(), boolean(), xai_jtbl_map(), list(any()), boolean(), list()) -> any().
 xav_amir_fn_arg_blks(B, Nb, Bmap, Imap, Llist, L2b, FnName, Ngc, HasJtbl, JtblMap, Acc, Acyc, Cl) ->
     case (B >= Nb) of
         true -> {values, true, Acc, Acyc, Cl};
@@ -1876,25 +1873,38 @@ xav_amir_succs_after_p(Succs, B) ->
         end
     end.
 
-%% Live-on-entry mask of block 0 under the current callee masks: one backward pass for an acyclic CFG, else the
-%% iterated fixed point (xav-amir-fn-liveness-fix).
+%% Live-on-entry mask of block 0 under the current callee masks using a flat `!i64-vec` (slot `nb` = changed flag).
 % local
-% -spec xav_amir_fn_live_in(integer(), #{integer() => any()}, xai_str_int_map(), boolean()) -> integer().
+% -spec xav_amir_fn_live_in(integer(), list(), xai_str_int_map(), boolean()) -> integer().
 xav_amir_fn_live_in(Nb, Bsum, Masks, Acyc) ->
-    case al_truthy(Acyc) of
-        true ->
-            {values, Lin2, _Chg} = xav_amir_fn_liveness_pass(al_wrap((Nb - 1)), Bsum, Masks, #{}, nil),
-            al_map_get_or(Lin2, 0, 0);
-        false -> xav_amir_fn_liveness_fix(Nb, Bsum, Masks, #{}, al_wrap((24 + Nb)))
+    case (Nb =< 0) of
+        true -> 0;
+        false -> case al_truthy(Acyc) of
+            true -> al_at(xav_amir_fn_liveness_pass(
+    al_wrap((Nb - 1)),
+    Nb,
+    Bsum,
+    Masks,
+    al_vec(lists:duplicate(al_wrap((Nb + 1)), 0))
+), 0);
+            false -> xav_amir_fn_liveness_fix(
+                Nb,
+                Bsum,
+                Masks,
+                al_vec(lists:duplicate(al_wrap((Nb + 1)), 0)),
+                al_wrap((24 + Nb))
+            )
+        end
     end.
 
-%% Union the live-in masks `lin` of successor blocks `succs`.
+%% Union the live-in masks `lin` (borrowed `&i64-vec`) of successor blocks `succs`.
 % local
-% -spec xav_amir_succ_live_or(xai_int_list(), xai_int_int_map(), integer()) -> integer().
+% &borrow: Lin: &i64-vec
+% -spec xav_amir_succ_live_or(xai_int_list(), list(integer()), integer()) -> integer().
 xav_amir_succ_live_or(Succs, Lin, Acc) ->
     case (Succs =:= nil orelse Succs =:= []) of
         true -> Acc;
-        false -> xav_amir_succ_live_or(al_cdr(Succs), Lin, (Acc bor al_map_get_or(Lin, al_car(Succs), 0)))
+        false -> xav_amir_succ_live_or(al_cdr(Succs), Lin, (Acc bor al_at(Lin, al_car(Succs))))
     end.
 
 %% Fold the current callee masks `masks` over one block's `(tgt . avail)` callee list.
@@ -1912,48 +1922,57 @@ xav_amir_arg_edges_or(Cs, Masks, Acc) ->
             )
     end.
 
-%% One backward liveness pass over blocks `b` down to 0: (values lin changed).
+%% One in-place backward liveness pass over blocks `b` down to 0 on `!i64-vec` `lin` (sets `lin[nb] = 1` on change).
 % local
-% -spec xav_amir_fn_liveness_pass(integer(), #{integer() => any()}, xai_str_int_map(), xai_int_int_map(), boolean()) -> any().
-xav_amir_fn_liveness_pass(B, Bsum, Masks, Lin, Chg) ->
+% !unique: Lin: !i64-vec, -> !i64-vec
+% -spec xav_amir_fn_liveness_pass(integer(), integer(), list(), xai_str_int_map(), list(integer())) -> list(integer()).
+xav_amir_fn_liveness_pass(B, Nb, Bsum, Masks, Lin) ->
     case (B < 0) of
-        true -> {values, Lin, Chg};
+        true -> Lin;
         false ->
-            V = maps:get(B, Bsum, nil),
+            V = al_at(Bsum, B),
             Cs = al_at(V, 3),
             U = case (Cs =:= nil orelse Cs =:= []) of
                 true -> al_at(V, 0);
                 false -> xav_amir_arg_edges_or(Cs, Masks, al_at(V, 0))
             end,
             Nv = (U bor (xav_amir_succ_live_or(al_at(V, 2), Lin, 0) band (53199 band (al_at(V, 1) bxor 65535)))),
-            Ov = al_map_get_or(Lin, B, 0),
+            Ov = al_at(Lin, B),
             case (Nv =:= Ov) of
-                true -> xav_amir_fn_liveness_pass(al_wrap((B - 1)), Bsum, Masks, Lin, Chg);
-                false -> xav_amir_fn_liveness_pass(al_wrap((B - 1)), Bsum, Masks, al_put(Lin, B, Nv), true)
+                true -> xav_amir_fn_liveness_pass(al_wrap((B - 1)), Nb, Bsum, Masks, Lin);
+                false ->
+                    xav_amir_fn_liveness_pass(
+                        al_wrap((B - 1)),
+                        Nb,
+                        Bsum,
+                        Masks,
+                        i64_vec_set(i64_vec_set(Lin, B, Nv), Nb, 1)
+                    )
             end
     end.
 
-%% Iterate intra-procedural liveness to its fixed point and return block 0's live-in mask (53199 if not converged).
+%% Iterate intra-procedural liveness to its fixed point in place on `!i64-vec` and return block 0's live-in mask.
 % local
-% -spec xav_amir_fn_liveness_fix(integer(), #{integer() => any()}, xai_str_int_map(), xai_int_int_map(), integer()) -> integer().
+% !unique: Lin: !i64-vec
+% -spec xav_amir_fn_liveness_fix(integer(), list(), xai_str_int_map(), list(integer()), integer()) -> integer().
 xav_amir_fn_liveness_fix(Nb, Bsum, Masks, Lin, Steps) ->
     case (Steps =< 0) of
         true -> 53199;
         false ->
-            {values, Lin2, Chg} = xav_amir_fn_liveness_pass(al_wrap((Nb - 1)), Bsum, Masks, Lin, nil),
-            case al_truthy(Chg) of
+            Lin2 = xav_amir_fn_liveness_pass(al_wrap((Nb - 1)), Nb, Bsum, Masks, i64_vec_set(Lin, Nb, 0)),
+            case (al_at(Lin2, Nb) =:= 1) of
                 true -> xav_amir_fn_liveness_fix(Nb, Bsum, Masks, Lin2, al_wrap((Steps - 1)));
-                false -> al_map_get_or(Lin2, 0, 0)
+                false -> al_at(Lin2, 0)
             end
     end.
 
 %% True when some block in `[b, nb)` has a user callee.
 % local
-% -spec xav_amir_fn_has_callees_p(integer(), integer(), #{integer() => any()}) -> boolean().
+% -spec xav_amir_fn_has_callees_p(integer(), integer(), list()) -> boolean().
 xav_amir_fn_has_callees_p(B, Nb, Bsum) ->
     case (B >= Nb) of
         true -> nil;
-        false -> case (not al_null(al_at(maps:get(B, Bsum, nil), 3))) of
+        false -> case (not al_null(al_at(al_at(Bsum, B), 3))) of
             true -> true;
             false -> xav_amir_fn_has_callees_p(al_wrap((B + 1)), Nb, Bsum)
         end
@@ -2052,7 +2071,7 @@ xav_amir_interproc_fn(Fe, Masks, Cfgs, Mvmap, Edges, Icache, Xrefs) ->
         al_nth(1, Fe),
         HasJtbl,
         Jmap,
-        #{},
+        al_vec(lists:duplicate(Nb, nil)),
         true,
         nil
     ),

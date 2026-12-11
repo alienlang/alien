@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 28 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -11681,6 +11681,47 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
   };
 }
 
+/// Fail-closed MIR negative tests for u64 raw-return R1 separation and tagged-val argument provenance.
+// local
+[[nodiscard]] AlVal xav_air_neg_u64_cases() {
+  return al_list(
+    xav_amir_neg(
+      "air-mir-neg-u64-unbox-raw-root",
+      "xfn_u64w_674b",
+      int64_t{1},
+      true,
+      al_list(int64_t{0}, "xfn_u64w_674b"),
+      al_list(int64_t{18}, int64_t{5}),
+      al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+      al_list(int64_t{20}, int64_t{1}),
+      al_list(int64_t{12}, int64_t{4}, int64_t{8}),
+      al_list(int64_t{142}, int64_t{5}, int64_t{-16}, int64_t{7}),
+      al_list(int64_t{9}, "rt_w1d_val_to_low_u64"),
+      al_list(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{0}),
+      al_list(int64_t{9}, "rt_b_cons"),
+      al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+      al_list(int64_t{19}, int64_t{5}),
+      al_list(int64_t{21})
+    ),
+    xav_amir_neg(
+      "air-mir-neg-u64-raw-to-val-arg",
+      "xfn_u64w_674c",
+      int64_t{0},
+      true,
+      al_list(int64_t{0}, "xfn_u64w_674c"),
+      al_list(int64_t{18}, int64_t{5}),
+      al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+      al_list(int64_t{20}, int64_t{0}),
+      al_list(int64_t{9}, "rt_w1d_val_to_low_u64"),
+      al_list(int64_t{1}, int64_t{7}, int64_t{0}),
+      al_list(int64_t{9}, "rt_w1d_val_to_low_u64"),
+      al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+      al_list(int64_t{19}, int64_t{5}),
+      al_list(int64_t{21})
+    )
+  );
+}
+
 /// Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 [[nodiscard]] AlVal xav_air_negative_tests() {
   return xav_amir_cat_segs(
@@ -11745,7 +11786,8 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
       xav_air_neg_group_48(),
       xav_air_neg_group_49(),
       xav_air_neg_group_50(),
-      xav_air_neg_group_51()
+      xav_air_neg_group_51(),
+      xav_air_neg_u64_cases()
     ),
     nullptr
   );

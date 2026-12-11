@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 252 fns, 0 structs | 41 effectful]
+# [Alien pure view (python) | 255 fns, 0 structs | 41 effectful]
 # effects: sys-exec=9, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1754,6 +1754,51 @@ def xal_xao7_slices(raw: str, pv: list[Any], i: int, end: int, tail_2) -> list[A
     else:
         return xal_xao7_slices(raw, pv, i, al_wrap((end - 1)), cons(xal_slice_opt(raw, al_at(pv, al_wrap((end - 1))), al_at(pv, end)), tail_2))
 
+# Validate packed `[u32 off, u32 slen, sym]*` definition table framing and optional max-offset bound (`max-off < 0` skips).
+# local
+def xal_validate_defs_bin(bin: str, pos: int, end: int, max_off: int) -> bool:
+    if (pos >= end):
+        return al_bool(al_num_eq(pos, end))
+    elif (al_wrap((pos + 8)) > end):
+        return None
+    else:
+        off = bytes_u32_at(bin, pos)
+        slen = bytes_u32_at(bin, al_wrap((pos + 4)))
+        if (((max_off >= 0) and (off > max_off)) or
+            (slen > 268435456) or
+            (slen > al_wrap((end - al_wrap((pos + 8)))))):
+            return None
+        else:
+            return xal_validate_defs_bin(bin, al_wrap((al_wrap((pos + 8)) + slen)), end, max_off)
+
+# Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`).
+# local
+def xal_validate_syms_bin(bin: str, pos: int, end: int) -> bool:
+    if (pos >= end):
+        return al_bool(al_num_eq(pos, end))
+    elif (al_wrap((pos + 4)) > end):
+        return None
+    else:
+        slen = bytes_u32_at(bin, pos)
+        if ((slen > 268435456) or (slen > al_wrap((end - al_wrap((pos + 4)))))):
+            return None
+        else:
+            return xal_validate_syms_bin(bin, al_wrap((al_wrap((pos + 4)) + slen)), end)
+
+# Validate packed `[u32 slen, name, u64 val]*` metadata table framing (`uexp`, `uchk`, `cexp`).
+# local
+def xal_validate_u64_tbl_bin(bin: str, pos: int, end: int) -> bool:
+    if (pos >= end):
+        return al_bool(al_num_eq(pos, end))
+    elif (al_wrap((pos + 4)) > end):
+        return None
+    else:
+        slen = bytes_u32_at(bin, pos)
+        if ((slen > 268435456) or (al_wrap((slen + 8)) > al_wrap((end - al_wrap((pos + 4)))))):
+            return None
+        else:
+            return xal_validate_u64_tbl_bin(bin, al_wrap((al_wrap((pos + 12)) + slen)), end)
+
 # Validate XAO7 / XAO8 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 27-slot
 # XaoObject. An `XAO8` object (Wave-T18) carries two more sections, the borrow masks `bexp` / `bchk` (slots 25 and
 # 26); an `XAO7` object decodes with both empty.
@@ -1770,6 +1815,8 @@ def xal_decode_xao2(raw: str):
         pv = xal_xao7_bounds(raw, (xal_t18c_xao8_sec_names() if al_truthy(is8) else xal_xao7_sec_names()), 8, hdr, None)
         l_id = al_wrap((al_at(pv, 1) - al_at(pv, 0)))
         l_tb = al_wrap((al_at(pv, 3) - al_at(pv, 2)))
+        l_gb = al_wrap((al_at(pv, 4) - al_at(pv, 3)))
+        l_mb = al_wrap((al_at(pv, 5) - al_at(pv, 4)))
         l_cb = al_wrap((al_at(pv, 6) - al_at(pv, 5)))
         l_tr = al_wrap((al_at(pv, 11) - al_at(pv, 10)))
         l_cr = al_wrap((al_at(pv, 12) - al_at(pv, 11)))
@@ -1788,6 +1835,16 @@ def xal_decode_xao2(raw: str):
         elif ((not (ute is None)) and
             ((ute < 0) or (ute > l_tb) or (al_truthy(is_a64) and (not al_num_eq((ute & 3), 0))))):
             raise RuntimeError("Malformed XAO7 user_text_end")
+        elif (not (al_truthy(xal_validate_defs_bin(raw, al_at(pv, 6), al_at(pv, 7), l_tb)) and
+            al_truthy(xal_validate_defs_bin(raw, al_at(pv, 7), al_at(pv, 8), l_gb)) and
+            al_truthy(xal_validate_defs_bin(raw, al_at(pv, 8), al_at(pv, 9), l_mb)) and
+            al_truthy(xal_validate_defs_bin(raw, al_at(pv, 9), al_at(pv, 10), l_cb)) and
+            al_truthy(xal_validate_syms_bin(raw, al_at(pv, 12), al_at(pv, 13))) and
+            al_truthy(xal_validate_defs_bin(raw, al_at(pv, 14), al_at(pv, 15), -1)) and
+            al_truthy(xal_validate_u64_tbl_bin(raw, al_at(pv, 15), al_at(pv, 16))) and
+            al_truthy(xal_validate_u64_tbl_bin(raw, al_at(pv, 16), al_at(pv, 17))) and
+            al_truthy(xal_validate_u64_tbl_bin(raw, al_at(pv, 17), al_at(pv, 18))))):
+            raise RuntimeError("Malformed XAO7 packed symbol or metadata table")
         elif (not al_truthy(xal_validate_cchk_bin(raw, al_at(pv, 18), al_at(pv, 19)))):
             raise RuntimeError("Malformed XAO7 cchk section")
         elif (not al_truthy(xal_validate_btbl_bin(raw, al_at(pv, 19), al_at(pv, 20), l_cb))):

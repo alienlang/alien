@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 192 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -328,8 +328,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -372,6 +371,18 @@ template <typename T> inline bool al_is_pair(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_vec(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_sym(const T& x) {
+  if constexpr (requires { x.is_sym(); }) return x.is_sym();
+  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline bool al_is_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
@@ -394,13 +405,6 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (std::is_same_v<D, AlVal>) return x.is_str() ? (x.sv.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x.sv))) : static_cast<int64_t>(x);
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
-}
-template <typename T> inline double al_f64(const T& x) {
-  using D = std::decay_t<T>;
-  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
-  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
-  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
-  else { (void)x; return 0.0; }
 }
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
@@ -431,25 +435,25 @@ template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
     return c[static_cast<std::size_t>(k)];
   } else { (void)c; (void)raw; return AlVal{}; }
 }
+template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { std::tuple_size<D>::value; }) {
+    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);
+    else return AlVal{};
+  } else { return al_at(c, static_cast<int64_t>(I)); }
+}
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
 inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }
-template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
-  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
-    using E = typename C::value_type;
-    const int64_t k = al_int(idx);
-    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
-      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
-      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
-      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
-    }
-  } else { (void)idx; (void)v; }
-  return c;
-}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -541,6 +545,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+inline std::string al_string_downcase(std::string s) {
+  for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
+  return s;
+}
 inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
   if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
@@ -574,7 +582,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xav_t2_check_calls_loop(std::string arch, std::string fn_name, auto recs, auto acs, auto imap, int64_t n, int64_t out_bytes, auto pset, auto snaps, auto uc, auto us);
 [[nodiscard]] std::tuple<AlVal, AlVal> xav_t2_check_no_stray_out_stores(std::string arch, std::string fn_name, auto imap, int64_t i, int64_t n, int64_t out_bytes, auto used);
 [[nodiscard]] std::tuple<AlVal, AlVal> xav_t2_check_raw_mv_no_tc_loop(std::string arch, std::string fn_name, auto imap, int64_t i, int64_t n, bool has_call);
-[[nodiscard]] AlVal xav_t2_list_to_vec(auto xs);
+[[nodiscard]] std::vector<AlVal> xav_t2_list_to_vec(auto xs);
 [[nodiscard]] std::tuple<bool, std::string> xav_tier2_verify_loop(std::string arch, auto fents, auto pos_afns, auto fmap, auto seen_afns, bool v2_p, bool has_lmod, auto lbl_to_air);
 
 /// Extract the first section tagged `tag` from an `(ev 1 ...)` evidence element, or nil.
@@ -1132,34 +1140,100 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Check every call/tailcall form in one AIR-L block body against `fmap`.
+/// Check every call/tailcall form in one AIR-L block body against `fmap` (fast symbol identity check before string alloc).
 // local
 [[nodiscard]] std::tuple<bool, std::string> xav_t2_check_air_abi_body(std::string fnm, auto forms, auto fmap) {
   if (!al_is_pair(forms)) {
     return std::make_tuple(true, "OK");
   } else {
     const auto f = al_head(forms);
-    const auto is_eq = (al_is_pair(f) && al_equal(xav_air_id(al_head(f)), "=") && (xav_list_len(f) >= int64_t{3}));
-    const auto lhs = al_if(al_truthy(is_eq), [&]() { return al_nth(int64_t{1}, f); }, [&]() { return nullptr; });
+    const auto fh = al_if(al_is_pair(f), [&]() { return al_head(f); }, [&]() { return nullptr; });
+    const auto is_eq = (al_is_pair(f) &&
+      (al_eq(fh, al_sym("=")) || (al_is_str(fh) && al_equal(fh, "="))) &&
+      al_is_pair(al_tail(f)) &&
+      al_is_pair(al_tail(al_tail(f))));
     const auto rhs = al_if(al_truthy(is_eq), [&]() { return al_nth(int64_t{2}, f); }, [&]() { return f; });
-    const auto cls = [&]() -> AlVal {
-      if (al_truthy(is_eq)) {
-        return al_tail(al_tail(al_tail(f)));
-      } else if (al_is_pair(f)) {
-        return al_tail(f);
-      } else {
-        return nullptr;
+    const auto rh = al_if(al_is_pair(rhs), [&]() { return al_head(rhs); }, [&]() { return nullptr; });
+    const auto is_dir = al_or(
+      al_eq(rh, al_sym("call")),
+      [&]() -> AlVal {
+        return al_or(
+          al_eq(rh, al_sym("call.u")),
+          [&]() -> AlVal {
+            return al_or(
+              al_eq(rh, al_sym("tailcall")),
+              [&]() -> AlVal {
+                return al_or(
+                  al_eq(rh, al_sym("tailcall.u")),
+                  [&]() -> AlVal {
+                    return al_or(
+                      al_and(
+                        al_is_str(rh),
+                        [&]() -> AlVal {
+                          return [&]() -> AlVal {
+                            const auto op = al_string_downcase(rh);
+                            return (al_equal(op, "call") ||
+                              al_equal(op, "call.u") ||
+                              al_equal(op, "tailcall") ||
+                              al_equal(op, "tailcall.u"));
+                          }();
+                        }
+                      ),
+                      [&]() -> AlVal {
+                        return al_and(
+                          al_is_sym(rh),
+                          [&]() -> AlVal {
+                            return al_and(
+                              (!al_is_null(rh)),
+                              [&]() -> AlVal {
+                                return [&]() -> AlVal {
+                                  const auto s = al_str(rh);
+                                  return al_and(
+                                    (al_len(s) > int64_t{0}),
+                                    [&]() -> AlVal {
+                                      return al_and(
+                                        (al_at_c<0>(s) <= int64_t{90}),
+                                        [&]() -> AlVal {
+                                          return [&]() -> AlVal {
+                                            const auto op = al_string_downcase(s);
+                                            return (al_equal(op, "call") ||
+                                              al_equal(op, "call.u") ||
+                                              al_equal(op, "tailcall") ||
+                                              al_equal(op, "tailcall.u"));
+                                          }();
+                                        }
+                                      );
+                                    }
+                                  );
+                                }();
+                              }
+                            );
+                          }
+                        );
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
       }
-    }();
-    const auto op = al_if(al_is_pair(rhs), [&]() { return xav_air_id(al_head(rhs)); }, [&]() { return ""; });
-    const auto is_dir = (al_equal(op, "call") ||
-      al_equal(op, "call.u") ||
-      al_equal(op, "tailcall") ||
-      al_equal(op, "tailcall.u"));
+    );
     const auto cname = al_if(al_truthy(is_dir), [&]() { return xav_t2_call_callee(rhs); }, [&]() { return nullptr; });
     if (al_is_null(cname) || (!(al_has(fmap, cname)))) {
       return xav_t2_check_air_abi_body(fnm, al_tail(forms), fmap);
     } else {
+      const auto lhs = al_if(al_truthy(is_eq), [&]() { return al_nth(int64_t{1}, f); }, [&]() { return nullptr; });
+      const auto cls = [&]() -> AlVal {
+        if (al_truthy(is_eq)) {
+          return al_tail(al_tail(al_tail(f)));
+        } else if (al_is_pair(f)) {
+          return al_tail(f);
+        } else {
+          return nullptr;
+        }
+      }();
       const auto callee = al_get(fmap, cname);
       const auto cp = xav_t2_air_fn_parts(callee);
       const auto fconv = xav_t2_air_conv(al_nth(int64_t{2}, cp));
@@ -1438,6 +1512,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Return true when `xs` has at least `n` cons cells (O(n) without walking the entire tail).
+// local
+[[nodiscard]] bool xav_t2_at_least_p(auto xs, int64_t n) {
+  if (n <= int64_t{0}) {
+    return true;
+  } else if (!al_is_pair(xs)) {
+    return false;
+  } else {
+    return xav_t2_at_least_p(al_tail(xs), al_fx_sub(n, int64_t{1}));
+  }
+}
+
 /// Validate `(entry-copy START END (J AIR-VID MACH-IDX LOC) ...)` against `imap` and bound `slot-m`.
 /// Returns `(values ok msg cdef-map)` where `cdef-map` maps `MACH-IDX -> (list (cons dst-reg air-vid) ...)`.
 // local
@@ -1452,32 +1538,36 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto s0 = al_nth(int64_t{1}, ec);
     const auto e0 = al_nth(int64_t{2}, ec);
     const auto rows = al_tail(al_tail(al_tail(ec)));
-    const auto n = al_len(imap);
-    const auto first_call = xav_t2_first_call_idx(arch, imap, int64_t{0}, n);
     if ((m_in == int64_t{0}) && (!al_is_null(rows))) {
       return std::make_tuple(nullptr, al_cat(fn_name, ": non-empty entry-copy for M-IN=0"), AlMap{});
     } else if ((live_in > int64_t{0}) && (xav_list_len(rows) < live_in)) {
       return std::make_tuple(nullptr, al_cat(fn_name, ": missing Tier-2 entry-copy row for live incoming parameter"), AlMap{});
-    } else if ((!al_is_null(rows)) && ((s0 < int64_t{0}) || (e0 > n) || (s0 > e0) || (e0 > first_call))) {
-      return std::make_tuple(nullptr, al_cat(fn_name, ": Tier-2 entry-copy range lies after first call or out of bounds"), AlMap{});
+    } else if ((m_in == int64_t{0}) && al_is_null(rows)) {
+      return std::make_tuple(true, "OK", AlMap{});
     } else {
-      const auto [ok, msg, seen, cdefs] = xav_t2_check_entry_rows(
-        arch,
-        fn_name,
-        rows,
-        s0,
-        e0,
-        m_in,
-        slot_m,
-        imap,
-        AlMap{},
-        AlMap{}
-      );
-      if (!al_truthy(ok)) {
-        return std::make_tuple(nullptr, msg, cdefs);
+      const auto n = al_len(imap);
+      const auto first_call = al_if(al_is_null(rows), [&]() { return n; }, [&]() { return xav_t2_first_call_idx(arch, imap, int64_t{0}, n); });
+      if ((!al_is_null(rows)) && ((s0 < int64_t{0}) || (e0 > n) || (s0 > e0) || (e0 > first_call))) {
+        return std::make_tuple(nullptr, al_cat(fn_name, ": Tier-2 entry-copy range lies after first call or out of bounds"), AlMap{});
       } else {
-        const auto [ok2, msg2] = xav_t2_check_no_stray_in_loads(arch, fn_name, imap, int64_t{0}, n, s0, e0, m_in);
-        return std::make_tuple(ok2, msg2, cdefs);
+        const auto [ok, msg, seen, cdefs] = xav_t2_check_entry_rows(
+          arch,
+          fn_name,
+          rows,
+          s0,
+          e0,
+          m_in,
+          slot_m,
+          imap,
+          AlMap{},
+          AlMap{}
+        );
+        if (!al_truthy(ok)) {
+          return std::make_tuple(nullptr, msg, cdefs);
+        } else {
+          const auto [ok2, msg2] = xav_t2_check_no_stray_in_loads(arch, fn_name, imap, int64_t{0}, n, s0, e0, m_in);
+          return std::make_tuple(ok2, msg2, cdefs);
+        }
       }
     }
   }
@@ -3234,6 +3324,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           case int64_t{190}:
           case int64_t{191}:
           case int64_t{211}:
+          case int64_t{248}:
           {
             return true;
           }
@@ -5365,17 +5456,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         const auto acalls = xav_t2_scan_air_calls(arch, air_blks, nullptr, int64_t{0}, false);
         const auto air_call_list = al_nth(int64_t{0}, acalls);
         const auto exp_ob = xav_t2_bytes(al_nth(int64_t{1}, acalls));
-        const auto pinfo = xav_t2_in_param_info(
-          al_nth(int64_t{2}, afn),
-          exp_rows,
-          air_blks,
-          AlMap{},
-          AlMap{},
-          int64_t{0}
-        );
-        const auto slot_m = al_nth(int64_t{0}, pinfo);
-        const auto live_in = al_nth(int64_t{2}, pinfo);
-        const auto air_toks = xav_t2_build_air_tokens(al_nth(int64_t{2}, afn), air_blks);
+        const auto pinfo = [&]() -> AlVal {
+          if (exp_min == int64_t{0}) {
+            return nullptr;
+          } else {
+            return xav_t2_in_param_info(
+              al_nth(int64_t{2}, afn),
+              exp_rows,
+              air_blks,
+              AlMap{},
+              AlMap{},
+              int64_t{0}
+            );
+          }
+        }();
+        const auto slot_m = al_if(al_is_null(pinfo), [&]() { return AlMap{}; }, [&]() { return al_nth(int64_t{0}, pinfo); });
+        const auto live_in = al_if(al_is_null(pinfo), [&]() { return int64_t{0}; }, [&]() { return al_nth(int64_t{2}, pinfo); });
         if (!(xav_t2_reps_eq_p(sig_preps, air_preps) &&
           xav_t2_reps_eq_p(sig_rreps, air_rreps) &&
           xav_t2_conv_eq_p(sig_conv, air_conv))) {
@@ -5389,21 +5485,63 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         } else if (!(out_b == exp_ob)) {
           return std::make_tuple(false, al_cat(fn_name, ": tier2-v1 OUT-BYTES disagrees with derived AIR-L Tier-2 calls"));
         } else {
-          const auto [ok1, msg1, cdefs] = xav_t2_check_entry(arch, fn_name, ec, m_in, live_in, slot_m, imap);
+          const auto raw_mv_p = xav_t2_conv_has_p(air_conv, "raw-mv");
+          const auto need_imap = al_or(
+            (m_in > int64_t{0}),
+            [&]() -> AlVal {
+              return al_or(
+                (out_b > int64_t{0}),
+                [&]() -> AlVal {
+                  return al_or(
+                    al_is_pair(air_call_list),
+                    [&]() -> AlVal {
+                      return al_or(
+                        raw_mv_p,
+                        [&]() -> AlVal {
+                          return al_or(
+                            (al_is_pair(cs) && al_is_pair(al_tail(cs))),
+                            [&]() -> AlVal {
+                              return (al_is_pair(ec) && xav_t2_at_least_p(ec, int64_t{4}));
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+          const auto imap1 = [&]() -> AlVal {
+            if (!al_truthy(need_imap)) {
+              return std::vector<AlVal>{};
+            } else if (al_is_vec(imap)) {
+              return imap;
+            } else {
+              const auto ins = al_if((al_is_pair(fent) && (flen >= int64_t{5})), [&]() { return al_nth(int64_t{4}, fent); }, [&]() { return nullptr; });
+              if (al_is_pair(ins)) {
+                return xav_t2_list_to_vec(ins);
+              } else {
+                return std::vector<AlVal>{};
+              }
+            }
+          }();
+          const auto [ok1, msg1, cdefs] = xav_t2_check_entry(arch, fn_name, ec, m_in, live_in, slot_m, imap1);
           if (!al_truthy(ok1)) {
             return std::make_tuple(false, msg1);
           } else {
-            const auto want_s = al_if((al_is_pair(cs) && al_equal(xav_air_id(al_head(cs)), "calls")), [&]() { return xav_t2_collect_store_idxs(al_tail(cs), AlMap{}); }, [&]() { return AlMap{}; });
-            const auto rmap = xav_t2_rodata_map(al_nth(int64_t{6}, fent));
+            const auto want_s = al_if((al_is_pair(cs) && al_is_pair(al_tail(cs)) && al_equal(xav_air_id(al_head(cs)), "calls")), [&]() { return xav_t2_collect_store_idxs(al_tail(cs), AlMap{}); }, [&]() { return AlMap{}; });
+            const auto has_ws = (al_len(want_s) > int64_t{0});
+            const auto rmap = al_if(al_truthy(has_ws), [&]() { return xav_t2_rodata_map(al_nth(int64_t{6}, fent)); }, [&]() { return AlMap{}; });
             const auto pro_sp = [&]() -> AlVal {
-              if (al_len(want_s) == int64_t{0}) {
+              if (!al_truthy(has_ws)) {
                 return nullptr;
               } else {
                 return xav_t2_prove_frame_sp(
                   arch,
-                  imap,
+                  imap1,
                   int64_t{0},
-                  al_len(imap),
+                  al_len(imap1),
                   nullptr,
                   nullptr,
                   true,
@@ -5411,21 +5549,27 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 );
               }
             }();
-            const auto tmap0 = xav_t2_seed_entry_tokens(
-              arch,
-              al_nth(int64_t{2}, afn),
-              exp_rows,
-              al_put(al_put(AlMap{}, "hclean", "1"), "f64clean", "1")
-            );
+            const auto tmap0 = [&]() -> AlVal {
+              if (!al_truthy(has_ws)) {
+                return AlMap{};
+              } else {
+                return xav_t2_seed_entry_tokens(
+                  arch,
+                  al_nth(int64_t{2}, afn),
+                  exp_rows,
+                  al_put(al_put(AlMap{}, "hclean", "1"), "f64clean", "1")
+                );
+              }
+            }();
             const auto [ok_s, msg_s, snaps] = [&]() -> std::tuple<AlVal, AlVal, AlVal> {
-              if (al_len(want_s) == int64_t{0}) {
+              if (!al_truthy(has_ws)) {
                 return std::make_tuple(true, "OK", AlMap{});
               } else {
                 return xav_t2_run_tokens_cfg(
                   arch,
                   fn_name,
                   fent,
-                  imap,
+                  imap1,
                   cdefs,
                   rmap,
                   pro_sp,
@@ -5438,6 +5582,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             if (!al_truthy(ok_s)) {
               return std::make_tuple(false, msg_s);
             } else {
+              const auto air_toks = al_if(al_is_pair(air_call_list), [&]() { return xav_t2_build_air_tokens(al_nth(int64_t{2}, afn), air_blks); }, [&]() { return AlMap{}; });
               const auto [ok2, msg2] = xav_t2_check_calls(
                 arch,
                 fn_name,
@@ -5445,14 +5590,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 air_call_list,
                 out_b,
                 tot_bytes,
-                imap,
+                imap1,
                 air_toks,
                 snaps
               );
               if (!al_truthy(ok2)) {
                 return std::make_tuple(false, msg2);
-              } else if (xav_t2_conv_has_p(air_conv, "raw-mv")) {
-                return xav_t2_check_raw_mv_no_tc(arch, fn_name, imap, int64_t{0}, al_len(imap));
+              } else if (al_truthy(raw_mv_p)) {
+                return xav_t2_check_raw_mv_no_tc(arch, fn_name, imap1, int64_t{0}, al_len(imap1));
               } else {
                 return std::make_tuple(true, "OK");
               }
@@ -5488,19 +5633,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Fill vector `v` from index `i` with elements of list `xs`.
+/// Fill mutable `!vec` `v` from index `i` with elements of list `xs` in O(N) in place.
 // local
-[[nodiscard]] AlVal xav_t2_fill_vec(auto xs, auto v, int64_t i) {
+// !unique: v: (!vec any)
+[[nodiscard]] std::vector<AlVal> xav_t2_fill_vec(auto xs, std::vector<AlVal> v, int64_t i) {
   if (!al_is_pair(xs)) {
     return v;
   } else {
-    return xav_t2_fill_vec(al_tail(xs), al_vec_set(v, i, al_head(xs)), al_fx_add(i, int64_t{1}));
+    return xav_t2_fill_vec(al_tail(xs), al_put(v, i, al_head(xs)), al_fx_add(i, int64_t{1}));
   }
 }
 
-/// Convert proper list `xs` into a vector of the same elements.
+/// Convert proper list `xs` into a vector of the same elements in O(N).
 // local
-[[nodiscard]] AlVal xav_t2_list_to_vec(auto xs) {
+[[nodiscard]] std::vector<AlVal> xav_t2_list_to_vec(auto xs) {
   const auto n = xav_list_len(xs);
   if (n <= int64_t{0}) {
     return std::vector<AlVal>{};
@@ -6200,8 +6346,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto fe = al_head(fents);
     const auto pos_afn = al_if(al_is_pair(pos_afns), [&]() { return al_head(pos_afns); }, [&]() { return nullptr; });
     const auto fn_name = al_if((al_is_pair(fe) && al_is_str(al_nth(int64_t{0}, fe))), [&]() { return al_nth(int64_t{0}, fe); }, [&]() { return "?"; });
-    const auto insts = al_if((al_is_pair(fe) && (xav_list_len(fe) >= int64_t{5})), [&]() { return al_nth(int64_t{4}, fe); }, [&]() { return nullptr; });
-    const auto imap = al_if(al_is_pair(insts), [&]() { return xav_t2_list_to_vec(insts); }, [&]() { return std::vector<AlVal>{}; });
     const auto [ok_b, msg_b, afn] = xav_t2_bind_one_air_fn(fe, fn_name, fmap, pos_afn, has_lmod);
     if (!al_truthy(ok_b)) {
       return std::make_tuple(false, msg_b);
@@ -6210,7 +6354,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       if (al_is_str(anm) && al_has(seen_afns, anm)) {
         return std::make_tuple(false, al_cat(fn_name, ": AIR-L function '", anm, "' already bound to MIR entry '", al_get(seen_afns, anm), "'"));
       } else {
-        const auto [ok, msg] = xav_tier2_verify_bound(arch, fe, imap, afn, v2_p, has_lmod, lbl_to_air);
+        const auto [ok, msg] = xav_tier2_verify_bound(arch, fe, nullptr, afn, v2_p, has_lmod, lbl_to_air);
         if (!al_truthy(ok)) {
           return std::make_tuple(false, msg);
         } else {

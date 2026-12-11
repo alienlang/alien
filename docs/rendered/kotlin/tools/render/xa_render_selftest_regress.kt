@@ -2506,24 +2506,30 @@ fun xarStCppRegress(td: Any?): Any? {
             val cppCode = xarStMRs(regSrc, presReg.second, "cpp", true)
             cppCode
         }
-        val txtOk = xarStMChk(
-            regRes,
-            _has(
-                "OkT",
-                "ErrT",
-                "AlBox<Chain>",
-                "AlBox<IList>",
-                "std::monostate",
-                "[[noreturn]]",
-                "std::string(\"a\\000b\", 3)",
-                "?\\?=",
-                "\\342\\200\\256",
-                "xar_init_",
-                "[]() -> int",
-                "// effects: !io"
-            ),
-            _no("... return", "__xar_", "__v")
-        )
+        val dunderKw = xarCppKwMap()
+        val dunderOk = (xarCppSanitizeIdent("a__b", dunderKw) == "a_x_b" &&
+            xarCppSanitizeIdent("a___b", dunderKw) == "a_x_x_b" &&
+            xarCppSanitizeIdent("a____b", dunderKw) == "a_x_x_x_b" &&
+            stringFind(xarCppSanitizeIdent("a_____b", dunderKw), "__", 0L) < 0L)
+        val txtOk = (dunderOk != null &&
+            xarStMChk(
+                regRes,
+                _has(
+                    "OkT",
+                    "ErrT",
+                    "AlBox<Chain>",
+                    "AlBox<IList>",
+                    "std::monostate",
+                    "[[noreturn]]",
+                    "std::string(\"a\\000b\", 3)",
+                    "?\\?=",
+                    "\\342\\200\\256",
+                    "xar_init_",
+                    "[]() -> int",
+                    "// effects: !io"
+                ),
+                _no("... return", "__xar_", "__v")
+            ) != null)
         val cp = xarPathJoin(td, "cpp_regress.cpp")
         writeFile(cp, regRes + driverCpp)
         val (gOk, gErr) = xarCompileRunCpp("g++", cp, td, "CPP20_REGRESS_OK\n")

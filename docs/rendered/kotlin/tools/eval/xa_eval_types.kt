@@ -86,9 +86,13 @@ fun xaeLookupTdeclParams(nm: String, smap: XaeSymMap): Any? {
     return smap[sym("__typ_params:" + nm)]
 }
 
-// Looks up a registered type alias record #(tparams rhs) by lowercase name, returning nil when absent.
+// Looks up a registered type alias record #(tparams rhs) by lowercase name, skipping symbol interning when no aliases exist.
 fun xaeLookupAlias(nm: String, smap: XaeSymMap): Any? {
-    return smap[sym("__typ_alias:" + nm)]
+    if (smap["__xae_has_alias"] == null) {
+        return null
+    } else {
+        return smap[sym("__typ_alias:" + nm)]
+    }
 }
 
 // Collects all alias names referenced across a list of type expressions for cycle detection.
@@ -2088,9 +2092,9 @@ fun xaeNormSymTypeIn(s: String, smap: Any?): Any? {
     }
 }
 
-// Checks whether a runtime descriptor value is a string starting with the given prefix.
+// Checks whether a runtime descriptor value is a string starting with the given prefix (zero substring allocation).
 fun xaeStrPfxP(s: Any?, pfx: String): Boolean {
-    return (stringp(s) && s.size >= pfx.length && sub(s, 0L, pfx.length) == pfx)
+    return (stringp(s) && stringEqAt(s, 0L, pfx) != null)
 }
 
 // Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding.
@@ -2765,35 +2769,37 @@ fun xaeExactNumPtP(pt: Any?): Boolean {
     return (pt == "int" || pt == "num" || pt == "opt:int" || pt == "opt:num")
 }
 
-// Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors (only a
-// plain i64 parameter reports the i64-specific message; a nullable (? i64) one fails with "Runtime type error" like compiled code).
+// Checks all typed call arguments against parameter descriptors, fast-pathing `any` (0) and `i64` (1) inline.
 fun xaeCheckPtypes(pts: Any?, vals: Any?, smap: Any?, cname: Any?): Any? {
-    when {
-        (pts == null || vals == null) -> {
-            return true
-        }
-        xaeTypeOkP(pts.first, vals.first, smap) != null -> {
-            return xaeCheckPtypes(pts.second, vals.second, smap, cname)
-        }
-        pts.first == 1L -> {
-            if (numberp(vals.first) && !f64p(vals.first)) {
-                return xaeRaise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
-            } else {
-                return xaeRaise("Type error: expected i64, got " + xaeTypeName(vals.first))
+    if (pts == null || vals == null) {
+        return true
+    } else {
+        val pt = pts.first
+        val v = vals.first
+        when {
+            (pt == 0L || (pt == 1L && fixnump(v) != null) || xaeTypeOkP(pt, v, smap) != null) -> {
+                return xaeCheckPtypes(pts.second, vals.second, smap, cname)
             }
-        }
-        pts.first == "i64raw" -> {
-            if (numberp(vals.first) && !f64p(vals.first)) {
-                return xaeRaise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
-            } else {
-                return xaeRaise("Type error: expected i64, got " + xaeTypeName(vals.first))
+            pt == 1L -> {
+                if (numberp(v) && !f64p(v)) {
+                    return xaeRaise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
+                } else {
+                    return xaeRaise("Type error: expected i64, got " + xaeTypeName(v))
+                }
             }
-        }
-        (xaeUnionPtP(pts.first) || xaeExactNumPtP(pts.first) || xaeT12NamedPtP(pts.first)) -> {
-            return xaeRaise("Type error: expected " + xaeTypeExpectedName(pts.first) + ", got " + xaeTypeName(vals.first))
-        }
-        else -> {
-            return xaeRaise("Runtime type error")
+            pt == "i64raw" -> {
+                if (numberp(v) && !f64p(v)) {
+                    return xaeRaise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
+                } else {
+                    return xaeRaise("Type error: expected i64, got " + xaeTypeName(v))
+                }
+            }
+            (xaeUnionPtP(pt) || xaeExactNumPtP(pt) || xaeT12NamedPtP(pt)) -> {
+                return xaeRaise("Type error: expected " + xaeTypeExpectedName(pt) + ", got " + xaeTypeName(v))
+            }
+            else -> {
+                return xaeRaise("Runtime type error")
+            }
         }
     }
 }
@@ -2927,24 +2933,28 @@ fun xaePtRemove(pt: Any?, xs: List<Any?>, acc: List<Any?>): List<Any?> {
 // moving each tail return type to the front (deduplicated) to preserve exact inner-to-outer error ordering.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 fun xaeEvalSeqRtD(body: Any?, lenv: Any?, cgenv: Any?, rt: Any?, cname: Any?, d: Long): Any? {
-    val cur = xaeGenvChk(cgenv)
+    val cur = cgenv[10]
     when {
         (cur != null && cur.first == d) -> {
             val ps = cur.second
-            val g1 = if (pairp(ps) && rt == ps.first) cgenv else xaeGenvWithChk(cgenv, Pair(d, Pair(rt, xaePtRemove(rt, ps, null))))
-            return xaeEvalSeqD(body, lenv, g1, d)
+            val g1 = if (pairp(ps) && (rt == ps.first || rt == ps.first)) cgenv else xaeGenvWithChk(cgenv, Pair(d, Pair(rt, xaePtRemove(rt, ps, null))))
+            if (pairp(body) && body.second == null) {
+                return xaeEvalRawD(body.first, lenv, g1, d)
+            } else {
+                return xaeEvalSeqD(body, lenv, g1, d)
+            }
         }
-        xaeDepthLimitP(d, cgenv) != null -> {
+        xaeDepthLimitM(d, cgenv) != null -> {
             return xaeRaise("Maximum recursion depth exceeded")
         }
         else -> {
             val nd = d + 1L
             val g1 = xaeGenvWithChk(cgenv, Pair(nd, listOf(rt)))
-            val (res, ng) = xaeEvalSeqD(body, lenv, g1, nd)
-            val pendPair = xaeGenvChk(ng)
+            val (res, ng) = if (pairp(body) && body.second == null) xaeEvalRawD(body.first, lenv, g1, nd) else xaeEvalSeqD(body, lenv, g1, nd)
+            val pendPair = ng[10]
             val pend = if (pairp(pendPair) && pendPair.first == nd) pendPair.second else listOf(rt)
             val ng1 = if (ng == g1) cgenv else xaeGenvWithChk(ng, cur)
-            val res1 = xaeCheckRets(pend, res, xaeGenvStructs(ng1), cname)
+            val res1 = if (pairp(pend) && pend.second == null && pend.first == 1L && fixnump(res) != null) res else xaeCheckRets(pend, res, ng1[5], cname)
             return Pair(res1, ng1)
         }
     }
@@ -3349,7 +3359,14 @@ fun xaeEvalDefstruct(args: Any?, genv: Any?): Any? {
                     )
                 }
             }
-            val g1 = xaeGenvWithStructs(genv, smap1)
+            val g1 = run {
+                val g0 = xaeGenvWithStructs(genv, smap1)
+                if (rawKind == null) {
+                    g0
+                } else {
+                    (g0 + (17L to null))
+                }
+            }
             val g2 = xaeEnvDefineGlobal(
                 mksym,
                 run {
@@ -3849,7 +3866,7 @@ fun xaeEvalType(args: Any?, genv: Any?): Any? {
                 return xaeRaise("Type error: duplicate type definition " + aname)
             }
             else -> {
-                val smap1 = (((smap + (sym("__typ_decl:" + aname) to ntparams)) + (sym("__typ_params:" + aname) to tparams)) + (sym("__typ_alias:" + aname) to listOf(tparams, rhs)))
+                val smap1 = ((((smap + ("__xae_has_alias" to true)) + (sym("__typ_decl:" + aname) to ntparams)) + (sym("__typ_params:" + aname) to tparams)) + (sym("__typ_alias:" + aname) to listOf(tparams, rhs)))
                 val _cyc = xaeAliasCheckDfs(aname, emptyMap(), emptyMap(), smap1)
                 val _val = xaeValidateAndExpandRetType(
                     rhs,

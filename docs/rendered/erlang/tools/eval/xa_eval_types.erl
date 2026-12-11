@@ -79,10 +79,13 @@ xae_lookup_tdecl_arity(Nm, Smap) ->
 xae_lookup_tdecl_params(Nm, Smap) ->
     maps:get(al_sym(("__typ_params:" ++ Nm)), Smap, nil).
 
-%% Looks up a registered type alias record #(tparams rhs) by lowercase name, returning nil when absent.
+%% Looks up a registered type alias record #(tparams rhs) by lowercase name, skipping symbol interning when no aliases exist.
 % -spec xae_lookup_alias(string(), xae_sym_map()) -> any().
 xae_lookup_alias(Nm, Smap) ->
-    maps:get(al_sym(("__typ_alias:" ++ Nm)), Smap, nil).
+    case al_null(maps:get('__xae_has_alias', Smap, nil)) of
+        true -> nil;
+        false -> maps:get(al_sym(("__typ_alias:" ++ Nm)), Smap, nil)
+    end.
 
 %% Collects all alias names referenced across a list of type expressions for cycle detection.
 % -spec xae_alias_refs_list(any(), xae_str_set(), xae_sym_map(), xae_str_list()) -> xae_str_list().
@@ -2035,10 +2038,10 @@ xae_norm_sym_type_in(S, Smap) ->
         end
     end.
 
-%% Checks whether a runtime descriptor value is a string starting with the given prefix.
+%% Checks whether a runtime descriptor value is a string starting with the given prefix (zero substring allocation).
 % -spec xae_str_pfx_p(any(), string()) -> boolean().
 xae_str_pfx_p(S, Pfx) ->
-    (is_list(S) andalso (al_len(S) >= al_len(Pfx)) andalso (al_sub(S, 0, al_len(Pfx)) =:= Pfx)).
+    case is_list(S) of true -> string_eq_at(S, 0, Pfx); false -> nil end.
 
 %% Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding.
 % -spec xae_opt_inner_pt(string()) -> any().
@@ -2745,32 +2748,36 @@ xae_t12_named_pt_p(Pt) ->
 xae_exact_num_pt_p(Pt) ->
     ((Pt =:= "int") orelse (Pt =:= "num") orelse (Pt =:= "opt:int") orelse (Pt =:= "opt:num")).
 
-%% Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors (only a
-%% plain i64 parameter reports the i64-specific message; a nullable (? i64) one fails with "Runtime type error" like compiled code).
+%% Checks all typed call arguments against parameter descriptors, fast-pathing `any` (0) and `i64` (1) inline.
 xae_check_ptypes(Pts, Vals, Smap, Cname) ->
     case ((Pts =:= nil orelse Pts =:= []) orelse (Vals =:= nil orelse Vals =:= [])) of
         true -> true;
-        false -> case al_truthy(xae_type_ok_p(al_car(Pts), al_car(Vals), Smap)) of
-            true -> xae_check_ptypes(al_cdr(Pts), al_cdr(Vals), Smap, Cname);
-            false -> case (al_car(Pts) =:= 1) of
-                true -> case (is_number(al_car(Vals)) andalso (not is_float(al_car(Vals)))) of
-                    true -> xae_raise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)");
-                    false -> xae_raise(("Type error: expected i64, got " ++ xae_type_name(al_car(Vals))))
-                end;
-                false -> case (al_car(Pts) =:= "i64raw") of
-                    true -> case (is_number(al_car(Vals)) andalso (not is_float(al_car(Vals)))) of
-                        true -> xae_raise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)");
-                        false -> xae_raise(("Type error: expected i64, got " ++ xae_type_name(al_car(Vals))))
+        false ->
+            Pt = al_car(Pts),
+            V = al_car(Vals),
+            case ((Pt =:= 0) orelse
+                ((Pt =:= 1) andalso al_truthy(fixnump(V))) orelse
+                al_truthy(xae_type_ok_p(Pt, V, Smap))) of
+                true -> xae_check_ptypes(al_cdr(Pts), al_cdr(Vals), Smap, Cname);
+                false -> case (Pt =:= 1) of
+                    true -> case (is_number(V) andalso (not is_float(V))) of
+                        true -> xae_raise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)");
+                        false -> xae_raise(("Type error: expected i64, got " ++ xae_type_name(V)))
                     end;
-                    false -> case (al_truthy(xae_union_pt_p(al_car(Pts))) orelse
-                        al_truthy(xae_exact_num_pt_p(al_car(Pts))) orelse
-                        al_truthy(xae_t12_named_pt_p(al_car(Pts)))) of
-                        true -> xae_raise(("Type error: expected " ++ xae_type_expected_name(al_car(Pts)) ++ ", got " ++ xae_type_name(al_car(Vals))));
-                        false -> xae_raise("Runtime type error")
+                    false -> case (Pt =:= "i64raw") of
+                        true -> case (is_number(V) andalso (not is_float(V))) of
+                            true -> xae_raise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)");
+                            false -> xae_raise(("Type error: expected i64, got " ++ xae_type_name(V)))
+                        end;
+                        false -> case (al_truthy(xae_union_pt_p(Pt)) orelse
+                            al_truthy(xae_exact_num_pt_p(Pt)) orelse
+                            al_truthy(xae_t12_named_pt_p(Pt))) of
+                            true -> xae_raise(("Type error: expected " ++ xae_type_expected_name(Pt) ++ ", got " ++ xae_type_name(V)));
+                            false -> xae_raise("Runtime type error")
+                        end
                     end
                 end
             end
-        end
     end.
 
 %% Checks a typed lambda's arguments: any failure raises compiled code's newline-free
@@ -2895,20 +2902,26 @@ xae_pt_remove(Pt, Xs, Acc) ->
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_eval_seq_rt_d(any(), any(), any(), any(), any(), integer()) -> any().
 xae_eval_seq_rt_d(Body, Lenv, Cgenv, Rt, Cname, D) ->
-    Cur = xae_genv_chk(Cgenv),
+    Cur = al_at(Cgenv, 10),
     case ((not (Cur =:= nil orelse Cur =:= [])) andalso (al_car(Cur) =:= D)) of
         true -> Ps = al_cdr(Cur),
-        G1 = case ((is_list(Ps) andalso Ps =/= []) andalso (Rt =:= al_car(Ps))) of
+        G1 = case ((is_list(Ps) andalso Ps =/= []) andalso ((Rt =:= al_car(Ps)) orelse (Rt =:= al_car(Ps)))) of
             true -> Cgenv;
             false -> xae_genv_with_chk(Cgenv, [D | al_cons(Rt, xae_pt_remove(Rt, Ps, nil))])
         end,
-        xae_eval_seq_d(Body, Lenv, G1, D);
-        false -> case al_truthy(xae_depth_limit_p(D, Cgenv)) of
+        case ((is_list(Body) andalso Body =/= []) andalso al_null(al_cdr(Body))) of
+            true -> xae_eval_raw_d(al_car(Body), Lenv, G1, D);
+            false -> xae_eval_seq_d(Body, Lenv, G1, D)
+        end;
+        false -> case al_truthy(xae_depth_limit_m(D, Cgenv)) of
             true -> xae_raise("Maximum recursion depth exceeded");
             false -> Nd = al_wrap((D + 1)),
             G1_1 = xae_genv_with_chk(Cgenv, [Nd | [Rt]]),
-            {values, Res, Ng} = xae_eval_seq_d(Body, Lenv, G1_1, Nd),
-            PendPair = xae_genv_chk(Ng),
+            {values, Res, Ng} = case ((is_list(Body) andalso Body =/= []) andalso al_null(al_cdr(Body))) of
+                true -> xae_eval_raw_d(al_car(Body), Lenv, G1_1, Nd);
+                false -> xae_eval_seq_d(Body, Lenv, G1_1, Nd)
+            end,
+            PendPair = al_at(Ng, 10),
             Pend = case ((is_list(PendPair) andalso PendPair =/= []) andalso (al_car(PendPair) =:= Nd)) of
                 true -> al_cdr(PendPair);
                 false -> [Rt]
@@ -2917,7 +2930,13 @@ xae_eval_seq_rt_d(Body, Lenv, Cgenv, Rt, Cname, D) ->
                 true -> Cgenv;
                 false -> xae_genv_with_chk(Ng, Cur)
             end,
-            Res1 = xae_check_rets(Pend, Res, xae_genv_structs(Ng1), Cname),
+            Res1 = case ((is_list(Pend) andalso Pend =/= []) andalso
+                al_null(al_cdr(Pend)) andalso
+                (al_car(Pend) =:= 1) andalso
+                al_truthy(fixnump(Res))) of
+                true -> Res;
+                false -> xae_check_rets(Pend, Res, al_at(Ng1, 5), Cname)
+            end,
             {values, Res1, Ng1}
         end
     end.
@@ -3316,7 +3335,13 @@ xae_eval_defstruct(Args, Genv) ->
                         xae_field_types(RawFields, nil)
                     )
             end,
-            G1 = xae_genv_with_structs(Genv, Smap1),
+            G1 = begin
+                G0 = xae_genv_with_structs(Genv, Smap1),
+                case (RawKind =:= nil orelse RawKind =:= []) of
+                    true -> G0;
+                    false -> al_put(G0, 17, nil)
+                end
+            end,
             G2 = xae_env_define_global(
                 Mksym,
                 case (RawKind =:= nil orelse RawKind =:= []) of
@@ -3788,7 +3813,7 @@ xae_eval_type(Args, Genv) ->
                     true -> xae_raise(("Type error: duplicate type alias " ++ Aname));
                     false -> case (not (Decl =:= nil orelse Decl =:= [])) of
                         true -> xae_raise(("Type error: duplicate type definition " ++ Aname));
-                        false -> Smap1 = al_put(al_put(al_put(Smap, al_sym(("__typ_decl:" ++ Aname)), Ntparams), al_sym(("__typ_params:" ++ Aname)), Tparams), al_sym(("__typ_alias:" ++ Aname)), al_vec([Tparams, Rhs])),
+                        false -> Smap1 = al_put(al_put(al_put(al_put(Smap, '__xae_has_alias', true), al_sym(("__typ_decl:" ++ Aname)), Ntparams), al_sym(("__typ_params:" ++ Aname)), Tparams), al_sym(("__typ_alias:" ++ Aname)), al_vec([Tparams, Rhs])),
                         _Cyc = xae_alias_check_dfs(Aname, #{}, #{}, Smap1),
                         _Val = xae_validate_and_expand_ret_type(
                             Rhs,

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 19 fns, 0 structs | 7 effectful]
+// [Alien pure view (cpp) | 21 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 
 #include <any>
@@ -214,6 +214,21 @@ template <typename R, typename T> inline R al_narrow(T&& x) {
   } else { (void)x; return R{}; }
 }
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
+template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
+  using R1 = std::decay_t<std::invoke_result_t<F1>>;
+  using R2 = std::decay_t<std::invoke_result_t<F2>>;
+  if constexpr (std::is_same_v<R1, R2>) {
+    return c ? a() : b();
+  } else if constexpr ((std::is_same_v<R1, std::string> && !std::is_same_v<R2, std::nullptr_t> && std::is_convertible_v<R2, std::string_view>) ||
+                       (std::is_same_v<R2, std::string> && !std::is_same_v<R1, std::nullptr_t> && std::is_convertible_v<R1, std::string_view>)) {
+    return c ? std::string(a()) : std::string(b());
+  } else if constexpr (std::is_integral_v<R1> && !std::is_same_v<R1, bool> &&
+                       std::is_integral_v<R2> && !std::is_same_v<R2, bool>) {
+    return c ? static_cast<int64_t>(a()) : static_cast<int64_t>(b());
+  } else {
+    return c ? AlVal(a()) : AlVal(b());
+  }
+}
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -259,8 +274,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -358,7 +372,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -1048,7 +1067,7 @@ using AlInt = int64_t;
   } else if (al_equal(xar_case_k, al_sym("sys-wall-seconds"))) {
     return std::make_tuple(xae_b_sys_wall_seconds(arg_vals, genv), genv);
   } else if (al_equal(xar_case_k, al_sym("xa-jit-call"))) {
-    return std::make_tuple(xae_b_xa_jit_call(arg_vals, genv), genv);
+    return std::make_tuple(xae_b_xa_jit_call(arg_vals, genv), al_if(al_eq(al_at_c<17>(genv), al_sym("plain-maps")), [&]() { return al_put(genv, int64_t{17}, nullptr); }, [&]() { return genv; }));
   } else if (al_equal(xar_case_k, al_sym("pmap"))) {
     return xae_b_pmap(arg_vals, genv);
   } else if (al_equal(xar_case_k, al_sym("xa-try"))) {
@@ -1097,6 +1116,69 @@ using AlInt = int64_t;
 }
 
 /// Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
+/// Populates a symbol-to-integer dispatch table from a static alternating `#(sym code ...)` vector.
+// local
+[[nodiscard]] std::unordered_map<AlSym, int64_t> xae_put_sym_codes(std::vector<AlVal> v, int64_t i, int64_t n, std::unordered_map<AlSym, int64_t> m) {
+  if (i >= n) {
+    return m;
+  } else {
+    return xae_put_sym_codes(
+      v,
+      al_fx_add(i, int64_t{2}),
+      n,
+      al_put(m, al_at(v, i), al_at(v, al_fx_add(i, int64_t{1})))
+    );
+  }
+}
+
+/// Builds the O(1) symbol-to-opcode map stored in `genv` slot 19 for `xae-eval-special-d`.
+// local
+[[nodiscard]] std::unordered_map<AlSym, int64_t> xae_make_special_map() {
+  const auto v = al_cons(al_sym("byte"), al_cons(int64_t{1}, al_cons(al_sym("mod"), al_cons(int64_t{2}, al_cons(al_sym("*"), al_cons(int64_t{3}, al_cons(al_sym("<"), al_cons(int64_t{4}, al_cons(al_sym(">"), al_cons(int64_t{5}, al_cons(al_sym("<="), al_cons(int64_t{6}, al_cons(al_sym(">="), al_cons(int64_t{7}, al_cons(al_sym("cadr"), al_cons(int64_t{8}, al_cons(al_sym("cddr"), al_cons(int64_t{9}, al_cons(al_sym("nth"), al_cons(int64_t{10}, al_cons(al_sym("numberp"), al_cons(int64_t{11}, al_cons(al_sym("symbolp"), al_cons(int64_t{12}, al_cons(al_sym("pairp"), al_cons(int64_t{13}, al_cons(al_sym("stringp"), al_cons(int64_t{14}, al_cons(al_sym("equal"), al_cons(int64_t{15}, al_cons(al_sym("map-get"), al_cons(int64_t{16}, al_cons(al_sym("get"), al_cons(int64_t{16}, al_cons(al_sym("map-put"), al_cons(int64_t{17}, al_cons(al_sym("fx*"), al_cons(int64_t{18}, al_cons(al_sym("list"), al_cons(int64_t{19}, al_cons(al_sym("null"), al_cons(int64_t{20}, al_cons(al_sym("not"), al_cons(int64_t{20}, al_cons(al_sym("eq"), al_cons(int64_t{21}, al_cons(al_sym("funcall"), al_cons(int64_t{22}, al_cons(al_sym("apply"), al_cons(int64_t{23}, al_cons(al_sym("f64+"), al_cons(int64_t{24}, al_cons(al_sym("f64-"), al_cons(int64_t{25}, al_cons(al_sym("fx>"), al_cons(int64_t{26}, al_cons(al_sym("fx<="), al_cons(int64_t{27}, al_cons(al_sym("fx>="), al_cons(int64_t{28}, al_cons(al_sym("quote"), al_cons(int64_t{29}, al_cons(al_sym("ffi-callback"), al_cons(int64_t{30}, al_cons(al_sym("par-let"), al_cons(int64_t{31}, al_cons(al_sym("values"), al_cons(int64_t{32}, al_cons(al_sym("mv-let"), al_cons(int64_t{33}, al_cons(al_sym("bind"), al_cons(int64_t{33}, al_cons(al_sym("progn"), al_cons(int64_t{34}, al_cons(al_sym("with-arena"), al_cons(int64_t{35}, al_cons(al_sym("and"), al_cons(int64_t{36}, al_cons(al_sym("or"), al_cons(int64_t{37}, al_cons(al_sym("cond"), al_cons(int64_t{38}, al_cons(al_sym("case"), al_cons(int64_t{39}, al_cons(al_sym("lambda"), al_cons(int64_t{40}, al_cons(al_sym("let*"), al_cons(int64_t{41}, al_cons(al_sym("future"), al_cons(int64_t{42}, al_cons(al_sym("quasiquote"), al_cons(int64_t{43}, al_cons(al_sym("unquote"), al_cons(int64_t{44}, al_cons(al_sym("unquote-splicing"), al_cons(int64_t{45}, al_cons(al_sym("->>"), al_cons(int64_t{46}, al_cons(al_sym("defvar"), al_cons(int64_t{47}, al_cons(al_sym("setq"), al_cons(int64_t{47}, al_cons(al_sym("while"), al_cons(int64_t{47}, al_cons(al_sym("catch-return"), al_cons(int64_t{48}, al_cons(al_sym("return-val"), al_cons(int64_t{49}, al_cons(al_sym("export"), al_cons(int64_t{50}, al_cons(al_sym("defun"), al_cons(int64_t{51}, al_cons(al_sym("defun-local"), al_cons(int64_t{51}, al_cons(al_sym("def"), al_cons(int64_t{51}, al_cons(al_sym("def-"), al_cons(int64_t{51}, al_cons(al_sym("extern-c"), al_cons(int64_t{51}, al_cons(al_sym("export-c"), al_cons(int64_t{51}, al_cons(al_sym("defstruct"), al_cons(int64_t{51}, al_cons(al_sym("struct"), al_cons(int64_t{51}, al_cons(al_sym("data"), al_cons(int64_t{51}, al_cons(al_sym("trait"), al_cons(int64_t{51}, al_cons(al_sym("impl"), al_cons(int64_t{51}, al_cons(al_sym("pack-dyn"), al_cons(int64_t{52}, al_cons(al_sym("__xae_b_tcon_chk"), al_cons(int64_t{53}, al_cons(al_sym("__xae_b_ref_all"), al_cons(int64_t{54}, al_cons(al_sym("__xae_b_nt_ok_p"), al_cons(int64_t{55}, al_cons(al_sym("newtype"), al_cons(int64_t{56}, al_cons(al_sym("match"), al_cons(int64_t{57}, al_cons(al_sym("recv-match"), al_cons(int64_t{58}, al_cons(al_sym("if-some"), al_cons(int64_t{59}, al_cons(al_sym("when-some"), al_cons(int64_t{59}, al_cons(al_sym("if-match"), al_cons(int64_t{60}, al_cons(al_sym("when-match"), al_cons(int64_t{60}, al_cons(al_sym("module"), al_cons(int64_t{61}, al_cons(al_sym("import"), al_cons(int64_t{62}, sexp(
+    int64_t{63},
+    al_sym("__xae_b_vec"),
+    int64_t{64},
+    al_sym("__xae_b_vecp"),
+    int64_t{64},
+    al_sym("__xae_b_vec-len"),
+    int64_t{64},
+    al_sym("__xae_b_vec-ref"),
+    int64_t{64},
+    al_sym("__xae_b_vec-set"),
+    int64_t{64},
+    al_sym("__xae_b_plain-vec-p"),
+    int64_t{64},
+    al_sym("__xae_b_raw-f64-struct-p"),
+    int64_t{64},
+    al_sym("__xae_b_raw-i64-struct-p"),
+    int64_t{64},
+    al_sym("__xae_b_eq"),
+    int64_t{64},
+    al_sym("__xae_b_fx="),
+    int64_t{64},
+    al_sym("__xae_b_fx>="),
+    int64_t{64},
+    al_sym("__xae_b_fx<"),
+    int64_t{64},
+    al_sym("__xae_b_fx-"),
+    int64_t{64},
+    al_sym("__xae_b_fx+"),
+    int64_t{64},
+    al_sym("__xae_b_>="),
+    int64_t{64},
+    al_sym("__xae_b_<"),
+    int64_t{64},
+    al_sym("__xae_b_numberp"),
+    int64_t{64},
+    al_sym("fxshl"),
+    int64_t{65},
+    al_sym("fxshr"),
+    int64_t{65}
+  )))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
+  return xae_put_sym_codes(v, int64_t{0}, al_len(v), {});
+}
+
+/// Constructs a fresh evaluator environment with all builtins, capability mask, and slot-19 special-form opcode map.
 [[nodiscard]] std::vector<AlVal> xae_make_env_ex(bool is_child) {
   const auto m0 = AlMap{};
   const auto m1 = xae_reg_builtins(
@@ -1447,6 +1529,7 @@ using AlInt = int64_t;
     int64_t{0},
     nullptr,
     xae_caps_all(),
+    xae_make_special_map(),
   };
 }
 

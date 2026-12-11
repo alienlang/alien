@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,12 +37,18 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
@@ -1558,15 +1562,9 @@ function xavAmirBlkArgPlain(imap, ins, op, idx, end, l2b, isJtbl, trapSucc, entr
   return xavAmirBlkArgSum(imap, al_wrap((idx + 1n)), end, l2b, isJtbl, trapSucc, entryP, ngc, (used | (rm & avail)), (al_truthy(fullW) ? (defd | (wm & 53199n)) : defd), callees);
 }
 
-/**
- * Summarize every block `b` in `[b, nb)` of one MIR function into `(vec use-mask def-mask succs callees)`; a block
- * whose successors cannot be resolved reads every GPR (53199): unreachable it adds nothing, reachable the verifier
- * rejects its function anyway. Returns (values t acc acyclic cl), `acyclic` when every successor follows its block
- * (one backward pass then reaches the liveness fixed point) and `cl` every user callee target, `fn-name` included,
- * which also stands for a jump back to the function's own entry block 0 (re-entering its entry environment).
- */
+/** Summarize every block `b` in `[b, nb)` of one MIR function into `!vec` slot `b` = `(vec use-mask def-mask succs callees)`. */
 // local
-/** @param {bigint} b @param {bigint} nb @param {XaiBlkVec} bmap @param {XaiInstVec} imap @param {readonly unknown[]} llist @param {XaiStrIntMap} l2b @param {string} fnName @param {bigint} ngc @param {boolean} hasJtbl @param {XaiJtblMap} jtblMap @param {ReadonlyMap<bigint, unknown>} acc @param {boolean} acyc @param {readonly unknown[]} cl */
+/** @param {bigint} b @param {bigint} nb @param {XaiBlkVec} bmap @param {XaiInstVec} imap @param {readonly unknown[]} llist @param {XaiStrIntMap} l2b @param {string} fnName @param {bigint} ngc @param {boolean} hasJtbl @param {XaiJtblMap} jtblMap @param {readonly unknown[]} acc @param {boolean} acyc @param {readonly unknown[]} cl @unique acc: (!vec any) */
 function xavAmirFnArgBlks(b, nb, bmap, imap, llist, l2b, fnName, ngc, hasJtbl, jtblMap, acc, acyc, cl) {
   if ((b >= nb)) {
     return [true, acc, acyc, cl];
@@ -1627,29 +1625,27 @@ function xavAmirSuccsAfterP(succs, b) {
   }
 }
 
-/**
- * Live-on-entry mask of block 0 under the current callee masks: one backward pass for an acyclic CFG, else the
- * iterated fixed point (xav-amir-fn-liveness-fix).
- */
+/** Live-on-entry mask of block 0 under the current callee masks using a flat `!i64-vec` (slot `nb` = changed flag). */
 // local
-/** @param {bigint} nb @param {ReadonlyMap<bigint, unknown>} bsum @param {XaiStrIntMap} masks @param {boolean} acyc @returns {bigint} */
+/** @param {bigint} nb @param {readonly unknown[]} bsum @param {XaiStrIntMap} masks @param {boolean} acyc @returns {bigint} */
 function xavAmirFnLiveIn(nb, bsum, masks, acyc) {
-  if (al_truthy(acyc)) {
-    const [lin2, _chg] = xavAmirFnLivenessPass(al_wrap((nb - 1n)), bsum, masks, new Map(), null);
-    return al_map_get_or(lin2, 0n, 0n);
+  if ((nb <= 0n)) {
+    return 0n;
+  } else if (al_truthy(acyc)) {
+    return al_vec_ref(xavAmirFnLivenessPass(al_wrap((nb - 1n)), nb, bsum, masks, new Array(al_idx(al_wrap((nb + 1n)))).fill(0n)), 0n);
   } else {
-    return xavAmirFnLivenessFix(nb, bsum, masks, new Map(), al_wrap((24n + nb)));
+    return xavAmirFnLivenessFix(nb, bsum, masks, new Array(al_idx(al_wrap((nb + 1n)))).fill(0n), al_wrap((24n + nb)));
   }
 }
 
-/** Union the live-in masks `lin` of successor blocks `succs`. */
+/** Union the live-in masks `lin` (borrowed `&i64-vec`) of successor blocks `succs`. */
 // local
-/** @param {XaiIntList} succs @param {XaiIntIntMap} lin @param {bigint} acc @returns {bigint} */
+/** @param {XaiIntList} succs @param {bigint[]} lin @param {bigint} acc @returns {bigint} */
 function xavAmirSuccLiveOr(succs, lin, acc) {
   if ((succs === null)) {
     return acc;
   } else {
-    return xavAmirSuccLiveOr(tail(succs), lin, (acc | al_map_get_or(lin, head(succs), 0n)));
+    return xavAmirSuccLiveOr(tail(succs), lin, (acc | al_vec_ref(lin, head(succs))));
   }
 }
 
@@ -1665,49 +1661,49 @@ function xavAmirArgEdgesOr(cs, masks, acc) {
   }
 }
 
-/** One backward liveness pass over blocks `b` down to 0: (values lin changed). */
+/** One in-place backward liveness pass over blocks `b` down to 0 on `!i64-vec` `lin` (sets `lin[nb] = 1` on change). */
 // local
-/** @param {bigint} b @param {ReadonlyMap<bigint, unknown>} bsum @param {XaiStrIntMap} masks @param {XaiIntIntMap} lin @param {boolean} chg */
-function xavAmirFnLivenessPass(b, bsum, masks, lin, chg) {
+/** @param {bigint} b @param {bigint} nb @param {readonly unknown[]} bsum @param {XaiStrIntMap} masks @param {bigint[]} lin @unique lin: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xavAmirFnLivenessPass(b, nb, bsum, masks, lin) {
   if ((b < 0n)) {
-    return [lin, chg];
+    return lin;
   } else {
-    const v = (bsum.get(b) ?? null);
+    const v = al_at(bsum, b);
     const cs = al_at(v, 3n);
     const u = ((cs === null) ? al_at(v, 0n) : xavAmirArgEdgesOr(cs, masks, al_at(v, 0n)));
     const nv = (u | (xavAmirSuccLiveOr(al_at(v, 2n), lin, 0n) & (53199n & (al_at(v, 1n) ^ 65535n))));
-    const ov = al_map_get_or(lin, b, 0n);
+    const ov = al_vec_ref(lin, b);
     if ((nv === ov)) {
-      return xavAmirFnLivenessPass(al_wrap((b - 1n)), bsum, masks, lin, chg);
+      return xavAmirFnLivenessPass(al_wrap((b - 1n)), nb, bsum, masks, lin);
     } else {
-      return xavAmirFnLivenessPass(al_wrap((b - 1n)), bsum, masks, mapPut(lin, b, nv), true);
+      return xavAmirFnLivenessPass(al_wrap((b - 1n)), nb, bsum, masks, i64VecSet(i64VecSet(lin, b, nv), nb, 1n));
     }
   }
 }
 
-/** Iterate intra-procedural liveness to its fixed point and return block 0's live-in mask (53199 if not converged). */
+/** Iterate intra-procedural liveness to its fixed point in place on `!i64-vec` and return block 0's live-in mask. */
 // local
-/** @param {bigint} nb @param {ReadonlyMap<bigint, unknown>} bsum @param {XaiStrIntMap} masks @param {XaiIntIntMap} lin @param {bigint} steps @returns {bigint} */
+/** @param {bigint} nb @param {readonly unknown[]} bsum @param {XaiStrIntMap} masks @param {bigint[]} lin @param {bigint} steps @unique lin: !i64-vec @returns {bigint} */
 function xavAmirFnLivenessFix(nb, bsum, masks, lin, steps) {
   if ((steps <= 0n)) {
     return 53199n;
   } else {
-    const [lin2, chg] = xavAmirFnLivenessPass(al_wrap((nb - 1n)), bsum, masks, lin, null);
-    if (al_truthy(chg)) {
+    const lin2 = xavAmirFnLivenessPass(al_wrap((nb - 1n)), nb, bsum, masks, i64VecSet(lin, nb, 0n)); // !unique
+    if ((al_vec_ref(lin2, nb) === 1n)) {
       return xavAmirFnLivenessFix(nb, bsum, masks, lin2, al_wrap((steps - 1n)));
     } else {
-      return al_map_get_or(lin2, 0n, 0n);
+      return al_vec_ref(lin2, 0n);
     }
   }
 }
 
 /** True when some block in `[b, nb)` has a user callee. */
 // local
-/** @param {bigint} b @param {bigint} nb @param {ReadonlyMap<bigint, unknown>} bsum @returns {boolean} */
+/** @param {bigint} b @param {bigint} nb @param {readonly unknown[]} bsum @returns {boolean} */
 function xavAmirFnHasCalleesP(b, nb, bsum) {
   if ((b >= nb)) {
     return null;
-  } else if ((!(al_at((bsum.get(b) ?? null), 3n) === null))) {
+  } else if ((!(al_at(al_at(bsum, b), 3n) === null))) {
     return true;
   } else {
     return xavAmirFnHasCalleesP(al_wrap((b + 1n)), nb, bsum);
@@ -1795,7 +1791,7 @@ function xavAmirInterprocFn(fe, masks, cfgs, mvmap, edges, icache, xrefs) {
       })()
       : new Map()
   );
-  const [okS, bsum, acyc, cl] = xavAmirFnArgBlks(0n, nb, bmap, imap, llist, l2b, fnName, nth(1n, fe), hasJtbl, jmap, new Map(), true, null);
+  const [okS, bsum, acyc, cl] = xavAmirFnArgBlks(0n, nb, bmap, imap, llist, l2b, fnName, nth(1n, fe), hasJtbl, jmap, new Array(al_idx(nb)).fill(null), true, null);
   const [mk, tcs] = xavAmirFnMvScan(imap, 0n, n, l2b, 5n, null);
   const m0 = (al_truthy(okS) ? xavAmirFnLiveIn(nb, bsum, masks, acyc) : 53199n);
   const initK = ((mk <= 1n) ? 1n : ((mk > 4n) ? ((tcs === null) ? 1n : 4n) : mk));

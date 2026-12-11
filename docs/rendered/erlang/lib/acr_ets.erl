@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 38 fns, 3 structs | 24 effectful]
+% [Alien pure view (erlang) | 40 fns, 3 structs | 26 effectful]
 % effects: spawn=1
 -module(acr_ets).
 -export([ets_new/1, ets_put/3, ets_get/2, ets_has/2, ets_del/2, ets_update_counter/3, ets_get_many/2, ets_put_many/2, ets_size/1, ets_keys/1, ets_delete_table/1]).
@@ -13,6 +13,28 @@
 %% -type etsshardcmd() :: {etscmdput, string(), string(), pid(), integer(), integer()} | {etscmdget, string(), pid(), integer(), integer()} | {etscmdhas, string(), pid(), integer(), integer()} | {etscmddel, string(), pid(), integer(), integer()} | {etscmdupdatecounter, string(), integer(), pid(), integer(), integer()} | {etscmdsize, pid(), integer(), integer()} | {etscmdkeys, pid(), integer(), integer()} | {etscmdgetmany, list(string()), pid(), integer(), integer()} | {etscmdputmany, list({string(), string()}), pid(), integer(), integer()} | {etscmdstop}.
 
 % module acr_ets
+
+%% Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+% local
+% !caps: !actors
+% -spec a___acr_rt_pid_alive(pid()) -> boolean().
+a___acr_rt_pid_alive(P) ->
+    _S = self(),
+    case (P =:= _S) of
+        true -> true;
+        false -> is_pid(P)
+    end.
+
+%% Allocate a process-wide unique correlation reference (falling back to clock only on stock runtime).
+% local
+% !caps: (!io !actors)
+% -spec ets_fresh_ref() -> integer().
+ets_fresh_ref() ->
+    R = acr_ref:acr_make_ref(),
+    case (R =:= nil orelse R =:= []) of
+        true -> sys_time_ns();
+        false -> R
+    end.
 
 make_etstable(Shards, NShards) -> #etstable{shards = Shards, n_shards = NShards}.
 etstable_p(X) -> is_record(X, etstable).
@@ -294,7 +316,7 @@ ets_flush_stale() ->
         true
     end.
 
-%% Emit a scalar shard call with a fresh ref, matching only its reply and optional error.
+%% Emit a scalar shard call with a fresh ref and dead-shard fast-fail, matching only its reply and optional error.
 % @macro
 ets_key_rpc(Tbl, Key, Command, Args, Reply, Field, ErrorReply) ->
     Guard = ['fx=', 'r2#', 'ref#'],
@@ -317,17 +339,22 @@ ets_key_rpc(Tbl, Key, Command, Args, Reply, Field, ErrorReply) ->
         false -> [Ok, Timeout]
     end,
     [
-        progn,
-        ['ets-flush-stale'],
+        'let',
+        [['sh#', ['ets-shard-for', Tbl, Key]]],
         [
-            'let*',
-            [[['me#', [pid, etsshardreply]], [self]], ['ref#', ['sys-time-ns']]],
+            'if',
+            ['not', ['__acr_rt_pid_alive', 'sh#']],
+            nil,
             [
-                send,
-                ['ets-shard-for', Tbl, Key],
-                [Command | al_cons(Key, (Args ++ ['me#', 'ref#', ['ets-deadline']]))]
-            ],
-            al_cons('recv-match', Clauses)
+                progn,
+                ['ets-flush-stale'],
+                [
+                    'let*',
+                    [[['me#', [pid, etsshardreply]], [self]], ['ref#', ['ets-fresh-ref']]],
+                    [send, 'sh#', [Command | al_cons(Key, (Args ++ ['me#', 'ref#', ['ets-deadline']]))]],
+                    al_cons('recv-match', Clauses)
+                ]
+            ]
         ]
     ].
 
@@ -400,7 +427,7 @@ ets_batch_wait(Deadline) ->
         false -> al_wrap((al_wrap(al_div(Left, 1000000)) + 1))
     end.
 
-%% Send one read batch per populated shard before awaiting any responses.
+%% Send one read batch per populated live shard; returns nil immediately if any target shard is dead.
 % local
 % !caps: !actors
 % -spec ets_send_reads(list(pid()), integer(), #{integer() => list(string())}, pid(), integer(), integer()) -> boolean().
@@ -410,13 +437,16 @@ ets_send_reads(Shards, Idx, Groups, Me, Ref, Deadline) ->
         false ->
             Keys = al_map_get_or(Groups, Idx, nil),
             case (Keys =:= nil orelse Keys =:= []) of
-                true -> nil;
-                false -> (al_car(Shards) ! {etscmdgetmany, Keys, Me, Ref, Deadline})
-            end,
-            ets_send_reads(al_cdr(Shards), al_wrap((Idx + 1)), Groups, Me, Ref, Deadline)
+                true -> ets_send_reads(al_cdr(Shards), al_wrap((Idx + 1)), Groups, Me, Ref, Deadline);
+                false -> case (not al_truthy(a___acr_rt_pid_alive(al_car(Shards)))) of
+                    true -> nil;
+                    false -> (al_car(Shards) ! {etscmdgetmany, Keys, Me, Ref, Deadline}),
+                    ets_send_reads(al_cdr(Shards), al_wrap((Idx + 1)), Groups, Me, Ref, Deadline)
+                end
+            end
     end.
 
-%% Send each populated shard one ordered write batch.
+%% Send each populated live shard one ordered write batch; returns nil immediately if any target shard is dead.
 % local
 % !caps: !actors
 % -spec ets_send_writes(list(pid()), integer(), #{integer() => list({string(), string()})}, pid(), integer(), integer()) -> boolean().
@@ -426,10 +456,13 @@ ets_send_writes(Shards, Idx, Groups, Me, Ref, Deadline) ->
         false ->
             Entries = al_map_get_or(Groups, Idx, nil),
             case (Entries =:= nil orelse Entries =:= []) of
-                true -> nil;
-                false -> (al_car(Shards) ! {etscmdputmany, lists:reverse(Entries), Me, Ref, Deadline})
-            end,
-            ets_send_writes(al_cdr(Shards), al_wrap((Idx + 1)), Groups, Me, Ref, Deadline)
+                true -> ets_send_writes(al_cdr(Shards), al_wrap((Idx + 1)), Groups, Me, Ref, Deadline);
+                false -> case (not al_truthy(a___acr_rt_pid_alive(al_car(Shards)))) of
+                    true -> nil;
+                    false -> (al_car(Shards) ! {etscmdputmany, lists:reverse(Entries), Me, Ref, Deadline}),
+                    ets_send_writes(al_cdr(Shards), al_wrap((Idx + 1)), Groups, Me, Ref, Deadline)
+                end
+            end
     end.
 
 %% Merge shard replies as they arrive, discarding partial read results on timeout.
@@ -462,7 +495,7 @@ ets_await_writes(N, Ref, Deadline) ->
             end
     end.
 
-%% Read one snapshot per occupied shard, omitting missing keys. Return nil on reply timeout.
+%% Read one snapshot per occupied shard, omitting missing keys. Return nil on dead shard or timeout.
 % !caps: (!io !actors)
 % -spec ets_get_many(etstable(), list(string())) -> #{string() => string()} | nil.
 ets_get_many(Tbl, Keys) ->
@@ -471,10 +504,12 @@ ets_get_many(Tbl, Keys) ->
         false ->
             Groups = ets_group_keys(Keys, etstable_n_shards(Tbl), #{}),
             _Flushed = ets_flush_stale(),
-            Ref = sys_time_ns(),
-            Deadline = al_wrap((Ref + al_wrap((ets_timeout_ms() * 1000000)))),
-            ets_send_reads(etstable_shards(Tbl), 0, Groups, self(), Ref, Deadline),
-            ets_await_reads(al_len(Groups), Ref, Deadline, #{})
+            Ref = ets_fresh_ref(),
+            Deadline = ets_deadline(),
+            case al_truthy(ets_send_reads(etstable_shards(Tbl), 0, Groups, self(), Ref, Deadline)) of
+                true -> ets_await_reads(al_len(Groups), Ref, Deadline, #{});
+                false -> nil
+            end
     end.
 
 %% Write independently across shards; last duplicate wins. Failure may leave partial writes.
@@ -486,13 +521,15 @@ ets_put_many(Tbl, Entries) ->
         false ->
             Groups = ets_group_entries(Entries, etstable_n_shards(Tbl), #{}),
             _Flushed = ets_flush_stale(),
-            Ref = sys_time_ns(),
-            Deadline = al_wrap((Ref + al_wrap((ets_timeout_ms() * 1000000)))),
-            ets_send_writes(etstable_shards(Tbl), 0, Groups, self(), Ref, Deadline),
-            ets_await_writes(al_len(Groups), Ref, Deadline)
+            Ref = ets_fresh_ref(),
+            Deadline = ets_deadline(),
+            case al_truthy(ets_send_writes(etstable_shards(Tbl), 0, Groups, self(), Ref, Deadline)) of
+                true -> ets_await_writes(al_len(Groups), Ref, Deadline);
+                false -> nil
+            end
     end.
 
-%% Accumulate shard sizes by querying each shard sequentially.
+%% Accumulate shard sizes by querying each live shard sequentially (skipping dead shards without hanging).
 % local
 % !caps: (!io !actors)
 % -spec ets_size_loop(etstable(), integer(), integer(), integer()) -> integer().
@@ -501,15 +538,19 @@ ets_size_loop(Tbl, I, N, Acc) ->
         true -> Acc;
         false ->
             Shard = al_nth(I, etstable_shards(Tbl)),
-            Me = self(),
-            Ref = sys_time_ns(),
-            _S = (Shard ! {etscmdsize, Me, Ref, ets_deadline()}),
-            Sz = receive
-                {etsreplyint, R2, Val} when (R2 =:= Ref) -> Val
-            after ets_wait_ms() ->
-                0
-            end,
-            ets_size_loop(Tbl, al_wrap((I + 1)), N, al_wrap((Acc + Sz)))
+            case (not al_truthy(a___acr_rt_pid_alive(Shard))) of
+                true -> ets_size_loop(Tbl, al_wrap((I + 1)), N, Acc);
+                false ->
+                    Me = self(),
+                    Ref = ets_fresh_ref(),
+                    _S = (Shard ! {etscmdsize, Me, Ref, ets_deadline()}),
+                    Sz = receive
+                        {etsreplyint, R2, Val} when (R2 =:= Ref) -> Val
+                    after ets_wait_ms() ->
+                        0
+                    end,
+                    ets_size_loop(Tbl, al_wrap((I + 1)), N, al_wrap((Acc + Sz)))
+            end
     end.
 
 %% Return the total number of entries across all shards (not an atomic cross-shard snapshot).
@@ -519,7 +560,7 @@ ets_size(Tbl) ->
     ets_flush_stale(),
     ets_size_loop(Tbl, 0, etstable_n_shards(Tbl), 0).
 
-%% Accumulate keys from each shard sequentially.
+%% Accumulate keys from each live shard sequentially (skipping dead shards without hanging).
 % local
 % !caps: (!io !actors)
 % -spec ets_keys_loop(etstable(), integer(), integer(), list(string())) -> list(string()).
@@ -528,15 +569,19 @@ ets_keys_loop(Tbl, I, N, Acc) ->
         true -> Acc;
         false ->
             Shard = al_nth(I, etstable_shards(Tbl)),
-            Me = self(),
-            Ref = sys_time_ns(),
-            _S = (Shard ! {etscmdkeys, Me, Ref, ets_deadline()}),
-            Ks = receive
-                {etsreplykeys, R2, Val} when (R2 =:= Ref) -> Val
-            after ets_wait_ms() ->
-                nil
-            end,
-            ets_keys_loop(Tbl, al_wrap((I + 1)), N, (Acc ++ Ks))
+            case (not al_truthy(a___acr_rt_pid_alive(Shard))) of
+                true -> ets_keys_loop(Tbl, al_wrap((I + 1)), N, Acc);
+                false ->
+                    Me = self(),
+                    Ref = ets_fresh_ref(),
+                    _S = (Shard ! {etscmdkeys, Me, Ref, ets_deadline()}),
+                    Ks = receive
+                        {etsreplykeys, R2, Val} when (R2 =:= Ref) -> Val
+                    after ets_wait_ms() ->
+                        nil
+                    end,
+                    ets_keys_loop(Tbl, al_wrap((I + 1)), N, (Acc ++ Ks))
+            end
     end.
 
 %% Return all keys across all shards as a single flat list (not an atomic cross-shard snapshot).

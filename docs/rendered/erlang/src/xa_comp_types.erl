@@ -1978,7 +1978,22 @@ xa_typ_builtin_vec3_arg(Hn, Argc, Idx) ->
                                                                                                     end
                                                                                                 end
                                                                                             end;
-                                                                                            false -> nil
+                                                                                            false -> case ((Argc =:= 9) andalso (Hn =:= "u8-vec-png-unfilter-row")) of
+                                                                                                true -> case ((Idx =:= 2) orelse (Idx =:= 6)) of
+                                                                                                    true -> "u8-vec";
+                                                                                                    false -> case (Idx =:= 4) of
+                                                                                                        true -> 0;
+                                                                                                        false -> 1
+                                                                                                    end
+                                                                                                end;
+                                                                                                false -> case ((Argc =:= 6) andalso (Hn =:= "u8-vec-vp8-lpf")) of
+                                                                                                    true -> case (Idx =:= 1) of
+                                                                                                        true -> "u8-vec";
+                                                                                                        false -> 1
+                                                                                                    end;
+                                                                                                    false -> nil
+                                                                                                end
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end

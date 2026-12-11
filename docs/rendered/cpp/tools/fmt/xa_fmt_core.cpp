@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 140 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -282,8 +282,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -389,7 +388,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -515,7 +519,7 @@ using XafPred = std::function<bool(A)>;
 template <typename A = AlVal>
 using XafCmp = std::function<bool(A, A)>;
 
-[[nodiscard]] AlVal xaf_find_last_nl(auto s, auto i);
+[[nodiscard]] int64_t xaf_find_last_nl(std::string s, int64_t i);
 [[nodiscard]] AlVal xaf_is_core_fn_p(auto hn);
 [[nodiscard]] AlVal xaf_node_struct_eq(auto a, auto b);
 [[nodiscard]] bool xaf_t18c_bor_param_p(auto pn);
@@ -831,7 +835,7 @@ template <typename A = AlVal>
     return nullptr;
   } else {
     const auto n = al_len(s);
-    const auto ls = xaf_find_last_nl(s, al_fx_sub(n, int64_t{1}));
+    const auto ls = xaf_find_last_nl(al_narrow<std::string>(s), al_fx_sub(n, int64_t{1}));
     const auto st = al_fx_add(ls, int64_t{1});
     const auto m0 = xaf_scan_mode(s, int64_t{0}, st, nullptr, nullptr);
     return xaf_line_has_cmt_loop(s, st, n, m0, nullptr);
@@ -839,7 +843,7 @@ template <typename A = AlVal>
 }
 
 /// Scan backward for the final newline byte to isolate a string's last line.
-[[nodiscard]] AlVal xaf_find_last_nl(auto s, auto i) {
+[[nodiscard]] int64_t xaf_find_last_nl(std::string s, int64_t i) {
   if (i < int64_t{0}) {
     return int64_t{-1};
   } else if (al_at(s, i) == int64_t{10}) {
@@ -850,38 +854,44 @@ template <typename A = AlVal>
 }
 
 /// Construct a CST item pairing a node with its leading trivia and end-of-line comment.
+// macro
 [[nodiscard]] AlVal xaf_mk_item(auto triv, auto node, auto eol) {
-  return std::vector<AlVal>{al_sym("item"), triv, node, eol};
+  return al_quasiquote(sexp(
+    al_sym("vec"),
+    sexp(al_sym("quote"), al_sym("item")),
+    al_unquote(triv),
+    al_unquote(node),
+    al_unquote(eol)
+  ));
 }
 
 /// Access the leading comments and blank-line markers attached to a CST item.
+// macro
 [[nodiscard]] AlVal xaf_item_triv(auto it) {
-  return al_at_c<1>(it);
+  return al_quasiquote(sexp(al_sym("at"), al_unquote(it), int64_t{1}));
 }
 
 /// Access the underlying CST node wrapped by an item.
+// macro
 [[nodiscard]] AlVal xaf_item_node(auto it) {
-  return al_at_c<2>(it);
+  return al_quasiquote(sexp(al_sym("at"), al_unquote(it), int64_t{2}));
 }
 
 /// Access the trailing same-line comment string attached to a CST item.
+// macro
 [[nodiscard]] AlVal xaf_item_eol(auto it) {
-  return al_at_c<3>(it);
+  return al_quasiquote(sexp(al_sym("at"), al_unquote(it), int64_t{3}));
 }
 
 /// Read the structural tag ('atom, 'quote, 'list, 'vec, or 'dot) of a CST node.
+// macro
 [[nodiscard]] AlVal xaf_node_kind(auto nd) {
-  return al_at_c<0>(nd);
+  return al_quasiquote(sexp(al_sym("at"), al_unquote(nd), int64_t{0}));
 }
 
 /// Read a CST node's original source start offset (-1 for rewritten synthetic nodes).
-[[nodiscard]] AlVal xaf_node_start(auto nd) {
-  const auto k = al_at_c<0>(nd);
-  if (al_eq(k, al_sym("atom"))) {
-    return al_at_c<3>(nd);
-  } else if (al_eq(k, al_sym("quote"))) {
-    return al_at_c<3>(nd);
-  } else if (al_eq(k, al_sym("dot"))) {
+[[nodiscard]] int64_t xaf_node_start(std::vector<AlVal> nd) {
+  if (al_eq(al_at_c<0>(nd), al_sym("dot"))) {
     return al_at_c<4>(nd);
   } else {
     return al_at_c<3>(nd);
@@ -889,13 +899,8 @@ template <typename A = AlVal>
 }
 
 /// Read a CST node's original source end offset for verbatim span emission.
-[[nodiscard]] AlVal xaf_node_end(auto nd) {
-  const auto k = al_at_c<0>(nd);
-  if (al_eq(k, al_sym("atom"))) {
-    return al_at_c<4>(nd);
-  } else if (al_eq(k, al_sym("quote"))) {
-    return al_at_c<4>(nd);
-  } else if (al_eq(k, al_sym("dot"))) {
+[[nodiscard]] int64_t xaf_node_end(std::vector<AlVal> nd) {
+  if (al_eq(al_at_c<0>(nd), al_sym("dot"))) {
     return al_at_c<5>(nd);
   } else {
     return al_at_c<4>(nd);
@@ -903,13 +908,8 @@ template <typename A = AlVal>
 }
 
 /// Read a CST node's original starting column to compute reindentation deltas.
-[[nodiscard]] AlVal xaf_node_col(auto nd) {
-  const auto k = al_at_c<0>(nd);
-  if (al_eq(k, al_sym("atom"))) {
-    return al_at_c<5>(nd);
-  } else if (al_eq(k, al_sym("quote"))) {
-    return al_at_c<5>(nd);
-  } else if (al_eq(k, al_sym("dot"))) {
+[[nodiscard]] int64_t xaf_node_col(std::vector<AlVal> nd) {
+  if (al_eq(al_at_c<0>(nd), al_sym("dot"))) {
     return al_at_c<6>(nd);
   } else {
     return al_at_c<5>(nd);
@@ -917,8 +917,21 @@ template <typename A = AlVal>
 }
 
 /// Distinguish symbol atoms (including |...| escapes) from strings and numeric literals.
+// macro
 [[nodiscard]] AlVal xaf_is_sym_node(auto nd) {
-  return al_and(al_eq(al_at_c<0>(nd), al_sym("atom")), [&]() -> AlVal { return al_at_c<6>(nd); });
+  return al_quasiquote(sexp(
+    al_sym("let"),
+    sexp(sexp(al_sym("nd#"), al_unquote(nd))),
+    sexp(
+      al_sym("and"),
+      sexp(
+        al_sym("eq"),
+        sexp(al_sym("at"), al_sym("nd#"), int64_t{0}),
+        sexp(al_sym("quote"), al_sym("atom"))
+      ),
+      sexp(al_sym("at"), al_sym("nd#"), int64_t{6})
+    )
+  ));
 }
 
 /// Exactly parse-lisp's number grammar (xa-std-is-int-str / xa-std-fl-lit-p): an integer is -?DIGITS; an f64 literal is
@@ -939,18 +952,24 @@ template <typename A = AlVal>
 }
 
 /// Validate and advance past an optional float exponent (`e`/`E` with sign and digits).
-[[nodiscard]] AlVal xaf_exp_end(auto s, auto i, auto n) {
-  if ((i < n) && ((al_at(s, i) == int64_t{101}) || (al_at(s, i) == int64_t{69}))) {
+[[nodiscard]] int64_t xaf_exp_end(std::string s, int64_t i, int64_t n) {
+  if ((i < n) &&
+    al_truthy([&]() -> AlVal {
+      const auto c = al_at(s, i);
+      return ((c == int64_t{101}) || (c == int64_t{69}));
+    }())) {
     const auto j = [&]() -> AlVal {
       if ((al_fx_add(i, int64_t{1}) < n) &&
-        ((al_at(s, al_fx_add(i, int64_t{1})) == int64_t{45}) ||
-          (al_at(s, al_fx_add(i, int64_t{1})) == int64_t{43}))) {
+        al_truthy([&]() -> AlVal {
+          const auto c1 = al_at(s, al_fx_add(i, int64_t{1}));
+          return ((c1 == int64_t{45}) || (c1 == int64_t{43}));
+        }())) {
         return al_fx_add(i, int64_t{2});
       } else {
         return al_fx_add(i, int64_t{1});
       }
     }();
-    const auto k = xaf_digits_end(al_narrow<std::string>(s), j, al_narrow<int64_t>(n));
+    const auto k = xaf_digits_end(s, j, n);
     if (k == j) {
       return int64_t{-1};
     } else {
@@ -962,34 +981,30 @@ template <typename A = AlVal>
 }
 
 /// Classify whether an unquoted atom token parses as an integer or f64 literal in parse-lisp.
-[[nodiscard]] AlVal xaf_atom_is_num_p(auto raw) {
+[[nodiscard]] bool xaf_atom_is_num_p(std::string raw) {
   const auto n = al_len(raw);
   if (n == int64_t{0}) {
-    return nullptr;
+    return false;
   } else {
     const auto c0 = al_at_c<0>(raw);
-    if (!(((c0 >= int64_t{48}) && (c0 <= int64_t{57})) || (c0 == int64_t{45}) || (c0 == int64_t{43}))) {
-      return nullptr;
+    if ((c0 > int64_t{57}) ||
+      (!((c0 >= int64_t{48}) || (c0 == int64_t{45}) || (c0 == int64_t{43})))) {
+      return false;
     } else {
       const auto i1 = (((c0 == int64_t{45}) || (c0 == int64_t{43})) ? int64_t{1} : int64_t{0});
-      const auto e1 = xaf_digits_end(al_narrow<std::string>(raw), i1, n);
+      const auto e1 = xaf_digits_end(raw, i1, n);
       if (e1 == i1) {
-        return nullptr;
+        return false;
       } else {
         const auto dot = ((e1 < n) && (al_at(raw, e1) == int64_t{46}));
-        const auto e2 = al_if(al_truthy(dot), [&]() { return xaf_digits_end(al_narrow<std::string>(raw), al_fx_add(e1, int64_t{1}), n); }, [&]() { return e1; });
+        const auto e2 = al_if(al_truthy(dot), [&]() { return xaf_digits_end(raw, al_fx_add(e1, int64_t{1}), n); }, [&]() { return e1; });
         if (al_truthy(dot) && (e2 == al_fx_add(e1, int64_t{1}))) {
-          return nullptr;
+          return false;
         } else if ((!al_truthy(dot)) && (e1 == n)) {
           return (!(c0 == int64_t{43}));
         } else {
           const auto e3 = xaf_exp_end(raw, e2, n);
-          return al_and(
-            (e3 == n),
-            [&]() -> AlVal {
-              return al_or(dot, [&]() -> AlVal { return (e3 > e2); });
-            }
-          );
+          return ((e3 == n) && (al_truthy(dot) || (e3 > e2)));
         }
       }
     }
@@ -1040,7 +1055,7 @@ template <typename A = AlVal>
     (al_len(name) == int64_t{0}) ||
     (al_at_c<0>(low) == int64_t{124}) ||
     (al_at_c<0>(low) == int64_t{34}) ||
-    al_truthy(xaf_atom_is_num_p(name))) {
+    xaf_atom_is_num_p(name)) {
     return al_cat("|", low);
   } else {
     return low;
@@ -1048,12 +1063,26 @@ template <typename A = AlVal>
 }
 
 /// Return the canonical lowercased matching key of a symbol node, or nil for non-symbols.
+// macro
 [[nodiscard]] AlVal xaf_sym_low(auto nd) {
-  if (al_truthy(xaf_is_sym_node(nd))) {
-    return al_at_c<2>(nd);
-  } else {
-    return nullptr;
-  }
+  return al_quasiquote(sexp(
+    al_sym("let"),
+    sexp(sexp(al_sym("nd#"), al_unquote(nd))),
+    sexp(
+      al_sym("if"),
+      sexp(
+        al_sym("and"),
+        sexp(
+          al_sym("eq"),
+          sexp(al_sym("at"), al_sym("nd#"), int64_t{0}),
+          sexp(al_sym("quote"), al_sym("atom"))
+        ),
+        sexp(al_sym("at"), al_sym("nd#"), int64_t{6})
+      ),
+      sexp(al_sym("at"), al_sym("nd#"), int64_t{2}),
+      nullptr
+    )
+  ));
 }
 
 /// Extract the lowercased head symbol name of a non-empty list node for form dispatch.
@@ -1070,63 +1099,51 @@ template <typename A = AlVal>
   }
 }
 
-/// Scan an escaped string or |symbol| in one pass, carrying the last line start.
+/// Advance line-start offset `ls` to the byte immediately after the last `\n` in `[i, end)` using SIMD byte search.
+// local
+[[nodiscard]] int64_t xaf_last_nl_in(std::string src, int64_t i, int64_t end, int64_t ls) {
+  const auto nl = bytes_find_byte_in(src, i, end, int64_t{10});
+  if (nl < int64_t{0}) {
+    return ls;
+  } else {
+    return xaf_last_nl_in(src, al_fx_add(nl, int64_t{1}), end, al_fx_add(nl, int64_t{1}));
+  }
+}
+
+/// Scan an escaped string or |symbol| using SIMD delimiter/escape search, carrying the last line start (skip when `ls < 0`).
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xaf_skip_lit_loop(std::string src, int64_t i, int64_t n, int64_t term, int64_t ls) {
   if (i >= n) {
     return std::make_tuple(nullptr, ((term == int64_t{34}) ? "Unterminated string literal" : "Unterminated |symbol|"), ls);
   } else {
-    const auto c = al_at(src, i);
-    const auto next = al_fx_add(i, int64_t{1});
-    if (c == term) {
-      return std::make_tuple(true, next, ls);
-    } else if (c == int64_t{92}) {
-      if (next >= n) {
-        return xaf_skip_lit_loop(src, n, n, term, ls);
+    const auto q = bytes_find_byte_in(src, i, n, term);
+    if (q < int64_t{0}) {
+      return std::make_tuple(nullptr, ((term == int64_t{34}) ? "Unterminated string literal" : "Unterminated |symbol|"), ls);
+    } else {
+      const auto bs = bytes_find_byte_in(src, i, q, int64_t{92});
+      if (bs < int64_t{0}) {
+        return std::make_tuple(true, al_fx_add(q, int64_t{1}), al_if((ls < int64_t{0}), [&]() { return ls; }, [&]() { return xaf_last_nl_in(src, i, q, ls); }));
       } else {
-        const auto after = al_fx_add(next, int64_t{1});
-        return xaf_skip_lit_loop(
-          src,
-          after,
-          n,
-          term,
-          al_if((al_at(src, next) == int64_t{10}), [&]() { return after; }, [&]() { return ls; })
-        );
+        const auto after = al_fx_add(bs, int64_t{2});
+        if (after >= n) {
+          return std::make_tuple(nullptr, ((term == int64_t{34}) ? "Unterminated string literal" : "Unterminated |symbol|"), ls);
+        } else {
+          return xaf_skip_lit_loop(
+            src,
+            after,
+            n,
+            term,
+            al_if((ls < int64_t{0}), [&]() { return ls; }, [&]() { return xaf_last_nl_in(src, i, after, ls); })
+          );
+        }
       }
-    } else {
-      return xaf_skip_lit_loop(
-        src,
-        next,
-        n,
-        term,
-        al_if((c == int64_t{10}), [&]() { return next; }, [&]() { return ls; })
-      );
     }
   }
 }
 
-/// Check whether an ASCII string contains any uppercase A..Z byte, avoiding string-downcase allocation when already lowercase.
-// local
-[[nodiscard]] bool xaf_has_upper_p(std::string s, int64_t i, int64_t n) {
-  if (i >= n) {
-    return false;
-  } else {
-    const auto c = al_at(s, i);
-    if ((c >= int64_t{65}) && (c <= int64_t{90})) {
-      return true;
-    } else {
-      return xaf_has_upper_p(s, al_fx_add(i, int64_t{1}), n);
-    }
-  }
-}
-
-/// Return `s` unchanged when already lowercase, falling back to `string-downcase` only when A..Z is present.
-// local
-[[nodiscard]] std::string xaf_fast_downcase(std::string s) {
-  if (xaf_has_upper_p(s, int64_t{0}, al_len(s))) {
-    return al_string_downcase(s);
-  } else {
-    return s;
-  }
+/// Return `s` lowercased via the runtime SWAR zero-alloc fast path (returns `s` directly when already lowercase).
+// macro
+[[nodiscard]] AlVal xaf_fast_downcase(auto s) {
+  return al_quasiquote(sexp(al_sym("string-downcase"), al_unquote(s)));
 }
 
 /// Advance past contiguous horizontal ASCII whitespace (` `, `\t`, `\r`) in a tight loop.
@@ -1157,11 +1174,11 @@ template <typename A = AlVal>
   }
 }
 
-/// Advance past leading trivia, also tracking current line-start offset ls in O(1).
+/// Advance past leading trivia, also tracking current line-start offset ls in O(1) via SIMD newline checks.
 /// Collect leading comments and blank-line separators preceding the next token.
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xaf_scan_trivia_loop(std::string src, int64_t i, int64_t n, int64_t nls, int64_t ls, auto acc) {
   if (i >= n) {
-    return std::make_tuple(al_reverse(acc), i, ls);
+    return std::make_tuple(al_if(al_is_null(acc), [&]() { return nullptr; }, [&]() { return al_reverse(acc); }), i, ls);
   } else {
     const auto c = al_at(src, i);
     if ((c == int64_t{32}) || (c == int64_t{9}) || (c == int64_t{13})) {
@@ -1174,18 +1191,37 @@ template <typename A = AlVal>
         acc
       );
     } else if (c == int64_t{10}) {
-      const auto next = al_bytes_skip_ws(src, al_fx_add(i, int64_t{1}));
-      const auto last = xaf_find_last_nl(src, al_fx_sub(next, int64_t{1}));
-      const auto blank = ((nls > int64_t{0}) || (last > i));
-      const auto n2 = (al_truthy(blank) ? int64_t{2} : int64_t{1});
-      return xaf_scan_trivia_loop(
-        src,
-        next,
-        n,
-        n2,
-        al_fx_add(last, int64_t{1}),
-        al_if((al_truthy(blank) && (nls < int64_t{2})), [&]() { return al_cons(al_cons(al_sym("blank"), int64_t{1}), acc); }, [&]() { return acc; })
-      );
+      const auto i1 = al_fx_add(i, int64_t{1});
+      const auto next = al_bytes_skip_ws(src, i1);
+      const auto nl2 = bytes_find_byte_in(src, i1, next, int64_t{10});
+      if (nl2 < int64_t{0}) {
+        if ((nls == int64_t{0}) &&
+          al_is_null(acc) &&
+          (next < n) &&
+          (!(al_at(src, next) == int64_t{59}))) {
+          return std::make_tuple(nullptr, next, i1);
+        } else {
+          const auto blank = (nls > int64_t{0});
+          return xaf_scan_trivia_loop(
+            src,
+            next,
+            n,
+            (al_truthy(blank) ? int64_t{2} : int64_t{1}),
+            i1,
+            al_if((al_truthy(blank) && (nls < int64_t{2})), [&]() { return al_cons(al_cons(al_sym("blank"), int64_t{1}), acc); }, [&]() { return acc; })
+          );
+        }
+      } else {
+        const auto ls2 = xaf_last_nl_in(src, al_fx_add(nl2, int64_t{1}), next, al_fx_add(nl2, int64_t{1}));
+        return xaf_scan_trivia_loop(
+          src,
+          next,
+          n,
+          int64_t{2},
+          ls2,
+          al_if((nls < int64_t{2}), [&]() { return al_cons(al_cons(al_sym("blank"), int64_t{1}), acc); }, [&]() { return acc; })
+        );
+      }
     } else if (c == int64_t{59}) {
       const auto nl = al_bytes_find_byte(src, i, int64_t{10});
       const auto end = al_if((nl < int64_t{0}), [&]() { return n; }, [&]() { return nl; });
@@ -1201,7 +1237,7 @@ template <typename A = AlVal>
         al_cons(al_cons(al_sym("cmt"), txt), acc)
       );
     } else {
-      return std::make_tuple(al_reverse(acc), i, ls);
+      return std::make_tuple(al_if(al_is_null(acc), [&]() { return nullptr; }, [&]() { return al_reverse(acc); }), i, ls);
     }
   }
 }
@@ -1265,6 +1301,107 @@ template <typename A = AlVal>
     xaf_append(xaf_item_triv(dot_it), xaf_append(extra, xaf_item_triv(tail_it))),
     xaf_item_node(tail_it),
     xaf_item_eol(tail_it)
+  );
+}
+
+/// Constant 94-entry printable ASCII 1-byte string table (bytes 33..126) stored in read-only data so 1-char atoms avoid `sub` and allocation.
+// local
+[[nodiscard]] std::vector<AlVal> xaf_ascii33() {
+  return sexp(
+    "!",
+    "\"",
+    "#",
+    "$",
+    "%",
+    "&",
+    "'",
+    "(",
+    ")",
+    "*",
+    "+",
+    ",",
+    "-",
+    ".",
+    "/",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    ":",
+    ";",
+    "<",
+    "=",
+    ">",
+    "?",
+    "@",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "[",
+    "\\",
+    "]",
+    "^",
+    "_",
+    "`",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "{",
+    "|",
+    "}",
+    "~"
   );
 }
 
@@ -1486,6 +1623,121 @@ template <typename A = AlVal>
   ));
 }
 
+/// Inline common-case attach when `quotes` is nil and next byte is `)` or ` ` + non-comment token, skipping the call to `attach`.
+// macro
+[[nodiscard]] AlVal xaf_parse_attach_fast(auto single, auto loop, auto attach, auto src, auto end_pos, auto n, auto ls, auto frames, auto quotes, auto triv, auto ritems, auto node) {
+  return al_quasiquote(sexp(
+    al_sym("let"),
+    sexp(sexp(al_sym("ep#"), al_unquote(end_pos)), sexp(al_sym("nd#"), al_unquote(node))),
+    sexp(
+      al_sym("if"),
+      sexp(
+        al_sym("and"),
+        sexp(al_sym("null"), al_unquote(quotes)),
+        sexp(al_sym("fx<"), al_sym("ep#"), al_unquote(n))
+      ),
+      sexp(
+        al_sym("let"),
+        sexp(sexp(al_sym("c1#"), sexp(al_sym("byte"), al_unquote(src), al_sym("ep#")))),
+        sexp(
+          al_sym("cond"),
+          sexp(
+            sexp(
+              al_sym("or"),
+              sexp(al_sym("fx="), al_sym("c1#"), int64_t{41}),
+              sexp(al_sym("fx="), al_sym("c1#"), int64_t{10})
+            ),
+            sexp(
+              al_sym("xaf-parse-next"),
+              al_unquote(single),
+              al_unquote(loop),
+              al_unquote(src),
+              al_sym("ep#"),
+              al_unquote(n),
+              al_unquote(ls),
+              al_unquote(frames),
+              sexp(
+                al_sym("vec"),
+                sexp(al_sym("quote"), al_sym("item")),
+                al_unquote(triv),
+                al_sym("nd#"),
+                ""
+              ),
+              al_unquote(ritems)
+            )
+          ),
+          sexp(
+            sexp(
+              al_sym("and"),
+              sexp(al_sym("fx="), al_sym("c1#"), int64_t{32}),
+              sexp(al_sym("fx<"), sexp(al_sym("fx+"), al_sym("ep#"), int64_t{1}), al_unquote(n)),
+              sexp(
+                al_sym("let"),
+                sexp(
+                  sexp(
+                    al_sym("c2#"),
+                    sexp(al_sym("byte"), al_unquote(src), sexp(al_sym("fx+"), al_sym("ep#"), int64_t{1}))
+                  )
+                ),
+                sexp(
+                  al_sym("and"),
+                  sexp(al_sym("fx>"), al_sym("c2#"), int64_t{32}),
+                  sexp(al_sym("not"), sexp(al_sym("fx="), al_sym("c2#"), int64_t{59}))
+                )
+              )
+            ),
+            sexp(
+              al_sym("xaf-parse-next"),
+              al_unquote(single),
+              al_unquote(loop),
+              al_unquote(src),
+              sexp(al_sym("fx+"), al_sym("ep#"), int64_t{1}),
+              al_unquote(n),
+              al_unquote(ls),
+              al_unquote(frames),
+              sexp(
+                al_sym("vec"),
+                sexp(al_sym("quote"), al_sym("item")),
+                al_unquote(triv),
+                al_sym("nd#"),
+                ""
+              ),
+              al_unquote(ritems)
+            )
+          ),
+          sexp(
+            true,
+            sexp(
+              al_unquote(attach),
+              al_unquote(src),
+              al_sym("ep#"),
+              al_unquote(n),
+              al_unquote(ls),
+              al_unquote(frames),
+              al_unquote(quotes),
+              al_unquote(triv),
+              al_unquote(ritems),
+              al_sym("nd#")
+            )
+          )
+        )
+      ),
+      sexp(
+        al_unquote(attach),
+        al_unquote(src),
+        al_sym("ep#"),
+        al_unquote(n),
+        al_unquote(ls),
+        al_unquote(frames),
+        al_unquote(quotes),
+        al_unquote(triv),
+        al_unquote(ritems),
+        al_sym("nd#")
+      )
+    )
+  ));
+}
+
 /// Generate both readers from one scanner so full and streaming mode recognize identical tokens.
 // macro
 [[nodiscard]] AlVal xaf_define_parse_loop(auto single, auto loop, auto attach) {
@@ -1557,7 +1809,21 @@ template <typename A = AlVal>
                 al_sym("ls1")
               );
             } else {
-              return sexp(al_sym("values"), true, sexp(al_sym("reverse"), al_sym("ritems")), al_sym("triv"));
+              return sexp(
+                al_sym("values"),
+                true,
+                sexp(
+                  al_sym("if"),
+                  sexp(
+                    al_sym("or"),
+                    sexp(al_sym("null"), al_sym("ritems")),
+                    sexp(al_sym("null"), sexp(al_sym("cdr"), al_sym("ritems")))
+                  ),
+                  al_sym("ritems"),
+                  sexp(al_sym("reverse"), al_sym("ritems"))
+                ),
+                al_sym("triv")
+              );
             }
           }())
         ),
@@ -1711,7 +1977,41 @@ template <typename A = AlVal>
                     sexp(al_sym("start"), sexp(al_sym("at"), al_sym("fr"), int64_t{1})),
                     sexp(al_sym("col"), sexp(al_sym("at"), al_sym("fr"), int64_t{2})),
                     sexp(al_sym("end-pos"), sexp(al_sym("fx+"), al_sym("p"), int64_t{1})),
-                    sexp(al_sym("dotted"), sexp(al_sym("xaf-dot-penult-p"), al_sym("ritems")))
+                    sexp(
+                      al_sym("dotted"),
+                      sexp(
+                        al_sym("and"),
+                        sexp(al_sym("pairp"), al_sym("ritems")),
+                        sexp(al_sym("pairp"), sexp(al_sym("cdr"), al_sym("ritems"))),
+                        sexp(al_sym("pairp"), sexp(al_sym("cddr"), al_sym("ritems"))),
+                        sexp(
+                          al_sym("let"),
+                          sexp(
+                            sexp(
+                              al_sym("dnd"),
+                              sexp(al_sym("at"), sexp(al_sym("cadr"), al_sym("ritems")), int64_t{2})
+                            )
+                          ),
+                          sexp(
+                            al_sym("and"),
+                            sexp(
+                              al_sym("eq"),
+                              sexp(al_sym("at"), al_sym("dnd"), int64_t{0}),
+                              sexp(al_sym("quote"), al_sym("atom"))
+                            ),
+                            sexp(
+                              al_sym("let"),
+                              sexp(sexp(al_sym("draw"), sexp(al_sym("at"), al_sym("dnd"), int64_t{1}))),
+                              sexp(
+                                al_sym("and"),
+                                sexp(al_sym("fx="), sexp(al_sym("len"), al_sym("draw")), int64_t{1}),
+                                sexp(al_sym("fx="), sexp(al_sym("byte"), al_sym("draw"), int64_t{0}), int64_t{46})
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
                   ),
                   sexp(
                     al_sym("if"),
@@ -1752,7 +2052,16 @@ template <typename A = AlVal>
                             sexp(
                               al_sym("vec"),
                               al_sym("kind"),
-                              sexp(al_sym("reverse"), al_sym("ritems")),
+                              sexp(
+                                al_sym("if"),
+                                sexp(
+                                  al_sym("or"),
+                                  sexp(al_sym("null"), al_sym("ritems")),
+                                  sexp(al_sym("null"), sexp(al_sym("cdr"), al_sym("ritems")))
+                                ),
+                                al_sym("ritems"),
+                                sexp(al_sym("reverse"), al_sym("ritems"))
+                              ),
                               al_sym("triv"),
                               al_sym("start"),
                               al_sym("end-pos"),
@@ -1762,6 +2071,9 @@ template <typename A = AlVal>
                         )
                       ),
                       sexp(
+                        al_sym("xaf-parse-attach-fast"),
+                        al_unquote(single),
+                        al_unquote(loop),
                         al_unquote(attach),
                         al_sym("src"),
                         al_sym("end-pos"),
@@ -1847,52 +2159,126 @@ template <typename A = AlVal>
             sexp(
               true,
               sexp(
-                al_sym("let*"),
+                al_sym("let"),
+                sexp(sexp(al_sym("end-pos"), sexp(al_sym("bytes-scan-atom"), al_sym("src"), al_sym("p")))),
                 sexp(
-                  sexp(al_sym("end-pos"), sexp(al_sym("bytes-scan-atom"), al_sym("src"), al_sym("p"))),
-                  sexp(al_sym("raw"), sexp(al_sym("sub"), al_sym("src"), al_sym("p"), al_sym("end-pos"))),
+                  al_sym("if"),
                   sexp(
-                    al_sym("numeric"),
+                    al_sym("and"),
+                    sexp(al_sym("fx="), sexp(al_sym("fx-"), al_sym("end-pos"), al_sym("p")), int64_t{1}),
+                    sexp(al_sym("fx>="), al_sym("c"), int64_t{33}),
+                    sexp(al_sym("fx<="), al_sym("c"), int64_t{126})
+                  ),
+                  sexp(
+                    al_sym("let*"),
                     sexp(
-                      al_sym("and"),
+                      sexp(al_sym("tbl"), sexp(al_sym("xaf-ascii33"))),
                       sexp(
-                        al_sym("or"),
-                        sexp(al_sym("fx="), al_sym("c"), int64_t{45}),
-                        sexp(al_sym("fx="), al_sym("c"), int64_t{43}),
+                        al_sym("raw"),
+                        sexp(al_sym("at"), al_sym("tbl"), sexp(al_sym("fx-"), al_sym("c"), int64_t{33}))
+                      ),
+                      sexp(
+                        al_sym("low"),
                         sexp(
-                          al_sym("and"),
-                          sexp(al_sym("fx>="), al_sym("c"), int64_t{48}),
-                          sexp(al_sym("fx<="), al_sym("c"), int64_t{57})
+                          al_sym("if"),
+                          sexp(
+                            al_sym("and"),
+                            sexp(al_sym("fx>="), al_sym("c"), int64_t{65}),
+                            sexp(al_sym("fx<="), al_sym("c"), int64_t{90})
+                          ),
+                          sexp(al_sym("at"), al_sym("tbl"), sexp(al_sym("fx-"), al_sym("c"), int64_t{1})),
+                          al_sym("raw")
                         )
                       ),
-                      sexp(al_sym("xaf-atom-is-num-p"), al_sym("raw"))
+                      sexp(
+                        al_sym("symp"),
+                        sexp(
+                          al_sym("not"),
+                          sexp(
+                            al_sym("and"),
+                            sexp(al_sym("fx>="), al_sym("c"), int64_t{48}),
+                            sexp(al_sym("fx<="), al_sym("c"), int64_t{57})
+                          )
+                        )
+                      ),
+                      sexp(
+                        al_sym("node"),
+                        sexp(
+                          al_sym("vec"),
+                          sexp(al_sym("quote"), al_sym("atom")),
+                          al_sym("raw"),
+                          al_sym("low"),
+                          al_sym("p"),
+                          al_sym("end-pos"),
+                          sexp(al_sym("fx-"), al_sym("p"), al_sym("ls1")),
+                          al_sym("symp")
+                        )
+                      )
+                    ),
+                    sexp(
+                      al_sym("xaf-parse-attach-fast"),
+                      al_unquote(single),
+                      al_unquote(loop),
+                      al_unquote(attach),
+                      al_sym("src"),
+                      al_sym("end-pos"),
+                      al_sym("n"),
+                      al_sym("ls1"),
+                      al_sym("frames"),
+                      al_sym("quotes"),
+                      al_sym("triv"),
+                      al_sym("ritems"),
+                      al_sym("node")
                     )
                   ),
                   sexp(
-                    al_sym("node"),
+                    al_sym("let*"),
                     sexp(
-                      al_sym("vec"),
-                      sexp(al_sym("quote"), al_sym("atom")),
-                      al_sym("raw"),
-                      sexp(al_sym("xaf-fast-downcase"), al_sym("raw")),
-                      al_sym("p"),
+                      sexp(al_sym("raw"), sexp(al_sym("sub"), al_sym("src"), al_sym("p"), al_sym("end-pos"))),
+                      sexp(
+                        al_sym("numeric"),
+                        sexp(
+                          al_sym("and"),
+                          sexp(al_sym("fx<="), al_sym("c"), int64_t{57}),
+                          sexp(
+                            al_sym("or"),
+                            sexp(al_sym("fx>="), al_sym("c"), int64_t{48}),
+                            sexp(al_sym("fx="), al_sym("c"), int64_t{45}),
+                            sexp(al_sym("fx="), al_sym("c"), int64_t{43})
+                          ),
+                          sexp(al_sym("xaf-atom-is-num-p"), al_sym("raw"))
+                        )
+                      ),
+                      sexp(
+                        al_sym("node"),
+                        sexp(
+                          al_sym("vec"),
+                          sexp(al_sym("quote"), al_sym("atom")),
+                          al_sym("raw"),
+                          sexp(al_sym("string-downcase"), al_sym("raw")),
+                          al_sym("p"),
+                          al_sym("end-pos"),
+                          sexp(al_sym("fx-"), al_sym("p"), al_sym("ls1")),
+                          sexp(al_sym("not"), al_sym("numeric"))
+                        )
+                      )
+                    ),
+                    sexp(
+                      al_sym("xaf-parse-attach-fast"),
+                      al_unquote(single),
+                      al_unquote(loop),
+                      al_unquote(attach),
+                      al_sym("src"),
                       al_sym("end-pos"),
-                      sexp(al_sym("fx-"), al_sym("p"), al_sym("ls1")),
-                      sexp(al_sym("not"), al_sym("numeric"))
+                      al_sym("n"),
+                      al_sym("ls1"),
+                      al_sym("frames"),
+                      al_sym("quotes"),
+                      al_sym("triv"),
+                      al_sym("ritems"),
+                      al_sym("node")
                     )
                   )
-                ),
-                sexp(
-                  al_unquote(attach),
-                  al_sym("src"),
-                  al_sym("end-pos"),
-                  al_sym("n"),
-                  al_sym("ls1"),
-                  al_sym("frames"),
-                  al_sym("quotes"),
-                  al_sym("triv"),
-                  al_sym("ritems"),
-                  al_sym("node")
                 )
               )
             )
@@ -1903,22 +2289,22 @@ template <typename A = AlVal>
   ));
 }
 
-[[maybe_unused]] static const int xar_init_63 = []() -> int {
+[[maybe_unused]] static const int xar_init_65 = []() -> int {
   (void)(xaf_define_parse_add(nullptr, xaf_parse_add_fast, xaf_parse_loop));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_64 = []() -> int {
+[[maybe_unused]] static const int xar_init_66 = []() -> int {
   (void)(xaf_define_parse_loop(nullptr, xaf_parse_loop, xaf_parse_add_fast));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_65 = []() -> int {
+[[maybe_unused]] static const int xar_init_67 = []() -> int {
   (void)(xaf_define_parse_add(true, xaf_parse_one_add, xaf_parse_one_loop));
   return 0;
 }();
 
-[[maybe_unused]] static const int xar_init_66 = []() -> int {
+[[maybe_unused]] static const int xar_init_68 = []() -> int {
   (void)(xaf_define_parse_loop(true, xaf_parse_one_loop, xaf_parse_one_add));
   return 0;
 }();
@@ -2028,15 +2414,15 @@ template <typename A = AlVal>
 /// Test whether `name` is registered in `bound`'s macro set without allocating a prefixed lookup key.
 // local
 [[nodiscard]] bool xaf_has_mac_p(std::string name, AlMap bound) {
-  const auto ms = al_get(bound, "__xaf_mac_set__");
+  const auto ms = al_map_get_or(bound, al_sym("__xaf_mac_set__"), nullptr);
   return ((!al_is_null(ms)) && al_has(ms, name));
 }
 
-/// Record one macro name into `bound`'s `"__xaf_mac_set__"` sub-map.
+/// Record one macro name into `bound`'s `'__xaf_mac_set__` sub-map.
 // local
 [[nodiscard]] AlMap xaf_put_mac(AlMap bmap, std::string name) {
-  const auto ms = al_get(bmap, "__xaf_mac_set__");
-  return al_put(bmap, "__xaf_mac_set__", al_put(al_if(al_is_null(ms), [&]() { return AlMap{}; }, [&]() { return ms; }), name, true));
+  const auto ms = al_map_get_or(bmap, al_sym("__xaf_mac_set__"), nullptr);
+  return al_put(bmap, al_sym("__xaf_mac_set__"), al_put(al_if(al_is_null(ms), [&]() { return AlMap{}; }, [&]() { return ms; }), name, true));
 }
 
 /// Record one local top-level def name into `bound`'s `"__xaf_ldef_set__"` sub-map.
@@ -2063,7 +2449,7 @@ template <typename A = AlVal>
             xaf_has_mac_p(al_narrow<std::string>(hn), al_narrow<AlMap>(bound)),
             [&]() -> AlVal {
               return al_and(
-                al_has(bound, "__xaf_ext_imp__"),
+                (!(al_is_null(al_map_get_or(bound, al_sym("__xaf_ext_imp__"), nullptr)))),
                 [&]() -> AlVal {
                   return al_and(
                     [&]() -> AlVal {
@@ -2281,7 +2667,11 @@ template <typename A = AlVal>
         if (al_is_null(modn)) {
           return xaf_collect_imports_pass2(al_tail(items), mmods, bmap);
         } else if (!(al_has(mmods, modn))) {
-          return xaf_collect_imports_pass2(al_tail(items), mmods, al_put(bmap, "__xaf_ext_imp__", true));
+          return xaf_collect_imports_pass2(
+            al_tail(items),
+            mmods,
+            al_put(bmap, al_sym("__xaf_ext_imp__"), true)
+          );
         } else {
           const auto mmacs = al_map_get_or(mmods, modn, nullptr);
           const auto rest = al_tail(al_tail(xs));
@@ -2873,22 +3263,10 @@ template <typename A = AlVal>
   if (al_eq(k, al_sym("atom"))) {
     const auto raw = al_at_c<1>(nd);
     const auto low = al_at_c<2>(nd);
-    return al_or(
-      al_equal(low, "nil"),
-      [&]() -> AlVal {
-        return al_or(
-          al_equal(low, "t"),
-          [&]() -> AlVal {
-            return al_or(
-              ((al_len(raw) > int64_t{0}) && (al_at_c<0>(raw) == int64_t{34})),
-              [&]() -> AlVal {
-                return xaf_atom_is_num_p(raw);
-              }
-            );
-          }
-        );
-      }
-    );
+    return (al_equal(low, "nil") ||
+      al_equal(low, "t") ||
+      ((al_len(raw) > int64_t{0}) && (al_at_c<0>(raw) == int64_t{34})) ||
+      xaf_atom_is_num_p(raw));
   } else if (al_eq(k, al_sym("quote"))) {
     return (al_equal(al_at_c<1>(nd), "'") &&
       al_eq(al_at_c<0>(xaf_item_node(al_at_c<2>(nd))), al_sym("atom")));
@@ -3382,7 +3760,7 @@ template <typename A = AlVal>
 
 /// Check whether an untouched single-line CST node extends past the given column budget.
 [[nodiscard]] AlVal xaf_node_over_col_p(auto nd, auto src, auto limit) {
-  const auto st = xaf_node_start(nd);
+  const auto st = xaf_node_start(al_narrow<std::vector<AlVal>>(nd));
   return al_and(
     (st >= int64_t{0}),
     [&]() -> AlVal {
@@ -3390,8 +3768,8 @@ template <typename A = AlVal>
         (!al_is_null(src)),
         [&]() -> AlVal {
           return [&]() -> AlVal {
-            const auto en = xaf_node_end(nd);
-            const auto col = xaf_node_col(nd);
+            const auto en = xaf_node_end(al_narrow<std::vector<AlVal>>(nd));
+            const auto col = xaf_node_col(al_narrow<std::vector<AlVal>>(nd));
             const auto nl = al_bytes_find_byte(src, st, int64_t{10});
             return (((nl < int64_t{0}) || (nl >= en)) && (al_fx_add(col, al_fx_sub(en, st)) > limit));
           }();
@@ -3616,7 +3994,8 @@ template <typename A = AlVal>
                 const auto all_tmaps = al_if(al_is_null(bmap), [&]() { return nullptr; }, [&]() { return al_get(bmap, "__xaf_mtypes__"); });
                 const auto fn_tps = al_if(al_is_null(bmap), [&]() { return nullptr; }, [&]() { return al_get(bmap, "__xaf_fn_tparams__"); });
                 const auto evars = al_if(al_is_null(bmap), [&]() { return nullptr; }, [&]() { return al_get(bmap, "__xaf_evars__"); });
-                const auto has_ext = ((!al_is_null(bmap)) && al_has(bmap, "__xaf_ext_imp__"));
+                const auto has_ext = ((!al_is_null(bmap)) &&
+                  (!(al_is_null(al_map_get_or(bmap, al_sym("__xaf_ext_imp__"), nullptr)))));
                 return xaf_node_has_bang_type_loop(
                   al_list(
                     std::vector<AlVal>{

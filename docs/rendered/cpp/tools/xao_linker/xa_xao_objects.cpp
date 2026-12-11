@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 252 fns, 0 structs | 41 effectful]
+// [Alien pure view (cpp) | 255 fns, 0 structs | 41 effectful]
 // effects: sys-exec=9, spawn=1
 
 #include <any>
@@ -3055,6 +3055,61 @@ template <typename V = AlVal>
   }
 }
 
+/// Validate packed `[u32 off, u32 slen, sym]*` definition table framing and optional max-offset bound (`max-off < 0` skips).
+// local
+[[nodiscard]] bool xal_validate_defs_bin(std::string bin, int64_t pos, int64_t end, int64_t max_off) {
+  if (pos >= end) {
+    return (pos == end);
+  } else if (al_fx_add(pos, int64_t{8}) > end) {
+    return false;
+  } else {
+    const auto off = al_bytes_u32_at(bin, pos);
+    const auto slen = al_bytes_u32_at(bin, al_fx_add(pos, int64_t{4}));
+    if (((max_off >= int64_t{0}) && (off > max_off)) ||
+      (slen > int64_t{268435456}) ||
+      (slen > al_fx_sub(end, al_fx_add(pos, int64_t{8})))) {
+      return false;
+    } else {
+      return xal_validate_defs_bin(bin, al_fx_add(al_fx_add(pos, int64_t{8}), slen), end, max_off);
+    }
+  }
+}
+
+/// Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`).
+// local
+[[nodiscard]] bool xal_validate_syms_bin(std::string bin, int64_t pos, int64_t end) {
+  if (pos >= end) {
+    return (pos == end);
+  } else if (al_fx_add(pos, int64_t{4}) > end) {
+    return false;
+  } else {
+    const auto slen = al_bytes_u32_at(bin, pos);
+    if ((slen > int64_t{268435456}) || (slen > al_fx_sub(end, al_fx_add(pos, int64_t{4})))) {
+      return false;
+    } else {
+      return xal_validate_syms_bin(bin, al_fx_add(al_fx_add(pos, int64_t{4}), slen), end);
+    }
+  }
+}
+
+/// Validate packed `[u32 slen, name, u64 val]*` metadata table framing (`uexp`, `uchk`, `cexp`).
+// local
+[[nodiscard]] bool xal_validate_u64_tbl_bin(std::string bin, int64_t pos, int64_t end) {
+  if (pos >= end) {
+    return (pos == end);
+  } else if (al_fx_add(pos, int64_t{4}) > end) {
+    return false;
+  } else {
+    const auto slen = al_bytes_u32_at(bin, pos);
+    if ((slen > int64_t{268435456}) ||
+      (al_fx_add(slen, int64_t{8}) > al_fx_sub(end, al_fx_add(pos, int64_t{4})))) {
+      return false;
+    } else {
+      return xal_validate_u64_tbl_bin(bin, al_fx_add(al_fx_add(pos, int64_t{12}), slen), end);
+    }
+  }
+}
+
 /// Validate XAO7 / XAO8 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 27-slot
 /// XaoObject. An `XAO8` object (Wave-T18) carries two more sections, the borrow masks `bexp` / `bchk` (slots 25 and
 /// 26); an `XAO7` object decodes with both empty.
@@ -3077,6 +3132,8 @@ template <typename V = AlVal>
     );
     const auto l_id = al_fx_sub(al_at_c<1>(pv), al_at_c<0>(pv));
     const auto l_tb = al_fx_sub(al_at_c<3>(pv), al_at_c<2>(pv));
+    const auto l_gb = al_fx_sub(al_at_c<4>(pv), al_at_c<3>(pv));
+    const auto l_mb = al_fx_sub(al_at_c<5>(pv), al_at_c<4>(pv));
     const auto l_cb = al_fx_sub(al_at_c<6>(pv), al_at_c<5>(pv));
     const auto l_tr = al_fx_sub(al_at_c<11>(pv), al_at_c<10>(pv));
     const auto l_cr = al_fx_sub(al_at_c<12>(pv), al_at_c<11>(pv));
@@ -3097,6 +3154,16 @@ template <typename V = AlVal>
         (ute > l_tb) ||
         (al_truthy(is_a64) && (!((ute & int64_t{3}) == int64_t{0}))))) {
       throw std::runtime_error(al_str("Malformed XAO7 user_text_end"));
+    } else if (!(xal_validate_defs_bin(raw, al_at_c<6>(pv), al_at_c<7>(pv), l_tb) &&
+      xal_validate_defs_bin(raw, al_at_c<7>(pv), al_at_c<8>(pv), l_gb) &&
+      xal_validate_defs_bin(raw, al_at_c<8>(pv), al_at_c<9>(pv), l_mb) &&
+      xal_validate_defs_bin(raw, al_at_c<9>(pv), al_at_c<10>(pv), l_cb) &&
+      xal_validate_syms_bin(raw, al_at_c<12>(pv), al_at_c<13>(pv)) &&
+      xal_validate_defs_bin(raw, al_at_c<14>(pv), al_at_c<15>(pv), int64_t{-1}) &&
+      xal_validate_u64_tbl_bin(raw, al_at_c<15>(pv), al_at_c<16>(pv)) &&
+      xal_validate_u64_tbl_bin(raw, al_at_c<16>(pv), al_at_c<17>(pv)) &&
+      xal_validate_u64_tbl_bin(raw, al_at_c<17>(pv), al_at_c<18>(pv)))) {
+      throw std::runtime_error(al_str("Malformed XAO7 packed symbol or metadata table"));
     } else if (!(xal_validate_cchk_bin(raw, al_at_c<18>(pv), al_at_c<19>(pv)))) {
       throw std::runtime_error(al_str("Malformed XAO7 cchk section"));
     } else if (!(xal_validate_btbl_bin(raw, al_at_c<19>(pv), al_at_c<20>(pv), l_cb))) {

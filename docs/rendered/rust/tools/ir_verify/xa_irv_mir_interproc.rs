@@ -16,6 +16,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// SysV GPR argument mask for a fixed arity `n` (rdi, rsi, rdx, rcx, r8, r9 in order; 6 or more means all six).
@@ -1339,13 +1340,10 @@ fn xav_amir_blk_arg_plain(imap: XaiInstVec, ins: Vec<Val>, op: i64, idx: i64, en
     xav_amir_blk_arg_sum(imap, al_wrap((idx + 1)), end, l2b, is_jtbl, trap_succ, entry_p, ngc, (used | (rm & avail)), (if al_truthy(&(full_w)) { (defd | (wm & 53199)) } else { defd }), callees)
 }
 
-/// Summarize every block `b` in `[b, nb)` of one MIR function into `(vec use-mask def-mask succs callees)`; a block
-/// whose successors cannot be resolved reads every GPR (53199): unreachable it adds nothing, reachable the verifier
-/// rejects its function anyway. Returns (values t acc acyclic cl), `acyclic` when every successor follows its block
-/// (one backward pass then reaches the liveness fixed point) and `cl` every user callee target, `fn-name` included,
-/// which also stands for a jump back to the function's own entry block 0 (re-entering its entry environment).
+/// Summarize every block `b` in `[b, nb)` of one MIR function into `!vec` slot `b` = `(vec use-mask def-mask succs callees)`.
 // local
-fn xav_amir_fn_arg_blks(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String, ngc: i64, has_jtbl: bool, jtbl_map: XaiJtblMap, acc: HashMap<i64, Val>, acyc: bool, cl: Vec<Val>) -> Val {
+// !unique: acc: (!vec any)
+fn xav_amir_fn_arg_blks(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist: Vec<Val>, l2b: XaiStrIntMap, fn_name: String, ngc: i64, has_jtbl: bool, jtbl_map: XaiJtblMap, acc: Vec<Val>, acyc: bool, cl: Vec<Val>) -> Val {
     if (b >= nb) {
         (true, acc, acyc, cl)
     } else {
@@ -1403,25 +1401,25 @@ fn xav_amir_succs_after_p(succs: XaiIntList, b: i64) -> bool {
     }
 }
 
-/// Live-on-entry mask of block 0 under the current callee masks: one backward pass for an acyclic CFG, else the
-/// iterated fixed point (xav-amir-fn-liveness-fix).
+/// Live-on-entry mask of block 0 under the current callee masks using a flat `!i64-vec` (slot `nb` = changed flag).
 // local
-fn xav_amir_fn_live_in(nb: i64, bsum: HashMap<i64, Val>, masks: XaiStrIntMap, acyc: bool) -> i64 {
-    if al_truthy(&(acyc)) {
-        let (lin2, _chg) = xav_amir_fn_liveness_pass(al_wrap((nb - 1)), bsum, masks, HashMap::new(), None);
-        al_map_get_or(lin2, 0, 0)
+fn xav_amir_fn_live_in(nb: i64, bsum: Vec<Val>, masks: XaiStrIntMap, acyc: bool) -> i64 {
+    if (nb <= 0) {
+        0
+    } else if al_truthy(&(acyc)) {
+        (xav_amir_fn_liveness_pass(al_wrap((nb - 1)), nb, bsum, masks, vec![0; (al_wrap((nb + 1))) as usize]))[0]
     } else {
-        xav_amir_fn_liveness_fix(nb, bsum, masks, HashMap::new(), al_wrap((24 + nb)))
+        xav_amir_fn_liveness_fix(nb, bsum, masks, vec![0; (al_wrap((nb + 1))) as usize], al_wrap((24 + nb)))
     }
 }
 
-/// Union the live-in masks `lin` of successor blocks `succs`.
+/// Union the live-in masks `lin` (borrowed `&i64-vec`) of successor blocks `succs`.
 // local
-fn xav_amir_succ_live_or(succs: XaiIntList, lin: XaiIntIntMap, acc: i64) -> i64 {
+fn xav_amir_succ_live_or(succs: XaiIntList, lin: &[i64], acc: i64) -> i64 {
     if succs.is_none() {
         acc
     } else {
-        xav_amir_succ_live_or(tail(succs), lin, (acc | al_map_get_or(lin, head(succs), 0)))
+        xav_amir_succ_live_or(tail(succs), lin, (acc | al_vec_ref(lin, head(succs))))
     }
 }
 
@@ -1436,46 +1434,48 @@ fn xav_amir_arg_edges_or(cs: Vec<Val>, masks: XaiStrIntMap, acc: i64) -> i64 {
     }
 }
 
-/// One backward liveness pass over blocks `b` down to 0: (values lin changed).
+/// One in-place backward liveness pass over blocks `b` down to 0 on `!i64-vec` `lin` (sets `lin[nb] = 1` on change).
 // local
-fn xav_amir_fn_liveness_pass(b: i64, bsum: HashMap<i64, Val>, masks: XaiStrIntMap, lin: XaiIntIntMap, chg: bool) -> Val {
+// !unique: lin: !i64-vec, -> !i64-vec
+fn xav_amir_fn_liveness_pass(b: i64, nb: i64, bsum: Vec<Val>, masks: XaiStrIntMap, lin: Vec<i64>) -> Vec<i64> {
     if (b < 0) {
-        (lin, chg)
+        lin
     } else {
-        let v = bsum.get(b);
+        let v = al_at(bsum, b);
         let cs = al_at(v, 3);
         let u = (if cs.is_none() { al_at(v, 0) } else { xav_amir_arg_edges_or(cs, masks, al_at(v, 0)) });
-        let nv = (u | (xav_amir_succ_live_or(al_at(v, 2), lin, 0) & (53199 & (al_at(v, 1) ^ 65535))));
-        let ov = al_map_get_or(lin, b, 0);
+        let nv = (u | (xav_amir_succ_live_or(al_at(v, 2), &lin, 0) & (53199 & (al_at(v, 1) ^ 65535))));
+        let ov = al_vec_ref(lin, b);
         if (nv == ov) {
-            xav_amir_fn_liveness_pass(al_wrap((b - 1)), bsum, masks, lin, chg)
+            xav_amir_fn_liveness_pass(al_wrap((b - 1)), nb, bsum, masks, lin)
         } else {
-            xav_amir_fn_liveness_pass(al_wrap((b - 1)), bsum, masks, map_put(lin, b, nv), true)
+            xav_amir_fn_liveness_pass(al_wrap((b - 1)), nb, bsum, masks, i64_vec_set(i64_vec_set(lin, b, nv), nb, 1))
         }
     }
 }
 
-/// Iterate intra-procedural liveness to its fixed point and return block 0's live-in mask (53199 if not converged).
+/// Iterate intra-procedural liveness to its fixed point in place on `!i64-vec` and return block 0's live-in mask.
 // local
-fn xav_amir_fn_liveness_fix(nb: i64, bsum: HashMap<i64, Val>, masks: XaiStrIntMap, lin: XaiIntIntMap, steps: i64) -> i64 {
+// !unique: lin: !i64-vec
+fn xav_amir_fn_liveness_fix(nb: i64, bsum: Vec<Val>, masks: XaiStrIntMap, lin: Vec<i64>, steps: i64) -> i64 {
     if (steps <= 0) {
         53199
     } else {
-        let (lin2, chg) = xav_amir_fn_liveness_pass(al_wrap((nb - 1)), bsum, masks, lin, None);
-        if al_truthy(&(chg)) {
+        let lin2: Vec<i64> = xav_amir_fn_liveness_pass(al_wrap((nb - 1)), nb, bsum, masks, i64_vec_set(lin, nb, 0)); // !unique
+        if (al_vec_ref(lin2, nb) == 1) {
             xav_amir_fn_liveness_fix(nb, bsum, masks, lin2, al_wrap((steps - 1)))
         } else {
-            al_map_get_or(lin2, 0, 0)
+            lin2[0]
         }
     }
 }
 
 /// True when some block in `[b, nb)` has a user callee.
 // local
-fn xav_amir_fn_has_callees_p(b: i64, nb: i64, bsum: HashMap<i64, Val>) -> bool {
+fn xav_amir_fn_has_callees_p(b: i64, nb: i64, bsum: Vec<Val>) -> bool {
     if (b >= nb) {
         None
-    } else if (!(al_at(bsum.get(b), 3)).is_none()) {
+    } else if (!(al_at(al_at(bsum, b), 3)).is_none()) {
         true
     } else {
         xav_amir_fn_has_callees_p(al_wrap((b + 1)), nb, bsum)
@@ -1554,7 +1554,7 @@ fn xav_amir_interproc_fn(fe: Val, masks: XaiStrIntMap, cfgs: Vec<Val>, mvmap: Xa
     } else {
         HashMap::new()
     };
-    let (ok_s, bsum, acyc, cl) = xav_amir_fn_arg_blks(0, nb, bmap, imap, llist, l2b, fn_name, nth(1, fe), has_jtbl, jmap, HashMap::new(), true, None);
+    let (ok_s, bsum, acyc, cl) = xav_amir_fn_arg_blks(0, nb, bmap, imap, llist, l2b, fn_name, nth(1, fe), has_jtbl, jmap, vec![None; (nb) as usize], true, None);
     let (mk, tcs) = xav_amir_fn_mv_scan(imap, 0, n, l2b, 5, None);
     let m0 = (if al_truthy(&(ok_s)) { xav_amir_fn_live_in(nb, bsum, masks, acyc) } else { 53199 });
     let init_k = (if (mk <= 1) { 1 } else { (if (mk > 4) { (if tcs.is_none() { 1 } else { 4 }) } else { mk }) });

@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -1774,15 +1774,16 @@ def xav_fp_dec_pfx(s: str, p0: int, p: int, end: int, pc: int, p66: bool, pf2: b
 def xav_fp_decode_one(s: str, p: int, end: int, pc: int) -> list[Any]:
     return xav_fp_dec_pfx(s, p, p, end, pc, None, None, None, None, None)
 
-# Convert a list to a vector in O(N).
+# Convert a list to a vector in O(N) via in-place `!vec` updates.
 # local
+# !unique: v: (!vec any)
 def xav_fp_l2v_loop(xs: list[Any], v: list[Any], i: int) -> list[Any]:
     if (xs is None):
         return v
     else:
-        return xav_fp_l2v_loop(tail(xs), vec_set(v, i, head(xs)), al_wrap((i + 1)))
+        return xav_fp_l2v_loop(tail(xs), map_put(v, i, head(xs)), al_wrap((i + 1)))
 
-# Allocate and fill a vector from list `xs`.
+# Allocate and fill a vector from list `xs` in O(N).
 # local
 def xav_fp_list_to_vec(xs: list[Any]) -> list[Any]:
     return xav_fp_l2v_loop(xs, ([None] * xav_list_len(xs)), 0)
@@ -2687,7 +2688,10 @@ def xav_fp_air_explicit_targets(x, self_lbl: str, ulbl: dict[Any, Any], iset: di
             ref = head(tail(x))
             raw = (str(head(tail(ref))) if (pairp(ref) and pairp(tail(ref))) else "")
             lbl = al_map_get_or(ulbl, raw, raw)
-            inl_p = (al_equal(lbl, "rt_w1d_in_nursery") or al_equal(lbl, "rt_w1d_vec_writable"))
+            inl_p = (
+                al_equal(lbl, "rt_w1d_in_nursery") or
+                (al_equal(lbl, "rt_w1d_vec_writable") or al_equal(lbl, "rt_w1d_hash_seed"))
+            )
             self_tail_p = ((al_eq(hd, sym("tailcall")) or al_eq(hd, sym("tailcall.rt"))) and al_equal(lbl, self_lbl))
             return xav_fp_air_explicit_targets(tail(x), self_lbl, ulbl, iset, (
                 map_put(m, lbl, True)

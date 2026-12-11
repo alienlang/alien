@@ -1027,7 +1027,11 @@ fun xaUqRoUpdIdx(hn: Any?, argc: Any?): Any? {
         (argc == 8L && hn == "f32-vec-dot-batch") -> {
             return 7L
         }
-        (argc == 8L && hn == "u8-vec-byte-op") -> {
+        (argc == 9L && hn == "u8-vec-png-unfilter-row") -> {
+            return 2L
+        }
+        ((argc == 8L && hn == "u8-vec-byte-op") ||
+            (argc == 6L && xaStrIn(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf") != null)) -> {
             return 1L
         }
         ((argc == 8L &&
@@ -1039,10 +1043,11 @@ fun xaUqRoUpdIdx(hn: Any?, argc: Any?): Any? {
                     "u8-vec-interleave",
                     "secret-slot-aead-seal-into",
                     "secret-slot-aead-open-into",
-                    "i32-vec-argon2-fill-block"
+                    "i32-vec-argon2-fill-block",
+                    "i64-vec-jpeg-fdct8x8"
                 ) != null) ||
             (argc == 6L && xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4") != null) ||
-            (argc == 5L && hn == "u8-vec-copy")) -> {
+            (argc == 5L && xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8") != null)) -> {
             return 0L
         }
         (argc == 7L && hn == "f32-vec-dot-rows") -> {
@@ -1112,6 +1117,9 @@ fun xaUqRoUpdBorrows(hn: Any?, ro: Any?, targ: Any?, env: Any?): Any? {
             "u8-vec-deinterleave",
             "u8-vec-interleave",
             "u8-vec-macc-u8",
+            "u8-vec-png-unfilter-row",
+            "i32-vec-vp8l-xform",
+            "i64-vec-jpeg-fdct8x8",
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into",
             "i32-vec-argon2-fill-block"

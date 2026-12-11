@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 217 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -101,6 +104,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -626,16 +640,18 @@ func xaAirOptLicmSumOp(op any, sum any) any {
 	}
 }
 
-// Folds every instruction of one block into a loop summary.
+// Folds every instruction of one block into a loop summary (`rt_w1d_hash_seed` is an inline pure read).
 func xaAirOptLicmSumInsts(insts any, i int64, n int64, sum any) any {
 	if (i >= n) {
 		return sum
 	} else {
+		ins := alVecRef(insts, i)
+		op := xaAirOptLicmOpstr(xaAirInstOp(ins))
 		return xaAirOptLicmSumInsts(
 			insts,
 			alWrap((i + 1)),
 			n,
-			xaAirOptLicmSumOp(xaAirOptLicmOpstr(xaAirInstOp(alVecRef(insts, i))), sum),
+			func() any { if (alEqual(op, "call.rt") && alEqual(xaAirVCalleeName(xaAirInstArgs(ins)), "rt_w1d_hash_seed")) { return sum }; return xaAirOptLicmSumOp(op, sum) }(),
 		)
 	}
 }
@@ -740,8 +756,8 @@ func xaAirOptLicmAllSameP(argLists any, k int64, x any) any {
 }
 
 // Maps each header parameter that every latch passes back unchanged to its preheader value: the variable on every
-// preheader edge (same type, facts covering the parameter's facts), or the parameter itself for a new entry preheader.
-func xaAirOptLicmInvParams(params any, k int64, latchArgs any, preArgs any, entryP any, valtbl any, ps any) any {
+// preheader edge (same type, facts holding at `pre`), or the parameter itself for a new entry preheader.
+func xaAirOptLicmInvParams(params any, k int64, latchArgs any, preArgs any, entryP any, pre any, blocks any, blkidx any, predsM any, idom any, valtbl any, ps any) any {
 	if (params == nil) {
 		return ps
 	} else {
@@ -774,7 +790,7 @@ func xaAirOptLicmInvParams(params any, k int64, latchArgs any, preArgs any, entr
 										return alAnd(
 											alEqual(xaAirOptLicmTypeOf(nth(1, x), valtbl), nth(1, p)),
 											func() any {
-												return xaAirOptLicmFactsSubP(nth(2, p), xaAirOptLicmFactsOf(nth(1, x), valtbl))
+												return xaAirOptLicmFactsAtPreP(nth(2, p), nth(1, x), pre, blocks, blkidx, predsM, idom, valtbl)
 											},
 										)
 									},
@@ -791,6 +807,11 @@ func xaAirOptLicmInvParams(params any, k int64, latchArgs any, preArgs any, entr
 			latchArgs,
 			preArgs,
 			entryP,
+			pre,
+			blocks,
+			blkidx,
+			predsM,
+			idom,
 			valtbl,
 			func() any { if alTruthy(ok) { return alPut(ps, pn, x) }; return ps }(),
 		)
@@ -1032,6 +1053,10 @@ func xaAirOptLicmCand(ins any, cx any, sel any, prefixOk any) any {
 func xaAirOptLicmCandOp(ins any, dsts any, dty any, op any, cx any, sel any, prefixOk any) any {
 	cls := xaAirOptLicmOpClass(op)
 	args := xaAirInstArgs(ins)
+	hsP := (alEqual(op, "call.rt") &&
+		alEqual(dty, "i64") &&
+		(xaListLen(args) == 1) &&
+		alEqual(xaAirVCalleeName(args), "rt_w1d_hash_seed"))
 	sbP := alAnd(
 		(!(alTruthy(alVecRef(cx, 5)))),
 		func() any {
@@ -1049,8 +1074,9 @@ func xaAirOptLicmCandOp(ins any, dsts any, dty any, op any, cx any, sel any, pre
 			)
 		},
 	)
-	if ((cls == nil) ||
-		((!alTruthy(sbP)) &&
+	if (((cls == nil) && (!alTruthy(hsP))) ||
+		((!alTruthy(hsP)) &&
+			(!alTruthy(sbP)) &&
 			(!alTruthy(vlP)) &&
 			(!(alTruthy(xaAirOptLicmClassOkP(cls, args, dty, cx, prefixOk))))) ||
 		(!(alTruthy(xaAirOptLicmFactsOkP(xaAirInstFacts(ins), cx, sel))))) {
@@ -1059,9 +1085,12 @@ func xaAirOptLicmCandOp(ins any, dsts any, dty any, op any, cx any, sel any, pre
 		nargs := xaAirOptLicmMapArgs(args, cx, sel, nil)
 		if alEq(nargs, alSym("no")) {
 			return nil
-		} else if (alTruthy(vlP) && (!(alTruthy(xaAirOptLicmVecLenArgsP(nargs, alVecRef(cx, 3)))))) {
+		} else if (alTruthy(vlP) &&
+			(!(alTruthy(xaAirOptLicmVecLenArgsP(nargs, alVecRef(cx, 3))))) &&
+			(!(alHas(alVecRef(cx, 2), nth(1, nth(1, args)))))) {
 			return nil
-		} else if ((!alTruthy(sbP)) &&
+		} else if ((!alTruthy(hsP)) &&
+			(!alTruthy(sbP)) &&
 			(!alTruthy(vlP)) &&
 			alTruthy(alVecRef(cx, 5)) &&
 			(!(alEqual(dty, "val"))) &&
@@ -1293,9 +1322,13 @@ func xaAirOptLicmVecAppend(v any, i int64, n int64, tail any, acc any) any {
 	}
 }
 
-// Loop analysis for header `h`: `(body bids pre ps sp mem call hot-call)` with pre = preheader id, 'entry or nil
-// (not transformable, including loops with a region barrier).
+// Loop analysis for header `h` (9-arg wrapper without dominator-guard fact recovery).
 func xaAirOptLicmLoopInfo(h any, hm any, predsM any, rn any, rpo any, bm any, blocks any, blkidx any, valtbl any) any {
+	return xaAirOptLicmLoopInfoDom(h, hm, predsM, rn, rpo, nil, bm, blocks, blkidx, valtbl)
+}
+
+// Loop analysis for header `h` with dominator tree `idom`: `(body bids pre ps sp mem call hot-call)`.
+func xaAirOptLicmLoopInfoDom(h any, hm any, predsM any, rn any, rpo any, idom any, bm any, blocks any, blkidx any, valtbl any) any {
 	body := xaAirOptLicmBodyWl(alGet(hm, h), alPut(map[any]any{}, h, true), predsM, rn)
 	bids := xaAirOptLicmBodyOrder(rpo, body, nil)
 	outs := xaAirOptLicmOutsidePreds(alGet(predsM, h), body, nil)
@@ -1328,6 +1361,11 @@ func xaAirOptLicmLoopInfo(h any, hm any, predsM any, rn any, rpo any, bm any, bl
 				latchArgs,
 				preArgs,
 				entryP,
+				pre,
+				blocks,
+				blkidx,
+				predsM,
+				idom,
 				valtbl,
 				map[any]any{},
 			)
@@ -1412,10 +1450,10 @@ func xaAirOptLicmAppendPre(pv any, blk any, kept any) any {
 }
 
 // Processes one loop. State `gs` is (vec bm overrides entry-hoisted count merged); returns the updated state.
-func xaAirOptLicmOne(h any, hm any, predsM any, rn any, rpo any, blocks any, blkidx any, valtbl any, gs any) any {
+func xaAirOptLicmOne(h any, hm any, predsM any, rn any, rpo any, idom any, blocks any, blkidx any, valtbl any, gs any) any {
 	bm := alVecRef(gs, 0)
 	dm := alVecRef(gs, 1)
-	li := xaAirOptLicmLoopInfo(h, hm, predsM, rn, rpo, bm, blocks, blkidx, valtbl)
+	li := xaAirOptLicmLoopInfoDom(h, hm, predsM, rn, rpo, idom, bm, blocks, blkidx, valtbl)
 	pre := nth(2, li)
 	if (pre == nil) {
 		return gs
@@ -1528,7 +1566,7 @@ func xaAirOptLicmCommit(pre any, bids any, dd any, opt any, bm any, cx any, gs a
 }
 
 // Runs xa-air-opt-licm-one over the headers (inner loops first, the entry loop last).
-func xaAirOptLicmLoops(hdrs any, hm any, predsM any, rn any, rpo any, blocks any, blkidx any, valtbl any, gs any) any {
+func xaAirOptLicmLoops(hdrs any, hm any, predsM any, rn any, rpo any, idom any, blocks any, blkidx any, valtbl any, gs any) any {
 	if (hdrs == nil) {
 		return gs
 	} else {
@@ -1538,10 +1576,11 @@ func xaAirOptLicmLoops(hdrs any, hm any, predsM any, rn any, rpo any, blocks any
 			predsM,
 			rn,
 			rpo,
+			idom,
 			blocks,
 			blkidx,
 			valtbl,
-			xaAirOptLicmOne(alHead(hdrs), hm, predsM, rn, rpo, blocks, blkidx, valtbl, gs),
+			xaAirOptLicmOne(alHead(hdrs), hm, predsM, rn, rpo, idom, blocks, blkidx, valtbl, gs),
 		)
 	}
 }
@@ -1667,6 +1706,7 @@ func xaAirOptLicmRun(fn any, blocks any, blkidx any, valtbl any) any {
 			predsM,
 			rn,
 			rpo,
+			idom,
 			blocks,
 			blkidx,
 			valtbl,

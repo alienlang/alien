@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 90 fns, 0 structs | 42 effectful]
+// [Alien pure view (rust) | 90 fns, 0 structs | 43 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -667,10 +667,10 @@ fn xae_eval_call_slow(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
     }
 }
 
-/// Returns t iff no hot builtin has been globally redefined or lexically shadowed.
-// local
-fn xae_hot_unshadowed_p(genv: Vec<Val>) -> bool {
-    (xae_genv_hot_redef(genv) == 0)
+/// Inline check that no hot builtin has been globally redefined or lexically shadowed (slot 16 == 0).
+// macro
+pub fn xae_hot_unshadowed_p(genv: Val) -> Val {
+    vec![sym("fx="), vec![sym("at"), genv, 16], 0]
 }
 
 /// Evaluates a single hot operand once, using the caller's binder only inside the fast expression.
@@ -680,7 +680,7 @@ pub fn xae_hot_unary(ctx: Val, arg: Val, expr: Val) -> Val {
     let lenv = nth(2, ctx);
     let genv = nth(3, ctx);
     let depth = nth(4, ctx);
-    vec![sym("if"), vec![sym("and"), vec![sym("pairp"), args], vec![sym("null"), vec![sym("cdr"), args]], vec![sym("xae-hot-unshadowed-p"), genv]], vec![sym("bind"), vec![arg, sym("ng#")], vec![sym("xae-eval-nt-d"), vec![sym("car"), args], lenv, genv, depth], vec![sym("values"), expr, sym("ng#")]], vec![sym("xae-eval-call-slow"), unquote_splicing(ctx)]]
+    vec![sym("if"), vec![sym("and"), vec![sym("pairp"), args], vec![sym("null"), vec![sym("cdr"), args]], vec![sym("fx="), vec![sym("at"), genv, 16], 0]], vec![sym("bind"), vec![arg, sym("ng#")], vec![sym("xae-eval-nt-d"), vec![sym("car"), args], lenv, genv, depth], vec![sym("values"), expr, sym("ng#")]], vec![sym("xae-eval-call-slow"), unquote_splicing(ctx)]]
 }
 
 /// Binds two operands after shape validation, preserving operand order and the resulting environment.
@@ -698,7 +698,7 @@ pub fn xae_bind_evaluated_pair(ctx: Val, names: Val, body: Val) -> Val {
 pub fn xae_hot_binary(ctx: Val, names: Val, body: Val) -> Val {
     let args = nth(1, ctx);
     let genv = nth(3, ctx);
-    vec![sym("if"), vec![sym("and"), vec![sym("pairp"), args], vec![sym("pairp"), vec![sym("cdr"), args]], vec![sym("null"), vec![sym("cddr"), args]], vec![sym("xae-hot-unshadowed-p"), genv]], vec![sym("xae-bind-evaluated-pair"), ctx, names, body], vec![sym("xae-eval-call-slow"), unquote_splicing(ctx)]]
+    vec![sym("if"), vec![sym("and"), vec![sym("pairp"), args], vec![sym("pairp"), vec![sym("cdr"), args]], vec![sym("null"), vec![sym("cddr"), args]], vec![sym("fx="), vec![sym("at"), genv, 16], 0]], vec![sym("xae-bind-evaluated-pair"), ctx, names, body], vec![sym("xae-eval-call-slow"), unquote_splicing(ctx)]]
 }
 
 /// Keeps native numeric fast paths specialized and falls back to the original handler for type errors.
@@ -714,7 +714,7 @@ pub fn xae_hot_binop(ctx: Val, op: Val, kind: Val, fallback: Val) -> Val {
         } else if __xar_case_k == sym("float") {
             vec![sym("and"), vec![sym("f64p"), a], vec![sym("f64p"), b]]
         } else if __xar_case_k == sym("fix") {
-            vec![sym("and"), vec![sym("numberp"), a], vec![sym("xae-fix61p"), a], vec![sym("numberp"), b], vec![sym("xae-fix61p"), b]]
+            vec![sym("and"), vec![sym("fixnump"), a], vec![sym("fixnump"), b]]
         } else {
             panic!("{}", "xae-hot-binop: unknown operand kind");
         }
@@ -1334,14 +1334,239 @@ fn xae_eval_literal_shift_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) ->
     }
 }
 
-/// Dispatches forms directly while preserving unboxed evaluator depth and unshadowed builtin fast paths.
+/// Dense integer jump-table dispatch (codes 1..65 from `genv` slot 19) for all secondary hot builtins and special forms.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+fn xae_eval_special_code_d(code: i64, hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
+    match code {
+        1 => {
+            xae_eval_hot_byte_d(hd, args, lenv, genv, d)
+        }
+        2 => {
+            xae_eval_hot_mod_d(hd, args, lenv, genv, d)
+        }
+        3 => {
+            xae_hot_binop(hd(args, lenv, genv, d), _star_, int, xae_b_mul)
+        }
+        4 => {
+            xae_hot_binop(hd(args, lenv, genv, d), _lt_, int, xae_b_lt)
+        }
+        5 => {
+            xae_hot_binop(hd(args, lenv, genv, d), _gt_, int, xae_b_gt)
+        }
+        6 => {
+            xae_hot_binop(hd(args, lenv, genv, d), _lt__eq_, int, xae_b_le)
+        }
+        7 => {
+            xae_hot_binop(hd(args, lenv, genv, d), _gt__eq_, int, xae_b_ge)
+        }
+        8 => {
+            xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_car(xae_safe_cdr(a, "cadr"), "cadr"))
+        }
+        9 => {
+            xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_cdr(xae_safe_cdr(a, "cddr"), "cddr"))
+        }
+        10 => {
+            xae_eval_hot_nth_d(hd, args, lenv, genv, d)
+        }
+        11 => {
+            xae_hot_unary(hd(args, lenv, genv, d), a, numberp(a))
+        }
+        12 => {
+            xae_hot_unary(hd(args, lenv, genv, d), a, symbolp(a))
+        }
+        13 => {
+            xae_hot_unary(hd(args, lenv, genv, d), a, pairp(a))
+        }
+        14 => {
+            xae_hot_unary(hd(args, lenv, genv, d), a, stringp(a))
+        }
+        15 => {
+            xae_eval_hot_equal_d(hd, args, lenv, genv, d)
+        }
+        16 => {
+            xae_eval_hot_map_get_d(hd, args, lenv, genv, d)
+        }
+        17 => {
+            xae_eval_hot_map_put_d(hd, args, lenv, genv, d)
+        }
+        18 => {
+            xae_hot_binop(hd(args, lenv, genv, d), fx_star_, fix, xae_b_fx_mul)
+        }
+        19 => {
+            if al_truthy(&(xae_hot_unshadowed_p(genv))) {
+                xae_eval_args_d(args, lenv, genv, d)
+            } else {
+                xae_eval_call_slow(hd, args, lenv, genv, d)
+            }
+        }
+        20 => {
+            xae_hot_unary(hd(args, lenv, genv, d), a, a.is_none())
+        }
+        21 => {
+            xae_hot_binary(hd(args, lenv, genv, d), a(b, ng2), (al_eq(a, b), ng2))
+        }
+        22 => {
+            xae_eval_hot_funcall_d(hd, args, lenv, genv, d)
+        }
+        23 => {
+            xae_eval_hot_apply_d(hd, args, lenv, genv, d)
+        }
+        24 => {
+            xae_hot_binop(hd(args, lenv, genv, d), f64_plus_, float, xae_b_f64_add)
+        }
+        25 => {
+            xae_hot_binop(hd(args, lenv, genv, d), f64_, float, xae_b_f64_sub)
+        }
+        26 => {
+            xae_hot_binop(hd(args, lenv, genv, d), fx_gt_, fix, xae_b_fx_gt)
+        }
+        27 => {
+            xae_hot_binop(hd(args, lenv, genv, d), fx_lt__eq_, fix, xae_b_fx_le)
+        }
+        28 => {
+            xae_hot_binop(hd(args, lenv, genv, d), fx_gt__eq_, fix, xae_b_fx_ge)
+        }
+        29 => {
+            if (pairp(args) && tail(args).is_none()) {
+                (head(args), genv)
+            } else {
+                xae_raise("quote expects 1 arg")
+            }
+        }
+        30 => {
+            xae_eval_ffi_callback(args)
+        }
+        31 => {
+            xae_eval_par_let_d(args, lenv, genv, d)
+        }
+        32 => {
+            xae_eval_values_d(args, lenv, genv, d)
+        }
+        33 => {
+            xae_eval_bind_d(hd, args, lenv, genv, d)
+        }
+        34 => {
+            xae_eval_seq_d(args, lenv, genv, d)
+        }
+        35 => {
+            xae_eval_with_arena_d(args, lenv, genv, d)
+        }
+        36 => {
+            xae_eval_and_d(args, lenv, genv, d)
+        }
+        37 => {
+            xae_eval_or_d(args, lenv, genv, d)
+        }
+        38 => {
+            xae_eval_cond_clauses_d(args, lenv, genv, d)
+        }
+        39 => {
+            xae_eval_case_d(args, lenv, genv, d)
+        }
+        40 => {
+            xae_eval_lambda_form(args, lenv, genv)
+        }
+        41 => {
+            xae_eval_letstar_d(args, lenv, genv, d)
+        }
+        42 => {
+            xae_eval_future_form(args, lenv, genv)
+        }
+        43 => {
+            xae_eval_quasiquote_d(args, lenv, genv, d)
+        }
+        44 => {
+            xae_raise("unquote (,) outside quasiquote")
+        }
+        45 => {
+            xae_raise("unquote-splicing (,@) outside quasiquote")
+        }
+        46 => {
+            xae_eval_thread_d(args, lenv, genv, d)
+        }
+        47 => {
+            xae_raise(concat("Pure error: Alien is strictly pure; ", hd.to_string(), " is not supported"))
+        }
+        48 => {
+            xae_eval_catch_return_d(args, lenv, genv, d)
+        }
+        49 => {
+            let g_sync = xae_sync_depth(genv, d);
+            let (v, ng1) = (if pairp(args) { xae_eval_raw(head(args), lenv, g_sync) } else { (None, g_sync) });
+            if al_truthy(&(xae_genv_barrier(ng1))) {
+                xae_raise("return-val outside catch-return")
+            } else {
+                return vec![xae_ret_sentinel, v, ng1];
+            }
+        }
+        50 => {
+            xae_check_sym_list(args, "export");
+            (None, genv)
+        }
+        51 => {
+            xae_eval_nontop_decl_d(hd, args, lenv, genv, d)
+        }
+        52 => {
+            xae_t18b_eval_pack_dyn_d(args, lenv, genv, d)
+        }
+        53 => {
+            xae_eval_trait_check_form(args, lenv, genv)
+        }
+        54 => {
+            xae_t12e_eval_ref_all_d(args, lenv, genv, d)
+        }
+        55 => {
+            xae_t21a_eval_nt_ok_p(args, lenv, genv, d)
+        }
+        56 => {
+            if (al_truthy(&(xae_lenv_find(hd, lenv))) || (al_at(genv, 0)).contains_key(hd)) {
+                xae_eval_call_slow(hd, args, lenv, genv, d)
+            } else if (pairp(args) && pairp(tail(args))) {
+                xae_raise("newtype: a newtype declaration is only allowed at top level or directly inside a module")
+            } else {
+                xae_eval_nontop_decl_d(hd, args, lenv, genv, d)
+            }
+        }
+        57 => {
+            xae_eval_match_d(args, lenv, genv, d)
+        }
+        58 => {
+            xae_eval_recv_match_d(args, lenv, (if al_eq(al_at(genv, 17), sym("plain-maps")) { map_put(genv, 17, None) } else { genv }), d)
+        }
+        59 => {
+            xae_t18_eval_some_d(string_downcase(hd.to_string()), args, lenv, genv, d)
+        }
+        60 => {
+            xae_t18_eval_ifmatch_d(string_downcase(hd.to_string()), args, lenv, genv, d)
+        }
+        61 => {
+            xae_raise("Module error: module must be at top level")
+        }
+        62 => {
+            xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)")
+        }
+        63 => {
+            (apply(vec, args), genv)
+        }
+        64 => {
+            xae_eval_internal_builtin_d(hd, args, lenv, genv, d)
+        }
+        65 => {
+            xae_eval_literal_shift_d(hd, args, lenv, genv, d)
+        }
+        _ => {
+            xae_eval_call_slow(hd, args, lenv, genv, d)
+        }
+    }
+}
+
+/// Dispatches the top 12 hottest forms inline and routes all other symbols in O(1) via `genv` slot 19 jump table.
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
     let __xar_case_k = hd;
-    if __xar_case_k == sym("byte") {
-        xae_eval_hot_byte_d(hd, args, lenv, genv, d)
-    } else if __xar_case_k == sym("if") {
+    if __xar_case_k == sym("if") {
         xae_eval_if_d(args, lenv, genv, d)
     } else if __xar_case_k == sym("=") {
         xae_hot_binop(hd(args, lenv, genv, d), _eq_, int, xae_b_num_eq)
@@ -1349,64 +1574,8 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
         xae_hot_binop(hd(args, lenv, genv, d), _wild, int, xae_b_sub)
     } else if __xar_case_k == sym("+") {
         xae_eval_hot_add_d(hd, args, lenv, genv, d)
-    } else if __xar_case_k == sym("mod") {
-        xae_eval_hot_mod_d(hd, args, lenv, genv, d)
-    } else if __xar_case_k == sym("*") {
-        xae_hot_binop(hd(args, lenv, genv, d), _star_, int, xae_b_mul)
-    } else if __xar_case_k == sym("<") {
-        xae_hot_binop(hd(args, lenv, genv, d), _lt_, int, xae_b_lt)
-    } else if __xar_case_k == sym(">") {
-        xae_hot_binop(hd(args, lenv, genv, d), _gt_, int, xae_b_gt)
-    } else if __xar_case_k == sym("<=") {
-        xae_hot_binop(hd(args, lenv, genv, d), _lt__eq_, int, xae_b_le)
-    } else if __xar_case_k == sym(">=") {
-        xae_hot_binop(hd(args, lenv, genv, d), _gt__eq_, int, xae_b_ge)
-    } else if __xar_case_k == sym("cons") {
-        xae_hot_binary(hd(args, lenv, genv, d), a(b, ng2), (cons(a, b), ng2))
-    } else if __xar_case_k == sym("car") {
-        xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_car(a, "car"))
-    } else if __xar_case_k == sym("cdr") {
-        xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_cdr(a, "cdr"))
-    } else if __xar_case_k == sym("cadr") {
-        xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_car(xae_safe_cdr(a, "cadr"), "cadr"))
-    } else if __xar_case_k == sym("cddr") {
-        xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_cdr(xae_safe_cdr(a, "cddr"), "cddr"))
-    } else if __xar_case_k == sym("nth") {
-        xae_eval_hot_nth_d(hd, args, lenv, genv, d)
-    } else if __xar_case_k == sym("numberp") {
-        xae_hot_unary(hd(args, lenv, genv, d), a, numberp(a))
-    } else if __xar_case_k == sym("symbolp") {
-        xae_hot_unary(hd(args, lenv, genv, d), a, symbolp(a))
-    } else if __xar_case_k == sym("pairp") {
-        xae_hot_unary(hd(args, lenv, genv, d), a, pairp(a))
-    } else if __xar_case_k == sym("stringp") {
-        xae_hot_unary(hd(args, lenv, genv, d), a, stringp(a))
-    } else if __xar_case_k == sym("equal") {
-        xae_eval_hot_equal_d(hd, args, lenv, genv, d)
-    } else if __xar_case_k == sym("map-get") || __xar_case_k == sym("get") {
-        xae_eval_hot_map_get_d(hd, args, lenv, genv, d)
-    } else if __xar_case_k == sym("map-put") {
-        xae_eval_hot_map_put_d(hd, args, lenv, genv, d)
-    } else if __xar_case_k == sym("fx*") {
-        xae_hot_binop(hd(args, lenv, genv, d), fx_star_, fix, xae_b_fx_mul)
-    } else if __xar_case_k == sym("list") {
-        if al_truthy(&(xae_hot_unshadowed_p(genv))) {
-            xae_eval_args_d(args, lenv, genv, d)
-        } else {
-            xae_eval_call_slow(hd, args, lenv, genv, d)
-        }
-    } else if __xar_case_k == sym("null") || __xar_case_k == sym("not") {
-        xae_hot_unary(hd(args, lenv, genv, d), a, a.is_none())
-    } else if __xar_case_k == sym("eq") {
-        xae_hot_binary(hd(args, lenv, genv, d), a(b, ng2), (al_eq(a, b), ng2))
-    } else if __xar_case_k == sym("funcall") {
-        xae_eval_hot_funcall_d(hd, args, lenv, genv, d)
-    } else if __xar_case_k == sym("apply") {
-        xae_eval_hot_apply_d(hd, args, lenv, genv, d)
-    } else if __xar_case_k == sym("f64+") {
-        xae_hot_binop(hd(args, lenv, genv, d), f64_plus_, float, xae_b_f64_add)
-    } else if __xar_case_k == sym("f64-") {
-        xae_hot_binop(hd(args, lenv, genv, d), f64_, float, xae_b_f64_sub)
+    } else if __xar_case_k == sym("let") {
+        xae_eval_let_d(args, lenv, genv, d)
     } else if __xar_case_k == sym("fx+") {
         xae_hot_binop(hd(args, lenv, genv, d), fx_plus_, fix, xae_b_fx_add)
     } else if __xar_case_k == sym("fx-") {
@@ -1415,107 +1584,21 @@ fn xae_eval_special_d(hd: Val, args: Val, lenv: Val, genv: Val, d: i64) -> Val {
         xae_hot_binop(hd(args, lenv, genv, d), fx_eq_, fix, xae_b_fx_eq)
     } else if __xar_case_k == sym("fx<") {
         xae_hot_binop(hd(args, lenv, genv, d), fx_lt_, fix, xae_b_fx_lt)
-    } else if __xar_case_k == sym("fx>") {
-        xae_hot_binop(hd(args, lenv, genv, d), fx_gt_, fix, xae_b_fx_gt)
     } else if __xar_case_k == sym("fx<=") {
         xae_hot_binop(hd(args, lenv, genv, d), fx_lt__eq_, fix, xae_b_fx_le)
-    } else if __xar_case_k == sym("fx>=") {
-        xae_hot_binop(hd(args, lenv, genv, d), fx_gt__eq_, fix, xae_b_fx_ge)
-    } else if __xar_case_k == sym("quote") {
-        if (pairp(args) && tail(args).is_none()) {
-            (head(args), genv)
-        } else {
-            xae_raise("quote expects 1 arg")
-        }
-    } else if __xar_case_k == sym("ffi-callback") {
-        xae_eval_ffi_callback(args)
-    } else if __xar_case_k == sym("let") {
-        xae_eval_let_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("par-let") {
-        xae_eval_par_let_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("values") {
-        xae_eval_values_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("mv-let") || __xar_case_k == sym("bind") {
-        xae_eval_bind_d(hd, args, lenv, genv, d)
-    } else if __xar_case_k == sym("progn") {
-        xae_eval_seq_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("with-arena") {
-        xae_eval_with_arena_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("and") {
-        xae_eval_and_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("or") {
-        xae_eval_or_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("cond") {
-        xae_eval_cond_clauses_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("case") {
-        xae_eval_case_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("lambda") {
-        xae_eval_lambda_form(args, lenv, genv)
-    } else if __xar_case_k == sym("let*") {
-        xae_eval_letstar_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("future") {
-        xae_eval_future_form(args, lenv, genv)
-    } else if __xar_case_k == sym("quasiquote") {
-        xae_eval_quasiquote_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("unquote") {
-        xae_raise("unquote (,) outside quasiquote")
-    } else if __xar_case_k == sym("unquote-splicing") {
-        xae_raise("unquote-splicing (,@) outside quasiquote")
-    } else if __xar_case_k == sym("->>") {
-        xae_eval_thread_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("defvar") || __xar_case_k == sym("setq") || __xar_case_k == sym("while") {
-        xae_raise(concat("Pure error: Alien is strictly pure; ", hd.to_string(), " is not supported"))
-    } else if __xar_case_k == sym("catch-return") {
-        xae_eval_catch_return_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("return-val") {
-        let g_sync = xae_sync_depth(genv, d);
-        let (v, ng1) = (if pairp(args) { xae_eval_raw(head(args), lenv, g_sync) } else { (None, g_sync) });
-        if al_truthy(&(xae_genv_barrier(ng1))) {
-            xae_raise("return-val outside catch-return")
-        } else {
-            return vec![xae_ret_sentinel, v, ng1];
-        }
-    } else if __xar_case_k == sym("export") {
-        xae_check_sym_list(args, "export");
-        (None, genv)
-    } else if __xar_case_k == sym("defun") || __xar_case_k == sym("defun-local") || __xar_case_k == sym("def") || __xar_case_k == sym("def-") || __xar_case_k == sym("extern-c") || __xar_case_k == sym("export-c") || __xar_case_k == sym("defstruct") || __xar_case_k == sym("struct") || __xar_case_k == sym("data") || __xar_case_k == sym("trait") || __xar_case_k == sym("impl") {
-        xae_eval_nontop_decl_d(hd, args, lenv, genv, d)
-    } else if __xar_case_k == sym("pack-dyn") {
-        xae_t18b_eval_pack_dyn_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("__xae_b_tcon_chk") {
-        xae_eval_trait_check_form(args, lenv, genv)
-    } else if __xar_case_k == sym("__xae_b_ref_all") {
-        xae_t12e_eval_ref_all_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("__xae_b_nt_ok_p") {
-        xae_t21a_eval_nt_ok_p(args, lenv, genv, d)
-    } else if __xar_case_k == sym("newtype") {
-        if (al_truthy(&(xae_lenv_find(hd, lenv))) || xae_genv_bindings(genv).contains_key(hd)) {
-            xae_eval_call_slow(hd, args, lenv, genv, d)
-        } else if (pairp(args) && pairp(tail(args))) {
-            xae_raise("newtype: a newtype declaration is only allowed at top level or directly inside a module")
-        } else {
-            xae_eval_nontop_decl_d(hd, args, lenv, genv, d)
-        }
-    } else if __xar_case_k == sym("match") {
-        xae_eval_match_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("recv-match") {
-        xae_eval_recv_match_d(args, lenv, genv, d)
-    } else if __xar_case_k == sym("if-some") || __xar_case_k == sym("when-some") {
-        xae_t18_eval_some_d(string_downcase(hd.to_string()), args, lenv, genv, d)
-    } else if __xar_case_k == sym("if-match") || __xar_case_k == sym("when-match") {
-        xae_t18_eval_ifmatch_d(string_downcase(hd.to_string()), args, lenv, genv, d)
-    } else if __xar_case_k == sym("module") {
-        xae_raise("Module error: module must be at top level")
-    } else if __xar_case_k == sym("import") {
-        xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)")
-    } else if __xar_case_k == sym("__xa_vec_lit") {
-        (apply(vec, args), genv)
-    } else if __xar_case_k == sym("__xae_b_vec") || __xar_case_k == sym("__xae_b_vecp") || __xar_case_k == sym("__xae_b_vec-len") || __xar_case_k == sym("__xae_b_vec-ref") || __xar_case_k == sym("__xae_b_vec-set") || __xar_case_k == sym("__xae_b_plain-vec-p") || __xar_case_k == sym("__xae_b_raw-f64-struct-p") || __xar_case_k == sym("__xae_b_raw-i64-struct-p") || __xar_case_k == sym("__xae_b_eq") || __xar_case_k == sym("__xae_b_fx=") || __xar_case_k == sym("__xae_b_fx>=") || __xar_case_k == sym("__xae_b_fx<") || __xar_case_k == sym("__xae_b_fx-") || __xar_case_k == sym("__xae_b_fx+") || __xar_case_k == sym("__xae_b_>=") || __xar_case_k == sym("__xae_b_<") || __xar_case_k == sym("__xae_b_numberp") {
-        xae_eval_internal_builtin_d(hd, args, lenv, genv, d)
-    } else if __xar_case_k == sym("fxshl") || __xar_case_k == sym("fxshr") {
-        xae_eval_literal_shift_d(hd, args, lenv, genv, d)
+    } else if __xar_case_k == sym("cons") {
+        xae_hot_binary(hd(args, lenv, genv, d), a(b, ng2), (cons(a, b), ng2))
+    } else if __xar_case_k == sym("car") {
+        xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_car(a, "car"))
+    } else if __xar_case_k == sym("cdr") {
+        xae_hot_unary(hd(args, lenv, genv, d), a, xae_safe_cdr(a, "cdr"))
     } else {
-        xae_eval_call_slow(hd, args, lenv, genv, d)
+        let code = al_map_get_or(al_at(genv, 19), hd, 0);
+        if (code == 0) {
+            xae_eval_call_slow(hd, args, lenv, genv, d)
+        } else {
+            xae_eval_special_code_d(code, hd, args, lenv, genv, d)
+        }
     }
 }
 
@@ -1935,13 +2018,19 @@ pub fn xae_eval_thread_steps_d(steps: Val, val: Val, lenv: Val, genv: Val, d: i6
     }
 }
 
-/// Core tail-position expression evaluator threading unboxed depth `d` without per-subexpression genv copies.
+/// Core tail-position expression evaluator threading unboxed depth `d` with inline 2-frame lexical hit fast path.
 // local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 fn xae_eval_raw_d(expr: Val, lenv: Val, genv: Val, d: i64) -> Val {
     if symbolp(expr) {
-        let v = xae_env_lookup(expr, lenv, genv);
-        ((if al_truthy(&(functionp(v))) { xae_chk_not_trait_value(expr, v) } else { v }), genv)
+        if (pairp(lenv) && al_eq(head(head(lenv)), expr)) {
+            (tail(head(lenv)), genv)
+        } else if (pairp(lenv) && pairp(tail(lenv)) && al_eq(head(head(tail(lenv))), expr)) {
+            (tail(head(tail(lenv))), genv)
+        } else {
+            let v = xae_env_lookup(expr, lenv, genv);
+            ((if al_truthy(&(functionp(v))) { xae_chk_not_trait_value(expr, v) } else { v }), genv)
+        }
     } else if (!pairp(expr)) {
         (expr, genv)
     } else {

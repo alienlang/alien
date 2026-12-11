@@ -310,8 +310,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -417,7 +416,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -699,6 +703,7 @@ template <typename V = AlVal>
     (al_equal(lbl, "rt_has_avx2_fma") ||
       al_equal(lbl, "rt_has_f16c") ||
       al_equal(lbl, "rt_has_fsgsbase") ||
+      al_equal(lbl, "rt_hash_seed") ||
       al_truthy(xav_str_starts_with_p(lbl, "xpc_"))));
 }
 
@@ -1205,7 +1210,7 @@ template <typename V = AlVal>
   return (((op >= int64_t{227}) && (op <= int64_t{234})) || (op == int64_t{237}));
 }
 
-/// Scan one MIR instruction list `insts` for D4a privileged ISA opcodes in an unprivileged AIR-bound dump.
+/// Scan one MIR instruction list `insts` for D4a privileged ISA opcodes (`227..234`, `237`) with zero helper calls.
 // local
 [[nodiscard]] std::optional<std::string> xav_amir_unpriv_d4a_insts(auto insts, std::string fn_name, int64_t idx) {
   if (al_is_null(insts)) {
@@ -1213,8 +1218,15 @@ template <typename V = AlVal>
   } else {
     const auto ins = al_head(insts);
     if (al_is_pair(ins) &&
-      al_truthy(fixnump(al_head(ins))) &&
-      xav_amir_d4a_priv_op_p(al_head(ins))) {
+      al_truthy([&]() -> AlVal {
+        const auto op = al_head(ins);
+        return al_and(
+          fixnump(op),
+          [&]() -> AlVal {
+            return ((op >= int64_t{227}) && ((op <= int64_t{234}) || (op == int64_t{237})));
+          }
+        );
+      }())) {
       return al_cat(fn_name, "@", al_str(idx), ": forbidden privileged ISA op in unprivileged AIR-bound MIR: ", al_str(al_head(ins)));
     } else {
       return xav_amir_unpriv_d4a_insts(al_tail(insts), fn_name, al_fx_add(idx, int64_t{1}));
@@ -1228,17 +1240,17 @@ template <typename V = AlVal>
     return std::nullopt;
   } else {
     const auto fe = al_head(mir_fns);
-    const auto e = [&]() -> AlVal {
-      if (al_is_pair(fe) && (xav_list_len(fe) >= int64_t{5}) && al_is_pair(al_nth(int64_t{4}, fe))) {
-        return xav_amir_unpriv_d4a_insts(
-          al_nth(int64_t{4}, fe),
-          al_str(al_nth(int64_t{0}, fe)),
-          int64_t{0}
-        );
+    const auto t4 = [&]() -> AlVal {
+      if (al_is_pair(fe) &&
+        al_is_pair(al_tail(fe)) &&
+        al_is_pair(al_tail(al_tail(fe))) &&
+        al_is_pair(al_tail(al_tail(al_tail(fe))))) {
+        return al_tail(al_tail(al_tail(al_tail(fe))));
       } else {
         return nullptr;
       }
     }();
+    const auto e = al_if((al_is_pair(t4) && al_is_pair(al_head(t4))), [&]() { return xav_amir_unpriv_d4a_insts(al_head(t4), al_str(al_head(fe)), int64_t{0}); }, [&]() { return nullptr; });
     if (!al_is_null(e)) {
       return e;
     } else {
@@ -1279,12 +1291,12 @@ template <typename V = AlVal>
     const auto alen = xav_list_len(ins);
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{244}) ||
+      (op > int64_t{248}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
       (op == int64_t{182})) {
-      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..244: ", al_str(op));
+      return al_cat(fn_name, "@", al_str(idx), ": MIR opcode out of range 0..248: ", al_str(op));
     } else {
       const auto xar_case_k = op;
       if (al_is_int(xar_case_k)) {
@@ -1397,6 +1409,8 @@ template <typename V = AlVal>
           case int64_t{44}:
           case int64_t{187}:
           case int64_t{120}:
+          case int64_t{246}:
+          case int64_t{247}:
           {
             if (!(((alen == int64_t{4}) || (alen == int64_t{5})) &&
               al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
@@ -1453,6 +1467,7 @@ template <typename V = AlVal>
           case int64_t{43}:
           case int64_t{45}:
           case int64_t{188}:
+          case int64_t{248}:
           {
             if (!(((alen == int64_t{4}) || (alen == int64_t{5})) &&
               al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
@@ -1496,6 +1511,7 @@ template <typename V = AlVal>
             }
           }
           case int64_t{143}:
+          case int64_t{245}:
           {
             if ((alen == int64_t{4}) &&
               al_truthy(xav_reg_ok_p(xav_i1(ins))) &&
@@ -1503,7 +1519,7 @@ template <typename V = AlVal>
               al_truthy(xav_i32_ok_p(xav_i3(ins)))) {
               return nullptr;
             } else {
-              return al_cat(fn_name, "@", al_str(idx), ": invalid movzx-rm16 operand in op 143");
+              return al_cat(fn_name, "@", al_str(idx), ": invalid movzx-rm16 operand in op ", al_str(op));
             }
           }
           case int64_t{144}:
@@ -2013,6 +2029,7 @@ template <typename V = AlVal>
         return std::make_tuple(b, b, int64_t{0}, int64_t{0});
       }
       case int64_t{143}:
+      case int64_t{245}:
       {
         return std::make_tuple(xav_bitm(xav_i2(ins)), xav_bitm(xav_i1(ins)), int64_t{0}, int64_t{0});
       }
@@ -2099,6 +2116,7 @@ template <typename V = AlVal>
         return std::make_tuple(int64_t{3}, xav_i1(ins), xav_i2(ins), int64_t{8});
       }
       case int64_t{143}:
+      case int64_t{245}:
       {
         return std::make_tuple(int64_t{1}, xav_i2(ins), xav_i3(ins), int64_t{2});
       }
@@ -2569,6 +2587,7 @@ template <typename V = AlVal>
     (!(al_equal(tgt, "rt_rem_slot"))) &&
     (!(al_equal(tgt, "rt_w1d_in_nursery"))) &&
     (!(al_equal(tgt, "rt_w1d_vec_writable"))) &&
+    (!(al_equal(tgt, "rt_w1d_hash_seed"))) &&
     (!(al_string_eq_at(tgt, int64_t{0}, "rt_arena_"))));
 }
 
@@ -2828,7 +2847,7 @@ template <typename V = AlVal>
     }();
     if ((!al_is_int(op)) ||
       (op < int64_t{0}) ||
-      (op > int64_t{244}) ||
+      (op > int64_t{248}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
@@ -3912,6 +3931,7 @@ template <typename V = AlVal>
       }
       case int64_t{141}:
       case int64_t{143}:
+      case int64_t{245}:
       {
         const auto d = xav_i1(ins);
         return std::make_tuple(xav_vk_set(vk, d, int64_t{2}), rslots, xav_nfx_clr(nfx, d));
@@ -4496,6 +4516,7 @@ template <typename V = AlVal>
       case int64_t{45}:
       case int64_t{188}:
       case int64_t{190}:
+      case int64_t{248}:
       case int64_t{72}:
       case int64_t{73}:
       case int64_t{74}:
@@ -5347,7 +5368,11 @@ template <typename V = AlVal>
       } else {
         return (m0 & ((b ^ int64_t{65535}) & int64_t{65535}));
       }
-    } else if ((op == int64_t{2}) || (op == int64_t{38}) || (op == int64_t{135}) || (op == int64_t{143})) {
+    } else if ((op == int64_t{2}) ||
+      (op == int64_t{38}) ||
+      (op == int64_t{135}) ||
+      (op == int64_t{143}) ||
+      (op == int64_t{245})) {
       const auto b = xav_bit(al_nth(int64_t{1}, ins));
       const auto w = [&]() -> AlVal {
         const auto xar_case_k = op;
@@ -5358,6 +5383,7 @@ template <typename V = AlVal>
               return int64_t{1};
             }
             case int64_t{143}:
+            case int64_t{245}:
             {
               return int64_t{2};
             }
@@ -5384,7 +5410,9 @@ template <typename V = AlVal>
       (op == int64_t{42}) ||
       (op == int64_t{44}) ||
       (op == int64_t{187}) ||
-      (op == int64_t{120})) {
+      (op == int64_t{120}) ||
+      (op == int64_t{246}) ||
+      (op == int64_t{247})) {
       const auto b = xav_bit(al_nth(int64_t{1}, ins));
       if (xav_amir_llbl_reg_p(fpm, al_nth(int64_t{2}, ins)) ||
         xav_amir_llbl_reg_p(fpm, al_nth(int64_t{3}, ins)) ||
@@ -5515,7 +5543,10 @@ template <typename V = AlVal>
     (op == int64_t{73}) ||
     (op == int64_t{120}) ||
     (op == int64_t{135}) ||
-    (op == int64_t{143}));
+    (op == int64_t{143}) ||
+    (op == int64_t{245}) ||
+    (op == int64_t{246}) ||
+    (op == int64_t{247}));
 }
 
 /// True when `prev-ins` (the synthetic same-block lea-rip of xav-amir-lrip-prev) shows register `r` still holding the

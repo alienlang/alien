@@ -277,8 +277,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -456,7 +455,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -3492,7 +3496,7 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
     al_if(al_is_null(al_at_c<1>(ntr)), [&]() { return smap1d; }, [&]() { return al_put(smap1d, al_sym("__t21n_dflt"), al_at_c<1>(ntr)); })
   );
   const auto eval_forms = al_if(al_truthy(xae_genv_ctr(genv)), [&]() { return xae_t12e_wr_program(al_at_c<0>(ntr), smap1); }, [&]() { return al_at_c<0>(ntr); });
-  const auto g2 = al_if(al_eq(al_at_c<17>(genv), al_sym("check-maps")), [&]() { return al_put(g1, int64_t{17}, al_if(((!al_truthy(hasmac)) && (!al_truthy(hasm)) && xae_plain_map_program_p(expanded_t15)), [&]() { return al_sym("plain-maps"); }, [&]() { return nullptr; })); }, [&]() { return g1; });
+  const auto g2 = al_if(al_eq(al_at_c<17>(genv), al_sym("check-maps")), [&]() { return al_put(g1, int64_t{17}, al_sym("plain-maps")); }, [&]() { return g1; });
   const auto [v, ng] = xae_eval_forms_loop(xae_trait_order(eval_forms), g2, nullptr);
   const auto smap2 = xae_genv_structs(ng);
   (void)(xae_impl_chk_pending(

@@ -4452,7 +4452,7 @@ func xavA64VerifyAirFileRt(_ airPath: String, _ rtTbls: [Any]) -> (Bool, String,
         if !(vecp(rf) && rf[0] == "ok") {
             return (nil, "AIR read error in " + airPath + ": " + String(rf[1]), 0, 0, 0)
         } else {
-            let pr = xaTry({ parseLisp(rf[1]) })
+            let pr = tryParseLisp(rf[1])
             if !(vecp(pr) && pr[0] == "ok") {
                 return (nil, "AIR parse error in " + airPath + ": " + String(pr[1]), 0, 0, 0)
             } else {

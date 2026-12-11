@@ -1,6 +1,9 @@
-// [Alien pure view (ts) | 185 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 188 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -8,16 +11,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +40,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -1947,10 +1949,10 @@ export function xaireRegInstsTypes(insts: XaaeAnyVec, i: bigint, n: bigint, valt
   }
 }
 
-/** Parses all basic blocks of a function into a block map, tracking the entry block name and accumulated `valtypes`. */
-export function xaireParseBlocksLoop(bforms: XaaeAnyList, blkMap: XaaeStrMap, firstBlk: unknown, valtypes: XaaeStrMap): XaaeParseRes {
+/** Parses all basic blocks of a function into a block list, tracking the entry block name and accumulated `valtypes`. */
+export function xaireParseBlocksLoop(bforms: XaaeAnyList, blksRev: XaaeAnyList, firstBlk: unknown, valtypes: XaaeStrMap): XaaeParseRes {
   if ((bforms === null)) {
-    return xaireOk([blkMap, firstBlk, valtypes]);
+    return xaireOk([reverse(blksRev), firstBlk, valtypes]);
   } else {
     const br1 = xaireParseBlock(head(bforms));
     if (al_truthy(xaireErrP(br1))) {
@@ -1962,12 +1964,12 @@ export function xaireParseBlocksLoop(bforms: XaaeAnyList, blkMap: XaaeStrMap, fi
       const vt1 = xaireRegParamsTypes(nth(2n, blk), valtypes);
       const insts = nth(3n, blk);
       const vt2 = xaireRegInstsTypes(insts, 0n, al_len(insts), vt1);
-      return xaireParseBlocksLoop(tail(bforms), mapPut(blkMap, bn, blk), fb, vt2);
+      return xaireParseBlocksLoop(tail(bforms), cons(blk, blksRev), fb, vt2);
     }
   }
 }
 
-/** Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into an executable `fn` record. */
+/** Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into a compiled `fn` vector. */
 export function xaireParseFunc(form: unknown): XaaeParseRes {
   if ((!(pairp(form) && al_truthy(xaireProperListP(form)) && (xaireListLen(form) >= 4n)))) {
     return xaireErr("malformed func");
@@ -2018,7 +2020,7 @@ export function xaireParseFunc(form: unknown): XaaeParseRes {
           if ((bforms === null)) {
             return xaireErr("func requires at least one block");
           } else {
-            const br1 = xaireParseBlocksLoop(bforms, new Map(), null, xaireRegParamsTypes(tail(pr), new Map()));
+            const br1 = xaireParseBlocksLoop(bforms, null, null, xaireRegParamsTypes(tail(pr), new Map()));
             if (al_truthy(xaireErrP(br1))) {
               return br1;
             } else {
@@ -2028,10 +2030,15 @@ export function xaireParseFunc(form: unknown): XaaeParseRes {
                 fname,
                 tail(pr),
                 tail(rr),
-                nth(0n, bi),
+                null,
                 nth(1n, bi),
                 nth(2n, bi),
-                (al_truthy(hasAttrs) ? tail(head(body0)) : null)
+                (al_truthy(hasAttrs) ? tail(head(body0)) : null),
+                null,
+                -1n,
+                nth(0n, bi),
+                null,
+                null
               ]);
             }
           }
@@ -2190,7 +2197,7 @@ export function xaireParseModItems(items: XaaeAnyList, dataMap: XaaeStrMap, fnMa
           return fr;
         } else {
           const fn = tail(fr);
-          return xaireParseModItems(tail(items), dataMap, mapPut(fnMap, nth(1n, fn), fn), cons(nth(1n, fn), fnOrder));
+          return xaireParseModItems(tail(items), dataMap, mapPut(fnMap, al_at(fn, 1n), fn), cons(al_at(fn, 1n), fnOrder));
         }
       } else {
         return xaireErr(("unknown module item " + (stringp(hd) ? hd : "")));
@@ -2371,7 +2378,7 @@ function xaireStCurClo(st: XaaeState): unknown {
 
 /** Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1. */
 // local
-function xaireStWithPc(st: XaaeState, fn: XaaeAnyList, blk: XaaeAnyList, pc: bigint, env: XaaeEnvMap): XaaeState {
+function xaireStWithPc(st: XaaeState, fn: readonly unknown[], blk: readonly unknown[], pc: bigint, env: XaaeEnvMap): XaaeState {
   return [
     fn,
     blk,
@@ -2447,20 +2454,27 @@ export function xaireReqF64(v: unknown, op: string): unknown {
   }
 }
 
-/** Marks a failed environment lookup without confusing it with a bound AIR nil value. */
-// local
-function xaireMissingOperand(): unknown {
-  return null;
-}
-
-/** Evaluates a parsed AIR operand using one environment lookup, preserving bound nil and operand traps. */
+/** Evaluates a parsed AIR operand via dense O(1) register-file indexing, preserving bound nil and operand traps. */
 // local
 function xaireEvalOp(op: XaaeAnyList, env: XaaeEnvMap, modData: XaaeStrMap, valtypes: XaaeStrMap): unknown {
   switch (head(op)) {
     case sym("var"):
     {
-      const nm = head(tail(op));
-      const v = al_map_get_or(env, nm, xaireMissingOperand);
+      const r1 = tail(op);
+      const nm = head(r1);
+      const v = (
+        vecp(env)
+          ? (() => {
+            const r2 = tail(r1);
+            const sl = (pairp(r2) ? head(r2) : al_map_get_or(al_at(env, 1n), nm, -1n));
+            if ((sl >= 2n)) {
+              return al_at(env, sl);
+            } else {
+              return xaireMissingOperand;
+            }
+          })()
+          : al_map_get_or(env, nm, xaireMissingOperand)
+      );
       if (al_eq(v, xaireMissingOperand)) {
         return [null, [sym("trap"), "user", ("undefined SSA variable: " + nm)]];
       } else {
@@ -2568,6 +2582,33 @@ export function xaireOpValType(op: XaaeAnyList, valtypes: XaaeStrMap): unknown {
   }
 }
 
+/** Writes parameter bindings in place into a thawed register-file `!vec` with arity checking. */
+// local
+/** @unique regs: (!vec any) */
+function xaireBindParamsMut(params: XaaeAnyList, vals: XaaeAnyList, regs: readonly unknown[], ctx: string): unknown {
+  if (((params === null) && (vals === null))) {
+    return [true, regs];
+  } else if (((params === null) || (vals === null))) {
+    return [null, [sym("trap"), "arity", (ctx + ": parameter arity mismatch")]];
+  } else {
+    const p = head(params);
+    const sl = nth(3n, p);
+    return xaireBindParamsMut(tail(params), tail(vals), ((sl >= 2n) ? mapPut(regs, sl, head(vals)) : regs), ctx);
+  }
+}
+
+/** Writes parameter bindings into a string-keyed environment map in O(arity) with zero vector copies. */
+// local
+function xaireBindParamsMap(params: XaaeAnyList, vals: XaaeAnyList, env: ReadonlyMap<unknown, unknown>, ctx: string): unknown {
+  if (((params === null) && (vals === null))) {
+    return [true, env];
+  } else if (((params === null) || (vals === null))) {
+    return [null, [sym("trap"), "arity", (ctx + ": parameter arity mismatch")]];
+  } else {
+    return xaireBindParamsMap(tail(params), tail(vals), mapPut(env, head(head(params)), head(vals)), ctx);
+  }
+}
+
 /** Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings. */
 // local
 function xaireBindParamsEnv(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, ctx: string): unknown {
@@ -2575,8 +2616,10 @@ function xaireBindParamsEnv(params: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnv
     return [true, env];
   } else if (((params === null) || (vals === null))) {
     return [null, [sym("trap"), "arity", (ctx + ": parameter arity mismatch")]];
+  } else if (vecp(env)) {
+    return xaireBindParamsMut(params, vals, xaireThawRegs(env), ctx);
   } else {
-    return xaireBindParamsEnv(tail(params), tail(vals), mapPut(env, nth(0n, head(params)), head(vals)), ctx);
+    return xaireBindParamsMap(params, vals, env, ctx);
   }
 }
 
@@ -2591,7 +2634,8 @@ export function xaireCheckParamsFacts(params: XaaeAnyList, env: XaaeEnvMap, dead
     if ((facts === null)) {
       return xaireCheckParamsFacts(tail(params), env, deadGens, mem, ctx);
     } else {
-      const [ok, err] = xaireCheckFactsList((env.get(nm) ?? null), facts, env, deadGens, mem, (ctx + " param " + nm));
+      const pv = (vecp(env) ? al_at(env, nth(3n, p)) : al_map_get_or(env, nm, xaireMissingOperand));
+      const [ok, err] = xaireCheckFactsList(pv, facts, env, deadGens, mem, (ctx + " param " + nm));
       if ((ok === null)) {
         return [null, err];
       } else {
@@ -2618,6 +2662,32 @@ export function xaireBindParamsLoop(params: XaaeAnyList, vals: XaaeAnyList, env:
   }
 }
 
+/** Writes multi-destination bindings into a thawed register-file `!vec` in place. */
+// local
+/** @unique regs: (!vec any) */
+function xaireBindDstsMut(dsts: XaaeAnyList, vals: XaaeAnyList, regs: readonly unknown[], ctx: string): unknown {
+  if ((dsts === null)) {
+    return [true, regs];
+  } else if ((vals === null)) {
+    return [null, [sym("trap"), "arity", (ctx + ": missing return value")]];
+  } else {
+    const sl = nth(2n, head(dsts));
+    return xaireBindDstsMut(tail(dsts), tail(vals), ((sl >= 2n) ? mapPut(regs, sl, head(vals)) : regs), ctx);
+  }
+}
+
+/** Writes multi-destination bindings into a string-keyed environment map in O(k). */
+// local
+function xaireBindDstsMap(dsts: XaaeAnyList, vals: XaaeAnyList, env: ReadonlyMap<unknown, unknown>, ctx: string): unknown {
+  if ((dsts === null)) {
+    return [true, env];
+  } else if ((vals === null)) {
+    return [null, [sym("trap"), "arity", (ctx + ": missing return value")]];
+  } else {
+    return xaireBindDstsMap(tail(dsts), tail(vals), mapPut(env, head(head(dsts)), head(vals)), ctx);
+  }
+}
+
 /** Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only. */
 // local
 function xaireBindDstsLoop(dsts: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap, facts: XaaeAnyList, chkFacts: boolean, deadGens: XaaeGenSet, mem: XaaeMemMap, ctx: string): unknown {
@@ -2625,44 +2695,71 @@ function xaireBindDstsLoop(dsts: XaaeAnyList, vals: XaaeAnyList, env: XaaeEnvMap
     return [true, env];
   } else if ((vals === null)) {
     return [null, [sym("trap"), "arity", (ctx + ": missing return value")]];
-  } else {
+  } else if ((tail(dsts) === null)) {
     const d = head(dsts);
     const nm = head(d);
     const v = head(vals);
-    const env1 = mapPut(env, nm, v);
-    const rest = tail(dsts);
+    const env1 = (
+      vecp(env)
+        ? (() => {
+          const sl = nth(2n, d);
+          if ((sl >= 2n)) {
+            return vecSet(env, sl, v);
+          } else {
+            return env;
+          }
+        })()
+        : mapPut(env, nm, v)
+    );
     if ((al_truthy(chkFacts) && (!(facts === null)))) {
       const [ok, err] = xaireCheckFactsList(v, facts, env1, deadGens, mem, (ctx + " dst " + nm));
       if ((ok === null)) {
         return [null, err];
-      } else if ((rest === null)) {
-        return [true, env1];
       } else {
-        return xaireBindDstsLoop(rest, tail(vals), env1, null, chkFacts, deadGens, mem, ctx);
+        return [true, env1];
       }
-    } else if ((rest === null)) {
-      return [true, env1];
     } else {
-      return xaireBindDstsLoop(rest, tail(vals), env1, null, chkFacts, deadGens, mem, ctx);
+      return [true, env1];
+    }
+  } else {
+    const d0 = head(dsts);
+    const nm0 = head(d0);
+    const v0 = head(vals);
+    const [ok1, env1] = (
+  vecp(env)
+    ? xaireBindDstsMut(dsts, vals, xaireThawRegs(env), ctx)
+    : xaireBindDstsMap(dsts, vals, env, ctx)
+);
+    if ((ok1 === null)) {
+      return [null, env1];
+    } else if ((al_truthy(chkFacts) && (!(facts === null)))) {
+      const [ok2, err] = xaireCheckFactsList(v0, facts, env1, deadGens, mem, (ctx + " dst " + nm0));
+      if ((ok2 === null)) {
+        return [null, err];
+      } else {
+        return [true, env1];
+      }
+    } else {
+      return [true, env1];
     }
   }
 }
 
 /** Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control. */
-export function xaireJumpToBlk(st: XaaeState, fn: XaaeAnyList, bname: string, edgeArgOps: XaaeAnyList): unknown {
-  const blkMap = nth(4n, fn);
+export function xaireJumpToBlk(st: XaaeState, fn: readonly unknown[], bname: string, edgeArgOps: XaaeAnyList): unknown {
+  const blkMap = al_at(fn, 4n);
   const tblk = (blkMap.get(bname) ?? null);
   if ((tblk === null)) {
     return [null, [sym("trap"), "user", ("unknown block: " + bname)]];
   } else {
     const env = xaireStEnv(st);
-    const vt = nth(6n, fn);
+    const vt = al_at(fn, 6n);
     const mdata = xaireStData(st);
     const [ok, eargs] = xaireEvalOps(edgeArgOps, env, mdata, vt);
     if ((ok === null)) {
       return [null, eargs];
     } else {
-      const [ok2, nenv] = xaireBindParamsLoop(nth(2n, tblk), eargs, env, xaireStChkf(st), xaireStDgen(st), xaireStMem(st), (nth(1n, fn) + ":" + bname));
+      const [ok2, nenv] = xaireBindParamsLoop(al_at(tblk, 2n), eargs, env, xaireStChkf(st), xaireStDgen(st), xaireStMem(st), (al_at(fn, 1n) + ":" + bname));
       if ((ok2 === null)) {
         return [null, nenv];
       } else {
@@ -4304,7 +4401,7 @@ export function xaireRtMapOp(rname: string, vals: XaaeAnyList, dgen: XaaeGenSet,
 }
 
 /** Builds the map in source order so the last occurrence of each key wins. */
-export function xaireRtMapPairs(xs: unknown, m: XaaeEnvMap, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap, astk: XaaeArenaStack): unknown {
+export function xaireRtMapPairs(xs: unknown, m: XaaeAnyMap, dgen: XaaeGenSet, agen: XaaeIntMap, mem: XaaeMemMap, astk: XaaeArenaStack): unknown {
   const [ok, v] = xaireDerefMem(xs, dgen, mem);
   if ((ok === null)) {
     return [null, v];

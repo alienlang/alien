@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -105,6 +108,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -430,6 +444,14 @@ func xaOpIdM2(op string) int64 {
 		return 142
 	} else if alEqual(op, "movsx-rm16") {
 		return 143
+	} else if alEqual(op, "movzx-rm16") {
+		return 245
+	} else if alEqual(op, "movzx-rx16") {
+		return 246
+	} else if alEqual(op, "mov-rx32-1") {
+		return 247
+	} else if alEqual(op, "mov-xr32-1") {
+		return 248
 	} else if alEqual(op, "mov-mr16") {
 		return 144
 	} else if alEqual(op, "movsx-rr") {
@@ -2354,7 +2376,7 @@ func xaO2ThreadInst(ins any, ftbl any) any {
 func xaPeepFwdDst(x any) any {
 	__xar_case_k := alHead(x)
 	switch __xar_case_k {
-	case 1, 2, 4, 14, 15, 16, 11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 77, 61, 62, 38, 40, 42, 44, 187, 163:
+	case 1, 2, 4, 14, 15, 16, 11, 12, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 77, 61, 62, 38, 40, 42, 44, 187, 163, 245, 246, 247:
 		return nth(1, x)
 	case 10, 13, 22, 28:
 		return -1
@@ -2468,9 +2490,9 @@ func xaPeepOpModifiesRegP(ins any, reg any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 188, 190, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
+	case 3, 10, 13, 17, 22, 28, 39, 41, 43, 45, 188, 190, 248, 71, 75, 136, 142, 144, 150, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
 		return nil
-	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 183, 138, 207, 139, 141, 143, 148, 163, 177:
+	case 1, 2, 4, 11, 12, 14, 15, 16, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 187, 245, 246, 247, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 189, 80, 84, 93, 120, 132, 135, 137, 183, 138, 207, 139, 141, 143, 148, 163, 177:
 		return (nth(1, ins) == reg)
 	case 76, 140, 145:
 		return (nth(2, ins) == reg)
@@ -2511,7 +2533,7 @@ func xaPeepEflagsDeadP(xs any, depth any) any {
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
-			case 1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 187, 45, 188, 196, 197, 210, 211, 56, 70, 71, 135, 136, 142, 150:
+			case 1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 187, 45, 188, 196, 197, 210, 211, 245, 246, 247, 248, 56, 70, 71, 135, 136, 142, 150:
 				return xaPeepEflagsDeadP(alTail(xs), alWrap((depth - 1)))
 			default:
 				return nil
@@ -3316,7 +3338,7 @@ func xaGcdMemop(ins any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 2, 135, 143, 38:
+	case 2, 135, 143, 245, 38:
 		return []any{
 			nth(2, ins),
 			nth(3, ins),
@@ -3327,7 +3349,7 @@ func xaGcdMemop(ins any) any {
 					return 8
 				case 135:
 					return 4
-				case 143:
+				case 143, 245:
 					return 2
 				default:
 					return 1
@@ -3390,9 +3412,9 @@ func xaGcdMemop(ins any) any {
 		return []any{nth(1, ins), nth(2, ins), 8, 3}
 	case 14:
 		return []any{nth(2, ins), nth(3, ins), 0, 4}
-	case 40, 42, 44, 187, 196, 197, 210, 120, 148:
+	case 40, 42, 44, 187, 196, 197, 210, 120, 148, 246, 247:
 		return []any{nth(2, ins), nil, nil, 5}
-	case 41, 43, 45, 188, 190, 211:
+	case 41, 43, 45, 188, 190, 211, 248:
 		return []any{nth(1, ins), nil, nil, 5}
 	default:
 		return nil
@@ -3409,19 +3431,19 @@ func xaGcdRegpos(op any) any {
 		return []any{1, 2}
 	case 4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 15, 16, 18, 19, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 238, 67, 70, 80, 84, 93, 132, 137, 183, 138, 207, 141, 177, 178, 235, 236:
 		return []any{1}
-	case 2, 14, 38, 135, 143:
+	case 2, 14, 38, 135, 143, 245:
 		return []any{1}
 	case 3, 39, 136, 144, 72, 73, 74:
 		return []any{3}
 	case 17, 71, 79, 92, 140:
 		return []any{2}
-	case 40, 42, 44, 187, 120, 148:
+	case 40, 42, 44, 187, 120, 148, 246, 247:
 		return []any{1, 3}
 	case 196, 197, 210:
 		return []any{3}
 	case 211:
 		return []any{2}
-	case 41, 43, 45, 188, 190:
+	case 41, 43, 45, 188, 190, 248:
 		return []any{2, 3}
 	case 76, 145:
 		return []any{2, 3}
@@ -5003,6 +5025,43 @@ func xaGasInstHigh(op any, ins any) any {
 		return "  rep stosb\n"
 	case 244:
 		return "  rep stosq\n"
+	case 245:
+		return xaCat5(
+			"  movzx ",
+			xaRegName(nth(1, ins)),
+			", word ptr ",
+			xaGasMem(nth(2, ins), nth(3, ins)),
+			"\n",
+		)
+	case 246:
+		return xaGasRxDisp(
+			"  movzx ",
+			xaRegName(nth(1, ins)),
+			", word ptr ",
+			nth(2, ins),
+			nth(3, ins),
+			1,
+			xaIdxDisp(ins),
+		)
+	case 247:
+		return xaGasRxDisp(
+			"  mov ",
+			xaReg32Name(nth(1, ins)),
+			", dword ptr ",
+			nth(2, ins),
+			nth(3, ins),
+			1,
+			xaIdxDisp(ins),
+		)
+	case 248:
+		return xaGasXrDisp(
+			"  mov dword ptr ",
+			nth(1, ins),
+			nth(2, ins),
+			1,
+			xaIdxDisp(ins),
+			xaReg32Name(nth(3, ins)),
+		)
 	case 161:
 		return xaGasXxx("  vfmadd231sd ", nth(1, ins), nth(2, ins), nth(3, ins))
 	case 162:

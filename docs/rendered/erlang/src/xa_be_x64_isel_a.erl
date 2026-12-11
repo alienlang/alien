@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 129 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_push_nil_slots/2, xa_be_x64_push_roots/2, xa_be_x64_save_raw_roots/2, xa_be_x64_restore_roots_counted/3, xa_be_x64_restore_roots_raw/2, xa_be_x64_emit_prof_entry/2, xa_be_x64_emit_prof_exit/2, xa_be_x64_collect_entry_names/2, xa_be_x64_fn_entry_aliases/2, xa_be_x64_emit_entry_aliases/2, xa_be_x64_emit_sb_fuel/1, xa_be_x64_emit_sb_fuel_loop/2, xa_be_x64_emit_stack_guard/2, xa_be_x64_emit_prologue_opts/5, xa_be_x64_emit_prologue/3, xa_be_x64_emit_epilogue/2, xa_be_x64_live_vids_map/2, xa_be_x64_live_vids_cap/0, xa_be_x64_live_vids/2, xa_be_x64_live_vid_p/2, xa_be_x64_extra_arg_slot_ok_p/2, xa_be_x64_entry_param_split/10, xa_be_x64_load_extra_params/4, xa_be_x64_load_extra_params_loop/3, xa_be_x64_clo_self_pairs/4, xa_be_x64_emit_entry_params/8, xa_be_x64_mul_lea_sc/1, xa_be_x64_pow2_shift_loop/2, xa_be_x64_pow2_shift/1, xa_be_x64_w64_p/1, xa_be_x64_emit_alu_gpr/11, xa_be_x64_emit_alu_ovf_core/12, xa_be_x64_emit_alu_ovf/11, xa_be_x64_test0_cc/1, xa_be_x64_swap_cc/1, xa_be_x64_emit_cmp_flags_cc/9, xa_be_x64_emit_cmp_flags/8, xa_be_x64_emit_cmp_b1/9, xa_be_x64_emit_shift/12, xa_be_x64_wrap_reg_width/4, xa_be_x64_emit_divrem/11, xa_be_x64_emit_addr_add/8, xa_be_x64_load_from_mem/6, xa_be_x64_load_i16_safe/5, xa_be_x64_load_i16_atomic/8, xa_be_x64_emit_load_ex/10, xa_be_x64_emit_load/9, xa_be_x64_emit_sc_fence/2, xa_be_x64_emit_fence/4, xa_be_x64_store_to_mem/10, xa_be_x64_emit_store/7, xa_be_x64_emit_idx_addr_clean/10, xa_be_x64_sib_disp_val/1, xa_be_x64_imm_scale/1, xa_be_x64_sib_regs_ok_p/2, xa_be_x64_lea_scale_p/1, xa_be_x64_emit_lea_scaled/4, xa_be_x64_emit_loadx_ex/9, xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_save_plan_map/2, xa_be_x64_csp_saves/2, xa_be_x64_pairs_max_raw/2, xa_be_x64_plan_max_raw/2, xa_be_x64_emit_csp_saves_cold/3, xa_be_x64_emit_csp_restores_cold/3, xa_be_x64_emit_in/3, xa_be_x64_emit_csp_saves_in/4, xa_be_x64_emit_csp_restores_in/4, xa_be_x64_lower_inst_op_c/19, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_emit_alloc_const_fast/8, xa_be_x64_emit_alloc/11, xa_be_x64_emit_alloc_fill_post/10, xa_be_x64_emit_alloc_fill_wb/7, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_dsts_unused_p/2, xa_be_x64_mv_live_dsts/2, xa_be_x64_mv_post_clear/3, xa_be_x64_emit_recv_exact/5, xa_be_x64_emit_recv_exact_4plus/4, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_wr_probe_br/10, xa_be_x64_emit_call_rt/8, xa_be_x64_count_c_args/4, xa_be_x64_emit_recv_c_ret/5, xa_be_x64_classify_c_args_loop/8, xa_be_x64_c_gpr_name/2, xa_be_x64_win64_gpr_id/1, xa_be_x64_c_fpr_name/1, xa_be_x64_store_c_stack_args/7, xa_be_x64_split_c_reg_args/6, xa_be_x64_win64_dup_var_floats/3, xa_be_x64_emit_c_reg_args/8, xa_be_x64_emit_call_ext_raw_td/9, xa_be_x64_emit_call_ext_raw/8, xa_be_x64_emit_call_ext_td/9, xa_be_x64_emit_call_ext/8, xa_be_x64_emit_fminmax/8]).
+-export([xa_be_x64_push_nil_slots/2, xa_be_x64_push_roots/2, xa_be_x64_save_raw_roots/2, xa_be_x64_restore_roots_counted/3, xa_be_x64_restore_roots_raw/2, xa_be_x64_emit_prof_entry/2, xa_be_x64_emit_prof_exit/2, xa_be_x64_collect_entry_names/2, xa_be_x64_fn_entry_aliases/2, xa_be_x64_emit_entry_aliases/2, xa_be_x64_emit_sb_fuel/1, xa_be_x64_emit_sb_fuel_loop/2, xa_be_x64_emit_stack_guard/2, xa_be_x64_emit_prologue_opts/5, xa_be_x64_emit_prologue/3, xa_be_x64_emit_epilogue/2, xa_be_x64_live_vids_map/2, xa_be_x64_live_vids_cap/0, xa_be_x64_live_vids/2, xa_be_x64_live_vid_p/2, xa_be_x64_extra_arg_slot_ok_p/2, xa_be_x64_entry_param_split/10, xa_be_x64_load_extra_params/4, xa_be_x64_load_extra_params_loop/3, xa_be_x64_clo_self_pairs/4, xa_be_x64_emit_entry_params/8, xa_be_x64_mul_lea_sc/1, xa_be_x64_pow2_shift_loop/2, xa_be_x64_pow2_shift/1, xa_be_x64_w64_p/1, xa_be_x64_emit_alu_gpr/11, xa_be_x64_emit_alu_ovf_core/12, xa_be_x64_emit_alu_ovf/11, xa_be_x64_test0_cc/1, xa_be_x64_swap_cc/1, xa_be_x64_emit_cmp_flags_cc/9, xa_be_x64_emit_cmp_flags/8, xa_be_x64_emit_cmp_b1/9, xa_be_x64_emit_shift/12, xa_be_x64_wrap_reg_width/4, xa_be_x64_emit_divrem/11, xa_be_x64_emit_addr_add/8, xa_be_x64_load_from_mem/6, xa_be_x64_load_i16_safe/6, xa_be_x64_load_i16_atomic/9, xa_be_x64_emit_load_ex/10, xa_be_x64_emit_load/9, xa_be_x64_emit_sc_fence/2, xa_be_x64_emit_fence/4, xa_be_x64_store_to_mem/10, xa_be_x64_emit_store/7, xa_be_x64_emit_idx_addr_clean/10, xa_be_x64_sib_disp_val/1, xa_be_x64_imm_scale/1, xa_be_x64_sib_regs_ok_p/2, xa_be_x64_lea_scale_p/1, xa_be_x64_emit_lea_scaled/4, xa_be_x64_emit_loadx_ex/9, xa_be_x64_emit_loadx/8, xa_be_x64_emit_storex/7, xa_be_x64_emit_store_wb/6, xa_be_x64_save_plan_map/2, xa_be_x64_csp_saves/2, xa_be_x64_pairs_max_raw/2, xa_be_x64_plan_max_raw/2, xa_be_x64_emit_csp_saves_cold/3, xa_be_x64_emit_csp_restores_cold/3, xa_be_x64_emit_in/3, xa_be_x64_emit_csp_saves_in/4, xa_be_x64_emit_csp_restores_in/4, xa_be_x64_lower_inst_op_c/19, xa_be_x64_emit_alloc_hdr/3, xa_be_x64_emit_alloc_const_fast/8, xa_be_x64_emit_alloc/11, xa_be_x64_emit_alloc_fill_post/10, xa_be_x64_emit_alloc_fill_wb/7, xa_be_x64_emit_fill_clo_env/4, xa_be_x64_stage_args_loop/8, xa_be_x64_stage_argv_loop/8, xa_be_x64_scrub_stage_slots/3, xa_be_x64_scrub_stage_slots_loop/4, xa_be_x64_emit_clo_new/8, xa_be_x64_split_call_args/10, xa_be_x64_store_extra_call_args/7, xa_be_x64_store_extra_call_args_loop/8, xa_be_x64_load_imm_call_args/6, xa_be_x64_emit_fixed_args_setup/8, xa_be_x64_mv_reg_for_idx/1, xa_be_x64_emit_recv_fill_nil_xlocs/3, xa_be_x64_mv_build_parcopy_123/4, xa_be_x64_mv_off_ok_p/1, xa_be_x64_fp_ret_count_ok_p/1, xa_be_x64_emit_recv_mv_extra_4plus/5, xa_be_x64_drop_first_n/2, xa_be_x64_emit_mv_gpr_recv_core/6, xa_be_x64_vname_live_p/3, xa_be_x64_split_recv_dsts/9, xa_be_x64_emit_recv_results/5, xa_be_x64_dsts_unused_p/2, xa_be_x64_mv_live_dsts/2, xa_be_x64_mv_post_clear/3, xa_be_x64_emit_recv_exact/5, xa_be_x64_emit_recv_exact_4plus/4, xa_be_x64_args_all_gpr_p/2, xa_be_x64_emit_call_clo/8, xa_be_x64_emit_wr_probe_br/10, xa_be_x64_emit_call_rt/8, xa_be_x64_count_c_args/4, xa_be_x64_emit_recv_c_ret/5, xa_be_x64_classify_c_args_loop/8, xa_be_x64_c_gpr_name/2, xa_be_x64_win64_gpr_id/1, xa_be_x64_c_fpr_name/1, xa_be_x64_store_c_stack_args/7, xa_be_x64_split_c_reg_args/6, xa_be_x64_win64_dup_var_floats/3, xa_be_x64_emit_c_reg_args/8, xa_be_x64_emit_call_ext_raw_td/9, xa_be_x64_emit_call_ext_raw/8, xa_be_x64_emit_call_ext_td/9, xa_be_x64_emit_call_ext/8, xa_be_x64_emit_fminmax/8]).
 
 %% Emit prologue + entry parameter setup
 %% Push `cnt` tagged-nil (7) qwords in a counted prologue to zero-initialize GC spill/staging slots.
@@ -1541,27 +1541,31 @@ xa_be_x64_load_from_mem(DstXloc, Ty, BaseReg, Disp, Fr, St) ->
         end
     end.
 
-%% Clean 16-bit load via movsx r64, word ptr [base+disp] (Op 143)
-xa_be_x64_load_i16_safe(DstXloc, BaseReg, Disp, Fr, St) ->
+%% Clean 16-bit load via movsx (Op 143) or movzx (Op 245, when `zext-p`) r64, word ptr [base+disp].
+xa_be_x64_load_i16_safe(DstXloc, BaseReg, Disp, ZextP, Fr, St) ->
     Dg = xa_be_x64_op_gpr_id(DstXloc),
+    Opc = case al_truthy(ZextP) of
+        true -> 245;
+        false -> 143
+    end,
     case (Dg >= 0) of
-        true -> xa_be_x64_emit([143, Dg, BaseReg, Disp], St);
+        true -> xa_be_x64_emit([Opc, Dg, BaseReg, Disp], St);
         false -> case (not (BaseReg =:= 11)) of
             true -> _Th1 = St,
-            _Th2 = xa_be_x64_emit([143, 11, BaseReg, Disp], _Th1),
+            _Th2 = xa_be_x64_emit([Opc, 11, BaseReg, Disp], _Th1),
             xa_be_x64_store_gpr(DstXloc, 11, _Th2);
             false -> T0 = xa_be_x64_pick_gpr_temp([BaseReg]),
             Tmp1 = xa_be_x64_fr_tmp1(Fr),
             _Th1_1 = St,
             _Th2_1 = xa_be_x64_emit([3, 5, Tmp1, T0], _Th1_1),
-            _Th3 = xa_be_x64_emit([143, T0, BaseReg, Disp], _Th2_1),
+            _Th3 = xa_be_x64_emit([Opc, T0, BaseReg, Disp], _Th2_1),
             _Th4 = xa_be_x64_store_gpr(DstXloc, T0, _Th3),
             xa_be_x64_emit([2, T0, 5, Tmp1], _Th4)
         end
     end.
 
 %% Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc)
-xa_be_x64_load_i16_atomic(DstXloc, OpBase, OpOff, LocMap, Vmap, Fr, DataMap, St) ->
+xa_be_x64_load_i16_atomic(DstXloc, OpBase, OpOff, ZextP, LocMap, Vmap, Fr, DataMap, St) ->
     Dg = xa_be_x64_op_gpr_id(DstXloc),
     NeedSaveRcx = (not (Dg =:= 1)),
     T0 = case ((Dg >= 0) andalso (not (Dg =:= 1))) of
@@ -1579,7 +1583,7 @@ xa_be_x64_load_i16_atomic(DstXloc, OpBase, OpOff, LocMap, Vmap, Fr, DataMap, St)
         true -> xa_be_x64_emit([3, 5, Tmp3, T0], S0);
         false -> S0
     end,
-    S2 = begin
+    S2a = begin
         _Th1 = S1,
         _Th2 = xa_be_x64_emit_addr_add(11, OpBase, OpOff, LocMap, Vmap, Fr, DataMap, _Th1),
         _Th3 = xa_be_x64_emit([1, 1, 11], _Th2),
@@ -1588,8 +1592,11 @@ xa_be_x64_load_i16_atomic(DstXloc, OpBase, OpOff, LocMap, Vmap, Fr, DataMap, St)
         _Th6 = xa_be_x64_emit([31, 11, -8], _Th5),
         _Th7 = xa_be_x64_emit([2, T0, 11, 0], _Th6),
         _Th8 = xa_be_x64_emit([58, T0], _Th7),
-        _Th9 = xa_be_x64_emit([31, T0, 65535], _Th8),
-        xa_be_x64_wrap_reg_width(T0, "i16", true, _Th9)
+        xa_be_x64_emit([31, T0, 65535], _Th8)
+    end,
+    S2 = case al_truthy(ZextP) of
+        true -> S2a;
+        false -> xa_be_x64_wrap_reg_width(T0, "i16", true, S2a)
     end,
     S3 = case al_truthy(NeedSaveRcx) of
         true -> xa_be_x64_emit([2, 1, 5, Tmp1], S2);
@@ -1636,7 +1643,7 @@ end),
     end,
     Dg = xa_be_x64_op_gpr_id(DstXloc),
     case (al_truthy(AtomP) andalso (Mty =:= "i16")) of
-        true -> xa_be_x64_load_i16_atomic(DstXloc, OpBase, OpOff, LocMap, Vmap, Fr, DataMap, St);
+        true -> xa_be_x64_load_i16_atomic(DstXloc, OpBase, OpOff, ZextP, LocMap, Vmap, Fr, DataMap, St);
         false -> case ((Bg >= 0) andalso al_truthy(OffImmP)) of
             true -> Disp = xa_air_v_op_arg1(OpOff),
             case (al_truthy(ZextP) andalso (Mty =:= "i8")) of
@@ -1656,7 +1663,7 @@ end),
                     _Th2_1 = xa_be_x64_emit([135, Rd_1, Bg, Disp], _Th1_1),
                     xa_be_x64_store_gpr(DstXloc, Rd_1, _Th2_1);
                     false -> case (Mty =:= "i16") of
-                        true -> xa_be_x64_load_i16_safe(DstXloc, Bg, Disp, Fr, St);
+                        true -> xa_be_x64_load_i16_safe(DstXloc, Bg, Disp, ZextP, Fr, St);
                         false -> xa_be_x64_load_from_mem(DstXloc, Mty, Bg, Disp, Fr, St)
                     end
                 end
@@ -1693,17 +1700,25 @@ end),
                         xa_be_x64_store_gpr(DstXloc, Rd_2, _Th3_1)
                     end
                 end;
-                false -> case (al_truthy(xa_be_x64_w64_p(Mty)) andalso
+                false -> case ((al_truthy(xa_be_x64_w64_p(Mty)) orelse
+                        (al_truthy(ZextP) andalso ((Mty =:= "i16") orelse (Mty =:= "i32")))) andalso
                     (al_truthy(xa_be_x64_sib_regs_ok_p(Bg, Og)) orelse al_truthy(xa_be_x64_sib_regs_ok_p(Og, Bg)))) of
                     true -> SwapBo_1 = (not al_truthy(xa_be_x64_sib_regs_ok_p(Bg, Og))),
                     Rd_3 = case (Dg >= 0) of
                         true -> Dg;
                         false -> 11
                     end,
+                    Opc = case (Mty =:= "i16") of
+                        true -> 246;
+                        false -> case (Mty =:= "i32") of
+                            true -> 247;
+                            false -> 187
+                        end
+                    end,
                     _Th1_5 = St,
                     _Th2_5 = xa_be_x64_emit(
                         [
-                            187,
+                            Opc,
                             Rd_3,
                             case al_truthy(SwapBo_1) of
                                 true -> Og;
@@ -1752,7 +1767,7 @@ end),
                             _Th2_7 = xa_be_x64_emit([135, Rd_5, Areg, Disp_1], _Th1_7),
                             xa_be_x64_store_gpr(DstXloc, Rd_5, _Th2_7);
                             false -> case (Mty =:= "i16") of
-                                true -> xa_be_x64_load_i16_safe(DstXloc, Areg, Disp_1, Fr, St1);
+                                true -> xa_be_x64_load_i16_safe(DstXloc, Areg, Disp_1, ZextP, Fr, St1);
                                 false -> xa_be_x64_load_from_mem(DstXloc, Mty, Areg, Disp_1, Fr, St1)
                             end
                         end
@@ -2378,10 +2393,16 @@ end),
                     _Th1_2
                 ),
                 xa_be_x64_store_gpr(DstXloc, Rd_2, _Th2_2);
-                false -> case (al_truthy(SibOk) andalso (ScVal =:= 1) andalso (Mty =:= "i8")) of
+                false -> case (al_truthy(SibOk) andalso
+                    (ScVal =:= 1) andalso
+                    ((Mty =:= "i32") orelse (al_truthy(ZextP) andalso (Mty =:= "i16")))) of
                     true -> Rd_3 = case (Dg >= 0) of
                         true -> Dg;
                         false -> 11
+                    end,
+                    Opc_1 = case (Mty =:= "i16") of
+                        true -> 246;
+                        false -> 247
                     end,
                     St0_3 = case al_truthy(SibLoadIdx) of
                         true -> xa_be_x64_load_op_gpr(OpIdx, 11, LocMap, Vmap, Fr, nil, DataMap, St);
@@ -2390,136 +2411,161 @@ end),
                             false -> St
                         end
                     end,
-                    case al_truthy(ZextP) of
-                        true ->
-                            _Th1_3 = St0_3,
-                            _Th2_3 = xa_be_x64_emit(
-                                case (DispVal =:= 0) of
-                                    true -> [40, Rd_3, SibB, SibI];
-                                    false -> [40, Rd_3, SibB, SibI, DispVal]
-                                end,
-                                _Th1_3
-                            ),
-                            xa_be_x64_store_gpr(DstXloc, Rd_3, _Th2_3);
-                        false ->
-                            _Th1_4 = St0_3,
-                            _Th2_4 = xa_be_x64_emit(
-                                case (DispVal =:= 0) of
-                                    true -> [40, Rd_3, SibB, SibI];
-                                    false -> [40, Rd_3, SibB, SibI, DispVal]
-                                end,
-                                _Th1_4
-                            ),
-                            _Th3 = xa_be_x64_wrap_reg_width(Rd_3, "i8", true, _Th2_4),
-                            xa_be_x64_store_gpr(DstXloc, Rd_3, _Th3)
-                    end;
-                    false -> case (al_truthy(SibOk) andalso (ScVal =:= 1) andalso (Mty =:= "b1") andalso (Dg >= 0)) of
-                        true -> St0_4 = case al_truthy(SibLoadIdx) of
+                    St1 = xa_be_x64_emit(
+                        case (DispVal =:= 0) of
+                            true -> [Opc_1, Rd_3, SibB, SibI];
+                            false -> [Opc_1, Rd_3, SibB, SibI, DispVal]
+                        end,
+                        St0_3
+                    ),
+                    St2 = case al_truthy(ZextP) of
+                        true -> St1;
+                        false -> xa_be_x64_wrap_reg_width(Rd_3, "i32", true, St1)
+                    end,
+                    xa_be_x64_store_gpr(DstXloc, Rd_3, St2);
+                    false -> case (al_truthy(SibOk) andalso (ScVal =:= 1) andalso (Mty =:= "i8")) of
+                        true -> Rd_4 = case (Dg >= 0) of
+                            true -> Dg;
+                            false -> 11
+                        end,
+                        St0_4 = case al_truthy(SibLoadIdx) of
                             true -> xa_be_x64_load_op_gpr(OpIdx, 11, LocMap, Vmap, Fr, nil, DataMap, St);
                             false -> case al_truthy(SibLoadBase) of
                                 true -> xa_be_x64_load_op_gpr(OpBase, 11, LocMap, Vmap, Fr, nil, DataMap, St);
                                 false -> St
                             end
                         end,
-                        _Th1_5 = St0_4,
-                        _Th2_5 = xa_be_x64_emit(
-                            case (DispVal =:= 0) of
-                                true -> [40, Dg, SibB, SibI];
-                                false -> [40, Dg, SibB, SibI, DispVal]
-                            end,
-                            _Th1_5
-                        ),
-                        _Th3_1 = xa_be_x64_emit([28, Dg, Dg], _Th2_5),
-                        _Th4 = xa_be_x64_emit([140, "ne", Dg], _Th3_1),
-                        xa_be_x64_emit([141, Dg], _Th4);
-                        false -> case (((Mty =:= "f64") orelse (Mty =:= "f32")) andalso
-                            al_truthy(SibBoth) andalso
-                            (not (DispVal =:= nil orelse DispVal =:= [])) andalso
-                            (xa_be_x64_op_xmm_id(DstXloc) >= 0) andalso
-                            ((ScVal =:= 1) orelse (ScVal =:= 2) orelse (ScVal =:= 4) orelse (ScVal =:= 8))) of
-                            true -> xa_be_x64_emit(
-                                [
-                                    case (Mty =:= "f64") of
-                                        true -> 196;
-                                        false -> 197
+                        case al_truthy(ZextP) of
+                            true ->
+                                _Th1_3 = St0_4,
+                                _Th2_3 = xa_be_x64_emit(
+                                    case (DispVal =:= 0) of
+                                        true -> [40, Rd_4, SibB, SibI];
+                                        false -> [40, Rd_4, SibB, SibI, DispVal]
                                     end,
-                                    xa_be_x64_op_xmm_id(DstXloc),
-                                    Bg,
-                                    Ig,
-                                    DispVal,
-                                    case (ScVal =:= 1) of
+                                    _Th1_3
+                                ),
+                                xa_be_x64_store_gpr(DstXloc, Rd_4, _Th2_3);
+                            false ->
+                                _Th1_4 = St0_4,
+                                _Th2_4 = xa_be_x64_emit(
+                                    case (DispVal =:= 0) of
+                                        true -> [40, Rd_4, SibB, SibI];
+                                        false -> [40, Rd_4, SibB, SibI, DispVal]
+                                    end,
+                                    _Th1_4
+                                ),
+                                _Th3 = xa_be_x64_wrap_reg_width(Rd_4, "i8", true, _Th2_4),
+                                xa_be_x64_store_gpr(DstXloc, Rd_4, _Th3)
+                        end;
+                        false -> case (al_truthy(SibOk) andalso (ScVal =:= 1) andalso (Mty =:= "b1") andalso (Dg >= 0)) of
+                            true -> St0_5 = case al_truthy(SibLoadIdx) of
+                                true -> xa_be_x64_load_op_gpr(OpIdx, 11, LocMap, Vmap, Fr, nil, DataMap, St);
+                                false -> case al_truthy(SibLoadBase) of
+                                    true -> xa_be_x64_load_op_gpr(OpBase, 11, LocMap, Vmap, Fr, nil, DataMap, St);
+                                    false -> St
+                                end
+                            end,
+                            _Th1_5 = St0_5,
+                            _Th2_5 = xa_be_x64_emit(
+                                case (DispVal =:= 0) of
+                                    true -> [40, Dg, SibB, SibI];
+                                    false -> [40, Dg, SibB, SibI, DispVal]
+                                end,
+                                _Th1_5
+                            ),
+                            _Th3_1 = xa_be_x64_emit([28, Dg, Dg], _Th2_5),
+                            _Th4 = xa_be_x64_emit([140, "ne", Dg], _Th3_1),
+                            xa_be_x64_emit([141, Dg], _Th4);
+                            false -> case (((Mty =:= "f64") orelse (Mty =:= "f32")) andalso
+                                al_truthy(SibBoth) andalso
+                                (not (DispVal =:= nil orelse DispVal =:= [])) andalso
+                                (xa_be_x64_op_xmm_id(DstXloc) >= 0) andalso
+                                ((ScVal =:= 1) orelse (ScVal =:= 2) orelse (ScVal =:= 4) orelse (ScVal =:= 8))) of
+                                true -> xa_be_x64_emit(
+                                    [
+                                        case (Mty =:= "f64") of
+                                            true -> 196;
+                                            false -> 197
+                                        end,
+                                        xa_be_x64_op_xmm_id(DstXloc),
+                                        Bg,
+                                        Ig,
+                                        DispVal,
+                                        case (ScVal =:= 1) of
+                                            true -> 0;
+                                            false -> case (ScVal =:= 2) of
+                                                true -> 1;
+                                                false -> case (ScVal =:= 4) of
+                                                    true -> 2;
+                                                    false -> 3
+                                                end
+                                            end
+                                        end
+                                    ],
+                                    St
+                                );
+                                false -> case (((Mty =:= "f64") orelse (Mty =:= "f32")) andalso
+                                    al_truthy(SibBoth) andalso
+                                    (not (DispVal =:= nil orelse DispVal =:= [])) andalso
+                                    al_truthy(xa_be_x64_lea_scale_p(ScVal))) of
+                                    true -> xa_be_x64_load_from_mem(DstXloc, Mty, 11, DispVal, Fr, xa_be_x64_emit_lea_scaled(Bg, Ig, ScVal, St));
+                                    false -> UseT0 = ((Dg < 0) andalso (not (Mty =:= "f64")) andalso (not (Mty =:= "f32"))),
+                                    Areg = case al_truthy(UseT0) of
+                                        true -> xa_be_x64_pick_gpr_temp(nil);
+                                        false -> 11
+                                    end,
+                                    Tmp0 = xa_be_x64_fr_tmp0(Fr),
+                                    St0_6 = case al_truthy(UseT0) of
+                                        true -> xa_be_x64_emit([3, 5, Tmp0, Areg], St);
+                                        false -> St
+                                    end,
+                                    Lsh = case (ScVal =:= 1) of
                                         true -> 0;
                                         false -> case (ScVal =:= 2) of
                                             true -> 1;
                                             false -> case (ScVal =:= 4) of
                                                 true -> 2;
-                                                false -> 3
+                                                false -> case (ScVal =:= 8) of
+                                                    true -> 3;
+                                                    false -> -1
+                                                end
                                             end
                                         end
-                                    end
-                                ],
-                                St
-                            );
-                            false -> case (((Mty =:= "f64") orelse (Mty =:= "f32")) andalso
-                                al_truthy(SibBoth) andalso
-                                (not (DispVal =:= nil orelse DispVal =:= [])) andalso
-                                al_truthy(xa_be_x64_lea_scale_p(ScVal))) of
-                                true -> xa_be_x64_load_from_mem(DstXloc, Mty, 11, DispVal, Fr, xa_be_x64_emit_lea_scaled(Bg, Ig, ScVal, St));
-                                false -> UseT0 = ((Dg < 0) andalso (not (Mty =:= "f64")) andalso (not (Mty =:= "f32"))),
-                                Areg = case al_truthy(UseT0) of
-                                    true -> xa_be_x64_pick_gpr_temp(nil);
-                                    false -> 11
-                                end,
-                                Tmp0 = xa_be_x64_fr_tmp0(Fr),
-                                St0_5 = case al_truthy(UseT0) of
-                                    true -> xa_be_x64_emit([3, 5, Tmp0, Areg], St);
-                                    false -> St
-                                end,
-                                Lsh = case (ScVal =:= 1) of
-                                    true -> 0;
-                                    false -> case (ScVal =:= 2) of
-                                        true -> 1;
-                                        false -> case (ScVal =:= 4) of
-                                            true -> 2;
-                                            false -> case (ScVal =:= 8) of
-                                                true -> 3;
-                                                false -> -1
-                                            end
-                                        end
-                                    end
-                                end,
-                                St1 = case ((not al_truthy(UseT0)) andalso
-                                    al_truthy(SibBoth) andalso
-                                    (not (DispVal =:= nil orelse DispVal =:= [])) andalso
-                                    (Lsh >= 0)) of
-                                    true -> xa_be_x64_emit([148, 11, Bg, Ig, Lsh, DispVal], St0_5);
-                                    false -> xa_be_x64_emit_idx_addr_clean(Areg, OpBase, OpIdx, OpSc, OpDisp, LocMap, Vmap, Fr, DataMap, St0_5)
-                                end,
-                                St2 = case (al_truthy(ZextP) andalso (Mty =:= "i8")) of
-                                    true -> Rd_4 = case (Dg >= 0) of
-                                        true -> Dg;
-                                        false -> 11
                                     end,
-                                    _Th1_6 = St1,
-                                    _Th2_6 = xa_be_x64_emit([38, Rd_4, Areg, 0], _Th1_6),
-                                    xa_be_x64_store_gpr(DstXloc, Rd_4, _Th2_6);
-                                    false -> case (al_truthy(ZextP) andalso (Mty =:= "i32")) of
+                                    St1_1 = case ((not al_truthy(UseT0)) andalso
+                                        al_truthy(SibBoth) andalso
+                                        (not (DispVal =:= nil orelse DispVal =:= [])) andalso
+                                        (Lsh >= 0)) of
+                                        true -> xa_be_x64_emit([148, 11, Bg, Ig, Lsh, DispVal], St0_6);
+                                        false -> xa_be_x64_emit_idx_addr_clean(Areg, OpBase, OpIdx, OpSc, OpDisp, LocMap, Vmap, Fr, DataMap, St0_6)
+                                    end,
+                                    St2_1 = case (al_truthy(ZextP) andalso (Mty =:= "i8")) of
                                         true -> Rd_5 = case (Dg >= 0) of
                                             true -> Dg;
                                             false -> 11
                                         end,
-                                        _Th1_7 = St1,
-                                        _Th2_7 = xa_be_x64_emit([135, Rd_5, Areg, 0], _Th1_7),
-                                        xa_be_x64_store_gpr(DstXloc, Rd_5, _Th2_7);
-                                        false -> case (Mty =:= "i16") of
-                                            true -> xa_be_x64_load_i16_safe(DstXloc, Areg, 0, Fr, St1);
-                                            false -> xa_be_x64_load_from_mem(DstXloc, Mty, Areg, 0, Fr, St1)
+                                        _Th1_6 = St1_1,
+                                        _Th2_6 = xa_be_x64_emit([38, Rd_5, Areg, 0], _Th1_6),
+                                        xa_be_x64_store_gpr(DstXloc, Rd_5, _Th2_6);
+                                        false -> case (al_truthy(ZextP) andalso (Mty =:= "i32")) of
+                                            true -> Rd_6 = case (Dg >= 0) of
+                                                true -> Dg;
+                                                false -> 11
+                                            end,
+                                            _Th1_7 = St1_1,
+                                            _Th2_7 = xa_be_x64_emit([135, Rd_6, Areg, 0], _Th1_7),
+                                            xa_be_x64_store_gpr(DstXloc, Rd_6, _Th2_7);
+                                            false -> case (Mty =:= "i16") of
+                                                true -> xa_be_x64_load_i16_safe(DstXloc, Areg, 0, ZextP, Fr, St1_1);
+                                                false -> xa_be_x64_load_from_mem(DstXloc, Mty, Areg, 0, Fr, St1_1)
+                                            end
                                         end
+                                    end,
+                                    case al_truthy(UseT0) of
+                                        true -> xa_be_x64_emit([2, Areg, 5, Tmp0], St2_1);
+                                        false -> St2_1
                                     end
-                                end,
-                                case al_truthy(UseT0) of
-                                    true -> xa_be_x64_emit([2, Areg, 5, Tmp0], St2);
-                                    false -> St2
                                 end
                             end
                         end
@@ -2610,9 +2656,12 @@ end),
             true -> 188;
             false -> case (al_truthy(SibOk) andalso (ScVal =:= 4) andalso (Mty =:= "i32")) of
                 true -> 43;
-                false -> case (al_truthy(SibOk) andalso (ScVal =:= 1) andalso (Mty =:= "i8")) of
-                    true -> 41;
-                    false -> 0
+                false -> case (al_truthy(SibOk) andalso (ScVal =:= 1) andalso (Mty =:= "i32")) of
+                    true -> 248;
+                    false -> case (al_truthy(SibOk) andalso (ScVal =:= 1) andalso (Mty =:= "i8")) of
+                        true -> 41;
+                        false -> 0
+                    end
                 end
             end
         end
@@ -4231,29 +4280,42 @@ xa_be_x64_emit_call_rt(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, St) ->
             (xa_list_len(Cargs) =:= 1) andalso
             (xa_list_len(Dsts) =:= 1)) of
             true -> xa_be_x64_emit_vec_writable(al_car(Dsts), al_car(Cargs), LocMap, Vmap, Fr, DataMap, St0);
-            false -> case al_truthy(VarP) of
-                true -> Argc = xa_list_len(Cargs),
-                St1 = xa_be_x64_stage_argv_loop(Cargs, 0, Argc, Fr, LocMap, Vmap, DataMap, St0),
-                _Th1_1 = begin
-                    _Th1 = St1,
-                    _Th2 = xa_be_x64_emit([4, 7, Argc], _Th1),
-                    _Th3 = xa_be_x64_emit(
-                        case (Argc =:= 0) of
-                            true -> [4, 6, 0];
-                            false -> [14, 6, 5, xa_be_x64_stage_argv_off(Fr, Argc)]
-                        end,
-                        _Th2
-                    ),
-                    xa_be_x64_emit([9, RtName], _Th3)
-                end,
-                _Th2_1 = xa_be_x64_scrub_stage_slots(Argc, Fr, _Th1_1),
-                xa_be_x64_emit_recv_results(Dsts, LocMap, Vmap, Fr, _Th2_1);
-                false -> St1_1 = begin
-                    _Th1_2 = St0,
-                    _Th2_2 = xa_be_x64_emit_fixed_args_setup(Cargs, nil, Valtbl, LocMap, Vmap, Fr, DataMap, _Th1_2),
-                    xa_be_x64_emit([9, RtName], _Th2_2)
-                end,
-                xa_be_x64_emit_recv_results(Dsts, LocMap, Vmap, Fr, St1_1)
+            false -> case ((RtName =:= "rt_w1d_hash_seed") andalso
+                (Cargs =:= nil orelse Cargs =:= []) andalso
+                (xa_list_len(Dsts) =:= 1)) of
+                true -> Dloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(al_car(Dsts)), LocMap, Vmap, Fr),
+                Dg = xa_be_x64_op_gpr_id(Dloc),
+                case (Dg >= 0) of
+                    true -> xa_be_x64_emit([16, Dg, "rt_hash_seed"], St0);
+                    false ->
+                        _Th1 = St0,
+                        _Th2 = xa_be_x64_emit([16, 11, "rt_hash_seed"], _Th1),
+                        xa_be_x64_store_gpr(Dloc, 11, _Th2)
+                end;
+                false -> case al_truthy(VarP) of
+                    true -> Argc = xa_list_len(Cargs),
+                    St1 = xa_be_x64_stage_argv_loop(Cargs, 0, Argc, Fr, LocMap, Vmap, DataMap, St0),
+                    _Th1_2 = begin
+                        _Th1_1 = St1,
+                        _Th2_1 = xa_be_x64_emit([4, 7, Argc], _Th1_1),
+                        _Th3 = xa_be_x64_emit(
+                            case (Argc =:= 0) of
+                                true -> [4, 6, 0];
+                                false -> [14, 6, 5, xa_be_x64_stage_argv_off(Fr, Argc)]
+                            end,
+                            _Th2_1
+                        ),
+                        xa_be_x64_emit([9, RtName], _Th3)
+                    end,
+                    _Th2_2 = xa_be_x64_scrub_stage_slots(Argc, Fr, _Th1_2),
+                    xa_be_x64_emit_recv_results(Dsts, LocMap, Vmap, Fr, _Th2_2);
+                    false -> St1_1 = begin
+                        _Th1_3 = St0,
+                        _Th2_3 = xa_be_x64_emit_fixed_args_setup(Cargs, nil, Valtbl, LocMap, Vmap, Fr, DataMap, _Th1_3),
+                        xa_be_x64_emit([9, RtName], _Th2_3)
+                    end,
+                    xa_be_x64_emit_recv_results(Dsts, LocMap, Vmap, Fr, St1_1)
+                end
             end
         end
     end.

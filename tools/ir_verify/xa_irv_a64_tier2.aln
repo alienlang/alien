@@ -286,21 +286,34 @@
           (bind (ok msg) (xav-t2-check-air-abi-body fnm body fmap)
             (if (not ok) (values nil msg) (xav-t2-check-air-abi-blks fnm (cdr blks) fmap))))))))
 
-;; Check every call/tailcall form in one AIR-L block body against `fmap`.
+;; Check every call/tailcall form in one AIR-L block body against `fmap` (fast symbol identity check before string alloc).
 (def- xav-t2-check-air-abi-body ((fnm str) forms fmap) -> (values bool str)
   (if (not (pairp forms))
     (values t "OK")
     (let* ((f (car forms))
-           (is-eq (and (pairp f) (equal (xav-air-id (car f)) "=") (fx>= (xav-list-len f) 3)))
-           (lhs (if is-eq (nth 1 f) nil))
+           (fh (if (pairp f) (car f) nil))
+           (is-eq (and (pairp f)
+                       (or (eq fh '=) (and (stringp fh) (equal fh "=")))
+                       (pairp (cdr f)) (pairp (cddr f))))
            (rhs (if is-eq (nth 2 f) f))
-           (cls (cond (is-eq (cdr (cdr (cdr f)))) ((pairp f) (cdr f)) (t nil)))
-           (op (if (pairp rhs) (xav-air-id (car rhs)) ""))
-           (is-dir (or (equal op "call") (equal op "call.u") (equal op "tailcall") (equal op "tailcall.u")))
+           (rh (if (pairp rhs) (car rhs) nil))
+           (is-dir (or (eq rh 'call) (eq rh 'call.u) (eq rh 'tailcall) (eq rh 'tailcall.u)
+                       (and (stringp rh)
+                            (let ((op (string-downcase rh)))
+                              (or (equal op "call") (equal op "call.u")
+                                  (equal op "tailcall") (equal op "tailcall.u"))))
+                       (and (symbolp rh) (not (null rh))
+                            (let ((s (str rh)))
+                              (and (fx> (len s) 0) (fx<= (byte s 0) 90)
+                                   (let ((op (string-downcase s)))
+                                     (or (equal op "call") (equal op "call.u")
+                                         (equal op "tailcall") (equal op "tailcall.u"))))))))
            (cname (if is-dir (xav-t2-call-callee rhs) nil)))
       (if (or (null cname) (not (has fmap cname)))
         (xav-t2-check-air-abi-body fnm (cdr forms) fmap)
-        (let* ((callee (get fmap cname))
+        (let* ((lhs (if is-eq (nth 1 f) nil))
+               (cls (cond (is-eq (cdr (cddr f))) ((pairp f) (cdr f)) (t nil)))
+               (callee (get fmap cname))
                (cp (xav-t2-air-fn-parts callee))
                (fconv (xav-t2-air-conv (nth 2 cp)))
                (need-p (not (equal fconv "legacy")))
@@ -445,6 +458,10 @@
        (nth 1 ins))
       (t -1))))
 
+;; Return true when `xs` has at least `n` cons cells (O(n) without walking the entire tail).
+(def- xav-t2-at-least-p (xs (n i64)) -> bool
+  (cond ((fx<= n 0) t) ((not (pairp xs)) nil) (t (xav-t2-at-least-p (cdr xs) (fx- n 1)))))
+
 ;; Validate `(entry-copy START END (J AIR-VID MACH-IDX LOC) ...)` against `imap` and bound `slot-m`.
 ;; Returns `(values ok msg cdef-map)` where `cdef-map` maps `MACH-IDX -> (list (cons dst-reg air-vid) ...)`.
 (def- xav-t2-check-entry ((arch str) (fn-name str) ec (m-in i64) (live-in i64) slot-m imap)
@@ -453,22 +470,24 @@
     (values nil (cat fn-name ": malformed tier2-v1 entry-copy clause") (map))
     (let* ((s0 (nth 1 ec))
            (e0 (nth 2 ec))
-           (rows (cdr (cdr (cdr ec))))
-           (n (vec-len imap))
-           (first-call (xav-t2-first-call-idx arch imap 0 n)))
+           (rows (cdr (cdr (cdr ec)))))
       (cond
         ((and (fx= m-in 0) (not (null rows)))
          (values nil (cat fn-name ": non-empty entry-copy for M-IN=0") (map)))
         ((and (fx> live-in 0) (fx< (xav-list-len rows) live-in))
          (values nil (cat fn-name ": missing Tier-2 entry-copy row for live incoming parameter") (map)))
-        ((and (not (null rows)) (or (fx< s0 0) (fx> e0 n) (fx> s0 e0) (fx> e0 first-call)))
-         (values nil (cat fn-name ": Tier-2 entry-copy range lies after first call or out of bounds") (map)))
+        ((and (fx= m-in 0) (null rows))
+         (values t "OK" (map)))
         (t
-         (bind (ok msg seen cdefs) (xav-t2-check-entry-rows arch fn-name rows s0 e0 m-in slot-m imap (map) (map))
-           (if (not ok)
-             (values nil msg cdefs)
-             (bind (ok2 msg2) (xav-t2-check-no-stray-in-loads arch fn-name imap 0 n s0 e0 m-in)
-               (values ok2 msg2 cdefs)))))))))
+         (let* ((n (vec-len imap))
+                (first-call (if (null rows) n (xav-t2-first-call-idx arch imap 0 n))))
+           (if (and (not (null rows)) (or (fx< s0 0) (fx> e0 n) (fx> s0 e0) (fx> e0 first-call)))
+             (values nil (cat fn-name ": Tier-2 entry-copy range lies after first call or out of bounds") (map))
+             (bind (ok msg seen cdefs) (xav-t2-check-entry-rows arch fn-name rows s0 e0 m-in slot-m imap (map) (map))
+               (if (not ok)
+                 (values nil msg cdefs)
+                 (bind (ok2 msg2) (xav-t2-check-no-stray-in-loads arch fn-name imap 0 n s0 e0 m-in)
+                   (values ok2 msg2 cdefs)))))))))))
 
 ;; Check every `(J AIR-VID MACH-IDX LOC)` row in `entry-copy`: in-range `J`, unique `J`, `AIR-VID` & `LOC` match.
 (def- xav-t2-check-entry-rows ((arch str) (fn-name str) rows (s0 i64) (e0 i64) (m-in i64) slot-m imap seen cdefs)
@@ -2401,10 +2420,9 @@
                         (acalls (xav-t2-scan-air-calls arch air-blks nil 0 nil))
                         (air-call-list (nth 0 acalls))
                         (exp-ob (xav-t2-bytes (nth 1 acalls)))
-                        (pinfo (xav-t2-in-param-info (nth 2 afn) exp-rows air-blks (map) (map) 0))
-                        (slot-m (nth 0 pinfo))
-                        (live-in (nth 2 pinfo))
-                        (air-toks (xav-t2-build-air-tokens (nth 2 afn) air-blks)))
+                        (pinfo (if (fx= exp-min 0) nil (xav-t2-in-param-info (nth 2 afn) exp-rows air-blks (map) (map) 0)))
+                        (slot-m (if (null pinfo) (map) (nth 0 pinfo)))
+                        (live-in (if (null pinfo) 0 (nth 2 pinfo))))
                    (cond
                      ((not (and (xav-t2-reps-eq-p sig-preps air-preps)
                                 (xav-t2-reps-eq-p sig-rreps air-rreps)
@@ -2419,30 +2437,42 @@
                      ((not (fx= out-b exp-ob))
                       (values nil (cat fn-name ": tier2-v1 OUT-BYTES disagrees with derived AIR-L Tier-2 calls")))
                      (t
-                      (bind (ok1 msg1 cdefs)
-                        (xav-t2-check-entry arch fn-name ec m-in live-in slot-m imap)
-                        (if (not ok1)
-                          (values nil msg1)
-                          (let* ((want-s (if (and (pairp cs) (equal (xav-air-id (car cs)) "calls"))
-                                           (xav-t2-collect-store-idxs (cdr cs) (map)) (map)))
-                                 (rmap (xav-t2-rodata-map (nth 6 fent)))
-                                 (pro-sp (if (fx= (map-len want-s) 0) nil
-                                           (xav-t2-prove-frame-sp arch imap 0 (vec-len imap) nil nil t nil)))
-                                 (tmap0 (xav-t2-seed-entry-tokens arch (nth 2 afn) exp-rows
-                                          (put (put (map) "hclean" "1") "f64clean" "1"))))
-                            (bind (ok-s msg-s snaps)
-                              (if (fx= (map-len want-s) 0)
-                                (values t "OK" (map))
-                                (xav-t2-run-tokens-cfg arch fn-name fent imap cdefs rmap pro-sp lbl-to-air want-s tmap0))
-                              (if (not ok-s)
-                                (values nil msg-s)
-                                (bind (ok2 msg2)
-                                  (xav-t2-check-calls arch fn-name cs air-call-list out-b tot-bytes imap air-toks snaps)
-                                  (cond
-                                    ((not ok2) (values nil msg2))
-                                    ((xav-t2-conv-has-p air-conv "raw-mv")
-                                     (xav-t2-check-raw-mv-no-tc arch fn-name imap 0 (vec-len imap)))
-                                    (t (values t "OK"))))))))))))))))))))))
+                      (let* ((raw-mv-p (xav-t2-conv-has-p air-conv "raw-mv"))
+                             (need-imap (or (fx> m-in 0) (fx> out-b 0) (pairp air-call-list) raw-mv-p
+                                            (and (pairp cs) (pairp (cdr cs)))
+                                            (and (pairp ec) (xav-t2-at-least-p ec 4))))
+                             (imap1 (cond
+                                      ((not need-imap) (vec))
+                                      ((vecp imap) imap)
+                                      (t (let ((ins (if (and (pairp fent) (fx>= flen 5)) (nth 4 fent) nil)))
+                                           (if (pairp ins) (xav-t2-list-to-vec ins) (vec)))))))
+                        (bind (ok1 msg1 cdefs)
+                          (xav-t2-check-entry arch fn-name ec m-in live-in slot-m imap1)
+                          (if (not ok1)
+                            (values nil msg1)
+                            (let* ((want-s (if (and (pairp cs) (pairp (cdr cs)) (equal (xav-air-id (car cs)) "calls"))
+                                             (xav-t2-collect-store-idxs (cdr cs) (map)) (map)))
+                                   (has-ws (fx> (map-len want-s) 0))
+                                   (rmap (if has-ws (xav-t2-rodata-map (nth 6 fent)) (map)))
+                                   (pro-sp (if (not has-ws) nil
+                                             (xav-t2-prove-frame-sp arch imap1 0 (vec-len imap1) nil nil t nil)))
+                                   (tmap0 (if (not has-ws) (map)
+                                            (xav-t2-seed-entry-tokens arch (nth 2 afn) exp-rows
+                                              (put (put (map) "hclean" "1") "f64clean" "1")))))
+                              (bind (ok-s msg-s snaps)
+                                (if (not has-ws)
+                                  (values t "OK" (map))
+                                  (xav-t2-run-tokens-cfg arch fn-name fent imap1 cdefs rmap pro-sp lbl-to-air want-s tmap0))
+                                (if (not ok-s)
+                                  (values nil msg-s)
+                                  (let ((air-toks (if (pairp air-call-list) (xav-t2-build-air-tokens (nth 2 afn) air-blks) (map))))
+                                    (bind (ok2 msg2)
+                                      (xav-t2-check-calls arch fn-name cs air-call-list out-b tot-bytes imap1 air-toks snaps)
+                                      (cond
+                                        ((not ok2) (values nil msg2))
+                                        (raw-mv-p
+                                         (xav-t2-check-raw-mv-no-tc arch fn-name imap1 0 (vec-len imap1)))
+                                        (t (values t "OK"))))))))))))))))))))))))
 
 ;; Check one verified AArch64 MIR entry `fent` (instruction vector `imap`, liveness CFG `cfg` or nil) against the Tier-2
 ;; argument and raw-mv rules, given the dump's AIR-L module `lmod`: (values ok msg).
@@ -2461,14 +2491,14 @@
                 (values nil msg-b)
                 (xav-tier2-verify-bound "a64" fent imap afn nil t (map))))))))))
 
-;; Fill vector `v` from index `i` with elements of list `xs`.
-(def- xav-t2-fill-vec (xs v (i i64))
+;; Fill mutable `!vec` `v` from index `i` with elements of list `xs` in O(N) in place.
+(def- xav-t2-fill-vec (xs (v (!vec any)) (i i64)) -> vec
   (if (not (pairp xs))
     v
-    (xav-t2-fill-vec (cdr xs) (vec-set v i (car xs)) (fx+ i 1))))
+    (xav-t2-fill-vec (cdr xs) (put v i (car xs)) (fx+ i 1))))
 
-;; Convert proper list `xs` into a vector of the same elements.
-(def- xav-t2-list-to-vec (xs)
+;; Convert proper list `xs` into a vector of the same elements in O(N).
+(def- xav-t2-list-to-vec (xs) -> vec
   (let ((n (xav-list-len xs)))
     (if (fx<= n 0) (vec) (xav-t2-fill-vec xs (vec-make n nil) 0))))
 
@@ -2805,16 +2835,14 @@
     (values t "OK")
     (let* ((fe (car fents))
            (pos-afn (if (pairp pos-afns) (car pos-afns) nil))
-           (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) "?"))
-           (insts (if (and (pairp fe) (fx>= (xav-list-len fe) 5)) (nth 4 fe) nil))
-           (imap (if (pairp insts) (xav-t2-list-to-vec insts) (vec))))
+           (fn-name (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) "?")))
       (bind (ok-b msg-b afn) (xav-t2-bind-one-air-fn fe fn-name fmap pos-afn has-lmod)
         (if (not ok-b)
           (values nil msg-b)
           (let ((anm (if (and has-lmod (not (null afn))) (xav-air-id (nth 1 afn)) nil)))
             (if (and (stringp anm) (has seen-afns anm))
               (values nil (cat fn-name ": AIR-L function '" anm "' already bound to MIR entry '" (get seen-afns anm) "'"))
-              (bind (ok msg) (xav-tier2-verify-bound arch fe imap afn v2-p has-lmod lbl-to-air)
+              (bind (ok msg) (xav-tier2-verify-bound arch fe nil afn v2-p has-lmod lbl-to-air)
                 (if (not ok)
                   (values nil msg)
                   (xav-tier2-verify-loop arch (cdr fents) (if (pairp pos-afns) (cdr pos-afns) nil) fmap

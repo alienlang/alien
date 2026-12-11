@@ -5286,7 +5286,7 @@ fun xavA64VerifyAirFileRt(airPath: String, rtTbls: List<Any?>): List<Any?> /* (B
         if (!(vecp(rf) && rf[0] == "ok")) {
             return listOf(null, "AIR read error in " + airPath + ": " + rf[1].toString(), 0L, 0L, 0L)
         } else {
-            val pr = xaTry({ parseLisp(rf[1]) })
+            val pr = tryParseLisp(rf[1])
             if (!(vecp(pr) && pr[0] == "ok")) {
                 return listOf(null, "AIR parse error in " + airPath + ": " + pr[1].toString(), 0L, 0L, 0L)
             } else {

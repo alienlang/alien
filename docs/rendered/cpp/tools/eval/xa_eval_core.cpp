@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 208 fns, 0 structs | 6 effectful]
+// [Alien pure view (cpp) | 210 fns, 0 structs | 6 effectful]
 
 #include <any>
 #include <cstddef>
@@ -325,8 +325,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -484,7 +483,12 @@ template <typename C> inline auto al_vec_from_list(const C& xs) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -555,6 +559,8 @@ template <typename M> inline auto al_map_keys(const M& m) {
 template <typename F> inline AlVal al_catch_return(F&& fn) { try { return fn(); } catch (const AlVal& v) { return v; } }
 [[noreturn]] inline AlVal al_return_val(AlVal v) { throw v; }
 inline AlVal al_recv() { return nullptr; }
+inline AlVal al_quasiquote(AlVal x) { return x; }
+inline AlVal al_unquote(AlVal x) { return x; }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -798,9 +804,42 @@ using XaePred = std::function<bool(A)>;
   }
 }
 
-/// Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range.
+/// Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range (O(1) tag check).
 [[nodiscard]] AlVal xae_fix61p(auto n) {
-  return ((n >= int64_t{-1152921504606846976LL}) && (n <= int64_t{1152921504606846975LL}));
+  return fixnump(n);
+}
+
+/// Inline single-value extraction macro avoiding function-call overhead on non-pair values.
+// macro
+[[nodiscard]] AlVal xae_single_m(auto v) {
+  return al_quasiquote(sexp(
+    al_sym("let"),
+    sexp(sexp(al_sym("_v#"), al_unquote(v))),
+    sexp(
+      al_sym("if"),
+      sexp(
+        al_sym("and"),
+        sexp(al_sym("pairp"), al_sym("_v#")),
+        sexp(al_sym("eq"), sexp(al_sym("car"), al_sym("_v#")), al_sym("xae-mv-sentinel"))
+      ),
+      sexp(al_sym("list-head-or"), sexp(al_sym("cdr"), al_sym("_v#")), nullptr),
+      al_sym("_v#")
+    )
+  ));
+}
+
+/// Inline recursion-depth cap check macro avoiding non-inlined helper calls on every expression.
+// macro
+[[nodiscard]] AlVal xae_depth_limit_m(auto d, auto genv) {
+  return al_quasiquote(sexp(
+    al_sym("and"),
+    sexp(al_sym("fx>="), al_unquote(d), int64_t{2500}),
+    sexp(
+      al_sym("or"),
+      sexp(al_sym("fx>="), al_unquote(d), int64_t{12000}),
+      sexp(al_sym("at"), al_unquote(genv), int64_t{4})
+    )
+  ));
 }
 
 /// Wraps an arbitrary-precision integer modulo 2^61 into signed 61-bit fixnum range.
@@ -820,17 +859,59 @@ using XaePred = std::function<bool(A)>;
 /// Interpreted closures and builtins are represented as native 0-arg pure closures
 /// returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
 /// all behave with 100% exact parity without tag collisions or escaping effects.
-/// Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic (bit3=typed-lambda, bit5=shadows-hot-bi).
+/// True when tail expression `e` cannot perform a tail call to a user closure (assuming hot builtins are unshadowed).
+// local
+[[nodiscard]] bool xae_expr_no_tc_p(auto e) {
+  if (!al_is_pair(e)) {
+    return true;
+  } else if (!al_is_sym(al_head(e))) {
+    return false;
+  } else {
+    const auto xar_case_k = al_head(e);
+    if (al_equal(xar_case_k, al_sym("+")) || al_equal(xar_case_k, al_sym("-")) || al_equal(xar_case_k, al_sym("*")) || al_equal(xar_case_k, al_sym("=")) || al_equal(xar_case_k, al_sym("<")) || al_equal(xar_case_k, al_sym(">")) || al_equal(xar_case_k, al_sym("<=")) || al_equal(xar_case_k, al_sym(">=")) || al_equal(xar_case_k, al_sym("fx+")) || al_equal(xar_case_k, al_sym("fx-")) || al_equal(xar_case_k, al_sym("fx*")) || al_equal(xar_case_k, al_sym("fx=")) || al_equal(xar_case_k, al_sym("fx<")) || al_equal(xar_case_k, al_sym("fx>")) || al_equal(xar_case_k, al_sym("fx<=")) || al_equal(xar_case_k, al_sym("fx>=")) || al_equal(xar_case_k, al_sym("f64+")) || al_equal(xar_case_k, al_sym("f64-")) || al_equal(xar_case_k, al_sym("cons")) || al_equal(xar_case_k, al_sym("car")) || al_equal(xar_case_k, al_sym("cdr")) || al_equal(xar_case_k, al_sym("cadr")) || al_equal(xar_case_k, al_sym("cddr")) || al_equal(xar_case_k, al_sym("list")) || al_equal(xar_case_k, al_sym("null")) || al_equal(xar_case_k, al_sym("not")) || al_equal(xar_case_k, al_sym("eq")) || al_equal(xar_case_k, al_sym("equal")) || al_equal(xar_case_k, al_sym("numberp")) || al_equal(xar_case_k, al_sym("symbolp")) || al_equal(xar_case_k, al_sym("pairp")) || al_equal(xar_case_k, al_sym("stringp")) || al_equal(xar_case_k, al_sym("quote"))) {
+      return true;
+    } else if (al_equal(xar_case_k, al_sym("if"))) {
+      return (al_is_pair(al_tail(e)) &&
+        al_is_pair(al_tail(al_tail(e))) &&
+        xae_expr_no_tc_p(al_head(al_tail(al_tail(e)))) &&
+        (al_is_null(al_tail(al_tail(al_tail(e)))) ||
+          (al_is_pair(al_tail(al_tail(al_tail(e)))) &&
+            al_is_null(al_tail(al_tail(al_tail(al_tail(e))))) &&
+            xae_expr_no_tc_p(al_head(al_tail(al_tail(al_tail(e))))))));
+    } else {
+      return false;
+    }
+  }
+}
+
+/// True when the last expression of implicit progn `body` cannot tail-call a user closure.
+// local
+[[nodiscard]] bool xae_body_no_tc_p(auto body) {
+  if (!al_is_pair(body)) {
+    return true;
+  } else if (al_is_null(al_tail(body))) {
+    return xae_expr_no_tc_p(al_head(body));
+  } else {
+    return xae_body_no_tc_p(al_tail(body));
+  }
+}
+
+/// Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type,
+/// bit4=is-variadic, bit6=has-length-guards, bit7=body-no-tail-call (bit3=typed-lambda, bit5=shadows-hot-bi).
 [[nodiscard]] int64_t xae_clo_flags(auto reqs, auto ens, auto decs, auto ptypes, auto rt, int64_t rest_idx) {
   const auto f0 = (((!al_is_null(reqs)) || (!al_is_null(ens)) || (!al_is_null(decs))) ? int64_t{1} : int64_t{0});
   const auto f1 = al_if((!al_is_null(ptypes)), [&]() { return (f0 | int64_t{2}); }, [&]() { return f0; });
   const auto has_rt = ((!al_is_null(rt)) &&
     (al_equal(rt, "any") || al_equal(rt, "bool") || (!al_truthy(xae_pt_trivial_p(rt)))));
   const auto f2 = al_if(al_truthy(has_rt), [&]() { return (f1 | int64_t{4}); }, [&]() { return f1; });
-  if (rest_idx >= int64_t{0}) {
-    return (f2 | int64_t{16});
+  const auto f3 = al_if((rest_idx >= int64_t{0}), [&]() { return (f2 | int64_t{16}); }, [&]() { return f2; });
+  if (((!al_is_null(ptypes)) || al_truthy(has_rt)) &&
+    (al_truthy(xae_t21_sig_has_lin_p(ptypes, rt)) ||
+      al_truthy(xae_t12_any_lenvar_p(ptypes)) ||
+      al_truthy(xae_t12_lenvar_pt_p(rt)))) {
+    return (f3 | int64_t{64});
   } else {
-    return f2;
+    return f3;
   }
 }
 
@@ -877,6 +958,7 @@ using XaePred = std::function<bool(A)>;
 [[nodiscard]] XaeCallable xae_make_clo_trc(auto params, auto body, XaeLenv lenv, std::vector<AlVal> genv, auto name, auto reqs, auto ens, auto decs, auto ptypes, auto rt, int64_t rest_idx, auto caps) {
   const auto f0 = xae_clo_flags(reqs, ens, decs, ptypes, rt, rest_idx);
   const auto f1 = al_if((xae_any_hot_bi_p(params) || xae_lenv_has_hot_bi_p(lenv, nullptr)), [&]() { return (f0 | int64_t{32}); }, [&]() { return f0; });
+  const auto f2 = al_if(((!((f1 & int64_t{4}) == int64_t{0})) && xae_body_no_tc_p(body)), [&]() { return (f1 | int64_t{128}); }, [&]() { return f1; });
   const auto desc = std::vector<AlVal>{
     al_sym("xae-clo"),
     params,
@@ -889,7 +971,7 @@ using XaePred = std::function<bool(A)>;
     decs,
     ptypes,
     rt,
-    f1,
+    f2,
     rest_idx,
     caps,
   };
@@ -1189,11 +1271,13 @@ using XaePred = std::function<bool(A)>;
   return al_put(genv, int64_t{15}, nad);
 }
 
-/// Reads the running function's capability context (slot 18): the compiler's capability bitmask (`xa-cap-one-mask`)
-/// of the effects the running user function may perform, with bit 256 marking a `!dyn` trust region (see
-/// `xae-caps-narrow` in tools/eval/xa_eval_caps.aln). A fresh environment allows every capability.
+/// Reads the running function's capability context (slot 18) without `vec-get-or` overhead.
 [[nodiscard]] int64_t xae_genv_caps(std::vector<AlVal> genv) {
-  return al_vec_get_or(genv, int64_t{18}, xae_caps_all());
+  if (al_len(genv) > int64_t{18}) {
+    return al_at_c<18>(genv);
+  } else {
+    return int64_t{767};
+  }
 }
 
 /// Returns updated evaluator state with a replaced capability context.
@@ -1201,24 +1285,40 @@ using XaePred = std::function<bool(A)>;
   return al_put(genv, int64_t{18}, c);
 }
 
-/// Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
+/// Searches lexical bindings by symbol identity (4x unrolled to minimize loop calls on deeper frames).
 template <typename K = AlVal, typename V = AlVal>
 [[nodiscard]] AlVal xae_lenv_find(K sym, std::vector<std::pair<K, V>> lenv) {
   if (al_list_empty(lenv)) {
     return nullptr;
   } else {
-    const auto ent = al_head(lenv);
-    const auto rest = al_tail(lenv);
-    if (al_eq(al_head(ent), sym)) {
-      return ent;
-    } else if (al_list_empty(rest)) {
+    const auto e0 = al_head(lenv);
+    const auto r1 = al_tail(lenv);
+    if (al_eq(al_head(e0), sym)) {
+      return e0;
+    } else if (al_list_empty(r1)) {
       return nullptr;
     } else {
-      const auto next = al_head(rest);
-      if (al_eq(al_head(next), sym)) {
-        return next;
+      const auto e1 = al_head(r1);
+      const auto r2 = al_tail(r1);
+      if (al_eq(al_head(e1), sym)) {
+        return e1;
+      } else if (al_list_empty(r2)) {
+        return nullptr;
       } else {
-        return xae_lenv_find(sym, al_tail(rest));
+        const auto e2 = al_head(r2);
+        const auto r3 = al_tail(r2);
+        if (al_eq(al_head(e2), sym)) {
+          return e2;
+        } else if (al_list_empty(r3)) {
+          return nullptr;
+        } else {
+          const auto e3 = al_head(r3);
+          if (al_eq(al_head(e3), sym)) {
+            return e3;
+          } else {
+            return xae_lenv_find(sym, al_tail(r3));
+          }
+        }
       }
     }
   }
@@ -3478,15 +3578,18 @@ template <typename K = AlVal, typename V = AlVal>
   }
 }
 
-/// Serves (recv) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
+/// Serves (recv) directly via the host actor mailbox and TLS[65480] stash, clearing plain-maps since a raw struct may arrive.
 // effects: !actors
 [[nodiscard]] AlVal xae_recv_loop(auto genv) {
-  return xae_recv_raw_blocking(genv);
+  return xae_recv_raw_blocking(al_if(al_eq(al_at_c<17>(genv), al_sym("plain-maps")), [&]() { return al_put(genv, int64_t{17}, nullptr); }, [&]() { return genv; }));
 }
 
-/// Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
+/// Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash, clearing plain-maps for actor messages.
 // effects: !actors
 [[nodiscard]] AlVal xae_recv_timeout_loop(auto ms, auto genv) {
-  return xae_recv_raw_timeout(ms, genv);
+  return xae_recv_raw_timeout(
+    ms,
+    al_if(al_eq(al_at_c<17>(genv), al_sym("plain-maps")), [&]() { return al_put(genv, int64_t{17}, nullptr); }, [&]() { return genv; })
+  );
 }
 

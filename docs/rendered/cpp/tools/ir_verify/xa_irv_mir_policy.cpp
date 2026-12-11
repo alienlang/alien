@@ -308,8 +308,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -427,7 +426,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -552,7 +556,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] int64_t xav_amir_skip_lbl_idx(XaiInstVec imap, int64_t i, int64_t n);
 
 /// Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`).
-[[nodiscard]] bool xav_rt_strict_unpriv_p(std::vector<AlVal> rt_tbls) {
+[[nodiscard]] bool xav_rt_strict_unpriv_p(AlVal rt_tbls) {
   return (!(al_is_null(xav_rt_tbl(rt_tbls, int64_t{6}, nullptr))));
 }
 
@@ -567,7 +571,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
-[[nodiscard]] bool xav_rt_image_fpx_p(std::vector<AlVal> rt_tbls) {
+[[nodiscard]] bool xav_rt_image_fpx_p(AlVal rt_tbls) {
   return (!(al_is_null(xav_rt_tbl(rt_tbls, int64_t{7}, nullptr))));
 }
 
@@ -1115,7 +1119,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         {
           return (al_equal(lbl, "rt_w1d_in_nursery") ||
             al_equal(lbl, "rt_w1d_vec_writable") ||
-            al_equal(lbl, "rt_w1d_strbuf_writable"));
+            al_equal(lbl, "rt_w1d_strbuf_writable") ||
+            al_equal(lbl, "rt_w1d_hash_seed") ||
+            al_equal(lbl, "rt_w1d_u64_to_val") ||
+            al_equal(lbl, "rt_w1d_i64_to_val") ||
+            al_equal(lbl, "rt_w1d_val_to_low_u64"));
         }
         default: break;
       }
@@ -1282,13 +1290,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
-/// Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers matched by `xav-trap-label-p`.
+/// Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers and `pal_`/`lib_` sub-prefixes.
 // local
 [[nodiscard]] bool xav_amir_rt_callable_fast_p(std::string lbl) {
   if (xav_amir_rt_internal_err_p(lbl)) {
     return false;
   } else if (al_string_eq_at(lbl, int64_t{0}, "rt_b_")) {
-    return true;
+    return ((!(al_string_eq_at(lbl, int64_t{5}, "pal_"))) &&
+      (!(al_string_eq_at(lbl, int64_t{5}, "lib_"))));
   } else if (al_truthy(xav_trap_label_p(lbl))) {
     return true;
   } else if (al_string_eq_at(lbl, int64_t{0}, "rt_err_")) {
@@ -1296,7 +1305,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_string_eq_at(lbl, int64_t{0}, "rt_prim_")) {
     return true;
   } else if (al_string_eq_at(lbl, int64_t{0}, "rt_fbip_")) {
-    return true;
+    return ((!(al_string_eq_at(lbl, int64_t{8}, "pal_"))) &&
+      (!(al_string_eq_at(lbl, int64_t{8}, "lib_"))));
   } else if (al_string_eq_at(lbl, int64_t{0}, "rt_ffi_")) {
     return xav_amir_rt_ffi_allow_p(lbl);
   } else if (al_string_eq_at(lbl, int64_t{0}, "rt_acr_")) {
@@ -1369,13 +1379,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
         case int64_t{108}:
         {
-          return (al_string_eq_at(suf, int64_t{0}, "link") || al_string_eq_at(suf, int64_t{0}, "load"));
+          return (al_string_eq_at(suf, int64_t{0}, "link") ||
+            al_string_eq_at(suf, int64_t{0}, "load") ||
+            al_string_eq_at(suf, int64_t{0}, "lib_"));
         }
         case int64_t{109}:
         {
           return (al_string_eq_at(suf, int64_t{0}, "mmap_") ||
             al_string_eq_at(suf, int64_t{0}, "monitor") ||
-            al_string_eq_at(suf, int64_t{0}, "monotonic_"));
+            al_string_eq_at(suf, int64_t{0}, "monotonic_") ||
+            al_string_eq_at(suf, int64_t{0}, "make_pid"));
         }
         case int64_t{110}:
         {
@@ -1388,7 +1401,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_string_eq_at(suf, int64_t{0}, "pid_alive") ||
             al_string_eq_at(suf, int64_t{0}, "par_run") ||
             al_string_eq_at(suf, int64_t{0}, "pmap") ||
-            al_string_eq_at(suf, int64_t{0}, "pfold"));
+            al_string_eq_at(suf, int64_t{0}, "pfold") ||
+            al_string_eq_at(suf, int64_t{0}, "pal_"));
         }
         case int64_t{114}:
         {
@@ -1401,7 +1415,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_string_eq_at(suf, int64_t{0}, "spawn") ||
             al_string_eq_at(suf, int64_t{0}, "send") ||
             al_string_eq_at(suf, int64_t{0}, "self") ||
-            al_string_eq_at(suf, int64_t{0}, "sleep"));
+            al_string_eq_at(suf, int64_t{0}, "sleep") ||
+            al_string_eq_at(suf, int64_t{0}, "secret_slot_random"));
         }
         case int64_t{116}:
         {
@@ -1869,6 +1884,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_bytes_sha384") ||
         al_equal(nm, "rt_b_bytes_sha1") ||
         al_equal(nm, "rt_b_bytes_hmac_sha256_init") ||
+        al_equal(nm, "rt_b_bytes_sha256_midstate") ||
         al_equal(nm, "rt_b_bytes_keccak_f1600_4x")) {
         return int64_t{1};
       } else if (al_equal(nm, "rt_b_bytes_u32_at") ||
@@ -1923,7 +1939,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_bytes_keccak_sponge") ||
         al_equal(nm, "rt_b_bytes_keccak_xof4x")) {
         return int64_t{4};
-      } else if (al_equal(nm, "rt_b_bytes_blake2b_param")) {
+      } else if (al_equal(nm, "rt_b_bytes_blake2b_param") ||
+        al_equal(nm, "rt_b_bytes_sha256_from_midstate")) {
         return int64_t{5};
       } else {
         return int64_t{-1};
@@ -2142,7 +2159,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return int64_t{0};
       } else if (al_equal(nm, "rt_b_monotonic_ns")) {
         return int64_t{0};
-      } else if (al_equal(nm, "rt_b_map_put") || al_equal(nm, "rt_b_map_fold")) {
+      } else if (al_equal(nm, "rt_b_map_put") ||
+        al_equal(nm, "rt_b_map_fold") ||
+        al_equal(nm, "rt_b_map_get_id_sub") ||
+        al_equal(nm, "rt_b_map_get_str_sub")) {
         return int64_t{3};
       } else if (al_equal(nm, "rt_b_mapp") ||
         al_equal(nm, "rt_b_map_len") ||
@@ -2241,9 +2261,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       } else if (al_equal(nm, "rt_b_secret_slot_aead_seal_into") ||
         al_equal(nm, "rt_b_secret_slot_aead_open_into")) {
         return int64_t{6};
-      } else if (al_equal(nm, "rt_b_secret_slot_aead_seal") || al_equal(nm, "rt_b_secret_slot_aead_open")) {
+      } else if (al_equal(nm, "rt_b_secret_slot_aead_seal") ||
+        al_equal(nm, "rt_b_secret_slot_aead_open") ||
+        al_equal(nm, "rt_b_secret_slot_tls13_seal")) {
         return int64_t{5};
-      } else if (al_equal(nm, "rt_b_sys_fd_write_bytes") || al_equal(nm, "rt_b_secret_slot_hkdf_expand")) {
+      } else if (al_equal(nm, "rt_b_sys_fd_write_bytes") ||
+        al_equal(nm, "rt_b_secret_slot_hkdf_expand") ||
+        al_equal(nm, "rt_b_secret_slot_tls13_open")) {
         return int64_t{4};
       } else if (al_equal(nm, "rt_b_strbuf_push_slice")) {
         return int64_t{4};
@@ -2316,6 +2340,33 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     {
       if (al_equal(nm, "rt_b_uring_probe")) {
         return int64_t{0};
+      } else if (al_equal(nm, "rt_b_u64") ||
+        al_equal(nm, "rt_b_u64_to_i64") ||
+        al_equal(nm, "rt_b_u64_not") ||
+        al_equal(nm, "rt_b_u64_bswap")) {
+        return int64_t{1};
+      } else if (al_equal(nm, "rt_b_u64_add") ||
+        al_equal(nm, "rt_b_u64_sub") ||
+        al_equal(nm, "rt_b_u64_mul") ||
+        al_equal(nm, "rt_b_u64_mulhi") ||
+        al_equal(nm, "rt_b_u64_div") ||
+        al_equal(nm, "rt_b_u64_rem") ||
+        al_equal(nm, "rt_b_u64_add_carry") ||
+        al_equal(nm, "rt_b_u64_sub_borrow") ||
+        al_equal(nm, "rt_b_u64_and") ||
+        al_equal(nm, "rt_b_u64_or") ||
+        al_equal(nm, "rt_b_u64_xor") ||
+        al_equal(nm, "rt_b_u64_shl") ||
+        al_equal(nm, "rt_b_u64_shr") ||
+        al_equal(nm, "rt_b_u64_sar") ||
+        al_equal(nm, "rt_b_u64_rotl") ||
+        al_equal(nm, "rt_b_u64_rotr") ||
+        al_equal(nm, "rt_b_u64_eq") ||
+        al_equal(nm, "rt_b_u64_lt") ||
+        al_equal(nm, "rt_b_u64_le") ||
+        al_equal(nm, "rt_b_u64_gt") ||
+        al_equal(nm, "rt_b_u64_ge")) {
+        return int64_t{2};
       } else if (al_equal(nm, "rt_b_uring_open") || al_equal(nm, "rt_b_uring_close")) {
         return int64_t{1};
       } else if (al_equal(nm, "rt_b_uring_batch_pwrite_sync") ||
@@ -2807,6 +2858,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(tgt, "rt_w1d_in_nursery") ||
     al_equal(tgt, "rt_w1d_vec_writable") ||
     al_equal(tgt, "rt_w1d_strbuf_writable") ||
+    al_equal(tgt, "rt_w1d_hash_seed") ||
+    al_equal(tgt, "rt_w1d_u64_to_val") ||
+    al_equal(tgt, "rt_w1d_i64_to_val") ||
+    al_equal(tgt, "rt_w1d_val_to_low_u64") ||
     al_equal(tgt, "rt_f64_unbox") ||
     al_equal(tgt, "rt_i64_to_val") ||
     al_equal(tgt, "rt_u64_to_val") ||
@@ -2891,7 +2946,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// a function of the dump has its computed mask, any other callee (another unit, never verified here) every GPR but
 /// rsp/rbp/r12/r13 (53199, fail closed).
 // local
-[[nodiscard]] int64_t xav_amir_user_callee_mask(auto tgt, std::vector<AlVal> rt_tbls) {
+[[nodiscard]] int64_t xav_amir_user_callee_mask(auto tgt, AlVal rt_tbls) {
   const auto amap = xav_rt_tbl(rt_tbls, int64_t{7}, nullptr);
   if ((!al_is_null(amap)) && al_has(amap, tgt)) {
     return al_narrow<int64_t>(al_get(amap, tgt));
@@ -3043,6 +3098,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 // local
 [[nodiscard]] int64_t xav_amir_rt_val_arg_n(std::string tgt) {
   if (al_equal(tgt, "rt_err_i64_val") ||
+    al_equal(tgt, "rt_w1d_val_to_low_u64") ||
     al_equal(tgt, "rt_neg") ||
     al_equal(tgt, "rt_f64_unbox") ||
     al_equal(tgt, "rt_val_to_i64") ||
@@ -3129,6 +3185,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{105}:
         {
           if (al_equal(tgt, "rt_b_int") ||
+            al_equal(tgt, "rt_b_i64_bit_raw") ||
             al_equal(tgt, "rt_b_i64_vecp") ||
             al_equal(tgt, "rt_b_i64_vec_len") ||
             al_equal(tgt, "rt_b_i32_vecp") ||
@@ -3159,6 +3216,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             return int64_t{1};
           } else if (al_equal(tgt, "rt_b_map_get") ||
             al_equal(tgt, "rt_b_map_has") ||
+            al_equal(tgt, "rt_b_map_get_raw") ||
+            al_equal(tgt, "rt_b_map_has_raw") ||
+            al_equal(tgt, "rt_b_map_get_sym_raw") ||
+            al_equal(tgt, "rt_b_map_has_sym_raw") ||
             al_equal(tgt, "rt_b_map_del") ||
             al_equal(tgt, "rt_b_map_merge") ||
             al_equal(tgt, "rt_b_member")) {
@@ -3236,8 +3297,35 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
         case int64_t{117}:
         {
-          if (al_equal(tgt, "rt_b_u8_vecp") || al_equal(tgt, "rt_b_u8_vec_len")) {
+          if (al_equal(tgt, "rt_b_u8_vecp") ||
+            al_equal(tgt, "rt_b_u8_vec_len") ||
+            al_equal(tgt, "rt_b_u64") ||
+            al_equal(tgt, "rt_b_u64_to_i64") ||
+            al_equal(tgt, "rt_b_u64_not") ||
+            al_equal(tgt, "rt_b_u64_bswap")) {
             return int64_t{1};
+          } else if (al_equal(tgt, "rt_b_u64_add") ||
+            al_equal(tgt, "rt_b_u64_sub") ||
+            al_equal(tgt, "rt_b_u64_mul") ||
+            al_equal(tgt, "rt_b_u64_mulhi") ||
+            al_equal(tgt, "rt_b_u64_div") ||
+            al_equal(tgt, "rt_b_u64_rem") ||
+            al_equal(tgt, "rt_b_u64_add_carry") ||
+            al_equal(tgt, "rt_b_u64_sub_borrow") ||
+            al_equal(tgt, "rt_b_u64_and") ||
+            al_equal(tgt, "rt_b_u64_or") ||
+            al_equal(tgt, "rt_b_u64_xor") ||
+            al_equal(tgt, "rt_b_u64_shl") ||
+            al_equal(tgt, "rt_b_u64_shr") ||
+            al_equal(tgt, "rt_b_u64_sar") ||
+            al_equal(tgt, "rt_b_u64_rotl") ||
+            al_equal(tgt, "rt_b_u64_rotr") ||
+            al_equal(tgt, "rt_b_u64_eq") ||
+            al_equal(tgt, "rt_b_u64_lt") ||
+            al_equal(tgt, "rt_b_u64_le") ||
+            al_equal(tgt, "rt_b_u64_gt") ||
+            al_equal(tgt, "rt_b_u64_ge")) {
+            return int64_t{2};
           } else {
             return int64_t{0};
           }
@@ -3282,7 +3370,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
 /// frame-pointer, call-clobbered-dead and raw-in-val-arg rules (with audited exceptions for `rt_alloc_clo`,
 /// `rt_tail_guard`, `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers).
-[[nodiscard]] std::string xav_amir_call_prov_err(int64_t op, auto tgt, XaiAmirSt st, std::vector<AlVal> rt_tbls, std::string fn_name, int64_t idx) {
+[[nodiscard]] std::string xav_amir_call_prov_err(int64_t op, auto tgt, XaiAmirSt st, AlVal rt_tbls, std::string fn_name, int64_t idx) {
   const auto fpm = al_at_c<10>(st);
   const auto dm = xav_cd_dead(al_at_c<13>(st));
   const auto clean = al_and(xav_fpm_bare_p(fpm), [&]() -> AlVal { return (dm == int64_t{0}); });
@@ -3908,7 +3996,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// callee's live-on-entry mask when the same-block `lea-rip r11` names a user function, rax/rdi/rsi for the rt_b_apply
 /// and rt_b_funcall dispatchers, otherwise rax/r10 plus the closure arity proven by a `(2 r clo 12) (10 r K)` check, all
 /// six SysV arguments when unproven) must not be a call-clobbered dead register (r11 itself is checked as an argument).
-[[nodiscard]] std::string xav_amir_tg_clob_err(XaiAmirSt st, XaiInstVec imap, std::vector<AlVal> rt_tbls, std::string fn_name, int64_t idx) {
+[[nodiscard]] std::string xav_amir_tg_clob_err(XaiAmirSt st, XaiInstVec imap, AlVal rt_tbls, std::string fn_name, int64_t idx) {
   const auto c0 = xav_cd_dead(al_at_c<13>(st));
   if (c0 == int64_t{0}) {
     return "";
@@ -5527,7 +5615,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// by xav-amir-compute-interproc): a closure body that takes its captured values from the closure in r10. A function of
 /// another unit is verified there, against the same rule for its own callers.
 // local
-[[nodiscard]] bool xav_amir_env_reader_p(auto lbl, std::vector<AlVal> rt_tbls) {
+[[nodiscard]] bool xav_amir_env_reader_p(auto lbl, AlVal rt_tbls) {
   const auto amap = xav_rt_tbl(rt_tbls, int64_t{7}, nullptr);
   return (al_is_str(lbl) &&
     (!al_is_null(amap)) &&
@@ -5632,7 +5720,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// transfer through an exact entry address (E, resolved to its same-block lea-rip by xav-amir-lrip-src, unresolved
 /// while the dump has a reader: fail closed), except a self transfer whose r10 is still its entry closure (EN).
 /// Also verifies that `rt_f16_widen_v`'s `half` selector in `rsi` is proven in `{0, 1}`.
-[[nodiscard]] std::string xav_amir_cfi_env_err(std::vector<AlVal> ins, XaiAmirSt st, XaiInstVec imap, std::vector<AlVal> rt_tbls, int64_t idx, std::string fn_name) {
+[[nodiscard]] std::string xav_amir_cfi_env_err(std::vector<AlVal> ins, XaiAmirSt st, XaiInstVec imap, AlVal rt_tbls, int64_t idx, std::string fn_name) {
   const auto op = al_head(ins);
   const auto tgt = [&]() -> AlVal {
     if ((op == int64_t{7}) || (op == int64_t{8}) || (op == int64_t{9})) {
@@ -5754,7 +5842,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
 /// define (but in Tier A another unit's export) fail closed.
 // local
-[[nodiscard]] std::string xav_amir_alloc_clo_err(XaiAmirSt st, XaiInstVec imap, int64_t idx, std::vector<AlVal> rt_tbls) {
+[[nodiscard]] std::string xav_amir_alloc_clo_err(XaiAmirSt st, XaiInstVec imap, int64_t idx, AlVal rt_tbls) {
   if (!(xav_cfi_has_p(al_at_c<14>(st), int64_t{32}, int64_t{7}))) {
     return "";
   } else {

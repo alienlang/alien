@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 65 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -237,6 +237,12 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   }
 }
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -287,8 +293,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -387,7 +392,12 @@ template <typename C, typename I, typename D> inline auto al_vec_get_or(const C&
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -442,6 +452,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+inline std::string al_string_downcase(std::string s) {
+  for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
+  return s;
+}
 template <typename C> inline std::string al_bytes_concat(const C& xs) {
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
     std::string out; for (const auto& s : xs) out += al_str(s); return out;
@@ -473,7 +487,9 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 [[nodiscard]] AlVal xaf_guard_lead_shebang(std::string sb_pfx, auto items);
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xaf_stream_prescan(std::string src, int64_t i, int64_t n, std::vector<std::vector<AlVal>> decls, AlMap ldefs, bool has_uq);
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xaf_checked_out(std::string sb_pfx, std::string out);
+[[nodiscard]] std::vector<std::vector<AlVal>> xaf_ind_gap_edits(std::string src, int64_t i, int64_t end, int64_t target, int64_t pd, std::vector<std::vector<AlVal>> acc);
 [[nodiscard]] std::vector<std::vector<AlVal>> xaf_ind_body_edits(std::string src, std::vector<AlVal> nd, int64_t ncol, int64_t pd, bool top_p);
+[[nodiscard]] std::vector<std::vector<AlVal>> xaf_ind_top_edits(std::string src, std::vector<AlVal> nd);
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xaf_format_flatten(std::string src, std::vector<AlVal> flags);
 
 /// Scan string literal state across [i, end)
@@ -1253,46 +1269,159 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
+/// Skip a balanced S-expression starting with `depth >= 1`, returning `(values 'fb p)` early if it passes `limit`.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal> xaf_raw_skip_balanced_lim(std::string src, int64_t i, int64_t n, int64_t limit, int64_t depth) {
+  if (i >= n) {
+    return std::make_tuple(nullptr, n);
+  } else {
+    const auto c0 = al_at(src, i);
+    const auto p = [&]() -> AlVal {
+      if ((c0 == int64_t{41}) || (c0 == int64_t{40})) {
+        return i;
+      } else if (c0 == int64_t{32}) {
+        const auto j = al_fx_add(i, int64_t{1});
+        if ((j < n) &&
+          al_truthy([&]() -> AlVal {
+            const auto c1 = al_at(src, j);
+            return ((c1 > int64_t{32}) && (!(c1 == int64_t{59})));
+          }())) {
+          return j;
+        } else {
+          return xaf_raw_skip_ws(src, j, n);
+        }
+      } else if ((c0 > int64_t{32}) && (!(c0 == int64_t{59}))) {
+        return i;
+      } else {
+        return xaf_raw_skip_ws(src, i, n);
+      }
+    }();
+    if (p >= n) {
+      return std::make_tuple(nullptr, n);
+    } else if (p > limit) {
+      return std::make_tuple(al_sym("fb"), p);
+    } else {
+      const auto c = al_at(src, p);
+      if (c == int64_t{41}) {
+        if (depth <= int64_t{1}) {
+          return std::make_tuple(true, al_fx_add(p, int64_t{1}));
+        } else {
+          return xaf_raw_skip_balanced_lim(
+            src,
+            al_fx_add(p, int64_t{1}),
+            n,
+            limit,
+            al_fx_sub(depth, int64_t{1})
+          );
+        }
+      } else if (c == int64_t{40}) {
+        return xaf_raw_skip_balanced_lim(
+          src,
+          al_fx_add(p, int64_t{1}),
+          n,
+          limit,
+          al_fx_add(depth, int64_t{1})
+        );
+      } else if ((c == int64_t{35}) &&
+        (al_fx_add(p, int64_t{1}) < n) &&
+        (al_at(src, al_fx_add(p, int64_t{1})) == int64_t{40})) {
+        return xaf_raw_skip_balanced_lim(
+          src,
+          al_fx_add(p, int64_t{2}),
+          n,
+          limit,
+          al_fx_add(depth, int64_t{1})
+        );
+      } else if ((c == int64_t{34}) || (c == int64_t{124})) {
+        const auto [ok, end_pos, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, c, int64_t{-1});
+        if (al_is_null(ok)) {
+          return std::make_tuple(nullptr, n);
+        } else {
+          return xaf_raw_skip_balanced_lim(src, end_pos, n, limit, depth);
+        }
+      } else if ((c == int64_t{39}) || (c == int64_t{96})) {
+        return xaf_raw_skip_balanced_lim(src, al_fx_add(p, int64_t{1}), n, limit, depth);
+      } else if (c == int64_t{44}) {
+        const auto step = (((al_fx_add(p, int64_t{1}) < n) && (al_at(src, al_fx_add(p, int64_t{1})) == int64_t{64})) ? int64_t{2} : int64_t{1});
+        return xaf_raw_skip_balanced_lim(src, al_fx_add(p, step), n, limit, depth);
+      } else {
+        const auto end = al_bytes_scan_atom(src, p);
+        return xaf_raw_skip_balanced_lim(
+          src,
+          al_if((end <= p), [&]() { return al_fx_add(p, int64_t{1}); }, [&]() { return end; }),
+          n,
+          limit,
+          depth
+        );
+      }
+    }
+  }
+}
+
 /// Skip a balanced S-expression starting with `depth >= 1` after `(` or `#(`, returning `(values ok next-pos)` without CST allocation.
 // local
 [[nodiscard]] std::tuple<AlVal, AlVal> xaf_raw_skip_balanced(std::string src, int64_t i, int64_t n, int64_t depth) {
-  const auto p = xaf_raw_skip_ws(src, i, n);
-  if (p >= n) {
+  if (i >= n) {
     return std::make_tuple(nullptr, n);
   } else {
-    const auto c = al_at(src, p);
-    if (c == int64_t{41}) {
-      if (depth <= int64_t{1}) {
-        return std::make_tuple(true, al_fx_add(p, int64_t{1}));
+    const auto c0 = al_at(src, i);
+    const auto p = [&]() -> AlVal {
+      if ((c0 == int64_t{41}) || (c0 == int64_t{40})) {
+        return i;
+      } else if (c0 == int64_t{32}) {
+        const auto j = al_fx_add(i, int64_t{1});
+        if ((j < n) &&
+          al_truthy([&]() -> AlVal {
+            const auto c1 = al_at(src, j);
+            return ((c1 > int64_t{32}) && (!(c1 == int64_t{59})));
+          }())) {
+          return j;
+        } else {
+          return xaf_raw_skip_ws(src, j, n);
+        }
+      } else if ((c0 > int64_t{32}) && (!(c0 == int64_t{59}))) {
+        return i;
       } else {
-        return xaf_raw_skip_balanced(src, al_fx_add(p, int64_t{1}), n, al_fx_sub(depth, int64_t{1}));
+        return xaf_raw_skip_ws(src, i, n);
       }
-    } else if (c == int64_t{40}) {
-      return xaf_raw_skip_balanced(src, al_fx_add(p, int64_t{1}), n, al_fx_add(depth, int64_t{1}));
-    } else if ((c == int64_t{35}) &&
-      (al_fx_add(p, int64_t{1}) < n) &&
-      (al_at(src, al_fx_add(p, int64_t{1})) == int64_t{40})) {
-      return xaf_raw_skip_balanced(src, al_fx_add(p, int64_t{2}), n, al_fx_add(depth, int64_t{1}));
-    } else if ((c == int64_t{34}) || (c == int64_t{124})) {
-      const auto [ok, end_pos, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, c, int64_t{0});
-      if (al_is_null(ok)) {
-        return std::make_tuple(nullptr, n);
-      } else {
-        return xaf_raw_skip_balanced(src, end_pos, n, depth);
-      }
-    } else if ((c == int64_t{39}) || (c == int64_t{96})) {
-      return xaf_raw_skip_balanced(src, al_fx_add(p, int64_t{1}), n, depth);
-    } else if (c == int64_t{44}) {
-      const auto step = (((al_fx_add(p, int64_t{1}) < n) && (al_at(src, al_fx_add(p, int64_t{1})) == int64_t{64})) ? int64_t{2} : int64_t{1});
-      return xaf_raw_skip_balanced(src, al_fx_add(p, step), n, depth);
+    }();
+    if (p >= n) {
+      return std::make_tuple(nullptr, n);
     } else {
-      const auto end = al_bytes_scan_atom(src, p);
-      return xaf_raw_skip_balanced(
-        src,
-        al_if((end <= p), [&]() { return al_fx_add(p, int64_t{1}); }, [&]() { return end; }),
-        n,
-        depth
-      );
+      const auto c = al_at(src, p);
+      if (c == int64_t{41}) {
+        if (depth <= int64_t{1}) {
+          return std::make_tuple(true, al_fx_add(p, int64_t{1}));
+        } else {
+          return xaf_raw_skip_balanced(src, al_fx_add(p, int64_t{1}), n, al_fx_sub(depth, int64_t{1}));
+        }
+      } else if (c == int64_t{40}) {
+        return xaf_raw_skip_balanced(src, al_fx_add(p, int64_t{1}), n, al_fx_add(depth, int64_t{1}));
+      } else if ((c == int64_t{35}) &&
+        (al_fx_add(p, int64_t{1}) < n) &&
+        (al_at(src, al_fx_add(p, int64_t{1})) == int64_t{40})) {
+        return xaf_raw_skip_balanced(src, al_fx_add(p, int64_t{2}), n, al_fx_add(depth, int64_t{1}));
+      } else if ((c == int64_t{34}) || (c == int64_t{124})) {
+        const auto [ok, end_pos, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, c, int64_t{-1});
+        if (al_is_null(ok)) {
+          return std::make_tuple(nullptr, n);
+        } else {
+          return xaf_raw_skip_balanced(src, end_pos, n, depth);
+        }
+      } else if ((c == int64_t{39}) || (c == int64_t{96})) {
+        return xaf_raw_skip_balanced(src, al_fx_add(p, int64_t{1}), n, depth);
+      } else if (c == int64_t{44}) {
+        const auto step = (((al_fx_add(p, int64_t{1}) < n) && (al_at(src, al_fx_add(p, int64_t{1})) == int64_t{64})) ? int64_t{2} : int64_t{1});
+        return xaf_raw_skip_balanced(src, al_fx_add(p, step), n, depth);
+      } else {
+        const auto end = al_bytes_scan_atom(src, p);
+        return xaf_raw_skip_balanced(
+          src,
+          al_if((end <= p), [&]() { return al_fx_add(p, int64_t{1}); }, [&]() { return end; }),
+          n,
+          depth
+        );
+      }
     }
   }
 }
@@ -1314,7 +1443,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       (al_at(src, al_fx_add(p, int64_t{1})) == int64_t{40})) {
       return xaf_raw_skip_balanced(src, al_fx_add(p, int64_t{2}), n, int64_t{1});
     } else if ((c == int64_t{34}) || (c == int64_t{124})) {
-      const auto [ok, end_pos, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, c, int64_t{0});
+      const auto [ok, end_pos, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, c, int64_t{-1});
       if (al_is_null(ok)) {
         return std::make_tuple(nullptr, n);
       } else {
@@ -1393,14 +1522,14 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
         return xaf_scan_uq_and_skip(src, end, n, depth, false, has_uq);
       }
     } else if (c == int64_t{34}) {
-      const auto [ok, end, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, int64_t{34}, int64_t{0});
+      const auto [ok, end, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, int64_t{34}, int64_t{-1});
       if (al_is_null(ok)) {
         return std::make_tuple(nullptr, n, has_uq);
       } else {
         return xaf_scan_uq_and_skip(src, end, n, depth, false, has_uq);
       }
     } else if (c == int64_t{124}) {
-      const auto [ok, end, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, int64_t{124}, int64_t{0});
+      const auto [ok, end, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, int64_t{124}, int64_t{-1});
       if (al_is_null(ok)) {
         return std::make_tuple(nullptr, n, has_uq);
       } else {
@@ -1432,11 +1561,11 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
         if (has_uq) {
           return true;
         } else if ((c == int64_t{33}) && (al_fx_sub(end, p) > int64_t{1})) {
-          return (!(al_truthy(xaf_cap_sym_p(xaf_fast_downcase(al_sub(src, p, end))))));
+          return (!(al_truthy(xaf_cap_sym_p(al_string_downcase(al_sub(src, p, end))))));
         } else if (at_head &&
           (al_fx_sub(end, p) == int64_t{6}) &&
           ((c == int64_t{105}) || (c == int64_t{73}))) {
-          return al_equal(xaf_fast_downcase(al_sub(src, p, end)), "import");
+          return al_equal(al_string_downcase(al_sub(src, p, end)), "import");
         } else {
           return nullptr;
         }
@@ -1472,7 +1601,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
         (c == int64_t{44})) {
         return nullptr;
       } else if (c == int64_t{124}) {
-        const auto [ok, end, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, int64_t{124}, int64_t{0});
+        const auto [ok, end, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, int64_t{124}, int64_t{-1});
         if (al_truthy(ok)) {
           return xaf_bar_low(al_sub(src, p, end));
         } else {
@@ -1481,11 +1610,12 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       } else {
         const auto end = al_bytes_scan_atom(src, p);
         const auto raw = al_sub(src, p, end);
-        if (((c == int64_t{45}) || (c == int64_t{43}) || ((c >= int64_t{48}) && (c <= int64_t{57}))) &&
+        if ((c <= int64_t{57}) &&
+          ((c >= int64_t{48}) || (c == int64_t{45}) || (c == int64_t{43})) &&
           al_truthy(xaf_atom_is_num_p(raw))) {
           return nullptr;
         } else {
-          return xaf_fast_downcase(raw);
+          return al_string_downcase(raw);
         }
       }
     }
@@ -1520,18 +1650,34 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 /// Skip a non-declaration list, confirming the first suspected unique type or import against exact CST syntax.
 // local
 [[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xaf_prescan_list_body(std::string src, int64_t start, int64_t body, int64_t n, std::vector<std::vector<AlVal>> decls, AlMap ldefs, bool has_uq, bool scan_uq) {
-  const auto [ok, end, found_uq] = xaf_scan_uq_and_skip(src, body, n, int64_t{1}, false, scan_uq);
-  if (al_is_null(ok)) {
-    return std::make_tuple(al_sym("err"), nullptr, ldefs, has_uq);
-  } else if ((!has_uq) && al_truthy(found_uq)) {
-    const auto cf = xaf_stream_confirm_uq(src, start, n);
-    if (al_eq(cf, al_sym("err"))) {
+  if (scan_uq) {
+    const auto [ok, end] = xaf_raw_skip_balanced(src, body, n, int64_t{1});
+    if (al_is_null(ok)) {
       return std::make_tuple(al_sym("err"), nullptr, ldefs, has_uq);
+    } else if (!has_uq) {
+      const auto cf = xaf_stream_confirm_uq(src, start, n);
+      if (al_eq(cf, al_sym("err"))) {
+        return std::make_tuple(al_sym("err"), nullptr, ldefs, has_uq);
+      } else {
+        return xaf_stream_prescan(src, end, n, decls, ldefs, al_eq(cf, al_sym("yes")));
+      }
     } else {
-      return xaf_stream_prescan(src, end, n, decls, ldefs, al_eq(cf, al_sym("yes")));
+      return xaf_stream_prescan(src, end, n, decls, ldefs, true);
     }
   } else {
-    return xaf_stream_prescan(src, end, n, decls, ldefs, has_uq);
+    const auto [ok, end, found_uq] = xaf_scan_uq_and_skip(src, body, n, int64_t{1}, false, false);
+    if (al_is_null(ok)) {
+      return std::make_tuple(al_sym("err"), nullptr, ldefs, has_uq);
+    } else if ((!has_uq) && al_truthy(found_uq)) {
+      const auto cf = xaf_stream_confirm_uq(src, start, n);
+      if (al_eq(cf, al_sym("err"))) {
+        return std::make_tuple(al_sym("err"), nullptr, ldefs, has_uq);
+      } else {
+        return xaf_stream_prescan(src, end, n, decls, ldefs, al_eq(cf, al_sym("yes")));
+      }
+    } else {
+      return xaf_stream_prescan(src, end, n, decls, ldefs, has_uq);
+    }
   }
 }
 
@@ -1571,14 +1717,14 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
         return xaf_stream_prescan(src, end, n, decls, ldefs, has_uq);
       }
     } else if (c == int64_t{34}) {
-      const auto [ok, end, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, int64_t{34}, int64_t{0});
+      const auto [ok, end, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, int64_t{34}, int64_t{-1});
       if (al_is_null(ok)) {
         return std::make_tuple(al_sym("err"), nullptr, ldefs, has_uq);
       } else {
         return xaf_stream_prescan(src, end, n, decls, ldefs, has_uq);
       }
     } else if (c == int64_t{124}) {
-      const auto [ok, end, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, int64_t{124}, int64_t{0});
+      const auto [ok, end, _ls] = xaf_skip_lit_loop(src, al_fx_add(p, int64_t{1}), n, int64_t{124}, int64_t{-1});
       if (al_is_null(ok)) {
         return std::make_tuple(al_sym("err"), nullptr, ldefs, has_uq);
       } else {
@@ -1617,12 +1763,12 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
         } else {
           const auto hend = al_bytes_scan_atom(src, hp);
           const auto hlen = al_fx_sub(hend, hp);
-          const auto hn = xaf_fast_downcase(al_sub(src, hp, hend));
+          const auto hn = al_string_downcase(al_sub(src, hp, hend));
           if (al_equal(hn, "module")) {
-            const auto [ok, end] = xaf_raw_skip_balanced(src, hend, n, int64_t{1});
+            const auto [ok, end] = xaf_raw_skip_balanced_lim(src, hend, n, al_fx_add(p, al_shr(n, int64_t{2})), int64_t{1});
             if (al_is_null(ok)) {
               return std::make_tuple(al_sym("err"), nullptr, ldefs, has_uq);
-            } else if (al_fx_mul(al_fx_sub(end, p), int64_t{4}) > n) {
+            } else if (al_eq(ok, al_sym("fb")) || (al_fx_mul(al_fx_sub(end, p), int64_t{4}) > n)) {
               return std::make_tuple(al_sym("fallback"), nullptr, ldefs, has_uq);
             } else {
               return xaf_prescan_decl(src, p, n, decls, ldefs, has_uq);
@@ -1665,7 +1811,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
         [&]() -> AlVal {
           return ((c == int64_t{33}) &&
             (al_fx_sub(end, p) > int64_t{1}) &&
-            (!(al_truthy(xaf_cap_sym_p(xaf_fast_downcase(al_sub(src, p, end)))))));
+            (!(al_truthy(xaf_cap_sym_p(al_string_downcase(al_sub(src, p, end)))))));
         }
       );
       return xaf_stream_prescan(src, end, n, decls, ldefs, al_truthy(nuq));
@@ -1673,19 +1819,27 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
-/// Pass 2 of streaming formatter: parse and check one top-level form at a time inside its own small arena.
+/// Pass 2 of streaming formatter: parse, check structural indentation (when `chk-ind`), and check flattening one top-level form at a time inside its own arena.
 // local
-[[nodiscard]] AlSym xaf_stream_check_loop(std::string src, int64_t pos, int64_t n, int64_t ls, AlMap b0, std::vector<AlVal> flags) {
+[[nodiscard]] AlSym xaf_stream_check_loop(std::string src, int64_t pos, int64_t n, int64_t ls, AlMap b0, std::vector<AlVal> flags, bool chk_ind) {
   const auto step = [&]() -> AlVal {
     // with-arena
     const auto [st, it, next_pos, next_ls] = xaf_parse_one_loop(src, pos, n, ls, nullptr, nullptr, nullptr);
     if (al_eq(st, al_sym("eof"))) {
-      return std::vector<AlVal>{al_sym("eof"), next_pos, next_ls};
+      if (chk_ind && (!(al_list_empty(xaf_ind_gap_edits(src, pos, n, int64_t{0}, int64_t{0}, {}))))) {
+        return std::vector<AlVal>{al_sym("changed"), next_pos, next_ls};
+      } else {
+        return std::vector<AlVal>{al_sym("eof"), next_pos, next_ls};
+      }
     } else if (al_eq(st, al_sym("err"))) {
       return std::vector<AlVal>{al_sym("err"), int64_t{0}, int64_t{0}};
     } else {
       const auto nd = xaf_item_node(it);
-      if (al_equal(xaf_list_head_low(nd), "type")) {
+      if (chk_ind &&
+        ((!(al_list_empty(xaf_ind_gap_edits(src, pos, xaf_node_start(nd), int64_t{0}, int64_t{0}, {})))) ||
+          (!(al_list_empty(xaf_ind_top_edits(src, nd)))))) {
+        return std::vector<AlVal>{al_sym("changed"), next_pos, next_ls};
+      } else if (al_equal(xaf_list_head_low(nd), "type")) {
         const auto [chg, _nd2] = xaf_xform_type_decl_node(nd, b0, flags);
         return std::vector<AlVal>{
           (al_truthy(chg) ? al_sym("changed") : al_sym("ok")),
@@ -1704,7 +1858,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }();
   const auto st = al_at_c<0>(step);
   if (al_eq(st, al_sym("ok"))) {
-    return xaf_stream_check_loop(src, al_at_c<1>(step), n, al_at_c<2>(step), b0, flags);
+    return xaf_stream_check_loop(src, al_at_c<1>(step), n, al_at_c<2>(step), b0, flags, chk_ind);
   } else if (al_eq(st, al_sym("eof"))) {
     return al_sym("clean");
   } else if (al_eq(st, al_sym("changed"))) {
@@ -1851,20 +2005,37 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
+/// Return column of `pos` when only horizontal whitespace precedes it on its line, or -1 otherwise.
+// local
+[[nodiscard]] int64_t xaf_ind_lead_col_loop(std::string src, int64_t i, int64_t pos) {
+  if (i <= int64_t{0}) {
+    return pos;
+  } else if (al_at(src, al_fx_sub(i, int64_t{1})) == int64_t{10}) {
+    return al_fx_sub(pos, i);
+  } else if (xaf_ind_hws_p(al_at(src, al_fx_sub(i, int64_t{1})))) {
+    return xaf_ind_lead_col_loop(src, al_fx_sub(i, int64_t{1}), pos);
+  } else {
+    return int64_t{-1};
+  }
+}
+
 /// Shift spans for the line-leading `;` comments in the gap [i, end) between items: each moves to `target` unless the
-/// shift `pd` of the enclosing span already puts it there.
+/// shift `pd` of the enclosing span already puts it there. Uses bounded SIMD scan to skip comment-free gaps immediately.
 // local
 [[nodiscard]] std::vector<std::vector<AlVal>> xaf_ind_gap_edits(std::string src, int64_t i, int64_t end, int64_t target, int64_t pd, std::vector<std::vector<AlVal>> acc) {
-  const auto p = xaf_ind_skip_hws(src, i, end);
-  if (p >= end) {
-    return al_reverse(acc);
-  } else if (!(al_at(src, p) == int64_t{59})) {
-    return xaf_ind_gap_edits(src, al_fx_add(p, int64_t{1}), end, target, pd, acc);
+  const auto p = bytes_find_byte_in(src, i, end, int64_t{59});
+  if (p < int64_t{0}) {
+    if (al_list_empty(acc)) {
+      return {};
+    } else {
+      return al_reverse(acc);
+    }
   } else {
-    const auto nl = al_bytes_find_byte(src, p, int64_t{10});
-    const auto eol = al_if(((nl < int64_t{0}) || (nl > end)), [&]() { return end; }, [&]() { return nl; });
-    const auto delta = al_fx_sub(target, al_fx_sub(p, al_fx_add(xaf_find_last_nl(src, al_fx_sub(p, int64_t{1})), int64_t{1})));
-    const auto rec = ((!(delta == pd)) && xaf_ind_lead_p(src, p));
+    const auto nl = bytes_find_byte_in(src, p, end, int64_t{10});
+    const auto eol = al_if((nl < int64_t{0}), [&]() { return end; }, [&]() { return nl; });
+    const auto col = xaf_ind_lead_col_loop(src, p, p);
+    const auto delta = al_fx_sub(target, col);
+    const auto rec = ((col >= int64_t{0}) && (!(delta == pd)));
     return xaf_ind_gap_edits(
       src,
       eol,
@@ -2118,9 +2289,25 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
   }
 }
 
-/// Public formatting pipeline: canonicalize structural indentation (Section 5c), then flatten the result, so `-i`,
-/// stdout and `--check` all compare against the same text; "changed" means exactly that the output bytes differ.
-[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xaf_format_source(std::string src, std::vector<AlVal> flags) {
+/// Check whether every top-level item and comment gap in already-parsed `items` already conforms to structural indentation.
+// local
+[[nodiscard]] bool xaf_ind_items_clean_p(std::string src, int64_t pos, int64_t n, std::vector<std::vector<AlVal>> items) {
+  if (al_list_empty(items)) {
+    return al_list_empty(xaf_ind_gap_edits(src, pos, n, int64_t{0}, int64_t{0}, {}));
+  } else {
+    const auto nd = xaf_item_node(al_head(items));
+    if ((!(al_list_empty(xaf_ind_gap_edits(src, pos, xaf_node_start(nd), int64_t{0}, int64_t{0}, {})))) ||
+      (!(al_list_empty(xaf_ind_top_edits(src, nd))))) {
+      return false;
+    } else {
+      return xaf_ind_items_clean_p(src, xaf_node_end(nd), n, al_tail(items));
+    }
+  }
+}
+
+/// Full two-phase fallback: canonicalize structural indentation, then flatten the normalized text.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xaf_format_source_slow(std::string src, std::vector<AlVal> flags) {
   const auto norm = xaf_indent_normalize(src);
   if (al_eq(norm, al_sym("drift"))) {
     return std::make_tuple(nullptr, "internal error: indentation normalization would change the program (scanner/reader disagreement)", nullptr);
@@ -2132,6 +2319,70 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       return std::make_tuple(ok, chg, out);
     } else {
       return std::make_tuple(true, (!(al_equal(src, out))), out);
+    }
+  }
+}
+
+/// Single-parse fast path for small or `--fold-macros` inputs: check indentation on the parsed CST before formatting.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xaf_format_source_small(std::string src, std::vector<AlVal> flags) {
+  const auto n = al_len(src);
+  const auto sb_end = xaf_shebang_end(src);
+  const auto start = al_if(((sb_end > int64_t{0}) && (al_at(src, al_fx_sub(sb_end, int64_t{1})) == int64_t{10})), [&]() { return al_fx_sub(sb_end, int64_t{1}); }, [&]() { return sb_end; });
+  const auto res = [&]() -> AlVal {
+    // with-arena
+    const auto [ok, items, trail] = xaf_parse_cst(src);
+    if (al_is_null(ok)) {
+      return std::vector<AlVal>{al_sym("parse-err"), items, nullptr};
+    } else if (!(xaf_ind_items_clean_p(src, start, n, items))) {
+      return std::vector<AlVal>{al_sym("ind-dirty"), nullptr, nullptr};
+    } else {
+      const auto [fok, chg, out] = xaf_format_parsed(src, flags, items, trail);
+      return std::vector<AlVal>{fok, chg, out};
+    }
+  }();
+  if (al_eq(al_at_c<0>(res), al_sym("ind-dirty"))) {
+    return xaf_format_source_slow(src, flags);
+  } else if (al_eq(al_at_c<0>(res), al_sym("parse-err"))) {
+    const auto ref = xaf_ref_parse(src);
+    if (al_truthy(al_head(ref))) {
+      return std::make_tuple(nullptr, al_cat("internal reader disagreement (parse-lisp accepts this source): ", al_at_c<1>(res)), nullptr);
+    } else {
+      return std::make_tuple(nullptr, al_tail(ref), nullptr);
+    }
+  } else if (al_truthy(al_at_c<0>(res)) && al_truthy(al_at_c<1>(res))) {
+    return xaf_stabilize_out(src, al_at_c<2>(res), flags, int64_t{3});
+  } else {
+    return std::make_tuple(al_at_c<0>(res), al_at_c<1>(res), al_at_c<2>(res));
+  }
+}
+
+/// Public formatting pipeline: fuse structural indentation checks with the single streaming/full CST pass on clean inputs,
+/// falling back to full two-phase indent normalization + flattening whenever any indentation or flattening edit triggers.
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xaf_format_source(std::string src, std::vector<AlVal> flags) {
+  const auto n = al_len(src);
+  if (al_truthy(al_vec_get_or(flags, int64_t{4}, nullptr)) || (n <= int64_t{4096})) {
+    return xaf_format_source_small(src, flags);
+  } else {
+    const auto sb_end = xaf_shebang_end(src);
+    const auto start = al_if(((sb_end > int64_t{0}) && (al_at(src, al_fx_sub(sb_end, int64_t{1})) == int64_t{10})), [&]() { return al_fx_sub(sb_end, int64_t{1}); }, [&]() { return sb_end; });
+    const auto [pst, decls, ldefs, has_uq0] = xaf_stream_prescan(src, sb_end, n, {}, {}, false);
+    if (al_eq(pst, al_sym("fallback"))) {
+      return xaf_format_source_small(src, flags);
+    } else if (al_eq(pst, al_sym("err"))) {
+      return xaf_format_source_slow(src, flags);
+    } else {
+      const auto has_uq = al_or(has_uq0, [&]() -> AlVal { return xaf_items_have_uq_or_imp_loop(decls, nullptr); });
+      const auto init_b00 = al_put(AlMap{}, "__xaf_src__", src);
+      const auto init_b0 = al_if(al_truthy(has_uq), [&]() { return al_put(init_b00, "__xaf_uq_file__", true); }, [&]() { return init_b00; });
+      const auto init_b = al_if((al_len(ldefs) > int64_t{0}), [&]() { return al_put(init_b0, "__xaf_ldef_set__", ldefs); }, [&]() { return init_b0; });
+      const auto [b0, _mm, _me] = xaf_collect_macros_with_mods(decls, init_b);
+      const auto res = xaf_stream_check_loop(src, start, n, sb_end, b0, flags, true);
+      if (al_eq(res, al_sym("clean"))) {
+        return std::make_tuple(true, nullptr, src);
+      } else {
+        return xaf_format_source_slow(src, flags);
+      }
     }
   }
 }
@@ -2156,7 +2407,7 @@ inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
       const auto init_b0 = al_if(al_truthy(has_uq), [&]() { return al_put(init_b00, "__xaf_uq_file__", true); }, [&]() { return init_b00; });
       const auto init_b = al_if((al_len(ldefs) > int64_t{0}), [&]() { return al_put(init_b0, "__xaf_ldef_set__", ldefs); }, [&]() { return init_b0; });
       const auto [b0, _mm, _me] = xaf_collect_macros_with_mods(decls, init_b);
-      const auto res = xaf_stream_check_loop(src, start, n, sb_end, b0, flags);
+      const auto res = xaf_stream_check_loop(src, start, n, sb_end, b0, flags, false);
       if (al_eq(res, al_sym("clean"))) {
         return std::make_tuple(true, nullptr, src);
       } else {

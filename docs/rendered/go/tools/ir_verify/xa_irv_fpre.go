@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -102,6 +105,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2044,17 +2058,18 @@ func xavFpDecodeOne(s string, p int64, end int64, pc int64) []any {
 	return xavFpDecPfx(s, p, p, end, pc, nil, nil, nil, nil, nil)
 }
 
-// Convert a list to a vector in O(N).
+// Convert a list to a vector in O(N) via in-place `!vec` updates.
 // local
+// !unique: v: (!vec any)
 func xavFpL2vLoop(xs []any, v []any, i int64) []any {
 	if (xs == nil) {
 		return v
 	} else {
-		return xavFpL2vLoop(alTail(xs), vecSet(v, i, alHead(xs)), alWrap((i + 1)))
+		return xavFpL2vLoop(alTail(xs), alPut(v, i, alHead(xs)), alWrap((i + 1)))
 	}
 }
 
-// Allocate and fill a vector from list `xs`.
+// Allocate and fill a vector from list `xs` in O(N).
 // local
 func xavFpListToVec(xs []any) []any {
 	return xavFpL2vLoop(xs, vecMake(xavListLen(xs), nil), 0)
@@ -3098,7 +3113,9 @@ func xavFpAirExplicitTargets(x any, selfLbl string, ulbl map[any]any, iset map[a
 			ref := alHead(alTail(x))
 			raw := func() any { if (pairp(ref) && pairp(alTail(ref))) { return alStr(alHead(alTail(ref))) }; return "" }()
 			lbl := alMapGetOr(ulbl, raw, raw)
-			inlP := (alEqual(lbl, "rt_w1d_in_nursery") || alEqual(lbl, "rt_w1d_vec_writable"))
+			inlP := (alEqual(lbl, "rt_w1d_in_nursery") ||
+				alEqual(lbl, "rt_w1d_vec_writable") ||
+				alEqual(lbl, "rt_w1d_hash_seed"))
 			selfTailP := ((alEq(hd, alSym("tailcall")) || alEq(hd, alSym("tailcall.rt"))) && alEqual(lbl, selfLbl))
 			return xavFpAirExplicitTargets(
 				alTail(x),

@@ -4021,11 +4021,19 @@ function xalElfU16le(bs, off) {
   return (al_at(bs, off) | al_wrap((al_at(bs, al_wrap((off + 1n))) << 8n)));
 }
 
-/** Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`. */
+/**
+ * Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`, returning -1 when >= 2^60
+ * so hostile high-bit ELF64 offsets/sizes fail closed instead of wrapping in 61-bit fixnum arithmetic.
+ */
 // local
 /** @param {string} bs @param {bigint} off @returns {bigint} */
 function xalElfU64le(bs, off) {
-  return (xalU32Le(bs, off) | al_wrap((xalU32Le(bs, al_wrap((off + 4n))) << 32n)));
+  const hi = xalU32Le(bs, al_wrap((off + 4n)));
+  if ((hi >= 268435456n)) {
+    return -1n;
+  } else {
+    return (xalU32Le(bs, off) | al_wrap((hi << 32n)));
+  }
 }
 
 /** True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`. */
@@ -4153,7 +4161,9 @@ function xalDbgPatchElfBssSize(bs, bssSize) {
       const shAddr = xalElfU64le(bs, al_wrap((bssHdr + 16n)));
       const shSzOff = al_wrap((bssHdr + 32n));
       const shSz = xalElfU64le(bs, shSzOff);
-      if ((!((shAddr >= pVaddr) &&
+      if ((!((pVaddr >= 0n) &&
+        (pMemsz >= 0n) &&
+        (shAddr >= pVaddr) &&
         (shSz >= 0n) &&
         (al_wrap((shAddr + shSz)) === al_wrap((pVaddr + pMemsz)))))) {
         return null;

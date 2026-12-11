@@ -2,7 +2,7 @@
 // [Alien pure view (kotlin) | 128 fns, 0 structs | 0 effectful]
 
 // Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`).
-fun xavRtStrictUnprivP(rtTbls: List<Any?>): Boolean {
+fun xavRtStrictUnprivP(rtTbls: Any?): Boolean {
     return (xavRtTbl(rtTbls, 6L, null)) != null
 }
 
@@ -17,7 +17,7 @@ fun xavMakeRtTablesImage(): List<Any?> {
 }
 
 // Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
-fun xavRtImageFpxP(rtTbls: List<Any?>): Boolean {
+fun xavRtImageFpxP(rtTbls: Any?): Boolean {
     return (xavRtTbl(rtTbls, 7L, null)) != null
 }
 
@@ -534,7 +534,13 @@ private fun xavAmirRtCoreAllowP(lbl: String): Boolean {
                 return (lbl == "rt_val_to_i64" || lbl == "rt_val_to_raw_i64")
             }
             119L -> {
-                return (lbl == "rt_w1d_in_nursery" || lbl == "rt_w1d_vec_writable" || lbl == "rt_w1d_strbuf_writable")
+                return (lbl == "rt_w1d_in_nursery" ||
+                    lbl == "rt_w1d_vec_writable" ||
+                    lbl == "rt_w1d_strbuf_writable" ||
+                    lbl == "rt_w1d_hash_seed" ||
+                    lbl == "rt_w1d_u64_to_val" ||
+                    lbl == "rt_w1d_i64_to_val" ||
+                    lbl == "rt_w1d_val_to_low_u64")
             }
             else -> {
                 return null
@@ -680,14 +686,14 @@ private fun xavAmirRtInternalErrP(lbl: String): Boolean {
 }
 
 // Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
-// Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers matched by `xav-trap-label-p`.
+// Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers and `pal_`/`lib_` sub-prefixes.
 private fun xavAmirRtCallableFastP(lbl: String): Boolean {
     when {
         xavAmirRtInternalErrP(lbl) -> {
             return null
         }
         stringEqAt(lbl, 0L, "rt_b_") != null -> {
-            return true
+            return (!(stringEqAt(lbl, 5L, "pal_") != null) && !(stringEqAt(lbl, 5L, "lib_") != null))
         }
         xavTrapLabelP(lbl) != null -> {
             return true
@@ -699,7 +705,7 @@ private fun xavAmirRtCallableFastP(lbl: String): Boolean {
             return true
         }
         stringEqAt(lbl, 0L, "rt_fbip_") != null -> {
-            return true
+            return (!(stringEqAt(lbl, 8L, "pal_") != null) && !(stringEqAt(lbl, 8L, "lib_") != null))
         }
         stringEqAt(lbl, 0L, "rt_ffi_") != null -> {
             return xavAmirRtFfiAllowP(lbl)
@@ -771,12 +777,15 @@ private fun xavAmirEffectfulBuiltinSuffixP(suf: String): Boolean {
                 return stringEqAt(suf, 0L, "getenv")
             }
             108L -> {
-                return (stringEqAt(suf, 0L, "link") != null || stringEqAt(suf, 0L, "load") != null)
+                return (stringEqAt(suf, 0L, "link") != null ||
+                    stringEqAt(suf, 0L, "load") != null ||
+                    stringEqAt(suf, 0L, "lib_") != null)
             }
             109L -> {
                 return (stringEqAt(suf, 0L, "mmap_") != null ||
                     stringEqAt(suf, 0L, "monitor") != null ||
-                    stringEqAt(suf, 0L, "monotonic_") != null)
+                    stringEqAt(suf, 0L, "monotonic_") != null ||
+                    stringEqAt(suf, 0L, "make_pid") != null)
             }
             110L -> {
                 return stringEqAt(suf, 0L, "node_")
@@ -787,7 +796,8 @@ private fun xavAmirEffectfulBuiltinSuffixP(suf: String): Boolean {
                     stringEqAt(suf, 0L, "pid_alive") != null ||
                     stringEqAt(suf, 0L, "par_run") != null ||
                     stringEqAt(suf, 0L, "pmap") != null ||
-                    stringEqAt(suf, 0L, "pfold") != null)
+                    stringEqAt(suf, 0L, "pfold") != null ||
+                    stringEqAt(suf, 0L, "pal_") != null)
             }
             114L -> {
                 return (stringEqAt(suf, 0L, "read_") != null || stringEqAt(suf, 0L, "recv") != null)
@@ -798,7 +808,8 @@ private fun xavAmirEffectfulBuiltinSuffixP(suf: String): Boolean {
                     stringEqAt(suf, 0L, "spawn") != null ||
                     stringEqAt(suf, 0L, "send") != null ||
                     stringEqAt(suf, 0L, "self") != null ||
-                    stringEqAt(suf, 0L, "sleep") != null)
+                    stringEqAt(suf, 0L, "sleep") != null ||
+                    stringEqAt(suf, 0L, "secret_slot_random") != null)
             }
             116L -> {
                 return (stringEqAt(suf, 0L, "tcp_") != null ||
@@ -1182,6 +1193,7 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_sha384" ||
                     nm == "rt_b_bytes_sha1" ||
                     nm == "rt_b_bytes_hmac_sha256_init" ||
+                    nm == "rt_b_bytes_sha256_midstate" ||
                     nm == "rt_b_bytes_keccak_f1600_4x") -> {
                     return 1L
                 }
@@ -1240,7 +1252,7 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_keccak_xof4x") -> {
                     return 4L
                 }
-                nm == "rt_b_bytes_blake2b_param" -> {
+                (nm == "rt_b_bytes_blake2b_param" || nm == "rt_b_bytes_sha256_from_midstate") -> {
                     return 5L
                 }
                 else -> {
@@ -1485,7 +1497,10 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
                 nm == "rt_b_monotonic_ns" -> {
                     return 0L
                 }
-                (nm == "rt_b_map_put" || nm == "rt_b_map_fold") -> {
+                (nm == "rt_b_map_put" ||
+                    nm == "rt_b_map_fold" ||
+                    nm == "rt_b_map_get_id_sub" ||
+                    nm == "rt_b_map_get_str_sub") -> {
                     return 3L
                 }
                 (nm == "rt_b_mapp" ||
@@ -1598,10 +1613,14 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
                 (nm == "rt_b_secret_slot_aead_seal_into" || nm == "rt_b_secret_slot_aead_open_into") -> {
                     return 6L
                 }
-                (nm == "rt_b_secret_slot_aead_seal" || nm == "rt_b_secret_slot_aead_open") -> {
+                (nm == "rt_b_secret_slot_aead_seal" ||
+                    nm == "rt_b_secret_slot_aead_open" ||
+                    nm == "rt_b_secret_slot_tls13_seal") -> {
                     return 5L
                 }
-                (nm == "rt_b_sys_fd_write_bytes" || nm == "rt_b_secret_slot_hkdf_expand") -> {
+                (nm == "rt_b_sys_fd_write_bytes" ||
+                    nm == "rt_b_secret_slot_hkdf_expand" ||
+                    nm == "rt_b_secret_slot_tls13_open") -> {
                     return 4L
                 }
                 nm == "rt_b_strbuf_push_slice" -> {
@@ -1680,6 +1699,32 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
             when {
                 nm == "rt_b_uring_probe" -> {
                     return 0L
+                }
+                (nm == "rt_b_u64" || nm == "rt_b_u64_to_i64" || nm == "rt_b_u64_not" || nm == "rt_b_u64_bswap") -> {
+                    return 1L
+                }
+                (nm == "rt_b_u64_add" ||
+                    nm == "rt_b_u64_sub" ||
+                    nm == "rt_b_u64_mul" ||
+                    nm == "rt_b_u64_mulhi" ||
+                    nm == "rt_b_u64_div" ||
+                    nm == "rt_b_u64_rem" ||
+                    nm == "rt_b_u64_add_carry" ||
+                    nm == "rt_b_u64_sub_borrow" ||
+                    nm == "rt_b_u64_and" ||
+                    nm == "rt_b_u64_or" ||
+                    nm == "rt_b_u64_xor" ||
+                    nm == "rt_b_u64_shl" ||
+                    nm == "rt_b_u64_shr" ||
+                    nm == "rt_b_u64_sar" ||
+                    nm == "rt_b_u64_rotl" ||
+                    nm == "rt_b_u64_rotr" ||
+                    nm == "rt_b_u64_eq" ||
+                    nm == "rt_b_u64_lt" ||
+                    nm == "rt_b_u64_le" ||
+                    nm == "rt_b_u64_gt" ||
+                    nm == "rt_b_u64_ge") -> {
+                    return 2L
                 }
                 (nm == "rt_b_uring_open" || nm == "rt_b_uring_close") -> {
                     return 1L
@@ -2247,6 +2292,10 @@ private fun xavAmirRtArity(tgt: String): Long {
             tgt == "rt_w1d_in_nursery" ||
             tgt == "rt_w1d_vec_writable" ||
             tgt == "rt_w1d_strbuf_writable" ||
+            tgt == "rt_w1d_hash_seed" ||
+            tgt == "rt_w1d_u64_to_val" ||
+            tgt == "rt_w1d_i64_to_val" ||
+            tgt == "rt_w1d_val_to_low_u64" ||
             tgt == "rt_f64_unbox" ||
             tgt == "rt_i64_to_val" ||
             tgt == "rt_u64_to_val" ||
@@ -2336,7 +2385,7 @@ private fun xavAmirStagedCntPosP(st: XaiAmirSt, r: Long): Boolean {
 // Live-on-entry GPR mask of a direct user callee `tgt` from the inter-procedural `fn-amasks` table (rt-tbls slot 7):
 // a function of the dump has its computed mask, any other callee (another unit, never verified here) every GPR but
 // rsp/rbp/r12/r13 (53199, fail closed).
-private fun xavAmirUserCalleeMask(tgt: Any?, rtTbls: List<Any?>): Long {
+private fun xavAmirUserCalleeMask(tgt: Any?, rtTbls: Any?): Long {
     val amap = xavRtTbl(rtTbls, 7L, null)
     if (amap != null && amap.containsKey(tgt)) {
         return amap[tgt]
@@ -2488,6 +2537,7 @@ fun xavAmirVecScratchErr(st: XaiAmirSt, sz: Long, tgt: String, fnName: String, i
 private fun xavAmirRtValArgN(tgt: String): Long {
     when {
         (tgt == "rt_err_i64_val" ||
+            tgt == "rt_w1d_val_to_low_u64" ||
             tgt == "rt_neg" ||
             tgt == "rt_f64_unbox" ||
             tgt == "rt_val_to_i64" ||
@@ -2581,6 +2631,7 @@ private fun xavAmirRtValArgN(tgt: String): Long {
                 105L -> {
                     when {
                         (tgt == "rt_b_int" ||
+                            tgt == "rt_b_i64_bit_raw" ||
                             tgt == "rt_b_i64_vecp" ||
                             tgt == "rt_b_i64_vec_len" ||
                             tgt == "rt_b_i32_vecp" ||
@@ -2615,6 +2666,10 @@ private fun xavAmirRtValArgN(tgt: String): Long {
                         }
                         (tgt == "rt_b_map_get" ||
                             tgt == "rt_b_map_has" ||
+                            tgt == "rt_b_map_get_raw" ||
+                            tgt == "rt_b_map_has_raw" ||
+                            tgt == "rt_b_map_get_sym_raw" ||
+                            tgt == "rt_b_map_has_sym_raw" ||
                             tgt == "rt_b_map_del" ||
                             tgt == "rt_b_map_merge" ||
                             tgt == "rt_b_member") -> {
@@ -2701,10 +2756,41 @@ private fun xavAmirRtValArgN(tgt: String): Long {
                     }
                 }
                 117L -> {
-                    if (tgt == "rt_b_u8_vecp" || tgt == "rt_b_u8_vec_len") {
-                        return 1L
-                    } else {
-                        return 0L
+                    when {
+                        (tgt == "rt_b_u8_vecp" ||
+                            tgt == "rt_b_u8_vec_len" ||
+                            tgt == "rt_b_u64" ||
+                            tgt == "rt_b_u64_to_i64" ||
+                            tgt == "rt_b_u64_not" ||
+                            tgt == "rt_b_u64_bswap") -> {
+                            return 1L
+                        }
+                        (tgt == "rt_b_u64_add" ||
+                            tgt == "rt_b_u64_sub" ||
+                            tgt == "rt_b_u64_mul" ||
+                            tgt == "rt_b_u64_mulhi" ||
+                            tgt == "rt_b_u64_div" ||
+                            tgt == "rt_b_u64_rem" ||
+                            tgt == "rt_b_u64_add_carry" ||
+                            tgt == "rt_b_u64_sub_borrow" ||
+                            tgt == "rt_b_u64_and" ||
+                            tgt == "rt_b_u64_or" ||
+                            tgt == "rt_b_u64_xor" ||
+                            tgt == "rt_b_u64_shl" ||
+                            tgt == "rt_b_u64_shr" ||
+                            tgt == "rt_b_u64_sar" ||
+                            tgt == "rt_b_u64_rotl" ||
+                            tgt == "rt_b_u64_rotr" ||
+                            tgt == "rt_b_u64_eq" ||
+                            tgt == "rt_b_u64_lt" ||
+                            tgt == "rt_b_u64_le" ||
+                            tgt == "rt_b_u64_gt" ||
+                            tgt == "rt_b_u64_ge") -> {
+                            return 2L
+                        }
+                        else -> {
+                            return 0L
+                        }
                     }
                 }
                 118L -> {
@@ -2757,7 +2843,7 @@ private fun xavAmirRtValArgErr(tgt: String, vk: Long, fnName: String, idx: Long)
 // callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
 // frame-pointer, call-clobbered-dead and raw-in-val-arg rules (with audited exceptions for `rt_alloc_clo`,
 // `rt_tail_guard`, `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers).
-fun xavAmirCallProvErr(op: Long, tgt: Any?, st: XaiAmirSt, rtTbls: List<Any?>, fnName: String, idx: Long): String {
+fun xavAmirCallProvErr(op: Long, tgt: Any?, st: XaiAmirSt, rtTbls: Any?, fnName: String, idx: Long): String {
     val fpm = st[10]
     val dm = xavCdDead(st[13])
     val clean = (xavFpmBareP(fpm) != null && dm == 0L)
@@ -3266,7 +3352,7 @@ fun xavAmirClobDeadErr(ins: List<Any?>, mkind: Long, base: Long, rsp: Long, fram
 // callee's live-on-entry mask when the same-block `lea-rip r11` names a user function, rax/rdi/rsi for the rt_b_apply
 // and rt_b_funcall dispatchers, otherwise rax/r10 plus the closure arity proven by a `(2 r clo 12) (10 r K)` check, all
 // six SysV arguments when unproven) must not be a call-clobbered dead register (r11 itself is checked as an argument).
-fun xavAmirTgClobErr(st: XaiAmirSt, imap: XaiInstVec, rtTbls: List<Any?>, fnName: String, idx: Long): String {
+fun xavAmirTgClobErr(st: XaiAmirSt, imap: XaiInstVec, rtTbls: Any?, fnName: String, idx: Long): String {
     val c0 = xavCdDead(st[13])
     if (c0 == 0L) {
         return ""
@@ -4624,7 +4710,7 @@ fun xavAmirMarkCloEdges(edges: XaiEdgeList, gi: Any?, acc: XaiEdgeList): XaiEdge
 // True when the user function `lbl` of this dump reads r10 on entry (its live-on-entry mask, rt-tbls slot 7, computed
 // by xav-amir-compute-interproc): a closure body that takes its captured values from the closure in r10. A function of
 // another unit is verified there, against the same rule for its own callers.
-private fun xavAmirEnvReaderP(lbl: Any?, rtTbls: List<Any?>): Boolean {
+private fun xavAmirEnvReaderP(lbl: Any?, rtTbls: Any?): Boolean {
     val amap = xavRtTbl(rtTbls, 7L, null)
     return (stringp(lbl) && amap != null && amap.containsKey(lbl) && !((amap[lbl] and 1024L) == 0L))
 }
@@ -4709,7 +4795,7 @@ private fun xavAmirHalfOkP(st: XaiAmirSt, imap: XaiInstVec, idx: Long): Boolean 
 // transfer through an exact entry address (E, resolved to its same-block lea-rip by xav-amir-lrip-src, unresolved
 // while the dump has a reader: fail closed), except a self transfer whose r10 is still its entry closure (EN).
 // Also verifies that `rt_f16_widen_v`'s `half` selector in `rsi` is proven in `{0, 1}`.
-fun xavAmirCfiEnvErr(ins: List<Any?>, st: XaiAmirSt, imap: XaiInstVec, rtTbls: List<Any?>, idx: Long, fnName: String): String {
+fun xavAmirCfiEnvErr(ins: List<Any?>, st: XaiAmirSt, imap: XaiInstVec, rtTbls: Any?, idx: Long, fnName: String): String {
     val op = ins.first
     val tgt = run {
         when {
@@ -4862,7 +4948,7 @@ fun xavAmirArityNeed(m: Long): Long {
 // call trusts the arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry
 // address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
 // define (but in Tier A another unit's export) fail closed.
-private fun xavAmirAllocCloErr(st: XaiAmirSt, imap: XaiInstVec, idx: Long, rtTbls: List<Any?>): String {
+private fun xavAmirAllocCloErr(st: XaiAmirSt, imap: XaiInstVec, idx: Long, rtTbls: Any?): String {
     if (!(xavCfiHasP(st[14], 32L, 7L))) {
         return ""
     } else {

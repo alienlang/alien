@@ -2484,24 +2484,30 @@ func xarStCppRegress(_ td: Any?) -> Any? {
             let cppCode = xarStMRs(regSrc, presReg.1, "cpp", true)
             return cppCode
         }())
-        let txtOk = xarStMChk(
-            regRes,
-            _has(
-                "OkT",
-                "ErrT",
-                "AlBox<Chain>",
-                "AlBox<IList>",
-                "std::monostate",
-                "[[noreturn]]",
-                "std::string(\"a\\000b\", 3)",
-                "?\\?=",
-                "\\342\\200\\256",
-                "xar_init_",
-                "[]() -> int",
-                "// effects: !io"
-            ),
-            _no("... return", "__xar_", "__v")
-        )
+        let dunderKw = xarCppKwMap()
+        let dunderOk = (xarCppSanitizeIdent("a__b", dunderKw) == "a_x_b" &&
+            xarCppSanitizeIdent("a___b", dunderKw) == "a_x_x_b" &&
+            xarCppSanitizeIdent("a____b", dunderKw) == "a_x_x_x_b" &&
+            stringFind(xarCppSanitizeIdent("a_____b", dunderKw), "__", 0) < 0)
+        let txtOk = (dunderOk != nil &&
+            xarStMChk(
+                regRes,
+                _has(
+                    "OkT",
+                    "ErrT",
+                    "AlBox<Chain>",
+                    "AlBox<IList>",
+                    "std::monostate",
+                    "[[noreturn]]",
+                    "std::string(\"a\\000b\", 3)",
+                    "?\\?=",
+                    "\\342\\200\\256",
+                    "xar_init_",
+                    "[]() -> int",
+                    "// effects: !io"
+                ),
+                _no("... return", "__xar_", "__v")
+            ) != nil)
         let cp = xarPathJoin(td, "cpp_regress.cpp")
         writeFile(cp, regRes + driverCpp)
         let (gOk, gErr) = xarCompileRunCpp("g++", cp, td, "CPP20_REGRESS_OK\n")

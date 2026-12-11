@@ -1408,8 +1408,15 @@ fn xa_aead_gcm_tail_onto(acc: Val, nr: Val, p: Val) -> Val {
         sub_ri(1, 16),
         jmp(concat(p, "_bulk1")),
         label(concat(p, "_rem")),
+        mov_rm(8, 4, 272),
+        mov_rm(0, 8, 104),
         cmp_ri(1, 0),
+        jcc("ne", concat(p, "_rem_go")),
+        cmp_ri(9, 0),
+        jcc("ne", concat(p, "_payload_done")),
+        cmp_ri(0, 0),
         jcc("e", concat(p, "_payload_done")),
+        label(concat(p, "_rem_go")),
         movdqu_xm(12, 4, 304),
         paddd_xx(11, 12),
         movdqa_xx(0, 11),
@@ -1422,6 +1429,8 @@ fn xa_aead_gcm_tail_onto(acc: Val, nr: Val, p: Val) -> Val {
         pxor_xx(1, 1),
         movdqu_mx(4, 288, 1),
         xor_rr(10, 10),
+        cmp_ri(1, 0),
+        jcc("e", concat(p, "_rem_tail")),
         label(concat(p, "_rem_lp")),
         movzx_rm8(0, 6, 0),
         mov_rr(11, 4),
@@ -1441,6 +1450,25 @@ fn xa_aead_gcm_tail_onto(acc: Val, nr: Val, p: Val) -> Val {
         add_ri(10, 1),
         cmp_rr(10, 1),
         jcc("b", concat(p, "_rem_lp")),
+        label(concat(p, "_rem_tail")),
+        cmp_ri(9, 0),
+        jcc("ne", concat(p, "_rem_gh")),
+        mov_rm(8, 4, 272),
+        mov_rm(0, 8, 104),
+        cmp_ri(0, 0),
+        jcc("e", concat(p, "_rem_gh")),
+        and_ri(0, 255),
+        mov_rr(11, 4),
+        add_ri(11, 256),
+        add_rr(11, 10),
+        movzx_rm8(8, 11, 0),
+        xor_rr(8, 0),
+        mov_mr8(2, 0, 8),
+        mov_rr(11, 4),
+        add_ri(11, 288),
+        add_rr(11, 10),
+        mov_mr8(11, 0, 8),
+        label(concat(p, "_rem_gh")),
         movdqu_xm(0, 4, 288)
     );
     xa_aead_ghash_block(a6, 0)
@@ -1648,6 +1676,13 @@ fn xa_rt_aead_gcm_onto(acc: Val, nr: Val, name: Val, p: Val) -> Val {
         label(concat(p, "_payload_done")),
         mov_rm(8, 4, 272),
         mov_rm(0, 8, 40),
+        cmp_ri(9, 0),
+        jcc("ne", concat(p, "_len_nt")),
+        mov_rm(10, 8, 104),
+        cmp_ri(10, 0),
+        jcc("e", concat(p, "_len_nt")),
+        add_ri(0, 1),
+        label(concat(p, "_len_nt")),
         shl_ri(0, 3),
         mov_mr(4, 256, 0),
         mov_rm(0, 8, 24),
@@ -3195,20 +3230,26 @@ pub fn xa_rt_aead_needed_p(rt_names: Val) -> Val {
                                                                             (
                                                                                 (!(xa_sb_has_p("rt_fbip_secret_slot_aead_open_into", rt_names)).is_none()) ||
                                                                                 (
-                                                                                    (!(xa_sb_has_p("rt_b_secret_slot_aes128_ecb", rt_names)).is_none()) ||
+                                                                                    (!(xa_sb_has_p("rt_b_secret_slot_tls13_seal", rt_names)).is_none()) ||
                                                                                     (
-                                                                                        (!(xa_sb_has_p("rt_b_secret_slot_hmac_into", rt_names)).is_none()) ||
+                                                                                        (!(xa_sb_has_p("rt_b_secret_slot_tls13_open", rt_names)).is_none()) ||
                                                                                         (
-                                                                                            (!(xa_sb_has_p("rt_b_secret_slot_hkdf_expand", rt_names)).is_none()) ||
+                                                                                            (!(xa_sb_has_p("rt_b_secret_slot_aes128_ecb", rt_names)).is_none()) ||
                                                                                             (
-                                                                                                (!(xa_sb_has_p("rt_b_bytes_sha512", rt_names)).is_none()) ||
+                                                                                                (!(xa_sb_has_p("rt_b_secret_slot_hmac_into", rt_names)).is_none()) ||
                                                                                                 (
-                                                                                                    (!(xa_sb_has_p("rt_b_bytes_sha384", rt_names)).is_none()) ||
+                                                                                                    (!(xa_sb_has_p("rt_b_secret_slot_hkdf_expand", rt_names)).is_none()) ||
                                                                                                     (
-                                                                                                        (!(xa_sb_has_p("rt_b_i32_vec_argon2_fill_block", rt_names)).is_none()) ||
+                                                                                                        (!(xa_sb_has_p("rt_b_bytes_sha512", rt_names)).is_none()) ||
                                                                                                         (
-                                                                                                            (!(xa_sb_has_p("rt_fbip_i32_vec_argon2_fill_block", rt_names)).is_none()) ||
-                                                                                                            (!(xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names)).is_none())
+                                                                                                            (!(xa_sb_has_p("rt_b_bytes_sha384", rt_names)).is_none()) ||
+                                                                                                            (
+                                                                                                                (!(xa_sb_has_p("rt_b_i32_vec_argon2_fill_block", rt_names)).is_none()) ||
+                                                                                                                (
+                                                                                                                    (!(xa_sb_has_p("rt_fbip_i32_vec_argon2_fill_block", rt_names)).is_none()) ||
+                                                                                                                    (!(xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names)).is_none())
+                                                                                                                )
+                                                                                                            )
                                                                                                         )
                                                                                                     )
                                                                                                 )

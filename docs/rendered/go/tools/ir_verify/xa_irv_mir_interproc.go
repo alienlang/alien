@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -84,6 +87,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -102,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1709,13 +1724,10 @@ func xavAmirBlkArgPlain(imap XaiInstVec, ins []any, op int64, idx int64, end int
 	)
 }
 
-// Summarize every block `b` in `[b, nb)` of one MIR function into `(vec use-mask def-mask succs callees)`; a block
-// whose successors cannot be resolved reads every GPR (53199): unreachable it adds nothing, reachable the verifier
-// rejects its function anyway. Returns (values t acc acyclic cl), `acyclic` when every successor follows its block
-// (one backward pass then reaches the liveness fixed point) and `cl` every user callee target, `fn-name` included,
-// which also stands for a jump back to the function's own entry block 0 (re-entering its entry environment).
+// Summarize every block `b` in `[b, nb)` of one MIR function into `!vec` slot `b` = `(vec use-mask def-mask succs callees)`.
 // local
-func xavAmirFnArgBlks(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []any, l2b XaiStrIntMap, fnName string, ngc int64, hasJtbl bool, jtblMap XaiJtblMap, acc map[int64]any, acyc bool, cl []any) (any, any, any, any) {
+// !unique: acc: (!vec any)
+func xavAmirFnArgBlks(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []any, l2b XaiStrIntMap, fnName string, ngc int64, hasJtbl bool, jtblMap XaiJtblMap, acc []any, acyc bool, cl []any) (any, any, any, any) {
 	if (b >= nb) {
 		return true, acc, acyc, cl
 	} else {
@@ -1803,25 +1815,26 @@ func xavAmirSuccsAfterP(succs XaiIntList, b int64) bool {
 	}
 }
 
-// Live-on-entry mask of block 0 under the current callee masks: one backward pass for an acyclic CFG, else the
-// iterated fixed point (xav-amir-fn-liveness-fix).
+// Live-on-entry mask of block 0 under the current callee masks using a flat `!i64-vec` (slot `nb` = changed flag).
 // local
-func xavAmirFnLiveIn(nb int64, bsum map[int64]any, masks XaiStrIntMap, acyc bool) int64 {
-	if alTruthy(acyc) {
-		lin2, _ := xavAmirFnLivenessPass(alWrap((nb - 1)), bsum, masks, map[any]any{}, nil)
-		return alNarrow[int64](alMapGetOr(lin2, 0, 0))
+func xavAmirFnLiveIn(nb int64, bsum []any, masks XaiStrIntMap, acyc bool) int64 {
+	if (nb <= 0) {
+		return 0
+	} else if alTruthy(acyc) {
+		return alVecRef(xavAmirFnLivenessPass(alWrap((nb - 1)), nb, bsum, masks, i64VecMake(alWrap((nb + 1)), 0)), 0)
 	} else {
-		return xavAmirFnLivenessFix(nb, bsum, masks, map[any]any{}, alWrap((24 + nb)))
+		return xavAmirFnLivenessFix(nb, bsum, masks, i64VecMake(alWrap((nb + 1)), 0), alWrap((24 + nb)))
 	}
 }
 
-// Union the live-in masks `lin` of successor blocks `succs`.
+// Union the live-in masks `lin` (borrowed `&i64-vec`) of successor blocks `succs`.
 // local
-func xavAmirSuccLiveOr(succs XaiIntList, lin XaiIntIntMap, acc int64) int64 {
+// &borrow: lin: &i64-vec
+func xavAmirSuccLiveOr(succs XaiIntList, lin []int64, acc int64) int64 {
 	if (succs == nil) {
 		return acc
 	} else {
-		return xavAmirSuccLiveOr(alTail(succs), lin, (acc | alMapGetOr(lin, alHead(succs), 0)))
+		return xavAmirSuccLiveOr(alTail(succs), lin, (acc | alVecRef(lin, alHead(succs))))
 	}
 }
 
@@ -1836,46 +1849,48 @@ func xavAmirArgEdgesOr(cs []any, masks XaiStrIntMap, acc int64) int64 {
 	}
 }
 
-// One backward liveness pass over blocks `b` down to 0: (values lin changed).
+// One in-place backward liveness pass over blocks `b` down to 0 on `!i64-vec` `lin` (sets `lin[nb] = 1` on change).
 // local
-func xavAmirFnLivenessPass(b int64, bsum map[int64]any, masks XaiStrIntMap, lin XaiIntIntMap, chg bool) (any, any) {
+// !unique: lin: !i64-vec, -> !i64-vec
+func xavAmirFnLivenessPass(b int64, nb int64, bsum []any, masks XaiStrIntMap, lin []int64) []int64 {
 	if (b < 0) {
-		return lin, chg
+		return lin
 	} else {
-		v := bsum[b]
+		v := alAt(bsum, b)
 		cs := alAt(v, 3)
 		u := func() any { if (cs == nil) { return alAt(v, 0) }; return xavAmirArgEdgesOr(cs, masks, alAt(v, 0)) }()
 		nv := (u | (xavAmirSuccLiveOr(alAt(v, 2), lin, 0) & (53199 & (alAt(v, 1) ^ 65535))))
-		ov := alMapGetOr(lin, b, 0)
+		ov := alVecRef(lin, b)
 		if (nv == ov) {
-			return xavAmirFnLivenessPass(alWrap((b - 1)), bsum, masks, lin, chg)
+			return xavAmirFnLivenessPass(alWrap((b - 1)), nb, bsum, masks, lin)
 		} else {
-			return xavAmirFnLivenessPass(alWrap((b - 1)), bsum, masks, alPut(lin, b, nv), true)
+			return xavAmirFnLivenessPass(alWrap((b - 1)), nb, bsum, masks, i64VecSet(i64VecSet(lin, b, nv), nb, 1))
 		}
 	}
 }
 
-// Iterate intra-procedural liveness to its fixed point and return block 0's live-in mask (53199 if not converged).
+// Iterate intra-procedural liveness to its fixed point in place on `!i64-vec` and return block 0's live-in mask.
 // local
-func xavAmirFnLivenessFix(nb int64, bsum map[int64]any, masks XaiStrIntMap, lin XaiIntIntMap, steps int64) int64 {
+// !unique: lin: !i64-vec
+func xavAmirFnLivenessFix(nb int64, bsum []any, masks XaiStrIntMap, lin []int64, steps int64) int64 {
 	if (steps <= 0) {
 		return 53199
 	} else {
-		lin2, chg := xavAmirFnLivenessPass(alWrap((nb - 1)), bsum, masks, lin, nil)
-		if alTruthy(chg) {
+		var lin2 []int64 = xavAmirFnLivenessPass(alWrap((nb - 1)), nb, bsum, masks, i64VecSet(lin, nb, 0)) // !unique
+		if (alVecRef(lin2, nb) == 1) {
 			return xavAmirFnLivenessFix(nb, bsum, masks, lin2, alWrap((steps - 1)))
 		} else {
-			return alNarrow[int64](alMapGetOr(lin2, 0, 0))
+			return alVecRef(lin2, 0)
 		}
 	}
 }
 
 // True when some block in `[b, nb)` has a user callee.
 // local
-func xavAmirFnHasCalleesP(b int64, nb int64, bsum map[int64]any) bool {
+func xavAmirFnHasCalleesP(b int64, nb int64, bsum []any) bool {
 	if (b >= nb) {
 		return nil
-	} else if (!(alAt(bsum[b], 3) == nil)) {
+	} else if (!(alAt(alAt(bsum, b), 3) == nil)) {
 		return true
 	} else {
 		return xavAmirFnHasCalleesP(alWrap((b + 1)), nb, bsum)
@@ -1972,7 +1987,7 @@ func xavAmirInterprocFn(fe any, masks XaiStrIntMap, cfgs []any, mvmap XaiStrIntM
 	nth(1, fe),
 	hasJtbl,
 	jmap,
-	map[any]any{},
+	vecMake(nb, nil),
 	true,
 	nil,
 )

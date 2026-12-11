@@ -518,10 +518,10 @@ xav_step_fpm_core(Ins, Rsp, Framed, Fpm, Rmask, Wmask) ->
                 false -> xav_fpm_load_dst(F0_6, Fpm, D_6, Base_1, Disp_1, 8)
             end
         end;
-        AlCase_3 when AlCase_3 =:= 38; AlCase_3 =:= 135; AlCase_3 =:= 143 -> D_7 = xav_i1(Ins),
+        AlCase_3 when AlCase_3 =:= 38; AlCase_3 =:= 135; AlCase_3 =:= 143; AlCase_3 =:= 245 -> D_7 = xav_i1(Ins),
         W = case Op of
             38 -> 1;
-            143 -> 2;
+            AlCase_4 when AlCase_4 =:= 143; AlCase_4 =:= 245 -> 2;
             _ -> 4
         end,
         F0_7 = xav_fpm_del_reg(Fpm, xav_i1(Ins)),
@@ -529,7 +529,7 @@ xav_step_fpm_core(Ins, Rsp, Framed, Fpm, Rmask, Wmask) ->
             true -> F0_7;
             false -> xav_fpm_load_dst(F0_7, Fpm, D_7, xav_i2(Ins), xav_i3(Ins), W)
         end;
-        AlCase_4 when AlCase_4 =:= 40; AlCase_4 =:= 42; AlCase_4 =:= 44; AlCase_4 =:= 187; AlCase_4 =:= 120 -> D_8 = xav_i1(Ins),
+        AlCase_5 when AlCase_5 =:= 40; AlCase_5 =:= 42; AlCase_5 =:= 44; AlCase_5 =:= 187; AlCase_5 =:= 120; AlCase_5 =:= 246; AlCase_5 =:= 247 -> D_8 = xav_i1(Ins),
         F0_8 = xav_fpm_del_reg(Fpm, xav_i1(Ins)),
         case ((D_8 =:= 4) orelse
             (D_8 =:= 5) orelse
@@ -537,7 +537,7 @@ xav_step_fpm_core(Ins, Rsp, Framed, Fpm, Rmask, Wmask) ->
             true -> F0_8;
             false -> al_put(al_put(F0_8, D_8, raw), al_wrap((D_8 + 16)), raw)
         end;
-        AlCase_5 when AlCase_5 =:= 72; AlCase_5 =:= 73 -> D_9 = xav_i3(Ins),
+        AlCase_6 when AlCase_6 =:= 72; AlCase_6 =:= 73 -> D_9 = xav_i3(Ins),
         F0_9 = xav_fpm_del_reg(Fpm, xav_i3(Ins)),
         case ((D_9 =:= 4) orelse (D_9 =:= 5)) of
             true -> F0_9;
@@ -553,7 +553,7 @@ xav_step_fpm_core(Ins, Rsp, Framed, Fpm, Rmask, Wmask) ->
             true -> al_put(F1_6, 16, raw);
             false -> F1_6
         end;
-        AlCase_6 when AlCase_6 =:= 4; AlCase_6 =:= 15; AlCase_6 =:= 16; AlCase_6 =:= 80; AlCase_6 =:= 93 -> xav_fpm_del_reg(Fpm, xav_i1(Ins));
+        AlCase_7 when AlCase_7 =:= 4; AlCase_7 =:= 15; AlCase_7 =:= 16; AlCase_7 =:= 80; AlCase_7 =:= 93 -> xav_fpm_del_reg(Fpm, xav_i1(Ins));
         _ -> case (Wmask =:= 0) of
             true -> Fpm;
             false ->
@@ -644,14 +644,16 @@ xav_fpm_us_put(Fpm, U) ->
 % -spec xav_fpm_bare_p(xai_fp_map()) -> boolean().
 xav_fpm_bare_p(Fpm) ->
     N = al_len(Fpm),
-    ((N =:= 0) orelse
-        (N =:= al_wrap((case maps:is_key(40, Fpm) of
-            true -> 1;
-            false -> 0
-        end + case maps:is_key(41, Fpm) of
-            true -> 1;
-            false -> 0
-        end)))).
+    case (N =:= 0) of
+        true -> true;
+        false -> case (N > 2) of
+            true -> nil;
+            false -> case (N =:= 1) of
+                true -> (maps:is_key(40, Fpm) orelse maps:is_key(41, Fpm));
+                false -> (maps:is_key(40, Fpm) andalso maps:is_key(41, Fpm))
+            end
+        end
+    end.
 
 %% Nursery headroom state (fpm key 41): `(list hp-rem alloc-grant rdi-k hp-cand hp-pre)` or nil when all empty.
 % -spec xav_fpm_hp(xai_fp_map()) -> any().
@@ -824,113 +826,152 @@ xav_amir_hp_r12_ok_p(Ins, Fpm, R12b) ->
         end
     end.
 
-%% Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing onto `fpm-out`.
+%% Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing
+%% onto `fpm-out` with zero list/map allocations when headroom state is absent or unchanged.
 % -spec xav_amir_hp_step(list(), integer(), integer(), boolean(), xai_fp_map(), xai_fp_map()) -> xai_fp_map().
 xav_amir_hp_step(Ins, Op, Wmask, R12BorrowedP, Fpm, FpmOut) ->
     case al_truthy(R12BorrowedP) of
-        true -> xav_fpm_hp_put(FpmOut, nil);
+        true ->
+            case ((FpmOut =:= Fpm) andalso al_null(xav_fpm_hp(Fpm))) of
+                true -> FpmOut;
+                false -> xav_fpm_hp_put(FpmOut, nil)
+            end;
         false ->
             Hp = xav_fpm_hp(Fpm),
-            Rem = case (Hp =:= nil orelse Hp =:= []) of
-                true -> 0;
-                false -> al_nth(0, Hp)
-            end,
-            Grant = case (Hp =:= nil orelse Hp =:= []) of
-                true -> 0;
-                false -> al_nth(1, Hp)
-            end,
-            Rk = case (Hp =:= nil orelse Hp =:= []) of
-                true -> 0;
-                false -> al_nth(2, Hp)
-            end,
-            Hc = case (Hp =:= nil orelse Hp =:= []) of
-                true -> 0;
-                false -> al_nth(3, Hp)
-            end,
-            Pre = case (Hp =:= nil orelse Hp =:= []) of
-                true -> nil;
-                false -> al_nth(4, Hp)
-            end,
-            Rk1 = case ((Op =:= 4) andalso (xav_i1(Ins) =:= 7)) of
-                true -> K = xav_i2(Ins),
-                case (al_truthy(fixnump(K)) andalso (K > 0) andalso ((K band 7) =:= 0)) of
-                    true -> K;
-                    false -> 0
-                end;
-                false -> case (not ((Wmask band 128) =:= 0)) of
-                    true -> 0;
-                    false -> Rk
-                end
-            end,
-            case (not ((Wmask band 8192) =:= 0)) of
-                true -> xav_fpm_hp_put(FpmOut, [0, 0, Rk1, 0, nil]);
-                false -> case (not ((Wmask band 4096) =:= 0)) of
-                    true -> Rem1 = case ((Op =:= 11) andalso
-                        (xav_i1(Ins) =:= 12) andalso
-                        al_truthy(fixnump(xav_i2(Ins))) andalso
-                        (Rem >= xav_i2(Ins))) of
-                        true -> al_wrap((Rem - xav_i2(Ins)));
-                        false -> case ((Op =:= 14) andalso
-                            (xav_i1(Ins) =:= 12) andalso
-                            (xav_i2(Ins) =:= 0) andalso
-                            al_truthy(fixnump(xav_i3(Ins))) andalso
-                            (Grant >= xav_i3(Ins))) of
-                            true -> al_wrap((Grant - xav_i3(Ins)));
-                            false -> case ((Op =:= 14) andalso
-                                (xav_i1(Ins) =:= 12) andalso
-                                (xav_i2(Ins) =:= 12) andalso
-                                al_truthy(fixnump(xav_i3(Ins))) andalso
-                                (Rem >= xav_i3(Ins))) of
-                                true -> al_wrap((Rem - xav_i3(Ins)));
-                                false -> 0
-                            end
+            case ((Hp =:= nil orelse Hp =:= []) andalso (not ((Op =:= 4) orelse (Op =:= 14) orelse (Op =:= 1)))) of
+                true ->
+                    case (FpmOut =:= Fpm) of
+                        true -> FpmOut;
+                        false -> xav_fpm_hp_put(FpmOut, nil)
+                    end;
+                false ->
+                    Rem = case (Hp =:= nil orelse Hp =:= []) of
+                        true -> 0;
+                        false -> al_nth(0, Hp)
+                    end,
+                    Grant = case (Hp =:= nil orelse Hp =:= []) of
+                        true -> 0;
+                        false -> al_nth(1, Hp)
+                    end,
+                    Rk = case (Hp =:= nil orelse Hp =:= []) of
+                        true -> 0;
+                        false -> al_nth(2, Hp)
+                    end,
+                    Hc = case (Hp =:= nil orelse Hp =:= []) of
+                        true -> 0;
+                        false -> al_nth(3, Hp)
+                    end,
+                    Pre = case (Hp =:= nil orelse Hp =:= []) of
+                        true -> nil;
+                        false -> al_nth(4, Hp)
+                    end,
+                    Rk1 = case ((Op =:= 4) andalso (xav_i1(Ins) =:= 7)) of
+                        true -> K = xav_i2(Ins),
+                        case (al_truthy(fixnump(K)) andalso (K > 0) andalso ((K band 7) =:= 0)) of
+                            true -> K;
+                            false -> 0
+                        end;
+                        false -> case (not ((Wmask band 128) =:= 0)) of
+                            true -> 0;
+                            false -> Rk
                         end
                     end,
-                    xav_fpm_hp_put(FpmOut, [Rem1, 0, Rk1, 0, nil]);
-                    false -> Grant1 = case ((Wmask band 1) =:= 0) of
-                        true -> Grant;
-                        false -> 0
-                    end,
-                    Hc1 = (Hc band ((Wmask bxor 65535) band 65535)),
-                    Pre0 = case (Pre =:= nil orelse Pre =:= []) of
-                        true -> nil;
-                        false -> xav_hp_pre_del_mask(Pre, Wmask, nil)
-                    end,
-                    Pre1 = case ((Op =:= 14) andalso
-                        (not (xav_i1(Ins) =:= 12)) andalso
-                        al_truthy(fixnump(xav_i3(Ins))) andalso
-                        (xav_i3(Ins) > 0) andalso
-                        ((xav_i3(Ins) band 7) =:= 0)) of
-                        true -> B = xav_i2(Ins),
-                        case (B =:= 12) of
-                            true -> xav_hp_pre_put(Pre0, xav_i1(Ins), xav_i3(Ins), nil);
-                            false -> case (xav_hp_pre_get(Pre, B) >= 0) of
-                                true -> xav_hp_pre_put(Pre0, xav_i1(Ins), al_wrap((xav_hp_pre_get(Pre, B) + xav_i3(Ins))), nil);
-                                false -> Pre0
-                            end
+                    case (not ((Wmask band 8192) =:= 0)) of
+                        true -> case ((Hp =:= nil orelse Hp =:= []) andalso (Rk1 =:= 0) andalso (FpmOut =:= Fpm)) of
+                            true -> FpmOut;
+                            false -> xav_fpm_hp_put(FpmOut, [0, 0, Rk1, 0, nil])
                         end;
-                        false -> case ((Op =:= 11) andalso
-                            (not (xav_i1(Ins) =:= 12)) andalso
-                            al_truthy(fixnump(xav_i2(Ins))) andalso
-                            (xav_i2(Ins) > 0) andalso
-                            ((xav_i2(Ins) band 7) =:= 0) andalso
-                            (xav_hp_pre_get(Pre, xav_i1(Ins)) >= 0)) of
-                            true -> xav_hp_pre_put(Pre0, xav_i1(Ins), al_wrap((xav_hp_pre_get(Pre, xav_i1(Ins)) + xav_i2(Ins))), nil);
-                            false -> case ((Op =:= 1) andalso (not (xav_i1(Ins) =:= 12))) of
-                                true -> S = xav_i2(Ins),
-                                case (S =:= 12) of
-                                    true -> xav_hp_pre_put(Pre0, xav_i1(Ins), 0, nil);
-                                    false -> case (xav_hp_pre_get(Pre, S) >= 0) of
-                                        true -> xav_hp_pre_put(Pre0, xav_i1(Ins), xav_hp_pre_get(Pre, S), nil);
+                        false -> case (not ((Wmask band 4096) =:= 0)) of
+                            true -> Rem1 = case ((Op =:= 11) andalso
+                                (xav_i1(Ins) =:= 12) andalso
+                                al_truthy(fixnump(xav_i2(Ins))) andalso
+                                (Rem >= xav_i2(Ins))) of
+                                true -> al_wrap((Rem - xav_i2(Ins)));
+                                false -> case ((Op =:= 14) andalso
+                                    (xav_i1(Ins) =:= 12) andalso
+                                    (xav_i2(Ins) =:= 0) andalso
+                                    al_truthy(fixnump(xav_i3(Ins))) andalso
+                                    (Grant >= xav_i3(Ins))) of
+                                    true -> al_wrap((Grant - xav_i3(Ins)));
+                                    false -> case ((Op =:= 14) andalso
+                                        (xav_i1(Ins) =:= 12) andalso
+                                        (xav_i2(Ins) =:= 12) andalso
+                                        al_truthy(fixnump(xav_i3(Ins))) andalso
+                                        (Rem >= xav_i3(Ins))) of
+                                        true -> al_wrap((Rem - xav_i3(Ins)));
+                                        false -> 0
+                                    end
+                                end
+                            end,
+                            case ((Hp =:= nil orelse Hp =:= []) andalso
+                                (Rem1 =:= 0) andalso
+                                (Rk1 =:= 0) andalso
+                                (FpmOut =:= Fpm)) of
+                                true -> FpmOut;
+                                false -> xav_fpm_hp_put(FpmOut, [Rem1, 0, Rk1, 0, nil])
+                            end;
+                            false -> Grant1 = case ((Wmask band 1) =:= 0) of
+                                true -> Grant;
+                                false -> 0
+                            end,
+                            Hc1 = (Hc band ((Wmask bxor 65535) band 65535)),
+                            Pre0 = case (Pre =:= nil orelse Pre =:= []) of
+                                true -> nil;
+                                false -> xav_hp_pre_del_mask(Pre, Wmask, nil)
+                            end,
+                            Pre1 = case ((Op =:= 14) andalso
+                                (not (xav_i1(Ins) =:= 12)) andalso
+                                al_truthy(fixnump(xav_i3(Ins))) andalso
+                                (xav_i3(Ins) > 0) andalso
+                                ((xav_i3(Ins) band 7) =:= 0)) of
+                                true -> B = xav_i2(Ins),
+                                case (B =:= 12) of
+                                    true -> xav_hp_pre_put(Pre0, xav_i1(Ins), xav_i3(Ins), nil);
+                                    false -> case (xav_hp_pre_get(Pre, B) >= 0) of
+                                        true -> xav_hp_pre_put(Pre0, xav_i1(Ins), al_wrap((xav_hp_pre_get(Pre, B) + xav_i3(Ins))), nil);
                                         false -> Pre0
                                     end
                                 end;
-                                false -> Pre0
+                                false -> case ((Op =:= 11) andalso
+                                    (not (xav_i1(Ins) =:= 12)) andalso
+                                    al_truthy(fixnump(xav_i2(Ins))) andalso
+                                    (xav_i2(Ins) > 0) andalso
+                                    ((xav_i2(Ins) band 7) =:= 0) andalso
+                                    (xav_hp_pre_get(Pre, xav_i1(Ins)) >= 0)) of
+                                    true -> xav_hp_pre_put(Pre0, xav_i1(Ins), al_wrap((xav_hp_pre_get(Pre, xav_i1(Ins)) + xav_i2(Ins))), nil);
+                                    false -> case ((Op =:= 1) andalso (not (xav_i1(Ins) =:= 12))) of
+                                        true -> S = xav_i2(Ins),
+                                        case (S =:= 12) of
+                                            true -> xav_hp_pre_put(Pre0, xav_i1(Ins), 0, nil);
+                                            false -> case (xav_hp_pre_get(Pre, S) >= 0) of
+                                                true -> xav_hp_pre_put(Pre0, xav_i1(Ins), xav_hp_pre_get(Pre, S), nil);
+                                                false -> Pre0
+                                            end
+                                        end;
+                                        false -> Pre0
+                                    end
+                                end
+                            end,
+                            case ((FpmOut =:= Fpm) andalso
+                                (Grant1 =:= Grant) andalso
+                                (Rk1 =:= Rk) andalso
+                                (Hc1 =:= Hc) andalso
+                                (Pre1 =:= Pre)) of
+                                true -> FpmOut;
+                                false -> case ((Rem =:= 0) andalso
+                                    (Grant1 =:= 0) andalso
+                                    (Rk1 =:= 0) andalso
+                                    (Hc1 =:= 0) andalso
+                                    (Pre1 =:= nil orelse Pre1 =:= [])) of
+                                    true -> case ((Hp =:= nil orelse Hp =:= []) andalso (FpmOut =:= Fpm)) of
+                                        true -> FpmOut;
+                                        false -> xav_fpm_hp_put(FpmOut, nil)
+                                    end;
+                                    false -> xav_fpm_hp_put(FpmOut, [Rem, Grant1, Rk1, Hc1, Pre1])
+                                end
                             end
                         end
-                    end,
-                    xav_fpm_hp_put(FpmOut, [Rem, Grant1, Rk1, Hc1, Pre1])
-                end
+                    end
             end
     end.
 
@@ -1412,8 +1453,8 @@ xav_inst_rw_masks(Ins) ->
         AlCase_10 when AlCase_10 =:= 23; AlCase_10 =:= 25; AlCase_10 =:= 26; AlCase_10 =:= 29; AlCase_10 =:= 30; AlCase_10 =:= 37 -> D_1 = xav_i1(Ins),
         S_1 = xav_i2(Ins),
         {values, (xav_bitm(D_1) bor xav_bitm(S_1)), xav_bitm(D_1), 0, 0};
-        AlCase_11 when AlCase_11 =:= 40; AlCase_11 =:= 42; AlCase_11 =:= 44; AlCase_11 =:= 187; AlCase_11 =:= 120 -> {values, (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins))), xav_bitm(xav_i1(Ins)), 0, 0};
-        AlCase_12 when AlCase_12 =:= 41; AlCase_12 =:= 43; AlCase_12 =:= 45; AlCase_12 =:= 188; AlCase_12 =:= 190 -> {values, (xav_bitm(xav_i1(Ins)) bor (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins)))), 0, 0, 0};
+        AlCase_11 when AlCase_11 =:= 40; AlCase_11 =:= 42; AlCase_11 =:= 44; AlCase_11 =:= 187; AlCase_11 =:= 120; AlCase_11 =:= 246; AlCase_11 =:= 247 -> {values, (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins))), xav_bitm(xav_i1(Ins)), 0, 0};
+        AlCase_12 when AlCase_12 =:= 41; AlCase_12 =:= 43; AlCase_12 =:= 45; AlCase_12 =:= 188; AlCase_12 =:= 190; AlCase_12 =:= 248 -> {values, (xav_bitm(xav_i1(Ins)) bor (xav_bitm(xav_i2(Ins)) bor xav_bitm(xav_i3(Ins)))), 0, 0, 0};
         52 -> {values, 1, 4, 0, 0};
         53 -> {values, 1, 2051, 0, 0};
         AlCase_13 when AlCase_13 =:= 54; AlCase_13 =:= 55 -> {values, 194, 194, 0, 0};
@@ -1683,7 +1724,8 @@ xav_mem_access_info(Ins) ->
         122 -> {values, 5, xav_i1(Ins), xav_i2(Ins), 32};
         128 -> {values, 5, xav_i1(Ins), xav_i2(Ins), 32};
         40 -> {values, 6, xav_i2(Ins), 0, 1};
-        42 -> {values, 6, xav_i2(Ins), 0, 4};
+        246 -> {values, 6, xav_i2(Ins), 0, 2};
+        AlCase_2 when AlCase_2 =:= 42; AlCase_2 =:= 247 -> {values, 6, xav_i2(Ins), 0, 4};
         44 -> {values, 6, xav_i2(Ins), 0, 8};
         187 -> {values, 6, xav_i2(Ins), 0, 8};
         196 -> {values, 6, xav_i2(Ins), 0, 8};
@@ -1691,7 +1733,7 @@ xav_mem_access_info(Ins) ->
         210 -> {values, 6, xav_i2(Ins), 0, xav_vsib_width(Ins)};
         120 -> {values, 6, xav_i2(Ins), 0, 4};
         41 -> {values, 7, xav_i1(Ins), 0, 1};
-        43 -> {values, 7, xav_i1(Ins), 0, 4};
+        AlCase_3 when AlCase_3 =:= 43; AlCase_3 =:= 248 -> {values, 7, xav_i1(Ins), 0, 4};
         45 -> {values, 7, xav_i1(Ins), 0, 8};
         188 -> {values, 7, xav_i1(Ins), 0, 8};
         190 -> {values, 7, xav_i1(Ins), 0, 8};
@@ -1784,7 +1826,7 @@ xav_rt_nonfx_ret_p(Tgt) ->
 xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots, R10Alloc, Nfx, CodeLbls, Fpm) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 78; AlCase_1 =:= 189; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 137; AlCase_1 =:= 138; AlCase_1 =:= 207; AlCase_1 =:= 139; AlCase_1 =:= 183; AlCase_1 =:= 235; AlCase_1 =:= 236 -> D = xav_i1(Ins),
+        AlCase_1 when AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 78; AlCase_1 =:= 189; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 137; AlCase_1 =:= 138; AlCase_1 =:= 207; AlCase_1 =:= 139; AlCase_1 =:= 183; AlCase_1 =:= 235; AlCase_1 =:= 236; AlCase_1 =:= 245; AlCase_1 =:= 246; AlCase_1 =:= 247 -> D = xav_i1(Ins),
         {values, xav_vk_set(Vk, D, 2), Rslots, xav_nfx_clr(Nfx, D)};
         AlCase_2 when AlCase_2 =:= 53; AlCase_2 =:= 227; AlCase_2 =:= 228; AlCase_2 =:= 229 -> {values, xav_vk_set(Vk, 0, 2), Rslots, xav_nfx_clr(Nfx, 0)};
         AlCase_3 when AlCase_3 =:= 35; AlCase_3 =:= 36 -> Dst = xav_i1(Ins),
@@ -2377,7 +2419,7 @@ xav_gpr_write_superset(Ins) ->
         AlCase_1 when AlCase_1 =:= 9; AlCase_1 =:= 59 -> 65535;
         AlCase_2 when AlCase_2 =:= 18; AlCase_2 =:= 20 -> 16;
         19 -> (xav_bitm(xav_i1(Ins)) bor 16);
-        AlCase_3 when AlCase_3 =:= 0; AlCase_3 =:= 3; AlCase_3 =:= 5; AlCase_3 =:= 6; AlCase_3 =:= 7; AlCase_3 =:= 8; AlCase_3 =:= 10; AlCase_3 =:= 13; AlCase_3 =:= 17; AlCase_3 =:= 21; AlCase_3 =:= 22; AlCase_3 =:= 28; AlCase_3 =:= 39; AlCase_3 =:= 41; AlCase_3 =:= 43; AlCase_3 =:= 45; AlCase_3 =:= 188; AlCase_3 =:= 190; AlCase_3 =:= 46; AlCase_3 =:= 47; AlCase_3 =:= 48; AlCase_3 =:= 49; AlCase_3 =:= 50; AlCase_3 =:= 51; AlCase_3 =:= 191; AlCase_3 =:= 60; AlCase_3 =:= 71; AlCase_3 =:= 75; AlCase_3 =:= 79; AlCase_3 =:= 81; AlCase_3 =:= 82; AlCase_3 =:= 83; AlCase_3 =:= 85; AlCase_3 =:= 86; AlCase_3 =:= 87; AlCase_3 =:= 88; AlCase_3 =:= 89; AlCase_3 =:= 90; AlCase_3 =:= 91; AlCase_3 =:= 92; AlCase_3 =:= 94; AlCase_3 =:= 95; AlCase_3 =:= 96; AlCase_3 =:= 97; AlCase_3 =:= 98; AlCase_3 =:= 99; AlCase_3 =:= 100; AlCase_3 =:= 101; AlCase_3 =:= 102; AlCase_3 =:= 105; AlCase_3 =:= 106; AlCase_3 =:= 107; AlCase_3 =:= 108; AlCase_3 =:= 109; AlCase_3 =:= 110; AlCase_3 =:= 111; AlCase_3 =:= 112; AlCase_3 =:= 113; AlCase_3 =:= 114; AlCase_3 =:= 115; AlCase_3 =:= 116; AlCase_3 =:= 117; AlCase_3 =:= 118; AlCase_3 =:= 119; AlCase_3 =:= 121; AlCase_3 =:= 122; AlCase_3 =:= 123; AlCase_3 =:= 124; AlCase_3 =:= 125; AlCase_3 =:= 126; AlCase_3 =:= 127; AlCase_3 =:= 128; AlCase_3 =:= 129; AlCase_3 =:= 130; AlCase_3 =:= 131; AlCase_3 =:= 133; AlCase_3 =:= 134; AlCase_3 =:= 136; AlCase_3 =:= 142; AlCase_3 =:= 144; AlCase_3 =:= 150; AlCase_3 =:= 151; AlCase_3 =:= 152; AlCase_3 =:= 153; AlCase_3 =:= 154; AlCase_3 =:= 155; AlCase_3 =:= 156; AlCase_3 =:= 157; AlCase_3 =:= 158; AlCase_3 =:= 159; AlCase_3 =:= 160; AlCase_3 =:= 161; AlCase_3 =:= 162; AlCase_3 =:= 164; AlCase_3 =:= 165; AlCase_3 =:= 166; AlCase_3 =:= 167; AlCase_3 =:= 168; AlCase_3 =:= 169; AlCase_3 =:= 170; AlCase_3 =:= 171; AlCase_3 =:= 172; AlCase_3 =:= 173; AlCase_3 =:= 174; AlCase_3 =:= 175; AlCase_3 =:= 176; AlCase_3 =:= 178; AlCase_3 =:= 179; AlCase_3 =:= 180; AlCase_3 =:= 181; AlCase_3 =:= 184; AlCase_3 =:= 185; AlCase_3 =:= 186; AlCase_3 =:= 192; AlCase_3 =:= 193; AlCase_3 =:= 194; AlCase_3 =:= 195; AlCase_3 =:= 196; AlCase_3 =:= 197; AlCase_3 =:= 198; AlCase_3 =:= 199; AlCase_3 =:= 200; AlCase_3 =:= 201; AlCase_3 =:= 202; AlCase_3 =:= 203; AlCase_3 =:= 204; AlCase_3 =:= 205; AlCase_3 =:= 206; AlCase_3 =:= 208; AlCase_3 =:= 209; AlCase_3 =:= 210; AlCase_3 =:= 211; AlCase_3 =:= 212; AlCase_3 =:= 213; AlCase_3 =:= 214; AlCase_3 =:= 215; AlCase_3 =:= 216; AlCase_3 =:= 217; AlCase_3 =:= 218; AlCase_3 =:= 219; AlCase_3 =:= 220; AlCase_3 =:= 221; AlCase_3 =:= 222; AlCase_3 =:= 223; AlCase_3 =:= 224; AlCase_3 =:= 225; AlCase_3 =:= 226; AlCase_3 =:= 230; AlCase_3 =:= 231; AlCase_3 =:= 232; AlCase_3 =:= 234; AlCase_3 =:= 237; AlCase_3 =:= 239; AlCase_3 =:= 240; AlCase_3 =:= 241; AlCase_3 =:= 242 -> 0;
+        AlCase_3 when AlCase_3 =:= 0; AlCase_3 =:= 3; AlCase_3 =:= 5; AlCase_3 =:= 6; AlCase_3 =:= 7; AlCase_3 =:= 8; AlCase_3 =:= 10; AlCase_3 =:= 13; AlCase_3 =:= 17; AlCase_3 =:= 21; AlCase_3 =:= 22; AlCase_3 =:= 28; AlCase_3 =:= 39; AlCase_3 =:= 41; AlCase_3 =:= 43; AlCase_3 =:= 45; AlCase_3 =:= 188; AlCase_3 =:= 190; AlCase_3 =:= 248; AlCase_3 =:= 46; AlCase_3 =:= 47; AlCase_3 =:= 48; AlCase_3 =:= 49; AlCase_3 =:= 50; AlCase_3 =:= 51; AlCase_3 =:= 191; AlCase_3 =:= 60; AlCase_3 =:= 71; AlCase_3 =:= 75; AlCase_3 =:= 79; AlCase_3 =:= 81; AlCase_3 =:= 82; AlCase_3 =:= 83; AlCase_3 =:= 85; AlCase_3 =:= 86; AlCase_3 =:= 87; AlCase_3 =:= 88; AlCase_3 =:= 89; AlCase_3 =:= 90; AlCase_3 =:= 91; AlCase_3 =:= 92; AlCase_3 =:= 94; AlCase_3 =:= 95; AlCase_3 =:= 96; AlCase_3 =:= 97; AlCase_3 =:= 98; AlCase_3 =:= 99; AlCase_3 =:= 100; AlCase_3 =:= 101; AlCase_3 =:= 102; AlCase_3 =:= 105; AlCase_3 =:= 106; AlCase_3 =:= 107; AlCase_3 =:= 108; AlCase_3 =:= 109; AlCase_3 =:= 110; AlCase_3 =:= 111; AlCase_3 =:= 112; AlCase_3 =:= 113; AlCase_3 =:= 114; AlCase_3 =:= 115; AlCase_3 =:= 116; AlCase_3 =:= 117; AlCase_3 =:= 118; AlCase_3 =:= 119; AlCase_3 =:= 121; AlCase_3 =:= 122; AlCase_3 =:= 123; AlCase_3 =:= 124; AlCase_3 =:= 125; AlCase_3 =:= 126; AlCase_3 =:= 127; AlCase_3 =:= 128; AlCase_3 =:= 129; AlCase_3 =:= 130; AlCase_3 =:= 131; AlCase_3 =:= 133; AlCase_3 =:= 134; AlCase_3 =:= 136; AlCase_3 =:= 142; AlCase_3 =:= 144; AlCase_3 =:= 150; AlCase_3 =:= 151; AlCase_3 =:= 152; AlCase_3 =:= 153; AlCase_3 =:= 154; AlCase_3 =:= 155; AlCase_3 =:= 156; AlCase_3 =:= 157; AlCase_3 =:= 158; AlCase_3 =:= 159; AlCase_3 =:= 160; AlCase_3 =:= 161; AlCase_3 =:= 162; AlCase_3 =:= 164; AlCase_3 =:= 165; AlCase_3 =:= 166; AlCase_3 =:= 167; AlCase_3 =:= 168; AlCase_3 =:= 169; AlCase_3 =:= 170; AlCase_3 =:= 171; AlCase_3 =:= 172; AlCase_3 =:= 173; AlCase_3 =:= 174; AlCase_3 =:= 175; AlCase_3 =:= 176; AlCase_3 =:= 178; AlCase_3 =:= 179; AlCase_3 =:= 180; AlCase_3 =:= 181; AlCase_3 =:= 184; AlCase_3 =:= 185; AlCase_3 =:= 186; AlCase_3 =:= 192; AlCase_3 =:= 193; AlCase_3 =:= 194; AlCase_3 =:= 195; AlCase_3 =:= 196; AlCase_3 =:= 197; AlCase_3 =:= 198; AlCase_3 =:= 199; AlCase_3 =:= 200; AlCase_3 =:= 201; AlCase_3 =:= 202; AlCase_3 =:= 203; AlCase_3 =:= 204; AlCase_3 =:= 205; AlCase_3 =:= 206; AlCase_3 =:= 208; AlCase_3 =:= 209; AlCase_3 =:= 210; AlCase_3 =:= 211; AlCase_3 =:= 212; AlCase_3 =:= 213; AlCase_3 =:= 214; AlCase_3 =:= 215; AlCase_3 =:= 216; AlCase_3 =:= 217; AlCase_3 =:= 218; AlCase_3 =:= 219; AlCase_3 =:= 220; AlCase_3 =:= 221; AlCase_3 =:= 222; AlCase_3 =:= 223; AlCase_3 =:= 224; AlCase_3 =:= 225; AlCase_3 =:= 226; AlCase_3 =:= 230; AlCase_3 =:= 231; AlCase_3 =:= 232; AlCase_3 =:= 234; AlCase_3 =:= 237; AlCase_3 =:= 239; AlCase_3 =:= 240; AlCase_3 =:= 241; AlCase_3 =:= 242 -> 0;
         _ -> {values, _R, Wm, _Xr, _Xw} = xav_amir_rw_masks(Ins),
         case (Wm =:= 0) of
             true -> 65535;
@@ -2585,7 +2627,7 @@ xav_impl_idiom_w(Imap, Lo, Idx, F) ->
 % -spec xav_slot_eq_pure_op_p(integer()) -> boolean().
 xav_slot_eq_pure_op_p(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 29; AlCase_1 =:= 31; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 52; AlCase_1 =:= 56; AlCase_1 =:= 60; AlCase_1 =:= 63; AlCase_1 =:= 69; AlCase_1 =:= 70; AlCase_1 =:= 75; AlCase_1 =:= 76; AlCase_1 =:= 78; AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 81; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 84; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 93; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 97; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 114; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 120; AlCase_1 =:= 135; AlCase_1 =:= 139; AlCase_1 =:= 140; AlCase_1 =:= 141; AlCase_1 =:= 143; AlCase_1 =:= 145; AlCase_1 =:= 148; AlCase_1 =:= 152; AlCase_1 =:= 153; AlCase_1 =:= 154; AlCase_1 =:= 155; AlCase_1 =:= 156; AlCase_1 =:= 157; AlCase_1 =:= 163; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 179; AlCase_1 =:= 180; AlCase_1 =:= 181; AlCase_1 =:= 184; AlCase_1 =:= 185; AlCase_1 =:= 187; AlCase_1 =:= 192; AlCase_1 =:= 193; AlCase_1 =:= 195; AlCase_1 =:= 199; AlCase_1 =:= 200; AlCase_1 =:= 201; AlCase_1 =:= 202; AlCase_1 =:= 203; AlCase_1 =:= 204; AlCase_1 =:= 205; AlCase_1 =:= 206 -> true;
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 10; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 13; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 28; AlCase_1 =:= 29; AlCase_1 =:= 31; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 52; AlCase_1 =:= 56; AlCase_1 =:= 60; AlCase_1 =:= 63; AlCase_1 =:= 69; AlCase_1 =:= 70; AlCase_1 =:= 75; AlCase_1 =:= 76; AlCase_1 =:= 78; AlCase_1 =:= 79; AlCase_1 =:= 80; AlCase_1 =:= 81; AlCase_1 =:= 82; AlCase_1 =:= 83; AlCase_1 =:= 84; AlCase_1 =:= 85; AlCase_1 =:= 86; AlCase_1 =:= 87; AlCase_1 =:= 88; AlCase_1 =:= 89; AlCase_1 =:= 90; AlCase_1 =:= 91; AlCase_1 =:= 92; AlCase_1 =:= 93; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 97; AlCase_1 =:= 99; AlCase_1 =:= 100; AlCase_1 =:= 101; AlCase_1 =:= 102; AlCase_1 =:= 114; AlCase_1 =:= 116; AlCase_1 =:= 117; AlCase_1 =:= 118; AlCase_1 =:= 119; AlCase_1 =:= 120; AlCase_1 =:= 135; AlCase_1 =:= 139; AlCase_1 =:= 140; AlCase_1 =:= 141; AlCase_1 =:= 143; AlCase_1 =:= 145; AlCase_1 =:= 148; AlCase_1 =:= 152; AlCase_1 =:= 153; AlCase_1 =:= 154; AlCase_1 =:= 155; AlCase_1 =:= 156; AlCase_1 =:= 157; AlCase_1 =:= 163; AlCase_1 =:= 168; AlCase_1 =:= 169; AlCase_1 =:= 170; AlCase_1 =:= 179; AlCase_1 =:= 180; AlCase_1 =:= 181; AlCase_1 =:= 184; AlCase_1 =:= 185; AlCase_1 =:= 187; AlCase_1 =:= 192; AlCase_1 =:= 193; AlCase_1 =:= 195; AlCase_1 =:= 199; AlCase_1 =:= 200; AlCase_1 =:= 201; AlCase_1 =:= 202; AlCase_1 =:= 203; AlCase_1 =:= 204; AlCase_1 =:= 205; AlCase_1 =:= 206; AlCase_1 =:= 245; AlCase_1 =:= 246; AlCase_1 =:= 247 -> true;
         _ -> nil
     end.
 

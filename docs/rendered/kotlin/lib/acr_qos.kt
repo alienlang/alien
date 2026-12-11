@@ -11,6 +11,8 @@ object AcrQos {
 
     // import acr_qos_affinity as qa
 
+    // import acr_ref as ref
+
     // Compile-time `--acr-rt-qos` stamp: the driver's rt-qos entries rewrite this exact form to t.
     private fun qosBuildFlagP(): Boolean {
         return null
@@ -101,14 +103,18 @@ object AcrQos {
         }
     }
 
-    // Per-actor strictly increasing correlation ref: the CLOCK_MONOTONIC tick, returned only after the
-    // clock has moved past it, so two calls in one actor never share a ref; requests pair it with the
-    // requester pid, which makes (pid, ref) unique across actors too.
-    // !caps: !io
+    // Process-wide unique correlation ref via acr-make-ref (falling back to a moved CLOCK_MONOTONIC
+    // tick only on stock runtime), eliminating busy-wait spinning and cross-call ref collisions.
+    // !caps: (!io !actors)
     private fun qosFreshRef(): Long {
-        val t0 = sysTimeNs()
-        qosTickPast(t0)
-        return t0
+        val r = Ref.acrMakeRef()
+        if (r != null) {
+            return r
+        } else {
+            val t0 = sysTimeNs()
+            qosTickPast(t0)
+            return t0
+        }
     }
 
     // Liveness proxy body: trap exits and link p (a reaped p reports `exit ... noproc` at once), then
@@ -1138,8 +1144,8 @@ object AcrQos {
             qosAckStoppers(qosStopDrain(st, stoppers), true)
             return "stopped"
         } else {
-            val left = (deadline - sysTimeNs()) / 1000000L
-            val __msg = alRecvTimeout(if (left < 0L) 0L else left) // recv-match
+            val left = qosMsLeft(deadline)
+            val __msg = alRecvTimeout(left) // recv-match
             if (__msg == null) {
                 val st1 = qosFailAllBusy(st, mapKeys(st.busy))
                 qosAckStoppers(qosStopDrain(st1, stoppers), null)
@@ -2252,7 +2258,9 @@ object AcrQos {
                 return qosCsBump(st0, "denied", 1L)
             }
             else -> {
-                val st = qosCsNorm(if (c == null && !(st0.closed != null)) qosCsBind(st0, from) else st0)
+                val stN = qosCsNorm(st0)
+                val hasItem = stN.front != null
+                val st = if (c == null && (!(stN.closed != null) || hasItem != null)) qosCsBind(stN, from) else stN
                 val front = st.front
                 when {
                     front != null -> {

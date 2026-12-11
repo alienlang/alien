@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 56 fns, 14 structs | 46 effectful]
-// effects: spawn=7
+// [Alien pure view (go) | 65 fns, 14 structs | 52 effectful]
+// effects: spawn=8
 package acr_otp
 
 // Alien semantics helpers used below
@@ -51,6 +51,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -102,10 +105,47 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
 }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
@@ -164,6 +204,8 @@ func alSliceHeadOpt[T any](xs []T) *T {
 
 // import acr_supervisor as sup
 
+// import acr_ref as ref
+
 // Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_demonitor) ref).
 // local
 // !caps: !actors
@@ -176,11 +218,47 @@ func __acr_rt_demonitor(ref int64) bool {
 	}
 }
 
+// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+// local
+// !caps: !actors
+func __acr_rt_pid_alive[M any](p AlPid[M]) bool {
+	_s := self()
+	if alEq(p, _s) {
+		return true
+	} else {
+		return pidp(p)
+	}
+}
+
 // Cancel an active remote monitor by reference to avoid stale down messages.
 // local
 // !caps: !actors
 func otpDemonitor(ref int64) bool {
 	return __acr_rt_demonitor(ref)
+}
+
+// Allocate a process-wide unique correlation reference (falling back to clock only on stock runtime).
+// local
+// !caps: (!io !actors)
+func otpFreshRef() int64 {
+	r := ref.acrMakeRef()
+	if (r == nil) {
+		return sysTimeNs()
+	} else {
+		return r
+	}
+}
+
+// Clamp a non-negative millisecond duration to 1_000_000_000 ms so ns scaling and grace additions never wrap i64.
+// local
+func otpClampMs(ms int64) int64 {
+	if (ms <= 0) {
+		return 0
+	} else if (ms > 1000000000) {
+		return 1000000000
+	} else {
+		return ms
+	}
 }
 
 // Emit a recv-match blocking forever when neg-expr < 0 or timing out after after-expr with default-expr.
@@ -250,8 +328,8 @@ func (GenStop[Q, R, K]) isGenMsg() {}
 func genSrvLoop[S any, Q any, R any, K any](state S, handleCall func(S, Q) struct{ Head S; Tail R }, handleCast func(S, K) S) AlSym {
 	__xar_msg := alRecv() // recv-match
 	if __xar_v, ok := __xar_msg.(GenCall); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		from := __xar_v.ReplyTo
 		_ = from
 		req := __xar_v.Req
@@ -259,7 +337,7 @@ func genSrvLoop[S any, Q any, R any, K any](state S, handleCall func(S, Q) struc
 		result := handleCall(state, req)
 		newState := alHead(result)
 		reply := alTail(result)
-		send(from, GenCallReply{Ref: ref, Val: reply})
+		send(from, GenCallReply{Ref: ref_2, Val: reply})
 		return genSrvLoop(newState, handleCall, handleCast)
 	}
 	if __xar_v, ok := __xar_msg.(GenCast); ok {
@@ -269,11 +347,11 @@ func genSrvLoop[S any, Q any, R any, K any](state S, handleCall func(S, Q) struc
 		return genSrvLoop(newState, handleCall, handleCast)
 	}
 	if __xar_v, ok := __xar_msg.(GenStop); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		from := __xar_v.ReplyTo
 		_ = from
-		send(from, GenStopped{Ref: ref})
+		send(from, GenStopped{Ref: ref_2})
 		return alSym("stopped")
 	}
 	return genSrvLoop(state, handleCall, handleCast)
@@ -386,19 +464,20 @@ func genCallProxy[Q any, R any, K any](srv AlPid[GenMsg[Q, R, K]], req Q, ref in
 func genCall[Q any, R any, K any](srv AlPid[GenMsg[Q, R, K]], req Q, timeoutMs int64) *R {
 	genFlushStale()
 	var me AlPid[GenReply[R]] = self()
-	ref := sysTimeNs()
+	ref_2 := otpFreshRef()
+	tms := func() any { if (timeoutMs < 0) { return -1 }; return otpClampMs(timeoutMs) }()
 	_p := spawn(
 		func() any {
-			return genCallProxy(srv, req, ref, me, timeoutMs)
+			return genCallProxy(srv, req, ref_2, me, tms)
 		},
 		nil,
 	)
 	return recvMatchOpt(
-		timeoutMs,
-		alWrap((timeoutMs + 2000)),
+		tms,
+		alWrap((tms + 2000)),
 		nil,
-		(GenCallReply{Ref: r2, Val: reply})(_when, (r2 == ref), reply),
-		(GenCallFailed{Ref: r2})(_when, (r2 == ref), nil),
+		(GenCallReply{Ref: r2, Val: reply})(_when, (r2 == ref_2), reply),
+		(GenCallFailed{Ref: r2})(_when, (r2 == ref_2), nil),
 	)
 }
 
@@ -414,11 +493,12 @@ func genCast[Q any, R any, K any](srv AlPid[GenMsg[Q, R, K]], msg K) bool {
 func genStop[Q any, R any, K any](srv AlPid[GenMsg[Q, R, K]], timeoutMs int64) bool {
 	genFlushStale()
 	var me AlPid[GenReply[R]] = self()
-	ref := sysTimeNs()
+	ref_2 := otpFreshRef()
+	tms := otpClampMs(timeoutMs)
 	mref := monitor(srv)
-	send(srv, GenStop{Ref: ref, ReplyTo: me})
+	send(srv, GenStop{Ref: ref_2, ReplyTo: me})
 	how := func() any {
-		__xar_msg := alRecvTimeout(timeoutMs) // recv-match
+		__xar_msg := alRecvTimeout(tms) // recv-match
 		if __xar_msg == nil {
 			return nil
 		} else {
@@ -426,7 +506,7 @@ func genStop[Q any, R any, K any](srv AlPid[GenMsg[Q, R, K]], timeoutMs int64) b
 			if __xar_v, ok := __xar_m.(GenStopped); ok {
 				r2 := __xar_v.Ref
 				_ = r2
-				if (r2 == ref) {
+				if (r2 == ref_2) {
 					return alSym("stopped")
 				}
 			}
@@ -563,15 +643,15 @@ func makeDsupstate[M any](children map[AlSym]AlPid[M], zombies map[AlSym]AlPid[M
 	return DsupState[M]{Children: children, Zombies: zombies, RestartTs: restartTs, MaxRestarts: maxRestarts, MaxSeconds: maxSeconds}
 }
 
-// Prune restart timestamps older than the sliding window cutoff.
+// Prune restart timestamps strictly older than window-ns relative to now (overflow-proof age check).
 // local
-func dsupPruneTs(ts []int64, cutoff int64, acc []int64) []int64 {
+func dsupPruneTs(ts []int64, now int64, windowNs int64, acc []int64) []int64 {
 	if (ts == nil) {
 		return reverse(acc)
-	} else if (alHead(ts) >= cutoff) {
-		return dsupPruneTs(alTail(ts), cutoff, alCons(alHead(ts), acc))
+	} else if (alWrap((now - alHead(ts))) <= windowNs) {
+		return dsupPruneTs(alTail(ts), now, windowNs, alCons(alHead(ts), acc))
 	} else {
-		return dsupPruneTs(alTail(ts), cutoff, acc)
+		return dsupPruneTs(alTail(ts), now, windowNs, acc)
 	}
 }
 
@@ -597,10 +677,11 @@ func dsupAwaitDowns[M any](waiting map[AlPid[M]]bool, deadlineNs int64) map[AlPi
 	if (alLen(waiting) == 0) {
 		return waiting
 	} else {
-		remMs := alDiv((deadlineNs - sysTimeNs()), 1000000)
-		if (remMs <= 0) {
+		rem := alWrap((deadlineNs - sysTimeNs()))
+		if (rem <= 0) {
 			return waiting
 		} else {
+			remMs := alWrap((1 + alWrap(alDiv(alWrap((rem - 1)), 1000000))))
 			__xar_msg := alRecvTimeout(remMs) // recv-match
 			if __xar_msg == nil {
 				return waiting
@@ -650,8 +731,20 @@ func dsupPidsOf[M any](ks []AlSym, ch map[AlSym]AlPid[M], acc []AlPid[M]) []AlPi
 // local
 // !caps: (!io !actors)
 func dsupKillAll[M any](ch map[AlSym]AlPid[M], timeoutMs int64) bool {
+	tms := otpClampMs(timeoutMs)
 	waiting := dsupKillPids(dsupPidsOf(mapKeys(ch), ch, nil), map[any]any{})
-	left := dsupAwaitDowns(waiting, (sysTimeNs() + (timeoutMs * 1000000)))
+	left := dsupAwaitDowns(waiting, alWrap((sysTimeNs() + alWrap((tms * 1000000)))))
+	return (alLen(left) == 0)
+}
+
+// Kill both live children and unreaped zombies concurrently under one shared deadline.
+// local
+// !caps: (!io !actors)
+func dsupKillBoth[M any](ch map[AlSym]AlPid[M], zs map[AlSym]AlPid[M], timeoutMs int64) bool {
+	tms := otpClampMs(timeoutMs)
+	allPids := dsupPidsOf(mapKeys(zs), zs, dsupPidsOf(mapKeys(ch), ch, nil))
+	waiting := dsupKillPids(allPids, map[any]any{})
+	left := dsupAwaitDowns(waiting, alWrap((sysTimeNs() + alWrap((tms * 1000000)))))
 	return (alLen(left) == 0)
 }
 
@@ -705,35 +798,35 @@ func dsupLoop[M any, R any](body func(AlSym) R, st DsupState[M]) AlSym {
 	zombies := dsupstateZombies(st)
 	__xar_msg := alRecv() // recv-match
 	if __xar_v, ok := __xar_msg.(DynSupStartChild); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		from := __xar_v.ReplyTo
 		_ = from
 		cid := __xar_v.Id
 		_ = cid
 		if (alHas(children, cid) || alHas(zombies, cid)) {
-			send(from, DynSupStarted{Ref: ref, Cpid: nil})
+			send(from, DynSupStarted{Ref: ref_2, Cpid: nil})
 			return dsupLoop(body, st)
 		} else {
 			cpid := dsupSpawnChild(me, body, cid)
-			send(from, DynSupStarted{Ref: ref, Cpid: cpid})
+			send(from, DynSupStarted{Ref: ref_2, Cpid: cpid})
 			return dsupLoop(body, dsupWith(st, alPut(children, cid, cpid), zombies))
 		}
 	}
 	if __xar_v, ok := __xar_msg.(DynSupTermChild); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		from := __xar_v.ReplyTo
 		_ = from
 		cid := __xar_v.Id
 		_ = cid
 		if (!(alHas(children, cid))) {
-			send(from, DynSupTermed{Ref: ref, Ok: nil})
+			send(from, DynSupTermed{Ref: ref_2, Ok: nil})
 			return dsupLoop(body, st)
 		} else {
 			cpid := alGet(children, cid)
 			dead := dsupKillAll(alPut(map[any]any{}, cid, cpid), 5000)
-			send(from, DynSupTermed{Ref: ref, Ok: dead})
+			send(from, DynSupTermed{Ref: ref_2, Ok: dead})
 			return dsupLoop(
 				body,
 				dsupWith(
@@ -745,20 +838,23 @@ func dsupLoop[M any, R any](body func(AlSym) R, st DsupState[M]) AlSym {
 		}
 	}
 	if __xar_v, ok := __xar_msg.(DynSupWhichChildren); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		from := __xar_v.ReplyTo
 		_ = from
-		send(from, DynSupChildren{Ref: ref, Items: dsupChildrenList(mapKeys(children), children, nil)})
+		send(
+			from,
+			DynSupChildren{Ref: ref_2, Items: dsupChildrenList(mapKeys(children), children, nil)},
+		)
 		return dsupLoop(body, st)
 	}
 	if __xar_v, ok := __xar_msg.(DynSupStop); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		from := __xar_v.ReplyTo
 		_ = from
-		dsupKillAll(children, 5000)
-		send(from, DynSupStopped{Ref: ref})
+		dsupKillBoth(children, zombies, 5000)
+		send(from, DynSupStopped{Ref: ref_2})
 		return alSym("stopped")
 	}
 	if (alIsPair(__xar_msg) &&
@@ -790,11 +886,20 @@ func dsupLoop[M any, R any](body func(AlSym) R, st DsupState[M]) AlSym {
 			return dsupLoop(body, dsupWith(st, alDel(children, cid), zombies))
 		} else {
 			now := sysTimeNs()
-			windowNs := (dsupstateMaxSeconds(st) * 1000000000)
-			cutoff := (now - windowNs)
-			recent := alCons(now, dsupPruneTs(dsupstateRestartTs(st), cutoff, nil))
+			winSec := func() any {
+				s0 := dsupstateMaxSeconds(st)
+				if (s0 < 1) {
+					return 1
+				} else if (s0 > 1000000000) {
+					return 1000000000
+				} else {
+					return s0
+				}
+			}()
+			windowNs := alWrap((winSec * 1000000000))
+			recent := alCons(now, dsupPruneTs(dsupstateRestartTs(st), now, windowNs, nil))
 			if (alLen(recent) > dsupstateMaxRestarts(st)) {
-				dsupKillAll(alDel(children, cid), 5000)
+				dsupKillBoth(alDel(children, cid), zombies, 5000)
 				return alSym("max-restarts")
 			} else {
 				newPid := dsupSpawnChild(me, body, cid)
@@ -818,13 +923,20 @@ func dsupLoop[M any, R any](body func(AlSym) R, st DsupState[M]) AlSym {
 // restart-intensity window; each child is linked to the supervisor before its body starts.
 // !caps: (!io !actors !ef)
 func dynSupStart[M any, R any](maxRestarts int64, maxSeconds int64, childBody func(AlSym) R) AlPid[DynSupCmd[M]] {
-	return spawn(
-		func() any {
-			sup.trapExit(true)
-			return dsupLoop(childBody, makeDsupstate(map[any]any{}, map[any]any{}, nil, maxRestarts, maxSeconds))
-		},
-		nil,
-	)
+	if (maxRestarts < 0) {
+		panic(alCat("dyn-sup: max-restarts must be >= 0, got: ", alStr(maxRestarts)))
+	} else if (maxSeconds < 1) {
+		panic(alCat("dyn-sup: max-seconds must be >= 1, got: ", alStr(maxSeconds)))
+	} else {
+		wsec := func() any { if (maxSeconds > 1000000000) { return 1000000000 }; return maxSeconds }()
+		return spawn(
+			func() any {
+				sup.trapExit(true)
+				return dsupLoop(childBody, makeDsupstate(map[any]any{}, map[any]any{}, nil, maxRestarts, wsec))
+			},
+			nil,
+		)
+	}
 }
 
 // Discard dynamic-supervisor replies left over from earlier timed-out calls.
@@ -852,32 +964,37 @@ func dsupFlushStale[M any]() bool {
 	}
 }
 
-// Emit a synchronous dynamic-supervisor RPC: flush stale replies, send msg-ctor, match reply-ctor on ref.
+// Emit a synchronous dynamic-supervisor RPC: fast-fail if dead, flush stale replies, match on fresh ref.
 // macro
 func dsupRpc(supPid any, msgCtor any, msgArgs any, replyCtor any, hasVal any) any {
 	replyPat := func() any { if alTruthy(hasVal) { return []any{replyCtor, alSym("r2"), alSym("val")} }; return []any{replyCtor, alSym("r2")} }()
 	replyRes := func() any { if alTruthy(hasVal) { return alSym("val") }; return true }()
 	return []any{
-		alSym("progn"),
-		[]any{alSym("dsup-flush-stale")},
+		alSym("if"),
+		[]any{alSym("not"), []any{alSym("__acr_rt_pid_alive"), supPid}},
+		nil,
 		[]any{
-			alSym("let*"),
+			alSym("progn"),
+			[]any{alSym("dsup-flush-stale")},
 			[]any{
+				alSym("let*"),
 				[]any{
-					[]any{alSym("me"), []any{alSym("pid"), []any{alSym("dynsupreply"), alSym("m")}}},
-					[]any{alSym("self")},
+					[]any{
+						[]any{alSym("me"), []any{alSym("pid"), []any{alSym("dynsupreply"), alSym("m")}}},
+						[]any{alSym("self")},
+					},
+					[]any{alSym("ref"), []any{alSym("otp-fresh-ref")}},
 				},
-				[]any{alSym("ref"), []any{alSym("sys-time-ns")}},
-			},
-			[]any{
-				alSym("send"),
-				supPid,
-				alCons(msgCtor, alCons(alSym("ref"), alCons(alSym("me"), msgArgs))),
-			},
-			[]any{
-				alSym("recv-match"),
-				[]any{replyPat, alSym(":when"), []any{alSym("fx="), alSym("r2"), alSym("ref")}, replyRes},
-				[]any{[]any{alSym(":after"), 10000}, nil},
+				[]any{
+					alSym("send"),
+					supPid,
+					alCons(msgCtor, alCons(alSym("ref"), alCons(alSym("me"), msgArgs))),
+				},
+				[]any{
+					alSym("recv-match"),
+					[]any{replyPat, alSym(":when"), []any{alSym("fx="), alSym("r2"), alSym("ref")}, replyRes},
+					[]any{[]any{alSym(":after"), 10000}, nil},
+				},
 			},
 		},
 	}
@@ -1060,15 +1177,15 @@ func tpWorkerLoop[A any, R any](pool AlPid[TaskPoolCmd[A, R]], workerFn func(A) 
 	var me AlPid[TpWorkerCmd[A, R]] = self()
 	__xar_msg := alRecv() // recv-match
 	if __xar_v, ok := __xar_msg.(TpRunTask); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		caller := __xar_v.Caller
 		_ = caller
 		arg := __xar_v.Arg
 		_ = arg
 		{
 			result := workerFn(arg)
-			send(pool, TpDone{Ref: ref, Caller: caller, Val: result, Worker: me})
+			send(pool, TpDone{Ref: ref_2, Caller: caller, Val: result, Worker: me})
 		}
 		return tpWorkerLoop(pool, workerFn)
 	}
@@ -1138,6 +1255,30 @@ func tpSpawnWorkers[A any, R any](pool AlPid[TaskPoolCmd[A, R]], workerFn func(A
 	} else {
 		return tpSpawnWorkers(pool, workerFn, alWrap((n - 1)), alCons(tpSpawnWorker(pool, workerFn), acc))
 	}
+}
+
+// Keep only non-expired pending tasks in FIFO order, counting how many survive.
+// local
+func tpFilterLive[A any, R any](xs []TpPending[A, R], now int64, acc []TpPending[A, R], n int64) struct{ Head []TpPending[A, R]; Tail int64 } {
+	if (xs == nil) {
+		return struct{ Head []TpPending[A, R]; Tail int64 }{Head: reverse(acc), Tail: n}
+	} else {
+		task := alHead(xs)
+		dl := tppendingDeadline(task)
+		if ((dl > 0) && (now > dl)) {
+			return tpFilterLive(alTail(xs), now, acc, n)
+		} else {
+			return tpFilterLive(alTail(xs), now, alCons(task, acc), alWrap((n + 1)))
+		}
+	}
+}
+
+// Purge expired entries from both pending lists before enforcing max-pend so dead tasks cannot cause TpFull.
+// local
+func tpPurgeExpired[A any, R any](st TpState[A, R], now int64) TpState[A, R] {
+	all := append(tpstateFront(st), reverse(tpstateBack(st)))
+	kept := tpFilterLive(all, now, nil, 0)
+	return updTpstate(st, _front(alHead(kept)), _back(nil), _npend(alTail(kept)))
 }
 
 // Pop the next pending task whose caller has not given up, dropping expired ones; returns
@@ -1218,40 +1359,46 @@ func tpPoolLoop[A any, R any](poolSelf AlPid[TaskPoolCmd[A, R]], workerFn func(A
 	busy := tpstateBusy(st)
 	__xar_msg := alRecv() // recv-match
 	if __xar_v, ok := __xar_msg.(TpSubmit); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		caller := __xar_v.Caller
 		_ = caller
 		arg := __xar_v.Arg
 		_ = arg
 		dl := __xar_v.Deadline
 		_ = dl
-		if (!(idle == nil)) {
-			w := alHead(idle)
-			send(w, TpRunTask{Ref: ref, Caller: caller, Arg: arg})
-			return tpPoolLoop(
-				poolSelf,
-				workerFn,
-				updTpstate(st, _idle(alTail(idle)), _busy(alPut(busy, w, makeTpinflight(ref, caller)))),
-			)
-		} else if (tpstateNpend(st) >= tpstateMaxPend(st)) {
-			send(caller, TpFull{Ref: ref})
+		now := sysTimeNs()
+		if ((dl > 0) && (now > dl)) {
 			return tpPoolLoop(poolSelf, workerFn, st)
-		} else {
+		} else if (!(idle == nil)) {
+			w := alHead(idle)
+			send(w, TpRunTask{Ref: ref_2, Caller: caller, Arg: arg})
 			return tpPoolLoop(
 				poolSelf,
 				workerFn,
-				updTpstate(
-					st,
-					_back(alCons(makeTppending(ref, caller, arg, dl), tpstateBack(st))),
-					_npend(alWrap((tpstateNpend(st) + 1))),
-				),
+				updTpstate(st, _idle(alTail(idle)), _busy(alPut(busy, w, makeTpinflight(ref_2, caller)))),
 			)
+		} else {
+			st1 := func() any { if (tpstateNpend(st) >= tpstateMaxPend(st)) { return tpPurgeExpired(st, now) }; return st }()
+			if (tpstateNpend(st1) >= tpstateMaxPend(st1)) {
+				send(caller, TpFull{Ref: ref_2})
+				return tpPoolLoop(poolSelf, workerFn, st1)
+			} else {
+				return tpPoolLoop(
+					poolSelf,
+					workerFn,
+					updTpstate(
+						st1,
+						_back(alCons(makeTppending(ref_2, caller, arg, dl), tpstateBack(st1))),
+						_npend(alWrap((tpstateNpend(st1) + 1))),
+					),
+				)
+			}
 		}
 	}
 	if __xar_v, ok := __xar_msg.(TpDone); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		caller := __xar_v.Caller
 		_ = caller
 		result := __xar_v.Val
@@ -1259,9 +1406,9 @@ func tpPoolLoop[A any, R any](poolSelf AlPid[TaskPoolCmd[A, R]], workerFn func(A
 		workerPid := __xar_v.Worker
 		_ = workerPid
 		if (alHas(busy, workerPid) &&
-			(tpinflightRef(alGet(busy, workerPid)) == ref) &&
+			(tpinflightRef(alGet(busy, workerPid)) == ref_2) &&
 			alEqual(tpinflightCaller(alGet(busy, workerPid)), caller)) {
-			send(caller, TpResult{Ref: ref, Val: result})
+			send(caller, TpResult{Ref: ref_2, Val: result})
 			return tpPoolLoop(
 				poolSelf,
 				workerFn,
@@ -1354,23 +1501,99 @@ func tpFlushStale[R any]() bool {
 	}
 }
 
-// Submit a serializable argument and block until result, worker crash, full queue, or timeout
-// (nil for all failures); a task still queued at its deadline is dropped unexecuted.
+// Wait in a task-pool submit proxy for the pool reply, pool exit (link/monitor), or timeout.
+// local
 // !caps: (!io !actors)
-func taskPoolSubmit[A any, R any](pool AlPid[TaskPoolCmd[A, R]], arg A, timeoutMs int64) *R {
-	tpFlushStale()
-	var me AlPid[TaskPoolReply[R]] = self()
-	ref := sysTimeNs()
-	dl := func() any { if (timeoutMs < 0) { return 0 }; return alWrap((ref + alWrap((timeoutMs * 1000000)))) }()
-	send(pool, TpSubmit{Ref: ref, Caller: me, Arg: arg, Deadline: dl})
+func tpProxyWait[A any, R any](pool AlPid[TaskPoolCmd[A, R]], ref int64, mref int64, timeoutMs int64) TaskPoolReply[R] {
 	return recvMatchOpt(
 		timeoutMs,
 		timeoutMs,
-		nil,
-		(TpResult{Ref: r2, Val: result})(_when, (r2 == ref), result),
-		(TpError{Ref: r2})(_when, (r2 == ref), nil),
-		(TpFull{Ref: r2})(_when, (r2 == ref), nil),
+		TpError{Ref: ref},
+		(TpResult{Ref: r2, Val: result})(_when, (r2 == ref), TpResult{Ref: ref, Val: result}),
+		(TpError{Ref: r2})(_when, (r2 == ref), TpError{Ref: ref}),
+		(TpFull{Ref: r2})(_when, (r2 == ref), TpFull{Ref: ref}),
+		([]any{alSym("exit"), p, _})(_when, alEqual(p, pool), TpError{Ref: ref}),
+		([]any{alSym(":down"), mr, _, _})(_when, ((mref > 0) && alEqual(mr, mref)), TpError{Ref: ref}),
 	)
+}
+
+// One-shot submit proxy: watches pool via a removable link (or remote monitor) so a dead or
+// crashing pool fast-fails even with timeout-ms < 0 without leaking monitors on the pool.
+// local
+// !caps: (!io !actors)
+func tpSubmitProxy[A any, R any](pool AlPid[TaskPoolCmd[A, R]], arg A, ref int64, dl int64, caller AlPid[TaskPoolReply[R]], timeoutMs int64) AlSym {
+	sup.trapExit(true)
+	sup.link(pool)
+	var me AlPid[TaskPoolReply[R]] = self()
+	mref := func() any {
+		__xar_msg := alRecvTimeout(0) // recv-match
+		if __xar_msg == nil {
+			return 0
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("exit")) &&
+				(alIsPair(alTail(__xar_m)) &&
+					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+				p := alHead(alTail(__xar_m))
+				_ = p
+				why := alHead(alTail(alTail(__xar_m)))
+				_ = why
+				if (alEqual(p, pool) && alEq(why, alSym("noproc"))) {
+					m := monitor(pool)
+					if numberp(m) {
+						return alWrap((m + 0))
+					} else {
+						return -1
+					}
+				}
+			}
+			return nil
+		}
+	}()
+	if (mref < 0) {
+		send(caller, TpError{Ref: ref})
+		return alSym("noproc")
+	} else {
+		send(pool, TpSubmit{Ref: ref, Caller: me, Arg: arg, Deadline: dl})
+		rep := tpProxyWait(pool, ref, mref, timeoutMs)
+		if (mref > 0) {
+			otpDemonitor(mref)
+		} else {
+			sup.unlink(pool)
+		}
+		send(caller, rep)
+		return alSym("done")
+	}
+}
+
+// Submit a serializable argument and block until result, worker/pool crash, full queue, or timeout
+// (nil for all failures); a task still queued at its deadline is dropped unexecuted.
+// !caps: (!io !actors)
+func taskPoolSubmit[A any, R any](pool AlPid[TaskPoolCmd[A, R]], arg A, timeoutMs int64) *R {
+	if (!alTruthy(__acr_rt_pid_alive(pool))) {
+		return nil
+	} else {
+		tpFlushStale()
+		var me AlPid[TaskPoolReply[R]] = self()
+		ref_2 := otpFreshRef()
+		tms := func() any { if (timeoutMs < 0) { return -1 }; return otpClampMs(timeoutMs) }()
+		dl := func() any { if (tms < 0) { return 0 }; return alWrap((sysTimeNs() + alWrap((tms * 1000000)))) }()
+		_p := spawn(
+			func() any {
+				return tpSubmitProxy(pool, arg, ref_2, dl, me, tms)
+			},
+			nil,
+		)
+		return recvMatchOpt(
+			tms,
+			alWrap((tms + 2000)),
+			nil,
+			(TpResult{Ref: r2, Val: result})(_when, (r2 == ref_2), result),
+			(TpError{Ref: r2})(_when, (r2 == ref_2), nil),
+			(TpFull{Ref: r2})(_when, (r2 == ref_2), nil),
+		)
+	}
 }
 
 // Stop the task pool: queued and in-flight callers get TpError, then all workers stop.
@@ -1629,11 +1852,11 @@ func psLoop[Q any](topics map[AlSym]map[AlPid[PubSubSubMsg[Q]]]bool, monitored m
 		}
 	}
 	if __xar_v, ok := __xar_msg.(PsStop); ok {
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		from := __xar_v.ReplyTo
 		_ = from
-		psAckStop(from, PubSubStopped{Ref: ref}, 50)
+		psAckStop(from, PubSubStopped{Ref: ref_2}, 50)
 		return alSym("stopped")
 	}
 	return psLoop(topics, monitored)
@@ -1669,25 +1892,46 @@ func pubsubPublish[Q any](ps AlPid[PubSubCmd[Q]], topic AlSym, msg Q) bool {
 	return send(ps, PsPublish{Topic: topic, Payload: msg})
 }
 
+// Discard pub-sub stop replies left over from earlier timed-out calls.
+// local
+// !caps: !actors
+func psFlushStale() bool {
+	__xar_msg := alRecvTimeout(0) // recv-match
+	if __xar_msg == nil {
+		return true
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if _, ok := __xar_m.(PubSubStopped); ok {
+			return psFlushStale()
+		}
+		panic("non-exhaustive")
+	}
+}
+
 // Request broker shutdown and wait for its acknowledgment, preserving unrelated caller messages.
 // !caps: (!io !actors)
 func pubsubStop[Q any](ps AlPid[PubSubCmd[Q]]) bool {
-	var me AlPid[PubSubReply] = self()
-	ref := sysTimeNs()
-	send(ps, PsStop{Ref: ref, ReplyTo: me})
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
+	if (!alTruthy(__acr_rt_pid_alive(ps))) {
 		return nil
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if __xar_v, ok := __xar_m.(PubSubStopped); ok {
-			r2 := __xar_v.Ref
-			_ = r2
-			if (r2 == ref) {
-				return true
+		psFlushStale()
+		var me AlPid[PubSubReply] = self()
+		ref_2 := otpFreshRef()
+		send(ps, PsStop{Ref: ref_2, ReplyTo: me})
+		__xar_msg := alRecvTimeout(5000) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if __xar_v, ok := __xar_m.(PubSubStopped); ok {
+				r2 := __xar_v.Ref
+				_ = r2
+				if (r2 == ref_2) {
+					return true
+				}
 			}
+			panic("non-exhaustive")
 		}
-		panic("non-exhaustive")
 	}
 }
 

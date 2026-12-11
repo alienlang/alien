@@ -1098,6 +1098,7 @@
     (cons "air-neg-r26-l1-call-rt-ptr-dst" "f/entry: call.rt cannot define a ptr destination (its result types are unchecked)")
     (cons "air-neg-r26-l1-call-clo-ptr-dst" "f/entry: call.clo destination 'p' must be val (got ptr)")
     (cons "air-neg-r26-l1-handler-omit-unit" "hnd/entry: handler edge to 'hnd' omits its arguments but the target has non-val parameters")
+    (cons "air-neg-t2-str-call-missing-abi" "caller: call to callee missing required (abi ...) clause")
     (cons "air-neg-r26-nogc-call-rt" "f/entry: Rule P1 violation: derived ptr 'p' used after safepoint")
     (cons "air-neg-r26-nogc-tailcall-rt" "f/entry: Rule P1 violation: live heap ptr 'p' passed to safepointing tailcall.rt")
     (cons "air-neg-r26-privileged-module" "air-module declares the privileged attr: alien-ir-verify checks unprivileged modules only")
@@ -2142,14 +2143,18 @@
             (let ((nlogs (if verbose (cons (cat "  [REJECT OK] " name ": " msg) logs-rev) logs-rev)))
               (xav-run-air-neg-rt-loop (cdr tests) rt-tbls (fx+ cnt 1) verbose nlogs))))))))
 
-;; Negative checks that are not a single dump form, each `(name accepted-p msg)`: a file holding a trailing second
-;; dump form, and a handler edge omitting its arguments into a non-val parameter (the CFG arity check on h.catch.enter
-;; targets rejects that first in any whole module, so the type rule behind it is exercised directly).
+;; Negative checks that are not a single dump form, each `(name accepted-p msg)`: a trailing second dump form, a
+;; handler edge omitting its arguments into a non-val parameter, and a string-headed `("call" ...)` missing `(abi ...)`.
 (def xav-air-extra-neg-results ((rt-tbls list)) -> list
   (bind (tok tmsg _tm _ta _tf) (xav-verify-air-forms-rt (xav-air-trailing-form-case) rt-tbls "self-test")
-    (let ((hmsg (xav-air-edges-types-err (list (cons "hnd" nil)) (put (map) "hnd" (list "i64")) t (map) "hnd/entry: ")))
-      (list (list "air-neg-r16-trailing-form" tok tmsg)
-            (list "air-neg-r26-l1-handler-omit-unit" (null hmsg) (if (null hmsg) "" hmsg))))))
+    (let ((hmsg (xav-air-edges-types-err (list (cons "hnd" nil)) (put (map) "hnd" (list "i64")) t (map) "hnd/entry: "))
+          (str-call-mod '(air-module m
+                           (func callee ((a val)) -> (val) (attrs raw-mv) (block entry ((a val)) (ret a)))
+                           (func caller ((a val)) -> (val) (block entry ((a val)) (= (r val) ("call" (sym callee) a)) (ret r))))))
+      (bind (scok scmsg) (xav-t2-check-air-abi-mod str-call-mod)
+        (list (list "air-neg-r16-trailing-form" tok tmsg)
+              (list "air-neg-r26-l1-handler-omit-unit" (null hmsg) (if (null hmsg) "" hmsg))
+              (list "air-neg-t2-str-call-missing-abi" scok scmsg))))))
 
 ;; Judge the extra negative checks in order, returning (values ok count logs err) like xav-run-air-neg-rt-loop.
 (def xav-run-air-extra-negs ((rs list) (cnt i64) verbose (logs-rev xai-str-list))
@@ -2407,6 +2412,8 @@
                      (t
                       (bind (pok plogs perr) (xav-run-air-pos-rt-loop poss rt-tbls verbose nil)
                         (vec pok ncnt2 total (xav-append-fast logs2 plogs) perr)))))))))))
+      ((eq kind 'ct-leaf) (let ((cl (xcl-selftest))) (vec (car cl) (cdr cl))))
+      ((eq kind 'fpre-dec) (let ((fe (xav-fpre-decoder-unit-tests))) (vec (equal fe "") fe)))
       (t (vec nil (cat "unknown self-test job kind: " (str kind)))))))
 
 ;; Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors.
@@ -2858,13 +2865,16 @@
          (tf-lp (xav-write-tailfall-reg td))
          (gql-lp (xav-write-gql-reg comp td))
          (all-jobs (list
+                     (vec 'air-o2 "air:mini_alien:o2" "bench/mini_alien.aln" "mini_alien_air_o2")
                      (vec 'neg-air "neg:air")
                      (vec 'a64 "a64")
                      (vec 'sip "sip")
-                     (vec 'm4b-o2 "m4b-o2" "bench/verify/verif_targets.aln" "verif_targets_m4b_o2")
-                     (vec 'native-typing "native-typing")
                      (vec 'air "air:mini_alien:air" "bench/mini_alien.aln" "mini_alien_air" nil)
                      (vec 'air "air:mini_alien:m4b" "bench/mini_alien.aln" "mini_alien_m4b" t)
+                     (vec 'm4b-o2 "m4b-o2" "bench/verify/verif_targets.aln" "verif_targets_m4b_o2")
+                     (vec 'native-typing "native-typing")
+                     (vec 'ct-leaf "ct-leaf")
+                     (vec 'fpre-dec "fpre-dec")
                      (vec 'air "air:reg_gql:air" gql-lp "reg_gql_air" nil)
                      (vec 'air "air:reg_gql:m4b" gql-lp "reg_gql_m4b" t)
                      ;; reg_gql at -O2 is skipped while upstream -O2 helper inlining exposes non-exact MV nil fallback
@@ -2879,7 +2889,6 @@
                      (vec 'air-o2 "air:hello_pure:o2" "examples/hello_pure.aln" "hello_pure_air_o2")
                      (vec 'air-o2 "air:multicore_actors:o2" "examples/multicore_actors.aln" "multicore_actors_air_o2")
                      (vec 'air-o2 "air:verif_targets:o2" "bench/verify/verif_targets.aln" "verif_targets_air_o2")
-                     (vec 'air-o2 "air:mini_alien:o2" "bench/mini_alien.aln" "mini_alien_air_o2")
                      (vec 'air "air:reg_n22:air" n22-lp "reg_n22_air" nil)
                      (vec 'air "air:reg_n22:m4b" n22-lp "reg_n22_m4b" t)
                      (vec 'air-o2 "air:reg_n22:o2" n22-lp "reg_n22_air_o2")
@@ -2953,10 +2962,11 @@
                                 ((null ra64) (values nil "AArch64 MIR verifier: missing worker result"))
                                 (t
                                  (if (pairp (at ra64 3)) (xav-print-lines (at ra64 3)) nil)
-                                 (let ((cl (xcl-selftest)))
+                                 (let ((cl (get-or rmap "ct-leaf" (vec nil "missing worker result")))
+                                       (fp (get-or rmap "fpre-dec" (vec nil "missing worker result"))))
                                    (cond
                                      ((null (at ra64 0)) (values nil (cat "AArch64 MIR verification failed: " (str (at ra64 4)))))
-                                     ((null (car cl)) (values nil (cat "CT leaf auditor unit failed: " (cdr cl))))
+                                     ((null (at cl 0)) (values nil (cat "CT leaf auditor unit failed: " (str (at cl 1)))))
                                      ((not (at (get-or rmap "m4b-o2" (vec nil "missing worker result")) 0))
                                       (values nil (cat "Shaken -O2 self-test: " (at (get-or rmap "m4b-o2" (vec nil "missing worker result")) 1))))
                                      ((not (at (get-or rmap "native-typing" (vec nil "missing worker result")) 0))
@@ -2964,12 +2974,12 @@
                                      ((not (get rmap "sip")) (values nil "ELF/MIR binding self-test: missing worker result"))
                                      ((not (at (get rmap "sip") 0))
                                       (values nil (cat "ELF/MIR binding self-test: " (at (get rmap "sip") 1))))
-                                     ((not (equal (xav-fpre-decoder-unit-tests) ""))
-                                      (values nil (cat "fpre decoder hardening unit failed: " (xav-fpre-decoder-unit-tests))))
+                                     ((null (at fp 0))
+                                      (values nil (cat "fpre decoder hardening unit failed: " (str (at fp 1)))))
                                      (t (xav-st-gcd-summary (get rmap "gcd") (get rmap "sh")
                                           (cat "targets=5x2+6xO2 air_fns=" (str af)
                                                " mir_fns=" (str mf)
                                                " mir_insts=" (str mi)
                                                " neg_rejected=" (str (at rn-air 1)) "/" (str (at rn-air 2))
-                                               " a64_neg=" (str (at ra64 1)) " " (str (at ra64 4)) " ct_leaf_units=" (cdr cl))
+                                               " a64_neg=" (str (at ra64 1)) " " (str (at ra64 4)) " ct_leaf_units=" (at cl 1))
                                           (cat (at renc 1) " elf_mir_binding=OK"))))))))))))))))))))))

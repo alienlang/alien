@@ -2779,7 +2779,7 @@
                    ((has sd-seen nm)
                     (xae-raise (cat "Type error: duplicate type definition " nm)))
                    (t
-                    (let ((sm1 (put (put (put smap (sym (cat "__typ_decl:" nm)) ar)
+                    (let ((sm1 (put (put (put (put smap '__xae_has_alias t) (sym (cat "__typ_decl:" nm)) ar)
                                          (sym (cat "__typ_params:" nm)) tps)
                                     (sym (cat "__typ_alias:" nm)) (vec tps rhs))))
                       (xae-prescan-collect-loop (cdr forms) sm1 sd-seen

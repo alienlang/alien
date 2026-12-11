@@ -1646,6 +1646,7 @@ xrt_compiler_modules() ->
         "src/xa_air_rt_w1_sys_gc_b.aln",
         "src/xa_air_rt_w1_sys_io.aln",
         "src/xa_air_rt_w1_fd.aln",
+        "src/xa_air_rt_w1_r5.aln",
         "src/xa_air_rt_w1_uring.aln",
         "src/xa_air_rt_w2_sb.aln",
         "src/xa_air_rt_w2_sb_iso.aln",
@@ -1667,6 +1668,7 @@ xrt_compiler_modules() ->
         "src/xa_air_opt_ipa.aln",
         "src/xa_air_opt_ipa_ret.aln",
         "src/xa_air_opt_airl_a.aln",
+        "src/xa_air_opt_airl_a2.aln",
         "src/xa_air_opt_licm.aln",
         "src/xa_air_opt_loop.aln",
         "src/xa_air_opt_loop_vec.aln",
@@ -1684,15 +1686,18 @@ xrt_compiler_modules() ->
         "src/xa_be_x64.aln",
         "src/xa_be_x64_isel_a.aln",
         "src/xa_be_x64_isel_b.aln",
+        "src/xa_be_x64_isel_c.aln",
         "src/xa_be_x64_term.aln",
         "src/xa_be_x64_peep.aln",
         "src/xa_be_x64_opts_a.aln",
         "src/xa_be_x64_opts_b.aln",
         "src/xa_be_x64_api.aln",
+        "src/xa_be_x64_api_b.aln",
         "src/xa_be_x64_selftest_a.aln",
         "src/xa_be_x64_selftest_b.aln",
         "src/xa_be_x64_leaf.aln",
         "src/xa_be_x64_media_leaf.aln",
+        "src/xa_be_x64_r5_leaf.aln",
         "src/xa_be_a64.aln",
         "src/xa_be_a64_asm_a.aln",
         "src/xa_be_a64_asm_b.aln",
@@ -1707,20 +1712,24 @@ xrt_compiler_modules() ->
         "src/xa_be_a64_prog_a.aln",
         "src/xa_be_a64_prog_b.aln",
         "src/xa_be_a64_media_leaf.aln",
+        "src/xa_be_a64_r5_leaf.aln",
         "src/xa_be_a64_selftest_a.aln",
         "src/xa_be_a64_selftest_b.aln",
         "src/xa_be_wasm.aln",
         "src/xa_be_wasm_isel.aln",
+        "src/xa_be_wasm_isel_b.aln",
         "src/xa_be_wasm_vec.aln",
         "src/xa_be_wasm_diet.aln",
         "src/xa_be_wasm_cfg.aln",
         "src/xa_be_wasm_media_leaf.aln",
+        "src/xa_be_wasm_r5_leaf.aln",
         "src/xa_comp_mac.aln",
         "src/xa_comp_mac_struct.aln",
         "src/xa_comp_newtype.aln",
         "src/xa_comp_mac_match.aln",
         "src/xa_comp_mpat.aln",
         "src/xa_comp_mac_expand.aln",
+        "src/xa_comp_mac_expand_b.aln",
         "src/xa_comp_mac_hygiene.aln",
         "src/xa_comp_mac_module.aln",
         "src/xa_comp_traits.aln",
@@ -2926,6 +2935,14 @@ xrt_mt_ml_jobs(Cfg) ->
             120
         ),
         xrt_cmd_job(
+            "p7-wasm-loadx-memlim",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/p7_wasm_loadx_memlim_test.aln", nil),
+            Env,
+            Wd,
+            120
+        ),
+        xrt_cmd_job(
             "wasm32-rt-diet",
             "",
             xrt_aln_script(Repo, "tests/multi_target/wasm32_rt_diet_test.aln", nil),
@@ -3041,6 +3058,14 @@ xrt_mt_ml_jobs(Cfg) ->
             "p5-a64-leaf-export",
             "",
             xrt_aln_script(Repo, "tests/multi_target/p5_a64_leaf_export_test.aln", nil),
+            Env,
+            Wd,
+            180
+        ),
+        xrt_cmd_job(
+            "p7-leaf-export-parity",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/p7_leaf_export_parity_test.aln", nil),
             Env,
             Wd,
             180
@@ -3857,6 +3882,30 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
                 NeedCd,
                 "p6t4",
                 xrt_aln_script(Repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "p7-alien-link-dbg-parity",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p7t3",
+                xrt_aln_script(Repo, "tests/multi_target/p7_alien_link_dbg_parity_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "p7-headroom-warn-unreach",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p7t4",
+                xrt_aln_script(Repo, "tests/compiler/p7_headroom_warn_unreach_test.aln", nil),
                 EnvS
             ])
         ),

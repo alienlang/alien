@@ -255,7 +255,7 @@ private fun xavAmirAdrCdLoad(ins: List<Any?>, op: Long, st: XaiAmirSt, cd: Long,
                     38L -> {
                         1L
                     }
-                    143L -> {
+                    143L, 245L -> {
                         2L
                     }
                     135L -> {
@@ -696,7 +696,7 @@ fun xavAmirAdrCdFast(ins: Any?, prevIns: Any?, op: Any?, mkind: Any?, base: Any?
 private fun xavAmirAdrCdStep(ins: List<Any?>, prevIns: Any?, st: XaiAmirSt, cd: Long, rw: Long, codeLbls: XaiStrSet): Long {
     val op = ins.first
     when (op) {
-        0L, 5L, 6L, 7L, 8L, 9L, 10L, 13L, 18L, 20L, 21L, 22L, 28L, 41L, 43L, 45L, 46L, 47L, 48L, 49L, 50L, 51L, 59L, 60L, 75L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 94L, 99L, 100L, 101L, 102L, 105L, 108L, 109L, 110L, 112L, 113L, 116L, 117L, 118L, 119L, 123L, 124L, 125L, 129L, 130L, 131L, 133L, 142L, 150L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 172L, 173L, 174L, 175L, 176L, 178L, 179L, 180L, 181L, 184L, 185L, 186L, 188L, 190L, 191L, 239L, 240L, 241L, 242L -> {
+        0L, 5L, 6L, 7L, 8L, 9L, 10L, 13L, 18L, 20L, 21L, 22L, 28L, 41L, 43L, 45L, 46L, 47L, 48L, 49L, 50L, 51L, 59L, 60L, 75L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 94L, 99L, 100L, 101L, 102L, 105L, 108L, 109L, 110L, 112L, 113L, 116L, 117L, 118L, 119L, 123L, 124L, 125L, 129L, 130L, 131L, 133L, 142L, 150L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 172L, 173L, 174L, 175L, 176L, 178L, 179L, 180L, 181L, 184L, 185L, 186L, 188L, 190L, 191L, 239L, 240L, 241L, 242L, 248L -> {
             return cd
         }
         3L, 39L, 136L, 144L -> {
@@ -757,7 +757,7 @@ private fun xavAmirAdrCdStep(ins: List<Any?>, prevIns: Any?, st: XaiAmirSt, cd: 
                 return (if ((cd and clr) == 0L) cd else cd and (clr xor -1L)) or (setA or setP)
             }
         }
-        2L, 38L, 135L, 143L -> {
+        2L, 38L, 135L, 143L, 245L -> {
             return xavAmirAdrCdLoad(ins, op, st, cd, rw shr 16L)
         }
         72L, 73L, 74L -> {
@@ -844,7 +844,7 @@ private fun xavAmirAdrCdStep(ins: List<Any?>, prevIns: Any?, st: XaiAmirSt, cd: 
             val setP = if ((xavCdPtr60(cd) and (db or sb)) == 0L) 0L else db shl 37L
             return (if ((cd and clr) == 0L) cd else cd and (clr xor -1L)) or (setA or setP)
         }
-        40L, 42L, 44L, 120L, 187L -> {
+        40L, 42L, 44L, 120L, 187L, 246L, 247L -> {
             val rsp = st[0]
             val framed = xavFlagPm(st[2], 1L)
             val fpm = st[10]

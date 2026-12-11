@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
@@ -2191,62 +2190,68 @@ function xavA64RtMvClrP(lbl) {
                                                   (
                                                     al_equal(lbl, "rt_b_map_get_sym_raw") ||
                                                     (
-                                                      al_equal(lbl, "rt_b_map_has") ||
+                                                      al_equal(lbl, "rt_b_map_get_id_sub") ||
                                                       (
-                                                        al_equal(lbl, "rt_b_map_del") ||
+                                                        al_equal(lbl, "rt_b_map_get_str_sub") ||
                                                         (
-                                                          al_equal(lbl, "rt_b_map_keys") ||
+                                                          al_equal(lbl, "rt_b_map_has") ||
                                                           (
-                                                            al_equal(lbl, "rt_b_make_map") ||
+                                                            al_equal(lbl, "rt_b_map_del") ||
                                                             (
-                                                              al_equal(lbl, "rt_b_reverse") ||
+                                                              al_equal(lbl, "rt_b_map_keys") ||
                                                               (
-                                                                al_equal(lbl, "rt_b_substring") ||
+                                                                al_equal(lbl, "rt_b_make_map") ||
                                                                 (
-                                                                  al_equal(lbl, "rt_b_lt") ||
+                                                                  al_equal(lbl, "rt_b_reverse") ||
                                                                   (
-                                                                    al_equal(lbl, "rt_b_gt") ||
+                                                                    al_equal(lbl, "rt_b_substring") ||
                                                                     (
-                                                                      al_equal(lbl, "rt_b_le") ||
+                                                                      al_equal(lbl, "rt_b_lt") ||
                                                                       (
-                                                                        al_equal(lbl, "rt_b_ge") ||
+                                                                        al_equal(lbl, "rt_b_gt") ||
                                                                         (
-                                                                          al_equal(lbl, "rt_b_num_eq") ||
+                                                                          al_equal(lbl, "rt_b_le") ||
                                                                           (
-                                                                            al_equal(lbl, "rt_b_char_code_at") ||
+                                                                            al_equal(lbl, "rt_b_ge") ||
                                                                             (
-                                                                              al_equal(lbl, "rt_b_char_code") ||
+                                                                              al_equal(lbl, "rt_b_num_eq") ||
                                                                               (
-                                                                                al_equal(lbl, "rt_b_int") ||
+                                                                                al_equal(lbl, "rt_b_char_code_at") ||
                                                                                 (
-                                                                                  al_equal(lbl, "rt_b_string_ref") ||
+                                                                                  al_equal(lbl, "rt_b_char_code") ||
                                                                                   (
-                                                                                    al_equal(lbl, "rt_b_car") ||
+                                                                                    al_equal(lbl, "rt_b_int") ||
                                                                                     (
-                                                                                      al_equal(lbl, "rt_b_cdr") ||
+                                                                                      al_equal(lbl, "rt_b_string_ref") ||
                                                                                       (
-                                                                                        al_equal(lbl, "rt_b_bytes_concat") ||
+                                                                                        al_equal(lbl, "rt_b_car") ||
                                                                                         (
-                                                                                          al_equal(lbl, "rt_b_string_append") ||
+                                                                                          al_equal(lbl, "rt_b_cdr") ||
                                                                                           (
-                                                                                            al_equal(lbl, "rt_b_string_downcase") ||
+                                                                                            al_equal(lbl, "rt_b_bytes_concat") ||
                                                                                             (
-                                                                                              al_equal(lbl, "rt_b_format_sexp") ||
+                                                                                              al_equal(lbl, "rt_b_string_append") ||
                                                                                               (
-                                                                                                al_equal(lbl, "rt_b_str") ||
+                                                                                                al_equal(lbl, "rt_b_string_downcase") ||
                                                                                                 (
-                                                                                                  al_equal(lbl, "rt_b_sym") ||
+                                                                                                  al_equal(lbl, "rt_b_format_sexp") ||
                                                                                                   (
-                                                                                                    al_equal(lbl, "rt_b_len") ||
+                                                                                                    al_equal(lbl, "rt_b_str") ||
                                                                                                     (
-                                                                                                      al_equal(lbl, "rt_b_length") ||
+                                                                                                      al_equal(lbl, "rt_b_sym") ||
                                                                                                       (
-                                                                                                        al_equal(lbl, "rt_b_nth") ||
+                                                                                                        al_equal(lbl, "rt_b_len") ||
                                                                                                         (
-                                                                                                          al_equal(lbl, "rt_b_elt") ||
+                                                                                                          al_equal(lbl, "rt_b_length") ||
                                                                                                           (
-                                                                                                            al_equal(lbl, "rt_b_member") ||
-                                                                                                            (al_equal(lbl, "rt_b_append") || (al_equal(lbl, "rt_b_assoc") || al_equal(lbl, "rt_b_put")))
+                                                                                                            al_equal(lbl, "rt_b_nth") ||
+                                                                                                            (
+                                                                                                              al_equal(lbl, "rt_b_elt") ||
+                                                                                                              (
+                                                                                                                al_equal(lbl, "rt_b_member") ||
+                                                                                                                (al_equal(lbl, "rt_b_append") || (al_equal(lbl, "rt_b_assoc") || al_equal(lbl, "rt_b_put")))
+                                                                                                              )
+                                                                                                            )
                                                                                                           )
                                                                                                         )
                                                                                                       )
@@ -3528,6 +3533,8 @@ function xavA64RtSaPassMask(lbl) {
           al_equal(lbl, "rt_b_map_get") ||
           al_equal(lbl, "rt_b_map_get_raw") ||
           al_equal(lbl, "rt_b_map_get_sym_raw") ||
+          al_equal(lbl, "rt_b_map_get_id_sub") ||
+          al_equal(lbl, "rt_b_map_get_str_sub") ||
           al_equal(lbl, "rt_b_get") ||
           al_equal(lbl, "rt_b_str") ||
           al_equal(lbl, "rt_b_force"))) {

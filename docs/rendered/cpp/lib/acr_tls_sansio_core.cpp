@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 117 fns, 8 structs | 0 effectful]
+// [Alien pure view (cpp) | 118 fns, 8 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -292,8 +292,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -384,7 +383,12 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -989,15 +993,24 @@ struct ParsedSH;
   }
 }
 
+/// Resolve cipher tag (1=AES-128-GCM, 2=AES-256-GCM, 3=ChaCha20) for a live post-Ready ctx, else 0.
+// local
+[[nodiscard]] int64_t ready_slot_stag(SansIoCoreCtx ctx) {
+  const auto sh = ctx.slot_handle;
+  if (al_truthy(ctx.wiped) ||
+    (ctx.epoch < int64_t{1}) ||
+    (!(al_equal(ctx.hs_state, ""))) ||
+    (sh <= int64_t{0}) ||
+    (!al_truthy(secret_slot_live_p(sh)))) {
+    return int64_t{0};
+  } else {
+    return cipher_to_ctag(ready_slot_cipher(ctx.suite_id, secret_slot_len(sh)));
+  }
+}
+
 /// True iff ctx is live, post-Ready (epoch >= 1), hs-state == "", and its paired SecretSlot is live.
 [[nodiscard]] bool sansio_ctx_slots_live_p(SansIoCoreCtx ctx) {
-  const auto sh = ctx.slot_handle;
-  return ((!al_truthy(ctx.wiped)) &&
-    (ctx.epoch >= int64_t{1}) &&
-    al_equal(ctx.hs_state, "") &&
-    (sh > int64_t{0}) &&
-    al_truthy(secret_slot_live_p(sh)) &&
-    (ready_slot_cipher(ctx.suite_id, secret_slot_len(sh)) > int64_t{0}));
+  return (ready_slot_stag(ctx) > int64_t{0});
 }
 
 /// Build a 5-byte RFC 8446 record header + payload (legacy_record_version = 0x0303 or 0x0301 for CH).
@@ -2845,15 +2858,16 @@ struct ParsedSH;
 }
 
 /// Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
-/// Advances rx-seq (or rotates RX half of pair-slot on authenticated KeyUpdate); wipes slot on fatal error/alert.
+/// Uses cached epoch RX key/IV/AES-GCM schedule; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
 [[nodiscard]] SansIoStep sansio_open_app(SansIoCoreCtx ctx, std::string rec_bytes, int64_t out_cap) {
   const auto cid = ctx.ctx_id;
   const auto pair_sl = ctx.slot_handle;
+  const auto stag = ready_slot_stag(ctx);
   const auto fail_bang = [=](std::string code) -> SansIoStep {
     (void)(sansio_wipe_ctx_slots_bang(ctx));
     return SansStepFatal{cid, code};
   };
-  if (!sansio_ctx_slots_live_p(ctx)) {
+  if (stag <= int64_t{0}) {
     return fail_bang("ERR_STATE");
   } else if ((ctx.rx_seq < int64_t{0}) || (ctx.rx_seq >= ctx.aead_limit)) {
     return fail_bang("ERR_LIMIT");
@@ -2865,115 +2879,97 @@ struct ParsedSH;
     (tc::u16_be_at(rec_bytes, int64_t{3}) > max_ciphertext())) {
     return fail_bang("ERR_NET_PROTO");
   } else {
-    const auto plen = secret_slot_len(pair_sl);
-    const auto cipher = ready_slot_cipher(ctx.suite_id, plen);
-    const auto hl = tc::tls_cipher_hash_len(cipher);
-    const auto halg = cipher_to_halg(cipher);
-    const auto kl = ((cipher == sansio_cs_aes128_gcm()) ? int64_t{16} : int64_t{32});
-    const auto rx_sec = secret_slot_slice(pair_sl, hl, hl);
-    const auto rx_key = al_if((rx_sec > int64_t{0}), [&]() { return secret_slot_hkdf_expand(halg, rx_sec, sansio_hkdf_label(kl, "key", ""), kl); }, [&]() { return int64_t{0}; });
-    const auto iv = al_if((rx_sec > int64_t{0}), [&]() { return secret_slot_hkdf_iv12(halg, rx_sec, sansio_hkdf_label(int64_t{12}, "iv", "")); }, [&]() { return ""; });
-    const auto hdr = al_sub(rec_bytes, int64_t{0}, int64_t{5});
-    const auto ct = al_sub(rec_bytes, int64_t{5}, al_len(rec_bytes));
-    if ((rx_sec <= int64_t{0}) || (rx_key <= int64_t{0}) || (!(al_len(iv) == int64_t{12}))) {
-      (void)(pqc::tls_slot_wipe_all_bang(rx_sec, rx_key, int64_t{0}, int64_t{0}));
-      return fail_bang("ERR_STATE");
+    const auto inner = secret_slot_tls13_open(stag, pair_sl, ctx.rx_seq, rec_bytes);
+    if (al_is_null(inner)) {
+      return fail_bang("ERR_TLS_BAD_RECORD_MAC");
     } else {
-      const auto inner = pqc::tls_slot_open(cipher, rx_key, sansio_tls_nonce(iv, ctx.rx_seq), hdr, ct);
-      if (al_is_null(inner)) {
-        (void)(pqc::tls_slot_wipe_all_bang(rx_sec, rx_key, int64_t{0}, int64_t{0}));
-        return fail_bang("ERR_TLS_BAD_RECORD_MAC");
+      const auto sp = strip_inner(inner);
+      if (al_is_null(sp)) {
+        return fail_bang("ERR_NET_PROTO");
       } else {
-        const auto sp = strip_inner(inner);
-        if (al_is_null(sp)) {
-          (void)(pqc::tls_slot_wipe_all_bang(rx_sec, rx_key, int64_t{0}, int64_t{0}));
-          return fail_bang("ERR_NET_PROTO");
-        } else {
-          const auto ict = al_head(sp);
-          const auto body = al_tail(sp);
-          const auto ctx_next = make_sansiocorectx(
-            cid,
-            ctx.epoch,
-            ctx.tx_seq,
-            al_fx_add(ctx.rx_seq, int64_t{1}),
-            ctx.aead_limit,
-            ctx.suite_id,
-            nullptr,
-            pair_sl,
-            ""
-          );
-          if (ict == int64_t{23}) {
-            (void)(pqc::tls_slot_wipe_all_bang(rx_sec, rx_key, int64_t{0}, int64_t{0}));
-            if (al_len(body) > max_plaintext()) {
+        const auto ict = al_head(sp);
+        const auto body = al_tail(sp);
+        const auto ctx_next = make_sansiocorectx(
+          cid,
+          ctx.epoch,
+          ctx.tx_seq,
+          al_fx_add(ctx.rx_seq, int64_t{1}),
+          ctx.aead_limit,
+          ctx.suite_id,
+          nullptr,
+          pair_sl,
+          ""
+        );
+        if (ict == int64_t{23}) {
+          if (al_len(body) > max_plaintext()) {
+            return fail_bang("ERR_NET_PROTO");
+          } else if (al_len(body) > out_cap) {
+            return SansStepRetry{ctx, "ERR_SIZE"};
+          } else {
+            return SansStepOk{ctx_next, body, SansEvPlaintext{body}};
+          }
+        } else if (ict == int64_t{21}) {
+          if (!(al_len(body) == int64_t{2})) {
+            return fail_bang("ERR_NET_PROTO");
+          } else {
+            const auto lvl = al_at_c<0>(body);
+            const auto desc = al_at_c<1>(body);
+            if (!((lvl == int64_t{1}) || (lvl == int64_t{2}))) {
               return fail_bang("ERR_NET_PROTO");
-            } else if (al_len(body) > out_cap) {
-              return SansStepRetry{ctx, "ERR_SIZE"};
-            } else {
-              return SansStepOk{ctx_next, body, SansEvPlaintext{body}};
-            }
-          } else if (ict == int64_t{21}) {
-            (void)(pqc::tls_slot_wipe_all_bang(rx_sec, rx_key, int64_t{0}, int64_t{0}));
-            if (!(al_len(body) == int64_t{2})) {
-              return fail_bang("ERR_NET_PROTO");
-            } else {
-              const auto lvl = al_at_c<0>(body);
-              const auto desc = al_at_c<1>(body);
-              if (!((lvl == int64_t{1}) || (lvl == int64_t{2}))) {
-                return fail_bang("ERR_NET_PROTO");
-              } else if (desc == int64_t{0}) {
-                return SansStepOk{ctx_next, "", SansEvCloseNotify{}};
-              } else if ((lvl == int64_t{1}) && (desc == int64_t{90})) {
-                return SansStepOk{ctx_next, "", SansEvNone{}};
-              } else {
-                const auto ctx_w = sansio_scrub_ctx_bang(ctx_next);
-                return SansStepOk{ctx_w, "", SansEvFatalAlert{desc}};
-              }
-            }
-          } else if (ict == int64_t{22}) {
-            if ((al_len(body) == int64_t{5}) &&
-              (al_at_c<0>(body) == int64_t{24}) &&
-              (tc::u24_be_at(body, int64_t{1}) == int64_t{1}) &&
-              (al_at_c<4>(body) <= int64_t{1})) {
-              const auto req = (al_at_c<4>(body) == int64_t{1});
-              const auto tx_sec = secret_slot_slice(pair_sl, int64_t{0}, hl);
-              const auto nrx_sec = secret_slot_hkdf_expand(halg, rx_sec, sansio_hkdf_label(hl, "traffic upd", ""), hl);
-              const auto new_pair = al_if(((tx_sec > int64_t{0}) && (nrx_sec > int64_t{0})), [&]() { return secret_slot_concat(tx_sec, nrx_sec); }, [&]() { return int64_t{0}; });
-              [[maybe_unused]] const auto _w = pqc::tls_slot_wipe_all_bang(rx_sec, rx_key, tx_sec, nrx_sec);
-              if (new_pair <= int64_t{0}) {
-                return fail_bang("ERR_STATE");
-              } else {
-                (void)(secret_slot_wipe_bang(pair_sl));
-                const auto ctx_ku = make_sansiocorectx(
-                  cid,
-                  al_fx_add(ctx.epoch, int64_t{1}),
-                  ctx.tx_seq,
-                  int64_t{0},
-                  ctx.aead_limit,
-                  ctx.suite_id,
-                  nullptr,
-                  new_pair,
-                  ""
-                );
-                return SansStepOk{ctx_ku, "", SansEvKeyUpdate{al_truthy(req)}};
-              }
-            } else if (valid_nst_p(body)) {
-              (void)(pqc::tls_slot_wipe_all_bang(rx_sec, rx_key, int64_t{0}, int64_t{0}));
+            } else if (desc == int64_t{0}) {
+              return SansStepOk{ctx_next, "", SansEvCloseNotify{}};
+            } else if ((lvl == int64_t{1}) && (desc == int64_t{90})) {
               return SansStepOk{ctx_next, "", SansEvNone{}};
             } else {
-              (void)(pqc::tls_slot_wipe_all_bang(rx_sec, rx_key, int64_t{0}, int64_t{0}));
-              return fail_bang("ERR_NET_PROTO");
+              const auto ctx_w = sansio_scrub_ctx_bang(ctx_next);
+              return SansStepOk{ctx_w, "", SansEvFatalAlert{desc}};
             }
+          }
+        } else if (ict == int64_t{22}) {
+          if ((al_len(body) == int64_t{5}) &&
+            (al_at_c<0>(body) == int64_t{24}) &&
+            (tc::u24_be_at(body, int64_t{1}) == int64_t{1}) &&
+            (al_at_c<4>(body) <= int64_t{1})) {
+            const auto req = (al_at_c<4>(body) == int64_t{1});
+            const auto cipher = ctag_to_cipher(stag);
+            const auto hl = tc::tls_cipher_hash_len(cipher);
+            const auto halg = cipher_to_halg(cipher);
+            const auto tx_sec = secret_slot_slice(pair_sl, int64_t{0}, hl);
+            const auto rx_sec = secret_slot_slice(pair_sl, hl, hl);
+            const auto nrx_sec = al_if((rx_sec > int64_t{0}), [&]() { return secret_slot_hkdf_expand(halg, rx_sec, sansio_hkdf_label(hl, "traffic upd", ""), hl); }, [&]() { return int64_t{0}; });
+            const auto new_pair = al_if(((tx_sec > int64_t{0}) && (nrx_sec > int64_t{0})), [&]() { return secret_slot_concat(tx_sec, nrx_sec); }, [&]() { return int64_t{0}; });
+            [[maybe_unused]] const auto _w = pqc::tls_slot_wipe_all_bang(tx_sec, rx_sec, nrx_sec, int64_t{0});
+            if (new_pair <= int64_t{0}) {
+              return fail_bang("ERR_STATE");
+            } else {
+              (void)(secret_slot_wipe_bang(pair_sl));
+              const auto ctx_ku = make_sansiocorectx(
+                cid,
+                al_fx_add(ctx.epoch, int64_t{1}),
+                ctx.tx_seq,
+                int64_t{0},
+                ctx.aead_limit,
+                ctx.suite_id,
+                nullptr,
+                new_pair,
+                ""
+              );
+              return SansStepOk{ctx_ku, "", SansEvKeyUpdate{al_truthy(req)}};
+            }
+          } else if (valid_nst_p(body)) {
+            return SansStepOk{ctx_next, "", SansEvNone{}};
           } else {
-            (void)(pqc::tls_slot_wipe_all_bang(rx_sec, rx_key, int64_t{0}, int64_t{0}));
             return fail_bang("ERR_NET_PROTO");
           }
+        } else {
+          return fail_bang("ERR_NET_PROTO");
         }
       }
     }
   }
 }
 
-/// Seal an inner plaintext with content type ict using TX half of pair-slot at tx-seq.
+/// Seal an inner plaintext with content type ict using cached TX key/IV/AES-GCM schedule for pair-slot at tx-seq.
 // local
 [[nodiscard]] SansIoStep seal_inner_record(SansIoCoreCtx ctx, int64_t ict, std::string body, int64_t out_cap) {
   const auto cid = ctx.ctx_id;
@@ -2984,40 +2980,25 @@ struct ParsedSH;
     return SansStepFatal{cid, "ERR_STATE"};
   } else if (ctx.epoch < int64_t{1}) {
     return SansStepRetry{ctx, "ERR_STATE"};
-  } else if (!sansio_ctx_slots_live_p(ctx)) {
-    (void)(sansio_wipe_ctx_slots_bang(ctx));
-    return SansStepFatal{cid, "ERR_STATE"};
-  } else if ((ctx.tx_seq < int64_t{0}) || (ctx.tx_seq >= ctx.aead_limit)) {
-    (void)(sansio_wipe_ctx_slots_bang(ctx));
-    return SansStepFatal{cid, "ERR_LIMIT"};
-  } else if (al_len(body) > max_plaintext()) {
-    (void)(sansio_wipe_ctx_slots_bang(ctx));
-    return SansStepFatal{cid, "ERR_SIZE"};
-  } else if (out_cap < need) {
-    return SansStepRetry{ctx, "ERR_SIZE"};
   } else {
-    const auto plen = secret_slot_len(pair_sl);
-    const auto cipher = ready_slot_cipher(ctx.suite_id, plen);
-    const auto hl = tc::tls_cipher_hash_len(cipher);
-    const auto halg = cipher_to_halg(cipher);
-    const auto kl = ((cipher == sansio_cs_aes128_gcm()) ? int64_t{16} : int64_t{32});
-    const auto tx_sec = secret_slot_slice(pair_sl, int64_t{0}, hl);
-    const auto tx_key = al_if((tx_sec > int64_t{0}), [&]() { return secret_slot_hkdf_expand(halg, tx_sec, sansio_hkdf_label(kl, "key", ""), kl); }, [&]() { return int64_t{0}; });
-    const auto iv = al_if((tx_sec > int64_t{0}), [&]() { return secret_slot_hkdf_iv12(halg, tx_sec, sansio_hkdf_label(int64_t{12}, "iv", "")); }, [&]() { return ""; });
-    if ((tx_sec <= int64_t{0}) || (tx_key <= int64_t{0}) || (!(al_len(iv) == int64_t{12}))) {
-      (void)(pqc::tls_slot_wipe_all_bang(tx_sec, tx_key, int64_t{0}, int64_t{0}));
+    const auto stag = ready_slot_stag(ctx);
+    if (stag <= int64_t{0}) {
       (void)(sansio_wipe_ctx_slots_bang(ctx));
       return SansStepFatal{cid, "ERR_STATE"};
+    } else if ((ctx.tx_seq < int64_t{0}) || (ctx.tx_seq >= ctx.aead_limit)) {
+      (void)(sansio_wipe_ctx_slots_bang(ctx));
+      return SansStepFatal{cid, "ERR_LIMIT"};
+    } else if (al_len(body) > max_plaintext()) {
+      (void)(sansio_wipe_ctx_slots_bang(ctx));
+      return SansStepFatal{cid, "ERR_SIZE"};
+    } else if (out_cap < need) {
+      return SansStepRetry{ctx, "ERR_SIZE"};
     } else {
-      const auto inner = al_cat(body, al_bytes_byte(ict));
-      const auto aad = al_cat(al_bytes_byte(int64_t{23}), al_cat(al_bytes_byte(int64_t{3}), al_cat(al_bytes_byte(int64_t{3}), tc::bytes_u16_be(al_fx_add(al_len(inner), int64_t{16})))));
-      const auto ct = pqc::tls_slot_seal(cipher, tx_key, sansio_tls_nonce(iv, ctx.tx_seq), aad, inner);
-      [[maybe_unused]] const auto _w = pqc::tls_slot_wipe_all_bang(tx_sec, tx_key, int64_t{0}, int64_t{0});
-      if (!(al_len(ct) == al_fx_add(al_len(inner), int64_t{16}))) {
+      const auto wire = secret_slot_tls13_seal(stag, pair_sl, ctx.tx_seq, ict, body);
+      if (!(al_len(wire) == need)) {
         (void)(sansio_wipe_ctx_slots_bang(ctx));
         return SansStepFatal{cid, "ERR_STATE"};
       } else {
-        const auto wire = al_cat(aad, ct);
         const auto ctx1 = make_sansiocorectx(
           cid,
           ctx.epoch,

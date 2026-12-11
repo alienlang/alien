@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 234 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -1405,6 +1404,7 @@ function xctRtKind(name) {
     al_equal(name, "rt_b_bytes_sha1") ||
     al_equal(name, "rt_b_bytes_hmac_sha256_init") ||
     al_equal(name, "rt_b_sha256") ||
+    al_equal(name, "rt_b_bytes_sha256_midstate") ||
     al_equal(name, "rt_b_bytes_keccak_f1600_4x") ||
     al_equal(name, "rt_b_bytes_keccak_xof4x"))) {
     return "keccak";
@@ -1412,6 +1412,8 @@ function xctRtKind(name) {
     al_equal(name, "rt_b_bytes_hmac_sha1") ||
     al_equal(name, "rt_b_bytes_hmac_sha256_mac"))) {
     return "hmac";
+  } else if (al_equal(name, "rt_b_bytes_sha256_from_midstate")) {
+    return "sha256-mid";
   } else if ((al_equal(name, "rt_b_bytes_blake2b") || al_equal(name, "rt_b_bytes_blake2b_param"))) {
     return "blake2b";
   } else if (al_equal(name, "rt_b_bytes_aes128_ecb_block")) {
@@ -1436,6 +1438,10 @@ function xctRtKind(name) {
   } else if ((al_equal(name, "rt_b_secret_slot_aead_open_into") ||
     al_equal(name, "rt_fbip_secret_slot_aead_open_into"))) {
     return "sslot-open-into";
+  } else if (al_equal(name, "rt_b_secret_slot_tls13_seal")) {
+    return "sslot-tls13-seal";
+  } else if (al_equal(name, "rt_b_secret_slot_tls13_open")) {
+    return "sslot-tls13-open";
   } else if ((al_equal(name, "rt_b_i32_vec_argon2_fill_block") ||
     al_equal(name, "rt_fbip_i32_vec_argon2_fill_block"))) {
     return "argon2-fill";
@@ -1454,9 +1460,12 @@ function xctRtKind(name) {
     return "sbstr";
   } else if ((al_equal(name, "rt_str_append2") || al_equal(name, "rt_b_substring"))) {
     return "strcopy";
+  } else if (al_equal(name, "rt_b_bytes_patch_u32")) {
+    return "patch32";
   } else if ((al_equal(name, "rt_w1d_vec_writable") ||
     al_equal(name, "rt_w1d_strbuf_writable") ||
-    al_equal(name, "rt_w1d_in_nursery"))) {
+    al_equal(name, "rt_w1d_in_nursery") ||
+    al_equal(name, "rt_w1d_hash_seed"))) {
     return "meta0";
   } else if (al_equal(name, "rt_b_fxmulhi")) {
     return "mulhi";
@@ -1542,18 +1551,29 @@ function xctRtWrite(c, kind, name, args, site, where) {
     return xctRtKeccak(c, name, args, site, where);
   } else if (al_equal(kind, "hmac")) {
     return xctRtHmac(c, name, args, site, where);
+  } else if (al_equal(kind, "sha256-mid")) {
+    return xctRtSha256Mid(c, name, args, site, where);
   } else if (al_equal(kind, "blake2b")) {
     return xctRtBlake2b(c, name, args, site, where);
   } else if ((al_equal(kind, "aead-ecb") || al_equal(kind, "aead-seal") || al_equal(kind, "aead-open"))) {
     return xctRtAead(c, kind, name, args, site, where);
   } else if ((al_equal(kind, "sslot-seal-into") || al_equal(kind, "sslot-open-into"))) {
     return xctRtSslotAeadInto(c, al_equal(kind, "sslot-open-into"), name, args, site, where);
+  } else if ((al_equal(kind, "sslot-tls13-seal") || al_equal(kind, "sslot-tls13-open"))) {
+    return xctRtSslotTls13(c, al_equal(kind, "sslot-tls13-open"), name, args, site, where);
   } else if (al_equal(kind, "argon2-fill")) {
     return xctRtArgon2Fill(c, name, args, site, where);
   } else if (al_equal(kind, "modexp")) {
     return xctRtModexp(c, name, args, site, where);
   } else if (al_equal(kind, "strcopy")) {
     return xctRtStrcopy(c, name, args, site, where);
+  } else if (al_equal(kind, "patch32")) {
+    const c1 = xctNeedPub(xctNeedPub(c, a0, ("string pointer passed to " + name), where), a1, ("offset passed to " + name), where);
+    const c2 = xctNeedFixnum(c1, a2, name, where);
+    const ids = xctBaseIds(a0);
+    const [ms, mfx] = xctRgReadMeta(c2, ids);
+    const [cs, cfx] = xctRgReadLoop(c2, ids, 16n, null, true);
+    return [xctRgPut((al_truthy(ms) ? xctViol(c2, (where + ": secret string length passed to " + name)) : c2), site, null, (al_truthy(cs) ? cs : xctS(a2)), null, "str"), xctWithLn(xctPtrAv(site, "str"), xctLn(a0))];
   } else if (al_equal(kind, "vmake")) {
     const c1 = xctNeedFixnum(xctNeedPub(c, a0, ("allocation length passed to " + name), where), a1, name, where);
     return [xctRgPut(c1, site, null, xctS(a1), xctFixnumP(a1), "i64vec"), xctPtrAv(site, "i64vec")];
@@ -1794,6 +1814,7 @@ function xctRtKeccak(c, name, args, site, where) {
     al_equal(name, "rt_b_bytes_sha384") ||
     al_equal(name, "rt_b_bytes_sha1") ||
     al_equal(name, "rt_b_bytes_hmac_sha256_init") ||
+    al_equal(name, "rt_b_bytes_sha256_midstate") ||
     al_equal(name, "rt_b_bytes_keccak_f1600_4x")) ? 1n : (al_equal(name, "rt_b_bytes_keccak_absorb") ? 3n : 4n));
   const c1 = xctNeedPub(c, a0, ("string pointer passed to " + name), where);
   const c2 = (
@@ -1825,6 +1846,43 @@ function xctRtHmac(c, name, args, site, where) {
   const c3 = (al_truthy(ms) ? xctViol(c2, (where + ": secret message length passed to " + name)) : c2);
   const dlen = (al_equal(name, "rt_b_bytes_hmac_sha1") ? 20n : 32n);
   return [xctRgPut(c3, site, null, (al_truthy(kc) ? kc : mc), null, "str"), xctWithLn(xctPtrAv(site, "str"), mapPut(new Map(), dlen, true))];
+}
+
+/**
+ * CT summary of `bytes-sha256-from-midstate`: all three string pointers/lengths, prefix-bytes, and out-len must be
+ * public (they fix block counts, padding, and allocation); compression is data-independent, so content taints of
+ * st32, hdr, and msg join into the fresh out-len-byte digest string. Each string's region list is read independently
+ * so an unknown (nil) region on one operand never collapses into another operand's known public region.
+ */
+/** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} args @param {string} site @param {string} where */
+function xctRtSha256Mid(c, name, args, site, where) {
+  const a0 = xctArg(args, 0n);
+  const a1 = xctArg(args, 1n);
+  const a2 = xctArg(args, 2n);
+  const a3 = xctArg(args, 3n);
+  const a4 = xctArg(args, 4n);
+  const c1 = xctNeedPub(xctNeedPub(xctNeedPub(c, a0, ("midstate pointer passed to " + name), where), a1, ("header pointer passed to " + name), where), a2, ("message pointer passed to " + name), where);
+  const c2 = xctNeedPub(xctNeedPub(c1, a3, ("prefix length passed to " + name), where), a4, ("output length passed to " + name), where);
+  const i0 = xctBaseIds(a0);
+  const i1 = xctBaseIds(a1);
+  const i2 = xctBaseIds(a2);
+  const ln = (
+    (al_truthy(xctKnownP(a4)) &&
+      ((xctKo(a4) & 7n) === 0n) &&
+      ((xctKo(a4) >> 3n) >= 1n) &&
+      ((xctKo(a4) >> 3n) <= 32n))
+      ? mapPut(new Map(), (xctKo(a4) >> 3n), true)
+      : null
+  );
+  const [ms0, mfx0] = xctRgReadMeta(c2, i0);
+  const [ms1, mfx1] = xctRgReadMeta(c2, i1);
+  const [ms2, mfx2] = xctRgReadMeta(c2, i2);
+  const [cs0, cfx0] = xctRgReadLoop(c2, i0, 16n, null, true);
+  const [cs1, cfx1] = xctRgReadLoop(c2, i1, 16n, null, true);
+  const [cs2, cfx2] = xctRgReadLoop(c2, i2, 16n, null, true);
+  const ms = (al_truthy(ms0) ? ms0 : (al_truthy(ms1) ? ms1 : ms2));
+  const cs = (al_truthy(cs0) ? cs0 : (al_truthy(cs1) ? cs1 : cs2));
+  return [xctRgPut((al_truthy(ms) ? xctViol(c2, (where + ": secret string length passed to " + name)) : c2), site, null, cs, null, "str"), xctWithLn(xctPtrAv(site, "str"), ln)];
 }
 
 /**
@@ -1983,6 +2041,36 @@ function xctRtSslotAeadInto(c, opn, name, args, site, where) {
 }
 
 /**
+ * CT summary of `secret-slot-tls13-{seal,open}`: suite, handle, seq, ict (for seal), and body/rec pointer & length
+ * must be public; SecretSlot traffic key taints output bytes (`open` returns a declassified `str | nil` verdict).
+ */
+/** @param {XaiCfgMap} c @param {boolean} opn @param {string} name @param {readonly unknown[]} args @param {string} site @param {string} where */
+function xctRtSslotTls13(c, opn, name, args, site, where) {
+  const a0 = xctArg(args, 0n);
+  const a1 = xctArg(args, 1n);
+  const a2 = xctArg(args, 2n);
+  const a3 = xctArg(args, 3n);
+  const strA = (al_truthy(opn) ? a3 : xctArg(args, 4n));
+  const c1 = xctNeedPub(xctNeedPub(xctNeedPub(c, a0, ("suite passed to " + name), where), a1, ("secret-slot handle passed to " + name), where), a2, ("seq passed to " + name), where);
+  const c2 = (
+    al_truthy(opn)
+      ? xctNeedPub(c1, a3, ("record pointer passed to " + name), where)
+      : xctNeedPub(xctNeedPub(c1, a3, ("content-type passed to " + name), where), strA, ("body pointer passed to " + name), where)
+  );
+  const sids = xctBaseIds(strA);
+  const [ms, _mfx] = xctRgReadMeta(c2, sids);
+  const c3 = (al_truthy(ms) ? xctViol(c2, (where + ": secret length passed to " + name)) : c2);
+  const c4 = xctRgPut(c3, site, null, true, null, "str");
+  const rs = mapPut(new Map(), site, true);
+  const ret = (
+    al_truthy(opn)
+      ? xctWithPo(xctMk(null, 0n, 0n, null, null, rs, null), 2n)
+      : xctWithRs(xctPtrAv(site, "str"), rs, null)
+  );
+  return [c4, ret];
+}
+
+/**
  * CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
  * (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
  * linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
@@ -2006,7 +2094,7 @@ function xctHashLn(name, a3) {
     return mapPut(new Map(), 20n, true);
   } else if (al_equal(name, "rt_b_bytes_hmac_sha256_init")) {
     return mapPut(new Map(), 64n, true);
-  } else if (al_equal(name, "rt_b_sha256")) {
+  } else if ((al_equal(name, "rt_b_sha256") || al_equal(name, "rt_b_bytes_sha256_midstate"))) {
     return mapPut(new Map(), 32n, true);
   } else if (al_equal(name, "rt_b_bytes_sha512")) {
     return mapPut(new Map(), 64n, true);

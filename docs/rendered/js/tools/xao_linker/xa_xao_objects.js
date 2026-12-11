@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 252 fns, 0 structs | 41 effectful]
+// [Alien pure view (js) | 255 fns, 0 structs | 41 effectful]
 // effects: sys-exec=9, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2299,6 +2299,63 @@ function xalXao7Slices(raw, pv, i, end, tail_2) {
   }
 }
 
+/** Validate packed `[u32 off, u32 slen, sym]*` definition table framing and optional max-offset bound (`max-off < 0` skips). */
+// local
+/** @param {string} bin @param {bigint} pos @param {bigint} end @param {bigint} maxOff @returns {boolean} */
+function xalValidateDefsBin(bin, pos, end, maxOff) {
+  if ((pos >= end)) {
+    return al_bool((pos === end));
+  } else if ((al_wrap((pos + 8n)) > end)) {
+    return null;
+  } else {
+    const off = bytesU32At(bin, pos);
+    const slen = bytesU32At(bin, al_wrap((pos + 4n)));
+    if ((((maxOff >= 0n) && (off > maxOff)) ||
+      (slen > 268435456n) ||
+      (slen > al_wrap((end - al_wrap((pos + 8n))))))) {
+      return null;
+    } else {
+      return xalValidateDefsBin(bin, al_wrap((al_wrap((pos + 8n)) + slen)), end, maxOff);
+    }
+  }
+}
+
+/** Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`). */
+// local
+/** @param {string} bin @param {bigint} pos @param {bigint} end @returns {boolean} */
+function xalValidateSymsBin(bin, pos, end) {
+  if ((pos >= end)) {
+    return al_bool((pos === end));
+  } else if ((al_wrap((pos + 4n)) > end)) {
+    return null;
+  } else {
+    const slen = bytesU32At(bin, pos);
+    if (((slen > 268435456n) || (slen > al_wrap((end - al_wrap((pos + 4n))))))) {
+      return null;
+    } else {
+      return xalValidateSymsBin(bin, al_wrap((al_wrap((pos + 4n)) + slen)), end);
+    }
+  }
+}
+
+/** Validate packed `[u32 slen, name, u64 val]*` metadata table framing (`uexp`, `uchk`, `cexp`). */
+// local
+/** @param {string} bin @param {bigint} pos @param {bigint} end @returns {boolean} */
+function xalValidateU64TblBin(bin, pos, end) {
+  if ((pos >= end)) {
+    return al_bool((pos === end));
+  } else if ((al_wrap((pos + 4n)) > end)) {
+    return null;
+  } else {
+    const slen = bytesU32At(bin, pos);
+    if (((slen > 268435456n) || (al_wrap((slen + 8n)) > al_wrap((end - al_wrap((pos + 4n))))))) {
+      return null;
+    } else {
+      return xalValidateU64TblBin(bin, al_wrap((al_wrap((pos + 12n)) + slen)), end);
+    }
+  }
+}
+
 /**
  * Validate XAO7 / XAO8 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 27-slot
  * XaoObject. An `XAO8` object (Wave-T18) carries two more sections, the borrow masks `bexp` / `bchk` (slots 25 and
@@ -2318,6 +2375,8 @@ function xalDecodeXao2(raw) {
     const pv = xalXao7Bounds(raw, (al_truthy(is8) ? xalT18cXao8SecNames() : xalXao7SecNames()), 8n, hdr, null);
     const lId = al_wrap((al_at(pv, 1n) - al_at(pv, 0n)));
     const lTb = al_wrap((al_at(pv, 3n) - al_at(pv, 2n)));
+    const lGb = al_wrap((al_at(pv, 4n) - al_at(pv, 3n)));
+    const lMb = al_wrap((al_at(pv, 5n) - al_at(pv, 4n)));
     const lCb = al_wrap((al_at(pv, 6n) - al_at(pv, 5n)));
     const lTr = al_wrap((al_at(pv, 11n) - al_at(pv, 10n)));
     const lCr = al_wrap((al_at(pv, 12n) - al_at(pv, 11n)));
@@ -2336,6 +2395,16 @@ function xalDecodeXao2(raw) {
     } else if (((!(ute === null)) &&
       ((ute < 0n) || (ute > lTb) || (al_truthy(isA64) && (!((ute & 3n) === 0n)))))) {
       throw new Error("Malformed XAO7 user_text_end");
+    } else if ((!(al_truthy(xalValidateDefsBin(raw, al_at(pv, 6n), al_at(pv, 7n), lTb)) &&
+      al_truthy(xalValidateDefsBin(raw, al_at(pv, 7n), al_at(pv, 8n), lGb)) &&
+      al_truthy(xalValidateDefsBin(raw, al_at(pv, 8n), al_at(pv, 9n), lMb)) &&
+      al_truthy(xalValidateDefsBin(raw, al_at(pv, 9n), al_at(pv, 10n), lCb)) &&
+      al_truthy(xalValidateSymsBin(raw, al_at(pv, 12n), al_at(pv, 13n))) &&
+      al_truthy(xalValidateDefsBin(raw, al_at(pv, 14n), al_at(pv, 15n), -1n)) &&
+      al_truthy(xalValidateU64TblBin(raw, al_at(pv, 15n), al_at(pv, 16n))) &&
+      al_truthy(xalValidateU64TblBin(raw, al_at(pv, 16n), al_at(pv, 17n))) &&
+      al_truthy(xalValidateU64TblBin(raw, al_at(pv, 17n), al_at(pv, 18n)))))) {
+      throw new Error("Malformed XAO7 packed symbol or metadata table");
     } else if ((!(al_truthy(xalValidateCchkBin(raw, al_at(pv, 18n), al_at(pv, 19n)))))) {
       throw new Error("Malformed XAO7 cchk section");
     } else if ((!(al_truthy(xalValidateBtblBin(raw, al_at(pv, 19n), al_at(pv, 20n), lCb))))) {

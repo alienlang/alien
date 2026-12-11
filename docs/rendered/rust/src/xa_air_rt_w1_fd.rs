@@ -20,7 +20,8 @@ pub fn xa_air_rt_w1f_data() -> Val {
         vec![sym("data"), "rt_d_w1f_bad_adler_len", "string", "adler32-combine: len2 must be non-negative"],
         vec![sym("data"), "rt_d_w1f_crc32c_tab", "raw", xa_air_rt_w1f_crc_table_bytes()],
         vec![sym("data"), "rt_d_w1f_crc32_ieee_t0", "raw", xa_air_rt_w1f_crc_ieee_t0_bytes()],
-        vec![sym("data"), "rt_d_w1f_crc32_ieee_s8", "raw", xa_air_rt_w1f_crc_ieee_s8_bytes()]
+        vec![sym("data"), "rt_d_w1f_crc32_ieee_s8", "raw", xa_air_rt_w1f_crc_ieee_s8_bytes()],
+        vec![sym("data"), "rt_d_w1r5_qrecip", "raw", xa_air_rt_w1r5_qrecip_bytes()]
     ]
 }
 
@@ -8413,7 +8414,10 @@ pub fn xa_air_rt_w1f_routines() -> Val {
         ],
         append(
             xa_air_rt_w1f_r4_hw_stubs(),
-            append(xa_air_rt_w1f_u8_interleave_sw_routines(), xa_air_rt_w1f_r4_entries())
+            append(
+                xa_air_rt_w1f_u8_interleave_sw_routines(),
+                append(xa_air_rt_w1f_r4_entries(), xa_air_rt_w1r5_routines())
+            )
         )
     )
 }

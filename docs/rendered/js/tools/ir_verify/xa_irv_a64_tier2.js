@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 192 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -545,7 +544,7 @@ function xavT2CheckAirAbiBlks(fnm, blks, fmap) {
   }
 }
 
-/** Check every call/tailcall form in one AIR-L block body against `fmap`. */
+/** Check every call/tailcall form in one AIR-L block body against `fmap` (fast symbol identity check before string alloc). */
 // local
 /** @param {string} fnm @returns {[boolean, string]} */
 function xavT2CheckAirAbiBody(fnm, forms, fmap) {
@@ -553,19 +552,77 @@ function xavT2CheckAirAbiBody(fnm, forms, fmap) {
     return [true, "OK"];
   } else {
     const f = head(forms);
-    const isEq = (pairp(f) && (al_equal(xavAirId(head(f)), "=") && al_bool((xavListLen(f) >= 3n))));
-    const lhs = (al_truthy(isEq) ? nth(1n, f) : null);
+    const fh = (pairp(f) ? head(f) : null);
+    const isEq = (
+      pairp(f) &&
+      (
+        (al_eq(fh, sym("=")) || (stringp(fh) && al_equal(fh, "="))) &&
+        (pairp(tail(f)) && pairp(tail(tail(f))))
+      )
+    );
     const rhs = (al_truthy(isEq) ? nth(2n, f) : f);
-    const cls = (al_truthy(isEq) ? tail(tail(tail(f))) : (pairp(f) ? tail(f) : null));
-    const op = (pairp(rhs) ? xavAirId(head(rhs)) : "");
+    const rh = (pairp(rhs) ? head(rhs) : null);
     const isDir = (
-      al_equal(op, "call") ||
-      (al_equal(op, "call.u") || (al_equal(op, "tailcall") || al_equal(op, "tailcall.u")))
+      al_eq(rh, sym("call"))
+        ? true
+        : (
+          al_eq(rh, sym("call.u"))
+            ? true
+            : (
+              al_eq(rh, sym("tailcall"))
+                ? true
+                : (
+                  al_eq(rh, sym("tailcall.u"))
+                    ? true
+                    : al_or(
+                      (
+                        stringp(rh)
+                          ? (() => {
+                            const op = stringDowncase(rh);
+                            return (
+                              al_equal(op, "call") ||
+                              (al_equal(op, "call.u") || (al_equal(op, "tailcall") || al_equal(op, "tailcall.u")))
+                            );
+                          })()
+                          : null
+                      ),
+                      () => (
+                        symbolp(rh)
+                          ? (
+                            (!(rh === null))
+                              ? (() => {
+                                const s = al_str(rh);
+                                return (
+                                  (al_len(s) > 0n)
+                                    ? (
+                                      (al_at(s, 0n) <= 90n)
+                                        ? (() => {
+                                          const op = stringDowncase(s);
+                                          return (
+                                            al_equal(op, "call") ||
+                                            (al_equal(op, "call.u") || (al_equal(op, "tailcall") || al_equal(op, "tailcall.u")))
+                                          );
+                                        })()
+                                        : null
+                                    )
+                                    : null
+                                );
+                              })()
+                              : null
+                          )
+                          : null
+                      )
+                    )
+                )
+            )
+        )
     );
     const cname = (al_truthy(isDir) ? xavT2CallCallee(rhs) : null);
     if (((cname === null) || (!fmap.has(cname)))) {
       return xavT2CheckAirAbiBody(fnm, tail(forms), fmap);
     } else {
+      const lhs = (al_truthy(isEq) ? nth(1n, f) : null);
+      const cls = (al_truthy(isEq) ? tail(tail(tail(f))) : (pairp(f) ? tail(f) : null));
       const callee = (fmap.get(cname) ?? null);
       const cp = xavT2AirFnParts(callee);
       const fconv = xavT2AirConv(nth(2n, cp));
@@ -797,6 +854,19 @@ function xavT2InLoadDst(arch, ins, j) {
   }
 }
 
+/** Return true when `xs` has at least `n` cons cells (O(n) without walking the entire tail). */
+// local
+/** @param {bigint} n @returns {boolean} */
+function xavT2AtLeastP(xs, n) {
+  if ((n <= 0n)) {
+    return true;
+  } else if ((!pairp(xs))) {
+    return null;
+  } else {
+    return xavT2AtLeastP(tail(xs), al_wrap((n - 1n)));
+  }
+}
+
 /**
  * Validate `(entry-copy START END (J AIR-VID MACH-IDX LOC) ...)` against `imap` and bound `slot-m`.
  * Returns `(values ok msg cdef-map)` where `cdef-map` maps `MACH-IDX -> (list (cons dst-reg air-vid) ...)`.
@@ -814,21 +884,25 @@ function xavT2CheckEntry(arch, fnName, ec, mIn, liveIn, slotM, imap) {
     const s0 = nth(1n, ec);
     const e0 = nth(2n, ec);
     const rows = tail(tail(tail(ec)));
-    const n = al_len(imap);
-    const firstCall = xavT2FirstCallIdx(arch, imap, 0n, n);
     if (((mIn === 0n) && (!(rows === null)))) {
       return [null, (fnName + ": non-empty entry-copy for M-IN=0"), new Map()];
     } else if (((liveIn > 0n) && (xavListLen(rows) < liveIn))) {
       return [null, (fnName + ": missing Tier-2 entry-copy row for live incoming parameter"), new Map()];
-    } else if (((!(rows === null)) && ((s0 < 0n) || (e0 > n) || (s0 > e0) || (e0 > firstCall)))) {
-      return [null, (fnName + ": Tier-2 entry-copy range lies after first call or out of bounds"), new Map()];
+    } else if (((mIn === 0n) && (rows === null))) {
+      return [true, "OK", new Map()];
     } else {
-      const [ok, msg, seen, cdefs] = xavT2CheckEntryRows(arch, fnName, rows, s0, e0, mIn, slotM, imap, new Map(), new Map());
-      if ((!al_truthy(ok))) {
-        return [null, msg, cdefs];
+      const n = al_len(imap);
+      const firstCall = ((rows === null) ? n : xavT2FirstCallIdx(arch, imap, 0n, n));
+      if (((!(rows === null)) && ((s0 < 0n) || (e0 > n) || (s0 > e0) || (e0 > firstCall)))) {
+        return [null, (fnName + ": Tier-2 entry-copy range lies after first call or out of bounds"), new Map()];
       } else {
-        const [ok2, msg2] = xavT2CheckNoStrayInLoads(arch, fnName, imap, 0n, n, s0, e0, mIn);
-        return [ok2, msg2, cdefs];
+        const [ok, msg, seen, cdefs] = xavT2CheckEntryRows(arch, fnName, rows, s0, e0, mIn, slotM, imap, new Map(), new Map());
+        if ((!al_truthy(ok))) {
+          return [null, msg, cdefs];
+        } else {
+          const [ok2, msg2] = xavT2CheckNoStrayInLoads(arch, fnName, imap, 0n, n, s0, e0, mIn);
+          return [ok2, msg2, cdefs];
+        }
       }
     }
   }
@@ -2446,6 +2520,7 @@ function xavT2X64NowriteOpP(op) {
           case 190n:
           case 191n:
           case 211n:
+          case 248n:
           {
             return true;
           }
@@ -4222,10 +4297,13 @@ function xavTier2VerifyBound(arch, fent, imap, afn, v2P, hasLmod, lblToAir) {
         const acalls = xavT2ScanAirCalls(arch, airBlks, null, 0n, null);
         const airCallList = nth(0n, acalls);
         const expOb = xavT2Bytes(nth(1n, acalls));
-        const pinfo = xavT2InParamInfo(nth(2n, afn), expRows, airBlks, new Map(), new Map(), 0n);
-        const slotM = nth(0n, pinfo);
-        const liveIn = nth(2n, pinfo);
-        const airToks = xavT2BuildAirTokens(nth(2n, afn), airBlks);
+        const pinfo = (
+          (expMin === 0n)
+            ? null
+            : xavT2InParamInfo(nth(2n, afn), expRows, airBlks, new Map(), new Map(), 0n)
+        );
+        const slotM = ((pinfo === null) ? new Map() : nth(0n, pinfo));
+        const liveIn = ((pinfo === null) ? 0n : nth(2n, pinfo));
         if ((!(al_truthy(xavT2RepsEqP(sigPreps, airPreps)) &&
           al_truthy(xavT2RepsEqP(sigRreps, airRreps)) &&
           al_truthy(xavT2ConvEqP(sigConv, airConv))))) {
@@ -4239,35 +4317,67 @@ function xavTier2VerifyBound(arch, fent, imap, afn, v2P, hasLmod, lblToAir) {
         } else if ((!(outB === expOb))) {
           return [null, (fnName + ": tier2-v1 OUT-BYTES disagrees with derived AIR-L Tier-2 calls")];
         } else {
-          const [ok1, msg1, cdefs] = xavT2CheckEntry(arch, fnName, ec, mIn, liveIn, slotM, imap);
+          const rawMvP = xavT2ConvHasP(airConv, "raw-mv");
+          const needImap = (
+            (mIn > 0n)
+              ? true
+              : (
+                (outB > 0n)
+                  ? true
+                  : (
+                    pairp(airCallList)
+                      ? true
+                      : (
+                        al_truthy(rawMvP)
+                          ? rawMvP
+                          : ((pairp(cs) && pairp(tail(cs))) ? true : (pairp(ec) ? xavT2AtLeastP(ec, 4n) : null))
+                      )
+                  )
+              )
+          );
+          const imap1 = ((!al_truthy(needImap)) ? [] : (vecp(imap) ? imap : (() => {
+            const ins = ((pairp(fent) && (flen >= 5n)) ? nth(4n, fent) : null);
+            if (pairp(ins)) {
+              return xavT2ListToVec(ins);
+            } else {
+              return [];
+            }
+          })()));
+          const [ok1, msg1, cdefs] = xavT2CheckEntry(arch, fnName, ec, mIn, liveIn, slotM, imap1);
           if ((!al_truthy(ok1))) {
             return [null, msg1];
           } else {
             const wantS = (
-              (pairp(cs) && al_equal(xavAirId(head(cs)), "calls"))
+              (pairp(cs) && pairp(tail(cs)) && al_equal(xavAirId(head(cs)), "calls"))
                 ? xavT2CollectStoreIdxs(tail(cs), new Map())
                 : new Map()
             );
-            const rmap = xavT2RodataMap(nth(6n, fent));
+            const hasWs = al_bool((al_len(wantS) > 0n));
+            const rmap = (al_truthy(hasWs) ? xavT2RodataMap(nth(6n, fent)) : new Map());
             const proSp = (
-              (al_len(wantS) === 0n)
+              (!al_truthy(hasWs))
                 ? null
-                : xavT2ProveFrameSp(arch, imap, 0n, al_len(imap), null, null, true, null)
+                : xavT2ProveFrameSp(arch, imap1, 0n, al_len(imap1), null, null, true, null)
             );
-            const tmap0 = xavT2SeedEntryTokens(arch, nth(2n, afn), expRows, mapPut(mapPut(new Map(), "hclean", "1"), "f64clean", "1"));
+            const tmap0 = (
+              (!al_truthy(hasWs))
+                ? new Map()
+                : xavT2SeedEntryTokens(arch, nth(2n, afn), expRows, mapPut(mapPut(new Map(), "hclean", "1"), "f64clean", "1"))
+            );
             const [okS, msgS, snaps] = (
-  (al_len(wantS) === 0n)
+  (!al_truthy(hasWs))
     ? [true, "OK", new Map()]
-    : xavT2RunTokensCfg(arch, fnName, fent, imap, cdefs, rmap, proSp, lblToAir, wantS, tmap0)
+    : xavT2RunTokensCfg(arch, fnName, fent, imap1, cdefs, rmap, proSp, lblToAir, wantS, tmap0)
 );
             if ((!al_truthy(okS))) {
               return [null, msgS];
             } else {
-              const [ok2, msg2] = xavT2CheckCalls(arch, fnName, cs, airCallList, outB, totBytes, imap, airToks, snaps);
+              const airToks = (pairp(airCallList) ? xavT2BuildAirTokens(nth(2n, afn), airBlks) : new Map());
+              const [ok2, msg2] = xavT2CheckCalls(arch, fnName, cs, airCallList, outB, totBytes, imap1, airToks, snaps);
               if ((!al_truthy(ok2))) {
                 return [null, msg2];
-              } else if (al_truthy(xavT2ConvHasP(airConv, "raw-mv"))) {
-                return xavT2CheckRawMvNoTc(arch, fnName, imap, 0n, al_len(imap));
+              } else if (al_truthy(rawMvP)) {
+                return xavT2CheckRawMvNoTc(arch, fnName, imap1, 0n, al_len(imap1));
               } else {
                 return [true, "OK"];
               }
@@ -4306,19 +4416,20 @@ function xavA64Tier2Check(fent, imap, cfg, lmod) {
   }
 }
 
-/** Fill vector `v` from index `i` with elements of list `xs`. */
+/** Fill mutable `!vec` `v` from index `i` with elements of list `xs` in O(N) in place. */
 // local
-/** @param {bigint} i */
+/** @param {readonly unknown[]} v @param {bigint} i @unique v: (!vec any) @returns {readonly unknown[]} */
 function xavT2FillVec(xs, v, i) {
   if ((!pairp(xs))) {
     return v;
   } else {
-    return xavT2FillVec(tail(xs), vecSet(v, i, head(xs)), al_wrap((i + 1n)));
+    return xavT2FillVec(tail(xs), mapPut(v, i, head(xs)), al_wrap((i + 1n)));
   }
 }
 
-/** Convert proper list `xs` into a vector of the same elements. */
+/** Convert proper list `xs` into a vector of the same elements in O(N). */
 // local
+/** @returns {readonly unknown[]} */
 function xavT2ListToVec(xs) {
   const n = xavListLen(xs);
   if ((n <= 0n)) {
@@ -4837,8 +4948,6 @@ function xavTier2VerifyLoop(arch, fents, posAfns, fmap, seenAfns, v2P, hasLmod, 
     const fe = head(fents);
     const posAfn = (pairp(posAfns) ? head(posAfns) : null);
     const fnName = ((pairp(fe) && stringp(nth(0n, fe))) ? nth(0n, fe) : "?");
-    const insts = ((pairp(fe) && (xavListLen(fe) >= 5n)) ? nth(4n, fe) : null);
-    const imap = (pairp(insts) ? xavT2ListToVec(insts) : []);
     const [okB, msgB, afn] = xavT2BindOneAirFn(fe, fnName, fmap, posAfn, hasLmod);
     if ((!al_truthy(okB))) {
       return [null, msgB];
@@ -4847,7 +4956,7 @@ function xavTier2VerifyLoop(arch, fents, posAfns, fmap, seenAfns, v2P, hasLmod, 
       if ((stringp(anm) && seenAfns.has(anm))) {
         return [null, (fnName + ": AIR-L function '" + anm + "' already bound to MIR entry '" + (seenAfns.get(anm) ?? null) + "'")];
       } else {
-        const [ok, msg] = xavTier2VerifyBound(arch, fe, imap, afn, v2P, hasLmod, lblToAir);
+        const [ok, msg] = xavTier2VerifyBound(arch, fe, null, afn, v2P, hasLmod, lblToAir);
         if ((!al_truthy(ok))) {
           return [null, msg];
         } else {

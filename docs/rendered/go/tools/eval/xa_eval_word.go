@@ -68,6 +68,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -336,6 +347,106 @@ func xaeBU8VecEqRange(args any, genv any) any {
 	}
 }
 
+func init() {
+	xaeDefB(xaeBU64, "u64", u64, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64ToI64, "u64->i64", u64ToI64, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Not, "u64-not", u64Not, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Bswap, "u64-bswap", u64Bswap, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Add, "u64+", u64Plus, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Sub, "u64-", u64_2, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Mul, "u64*", u64Star, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Mulhi, "u64-mulhi", u64Mulhi, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Div, "u64-div", u64Div, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Rem, "u64-rem", u64Rem, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64AddCarry, "u64-add-carry", u64AddCarry, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64SubBorrow, "u64-sub-borrow", u64SubBorrow, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64And, "u64-and", u64And, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Or, "u64-or", u64Or, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Xor, "u64-xor", u64Xor, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Shl, "u64-shl", u64Shl, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Shr, "u64-shr", u64Shr, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Sar, "u64-sar", u64Sar, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Rotl, "u64-rotl", u64Rotl, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Rotr, "u64-rotr", u64Rotr, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Eq, "u64=", u64Eq, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Lt, "u64<", u64Lt, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Le, "u64<=", u64LtEq, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Gt, "u64>", u64Gt, any, any)
+}
+
+func init() {
+	xaeDefB(xaeBU64Ge, "u64>=", u64GtEq, any, any)
+}
+
 // Registers the word builtins in the global binding map built by xae-make-env-ex.
 func xaeWordRegBuiltins(m XaeSymMap) XaeSymMap {
 	return xaeRegBuiltins(
@@ -380,6 +491,31 @@ func xaeWordRegBuiltins(m XaeSymMap) XaeSymMap {
 			alSym("u8-vec-copy"),
 			alSym("u8-vec-fill"),
 			alSym("u8-vec-eq-range"),
+			alSym("u64"),
+			alSym("u64->i64"),
+			alSym("u64-not"),
+			alSym("u64-bswap"),
+			alSym("u64+"),
+			alSym("u64-"),
+			alSym("u64*"),
+			alSym("u64-mulhi"),
+			alSym("u64-div"),
+			alSym("u64-rem"),
+			alSym("u64-add-carry"),
+			alSym("u64-sub-borrow"),
+			alSym("u64-and"),
+			alSym("u64-or"),
+			alSym("u64-xor"),
+			alSym("u64-shl"),
+			alSym("u64-shr"),
+			alSym("u64-sar"),
+			alSym("u64-rotl"),
+			alSym("u64-rotr"),
+			alSym("u64="),
+			alSym("u64<"),
+			alSym("u64<="),
+			alSym("u64>"),
+			alSym("u64>="),
 		},
 	)
 }
@@ -466,6 +602,56 @@ func xaeDispatchWord(bname any, argVals any, genv any) any {
 		return xaeBU8VecFill(argVals, genv)
 	case alSym("u8-vec-eq-range"):
 		return xaeBU8VecEqRange(argVals, genv)
+	case alSym("u64"):
+		return xaeBU64(argVals, genv)
+	case alSym("u64->i64"):
+		return xaeBU64ToI64(argVals, genv)
+	case alSym("u64-not"):
+		return xaeBU64Not(argVals, genv)
+	case alSym("u64-bswap"):
+		return xaeBU64Bswap(argVals, genv)
+	case alSym("u64+"):
+		return xaeBU64Add(argVals, genv)
+	case alSym("u64-"):
+		return xaeBU64Sub(argVals, genv)
+	case alSym("u64*"):
+		return xaeBU64Mul(argVals, genv)
+	case alSym("u64-mulhi"):
+		return xaeBU64Mulhi(argVals, genv)
+	case alSym("u64-div"):
+		return xaeBU64Div(argVals, genv)
+	case alSym("u64-rem"):
+		return xaeBU64Rem(argVals, genv)
+	case alSym("u64-add-carry"):
+		return xaeBU64AddCarry(argVals, genv)
+	case alSym("u64-sub-borrow"):
+		return xaeBU64SubBorrow(argVals, genv)
+	case alSym("u64-and"):
+		return xaeBU64And(argVals, genv)
+	case alSym("u64-or"):
+		return xaeBU64Or(argVals, genv)
+	case alSym("u64-xor"):
+		return xaeBU64Xor(argVals, genv)
+	case alSym("u64-shl"):
+		return xaeBU64Shl(argVals, genv)
+	case alSym("u64-shr"):
+		return xaeBU64Shr(argVals, genv)
+	case alSym("u64-sar"):
+		return xaeBU64Sar(argVals, genv)
+	case alSym("u64-rotl"):
+		return xaeBU64Rotl(argVals, genv)
+	case alSym("u64-rotr"):
+		return xaeBU64Rotr(argVals, genv)
+	case alSym("u64="):
+		return xaeBU64Eq(argVals, genv)
+	case alSym("u64<"):
+		return xaeBU64Lt(argVals, genv)
+	case alSym("u64<="):
+		return xaeBU64Le(argVals, genv)
+	case alSym("u64>"):
+		return xaeBU64Gt(argVals, genv)
+	case alSym("u64>="):
+		return xaeBU64Ge(argVals, genv)
 	default:
 		return xaeRaise(alCat("Unknown builtin: ", alStr(bname)))
 	}

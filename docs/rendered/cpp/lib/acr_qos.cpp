@@ -338,8 +338,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -455,7 +454,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -597,6 +601,7 @@ using QosReply = std::variant<QosDone<R>, QosFailed<R>, QosSubmitted<R>, QosPrio
 // namespace sup = acr_supervisor  (import acr_supervisor)
 // namespace res = result  (import result)
 // namespace qa = acr_qos_affinity  (import acr_qos_affinity)
+// namespace ref = acr_ref  (import acr_ref)
 
 /// Effective rt-qos configuration: whether QoS enforcement defaults are on, why, and the knob values.
 struct QosConfig {
@@ -1193,15 +1198,19 @@ template <typename V = AlVal>
   }
 }
 
-/// Per-actor strictly increasing correlation ref: the CLOCK_MONOTONIC tick, returned only after the
-/// clock has moved past it, so two calls in one actor never share a ref; requests pair it with the
-/// requester pid, which makes (pid, ref) unique across actors too.
+/// Process-wide unique correlation ref via acr-make-ref (falling back to a moved CLOCK_MONOTONIC
+/// tick only on stock runtime), eliminating busy-wait spinning and cross-call ref collisions.
 // local
-// effects: !io
+// effects: (!io !actors)
 [[nodiscard]] int64_t qos_fresh_ref() {
-  const auto t0 = al_sys_time_ns();
-  (void)(qos_tick_past(t0));
-  return t0;
+  const auto r = ref::acr_make_ref();
+  if (!al_is_null(r)) {
+    return r;
+  } else {
+    const auto t0 = al_sys_time_ns();
+    (void)(qos_tick_past(t0));
+    return t0;
+  }
 }
 
 /// Liveness proxy body: trap exits and link p (a reaped p reports `exit ... noproc` at once), then
@@ -1238,10 +1247,10 @@ template <typename M = AlVal>
 // effects: (!io !actors)
 template <typename M = AlVal>
 [[nodiscard]] bool qos_alive_p(AlPid<M> p) {
-  const auto ref = qos_fresh_ref();
+  const auto ref_2 = qos_fresh_ref();
   const AlPid<QosProbeMsg> me = al_self();
   (void)(al_spawn([=]() -> AlVal {
-    return qos_probe_body(p, me, ref);
+    return qos_probe_body(p, me, ref_2);
   }, nullptr));
   const auto xar_msg = al_recv_timeout(int64_t{5000}); // recv-match
   if (al_is_null(xar_msg)) {
@@ -1251,7 +1260,7 @@ template <typename M = AlVal>
     if (const auto* xar_v = al_get_if<QosProbe>(xar_m)) {
       const auto r2 = xar_v->ref;
       const auto alive = xar_v->alive;
-      if (r2 == ref) {
+      if (r2 == ref_2) {
         return al_truthy(alive);
       }
     }
@@ -2163,42 +2172,42 @@ template <typename A = AlVal, typename R = AlVal>
   } else {
     const auto xar_m = al_at_c<1>(xar_msg);
     if (const auto* xar_v = al_get_if<QosSubmit>(xar_m)) {
-      const auto ref = xar_v->ref;
+      const auto ref_2 = xar_v->ref;
       const auto lane = xar_v->lane;
       const auto from = xar_v->reply_to;
       const auto id = al_fx_add(st.seq, int64_t{1});
-      (void)(qos_send(from, QosSubmitted{ref, id, false}));
+      (void)(qos_send(from, QosSubmitted{ref_2, id, false}));
       (void)(qos_send(from, QosFailed{qos_me(), id, qos_lane_norm(lane)}));
       return qos_stop_drain(qos_st_set_ids(st, id, st.abandoned), stoppers);
     }
     if (const auto* xar_v = al_get_if<QosSetPrio>(xar_m)) {
-      const auto ref = xar_v->ref;
+      const auto ref_2 = xar_v->ref;
       const auto from = xar_v->reply_to;
-      (void)(qos_send(from, QosPrioAck{ref, false}));
+      (void)(qos_send(from, QosPrioAck{ref_2, false}));
       return qos_stop_drain(st, stoppers);
     }
     if (const auto* xar_v = al_get_if<QosCancel>(xar_m)) {
-      const auto ref = xar_v->ref;
+      const auto ref_2 = xar_v->ref;
       const auto from = xar_v->reply_to;
-      (void)(qos_send(from, QosCancelAck{ref, al_sym(":gone")}));
+      (void)(qos_send(from, QosCancelAck{ref_2, al_sym(":gone")}));
       return qos_stop_drain(st, stoppers);
     }
     if (const auto* xar_v = al_get_if<QosAddLane>(xar_m)) {
-      const auto ref = xar_v->ref;
+      const auto ref_2 = xar_v->ref;
       const auto from = xar_v->reply_to;
-      (void)(qos_send(from, QosLaneAck{ref, int64_t{-1}}));
+      (void)(qos_send(from, QosLaneAck{ref_2, int64_t{-1}}));
       return qos_stop_drain(st, stoppers);
     }
     if (const auto* xar_v = al_get_if<QosStatsReq>(xar_m)) {
-      const auto ref = xar_v->ref;
+      const auto ref_2 = xar_v->ref;
       const auto from = xar_v->reply_to;
-      (void)(qos_send(from, QosStatsAck{ref, qos_snapshot(st)}));
+      (void)(qos_send(from, QosStatsAck{ref_2, qos_snapshot(st)}));
       return qos_stop_drain(st, stoppers);
     }
     if (const auto* xar_v = al_get_if<QosSchedStop>(xar_m)) {
-      const auto ref = xar_v->ref;
+      const auto ref_2 = xar_v->ref;
       const auto from = xar_v->reply_to;
-      return qos_stop_drain(st, al_cons(al_cons(ref, from), stoppers));
+      return qos_stop_drain(st, al_cons(al_cons(ref_2, from), stoppers));
     }
     return qos_stop_drain(st, stoppers);
   }
@@ -2227,8 +2236,8 @@ template <typename A = AlVal, typename R = AlVal>
     (void)(qos_ack_stoppers(qos_stop_drain(st, stoppers), true));
     return al_sym("stopped");
   } else {
-    const auto left = al_fx_div(al_fx_sub(deadline, al_sys_time_ns()), int64_t{1000000});
-    const auto xar_msg = al_recv_timeout(al_if((left < int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return left; })); // recv-match
+    const auto left = qos_ms_left(deadline);
+    const auto xar_msg = al_recv_timeout(left); // recv-match
     if (al_is_null(xar_msg)) {
       const auto st1 = qos_fail_all_busy(st, al_map_keys(st.busy));
       (void)(qos_ack_stoppers(qos_stop_drain(st1, stoppers), false));
@@ -2253,9 +2262,9 @@ template <typename A = AlVal, typename R = AlVal>
         }
       }
       if (const auto* xar_v = al_get_if<QosSchedStop>(xar_m)) {
-        const auto ref = xar_v->ref;
+        const auto ref_2 = xar_v->ref;
         const auto from = xar_v->reply_to;
-        return qos_stop_wait(st, deadline, al_cons(al_cons(ref, from), stoppers));
+        return qos_stop_wait(st, deadline, al_cons(al_cons(ref_2, from), stoppers));
       }
       return {};
     }
@@ -2287,7 +2296,7 @@ template <typename A = AlVal, typename R = AlVal>
 [[nodiscard]] AlSym qos_sched_loop(AlPid<QosCmd<A, R>> me, std::type_identity_t<std::function<R(A)>> worker_fn, QosSt<A, R> st) {
   const auto xar_msg = al_recv(); // recv-match
   if (const auto* xar_v = al_get_if<QosSubmit>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto lane = xar_v->lane;
     const auto arg = xar_v->arg;
     const auto from = xar_v->reply_to;
@@ -2297,7 +2306,7 @@ template <typename A = AlVal, typename R = AlVal>
       worker_fn,
       qos_admit(
         st,
-        ref,
+        ref_2,
         make_qostask(al_fx_add(st.seq, int64_t{1}), qos_lane_norm(lane), arg, from, sub_ns)
       )
     );
@@ -2326,7 +2335,7 @@ template <typename A = AlVal, typename R = AlVal>
     );
   }
   if (const auto* xar_v = al_get_if<QosSetPrio>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto id = xar_v->id;
     const auto lane = xar_v->lane;
     const auto from = xar_v->reply_to;
@@ -2334,7 +2343,7 @@ template <typename A = AlVal, typename R = AlVal>
     const auto out = al_head(rp);
     (void)(qos_send(
       from,
-      QosPrioAck{ref, (al_eq(out, al_sym(":moved")) || al_eq(out, al_sym(":same")))}
+      QosPrioAck{ref_2, (al_eq(out, al_sym(":moved")) || al_eq(out, al_sym(":same")))}
     ));
     return qos_sched_loop(
       me,
@@ -2343,31 +2352,31 @@ template <typename A = AlVal, typename R = AlVal>
     );
   }
   if (const auto* xar_v = al_get_if<QosCancel>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto id = xar_v->id;
     const auto from = xar_v->reply_to;
-    return qos_sched_loop(me, worker_fn, qos_on_cancel(st, ref, id, from));
+    return qos_sched_loop(me, worker_fn, qos_on_cancel(st, ref_2, id, from));
   }
   if (const auto* xar_v = al_get_if<QosAddLane>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto lane = xar_v->lane;
     const auto n = xar_v->count;
     const auto from = xar_v->reply_to;
     const auto cls = al_if(al_eq(lane, al_sym(":any")), [&]() { return al_sym(":any"); }, [&]() { return qos_lane_norm(lane); });
     const auto st1 = qos_add_workers(st, me, worker_fn, cls, n);
-    (void)(qos_send(from, QosLaneAck{ref, al_len(st1.classes)}));
+    (void)(qos_send(from, QosLaneAck{ref_2, al_len(st1.classes)}));
     return qos_sched_loop(me, worker_fn, st1);
   }
   if (const auto* xar_v = al_get_if<QosStatsReq>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto from = xar_v->reply_to;
-    (void)(qos_send(from, QosStatsAck{ref, qos_snapshot(st)}));
+    (void)(qos_send(from, QosStatsAck{ref_2, qos_snapshot(st)}));
     return qos_sched_loop(me, worker_fn, st);
   }
   if (const auto* xar_v = al_get_if<QosSchedStop>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto from = xar_v->reply_to;
-    return qos_stop_begin(st, ref, from);
+    return qos_stop_begin(st, ref_2, from);
   }
   if (al_is_pair(xar_msg) &&
     al_eq(al_head(xar_msg), al_sym("exit")) &&
@@ -2671,9 +2680,9 @@ template <typename R = AlVal>
 template <typename A = AlVal, typename R = AlVal>
 [[nodiscard]] std::optional<R> qos_call_abandon(AlPid<QosCmd<A, R>> sched, int64_t id) {
   const AlPid<QosReply<R>> me = al_self();
-  const auto ref = qos_fresh_ref();
-  (void)(al_send(sched, QosCancel{ref, id, me}));
-  (void)(qos_ctl_wait(sched, ref, int64_t{25}));
+  const auto ref_2 = qos_fresh_ref();
+  (void)(al_send(sched, QosCancel{ref_2, id, me}));
+  (void)(qos_ctl_wait(sched, ref_2, int64_t{25}));
   const std::optional<QosReply<R>> late = al_tail(qos_await_drain(sched, id));
   if (al_is_null(late)) {
     return std::nullopt;
@@ -3039,7 +3048,7 @@ template <typename M = AlVal, typename R = AlVal>
       return int64_t{67108864};
     }
   }();
-  const auto ref = qos_fresh_ref();
+  const auto ref_2 = qos_fresh_ref();
   const AlPid<QosHandoff<M>> me = al_self();
   const AlPid<M> w0 = al_spawn([=]() -> AlVal {
     const AlPid<QosGuardMsg> wg = al_self();
@@ -3059,7 +3068,7 @@ template <typename M = AlVal, typename R = AlVal>
         }
       }
     }
-    (void)(al_send(me, QosHandoffMsg{ref, wm, g}));
+    (void)(al_send(me, QosHandoffMsg{ref_2, wm, g}));
     return body(make_qosmeter(g, q, int64_t{0}, int64_t{0}, int64_t{0}));
   }, nullptr);
   const auto xar_msg = al_recv_timeout(int64_t{10000}); // recv-match
@@ -3071,7 +3080,7 @@ template <typename M = AlVal, typename R = AlVal>
       const auto r2 = xar_v->ref;
       const auto w = xar_v->worker;
       const auto g = xar_v->guard;
-      if ((r2 == ref) && al_equal(w, w0)) {
+      if ((r2 == ref_2) && al_equal(w, w0)) {
         return make_qoshandle(id, w, g);
       }
     }
@@ -3383,7 +3392,9 @@ template <typename V = AlVal>
     (void)(qos_send(from, QosRItem{ref, QosRecvDenied<V>{}}));
     return qos_cs_bump(st0, "denied", int64_t{1});
   } else {
-    const auto st = qos_cs_norm(al_if((al_is_null(c) && (!al_truthy(st0.closed))), [&]() { return qos_cs_bind(st0, from); }, [&]() { return st0; }));
+    const auto st_n = qos_cs_norm(st0);
+    const auto has_item = (!al_is_null(st_n.front));
+    const auto st = al_if((al_is_null(c) && ((!al_truthy(st_n.closed)) || al_truthy(has_item))), [&]() { return qos_cs_bind(st_n, from); }, [&]() { return st_n; });
     const auto front = st.front;
     if (!al_is_null(front)) {
       if (qos_send(from, QosRGot{ref, al_head(front)})) {
@@ -3468,17 +3479,17 @@ template <typename V>
 [[nodiscard]] AlSym qos_chan_loop(QosChanSt<V> st) {
   const auto xar_msg = al_recv(); // recv-match
   if (const auto* xar_v = al_get_if<QosPut>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto x = xar_v->val;
     const auto block = xar_v->block;
     const auto from = xar_v->reply_to;
-    return qos_chan_next(qos_cs_put(st, ref, x, al_truthy(block), from));
+    return qos_chan_next(qos_cs_put(st, ref_2, x, al_truthy(block), from));
   }
   if (const auto* xar_v = al_get_if<QosPutCancel>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto from = xar_v->reply_to;
-    const auto hit = qos_unpark(qos_cs_parked(st), ref, from, {});
-    (void)(qos_send(from, QosRCancelAck{ref, al_truthy(al_head(hit))}));
+    const auto hit = qos_unpark(qos_cs_parked(st), ref_2, from, {});
+    (void)(qos_send(from, QosRCancelAck{ref_2, al_truthy(al_head(hit))}));
     if (al_truthy(al_head(hit))) {
       (void)(qos_send(st.watcher, QosUnwatch{from}));
       return qos_chan_next(
@@ -3493,48 +3504,48 @@ template <typename V>
     }
   }
   if (const auto* xar_v = al_get_if<QosTake>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto block = xar_v->block;
     const auto from = xar_v->reply_to;
-    return qos_chan_next(qos_cs_take(st, ref, al_truthy(block), from));
+    return qos_chan_next(qos_cs_take(st, ref_2, al_truthy(block), from));
   }
   if (const auto* xar_v = al_get_if<QosTakeCancel>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto from = xar_v->reply_to;
     const auto w = st.waiter;
-    const auto hit = ((!al_is_null(w)) && (w.ref == ref) && al_equal(w.reply_to, from));
-    (void)(qos_send(from, QosRCancelAck{ref, al_truthy(hit)}));
+    const auto hit = ((!al_is_null(w)) && (w.ref == ref_2) && al_equal(w.reply_to, from));
+    (void)(qos_send(from, QosRCancelAck{ref_2, al_truthy(hit)}));
     return qos_chan_next(al_if(al_truthy(hit), [&]() { return qos_cs_bump(qos_cs_wait(st, std::nullopt), "timeouts", int64_t{1}); }, [&]() { return st; }));
   }
   if (const auto* xar_v = al_get_if<QosBind>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto c = xar_v->consumer;
     const auto cur = st.consumer;
     if (al_truthy(st.dead) || al_truthy(st.closed)) {
-      (void)(qos_send(c, QosRBind{ref, false}));
+      (void)(qos_send(c, QosRBind{ref_2, false}));
       return qos_chan_next(st);
     } else if (al_is_null(cur)) {
-      (void)(qos_send(c, QosRBind{ref, true}));
+      (void)(qos_send(c, QosRBind{ref_2, true}));
       return qos_chan_next(qos_cs_bind(st, c));
     } else if (al_equal(cur, c)) {
-      (void)(qos_send(c, QosRBind{ref, true}));
+      (void)(qos_send(c, QosRBind{ref_2, true}));
       return qos_chan_next(st);
     } else {
-      (void)(qos_send(c, QosRBind{ref, false}));
+      (void)(qos_send(c, QosRBind{ref_2, false}));
       return qos_chan_next(qos_cs_bump(st, "bind_rejected", int64_t{1}));
     }
   }
   if (const auto* xar_v = al_get_if<QosCStats>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto from = xar_v->reply_to;
-    (void)(qos_send(from, QosRStats{ref, qos_cs_snapshot(st)}));
+    (void)(qos_send(from, QosRStats{ref_2, qos_cs_snapshot(st)}));
     return qos_chan_next(st);
   }
   if (const auto* xar_v = al_get_if<QosCClose>(xar_msg)) {
-    const auto ref = xar_v->ref;
+    const auto ref_2 = xar_v->ref;
     const auto from = xar_v->reply_to;
     const auto st1 = qos_cs_close(st);
-    (void)(qos_send(from, QosRAck{ref}));
+    (void)(qos_send(from, QosRAck{ref_2}));
     return qos_chan_next(st1);
   }
   if (const auto* xar_v = al_get_if<QosWatchDown>(xar_msg)) {
@@ -3922,9 +3933,9 @@ template <typename V = AlVal>
 template <typename V = AlVal>
 [[nodiscard]] QosSendResult qos_try_send(AlPid<QosChanCmd<V>> ch, V x) {
   const AlPid<QosChanReply<V>> me = al_self();
-  const auto ref = qos_fresh_ref();
-  (void)(al_send(ch, QosPut{ref, x, false, me}));
-  return qos_sent_of(al_tail(qos_cw_wait(ch, ref, int64_t{25}, int64_t{-1})));
+  const auto ref_2 = qos_fresh_ref();
+  (void)(al_send(ch, QosPut{ref_2, x, false, me}));
+  return qos_sent_of(al_tail(qos_cw_wait(ch, ref_2, int64_t{25}, int64_t{-1})));
 }
 
 /// Blocking send honoring back-pressure: waits (up to timeout-ms; < 0 waits forever) until the depth
@@ -3934,12 +3945,12 @@ template <typename V = AlVal>
 template <typename V = AlVal>
 [[nodiscard]] QosSendResult qos_send_backpressure(AlPid<QosChanCmd<V>> ch, V x, int64_t timeout_ms) {
   const AlPid<QosChanReply<V>> me = al_self();
-  const auto ref = qos_fresh_ref();
-  (void)(al_send(ch, QosPut{ref, x, true, me}));
-  const auto w = qos_cw_wait(ch, ref, int64_t{25}, qos_deadline(timeout_ms));
+  const auto ref_2 = qos_fresh_ref();
+  (void)(al_send(ch, QosPut{ref_2, x, true, me}));
+  const auto w = qos_cw_wait(ch, ref_2, int64_t{25}, qos_deadline(timeout_ms));
   if (al_eq(al_head(w), al_sym(":timeout"))) {
-    (void)(al_send(ch, QosPutCancel{ref, me}));
-    return qos_send_settle(ch, ref, std::nullopt, false);
+    (void)(al_send(ch, QosPutCancel{ref_2, me}));
+    return qos_send_settle(ch, ref_2, std::nullopt, false);
   } else {
     return qos_sent_of(al_tail(w));
   }
@@ -3952,17 +3963,17 @@ template <typename V = AlVal>
 template <typename V = AlVal>
 [[nodiscard]] QosRecvResult<V> qos_recv(AlPid<QosChanCmd<V>> ch, int64_t timeout_ms) {
   const AlPid<QosChanReply<V>> me = al_self();
-  const auto ref = qos_fresh_ref();
-  (void)(al_send(ch, QosTake{ref, (!(timeout_ms == int64_t{0})), me}));
+  const auto ref_2 = qos_fresh_ref();
+  (void)(al_send(ch, QosTake{ref_2, (!(timeout_ms == int64_t{0})), me}));
   const auto w = qos_cw_wait(
     ch,
-    ref,
+    ref_2,
     int64_t{25},
     al_if((timeout_ms > int64_t{0}), [&]() { return qos_deadline(timeout_ms); }, [&]() { return int64_t{-1}; })
   );
   if (al_eq(al_head(w), al_sym(":timeout"))) {
-    (void)(al_send(ch, QosTakeCancel{ref, me}));
-    return qos_recv_settle(ch, ref, std::nullopt, false);
+    (void)(al_send(ch, QosTakeCancel{ref_2, me}));
+    return qos_recv_settle(ch, ref_2, std::nullopt, false);
   } else {
     return qos_item_of(al_tail(w));
   }
@@ -3982,9 +3993,9 @@ template <typename V = AlVal>
 template <typename V = AlVal>
 [[nodiscard]] bool qos_chan_close(AlPid<QosChanCmd<V>> ch) {
   const AlPid<QosChanReply<V>> me = al_self();
-  const auto ref = qos_fresh_ref();
-  (void)(al_send(ch, QosCClose{ref, me}));
-  (void)(qos_cw_wait(ch, ref, int64_t{25}, int64_t{-1}));
+  const auto ref_2 = qos_fresh_ref();
+  (void)(al_send(ch, QosCClose{ref_2, me}));
+  (void)(qos_cw_wait(ch, ref_2, int64_t{25}, int64_t{-1}));
   return true;
 }
 

@@ -1017,7 +1017,10 @@ export function xaUqFreshRoP(hn: unknown, argc: unknown): unknown {
 export function xaUqRoUpdIdx(hn: unknown, argc: unknown): unknown {
   if ((al_equal(argc, 8n) && al_equal(hn, "f32-vec-dot-batch"))) {
     return 7n;
-  } else if ((al_equal(argc, 8n) && al_equal(hn, "u8-vec-byte-op"))) {
+  } else if ((al_equal(argc, 9n) && al_equal(hn, "u8-vec-png-unfilter-row"))) {
+    return 2n;
+  } else if (((al_equal(argc, 8n) && al_equal(hn, "u8-vec-byte-op")) ||
+    (al_equal(argc, 6n) && al_truthy(xaStrIn(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf"))))) {
     return 1n;
   } else if (((al_equal(argc, 8n) &&
       al_truthy(xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16"))) ||
@@ -1028,10 +1031,11 @@ export function xaUqRoUpdIdx(hn: unknown, argc: unknown): unknown {
         "u8-vec-interleave",
         "secret-slot-aead-seal-into",
         "secret-slot-aead-open-into",
-        "i32-vec-argon2-fill-block"
+        "i32-vec-argon2-fill-block",
+        "i64-vec-jpeg-fdct8x8"
       ))) ||
     (al_equal(argc, 6n) && al_truthy(xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4"))) ||
-    (al_equal(argc, 5n) && al_equal(hn, "u8-vec-copy")))) {
+    (al_equal(argc, 5n) && al_truthy(xaStrIn(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8"))))) {
     return 0n;
   } else if ((al_equal(argc, 7n) && al_equal(hn, "f32-vec-dot-rows"))) {
     return 6n;
@@ -1090,6 +1094,9 @@ export function xaUqRoUpdBorrows(hn: unknown, ro: unknown, targ: unknown, env: u
       "u8-vec-deinterleave",
       "u8-vec-interleave",
       "u8-vec-macc-u8",
+      "u8-vec-png-unfilter-row",
+      "i32-vec-vp8l-xform",
+      "i64-vec-jpeg-fdct8x8",
       "secret-slot-aead-seal-into",
       "secret-slot-aead-open-into",
       "i32-vec-argon2-fill-block"

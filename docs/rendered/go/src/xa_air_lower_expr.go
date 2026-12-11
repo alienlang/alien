@@ -1091,7 +1091,10 @@ func xaAirLUniqFreshBase(bn any, argc any) any {
 func xaAirLRoUpdIdx(bn any, argc any) any {
 	if ((argc == 8) && alEqual(bn, "f32-vec-dot-batch")) {
 		return 7
-	} else if ((argc == 8) && alEqual(bn, "u8-vec-byte-op")) {
+	} else if ((argc == 9) && alEqual(bn, "u8-vec-png-unfilter-row")) {
+		return 2
+	} else if (((argc == 8) && alEqual(bn, "u8-vec-byte-op")) ||
+		((argc == 6) && (alEqual(bn, "i32-vec-vp8l-xform") || alEqual(bn, "u8-vec-vp8-lpf")))) {
 		return 1
 	} else if (((argc == 8) &&
 			(alEqual(bn, "u8-vec-blit-2d") ||
@@ -1103,9 +1106,10 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 				alEqual(bn, "u8-vec-interleave") ||
 				alEqual(bn, "secret-slot-aead-seal-into") ||
 				alEqual(bn, "secret-slot-aead-open-into") ||
-				alEqual(bn, "i32-vec-argon2-fill-block"))) ||
+				alEqual(bn, "i32-vec-argon2-fill-block") ||
+				alEqual(bn, "i64-vec-jpeg-fdct8x8"))) ||
 		((argc == 6) && (alEqual(bn, "u8-vec-lut256") || alEqual(bn, "u8-vec-swizzle4"))) ||
-		((argc == 5) && alEqual(bn, "u8-vec-copy"))) {
+		((argc == 5) && (alEqual(bn, "u8-vec-copy") || alEqual(bn, "i32-vec-jpeg-idct8x8")))) {
 		return 0
 	} else if ((argc == 7) && alEqual(bn, "f32-vec-dot-rows")) {
 		return 6
@@ -1131,7 +1135,9 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 func xaAirLRoUpdBase(bn any) any {
 	if (alEqual(bn, "f32-vec-rng-select") ||
 		alEqual(bn, "u8-vec-resample-h") ||
-		alEqual(bn, "i32-vec-argon2-fill-block")) {
+		alEqual(bn, "i32-vec-argon2-fill-block") ||
+		alEqual(bn, "i32-vec-vp8l-xform") ||
+		alEqual(bn, "i32-vec-jpeg-idct8x8")) {
 		return "i32-vec"
 	} else if (alEqual(bn, "u8-vec-blit-2d") ||
 		alEqual(bn, "u8-vec-copy") ||
@@ -1142,10 +1148,15 @@ func xaAirLRoUpdBase(bn any) any {
 		alEqual(bn, "u8-vec-interleave") ||
 		alEqual(bn, "u8-vec-macc-u8") ||
 		alEqual(bn, "u8-vec-resample-v16") ||
+		alEqual(bn, "u8-vec-png-unfilter-row") ||
+		alEqual(bn, "u8-vec-vp8-lpf") ||
 		alEqual(bn, "secret-slot-aead-seal-into") ||
 		alEqual(bn, "secret-slot-aead-open-into")) {
 		return "u8-vec"
-	} else if (alEqual(bn, "i64-vec-ntt") || alEqual(bn, "i64-vec-pqmul") || alEqual(bn, "i64-vec-ecc")) {
+	} else if (alEqual(bn, "i64-vec-ntt") ||
+		alEqual(bn, "i64-vec-pqmul") ||
+		alEqual(bn, "i64-vec-ecc") ||
+		alEqual(bn, "i64-vec-jpeg-fdct8x8")) {
 		return "i64-vec"
 	} else {
 		return "f64-vec"

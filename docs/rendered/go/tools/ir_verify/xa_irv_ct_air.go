@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 234 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -102,6 +105,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1565,6 +1579,7 @@ func xctRtKind(name string) any {
 		alEqual(name, "rt_b_bytes_sha1") ||
 		alEqual(name, "rt_b_bytes_hmac_sha256_init") ||
 		alEqual(name, "rt_b_sha256") ||
+		alEqual(name, "rt_b_bytes_sha256_midstate") ||
 		alEqual(name, "rt_b_bytes_keccak_f1600_4x") ||
 		alEqual(name, "rt_b_bytes_keccak_xof4x")) {
 		return "keccak"
@@ -1572,6 +1587,8 @@ func xctRtKind(name string) any {
 		alEqual(name, "rt_b_bytes_hmac_sha1") ||
 		alEqual(name, "rt_b_bytes_hmac_sha256_mac")) {
 		return "hmac"
+	} else if alEqual(name, "rt_b_bytes_sha256_from_midstate") {
+		return "sha256-mid"
 	} else if (alEqual(name, "rt_b_bytes_blake2b") || alEqual(name, "rt_b_bytes_blake2b_param")) {
 		return "blake2b"
 	} else if alEqual(name, "rt_b_bytes_aes128_ecb_block") {
@@ -1596,6 +1613,10 @@ func xctRtKind(name string) any {
 	} else if (alEqual(name, "rt_b_secret_slot_aead_open_into") ||
 		alEqual(name, "rt_fbip_secret_slot_aead_open_into")) {
 		return "sslot-open-into"
+	} else if alEqual(name, "rt_b_secret_slot_tls13_seal") {
+		return "sslot-tls13-seal"
+	} else if alEqual(name, "rt_b_secret_slot_tls13_open") {
+		return "sslot-tls13-open"
 	} else if (alEqual(name, "rt_b_i32_vec_argon2_fill_block") ||
 		alEqual(name, "rt_fbip_i32_vec_argon2_fill_block")) {
 		return "argon2-fill"
@@ -1614,9 +1635,12 @@ func xctRtKind(name string) any {
 		return "sbstr"
 	} else if (alEqual(name, "rt_str_append2") || alEqual(name, "rt_b_substring")) {
 		return "strcopy"
+	} else if alEqual(name, "rt_b_bytes_patch_u32") {
+		return "patch32"
 	} else if (alEqual(name, "rt_w1d_vec_writable") ||
 		alEqual(name, "rt_w1d_strbuf_writable") ||
-		alEqual(name, "rt_w1d_in_nursery")) {
+		alEqual(name, "rt_w1d_in_nursery") ||
+		alEqual(name, "rt_w1d_hash_seed")) {
 		return "meta0"
 	} else if alEqual(name, "rt_b_fxmulhi") {
 		return "mulhi"
@@ -1708,18 +1732,41 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 		return xctRtKeccak(c, name, args, site, where)
 	} else if alEqual(kind, "hmac") {
 		return xctRtHmac(c, name, args, site, where)
+	} else if alEqual(kind, "sha256-mid") {
+		return xctRtSha256Mid(c, name, args, site, where)
 	} else if alEqual(kind, "blake2b") {
 		return xctRtBlake2b(c, name, args, site, where)
 	} else if (alEqual(kind, "aead-ecb") || alEqual(kind, "aead-seal") || alEqual(kind, "aead-open")) {
 		return xctRtAead(c, kind, name, args, site, where)
 	} else if (alEqual(kind, "sslot-seal-into") || alEqual(kind, "sslot-open-into")) {
 		return xctRtSslotAeadInto(c, alEqual(kind, "sslot-open-into"), name, args, site, where)
+	} else if (alEqual(kind, "sslot-tls13-seal") || alEqual(kind, "sslot-tls13-open")) {
+		return xctRtSslotTls13(c, alEqual(kind, "sslot-tls13-open"), name, args, site, where)
 	} else if alEqual(kind, "argon2-fill") {
 		return xctRtArgon2Fill(c, name, args, site, where)
 	} else if alEqual(kind, "modexp") {
 		return xctRtModexp(c, name, args, site, where)
 	} else if alEqual(kind, "strcopy") {
 		return xctRtStrcopy(c, name, args, site, where)
+	} else if alEqual(kind, "patch32") {
+		c1 := xctNeedPub(
+			xctNeedPub(c, a0, alCat("string pointer passed to ", name), where),
+			a1,
+			alCat("offset passed to ", name),
+			where,
+		)
+		c2 := xctNeedFixnum(c1, a2, name, where)
+		ids := xctBaseIds(a0)
+		ms, _ := xctRgReadMeta(c2, ids)
+		cs, _ := xctRgReadLoop(c2, ids, 16, nil, true)
+		return alValues(xctRgPut(
+			func() any { if alTruthy(ms) { return xctViol(c2, alCat(where, ": secret string length passed to ", name)) }; return c2 }(),
+			site,
+			nil,
+			alOr(cs, func() any { return xctS(a2) }),
+			nil,
+			"str",
+		), xctWithLn(xctPtrAv(site, "str"), xctLn(a0)))
 	} else if alEqual(kind, "vmake") {
 		c1 := xctNeedFixnum(
 			xctNeedPub(c, a0, alCat("allocation length passed to ", name), where),
@@ -2007,6 +2054,7 @@ func xctRtKeccak(c XaiCfgMap, name string, args []any, site string, where string
 			alEqual(name, "rt_b_bytes_sha384") ||
 			alEqual(name, "rt_b_bytes_sha1") ||
 			alEqual(name, "rt_b_bytes_hmac_sha256_init") ||
+			alEqual(name, "rt_b_bytes_sha256_midstate") ||
 			alEqual(name, "rt_b_bytes_keccak_f1600_4x")) {
 			return 1
 		} else if alEqual(name, "rt_b_bytes_keccak_absorb") {
@@ -2061,6 +2109,64 @@ func xctRtHmac(c XaiCfgMap, name string, args []any, site string, where string) 
 	c3 := func() any { if alTruthy(ms) { return xctViol(c2, alCat(where, ": secret message length passed to ", name)) }; return c2 }()
 	dlen := func() any { if alEqual(name, "rt_b_bytes_hmac_sha1") { return 20 }; return 32 }()
 	return xctRgPut(c3, site, nil, alOr(kc, func() any { return mc }), nil, "str"), xctWithLn(xctPtrAv(site, "str"), alPut(map[any]any{}, dlen, true))
+}
+
+// CT summary of `bytes-sha256-from-midstate`: all three string pointers/lengths, prefix-bytes, and out-len must be
+// public (they fix block counts, padding, and allocation); compression is data-independent, so content taints of
+// st32, hdr, and msg join into the fresh out-len-byte digest string. Each string's region list is read independently
+// so an unknown (nil) region on one operand never collapses into another operand's known public region.
+func xctRtSha256Mid(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
+	a0 := xctArg(args, 0)
+	a1 := xctArg(args, 1)
+	a2 := xctArg(args, 2)
+	a3 := xctArg(args, 3)
+	a4 := xctArg(args, 4)
+	c1 := xctNeedPub(
+		xctNeedPub(
+			xctNeedPub(c, a0, alCat("midstate pointer passed to ", name), where),
+			a1,
+			alCat("header pointer passed to ", name),
+			where,
+		),
+		a2,
+		alCat("message pointer passed to ", name),
+		where,
+	)
+	c2 := xctNeedPub(
+		xctNeedPub(c1, a3, alCat("prefix length passed to ", name), where),
+		a4,
+		alCat("output length passed to ", name),
+		where,
+	)
+	i0 := xctBaseIds(a0)
+	i1 := xctBaseIds(a1)
+	i2 := xctBaseIds(a2)
+	ln := func() any {
+		if (alTruthy(xctKnownP(a4)) &&
+			((xctKo(a4) & 7) == 0) &&
+			(alShr(xctKo(a4), 3) >= 1) &&
+			(alShr(xctKo(a4), 3) <= 32)) {
+			return alPut(map[any]any{}, alShr(xctKo(a4), 3), true)
+		} else {
+			return nil
+		}
+	}()
+	ms0, _ := xctRgReadMeta(c2, i0)
+	ms1, _ := xctRgReadMeta(c2, i1)
+	ms2, _ := xctRgReadMeta(c2, i2)
+	cs0, _ := xctRgReadLoop(c2, i0, 16, nil, true)
+	cs1, _ := xctRgReadLoop(c2, i1, 16, nil, true)
+	cs2, _ := xctRgReadLoop(c2, i2, 16, nil, true)
+	ms := alOr(ms0, func() any { return alOr(ms1, func() any { return ms2 }) })
+	cs := alOr(cs0, func() any { return alOr(cs1, func() any { return cs2 }) })
+	return xctRgPut(
+		func() any { if alTruthy(ms) { return xctViol(c2, alCat(where, ": secret string length passed to ", name)) }; return c2 }(),
+		site,
+		nil,
+		cs,
+		nil,
+		"str",
+	), xctWithLn(xctPtrAv(site, "str"), ln)
 }
 
 // CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
@@ -2288,6 +2394,46 @@ func xctRtSslotAeadInto(c XaiCfgMap, opn bool, name string, args []any, site str
 	return c5, ret
 }
 
+// CT summary of `secret-slot-tls13-{seal,open}`: suite, handle, seq, ict (for seal), and body/rec pointer & length
+// must be public; SecretSlot traffic key taints output bytes (`open` returns a declassified `str | nil` verdict).
+func xctRtSslotTls13(c XaiCfgMap, opn bool, name string, args []any, site string, where string) (any, any) {
+	a0 := xctArg(args, 0)
+	a1 := xctArg(args, 1)
+	a2 := xctArg(args, 2)
+	a3 := xctArg(args, 3)
+	strA := func() any { if alTruthy(opn) { return a3 }; return xctArg(args, 4) }()
+	c1 := xctNeedPub(
+		xctNeedPub(
+			xctNeedPub(c, a0, alCat("suite passed to ", name), where),
+			a1,
+			alCat("secret-slot handle passed to ", name),
+			where,
+		),
+		a2,
+		alCat("seq passed to ", name),
+		where,
+	)
+	c2 := func() any {
+		if alTruthy(opn) {
+			return xctNeedPub(c1, a3, alCat("record pointer passed to ", name), where)
+		} else {
+			return xctNeedPub(
+				xctNeedPub(c1, a3, alCat("content-type passed to ", name), where),
+				strA,
+				alCat("body pointer passed to ", name),
+				where,
+			)
+		}
+	}()
+	sids := xctBaseIds(strA)
+	ms, _ := xctRgReadMeta(c2, sids)
+	c3 := func() any { if alTruthy(ms) { return xctViol(c2, alCat(where, ": secret length passed to ", name)) }; return c2 }()
+	c4 := xctRgPut(c3, site, nil, true, nil, "str")
+	rs := alPut(map[any]any{}, site, true)
+	ret := func() any { if alTruthy(opn) { return xctWithPo(xctMk(nil, 0, 0, nil, nil, rs, nil), 2) }; return xctWithRs(xctPtrAv(site, "str"), rs, nil) }()
+	return c4, ret
+}
+
 // CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
 // (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time
 // linear table gather is data-independent, so content taints of base, exp, and mod join into the fresh len(mod)-byte result.
@@ -2325,7 +2471,7 @@ func xctHashLn(name string, a3 any) any {
 		return alPut(map[any]any{}, 20, true)
 	} else if alEqual(name, "rt_b_bytes_hmac_sha256_init") {
 		return alPut(map[any]any{}, 64, true)
-	} else if alEqual(name, "rt_b_sha256") {
+	} else if (alEqual(name, "rt_b_sha256") || alEqual(name, "rt_b_bytes_sha256_midstate")) {
 		return alPut(map[any]any{}, 32, true)
 	} else if alEqual(name, "rt_b_bytes_sha512") {
 		return alPut(map[any]any{}, 64, true)
