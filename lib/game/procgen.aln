@@ -14,11 +14,12 @@
 
   (def- idx ((x i64) (y i64)) -> i64 (fx+ (fx* y 11) x))
 
-  ;; True when `(x, y)` lies within the 11x17 sector and `cells` marks the tile walkable (0).
+  ;; True when `(x, y)` lies within the 11x17 sector, `cells` covers it, and the tile is walkable (0).
   (def procgen-tile-open? ((cells u8-vec) (x i64) (y i64)) -> bool
     (if (or (fx< x 0) (fx>= x 11) (fx< y 0) (fx>= y 17))
       nil
-      (fx= (u8-vec-ref cells (idx x y)) 0)))
+      (let ((k (idx x y)))
+        (and (fx< k (len cells)) (fx= (u8-vec-ref cells k) 0)))))
 
   ;; Build outer border walls (1) and interior rooms/pillars, carving a guaranteed snake corridor
   ;; from start (1, 15) to warp portal (9, 1) plus cross-lanes so every sector is 100% connected.
