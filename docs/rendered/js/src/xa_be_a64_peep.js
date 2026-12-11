@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
@@ -217,14 +216,17 @@ function xaBeA64RtNhrP(callee) {
                         (
                           al_bool((!(al_equal(callee, "rt_w1d_vec_writable")))) &&
                           (
-                            al_bool((!(al_equal(callee, "rt_w1d_strbuf_writable")))) &&
+                            al_bool((!(al_equal(callee, "rt_w1d_hash_seed")))) &&
                             (
-                              al_bool((!(al_equal(callee, "rt_b_fx_add")))) &&
+                              al_bool((!(al_equal(callee, "rt_w1d_strbuf_writable")))) &&
                               (
-                                al_bool((!(al_equal(callee, "rt_b_fx_sub")))) &&
+                                al_bool((!(al_equal(callee, "rt_b_fx_add")))) &&
                                 (
-                                  al_bool((!(al_equal(callee, "rt_b_fx_mul")))) &&
-                                  (al_bool((!(al_equal(callee, "rt_b_fx_div")))) && al_bool((!(al_equal(callee, "rt_b_fx_mod")))))
+                                  al_bool((!(al_equal(callee, "rt_b_fx_sub")))) &&
+                                  (
+                                    al_bool((!(al_equal(callee, "rt_b_fx_mul")))) &&
+                                    (al_bool((!(al_equal(callee, "rt_b_fx_div")))) && al_bool((!(al_equal(callee, "rt_b_fx_mod")))))
+                                  )
                                 )
                               )
                             )
@@ -980,12 +982,19 @@ function xaBeA64PeepPostLoopEx(xs, refM, flagM, backM, x16OkP, copyM, acc, chg) 
           ? xaBeA64PeepFoldCcmp(ins, rest, flagM, null)
           : null
       );
+      const td = (
+        ((sel === null) && (tbr === null) && (ccmp === null) && (!(refM === null)))
+          ? xaBeA64PeepFoldTailDiamond(ins, rest, tgt, refM, backM)
+          : null
+      );
       if ((!(sel === null))) {
         return xaBeA64PeepPostLoopEx(xaAppendFast(head(sel), tail(sel)), refM, flagM, backM, x16OkP, copyM, acc, true);
       } else if ((!(tbr === null))) {
         return xaBeA64PeepPostLoopEx(tbr, refM, flagM, backM, x16OkP, copyM, acc, true);
       } else if ((!(ccmp === null))) {
         return xaBeA64PeepPostLoopEx(ccmp, refM, flagM, backM, x16OkP, copyM, acc, true);
+      } else if ((!(td === null))) {
+        return xaBeA64PeepPostLoopEx(td, refM, flagM, backM, x16OkP, copyM, acc, true);
       } else if (al_truthy(xaBeA64PeepLeadingLblP(rest, tgt))) {
         return xaBeA64PeepPostLoopEx(rest, refM, flagM, backM, x16OkP, copyM, acc, true);
       } else if ((al_eq(head(ins1), sym("b")) &&
@@ -1012,10 +1021,17 @@ function xaBeA64PeepPostLoopEx(xs, refM, flagM, backM, x16OkP, copyM, acc, chg) 
           ? xaBeA64PeepFoldRangeCm(nth(1n, ins), nth(2n, ins), rest, refM, flagM, x16OkP, null)
           : null
       );
+      const c1b = (
+        ((fz === null) && (rng === null))
+          ? xaBeA64PeepFoldCmp1bit(nth(1n, ins), nth(2n, ins), rest, flagM, x16OkP, null)
+          : null
+      );
       if ((!(fz === null))) {
         return xaBeA64PeepPostLoopEx(cons(fz, tail(rest)), refM, flagM, backM, x16OkP, copyM, acc, true);
       } else if ((!(rng === null))) {
         return xaBeA64PeepPostLoopEx(rng, refM, flagM, backM, x16OkP, copyM, acc, true);
+      } else if ((!(c1b === null))) {
+        return xaBeA64PeepPostLoopEx(c1b, refM, flagM, backM, x16OkP, copyM, acc, true);
       } else if ((al_equal(nth(2n, ins), 0n) &&
         (nth(1n, ins) < 31n) &&
         al_eq(head(ins1), sym("cset")) &&
@@ -1026,6 +1042,20 @@ function xaBeA64PeepPostLoopEx(xs, refM, flagM, backM, x16OkP, copyM, acc, chg) 
       } else {
         return xaBeA64PeepPostLoopEx(rest, refM, flagM, backM, x16OkP, copyM, cons(ins, acc), chg);
       }
+    } else if ((al_eq(op, sym("csel")) && al_equal(nth(2n, ins), nth(3n, ins)) && (nth(1n, ins) < 29n))) {
+      const d = nth(1n, ins);
+      const s = nth(2n, ins);
+      return xaBeA64PeepPostLoopEx(((s === 31n) ? cons([sym("movz"), d, 0n, 0n], rest) : ((d === s) ? rest : cons([sym("mov-rr"), d, s], rest))), refM, flagM, backM, x16OkP, copyM, acc, true);
+    } else if (((al_eq(op, sym("orr-r")) ||
+        al_eq(op, sym("and-r")) ||
+        al_eq(op, sym("eor-r")) ||
+        al_eq(op, sym("sub-r"))) &&
+      al_equal(nth(2n, ins), nth(3n, ins)) &&
+      (nth(1n, ins) < 29n) &&
+      (nth(2n, ins) < 31n))) {
+      const d = nth(1n, ins);
+      const s = nth(2n, ins);
+      return xaBeA64PeepPostLoopEx(((al_eq(op, sym("eor-r")) || al_eq(op, sym("sub-r"))) ? cons([sym("movz"), d, 0n, 0n], rest) : ((d === s) ? rest : cons([sym("mov-rr"), d, s], rest))), refM, flagM, backM, x16OkP, copyM, acc, true);
     } else if ((al_eq(op, sym("tst-bm")) &&
       al_equal(nth(3n, ins), 0n) &&
       (nth(1n, ins) < 31n) &&
@@ -1145,6 +1175,14 @@ function xaBeA64PeepHasMovStP(xs) {
       return al_bool((!(xaBeA64PeepStLdRep(ins, ins1) === null)));
     } else if (al_eq(op, sym("mul"))) {
       return (al_eq(head(ins1), sym("add-r")) || al_eq(head(ins1), sym("sub-r")));
+    } else if ((al_eq(op, sym("csel")) && al_equal(nth(2n, ins), nth(3n, ins)))) {
+      return true;
+    } else if (((al_eq(op, sym("orr-r")) ||
+        al_eq(op, sym("and-r")) ||
+        al_eq(op, sym("eor-r")) ||
+        al_eq(op, sym("sub-r"))) &&
+      al_equal(nth(2n, ins), nth(3n, ins)))) {
+      return true;
     } else if ((al_eq(op, sym("ubfm")) || al_eq(op, sym("sbfm")))) {
       return al_bool((!(xaBeA64PeepFoldShiftAluEx(ins, ins1, tail(tail(xs))) === null)));
     } else {
@@ -1197,7 +1235,7 @@ function xaBeA64PeepPost(ir) {
         ? xaBeA64PeepLabelInfoEx(ir0, new Map(), new Map(), new Map(), new Map(), new Map())
         : null
     );
-    const ir1 = (al_truthy(liveP) ? xaBeA64PeepPostLive(ir0, nth(0n, info0)) : ir0);
+    const ir1 = (al_truthy(liveP) ? xaBeA64PeepPostLiveEx(ir0, nth(0n, info0), nth(1n, info0)) : ir0);
     const info1 = (
       al_eq(ir1, ir0)
         ? info0

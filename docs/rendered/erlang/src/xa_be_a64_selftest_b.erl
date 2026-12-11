@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 60 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 61 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_shcmp_reuse_selftest/0, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0, xa_be_a64_raw_mv_peep_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0, xa_be_a64_w13a_fn_src/3, xa_be_a64_w13a_fn/3, xa_be_a64_w13a_op_flags/3, xa_be_a64_w13a_op_flags_insts/3, xa_be_a64_w13a_call_flags/3, xa_be_a64_w13a_csp_is_p/4, xa_be_a64_w13a_mir_checks/0, xa_be_a64_w13a_compile/2, xa_be_a64_w13a_emit_checks/0, xa_be_a64_w13a_ev_fixture/0, xa_be_a64_w13a_ev_checks/0, xa_be_a64_w13a_csp_selftest/0, xa_be_a64_w256_selftest/0]).
+-export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_shcmp_reuse_selftest/0, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0, xa_be_a64_raw_mv_peep_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0, xa_be_a64_w13a_fn_src/3, xa_be_a64_w13a_fn/3, xa_be_a64_w13a_op_flags/3, xa_be_a64_w13a_op_flags_insts/3, xa_be_a64_w13a_call_flags/3, xa_be_a64_w13a_csp_is_p/4, xa_be_a64_w13a_mir_checks/0, xa_be_a64_w13a_compile/2, xa_be_a64_w13a_emit_checks/0, xa_be_a64_w13a_ev_fixture/0, xa_be_a64_w13a_ev_checks/0, xa_be_a64_w13a_csp_selftest/0, xa_be_a64_w256_selftest/0, xa_be_a64_scalar_dens_selftest/0]).
 
 %% Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
 %% instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
@@ -133,7 +133,7 @@ xa_be_a64_cmp0_tst_selftest() ->
                                 true -> 'target-hi';
                                 false -> case (not al_truthy(xa_be_a64_ir_has_exact_op_p(RGt, ['tst-bm', 10, 0, 0]))) of
                                     true -> 'gt-fold';
-                                    false -> case (not al_truthy(xa_be_a64_ir_has_exact_op_p(RCsNe, ['tst-bm', 10, 0, 0]))) of
+                                    false -> case (not (RCsNe =:= [[lbl, "cmp0_fn"], ['and-bm', 0, 10, 0, 0], [ret]])) of
                                         true -> 'cset-ne-fold';
                                         false -> nil
                                     end
@@ -1527,6 +1527,7 @@ xa_be_a64_selftest() ->
     case (al_truthy(xa_be_a64_far_unconditional_selftest()) andalso
         al_truthy(xa_be_a64_neon_selftest()) andalso
         al_truthy(xa_be_a64_w256_selftest()) andalso
+        al_truthy(xa_be_a64_scalar_dens_selftest()) andalso
         al_truthy(xa_be_a64_p4_codegen_selftest()) andalso
         al_truthy(xa_be_a64_r2_codegen_selftest()) andalso
         al_truthy(xa_be_a64_r3_codegen_selftest()) andalso
@@ -4159,6 +4160,355 @@ xa_be_a64_w256_selftest() ->
             true -> xa_be_a64_ir_has_op_p(Ir, 'v-fadd');
             false -> nil
         end
+    ]
+)))
+    end.
+
+%% Self-test for branchless boolean/select compaction, tail-diamond hoisting, suffix-aware epilogue merging,
+%% dual-imm/x17 store pairing, 1-bit compare merging, narrow-load mask unscaling, and multi-array idx11 sharing.
+xa_be_a64_scalar_dens_selftest() ->
+    CsetOrr = xa_be_a64_peep_post(
+        [
+            [lbl, "f1"],
+            ['cmp-i', 0, 1],
+            [cset, 23, "eq"],
+            ['adds-r', 2, 0, 1],
+            [cset, 9, "vs"],
+            ['orr-r', 23, 23, 9],
+            ['mov-rr', 0, 23],
+            [ret]
+        ]
+    ),
+    CsetAndNeg = xa_be_a64_peep_post([[lbl, "f2"], ['cmp-i', 0, 1], [cset, 9, "eq"], ['and-r', 1, 1, 9], ['mov-rr', 0, 1], [ret]]),
+    CsetTst = xa_be_a64_peep_post(
+        [
+            [lbl, "f3"],
+            ['cmp-i', 0, 1],
+            [cset, 4, "eq"],
+            ['cmp-i', 2, 3],
+            [cset, 9, "lt"],
+            ['tst-r', 4, 9],
+            [bcond, "eq", 10],
+            [movz, 0, 1, 0],
+            [ret],
+            [lbl, 10],
+            [movz, 0, 2, 0],
+            [ret]
+        ]
+    ),
+    CsetSink = xa_be_a64_peep_post(
+        [
+            [lbl, "f4"],
+            ['cmp-r', 2, 3],
+            [cset, 9, "cc"],
+            [ubfm, 2, 2, 61, 60],
+            [cbnz, 9, 10],
+            [bl, "rt_prim_oob"],
+            [brk, 0],
+            [lbl, 10],
+            ['mov-rr', 0, 2],
+            [ret]
+        ]
+    ),
+    Cmp1b = xa_be_a64_peep_post(
+        [
+            [lbl, "f5"],
+            ['cmp-i', 0, 65],
+            [bcond, "eq", 10],
+            ['cmp-i', 0, 97],
+            [bcond, "eq", 10],
+            [movz, 0, 0, 0],
+            [ret],
+            [lbl, 10],
+            [movz, 0, 1, 0],
+            [ret]
+        ]
+    ),
+    Cmp1bNeg = xa_be_a64_peep_post(
+        [
+            [lbl, "f6"],
+            ['cmp-i', 0, 65],
+            [bcond, "eq", 10],
+            ['cmp-i', 0, 68],
+            [bcond, "eq", 10],
+            [movz, 0, 0, 0],
+            [ret],
+            [lbl, 10],
+            [movz, 0, 1, 0],
+            [ret]
+        ]
+    ),
+    Td = xa_be_a64_peep_post(
+        [
+            [lbl, "f7"],
+            [cbz, 0, 10],
+            ['mov-rr', 1, 2],
+            [b, 11],
+            [lbl, 10],
+            ['neg-r', 2, 2],
+            ['mov-rr', 1, 2],
+            [lbl, 11],
+            ['mov-rr', 0, 1],
+            [ret]
+        ]
+    ),
+    EpiMix = xa_be_a64_peep_pair_ldst(
+        [
+            [lbl, "xfn_em"],
+            [cbz, 0, 10],
+            ['str-x', 31, 28, 224],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret],
+            [lbl, 10],
+            [movz, 0, 7, 0],
+            ['mov-rr', 31, 29],
+            ['ldp-post', 29, 30, 31, 2],
+            [ret]
+        ],
+        nil
+    ),
+    St2Ok = xa_be_a64_peep_pair_ldst(
+        [
+            [lbl, "f8"],
+            [movz, 16, 1, 0],
+            ['stur-x', 16, 0, 0],
+            [movz, 16, 2, 0],
+            ['stur-x', 16, 0, 8],
+            [movz, 17, 0, 0],
+            [ret]
+        ],
+        nil
+    ),
+    St2TcNeg = xa_be_a64_peep_pair_ldst(
+        [
+            [lbl, "f9"],
+            [movz, 16, 1, 0],
+            ['str-x', 16, 28, 216],
+            [movz, 16, 2, 0],
+            ['str-x', 16, 28, 224],
+            [movz, 17, 0, 0],
+            [ret]
+        ],
+        nil
+    ),
+    Idx11 = xa_be_a64_peep_post(
+        [
+            [lbl, "f10"],
+            ['add-i', 16, 20, 11],
+            ['ldr-rd', 0, 16, 0, 0],
+            ['add-i', 16, 21, 11],
+            ['ldr-rd', 1, 16, 0, 0],
+            ['fadd-d', 0, 0, 1],
+            ['add-i', 16, 22, 11],
+            ['str-rd', 0, 16, 0, 0],
+            [movz, 16, 0, 0],
+            [ret]
+        ]
+    ),
+    UnscBm = xa_be_a64_peep_post(
+        [
+            [lbl, "f11"],
+            ['ldr-rb', 9, 2, 3, 0],
+            [ubfm, 9, 9, 61, 60],
+            ['and-bm', 9, 9, 55, 1],
+            ['cmp-i', 9, 1024],
+            [bcond, "ne", 10],
+            [movz, 0, 1, 0],
+            [ret],
+            [lbl, 10],
+            [movz, 0, 0, 0],
+            [ret]
+        ]
+    ),
+    UnscB63Neg = xa_be_a64_peep_post(
+        [
+            [lbl, "f11b"],
+            ['ldrsw-x', 9, 2, 0],
+            [ubfm, 9, 9, 61, 60],
+            ['tst-bm', 9, 1, 0],
+            [bcond, "mi", 10],
+            [movz, 0, 1, 0],
+            [ret],
+            [lbl, 10],
+            [movz, 0, 0, 0],
+            [ret]
+        ]
+    ),
+    Mul3 = xa_be_a64_peep_post([[lbl, "f12"], [ubfm, 9, 0, 62, 61], ['sub-r', 9, 9, 0], ['mov-rr', 0, 9], [movz, 9, 0, 0], [ret]]),
+    CsId = xa_be_a64_peep_post([[lbl, "f13"], [csel, 0, 2, 2, "eq"], ['orr-r', 0, 0, 0], [ret]]),
+    MovkNeg = xa_be_a64_peep_post(
+        [
+            [lbl, "f14"],
+            [movz, 13, 1, 0],
+            [movk, 13, 1, 1],
+            ['cmp-i', 1, 2],
+            [cset, 14, "lt"],
+            ['and-r', 9, 13, 14],
+            ['mov-rr', 0, 9],
+            [ret]
+        ]
+    ),
+    UnkNeg = xa_be_a64_peep_post(
+        [
+            [lbl, "f15"],
+            [movz, 13, 1, 0],
+            [crc32cx, 13, 13, 1],
+            ['cmp-i', 1, 2],
+            [cset, 14, "lt"],
+            ['and-r', 9, 13, 14],
+            ['mov-rr', 0, 9],
+            [ret]
+        ]
+    ),
+    MsrNeg = xa_be_a64_peep_post(
+        [
+            [lbl, "f16"],
+            ['cmp-r', 2, 3],
+            [cset, 9, "cc"],
+            ['msr-sysreg', 2, 0],
+            [cbnz, 9, 10],
+            [bl, "rt_prim_oob"],
+            [brk, 0],
+            [lbl, 10],
+            ['mov-rr', 0, 2],
+            [ret]
+        ]
+    ),
+    Ok = case al_truthy(xa_be_a64_ir_has_exact_op_p(CsetOrr, [csinc, 23, 23, 31, "vc"])) of
+        true ->
+            case (not al_truthy(xa_be_a64_ir_has_op_p(CsetAndNeg, csel))) of
+                true ->
+                    case al_truthy(xa_be_a64_ir_has_exact_op_p(CsetTst, ['ccmp-i', 4, 0, 4, "lt"])) of
+                        true ->
+                            case (not al_truthy(xa_be_a64_ir_has_op_p(CsetSink, cset))) of
+                                true ->
+                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(CsetSink, [bcond, "cc", 10])) of
+                                        true ->
+                                            case al_truthy(xa_be_a64_ir_has_exact_op_p(Cmp1b, ['orr-bm', 16, 0, 59, 0])) of
+                                                true ->
+                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(Cmp1b, ['cmp-i', 16, 97])) of
+                                                        true ->
+                                                            case (not al_truthy(xa_be_a64_ir_has_op_p(Cmp1bNeg, 'orr-bm'))) of
+                                                                true ->
+                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(Td, [cbnz, 0, 10])) of
+                                                                        true ->
+                                                                            case (not al_truthy(xa_be_a64_ir_has_op_p(Td, b))) of
+                                                                                true ->
+                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(EpiMix, [lbl, ".Ltm_xfn_em_0"])) of
+                                                                                        true ->
+                                                                                            case al_truthy(xa_be_a64_ir_has_exact_op_p(EpiMix, [b, ".Ltm_xfn_em_0"])) of
+                                                                                                true ->
+                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(St2Ok, ['stp-off', 17, 16, 0, 0])) of
+                                                                                                        true ->
+                                                                                                            case (not al_truthy(xa_be_a64_ir_has_op_p(St2TcNeg, 'stp-off'))) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(Idx11, ['add-i', 16, 0, 11])) of
+                                                                                                                        true ->
+                                                                                                                            case al_truthy(xa_be_a64_ir_has_exact_op_p(Idx11, ['ldr-rd', 1, 21, 16, 0])) of
+                                                                                                                                true ->
+                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(Idx11, ['str-rd', 0, 22, 16, 0])) of
+                                                                                                                                        true ->
+                                                                                                                                            case (not al_truthy(xa_be_a64_ir_has_op_p(UnscBm, ubfm))) of
+                                                                                                                                                true ->
+                                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(UnscBm, ['and-bm', 9, 9, 58, 1])) of
+                                                                                                                                                        true ->
+                                                                                                                                                            case al_truthy(xa_be_a64_ir_has_exact_op_p(UnscBm, ['cmp-i', 9, 128])) of
+                                                                                                                                                                true ->
+                                                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(UnscB63Neg, ['tst-bm', 9, 1, 0])) of
+                                                                                                                                                                        true ->
+                                                                                                                                                                            case al_truthy(xa_be_a64_ir_has_exact_op_p(Mul3, ['add-r-lsl', 0, 0, 0, 1])) of
+                                                                                                                                                                                true ->
+                                                                                                                                                                                    case (CsId =:= [[lbl, "f13"], ['mov-rr', 0, 2], [ret]]) of
+                                                                                                                                                                                        true ->
+                                                                                                                                                                                            case (not al_truthy(xa_be_a64_ir_has_op_p(MovkNeg, csel))) of
+                                                                                                                                                                                                true ->
+                                                                                                                                                                                                    case (not al_truthy(xa_be_a64_ir_has_op_p(UnkNeg, csel))) of
+                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                            xa_be_a64_ir_has_op_p(MsrNeg, cset);
+                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                    end;
+                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                            end;
+                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                    end;
+                                                                                                                                                                                false -> nil
+                                                                                                                                                                            end;
+                                                                                                                                                                        false -> nil
+                                                                                                                                                                    end;
+                                                                                                                                                                false -> nil
+                                                                                                                                                            end;
+                                                                                                                                                        false -> nil
+                                                                                                                                                    end;
+                                                                                                                                                false -> nil
+                                                                                                                                            end;
+                                                                                                                                        false -> nil
+                                                                                                                                    end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    case al_truthy(Ok) of
+        true -> true;
+        false ->
+            error(("a64 scalar-dens selftest failed: " ++ format_sexp(
+    [
+        orr,
+        CsetOrr,
+        'and-neg',
+        CsetAndNeg,
+        tst,
+        CsetTst,
+        sink,
+        CsetSink,
+        c1b,
+        Cmp1b,
+        'c1b-neg',
+        Cmp1bNeg,
+        td,
+        Td,
+        epi,
+        EpiMix,
+        st2,
+        St2Ok,
+        'st2-neg',
+        St2TcNeg,
+        idx11,
+        Idx11,
+        unsc,
+        UnscBm,
+        mul3,
+        Mul3,
+        'cs-id',
+        CsId
     ]
 )))
     end.

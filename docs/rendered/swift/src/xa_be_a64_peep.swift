@@ -134,6 +134,7 @@ func xaBeA64RtNhrP(_ callee: Any?) -> Any? {
         !(callee == "rt_fatal_str") &&
         !(callee == "rt_w1d_in_nursery") &&
         !(callee == "rt_w1d_vec_writable") &&
+        !(callee == "rt_w1d_hash_seed") &&
         !(callee == "rt_w1d_strbuf_writable") &&
         !(callee == "rt_b_fx_add") &&
         !(callee == "rt_b_fx_sub") &&
@@ -735,12 +736,15 @@ private func xaBeA64PeepPostLoopEx(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ ba
             let sel = (refM == nil ? nil : xaBeA64PeepFoldSelectEx(ins, rest, tgt, refM, backM, flagM, x16OkP))
             let tbr = ((sel != nil || flagM == nil) ? nil : xaBeA64PeepFoldTbnz63Range(ins, rest, refM, flagM, nil))
             let ccmp = ((sel == nil && tbr == nil && op == "bcond" && flagM != nil) ? xaBeA64PeepFoldCcmp(ins, rest, flagM, nil) : nil)
+            let td = ((sel == nil && tbr == nil && ccmp == nil && refM != nil) ? xaBeA64PeepFoldTailDiamond(ins, rest, tgt, refM, backM) : nil)
             if sel != nil {
                 return xaBeA64PeepPostLoopEx(xaAppendFast(sel.0, sel.1), refM, flagM, backM, x16OkP, copyM, acc, true)
             } else if tbr != nil {
                 return xaBeA64PeepPostLoopEx(tbr, refM, flagM, backM, x16OkP, copyM, acc, true)
             } else if ccmp != nil {
                 return xaBeA64PeepPostLoopEx(ccmp, refM, flagM, backM, x16OkP, copyM, acc, true)
+            } else if td != nil {
+                return xaBeA64PeepPostLoopEx(td, refM, flagM, backM, x16OkP, copyM, acc, true)
             } else if xaBeA64PeepLeadingLblP(rest, tgt) != nil {
                 return xaBeA64PeepPostLoopEx(rest, refM, flagM, backM, x16OkP, copyM, acc, true)
             } else if (ins1.0 == "b" &&
@@ -763,10 +767,13 @@ private func xaBeA64PeepPostLoopEx(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ ba
         } else if (op == "cmp-i" && flagM != nil) {
             let fz = xaBeA64PeepCmp0Br(ins, ins1, rest.1, flagM)
             let rng = (fz == nil ? xaBeA64PeepFoldRangeCm(nth(1, ins), nth(2, ins), rest, refM, flagM, x16OkP, nil) : nil)
+            let c1b = ((fz == nil && rng == nil) ? xaBeA64PeepFoldCmp1bit(nth(1, ins), nth(2, ins), rest, flagM, x16OkP, nil) : nil)
             if fz != nil {
                 return xaBeA64PeepPostLoopEx((fz, rest.1), refM, flagM, backM, x16OkP, copyM, acc, true)
             } else if rng != nil {
                 return xaBeA64PeepPostLoopEx(rng, refM, flagM, backM, x16OkP, copyM, acc, true)
+            } else if c1b != nil {
+                return xaBeA64PeepPostLoopEx(c1b, refM, flagM, backM, x16OkP, copyM, acc, true)
             } else if (nth(2, ins) == 0 &&
                 nth(1, ins) < 31 &&
                 ins1.0 == "cset" &&
@@ -786,6 +793,51 @@ private func xaBeA64PeepPostLoopEx(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ ba
             } else {
                 return xaBeA64PeepPostLoopEx(rest, refM, flagM, backM, x16OkP, copyM, (ins, acc), chg)
             }
+        } else if (op == "csel" && nth(2, ins) == nth(3, ins) && nth(1, ins) < 29) {
+            let d = nth(1, ins)
+            let s = nth(2, ins)
+            return xaBeA64PeepPostLoopEx(
+                ({
+                    if s == 31 {
+                        return (["movz", d, 0, 0], rest)
+                    } else if d == s {
+                        return rest
+                    } else {
+                        return (["mov-rr", d, s], rest)
+                    }
+                }()),
+                refM,
+                flagM,
+                backM,
+                x16OkP,
+                copyM,
+                acc,
+                true
+            )
+        } else if ((op == "orr-r" || op == "and-r" || op == "eor-r" || op == "sub-r") &&
+            nth(2, ins) == nth(3, ins) &&
+            nth(1, ins) < 29 &&
+            nth(2, ins) < 31) {
+            let d = nth(1, ins)
+            let s = nth(2, ins)
+            return xaBeA64PeepPostLoopEx(
+                ({
+                    if (op == "eor-r" || op == "sub-r") {
+                        return (["movz", d, 0, 0], rest)
+                    } else if d == s {
+                        return rest
+                    } else {
+                        return (["mov-rr", d, s], rest)
+                    }
+                }()),
+                refM,
+                flagM,
+                backM,
+                x16OkP,
+                copyM,
+                acc,
+                true
+            )
         } else if (op == "tst-bm" && nth(3, ins) == 0 && nth(1, ins) < 31 && flagM != nil) {
             let bit = (64 - nth(2, ins)) & 63
             if (ins1.0 == "bcond" &&
@@ -947,6 +999,11 @@ func xaBeA64PeepHasMovStP(_ xs: Any?) -> Any? {
             return (xaBeA64PeepStLdRep(ins, ins1)) != nil
         } else if op == "mul" {
             return (ins1.0 == "add-r" || ins1.0 == "sub-r")
+        } else if (op == "csel" && nth(2, ins) == nth(3, ins)) {
+            return true
+        } else if ((op == "orr-r" || op == "and-r" || op == "eor-r" || op == "sub-r") &&
+            nth(2, ins) == nth(3, ins)) {
+            return true
         } else if (op == "ubfm" || op == "sbfm") {
             return (xaBeA64PeepFoldShiftAluEx(ins, ins1, cddr(xs))) != nil
         } else {
@@ -997,7 +1054,7 @@ func xaBeA64PeepPost(_ ir: Any?) -> Any? {
         return ir0
     } else {
         let info0 = (brP != nil ? xaBeA64PeepLabelInfoEx(ir0, [:], [:], [:], [:], [:]) : nil)
-        let ir1 = (liveP != nil ? xaBeA64PeepPostLive(ir0, nth(0, info0)) : ir0)
+        let ir1 = (liveP != nil ? xaBeA64PeepPostLiveEx(ir0, nth(0, info0), nth(1, info0)) : ir0)
         let info1 = (ir1 == ir0 ? info0 : xaBeA64PeepLabelInfoEx(ir1, [:], [:], [:], [:], [:]))
         return xaBeA64PeepPostFix(ir1, info1, 4)
     }
