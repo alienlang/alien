@@ -141259,6 +141259,128 @@ RH U2 ^ !RH0 xA8w
           (xa-air-opt-licm-st-check (xa-air-opt-licm-st-no-def-p m "sk_mfacts" "kn_0") "licm-sink-memo-fact-kept"))
         nil))))
 
+;; Pure zero-alloc zero-fuel read-only runtime callees safe inside read-only PWF/PTW helpers (`ro-fns`).
+(def xa-air-pwf-ro-rt-ok-p (rtn)
+  (and (stringp rtn)
+       (or (string-eq-at rtn 0 "rt_err_") (string-eq-at rtn 0 "rt_prim_oob")
+           (string-eq-at rtn 0 "rt_w1d_err_") (equal rtn "rt_sb_stack_err")
+           (equal rtn "rt_b_u8_vec_ref") (equal rtn "rt_b_i32_vec_ref")
+           (equal rtn "rt_b_u8_vec_u16_at") (equal rtn "rt_b_u8_vec_u32_at") (equal rtn "rt_b_u8_vec_u56_at")
+           (equal rtn "rt_b_u8_vec_len") (equal rtn "rt_b_i32_vec_len")
+           (equal rtn "rt_b_i64_vec_len") (equal rtn "rt_b_f64_vec_len") (equal rtn "rt_b_f32_vec_len"))))
+
+;; Scan block instructions for strict zero-store zero-alloc read-only purity; returns `(ok . callees)`.
+(def xa-air-pwf-ro-scan-insts (insts i n cs)
+  (if (fx>= i n)
+    (cons t cs)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (xa-air-pwf-op ins))
+           (args (xa-air-inst-args ins)))
+      (cond
+        ((and (xa-air-pwf-safe-op-p op) (not (equal op "l.store")) (not (equal op "l.storex")))
+         (xa-air-pwf-ro-scan-insts insts (fx+ i 1) n cs))
+        ((and (equal op "call.rt") (pairp args) (xa-air-pwf-ro-rt-ok-p (xa-air-v-callee-name args)))
+         (xa-air-pwf-ro-scan-insts insts (fx+ i 1) n cs))
+        ((and (equal op "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+         (xa-air-pwf-ro-scan-insts insts (fx+ i 1) n (cons (str (xa-air-v-op-arg1 (car args))) cs)))
+        (t (cons nil nil))))))
+
+;; Scan all blocks of a function for zero-store zero-alloc read-only purity; returns `(ok . callees)`.
+(def xa-air-pwf-ro-scan-blks (blocks b nb cs)
+  (if (fx>= b nb)
+    (cons t cs)
+    (let* ((blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (top (if (null term) "" (str (xa-air-term-op term))))
+           (targs (if (null term) nil (xa-air-term-args term))))
+      (if (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
+        (cons nil nil)
+        (let ((ir (xa-air-pwf-ro-scan-insts (xa-air-blk-insts blk) 0 (xa-air-v-ninsts (xa-air-blk-insts blk)) cs)))
+          (cond
+            ((not (car ir)) (cons nil nil))
+            ((or (equal top "jump") (equal top "br") (equal top "switch")
+                 (equal top "ret") (equal top "trap") (equal top "unreachable"))
+             (xa-air-pwf-ro-scan-blks blocks (fx+ b 1) nb (cdr ir)))
+            ((and (equal top "tailcall") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+             (xa-air-pwf-ro-scan-blks blocks (fx+ b 1) nb (cons (str (xa-air-v-op-arg1 (car targs))) (cdr ir))))
+            (t (cons nil nil))))))))
+
+;; Collect candidate read-only functions mapping `name -> callee-list` (excluding `"acr-preempt"`).
+(def xa-air-pwf-ro-cands (fns acc)
+  (if (null fns)
+    acc
+    (let* ((fn (car fns))
+           (blks (xa-air-fn-blocks fn))
+           (nb (if (vecp blks) (vec-len blks) 0))
+           (ok0 (and (fx> nb 0) (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "acr-preempt"))))
+           (sr (if ok0 (xa-air-pwf-ro-scan-blks blks 0 nb nil) (cons nil nil))))
+      (xa-air-pwf-ro-cands (cdr fns)
+        (if (car sr) (put acc (str (xa-air-fn-name fn)) (cdr sr)) acc)))))
+
+;; True when every callee name in `cs` is present in candidate map `m`.
+(def xa-air-pwf-ro-cs-in-p (cs m)
+  (cond ((null cs) t) ((not (has m (car cs))) nil) (t (xa-air-pwf-ro-cs-in-p (cdr cs) m))))
+
+;; Single pruning round of the read-only callee greatest fixed point; returns `(m1 . changed)`.
+(def xa-air-pwf-ro-prune (ks m chg)
+  (if (null ks)
+    (cons m chg)
+    (let ((nm (car ks)))
+      (if (xa-air-pwf-ro-cs-in-p (get m nm) m)
+        (xa-air-pwf-ro-prune (cdr ks) m chg)
+        (xa-air-pwf-ro-prune (cdr ks) (del m nm) t)))))
+
+;; Compute the transitive greatest fixed point of strictly read-only zero-alloc zero-store functions.
+(def xa-air-pwf-ro-fns-gfp (fns)
+  (xa-air-pwf-ro-gfp-loop (xa-air-pwf-ro-cands fns (map)) 16))
+
+;; Iterate read-only candidate pruning until convergence (bounded to `rounds`, dropping all if unclosed).
+(def xa-air-pwf-ro-gfp-loop (m rounds)
+  (if (fx<= rounds 0)
+    (map)
+    (let ((pr (xa-air-pwf-ro-prune (map-keys m) m nil)))
+      (if (cdr pr) (xa-air-pwf-ro-gfp-loop (car pr) (fx- rounds 1)) (car pr)))))
+
+;; Record caller `vps` param indices passed into any required `cplist` slot of a single call's `cargs`.
+(def xa-air-ptw-mark-cargs (cplist cargs vps used)
+  (if (null cplist)
+    used
+    (let* ((ca (nth (car (car cplist)) cargs))
+           (cv (if (null ca) nil (xa-air-pwf-var ca))))
+      (xa-air-ptw-mark-cargs (cdr cplist) cargs vps
+        (xa-air-ptw-mark-vp vps cv used)))))
+
+;; Mark matching `(pidx . pnm)` entry in `vps` when `cv` equals `pnm`.
+(def xa-air-ptw-mark-vp (vps cv used)
+  (cond
+    ((or (null vps) (null cv)) used)
+    ((equal (cdr (car vps)) cv) (put used (car (car vps)) t))
+    (t (xa-air-ptw-mark-vp (cdr vps) cv used))))
+
+;; Collect caller `vps` param indices forwarded to any candidate callee's required `plist` slots.
+(def xa-air-ptw-caller-used (cs cands vps used)
+  (if (null cs)
+    used
+    (let* ((c (car cs))
+           (cr (get cands (car (cdr c)))))
+      (xa-air-ptw-caller-used (cdr cs) cands vps
+        (if (null cr) used (xa-air-ptw-mark-cargs (vec-ref cr 1) (cdr (cdr c)) vps used))))))
+
+;; Filter `vps` in original parameter order to entries whose index is present in `used`.
+(def xa-air-ptw-filter-vps (vps used acc)
+  (if (null vps)
+    (reverse acc)
+    (xa-air-ptw-filter-vps (cdr vps) used
+      (if (has used (car (car vps))) (cons (car vps) acc) acc))))
+
+;; Infer minimal required writable `plist` for a caller when `sites` is empty, avoiding false checks on read-only params.
+(def xa-air-ptw-infer-caller-pl (cs cands vps pl0 sites nnp)
+  (if (or (pairp sites) (not (pairp (cdr vps))))
+    (if (and (fx> nnp (xa-list-len pl0)) (fx>= (xa-list-len vps) nnp)) vps pl0)
+    (let ((sub (xa-air-ptw-filter-vps vps (xa-air-ptw-caller-used cs cands vps (map)) nil)))
+      (if (pairp sub) sub
+        (if (and (fx> nnp (xa-list-len pl0)) (fx>= (xa-list-len vps) nnp)) vps pl0)))))
+
 ;;; src/xa_air_opt_b.aln -- Contiguous companion shard split from src/xa_air_opt.aln.
 
 ;; Checks if any fact on a value is provably disjoint from a queried kind to fold h.is to false.
@@ -157718,13 +157840,77 @@ RH U2 ^ !RH0 xA8w
 (def xa-air-pwf-ptw-tag (lfns acc)
   (if (null lfns) (reverse acc) (xa-air-pwf-ptw-tag (cdr lfns) (cons (cons 'ptw-l (car lfns)) acc))))
 
+;; Collect direct `call`/`tailcall` targets of AIR-H block instructions into list `acc`.
+(def- xa-air-pwf-ptw-h-cs-insts (insts i n acc)
+  (if (fx>= i n) acc
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (xa-air-pwf-op ins)) (args (xa-air-inst-args ins))
+           (cn (if (and (equal op "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+                 (str (xa-air-v-op-arg1 (car args))) nil)))
+      (xa-air-pwf-ptw-h-cs-insts insts (fx+ i 1) n (if (null cn) acc (cons cn acc))))))
+
+;; Collect direct `call`/`tailcall` targets across all blocks of AIR-H function `fn`.
+(def- xa-air-pwf-ptw-h-cs-blks (blks b nb acc)
+  (if (fx>= b nb) acc
+    (let* ((blk (vec-ref blks b)) (ins (xa-air-blk-insts blk))
+           (a1 (xa-air-pwf-ptw-h-cs-insts ins 0 (xa-air-v-ninsts ins) acc))
+           (term (xa-air-blk-term blk)) (top (if (null term) "" (str (xa-air-term-op term))))
+           (targs (if (null term) nil (xa-air-term-args term)))
+           (cn (if (and (equal top "tailcall") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+                 (str (xa-air-v-op-arg1 (car targs))) nil)))
+      (xa-air-pwf-ptw-h-cs-blks blks (fx+ b 1) nb (if (null cn) a1 (cons cn a1))))))
+
+;; True when AIR-H block instructions have no obvious allocation/mutation ops.
+(def- xa-air-pwf-ptw-h-ro-insts-p (insts i n)
+  (if (fx>= i n) t
+    (let ((op (xa-air-pwf-op (xa-air-v-inst-at insts i))))
+      (if (or (equal op "h.alloc") (equal op "l.alloc") (equal op "l.store") (equal op "l.storex")
+              (equal op "l.store.wb") (equal op "call.ind") (equal op "call.clo")
+              (equal op "h.box") (equal op "h.cons") (equal op "h.make-vec"))
+        nil (xa-air-pwf-ptw-h-ro-insts-p insts (fx+ i 1) n)))))
+
+;; True when AIR-H function blocks have no handlers or obvious allocation/mutation ops.
+(def- xa-air-pwf-ptw-h-ro-blks-p (blks b nb)
+  (if (fx>= b nb) t
+    (let* ((blk (vec-ref blks b)) (ins (xa-air-blk-insts blk)))
+      (if (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
+              (not (xa-air-pwf-ptw-h-ro-insts-p ins 0 (xa-air-v-ninsts ins))))
+        nil (xa-air-pwf-ptw-h-ro-blks-p blks (fx+ b 1) nb)))))
+
+;; Index AIR-H functions by name in map `acc`.
+(def- xa-air-pwf-ptw-h-map (fns acc)
+  (if (null fns) acc (xa-air-pwf-ptw-h-map (cdr fns) (put acc (xa-air-fn-name (car fns)) (car fns)))))
+
+;; Forward BFS adding pure read-only AIR-H callees to `sel` so PTW `ro-fns` sees them.
+(def- xa-air-pwf-ptw-fwd-bfs (wl fmap sel budget)
+  (if (or (null wl) (fx<= budget 0)) sel
+    (let* ((fn (get fmap (car wl))))
+      (if (null fn) (xa-air-pwf-ptw-fwd-bfs (cdr wl) fmap sel budget)
+        (let* ((blks (xa-air-fn-blocks fn))
+               (cs (xa-air-pwf-ptw-h-cs-blks blks 0 (vec-len blks) nil)))
+          (xa-air-pwf-ptw-fwd-push cs (cdr wl) fmap sel budget))))))
+
+;; Enqueue unseen read-only candidate callees from `cs` into `sel` and `wl`.
+(def- xa-air-pwf-ptw-fwd-push (cs wl fmap sel budget)
+  (if (or (null cs) (fx<= budget 0))
+    (xa-air-pwf-ptw-fwd-bfs wl fmap sel budget)
+    (let* ((c (car cs)) (cfn (if (has sel c) nil (get fmap c)))
+           (ok (and (not (null cfn)) (not (xa-air-v-has-attr-p (xa-air-fn-attrs cfn) "acr-preempt"))
+                    (let ((bs (xa-air-fn-blocks cfn)))
+                      (and (vecp bs) (fx> (vec-len bs) 0) (xa-air-pwf-ptw-h-ro-blks-p bs 0 (vec-len bs)))))))
+      (if ok
+        (xa-air-pwf-ptw-fwd-push (cdr cs) (cons c wl) fmap (put sel c t) (fx- budget 1))
+        (xa-air-pwf-ptw-fwd-push (cdr cs) wl fmap sel budget)))))
+
 ;; Selective module-wide PTW pre-pass for parallel M4b `-O2` builds: pre-screens AIR-H functions in O(insts), lowers
 ;; only the reverse-call closure of packed-vector FBIP sites (via `pmap-vec` when >= 16 fns), runs `xa-air-ptw-mod-pass-safe`,
 ;; retains multi-callee/recursive twins with `ipa-owner`, and returns `(list hfuncs nil nil)` when zero twins remain.
 (def xa-air-pwf-ptw-par-prep (hfuncs data-kinds mod-data flm0)
   (let* ((sc (xa-air-pwf-ptw-scan-all hfuncs (map) (map) nil)) (seeds (nth 2 sc)))
     (if (null seeds) (list hfuncs nil nil)
-      (let* ((all-m (nth 0 sc)) (sel (xa-air-pwf-ptw-bfs seeds (nth 1 sc) all-m flm0 (map))))
+      (let* ((all-m (nth 0 sc))
+             (sel0 (xa-air-pwf-ptw-bfs seeds (nth 1 sc) all-m flm0 (map)))
+             (sel (if (fx= (map-len sel0) 0) sel0
+                    (xa-air-pwf-ptw-fwd-bfs (map-keys sel0) (xa-air-pwf-ptw-h-map hfuncs (map)) sel0 64))))
         (if (fx= (map-len sel) 0) (list hfuncs nil nil)
           (let* ((pt (xa-air-pwf-ptw-part hfuncs sel nil nil)) (pfns (car pt))
                  (tg (xa-air-opt-par-tag-all pfns 0 nil 0))
@@ -185417,16 +185603,9 @@ RH U2 ^ !RH0 xA8w
         (xa-air-pwf-ro-blks-p blocks (fx+ b 1) nb)
         nil))))
 
+;; Collect module functions that are transitively strictly read-only zero-store zero-alloc (`ro-fns`).
 (def xa-air-pwf-ro-fns (fns acc)
-  (if (null fns)
-    acc
-    (let* ((fn (car fns))
-           (blks (xa-air-fn-blocks fn))
-           (nb (if (vecp blks) (vec-len blks) 0)))
-      (xa-air-pwf-ro-fns (cdr fns)
-        (if (and (fx> nb 0) (xa-air-pwf-ro-blks-p blks 0 nb))
-          (put acc (str (xa-air-fn-name fn)) t)
-          acc)))))
+  (let ((_ acc)) (xa-air-pwf-ro-fns-gfp fns)))
 
 ;; Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
 ;; ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
@@ -376070,6 +376249,7 @@ RH U2 ^ !RH0 xA8w
 (def- xa-air-ptw-ro-rt-p (rtn)
   (and (stringp rtn)
        (or (equal rtn "rt_b_u8_vec_ref") (equal rtn "rt_b_i32_vec_ref")
+           (equal rtn "rt_b_u8_vec_u16_at") (equal rtn "rt_b_u8_vec_u32_at") (equal rtn "rt_b_u8_vec_u56_at")
            (equal rtn "rt_b_char_code_at") (equal rtn "rt_b_u8_vec_eq_range")
            (equal rtn "rt_b_car") (equal rtn "rt_b_cdr"))))
 
@@ -376257,9 +376437,12 @@ RH U2 ^ !RH0 xA8w
                     (if (not (car sr)) nil
                       (let* ((rr (xa-air-opt-blks-rpo blocks blkidx))
                              (p1 (list (car vps)))
-                             (plist (if (and (pairp sites) (pairp (cdr vps))
-                                             (not (xa-air-ptw-local-sites-ok-p (car rr) blocks preds deadf sites p1 sk)))
-                                      vps p1)))
+                             (p2 (if (pairp (cdr vps)) (list (car (cdr vps))) nil))
+                             (plist (cond
+                                      ((or (null sites) (null p2)) p1)
+                                      ((xa-air-ptw-local-sites-ok-p (car rr) blocks preds deadf sites p1 sk) p1)
+                                      ((xa-air-ptw-local-sites-ok-p (car rr) blocks preds deadf sites p2 sk) p2)
+                                      (t vps))))
                         (vec fn plist vps sk sites (cdr sr) blkidx rr preds deadf)))))))))))))
 
 (def- xa-air-ptw-collect (fns all-names acc)
@@ -376291,8 +376474,8 @@ RH U2 ^ !RH0 xA8w
            (nk (car pr))
            (nnp (cdr pr))
            (new-k (if (and (null k0) (not (null nk)) (not (eq nk 'mix))) nk k0))
-           (new-pl (if (and (fx> nnp (xa-list-len pl0)) (fx>= (xa-list-len vps) nnp)) vps pl0)))
-      (if (or (not (eq new-k k0)) (not (fx= (xa-list-len new-pl) (xa-list-len pl0))))
+           (new-pl (xa-air-ptw-infer-caller-pl (vec-ref r 5) cands vps pl0 (vec-ref r 4) nnp)))
+      (if (or (not (eq new-k k0)) (not (equal new-pl pl0)))
         (xa-air-ptw-prop-kinds-step (cdr ks)
           (put cands nm (vec (vec-ref r 0) new-pl vps new-k (vec-ref r 4) (vec-ref r 5)
                              (vec-ref r 6) (vec-ref r 7) (vec-ref r 8) (vec-ref r 9)))
@@ -400728,9 +400911,9 @@ RH U2 ^ !RH0 xA8w
           (xa-air-m4b-par-fused-be-loop (cdr lfuncs) fn-lbl-map data-map
             (xa-par-reset-code new-mod) nsst nsdefs target nogc-fns nhr-ctx))))))
 
-;; Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
-;; codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
-(def- xa-air-m4b-par-fused-stream-loop (hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target nhr-ctx
+;; Streaming 1-pass fused M4b worker loop for large chunks (>128 fns): drops each AIR-L function immediately after
+;; codegen so nursery/GC pressure stays O(1), while forwarding whole-PTW `ptw-nogc` + `nhr-ctx` facts.
+(def- xa-air-m4b-par-fused-stream-loop (hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target ptw-nogc nhr-ctx
                                         jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx)
   (if (null hfuncs)
     (list mod sst sdefs jit-p bclo-seen bclo-acc rt-acc)
@@ -400754,7 +400937,7 @@ RH U2 ^ !RH0 xA8w
            (rr (if jit1
                  (cons rt-seen rt-acc)
                  (xa-air-m4b-dedup-refs-loop fn-refs rt-seen rt-acc)))
-           (res (xa-be-x64-compile-fn-with-facts-nhr afn4 fn-lbl-map data-map mod nil nil target nil nil nhr-ctx)))
+           (res (xa-be-x64-compile-fn-with-facts-nhr afn4 fn-lbl-map data-map mod nil nil target nil ptw-nogc nhr-ctx)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -400767,7 +400950,7 @@ RH U2 ^ !RH0 xA8w
                (nsst (car streamed))
                (nsdefs (cdr streamed)))
           (xa-air-m4b-par-fused-stream-loop (cdr hfuncs) data-kinds fn-lbl-map data-map bclo-tbl
-            (xa-par-reset-code new-mod) nsst nsdefs target nhr-ctx jit1 nb-seen nb-acc (car rr) (cdr rr) pctx kd-ctx))))))
+            (xa-par-reset-code new-mod) nsst nsdefs target ptw-nogc nhr-ctx jit1 nb-seen nb-acc (car rr) (cdr rr) pctx kd-ctx))))))
 
 ;; Union two optional string-set maps (`a` and `b`), returning nil when both are empty.
 (def- xa-air-m4b-union-sets (a b)
@@ -400793,7 +400976,7 @@ RH U2 ^ !RH0 xA8w
   (let ((ptw-nogc (if (pairp ptw-facts) (car ptw-facts) nil))
         (ptw-nhr (if (pairp ptw-facts) (cdr ptw-facts) nil)))
     (if (fx> (xa-list-len hfuncs) 128)
-      (xa-air-m4b-par-fused-stream-loop hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target
+      (xa-air-m4b-par-fused-stream-loop hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target ptw-nogc
         (if (null ptw-nhr) (cons 'local (xa-air-ra-target-x64-for-nhr target))
           (cons ptw-nhr (xa-air-ra-target-x64-for-nhr target)))
         jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx)
