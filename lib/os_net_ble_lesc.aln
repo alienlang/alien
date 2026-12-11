@@ -7,7 +7,7 @@
   (export
     SMP-PAIRING-REQ SMP-PAIRING-RSP SMP-PAIRING-CONFIRM SMP-PAIRING-RANDOM SMP-PAIRING-FAILED
     SMP-PUBLIC-KEY SMP-DHKEY-CHECK SMP-IO-DISPLAY-YESNO SMP-IO-KEYBOARD-DISPLAY
-    SMP-AUTH-BONDING SMP-AUTH-MITM SMP-AUTH-SC
+    SMP-AUTH-BONDING SMP-AUTH-MITM SMP-AUTH-SC BLE-CONSENT-ACTION-PAIR
     BLE-LESC-PHASE-INIT BLE-LESC-PHASE-REQ-SENT BLE-LESC-PHASE-RSP-RX
     BLE-LESC-PHASE-PUBKEY-EXCHANGED BLE-LESC-PHASE-CONFIRM-RX BLE-LESC-PHASE-RANDOM-RX
     BLE-LESC-PHASE-CONSENT-EA-SENT BLE-LESC-PHASE-LTK-READY
@@ -28,7 +28,8 @@
     ble-lesc-slots-distinct-p ble-lesc-encode-pairing-req ble-lesc-parse-pairing-rsp
     ble-lesc-validate-pairing-params ble-lesc-session-new ble-lesc-start-pairing
     ble-lesc-on-pairing-rsp ble-lesc-on-public-key ble-lesc-on-confirm ble-lesc-on-random
-    ble-lesc-bind-crypto-f4-g2 ble-lesc-verify-confirm-and-consent ble-lesc-bind-crypto-f6
+    ble-lesc-bind-crypto-f4-g2 ble-lesc-consent-target-digest
+    ble-lesc-verify-confirm-and-consent ble-lesc-bind-crypto-f6
     ble-lesc-on-dhkey-check)
 
   (import os_net_wl_abi :as abi)
@@ -64,6 +65,8 @@
   (def SMP-AUTH-MITM () -> i64 4)
   ;; BLE SMP AuthReq bit 3 (0x08): LE Secure Connections required.
   (def SMP-AUTH-SC () -> i64 8)
+  ;; Kernel WlConsentReservation action kind for WL-CONSENT-BLE-PAIR Numeric Comparison pairing.
+  (def BLE-CONSENT-ACTION-PAIR () -> i64 1)
 
   ;; Session phase 0: freshly initialized, no pairing request sent.
   (def BLE-LESC-PHASE-INIT () -> i64 0)
@@ -164,6 +167,35 @@
   ;; Build a zero-filled byte string of exact length n.
   (def- zero-bytes ((n i64)) -> str
     (strbuf-to-str (zero-bytes-loop (strbuf-new n) n)))
+
+  ;; Append an unsigned 32-bit little-endian integer to string builder sb.
+  (def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((sb !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 16) 255))))
+      (strbuf-push-byte! sb (fxand (fxshr v 24) 255))))
+
+  ;; Append a non-negative 52-bit integer as 64-bit little-endian bytes to string builder sb.
+  (def- push-u64-le ((sb !strbuf) (v i64)) -> !strbuf
+    (push-u32-le (push-u32-le sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
+
+  ;; Compute canonical 32-byte SHA-256 target digest for WL-CONSENT-BLE-PAIR.
+  (def ble-lesc-consent-target-digest ((boot-id i64) (radio-id i64) (attach-gen i64)
+                                       (sess-epoch i64) (rf-power-epoch i64) (conn-gen i64)
+                                       (peer-at i64) (peer-addr str) (numeric-code i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 79))
+           ((sb !strbuf) (strbuf-push-str! sb "WL-CONSENT-BLE-PAIR"))
+           ((sb !strbuf) (strbuf-push-byte! sb 0))
+           ((sb !strbuf) (push-u64-le sb boot-id))
+           ((sb !strbuf) (push-u64-le sb radio-id))
+           ((sb !strbuf) (push-u64-le sb attach-gen))
+           ((sb !strbuf) (push-u64-le sb sess-epoch))
+           ((sb !strbuf) (push-u64-le sb rf-power-epoch))
+           ((sb !strbuf) (push-u64-le sb conn-gen))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand peer-at 255)))
+           ((sb !strbuf) (strbuf-push-str! sb peer-addr))
+           ((sb !strbuf) (push-u32-le sb numeric-code)))
+      (cr/sha256 (strbuf-to-str sb))))
 
   ;; Return true iff KeySlotId carries positive slot-id and gen within ACC_MAX_ID.
   (def- slot-valid-p ((k abi/KeySlotId)) -> bool
@@ -285,8 +317,6 @@
       (cond
         ((not (byte-ok-p ar))
          (res/Err "ERR_ARG: SMP AuthReq out of byte range"))
-        ((not (fx= (fxand ar 192) 0))
-         (res/Err "ERR_NET_PROTO: SMP AuthReq reserved RFU bits must be zero"))
         ((fx= sc-flag 0)
          (res/Err "ERR_RIGHTS: BLE Legacy pairing rejected (SC=0)"))
         ((fx= mitm-flag 0)
@@ -608,12 +638,24 @@
                    (wla/os-wl-valid-id-p (abi/wlconsentreservation-sess-epoch consent))
                    (wla/os-wl-valid-id-p (abi/wlconsentreservation-rf-power-epoch consent))))
          (res/Err "ERR_PERM: consent reservation metadata invalid"))
+        ((not (fx= (abi/wlconsentreservation-action-kind consent) (BLE-CONSENT-ACTION-PAIR)))
+         (res/Err "ERR_PERM: consent reservation action-kind is not WL-CONSENT-BLE-PAIR"))
         ((not (fx< now-ms c-exp))
          (res/Err "ERR_STALE: consent reservation expired"))
         ((not (fx= (len c-dig) 32))
          (res/Err "ERR_SIZE: consent reservation target-digest must be 32 bytes"))
         ((all-zero-p c-dig)
          (res/Err "ERR_ARG: consent reservation target-digest must not be all-zero"))
+        ((not (cr/ct-eq c-dig
+                        (ble-lesc-consent-target-digest
+                          (blelescsession-boot-id sess) (blelescsession-radio-id sess)
+                          (abi/wlconsentreservation-attach-gen consent)
+                          (abi/wlconsentreservation-sess-epoch consent)
+                          (abi/wlconsentreservation-rf-power-epoch consent)
+                          (blelescsession-conn-gen sess)
+                          (blelescsession-peer-addr-type sess)
+                          (blelescsession-peer-addr sess) g2-code)))
+         (res/Err "ERR_PERM: consent reservation target-digest mismatch"))
         (t
          (let* ((a1 (encode-lesc-addr (blelescsession-own-addr-type sess)
                                       (blelescsession-own-addr sess)))
